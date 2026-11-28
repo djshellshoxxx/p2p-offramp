@@ -1,3 +1,26 @@
+## 2026-11-28 — S07 historical private-journey path reconciliation
+
+Pinned main `a8dec242a647f33bd4d64be03d38fb1e147d0dcc`. Fresh paginated REST census: 305 distinct branches (four pages), 289 distinct PRs (three pages): 99 open, 132 merged, 58 closed unmerged. Remaining semantic reconciliation count unknown. Main governance files AGENTS.md, docs/ai/WORKFLOW.md and docs/ai/HANDOFF.md returned 404; use existing engineering and consolidation records instead.
+
+Compared eight source/test/documentation paths from historical #26 `94554ecf9854e4604f9f56afe5bebedeee931994` to live split #43 `bc549f477f86e27516f554c7f1923a7147b82ea4`, separate repair #35 `4c5d01c639d05c0ec6ecba9bf162d5fa2a9abf05`, and pinned main. All eight original paths return 404 on main. Seven exact old blobs survive on #43, and the remaining private-trade source is a revised implementation. Four exact old blobs also survive on #35; four are revised there.
+
+| Path under apps/web/ | #26 blob | #43 blob | #35 blob |
+| --- | --- | --- | --- |
+| src/journey/README.md | eabd9c43264894d90ea0483450eec2c55a3468a1 | same | same |
+| src/journey/native-contracts.ts | 48d5c608d76f60377857a20a1fdadf18a86e88ca | same | cee07d5fee4434cc8bf17c19c0166363df140457 |
+| src/journey/presentation.ts | 12319f3731304d53457c271d93fdae572b104682 | same | b624d0e7be891967dd54536ec1ee77a25ce5db24 |
+| src/journey/private-trade.ts | ecc8a2360f729e7965a1d6a0c2f9a2f2ffc959ea | a010d917c652aecae1e77a2e2549ca4b658bfc0e | f4cb9d2460e89470b4fe04e8e6950fd937272060 |
+| src/journey/screen.ts | 5b17a440b25c66a52e1bb0911ee0bea92790b19c | same | 320d1410293f151cd9586a218be8a82d89e39c06 |
+| src/journey/vault-composition.ts | 21bee9b8bf8225e28f527670277316b30bde6b0b | same | same |
+| test/journey-private-trade.test.mjs | 8870260be4901676d34b284a57c11b360b54da0d | same | same |
+| test/journey-vault-composition.test.mjs | 89145daf0f39dd6d66006132244c2b0d355c6ca8 | same | same |
+
+#43 private-trade revision documents the ambiguous failed/null-hash approval boundary and copies the matches array before sorting; #35 has a substantially revised source, not an equivalent replacement (753 vs 357 source lines by split count). Its PR describes separately owned F01/F03/F06 repairs and recovery hardening; its branch also retains flow/recovery tests and a journey harness. #43 and #35 are divergent (103 ahead/29 behind, merge base e9b9db3bfe9fd8ceb54f1eeebf481d82fd7a93aa). #43 is open/non-draft; #35 open/draft. The historical README explicitly limits this composition to isolated LOCALPROOF, not default app activation. **Disposition:** retained in historical/owner lanes, not integrated or proven semantically equivalent to main. Do not recover the older whole-file versions, conflate the separate repair with qualification, or infer current D9/financial approval from historical PR descriptions. Next reconcile the remaining S07 test intentions against current maintained acceptance and owner-approved decisions; preserve both refs and existing ownership.
+
+#292 exact head `1cb69e00c14f34f72204eddf51a6370e4f30f222`: five returned workflows and legacy Snyk remain successful; submitted review list still empty. #237 reviews also empty; no waiver. #288 merged into intake only, #155 draft at `33f6559a45723e3aa5ebfd13fd298f58ae881253` has exactly 20 added paths vs main, zero modified/removed. Archive ref identical to `ba81f6b47d819387553a3836466dfffff165dfe6`. Original #281 design exact 377 lines/blob `1662757fad8cdb291e944669469e90578b28e130`; four original workflows and Snyk success, recorded previously. Separate runtime head unchanged, no authorization inferred. No duplicate metadata comments, independent worker review, local/runtime tests, source modifications, main merges, deployment, funds or release in this pass. ReleaseEnabled=0 required.
+
+---
+
 ## 2026-11-28 — completed trade-draft hosted native qualification
 
 - #292 exact head `1cb69e00c14f34f72204eddf51a6370e4f30f222` remains draft against main `a8dec242a647f33bd4d64be03d38fb1e147d0dcc`. Git-object readback of actual checkout `3b909bbf02b24a34b513b4a589f0ab0710efdf7c` proves ordered parents [main, head] and identical tree `935b4c6ba0d63e96cc8ba3ce0b154a6f71ecb750`. All five workflows, all 15 exact-head checks and legacy Snyk success. [Solana job](https://github.com/djshellshoxxx/p2p-offramp/actions/runs/46176065163/job/141074987298) parsed two successful structured receipts: validator 62/62, real refund wait 1853s, duration 1908s; six actual module Worker/encrypted IndexedDB browser journeys, duration 2055s, zero fixture errors, no browser genesis rewrite or clock warp. Client synthetic-genesis shim remains disclosed. No public network or device qualification; no new local execution. Historical failed tests preserved. No independent D8 review submission at read, no merge. [PR validation comment](https://github.com/djshellshoxxx/p2p-offramp/pull/292#issuecomment-7246055268).
