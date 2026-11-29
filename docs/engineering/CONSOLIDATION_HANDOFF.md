@@ -1,3 +1,11 @@
+## 2026-11-28 — trade-draft D8 review requested
+
+- #292: requested the existing CodeRabbit integration's named Tier B review in [comment 7250070847](https://github.com/djshellshoxxx/p2p-offramp/pull/292#issuecomment-7250070847), exact head `1cb69e00c14f34f72204eddf51a6370e4f30f222`, target `a8dec242a647f33bd4d64be03d38fb1e147d0dcc`. No prior request or submitted review was present. Updated PR body with already recorded corrected hosted results and the still-required D8 review. Five exact-head workflows were independently reread as completed success; original failed run remains historical. Request is not acceptance or approval; keep draft until applicable review findings are answered and exact target still qualifies. No source change, CI rerun, or merge.
+- Fresh connector branch pagination returned 305 distinct names; PR searches returned 99 open, 132 merged (partitioned creation-date ranges 35/80/17), 58 closed unmerged. Main `a8dec242a647f33bd4d64be03d38fb1e147d0dcc` remains the comparison base. These counts are metadata only; remaining semantic reconciliation count unknown. #288 existing merge into #155 only verified; intake has exactly 20 added paths, archive ref unchanged. Original #281 documentation blob and four completed-success workflows verified; its separately owned runtime successor remains outside this coordinator's approval. No source mutation of these lanes.
+- #35 historical receipt correction already communicated; no owner response or branch advance was observed. Preserve its ownership rather than duplicate implementation. Continue disjoint accepted work while #292 review is outstanding. No deployment, real funds, release, default activation, forced ref change or branch deletion. ReleaseEnabled=0.
+
+---
+
 ## 2026-11-28 — S07 settlement evidence reuse and historical attribution limit
 
 Pinned main `a8dec242a647f33bd4d64be03d38fb1e147d0dcc`; complete REST census remains 305 branches / 289 PRs (99 open, 132 merged, 58 closed unmerged). No new runtime test or financial action. Historical #35 remains a separately owned candidate; this is source-bound review, not a finding in the mounted main interface.
