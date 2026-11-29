@@ -1,3 +1,9 @@
+## 2026-11-28 — S07 refined blockers
+
+- Detailed localnet EVM settlement receipts: **partial / evidence-interface prerequisite**. Current canonical reader and lifecycle DTOs lack the required fee and payout-credit evidence. Recover only against a separately reviewed read-only evidence contract; unknown is not delivered. Existing native send/withdraw authority unchanged.
+- Localnet negotiation delivery retry: **partial / recipient-envelope ownership prerequisite**. Current checkpoint preserves own self-wraps, not proof of the original recipient-wrap bytes; do not reuse the self-wrap or re-sign. Bounded explicit retry and lock/restart semantics require owner coordination and separate acceptance.
+- #35/#43 historical source preserved; no implementation or merge in these lanes. The detailed source mapping is in CONSOLIDATION_HANDOFF.md. No runtime execution or production activation.
+
 ## 2026-11-28 — S07 maintained acceptance and presentation reconciliation
 
 Pinned main `a8dec242a647f33bd4d64be03d38fb1e147d0dcc`. Fully paginated REST branch and PR census: 305 distinct branches, 289 distinct PRs (99 open, 132 merged, 58 closed unmerged). Remaining semantic reconciliation count unknown. Historical #35 `4c5d01c639d05c0ec6ecba9bf162d5fa2a9abf05` and #43 `bc549f477f86e27516f554c7f1923a7147b82ea4` are still open and retain their ownership. Read historical flow test blob `921487a4d1cbe0ba051b9da9d380240183ac140a` and recovery test blob `75c7692924dce77c8d9af3e38c069815135037b0`; neither original test path exists in the complete recursive main tree. Their test intentions are not presumed absent merely because the paths moved.
