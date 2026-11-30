@@ -5,7 +5,7 @@
 - **Specification ID:** G12
 - **Version:** 2.0 (Iteration 3 baseline; implementation-status clarification dated 2026-11-30)
 - **Owner:** p2p-offramp maintainers
-- **Status:** EVM localnet lifecycle and Solana localnet recovery implementation present; see the source-bound implementation-status note below. Release qualification remains separate.
+- **Status:** Expanded design baseline — EVM localnet lifecycle and Solana localnet recovery implementation present; see the source-bound implementation-status note below. Independent review and release qualification remain separate.
 - **Delivery phase:** 1 (journal) / 2 (EVM submit and reconciliation)
 - **Reviewed source baseline:** docs/security-spec-expansion-20261021
 - **Normative language:** MUST is a release gate; SHOULD deviations require a recorded reason.
