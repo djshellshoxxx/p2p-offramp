@@ -1,5 +1,10 @@
 # P2P Off-ramp
 
+**[Interactive demo](https://djshellshoxxx.github.io/p2p-offramp/)** — try a simulated trade,
+including seller receipt confirmation and a timeout refund, then explore the real encrypted
+local workspace. No wallet or real funds are involved. See the [public demo guide](docs/PUBLIC_DEMO.md)
+for the explicit demo-only deployment profile and verification steps.
+
 New research: [reusable upstream code for unfinished features](docs/research/reuse-2026-11-03/README.md)
 (2026-11-03; current gaps, exact source/license evidence and intended integration points).
 
@@ -73,6 +78,8 @@ npm run check:boundaries
 npm run test:build-policy
 npm run build
 npm run build:demo   # synthetic test-only demo artifact; never deploy
+npm run build:pages-demo # explicitly labelled public simulation for GitHub Pages
+npm run test:pages-demo:browser -- --artifact apps/web/dist-pages-demo
 npm run test:browser
 npm run test:web:browser
 ```
