@@ -44,7 +44,7 @@ test('lock retires a held funding UI result and the original handler cannot dupl
   assert.equal(nodes(ui.render(), n => n.props.role === 'alert').some(n => words(n).includes('RETIRED_FUNDING_RESULT')), false);
 });
 
-function documentFixture(t) {
+function documentFixture(t, rejectSigning) {
   let worker, changed, signRelease, signs = 0, connects = 0;
   class Worker {
     callbacks = new Map(); posted = [];
@@ -60,7 +60,9 @@ function documentFixture(t) {
     'standard:connect': { version: '1.0.0', async connect() { connects++; return { accounts: wallet.accounts }; } },
     'standard:events': { version: '1.0.0', on(_type, callback) { changed = callback; return () => {}; } },
     'solana:signTransaction': { version: '1.0.0', supportedTransactionVersions: ['legacy'], async signTransaction(input) {
-      signs++; await new Promise(resolve => { signRelease = resolve; }); return [{ signedTransaction: input.transaction }];
+      signs++;
+      if (rejectSigning) throw rejectSigning();
+      await new Promise(resolve => { signRelease = resolve; }); return [{ signedTransaction: input.transaction }];
     } },
   } };
   const client = createSolanaRecoveryClient({ ReleaseEnabled: 0 }, wallet);
@@ -92,6 +94,26 @@ test('document client grants proposal-specific connect and review while initiall
   f.worker.emit({ kind: 'wallet.request', id: 201, request: f.walletRequest }); await turn(); assert.equal(f.signs, 1);
   assert.equal((await f.client.request({ type: 'review.confirm', reviewId: f.review.id })).code, 'UNAUTHORIZED');
   f.settle(); await turn(); assert.equal(f.worker.posted.at(-1).ok, true); f.answer(id, { review: null }); await confirmed;
+});
+for (const code of [4001, 'USER_REJECTED']) test(`document client forwards only a fixed code for wallet refusal ${code}`, async t => {
+  const f = documentFixture(t, () => Object.assign(new Error('private wallet message'), { code, data: 'private wallet data' }));
+  await f.open(); await f.connect(); await f.prepare();
+  f.client.request({ type: 'review.confirm', reviewId: f.review.id });
+  f.worker.emit({ kind: 'wallet.request', id: 201, request: f.walletRequest });
+  await turn();
+  assert.equal(f.signs, 1);
+  assert.deepEqual(f.worker.posted.at(-1), { kind: 'wallet.result', id: 201, ok: false, code: 'USER_REJECTED' });
+});
+test('document client suppresses wallet error accessors and private diagnostics', async t => {
+  let getterReads = 0;
+  const f = documentFixture(t, () => ({ get code() { getterReads++; return 4001; }, message: 'private wallet message' }));
+  await f.open(); await f.connect(); await f.prepare();
+  f.client.request({ type: 'review.confirm', reviewId: f.review.id });
+  f.worker.emit({ kind: 'wallet.request', id: 201, request: f.walletRequest });
+  await turn();
+  assert.equal(f.signs, 1);
+  assert.equal(getterReads, 0);
+  assert.deepEqual(f.worker.posted.at(-1), { kind: 'wallet.result', id: 201, ok: false });
 });
 test('confirming an expired funding review posts only the matching cancellation and grants no signature', async t => {
   const f = documentFixture(t);

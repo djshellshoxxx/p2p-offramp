@@ -62,7 +62,7 @@ export interface SolanaBrowserClient {
 }
 export type SolanaWorkerInput = { readonly kind: 'command'; readonly id: number; readonly command: SolanaCommand }
   | { readonly kind: 'wallet.result'; readonly id: number; readonly ok: true; readonly value: unknown }
-  | { readonly kind: 'wallet.result'; readonly id: number; readonly ok: false }
+  | { readonly kind: 'wallet.result'; readonly id: number; readonly ok: false; readonly code?: 'USER_REJECTED' }
   | { readonly kind: 'wallet.changed' };
 export type SolanaWorkerOutput = { readonly kind: 'result'; readonly id: number; readonly result: SolanaResult }
   | { readonly kind: 'snapshot'; readonly snapshot: SolanaSnapshot }

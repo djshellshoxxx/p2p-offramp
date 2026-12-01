@@ -49,10 +49,13 @@ async function confirm() {
   await fixture.page.getByRole('button', { name: 'Confirm and sign in wallet', exact: true }).click();
   await review().waitFor({ state: 'hidden' }); await idle();
 }
-async function settled(id, state, paidOut) {
+async function settled(id, state, paidOut, intentId = null) {
   await until(async () => {
-    await refresh(); return await card(id).getAttribute('data-chain-state') === state && await card(id).getAttribute('data-paid-out') === String(paidOut);
-  }, `finalized ${state} paidOut=${paidOut}`, 150000, 1000);
+    await refresh();
+    if (await card(id).getAttribute('data-chain-state') !== state || await card(id).getAttribute('data-paid-out') !== String(paidOut)) return false;
+    return intentId === null || (await fixture.vault()).intents.some(record =>
+      record.intentId === intentId && record.binding.tradeId === id && record.state === 'finalized');
+  }, `finalized ${state} paidOut=${paidOut}${intentId === null ? '' : ' with matching finalized journal evidence'}`, 150000, 1000);
 }
 async function noAutomaticSend(beforeSends, beforePrompts) {
   await refresh(); assert.equal(fixture.chain.summary.appSends.length, beforeSends); assert.equal(fixture.prompts.length, beforePrompts);
@@ -279,6 +282,42 @@ try {
   assert.equal(chain.summary.appSends.length, 1 + 5);
   pass('fresh-key restore preserves the unknown marker without resending; only finalized expiry and a new explicit review permit replacement');
 
+  const promotedSendsBefore = chain.summary.appSends.length, promotedPromptsBefore = fixture.prompts.length;
+  const promotedConnectsBefore = fixture.walletConnects;
+  const { escrow: promotedEscrow, roles: promotedRoles, terms: promotedTerms } = chain.documents.absent;
+  const promotedBuyerBefore = await getBalance(chain.rpc, promotedRoles.buyer, 'finalized');
+  await connect(ids.absent);
+  assert.equal(fixture.walletConnects, promotedConnectsBefore + 1, 'the restored recovery uses an explicit seller connection');
+  await prepare(ids.absent, 'release'); await confirm();
+  const releaseSends = chain.summary.appSends.slice(promotedSendsBefore);
+  assert.deepEqual(releaseSends.map(send => [send.tradeId, send.action, send.withheld]), [[ids.absent, 'release', false]]);
+  await settled(ids.absent, 'released', false, releaseSends[0].intentId);
+  assert.equal(await getBalance(chain.rpc, promotedRoles.buyer, 'finalized'), promotedBuyerBefore);
+  const releasedAccount = await getAccount(chain.rpc, promotedEscrow.address, 'finalized');
+  assert.ok(releasedAccount); assert.equal(releasedAccount.owner, chain.summary.programId);
+  const releasedEscrow = decodeEscrow(releasedAccount.data);
+  assert.equal(releasedEscrow.state, 'Released'); assert.equal(releasedEscrow.paidOut, false);
+  assert.equal(releasedEscrow.termsHash, ids.absent); assert.equal(releasedAccount.lamports, fundedAccount.lamports);
+  assert.equal(chain.summary.appSends.length, promotedSendsBefore + 1, 'finalized release observation sends nothing');
+
+  await prepare(ids.absent, 'payout'); await confirm();
+  const promotedSends = chain.summary.appSends.slice(promotedSendsBefore);
+  assert.deepEqual(promotedSends.map(send => [send.tradeId, send.action, send.withheld]),
+    [[ids.absent, 'release', false], [ids.absent, 'payout', false]]);
+  await settled(ids.absent, 'released', true, promotedSends[1].intentId);
+  const paidAccount = await getAccount(chain.rpc, promotedEscrow.address, 'finalized');
+  assert.ok(paidAccount); assert.equal(paidAccount.owner, chain.summary.programId);
+  const paidEscrow = decodeEscrow(paidAccount.data);
+  assert.equal(paidEscrow.state, 'Released'); assert.equal(paidEscrow.paidOut, true);
+  assert.equal(paidEscrow.termsHash, ids.absent); assert.equal(paidAccount.lamports, fundingRent, 'payout preserves the escrow rent reserve');
+  assert.equal(await getBalance(chain.rpc, promotedRoles.buyer, 'finalized'), promotedBuyerBefore + Number(promotedTerms.amountBaseUnits));
+  assert.deepEqual(fixture.prompts.slice(promotedPromptsBefore).map(prompt => [prompt.intentId, prompt.profileId, prompt.action]),
+    promotedSends.map(send => [send.intentId, freshProfile, send.action]), 'each promoted recovery exit receives a separate fresh-profile wallet confirmation');
+  const promotedRecovery = (await fixture.vault()).documents.find(receipt => receipt.document.termsHash === ids.absent);
+  assert.deepEqual(promotedRecovery, { document: chain.documents.absent, role: 'seller', originProfileId: originalProfile });
+  assert.equal(chain.summary.appSends.length, promotedSendsBefore + 2, 'finalized payout observation sends nothing');
+  pass('the restored seller recovery promoted from browser funding releases and separately pays the exact principal while retaining escrow rent');
+
   const deadline = Number(chain.documents.refund.terms.escrowExpirySeconds);
   console.log(`Waiting for the real finalized Clock to reach refund deadline ${deadline}; no warp or skip is available.`);
   let reported = 0;
@@ -301,13 +340,13 @@ try {
     assert.equal(transaction.meta.err, null); fees += transaction.meta.fee;
   }
   assert.equal(await getBalance(chain.rpc, chain.seller, 'finalized'), sellerBefore + 100000000 - fees);
-  assert.equal(chain.summary.appSends.length, 1 + 7); assert.equal(chain.summary.appSends.filter(r => r.withheld).length, 1);
+  assert.equal(chain.summary.appSends.length, 1 + 7 + 2); assert.equal(chain.summary.appSends.filter(r => r.withheld).length, 1);
   assert.equal(chain.summary.appSends.filter(r => r.action === 'fund').length, 1);
-  assert.equal(chain.summary.appSends.filter(r => ['release', 'refund', 'payout'].includes(r.action)).length, 7);
-  assert.equal(new Set(chain.summary.appSends.map(r => r.signature)).size, 1 + 7);
-  assert.equal(fixture.prompts.length, 1 + 8, 'one funding prompt plus the original revoked prompt and seven exit confirmations');
+  assert.equal(chain.summary.appSends.filter(r => ['release', 'refund', 'payout'].includes(r.action)).length, 7 + 2);
+  assert.equal(new Set(chain.summary.appSends.map(r => r.signature)).size, 1 + 7 + 2);
+  assert.equal(fixture.prompts.length, 1 + 8 + 2, 'one funding prompt, the revoked prompt, and nine exit confirmations');
   assert.equal(fixture.prompts.filter(r => r.action === 'fund').length, 1);
-  assert.equal(fixture.prompts.filter(r => ['release', 'refund', 'payout'].includes(r.action)).length, 8);
+  assert.equal(fixture.prompts.filter(r => ['release', 'refund', 'payout'].includes(r.action)).length, 8 + 2);
   assert.deepEqual(fixture.unexpected, []); assert.deepEqual(fixture.errors, []); assert.deepEqual(chain.summary.fixtureErrors, []);
   pass('real chain time opens refund; separate reviewed refund and payout return original seller principal minus actual fees');
   await page.getByRole('button', { name: 'Lock profile', exact: true }).click(); await until(async () => await fixture.profileId() === '', 'final profile lock');

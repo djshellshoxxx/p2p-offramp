@@ -2,6 +2,15 @@
 import type { SolanaLocalnetConfig } from './config.ts';
 import { createSolanaWalletBridge, type BrowserSolanaWallet } from './wallet-bridge.ts';
 import type { SolanaBrowserClient, SolanaCommand, SolanaResult, SolanaSnapshot, SolanaWorkerInput, SolanaWorkerOutput } from './protocol.ts';
+
+function isWalletRefusal(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(error, 'code');
+    return !!descriptor && 'value' in descriptor && (descriptor.value === 4001 || descriptor.value === 'USER_REJECTED');
+  } catch { return false; }
+}
+
 export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet: BrowserSolanaWallet): SolanaBrowserClient {
   if (config.ReleaseEnabled !== 0) throw Error('LOCAL_PROFILE_REQUIRED');
   const worker = new Worker(new URL('./solana-localnet.worker.ts', import.meta.url), { type: 'module' });
@@ -42,7 +51,8 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
     if (message.kind === 'snapshot') { notify(message.snapshot); return; }
     if (message.kind === 'wallet.request') {
       void bridge.request(message.request).then(value => post({ kind: 'wallet.result', id: message.id, ok: true, value }),
-        () => post({ kind: 'wallet.result', id: message.id, ok: false })); return;
+        error => post({ kind: 'wallet.result', id: message.id, ok: false,
+          ...(isWalletRefusal(error) ? { code: 'USER_REJECTED' } : {}) })); return;
     }
     if (message.kind !== 'result') { dispose(); return; }
     const job = jobs.get(message.id); if (!job) return;
