@@ -81,7 +81,7 @@
 .demo-amount-form label { font-size: .76rem; margin: 0 0 8px; font-weight: 500; color: #cbd8e7; }
 .demo-amount-wrap { display: flex; border: 1px solid #4c617a; border-radius: 7px; background: #0d1827; align-items: center; }
 .pages-demo .demo-amount-wrap input { border: 0; background: transparent; padding: 13px 15px; font-size: 1.5rem; letter-spacing: -.025em; color: #f4f8ff; border-radius: 7px; min-width: 0; width: 100%; }
-.demo-amount-wrap > span { padding-right: 16px; font-size: .73rem; color: #a9c5ce; }
+.demo-amount-wrap > span { flex: 0 0 auto; white-space: nowrap; padding-right: 16px; font-size: .73rem; color: #a9c5ce; }
 .demo-helper { font-size: .67rem !important; color: #90a5be; margin: 9px 0 17px; line-height: 1.7; }
 .pages-demo .demo-primary { display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%; min-height: 48px; background: #85e8cc; color: #0c302b; border: 1px solid #85e8cc; font-size: .82rem; font-weight: 700; padding: 11px 16px; border-radius: 7px; }
 .pages-demo .demo-primary:hover { background: #abf2de; border-color: #abf2de; }
