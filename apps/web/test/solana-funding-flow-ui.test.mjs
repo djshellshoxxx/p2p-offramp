@@ -83,7 +83,7 @@ function documentFixture(t, rejectSigning) {
       answer(id); assert.equal((await pending).ok, true);
     },
     async prepare() { const pending = client.request({ type: 'funding.prepare', proposalId: proposalView.id }), id = worker.posted.at(-1).id; answer(id, { review }); await pending; },
-    publish() { worker.emit({ kind: 'snapshot', snapshot: { ...snapshot, review } }); },
+    publish(changes = {}) { worker.emit({ kind: 'snapshot', snapshot: { ...snapshot, review, ...changes } }); },
   };
 }
 test('document client grants proposal-specific connect and review while initially redacting wallet authority', async t => {
@@ -94,6 +94,25 @@ test('document client grants proposal-specific connect and review while initiall
   f.worker.emit({ kind: 'wallet.request', id: 201, request: f.walletRequest }); await turn(); assert.equal(f.signs, 1);
   assert.equal((await f.client.request({ type: 'review.confirm', reviewId: f.review.id })).code, 'UNAUTHORIZED');
   f.settle(); await turn(); assert.equal(f.worker.posted.at(-1).ok, true); f.answer(id, { review: null }); await confirmed;
+});
+test('a wallet change immediately redacts all recovery replacement authority before the Worker responds', async t => {
+  const f = documentFixture(t); await f.open(); await f.connect();
+  const eligible = { id: 'current_payout', action: 'payout', state: 'dropped', signature: 'synthetic', canRebuild: true };
+  const ineligible = { id: 'old_payout', action: 'payout', state: 'dropped', signature: null, canRebuild: false };
+  const trades = [{ id: TRADE, canRelease: true, canRefund: false, canPayout: false, intents: [eligible, ineligible] },
+    { id: 'c'.repeat(64), canRelease: false, canRefund: true, canPayout: false, intents: [{ ...eligible, id: 'other' }] }];
+  f.publish({ trades });
+  assert.deepEqual(f.client.snapshot().trades, trades);
+  const redacted = trades.map(trade => ({ ...trade, canRelease: false, canRefund: false, canPayout: false,
+    intents: trade.intents.map(intent => ({ ...intent, canRebuild: false })) }));
+
+  f.change();
+  assert.deepEqual(f.worker.posted.at(-1), { kind: 'wallet.changed' });
+  assert.equal(f.client.snapshot().profileId, PROFILE);
+  assert.equal(f.client.snapshot().wallet, null);
+  assert.deepEqual(f.client.snapshot().trades, redacted);
+  f.publish({ trades });
+  assert.deepEqual(f.client.snapshot().trades, redacted, 'a stale Worker snapshot cannot revive replacement authority');
 });
 for (const code of [4001, 'USER_REJECTED']) test(`document client forwards only a fixed code for wallet refusal ${code}`, async t => {
   const f = documentFixture(t, () => Object.assign(new Error('private wallet message'), { code, data: 'private wallet data' }));

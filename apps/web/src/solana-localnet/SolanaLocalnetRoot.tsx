@@ -186,7 +186,7 @@ export function SolanaLocalnetRoot() {
       {trade.rentTopUpLamports !== null && <label>Maximum rent top-up (lamports; required: {trade.rentTopUpLamports})<input value={topUp[trade.id] ?? '0'} inputMode="numeric" onChange={e => setTopUp({ ...topUp, [trade.id]: e.target.value })} /></label>}
       {trade.payoutBlockedBy.length > 0 && <p>Payout condition: {trade.payoutBlockedBy.join(', ')}</p>}
       <ul>{trade.intents.map(intent => <li key={intent.id}>{intent.action}: {intent.state} {intent.signature && <code>{intent.signature}</code>}
-        {intent.state === 'dropped' && ['release', 'refund', 'payout'].includes(intent.action) && <button disabled={busy || (intent.action === 'release' && !received[trade.id])}
+        {intent.canRebuild === true && intent.state === 'dropped' && ['release', 'refund', 'payout'].includes(intent.action) && <button disabled={busy || (intent.action === 'release' && !received[trade.id])}
           onClick={() => void prepare(trade, intent.action as RecoveryAction, intent.id)}>Review a new {intent.action} after this definitive drop</button>}</li>)}</ul>
     </section>)}
     {snapshot?.review && <section aria-labelledby="solana-review-title" data-review-id={snapshot.review.id}><h2 id="solana-review-title">Review this exact transaction</h2>

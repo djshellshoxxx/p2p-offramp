@@ -17,6 +17,14 @@ const MAX_TRADES = 8, REVIEW_MS = 30000, IDLE_MS = 300000;
 const hex = (bytes: Uint8Array): string => Array.from(bytes, x => x.toString(16).padStart(2, '0')).join('');
 const randomId = () => hex(crypto.getRandomValues(new Uint8Array(16)));
 const pending = (r: SolanaIntentRecord) => !['finalized', 'failed', 'dropped', 'cancelled'].includes(r.state);
+/** Mirror the journal's replacement selection without turning a stale UI choice into a storage conflict. */
+function intentSelectionAllowed(records: readonly SolanaIntentRecord[], action: string, rebuildOf?: string): boolean {
+  const successors = new Set(records.map(record => record.replacementOf).filter(id => id !== null));
+  if (rebuildOf !== undefined) return records.some(record => record.intentId === rebuildOf &&
+    record.action === action && record.state === 'dropped' && !successors.has(record.intentId));
+  const latest = records.filter(record => record.action === action).sort((a, b) => a.createdAt - b.createdAt).at(-1);
+  return latest?.state !== 'dropped' || successors.has(latest.intentId);
+}
 function value<T>(r: { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: { readonly code: string } }): T {
   return r.ok ? r.value : fail(r.error.code);
 }
@@ -147,15 +155,19 @@ export class SolanaRecoveryController {
       const topUp = custody?.kind === 'native' && blockers.includes('rent-shortfall') && custody.rentExemptMinimum !== null
         ? (BigInt(custody.rentExemptMinimum) - (BigInt(custody.lamports) - BigInt(custody.principalHeld))).toString() : null;
       // A known shortfall may enter review; prepare still enforces the caller's explicit top-up cap.
-      const eligible = (name: 'release' | 'refund' | 'payout') => !!wallet && wallet.tradeId === d.termsHash &&
-        !trade.intents.some(pending) && exits?.ok === true && exits.value.exits.some(e => e.exit === name && e.roles.includes(trade.role) &&
+      const eligible = (name: 'release' | 'refund' | 'payout', rebuildOf?: string) => !!wallet &&
+        wallet.tradeId === d.termsHash && wallet.role === trade.role && !trade.intents.some(pending) &&
+        intentSelectionAllowed(trade.intents, name, rebuildOf) &&
+        (name !== 'payout' || !blockers.includes('rent-unknown')) && exits?.ok === true &&
+        exits.value.exits.some(e => e.exit === name && e.roles.includes(trade.role) &&
           (e.open || name === 'payout' && e.reason === 'rent-shortfall' && topUp !== null));
       return { id: d.termsHash, role: trade.role, seller: d.roles.seller, buyer: d.roles.buyer, amountBaseUnits: d.terms.amountBaseUnits,
         deadlineSeconds: d.terms.escrowExpirySeconds, escrow: d.escrow.address, state: fresh && s?.escrow ? s.escrow.state : 'unverified',
         paidOut: fresh && s?.escrow?.paidOut === true, chainTimeSeconds: fresh ? s!.live.timestampSeconds : null, restored: trade.restored,
-        intents: trade.intents.map(r => ({ id: r.intentId, action: r.action, state: r.state, signature: r.signature })),
+        intents: trade.intents.map(r => ({ id: r.intentId, action: r.action, state: r.state, signature: r.signature,
+          canRebuild: (r.action === 'release' || r.action === 'refund' || r.action === 'payout') && eligible(r.action, r.intentId) })),
         payoutBlockedBy: blockers, rentTopUpLamports: topUp, canRelease: eligible('release'), canRefund: eligible('refund'),
-        canPayout: eligible('payout') && !blockers.includes('rent-unknown') };
+        canPayout: eligible('payout') };
     }) : [];
     const inventory = open ? this.#inventory() : [], groups = new Map<string, Set<string>>();
     for (const item of inventory) for (const key of item.reservations) {
@@ -239,8 +251,11 @@ export class SolanaRecoveryController {
     const client = this.#native(), read = value(await client.read(bound)); this.#guard(epoch);
     if (!read.escrow || read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
     const id = await this.#recordId(document.termsHash); this.#guard(epoch);
-    const payload = encodeBase64url(new TextEncoder().encode(JSON.stringify({ format: RECORD_FORMAT, document, role, originProfileId: this.#session!.profileId })));
-    value(await this.#vault.commit(this.#session!.sessionId, this.#lease!.current()!.revision, [{ op: 'put', record: { id, kind: 'trade', schemaVersion: 1, payload } }], this.#abort.signal, () => this.#guard(epoch)));
+    const session = this.#session!, revision = this.#lease!.current()!.revision, signal = this.#abort.signal;
+    const occupied = value(await this.#vault.read(session.sessionId, id)); this.#guard(epoch);
+    if (occupied !== null) fail('CONFLICT');
+    const payload = encodeBase64url(new TextEncoder().encode(JSON.stringify({ format: RECORD_FORMAT, document, role, originProfileId: session.profileId })));
+    value(await this.#vault.commit(session.sessionId, revision, [{ op: 'put', record: { id, kind: 'trade', schemaVersion: 1, payload } }], signal, () => this.#guard(epoch)));
     this.#guard(epoch);
     this.#trades.set(document.termsHash, { document, bound, role, restored: false, snapshot: read, observedAt: this.#now(), intents: [] });
     await this.#refresh(true);
@@ -348,14 +363,23 @@ export class SolanaRecoveryController {
     await this.#observeProposal(proposal);
   }
   async #prepareFunding(command: Extract<SolanaCommand, { type: 'funding.prepare' }>): Promise<void> {
-    const epoch = this.#epoch; await this.#cancel(); this.#guard(epoch);
-    const proposal = this.#fundingProposal(command.proposalId), owner = this.#fundingWallet;
+    const epoch = this.#epoch;
+    const proposal = this.#proposals.get(command.proposalId), owner = this.#fundingWallet;
+    if (!proposal) fail('PROPOSAL_NOT_FOUND');
     if (!owner || owner.proposal !== proposal || !this.#ownsFunding(owner)) fail('WALLET_REQUIRED');
+    if (this.#paired(proposal)) fail('RECOVERY_REQUIRED');
+    this.#fundingProposal(command.proposalId);
+    const intents = value(await owner.client.intents(owner.bound)); this.#guard(epoch);
+    if (!this.#ownsFunding(owner)) fail('WALLET_REQUIRED');
+    proposal.observation.intents = intents;
+    if (!intentSelectionAllowed(intents, 'fund', command.rebuildOf)) fail('REPLACEMENT_REQUIRED');
+    await this.#cancel(); this.#guard(epoch);
     await this.#observeProposal(proposal); this.#guard(epoch);
     if (this.#paired(proposal)) return;
     this.#fundingProposal(command.proposalId);
     if (!this.#ownsFunding(owner)) fail('WALLET_REQUIRED');
     if (proposal.observation.intents.some(pending)) fail('PENDING_TRANSACTION');
+    if (!intentSelectionAllowed(proposal.observation.intents, 'fund', command.rebuildOf)) fail('REPLACEMENT_REQUIRED');
     const prepared = value(await owner.client.prepareFunding(owner.bound, owner.wallet,
       command.rebuildOf === undefined ? {} : { rebuildOf: command.rebuildOf })); this.#guard(epoch);
     try {
@@ -391,14 +415,30 @@ export class SolanaRecoveryController {
     }
   }
   async #prepare(command: Extract<SolanaCommand, { type: 'review.prepare' }>): Promise<void> {
-    await this.#cancel(); const epoch = this.#epoch;
+    const epoch = this.#epoch;
     const trade = this.#trades.get(command.tradeId), wallet = this.#wallet;
-    if (!trade || !wallet || wallet.tradeId !== command.tradeId) fail('WALLET_REQUIRED');
+    if (!trade || !wallet || wallet.tradeId !== command.tradeId || wallet.role !== trade.role) fail('WALLET_REQUIRED');
+    if (command.action !== 'payout' && trade.role !== 'seller') fail('UNAUTHORIZED');
     if (command.action === 'release' && command.fiatReceiptConfirmed !== true) fail('FIAT_RECEIPT_REQUIRED');
-    const prepared = value(await this.#native().prepare(trade.bound, wallet, command.action, {
+    const client = this.#native();
+    const currentIntents = value(await client.intents(trade.bound)); this.#guard(epoch);
+    trade.intents = currentIntents;
+    if (!intentSelectionAllowed(trade.intents, command.action, command.rebuildOf)) fail('REPLACEMENT_REQUIRED');
+    await this.#cancel(); this.#guard(epoch);
+    trade.intents = value(await this.#native().intents(trade.bound)); this.#guard(epoch);
+    if (trade.intents.some(pending)) fail('PENDING_TRANSACTION');
+    if (!intentSelectionAllowed(trade.intents, command.action, command.rebuildOf)) fail('REPLACEMENT_REQUIRED');
+    const prepared = value(await client.prepare(trade.bound, wallet, command.action, {
       ...(command.maxRentTopUpLamports === undefined ? {} : { maxRentTopUpLamports: command.maxRentTopUpLamports }),
       ...(command.rebuildOf === undefined ? {} : { rebuildOf: command.rebuildOf }),
     })); this.#guard(epoch);
+    try {
+      const intents = value(await client.intents(trade.bound)); this.#guard(epoch);
+      trade.intents = intents;
+    } catch (error) {
+      if (this.#current(epoch) && this.#client === client && this.#wallet === wallet) value(await client.cancel(prepared));
+      throw error;
+    }
     const fields = [
       ['Action', command.action], ['Network genesis', trade.document.network.genesisHash], ['Immutable program', prepared.programId],
       ['ProgramData SHA-256', trade.document.network.programDataSha256], ['Escrow', prepared.escrow], ['Terms SHA-256', trade.document.termsHash],
@@ -433,6 +473,13 @@ export class SolanaRecoveryController {
       // A wallet refusal can cancel an intent before broadcasting. Read only the local journal.
       const intents = await review.client.intents(review.owner.bound);
       if (intents.ok && this.#ownsFunding(review.owner)) review.owner.proposal.observation.intents = intents.value;
+    } else if (!result.ok && review.kind === 'recovery' && this.#client === review.client && this.#wallet === review.wallet) {
+      const trade = this.#trades.get(review.wallet.tradeId);
+      if (trade) {
+        const intents = await review.client.intents(trade.bound);
+        if (intents.ok && this.#current(review.epoch) && this.#client === review.client && this.#wallet === review.wallet &&
+            this.#trades.get(review.wallet.tradeId) === trade) trade.intents = intents.value;
+      }
     }
     value(result);
     await this.#refresh();

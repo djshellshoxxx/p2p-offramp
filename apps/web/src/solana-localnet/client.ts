@@ -26,7 +26,8 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
     snapshot = privateBlocked ? { ...blank(next.error), phase: next.phase === 'working' ? 'working' : 'locked', profileIds: next.profileIds } : { ...next,
       wallet: walletBlocked ? null : next.wallet, review: reviewBlocked ? null : next.review,
       proposals: walletBlocked ? next.proposals.map(p => ({ ...p, walletConnected: false })) : next.proposals,
-      trades: walletBlocked ? next.trades.map(t => ({ ...t, canRelease: false, canRefund: false, canPayout: false })) : next.trades };
+      trades: walletBlocked ? next.trades.map(t => ({ ...t, canRelease: false, canRefund: false, canPayout: false,
+        intents: t.intents.map(intent => ({ ...intent, canRebuild: false })) })) : next.trades };
     for (const listener of [...listeners]) { try { listener(snapshot); } catch { /* Display only. */ } }
   }
   function cancelJobs(): void {

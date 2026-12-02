@@ -36,7 +36,16 @@ provider prompt remains occupied until its original promise settles, even after 
 The actual module Worker owns the vault session, canonical recovery documents, native client and sole RPC transport.
 The document is checked against the separately embedded registry pin; it cannot install a new deployment or endpoint.
 Importing a recovery document requires an existing escrow. Funding preparation requires an absent escrow. Backup restore creates a fresh profile/key while preserving original document and intent
-provenance, signatures, uncertain markers and terminal history. Startup reconciles; it never automatically resends.
+provenance, signatures, uncertain markers and terminal history. Startup reconciles retained recovery documents;
+proposal-only profiles load local journal history and require an explicit refresh or seller connection for chain
+reconciliation. Neither path automatically resends. Recovery import refuses an occupied private record ID, including
+unknown record families, and retains the revision inspected before that read for its single encrypted commit.
+
+Recovery reviews require an explicit connection matching the saved seller or buyer role. A definitively dropped
+exit requires its own eligible replacement review; ordinary review cannot silently replace it. A dropped predecessor
+with a successor cannot be reused, including after that successor is cancelled or fails. Stale selectors are refused
+without locking the profile, while genuine storage conflicts still retire the session. Replacement controls also
+require current chain eligibility and are revoked immediately when the wallet changes.
 
 The native `prepare` handle is immutable, client/session branded and one-shot. The review shows the original roles,
 principal, deadline, program pins, escrow, fee payer, exact message, recent blockhash, last valid height and payout

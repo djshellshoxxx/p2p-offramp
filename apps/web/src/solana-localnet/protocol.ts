@@ -30,7 +30,8 @@ export interface SolanaTradeView {
   readonly amountBaseUnits: string; readonly deadlineSeconds: string; readonly escrow: string;
   readonly state: 'unverified' | 'funded' | 'released' | 'refunded'; readonly paidOut: boolean;
   readonly chainTimeSeconds: string | null; readonly restored: boolean;
-  readonly intents: readonly { readonly id: string; readonly action: string; readonly state: string; readonly signature: string | null }[];
+  readonly intents: readonly { readonly id: string; readonly action: string; readonly state: string;
+    readonly signature: string | null; readonly canRebuild: boolean }[];
   readonly payoutBlockedBy: readonly string[]; readonly rentTopUpLamports: string | null;
   readonly canRelease: boolean; readonly canRefund: boolean; readonly canPayout: boolean;
 }
