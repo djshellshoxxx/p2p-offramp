@@ -1,5 +1,10 @@
 # P2P Off-ramp
 
+<a href="https://djshellshoxxx.github.io/circuitdriftlabs/"><img src="docs/assets/cdl-mark.svg" alt="Circuit Drift Labs" width="48" height="48"></a>
+
+[Explore Circuit Drift Labs](https://djshellshoxxx.github.io/circuitdriftlabs/) · [Project index](https://djshellshoxxx.github.io/circuitdriftlabs/#projects)
+
+
 **[Interactive demo](https://djshellshoxxx.github.io/p2p-offramp/)** — try a simulated trade,
 including seller receipt confirmation and a timeout refund, then explore the real encrypted
 local workspace. No wallet or real funds are involved. See the [public demo guide](docs/PUBLIC_DEMO.md)

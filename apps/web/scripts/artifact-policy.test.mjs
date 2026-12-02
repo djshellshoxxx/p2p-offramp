@@ -1,3 +1,4 @@
+import { CDL_HOME_LINK, CDL_HOME_URL, maskTrustedCdlHomeLink } from './cdl-brand-policy.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
@@ -194,4 +195,125 @@ test('the localnet plugin emits the relay-only CSP; the default plugin keeps con
   assert.deepEqual(policy.manifest.connectOrigins, ['ws://127.0.0.1:7447']);
   assert.equal(policy.ReleaseEnabled, 0);
   assert.match(emitted.find(file => file.fileName === '_headers').source, /connect-src ws:\/\/127\.0\.0\.1:7447;/);
+});
+
+test('CDL footer accepts only the exact local mark and user-activated canonical home link', () => {
+  const html = '<!doctype html><footer>' + CDL_HOME_LINK + '</footer>';
+  assert.equal(maskTrustedCdlHomeLink(html), '<!doctype html><footer></footer>');
+  assert.doesNotThrow(() => inspectArtifactFiles({ 'index.html': html }));
+  assert.match(CDL_HOME_LINK, /rel="noopener noreferrer" referrerpolicy="no-referrer"/);
+  assert.doesNotMatch(CDL_HOME_LINK, /<(?:script|image|foreignObject)\b|\s(?:src|style|on[a-z]+)=/i);
+  assert.throws(() => inspectArtifactFiles({ 'index.html': '<footer>' + CDL_HOME_LINK + CDL_HOME_LINK + '</footer>' }), /ARTIFACT_POLICY/);
+});
+
+test('CDL footer refuses URL, attribute and SVG mutations', () => {
+  const variants = [
+    CDL_HOME_LINK.replace(CDL_HOME_URL, CDL_HOME_URL + '?payload=test'),
+    CDL_HOME_LINK.replace(CDL_HOME_URL, CDL_HOME_URL + '#projects'),
+    CDL_HOME_LINK.replace(CDL_HOME_URL, CDL_HOME_URL.replace('github.io', 'github.io.example.invalid')),
+    CDL_HOME_LINK.replace(CDL_HOME_URL, CDL_HOME_URL.replace('https://', 'https://name:password@')),
+    CDL_HOME_LINK.replace('href="', 'href="./safe" href="'),
+    CDL_HOME_LINK.replace('referrerpolicy="no-referrer"', 'referrerpolicy="unsafe-url"'),
+    CDL_HOME_LINK.replace('<svg ', '<svg onclick="alert(1)" '),
+    CDL_HOME_LINK.replace('http://www.w3.org/2000/svg', 'https://example.invalid/svg'),
+    CDL_HOME_LINK.replace('<path ', '<foreignObject><p>injected</p></foreignObject><path '),
+    CDL_HOME_LINK.replace('<path ', '<script src="./payload.js"></script><path '),
+  ];
+  for (const variant of variants) {
+    const html = '<footer>' + variant + '</footer>';
+    assert.equal(maskTrustedCdlHomeLink(html), html);
+    assert.throws(() => inspectArtifactFiles({ 'index.html': html }), /ARTIFACT_POLICY/);
+  }
+});
+
+test('CDL exception cannot hide markup in comments, attributes, raw text or foreign content', () => {
+  const contexts = [
+    '<!-- ' + CDL_HOME_LINK + ' -->',
+    '<![CDATA[' + CDL_HOME_LINK + ']]>',
+    "<div data-label='" + CDL_HOME_LINK + "'></div>",
+    '<title>' + CDL_HOME_LINK + '</title>',
+    '<textarea>' + CDL_HOME_LINK + '</textarea>',
+    '<script>' + CDL_HOME_LINK + '</script>',
+    '<style>' + CDL_HOME_LINK + '</style>',
+    '<svg>' + CDL_HOME_LINK + '</svg>',
+    '<svg><foreignObject>' + CDL_HOME_LINK + '</foreignObject></svg>',
+    '<math>' + CDL_HOME_LINK + '</math>',
+    "<div data-label='" + CDL_HOME_LINK,
+  ];
+  for (const context of contexts) {
+    const html = '<footer>' + context + '</footer>';
+    assert.equal(maskTrustedCdlHomeLink(html), html);
+    assert.throws(() => inspectArtifactFiles({ 'index.html': html }), /ARTIFACT_POLICY/);
+  }
+  assert.equal(maskTrustedCdlHomeLink(CDL_HOME_LINK), CDL_HOME_LINK, 'only a footer is eligible');
+  assert.throws(() => inspectArtifactFiles({ 'index.html': '<footer>' + CDL_HOME_LINK + '<a href="https://example.invalid/">Other</a></footer>' }), /ARTIFACT_POLICY/);
+});
+
+
+test('CDL exception requires an actual HTML footer start tag', () => {
+  for (const start of ['< footer>', '<\tfooter>', '<\nfooter>', '<\u00a0footer>', '<footer\u00a0>', '<footerx>', '< /footer>']) {
+    const html = start + CDL_HOME_LINK + '</footer>';
+    assert.equal(maskTrustedCdlHomeLink(html), html, start);
+    assert.throws(() => inspectArtifactFiles({ 'index.html': html }), /ARTIFACT_POLICY/, start);
+  }
+});
+
+
+test('CDL exception stops before malformed attribute syntax', () => {
+  const html = "<footer><div ' data-label='prefix >" + CDL_HOME_LINK + "'></div></footer>";
+  assert.equal(maskTrustedCdlHomeLink(html), html);
+  assert.throws(() => inspectArtifactFiles({ 'index.html': html }), /ARTIFACT_POLICY/);
+  for (const start of ["<div '>", '<div ">', '<div data-label=>', '<div data-label="closed"next="value">']) {
+    const malformed = '<footer>' + start + CDL_HOME_LINK + '</div></footer>';
+    assert.equal(maskTrustedCdlHomeLink(malformed), malformed, start);
+    assert.throws(() => inspectArtifactFiles({ 'index.html': malformed }), /ARTIFACT_POLICY/, start);
+  }
+  const ordinary = '<!doctype html><html><head><script type="module" crossorigin src="./app.js"></script></head><body><footer>' + CDL_HOME_LINK + '</footer></body></html>';
+  assert.equal(maskTrustedCdlHomeLink(ordinary), ordinary.replace(CDL_HOME_LINK, ''));
+  assert.doesNotThrow(() => inspectArtifactFiles({ 'index.html': ordinary, 'app.js': 'export {};' }));
+});
+
+
+test('CDL exception excludes inert, select and frameset contexts', () => {
+  for (const tag of ['select', 'option', 'optgroup', 'template', 'frameset']) {
+    for (const html of [
+      '<' + tag + '><footer>' + CDL_HOME_LINK + '</footer></' + tag + '>',
+      '<footer><' + tag + '>' + CDL_HOME_LINK + '</' + tag + '></footer>',
+    ]) {
+      assert.equal(maskTrustedCdlHomeLink(html), html, tag);
+      assert.throws(() => inspectArtifactFiles({ 'index.html': html }), /ARTIFACT_POLICY/, tag);
+    }
+  }
+});
+
+
+test('CDL exception fails closed on ambiguous comments, CDATA and scripting modes', () => {
+  for (const prefix of [
+    '<footer><![CDATA[> </footer> ]]>',
+    '<footer><!--> </footer> -->',
+    '<footer><!-- comment --!> </footer> -->',
+    '<footer><noscript></footer></noscript>',
+    '<html><body><noscript><main></noscript><footer>',
+  ]) {
+    const html = prefix + CDL_HOME_LINK;
+    assert.equal(maskTrustedCdlHomeLink(html), html);
+    assert.throws(() => inspectArtifactFiles({ 'index.html': html }), /ARTIFACT_POLICY/);
+  }
+  const ordinary = '<footer><!-- Ordinary footer note -->' + CDL_HOME_LINK + '</footer>';
+  assert.equal(maskTrustedCdlHomeLink(ordinary), ordinary.replace(CDL_HOME_LINK, ''));
+});
+
+test('CDL exception requires the direct authored document footer path', () => {
+  for (const html of [
+    '<main><footer></main>' + CDL_HOME_LINK,
+    '<svg><footer></svg>' + CDL_HOME_LINK,
+    '<footer><svg></footer></svg>' + CDL_HOME_LINK,
+    '<a><footer>' + CDL_HOME_LINK + '</footer></a>',
+    '<table><footer>' + CDL_HOME_LINK + '</footer></table>',
+    '<html><body><div/><footer>' + CDL_HOME_LINK + '</footer></body></html>',
+    '<html><body><p><footer>' + CDL_HOME_LINK + '</footer></body></html>',
+  ]) {
+    assert.equal(maskTrustedCdlHomeLink(html), html);
+    assert.throws(() => inspectArtifactFiles({ 'index.html': html }), /ARTIFACT_POLICY/);
+  }
 });
