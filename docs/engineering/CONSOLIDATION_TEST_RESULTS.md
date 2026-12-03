@@ -40,7 +40,7 @@ PR250 remains DRAFT and unmerged; independent Tier C, recorded owner authorizati
 ---
 
 ## 2026-11-23 UTC — PR250 native EIP-1271 negative control published, not executed
-[Details](docs/engineering/PR250_EIP1271_TRANSPORT_NEGATIVE_CONTROL_20261123.md): source head `d75d2a00d4cfdd83fd681c361eefce69bc91c617`, exactly one test harness path changed, full blob readback `d0921a48ac0722511eb18e2fc405c20be5c26b1a`. Parse-only V8 async wrapper succeeded after excluding module imports; this is **not** Node/Anvil/Forge runtime execution. No new local RED, GREEN or hosted CI pass reported. PR249 11/11 prior-source success remains valid for PR249 **only**, not the child. Await PR250 actual current-source native/CI, case-specific validation, Tier C review and owner authorization. No product change/main merge/funds/release.
+[Details](PR250_EIP1271_TRANSPORT_NEGATIVE_CONTROL_20261123.md): source head `d75d2a00d4cfdd83fd681c361eefce69bc91c617`, exactly one test harness path changed, full blob readback `d0921a48ac0722511eb18e2fc405c20be5c26b1a`. Parse-only V8 async wrapper succeeded after excluding module imports; this is **not** Node/Anvil/Forge runtime execution. No new local RED, GREEN or hosted CI pass reported. PR249 11/11 prior-source success remains valid for PR249 **only**, not the child. Await PR250 actual current-source native/CI, case-specific validation, Tier C review and owner authorization. No product change/main merge/funds/release.
 
 ---
 
