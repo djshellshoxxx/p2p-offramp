@@ -488,6 +488,45 @@ test('reads retry through read-retry; sends never retry; integrity failures rema
   close(integrityEnv);
 });
 
+for (const status of ['success', 'reverted']) {
+  for (const blockNumber of [null, '0', '3']) {
+    test(`${status} receipt cannot authorize a transaction body at ${blockNumber ?? 'pending'} instead of its receipt block`, async () => {
+      const env = await setup();
+      try {
+        const prepared = val(await env.life.prepare(status === 'success' ? fund() : fund({ call: { to: ESCROW, data: REVERTS, value: '0' } })));
+        val(await env.life.submit(prepared)); env.chain.mine(2); env.chain.finalized = 2;
+        const pending = await stored(env, prepared.intentId), native = env.chain.reader();
+        let inconsistent = true;
+        env.life.dispose();
+        env.life = createEvmTxLifecycle({ journal: env.journal, reader: { ...native, transaction: async (...args) => {
+          const result = await native.transaction(...args);
+          return inconsistent && result.ok && result.value ? ok({ ...result.value, blockNumber }) : result;
+        } }, wallet: env.wallet.request, policy, retry });
+        await env.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: 1 });
+
+        err(await env.life.reconcile(prepared.intentId), 'INTEGRITY_FAILURE');
+        assert.deepEqual(await stored(env, prepared.intentId), pending, 'contradictory evidence cannot rewrite the durable intent');
+        assert.equal(env.journal.isTerminalVerified(prepared.intentId), false);
+        const next = status === 'success'
+          ? fund({ action: 'release', expectedEscrowState: 'funded', call: { to: ESCROW, data: NOOP, value: '0' } }) : fund();
+        err(await env.life.prepare(next), 'CONFLICT', 'the unresolved intent retains its reservation');
+        assert.equal(val(await env.journal.list()).length, 1);
+
+        inconsistent = false;
+        const accepted = await outcome(env, prepared.intentId);
+        assert.equal(accepted.outcome, status === 'success' ? 'finalized' : 'reverted');
+        assert.equal(env.journal.isTerminalVerified(prepared.intentId), true, 'matching native inclusion still qualifies');
+        inconsistent = true;
+        err(await env.life.reconcile(prepared.intentId), 'INTEGRITY_FAILURE');
+        assert.equal(env.journal.isTerminalVerified(prepared.intentId), false, 'a later contradiction revokes prior terminal authority');
+        err(await env.life.prepare(next), 'INTEGRITY_FAILURE', 'a terminal label alone cannot release the reservation');
+        assert.equal(val(await env.journal.list()).length, 1);
+        assert.equal(env.wallet.sends, 1, 'qualification and failed preparation never resend');
+      } finally { close(env); }
+    });
+  }
+}
+
 test('lifecycle journal transitions are validated: no backwards, no hash rewrite, terminal is final', async () => {
   const env = await setup(), prepared = val(await env.life.prepare(fund())), sent = val(await env.life.submit(prepared));
   err(await env.journal.observe(prepared.intentId, { state: 'prepared', hash: null }), 'CONFLICT');
@@ -691,12 +730,14 @@ test('D9 restored cancelled releases require finalized exact-nonce evidence befo
           if (hash !== sent.hash || !result.ok || result.value === null) return result;
           if (proof === 'missing-body') return ok(null);
           if (proof === 'wrong-account') return ok({ ...result.value, from: OTHER });
+          if (proof === 'pending-body') return ok({ ...result.value, blockNumber: null });
+          if (proof === 'wrong-body-height') return ok({ ...result.value, blockNumber: '999' });
           return proof === 'wrong-nonce' ? ok({ ...result.value, nonce: '999' }) : result;
         },
       };
     };
     const sends = env.wallet.sends;
-    for (proof of ['unfinalized', 'wrong-chain', 'wrong-account', 'wrong-nonce', 'missing-hash', 'missing-receipt', 'missing-body', 'noncanonical-receipt']) {
+    for (proof of ['unfinalized', 'wrong-chain', 'wrong-account', 'wrong-nonce', 'missing-hash', 'missing-receipt', 'missing-body', 'noncanonical-receipt', 'pending-body', 'wrong-body-height']) {
       env.chain.finalized = proof === 'unfinalized' ? fundingFinality : env.chain.latest().number;
       await start(env);
       if (proof === 'missing-hash') {

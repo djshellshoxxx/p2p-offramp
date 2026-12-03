@@ -64,6 +64,20 @@ test('hostile or failing provider output becomes fixed typed errors with no copi
   assert.equal((await createEip1193ChainReader({ request: provider().request, escrow: ESCROW }).chainId(aborted.signal)).error.code, 'CANCELLED');
 });
 
+test('blockHashAt rejects a header whose height differs from the requested receipt block', async () => {
+  for (const number of ['0x0', '0x2']) {
+    const p = provider({ eth_getBlockByNumber: ([tag]) => {
+      assert.equal(tag, '0x1'); return { number, hash: H };
+    } });
+    const reader = createEip1193ChainReader({ request: p.request, escrow: ESCROW });
+    const result = await reader.blockHashAt('1', signal);
+    assert.equal(result.ok, false); assert.equal(result.error.code, 'INTEGRITY_FAILURE');
+    assert.deepEqual(p.calls, ['eth_getBlockByNumber'], 'a mismatched header gets no fallback');
+  }
+  const missing = createEip1193ChainReader({ request: provider({ eth_getBlockByNumber: null }).request, escrow: ESCROW });
+  assert.deepEqual(await missing.blockHashAt('1', signal), { ok: true, value: null }, 'an absent header remains unknown');
+});
+
 test('escrow observations reject a changed, missing or wrong-height anchor after the state read', async () => {
   for (const after of [null, { number: '0x10', hash: `0x${'13'.repeat(32)}` }, { number: '0x11', hash: H }]) {
     let stateRead = false;
