@@ -13,7 +13,7 @@ import { EvmChainReader, type LiveAnchor } from '../../../../packages/chain-evm/
 import { EvmWalletAdapter, createEvmPeerAcceptancePorts, createEip1193ChainReader, escrowCallFor, evmTermsFromReviewed, evmTermsHash,
   peerAcceptanceTypedData, type Eip1193Provider, type WalletSession, type EvmPeerPorts, type PeerAcceptanceV1 } from '../../../../packages/wallet/localnet.ts';
 import { createLocalNobleNostrProvider, createRelayEventCrypto } from '../../../../packages/nostr-crypto/index.ts';
-import { createRelayPool, createOrderBook, createAdEvent, AD_KIND, type RelayPool, type OrderBook, type NostrEvent, type RelayConnector } from '../../../../packages/relay/index.ts';
+import { createRelayPool, createOrderBook, createAdEvent, AD_KIND, DELETION_KIND, type RelayPool, type OrderBook, type NostrEvent, type RelayConnector } from '../../../../packages/relay/index.ts';
 import { createTermsExchange, adBookKey, type TermsExchange, type SentMessage, type SessionView } from '../../../../packages/exchange/index.ts';
 import { createDurableTradeChat, encodeMessage, type DurableTradeChat } from '../../../../packages/messaging/index.ts';
 import type { LocalnetConfig } from './config.ts';
@@ -295,7 +295,10 @@ export class LocalnetController {
     this.#route = createLocalnetRelayRoute(this.#config.relayUrl, () => this.#current(epoch), this.#options.connectRelay);
     this.#pool = createRelayPool({ broker: this.#route.broker, relays: [LOCALNET_RELAY_ENDPOINT], connect: this.#route.connect,
       verifier: this.#eventCrypto, nowSeconds: this.#seconds, maxRelays: 2, onStatus: status => { if (this.#current(epoch)) { this.#relay = status[0]?.state ?? 'closed'; this.#emit(); } } });
-    value(this.#pool.subscribe([{ kinds: [AD_KIND], '#t': ['p2p-offramp-ad-v1'], since: Math.max(0, this.#seconds() - 3600), limit: 50 }], {
+    value(this.#pool.subscribe([
+      { kinds: [AD_KIND], '#t': ['p2p-offramp-ad-v1'], since: Math.max(0, this.#seconds() - 3600), limit: 50 },
+      { kinds: [DELETION_KIND], '#k': [String(AD_KIND)], since: Math.max(0, this.#seconds() - 3600), limit: 50 },
+    ], {
       onEvent: event => { if (!this.#current(epoch)) return; this.#book!.ingest(event); this.#emit(); },
     }));
     value(this.#pool.subscribe([{ kinds: [1059], '#p': [this.#publicKey!], since: Math.max(0, this.#seconds() - 250_000), limit: 100 }], {
