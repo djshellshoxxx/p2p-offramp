@@ -1,3 +1,63 @@
+# Engineering checkpoint — December 2, 2026 Pacific
+
+This dated checkpoint records the current engineering iteration. The older task
+ledger below is preserved as historical evidence; its status labels are not the
+current integration queue.
+
+## Verified source work and integration
+
+| Work | Exact evidence | State |
+| --- | --- | --- |
+| G12 consistent inclusion evidence | `a716fb7cf37ff6ee1a4c7606684967b0644cd1dd`: transaction/receipt block-number equality in normal reconciliation and same-nonce exclusion; numbered RPC headers must match the requested height. | Implemented and independently reviewed; dedicated branch `codex/lifecycle-evidence-consistency-20261202`, pending current-target hosted checks and D8 Tier C written owner approval in the PR. |
+| Lab-output ignore repair | [PR #259](https://github.com/djshellshoxxx/p2p-offramp/pull/259), merged as `976ed3a5a4249029d5c8a44786fc6097a471044a`; final tree equals the qualified source, with ordered parents verified. | Integrated after independent source/Git fixture review, 14 successful checks and successful Snyk. Original branch retained. |
+| Consolidation evidence links | [PR #245](https://github.com/djshellshoxxx/p2p-offramp/pull/245), repair `999ff790628bd3b3110b3820981a79836af48032`, synchronized head `5d961643793388b534e6d3750fc6d03df2e9b79f`. | Nine links repaired on the existing branch; 204 relative targets, six JSON files, 137 ancestor entries and 678 historical blob identities independently checked. Fresh hosted qualification pending. |
+| Settings endpoint details | [PR #291](https://github.com/djshellshoxxx/p2p-offramp/pull/291), reviewed head `502e6865fe975cad1bc744563378d0fd259d0e67`. | No actionable finding in the bounded review; 33 focused tests, four typechecks and boundaries passed. D8 named CodeRabbit/Qodo review and current-target qualification remain separate. |
+
+## Executed checks and limits
+
+- Original main `3520af88c6a4b687b1bd469c5ce80ac63fd55714`: full Node
+  suite **2,515 passed, 0 failed, 1 Foundry-dependent skip**; four TypeScript
+  configurations, all 32 Python specification tests, 173-document specification
+  audit, import boundaries, 58 build-policy tests and default static build passed.
+- G12 author regression: **0/8 before, 8/8 after**; affected maintained selection
+  **81/81 passed** with zero skips. A separate reviewer independently reproduced
+  **0/7 before, 7/7 after** using unchanged assertions and reran **81/81** maintained
+  cases. These overlapping selections are not additive full-suite counts.
+- The G12 tests preserve durable intent bytes and reservations, revoke stale
+  terminal authority, admit subsequently consistent evidence, and perform no
+  additional send. Existing encrypted fresh-key restore and D9 cases also pass.
+- Full combined-source Node and additional local checks are pending at this
+  checkpoint. A started command or partial log is not a pass; consult the PR for
+  later exact-source completion. Earlier green checks do not qualify later heads.
+- Local native browser launch failed because `/usr/bin/chromium` is a wrapper
+  whose binary is absent; the pinned Playwright download returned HTTP 403.
+  No local browser/device pass is claimed. Hosted browser/native evidence remains
+  required. CLI Git push lacked credentials; the connected GitHub API published
+  the documentation repair with exact tree equality and a non-forced expected-head
+  update.
+
+## Ownership, gates and next execution
+
+The G12 author and independent reviewer have completed their assigned scopes.
+The root coordinator owns publication and qualification of the G12 branch and
+existing PR #245. A separate worker is reviewing the existing G12 specification
+PR #293; do not redo or replace that one-file candidate. Settings #291, Solana
+funding #290, frozen migration #281 and demo #295 retain their separate owners and
+gates. Do not infer approval for migration or optional/default activation.
+
+**Next worker prompt:** Refresh main, these exact PR heads, checks and ownership.
+Finish current-source qualification of the two inclusion guards and numbered
+header guard; preserve the independent red/green evidence and all D9 recovery
+assertions. Merge only when the applicable D8 gates are satisfied. Continue the
+existing documentation consolidation after its repaired links and current-target
+checks pass; reconcile source PRs only after proving ancestor containment. Prioritize
+new reproducible core defects over further inventory-only commits. Keep
+`ReleaseEnabled=0`, the default empty network allowlist, external-wallet spending
+authority, original funded exits and archived optional work intact. Do not deploy,
+use real funds, invent trust roots, force-push or discard unique branches.
+
+---
+
 # Autonomous task ledger — 2026-10-31
 
 November 16 D1 continuation: [candidate EOA proof contract](../docs/integration/peer-acceptance-v1-candidate.md)

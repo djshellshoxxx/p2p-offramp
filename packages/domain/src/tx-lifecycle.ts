@@ -369,7 +369,8 @@ class EvmLifecycle implements EvmTxLifecycle {
         }
         if (receipt !== null) {
           const tx = await read(s => this.#reader.transaction(knownHash, s));
-          if (tx === null || tx.hash !== knownHash || lower(tx.from) !== account || tx.to === null || lower(tx.to) !== request.to || !DECIMAL.test(tx.nonce) ||
+          // The receipt and body must describe the same inclusion, not a pending or differently mined view.
+          if (tx === null || tx.blockNumber !== receipt.blockNumber || tx.hash !== knownHash || lower(tx.from) !== account || tx.to === null || lower(tx.to) !== request.to || !DECIMAL.test(tx.nonce) ||
             BigInt(tx.nonce) !== nonce || lower(tx.input) !== request.data || tx.value !== request.value) return stop('INTEGRITY_FAILURE');
         }
       }
@@ -467,7 +468,7 @@ class EvmLifecycle implements EvmTxLifecycle {
       const receiptBlock = receipt.blockNumber;
       if (await read(s => this.#reader.blockHashAt(receiptBlock, s)) !== receipt.blockHash) continue;
       const tx = await read(s => this.#reader.transaction(otherHash, s));
-      if (tx === null || tx.hash !== otherHash || lower(tx.from) !== account || !DECIMAL.test(tx.nonce) || BigInt(tx.nonce) !== nonce) continue;
+      if (tx === null || tx.blockNumber !== receiptBlock || tx.hash !== otherHash || lower(tx.from) !== account || !DECIMAL.test(tx.nonce) || BigInt(tx.nonce) !== nonce) continue;
       return true;
     }
     return false;

@@ -73,7 +73,11 @@ export function createEip1193ChainReader(options: Eip1193ChainReaderOptions) {
   return Object.freeze({
     chainId: (signal: AbortSignal) => read(signal, async () => quantity(await call('eth_chainId', []))),
     head: (tag: 'latest' | 'finalized', signal: AbortSignal) => read(signal, () => block(tag)),
-    blockHashAt: (number: string, signal: AbortSignal) => read(signal, async () => (await block(hex(number)))?.hash ?? null),
+    blockHashAt: (number: string, signal: AbortSignal) => read(signal, async () => {
+      const header = await block(hex(number));
+      if (header !== null && header.number !== number) return corrupt();
+      return header?.hash ?? null;
+    }),
     transactionCount: (account: string, tag: 'latest' | 'pending', signal: AbortSignal) =>
       read(signal, async () => quantity(await call('eth_getTransactionCount', [address(account), tag]))),
     transaction: (txHash: string, signal: AbortSignal) => read(signal, async () => {
