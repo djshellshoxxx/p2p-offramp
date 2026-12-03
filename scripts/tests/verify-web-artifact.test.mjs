@@ -5,17 +5,18 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { scanBuild, SYNTHETIC_MARKERS } from '../../apps/web/scripts/build.mjs';
+import { scanBuild, SYNTHETIC_MARKERS, PUBLIC_DEMO_ENTRY, PUBLIC_DEMO_FORMAT } from '../../apps/web/scripts/build.mjs';
 import { TESTNET_TRUST_FORMAT } from '../../apps/web/scripts/testnet-trust.mjs';
+import { buildOfflineContentPolicy } from '../../packages/security/src/content-policy.ts';
 import { parseVerifyArgs, verifyWebArtifact } from '../verify-web-artifact.mjs';
 
 const cli = fileURLToPath(new URL('../verify-web-artifact.mjs', import.meta.url));
 const MIT = 'Permission is hereby granted, free of charge';
-const FLAGS = { default: {}, demo: { syntheticDemo: true }, testnet: { testnet: true } };
+const FLAGS = { default: {}, demo: { syntheticDemo: true }, 'pages-demo': { syntheticDemo: true, publicDemo: true }, testnet: { testnet: true } };
 
 /** Build a directory for `contentMode`, plus an independently retained reference whose flags are rewritten by `claim`. */
 async function artifact(t, contentMode, claim = contentMode) {
-  const js = contentMode === 'demo' ? `export const id = ${JSON.stringify(SYNTHETIC_MARKERS[0])};\n`
+  const js = contentMode === 'demo' || contentMode === 'pages-demo' ? `export const id = ${JSON.stringify(SYNTHETIC_MARKERS[0])};\n`
     : contentMode === 'testnet' ? `export const trust = ${JSON.stringify({ format: TESTNET_TRUST_FORMAT })};\n` : 'export const app = 1;\n';
   const base = await mkdtemp(join(tmpdir(), 'p2p-verify-mode-'));
   t.after(() => rm(base, { recursive: true, force: true }));
@@ -29,10 +30,16 @@ async function artifact(t, contentMode, claim = contentMode) {
     'core-graph-document.json': JSON.stringify({ version: 1, modules: [] }),
     'core-graph-worker.json': JSON.stringify({ version: 1, modules: [] }),
   };
+  if (contentMode === 'pages-demo') {
+    files['core-graph-document.json'] = JSON.stringify({ version: 1, modules: [{ path: PUBLIC_DEMO_ENTRY, sha256: '0'.repeat(64) }] });
+    files['public-demo.json'] = JSON.stringify({ format: PUBLIC_DEMO_FORMAT, profile: 'pages-demo', ReleaseEnabled: 0, simulatedFunds: true, walletConnections: false });
+    files['content-policy.json'] = JSON.stringify({ ...buildOfflineContentPolicy({ version: 1, releaseId: 'local-development', delivery: 'meta' }), ReleaseEnabled: 0, releaseAcceptance: false });
+    files['index.html'] = files['index.html'].replace('<head>', `<head><meta http-equiv="Content-Security-Policy" content="${JSON.parse(files['content-policy.json']).csp}">`);
+  }
   for (const [path, contents] of Object.entries(files)) await writeFile(join(source, path), contents);
   const evidence = await scanBuild(source, FLAGS[contentMode]);
   // A forged reference claims other flags; the asset hashes stay consistent so only the mode differs.
-  const text = JSON.stringify({ ...evidence, syntheticDemo: claim === 'demo', testnet: claim === 'testnet' }, null, 2) + '\n';
+  const text = JSON.stringify({ ...evidence, syntheticDemo: claim === 'demo' || claim === 'pages-demo', publicDemo: claim === 'pages-demo', testnet: claim === 'testnet' }, null, 2) + '\n';
   await writeFile(join(source, 'local-build-evidence.json'), text);
   await cp(source, directory, { recursive: true });
   await writeFile(reference, text);
@@ -40,13 +47,23 @@ async function artifact(t, contentMode, claim = contentMode) {
 }
 
 test('each mode verifies an artifact whose content and retained reference both match it', async t => {
-  for (const mode of ['default', 'demo', 'testnet']) {
+  for (const mode of ['default', 'demo', 'pages-demo', 'testnet']) {
     const { directory, reference } = await artifact(t, mode);
     const result = await verifyWebArtifact(directory, reference, { mode });
     assert.equal(result.mode, mode);
-    assert.equal(result.syntheticDemo, mode === 'demo');
+    assert.equal(result.syntheticDemo, mode === 'demo' || mode === 'pages-demo');
+    assert.equal(result.publicDemo, mode === 'pages-demo');
     assert.equal(result.testnet, mode === 'testnet');
   }
+});
+
+test('a public presentation cannot be relabelled as the legacy demo or published using its reference', async t => {
+  const pages = await artifact(t, 'pages-demo');
+  await assert.rejects(verifyWebArtifact(pages.directory, pages.reference, { mode: 'demo' }), /BUILD_MODE_MISMATCH/);
+  const mislabelled = await artifact(t, 'pages-demo', 'demo');
+  await assert.rejects(verifyWebArtifact(mislabelled.directory, mislabelled.reference, { mode: 'demo' }), /PUBLIC_DEMO_IN_OTHER_BUILD/);
+  const legacy = await artifact(t, 'demo', 'pages-demo');
+  await assert.rejects(verifyWebArtifact(legacy.directory, legacy.reference, { mode: 'pages-demo' }), /PUBLIC_DEMO_DATA_MISSING/);
 });
 
 test('the default mode is strict when none is given', async t => {
@@ -85,7 +102,7 @@ test('an unknown or non-string programmatic mode is refused', async t => {
 test('parseVerifyArgs accepts exactly one known mode flag and two paths', () => {
   const d = 'pages', r = 'retained.json';
   assert.deepEqual(parseVerifyArgs([d, r]), { directory: d, referenceFile: r, mode: 'default' });
-  for (const mode of ['default', 'demo', 'testnet']) {
+  for (const mode of ['default', 'demo', 'pages-demo', 'testnet']) {
     assert.deepEqual(parseVerifyArgs([`--${mode}`, d, r]), { directory: d, referenceFile: r, mode });
   }
   // A flag may follow the paths: every token starting with '-' is a flag, so the position is unambiguous.
