@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { readClock, getBalance, getAccount, decodeEscrow } from '../contracts/solana/localnet/driver.mjs';
 import { waitSolana } from './lib/solana-localnet-fixture.mjs';
 import { startSolanaBrowserFixture, waitSolanaBrowser as until } from './lib/solana-localnet-browser-fixture.mjs';
+import { assertPayoutJournalTerminal, withSolanaPayoutDiagnostics } from './lib/solana-localnet-payout-diagnostics.mjs';
 
 const PASS = 'synthetic local Solana browser profile passphrase', NEW_PASS = 'fresh synthetic Solana recovery profile passphrase';
 const checks = [], began = Date.now();
@@ -33,11 +34,15 @@ async function connect(id) {
   await card(id).getByRole('button', { name: 'Connect seller wallet', exact: true }).click();
   await until(async () => await fixture.page.locator('main').getAttribute('data-wallet-trade') === id, 'explicit role wallet connection'); await idle();
 }
-async function prepare(id, action, rebuild = false) {
+async function prepare(id, action, rebuild = false, markStage = () => {}) {
   if (action === 'release') await card(id).getByRole('checkbox').check();
   const name = rebuild ? `Review a new ${action} after this definitive drop` : action === 'payout' ? 'Review separate payout' : `Review ${action}`;
   const before = fixture.chain.summary.appSends.length, prompts = fixture.prompts.length;
-  await card(id).getByRole('button', { name, exact: true }).click(); await review().waitFor(); await idle();
+  markStage('payout-click');
+  await card(id).getByRole('button', { name, exact: true }).click();
+  markStage('review-visible'); await review().waitFor();
+  markStage('ui-acknowledgement'); await idle();
+  markStage('review-assertions');
   assert.equal(fixture.chain.summary.appSends.length, before); assert.equal(fixture.prompts.length, prompts);
   const field = label => review().locator('dt').filter({ hasText: new RegExp(`^${label}$`) }).evaluate(node => node.nextElementSibling.textContent);
   assert.equal(await field('Network genesis'), fixture.chain.summary.genesisHash);
@@ -59,6 +64,15 @@ async function settled(id, state, paidOut, intentId = null) {
 }
 async function noAutomaticSend(beforeSends, beforePrompts) {
   await refresh(); assert.equal(fixture.chain.summary.appSends.length, beforeSends); assert.equal(fixture.prompts.length, beforePrompts);
+}
+async function preparePayout(id, scenario, precedingAction, expectedIntentId) {
+  await withSolanaPayoutDiagnostics({ fixture, tradeId: id, scenario, precedingAction }, async markStage => {
+    // Keep the original direct click and its 45-second timeout. Extra refresh/retry here could
+    // reconcile away the disabled-control failure that this diagnostic is intended to observe.
+    await prepare(id, 'payout', false, markStage);
+    markStage('journal-assertions');
+    assertPayoutJournalTerminal((await fixture.vault()).intents, id, precedingAction, expectedIntentId);
+  });
 }
 
 try {
@@ -210,31 +224,22 @@ try {
   assert.equal(await getBalance(chain.rpc, chain.buyer, 'finalized'), buyerBefore, 'release alone changes state without paying');
   // A released finalized escrow snapshot is not proof that the release intent has settled.
   // Use only the existing explicit refresh and guarded payout eligibility; never force enable.
-  try {
+  await withSolanaPayoutDiagnostics({ fixture, tradeId: ids.release, scenario: 'initial-release',
+    stage: 'readiness-wait', precedingAction: 'release' }, async markStage => {
     await until(async () => {
       await refresh();
       return await card(ids.release).getByRole('button', { name: 'Review separate payout', exact: true }).isEnabled();
     }, 'separate payout admission after finalized release and terminal journal reconciliation', 150000, 1000);
-  } catch (error) {
-    const observed = (await fixture.vault()).intents.filter(intent => intent.binding.tradeId === ids.release)
-      .map(intent => ({ action: intent.action, state: intent.state }));
-    console.error('payout admission diagnostic (no keys or signatures):', JSON.stringify({
-      chainState: await card(ids.release).getAttribute('data-chain-state'),
-      paidOut: await card(ids.release).getAttribute('data-paid-out'),
-      walletTradeMatched: (await page.locator('main').getAttribute('data-wallet-trade')) === ids.release,
-      uiBusy: await page.locator('main').getAttribute('aria-busy'),
-      intents: observed,
-      conditions: await card(ids.release).locator('p').filter({ hasText: /^Payout condition:/ }).allTextContents(),
-    }));
-    throw error;
-  }
-  const releaseIntents = (await fixture.vault()).intents.filter(intent =>
-    intent.binding.tradeId === ids.release && intent.action === 'release');
-  assert.ok(releaseIntents.some(intent => intent.state === 'finalized'), 'release journal requires finalized evidence before payout');
-  assert.ok(releaseIntents.every(intent => ['finalized', 'failed', 'dropped', 'cancelled'].includes(intent.state)),
-    'payout admission must not bypass an unresolved release intent');
-  assert.equal(chain.summary.appSends.length, 2, 'read-only readiness refresh never broadcasts a second release');
-  await prepare(ids.release, 'payout'); await confirm(); await settled(ids.release, 'released', true);
+    markStage('journal-assertions');
+    const releaseIntents = (await fixture.vault()).intents.filter(intent =>
+      intent.binding.tradeId === ids.release && intent.action === 'release');
+    assert.ok(releaseIntents.some(intent => intent.state === 'finalized'), 'release journal requires finalized evidence before payout');
+    assert.ok(releaseIntents.every(intent => ['finalized', 'failed', 'dropped', 'cancelled'].includes(intent.state)),
+      'payout admission must not bypass an unresolved release intent');
+    assert.equal(chain.summary.appSends.length, 2, 'read-only readiness refresh never broadcasts a second release');
+  });
+  await preparePayout(ids.release, 'initial-release', 'release', chain.summary.appSends.at(-1).intentId);
+  await confirm(); await settled(ids.release, 'released', true);
   assert.equal(await getBalance(chain.rpc, chain.buyer, 'finalized'), buyerBefore + 100000000);
   assert.equal(chain.summary.appSends.length, 1 + 2);
   pass('reviewed release finalizes alone, then a separate reviewed payout transfers exact principal to the original buyer');
@@ -278,7 +283,8 @@ try {
   restored = await fixture.vault(); const replacement = restored.intents.find(r => r.replacementOf === uncertain.intentId);
   assert.equal(replacement.originProfileId, freshProfile); assert.notEqual(replacement.signature, uncertain.signature);
   assert.notEqual(replacement.message, uncertain.message); assert.equal(restored.intents.find(r => r.intentId === uncertain.intentId).originProfileId, originalProfile);
-  await prepare(ids.rebuild, 'payout'); await confirm(); await settled(ids.rebuild, 'released', true);
+  await preparePayout(ids.rebuild, 'replacement-after-recovery', 'release', replacement.intentId);
+  await confirm(); await settled(ids.rebuild, 'released', true);
   assert.equal(chain.summary.appSends.length, 1 + 5);
   pass('fresh-key restore preserves the unknown marker without resending; only finalized expiry and a new explicit review permit replacement');
 
@@ -300,7 +306,7 @@ try {
   assert.equal(releasedEscrow.termsHash, ids.absent); assert.equal(releasedAccount.lamports, fundedAccount.lamports);
   assert.equal(chain.summary.appSends.length, promotedSendsBefore + 1, 'finalized release observation sends nothing');
 
-  await prepare(ids.absent, 'payout'); await confirm();
+  await preparePayout(ids.absent, 'promoted-recovery', 'release', releaseSends[0].intentId); await confirm();
   const promotedSends = chain.summary.appSends.slice(promotedSendsBefore);
   assert.deepEqual(promotedSends.map(send => [send.tradeId, send.action, send.withheld]),
     [[ids.absent, 'release', false], [ids.absent, 'payout', false]]);
@@ -331,7 +337,8 @@ try {
   assert.deepEqual((await fixture.vault()).proposals, [savedProposal], 'real idle lock and explicit unlock retain the original proposal');
   const sellerBefore = await getBalance(chain.rpc, chain.seller, 'finalized');
   await prepare(ids.refund, 'refund'); await confirm(); await settled(ids.refund, 'refunded', false);
-  await prepare(ids.refund, 'payout'); await confirm(); await settled(ids.refund, 'refunded', true);
+  await preparePayout(ids.refund, 'refund', 'refund', chain.summary.appSends.at(-1).intentId);
+  await confirm(); await settled(ids.refund, 'refunded', true);
   // Each native single-signer transaction pays the real validator's fee; read those exact transaction metadata.
   const refundSends = chain.summary.appSends.filter(r => r.tradeId === ids.refund); assert.equal(refundSends.length, 2);
   let fees = 0;
