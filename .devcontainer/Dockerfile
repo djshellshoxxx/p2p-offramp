@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.6.0
 # Official linux/amd64 Node image manifest resolved from Docker Hub. Other
 # architectures are unsupported by this recipe's pinned Foundry/solc binaries.
 FROM node:24.19.0-bookworm@sha256:107ceb6ad85808049dccef12414bf17b08eceb299eaf755c0339dc5fc8958d6b
