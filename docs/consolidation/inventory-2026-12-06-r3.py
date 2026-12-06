@@ -32,11 +32,19 @@ for ref,tip in sorted(s0.items()):
   need((len(tipset-mainset),len(mainset-tipset))==(ah,bh),f'count xcheck {n}')
   plus=[l.split()[1] for l in g('cherry',base,tip).splitlines() if l.startswith('+')]
   if anc: need(ah==0 and mb==tip and not plus,f'invariant {n}')
+  # Empty non-merge commits (tree == single parent tree) have no patch-id: record separately,
+  # exclude from patch arithmetic. Any other commit lacking a patch-id is refused.
+  empty=[]
+  for c in plus:
+    par=g('rev-list','--parents','-n','1',c).split()[1:]
+    if len(par)==1 and g('rev-parse',c+'^{tree}')==g('rev-parse',par[0]+'^{tree}'): empty.append(c)
+  plus=[c for c in plus if c not in empty]
   pm={}
   if plus:
     for l in run(['patch-id','--stable'],inp=g('show','--format=commit %H',*plus)+'\n').stdout.splitlines(): p,c=l.split(); pm[c]=p
+  need(set(pm)==set(plus),f'missing patch-id for non-empty commit(s) in {n}: {sorted(set(plus)-set(pm))[:3]}')
   pids[n]=set(pm.values())
-  rows[n]=dict(branch=n,ref=ref,tip_sha=tip,is_ancestor_of_main=anc,merge_base=mb,ahead=ah,behind=bh,unmatched_commits=[{'commit':c,'patch_id':pm[c]} for c in plus],last_commit_date=g('log','-1','--format=%cs',tip),prs=prs.get(n,[]))
+  rows[n]=dict(branch=n,ref=ref,tip_sha=tip,is_ancestor_of_main=anc,merge_base=mb,ahead=ah,behind=bh,unmatched_commits=[{'commit':c,'patch_id':pm[c]} for c in plus],no_content_commits=empty,last_commit_date=g('log','-1','--format=%cs',tip),prs=prs.get(n,[]))
 for n,r in rows.items():
   ids=pids[n]
   if r['is_ancestor_of_main']: r['graph_patch_class']='ancestor-of-main'

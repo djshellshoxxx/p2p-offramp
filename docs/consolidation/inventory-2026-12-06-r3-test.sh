@@ -21,3 +21,13 @@ for opt in "" "-O"; do
   grep -q 'REFUSED: shallow' "$T/err" || { echo "FAIL wrong refusal ($opt)"; cat "$T/err"; exit 1; }
   echo "PASS shallow refused ${opt:-(normal)}"
 done
+# Divergent empty (no-content) commit: must not crash; recorded separately, excluded from patch arithmetic.
+git -c init.defaultBranch=main init -q "$T/e"; cd "$T/e"
+c a; git checkout -qb empty-side; git -c user.name=t -c user.email=t@t commit -q --allow-empty -m empty; git checkout -q main; c b
+git clone -q --mirror "$T/e" "$T/ebare"; git clone -q "file://$T/ebare" "$T/efull"; cd "$T/efull"; git fetch -q origin '+refs/heads/*:refs/remotes/origin/*'
+EM=$(git rev-parse origin/main); E=$(git rev-parse origin/empty-side)
+for opt in "" "-O"; do
+  python3 $opt "$GEN" "$T" "$T/e.json" "$EM" >/dev/null
+  python3 -c "import json,sys;d=json.load(open('$T/e.json'));r={b['branch']:b for b in d['branches']}['empty-side'];sys.exit(0 if r['unmatched_commits']==[] and r['no_content_commits']==['$E'] and r['graph_patch_class']=='patch-equivalent-candidate' else 1)"
+  echo "PASS empty commit ${opt:-(normal)}"
+done

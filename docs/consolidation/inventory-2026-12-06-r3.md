@@ -25,7 +25,7 @@ R1 and R2 were generated in a **shallow clone** (`git rev-parse --is-shallow-rep
 No closure, replay or reimplementation from these classes alone. Stacks, ownership, D7/D8 gates, held/archived lanes (#155 #263 #281 #287 #290 #295) and #184–#186 untouched.
 
 ## Generator
-`inventory-2026-12-06-r3.py` refuses with nonzero exit on any failed preflight or invariant via explicit checks (no `assert`), so `python -O` cannot skip them. Regression test: `inventory-2026-12-06-r3-test.sh`. The maintained `scripts/consolidation/branch-ledger.py` is unchanged and separate.
+`inventory-2026-12-06-r3.py` refuses with nonzero exit on any failed preflight or invariant via explicit checks (no `assert`), so `python -O` cannot skip them. Empty non-merge commits (tree equal to their single parent) go to `no_content_commits` and are excluded from patch arithmetic; any other commit without a patch-id is refused. R3 data predates this field: the original run would have raised on any such commit and completed, so the snapshot has none. Regression test: `inventory-2026-12-06-r3-test.sh`. The maintained `scripts/consolidation/branch-ledger.py` is unchanged and separate.
 
 ## Totals
 - unmatched-patches: 48
