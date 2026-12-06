@@ -2,18 +2,21 @@
 # prs3.tsv = gh api repos/<o>/<r>/pulls?state=all paged: number,state,merged,draft,head.ref,head.sha,base.ref,title (TSV). Requires full unshallowed clone.
 import subprocess as sp, json, sys, collections, datetime, os
 S,OUT,MAIN=sys.argv[1],sys.argv[2],sys.argv[3]
+def need(c,msg):
+  if not c: sys.exit('REFUSED: '+msg)
 def run(a,ok=(0,),inp=None):
   p=sp.run(['git',*a],capture_output=True,text=True,input=inp)
   if p.returncode not in ok: sys.exit(f'FAIL git {a[:3]} rc={p.returncode} {p.stderr[:200]}')
   return p
 g=lambda *a: run(a).stdout.strip()
 # preflight
-assert g('rev-parse','--is-shallow-repository')=='false','shallow'
-assert not g('replace','-l'),'replace refs'
-gd=g('rev-parse','--git-common-dir'); assert not (os.path.exists(f'{gd}/info/grafts') and open(f'{gd}/info/grafts').read().strip()),'grafts'
+need(g('rev-parse','--is-shallow-repository')=='false','shallow')
+need(not g('replace','-l'),'replace refs')
+gd=g('rev-parse','--git-common-dir')
+need(not (os.path.exists(f'{gd}/info/grafts') and open(f'{gd}/info/grafts').read().strip()),'grafts')
 def snap(): return dict(l.split(' ',1)[::-1] for l in g('for-each-ref','--format=%(objectname) %(refname)','refs/remotes/origin/').splitlines())
 s0=snap(); base=s0.pop('refs/remotes/origin/main'); s0.pop('refs/remotes/origin/HEAD',None)
-assert base==MAIN,f'main moved {base}'
+need(base==MAIN,f'main moved {base}')
 cap=datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 mainset=set(g('rev-list',base).split())
 prs=collections.defaultdict(list)
@@ -22,13 +25,13 @@ for l in open(f'{S}/prs3.tsv'):
 rows={};pids={}
 for ref,tip in sorted(s0.items()):
   n=ref[len('refs/remotes/origin/'):]
-  assert g('cat-file','-t',tip)=='commit'
+  need(g('cat-file','-t',tip)=='commit','check failed')
   anc=run(['merge-base','--is-ancestor',tip,base],ok=(0,1)).returncode==0
   mb=g('merge-base',tip,base); ah,bh=map(int,g('rev-list','--left-right','--count',f'{tip}...{base}').split())
   tipset=set(g('rev-list',tip).split()); 
-  assert (len(tipset-mainset),len(mainset-tipset))==(ah,bh),f'count xcheck {n}'
+  need((len(tipset-mainset),len(mainset-tipset))==(ah,bh),f'count xcheck {n}')
   plus=[l.split()[1] for l in g('cherry',base,tip).splitlines() if l.startswith('+')]
-  if anc: assert ah==0 and mb==tip and not plus,f'invariant {n}'
+  if anc: need(ah==0 and mb==tip and not plus,f'invariant {n}')
   pm={}
   if plus:
     for l in run(['patch-id','--stable'],inp=g('show','--format=commit %H',*plus)+'\n').stdout.splitlines(): p,c=l.split(); pm[c]=p
@@ -43,6 +46,6 @@ for n,r in rows.items():
     if sup: r['graph_patch_class']='patch-contained-candidate'; r['contained_in']=sorted(sup,key=lambda m:len(pids[m]))[:3]
     else: r['graph_patch_class']='unmatched-patches'
 s1=snap(); s1.pop('refs/remotes/origin/HEAD',None)
-assert s1.pop('refs/remotes/origin/main')==base and s1==s0,'refs drifted during run'
+need(s1.pop('refs/remotes/origin/main')==base and s1==s0,'refs drifted during run')
 json.dump(dict(snapshot=dict(captured_at=cap,base_ref='refs/remotes/origin/main',base_sha=base,main_reachable_commits=len(mainset),scope='all refs/remotes/origin/* except main and HEAD',branch_count=len(rows),git=g('version'),preflight='not shallow; no replace refs; no grafts; refs identical at start and end; strict git exit codes',invariants='ancestor => ahead 0, merge_base==tip, no unmatched commits; ahead/behind == rev-list set differences',note='graph_patch_class is graph/patch evidence only; semantic dispositions live in docs/consolidation/LEDGER.md'),branches=list(rows.values())),open(OUT,'w'),indent=1)
 print(cap,len(rows),collections.Counter(r['graph_patch_class'] for r in rows.values()))

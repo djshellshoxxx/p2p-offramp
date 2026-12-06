@@ -18,11 +18,14 @@ R1 and R2 were generated in a **shallow clone** (`git rev-parse --is-shallow-rep
 
 ## Classes (candidates only)
 - `ancestor-of-main`: `git merge-base --is-ancestor` true.
-- `patch-equivalent-candidate`: not ancestor; every commit patch-id-equal to one on main. Not proof of final-tree inclusion.
+- `patch-equivalent-candidate`: not ancestor; `git cherry` reports no unmatched non-merge patches. Does not prove all commits, merge resolutions or final tree are equivalent.
 - `patch-contained-candidate`: unmatched patch-ids all in another branch, which may be unmerged.
-- `unmatched-patches`: patch-ids nowhere else. Many already have historical dispositions in LEDGER.md; this is not a count of open work.
+- `unmatched-patches`: no **single** other branch contains all its unmatched patch-ids (ties broken lexically). It does NOT mean the patch-ids are absent elsewhere: 20/48 rows share some ids with other branches, and 5 share every id across several branches (`archive/semaphore-v4-research-20261128`, `claude/compassionate-turing-efv38b`, `claude/loving-einstein-xgzvdy-m0-s12-evidence`, `claude/loving-einstein-xgzvdy-s12-evidence`, `codex/semaphore-archival-intake-20261128`). Many rows already have historical dispositions in LEDGER.md; not a count of new work.
 
 No closure, replay or reimplementation from these classes alone. Stacks, ownership, D7/D8 gates, held/archived lanes (#155 #263 #281 #287 #290 #295) and #184–#186 untouched.
+
+## Generator
+`inventory-2026-12-06-r3.py` refuses with nonzero exit on any failed preflight or invariant via explicit checks (no `assert`), so `python -O` cannot skip them. Regression test: `inventory-2026-12-06-r3-test.sh`. The maintained `scripts/consolidation/branch-ledger.py` is unchanged and separate.
 
 ## Totals
 - unmatched-patches: 48
