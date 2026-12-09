@@ -538,4 +538,20 @@ test('G07 blocks split new URL(..., import.meta.url), window.Worker, CSS @import
   assert.equal(crossDrive.escaped, true, 'cross-drive Windows path must escape');
   const outsideDrive = importBoundaries.resolveLocalModule(winRoot, winImporter, '..\\..\\..\\..\\outside.ts', set);
   assert.equal(outsideDrive.escaped, true, 'traversal above Windows drive root must escape');
+
+  // Backslash sourceSet compatibility matching real Windows (sep === '\\') collectSources/astByPath keys
+  const winBackslashSet = new Set([
+    'C:\\repo\\apps\\web\\src\\helper.ts',
+    'C:\\repo\\apps\\web\\src\\dir.v1\\sub\\index.ts',
+  ]);
+  const backslashHelper = importBoundaries.resolveLocalModule(winRoot, winImporter, './helper.js', winBackslashSet, { pathSep: '\\' });
+  assert.equal(backslashHelper.escaped, undefined, `backslash sourceSet helper must resolve: ${JSON.stringify(backslashHelper)}`);
+  assert.equal(backslashHelper.path, 'C:\\repo\\apps\\web\\src\\helper.ts');
+  const backslashDir = importBoundaries.resolveLocalModule(winRoot, winImporter, './dir.v1/sub', winBackslashSet, { pathSep: '\\' });
+  assert.equal(backslashDir.escaped, undefined, `backslash sourceSet index must resolve: ${JSON.stringify(backslashDir)}`);
+  assert.equal(backslashDir.path, 'C:\\repo\\apps\\web\\src\\dir.v1\\sub\\index.ts');
+  const backslashCrossDrive = importBoundaries.resolveLocalModule(winRoot, winImporter, 'D:\\outside\\evil.ts', winBackslashSet, { pathSep: '\\' });
+  assert.equal(backslashCrossDrive.escaped, true);
+  const backslashOutside = importBoundaries.resolveLocalModule(winRoot, winImporter, '..\\..\\..\\..\\outside.ts', winBackslashSet, { pathSep: '\\' });
+  assert.equal(backslashOutside.escaped, true);
 });

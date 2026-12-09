@@ -20,6 +20,20 @@ const ALLOWED_VIRTUAL_MODULE_IDS = new Set([
 ]);
 const hasUnsafePathSyntax = value => /[\u0000-\u001f\u007f?#%]/.test(value);
 const caseInsensitive = pattern => new RegExp(pattern.source, 'i');
+function splitDrivePrefix(posixPath) {
+  const match = /^([A-Za-z]:)(\/.*)$/.exec(posixPath);
+  if (match) return { drive: match[1].toUpperCase(), path: match[2] };
+  return { drive: '', path: posixPath };
+}
+function toSplitPosix(value) {
+  const slash = value.replaceAll('\\', '/');
+  if (/^[A-Za-z]:(?:$|[^/])/.test(slash)) throw new Error('NON_CORE_MODULE');
+  const split = splitDrivePrefix(slash);
+  if (split.drive) return { drive: split.drive, path: posix.normalize(split.path) };
+  const resolvedSlash = resolve(value).replaceAll('\\', '/');
+  const resolvedSplit = splitDrivePrefix(resolvedSlash);
+  return { drive: resolvedSplit.drive, path: posix.normalize(resolvedSplit.path) };
+}
 export function offlinePolicy(delivery) {
   return buildOfflineContentPolicy({ version: 1, releaseId: 'local-development', delivery });
 }
@@ -101,7 +115,7 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
   if (solanaLocalnet !== null && (typeof solanaLocalnet !== 'object' || Object.getPrototypeOf(solanaLocalnet) !== Object.prototype || Object.keys(solanaLocalnet).join() !== 'rpcOrigin')) throw new Error('SOLANA_LOCALNET_PROFILE_INVALID');
   const solanaPolicy = level => buildSolanaLocalnetContentPolicy({ version: 1, releaseId: 'local-development', delivery: level, rpcOrigin: solanaLocalnet.rpcOrigin });
   const policy = solanaLocalnet ? solanaPolicy(delivery) : profile ? localnetPolicy(delivery, profile.relayOrigin) : offlinePolicy(delivery);
-  let viteRoot = resolve(repositoryRoot, 'apps/web');
+  let viteRoot = null;
   return {
     name: `p2p-offline-static-${worker ? 'worker' : 'document'}`,
     apply: 'build',
@@ -124,10 +138,12 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
       const modules = [];
       const admittedModulePaths = new Set();
       const rootResolved = resolve(repositoryRoot);
-      const rootPosix = posix.normalize(rootResolved.replaceAll('\\', '/'));
-      const viteRootResolved = resolve(viteRoot);
-      const viteRootPosix = posix.normalize(viteRootResolved.replaceAll('\\', '/'));
-      const htmlEntryRel = posix.relative(rootPosix, posix.normalize(resolve(viteRootResolved, 'index.html').replaceAll('\\', '/')));
+      const rootSplit = toSplitPosix(repositoryRoot);
+      const viteRootSplit = viteRoot !== null
+        ? toSplitPosix(viteRoot)
+        : { drive: rootSplit.drive, path: posix.resolve(rootSplit.path, 'apps/web') };
+      if (viteRootSplit.drive !== rootSplit.drive) throw new Error('NON_CORE_MODULE');
+      const htmlEntryRel = posix.relative(rootSplit.path, posix.resolve(viteRootSplit.path, 'index.html'));
       const stripQuery = id => {
         const queryIndex = id.indexOf('?');
         return queryIndex >= 0 ? id.slice(0, queryIndex) : id;
@@ -138,15 +154,19 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
         if (ALLOWED_VIRTUAL_MODULE_IDS.has(id)) return { virtual: true };
         if (id.startsWith('\0')) throw new Error('NON_CORE_MODULE');
         const clean = stripQuery(id);
-        if (hasUnsafePathSyntax(clean) || (sep === '/' && clean.includes('\\')) || !isAbsolute(clean)) {
+        const cleanIsAbs = isAbsolute(clean) || /^[A-Za-z]:[\\/]/.test(clean);
+        if (hasUnsafePathSyntax(clean) || (sep === '/' && clean.includes('\\')) || !cleanIsAbs) {
           throw new Error('NON_CORE_MODULE');
         }
         const cleanSlash = clean.replaceAll('\\', '/');
-        const cleanPosix = posix.normalize(cleanSlash);
-        if (cleanSlash !== cleanPosix) throw new Error('NON_CORE_MODULE');
-        const path = posix.relative(rootPosix, cleanPosix);
+        if (/^[A-Za-z]:(?:$|[^/])/.test(cleanSlash)) throw new Error('NON_CORE_MODULE');
+        const cleanSplit = splitDrivePrefix(cleanSlash);
+        if (cleanSplit.drive !== rootSplit.drive) throw new Error('NON_CORE_MODULE');
+        const cleanPosix = posix.normalize(cleanSplit.path);
+        if (cleanSplit.path !== cleanPosix) throw new Error('NON_CORE_MODULE');
+        const path = posix.relative(rootSplit.path, cleanPosix);
         if (isOptionalPackagePath(path)) throw new Error('NON_CORE_MODULE');
-        return { virtual: false, clean: cleanPosix, path };
+        return { virtual: false, clean: `${cleanSplit.drive}${cleanPosix}`, path };
       };
       const repositoryPath = id => {
         try {
@@ -158,7 +178,7 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
       };
       const qrDecoder = worker && [...this.getModuleIds()].some(id => repositoryPath(id) === QR_DECODER_ENTRY);
       if (qrDecoder && (profile !== null || solanaLocalnet !== null)) throw new Error('QR_DECODER_SCOPE');
-      let realRootPosix = null;
+      let realRootSplit = null;
       for (const id of this.getModuleIds()) {
         if (typeof id === 'string' && isOptionalPackagePath(id)) throw new Error('NON_CORE_MODULE');
         const info = this.getModuleInfo(id);
@@ -178,9 +198,10 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
           if (i === parts.length - 1) leafStat = entryStat;
         }
         if (!leafStat?.isFile()) throw new Error(qrDecoder ? `QR_DECODER_MODULE: ${path}` : 'NON_CORE_MODULE');
-        realRootPosix ??= posix.normalize((await realpath(rootResolved)).replaceAll('\\', '/'));
-        const realTargetPosix = posix.normalize((await realpath(clean)).replaceAll('\\', '/'));
-        const realRel = posix.relative(realRootPosix, realTargetPosix);
+        realRootSplit ??= toSplitPosix(await realpath(rootResolved));
+        const realTargetSplit = toSplitPosix(await realpath(clean));
+        if (realTargetSplit.drive !== realRootSplit.drive) throw new Error(qrDecoder ? `QR_DECODER_MODULE: ${path}` : 'NON_CORE_MODULE');
+        const realRel = posix.relative(realRootSplit.path, realTargetSplit.path);
         if (realRel !== path) throw new Error(qrDecoder ? `QR_DECODER_MODULE: ${path}` : 'NON_CORE_MODULE');
         if (qrDecoder) assertQrDecoderModule(realRel); else assertModuleAdmitted(realRel, profile !== null, solanaLocalnet !== null, worker);
         let source;
@@ -212,11 +233,18 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
           if (isOptionalPackagePath(rawOriginal)) throw new Error('NON_CORE_MODULE');
           if (hasUnsafePathSyntax(rawOriginal) || (sep === '/' && rawOriginal.includes('\\'))) throw new Error('NON_CORE_MODULE');
           const originalSlash = rawOriginal.replaceAll('\\', '/');
-          const resolvedPosix = isAbsolute(rawOriginal)
-            ? posix.normalize(originalSlash)
-            : posix.resolve(viteRootPosix, originalSlash);
-          if (isAbsolute(rawOriginal) && originalSlash !== resolvedPosix) throw new Error('NON_CORE_MODULE');
-          const rel = posix.relative(rootPosix, resolvedPosix);
+          if (/^[A-Za-z]:(?:$|[^/])/.test(originalSlash)) throw new Error('NON_CORE_MODULE');
+          const originalSplit = splitDrivePrefix(originalSlash);
+          const originalIsAbs = isAbsolute(rawOriginal) || originalSplit.drive !== '' || originalSlash.startsWith('/');
+          let resolvedPosix;
+          if (originalIsAbs) {
+            if (originalSplit.drive !== rootSplit.drive) throw new Error('NON_CORE_MODULE');
+            resolvedPosix = posix.normalize(originalSplit.path);
+            if (originalSplit.path !== resolvedPosix) throw new Error('NON_CORE_MODULE');
+          } else {
+            resolvedPosix = posix.resolve(viteRootSplit.path, originalSlash);
+          }
+          const rel = posix.relative(rootSplit.path, resolvedPosix);
           if (isOptionalPackagePath(rel)) throw new Error('NON_CORE_MODULE');
           if (qrDecoder) assertQrDecoderModule(rel);
           else assertModuleAdmitted(rel, profile !== null, solanaLocalnet !== null, worker);

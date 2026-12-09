@@ -340,6 +340,36 @@ test('staticBuildPlugin blocks split new URL(..., import.meta.url), CSS @import/
   };
   const okCtx = { getModuleIds: () => [], getModuleInfo: () => ({ isExternal: false }), emitFile() {} };
   await assert.rejects(staticBuildPlugin(root, 'meta', false).generateBundle.call(okCtx, {}, assetBundle), /NON_CORE_MODULE/);
+
+  // 6. Windows drive-prefixed repositoryRoot + viteRoot admits relative and matching-drive index.html while rejecting cross-drive and optional assets.
+  const winEmitted = [];
+  const winPlugin = staticBuildPlugin('C:\\repo', 'meta', false);
+  winPlugin.configResolved({ root: 'C:/repo/apps/web' });
+  const winCtx = { getModuleIds: () => [], getModuleInfo: () => ({ isExternal: false }), emitFile: file => { winEmitted.push(file); } };
+  await winPlugin.generateBundle.call(winCtx, {}, {
+    'index.html': { type: 'asset', fileName: 'index.html', originalFileNames: ['index.html', 'C:/repo/apps/web/index.html'], source: '<!doctype html><html><body></body></html>' },
+  });
+  assert.ok(winEmitted.some(file => file.fileName === 'core-graph-document.json'));
+  await assert.rejects(
+    winPlugin.generateBundle.call({ getModuleIds: () => [], getModuleInfo: () => ({ isExternal: false }), emitFile() {} }, {}, {
+      'index.html': { type: 'asset', fileName: 'index.html', originalFileNames: ['D:/outside/index.html'], source: '<!doctype html><html><body></body></html>' },
+    }),
+    /NON_CORE_MODULE/,
+  );
+  await assert.rejects(
+    winPlugin.generateBundle.call({ getModuleIds: () => [], getModuleInfo: () => ({ isExternal: false }), emitFile() {} }, {}, {
+      'assets/leak.css': { type: 'asset', fileName: 'assets/leak.css', originalFileNames: ['../../packages/stealth/style.css'], source: '.leak {}' },
+    }),
+    /NON_CORE_MODULE/,
+  );
+  const crossDrivePlugin = staticBuildPlugin('C:\\repo', 'meta', false);
+  crossDrivePlugin.configResolved({ root: 'D:/repo/apps/web' });
+  await assert.rejects(
+    crossDrivePlugin.generateBundle.call({ getModuleIds: () => [], getModuleInfo: () => ({ isExternal: false }), emitFile() {} }, {}, {
+      'index.html': { type: 'asset', fileName: 'index.html', originalFileNames: ['index.html'], source: '<!doctype html><html><body></body></html>' },
+    }),
+    /NON_CORE_MODULE/,
+  );
 });
 test('favorites and templates admit only the exact private Worker graph and never the document or broad barrel', async () => {
   const favorites = ['packages/personalization/favorites.ts', 'packages/personalization/src/favorites.ts', 'packages/personalization/src/trade-draft-store.ts', 'packages/personalization/templates.ts'];

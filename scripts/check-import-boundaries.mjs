@@ -2,7 +2,7 @@
 /** Static source-boundary checks. This does not prove runtime isolation or inspect arbitrary bundler transforms. */
 import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
-import { dirname, extname, isAbsolute, posix as pathPosix, relative, resolve, sep } from 'node:path';
+import { dirname, extname, isAbsolute, posix as pathPosix, relative, resolve, sep, win32 } from 'node:path';
 import { isMain } from './lib/is-main.mjs';
 import { OPTIONAL_PACKAGE_NAMES, isOptionalPackagePath } from './lib/optional-packages.mjs';
 import { API } from 'typescript/unstable/sync';
@@ -61,9 +61,10 @@ const ADVANCED_PACKAGES = new Set([
 ]);
 
 function posix(value) { return value.split(sep).join('/'); }
-function within(root, path) {
-  const rel = relative(root, path);
-  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
+function within(root, path, pathSep = sep) {
+  const pathApi = pathSep === '\\' ? win32 : { relative, isAbsolute };
+  const rel = pathApi.relative(root, path);
+  return rel === '' || (!rel.startsWith(`..${pathSep}`) && rel !== '..' && !pathApi.isAbsolute(rel));
 }
 function sourceKind(path) {
   if (PUBLIC_SIDE_ENTRIES.has(posix(path))) return { kind: 'package', name: posix(path).split('/')[1], facade: true };
@@ -237,7 +238,7 @@ function splitDrivePrefix(posixPath) {
   if (match) return { drive: match[1].toUpperCase(), path: match[2] };
   return { drive: '', path: posixPath };
 }
-export function resolveLocalModule(root, importer, specifier, sourceSet) {
+export function resolveLocalModule(root, importer, specifier, sourceSet, { pathSep = sep } = {}) {
   if (!specifier) return { external: true };
   const cleaned = cleanSpecifier(specifier);
   if (/^[a-zA-Z]:(?:$|[^/])/.test(cleaned)) return { escaped: true, path: cleaned, cleaned };
@@ -263,15 +264,18 @@ export function resolveLocalModule(root, importer, specifier, sourceSet) {
   if (relFromRoot !== '' && (relFromRoot === '..' || relFromRoot.startsWith('../') || pathPosix.isAbsolute(relFromRoot))) {
     return { escaped: true, path: `${rootSplit.drive}${rawPathPosix}`, cleaned };
   }
-  const raw = rootSplit.drive
-    ? `${rootSplit.drive}${rawPathPosix}`
-    : resolve(root, ...relFromRoot.split('/').filter(Boolean));
-  if (!rootSplit.drive && !within(root, raw)) return { escaped: true, path: raw, cleaned };
+  const resolveFn = pathSep === '\\' ? win32.resolve : resolve;
+  const extnameFn = pathSep === '\\' ? win32.extname : extname;
+  const useOsResolve = pathSep === '\\' || !rootSplit.drive;
+  const raw = useOsResolve
+    ? resolveFn(root, ...relFromRoot.split('/').filter(Boolean))
+    : `${rootSplit.drive}${rawPathPosix}`;
+  if (useOsResolve && !within(root, raw, pathSep)) return { escaped: true, path: raw, cleaned };
   // Bundlers and NodeNext resolve a JavaScript-extension specifier to its TypeScript source, so `./x.js` must be
   // followed into `x.ts` (and `.jsx`/`.mjs`/`.cjs` into `.tsx`/`.mts`/`.cts`); otherwise the graph walk would stop there.
-  const ext = extname(raw), base = raw.slice(0, raw.length - ext.length);
+  const ext = extnameFn(raw), base = raw.slice(0, raw.length - ext.length);
   const typescriptSiblings = SIBLING_EXTENSIONS.get(ext) ?? [];
-  const joinIndex = extension => rootSplit.drive ? `${raw}/index${extension}` : resolve(raw, `index${extension}`);
+  const joinIndex = extension => (useOsResolve ? resolveFn(raw, `index${extension}`) : `${raw}/index${extension}`);
   const candidates = ext
     ? [raw, ...typescriptSiblings.map(extension => base + extension)]
     : [...SOURCE_EXTENSIONS.map(extension => raw + extension), ...SOURCE_EXTENSIONS.map(joinIndex)];
