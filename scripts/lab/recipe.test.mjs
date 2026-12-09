@@ -26,6 +26,15 @@ test('lab permits only private frontend forwarding and no inferred native RPC fo
   for (const commands of Object.values(LAB_COMMANDS)) assert.ok(commands.every(([cmd, args]) => cmd === 'npm' && !args.some(value => /deploy|publish|sepolia:trade/.test(value))));
   await assert.rejects(runLab({ root: '/absent', mode: 'production' }), /LAB_UNSUPPORTED/);
 });
+test('devcontainer explicitly selects a stable frontend supporting remote checksums', async () => {
+  const docker = await readFile(new URL('../../.devcontainer/Dockerfile', import.meta.url), 'utf8');
+  assert.equal(docker.split(/\r?\n/, 1)[0], '# syntax=docker/dockerfile:1.6.0');
+  const adds = docker.split(/\r?\n/).filter(line => line.startsWith('ADD '));
+  assert.deepEqual(adds, [
+    'ADD --checksum=sha256:73640b01bd9ed29fdb4965085099371f8cf0dbbec3e2086cf54564efc4dcfe88 https://github.com/foundry-rs/foundry/releases/download/v1.5.1/foundry_v1.5.1_linux_amd64.tar.gz /tmp/p2p-foundry.tar.gz',
+    'ADD --checksum=sha256:f3e987dc6ecebd4bd350c48edcbc320b46cf9e3109bd3fc3d88f1acaf4c428f7 https://github.com/ethereum/solidity/releases/download/v0.8.30/solc-static-linux /opt/p2p-lab/bin/solc-0.8.30',
+  ]);
+});
 const STUB_RECIPE = Object.freeze({ version: 1, sourceCommit: 'a'.repeat(40), sourceDirty: false, chainIds: [31337] });
 // Deterministic per-command logs, so a later run that rewrote an earlier run's file would change its hash.
 const stubCommand = (failAt = 0) => {
