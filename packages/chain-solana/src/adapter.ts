@@ -13,8 +13,9 @@
  * `walletGeneration` has no Solana meaning (written as 0).
  *
  * Import (`fromLaneAIntent`) never trusts a stored terminal label: a marked record comes back `unknown` and is
- * reconciled from chain state, a signed-but-unmarked one comes back `signed` (possibly sent), a V1 record has no
- * provenance (origin UNKNOWN_ORIGIN, so it is never this profile's own never-sent preparation).
+ * reconciled from chain state, a signed-but-unmarked one comes back `signed` (possibly sent), an unmarked V2
+ * `failed`/`expired` record without a signature comes back `prepared`, and a V1 record has no provenance (origin
+ * UNKNOWN_ORIGIN, so it is never this profile's own never-sent preparation).
  */
 import { createCoreError, createOperationId } from '../../domain/index.ts';
 import { parseIntent, type CoreResult, type Intent, type IntentV2 } from '../../schemas/index.ts';
@@ -89,9 +90,15 @@ function preparedRequest(input: string): Record<string, unknown> {
 }
 function importedState(intent: Intent, signature: string | null, marker: number | null): SolanaIntentState {
   if (intent.state === 'prepared') return signature === null && marker === null ? 'prepared' : fail('INVALID_INPUT');
-  // A marked Solana intent without its signature can be settled only by expiry; the shared journal cannot write the
-  // signature with the marker today (Needs Lane A), so such a record is refused rather than misread.
-  if (signature === null) return fail('UNSUPPORTED_PROVIDER');
+  // A marked (or V1) Solana intent without its signature cannot be reconciled by signature today (Needs Lane A),
+  // so it is refused. Unmarked V2 failed/expired intents without a signature re-import as `prepared` for fresh
+  // local/expiry reconciliation without trusting the terminal label.
+  if (signature === null) {
+    if (intent.version === 2 && marker === null && (intent.state === 'failed' || intent.state === 'expired')) {
+      return 'prepared';
+    }
+    return fail('UNSUPPORTED_PROVIDER');
+  }
   return marker === null ? 'signed' : 'unknown';
 }
 
