@@ -1,6 +1,6 @@
 /** Offline engineering consistency only. Never semantic review or wiki publication. */
 import {lstat,open}from'node:fs/promises';
-import{constants}from'node:fs';
+import{constants,realpathSync}from'node:fs';
 import{execFileSync}from'node:child_process';
 import{createHash}from'node:crypto';
 import{resolve,dirname}from'node:path';
@@ -13,8 +13,10 @@ import{resolveTool}from'../lib/tool-path.mjs';
 /** Global link bound across all pages; per-page extraction stays at 128. */
 const MAX_LINKS_TOTAL=256;
 const ROOT=fileURLToPath(new URL('../../',import.meta.url)), sha=b=>createHash('sha256').update(b).digest('hex');
+const utf8=new TextDecoder('utf-8',{fatal:true});
 const refuse=()=>{throw Error('DOCS_STALE');
 };
+const decodeUtf8=bytes=>{try{return utf8.decode(bytes);}catch{return refuse();}};
 function exact(v,keys ) {
   if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).sort((left, right) => left < right ? -1 : left > right ? 1 : 0).join()!==[...keys].sort((left, right) => left < right ? -1 : left > right ? 1 : 0).join())refuse();
   return v;
@@ -71,6 +73,7 @@ async function file(root,path,max=1048576 ) {
   }
 }
 export async function inspectDocs(root=ROOT ) {
+  if(typeof root!=='string'||!root||root.includes('\0'))refuse();
   const register=exact(parseStrictJsonBytes(new Uint8Array(await file(root,'docs/wiki-source/claims-register.json',65536)),65536),['version','sourceCommit','reviewers','approvedRelease','claims','evidence','copySource','copyKeys']);
   if(register.version!==1||! /^[0-9a-f]{40}$/.test(register.sourceCommit)||!Array.isArray(register.reviewers)||register.reviewers.length||register.approvedRelease!==null)refuse();
   const claims=parseClaimsBytes(new TextEncoder().encode(JSON.stringify({version:1,claims:register.claims}))),ids=new Set(claims.map(c=>c.id));
@@ -84,7 +87,15 @@ export async function inspectDocs(root=ROOT ) {
   const paths=new Set(),stale=new Set();
   // Evidence rows bind the bytes at the immutable sourceCommit (strict). Current bytes that drifted since
   // then, for example a later edit by another owner, are reported stale and never presented as current.
-  const committedBytes=(path)=>execFileSync(resolveTool('git'),['show',`${register.sourceCommit}:${path}`],{cwd:root,maxBuffer:1048576,stdio:['ignore','pipe','pipe']});
+  const git=(args)=>execFileSync(resolveTool('git'),args,{cwd:root,maxBuffer:1048576,stdio:['ignore','pipe','pipe']});
+  let top,shallow,commitType;
+  try {
+    top=git(['rev-parse','--show-toplevel']).toString('utf8').trim();
+    shallow=git(['rev-parse','--is-shallow-repository']).toString('utf8').trim();
+    commitType=git(['cat-file','-t',register.sourceCommit]).toString('utf8').trim();
+  } catch { refuse(); }
+  if(realpathSync(top)!==realpathSync(root)||shallow!=='false'||commitType!=='commit')refuse();
+  const committedBytes=(path)=>git(['show',`${register.sourceCommit}:${path}`]);
   const committedHash=(path)=>sha(committedBytes(path));
   const unreadable=[];
   const currentBytes=async path=>{
@@ -108,20 +119,21 @@ export async function inspectDocs(root=ROOT ) {
   const copyTexts=claimCopyTextsFromSource(copyBytes);
   const workingCopy=await currentBytes(register.copySource.path);
   const copyStale=!workingCopy||sha(workingCopy)!==register.copySource.sha256;
+  const ascii=(a,b)=>a<b?-1:a>b?1:0;
   let changedCopyKeys=[];
   if(copyStale){
     stale.add(register.copySource.path);
     // Diagnose the same bytes we hashed. Text equality never clears whole-file staleness.
     try {
       const currentTexts=claimCopyTextsFromSource(workingCopy);
-      changedCopyKeys=Object.keys(copyTexts).filter(key=>currentTexts[key]!==copyTexts[key]).sort();
+      changedCopyKeys=Object.keys(copyTexts).filter(key=>currentTexts[key]!==copyTexts[key]).sort(ascii);
     } catch { changedCopyKeys=null; }
   }
 
   const keys=new Set(),staleClaimIds=new Set();
   for(const item of register.copyKeys ) {
     exact(item,['key','claimId','sourceTextSha256']);
-    if(typeof item.key!=='string'||! /^[A-Za-z0-9._-]{1,64}$/.test(item.key)||keys.has(item.key)||!ids.has(item.claimId)||CLAIM_COPY_BINDINGS[item.key]!==item.claimId||typeof item.sourceTextSha256!=='string'||! /^[0-9a-f]{64}$/.test(item.sourceTextSha256))refuse();
+    if(typeof item.key!=='string'||! /^[A-Za-z0-9._-]{1,64}$/.test(item.key)||keys.has(item.key)||!ids.has(item.claimId)||!Object.hasOwn(CLAIM_COPY_BINDINGS,item.key)||CLAIM_COPY_BINDINGS[item.key]!==item.claimId||typeof item.sourceTextSha256!=='string'||! /^[0-9a-f]{64}$/.test(item.sourceTextSha256))refuse();
     keys.add(item.key);
     // Recorded text always binds the immutable catalog, even when current source has legitimately drifted.
     if(sha(copyTexts[item.key])!==item.sourceTextSha256)refuse();
@@ -139,7 +151,7 @@ export async function inspectDocs(root=ROOT ) {
     seen.add(doc.sourcePath);
     topics.add(doc.topic);
     if(!/^docs\/wiki-source\/[A-Za-z0-9-]+\.md$/.test(doc.sourcePath))refuse();
-    const text=(await file(root,doc.sourcePath,65536)).toString('utf8');
+    const text=decodeUtf8(await file(root,doc.sourcePath,65536));
     if(sha(text)!==doc.sha256)refuse();
     // Closed authored grammar: unverified examples, HTML and reference links are refused.
     if (/```|~~~|<[^>]+>|^\s*\[[^\]]+\]:|\[[^\]]*\]\s*\[[^\]]*\]/m.test(text)) refuse();
@@ -147,15 +159,17 @@ export async function inspectDocs(root=ROOT ) {
     for (const target of docLinkTargets(text)) {
       if (reports.length >= MAX_LINKS_TOTAL) refuse();
       if (/^https:\/\//.test(target)) {
+        if (!/^https:\/\/[^\s\u0000-\u001f]+$/.test(target)) refuse();
         reports.push({source:doc.sourcePath,target,status:'remote-unverified'});
         continue;
       }
       if (target.split('#').length > 2 || target.includes('%') || target.startsWith('/') || target.includes('\\') || /^[a-z]+:/i.test(target)) refuse();
       const [relative,anchor] = target.split('#');
+      if (target.includes('#') && !anchor) refuse();
       const absolute = resolve(root,dirname(doc.sourcePath),relative||'');
       if (!absolute.startsWith(resolve(root)+'/')) refuse();
       const path = absolute.slice(resolve(root).length+1);
-      const content = (await file(root,path)).toString('utf8');
+      const content = decodeUtf8(await file(root,path));
       if (anchor && !content.split('\n').some(line => /^#+ /.test(line) && line.replace(/^#+ /,'').toLowerCase().replace(/[^a-z0-9 -]/g,'').replace(/ /g,'-') === anchor)) refuse();
       reports.push({source:doc.sourcePath,target,status:'local-valid',sha256:sha(content)});
     }
@@ -167,8 +181,8 @@ export async function inspectDocs(root=ROOT ) {
     engineeringConsistency:true, semanticApproval:false, published:false, approvedRelease:null,
     claims:claims.length, copySource:register.copySource, copyKeys:register.copyKeys, sourceEvidence:register.evidence,
     claimsRegister:claims.map(c => ({...projectClaimsRegister(c,sha(JSON.stringify(register.evidence.filter(e => c.evidencePaths.includes(e.path))))),evidenceCurrent:!staleClaimIds.has(c.id)})),
-    stale:[...stale].sort(), staleClaims:[...staleClaimIds].sort(),
-    ...(stale.size ? {bindingDrift:{changedCopyKeys,unreadable:unreadable.sort()}} : {}),
+    stale:[...stale].sort(ascii), staleClaims:[...staleClaimIds].sort(ascii),
+    ...(stale.size ? {bindingDrift:{changedCopyKeys,unreadable:unreadable.sort(ascii)}} : {}),
     sourceCommit:register.sourceCommit, dirtyDraft:true,
     excludedAuthority:['semantic-review','professional-crypto-review','wiki-publication','release-approval'],
     documents:seen.size, linkReportDigest:digest, links:reports,

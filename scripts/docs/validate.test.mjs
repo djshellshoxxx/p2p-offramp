@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,readFile,writeFile,mkdir,rm,copyFile,symlink} from 'node:fs/promises';
+import {mkdtemp,readFile,writeFile,mkdir,rm,copyFile,symlink,cp} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import{resolve,dirname}from'node:path';
 import{fileURLToPath}from'node:url';
-import{execFileSync}from'node:child_process';
+import{execFileSync,spawnSync}from'node:child_process';
 import{resolveTool}from'../lib/tool-path.mjs';
 import{inspectDocs}from'./validate.mjs';
 import {preflight} from './preflight.mjs';
@@ -357,4 +357,141 @@ test('actual validator copy-only drift downgrades tested claims until the bound 
     const restored=await inspectDocs(temp);
     assert.equal(claimFor([claim],claim.capability,scope,trust,restored.stale,restored.staleClaims).status,'tested-scoped');
   } finally {await rm(temp,{recursive:true,force:true});}
+});
+
+test('inspectDocs and preflight reject shallow repos, enclosing non-toplevel dirs, and non-commit sourceCommit objects',async t=>{
+  const {temp,register,commit}=await gitFixture();
+  t.after(()=>rm(temp,{recursive:true,force:true}));
+
+  // Enclosing repository trap: subdir without its own .git holding complete copies of bound files.
+  const nested=resolve(temp,'nested-root');
+  for(const path of ['docs/wiki-source/claims-register.json','docs/wiki-source/docs-manifest.json',register.copySource.path,...register.evidence.map(e=>e.path),...await maintainedDocumentPaths(JSON.parse(await readFile(resolve(temp,'docs/wiki-source/docs-manifest.json'),'utf8')))]){
+    await mkdir(dirname(resolve(nested,path)),{recursive:true});
+    await copyFile(resolve(temp,path),resolve(nested,path));
+  }
+  await assert.rejects(inspectDocs(nested),{message:'DOCS_STALE'});
+  await assert.rejects(preflight(nested,{pullRequest:true}),{message:'DOCS_STALE'});
+
+  // Non-commit sourceCommit trap: tree SHA and annotated tag SHA both satisfy git show <id>:<path> unless cat-file -t is checked.
+  const manifest=JSON.parse(await readFile(resolve(temp,'docs/wiki-source/docs-manifest.json'),'utf8'));
+  const treeSha=git(temp,'rev-parse',`${commit}^{tree}`);
+  git(temp,'tag','-a','-m','annotated',`v-test`,commit);
+  const tagSha=git(temp,'rev-parse','v-test');
+  for(const nonCommit of [treeSha,tagSha]){
+    const rCopy={...register,sourceCommit:nonCommit};
+    const mCopy={...manifest,sourceCommit:nonCommit};
+    await writeFile(resolve(temp,'docs/wiki-source/claims-register.json'),JSON.stringify(rCopy));
+    await writeFile(resolve(temp,'docs/wiki-source/docs-manifest.json'),JSON.stringify(mCopy));
+    await assert.rejects(inspectDocs(temp),{message:'DOCS_STALE'});
+    await assert.rejects(preflight(temp,{pullRequest:true}),{message:'DOCS_STALE'});
+  }
+  await writeFile(resolve(temp,'docs/wiki-source/claims-register.json'),JSON.stringify(register));
+  await writeFile(resolve(temp,'docs/wiki-source/docs-manifest.json'),JSON.stringify(manifest));
+
+  // Shallow repository trap: .git/shallow present even when sourceCommit is in the shallow graph.
+  await writeFile(resolve(temp,'.git/shallow'),`${commit}\n`);
+  assert.equal(git(temp,'rev-parse','--is-shallow-repository'),'true');
+  await assert.rejects(inspectDocs(temp),{message:'DOCS_STALE'});
+  await assert.rejects(preflight(temp,{pullRequest:true}),{message:'DOCS_STALE'});
+});
+
+test('preflight enforces strict boolean pullRequest and inspectDocs rejects empty root, empty anchors, invalid UTF-8 targets, and malformed https targets',async t=>{
+  const {temp,register}=await gitFixture();
+  t.after(()=>rm(temp,{recursive:true,force:true}));
+  await assert.rejects(inspectDocs(''),{message:'DOCS_STALE'});
+  await assert.rejects(inspectDocs(null),{message:'DOCS_STALE'});
+
+  const copyPath=resolve(temp,register.copySource.path);
+  const originalCopy=await readFile(copyPath,'utf8');
+  await writeFile(copyPath,originalCopy.replace('const definitions = {',"const definitions = { extra: { ok: 'ok' },"));
+  for(const badOptions of [null,'true',123,{pullRequest:'false'},{pullRequest:1},{pullRequest:'true'}]){
+    await assert.rejects(preflight(temp,badOptions),{message:'DOCS_STALE'});
+  }
+  await writeFile(copyPath,originalCopy);
+
+  const {createHash}=await import('node:crypto'),sha=b=>createHash('sha256').update(b).digest('hex');
+  const baseline=await inspectDocs(temp);
+  const manifestPath=resolve(temp,'docs/wiki-source/docs-manifest.json');
+  const manifest=JSON.parse(await readFile(manifestPath,'utf8'));
+
+  // Empty fragment anchor [bad](Home.md#) and whitespace in https:// target must be refused.
+  for(const badText of ['[bad](Home.md#)','[bad](https://example.invalid/has space)']){
+    const doc=manifest.documents[0];
+    const bytes=Buffer.from(badText);
+    const homePath=resolve(temp,doc.sourcePath);
+    const savedHome=await readFile(homePath);
+    const savedManifest=await readFile(manifestPath);
+    await writeFile(homePath,bytes);
+    const nextManifest=structuredClone(manifest);
+    nextManifest.documents[0].sha256=sha(bytes);
+    const links=[...baseline.links.filter(l=>l.source!==doc.sourcePath).map(l=>l.status==='local-valid'&&l.target.split('#')[0]==='Home.md'?{...l,sha256:sha(bytes)}:l),
+      badText.includes('https://')?{source:doc.sourcePath,target:'https://example.invalid/has space',status:'remote-unverified'}:{source:doc.sourcePath,target:'Home.md#',status:'local-valid',sha256:sha(bytes)}];
+    links.sort((a,b)=>JSON.stringify(a)<JSON.stringify(b)?-1:JSON.stringify(a)>JSON.stringify(b)?1:0);
+    nextManifest.linkReportDigest=sha(JSON.stringify(links));
+    await writeFile(manifestPath,JSON.stringify(nextManifest));
+    await assert.rejects(inspectDocs(temp),{message:'DOCS_STALE'});
+    await writeFile(homePath,savedHome);
+    await writeFile(manifestPath,savedManifest);
+  }
+
+  // Invalid UTF-8 bytes in a local target file must fail closed rather than silently decoding U+FFFD.
+  const targetPath=resolve(temp,'docs/wiki-source/User-Guide.md');
+  await writeFile(targetPath,Buffer.from([0xff,0xfe,0xfd]));
+  await assert.rejects(inspectDocs(temp),{message:'DOCS_STALE'});
+});
+
+test('non-page local link target drift and symlinked link targets refuse even in PR mode without modifying manifests',async t=>{
+  await assert.rejects(fixture(async temp=>{
+    const statusPath=resolve(temp,'docs/DEVELOPMENT_STATUS.md');
+    await writeFile(statusPath,(await readFile(statusPath,'utf8'))+'\n<!-- drifted target -->\n');
+  }),{message:'DOCS_STALE'});
+  await assert.rejects(fixture(async temp=>{
+    const statusPath=resolve(temp,'docs/DEVELOPMENT_STATUS.md');
+    const target=await readFile(statusPath,'utf8');
+    const decoy=resolve(temp,'docs/decoy.md');
+    await writeFile(decoy,target);
+    await rm(statusPath);
+    await symlink(decoy,statusPath);
+  }),{message:'DOCS_STALE'});
+});
+
+test('preflight CLI enforces non-zero exit codes for drift, symlinks, shallow repos, and invalid arguments',async t=>{
+  const {temp,register,commit}=await gitFixture();
+  t.after(()=>rm(temp,{recursive:true,force:true}));
+  for(const dir of ['scripts/docs','scripts/lib','scripts/test-support','packages/claims','packages/schemas']){
+    await cp(resolve(root,dir),resolve(temp,dir),{recursive:true});
+  }
+  await symlink(resolve(root,'node_modules'),resolve(temp,'node_modules'));
+  const runCli=(...args)=>spawnSync(process.execPath,['--import','./scripts/test-support/register-tsx.mjs','scripts/docs/preflight.mjs',...args],{cwd:temp,encoding:'utf8',timeout:30000});
+
+  let res=runCli();
+  assert.equal(res.status,0,res.stderr);
+  assert.match(res.stdout,/^Unsigned staging documentation bindings match /);
+
+  assert.equal(runCli('--unknown').status,1);
+
+  const copyPath=resolve(temp,register.copySource.path);
+  const before=await readFile(copyPath,'utf8');
+  await writeFile(copyPath,before.replace('Authenticated encryption observed','Drifted CLI wording'));
+  res=runCli();
+  assert.equal(res.status,1);
+  assert.match(res.stdout,/privacy\.authenticated \(vault-at-rest\)/);
+
+  res=runCli('--pull-request');
+  assert.equal(res.status,0,res.stderr);
+  assert.match(res.stdout,/^::warning::Unsigned staging blocked/);
+
+  // Symlinked evidence file must fail CLI with exit 1 even in --pull-request mode.
+  const evPath=resolve(temp,register.evidence[0].path);
+  await rm(evPath);
+  await symlink(copyPath,evPath);
+  res=runCli('--pull-request');
+  assert.equal(res.status,1);
+  await rm(evPath);
+  await writeFile(evPath,`bound source ${register.evidence[0].path}\n`);
+  await writeFile(copyPath,before);
+
+  // Shallow repo must fail CLI with exit 1 even in --pull-request mode.
+  await writeFile(resolve(temp,'.git/shallow'),`${commit}\n`);
+  assert.equal(runCli('--pull-request').status,1);
 });

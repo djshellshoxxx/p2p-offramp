@@ -3,7 +3,10 @@ import { inspectDocs } from './validate.mjs';
 import { isMain } from '../lib/is-main.mjs';
 
 /** Inspect only. Draft regeneration and semantic review are separate actions. */
-export async function preflight(root, {pullRequest = false} = {}) {
+export async function preflight(root, options = {}) {
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) throw Error('DOCS_STALE');
+  const {pullRequest = false} = options;
+  if (typeof pullRequest !== 'boolean') throw Error('DOCS_STALE');
   const report = await inspectDocs(root);
   if (!report.stale.length) {
     return {exitCode: 0, message: `Unsigned staging documentation bindings match ${report.sourceCommit}.`};
@@ -30,7 +33,7 @@ export async function preflight(root, {pullRequest = false} = {}) {
   }
   // A PR-only source cannot yet serve as the generator's immutable main baseline.
   // Invalid inputs and inconsistent records still fail on pull requests.
-  const advisory = pullRequest && !invalid;
+  const advisory = pullRequest === true && !invalid;
   return {exitCode: advisory ? 0 : 1, message: (advisory ? '::warning::' : '') + lines.join(' ')};
 }
 

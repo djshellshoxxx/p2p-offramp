@@ -51,6 +51,8 @@ test('a public source copy cannot disagree with the retained scoped input identi
 });
 test('the default distribution requires the exact offline and pinned QR artifact roles',()=>{
  assert.doesNotThrow(()=>validateManifest(specimen()));
+ assert.equal(PUBLIC_COPIES.some(([source,target])=>source==='docs/wiki-source/User-Guide.md'&&target==='wiki/docs/wiki-source/User-Guide.md'),true);
+ assert.equal(PUBLIC_COPIES.some(([source,target])=>source==='docs/wiki-source/Developer-Guide.md'&&target==='wiki/docs/wiki-source/Developer-Guide.md'),true);
  assert.equal(allowedSourceInputPath('node_modules/jsqr/dist/jsQR.js'),true);
  assert.equal(allowedSourceInputPath('node_modules/jsqr/future.js'),false);
  for(const path of ['client/qr-graph-worker.json','client/assets/decode.worker-demo123.js','client/assets/OfflineRoot-demo123.js']){
@@ -117,6 +119,14 @@ test('historical bound client with current tooling stages twice exactly; current
   assert.equal((await lstat(resolve(first.directory,asset.path))).mode&0o111,0);
  }
  for(const[source,path]of PUBLIC_COPIES)assert.deepEqual(await readFile(resolve(first.directory,path)),await readFile(resolve(fixture.root,source)));
+ const stagedSet=new Set(first.manifest.assets.map(asset=>asset.path));
+ for(const name of ['Home','Getting-Started','Privacy-and-Recovery','Wallet-and-QR-Safety','Architecture-and-Development','Codespaces-Test-Lab','Security-and-Release']){
+  const page=await readFile(resolve(first.directory,`wiki/docs/wiki-source/${name}.md`),'utf8');
+  for(const[,target]of page.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)){
+   const base=target.split('#')[0];
+   if(!target.startsWith('https://')&&!base.startsWith('../'))assert.ok(stagedSet.has(`wiki/docs/wiki-source/${base}`),`${name} link ${target} must be staged`);
+  }
+ }
  const packet=JSON.parse(await readFile(resolve(first.directory,'review-packet.json'),'utf8'));assert.equal(packet.recovery.reason,'KEY_UNPINNED');
  assert.equal(first.manifest.assets.some(asset=>/recover\.mjs|\.jwk$|\.env|\.wasm$|\.node$/.test(asset.path)),false);
  const asset=first.manifest.assets.find(asset=>asset.path==='public/BasicEscrow.json'),path=resolve(first.directory,asset.path),saved=await readFile(path);
