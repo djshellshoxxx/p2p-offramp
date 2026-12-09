@@ -137,7 +137,7 @@ function sequence(input: unknown, minimum = 0): number {
 function profile(input: unknown): string { if (typeof input !== 'string' || !/^[0-9a-f]{32}$/.test(input)) return fail(); return input; }
 function recordId(input: unknown): string { if (typeof input !== 'string' || !/^[0-9a-f]{32}$/.test(input)) return fail(); return input; }
 function favorite(input: unknown): boolean { if (typeof input !== 'boolean') return fail(); return input; }
-function revision(input: unknown): number { if (typeof input !== 'number' || !Number.isSafeInteger(input) || input < 0) return fail(); return input; }
+function revision(input: unknown): number { if (typeof input !== 'number' || !Number.isSafeInteger(input) || Object.is(input, -0) || input < 0) return fail(); return input; }
 function source(input: unknown): SavedReviewSource { if (!isSavedReviewSource(input)) return fail(); return input; }
 function operation(input: unknown): RuntimeOperation {
   if (typeof input !== 'string' || !OPERATIONS.includes(input as RuntimeOperation)) return fail();
@@ -196,7 +196,7 @@ export function parseRuntimeCommand(input: unknown): RuntimeCommand {
   }
   if (op === 'planRetention') {
     const nowMs = raw.nowMs;
-    if (typeof nowMs !== 'number' || !Number.isSafeInteger(nowMs) || nowMs < 0) return fail();
+    if (typeof nowMs !== 'number' || !Number.isSafeInteger(nowMs) || Object.is(nowMs, -0) || nowMs < 0) return fail();
     return Object.freeze({ ...base, operation: op, profileId: profile(raw.profileId), nowMs });
   }
   if (op === 'exportEncrypted' || op === 'listTermsReviews' || op === 'listFavoriteReviews' || op === 'loadTradeTemplates' || op === 'cancelTradeTemplateChange' || op === 'checkBackupVerification') return Object.freeze({ ...base, operation: op, profileId: profile(raw.profileId) });
@@ -328,7 +328,7 @@ function templateCancelled(input: unknown): RuntimeTradeTemplateCancelled {
 export function parseRuntimeRetentionPreview(input: unknown): RuntimeRetentionPreview {
   const raw = exact(input, ['version', 'revision', 'archiveReviewCount', 'reviewedDeleteCount', 'protectedCount', 'logicalOnly', 'backupAndRemoteCopiesUnaffected']);
   const archiveReviewCount = revision(raw.archiveReviewCount), protectedCount = revision(raw.protectedCount);
-  if (raw.version !== 1 || raw.reviewedDeleteCount !== 0 || raw.logicalOnly !== true || raw.backupAndRemoteCopiesUnaffected !== true ||
+  if (raw.version !== 1 || !Object.is(raw.reviewedDeleteCount, 0) || raw.logicalOnly !== true || raw.backupAndRemoteCopiesUnaffected !== true ||
       archiveReviewCount > protectedCount || protectedCount > MAX_RECORDS) return fail();
   return Object.freeze({ version: 1, revision: revision(raw.revision), archiveReviewCount, reviewedDeleteCount: 0, protectedCount,
     logicalOnly: true, backupAndRemoteCopiesUnaffected: true });

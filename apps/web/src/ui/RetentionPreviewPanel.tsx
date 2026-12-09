@@ -74,9 +74,9 @@ export function RetentionPreviewPanel({ services }: { readonly services: AppServ
     <h2 id="retention-title">{m.retentionTitle}</h2><p>{m.retentionHelp}</p>
     <p className="warning">{m.retentionUnavailable}</p><p className="helper">{m.retentionProtected}</p>
     <p className="helper">{m.retentionLimits}</p><p className="helper">{m.retentionRestoreWarning}</p>
-    {!services ? <p role="status">{m.unavailable}</p> : status.state !== 'unlocked' ? <p role="status">{m.retentionLocked}</p> : null}
+    {!services ? <p role="status">{m.unavailable}</p> : status.state !== 'unlocked' || profileId === null ? <p role="status">{m.retentionLocked}</p> : null}
     <div className="actions">
-      <button type="button" disabled={status.state !== 'unlocked' || !services || busy} onClick={() => { void preview(); }}>{m.retentionPlan}</button>
+      <button type="button" disabled={status.state !== 'unlocked' || !services || profileId === null || busy} onClick={() => { void preview(); }}>{m.retentionPlan}</button>
       {busy ? <button type="button" onClick={cancel}>{m.retentionCancel}</button> : null}
     </div>
     {busy ? <p role="status">{m.retentionBusy}</p> : null}
