@@ -48,3 +48,17 @@ test('hostile prototypes/descriptors and accessors stay inside fixed diagnostics
   }
   assert.equal(getters, 0);
 });
+test('hostile reflection proxies and revoked proxies classify as INVALID_INPUT rather than UNAVAILABLE', () => {
+  const revocable = Proxy.revocable(record(), {});
+  revocable.revoke();
+  for (const input of [
+    revocable.proxy,
+    new Proxy(record(), { getPrototypeOf() { throw Error('PRIVATE_PROXY'); } }),
+    new Proxy(record(), { ownKeys() { return ['version', 'version']; } }),
+    new Proxy(record(), { getOwnPropertyDescriptor() { throw Error('PRIVATE_PROXY'); } }),
+  ]) {
+    const result = inspectVaultAccounting(input, '100');
+    assert.equal(fail(result), 'INVALID_INPUT');
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE_PROXY/);
+  }
+});

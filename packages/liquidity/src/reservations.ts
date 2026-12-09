@@ -1,7 +1,7 @@
 import type { CoreResult, TradeBinding } from '../../schemas/index.ts';
-import { parseTradeBinding, sameBinding } from '../../schemas/index.ts';
+import { CoreSchemaError, parseTradeBinding, sameBinding } from '../../schemas/index.ts';
 import { accounting, ledgerView, type AccountingReport, type Ledger, type VaultAccountingV1 } from './accounting.ts';
-import { account, add, codeOf, data, decimal, diagnostic, failure, hash, id, MAX_U64, result,
+import { account, add, codeOf, data, decimal, diagnostic, failure, hash, id, MAX_U64, reflect, result,
   stop, subtract, success, type DiagnosticOnly } from './shared.ts';
 
 export interface ReferenceOptions {
@@ -81,8 +81,9 @@ function optionsOf(input: unknown): ReferenceOptions {
 }
 function quoteOf(input: unknown, options: ReferenceOptions): ModelQuote {
   const raw = data(input, ['quoteId', 'maker', 'taker', 'binding', 'termsHash', 'assetId', 'principal', 'fee', 'nonce', 'expiresAtSeconds']);
+  const bindingRaw = data(raw.binding, ['chain', 'networkId', 'deploymentId', 'tradeId']);
   let binding: TradeBinding;
-  try { binding = parseTradeBinding(raw.binding); } catch { return stop(); }
+  try { binding = parseTradeBinding(bindingRaw); } catch (error) { return stop(error instanceof CoreSchemaError ? error.code : 'INVALID_INPUT'); }
   if (binding.chain !== 'evm') return stop('WRONG_CHAIN');
   const maker = account(raw.maker), taker = account(raw.taker), assetId = id(raw.assetId);
   if (maker !== options.maker || maker === taker || assetId !== options.assetId ||
@@ -94,7 +95,9 @@ function quoteOf(input: unknown, options: ReferenceOptions): ModelQuote {
 }
 function commandOf(input: unknown, options: ReferenceOptions): Command {
   if (typeof input !== 'object' || input === null) return stop();
-  const descriptor = Object.getOwnPropertyDescriptor(input, 'kind');
+  const prototype = reflect(() => Object.getPrototypeOf(input));
+  if (prototype !== Object.prototype && prototype !== null) return stop();
+  const descriptor = reflect(() => Object.getOwnPropertyDescriptor(input, 'kind'));
   if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) return stop();
   const kind: unknown = descriptor.value;
   const raw = (keys: readonly string[]): Record<string, unknown> => {

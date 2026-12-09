@@ -146,3 +146,43 @@ test('unknown keys, accessor fields and hostile thrown values never expose provi
   }
   assert.equal(getters, 0);
 });
+test('hostile Proxy traps on options, ports, commands and quotes classify as INVALID_INPUT and reject non-enumerable/oversized bindings', () => {
+  const s = setup(); deposit(s.model); const before = s.model.view();
+  const revocableCmd = Proxy.revocable({ kind: 'donation', amount: '1' }, {});
+  revocableCmd.revoke();
+  let descriptorChecks = 0;
+  const arrayWithKind = Object.assign([], { kind: 'reorg' });
+  const exoticProxy = new Proxy(arrayWithKind, {
+    getOwnPropertyDescriptor(target, prop) { descriptorChecks++; return Reflect.getOwnPropertyDescriptor(target, prop); },
+  });
+  for (const bad of [
+    revocableCmd.proxy,
+    new Proxy({ kind: 'donation', amount: '1' }, { getOwnPropertyDescriptor() { throw Error('PRIVATE_TRAP'); } }),
+    new Proxy({ kind: 'donation', amount: '1' }, { getPrototypeOf() { throw Error('PRIVATE_TRAP'); } }),
+    new Proxy({ kind: 'donation', amount: '1' }, { ownKeys() { return ['kind', 'kind']; } }),
+    exoticProxy,
+  ]) {
+    const res = s.model.apply(bad);
+    assert.equal(fail(res, 'INVALID_INPUT'), 'INVALID_INPUT');
+    assert.doesNotMatch(JSON.stringify(res), /PRIVATE_TRAP/);
+    unchanged(s.model, before);
+  }
+  assert.equal(descriptorChecks, 0, 'commandOf checks prototype before inspecting kind descriptor');
+
+  const nonEnumBinding = { chain: 'evm', networkId: options.networkId, deploymentId: options.deploymentId };
+  Object.defineProperty(nonEnumBinding, 'tradeId', { value: HASH, enumerable: false });
+  const nonEnumQuote = quote({ binding: nonEnumBinding });
+  fail(s.model.observeQuote(nonEnumQuote), 'INVALID_INPUT');
+  fail(reserve(s.model, nonEnumQuote), 'INVALID_INPUT');
+  unchanged(s.model, before);
+
+  const oversizedTradeQuote = quote({ binding: { ...quote().binding, tradeId: 'a'.repeat(257) } });
+  fail(s.model.observeQuote(oversizedTradeQuote), 'LIMIT_EXCEEDED');
+  fail(reserve(s.model, oversizedTradeQuote), 'LIMIT_EXCEEDED');
+  unchanged(s.model, before);
+
+  const throwingOptions = new Proxy(options, { getPrototypeOf() { throw Error('PRIVATE_OPT'); } });
+  const throwingPorts = new Proxy({ readContext: () => ({ active: true, chainTimeSeconds: '100' }) }, { ownKeys() { throw Error('PRIVATE_PORT'); } });
+  assert.equal(fail(createLiquidityReference(throwingOptions, { readContext: () => ({ active: true, chainTimeSeconds: '100' }) }), 'INVALID_INPUT'), 'INVALID_INPUT');
+  assert.equal(fail(createLiquidityReference(options, throwingPorts), 'INVALID_INPUT'), 'INVALID_INPUT');
+});

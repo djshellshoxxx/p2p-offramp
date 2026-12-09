@@ -16,15 +16,18 @@ export function result<T>(work: () => T): CoreResult<T> {
   try { return success(work()); } catch (error) { return failure(codeOf(error)); }
 }
 export const diagnostic = <T extends object>(value: T): Readonly<T & DiagnosticOnly> => Object.freeze({ ...value, diagnosticOnly: true, economicAuthority: false });
+export function reflect<T>(read: () => T): T {
+  try { return read(); } catch { return stop(); }
+}
 export function data(input: unknown, keys: readonly string[]): Record<string, unknown> {
   if (typeof input !== 'object' || input === null) return stop();
-  const prototype = Object.getPrototypeOf(input);
+  const prototype = reflect(() => Object.getPrototypeOf(input));
   if (prototype !== Object.prototype && prototype !== null) return stop();
-  const actual = Reflect.ownKeys(input);
-  if (actual.length !== keys.length || actual.some(key => typeof key !== 'string' || !keys.includes(key))) return stop();
+  const actual = reflect(() => Reflect.ownKeys(input));
+  if (actual.length !== keys.length || new Set(actual).size !== keys.length || actual.some(key => typeof key !== 'string' || !keys.includes(key))) return stop();
   const out = Object.create(null) as Record<string, unknown>;
   for (const key of keys) {
-    const descriptor = Object.getOwnPropertyDescriptor(input, key);
+    const descriptor = reflect(() => Object.getOwnPropertyDescriptor(input, key));
     if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) return stop();
     out[key] = descriptor.value;
   }
@@ -51,8 +54,8 @@ export function id(input: unknown): string {
   if (!/^[A-Za-z0-9._:~-]{1,128}$/.test(input)) return stop(); return input;
 }
 export function account(input: unknown): string {
-  if (typeof input !== 'string' || !/^0x[0-9a-f]{40}$/.test(input) || /^0x0{40}$/.test(input)) return stop(); return input;
+  if (typeof input !== 'string' || input.length !== 42 || !/^0x[0-9a-f]{40}$/.test(input) || /^0x0{40}$/.test(input)) return stop(); return input;
 }
 export function hash(input: unknown): string {
-  if (typeof input !== 'string' || !/^0x[0-9a-f]{64}$/.test(input)) return stop(); return input;
+  if (typeof input !== 'string' || input.length !== 66 || !/^0x[0-9a-f]{64}$/.test(input)) return stop(); return input;
 }
