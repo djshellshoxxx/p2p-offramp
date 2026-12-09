@@ -188,6 +188,7 @@ function mountPanel(t, initialProps) {
     setNow(value) { now = value; },
     setProps(next) { props = next; dirty = true; return flush(); },
     text() { return collectText(tree); },
+    codes() { return collectNodes(tree, n => n.type === 'code').map(collectText); },
     button(label) { return collectNodes(tree, n => n.type === 'button' && collectText(n) === label)[0]; },
     fireTimer(id) { const item = timers.get(id); assert.ok(item, 'timer exists'); timers.delete(id); item.callback(); return flush(); },
   };
@@ -206,12 +207,13 @@ test('revealed endpoint origins re-arm auto-hide timer when timer wakes early be
   };
   const ui = mountPanel(t, { services, scope: 5, endpoints: { services, scope: 5, port } });
   toRealm = ui.realmValue;
+  assert.deepEqual(ui.codes(), []);
   assert.doesNotMatch(ui.text(), /node-a\.example/);
   const showBtn = ui.button(p.showEndpoints);
   assert.ok(showBtn);
   showBtn.props.onClick();
   ui.flush();
-  assert.ok(ui.text().includes('https://node-a.example'));
+  assert.deepEqual(ui.codes(), ['https://node-a.example', p.unknown]);
   assert.doesNotMatch(ui.text(), /SECRET/);
   // Find the short 100ms endpoint deadline timer (vault refresh timer is 30_000ms).
   const endpointTimer = [...ui.timers.values()].find(item => item.delay === 100);
@@ -224,6 +226,7 @@ test('revealed endpoint origins re-arm auto-hide timer when timer wakes early be
   // Advance past expiry and execute the re-armed timer.
   ui.setNow(200.2);
   ui.fireTimer(retryTimer.id);
+  assert.deepEqual(ui.codes(), []);
   assert.ok(ui.text().includes(p.detailsUnknown));
   assert.ok(ui.text().includes(p.expired));
   assert.doesNotMatch(ui.text(), /node-a\.example/);
@@ -250,13 +253,14 @@ test('locking or switching scope revokes revealed endpoints, unsubscribes, and r
   toRealm = ui.realmValue;
   ui.button(p.showEndpoints).props.onClick();
   ui.flush();
-  assert.ok(ui.text().includes('https://node-a.example'));
+  assert.deepEqual(ui.codes(), ['https://node-a.example', p.unknown]);
   const readsWhenOpen = reads;
   // Locking the vault revokes disclosure and unsubscribes the port.
   state = 'locked';
   ui.setProps({ services, scope: 5, endpoints: source });
   assert.equal(unsubscribed, 1);
   assert.equal(ui.button(p.showEndpoints), undefined);
+  assert.deepEqual(ui.codes(), []);
   assert.doesNotMatch(ui.text(), /node-a\.example/);
   // Re-unlocking under a new scope keeps disclosure hidden until user clicks again.
   state = 'unlocked';
@@ -265,6 +269,7 @@ test('locking or switching scope revokes revealed endpoints, unsubscribes, and r
   ui.setProps({ services, scope: 6, endpoints: nextSource });
   assert.ok(ui.button(p.showEndpoints));
   assert.ok(ui.text().includes(p.endpointsHidden));
+  assert.deepEqual(ui.codes(), []);
   assert.doesNotMatch(ui.text(), /node-a\.example/);
   assert.equal(reads, readsWhenOpen);
 });
