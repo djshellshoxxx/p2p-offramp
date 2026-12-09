@@ -142,17 +142,22 @@ clients and a test-only payout-closure authority that reads the trade state and 
 finalized block-hash anchor. After the unknown-outcome case, the fund is finalized from the escrow effect alone (no
 hash, so no receipt) while the escrow is still funded; the review fails with `NATIVE_PROOF_REQUIRED` and writes,
 deletes and sends nothing. It fails the same way under a test closure that grants that exact trade scope without any
-native read, so the authority's own released/refunded reconciliation gate refuses on its own; the same granting
-closure does grant on the released escrow of the deferred-payout case. After the receipt path, once the release is
-finalized too, only that trade's fund/release pair is copied to a distinct profile and deleted there by one reviewed
-CAS, and the source envelope (compared as parsed JSON), revision and records are unchanged; a journal-only authority
-without a payout closure refuses all deletion. A release to a rejecting receiver defers the native payout (the
-trade's own `PayoutDeferred` event): the copied pair is kept while the shared recipient/asset credit is non-zero, and
-is deleted after a third-party withdraw leaves a zero credit at a finalized anchor. Finally, an owned pre-fund
+native read, so the refusal comes from the authority itself, not from the closure. In the receipt path, once the fund
+is finalized from its own receipt (recorded hash) and before the release, a copy holding only that fund intent is
+refused the same way under the granting closure, with no write, deletion, nonce change or wallet call. A funded escrow
+is therefore refused whether the finalized fund has escrow-effect or receipt evidence, with or without a hash; the
+same granting closure does grant on the released escrow of the deferred-payout case. After the receipt path, once the
+release is finalized too, only that trade's fund/release pair is copied to a distinct profile and deleted there by one
+reviewed CAS, and the source envelope (compared as parsed JSON), revision and records are unchanged; a journal-only
+authority without a payout closure refuses all deletion. A release to a rejecting receiver defers the native payout
+(the trade's own `PayoutDeferred` event): the copied pair is kept while the shared recipient/asset credit is non-zero,
+and is deleted after a third-party withdraw leaves a zero credit at a finalized anchor. Finally, an owned pre-fund
 `evm_snapshot` is reverted after a fund finalized and bounded alternate blocks replace its inclusion: the encrypted
-journal keeps the finalized record, fresh clients record and recover `reorged` with the original hash in one CAS
-write with no wallet call, resend or re-preparation, and the case prints a machine-readable
-`g12-native-finalized-receipt-rollback` summary. Anvil drops the original receipt, so only the missing-receipt reorg
-branch runs; a node still returning a receipt whose block hash is no longer canonical is not covered.
+journal keeps the finalized record; a read-only client whose journal verified the finalized fund before the rollback
+is no longer terminal-verified once it reconciles after it (its vault refuses the `reorged` write); fresh clients
+record and recover `reorged` with the original hash in one CAS write with no wallet call, resend or re-preparation,
+and the case prints a machine-readable `g12-native-finalized-receipt-rollback` summary. Anvil drops the original
+receipt, so only the missing-receipt reorg branch runs; a node still returning a receipt whose block hash is no longer
+canonical is not covered.
 
 Historical outstanding list at Iteration 3 (not a current implementation inventory; see the dated status note; release qualification remains separate): app/Worker integration and UI preview/consent; wallet-signed sending from a non-dev account (wallets may ignore the nonce field); an approval allowance check for unknown-hash `approve`; transaction-history search for unknown hashes; Solana lifecycle; restored-backup provenance for releasable states; independent review.
