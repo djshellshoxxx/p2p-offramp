@@ -136,28 +136,37 @@ Recorded evidence (`npm test`): [tx-lifecycle.test.mjs](../../../packages/domain
 
 Recorded local evidence (`npm run test:evm:reconcile`, [test-evm-reconcile-local.mjs](../../../scripts/test-evm-reconcile-local.mjs), anvil with automine off and one slot per epoch, real BasicEscrow, anvil dev accounts, file-backed encrypted journal): a child client process is SIGKILLed after send-started and broadcast and a fresh process reconciles the unknown outcome to confirmed then finalized without resending; a higher-gas same-nonce transaction replaces a pending fund (→ replaced, explicit successor → confirmed); an `anvil_dropTransaction` fund → dropped after the expiry, same-nonce successor → confirmed; fund → finalized, then release through the lifecycle → confirmed and the buyer is paid.
 
-Harness scenarios added 2026-12-09 (local anvil evidence, not release qualification). The same harness also runs
-DATA01 native retention through `RetentionService` and `JournalNativeRetentionAuthority`, with reviews from read-only
-clients and a test-only payout-closure authority that reads the trade state and the recipient/asset credit at one
-finalized block-hash anchor. After the unknown-outcome case, the fund is finalized from the escrow effect alone (no
-hash, so no receipt) while the escrow is still funded; the review fails with `NATIVE_PROOF_REQUIRED` and writes,
-deletes and sends nothing. It fails the same way under a test closure that grants that exact trade scope without any
-native read, so the refusal comes from the authority itself, not from the closure. In the receipt path, once the fund
-is finalized from its own receipt (recorded hash) and before the release, a copy holding only that fund intent is
-refused the same way under the granting closure, with no write, deletion, nonce change or wallet call. A funded escrow
-is therefore refused whether the finalized fund has escrow-effect or receipt evidence, with or without a hash; the
-same granting closure does grant on the released escrow of the deferred-payout case. After the receipt path, once the
-release is finalized too, only that trade's fund/release pair is copied to a distinct profile and deleted there by one
-reviewed CAS, and the source envelope (compared as parsed JSON), revision and records are unchanged; a journal-only
-authority without a payout closure refuses all deletion. A release to a rejecting receiver defers the native payout
-(the trade's own `PayoutDeferred` event): the copied pair is kept while the shared recipient/asset credit is non-zero,
-and is deleted after a third-party withdraw leaves a zero credit at a finalized anchor. Finally, an owned pre-fund
-`evm_snapshot` is reverted after a fund finalized and bounded alternate blocks replace its inclusion: the encrypted
-journal keeps the finalized record; a read-only client whose journal verified the finalized fund before the rollback
-is no longer terminal-verified once it reconciles after it (its vault refuses the `reorged` write); fresh clients
-record and recover `reorged` with the original hash in one CAS write with no wallet call, resend or re-preparation,
-and the case prints a machine-readable `g12-native-finalized-receipt-rollback` summary. Anvil drops the original
-receipt, so only the missing-receipt reorg branch runs; a node still returning a receipt whose block hash is no longer
-canonical is not covered.
+Harness scenarios added 2026-12-09 (local anvil evidence, not release qualification). The same harness also runs DATA01
+native retention through `RetentionService` and `JournalNativeRetentionAuthority`, with reviews from read-only clients
+and a test-only payout-closure authority that reads the trade state and the recipient/asset credit at one finalized
+block-hash anchor. A second test closure grants the exact trade scope without any native read, so a refusal under it
+comes from the authority, not from the closure; every refusal is `NATIVE_PROOF_REQUIRED`, so which of the authority's
+checks refused is not observable in the harness. After the unknown-outcome case, the fund is finalized from the escrow
+effect alone (no hash, so no receipt) while the escrow is still funded; the review is refused under both closures and
+writes, deletes and sends nothing. In the receipt path, once the fund is finalized from its own receipt (recorded hash)
+and before the release, a copy holding only that fund intent is refused the same way under the granting closure, with no
+write, deletion, nonce change or wallet call. After the receipt path, once the release is finalized too, only that
+trade's fund/release pair is copied to a distinct profile and deleted there by one reviewed CAS, and the source envelope
+(compared as parsed JSON), revision and records are unchanged; a journal-only authority without a payout closure refuses
+all deletion. A release to a rejecting receiver defers the native payout (the trade's own `PayoutDeferred` event): the
+chain-reading review keeps the copied pair while the shared recipient/asset credit is non-zero (the granting closure
+does grant it on that released escrow; that plan is never consumed), and the pair is deleted after a third-party
+withdraw leaves a zero credit at a finalized anchor. An owned pre-fund `evm_snapshot` is then reverted after a fund
+finalized and bounded alternate blocks replace its inclusion: the encrypted journal keeps the finalized record; a
+read-only client whose journal verified the finalized fund before the rollback is no longer terminal-verified once it
+reconciles after it (its vault refuses the `reorged` write); fresh clients record and recover `reorged` with the
+original hash in one CAS write with no wallet call, resend or re-preparation, and the case prints a machine-readable
+`g12-native-finalized-receipt-rollback` summary. Anvil drops the original receipt, so only the missing-receipt reorg
+branch runs; a node still returning a receipt whose block hash is no longer canonical is not covered. A last case, in
+its own profile, sends reverting calls through the lifecycle (its wallet sets an explicit gas limit): a refund before
+the deadline and a release at or after it revert while the escrow stays funded, and a fund included after its acceptance
+window reverts and leaves no escrow. Copies of the finalized fund with the reverted refund, of the fund with the
+reverted release, and of the reverted fund alone are each refused under the granting closure with no write, deletion,
+nonce change or wallet call. Under the granting closure, the refused scopes are therefore one finalized fund on a funded
+escrow (escrow-effect evidence without a hash, or receipt evidence with one), a fund + reverted refund pair and a fund +
+reverted release pair on a funded escrow, and one reverted fund with no escrow; the granted scope is a finalized
+fund/release pair on a released escrow. Not covered: no refunded escrow is reviewed, so a grant there is unproven; no
+unreadable (null) escrow state is reviewed; and no scope of two or more intents on a funded escrow is reviewed without a
+reverted intent in it.
 
 Historical outstanding list at Iteration 3 (not a current implementation inventory; see the dated status note; release qualification remains separate): app/Worker integration and UI preview/consent; wallet-signed sending from a non-dev account (wallets may ignore the nonce field); an approval allowance check for unknown-hash `approve`; transaction-history search for unknown hashes; Solana lifecycle; restored-backup provenance for releasable states; independent review.

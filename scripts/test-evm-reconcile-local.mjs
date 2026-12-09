@@ -12,24 +12,24 @@
  *      same-nonce successor confirms.
  *   4. receipt path: fund -> finalized, then release through the lifecycle -> confirmed.
  * DATA01 native retention (RetentionService + JournalNativeRetentionAuthority from
- * packages/storage/src/retention-service.ts):
+ * packages/storage/src/retention-service.ts), reviewed from fresh read-only clients. The "granting closure" is
+ * payoutClosureFor with readChain false: it grants the exact trade scope without any native read, so a refusal under
+ * it comes from JournalNativeRetentionAuthority, not from the closure. Every refusal is NATIVE_PROOF_REQUIRED, so
+ * which of the authority's checks refused is not observable here.
  *   - after case 1, the fund intent is finalized from the escrow effect alone (its hash was never recorded, so
- *     there is no receipt) and the escrow is still funded: a review from a fresh read-only client fails with
- *     NATIVE_PROOF_REQUIRED, writes nothing, deletes nothing and sends nothing. The same review under a test closure
- *     that grants this exact trade scope without any native read fails the same way, so the refusal comes from
- *     JournalNativeRetentionAuthority itself, not from the closure.
+ *     there is no receipt) and the escrow is still funded: the review is refused under the chain-reading closure and
+ *     under the granting closure, and writes nothing, deletes nothing and sends nothing.
  *   - in case 4, once the fund is finalized from its own receipt (recorded hash) and before the release, a copy
- *     holding only that fund intent is reviewed from a fresh read-only client under the same granting closure. It is
- *     refused the same way, with no write, deletion, nonce change or wallet call. With case 1, a funded escrow is
- *     refused whether the finalized fund has escrow-effect or receipt evidence, with or without a hash; case 5 shows
- *     the same closure grants on a released escrow.
+ *     holding only that fund intent is refused the same way under the granting closure, with no write, deletion,
+ *     nonce change or wallet call.
  *   - after case 4, once the release is finalized too, only this trade's native fund/release pair is copied to a
  *     distinct profile and deleted there by one reviewed CAS; the source profile's stored envelope (compared as
  *     parsed JSON), revision and records are unchanged. The same copy under a journal-only authority without a live
  *     payout closure refuses all deletion.
  *   5. deferred payout: a release to a rejecting receiver is terminal but defers the native payout (this trade's own
- *      PayoutDeferred event). While the recipient/asset credit is non-zero no payout-closure lease is minted; after
- *      setAccept + withdraw leave a zero credit at a finalized anchor, the copied pair can be deleted.
+ *      PayoutDeferred event). While the recipient/asset credit is non-zero the chain-reading closure mints no lease
+ *      (the granting closure does grant the copied fund/release pair on the released escrow; that plan is never
+ *      consumed); after setAccept + withdraw leave a zero credit at a finalized anchor, the copied pair is deleted.
  *   6. finalized-fund rollback: an owned pre-fund evm_snapshot is reverted after the fund finalized and a bounded
  *      alternate chain replaces its inclusion. The chain rolls back; the encrypted journal never does. A read-only
  *      client whose journal verified the finalized fund before the rollback is no longer terminal-verified once it
@@ -37,6 +37,18 @@
  *      the original hash, and nothing is resent or re-prepared. Anvil drops the original receipt, so only the
  *      missing-receipt reorg branch runs; the branch where a node still returns the receipt but its blockHash is no
  *      longer canonical at that height is not covered here.
+ *   7. reverted exits, in a profile of its own and last because it moves the chain clock. The lifecycle wallet sets
+ *      an explicit gas limit so anvil mines reverting calls. A refund before the deadline and a release at or after
+ *      it each revert (finalized reverted receipt, intent failed) while the escrow stays funded; a fund included
+ *      after its acceptance window reverts and leaves no escrow (absent). Copies of fund + reverted refund, of fund +
+ *      reverted release and of the reverted fund alone are each refused under the granting closure, with no write,
+ *      deletion, nonce change or wallet call.
+ * Under the granting closure the refused scopes are: one finalized fund on a funded escrow (escrow-effect evidence
+ * without a hash, or receipt evidence with one), a finalized fund + reverted refund pair and a finalized fund +
+ * reverted release pair on a funded escrow, and one reverted fund with no escrow. The granted scope is a finalized
+ * fund/release pair on a released escrow. Not covered: no refunded escrow is reviewed, so a grant there is unproven;
+ * no escrow state the reconciler cannot read (null) is reviewed; and no scope of two or more intents on a funded
+ * escrow is reviewed without a reverted intent in it.
  * The recipient/asset credit (pendingWithdrawals) is an aggregate shared by every trade paying that recipient. Only
  * a zero aggregate, at an anchor where this trade is already terminal, is read as payout closure; a non-zero one only
  * withholds deletion and is never read as proof that this particular trade is still unpaid.
@@ -191,10 +203,14 @@ function payoutClosureFor(client, domain, terms, { readChain = true } = {}) {
     },
   };
 }
-/** Exact copies of one trade's encrypted journal records in a new, distinct profile; the source is never written. */
-async function copyTradeJournal(client, storePath, tradeId) {
+/**
+ * Exact copies of one trade's encrypted journal records (only the listed intents when intentIds is given) in a new,
+ * distinct profile; the source is never written.
+ */
+async function copyTradeJournal(client, storePath, tradeId, intentIds) {
   const records = val(await client.vault.list(client.session.sessionId), 'source journal snapshot')
-    .filter(record => record.kind === 'journal' && decodeIntentPayload(record.payload).binding.tradeId === tradeId);
+    .filter(record => record.kind === 'journal' && decodeIntentPayload(record.payload).binding.tradeId === tradeId &&
+      (intentIds === undefined || intentIds.includes(decodeIntentPayload(record.payload).intentId)));
   const copier = new EncryptedVaultService(new FileStore(storePath), crypto, { lifecycle: false });
   try {
     const fresh = val(await copier.create(PASS), 'create distinct retention profile');
@@ -328,10 +344,10 @@ async function main() {
     const reviewer = await openClient(storePath, profileId, escrow, args => { reviewWallet.push(args.method); return request(args); }, true);
     try {
       const revision = reviewer.journal.currentRevision(), writes = reviewer.store.writes, envelope = await reviewer.store.get(profileId);
-      // The second closure grants this exact trade scope without reading the escrow, so there the refusal can only
-      // come from JournalNativeRetentionAuthority's own released/refunded reconciliation gate.
+      // The second closure grants this exact trade scope without reading the escrow, so there the refusal comes from
+      // JournalNativeRetentionAuthority, not from the closure (which of its checks refuses is not observable here).
       for (const [closure, label] of [[payoutClosureFor(reviewer, domain, terms), 'chain-reading payout closure'],
-        [payoutClosureFor(reviewer, domain, terms, { readChain: false }), 'exact-scope granting closure (product gate alone)']]) {
+        [payoutClosureFor(reviewer, domain, terms, { readChain: false }), 'exact-scope granting closure (product authority alone)']]) {
         const { retention, dispose } = retentionFor(reviewer, closure);
         try {
           refused(await retention.reviewRetention(Date.now() + RETENTION_REVIEW_AGE_MS),
@@ -529,8 +545,9 @@ async function main() {
         assert.equal(val(await scoped.vault.list(scoped.session.sessionId), 'protected copy').length, 2, 'nothing was deleted');
         assert.equal(await rpc('eth_getTransactionCount', [seller, 'pending']), nonce, 'the refused review cannot send');
         assert.deepEqual(await client.store.get(profileId), sourceEnvelope);
-        // Positive control for the case-1 isolation: the exact-scope granting closure does grant once the escrow is
-        // released. The plan is only reviewed, never consumed, and writes nothing.
+        // Positive control for the granting-closure refusals in cases 1, 4 and 7: the same closure does grant this
+        // finalized fund/release pair on the released escrow. The plan is only reviewed, never consumed, and writes
+        // nothing.
         const control = retentionFor(scoped, payoutClosureFor(scoped, domain, terms, { readChain: false }));
         try {
           const granted = val(await control.retention.reviewRetention(Date.now()), 'granting closure on a released escrow');
@@ -698,6 +715,116 @@ async function main() {
         externalNetwork: false, tradingEnabled: false, realFunds: false }));
     } finally { observer?.close(); client?.close(); }
     pass('finalized-fund rollback: alternate chain drops the receipt; fresh clients record reorged, no resend');
+  }
+
+  // ---- 7. reverted exits on a still-funded escrow, and a reverted fund that leaves no escrow ----
+  // Last case: it moves the chain clock past this trade's deadline. It runs in its own profile: case 6 leaves a reorged
+  // intent at the seller's next nonce in the first profile, and that journal refuses a new reservation at that nonce.
+  // The lifecycle request names no gas limit; this wallet adds one so anvil mines a reverting call (receipt status
+  // 0x0) instead of refusing it at gas estimation.
+  {
+    const profileCreator = new EncryptedVaultService(new FileStore(storePath), crypto, { lifecycle: false });
+    const ownProfileId = val(await profileCreator.create(PASS), 'create reverted-exit profile').profileId;
+    profileCreator.dispose();
+    const gasLimit = 0x7a120n;
+    const gasWallet = args => request(args.method === 'eth_sendTransaction'
+      ? { method: args.method, params: [{ ...args.params[0], gas: `0x${gasLimit.toString(16)}` }] } : args);
+    const client = await openClient(storePath, ownProfileId, escrow, gasWallet);
+    try {
+      const terms = await makeTerms(domain, seller, buyer, 10n ** 16n), input = fundInput(terms);
+      // Made now but funded only after its acceptance window has closed (below), so that fund itself reverts.
+      const lateTerms = await makeTerms(domain, seller, buyer, 10n ** 16n), lateInput = fundInput(lateTerms);
+      const stateAt = async (tradeId, tag) => { const call = buildGetTrade(escrow, tradeId); return decodeTrade(await rpc('eth_call', [{ to: call.to, data: call.data }, tag])).state; };
+      const finalizeBlock = async (blockNumber, label) => {
+        for (let mined = 0; BigInt((await rpc('eth_getBlockByNumber', ['finalized', false])).number) < BigInt(blockNumber); mined++) {
+          assert.ok(mined < 80, `${label}: finalizes within the bounded window`); await mine();
+        }
+      };
+      /**
+       * Sends through the lifecycle; the receipt reverts below the gas limit (not out of gas) and is reconciled to
+       * reverted/failed at the finalized head. Returns the escrow state and the timestamp of the including block.
+       */
+      const revertedIntent = async (prepareInput, label) => {
+        const prepared = val(await client.life.prepare(prepareInput), `${label} prepare`);
+        const sent = val(await client.life.submit(prepared), `${label} submit`);
+        await mine();
+        await reconcileUntil(client.life, prepared.intentId, 'reverted', label);
+        const receipt = await rpc('eth_getTransactionReceipt', [sent.hash]);
+        assert.equal(receipt.status, '0x0', `${label}: the receipt status is reverted`);
+        assert.ok(BigInt(receipt.gasUsed) < gasLimit, `${label}: a contract revert, not an out-of-gas stop`);
+        await finalizeBlock(receipt.blockNumber, `${label} revert`);
+        const settled = val(await client.life.reconcile(prepared.intentId), `${label} finalized revert`);
+        assert.deepEqual([settled.outcome, settled.evidence, settled.intent.state, settled.intent.submission.hash], ['reverted', 'receipt', 'failed', sent.hash],
+          `${label}: reconciled to a reverted, failed intent from its own receipt`);
+        assert.equal(client.journal.isTerminalVerified(prepared.intentId), true, `${label}: the finalized revert is terminal-verified`);
+        const included = BigInt((await rpc('eth_getBlockByNumber', [receipt.blockNumber, false])).timestamp);
+        return { intentId: prepared.intentId, escrowState: settled.escrowState, included };
+      };
+      // A fresh read-only client reviews a distinct-profile copy of exactly these intents under the exact-scope
+      // granting closure (no native read), so only JournalNativeRetentionAuthority can refuse.
+      const refusedCopy = async (reviewTerms, intentIds, label) => {
+        const copy = await copyTradeJournal(client, storePath, evmTermsHash(domain, reviewTerms), intentIds);
+        assert.deepEqual(copy.records.map(record => decodeIntentPayload(record.payload).intentId).sort(), [...intentIds].sort(),
+          `${label}: exactly these intents are copied`);
+        const reviewWallet = [];
+        const reviewer = await openClient(storePath, copy.profileId, escrow, args => { reviewWallet.push(args.method); return request(args); }, true);
+        try {
+          const revision = reviewer.journal.currentRevision(), writes = reviewer.store.writes, envelope = await reviewer.store.get(copy.profileId);
+          const sourceEnvelope = await client.store.get(ownProfileId), nonce = await rpc('eth_getTransactionCount', [seller, 'pending']);
+          const { retention, dispose } = retentionFor(reviewer, payoutClosureFor(reviewer, domain, reviewTerms, { readChain: false }));
+          try {
+            refused(await retention.reviewRetention(Date.now() + RETENTION_REVIEW_AGE_MS), `exact-scope granting closure: ${label} is not deletable`);
+          } finally { dispose(); }
+          assert.equal(reviewer.journal.currentRevision(), revision, `${label}: the rejected review writes no journal marker`);
+          assert.equal(reviewer.store.writes, writes, `${label}: the rejected review writes no envelope`);
+          assert.deepEqual(await reviewer.store.get(copy.profileId), envelope, `${label}: the stored copy envelope is unchanged`);
+          assert.equal(val(await reviewer.vault.list(reviewer.session.sessionId), `${label} retained copy`).length, intentIds.length,
+            `${label}: nothing was deleted`);
+          assert.deepEqual(await client.store.get(ownProfileId), sourceEnvelope, `${label}: the source envelope is unchanged`);
+          assert.equal(await rpc('eth_getTransactionCount', [seller, 'pending']), nonce, `${label}: the rejected review cannot send`);
+          assert.deepEqual(reviewWallet, [], `${label}: the review never calls the wallet`);
+        } finally { reviewer.close(); }
+      };
+
+      const funding = val(await client.life.prepare(input), 'reverted-exit fund prepare');
+      const funded = val(await client.life.submit(funding), 'reverted-exit fund submit');
+      await mine();
+      const fundFinal = await reconcileUntil(client.life, funding.intentId, 'finalized', 'reverted-exit fund finality');
+      assert.deepEqual([fundFinal.evidence, fundFinal.intent.submission.hash, fundFinal.escrowState], ['receipt', funded.hash, 'funded']);
+
+      // Refund before the deadline: BasicEscrow's refund requires block.timestamp >= deadline, so it reverts and the
+      // escrow stays funded.
+      const refund = escrowCallFor({ action: 'refund', escrow, tradeId: input.binding.tradeId });
+      const refunding = await revertedIntent({ binding: input.binding, action: 'refund', expectedEscrowState: refund.expectedEscrowState, call: refund.call },
+        'early refund');
+      assert.ok(refunding.included < BigInt(terms.escrowExpirySeconds), 'the refund was included before the deadline');
+      assert.equal(refunding.escrowState, 'funded', 'the reverted refund left the escrow funded');
+      for (const tag of ['latest', 'finalized']) assert.equal(await stateAt(input.binding.tradeId, tag), 'funded', `funded at the ${tag} head after the refund`);
+      await refusedCopy(terms, [funding.intentId, refunding.intentId], 'a finalized fund + reverted refund pair on a funded escrow');
+      pass('retention: fund + reverted refund, escrow still funded -> NATIVE_PROOF_REQUIRED under a granting closure');
+
+      // Release at or after the deadline: BasicEscrow's release requires block.timestamp < deadline, so it reverts and
+      // the escrow stays funded.
+      await rpc('evm_setNextBlockTimestamp', [Number(terms.escrowExpirySeconds)]);
+      await mine();
+      const release = escrowCallFor({ action: 'release', escrow, tradeId: input.binding.tradeId });
+      const releasing = await revertedIntent({ binding: input.binding, action: 'release', expectedEscrowState: release.expectedEscrowState,
+        call: release.call }, 'late release');
+      assert.ok(releasing.included >= BigInt(terms.escrowExpirySeconds), 'the release was included at or after the deadline');
+      assert.equal(releasing.escrowState, 'funded', 'the reverted release left the escrow funded');
+      for (const tag of ['latest', 'finalized']) assert.equal(await stateAt(input.binding.tradeId, tag), 'funded', `funded at the ${tag} head after the release`);
+      await refusedCopy(terms, [funding.intentId, releasing.intentId], 'a finalized fund + reverted release pair on a funded escrow');
+      pass('retention: fund + reverted release, escrow still funded -> NATIVE_PROOF_REQUIRED under a granting closure');
+
+      // Fund after the acceptance window: BasicEscrow's fund requires block.timestamp < acceptBeforeSeconds, so it
+      // reverts and no escrow exists.
+      const lateFund = await revertedIntent(lateInput, 'late fund');
+      assert.ok(lateFund.included >= BigInt(lateTerms.acceptBeforeSeconds), 'the fund was included after its acceptance window');
+      assert.equal(lateFund.escrowState, 'absent', 'the reverted fund left no escrow');
+      for (const tag of ['latest', 'finalized']) assert.equal(await stateAt(lateInput.binding.tradeId, tag), 'absent', `absent at the ${tag} head`);
+      await refusedCopy(lateTerms, [lateFund.intentId], 'a reverted fund with no escrow');
+      pass('retention: a reverted fund, escrow absent (neither funded nor released/refunded) -> NATIVE_PROOF_REQUIRED under a granting closure');
+    } finally { client.close(); }
   }
   console.log(`\n${results.length} reconcile checks passed`);
 }
