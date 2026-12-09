@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AD_KIND, adKey, adTags, createAdEvent, createDeletionEvent, createOrderBook, parseAdContent, serializeAd, validateAdEvent, DELETION_KIND, MAX_AD_LIFETIME_SECONDS, MAX_RETAINED_ORDERS } from '../src/ad.ts';
+import { AD_KIND, adKey, adTags, createAdEvent, createDeletionEvent, createOrderBook, parseAdContent, parseDeletion, serializeAd, validateAdEvent, DELETION_KIND, MAX_AD_LIFETIME_SECONDS, MAX_RETAINED_ORDERS, MAX_TOMBSTONES } from '../src/ad.ts';
 import { adFor, makeKey, NOW, ORDER, seller, sellerCrypto, signedAd, signWith } from './support/harness.mjs';
 import { parseEvent, parseRelayFrame, FRAME_LIMITS } from '../src/nip01.ts';
 
@@ -215,4 +215,179 @@ test('canonical event snapshots preserve signed JSON, limits and frozen detached
   for (const input of [{ ...valid, tags: sparse }, { ...valid, tags: Object.assign([], { extra: true }) }, { ...valid, [Symbol('extra')]: true }, hidden,
     { ...valid, tags: Array(FRAME_LIMITS.maxTags + 1).fill(['t']) }, { ...valid, tags: [Array(FRAME_LIMITS.maxTagItems + 1).fill('t')] },
     { ...valid, tags: [['é'.repeat(129)]] }, { ...valid, content: 'x'.repeat(FRAME_LIMITS.maxEventBytes + 1) }]) assert.equal(parseEvent(input), null);
+});
+
+test('NIP-09 deletion requires exact k=30078 and a-tag arity with no extra or duplicate tags', async () => {
+  const { b } = book();
+  const ad = await signedAd({ revision: 1 });
+  assert.equal(b.ingest(ad), 'accepted');
+  const target = `30078:${seller.pubkey}:p2p-offramp:v1:${ORDER}`;
+  const mkDel = (tags, content = '', createdAt = NOW + 10) => signWith(seller, { kind: DELETION_KIND, created_at: createdAt, tags, content });
+  const badTagSets = [
+    [['a', target]],
+    [['a', target], ['k', '1']],
+    [['a', target], ['k', '30079']],
+    [['a', target], ['k', '']],
+    [['a', target], ['k']],
+    [['a', target], ['k', '30078', 'extra']],
+    [['a', target, 'wss://relay.example'], ['k', '30078']],
+    [['a'], ['k', '30078']],
+    [['a', target], ['k', '30078'], ['k', '1']],
+    [['a', target], ['k', '30078'], ['k', '30078']],
+    [['a', target], ['a', target], ['k', '30078']],
+    [['a', target], ['k', '30078'], ['e', 'c'.repeat(64)]],
+    [['a', target], ['k', '30078'], ['p', seller.pubkey]],
+    [['a', target], ['e', 'c'.repeat(64)]],
+    [['k', '30078']],
+  ];
+  for (const tags of badTagSets) {
+    const malformed = mkDel(tags);
+    assert.equal(parseDeletion(malformed), null, JSON.stringify(tags));
+    assert.equal(b.ingest(malformed), 'invalid', JSON.stringify(tags));
+  }
+  assert.equal(parseDeletion({ kind: DELETION_KIND, pubkey: seller.pubkey, created_at: NOW + 10, content: '', id: '0'.repeat(64), sig: '0'.repeat(128), tags: [['a', { toString: () => target }], ['k', '30078']] }), null);
+  assert.equal(b.revalidate(KEY).ok, true);
+  const reordered = mkDel([['k', '30078'], ['a', target]]);
+  assert.deepEqual(parseDeletion(reordered), { key: KEY, createdAt: NOW + 10 });
+  assert.equal(b.ingest(reordered), 'accepted');
+  assert.equal(b.revalidate(KEY).ok, false);
+});
+
+test('NIP-09 deletion bounds content by UTF-8 bytes rather than UTF-16 code units', async () => {
+  const target = `30078:${seller.pubkey}:p2p-offramp:v1:${ORDER}`;
+  const mkDel = (content, createdAt = NOW + 10) => signWith(seller, { kind: DELETION_KIND, created_at: createdAt, tags: [['a', target], ['k', '30078']], content });
+  for (const over of ['a'.repeat(257), 'é'.repeat(129), '😀'.repeat(65)]) {
+    const { b } = book();
+    assert.equal(b.ingest(await signedAd({ revision: 1 })), 'accepted');
+    const bad = mkDel(over);
+    assert.equal(parseDeletion(bad), null);
+    assert.equal(b.ingest(bad), 'invalid');
+    assert.equal(b.revalidate(KEY).ok, true);
+  }
+  for (const okContent of ['a'.repeat(256), 'é'.repeat(128)]) {
+    const { b } = book();
+    assert.equal(b.ingest(await signedAd({ revision: 1 })), 'accepted');
+    const good = mkDel(okContent);
+    assert.deepEqual(parseDeletion(good), { key: KEY, createdAt: NOW + 10 });
+    assert.equal(b.ingest(good), 'accepted');
+    assert.equal(b.revalidate(KEY).ok, false);
+  }
+});
+
+test('revision high-water mark blocks lower-revision resurrection across deletion, reordered delivery, conflict, and expiry', async () => {
+  // Primary audit scenario: rev=1 (T) superseded by rev=2 (T-10), deleted at T-5, then rev=1 (T) replayed.
+  {
+    const { b } = book();
+    const r1 = await signedAd({ revision: 1 }, NOW);
+    const r2 = await signedAd({ revision: 2, amountMax: '900000000' }, NOW - 10);
+    const del = await createDeletionEvent(sellerCrypto, seller.pubkey, ORDER, NOW - 5);
+    assert.equal(b.ingest(r1), 'accepted');
+    assert.equal(b.ingest(r2), 'replaced');
+    assert.equal(b.ingest(del), 'accepted');
+    assert.deepEqual(b.revalidate(KEY), { ok: false, reason: 'unknown' });
+    assert.equal(b.ingest(r1), 'stale-revision', 'superseded rev=1 cannot resurrect even though its created_at exceeds deletion');
+    assert.equal(b.ingest(r2), 'deleted');
+    assert.equal(b.size, 0);
+    assert.equal(b.list().length, 0);
+    assert.equal(b.ingest(await signedAd({ revision: 3 }, NOW)), 'accepted');
+    assert.equal(b.list()[0].ad.revision, 3);
+  }
+  // Malicious relay reorders delivery as [del, r2, r1].
+  {
+    const { b } = book();
+    const r1 = await signedAd({ revision: 1 }, NOW);
+    const r2 = await signedAd({ revision: 2, amountMax: '900000000' }, NOW - 10);
+    const del = await createDeletionEvent(sellerCrypto, seller.pubkey, ORDER, NOW - 5);
+    assert.equal(b.ingest(del), 'accepted');
+    assert.equal(b.ingest(r2), 'deleted');
+    assert.equal(b.ingest(r1), 'stale-revision');
+    assert.equal(b.size, 0);
+  }
+  // Conflicted rev=2 deleted at T-5 cannot accept an unconflicted rev=2 at T > T-5.
+  {
+    const { b } = book();
+    const r2a = await signedAd({ revision: 2, amountMax: '600000000' }, NOW - 10);
+    const r2b = await signedAd({ revision: 2, amountMax: '700000000' }, NOW);
+    const del = await createDeletionEvent(sellerCrypto, seller.pubkey, ORDER, NOW - 5);
+    assert.equal(b.ingest(r2a), 'accepted');
+    assert.equal(b.ingest(r2b), 'conflict');
+    assert.equal(b.ingest(del), 'accepted');
+    assert.equal(b.ingest(r2b), 'stale-revision');
+    assert.equal(b.size, 0);
+  }
+  // Superseded rev=2 expires without deletion: rev=1 with longer lifetime cannot resurrect.
+  {
+    const { b, clock } = book();
+    const r1 = await signedAd({ revision: 1, expiresAtSeconds: String(NOW + 1800) }, NOW);
+    const r2 = await signedAd({ revision: 2, expiresAtSeconds: String(NOW + 10) }, NOW - 10);
+    assert.equal(b.ingest(r1), 'accepted');
+    assert.equal(b.ingest(r2), 'replaced');
+    clock.now = NOW + 10;
+    assert.equal(b.ingest(r1), 'stale-revision');
+    assert.equal(b.size, 0);
+  }
+});
+
+test('single-author tombstone flooding and expiring ads cannot evict another author tombstone', async () => {
+  const fastSigner = (pubkey, counterStart = 1) => {
+    let n = counterStart;
+    return {
+      async signEvent(unsigned) {
+        const id = (n++).toString(16).padStart(64, '0');
+        return { id, pubkey, created_at: unsigned.created_at, kind: unsigned.kind, tags: unsigned.tags.map(t => [...t]), content: unsigned.content, sig: '1'.repeat(128) };
+      },
+    };
+  };
+  const verifier = { verifyEvent(event) { return event.pubkey === seller.pubkey ? sellerCrypto.verifyEvent(event) : true; } };
+  const sellerAd = await signedAd({ revision: 1 }, NOW);
+  const sellerDel = await createDeletionEvent(sellerCrypto, seller.pubkey, ORDER, NOW + 10);
+  const attacker = makeKey('tombstone-flooder');
+  const attackerFast = fastSigner(attacker.pubkey);
+
+  const { b, clock } = book(NOW, { verifier });
+  assert.equal(b.ingest(sellerAd), 'accepted');
+  assert.equal(b.ingest(sellerDel), 'accepted');
+
+  for (let i = 0; i < MAX_TOMBSTONES + 250; i++) {
+    const orderId = i.toString(16).padStart(64, '0');
+    const del = await createDeletionEvent(attackerFast, attacker.pubkey, orderId, NOW + 20 + i);
+    assert.equal(b.ingest(del), 'accepted');
+  }
+  // Swept/expired and evicted ads also cannot evict deletion tombstones.
+  for (let i = 0; i < MAX_TOMBSTONES + 50; i++) {
+    const orderId = (0x80000000 + i).toString(16).padStart(64, '0');
+    const ad = await createAdEvent(attackerFast, adFor({ maker: attacker.pubkey, orderId, expiresAtSeconds: String(NOW + 100 + i) }), NOW);
+    assert.equal(b.ingest(ad), 'accepted');
+  }
+  clock.now = NOW + 150;
+  assert.equal(b.ingest(sellerAd), 'deleted', 'seller tombstone survives single-author flood and ad churn');
+  assert.equal(b.revalidate(KEY).ok, false);
+
+  // Also when flooder fills tombstones BEFORE seller deletes, seller's deletion still survives subsequent flooding.
+  const { b: b2 } = book(NOW, { verifier });
+  for (let i = 0; i < MAX_TOMBSTONES + 100; i++) {
+    const orderId = i.toString(16).padStart(64, '0');
+    assert.equal(b2.ingest(await createDeletionEvent(attackerFast, attacker.pubkey, orderId, NOW + 20 + i)), 'accepted');
+  }
+  assert.equal(b2.ingest(sellerAd), 'accepted');
+  assert.equal(b2.ingest(sellerDel), 'accepted');
+  for (let i = MAX_TOMBSTONES + 100; i < MAX_TOMBSTONES + 300; i++) {
+    const orderId = i.toString(16).padStart(64, '0');
+    assert.equal(b2.ingest(await createDeletionEvent(attackerFast, attacker.pubkey, orderId, NOW + 20 + i)), 'accepted');
+  }
+  assert.equal(b2.ingest(sellerAd), 'deleted', 'late seller tombstone is protected against existing and ongoing single-author floods');
+
+  // Multi-key flooders (10 Sybil keys x 150 deletions each) also cannot evict a low-volume seller tombstone.
+  const { b: b3 } = book(NOW, { verifier });
+  assert.equal(b3.ingest(sellerAd), 'accepted');
+  assert.equal(b3.ingest(sellerDel), 'accepted');
+  for (let k = 0; k < 10; k++) {
+    const sybil = makeKey(`sybil-${k}`);
+    const sybilFast = fastSigner(sybil.pubkey, (k + 1) * 10_000);
+    for (let i = 0; i < 150; i++) {
+      const orderId = ((k << 16) + i).toString(16).padStart(64, '0');
+      assert.equal(b3.ingest(await createDeletionEvent(sybilFast, sybil.pubkey, orderId, NOW + 20 + i)), 'accepted');
+    }
+  }
+  assert.equal(b3.ingest(sellerAd), 'deleted', 'seller tombstone survives multi-author Sybil flooding');
 });
