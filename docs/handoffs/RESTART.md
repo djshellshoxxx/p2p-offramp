@@ -1,7 +1,43 @@
 # P2P Offramp restart — one EVM trade
 
-**Current restart contract (2026-11-04):** M-0 (land PR #26) is split, fixed and waiting on the owner.
-Start from this section; the 2026-10-31 contract and everything below it are historical provenance.
+**Current restart contract (2026-12-09):** the 2026-11-04 plan to merge the split stack #36 to #48 in order is
+withdrawn. On 2026-11-18 the owner chose per-area extraction onto fresh branches from `main` instead
+([gameplan](../consolidation/2026-11-18-branch-consolidation-gameplan.md)). The living disposition record is
+[the consolidation ledger](../consolidation/LEDGER.md). Start new work from `main`, not from any stack branch.
+
+- **`main`:** `121212e` (PR #284) when this was written. D8 still governs every merge: Tier C (contracts,
+  signing, terms binding, vault crypto, recovery, registry trust, release verification) needs owner approval.
+- **Decisions** ([index](../adr/ACCEPTED-DECISIONS-2026-11-04.md)): D1 and D4 to D9 are accepted; D7 was revised
+  on 2026-11-18 (optional packages accepted, one package per PR behind its own boundary check). D3 Option A is
+  merged. D2 (testnet trust root) stays proposed until the owner generates the key.
+- **Split stack:** #36 merged. #37, #38, #39, #41, #44 and #47 are closed as superseded by `main`. The
+  remaining stage PRs are historical donors; do not merge them. Each area's current home:
+
+  | Donor | Area | Current home (2026-12-09) |
+  | --- | --- | --- |
+  | #40 | EIP-1271, EVM admission, signed asset updates | `main`; #246, #247 to #250; branch `x-update-browser` |
+  | #42 | Personalization, web runtime, UI wiring | `main` (#267 to #272, #291); #237 to #239, #258; branch `x-zoom` |
+  | #43 | Native journey and retention | `main` (#257); #254 (D9 restart); branch `x-reconcile` |
+  | #45 | Intake evaluations | #155 |
+  | #46 | Optional packages | `main` (privacy-policy, #284); #224 to #226, #228 to #232 |
+  | #48 | Execution evidence | Kept as archive only; do not import `docs/execution` history |
+
+  The `x-*` branches (prefix `claude/loving-einstein-xgzvdy-`) port the last three units that exist only in the
+  stack: the release-update browser test, the real desktop-zoom harness and reconcile scenarios 4 to 6. #26 and
+  #28 are the umbrella and repair donors for all of the above; #35 (journey F01, F03, F06) is a historical donor
+  for the S07 work and stays Tier C.
+- **Blocked:**
+  - `build:testnet`: needs the D2 testnet key.
+  - The Sepolia drill: no secrets are configured.
+  - Deleting stale branches and pushing archive tags: agent tokens get HTTP 403; the owner does it in the UI.
+- **Environment notes:**
+  - Prefix every command with `PATH=/opt/node24/bin:$PATH`.
+  - Foundry and solc: install the checksum-pinned Foundry 1.5.1 archive and solc 0.8.30 static binary named in
+    `.devcontainer/Dockerfile`, then set `FOUNDRY_SOLC` to that solc and `FOUNDRY_OFFLINE=true`.
+  - Run a real `npm ci` in each worktree, and run one heavy gate at a time.
+
+**Previous restart contract (2026-11-04, historical):** M-0 (land PR #26) was split, fixed and waiting on
+the owner. Kept as provenance only; do not follow its merge order or next tasks.
 
 - **`main`:** `e9b9db3`, unchanged by the 2026-11-04 run. Nothing was merged: the merge policy (D8) is
   undecided, and Tier C stages always need owner approval.
