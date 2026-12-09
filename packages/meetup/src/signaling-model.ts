@@ -17,9 +17,11 @@ function parse(input:unknown):{message:Signal;encoded:string;bytes:number}{
  return{message,encoded,bytes};
 }
 export function createSignalDiagnosticModel(options:SignalDiagnosticOptions){return policyResult(()=>{
- const consentGeneration=integer(options.consentGeneration),sessionId=policyText(options.sessionId,128),wall=options.clock.wallMs.bind(options.clock),mono=options.clock.monotonicMs.bind(options.clock);
- if(typeof options.isCurrent!=='function')return policyStop();
- const current=options.isCurrent.bind(options),owner=createPolicyOwner(options.scope,scope=>current(scope,consentGeneration));
+ const opts=data(options,['scope','consentGeneration','sessionId','isCurrent','clock']);
+ const clock=data(opts.clock,['wallMs','monotonicMs']);
+ if(typeof clock.wallMs!=='function'||typeof clock.monotonicMs!=='function'||typeof opts.isCurrent!=='function')return policyStop();
+ const consentGeneration=integer(opts.consentGeneration),sessionId=policyText(opts.sessionId,128),wall=(clock.wallMs as ()=>number).bind(opts.clock),mono=(clock.monotonicMs as ()=>number).bind(opts.clock);
+ const current=(opts.isCurrent as SignalDiagnosticOptions['isCurrent']).bind(options),owner=createPolicyOwner(opts.scope,scope=>current(scope,consentGeneration));
  let closed=false,reason:string|null=null,last=-1,started=0,lastWall=-1,pendingBytes=0,offered=false,answered=false;
  const next=new Map<string,number>(),pending=new Map<string,{message:Signal;bytes:number;arrived:number}>(),replay=new Map<string,{fingerprint:string;until:number}>();
  const scope=owner.scope,initiator=[scope.accountKey,scope.peerKey].sort((a,b)=>a<b?-1:a>b?1:0)[0]!;

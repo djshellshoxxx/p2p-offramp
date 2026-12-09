@@ -4,7 +4,7 @@ import { readConsent, type LocationConsent, type ConsentScope } from './consent.
 import { assessClaim, parseClaim, type LocationClaim } from './location-claim.ts';
 import { blurMarker } from './blur.ts';
 import type { BlurredMarker } from './geohash.ts';
-import { DAY_MS, EPOCH_MS, bool, checkSignal, codeOf, data, failure, hex, integer, randomId, stop, success, vaultFailureCode, webCryptoFill,
+import { DAY_MS, EPOCH_MS, bool, checkSignal, codeOf, data, failure, hex, integer, listenSignal, randomId, stop, success, vaultFailureCode, webCryptoFill,
   type MeetupErrorCode, type MeetupResult, type RandomFill } from './shared.ts';
 import { decodeLedger, decodeMarkerRecord, LEDGER_RECORD_ID, MARKER_RECORD_ID, MAX_BUDGET_ENTRIES, MAX_LIFETIME_TRADES, payloadOf,
   type BudgetEntry, type Ledger, type MarkerRecord } from './budget-record.ts';
@@ -116,6 +116,7 @@ export function createDisclosureBudget(options: DisclosureBudgetOptions): Meetup
       if (closed) { wipe(); return failure('LOCKED'); }
       const job: Job = { controller: new AbortController(), buffers, consent, startedMono: 0, revision: 0, lastWall: 0, lock: undefined };
       active = job; let physicalStarted = false;
+      let unlistenExternal = () => {}, unlistenConsent = () => {};
       const admitted = (): void => {
         if (closed || active !== job) return stop('LOCKED');
         checkSignal(job.controller.signal); checkSignal(signal);
@@ -131,8 +132,8 @@ export function createDisclosureBudget(options: DisclosureBudgetOptions): Meetup
         const onConsent = () => { reason = 'CONSENT_REVOKED'; job.controller.abort(); };
         const onTimeout = () => { reason = 'TIMEOUT'; job.controller.abort(); };
         job.controller.signal.addEventListener('abort', finishAbort, { once: true });
-        signal?.addEventListener('abort', onExternal, { once: true }); initialConsent?.signal.addEventListener('abort', onConsent, { once: true });
-        if (signal?.aborted) onExternal(); if (initialConsent?.signal.aborted) onConsent();
+        unlistenExternal = listenSignal(signal, onExternal);
+        unlistenConsent = listenSignal(initialConsent?.signal, onConsent);
         const timer = setTimeout(onTimeout, BUDGET_OPERATION_MS); let entered = false, completed = false, output: T;
         const physical = Promise.resolve().then(() => {
           guard(job, false);
@@ -145,13 +146,13 @@ export function createDisclosureBudget(options: DisclosureBudgetOptions): Meetup
           guard(job, false); validateOutput?.(output); guard(job, false); return success(output);
         })
           .catch(error => failure<T>(codeOf(error, 'LEDGER_UNAVAILABLE'))).finally(() => {
-            wipe(); clearTimeout(timer); signal?.removeEventListener('abort', onExternal); initialConsent?.signal.removeEventListener('abort', onConsent);
+            wipe(); clearTimeout(timer); unlistenExternal(); unlistenConsent();
             job.controller.signal.removeEventListener('abort', finishAbort); if (active === job) active = undefined;
           });
         physicalStarted = true;
         // Cancellation resolves promptly, but ignored native work retains the one physical slot until it drains.
         return await Promise.race([physical, aborted]);
-      } catch (error) { wipe(); return failure(codeOf(error)); }
+      } catch (error) { unlistenExternal(); unlistenConsent(); wipe(); return failure(codeOf(error)); }
       finally { if (!physicalStarted && active === job) active = undefined; }
     }
     async function synchronize(job: Job): Promise<void> {

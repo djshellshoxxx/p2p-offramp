@@ -22,13 +22,16 @@ export function vaultFailureCode(input: unknown): 'LOCKED' | 'CANCELLED' | 'CONF
 export const success = <T>(value: T): MeetupResult<T> => Object.freeze({ ok: true, value });
 export const failure = <T = never>(code: MeetupErrorCode): MeetupResult<T> => Object.freeze({ ok: false, error: Object.freeze({ code }) });
 export function result<T>(work: () => T): MeetupResult<T> { try { return success(work()); } catch (error) { return failure(codeOf(error)); } }
+function reflect<T>(read: () => T): T { try { return read(); } catch { return stop(); } }
 export function data(input: unknown, required: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
-  if (typeof input !== 'object' || input === null || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) return stop();
-  const keys = Reflect.ownKeys(input);
+  if (typeof input !== 'object' || input === null || reflect(() => Array.isArray(input))) return stop();
+  const proto: unknown = reflect(() => Object.getPrototypeOf(input));
+  if (proto !== Object.prototype && proto !== null) return stop();
+  const keys = reflect(() => Reflect.ownKeys(input));
   if (keys.length > required.length + optional.length || keys.some(key => typeof key !== 'string' || ![...required, ...optional].includes(key))) return stop();
   const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   for (const key of [...required, ...optional]) {
-    const descriptor = Object.getOwnPropertyDescriptor(input, key);
+    const descriptor = reflect(() => Object.getOwnPropertyDescriptor(input, key));
     if (!descriptor) { if (required.includes(key)) return stop(); continue; }
     if (!descriptor.enumerable || !('value' in descriptor)) return stop();
     out[key] = descriptor.value;
@@ -36,20 +39,20 @@ export function data(input: unknown, required: readonly string[], optional: read
   return out;
 }
 export function list(input: unknown, limit: number): unknown[] {
-  if (!Array.isArray(input) || Object.getPrototypeOf(input) !== Array.prototype) return stop();
-  const length: unknown = Object.getOwnPropertyDescriptor(input, 'length')?.value;
+  if (!reflect(() => Array.isArray(input)) || reflect(() => Object.getPrototypeOf(input)) !== Array.prototype) return stop();
+  const length: unknown = reflect(() => Object.getOwnPropertyDescriptor(input, 'length'))?.value;
   if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0) return stop();
   if (length > limit) return stop('CAPACITY_EXCEEDED');
-  if (Reflect.ownKeys(input).length !== length + 1) return stop();
+  if (reflect(() => Reflect.ownKeys(input as object)).length !== length + 1) return stop();
   return Array.from({ length }, (_, index) => {
-    const descriptor = Object.getOwnPropertyDescriptor(input, String(index));
+    const descriptor = reflect(() => Object.getOwnPropertyDescriptor(input, String(index)));
     return descriptor?.enumerable && 'value' in descriptor ? descriptor.value as unknown : stop();
   });
 }
 export const integer = (value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): number =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max ? value : stop();
+  typeof value === 'number' && !Object.is(value, -0) && Number.isSafeInteger(value) && value >= min && value <= max ? value : stop();
 export const finite = (value: unknown, min: number, max: number, exclusiveMax = false): number =>
-  typeof value === 'number' && Number.isFinite(value) && value >= min && (exclusiveMax ? value < max : value <= max) ? value : stop();
+  typeof value === 'number' && !Object.is(value, -0) && Number.isFinite(value) && value >= min && (exclusiveMax ? value < max : value <= max) ? value : stop();
 export const hex = (value: unknown, length: number): string => typeof value === 'string' && value.length === length && /^[0-9a-f]+$/.test(value) ? value : stop();
 export const bool = (value: unknown): boolean => typeof value === 'boolean' ? value : stop();
 export const radius = (value: unknown): 500 | 1000 | 2000 => value === 500 || value === 1000 || value === 2000 ? value : stop();
@@ -66,12 +69,34 @@ export function randomId(fill: RandomFill): string {
 export function distanceM(latA: number, lonA: number, latB: number, lonB: number): number {
   const radians = Math.PI / 180, dLat = (latB - latA) * radians, dLon = (lonB - lonA) * radians;
   const a = Math.sin(dLat / 2) ** 2 + Math.cos(latA * radians) * Math.cos(latB * radians) * Math.sin(dLon / 2) ** 2;
-  return 2 * EARTH_RADIUS_M * Math.asin(Math.sqrt(Math.min(1, Math.max(0, a))));
+  return (2 * EARTH_RADIUS_M * Math.asin(Math.sqrt(Math.min(1, Math.max(0, a))))) || 0;
 }
+const abortSignalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
+const eventTargetAddListener = Object.getOwnPropertyDescriptor(EventTarget.prototype, 'addEventListener')!.value as (
+  this: EventTarget,
+  type: string,
+  listener: EventListenerOrEventListenerObject | null,
+  options?: boolean | AddEventListenerOptions,
+) => void;
+const eventTargetRemoveListener = Object.getOwnPropertyDescriptor(EventTarget.prototype, 'removeEventListener')!.value as (
+  this: EventTarget,
+  type: string,
+  listener: EventListenerOrEventListenerObject | null,
+  options?: boolean | EventListenerOptions,
+) => void;
 export function checkSignal(signal?: AbortSignal): void {
   if (signal === undefined) return;
   try {
-    const getter = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
-    if (Reflect.apply(getter, signal, [])) return stop('CANCELLED');
+    if (Reflect.apply(abortSignalAborted, signal, []) === true) return stop('CANCELLED');
   } catch (error) { return stop(codeOf(error) === 'CANCELLED' ? 'CANCELLED' : 'INVALID_INPUT'); }
+}
+export function listenSignal(signal: AbortSignal | undefined, listener: () => void): () => void {
+  if (signal === undefined) return () => {};
+  try {
+    Reflect.apply(eventTargetAddListener, signal, ['abort', listener, { once: true }]);
+    if (Reflect.apply(abortSignalAborted, signal, []) === true) listener();
+  } catch { return stop('INVALID_INPUT'); }
+  return () => {
+    try { Reflect.apply(eventTargetRemoveListener, signal, ['abort', listener]); } catch { /* Cleanup stays non-throwing. */ }
+  };
 }

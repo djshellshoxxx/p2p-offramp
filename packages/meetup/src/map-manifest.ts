@@ -142,14 +142,15 @@ export const xyzForDisplay = (
       r = (clipped * Math.PI) / 180;
     return Object.freeze({
       z,
-      x: Math.min(n - 1, Math.max(0, Math.floor(((wrapped + 180) / 360) * n))),
-      y: Math.min(
-        n - 1,
-        Math.max(
-          0,
-          Math.floor(((1 - Math.asinh(Math.tan(r)) / Math.PI) / 2) * n),
-        ),
-      ),
+      x: Math.min(n - 1, Math.max(0, Math.floor(((wrapped + 180) / 360) * n))) || 0,
+      y:
+        Math.min(
+          n - 1,
+          Math.max(
+            0,
+            Math.floor(((1 - Math.asinh(Math.tan(r)) / Math.PI) / 2) * n),
+          ),
+        ) || 0,
       latitudeClipped: clipped !== lat,
     });
   });
@@ -258,11 +259,21 @@ export function createMapValidator(
         close() {},
       });
     }
-    const owner = createPolicyOwner(options.scope, options.isCurrent),
-      clock = options.nowMs,
-      lookup = options.lookup,
+    const opts = data(options, [
+        "scope",
+        "isCurrent",
+        "nowMs",
+        "licenses",
+        "lookup",
+      ]),
+      owner = createPolicyOwner(
+        opts.scope,
+        opts.isCurrent as MapValidationOptions["isCurrent"],
+      ),
+      clock = opts.nowMs as MapValidationOptions["nowMs"],
+      lookup = opts.lookup as MapValidationOptions["lookup"],
       licenses = new Set(
-        list(options.licenses, 128).map((l) => policyText(l, 128)),
+        list(opts.licenses, 128).map((l) => policyText(l, 128)),
       );
     if (typeof clock !== "function" || typeof lookup !== "function")
       return policyStop();
@@ -310,11 +321,15 @@ export function createMapValidator(
           owner.guard();
           const { signature: ignored, ...unsigned } = p,
             payload = owner.own(policyBytes(unsigned));
-          if (
-            (await verify({ canonicalPayload: payload, signature, signal })) !==
-            true
-          )
-            return policyStop("BAD_SIGNATURE");
+          let verified = false;
+          try {
+            verified =
+              (await verify({ canonicalPayload: payload, signature, signal })) ===
+              true;
+          } finally {
+            owner.release(payload);
+          }
+          if (!verified) return policyStop("BAD_SIGNATURE");
           owner.guard();
           const digest = await sha256Hex(bytes);
           owner.guard();

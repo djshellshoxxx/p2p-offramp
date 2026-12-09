@@ -29,14 +29,16 @@ const ascii = (v: unknown, max: number) =>
     : stop();
 const num = (v: string, max: number, min = 0) =>
   /^(0|[1-9][0-9]*)$/.test(v) ? integer(Number(v), min, max) : stop();
+function ipv4(v: string): boolean {
+  if (!/^[0-9.]+$/.test(v)) return false;
+  const p = v.split(".");
+  return (
+    p.length === 4 &&
+    p.every((o) => /^(0|[1-9][0-9]{0,2})$/.test(o) && Number(o) <= 255)
+  );
+}
 function ip(v: string): boolean {
-  if (/^[0-9.]+$/.test(v)) {
-    const p = v.split(".");
-    return (
-      p.length === 4 &&
-      p.every((o) => /^(0|[1-9][0-9]{0,2})$/.test(o) && Number(o) <= 255)
-    );
-  }
+  if (/^[0-9.]+$/.test(v)) return ipv4(v);
   if (
     !/^[0-9a-fA-F:.]+$/.test(v) ||
     v.includes(":::") ||
@@ -46,14 +48,16 @@ function ip(v: string): boolean {
   let s = v;
   if (v.includes(".")) {
     const at = v.lastIndexOf(":");
-    if (at < 0 || !ip(v.slice(at + 1))) return false;
+    if (at < 0 || v.slice(0, at).includes(".") || !ipv4(v.slice(at + 1))) return false;
     s = v.slice(0, at) + ":0:0";
   }
+  if ((s.startsWith(":") && !s.startsWith("::")) || (s.endsWith(":") && !s.endsWith("::")))
+    return false;
   const parts = s.split(":").filter(Boolean);
   if (parts.some((p) => !/^[0-9a-fA-F]{1,4}$/.test(p))) return false;
   return s.includes("::")
     ? parts.length < 8
-    : parts.length === 8 && s[0] !== ":" && !s.endsWith(":");
+    : parts.length === 8;
 }
 export interface RelayCandidate {
   readonly type: "relay";

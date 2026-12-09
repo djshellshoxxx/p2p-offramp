@@ -98,10 +98,24 @@ export function createGeofence(options: {
   readonly clearTimer?: (handle: unknown) => void;
 }): MeetupResult<FenceController> {
   return result(() => {
-    const parsed = parseFencePlan(options.plan);
+    const opts = data(
+      options,
+      [
+        "plan",
+        "scope",
+        "consent",
+        "isCurrent",
+        "wallNowMs",
+        "monotonicNowMs",
+        "isUserGesture",
+        "geodesic",
+      ],
+      ["setTimer", "clearTimer"],
+    );
+    const parsed = parseFencePlan(opts.plan);
     if (!parsed.ok) return stop(parsed.error.code);
     const plan = parsed.value;
-    const s = data(options.scope, [
+    const s = data(opts.scope, [
         "binding",
         "tradeHash",
         "termsHash",
@@ -115,9 +129,14 @@ export function createGeofence(options: {
         accountKey: hex(s.accountKey, 64),
         peerKey: hex(s.peerKey, 64),
       });
-    if (scope.accountKey === scope.peerKey || options.geodesic === null)
+    if (scope.accountKey === scope.peerKey || opts.geodesic === null)
       return stop("UNSUPPORTED_RESOLUTION");
-    const adapter = data(options.geodesic, ["id", "distanceM"]);
+    let adapter: Record<string, unknown>;
+    try {
+      adapter = data(opts.geodesic, ["id", "distanceM"]);
+    } catch {
+      return stop("UNSUPPORTED_RESOLUTION");
+    }
     if (
       typeof adapter.id !== "string" ||
       !/^[A-Za-z0-9._/-]{1,128}$/.test(adapter.id) ||
@@ -125,11 +144,11 @@ export function createGeofence(options: {
     )
       return stop("UNSUPPORTED_RESOLUTION");
     const distance = adapter.distanceM as (coordinates: Float64Array) => number,
-      consent = options.consent,
-      current = options.isCurrent,
-      wall = options.wallNowMs,
-      mono = options.monotonicNowMs,
-      gesture = options.isUserGesture;
+      consent = opts.consent as LocationConsent,
+      current = opts.isCurrent as (scope: FenceScope) => boolean,
+      wall = opts.wallNowMs as () => number,
+      mono = opts.monotonicNowMs as () => number,
+      gesture = opts.isUserGesture as () => boolean;
     if ([current, wall, mono, gesture].some((f) => typeof f !== "function"))
       return stop();
     const initial = readConsent(consent, "collect");
@@ -148,13 +167,21 @@ export function createGeofence(options: {
       count = 0,
       exitCount = 0,
       lastExit = -1;
-    if ((options.setTimer === undefined) !== (options.clearTimer === undefined))
+    if ((opts.setTimer === undefined) !== (opts.clearTimer === undefined))
+      return stop();
+    if (
+      opts.setTimer !== undefined &&
+      (typeof opts.setTimer !== "function" ||
+        typeof opts.clearTimer !== "function")
+    )
       return stop();
     const setTimer =
-        options.setTimer ??
+        (opts.setTimer as
+          | ((callback: () => void, ms: number) => unknown)
+          | undefined) ??
         ((callback: () => void, ms: number) => setTimeout(callback, ms)),
       clearTimer =
-        options.clearTimer ??
+        (opts.clearTimer as ((handle: unknown) => void) | undefined) ??
         ((handle: unknown) =>
           clearTimeout(handle as ReturnType<typeof setTimeout>));
     let timer: unknown;
@@ -218,8 +245,14 @@ export function createGeofence(options: {
       }
     };
     const time = () => {
-      const w = integer(wall()),
+      let w: number, m: number;
+      try {
+        w = integer(wall());
         m = integer(mono());
+      } catch {
+        end();
+        return stop("CLOCK_ROLLBACK");
+      }
       guard();
       if (w < lastWall || m < lastMono) {
         end();
@@ -582,14 +615,28 @@ export function createMeetupReplayProjection(options: {
 }> {
   let cleanup: ReturnType<typeof createPolicyOwner> | undefined;
   const result = policyResult(() => {
-    const planHash = hex(options.planHash, 64),
-      sessionId = hex(options.sessionId, 32),
-      clock = options.nowMs,
+    const opts = data(options, [
+        "scope",
+        "planHash",
+        "sessionId",
+        "isCurrent",
+        "nowMs",
+        "persistence",
+      ]),
+      planHash = hex(opts.planHash, 64),
+      sessionId = hex(opts.sessionId, 32),
+      clock = opts.nowMs as () => number,
       FORMAT = "p2p-offramp/meetup-replay/local/v1";
     if (typeof clock !== "function") return policyStop();
-    const owner = createPolicyOwner(options.scope, options.isCurrent);
+    const owner = createPolicyOwner(
+      opts.scope,
+      opts.isCurrent as (scope: PolicyScope) => boolean,
+    );
     cleanup = owner;
-    const store = createPolicyVault(owner, options.persistence);
+    const store = createPolicyVault(
+      owner,
+      opts.persistence as PolicyVaultOptions,
+    );
     const expected = { ...owner.scope, planHash, sessionId };
     type Replay = {
       format: typeof FORMAT;

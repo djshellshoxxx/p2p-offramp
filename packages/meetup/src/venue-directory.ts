@@ -308,21 +308,41 @@ export function createVenueDirectory(
             }),
           }),
       });
-    const version = policyText(options.policyVersion, 128),
-      keys = new Set(list(options.publisherKeys, 128).map((k) => hex(k, 64))),
-      blocked = new Set(list(options.blockedKeys, 128).map((k) => hex(k, 64))),
+    const opts = data(options, [
+        "scope",
+        "isCurrent",
+        "persistence",
+        "policyVersion",
+        "publisherKeys",
+        "blockedKeys",
+        "licenses",
+        "nowMs",
+        "lastRefreshAtMs",
+        "moderate",
+        "verify",
+      ]),
+      version = policyText(opts.policyVersion, 128),
+      keys = new Set(list(opts.publisherKeys, 128).map((k) => hex(k, 64))),
+      blocked = new Set(list(opts.blockedKeys, 128).map((k) => hex(k, 64))),
       licenses = new Set(
-        list(options.licenses, 128).map((v) => policyText(v, 128)),
+        list(opts.licenses, 128).map((v) => policyText(v, 128)),
       ),
-      clock = options.nowMs,
-      refresh = options.lastRefreshAtMs,
-      moderate = options.moderate,
-      verify = options.verify;
+      clock = opts.nowMs as VenueDirectoryOptions["nowMs"],
+      refresh = opts.lastRefreshAtMs as VenueDirectoryOptions["lastRefreshAtMs"],
+      moderate = opts.moderate as VenueDirectoryOptions["moderate"],
+      verify = opts.verify as VenueDirectoryOptions["verify"];
     if ([clock, refresh, moderate, verify].some((f) => typeof f !== "function"))
       return policyStop();
-    const owner = createPolicyOwner(options.scope, options.isCurrent, 30000);
+    const owner = createPolicyOwner(
+      opts.scope,
+      opts.isCurrent as VenueDirectoryOptions["isCurrent"],
+      30000,
+    );
     cleanup = owner;
-    const storage = createPolicyVault(owner, options.persistence);
+    const storage = createPolicyVault(
+      owner,
+      opts.persistence as PolicyVaultOptions,
+    );
     return Object.freeze({
       close: owner.close,
       apply: (recordInputs: unknown, revokeInputs: unknown) =>
@@ -366,20 +386,24 @@ export function createVenueDirectory(
             if (!keys.has(p.publisherKey))
               return policyStop("UNTRUSTED_PUBLISHER");
             const { signature, ...unsigned } = p,
-              bytes = owner.own(policyBytes(unsigned)),
-              digest = await sha256Hex(bytes);
-            owner.guard();
-            const passed = await verify({
-              kind,
-              domain: kind === "record" ? "p2p-offramp/venue/v1" : null,
-              publisherKey: p.publisherKey,
-              canonicalPayload: bytes,
-              signature,
-              signal,
-            });
-            owner.guard();
-            if (passed !== true) return policyStop("BAD_SIGNATURE");
-            return digest;
+              bytes = owner.own(policyBytes(unsigned));
+            try {
+              const digest = await sha256Hex(bytes);
+              owner.guard();
+              const passed = await verify({
+                kind,
+                domain: kind === "record" ? "p2p-offramp/venue/v1" : null,
+                publisherKey: p.publisherKey,
+                canonicalPayload: bytes,
+                signature,
+                signal,
+              });
+              owner.guard();
+              if (passed !== true) return policyStop("BAD_SIGNATURE");
+              return digest;
+            } finally {
+              owner.release(bytes);
+            }
           };
           for (const bytes of revokes) {
             try {

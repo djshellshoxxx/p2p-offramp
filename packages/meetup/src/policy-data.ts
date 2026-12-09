@@ -2,7 +2,6 @@
 import {
   parseTradeBinding,
   type TradeBinding,
-  parseStrictJsonBytes,
   type VaultService,
   type VaultSession,
   type VaultSessionAuthority,
@@ -93,54 +92,249 @@ export function policyText(v: unknown, max: number, empty = false): string {
     return policyStop();
   return v;
 }
+const policyReflect = <T>(read: () => T): T => {
+  try {
+    return read();
+  } catch {
+    return policyStop();
+  }
+};
 /** RFC8785 subset for detached fixed schemas; safe integers include negative public coordinates. */
-export function policyCanonical(v: unknown): string {
+export function policyCanonical(v: unknown, depth = 0): string {
+  if (depth > 16) return policyStop();
   if (v === null || typeof v === "boolean") return JSON.stringify(v);
   if (typeof v === "number") {
-    if (!Number.isSafeInteger(v)) return policyStop();
+    if (!Number.isSafeInteger(v) || Object.is(v, -0)) return policyStop();
     return JSON.stringify(v);
   }
   if (typeof v === "string") {
     policyText(v, 2 * 1024 * 1024, true);
     return JSON.stringify(v);
   }
-  if (Array.isArray(v)) return "[" + v.map(policyCanonical).join(",") + "]";
-  if (v && typeof v === "object")
+  if (policyReflect(() => Array.isArray(v))) {
+    if (policyReflect(() => Object.getPrototypeOf(v)) !== Array.prototype)
+      return policyStop();
+    const lenDesc = policyReflect(() => Object.getOwnPropertyDescriptor(v, "length"));
+    const length = lenDesc && "value" in lenDesc ? lenDesc.value : -1;
+    if (
+      typeof length !== "number" ||
+      !Number.isSafeInteger(length) ||
+      length < 0 ||
+      policyReflect(() => Reflect.ownKeys(v as object)).length !== length + 1
+    )
+      return policyStop();
+    const items: string[] = [];
+    for (let i = 0; i < length; i++) {
+      const desc = policyReflect(() =>
+        Object.getOwnPropertyDescriptor(v, String(i)),
+      );
+      if (!desc || !desc.enumerable || !("value" in desc)) return policyStop();
+      items.push(policyCanonical(desc.value, depth + 1));
+    }
+    return "[" + items.join(",") + "]";
+  }
+  if (v && typeof v === "object") {
+    const proto: unknown = policyReflect(() => Object.getPrototypeOf(v));
+    if (proto !== Object.prototype && proto !== null) return policyStop();
+    const rawKeys = policyReflect(() => Reflect.ownKeys(v));
+    const keys: string[] = [];
+    for (const key of rawKeys) {
+      if (
+        typeof key !== "string" ||
+        key === "__proto__" ||
+        key === "constructor" ||
+        key === "prototype"
+      )
+        return policyStop();
+      const desc = policyReflect(() => Object.getOwnPropertyDescriptor(v, key));
+      if (!desc || !desc.enumerable || !("value" in desc)) return policyStop();
+      policyText(key, 256, true);
+      keys.push(key);
+    }
+    keys.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
     return (
       "{" +
-      Object.keys(v)
-        .sort((left, right) => left < right ? -1 : left > right ? 1 : 0)
+      keys
         .map(
           (k) =>
             JSON.stringify(k) +
             ":" +
-            policyCanonical((v as Record<string, unknown>)[k]),
+            policyCanonical(
+              policyReflect(() => Object.getOwnPropertyDescriptor(v, k))!.value,
+              depth + 1,
+            ),
         )
         .join(",") +
       "}"
     );
+  }
   return policyStop();
 }
 export const policyBytes = (v: unknown): Uint8Array<ArrayBuffer> =>
   new TextEncoder().encode(policyCanonical(v));
 const base = Object.getPrototypeOf(Uint8Array.prototype),
+  tagGetter = Object.getOwnPropertyDescriptor(base, Symbol.toStringTag)!.get!,
   lengthGetter = Object.getOwnPropertyDescriptor(base, "byteLength")!.get!,
+  offsetGetter = Object.getOwnPropertyDescriptor(base, "byteOffset")!.get!,
   bufferGetter = Object.getOwnPropertyDescriptor(base, "buffer")!.get!;
+function readGenuineUint8View(
+  input: unknown,
+  max: number,
+): Uint8Array<ArrayBuffer> {
+  let tag: unknown, n: number, offset: number, b: unknown;
+  try {
+    tag = Reflect.apply(tagGetter, input, []);
+    n = Reflect.apply(lengthGetter, input, []) as number;
+    offset = Reflect.apply(offsetGetter, input, []) as number;
+    b = Reflect.apply(bufferGetter, input, []) as unknown;
+  } catch {
+    return policyStop();
+  }
+  if (tag !== "Uint8Array") return policyStop();
+  if (!Number.isSafeInteger(n) || n < 0 || n > max)
+    return policyStop("CAPACITY_EXCEEDED");
+  if (!Number.isSafeInteger(offset) || offset < 0) return policyStop();
+  if (!(b instanceof ArrayBuffer)) return policyStop();
+  return new Uint8Array(b, offset, n);
+}
 export function policyCopy(
   input: unknown,
   max: number,
 ): Uint8Array<ArrayBuffer> {
-  const n = Reflect.apply(lengthGetter, input, []) as number,
-    b = Reflect.apply(bufferGetter, input, []) as unknown;
-  if (!Number.isSafeInteger(n) || n < 0 || n > max)
-    return policyStop("CAPACITY_EXCEEDED");
-  if (!(b instanceof ArrayBuffer)) return policyStop();
-  const copy = new Uint8Array(n);
-  copy.set(input as Uint8Array);
+  const view = readGenuineUint8View(input, max);
+  const copy = new Uint8Array(view.byteLength);
+  copy.set(view);
   return copy;
 }
-export const policyJson = (b: Uint8Array, max: number): unknown =>
-  parseStrictJsonBytes(b, max);
+class PolicyJsonParser {
+  #index = 0;
+  #nodes = 0;
+  readonly #source: string;
+  constructor(source: string) {
+    this.#source = source;
+  }
+  #ws(): void {
+    while (/[\t\n\r ]/.test(this.#source[this.#index] ?? "x")) this.#index++;
+  }
+  #string(): string {
+    const start = this.#index++;
+    for (;;) {
+      const character = this.#source[this.#index++];
+      if (character === undefined) return policyStop();
+      if (character === "\\") {
+        if (this.#source[this.#index++] === undefined) return policyStop();
+      } else if (character === '"') {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(this.#source.slice(start, this.#index));
+        } catch {
+          return policyStop();
+        }
+        if (
+          typeof parsed !== "string" ||
+          /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(
+            parsed,
+          )
+        )
+          return policyStop();
+        return parsed;
+      }
+    }
+  }
+  #literal(word: string, value: unknown): unknown {
+    if (this.#source.startsWith(word, this.#index)) {
+      this.#index += word.length;
+      return value;
+    }
+    return policyStop();
+  }
+  #value(depth: number): unknown {
+    if (depth > 8 || ++this.#nodes > 500_000) return policyStop();
+    this.#ws();
+    const character = this.#source[this.#index];
+    if (character === '"') return this.#string();
+    if (character === "t") return this.#literal("true", true);
+    if (character === "f") return this.#literal("false", false);
+    if (character === "n") return this.#literal("null", null);
+    if (character === "[") {
+      this.#index++;
+      this.#ws();
+      const items: unknown[] = [];
+      if (this.#source[this.#index] === "]") {
+        this.#index++;
+        return items;
+      }
+      for (;;) {
+        if (items.length >= 65_536) return policyStop("CAPACITY_EXCEEDED");
+        items.push(this.#value(depth + 1));
+        this.#ws();
+        const separator = this.#source[this.#index++];
+        if (separator === "]") return items;
+        if (separator !== ",") return policyStop();
+      }
+    }
+    if (character === "{") {
+      this.#index++;
+      this.#ws();
+      const value: Record<string, unknown> = Object.create(
+        null,
+      ) as Record<string, unknown>;
+      if (this.#source[this.#index] === "}") {
+        this.#index++;
+        return value;
+      }
+      for (let count = 0; ; count++) {
+        this.#ws();
+        if (this.#source[this.#index] !== '"' || count >= 32)
+          return policyStop();
+        const key = this.#string();
+        if (
+          Object.hasOwn(value, key) ||
+          key === "__proto__" ||
+          key === "constructor" ||
+          key === "prototype"
+        )
+          return policyStop();
+        this.#ws();
+        if (this.#source[this.#index++] !== ":") return policyStop();
+        value[key] = this.#value(depth + 1);
+        this.#ws();
+        const separator = this.#source[this.#index++];
+        if (separator === "}") return value;
+        if (separator !== ",") return policyStop();
+      }
+    }
+    const start = this.#index;
+    if (this.#source[this.#index] === "-") this.#index++;
+    while (/[0-9]/.test(this.#source[this.#index] ?? "x")) this.#index++;
+    const encoded = this.#source.slice(start, this.#index);
+    if (encoded === "-0" || !/^-?(0|[1-9][0-9]{0,15})$/.test(encoded))
+      return policyStop();
+    const parsed = Number(encoded);
+    if (!Number.isSafeInteger(parsed) || Object.is(parsed, -0))
+      return policyStop();
+    return parsed;
+  }
+  parse(): unknown {
+    const value = this.#value(0);
+    this.#ws();
+    if (this.#index !== this.#source.length) return policyStop();
+    return value;
+  }
+}
+export function policyJson(b: Uint8Array, max: number): unknown {
+  const view = readGenuineUint8View(b, max);
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      view,
+    );
+  } catch {
+    return policyStop();
+  }
+  if (text.charCodeAt(0) === 0xfeff) return policyStop();
+  return new PolicyJsonParser(text).parse();
+}
 export function assertPolicyCanonical(b: Uint8Array, v: unknown): void {
   const e = policyBytes(v);
   try {
@@ -286,9 +480,11 @@ export function createPolicyVault(
   owner: PolicyOwner,
   options: PolicyVaultOptions,
 ) {
-  const { vault, session } = options,
-    id = hex(options.recordId, 32),
-    current = options.isStorageCurrent,
+  const opts = data(options, ["vault", "session", "recordId", "isStorageCurrent"]),
+    vault = opts.vault as PolicyVaultOptions["vault"],
+    session = opts.session as VaultSession,
+    id = hex(opts.recordId, 32),
+    current = opts.isStorageCurrent as PolicyVaultOptions["isStorageCurrent"],
     FORMAT = "p2p-offramp/meetup-local-parts/v1",
     LIMIT = 2 * 1024 * 1024,
     PART = 96 * 1024;
@@ -347,7 +543,14 @@ export function createPolicyVault(
     return decode(p.payload, 256 * 1024);
   };
   try {
-    if (typeof current !== "function") return policyStop();
+    if (
+      !vault ||
+      typeof vault.read !== "function" ||
+      typeof vault.commit !== "function" ||
+      typeof vault.captureSession !== "function" ||
+      typeof current !== "function"
+    )
+      return policyStop();
     lease = unwrap(vault.captureSession(session, owner.close));
     owner.onClose(() => lease?.dispose());
     guard();
@@ -412,8 +615,10 @@ export function createPolicyVault(
         offset += n;
       }
       if (offset !== length) return policyStop("INTEGRITY_FAILURE");
+      const value = policyJson(output, LIMIT);
+      owner.release(output);
       lastParts = ids;
-      return { revision, value: policyJson(output, LIMIT) };
+      return { revision, value };
     },
     async write(
       revision: number,
