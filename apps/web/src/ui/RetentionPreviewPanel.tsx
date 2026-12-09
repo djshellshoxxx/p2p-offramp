@@ -23,6 +23,8 @@ export function RetentionPreviewPanel({ services }: { readonly services: AppServ
   const [view, setView] = useState<View | null>(null);
   owner.current = services;
 
+  const currentState = (service: AppServices) => (service.current ?? service.getSnapshot?.())?.state;
+
   function retire() {
     const previous = request.current; request.current = null;
     previous?.controller.abort();
@@ -33,7 +35,7 @@ export function RetentionPreviewPanel({ services }: { readonly services: AppServ
     // same-profile reopen can occur between renders; neither may retain counts.
     const stop = services?.subscribe(() => {
       if (owner.current !== services) return;
-      if (services.current.state !== 'unlocked' || services.selectionScope() !== scope || services.profileId !== profileId) {
+      if (currentState(services) !== 'unlocked' || services.selectionScope() !== scope || services.profileId !== profileId) {
         retire(); setView(null);
       }
     });
@@ -41,7 +43,7 @@ export function RetentionPreviewPanel({ services }: { readonly services: AppServ
   }, [services, scope, profileId, status.state]);
 
   const selected = (selection: Selection) => owner.current === selection.owner && selection.owner === services &&
-    selection.owner.current.state === 'unlocked' && selection.owner.selectionScope() === selection.scope &&
+    currentState(selection.owner) === 'unlocked' && selection.owner.selectionScope() === selection.scope &&
     selection.owner.profileId === selection.profileId;
   const visible = view && selected(view.selection) ? view : null;
   const busy = visible?.kind === 'pending';
@@ -50,7 +52,7 @@ export function RetentionPreviewPanel({ services }: { readonly services: AppServ
     // Own the first request before the disabled state renders. A retained handler
     // also cannot start an inspection for a newly selected profile.
     if (!mounted.current || request.current || !services || owner.current !== services ||
-        services.current.state !== 'unlocked' || services.selectionScope() !== scope ||
+        currentState(services) !== 'unlocked' || services.selectionScope() !== scope ||
         profileId === null || services.profileId !== profileId) return;
     const selection: Selection = { owner: services, scope, profileId };
     const job: Request = { selection, controller: new AbortController() };
