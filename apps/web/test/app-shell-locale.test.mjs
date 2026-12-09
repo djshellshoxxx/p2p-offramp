@@ -47,7 +47,7 @@ const words = node => Array.isArray(node) ? node.map(words).join('') : typeof no
 
 // Execute maintained App handlers and dependency-aware hooks. Child screens are
 // inert render nodes; this tests shell state, not DOM or native persistence.
-function mounted(t) {
+function mounted(t, { initialServices = undefined } = {}) {
   localeStore.select('en');
   const states = [], refs = [], effects = [], calls = [], listeners = new Map();
   const held = { status: deferred(), lock: deferred() }, snapshot = { state: 'unlocked' };
@@ -57,9 +57,10 @@ function mounted(t) {
     removeEventListener(name, listener) { if (listeners.get(name) === listener) listeners.delete(name); } };
   const document = Object.assign(new EventTarget(), { documentElement: { lang: '', dir: '' }, title: '', visibilityState: 'visible' });
   let scope = 1;
-  const services = { subscribe: () => () => {}, getSnapshot: () => snapshot, selectionScope: () => scope,
+  const defaultServices = { subscribe: () => () => {}, getSnapshot: () => snapshot, selectionScope: () => scope,
     async status() { calls.push('status'); return held.status.promise; },
     async lock() { calls.push('lock'); return held.lock.promise; } };
+  let activeServices = initialServices === undefined ? defaultServices : initialServices;
   function effect(callback, dependencies) {
     const at = effectAt++, previous = effects[at];
     if (!previous || dependencies.some((value, index) => !Object.is(value, previous.dependencies[index])))
@@ -85,7 +86,7 @@ function mounted(t) {
   runInNewContext(`${hook}\n${emitted}\nglobalThis.Shell = App;`, context);
   function view() {
     for (let attempt = 0; dirty && attempt < 10; attempt++) {
-      dirty = false; stateAt = refAt = effectAt = 0; root = context.Shell({ services });
+      dirty = false; stateAt = refAt = effectAt = 0; root = context.Shell({ services: activeServices });
       for (const item of effects) if (item.pending) { item.pending = false; item.stop?.(); item.stop = item.callback(); }
     }
     assert.equal(dirty, false, 'shell state settles after the controlled event');
@@ -95,6 +96,8 @@ function mounted(t) {
   t.after(() => { unmount(); localeStore.select('en'); });
   const button = kind => nodes(view(), node => node.type === 'button' && words(node) === (kind === 'lock' ? m.lock : m.refresh))[0];
   return { calls, held, document, window, view, button, unmount,
+    bindServices(next = defaultServices) { activeServices = next; dirty = true; return view(); },
+    dispatchWindow(name, event = {}) { listeners.get(name)?.(event); return view(); },
     changeSelection() { scope++; dirty = true; return view(); },
     get writes() { return writes; }, get headingFocus() { return headingFocus; },
     click(kind) { const target = button(kind); assert.ok(target); assert.equal(target.props.disabled, false); target.props.onClick(); view(); },
@@ -139,6 +142,35 @@ test('ordinary Settings counts foreground categories only after opt-in and erase
   assert.equal(panel().props.controller.getSnapshot().enabled, false);
   assert.deepEqual(panel().props.controller.getSnapshot().counts, empty);
   assert.deepEqual(ui.calls, []);
+});
+
+test('pagehide retires counts, persisted pageshow starts a fresh off session, and startup services change retires pre-startup consent', t => {
+  const ui = mounted(t, { initialServices: null });
+  const panel = () => nodes(ui.view(), node => node.type === LocalScreenAnalytics)[0];
+  const empty = { home: 0, offers: 0, trade: 0, recovery: 0, settings: 0 };
+  assert.equal(panel(), undefined);
+  ui.navigate('#/settings');
+  const preStartup = panel().props.controller;
+  preStartup.optIn();
+  assert.equal(preStartup.getSnapshot().counts.settings, 1);
+  ui.bindServices();
+  assert.equal(preStartup.getSnapshot().retired, true);
+  assert.equal(panel().props.controller.getSnapshot().enabled, false);
+  assert.deepEqual(panel().props.controller.getSnapshot().counts, empty);
+  const active = panel().props.controller;
+  active.optIn();
+  assert.equal(active.getSnapshot().counts.settings, 1);
+  ui.dispatchWindow('pageshow', { persisted: false });
+  assert.equal(panel().props.controller, active);
+  ui.dispatchWindow('pagehide', { persisted: true });
+  assert.equal(active.getSnapshot().retired, true);
+  assert.deepEqual(active.getSnapshot().counts, empty);
+  ui.dispatchWindow('pageshow', { persisted: true });
+  const resumed = panel().props.controller;
+  assert.notEqual(resumed, active);
+  assert.equal(resumed.getSnapshot().retired, false);
+  assert.equal(resumed.getSnapshot().enabled, false);
+  assert.deepEqual(resumed.getSnapshot().counts, empty);
 });
 
 test('live locale selection updates navigation labels without changing routes or issuing commands', t => {

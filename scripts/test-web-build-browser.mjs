@@ -111,12 +111,32 @@ async function checkLocalScreenCounts(page) {
   await panel.locator('#local-screen-counts-opt-in').click();
   await nav.getByRole('link', { name: 'Offers', exact: true }).click();
   await page.getByRole('heading', { name: 'Offers', level: 1, exact: true }).waitFor();
+  await page.evaluate(hash => { location.hash = hash; }, '#/trade/' + 'a'.repeat(32));
+  await page.getByRole('heading', { name: 'Trade review', level: 1, exact: true }).waitFor();
+  await page.evaluate(hash => { location.hash = hash; }, '#/trade/' + 'b'.repeat(32));
+  await page.evaluate(() => { location.hash = '#/unknown-route?secret=PRIVATE'; });
+  await page.getByRole('heading', { name: 'Page unavailable', level: 1, exact: true }).waitFor();
   await settings.click();
   await panel.locator('#local-screen-counts-review').click();
-  const preview = JSON.parse(await panel.locator('#local-screen-counts-export').inputValue());
+  const previewText = await panel.locator('#local-screen-counts-export').inputValue();
+  assert.doesNotMatch(previewText, /PRIVATE|aaaa|bbbb/);
+  const preview = JSON.parse(previewText);
   assert.deepEqual(preview, { format: 'p2p-offramp/local-screen-counts/v1', counts: {
-    home: 0, offers: 1, trade: 0, recovery: 0, settings: 2,
+    home: 0, offers: 1, trade: 1, recovery: 0, settings: 2,
   } });
+  await page.setViewportSize({ width: 320, height: 900 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'Settings screen counts fit 320px');
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const countsDownloadReady = page.waitForEvent('download');
+  await panel.locator('#local-screen-counts-download').click();
+  const countsDownload = await countsDownloadReady;
+  assert.equal(countsDownload.suggestedFilename(), 'p2p-offramp-screen-counts.json');
+  assert.equal(await readFile(await countsDownload.path(), 'utf8'), previewText);
+  await panel.locator('#local-screen-counts-clear').click();
+  await panel.locator('#local-screen-counts-opt-in').waitFor();
+  assert.deepEqual(await panel.locator('tbody td').allTextContents(), ['0', '0', '0', '0', '0']);
+  assert.equal(await panel.locator('#local-screen-counts-export').count(), 0);
+  await panel.locator('#local-screen-counts-opt-in').click();
   await panel.locator('#local-screen-counts-opt-out').click();
   await panel.locator('#local-screen-counts-opt-in').waitFor();
   assert.deepEqual(await panel.locator('tbody td').allTextContents(), ['0', '0', '0', '0', '0']);
@@ -335,8 +355,15 @@ try {
       await page.getByRole('button', { name: 'Unlock local vault', exact: true }).click();
       await page.getByText('Vault unlocked', { exact: true }).waitFor();
       assert.equal(await page.getByRole('status').filter({ hasText: 'is selected for unlock in this page only' }).count(), 0, 'successful unlock consumes the handoff');
+      await page.getByRole('link', { name: 'Settings', exact: true }).click();
+      await page.locator('#local-screen-counts-opt-in').click();
+      await page.locator('#local-screen-counts-review').click();
+      await page.locator('#local-screen-counts-export').waitFor();
       await page.getByRole('button', { name: 'Lock vault', exact: true }).click();
       await page.getByText('Vault locked', { exact: true }).waitFor();
+      await page.locator('#local-screen-counts-opt-in').waitFor();
+      assert.deepEqual(await page.locator('section[aria-labelledby="local-screen-counts-title"] tbody td').allTextContents(), ['0', '0', '0', '0', '0']);
+      assert.equal(await page.locator('#local-screen-counts-export').count(), 0);
       await page.getByRole('link', { name: 'Recovery', exact: true }).click();
       // G03 R1: hold the successful Worker receipt after its IDB add transaction committed.
       // Cancellation then revokes the response generation; retry stays blocked until fresh inventory.
