@@ -11,6 +11,12 @@ const absent: ScreenCountSnapshot = Object.freeze({ enabled: false, retired: tru
   counts: Object.freeze({ home: 0, offers: 0, trade: 0, recovery: 0, settings: 0 }), preview: null });
 const noSnapshot = () => absent, noSubscription = () => () => {};
 
+function safeCount(counts: unknown, category: ScreenCategory): number {
+  if (!counts || typeof counts !== 'object' || !Object.hasOwn(counts, category)) return 0;
+  const value = (counts as Record<string, unknown>)[category];
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? (value === 0 ? 0 : value) : 0;
+}
+
 /** Settings receives user controls and fixed counters, never the App's committed-view observer. */
 export function LocalScreenAnalytics({ controller, messages: m }: { readonly controller: ScreenCountsController | null; readonly messages: LocalScreenAnalyticsMessages }) {
   const snapshot = useSyncExternalStore(controller?.subscribe ?? noSubscription, controller?.getSnapshot ?? noSnapshot, controller?.getSnapshot ?? noSnapshot);
@@ -20,15 +26,20 @@ export function LocalScreenAnalytics({ controller, messages: m }: { readonly con
   function download() {
     if (!controller || !snapshot.preview) return;
     const selected = snapshot.preview, text = controller.confirmExport(selected);
-    if (text === null) return;
+    if (text === null) { setFailedOwner(controller); return; }
     let url: string | undefined, anchor: HTMLAnchorElement | undefined;
     try {
       if (typeof URL.createObjectURL !== 'function' || typeof URL.revokeObjectURL !== 'function') throw Error('FILE_EXPORT_UNAVAILABLE');
       url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
-      anchor = document.createElement('a'); anchor.href = url; anchor.download = 'p2p-offramp-screen-counts.json';
+      anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'p2p-offramp-screen-counts.json';
+      anchor.rel = 'noopener noreferrer';
       // Native file helpers can fail or synchronously trigger lifecycle changes.
       // Recheck the exact preview after them, immediately before the explicit download.
-      if (controller.confirmExport(selected) !== text) return;
+      if (controller.confirmExport(selected) !== text) { setFailedOwner(controller); return; }
+      document.body?.append(anchor);
+      if (controller.confirmExport(selected) !== text) { setFailedOwner(controller); return; }
       anchor.click();
     } catch { setFailedOwner(controller); }
     finally {
@@ -41,7 +52,7 @@ export function LocalScreenAnalytics({ controller, messages: m }: { readonly con
     <p role="status">{snapshot.retired ? m.unavailable : snapshot.enabled ? m.on : m.off}</p>
     {!snapshot.retired ? <>
       <table aria-label={m.title}><thead><tr><th scope="col">{m.screenColumn}</th><th scope="col">{m.countColumn}</th></tr></thead>
-        <tbody>{SCREEN_CATEGORIES.map(category => <tr key={category}><th scope="row">{m.categoryLabels[category]}</th><td>{snapshot.counts[category]}</td></tr>)}</tbody>
+        <tbody>{SCREEN_CATEGORIES.map(category => <tr key={category}><th scope="row">{m.categoryLabels[category]}</th><td>{safeCount(snapshot.counts, category)}</td></tr>)}</tbody>
       </table>
       <div className="actions">{snapshot.enabled ? <>
         <button id="local-screen-counts-opt-out" type="button" onClick={() => controller?.optOut()}>{m.optOut}</button>
@@ -50,7 +61,7 @@ export function LocalScreenAnalytics({ controller, messages: m }: { readonly con
       </> : <button id="local-screen-counts-opt-in" type="button" onClick={() => controller?.optIn()}>{m.optIn}</button>}</div>
       {snapshot.preview ? <>
         <label htmlFor="local-screen-counts-export">{m.previewTitle}</label>
-        <textarea id="local-screen-counts-export" className="diagnostics-export" rows={10} readOnly value={snapshot.preview.text} spellCheck={false} />
+        <textarea id="local-screen-counts-export" className="diagnostics-export" dir="ltr" rows={10} readOnly value={snapshot.preview.text} spellCheck={false} />
         <button id="local-screen-counts-download" type="button" onClick={download}>{m.download}</button>
         {failedOwner === controller ? <p role="alert">{m.exportUnavailable}</p> : null}
       </> : null}

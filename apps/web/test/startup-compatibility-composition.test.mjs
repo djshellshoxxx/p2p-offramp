@@ -93,7 +93,8 @@ function mounted(t, options = {}) {
       addEventListener(name, listener) { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name).add(listener); },
       removeEventListener(name, listener) { listeners.get(name)?.delete(listener); },
     },
-    document: { documentElement: { lang: '', dir: '' }, title: '' },
+    document: { documentElement: { lang: '', dir: '' }, title: '', visibilityState: 'visible',
+      addEventListener() {}, removeEventListener() {} },
   };
   const property = { 'secure-context': 'isSecureContext', webcrypto: 'crypto', 'bounded-worker': 'Worker', indexeddb: 'indexedDB',
     'file-import': 'File', 'file-export': 'HTMLAnchorElement' };
