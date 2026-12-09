@@ -59,9 +59,11 @@ matrix now supplies the remaining twenty rows as well. All thirty remain partial
 defensive traceability. Missing native oracle/automatic fiat settlement, actual
 independent-provider split-view evidence, qualified physical custody, legal and
 professional security review are explicit gaps. No headings, hash equality or
-test names alone establish mitigation. Follow each row's next action and the
-[G24 acceptance inventory](../acceptance/README.md), keeping actual outcomes and
-missing mandatory target combinations separate.
+test names alone establish mitigation. Follow each row's next action, the
+[historical G24 acceptance inventory](https://github.com/djshellshoxxx/p2p-offramp/blob/494703e837897d04bce1cb04134fa8be6b747377/docs/execution/acceptance/README.md)
+(retained evidence, not current-source qualification), and the
+[acceptance gate matrix](../../../00_PLANNING_AND_THREAT_MODELING/feature_0.5_delivery_planning/module_0.5.1_implementation_roadmap/spec-acceptance-gate-matrix.md),
+keeping actual outcomes and missing mandatory target combinations separate.
 
 ## Local checks
 
