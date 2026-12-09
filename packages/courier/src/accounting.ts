@@ -8,6 +8,7 @@ import {
 import {
   result,
   stop,
+  data,
   hex,
   text,
   integer,
@@ -57,10 +58,18 @@ export function createFeeModel(options: {
   readonly isPickedUp: () => boolean;
 }): CourierResult<FeeModel> {
   return result(() => {
-    const { verifier } = options,
-      proof = evidenceOf(options.schedule, verifier, "fee-schedule"),
+    const raw = data(options, [
+        "verifier",
+        "schedule",
+        "courier",
+        "resolveBy",
+        "nowSeconds",
+        "isPickedUp",
+      ]),
+      verifier = raw.verifier as CourierVerifier,
+      proof = evidenceOf(raw.schedule as CourierEvidence, verifier, "fee-schedule"),
       schedule = proof.body;
-    const courier = text(verifier.profile.parseKey(options.courier), 512),
+    const courier = text(verifier.profile.parseKey(raw.courier), 512),
       payer = schedule.payer as string;
     if (!proof.signers.includes(payer) || !proof.signers.includes(courier))
       return stop("UNAUTHORIZED");
@@ -69,21 +78,22 @@ export function createFeeModel(options: {
       pickup = uint(schedule.pickupFee),
       delivery = uint(schedule.deliveryFee);
     if (cancel > total || add(pickup, delivery) > total) return stop();
-    const resolveBy = integer(options.resolveBy);
+    const resolveBy = integer(raw.resolveBy);
     if (
-      typeof options.nowSeconds !== "function" ||
-      typeof options.isPickedUp !== "function"
+      typeof raw.nowSeconds !== "function" ||
+      typeof raw.isPickedUp !== "function"
     )
       return stop();
-    const clock = options.nowSeconds,
-      pickedUp = options.isPickedUp,
+    const clock = raw.nowSeconds as () => number,
+      pickedUp = raw.isPickedUp as () => boolean,
       ids = new Set<string>();
     let revision = 0,
       earned = 0n,
       refunded = 0n,
       pending = total,
       basis: FeeProjection["basis"] = null,
-      busy = false;
+      busy = false,
+      lastNow = -1;
     const view = () =>
       local({
         revision,
@@ -136,7 +146,9 @@ export function createFeeModel(options: {
             add(add(nextEarned, nextRefunded), nextPending) !== total ||
             nextEarned < earned ||
             nextRefunded < refunded ||
-            nextPending > pending
+            nextPending > pending ||
+            basis === "timeoutRefund" ||
+            pending === 0n
           )
             return stop("CONFLICT");
           const picked = pickedUp();
@@ -154,8 +166,15 @@ export function createFeeModel(options: {
       timeout: (expectedRevision: number) =>
         run(() => {
           expectRevision(expectedRevision);
-          const now = integer(clock());
+          let now: number;
+          try {
+            now = integer(clock());
+          } catch {
+            return stop("CLOCK_UNCERTAIN");
+          }
           proof.current();
+          if (now < lastNow) return stop("CLOCK_UNCERTAIN");
+          lastNow = now;
           if (now < resolveBy) return stop("EXPIRED");
           if (pending === 0n) return stop("CONFLICT");
           revision = increment(revision);
@@ -322,27 +341,35 @@ export function projectCooperativeDeduction(options: {
   }>
 > {
   return result(() => {
-    const p = evidenceOf(options.decision, options.verifier, "deduction"),
-      r = parsed("reservation", options.reservation, options.verifier.profile),
+    const raw = data(options, [
+        "verifier",
+        "decision",
+        "courier",
+        "payer",
+        "reservation",
+        "beneficiary",
+        "nowSeconds",
+      ]),
+      verifier = raw.verifier as CourierVerifier,
+      p = evidenceOf(raw.decision as CourierEvidence, verifier, "deduction"),
+      r = parsed("reservation", raw.reservation, verifier.profile),
       d = p.body;
-    const courier = text(
-        options.verifier.profile.parseKey(options.courier),
-        512,
-      ),
-      payer = text(options.verifier.profile.parseKey(options.payer), 512);
+    const courier = text(verifier.profile.parseKey(raw.courier), 512),
+      payer = text(verifier.profile.parseKey(raw.payer), 512);
     if (
       d.basis !== "cooperative" ||
       !p.signers.includes(courier) ||
       !p.signers.includes(payer) ||
+      r.shipmentId !== verifier.context.shipmentId ||
       d.reservationId !== r.reservationId ||
       d.policyHash !== r.policyHash ||
-      d.beneficiary !== text(options.beneficiary)
+      d.beneficiary !== text(raw.beneficiary)
     )
       return stop("UNAUTHORIZED");
     const issued = integer(d.issuedAt),
       appeal = integer(d.appealUntil),
       final = integer(d.finalAfter),
-      now = integer(options.nowSeconds);
+      now = integer(raw.nowSeconds);
     if (
       issued > appeal ||
       appeal > final ||

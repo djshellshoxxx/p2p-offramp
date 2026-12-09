@@ -241,6 +241,9 @@ export function createCourierVerifier(
             if (
               ("shipmentId" in body &&
                 body.shipmentId !== context.shipmentId) ||
+              (kind === "signed-receipt" &&
+                (body.body as CourierRecord).shipmentId !==
+                  context.shipmentId) ||
               ("termsHash" in body && body.termsHash !== context.termsHash)
             )
               return stop("UNAUTHORIZED");
@@ -261,7 +264,10 @@ export function createCourierVerifier(
             );
             current();
             if (!expected.length) return stop("UNSUPPORTED_PROFILE");
-            if (signed.some((s) => !expected.includes(s.signer)))
+            if (
+              !signed.length ||
+              signed.some((s) => !expected.includes(s.signer))
+            )
               return stop("UNAUTHORIZED");
             const budget = bytesOf({ body, signatures: signed });
             owned.push(budget);
@@ -345,10 +351,24 @@ export function createCourierVerifier(
     return failure(codeOf(error));
   }
 }
+function contextOf(input: unknown): CourierContext {
+  const raw = data(input, ["binding", "shipmentId", "termsHash"]);
+  return {
+    binding: binding(raw.binding),
+    shipmentId: hex(raw.shipmentId),
+    termsHash: hex(raw.termsHash),
+  };
+}
 export function sameContext(a: CourierContext, b: CourierContext): boolean {
-  return (
-    a.shipmentId === b.shipmentId &&
-    a.termsHash === b.termsHash &&
-    sameBinding(a.binding, b.binding)
-  );
+  try {
+    const left = contextOf(a),
+      right = contextOf(b);
+    return (
+      left.shipmentId === right.shipmentId &&
+      left.termsHash === right.termsHash &&
+      sameBinding(left.binding, right.binding)
+    );
+  } catch {
+    return false;
+  }
 }

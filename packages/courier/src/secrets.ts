@@ -118,21 +118,36 @@ export function createContainerSecrets(
   let lease: VaultSessionLease | undefined,
     stopObserving: (() => void) | undefined;
   try {
-    const { vault, verifier } = options;
+    const raw = data(options, [
+        "vault",
+        "session",
+        "recordId",
+        "verifier",
+        "containerId",
+        "creator",
+        "generationFloor",
+        "isOwnerCurrent",
+        "isInCustody",
+        "nowSeconds",
+        "confirmPublished",
+      ]),
+      vault = raw.vault as VaultPort,
+      verifier = raw.verifier as CourierVerifier;
     assertVerifierCurrent(verifier);
     const recordId =
-      typeof options.recordId === "string" &&
-      /^[0-9a-f]{32}$/.test(options.recordId)
-        ? options.recordId
+      typeof raw.recordId === "string" && /^[0-9a-f]{32}$/.test(raw.recordId)
+        ? raw.recordId
         : stop();
-    const containerId = hex(options.containerId),
+    const containerId = hex(raw.containerId),
       shipmentId = verifier.context.shipmentId,
-      creator = text(verifier.profile.parseKey(options.creator), 512);
-    let floor = integer(options.generationFloor);
-    const owner = options.isOwnerCurrent,
-      custody = options.isInCustody,
-      clock = options.nowSeconds,
-      publishedPort = options.confirmPublished;
+      creator = text(verifier.profile.parseKey(raw.creator), 512);
+    let floor = integer(raw.generationFloor);
+    const owner = raw.isOwnerCurrent as () => boolean,
+      custody = raw.isInCustody as () => boolean,
+      clock = raw.nowSeconds as () => number,
+      publishedPort = raw.confirmPublished as (
+        evidence: CourierEvidence,
+      ) => boolean;
     if (
       typeof owner !== "function" ||
       typeof custody !== "function" ||
@@ -163,7 +178,7 @@ export function createContainerSecrets(
       lease?.dispose();
       stopObserving?.();
     };
-    lease = unwrap(vault.captureSession(options.session, close));
+    lease = unwrap(vault.captureSession(raw.session as VaultSession, close));
     stopObserving = observeVerifier(verifier, close);
     const guard = (revision?: number) => {
       if (closed || active?.signal.aborted) return stop("LOCKED");
@@ -191,7 +206,12 @@ export function createContainerSecrets(
       return session;
     };
     const now = () => {
-      const n = integer(clock());
+      let n: number;
+      try {
+        n = integer(clock());
+      } catch {
+        return stop("CLOCK_UNCERTAIN");
+      }
       guard();
       if (n < lastTime) return stop("CLOCK_UNCERTAIN");
       lastTime = n;
@@ -404,7 +424,8 @@ export function createContainerSecrets(
               ),
             ),
             expiry = integer(expiresAt);
-          if (!readers.length || expiry <= now()) return stop("EXPIRED");
+          if (!readers.length) return stop();
+          if (expiry <= now()) return stop("EXPIRED");
           requireNoCustody();
           const existing = await load(revision);
           requireNoCustody();
@@ -450,7 +471,10 @@ export function createContainerSecrets(
             authorizedReaders: readers,
             expiresAt: expiry,
           });
-          await persist(ledger, revision, requireNoCustody);
+          await persist(ledger, revision, () => {
+            requireNoCustody();
+            if (now() >= expiry) return stop("EXPIRED");
+          });
           floor = generation;
           wipeReveals();
           return view(ledger);

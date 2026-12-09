@@ -115,6 +115,7 @@ export const integer = (
 ): number =>
   typeof input === "number" &&
   Number.isSafeInteger(input) &&
+  !Object.is(input, -0) &&
   input >= 0 &&
   input <= max
     ? input
@@ -187,12 +188,14 @@ export function canonical(value: unknown): string {
       "{" +
       Object.keys(value)
         .sort((left, right) => left < right ? -1 : left > right ? 1 : 0)
-        .map(
-          (k) =>
+        .map((k) => {
+          if (invalidText.test(k)) return stop();
+          return (
             JSON.stringify(k) +
             ":" +
-            canonical((value as Record<string, unknown>)[k]),
-        )
+            canonical((value as Record<string, unknown>)[k])
+          );
+        })
         .join(",") +
       "}"
     );

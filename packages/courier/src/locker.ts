@@ -9,6 +9,11 @@ import {
 import {
   result,
   stop,
+  data,
+  bool,
+  optional,
+  list,
+  unique,
   hex,
   text,
   integer,
@@ -26,18 +31,30 @@ export function evaluateAccessWindow(options: {
   readonly replayStorageAvailable: boolean;
 }) {
   return result(() => {
-    const p = evidenceOf(options.window, options.verifier, "window"),
+    const raw = data(options, [
+        "verifier",
+        "window",
+        "reservationId",
+        "subject",
+        "interval",
+        "revocationEpoch",
+        "replayStorageAvailable",
+      ]),
+      verifier = raw.verifier as CourierVerifier,
+      p = evidenceOf(raw.window as CourierEvidence, verifier, "window"),
       w = p.body;
     if (
       !p.signers.includes(w.issuer as string) ||
-      w.reservationId !== text(options.reservationId) ||
-      w.subject !==
-        text(options.verifier.profile.parseKey(options.subject), 512)
+      w.reservationId !== text(raw.reservationId) ||
+      w.subject !== text(verifier.profile.parseKey(raw.subject), 512)
     )
       return stop("UNAUTHORIZED");
-    const lower = integer(options.interval.lower),
-      upper = integer(options.interval.upper),
-      error = integer(options.interval.error);
+    const iv = data(raw.interval, ["lower", "upper", "error"]),
+      lower = integer(iv.lower),
+      upper = integer(iv.upper),
+      error = integer(iv.error),
+      replayStorageAvailable = bool(raw.replayStorageAvailable),
+      revocationEpoch = optional(integer)(raw.revocationEpoch);
     if (upper < lower) return stop();
     let decision:
       | "valid"
@@ -46,9 +63,9 @@ export function evaluateAccessWindow(options: {
       | "clock-uncertain"
       | "revocation-unavailable" = "valid";
     if (
-      !options.replayStorageAvailable ||
-      options.revocationEpoch === null ||
-      integer(options.revocationEpoch) !== w.revocationEpoch
+      !replayStorageAvailable ||
+      revocationEpoch === null ||
+      revocationEpoch !== w.revocationEpoch
     )
       decision = "revocation-unavailable";
     else if (error > Number(w.maxClockError) || error > 30)
@@ -103,17 +120,26 @@ export function createLockerModel(options: {
   readonly nowSeconds: () => number;
 }): CourierResult<LockerModel> {
   return result(() => {
-    if (options.profileId === null) return stop("UNSUPPORTED_PROFILE");
-    const verifier = options.verifier;
+    const raw = data(options, [
+      "verifier",
+      "profileId",
+      "lockerId",
+      "reservationId",
+      "deviceKey",
+      "initialCounter",
+      "nowSeconds",
+    ]);
+    if (raw.profileId === null) return stop("UNSUPPORTED_PROFILE");
+    const verifier = raw.verifier as CourierVerifier;
     assertVerifierCurrent(verifier);
-    const profileId = text(options.profileId),
-      lockerId = text(options.lockerId),
-      reservationId = text(options.reservationId),
-      deviceKey = text(verifier.profile.parseKey(options.deviceKey), 512),
-      clock = options.nowSeconds;
+    const profileId = text(raw.profileId),
+      lockerId = text(raw.lockerId),
+      reservationId = text(raw.reservationId),
+      deviceKey = text(verifier.profile.parseKey(raw.deviceKey), 512),
+      clock = raw.nowSeconds as () => number;
     if (typeof clock !== "function") return stop();
     let revision = 0,
-      counter = integer(options.initialCounter),
+      counter = integer(raw.initialCounter),
       status: string | null = null,
       phase: LockerView["phase"] = "idle",
       commandId: string | null = null,
@@ -132,12 +158,14 @@ export function createLockerModel(options: {
         physicalCustodyResolved: false as const,
       });
     let busy = false;
-    const run = <T>(work: () => T) =>
+    const run = <T>(work: () => T, readOnly = false) =>
       result(() => {
         if (busy) return stop("CONFLICT");
         busy = true;
         try {
           assertVerifierCurrent(verifier);
+          if (!readOnly && revision === Number.MAX_SAFE_INTEGER)
+            return stop("LIMIT_EXCEEDED");
           return work();
         } finally {
           busy = false;
@@ -147,14 +175,19 @@ export function createLockerModel(options: {
       if (integer(n) !== revision) return stop("STALE_REVISION");
     };
     const now = () => {
-      const at = integer(clock());
+      let at: number;
+      try {
+        at = integer(clock());
+      } catch {
+        return stop("CLOCK_UNCERTAIN");
+      }
       assertVerifierCurrent(verifier);
       if (at < lastNow) return stop("CLOCK_UNCERTAIN");
       lastNow = at;
       return at;
     };
     return Object.freeze({
-      inspect: () => run(view),
+      inspect: () => run(view, true),
       prepare: (expectedRevision: number, input: unknown) =>
         run(() => {
           expectRevision(expectedRevision);
@@ -229,15 +262,18 @@ export function createLockerModel(options: {
           )
             phase = "quarantined";
           // A signed door status has no specified per-device command-result meaning. It cannot clear uncertainty.
-          if (next >= counter) counter = next;
-          status = nextStatus;
+          if (next >= counter) {
+            counter = next;
+            status = nextStatus;
+          }
           revision = increment(revision);
           return view();
         }),
       tick: (expectedRevision: number) =>
         run(() => {
           expectRevision(expectedRevision);
-          if (phase === "unknown" && now() - started >= 60)
+          const at = now();
+          if (phase === "unknown" && at - started >= 60)
             phase = "manualRecovery";
           revision = increment(revision);
           return view();
@@ -254,6 +290,29 @@ export interface InspectionView {
   readonly physicalContentsVerified: false;
   readonly economicAuthority: false;
 }
+function inspectionOptions(input: unknown): Record<string, unknown> {
+  if (
+    !input ||
+    typeof input !== "object" ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(input))
+  )
+    return stop();
+  const required = ["verifier", "containerId", "legId"],
+    allowed = new Set([...required, "supportedDeviceProfiles"]);
+  const keys = Reflect.ownKeys(input);
+  if (
+    keys.some((k) => typeof k !== "string" || !allowed.has(k)) ||
+    required.some((k) => !keys.includes(k))
+  )
+    return stop();
+  const out: Record<string, unknown> = Object.create(null);
+  for (const key of keys as string[]) {
+    const d = Object.getOwnPropertyDescriptor(input, key);
+    if (!d || !d.enumerable || !("value" in d)) return stop();
+    out[key] = d.value;
+  }
+  return out;
+}
 export function createInspectionModel(options: {
   readonly verifier: CourierVerifier;
   readonly containerId: string;
@@ -264,14 +323,15 @@ export function createInspectionModel(options: {
   inspect(): CourierResult<InspectionView>;
 }> {
   return result(() => {
-    const verifier = options.verifier;
+    const raw = inspectionOptions(options),
+      verifier = raw.verifier as CourierVerifier;
     assertVerifierCurrent(verifier);
-    const containerId = hex(options.containerId),
-      legId = hex(options.legId),
-      profiles = Object.freeze(
-        [...(options.supportedDeviceProfiles ?? [])].map((x) => text(x)),
-      );
-    if (profiles.length > 16) return stop("LIMIT_EXCEEDED");
+    const containerId = hex(raw.containerId),
+      legId = hex(raw.legId),
+      profiles =
+        raw.supportedDeviceProfiles === undefined
+          ? Object.freeze([])
+          : unique(list(raw.supportedDeviceProfiles, 16).map((x) => text(x)));
     const history = new Set<string>();
     let seal: string | null = null,
       changed = false,

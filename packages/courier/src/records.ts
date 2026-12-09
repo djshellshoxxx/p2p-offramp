@@ -395,10 +395,30 @@ function parse(
     return stop();
   if (
     kind === "handshake" &&
-    !(
-      Number(out.pickupBy) < Number(out.deliveryBy) &&
-      Number(out.deliveryBy) < Number(out.resolveBy)
-    )
+    (out.seller === out.buyer ||
+      out.seller === out.courier ||
+      out.buyer === out.courier ||
+      !(
+        Number(out.pickupBy) < Number(out.deliveryBy) &&
+        Number(out.deliveryBy) < Number(out.resolveBy)
+      ))
+  )
+    return stop();
+  if (
+    kind === "locker-incident" &&
+    Number(out.recoverBy) <= Number(out.openedAt)
+  )
+    return stop();
+  if (
+    kind === "deduction" &&
+    (Number(out.issuedAt) > Number(out.appealUntil) ||
+      Number(out.appealUntil) > Number(out.finalAfter))
+  )
+    return stop();
+  if (
+    kind === "recovery" &&
+    (Number(out.responseBy) <= Number(out.openedAt) ||
+      Number(out.resolveBy) <= Number(out.responseBy))
   )
     return stop();
   if (

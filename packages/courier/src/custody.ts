@@ -9,6 +9,9 @@ import {
 import {
   result,
   stop,
+  data,
+  bool,
+  choice,
   hex,
   text,
   integer,
@@ -63,12 +66,23 @@ export function createCustodyModel(options: {
   readonly actor: () => string;
 }): CourierResult<CustodyModel> {
   return result(() => {
-    const { verifier } = options,
-      parsed = parseCourierRecord(
-        "handshake",
-        options.proposal,
-        verifier.profile,
-      );
+    const raw = data(options, [
+        "verifier",
+        "proposal",
+        "legId",
+        "containerCommitment",
+        "generation",
+        "knownCustodians",
+        "nowSeconds",
+        "actor",
+      ]),
+      verifier = raw.verifier as CourierVerifier;
+    assertVerifierCurrent(verifier);
+    const parsed = parseCourierRecord(
+      "handshake",
+      raw.proposal,
+      verifier.profile,
+    );
     if (!parsed.ok) return stop(parsed.code);
     const proposal = parsed.value;
     if (
@@ -78,13 +92,13 @@ export function createCustodyModel(options: {
       proposal.termsHash !== verifier.context.termsHash
     )
       return stop();
-    const legId = hex(options.legId),
-      container = hex(options.containerCommitment),
+    const legId = hex(raw.legId),
+      container = hex(raw.containerCommitment),
       seller = proposal.seller as string,
       buyer = proposal.buyer as string,
       courier = proposal.courier as string;
     const known = unique(
-      list(options.knownCustodians, 64).map((k) =>
+      list(raw.knownCustodians, 64).map((k) =>
         text(verifier.profile.parseKey(k), 512),
       ),
     );
@@ -94,12 +108,12 @@ export function createCustodyModel(options: {
       !known.includes(courier)
     )
       return stop();
-    const clock = options.nowSeconds,
-      actorPort = options.actor;
+    const clock = raw.nowSeconds as () => number,
+      actorPort = raw.actor as () => string;
     if (typeof clock !== "function" || typeof actorPort !== "function")
       return stop();
     let revision = integer(proposal.revision),
-      generation = integer(options.generation),
+      generation = integer(raw.generation),
       state = "proposed",
       head: string | null = null,
       late = false,
@@ -278,6 +292,7 @@ export function createCustodyModel(options: {
           }
           if (
             state === "pickupPending" &&
+            r.claim === "containerTransferred" &&
             giver === seller &&
             taker === courier
           ) {
@@ -287,6 +302,7 @@ export function createCustodyModel(options: {
             custodians.add(courier);
           } else if (
             state === "inCustody" &&
+            r.claim === "containerTransferred" &&
             giver === courier &&
             taker === buyer
           ) {
@@ -370,8 +386,14 @@ export function createRecoveryModel(options: {
   readonly nowSeconds: () => number;
 }): CourierResult<RecoveryModel> {
   return result(() => {
-    const { verifier } = options,
-      proof = evidenceOf(options.opened, verifier, "recovery"),
+    const raw = data(options, [
+        "verifier",
+        "opened",
+        "affectedParticipants",
+        "nowSeconds",
+      ]),
+      verifier = raw.verifier as CourierVerifier,
+      proof = evidenceOf(raw.opened as CourierEvidence, verifier, "recovery"),
       opened = proof.body;
     const start = integer(opened.openedAt),
       response = integer(opened.responseBy),
@@ -385,12 +407,12 @@ export function createRecoveryModel(options: {
     )
       return stop();
     const participants = unique(
-      list(options.affectedParticipants, 4).map((k) =>
+      list(raw.affectedParticipants, 4).map((k) =>
         text(verifier.profile.parseKey(k), 512),
       ),
     );
     if (participants.length < 2) return stop();
-    const clock = options.nowSeconds;
+    const clock = raw.nowSeconds as () => number;
     if (typeof clock !== "function") return stop();
     let revision = 0,
       reminders = 0,
@@ -408,12 +430,14 @@ export function createRecoveryModel(options: {
         receiptHeads: heads,
       });
     let busy = false;
-    const run = <T>(work: () => T) =>
+    const run = <T>(work: () => T, readOnly = false) =>
       result(() => {
         if (busy) return stop("CONFLICT");
         busy = true;
         try {
           proof.current();
+          if (!readOnly && revision === Number.MAX_SAFE_INTEGER)
+            return stop("LIMIT_EXCEEDED");
           return work();
         } finally {
           busy = false;
@@ -435,7 +459,7 @@ export function createRecoveryModel(options: {
       return n;
     };
     return Object.freeze({
-      inspect: () => run(view),
+      inspect: () => run(view, true),
       remind: (expectedRevision: number) =>
         run(() => {
           expectRevision(expectedRevision);
@@ -458,6 +482,11 @@ export function createRecoveryModel(options: {
       agree: (expectedRevision: number, evidence: CourierEvidence) =>
         run(() => {
           expectRevision(expectedRevision);
+          if (
+            outcome === "cooperativeReturn" ||
+            outcome === "cooperativeDelivery"
+          )
+            return stop("CONFLICT");
           const p = evidenceOf(evidence, verifier, "recovery"),
             r = p.body;
           if (
@@ -495,25 +524,36 @@ export function authorizeRouteFields(options: {
   readonly nowSeconds: number;
 }) {
   return result(() => {
-    const grant = options.grant,
-      p = evidenceOf(grant, options.verifier, "disclosure"),
+    const raw = data(options, [
+        "verifier",
+        "grant",
+        "recipient",
+        "legId",
+        "purpose",
+        "consentRevision",
+        "accepted",
+        "requested",
+        "nowSeconds",
+      ]),
+      verifier = raw.verifier as CourierVerifier,
+      grant = raw.grant as CourierEvidence,
+      p = evidenceOf(grant, verifier, "disclosure"),
       r = p.body,
-      recipient = text(
-        options.verifier.profile.parseKey(options.recipient),
-        512,
-      );
+      recipient = text(verifier.profile.parseKey(raw.recipient), 512),
+      accepted = bool(raw.accepted),
+      purpose = choice(raw.purpose, ["assignment", "recovery"]);
     if (
       grant.classification !== "attributed-mutual-claim" ||
       r.recipient !== recipient ||
-      r.legId !== hex(options.legId) ||
-      r.purpose !== options.purpose ||
-      r.consentRevision !== integer(options.consentRevision) ||
-      !options.accepted
+      r.legId !== hex(raw.legId) ||
+      r.purpose !== purpose ||
+      r.consentRevision !== integer(raw.consentRevision) ||
+      !accepted
     )
       return stop("UNAUTHORIZED");
-    if (integer(options.nowSeconds) >= Number(r.expiresAt))
+    if (integer(raw.nowSeconds) >= Number(r.expiresAt))
       return stop("EXPIRED");
-    const fields = unique(list(options.requested, 4).map((x) => text(x)));
+    const fields = unique(list(raw.requested, 4).map((x) => text(x)));
     if (fields.some((x) => !(r.fields as readonly string[]).includes(x)))
       return stop("UNAUTHORIZED");
     return local({ fields });
