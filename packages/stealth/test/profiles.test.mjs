@@ -22,6 +22,13 @@ test('shared parsers reject -0, NaN, overflow, and Proxy reflection traps withou
   const sigProxy = new Proxy(sig, new Proxy({}, { get(_, trapName) { return (...args) => { proxyTrapHits++; return Reflect[trapName](...args); }; } }));
   rejects(() => signalAborted(sigProxy), 'INVALID_INPUT');
   assert.equal(proxyTrapHits, 0);
+  const revocable = Proxy.revocable(sig, {});
+  revocable.revoke();
+  rejects(() => signalAborted(revocable.proxy), 'INVALID_INPUT');
+  assert.equal(signalAborted(undefined), false);
+  assert.equal(signalAborted(sig), false);
+  const aborted = new AbortController(); aborted.abort();
+  assert.equal(signalAborted(aborted.signal), true);
 });
 for (const profile of vectors.profiles) test(`public independent fixture: ${profile.id} exact preimage/hash/tag/address and recipient equality`, () => {
   const sender = derivePublic(profile.id, bytesOf(vectors.ephemeralScalarPublicFixtureHex), vectors.viewingPublicKeyHex, SPEND);

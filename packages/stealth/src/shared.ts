@@ -16,6 +16,17 @@ const nativeSignalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototyp
 const nativeSignalAny = typeof (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any === 'function'
   ? (AbortSignal as unknown as { any: (signals: AbortSignal[]) => AbortSignal }).any.bind(AbortSignal)
   : undefined;
+// On Node 24.19.0 (pinned in .devcontainer/Dockerfile), AbortSignal stores state via internal Symbols
+// so AbortSignal.any([proxy]) and the aborted getter invoke Proxy traps instead of failing brand checks.
+// In browsers (where globalThis.process is absent) and Node >= 24.22, WebIDL/internal-slot brand checks
+// reject Proxy(AbortSignal) with zero trap hits; using getBuiltinModule avoids any static node:* import.
+const nativeIsProxy: ((value: unknown) => boolean) | undefined = (() => {
+  try {
+    const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
+    const mod = proc?.getBuiltinModule?.('node:util') as { types?: { isProxy?: (value: unknown) => boolean } } | undefined;
+    return typeof mod?.types?.isProxy === 'function' ? mod.types.isProxy : undefined;
+  } catch { return undefined; }
+})();
 function reflect<T>(operation: () => T): T {
   try { return operation(); } catch { return stop(); }
 }
@@ -52,7 +63,9 @@ export const bool = (input: unknown): boolean => typeof input === 'boolean' ? in
 export function signalAborted(signal?: AbortSignal): boolean {
   if (signal === undefined) return false;
   try {
+    if (nativeIsProxy?.(signal)) return stop();
     nativeSignalAny?.([signal]);
-    return Reflect.apply(nativeSignalAborted, signal, []) as boolean;
+    const aborted = Reflect.apply(nativeSignalAborted, signal, []);
+    return typeof aborted === 'boolean' ? aborted : stop();
   } catch { return stop(); }
 }
