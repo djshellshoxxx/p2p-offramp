@@ -26,6 +26,23 @@ test('worker command/reply schema is exact, detached and never upgrades resource
   for(const generation of [-1,NaN,Infinity,0.5])bad(parseWorkerReply({...identity,generation,kind:'ready'}));
 });
 
+test('proxy objects mutating kind between descriptor reads fail closed',()=>{
+  for(const[parser,base,firstKind,secondKind]of [
+    [parseWorkerCommand,{...identity,kind:'init',profileId:'local-public-resource-v1'},'init','cancel'],
+    [parseWorkerReply,{...identity,kind:'result',result:new Uint8Array([1,2])},'result','failed'],
+  ]){
+    let reads=0;
+    const proxy=new Proxy(base,{
+      getOwnPropertyDescriptor(target,prop){
+        const desc=Object.getOwnPropertyDescriptor(target,prop);
+        if(prop==='kind'&&desc){reads++;return{...desc,value:reads===1?firstKind:secondKind};}
+        return desc;
+      },
+    });
+    bad(parser(proxy),'INVALID_INPUT');
+  }
+});
+
 test('native bytes honor logical view bounds and reject oversized, shared or detached buffers without getters',()=>{
   const backing=new Uint8Array(20),view=backing.subarray(3,6);view.set([4,5,6]);assert.deepEqual([...good(copyJobBytes(view,3))],[4,5,6]);
   bad(copyJobBytes(view,2),'LIMIT_EXCEEDED');bad(parseWorkerCommand({...identity,kind:'prove',input:new Uint8Array(G29_BUDGET.maxWitnessBytes+1)}),'LIMIT_EXCEEDED');

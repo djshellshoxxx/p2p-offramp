@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { OPTIONAL_PACKAGE_NAMES, isOptionalPackagePath } from '../../../scripts/lib/optional-packages.mjs';
 
 // Optional-package boundary (D7): nothing outside packages/proof-jobs may import it, and
 // no tsconfig or bundler config may include it. Removing the directory must leave core intact.
@@ -57,8 +58,16 @@ test('the resolver detects relative, aliased and dynamic probes', () => {
 });
 
 test('the import-boundary checker classifies the package as advanced', () => {
+  assert.ok(OPTIONAL_PACKAGE_NAMES.includes(PKG), `${PKG} missing from OPTIONAL_PACKAGE_NAMES`);
+  assert.equal(isOptionalPackagePath(`packages/${PKG}/index.ts`), true);
   const source = readFileSync(resolve(root, 'scripts/check-import-boundaries.mjs'), 'utf8');
+  assert.match(source, /import\s*\{[^}]*\bOPTIONAL_PACKAGE_NAMES\b[^}]*\}\s*from\s*['"]\.\/lib\/optional-packages\.mjs['"]/);
+  assert.match(source, /import\s*\{[^}]*\bisOptionalPackagePath\b[^}]*\}\s*from\s*['"]\.\/lib\/optional-packages\.mjs['"]/);
   const block = /const ADVANCED_PACKAGES = new Set\(\[([\s\S]*?)\]\)/.exec(source);
   assert.ok(block, 'ADVANCED_PACKAGES literal not found');
-  assert.ok([...block[1].matchAll(/'([^']+)'/g)].some((entry) => entry[1] === PKG), `${PKG} missing from ADVANCED_PACKAGES`);
+  assert.ok(
+    /\.\.\.OPTIONAL_PACKAGE_NAMES\b/.test(block[1]) ||
+    [...block[1].matchAll(/'([^']+)'/g)].some((entry) => entry[1] === PKG),
+    `${PKG} missing from ADVANCED_PACKAGES`,
+  );
 });

@@ -36,19 +36,19 @@ function identity(raw:Record<string,unknown>):JobIdentity{
 export function parseWorkerCommand(input:unknown,maximum:number=G29_BUDGET.maxWitnessBytes):CoreResult<ProofWorkerCommand>{
   return checked(()=>{
     counter(maximum,G29_BUDGET.maxWitnessBytes);const kind=ownField(input,'kind');
-    if(kind==='init'){const raw=record(input,['v','kind','jobId','generation','profileId']);if(typeof raw.profileId!=='string'||!/^[a-z0-9-]{1,64}$/.test(raw.profileId))return stop();return Object.freeze({...identity(raw),kind,profileId:raw.profileId});}
-    if(kind==='prove'){const raw=record(input,['v','kind','jobId','generation','input']);return Object.freeze({...identity(raw),kind,input:bytes(raw.input,maximum)});}
-    if(kind==='cancel'){const raw=record(input,['v','kind','jobId','generation']);return Object.freeze({...identity(raw),kind});}
+    if(kind==='init'){const raw=record(input,['v','kind','jobId','generation','profileId']);if(raw.kind!==kind||typeof raw.profileId!=='string'||!/^[a-z0-9-]{1,64}$/.test(raw.profileId))return stop();return Object.freeze({...identity(raw),kind,profileId:raw.profileId});}
+    if(kind==='prove'){const raw=record(input,['v','kind','jobId','generation','input']);if(raw.kind!==kind)return stop();return Object.freeze({...identity(raw),kind,input:bytes(raw.input,maximum)});}
+    if(kind==='cancel'){const raw=record(input,['v','kind','jobId','generation']);if(raw.kind!==kind)return stop();return Object.freeze({...identity(raw),kind});}
     return stop();
   });
 }
 export function parseWorkerReply(input:unknown,maximum:number=G29_BUDGET.maxProofBytes):CoreResult<ProofWorkerReply>{
   return checked(()=>{
     counter(maximum,G29_BUDGET.maxProofBytes);const kind=ownField(input,'kind');
-    if(kind==='ready'){const raw=record(input,['v','kind','jobId','generation']);return Object.freeze({...identity(raw),kind});}
-    if(kind==='progress'){const raw=record(input,['v','kind','jobId','generation','progress']);return Object.freeze({...identity(raw),kind,progress:counter(raw.progress,100)});}
-    if(kind==='result'){const raw=record(input,['v','kind','jobId','generation','result']);return Object.freeze({...identity(raw),kind,result:bytes(raw.result,maximum)});}
-    if(kind==='failed'){const raw=record(input,['v','kind','jobId','generation','code']);if(typeof raw.code!=='string'||!codes.includes(raw.code as CoreErrorCode))return stop();return Object.freeze({...identity(raw),kind,code:raw.code as CoreErrorCode});}
+    if(kind==='ready'){const raw=record(input,['v','kind','jobId','generation']);if(raw.kind!==kind)return stop();return Object.freeze({...identity(raw),kind});}
+    if(kind==='progress'){const raw=record(input,['v','kind','jobId','generation','progress']);if(raw.kind!==kind)return stop();return Object.freeze({...identity(raw),kind,progress:counter(raw.progress,100)});}
+    if(kind==='result'){const raw=record(input,['v','kind','jobId','generation','result']);if(raw.kind!==kind)return stop();return Object.freeze({...identity(raw),kind,result:bytes(raw.result,maximum)});}
+    if(kind==='failed'){const raw=record(input,['v','kind','jobId','generation','code']);if(raw.kind!==kind||typeof raw.code!=='string'||!codes.includes(raw.code as CoreErrorCode))return stop();return Object.freeze({...identity(raw),kind,code:raw.code as CoreErrorCode});}
     return stop();
   });
 }

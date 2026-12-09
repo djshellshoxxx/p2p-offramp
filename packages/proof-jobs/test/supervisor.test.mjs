@@ -166,3 +166,35 @@ test('cancel, resume and dispose invalidate consent issuance across owner, entro
     }finally{await runner.dispose();}
   }
 });
+
+test('consent maps invalid and oversized trade bindings to INVALID_INPUT and LIMIT_EXCEEDED',async()=>{
+  const s=setup();
+  try{
+    const invalid=s.runner.consent({...scope(),binding:{...scope().binding,chain:'unknown'}});
+    assert.equal(invalid.ok,false);assert.equal(invalid.error.code,'INVALID_INPUT');
+    const oversized=s.runner.consent({...scope(),binding:{...scope().binding,networkId:'n'.repeat(300)}});
+    assert.equal(oversized.ok,false);assert.equal(oversized.error.code,'LIMIT_EXCEEDED');
+  }finally{await s.runner.dispose();}
+});
+
+test('null or non-object createWorker return fails closed without wedging tab admission',async()=>{
+  const a=setup({createWorker:()=>null}),b=setup();
+  try{
+    await code(a.runner.run(a.consent(),async()=>new Uint8Array([1])),'UNAVAILABLE');
+    const pending=b.runner.run(b.consent(),async()=>new Uint8Array([2]));await turn();
+    b.port.reply('ready');b.port.reply('result',{result:new Uint8Array([9])});
+    assert.deepEqual([...good(await pending).bytes],[9]);
+  }finally{await a.runner.dispose();await b.runner.dispose();}
+});
+
+test('discard wipes owned ArrayBuffer payloads without mutating SharedArrayBuffer views',async()=>{
+  const s=setup(),shared=new Uint8Array(new SharedArrayBuffer(4));shared.set([1,2,3,4]);
+  try{
+    await code(s.runner.run(s.consent(),async()=>shared),'INVALID_INPUT');
+    assert.deepEqual([...shared],[1,2,3,4]);
+    const owned=new Uint8Array([5,6,7,8]);
+    const held=deferred(),pending=s.runner.run(s.consent(),()=>held.promise);
+    s.runner.cancel();held.resolve(owned);await code(pending,'CANCELLED');
+    assert.deepEqual([...owned],[0,0,0,0]);
+  }finally{await s.runner.dispose();}
+});

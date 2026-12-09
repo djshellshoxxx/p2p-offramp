@@ -90,12 +90,25 @@ try{
   await page.waitForFunction(()=>window.publicResourceFixture.snapshot().proveCommands>=1);assert.equal((await snapshot()).outcomes.length,0);
   await page.getByRole('button',{name:'Refresh vault status',exact:true}).click();await page.getByRole('button',{name:'Refresh vault status',exact:true}).waitFor({state:'visible'});
   const download=page.waitForEvent('download');await page.getByRole('button',{name:'Download unchecked encrypted backup',exact:true}).click();const file=await download,backupPath=resolve(temporary,'actual-current-backup.json');await file.saveAs(backupPath);
-  // Adapted for main: the Recovery panel has no backup-verification form yet (present only on m0-s10), so the
-  // downloaded export is checked for non-emptiness instead of re-authenticated through the UI.
-  assert.ok((await readFile(backupPath)).length>0,'actual export downloads while independent CPU work remains active');
-  assert.equal((await snapshot()).outcomes.length,0,'actual vault status/export finish while independent CPU work remains active');
+  const backupBytes=await readFile(backupPath);
+  assert.ok(backupBytes.length>0,'actual export downloads while independent CPU work remains active');
+  const verificationPanel=page.getByRole('region',{name:'Authenticate a backup file against this profile',exact:true});
+  await verificationPanel.getByLabel('Backup file to authenticate',{exact:true}).setInputFiles(backupPath);
+  await verificationPanel.getByLabel('Passphrase for this backup file',{exact:true}).fill(passphrase);
+  await verificationPanel.getByRole('button',{name:'Verify this backup file',exact:true}).click();
+  const verifiedNotice=verificationPanel.getByText(new RegExp(`Backup file authenticated against profile ${profileId}, revision 0\\.`));
+  await verifiedNotice.waitFor();
+  const backupDigest=createHash('sha256').update(backupBytes).digest('hex');
+  assert.ok((await verificationPanel.innerText()).includes(backupDigest),'authenticated backup digest matches downloaded export while busy');
+  assert.equal(await verificationPanel.getByLabel('Passphrase for this backup file',{exact:true}).inputValue(),'');
+  assert.equal(await verificationPanel.getByLabel('Backup file to authenticate',{exact:true}).inputValue(),'');
+  await verificationPanel.getByRole('button',{name:'Recheck verified revision',exact:true}).click();
+  await verifiedNotice.waitFor();
+  assert.equal((await snapshot()).outcomes.length,0,'actual vault status, export, and backup authentication finish while independent CPU work remains active');
   await page.getByRole('button',{name:'Lock vault',exact:true}).click();await page.waitForFunction(()=>window.publicResourceFixture.snapshot().outcomes.length===1);
   assert.equal((await snapshot()).outcomes[0].code,'LOCKED');
+  assert.equal(await verifiedNotice.count(),0,'locking the vault clears the authenticated backup notice');
+  assert.equal(await verificationPanel.getByRole('button',{name:'Recheck verified revision',exact:true}).isDisabled(),true);
   const untilClosed=async()=>{for(let i=0;i<100;i++){if(nativeWorkers.every(worker=>worker.closed&&worker.physicalClosed))return;await new Promise(done=>setTimeout(done,20));}assert.ok(nativeWorkers.every(worker=>worker.closed&&worker.physicalClosed),'Native resource Worker did not close.');};
   await untilClosed();
   const run=async(mode,budget='normal',extras={})=>{
@@ -132,6 +145,6 @@ try{
   console.log(JSON.stringify({fixture:'actual-native-public-resource-and-vault',browser:browser.version(),node:process.version,nativeResourceWorkers:final.created,actualNativeClosures:nativeWorkers.filter(worker=>worker.physicalClosed).length,
     emptyProviderBeforeCollector:true,exactInputBoundary:true,oversizedInputBeforeWorker:true,malformedResultIdentityAndMessageCaps:true,actualWorkerCrash:true,heartbeat:true,wallDeadline:true,
     sharedTabAdmission:true,admissionHeldThroughPhysicalExit:true,testOnlyTerminationPort:'constructor-owned-CDP-native-exit-promise',standardBrowserPhysicalDeadlineQualified:false,
-    callbackReentry:true,ignoredCancelTerminated:true,lateReplyIgnored:true,resumeCancellation:true,actualVaultBackupAndLockResponsive:true,allInputsPublic:true,
+    callbackReentry:true,ignoredCancelTerminated:true,lateReplyIgnored:true,resumeCancellation:true,actualVaultBackupAndLockResponsive:true,actualBackupAuthenticatedWhileBusy:true,allInputsPublic:true,
     browserWasm:'unsupported-under-unchanged-CSP',csp:policy.csp,publicWorkerAssetBytes:workerAssetBytes,providerRuntimeNetworkBytes:0,externalRequests:0,providerApproved:false,proofVerified:false,receiptAuthority:false,releaseEnabled:false}));
 }finally{await browser?.close();if(server)await new Promise(done=>server.close(done));await rm(temporary,{recursive:true,force:true});}

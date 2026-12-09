@@ -1,5 +1,5 @@
 /** Internal public-data conformance runner. This is not a FiatProofProvider or verifier. */
-import {parseTradeBinding,type CoreErrorCode,type CoreResult,type TradeBinding} from '../../schemas/index.ts';
+import {CoreSchemaError,parseTradeBinding,type CoreErrorCode,type CoreResult,type TradeBinding} from '../../schemas/index.ts';
 import {parseBudget,type ResourceBudget} from './budget.ts';
 import {checked,counter,digest,errorCode,failed,record,stop,succeeded,value} from './data.ts';
 import {copyJobBytes,parseWorkerReply,PUBLIC_RESOURCE_PROFILE,type ProofWorkerCommand,type ProofWorkerReply} from './protocol.ts';
@@ -54,19 +54,30 @@ let tabLease:Job|undefined;
 const nativeFill=Uint8Array.prototype.fill;
 const typed=Object.getPrototypeOf(Uint8Array.prototype) as object;
 const nativeLength=Object.getOwnPropertyDescriptor(typed,'byteLength')!.get!;
+const nativeBuffer=Object.getOwnPropertyDescriptor(typed,'buffer')!.get!;
+const nativeBufferLength=Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,'byteLength')!.get!;
 const nativeAborted=Object.getOwnPropertyDescriptor(AbortSignal.prototype,'aborted')!.get!;
 const nativeAdd=EventTarget.prototype.addEventListener,nativeRemove=EventTarget.prototype.removeEventListener;
 const nativeThen=Promise.prototype.then;
 
 function wipe(bytes:Uint8Array|undefined):void{try{if(bytes)Reflect.apply(nativeFill,bytes,[0]);}catch{/* A transferred buffer is already detached. */}}
-/** Only bounded accepted collector/event buffers are owned by this runner. */
+/** Only bounded accepted collector/event buffers backed by owned ArrayBuffers are cleared by this runner. */
 function discard(input:unknown,maximum:number):void{
   try{if(typeof input==='object'&&input!==null&&Object.getPrototypeOf(input)===Uint8Array.prototype&&
-    Reflect.apply(nativeLength,input,[])<=maximum)Reflect.apply(nativeFill,input,[0]);}catch{/* No foreign accessor or detached buffer escapes cleanup. */}
+    Reflect.apply(nativeLength,input,[])<=maximum){
+      const backing=Reflect.apply(nativeBuffer,input,[]) as ArrayBuffer;
+      Reflect.apply(nativeBufferLength,backing,[]);
+      Reflect.apply(nativeFill,input,[0]);
+    }}catch{/* No foreign accessor, shared backing store or detached buffer escapes cleanup. */}
 }
 function parsedScope(input:unknown):Readonly<ResourceScope>{
   const raw=record(input,['binding','termsHash','policyHash','generation']);
-  return Object.freeze({binding:parseTradeBinding(raw.binding),termsHash:digest(raw.termsHash),policyHash:digest(raw.policyHash),generation:counter(raw.generation)});
+  let binding:TradeBinding;
+  try{binding=parseTradeBinding(raw.binding);}catch(error){
+    const code=error instanceof CoreSchemaError?Object.getOwnPropertyDescriptor(error,'code')?.value:undefined;
+    return stop(code==='LIMIT_EXCEEDED'?'LIMIT_EXCEEDED':'INVALID_INPUT');
+  }
+  return Object.freeze({binding,termsHash:digest(raw.termsHash),policyHash:digest(raw.policyHash),generation:counter(raw.generation)});
 }
 const safe=(callback:(()=>void)|undefined):void=>{try{callback?.();}catch{/* Continue every remaining cleanup. */}};
 /** Calls work and reports a synchronous throw as failure; any returned promise is left to the caller. */
@@ -168,9 +179,8 @@ export function createPublicResourceRunner(options:ResourceOptions):CoreResult<R
         if(parsed.jobId!==job.consent.jobId||parsed.generation!==job.consent.scope.generation)return cancel(job,'INTEGRITY_FAILURE');
         if(parsed.kind==='ready'){
           if(job.phase!=='initializing'||!job.input)return cancel(job,'INTEGRITY_FAILURE');
-          const time=guard(job);job.phase='running';heartbeat(job,time);const bytes=job.input;
-          send(job,{v:1,kind:'prove',jobId:parsed.jobId,generation:parsed.generation,input:bytes},[bytes.buffer]);
-          wipe(bytes);job.input=undefined;
+          const time=guard(job);job.phase='running';heartbeat(job,time);const bytes=job.input;job.input=undefined;
+          try{send(job,{v:1,kind:'prove',jobId:parsed.jobId,generation:parsed.generation,input:bytes},[bytes.buffer]);}finally{wipe(bytes);}
         }else if(parsed.kind==='progress'){
           if(job.phase!=='running')return cancel(job,'INTEGRITY_FAILURE');heartbeat(job,guard(job));
         }else if(parsed.kind==='result'){
@@ -198,8 +208,10 @@ export function createPublicResourceRunner(options:ResourceOptions):CoreResult<R
         const started=guard(job);job.started=started;job.heartbeat=started;arm(job,'wall',budget.wallTimeMs);arm(job,'heartbeat',budget.heartbeatMs);guard(job);
         const rawInput=await collect(job.controller.signal);
         if(job.retired){discard(rawInput,budget.maxWitnessBytes);return;}
-        try{job.input=value(copyJobBytes(rawInput,budget.maxWitnessBytes));}finally{discard(rawInput,budget.maxWitnessBytes);}
-        guard(job);const worker=createWorker();job.worker=worker;job.terminationDone=false;
+        try{guard(job);job.input=value(copyJobBytes(rawInput,budget.maxWitnessBytes));}finally{discard(rawInput,budget.maxWitnessBytes);}
+        guard(job);const worker=createWorker();
+        if(typeof worker!=='object'||worker===null)return stop('UNAVAILABLE');
+        job.worker=worker;job.terminationDone=false;
         if(job.retired){terminate(job,true);return;}guard(job);
         const offWorker=worker.subscribe({message:input=>receive(job,input),error:()=>cancel(job,'UNAVAILABLE'),messageError:()=>cancel(job,'INTEGRITY_FAILURE')});
         if(typeof offWorker!=='function')return stop('UNAVAILABLE');
