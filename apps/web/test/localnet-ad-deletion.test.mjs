@@ -194,56 +194,6 @@ test('localnet discovery enforces tag/sig bounds, duplicate/burst safety, trade 
     assert.equal(has(w.buyer, orderId), true, 'duplicate older deletion cannot remove newer replacement');
   });
 
-  await t.test('seller review.prepare (offer) refuses withdrawn ad even after a buyer session already opened', async () => {
-    await w.seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '2000', currency: 'USD' });
-    const ownAd = w.seller.snapshot.ads.find(ad => ad.own && ad.amountBaseUnits === '2000');
-    assert.ok(ownAd);
-    await until(() => w.buyer.snapshot.ads.some(ad => ad.key === ownAd.key), 'buyer discovers seller offer');
-    await w.buyer.command({ type: 'ad.take', adKey: ownAd.key });
-    await until(() => w.seller.snapshot.sessions.length === 1, 'seller receives take-request');
-    const sessionId = w.seller.snapshot.sessions[0].id;
-    await w.seller.command({ type: 'session.select', sessionId });
-
-    await publishSellerDeletion(w, publish, provider, ownAd.key);
-    await until(() => !w.seller.snapshot.ads.some(ad => ad.key === ownAd.key), 'seller orderbook removes withdrawn ad');
-    const prepared = await w.seller.command({
-      type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits: '1000', fiatScale: 2, paymentInstructions: 'Synthetic bank details',
-    }, false);
-    assert.equal(prepared.code, 'AD_UNAVAILABLE', 'seller cannot prepare an offer for a withdrawn ad');
-  });
-
-  await t.test('seller review.confirm (offer) refuses ad withdrawn after review.prepare with AD_UNAVAILABLE and zero wallet calls', async () => {
-    const priorSessionIds = new Set(w.seller.snapshot.sessions.map(s => s.id));
-    await w.seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '3000', currency: 'USD' });
-    const ownAd = w.seller.snapshot.ads.find(ad => ad.own && ad.amountBaseUnits === '3000');
-    assert.ok(ownAd);
-    await until(() => w.buyer.snapshot.ads.some(ad => ad.key === ownAd.key), 'buyer discovers second seller offer');
-    await w.buyer.command({ type: 'ad.take', adKey: ownAd.key });
-    await until(() => w.seller.snapshot.sessions.some(s => !priorSessionIds.has(s.id)), 'seller receives second take-request');
-    const sessionId = w.seller.snapshot.sessions.find(s => !priorSessionIds.has(s.id)).id;
-    await w.seller.command({ type: 'session.select', sessionId });
-    await w.seller.command({
-      type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits: '1500', fiatScale: 2, paymentInstructions: 'Synthetic bank details 2',
-    });
-    const reviewId = w.seller.snapshot.review?.id;
-    assert.ok(reviewId, 'offer review prepared');
-
-    const callsBeforeConfirm = w.seller.external.calls.length;
-    const countsBeforeConfirm = structuredClone(w.chain.counts);
-    const buyerTradesBefore = w.buyer.snapshot.trades.length;
-
-    await publishSellerDeletion(w, publish, provider, ownAd.key);
-    await until(() => !w.seller.snapshot.ads.some(ad => ad.key === ownAd.key), 'seller orderbook removes ad before confirm');
-
-    const confirmRes = await w.seller.command({ type: 'review.confirm', reviewId }, false);
-    assert.equal(confirmRes.code, 'AD_UNAVAILABLE', 'confirm refuses withdrawn offer before wallet prompt');
-    assert.equal(w.seller.external.calls.length, callsBeforeConfirm, 'zero wallet RPC calls on withdrawn offer');
-    assert.deepEqual(w.chain.counts, countsBeforeConfirm, 'zero wallet signatures or sends on withdrawn offer');
-    assert.equal(w.seller.snapshot.review, null, 'consumed one-shot review is cleared on refusal');
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(w.buyer.snapshot.trades.length, buyerTradesBefore, 'no terms-offer transmitted');
-  });
-
   await t.test('relay boundary splits subscriptions, skips unchanged emits, handles bursts, deterministic reconnect replay, closed kind-5 and profile switching', async () => {
     const isolatedHub = controllableRelay();
     const bridge = createLocalnetWalletBridge(w.buyer.external, () => w.chain.now * 1000);
@@ -393,4 +343,64 @@ test('localnet discovery enforces tag/sig bounds, duplicate/burst safety, trade 
     hub.broadcast(['EVENT', adSub.value.id, freshAd]);
     await until(() => book.list().some(entry => entry.key === adKey(owner.publicKey, freshOrder)), 'AD_KIND discovers offer after kind-5 saturation');
   });
+});
+
+function hubPublisher(w, t) {
+  const socket = w.hub.connect();
+  t.after(() => socket.close());
+  return async event => {
+    socket.send(JSON.stringify(['EVENT', event]));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+}
+
+test('seller review.prepare (offer) refuses withdrawn ad even after a buyer session already opened', { timeout: 60_000 }, async t => {
+  const w = await world(t), provider = createLocalNobleNostrProvider(), publish = hubPublisher(w, t);
+  await w.seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '2000', currency: 'USD' });
+  const ownAd = w.seller.snapshot.ads.find(ad => ad.own && ad.amountBaseUnits === '2000');
+  assert.ok(ownAd);
+  await until(() => w.buyer.snapshot.ads.some(ad => ad.key === ownAd.key), 'buyer discovers seller offer');
+  await w.buyer.command({ type: 'ad.take', adKey: ownAd.key });
+  await until(() => w.seller.snapshot.sessions.length === 1, 'seller receives take-request');
+  const sessionId = w.seller.snapshot.sessions[0].id;
+  await w.seller.command({ type: 'session.select', sessionId });
+
+  await publishSellerDeletion(w, publish, provider, ownAd.key);
+  await until(() => !w.seller.snapshot.ads.some(ad => ad.key === ownAd.key), 'seller orderbook removes withdrawn ad');
+  const prepared = await w.seller.command({
+    type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits: '1000', fiatScale: 2, paymentInstructions: 'Synthetic bank details',
+  }, false);
+  assert.equal(prepared.code, 'AD_UNAVAILABLE', 'seller cannot prepare an offer for a withdrawn ad');
+});
+
+test('seller review.confirm (offer) refuses ad withdrawn after review.prepare with AD_UNAVAILABLE and zero wallet calls', { timeout: 60_000 }, async t => {
+  const w = await world(t), provider = createLocalNobleNostrProvider(), publish = hubPublisher(w, t);
+  await w.seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '3000', currency: 'USD' });
+  const ownAd = w.seller.snapshot.ads.find(ad => ad.own && ad.amountBaseUnits === '3000');
+  assert.ok(ownAd);
+  await until(() => w.buyer.snapshot.ads.some(ad => ad.key === ownAd.key), 'buyer discovers seller offer');
+  await w.buyer.command({ type: 'ad.take', adKey: ownAd.key });
+  await until(() => w.seller.snapshot.sessions.length === 1, 'seller receives take-request');
+  const sessionId = w.seller.snapshot.sessions[0].id;
+  await w.seller.command({ type: 'session.select', sessionId });
+  await w.seller.command({
+    type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits: '1500', fiatScale: 2, paymentInstructions: 'Synthetic bank details 2',
+  });
+  const reviewId = w.seller.snapshot.review?.id;
+  assert.ok(reviewId, 'offer review prepared');
+
+  const callsBeforeConfirm = w.seller.external.calls.length;
+  const countsBeforeConfirm = structuredClone(w.chain.counts);
+  const buyerTradesBefore = w.buyer.snapshot.trades.length;
+
+  await publishSellerDeletion(w, publish, provider, ownAd.key);
+  await until(() => !w.seller.snapshot.ads.some(ad => ad.key === ownAd.key), 'seller orderbook removes ad before confirm');
+
+  const confirmRes = await w.seller.command({ type: 'review.confirm', reviewId }, false);
+  assert.equal(confirmRes.code, 'AD_UNAVAILABLE', 'confirm refuses withdrawn offer before wallet prompt');
+  assert.equal(w.seller.external.calls.length, callsBeforeConfirm, 'zero wallet RPC calls on withdrawn offer');
+  assert.deepEqual(w.chain.counts, countsBeforeConfirm, 'zero wallet signatures or sends on withdrawn offer');
+  assert.equal(w.seller.snapshot.review, null, 'consumed one-shot review is cleared on refusal');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(w.buyer.snapshot.trades.length, buyerTradesBefore, 'no terms-offer transmitted');
 });
