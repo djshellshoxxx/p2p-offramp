@@ -5,11 +5,13 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import fsPromises, { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
+import { resolveTool } from '../lib/tool-path.mjs';
 import { keccak256 } from '../../packages/wallet/src/evm-terms.ts';
 import { SEPOLIA_NETWORK } from '../../apps/web/src/testnet/sepolia-network.ts';
 
@@ -58,9 +60,67 @@ export { isMain } from '../lib/is-main.mjs';
 /** Toolchain pins, as recorded in contracts/evm/README.md (the kit test checks the README agrees). */
 export const TOOLCHAIN = Object.freeze({
   forgeVersion: '1.5.1-v1.5.1', forgeCommit: 'b0a9dd9ceda36f63e2326ce530c10e6916f4b8a2',
+  forgeSha256: 'a39fc1913b53dde6a35b603756f65d799e13817ef694107ec0d3704c20435cce',
   solcVersion: '0.8.30', solcSha256: 'f3e987dc6ecebd4bd350c48edcbc320b46cf9e3109bd3fc3d88f1acaf4c428f7',
 });
 export class KitError extends Error { constructor(code) { super(code); this.name = 'KitError'; this.code = code; } }
+
+const MAX_TOOL_BINARY_BYTES = 512 * 1024 * 1024;
+const sameFileStat = (a, b) => a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+
+/**
+ * Hash a regular non-symlink binary using O_NOFOLLOW | O_NONBLOCK and pre/post (dev, ino, size, mtime, ctime)
+ * verification so symlinks, non-regular files, and TOCTOU replacements fail closed.
+ */
+export async function sha256File(filePath) {
+  if (typeof filePath !== 'string' || !filePath) throw new KitError('TOOLCHAIN_MISSING');
+  let initial;
+  try { initial = await fsPromises.lstat(filePath, { bigint: true }); }
+  catch (error) { throw new KitError(error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? 'TOOLCHAIN_MISSING' : 'TOOLCHAIN_MISMATCH'); }
+  if (initial.isSymbolicLink() || !initial.isFile() || initial.size < 1n || initial.size > BigInt(MAX_TOOL_BINARY_BYTES)) throw new KitError('TOOLCHAIN_MISMATCH');
+  let handle;
+  try { handle = await fsPromises.open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)); }
+  catch (error) { throw new KitError(error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? 'TOOLCHAIN_MISSING' : 'TOOLCHAIN_MISMATCH'); }
+  const buffer = Buffer.allocUnsafe(65536), hash = createHash('sha256');
+  try {
+    const opened = await handle.stat({ bigint: true });
+    if (!opened.isFile() || !sameFileStat(initial, opened)) throw new KitError('TOOLCHAIN_MISMATCH');
+    let length = 0;
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, length);
+      if (!bytesRead) break;
+      length += bytesRead;
+      if (BigInt(length) > opened.size) throw new KitError('TOOLCHAIN_MISMATCH');
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+    const after = await handle.stat({ bigint: true });
+    if (BigInt(length) !== opened.size || !sameFileStat(opened, after)) throw new KitError('TOOLCHAIN_MISMATCH');
+    return hash.digest('hex');
+  } finally {
+    buffer.fill(0);
+    await handle.close();
+  }
+}
+
+async function resolveForgePath(searchPath) {
+  let candidate;
+  try { candidate = resolveTool('forge', searchPath ?? ''); }
+  catch { throw new KitError('TOOLCHAIN_MISSING'); }
+  let resolved;
+  try { resolved = await fsPromises.realpath(candidate); }
+  catch (error) { throw new KitError(error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? 'TOOLCHAIN_MISSING' : 'TOOLCHAIN_MISMATCH'); }
+  let dirInfo, targetInfo;
+  try {
+    dirInfo = await fsPromises.lstat(dirname(resolved));
+    targetInfo = await fsPromises.lstat(resolved);
+  } catch (error) {
+    throw new KitError(error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? 'TOOLCHAIN_MISSING' : 'TOOLCHAIN_MISMATCH');
+  }
+  if (!dirInfo.isDirectory() || (dirInfo.mode & 0o002) !== 0 || targetInfo.isSymbolicLink() || !targetInfo.isFile() || (targetInfo.mode & 0o002) !== 0) {
+    throw new KitError('TOOLCHAIN_MISMATCH');
+  }
+  return resolved;
+}
 
 /** Compiler-affecting effective settings, including values otherwise inherited from global config.
  * This is the pinned deployment recipe; an unusual local setup fails rather than silently changing artifact identity.
@@ -78,21 +138,26 @@ export function checkFoundryRecipe(config, solc = TOOLCHAIN.solcVersion) {
       Object.entries(EFFECTIVE_RECIPE).some(([key, value]) => JSON.stringify(config[key]) !== JSON.stringify(value))) throw new KitError('TOOLCHAIN_MISMATCH');
 }
 
+export async function verifyToolchain(env = process.env, pin = TOOLCHAIN) {
+  const childEnv = forgeEnv(env);
+  const forgePath = await resolveForgePath(childEnv.PATH);
+  if (await sha256File(forgePath) !== pin.forgeSha256) throw new KitError('TOOLCHAIN_MISMATCH');
+  const solcPath = env.FOUNDRY_SOLC || resolve(env.HOME || homedir(), '.svm', pin.solcVersion, `solc-${pin.solcVersion}`);
+  if (await sha256File(solcPath) !== pin.solcSha256) throw new KitError('TOOLCHAIN_MISMATCH');
+  let version;
+  try { version = (await run(forgePath, ['--version'], { env: childEnv })).stdout; } catch { throw new KitError('TOOLCHAIN_MISMATCH'); }
+  const forgeVersion = /forge Version: (\S+)/.exec(version)?.[1], forgeCommit = /Commit SHA: ([0-9a-f]{40})/.exec(version)?.[1];
+  if (forgeVersion !== pin.forgeVersion || forgeCommit !== pin.forgeCommit) throw new KitError('TOOLCHAIN_MISMATCH');
+  let config;
+  try { config = JSON.parse((await run(forgePath, ['config', '--json'], { cwd: EVM_DIR, env: childEnv })).stdout); }
+  catch { throw new KitError('TOOLCHAIN_MISMATCH'); }
+  checkFoundryRecipe(config, env.FOUNDRY_SOLC || pin.solcVersion);
+  return { forgeVersion, forgeCommit, forgeSha256: pin.forgeSha256, solcVersion: pin.solcVersion, solcSha256: pin.solcSha256 };
+}
+
 /** The forge on PATH and the solc Foundry will use must be the pinned ones; returns what was checked, for the record. */
 export async function checkToolchain(env = process.env) {
-  let version;
-  try { version = (await run('forge', ['--version'], { env: forgeEnv(env) })).stdout; } catch { throw new KitError('TOOLCHAIN_MISSING'); }
-  const forgeVersion = /forge Version: (\S+)/.exec(version)?.[1], forgeCommit = /Commit SHA: ([0-9a-f]{40})/.exec(version)?.[1];
-  if (forgeVersion !== TOOLCHAIN.forgeVersion || forgeCommit !== TOOLCHAIN.forgeCommit) throw new KitError('TOOLCHAIN_MISMATCH');
-  const solcPath = env.FOUNDRY_SOLC || resolve(env.HOME || homedir(), '.svm', TOOLCHAIN.solcVersion, `solc-${TOOLCHAIN.solcVersion}`);
-  let solc;
-  try { solc = await readFile(solcPath); } catch { throw new KitError('TOOLCHAIN_MISSING'); }
-  if (sha256Hex(solc) !== TOOLCHAIN.solcSha256) throw new KitError('TOOLCHAIN_MISMATCH');
-  let config;
-  try { config = JSON.parse((await run('forge', ['config', '--json'], { cwd: EVM_DIR, env: forgeEnv(env) })).stdout); }
-  catch { throw new KitError('TOOLCHAIN_MISMATCH'); }
-  checkFoundryRecipe(config, env.FOUNDRY_SOLC || TOOLCHAIN.solcVersion);
-  return { forgeVersion, forgeCommit, solcVersion: TOOLCHAIN.solcVersion, solcSha256: TOOLCHAIN.solcSha256 };
+  return verifyToolchain(env, TOOLCHAIN);
 }
 
 /**
