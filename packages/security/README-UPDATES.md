@@ -229,11 +229,17 @@ native Worker/IndexedDB execution, physical-wallet or device acceptance, or a
 configured application origin transition. The default App still supplies no
 configured updater or production trust/origin inputs; `ReleaseEnabled=0` remains.
 
-The historical browser harness at `a45e932a37153590bc329c1e9012cf18e37fe12c`
-(`scripts/test-release-update-browser.mjs` and its fixture) uses synthetic HTTPS
-origins, actual native fetch/IndexedDB, AppServices and a held synthetic EIP-1193
-provider. Adapting and qualifying that composition is a separate integration gate;
-its earlier results are not new evidence for this extraction.
+`npm run test:updates:browser` restores the local HTTPS harness
+(`scripts/test-release-update-browser.mjs` and its fixture) on current APIs. In
+Chromium, over loopback with an ephemeral SPKI-pinned certificate and release key,
+it runs the actual controller, HTTP reader, G05 broker, native IndexedDB floor,
+AppServices with their vault Worker and the EVM adapter around a held synthetic
+EIP-1193 provider. It covers signed asset and locator verification with distinct
+tamper refusals, the two-document floor CAS, the runtime backup lease, wallet
+disconnect and profile lock before one real cross-origin navigation, a floor
+committed before that navigation, and fresh-origin restore. It qualifies no
+production trust, route, gateway, physical wallet, device, UI or configured
+application update.
 
 Distinct exact-source review remains required. No first hostile visit, production
 trust/source/route/wallet integration, nonempty deployment wire, archive,
