@@ -212,6 +212,11 @@ try {
   assert.equal(await reviewButton().isEnabled(), false);
   await fill({ paymentInstructions: '' });
   assert.match(await form().locator('#draft-paymentInstructions-preview').innerText(), /0\/4096/);
+  await fill({ fiatMinorUnits: (1n << 128n).toString(), acceptBeforeSeconds: '-1' });
+  assert.equal(await form().locator('#draft-fiatMinorUnits-preview').count(), 0);
+  assert.equal(await form().locator('#draft-acceptBeforeSeconds-preview').innerText(), 'Enter complete canonical values.');
+  assert.equal(await form().locator('#draft-acceptBeforeSeconds').getAttribute('aria-invalid'), 'true');
+  await fill({ fiatMinorUnits: DEFAULTS.fiatMinorUnits });
   const firstIdentity = await completeAndReview(); const firstRoute = page.url(); await noWallet();
 
   await page.reload(); await page.getByText('Vault locked', { exact: true }).waitFor();

@@ -83,6 +83,14 @@ async function mounted(t, entry = 'draft') {
       form.props.onSubmit({ preventDefault() {} });
       assert.equal(calls.length, 1, 'a valid consented draft must actually reach the controlled review port');
     },
+    submitBatched() {
+      const checkboxes = nodes(render(), node => node.type === 'input' && node.props.type === 'checkbox');
+      for (const checkbox of checkboxes) checkbox.props.onChange({ currentTarget: { checked: true } });
+      const form = render(), submit = nodes(form, node => node.type === 'button' && node.props.type === 'submit')[0];
+      assert.equal(submit.props.disabled, false, 'batched checkbox updates must retain every consent');
+      form.props.onSubmit({ preventDefault() {} });
+      assert.equal(calls.length, 1);
+    },
     retire(patch) { snapshot = { ...snapshot, ...patch }; },
     async complete(id = 'A'.repeat(22)) {
       held.resolve(entry === 'file' || entry === 'sample' ? id ? { kind: 'accepted', localId: id } : { kind: 'cancelled' } : id);
@@ -121,6 +129,14 @@ for (const [reason, patch] of [
 test('cancelled or rejected fresh review does not navigate', async t => {
   const ui = await mounted(t); ui.submit(); await ui.complete(null);
   assert.equal(ui.window.location.hash, '#/offers');
+});
+
+test('batched consent checkbox updates within a single render preserve all checked consents', async t => {
+  const ui = await mounted(t);
+  ui.submitBatched();
+  await ui.complete();
+  assert.equal(ui.calls.length, 1);
+  assert.equal(ui.window.location.hash, `#/trade/${'A'.repeat(22)}`);
 });
 
 for (const entry of ['file', 'sample', 'favorite']) {

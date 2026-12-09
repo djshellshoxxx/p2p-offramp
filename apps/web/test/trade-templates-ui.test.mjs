@@ -62,3 +62,68 @@ test('oversized multibyte instructions report their actual byte count rather tha
   assert.match(html, /role="alert"/);
   assert.match(html, /<button[^>]*disabled=""[^>]*>Review fresh draft<\/button>/);
 });
+
+test('fiat minor units exceeding uint128 max never display a valid formatted fiat preview and block review', () => {
+  const overU128 = (1n << 128n).toString();
+  const html = render({ fields: { ...populatedFields, fiatMinorUnits: overU128 } }, identity);
+  assert.doesNotMatch(html, /id="draft-fiatMinorUnits-preview"/);
+  assert.match(html, /<button[^>]*disabled=""[^>]*>Review fresh draft<\/button>/);
+});
+
+test('invalid deadline prose is not forced into dir=ltr bdi and never exposes raw input or NaN', () => {
+  for (const bad of ['-1', 'NaN', '1e9', '1.5', '01', '١٢٣', (1n << 64n).toString()]) {
+    const html = render({ fields: { ...populatedFields, acceptBeforeSeconds: bad, escrowExpirySeconds: bad } }, identity);
+    assert.match(html, /id="draft-acceptBeforeSeconds-preview"[^>]*>Enter complete canonical values\.<\/p>/);
+    assert.match(html, /id="draft-escrowExpirySeconds-preview"[^>]*>Enter complete canonical values\.<\/p>/);
+    assert.doesNotMatch(html, /<bdi dir="ltr">Enter complete canonical values\.<\/bdi>/);
+    assert.match(html, /id="draft-acceptBeforeSeconds"[^>]*aria-invalid="true"/);
+    assert.match(html, /<button[^>]*disabled=""[^>]*>Review fresh draft<\/button>/);
+  }
+});
+
+test('exact uint256, uint128, uint64 bounds and non-canonical numeric inputs preserve precision without drift', () => {
+  const u256Max = ((1n << 256n) - 1n).toString();
+  const u128Max = ((1n << 128n) - 1n).toString();
+  const u64Max = ((1n << 64n) - 1n).toString();
+  const exactHtml = render({
+    fields: {
+      ...populatedFields,
+      amountBaseUnits: u256Max,
+      fiatMinorUnits: u128Max,
+      fiatScale: '6',
+      acceptBeforeSeconds: u64Max,
+      escrowExpirySeconds: u64Max,
+    },
+  }, { ...identity, assetDecimals: 18 });
+  assert.match(exactHtml, /id="draft-amountBaseUnits-preview"[^>]*>.*115792089237316195423570985008687907853269984665640564039457\.584007913129639935 native/);
+  assert.match(exactHtml, /id="draft-fiatMinorUnits-preview"[^>]*>.*340282366920938463463374607431768\.211455 USD/);
+  assert.match(exactHtml, /id="draft-acceptBeforeSeconds-preview"[^>]*>.*remaining/);
+
+  for (const bad of ['-1', '1e18', '1.5', '01', '١٢٣', (1n << 256n).toString()]) {
+    const badHtml = render({ fields: { ...populatedFields, amountBaseUnits: bad, fiatMinorUnits: bad } }, identity);
+    assert.doesNotMatch(badHtml, /id="draft-(amountBaseUnits|fiatMinorUnits)-preview"/);
+    assert.match(badHtml, /<button[^>]*disabled=""[^>]*>Review fresh draft<\/button>/);
+  }
+});
+
+test('UTF-8 instruction byte counter handles exact 4096-byte surrogate pairs, ZWJ emojis, lone surrogates, and XSS escaping', () => {
+  const exact4096 = render({ fields: { ...populatedFields, paymentInstructions: '😀'.repeat(1024) } }, identity);
+  assert.match(exact4096, /id="draft-paymentInstructions-preview"[^>]*>.*4096\/4096/);
+  assert.doesNotMatch(exact4096, /aria-invalid="true"/);
+
+  const over4096 = render({ fields: { ...populatedFields, paymentInstructions: '😀'.repeat(1025) } }, identity);
+  assert.match(over4096, /id="draft-paymentInstructions-preview"[^>]*>.*4100\/4096/);
+  assert.match(over4096, /aria-invalid="true"/);
+  assert.match(over4096, /<button[^>]*disabled=""[^>]*>Review fresh draft<\/button>/);
+
+  const zwj = render({ fields: { ...populatedFields, paymentInstructions: 'é漢字👩‍👩‍👧‍👦' } }, identity);
+  assert.match(zwj, /id="draft-paymentInstructions-preview"[^>]*>.*33\/4096/);
+
+  const xss = render({ fields: { ...populatedFields, paymentInstructions: '<img src=x onerror=alert(1)>' } }, identity);
+  assert.doesNotMatch(xss, /<img\s/i);
+  assert.match(xss, /&lt;img src=x onerror=alert\(1\)&gt;/);
+
+  const lone = render({ fields: { ...populatedFields, paymentInstructions: '\uD800' } }, identity);
+  assert.match(lone, /id="draft-paymentInstructions-preview"[^>]*>.*3\/4096/);
+  assert.match(lone, /<button[^>]*disabled=""[^>]*>Review fresh draft<\/button>/);
+});

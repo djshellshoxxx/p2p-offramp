@@ -6,6 +6,7 @@ import { describeDeadline, formatFiatMinor, formatUnits } from './trade-terms-di
 import { tradeMessages as tradeText } from './trade-messages.ts';
 const text = messageGroup('drafts'), labels = messageGroup('draftFields');
 const name = (slot: number) => message('drafts', 'templateName', { slot: slot + 1 });
+const U128_MAX = (1n << 128n) - 1n;
 const FIELD_MAX_LENGTH = {
   networkId: 64, deploymentId: 64, assetId: 64, amountBaseUnits: 78, fiatCurrency: 3,
   fiatMinorUnits: 39, fiatScale: 1, seller: 42, buyer: 42, paymentInstructions: MAX_DRAFT_INSTRUCTIONS_BYTES,
@@ -57,7 +58,10 @@ function FreshDraftForm({ drafts, snapshot }: { readonly drafts: TradeDraftContr
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const [consent, setConsent] = useState({ generation: snapshot.generation, amounts: false, identities: false, empty: false });
   const amounts = consent.generation === snapshot.generation && consent.amounts, identities = consent.generation === snapshot.generation && consent.identities, empty = consent.generation === snapshot.generation && consent.empty;
-  const check = (field: 'amounts' | 'identities' | 'empty', value: boolean) => setConsent({ generation: snapshot.generation, amounts, identities, empty, [field]: value });
+  const check = (field: 'amounts' | 'identities' | 'empty', value: boolean) => setConsent(current => {
+    const base = current.generation === snapshot.generation ? current : { generation: snapshot.generation, amounts: false, identities: false, empty: false };
+    return { ...base, [field]: value };
+  });
   const [slot, setSlot] = useState(0), identity = drafts.currentIdentity();
   const disabled = snapshot.busy !== null || snapshot.preview !== null;
   const fields = snapshot.fields;
@@ -73,7 +77,8 @@ function FreshDraftForm({ drafts, snapshot }: { readonly drafts: TradeDraftContr
   }, [hasDeadlines]);
   const now = String(Math.floor(Date.now() / 1000));
   const crypto = identity ? formatUnits(fields.amountBaseUnits, identity.assetDecimals) : null;
-  const fiat = /^[0-6]$/.test(fields.fiatScale) ? formatFiatMinor(fields.fiatMinorUnits, Number(fields.fiatScale), fields.fiatCurrency) : null;
+  const rawFiat = /^[0-6]$/.test(fields.fiatScale) ? formatFiatMinor(fields.fiatMinorUnits, Number(fields.fiatScale), fields.fiatCurrency) : null;
+  const fiat = rawFiat?.ok && BigInt(fields.fiatMinorUnits) <= U128_MAX ? rawFiat : null;
   const acceptance = describeDeadline(fields.acceptBeforeSeconds, now);
   const expiry = describeDeadline(fields.escrowExpirySeconds, now);
   const bytes = instructionByteCount(fields.paymentInstructions);
@@ -87,6 +92,8 @@ function FreshDraftForm({ drafts, snapshot }: { readonly drafts: TradeDraftContr
   const fieldInputs = DRAFT_FIELD_NAMES.map(field => {
     const id = `draft-${field}`, preview = previews[field], description = preview === undefined ? undefined : `${id}-preview`;
     const overLimit = field === 'paymentInstructions' && bytes > MAX_DRAFT_INSTRUCTIONS_BYTES;
+    const invalidDeadline = (field === 'acceptBeforeSeconds' && fields.acceptBeforeSeconds !== '' && !acceptance.ok) ||
+      (field === 'escrowExpirySeconds' && fields.escrowExpirySeconds !== '' && !expiry.ok);
     return <div key={field}>
       <label htmlFor={id}>{labels[field]}
         {field === 'paymentInstructions' ? <textarea id={id} name={field} value={fields[field]} autoComplete="off" spellCheck={false} disabled={disabled}
@@ -94,10 +101,11 @@ function FreshDraftForm({ drafts, snapshot }: { readonly drafts: TradeDraftContr
           onChange={event => drafts.edit(field, event.currentTarget.value)} /> :
           <input id={id} name={field} type="text" value={fields[field]} autoComplete="off" spellCheck={false} disabled={disabled}
             inputMode={numericField(field) ? 'numeric' : 'text'} maxLength={FIELD_MAX_LENGTH[field]} dir="ltr" aria-describedby={description}
+            aria-invalid={invalidDeadline || undefined}
             onChange={event => drafts.edit(field, event.currentTarget.value)} />}
       </label>
-      {preview !== undefined ? <p id={description} className={overLimit ? 'notice error' : 'helper'} role={overLimit ? 'alert' : undefined}>
-        {overLimit ? text.invalid + ' ' : null}<bdi dir="ltr">{preview}</bdi></p> : null}
+      {preview !== undefined ? <p id={description} className={overLimit || invalidDeadline ? 'notice error' : 'helper'} role={overLimit ? 'alert' : undefined}>
+        {overLimit ? text.invalid + ' ' : null}{invalidDeadline ? preview : <bdi dir="ltr">{preview}</bdi>}</p> : null}
     </div>;
   });
   async function review(event: React.FormEvent<HTMLFormElement>) {
