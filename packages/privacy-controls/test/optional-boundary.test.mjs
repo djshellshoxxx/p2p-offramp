@@ -56,9 +56,16 @@ test('the resolver detects relative, aliased and dynamic probes', () => {
   assert.deepEqual(specifiers(`const m = await import('../packages/${PKG}/index.ts'); require("../packages/${PKG}")`), [`../packages/${PKG}/index.ts`, `../packages/${PKG}`]);
 });
 
+import { isOptionalPackagePath, OPTIONAL_PACKAGE_NAMES } from '../../../scripts/lib/optional-packages.mjs';
+
 test('the import-boundary checker classifies the package as advanced', () => {
+  assert.ok(OPTIONAL_PACKAGE_NAMES.includes(PKG), `${PKG} missing from OPTIONAL_PACKAGE_NAMES`);
+  assert.equal(isOptionalPackagePath(`packages/${PKG}/index.ts`), true);
+  assert.equal(isOptionalPackagePath(`packages/${PKG}/src/duress.ts`), true);
+  assert.equal(isOptionalPackagePath(`apps/web/src/../../packages/${PKG}/index.ts`), true);
   const source = readFileSync(resolve(root, 'scripts/check-import-boundaries.mjs'), 'utf8');
+  assert.match(source, /import\s*\{[^}]*\bOPTIONAL_PACKAGE_NAMES\b[^}]*\bisOptionalPackagePath\b[^}]*\}\s*from\s*['"]\.\/lib\/optional-packages\.mjs['"]/);
   const block = /const ADVANCED_PACKAGES = new Set\(\[([\s\S]*?)\]\)/.exec(source);
   assert.ok(block, 'ADVANCED_PACKAGES literal not found');
-  assert.ok([...block[1].matchAll(/'([^']+)'/g)].some((entry) => entry[1] === PKG), `${PKG} missing from ADVANCED_PACKAGES`);
+  assert.ok(/\.\.\.OPTIONAL_PACKAGE_NAMES\b/.test(block[1]) || [...block[1].matchAll(/'([^']+)'/g)].some((entry) => entry[1] === PKG), `${PKG} missing from ADVANCED_PACKAGES`);
 });

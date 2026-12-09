@@ -188,3 +188,77 @@ test('a native destination replacement during awaited hashing invalidates an alr
     } finally { held.resolve(); if (oldCrypto) Object.defineProperty(globalThis, 'crypto', oldCrypto); else delete globalThis.crypto; }
   }
 });
+test('falsy and non-object handles never bypass sweep reminder ownership or mutate/leak plans', async t => {
+  const s = await setup(t), { manager, time } = reminders(t, s);
+  for (const badHandle of [undefined, null, 0, false, '', NaN, 123, []]) {
+    fail(await manager.inspect(badHandle), 'INVALID_INPUT');
+    fail(await manager.prepareReady(badHandle), 'INVALID_INPUT');
+    fail(await manager.schedule(badHandle, 2000, 50_000), 'INVALID_INPUT');
+    fail(await manager.cancel(badHandle), 'INVALID_INPUT');
+  }
+  const made = val(await manager.createPlan(policy(), consent));
+  const scheduled = val(await manager.schedule(made.handle, 2000, 50_000));
+  time.advance(1000);
+  const writes = s.storage.writes;
+  for (const badHandle of [undefined, null, 0, false, '', NaN, 123, []]) {
+    fail(await manager.inspect(badHandle), 'INVALID_INPUT');
+    fail(await manager.prepareReady(badHandle), 'INVALID_INPUT');
+    fail(await manager.schedule(badHandle, 3000, 50_000), 'INVALID_INPUT');
+    fail(await manager.cancel(badHandle), 'INVALID_INPUT');
+  }
+  assert.equal(s.storage.writes, writes);
+  assert.equal(val(await manager.inspect(scheduled.handle)).state, 'ready');
+  assert.equal(val(await manager.prepareReady(scheduled.handle)).plan.destination, policy().destination);
+});
+test('hostile Result ok/value accessors, -0, Proxy traps, invalid schedule bounds and malformed session inputs fail closed cleanly', async t => {
+  const s = await setup(t), { manager } = reminders(t, s);
+  const originalList = s.vault.list.bind(s.vault);
+  for (const make of [
+    touch => ({ get ok() { touch(); return true; }, value: [] }),
+    touch => ({ ok: true, get value() { touch(); return []; } }),
+    () => ({ ok: 1, value: [] }),
+    () => null,
+  ]) {
+    let reads = 0;
+    s.vault.list = async () => make(() => { reads++; });
+    fail(await manager.load(), 'UNAVAILABLE');
+    assert.equal(reads, 0);
+  }
+  s.vault.list = originalList;
+  assert.equal(val(await manager.load()), null);
+
+  for (const change of [
+    p => p.accountGeneration = -0,
+    p => p.expiresAt = -0,
+    p => p.policyRevision = -0,
+  ]) {
+    const bad = fullPlan(); change(bad);
+    fail(validateLocalSweepPlan(bad), 'INVALID_INPUT');
+  }
+  fail(validateLocalSweepPlan(new Proxy(fullPlan(), { ownKeys() { throw { code: 'LOCKED' }; } })), 'INVALID_INPUT');
+  fail(validateLocalSweepPlan(fullPlan({ assets: new Proxy([], { getPrototypeOf() { throw new Error('PRIVATE_ERROR'); } }) })), 'INVALID_INPUT');
+
+  let captures = 0;
+  const capture = s.vault.captureSession.bind(s.vault);
+  s.vault.captureSession = (...args) => { captures++; return capture(...args); };
+  for (const badSession of [
+    { ...s.session, revision: -1 },
+    { ...s.session, revision: -0 },
+    { ...s.session, sessionId: 'bad' },
+    { get sessionId() { captures++; return s.session.sessionId; }, profileId: s.session.profileId, revision: 0 },
+  ]) {
+    fail(createSweepReminders({ vault: s.vault, session: badSession, scope, isCurrent: () => true, clock: clock().port }), 'INVALID_INPUT');
+  }
+  assert.equal(captures, 0);
+
+  const made = val(await manager.createPlan(policy(), consent));
+  const writes = s.storage.writes;
+  fail(await manager.schedule(made.handle, -0, 50_000), 'INVALID_INPUT');
+  fail(await manager.schedule(made.handle, 5000, 4000), 'INVALID_INPUT');
+  assert.equal(s.storage.writes, writes);
+
+  const negZeroWall = reminders(t, s, { clock: { wall: () => -0, monotonic: () => 0 } });
+  fail(await negZeroWall.manager.createPlan(policy(), consent), 'INVALID_INPUT');
+  const negZeroMono = reminders(t, s, { clock: { wall: () => 1000, monotonic: () => -0 } });
+  fail(await negZeroMono.manager.createPlan(policy(), consent), 'UNAVAILABLE');
+});

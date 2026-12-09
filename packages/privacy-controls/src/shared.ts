@@ -1,6 +1,6 @@
 /** Internal LOCAL control helpers. These values never authorize a wallet operation. */
 import { createCoreError, normalizeError } from '../../domain/index.ts';
-import type { CoreErrorCode, CoreResult, Result } from '../../schemas/index.ts';
+import { decodeBase64url, encodePassphrase, MAX_REVISION, type CoreErrorCode, type CoreResult, type Result } from '../../schemas/index.ts';
 
 export const MAX_LOCAL_BYTES = 32_768;
 export const ok = <T>(value: T): CoreResult<T> => Object.freeze({ ok: true, value });
@@ -8,13 +8,20 @@ export const failed = <T = never>(code: CoreErrorCode): CoreResult<T> => Object.
 export function stop(code: CoreErrorCode = 'INVALID_INPUT'): never { throw Object.freeze({ code }); }
 export function codeOf(input: unknown): CoreErrorCode { return normalizeError(input, { operationId: '', phase: 'prepare' }).code; }
 export function unwrap<T>(result: Result<T>): T {
-  if (result.ok) return result.value;
   let c: unknown;
   try {
-    const wrapper = Object.getOwnPropertyDescriptor(result, 'error');
-    const error = wrapper && 'value' in wrapper ? wrapper.value : undefined;
-    const descriptor = typeof error === 'object' && error !== null ? Object.getOwnPropertyDescriptor(error, 'code') : undefined;
-    if (descriptor && 'value' in descriptor) c = descriptor.value;
+    if (typeof result === 'object' && result !== null) {
+      const okDesc = Object.getOwnPropertyDescriptor(result, 'ok');
+      if (okDesc && 'value' in okDesc && okDesc.value === true) {
+        const valDesc = Object.getOwnPropertyDescriptor(result, 'value');
+        if (valDesc && 'value' in valDesc) return valDesc.value as T;
+      } else {
+        const wrapper = Object.getOwnPropertyDescriptor(result, 'error');
+        const error = wrapper && 'value' in wrapper ? wrapper.value : undefined;
+        const descriptor = typeof error === 'object' && error !== null ? Object.getOwnPropertyDescriptor(error, 'code') : undefined;
+        if (descriptor && 'value' in descriptor) c = descriptor.value;
+      }
+    }
   } catch { /* Adapter diagnostics cannot execute accessors or escape the fixed fallback. */ }
   return stop(c === 'LOCKED' || c === 'CONFLICT' || c === 'CANCELLED' || c === 'LIMIT_EXCEEDED' || c === 'UNSUPPORTED_VERSION' ? c : c === 'AUTHENTICATION_FAILED' ? 'UNAUTHORIZED' : 'UNAVAILABLE');
 }
@@ -28,7 +35,7 @@ export function data(input: unknown, keys: readonly string[]): Record<string, un
     const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     for (const key of keys) { const d = Object.getOwnPropertyDescriptor(input, key); if (!d || !('value' in d)) return stop(); out[key] = d.value; }
     return out;
-  } catch (error) { return stop(codeOf(error)); }
+  } catch { return stop(); }
 }
 export function list(input: unknown, max: number): readonly unknown[] {
   try {
@@ -37,10 +44,10 @@ export function list(input: unknown, max: number): readonly unknown[] {
     const length = integer(d.value, 0, max), keys = Reflect.ownKeys(input);
     if (keys.length !== length + 1) return stop();
     return Object.freeze(Array.from({ length }, (_, i) => { const item = Object.getOwnPropertyDescriptor(input, String(i)); if (!item || !('value' in item)) return stop(); return item.value as unknown; }));
-  } catch (error) { return stop(codeOf(error)); }
+  } catch { return stop(); }
 }
 export function integer(input: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): number {
-  if (typeof input !== 'number' || !Number.isSafeInteger(input) || input < min || input > max) return stop(); return input;
+  if (typeof input !== 'number' || !Number.isSafeInteger(input) || Object.is(input, -0) || input < min || input > max) return stop(); return input;
 }
 export function text(input: unknown, max = 256): string {
   if (typeof input !== 'string') return stop(); if (input.length > max) return stop('LIMIT_EXCEEDED');
@@ -48,10 +55,17 @@ export function text(input: unknown, max = 256): string {
 }
 export function hex(input: unknown, bytes: number): string { if (typeof input !== 'string' || input.length !== bytes * 2 || !/^[0-9a-f]+$/.test(input)) return stop(); return input; }
 export const profileId = (input: unknown): string => hex(input, 16);
+export function sessionData(input: unknown): { sessionId: string; profileId: string; revision: number } {
+  const s = data(input, ['sessionId', 'profileId', 'revision']);
+  let bytes: Uint8Array;
+  try { bytes = decodeBase64url(s.sessionId, 32, 32); bytes.fill(0); } catch { return stop(); }
+  return Object.freeze({ sessionId: s.sessionId as string, profileId: profileId(s.profileId), revision: integer(s.revision, 0, MAX_REVISION) });
+}
 export function passphrase(input: unknown): string {
-  if (typeof input !== 'string' || input.length > 1024) return stop();
-  const bytes = new TextEncoder().encode(input); try { if (bytes.length < 12 || bytes.length > 1024) return stop(); } finally { bytes.fill(0); }
-  return input;
+  let bytes: Uint8Array | undefined;
+  try { bytes = encodePassphrase(input); return input as string; }
+  catch { return stop(); }
+  finally { bytes?.fill(0); }
 }
 const nativeAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
 const add = EventTarget.prototype.addEventListener, remove = EventTarget.prototype.removeEventListener;

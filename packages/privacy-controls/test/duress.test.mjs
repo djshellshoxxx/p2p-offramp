@@ -156,3 +156,69 @@ test('late decrypt failure cannot restore notification or phase state after expl
   c.lockAll(); assert.equal(c.inspect().phase, 'closed'); assert.equal(c.inspect().notificationsHidden, false); held.resolve(); fail(await pending, 'LOCKED');
   assert.equal(c.inspect().phase, 'closed'); assert.equal(c.inspect().notificationsHidden, false);
 });
+test('lone surrogate passphrases, malformed normalSession, hostile Proxy traps and -0 timestamps fail with INVALID_INPUT without locking or burning attempts', async t => {
+  const s = await setup(t), d = await decoy(s), c = controller(t, s);
+  val(await c.enrollDuress(d, consent));
+  let creates = 0;
+  const create = s.vault.create.bind(s.vault);
+  s.vault.create = (...args) => { creates++; return create(...args); };
+  fail(await createDecoyProfile(s.vault, 'aaaaaaaaaaaa\ud800'), 'INVALID_INPUT');
+  assert.equal(creates, 0);
+
+  let unlocks = 0;
+  const unlock = s.vault.unlock.bind(s.vault);
+  s.vault.unlock = (...args) => { unlocks++; return unlock(...args); };
+  fail(await c.enterCredential({ purpose: 'decoy', passphrase: 'aaaaaaaaaaaa\ud800' }, 1), 'INVALID_INPUT');
+  assert.equal(unlocks, 0);
+  assert.equal(c.inspect().phase, 'normal-session');
+  assert.equal(val(await s.vault.list(s.session.sessionId)).length, 1);
+
+  for (let i = 0; i < 4; i++) {
+    const current = i === 0 ? s.session : val(await s.vault.unlock(s.session.profileId, REAL_PASS));
+    const ctrl = i === 0 ? c : controller(t, s, { normalSession: current });
+    if (i > 0) val(await ctrl.load());
+    fail(await ctrl.enterCredential({ purpose: 'decoy', passphrase: 'wrong decoy credential fixture' }, 1), 'UNAUTHORIZED');
+    ctrl.dispose();
+  }
+  const fifthSession = val(await s.vault.unlock(s.session.profileId, REAL_PASS));
+  const fifthCtrl = controller(t, s, { normalSession: fifthSession });
+  val(await fifthCtrl.load());
+  assert.equal(val(await fifthCtrl.enterCredential({ purpose: 'decoy', passphrase: DECOY_PASS }, 1)).mode, 'decoy-session');
+
+  const s2 = await setup(t), d2 = await decoy(s2);
+  let captures = 0;
+  const capture = s2.vault.captureSession.bind(s2.vault);
+  s2.vault.captureSession = (...args) => { captures++; return capture(...args); };
+  for (const badSession of [
+    { ...s2.session, revision: -1 },
+    { ...s2.session, revision: -0 },
+    { ...s2.session, sessionId: 'bad' },
+    { get sessionId() { captures++; return s2.session.sessionId; }, profileId: s2.session.profileId, revision: 0 },
+  ]) {
+    fail(createDuressController({ ...options(s2), normalSession: badSession }), 'INVALID_INPUT');
+  }
+  assert.equal(captures, 0);
+
+  const c2 = controller(t, s2);
+  fail(await c2.enrollDuress(d2, new Proxy(consent, { ownKeys() { throw { code: 'LOCKED' }; } })), 'INVALID_INPUT');
+  const negZeroNow = controller(t, s2, { now: () => -0 });
+  fail(await negZeroNow.enrollDuress(d2, consent), 'INVALID_INPUT');
+});
+test('cancel during decoy list phase after openingPrefs lease registration keeps closed state consistent', async t => {
+  const s = await setup(t), d = await decoy(s), c = controller(t, s);
+  val(await c.enrollDuress(d, consent));
+  const entered = deferred(), held = deferred(), list = s.vault.list.bind(s.vault);
+  s.vault.list = async (sessionId, ...rest) => {
+    const res = await list(sessionId, ...rest);
+    if (sessionId !== s.session.sessionId) { entered.resolve(); await held.promise; }
+    return res;
+  };
+  const pending = c.enterCredential({ purpose: 'decoy', passphrase: DECOY_PASS }, 1);
+  await entered.promise;
+  c.cancel();
+  assert.equal(c.inspect().phase, 'closed');
+  assert.equal(c.inspect().notificationsHidden, false);
+  held.resolve();
+  fail(await pending, 'LOCKED');
+  assert.equal(c.inspect().phase, 'closed');
+});

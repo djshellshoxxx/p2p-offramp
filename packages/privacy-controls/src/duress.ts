@@ -1,7 +1,7 @@
 /** Explicit LOCAL decoy routing, not a hidden credential detector or spending credential. */
 import { decodeBase64url, parseStrictJsonBytes, MAX_VAULT_PROFILES, type CoreErrorCode, type CoreResult, type VaultSession } from '../../schemas/index.ts';
 import { Preferences, consentOf, requireVault, type LocalVault, type LocalWrite } from './preferences.ts';
-import { codeOf, data, failed, integer, list, LocalGate, ok, passphrase, profileId, stop, unwrap } from './shared.ts';
+import { codeOf, data, failed, integer, list, LocalGate, ok, passphrase, profileId, sessionData, stop, unwrap } from './shared.ts';
 
 const DECOY_ID = '59d00000000000000000000000000001', POLICY_ID = '59d00000000000000000000000000002';
 const DECOY_FORMAT = 'p2p-offramp-local-decoy', POLICY_FORMAT = 'p2p-offramp-local-duress';
@@ -65,7 +65,7 @@ export function createDuressController(input: DuressControllerOptions): CoreResu
     const p = data(input, ['vault', 'normalSession', 'isCurrent', 'now']), vault = requireVault(p.vault);
     if (typeof p.isCurrent !== 'function' || typeof p.now !== 'function') return failed('INVALID_INPUT');
     const current = p.isCurrent as () => boolean, now = p.now as () => number;
-    const s = data(p.normalSession, ['sessionId', 'profileId', 'revision']), realId = profileId(s.profileId);
+    const s = sessionData(p.normalSession), realId = s.profileId;
     let phase: DuressStatus['phase'] = 'normal-session', generation = 0, policy: Policy | null = null, hidden = false, decoySession: VaultSession | undefined;
     let openingPrefs: Preferences | undefined, openingSession: VaultSession | undefined;
     let previousNow = -1, retired = false;
@@ -85,7 +85,7 @@ export function createDuressController(input: DuressControllerOptions): CoreResu
       return (phase === 'normal-session' || phase === 'decoy-session') && prefs !== undefined && prefs.current() !== null;
     };
     gate = new LocalGate(fresh, discard);
-    prefs = new Preferences(vault, p.normalSession as VaultSession, discard); const normal = prefs;
+    prefs = new Preferences(vault, s, discard); const normal = prefs;
     if (!normal.current()) { discard(); return failed('LOCKED'); }
     let counters = credentialAttempts.get(vault);
     if (!counters) { counters = new Map(); credentialAttempts.set(vault, counters); }
@@ -160,7 +160,7 @@ export function createDuressController(input: DuressControllerOptions): CoreResu
           finally { if (opened) { if (openingSession === opened) openingSession = undefined; try { vault.lock(opened.sessionId); } catch { /* Owned handle is never published. */ } } }
         }, signal);
       },
-      cancel() { generation++; gate.cancel(); if (phase === 'switching') { try { vault.lockAll(); } catch { /* Native output still fails the cancelled gate. */ } phase = 'locked-error'; } },
+      cancel() { generation++; gate.cancel(); if (phase === 'switching') { try { vault.lockAll(); } catch { /* Native output still fails the cancelled gate. */ } if (!gate.isClosed) phase = 'locked-error'; } },
       lockAll() { discard(); try { vault.lockAll(); } catch { /* Local ownership remains revoked. */ } },
       dispose: discard,
     };
