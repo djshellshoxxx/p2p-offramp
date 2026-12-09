@@ -1,3 +1,51 @@
+## 2026-12-09 UTC — Consolidation, Tier C hold, and live `main` qualification checkpoint
+
+Pinned `main`: `296e07f417d6546ca4c40599214e33fcb6157350` (`ReleaseEnabled=0`, default connect origins empty, no live trading or deployment authorized). Updated via Tier A docs/notices PR (`docs/codespaces-notices-and-ledgers-refresh`); `CONSOLIDATION_HANDOFF.md`, `FEATURE_MATRIX.md`, `RESTART.md`, and `docs/execution/assurance/*` are untouched by this lane.
+
+### Merged onto `main` (2026-12-09 wave)
+
+- **34 PRs merged on 2026-12-09 UTC** (37 merged since 2026-12-03 UTC including `#245`, `#259`, `#293`; 39 since 2026-12-01 UTC including `#278`, `#279`):
+  - **7/9 D7 optional reference packages** (each excluded from every core build profile per `#280`): `privacy-policy` (`#227` integration + `#284` isolation cleanup), `arbitration` (`#226`), `proof-jobs` (`#228`), `liquidity` (`#225`), `courier` (`#230`), `stealth` (`#232`), and `proof-inputs` (`#224`).
+  - **Security, infrastructure, UI, and documentation:** `#280` (optional module boundary), `#299` (devcontainer Dockerfile frontend checksum fix), `#303` (`devcontainer.yml` CI workflow), `#304` (NIP-09 deletion hardening), `#297` (signed offer withdrawals in localnet), `#291` (Settings endpoint origins), `#292` (trade-draft presentation recovery), `#266` & `#252` (startup recovery guidance), `#265` & `#253` (unsigned distribution staging), `#282` (claims evidence/copy freshness validation), `#263` (Python oracle setup docs), `#264` (D3 owner runbook status).
+  - **Tests and regressions:** `#254`, `#256`, `#257`, `#260`, `#261`, `#262`, `#267`, `#268`, `#269`, `#270`, `#271`, `#272`.
+- **26 legacy PRs closed on 2026-12-09 UTC** as verified-superseded or already integrated (remote branches preserved; zero branch deletions): `#37`, `#44`, `#47`, `#56`, `#81`, `#144`, `#145`, `#146`, `#147`, `#148`, `#156`, `#159`, `#161`, `#162`, `#184`, `#185`, `#186`, `#191`, `#192`, `#193`, `#194`, `#195`, `#198`, `#199`, `#200`, `#273`.
+
+### Tier C queue (11/11 audited & 100%-green; held strictly for written D8 owner approval)
+
+All executable workflow check-runs on every PR head below are completed `success` (GitHub `Mergify Merge Queue` reports `neutral`); all 11 remain open, non-draft, and unmerged awaiting explicit written D8 Tier C owner approval:
+
+| PR | Head SHA | Scope and stack notes |
+| --- | --- | --- |
+| `#296` | `d296b3ad` | EVM inclusion consistency (`fix(evm): reject contradictory transaction inclusion evidence`) |
+| `#247` | `59b7fdc4` | EVM execution admission hardening against reentrant session retirement |
+| `#248` | `acf04dc9` | EVM hostile `AbortSignal` hardening (stacked on `#247`) |
+| `#246` | `c877ad32` | EIP-1271 native Anvil acceptance recovery without product edits (subsumes draft `#249`/`#250`) |
+| `#300` | `ceaa09a1` | Solana localnet refund/release-to-payout readiness stall fix |
+| `#301` | `7c5731b8` | Solana B1b F2 unmarked unsigned failed/expired symmetry in Lane A adapter |
+| `#281` | `24e41b1a` | Solana explicit `v1->v2` journal migration and bounded 32-cancel retention (**5-file overlap with `#290`**) |
+| `#290` | `dffa503e` | Solana native SOL seller funding and finalized localnet recovery (subsumes `#240`–`#242`/`#244`; **5-file overlap with `#281`** on `contracts/solana/localnet/client-run.mjs`, `packages/chain-solana/localnet.ts`, `packages/chain-solana/README.md`, `packages/chain-solana/src/compose.ts`, `packages/chain-solana/test/boundary.test.mjs`) |
+| `#302` | `bb964d87` | Sepolia/Foundry `forge` binary SHA-256 pinning alongside `solc` |
+| `#305` | `423ced69` | Solana remaining B1b items: 151-height blockhash comment, non-cancellable `signed`, separate `SolanaSendRpc` port |
+| `#275` | `b2b49152` | Solana `trade-terms.ts` canonical signing-bytes JSDoc (on Tier C path) |
+
+### Remaining audited Tier A/B PRs and external drafts
+
+- **Tier A/B ready PRs in hosted CI:** `#283` (`7caa0a1e`, 15/15 CI green), `#258` (`3a1b664d`, 14 success / `program` running), `#307` (`f4103c35`, 11 success / 4 running or queued), `#229` (`a2e3251a`, D7 `privacy-controls` 8/9, CI queued), `#231` (`d187720d`, D7 `meetup` 9/9, `CONFLICTING` after `#224`–`#232` merges / `program` cancelled), `#237` (`21e6fc26`, retention preview), `#238` (`a1d0b55c`, stacked on `#237`), `#239` (`e35877f2`, stacked on `#238`), `#243` (`4baf65da`, stacked on `#239`), `#255` (`3a13c483`, 15 success / `program` running).
+- **External drafts and research/legacy refs:** `#306` (`1fa35743`, `RESTART.md` 2026-12-09 refresh), `#308` (`f26f2c24`, `test:zoom:browser`), `#309` (`d840e06e`, `test:updates:browser`), `#310` (`e947830d`, B4 assurance G24 link fix); plus `#155` (`89afd91d`, dependency intake draft), `#287` (`ba81f6b4`, archived Semaphore regression), `#294`, `#298`, `#295` (`32cb59d9`, Pages functional demo deploy decision), and historical quarry/docs PRs `#26`, `#28`, `#35`, `#40`, `#42`, `#43`, `#45`, `#46`, `#48`, `#142`, `#176`, `#178`, `#160`, `#163`, `#196`, `#197`.
+
+### Live `main@296e07f4` qualification and dependency summary
+
+- **Lane B verified on `296e07f4`:** `npm test` (`2,862` passed, `0` failed, `1` Foundry-dependent `cast calldata` test skipped locally without `cast`; Mission §20 reports `2,862/2,862` baseline), `npm run test:build-policy` (`76/76`), `npm run test:tooling` (`59/59`), `npm run check:specs` (`173` specs, `0` broken links, `0` unindexed), `npm run check:boundaries` (`288` production source files, `200` core entry graph modules), `npm run typecheck` (all 4 tsconfigs), `npm run check:governance` (`checked: 12`, `evidence manifest current`), `npm run check:docs` (`engineeringConsistency: true`, `stale: []`, `staleClaims: []` bound to `296e07f4` after wiki manifest regeneration).
+- **Mission §20 live `main` browser/WASM QA:** all 11 Chromium browser/WASM QA suites reported passing with `unexpectedRequests: 0` and `ReleaseEnabled: 0`.
+- **Dependencies & license notices:** `npm audit --omit=dev --json` reports `0` production vulnerabilities (`8` prod dependencies); full `npm audit --json` reports `0` Picomatch findings (`GHSA-fc5q-39xc-vjpf` withdrawn Nov 18, 2026) and `2` high dev-only `viem` (`2.57.10`) -> `ws` (`8.21.0`) [`GHSA-37g9-w4hg-h9qr`](https://github.com/advisories/GHSA-37g9-w4hg-h9qr) findings excluded from browser bundles; `contracts/solana/Cargo.lock` is at `ctutils 0.4.8` and `crypto-bigint 0.7.11`; `licenses/jsqr-1.4.0-Apache-2.0.txt` and `THIRD_PARTY_NOTICES.md` updated in this PR.
+
+### Open owner decisions and external release blockers
+
+- **Owner decisions pending:** D2 testnet signing key generation/pinning (`KEY_UNPINNED`); open implementation choices under D1 (acceptance withdrawal, latest vs finalized recheck block, second prompt, v1/v2 sessions, inbox/relay-auth), D5 (client deadline margin, freeze-authority mint policy), and D6 (invite signing-key profile); G1 default UI composition & wire enablement (`ReleaseEnabled=0`); `#295` GitHub Pages functional demo live deploy decision; `#155` dependency intake disposition.
+- **External release blockers:** independent professional security/cryptographic/escrow audits; physical device, hardware/mobile wallet, and Tor compatibility matrix (`unsupportedTargets: ['solana-local-validator', 'physical-wallet', 'production']`); human-reviewed non-English translations (production remains English-only); verified GitHub PVR enablement and dedicated private security contact for `SECURITY.md`.
+
+---
+
 ## 2026-11-29 UTC — S12 and D3 documentation current-target compositions
 
 - #263 advanced on its existing draft branch from `61d3eb154f60186d8ccc91d02736ab32ab337470` to `28a6bb02770fd851f9c425a74989a8ea193d960a`, tree `5c4eaa7346b5eac0144c2c7c7b10ae3192e52b4b`; #264 advanced from `0021808c2f03c5a703b50de1152ca5c0bc8efcc4` to `1bb808da68de3fa76904bf7231f6c024c8287ec7`, tree `abdba1e3fefa9b75f7d16dd8de8fac8a92f7dc8d`. Both normal merge commits parent the respective prior head and live main `a8dec242a647f33bd4d64be03d38fb1e147d0dcc`; guarded non-forced updates and remote readback verified. Previously 32 commits behind; now both include current main. Actual proposed merges `8dad6943e07af6c9af0131bf990b5e693b5a5a0f` and `a64457bd7137701fe5927a346d65814766b77aa4` respectively have ordered parents [main, new head] and identical candidate trees. Each full non-truncated 2,838-entry comparison found precisely one intended changed documentation blob: local development guide `1a9870485d1333fb2d0dfedb3ec80ed225060c52` and D3 runbook `f36057b51557e4a5f455c62b23530ae9addb246f`. All other entries match current main. Existing commands/status corrections preserved; no runtime, workflows, tests, trust, signing or release change. #263 spec inventory 46238173841 success; Nostr 46238173840, EVM 46238173878, Vault 46238173897 queued at observation. #264 inventory 46238180388, Nostr 46238180365, Vault 46238180378, EVM 46238180387 queued. Both PR bodies updated; retain drafts pending independent Tier A review and applicable exact-target hosted checks. Older four successful workflows per candidate remain historical; no new local execution or independent review claimed.

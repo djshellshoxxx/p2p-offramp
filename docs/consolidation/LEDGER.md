@@ -5,6 +5,24 @@ This is the one living ledger for branch and PR consolidation. It supersedes the
 Regenerate the table with `python3 scripts/consolidation/branch-ledger.py <candidate> out.json out.md` on a full,
 unshallowed fetch. The script is read-only.
 
+## Current consolidation disposition — December 9, 2026 UTC (`main@296e07f4`)
+
+Live `main` is `296e07f417d6546ca4c40599214e33fcb6157350` (`ReleaseEnabled=0`; default connect origins empty). The dated `2026-11-28` and `2026-11-18` sections below remain historical baseline records.
+
+- **Merged in the 2026-12-09 UTC wave (34 PRs; 37 since 2026-12-03 UTC):**
+  - **7/9 D7 optional packages** (kept isolated outside core builds per `#280`): `privacy-policy` (`#227` + `#284`), `arbitration` (`#226`), `proof-jobs` (`#228`), `liquidity` (`#225`), `courier` (`#230`), `stealth` (`#232`), `proof-inputs` (`#224`).
+  - **Security, devcontainer/CI, UI, and docs:** `#280`, `#299`, `#303`, `#304`, `#297`, `#291`, `#292`, `#266`, `#252`, `#253`, `#265`, `#282`, `#263`, `#264`.
+  - **Tests and regressions:** `#254`, `#256`, `#257`, `#260`–`#262`, `#267`–`#272` (plus Dec 2–3 merges `#245`, `#259`, `#278`, `#279`, `#293`).
+- **Closed verified-superseded / already-integrated PRs (26 closed on 2026-12-09 UTC; branches preserved):**
+  `#37`, `#44`, `#47`, `#56`, `#81`, `#144`, `#145`, `#146`, `#147`, `#148`, `#156`, `#159`, `#161`, `#162`, `#184`, `#185`, `#186`, `#191`, `#192`, `#193`, `#194`, `#195`, `#198`, `#199`, `#200`, `#273`.
+- **11/11 audited & 100%-green Tier C PRs held strictly for written D8 owner approval (not merged):**
+  - EVM: `#296` (`d296b3ad`, inclusion consistency), `#247` (`59b7fdc4`, execution admission hardening), `#248` (`acf04dc9`, hostile `AbortSignal`, stacked on `#247`), `#246` (`c877ad32`, EIP-1271 native Anvil acceptance, subsumes `#249`/`#250`).
+  - Solana & tooling: `#300` (`ceaa09a1`, refund-to-payout readiness stall), `#301` (`7c5731b8`, B1b F2 lossy intent adapter symmetry), `#281` (`24e41b1a`, explicit `v1->v2` migration & 32-cancel retention), `#290` (`dffa503e`, native SOL seller funding & recovery, subsumes `#240`–`#242`/`#244`; shares 5 files with `#281`: `contracts/solana/localnet/client-run.mjs`, `packages/chain-solana/localnet.ts`, `packages/chain-solana/README.md`, `packages/chain-solana/src/compose.ts`, `packages/chain-solana/test/boundary.test.mjs`), `#302` (`bb964d87`, Foundry `forge` SHA-256 pin), `#305` (`423ced69`, remaining B1b items: 151-height comment, non-cancellable `signed`, separate `SolanaSendRpc`), `#275` (`b2b49152`, `trade-terms.ts` Solana JSDoc on Tier C path).
+- **Remaining audited Tier A/B PRs in hosted CI & external drafts:**
+  - Tier A/B ready: `#283` (`7caa0a1e`, 15/15 CI green), `#258` (`3a1b664d`), `#307` (`f4103c35`), `#229` (`a2e3251a`, D7 `privacy-controls`), `#231` (`d187720d`, D7 `meetup`, `CONFLICTING` / needs rebase after `#224`–`#232`), `#237` (`21e6fc26`), `#238` (`a1d0b55c`), `#239` (`e35877f2`), `#243` (`4baf65da`), `#255` (`3a13c483`).
+  - External drafts & quarantined/decision PRs: `#306` (`1fa35743`), `#308` (`f26f2c24`), `#309` (`d840e06e`), `#310` (`e947830d`), `#295` (`32cb59d9`, Pages demo deploy decision), `#155` (`89afd91d`), `#287` (`ba81f6b4`), `#294`, `#298`, and historical donor/docs refs (`#26`, `#28`, `#35`, `#40`, `#42`, `#43`, `#45`, `#46`, `#48`, `#142`, `#160`, `#163`, `#176`, `#178`, `#196`, `#197`).
+- **Live `main@296e07f4` qualification & open gates:** `npm test` (`2,862` passed / `1` skipped without local `cast`; Mission §20 `2,862/2,862` baseline), `test:build-policy` (`76/76`), `test:tooling` (`59/59`), `check:specs` (`173` specs, `0` broken links), Mission §20 all 11 Chromium browser/WASM QA suites (`unexpectedRequests: 0`, `ReleaseEnabled: 0`), `npm audit --omit=dev` (`0` prod vulns; dev-only `viem -> ws` `GHSA-37g9-w4hg-h9qr`), `Cargo.lock` (`ctutils 0.4.8`, `crypto-bigint 0.7.11`). Open owner decisions: D2 key, D1/D5/D6, G1 default UI composition, `#295` Pages deploy, `#155` intake. External release blockers: professional audits, physical device/wallet/Tor matrix, human translations, and `SECURITY.md` PVR/contact verification.
+
 ## Settings endpoint details · November 28, 2026
 
 [PR #291](https://github.com/djshellshoxxx/p2p-offramp/pull/291) recovers the Settings portion of [#42](https://github.com/djshellshoxxx/p2p-offramp/pull/42) at `58b3c876ae6036114a195af6b2dcc4c9cc2a09ad` and `autonomous/completion-20261102` at `94554ecf9854e4604f9f56afe5bebedeee931994`. The historical panel and three render tests have identical Git blobs at those two refs. Base `f4dc63569b906de9a7832f78f46b2368533e6241`.
