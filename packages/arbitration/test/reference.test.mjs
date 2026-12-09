@@ -239,3 +239,72 @@ test('hard-stop read unavailability and contradictory closed-round claims preser
   contradictory.states[0] = { ...contradictory.states[0], result: 'seller' }; contradictory.clock.now = plan.hardStop;
   fail(contradictory.model.finalize(), 'BINDING_MISMATCH'); contradictory.model.dispose();
 });
+test('negative zero (-0) is rejected across rounds, choices, tallies, votes, fee counts, schedules and draft steps', () => {
+  fail(calculateTally(-0, [0, 0, 0, 0, 0]), 'INVALID_INPUT');
+  fail(calculateTally(0, [-0, -0, -0, -0, null]), 'INVALID_INPUT');
+  fail(phaseAt(OPENED, -0, OPENED), 'INVALID_INPUT');
+  const w = roundWorld();
+  fail(encodeVoteVector({ ...w.vote(0, 0), round: -0 }), 'INVALID_INPUT');
+  fail(encodeVoteVector({ ...w.vote(0, 0), choice: -0 }), 'INVALID_INPUT');
+  fail(createRoundModel({ binding: B, openedAt: OPENED, round: -0, panel: w.panel, evidenceRoot: H(6), ports: w.ports }), 'INVALID_INPUT');
+  val(w.model.commit(w.panel[0].votingAddress, w.panel[0].jurorId, val(encodeVoteVector(w.vote(0, 0))).digest));
+  w.clock.now = plan.initial.commitEnd;
+  fail(w.model.reveal(w.panel[0].votingAddress, w.panel[0].jurorId, -0, w.vote(0, 0).salt), 'INVALID_INPUT');
+  w.model.dispose();
+  fail(createDraftModel({ binding: B, openedAt: OPENED, round: -0, poolRoot: H(7), seed: H(8), pool: Array.from({ length: 15 }, (_, i) => H(i + 100)), excluded: [], ports: draftWorld().ports }), 'INVALID_INPUT');
+  fail(calculateFeeConservation({ reserve: 1000n, feePerSeat: 7n, validReveal0: -0, validReveal1: 0, providerSpent: 0n, executionSpent: 0n, executionCap: 0n, claimed: 0n }), 'INVALID_INPUT');
+  fail(calculateFeeConservation({ reserve: 1000n, feePerSeat: 7n, validReveal0: 0, validReveal1: -0, providerSpent: 0n, executionSpent: 0n, executionCap: 0n, claimed: 0n }), 'INVALID_INPUT');
+  const a = appealWorld('seller');
+  a.states[0] = { ...a.states[0], closed: true, round: -0, result: 'seller', failure: null };
+  a.clock.now = plan.initial.appealEnd;
+  fail(a.model.finalize(), 'INVALID_INPUT');
+  a.model.dispose();
+});
+test('draft process refuses before round startsAt, and unauthorized acceptSeat cannot leak ALREADY_ACCEPTED', () => {
+  const beforeOpen = draftWorld(0);
+  beforeOpen.clock.now = OPENED - 1n;
+  fail(beforeOpen.model.process(1), 'WRONG_PHASE');
+  assert.equal(beforeOpen.calls.length, 0);
+  beforeOpen.model.dispose();
+
+  const prematureAppeal = draftWorld(1);
+  prematureAppeal.clock.now = OPENED;
+  fail(prematureAppeal.model.process(1), 'WRONG_PHASE');
+  assert.equal(prematureAppeal.calls.length, 0);
+  prematureAppeal.model.dispose();
+
+  const w = draftWorld();
+  val(w.model.process(64));
+  w.clock.now = plan.initial.randomnessEnd;
+  val(w.model.acceptSeat(A(9), H(100)));
+  w.clock.authorized = false;
+  fail(w.model.acceptSeat(A(90), H(100)), 'NOT_SEATED');
+  w.model.dispose();
+});
+test('round checks clock reversal and wrong phase before invoking authenticate, and ports read functions once', () => {
+  let authCalls = 0;
+  const w = roundWorld(0, { authenticate: () => { authCalls++; return true; } });
+  w.clock.now = plan.initial.commitStart - 1n;
+  fail(w.model.commit(w.panel[0].votingAddress, w.panel[0].jurorId, H(9)), 'WRONG_PHASE');
+  assert.equal(authCalls, 0);
+  w.clock.now = plan.initial.commitStart;
+  val(w.model.commit(w.panel[0].votingAddress, w.panel[0].jurorId, H(9)));
+  assert.equal(authCalls, 1);
+  w.clock.now--;
+  fail(w.model.commit(w.panel[1].votingAddress, w.panel[1].jurorId, H(10)), 'CLOCK_REVERSED');
+  assert.equal(authCalls, 1);
+
+  let reads = 0;
+  const flakyPorts = {
+    isCurrent: () => true,
+    readChainTime: () => OPENED,
+    get authenticate() {
+      reads++;
+      return reads === 1 ? () => true : 'flipped';
+    },
+  };
+  const built = createRoundModel({ binding: B, openedAt: OPENED, round: 0, panel: w.panel, evidenceRoot: H(6), ports: flakyPorts });
+  assert.equal(built.ok, true);
+  assert.equal(reads, 1);
+  built.value.dispose();
+});

@@ -41,19 +41,21 @@ export function createRoundModel(input: RoundModelOptions): ReferenceResult<Roun
     const scope = scopeFor(binding, raw.ports as TrustedReferencePorts); let closed: TallyProjection | null = null;
     const view = (): RoundView => diagnostic({ binding, round, evidenceRoot, committed: seats.filter(s => s.commitment !== null).length,
       revealed: seats.filter(s => s.revealed !== null).length, closedTally: closed });
-    function seatFor(actorInput: unknown, jurorInput: unknown, action: 'commit' | 'reveal'): Seat {
+    function seatFor(actorInput: unknown, jurorInput: unknown): { actor: string; seat: Seat } {
       const actor = address(actorInput), jurorId = hex32(jurorInput), seat = seats.find(s => s.jurorId === jurorId);
-      if (!seat || seat.votingAddress !== actor) return stop('NOT_SEATED'); scope.authorize(action, round, actor, jurorId); return seat;
+      if (!seat || seat.votingAddress !== actor) return stop('NOT_SEATED'); return { actor, seat };
     }
     return Object.freeze({
-      commit(actor, jurorId, input) { return scope.run(() => {
-        const commitment = hex32(input), seat = seatFor(actor, jurorId, 'commit'), now = scope.now();
+      commit(actorInput, jurorInput, input) { return scope.run(() => {
+        const commitment = hex32(input), { actor, seat } = seatFor(actorInput, jurorInput), now = scope.now();
         if (closed || now < clock.commitStart || now >= clock.commitEnd) return stop('WRONG_PHASE');
+        scope.authorize('commit', round, actor, seat.jurorId);
         if (seat.commitment !== null) return stop('ALREADY_COMMITTED'); seat.commitment = commitment; return view();
       }); },
-      reveal(actor, jurorId, choiceInput, saltInput) { return scope.run(() => {
-        const choice = choiceOf(choiceInput), salt = hex32(saltInput), seat = seatFor(actor, jurorId, 'reveal'), now = scope.now();
+      reveal(actorInput, jurorInput, choiceInput, saltInput) { return scope.run(() => {
+        const choice = choiceOf(choiceInput), salt = hex32(saltInput), { actor, seat } = seatFor(actorInput, jurorInput), now = scope.now();
         if (closed || now < clock.commitEnd || now >= clock.revealEnd) return stop('WRONG_PHASE');
+        scope.authorize('reveal', round, actor, seat.jurorId);
         if (seat.revealed !== null) return stop('ALREADY_REVEALED');
         if (seat.commitment === null || vectorOf({ chainId: binding.chainId, tribunal: binding.tribunal, policyHash: binding.policyHash,
           caseId: binding.caseId, round, jurorId: seat.jurorId, evidenceRoot, choice, salt }).digest !== seat.commitment) return stop('INVALID_PREIMAGE');

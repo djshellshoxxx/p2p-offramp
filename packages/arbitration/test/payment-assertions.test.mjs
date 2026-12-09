@@ -11,3 +11,29 @@ test('32records perparty64total and half-open windows, full case/terms/actor bin
 test('matrix permutation vectors keep differing currency/recipient separate, preserve reversal and never sum',()=>{const inputs=[record(1),record(2,{status:'reversed'}),record(3,{currency:'EUR',amountMinor:50n}),record(4,{recipientCommitment:h(90),amountMinor:50n})];const snapshots=[];for(const order of [inputs,[...inputs].reverse(),[inputs[2],inputs[0],inputs[3],inputs[1]]]){const{model}=setup();for(const r of order)good(model.submitPartyAssertion(a(3),r,new Uint8Array()));snapshots.push(good(model.matrix()));}assert.deepEqual(snapshots[0],snapshots[1]);assert.deepEqual(snapshots[0],snapshots[2]);assert.equal(snapshots[0].groups.length,3);assert.equal(snapshots[0].records[1].record.status,'reversed');assert.ok(snapshots[0].issues.every(i=>i.disposition==='unresolved'));assert.equal('totalAmount'in snapshots[0],false);assert.equal(good(setup().model.matrix()).records.length,0);});
 test('hostile descriptors/prototypes/shared/detached bytes and bigint/input restrictions fail fixed',()=>{for(const input of [new Uint8Array(new SharedArrayBuffer(1)),new Proxy(new Uint8Array(1),{})])bad(setup().model.submitPartyAssertion(a(3),record(1),input));const b=new Uint8Array(1);structuredClone(b,{transfer:[b.buffer]});bad(setup().model.submitPartyAssertion(a(3),record(1),b));let calls=0;const r=record(1);Object.defineProperty(r,'amountMinor',{get(){calls++;throw Error('PRIVATE');},enumerable:true});bad(setup().model.submitPartyAssertion(a(3),r,new Uint8Array()));assert.equal(calls,0);for(const patch of [{amountMinor:0n},{amountMinor:1},{amountMinor:1n<<256n},{currency:'usd'},{status:'paid'},{evidenceId:h(1).toUpperCase()},{extra:true}])bad(setup().model.submitPartyAssertion(a(3),record(1,patch),new Uint8Array()));bad(setup().model.submitPartyAssertion(a(3),Object.create(record(1)),new Uint8Array()));});
 test('admission precedes auth callbacks, scopeclose cannot publish; clock rollback permanently refuses',()=>{const s=setup();let nested;s.setAuth(()=>{nested=s.model.submitPartyAssertion(a(3),record(2),new Uint8Array());});good(s.model.submitPartyAssertion(a(3),record(1),new Uint8Array()));bad(nested,'CONFLICT');s.setAuth(()=>s.model.close());bad(s.model.submitPartyAssertion(a(3),record(2),new Uint8Array()),'CANCELLED');bad(s.model.matrix(),'CANCELLED');const x=setup();good(x.model.submitPartyAssertion(a(3),record(1),new Uint8Array()));x.state.now=9n;bad(x.model.submitPartyAssertion(a(3),record(2),new Uint8Array()),'CLOCK_REVERSED');});
+test('constructor options reject extra keys, inherited prototypes, hostile getters and -0; hostile buffers yield INVALID_INPUT and auth denial yields NOT_PARTY',()=>{
+  const base={binding,round:0,evidenceRoot:h(13),buyer:a(3),seller:a(4),evidenceStart:10n,evidenceEnd:20n,expected:{termsHash:h(6),amountMinor:100n,currency:'USD',recipientCommitment:h(9),paymentReferenceCommitment:h(10)},ports:{isCurrent:()=>true,readChainTime:()=>10n,authenticate:()=>true}};
+  bad(createPaymentAssertionModel(null),'INVALID_INPUT');
+  bad(createPaymentAssertionModel({...base,extra:true}),'INVALID_INPUT');
+  bad(createPaymentAssertionModel({...base,round:-0}),'INVALID_INPUT');
+  bad(createPaymentAssertionModel(Object.create(base)),'INVALID_INPUT');
+  let getterCalls=0;
+  const getterOpts={...base};
+  Object.defineProperty(getterOpts,'round',{enumerable:true,get(){getterCalls++;return 0;}});
+  bad(createPaymentAssertionModel(getterOpts),'INVALID_INPUT');
+  assert.equal(getterCalls,0);
+
+  const s=setup();
+  bad(s.model.submitPartyAssertion(a(3),record(1,{verifierVersion:-0}),new Uint8Array()),'INVALID_INPUT');
+  bad(s.model.submitPartyAssertion(a(3),record(1),new Uint8Array(new SharedArrayBuffer(2000000))),'INVALID_INPUT');
+  bad(s.model.submitPartyAssertion(a(3),record(1),new Proxy(new Uint8Array(1),{})),'INVALID_INPUT');
+  const detached=new Uint8Array(1);structuredClone(detached,{transfer:[detached.buffer]});
+  bad(s.model.submitPartyAssertion(a(3),record(1),detached),'INVALID_INPUT');
+
+  s.state.auth=false;
+  bad(s.model.submitPartyAssertion(a(3),record(1),new Uint8Array()),'NOT_PARTY');
+  s.state.auth=true;
+  good(s.model.submitPartyAssertion(a(3),record(1),new Uint8Array()));
+  s.state.auth=false;
+  bad(s.model.recordResponse(a(4),h(1),h(14),new Uint8Array()),'NOT_PARTY');
+});

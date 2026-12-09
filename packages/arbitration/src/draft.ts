@@ -30,8 +30,10 @@ export function createDraftModel(input: DraftOptions): ReferenceResult<DraftMode
     const pool = array(raw.pool, MAX_POOL).map(hex32), excluded = array(raw.excluded, 5).map(hex32), poolRoot = hex32(raw.poolRoot), seed = hex32(raw.seed);
     if (new Set(pool).size !== pool.length || new Set(excluded).size !== excluded.length || round === 0 && excluded.length !== 0 || pool.some(id => excluded.includes(id))) return stop();
     const ports = raw.ports as DraftPorts;
-    if (!ports || typeof ports.validateSnapshot !== 'function' || typeof ports.drawWord !== 'function' || typeof ports.bondAvailable !== 'function') return stop();
-    const validate = ports.validateSnapshot.bind(ports), word = ports.drawWord.bind(ports), available = ports.bondAvailable.bind(ports);
+    if (typeof ports !== 'object' || ports === null) return stop();
+    const validateFn = ports.validateSnapshot, drawWordFn = ports.drawWord, bondAvailableFn = ports.bondAvailable;
+    if (typeof validateFn !== 'function' || typeof drawWordFn !== 'function' || typeof bondAvailableFn !== 'function') return stop();
+    const validate = validateFn.bind(ports), word = drawWordFn.bind(ports), available = bondAvailableFn.bind(ports);
     const scope = scopeFor(binding, ports), targetSeats = round === 0 ? 5 : 9, snapshot = Object.freeze({ binding, round, poolRoot, seed, pool: Object.freeze([...pool]), excluded: Object.freeze([...excluded]) });
     const validated = scope.run(() => scope.invoke(() => validate(snapshot))); if (!validated.ok) return stop(validated.error.code); if (validated.value !== true) return stop('BINDING_MISMATCH');
     let status: DraftView['status'] = pool.length < 3 * targetSeats ? 'inconclusive' : 'drawing', reason: string | null = status === 'inconclusive' ? 'insufficient-pool' : null;
@@ -42,7 +44,9 @@ export function createDraftModel(input: DraftOptions): ReferenceResult<DraftMode
       process(maxSteps) { return scope.run(() => {
         const steps = integer(maxSteps, MAX_DRAW_STEPS); if (steps === 0) return stop();
         if (status !== 'drawing') return view();
-        if (scope.now() >= clock.acceptanceEnd) { status = 'inconclusive'; reason = 'draft-expired'; return view(); }
+        const now = scope.now();
+        if (now < clock.startsAt) return stop('WRONG_PHASE');
+        if (now >= clock.acceptanceEnd) { status = 'inconclusive'; reason = 'draft-expired'; return view(); }
         const range = 1n << 256n;
         for (let step = 0; step < steps && cursor < 3 * targetSeats; step++) {
           if (attempts >= MAX_DRAW_ATTEMPTS) { status = 'inconclusive'; reason = 'rejection-limit'; break; }
@@ -58,8 +62,9 @@ export function createDraftModel(input: DraftOptions): ReferenceResult<DraftMode
       acceptSeat(actorInput, jurorInput) { return scope.run(() => {
         const actor = address(actorInput), jurorId = hex32(jurorInput), now = scope.now();
         if (status !== 'offered' || now < clock.randomnessEnd || now >= clock.acceptanceEnd) return stop('WRONG_PHASE');
-        if (!pool.slice(0, cursor).includes(jurorId)) return stop('NOT_SEATED'); if (accepted.has(jurorId)) return stop('ALREADY_ACCEPTED');
+        if (!pool.slice(0, cursor).includes(jurorId)) return stop('NOT_SEATED');
         scope.authorize('accept-seat', round, actor, jurorId);
+        if (accepted.has(jurorId)) return stop('ALREADY_ACCEPTED');
         if (scope.invoke(() => available(binding, round, jurorId)) !== true) return stop('BOND_UNAVAILABLE');
         accepted.add(jurorId); return view();
       }); },

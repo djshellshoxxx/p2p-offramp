@@ -20,8 +20,10 @@ export function createAppealModel(input: AppealOptions): ReferenceResult<AppealM
     const raw = data(input, ['binding', 'openedAt', 'seller', 'buyer', 'ports']), binding = bindingOf(raw.binding), plan = scheduleOf(raw.openedAt);
     const seller = address(raw.seller), buyer = address(raw.buyer); if (seller === buyer) return stop();
     const ports = raw.ports as AppealPorts;
-    if (!ports || typeof ports.readRound !== 'function' || typeof ports.closeRound !== 'function' || typeof ports.hasBoundAppealReserve !== 'function') return stop();
-    const read = ports.readRound.bind(ports), close = ports.closeRound.bind(ports), reserve = ports.hasBoundAppealReserve.bind(ports), scope = scopeFor(binding, ports);
+    if (typeof ports !== 'object' || ports === null) return stop();
+    const readFn = ports.readRound, closeFn = ports.closeRound, reserveFn = ports.hasBoundAppealReserve;
+    if (typeof readFn !== 'function' || typeof closeFn !== 'function' || typeof reserveFn !== 'function') return stop();
+    const read = readFn.bind(ports), close = closeFn.bind(ports), reserve = reserveFn.bind(ports), scope = scopeFor(binding, ports);
     let requested = false, requestedBy: string | null = null, final: OutcomeProjection | null = null;
     const closedObservations = new Map<0 | 1, RoundObservation>();
     const view = (): AppealView => diagnostic({ binding, requested, requestedBy, finalProjection: final });

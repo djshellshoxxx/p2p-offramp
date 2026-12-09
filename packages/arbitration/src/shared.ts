@@ -12,7 +12,7 @@ export const failure = <T = never>(code: ReferenceError): ReferenceResult<T> => 
 export function result<T>(work: () => T): ReferenceResult<T> { try { return success(work()); } catch (error) { return failure(codeOf(error)); } }
 export const diagnostic = <T extends object>(value: T): Readonly<T & DiagnosticOnly> => Object.freeze({ ...value, diagnosticOnly: true, economicAuthority: false });
 export function data(input: unknown, required: readonly string[]): Record<string, unknown> {
-  if (typeof input !== 'object' || input === null || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) return stop();
+  if (typeof input !== 'object' || input === null || Array.isArray(input) || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) return stop();
   const keys = Reflect.ownKeys(input); if (keys.length !== required.length || keys.some(key => typeof key !== 'string' || !required.includes(key))) return stop();
   const out = Object.create(null) as Record<string, unknown>;
   for (const key of required) { const d = Object.getOwnPropertyDescriptor(input, key); if (!d || !d.enumerable || !('value' in d)) return stop(); out[key] = d.value; }
@@ -29,10 +29,10 @@ export const MAX_U256 = (1n << 256n) - 1n;
 export const uint = (input: unknown): bigint => typeof input === 'bigint' && input >= 0n && input <= MAX_U256 ? input : stop(typeof input === 'bigint' ? 'OVERFLOW' : 'INVALID_INPUT');
 export const add = (a: bigint, b: bigint): bigint => uint(uint(a) + uint(b));
 export const multiply = (a: bigint, b: bigint): bigint => uint(uint(a) * uint(b));
-export const integer = (input: unknown, max: number): number => typeof input === 'number' && Number.isSafeInteger(input) && input >= 0 && input <= max ? input : stop();
+export const integer = (input: unknown, max: number): number => typeof input === 'number' && !Object.is(input, -0) && Number.isSafeInteger(input) && input >= 0 && input <= max ? input : stop();
 export const bool = (input: unknown): boolean => typeof input === 'boolean' ? input : stop();
-export const roundOf = (input: unknown): 0 | 1 => input === 0 || input === 1 ? input : stop();
-export const choiceOf = (input: unknown): 0 | 1 | 2 => input === 0 || input === 1 || input === 2 ? input : stop();
+export const roundOf = (input: unknown): 0 | 1 => Object.is(input, 0) || Object.is(input, 1) ? input as 0 | 1 : stop();
+export const choiceOf = (input: unknown): 0 | 1 | 2 => Object.is(input, 0) || Object.is(input, 1) || Object.is(input, 2) ? input as 0 | 1 | 2 : stop();
 export const hex32 = (input: unknown): string => typeof input === 'string' && /^0x[0-9a-f]{64}$/.test(input) ? input : stop();
 export const address = (input: unknown): string => typeof input === 'string' && /^0x[0-9a-f]{40}$/.test(input) && !/^0x0{40}$/.test(input) ? input : stop();
 export interface CaseBinding { readonly chainId: bigint; readonly escrow: string; readonly tribunal: string; readonly policyHash: string; readonly tradeId: string; readonly caseId: string; }
@@ -50,8 +50,10 @@ export interface TrustedReferencePorts {
   readonly authenticate: (request: ActorRequest) => boolean;
 }
 export function scopeFor(binding: CaseBinding, input: TrustedReferencePorts) {
-  if (!input || typeof input.isCurrent !== 'function' || typeof input.readChainTime !== 'function' || typeof input.authenticate !== 'function') return stop();
-  const current = input.isCurrent.bind(input), clock = input.readChainTime.bind(input), auth = input.authenticate.bind(input);
+  if (typeof input !== 'object' || input === null) return stop();
+  const isCurrentFn = input.isCurrent, readChainTimeFn = input.readChainTime, authenticateFn = input.authenticate;
+  if (typeof isCurrentFn !== 'function' || typeof readChainTimeFn !== 'function' || typeof authenticateFn !== 'function') return stop();
+  const current = isCurrentFn.bind(input), clock = readChainTimeFn.bind(input), auth = authenticateFn.bind(input);
   let disposed = false, busy = false, lastTime = -1n;
   const check = (): void => { if (disposed) return stop('CANCELLED'); let live = false; try { live = current() === true; } catch { /* Refuse. */ } if (!live || disposed) { disposed = true; return stop('CANCELLED'); } };
   return Object.freeze({
@@ -61,7 +63,8 @@ export function scopeFor(binding: CaseBinding, input: TrustedReferencePorts) {
     },
     now(): bigint { check(); const time = uint(clock()); check(); if (time < lastTime) { disposed = true; return stop('CLOCK_REVERSED'); } lastTime = time; return time; },
     authorize(action: ReferenceAction, round: 0 | 1, actor: string, jurorId: string | null): void {
-      check(); const allowed = auth(Object.freeze({ binding, action, round, actor, jurorId })); check(); if (allowed !== true) return stop(action === 'appeal' ? 'NOT_PARTY' : 'NOT_SEATED');
+      check(); const allowed = auth(Object.freeze({ binding, action, round, actor, jurorId })); check();
+      if (allowed !== true) return stop(action === 'appeal' || action === 'submit-evidence' || action === 'respond-evidence' ? 'NOT_PARTY' : 'NOT_SEATED');
     },
     invoke<T>(work: () => T): T { check(); const value = work(); check(); return value; },
     dispose(): void { disposed = true; },
