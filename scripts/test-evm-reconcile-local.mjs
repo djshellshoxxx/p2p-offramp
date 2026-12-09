@@ -13,8 +13,9 @@
  *   4. receipt path: fund -> finalized, then release through the lifecycle -> confirmed.
  * DATA01 native retention (RetentionService + JournalNativeRetentionAuthority from
  * packages/storage/src/retention-service.ts):
- *   - after case 1, a finalized fund receipt alone is not enough: the escrow is still funded, so the review fails
- *     with NATIVE_PROOF_REQUIRED, writes nothing and sends nothing.
+ *   - after case 1, the fund intent is finalized from the escrow effect alone (its hash was never recorded, so
+ *     there is no receipt) and the escrow is still funded: a review from a fresh read-only client fails with
+ *     NATIVE_PROOF_REQUIRED, writes nothing, deletes nothing and sends nothing.
  *   - after case 4, once the release is finalized too, only this trade's native fund/release pair is copied to a
  *     distinct profile and deleted there by one reviewed CAS; the source profile stays byte-identical. The same copy
  *     under a journal-only authority without a live payout closure refuses all deletion.
@@ -300,22 +301,27 @@ async function main() {
     const confirmed = await reconcileUntil(client.life, intentId, 'confirmed', 'unknown outcome');
     assert.deepEqual([confirmed.evidence, confirmed.intent.state, confirmed.escrowState], ['escrow-effect', 'confirmed', 'funded']);
     const finalized = await reconcileUntil(client.life, intentId, 'finalized', 'unknown outcome finality');
-    assert.equal(finalized.intent.state, 'finalized');
+    assert.deepEqual([finalized.evidence, finalized.intent.state, finalized.intent.submission.hash, finalized.escrowState],
+      ['escrow-effect', 'finalized', null, 'funded'], 'finalized from the escrow effect; no hash, so no receipt');
     assert.equal(BigInt(await rpc('eth_getTransactionCount', [seller, 'latest'])), before, 'exactly one transaction was ever sent');
     pass('unknown outcome: client SIGKILLed after send-started and broadcast; fresh process reconciles confirmed -> finalized without resending');
-    // DATA01: a finalized fund receipt is not payout closure while the native escrow is still funded.
-    const { retention, dispose } = retentionFor(client, payoutClosureFor(client, domain, terms));
-    try {
-      const revision = client.journal.currentRevision(), writes = client.store.writes;
-      refused(await retention.reviewRetention(Date.now() + RETENTION_REVIEW_AGE_MS),
-        'a finalized fund receipt does not make a funded escrow deletable');
-      assert.equal(client.journal.currentRevision(), revision, 'the rejected review writes no journal marker');
-      assert.equal(client.store.writes, writes, 'the rejected review writes no envelope');
-      assert.equal(val(await client.vault.list(client.session.sessionId), 'retained fund record').length, 1, 'nothing was deleted');
-      assert.equal(BigInt(await rpc('eth_getTransactionCount', [seller, 'pending'])), before, 'the rejected review cannot resend');
-    } finally { dispose(); }
     client.close();
-    pass('retention: finalized fund, escrow still funded -> NATIVE_PROOF_REQUIRED; no write or resend');
+    // DATA01: a hashless fund finalized from the escrow effect is not payout closure while the native escrow is
+    // still funded. JournalRetentionOptions (retention-service.ts) requires a read-only vault for the review's
+    // reconciliation, so a fresh read-only client reviews this profile.
+    const reviewer = await openClient(storePath, profileId, escrow, request, true);
+    const { retention, dispose } = retentionFor(reviewer, payoutClosureFor(reviewer, domain, terms));
+    try {
+      const revision = reviewer.journal.currentRevision(), writes = reviewer.store.writes, envelope = await reviewer.store.get(profileId);
+      refused(await retention.reviewRetention(Date.now() + RETENTION_REVIEW_AGE_MS),
+        'a finalized fund intent does not make a funded escrow deletable');
+      assert.equal(reviewer.journal.currentRevision(), revision, 'the rejected review writes no journal marker');
+      assert.equal(reviewer.store.writes, writes, 'the rejected review writes no envelope');
+      assert.deepEqual(await reviewer.store.get(profileId), envelope, 'the stored envelope is unchanged');
+      assert.equal(val(await reviewer.vault.list(reviewer.session.sessionId), 'retained fund record').length, 1, 'nothing was deleted');
+      assert.equal(BigInt(await rpc('eth_getTransactionCount', [seller, 'pending'])), before, 'the rejected review cannot resend');
+    } finally { dispose(); reviewer.close(); }
+    pass('retention: read-only review of a hashless finalized fund, escrow still funded -> NATIVE_PROOF_REQUIRED; no write or resend');
   }
 
   // ---- 2. replaced by a higher-gas same-nonce transaction ----
@@ -573,6 +579,7 @@ async function main() {
       assert.equal(client.journal.isTerminalVerified(prepared.intentId), false);
       assert.equal(client.journal.currentRevision(), revisionBefore + 1);
       assert.equal(client.store.writes, writesBefore + 1, 'one encrypted CAS durably records reorged');
+      const reorgWrites = client.store.writes - writesBefore;
       assert.deepEqual(sortedIds(val(await client.journal.list(), 'rollback reconciled journal')), intentIds,
         'reconciliation creates no replacement preparation');
       client.close(); client = await openClient(storePath, profileId, escrow, trackedWallet);
@@ -582,11 +589,26 @@ async function main() {
         .filter(record => record.kind === 'journal').map(record => decodeIntentPayload(record.payload))
         .find(intent => intent.intentId === prepared.intentId);
       assert.deepEqual([stored.state, stored.submission.hash], ['reorged', sent.hash]);
-      assert.deepEqual(sortedIds(val(await client.journal.list(), 'rollback reopened journal')), intentIds);
+      const reopenedIds = sortedIds(val(await client.journal.list(), 'rollback reopened journal'));
+      assert.deepEqual(reopenedIds, intentIds);
       assert.deepEqual(walletMethods, walletCallsAfterSubmit,
         'finality, rollback, reconciliation and both fresh recoveries never call the wallet again');
-      assert.equal(BigInt(await rpc('eth_getTransactionCount', [seller, 'latest'])), nonceBefore);
+      const nonceAfterRollback = BigInt(await rpc('eth_getTransactionCount', [seller, 'latest']));
+      assert.equal(nonceAfterRollback, nonceBefore);
       assert.equal(BigInt(await rpc('eth_getTransactionCount', [seller, 'pending'])), nonceBefore);
+      // Machine-readable fixture summary (evidence output, not an assertion). Values are read or counted in this case;
+      // freshClientReopens and the last three flags are fixed facts of this loopback, dev-account harness.
+      console.log(JSON.stringify({ fixture: 'g12-native-finalized-receipt-rollback', chainId: String(BigInt(await rpc('eth_chainId'))),
+        intentId: prepared.intentId, originalHash: sent.hash, originalReceiptBlock: receipt.blockNumber, originalReceiptBlockHash: receipt.blockHash,
+        alternateCanonicalBlockHash: alternateBlock.hash, alternateBlocks, nonceBefore: nonceBefore.toString(),
+        nonceAfterRollback: nonceAfterRollback.toString(), walletSendCalls: walletMethods.filter(method => method === 'eth_sendTransaction').length,
+        walletCallsAfterInitialSubmit: walletMethods.length - walletCallsAfterSubmit.length, durableState: stored.state, freshClientReopens: 2,
+        originalHashRetained: durable.submission.hash === sent.hash && stored.submission.hash === sent.hash,
+        receiptAbsentAfterRollback: (await rpc('eth_getTransactionReceipt', [sent.hash])) === null,
+        canonicalFundingAbsent: (await tradeAt('latest')).state === 'absent' && (await tradeAt('finalized')).state === 'absent',
+        encryptedReorgTransitionWrites: reorgWrites, replacementPreparations: reopenedIds.filter(id => !intentIds.includes(id)).length,
+        escrowRuntimeSha256: sha(Buffer.from(runtimeBefore.slice(2), 'hex')), anvilPid: anvil.pid, ownedTemporaryDirectory: workDir,
+        externalNetwork: false, tradingEnabled: false, realFunds: false }));
     } finally { client?.close(); }
     pass('finalized-fund rollback: alternate chain drops the receipt; fresh clients record reorged, no resend');
   }
