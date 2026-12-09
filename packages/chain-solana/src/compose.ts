@@ -140,8 +140,7 @@ function reviewOptions(input: PayoutOptions & RebuildOption): Readonly<PayoutOpt
     copy.maxRentTopUpLamports = raw.maxRentTopUpLamports as string;
   }
   if (raw.rebuildOf !== undefined) {
-    if (typeof raw.rebuildOf !== 'string') return fail('INVALID_INPUT');
-    copy.rebuildOf = raw.rebuildOf;
+    try { copy.rebuildOf = parseIntentId(raw.rebuildOf); } catch { return fail('INVALID_INPUT'); }
   }
   return Object.freeze(copy);
 }

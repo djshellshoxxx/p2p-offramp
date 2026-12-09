@@ -27,7 +27,8 @@ function backupBytes(input: unknown): Uint8Array {
 }
 export function parseSolanaCommand(input: unknown): SolanaCommand {
   if (!input || typeof input !== 'object') return fail();
-  const type = Object.getOwnPropertyDescriptor(input, 'type')?.value as unknown;
+  let type: unknown;
+  try { type = Object.getOwnPropertyDescriptor(input, 'type')?.value; } catch { return fail(); }
   if (typeof type !== 'string') return fail();
   if (['status', 'profile.lock', 'refresh', 'review.cancel', 'backup.export'].includes(type)) { fields(input, ['type']); return { type } as SolanaCommand; }
   if (type === 'profile.create') return { type, passphrase: text(fields(input, ['type', 'passphrase']).passphrase, 1024) };

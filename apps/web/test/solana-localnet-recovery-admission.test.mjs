@@ -4,6 +4,8 @@ import { createHash } from 'node:crypto';
 import { encodeBase64url } from '../../../packages/schemas/index.ts';
 import { EncryptedVaultService } from '../../../packages/storage/index.ts';
 import { fixture, success, value } from './solana-funding-flow-support.mjs';
+import { parseSolanaCommand, SolanaUiFailure } from '../src/solana-localnet/validation.ts';
+import { readSolanaBrowserVaultRecords } from '../../../scripts/lib/solana-localnet-send-evidence.mjs';
 
 const dispatch = (f, type, fields = {}) => f.controller.dispatch({ type, ...fields });
 const tradeId = f => f.recovery.termsHash;
@@ -303,4 +305,45 @@ test('a recovery import retains the revision from before its occupancy read', as
   } finally {
     EncryptedVaultService.prototype.read = originalRead;
   }
+});
+
+test('expired recovery review confirmation cancels prepared intent in snapshot and restores exit eligibility', async t => {
+  const f = await fixture(t);
+  f.env.cluster.setEscrow();
+  success(await importRecovery(f, 'seller'));
+  success(await connectRecovery(f));
+  const prepared = success(await prepareRelease(f)).snapshot;
+  assert.equal(prepared.trades[0].canRelease, false);
+  assert.equal(prepared.trades[0].intents[0].state, 'prepared');
+  f.advanceNow(30001);
+  const expired = await dispatch(f, 'review.confirm', { reviewId: prepared.review.id });
+  assert.equal(expired.ok, false);
+  assert.equal(expired.code, 'REVIEW_EXPIRED');
+  assert.equal(expired.snapshot.review, null);
+  assert.equal(expired.snapshot.trades[0].intents[0].state, 'cancelled');
+  assert.equal(expired.snapshot.trades[0].canRelease, true);
+  assert.equal((await readSolanaBrowserVaultRecords(await f.read())).intents[0].state, 'cancelled');
+});
+
+test('switching to funding wallet connection cancels active recovery review and updates trade intents', async t => {
+  const f = await fixture(t);
+  f.env.cluster.setEscrow();
+  success(await importRecovery(f, 'seller'));
+  success(await f.save(f.proposal(2)));
+  const proposalId = f.controller.snapshot().proposals[0].id;
+  success(await connectRecovery(f));
+  success(await prepareRelease(f));
+  assert.equal(f.controller.snapshot().trades[0].intents[0].state, 'prepared');
+  const switched = success(await dispatch(f, 'funding.wallet.connect', { proposalId })).snapshot;
+  assert.equal(switched.review, null);
+  assert.equal(switched.trades[0].intents[0].state, 'cancelled');
+  assert.equal((await readSolanaBrowserVaultRecords(await f.read())).intents[0].state, 'cancelled');
+});
+
+test('parseSolanaCommand rejects hostile Proxy traps with fixed INVALID_INPUT SolanaUiFailure', () => {
+  const hostile = new Proxy({ type: 'status' }, {
+    getOwnPropertyDescriptor() { throw new Error('SECRET_PROXY_TRAP'); },
+  });
+  assert.throws(() => parseSolanaCommand(hostile), error =>
+    error instanceof SolanaUiFailure && error.code === 'INVALID_INPUT');
 });
