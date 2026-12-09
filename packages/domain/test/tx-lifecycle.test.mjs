@@ -774,3 +774,186 @@ test('D9 restored cancelled releases require finalized exact-nonce evidence befo
     assert.equal(env.wallet.sends, sends, 'a fresh explicit review still does not send');
   } finally { backup?.dispose(); close(env); }
 });
+
+test('reconcile rejects mismatched blockHash, transactionIndex, receipt sender/recipient, and corrupt inPool bodies', async () => {
+  const otherHash = h('other-block'), otherTxIndex = '1';
+  const cases = [
+    ['tx.blockHash', native => ({ ...native, transaction: async hash => { const r = await native.transaction(hash); return r.ok && r.value ? ok({ ...r.value, blockHash: otherHash }) : r; } })],
+    ['tx.transactionIndex', native => ({ ...native, receipt: async hash => { const r = await native.receipt(hash); return r.ok && r.value ? ok({ ...r.value, transactionIndex: '0' }) : r; },
+      transaction: async hash => { const r = await native.transaction(hash); return r.ok && r.value ? ok({ ...r.value, transactionIndex: otherTxIndex }) : r; } })],
+    ['receipt.from', native => ({ ...native, receipt: async hash => { const r = await native.receipt(hash); return r.ok && r.value ? ok({ ...r.value, from: OTHER }) : r; } })],
+    ['receipt.to', native => ({ ...native, receipt: async hash => { const r = await native.receipt(hash); return r.ok && r.value ? ok({ ...r.value, to: OTHER }) : r; } })],
+  ];
+  for (const [label, wrap] of cases) {
+    const env = await setup();
+    try {
+      const prepared = val(await env.life.prepare(fund()));
+      val(await env.life.submit(prepared)); env.chain.mine(2); env.chain.finalized = 2;
+      const before = await stored(env, prepared.intentId), native = env.chain.reader();
+      env.life.dispose();
+      env.life = createEvmTxLifecycle({ journal: env.journal, reader: wrap(native), wallet: env.wallet.request, policy, retry });
+      await env.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: 1 });
+      err(await env.life.reconcile(prepared.intentId), 'INTEGRITY_FAILURE', label);
+      assert.deepEqual(await stored(env, prepared.intentId), before);
+      assert.equal(env.journal.isTerminalVerified(prepared.intentId), false);
+    } finally { close(env); }
+  }
+  const poolEnv = await setup();
+  try {
+    const prepared = val(await poolEnv.life.prepare(fund()));
+    val(await poolEnv.life.submit(prepared));
+    poolEnv.chain.mine(0);
+    const native = poolEnv.chain.reader();
+    poolEnv.life.dispose();
+    poolEnv.life = createEvmTxLifecycle({ journal: poolEnv.journal, reader: { ...native,
+      transaction: async hash => { const r = await native.transaction(hash); return r.ok && r.value ? ok({ ...r.value, blockNumber: '0' }) : r; },
+    }, wallet: poolEnv.wallet.request, policy, retry });
+    await poolEnv.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: 1 });
+    err(await poolEnv.life.reconcile(prepared.intentId), 'INTEGRITY_FAILURE', 'pending pool view cannot claim mined at <= latest');
+  } finally { close(poolEnv); }
+});
+
+test('reconcile rejects finalized > latest, non-canonical finalized header, and anchor rollback/fork', async () => {
+  const cases = [
+    ['finalized>latest', native => ({ ...native, head: async tag => tag === 'finalized' ? ok({ number: '99', hash: h('future') }) : native.head(tag) })],
+    ['noncanonical-finalized', native => ({ ...native, blockHashAt: async n => n === '1' ? ok(h('wrong-fin')) : native.blockHashAt(n) })],
+    ['anchor-fork', (native, chain) => ({ ...native, head: async tag => tag === 'latest' ? ok({ number: String(chain.latest().number), hash: h('fork-latest') }) : native.head(tag) })],
+  ];
+  for (const [label, wrap] of cases) {
+    const env = await setup();
+    try {
+      const prepared = val(await env.life.prepare(fund()));
+      val(await env.life.submit(prepared)); env.chain.mine(2); env.chain.finalized = 1;
+      const native = env.chain.reader();
+      env.life.dispose();
+      env.life = createEvmTxLifecycle({ journal: env.journal, reader: wrap(native, env.chain), wallet: env.wallet.request, policy, retry });
+      await env.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: 1 });
+      err(await env.life.reconcile(prepared.intentId), 'INTEGRITY_FAILURE', label);
+      assert.equal(env.journal.isTerminalVerified(prepared.intentId), false);
+    } finally { close(env); }
+  }
+});
+
+test('persistent stale non-canonical receipt never retires an unlatched or reorged intent to replaced', async () => {
+  const env = await setup();
+  try {
+    const prepared = val(await env.life.prepare(fund()));
+    val(await env.life.submit(prepared));
+    env.chain.mine(2);
+    assert.equal((await outcome(env, prepared.intentId)).intent.state, 'confirmed');
+    env.chain.staleReceiptHash = h('forked');
+    assert.equal((await outcome(env, prepared.intentId)).intent.state, 'reorged');
+    // Second reconcile while stale receipt persists must stay reorged, never declare replaced.
+    const second = await outcome(env, prepared.intentId);
+    assert.deepEqual([second.outcome, second.intent.state], ['reorged', 'reorged']);
+    assert.equal(env.journal.isTerminalVerified(prepared.intentId), false);
+    err(await env.life.prepare(fund({ action: 'release', expectedEscrowState: 'funded', call: { to: ESCROW, data: NOOP, value: '0' } })), 'CONFLICT');
+    env.chain.staleReceiptHash = undefined;
+    assert.equal((await outcome(env, prepared.intentId)).intent.state, 'confirmed');
+  } finally { close(env); }
+});
+
+test('superseded expired and replaced intents do not flip to reorged and never block release or refund', async () => {
+  for (const mode of ['expired-unknown', 'expired-hash', 'replaced-unknown']) {
+    const env = await setup();
+    try {
+      const first = val(await env.life.prepare(fund()));
+      if (mode === 'expired-unknown') {
+        const entered = new Promise(resolve => { env.wallet.onSend = () => { resolve(); return new Promise(() => {}); }; });
+        const pending = env.life.submit(first);
+        await entered;
+        void pending;
+        await start(env);
+        env.chain.mine(policy.dropAfterBlocks);
+        assert.equal((await outcome(env, first.intentId)).outcome, 'dropped');
+      } else if (mode === 'expired-hash') {
+        const sent = val(await env.life.submit(first));
+        env.chain.blocks.push(...Array.from({ length: policy.dropAfterBlocks }, (_, i) => ({ number: i + 1, hash: h(`empty-${i}`) })));
+        env.chain.escrow.push(...Array(policy.dropAfterBlocks).fill('absent'));
+        env.chain.drop(sent.hash);
+        assert.equal((await outcome(env, first.intentId)).outcome, 'dropped');
+      } else {
+        const entered = new Promise(resolve => { env.wallet.onSend = () => { resolve(); return new Promise(() => {}); }; });
+        const pending = env.life.submit(first);
+        await entered;
+        void pending;
+        await start(env);
+        env.chain.broadcast({ from: ACCOUNT, to: OTHER, input: NOOP, value: '0', nonce: 0, gas: 10 });
+        env.chain.mine(2);
+        assert.equal((await outcome(env, first.intentId)).outcome, 'replaced');
+      }
+      env.wallet.onSend = undefined;
+      const successor = val(await env.life.prepare(fund({ supersedes: first.intentId })));
+      val(await env.life.submit(successor));
+      // Reconciling first while successor is in pool must not corrupt first to reorged.
+      const whilePending = await outcome(env, first.intentId);
+      assert.equal(whilePending.intent.state, mode === 'replaced-unknown' ? 'replaced' : 'expired');
+      env.chain.mine(2); env.chain.finalized = env.chain.latest().number;
+      assert.equal((await outcome(env, successor.intentId)).outcome, 'finalized');
+      const afterFinal = await outcome(env, first.intentId);
+      assert.equal(afterFinal.intent.state, mode === 'replaced-unknown' ? 'replaced' : 'expired');
+      assert.equal(env.journal.isTerminalVerified(first.intentId), true);
+      const release = val(await env.life.prepare({ binding, action: 'release', expectedEscrowState: 'funded', call: { to: ESCROW, data: NOOP, value: '0' } }));
+      assert.equal(release.request.nonce, String(BigInt(successor.request.nonce) + 1n));
+      await env.life.walletChanged(null);
+      await env.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: 2 });
+      const refund = val(await env.life.prepare({ binding, action: 'refund', expectedEscrowState: 'funded', call: { to: ESCROW, data: NOOP, value: '0' } }));
+      assert.equal(refund.request.nonce, String(BigInt(successor.request.nonce) + 1n));
+    } finally { close(env); }
+  }
+});
+
+test('numeric bounds, NaN/negative wallet context, prototype pollution, and restored exclusion re-verification', async () => {
+  const env = await setup();
+  try {
+    // Oversized > 256-bit value rejected.
+    err(await env.life.prepare(fund({ call: { to: ESCROW, data: FUND, value: (1n << 256n).toString() } })), 'INVALID_INPUT');
+    // Prototype-polluted or getter-trapped prepare input rejected without invoking getter.
+    let getterCalled = 0;
+    const pollutedCall = Object.defineProperty({ to: ESCROW, data: FUND }, 'value', { get() { getterCalled++; return '1000'; }, enumerable: true });
+    err(await env.life.prepare({ binding, action: 'fund', expectedEscrowState: 'absent', call: pollutedCall }), 'INVALID_INPUT');
+    assert.equal(getterCalled, 0);
+    // Invalid walletChanged locks context cleanly rather than storing NaN/negative generation.
+    await env.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: Number.NaN }).catch(() => {});
+    err(await env.life.prepare(fund()), 'LOCKED');
+    await env.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: 2 });
+    // Mismatched tx.to/tx.blockHash in #nonceFinalizedElsewhere cannot retire a restored cancelled release.
+    const { EncryptedBackupService } = await import('../../storage/src/backup-service.ts');
+    // Fund first so we can prepare a release to cancel.
+    const f = val(await env.life.prepare(fund())); val(await env.life.submit(f)); env.chain.mine(2); env.chain.finalized = env.chain.latest().number;
+    assert.equal((await outcome(env, f.intentId)).outcome, 'finalized');
+    const rel = val(await env.life.prepare(fund({ action: 'release', expectedEscrowState: 'funded', call: { to: ESCROW, data: NOOP, value: '0' } })));
+    await env.life.walletChanged(null);
+    await env.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: 4 });
+    const consumer = val(await env.life.prepare(fund({ binding: { ...binding, tradeId: 'cd'.repeat(32) }, action: 'approve', expectedEscrowState: 'funded', call: { to: ESCROW, data: '0x01', value: '0' } })));
+    const sent = val(await env.life.submit(consumer)); env.chain.mine(2); env.chain.finalized = env.chain.latest().number;
+    assert.equal((await outcome(env, consumer.intentId)).outcome, 'finalized');
+    const backup = new EncryptedBackupService(env.store, crypto);
+    const bytes = await backup.export(env.session.profileId), restored = await backup.restore(bytes, pass, pass); bytes.fill(0);
+    env.life.dispose(); env.journal.dispose(); env.vault.dispose();
+    env.vault = new EncryptedVaultService(env.store, crypto, { lifecycle: false });
+    env.session = val(await env.vault.unlock(restored.newProfileId, pass));
+    let mismatch = true;
+    const baseReader = env.chain.reader.bind(env.chain);
+    env.chain.reader = () => {
+      const native = baseReader();
+      return { ...native, transaction: async hash => {
+        const r = await native.transaction(hash);
+        return mismatch && hash === sent.hash && r.ok && r.value ? ok({ ...r.value, blockHash: h('wrong-block-hash') }) : r;
+      } };
+    };
+    await start(env);
+    await outcome(env, rel.intentId);
+    assert.notEqual((await stored(env, rel.intentId)).state, 'failed', 'contradictory consumer blockHash cannot settle restored cancellation');
+    mismatch = false;
+    await outcome(env, rel.intentId); await outcome(env, rel.intentId);
+    assert.equal((await stored(env, rel.intentId)).state, 'failed');
+    // If consumer becomes inconsistent later, a restored record must not short-circuit on cached isTerminalVerified.
+    mismatch = true;
+    await outcome(env, rel.intentId);
+    assert.notEqual((await stored(env, rel.intentId)).state, 'failed');
+    assert.equal(env.journal.isTerminalVerified(rel.intentId), false);
+    backup.dispose();
+  } finally { close(env); }
+});
+

@@ -21,10 +21,13 @@ export type EscrowState = ChainObservation['state'];
 export type Eip1193Request = (args: { readonly method: string; readonly params?: readonly unknown[] }) => Promise<unknown>;
 /** Decimal block number and 0x-prefixed lowercase 32-byte hash. */
 export interface EvmBlockRef { readonly number: string; readonly hash: string }
-export interface EvmReceiptView { readonly transactionHash: string; readonly blockNumber: string; readonly blockHash: string; readonly status: 'success' | 'reverted' }
+export interface EvmReceiptView {
+  readonly transactionHash: string; readonly blockNumber: string; readonly blockHash: string; readonly status: 'success' | 'reverted';
+  readonly transactionIndex?: string; readonly from?: string; readonly to?: string | null;
+}
 export interface EvmTransactionView {
   readonly hash: string; readonly from: string; readonly to: string | null; readonly nonce: string; readonly input: string; readonly value: string;
-  readonly blockNumber: string | null;
+  readonly blockNumber: string | null; readonly blockHash?: string | null; readonly transactionIndex?: string | null;
 }
 /** Idempotent chain reads only. Every method is retried by read-retry.ts; none may send or sign. */
 export interface EvmChainReader {
@@ -48,7 +51,19 @@ export interface EvmFinalityPolicy {
   readonly dropAfterBlocks: number;
 }
 export function evmFinalityPolicy(network: Pick<NetworkV1, 'chain' | 'finality'>, confirmations: number, dropAfterBlocks: number): EvmFinalityPolicy {
-  if (network.chain !== 'evm' || network.finality.kind !== 'evm-finalized-tag') throw new TypeError('EVM finalized-tag network required.');
+  let chain: unknown, kind: unknown;
+  try {
+    if (typeof network !== 'object' || network === null || Array.isArray(network)) throw new TypeError();
+    const netProto: unknown = Object.getPrototypeOf(network);
+    if (netProto !== Object.prototype && netProto !== null) throw new TypeError();
+    chain = Object.getOwnPropertyDescriptor(network, 'chain')?.value;
+    const fin = Object.getOwnPropertyDescriptor(network, 'finality')?.value;
+    if (typeof fin !== 'object' || fin === null || Array.isArray(fin)) throw new TypeError();
+    const finProto: unknown = Object.getPrototypeOf(fin);
+    if (finProto !== Object.prototype && finProto !== null) throw new TypeError();
+    kind = Object.getOwnPropertyDescriptor(fin, 'kind')?.value;
+  } catch { throw new TypeError('EVM finalized-tag network required.'); }
+  if (chain !== 'evm' || kind !== 'evm-finalized-tag') throw new TypeError('EVM finalized-tag network required.');
   if (!Number.isSafeInteger(confirmations) || confirmations < 1 || confirmations > 10_000) throw new RangeError('confirmations out of range.');
   if (!Number.isSafeInteger(dropAfterBlocks) || dropAfterBlocks < 1 || dropAfterBlocks > 1_000_000) throw new RangeError('dropAfterBlocks out of range.');
   return Object.freeze({ finality: Object.freeze({ kind: 'evm-finalized-tag' as const }), confirmations, dropAfterBlocks });
@@ -97,6 +112,7 @@ export interface EvmTxLifecycle {
 }
 
 const HASH = /^0x[0-9a-f]{64}$/, ADDRESS = /^0x[0-9a-f]{40}$/, DECIMAL = /^(0|[1-9][0-9]{0,77})$/, DATA = /^0x(?:[0-9a-f]{2})*$/;
+const U256_LIMIT = 1n << 256n, MAX_DATA_HEX_LENGTH = 2 + 2 * 65_536;
 const EFFECTS: Readonly<Record<Intent['action'], readonly EscrowState[] | null>> = Object.freeze({
   fund: Object.freeze(['funded', 'released', 'refunded'] as const), release: Object.freeze(['released'] as const), refund: Object.freeze(['refunded'] as const), approve: null,
 });
@@ -111,6 +127,31 @@ class LifecycleFailure extends Error {
 const stop = (code: CoreErrorCode): never => { throw new LifecycleFailure(code); };
 function unwrap<T>(result: CoreResult<T>): T { if (result.ok) return result.value; return stop(result.error.code); }
 const lower = (value: string): string => value.toLowerCase();
+const isUint256Decimal = (value: unknown): value is string => typeof value === 'string' && DECIMAL.test(value) && BigInt(value) < U256_LIMIT;
+function safeObject(input: unknown, code: CoreErrorCode = 'INTEGRITY_FAILURE'): Record<string, unknown> {
+  try {
+    if (typeof input !== 'object' || input === null || Array.isArray(input)) return stop(code);
+    const proto: unknown = Object.getPrototypeOf(input);
+    if (proto !== Object.prototype && proto !== null) return stop(code);
+    if (Object.getOwnPropertyDescriptor(input, '__proto__') !== undefined) return stop(code);
+    return input as Record<string, unknown>;
+  } catch { return stop(code); }
+}
+function ownData(obj: Record<string, unknown>, key: string, code: CoreErrorCode = 'INTEGRITY_FAILURE'): unknown {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(obj, key);
+    if (!descriptor || !('value' in descriptor)) return stop(code);
+    return descriptor.value;
+  } catch { return stop(code); }
+}
+function optionalOwnData(obj: Record<string, unknown>, key: string, code: CoreErrorCode = 'INTEGRITY_FAILURE'): { readonly present: boolean; readonly value: unknown } {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(obj, key);
+    if (descriptor === undefined) return { present: false, value: undefined };
+    if (!('value' in descriptor)) return stop(code);
+    return { present: true, value: descriptor.value };
+  } catch { return stop(code); }
+}
 
 function canonicalRequest(request: EvmPreparedRequest): string {
   return JSON.stringify({ v: 1, chainId: request.chainId, from: request.from, to: request.to, data: request.data, value: request.value, nonce: request.nonce, preparedAtBlock: request.preparedAtBlock });
@@ -118,18 +159,67 @@ function canonicalRequest(request: EvmPreparedRequest): string {
 function parsePreparedRequest(text: string): EvmPreparedRequest {
   let raw: unknown;
   try { raw = JSON.parse(text); } catch { return stop('INTEGRITY_FAILURE'); }
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return stop('INTEGRITY_FAILURE');
-  const value = raw as Record<string, unknown>;
+  const value = safeObject(raw, 'INTEGRITY_FAILURE');
   const fields = ['chainId', 'from', 'to', 'data', 'value', 'nonce', 'preparedAtBlock'] as const;
-  if (value.v !== 1 || Object.keys(value).length !== 8 || fields.some(key => typeof value[key] !== 'string')) return stop('INTEGRITY_FAILURE');
+  if (ownData(value, 'v') !== 1 || Object.keys(value).length !== 8 || fields.some(key => typeof ownData(value, key) !== 'string')) return stop('INTEGRITY_FAILURE');
   const request = Object.freeze({ v: 1 as const, chainId: value.chainId as string, from: value.from as string, to: value.to as string, data: value.data as string,
     value: value.value as string, nonce: value.nonce as string, preparedAtBlock: value.preparedAtBlock as string });
-  if (!DECIMAL.test(request.chainId) || !ADDRESS.test(request.from) || !ADDRESS.test(request.to) || !DATA.test(request.data) || !DECIMAL.test(request.value) ||
-    !DECIMAL.test(request.nonce) || !DECIMAL.test(request.preparedAtBlock) || canonicalRequest(request) !== text) return stop('INTEGRITY_FAILURE');
+  if (!isUint256Decimal(request.chainId) || !ADDRESS.test(request.from) || !ADDRESS.test(request.to) || request.data.length > MAX_DATA_HEX_LENGTH ||
+    !DATA.test(request.data) || !isUint256Decimal(request.value) || !isUint256Decimal(request.nonce) || !isUint256Decimal(request.preparedAtBlock) ||
+    canonicalRequest(request) !== text) return stop('INTEGRITY_FAILURE');
   return request;
 }
 const checked = <T>(value: T, valid: (value: T) => boolean): T => valid(value) ? value : stop('INTEGRITY_FAILURE');
-const isBlock = (block: EvmBlockRef | null): boolean => block === null || (typeof block === 'object' && DECIMAL.test(block.number) && HASH.test(block.hash));
+function readBlock(raw: unknown): EvmBlockRef | null {
+  if (raw === null) return null;
+  const obj = safeObject(raw);
+  const number = ownData(obj, 'number'), hash = ownData(obj, 'hash');
+  if (!isUint256Decimal(number) || typeof hash !== 'string' || hash.length !== 66 || !HASH.test(hash)) return stop('INTEGRITY_FAILURE');
+  return Object.freeze({ number, hash });
+}
+function readReceipt(raw: unknown): EvmReceiptView {
+  const obj = safeObject(raw);
+  const transactionHash = ownData(obj, 'transactionHash'), blockNumber = ownData(obj, 'blockNumber'), blockHash = ownData(obj, 'blockHash'), status = ownData(obj, 'status');
+  if (typeof transactionHash !== 'string' || transactionHash.length !== 66 || !HASH.test(transactionHash) ||
+    !isUint256Decimal(blockNumber) || typeof blockHash !== 'string' || blockHash.length !== 66 || !HASH.test(blockHash) ||
+    (status !== 'success' && status !== 'reverted')) return stop('INTEGRITY_FAILURE');
+  const optTxIndex = optionalOwnData(obj, 'transactionIndex'), optFrom = optionalOwnData(obj, 'from'), optTo = optionalOwnData(obj, 'to');
+  if (optTxIndex.present && !isUint256Decimal(optTxIndex.value)) return stop('INTEGRITY_FAILURE');
+  if (optFrom.present && (typeof optFrom.value !== 'string' || optFrom.value.length !== 42 || !ADDRESS.test(lower(optFrom.value)))) return stop('INTEGRITY_FAILURE');
+  if (optTo.present && optTo.value !== null && (typeof optTo.value !== 'string' || optTo.value.length !== 42 || !ADDRESS.test(lower(optTo.value)))) return stop('INTEGRITY_FAILURE');
+  return Object.freeze({
+    transactionHash, blockNumber, blockHash, status,
+    ...(optTxIndex.present ? { transactionIndex: optTxIndex.value as string } : {}),
+    ...(optFrom.present ? { from: optFrom.value as string } : {}),
+    ...(optTo.present ? { to: optTo.value as string | null } : {}),
+  });
+}
+function readTransaction(raw: unknown): EvmTransactionView {
+  const obj = safeObject(raw);
+  const hash = ownData(obj, 'hash'), from = ownData(obj, 'from'), to = ownData(obj, 'to'), nonce = ownData(obj, 'nonce'),
+    input = ownData(obj, 'input'), value = ownData(obj, 'value'), blockNumber = ownData(obj, 'blockNumber');
+  if (typeof hash !== 'string' || hash.length !== 66 || !HASH.test(hash) ||
+    typeof from !== 'string' || from.length !== 42 || !ADDRESS.test(lower(from)) ||
+    (to !== null && (typeof to !== 'string' || to.length !== 42 || !ADDRESS.test(lower(to)))) ||
+    !isUint256Decimal(nonce) ||
+    typeof input !== 'string' || input.length > MAX_DATA_HEX_LENGTH || !DATA.test(lower(input)) ||
+    !isUint256Decimal(value) ||
+    (blockNumber !== null && !isUint256Decimal(blockNumber))) return stop('INTEGRITY_FAILURE');
+  const optBlockHash = optionalOwnData(obj, 'blockHash'), optTxIndex = optionalOwnData(obj, 'transactionIndex');
+  if (optBlockHash.present) {
+    if (blockNumber === null) { if (optBlockHash.value !== null) return stop('INTEGRITY_FAILURE'); }
+    else if (typeof optBlockHash.value !== 'string' || optBlockHash.value.length !== 66 || !HASH.test(lower(optBlockHash.value))) return stop('INTEGRITY_FAILURE');
+  }
+  if (optTxIndex.present) {
+    if (blockNumber === null) { if (optTxIndex.value !== null) return stop('INTEGRITY_FAILURE'); }
+    else if (!isUint256Decimal(optTxIndex.value)) return stop('INTEGRITY_FAILURE');
+  }
+  return Object.freeze({
+    hash, from, to, nonce, input, value, blockNumber,
+    ...(optBlockHash.present ? { blockHash: optBlockHash.value as string | null } : {}),
+    ...(optTxIndex.present ? { transactionIndex: optTxIndex.value as string | null } : {}),
+  });
+}
 
 class EvmLifecycle implements EvmTxLifecycle {
   readonly #journal: LifecycleJournal;
@@ -146,7 +236,10 @@ class EvmLifecycle implements EvmTxLifecycle {
   #disposed = false;
   #queue: Promise<unknown> = Promise.resolve();
   constructor(options: EvmTxLifecycleOptions) {
-    if (typeof options.wallet !== 'function' || typeof options.reader !== 'object' || options.reader === null) throw new TypeError('reader and wallet required.');
+    if (typeof options !== 'object' || options === null || Array.isArray(options) || typeof options.wallet !== 'function' ||
+      typeof options.reader !== 'object' || options.reader === null || typeof options.journal !== 'object' || options.journal === null) {
+      throw new TypeError('reader, journal and wallet required.');
+    }
     this.#journal = options.journal; this.#reader = options.reader; this.#wallet = options.wallet;
     this.#policy = evmFinalityPolicy({ chain: 'evm', finality: options.policy.finality }, options.policy.confirmations, options.policy.dropAfterBlocks);
     this.#now = options.now ?? Date.now; this.#retry = options.retry ?? retryRead;
@@ -194,10 +287,28 @@ class EvmLifecycle implements EvmTxLifecycle {
     return this.#cancelPrepared([...new Set([...this.#prepared.keys(), ...extra])]);
   }
   async walletChanged(next: EvmWalletContext | null): Promise<void> {
+    if (next === null) {
+      if (this.#context === null) return;
+      await this.#invalidate(null);
+      return;
+    }
+    let validated: EvmWalletContext;
+    try {
+      const obj = safeObject(next, 'INVALID_INPUT');
+      const account = ownData(obj, 'account', 'INVALID_INPUT'), chainId = ownData(obj, 'chainId', 'INVALID_INPUT'), generation = ownData(obj, 'generation', 'INVALID_INPUT');
+      if (typeof account !== 'string' || account.length !== 42 || !ADDRESS.test(lower(account)) || !isUint256Decimal(chainId) ||
+        typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation < 0) {
+        throw new TypeError('Invalid wallet context.');
+      }
+      validated = { account: lower(account), chainId, generation };
+    } catch {
+      await this.#invalidate(null);
+      throw new TypeError('Invalid wallet context.');
+    }
     const previous = this.#context;
-    const same = previous !== null && next !== null && lower(previous.account) === lower(next.account) && previous.chainId === next.chainId && previous.generation === next.generation;
+    const same = previous !== null && previous.account === validated.account && previous.chainId === validated.chainId && previous.generation === validated.generation;
     if (same) return;
-    await this.#invalidate(next);
+    await this.#invalidate(validated);
   }
   prepare(input: EvmPrepareInput, external?: AbortSignal): Promise<CoreResult<PreparedEvmIntent>> {
     return this.#guarded(async () => {
@@ -206,43 +317,54 @@ class EvmLifecycle implements EvmTxLifecycle {
       if (external?.aborted) return stop('CANCELLED');
       const signal = external ?? new AbortController().signal;
       const current = (): boolean => !this.#disposed && this.#generation === generation;
+      const inputObj = safeObject(input, 'INVALID_INPUT');
+      const rawBinding = ownData(inputObj, 'binding', 'INVALID_INPUT'), action = ownData(inputObj, 'action', 'INVALID_INPUT'),
+        expectedEscrowState = ownData(inputObj, 'expectedEscrowState', 'INVALID_INPUT'), rawCall = ownData(inputObj, 'call', 'INVALID_INPUT'),
+        optSupersedes = optionalOwnData(inputObj, 'supersedes', 'INVALID_INPUT');
+      if (optSupersedes.present && optSupersedes.value !== undefined && typeof optSupersedes.value !== 'string') return stop('INVALID_INPUT');
+      const supersedes = optSupersedes.present ? optSupersedes.value as string | undefined : undefined;
       let binding: TradeBinding;
-      try { binding = parseTradeBinding(input.binding); } catch { return stop('INVALID_INPUT'); }
-      const call = input.call;
-      if (binding.chain !== 'evm' || typeof call !== 'object' || call === null || typeof call.to !== 'string' || !ADDRESS.test(lower(call.to)) || typeof call.data !== 'string' ||
-        !DATA.test(call.data) || typeof call.value !== 'string' || !DECIMAL.test(call.value) || !['approve', 'fund', 'release', 'refund'].includes(input.action) ||
-        (input.expectedEscrowState !== 'absent' && input.expectedEscrowState !== 'funded')) return stop('INVALID_INPUT');
+      try { binding = parseTradeBinding(rawBinding); } catch { return stop('INVALID_INPUT'); }
+      const callObj = safeObject(rawCall, 'INVALID_INPUT');
+      const callTo = ownData(callObj, 'to', 'INVALID_INPUT'), callData = ownData(callObj, 'data', 'INVALID_INPUT'), callValue = ownData(callObj, 'value', 'INVALID_INPUT');
+      if (binding.chain !== 'evm' || typeof callTo !== 'string' || callTo.length !== 42 || !ADDRESS.test(lower(callTo)) ||
+        typeof callData !== 'string' || callData.length > MAX_DATA_HEX_LENGTH || !DATA.test(lower(callData)) || !isUint256Decimal(callValue) ||
+        (action !== 'approve' && action !== 'fund' && action !== 'release' && action !== 'refund') ||
+        (expectedEscrowState !== 'absent' && expectedEscrowState !== 'funded')) return stop('INVALID_INPUT');
       // Fresh reconciliation of chain identity and escrow state before anything is reserved.
-      const chainId = await this.#read(signal, s => this.#reader.chainId(s), current);
+      const chainId = checked(await this.#read(signal, s => this.#reader.chainId(s), current), isUint256Decimal);
       if (chainId !== context.chainId) return stop('WRONG_CHAIN');
       const observation = await this.#authority(binding).refresh(binding, signal);
       if (!observation.ok) return stop(observation.error.code);
-      if (observation.value.state !== input.expectedEscrowState) return stop('CONFLICT');
-      const head = checked(await this.#read(signal, s => this.#reader.head('latest', s), current), isBlock);
+      if (observation.value.state !== expectedEscrowState) return stop('CONFLICT');
+      const head = readBlock(await this.#read(signal, s => this.#reader.head('latest', s), current));
       if (head === null) return stop('UNAVAILABLE');
+      const anchorHeight = BigInt(observation.value.anchor.height), headHeight = BigInt(head.number);
+      if (headHeight < anchorHeight || (headHeight === anchorHeight && head.hash !== observation.value.anchor.hash)) return stop('INTEGRITY_FAILURE');
       let nonce: string;
-      if (input.supersedes !== undefined) {
+      if (supersedes !== undefined) {
         const records = unwrap(await this.#serial(() => this.#journal.unresolved(binding, context.account, signal)));
-        const original = records.find(record => record.intentId === input.supersedes);
+        const original = records.find(record => record.intentId === supersedes);
         if (!original || original.submission.chain !== 'evm' || (original.state !== 'expired' && original.state !== 'replaced')) return stop('CONFLICT');
-        const latest = checked(await this.#read(signal, s => this.#reader.transactionCount(context.account, 'latest', s), current), value => DECIMAL.test(value));
+        const latest = checked(await this.#read(signal, s => this.#reader.transactionCount(context.account, 'latest', s), current), isUint256Decimal);
         if (original.state === 'expired') {
           // Same-nonce successor: if the dropped transaction ever reappears, at most one of the two can be included.
           if (original.submission.nonce === null || BigInt(latest) !== BigInt(original.submission.nonce)) return stop('CONFLICT');
           nonce = original.submission.nonce;
-        } else nonce = checked(await this.#read(signal, s => this.#reader.transactionCount(context.account, 'pending', s), current), value => DECIMAL.test(value));
-      } else nonce = checked(await this.#read(signal, s => this.#reader.transactionCount(context.account, 'pending', s), current), value => DECIMAL.test(value));
+        } else nonce = checked(await this.#read(signal, s => this.#reader.transactionCount(context.account, 'pending', s), current), isUint256Decimal);
+      } else nonce = checked(await this.#read(signal, s => this.#reader.transactionCount(context.account, 'pending', s), current), isUint256Decimal);
       const previousRecords = unwrap(await this.#serial(() => this.#journal.list(signal)));
       for (const previous of previousRecords) {
         if (previous.binding.chain !== 'evm' || previous.binding.networkId !== binding.networkId || lower(previous.account) !== context.account ||
             !(['finalized', ...TERMINAL].includes(previous.state) || this.#abandonedCandidate(previous)) ||
             !(previous.binding.deploymentId === binding.deploymentId && previous.binding.tradeId === binding.tradeId || previous.submission.chain === 'evm' && previous.submission.nonce === nonce)) continue;
-        // Live cancellations and profile-bound never-marked approvals have proof. Imported records must be re-read.
-        if (previous.state === 'failed' && previous.submission.chain === 'evm' && previous.submission.hash === null && this.#journal.isTerminalVerified(previous.intentId)) continue;
+        // Live cancellations and profile-bound never-marked approvals have proof. Imported/marked records must be re-read.
+        if (previous.state === 'failed' && previous.submission.chain === 'evm' && previous.submission.hash === null &&
+            this.#journal.isTerminalVerified(previous.intentId) && this.#journal.hasLocalPreparation(previous)) continue;
         unwrap(await this.reconcile(previous.intentId, signal));
       }
       if (!current()) return stop('CANCELLED');
-      const request: EvmPreparedRequest = Object.freeze({ v: 1, chainId, from: context.account, to: lower(call.to), data: lower(call.data), value: call.value, nonce, preparedAtBlock: head.number });
+      const request: EvmPreparedRequest = Object.freeze({ v: 1, chainId, from: context.account, to: lower(callTo), data: lower(callData), value: callValue, nonce, preparedAtBlock: head.number });
       const random = crypto.getRandomValues(new Uint8Array(32));
       let intentId: string;
       try { intentId = encodeBase64url(random); } finally { random.fill(0); }
@@ -250,9 +372,9 @@ class EvmLifecycle implements EvmTxLifecycle {
       if (!Number.isSafeInteger(now) || now < 0) return stop('INVALID_INPUT');
       const originProfileId = this.#journal.currentProfileId();
       if (originProfileId === null) return stop('LOCKED');
-      const intent: Intent = { version: 2, sendMarkedAt: null, originProfileId, intentId, binding, account: context.account, action: input.action, state: 'prepared', walletGeneration: context.generation,
-        expectedEscrowState: input.expectedEscrowState, preparedRequest: canonicalRequest(request), submission: { chain: 'evm', hash: null, nonce },
-        replacementOf: input.supersedes ?? null, createdAt: now, updatedAt: now };
+      const intent: Intent = { version: 2, sendMarkedAt: null, originProfileId, intentId, binding, account: context.account, action, state: 'prepared', walletGeneration: context.generation,
+        expectedEscrowState, preparedRequest: canonicalRequest(request), submission: { chain: 'evm', hash: null, nonce },
+        replacementOf: supersedes ?? null, createdAt: now, updatedAt: now };
       const reserved = await this.#serial(() => {
         const revision = this.#journal.currentRevision();
         return revision === null ? Promise.resolve(this.#fail('LOCKED')) : this.#journal.reserve(intent, revision, signal);
@@ -266,10 +388,15 @@ class EvmLifecycle implements EvmTxLifecycle {
   submit(prepared: PreparedEvmIntent, external?: AbortSignal): Promise<CoreResult<EvmSubmission>> {
     let sendStarted = false;
     return this.#guarded(async () => {
-      const intentId = typeof prepared === 'object' && prepared !== null ? prepared.intentId : undefined;
+      let intentId: unknown, preparedGen: unknown;
+      try {
+        const obj = safeObject(prepared, 'CONFLICT');
+        intentId = ownData(obj, 'intentId', 'CONFLICT');
+        preparedGen = ownData(obj, 'generation', 'CONFLICT');
+      } catch { return stop('CONFLICT'); }
       const entry = typeof intentId === 'string' ? this.#prepared.get(intentId) : undefined;
       // Only a live prepare result of the current wallet generation may submit, and only once.
-      if (intentId === undefined || entry === undefined || entry.generation !== this.#generation || prepared.generation !== entry.generation || this.#sending.has(intentId)) return stop('CONFLICT');
+      if (typeof intentId !== 'string' || entry === undefined || entry.generation !== this.#generation || preparedGen !== entry.generation || this.#sending.has(intentId)) return stop('CONFLICT');
       if (external?.aborted) return stop('CANCELLED');
       this.#prepared.delete(intentId); this.#sending.add(intentId);
       const request = parsePreparedRequest(entry.intent.preparedRequest), generation = this.#generation, context = this.#context;
@@ -278,8 +405,8 @@ class EvmLifecycle implements EvmTxLifecycle {
       let accounts: unknown, chain: unknown;
       try { accounts = await this.#wallet({ method: 'eth_accounts' }); chain = await this.#wallet({ method: 'eth_chainId' }); }
       catch { await this.#cancelPrepared([intentId]); return stop('UNAVAILABLE'); }
-      const walletAccount = Array.isArray(accounts) && typeof accounts[0] === 'string' ? lower(accounts[0]) : null;
-      const walletChain = typeof chain === 'string' && /^0x[0-9a-f]{1,16}$/i.test(chain) ? BigInt(chain).toString() : null;
+      const walletAccount = Array.isArray(accounts) && typeof accounts[0] === 'string' && accounts[0].length === 42 && ADDRESS.test(lower(accounts[0])) ? lower(accounts[0]) : null;
+      const walletChain = typeof chain === 'string' && chain.length <= 66 && /^0x(?:0|[1-9a-f][0-9a-f]{0,63})$/i.test(chain) ? BigInt(chain).toString() : null;
       if (walletAccount !== request.from || walletChain !== request.chainId || this.#generation !== generation) {
         // The wallet moved without (or before) its adapter event: treat it as an account/chain change.
         if (this.#generation === generation) await this.#invalidate(null, [intentId]); else await this.#cancelPrepared([intentId]);
@@ -313,7 +440,7 @@ class EvmLifecycle implements EvmTxLifecycle {
         // Retain the durable marker and require native reconciliation before any fresh explicit attempt.
         return stop('BROADCAST_UNKNOWN');
       }
-      if (typeof result !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(result)) return stop('BROADCAST_UNKNOWN');
+      if (typeof result !== 'string' || result.length !== 66 || !/^0x[0-9a-fA-F]{64}$/.test(result)) return stop('BROADCAST_UNKNOWN');
       const hash = lower(result);
       const recorded = await this.#serial(() => this.#journal.observe(intentId, { state: 'pending', hash, from: 'broadcast-unknown' }));
       if (!recorded.ok) return stop('BROADCAST_UNKNOWN');
@@ -336,42 +463,65 @@ class EvmLifecycle implements EvmTxLifecycle {
       const done = (outcome: EvmOutcome, value: Intent, escrowState: EscrowState | null, evidence: EvmReconciliation['evidence']): EvmReconciliation =>
         Object.freeze({ outcome, intent: value, escrowState, evidence });
       const settledOutcome = OUTCOME_OF[intent.state];
-      if (intent.state === 'prepared' || intent.state === 'failed' && intent.submission.chain === 'evm' && intent.submission.hash === null && this.#journal.isTerminalVerified(intentId)) return done(settledOutcome!, intent, null, 'none');
+      if (intent.state === 'prepared' || intent.state === 'failed' && intent.submission.chain === 'evm' && intent.submission.hash === null &&
+          this.#journal.isTerminalVerified(intentId) && this.#journal.hasLocalPreparation(intent)) return done(settledOutcome!, intent, null, 'none');
       this.#journal.revokeTerminalVerification(intentId);
-      if (intent.submission.chain !== 'evm' || intent.submission.nonce === null) return stop('UNSUPPORTED_PROVIDER');
+      if (intent.submission.chain !== 'evm' || intent.submission.nonce === null || !isUint256Decimal(intent.submission.nonce)) return stop('UNSUPPORTED_PROVIDER');
       const request = parsePreparedRequest(intent.preparedRequest), nonce = BigInt(intent.submission.nonce), account = request.from;
       const read = <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>): Promise<T> => this.#read(signal, work);
-      if (await read(s => this.#reader.chainId(s)) !== request.chainId) return stop('WRONG_CHAIN');
+      const chainId = checked(await read(s => this.#reader.chainId(s)), isUint256Decimal);
+      if (chainId !== request.chainId) return stop('WRONG_CHAIN');
       const authority = this.#authority(intent.binding);
       const observed = await authority.refresh(intent.binding, signal);
       const conflict = !observed.ok && authority.readConflict() !== null;
       if (!observed.ok && !conflict) return stop(observed.error.code);
       const escrowState = observed.ok ? observed.value.state : null;
-      const latest = checked(await read(s => this.#reader.head('latest', s)), isBlock) ?? stop('UNAVAILABLE');
-      const finalizedHead = checked(await read(s => this.#reader.head('finalized', s)), isBlock);
+      const finalizedHead = readBlock(await read(s => this.#reader.head('finalized', s)));
+      const latest = readBlock(await read(s => this.#reader.head('latest', s))) ?? stop('UNAVAILABLE');
       const latestNumber = BigInt(latest.number), finalizedNumber = finalizedHead === null ? -1n : BigInt(finalizedHead.number);
+      if (finalizedNumber > latestNumber) return stop('INTEGRITY_FAILURE');
+      if (finalizedHead !== null && await read(s => this.#reader.blockHashAt(finalizedHead.number, s)) !== finalizedHead.hash) return stop('INTEGRITY_FAILURE');
+      if (observed.ok) {
+        const anchorHeight = BigInt(observed.value.anchor.height);
+        if (latestNumber < anchorHeight) return stop('INTEGRITY_FAILURE');
+        if (latestNumber === anchorHeight && latest.hash !== observed.value.anchor.hash) return stop('INTEGRITY_FAILURE');
+        if (latestNumber > anchorHeight && await read(s => this.#reader.blockHashAt(observed.value.anchor.height, s)) !== observed.value.anchor.hash) return stop('INTEGRITY_FAILURE');
+      }
       const effects = EFFECTS[intent.action];
       const latched = LATCHED.includes(intent.state);
       let outcome: EvmOutcome, evidence: EvmReconciliation['evidence'];
       let nonceTakenElsewhere = false;
+      let noncanonicalReceipt = false;
+      let successor: Intent | undefined;
       const hash = intent.submission.hash;
 
       let receipt: EvmReceiptView | null = null;
       if (hash !== null) {
         const knownHash = hash;
-        receipt = await read(s => this.#reader.receipt(knownHash, s));
-        if (receipt !== null) {
-          if (receipt.transactionHash !== knownHash || !DECIMAL.test(receipt.blockNumber) || !HASH.test(receipt.blockHash) || (receipt.status !== 'success' && receipt.status !== 'reverted')) return stop('INTEGRITY_FAILURE');
-          const receiptBlock = receipt.blockNumber;
+        const rawReceipt = await read(s => this.#reader.receipt(knownHash, s));
+        if (rawReceipt !== null) {
+          const parsedReceipt = readReceipt(rawReceipt);
+          if (parsedReceipt.transactionHash !== knownHash ||
+            (parsedReceipt.from !== undefined && lower(parsedReceipt.from) !== account) ||
+            (parsedReceipt.to !== undefined && (parsedReceipt.to === null || lower(parsedReceipt.to) !== request.to))) {
+            return stop('INTEGRITY_FAILURE');
+          }
+          const receiptBlock = parsedReceipt.blockNumber;
           // A receipt is only evidence while its block is still canonical at that height.
           const canonical = await read(s => this.#reader.blockHashAt(receiptBlock, s));
-          if (canonical !== receipt.blockHash) receipt = null;
-        }
-        if (receipt !== null) {
-          const tx = await read(s => this.#reader.transaction(knownHash, s));
-          // The receipt and body must describe the same inclusion, not a pending or differently mined view.
-          if (tx === null || tx.blockNumber !== receipt.blockNumber || tx.hash !== knownHash || lower(tx.from) !== account || tx.to === null || lower(tx.to) !== request.to || !DECIMAL.test(tx.nonce) ||
-            BigInt(tx.nonce) !== nonce || lower(tx.input) !== request.data || tx.value !== request.value) return stop('INTEGRITY_FAILURE');
+          if (canonical !== parsedReceipt.blockHash) noncanonicalReceipt = true;
+          else {
+            const rawTx = await read(s => this.#reader.transaction(knownHash, s));
+            const tx = rawTx === null ? null : readTransaction(rawTx);
+            // The receipt and body must describe the same inclusion, not a pending or differently mined view.
+            if (tx === null || tx.blockNumber !== receiptBlock || tx.hash !== knownHash || lower(tx.from) !== account ||
+              tx.to === null || lower(tx.to) !== request.to || BigInt(tx.nonce) !== nonce || lower(tx.input) !== request.data || tx.value !== request.value ||
+              (tx.blockHash !== undefined && (tx.blockHash === null || lower(tx.blockHash) !== parsedReceipt.blockHash)) ||
+              (tx.transactionIndex !== undefined && (tx.transactionIndex === null || (parsedReceipt.transactionIndex !== undefined && tx.transactionIndex !== parsedReceipt.transactionIndex)))) {
+              return stop('INTEGRITY_FAILURE');
+            }
+            receipt = parsedReceipt;
+          }
         }
       }
       if (receipt !== null) {
@@ -385,39 +535,74 @@ class EvmLifecycle implements EvmTxLifecycle {
           if (effects !== null && escrowState !== null && !effects.includes(escrowState)) return stop('INTEGRITY_FAILURE');
           outcome = finalizedNumber >= block ? 'finalized' : deep ? 'confirmed' : 'pending';
         }
-      } else if (latched && hash !== null) {
-        // The anchor of an earlier confirmation disappeared: unlatch and reconcile again later.
-        outcome = 'reorged'; evidence = 'receipt';
+      } else if ((latched || noncanonicalReceipt) && hash !== null) {
+        // The anchor of an earlier confirmation disappeared or the node served a non-canonical receipt for this hash.
+        // Never retire to replaced/dropped from a stale/non-canonical receipt.
+        outcome = intent.state === 'broadcast-unknown' ? 'pending' : 'reorged';
+        evidence = 'receipt';
       } else {
-        const latestCount = BigInt(checked(await read(s => this.#reader.transactionCount(account, 'latest', s)), value => DECIMAL.test(value)));
+        const records = unwrap(await this.#serial(() => this.#journal.list(signal)));
+        successor = (intent.state === 'expired' || intent.state === 'replaced')
+          ? records.find(other => other.intentId !== intent.intentId && other.replacementOf === intent.intentId)
+          : undefined;
+        const latestCount = BigInt(checked(await read(s => this.#reader.transactionCount(account, 'latest', s)), isUint256Decimal));
         if (latestCount > nonce) {
           evidence = 'nonce';
-          // A different finalized journal transaction at this exact account/chain/nonce rules out every
-          // hashless action, including restored cancelled releases/refunds. Keeping those as separate
-          // successor-required replacements can otherwise make a funded exit permanently conflict.
-          nonceTakenElsewhere = hash === null && await this.#nonceFinalizedElsewhere(intent, account, nonce, request.chainId, finalizedNumber, read, signal);
-          if (hash !== null) outcome = 'replaced';
-          else if (nonceTakenElsewhere) outcome = conflict ? 'pending' : 'replaced';
-          // An approval without that proof or a recorded hash has no escrow effect to observe.
-          else if (effects === null) outcome = 'pending';
-          else if (escrowState !== null && effects.includes(escrowState)) {
-            // Unknown hash: the nonce was consumed and the escrow shows this intent's effect. Depth is measured on the escrow itself.
-            evidence = 'escrow-effect';
-            const depthBlock = latestNumber - BigInt(this.#policy.confirmations) + 1n;
-            const atFinalized = finalizedHead === null ? null : await read(s => this.#reader.escrowState(intent.binding, finalizedHead.number, s, finalizedHead.hash));
-            const atDepth = depthBlock < 0n ? null : await read(s => this.#reader.escrowState(intent.binding, depthBlock.toString(), s));
-            outcome = atFinalized !== null && effects.includes(atFinalized) ? 'finalized' : atDepth !== null && effects.includes(atDepth) ? 'confirmed' : 'pending';
-          } else outcome = latched ? 'reorged' : conflict ? 'pending' : 'replaced';
+          if (intent.state === 'expired' && successor !== undefined && successor.submission.chain === 'evm' &&
+              successor.submission.nonce === intent.submission.nonce &&
+              (hash !== null || await this.#canonicalSuccessorReceipt(successor, account, nonce, read, signal))) {
+            outcome = 'dropped';
+          } else if (intent.state === 'replaced' && hash === null && successor !== undefined &&
+              await this.#canonicalSuccessorReceipt(successor, account, null, read, signal, true)) {
+            outcome = 'replaced';
+          } else {
+            // A different finalized journal transaction at this exact account/chain/nonce rules out every
+            // hashless action, including restored cancelled releases/refunds. Keeping those as separate
+            // successor-required replacements can otherwise make a funded exit permanently conflict.
+            nonceTakenElsewhere = hash === null && await this.#nonceFinalizedElsewhere(records, intent, account, nonce, request.chainId, finalizedNumber, read, signal);
+            if (hash !== null) outcome = 'replaced';
+            else if (nonceTakenElsewhere) outcome = conflict ? 'pending' : 'replaced';
+            // An approval without that proof or a recorded hash has no escrow effect to observe.
+            else if (effects === null) outcome = 'pending';
+            else if (escrowState !== null && effects.includes(escrowState)) {
+              // Unknown hash: the nonce was consumed and the escrow shows this intent's effect. Depth is measured on the escrow itself.
+              evidence = 'escrow-effect';
+              const depthBlock = latestNumber - BigInt(this.#policy.confirmations) + 1n;
+              const atFinalized = finalizedHead === null ? null : await read(s => this.#reader.escrowState(intent.binding, finalizedHead.number, s, finalizedHead.hash));
+              const atDepth = depthBlock < 0n ? null : await read(s => this.#reader.escrowState(intent.binding, depthBlock.toString(), s,
+                finalizedHead !== null && depthBlock === finalizedNumber ? finalizedHead.hash : undefined));
+              if (finalizedNumber >= depthBlock && depthBlock >= 0n && atFinalized !== null && !effects.includes(atFinalized) && atDepth !== null && effects.includes(atDepth)) {
+                return stop('INTEGRITY_FAILURE');
+              }
+              outcome = atFinalized !== null && effects.includes(atFinalized) ? 'finalized' : atDepth !== null && effects.includes(atDepth) ? 'confirmed' : 'pending';
+            } else outcome = latched ? 'reorged' : conflict ? 'pending' : 'replaced';
+          }
         } else if (latched) {
           // Confirmed by escrow effect earlier, but the nonce is unused again: the inclusion was reorganized away.
           outcome = 'reorged'; evidence = 'nonce';
         } else {
           evidence = 'nonce';
           const knownHash = hash;
-          const inPool = knownHash === null ? null : await read(s => this.#reader.transaction(knownHash, s));
-          const pendingCount = BigInt(checked(await read(s => this.#reader.transactionCount(account, 'pending', s)), value => DECIMAL.test(value)));
+          const rawInPool = knownHash === null ? null : await read(s => this.#reader.transaction(knownHash, s));
+          const inPool = rawInPool === null ? null : readTransaction(rawInPool);
+          if (inPool !== null && knownHash !== null) {
+            if (inPool.hash !== knownHash || lower(inPool.from) !== account || inPool.to === null || lower(inPool.to) !== request.to ||
+              BigInt(inPool.nonce) !== nonce || lower(inPool.input) !== request.data || inPool.value !== request.value) {
+              return stop('INTEGRITY_FAILURE');
+            }
+            if (inPool.blockNumber !== null && BigInt(inPool.blockNumber) <= latestNumber) {
+              return stop('INTEGRITY_FAILURE');
+            }
+          }
+          const pendingCount = BigInt(checked(await read(s => this.#reader.transactionCount(account, 'pending', s)), isUint256Decimal));
           const expired = latestNumber >= BigInt(request.preparedAtBlock) + BigInt(this.#policy.dropAfterBlocks);
-          outcome = inPool === null && pendingCount <= nonce && expired ? 'dropped' : 'pending';
+          if (intent.state === 'expired' && inPool === null && expired && pendingCount > nonce && successor !== undefined &&
+              successor.submission.chain === 'evm' && successor.submission.nonce === intent.submission.nonce &&
+              await this.#pendingSuccessorInPool(successor, account, nonce, latestNumber, read)) {
+            outcome = 'dropped';
+          } else {
+            outcome = inPool === null && pendingCount <= nonce && expired ? 'dropped' : 'pending';
+          }
         }
       }
       if (conflict && (outcome === 'confirmed' || outcome === 'finalized' || latched)) { outcome = 'reorged'; evidence = 'authority-conflict'; }
@@ -425,7 +610,7 @@ class EvmLifecycle implements EvmTxLifecycle {
       let target: Intent['state'] | null = outcome === 'pending' ? (hash !== null ? 'pending' : null) : outcome === 'confirmed' ? 'confirmed' : outcome === 'finalized' ? 'finalized' :
         outcome === 'replaced' ? 'replaced' : outcome === 'dropped' ? 'expired' : outcome === 'reverted' ? 'failed' : outcome === 'reorged' ? 'reorged' : null;
       // Proven never included and never able to be: a settled, released state rather than a successor-awaiting one.
-      if (nonceTakenElsewhere && !conflict) target = 'failed';
+      if (nonceTakenElsewhere && !conflict && !(successor !== undefined && (intent.state === 'expired' || intent.state === 'replaced'))) target = 'failed';
       // The recorded terminal label is not proof after restoration (or a later native contradiction).
       if (TERMINAL.includes(intent.state) && target !== intent.state) { target = 'reorged'; outcome = 'reorged'; }
       const authorize = async (value: Intent): Promise<void> => {
@@ -446,29 +631,81 @@ class EvmLifecycle implements EvmTxLifecycle {
       await authorize(written); return done(outcome, written, escrowState, evidence);
     }, 'UNAVAILABLE');
   }
+  async #canonicalSuccessorReceipt(successor: Intent, account: string, requiredNonce: bigint | null,
+    read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>, signal: AbortSignal, requireSuccess = false): Promise<boolean> {
+    if (successor.submission.chain !== 'evm' || successor.submission.hash === null || successor.submission.nonce === null ||
+      !isUint256Decimal(successor.submission.nonce)) return false;
+    if (requiredNonce !== null && BigInt(successor.submission.nonce) !== requiredNonce) return false;
+    let req: EvmPreparedRequest;
+    try { req = parsePreparedRequest(successor.preparedRequest); } catch { return false; }
+    if (lower(req.from) !== account) return false;
+    const succHash = successor.submission.hash;
+    const rawReceipt = await read(s => this.#reader.receipt(succHash, s));
+    if (rawReceipt === null) return false;
+    const succReceipt = readReceipt(rawReceipt);
+    if (succReceipt.transactionHash !== succHash || (requireSuccess && succReceipt.status !== 'success')) return false;
+    if (succReceipt.from !== undefined && lower(succReceipt.from) !== account) return false;
+    if (succReceipt.to !== undefined && (succReceipt.to === null || lower(succReceipt.to) !== req.to)) return false;
+    if (await read(s => this.#reader.blockHashAt(succReceipt.blockNumber, s)) !== succReceipt.blockHash) return false;
+    const rawTx = await read(s => this.#reader.transaction(succHash, s));
+    if (rawTx === null) return false;
+    const succTx = readTransaction(rawTx);
+    if (succTx.blockNumber !== succReceipt.blockNumber || succTx.hash !== succHash || lower(succTx.from) !== account ||
+      succTx.to === null || lower(succTx.to) !== req.to || BigInt(succTx.nonce) !== BigInt(successor.submission.nonce) ||
+      lower(succTx.input) !== req.data || succTx.value !== req.value) return false;
+    if (succTx.blockHash !== undefined && (succTx.blockHash === null || lower(succTx.blockHash) !== succReceipt.blockHash)) return false;
+    if (succTx.transactionIndex !== undefined && (succTx.transactionIndex === null ||
+      (succReceipt.transactionIndex !== undefined && succTx.transactionIndex !== succReceipt.transactionIndex))) return false;
+    return true;
+  }
+  async #pendingSuccessorInPool(successor: Intent, account: string, nonce: bigint, latestNumber: bigint,
+    read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>): Promise<boolean> {
+    if (successor.submission.chain !== 'evm' || successor.submission.nonce === null || !isUint256Decimal(successor.submission.nonce) ||
+      BigInt(successor.submission.nonce) !== nonce) return false;
+    let req: EvmPreparedRequest;
+    try { req = parsePreparedRequest(successor.preparedRequest); } catch { return false; }
+    if (lower(req.from) !== account) return false;
+    if (successor.submission.hash === null) return successor.state === 'broadcast-unknown';
+    const succHash = successor.submission.hash;
+    const rawTx = await read(s => this.#reader.transaction(succHash, s));
+    if (rawTx === null) return false;
+    const succTx = readTransaction(rawTx);
+    if (succTx.blockNumber !== null && BigInt(succTx.blockNumber) <= latestNumber) return stop('INTEGRITY_FAILURE');
+    return succTx.hash === succHash && lower(succTx.from) === account && succTx.to !== null && lower(succTx.to) === req.to &&
+      BigInt(succTx.nonce) === nonce && lower(succTx.input) === req.data && succTx.value === req.value;
+  }
   /**
    * True when another journal intent of the same account and chain recorded a hash at `nonce` whose transaction is
    * canonical and at or below the finalized head. One nonce is one transaction, so `intent` can never be included.
    * Restored records lose never-sent proof (new profile ID); this native check keeps them from vetoing later exits.
    */
-  async #nonceFinalizedElsewhere(intent: Intent, account: string, nonce: bigint, chainId: string, finalizedNumber: bigint,
-    read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>, signal: AbortSignal): Promise<boolean> {
+  async #nonceFinalizedElsewhere(records: readonly Intent[], intent: Intent, account: string, nonce: bigint, chainId: string, finalizedNumber: bigint,
+    read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>, _signal: AbortSignal): Promise<boolean> {
     if (finalizedNumber < 0n) return false;
-    const records = unwrap(await this.#serial(() => this.#journal.list(signal)));
     for (const other of records) {
-      if (other.intentId === intent.intentId || other.submission.chain !== 'evm' || other.submission.hash === null ||
-        other.submission.nonce === null || BigInt(other.submission.nonce) !== nonce) continue;
+      if (other.intentId === intent.intentId || other.binding.chain !== 'evm' || other.binding.networkId !== intent.binding.networkId ||
+        other.submission.chain !== 'evm' || other.submission.hash === null || other.submission.nonce === null ||
+        !isUint256Decimal(other.submission.nonce) || BigInt(other.submission.nonce) !== nonce) continue;
       let otherRequest: EvmPreparedRequest;
       try { otherRequest = parsePreparedRequest(other.preparedRequest); } catch { continue; }
       if (otherRequest.chainId !== chainId || lower(otherRequest.from) !== account) continue;
       const otherHash = other.submission.hash;
-      const receipt = await read(s => this.#reader.receipt(otherHash, s));
-      if (receipt === null || receipt.transactionHash !== otherHash || !DECIMAL.test(receipt.blockNumber) || !HASH.test(receipt.blockHash) ||
-        BigInt(receipt.blockNumber) > finalizedNumber) continue;
+      const rawReceipt = await read(s => this.#reader.receipt(otherHash, s));
+      if (rawReceipt === null) continue;
+      const receipt = readReceipt(rawReceipt);
+      if (receipt.transactionHash !== otherHash || BigInt(receipt.blockNumber) > finalizedNumber ||
+        (receipt.from !== undefined && lower(receipt.from) !== account) ||
+        (receipt.to !== undefined && (receipt.to === null || lower(receipt.to) !== otherRequest.to))) continue;
       const receiptBlock = receipt.blockNumber;
       if (await read(s => this.#reader.blockHashAt(receiptBlock, s)) !== receipt.blockHash) continue;
-      const tx = await read(s => this.#reader.transaction(otherHash, s));
-      if (tx === null || tx.blockNumber !== receiptBlock || tx.hash !== otherHash || lower(tx.from) !== account || !DECIMAL.test(tx.nonce) || BigInt(tx.nonce) !== nonce) continue;
+      const rawTx = await read(s => this.#reader.transaction(otherHash, s));
+      if (rawTx === null) continue;
+      const tx = readTransaction(rawTx);
+      if (tx.blockNumber !== receiptBlock || tx.hash !== otherHash || lower(tx.from) !== account ||
+        tx.to === null || lower(tx.to) !== otherRequest.to || lower(tx.input) !== otherRequest.data || tx.value !== otherRequest.value ||
+        BigInt(tx.nonce) !== nonce ||
+        (tx.blockHash !== undefined && (tx.blockHash === null || lower(tx.blockHash) !== receipt.blockHash)) ||
+        (tx.transactionIndex !== undefined && (tx.transactionIndex === null || (receipt.transactionIndex !== undefined && tx.transactionIndex !== receipt.transactionIndex)))) continue;
       return true;
     }
     return false;
@@ -484,8 +721,9 @@ class EvmLifecycle implements EvmTxLifecycle {
    */
   async #expirePrepared(intent: Intent, signal: AbortSignal): Promise<Intent | null> {
     const request = parsePreparedRequest(intent.preparedRequest);
-    if (await this.#read(signal, s => this.#reader.chainId(s)) !== request.chainId) return stop('WRONG_CHAIN');
-    const latest = checked(await this.#read(signal, s => this.#reader.head('latest', s)), isBlock) ?? stop('UNAVAILABLE');
+    const chainId = checked(await this.#read(signal, s => this.#reader.chainId(s)), isUint256Decimal);
+    if (chainId !== request.chainId) return stop('WRONG_CHAIN');
+    const latest = readBlock(await this.#read(signal, s => this.#reader.head('latest', s))) ?? stop('UNAVAILABLE');
     if (BigInt(latest.number) < BigInt(request.preparedAtBlock) + BigInt(this.#policy.dropAfterBlocks)) return null;
     const cancelled = await this.#serial(() => this.#journal.observe(intent.intentId, { state: 'failed', hash: null, from: 'prepared' }));
     if (!cancelled.ok && cancelled.error.code !== 'CONFLICT') return stop(cancelled.error.code);

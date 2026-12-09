@@ -141,3 +141,57 @@ test('an expected finalized block hash cannot be replaced by another header at t
   assert.equal(result.ok,false);assert.equal(result.error.code,'INTEGRITY_FAILURE');
   assert.equal(p.calls.includes('eth_call'),false,'mismatched finality anchor is rejected before state access');
 });
+
+test('transaction and receipt reject mismatched hashes, inconsistent mining metadata, and invalid optional fields', async () => {
+  const otherHash = `0x${'99'.repeat(32)}`, otherAddr = `0x${'77'.repeat(20)}`;
+  const badTxs = [
+    { hash: otherHash, from: A, to: ESCROW, nonce: '0x5', input: '0x', value: '0x0', blockNumber: null },
+    { hash: H, from: A, to: ESCROW, nonce: '0x5', input: '0x', value: '0x0', blockNumber: null, blockHash: H },
+    { hash: H, from: A, to: ESCROW, nonce: '0x5', input: '0x', value: '0x0', blockNumber: null, transactionIndex: '0x0' },
+    { hash: H, from: A, to: ESCROW, nonce: '0x5', input: '0x', value: '0x0', blockNumber: '0xf', blockHash: null },
+    { hash: H, from: A, to: ESCROW, nonce: '0x5', input: '0x', value: '0x0', blockNumber: '0xf', transactionIndex: null },
+    { hash: H, from: A, to: ESCROW, nonce: '0x5', input: '0x', value: '0x0', blockNumber: '0xf', blockHash: '0xbad' },
+    { hash: H, from: A, to: ESCROW, nonce: '0x5', input: '0x', value: '0x0', blockNumber: '0xf', transactionIndex: '0x01' },
+  ];
+  for (const tx of badTxs) {
+    const r = await createEip1193ChainReader({ request: provider({ eth_getTransactionByHash: tx }).request, escrow: ESCROW }).transaction(H, signal);
+    assert.equal(r.ok, false, JSON.stringify(tx)); assert.equal(r.error.code, 'INTEGRITY_FAILURE');
+  }
+  const badReceipts = [
+    { transactionHash: otherHash, blockNumber: '0xf', blockHash: H, status: '0x1' },
+    { transactionHash: H, blockNumber: '0xf', blockHash: H, status: '0x1', transactionIndex: null },
+    { transactionHash: H, blockNumber: '0xf', blockHash: H, status: '0x1', transactionIndex: '0x00' },
+    { transactionHash: H, blockNumber: '0xf', blockHash: H, status: '0x1', from: '0xbad' },
+    { transactionHash: H, blockNumber: '0xf', blockHash: H, status: '0x1', to: '0xbad' },
+  ];
+  for (const receipt of badReceipts) {
+    const r = await createEip1193ChainReader({ request: provider({ eth_getTransactionReceipt: receipt }).request, escrow: ESCROW }).receipt(H, signal);
+    assert.equal(r.ok, false, JSON.stringify(receipt)); assert.equal(r.error.code, 'INTEGRITY_FAILURE');
+  }
+  const fullReader = createEip1193ChainReader({ request: provider({
+    eth_getTransactionByHash: { hash: H, from: A, to: ESCROW, nonce: '0x5', input: '0x', value: '0x0', blockNumber: '0xf', blockHash: H, transactionIndex: '0x2' },
+    eth_getTransactionReceipt: { transactionHash: H, blockNumber: '0xf', blockHash: H, status: '0x1', transactionIndex: '0x2', from: A, to: ESCROW },
+  }).request, escrow: ESCROW });
+  assert.deepEqual((await fullReader.transaction(H, signal)).value, { hash: H, from: A, to: ESCROW, nonce: '5', input: '0x', value: '0', blockNumber: '15', blockHash: H, transactionIndex: '2' });
+  assert.deepEqual((await fullReader.receipt(H, signal)).value, { transactionHash: H, blockNumber: '15', blockHash: H, status: 'success', transactionIndex: '2', from: A, to: ESCROW });
+  void otherAddr;
+});
+
+test('reader rejects oversized uint256 decimals, invalid tags, zero escrow, arrays, and hostile proxy RPC returns', async () => {
+  assert.throws(() => createEip1193ChainReader({ request: provider().request, escrow: `0x${'0'.repeat(40)}` }));
+  const r = createEip1193ChainReader({ request: provider().request, escrow: ESCROW });
+  assert.equal((await r.blockHashAt((1n << 256n).toString(), signal)).error.code, 'INVALID_INPUT');
+  assert.equal((await r.head('earliest', signal)).error.code, 'INVALID_INPUT');
+  assert.equal((await r.transactionCount(A, 'earliest', signal)).error.code, 'INVALID_INPUT');
+  const hostileProxy = new Proxy({}, {
+    getPrototypeOf() { throw new Error('SECRET proxy'); },
+    getOwnPropertyDescriptor() { throw new Error('SECRET descriptor'); },
+  });
+  const protoPolluted = JSON.parse(`{"number":"0x1","hash":"${H}","__proto__":{"polluted":true}}`);
+  for (const override of [{ eth_getBlockByNumber: () => hostileProxy }, { eth_getBlockByNumber: () => ['0x1'] }, { eth_getBlockByNumber: () => protoPolluted }]) {
+    const res = await createEip1193ChainReader({ request: provider(override).request, escrow: ESCROW }).head('latest', signal);
+    assert.equal(res.ok, false); assert.equal(res.error.code, 'INTEGRITY_FAILURE');
+    assert.doesNotMatch(JSON.stringify(res), /SECRET/);
+  }
+});
+
