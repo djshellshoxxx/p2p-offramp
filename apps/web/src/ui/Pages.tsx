@@ -8,7 +8,7 @@ import { DiagnosticsPanel } from './DiagnosticsPanel.tsx';
 import { RecoveryReferencesPanel } from './RecoveryReferencesPanel.tsx';
 import { BackupVerificationForm } from './BackupVerificationForm.tsx';
 import { RetentionPreviewPanel } from './RetentionPreviewPanel.tsx';
-import { PrivacyStatusPanel } from './PrivacyStatusPanel.tsx';
+import { PrivacyStatusPanel, type SettingsEndpointSource } from './PrivacyStatusPanel.tsx';
 import { SignedUpdatePanel } from './SignedUpdatePanel.tsx';
 import type { AssetUpdateController } from '../../../../packages/security/update-view.ts';
 import { localeStore, type BundledLocaleStore } from './locale/runtime.ts';
@@ -87,10 +87,10 @@ export function Recovery({ services, onOpenRestored }: { readonly services: AppS
   </>;
 }
 
-export function Settings({ diagnostics = null, services = null, scope, updates = null }: { readonly diagnostics?: Diagnostics | null; readonly services?: AppServices | null; readonly scope?: number; readonly updates?: AssetUpdateController | null }) {
+export function Settings({ endpoints = null, diagnostics = null, services = null, scope, updates = null }: { readonly endpoints?: SettingsEndpointSource | null; readonly diagnostics?: Diagnostics | null; readonly services?: AppServices | null; readonly scope?: number; readonly updates?: AssetUpdateController | null }) {
   return <><p className="lead">{m.settingsIntro}</p>
     <section className="plain-section" aria-labelledby="privacy-title"><h2 id="privacy-title">{m.privacyTitle}</h2><p>{m.privacyHelp}</p></section>
-    <PrivacyStatusPanel services={services} {...(scope === undefined ? {} : { scope })} />
+    <PrivacyStatusPanel endpoints={endpoints} services={services} {...(scope === undefined ? {} : { scope })} />
     <RetentionPreviewPanel services={services} />
     <section className="plain-section" aria-labelledby="trust-title"><h2 id="trust-title">{m.trustTitle}</h2><p>{m.trustHelp}</p></section>
     <SignedUpdatePanel controller={updates} />
