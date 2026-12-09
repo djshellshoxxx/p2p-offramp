@@ -9,7 +9,7 @@ export function checked<T>(work:()=>T):CoreResult<T>{try{return Object.freeze({o
   return Object.freeze({ok:false,error:createCoreError(code,{operationId:createOperationId(),readOnly:true})});}}
 export function unverified<T>(data:T):UnverifiedInput<T>{return Object.freeze({kind:'unverified-proof-input',data,compatibilityAvailable:false,sourceAuthenticated:false,semanticCoverage:false,proofVerified:false,receiptAuthority:false,economicPreparationAllowed:false});}
 export function record(input:unknown,required:readonly string[],optional:readonly string[]=[]):Record<string,unknown>{
-  if(typeof input!=='object'||input===null||![Object.prototype,null].includes(Object.getPrototypeOf(input)))return reject();
+  if(typeof input!=='object'||input===null||Array.isArray(input)||![Object.prototype,null].includes(Object.getPrototypeOf(input)))return reject();
   const keys=Reflect.ownKeys(input),allowed=[...required,...optional];
   if(keys.length>allowed.length||keys.some(key=>typeof key!=='string'||!allowed.includes(key)))return reject();
   const out:Record<string,unknown>=Object.create(null);
@@ -17,7 +17,7 @@ export function record(input:unknown,required:readonly string[],optional:readonl
     if(!d.enumerable||!('value'in d))return reject();out[key]=d.value;}
   return out;
 }
-export function integer(input:unknown,max:number):number{return typeof input==='number'&&Number.isSafeInteger(input)&&input>=0&&input<=max?input:reject();}
+export function integer(input:unknown,max:number):number{return typeof input==='number'&&Number.isSafeInteger(input)&&!Object.is(input,-0)&&input>=0&&input<=max?input:reject();}
 const encoder=new TextEncoder(),decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
 export function text(input:unknown,max:number,nonempty=true):string{
   if(typeof input!=='string'||input.length>max||nonempty&&!input.length)return reject();

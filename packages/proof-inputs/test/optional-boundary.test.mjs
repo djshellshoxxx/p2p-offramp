@@ -9,6 +9,8 @@ import { dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { inspectImportBoundaries } from '../../../scripts/check-import-boundaries.mjs';
+import { OPTIONAL_PACKAGE_NAMES, isOptionalPackagePath } from '../../../scripts/lib/optional-packages.mjs';
+import { assertModuleAdmitted } from '../../../apps/web/scripts/static-build-plugin.mjs';
 
 const PKG = 'proof-inputs';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -85,6 +87,30 @@ test(`proof-inputs: the scanner detects relative, bare, re-export, dynamic and r
   };
   assert.equal(offendingConfigs(Object.keys(configs), file => configs[file]).length, 3);
   assert.deepEqual(offendingConfigs(['tsconfig.json'], () => `{"include":["packages/*/src/**/*.ts"]}`), [], 'the generic typecheck glob does not name the package');
+});
+
+test(`proof-inputs: shared optional-package registry and core build-admission guard reject all profiles`, () => {
+  assert.ok(OPTIONAL_PACKAGE_NAMES.includes(PKG), 'OPTIONAL_PACKAGE_NAMES includes proof-inputs');
+  for (const variant of [
+    `${PKG_DIR}/index.ts`,
+    `${PKG_DIR}/src/parsers.ts`,
+    `Packages/Proof-Inputs/index.ts`,
+    `${PKG_DIR}?raw`,
+    `${PKG_DIR}#fragment`,
+    `packages%2F${PKG}%2Findex.ts`,
+    `packages\\${PKG}\\index.ts`,
+    `apps/web/src/../../${PKG_DIR}/index.ts`,
+    `node_modules/fixture/${PKG_DIR}/index.ts`,
+  ]) {
+    assert.equal(isOptionalPackagePath(variant), true, `isOptionalPackagePath must match ${variant}`);
+  }
+  assert.equal(isOptionalPackagePath('packages/domain/src/proof-inputs.ts'), false, 'similarly named core files remain distinct');
+  for (const [evm, solana] of [[false, false], [true, false], [false, true]]) {
+    for (const worker of [false, true]) {
+      assert.throws(() => assertModuleAdmitted(`${PKG_DIR}/index.ts`, evm, solana, worker), { message: 'NON_CORE_MODULE' });
+      assert.throws(() => assertModuleAdmitted(`${PKG_DIR}/src/parsers.ts`, evm, solana, worker), { message: 'NON_CORE_MODULE' });
+    }
+  }
 });
 
 test(`proof-inputs: the import-boundary checker rejects the package from the default app graph`, async () => {

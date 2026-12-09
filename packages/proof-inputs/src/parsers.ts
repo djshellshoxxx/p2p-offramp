@@ -20,6 +20,7 @@ function hostname(input:unknown):string{
 function origin(input:unknown):string{
   const value=text(input,512);let url:URL;try{url=new URL(value);}catch{return reject();}
   if(url.protocol!=='https:'||url.origin!==value||url.username||url.password||url.pathname!=='/'||url.search||url.hash)return reject();
+  if(url.port!==''&&(!/^[1-9][0-9]{0,4}$/.test(url.port)||Number(url.port)>65535))return reject();
   hostname(url.hostname);return value;
 }
 function bindingEqual(a:ProofRequest['binding'],b:ProofRequest['binding']):boolean{
@@ -56,7 +57,7 @@ export function createProofInputParsers(options:unknown=undefined):CoreResult<Pr
   const witness=(input:unknown):ReceiptWitness=>{
     const r=record(input,witnessKeys),v=one(r.v),sourcePolicyId=id(r.sourcePolicyId),parserVersion=id(r.parserVersion);
     const rawAmount=text(r.rawAmount,512),currency=text(r.currency,512),rawStatus=text(r.rawStatus,512),rawTimestamp=text(r.rawTimestamp,512),beneficiary=text(r.beneficiary,256),reference=text(r.reference,256);
-    const spanInput=r.fieldSpans;if(typeof spanInput!=='object'||spanInput===null||![Object.prototype,null].includes(Object.getPrototypeOf(spanInput)))return reject();
+    const spanInput=r.fieldSpans;if(typeof spanInput!=='object'||spanInput===null||Array.isArray(spanInput)||![Object.prototype,null].includes(Object.getPrototypeOf(spanInput)))return reject();
     const spanKeys=Reflect.ownKeys(spanInput);if(spanKeys.length>16)return reject('LIMIT_EXCEEDED');
     const fieldSpans:Record<string,Readonly<{start:number;end:number}>>=Object.create(null);let idBytes=0;
     for(const key of spanKeys){const name=id(key),d=Object.getOwnPropertyDescriptor(spanInput,name);if(!d||!d.enumerable||!('value'in d))return reject();

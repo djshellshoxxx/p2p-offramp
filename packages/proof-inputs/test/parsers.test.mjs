@@ -119,3 +119,69 @@ test('constructor local bounds only tighten, total witness budget includes all o
  const p=parsers();flags(good(p.parseStatement(statement(),request(),statement())));
  for(const [key,value]of [['currency','EUR'],['minorUnits','2'],['currencyScale',3],['beneficiaryCommitment','other'],['referenceCommitment','other'],['transactionTimeSeconds','1'],['observedAtSeconds','1'],['status','reversed'],['responseCommitment','other'],['parserVersion','parser-other'],['verifierProfileId','verifier-other']])bad(p.parseStatement({...statement(),[key]:value},request(),statement()),'INTEGRITY_FAILURE');
 });
+
+test('integer fields reject negative zero, NaN, Infinity, floats and unsafe integers',()=>{
+ const p=parsers();
+ bad(p.parseStatement({...statement(),currencyScale:-0}));
+ bad(p.parseWitness({...witness(),fieldSpans:{a:{start:-0,end:2}}}));
+ bad(p.parseWitness({...witness(),fieldSpans:{a:{start:0,end:-0}}}));
+ for(const value of [-0,NaN,Infinity,-Infinity,0.5,-1,Number.MAX_SAFE_INTEGER+1]){
+  bad(p.parseStatement({...statement(),currencyScale:value}));
+  bad(p.parseWitness({...witness(),fieldSpans:{a:{start:value,end:2}}}));
+  bad(createProofInputParsers({maxIdBytes:value}));
+  bad(createProofInputParsers({maxOwnedWitnessBytes:value}));
+ }
+});
+
+test('source origin rejects port 0 while accepting canonical nondefault ports',()=>{
+ const p=parsers();
+ bad(p.parseSourcePolicy({...policy(),httpsOrigin:'https://bank.example:0'}));
+ bad(p.parseJson('source-policy',enc.encode(JSON.stringify({...policy(),httpsOrigin:'https://bank.example:0'}))));
+ bad(p.parseSourcePolicy({...policy(),httpsOrigin:'https://bank.example:08443'}));
+ bad(p.parseSourcePolicy({...policy(),httpsOrigin:'https://bank.example:65536'}));
+ good(p.parseSourcePolicy({...policy(),httpsOrigin:'https://bank.example:65535'}));
+});
+
+test('hostile mutated-prototype arrays, Buffers, subclasses, prototype pollution, resizable buffers, and 4-byte UTF-8 spans fail closed',()=>{
+ const p=parsers();
+ const mutatedArr=[];Object.setPrototypeOf(mutatedArr,Object.prototype);
+ bad(p.parseRequest(mutatedArr));
+ bad(p.parseWitness({...witness(),fieldSpans:mutatedArr}));
+ bad(createProofInputParsers(mutatedArr));
+ class SubUint8Array extends Uint8Array {}
+ for(const badBytes of [Buffer.from('{"v":1}'),new SubUint8Array(32)]){
+  bad(p.parseJson('request',badBytes));
+  bad(p.parseWitness({...witness(),authenticatedResponse:badBytes}));
+  bad(p.parseWitness({...witness(),beneficiarySalt:badBytes}));
+  bad(p.parseWitness({...witness(),referenceSalt:badBytes}));
+ }
+ Object.defineProperty(Object.prototype,'enabled',{value:true,configurable:true});
+ try{
+  for(const [name,make] of methods){
+   const out=good(p[name](make()));
+   flags(out);
+   assert.equal(Object.getOwnPropertyDescriptor(out.data,'enabled'),undefined);
+  }
+ }finally{delete Object.prototype.enabled;}
+ const rab=new ArrayBuffer(32,{maxByteLength:64});
+ new Uint8Array(rab).set(new Uint8Array(32).fill(7));
+ const rabView=new Uint8Array(rab,0,16);
+ const wOut=good(p.parseWitness({...witness(),beneficiarySalt:rabView}));
+ rab.resize(0);
+ assert.equal(wOut.data.beneficiarySalt.byteLength,16);
+ assert.equal(wOut.data.beneficiarySalt[0],7);
+ assert.equal(wOut.data.beneficiarySalt.buffer.resizable,false);
+ const emojiBytes=enc.encode('😀a');
+ good(p.parseWitness({...witness(),authenticatedResponse:emojiBytes,fieldSpans:{e:{start:0,end:4},a:{start:4,end:5}}}));
+ for(const badSpan of [{start:0,end:1},{start:0,end:2},{start:0,end:3},{start:1,end:4},{start:2,end:4},{start:3,end:4}]){
+  bad(p.parseWitness({...witness(),authenticatedResponse:emojiBytes,fieldSpans:{e:badSpan}}));
+ }
+ const trapProxy=new Proxy({},{getPrototypeOf(){throw Error('PRIVATE_SECRET');}});
+ bad(p.parseRequest(request(),null));
+ bad(p.parseRequest(request(),trapProxy));
+ bad(p.parseSourceRecord(source(),null));
+ bad(p.parseSourceRecord(source(),trapProxy));
+ bad(p.parseStatement(statement(),null));
+ bad(p.parseStatement(statement(),request(),null));
+ bad(p.parseStatement(statement(),trapProxy));
+});
