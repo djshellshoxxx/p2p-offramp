@@ -201,6 +201,7 @@ test('hostile-rpc-status-and-heights', async () => {
   error(await lie.client.reconcile(lie.trade), 'INTEGRITY_FAILURE');
   assert.equal(stateOf(lie, sent.intentId), 'sent');
 
+  let accessorCalls = 0;
   const cases = {
     'expired height but blockhash still valid': (env, record) => {
       expire(env, record);
@@ -242,7 +243,7 @@ test('hostile-rpc-status-and-heights', async () => {
           ? undefined
           : input.method === 'getSignatureStatuses'
             ? Object.defineProperty({ value: [null] }, 'context', {
-                get: () => assert.fail('getter ran'),
+                get: () => { accessorCalls++; throw new Error('getter ran'); },
                 enumerable: true,
               })
             : undefined;
@@ -256,6 +257,8 @@ test('hostile-rpc-status-and-heights', async () => {
     ok(await env.client.reconcile(env.trade));
     setup(env, onlyRecord(env));
     error(await env.client.reconcile(env.trade), 'INTEGRITY_FAILURE');
+    // A getter's exception can be normalized to the expected error; its invocation must still fail the test.
+    assert.equal(accessorCalls, 0, `${name}: provider getters must not execute`);
     assert.equal(stateOf(env, submission.intentId), 'sent', name);
     assert.equal(sendCount(env), 1, name);
   }
@@ -438,6 +441,34 @@ test('disposal-during-marker-write-preserves-uncertainty-without-broadcast', asy
   const [record] = ok(await restarted.client.recover(restarted.trade));
   assert.equal(record.state, 'sendMarked');
   assert.equal(sendCount(env), 0);
+});
+
+
+test('conflict-on-the-marker-cas-never-broadcasts', async () => {
+  // The journal refuses this client's sendMarked CAS, as it would if another tab had moved the record first.
+  // D9 allows a send only after this client's own marker is durable. The fake commits nothing, so the record
+  // stays `signed`.
+  const env = setupClient('native', {
+    journal: { hooks: { before: record => (record.state === 'sendMarked' ? 'conflict' : undefined) } },
+  });
+  const seller = await connected(env, 'seller');
+  error(await env.client.release(env.trade, seller), 'CONFLICT');
+  // Let anything scheduled after the refusal run before counting sends.
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(sendCount(env), 0, 'no send, even one scheduled after the CONFLICT');
+  assert.equal(onlyRecord(env).state, 'signed');
+  assert.equal(onlyRecord(env).sendMarkedAt, null);
+  const markerWrites = env.journalFake.writes.filter(state => state === 'sendMarked');
+  assert.equal(markerWrites.length, 1, 'one marker attempt, no retry');
+  // Recovery cancels the never-marked intent without sending it; only a fresh intent is ever broadcast.
+  env.journalFake.hooks.before = undefined;
+  const [record] = ok(await env.client.recover(env.trade));
+  assert.equal(record.state, 'cancelled');
+  assert.equal(record.sendMarkedAt, null);
+  assert.equal(sendCount(env), 0, 'recovery never sends the conflicted intent');
+  const again = ok(await env.client.release(env.trade, await connected(env, 'seller')));
+  assert.equal(again.state, 'sent');
+  assert.equal(sendCount(env), 1, 'only the fresh intent was broadcast');
 });
 
 
