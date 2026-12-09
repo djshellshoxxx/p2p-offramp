@@ -359,3 +359,49 @@ test('an uncertain migration commit consumes its review and reopening discovers 
   assert.equal((await state(resumed)).entries[0].record.state, 'cancelled');
   assert.equal(sends(env), 0);
 });
+
+test('direct actions snapshot options synchronously and reject option getters, extra keys, and prototypes',
+  async t => {
+  const s = await setup(t);
+  const terms = makeTerms('native', { seller: SELLER.address, buyer: BUYER.address });
+  const lamports = Number(terms.amountBaseUnits) + 1_000_000;
+  const env = client(t, s, { terms, clusterOptions: { world: { escrow: { state: 2, paid: 0 }, lamports } } });
+  const buyer = await connected(env, 'buyer'), seller = await connected(env, 'seller');
+  const payoutOpts = { createAta: false, maxRentTopUpLamports: '0' };
+  const pendingPayout = env.client.payout(env.trade, buyer, payoutOpts);
+  payoutOpts.maxRentTopUpLamports = '5000000';
+  payoutOpts.createAta = true;
+  error(await pendingPayout, 'LIMIT_EXCEEDED');
+
+  const splTerms = makeTerms('spl', { seller: SELLER.address, buyer: BUYER.address });
+  const splEnv = client(t, s, { terms: splTerms, clusterOptions: { absent: true } });
+  const splSeller = await connected(splEnv, 'seller');
+  const fundOpts = { sellerTokenAccount: undefined };
+  const pendingFund = splEnv.client.fund(splEnv.trade, splSeller, fundOpts);
+  fundOpts.sellerTokenAccount = 'bogus';
+  ok(await pendingFund);
+
+  const rpcCalls = env.cluster.calls.length, writes = s.store.writes;
+  let hits = 0;
+  const getter = name => Object.defineProperty({}, name, {
+    enumerable: true, get() { hits++; return undefined; },
+  });
+  const proto = Object.create({
+    createAta: false, maxRentTopUpLamports: '0', sellerTokenAccount: undefined, rebuildOf: undefined,
+  });
+  for (const bad of [getter('maxRentTopUpLamports'), { extra: 1 }, proto]) {
+    error(await env.client.payout(env.trade, buyer, bad), 'INVALID_INPUT');
+  }
+  for (const bad of [getter('sellerTokenAccount'), { extra: 1 }, proto]) {
+    error(await env.client.fund(env.trade, seller, bad), 'INVALID_INPUT');
+  }
+  for (const action of ['release', 'refund']) {
+    for (const bad of [getter('unexpected'), { extra: 1 }, proto]) {
+      error(await env.client[action](env.trade, seller, bad), 'INVALID_INPUT');
+    }
+  }
+  assert.equal(hits, 0);
+  assert.equal(env.cluster.calls.length, rpcCalls);
+  assert.equal(s.store.writes, writes);
+});
+

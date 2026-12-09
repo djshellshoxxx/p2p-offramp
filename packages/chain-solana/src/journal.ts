@@ -18,7 +18,7 @@ import {
   exactData, isTerminal, parseSolanaIntent, UNKNOWN_ORIGIN, verifyIntentForTrade, type SolanaIntentRecord,
 } from './intent.ts';
 import {
-  identityFromEntry, MAX_INTENTS_PER_TRADE, parseReservationEntries, parseReservationIdentity,
+  arrayLength, identityFromEntry, MAX_INTENTS_PER_TRADE, parseReservationEntries, parseReservationIdentity,
   parseReservationRef, selectRetirementCandidate, type SolanaReservationEntry, type SolanaReservationIdentity,
   type SolanaReservationRef, type SolanaReservedIntent,
 } from './reservation.ts';
@@ -122,16 +122,17 @@ function loadedSnapshot(raw: unknown, trade: BoundSolanaTrade): LoadedIntents {
   const revision = revisionOf(own(raw, 'revision'));
   if (version !== undefined && version !== 2) return fail('UNSUPPORTED_VERSION');
   if (version === 2) {
-    const snapshot = exactData(raw, ['version', 'revision', 'entries']);
+    let snapshot: Record<string, unknown>;
+    try { snapshot = exactData(raw, ['version', 'revision', 'entries']); } catch { return fail('INTEGRITY_FAILURE'); }
     const reservations = parseReservationEntries(snapshot.entries, trade.binding, revision);
     const records = Object.freeze(reservations.map(entry => entry.intent));
     for (const record of records) verifyIntentForTrade(record, trade);
     return Object.freeze({ version: 2, revision, records, reservations });
   }
   const list = own(raw, 'records');
-  if (!Array.isArray(list) || list.length > MAX_INTENTS_PER_TRADE) return fail('INTEGRITY_FAILURE');
+  const length = arrayLength(list, MAX_INTENTS_PER_TRADE);
   const records: SolanaIntentRecord[] = [], ids = new Set<string>();
-  for (let index = 0; index < list.length; index++) {
+  for (let index = 0; index < length; index++) {
     let record: SolanaIntentRecord;
     try { record = parseSolanaIntent(own(list, String(index))); } catch (error) {
       return fail(error instanceof SolanaFailure && error.code === 'UNSUPPORTED_VERSION'

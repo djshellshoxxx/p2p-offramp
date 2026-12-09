@@ -368,3 +368,45 @@ test('all four action heads retain the original timestamp and intent-ID tie orde
     assert.deepEqual(current, head.intent);
   }
 });
+
+test('parseReservationEntries and loadIntents reject array traps, extra properties, prototypes, and malformed entries',
+  async t => {
+  const s = await setup(t), { binding, trade, rows } = await fixture();
+  const mock = value => ({ profileId: () => s.session.profileId, read: async () => ({ ok: true, value }) });
+  const failCode = async fn => assert.rejects(fn, e => e?.name === 'SolanaFailure' && e?.code === 'INTEGRITY_FAILURE');
+  let lengthGets = 0;
+  const trapped = new Proxy([], {
+    get(target, prop, receiver) {
+      if (prop === 'length') { lengthGets++; return 2; }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  await failCode(async () => parseReservationEntries(trapped, binding, 2));
+  await failCode(() => loadIntents(mock({ version: 2, revision: 2, entries: trapped }), trade));
+  const v1Trap = new Proxy([{ extra: 1 }], {
+    get(target, prop, receiver) {
+      if (prop === 'length') lengthGets++;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  await failCode(() => loadIntents(mock({ revision: 1, records: v1Trap }), trade));
+  assert.equal(lengthGets, 0);
+  class SubArray extends Array {}
+  const sub = new SubArray(), extra = [], sparse = new Array(1);
+  extra.extra = 1;
+  const { proxy: revoked, revoke } = Proxy.revocable([], {});
+  revoke();
+  for (const bad of [sub, extra, sparse, revoked]) {
+    await failCode(async () => parseReservationEntries(bad, binding, 1));
+    await failCode(() => loadIntents(mock({ version: 2, revision: 1, entries: bad }), trade));
+    await failCode(() => loadIntents(mock({ revision: 1, records: bad }), trade));
+  }
+  await failCode(() => loadIntents(mock({ version: 2, revision: 1, entries: [], extra: 1 }), trade));
+  await failCode(async () => parseReservationEntries([{}], binding, 2));
+  await failCode(() => loadIntents(mock({ version: 2, revision: 2, entries: [{}] }), trade));
+  await failCode(async () => parseReservationEntries([{
+    generation: 2, intent: { ...rows[0], state: 'bogus' }, replaces: null,
+  }], binding, 2));
+});
+
+

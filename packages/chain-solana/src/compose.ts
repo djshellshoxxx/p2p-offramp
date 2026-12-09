@@ -144,24 +144,35 @@ function captureRebuild(input: unknown): string | SolanaReservationIdentity {
   return parseReservationIdentity(input);
 }
 
-function captureRebuildOption(input: RebuildOption): string | SolanaReservationIdentity | undefined {
+function snapshotOptions(input: unknown, allowed: readonly string[]): Record<string, unknown> {
   try {
-    const descriptor = Object.getOwnPropertyDescriptor(input, 'rebuildOf');
-    if (!descriptor) return undefined;
-    if (!('value' in descriptor)) return fail('INVALID_INPUT');
-    return descriptor.value === undefined ? undefined : captureRebuild(descriptor.value);
+    const keys = Reflect.ownKeys(input as object);
+    if (keys.some(key => typeof key !== 'string' || !allowed.includes(key))) return fail('INVALID_INPUT');
+    return exactData(input, keys as string[]);
   } catch { return fail('INVALID_INPUT'); }
+}
+
+function captureRebuildOption(input: RebuildOption): Readonly<RebuildOption> {
+  const raw = snapshotOptions(input, ['rebuildOf']);
+  const copy: { rebuildOf?: string | SolanaReservationIdentity } = {};
+  if (raw.rebuildOf !== undefined) copy.rebuildOf = captureRebuild(raw.rebuildOf);
+  return Object.freeze(copy);
+}
+
+function fundingOptions(input: FundOptions & RebuildOption): Readonly<FundOptions & RebuildOption> {
+  const raw = snapshotOptions(input, ['sellerTokenAccount', 'rebuildOf']);
+  const copy: { sellerTokenAccount?: string; rebuildOf?: string | SolanaReservationIdentity } = {};
+  if (raw.sellerTokenAccount !== undefined) {
+    if (typeof raw.sellerTokenAccount !== 'string') return fail('INVALID_INPUT');
+    copy.sellerTokenAccount = raw.sellerTokenAccount;
+  }
+  if (raw.rebuildOf !== undefined) copy.rebuildOf = captureRebuild(raw.rebuildOf);
+  return Object.freeze(copy);
 }
 
 /** Capture user review options before the first await; no provider getter or later mutation can change them. */
 function reviewOptions(input: PayoutOptions & RebuildOption): Readonly<PayoutOptions & RebuildOption> {
-  let raw: Record<string, unknown>;
-  try {
-    const keys = Reflect.ownKeys(input);
-    if (keys.some(key => typeof key !== 'string' ||
-        !['createAta', 'maxRentTopUpLamports', 'rebuildOf'].includes(key))) return fail('INVALID_INPUT');
-    raw = exactData(input, keys as string[]);
-  } catch { return fail('INVALID_INPUT'); }
+  const raw = snapshotOptions(input, ['createAta', 'maxRentTopUpLamports', 'rebuildOf']);
   const copy: { createAta?: boolean; maxRentTopUpLamports?: string;
     rebuildOf?: string | SolanaReservationIdentity } = {};
   if (raw.createAta !== undefined) {
@@ -314,12 +325,13 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
     return submitPrepared(trade, session, stored, active);
   }
 
-  function directAction(
-    trade: BoundSolanaTrade, session: SolanaWalletSession, extra: RebuildOption, plan: Planner,
+  function directAction<T extends RebuildOption>(
+    trade: BoundSolanaTrade, session: SolanaWalletSession, extra: T, capture: (input: T) => Readonly<T>,
+    plan: (snapshot: SolanaEscrowSnapshot, options: Readonly<T>) => CoreResult<SolanaMessagePlan>,
   ): Promise<CoreResult<SolanaSubmission>> {
     try {
-      const replacement = captureRebuildOption(extra);
-      return serialized(trade, () => act(trade, session, replacement, plan));
+      const captured = capture(extra);
+      return serialized(trade, () => act(trade, session, captured.rebuildOf, snapshot => plan(snapshot, captured)));
     } catch (error) { return Promise.resolve(failure(codeOf(error))); }
   }
 
@@ -507,13 +519,17 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
     },
     confirm, cancel,
     fund: (trade: BoundSolanaTrade, session: SolanaWalletSession, extra: FundOptions & RebuildOption = {}) =>
-      directAction(trade, session, extra, snapshot => planFund(trade, snapshot, session.role, margins, extra)),
+      directAction(trade, session, extra, fundingOptions,
+        (snapshot, captured) => planFund(trade, snapshot, session.role, margins, captured)),
     release: (trade: BoundSolanaTrade, session: SolanaWalletSession, extra: RebuildOption = {}) =>
-      directAction(trade, session, extra, snapshot => planRelease(trade, snapshot, session.role, margins)),
+      directAction(trade, session, extra, captureRebuildOption,
+        snapshot => planRelease(trade, snapshot, session.role, margins)),
     refund: (trade: BoundSolanaTrade, session: SolanaWalletSession, extra: RebuildOption = {}) =>
-      directAction(trade, session, extra, snapshot => planRefund(trade, snapshot, session.role, margins)),
+      directAction(trade, session, extra, captureRebuildOption,
+        snapshot => planRefund(trade, snapshot, session.role, margins)),
     payout: (trade: BoundSolanaTrade, session: SolanaWalletSession, extra: PayoutOptions & RebuildOption = {}) =>
-      directAction(trade, session, extra, snapshot => planPayout(trade, snapshot, session.role, extra)),
+      directAction(trade, session, extra, reviewOptions,
+        (snapshot, captured) => planPayout(trade, snapshot, session.role, captured)),
     reconcile: (trade: BoundSolanaTrade) => serialized(trade, () => reconcileAll(trade)),
     recover: (trade: BoundSolanaTrade) => serialized(trade, async () => {
       const profile = checkedProfileId(journal), loaded = await loadIntents(journal, trade);

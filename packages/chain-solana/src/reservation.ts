@@ -1,7 +1,7 @@
 /** Bounded, durable native reservation identities. No wallet, storage or random allocation. */
 import { parseIntentId, sameBinding, type TradeBinding } from '../../schemas/index.ts';
 import { parseSolanaBinding } from './bind.ts';
-import { fail } from './codec.ts';
+import { fail, SolanaFailure } from './codec.ts';
 import { exactData, isTerminal, parseSolanaIntent, UNKNOWN_ORIGIN, type SolanaIntentRecord } from './intent.ts';
 
 export const MAX_INTENTS_PER_TRADE = 32;
@@ -55,21 +55,47 @@ export const intentOrder = (a: SolanaIntentRecord, b: SolanaIntentRecord): numbe
 const actionOrder = (a: SolanaIntentRecord, b: SolanaIntentRecord): number =>
   a.createdAt - b.createdAt || intentOrder(a, b);
 
+/** Inspect an array's exact dense length without triggering length getters or accepting subclasses/extra keys. */
+export function arrayLength(input: unknown, max: number): number {
+  try {
+    if (!Array.isArray(input) || Object.getPrototypeOf(input) !== Array.prototype) {
+      return fail('INTEGRITY_FAILURE');
+    }
+    const len = Object.getOwnPropertyDescriptor(input, 'length');
+    if (!len || !('value' in len) || typeof len.value !== 'number' || !Number.isSafeInteger(len.value) ||
+        len.value < 0 || len.value > max || Reflect.ownKeys(input).length !== len.value + 1) {
+      return fail('INTEGRITY_FAILURE');
+    }
+    return len.value;
+  } catch (error) {
+    if (error instanceof SolanaFailure) throw error;
+    return fail('INTEGRITY_FAILURE');
+  }
+}
+
 /** Parse wrappers and the complete predecessor graph; migration generations need not be chronological. */
 export function parseReservationEntries(
   input: unknown, binding: TradeBinding, revision: number
 ): readonly SolanaReservationEntry[] {
-  if (!Array.isArray(input) || input.length > MAX_INTENTS_PER_TRADE || revision < 1 ||
-      !Number.isSafeInteger(revision) || (input.length === 0 && revision !== 1)) {
+  const length = arrayLength(input, MAX_INTENTS_PER_TRADE);
+  if (revision < 1 || !Number.isSafeInteger(revision) || (length === 0 && revision !== 1)) {
     return fail('INTEGRITY_FAILURE');
   }
   const entries: SolanaReservationEntry[] = [], generations = new Set<number>();
-  for (let index = 0; index < input.length; index++) {
-    const field = Object.getOwnPropertyDescriptor(input, String(index));
-    if (!field || !('value' in field)) return fail('INTEGRITY_FAILURE');
-    const raw = exactData(field.value, ['generation', 'intent', 'replaces']);
-    const generation = reservationGeneration(raw.generation), intent = parseSolanaIntent(raw.intent);
-    const replaces = raw.replaces === null ? null : parseReservationRef(raw.replaces);
+  for (let index = 0; index < length; index++) {
+    let raw: Record<string, unknown>, generation: number, intent: SolanaIntentRecord;
+    let replaces: SolanaReservationRef | null;
+    try {
+      const field = Object.getOwnPropertyDescriptor(input, String(index));
+      if (!field || !('value' in field)) return fail('INTEGRITY_FAILURE');
+      raw = exactData(field.value, ['generation', 'intent', 'replaces']);
+      generation = reservationGeneration(raw.generation);
+      intent = parseSolanaIntent(raw.intent);
+      replaces = raw.replaces === null ? null : parseReservationRef(raw.replaces);
+    } catch (error) {
+      if (error instanceof SolanaFailure && error.code === 'UNSUPPORTED_VERSION') throw error;
+      return fail('INTEGRITY_FAILURE');
+    }
     if (generation > revision || generations.has(generation) || !sameBinding(intent.binding, binding) ||
         (index > 0 && intentOrder(entries[index - 1]!.intent, intent) >= 0) ||
         (intent.replacementOf === null) !== (replaces === null) ||
@@ -103,7 +129,8 @@ export function eligibleForRetirement(
   if (!entries.includes(entry) || !/^[0-9a-f]{32}$/.test(profileId) || profileId === UNKNOWN_ORIGIN ||
       record.originProfileId !== profileId || record.state !== 'cancelled' || record.signature !== null ||
       record.sendMarkedAt !== null || record.outcome !== null || record.replacementOf !== null ||
-      entry.replaces !== null || entries.some(candidate => candidate.intent.replacementOf === record.intentId))
+      entry.replaces !== null || entries.some(candidate =>
+        candidate.intent.replacementOf === record.intentId || candidate.replaces?.intentId === record.intentId))
     return false;
   const latest = entries.filter(candidate => candidate.intent.action === record.action)
     .map(candidate => candidate.intent).sort(actionOrder).at(-1);
