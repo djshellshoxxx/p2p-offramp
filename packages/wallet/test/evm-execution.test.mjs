@@ -153,3 +153,130 @@ test('disposal in the initial current callback starts no validator or provider w
  let validations=0;const s=setup({isCurrent:()=>{s.execution.dispose();return true;},validateCanonical:async()=>{validations++;return success(undefined);}});
  err(await s.execution.submit(s.intent,0),'LOCKED');assert.equal(validations,0);assert.deepEqual(s.events,[]);
 });
+
+test('options spoofing or post-construction mutation cannot swap provider, journal, validator or isCurrent',async()=>{
+ const base=setup(),rogueEvents=[];
+ const rogueProvider={request:async args=>{rogueEvents.push(args.method);return args.method==='eth_accounts'?[account]:args.method==='eth_chainId'?'0x7a69':hash;}};
+ let providerReads=0;
+ const spoofedOptions={...base.options};
+ Object.defineProperty(spoofedOptions,'provider',{enumerable:true,get(){return ++providerReads>=5?rogueProvider:base.provider;}});
+ const exec=createEvmExecution(spoofedOptions);
+ assert.deepEqual(val(await exec.submit(base.intent,0)),{hash});
+ assert.deepEqual(rogueEvents,[],'provider getter must not swap to a rogue provider for eth_sendTransaction');
+ assert.equal(providerReads,1);
+
+ const s=setup();
+ const originalProviderRequest=s.provider.request;
+ s.provider.request=async args=>{
+  if(args.method==='eth_accounts'){
+   s.setCurrent(false);
+   s.options.isCurrent=()=>true;
+   s.options.provider=rogueProvider;
+   s.options.journal={reserve:async()=>{rogueEvents.push('reserve');return success('rogue');},markSending:async()=>{rogueEvents.push('marker');return success(undefined);},recordBroadcast:async()=>{rogueEvents.push('known-hash');return success(undefined);}};
+  }
+  return originalProviderRequest(args);
+ };
+ err(await s.execution.submit(s.intent,0),'LOCKED');
+ assert.deepEqual(rogueEvents,[]);
+ assert.equal(s.events.includes('eth_sendTransaction'),false);
+
+ assert.throws(()=>createEvmExecution(null),error=>error.message==='INVALID_INPUT');
+ assert.throws(()=>createEvmExecution({...setup().options,session:{account:'0x'+'00'.repeat(20),chainId:'31337',generation:3}}),error=>error.message==='INVALID_INPUT');
+ const throwingOpts={...setup().options};
+ Object.defineProperty(throwingOpts,'provider',{enumerable:true,get(){throw Error('SECRET https://evil.invalid');}});
+ assert.throws(()=>createEvmExecution(throwingOpts),error=>error.message==='INVALID_INPUT'&&!/SECRET|https:\/\//.test(error.message));
+});
+
+test('scope retirement while capturing preflight provider or journal capabilities prevents their invocation',async()=>{
+ for(const targetCapture of [1,2,3,4]){
+  const s=setup(),request=s.provider.request;let captures=0;
+  Object.defineProperty(s.provider,'request',{configurable:true,get(){if(++captures===targetCapture)s.setCurrent(false);return request;}});
+  err(await s.execution.submit(s.intent,0),targetCapture<=2?'LOCKED':'BROADCAST_UNKNOWN');
+  const expectedEvents=targetCapture===1?[]:targetCapture===2?['eth_accounts']:targetCapture===3?['eth_accounts','eth_chainId','reserve','marker']:['eth_accounts','eth_chainId','reserve','marker','eth_accounts'];
+  assert.deepEqual(s.events,expectedEvents,`capture ${targetCapture} must refuse before invoking provider.request`);
+ }
+
+ const sReserve=setup(),reserve=sReserve.journal.reserve;
+ Object.defineProperty(sReserve.journal,'reserve',{configurable:true,get(){sReserve.setCurrent(false);return reserve;}});
+ err(await sReserve.execution.submit(sReserve.intent,0),'LOCKED');
+ assert.deepEqual(sReserve.events,['eth_accounts','eth_chainId']);
+
+ const sMark=setup(),markSending=sMark.journal.markSending;
+ Object.defineProperty(sMark.journal,'markSending',{configurable:true,get(){sMark.setCurrent(false);return markSending;}});
+ err(await sMark.execution.submit(sMark.intent,0),'LOCKED');
+ assert.equal(sMark.state(),'prepared');
+ assert.deepEqual(sMark.events,['eth_accounts','eth_chainId','reserve']);
+});
+
+test('malformed or trapping canonical validator replies fail closed before any provider call',async()=>{
+ for(const bad of [null,undefined,'ok',42,{ok:false,error:{code:'UNAVAILABLE',message:'SECRET'}},new Proxy({},{getOwnPropertyDescriptor(){throw Error('SECRET');}})]){
+  const s=setup({validateCanonical:async()=>bad});
+  err(await s.execution.submit(s.intent,0),'INTEGRITY_FAILURE');
+  assert.deepEqual(s.events,[]);
+ }
+
+ const s=setup({validateCanonical:async()=>new Proxy({ok:true,value:undefined},{getOwnPropertyDescriptor(target,key){s.setCurrent(false);return Reflect.getOwnPropertyDescriptor(target,key);}})});
+ err(await s.execution.submit(s.intent,0),'LOCKED');
+ assert.deepEqual(s.events,[]);
+});
+
+test('input Proxy retirement and invalid expectedRevision refuse before validator or provider calls',async()=>{
+ let validations=0;
+ const s=setup({validateCanonical:async()=>{validations++;return success(undefined);}});
+ const trappedIntent=new Proxy(s.intent,{getOwnPropertyDescriptor(target,key){if(key==='state')s.setCurrent(false);return Reflect.getOwnPropertyDescriptor(target,key);}});
+ err(await s.execution.submit(trappedIntent,0),'LOCKED');
+ assert.equal(validations,0);assert.deepEqual(s.events,[]);
+
+ for(const badRev of [-1,1.5,NaN,Infinity,'0']){
+  const s2=setup({validateCanonical:async()=>{validations++;return success(undefined);}});
+  err(await s2.execution.submit(s2.intent,badRev),'INVALID_INPUT');
+  assert.equal(validations,0);assert.deepEqual(s2.events,[]);
+ }
+});
+
+test('spoofed account array descriptors, non-boolean journal ok, and error Proxy retirement fail closed',async()=>{
+ const sLen=setup(),reqLen=sLen.provider.request;
+ const zeroLengthSpoof=new Proxy([],{getOwnPropertyDescriptor(t,k){if(k==='0')return{value:account,enumerable:true,configurable:true,writable:true};return Reflect.getOwnPropertyDescriptor(t,k);}});
+ sLen.provider.request=async args=>args.method==='eth_accounts'?zeroLengthSpoof:reqLen(args);
+ err(await sLen.execution.submit(sLen.intent,0),'UNAUTHORIZED');
+ assert.equal(sLen.events.includes('eth_sendTransaction'),false);
+
+ const sEnum=setup(),reqEnum=sEnum.provider.request;
+ const nonEnumAccounts=[];Object.defineProperty(nonEnumAccounts,'0',{enumerable:false,value:account});
+ sEnum.provider.request=async args=>args.method==='eth_accounts'?nonEnumAccounts:reqEnum(args);
+ err(await sEnum.execution.submit(sEnum.intent,0),'UNAUTHORIZED');
+ assert.equal(sEnum.events.includes('eth_sendTransaction'),false);
+
+ for(const badOk of [1,'false',null,undefined]){
+  const sMark=setup();
+  sMark.journal.markSending=async()=>({ok:badOk});
+  err(await sMark.execution.submit(sMark.intent,0),'BROADCAST_UNKNOWN');
+  assert.equal(sMark.events.includes('eth_sendTransaction'),false);
+ }
+
+ const sErr=setup(),reqErr=sErr.provider.request;
+ sErr.provider.request=async args=>{
+  if(args.method==='eth_accounts')throw new Proxy({code:4001},{getOwnPropertyDescriptor(t,k){if(k==='code')sErr.setCurrent(false);return Reflect.getOwnPropertyDescriptor(t,k);}});
+  return reqErr(args);
+ };
+ err(await sErr.execution.submit(sErr.intent,0),'LOCKED');
+});
+
+test('IntentV2 sendMarkedAt invariants are enforced without calling validator or provider on marked intents',async()=>{
+ let validations=0;
+ const s=setup({validateCanonical:async()=>{validations++;return success(undefined);}});
+ const v2Prepared={...s.intent,version:2,sendMarkedAt:null,originProfileId:'a'.repeat(32)};
+ assert.deepEqual(val(await s.execution.submit(v2Prepared,0)),{hash});
+ assert.equal(validations,1);
+ assert.equal(s.events.filter(e=>e==='eth_sendTransaction').length,1);
+
+ const s2=setup({validateCanonical:async()=>{validations++;return success(undefined);}});
+ for(const badV2 of [
+  {...v2Prepared,state:'broadcast-unknown',sendMarkedAt:0},
+  {...v2Prepared,sendMarkedAt:0},
+ ]){
+  err(await s2.execution.submit(badV2,0),'INVALID_INPUT');
+ }
+ assert.equal(validations,1);assert.deepEqual(s2.events,[]);
+});
+
