@@ -201,3 +201,123 @@ test('reentrant disposal joins evidence retirement while an unused actual G14 re
   await controller.dispose();assert.equal(activeStops,1);assert.equal(idleStops,1);assert.equal(idleStarts,0);
  }finally{held.resolve();await Promise.allSettled([joined].filter(Boolean));await controller.dispose();broker.dispose()}
 });
+
+test('evidence improvement on an uninitialized optional module never publishes it as enabled without initialization',{timeout:10000},async()=>{
+ const {broker,registry:issuer}=makeBroker({mode:'ordinary',coverage:'direct'});
+ let mapCoverage='unknown',reqStarts=0,optStarts=0;
+ const baseInspect=issuer.inspect.bind(issuer);
+ issuer.inspect=channel=>channel==='map'?{channel,coverage:mapCoverage,adapterId:'fixture-adapter',expiresAt:mapCoverage==='unknown'?null:1e15}:baseInspect(channel);
+ const opt={...ref,name:'local:optional'};
+ const optNode=node({name:opt.name,moduleId:'opt-mod',channels:['map'],profileId:'local-fixture'});
+ const controller=createModeController({broker,catalog:[node(),optNode],unbrokeredPaths:[],createRegistry:(generation,isCurrent)=>createExtensionRegistry({
+  generation,isCurrent,registeredCapabilities:[ref.name,opt.name],entries:[
+   {instance:instance({initialize:async()=>{reqStarts++;return{ok:true,value:undefined}}})},
+   {instance:instance({manifest:{...manifest,id:'opt-mod',capabilities:[opt.name]},initialize:async()=>{optStarts++;return{ok:true,value:undefined}}})}
+  ]
+ })});
+ try{
+  const p=policy({required:[ref],optional:[opt],profileIds:['local-fixture']});
+  const active=val(await controller.requestMode(p));
+  assert.equal(reqStarts,1);assert.equal(optStarts,0);
+  assert.equal(active.evaluation.nodes.find(n=>n.name===opt.name).state,'blocked');
+  mapCoverage='direct';
+  controller.onEvidenceChanged();
+  const after=controller.inspectMode();
+  assert.equal(after.state,'active');assert.equal(after.preparationFrozen,false);assert.equal(optStarts,0);
+  assert.notEqual(after.evaluation.nodes.find(n=>n.name===opt.name).state,'enabled');
+ }finally{await controller.dispose();broker.dispose()}
+});
+
+test('mid-initialization evidence drift on an unselected optional module never publishes active without initialization',{timeout:10000},async()=>{
+ const {broker,registry:issuer}=makeBroker({mode:'ordinary',coverage:'direct'});
+ let mapCoverage='unknown',reqStarts=0,optStarts=0;
+ const baseInspect=issuer.inspect.bind(issuer);
+ issuer.inspect=channel=>channel==='map'?{channel,coverage:mapCoverage,adapterId:'fixture-adapter',expiresAt:mapCoverage==='unknown'?null:1e15}:baseInspect(channel);
+ const opt={...ref,name:'local:optional'};
+ const optNode=node({name:opt.name,moduleId:'opt-mod',channels:['map'],profileId:'local-fixture'});
+ const controller=createModeController({broker,catalog:[node(),optNode],unbrokeredPaths:[],createRegistry:(generation,isCurrent)=>createExtensionRegistry({
+  generation,isCurrent,registeredCapabilities:[ref.name,opt.name],entries:[
+   {instance:instance({initialize:async()=>{reqStarts++;mapCoverage='direct';return{ok:true,value:undefined}}})},
+   {instance:instance({manifest:{...manifest,id:'opt-mod',capabilities:[opt.name]},initialize:async()=>{optStarts++;return{ok:true,value:undefined}}})}
+  ]
+ })});
+ try{
+  const res=await controller.requestMode(policy({required:[ref],optional:[opt],profileIds:['local-fixture']}));
+  assert.equal(reqStarts,1);assert.equal(optStarts,0);
+  if(res.ok){assert.notEqual(res.value.evaluation.nodes.find(n=>n.name===opt.name).state,'enabled');}
+  else{assert.equal(res.error.code,'UNAVAILABLE');assert.equal(controller.inspectMode().preparationFrozen,true);}
+ }finally{await controller.dispose();broker.dispose()}
+});
+
+test('cancelTransition ignores retirement drains so degraded UNAVAILABLE state is preserved',{timeout:10000},async()=>{
+ const {broker,registry:issuer}=makeBroker({mode:'ordinary',coverage:'direct'});
+ let ownedSignal,stops=0;const stopped=deferred();
+ const controller=createModeController({broker,catalog:[node({channels:['relay'],profileId:'local-fixture'})],unbrokeredPaths:[],createRegistry:(generation,isCurrent)=>createExtensionRegistry({
+  generation,isCurrent,registeredCapabilities:[ref.name],entries:[{instance:instance({
+   initialize:async(_c,signal)=>{ownedSignal=signal;signal.addEventListener('abort',()=>{controller.cancelTransition(controller.inspectMode().policyGeneration);},{once:true});return{ok:true,value:undefined}},
+   dispose:async()=>{stops++;await stopped.promise;}
+  })}]
+ })});
+ try{
+  val(await controller.requestMode(policy({required:[ref],profileIds:['local-fixture']})));
+  issuer.coverage='unknown';
+  controller.onEvidenceChanged();
+  const snap=controller.inspectMode();
+  assert.equal(snap.state,'degraded');assert.equal(snap.reason,'UNAVAILABLE');
+  assert.equal(ownedSignal.aborted,true);
+  stopped.resolve();await tick();assert.equal(stops,1);
+ }finally{stopped.resolve();await controller.dispose();broker.dispose()}
+});
+
+test('cancelTransition during post-failure cleanup preserves genuine failure reason',{timeout:10000},async()=>{
+ const {broker}=makeBroker({mode:'ordinary',coverage:'direct'});
+ const second={...ref,name:'local:second'};
+ const controller=createModeController({broker,catalog:[node(),node({name:second.name,moduleId:'second-mod'})],unbrokeredPaths:[],createRegistry:(generation,isCurrent)=>createExtensionRegistry({
+  generation,isCurrent,registeredCapabilities:[ref.name,second.name],entries:[
+   {instance:instance({dispose:async()=>{controller.cancelTransition(controller.inspectMode().policyGeneration);}})},
+   {instance:instance({manifest:{...manifest,id:'second-mod',capabilities:[second.name]},initialize:async()=>({ok:false,error:{code:'UNSUPPORTED_PROVIDER'}})})}
+  ]
+ })});
+ try{
+  bad(await controller.requestMode(policy({required:[ref,second]})),'UNSUPPORTED_PROVIDER');
+  const snap=controller.inspectMode();
+  assert.equal(snap.state,'blocked');assert.equal(snap.reason,'UNSUPPORTED_PROVIDER');
+ }finally{await controller.dispose();broker.dispose()}
+});
+
+test('cancelTransition during pre-transition reflection does not disrupt active generation',{timeout:10000},async()=>{
+ {
+  const {broker}=makeBroker({mode:'ordinary',coverage:'direct'});
+  let firstSignal,stops=0;
+  const controller=createModeController({broker,catalog:[node()],unbrokeredPaths:[],createRegistry:(generation,isCurrent)=>createExtensionRegistry({
+   generation,isCurrent,registeredCapabilities:[ref.name],entries:[{instance:instance({
+    initialize:async(_c,signal)=>{if(!firstSignal)firstSignal=signal;return{ok:true,value:undefined}},
+    dispose:async()=>{stops++;}
+   })}]
+  })});
+  try{
+   const active=val(await controller.requestMode(policy({required:[ref]})));
+   const proxy=new Proxy(policy({required:[ref],revision:1}),{ownKeys(t){controller.cancelTransition(active.policyGeneration);return Reflect.ownKeys(t)}});
+   val(await controller.requestMode(proxy));
+   assert.equal(stops,1);assert.equal(firstSignal.aborted,true);
+   assert.equal(controller.inspectMode().state,'active');
+  }finally{await controller.dispose();broker.dispose()}
+ }
+ {
+  const {broker}=makeBroker({mode:'ordinary',coverage:'direct'});
+  let ownedSignal,stops=0;
+  const controller=createModeController({broker,catalog:[node()],unbrokeredPaths:[],createRegistry:(generation,isCurrent)=>createExtensionRegistry({
+   generation,isCurrent,registeredCapabilities:[ref.name],entries:[{instance:instance({
+    initialize:async(_c,signal)=>{ownedSignal=signal;return{ok:true,value:undefined}},
+    dispose:async()=>{stops++;}
+   })}]
+  })});
+  try{
+   const active=val(await controller.requestMode(policy({required:[ref]})));
+   const badProxy=new Proxy(policy({required:[ref],revision:1}),{ownKeys(){controller.cancelTransition(active.policyGeneration);throw new Error('boom')}});
+   bad(await controller.requestMode(badProxy),'INVALID_INPUT');
+   assert.equal(stops,0);assert.equal(ownedSignal.aborted,false);
+   assert.equal(controller.inspectMode().state,'active');assert.equal(controller.inspectMode().preparationFrozen,false);
+  }finally{await controller.dispose();broker.dispose()}
+ }
+});

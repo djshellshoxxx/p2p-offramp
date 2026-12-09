@@ -32,7 +32,7 @@ export function createModeController(options: ModeControllerOptions): ModeContro
   const factory = options.createRegistry ?? ((generation, isCurrent) => createExtensionRegistry({ generation, isCurrent }));
   const context = options.context ?? Object.freeze({ readTrade: () => null, proposeIntent: () => failure('UNSUPPORTED_PROVIDER') });
   let generation = 0, closed = false, busy = false;
-  let registry: ExtensionRegistry | undefined, controller: AbortController | undefined;
+  let registry: ExtensionRegistry | undefined, controller: AbortController | undefined, transition: AbortController | undefined;
   let physical: Promise<void> | undefined, disposal: Promise<void> | undefined;
   let cleanup: Promise<void> | undefined, activePolicy: FeaturePolicy | undefined, activeBrokerGeneration = -1;
   let snapshot: ModeSnapshot = Object.freeze({ state: 'inactive', policyGeneration: generation, requestedMode: null, preparationFrozen: true, reason: null, evaluation: null });
@@ -53,17 +53,30 @@ export function createModeController(options: ModeControllerOptions): ModeContro
     // Own the retirement drain before abort, revocation or registry cleanup can reenter disposal.
     let finishDrain!: () => void;
     const drain = new Promise<void>(resolve => { finishDrain = resolve; }); cleanup = drain;
-    void drain.finally(() => { if (cleanup === drain) { cleanup = undefined; busy = false; } });
+    const completeDrain = (): void => {
+      if (cleanup === drain) { cleanup = undefined; busy = false; }
+      finishDrain();
+    };
     // Retire only this controller's G14 work. Unrelated core scopes share the broker.
     try { controller?.abort(); }
-    finally { void closeRegistry(previous).then(finishDrain); }
+    finally { void closeRegistry(previous).then(completeDrain); }
   };
   const evidenceChanged = (): void => {
     if (closed || busy || snapshot.state !== 'active' || !activePolicy || !registry) return;
+    const observedGeneration = generation;
     const runtime = createPolicyRuntime({ broker, registry, catalog: frozen.catalog, unbrokeredPaths: frozen.paths });
     const checked = runtime.ok ? evaluatePolicy(activePolicy, runtime.value) : runtime;
-    if (!checked.ok || broker.generation !== activeBrokerGeneration || !checked.value.canPrepare || snapshot.evaluation?.nodes.some(node => node.state === 'enabled' && checked.value.nodes.find(next => next.name === node.name)?.state !== 'enabled')) retire(checked.ok ? 'UNAVAILABLE' : checked.error.code);
-    else publish('active', null, checked.value);
+    if (closed || busy || generation !== observedGeneration || snapshot.state !== 'active' || !registry) return;
+    const previousNodes = snapshot.evaluation?.nodes;
+    if (!checked.ok || broker.generation !== activeBrokerGeneration || !checked.value.canPrepare ||
+        previousNodes?.some(node => node.state === 'enabled' && checked.value.nodes.find(next => next.name === node.name)?.state !== 'enabled')) {
+      retire(checked.ok ? 'UNAVAILABLE' : checked.error.code);
+      return;
+    }
+    if (checked.value.nodes.some(next => next.state === 'enabled' && previousNodes?.find(prev => prev.name === next.name)?.state !== 'enabled')) {
+      return;
+    }
+    publish('active', null, checked.value);
   };
   let unsubscribe = (): void => undefined;
   try { unsubscribe = broker.subscribeInvalidation(evidenceChanged); } catch { closed = true; publish('blocked', 'UNAVAILABLE'); }
@@ -80,7 +93,7 @@ export function createModeController(options: ModeControllerOptions): ModeContro
       if (closed || generation !== admissionGeneration) return failure('CANCELLED');
       if (broker.mode === 'strict' && parsed.value.mode === 'ordinary' && !ordinaryConsent) return failure('UNAUTHORIZED');
       if (!nextGeneration()) return failure('LIMIT_EXCEEDED');
-      const mine = generation, control = new AbortController(), previousControl = controller; controller = control;
+      const mine = generation, control = new AbortController(), previousControl = controller; controller = control; transition = control;
       const previous = registry; registry = undefined; activePolicy = parsed.value;
       publish(broker.mode === 'strict' && activePolicy.mode === 'ordinary' ? 'leaving' : 'validating');
       previousControl?.abort();
@@ -89,6 +102,7 @@ export function createModeController(options: ModeControllerOptions): ModeContro
       const drainPrevious = (): Promise<void> => previousDrain ??= closeRegistry(previous);
       const current = (): boolean => !closed && generation === mine && !control.signal.aborted && broker.generation === brokerGeneration;
       try {
+        if (closed || generation !== mine || control.signal.aborted) invalid('CANCELLED');
         // Revoke real native scopes before the first await, including same-mode policy replacements.
         if (broker.invalidate() !== undefined) invalid('UNAVAILABLE');
         if (closed || generation !== mine || control.signal.aborted) invalid('CANCELLED');
@@ -114,13 +128,18 @@ export function createModeController(options: ModeControllerOptions): ModeContro
         }
         evaluated = evaluatePolicy(activePolicy, runtime.value);
         if (!current()) invalid('CANCELLED'); if (!evaluated.ok) invalid(evaluated.error.code); if (!evaluated.value.canPrepare) invalid('UNSUPPORTED_PROVIDER');
+        const enabledNames = new Set(evaluated.value.nodes.filter(value => value.state === 'enabled').map(value => value.name));
+        if (native.catalog.some(node => enabledNames.has(node.name) && !modules.has(`${node.moduleId}:${node.protocolVersion}`))) invalid('UNAVAILABLE');
+        if (transition === control) transition = undefined;
         registry = candidate; retained = true; activeBrokerGeneration = brokerGeneration; publish('active', null, evaluated.value);
         return Object.freeze({ ok: true, value: snapshot });
       } catch (error) {
+        if (transition === control) transition = undefined;
         const code = closed || generation !== mine || control.signal.aborted ? 'CANCELLED' : errorCode(error);
         if (generation === mine && !closed) publish('blocked', code);
         return failure(code);
       } finally {
+        if (transition === control) transition = undefined;
         await drainPrevious();
         if (!retained) { control.abort(); await closeRegistry(candidate); }
       }
@@ -130,8 +149,8 @@ export function createModeController(options: ModeControllerOptions): ModeContro
     },
     onEvidenceChanged: evidenceChanged,
     cancelTransition(expected: number): void {
-      if (closed || !busy || !Number.isSafeInteger(expected) || expected !== generation) return;
-      nextGeneration(); publish('blocked', 'CANCELLED'); controller?.abort();
+      if (closed || !busy || !transition || transition.signal.aborted || !Number.isSafeInteger(expected) || expected !== generation) return;
+      nextGeneration(); publish('blocked', 'CANCELLED'); transition.abort();
     },
     inspectMode(): ModeSnapshot { evidenceChanged(); return snapshot; },
     dispose(): Promise<void> {
@@ -140,10 +159,12 @@ export function createModeController(options: ModeControllerOptions): ModeContro
       let finish!: () => void, reject!: (reason: unknown) => void;
       disposal = new Promise<void>((resolve, fail) => { finish = resolve; reject = fail; });
       void (async () => {
-        if (closed) { await Promise.all([...(cleanup ? [cleanup] : []), ...(physical ? [physical] : [])]); return; }
-        closed = true; nextGeneration(); publish('inactive', 'CANCELLED'); controller?.abort();
+        const wasClosed = closed;
+        if (!wasClosed) { closed = true; nextGeneration(); publish('inactive', 'CANCELLED'); }
+        controller?.abort();
         try { unsubscribe(); } catch { /* Finish native resource revocation. */ } unsubscribe = () => undefined;
-        publish('inactive', 'CANCELLED'); const previous = registry; registry = undefined;
+        if (!wasClosed) publish('inactive', 'CANCELLED');
+        const previous = registry; registry = undefined;
         const drained = closeRegistry(previous); await Promise.all([drained, ...(cleanup ? [cleanup] : []), ...(physical ? [physical] : [])]);
       })().then(finish, reject);
       return disposal;
