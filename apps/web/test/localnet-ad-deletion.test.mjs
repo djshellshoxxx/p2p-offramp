@@ -404,3 +404,242 @@ test('seller review.confirm (offer) refuses ad withdrawn after review.prepare wi
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(w.buyer.snapshot.trades.length, buyerTradesBefore, 'no terms-offer transmitted');
 });
+
+test('controller ingestBook emits on book-shrinking deleted/sweep outcomes and suppresses spurious no-op emits', { timeout: 60_000 }, async t => {
+  const w = await world(t), provider = createLocalNobleNostrProvider();
+  const owner = await provider.generate();
+  const signer = await createRelayEventCrypto(provider, owner.secretKey);
+  t.after(() => { signer.dispose(); owner.secretKey.fill(0); });
+
+  const advert = (orderId, revision, createdAt = w.chain.now, expiresAt = createdAt + 1800, amountMin = '1000') => createAdEvent(signer, {
+    app: 'p2p-offramp', v: 1, orderId, revision, networkId: w.config.network.id, assetId: 'native',
+    amountMin, amountMax: String(BigInt(amountMin) + 500n), currency: 'USD', railClass: 'bank-transfer',
+    expiresAtSeconds: String(expiresAt), maker: owner.publicKey,
+  }, createdAt);
+
+  async function spawnController(subtest) {
+    const isolatedHub = controllableRelay();
+    let holdBroadcast = false;
+    const heldFrames = [];
+    const connect = () => {
+      const raw = isolatedHub.connect();
+      const origSend = raw.send.bind(raw);
+      raw.send = text => {
+        const msg = JSON.parse(text);
+        if (holdBroadcast && msg[0] === 'EVENT') {
+          isolatedHub.events.push(msg[1]);
+          queueMicrotask(() => { if (!raw.closed) raw.onmessage?.({ data: JSON.stringify(['OK', msg[1].id, true, '']) }); });
+          for (const peer of isolatedHub.sockets) {
+            for (const [id, filters] of peer.subscriptions) {
+              if (matchesFilters(msg[1], filters)) heldFrames.push(['EVENT', id, msg[1]]);
+            }
+          }
+          return;
+        }
+        origSend(text);
+      };
+      return raw;
+    };
+    const bridge = createLocalnetWalletBridge(w.seller.external, () => w.chain.now * 1000);
+    const snapshots = [];
+    const controller = new LocalnetController(w.config, {
+      request: req => bridge.request(req), on: w.seller.external.on, removeListener: w.seller.external.removeListener,
+    }, {
+      store: memoryStore(),
+      now: () => w.chain.now * 1000,
+      connectRelay: connect,
+      onSnapshot: snapshot => { snapshots.push(structuredClone(snapshot)); },
+    });
+    subtest.after(() => { bridge.dispose(); controller.dispose(); });
+    assert.equal((await controller.dispatch({ type: 'profile.create', passphrase: PASS })).ok, true);
+    const connectGrant = bridge.beginConnect();
+    try {
+      assert.equal((await controller.dispatch({ type: 'wallet.connect' })).ok, true);
+    } finally {
+      connectGrant();
+    }
+    await until(() => controller.snapshot().relay === 'open', 'isolated controller relay open');
+    await until(() => isolatedHub.requests.length === 3, 'all 3 REQs open');
+    return {
+      isolatedHub, controller, snapshots, heldFrames,
+      setHoldBroadcast: value => { holdBroadcast = value; },
+      latest: () => snapshots.at(-1),
+      adSubId: isolatedHub.requests.find(r => r[2]?.kinds?.includes(AD_KIND))[1],
+      delSubId: isolatedHub.requests.find(r => r[2]?.kinds?.includes(DELETION_KIND))[1],
+    };
+  }
+
+  await t.test('reordered [r1, del, r2] where r2 triggers entries.delete with deleted result emits immediately', async st => {
+    const c = await spawnController(st);
+    const orderId = 'a1'.repeat(32);
+    const key = adKey(owner.publicKey, orderId);
+    const T = w.chain.now;
+    const r1 = await advert(orderId, 1, T, T + 1800);
+    const del = await createDeletionEvent(signer, owner.publicKey, orderId, T - 5);
+    const r2 = await advert(orderId, 2, T - 10, T + 1700);
+
+    c.isolatedHub.broadcast(['EVENT', c.adSubId, r1]);
+    await until(() => c.latest().ads.some(ad => ad.key === key), 'r1 emitted to snapshot');
+
+    const emitsBeforeDel = c.snapshots.length;
+    c.isolatedHub.broadcast(['EVENT', c.delSubId, del]);
+    await new Promise(resolve => setImmediate(resolve));
+    const emitsAfterDel = c.snapshots.length;
+    assert.equal(c.latest().ads.some(ad => ad.key === key), true, 'newer r1 survives older deletion');
+
+    const emitsBeforeR2 = c.snapshots.length;
+    c.isolatedHub.broadcast(['EVENT', c.adSubId, r2]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(c.snapshots.length, emitsBeforeR2 + 1, 'reordered r2 deleting active r1 must emit immediately');
+    assert.equal(c.latest().ads.some(ad => ad.key === key), false, 'emitted snapshot drops deleted offer immediately');
+    assert.equal(c.controller.snapshot().ads.some(ad => ad.key === key), false);
+    assert.equal(emitsAfterDel, emitsBeforeDel, 'non-mutating older deletion does not spuriously emit');
+  });
+
+  await t.test('expiry sweep(t) during stale-revision and deleted emits immediately and drops expired offers', async st => {
+    const c = await spawnController(st);
+    const orderExpiring1 = 'b1'.repeat(32);
+    const orderExpiring2 = 'b2'.repeat(32);
+    const orderStepping = 'b3'.repeat(32);
+    const orderTomb = 'b4'.repeat(32);
+    const keyExpiring1 = adKey(owner.publicKey, orderExpiring1);
+    const keyExpiring2 = adKey(owner.publicKey, orderExpiring2);
+    const keyStepping = adKey(owner.publicKey, orderStepping);
+    const keyTomb = adKey(owner.publicKey, orderTomb);
+    const T = w.chain.now;
+
+    const short1 = await advert(orderExpiring1, 1, T, T + 10, '2000');
+    const short2 = await advert(orderExpiring2, 1, T, T + 20, '2100');
+    const r2 = await advert(orderStepping, 2, T, T + 1800, '3000');
+    const r1 = await advert(orderStepping, 1, T + 10, T + 1800, '3000');
+    const tombRev2 = await advert(orderTomb, 2, T, T + 1800, '3100');
+    const tombDel = await createDeletionEvent(signer, owner.publicKey, orderTomb, T - 5);
+    const tombRev1Old = await advert(orderTomb, 1, T - 10, T + 1800, '3100');
+
+    c.isolatedHub.broadcast(['EVENT', c.adSubId, short1]);
+    c.isolatedHub.broadcast(['EVENT', c.adSubId, short2]);
+    c.isolatedHub.broadcast(['EVENT', c.adSubId, r2]);
+    c.isolatedHub.broadcast(['EVENT', c.adSubId, tombRev2]);
+    await until(() => c.latest().ads.some(ad => ad.key === keyExpiring1) &&
+      c.latest().ads.some(ad => ad.key === keyExpiring2) &&
+      c.latest().ads.some(ad => ad.key === keyStepping) &&
+      c.latest().ads.some(ad => ad.key === keyTomb), 'all four ads emitted');
+    c.isolatedHub.broadcast(['EVENT', c.delSubId, tombDel]);
+    await new Promise(resolve => setImmediate(resolve));
+
+    // Step 1: stale-revision triggers sweep(T + 10), expiring short1.
+    w.chain.now = T + 10;
+    const emitsBeforeStale = c.snapshots.length;
+    c.isolatedHub.broadcast(['EVENT', c.adSubId, r1]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(c.snapshots.length, emitsBeforeStale + 1, 'stale-revision event that sweeps expired ad must emit');
+    assert.equal(c.latest().ads.some(ad => ad.key === keyExpiring1), false, 'emitted snapshot drops short1 immediately');
+    assert.equal(c.latest().ads.some(ad => ad.key === keyExpiring2), true, 'short2 still live');
+    assert.equal(c.latest().ads.some(ad => ad.key === keyStepping), true, 'live offer remains in snapshot');
+
+    // Step 2: reordered deleted event on orderTomb triggers sweep(T + 20) via line 286, expiring short2.
+    w.chain.now = T + 20;
+    const emitsBeforeDeletedSweep = c.snapshots.length;
+    c.isolatedHub.broadcast(['EVENT', c.adSubId, tombRev1Old]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(c.snapshots.length, emitsBeforeDeletedSweep + 1, 'deleted event that sweeps expired ad must emit');
+    assert.equal(c.latest().ads.some(ad => ad.key === keyExpiring2), false, 'emitted snapshot drops short2 immediately');
+    assert.equal(c.latest().ads.some(ad => ad.key === keyTomb), true, 'surviving tombRev2 remains live');
+  });
+
+  await t.test('expiry sweep(t) during duplicate ad echo emits immediately and drops expired offers', async st => {
+    const c = await spawnController(st);
+    const orderExpiring = 'c1'.repeat(32);
+    const keyExpiring = adKey(owner.publicKey, orderExpiring);
+    const T = w.chain.now;
+
+    const shortAd = await advert(orderExpiring, 1, T, T + 10, '4000');
+    c.isolatedHub.broadcast(['EVENT', c.adSubId, shortAd]);
+    await until(() => c.latest().ads.some(ad => ad.key === keyExpiring), 'shortAd emitted');
+
+    // Publish controller's own ad while holding the relay's echo broadcast until shortAd expires.
+    c.setHoldBroadcast(true);
+    const publishRes = await c.controller.dispatch({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '5000', currency: 'USD' });
+    assert.equal(publishRes.ok, true);
+    c.setHoldBroadcast(false);
+    const ownAd = c.latest().ads.find(ad => ad.own && ad.amountBaseUnits === '5000');
+    assert.ok(ownAd, 'own ad emitted by dispatch');
+    assert.equal(c.heldFrames.length, 1, 'relay holds one echo frame for ownAd');
+
+    w.chain.now = T + 10;
+    const emitsBeforeDup = c.snapshots.length;
+    c.isolatedHub.broadcast(c.heldFrames.shift());
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(c.snapshots.length, emitsBeforeDup + 1, 'duplicate echo that sweeps expired ad must emit');
+    assert.equal(c.latest().ads.some(ad => ad.key === keyExpiring), false, 'emitted snapshot drops expired ad immediately');
+    assert.equal(c.latest().ads.some(ad => ad.key === ownAd.key), true, 'own live ad remains');
+  });
+
+  await t.test('no-op invalid, duplicate, stale-revision, deleted, redundant deletion, and secondary conflict do not spuriously emit', async st => {
+    const c = await spawnController(st);
+    const orderActive = 'd1'.repeat(32);
+    const orderDeleted = 'd2'.repeat(32);
+    const orderConflict = 'd3'.repeat(32);
+    const orderUnknown = 'd4'.repeat(32);
+    const T = w.chain.now;
+
+    const activeRev2 = await advert(orderActive, 2, T, T + 1800, '6000');
+    const activeRev1Stale = await advert(orderActive, 1, T, T + 1800, '6000');
+    const delVictim = await advert(orderDeleted, 1, T, T + 1800, '7000');
+    const delForVictim = await createDeletionEvent(signer, owner.publicKey, orderDeleted, T);
+    const c1 = await advert(orderConflict, 1, T, T + 1800, '8000');
+    const c2 = await advert(orderConflict, 1, T, T + 1800, '8001');
+    const c3 = await advert(orderConflict, 1, T, T + 1800, '8002');
+
+    // 5 setup events (well under POOL_LIMITS.burst = 20 so all 10 no-op events reach ingestBook).
+    c.isolatedHub.broadcast(['EVENT', c.adSubId, activeRev2]);
+    c.isolatedHub.broadcast(['EVENT', c.adSubId, delVictim]);
+    c.isolatedHub.broadcast(['EVENT', c.adSubId, c1]);
+    await until(() => c.latest().ads.some(ad => ad.key === adKey(owner.publicKey, orderActive)) &&
+      c.latest().ads.some(ad => ad.key === adKey(owner.publicKey, orderDeleted)) &&
+      c.latest().ads.some(ad => ad.key === adKey(owner.publicKey, orderConflict)), 'seed active/deleted/conflict');
+
+    c.isolatedHub.broadcast(['EVENT', c.delSubId, delForVictim]);
+    c.isolatedHub.broadcast(['EVENT', c.adSubId, c2]);
+    await until(() => !c.latest().ads.some(ad => ad.key === adKey(owner.publicKey, orderDeleted)) &&
+      !c.latest().ads.some(ad => ad.key === adKey(owner.publicKey, orderConflict)), 'delete and conflict settled');
+
+    // Also hold own ad echo so we can test a no-op duplicate delivery without expiry.
+    c.setHoldBroadcast(true);
+    assert.equal((await c.controller.dispatch({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '9000', currency: 'USD' })).ok, true);
+    c.setHoldBroadcast(false);
+    const dupOwnEcho = c.heldFrames.shift();
+    assert.ok(dupOwnEcho);
+
+    const emitsBeforeNoops = c.snapshots.length;
+    const eOnlyDeletion = await signer.signEvent({ kind: DELETION_KIND, created_at: T, tags: [['e', '0'.repeat(64)], ['k', String(AD_KIND)]], content: '' });
+    const expiredAd = await advert('d5'.repeat(32), 1, T - 20, T - 1);
+    const dupDelDistinctId = await signer.signEvent({
+      kind: DELETION_KIND, created_at: T,
+      tags: [['a', `${AD_KIND}:${owner.publicKey}:p2p-offramp:v1:${orderDeleted}`], ['k', String(AD_KIND)]], content: 'dup-id',
+    });
+    const unknownOrderDel = await createDeletionEvent(signer, owner.publicKey, orderUnknown, T);
+    const olderActiveDel = await createDeletionEvent(signer, owner.publicKey, orderActive, T - 1);
+    const conflictDel = await createDeletionEvent(signer, owner.publicKey, orderConflict, T);
+
+    for (const [subId, event] of [
+      [c.delSubId, eOnlyDeletion],
+      [c.adSubId, expiredAd],
+      [c.adSubId, dupOwnEcho[2]],
+      [c.adSubId, activeRev1Stale],
+      [c.adSubId, delVictim],
+      [c.delSubId, dupDelDistinctId],
+      [c.delSubId, unknownOrderDel],
+      [c.delSubId, olderActiveDel],
+      [c.adSubId, c3],
+      [c.delSubId, conflictDel],
+    ]) {
+      c.isolatedHub.broadcast(['EVENT', subId, event]);
+    }
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(c.snapshots.length, emitsBeforeNoops, 'no-op events must not produce spurious snapshot emits');
+    assert.equal(c.controller.snapshot().relay, 'open', 'none of the well-formed no-op frames banned the relay');
+  });
+});
