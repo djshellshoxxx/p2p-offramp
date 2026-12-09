@@ -48,7 +48,7 @@ export function OfflineRoot({ entryModuleUrl }: { readonly entryModuleUrl: strin
   useEffect(() => {
     let ended = false;
     let owned: AppServices | null = null;
-    const dispose = () => { ended = true; if (owned) void owned.dispose(); };
+    const dispose = () => { ended = true; const target = owned; owned = null; if (target) void Promise.resolve(target.dispose()).catch(() => {}); };
     const pagehide = (event: PageTransitionEvent) => { if (!event.persisted) dispose(); };
     window.addEventListener('pagehide', pagehide);
     void (async () => {

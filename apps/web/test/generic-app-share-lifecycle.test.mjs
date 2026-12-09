@@ -104,6 +104,7 @@ test('render, locale selection and manual text selection never inspect clipboard
   ui.render(); p.select('fixture-rtl'); p.select('en');
   const input = ui.input(); let selections = 0;
   assert.equal(input.props.value, ADDRESS); assert.equal(input.props.readOnly, true);
+  assert.equal(input.props.dir, 'ltr');
   input.props.onFocus({ currentTarget: { select() { selections++; } } });
   assert.equal(selections, 1); assert.equal(p.clipboardReads, 0); assert.deepEqual(ui.status(), ['']);
 });
@@ -113,6 +114,7 @@ test('an explicit copy passes only the exact app address and its completion uses
   const p = page(t, clipboard), ui = p.mount(); ui.click();
   assert.deepEqual(calls, [ADDRESS]); assert.equal(p.clipboardReads, 1); assert.equal(ui.button().props.disabled, true);
   assert.equal(ui.button().props['aria-busy'], true); p.select('fixture-rtl');
+  assert.equal(ui.input().props.dir, 'ltr');
   pending.resolve(); await turn(); assert.deepEqual(ui.status(), [p.m.shareAppCopied]);
   p.select('en'); assert.deepEqual(ui.status(), [p.m.shareAppCopied]); assert.deepEqual(calls, [ADDRESS]);
   assert.equal(ui.button().props.disabled, false); assert.equal(p.api.localeStore.getSnapshot().fundsLocaleEligible, false);
@@ -152,6 +154,23 @@ for (const outcome of ['resolve', 'reject']) test('unmount and remount retain ph
   await turn(); assert.equal(first.lateWrites, 0); assert.deepEqual(next.status(), ['']); assert.equal(next.button().props.disabled, false);
   next.click(); assert.deepEqual(calls, [ADDRESS, OTHER]); nextGate.resolve(); await turn();
   assert.deepEqual(next.status(), [p.m.shareAppCopied]); assert.equal(first.lateWrites, 0);
+});
+
+test('a retained click handler invoked after unmount performs no clipboard read, state write, or lock', async t => {
+  const calls = [], p = page(t, { writeText(value) { calls.push(value); return Promise.resolve(); } });
+  const first = p.mount(), retainedClick = first.button().props.onClick;
+  first.unmount();
+  retainedClick();
+  await turn();
+  assert.equal(first.lateWrites, 0);
+  assert.equal(p.clipboardReads, 0);
+  assert.deepEqual(calls, []);
+  const next = p.mount(OTHER);
+  assert.equal(next.button().props.disabled, false);
+  next.click();
+  await turn();
+  assert.deepEqual(calls, [OTHER]);
+  assert.deepEqual(next.status(), [p.m.shareAppCopied]);
 });
 
 for (const next of [OTHER, null]) test('owner replacement suppresses a late completion for ' + String(next), async t => {

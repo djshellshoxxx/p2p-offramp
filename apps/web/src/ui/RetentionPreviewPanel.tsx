@@ -23,6 +23,8 @@ export function RetentionPreviewPanel({ services }: { readonly services: AppServ
   const [view, setView] = useState<View | null>(null);
   owner.current = services;
 
+  const currentState = (service: AppServices) => (service.current ?? service.getSnapshot?.())?.state;
+
   function retire() {
     const previous = request.current; request.current = null;
     previous?.controller.abort();
@@ -33,7 +35,7 @@ export function RetentionPreviewPanel({ services }: { readonly services: AppServ
     // same-profile reopen can occur between renders; neither may retain counts.
     const stop = services?.subscribe(() => {
       if (owner.current !== services) return;
-      if (services.current.state !== 'unlocked' || services.selectionScope() !== scope || services.profileId !== profileId) {
+      if (currentState(services) !== 'unlocked' || services.selectionScope() !== scope || services.profileId !== profileId) {
         retire(); setView(null);
       }
     });
@@ -41,7 +43,7 @@ export function RetentionPreviewPanel({ services }: { readonly services: AppServ
   }, [services, scope, profileId, status.state]);
 
   const selected = (selection: Selection) => owner.current === selection.owner && selection.owner === services &&
-    selection.owner.current.state === 'unlocked' && selection.owner.selectionScope() === selection.scope &&
+    currentState(selection.owner) === 'unlocked' && selection.owner.selectionScope() === selection.scope &&
     selection.owner.profileId === selection.profileId;
   const visible = view && selected(view.selection) ? view : null;
   const busy = visible?.kind === 'pending';
@@ -50,7 +52,7 @@ export function RetentionPreviewPanel({ services }: { readonly services: AppServ
     // Own the first request before the disabled state renders. A retained handler
     // also cannot start an inspection for a newly selected profile.
     if (!mounted.current || request.current || !services || owner.current !== services ||
-        services.current.state !== 'unlocked' || services.selectionScope() !== scope ||
+        currentState(services) !== 'unlocked' || services.selectionScope() !== scope ||
         profileId === null || services.profileId !== profileId) return;
     const selection: Selection = { owner: services, scope, profileId };
     const job: Request = { selection, controller: new AbortController() };
@@ -74,9 +76,9 @@ export function RetentionPreviewPanel({ services }: { readonly services: AppServ
     <h2 id="retention-title">{m.retentionTitle}</h2><p>{m.retentionHelp}</p>
     <p className="warning">{m.retentionUnavailable}</p><p className="helper">{m.retentionProtected}</p>
     <p className="helper">{m.retentionLimits}</p><p className="helper">{m.retentionRestoreWarning}</p>
-    {!services ? <p role="status">{m.unavailable}</p> : status.state !== 'unlocked' ? <p role="status">{m.retentionLocked}</p> : null}
+    {!services ? <p role="status">{m.unavailable}</p> : status.state !== 'unlocked' || profileId === null ? <p role="status">{m.retentionLocked}</p> : null}
     <div className="actions">
-      <button type="button" disabled={status.state !== 'unlocked' || !services || busy} onClick={() => { void preview(); }}>{m.retentionPlan}</button>
+      <button type="button" disabled={status.state !== 'unlocked' || !services || profileId === null || busy} onClick={() => { void preview(); }}>{m.retentionPlan}</button>
       {busy ? <button type="button" onClick={cancel}>{m.retentionCancel}</button> : null}
     </div>
     {busy ? <p role="status">{m.retentionBusy}</p> : null}

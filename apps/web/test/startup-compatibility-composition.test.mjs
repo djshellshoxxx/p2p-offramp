@@ -272,6 +272,7 @@ test('persisted pagehide keeps the admitted startup and normal ownership cleanup
 test('unpersisted pagehide disposes the service owned by the completed startup', async t => {
   const ui = mounted(t); ui.view(); await turn(); assert.equal(ui.appProps.services, ui.owned);
   ui.pagehide(false); assert.deepEqual(ui.disposals, ['owned-service']); assert.deepEqual(ui.operations, []);
+  ui.unmount(); assert.deepEqual(ui.disposals, ['owned-service']);
 });
 
 test('controlled effect replay preserves one probe and retires only the earlier startup result', async t => {

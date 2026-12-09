@@ -375,3 +375,28 @@ test('real lock and profile replacement abort pending UI ownership and suppress 
   port.release(1, ok({ ...PREVIEW, revision: 23 })); await turn();
   assert.ok(words(ui.view()).includes(ui.summary({ ...PREVIEW, revision: 23 })));
 });
+
+test('RetentionPreviewPanel maintains accessible landmarks/roles, handles BUSY safely, and refuses unlocked state without a profileId', async t => {
+  const html = renderToStaticMarkup(createElement(Settings, { services: null }));
+  assert.match(html, /<section class="panel" aria-labelledby="retention-title" aria-busy="false">/);
+  assert.match(html, /<h2 id="retention-title">[^<]+<\/h2>/);
+  assert.match(html, /<button type="button" disabled="">[^<\s][^<]*<\/button>/);
+
+  const missingProfile = {
+    current: { state: 'unlocked' },
+    profileId: null,
+    getSnapshot: () => ({ state: 'unlocked' }),
+    selectionScope: () => 1,
+    subscribe: () => () => {},
+    planRetention: () => { throw Error('must not be called without profileId'); },
+  };
+  const uiMissing = mounted(t, missingProfile);
+  assert.equal(uiMissing.button('retentionPlan').props.disabled, true);
+  assert.ok(words(uiMissing.view()).includes(uiMissing.m.retentionLocked));
+
+  const fixture = controlled(), ui = mounted(t, fixture.services);
+  ui.click(); fixture.resolve(0, fail('BUSY')); await turn();
+  assert.deepEqual(ui.alerts(), [ui.api.errorMessage('BUSY')]);
+  assert.equal(ui.view().props['aria-busy'], false);
+  assert.equal(ui.button('retentionPlan').props.disabled, false);
+});
