@@ -5,10 +5,10 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
+import { accessSync, constants, statSync } from 'node:fs';
 import fsPromises, { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { resolveTool } from '../lib/tool-path.mjs';
@@ -43,14 +43,28 @@ export const sha256Hex = bytes => createHash('sha256').update(bytes).digest('hex
 const run = promisify(execFile);
 
 const FORGE_BASE_ENV = new Set(['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'SystemRoot', 'USERPROFILE']);
+function sanitizePath(searchPath) {
+  return searchPath.split(delimiter).filter(entry => {
+    if (!entry || !isAbsolute(entry)) return false;
+    try {
+      const info = statSync(entry);
+      return info.isDirectory() && (info.mode & 0o002) === 0;
+    } catch {
+      return false;
+    }
+  }).join(delimiter);
+}
+
 /**
  * Environment for a Forge child: OS basics, the checked compiler path and SEPOLIA_RPC_URL (read by foundry.toml), plus `extra`,
  * which carries the one key that script reads and controlled per-run runtime settings. Ambient compiler/profile/config overrides and the other parties' private keys are dropped.
  */
 export function forgeEnv(env, extra = {}) {
   const out = {};
-  for (const [name, value] of Object.entries(env)) {
-    if (typeof value === 'string' && (FORGE_BASE_ENV.has(name) || name === 'FOUNDRY_SOLC' || name === 'SEPOLIA_RPC_URL')) out[name] = value;
+  for (const [name, value] of Object.entries(env ?? {})) {
+    if (typeof value !== 'string') continue;
+    if (name === 'PATH') out.PATH = sanitizePath(value);
+    else if (FORGE_BASE_ENV.has(name) || (name === 'FOUNDRY_SOLC' && value.length > 0) || name === 'SEPOLIA_RPC_URL') out[name] = value;
   }
   return { ...out, ...extra, FOUNDRY_CONFIG: resolve(EVM_DIR, 'foundry.toml'), FOUNDRY_PROFILE: 'default' };
 }
@@ -106,6 +120,18 @@ async function resolveForgePath(searchPath) {
   let candidate;
   try { candidate = resolveTool('forge', searchPath ?? ''); }
   catch { throw new KitError('TOOLCHAIN_MISSING'); }
+  for (const directory of String(searchPath ?? '').split(delimiter)) {
+    const entry = join(directory, 'forge');
+    if (entry === candidate) break;
+    try {
+      if (statSync(entry).isFile()) {
+        accessSync(entry, constants.X_OK);
+        throw new KitError('TOOLCHAIN_MISMATCH');
+      }
+    } catch (error) {
+      if (error instanceof KitError) throw error;
+    }
+  }
   let resolved;
   try { resolved = await fsPromises.realpath(candidate); }
   catch (error) { throw new KitError(error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? 'TOOLCHAIN_MISSING' : 'TOOLCHAIN_MISMATCH'); }
@@ -120,6 +146,25 @@ async function resolveForgePath(searchPath) {
     throw new KitError('TOOLCHAIN_MISMATCH');
   }
   return resolved;
+}
+
+async function checkSolcPath(solcPath) {
+  if (typeof solcPath !== 'string' || !solcPath || !isAbsolute(solcPath)) throw new KitError('TOOLCHAIN_MISMATCH');
+  let dirInfo, realDirInfo, fileInfo;
+  try {
+    dirInfo = await fsPromises.lstat(dirname(solcPath));
+    realDirInfo = await fsPromises.lstat(await fsPromises.realpath(dirname(solcPath)));
+  } catch (error) {
+    throw new KitError(error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? 'TOOLCHAIN_MISSING' : 'TOOLCHAIN_MISMATCH');
+  }
+  if (!dirInfo.isDirectory() || (dirInfo.mode & 0o002) !== 0 || !realDirInfo.isDirectory() || (realDirInfo.mode & 0o002) !== 0) {
+    throw new KitError('TOOLCHAIN_MISMATCH');
+  }
+  try { fileInfo = await fsPromises.lstat(solcPath); }
+  catch (error) { throw new KitError(error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? 'TOOLCHAIN_MISSING' : 'TOOLCHAIN_MISMATCH'); }
+  if (fileInfo.isSymbolicLink() || !fileInfo.isFile() || (fileInfo.mode & 0o002) !== 0) {
+    throw new KitError('TOOLCHAIN_MISMATCH');
+  }
 }
 
 /** Compiler-affecting effective settings, including values otherwise inherited from global config.
@@ -138,11 +183,13 @@ export function checkFoundryRecipe(config, solc = TOOLCHAIN.solcVersion) {
       Object.entries(EFFECTIVE_RECIPE).some(([key, value]) => JSON.stringify(config[key]) !== JSON.stringify(value))) throw new KitError('TOOLCHAIN_MISMATCH');
 }
 
-export async function verifyToolchain(env = process.env, pin = TOOLCHAIN) {
+async function inspectToolchain(env = process.env, pin = TOOLCHAIN) {
   const childEnv = forgeEnv(env);
   const forgePath = await resolveForgePath(childEnv.PATH);
   if (await sha256File(forgePath) !== pin.forgeSha256) throw new KitError('TOOLCHAIN_MISMATCH');
-  const solcPath = env.FOUNDRY_SOLC || resolve(env.HOME || homedir(), '.svm', pin.solcVersion, `solc-${pin.solcVersion}`);
+  const solcOverride = typeof env?.FOUNDRY_SOLC === 'string' && env.FOUNDRY_SOLC.length > 0 ? env.FOUNDRY_SOLC : undefined;
+  const solcPath = solcOverride ?? resolve(env?.HOME || homedir(), '.svm', pin.solcVersion, `solc-${pin.solcVersion}`);
+  await checkSolcPath(solcPath);
   if (await sha256File(solcPath) !== pin.solcSha256) throw new KitError('TOOLCHAIN_MISMATCH');
   let version;
   try { version = (await run(forgePath, ['--version'], { env: childEnv })).stdout; } catch { throw new KitError('TOOLCHAIN_MISMATCH'); }
@@ -151,13 +198,25 @@ export async function verifyToolchain(env = process.env, pin = TOOLCHAIN) {
   let config;
   try { config = JSON.parse((await run(forgePath, ['config', '--json'], { cwd: EVM_DIR, env: childEnv })).stdout); }
   catch { throw new KitError('TOOLCHAIN_MISMATCH'); }
-  checkFoundryRecipe(config, env.FOUNDRY_SOLC || pin.solcVersion);
-  return { forgeVersion, forgeCommit, forgeSha256: pin.forgeSha256, solcVersion: pin.solcVersion, solcSha256: pin.solcSha256 };
+  checkFoundryRecipe(config, solcOverride ?? pin.solcVersion);
+  return {
+    forgePath,
+    toolchain: { forgeVersion, forgeCommit, forgeSha256: pin.forgeSha256, solcVersion: pin.solcVersion, solcSha256: pin.solcSha256 },
+  };
+}
+
+export async function verifyToolchain(env = process.env, pin = TOOLCHAIN) {
+  return (await inspectToolchain(env, pin)).toolchain;
 }
 
 /** The forge on PATH and the solc Foundry will use must be the pinned ones; returns what was checked, for the record. */
 export async function checkToolchain(env = process.env) {
   return verifyToolchain(env, TOOLCHAIN);
+}
+
+/** Verifies the pinned toolchain and returns the verified absolute `forge` binary path. */
+export async function verifiedForgePath(env = process.env, pin = TOOLCHAIN) {
+  return (await inspectToolchain(env, pin)).forgePath;
 }
 
 /**
