@@ -70,10 +70,10 @@ export function createOfflineStealth(input: OfflineStealthOptions): StealthResul
       if (job.timedOut) return stop('TIMEOUT'); if (job.cancelled || job.controller.signal.aborted) return stop('CANCELLED');
     }
     const release = (job: Job): void => { wipeJob(job); job.buffers.clear(); if (active === job) active = undefined; };
-    function sync<T>(work: (job: Job) => T): StealthResult<T> {
+    function sync<T>(work: (job: Job) => T, onAbort?: () => void): StealthResult<T> {
       let job: Job | undefined;
       try { job = admit(); guard(job); const value = work(job); guard(job); return success(value); }
-      catch (error) { return failure(codeOf(error)); } finally { if (job) release(job); }
+      catch (error) { onAbort?.(); return failure(codeOf(error)); } finally { if (job) release(job); }
     }
     function viewOf(handle: unknown, job: Job): View {
       guard(job); if (typeof handle !== 'object' || handle === null) return stop('INVALID_HANDLE');
@@ -108,17 +108,19 @@ export function createOfflineStealth(input: OfflineStealthOptions): StealthResul
     const facade: OfflineStealth = {
       kind: 'offline-stealth-comparison', profileId, context, close,
       createViewingKey() {
+        let view: View | undefined;
         return sync(job => {
           guard(job); if (ownedViews.size >= MAX_VIEW_HANDLES) return stop('CAPACITY_EXCEEDED');
           const secret = entropy(job), publicKey = publicOf(secret); guard(job);
           if (ownedViews.size >= MAX_VIEW_HANDLES) return stop('CAPACITY_EXCEEDED');
-          const view: View = { secret, publicKey, closed: false }; ownedViews.add(view);
+          view = { secret, publicKey, closed: false }; ownedViews.add(view);
+          const created = view;
           const handle: ViewingHandle = Object.freeze({ kind: 'offline-stealth-viewing-handle', purpose: 'view-only', profileId, context,
-            viewingPublicKeyHex: publicKey, close() { revoke(view); if (active) { wipeJob(active); active.controller.abort(); } } });
+            viewingPublicKeyHex: publicKey, close() { revoke(created); if (active) { wipeJob(active); active.controller.abort(); } } });
           views.set(handle, view); guard(job, view);
           // Transfer only to the private live handle after all callbacks. Public output contains no scalar.
           job.buffers.delete(secret); return handle;
-        });
+        }, () => { if (view) revoke(view); });
       },
       recipientMetaAddress(handle, spendingPublicKeyHex) {
         return sync(job => { const view = viewOf(handle, job), spend = spendOf(spendingPublicKeyHex, view, job); guard(job, view);
@@ -142,7 +144,8 @@ export function createOfflineStealth(input: OfflineStealthOptions): StealthResul
         let cancel: (() => void) | undefined, logicalAbort: (() => void) | undefined;
         let drain: Promise<StealthResult<ComparisonReport>> | undefined;
         const cleanup = (): void => {
-          if (timer !== undefined) clearTimeout(timer); if (signal && cancel) Reflect.apply(nativeRemoveListener, signal, ['abort', cancel]);
+          if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+          if (signal && cancel) { try { Reflect.apply(nativeRemoveListener, signal, ['abort', cancel]); } catch { /* Cleanup cannot throw out of finally. */ } }
           if (job && logicalAbort) Reflect.apply(nativeRemoveListener, job.controller.signal, ['abort', logicalAbort]);
           lease?.release(); if (job) release(job);
         };
@@ -164,7 +167,10 @@ export function createOfflineStealth(input: OfflineStealthOptions): StealthResul
           const guardAll = (): void => { guard(physical, view); lease!.guard(); guard(physical, view); };
           guardAll(); timer = setTimeout(() => { physical.timedOut = true; wipeJob(physical); physical.controller.abort(); }, 30_000);
           const retired = new Promise<StealthResult<ComparisonReport>>(resolve => {
-            logicalAbort = () => resolve(failure(physical.clockReversed ? 'CLOCK_REVERSED' : physical.timedOut ? 'TIMEOUT' : closed || view.closed ? 'LOCKED' : 'CANCELLED'));
+            logicalAbort = () => {
+              if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+              resolve(failure(physical.clockReversed ? 'CLOCK_REVERSED' : physical.timedOut ? 'TIMEOUT' : closed || view.closed ? 'LOCKED' : 'CANCELLED'));
+            };
             Reflect.apply(nativeAddListener, physical.controller.signal, ['abort', logicalAbort, { once: true }]);
             if (physical.controller.signal.aborted) logicalAbort();
           });

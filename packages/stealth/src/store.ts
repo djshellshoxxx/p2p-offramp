@@ -14,15 +14,24 @@ export interface StoreLease {
 }
 const stores = new WeakMap<object, { readonly binding: ComparisonBinding; begin(onRevoked: () => void): StoreLease }>();
 function unwrap<T>(result: Result<T>): T {
-  if (result.ok) return result.value;
-  let code: unknown;
+  let ok: unknown, hasValue = false, value: unknown, code: unknown;
   try {
-    const wrapper = Object.getOwnPropertyDescriptor(result, 'error');
-    const error = wrapper && 'value' in wrapper ? wrapper.value : undefined;
-    const descriptor = typeof error === 'object' && error !== null ? Object.getOwnPropertyDescriptor(error, 'code') : undefined;
-    if (descriptor && 'value' in descriptor) code = descriptor.value;
+    if (typeof result === 'object' && result !== null) {
+      const okDesc = Object.getOwnPropertyDescriptor(result, 'ok');
+      ok = okDesc && 'value' in okDesc ? okDesc.value : undefined;
+      if (ok === true) {
+        const valueDesc = Object.getOwnPropertyDescriptor(result, 'value');
+        if (valueDesc && 'value' in valueDesc) { hasValue = true; value = valueDesc.value; }
+      } else if (ok === false) {
+        const wrapper = Object.getOwnPropertyDescriptor(result, 'error');
+        const error = wrapper && 'value' in wrapper ? wrapper.value : undefined;
+        const descriptor = typeof error === 'object' && error !== null ? Object.getOwnPropertyDescriptor(error, 'code') : undefined;
+        if (descriptor && 'value' in descriptor) code = descriptor.value;
+      }
+    }
   } catch { /* Foreign diagnostic reflection retains the fixed conservative fallback. */ }
-  return stop(code === 'LOCKED' || code === 'CONFLICT' || code === 'CANCELLED' ? code : code === 'LIMIT_EXCEEDED' || code === 'QUOTA_EXCEEDED' || code === 'REKEY_REQUIRED' ? 'CAPACITY_EXCEEDED' : 'COMMIT_UNKNOWN');
+  if (ok === true && hasValue) return value as T;
+  return stop(ok === false && (code === 'LOCKED' || code === 'CONFLICT' || code === 'CANCELLED') ? code : ok === false && (code === 'LIMIT_EXCEEDED' || code === 'QUOTA_EXCEEDED' || code === 'REKEY_REQUIRED') ? 'CAPACITY_EXCEEDED' : 'COMMIT_UNKNOWN');
 }
 function encode(value: object): string {
   const bytes = new TextEncoder().encode(JSON.stringify(value)); try { if (bytes.length > MAX_PAYLOAD_BYTES) return stop('CAPACITY_EXCEEDED'); return encodeBase64url(bytes); }
@@ -48,6 +57,7 @@ export function createEncryptedComparisonStore(input: ComparisonStoreOptions): S
     let closed = false, active: { readonly revoked: () => void; readonly controller: AbortController } | undefined;
     const close = (): void => { if (closed) return; closed = true; lifetime.abort(); active?.controller.abort(); try { active?.revoked(); } catch { /* Already revoked. */ } lease?.dispose(); };
     lease = unwrap(vault.captureSession(raw.session as VaultSession, close)); const captured = lease;
+    if (closed) { lease.dispose(); return failure('LOCKED'); }
     const facade = Object.freeze({ kind: 'offline-encrypted-stealth-store' as const, close });
     stores.set(facade, { binding, begin(onRevoked) {
       if (active) return stop('CONFLICT'); if (closed) return stop('LOCKED');
@@ -64,7 +74,7 @@ export function createEncryptedComparisonStore(input: ComparisonStoreOptions): S
       try { guard(); } catch (error) { release(); throw error; }
       return Object.freeze({ signal: lifetime.signal, binding, guard, release,
         async read() {
-          guard(); const session = captured.current(); guard(); if (!session) return stop('LOCKED'); revision = session.revision;
+          guard(); const session = captured.current(); guard(); if (!session) return stop('LOCKED'); revision = integer(session.revision);
           const actual = unwrap(await commit(session.sessionId, revision, [], admission.controller.signal, guard)); guard(); if (actual !== revision) return stop('CONFLICT');
           const records = unwrap(await list(session.sessionId, 'preference')); guard();
           let cursor: ClaimedCursor | null = null, hasCursor = false; const candidates: ObservedAnnouncement[] = [], ids = new Set<string>();
@@ -114,5 +124,8 @@ export function createEncryptedComparisonStore(input: ComparisonStoreOptions): S
 }
 export function beginStore(input: unknown, expected: ComparisonBinding, onRevoked: () => void): StoreLease {
   if (typeof input !== 'object' || input === null) return stop('INVALID_HANDLE'); const store = stores.get(input);
-  if (!store) return stop('INVALID_HANDLE'); if (bindingText(store.binding) !== bindingText(expected)) return stop('CONTEXT_MISMATCH'); return store.begin(onRevoked);
+  if (!store) return stop('INVALID_HANDLE');
+  if (store.binding.profileId !== expected.profileId) return stop('PROFILE_MISMATCH');
+  if (bindingText(store.binding) !== bindingText(expected)) return stop('CONTEXT_MISMATCH');
+  return store.begin(onRevoked);
 }

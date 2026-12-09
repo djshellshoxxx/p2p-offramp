@@ -17,7 +17,8 @@ function tokenOf(input: unknown): string | null { return input === null ? null :
 function requestOf(input: unknown): ComparisonRequest {
   const r = data(input, ['profileId', 'context', 'expectedAnnouncer', 'fromBlock', 'toBlock', 'anchorHash', 'expectedCursor']);
   const fromBlock = uint(r.fromBlock), toBlock = uint(r.toBlock);
-  if (toBlock < fromBlock || toBlock - fromBlock >= BigInt(MAX_BLOCKS)) return stop('CAPACITY_EXCEEDED');
+  if (toBlock < fromBlock) return stop();
+  if (toBlock - fromBlock >= BigInt(MAX_BLOCKS)) return stop('CAPACITY_EXCEEDED');
   return Object.freeze({ profileId: profileOf(r.profileId), context: contextOf(r.context), expectedAnnouncer: address(r.expectedAnnouncer),
     fromBlock, toBlock, anchorHash: hash(r.anchorHash), expectedCursor: cursorOf(r.expectedCursor) });
 }

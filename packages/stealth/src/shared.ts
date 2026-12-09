@@ -12,19 +12,30 @@ export const failure = <T = never>(code: StealthError): StealthResult<T> => Obje
 export const success = <T>(value: T): StealthResult<T> => Object.freeze({ ok: true, value });
 export function result<T>(work: () => T): StealthResult<T> { try { return success(work()); } catch (error) { return failure(codeOf(error)); } }
 export const diagnostic = <T extends object>(value: T): Readonly<T & DiagnosticOnly> => Object.freeze({ ...value, diagnosticOnly: true, economicAuthority: false });
+const nativeSignalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
+const nativeSignalAny = typeof (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any === 'function'
+  ? (AbortSignal as unknown as { any: (signals: AbortSignal[]) => AbortSignal }).any.bind(AbortSignal)
+  : undefined;
+function reflect<T>(operation: () => T): T {
+  try { return operation(); } catch { return stop(); }
+}
 export function data(input: unknown, required: readonly string[]): Record<string, unknown> {
-  if (typeof input !== 'object' || input === null || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) return stop();
-  const keys = Reflect.ownKeys(input); if (keys.length !== required.length || keys.some(k => typeof k !== 'string' || !required.includes(k))) return stop();
+  if (typeof input !== 'object' || input === null) return stop();
+  const proto = reflect(() => Object.getPrototypeOf(input));
+  if (proto !== Object.prototype && proto !== null) return stop();
+  const keys = reflect(() => Reflect.ownKeys(input));
+  if (keys.length !== required.length || keys.some(k => typeof k !== 'string' || !required.includes(k))) return stop();
   const out = Object.create(null) as Record<string, unknown>;
-  for (const key of required) { const d = Object.getOwnPropertyDescriptor(input, key); if (!d || !d.enumerable || !('value' in d)) return stop(); out[key] = d.value; }
+  for (const key of required) { const d = reflect(() => Object.getOwnPropertyDescriptor(input, key)); if (!d || !d.enumerable || !('value' in d)) return stop(); out[key] = d.value; }
   return out;
 }
 export function array(input: unknown, maximum: number): unknown[] {
-  if (!Array.isArray(input) || Object.getPrototypeOf(input) !== Array.prototype) return stop();
-  const size = Object.getOwnPropertyDescriptor(input, 'length')?.value;
-  if (!Number.isSafeInteger(size) || size < 0) return stop(); if (size > maximum) return stop('CAPACITY_EXCEEDED');
-  if (Reflect.ownKeys(input).length !== size + 1) return stop();
-  return Array.from({ length: size }, (_, i) => { const d = Object.getOwnPropertyDescriptor(input, String(i)); if (!d || !d.enumerable || !('value' in d)) return stop(); return d.value as unknown; });
+  if (typeof input !== 'object' || input === null) return stop();
+  if (!reflect(() => Array.isArray(input)) || reflect(() => Object.getPrototypeOf(input)) !== Array.prototype) return stop();
+  const size = reflect(() => Object.getOwnPropertyDescriptor(input, 'length'))?.value;
+  if (!Number.isSafeInteger(size) || Object.is(size, -0) || size < 0) return stop(); if (size > maximum) return stop('CAPACITY_EXCEEDED');
+  if (reflect(() => Reflect.ownKeys(input)).length !== size + 1) return stop();
+  return Array.from({ length: size }, (_, i) => { const d = reflect(() => Object.getOwnPropertyDescriptor(input, String(i))); if (!d || !d.enumerable || !('value' in d)) return stop(); return d.value as unknown; });
 }
 export function bareHex(input: unknown, minimumBytes: number, maximumBytes = minimumBytes): string {
   if (typeof input !== 'string' || input.length < minimumBytes * 2 || input.length > maximumBytes * 2 || input.length % 2 !== 0 || !/^[0-9a-f]*$/.test(input)) return stop();
@@ -36,10 +47,12 @@ export const address = (input: unknown): string => typeof input === 'string' && 
 export const hash = (input: unknown): string => typeof input === 'string' && /^0x[0-9a-f]{64}$/.test(input) ? input : stop();
 export const MAX_U256 = (1n << 256n) - 1n;
 export const uint = (input: unknown): bigint => typeof input === 'bigint' && input >= 0n && input <= MAX_U256 ? input : stop();
-export const integer = (input: unknown): number => typeof input === 'number' && Number.isSafeInteger(input) && input >= 0 ? input : stop();
+export const integer = (input: unknown): number => typeof input === 'number' && Number.isSafeInteger(input) && !Object.is(input, -0) && input >= 0 ? input : stop();
 export const bool = (input: unknown): boolean => typeof input === 'boolean' ? input : stop();
 export function signalAborted(signal?: AbortSignal): boolean {
   if (signal === undefined) return false;
-  try { return Reflect.apply(Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!, signal, []); }
-  catch { return stop(); }
+  try {
+    nativeSignalAny?.([signal]);
+    return Reflect.apply(nativeSignalAborted, signal, []) as boolean;
+  } catch { return stop(); }
 }

@@ -3,12 +3,26 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { derivePublic, compressedPoint, scalarOf, publicOf, publicFromDigest, parseRecipientUri } from '../src/math.ts';
-import { codeOf, bytesOf, hexOf } from '../src/shared.ts';
+import { codeOf, bytesOf, hexOf, integer, data, array, signalAborted } from '../src/shared.ts';
 import { FIELD_PRIME, SCALAR_ORDER } from '../src/profiles.ts';
 import { decodeAnnouncement, parseMetadataHex, ANNOUNCEMENT_TOPIC0 } from '../index.ts';
 import { REF, SDK, CONTEXT, SPEND, ANNOUNCER, val, fail, logFor, word } from './fixtures/helpers.mjs';
 const vectorBytes = readFileSync(new URL('./fixtures/comparison-vectors.json', import.meta.url)), vectors = JSON.parse(vectorBytes);
 const rejects = (work, code) => assert.throws(work, error => codeOf(error) === code);
+test('shared parsers reject -0, NaN, overflow, and Proxy reflection traps without leaking messages', () => {
+  for (const bad of [-0, -1, 1.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, '0', null]) rejects(() => integer(bad), 'INVALID_INPUT');
+  assert.equal(integer(0), 0); assert.equal(integer(42), 42);
+  const trap = new Proxy({}, { getPrototypeOf() { throw Error('secret error'); } });
+  rejects(() => data(trap, ['a']), 'INVALID_INPUT');
+  assert.throws(() => data(trap, ['a']), error => error.message === 'Offline stealth comparison unavailable.');
+  const arrTrap = new Proxy([], { getOwnPropertyDescriptor() { throw Error('secret error'); } });
+  assert.throws(() => array(arrTrap, 4), error => codeOf(error) === 'INVALID_INPUT' && error.message === 'Offline stealth comparison unavailable.');
+  let proxyTrapHits = 0;
+  const sig = new AbortController().signal;
+  const sigProxy = new Proxy(sig, new Proxy({}, { get(_, trapName) { return (...args) => { proxyTrapHits++; return Reflect[trapName](...args); }; } }));
+  rejects(() => signalAborted(sigProxy), 'INVALID_INPUT');
+  assert.equal(proxyTrapHits, 0);
+});
 for (const profile of vectors.profiles) test(`public independent fixture: ${profile.id} exact preimage/hash/tag/address and recipient equality`, () => {
   const sender = derivePublic(profile.id, bytesOf(vectors.ephemeralScalarPublicFixtureHex), vectors.viewingPublicKeyHex, SPEND);
   const receiver = derivePublic(profile.id, bytesOf(vectors.viewingScalarPublicFixtureHex), vectors.ephemeralPublicKeyHex, SPEND);

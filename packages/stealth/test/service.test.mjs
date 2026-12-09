@@ -74,3 +74,25 @@ test('local view capacity is bounded without increasing entropy consumption; rev
   assertFailure(nativeFill(bytes => { calls++; return bytes; }, () => s.createViewingKey()), 'CAPACITY_EXCEEDED'); assert.equal(calls, 0);
   views[0].close(); assertValue(s.createViewingKey()); s.close();
 });
+test('createViewingKey timeout on final owner check wipes secret and does not leak a view slot', () => {
+  const originalNow = Date.now; let wall = 1_700_000_000_000, calls = 0, jumpAt = Infinity, secret;
+  Date.now = () => wall;
+  try {
+    const s = make(REF, () => { calls++; return true; });
+    assertValue(s.createViewingKey());
+    const totalCalls = calls;
+    s.close();
+    for (const offset of [1, 2]) {
+      calls = 0; jumpAt = totalCalls - offset; secret = undefined;
+      const s2 = make(REF, () => { calls++; if (calls === jumpAt) wall += 30_001; return true; });
+      const result = nativeFill(bytes => { if (!secret) secret = bytes; bytes.fill(0); bytes[31] = 5; return bytes; }, () => s2.createViewingKey());
+      assertFailure(result, 'TIMEOUT');
+      assert.equal(secret.byteLength, 32);
+      assert.equal(secret.every(b => b === 0), true, `offset ${offset}: timed-out view secret must be wiped`);
+      jumpAt = Infinity;
+      const slots = Array.from({ length: 16 }, () => assertValue(s2.createViewingKey()));
+      assert.equal(slots.length, 16);
+      s2.close();
+    }
+  } finally { Date.now = originalNow; }
+});

@@ -15,6 +15,9 @@ test('returned vault diagnostics never invoke accessors or accept inherited code
   const scenarios = [
     ['code accessor', touch => ({ ok: false, error: { get code() { touch(); return 'CONFLICT'; } } }), 'COMMIT_UNKNOWN'],
     ['wrapper accessor', touch => ({ ok: false, get error() { touch(); return { code: 'CONFLICT' }; } }), 'COMMIT_UNKNOWN'],
+    ['ok accessor', touch => ({ get ok() { touch(); return false; }, error: { code: 'CONFLICT' } }), 'COMMIT_UNKNOWN'],
+    ['value accessor on ok', touch => ({ ok: true, get value() { touch(); return {}; } }), 'COMMIT_UNKNOWN'],
+    ['inherited ok', () => Object.assign(Object.create({ ok: true, value: {} }), {}), 'COMMIT_UNKNOWN'],
     ['inherited code', () => ({ ok: false, error: Object.create({ code: 'CONFLICT' }) }), 'COMMIT_UNKNOWN'],
     ['inherited wrapper', () => Object.assign(Object.create({ error: { code: 'CONFLICT' } }), { ok: false }), 'COMMIT_UNKNOWN'],
     ['code descriptor trap', () => ({ ok: false, error: new Proxy({ code: 'CONFLICT' }, { getOwnPropertyDescriptor() { throw Error('secret error'); } }) }), 'COMMIT_UNKNOWN'],
@@ -197,4 +200,25 @@ test('local30-second wall deadline refuses late output without waiting for a thr
     fail(await s.run(requestFor(), { async readOfflinePage(q) { wall += 30_001; return pageFor(q, [eventFor(s.claim)]); } }), 'TIMEOUT');
     assert.equal(s.storage.writes, 1);
   } finally { Date.now = original; }
+});
+test('synchronous revocation during vault.captureSession disposes the lease and refuses store creation', async t => {
+  const s = await setup(t), original = s.vault.captureSession.bind(s.vault); let disposed = false;
+  s.vault.captureSession = (session, onRevoked) => {
+    const r = original(session, onRevoked);
+    if (!r.ok) return r;
+    onRevoked();
+    return { ok: true, value: Object.freeze({ current: r.value.current, dispose() { disposed = true; r.value.dispose(); } }) };
+  };
+  const result = createEncryptedComparisonStore({ ...binding(s), vault: s.vault, session: s.session, isCurrent: () => true });
+  fail(result, 'LOCKED'); assert.equal(disposed, true);
+});
+test('inverted block range fails with INVALID_INPUT and mismatched store profile fails with PROFILE_MISMATCH', async t => {
+  const s = await setup(t); let calls = 0;
+  const source = { async readOfflinePage(q) { calls++; return pageFor(q, []); } };
+  fail(await s.run(requestFor({ fromBlock: 5n, toBlock: 2n }), source), 'INVALID_INPUT');
+  assert.equal(calls, 0);
+  const sdkStore = val(createEncryptedComparisonStore({ ...binding(s), profileId: SDK, vault: s.vault, session: s.session, isCurrent: () => true }));
+  t.after(() => sdkStore.close());
+  fail(await s.service.comparePages(s.view, SPEND, requestFor(), source, sdkStore), 'PROFILE_MISMATCH');
+  assert.equal(calls, 0);
 });
