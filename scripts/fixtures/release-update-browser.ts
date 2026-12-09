@@ -1,8 +1,11 @@
-/** LOCAL compiled signed-asset update composition. The update controller, HTTP reader, accepted-floor store,
- * G05 broker, app services with their vault Worker and the EVM wallet adapter are actual sources. Trust, address,
- * certificate, direct-consent registry and the EIP-1193 provider are synthetic public fixture data only. */
+/** LOCAL compiled signed-asset update composition. The update controller, HTTP reader, accepted-floor store (behind
+ * a recording forwarder), G05 broker, app services with their vault Worker and the EVM wallet adapter are actual
+ * sources. Trust, address, certificate, direct-consent registry and the EIP-1193 provider are synthetic public
+ * fixture data only. */
 import { createAssetUpdateController, type UpdateCheck, type UpdateWalletLease } from '../../packages/security/src/release-update.ts';
-import { IndexedDbAcceptedReleaseStore, type AcceptedRelease } from '../../packages/security/src/release-update-store.ts';
+import {
+  IndexedDbAcceptedReleaseStore, acceptedRelease, type AcceptedRelease, type AcceptedReleaseStore,
+} from '../../packages/security/src/release-update-store.ts';
 import { UpdateHttpReader, type HttpFetchPort, type UpdateEndpoint } from '../../packages/security/src/release-update-http.ts';
 import { verifyRelease, readUntrustedReleaseManifest } from '../../packages/security/src/release-manifest.ts';
 import { SessionTransportPolicy, type TrustedTransportRegistryCapability } from '../../packages/transport/index.ts';
@@ -20,7 +23,7 @@ const locatorOrigin = __UPDATE_LOCAL_LOCATOR_ORIGIN__, channel = 'fixture-beta';
 const fail = (code: string): never => { throw Error(code); };
 
 const metrics = { fetches: 0, defaultFetches: 0, strictFetches: 0, opens: 0, walletPending: 0,
-  walletCalls: [] as string[], walletOutcome: 'none' };
+  walletCalls: [] as string[], walletOutcome: 'none', nativeAdvance: 'none', navigation: 'none' };
 const endpoints = new Map<string, string>();
 const register = (url: string): UpdateEndpoint => {
   for (const [endpointId, known] of endpoints) if (known === url) return { endpointId, url };
@@ -108,7 +111,19 @@ const source = {
     return register(new URL(name, destination(cid)).href);
   },
 };
-const store = new IndexedDbAcceptedReleaseStore(channel, keyId);
+const nativeStore = new IndexedDbAcceptedReleaseStore(channel, keyId);
+let nativeWritten: AcceptedRelease | undefined, probe: IDBDatabase | undefined;
+// The controller receives the native result unchanged. Native advance resolves 'written' only on a strict-durability
+// complete event, and only that committed floor is recorded for the destination check below.
+const store: AcceptedReleaseStore = {
+  read: signal => nativeStore.read(signal),
+  async advance(expected, next, signal, current) {
+    const result = await nativeStore.advance(expected, next, signal, current);
+    metrics.nativeAdvance = result; if (result === 'written') nativeWritten = next;
+    return result;
+  },
+  close: () => nativeStore.close(),
+};
 // The wallet lease refuses while the actual adapter's provider request is still pending, including after abort.
 const walletQuiescence = { acquire(): UpdateWalletLease | null {
   if (metrics.walletPending || exclusive) return null;
@@ -127,7 +142,23 @@ const controller = createAssetUpdateController({
   // The app runtime's opaque selection lease: a fresh Worker backup recheck and exactly one own acknowledged lock.
   backup: { capture: services.captureBackupSelection },
   walletQuiescence,
-  navigation: { openVerifiedDestination(url) { metrics.opens++; location.assign(url); } },
+  // Navigates only after the native store committed this floor and a read-only transaction, created now on an
+  // independent connection, returns it. That transaction sees every write issued before this call and none after.
+  navigation: { openVerifiedDestination(url) {
+    metrics.opens++; const expected = nativeWritten;
+    if (!expected || !probe) { metrics.navigation = 'FLOOR_NOT_WRITTEN'; return; }
+    const tx = probe.transaction('accepted', 'readonly'), get = tx.objectStore('accepted').get(channel + '\n' + keyId);
+    tx.oncomplete = () => {
+      let row: AcceptedRelease | null = null;
+      try { row = acceptedRelease(get.result ?? null, channel, keyId); } catch { /* malformed: refused below */ }
+      if (!row || row.sequence !== expected.sequence || row.manifestSha256 !== expected.manifestSha256) {
+        metrics.navigation = 'FLOOR_NOT_DURABLE'; return;
+      }
+      metrics.navigation = 'assigned'; console.info('LOCAL update navigation ' + JSON.stringify(metrics));
+      location.assign(url);
+    };
+    tx.onabort = () => { metrics.navigation = 'STORAGE_UNAVAILABLE'; };
+  } },
 });
 
 let candidate: object | undefined, lastCheck: UpdateCheck | undefined;
@@ -199,6 +230,13 @@ Object.assign(window, { updateFixture: {
   cas: (expected: AcceptedRelease | null, sequence: number) => casStore.advance(expected, { v: 1, channel: 'fixture-cas', keyId,
     sequence, manifestSha256: String(sequence).padStart(64, '0') }, signal(), () => {}),
   acceptedRows,
+  /** Opens the independent connection the destination check reads through; the floor database must already exist. */
+  armNavigationProbe: () => new Promise<void>((done, bad) => {
+    const request = indexedDB.open('p2p-offramp-accepted-releases', 1);
+    request.onupgradeneeded = () => { request.transaction?.abort(); bad(Error('MISSING_DATABASE')); };
+    request.onerror = () => bad(Error('STORAGE_UNAVAILABLE'));
+    request.onsuccess = () => { probe?.close(); probe = request.result; done(); };
+  }),
   corruptCas: () => new Promise<void>((done, bad) => {
     const request = indexedDB.open('p2p-offramp-accepted-releases', 1);
     request.onerror = () => bad(Error('STORAGE_UNAVAILABLE'));
@@ -224,6 +262,6 @@ Object.assign(window, { updateFixture: {
   async close() {
     ownerCurrent = false; for (const listener of [...invalidations]) listener();
     finishProvider?.(); await walletTask; await controller.dispose(); await nullController.dispose();
-    casStore.close(); adapter.dispose(); transport.dispose(); await services.dispose();
+    casStore.close(); probe?.close(); adapter.dispose(); transport.dispose(); await services.dispose();
   },
 } });

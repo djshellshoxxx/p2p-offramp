@@ -138,6 +138,8 @@ try {
   const context = await browser.newContext({ serviceWorkers: 'block' }), errors = [];
   // While armed, the destination navigation request is held until another source-origin document reads the floor.
   let peer, holdNavigation = false, floorAtNavigation;
+  // The navigating document cannot be evaluated while its request is held, so it reports its decision on the console.
+  const reportPrefix = 'LOCAL update navigation ', navigationReports = [];
   await context.route('**/*', async route => {
     const request = route.request(), u = new URL(request.url());
     if (request.method() === 'GET' && origins.includes(u.origin) && !u.search && !u.hash &&
@@ -153,7 +155,12 @@ try {
   async function open() {
     const page = await context.newPage(); page.setDefaultTimeout(60_000);
     page.on('pageerror', error => errors.push(String(error)));
-    page.on('console', message => { if (message.type() === 'error') errors.push('console: ' + message.text()); });
+    page.on('console', message => {
+      if (message.type() === 'error') errors.push('console: ' + message.text());
+      if (message.type() === 'info' && message.text().startsWith(reportPrefix)) {
+        navigationReports.push(JSON.parse(message.text().slice(reportPrefix.length)));
+      }
+    });
     await page.goto(sourceOrigin); await page.waitForFunction(() => !!window.updateFixture); return page;
   }
   const page = await open(), snap = p => p.evaluate(() => window.updateFixture.snapshot());
@@ -218,13 +225,24 @@ try {
   assert.equal(await page.evaluate(() => window.updateFixture.floor()), null);
   await page.evaluate(() => window.updateFixture.finishWallet());
   assert.equal((await snap(page)).metrics.walletOutcome, 'CANCELLED');
-  assert.equal((await snap(page)).metrics.opens, 0);
+  assert.equal((await snap(page)).metrics.opens, 0); assert.equal((await snap(page)).metrics.nativeAdvance, 'none');
 
+  await page.evaluate(() => window.updateFixture.armNavigationProbe());
   holdNavigation = true; const navigation = page.waitForURL(candidateOrigin + '/');
-  await page.locator('#update-accept').click(); await navigation;
+  await page.locator('#update-accept').click();
+  await navigation.catch(async error => {
+    const { metrics } = await snap(page);
+    throw Error('destination navigation not requested: ' + JSON.stringify(metrics), { cause: error });
+  });
   assert.equal(holdNavigation, false, 'the destination navigation request was observed');
+  // The only location.assign follows a committed native advance and an independent read created at the
+  // openVerifiedDestination call, so the floor was committed before navigation was requested.
+  assert.equal(navigationReports.length, 1); const [decision] = navigationReports;
+  assert.equal(decision.opens, 1); assert.equal(decision.nativeAdvance, 'written');
+  assert.equal(decision.navigation, 'assigned', 'native floor committed before navigation was requested');
   assert.deepEqual(floorAtNavigation, { v: 1, channel: 'fixture-beta', keyId: release.keyId, sequence: 2,
-    manifestSha256: sha(candidateBytes) }, 'the native accepted floor is durable before the destination document is requested');
+    manifestSha256: sha(candidateBytes) }, 'the floor is visible to another source-origin document before the ' +
+    'destination document is served');
   await page.waitForFunction(() => !!window.updateFixture);
   const destinationSnapshot = await snap(page);
   assert.equal(destinationSnapshot.state, 'locked'); assert.equal(destinationSnapshot.profileId, null);
