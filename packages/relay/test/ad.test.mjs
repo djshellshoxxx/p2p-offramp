@@ -246,6 +246,9 @@ test('NIP-09 deletion requires exact k=30078 and a-tag arity with no extra or du
     assert.equal(b.ingest(malformed), 'invalid', JSON.stringify(tags));
   }
   assert.equal(parseDeletion({ kind: DELETION_KIND, pubkey: seller.pubkey, created_at: NOW + 10, content: '', id: '0'.repeat(64), sig: '0'.repeat(128), tags: [['a', { toString: () => target }], ['k', '30078']] }), null);
+  for (const rawBad of [null, undefined, 'bad', 123, [], {}, { kind: DELETION_KIND, pubkey: seller.pubkey, created_at: NOW + 10, content: '', tags: null }]) {
+    assert.equal(parseDeletion(rawBad), null);
+  }
   assert.equal(b.revalidate(KEY).ok, true);
   const reordered = mkDel([['k', '30078'], ['a', target]]);
   assert.deepEqual(parseDeletion(reordered), { key: KEY, createdAt: NOW + 10 });
@@ -390,4 +393,60 @@ test('single-author tombstone flooding and expiring ads cannot evict another aut
     }
   }
   assert.equal(b3.ingest(sellerAd), 'deleted', 'seller tombstone survives multi-author Sybil flooding');
+});
+
+test('all 6 delivery permutations of [r1, r2, del], [r2a, r2b, del], and [r3, del, r2] preserve revision and conflict invariants', async () => {
+  const perms = (items) => [
+    [items[0], items[1], items[2]],
+    [items[0], items[2], items[1]],
+    [items[1], items[0], items[2]],
+    [items[1], items[2], items[0]],
+    [items[2], items[0], items[1]],
+    [items[2], items[1], items[0]],
+  ];
+  const r1 = await signedAd({ revision: 1, amountMax: '500000000' }, NOW);
+  const r2 = await signedAd({ revision: 2, amountMax: '600000000' }, NOW - 10);
+  const r2a = await signedAd({ revision: 2, amountMax: '700000000' }, NOW);
+  const r2b = await signedAd({ revision: 2, amountMax: '800000000' }, NOW - 10);
+  const r3 = await signedAd({ revision: 3, amountMax: '900000000' }, NOW);
+  const del = await createDeletionEvent(sellerCrypto, seller.pubkey, ORDER, NOW - 5);
+
+  // All 6 permutations of [r1 @ NOW, r2 @ NOW-10, del @ NOW-5]: r1 never survives in the book.
+  for (const [idx, seq] of perms([r1, r2, del]).entries()) {
+    const { b } = book();
+    for (const ev of seq) b.ingest(ev);
+    assert.equal(b.size, 0, `perm ${idx}: r1 must not remain active`);
+    assert.equal(b.list().length, 0, `perm ${idx}: list must be empty`);
+    assert.equal(b.revalidate(KEY).ok, false, `perm ${idx}: revalidate must fail`);
+    assert.equal(b.ingest(r1), 'stale-revision', `perm ${idx}: replaying r1 must stay rejected`);
+    assert.equal(b.ingest(r2), 'deleted', `perm ${idx}: replaying r2 must stay deleted`);
+    assert.equal(b.size, 0, `perm ${idx}: size stays 0 after replays`);
+  }
+
+  // All 6 permutations of [r2a @ NOW, r2b @ NOW-10, del @ NOW-5]: r2a never passes revalidate().ok unconflicted.
+  for (const [idx, seq] of perms([r2a, r2b, del]).entries()) {
+    const { b } = book();
+    for (const ev of seq) b.ingest(ev);
+    assert.equal(b.revalidate(KEY).ok, false, `equivocation perm ${idx}: r2a must never pass revalidate().ok`);
+    assert.equal(b.list().length, 0, `equivocation perm ${idx}: list must be empty`);
+    b.ingest(r2a);
+    b.ingest(r2b);
+    assert.equal(b.revalidate(KEY).ok, false, `equivocation perm ${idx}: remains un-revalidatable after replays`);
+    assert.equal(b.list().length, 0);
+    const r3Res = b.ingest(r3);
+    assert.ok(r3Res === 'accepted' || r3Res === 'replaced', `equivocation perm ${idx}: r3 resolves cleanly`);
+    assert.equal(b.revalidate(KEY).ok, true);
+  }
+
+  // Strictly newer higher revision r3 @ NOW survives a deleted lower revision r2 @ NOW-10 under del @ NOW-5.
+  {
+    const { b } = book();
+    assert.equal(b.ingest(r3), 'accepted');
+    assert.equal(b.ingest(del), 'accepted');
+    assert.equal(b.ingest(r2), 'deleted');
+    assert.equal(b.size, 1);
+    assert.equal(b.list().length, 1);
+    assert.equal(b.list()[0].ad.revision, 3);
+    assert.equal(b.revalidate(KEY).ok, true);
+  }
 });

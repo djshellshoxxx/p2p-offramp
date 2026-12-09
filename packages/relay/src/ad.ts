@@ -21,6 +21,11 @@ export const MAX_AD_CONTENT_BYTES = 2048;
 export const MAX_FUTURE_SKEW_SECONDS = 120;
 export const MAX_REVISION = 1_000_000;
 export const MAX_RETAINED_ORDERS = 1000;
+/**
+ * Global tombstone/retired-revision slot bound. Fair-share per-author eviction isolates single-author and
+ * multi-key floods up to MAX_TOMBSTONES distinct pubkeys, after which permissionless Sybil keys hit the
+ * pigeonhole capacity bound.
+ */
 export const MAX_TOMBSTONES = 1000;
 export const RAIL_CLASSES = Object.freeze(['bank-transfer', 'instant-bank', 'card', 'cash', 'mobile-money', 'other'] as const);
 export type RailClass = typeof RAIL_CLASSES[number];
@@ -149,16 +154,19 @@ export function validateAdEvent(event: NostrEvent, nowSeconds: number): { ok: tr
 }
 /** Parse a deletion request; returns the targeted ad key and its created_at bound, or null. Only same-author targets count. */
 export function parseDeletion(event: NostrEvent): { key: string; createdAt: number } | null {
-  if (event.kind !== DELETION_KIND || !Number.isSafeInteger(event.created_at) || event.created_at < 0) return null;
-  if (typeof event.content !== 'string' || !withinBytes(event.content, 256) || !Array.isArray(event.tags) || event.tags.length !== 2) return null;
-  const targets = event.tags.filter(tag => Array.isArray(tag) && tag[0] === 'a');
-  const kinds = event.tags.filter(tag => Array.isArray(tag) && tag[0] === 'k');
-  if (targets.length !== 1 || kinds.length !== 1) return null;
-  const aTag = targets[0]!, kTag = kinds[0]!;
-  if (aTag.length !== 2 || kTag.length !== 2 || typeof aTag[1] !== 'string' || kTag[1] !== String(AD_KIND)) return null;
-  const match = /^30078:([0-9a-f]{64}):p2p-offramp:v1:([0-9a-f]{64})$/.exec(aTag[1]);
-  if (match === null || match[1] !== event.pubkey) return null;
-  return { key: adKey(match[1] as string, match[2] as string), createdAt: event.created_at };
+  try {
+    if (typeof event !== 'object' || event === null || Array.isArray(event)) return null;
+    if (event.kind !== DELETION_KIND || !Number.isSafeInteger(event.created_at) || event.created_at < 0) return null;
+    if (typeof event.content !== 'string' || !withinBytes(event.content, 256) || !Array.isArray(event.tags) || event.tags.length !== 2) return null;
+    const targets = event.tags.filter(tag => Array.isArray(tag) && tag[0] === 'a');
+    const kinds = event.tags.filter(tag => Array.isArray(tag) && tag[0] === 'k');
+    if (targets.length !== 1 || kinds.length !== 1) return null;
+    const aTag = targets[0]!, kTag = kinds[0]!;
+    if (aTag.length !== 2 || kTag.length !== 2 || typeof aTag[1] !== 'string' || kTag[1] !== String(AD_KIND)) return null;
+    const match = /^30078:([0-9a-f]{64}):p2p-offramp:v1:([0-9a-f]{64})$/.exec(aTag[1]);
+    if (match === null || match[1] !== event.pubkey) return null;
+    return { key: adKey(match[1] as string, match[2] as string), createdAt: event.created_at };
+  } catch { return null; }
 }
 
 export type IngestResult = 'accepted' | 'replaced' | 'duplicate' | 'stale-revision' | 'conflict' | 'deleted' | 'invalid' | 'expired' | 'clock-unknown';
@@ -178,7 +186,11 @@ interface BoundedAuthorMap<V> {
   get(key: string): V | undefined;
   set(author: string, key: string, value: V): void;
 }
-/** Bounded map whose eviction targets the oldest entry of the author holding the most slots. */
+/**
+ * Bounded map whose eviction targets the oldest entry of the author holding the most slots.
+ * Isolates single-author and concentrated multi-key floods up to MAX_TOMBSTONES distinct pubkeys,
+ * after which permissionless Sybil keys hit the pigeonhole capacity bound.
+ */
 function createBoundedAuthorMap<V>(maxSize: number): BoundedAuthorMap<V> {
   const entries = new Map<string, { readonly author: string; value: V }>();
   const byAuthor = new Map<string, Set<string>>();
@@ -228,8 +240,8 @@ export function createOrderBook(options: OrderBookOptions): OrderBook {
   const tombstones = createBoundedAuthorMap<Tombstone>(MAX_TOMBSTONES);
   const retiredRevisions = createBoundedAuthorMap<number>(MAX_TOMBSTONES);
   const now = (): number | null => { try { const v = options.nowSeconds(); return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null; } catch { return null; } };
-  const retireEntry = (key: string, entry: Entry): void => {
-    const floor = entry.conflicting.size > 0 ? entry.current.ad.revision + 1 : entry.current.ad.revision;
+  const retireEntry = (key: string, entry: Entry, deleted = false): void => {
+    const floor = deleted || entry.conflicting.size > 0 ? entry.current.ad.revision + 1 : entry.current.ad.revision;
     if (floor > (retiredRevisions.get(key) ?? 0)) retiredRevisions.set(entry.current.author, key, floor);
     const tomb = tombstones.get(key);
     if (tomb !== undefined && floor > tomb.minRevision) tomb.minRevision = floor;
@@ -245,7 +257,7 @@ export function createOrderBook(options: OrderBookOptions): OrderBook {
     const entry = entries.get(target.key);
     let minRevision = retiredRevisions.get(target.key) ?? 0;
     if (entry && entry.current.createdAt <= target.createdAt) {
-      const entryFloor = entry.conflicting.size > 0 ? entry.current.ad.revision + 1 : entry.current.ad.revision;
+      const entryFloor = entry.current.ad.revision + 1;
       if (entryFloor > minRevision) minRevision = entryFloor;
       entries.delete(target.key);
     }
@@ -272,10 +284,28 @@ export function createOrderBook(options: OrderBookOptions): OrderBook {
       const tomb = tombstones.get(ad.key);
       if (tomb !== undefined && ad.createdAt <= tomb.createdAt) {
         if (entries.has(ad.key)) sweep(t);
-        if (!entries.has(ad.key) && ad.ad.revision > tomb.minRevision) {
-          tomb.minRevision = ad.ad.revision;
-          if (ad.ad.revision > (retiredRevisions.get(ad.key) ?? 0)) retiredRevisions.set(ad.author, ad.key, ad.ad.revision);
+        const existing = entries.get(ad.key);
+        const raiseFloor = (floor: number): void => {
+          if (floor > tomb.minRevision) tomb.minRevision = floor;
+          if (floor > (retiredRevisions.get(ad.key) ?? 0)) retiredRevisions.set(ad.author, ad.key, floor);
+        };
+        if (existing) {
+          if (ad.ad.revision > existing.current.ad.revision) {
+            const floor = Math.max(ad.ad.revision + 1, existing.conflicting.size > 0 ? existing.current.ad.revision + 1 : existing.current.ad.revision);
+            entries.delete(ad.key);
+            raiseFloor(floor);
+            return 'deleted';
+          }
+          if (ad.ad.revision === existing.current.ad.revision) {
+            if (ad.eventId === existing.current.eventId || existing.conflicting.has(ad.eventId)) return 'duplicate';
+            if (existing.conflicting.size < 8) existing.conflicting.add(ad.eventId);
+            raiseFloor(existing.current.ad.revision + 1);
+            return 'conflict';
+          }
+          raiseFloor(ad.ad.revision + 1);
+          return 'deleted';
         }
+        raiseFloor(ad.ad.revision + 1);
         return 'deleted';
       }
       sweep(t);
@@ -303,7 +333,7 @@ export function createOrderBook(options: OrderBookOptions): OrderBook {
       const t = now(); if (t === null) return { ok: false, reason: 'clock-unknown' };
       const entry = entries.get(key); if (!entry) return { ok: false, reason: 'unknown' };
       const tomb = tombstones.get(key);
-      if (tomb !== undefined && entry.current.createdAt <= tomb.createdAt) { retireEntry(key, entry); entries.delete(key); return { ok: false, reason: 'deleted' }; }
+      if (tomb !== undefined && entry.current.createdAt <= tomb.createdAt) { retireEntry(key, entry, true); entries.delete(key); return { ok: false, reason: 'deleted' }; }
       if (t >= Number(entry.current.ad.expiresAtSeconds)) { retireEntry(key, entry); entries.delete(key); return { ok: false, reason: 'expired' }; }
       if (entry.conflicting.size > 0) return { ok: false, reason: 'conflict' };
       return { ok: true, ad: entry.current };
