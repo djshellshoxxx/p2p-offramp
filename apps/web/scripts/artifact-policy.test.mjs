@@ -288,6 +288,59 @@ test('optional-package admission blocks adversarial queries, hashes, virtual IDs
     assert.deepEqual(graph.modules.map(m => m.path), ['apps/web/src/real-core.ts']);
   }
 });
+test('staticBuildPlugin blocks split new URL(..., import.meta.url), CSS @import/url(), OutputAsset leaks, and .mts sinks in real Vite builds', async t => {
+  const { build } = await import('vite');
+  const root = await mkdtemp(join(tmpdir(), 'p2p-vite-bypass-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'packages/stealth'), { recursive: true });
+  await mkdir(join(root, 'apps/web/src'), { recursive: true });
+  await writeFile(join(root, 'packages/stealth/leak.ts'), 'export const leak = true;\n');
+  await writeFile(join(root, 'packages/stealth/style.css'), '.leak { color: red; }\n');
+  await writeFile(join(root, 'packages/stealth/icon.svg'), '<svg></svg>\n');
+  await writeFile(join(root, 'apps/web/src/secret.svg'), '<svg></svg>\n');
+  await writeFile(join(root, 'apps/web/index.html'), '<!doctype html><html><head><!-- OFFLINE_CONTENT_POLICY --></head><body><script type="module" src="./src/main.ts"></script></body></html>');
+
+  const runVite = async () => {
+    const outDir = await mkdtemp(join(root, 'out-'));
+    await build({
+      configFile: false,
+      root: join(root, 'apps/web'),
+      base: './',
+      logLevel: 'silent',
+      plugins: [staticBuildPlugin(root, 'meta', false)],
+      build: { outDir, emptyOutDir: true, assetsInlineLimit: 0 },
+    });
+  };
+
+  // 1. Split new URL(..., import.meta.url) targeting an optional package fails closed with NON_CORE_MODULE.
+  await writeFile(join(root, 'apps/web/src/main.ts'), 'export const u = new URL("../../../packages/stealth/leak.ts", import.meta.url).href;\n');
+  await assert.rejects(runVite(), /NON_CORE_MODULE/);
+
+  // 2. Split new URL(..., import.meta.url) targeting an unapproved .svg asset fails closed.
+  await writeFile(join(root, 'apps/web/src/main.ts'), 'export const u = new URL("./secret.svg", import.meta.url).href;\n');
+  await assert.rejects(runVite(), /UNREVIEWED_MODULE_TYPE|NON_CORE_MODULE/);
+
+  // 3. CSS @import referencing an optional package fails closed even if Vite inlines it before generateBundle.
+  await writeFile(join(root, 'apps/web/src/bad.css'), '@import "../../../packages/stealth/style.css";\n');
+  await writeFile(join(root, 'apps/web/src/main.ts'), 'import "./bad.css";\n');
+  await assert.rejects(runVite(), /SOURCE_POLICY/);
+
+  // 4. CSS url(...) referencing an optional package asset fails closed.
+  await writeFile(join(root, 'apps/web/src/bad.css'), 'body { background: url("../../../packages/stealth/icon.svg"); }\n');
+  await writeFile(join(root, 'apps/web/src/main.ts'), 'import "./bad.css";\n');
+  await assert.rejects(runVite(), /SOURCE_POLICY|NON_CORE_MODULE/);
+
+  // 5. Direct OutputAsset.originalFileNames check + .mts source policy check.
+  await writeFile(join(root, 'apps/web/src/bad.mts'), 'export const x = eval("1");\n');
+  const mtsCtx = { getModuleIds: () => [resolve(root, 'apps/web/src/bad.mts')], getModuleInfo: () => ({ isExternal: false }), emitFile() {} };
+  await assert.rejects(staticBuildPlugin(root, 'meta', false).generateBundle.call(mtsCtx, {}, {}), /SOURCE_POLICY/);
+
+  const assetBundle = {
+    'assets/leak-123.ts': { type: 'asset', fileName: 'assets/leak-123.ts', originalFileNames: ['../../packages/stealth/leak.ts'], source: 'export {};' },
+  };
+  const okCtx = { getModuleIds: () => [], getModuleInfo: () => ({ isExternal: false }), emitFile() {} };
+  await assert.rejects(staticBuildPlugin(root, 'meta', false).generateBundle.call(okCtx, {}, assetBundle), /NON_CORE_MODULE/);
+});
 test('favorites and templates admit only the exact private Worker graph and never the document or broad barrel', async () => {
   const favorites = ['packages/personalization/favorites.ts', 'packages/personalization/src/favorites.ts', 'packages/personalization/src/trade-draft-store.ts', 'packages/personalization/templates.ts'];
   for (const delivery of ['meta', 'header']) {

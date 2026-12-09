@@ -101,10 +101,16 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
   if (solanaLocalnet !== null && (typeof solanaLocalnet !== 'object' || Object.getPrototypeOf(solanaLocalnet) !== Object.prototype || Object.keys(solanaLocalnet).join() !== 'rpcOrigin')) throw new Error('SOLANA_LOCALNET_PROFILE_INVALID');
   const solanaPolicy = level => buildSolanaLocalnetContentPolicy({ version: 1, releaseId: 'local-development', delivery: level, rpcOrigin: solanaLocalnet.rpcOrigin });
   const policy = solanaLocalnet ? solanaPolicy(delivery) : profile ? localnetPolicy(delivery, profile.relayOrigin) : offlinePolicy(delivery);
+  let viteRoot = resolve(repositoryRoot, 'apps/web');
   return {
     name: `p2p-offline-static-${worker ? 'worker' : 'document'}`,
     apply: 'build',
     enforce: 'post',
+    configResolved(resolvedConfig) {
+      if (typeof resolvedConfig?.root === 'string' && resolvedConfig.root.length > 0) {
+        viteRoot = resolvedConfig.root;
+      }
+    },
     transformIndexHtml: {
       order: 'post',
       handler(html) {
@@ -116,8 +122,12 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
     },
     async generateBundle(_options, bundle) {
       const modules = [];
+      const admittedModulePaths = new Set();
       const rootResolved = resolve(repositoryRoot);
       const rootPosix = posix.normalize(rootResolved.replaceAll('\\', '/'));
+      const viteRootResolved = resolve(viteRoot);
+      const viteRootPosix = posix.normalize(viteRootResolved.replaceAll('\\', '/'));
+      const htmlEntryRel = posix.relative(rootPosix, posix.normalize(resolve(viteRootResolved, 'index.html').replaceAll('\\', '/')));
       const stripQuery = id => {
         const queryIndex = id.indexOf('?');
         return queryIndex >= 0 ? id.slice(0, queryIndex) : id;
@@ -163,7 +173,7 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
         let leafStat;
         for (let i = 0; i < parts.length; i++) {
           current = resolve(current, parts[i]);
-          const entryStat = await lstat(current);
+          const entryStat = await lstat(current, { bigint: true });
           if (entryStat.isSymbolicLink()) throw new Error(qrDecoder ? `QR_DECODER_MODULE: ${path}` : 'NON_CORE_MODULE');
           if (i === parts.length - 1) leafStat = entryStat;
         }
@@ -174,21 +184,51 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
         if (realRel !== path) throw new Error(qrDecoder ? `QR_DECODER_MODULE: ${path}` : 'NON_CORE_MODULE');
         if (qrDecoder) assertQrDecoderModule(realRel); else assertModuleAdmitted(realRel, profile !== null, solanaLocalnet !== null, worker);
         let source;
-        const handle = await open(clean, constants.O_RDONLY | constants.O_NOFOLLOW);
+        const handle = await open(clean, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
         try {
-          const fdStat = await handle.stat();
-          if (!fdStat.isFile() || fdStat.dev !== leafStat.dev || fdStat.ino !== leafStat.ino) {
+          const fdStat = await handle.stat({ bigint: true });
+          if (!fdStat.isFile() || fdStat.dev !== leafStat.dev || fdStat.ino !== leafStat.ino || fdStat.size !== leafStat.size) {
             throw new Error(qrDecoder ? `QR_DECODER_MODULE: ${path}` : 'NON_CORE_MODULE');
           }
           source = await handle.readFile({ encoding: 'utf8' });
         } finally {
           await handle.close();
         }
-        if ((!path.startsWith('node_modules/') || qrDecoder) && /\.[jt]sx?$/.test(clean)) inspectApplicationSource(path, source, {
+        if (clean.endsWith('.css') && /@(?:import\b|\\)|url\s*\(/i.test(source)) {
+          throw new Error(`SOURCE_POLICY: ${path}`);
+        }
+        if ((!path.startsWith('node_modules/') || qrDecoder) && /\.[cm]?[jt]sx?$/.test(clean)) inspectApplicationSource(path, source, {
           allowWebSocketConstructor: profile !== null && path === LOCALNET_WEBSOCKET_MODULE,
           allowFetch: solanaLocalnet !== null && worker && path === 'apps/web/src/solana-localnet/rpc.ts',
         });
+        admittedModulePaths.add(path);
         modules.push({ path, sha256: createHash('sha256').update(source).digest('hex') });
+      }
+      for (const asset of Object.values(bundle)) {
+        if (!asset || asset.type !== 'asset') continue;
+        const originals = Array.isArray(asset.originalFileNames) ? asset.originalFileNames : [];
+        for (const rawOriginal of originals) {
+          if (typeof rawOriginal !== 'string' || rawOriginal.length === 0) throw new Error('NON_CORE_MODULE');
+          if (isOptionalPackagePath(rawOriginal)) throw new Error('NON_CORE_MODULE');
+          if (hasUnsafePathSyntax(rawOriginal) || (sep === '/' && rawOriginal.includes('\\'))) throw new Error('NON_CORE_MODULE');
+          const originalSlash = rawOriginal.replaceAll('\\', '/');
+          const resolvedPosix = isAbsolute(rawOriginal)
+            ? posix.normalize(originalSlash)
+            : posix.resolve(viteRootPosix, originalSlash);
+          if (isAbsolute(rawOriginal) && originalSlash !== resolvedPosix) throw new Error('NON_CORE_MODULE');
+          const rel = posix.relative(rootPosix, resolvedPosix);
+          if (isOptionalPackagePath(rel)) throw new Error('NON_CORE_MODULE');
+          if (qrDecoder) assertQrDecoderModule(rel);
+          else assertModuleAdmitted(rel, profile !== null, solanaLocalnet !== null, worker);
+          const assetName = typeof asset.fileName === 'string' ? asset.fileName : '';
+          if (assetName === 'index.html') {
+            if (rel !== htmlEntryRel) throw new Error('NON_CORE_MODULE');
+          } else if (assetName.endsWith('.css')) {
+            if (rel !== htmlEntryRel && !admittedModulePaths.has(rel)) throw new Error('NON_CORE_MODULE');
+          } else {
+            throw new Error('UNREVIEWED_MODULE_TYPE');
+          }
+        }
       }
       modules.sort((a, b) => a.path.localeCompare(b.path, 'en'));
       const graph = qrDecoder ? qrDecoderGraph(modules, bundle, repositoryPath) : { version: 1, scope: worker ? 'native-worker' : 'document', modules,

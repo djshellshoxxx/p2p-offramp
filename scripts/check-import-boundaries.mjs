@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /** Static source-boundary checks. This does not prove runtime isolation or inspect arbitrary bundler transforms. */
-import { lstat, readdir, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, posix as pathPosix, relative, resolve, sep } from 'node:path';
 import { isMain } from './lib/is-main.mjs';
 import { OPTIONAL_PACKAGE_NAMES, isOptionalPackagePath } from './lib/optional-packages.mjs';
@@ -10,8 +11,10 @@ import {
   isCallExpression,
   isElementAccessExpression,
   isExportDeclaration,
+  isExternalModuleReference,
   isIdentifier,
   isImportDeclaration,
+  isImportEqualsDeclaration,
   isImportExpression,
   isImportTypeNode,
   isLiteralTypeNode,
@@ -74,7 +77,7 @@ function sourceKind(path) {
   return undefined;
 }
 async function collectSources(root) {
-  const output = [], findings = [];
+  const output = [], cssPaths = [], findings = [];
   const unavailable = path => findings.push({ file: path, line: 1, code: 'SOURCE_ENUMERATION_FAILED', detail: 'production directory or source link cannot be verified' });
   async function walk(dir) {
     let entries;
@@ -84,7 +87,11 @@ async function collectSources(root) {
       if (entry.isSymbolicLink()) {
         unavailable(path);
       } else if (entry.isDirectory()) await walk(path);
-      else if (entry.isFile() && SOURCE_EXTENSIONS.includes(extname(entry.name)) && sourceKind(relative(root, path))) output.push(path);
+      else if (entry.isFile()) {
+        const rel = relative(root, path);
+        if (extname(entry.name) === '.css') cssPaths.push(path);
+        else if (SOURCE_EXTENSIONS.includes(extname(entry.name)) && sourceKind(rel)) output.push(path);
+      }
     }
   }
   for (const dir of [resolve(root, 'packages'), resolve(root, 'apps/web/src')]) {
@@ -94,8 +101,9 @@ async function collectSources(root) {
     await walk(dir);
   }
   output.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  cssPaths.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   findings.sort((a, b) => a.file.localeCompare(b.file));
-  return { paths: output, findings };
+  return { paths: output, cssPaths, findings };
 }
 function addFinding(findings, file, node, code, detail = '') {
   let line = 1;
@@ -103,17 +111,32 @@ function addFinding(findings, file, node, code, detail = '') {
   findings.push({ file: file.fileName, line, code, detail });
 }
 function bareSpecifier(value) {
-  return !value.startsWith('.') && !value.startsWith('/') && !/^[a-zA-Z]:[\\/]/.test(value);
+  return !value.startsWith('.') && !value.startsWith('/') && !/^[a-zA-Z]:(?:$|[\\/])/.test(value);
 }
 function isNodeBuiltin(value) {
   const normalized = value.startsWith('node:') ? value.slice(5) : value;
-  return value.startsWith('node:') || NODE_BUILTINS.has(normalized);
+  const base = normalized.split('/')[0];
+  return value.startsWith('node:') || NODE_BUILTINS.has(normalized) || NODE_BUILTINS.has(base);
 }
 function stringLiteralText(node) {
   return node && isStringLiteralLikeNode(node) ? node.text : undefined;
 }
 function isImportMeta(node) {
   return Boolean(node && isMetaProperty(node) && node.keywordToken === SyntaxKind.ImportKeyword);
+}
+const GLOBAL_CONTAINER_NAMES = new Set(['window', 'globalThis', 'self']);
+function isContainerMember(expr, targetName) {
+  if (!expr) return false;
+  if (isIdentifier(expr) && expr.text === targetName) return true;
+  if (isPropertyAccessExpression(expr) && isIdentifier(expr.expression) && GLOBAL_CONTAINER_NAMES.has(expr.expression.text) && expr.name.text === targetName) return true;
+  if (isElementAccessExpression(expr) && isIdentifier(expr.expression) && GLOBAL_CONTAINER_NAMES.has(expr.expression.text) && stringLiteralText(expr.argumentExpression) === targetName) return true;
+  return false;
+}
+function isImportMetaUrl(node) {
+  return Boolean(node && isPropertyAccessExpression(node) && isImportMeta(node.expression) && node.name.text === 'url');
+}
+function isImportMetaUrlNewExpression(node) {
+  return Boolean(node && isNewExpression(node) && isContainerMember(node.expression, 'URL') && isImportMetaUrl(node.arguments?.[1]));
 }
 function moduleSpecifiers(sourceFile) {
   const imports = [];
@@ -124,6 +147,11 @@ function moduleSpecifiers(sourceFile) {
         if (text !== undefined) imports.push({ node: node.moduleSpecifier, value: text });
         else imports.push({ node: node.moduleSpecifier, value: undefined });
       }
+    } else if (isImportEqualsDeclaration(node) && isExternalModuleReference(node.moduleReference)) {
+      const expr = node.moduleReference.expression;
+      const text = stringLiteralText(expr);
+      if (text !== undefined) imports.push({ node: expr, value: text });
+      else imports.push({ node, value: undefined });
     } else if (isCallExpression(node) && isImportExpression(node.expression)) {
       // TypeScript 7 represents `import(x)` as a call whose callee is the `import` keyword.
       const argument = node.arguments[0];
@@ -161,18 +189,17 @@ function moduleSpecifiers(sourceFile) {
     } else if ((isPropertyAccessExpression(node) && isImportMeta(node.expression) && node.name.text !== 'url') ||
                (isElementAccessExpression(node) && isImportMeta(node.expression) && stringLiteralText(node.argumentExpression) !== 'url')) {
       imports.push({ node, value: undefined });
-    } else if (isNewExpression(node) && isIdentifier(node.expression) && (node.expression.text === 'Worker' || node.expression.text === 'SharedWorker')) {
+    } else if (isImportMetaUrlNewExpression(node)) {
+      const urlText = stringLiteralText(node.arguments?.[0]);
+      if (urlText !== undefined) imports.push({ node: node.arguments[0], value: urlText, dynamic: true });
+      else imports.push({ node, value: undefined });
+    } else if (isNewExpression(node) && (isContainerMember(node.expression, 'Worker') || isContainerMember(node.expression, 'SharedWorker'))) {
       const arg0 = node.arguments?.[0];
       const directText = stringLiteralText(arg0);
       if (directText !== undefined) {
         imports.push({ node: arg0, value: directText, dynamic: true });
-      } else if (arg0 && isNewExpression(arg0) && isIdentifier(arg0.expression) && arg0.expression.text === 'URL') {
-        const urlArg0 = arg0.arguments?.[0], urlArg1 = arg0.arguments?.[1];
-        if (urlArg1 && isPropertyAccessExpression(urlArg1) && isImportMeta(urlArg1.expression) && urlArg1.name.text === 'url') {
-          const urlText = stringLiteralText(urlArg0);
-          if (urlText !== undefined) imports.push({ node: urlArg0, value: urlText, dynamic: true });
-          else imports.push({ node: arg0, value: undefined });
-        }
+      } else if (!isImportMetaUrlNewExpression(arg0)) {
+        imports.push({ node, value: undefined });
       }
     }
     node.forEachChild(child => { walk(child); });
@@ -205,29 +232,49 @@ function cleanSpecifier(specifier) {
 function hasUnsafeSpecifierSyntax(specifier) {
   return /[\u0000-\u001f\u007f\\?#]/.test(specifier) || /%[0-9a-fA-F]{2}/.test(specifier);
 }
-function resolveLocalModule(root, importer, specifier, sourceSet) {
+function splitDrivePrefix(posixPath) {
+  const match = /^([A-Za-z]:)(\/.*)$/.exec(posixPath);
+  if (match) return { drive: match[1].toUpperCase(), path: match[2] };
+  return { drive: '', path: posixPath };
+}
+export function resolveLocalModule(root, importer, specifier, sourceSet) {
   if (!specifier) return { external: true };
   const cleaned = cleanSpecifier(specifier);
+  if (/^[a-zA-Z]:(?:$|[^/])/.test(cleaned)) return { escaped: true, path: cleaned, cleaned };
   const local = cleaned.startsWith('.') || cleaned.startsWith('/') || /^[a-zA-Z]:\//.test(cleaned);
   if (!local) return { external: true, cleaned };
-  const rootPosix = pathPosix.normalize(posix(root));
-  const importerDirPosix = pathPosix.dirname(posix(importer));
-  const rawPosix = (cleaned.startsWith('/') || /^[a-zA-Z]:\//.test(cleaned))
-    ? pathPosix.normalize(cleaned)
-    : pathPosix.resolve(importerDirPosix, cleaned);
-  const relFromRoot = pathPosix.relative(rootPosix, rawPosix);
-  if (relFromRoot !== '' && (relFromRoot === '..' || relFromRoot.startsWith('../') || pathPosix.isAbsolute(relFromRoot))) {
-    return { escaped: true, path: rawPosix, cleaned };
+  const rootSplit = splitDrivePrefix(root.replaceAll('\\', '/'));
+  const importerSplit = splitDrivePrefix(importer.replaceAll('\\', '/'));
+  if (importerSplit.drive !== rootSplit.drive) return { escaped: true, path: cleaned, cleaned };
+  const rootPosix = pathPosix.normalize(rootSplit.path);
+  const importerDirPosix = pathPosix.normalize(pathPosix.dirname(importerSplit.path));
+  let rawPathPosix;
+  if (/^[a-zA-Z]:\//.test(cleaned)) {
+    const targetSplit = splitDrivePrefix(cleaned);
+    if (targetSplit.drive !== rootSplit.drive) return { escaped: true, path: cleaned, cleaned };
+    rawPathPosix = pathPosix.normalize(targetSplit.path);
+  } else if (cleaned.startsWith('/')) {
+    if (rootSplit.drive) return { escaped: true, path: cleaned, cleaned };
+    rawPathPosix = pathPosix.normalize(cleaned);
+  } else {
+    rawPathPosix = pathPosix.resolve(importerDirPosix, cleaned);
   }
-  const raw = resolve(root, ...relFromRoot.split('/').filter(Boolean));
-  if (!within(root, raw)) return { escaped: true, path: raw, cleaned };
+  const relFromRoot = pathPosix.relative(rootPosix, rawPathPosix);
+  if (relFromRoot !== '' && (relFromRoot === '..' || relFromRoot.startsWith('../') || pathPosix.isAbsolute(relFromRoot))) {
+    return { escaped: true, path: `${rootSplit.drive}${rawPathPosix}`, cleaned };
+  }
+  const raw = rootSplit.drive
+    ? `${rootSplit.drive}${rawPathPosix}`
+    : resolve(root, ...relFromRoot.split('/').filter(Boolean));
+  if (!rootSplit.drive && !within(root, raw)) return { escaped: true, path: raw, cleaned };
   // Bundlers and NodeNext resolve a JavaScript-extension specifier to its TypeScript source, so `./x.js` must be
   // followed into `x.ts` (and `.jsx`/`.mjs`/`.cjs` into `.tsx`/`.mts`/`.cts`); otherwise the graph walk would stop there.
   const ext = extname(raw), base = raw.slice(0, raw.length - ext.length);
   const typescriptSiblings = SIBLING_EXTENSIONS.get(ext) ?? [];
+  const joinIndex = extension => rootSplit.drive ? `${raw}/index${extension}` : resolve(raw, `index${extension}`);
   const candidates = ext
     ? [raw, ...typescriptSiblings.map(extension => base + extension)]
-    : [...SOURCE_EXTENSIONS.map(extension => raw + extension), ...SOURCE_EXTENSIONS.map(extension => resolve(raw, `index${extension}`))];
+    : [...SOURCE_EXTENSIONS.map(extension => raw + extension), ...SOURCE_EXTENSIONS.map(joinIndex)];
   return { path: candidates.find(candidate => sourceSet.has(candidate)) ?? raw, cleaned };
 }
 function packageForPath(root, path) {
@@ -284,17 +331,75 @@ function checkGlobalReferences(root, file, source, findings) {
   walk(source);
 }
 
+async function readVerifiedText(path) {
+  const before = await lstat(path, { bigint: true });
+  if (before.isSymbolicLink() || !before.isFile()) return null;
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
+  try {
+    const stat = await handle.stat({ bigint: true });
+    if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino || stat.size !== before.size) return null;
+    return await handle.readFile({ encoding: 'utf8' });
+  } finally {
+    await handle.close();
+  }
+}
+
+function scanCssImports(root, cssPath, cssText, sourceSet, findings) {
+  const appCss = isAppSource(root, cssPath);
+  const lineAt = index => cssText.slice(0, index).split('\n').length;
+  const flaggedLines = new Set();
+  const checkTarget = (target, line) => {
+    if (!target) return;
+    flaggedLines.add(line);
+    if (/^(?:https?|file|data|blob):/i.test(target)) {
+      findings.push({ file: cssPath, line, code: 'EXTERNAL_URL_IMPORT', detail: target });
+      return;
+    }
+    const resolved = resolveLocalModule(root, cssPath, target, sourceSet);
+    if (resolved.escaped) {
+      findings.push({ file: cssPath, line, code: 'IMPORT_PATH_ESCAPE', detail: target });
+    } else if (isOptionalPackagePath(target) || isOptionalPackagePath(resolved.cleaned ?? '') ||
+        (resolved.path && isAdvancedOrServerPath(root, resolved.path))) {
+      const detail = resolved.path && !resolved.external ? posix(relative(root, resolved.path)) : (resolved.cleaned ?? target);
+      findings.push({ file: cssPath, line, code: 'CORE_GRAPH_FORBIDDEN_MODULE', detail });
+    } else {
+      findings.push({ file: cssPath, line, code: appCss ? 'APP_IMPORT_OUTSIDE_BOUNDARY' : 'PACKAGE_IMPORT_OUTSIDE_BOUNDARY', detail: target });
+    }
+  };
+  for (const match of cssText.matchAll(/@import\s+(?:url\s*\(\s*)?(?:"([^"]*)"|'([^']*)'|([^\s;)]+))/gi)) {
+    checkTarget(match[1] ?? match[2] ?? match[3] ?? '', lineAt(match.index));
+  }
+  for (const match of cssText.matchAll(/url\s*\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi)) {
+    checkTarget((match[1] ?? match[2] ?? match[3] ?? '').trim(), lineAt(match.index));
+  }
+  const lines = cssText.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = i + 1;
+    if (!flaggedLines.has(line) && /@(?:import\b|\\)|url\s*\(/i.test(lines[i])) {
+      findings.push({ file: cssPath, line, code: appCss ? 'APP_IMPORT_OUTSIDE_BOUNDARY' : 'PACKAGE_IMPORT_OUTSIDE_BOUNDARY', detail: lines[i].trim() });
+    }
+  }
+}
+
 /**
  * Inspect the production source tree with the TypeScript 7 AST. Findings are structural checks,
  * not data-flow analysis, a complete bundler graph, or proof of runtime isolation.
  */
 export async function inspectImportBoundaries(rootDir = process.cwd()) {
   const root = await realpath(resolve(rootDir));
-  const collected = await collectSources(root), paths = collected.paths;
+  const collected = await collectSources(root), paths = collected.paths, cssPaths = collected.cssPaths;
   if (collected.findings.length) return { findings: collected.findings, sourceCount: paths.length, graphChecked: false, graphModules: 0 };
   const findings = [];
   if (paths.length === 0) return { findings: [{ file: root, line: 1, code: 'NO_PRODUCTION_SOURCES', detail: '' }], sourceCount: 0, graphChecked: false };
   const sourceSet = new Set(paths);
+  for (const cssPath of cssPaths) {
+    const cssText = await readVerifiedText(cssPath);
+    if (cssText === null) {
+      findings.push({ file: cssPath, line: 1, code: 'SOURCE_ENUMERATION_FAILED', detail: 'production css file cannot be verified' });
+      continue;
+    }
+    scanCssImports(root, cssPath, cssText, sourceSet, findings);
+  }
   const api = new API({ cwd: root });
   try {
     const snapshot = api.updateSnapshot({ openProjects: ['tsconfig.json'], openFiles: paths });
@@ -319,6 +424,8 @@ export async function inspectImportBoundaries(rootDir = process.cwd()) {
         }
         if (kind?.kind === 'package' && CORE_PACKAGES.has(kind.name) && bareSpecifier(imported.value)) {
           addFinding(findings, parsed, imported.node, isNodeBuiltin(imported.value) ? 'CORE_NODE_IMPORT' : 'CORE_EXTERNAL_IMPORT', imported.value);
+        } else if (kind?.kind === 'app' && bareSpecifier(imported.value) && isNodeBuiltin(imported.value)) {
+          addFinding(findings, parsed, imported.node, 'CORE_NODE_IMPORT', imported.value);
         }
         if (/^(?:https?|file|data|blob):/i.test(imported.value)) {
           addFinding(findings, parsed, imported.node, 'EXTERNAL_URL_IMPORT', imported.value);

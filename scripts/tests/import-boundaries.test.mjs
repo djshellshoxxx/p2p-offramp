@@ -3,7 +3,8 @@ import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { inspectImportBoundaries } from '../check-import-boundaries.mjs';
+import * as importBoundaries from '../check-import-boundaries.mjs';
+const { inspectImportBoundaries } = importBoundaries;
 
 async function put(root, path, contents) {
   const target = join(root, path);
@@ -480,4 +481,61 @@ test('G07 blocks all 9 optional packages across query/hash suffixes, import.meta
       assert.ok(result.findings.some(f => f.code === 'SOURCE_ENUMERATION_FAILED'));
     } finally { await rm(root, { recursive: true, force: true }); }
   }
+});
+
+test('G07 blocks split new URL(..., import.meta.url), window.Worker, CSS @import/url(), ImportEqualsDeclaration, node:* in app, and resolves Windows drive paths', async () => {
+  // Findings 1, 2, 3, 5 in AST & CSS scan
+  const root = await mkdtemp(join(tmpdir(), 'p2p-import-findings-'));
+  try {
+    await put(root, 'tsconfig.json', JSON.stringify({
+      compilerOptions: { target: 'ES2023', module: 'ESNext', moduleResolution: 'Bundler', noEmit: true, allowImportingTsExtensions: true },
+      include: ['packages/**/*', 'apps/web/src/**/*'],
+    }));
+    await put(root, 'packages/stealth/index.ts', 'export const stealth = true;\n');
+    await put(root, 'packages/stealth/w.ts', 'export const w = true;\n');
+    await put(root, 'packages/stealth/style.css', '.leak { color: red; }\n');
+    await put(root, 'apps/web/src/styles.css', '@import "../../../packages/stealth/style.css";\nbody { background: url("../../../packages/stealth/icon.svg"); }\n');
+    await put(root, 'apps/web/src/main.ts', [
+      "const u1 = new URL('../../../packages/stealth/w.ts', import.meta.url);",
+      'export const w1 = new window.Worker(u1);',
+      'export const w2 = new globalThis.Worker(getUrl());',
+      'export const w3 = new self.SharedWorker(u1);',
+      "export const u2 = new URL('../../../packages/stealth/index.ts', import.meta.url).href;",
+      "import eq = require('../../../packages/stealth/index.ts');",
+      "import { createRequire } from 'node:module';",
+      "import fs from 'fs/promises';",
+      'export { eq, createRequire, fs };',
+    ].join('\n') + '\n');
+    const result = await inspectImportBoundaries(root);
+    const onLine = (line, code) => result.findings.some(f => f.line === line && f.code === code);
+    assert.ok(onLine(1, 'CORE_GRAPH_FORBIDDEN_MODULE'), `split new URL must trigger CORE_GRAPH_FORBIDDEN_MODULE: ${JSON.stringify(result.findings)}`);
+    assert.ok(onLine(2, 'NON_LITERAL_IMPORT'), `new window.Worker(u1) must trigger NON_LITERAL_IMPORT: ${JSON.stringify(result.findings)}`);
+    assert.ok(onLine(3, 'NON_LITERAL_IMPORT'), `new globalThis.Worker(call) must trigger NON_LITERAL_IMPORT: ${JSON.stringify(result.findings)}`);
+    assert.ok(onLine(4, 'NON_LITERAL_IMPORT'), `new self.SharedWorker(u1) must trigger NON_LITERAL_IMPORT: ${JSON.stringify(result.findings)}`);
+    assert.ok(onLine(5, 'CORE_GRAPH_FORBIDDEN_MODULE'), `standalone new URL(...).href must trigger CORE_GRAPH_FORBIDDEN_MODULE: ${JSON.stringify(result.findings)}`);
+    assert.ok(onLine(6, 'CORE_GRAPH_FORBIDDEN_MODULE'), `import eq = require(...) must trigger CORE_GRAPH_FORBIDDEN_MODULE: ${JSON.stringify(result.findings)}`);
+    assert.ok(onLine(7, 'CORE_NODE_IMPORT'), `node:module in app must trigger CORE_NODE_IMPORT: ${JSON.stringify(result.findings)}`);
+    assert.ok(onLine(8, 'CORE_NODE_IMPORT'), `fs/promises in app must trigger CORE_NODE_IMPORT: ${JSON.stringify(result.findings)}`);
+    assert.ok(result.findings.some(f => f.file.endsWith('/apps/web/src/styles.css') && f.line === 1 && f.code === 'CORE_GRAPH_FORBIDDEN_MODULE'),
+      `CSS @import optional package must fail closed: ${JSON.stringify(result.findings)}`);
+    assert.ok(result.findings.some(f => f.file.endsWith('/apps/web/src/styles.css') && f.line === 2 && f.code === 'CORE_GRAPH_FORBIDDEN_MODULE'),
+      `CSS url() optional package must fail closed: ${JSON.stringify(result.findings)}`);
+  } finally { await rm(root, { recursive: true, force: true }); }
+
+  // Finding 4: Windows drive-letter resolution inside resolveLocalModule
+  assert.equal(typeof importBoundaries.resolveLocalModule, 'function', 'resolveLocalModule must be exported for cross-platform verification');
+  const winRoot = 'C:\\repo';
+  const winImporter = 'C:\\repo\\apps\\web\\src\\main.ts';
+  const winHelper = 'C:/repo/apps/web/src/helper.ts';
+  const set = new Set([winHelper]);
+  const sameDriveHelper = importBoundaries.resolveLocalModule(winRoot, winImporter, './helper.ts', set);
+  assert.equal(sameDriveHelper.escaped, undefined, `matching Windows drive must not falsely escape: ${JSON.stringify(sameDriveHelper)}`);
+  assert.equal(sameDriveHelper.path, winHelper);
+  const sameDriveStealth = importBoundaries.resolveLocalModule(winRoot, winImporter, '..\\..\\..\\packages\\stealth\\index.ts', set);
+  assert.equal(sameDriveStealth.escaped, undefined);
+  assert.equal(sameDriveStealth.path, 'C:/repo/packages/stealth/index.ts');
+  const crossDrive = importBoundaries.resolveLocalModule(winRoot, winImporter, 'D:\\outside\\evil.ts', set);
+  assert.equal(crossDrive.escaped, true, 'cross-drive Windows path must escape');
+  const outsideDrive = importBoundaries.resolveLocalModule(winRoot, winImporter, '..\\..\\..\\..\\outside.ts', set);
+  assert.equal(outsideDrive.escaped, true, 'traversal above Windows drive root must escape');
 });
