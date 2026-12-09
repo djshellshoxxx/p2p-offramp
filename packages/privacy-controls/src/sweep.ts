@@ -80,7 +80,12 @@ export function createSweepReminders(input: SweepReminderOptions): CoreResult<Sw
     async function read(job: LocalJob): Promise<{ record: StoredReminder | null; revision: number }>;
     async function read(job: LocalJob, handle: ReminderHandle, requireHandle: true): Promise<{ record: StoredReminder; revision: number }>;
     async function read(job: LocalJob, handle?: ReminderHandle, requireHandle = false) {
-      if (requireHandle && (typeof handle !== 'object' || handle === null || Array.isArray(handle))) return stop();
+      if (requireHandle) {
+        let isArray: boolean;
+        try { isArray = Array.isArray(handle); } catch { return stop(); }
+        if (typeof handle !== 'object' || handle === null || isArray) return stop();
+        if (!handles.has(handle)) return stop('CONFLICT');
+      }
       const found = await store.read(RECORD_ID, job); if (!found.row) { if (requireHandle) return stop('CONFLICT'); return { record: null, revision: found.revision }; }
       const record = parseReminder(found.value); sameScope(record.plan); if (await planHash(record.plan, job) !== record.planHash) return stop('INTEGRITY_FAILURE');
       // Hashing yields: validate the actual encrypted row again and retain its

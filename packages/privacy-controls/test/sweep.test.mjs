@@ -262,3 +262,48 @@ test('hostile Result ok/value accessors, -0, Proxy traps, invalid schedule bound
   const negZeroMono = reminders(t, s, { clock: { wall: () => 1000, monotonic: () => -0 } });
   fail(await negZeroMono.manager.createPlan(policy(), consent), 'UNAVAILABLE');
 });
+test('unowned and cross-controller handles fail CONFLICT before any storage read or session revocation', async t => {
+  const s = await setup(t), a = reminders(t, s);
+  val(await a.manager.createPlan(policy(), consent));
+  const other = new EncryptedVaultService(s.storage, webcrypto, { lifecycle: false });
+  t.after(() => other.dispose());
+  const secondSession = val(await other.unlock(s.session.profileId, REAL_PASS));
+  const b = reminders(t, s, { vault: other, session: secondSession });
+  const crossHandle = val(await b.manager.load());
+  // Another service commits a foreign record; any storage refresh on s.session would now lock it.
+  val(await other.commit(secondSession.sessionId, secondSession.revision, [{ op: 'put', record: FOREIGN }]));
+
+  let vaultCalls = 0;
+  const commit = s.vault.commit.bind(s.vault), list = s.vault.list.bind(s.vault);
+  s.vault.commit = (...args) => { vaultCalls++; return commit(...args); };
+  s.vault.list = (...args) => { vaultCalls++; return list(...args); };
+
+  for (const unowned of [{}, { kind: 'local-sweep-reminder' }, crossHandle, new Proxy(crossHandle, {})]) {
+    fail(await a.manager.inspect(unowned), 'CONFLICT');
+    fail(await a.manager.prepareReady(unowned), 'CONFLICT');
+    fail(await a.manager.schedule(unowned, 2000, 50_000), 'CONFLICT');
+    fail(await a.manager.cancel(unowned), 'CONFLICT');
+  }
+  assert.equal(vaultCalls, 0);
+  const lease = val(s.vault.captureSession(s.session, () => {}));
+  assert.notEqual(lease.current(), null);
+  lease.dispose();
+});
+test('revoked Proxy handles normalize to INVALID_INPUT with zero vault calls', async t => {
+  const s = await setup(t), { manager } = reminders(t, s);
+  val(await manager.createPlan(policy(), consent));
+  let vaultCalls = 0;
+  const commit = s.vault.commit.bind(s.vault), list = s.vault.list.bind(s.vault);
+  s.vault.commit = (...args) => { vaultCalls++; return commit(...args); };
+  s.vault.list = (...args) => { vaultCalls++; return list(...args); };
+
+  const obj = Proxy.revocable({}, {}); obj.revoke();
+  const arr = Proxy.revocable([], {}); arr.revoke();
+  for (const revoked of [obj.proxy, arr.proxy]) {
+    fail(await manager.inspect(revoked), 'INVALID_INPUT');
+    fail(await manager.prepareReady(revoked), 'INVALID_INPUT');
+    fail(await manager.schedule(revoked, 2000, 50_000), 'INVALID_INPUT');
+    fail(await manager.cancel(revoked), 'INVALID_INPUT');
+  }
+  assert.equal(vaultCalls, 0);
+});
