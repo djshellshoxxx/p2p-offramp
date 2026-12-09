@@ -69,13 +69,13 @@ function ObservedEndpointDetails({ source, observations, fallback }: {
   const result = live && selectionOpen(source) ? reader.buildPrivacyView(null, source.scope) : null;
   const details = result?.ok && result.value.vault.state === 'unlocked' && selectionOpen(source)
     ? result.value.endpointDetails : fallback;
-  const [, refresh] = useState(0);
+  const [expiryCheck, refresh] = useState(0);
   const deadline = details.expiresAt;
   useEffect(() => {
     if (deadline === null) return;
     const timer = window.setTimeout(() => refresh(value => value + 1), Math.max(0, deadline - clock()));
     return () => window.clearTimeout(timer);
-  }, [deadline]);
+  }, [deadline, expiryCheck]);
   return <>{failed ? <p role="status">{p.unavailable}</p> : null}<PrivacyStatusDetails details={details} /></>;
 }
 
