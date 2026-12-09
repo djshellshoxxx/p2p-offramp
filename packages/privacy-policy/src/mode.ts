@@ -118,7 +118,8 @@ export function createModeController(options: ModeControllerOptions): ModeContro
         let evaluated = evaluatePolicy(activePolicy, runtime.value);
         if (!evaluated.ok) invalid(evaluated.error.code); if (!evaluated.value.canPrepare) invalid('UNSUPPORTED_PROVIDER');
         const native = runtimeState(runtime.value), modules = new Map<string, CapabilityNode>();
-        for (const node of native.catalog) if (evaluated.value.nodes.some(value => value.name === node.name && value.state === 'enabled')) modules.set(`${node.moduleId}:${node.protocolVersion}`, node);
+        const preEnabledNames = new Set(evaluated.value.nodes.filter(value => value.state === 'enabled').map(value => value.name));
+        for (const node of native.catalog) if (preEnabledNames.has(node.name)) modules.set(`${node.moduleId}:${node.protocolVersion}`, node);
         if (modules.size > EXTENSION_LIMITS.modules) invalid('LIMIT_EXCEEDED');
         for (const node of modules.values()) {
           if (!current()) invalid('CANCELLED');
@@ -129,7 +130,8 @@ export function createModeController(options: ModeControllerOptions): ModeContro
         evaluated = evaluatePolicy(activePolicy, runtime.value);
         if (!current()) invalid('CANCELLED'); if (!evaluated.ok) invalid(evaluated.error.code); if (!evaluated.value.canPrepare) invalid('UNSUPPORTED_PROVIDER');
         const enabledNames = new Set(evaluated.value.nodes.filter(value => value.state === 'enabled').map(value => value.name));
-        if (native.catalog.some(node => enabledNames.has(node.name) && !modules.has(`${node.moduleId}:${node.protocolVersion}`))) invalid('UNAVAILABLE');
+        if (enabledNames.size !== preEnabledNames.size || [...preEnabledNames].some(name => !enabledNames.has(name)) ||
+            native.catalog.some(node => enabledNames.has(node.name) && !modules.has(`${node.moduleId}:${node.protocolVersion}`))) invalid('UNAVAILABLE');
         if (transition === control) transition = undefined;
         registry = candidate; retained = true; activeBrokerGeneration = brokerGeneration; publish('active', null, evaluated.value);
         return Object.freeze({ ok: true, value: snapshot });

@@ -249,6 +249,31 @@ test('mid-initialization evidence drift on an unselected optional module never p
  }finally{await controller.dispose();broker.dispose()}
 });
 
+test('mid-initialization evidence loss on an initialized optional module aborts and drains candidate instead of publishing active',{timeout:10000},async()=>{
+ const {broker,registry:issuer}=makeBroker({mode:'ordinary',coverage:'direct'});
+ let mapCoverage='direct',reqStarts=0,reqStops=0,optStarts=0,optStops=0,optSignal;
+ const baseInspect=issuer.inspect.bind(issuer);
+ issuer.inspect=channel=>channel==='map'?{channel,coverage:mapCoverage,adapterId:'fixture-adapter',expiresAt:mapCoverage==='unknown'?null:1e15}:baseInspect(channel);
+ const opt={...ref,name:'local:optional'};
+ const optNode=node({name:opt.name,moduleId:'opt-mod',channels:['map'],profileId:'local-fixture'});
+ const controller=createModeController({broker,catalog:[optNode,node()],unbrokeredPaths:[],createRegistry:(generation,isCurrent)=>createExtensionRegistry({
+  generation,isCurrent,registeredCapabilities:[ref.name,opt.name],entries:[
+   {instance:instance({manifest:{...manifest,id:'opt-mod',capabilities:[opt.name]},initialize:async(_c,signal)=>{optStarts++;optSignal=signal;return{ok:true,value:undefined}},dispose:async()=>{optStops++}})},
+   {instance:instance({initialize:async()=>{reqStarts++;mapCoverage='unknown';return{ok:true,value:undefined}},dispose:async()=>{reqStops++}})}
+  ]
+ })});
+ try{
+  const res=await controller.requestMode(policy({required:[ref],optional:[opt],profileIds:['local-fixture']}));
+  assert.equal(optStarts,1);assert.equal(reqStarts,1);
+  bad(res,'UNAVAILABLE');
+  assert.equal(controller.inspectMode().state,'blocked');
+  assert.equal(controller.inspectMode().preparationFrozen,true);
+  assert.equal(optSignal.aborted,true);
+  assert.equal(optStops,1);
+  assert.equal(reqStops,1);
+ }finally{await controller.dispose();broker.dispose()}
+});
+
 test('cancelTransition ignores retirement drains so degraded UNAVAILABLE state is preserved',{timeout:10000},async()=>{
  const {broker,registry:issuer}=makeBroker({mode:'ordinary',coverage:'direct'});
  let ownedSignal,stops=0;const stopped=deferred();
