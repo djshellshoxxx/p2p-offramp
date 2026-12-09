@@ -22,7 +22,7 @@ const key = __UPDATE_LOCAL_KEY__, keyId = __UPDATE_LOCAL_KEY_ID__, gateway = __U
 const locatorOrigin = __UPDATE_LOCAL_LOCATOR_ORIGIN__, channel = 'fixture-beta';
 const fail = (code: string): never => { throw Error(code); };
 
-const metrics = { fetches: 0, defaultFetches: 0, strictFetches: 0, opens: 0, walletPending: 0,
+const metrics = { fetches: 0, defaultFetches: 0, strictFetches: 0, opens: 0, walletPending: 0, walletDisconnects: 0,
   walletCalls: [] as string[], walletOutcome: 'none', nativeAdvance: 'none', navigation: 'none' };
 const endpoints = new Map<string, string>();
 const register = (url: string): UpdateEndpoint => {
@@ -99,6 +99,9 @@ const provider: Eip1193Provider = {
   },
 };
 const adapter = new EvmWalletAdapter(provider, 'local-held-provider', walletRegistry);
+/** The actual adapter's session and the provider event listeners it still holds in this document. */
+const walletState = () => ({ session: adapter.inspect() !== null,
+  listeners: [...providerListeners.values()].reduce((count, listeners) => count + listeners.size, 0) });
 const destination = (cid: string) => {
   const base = new URL(gateway); return `https://${cid}.${base.hostname}${base.port ? ':' + base.port : ''}/`;
 };
@@ -129,7 +132,10 @@ const walletQuiescence = { acquire(): UpdateWalletLease | null {
   if (metrics.walletPending || exclusive) return null;
   exclusive = true; let alive = true;
   return { current: () => alive && exclusive && metrics.walletPending === 0,
-    async disconnect(signal) { if (signal.aborted || metrics.walletPending) fail('BUSY'); await adapter.disconnect(); },
+    async disconnect(signal) {
+      if (signal.aborted || metrics.walletPending) fail('BUSY');
+      await adapter.disconnect(); metrics.walletDisconnects++;
+    },
     release() { alive = false; exclusive = false; } };
 } };
 const controller = createAssetUpdateController({
@@ -144,8 +150,10 @@ const controller = createAssetUpdateController({
   walletQuiescence,
   // Navigates only after the native store committed this floor and a read-only transaction, created now on an
   // independent connection, returns it. That transaction sees every write issued before this call and none after.
+  // The source wallet and profile are captured when the controller requests navigation and reported with the decision.
   navigation: { openVerifiedDestination(url) {
     metrics.opens++; const expected = nativeWritten;
+    const source = { ...walletState(), state: services.current.state, profileId: services.profileId };
     if (!expected || !probe) { metrics.navigation = 'FLOOR_NOT_WRITTEN'; return; }
     const tx = probe.transaction('accepted', 'readonly'), get = tx.objectStore('accepted').get(channel + '\n' + keyId);
     tx.oncomplete = () => {
@@ -154,7 +162,8 @@ const controller = createAssetUpdateController({
       if (!row || row.sequence !== expected.sequence || row.manifestSha256 !== expected.manifestSha256) {
         metrics.navigation = 'FLOOR_NOT_DURABLE'; return;
       }
-      metrics.navigation = 'assigned'; console.info('LOCAL update navigation ' + JSON.stringify(metrics));
+      metrics.navigation = 'assigned';
+      console.info('LOCAL update navigation ' + JSON.stringify({ ...metrics, source }));
       location.assign(url);
     };
     tx.onabort = () => { metrics.navigation = 'STORAGE_UNAVAILABLE'; };
@@ -194,9 +203,10 @@ const acceptedRows = () => new Promise<[string, unknown][]>((done, bad) => {
 });
 
 Object.assign(window, { updateFixture: {
-  snapshot: () => ({ metrics: structuredClone(metrics), lastCheck: lastCheck?.kind ?? null, accepts: accepts.length,
+  snapshot: () => ({ metrics: structuredClone(metrics), lastCheck: lastCheck?.kind ?? null,
+    lastReason: lastCheck && 'reason' in lastCheck ? lastCheck.reason : null, accepts: accepts.length,
     lastAccept: accepts.at(-1) ?? null, profileId: services.profileId, state: services.current.state,
-    installedSequence: installed.manifest.sequence }),
+    wallet: walletState(), installedSequence: installed.manifest.sequence }),
   async check() {
     lastCheck = await controller.checkForUpdate();
     candidate = lastCheck.kind === 'candidate' ? lastCheck.candidate : undefined;

@@ -103,6 +103,7 @@ try {
   // The actual vault Worker is a separate same-origin signed asset, never an inline blob or data URL.
   const workerAssets = [...files.keys()].filter(path => /^assets\/vault\.worker-[A-Za-z0-9_-]+\.js$/.test(path));
   assert.equal(workerAssets.length, 1, 'one emitted vault Worker asset');
+  assert.ok(files.has('update-fixture.js'), 'emitted fixture entry');
   assert.doesNotMatch(new TextDecoder().decode(files.get('update-fixture.js')), /data:text\/javascript|URL\.createObjectURL/);
   files.set('index.html', encode('<!doctype html><html lang="en"><meta charset="utf-8"><title>LOCAL signed asset update</title>' +
     '<body><script type="module" src="/update-fixture.js"></script></body></html>'));
@@ -209,9 +210,12 @@ try {
   const originalRow = await encrypted(peer, profileId);
   assert.equal(originalRow.profileId, profileId); assert.ok(!JSON.stringify(originalRow).includes(pass));
 
-  for (const fault of ['asset', 'signature', 'key']) {
+  // Each fault is refused for its own reason: tampered asset bytes, a corrupted signature, a foreign signing key.
+  const tampering = [['asset', 'ASSET_MISMATCH'], ['signature', 'SIGNATURE_INVALID'], ['key', 'KEY_UNTRUSTED']];
+  for (const [fault, reason] of tampering) {
     faults.add(fault);
     assert.equal(await page.evaluate(() => window.updateFixture.check()), 'untrusted', fault);
+    assert.equal((await snap(page)).lastReason, reason, fault);
     faults.delete(fault);
     assert.equal(await page.evaluate(() => window.updateFixture.floor()), null);
   }
@@ -226,6 +230,11 @@ try {
   await page.evaluate(() => window.updateFixture.finishWallet());
   assert.equal((await snap(page)).metrics.walletOutcome, 'CANCELLED');
   assert.equal((await snap(page)).metrics.opens, 0); assert.equal((await snap(page)).metrics.nativeAdvance, 'none');
+  // Before the accept, the source holds an unlocked profile and a connected adapter with its provider listeners.
+  const beforeAccept = await snap(page);
+  assert.deepEqual(beforeAccept.wallet, { session: true, listeners: 3 });
+  assert.equal(beforeAccept.metrics.walletDisconnects, 0);
+  assert.equal(beforeAccept.state, 'unlocked'); assert.equal(beforeAccept.profileId, profileId);
 
   await page.evaluate(() => window.updateFixture.armNavigationProbe());
   holdNavigation = true; const navigation = page.waitForURL(candidateOrigin + '/');
@@ -240,6 +249,10 @@ try {
   assert.equal(navigationReports.length, 1); const [decision] = navigationReports;
   assert.equal(decision.opens, 1); assert.equal(decision.nativeAdvance, 'written');
   assert.equal(decision.navigation, 'assigned', 'native floor committed before navigation was requested');
+  // When navigation was requested, the source document had disconnected its adapter and locked its profile.
+  assert.equal(decision.walletDisconnects, 1); assert.equal(decision.walletPending, 0);
+  assert.deepEqual(decision.source, { session: false, listeners: 0, state: 'locked', profileId: null },
+    'source wallet disconnected and profile locked before navigation');
   assert.deepEqual(floorAtNavigation, { v: 1, channel: 'fixture-beta', keyId: release.keyId, sequence: 2,
     manifestSha256: sha(candidateBytes) }, 'the floor is visible to another source-origin document before the ' +
     'destination document is served');
@@ -285,13 +298,17 @@ try {
     defaultNullNoFetch: true, strictDirectNoFetch: true, completeAssetAndLocatorVerification: true, tamperRefused: true,
     actualAcceptedIndexedDB: true, atomicTwoDocumentCAS: true, corruptFloorNoReset: true, foreignNamespacePreserved: true,
     currentBackupRequired: true, runtimeSelectionLease: true, actualT34: true, heldActualAdapterProviderRefusedThroughAbort: true,
-    acceptedFloorBeforeNavigation: true, sourceSequence: 1, candidateSequence: 2, newOriginLockedAndDisconnected: true,
+    acceptedFloorBeforeNavigation: true, sourceLockedAndDisconnectedBeforeNavigation: true, sourceSequence: 1,
+    candidateSequence: 2, newOriginLocked: true,
     freshKeyExplicitRestore: true, sourceCiphertextPreserved: true, sourceFileNotDestinationBackupProof: true,
     httpsRequests: requests.length, externalRequests: unexpected, productionTrust: false, productionWalletIntegration: false,
     releaseEnabled: false }));
   await context.close();
 } finally {
-  await browser?.close();
-  if (server) { server.closeAllConnections(); await new Promise(done => server.close(done)); }
-  await rm(temporary, { recursive: true, force: true });
+  // Nested so the temporary directory (ephemeral TLS private key and build) is removed even if a close throws.
+  try { await browser?.close(); } finally {
+    try { if (server) { server.closeAllConnections(); await new Promise(done => server.close(done)); } } finally {
+      await rm(temporary, { recursive: true, force: true });
+    }
+  }
 }
