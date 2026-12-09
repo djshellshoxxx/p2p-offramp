@@ -347,3 +347,69 @@ test('parseSolanaCommand rejects hostile Proxy traps with fixed INVALID_INPUT So
   assert.throws(() => parseSolanaCommand(hostile), error =>
     error instanceof SolanaUiFailure && error.code === 'INVALID_INPUT');
 });
+
+test('refresh cancels active funding review and syncs intents when external actor funds escrow before promotion', async t => {
+  const { f, proposalId } = await connectedFunding(t);
+  const prep = success(await dispatch(f, 'funding.prepare', { proposalId }));
+  const reviewId = prep.snapshot.review.id;
+  assert.equal(prep.snapshot.review.action, 'fund');
+
+  f.env.cluster.advance(1);
+  f.env.cluster.setEscrow();
+
+  const refreshed = success(await dispatch(f, 'refresh'));
+  assert.equal(refreshed.snapshot.profileId, f.id);
+  assert.equal(refreshed.snapshot.review, null);
+  assert.equal(refreshed.snapshot.trades.length, 1);
+  assert.equal(refreshed.snapshot.trades[0].state, 'funded');
+  assert.equal(refreshed.snapshot.trades[0].intents.length, 1);
+  assert.equal(refreshed.snapshot.trades[0].intents[0].state, 'cancelled');
+  assert.equal(refreshed.snapshot.trades[0].canRelease, true);
+  assert.equal(refreshed.snapshot.proposals[0].intents[0].state, 'cancelled');
+  assert.equal((await readSolanaBrowserVaultRecords(await f.read())).intents[0].state, 'cancelled');
+
+  const staleConfirm = await dispatch(f, 'review.confirm', { reviewId });
+  assert.equal(staleConfirm.ok, false);
+  assert.equal(staleConfirm.code, 'REVIEW_EXPIRED');
+  assert.equal(staleConfirm.snapshot.profileId, f.id);
+  assert.equal(f.env.cluster.sent.length, 0);
+});
+
+test('recovery.import cancels active funding review cleanly and syncs paired intents before recover', async t => {
+  const { f, proposalId } = await connectedFunding(t);
+  const prep = success(await dispatch(f, 'funding.prepare', { proposalId }));
+  const reviewId = prep.snapshot.review.id;
+  assert.equal(prep.snapshot.review.action, 'fund');
+
+  f.env.cluster.advance(1);
+  f.env.cluster.setEscrow();
+
+  const imported = success(await importRecovery(f, 'seller'));
+  assert.equal(imported.snapshot.profileId, f.id);
+  assert.equal(imported.snapshot.review, null);
+  assert.equal(imported.snapshot.trades.length, 1);
+  assert.equal(imported.snapshot.trades[0].state, 'funded');
+  assert.equal(imported.snapshot.trades[0].intents.length, 1);
+  assert.equal(imported.snapshot.trades[0].intents[0].state, 'cancelled');
+  assert.equal(imported.snapshot.trades[0].canRelease, true);
+  assert.equal(imported.snapshot.proposals[0].intents[0].state, 'cancelled');
+  assert.equal((await readSolanaBrowserVaultRecords(await f.read())).intents[0].state, 'cancelled');
+
+  const staleConfirm = await dispatch(f, 'review.confirm', { reviewId });
+  assert.equal(staleConfirm.ok, false);
+  assert.equal(staleConfirm.code, 'REVIEW_EXPIRED');
+  assert.equal(staleConfirm.snapshot.profileId, f.id);
+  assert.equal(f.env.cluster.sent.length, 0);
+});
+
+test('rejected recovery.import preserves active funding review without spurious cancellation', async t => {
+  const { f, proposalId } = await connectedFunding(t);
+  const prep = success(await dispatch(f, 'funding.prepare', { proposalId }));
+  const reviewId = prep.snapshot.review.id;
+
+  const rejected = await importRecovery(f, 'seller');
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.code, 'FUNDED_ESCROW_REQUIRED');
+  assert.equal(rejected.snapshot.review?.id, reviewId);
+  assert.equal(rejected.snapshot.proposals[0].intents[0].state, 'prepared');
+});

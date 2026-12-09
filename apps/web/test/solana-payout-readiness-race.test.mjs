@@ -582,3 +582,84 @@ for (const mode of ['forward', 'reverse']) {
   });
 }
 
+test('fail-closed: CONFLICT from reconcile() during #refresh() drops session instead of returning ok: true', async t => {
+  const f = await setupRaceController(t);
+  const { signature } = await submitAction(f, 'release');
+  f.env.cluster.advance(2);
+  const landSlot = f.env.cluster.slot;
+  f.env.cluster.setEscrow({ state: 1 });
+  f.env.cluster.land(signature, { level: 'finalized', slot: landSlot });
+  f.env.cluster.advance(1);
+
+  const origCompareAndSwap = f.data.compareAndSwap.bind(f.data);
+  let failCas = true;
+  f.data.compareAndSwap = async (before, after, options) => {
+    if (failCas) {
+      failCas = false;
+      throw new VaultStorageError('CONFLICT');
+    }
+    return origCompareAndSwap(before, after, options);
+  };
+
+  const res = await f.controller.dispatch({ type: 'refresh' });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'CONFLICT');
+  assert.equal(res.snapshot.profileId, null);
+  assert.equal(res.snapshot.phase, 'locked');
+  assert.deepEqual(res.snapshot.trades, []);
+});
+
+test('fail-closed: STORAGE_UNAVAILABLE from recover() during #refresh() drops session cleanly', async t => {
+  const f = await setupRaceController(t);
+  const { signature } = await submitAction(f, 'release');
+  f.env.cluster.advance(2);
+  const landSlot = f.env.cluster.slot;
+  f.env.cluster.setEscrow({ state: 1 });
+  f.env.cluster.land(signature, { level: 'finalized', slot: landSlot });
+  f.env.cluster.advance(1);
+
+  const origCompareAndSwap = f.data.compareAndSwap.bind(f.data);
+  let failCas = true;
+  f.data.compareAndSwap = async (before, after, options) => {
+    if (failCas) {
+      failCas = false;
+      throw new VaultStorageError('STORAGE_UNAVAILABLE');
+    }
+    return origCompareAndSwap(before, after, options);
+  };
+
+  const res = await f.controller.dispatch({ type: 'wallet.connect', tradeId: f.document.termsHash });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'LOCKED');
+  assert.equal(res.snapshot.profileId, null);
+  assert.equal(res.snapshot.phase, 'locked');
+  assert.deepEqual(res.snapshot.trades, []);
+});
+
+test('fail-closed: nonce-reused CONFLICT from read() during #refresh() drops unlocked session instead of returning ok: true', async t => {
+  const f = await setupRaceController(t);
+  f.env.cluster.setEscrow({ termsHash: 'cd'.repeat(32) });
+  const res = await f.controller.dispatch({ type: 'refresh' });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'CONFLICT');
+  assert.equal(res.snapshot.profileId, null);
+  assert.equal(res.snapshot.phase, 'locked');
+  assert.deepEqual(res.snapshot.trades, []);
+});
+
+test('offline profile.unlock preserves journaled unknown trade intent while keeping state unverified', async t => {
+  const f = await setupRaceController(t);
+  f.env.cluster.sendBehavior = () => { throw Error('uncertain broadcast'); };
+  await submitAction(f, 'release');
+  success(await f.controller.dispatch({ type: 'profile.lock' }));
+
+  f.env.cluster.handle = () => { throw Error('RPC offline'); };
+  const unlocked = success(await f.controller.dispatch({ type: 'profile.unlock', profileId: f.profileId, passphrase: PASS }));
+  const trade = unlocked.snapshot.trades[0];
+  assert.equal(trade.state, 'unverified');
+  assert.equal(trade.canRelease, false);
+  assert.equal(trade.canPayout, false);
+  assert.equal(trade.intents.length, 1);
+  assert.equal(trade.intents[0].action, 'release');
+  assert.equal(trade.intents[0].state, 'unknown');
+});

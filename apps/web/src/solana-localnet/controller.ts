@@ -230,6 +230,9 @@ export class SolanaRecoveryController {
     for (const proposal of proposals.values()) if (proposal.bound) {
       proposal.observation.intents = value(await this.#native().intents(proposal.bound)); this.#guard(epoch);
     }
+    for (const trade of trades.values()) {
+      trade.intents = value(await this.#native().intents(trade.bound)); this.#guard(epoch);
+    }
     await this.#refresh(true);
   }
   async #refresh(recover = false): Promise<void> {
@@ -255,7 +258,12 @@ export class SolanaRecoveryController {
           if (!read.escrow || read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
         }
         trade.snapshot = read; trade.observedAt = this.#now();
-      } catch (error) { this.#guard(epoch); this.#error = error instanceof SolanaUiFailure ? error.code : 'UNAVAILABLE'; }
+      } catch (error) {
+        const code = error instanceof SolanaUiFailure ? error.code : 'UNAVAILABLE';
+        if (['LOCKED', 'CONFLICT', 'STORAGE_UNAVAILABLE'].includes(code)) fail(code);
+        this.#guard(epoch);
+        this.#error = code;
+      }
     }
   }
   async #import(text: string, role: 'seller' | 'buyer'): Promise<void> {
@@ -272,6 +280,7 @@ export class SolanaRecoveryController {
     value(await this.#vault.commit(session.sessionId, revision, [{ op: 'put', record: { id, kind: 'trade', schemaVersion: 1, payload } }], signal, () => this.#guard(epoch)));
     this.#guard(epoch);
     this.#trades.set(document.termsHash, { document, bound, role, restored: false, snapshot: read, observedAt: this.#now(), intents: [] });
+    await this.#cancel(); this.#guard(epoch);
     await this.#refresh(true);
   }
   async #importProposal(text: string): Promise<void> {
@@ -375,7 +384,12 @@ export class SolanaRecoveryController {
       this.#error = code; return;
     }
     // Persistence failures reach dispatch's lock/revocation path, outside the ordinary read-error catch.
-    if (read.escrow) await this.#promote(proposal, read, epoch);
+    if (read.escrow) {
+      if (this.#review?.kind === 'funding' && this.#review.owner.proposal === proposal) {
+        await this.#cancel(); this.#guard(epoch);
+      }
+      await this.#promote(proposal, read, epoch);
+    }
   }
   async #refreshProposals(): Promise<void> {
     for (const proposal of this.#proposals.values()) await this.#observeProposal(proposal);
@@ -438,6 +452,8 @@ export class SolanaRecoveryController {
       value(await review.client.cancel(review.prepared)); this.#guard(review.epoch);
       if (review.kind === 'funding') {
         review.owner.proposal.observation.intents = value(await review.client.intents(review.owner.bound)); this.#guard(review.epoch);
+        const paired = this.#paired(review.owner.proposal);
+        if (paired) paired.intents = review.owner.proposal.observation.intents;
       } else {
         const trade = this.#trades.get(review.wallet.tradeId);
         if (trade) {
