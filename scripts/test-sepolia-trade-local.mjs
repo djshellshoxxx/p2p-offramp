@@ -265,9 +265,9 @@ try {
   assert.equal(await rpc('eth_getTransactionCount', [SELLER, 'latest']), nonceAtTamper);
   const noForgeState = JSON.parse(await readFile(resolve(root, 'docs/deployments/sepolia/trades/no-forge.json'), 'utf8'));
   assert.ok(noForgeState.trades.every(trade => Object.keys(trade.attempts ?? {}).length === 0 && trade.fund === undefined && trade.lastError?.code === 'TOOLCHAIN_MISSING' && trade.lastError?.origin === undefined));
-  let resumed = 0; const resumeStop = new Error('resumed cleanly after restoring PATH');
-  await assert.rejects(runTrades({ pinnedKeyId: owner.keyId, env, root, run: 'no-forge', expectGenesis: genesisHash, beforeFund: async () => { resumed++; throw resumeStop; } }), error => error === resumeStop);
-  assert.equal(resumed, 2);
+  let noForgeResumed = 0; const resumeStop = new Error('resumed cleanly after restoring PATH');
+  await assert.rejects(runTrades({ pinnedKeyId: owner.keyId, env, root, run: 'no-forge', expectGenesis: genesisHash, beforeFund: async () => { noForgeResumed++; throw resumeStop; } }), error => error === resumeStop);
+  assert.equal(noForgeResumed, 2);
   pass('missing forge fails closed as TOOLCHAIN_MISSING without blocking resume');
 
   // An actual Forge failure that is not a simulated revert stops the run as FORGE_FAILED, never swallowed as "not funded".
