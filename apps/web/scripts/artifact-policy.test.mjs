@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inspectApplicationSource, inspectArtifactFiles, safeArtifactPath } from './artifact-policy.mjs';
-import { staticBuildPlugin } from './static-build-plugin.mjs';
+import { assertModuleAdmitted, staticBuildPlugin } from './static-build-plugin.mjs';
+import { isOptionalPackagePath } from '../../../scripts/lib/optional-packages.mjs';
 import { resolve } from 'node:path';
 import { scanBuild } from './build.mjs';
 
@@ -173,6 +174,118 @@ test('optional-package refusal preserves core privacy helpers and each reviewed 
     await staticBuildPlugin(root, delivery, worker, evm, solana).generateBundle.call(graphContext(root, paths, emitted), {}, {});
     const graph = JSON.parse(emitted.find(file => file.fileName === (worker ? 'core-graph-worker.json' : 'core-graph-document.json')).source);
     assert.deepEqual(graph.modules.map(module => module.path).sort(), [...paths].sort());
+  }
+});
+test('optional-package admission blocks adversarial queries, hashes, virtual IDs, encodings, traversal, backslashes and symlinks before reading', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'p2p-optional-bypass-'));
+  const outside = await mkdtemp(join(tmpdir(), 'p2p-optional-outside-'));
+  t.after(() => Promise.all([rm(root, { recursive: true, force: true }), rm(outside, { recursive: true, force: true })]));
+  const optionalPackages = ['proof-inputs', 'liquidity', 'courier', 'arbitration', 'privacy-policy', 'privacy-controls', 'stealth', 'proof-jobs', 'meetup'];
+  // Create real targets on disk for symlink and nested-traversal checks to confirm refusal happens without admitting bytes.
+  await mkdir(join(root, 'packages/stealth/nested'), { recursive: true });
+  await writeFile(join(root, 'packages/stealth/index.ts'), 'export const stealth = true;\n');
+  await writeFile(join(root, 'packages/stealth/nested/deep.ts'), 'export const deep = true;\n');
+  await mkdir(join(root, 'apps/web/src'), { recursive: true });
+  await writeFile(join(root, 'apps/web/src/real-core.ts'), 'export const ok = true;\n');
+  await writeFile(join(outside, 'secret.ts'), 'export const secret = true;\n');
+  await symlink(join(root, 'packages/stealth/index.ts'), join(root, 'apps/web/src/sneaky-file.ts'));
+  await symlink(join(root, 'packages/stealth'), join(root, 'apps/web/src/sneaky-dir'), 'dir');
+  await symlink(join(outside, 'secret.ts'), join(root, 'apps/web/src/outside-link.ts'));
+
+  const directVariants = [
+    ...optionalPackages.flatMap(name => [
+      `packages/${name}/index.ts`,
+      `packages/${name}/nested/deep/module.ts`,
+      `packages/${name}?raw`,
+      `packages/${name}#foo`,
+      `packages/${name}#foo.ts`,
+      `packages/${name}/index.ts?raw`,
+      `packages/${name}/index.ts?url`,
+      `packages/${name}/index.ts?worker`,
+      `packages/${name}/index.ts#fragment`,
+      `packages\\${name}\\index.ts`,
+      `packages/domain/../${name}/index.ts`,
+      `apps/web/src/../../packages/${name}/index.ts`,
+      `packages/${encodeURIComponent(name).replace(/^./, ch => `%${ch.charCodeAt(0).toString(16)}`)}/index.ts`,
+      `packages%2F${name}%2Findex.ts`,
+      `packages%252F${name}%252Findex.ts`,
+      `packages/${name.slice(0, 1)}\0${name.slice(1)}/index.ts`,
+      `packages/${name}\0/index.ts`,
+      `packages/${name}/__proto__.ts`,
+      `packages/${name}/constructor.ts`,
+      `node_modules/pkg/packages/${name}/nested/index.ts`,
+    ]),
+  ];
+  for (const variant of directVariants) {
+    assert.equal(isOptionalPackagePath(variant), true, `isOptionalPackagePath must match ${JSON.stringify(variant)}`);
+  }
+  for (const nonString of [null, undefined, 42, { toString: () => 'packages/stealth/index.ts' }]) {
+    assert.equal(isOptionalPackagePath(nonString), false);
+  }
+  for (const [evm, solana] of [[false, false], [true, false], [false, true]]) {
+    for (const worker of [false, true]) {
+      for (const variant of directVariants) {
+        assert.throws(() => assertModuleAdmitted(variant, evm, solana, worker), { message: 'NON_CORE_MODULE' }, variant);
+      }
+      for (const nonCanonical of [
+        'apps/web/src/../../node_modules/evil/index.js',
+        'apps/web/src\\..\\..\\node_modules\\evil\\index.js',
+        'packages/domain/../wallet/src/evm-execution.ts',
+        'packages/personalization/favorites.ts?raw',
+        'packages/domain/src/privacy.ts#hash',
+        'packages/%64omain/src/privacy.ts',
+        'packages/domain/src/privacy.ts\0.ts',
+      ]) {
+        assert.throws(() => assertModuleAdmitted(nonCanonical, evm, solana, worker), { message: 'NON_CORE_MODULE' }, nonCanonical);
+      }
+    }
+  }
+
+  const rawPluginIds = [
+    ...optionalPackages.flatMap(name => [
+      resolve(root, `packages/${name}/index.ts?raw`),
+      resolve(root, `packages/${name}/index.ts?url`),
+      resolve(root, `packages/${name}/index.ts?worker`),
+      resolve(root, `packages/${name}/nested/deep.ts`),
+      `${resolve(root, 'packages')}/${name}#foo.ts`,
+      `${resolve(root, 'packages')}/${name}?raw`,
+      `${resolve(root, 'packages')}/${name}%2Findex.ts`,
+      `${resolve(root, 'packages')}/%${name.charCodeAt(0).toString(16)}${name.slice(1)}/index.ts`,
+      `${resolve(root, 'packages')}/${name}\0/index.ts`,
+      `${resolve(root, 'apps/web/src')}\\..\\..\\..\\packages\\${name}\\index.ts`,
+      `\0${resolve(root, `packages/${name}/index.ts`)}`,
+      `\0packages/${name}/index.ts`,
+      `vite/packages/${name}/index.ts`,
+      `rolldown:packages/${name}/index.ts`,
+      `\0vite/preload-helper.js?../../../packages/${name}/index.ts`,
+    ]),
+    '\0virtual:unapproved',
+    'vite/unapproved-helper',
+    'rolldown:unapproved',
+    resolve(root, 'apps/web/src/sneaky-file.ts'),
+    resolve(root, 'apps/web/src/sneaky-dir/index.ts'),
+    resolve(root, 'apps/web/src/outside-link.ts'),
+    `${resolve(root, 'apps/web/src/real-core.ts')}#fragment`,
+    `${resolve(root, 'apps/web/src')}\\..\\..\\node_modules\\evil\\index.js`,
+  ];
+  const profiles = [[null, null], [localnetProfile, null], [null, { rpcOrigin: 'http://127.0.0.1:8899' }]];
+  for (const [evm, solana] of profiles) for (const worker of [false, true]) {
+    for (const rawId of rawPluginIds) {
+      const emitted = [];
+      const ctx = { getModuleIds: () => [rawId], getModuleInfo: () => ({ isExternal: false }), emitFile: file => { emitted.push(file); } };
+      await assert.rejects(staticBuildPlugin(root, 'meta', worker, evm, solana).generateBundle.call(ctx, {}, {}), { message: 'NON_CORE_MODULE' }, rawId);
+      assert.deepEqual(emitted, [], `${rawId} must not emit artifacts`);
+    }
+    // Legitimate Vite virtual runtime helper stays admitted alongside real core files.
+    const emitted = [];
+    const okCtx = {
+      getModuleIds: () => ['\0vite/preload-helper.js', resolve(root, 'apps/web/src/real-core.ts')],
+      getModuleInfo: () => ({ isExternal: false }),
+      emitFile: file => { emitted.push(file); },
+    };
+    await staticBuildPlugin(root, 'meta', worker, evm, solana).generateBundle.call(okCtx, {}, {});
+    const graph = JSON.parse(emitted.find(file => file.fileName === (worker ? 'core-graph-worker.json' : 'core-graph-document.json')).source);
+    assert.deepEqual(graph.modules.map(m => m.path), ['apps/web/src/real-core.ts']);
   }
 });
 test('favorites and templates admit only the exact private Worker graph and never the document or broad barrel', async () => {

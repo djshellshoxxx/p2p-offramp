@@ -1,5 +1,6 @@
-import { readFile } from 'node:fs/promises';
-import { relative, resolve } from 'node:path';
+import { constants } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
+import { isAbsolute, posix, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { isOptionalPackagePath } from '../../../scripts/lib/optional-packages.mjs';
 import { buildLocalnetContentPolicy, buildSolanaLocalnetContentPolicy, buildOfflineContentPolicy } from '../../../packages/security/src/content-policy.ts';
@@ -7,6 +8,18 @@ import { inspectApplicationSource, inspectArtifactFiles, safeArtifactPath } from
 import { QR_DECODER_ENTRY, QR_DECODER_GRAPH, assertQrDecoderModule, assertNotQrDecoderModule, qrDecoderGraph } from './qr-build-policy.mjs';
 
 const escapeAttribute = value => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+const ALLOWED_VIRTUAL_MODULE_IDS = new Set([
+  '\0vite/preload-helper.js',
+  '\0vite/modulepreload-polyfill.js',
+  '\0vite/dynamic-import-helper.js',
+  '\0vite/wasm-helper.js',
+  '\0rolldown/runtime.js',
+  'vite/modulepreload-polyfill',
+  'vite/preload-helper',
+  'rolldown:runtime',
+]);
+const hasUnsafePathSyntax = value => /[\u0000-\u001f\u007f?#%]/.test(value);
+const caseInsensitive = pattern => new RegExp(pattern.source, 'i');
 export function offlinePolicy(delivery) {
   return buildOfflineContentPolicy({ version: 1, releaseId: 'local-development', delivery });
 }
@@ -33,36 +46,45 @@ const PERSONALIZATION_WORKER_MODULES = new Set(['packages/personalization/favori
   'packages/personalization/templates.ts', 'packages/personalization/src/trade-draft-store.ts']);
 /** Throws NON_CORE_MODULE / UNREVIEWED_DEPENDENCY for a repository-relative module path the profile does not admit. */
 export function assertModuleAdmitted(path, localnet = false, solanaLocalnet = false, privateWorker = false) {
-  assertNotQrDecoderModule(path);
-  if (localnet && solanaLocalnet) throw new Error('LOCALNET_PROFILE_EXCLUSIVE');
+  if (typeof path !== 'string' || path.length === 0) throw new Error('NON_CORE_MODULE');
   // Optional packages have no document or private Worker exception in any profile.
   if (isOptionalPackagePath(path)) throw new Error('NON_CORE_MODULE');
+  if (localnet && solanaLocalnet) throw new Error('LOCALNET_PROFILE_EXCLUSIVE');
+  assertNotQrDecoderModule(path);
+  if (hasUnsafePathSyntax(path) || path.includes('\\') || path.startsWith('/') || path.endsWith('/') || path.includes('//') || /^[a-zA-Z]:/.test(path)) {
+    throw new Error('NON_CORE_MODULE');
+  }
+  const normalized = posix.normalize(path);
+  assertNotQrDecoderModule(normalized);
+  if (normalized !== path || normalized === '.' || normalized === '..' || normalized.startsWith('../')) {
+    throw new Error('NON_CORE_MODULE');
+  }
   // Exactly the reviewed favorites/templates facades and native consumers are Worker-only.
   // The broad package barrel and nested/look-alike paths never acquire this permission.
-  if (/(?:^|\/)packages\/personalization(?:\/|$)/.test(path) && (!privateWorker || !PERSONALIZATION_WORKER_MODULES.has(path))) throw new Error('NON_CORE_MODULE');
+  if (/(?:^|\/)packages\/personalization(?:\/|$)/i.test(path) && (!privateWorker || !PERSONALIZATION_WORKER_MODULES.has(path))) throw new Error('NON_CORE_MODULE');
   if (solanaLocalnet) {
-    if (path.startsWith('../') || /(?:^|\/)(?:test|tests|fixtures)(?:\/|$)/.test(path) ||
+    if (path.startsWith('../') || /(?:^|\/)(?:test|tests|fixtures)(?:\/|$)/i.test(path) ||
         /(?:^|\/)packages\/(?:extensions|chain-evm|relay|exchange|wallet)(?:\/|$)|(?:^|\/)(?:05_ADVANCED|06_)/i.test(path) ||
-        /^apps\/web\/src\/localnet\//.test(path)) throw new Error('NON_CORE_MODULE');
-    if (/(?:^|\/)packages\/chain-solana\//.test(path) && !/^packages\/chain-solana\//.test(path)) throw new Error('NON_CORE_MODULE');
-    if (/^packages\/[^/]+\/localnet\.ts$/.test(path) && path !== 'packages/chain-solana/localnet.ts') throw new Error('NON_CORE_MODULE');
-    if (path.startsWith('node_modules/') && !/^node_modules\/(?:react|react-dom|scheduler)\//.test(path) && !LOCALNET_DEPENDENCIES.test(path)) throw new Error(`UNREVIEWED_DEPENDENCY: ${path}`);
+        /^apps\/web\/src\/localnet\//i.test(path)) throw new Error('NON_CORE_MODULE');
+    if (/(?:^|\/)packages\/chain-solana\//i.test(path) && !/^packages\/chain-solana\//.test(path)) throw new Error('NON_CORE_MODULE');
+    if (/^packages\/[^/]+\/localnet\.ts$/i.test(path) && path !== 'packages/chain-solana/localnet.ts') throw new Error('NON_CORE_MODULE');
+    if (/^node_modules\//i.test(path) && !/^node_modules\/(?:react|react-dom|scheduler)\//.test(path) && !LOCALNET_DEPENDENCIES.test(path)) throw new Error(`UNREVIEWED_DEPENDENCY: ${path}`);
     return;
   }
-  if (/^apps\/web\/src\/solana-localnet\//.test(path)) throw new Error('NON_CORE_MODULE');
+  if (/^apps\/web\/src\/solana-localnet\//i.test(path)) throw new Error('NON_CORE_MODULE');
   if (localnet) {
-    if (/^packages\/wallet\/src\/evm-/.test(path) && !LOCALNET_WALLET_MODULES.test(path)) throw new Error('NON_CORE_MODULE');
+    if (/^packages\/wallet\/src\/evm-/i.test(path) && !LOCALNET_WALLET_MODULES.test(path)) throw new Error('NON_CORE_MODULE');
     // chain-evm and relay are admitted only at their own top-level package roots, never as nested look-alike paths.
-    const evmOrRelay = /(?:^|\/)packages\/(?:chain-evm|relay)(?:\/|$)/.test(path) && !/^packages\/(?:chain-evm|relay)\//.test(path);
-    if (path.startsWith('../') || /(?:^|\/)(?:test|tests|fixtures)(?:\/|$)/.test(path) || evmOrRelay || /(?:^|\/)packages\/(?:extensions|chain-solana)(?:\/|$)|(?:^|\/)(?:05_ADVANCED|06_)/i.test(path)) throw new Error('NON_CORE_MODULE');
-    if (/^packages\/[^/]+\/localnet\.ts$/.test(path) && !LOCALNET_ONLY_MODULES[1].test(path)) throw new Error('NON_CORE_MODULE');
-    if (path.startsWith('node_modules/') && !/^node_modules\/(?:react|react-dom|scheduler)\//.test(path) && !LOCALNET_DEPENDENCIES.test(path)) throw new Error(`UNREVIEWED_DEPENDENCY: ${path}`);
+    const evmOrRelay = /(?:^|\/)packages\/(?:chain-evm|relay)(?:\/|$)/i.test(path) && !/^packages\/(?:chain-evm|relay)\//.test(path);
+    if (path.startsWith('../') || /(?:^|\/)(?:test|tests|fixtures)(?:\/|$)/i.test(path) || evmOrRelay || /(?:^|\/)packages\/(?:extensions|chain-solana)(?:\/|$)|(?:^|\/)(?:05_ADVANCED|06_)/i.test(path)) throw new Error('NON_CORE_MODULE');
+    if (/^packages\/[^/]+\/localnet\.ts$/i.test(path) && !LOCALNET_ONLY_MODULES[1].test(path)) throw new Error('NON_CORE_MODULE');
+    if (/^node_modules\//i.test(path) && !/^node_modules\/(?:react|react-dom|scheduler)\//.test(path) && !LOCALNET_DEPENDENCIES.test(path)) throw new Error(`UNREVIEWED_DEPENDENCY: ${path}`);
     return;
   }
-  if (LOCALNET_ONLY_MODULES.some(pattern => pattern.test(path))) throw new Error('NON_CORE_MODULE');
-  if (/^packages\/wallet\/src\/evm-(?:execution|adapter|terms)\.ts$/.test(path)) throw new Error('NON_CORE_MODULE');
-  if (path.startsWith('../') || /(?:^|\/)(?:test|tests|fixtures)(?:\/|$)/.test(path) || /(?:^|\/)packages\/(?:extensions|chain-evm|chain-solana|relay)(?:\/|$)|(?:^|\/)(?:05_ADVANCED|06_)/i.test(path)) throw new Error('NON_CORE_MODULE');
-  if (path.startsWith('node_modules/') && !/^node_modules\/(?:react|react-dom|scheduler)\//.test(path)) throw new Error(`UNREVIEWED_DEPENDENCY: ${path}`);
+  if (LOCALNET_ONLY_MODULES.some(pattern => caseInsensitive(pattern).test(path))) throw new Error('NON_CORE_MODULE');
+  if (/^packages\/wallet\/src\/evm-(?:execution|adapter|terms)\.ts$/i.test(path)) throw new Error('NON_CORE_MODULE');
+  if (path.startsWith('../') || /(?:^|\/)(?:test|tests|fixtures)(?:\/|$)/i.test(path) || /(?:^|\/)packages\/(?:extensions|chain-evm|chain-solana|relay)(?:\/|$)|(?:^|\/)(?:05_ADVANCED|06_)/i.test(path)) throw new Error('NON_CORE_MODULE');
+  if (/^node_modules\//i.test(path) && !/^node_modules\/(?:react|react-dom|scheduler)\//.test(path)) throw new Error(`UNREVIEWED_DEPENDENCY: ${path}`);
 }
 function localnetProfile(localnet) {
   if (localnet === null || localnet === undefined) return null;
@@ -94,18 +116,74 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
     },
     async generateBundle(_options, bundle) {
       const modules = [];
-      const repositoryPath = id => typeof id === 'string' ? relative(repositoryRoot, id.split('?')[0]).replaceAll('\\', '/') : '';
+      const rootResolved = resolve(repositoryRoot);
+      const rootPosix = posix.normalize(rootResolved.replaceAll('\\', '/'));
+      const stripQuery = id => {
+        const queryIndex = id.indexOf('?');
+        return queryIndex >= 0 ? id.slice(0, queryIndex) : id;
+      };
+      const resolveModuleId = id => {
+        if (typeof id !== 'string' || id.length === 0) throw new Error('NON_CORE_MODULE');
+        if (isOptionalPackagePath(id)) throw new Error('NON_CORE_MODULE');
+        if (ALLOWED_VIRTUAL_MODULE_IDS.has(id)) return { virtual: true };
+        if (id.startsWith('\0')) throw new Error('NON_CORE_MODULE');
+        const clean = stripQuery(id);
+        if (hasUnsafePathSyntax(clean) || (sep === '/' && clean.includes('\\')) || !isAbsolute(clean)) {
+          throw new Error('NON_CORE_MODULE');
+        }
+        const cleanSlash = clean.replaceAll('\\', '/');
+        const cleanPosix = posix.normalize(cleanSlash);
+        if (cleanSlash !== cleanPosix) throw new Error('NON_CORE_MODULE');
+        const path = posix.relative(rootPosix, cleanPosix);
+        if (isOptionalPackagePath(path)) throw new Error('NON_CORE_MODULE');
+        return { virtual: false, clean: cleanPosix, path };
+      };
+      const repositoryPath = id => {
+        try {
+          const resolved = resolveModuleId(id);
+          return resolved.virtual ? '' : resolved.path;
+        } catch {
+          return '';
+        }
+      };
       const qrDecoder = worker && [...this.getModuleIds()].some(id => repositoryPath(id) === QR_DECODER_ENTRY);
       if (qrDecoder && (profile !== null || solanaLocalnet !== null)) throw new Error('QR_DECODER_SCOPE');
+      let realRootPosix = null;
       for (const id of this.getModuleIds()) {
+        if (typeof id === 'string' && isOptionalPackagePath(id)) throw new Error('NON_CORE_MODULE');
         const info = this.getModuleInfo(id);
         if (!info || info.isExternal) throw new Error('EXTERNAL_MODULE');
-        if (id.startsWith('\0') || id.startsWith('vite/') || id.startsWith('rolldown:')) continue;
-        const clean = id.split('?')[0];
-        const path = relative(repositoryRoot, clean).replaceAll('\\', '/');
+        const resolved = resolveModuleId(id);
+        if (resolved.virtual) continue;
+        const { clean, path } = resolved;
         if (qrDecoder) assertQrDecoderModule(path); else assertModuleAdmitted(path, profile !== null, solanaLocalnet !== null, worker);
         if (!/\.(?:[cm]?[jt]sx?|css|html)$/.test(clean)) throw new Error('UNREVIEWED_MODULE_TYPE');
-        const source = await readFile(clean, 'utf8');
+        const parts = path.split('/');
+        let current = rootResolved;
+        let leafStat;
+        for (let i = 0; i < parts.length; i++) {
+          current = resolve(current, parts[i]);
+          const entryStat = await lstat(current);
+          if (entryStat.isSymbolicLink()) throw new Error(qrDecoder ? `QR_DECODER_MODULE: ${path}` : 'NON_CORE_MODULE');
+          if (i === parts.length - 1) leafStat = entryStat;
+        }
+        if (!leafStat?.isFile()) throw new Error(qrDecoder ? `QR_DECODER_MODULE: ${path}` : 'NON_CORE_MODULE');
+        realRootPosix ??= posix.normalize((await realpath(rootResolved)).replaceAll('\\', '/'));
+        const realTargetPosix = posix.normalize((await realpath(clean)).replaceAll('\\', '/'));
+        const realRel = posix.relative(realRootPosix, realTargetPosix);
+        if (realRel !== path) throw new Error(qrDecoder ? `QR_DECODER_MODULE: ${path}` : 'NON_CORE_MODULE');
+        if (qrDecoder) assertQrDecoderModule(realRel); else assertModuleAdmitted(realRel, profile !== null, solanaLocalnet !== null, worker);
+        let source;
+        const handle = await open(clean, constants.O_RDONLY | constants.O_NOFOLLOW);
+        try {
+          const fdStat = await handle.stat();
+          if (!fdStat.isFile() || fdStat.dev !== leafStat.dev || fdStat.ino !== leafStat.ino) {
+            throw new Error(qrDecoder ? `QR_DECODER_MODULE: ${path}` : 'NON_CORE_MODULE');
+          }
+          source = await handle.readFile({ encoding: 'utf8' });
+        } finally {
+          await handle.close();
+        }
         if ((!path.startsWith('node_modules/') || qrDecoder) && /\.[jt]sx?$/.test(clean)) inspectApplicationSource(path, source, {
           allowWebSocketConstructor: profile !== null && path === LOCALNET_WEBSOCKET_MODULE,
           allowFetch: solanaLocalnet !== null && worker && path === 'apps/web/src/solana-localnet/rpc.ts',

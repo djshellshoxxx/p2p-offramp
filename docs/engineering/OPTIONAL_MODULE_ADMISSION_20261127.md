@@ -54,7 +54,7 @@ AI-assisted reviewer executed the artifact/import/QR selection: **53/53 passed**
 zero failures/skips/cancellations/todos. The reviewer found no actionable High,
 Medium or Low issue in this bounded five-file implementation/test scope.
 
-Reviewed Git blob identities:
+Reviewed Git blob identities (pre-hardening baseline, prior to merge onto `main@6b4166d`):
 
 | Path | Blob |
 | --- | --- |
@@ -64,24 +64,55 @@ Reviewed Git blob identities:
 | `apps/web/scripts/artifact-policy.test.mjs` | `162db68530ddcce70096c1141cb46c16f9b351e1` |
 | `scripts/tests/import-boundaries.test.mjs` | `56f7423c875e83511fda347ddc7386654a7d5f9c` |
 
-Independent test log SHA-256:
+Independent test log SHA-256 (pre-hardening baseline):
 `863eb2e67487bc0369a77fb99819ad653e31ceadb6f96667e3ed1294749fdc04`.
+
+## Current-main merge and security hardening (`main@6b4166d`)
+
+After merging `origin/main@6b4166d`, an adversarial edge-case audit identified and
+closed bypasses across all three boundary modules, verified with failing-first
+regression tests before patching:
+
+- `scripts/lib/optional-packages.mjs`: rejects non-strings without coercion and
+  strips control/null bytes, iteratively decodes percent-encoding, converts
+  Windows backslashes, strips `?query`/`#hash` suffixes, and normalizes POSIX
+  traversal segments before matching all nine optional packages.
+- `apps/web/scripts/static-build-plugin.mjs`: checks `isOptionalPackagePath`
+  before virtual-module skipping or `getModuleInfo`, restricts virtual module
+  skips to an exact allowlist (`\0vite/*`, `\0rolldown/runtime.js`,
+  `vite/modulepreload-polyfill`, `vite/preload-helper`, `rolldown:runtime`),
+  normalizes/rejects non-canonical, backslash-traversed, encoded, or `#`/`?`
+  paths in both `assertModuleAdmitted` and `generateBundle`, and verifies every
+  path component via `lstat`, `realpath`, and `O_NOFOLLOW` before reading bytes.
+- `scripts/check-import-boundaries.mjs`: stops treating optional package
+  `index.*` entries as public facades, extracts `import.meta.glob(...)` /
+  `import.meta['glob'](...)`, `ImportTypeNode` (`LiteralTypeNode`),
+  `require.resolve(...)`, and `new Worker(new URL(..., import.meta.url))`
+  references, normalizes query/hash/backslash/percent-encoded specifiers so
+  entry-graph traversal cannot be truncated (`visited` expanded from 148 to 199
+  modules), flags bare optional specifiers, and refuses any symlink under
+  `packages/` or `apps/web/src/`.
+
+Deterministic adversarial fuzzing (`fuzz-pr280.mjs`, seed `0x20261209`, 4,063
+cases across all 9 optional packages, 3 build profiles × document/Worker, raw
+plugin IDs, and TS7 AST imports) passed in 3,796 ms with **0 bypasses**.
 
 ## Local qualification
 
-Environment: Node 24.22.3, Python 3.12.14, lockfile-installed npm dependencies,
+Environment: Node 24.23.0, Python 3.12.14, lockfile-installed npm dependencies,
 and the hash-pinned `scripts/tests/requirements-crypto.txt` oracle.
 
 | Command / check | Result |
 | --- | --- |
 | `npm run typecheck` | All four configurations pass |
-| `npm run check:boundaries` | Pass; 241 production files, 148 graph modules |
-| `npm run test:build-policy` | 72/72 pass, no skips |
-| `npm test` | 2,507 tests: 2,506 pass, one existing Foundry-dependent calldata comparison skip, zero failures |
+| `npm run check:boundaries` | Pass; 241 production files, 199 graph modules |
+| `npm run test:build-policy` | 74/74 pass, no skips |
+| `npm test` (run in 7 exhaustive concurrency-2 batches across all 19 packages, `apps/web/test`, and script tests) | 2,516 tests: 2,515 pass, one existing Foundry-dependent calldata comparison skip, zero failures |
 | Python specification unit tests | 32/32 pass |
 | `check:specs` | 173 documents; zero broken or unindexed references |
 | `npm run test:tooling` | 57/57 pass, no skips |
-| `npm run build` / `npm run build:demo` | Both pass |
+| `npm run build` / `npm run build:demo` | Both pass (`dist` 12 files, `dist-demo` 13 files) |
+| `npm run build:localnet` / `buildWeb(localnet)` | CLI guard refuses with `LOCALNET_CONFIG_REQUIRED`; library `buildWeb(localnet)` passes inside `test:build-policy` |
 | `npm run check:docs` | Engineering consistency passes; semantic approval remains false |
 | `npm run check:governance` | Pass; historical/stale evidence stays explicit and economic preparation remains disabled |
 | Chromium web browser suite | Not executed: the system launcher has no browser binary; the pinned Playwright browser download is blocked by HTTP 403 |
