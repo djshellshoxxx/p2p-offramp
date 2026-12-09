@@ -1,16 +1,21 @@
 /** Actual desktop zoom through normal X input in an owned headful Chromium.
  * Requires explicitly supplied, locally verified X11 tools. No policy changes,
  * viewport/device-scale/CSS emulation, pinch, deployment or physical-device claim.
- * P2P_X11_TOOLS is the absolute path of that extraction: usr/bin/Xvfb, usr/bin/xdotool,
- * usr/lib/x86_64-linux-gnu/libxdo.so.3 and a provenance.json with `packages` and
- * `exercisedToolFiles: [{ path, bytes, sha256 }]` for those three files. Not in default CI.
+ * P2P_X11_TOOLS is the absolute path of that extraction: usr/bin/Xvfb, usr/bin/xauth, usr/bin/xdotool,
+ * usr/lib/x86_64-linux-gnu/libxdo.so.3 and a provenance.json with `packages: [{ package, version,
+ * architecture, bytes, sha256 }]` and `exercisedToolFiles: [{ path, package, bytes, sha256 }]` for those
+ * four files. Not in default CI. Only those four files are hash-checked here, and each must name one
+ * `packages` row; the .deb hashes in those rows and their signed-index match are the extractor's claim and
+ * are not re-verified. Host-provided and not provenance-bound: the shared libraries the tools load (all but
+ * libxdo), and the xkbcomp and XKB data Xvfb loads from its compiled-in /usr/bin and /usr/share/X11/xkb.
  */
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { connect } from 'node:net';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash, randomBytes } from 'node:crypto';
-import { lstat, mkdtemp, readFile, realpath, writeFile, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, readdir, readFile, readlink, realpath, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,14 +30,21 @@ assert.ok(typeof toolsInput === 'string' && isAbsolute(toolsInput), 'P2P_X11_TOO
 const tools = await realpath(toolsInput);
 const provenanceBytes = await readFile(resolve(tools, 'provenance.json'));
 assert.ok(provenanceBytes.length <= 32768, 'bounded local tooling provenance');
-const provenance = JSON.parse(provenanceBytes), toolFiles = [];
-for (const path of ['usr/bin/Xvfb', 'usr/bin/xdotool', 'usr/lib/x86_64-linux-gnu/libxdo.so.3']) {
+const provenance = JSON.parse(provenanceBytes), toolFiles = [], packages = provenance.packages;
+assert.ok(Array.isArray(packages) && packages.length >= 1 && packages.length <= 16, 'bounded provenance package list');
+for (const row of packages) {
+  assert.ok(typeof row?.package === 'string' && typeof row.version === 'string' && row.architecture === 'amd64'
+    && Number.isSafeInteger(row.bytes) && row.bytes > 0 && /^[0-9a-f]{64}$/.test(row.sha256), 'provenance package rows name an amd64 .deb by version, size and sha256');
+}
+for (const path of ['usr/bin/Xvfb', 'usr/bin/xauth', 'usr/bin/xdotool', 'usr/lib/x86_64-linux-gnu/libxdo.so.3']) {
   const target = resolve(tools, path), metadata = await lstat(target);
   assert.ok(metadata.isFile() && !metadata.isSymbolicLink() && metadata.size <= 16 * 1024 * 1024, 'regular owned tool file');
   const bytes = await readFile(target), expected = provenance.exercisedToolFiles?.find(row => row.path === path);
   assert.ok(expected, `provenance binds ${path}`); assert.equal(bytes.length, expected.bytes); assert.equal(sha(bytes), expected.sha256);
-  toolFiles.push({ path, bytes: bytes.length, sha256: sha(bytes) });
+  assert.equal(packages.filter(row => row.package === expected.package).length, 1, `provenance names the one package of ${path}`);
+  toolFiles.push({ path, package: expected.package, bytes: bytes.length, sha256: sha(bytes) });
 }
+const xauth = resolve(tools, 'usr/bin/xauth');
 const temporary = await mkdtemp(resolve(tmpdir(), 'p2p-browser-zoom-'));
 const checks = [], observations = [], unexpected = [];
 let server, context, xvfb, xvfbClosed, nativeWindow, xdo, page, sourceModules, buildEvidence, browserDeadline;
@@ -110,7 +122,7 @@ try {
   sourceModules = [...modules.values()].sort((a, b) => a.path.localeCompare(b.path, 'en')); await checkSourceModules();
   const auth = resolve(temporary, 'Xauthority'), cookie = randomBytes(16).toString('hex');
   await writeFile(auth, '', { mode: 0o600, flag: 'wx' });
-  await exec('/usr/bin/xauth', ['-f', auth, 'add', ':0', 'MIT-MAGIC-COOKIE-1', cookie], { timeout: 5000 });
+  await exec(xauth, ['-f', auth, 'add', ':0', 'MIT-MAGIC-COOKIE-1', cookie], { timeout: 5000 });
   xvfb = spawn(resolve(tools, 'usr/bin/Xvfb'), ['-displayfd', '3', '-screen', '0', '1600x1000x24', '-nolisten', 'tcp', '-auth', auth],
     { detached: true, stdio: ['ignore', 'ignore', 'pipe', 'pipe'] });
   xvfbClosed = new Promise(done => xvfb.once('close', done));
@@ -120,11 +132,28 @@ try {
     xvfb.stdio[3].on('data', bytes => { text += bytes; if (text.length > 16) fail(Error('XVFB_DISPLAY_REFUSED')); else if (/^\d+\n$/.test(text)) done(text.trim()); });
   }), 10000, 'XVFB_READY_TIMEOUT');
   const display = ':' + number;
-  await exec('/usr/bin/xauth', ['-f', auth, 'add', display, 'MIT-MAGIC-COOKIE-1', cookie], { timeout: 5000 });
+  await exec(xauth, ['-f', auth, 'add', display, 'MIT-MAGIC-COOKIE-1', cookie], { timeout: 5000 });
   const env = { ...process.env, DISPLAY: display, XAUTHORITY: auth }, xenv = { ...env, LD_LIBRARY_PATH: resolve(tools, 'usr/lib/x86_64-linux-gnu') };
   xdo = (args, timeout = 10000) => exec(resolve(tools, 'usr/bin/xdotool'), args, { env: xenv, timeout, maxBuffer: 16384 });
   await assert.rejects(exec(resolve(tools, 'usr/bin/xdotool'), ['getmouselocation'], { env: { ...xenv, XAUTHORITY: '/dev/null' }, timeout: 5000, maxBuffer: 4096 }), 'private display refuses a missing cookie');
-  pass('owned Xvfb display requires its private cookie and disables TCP listening');
+  const xPort = 6000 + Number(number), xvfbSockets = new Set();
+  const tcpProbe = await within(new Promise(done => {
+    const socket = connect({ host: '127.0.0.1', port: xPort });
+    socket.once('connect', () => { socket.destroy(); done('CONNECTED'); }); socket.once('error', error => done(error.code));
+  }), 5000, 'XVFB_TCP_PROBE_TIMEOUT');
+  assert.equal(tcpProbe, 'ECONNREFUSED', `owned display refuses TCP on 127.0.0.1:${xPort}`);
+  for (const fd of await readdir(`/proc/${xvfb.pid}/fd`)) {
+    const match = /^socket:\[(\d+)\]$/.exec(await readlink(`/proc/${xvfb.pid}/fd/${fd}`).catch(() => ''));
+    if (match) xvfbSockets.add(match[1]);
+  }
+  assert.ok(xvfbSockets.size > 0, 'owned Xvfb socket inventory is observable');
+  for (const table of ['tcp', 'tcp6']) {
+    // A kernel without IPv6 has no tcp6 table and so no IPv6 TCP socket; the IPv4 table must exist.
+    const rows = await readFile(`/proc/${xvfb.pid}/net/${table}`, 'utf8').catch(error => { if (table === 'tcp6' && error.code === 'ENOENT') return ''; throw error; });
+    const inodes = rows.trim().split('\n').slice(1).map(row => row.trim().split(/\s+/)[9]);
+    assert.deepEqual(inodes.filter(inode => xvfbSockets.has(inode)), [], `owned Xvfb holds no ${table} socket`);
+  }
+  pass(`owned Xvfb display requires its private cookie, holds no TCP socket and refuses TCP on 127.0.0.1:${xPort}`);
   server = createServer((request, response) => {
     const pathname = new URL(request.url ?? '/', 'http://127.0.0.1').pathname;
     const target = resolve(out, pathname === '/' ? 'index.html' : '.' + pathname);
@@ -182,7 +211,12 @@ try {
     for (const value of ['250000000000000000 base units at 18 decimals', '123.45 EUR', 'Preview only. Trading is disabled in this build.']) assert.ok(reviewText.includes(value), 'exact canonical review/safety value ' + value);
     const review = await geometry('Review/' + factor);
     assert.deepEqual(await page.locator('main code, main pre').allTextContents(), canonical);
-    for (const warning of await page.locator('main .warning').all()) assert.equal(await warning.isVisible(), true, 'review warnings stay present');
+    const warnings = await page.locator('main .warning').all();
+    assert.ok(warnings.length >= 2, 'review renders at least its status banner and settlement-risk warning');
+    for (const warning of warnings) assert.equal(await warning.isVisible(), true, 'review warnings stay present');
+    assert.deepEqual(await page.locator('main p.warning[role="status"]').allTextContents(), ['Preview only. Trading is disabled in this build.'], 'review status banner stays a warning');
+    const risk = page.locator('main section.warning').filter({ has: page.getByRole('heading', { name: 'Manual settlement risk', level: 3, exact: true }) });
+    assert.equal(await risk.count(), 1); assert.equal(await risk.isVisible(), true, 'settlement-risk warning stays visible');
     await navigate('Recovery', 'Recovery'); const recovery = await geometry('Recovery/' + factor);
     await page.locator('#export-profile').fill('b'.repeat(32)); assert.equal(await page.locator('#export-profile').inputValue(), 'b'.repeat(32));
     await navigate('Settings', 'Settings'); await page.locator('#privacy-observations-title').waitFor();
