@@ -72,6 +72,7 @@ async function setup(t, records = mixedRecords(), { initialize = true, send: onS
   const send = (operation, fields = {}, generation = 0) => endpoint.dispatch({ version: 1, requestId: ++sequence, generation, operation, ...fields });
   if (initialize) await send('init', { config });
   return { store, vault, backup, endpoint, messages, send, hooks, counts, records, profileId: seeded.profileId,
+    nextRequestId: () => sequence + 1,
     selected: () => selectedSession, last: () => messages.at(-1),
     open: (generation = 0) => send('unlock', { profileId: seeded.profileId, passphrase }, generation) };
 }
@@ -277,4 +278,93 @@ test('retention pending metadata retains only operation, generation and selected
   const command = parseRuntimeCommand({ version: 1, requestId: 1, generation: 4, operation: 'planRetention', profileId: id(1), nowMs: AGE });
   const metadata = capturePendingMetadata(command);
   assert.deepEqual(metadata, { operation: 'planRetention', generation: 4, profileId: id(1) }); assert.equal(Object.isFrozen(metadata), true);
+});
+
+test('Worker refuses concurrent same-profile mutations with BUSY during a held preview while preserving snapshot and conservative verification invalidation', async t => {
+  const native = t.mock.method(RetentionService.prototype, 'reviewRetention', () => { throw Error('unexpected native review'); });
+  const deletion = t.mock.method(RetentionService.prototype, 'deleteReviewedRecords', () => { throw Error('unexpected deletion'); });
+  const network = t.mock.method(globalThis, 'fetch', () => { throw Error('unexpected network'); });
+  const s = await setup(t);
+  await s.open();
+  const exported = await s.backup.exportWithStatus(s.profileId);
+  await s.send('verifyBackup', { profileId: s.profileId, bytes: exported.bytes, passphrase });
+  assert.equal(good(s.last().result).profileId, s.profileId);
+  await s.send('checkBackupVerification', { profileId: s.profileId });
+  assert.notEqual(good(s.last().result).verification, null);
+
+  const before = JSON.stringify([...s.store.rows]), writes = s.store.writes;
+  const freshBefore = s.counts.fresh;
+  const entered = deferred(), release = deferred(); t.after(() => release.resolve());
+  s.hooks.afterList = () => { entered.resolve(); return release.promise; };
+
+  const previewReqId = s.nextRequestId();
+  const pendingPreview = s.send('planRetention', { profileId: s.profileId, nowMs: AGE });
+  await entered.promise;
+
+  const mutationReqId = s.nextRequestId();
+  await s.send('saveTermsReview', { profileId: s.profileId, source: 'file', bytes: new TextEncoder().encode('concurrent same-profile review') });
+  const mutationReply = s.messages.find(message => message.requestId === mutationReqId);
+  assert.ok(mutationReply);
+  assert.equal(mutationReply.operation, 'saveTermsReview');
+  bad(mutationReply.result, 'BUSY');
+
+  const secondPreviewReqId = s.nextRequestId();
+  await s.send('planRetention', { profileId: s.profileId, nowMs: AGE });
+  const secondPreviewReply = s.messages.find(message => message.requestId === secondPreviewReqId);
+  assert.ok(secondPreviewReply);
+  assert.equal(secondPreviewReply.operation, 'planRetention');
+  bad(secondPreviewReply.result, 'BUSY');
+
+  assert.equal(s.store.writes, writes);
+  assert.equal(JSON.stringify([...s.store.rows]), before);
+
+  release.resolve();
+  await pendingPreview;
+  const previewReply = s.messages.find(message => message.requestId === previewReqId);
+  assert.ok(previewReply);
+  assert.equal(previewReply.operation, 'planRetention');
+  assert.deepEqual(good(previewReply.result), preview());
+  assert.equal(s.counts.fresh - freshBefore, 2, 'held preview checks persisted freshness before and after classification/disposal');
+  assert.equal(s.store.writes, writes);
+  assert.equal(JSON.stringify([...s.store.rows]), before);
+  assert.equal(native.mock.callCount(), 0);
+  assert.equal(deletion.mock.callCount(), 0);
+  assert.equal(network.mock.callCount(), 0);
+
+  await s.send('checkBackupVerification', { profileId: s.profileId });
+  assert.equal(good(s.last().result).verification, null, 'concurrent mutation attempt keeps conservative backup verification invalidation intact');
+});
+
+test('AppServices enforces same-profile BUSY in both directions across preview and ordinary operations', async t => {
+  const port = new EndpointPort(), s = await setup(t, mixedRecords(), { initialize: false, send: message => port.reply(message) });
+  port.endpoint = s.endpoint;
+  const services = good(await startAppServices({ createWorker: () => port, lifecycle: false }));
+  t.after(() => services.dispose());
+  good(await services.unlock(s.profileId, passphrase));
+  const before = JSON.stringify([...s.store.rows]), writes = s.store.writes;
+
+  const enteredPreview = deferred(), releasePreview = deferred(); t.after(() => releasePreview.resolve());
+  s.hooks.afterList = () => { enteredPreview.resolve(); return releasePreview.promise; };
+  const heldPreview = services.planRetention(AGE);
+  await enteredPreview.promise;
+  const sentBefore = port.sent.length;
+  bad(await services.saveTermsReview('file', new TextEncoder().encode('concurrent review')), 'BUSY');
+  bad(await services.deleteTermsReview(id(8)), 'BUSY');
+  bad(await services.planRetention(AGE), 'BUSY');
+  assert.equal(port.sent.length, sentBefore);
+  releasePreview.resolve();
+  assert.deepEqual(good(await heldPreview), preview());
+
+  const enteredList = deferred(), releaseList = deferred(); t.after(() => releaseList.resolve());
+  s.hooks.afterList = () => { enteredList.resolve(); return releaseList.promise; };
+  const heldList = services.listTermsReviews();
+  await enteredList.promise;
+  bad(await services.planRetention(AGE), 'BUSY');
+  releaseList.resolve();
+  assert.equal(good(await heldList).items.length, 1);
+
+  s.hooks.afterList = undefined;
+  assert.deepEqual(good(await services.planRetention(AGE)), preview());
+  assert.equal(s.store.writes, writes);
+  assert.equal(JSON.stringify([...s.store.rows]), before);
 });
