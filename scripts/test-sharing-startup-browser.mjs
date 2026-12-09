@@ -1,16 +1,36 @@
 /** Browser acceptance of sharing and private-workspace startup in the ordinary built shell. */
 import assert from 'node:assert/strict';
+import { existsSync, readdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { extname, resolve, sep } from 'node:path';
+import { extname, join, resolve, sep } from 'node:path';
 import { chromium, firefox, webkit } from 'playwright-core';
 import { buildWeb } from '../apps/web/scripts/build.mjs';
 import { resolveChromiumPath } from './lib/chromium-path.mjs';
 
 const engines = { chromium, firefox, webkit };
-const engine = process.env.P2P_SHARING_BROWSER ?? 'chromium';
+const engine = process.env.P2P_SHARING_BROWSER ?? process.env.P2P_BROWSER_ENGINE ?? 'chromium';
 if (!Object.hasOwn(engines, engine)) throw new Error('Unsupported sharing test browser');
+function resolveLaunchOptions() {
+  if (engine === 'chromium') return { executablePath: resolveChromiumPath(), args: ['--no-sandbox'] };
+  if (process.env.P2P_SHARING_BROWSER_PATH) return { executablePath: process.env.P2P_SHARING_BROWSER_PATH };
+  if (existsSync(engines[engine].executablePath())) return {};
+  const browsersRoot = process.env.PLAYWRIGHT_BROWSERS_PATH || '/opt/ms-playwright';
+  const prefix = engine + '-';
+  try {
+    const builds = readdirSync(browsersRoot)
+      .filter(name => name.startsWith(prefix) && /^\d+$/.test(name.slice(prefix.length)))
+      .sort((a, b) => Number(b.slice(prefix.length)) - Number(a.slice(prefix.length)));
+    for (const build of builds) {
+      const candidate = engine === 'firefox'
+        ? join(browsersRoot, build, 'firefox', 'firefox')
+        : join(browsersRoot, build, 'pw_run.sh');
+      if (existsSync(candidate)) return { executablePath: candidate };
+    }
+  } catch { /* Fall through to Playwright's default launch behavior. */ }
+  return {};
+}
 const directory = await mkdtemp(resolve(tmpdir(), 'p2p-sharing-startup-native-'));
 const bases = ['/nested/project/', '/ipfs/bafy-local-share-fixture/', '/'];
 const failures = [];
@@ -20,13 +40,18 @@ const listen = target => new Promise((ok, fail) => {
   target.listen(0, '127.0.0.1', ok);
 });
 try {
-  await buildWeb({ outDir: directory });
+  const evidence = await buildWeb({ outDir: directory });
+  assert.equal(evidence.ReleaseEnabled, 0);
+  assert.equal(evidence.signedRelease, false);
   server = createServer((request, response) => {
+    response.setHeader('Cache-Control', 'no-store');
+    response.setHeader('X-Content-Type-Options', 'nosniff');
     const pathname = new URL(request.url, 'http://127.0.0.1').pathname;
+    if (pathname === '/favicon.ico') { response.writeHead(204); response.end(); return; }
     const base = bases.find(prefix => pathname.startsWith(prefix));
-    const relative = pathname.slice(base.length) || 'index.html';
-    const target = resolve(directory, relative);
-    if (!target.startsWith(directory + sep)) { response.writeHead(404); response.end(); return; }
+    const relative = base === undefined ? null : pathname.slice(base.length) || 'index.html';
+    const target = relative === null ? '' : resolve(directory, relative);
+    if (relative === null || !target.startsWith(directory + sep)) { response.writeHead(404); response.end(); return; }
     void readFile(target).then(data => {
       response.setHeader('Content-Type', {
         '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json'
@@ -36,8 +61,7 @@ try {
   });
   await listen(server);
   const origin = 'http://127.0.0.1:' + server.address().port;
-  browser = await engines[engine].launch(engine === 'chromium'
-    ? { executablePath: resolveChromiumPath(), args: ['--no-sandbox'] } : {});
+  browser = await engines[engine].launch(resolveLaunchOptions());
   console.log('Sharing and startup browser:', engine, browser.version());
 
   async function scenario(label, setup, check, { base = '/', setupArg } = {}) {
@@ -143,6 +167,186 @@ try {
       await navigate(page, 'Home');
       await page.getByRole('button', { name: 'Unlock existing profile', exact: true }).waitFor();
     }, { setupArg: clipboard });
+  }
+
+  if (engine === 'chromium') {
+    const graph = JSON.parse(await readFile(resolve(directory, 'core-graph-document.json'), 'utf8'));
+    for (const modulePath of [
+      'apps/web/src/main.tsx',
+      'apps/web/src/ui/App.tsx',
+      'apps/web/src/ui/Pages.tsx',
+      'apps/web/src/ui/GenericAppShare.tsx',
+      'apps/web/src/sharing/generic-app-link.ts',
+    ]) {
+      assert.equal(graph.modules.some(module => module.path === modulePath), true, 'built app graph must include ' + modulePath);
+    }
+    const html = await readFile(resolve(directory, 'index.html'), 'utf8');
+    const mainAsset = /src="\.\/(assets\/index-[A-Za-z0-9_-]+\.js)"/.exec(html)?.[1];
+    assert.ok(mainAsset, 'built app index.html must reference the hashed main module');
+
+    for (const base of bases) {
+      const context = await browser.newContext({ serviceWorkers: 'block' });
+      const unexpected = [];
+      const consoleIssues = [];
+      const requests = [];
+      try {
+        await context.addInitScript(() => {
+          const probe = { writes: [], outcomes: [], permissionQueries: 0, networkCalls: 0 };
+          window.__shareProbe = probe;
+          const nativeWrite = Clipboard.prototype.writeText;
+          Clipboard.prototype.writeText = function writeText(value) {
+            probe.writes.push(value);
+            return nativeWrite.call(this, value).then(
+              () => { probe.outcomes.push('written'); },
+              error => { probe.outcomes.push(error?.name ?? String(error)); throw error; },
+            );
+          };
+          if (typeof Permissions !== 'undefined' && typeof Permissions.prototype.query === 'function') {
+            const nativeQuery = Permissions.prototype.query;
+            Permissions.prototype.query = function query(...args) {
+              probe.permissionQueries++;
+              return nativeQuery.apply(this, args);
+            };
+          }
+          const nativeFetch = window.fetch;
+          window.fetch = (...args) => { probe.networkCalls++; return nativeFetch.apply(window, args); };
+          const nativeBeacon = navigator.sendBeacon.bind(navigator);
+          navigator.sendBeacon = (...args) => { probe.networkCalls++; return nativeBeacon(...args); };
+          const NativeWebSocket = window.WebSocket, NativeXhr = window.XMLHttpRequest, NativeEventSource = window.EventSource;
+          window.WebSocket = class extends NativeWebSocket { constructor(...args) { probe.networkCalls++; super(...args); } };
+          window.XMLHttpRequest = class extends NativeXhr { open(...args) { probe.networkCalls++; return super.open(...args); } };
+          if (NativeEventSource) {
+            window.EventSource = class extends NativeEventSource { constructor(...args) { probe.networkCalls++; super(...args); } };
+          }
+        });
+        await context.route('**/*', route => {
+          const url = new URL(route.request().url());
+          if (url.origin === origin) return route.continue();
+          unexpected.push('cross-origin-request:' + url.href);
+          return route.abort();
+        });
+        await context.routeWebSocket(() => true, socket => {
+          unexpected.push('unexpected-websocket:' + socket.url());
+          void socket.close();
+        });
+
+        const page = await context.newPage();
+        page.on('request', request => requests.push(request.url()));
+        page.on('pageerror', error => unexpected.push('pageerror:' + error.message));
+        page.on('console', message => {
+          if (message.type() === 'error' || message.type() === 'warning') {
+            consoleIssues.push(message.type() + ':' + message.text());
+          }
+        });
+
+        const expected = origin + base;
+        await page.goto(expected + '?secret=SYNTHETIC_PRIVATE_QUERY#/trade/SYNTHETIC_PRIVATE_ROUTE_01');
+        await page.getByRole('heading', { name: 'Trade review', level: 1, exact: true }).waitFor();
+        assert.equal(await page.evaluate(() => window.__shareProbe.writes.length), 0, 'startup on trade route must not write to clipboard');
+        assert.equal(await page.evaluate(() => window.__shareProbe.permissionQueries), 0, 'startup on trade route must not query permissions');
+
+        await navigate(page, 'Settings');
+        await page.getByRole('heading', { name: 'Settings', level: 1, exact: true }).waitFor();
+        const address = page.locator('#generic-app-url');
+        await address.waitFor();
+        assert.ok(requests.includes(expected + mainAsset), 'browser must load the built main module under ' + base);
+        assert.equal(requests.every(url => new URL(url).origin === origin), true, 'all browser requests stay same-origin');
+        assert.equal(await address.inputValue(), expected, 'generic app URL strips query, fragment, and route');
+        assert.equal((await address.inputValue()).includes('PRIVATE'), false);
+        assert.equal((await address.inputValue()).includes('secret'), false);
+        assert.equal(new URL(page.url()).search, '?secret=SYNTHETIC_PRIVATE_QUERY');
+        assert.equal(await address.getAttribute('readonly'), '', 'generic app URL input must be readonly');
+        assert.equal(await page.evaluate(() => window.__shareProbe.writes.length), 0, 'Settings render must not write to clipboard');
+        assert.equal(await page.evaluate(() => window.__shareProbe.permissionQueries), 0, 'Settings render must not query permissions');
+
+        await address.focus();
+        await page.keyboard.press('ControlOrMeta+a');
+        assert.equal(
+          await address.evaluate(field => field.value.slice(field.selectionStart, field.selectionEnd)),
+          expected,
+          'generic app URL input must remain keyboard-selectable',
+        );
+
+        await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+        const requestsBeforeCopy = requests.length;
+        const copy = copyButton(page);
+        await copy.focus();
+        await page.keyboard.press(base === '/' ? 'Space' : 'Enter');
+        await shareStatus(page).filter({ hasText: /^App address copied\.$/ }).waitFor();
+        assert.equal(await page.evaluate(() => navigator.clipboard instanceof Clipboard), true, 'navigator.clipboard must remain native');
+        assert.equal(await page.evaluate(() => navigator.clipboard.readText()), expected, 'native clipboard must match exact generic app URL');
+        assert.deepEqual(await page.evaluate(() => window.__shareProbe.writes), [expected]);
+        assert.deepEqual(await page.evaluate(() => window.__shareProbe.outcomes), ['written']);
+        assert.equal(await page.evaluate(() => window.__shareProbe.permissionQueries), 0);
+        assert.equal(requests.length, requestsBeforeCopy, 'clipboard activation must issue zero HTTP requests');
+
+        for (const width of [320, 768, 1024, 1440]) {
+          await page.setViewportSize({ width, height: 900 });
+          assert.equal(
+            await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+            true,
+            'viewport reflow must not overflow horizontally at ' + width + 'px (' + base + ')',
+          );
+          const clippedControls = await page.evaluate(() => {
+            const urlRect = document.getElementById('generic-app-url').getBoundingClientRect();
+            const copyRect = document.querySelector('[aria-labelledby="generic-app-share-title"] button').getBoundingClientRect();
+            return [urlRect, copyRect].filter(rect => rect.left < -1 || rect.right > innerWidth + 1).length;
+          });
+          assert.equal(clippedControls, 0, 'share controls must not clip horizontally at ' + width + 'px (' + base + ')');
+        }
+
+        // Native Chromium CDP permission denial exercises real NotAllowedError without JS stubbing.
+        const session = await context.newCDPSession(page);
+        try {
+          const { targetInfo } = await session.send('Target.getTargetInfo');
+          await session.send('Browser.setPermission', {
+            permission: { name: 'clipboard-write' },
+            setting: 'denied',
+            origin,
+            browserContextId: targetInfo.browserContextId,
+          });
+          await copy.focus();
+          await page.keyboard.press(base === '/' ? 'Enter' : 'Space');
+          await shareStatus(page).filter({ hasText: /^Copying is unavailable\. Select and copy the address above\.$/ }).waitFor();
+          assert.equal(await shareStatus(page).filter({ hasText: /App address copied\./ }).count(), 0, 'stale copy-success notice must be cleared on native denial');
+          assert.equal(await page.evaluate(() => window.__shareProbe.outcomes.at(-1)), 'NotAllowedError', 'native permission denial must reject with NotAllowedError');
+          assert.equal((await page.locator('body').innerText()).includes('Write permission denied'), false, 'native error text must not leak into UI');
+          assert.equal(await address.inputValue(), expected);
+          assert.equal(await address.getAttribute('readonly'), '');
+          assert.equal(await address.isEnabled(), true);
+        } finally {
+          await session.detach();
+        }
+
+        assert.equal(await page.evaluate(() => window.__shareProbe.permissionQueries), 0, 'no permission queries after copy or denial');
+        assert.equal(await page.evaluate(() => window.__shareProbe.networkCalls), 0, 'zero app-initiated network calls');
+        assert.equal(requests.length, requestsBeforeCopy, 'denial fallback must issue zero HTTP requests');
+        assert.deepEqual(consoleIssues, [], base + ': unexpected console errors or warnings');
+        assert.deepEqual(unexpected, [], base + ': unexpected network or page error');
+
+        // Confirm cross-origin request attempts from the app context fail closed under CSP/route guard.
+        const crossOriginRefused = await page.evaluate(async () => {
+          let violationDirective = null;
+          const onViolation = event => { violationDirective = event.effectiveDirective; };
+          document.addEventListener('securitypolicyviolation', onViolation, { once: true });
+          try {
+            await fetch('https://cross-origin.invalid/probe');
+            return { refused: false, violationDirective };
+          } catch {
+            await new Promise(done => setTimeout(done, 20));
+            return { refused: true, violationDirective };
+          } finally {
+            document.removeEventListener('securitypolicyviolation', onViolation);
+          }
+        });
+        assert.equal(crossOriginRefused.refused, true, 'cross-origin request must be refused');
+        assert.equal(crossOriginRefused.violationDirective, 'connect-src', 'offline CSP must block cross-origin connect');
+        assert.deepEqual(unexpected, [], base + ': cross-origin probe must not escape route boundary');
+        console.log('ok - chromium native clipboard and permission denial acceptance at ' + base);
+      } finally {
+        await context.close();
+      }
+    }
   }
 } catch (error) {
   failures.push(error);
