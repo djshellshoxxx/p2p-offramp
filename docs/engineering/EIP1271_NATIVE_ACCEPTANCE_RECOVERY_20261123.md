@@ -1,6 +1,6 @@
 # EIP-1271 native acceptance coverage — current-main recovery candidate (2026-11-23 UTC)
 
-**Status: DRAFT / unqualified until exact-source CI on current `main` (`017166ccf4e0ff603d8f9a1f0b8c04e1c7804284`) and independent Tier C review.** No product code, wallet signing authority, releases or defaults change here.
+**Status: DRAFT / unqualified until exact-source CI on current `main` (`b759a9dc3b05bfcff7bfc75a12bef2b548533646`) and independent Tier C review.** No product code, wallet signing authority, releases or defaults change here.
 
 ## Provenance and scope
 
@@ -11,10 +11,10 @@ Originally recovered two Git blobs from the owner's still-open [PR #40](https://
 
 The prior [source-gap report](BRANCH_COHORT_S04_WALLET_RELEASE_20261123.md) documented these two files as absent from `main@01f6f4feca051d68de24a04299cd3bb444bce40c`. They were intentionally NOT recovered by merging PR #40's older product code. The main `packages/wallet/src/evm-contract-acceptance.ts` verifier, `packages/wallet/src/evm-peer-verifier.ts`, HTTP update reader, registry, financial harness and release controls remain untouched.
 
-After syncing onto `origin/main` (`017166ccf4e0ff603d8f9a1f0b8c04e1c7804284`) and auditing all five PR #246 owned files, the recovery candidate was hardened in place while preserving the exact five-file surface (`.github/workflows/evm-escrow.yml`, `contracts/evm/test/mocks/Eip1271RecoveryFixture.sol`, `docs/engineering/EIP1271_NATIVE_ACCEPTANCE_RECOVERY_20261123.md`, `package.json`, `scripts/test-eip1271-local.mjs`):
+After syncing onto `origin/main` (`b759a9dc3b05bfcff7bfc75a12bef2b548533646`) and auditing all five PR #246 owned files, the recovery candidate was hardened in place while preserving the exact five-file surface (`.github/workflows/evm-escrow.yml`, `contracts/evm/test/mocks/Eip1271RecoveryFixture.sol`, `docs/engineering/EIP1271_NATIVE_ACCEPTANCE_RECOVERY_20261123.md`, `package.json`, `scripts/test-eip1271-local.mjs`):
 
-- `Eip1271RecoveryFixture.sol` retains `pragma solidity 0.8.30;` matching `contracts/evm/foundry.toml`, modes 0–5, and adds `mode == 6` (`assembly { return(0, 0) }`) for empty 0-byte returndata coverage.
-- `scripts/test-eip1271-local.mjs` fixes child-process signal/exit cleanup (`stopAnvil` handles `SIGINT`/`SIGTERM`, pre-exited signaled children, and `SIGKILL` fallback), replaces arbitrary-signature fixed 64-hex padding with general 32-byte-word calldata padding, verifies exact error codes and `eth_call` JSON-RPC execution errors (`RPC_ERROR_<code>` + revert-data probe) with an `RPC_UNREACHABLE` negative control so transport failures cannot pass falsely, and adds native EIP-712 / D1 `PeerAcceptance` v2 verification against `createPeerAcceptanceVerifier` (`packages/wallet/src/evm-peer-verifier.ts`).
+- `Eip1271RecoveryFixture.sol` retains `pragma solidity 0.8.30;` matching `contracts/evm/foundry.toml`, modes 0–5 (with `mode == 5` clearing `[0x20..0x2000)` via `calldatacopy(0x20, calldatasize(), 8160)` so Solidity's `0x40` free-memory pointer does not dirty byte 95 of the 8192-byte return buffer), and adds `mode == 6` (`assembly { return(0, 0) }`) for empty 0-byte returndata coverage.
+- `scripts/test-eip1271-local.mjs` fixes child-process signal/exit cleanup (`stopAnvil` handles `SIGINT`/`SIGTERM`, pre-exited signaled children, and `SIGKILL` fallback), replaces arbitrary-signature fixed 64-hex padding with general 32-byte-word calldata padding, verifies exact error codes and `eth_call` JSON-RPC execution errors (`RPC_ERROR_<code>` + pinned-block revert-data probe) with an `RPC_UNREACHABLE` negative control so transport failures cannot pass falsely, and adds native EIP-712 / D1 `PeerAcceptance` v2 verification against `createPeerAcceptanceVerifier` (`packages/wallet/src/evm-peer-verifier.ts`).
 
 The script only starts Anvil on `127.0.0.1`, uses the public Anvil development key for fixture deployment/state setup, and sends no signing or funding transactions from either verifier.
 
@@ -36,4 +36,4 @@ The harness executes against the **actual** current-main `createContractAcceptan
 
 - PR #40 and its original stage branch remain unchanged. Do not merge older `release-update-http.ts`, whose encoded `Content-Length` flaw was subsequently corrected.
 - The current EVM workflow is extended, not replaced (`local-trade` runs `npm run test:eip1271:local` directly without skipping or swallowing exit codes). Existing native reconcile, refund-wait, physical-send, browser, Solana, EVM and Nostr gates remain unchanged.
-- Until hosted CI executes this exact updated candidate, classify its native acceptance on `017166ccf4e0ff603d8f9a1f0b8c04e1c7804284` as **pending**. No live network or real funds; no release or optional-feature enablement.
+- Until hosted CI executes this exact updated candidate, classify its native acceptance on `b759a9dc3b05bfcff7bfc75a12bef2b548533646` as **pending**. No live network or real funds; no release or optional-feature enablement.

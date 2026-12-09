@@ -14,7 +14,7 @@ contract Eip1271RecoveryFixture {
         if (mode == 2) revert("synthetic wallet refuses");
         if (mode == 3) { while (true) { } }
         if (mode == 4) { assembly { mstore(0, shl(224, 0x1626ba7e)) return(0, 4) } }
-        if (mode == 5) { assembly { mstore(0, shl(224, 0x1626ba7e)) return(0, 8192) } }
+        if (mode == 5) { assembly { mstore(0, shl(224, 0x1626ba7e)) calldatacopy(0x20, calldatasize(), 8160) return(0, 8192) } }
         if (mode == 6) { assembly { return(0, 0) } }
         return signature.length != 0 && approvals[digest] == keccak256(signature) ? bytes4(0x1626ba7e) : bytes4(0xffffffff);
     }

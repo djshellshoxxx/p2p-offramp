@@ -211,9 +211,9 @@ try {
     const observedMode = BigInt(await rpc('eth_call', [{ to: wallet, data: encodeModeCall() }, 'latest']));
     assert.equal(observedMode, BigInt(n), `fixture mode() mismatch for mode ${n}`);
   };
-  const probeExecutionError = async callParams => {
+  const probeExecutionError = async (callParams, blockRef = 'latest') => {
     try {
-      await rpc('eth_call', [callParams, 'latest'], { includeRevertData: true });
+      await rpc('eth_call', [callParams, blockRef], { includeRevertData: true });
       assert.fail('control probe expected eth_call execution error');
     } catch (error) {
       assert.ok(error instanceof RpcError, 'probe error must be RpcError');
@@ -327,7 +327,7 @@ try {
     assert.equal(res.outcome.ok, false, `native mode ${modeNumber}`);
     assert.equal(res.outcome.error.code, 'UNAVAILABLE', `native mode ${modeNumber}`);
     const failedCall = assertExecutionErrorRefusal(res.slice, { wallet, digest });
-    const probe = await probeExecutionError(failedCall.params[0]);
+    const probe = await probeExecutionError(failedCall.params[0], failedCall.params[1]);
     if (modeNumber === 2) {
       assert.equal(probe.revertData, EXPECTED_REVERT_DATA, 'mode 2 must return Error("synthetic wallet refuses")');
     } else {
