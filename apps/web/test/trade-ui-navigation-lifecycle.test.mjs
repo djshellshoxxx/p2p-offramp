@@ -6,7 +6,9 @@ import { setImmediate as turn } from 'node:timers/promises';
 import { transformWithOxc } from 'vite';
 import { DEFAULT_FIELD_NAMES, DRAFT_FIELD_NAMES } from '../src/trade/draft-controller.ts';
 import { message, messageGroup } from '../src/ui/locale/runtime.ts';
-import { tradePageMessages as p } from '../src/ui/trade/trade-messages.ts';
+import { tradeMessages as tradeText, tradePageMessages as p } from '../src/ui/trade/trade-messages.ts';
+import { describeDeadline, formatFiatMinor, formatUnits } from '../src/ui/trade/trade-terms-display.ts';
+import { MAX_DRAFT_INSTRUCTIONS_BYTES, parseTradeDraftInput } from '../../../packages/schemas/index.ts';
 
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 
@@ -19,13 +21,19 @@ async function mounted(t, entry = 'draft') {
   const emitted = (await transformWithOxc(body, filename, { lang: 'tsx', jsx: { runtime: 'classic', pragma: 'jsx' } })).code;
   const states = [], refs = [], effects = [], held = deferred(), calls = [];
   let stateAt = 0, refAt = 0, effectAt = 0, active = true;
-  let snapshot = { unlocked: true, generation: 1, fields: Object.fromEntries(DRAFT_FIELD_NAMES.map(field => [field, ''])),
+  // A valid synthetic draft is required now that the mounted form checks canonical input before review.
+  const defaults = { networkId: 'local-evm', deploymentId: 'escrow-local-v1', assetId: 'native',
+    amountBaseUnits: '250000000000000000', fiatCurrency: 'EUR', fiatMinorUnits: '12345', fiatScale: 2 };
+  const input = { ...defaults, seller: '0x' + '12'.repeat(20), buyer: '0x' + '34'.repeat(20),
+    paymentInstructions: '', acceptBeforeSeconds: '2000000000', escrowExpirySeconds: '2000090000' };
+  assert.doesNotThrow(() => parseTradeDraftInput(input));
+  let snapshot = { unlocked: true, generation: 1, fields: { ...input, fiatScale: String(input.fiatScale) },
     library: null, preview: null, busy: null, status: 'idle', code: null,
     registry: { kind: 'ready', samples: [{ id: 'public-sample', label: 'Use sample' }] }, job: { kind: 'idle' },
     saved: { kind: 'idle' }, favorites: { kind: 'ready', revision: 0, recordIds: ['f'.repeat(32)] } };
   const drafts = {
     getSnapshot: () => snapshot,
-    currentIdentity: () => ({ chainId: '31337', deploymentAddress: '0x' + '11'.repeat(20), assetAddress: null, assetDecimals: 18 }),
+    currentIdentity: () => ({ defaults, chainId: '31337', deploymentAddress: '0x' + '11'.repeat(20), assetAddress: null, assetDecimals: 18 }),
     async review(consent) { calls.push(consent); return held.promise; },
   };
   const window = { location: { hash: '#/offers' } };
@@ -36,7 +44,10 @@ async function mounted(t, entry = 'draft') {
     find: () => ({ savedId: 'f'.repeat(32) }),
   };
   const context = {
-    message: (group, key, variables) => message(group, key, structuredClone(variables)), messageGroup, p, DEFAULT_FIELD_NAMES, DRAFT_FIELD_NAMES, window,
+    message: (group, key, variables) => message(group, key, structuredClone(variables)), messageGroup, p, tradeText, DEFAULT_FIELD_NAMES, DRAFT_FIELD_NAMES, window,
+    MAX_DRAFT_INSTRUCTIONS_BYTES, describeDeadline, formatFiatMinor, formatUnits, TextEncoder, setInterval, clearInterval,
+    // The parser deliberately rejects foreign-realm object prototypes; translate the plain fixture data at the VM boundary.
+    parseTradeDraftInput: input => parseTradeDraftInput(structuredClone(input)),
     useState(initial) { const at = stateAt++; if (!(at in states)) states[at] = initial; return [states[at], value => { if (active) states[at] = typeof value === 'function' ? value(states[at]) : value; }]; },
     useRef(initial) { const at = refAt++; return refs[at] ??= { current: initial }; },
     useEffect(callback) { const at = effectAt++; effects[at] ??= { callback }; },
@@ -70,6 +81,15 @@ async function mounted(t, entry = 'draft') {
       const form = render(), submit = nodes(form, node => node.type === 'button' && node.props.type === 'submit')[0];
       assert.equal(submit.props.disabled, false, 'all visible required consent controls were explicitly checked');
       form.props.onSubmit({ preventDefault() {} });
+      assert.equal(calls.length, 1, 'a valid consented draft must actually reach the controlled review port');
+    },
+    submitBatched() {
+      const checkboxes = nodes(render(), node => node.type === 'input' && node.props.type === 'checkbox');
+      for (const checkbox of checkboxes) checkbox.props.onChange({ currentTarget: { checked: true } });
+      const form = render(), submit = nodes(form, node => node.type === 'button' && node.props.type === 'submit')[0];
+      assert.equal(submit.props.disabled, false, 'batched checkbox updates must retain every consent');
+      form.props.onSubmit({ preventDefault() {} });
+      assert.equal(calls.length, 1);
     },
     retire(patch) { snapshot = { ...snapshot, ...patch }; },
     async complete(id = 'A'.repeat(22)) {
@@ -109,6 +129,14 @@ for (const [reason, patch] of [
 test('cancelled or rejected fresh review does not navigate', async t => {
   const ui = await mounted(t); ui.submit(); await ui.complete(null);
   assert.equal(ui.window.location.hash, '#/offers');
+});
+
+test('batched consent checkbox updates within a single render preserve all checked consents', async t => {
+  const ui = await mounted(t);
+  ui.submitBatched();
+  await ui.complete();
+  assert.equal(ui.calls.length, 1);
+  assert.equal(ui.window.location.hash, `#/trade/${'A'.repeat(22)}`);
 });
 
 for (const entry of ['file', 'sample', 'favorite']) {

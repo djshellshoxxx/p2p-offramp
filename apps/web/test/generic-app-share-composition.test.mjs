@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { build } from 'vite';
+import { App } from '../src/ui/App.tsx';
 import { Settings } from '../src/ui/Pages.tsx';
 
 const localPath = path => fileURLToPath(new URL(path, import.meta.url));
@@ -119,12 +120,47 @@ async function composition(entryUrl, source = compiled) {
 test('Settings composes one manual sharing address without reading the clipboard during rendering', () => {
   const prior = Object.getOwnPropertyDescriptor(globalThis, 'navigator'); let reads = 0;
   Object.defineProperty(globalThis, 'navigator', { configurable: true, get() { reads++; throw Error('PRIVATE_BROWSER_DETAIL'); } });
+  let endpointReads = 0;
+  const services = { subscribe: () => () => {}, selectionScope: () => 1, getSnapshot: () => ({ state: 'unlocked' }) };
+  const endpoints = {
+    services,
+    scope: 1,
+    port: { get generation() { endpointReads++; throw Error('PRIVATE_ENDPOINT'); }, read() { endpointReads++; throw Error('PRIVATE_ENDPOINT'); }, subscribeInvalidation() { endpointReads++; throw Error('PRIVATE_ENDPOINT'); } },
+  };
   try {
-    const html = renderToStaticMarkup(createElement(Settings, { appLink: 'https://app.example/nested/project/' }));
+    const html = renderToStaticMarkup(createElement(Settings, { services, scope: 1, endpoints, appLink: 'https://app.example/nested/project/' }));
     assert.match(html, /value="https:\/\/app\.example\/nested\/project\/"/);
     assert.equal((html.match(/id="generic-app-share-title"/g) ?? []).length, 1);
-    assert.match(html, /Copy app address/); assert.equal(reads, 0);
+    assert.match(html, /Show endpoint origins/);
+    assert.match(html, /Review local data retention/);
+    assert.match(html, /Copy app address/); assert.equal(reads, 0); assert.equal(endpointReads, 0);
   } finally { if (prior) Object.defineProperty(globalThis, 'navigator', prior); else delete globalThis.navigator; }
+});
+
+test('App forwards both privacyEndpoints and appLink simultaneously to Settings', () => {
+  const priorWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const priorNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  let endpointReads = 0, clipboardReads = 0;
+  const services = { subscribe: () => () => {}, selectionScope: () => 2, getSnapshot: () => ({ state: 'unlocked' }) };
+  const privacyEndpoints = {
+    services,
+    scope: 2,
+    port: { get generation() { endpointReads++; throw Error('PRIVATE_ENDPOINT'); }, read() { endpointReads++; throw Error('PRIVATE_ENDPOINT'); }, subscribeInvalidation() { endpointReads++; throw Error('PRIVATE_ENDPOINT'); } },
+  };
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { hash: '#/settings' } } });
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { onLine: true, get clipboard() { clipboardReads++; throw Error('PRIVATE_CLIPBOARD'); } } });
+  try {
+    const html = renderToStaticMarkup(createElement(App, { services, privacyEndpoints, appLink: 'https://app.example/nested/project/' }));
+    assert.match(html, /value="https:\/\/app\.example\/nested\/project\/"/);
+    assert.match(html, /Configured endpoint origins/);
+    assert.match(html, /Review local data retention/);
+    assert.match(html, /Copy app address/);
+    assert.equal(endpointReads, 0);
+    assert.equal(clipboardReads, 0);
+  } finally {
+    if (priorWindow) Object.defineProperty(globalThis, 'window', priorWindow); else delete globalThis.window;
+    if (priorNavigator) Object.defineProperty(globalThis, 'navigator', priorNavigator); else delete globalThis.navigator;
+  }
 });
 
 test('Settings without a composed address shows the existing fixed unavailable fallback', () => {
@@ -147,6 +183,10 @@ for (const [entry, expected] of [
   assert.equal(ui.traces.find(item => item.name === 'OfflineRoot')?.props.entryModuleUrl, entry);
   assert.equal(ui.traces.find(item => item.name === 'App')?.props.appLink, expected);
   assert.equal(ui.traces.find(item => item.name === 'Settings')?.props.appLink, expected);
+  assert.equal(ui.traces.find(item => item.name === 'Settings')?.props.endpoints, null);
+  assert.ok(ui.traces.some(item => item.name === 'PrivacyStatusPanel'));
+  assert.ok(ui.traces.some(item => item.name === 'RetentionPreviewPanel'));
+  assert.equal(ui.traces.find(item => item.name === 'GenericAppShare')?.props.appLink, expected);
   assert.doesNotMatch(words(tree), /PRIVATE_|PrivateTrade|decoy\.example/);
   ui.render(); assert.deepEqual(ui.urlReads, [main]); assert.deepEqual(ui.unexpected, []);
   assert.equal(ui.localeReads, 1, 'only the existing initial locale preference read occurs');
