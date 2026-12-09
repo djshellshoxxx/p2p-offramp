@@ -21,11 +21,13 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const entry = resolve(root, 'scripts/fixtures/release-update-browser.ts');
 const temporary = await mkdtemp(resolve(tmpdir(), 'p2p-update-')), out = resolve(temporary, 'out');
 const release = fixture(), other = fixture(), wallet = registryFixture();
-const faults = new Set(), requests = [], modules = new Set(), responses = new Map();
+const requests = [], modules = new Set(), responses = new Map(), served = new Set();
 const pass = 'T66 owned source synthetic passphrase', nextPass = 'T66 fresh destination synthetic passphrase';
+const casRounds = 5;
 // Signed asset paths use the verifier's code-unit order, never a locale collation.
 const byPath = ([a], [b]) => a < b ? -1 : a > b ? 1 : 0;
-let browser, server, unexpected = 0;
+// While set, a fault replaces exact served responses (`host path` -> bytes); served replacements are recorded.
+let browser, server, unexpected = 0, fault = new Map();
 try {
   // Strict type check of the fixture composition against main's current APIs; Vite only transpiles.
   const config = resolve(temporary, 'fixture-tsconfig.json');
@@ -41,7 +43,7 @@ try {
     '-addext', 'subjectAltName=DNS:*.ipfs.localhost,DNS:updates.localhost'], { stdio: 'ignore' });
   const cert = await readFile(certPath);
   const spki = createHash('sha256').update(new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' })).digest('base64');
-  let origins = [], candidateHost = '', candidateBytes;
+  let origins = [];
   server = createServer({ key: await readFile(keyPath), cert }, (req, res) => {
     const url = new URL(req.url ?? '/', `https://${req.headers.host}`), host = url.hostname;
     requests.push({ host, path: url.pathname, query: url.search, method: req.method });
@@ -53,21 +55,13 @@ try {
     res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Content-Type', url.pathname.endsWith('.js') ? 'text/javascript'
       : url.pathname.endsWith('.html') || url.pathname === '/' ? 'text/html' : 'application/json');
-    let bytes = record;
-    if (host === candidateHost && faults.has('asset') && url.pathname === '/version.txt') { bytes = new Uint8Array(record); bytes[0] ^= 1; }
-    if (host === candidateHost && faults.has('signature') && url.pathname === '/release-signature.json') {
-      const envelope = JSON.parse(new TextDecoder().decode(record));
-      envelope.signature = (envelope.signature[0] === 'A' ? 'B' : 'A') + envelope.signature.slice(1);
-      bytes = encode(JSON.stringify(envelope));
-    }
-    if (host === candidateHost && faults.has('key') && url.pathname === '/release-signature.json') {
-      bytes = encode(JSON.stringify(other.makeEnvelope(candidateBytes)));
-    }
+    const target = host + ' ' + url.pathname, bytes = fault.get(target) ?? record;
+    if (fault.has(target)) served.add(target);
     res.setHeader('Content-Length', bytes.length); res.end(bytes);
   });
   await new Promise((done, bad) => { server.once('error', bad); server.listen(0, '127.0.0.1', done); });
   const port = server.address().port, sourceHost = RAW_CID + '.ipfs.localhost', updateHost = 'updates.localhost';
-  candidateHost = DAG_PB_CID + '.ipfs.localhost';
+  const candidateHost = DAG_PB_CID + '.ipfs.localhost';
   const sourceOrigin = `https://${sourceHost}:${port}`, candidateOrigin = `https://${candidateHost}:${port}`;
   const updateOrigin = `https://${updateHost}:${port}`;
   origins = [sourceOrigin, candidateOrigin, updateOrigin];
@@ -116,7 +110,7 @@ try {
     assets: [...assets].sort(byPath).map(([path, bytes]) => ({ path, bytes: bytes.length, sha256: sha(bytes) })) });
   const sourceManifest = makeManifest(sourceAssets, 1), candidateManifest = makeManifest(candidateAssets, 2);
   const sourceBytes = encode(canonical(sourceManifest));
-  candidateBytes = encode(canonical(candidateManifest));
+  const candidateBytes = encode(canonical(candidateManifest));
   for (const [host, assets, bytes] of [[sourceHost, sourceAssets, sourceBytes], [candidateHost, candidateAssets, candidateBytes]]) {
     for (const [path, content] of assets) {
       responses.set(host + ' /' + path, content);
@@ -128,19 +122,55 @@ try {
   }
   const locator = { v: 1, channel: candidateManifest.channel, sequence: 2, manifestSha256: sha(candidateBytes), cid: DAG_PB_CID,
     archiveSha256: null, createdAt: candidateManifest.createdAt, expiresAt: candidateManifest.expiresAt };
-  const locatorBytes = encode(canonical(locator));
-  const signedLocator = release.makeEnvelope(locatorBytes, 'p2p-offramp/release-locator/v1\n');
+  const locatorBytes = encode(canonical(locator)), locatorDomain = 'p2p-offramp/release-locator/v1\n';
+  const detached = ({ keyId, alg, signature }) => encode(JSON.stringify({ keyId, alg, signature }));
+  const signedLocator = release.makeEnvelope(locatorBytes, locatorDomain);
   responses.set(updateHost + ' /locator.json', locatorBytes);
-  responses.set(updateHost + ' /locator-signature.json',
-    encode(JSON.stringify({ keyId: signedLocator.keyId, alg: signedLocator.alg, signature: signedLocator.signature })));
+  responses.set(updateHost + ' /locator-signature.json', detached(signedLocator));
+
+  // Each fault replaces exact served responses and must be refused for its expected reason. Every signed candidate
+  // asset, code (JS entry, vault Worker) and data (wallet registry, HTML, text) alike, is tampered alone by one bit at
+  // an unchanged length. The manifest gets a corrupted signature and a foreign signing key. The signed locator gets
+  // altered bytes under its original signature, a corrupted signature, a trusted signature under the manifest domain,
+  // a foreign signing key, and, validly signed, each manifest binding (digest, channel, sequence, times) changed.
+  const flipped = bytes => { const copy = new Uint8Array(bytes); copy[0] ^= 1; return copy; };
+  const corrupt = ({ signature, ...rest }) =>
+    ({ ...rest, signature: (signature[0] === 'A' ? 'B' : 'A') + signature.slice(1) });
+  const json = value => encode(JSON.stringify(value)), envelopeAt = candidateHost + ' /release-signature.json';
+  const locatorAt = updateHost + ' /locator.json', locatorEnvelopeAt = updateHost + ' /locator-signature.json';
+  const servedEnvelope = JSON.parse(new TextDecoder().decode(responses.get(envelopeAt)));
+  const rebind = (field, value) => {
+    const bytes = encode(canonical({ ...locator, [field]: value }));
+    const signed = detached(release.makeEnvelope(bytes, locatorDomain));
+    return [`locator binding ${field}`, { [locatorAt]: bytes, [locatorEnvelopeAt]: signed }, 'ASSET_MISMATCH'];
+  };
+  const tampering = [
+    ...candidateManifest.assets.map(({ path }) =>
+      ['asset ' + path, { [candidateHost + ' /' + path]: flipped(candidateAssets.get(path)) }, 'ASSET_MISMATCH']),
+    ['manifest signature', { [envelopeAt]: json(corrupt(servedEnvelope)) }, 'SIGNATURE_INVALID'],
+    ['manifest key', { [envelopeAt]: json(other.makeEnvelope(candidateBytes)) }, 'KEY_UNTRUSTED'],
+    ['locator bytes', { [locatorAt]: encode(canonical({ ...locator, archiveSha256: 'e'.repeat(64) })) }, 'SIGNATURE_INVALID'],
+    ['locator signature', { [locatorEnvelopeAt]: detached(corrupt(signedLocator)) }, 'SIGNATURE_INVALID'],
+    ['locator domain', { [locatorEnvelopeAt]: detached(release.makeEnvelope(locatorBytes)) }, 'SIGNATURE_INVALID'],
+    ['locator key', { [locatorEnvelopeAt]: detached(other.makeEnvelope(locatorBytes, locatorDomain)) }, 'KEY_UNTRUSTED'],
+    rebind('manifestSha256', sha(sourceBytes)), rebind('channel', 'fixture-other'), rebind('sequence', 3),
+    rebind('createdAt', locator.createdAt - 1), rebind('expiresAt', locator.expiresAt - 1),
+  ];
+  const faultsOf = kind => tampering.filter(([name]) => name.startsWith(kind + ' ')), assetFaults = faultsOf('asset');
+  assert.equal(assetFaults.length, candidateManifest.assets.length);
+  for (const path of ['update-fixture.js', workerAssets[0], 'wallet-registry.json']) {
+    assert.ok(assetFaults.some(([name]) => name === 'asset ' + path), `tampered ${path}`);
+  }
 
   browser = await chromium.launch({ executablePath: resolveChromiumPath(), args: ['--no-sandbox', '--no-proxy-server',
     `--ignore-certificate-errors-spki-list=${spki}`, '--host-resolver-rules=MAP *.localhost 127.0.0.1'] });
   const context = await browser.newContext({ serviceWorkers: 'block' }), errors = [];
   // While armed, the destination navigation request is held until another source-origin document reads the floor.
   let peer, holdNavigation = false, floorAtNavigation;
-  // The navigating document cannot be evaluated while its request is held, so it reports its decision on the console.
+  // The navigating document cannot be evaluated while its request is held, so it reports its decision and every
+  // acceptUpdate result on the console.
   const reportPrefix = 'LOCAL update navigation ', navigationReports = [];
+  const acceptPrefix = 'LOCAL update accept ', acceptReports = [];
   await context.route('**/*', async route => {
     const request = route.request(), u = new URL(request.url());
     if (request.method() === 'GET' && origins.includes(u.origin) && !u.search && !u.hash &&
@@ -160,6 +190,9 @@ try {
       if (message.type() === 'error') errors.push('console: ' + message.text());
       if (message.type() === 'info' && message.text().startsWith(reportPrefix)) {
         navigationReports.push(JSON.parse(message.text().slice(reportPrefix.length)));
+      }
+      if (message.type() === 'info' && message.text().startsWith(acceptPrefix)) {
+        acceptReports.push(JSON.parse(message.text().slice(acceptPrefix.length)));
       }
     });
     await page.goto(sourceOrigin); await page.waitForFunction(() => !!window.updateFixture); return page;
@@ -188,11 +221,28 @@ try {
   assert.equal(verified.profileId, profileId); assert.equal(verified.revision, 0);
 
   peer = await open();
-  assert.equal(await page.evaluate(() => window.updateFixture.casRead()), null);
-  const race = await Promise.all([page, peer].map((p, i) =>
-    p.evaluate(({ expected, sequence }) => window.updateFixture.cas(expected, sequence), { expected: null, sequence: 3 + i })));
-  assert.equal(race.filter(x => x === 'written').length, 1); assert.equal(race.filter(x => x === 'conflict').length, 1);
-  const casWinner = await page.evaluate(() => window.updateFixture.casRead());
+  // Each round both documents compare-and-set from the same expected row while one read/write transaction holds the
+  // floor store, and the round is released only after each document has queued its own transaction. Both then run
+  // against the same committed state: exactly one writes and the other conflicts. A read and a write in separate
+  // transactions would let both reads see the expected row, so both would write.
+  let casWinner = null;
+  for (let round = 0; round < casRounds; round++) {
+    assert.deepEqual(await page.evaluate(() => window.updateFixture.casRead()), casWinner);
+    await page.evaluate(() => window.updateFixture.holdFloor());
+    const documents = [page, peer];
+    const transactions = p => p.evaluate(() => window.updateFixture.snapshot().metrics.casTransactions);
+    const queued = await Promise.all(documents.map(transactions));
+    const racing = documents.map((p, i) => p.evaluate(({ expected, sequence }) => window.updateFixture.cas(expected, sequence),
+      { expected: casWinner, sequence: 3 + 2 * round + i }));
+    await Promise.all(documents.map((p, i) =>
+      p.waitForFunction(count => window.updateFixture.snapshot().metrics.casTransactions > count, queued[i])));
+    await page.evaluate(() => window.updateFixture.releaseFloor());
+    const race = await Promise.all(racing);
+    assert.deepEqual([...race].sort(), ['conflict', 'written'], `CAS round ${round}: ${race}`);
+    casWinner = await page.evaluate(() => window.updateFixture.casRead());
+    assert.equal(casWinner.sequence, 3 + 2 * round + race.indexOf('written'));
+    assert.deepEqual(await peer.evaluate(() => window.updateFixture.casRead()), casWinner);
+  }
   assert.equal(await peer.evaluate(value => window.updateFixture.cas(value, value.sequence), casWinner), 'same');
   await peer.evaluate(() => window.updateFixture.corruptCas());
   await assert.rejects(page.evaluate(() => window.updateFixture.casRead()), /STORAGE_UNAVAILABLE/);
@@ -210,13 +260,13 @@ try {
   const originalRow = await encrypted(peer, profileId);
   assert.equal(originalRow.profileId, profileId); assert.ok(!JSON.stringify(originalRow).includes(pass));
 
-  // Each fault is refused for its own reason: tampered asset bytes, a corrupted signature, a foreign signing key.
-  const tampering = [['asset', 'ASSET_MISMATCH'], ['signature', 'SIGNATURE_INVALID'], ['key', 'KEY_UNTRUSTED']];
-  for (const [fault, reason] of tampering) {
-    faults.add(fault);
-    assert.equal(await page.evaluate(() => window.updateFixture.check()), 'untrusted', fault);
-    assert.equal((await snap(page)).lastReason, reason, fault);
-    faults.delete(fault);
+  // Each fault (see `tampering`) is actually served and refused for its expected reason; the floor stays empty.
+  for (const [name, replacements, reason] of tampering) {
+    fault = new Map(Object.entries(replacements)); served.clear();
+    assert.equal(await page.evaluate(() => window.updateFixture.check()), 'untrusted', name);
+    assert.equal((await snap(page)).lastReason, reason, name);
+    assert.deepEqual([...served].sort(), [...fault.keys()].sort(), `${name} served`);
+    fault = new Map();
     assert.equal(await page.evaluate(() => window.updateFixture.floor()), null);
   }
   assert.equal(await page.evaluate(() => window.updateFixture.check()), 'candidate');
@@ -249,10 +299,18 @@ try {
   assert.equal(navigationReports.length, 1); const [decision] = navigationReports;
   assert.equal(decision.opens, 1); assert.equal(decision.nativeAdvance, 'written');
   assert.equal(decision.navigation, 'assigned', 'native floor committed before navigation was requested');
-  // When navigation was requested, the source document had disconnected its adapter and locked its profile.
+  // When navigation was requested, the source document had disconnected its adapter and its profile was locked: the
+  // actual vault Worker had replied to exactly one lock command (its own reply, recorded before the runtime saw it)
+  // and the controller's captured selection lease was still current in its locked phase.
   assert.equal(decision.walletDisconnects, 1); assert.equal(decision.walletPending, 0);
-  assert.deepEqual(decision.source, { session: false, listeners: 0, state: 'locked', profileId: null },
-    'source wallet disconnected and profile locked before navigation');
+  assert.deepEqual(decision.source, { session: false, listeners: 0, state: 'locked', profileId: null,
+    selectionCurrent: true, workerLocks: [{ ok: true, state: 'locked' }] },
+    'source wallet disconnected and Worker-acknowledged lock before navigation');
+  // The accept itself succeeded after requesting navigation: its final owner, backup and wallet lease checks passed.
+  assert.deepEqual(acceptReports.map(result => result.ok ? 'ok' : result.error.code),
+    ['BACKUP_REQUIRED', 'BACKUP_REQUIRED', 'BUSY', 'BUSY', 'ok']);
+  assert.deepEqual(acceptReports.at(-1), { ok: true, value: { destination: candidateOrigin + '/', acceptedSequence: 2,
+    releaseEnabled: false } });
   assert.deepEqual(floorAtNavigation, { v: 1, channel: 'fixture-beta', keyId: release.keyId, sequence: 2,
     manifestSha256: sha(candidateBytes) }, 'the floor is visible to another source-origin document before the ' +
     'destination document is served');
@@ -296,10 +354,13 @@ try {
   console.log(JSON.stringify({ fixture: 'local-supported-asset-update', browser: browser.version(), actualHTTPS: true,
     certificate: 'ephemeral-local-SPKI-only', compiledEphemeralReleaseKey: true, strictFixtureTypecheck: true, actualG05: true,
     defaultNullNoFetch: true, strictDirectNoFetch: true, completeAssetAndLocatorVerification: true, tamperRefused: true,
-    actualAcceptedIndexedDB: true, atomicTwoDocumentCAS: true, corruptFloorNoReset: true, foreignNamespacePreserved: true,
-    currentBackupRequired: true, runtimeSelectionLease: true, actualT34: true, heldActualAdapterProviderRefusedThroughAbort: true,
-    acceptedFloorBeforeNavigation: true, sourceLockedAndDisconnectedBeforeNavigation: true, sourceSequence: 1,
-    candidateSequence: 2, newOriginLocked: true,
+    assetTamperRefusals: assetFaults.length, manifestTamperRefusals: faultsOf('manifest').length,
+    locatorTamperRefusals: faultsOf('locator').length,
+    actualAcceptedIndexedDB: true, atomicTwoDocumentCAS: true, casRaceRounds: casRounds, corruptFloorNoReset: true,
+    foreignNamespacePreserved: true, currentBackupRequired: true, runtimeSelectionLease: true, actualT34: true,
+    heldActualAdapterProviderRefusedThroughAbort: true, acceptedFloorBeforeNavigation: true,
+    sourceLockedAndDisconnectedBeforeNavigation: true, workerAcknowledgedLockBeforeNavigation: true, acceptResultOk: true,
+    sourceSequence: 1, candidateSequence: 2, newOriginLocked: true,
     freshKeyExplicitRestore: true, sourceCiphertextPreserved: true, sourceFileNotDestinationBackupProof: true,
     httpsRequests: requests.length, externalRequests: unexpected, productionTrust: false, productionWalletIntegration: false,
     releaseEnabled: false }));

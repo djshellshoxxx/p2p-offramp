@@ -1,7 +1,8 @@
 /** LOCAL compiled signed-asset update composition. The update controller, HTTP reader, accepted-floor store (behind
  * a recording forwarder), G05 broker, app services with their vault Worker and the EVM wallet adapter are actual
- * sources. Trust, address, certificate, direct-consent registry and the EIP-1193 provider are synthetic public
- * fixture data only. */
+ * sources. Observation only: the CAS store's native factory counts transactions and the vault Worker's constructor
+ * records its lock replies; neither changes a message, request or result. Trust, address, certificate, direct-consent
+ * registry and the EIP-1193 provider are synthetic public fixture data only. */
 import { createAssetUpdateController, type UpdateCheck, type UpdateWalletLease } from '../../packages/security/src/release-update.ts';
 import {
   IndexedDbAcceptedReleaseStore, acceptedRelease, type AcceptedRelease, type AcceptedReleaseStore,
@@ -10,7 +11,7 @@ import { UpdateHttpReader, type HttpFetchPort, type UpdateEndpoint } from '../..
 import { verifyRelease, readUntrustedReleaseManifest } from '../../packages/security/src/release-manifest.ts';
 import { SessionTransportPolicy, type TrustedTransportRegistryCapability } from '../../packages/transport/index.ts';
 import { parseStrictJsonBytes } from '../../packages/schemas/index.ts';
-import { startAppServices } from '../../apps/web/src/app-services.ts';
+import { startAppServices, type AppBackupSelection } from '../../apps/web/src/app-services.ts';
 import { RegistryService } from '../../packages/domain/index.ts';
 import { EvmWalletAdapter, type Eip1193Provider } from '../../packages/wallet/src/evm-adapter.ts';
 
@@ -23,7 +24,7 @@ const locatorOrigin = __UPDATE_LOCAL_LOCATOR_ORIGIN__, channel = 'fixture-beta';
 const fail = (code: string): never => { throw Error(code); };
 
 const metrics = { fetches: 0, defaultFetches: 0, strictFetches: 0, opens: 0, walletPending: 0, walletDisconnects: 0,
-  walletCalls: [] as string[], walletOutcome: 'none', nativeAdvance: 'none', navigation: 'none' };
+  walletCalls: [] as string[], walletOutcome: 'none', nativeAdvance: 'none', navigation: 'none', casTransactions: 0 };
 const endpoints = new Map<string, string>();
 const register = (url: string): UpdateEndpoint => {
   for (const [endpointId, known] of endpoints) if (known === url) return { endpointId, url };
@@ -73,7 +74,25 @@ const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', n
 if (!(await walletRegistry.load(walletRegistryBytes, digest)).ok) fail('WALLET_REGISTRY');
 for (const asset of initialAssets) asset.bytes.fill(0);
 
-const started = await startAppServices();
+// AppServices construct their actual vault Worker themselves. While they start, the Worker constructor is a subclass
+// whose own message listener is registered before the runtime's, so it records each Worker reply to a lock command
+// before the runtime (and anything awaiting that lock) observes it.
+const workerLocks: { ok: boolean; state: unknown }[] = [];
+const NativeWorker = Worker;
+globalThis.Worker = class extends NativeWorker {
+  constructor(url: string | URL, options?: WorkerOptions) {
+    super(url, options);
+    this.addEventListener('message', ({ data }: MessageEvent<unknown>) => {
+      if (typeof data !== 'object' || data === null) return;
+      type Reply = { kind?: unknown; operation?: unknown; result?: { ok?: unknown; value?: { state?: unknown } } };
+      const { kind, operation, result } = data as Reply;
+      if (kind !== 'response' || operation !== 'lock') return;
+      workerLocks.push({ ok: result?.ok === true, state: result?.value?.state ?? null });
+    });
+  }
+};
+let started: Awaited<ReturnType<typeof startAppServices>>;
+try { started = await startAppServices(); } finally { globalThis.Worker = NativeWorker; }
 const services = started.ok ? started.value : fail(started.error.code);
 const seller = '0x' + '11'.repeat(20), buyer = '0x' + '33'.repeat(20), escrow = '0x' + '22'.repeat(20);
 let finishProvider: (() => void) | undefined, walletAbort: AbortController | undefined, walletTask: Promise<void> | undefined;
@@ -115,9 +134,9 @@ const source = {
   },
 };
 const nativeStore = new IndexedDbAcceptedReleaseStore(channel, keyId);
-let nativeWritten: AcceptedRelease | undefined, probe: IDBDatabase | undefined;
-// The controller receives the native result unchanged. Native advance resolves 'written' only on a strict-durability
-// complete event, and only that committed floor is recorded for the destination check below.
+let nativeWritten: AcceptedRelease | undefined, probe: IDBDatabase | undefined, selection: AppBackupSelection | null = null;
+// The controller receives the native result unchanged; only a 'written' floor is recorded. This forwarder proves no
+// ordering: the destination check below enforces it with its own independent read of that floor before navigating.
 const store: AcceptedReleaseStore = {
   read: signal => nativeStore.read(signal),
   async advance(expected, next, signal, current) {
@@ -145,15 +164,18 @@ const controller = createAssetUpdateController({
   owner: { current: () => ownerCurrent,
     subscribeInvalidation(listener) { invalidations.add(listener); return () => { invalidations.delete(listener); }; },
     isUserGesture() { const yes = gesture; gesture = false; return yes; } },
-  // The app runtime's opaque selection lease: a fresh Worker backup recheck and exactly one own acknowledged lock.
-  backup: { capture: services.captureBackupSelection },
+  // The app runtime's opaque selection lease, passed through unchanged; the last captured lease is kept only so the
+  // navigation decision can report whether it is still current.
+  backup: { capture() { selection = services.captureBackupSelection(); return selection; } },
   walletQuiescence,
   // Navigates only after the native store committed this floor and a read-only transaction, created now on an
   // independent connection, returns it. That transaction sees every write issued before this call and none after.
-  // The source wallet and profile are captured when the controller requests navigation and reported with the decision.
+  // The source wallet, profile, lease currentness and the vault Worker's lock replies are captured when the controller
+  // requests navigation and reported with the decision.
   navigation: { openVerifiedDestination(url) {
     metrics.opens++; const expected = nativeWritten;
-    const source = { ...walletState(), state: services.current.state, profileId: services.profileId };
+    const source = { ...walletState(), state: services.current.state, profileId: services.profileId,
+      selectionCurrent: selection?.current() ?? null, workerLocks: structuredClone(workerLocks) };
     if (!expected || !probe) { metrics.navigation = 'FLOOR_NOT_WRITTEN'; return; }
     const tx = probe.transaction('accepted', 'readonly'), get = tx.objectStore('accepted').get(channel + '\n' + keyId);
     tx.oncomplete = () => {
@@ -181,12 +203,26 @@ warning.textContent = 'Compiled ephemeral key, local HTTPS certificate and synth
 const accept = document.createElement('button'); accept.id = 'update-accept'; accept.textContent = 'Confirm reviewed origin transition';
 accept.onclick = event => {
   gesture = event.isTrusted && navigator.userActivation.isActive;
+  // Each result is also reported on the console: the final accept resolves while its document is navigating away.
   void controller.acceptUpdate(candidate).then(result => {
     accepts.push(result); status.textContent = result.ok ? 'Transition requested.' : result.error.code;
+    console.info('LOCAL update accept ' + JSON.stringify(result));
   });
 };
 document.body.append(title, warning, accept, status);
-const casStore = new IndexedDbAcceptedReleaseStore('fixture-cas', keyId);
+// The CAS store's native factory, passed through except that every transaction its connection creates is counted, so
+// a race is released only once both documents have queued their own transaction.
+const forward = (base: object, key: PropertyKey): unknown => {
+  const value: unknown = Reflect.get(base, key, base); return typeof value === 'function' ? value.bind(base) : value;
+};
+const write = (base: object, key: PropertyKey, value: unknown) => Reflect.set(base, key, value, base);
+const counted = (db: IDBDatabase) => new Proxy<IDBDatabase>(db, { set: write, get: (base, key) => key !== 'transaction'
+  ? forward(base, key)
+  : (...args: Parameters<IDBDatabase['transaction']>) => { metrics.casTransactions++; return base.transaction(...args); } });
+const countedFactory = { open: (name: string, version: number) => new Proxy<IDBOpenDBRequest>(indexedDB.open(name, version),
+  { set: write, get: (request, key) => key === 'result' ? counted(request.result) : forward(request, key) }) };
+const casStore = new IndexedDbAcceptedReleaseStore('fixture-cas', keyId, countedFactory as unknown as IDBFactory);
+let releaseHold: (() => Promise<void>) | undefined;
 const signal = () => new AbortController().signal;
 /** Public synthetic floor rows of this origin, read through an independent read-only connection. */
 const acceptedRows = () => new Promise<[string, unknown][]>((done, bad) => {
@@ -240,6 +276,27 @@ Object.assign(window, { updateFixture: {
   cas: (expected: AcceptedRelease | null, sequence: number) => casStore.advance(expected, { v: 1, channel: 'fixture-cas', keyId,
     sequence, manifestSha256: String(sequence).padStart(64, '0') }, signal(), () => {}),
   acceptedRows,
+  /** Barrier for a CAS race: an independent connection keeps one read/write transaction on the floor store active
+   * (it resolves once that transaction runs), so every transaction either document creates meanwhile is queued. */
+  holdFloor: () => new Promise<void>((held, bad) => {
+    if (releaseHold) { bad(Error('ALREADY_HELD')); return; }
+    const request = indexedDB.open('p2p-offramp-accepted-releases', 1);
+    request.onupgradeneeded = () => { request.transaction?.abort(); bad(Error('MISSING_DATABASE')); };
+    request.onerror = () => bad(Error('STORAGE_UNAVAILABLE'));
+    request.onsuccess = () => {
+      const db = request.result, tx = db.transaction('accepted', 'readwrite'), accepted = tx.objectStore('accepted');
+      let holding = true;
+      const finished = new Promise<void>((done, failed) => {
+        tx.oncomplete = () => { db.close(); done(); };
+        tx.onabort = () => { db.close(); bad(Error('STORAGE_UNAVAILABLE')); failed(Error('STORAGE_UNAVAILABLE')); };
+      });
+      const spin = () => { if (holding) accepted.get('fixture-hold').onsuccess = spin; };
+      accepted.get('fixture-hold').onsuccess = () => { spin(); held(); };
+      releaseHold = () => { holding = false; releaseHold = undefined; return finished; };
+    };
+  }),
+  /** Lets the held transaction finish; every queued transaction then runs against the same committed state. */
+  releaseFloor: () => releaseHold?.() ?? fail('NOT_HELD'),
   /** Opens the independent connection the destination check reads through; the floor database must already exist. */
   armNavigationProbe: () => new Promise<void>((done, bad) => {
     const request = indexedDB.open('p2p-offramp-accepted-releases', 1);
