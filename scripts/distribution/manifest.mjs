@@ -28,7 +28,7 @@ export const PUBLIC_COPIES=Object.freeze([
  ['docs/recovery/CANONICAL-EVM.md','public/CANONICAL-EVM.md'],
  ['THIRD_PARTY_NOTICES.md','public/THIRD_PARTY_NOTICES.md'],
  ['package-lock.json','public/package-lock.json'],
- ...[...WIKI_NAMES.map(name=>`docs/wiki-source/${name}.md`),'docs/wiki-source/README.md','docs/wiki-source/claims-register.json','docs/wiki-source/docs-manifest.json',
+ ...[...WIKI_NAMES.map(name=>`docs/wiki-source/${name}.md`),'docs/wiki-source/User-Guide.md','docs/wiki-source/Developer-Guide.md','docs/wiki-source/README.md','docs/wiki-source/claims-register.json','docs/wiki-source/docs-manifest.json',
  'docs/OPERATOR.md','docs/DEVELOPMENT_STATUS.md','docs/lab/README.md','scripts/docs/README.md'].map(path=>[path,`wiki/${path}`]),
 ].map(pair=>Object.freeze(pair)));
 export const RECIPE_INPUTS=Object.freeze(['package.json','package-lock.json','THIRD_PARTY_NOTICES.md','tsconfig.json','apps/web/index.html','apps/web/vite.config.ts',

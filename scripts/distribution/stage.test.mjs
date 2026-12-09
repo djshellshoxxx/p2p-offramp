@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,readFile,writeFile,rm,symlink,chmod,lstat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {resolve,join} from 'node:path';
-import {execFileSync} from 'node:child_process';
+import {execFileSync,spawnSync} from 'node:child_process';
 import {stageUnsignedDistribution,verifyDistribution} from './stage.mjs';
 import {inspectDocs} from '../docs/validate.mjs';
 import {createBoundDistributionFixture} from './test-fixture.mjs';
@@ -51,6 +51,8 @@ test('a public source copy cannot disagree with the retained scoped input identi
 });
 test('the default distribution requires the exact offline and pinned QR artifact roles',()=>{
  assert.doesNotThrow(()=>validateManifest(specimen()));
+ assert.equal(PUBLIC_COPIES.some(([source,target])=>source==='docs/wiki-source/User-Guide.md'&&target==='wiki/docs/wiki-source/User-Guide.md'),true);
+ assert.equal(PUBLIC_COPIES.some(([source,target])=>source==='docs/wiki-source/Developer-Guide.md'&&target==='wiki/docs/wiki-source/Developer-Guide.md'),true);
  assert.equal(allowedSourceInputPath('node_modules/jsqr/dist/jsQR.js'),true);
  assert.equal(allowedSourceInputPath('node_modules/jsqr/future.js'),false);
  for(const path of ['client/qr-graph-worker.json','client/assets/decode.worker-demo123.js','client/assets/OfflineRoot-demo123.js']){
@@ -86,7 +88,7 @@ test('current unsigned staging binds matching evidence or refuses stale records 
   const staged=await stageUnsignedDistribution({outDir});assert.equal(await verifyDistribution(staged.directory,staged.manifest),true);
  }
 });
-test('draft record generation takes copy text from the selected immutable catalog, not later source edits',async t=>{
+test('draft generation keeps the immutable copy and staging diagnoses later drift before building',async t=>{
  const fixture=await createBoundDistributionFixture();t.after(()=>fixture.dispose());
  const registerPath=resolve(fixture.root,'docs/wiki-source/claims-register.json'),manifestPath=resolve(fixture.root,'docs/wiki-source/docs-manifest.json');
  const before=await readFile(registerPath),manifest=await readFile(manifestPath),register=JSON.parse(before);
@@ -98,6 +100,13 @@ test('draft record generation takes copy text from the selected immutable catalo
  const report=await inspectDocs(fixture.root);assert.deepEqual(report.stale,[register.copySource.path]);
  assert.ok(report.claimsRegister.every(claim=>claim.evidenceCurrent===false));
  assert.equal(report.semanticApproval,false);assert.equal(report.published,false);
+ // This syntax error would stop the client build if it ran before the binding check.
+ await writeFile(path,changed+'\nexport const invalidClientSyntax = ;\n');
+ const outDir=resolve(fixture.root,'..','refused');
+ const result=spawnSync(process.execPath,['scripts/distribution/stage.mjs','--out',outDir],{cwd:fixture.root,encoding:'utf8',timeout:30000});
+ assert.equal(result.status,1,result.stderr);
+ assert.deepEqual(JSON.parse(result.stdout),{ok:false,error:{code:'DISTRIBUTION_STAGE_REFUSED',diagnostic:'npm run check:docs:bindings'},releaseEnabled:false,published:false});
+ await assert.rejects(lstat(outDir),{code:'ENOENT'});
 });
 test('historical bound client with current tooling stages twice exactly; current-source distribution remains separate',async t=>{
  const parent=await mkdtemp(join(tmpdir(),'p2p-stage-real-'));t.after(()=>rm(parent,{recursive:true,force:true}));
@@ -110,6 +119,14 @@ test('historical bound client with current tooling stages twice exactly; current
   assert.equal((await lstat(resolve(first.directory,asset.path))).mode&0o111,0);
  }
  for(const[source,path]of PUBLIC_COPIES)assert.deepEqual(await readFile(resolve(first.directory,path)),await readFile(resolve(fixture.root,source)));
+ const stagedSet=new Set(first.manifest.assets.map(asset=>asset.path));
+ for(const name of ['Home','Getting-Started','Privacy-and-Recovery','Wallet-and-QR-Safety','Architecture-and-Development','Codespaces-Test-Lab','Security-and-Release']){
+  const page=await readFile(resolve(first.directory,`wiki/docs/wiki-source/${name}.md`),'utf8');
+  for(const[,target]of page.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)){
+   const base=target.split('#')[0];
+   if(!target.startsWith('https://')&&!base.startsWith('../'))assert.ok(stagedSet.has(`wiki/docs/wiki-source/${base}`),`${name} link ${target} must be staged`);
+  }
+ }
  const packet=JSON.parse(await readFile(resolve(first.directory,'review-packet.json'),'utf8'));assert.equal(packet.recovery.reason,'KEY_UNPINNED');
  assert.equal(first.manifest.assets.some(asset=>/recover\.mjs|\.jwk$|\.env|\.wasm$|\.node$/.test(asset.path)),false);
  const asset=first.manifest.assets.find(asset=>asset.path==='public/BasicEscrow.json'),path=resolve(first.directory,asset.path),saved=await readFile(path);

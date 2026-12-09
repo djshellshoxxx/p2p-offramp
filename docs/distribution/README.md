@@ -4,6 +4,7 @@ From the maintained Node 24 checkout with installed locked dependencies, create 
 new local directory under an existing real parent:
 
 ```sh
+npm run check:docs:bindings
 node scripts/distribution/stage.mjs --out /tmp/new-p2p-distribution
 node --test scripts/distribution/stage.test.mjs
 node scripts/distribution/browser.test.mjs
@@ -35,10 +36,11 @@ The directory contains:
 - `portal/`: the existing scriptless portal with its distinct restrictive policy
   and byte-exact canonical source-reference downloads. `_headers` is a hosting
   recipe, not evidence that an eventual host applies it.
-- `wiki/docs/`: the exact seven unpublished Markdown pages, draft records, README
-  and fixed public link targets, plus the real source-side consistency report.
-  T36's immutable source binding must pass; a stale binding is not waived. Staged
-  Markdown is source/download material, not a published wiki or new HTML renderer.
+- `wiki/docs/`: the exact seven unpublished Markdown pages, `User-Guide.md`,
+  `Developer-Guide.md`, draft records, README and fixed public link targets, plus the
+  real source-side consistency report. T36's immutable source binding must pass; a stale
+  binding is not waived. Staged Markdown is source/download material, not a published wiki
+  or new HTML renderer.
 - `public/`: exact canonical BasicEscrow ABI, Solidity source and existing EVM
   recovery instructions, repository third-party notices and package lockfile.
 - `review-packet.json` and `distribution-manifest.json`: fixed-schema unsigned
