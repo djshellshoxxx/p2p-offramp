@@ -4,7 +4,8 @@ import { world, until, memoryStore, PASS } from './support/localnet-resumption-f
 import { LocalnetController } from '../src/localnet/controller.ts';
 import { createLocalnetWalletBridge } from '../src/localnet/wallet-bridge.ts';
 import { createLocalNobleNostrProvider, createRelayEventCrypto } from '../../../packages/nostr-crypto/index.ts';
-import { AD_KIND, DELETION_KIND, adKey, createAdEvent, createDeletionEvent, matchesFilters, POOL_LIMITS } from '../../../packages/relay/index.ts';
+import { AD_KIND, DELETION_KIND, adKey, createAdEvent, createDeletionEvent, createOrderBook, createRelayPool, matchesFilters, POOL_LIMITS } from '../../../packages/relay/index.ts';
+import { createLocalnetRelayRoute, LOCALNET_RELAY_ENDPOINT } from '../src/localnet/relay-route.ts';
 import { decodeBase64url, decodeIdentityPayload } from '../../../packages/schemas/index.ts';
 import { openEnvelope, disposeMaterial } from '../../../packages/storage/src/vault-crypto.ts';
 
@@ -77,10 +78,13 @@ test('localnet discovery observes signed ad deletion, replay bounds and current 
 });
 
 function controllableRelay() {
-  const sockets = new Set(), events = [], requests = [];
+  const sockets = new Set(), events = [], requests = [], closes = [], pendingOpen = [];
+  let paused = false;
   const deliver = (socket, message) => queueMicrotask(() => { if (!socket.closed) socket.onmessage?.({ data: JSON.stringify(message) }); });
   return {
-    events, requests, sockets,
+    events, requests, closes, sockets,
+    pauseConnect() { paused = true; },
+    resumeConnect() { paused = false; for (const open of pendingOpen.splice(0)) open(); },
     broadcast(frame) { for (const peer of sockets) deliver(peer, frame); },
     dropAll() { for (const peer of [...sockets]) peer.close(); },
     connect() {
@@ -96,13 +100,37 @@ function controllableRelay() {
           } else if (message[0] === 'EVENT') {
             events.push(message[1]); deliver(socket, ['OK', message[1].id, true, '']);
             for (const peer of sockets) for (const [id, filters] of peer.subscriptions) if (matchesFilters(message[1], filters)) deliver(peer, ['EVENT', id, message[1]]);
-          } else if (message[0] === 'CLOSE') socket.subscriptions.delete(message[1]);
+          } else if (message[0] === 'CLOSE') {
+            closes.push(message);
+            socket.subscriptions.delete(message[1]);
+          }
         },
         close() { if (socket.closed) return; socket.closed = true; sockets.delete(socket); queueMicrotask(() => socket.onclose?.({})); },
       };
-      sockets.add(socket); queueMicrotask(() => socket.onopen?.({})); return socket;
+      sockets.add(socket);
+      const fireOpen = () => queueMicrotask(() => { if (!socket.closed) socket.onopen?.({}); });
+      if (paused) pendingOpen.push(fireOpen); else fireOpen();
+      return socket;
     },
   };
+}
+
+async function publishSellerDeletion(w, publish, provider, targetAdKey) {
+  const sellerRow = w.seller.store.rows.get(w.seller.snapshot.profileId);
+  const opened = await openEnvelope(sellerRow, PASS, crypto);
+  let sellerSigner;
+  const identityRecord = opened.snapshot.records.find(r => r.kind === 'identity');
+  const identity = decodeIdentityPayload(identityRecord.payload);
+  const sellerSecret = decodeBase64url(identity.secretKey, 32, 32);
+  try {
+    sellerSigner = await createRelayEventCrypto(provider, sellerSecret);
+    const orderId = targetAdKey.split(':').at(-1);
+    await publish(await createDeletionEvent(sellerSigner, w.seller.snapshot.publicKey, orderId, w.chain.now));
+  } finally {
+    sellerSecret.fill(0);
+    disposeMaterial(opened.material);
+    sellerSigner?.dispose();
+  }
 }
 
 test('localnet discovery enforces tag/sig bounds, duplicate/burst safety, trade refusal, reconnect replay and profile isolation', { timeout: 90_000 }, async t => {
@@ -168,7 +196,7 @@ test('localnet discovery enforces tag/sig bounds, duplicate/burst safety, trade 
 
   await t.test('seller review.prepare (offer) refuses withdrawn ad even after a buyer session already opened', async () => {
     await w.seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '2000', currency: 'USD' });
-    const ownAd = w.seller.snapshot.ads.find(ad => ad.own);
+    const ownAd = w.seller.snapshot.ads.find(ad => ad.own && ad.amountBaseUnits === '2000');
     assert.ok(ownAd);
     await until(() => w.buyer.snapshot.ads.some(ad => ad.key === ownAd.key), 'buyer discovers seller offer');
     await w.buyer.command({ type: 'ad.take', adKey: ownAd.key });
@@ -176,23 +204,7 @@ test('localnet discovery enforces tag/sig bounds, duplicate/burst safety, trade 
     const sessionId = w.seller.snapshot.sessions[0].id;
     await w.seller.command({ type: 'session.select', sessionId });
 
-    // Simulate the same seller key withdrawing the ad from another device after take-request arrived.
-    const sellerRow = w.seller.store.rows.get(w.seller.snapshot.profileId);
-    const opened = await openEnvelope(sellerRow, PASS, crypto);
-    let sellerSigner;
-    const identityRecord = opened.snapshot.records.find(r => r.kind === 'identity');
-    const identity = decodeIdentityPayload(identityRecord.payload);
-    const sellerSecret = decodeBase64url(identity.secretKey, 32, 32);
-    try {
-      sellerSigner = await createRelayEventCrypto(provider, sellerSecret);
-      const orderId = ownAd.key.split(':').at(-1);
-      await publish(await createDeletionEvent(sellerSigner, w.seller.snapshot.publicKey, orderId, w.chain.now));
-    } finally {
-      sellerSecret.fill(0);
-      disposeMaterial(opened.material);
-      sellerSigner?.dispose();
-    }
-
+    await publishSellerDeletion(w, publish, provider, ownAd.key);
     await until(() => !w.seller.snapshot.ads.some(ad => ad.key === ownAd.key), 'seller orderbook removes withdrawn ad');
     const prepared = await w.seller.command({
       type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits: '1000', fiatScale: 2, paymentInstructions: 'Synthetic bank details',
@@ -200,12 +212,45 @@ test('localnet discovery enforces tag/sig bounds, duplicate/burst safety, trade 
     assert.equal(prepared.code, 'AD_UNAVAILABLE', 'seller cannot prepare an offer for a withdrawn ad');
   });
 
-  await t.test('relay boundary rejects forged signatures, missing/wrong k tags, handles oversized bursts, reconnect replay and profile switching', async () => {
+  await t.test('seller review.confirm (offer) refuses ad withdrawn after review.prepare with AD_UNAVAILABLE and zero wallet calls', async () => {
+    const priorSessionIds = new Set(w.seller.snapshot.sessions.map(s => s.id));
+    await w.seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '3000', currency: 'USD' });
+    const ownAd = w.seller.snapshot.ads.find(ad => ad.own && ad.amountBaseUnits === '3000');
+    assert.ok(ownAd);
+    await until(() => w.buyer.snapshot.ads.some(ad => ad.key === ownAd.key), 'buyer discovers second seller offer');
+    await w.buyer.command({ type: 'ad.take', adKey: ownAd.key });
+    await until(() => w.seller.snapshot.sessions.some(s => !priorSessionIds.has(s.id)), 'seller receives second take-request');
+    const sessionId = w.seller.snapshot.sessions.find(s => !priorSessionIds.has(s.id)).id;
+    await w.seller.command({ type: 'session.select', sessionId });
+    await w.seller.command({
+      type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits: '1500', fiatScale: 2, paymentInstructions: 'Synthetic bank details 2',
+    });
+    const reviewId = w.seller.snapshot.review?.id;
+    assert.ok(reviewId, 'offer review prepared');
+
+    const callsBeforeConfirm = w.seller.external.calls.length;
+    const countsBeforeConfirm = structuredClone(w.chain.counts);
+    const buyerTradesBefore = w.buyer.snapshot.trades.length;
+
+    await publishSellerDeletion(w, publish, provider, ownAd.key);
+    await until(() => !w.seller.snapshot.ads.some(ad => ad.key === ownAd.key), 'seller orderbook removes ad before confirm');
+
+    const confirmRes = await w.seller.command({ type: 'review.confirm', reviewId }, false);
+    assert.equal(confirmRes.code, 'AD_UNAVAILABLE', 'confirm refuses withdrawn offer before wallet prompt');
+    assert.equal(w.seller.external.calls.length, callsBeforeConfirm, 'zero wallet RPC calls on withdrawn offer');
+    assert.deepEqual(w.chain.counts, countsBeforeConfirm, 'zero wallet signatures or sends on withdrawn offer');
+    assert.equal(w.seller.snapshot.review, null, 'consumed one-shot review is cleared on refusal');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(w.buyer.snapshot.trades.length, buyerTradesBefore, 'no terms-offer transmitted');
+  });
+
+  await t.test('relay boundary splits subscriptions, skips unchanged emits, handles bursts, deterministic reconnect replay, closed kind-5 and profile switching', async () => {
     const isolatedHub = controllableRelay();
     const bridge = createLocalnetWalletBridge(w.buyer.external, () => w.chain.now * 1000);
+    let emitCount = 0;
     const controller = new LocalnetController(w.config, {
       request: req => bridge.request(req), on: w.buyer.external.on, removeListener: w.buyer.external.removeListener,
-    }, { store: memoryStore(), now: () => w.chain.now * 1000, connectRelay: isolatedHub.connect });
+    }, { store: memoryStore(), now: () => w.chain.now * 1000, connectRelay: isolatedHub.connect, onSnapshot: () => { emitCount++; } });
     t.after(() => { bridge.dispose(); controller.dispose(); });
 
     const createRes = await controller.dispatch({ type: 'profile.create', passphrase: PASS });
@@ -213,18 +258,24 @@ test('localnet discovery enforces tag/sig bounds, duplicate/burst safety, trade 
     const p1 = createRes.snapshot.profileId;
     const p1Pubkey = createRes.snapshot.publicKey;
     await until(() => controller.snapshot().relay === 'open', 'isolated controller relay open');
+    await new Promise(resolve => setImmediate(resolve));
 
-    // Verify exact bounded discovery REQ filters (kinds 30078 + 5 with #k=30078, limit=50, 1h window).
-    const discoveryReq = isolatedHub.requests.find(r => r[2]?.kinds?.includes(AD_KIND));
-    assert.ok(discoveryReq, 'discovery REQ sent');
-    assert.equal(discoveryReq.length, 4, 'REQ carries exact two discovery filters');
-    assert.deepEqual(discoveryReq[2].kinds, [AD_KIND]);
-    assert.deepEqual(discoveryReq[2]['#t'], ['p2p-offramp-ad-v1']);
-    assert.equal(discoveryReq[2].limit, 50);
-    assert.deepEqual(discoveryReq[3].kinds, [DELETION_KIND]);
-    assert.deepEqual(discoveryReq[3]['#k'], [String(AD_KIND)]);
-    assert.equal(discoveryReq[3].limit, 50);
-    const subId = discoveryReq[1];
+    // Verify 3 separate REQ subscriptions: AD_KIND (limit=50), DELETION_KIND (#k=30078, limit=100), and kind 1059 inbox.
+    assert.equal(isolatedHub.requests.length, 3, 'exact three REQ subscriptions (ads, deletions, inbox)');
+    const adReq = isolatedHub.requests.find(r => r[2]?.kinds?.includes(AD_KIND));
+    const delReq = isolatedHub.requests.find(r => r[2]?.kinds?.includes(DELETION_KIND));
+    assert.ok(adReq && delReq, 'separate ad and deletion REQs sent');
+    assert.equal(adReq.length, 3);
+    assert.equal(delReq.length, 3);
+    assert.notEqual(adReq[1], delReq[1], 'AD_KIND and DELETION_KIND occupy distinct subscription IDs');
+    assert.deepEqual(adReq[2].kinds, [AD_KIND]);
+    assert.deepEqual(adReq[2]['#t'], ['p2p-offramp-ad-v1']);
+    assert.equal(adReq[2].limit, 50);
+    assert.deepEqual(delReq[2].kinds, [DELETION_KIND]);
+    assert.deepEqual(delReq[2]['#k'], [String(AD_KIND)]);
+    assert.equal(delReq[2].limit, 100);
+    assert.equal(adReq[2].since, delReq[2].since, 'discovery subscriptions share single captured now timestamp');
+    const adSubId = adReq[1], delSubId = delReq[1];
 
     const pub = isolatedHub.connect();
     t.after(() => pub.close());
@@ -232,11 +283,19 @@ test('localnet discovery enforces tag/sig bounds, duplicate/burst safety, trade 
 
     const orderKeep = 'f'.repeat(64);
     const orderDrop = '1'.repeat(64);
-    await new Promise(resolve => setImmediate(resolve));
     pub.send(JSON.stringify(['EVENT', await advert(orderKeep, 1, w.chain.now)]));
     pub.send(JSON.stringify(['EVENT', await advert(orderDrop, 1, w.chain.now)]));
     await until(() => controller.snapshot().ads.some(a => a.key === adKey(owner.publicKey, orderKeep)) &&
       controller.snapshot().ads.some(a => a.key === adKey(owner.publicKey, orderDrop)), 'both ads discovered');
+
+    // Non-state-changing ingests (invalid e-only deletion, expired ad) must not emit redundant snapshots.
+    const emitsBeforeNoop = emitCount;
+    const eOnlyDeletion = await signer.signEvent({ kind: DELETION_KIND, created_at: w.chain.now, tags: [['e', '0'.repeat(64)], ['k', String(AD_KIND)]], content: '' });
+    const expiredAd = await advert('3'.repeat(64), 1, w.chain.now - 10, w.chain.now - 1);
+    isolatedHub.broadcast(['EVENT', delSubId, eOnlyDeletion]);
+    isolatedHub.broadcast(['EVENT', adSubId, expiredAd]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(emitCount, emitsBeforeNoop, 'invalid/expired ingest outcomes do not emit snapshot updates');
 
     // Oversized deletion burst (30 forged-author deletions > POOL_LIMITS.burst=20) must not crash or remove honest ads.
     assert.ok(30 > POOL_LIMITS.burst);
@@ -246,23 +305,36 @@ test('localnet discovery enforces tag/sig bounds, duplicate/burst safety, trade 
         tags: [['a', `${AD_KIND}:${owner.publicKey}:p2p-offramp:v1:${orderKeep}`], ['k', String(AD_KIND)]],
         content: `burst-${i}`,
       });
-      isolatedHub.broadcast(['EVENT', subId, forgedBurst]);
+      isolatedHub.broadcast(['EVENT', delSubId, forgedBurst]);
     }
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(controller.snapshot().ads.some(a => a.key === adKey(owner.publicKey, orderKeep)), true);
     assert.equal(controller.snapshot().ads.some(a => a.key === adKey(owner.publicKey, orderDrop)), true);
 
-    // Reconnect & replay recovery: drop connection, record deletion while disconnected, wait for reconnect & replay.
+    // Deterministic gated reconnect & replay recovery: hold socket.onopen until offline deletion is recorded.
+    const missedDel = await createDeletionEvent(signer, owner.publicKey, orderDrop, w.chain.now);
+    isolatedHub.pauseConnect();
     isolatedHub.dropAll();
     await until(() => controller.snapshot().relay !== 'open', 'relay disconnected');
-    isolatedHub.events.push(await createDeletionEvent(signer, owner.publicKey, orderDrop, w.chain.now));
+    assert.equal(controller.snapshot().ads.some(a => a.key === adKey(owner.publicKey, orderDrop)), true);
+    isolatedHub.events.push(missedDel);
+    isolatedHub.resumeConnect();
     await until(() => controller.snapshot().relay === 'open', 'relay reconnected');
     await until(() => !controller.snapshot().ads.some(a => a.key === adKey(owner.publicKey, orderDrop)), 'missed deletion replayed on reconnect');
     assert.equal(controller.snapshot().ads.some(a => a.key === adKey(owner.publicKey, orderKeep)), true);
 
+    // Kind-5 subscription closure must not close AD_KIND discovery.
+    isolatedHub.broadcast(['CLOSED', delSubId, 'saturated']);
+    await new Promise(resolve => setImmediate(resolve));
+    const orderAfterClose = '2'.repeat(64);
+    pub.send(JSON.stringify(['EVENT', await advert(orderAfterClose, 1, w.chain.now)]));
+    await until(() => controller.snapshot().ads.some(a => a.key === adKey(owner.publicKey, orderAfterClose)), 'AD_KIND stays open after DELETION_KIND CLOSED');
+    assert.equal(isolatedHub.closes.some(c => c[1] === adSubId), false, 'ad subscription never closed');
+
     // Profile switch isolation: lock p1, create/switch to p2 -> clean book observing relay deletion & live offer.
     assert.equal((await controller.dispatch({ type: 'profile.lock' })).ok, true);
     assert.deepEqual(controller.snapshot().ads, []);
+    const reqsBeforeP2 = isolatedHub.requests.length;
     const p2Res = await controller.dispatch({ type: 'profile.create', passphrase: PASS });
     assert.equal(p2Res.ok, true);
     assert.notEqual(p2Res.snapshot.profileId, p1);
@@ -271,16 +343,54 @@ test('localnet discovery enforces tag/sig bounds, duplicate/burst safety, trade 
     await until(() => controller.snapshot().ads.some(a => a.key === adKey(owner.publicKey, orderKeep)), 'p2 observes live ad');
     assert.equal(controller.snapshot().ads.some(a => a.key === adKey(owner.publicKey, orderDrop)), false, 'p2 respects prior deletion on replay');
 
-    // Relay-boundary enforcement: missing k, wrong k, and invalid signature frames ban relay and never delete orderKeep.
-    const p2SubId = isolatedHub.requests.filter(r => r[2]?.kinds?.includes(AD_KIND)).at(-1)[1];
+    // Relay-boundary enforcement on p2's fresh RelayPool (full token bucket): missing k, wrong k, and invalid signature ban relay and never delete orderKeep.
+    const p2DelSubId = isolatedHub.requests.slice(reqsBeforeP2).find(r => r[2]?.kinds?.includes(DELETION_KIND))[1];
     const missingK = await signer.signEvent({ kind: DELETION_KIND, created_at: w.chain.now, tags: [['a', `${AD_KIND}:${owner.publicKey}:p2p-offramp:v1:${orderKeep}`]], content: '' });
     const wrongK = await signer.signEvent({ kind: DELETION_KIND, created_at: w.chain.now, tags: [['a', `${AD_KIND}:${owner.publicKey}:p2p-offramp:v1:${orderKeep}`], ['k', '1']], content: '' });
     const validDel = await createDeletionEvent(signer, owner.publicKey, orderKeep, w.chain.now);
     const badSig = { ...validDel, sig: (validDel.sig[0] === '0' ? '1' : '0') + validDel.sig.slice(1) };
-    // Allow token bucket to refill after the earlier burst before testing exact penalty frames.
-    await new Promise(resolve => setTimeout(resolve, 2100));
-    for (const frame of [missingK, wrongK, badSig]) isolatedHub.broadcast(['EVENT', p2SubId, frame]);
+    for (const frame of [missingK, wrongK, badSig]) isolatedHub.broadcast(['EVENT', p2DelSubId, frame]);
     await until(() => controller.snapshot().relay === 'banned', 'misbehaving relay banned');
     assert.equal(controller.snapshot().ads.some(a => a.key === adKey(owner.publicKey, orderKeep)), true, 'banned malformed/forged deletions never withdraw offer');
+  });
+
+  await t.test('saturating kind-5 subscription beyond maxEventsPerSubscription keeps AD_KIND discovery alive', async () => {
+    const hub = controllableRelay();
+    const route = createLocalnetRelayRoute(w.config.relayUrl, () => true, hub.connect);
+    const verifier = { verifyEvent: event => event.kind === DELETION_KIND ? true : signer.verifyEvent(event) };
+    const book = createOrderBook({ verifier, nowSeconds: () => w.chain.now, maxOrders: 32 });
+    let fakeMs = 1_000_000;
+    const pool = createRelayPool({
+      broker: route.broker, relays: [LOCALNET_RELAY_ENDPOINT], connect: route.connect,
+      verifier, nowSeconds: () => w.chain.now, clock: () => fakeMs, maxRelays: 1,
+    });
+    t.after(() => { pool.close(); route.dispose(); });
+
+    const ingest = event => { book.ingest(event); };
+    const adSub = pool.subscribe([{ kinds: [AD_KIND], '#t': ['p2p-offramp-ad-v1'], since: Math.max(0, w.chain.now - 3600), limit: 50 }], { onEvent: ingest });
+    const delSub = pool.subscribe([{ kinds: [DELETION_KIND], '#k': [String(AD_KIND)], since: Math.max(0, w.chain.now - 3600), limit: 100 }], { onEvent: ingest });
+    assert.equal(adSub.ok && delSub.ok, true);
+    await until(() => pool.status()[0]?.state === 'open', 'direct pool relay open');
+    await until(() => hub.requests.length === 2, 'both REQs sent');
+
+    // Saturate only delSub beyond POOL_LIMITS.maxEventsPerSubscription (1000) under deterministic clock (zero real sleeps).
+    const spamOrder = '4'.repeat(64);
+    for (let i = 0; i <= POOL_LIMITS.maxEventsPerSubscription; i++) {
+      fakeMs += 1000;
+      const spamDel = {
+        id: i.toString(16).padStart(64, '0'), pubkey: stranger.publicKey, created_at: w.chain.now,
+        kind: DELETION_KIND, tags: [['a', `${AD_KIND}:${owner.publicKey}:p2p-offramp:v1:${spamOrder}`], ['k', String(AD_KIND)]],
+        content: '', sig: 'c'.repeat(128),
+      };
+      hub.broadcast(['EVENT', delSub.value.id, spamDel]);
+      await Promise.resolve();
+    }
+    await until(() => hub.closes.some(c => c[1] === delSub.value.id), 'deletion subscription closed at maxEventsPerSubscription');
+    assert.equal(hub.closes.some(c => c[1] === adSub.value.id), false, 'AD_KIND subscription remains open');
+
+    const freshOrder = '5'.repeat(64);
+    const freshAd = await advert(freshOrder, 1, w.chain.now);
+    hub.broadcast(['EVENT', adSub.value.id, freshAd]);
+    await until(() => book.list().some(entry => entry.key === adKey(owner.publicKey, freshOrder)), 'AD_KIND discovers offer after kind-5 saturation');
   });
 });
