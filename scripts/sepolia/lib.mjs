@@ -183,7 +183,7 @@ export function checkFoundryRecipe(config, solc = TOOLCHAIN.solcVersion) {
       Object.entries(EFFECTIVE_RECIPE).some(([key, value]) => JSON.stringify(config[key]) !== JSON.stringify(value))) throw new KitError('TOOLCHAIN_MISMATCH');
 }
 
-async function inspectToolchain(env = process.env, pin = TOOLCHAIN) {
+async function runToolchainChecks(env = process.env, pin = TOOLCHAIN) {
   const childEnv = forgeEnv(env);
   const forgePath = await resolveForgePath(childEnv.PATH);
   if (await sha256File(forgePath) !== pin.forgeSha256) throw new KitError('TOOLCHAIN_MISMATCH');
@@ -205,8 +205,13 @@ async function inspectToolchain(env = process.env, pin = TOOLCHAIN) {
   };
 }
 
+/** Verifies the toolchain against the committed pin and returns `{ forgePath, toolchain }` from a single check. */
+export async function inspectToolchain(env = process.env) {
+  return runToolchainChecks(env, TOOLCHAIN);
+}
+
 export async function verifyToolchain(env = process.env, pin = TOOLCHAIN) {
-  return (await inspectToolchain(env, pin)).toolchain;
+  return (await runToolchainChecks(env, pin)).toolchain;
 }
 
 /** The forge on PATH and the solc Foundry will use must be the pinned ones; returns what was checked, for the record. */
@@ -216,7 +221,7 @@ export async function checkToolchain(env = process.env) {
 
 /** Verifies the pinned toolchain and returns the verified absolute `forge` binary path. */
 export async function verifiedForgePath(env = process.env, pin = TOOLCHAIN) {
-  return (await inspectToolchain(env, pin)).forgePath;
+  return (await runToolchainChecks(env, pin)).forgePath;
 }
 
 /**

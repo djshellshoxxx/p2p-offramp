@@ -25,7 +25,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { parseRegistryBytes } from '../../packages/schemas/index.ts';
-import { chainIdentity, checkCleanSource, checkToolchain, CLI_DEFAULT_DEPLOYMENT_ID, escrowArtifact, EVM_DIR, forgeEnv, hexToBytes, isDeploymentId, isMain, keccakHex, KitError, leaksPrivateRpc, parseSingleOptions, ROOT, rpcClient, SEPOLIA, verifiedForgePath } from './lib.mjs';
+import { chainIdentity, checkCleanSource, CLI_DEFAULT_DEPLOYMENT_ID, escrowArtifact, EVM_DIR, forgeEnv, hexToBytes, inspectToolchain, isDeploymentId, isMain, keccakHex, KitError, leaksPrivateRpc, parseSingleOptions, ROOT, rpcClient, SEPOLIA } from './lib.mjs';
 import { signedDeploymentIdentities } from './owner-release.mjs';
 
 const run = promisify(execFile);
@@ -188,8 +188,7 @@ export async function recordDeployment({ rpcUrl, crosscheckUrl, txHash, publicEn
   if (expectedDeployer !== undefined && !/^0x[0-9a-f]{40}$/.test(expectedDeployer)) fail('DEPLOYER_INVALID');
   // Provenance: the chain is compared with the committed sources built by the pinned toolchain, nothing else.
   const sourceCommit = await checkCleanSource(root);
-  const toolchain = await checkToolchain(env);
-  const forgePath = await verifiedForgePath(env);
+  const { toolchain, forgePath } = await inspectToolchain(env);
   try { await run(forgePath, ['build'], { cwd: EVM_DIR, env: forgeEnv(env, { FOUNDRY_OFFLINE: 'true' }) }); } catch { fail('BUILD_FAILED'); }
   const artifact = await escrowArtifact();
   const rpc = rpcClient(rpcUrl);

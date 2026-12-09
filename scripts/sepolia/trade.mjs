@@ -307,6 +307,8 @@ async function runLockedTrades({
     const attempts = attemptHistory(trade);
     if (Object.hasOwn(attempts, kind)) fail('BROADCAST_RECONCILIATION_REQUIRED');
     const attempt = { requestedAt: new Date().toISOString(), tx: null };
+    const hadPreviousSettle = kind !== 'fund' && Object.hasOwn(trade, 'settle');
+    const previousSettle = hadPreviousSettle ? trade.settle : undefined;
     attempts[kind] = attempt;
     if (kind === 'fund') trade.fund = { ...attempt }; else trade.settle = { kind, ...attempt };
     // Persist before gas estimation/Forge. Neither a failed read nor current
@@ -319,6 +321,13 @@ async function runLockedTrades({
       if (kind === 'fund') trade.fund = { ...trade.fund, ...sentRecord }; else trade.settle = { kind, ...sentRecord };
       return sent;
     } catch (error) {
+      if (error?.code === 'TOOLCHAIN_MISSING' || error?.code === 'TOOLCHAIN_MISMATCH') {
+        delete attempts[kind];
+        if (kind === 'fund') delete trade.fund;
+        else if (hadPreviousSettle) trade.settle = previousSettle;
+        else delete trade.settle;
+        throw error;
+      }
       try { Object.defineProperty(error, SEND_ACTION, { value: kind }); } catch { /* a primitive throw stays unattributed (fail closed) */ }
       if (error?.hash) {
         Object.assign(attempt, { tx: error.hash, outcome: error.code, ...(error.block === undefined ? {} : { block: error.block.toString() }) });
