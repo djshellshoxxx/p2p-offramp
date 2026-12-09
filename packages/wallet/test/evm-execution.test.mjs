@@ -502,3 +502,123 @@ test('hostile reason Proxy never leaks into journal signal and synchronous abort
  }finally{s3.execution.dispose();}
 });
 
+test('tampered AbortSignal.prototype.constructor never bypasses listener setup or leaks background broadcast',async()=>{
+ const dSigCtor=Object.getOwnPropertyDescriptor(AbortSignal.prototype,'constructor');
+ const ac=new AbortController(),sig=ac.signal;
+ const s1=setup(),s2=setup();
+ await new Promise(r=>setImmediate(r));
+ try{
+  Object.defineProperty(AbortSignal.prototype,'constructor',{configurable:true,get(){throw Error('SECRET proto constructor');}});
+  const r1=await s1.execution.submit(s1.intent,0,sig);
+  const r2=await s2.execution.submit(s2.intent,0);
+  Object.defineProperty(AbortSignal.prototype,'constructor',dSigCtor);
+  await new Promise(r=>setImmediate(r));
+  val(r1);
+  assert.equal(s1.events.filter(e=>e==='eth_sendTransaction').length,1);
+  val(r2);
+  assert.equal(s2.events.filter(e=>e==='eth_sendTransaction').length,1);
+ }finally{
+  Object.defineProperty(AbortSignal.prototype,'constructor',dSigCtor);
+  s1.execution.dispose();s2.execution.dispose();
+ }
+});
+
+test('failed EventTarget listener registration refuses before starting work() and never broadcasts in background',async()=>{
+ const kNewSym=Object.getOwnPropertySymbols(EventTarget.prototype).find(sym=>String(sym)==='Symbol(kNewListener)');
+ const dEtNew=kNewSym?Object.getOwnPropertyDescriptor(EventTarget.prototype,kNewSym):undefined;
+ assert.ok(kNewSym&&dEtNew,'Node EventTarget kNewListener symbol must exist');
+ let validations=0;
+ const s3=setup({validateCanonical:async()=>{validations++;return success(undefined);}});
+ await new Promise(r=>setImmediate(r));
+ try{
+  Object.defineProperty(EventTarget.prototype,kNewSym,{configurable:true,value(){throw Error('SECRET kNewListener');}});
+  const r3=await s3.execution.submit(s3.intent,0);
+  Object.defineProperty(EventTarget.prototype,kNewSym,dEtNew);
+  await new Promise(r=>setImmediate(r));
+  assert.equal(r3.ok,false);
+  assert.equal(validations,0,'listener registration failure must refuse before starting work()');
+  assert.deepEqual(s3.events,[],'failed listener setup must never broadcast in background');
+ }finally{
+  Object.defineProperty(EventTarget.prototype,kNewSym,dEtNew);
+  s3.execution.dispose();
+ }
+});
+
+test('in-flight dispose settles immediately as LOCKED even when constructor, dispatchEvent, and abort are tampered mid-flight',{timeout:2000},async()=>{
+ const dSigCtor=Object.getOwnPropertyDescriptor(AbortSignal.prototype,'constructor');
+ const dEtDispatch=Object.getOwnPropertyDescriptor(EventTarget.prototype,'dispatchEvent');
+ const dAcAbort=Object.getOwnPropertyDescriptor(AbortController.prototype,'abort');
+ const entered=deferred(),gate=deferred();
+ const s=setup({validateCanonical:async()=>{entered.resolve();await gate.promise;return success(undefined);}});
+ await new Promise(r=>setImmediate(r));
+ const pending=s.execution.submit(s.intent,0);
+ let timer;
+ try{
+  await entered.promise;
+  Object.defineProperty(AbortSignal.prototype,'constructor',{configurable:true,get(){throw Error('SECRET midflight constructor');}});
+  EventTarget.prototype.dispatchEvent=()=>{throw Error('SECRET midflight dispatchEvent');};
+  AbortController.prototype.abort=()=>{throw Error('SECRET midflight abort');};
+  s.execution.dispose();
+  const settled=await Promise.race([pending,new Promise(r=>{timer=setTimeout(()=>r('HUNG'),100);})]);
+  clearTimeout(timer);
+  Object.defineProperty(AbortSignal.prototype,'constructor',dSigCtor);
+  Object.defineProperty(EventTarget.prototype,'dispatchEvent',dEtDispatch);
+  Object.defineProperty(AbortController.prototype,'abort',dAcAbort);
+  assert.notEqual(settled,'HUNG','dispose must settle in-flight submit immediately without relying on AbortController.prototype.abort/dispatchEvent');
+  err(settled,'LOCKED');
+  gate.resolve();
+  await new Promise(r=>setImmediate(r));
+  assert.deepEqual(s.events,[]);
+ }finally{
+  clearTimeout(timer);
+  gate.resolve();
+  Object.defineProperty(AbortSignal.prototype,'constructor',dSigCtor);
+  Object.defineProperty(EventTarget.prototype,'dispatchEvent',dEtDispatch);
+  Object.defineProperty(AbortController.prototype,'abort',dAcAbort);
+  s.execution.dispose();
+ }
+});
+
+test('journal calls reading privateSignal.aborted and constructor succeed when AbortSignal.prototype is tampered',async()=>{
+ const dSigAborted=Object.getOwnPropertyDescriptor(AbortSignal.prototype,'aborted');
+ const dSigCtor=Object.getOwnPropertyDescriptor(AbortSignal.prototype,'constructor');
+ const ac=new AbortController(),observed=[];
+ const s=setup();
+ for(const method of ['reserve','markSending','recordBroadcast']){
+  const orig=s.journal[method];
+  s.journal[method]=async(...args)=>{
+   const sig=args.at(-1);
+   observed.push({method,aborted:sig.aborted,isAbortSignalCtor:sig.constructor===AbortSignal});
+   return orig(...args);
+  };
+ }
+ await new Promise(r=>setImmediate(r));
+ try{
+  Object.defineProperty(AbortSignal.prototype,'aborted',{configurable:true,get(){throw Error('SECRET proto aborted');}});
+  Object.defineProperty(AbortSignal.prototype,'constructor',{configurable:true,get(){throw Error('SECRET proto constructor');}});
+  val(await s.execution.submit(s.intent,0,ac.signal));
+  assert.deepEqual(observed,[
+   {method:'reserve',aborted:false,isAbortSignalCtor:true},
+   {method:'markSending',aborted:false,isAbortSignalCtor:true},
+   {method:'recordBroadcast',aborted:false,isAbortSignalCtor:true},
+  ]);
+ }finally{
+  Object.defineProperty(AbortSignal.prototype,'aborted',dSigAborted);
+  Object.defineProperty(AbortSignal.prototype,'constructor',dSigCtor);
+  s.execution.dispose();
+ }
+});
+
+test('self-mutating prototype-chain Proxy on AbortSignal cannot leak pre-aborted work',async()=>{
+ const ac=new AbortController();ac.abort();
+ let validations=0;
+ const s=setup({validateCanonical:async()=>{validations++;return success(undefined);}});
+ Object.setPrototypeOf(ac.signal,new Proxy(AbortSignal.prototype,{
+  get(t,k,r){if(String(k)==='Symbol(kDependantSignals)')return undefined;return Reflect.get(t,k,r);}
+ }));
+ try{
+  err(await s.execution.submit(s.intent,0,ac.signal),'INVALID_INPUT');
+  assert.equal(validations,0);assert.deepEqual(s.events,[]);
+ }finally{s.execution.dispose();}
+});
+
