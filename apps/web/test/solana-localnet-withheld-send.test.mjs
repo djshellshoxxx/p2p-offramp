@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { createSolanaLocalRpc } from '../src/solana-localnet/rpc.ts';
+import { createSolanaLocalRpc, createSolanaLocalSendRpc } from '../src/solana-localnet/rpc.ts';
 import { rejectWithheldSolanaSend } from '../../../scripts/lib/solana-localnet-withheld-send.mjs';
 import { assertSolanaSendMarked } from '../../../scripts/lib/solana-localnet-send-evidence.mjs';
 import { connected, makeJournal, setupClient } from '../../../packages/chain-solana/test/lifecycle-support.mjs';
@@ -45,10 +45,12 @@ test('actual RPC failure retains a durable unknown intent and never sends until 
   // composed client transitions, Ed25519 signing and the independent send oracle are real.
   const initial = setupClient(); initial.client.dispose();
   const cluster = initial.cluster, clusterRequest = cluster.rpc.request.bind(cluster.rpc);
+  const clusterSend = cluster.sendRpc.sendTransaction.bind(cluster.sendRpc);
   const physical = [], seen = new Set(), statuses = [], fetchCalls = [];
   let env, withhold = true, forwarded = 0;
   const url = await listen(t, async (request, response) => {
     const input = await requestBody(request);
+    let result;
     if (input.method === 'sendTransaction') {
       const records = env.journalFake.records(env.binding), current = records.find(r => r.state === 'sendMarked');
       assert.ok(current); assert.deepEqual(input.params[1], { encoding: 'base64', skipPreflight: true, maxRetries: 0 });
@@ -58,8 +60,10 @@ test('actual RPC failure retains a durable unknown intent and never sends until 
       physical.push(proof);
       if (withhold) { withhold = false; rejectWithheldSolanaSend(response, {}); return; }
       forwarded++;
+      result = await clusterSend(input.params[0], input.params[1]);
+    } else {
+      result = await clusterRequest(input);
     }
-    const result = await clusterRequest(input);
     response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: input.id, result }));
   });
   const realFetch = globalThis.fetch;
@@ -72,8 +76,12 @@ test('actual RPC failure retains a durable unknown intent and never sends until 
     return response;
   };
   t.after(() => { globalThis.fetch = realFetch; });
-  const rpc = createSolanaLocalRpc(url); t.after(() => rpc.dispose());
+  const rpc = createSolanaLocalRpc(url), sendRpc = createSolanaLocalSendRpc(url);
+  t.after(() => { rpc.dispose(); sendRpc.dispose(); });
+  await assert.rejects(rpc.request({ method: 'sendTransaction', params: ['AAAA', {}] }), /RPC_UNAVAILABLE/);
+  assert.equal(fetchCalls.length, 0);
   cluster.rpc = rpc;
+  cluster.sendRpc = sendRpc;
   env = setupClient('native', { terms: initial.terms, cluster, journalFake: initial.journalFake });
   t.after(() => env.client.dispose());
   const submitted = ok(await env.client.release(env.trade, await connected(env, 'seller')));

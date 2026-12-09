@@ -1,6 +1,6 @@
 /** Actual module Worker: encrypted vault, native client and sole RPC capability are owned here. */
 import { parseSolanaLocalnetConfig } from './config.ts';
-import { createSolanaLocalRpc } from './rpc.ts';
+import { createSolanaLocalRpc, createSolanaLocalSendRpc } from './rpc.ts';
 import { SolanaRecoveryController } from './controller.ts';
 import { wireBase64, wireBytes } from './wallet-bridge.ts';
 import type { SolanaWalletPort } from '../../../../packages/chain-solana/localnet.ts';
@@ -32,14 +32,16 @@ const wallet: SolanaWalletPort = { features: {
 } };
 let active: SolanaRecoveryController | null = null;
 let rpc: ReturnType<typeof createSolanaLocalRpc> | null = null;
+let sendRpc: ReturnType<typeof createSolanaLocalSendRpc> | null = null;
 const controller = parseSolanaLocalnetConfig(__P2P_SOLANA_LOCALNET_CONFIG__).then(config => {
   if (closed) throw Error('LOCKED');
   rpc = createSolanaLocalRpc(config.rpcUrl);
-  active = new SolanaRecoveryController(config, wallet, rpc, { onSnapshot: snapshot => post({ kind: 'snapshot', snapshot }) });
+  sendRpc = createSolanaLocalSendRpc(config.rpcUrl);
+  active = new SolanaRecoveryController(config, wallet, rpc, sendRpc, { onSnapshot: snapshot => post({ kind: 'snapshot', snapshot }) });
   return active;
 });
 function stop(): void {
-  if (closed) return; closed = true; active?.dispose(); rpc?.dispose();
+  if (closed) return; closed = true; active?.dispose(); rpc?.dispose(); sendRpc?.dispose();
   for (const job of jobs.values()) { clearTimeout(job.timer); job.reject(Error('LOCKED')); } jobs.clear(); host.close();
 }
 void controller.catch(stop);

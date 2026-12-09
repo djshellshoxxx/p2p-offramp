@@ -163,8 +163,8 @@ only after a finalized `Released`/`Refunded` read), `wallet.ts` (Wallet Standard
 (encrypted-vault journal port with CAS), `submit.ts` (durable send marker before one `sendTransaction`,
 `skipPreflight: true`, `maxRetries: 0`, no resend; reconciliation by signature status and finalized blockhash
 expiry), `adapter.ts` (mapping to Lane A's `IntentV2`), `recovery.ts` and the entry point
-`createSolanaEscrowClient({ rpc, wallet, journal, registry, clock, margins, walletChain })` in `compose.ts`. Margins
-are required inputs. The opt-in apps/web Solana localnet recovery controller uses this client with
+`createSolanaEscrowClient({ rpc, sendRpc, wallet, journal, registry, clock, margins, walletChain })` in `compose.ts`.
+Margins are required inputs. The opt-in apps/web Solana localnet recovery controller uses this client with
 `ReleaseEnabled: 0`. Details, the state machine, local-validator evidence and the open shared-schema items:
 [docs/lifecycle.md](docs/lifecycle.md); recovery:
 [contracts/solana/RECOVERY.md](../../contracts/solana/RECOVERY.md).

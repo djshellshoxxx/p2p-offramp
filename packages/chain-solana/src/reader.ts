@@ -32,9 +32,19 @@ const CAP = Object.freeze({
 /** MAX_PERMITTED_DATA_LENGTH. A recipient wallet's size comes only via its `space` field; it is never decoded. */
 const MAX_ACCOUNT_BYTES = 10 * 1024 * 1024;
 
+export type SolanaReadMethod =
+  | 'getGenesisHash'
+  | 'getMultipleAccounts'
+  | 'getBlock'
+  | 'getLatestBlockhash'
+  | 'getBlockHeight'
+  | 'isBlockhashValid'
+  | 'getSignatureStatuses'
+  | 'getFirstAvailableBlock';
+
 export interface SolanaReadRpc {
   request(input: {
-    readonly method: string; readonly params?: readonly unknown[]; readonly signal?: AbortSignal;
+    readonly method: SolanaReadMethod; readonly params?: readonly unknown[]; readonly signal?: AbortSignal;
   }): Promise<unknown>;
 }
 export interface SolanaReaderOptions {
@@ -88,7 +98,8 @@ export interface SolanaPayoutReadiness {
 /** A provider result boxed by the reader, so no promise is ever resolved with (and no `then` read on) it. */
 interface Boxed { readonly value: unknown }
 interface Context {
-  readonly signal: AbortSignal; guard(): void; call(method: string, params: readonly unknown[]): Promise<Boxed>;
+  readonly signal: AbortSignal; guard(): void;
+  call(method: SolanaReadMethod, params: readonly unknown[]): Promise<Boxed>;
 }
 interface Account {
   readonly owner: string; readonly executable: boolean; readonly data: Uint8Array; readonly entry: object;

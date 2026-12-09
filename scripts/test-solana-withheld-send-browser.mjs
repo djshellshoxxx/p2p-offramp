@@ -79,8 +79,8 @@ async function runSolanaWithheldSendTrial(artifact, browser) {
     const page = await context.newPage(); page.on('pageerror', error => pageErrors.push(error.message));
     await page.goto(origin);
     observed = await page.evaluate(async ({ url, warmReads, expectedGenesis, params }) => {
-      const { createSolanaLocalRpc } = await import('/rpc.js');
-      const rpc = createSolanaLocalRpc(url), nativeFetch = globalThis.fetch;
+      const { createSolanaLocalRpc, createSolanaLocalSendRpc } = await import('/rpc.js');
+      const rpc = createSolanaLocalRpc(url), sendRpc = createSolanaLocalSendRpc(url), nativeFetch = globalThis.fetch;
       let applicationCalls = 0, fetchCalls = 0, fetchFailures = 0, refusal = null;
       const statuses = [];
       globalThis.fetch = async (input, options) => {
@@ -97,10 +97,10 @@ async function runSolanaWithheldSendTrial(artifact, browser) {
           if (await rpc.request({ method: 'getGenesisHash' }) !== expectedGenesis) throw Error('WARM_REPLY');
         }
         applicationCalls++;
-        try { await rpc.request({ method: 'sendTransaction', params }); } catch (error) { refusal = error.message; }
+        try { await sendRpc.sendTransaction(params[0], params[1]); } catch (error) { refusal = error.message; }
         if (await rpc.request({ method: 'getGenesisHash' }) !== expectedGenesis) throw Error('FOLLOWUP_REPLY');
         return { applicationCalls, fetchCalls, fetchFailures, statuses, refusal };
-      } finally { rpc.dispose(); globalThis.fetch = nativeFetch; }
+      } finally { rpc.dispose(); sendRpc.dispose(); globalThis.fetch = nativeFetch; }
     }, { url: origin + '/', warmReads: WARM_READS, expectedGenesis: GENESIS, params: PARAMS });
   } finally {
     // Each trial owns its context/server until teardown finishes. No late request can be
