@@ -47,8 +47,12 @@
  * without a hash, or receipt evidence with one), a finalized fund + reverted refund pair and a finalized fund +
  * reverted release pair on a funded escrow, and one reverted fund with no escrow. The granted scope is a finalized
  * fund/release pair on a released escrow. Not covered: no refunded escrow is reviewed, so a grant there is unproven;
- * no escrow state the reconciler cannot read (null) is reviewed; and no scope of two or more intents on a funded
- * escrow is reviewed without a reverted intent in it.
+ * no escrow state the reconciler cannot read (null) is reviewed; no scope of two or more intents on a funded escrow
+ * is reviewed without a reverted intent in it; every refused scope contains a fund intent, so a refusal of a scope
+ * with no fund intent (for example a lone release or refund on a non-terminal escrow) is unproven; and every
+ * reviewed scope belongs to one trade, so it is unproven that the gate applies to every intent of a multi-trade
+ * profile rather than only to some of them. The authority's other checks (no evidence, not terminal-verified) are
+ * not tested on their own.
  * The recipient/asset credit (pendingWithdrawals) is an aggregate shared by every trade paying that recipient. Only
  * a zero aggregate, at an anchor where this trade is already terminal, is read as payout closure; a non-zero one only
  * withholds deletion and is never read as proof that this particular trade is still unpaid.
@@ -422,7 +426,7 @@ async function main() {
 
     // DATA01: a receipt-backed finalized fund (recorded hash) on a still-funded escrow is not deletable either. A
     // fresh read-only client reviews a copy holding only this fund intent under the exact-scope granting closure (no
-    // native read), so only JournalNativeRetentionAuthority can refuse. Case 1 is the hashless escrow-effect variant.
+    // native read), so the refusal is the product's, not the closure's. Case 1 is the hashless escrow-effect variant.
     {
       const tradeCall = buildGetTrade(escrow, input.binding.tradeId);
       const fundCopy = await copyTradeJournal(client, storePath, input.binding.tradeId);
@@ -761,7 +765,7 @@ async function main() {
         return { intentId: prepared.intentId, escrowState: settled.escrowState, included };
       };
       // A fresh read-only client reviews a distinct-profile copy of exactly these intents under the exact-scope
-      // granting closure (no native read), so only JournalNativeRetentionAuthority can refuse.
+      // granting closure (no native read), so the refusal is the product's, not the closure's.
       const refusedCopy = async (reviewTerms, intentIds, label) => {
         const copy = await copyTradeJournal(client, storePath, evmTermsHash(domain, reviewTerms), intentIds);
         assert.deepEqual(copy.records.map(record => decodeIntentPayload(record.payload).intentId).sort(), [...intentIds].sort(),

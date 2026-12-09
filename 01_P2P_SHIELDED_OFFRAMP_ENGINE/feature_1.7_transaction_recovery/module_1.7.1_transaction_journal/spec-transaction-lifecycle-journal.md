@@ -166,7 +166,10 @@ nonce change or wallet call. Under the granting closure, the refused scopes are 
 escrow (escrow-effect evidence without a hash, or receipt evidence with one), a fund + reverted refund pair and a fund +
 reverted release pair on a funded escrow, and one reverted fund with no escrow; the granted scope is a finalized
 fund/release pair on a released escrow. Not covered: no refunded escrow is reviewed, so a grant there is unproven; no
-unreadable (null) escrow state is reviewed; and no scope of two or more intents on a funded escrow is reviewed without a
-reverted intent in it.
+unreadable (null) escrow state is reviewed; no scope of two or more intents on a funded escrow is reviewed without a
+reverted intent in it; every refused scope contains a fund intent, so refusing a scope with no fund intent (such as a
+lone release or refund on a non-terminal escrow) is unproven; every reviewed scope belongs to one trade, so applying the
+gate to every intent of a multi-trade profile is unproven; and the authority's no-evidence and terminal-verified checks
+are not tested on their own.
 
 Historical outstanding list at Iteration 3 (not a current implementation inventory; see the dated status note; release qualification remains separate): app/Worker integration and UI preview/consent; wallet-signed sending from a non-dev account (wallets may ignore the nonce field); an approval allowance check for unknown-hash `approve`; transaction-history search for unknown hashes; Solana lifecycle; restored-backup provenance for releasable states; independent review.
