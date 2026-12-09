@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {getEventListeners} from 'node:events';
 import {createEvmExecution,parsePreparedEvmRequest} from '../src/evm-execution.ts';
 const account='0x'+'12'.repeat(20),to='0x'+'34'.repeat(20),hash='0x'+'56'.repeat(32);
 const success=value=>({ok:true,value});
@@ -278,5 +279,346 @@ test('IntentV2 sendMarkedAt invariants are enforced without calling validator or
   err(await s2.execution.submit(badV2,0),'INVALID_INPUT');
  }
  assert.equal(validations,1);assert.deepEqual(s2.events,[]);
+});
+
+// Recovered from PR40: source-bound AbortSignal regression cases.
+test('malformed and throwing signal hooks return fixed input errors before work and do not strand admission',async()=>{
+ const revoked=Proxy.revocable({},{});revoked.revoke();let hooks=0;
+ const hostile=Object.defineProperties({},{aborted:{get(){hooks++;throw Error('SECRET aborted');}},addEventListener:{get(){hooks++;throw Error('SECRET add');}},removeEventListener:{get(){hooks++;throw Error('SECRET remove');}}});
+ const unsupported={aborted:false,addEventListener(){hooks++;throw Error('SECRET add');},removeEventListener(){hooks++;throw Error('SECRET remove');}};
+ for(const signal of [null,{},new EventTarget(),hostile,unsupported,revoked.proxy,new Proxy(new AbortController().signal,{get(){throw Error('SECRET signal proxy');}})]){
+  let validations=0;const s=setup({validateCanonical:async()=>{validations++;return success(undefined);}});
+  try{err(await s.execution.submit(s.intent,0,signal),'INVALID_INPUT');assert.equal(validations,0);assert.deepEqual(s.events,[]);val(await s.execution.submit(s.intent,0));assert.equal(validations,1);assert.equal(s.events.filter(event=>event==='eth_sendTransaction').length,1);}
+  finally{s.execution.dispose();}
+ }
+ assert.equal(hooks,0,'ordinary foreign signal property hooks must not run');
+});
+for(const property of ['aborted','addEventListener','removeEventListener'])test('native signal '+property+' overrides cannot reject, run hooks or leak listeners',async()=>{
+ const controller=new AbortController(),s=setup();let hooks=0;
+ Object.defineProperty(controller.signal,property,{get(){hooks++;throw Error('SECRET signal '+property);}});
+ const signals=[];for(const method of ['reserve','markSending','recordBroadcast']){const original=s.journal[method];s.journal[method]=async(...args)=>{signals.push(args.at(-1));return original(...args);};}
+ try{val(await s.execution.submit(s.intent,0,controller.signal));assert.equal(hooks,0);assert.equal(s.events.filter(event=>event==='eth_sendTransaction').length,1);assert.equal(signals.length,3);for(const signal of signals){assert.notEqual(signal,controller.signal);assert.equal(signal.aborted,false);}assert.equal(getEventListeners(controller.signal,'abort').length,0);err(await s.execution.submit(s.intent,0),'CONFLICT');assert.equal(s.events.filter(event=>event==='eth_sendTransaction').length,1);}
+ finally{s.execution.dispose();}
+});
+for(const stage of ['validator','provider'])test('overridden signal hooks preserve prompt '+stage+' cancellation and physical admission', {timeout:2000},async()=>{
+ const entered=deferred(),gate=deferred(),controller=new AbortController();let hooks=0;
+ Object.defineProperties(controller.signal,{addEventListener:{get(){hooks++;throw Error('SECRET add');}},removeEventListener:{get(){hooks++;throw Error('SECRET remove');}}});
+ const s=setup(stage==='validator'?{validateCanonical:async()=>{entered.resolve();await gate.promise;return success(undefined);}}:{});
+ if(stage==='provider'){const request=s.provider.request;s.provider.request=async args=>{if(args.method!=='eth_sendTransaction')return request(args);s.events.push('eth_sendTransaction');entered.resolve();return gate.promise;};}
+ const pending=s.execution.submit(s.intent,0,controller.signal).then(result=>({result}),rejected=>({rejected}));
+ try{
+  await entered.promise;controller.abort();const stopped=await pending;assert.equal(stopped.rejected,undefined,'signal setup/cleanup must never reject the public Result');err(stopped.result,stage==='validator'?'CANCELLED':'BROADCAST_UNKNOWN');
+  err(await s.execution.submit(s.intent,0),'CONFLICT');assert.equal(s.events.includes('known-hash'),false);gate.resolve(stage==='validator'?undefined:hash);await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(getEventListeners(controller.signal,'abort').length,0);assert.equal(hooks,0);
+  if(stage==='validator'){assert.deepEqual(s.events,[]);val(await s.execution.submit(s.intent,0));}else{assert.equal(s.state(),'broadcast-unknown');err(await s.execution.submit(s.intent,0),'CONFLICT');}
+  assert.equal(s.events.filter(event=>event==='eth_sendTransaction').length,1,'only an explicit eligible attempt can invoke the stub');
+ }finally{s.execution.dispose();gate.resolve(stage==='validator'?undefined:hash);await pending;await new Promise(resolve=>setImmediate(resolve));}
+});
+test('native signal reflection cannot start work after retiring its owner',async()=>{
+ let validations=0,retired=false;const s=setup({validateCanonical:async()=>{validations++;return success(undefined);}}),native=new AbortController().signal;
+ const signal=new Proxy(native,{get(target,key){if(!retired){retired=true;s.execution.dispose();}return Reflect.get(target,key,target);}});
+ const result=await s.execution.submit(s.intent,0,signal);assert.equal(result.ok,false);assert.ok(['LOCKED','INVALID_INPUT'].includes(result.error.code));assert.equal(validations,0);assert.deepEqual(s.events,[]);
+});
+
+test('composite AbortSignal.any and constructor/reason/onabort/toStringTag overrides cannot run hooks or leak listeners',async()=>{
+ const base=new AbortController(),composite=AbortSignal.any([base.signal]);
+ const existing=()=>{};composite.addEventListener('abort',existing);
+ let hooks=0;
+ for(const prop of ['aborted','reason','onabort','addEventListener','removeEventListener',Symbol.toStringTag,'constructor']){
+  Object.defineProperty(composite,prop,{configurable:true,get(){hooks++;throw Error('SECRET composite '+String(prop));},set(){hooks++;throw Error('SECRET composite set '+String(prop));}});
+ }
+ const s=setup();
+ try{
+  val(await s.execution.submit(s.intent,0,composite));
+  assert.equal(hooks,0);
+  delete composite.constructor;
+  assert.equal(getEventListeners(composite,'abort').length,1);
+  assert.equal(getEventListeners(base.signal,'abort').length,0);
+ }finally{delete composite.constructor;EventTarget.prototype.removeEventListener.call(composite,'abort',existing);s.execution.dispose();}
+
+ const c2=new AbortController(),s2=setup();
+ Object.defineProperty(c2.signal,'constructor',{configurable:true,get(){hooks++;s2.setCurrent(false);return AbortSignal;}});
+ try{
+  val(await s2.execution.submit(s2.intent,0,c2.signal));
+  assert.equal(hooks,0);
+  assert.equal(getEventListeners(c2.signal,'abort').length,0);
+ }finally{s2.execution.dispose();}
+});
+
+test('composite AbortSignal.any with hostile property overrides preserves mid-flight cancellation',{timeout:2000},async()=>{
+ const base=new AbortController(),composite=AbortSignal.any([base.signal]),entered=deferred(),gate=deferred();
+ let hooks=0;
+ for(const prop of ['aborted','reason','onabort','addEventListener','removeEventListener',Symbol.toStringTag]){
+  Object.defineProperty(composite,prop,{configurable:true,get(){hooks++;throw Error('SECRET composite '+String(prop));},set(){hooks++;throw Error('SECRET composite set '+String(prop));}});
+ }
+ const s=setup({validateCanonical:async()=>{entered.resolve();await gate.promise;return success(undefined);}});
+ const pending=s.execution.submit(s.intent,0,composite);
+ try{
+  const step=await Promise.race([entered.promise.then(()=>'entered'),pending.then(r=>({early:r}))]);
+  assert.equal(step,'entered','submit must not fail before entering validator');
+  base.abort();
+  err(await pending,'CANCELLED');
+  assert.equal(hooks,0);assert.deepEqual(s.events,[]);
+  assert.equal(getEventListeners(composite,'abort').length,0);
+ }finally{gate.resolve();await pending;s.execution.dispose();}
+});
+
+test('Proxy wrappers around native AbortSignal cannot spoof kAborted, drop listeners, or run traps',async()=>{
+ const preAborted=new AbortController();preAborted.abort();
+ let traps=0;
+ const spoofAborted=new Proxy(preAborted.signal,{
+  get(t,k){traps++;if(String(k)==='Symbol(kAborted)')return false;return Reflect.get(t,k,t);},
+  getPrototypeOf(t){traps++;return Reflect.getPrototypeOf(t);},
+ });
+ const s1=setup();
+ try{
+  err(await s1.execution.submit(s1.intent,0,spoofAborted),'INVALID_INPUT');
+  assert.equal(traps,0);assert.deepEqual(s1.events,[]);
+ }finally{s1.execution.dispose();}
+
+ const live=new AbortController();
+ const dropListener=new Proxy(live.signal,{
+  get(t,k){traps++;return Reflect.get(t,k,t);},
+  set(){traps++;return true;},
+ });
+ const s2=setup();
+ try{
+  err(await s2.execution.submit(s2.intent,0,dropListener),'INVALID_INPUT');
+  assert.equal(traps,0);assert.deepEqual(s2.events,[]);
+ }finally{s2.execution.dispose();}
+});
+
+test('tampered signal prototype chains are rejected before work and do not strand admission',async()=>{
+ const c1=new AbortController();let protoTraps=0;
+ Object.setPrototypeOf(c1.signal,new Proxy(AbortSignal.prototype,{get(t,k,r){protoTraps++;return Reflect.get(t,k,r);}}));
+ const c2=new AbortController();Object.setPrototypeOf(c2.signal,null);
+ for(const badSignal of [c1.signal,c2.signal]){
+  let validations=0;const s=setup({validateCanonical:async()=>{validations++;return success(undefined);}});
+  try{
+   err(await s.execution.submit(s.intent,0,badSignal),'INVALID_INPUT');
+   assert.equal(validations,0);assert.deepEqual(s.events,[]);
+   val(await s.execution.submit(s.intent,0));
+   assert.equal(validations,1);
+  }finally{s.execution.dispose();}
+ }
+});
+
+test('runtime tampering of AbortSignal/EventTarget/AbortController/Object prototypes cannot reject or break isolation',{timeout:2000},async()=>{
+ const dSigAborted=Object.getOwnPropertyDescriptor(AbortSignal.prototype,'aborted');
+ const dEtAdd=Object.getOwnPropertyDescriptor(EventTarget.prototype,'addEventListener');
+ const dEtRem=Object.getOwnPropertyDescriptor(EventTarget.prototype,'removeEventListener');
+ const dAcAbort=Object.getOwnPropertyDescriptor(AbortController.prototype,'abort');
+ const dAcSig=Object.getOwnPropertyDescriptor(AbortController.prototype,'signal');
+ const dArrIter=Object.getOwnPropertyDescriptor(Array.prototype,Symbol.iterator);
+ const acOk=new AbortController(),sigOk=acOk.signal;
+ const acOk2=new AbortController(),sigOk2=acOk2.signal;
+ const acCancel=new AbortController(),sigCancel=acCancel.signal;
+ const acPre=new AbortController();acPre.abort();const sigPre=acPre.signal;
+ const nativeAbort=dAcAbort.value;
+ const unhandled=[];const onUnhandled=e=>unhandled.push(e);
+ process.on('unhandledRejection',onUnhandled);
+ await new Promise(r=>setImmediate(r));
+ const entered=deferred(),gate=deferred(),entered4=deferred(),gate4=deferred();
+ const s1=setup(),s2=setup();
+ const s3=setup({validateCanonical:async()=>{entered.resolve();await gate.promise;return success(undefined);}});
+ const s4=setup({validateCanonical:async()=>{entered4.resolve();await gate4.promise;return success(undefined);}});
+ const s5=setup(),s6=setup();
+ try{
+  Object.defineProperty(AbortSignal.prototype,'aborted',{configurable:true,get(){throw Error('SECRET proto aborted');}});
+  EventTarget.prototype.addEventListener=()=>{throw Error('SECRET proto add');};
+  EventTarget.prototype.removeEventListener=()=>{throw Error('SECRET proto remove');};
+  AbortController.prototype.abort=()=>{throw Error('SECRET proto abort');};
+  Object.defineProperty(AbortController.prototype,'signal',{configurable:true,get(){throw Error('SECRET proto signal');}});
+  Object.defineProperty(Object.prototype,'capture',{configurable:true,get(){throw Error('SECRET obj capture');}});
+
+  val(await s1.execution.submit(s1.intent,0,sigOk));
+  err(await s2.execution.submit(s2.intent,0,sigPre),'CANCELLED');
+  assert.deepEqual(s2.events,[]);
+
+  const p3=s3.execution.submit(s3.intent,0,sigCancel);
+  const step3=await Promise.race([entered.promise.then(()=>'entered'),p3.then(r=>({early:r}))]);
+  assert.equal(step3,'entered');
+  Reflect.apply(nativeAbort,acCancel,[]);
+  err(await p3,'CANCELLED');
+  gate.resolve();
+  await Promise.resolve();
+
+  const p4=s4.execution.submit(s4.intent,0);
+  const step4=await Promise.race([entered4.promise.then(()=>'entered'),p4.then(r=>({early:r}))]);
+  assert.equal(step4,'entered');
+  s4.execution.dispose();
+  err(await p4,'LOCKED');
+  gate4.resolve();
+  await Promise.resolve();
+
+  // Verify Array.prototype[Symbol.iterator] tampering cannot break isolateAbortSignal or Promise.race.
+  Object.defineProperty(Array.prototype,Symbol.iterator,{configurable:true,value(){throw Error('SECRET proto iter');}});
+  err(await s5.execution.submit(s5.intent,0,sigPre),'CANCELLED');
+  const r6=await s6.execution.submit(s6.intent,0,sigOk2);
+  err(r6,'INVALID_INPUT');
+  assert.equal(unhandled.length,0);
+ }finally{
+  gate.resolve();gate4.resolve();
+  delete Object.prototype.capture;
+  Object.defineProperty(AbortSignal.prototype,'aborted',dSigAborted);
+  Object.defineProperty(EventTarget.prototype,'addEventListener',dEtAdd);
+  Object.defineProperty(EventTarget.prototype,'removeEventListener',dEtRem);
+  Object.defineProperty(AbortController.prototype,'abort',dAcAbort);
+  Object.defineProperty(AbortController.prototype,'signal',dAcSig);
+  Object.defineProperty(Array.prototype,Symbol.iterator,dArrIter);
+  process.off('unhandledRejection',onUnhandled);
+  s1.execution.dispose();s2.execution.dispose();s3.execution.dispose();s4.execution.dispose();s5.execution.dispose();s6.execution.dispose();
+ }
+});
+
+test('hostile reason Proxy never leaks into journal signal and synchronous aborts stay fail-closed',async()=>{
+ let reasonReads=0;
+ const hostileReason=new Proxy({},{get(){reasonReads++;throw Error('SECRET reason');}});
+ const pre=AbortSignal.abort(hostileReason);
+ const s1=setup();
+ try{
+  err(await s1.execution.submit(s1.intent,0,pre),'CANCELLED');
+  assert.equal(reasonReads,0);assert.deepEqual(s1.events,[]);
+ }finally{s1.execution.dispose();}
+
+ const cSyncVal=new AbortController();
+ const s2=setup({validateCanonical:()=>{cSyncVal.abort();return success(undefined);}});
+ try{
+  err(await s2.execution.submit(s2.intent,0,cSyncVal.signal),'CANCELLED');
+  assert.deepEqual(s2.events,[]);
+ }finally{s2.execution.dispose();}
+
+ const cSyncMark=new AbortController(),seenReasons=[];
+ const s3=setup();
+ const origReserve=s3.journal.reserve,origMark=s3.journal.markSending;
+ s3.journal.reserve=async(intent,rev,sig)=>{seenReasons.push(sig?.reason);return origReserve(intent,rev,sig);};
+ s3.journal.markSending=async(id,sig)=>{cSyncMark.abort();seenReasons.push(sig?.reason);return origMark(id,sig);};
+ try{
+  err(await s3.execution.submit(s3.intent,0,cSyncMark.signal),'BROADCAST_UNKNOWN');
+  assert.equal(s3.events.includes('eth_sendTransaction'),false);
+  assert.equal(s3.state(),'broadcast-unknown');
+  assert.equal(seenReasons[0],undefined);
+  assert.ok(seenReasons[1] instanceof Error || seenReasons[1]?.name==='AbortError');
+ }finally{s3.execution.dispose();}
+});
+
+test('tampered AbortSignal.prototype.constructor never bypasses listener setup or leaks background broadcast',async()=>{
+ const dSigCtor=Object.getOwnPropertyDescriptor(AbortSignal.prototype,'constructor');
+ const ac=new AbortController(),sig=ac.signal;
+ const s1=setup(),s2=setup();
+ await new Promise(r=>setImmediate(r));
+ try{
+  Object.defineProperty(AbortSignal.prototype,'constructor',{configurable:true,get(){throw Error('SECRET proto constructor');}});
+  const r1=await s1.execution.submit(s1.intent,0,sig);
+  const r2=await s2.execution.submit(s2.intent,0);
+  Object.defineProperty(AbortSignal.prototype,'constructor',dSigCtor);
+  await new Promise(r=>setImmediate(r));
+  val(r1);
+  assert.equal(s1.events.filter(e=>e==='eth_sendTransaction').length,1);
+  val(r2);
+  assert.equal(s2.events.filter(e=>e==='eth_sendTransaction').length,1);
+ }finally{
+  Object.defineProperty(AbortSignal.prototype,'constructor',dSigCtor);
+  s1.execution.dispose();s2.execution.dispose();
+ }
+});
+
+test('failed EventTarget listener registration refuses before starting work() and never broadcasts in background',async()=>{
+ const kNewSym=Object.getOwnPropertySymbols(EventTarget.prototype).find(sym=>String(sym)==='Symbol(kNewListener)');
+ const dEtNew=kNewSym?Object.getOwnPropertyDescriptor(EventTarget.prototype,kNewSym):undefined;
+ assert.ok(kNewSym&&dEtNew,'Node EventTarget kNewListener symbol must exist');
+ let validations=0;
+ const s3=setup({validateCanonical:async()=>{validations++;return success(undefined);}});
+ await new Promise(r=>setImmediate(r));
+ try{
+  Object.defineProperty(EventTarget.prototype,kNewSym,{configurable:true,value(){throw Error('SECRET kNewListener');}});
+  const r3=await s3.execution.submit(s3.intent,0);
+  Object.defineProperty(EventTarget.prototype,kNewSym,dEtNew);
+  await new Promise(r=>setImmediate(r));
+  assert.equal(r3.ok,false);
+  assert.equal(validations,0,'listener registration failure must refuse before starting work()');
+  assert.deepEqual(s3.events,[],'failed listener setup must never broadcast in background');
+ }finally{
+  Object.defineProperty(EventTarget.prototype,kNewSym,dEtNew);
+  s3.execution.dispose();
+ }
+});
+
+test('in-flight dispose settles immediately as LOCKED even when constructor, dispatchEvent, and abort are tampered mid-flight',{timeout:2000},async()=>{
+ const dSigCtor=Object.getOwnPropertyDescriptor(AbortSignal.prototype,'constructor');
+ const dEtDispatch=Object.getOwnPropertyDescriptor(EventTarget.prototype,'dispatchEvent');
+ const dAcAbort=Object.getOwnPropertyDescriptor(AbortController.prototype,'abort');
+ const entered=deferred(),gate=deferred();
+ const s=setup({validateCanonical:async()=>{entered.resolve();await gate.promise;return success(undefined);}});
+ await new Promise(r=>setImmediate(r));
+ const pending=s.execution.submit(s.intent,0);
+ let timer;
+ try{
+  await entered.promise;
+  Object.defineProperty(AbortSignal.prototype,'constructor',{configurable:true,get(){throw Error('SECRET midflight constructor');}});
+  EventTarget.prototype.dispatchEvent=()=>{throw Error('SECRET midflight dispatchEvent');};
+  AbortController.prototype.abort=()=>{throw Error('SECRET midflight abort');};
+  s.execution.dispose();
+  const settled=await Promise.race([pending,new Promise(r=>{timer=setTimeout(()=>r('HUNG'),100);})]);
+  clearTimeout(timer);
+  Object.defineProperty(AbortSignal.prototype,'constructor',dSigCtor);
+  Object.defineProperty(EventTarget.prototype,'dispatchEvent',dEtDispatch);
+  Object.defineProperty(AbortController.prototype,'abort',dAcAbort);
+  assert.notEqual(settled,'HUNG','dispose must settle in-flight submit immediately without relying on AbortController.prototype.abort/dispatchEvent');
+  err(settled,'LOCKED');
+  gate.resolve();
+  await new Promise(r=>setImmediate(r));
+  assert.deepEqual(s.events,[]);
+ }finally{
+  clearTimeout(timer);
+  gate.resolve();
+  Object.defineProperty(AbortSignal.prototype,'constructor',dSigCtor);
+  Object.defineProperty(EventTarget.prototype,'dispatchEvent',dEtDispatch);
+  Object.defineProperty(AbortController.prototype,'abort',dAcAbort);
+  s.execution.dispose();
+ }
+});
+
+test('journal calls reading privateSignal.aborted and constructor succeed when AbortSignal.prototype is tampered',async()=>{
+ const dSigAborted=Object.getOwnPropertyDescriptor(AbortSignal.prototype,'aborted');
+ const dSigCtor=Object.getOwnPropertyDescriptor(AbortSignal.prototype,'constructor');
+ const ac=new AbortController(),observed=[];
+ const s=setup();
+ for(const method of ['reserve','markSending','recordBroadcast']){
+  const orig=s.journal[method];
+  s.journal[method]=async(...args)=>{
+   const sig=args.at(-1);
+   observed.push({method,aborted:sig.aborted,isAbortSignalCtor:sig.constructor===AbortSignal});
+   return orig(...args);
+  };
+ }
+ await new Promise(r=>setImmediate(r));
+ try{
+  Object.defineProperty(AbortSignal.prototype,'aborted',{configurable:true,get(){throw Error('SECRET proto aborted');}});
+  Object.defineProperty(AbortSignal.prototype,'constructor',{configurable:true,get(){throw Error('SECRET proto constructor');}});
+  val(await s.execution.submit(s.intent,0,ac.signal));
+  assert.deepEqual(observed,[
+   {method:'reserve',aborted:false,isAbortSignalCtor:true},
+   {method:'markSending',aborted:false,isAbortSignalCtor:true},
+   {method:'recordBroadcast',aborted:false,isAbortSignalCtor:true},
+  ]);
+ }finally{
+  Object.defineProperty(AbortSignal.prototype,'aborted',dSigAborted);
+  Object.defineProperty(AbortSignal.prototype,'constructor',dSigCtor);
+  s.execution.dispose();
+ }
+});
+
+test('self-mutating prototype-chain Proxy on AbortSignal cannot leak pre-aborted work',async()=>{
+ const ac=new AbortController();ac.abort();
+ let validations=0;
+ const s=setup({validateCanonical:async()=>{validations++;return success(undefined);}});
+ Object.setPrototypeOf(ac.signal,new Proxy(AbortSignal.prototype,{
+  get(t,k,r){if(String(k)==='Symbol(kDependantSignals)')return undefined;return Reflect.get(t,k,r);}
+ }));
+ try{
+  err(await s.execution.submit(s.intent,0,ac.signal),'INVALID_INPUT');
+  assert.equal(validations,0);assert.deepEqual(s.events,[]);
+ }finally{s.execution.dispose();}
 });
 
