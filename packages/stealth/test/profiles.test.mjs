@@ -8,27 +8,45 @@ import { FIELD_PRIME, SCALAR_ORDER } from '../src/profiles.ts';
 import { decodeAnnouncement, parseMetadataHex, ANNOUNCEMENT_TOPIC0 } from '../index.ts';
 import { REF, SDK, CONTEXT, SPEND, ANNOUNCER, val, fail, logFor, word } from './fixtures/helpers.mjs';
 const vectorBytes = readFileSync(new URL('./fixtures/comparison-vectors.json', import.meta.url)), vectors = JSON.parse(vectorBytes);
-const rejects = (work, code) => assert.throws(work, error => codeOf(error) === code);
+const rejects = (work, code) => assert.throws(work, error => codeOf(error, 'TIMEOUT') === code && codeOf(error, 'LOCKED') === code && error instanceof Error && error.message === 'Offline stealth comparison unavailable.');
 test('shared parsers reject -0, NaN, overflow, and Proxy reflection traps without leaking messages', () => {
   for (const bad of [-0, -1, 1.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, '0', null]) rejects(() => integer(bad), 'INVALID_INPUT');
   assert.equal(integer(0), 0); assert.equal(integer(42), 42);
   const trap = new Proxy({}, { getPrototypeOf() { throw Error('secret error'); } });
   rejects(() => data(trap, ['a']), 'INVALID_INPUT');
-  assert.throws(() => data(trap, ['a']), error => error.message === 'Offline stealth comparison unavailable.');
   const arrTrap = new Proxy([], { getOwnPropertyDescriptor() { throw Error('secret error'); } });
-  assert.throws(() => array(arrTrap, 4), error => codeOf(error) === 'INVALID_INPUT' && error.message === 'Offline stealth comparison unavailable.');
+  rejects(() => array(arrTrap, 4), 'INVALID_INPUT');
   let proxyTrapHits = 0;
+  const countHandler = new Proxy({}, { get(_, trapName) { return (...args) => { proxyTrapHits++; return Reflect[trapName](...args); }; } });
   const sig = new AbortController().signal;
-  const sigProxy = new Proxy(sig, new Proxy({}, { get(_, trapName) { return (...args) => { proxyTrapHits++; return Reflect[trapName](...args); }; } }));
+  const sigProxy = new Proxy(sig, countHandler);
   rejects(() => signalAborted(sigProxy), 'INVALID_INPUT');
+  rejects(() => signalAborted(Object.create(sigProxy)), 'INVALID_INPUT');
+  rejects(() => signalAborted(Object.create(new Proxy({}, countHandler))), 'INVALID_INPUT');
+  const alteredSig = new AbortController().signal;
+  Object.setPrototypeOf(alteredSig, new Proxy(AbortSignal.prototype, countHandler));
+  rejects(() => signalAborted(alteredSig), 'INVALID_INPUT');
   assert.equal(proxyTrapHits, 0);
   const revocable = Proxy.revocable(sig, {});
   revocable.revoke();
   rejects(() => signalAborted(revocable.proxy), 'INVALID_INPUT');
+  rejects(() => signalAborted(Object.create(sig)), 'INVALID_INPUT');
+  for (const badSig of [null, {}, 0, 'abort']) rejects(() => signalAborted(badSig), 'INVALID_INPUT');
+  let ownGetterCalls = 0;
+  const shadowed = new AbortController().signal;
+  Object.defineProperties(shadowed, {
+    aborted: { get() { ownGetterCalls++; throw Error('secret error'); } },
+    reason: { get() { ownGetterCalls++; throw Error('secret error'); } },
+  });
+  rejects(() => signalAborted(shadowed), 'INVALID_INPUT');
+  assert.equal(ownGetterCalls, 0);
+  assert.equal(signalAborted(Object.freeze(new AbortController().signal)), false);
   assert.equal(signalAborted(undefined), false);
   assert.equal(signalAborted(sig), false);
   const aborted = new AbortController(); aborted.abort();
   assert.equal(signalAborted(aborted.signal), true);
+  assert.equal(signalAborted(AbortSignal.abort()), true);
+  assert.equal(signalAborted(AbortSignal.any([sig])), false);
 });
 for (const profile of vectors.profiles) test(`public independent fixture: ${profile.id} exact preimage/hash/tag/address and recipient equality`, () => {
   const sender = derivePublic(profile.id, bytesOf(vectors.ephemeralScalarPublicFixtureHex), vectors.viewingPublicKeyHex, SPEND);
