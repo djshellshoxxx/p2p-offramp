@@ -587,6 +587,7 @@ test('controller ingestBook emits on book-shrinking deleted/sweep outcomes and s
     const activeRev2 = await advert(orderActive, 2, T, T + 1800, '6000');
     const activeRev1Stale = await advert(orderActive, 1, T, T + 1800, '6000');
     const delVictim = await advert(orderDeleted, 1, T, T + 1800, '7000');
+    const delVictimReplayDistinctId = await advert(orderDeleted, 1, T, T + 1800, '7001');
     const delForVictim = await createDeletionEvent(signer, owner.publicKey, orderDeleted, T);
     const c1 = await advert(orderConflict, 1, T, T + 1800, '8000');
     const c2 = await advert(orderConflict, 1, T, T + 1800, '8001');
@@ -628,7 +629,7 @@ test('controller ingestBook emits on book-shrinking deleted/sweep outcomes and s
       [c.adSubId, expiredAd],
       [c.adSubId, dupOwnEcho[2]],
       [c.adSubId, activeRev1Stale],
-      [c.adSubId, delVictim],
+      [c.adSubId, delVictimReplayDistinctId],
       [c.delSubId, dupDelDistinctId],
       [c.delSubId, unknownOrderDel],
       [c.delSubId, olderActiveDel],
