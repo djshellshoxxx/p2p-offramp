@@ -34,6 +34,8 @@ on:
       - 'scripts/check-npm-registry-signatures.mjs'
       - 'scripts/research/**'
       - 'scripts/tests/**'
+      - 'apps/web/src/**'
+      - 'packages/**'
   workflow_dispatch:
 # Cancel superseded runs of the same workflow and ref (first-party feature, no new actions).
 concurrency:
@@ -181,6 +183,57 @@ jobs:
 
               console.log(JSON.stringify({ dir, sourceCommit: run.sourceCommit, qualification: run.qualification, sourceDirty: run.sourceDirty, passed: run.results.length, skippedTests: 0 }));
             '
+
+      - name: Emit bounded foundation lab failure summary
+        if: failure() && steps.lab-run.outputs.work_dir != ''
+        env:
+          LAB_WORK_DIR: ${{ steps.lab-run.outputs.work_dir }}
+        run: |
+          set -euo pipefail
+          if [ -d "$LAB_WORK_DIR" ]; then
+            docker run --rm \
+              -v "${LAB_WORK_DIR}:/work:ro" \
+              -w /work/repo \
+              p2p-offramp-lab:ci \
+              node --input-type=module -e '
+                import { existsSync, readdirSync, readFileSync } from "node:fs";
+                import { join } from "node:path";
+
+                const entries = existsSync("dist-lab")
+                  ? readdirSync("dist-lab").filter(name => name.startsWith("foundation-"))
+                  : [];
+                if (entries.length === 0) {
+                  console.log(JSON.stringify({ dir: null, note: "no foundation-* directory created" }));
+                  process.exit(0);
+                }
+                for (const entry of entries) {
+                  const dir = join("dist-lab", entry);
+                  try {
+                    const run = JSON.parse(readFileSync(join(dir, "run.json"), "utf8"));
+                    const summary = {
+                      dir,
+                      sourceCommit: run.sourceCommit,
+                      sourceDirty: run.sourceDirty,
+                      recipeSha256: run.recipeSha256,
+                      results: Array.isArray(run.results)
+                        ? run.results.map((step, index) => ({
+                            index,
+                            command: step.command,
+                            exitCode: step.exitCode,
+                            bounded: step.bounded,
+                            timedOut: step.timedOut,
+                            cancelled: step.cancelled,
+                            logSha256: step.logSha256,
+                          }))
+                        : [],
+                    };
+                    console.log(JSON.stringify(summary));
+                  } catch (error) {
+                    console.log(JSON.stringify({ dir, error: error instanceof Error ? error.name : "READ_ERROR" }));
+                  }
+                }
+              '
+          fi
 
       - name: Clean up isolated lab workspace
         if: always() && steps.lab-run.outputs.work_dir != ''
