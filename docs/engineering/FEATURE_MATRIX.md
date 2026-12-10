@@ -1,3 +1,84 @@
+# Current feature coverage — generation 30 (2026-11-20 UTC)
+
+Frozen combined source `3bfb7761b6ec430c8e437d117ec31007503f0d12`, tree
+`b46873509b64467338978820a6469de7fffdc619`, passed **2,581/2,581 tests**
+with zero other outcomes plus all six additional qualification commands.
+Independent source and composition reviews accepted the exact source without
+findings. This is a separate unpublished follow-up above published PR237 head
+`33232f62dc9cd250528ef3eb0313c0c319d99495`; PR236 remains the frozen
+main-target aggregate containing PR233–235.
+
+| Capability | Completed staged scope | Remaining scope |
+| --- | --- | --- |
+| Documentation growth: generic app sharing | Four production paths connect the actual main module URL through the unchanged helper to the unchanged Settings sharing leaf. Supported nested hosting/IPFS prefixes remain intact; route, query, fragment and private profile/trade/invitation/payment data are excluded. | Referrals, incentives, recipient selection and wider documentation-growth acceptance remain separate. A hosting address does not authenticate a release. |
+| Sharing lifecycle and presentation | Maintained-source composition and shared-module clipboard probes cover explicit-copy admission, simultaneous/replacement mounts, stale completion, manual selection, fixed errors and locale changes. The ordinary emitted main captures and forwards its own module URL. | Controlled promises/hooks and static artifacts do not establish operating-system clipboard, native browser, assistive-technology or physical-device acceptance. |
+| F25 source and evidence | All 1,028 non-documentation entries equal the reviewed author source: four changes and two additions over published PR237, with 1,022 parent entries preserved. Source, author evidence, independent review and root qualification retain separate identities and exact failed-baseline evidence. | Publish with source/evidence mapping and actual proposed-merge readback; require current-source/current-target hosted acceptance and standalone D8 Tier B CodeRabbit-or-Qodo pass with findings answered. |
+| F24 / F27 updater and release | Ordinary/demo builds preserve the generation 29 vault Worker, empty connection origins and ReleaseEnabled=0. Native updater fixture preparation compiles 37 modules with nativeExecuted=false. | Native execution, trusted activation and release acceptance remain separate. Parent checks and Worker byte identity do not qualify a changed child target. |
+| Startup compatibility continuation | Existing helper/guard/notice remain available for the separately assigned G31 integration. | Fresh author/reviewer work is active; no G31 source or qualification completion is claimed. |
+
+The aggregate plan still supersedes sequential PR233/234/235 merging. Preserve
+all original heads and branches, qualify and guard PR236's merge, then read
+main/tree/ordered parents and prove containment before reconciling those PRs.
+PR237 is its published retention child. Retarget/reconcile follow-ups after
+parent merges and refresh actual-target gates. Optional PR224–232 and
+audits184–186 retain their owners.
+
+Read the [generation 30 continuation](CONTINUATION_GENERATION30_20261120.md),
+[combined qualification](qualification-generation30.json) and
+[independent composition supplement](GENERIC_APP_SHARE_COMPOSITION_REVIEW_GENERATION30_20261120.md).
+Author, reviewer, adjacent and full-suite selections overlap and are not summed.
+The handoff records historical suffix hashes; every earlier byte below remains
+unchanged and its older present-tense status stays a dated assessment.
+
+---
+
+# Current feature coverage — generation 29 (2026-11-20 UTC)
+
+Frozen combined source `fa7c1a11ff990be4646053731f1030d09eb8f9b6`, tree
+`dc34c0065a6bc4d66b4195b16d573ef1ec7463a5`, adds an explicit Settings preview
+over the existing DATA01 retention service. It passed **2,555/2,555 tests**, with zero failures, skips, cancellations or
+todos, and all six additional qualification commands.
+Independent review accepted the bounded integration with no actionable
+Standards or Specification findings; its 21-case backend and 33-case combined
+selections share the same two cleanup probes. It is a separate follow-up above frozen published
+[PR236](https://github.com/djshellshoxxx/p2p-offramp/pull/236), with generation 29
+publication and current-target hosted acceptance still pending.
+
+This standalone G29 UI/runtime-count change is D8 Tier B. Preserve the accepted
+CodeRabbit-or-Qodo review condition with findings answered; the completed local
+independent review does not establish that named review pass. All applicable
+current-source/current-target hosted checks remain required.
+
+| Capability | Completed staged scope | Remaining scope |
+| --- | --- | --- |
+| F20 / DATA01 offline retention preview | An explicit timestamp that is a nonnegative safe integer passes through schema, runtime, Worker and AppServices to the real retention service. A validated scalar-only reply contains counts and revision. Disposal precedes a final persisted freshness check and selected-session/revision guard. Existing exact 30-day suggestions remain protected, with zero deletion eligibility, writes, network requests or native proof calls. | Native authority, closed dependency review, explicit retention deletion consent and the destructive UI workflow are separate unfinished scope. The snapshot is not continuous monitoring; request a new preview after changes. |
+| F01 / F02 selection and request lifecycle | The Settings panel owns the first request synchronously. Duplicate handlers, Cancel, unmount, service replacement, locks and same-profile reopen cannot preserve or publish a stale preview. Controlled real-facade/runtime cases cover actual correlation and cancellation. | Native browser event reachability and real-origin persistence acceptance are not established by controlled hook scheduling or synthetic Worker replies. Existing saved-review deletion behavior and its eight-review limit remain unchanged. |
+| F19 / F20 semantic locale and controls | Counts, revision, pending/cancelled state and fixed errors resolve through the selected catalog. Locale switches do not repeat inspection. Help explains overlapping protected counts and names the existing Offers deletion/session controls and interruption check. | Production remains English-only/draft. Synthetic selected-catalog fixtures do not approve translations, assistive technology or physical-device behavior. The preview grants no deletion authority. |
+| F25 evidence and integration | Combined source contains 1,026 non-documentation entries: 1,015 preserved from PR236, seven modified and four added, with no deletions. Source-bound author, reviewer and coordinator evidence retain actual execution and the UI harness failure separately. | Keep PR236 frozen and qualify its actual main target. Publish G29 as a separate follow-up with all tested entries preserved and require current-source/current-target hosted acceptance. |
+| F24 / F27 updater and release | Existing updater composition is retained; native fixture preparation is build-only with `nativeExecuted: false`. ReleaseEnabled remains 0. | Native/browser execution, trusted application/wallet/origin configuration, accepted-floor durability, activation/navigation and release acceptance remain separate requirements. |
+
+PR236 remains head `d9ddcf53d82100f05de7346143a0ad00d43c2c1a`, tree
+`437323a382952b9623a875c818f8af005a5d4563`, targeting observed main
+`8e836baa877b676a863c877003e277b638fc5061`. At 18:36:42 UTC on 2026-11-20, PR236 remained open and unmerged, with all
+14 current checks queued and Snyk successful. It was not merge-qualified.
+Generation 29 does not amend or supersede it. The existing one-aggregate plan
+still governs PR233–235: retain their exact frozen heads, qualify and guard the
+PR236 merge, read back main/tree/ordered parents, and prove containment before
+reconciling those PRs. Preserve all original branches; older sequential
+merge/retarget instructions below remain historical.
+
+Read the [generation 29 continuation](CONTINUATION_GENERATION29_20261120.md),
+[combined qualification](qualification-generation29.json) and
+[retained-log index](retained-logs-generation29.json). Author selections and
+independent checks overlap the full suite and are not extra full-suite cases.
+Optional PR224–232 and audits 184–186 remain independently owned. Production
+trust, default updater configuration and release authorization remain absent;
+`ReleaseEnabled=0`. The earlier feature overlays and pinned-main rows remain
+byte-for-byte historical assessments, superseded for current coordination by
+this checkpoint and later exact-source receipts.
+
+---
+
 # Current feature coverage — generations 26–28 (2026-11-20 UTC)
 
 Frozen combined source `2a0b26f3392d86c1cd3e056771c59438ece92927`, tree
