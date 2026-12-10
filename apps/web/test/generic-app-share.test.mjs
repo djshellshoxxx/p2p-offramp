@@ -59,6 +59,18 @@ test('app sharing accepts HTTPS or exact canonical HTTP loopback and rejects cre
     'data:text/plain,PRIVATE',
     'javascript:PRIVATE',
     'https://[broken/src/main.tsx',
+    'https://app.example./assets/index-Abc12345.js',
+    'https://localhost./src/main.tsx',
+    'https://app..example/assets/index-Abc12345.js',
+    'https://.app.example/assets/index-Abc12345.js',
+    'https://-bad.example/assets/index-Abc12345.js',
+    'https://bad-.example/assets/index-Abc12345.js',
+    'https://a_b.example/assets/index-Abc12345.js',
+    'https://app.example:0/assets/index-Abc12345.js',
+    'http://127.0.0.1:0/src/main.tsx',
+    'https://[::ffff:7f00:1]/src/main.tsx',
+    'http://[::ffff:7f00:1]/src/main.tsx',
+    'http://[::ffff:127.0.0.1]/src/main.tsx',
   ]) assert.equal(deriveGenericAppLink(entry), null, entry);
 });
 
@@ -67,6 +79,7 @@ test('path normalization, encoded traversal, separators and invalid encodings fa
     'private/../', './', '%2e%2e/', '%2E/', '%252e%252e/', '%252f/',
     'private%2froute/', 'private%5croute/', '%3Fprofile=PRIVATE/', '%23PRIVATE/',
     '%00/', '%0A/', '%FF/', '%C0%AF/', '%ZZ/', 'double//',
+    '%E2%80%AE/', '%E2%81%A6/', '%E2%80%8F/', '%D8%9C/',
   ]) assert.equal(deriveGenericAppLink(`https://app.example/${prefix}assets/index-Abc12345.js`), null, prefix);
 });
 
@@ -81,7 +94,7 @@ test('non-string and oversized inputs are rejected without coercion or ambient c
   finally { if (before) Object.defineProperty(globalThis, 'location', before); else delete globalThis.location; }
 });
 
-test('app sharing renders a labeled readonly manual address and explicit copy action without startup clipboard access', () => {
+test('app sharing renders a labeled readonly manual address with dir=ltr and explicit copy action without startup clipboard access', () => {
   const before = Object.getOwnPropertyDescriptor(globalThis, 'navigator'); let reads = 0;
   Object.defineProperty(globalThis, 'navigator', { configurable: true, get() { reads++; throw new Error('startup must not inspect clipboard'); } });
   try {
@@ -89,7 +102,7 @@ test('app sharing renders a labeled readonly manual address and explicit copy ac
     assert.equal(reads, 0);
     assert.match(html, /Share this app/);
     assert.match(html, /<label[^>]*>App address<\/label>/);
-    assert.match(html, /<input[^>]*readOnly=""[^>]*value="https:\/\/app\.example\/nested\/project\/"/);
+    assert.match(html, /<input[^>]*dir="ltr"[^>]*readOnly=""[^>]*value="https:\/\/app\.example\/nested\/project\/"/);
     assert.match(html, /<button[^>]*type="button"[^>]*>Copy app address<\/button>/);
     assert.match(html, /role="status"/);
     assert.doesNotMatch(html, /App address copied\./);
@@ -98,7 +111,9 @@ test('app sharing renders a labeled readonly manual address and explicit copy ac
 });
 
 test('unsupported entry rendering offers a fixed fallback without an invented address or copy action', () => {
-  const html = renderToStaticMarkup(createElement(GenericAppShare, { appLink: null }));
-  assert.match(html, /A generic app address is unavailable\./);
-  assert.doesNotMatch(html, /<input|<button|https?:\/\//);
+  for (const appLink of [null, '', undefined]) {
+    const html = renderToStaticMarkup(createElement(GenericAppShare, { appLink }));
+    assert.match(html, /A generic app address is unavailable\./);
+    assert.doesNotMatch(html, /<input|<button|https?:\/\//);
+  }
 });
