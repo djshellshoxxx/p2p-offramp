@@ -69,6 +69,8 @@ export function passphrase(input: unknown): string {
 }
 const nativeGetPrototypeOf = Object.getPrototypeOf;
 const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const nativeGetOwnPropertySymbols = Object.getOwnPropertySymbols;
+const nativeIsExtensible = Object.isExtensible;
 const nativeSignalPrototype = AbortSignal.prototype;
 const nativeEventTargetPrototype = EventTarget.prototype;
 const nativeObjectPrototype = Object.prototype;
@@ -122,6 +124,12 @@ export function aborted(signal: AbortSignal | undefined): boolean {
     if (nativeGetOwnPropertyDescriptor(signal, 'aborted') !== undefined ||
         nativeGetOwnPropertyDescriptor(signal, 'reason') !== undefined ||
         nativeGetOwnPropertyDescriptor(signal, 'constructor') !== undefined) return stop();
+    for (const sym of nativeGetOwnPropertySymbols(signal)) {
+      const desc = nativeGetOwnPropertyDescriptor(signal, sym);
+      if (!desc || !('value' in desc)) return stop();
+      const val: unknown = desc.value;
+      if ((typeof val === 'object' && val !== null || typeof val === 'function') && hasProxyPrototype(val)) return stop();
+    }
     const state = Reflect.apply(nativeSignalAborted, signal, []);
     return typeof state === 'boolean' ? state : stop();
   } catch { return stop(); }
@@ -143,17 +151,26 @@ export class LocalGate {
     const guard = (): void => {
       if (this.closed || this.active !== controller) return stop('LOCKED');
       if (this.epoch !== epoch || controller.signal.aborted) return stop('CANCELLED');
+      if (signal && !listening && aborted(signal)) { controller.abort(); return stop('CANCELLED'); }
       let live = false; try { live = this.current() === true; } catch { /* Fixed refusal. */ }
       if (this.closed || this.active !== controller || !live) { this.close(); return stop('LOCKED'); }
       revisionGuard?.();
       if (this.closed || this.active !== controller) return stop('LOCKED');
       if (this.epoch !== epoch || controller.signal.aborted) return stop('CANCELLED');
+      if (signal && !listening && aborted(signal)) { controller.abort(); return stop('CANCELLED'); }
     };
     try {
       if (signal) {
         try { Reflect.apply(add, signal, ['abort', cancel, { once: true }]); listening = true; }
-        catch { return stop(); }
-        if (aborted(signal)) return failed('CANCELLED');
+        catch {
+          // On Node 24.19.0, freezing an AbortSignal makes lazy internal Symbol(kEvents) read-only.
+          // If the already-authenticated signal is non-extensible, poll aborted(signal) in guard() instead of failing INVALID_INPUT.
+          let extensible = true;
+          try { extensible = nativeIsExtensible(signal); } catch { return stop(); }
+          if (extensible) return stop();
+          if (aborted(signal)) return failed('CANCELLED');
+        }
+        if (listening && aborted(signal)) return failed('CANCELLED');
       }
       guard(); const value = await work(Object.freeze({ signal: controller.signal, guard, durable() { durable = true; }, setRevisionGuard(check: (() => void) | null) { revisionGuard = check; } }));
       // Only a completed native CAS may set durable. Its consumer returns scalar receipts.

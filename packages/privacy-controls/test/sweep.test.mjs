@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
 import { createSweepReminders, validateLocalSweepPlan } from '../index.ts';
+import { aborted } from '../src/shared.ts';
 import { EncryptedVaultService } from '../../storage/src/vault-service.ts';
 import { VaultStorageError } from '../../storage/src/idb-vault-store.ts';
 import { REAL_PASS, val, fail, deferred, FOREIGN, setup, consent, scope, policy, clock, MemoryRows } from './support/native-vault.mjs';
@@ -336,6 +337,11 @@ test('malformed, Proxy, prototype-Proxy, revoked Proxy and own-accessor AbortSig
     },
   });
 
+  const symbolAccessor = new AbortController().signal;
+  Object.defineProperty(symbolAccessor, Symbol('hostile'), { get() { trapHits++; throw { code: 'BROADCAST_UNKNOWN' }; } });
+  const symbolProxyValue = new AbortController().signal;
+  Object.defineProperty(symbolProxyValue, Symbol('hostileProxy'), { value: new Proxy({}, throwingTraps) });
+
   for (const badSignal of [
     new Proxy(new AbortController().signal, throwingTraps),
     Object.create(new Proxy(AbortSignal.prototype, throwingTraps)),
@@ -344,6 +350,8 @@ test('malformed, Proxy, prototype-Proxy, revoked Proxy and own-accessor AbortSig
     revocable.proxy,
     ownAborted,
     symbolTrapProxy,
+    symbolAccessor,
+    symbolProxyValue,
   ]) {
     fail(await manager.load(badSignal), 'INVALID_INPUT');
   }
@@ -351,8 +359,45 @@ test('malformed, Proxy, prototype-Proxy, revoked Proxy and own-accessor AbortSig
   assert.equal(vaultCalls, 0);
   assert.equal(val(await manager.load()), null);
 
-  assert.equal(val(await manager.load(Object.freeze(new AbortController().signal))), null);
-  fail(await manager.load(Object.freeze(AbortSignal.abort())), 'CANCELLED');
+  const frozenAc = new AbortController();
+  const frozenLive = Object.freeze(frozenAc.signal);
+  assert.equal(aborted(frozenLive), false);
+  assert.equal(val(await manager.load(frozenLive)), null);
+  try {
+    frozenAc.abort();
+    assert.equal(aborted(frozenLive), true);
+    fail(await manager.load(frozenLive), 'CANCELLED');
+  } catch {
+    // On Node <= 24.19, freezing freezes internal Symbol(kAborted) so abort() throws TypeError.
+  }
+  const frozenAborted = Object.freeze(AbortSignal.abort());
+  assert.equal(aborted(frozenAborted), true);
+  fail(await manager.load(frozenAborted), 'CANCELLED');
+  const sealedAc = new AbortController();
+  const sealedSignal = Object.seal(sealedAc.signal);
+  assert.equal(val(await manager.load(sealedSignal)), null);
+  sealedAc.abort();
+  fail(await manager.load(sealedSignal), 'CANCELLED');
+
+  const extProbeAc = new AbortController();
+  const kEventsSym = Object.getOwnPropertySymbols(extProbeAc.signal).find(sym => String(sym) === 'Symbol(kEvents)');
+  if (kEventsSym && Object.getOwnPropertyDescriptor(extProbeAc.signal, kEventsSym)?.value === undefined) {
+    Object.defineProperty(extProbeAc.signal, kEventsSym, { writable: false });
+    fail(await manager.load(extProbeAc.signal), 'INVALID_INPUT');
+
+    const nonExtAc = new AbortController();
+    Object.defineProperty(nonExtAc.signal, kEventsSym, { writable: false });
+    Object.preventExtensions(nonExtAc.signal);
+    s.vault.list = async (...args) => {
+      nonExtAc.abort();
+      return list(...args);
+    };
+    try {
+      fail(await manager.load(nonExtAc.signal), 'CANCELLED');
+    } finally {
+      s.vault.list = (...args) => { vaultCalls++; return list(...args); };
+    }
+  }
   const ac = new AbortController();
   const anySig = AbortSignal.any([ac.signal]);
   assert.equal(val(await manager.load(anySig)), null);

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
 import { createDecoyProfile, createDuressController } from '../index.ts';
+import { aborted } from '../src/shared.ts';
 import { EncryptedVaultService } from '../../storage/src/vault-service.ts';
 import { REAL_PASS, DECOY_PASS, val, fail, deferred, FOREIGN, setup, consent, MemoryRows } from './support/native-vault.mjs';
 const options = s => ({ vault: s.vault, normalSession: s.session, isCurrent: () => true, now: () => 1000 });
@@ -258,6 +259,11 @@ test('malformed, Proxy, prototype-Proxy, revoked Proxy and own-accessor AbortSig
     },
   });
 
+  const symbolAccessor = new AbortController().signal;
+  Object.defineProperty(symbolAccessor, Symbol('hostile'), { get() { trapHits++; throw { code: 'BROADCAST_UNKNOWN' }; } });
+  const symbolProxyValue = new AbortController().signal;
+  Object.defineProperty(symbolProxyValue, Symbol('hostileProxy'), { value: new Proxy({}, throwingTraps) });
+
   for (const badSignal of [
     directProxy,
     protoProxyCreate,
@@ -268,6 +274,8 @@ test('malformed, Proxy, prototype-Proxy, revoked Proxy and own-accessor AbortSig
     ownReason,
     ownConstructor,
     symbolTrapProxy,
+    symbolAccessor,
+    symbolProxyValue,
   ]) {
     fail(await c.load(badSignal), 'INVALID_INPUT');
   }
@@ -276,10 +284,49 @@ test('malformed, Proxy, prototype-Proxy, revoked Proxy and own-accessor AbortSig
   assert.deepEqual(val(await c.load()), { enabled: false, policyRevision: 0 });
 
   // Valid frozen and AbortSignal.any signals still work normally.
-  const frozenLive = Object.freeze(new AbortController().signal);
+  const frozenAc = new AbortController();
+  const frozenLive = Object.freeze(frozenAc.signal);
+  assert.equal(aborted(frozenLive), false);
   assert.deepEqual(val(await c.load(frozenLive)), { enabled: false, policyRevision: 0 });
+  try {
+    frozenAc.abort();
+    assert.equal(aborted(frozenLive), true);
+    fail(await c.load(frozenLive), 'CANCELLED');
+  } catch {
+    // On Node <= 24.19, freezing freezes internal Symbol(kAborted) so abort() throws TypeError.
+  }
   const frozenAborted = Object.freeze(AbortSignal.abort());
+  assert.equal(aborted(frozenAborted), true);
   fail(await c.load(frozenAborted), 'CANCELLED');
+
+  const sealedAc = new AbortController();
+  const sealedSignal = Object.seal(sealedAc.signal);
+  assert.deepEqual(val(await c.load(sealedSignal)), { enabled: false, policyRevision: 0 });
+  sealedAc.abort();
+  fail(await c.load(sealedSignal), 'CANCELLED');
+
+  // If addEventListener throws while the signal is still extensible, reject with INVALID_INPUT;
+  // if non-extensible (Node 24.19.0 frozen kEvents), guard() still catches mid-flight abort as CANCELLED.
+  const extProbeAc = new AbortController();
+  const kEventsSym = Object.getOwnPropertySymbols(extProbeAc.signal).find(sym => String(sym) === 'Symbol(kEvents)');
+  if (kEventsSym && Object.getOwnPropertyDescriptor(extProbeAc.signal, kEventsSym)?.value === undefined) {
+    Object.defineProperty(extProbeAc.signal, kEventsSym, { writable: false });
+    fail(await c.load(extProbeAc.signal), 'INVALID_INPUT');
+
+    const nonExtAc = new AbortController();
+    Object.defineProperty(nonExtAc.signal, kEventsSym, { writable: false });
+    Object.preventExtensions(nonExtAc.signal);
+    const originalList = s.vault.list.bind(s.vault);
+    s.vault.list = async (...args) => {
+      nonExtAc.abort();
+      return originalList(...args);
+    };
+    try {
+      fail(await c.load(nonExtAc.signal), 'CANCELLED');
+    } finally {
+      s.vault.list = originalList;
+    }
+  }
 
   const ac1 = new AbortController(), ac2 = new AbortController();
   const combinedLive = AbortSignal.any([ac1.signal, ac2.signal]);
