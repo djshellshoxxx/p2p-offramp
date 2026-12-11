@@ -20,12 +20,63 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          persist-credentials: false
           submodules: true
       - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf
         with:
           version: v1.5.1
-      - run: forge --version
+      - name: Verify pinned Foundry toolchain
+        run: |
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { execFileSync } from "node:child_process";
+            import { createHash } from "node:crypto";
+            import { existsSync, readFileSync } from "node:fs";
+            import { homedir } from "node:os";
+            import { resolve } from "node:path";
+
+            const lib = readFileSync("../../scripts/sepolia/lib.mjs", "utf8");
+            const forgeVersion = /forgeVersion:\s*\x27([^\x27]+)\x27/.exec(lib)?.[1];
+            const forgeCommit = /forgeCommit:\s*\x27([0-9a-f]{40})\x27/.exec(lib)?.[1];
+            const solcVersion = /solcVersion:\s*\x27([^\x27]+)\x27/.exec(lib)?.[1];
+            const solcSha256 = /solcSha256:\s*\x27([0-9a-f]{64})\x27/.exec(lib)?.[1];
+            assert.equal(forgeVersion, "1.5.1-v1.5.1");
+            assert.equal(forgeCommit, "b0a9dd9ceda36f63e2326ce530c10e6916f4b8a2");
+            assert.equal(solcVersion, "0.8.30");
+            assert.match(solcSha256 ?? "", /^[0-9a-f]{64}$/);
+
+            for (const tool of ["forge", "cast"]) {
+              const out = execFileSync(tool, ["--version"], { encoding: "utf8" });
+              assert.ok(out.includes("1.5.1") && out.includes(forgeVersion), `${tool} version mismatch: ${out}`);
+              assert.ok(out.includes(forgeCommit), `${tool} commit mismatch: ${out}`);
+            }
+
+            const solcPath = process.env.FOUNDRY_SOLC || resolve(process.env.HOME || homedir(), ".svm", solcVersion, `solc-${solcVersion}`);
+            if (existsSync(solcPath)) {
+              const actualSha = createHash("sha256").update(readFileSync(solcPath)).digest("hex");
+              assert.equal(actualSha, solcSha256, `preinstalled solc SHA-256 mismatch at ${solcPath}`);
+            }
+          '
       - run: forge build --sizes
+      - name: Verify pinned solc binary
+        run: |
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { execFileSync } from "node:child_process";
+            import { createHash } from "node:crypto";
+            import { readFileSync } from "node:fs";
+            import { homedir } from "node:os";
+            import { resolve } from "node:path";
+
+            const lib = readFileSync("../../scripts/sepolia/lib.mjs", "utf8");
+            const solcVersion = /solcVersion:\s*\x27([^\x27]+)\x27/.exec(lib)?.[1];
+            const solcSha256 = /solcSha256:\s*\x27([0-9a-f]{64})\x27/.exec(lib)?.[1];
+            const solcPath = process.env.FOUNDRY_SOLC || resolve(process.env.HOME || homedir(), ".svm", solcVersion, `solc-${solcVersion}`);
+            const actualSha = createHash("sha256").update(readFileSync(solcPath)).digest("hex");
+            assert.equal(actualSha, solcSha256, `solc SHA-256 mismatch at ${solcPath}`);
+            const out = execFileSync(solcPath, ["--version"], { encoding: "utf8" });
+            assert.ok(out.includes(solcVersion), `solc version mismatch: ${out}`);
+          '
       - run: forge test -vvv
       - name: Verify committed ABI is current
         run: |
@@ -37,6 +88,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          persist-credentials: false
           submodules: true
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
@@ -45,11 +97,56 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf
         with:
           version: v1.5.1
+      - name: Verify pinned Foundry toolchain
+        run: |
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { execFileSync } from "node:child_process";
+            import { createHash } from "node:crypto";
+            import { existsSync, readFileSync } from "node:fs";
+            import { homedir } from "node:os";
+            import { resolve } from "node:path";
+
+            const lib = readFileSync("scripts/sepolia/lib.mjs", "utf8");
+            const forgeVersion = /forgeVersion:\s*\x27([^\x27]+)\x27/.exec(lib)?.[1];
+            const forgeCommit = /forgeCommit:\s*\x27([0-9a-f]{40})\x27/.exec(lib)?.[1];
+            const solcVersion = /solcVersion:\s*\x27([^\x27]+)\x27/.exec(lib)?.[1];
+            const solcSha256 = /solcSha256:\s*\x27([0-9a-f]{64})\x27/.exec(lib)?.[1];
+            assert.equal(forgeVersion, "1.5.1-v1.5.1");
+            assert.equal(forgeCommit, "b0a9dd9ceda36f63e2326ce530c10e6916f4b8a2");
+            assert.equal(solcVersion, "0.8.30");
+            assert.match(solcSha256 ?? "", /^[0-9a-f]{64}$/);
+
+            for (const tool of ["forge", "cast"]) {
+              const out = execFileSync(tool, ["--version"], { encoding: "utf8" });
+              assert.ok(out.includes("1.5.1") && out.includes(forgeVersion), `${tool} version mismatch: ${out}`);
+              assert.ok(out.includes(forgeCommit), `${tool} commit mismatch: ${out}`);
+            }
+
+            const solcPath = process.env.FOUNDRY_SOLC || resolve(process.env.HOME || homedir(), ".svm", solcVersion, `solc-${solcVersion}`);
+            if (existsSync(solcPath)) {
+              const actualSha = createHash("sha256").update(readFileSync(solcPath)).digest("hex");
+              assert.equal(actualSha, solcSha256, `preinstalled solc SHA-256 mismatch at ${solcPath}`);
+            }
+          '
       - run: npm ci --ignore-scripts
       - name: Verify wallet calldata against the independent Foundry oracle
         run: |
+          set -euo pipefail
           cast --version
-          node --import ./scripts/test-support/register-tsx.mjs --test packages/wallet/test/evm-escrow.test.mjs
+          log_file="$(mktemp "${RUNNER_TEMP}/evm-escrow-test.XXXXXX.log")"
+          node --import ./scripts/test-support/register-tsx.mjs --test packages/wallet/test/evm-escrow.test.mjs | tee "$log_file"
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            const log = readFileSync(process.argv[1], "utf8");
+            const skipSummaries = [...log.matchAll(/^(?:ℹ skipped|# skip(?:ped)?) (\d+)\s*$/gm)];
+            assert.ok(skipSummaries.length > 0, "expected node --test skip summary");
+            for (const match of skipSummaries) {
+              assert.equal(match[1], "0", `expected 0 skipped tests, found: ${match[0]}`);
+            }
+            assert.equal(/^(?:﹣|not ok |ok ).*#\s*SKIP\b/m.test(log), false, "evm-escrow.test.mjs reported a skipped test");
+          ' "$log_file"
       - run: npm run test:evm:local
       - run: npm run test:exchange:evm
       - run: npm run test:evm:viem
