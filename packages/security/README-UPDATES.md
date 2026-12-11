@@ -30,8 +30,9 @@ synchronously cloned it; the Worker clears its separately parsed copy when
 dispatch ends, including early refusal. Caller bytes are unchanged. This is
 owned-copy cleanup, not a claim to erase all browser or JavaScript string copies.
 This prerequisite adds no update UI, trust configuration, transport grant,
-navigation adapter or wallet owner. The historical browser harness still needs
-selective recovery and qualification against the current runtime.
+navigation adapter or wallet owner. The historical browser harness has since been
+restored on the current runtime as a local qualification only; see
+`npm run test:updates:browser` below.
 
 ## Optional review interface
 
@@ -229,11 +230,25 @@ native Worker/IndexedDB execution, physical-wallet or device acceptance, or a
 configured application origin transition. The default App still supplies no
 configured updater or production trust/origin inputs; `ReleaseEnabled=0` remains.
 
-The historical browser harness at `a45e932a37153590bc329c1e9012cf18e37fe12c`
-(`scripts/test-release-update-browser.mjs` and its fixture) uses synthetic HTTPS
-origins, actual native fetch/IndexedDB, AppServices and a held synthetic EIP-1193
-provider. Adapting and qualifying that composition is a separate integration gate;
-its earlier results are not new evidence for this extraction.
+`npm run test:updates:browser` restores the local HTTPS harness
+(`scripts/test-release-update-browser.mjs` and its fixture) on current APIs. In
+Chromium, over loopback with an ephemeral SPKI-pinned certificate and release key,
+it runs the actual controller, HTTP reader, G05 broker, native IndexedDB floor,
+AppServices with their vault Worker and the EVM adapter around a held synthetic
+EIP-1193 provider. Each served fault is refused for its expected reason with the
+floor left empty: a one-bit change to every signed candidate asset in turn,
+including the JS entry, the vault Worker and the wallet registry; a corrupted
+manifest signature or foreign manifest key; and a locator with altered bytes, a
+corrupted signature, a signature under the manifest domain, a foreign key, or a
+valid signature over a changed digest, channel, sequence or time binding. In five
+two-document floor CAS rounds, both documents queue their transaction from the
+same expected row behind one held read/write transaction; after its release,
+exactly one writes. It also covers the runtime backup lease, and, before one real
+cross-origin navigation, wallet disconnect, a profile lock the vault Worker
+acknowledged while the captured lease stayed current, and a committed floor; the
+accept then resolves successfully. Fresh-origin restore follows. It qualifies no
+production trust, route, gateway, physical wallet, device, UI or configured
+application update.
 
 Distinct exact-source review remains required. No first hostile visit, production
 trust/source/route/wallet integration, nonempty deployment wire, archive,
