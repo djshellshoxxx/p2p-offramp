@@ -8,7 +8,7 @@ import { connected, makeWallet, SELLER, setupClient, splitWire } from './lifecyc
 import { error, key, makeRegistry, ok } from './support.mjs';
 
 const recordOf = env => env.journalFake.records(env.binding)[0];
-const sends = env => env.cluster.calls.filter(call => call.method === 'sendTransaction').length;
+const sends = env => env.cluster.sendCalls.length;
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; });
   return { promise, resolve }; };
 async function prepared(env, action = 'release', options) {
@@ -165,8 +165,8 @@ test('confirmation refuses changed finalized state, genesis, and release deadlin
   });
 });
 
-test('original blockhash is valid at the last height and refused beyond it', async t => {
-  for (const [slots, code] of [[150, null], [151, 'EXPIRED']]) await t.test(String(slots), async () => {
+test('original blockhash is valid across all 151 heights and refused beyond it', async t => {
+  for (const [slots, code] of [[0, null], [150, null], [151, 'EXPIRED']]) await t.test(String(slots), async () => {
     const env = setupClient(), { session, handle } = await prepared(env);
     env.cluster.advance(slots);
     const outcome = await env.client.confirm(handle, session);
@@ -273,8 +273,17 @@ test('a late wallet approval is rechecked for expiry, finalized state, and profi
     assert.equal(env.walletFake.calls.sign.length, 1);
     assert.equal(sends(env), 0);
     assert.equal(recordOf(env).sendMarkedAt, null);
-    if (name === 'profile') assert.equal(recordOf(env).signature, null);
-    else assert.equal(recordOf(env).state, 'cancelled');
+    if (name === 'profile') {
+      assert.equal(recordOf(env).signature, null);
+    } else {
+      assert.equal(recordOf(env).state, 'signed');
+      assert.notEqual(recordOf(env).signature, null);
+      if (name === 'blockhash expiry') {
+        const [dropped] = ok(await env.client.reconcile(env.trade));
+        assert.equal(dropped.state, 'dropped');
+        assert.equal(sends(env), 0);
+      }
+    }
   });
 });
 

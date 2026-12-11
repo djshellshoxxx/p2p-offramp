@@ -12,7 +12,7 @@
  *   finalized landed at finalized commitment without error (corroborated by a finalized escrow read)
  *   failed    landed at finalized commitment with an error (`outcome.err`)
  *   dropped   finalized block height > lastValidBlockHeight and no status: it can never land
- *   cancelled never marked and known not sent by this profile (local cancel before the marker)
+ *   cancelled never signed and known not sent by this profile (local cancel of an unsigned `prepared` intent)
  */
 import { parseIntentId, parseTradeBinding, type TradeBinding } from '../../schemas/index.ts';
 import type { BoundSolanaTrade } from './bind.ts';
@@ -46,7 +46,7 @@ export interface SolanaIntentRecord {
 /** Allowed state changes; everything else in a record is immutable except as `transitionIntent` permits. */
 export const SOLANA_TRANSITIONS: Readonly<Record<SolanaIntentState, readonly SolanaIntentState[]>> = Object.freeze({
   prepared: Object.freeze(['signed', 'cancelled', 'dropped'] as const),
-  signed: Object.freeze(['sendMarked', 'cancelled', 'finalized', 'failed', 'dropped'] as const),
+  signed: Object.freeze(['sendMarked', 'finalized', 'failed', 'dropped'] as const),
   sendMarked: Object.freeze(['sent', 'unknown', 'finalized', 'failed', 'dropped'] as const),
   sent: Object.freeze(['finalized', 'failed', 'dropped'] as const),
   unknown: Object.freeze(['finalized', 'failed', 'dropped'] as const),

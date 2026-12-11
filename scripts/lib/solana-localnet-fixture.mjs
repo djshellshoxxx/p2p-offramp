@@ -65,7 +65,10 @@ export async function startSolanaLocalnetFixture() {
     } finally { clearTimeout(timer); children.delete(child); }
   }
   const cli = args => run('solana', [...args, '--url', validatorUrl, '--keypair', join(work, 'payer.json'), '--commitment', 'confirmed']);
-  const rpcPort = { request: ({ method, params }) => rpc.call(method, params ?? []) };
+  const rpcPort = { request: ({ method, params }) => method === 'sendTransaction'
+    ? Promise.reject(new Error('sendTransaction must not use SolanaReadRpc')) : rpc.call(method, params ?? []) };
+  const sendRpcPort = { sendTransaction: (wireBase64, options) => rpc.call('sendTransaction', [wireBase64, {
+    encoding: options.encoding, skipPreflight: options.skipPreflight, maxRetries: options.maxRetries }]) };
   function account(key) { return { address: key.address, publicKey: Uint8Array.from(key.publicKey), chains: [CHAIN], features: ['solana:signTransaction'] }; }
   function sign(address, transaction) {
     const key = [keys.seller, keys.buyer].find(k => k.address === address); assert.ok(key, 'fixture signs only its test role keys');
@@ -148,7 +151,8 @@ export async function startSolanaLocalnetFixture() {
       'standard:connect': { version: '1.0.0', async connect() { return { accounts: [account(keys.seller), account(keys.buyer)] }; } },
       'solana:signTransaction': { version: '1.0.0', supportedTransactionVersions: ['legacy'], async signTransaction(input) { return [{ signedTransaction: sign(input.account.address, input.transaction) }]; } },
     } };
-    const client = createSolanaEscrowClient({ rpc: rpcPort, registry: view, wallet, journal: fixtureJournal(), clock: { now: Date.now },
+    const client = createSolanaEscrowClient({ rpc: rpcPort, sendRpc: sendRpcPort, registry: view, wallet,
+      journal: fixtureJournal(), clock: { now: Date.now },
       margins: { submitMarginSeconds: '10', releaseMarginSeconds: '300' }, walletChain: CHAIN });
     const documents = {};
     for (const name of ['refund', 'release', 'rebuild', 'absent']) {
