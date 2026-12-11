@@ -359,16 +359,16 @@ test('malformed, Proxy, prototype-Proxy, revoked Proxy and own-accessor AbortSig
   assert.equal(vaultCalls, 0);
   assert.equal(val(await manager.load()), null);
 
-  const frozenAc = new AbortController();
-  const frozenLive = Object.freeze(frozenAc.signal);
+  const frozenProbe = Object.freeze(new AbortController().signal);
+  let supportsFrozenListener = true;
+  try { frozenProbe.addEventListener('abort', () => {}); } catch { supportsFrozenListener = false; }
+  const frozenLive = Object.freeze(new AbortController().signal);
   assert.equal(aborted(frozenLive), false);
-  assert.equal(val(await manager.load(frozenLive)), null);
-  try {
-    frozenAc.abort();
-    assert.equal(aborted(frozenLive), true);
-    fail(await manager.load(frozenLive), 'CANCELLED');
-  } catch {
-    // On Node <= 24.19, freezing freezes internal Symbol(kAborted) so abort() throws TypeError.
+  if (supportsFrozenListener) {
+    assert.equal(val(await manager.load(frozenLive)), null);
+  } else {
+    fail(await manager.load(frozenLive), 'INVALID_INPUT');
+    assert.equal(val(await manager.load()), null);
   }
   const frozenAborted = Object.freeze(AbortSignal.abort());
   assert.equal(aborted(frozenAborted), true);
@@ -388,15 +388,8 @@ test('malformed, Proxy, prototype-Proxy, revoked Proxy and own-accessor AbortSig
     const nonExtAc = new AbortController();
     Object.defineProperty(nonExtAc.signal, kEventsSym, { writable: false });
     Object.preventExtensions(nonExtAc.signal);
-    s.vault.list = async (...args) => {
-      nonExtAc.abort();
-      return list(...args);
-    };
-    try {
-      fail(await manager.load(nonExtAc.signal), 'CANCELLED');
-    } finally {
-      s.vault.list = (...args) => { vaultCalls++; return list(...args); };
-    }
+    fail(await manager.load(nonExtAc.signal), 'INVALID_INPUT');
+    assert.equal(val(await manager.load()), null);
   }
   const ac = new AbortController();
   const anySig = AbortSignal.any([ac.signal]);

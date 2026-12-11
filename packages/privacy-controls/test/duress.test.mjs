@@ -283,17 +283,17 @@ test('malformed, Proxy, prototype-Proxy, revoked Proxy and own-accessor AbortSig
   // LocalGate.active must remain unset after signal rejection so subsequent calls succeed.
   assert.deepEqual(val(await c.load()), { enabled: false, policyRevision: 0 });
 
-  // Valid frozen and AbortSignal.any signals still work normally.
-  const frozenAc = new AbortController();
-  const frozenLive = Object.freeze(frozenAc.signal);
+  // Valid frozen and AbortSignal.any signals: fail-closed INVALID_INPUT without wedging LocalGate if the runtime rejects frozen listener registration.
+  const frozenProbe = Object.freeze(new AbortController().signal);
+  let supportsFrozenListener = true;
+  try { frozenProbe.addEventListener('abort', () => {}); } catch { supportsFrozenListener = false; }
+  const frozenLive = Object.freeze(new AbortController().signal);
   assert.equal(aborted(frozenLive), false);
-  assert.deepEqual(val(await c.load(frozenLive)), { enabled: false, policyRevision: 0 });
-  try {
-    frozenAc.abort();
-    assert.equal(aborted(frozenLive), true);
-    fail(await c.load(frozenLive), 'CANCELLED');
-  } catch {
-    // On Node <= 24.19, freezing freezes internal Symbol(kAborted) so abort() throws TypeError.
+  if (supportsFrozenListener) {
+    assert.deepEqual(val(await c.load(frozenLive)), { enabled: false, policyRevision: 0 });
+  } else {
+    fail(await c.load(frozenLive), 'INVALID_INPUT');
+    assert.deepEqual(val(await c.load()), { enabled: false, policyRevision: 0 });
   }
   const frozenAborted = Object.freeze(AbortSignal.abort());
   assert.equal(aborted(frozenAborted), true);
@@ -305,8 +305,7 @@ test('malformed, Proxy, prototype-Proxy, revoked Proxy and own-accessor AbortSig
   sealedAc.abort();
   fail(await c.load(sealedSignal), 'CANCELLED');
 
-  // If addEventListener throws while the signal is still extensible, reject with INVALID_INPUT;
-  // if non-extensible (Node 24.19.0 frozen kEvents), guard() still catches mid-flight abort as CANCELLED.
+  // If addEventListener throws for any reason (e.g. non-writable Symbol(kEvents)), fail closed with INVALID_INPUT and no gate wedge.
   const extProbeAc = new AbortController();
   const kEventsSym = Object.getOwnPropertySymbols(extProbeAc.signal).find(sym => String(sym) === 'Symbol(kEvents)');
   if (kEventsSym && Object.getOwnPropertyDescriptor(extProbeAc.signal, kEventsSym)?.value === undefined) {
@@ -316,16 +315,8 @@ test('malformed, Proxy, prototype-Proxy, revoked Proxy and own-accessor AbortSig
     const nonExtAc = new AbortController();
     Object.defineProperty(nonExtAc.signal, kEventsSym, { writable: false });
     Object.preventExtensions(nonExtAc.signal);
-    const originalList = s.vault.list.bind(s.vault);
-    s.vault.list = async (...args) => {
-      nonExtAc.abort();
-      return originalList(...args);
-    };
-    try {
-      fail(await c.load(nonExtAc.signal), 'CANCELLED');
-    } finally {
-      s.vault.list = originalList;
-    }
+    fail(await c.load(nonExtAc.signal), 'INVALID_INPUT');
+    assert.deepEqual(val(await c.load()), { enabled: false, policyRevision: 0 });
   }
 
   const ac1 = new AbortController(), ac2 = new AbortController();
