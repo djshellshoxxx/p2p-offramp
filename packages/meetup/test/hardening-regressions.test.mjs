@@ -31,9 +31,11 @@ import {
   policyCopy,
   policyJson,
 } from '../src/policy-data.ts';
+import { checkSignal, listenSignal } from '../src/shared.ts';
 import { EncryptedVaultService } from '../../storage/index.ts';
 import { encodeBase64url } from '../../schemas/index.ts';
 import { webcrypto } from 'node:crypto';
+import { getEventListeners } from 'node:events';
 import { H, scope, good, bad, vaultFixture } from './support/policy-fixtures.mjs';
 
 const DAY = 86_400_000;
@@ -339,8 +341,79 @@ test('hostile TypedArrays, Proxies, constructor getters, and shadowed AbortSigna
   Object.defineProperty(ac.signal, 'addEventListener', { value() { signalHookHits++; } });
   Object.defineProperty(ac.signal, 'removeEventListener', { value() { signalHookHits++; } });
   ac.abort();
-  bad(await budget.inspect(ac.signal), 'CANCELLED');
+  bad(await budget.inspect(ac.signal), 'INVALID_INPUT');
   assert.equal(signalHookHits, 0);
+
+  // Genuine aborted AbortSignal still fails with CANCELLED.
+  const genuineAborted = new AbortController();
+  genuineAborted.abort();
+  bad(await budget.inspect(genuineAborted.signal), 'CANCELLED');
+
+  // Proxy(AbortSignal), prototype-chain Proxy, Object.create(sig), own reason/constructor, and Symbol(kEvents) trap must fail closed with INVALID_INPUT and zero trap/reentry hits.
+  let proxyTraps = 0;
+  const liveAc = new AbortController();
+  const proxiedSignal = new Proxy(liveAc.signal, {
+    get(target, prop, receiver) { proxyTraps++; return Reflect.get(target, prop, receiver); },
+    getPrototypeOf(target) { proxyTraps++; return Reflect.getPrototypeOf(target); },
+    getOwnPropertyDescriptor(target, prop) { proxyTraps++; return Reflect.getOwnPropertyDescriptor(target, prop); },
+  });
+  bad(await budget.inspect(proxiedSignal), 'INVALID_INPUT');
+  assert.throws(() => checkSignal(proxiedSignal));
+  assert.throws(() => listenSignal(proxiedSignal, () => {}));
+  assert.equal(proxyTraps, 0);
+
+  const protoProxySignal = new AbortController().signal;
+  Object.setPrototypeOf(protoProxySignal, new Proxy(AbortSignal.prototype, {
+    get(target, prop, receiver) { proxyTraps++; return Reflect.get(target, prop, receiver); },
+    getPrototypeOf(target) { proxyTraps++; return Reflect.getPrototypeOf(target); },
+  }));
+  bad(await budget.inspect(protoProxySignal), 'INVALID_INPUT');
+  assert.equal(proxyTraps, 0);
+
+  const derivedSignal = Object.create(new AbortController().signal);
+  bad(await budget.inspect(derivedSignal), 'INVALID_INPUT');
+  assert.throws(() => checkSignal(derivedSignal));
+  assert.throws(() => listenSignal(derivedSignal, () => {}));
+
+  for (const prop of ['reason', 'constructor']) {
+    const ownedPropAc = new AbortController();
+    Object.defineProperty(ownedPropAc.signal, prop, { get() { signalHookHits++; return undefined; } });
+    bad(await budget.inspect(ownedPropAc.signal), 'INVALID_INPUT');
+    assert.equal(signalHookHits, 0);
+  }
+
+  const trappedAc = new AbortController();
+  const kEventsSym = Object.getOwnPropertySymbols(trappedAc.signal).find((sym) => sym.description === 'kEvents');
+  assert.ok(kEventsSym, 'expected internal kEvents symbol on AbortSignal');
+  const realEventsMap = trappedAc.signal[kEventsSym];
+  let kEventsTrapHits = 0;
+  let reentrantResult;
+  Object.defineProperty(trappedAc.signal, kEventsSym, {
+    configurable: true,
+    get() {
+      kEventsTrapHits++;
+      reentrantResult = budget.inspect();
+      return realEventsMap;
+    },
+  });
+  bad(await budget.inspect(trappedAc.signal), 'INVALID_INPUT');
+  assert.equal(kEventsTrapHits, 0);
+  assert.equal(reentrantResult, undefined);
+  good(await budget.inspect());
+
+  // listenSignal must not attach a dangling listener when signal is already aborted, and must clean up if checking/handling fails after attach.
+  const preAborted = new AbortController();
+  preAborted.abort();
+  let abortedHits = 0;
+  const unlistenAborted = listenSignal(preAborted.signal, () => { abortedHits++; });
+  assert.equal(abortedHits, 1);
+  assert.equal(getEventListeners(preAborted.signal, 'abort').length, 0);
+  unlistenAborted();
+
+  const failingAborted = new AbortController();
+  failingAborted.abort();
+  assert.throws(() => listenSignal(failingAborted.signal, () => { throw new Error('listener failure'); }));
+  assert.equal(getEventListeners(failingAborted.signal, 'abort').length, 0);
 });
 
 test('RTC IPv6 validation rejects leading/trailing single colons around :: while keeping valid embedded IPv4', () => {

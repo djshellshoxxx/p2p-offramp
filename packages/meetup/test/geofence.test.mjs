@@ -268,3 +268,40 @@ test("read-only inspect reentry cannot recurse owner hooks or advance a mutating
   assert.equal(maxDepth, 1);
   assert.equal(model.inspect().state, "entering");
 });
+
+test("step does not overwrite ended state with uncertain when consent revokes or ends during parseClaim", (t) => {
+  const s1 = setup(t);
+  const hostileProxyRevoke = new Proxy(
+    {},
+    {
+      getPrototypeOf() {
+        s1.owner.revoke("lock");
+        return Object.prototype;
+      },
+      ownKeys() {
+        throw new Error("hostile ownKeys");
+      },
+    },
+  );
+  const r1 = s1.model.step(plan.planHash, hostileProxyRevoke);
+  bad(r1);
+  assert.equal(r1.error.code, "CONSENT_REVOKED");
+  assert.equal(s1.model.inspect().state, "ended");
+  assert.equal(s1.model.inspect().reason, "session-ended");
+
+  const s2 = setup(t);
+  const hostileProxyEnd = new Proxy(
+    {},
+    {
+      getPrototypeOf() {
+        s2.model.end();
+        throw new Error("hostile getPrototypeOf");
+      },
+    },
+  );
+  const r2 = s2.model.step(plan.planHash, hostileProxyEnd);
+  bad(r2);
+  assert.equal(r2.error.code, "CONSENT_REVOKED");
+  assert.equal(s2.model.inspect().state, "ended");
+  assert.equal(s2.model.inspect().reason, "session-ended");
+});

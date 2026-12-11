@@ -12,6 +12,8 @@ import {
 import { sha256Hex } from "../../domain/index.ts";
 import {
   data,
+  eventTargetAddListener,
+  eventTargetRemoveListener,
   hex,
   integer,
   list,
@@ -416,7 +418,11 @@ export function createPolicyOwner(
               reject(e);
             }
           };
-          control.signal.addEventListener("abort", abort, { once: true });
+          Reflect.apply(eventTargetAddListener, control.signal, [
+            "abort",
+            abort,
+            { once: true },
+          ]);
         }),
         deadline = new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
@@ -443,10 +449,21 @@ export function createPolicyOwner(
     } catch (e) {
       return policyFailure(code(e));
     } finally {
-      if (timer !== undefined) clearTimeout(timer);
-      if (abort) control.signal.removeEventListener("abort", abort);
       for (const b of buffers) b.fill(0);
       buffers.clear();
+      if (timer !== undefined) {
+        try {
+          clearTimeout(timer);
+        } catch {}
+      }
+      if (abort) {
+        try {
+          Reflect.apply(eventTargetRemoveListener, control.signal, [
+            "abort",
+            abort,
+          ]);
+        } catch {}
+      }
       active = undefined;
       busy = false;
     }

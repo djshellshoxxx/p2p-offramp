@@ -8,6 +8,8 @@ import {
 } from "./location-claim.ts";
 import {
   data,
+  eventTargetAddListener,
+  eventTargetRemoveListener,
   list,
   integer,
   finite,
@@ -211,7 +213,12 @@ export function createGeofence(options: {
       previous.fill(0);
       for (const b of working) b.fill(0);
       working.clear();
-      initial.signal.removeEventListener("abort", end);
+      try {
+        Reflect.apply(eventTargetRemoveListener, initial.signal, [
+          "abort",
+          end,
+        ]);
+      } catch {}
     };
     const view = (): FenceObservation =>
       Object.freeze({
@@ -304,6 +311,7 @@ export function createGeofence(options: {
         }
       });
     const uncertain = (why: string) => {
+      if (ended) return stop("CONSENT_REVOKED");
       state = "uncertain";
       reason = why;
       reset();
@@ -321,7 +329,11 @@ export function createGeofence(options: {
       provenance: previous[5] === 1 ? "browser-reported" : "manual",
       consentGeneration: previous[6]!,
     });
-    initial.signal.addEventListener("abort", end, { once: true });
+    Reflect.apply(eventTargetAddListener, initial.signal, [
+      "abort",
+      end,
+      { once: true },
+    ]);
     guard();
     return Object.freeze({
       inspect: () => {
@@ -354,8 +366,11 @@ export function createGeofence(options: {
           try {
             sample = parseClaim(input);
           } catch {
+            if (ended) return stop("CONSENT_REVOKED");
+            guard();
             return uncertain("invalid-sample");
           }
+          guard();
           const assessed = assessClaim(
             sample,
             now.wall,

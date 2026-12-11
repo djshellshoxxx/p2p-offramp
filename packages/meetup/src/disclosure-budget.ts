@@ -4,7 +4,7 @@ import { readConsent, type LocationConsent, type ConsentScope } from './consent.
 import { assessClaim, parseClaim, type LocationClaim } from './location-claim.ts';
 import { blurMarker } from './blur.ts';
 import type { BlurredMarker } from './geohash.ts';
-import { DAY_MS, EPOCH_MS, bool, checkSignal, codeOf, data, failure, hex, integer, listenSignal, randomId, stop, success, vaultFailureCode, webCryptoFill,
+import { DAY_MS, EPOCH_MS, bool, checkSignal, codeOf, data, eventTargetAddListener, eventTargetRemoveListener, failure, hex, integer, listenSignal, randomId, stop, success, vaultFailureCode, webCryptoFill,
   type MeetupErrorCode, type MeetupResult, type RandomFill } from './shared.ts';
 import { decodeLedger, decodeMarkerRecord, LEDGER_RECORD_ID, MARKER_RECORD_ID, MAX_BUDGET_ENTRIES, MAX_LIFETIME_TRADES, payloadOf,
   type BudgetEntry, type Ledger, type MarkerRecord } from './budget-record.ts';
@@ -114,9 +114,10 @@ export function createDisclosureBudget(options: DisclosureBudgetOptions): Meetup
       // Own buffers and cancellation synchronously, before lease, consent or clock callbacks can revoke/reenter.
       if (active) { wipe(); return failure('CONFLICT'); }
       if (closed) { wipe(); return failure('LOCKED'); }
+      try { checkSignal(signal); } catch (error) { wipe(); return failure(codeOf(error)); }
       const job: Job = { controller: new AbortController(), buffers, consent, startedMono: 0, revision: 0, lastWall: 0, lock: undefined };
       active = job; let physicalStarted = false;
-      let unlistenExternal = () => {}, unlistenConsent = () => {};
+      let unlistenExternal = () => {}, unlistenConsent = () => {}, finishAbort: (() => void) | undefined;
       const admitted = (): void => {
         if (closed || active !== job) return stop('LOCKED');
         checkSignal(job.controller.signal); checkSignal(signal);
@@ -126,12 +127,12 @@ export function createDisclosureBudget(options: DisclosureBudgetOptions): Meetup
         const initialConsent = consent ? readConsent(consent, 'shareCoarse') : undefined;
         admitted(); const session = captured.current(); admitted(); if (!session) return stop('LOCKED');
         job.startedMono = integer(mono()); admitted(); job.lastWall = integer(wall()); admitted(); job.revision = session.revision;
-        let reason: MeetupErrorCode = 'CANCELLED', finishAbort!: () => void;
+        let reason: MeetupErrorCode = 'CANCELLED';
         const aborted = new Promise<MeetupResult<T>>(resolve => { finishAbort = () => { wipe(); resolve(failure(closed ? 'LOCKED' : reason)); }; });
         const onExternal = () => { reason = 'CANCELLED'; job.controller.abort(); };
         const onConsent = () => { reason = 'CONSENT_REVOKED'; job.controller.abort(); };
         const onTimeout = () => { reason = 'TIMEOUT'; job.controller.abort(); };
-        job.controller.signal.addEventListener('abort', finishAbort, { once: true });
+        Reflect.apply(eventTargetAddListener, job.controller.signal, ['abort', finishAbort!, { once: true }]);
         unlistenExternal = listenSignal(signal, onExternal);
         unlistenConsent = listenSignal(initialConsent?.signal, onConsent);
         const timer = setTimeout(onTimeout, BUDGET_OPERATION_MS); let entered = false, completed = false, output: T;
@@ -146,13 +147,23 @@ export function createDisclosureBudget(options: DisclosureBudgetOptions): Meetup
           guard(job, false); validateOutput?.(output); guard(job, false); return success(output);
         })
           .catch(error => failure<T>(codeOf(error, 'LEDGER_UNAVAILABLE'))).finally(() => {
-            wipe(); clearTimeout(timer); unlistenExternal(); unlistenConsent();
-            job.controller.signal.removeEventListener('abort', finishAbort); if (active === job) active = undefined;
+            wipe();
+            try { clearTimeout(timer); } catch { /* Cleanup stays non-throwing. */ }
+            try { unlistenExternal(); } catch { /* Cleanup stays non-throwing. */ }
+            try { unlistenConsent(); } catch { /* Cleanup stays non-throwing. */ }
+            if (finishAbort) { try { Reflect.apply(eventTargetRemoveListener, job.controller.signal, ['abort', finishAbort]); } catch { /* Cleanup stays non-throwing. */ } }
+            if (active === job) active = undefined;
           });
         physicalStarted = true;
         // Cancellation resolves promptly, but ignored native work retains the one physical slot until it drains.
         return await Promise.race([physical, aborted]);
-      } catch (error) { unlistenExternal(); unlistenConsent(); wipe(); return failure(codeOf(error)); }
+      } catch (error) {
+        try { unlistenExternal(); } catch { /* Cleanup stays non-throwing. */ }
+        try { unlistenConsent(); } catch { /* Cleanup stays non-throwing. */ }
+        if (finishAbort) { try { Reflect.apply(eventTargetRemoveListener, job.controller.signal, ['abort', finishAbort]); } catch { /* Cleanup stays non-throwing. */ } }
+        wipe();
+        return failure(codeOf(error));
+      }
       finally { if (!physicalStarted && active === job) active = undefined; }
     }
     async function synchronize(job: Job): Promise<void> {

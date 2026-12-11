@@ -260,3 +260,23 @@ test('a preflight callback that locks the vault immediately wipes owned raw byte
     } finally { Float64Array.from = originalFrom; }
   }
 });
+
+test('DisclosureBudget wipes buffers and unlocks active job even if EventTarget.prototype.removeEventListener throws', async t => {
+  const s = await setup(t), { cap } = s.consent();
+  const originalRemove = EventTarget.prototype.removeEventListener;
+  const originalFrom = Float64Array.from;
+  let captured;
+  EventTarget.prototype.removeEventListener = function () { throw new Error('tampered removeEventListener'); };
+  try {
+    Float64Array.from = function (...args) { captured = Reflect.apply(originalFrom, Float64Array, args); return captured; };
+    s.port.beforeWork = () => { throw new Error('transient port error'); };
+    fail(await s.budget.marker(cap, s.claim(cap)), 'LEDGER_UNAVAILABLE');
+    Float64Array.from = originalFrom;
+    assert.deepEqual([...captured], Array(7).fill(0));
+    s.port.beforeWork = undefined;
+    val(await s.budget.inspect());
+  } finally {
+    Float64Array.from = originalFrom;
+    EventTarget.prototype.removeEventListener = originalRemove;
+  }
+});

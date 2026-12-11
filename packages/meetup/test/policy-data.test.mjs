@@ -83,3 +83,25 @@ test("a newly allocated owned copy is wiped when its ownership callback closes s
   );
   assert.ok(bytes.every((v) => v === 0));
 });
+
+test("PolicyOwner.run wipes buffers and unlocks even when EventTarget.prototype.removeEventListener throws in finally", async () => {
+  const owner = createPolicyOwner(scope, () => true);
+  const bytes = new Uint8Array([4, 5, 6]);
+  const originalRemove = EventTarget.prototype.removeEventListener;
+  EventTarget.prototype.removeEventListener = function () {
+    throw new Error("tampered removeEventListener");
+  };
+  try {
+    const res = await owner.run(async () => {
+      owner.own(bytes);
+      return 42;
+    });
+    assert.deepEqual(res, { ok: true, value: 42 });
+    assert.ok(bytes.every((v) => v === 0));
+    const next = await owner.run(async () => 99);
+    assert.deepEqual(next, { ok: true, value: 99 });
+  } finally {
+    EventTarget.prototype.removeEventListener = originalRemove;
+    owner.close();
+  }
+});

@@ -71,31 +71,106 @@ export function distanceM(latA: number, lonA: number, latB: number, lonB: number
   const a = Math.sin(dLat / 2) ** 2 + Math.cos(latA * radians) * Math.cos(latB * radians) * Math.sin(dLon / 2) ** 2;
   return (2 * EARTH_RADIUS_M * Math.asin(Math.sqrt(Math.min(1, Math.max(0, a))))) || 0;
 }
-const abortSignalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
-const eventTargetAddListener = Object.getOwnPropertyDescriptor(EventTarget.prototype, 'addEventListener')!.value as (
+const nativeGetPrototypeOf = Object.getPrototypeOf;
+const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const nativeOwnKeys = Reflect.ownKeys;
+const nativeSignalPrototype = AbortSignal.prototype;
+const nativeEventTargetPrototype = EventTarget.prototype;
+const nativeObjectPrototype = Object.prototype;
+const abortSignalAborted = nativeGetOwnPropertyDescriptor(nativeSignalPrototype, 'aborted')!.get!;
+const nativeSignalAny = typeof (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any === 'function'
+  ? (AbortSignal as unknown as { any: (signals: AbortSignal[]) => AbortSignal }).any.bind(AbortSignal)
+  : undefined;
+export const eventTargetAddListener = nativeGetOwnPropertyDescriptor(nativeEventTargetPrototype, 'addEventListener')!.value as (
   this: EventTarget,
   type: string,
   listener: EventListenerOrEventListenerObject | null,
   options?: boolean | AddEventListenerOptions,
 ) => void;
-const eventTargetRemoveListener = Object.getOwnPropertyDescriptor(EventTarget.prototype, 'removeEventListener')!.value as (
+export const eventTargetRemoveListener = nativeGetOwnPropertyDescriptor(nativeEventTargetPrototype, 'removeEventListener')!.value as (
   this: EventTarget,
   type: string,
   listener: EventListenerOrEventListenerObject | null,
   options?: boolean | EventListenerOptions,
 ) => void;
-export function checkSignal(signal?: AbortSignal): void {
-  if (signal === undefined) return;
+// On Node 24.19.0 (pinned in .devcontainer/Dockerfile), AbortSignal stores state via internal Symbols
+// so AbortSignal.any([proxy]) and the aborted getter invoke Proxy traps instead of failing brand checks.
+// In browsers (where globalThis.process is absent) and Node >= 24.22, WebIDL/internal-slot brand checks
+// reject Proxy(AbortSignal) with zero trap hits; using getBuiltinModule avoids any static node:* import.
+const nativeIsProxy: ((value: unknown) => boolean) | undefined = (() => {
   try {
-    if (Reflect.apply(abortSignalAborted, signal, []) === true) return stop('CANCELLED');
-  } catch (error) { return stop(codeOf(error) === 'CANCELLED' ? 'CANCELLED' : 'INVALID_INPUT'); }
+    const ownData = (target: unknown, key: string): unknown => {
+      if (typeof target !== 'object' || target === null) return undefined;
+      const desc = nativeGetOwnPropertyDescriptor(target, key);
+      return desc && 'value' in desc ? desc.value : undefined;
+    };
+    const proc = (globalThis as { process?: unknown }).process;
+    const getBuiltin = ownData(proc, 'getBuiltinModule');
+    if (typeof getBuiltin !== 'function') return undefined;
+    const mod = Reflect.apply(getBuiltin, proc, ['node:util']);
+    const types = ownData(mod, 'types');
+    const isProxy = ownData(types, 'isProxy');
+    return typeof isProxy === 'function' ? (isProxy as (value: unknown) => boolean).bind(types) : undefined;
+  } catch { return undefined; }
+})();
+function signalAborted(signal?: AbortSignal): boolean {
+  if (signal === undefined) return false;
+  if (typeof signal !== 'object' || signal === null) return stop();
+  try {
+    if (nativeIsProxy) {
+      let current: object | null = signal;
+      let hops = 0;
+      while (current !== null) {
+        if (hops++ > 8 || nativeIsProxy(current)) return stop();
+        current = nativeGetPrototypeOf(current);
+      }
+    } else {
+      nativeSignalAny?.([signal]);
+    }
+    if (nativeGetPrototypeOf(signal) !== nativeSignalPrototype) return stop();
+    if (nativeGetPrototypeOf(nativeSignalPrototype) !== nativeEventTargetPrototype) return stop();
+    if (nativeGetPrototypeOf(nativeEventTargetPrototype) !== nativeObjectPrototype) return stop();
+    if (
+      nativeGetOwnPropertyDescriptor(signal, 'aborted') !== undefined ||
+      nativeGetOwnPropertyDescriptor(signal, 'reason') !== undefined ||
+      nativeGetOwnPropertyDescriptor(signal, 'constructor') !== undefined
+    ) return stop();
+    for (const key of nativeOwnKeys(signal)) {
+      if (typeof key !== 'symbol') continue;
+      const desc = nativeGetOwnPropertyDescriptor(signal, key);
+      if (desc && (!('value' in desc) || (nativeIsProxy && typeof desc.value === 'object' && desc.value !== null && nativeIsProxy(desc.value)))) {
+        return stop();
+      }
+    }
+    const aborted = Reflect.apply(abortSignalAborted, signal, []);
+    return typeof aborted === 'boolean' ? aborted : stop();
+  } catch { return stop(); }
+}
+export function checkSignal(signal?: AbortSignal): void {
+  if (signalAborted(signal)) return stop('CANCELLED');
 }
 export function listenSignal(signal: AbortSignal | undefined, listener: () => void): () => void {
   if (signal === undefined) return () => {};
+  let attached = false;
   try {
+    if (signalAborted(signal)) {
+      listener();
+      return () => {};
+    }
     Reflect.apply(eventTargetAddListener, signal, ['abort', listener, { once: true }]);
-    if (Reflect.apply(abortSignalAborted, signal, []) === true) listener();
-  } catch { return stop('INVALID_INPUT'); }
+    attached = true;
+    if (signalAborted(signal)) {
+      try { Reflect.apply(eventTargetRemoveListener, signal, ['abort', listener]); } catch { /* Cleanup stays non-throwing. */ }
+      attached = false;
+      listener();
+      return () => {};
+    }
+  } catch (error) {
+    if (attached) {
+      try { Reflect.apply(eventTargetRemoveListener, signal, ['abort', listener]); } catch { /* Cleanup stays non-throwing. */ }
+    }
+    return stop(codeOf(error));
+  }
   return () => {
     try { Reflect.apply(eventTargetRemoveListener, signal, ['abort', listener]); } catch { /* Cleanup stays non-throwing. */ }
   };
