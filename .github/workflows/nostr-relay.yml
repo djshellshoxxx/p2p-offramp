@@ -26,7 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           nak_bin="$RUNNER_TEMP/nak-v0.22.3-linux-amd64"
-          curl --fail --silent --show-error --location --retry 2 --max-time 120 \
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 2 --max-time 120 \
             --output "$nak_bin" \
             https://github.com/fiatjaf/nak/releases/download/v0.22.3/nak-v0.22.3-linux-amd64
           echo "2eb9a16f86c865275983459b2c705d22d5dfbcf527026a279449cbf204d164fe  $nak_bin" | sha256sum --check --status
