@@ -45,3 +45,137 @@ test('retired or absent owners cannot render consent, review or download control
     assert.doesNotMatch(html, /<button|<textarea/);
   }
 });
+
+test('non-safe-integer or prototype counts sanitize to 0 and JSON export textarea stays LTR', () => {
+  const polluted = Object.create({ home: 999 });
+  polluted.offers = -1;
+  polluted.trade = Number.NaN;
+  polluted.recovery = 1.5;
+  polluted.settings = '<script>alert(1)</script>';
+  const snapshot = Object.freeze({
+    enabled: true,
+    retired: false,
+    counts: polluted,
+    preview: Object.freeze({ text: '{\n  "format": "p2p-offramp/local-screen-counts/v1"\n}\n' }),
+  });
+  const controller = Object.freeze({
+    subscribe: () => () => {},
+    getSnapshot: () => snapshot,
+    optIn() {},
+    optOut() {},
+    clear() {},
+    reviewExport: () => snapshot.preview,
+    confirmExport: () => snapshot.preview.text,
+  });
+  const html = render(controller);
+  assert.deepEqual([...html.matchAll(/<td>([^<]*)<\/td>/g)].map(match => match[1]), ['0', '0', '0', '0', '0']);
+  assert.match(html, /<textarea[^>]*id="local-screen-counts-export"[^>]*dir="ltr"/);
+  assert.doesNotMatch(html, /999|NaN|-1|1\.5|<script/);
+});
+
+import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { build } from 'vite';
+
+const componentEntry = fileURLToPath(new URL('../src/ui/LocalScreenAnalytics.tsx', import.meta.url));
+const componentBundle = await build({
+  configFile: false,
+  logLevel: 'silent',
+  plugins: [{
+    name: 'local-screen-analytics-harness',
+    enforce: 'pre',
+    resolveId(id) {
+      if (id === 'react' || id === 'react/jsx-runtime') return '\0analytics-' + id;
+    },
+    load(id) {
+      if (id === '\0analytics-react') return ['useLayoutEffect', 'useState', 'useSyncExternalStore']
+        .map(name => `export const ${name} = (...args) => globalThis.hooks.${name}(...args);`).join('\n');
+      if (id === '\0analytics-react/jsx-runtime') return `
+        export const Fragment = Symbol.for('analytics.fragment');
+        export const jsx = (type, props) => ({ type, props: props ?? {} });
+        export const jsxs = jsx;`;
+    },
+  }],
+  build: { write: false, minify: false, lib: { entry: componentEntry, formats: ['iife'], name: 'localScreenAnalyticsBundle' } },
+});
+const bundleOutput = Array.isArray(componentBundle) ? componentBundle[0].output : componentBundle.output;
+assert.equal(bundleOutput.length, 1);
+const compiledComponent = bundleOutput[0].code;
+
+const findNodes = (node, pred) => Array.isArray(node)
+  ? node.flatMap(child => findNodes(child, pred))
+  : !node || typeof node !== 'object' ? []
+  : [...(pred(node) ? [node] : []), ...findNodes(node.props?.children, pred)];
+const textOf = node => Array.isArray(node) ? node.map(textOf).join('') : typeof node === 'string' || typeof node === 'number' ? String(node) : node?.props ? textOf(node.props.children) : '';
+
+test('download attaches rel=noopener noreferrer anchor to body, revokes URL, and alerts if confirmExport rejects', () => {
+  const { controller, observer } = createScreenCounts();
+  observer.commit('settings', true); controller.optIn();
+  const preview = controller.reviewExport();
+  assert.ok(preview);
+
+  const states = [], effects = [], appended = [], removed = [], revoked = [], clicked = [];
+  let stateAt = 0, effectAt = 0, dirty = true, tree = null;
+  const same = (a, b) => a && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+  const env = {
+    Blob,
+    URL: {
+      createObjectURL: () => 'blob:local-test-1',
+      revokeObjectURL: url => { revoked.push(url); },
+    },
+    document: {
+      body: { append(el) { el.inBody = true; appended.push(el); } },
+      createElement(tag) {
+        return {
+          tag, href: '', download: '', rel: '', inBody: false,
+          click() { clicked.push({ href: this.href, download: this.download, rel: this.rel, inBody: this.inBody }); },
+          remove() { this.inBody = false; removed.push(this); },
+        };
+      },
+    },
+    hooks: {
+      useState(init) {
+        const at = stateAt++;
+        if (!(at in states)) states[at] = typeof init === 'function' ? init() : init;
+        return [states[at], val => {
+          const next = typeof val === 'function' ? val(states[at]) : val;
+          if (!Object.is(next, states[at])) { states[at] = next; dirty = true; }
+        }];
+      },
+      useLayoutEffect(cb, deps) {
+        const at = effectAt++, prev = effects[at];
+        if (!prev || !same(prev.deps, deps)) effects[at] = { cb, deps, pending: true, stop: prev?.stop };
+      },
+      useSyncExternalStore(sub, get) {
+        env.hooks.useLayoutEffect(() => sub(() => { dirty = true; }), [sub]);
+        return get();
+      },
+    },
+  };
+  runInNewContext(compiledComponent, env);
+  const { LocalScreenAnalytics } = env.localScreenAnalyticsBundle;
+  const flush = (ctrl = controller) => {
+    for (let i = 0; i < 10 && dirty; i++) {
+      dirty = false; stateAt = effectAt = 0;
+      tree = LocalScreenAnalytics({ controller: ctrl, messages });
+      for (const eff of effects) if (eff.pending) { eff.pending = false; eff.stop?.(); eff.stop = eff.cb(); }
+    }
+    return tree;
+  };
+  flush();
+  findNodes(tree, n => n.props?.id === 'local-screen-counts-download')[0].props.onClick();
+  assert.deepEqual(clicked, [{ href: 'blob:local-test-1', download: 'p2p-offramp-screen-counts.json', rel: 'noopener noreferrer', inBody: true }]);
+  assert.equal(appended.length, 1);
+  assert.equal(removed.length, 1);
+  assert.deepEqual(revoked, ['blob:local-test-1']);
+
+  // If confirmExport rejects while preview is still mounted, alert must render.
+  const staleRejectingController = { ...controller, confirmExport: () => null };
+  dirty = true;
+  flush(staleRejectingController);
+  findNodes(tree, n => n.props?.id === 'local-screen-counts-download')[0].props.onClick();
+  flush(staleRejectingController);
+  const alerts = findNodes(tree, n => n.props?.role === 'alert').map(textOf);
+  assert.deepEqual(alerts, [messages.exportUnavailable]);
+});
+

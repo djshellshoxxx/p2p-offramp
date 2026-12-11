@@ -1,7 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { AppServices, RuntimeErrorCode } from '../app-services.ts';
 import { messages as m } from './messages.ts';
-import { localeStore } from './locale/runtime.ts';
+import { localeStore, mergeMessageViews, messageGroup } from './locale/runtime.ts';
+import { LocalScreenAnalytics } from './LocalScreenAnalytics.tsx';
+import { useScreenCounts } from './use-screen-counts.ts';
 import { errorMessage, isProfileId, parseRoute } from './routes.ts';
 import { Home, Recovery, Settings, UnavailablePage, pageTitle } from './Pages.tsx';
 import { createTradeDraftController, type TradeDraftController } from '../trade/draft-controller.ts';
@@ -11,23 +13,30 @@ import type { Diagnostics } from '../../../../packages/diagnostics/index.ts';
 import { QrPanel } from './QrPanel.tsx';
 import type { AssetUpdateController } from '../../../../packages/security/update-view.ts';
 
+import type { SettingsEndpointSource } from './PrivacyStatusPanel.tsx';
+
 const locked = Object.freeze({ state: 'locked' as const });
 const noSubscription = () => () => {};
 const lockedSnapshot = () => locked;
 const noScope = () => 0;
 const links = ['home', 'offers', 'recovery', 'settings'] as const;
+const screenCountMessages = mergeMessageViews(messageGroup('analytics'), { categoryLabels: messageGroup('analyticsCategories') });
 type Command = 'lock' | 'status';
 
 export interface AppProps {
   readonly services: AppServices | null; readonly starting?: boolean; readonly startupError?: string | undefined;
   /** Local terms review session; encrypted save/load use its injected session-bound persistence port. */
   readonly trade?: TradeReviewController | null;
+  /** Optional, read-only observations owned by one open selection. */
+  readonly privacyEndpoints?: SettingsEndpointSource | null;
   readonly diagnostics?: Diagnostics | null;
   /** Optional trusted composition only; the default entry supplies no updater. */
   readonly updates?: AssetUpdateController | null;
+  /** Display-only hosting address derived from the actual main entry, never the current route. */
+  readonly appLink?: string | null;
 }
 
-export function App({ services, starting = false, startupError, trade = null, diagnostics = null, updates = null }: AppProps) {
+export function App({ services, starting = false, startupError, trade = null, diagnostics = null, privacyEndpoints = null, updates = null, appLink = null }: AppProps) {
   const tradeSnapshot = useTradeReview(trade);
   const [drafts, setDrafts] = useState<TradeDraftController | null>(null);
   useEffect(() => {
@@ -49,6 +58,7 @@ export function App({ services, starting = false, startupError, trade = null, di
   const [restoredProfileId, setRestoredProfileId] = useState('');
   const current = useSyncExternalStore(services?.subscribe ?? noSubscription, services?.getSnapshot ?? lockedSnapshot, lockedSnapshot);
   const scope = useSyncExternalStore(services?.subscribe ?? noSubscription, services?.selectionScope ?? noScope, noScope);
+  const screenCounts = useScreenCounts(services, scope, route.page === 'unknown' ? null : route.page);
   // Reviews loaded from a profile belong to that selection only: any lock, unlock or switch clears them.
   // Layout effect: a locked or switched profile's loaded reviews are dropped before the browser paints, not one frame later.
   useLayoutEffect(() => { trade?.forgetSaved(); }, [trade, scope]);
@@ -124,9 +134,10 @@ export function App({ services, starting = false, startupError, trade = null, di
           route.page === 'recovery' ? <><Recovery services={services} onOpenRestored={id => {
             if (!isProfileId(id)) return;
             setRestoredProfileId(id); window.location.hash = '#/home';
-          }} /><QrPanel services={services} trade={trade} scope={scope} /></> : route.page === 'settings' ? <Settings diagnostics={diagnostics} services={services} scope={scope} updates={updates} /> :
+          }} /><QrPanel services={services} trade={trade} scope={scope} /></> : route.page === 'settings' ? <Settings endpoints={privacyEndpoints} diagnostics={diagnostics} services={services} scope={scope} updates={updates} appLink={appLink} /> :
           route.page === 'offers' ? <OffersPage trade={trade} store={store} drafts={drafts} /> : route.page === 'trade' ? <TradePage trade={trade} localId={route.localId} store={store} /> :
           <UnavailablePage page={route.page} />}
+        {route.page === 'settings' ? <LocalScreenAnalytics controller={screenCounts} messages={screenCountMessages} /> : null}
       </main>
       <footer>{m.footer}</footer>
     </div>

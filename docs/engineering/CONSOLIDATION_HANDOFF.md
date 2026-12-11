@@ -1,3 +1,22 @@
+# Settings endpoint details
+
+[PR #291](https://github.com/djshellshoxxx/p2p-offramp/pull/291) implements the Settings gap recorded by [the #245 coordinator](https://github.com/djshellshoxxx/p2p-offramp/pull/245). The [consolidation ledger](../consolidation/LEDGER.md) identifies both recovery refs and each milestone. The shipping offline composition supplies no endpoint observations. A trusted composition can bind a read-only port to one service instance and selection generation. The user must reveal origins while that selection is unlocked. Hiding, locking, changing the selection or leaving Settings removes the disclosure. The UI makes no endpoint probe.
+
+| Verification | Observed result |
+| --- | --- |
+| Node 24.22.3, four TypeScript projects | All four passed again on `632d9295f2a2b3f424338a46c086d96d256d17c7`. |
+| Domain, details, panel and locale regressions | 33 passed, zero skipped on `632d9295f2a2b3f424338a46c086d96d256d17c7`. The empty-authority case first failed against the pre-fix reader, which reported the malformed input as observed. |
+| Chromium 158.0.8127.0, real App and Settings with a synthetic endpoint source | The endpoint acceptance section from `2614328ce0e939c27e1ab33c2d5835a700534021` passed in isolation. It checked mask/reveal, normalized values, expiry, revocation, observer exhaustion, replacement, lock/rebind and unmount. It observed zero requests, WebSockets and monitored storage operations, and no endpoint markers in console messages. |
+| Full Node suite, `632d9295f2a2b3f424338a46c086d96d256d17c7` | `npm test`: 2,518 passed, zero failed and one existing Foundry-dependent skip. The two earlier failures in Solana replay and relay exchange passed their 25-test rerun and the full suite. |
+| Full locale/Settings and emitted web browser suites | Chrome Headless Shell 156.0.8078.4 passed all seven `test:locale:browser` checks on `2614328ce0e939c27e1ab33c2d5835a700534021`, including the open, hidden, locked and replaced states with zero unexpected requests. `test:web:browser` passed on `632d9295f2a2b3f424338a46c086d96d256d17c7`. Touch was emulated; the locale runner reported CSS reflow coverage for 400% zoom. |
+| Build and repository checks | Production build, 58 build-policy tests, 57 tooling tests, governance, documentation, static boundaries, spec inventory, formal-unit, CLI acceptance, diagnostics and fuzz suites passed. |
+| Python 3.12.14 with hash-pinned oracle | All 32 spec tests passed during this integration. Spec inventory, import boundaries and build-policy checks also passed locally. |
+| Independent code and privacy review | `1f96c80323aa9458246ad10142156e9422144b73` resolved both findings: reject an empty literal URL authority before normalization and use the selected catalog for channel headings. Independent re-review found no open issues in `0b7ef75a97c9b21d551b596393abe81557cbdec3` or the test clock follow-up. |
+
+The general vault browser suite passed its IndexedDB, runtime and content-policy sections locally. Its separate abrupt-kill/reopen case timed out launching a persistent browser context. The subsequent two-tab lifecycle test passed independently. A full Chrome binary also encountered a local singleton-socket restriction. Hosted browser and native jobs remain the acceptance evidence for their respective lanes. Exact-target checks and the standalone D8 CodeRabbit or Qodo review are tracked on [the PR](https://github.com/djshellshoxxx/p2p-offramp/pull/291/checks). ReleaseEnabled=0. The feature adds no provider, release configuration, telemetry or storage.
+
+---
+
 ## 2026-11-29 UTC — Generation 10: resolve the documentation preflight integration conflict
 
 Main `a8dec242a647f33bd4d64be03d38fb1e147d0dcc`; previous coordinator head `4b2f89920a554387400edba1231545000e6d87c4`.
@@ -1857,6 +1876,49 @@ Latest exact `main`: `01f6f4feca051d68de24a04299cd3bb444bce40c`. This session ch
 - **Release:** `ReleaseEnabled=0`, default activation and deployment still prohibited. No real-funds readiness claimed.
 
 See [consolidation master](BRANCH_CONSOLIDATION_MASTER.md), [feature tracker](FEATURE_COMPLETION_TRACKER.md), and [exact-source test report](CONSOLIDATION_TEST_RESULTS.md). The older reports below are preserved as historical, source-pinned context rather than current release or merge approval.
+
+---
+
+# Current consolidation checkpoint — generation 30 (2026-11-20 UTC)
+
+**Generic app address sharing now reaches Settings through the ordinary offline
+entry.** Frozen combined source `3bfb7761b6ec430c8e437d117ec31007503f0d12`,
+tree `b46873509b64467338978820a6469de7fffdc619`, passed **2,581/2,581 tests**
+with zero other outcomes and all six additional qualification commands.
+Independent source and composition reviews accepted the exact source and
+retained artifacts without findings. Four production files connect the actual
+main module URL to the existing helper and sharing panel; two test files are added.
+All 1,028 non-documentation entries match the reviewed author source. Existing
+helper/clipboard behavior, native dispatch and authority remain unchanged.
+This closes generic ID-free sharing, not the wider referral roadmap.
+
+Generation 29 is now published as
+[PR237](https://github.com/djshellshoxxx/p2p-offramp/pull/237), head
+`33232f62dc9cd250528ef3eb0313c0c319d99495`, tree
+`452b08d0c279a82ea3076371723a2dbd12ef9596`, targeting PR236's branch.
+Generation 30 is a separate unpublished follow-up above that exact parent.
+**Keep PR236 frozen as the main-target aggregate for PR233–235.** Its guarded
+merge and main/tree/ancestry readback precede reconciliation of the contained
+PRs; preserve their branches. Older sequential merge instructions remain
+superseded. After parent merges, retarget/reconcile children to actual main and
+refresh applicable source/target acceptance.
+
+Standalone G30 is D8 Tier B: applicable hosted checks and a
+**CodeRabbit-or-Qodo pass with findings answered** remain required alongside
+the completed independent review. Local qualification and identical Worker
+bytes do not substitute for those gates. Native preparation was build-only;
+browser, device and operating-system clipboard acceptance remain unclaimed.
+`ReleaseEnabled=0` and existing trust boundaries remain fixed.
+
+Read the [generation 30 handoff](CONTINUATION_GENERATION30_20261120.md),
+[combined receipt](qualification-generation30.json),
+[retained-log index](retained-logs-generation30.json) and
+[independent composition supplement](GENERIC_APP_SHARE_COMPOSITION_REVIEW_GENERATION30_20261120.md).
+The handoff records source/evidence identities, dated pending PR236/237
+observations and historical suffix hashes. G31 startup compatibility has
+separate author/reviewer ownership and no completion claim. Optional PR224–232
+and audits184–186 remain independently owned. All earlier bytes below remain
+historical evidence, including older publication-pending statements.
 
 ---
 

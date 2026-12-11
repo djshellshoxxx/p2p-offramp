@@ -1,0 +1,247 @@
+name: Devcontainer lab
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - '.devcontainer/**'
+      - '.github/workflows/devcontainer.yml'
+      - '.gitignore'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
+      - 'apps/web/tsconfig.*.json'
+      - 'apps/web/vite.config.ts'
+      - 'apps/web/index.html'
+      - 'apps/web/scripts/**'
+      - 'apps/web/src/testnet/sepolia-network.ts'
+      - 'contracts/evm/foundry.toml'
+      - 'contracts/evm/abi/BasicEscrow.json'
+      - 'contracts/evm/test/BasicEscrow.t.sol'
+      - 'contracts/solana/vectors/**'
+      - 'contracts/solana/idl/**'
+      - 'contracts/solana/localnet/fixtures/**'
+      - 'docs/execution/assurance/**'
+      - 'packages/domain/test/fixtures/local-evm-scenario/**'
+      - 'packages/wallet/src/evm-terms.ts'
+      - 'scripts/lab/**'
+      - 'scripts/lib/is-main.mjs'
+      - 'scripts/lib/optional-packages.mjs'
+      - 'scripts/sepolia/lib.mjs'
+      - 'scripts/test-support/**'
+      - 'scripts/check-import-boundaries.mjs'
+      - 'scripts/verify-web-artifact.mjs'
+      - 'scripts/check-npm-registry-signatures.mjs'
+      - 'scripts/research/**'
+      - 'scripts/tests/**'
+      - 'apps/web/src/**'
+      - 'packages/**'
+  workflow_dispatch:
+# Cancel superseded runs of the same workflow and ref (first-party feature, no new actions).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  devcontainer:
+    name: Build and qualify foundation lab
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, official ref checked 2026-10-24
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Build devcontainer image
+        env:
+          DOCKER_BUILDKIT: '1'
+        run: docker build --progress=plain -f .devcontainer/Dockerfile -t p2p-offramp-lab:ci .devcontainer
+
+      - name: Verify non-root container environment and pinned toolchain
+        run: |
+          set -euo pipefail
+          docker run --rm p2p-offramp-lab:ci node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { execFileSync } from "node:child_process";
+            import { lstatSync, readdirSync } from "node:fs";
+            import { dirname, isAbsolute, join } from "node:path";
+
+            assert.equal(process.getuid(), 1000, "container must run as uid 1000");
+            assert.equal(process.getgid(), 1000, "container must run as gid 1000");
+            const idOut = execFileSync("id", { encoding: "utf8" }).trim();
+            assert.ok(idOut.includes("uid=1000(node)"), `unexpected id output: ${idOut}`);
+
+            const nodeVersion = execFileSync("node", ["-v"], { encoding: "utf8" }).trim();
+            assert.equal(nodeVersion, "v24.19.0", `unexpected node version: ${nodeVersion}`);
+            const npmVersion = execFileSync("npm", ["-v"], { encoding: "utf8" }).trim();
+            assert.equal(npmVersion, "11.17.0", `unexpected npm version: ${npmVersion}`);
+
+            assert.equal(process.env.FOUNDRY_OFFLINE, "true", "FOUNDRY_OFFLINE must be true");
+            const foundryBin = process.env.FOUNDRY_BIN;
+            const foundrySolc = process.env.FOUNDRY_SOLC;
+            assert.ok(foundryBin && isAbsolute(foundryBin), `FOUNDRY_BIN must be an absolute path: ${foundryBin}`);
+            assert.ok(foundrySolc && isAbsolute(foundrySolc), `FOUNDRY_SOLC must be an absolute path: ${foundrySolc}`);
+
+            const forgePathOut = execFileSync("forge", ["--version"], { encoding: "utf8" });
+            assert.ok(forgePathOut.includes("1.5.1"), `unexpected PATH forge version: ${forgePathOut}`);
+            const forgeBinOut = execFileSync(join(foundryBin, "forge"), ["--version"], { encoding: "utf8" });
+            assert.ok(forgeBinOut.includes("1.5.1"), `unexpected FOUNDRY_BIN/forge version: ${forgeBinOut}`);
+            const castPathOut = execFileSync("cast", ["--version"], { encoding: "utf8" });
+            assert.ok(castPathOut.includes("1.5.1"), `unexpected PATH cast version: ${castPathOut}`);
+
+            const solcOut = execFileSync(foundrySolc, ["--version"], { encoding: "utf8" });
+            assert.ok(solcOut.includes("0.8.30"), `unexpected solc version: ${solcOut}`);
+
+            const foundryParent = dirname(foundryBin);
+            for (const target of [foundryParent, foundryBin, ...readdirSync(foundryBin).map(name => join(foundryBin, name))]) {
+              const info = lstatSync(target);
+              assert.equal(info.mode & 0o002, 0, `${target} must not be world-writable`);
+              assert.equal(info.mode & 0o020, 0, `${target} must not be group-writable`);
+            }
+          '
+
+      - name: Run foundation lab inside devcontainer
+        id: lab-run
+        run: |
+          set -euo pipefail
+          lab_work="$(mktemp -d "${RUNNER_TEMP}/p2p-lab-work.XXXXXX")"
+          chmod 1777 "$lab_work"
+          echo "work_dir=$lab_work" >> "$GITHUB_OUTPUT"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/src:ro" \
+            -v "${lab_work}:/work" \
+            -w /work \
+            p2p-offramp-lab:ci \
+            sh -eu -c '
+              mkdir -p /work/repo
+              cp -a /src/. /work/repo/
+              cd /work/repo
+              npm ci --ignore-scripts
+              node --import ./scripts/test-support/register-tsx.mjs scripts/lab/run.mjs foundation
+            '
+
+      - name: Verify generated foundation lab evidence
+        env:
+          LAB_WORK_DIR: ${{ steps.lab-run.outputs.work_dir }}
+        run: |
+          set -euo pipefail
+          expected_commit="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
+          docker run --rm \
+            -v "${LAB_WORK_DIR}:/work:ro" \
+            -w /work/repo \
+            -e "EXPECTED_COMMIT=${expected_commit}" \
+            p2p-offramp-lab:ci \
+            node --import ./scripts/test-support/register-tsx.mjs --input-type=module -e '
+              import assert from "node:assert/strict";
+              import { createHash } from "node:crypto";
+              import { readdirSync, readFileSync } from "node:fs";
+              import { join } from "node:path";
+              import { LAB_COMMANDS } from "./scripts/lab/run.mjs";
+
+              const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
+              const expectedCommit = process.env.EXPECTED_COMMIT;
+              assert.match(expectedCommit ?? "", /^[a-f0-9]{40}$/, "EXPECTED_COMMIT must be a 40-char SHA");
+
+              const entries = readdirSync("dist-lab").filter(name => name.startsWith("foundation-"));
+              assert.equal(entries.length, 1, `expected 1 foundation-* directory, found: ${entries.join(", ")}`);
+              const dir = join("dist-lab", entries[0]);
+
+              const recipe = JSON.parse(readFileSync(join(dir, "recipe.json"), "utf8"));
+              const run = JSON.parse(readFileSync(join(dir, "run.json"), "utf8"));
+
+              assert.equal(recipe.sourceCommit, expectedCommit, "recipe.sourceCommit must match checked-out HEAD");
+              assert.equal(recipe.sourceDirty, false, "recipe.sourceDirty must be false");
+              assert.equal(run.mode, "foundation", "run.mode must be foundation");
+              assert.equal(run.qualification, "local-fake-funds-only", "run.qualification must be local-fake-funds-only");
+              assert.equal(run.sourceDirty, false, "run.sourceDirty must be false");
+              assert.equal(run.sourceCommit, expectedCommit, "run.sourceCommit must match checked-out HEAD");
+              assert.equal(run.recipeSha256, sha256(JSON.stringify(recipe)), "run.recipeSha256 must bind recipe.json");
+
+              const expectedCommands = LAB_COMMANDS.foundation.map(([cmd, args]) => [cmd, ...args]);
+              assert.ok(Array.isArray(run.results) && run.results.length === expectedCommands.length, `expected ${expectedCommands.length} steps, found ${run.results?.length}`);
+              assert.deepEqual(run.results.map(step => step.command), expectedCommands, "run.results commands must match LAB_COMMANDS.foundation");
+
+              for (const step of run.results) {
+                assert.equal(step.exitCode, 0, `${step.command.join(" ")} exited with ${step.exitCode}`);
+                assert.equal(step.bounded, true, `${step.report} was not bounded`);
+                assert.equal(step.timedOut, false, `${step.report} timed out`);
+                assert.equal(step.cancelled, false, `${step.report} was cancelled`);
+                const logBytes = readFileSync(join(dir, step.report));
+                assert.equal(sha256(logBytes), step.logSha256, `${step.report} SHA-256 mismatch`);
+              }
+
+              const testLog = readFileSync(join(dir, "command-2.log"), "utf8");
+              const skipSummaries = [...testLog.matchAll(/^(?:ℹ skipped|# skip) (\d+)\s*$/gm)];
+              assert.ok(skipSummaries.length > 0, "expected node --test skip summary in command-2.log");
+              for (const match of skipSummaries) {
+                assert.equal(match[1], "0", `expected 0 skipped tests, found: ${match[0]}`);
+              }
+              assert.equal(/^(?:﹣|not ok |ok ).*#\s*SKIP\b/m.test(testLog), false, "command-2.log reported a skipped test");
+
+              console.log(JSON.stringify({ dir, sourceCommit: run.sourceCommit, qualification: run.qualification, sourceDirty: run.sourceDirty, passed: run.results.length, skippedTests: 0 }));
+            '
+
+      - name: Emit bounded foundation lab failure summary
+        if: failure() && steps.lab-run.outputs.work_dir != ''
+        env:
+          LAB_WORK_DIR: ${{ steps.lab-run.outputs.work_dir }}
+        run: |
+          set -euo pipefail
+          if [ -d "$LAB_WORK_DIR" ]; then
+            docker run --rm \
+              -v "${LAB_WORK_DIR}:/work:ro" \
+              -w /work/repo \
+              p2p-offramp-lab:ci \
+              node --input-type=module -e '
+                import { existsSync, readdirSync, readFileSync } from "node:fs";
+                import { join } from "node:path";
+
+                const entries = existsSync("dist-lab")
+                  ? readdirSync("dist-lab").filter(name => name.startsWith("foundation-"))
+                  : [];
+                if (entries.length === 0) {
+                  console.log(JSON.stringify({ dir: null, note: "no foundation-* directory created" }));
+                  process.exit(0);
+                }
+                for (const entry of entries) {
+                  const dir = join("dist-lab", entry);
+                  try {
+                    const run = JSON.parse(readFileSync(join(dir, "run.json"), "utf8"));
+                    const summary = {
+                      dir,
+                      sourceCommit: run.sourceCommit,
+                      sourceDirty: run.sourceDirty,
+                      recipeSha256: run.recipeSha256,
+                      results: Array.isArray(run.results)
+                        ? run.results.map((step, index) => ({
+                            index,
+                            command: step.command,
+                            exitCode: step.exitCode,
+                            bounded: step.bounded,
+                            timedOut: step.timedOut,
+                            cancelled: step.cancelled,
+                            logSha256: step.logSha256,
+                          }))
+                        : [],
+                    };
+                    console.log(JSON.stringify(summary));
+                  } catch (error) {
+                    console.log(JSON.stringify({ dir, error: error instanceof Error ? error.name : "READ_ERROR" }));
+                  }
+                }
+              '
+          fi
+
+      - name: Clean up isolated lab workspace
+        if: always() && steps.lab-run.outputs.work_dir != ''
+        env:
+          LAB_WORK_DIR: ${{ steps.lab-run.outputs.work_dir }}
+        run: |
+          set -euo pipefail
+          if [ -d "$LAB_WORK_DIR" ]; then
+            docker run --rm -v "${LAB_WORK_DIR}:/work" p2p-offramp-lab:ci rm -rf /work/repo
+            rmdir "$LAB_WORK_DIR"
+          fi
