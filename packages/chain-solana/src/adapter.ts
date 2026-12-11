@@ -12,9 +12,12 @@
  * signature, so `signed` maps to `prepared` without it: lossy); the finalized slot and error label (lossy);
  * `walletGeneration` has no Solana meaning (written as 0).
  *
- * Import (`fromLaneAIntent`) never trusts a stored terminal label: a marked record comes back `unknown` and is
- * reconciled from chain state, a signed-but-unmarked one comes back `signed` (possibly sent), a V1 record has no
- * provenance (origin UNKNOWN_ORIGIN, so it is never this profile's own never-sent preparation).
+ * Import (`fromLaneAIntent`) never trusts a stored terminal label for signed transactions: a marked record comes
+ * back `unknown` and is reconciled from chain state, a signed-but-unmarked one comes back `signed` (possibly sent),
+ * an unmarked V2 `failed`/`expired` record without a signature (`sendMarkedAt: null, signature: null`) was never
+ * signed or broadcast so it comes back `cancelled`/`dropped` (preserving the 1-open-intent-per-trade and
+ * `replacementOf` invariants), and a V1 record has no provenance (origin UNKNOWN_ORIGIN, so it is never this
+ * profile's own never-sent preparation).
  */
 import { createCoreError, createOperationId } from '../../domain/index.ts';
 import { parseIntent, type CoreResult, type Intent, type IntentV2 } from '../../schemas/index.ts';
@@ -89,9 +92,16 @@ function preparedRequest(input: string): Record<string, unknown> {
 }
 function importedState(intent: Intent, signature: string | null, marker: number | null): SolanaIntentState {
   if (intent.state === 'prepared') return signature === null && marker === null ? 'prepared' : fail('INVALID_INPUT');
-  // A marked Solana intent without its signature can be settled only by expiry; the shared journal cannot write the
-  // signature with the marker today (Needs Lane A), so such a record is refused rather than misread.
-  if (signature === null) return fail('UNSUPPORTED_PROVIDER');
+  // A marked (or V1) Solana intent without its signature cannot be reconciled by signature today (Needs Lane A),
+  // so it is refused. Unmarked V2 failed/expired intents with null signature were never signed or sent, so they
+  // re-import as terminal `cancelled`/`dropped` (preserving the 1-open-intent-per-trade and replacementOf rules).
+  if (signature === null) {
+    if (intent.version === 2 && marker === null) {
+      if (intent.state === 'failed') return 'cancelled';
+      if (intent.state === 'expired') return 'dropped';
+    }
+    return fail('UNSUPPORTED_PROVIDER');
+  }
   return marker === null ? 'signed' : 'unknown';
 }
 
