@@ -172,10 +172,18 @@ test('store-owner callback reentry is denied and revocation retires the viewing 
   fail(await s.service.comparePages(s.view, SPEND, requestFor(), source, store), 'LOCKED');
   assert.equal(calls, 1); fail(s.service.recipientMetaAddress(s.view, SPEND), 'LOCKED'); assert.equal(s.storage.writes, 2);
 });
-test('intrinsic AbortSignal methods ignore hostile own listener methods without invoking them', async t => {
-  const s = await setup(t), abort = new AbortController(); let called = 0;
+test('intrinsic AbortSignal methods ignore hostile own listener methods without invoking them and reject Proxy signals', async t => {
+  const s = await setup(t), abort = new AbortController(); let called = 0, trapHits = 0;
   Object.defineProperties(abort.signal, { addEventListener: { get() { called++; throw Error('secret error'); } }, removeEventListener: { get() { called++; throw Error('secret error'); } } });
   val(await s.run(requestFor(), { async readOfflinePage(q) { return pageFor(q, []); } }, abort.signal)); assert.equal(called, 0);
+  const countHandler = new Proxy({}, { get(_, trapName) { return (...args) => { trapHits++; return Reflect[trapName](...args); }; } });
+  const baseSig = new AbortController().signal;
+  const directProxy = new Proxy(baseSig, countHandler);
+  let reads = 0;
+  const noReadSource = { async readOfflinePage(q) { reads++; return pageFor(q, []); } };
+  fail(await s.run(requestFor(), noReadSource, directProxy), 'INVALID_INPUT');
+  fail(await s.run(requestFor(), noReadSource, Object.create(directProxy)), 'INVALID_INPUT');
+  assert.equal(trapHits, 0); assert.equal(reads, 0);
 });
 test('ambiguous storage completion is never reported as successful or rolled back by the model', async t => {
   const s = await setup(t); s.storage.afterWrite = () => { throw new VaultStorageError('STORAGE_UNAVAILABLE'); };
