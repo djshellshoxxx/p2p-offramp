@@ -307,3 +307,80 @@ test('revoked Proxy handles normalize to INVALID_INPUT with zero vault calls', a
   }
   assert.equal(vaultCalls, 0);
 });
+test('malformed, Proxy, prototype-Proxy, revoked Proxy and own-accessor AbortSignals fail INVALID_INPUT without trapping or stranding LocalGate, while frozen and AbortSignal.any signals work', async t => {
+  const s = await setup(t), { manager } = reminders(t, s);
+  let vaultCalls = 0, trapHits = 0;
+  const commit = s.vault.commit.bind(s.vault), list = s.vault.list.bind(s.vault);
+  s.vault.commit = (...args) => { vaultCalls++; return commit(...args); };
+  s.vault.list = (...args) => { vaultCalls++; return list(...args); };
+
+  const throwingTraps = {
+    get() { trapHits++; throw { code: 'BROADCAST_UNKNOWN' }; },
+    getOwnPropertyDescriptor() { trapHits++; throw { code: 'BROADCAST_UNKNOWN' }; },
+    getPrototypeOf() { trapHits++; throw { code: 'BROADCAST_UNKNOWN' }; },
+  };
+  const setProtoSig = new AbortController().signal;
+  Object.setPrototypeOf(setProtoSig, new Proxy(AbortSignal.prototype, throwingTraps));
+  const revocable = Proxy.revocable(new AbortController().signal, throwingTraps);
+  revocable.revoke();
+  const ownAborted = new AbortController().signal;
+  Object.defineProperty(ownAborted, 'aborted', { get() { trapHits++; return false; } });
+  const symbolTrapProxy = new Proxy(new AbortController().signal, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'symbol') { trapHits++; throw { code: 'BROADCAST_UNKNOWN' }; }
+      return Reflect.get(target, prop, receiver);
+    },
+    set(target, prop, value, receiver) {
+      if (typeof prop === 'symbol') { trapHits++; throw { code: 'BROADCAST_UNKNOWN' }; }
+      return Reflect.set(target, prop, value, receiver);
+    },
+  });
+
+  for (const badSignal of [
+    new Proxy(new AbortController().signal, throwingTraps),
+    Object.create(new Proxy(AbortSignal.prototype, throwingTraps)),
+    setProtoSig,
+    Object.create(new AbortController().signal),
+    revocable.proxy,
+    ownAborted,
+    symbolTrapProxy,
+  ]) {
+    fail(await manager.load(badSignal), 'INVALID_INPUT');
+  }
+  assert.equal(trapHits, 0);
+  assert.equal(vaultCalls, 0);
+  assert.equal(val(await manager.load()), null);
+
+  assert.equal(val(await manager.load(Object.freeze(new AbortController().signal))), null);
+  fail(await manager.load(Object.freeze(AbortSignal.abort())), 'CANCELLED');
+  const ac = new AbortController();
+  const anySig = AbortSignal.any([ac.signal]);
+  assert.equal(val(await manager.load(anySig)), null);
+  ac.abort();
+  fail(await manager.load(anySig), 'CANCELLED');
+});
+test('requireVault rejects malformed, accessor-trapped and revoked-Proxy vaults with INVALID_INPUT without invoking accessors', async t => {
+  const s = await setup(t);
+  let getterHits = 0;
+  const accessorVault = {
+    get captureSession() { getterHits++; throw { code: 'BROADCAST_UNKNOWN' }; },
+    create: s.vault.create.bind(s.vault),
+    unlock: s.vault.unlock.bind(s.vault),
+    commit: s.vault.commit.bind(s.vault),
+    list: s.vault.list.bind(s.vault),
+    lock: s.vault.lock.bind(s.vault),
+    lockAll: s.vault.lockAll.bind(s.vault),
+  };
+  const revocableVault = Proxy.revocable(s.vault, {});
+  revocableVault.revoke();
+  for (const badVault of [
+    null,
+    {},
+    accessorVault,
+    new Proxy(s.vault, { get() { getterHits++; throw { code: 'BROADCAST_UNKNOWN' }; } }),
+    revocableVault.proxy,
+  ]) {
+    fail(createSweepReminders({ vault: badVault, session: s.session, scope, isCurrent: () => true, clock: clock().port }), 'INVALID_INPUT');
+  }
+  assert.equal(getterHits, 0);
+});

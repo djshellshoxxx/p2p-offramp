@@ -222,3 +222,93 @@ test('cancel during decoy list phase after openingPrefs lease registration keeps
   fail(await pending, 'LOCKED');
   assert.equal(c.inspect().phase, 'closed');
 });
+test('malformed, Proxy, prototype-Proxy, revoked Proxy and own-accessor AbortSignals fail INVALID_INPUT without trapping or stranding LocalGate, while frozen and AbortSignal.any signals work', async t => {
+  const s = await setup(t), c = controller(t, s);
+  let trapHits = 0;
+  const throwingTraps = {
+    get() { trapHits++; throw { code: 'BROADCAST_UNKNOWN' }; },
+    getOwnPropertyDescriptor() { trapHits++; throw { code: 'BROADCAST_UNKNOWN' }; },
+    getPrototypeOf() { trapHits++; throw { code: 'BROADCAST_UNKNOWN' }; },
+    has() { trapHits++; throw { code: 'BROADCAST_UNKNOWN' }; },
+  };
+  const realSig = new AbortController().signal;
+  const directProxy = new Proxy(realSig, throwingTraps);
+  const protoProxyCreate = Object.create(new Proxy(AbortSignal.prototype, throwingTraps));
+  const setProtoSig = new AbortController().signal;
+  Object.setPrototypeOf(setProtoSig, new Proxy(AbortSignal.prototype, throwingTraps));
+  const derivedFromReal = Object.create(realSig);
+  const revocable = Proxy.revocable(new AbortController().signal, throwingTraps);
+  revocable.revoke();
+
+  const ownAborted = new AbortController().signal;
+  Object.defineProperty(ownAborted, 'aborted', { get() { trapHits++; return false; } });
+  const ownReason = new AbortController().signal;
+  Object.defineProperty(ownReason, 'reason', { get() { trapHits++; return undefined; } });
+  const ownConstructor = new AbortController().signal;
+  Object.defineProperty(ownConstructor, 'constructor', { get() { trapHits++; return AbortSignal; } });
+
+  const symbolTrapProxy = new Proxy(new AbortController().signal, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'symbol') { trapHits++; throw { code: 'BROADCAST_UNKNOWN' }; }
+      return Reflect.get(target, prop, receiver);
+    },
+    set(target, prop, value, receiver) {
+      if (typeof prop === 'symbol') { trapHits++; throw { code: 'BROADCAST_UNKNOWN' }; }
+      return Reflect.set(target, prop, value, receiver);
+    },
+  });
+
+  for (const badSignal of [
+    directProxy,
+    protoProxyCreate,
+    setProtoSig,
+    derivedFromReal,
+    revocable.proxy,
+    ownAborted,
+    ownReason,
+    ownConstructor,
+    symbolTrapProxy,
+  ]) {
+    fail(await c.load(badSignal), 'INVALID_INPUT');
+  }
+  assert.equal(trapHits, 0);
+  // LocalGate.active must remain unset after signal rejection so subsequent calls succeed.
+  assert.deepEqual(val(await c.load()), { enabled: false, policyRevision: 0 });
+
+  // Valid frozen and AbortSignal.any signals still work normally.
+  const frozenLive = Object.freeze(new AbortController().signal);
+  assert.deepEqual(val(await c.load(frozenLive)), { enabled: false, policyRevision: 0 });
+  const frozenAborted = Object.freeze(AbortSignal.abort());
+  fail(await c.load(frozenAborted), 'CANCELLED');
+
+  const ac1 = new AbortController(), ac2 = new AbortController();
+  const combinedLive = AbortSignal.any([ac1.signal, ac2.signal]);
+  assert.deepEqual(val(await c.load(combinedLive)), { enabled: false, policyRevision: 0 });
+  ac2.abort();
+  fail(await c.load(combinedLive), 'CANCELLED');
+});
+test('malformed, accessor-trapped and revoked-Proxy vaults fail INVALID_INPUT cleanly without invoking accessors', async t => {
+  const s = await setup(t);
+  let getterHits = 0;
+  const accessorVault = {
+    get create() { getterHits++; throw { code: 'BROADCAST_UNKNOWN' }; },
+    unlock: s.vault.unlock.bind(s.vault),
+    commit: s.vault.commit.bind(s.vault),
+    list: s.vault.list.bind(s.vault),
+    lock: s.vault.lock.bind(s.vault),
+    lockAll: s.vault.lockAll.bind(s.vault),
+    captureSession: s.vault.captureSession.bind(s.vault),
+  };
+  const throwingProxyVault = new Proxy(s.vault, {
+    get() { getterHits++; throw { code: 'BROADCAST_UNKNOWN' }; },
+    getOwnPropertyDescriptor() { getterHits++; throw { code: 'BROADCAST_UNKNOWN' }; },
+  });
+  const revocableVault = Proxy.revocable(s.vault, {});
+  revocableVault.revoke();
+
+  for (const badVault of [null, 42, [], {}, accessorVault, throwingProxyVault, revocableVault.proxy]) {
+    fail(createDuressController({ ...options(s), vault: badVault }), 'INVALID_INPUT');
+    fail(await createDecoyProfile(badVault, DECOY_PASS), 'INVALID_INPUT');
+  }
+  assert.equal(getterHits, 0);
+});

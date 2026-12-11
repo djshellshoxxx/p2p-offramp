@@ -1,7 +1,7 @@
 /** Actual G02 encrypted preference consumer; no deletion, wallet or network capability. */
 import { decodeBase64url, encodeBase64url, parseStrictJsonBytes, type PrivateRecordV1, type VaultService, type VaultSession,
   type VaultSessionAuthority, type VaultSessionLease } from '../../schemas/index.ts';
-import { data, integer, MAX_LOCAL_BYTES, stop, unwrap, type LocalJob } from './shared.ts';
+import { data, hasProxyPrototype, integer, MAX_LOCAL_BYTES, stop, unwrap, type LocalJob } from './shared.ts';
 export type LocalVault = Pick<VaultService, 'create' | 'unlock' | 'commit' | 'list' | 'lock' | 'lockAll'> & VaultSessionAuthority;
 export interface StoredLocal { readonly revision: number; readonly row: PrivateRecordV1 | null; readonly value: unknown; }
 export interface LocalWrite { readonly recordId: string; readonly revision: number; readonly persisted: true; readonly sessionCurrent: boolean; }
@@ -52,11 +52,25 @@ export class Preferences {
     return Object.freeze({ recordId: id, revision: next, persisted: true, sessionCurrent });
   }
 }
+const VAULT_METHODS = ['create', 'unlock', 'commit', 'list', 'lock', 'lockAll', 'captureSession'] as const;
 export function requireVault(input: unknown): LocalVault {
-  if (typeof input !== 'object' || input === null) return stop();
-  const vault = input as LocalVault;
-  for (const key of ['create', 'unlock', 'commit', 'list', 'lock', 'lockAll', 'captureSession'] as const) if (typeof vault[key] !== 'function') return stop();
-  return vault;
+  try {
+    if (typeof input !== 'object' || input === null || Array.isArray(input)) return stop();
+    if (hasProxyPrototype(input)) return stop();
+    for (const key of VAULT_METHODS) {
+      let current: object | null = input;
+      let hops = 0;
+      let found: PropertyDescriptor | undefined;
+      while (current !== null) {
+        if (hops++ > 8) return stop();
+        found = Object.getOwnPropertyDescriptor(current, key);
+        if (found) break;
+        current = Object.getPrototypeOf(current);
+      }
+      if (!found || !('value' in found) || typeof found.value !== 'function') return stop();
+    }
+    return input as LocalVault;
+  } catch { return stop(); }
 }
 export function consentOf(input: unknown): Readonly<{ explainedLimits: true; explicit: true }> {
   const d = data(input, ['explainedLimits', 'explicit']); if (d.explainedLimits !== true || d.explicit !== true) return stop('UNAUTHORIZED');

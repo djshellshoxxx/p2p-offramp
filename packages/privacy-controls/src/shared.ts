@@ -67,9 +67,65 @@ export function passphrase(input: unknown): string {
   catch { return stop(); }
   finally { bytes?.fill(0); }
 }
-const nativeAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
-const add = EventTarget.prototype.addEventListener, remove = EventTarget.prototype.removeEventListener;
-export function aborted(signal: AbortSignal | undefined): boolean { if (signal === undefined) return false; try { return Reflect.apply(nativeAborted, signal, []) as boolean; } catch { return stop(); } }
+const nativeGetPrototypeOf = Object.getPrototypeOf;
+const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const nativeSignalPrototype = AbortSignal.prototype;
+const nativeEventTargetPrototype = EventTarget.prototype;
+const nativeObjectPrototype = Object.prototype;
+const nativeSignalAborted = nativeGetOwnPropertyDescriptor(nativeSignalPrototype, 'aborted')!.get!;
+const nativeSignalAny = typeof (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any === 'function'
+  ? (AbortSignal as unknown as { any: (signals: AbortSignal[]) => AbortSignal }).any.bind(AbortSignal)
+  : undefined;
+// On Node 24.19.0 (pinned in .devcontainer/Dockerfile), AbortSignal stores state via internal Symbols
+// so AbortSignal.any([proxy]) and the aborted getter invoke Proxy traps instead of failing brand checks.
+// In browsers (where globalThis.process is absent) and Node >= 24.22, WebIDL/internal-slot brand checks
+// reject Proxy(AbortSignal) with zero trap hits; using getBuiltinModule avoids any static node:* import.
+const nativeIsProxy: ((value: unknown) => boolean) | undefined = (() => {
+  try {
+    const ownData = (target: unknown, key: string): unknown => {
+      if (typeof target !== 'object' || target === null) return undefined;
+      const desc = nativeGetOwnPropertyDescriptor(target, key);
+      return desc && 'value' in desc ? desc.value : undefined;
+    };
+    const proc = (globalThis as { process?: unknown }).process;
+    const getBuiltin = ownData(proc, 'getBuiltinModule');
+    if (typeof getBuiltin !== 'function') return undefined;
+    const mod = Reflect.apply(getBuiltin, proc, ['node:util']);
+    const types = ownData(mod, 'types');
+    const isProxy = ownData(types, 'isProxy');
+    return typeof isProxy === 'function' ? (isProxy as (value: unknown) => boolean).bind(types) : undefined;
+  } catch { return undefined; }
+})();
+export function hasProxyPrototype(target: object, maxHops = 8): boolean {
+  if (!nativeIsProxy) return false;
+  let current: object | null = target;
+  let hops = 0;
+  while (current !== null) {
+    if (hops++ > maxHops || nativeIsProxy(current)) return true;
+    current = nativeGetPrototypeOf(current);
+  }
+  return false;
+}
+const add = nativeEventTargetPrototype.addEventListener, remove = nativeEventTargetPrototype.removeEventListener;
+export function aborted(signal: AbortSignal | undefined): boolean {
+  if (signal === undefined) return false;
+  if (typeof signal !== 'object' || signal === null) return stop();
+  try {
+    if (nativeIsProxy) {
+      if (hasProxyPrototype(signal)) return stop();
+    } else {
+      nativeSignalAny?.([signal]);
+    }
+    if (nativeGetPrototypeOf(signal) !== nativeSignalPrototype) return stop();
+    if (nativeGetPrototypeOf(nativeSignalPrototype) !== nativeEventTargetPrototype) return stop();
+    if (nativeGetPrototypeOf(nativeEventTargetPrototype) !== nativeObjectPrototype) return stop();
+    if (nativeGetOwnPropertyDescriptor(signal, 'aborted') !== undefined ||
+        nativeGetOwnPropertyDescriptor(signal, 'reason') !== undefined ||
+        nativeGetOwnPropertyDescriptor(signal, 'constructor') !== undefined) return stop();
+    const state = Reflect.apply(nativeSignalAborted, signal, []);
+    return typeof state === 'boolean' ? state : stop();
+  } catch { return stop(); }
+}
 export interface LocalJob { readonly signal: AbortSignal; guard(): void; durable(): void; setRevisionGuard(check: (() => void) | null): void; }
 /** One physical operation, no queue. Cancellation never admits replacement work before drain. */
 export class LocalGate {
@@ -81,6 +137,7 @@ export class LocalGate {
   cancel(): void { this.epoch++; this.active?.abort(); }
   async run<T>(work: (job: LocalJob) => Promise<T>, signal?: AbortSignal): Promise<CoreResult<T>> {
     if (this.active) return failed('CONFLICT'); if (this.closed) return failed('LOCKED');
+    try { if (aborted(signal)) return failed('CANCELLED'); } catch (error) { return failed(codeOf(error)); }
     const controller = new AbortController(), epoch = this.epoch; this.active = controller; let durable = false, listening = false, revisionGuard: (() => void) | null = null;
     const cancel = (): void => { controller.abort(); };
     const guard = (): void => {
@@ -93,8 +150,11 @@ export class LocalGate {
       if (this.epoch !== epoch || controller.signal.aborted) return stop('CANCELLED');
     };
     try {
-      if (aborted(signal)) return failed('CANCELLED');
-      if (signal) { Reflect.apply(add, signal, ['abort', cancel, { once: true }]); listening = true; }
+      if (signal) {
+        try { Reflect.apply(add, signal, ['abort', cancel, { once: true }]); listening = true; }
+        catch { return stop(); }
+        if (aborted(signal)) return failed('CANCELLED');
+      }
       guard(); const value = await work(Object.freeze({ signal: controller.signal, guard, durable() { durable = true; }, setRevisionGuard(check: (() => void) | null) { revisionGuard = check; } }));
       // Only a completed native CAS may set durable. Its consumer returns scalar receipts.
       if (!durable) guard(); return ok(value);
