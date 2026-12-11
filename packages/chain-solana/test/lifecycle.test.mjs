@@ -518,3 +518,14 @@ test('queued-disposal-before-physical-dispatch-prevents-broadcast', async () => 
   assert.notEqual(onlyRecord(env).sendMarkedAt, null);
   assert.notEqual(result.ok ? result.value.state : null, 'sent');
 });
+
+test('prepare-rejects-malformed-rebuild-id-before-rpc', async () => {
+  const env = setupClient('native');
+  const seller = await connected(env, 'seller');
+  const rpcBefore = env.cluster.calls.length;
+  error(await env.client.prepare(env.trade, seller, 'release', { rebuildOf: 'not-an-intent-id' }), 'INVALID_INPUT');
+  assert.equal(env.cluster.calls.length, rpcBefore);
+  assert.deepEqual(env.journalFake.records(env.binding), []);
+  assert.equal(env.walletFake.calls.sign.length, 0);
+  assert.equal(sendCount(env), 0);
+});
