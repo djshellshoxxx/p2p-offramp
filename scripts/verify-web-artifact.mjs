@@ -8,8 +8,9 @@ import { isMain } from './lib/is-main.mjs';
 
 const inventoryName = 'local-build-evidence.json';
 
-const MODES = { default: { syntheticDemo: false, testnet: false }, demo: { syntheticDemo: true, testnet: false }, testnet: { syntheticDemo: false, testnet: true } };
-const USAGE = 'Usage: node scripts/verify-web-artifact.mjs [--default|--demo|--testnet] DIRECTORY RETAINED_EVIDENCE_FILE';
+const MODES = { default: { syntheticDemo: false, publicDemo: false, testnet: false }, demo: { syntheticDemo: true, publicDemo: false, testnet: false },
+  'pages-demo': { syntheticDemo: true, publicDemo: true, testnet: false }, testnet: { syntheticDemo: false, publicDemo: false, testnet: true } };
+const USAGE = 'Usage: node scripts/verify-web-artifact.mjs [--default|--demo|--pages-demo|--testnet] DIRECTORY RETAINED_EVIDENCE_FILE';
 
 /** The scan mode is the operator's choice. A retained reference can only be checked against it, never select it. */
 export async function verifyWebArtifact(directory, referenceFile, options = {}) {
@@ -41,10 +42,11 @@ export async function verifyWebArtifact(directory, referenceFile, options = {}) 
   const expected = JSON.parse(bytes);
   if (expected?.version !== 1 || expected.ReleaseEnabled !== 0 || expected.signedRelease !== false ||
       expected.releaseAcceptance !== false || typeof expected.syntheticDemo !== 'boolean' ||
-      typeof expected.testnet !== 'boolean' || (expected.syntheticDemo && expected.testnet) || !Array.isArray(expected.assets)) {
+      typeof expected.testnet !== 'boolean' || (expected.publicDemo !== undefined && typeof expected.publicDemo !== 'boolean') ||
+      (expected.syntheticDemo && expected.testnet) || !Array.isArray(expected.assets)) {
     throw new Error('INVALID_LOCAL_BUILD_EVIDENCE');
   }
-  if (expected.syntheticDemo !== flags.syntheticDemo || expected.testnet !== flags.testnet) throw new Error('BUILD_MODE_MISMATCH');
+  if (expected.syntheticDemo !== flags.syntheticDemo || (expected.publicDemo ?? false) !== flags.publicDemo || expected.testnet !== flags.testnet) throw new Error('BUILD_MODE_MISMATCH');
   const actual = await scanBuild(root, flags);
   // buildWeb writes this inventory after hashing its payload. Check its bytes separately.
   const inventory = actual.assets.find(asset => asset.path === inventoryName);
@@ -53,13 +55,13 @@ export async function verifyWebArtifact(directory, referenceFile, options = {}) 
   if (inventory?.sha256 !== referenceSha256 || !isDeepStrictEqual(payload, expected.assets)) {
     throw new Error('ARTIFACT_INTEGRITY_MISMATCH');
   }
-  return { mode, verifiedAssets: payload.length, referenceSha256, syntheticDemo: actual.syntheticDemo, testnet: actual.testnet };
+  return { mode, verifiedAssets: payload.length, referenceSha256, syntheticDemo: actual.syntheticDemo, publicDemo: actual.publicDemo, testnet: actual.testnet };
 }
 
 export function parseVerifyArgs(argv) {
   const flags = argv.filter(arg => arg.startsWith('-'));
   const positional = argv.filter(arg => !arg.startsWith('-'));
-  const modes = flags.filter(flag => ['--default', '--demo', '--testnet'].includes(flag)).map(flag => flag.slice(2));
+  const modes = flags.filter(flag => ['--default', '--demo', '--pages-demo', '--testnet'].includes(flag)).map(flag => flag.slice(2));
   if (flags.length > 1 || modes.length !== flags.length || positional.length !== 2) {
     throw Object.assign(new Error(USAGE), { code: 'USAGE' });
   }

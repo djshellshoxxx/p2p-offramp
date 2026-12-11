@@ -5,7 +5,8 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
-import { scanBuild, SYNTHETIC_MARKERS } from './build.mjs';
+import { scanBuild, SYNTHETIC_MARKERS, PUBLIC_DEMO_ENTRY, PUBLIC_DEMO_FORMAT } from './build.mjs';
+import { buildOfflineContentPolicy } from '../../../packages/security/src/content-policy.ts';
 
 const MIT = 'Permission is hereby granted, free of charge';
 async function fixture({ js = 'export const app = 1;\n', graphModules = [] } = {}) {
@@ -51,6 +52,40 @@ test('scanBuild: only the testnet artifact may carry the testnet trust bundle or
   }
   await assert.rejects(scanBuild(clean, { testnet: true }), /TESTNET_TRUST_DATA_MISSING/);
   assert.equal((await scanBuild(bundled, { testnet: true })).testnet, true);
+});
+
+test('public Pages demo requires its own profile and keeps offline permissions and synthetic funds', async t => {
+  const directory = await fixture({ graphModules: [{ path: PUBLIC_DEMO_ENTRY, sha256: '0'.repeat(64) }] });
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const flags = { syntheticDemo: true, publicDemo: true };
+  const manifest = { format: PUBLIC_DEMO_FORMAT, profile: 'pages-demo', ReleaseEnabled: 0, simulatedFunds: true, walletConnections: false };
+  const policy = { ...buildOfflineContentPolicy({ version: 1, releaseId: 'local-development', delivery: 'meta' }), ReleaseEnabled: 0, releaseAcceptance: false };
+  const html = (await readFile(join(directory, 'index.html'), 'utf8')).replace('<head>', `<head><meta http-equiv="Content-Security-Policy" content="${policy.csp}">`);
+  await writeFile(join(directory, 'index.html'), html);
+  await writeFile(join(directory, 'public-demo.json'), JSON.stringify(manifest));
+  await writeFile(join(directory, 'content-policy.json'), JSON.stringify(policy));
+  assert.equal((await scanBuild(directory, flags)).publicDemo, true);
+  await assert.rejects(scanBuild(directory, { syntheticDemo: true }), /PUBLIC_DEMO_IN_OTHER_BUILD/);
+  await assert.rejects(scanBuild(directory), /SYNTHETIC_DATA_IN_DEFAULT_BUILD/);
+  await assert.rejects(scanBuild(directory, { publicDemo: true }), /PUBLIC_DEMO_PROFILE_EXCLUSIVE/);
+  await assert.rejects(scanBuild(directory, { ...flags, testnet: true }), /PUBLIC_DEMO_PROFILE_EXCLUSIVE/);
+  for (const changed of [{ ReleaseEnabled: 1 }, { simulatedFunds: false }, { walletConnections: true }, { profile: 'demo' }]) {
+    await writeFile(join(directory, 'public-demo.json'), JSON.stringify({ ...manifest, ...changed }));
+    await assert.rejects(scanBuild(directory, flags), /PUBLIC_DEMO_POLICY_MISMATCH/);
+  }
+  await writeFile(join(directory, 'public-demo.json'), JSON.stringify(manifest));
+  await writeFile(join(directory, 'content-policy.json'), JSON.stringify({ ...policy, manifest: { ...policy.manifest, connectOrigins: ['https://rpc.invalid'] } }));
+  await assert.rejects(scanBuild(directory, flags), /PUBLIC_DEMO_POLICY_MISMATCH/);
+  await writeFile(join(directory, 'content-policy.json'), JSON.stringify({ ...policy, csp: policy.csp.replace("connect-src 'none'", "connect-src 'self'") }));
+  await assert.rejects(scanBuild(directory, flags), /PUBLIC_DEMO_POLICY_MISMATCH/);
+  await writeFile(join(directory, 'content-policy.json'), JSON.stringify({ ...policy, csp: policy.csp.replace("connect-src 'none'", "connect-src 'none' https://rpc.invalid") }));
+  await assert.rejects(scanBuild(directory, flags), /PUBLIC_DEMO_POLICY_MISMATCH/);
+  await writeFile(join(directory, 'content-policy.json'), JSON.stringify(policy));
+  await writeFile(join(directory, 'index.html'), html.replace(/<meta[^>]+>/, ''));
+  await assert.rejects(scanBuild(directory, flags), /PUBLIC_DEMO_POLICY_MISMATCH/);
+  await writeFile(join(directory, 'index.html'), html);
+  await rm(join(directory, 'public-demo.json'));
+  await assert.rejects(scanBuild(directory, flags), /PUBLIC_DEMO_POLICY_MISMATCH/);
 });
 
 test('scanBuild records portable paths and refuses unsupported filesystem entries', async t => {
