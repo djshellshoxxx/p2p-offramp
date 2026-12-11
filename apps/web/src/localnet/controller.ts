@@ -13,7 +13,7 @@ import { EvmChainReader, type LiveAnchor } from '../../../../packages/chain-evm/
 import { EvmWalletAdapter, createEvmPeerAcceptancePorts, createEip1193ChainReader, escrowCallFor, evmTermsFromReviewed, evmTermsHash,
   peerAcceptanceTypedData, type Eip1193Provider, type WalletSession, type EvmPeerPorts, type PeerAcceptanceV1 } from '../../../../packages/wallet/localnet.ts';
 import { createLocalNobleNostrProvider, createRelayEventCrypto } from '../../../../packages/nostr-crypto/index.ts';
-import { createRelayPool, createOrderBook, createAdEvent, AD_KIND, type RelayPool, type OrderBook, type NostrEvent, type RelayConnector } from '../../../../packages/relay/index.ts';
+import { createRelayPool, createOrderBook, createAdEvent, AD_KIND, DELETION_KIND, type RelayPool, type OrderBook, type NostrEvent, type RelayConnector } from '../../../../packages/relay/index.ts';
 import { createTermsExchange, adBookKey, type TermsExchange, type SentMessage, type SessionView } from '../../../../packages/exchange/index.ts';
 import { createDurableTradeChat, encodeMessage, type DurableTradeChat } from '../../../../packages/messaging/index.ts';
 import type { LocalnetConfig } from './config.ts';
@@ -77,7 +77,7 @@ export class LocalnetController {
   #review: Review | null = null; #epoch = 0; #sequence = 0; #busy = false; #closed = false; #dropping = false;
   #profileIds: readonly string[] = []; #error: string | null = null; #relay = 'closed';
   #operation = new AbortController(); #idle: ReturnType<typeof setTimeout> | undefined; #deadline = 0; #lastTime = 0;
-  #inbox: NostrEvent[] = []; #draining = false;
+  #inbox: NostrEvent[] = []; #draining = false; #emittedBook = '';
   constructor(config: LocalnetConfig, provider: Eip1193Provider, options: LocalnetControllerOptions = {}) {
     if (config.ReleaseEnabled !== 0 || config.network.chainIdentity !== '31337' || config.network.deployments.length !== 1) fail('LOCALNET_CONFIG_INVALID');
     this.#config = config; this.#provider = provider; this.#options = options;
@@ -115,15 +115,22 @@ export class LocalnetController {
     this.#exchange?.close(); this.#exchange = null; this.#ports?.dispose(); this.#ports = null;
     this.#life?.dispose(); this.#life = null; this.#journal?.dispose(); this.#journal = null; this.#native?.dispose(); this.#native = null;
     for (const trade of this.#trades.values()) { trade.bytes.fill(0); trade.chat.close(); }
-    this.#trades.clear(); this.#sessionIds.clear(); this.#selectedSessionId = null; this.#intents = []; this.#book = null; this.#eventCrypto?.dispose(); this.#eventCrypto = null; this.#inbox = [];
+    this.#trades.clear(); this.#sessionIds.clear(); this.#selectedSessionId = null; this.#intents = []; this.#book = null; this.#emittedBook = ''; this.#eventCrypto?.dispose(); this.#eventCrypto = null; this.#inbox = [];
     this.#secret?.fill(0); this.#secret = null; this.#publicKey = null; this.#wallet = null; this.#relay = 'closed';
     this.#adapter.disconnect(); this.#vault.lockAll();
     if (this.#idle !== undefined) clearTimeout(this.#idle); this.#idle = undefined; this.#dropping = false;
   }
   dispose(): void { if (this.#closed) return; this.#drop(); this.#closed = true; this.#adapter.dispose(); this.#vault.dispose(); this.#backup.dispose(); }
-  #emit(): void { try { this.#options.onSnapshot?.(this.snapshot()); } catch { /* Observation cannot grant authority. */ } }
-  snapshot(): LocalnetSnapshot {
+  #emit(): void {
+    try {
+      const { snapshot, bookKey } = this.#snapshot();
+      this.#emittedBook = bookKey;
+      this.#options.onSnapshot?.(snapshot);
+    } catch { /* Observation cannot grant authority. */ }
+  }
+  #snapshot(): { readonly snapshot: LocalnetSnapshot; readonly bookKey: string } {
     const open = this.#current(), account = this.#wallet?.account;
+    const listed = open ? (this.#book?.list() ?? []) : [];
     const trades: LocalnetTradeView[] = open ? [...this.#trades].map(([id, trade]) => {
       const r = trade.reviewed, intents = this.#intents.filter(intent => intent.binding.tradeId === id);
       const fresh = trade.observedAt !== null && this.#now() >= trade.observedAt && this.#now() - trade.observedAt < 60_000;
@@ -150,15 +157,19 @@ export class LocalnetController {
         canRefund: seller && fresh && clear && trade.state === 'funded' && trade.chainTimestamp !== null && BigInt(trade.chainTimestamp) >= BigInt(r.escrowExpirySeconds),
       };
     }) : [];
-    return { version: 1, phase: !open ? 'locked' : this.#busy || this.#draining ? 'working' : 'ready', profileIds: this.#profileIds,
-      profileId: open ? this.#session!.profileId : null, publicKey: open ? this.#publicKey : null,
-      wallet: open && account ? { account, chainId: '31337' } : null, relay: this.#relay,
-      ads: open ? (this.#book?.list() ?? []).map(entry => ({ key: entry.key, maker: entry.ad.maker, assetId: entry.ad.assetId,
-        amountBaseUnits: entry.ad.amountMin, currency: entry.ad.currency, expiresAtSeconds: entry.ad.expiresAtSeconds, own: entry.ad.maker === this.#publicKey })) : [],
-      sessions: open ? [...this.#sessionIds].flatMap(id => { const session = this.#exchange?.session(id); return session ? [{ id, role: session.role,
-        state: session.state, selected: id === this.#selectedSessionId, buyerAddress: session.buyerAddress, tradeId: session.terms?.hash ?? null }] : []; }) : [],
-      trades, review: open ? this.#review?.public ?? null : null, error: this.#error };
+    return {
+      bookKey: listed.map(entry => entry.eventId).join(','),
+      snapshot: { version: 1, phase: !open ? 'locked' : this.#busy || this.#draining ? 'working' : 'ready', profileIds: this.#profileIds,
+        profileId: open ? this.#session!.profileId : null, publicKey: open ? this.#publicKey : null,
+        wallet: open && account ? { account, chainId: '31337' } : null, relay: this.#relay,
+        ads: listed.map(entry => ({ key: entry.key, maker: entry.ad.maker, assetId: entry.ad.assetId,
+          amountBaseUnits: entry.ad.amountMin, currency: entry.ad.currency, expiresAtSeconds: entry.ad.expiresAtSeconds, own: entry.ad.maker === this.#publicKey })),
+        sessions: open ? [...this.#sessionIds].flatMap(id => { const session = this.#exchange?.session(id); return session ? [{ id, role: session.role,
+          state: session.state, selected: id === this.#selectedSessionId, buyerAddress: session.buyerAddress, tradeId: session.terms?.hash ?? null }] : []; }) : [],
+        trades, review: open ? this.#review?.public ?? null : null, error: this.#error },
+    };
   }
+  snapshot(): LocalnetSnapshot { return this.#snapshot().snapshot; }
   async dispatch(input: unknown): Promise<LocalnetResult> {
     let command: LocalnetCommand;
     try { command = parseLocalnetCommand(input); } catch (error) { return { ok: false, code: error instanceof LocalnetFailure ? error.code : 'INVALID_INPUT', snapshot: this.snapshot() }; }
@@ -295,10 +306,17 @@ export class LocalnetController {
     this.#route = createLocalnetRelayRoute(this.#config.relayUrl, () => this.#current(epoch), this.#options.connectRelay);
     this.#pool = createRelayPool({ broker: this.#route.broker, relays: [LOCALNET_RELAY_ENDPOINT], connect: this.#route.connect,
       verifier: this.#eventCrypto, nowSeconds: this.#seconds, maxRelays: 2, onStatus: status => { if (this.#current(epoch)) { this.#relay = status[0]?.state ?? 'closed'; this.#emit(); } } });
-    value(this.#pool.subscribe([{ kinds: [AD_KIND], '#t': ['p2p-offramp-ad-v1'], since: Math.max(0, this.#seconds() - 3600), limit: 50 }], {
-      onEvent: event => { if (!this.#current(epoch)) return; this.#book!.ingest(event); this.#emit(); },
-    }));
-    value(this.#pool.subscribe([{ kinds: [1059], '#p': [this.#publicKey!], since: Math.max(0, this.#seconds() - 250_000), limit: 100 }], {
+    const now = this.#seconds();
+    const ingestBook = (event: NostrEvent): void => {
+      if (!this.#current(epoch)) return;
+      this.#book!.ingest(event);
+      if (!this.#current(epoch)) return;
+      const bookKey = this.#book!.list().map(entry => entry.eventId).join(',');
+      if (bookKey !== this.#emittedBook) this.#emit();
+    };
+    value(this.#pool.subscribe([{ kinds: [AD_KIND], '#t': ['p2p-offramp-ad-v1'], since: Math.max(0, now - 3600), limit: 50 }], { onEvent: ingestBook }));
+    value(this.#pool.subscribe([{ kinds: [DELETION_KIND], '#k': [String(AD_KIND)], since: Math.max(0, now - 3600), limit: 100 }], { onEvent: ingestBook }));
+    value(this.#pool.subscribe([{ kinds: [1059], '#p': [this.#publicKey!], since: Math.max(0, now - 250_000), limit: 100 }], {
       onEvent: event => { if (!this.#current(epoch) || this.#inbox.length >= 64) return; this.#inbox.push(event); void this.#drain(); },
     }));
   }
@@ -541,12 +559,19 @@ export class LocalnetController {
       if (review.prepared) {
         value(await this.#life!.submit(review.prepared, this.#operation.signal)); this.#guard(epoch);
       } else {
+        const assertOfferAdAvailable = (): void => {
+          if (review.public.action !== 'offer') return;
+          const session = this.#exchange!.session(review.sessionId!);
+          if (!session || !this.#book!.revalidate(adBookKey(session.seller, session.orderId)).ok) fail('AD_UNAVAILABLE');
+        };
         const reviewed = value(await reviewTermsBytes(this.#config.registry, review.bytes!)); this.#guard(epoch);
+        assertOfferAdAvailable();
         const terms = evmTermsFromReviewed(reviewed), binding = review.peerBinding!;
         const signature = value(await this.#adapter.signTerms(review.wallet, domainOf(reviewed), terms, binding.role, this.#operation.signal)); this.#guard(epoch);
         const peer = value(await this.#adapter.signPeerAcceptance(review.wallet, terms, { role: binding.role, ownMessagingKey: binding.ownMessagingKey,
           counterpartyMessagingKey: binding.counterpartyMessagingKey, notAfterSeconds: binding.notAfterSeconds, nowSeconds: String(this.#seconds()) }, this.#operation.signal)); this.#guard(epoch);
         if (JSON.stringify(peer.binding) !== JSON.stringify(binding)) fail('INTEGRITY_FAILURE');
+        assertOfferAdAvailable();
         const acceptance = { binding, termsSignature: `0x${hex(signature)}`, bindingSignature: `0x${hex(peer.bindingSignature)}` };
         const message = value(await (review.public.action === 'offer' ? this.#exchange!.offerWithAcceptance(review.sessionId!, review.bytes!, acceptance, this.#secret!)
           : this.#exchange!.acceptWithAcceptance(review.sessionId!, review.bytes!, acceptance, this.#secret!))); this.#guard(epoch);

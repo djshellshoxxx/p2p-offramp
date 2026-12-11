@@ -99,6 +99,52 @@ async function assertPrivateSurfaces(page, expectedHref) {
   assert.equal(result.observed.prompts, 0); assert.equal(result.observed.secretReplies, 0);
   return result.observed;
 }
+
+async function checkLocalScreenCounts(page) {
+  const nav = page.getByRole('navigation');
+  const settings = nav.getByRole('link', { name: 'Settings', exact: true });
+  const panel = page.locator('section[aria-labelledby="local-screen-counts-title"]');
+  await settings.click();
+  await panel.locator('#local-screen-counts-opt-in').waitFor();
+  const before = await page.evaluate(() => [...window.__observed.operations]);
+  assert.deepEqual(await panel.locator('tbody td').allTextContents(), ['0', '0', '0', '0', '0']);
+  await panel.locator('#local-screen-counts-opt-in').click();
+  await nav.getByRole('link', { name: 'Offers', exact: true }).click();
+  await page.getByRole('heading', { name: 'Offers', level: 1, exact: true }).waitFor();
+  await page.evaluate(hash => { location.hash = hash; }, '#/trade/' + 'a'.repeat(32));
+  await page.getByRole('heading', { name: 'Trade review', level: 1, exact: true }).waitFor();
+  await page.evaluate(hash => { location.hash = hash; }, '#/trade/' + 'b'.repeat(32));
+  await page.evaluate(() => { location.hash = '#/unknown-route?secret=PRIVATE'; });
+  await page.getByRole('heading', { name: 'Page unavailable', level: 1, exact: true }).waitFor();
+  await settings.click();
+  await panel.locator('#local-screen-counts-review').click();
+  const previewText = await panel.locator('#local-screen-counts-export').inputValue();
+  assert.doesNotMatch(previewText, /PRIVATE|aaaa|bbbb/);
+  const preview = JSON.parse(previewText);
+  assert.deepEqual(preview, { format: 'p2p-offramp/local-screen-counts/v1', counts: {
+    home: 0, offers: 1, trade: 1, recovery: 0, settings: 2,
+  } });
+  await page.setViewportSize({ width: 320, height: 900 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'Settings screen counts fit 320px');
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const countsDownloadReady = page.waitForEvent('download');
+  await panel.locator('#local-screen-counts-download').click();
+  const countsDownload = await countsDownloadReady;
+  assert.equal(countsDownload.suggestedFilename(), 'p2p-offramp-screen-counts.json');
+  assert.equal(await readFile(await countsDownload.path(), 'utf8'), previewText);
+  await panel.locator('#local-screen-counts-clear').click();
+  await panel.locator('#local-screen-counts-opt-in').waitFor();
+  assert.deepEqual(await panel.locator('tbody td').allTextContents(), ['0', '0', '0', '0', '0']);
+  assert.equal(await panel.locator('#local-screen-counts-export').count(), 0);
+  await panel.locator('#local-screen-counts-opt-in').click();
+  await panel.locator('#local-screen-counts-opt-out').click();
+  await panel.locator('#local-screen-counts-opt-in').waitFor();
+  assert.deepEqual(await panel.locator('tbody td').allTextContents(), ['0', '0', '0', '0', '0']);
+  assert.equal(await panel.locator('#local-screen-counts-export').count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.__observed.operations), before, 'screen counts use no Worker IPC');
+  await nav.getByRole('link', { name: 'Home', exact: true }).click();
+}
+
 async function seed(page) {
   await page.evaluate(envelope => new Promise((done, fail) => {
     const request = indexedDB.open('p2p-offramp-vault', 1);
@@ -230,6 +276,7 @@ try {
     assert.equal(observed.workers[0].type, 'module'); assert.equal(new URL(observed.workers[0].url, href).origin, origin);
     assert.match(observed.workers[0].url, /vault\.worker-[A-Za-z0-9_-]+\.js$/);
     if (delivery === 'meta' && base === '/') {
+      await checkLocalScreenCounts(page);
       await page.getByRole('button', { name: 'Unlock existing profile', exact: true }).click();
       await page.getByLabel('Profile ID', { exact: true }).fill('f'.repeat(32));
       await page.getByLabel('Passphrase', { exact: true }).fill('nonexistent profile fixture');
@@ -308,8 +355,15 @@ try {
       await page.getByRole('button', { name: 'Unlock local vault', exact: true }).click();
       await page.getByText('Vault unlocked', { exact: true }).waitFor();
       assert.equal(await page.getByRole('status').filter({ hasText: 'is selected for unlock in this page only' }).count(), 0, 'successful unlock consumes the handoff');
+      await page.getByRole('link', { name: 'Settings', exact: true }).click();
+      await page.locator('#local-screen-counts-opt-in').click();
+      await page.locator('#local-screen-counts-review').click();
+      await page.locator('#local-screen-counts-export').waitFor();
       await page.getByRole('button', { name: 'Lock vault', exact: true }).click();
       await page.getByText('Vault locked', { exact: true }).waitFor();
+      await page.locator('#local-screen-counts-opt-in').waitFor();
+      assert.deepEqual(await page.locator('section[aria-labelledby="local-screen-counts-title"] tbody td').allTextContents(), ['0', '0', '0', '0', '0']);
+      assert.equal(await page.locator('#local-screen-counts-export').count(), 0);
       await page.getByRole('link', { name: 'Recovery', exact: true }).click();
       // G03 R1: hold the successful Worker receipt after its IDB add transaction committed.
       // Cancellation then revokes the response generation; retry stays blocked until fresh inventory.
@@ -509,17 +563,36 @@ try {
     reports.push({ delivery, localFraming: delivery === 'header' ? 'blocked' : 'permitted-as-disclosed', deployedAttestation: false });
     await page.close();
   }
-  for (const mode of ['missing-entry', 'missing-worker', 'unsupported-document-crypto', 'unsupported-worker-storage']) {
+  for (const mode of ['missing-entry', 'missing-app-chunk', 'missing-worker', 'unsupported-document-crypto', 'unsupported-worker-storage']) {
     const page = await context.newPage();
-    if (mode === 'missing-entry') await page.route('**/assets/index-*.js', route => route.abort('failed'));
+    const missingAsset = mode === 'missing-entry' ? '**/assets/index-*.js' :
+      mode === 'missing-app-chunk' ? '**/assets/OfflineRoot-*.js' : null;
+    if (missingAsset) await page.route(missingAsset, route => route.abort('failed'));
     if (mode === 'missing-worker') await page.route('**/assets/vault.worker-*.js', route => route.abort('failed'));
     if (mode === 'unsupported-document-crypto') await page.addInitScript(() => Object.defineProperty(window, 'crypto', { value: undefined }));
     if (mode === 'unsupported-worker-storage') await page.route('**/assets/vault.worker-*.js', async route => {
       const response = await route.fetch(); await route.fulfill({ response, body: "Object.defineProperty(globalThis, 'indexedDB', {value:undefined});\n" + await response.text() });
     });
-    await page.goto(origin + '/#/recovery');
-    if (mode === 'missing-entry') assert.match(await page.locator('#root').innerText(), /encrypted local data is not reset/);
-    else {
+    const recoveryUrl = origin + '/#/recovery';
+    if (missingAsset) {
+      const filenamePrefix = mode === 'missing-entry' ? '/assets/index-' : '/assets/OfflineRoot-';
+      await Promise.all([
+        page.waitForEvent('requestfailed', request => new URL(request.url()).pathname.startsWith(filenamePrefix)),
+        page.goto(recoveryUrl),
+      ]);
+      if (mode === 'missing-app-chunk') await page.locator('#root:empty').waitFor({ state: 'attached' });
+      const guidance = page.locator('.shell-loading');
+      await guidance.waitFor({ state: 'visible' });
+      assert.match(await guidance.innerText(), /reload this same address/);
+      assert.equal(await page.getByRole('heading', { level: 1 }).count(), 0);
+      await page.unroute(missingAsset);
+      await page.reload();
+      await page.getByRole('heading', { name: 'Recovery', level: 1, exact: true }).waitFor();
+      assert.equal(page.url(), recoveryUrl);
+      assert.equal(await guidance.isVisible(), false);
+      await assertSeedPreserved(page);
+    } else {
+      await page.goto(recoveryUrl);
       await page.getByRole('heading', { name: 'Recovery', level: 1, exact: true }).waitFor();
       await page.getByRole('alert').waitFor({ timeout: 35_000 }).catch(() => { throw new Error(`RECOVERY_ALERT_MISSING: ${mode}`); });
       assert.equal(await page.getByRole('button', { name: 'Download unchecked encrypted backup', exact: true }).count(), 0);
