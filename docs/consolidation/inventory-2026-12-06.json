@@ -1,0 +1,6011 @@
+[
+ {
+  "branch": "archive/semaphore-v4-research-20261128",
+  "ahead": 5,
+  "behind": 344,
+  "unique_commits": 2,
+  "last": "2026-11-27",
+  "diffstat": "29 files changed, 10049 insertions(+)",
+  "prs": [],
+  "status": "unique"
+ },
+ {
+  "branch": "audit/eip1271-execution-fault-negative-control-20261123",
+  "ahead": 4,
+  "behind": 99,
+  "unique_commits": 4,
+  "last": "2026-11-23",
+  "diffstat": "5 files changed, 167 insertions(+)",
+  "prs": [
+   {
+    "n": 250,
+    "state": "open",
+    "draft": true,
+    "title": "test(eip1271): reject transport-only false positives in native refusal proof",
+    "sha": "d75d2a00d4cfdd83fd681c361eefce69bc91c617"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "audit/eip1271-negative-oracle-20261123",
+  "ahead": 3,
+  "behind": 99,
+  "unique_commits": 3,
+  "last": "2026-11-23",
+  "diffstat": "5 files changed, 126 insertions(+)",
+  "prs": [
+   {
+    "n": 249,
+    "state": "open",
+    "draft": true,
+    "title": "test(eip1271): independently qualify adversarial refusal reasons and native call coverage",
+    "sha": "bd860c66c3f50deda72392523ac8fc8860703f84"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "audit/eip1271-execution-fault-negative-control-20261123",
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "autonomous/completion-20261031",
+  "ahead": 0,
+  "behind": 502,
+  "unique_commits": 0,
+  "last": "2026-10-31",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 20,
+    "state": "merged",
+    "draft": false,
+    "title": "Complete unblocked client capabilities and bind relay destinations",
+    "sha": "b3519180eb56c9913a8568a3ac878fa94a7eca19"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "autonomous/completion-20261102",
+  "ahead": 68,
+  "behind": 475,
+  "unique_commits": 68,
+  "last": "2026-11-02",
+  "diffstat": "617 files changed, 163139 insertions(+), 444 deletions(-)",
+  "prs": [
+   {
+    "n": 26,
+    "state": "open",
+    "draft": false,
+    "title": "Complete local recovery and trade workflows with whole-source audit",
+    "sha": "94554ecf9854e4604f9f56afe5bebedeee931994"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy",
+   "claude/loving-einstein-xgzvdy-journey"
+  ]
+ },
+ {
+  "branch": "autonomous/continuation-20261031",
+  "ahead": 0,
+  "behind": 486,
+  "unique_commits": 0,
+  "last": "2026-11-01",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 21,
+    "state": "merged",
+    "draft": false,
+    "title": "Harden chain proofs and add portable recovery with typed English copy",
+    "sha": "320fc4bcc90069cf1d8c869af78caf63efe5b9ea"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "autonomous/guidance-20261101",
+  "ahead": 0,
+  "behind": 482,
+  "unique_commits": 0,
+  "last": "2026-11-01",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 23,
+    "state": "merged",
+    "draft": false,
+    "title": "Complete local guidance and privacy status; harden wallet error boundary",
+    "sha": "c8494b05e36cda43ac3f73e0feab831cfa00647d"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "autonomous/journey-20261101",
+  "ahead": 0,
+  "behind": 476,
+  "unique_commits": 0,
+  "last": "2026-11-01",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 24,
+    "state": "merged",
+    "draft": false,
+    "title": "Compose native payment journey and broker-driven privacy status",
+    "sha": "3947074c95fa1e0facd65a8947a2c7e70363c708"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex-continuation-spec-20261109",
+  "ahead": 1,
+  "behind": 463,
+  "unique_commits": 1,
+  "last": "2026-11-09",
+  "diffstat": "1 file changed, 28 insertions(+)",
+  "prs": [
+   {
+    "n": 63,
+    "state": "closed",
+    "draft": true,
+    "title": "docs: ChatGPT-only zero-Codex continuation specification",
+    "sha": "62c6c14539ccc2ac2e56658a81602f6d1ba50d73"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "chatgpt/zero-codex/acceptance-cli-input-bounds-20261110",
+  "ahead": 0,
+  "behind": 461,
+  "unique_commits": 0,
+  "last": "2026-11-10",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 76,
+    "state": "merged",
+    "draft": true,
+    "title": "test(cli): reject adversarial offline acceptance input files",
+    "sha": "2ba1a4e18f4673f006b195e822b5f984effb48e8"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/acceptance-review-boolean-20261110",
+  "ahead": 0,
+  "behind": 461,
+  "unique_commits": 0,
+  "last": "2026-11-10",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 77,
+    "state": "merged",
+    "draft": true,
+    "title": "test(g24): verify literal review approval and no release authority",
+    "sha": "08a9cf1e9abc0fb703b14964062a3da2234fdbb6"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/audit-compat-startup-20261119-112",
+  "ahead": 0,
+  "behind": 217,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 185,
+    "state": "open",
+    "draft": true,
+    "title": "docs(audit): record Pages startup-capability review (112)",
+    "sha": "512a7da0dc49041e25104ba3c341912bc17a38ee"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/audit-compatibility-20261118",
+  "ahead": 0,
+  "behind": 355,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 138,
+    "state": "merged",
+    "draft": false,
+    "title": "docs(audit): randomized static-client inspection ledger through audit 107",
+    "sha": "6fbb0872ad1bad16e4a0e269e75843ec9031aa73"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/audit-evm-schema-20261110",
+  "ahead": 30,
+  "behind": 463,
+  "unique_commits": 30,
+  "last": "2026-11-11",
+  "diffstat": "1 file changed, 312 insertions(+)",
+  "prs": [
+   {
+    "n": 67,
+    "state": "closed",
+    "draft": true,
+    "title": "docs(audit): source-pinned randomized EVM agreement parser review ledger",
+    "sha": "353b3d18eee66d0b7b9a101c9e2c575bb87cd7ab"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "chatgpt/zero-codex/audit-local-policy-20261119-110",
+  "ahead": 0,
+  "behind": 218,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 184,
+    "state": "open",
+    "draft": true,
+    "title": "docs(audit): rotate static-client content-admission review (110)",
+    "sha": "bfed3af3fa53425084f99efa18916433a5868fd1"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/audit-privacy-endpoint-20261119-114",
+  "ahead": 0,
+  "behind": 216,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 186,
+    "state": "open",
+    "draft": true,
+    "title": "docs(audit): record static sharing and privacy endpoint inspections (113\u2013114)",
+    "sha": "06c6b9ab3728fcf743b2c003dd69b0310078b0ad"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/audit-solana-intent-20261119-109",
+  "ahead": 0,
+  "behind": 219,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 182,
+    "state": "merged",
+    "draft": false,
+    "title": "docs(audit): read-only Solana intent and send-marker inspection 109",
+    "sha": "1e0f5729540fb4feda1579aba4da4a500ebd2d80"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/audit-utf8-20261119-108",
+  "ahead": 0,
+  "behind": 230,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 177,
+    "state": "merged",
+    "draft": false,
+    "title": "docs(audit): rotated read-only QR UTF-8 inspection 108",
+    "sha": "4d2d9bdd5a252e43855bbcf4d9ed878acc52e7ba"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/d9-cross-deployment-nonce-20261111",
+  "ahead": 0,
+  "behind": 461,
+  "unique_commits": 0,
+  "last": "2026-11-11",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 97,
+    "state": "merged",
+    "draft": true,
+    "title": "test(d9): retain EVM nonce holds across escrow deployments after journal restart",
+    "sha": "c153a99dd5c876c23bdb115f7037a4bf63cb57d4"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/d9-marker-failure-20261110",
+  "ahead": 37,
+  "behind": 463,
+  "unique_commits": 35,
+  "last": "2026-11-10",
+  "diffstat": "162 files changed, 13251 insertions(+), 216 deletions(-)",
+  "prs": [
+   {
+    "n": 69,
+    "state": "closed",
+    "draft": true,
+    "title": "test(d9): fail closed when durable send marker write reports an error",
+    "sha": "44ca5fcf5e5d94893b5d7a0e3e15735506a76f52"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "chatgpt/zero-codex/d9-restore-regression-20261110",
+   "chatgpt/zero-codex/d9-restored-terminal-20261110",
+   "chatgpt/zero-codex/d9-restored-prepared-20261110"
+  ]
+ },
+ {
+  "branch": "chatgpt/zero-codex/d9-restore-regression-20261110",
+  "ahead": 38,
+  "behind": 463,
+  "unique_commits": 36,
+  "last": "2026-11-10",
+  "diffstat": "163 files changed, 13273 insertions(+), 216 deletions(-)",
+  "prs": [
+   {
+    "n": 70,
+    "state": "closed",
+    "draft": true,
+    "title": "test(d9): retain broadcast-unknown provenance after encrypted fresh-key restore",
+    "sha": "78af7214a1aab97eb3eb7722793bb536e7d6ff39"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "chatgpt/zero-codex/d9-restored-terminal-20261110",
+   "chatgpt/zero-codex/d9-restored-prepared-20261110",
+   "chatgpt/zero-codex/d9-restored-pending-20261110"
+  ]
+ },
+ {
+  "branch": "chatgpt/zero-codex/d9-restored-account-isolation-20261111",
+  "ahead": 48,
+  "behind": 463,
+  "unique_commits": 46,
+  "last": "2026-11-11",
+  "diffstat": "163 files changed, 13462 insertions(+), 216 deletions(-)",
+  "prs": [
+   {
+    "n": 92,
+    "state": "closed",
+    "draft": true,
+    "title": "test(d9): retain account-scoped nonce holds after encrypted recovery",
+    "sha": "b19ae4637538d7c364b4e55a2624b0b908d5cb7f"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "chatgpt/zero-codex/d9-restored-race-20261111"
+  ]
+ },
+ {
+  "branch": "chatgpt/zero-codex/d9-restored-casefold-20261110",
+  "ahead": 44,
+  "behind": 463,
+  "unique_commits": 42,
+  "last": "2026-11-10",
+  "diffstat": "163 files changed, 13392 insertions(+), 216 deletions(-)",
+  "prs": [
+   {
+    "n": 75,
+    "state": "closed",
+    "draft": true,
+    "title": "test(d9): retain restored EVM nonce holds across account casing",
+    "sha": "f393c365937cbadee4bb1a0a35f78c4c105cbcee"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "chatgpt/zero-codex/d9-restored-cross-network-nonce-20261111",
+   "chatgpt/zero-codex/d9-restored-account-isolation-20261111",
+   "chatgpt/zero-codex/d9-restored-race-20261111"
+  ]
+ },
+ {
+  "branch": "chatgpt/zero-codex/d9-restored-cross-network-nonce-20261111",
+  "ahead": 46,
+  "behind": 463,
+  "unique_commits": 44,
+  "last": "2026-11-11",
+  "diffstat": "163 files changed, 13427 insertions(+), 216 deletions(-)",
+  "prs": [
+   {
+    "n": 91,
+    "state": "closed",
+    "draft": true,
+    "title": "test(d9): preserve restored nonce isolation across EVM networks",
+    "sha": "dd5cf16da0c7e0c2f1613153ac746bd6390ec587"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "chatgpt/zero-codex/d9-restored-account-isolation-20261111",
+   "chatgpt/zero-codex/d9-restored-race-20261111"
+  ]
+ },
+ {
+  "branch": "chatgpt/zero-codex/d9-restored-hash-conflict-20261110",
+  "ahead": 43,
+  "behind": 463,
+  "unique_commits": 41,
+  "last": "2026-11-10",
+  "diffstat": "163 files changed, 13360 insertions(+), 216 deletions(-)",
+  "prs": [
+   {
+    "n": 74,
+    "state": "closed",
+    "draft": true,
+    "title": "test(d9): reject conflicting hash after encrypted pending recovery",
+    "sha": "146d06d81474445434070aff557ad56379ad24a3"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "chatgpt/zero-codex/d9-restored-casefold-20261110",
+   "chatgpt/zero-codex/d9-restored-cross-network-nonce-20261111",
+   "chatgpt/zero-codex/d9-restored-account-isolation-20261111"
+  ]
+ },
+ {
+  "branch": "chatgpt/zero-codex/d9-restored-pending-20261110",
+  "ahead": 42,
+  "behind": 463,
+  "unique_commits": 40,
+  "last": "2026-11-10",
+  "diffstat": "163 files changed, 13356 insertions(+), 216 deletions(-)",
+  "prs": [
+   {
+    "n": 73,
+    "state": "closed",
+    "draft": true,
+    "title": "test(d9): retain known-hash pending nonce hold after fresh-key recovery",
+    "sha": "94778c3282a99110922aa260b5f4ea98dd34caf9"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "chatgpt/zero-codex/d9-restored-hash-conflict-20261110",
+   "chatgpt/zero-codex/d9-restored-casefold-20261110",
+   "chatgpt/zero-codex/d9-restored-cross-network-nonce-20261111"
+  ]
+ },
+ {
+  "branch": "chatgpt/zero-codex/d9-restored-prepared-20261110",
+  "ahead": 40,
+  "behind": 463,
+  "unique_commits": 38,
+  "last": "2026-11-10",
+  "diffstat": "163 files changed, 13323 insertions(+), 216 deletions(-)",
+  "prs": [
+   {
+    "n": 72,
+    "state": "closed",
+    "draft": true,
+    "title": "test(d9): preserve restored prepared nonce hold without native promotion",
+    "sha": "92cc054ce9a2ee21936e20d103757e374f4af296"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "chatgpt/zero-codex/d9-restored-pending-20261110",
+   "chatgpt/zero-codex/d9-restored-hash-conflict-20261110",
+   "chatgpt/zero-codex/d9-restored-casefold-20261110"
+  ]
+ },
+ {
+  "branch": "chatgpt/zero-codex/d9-restored-race-20261111",
+  "ahead": 49,
+  "behind": 463,
+  "unique_commits": 47,
+  "last": "2026-11-11",
+  "diffstat": "163 files changed, 13510 insertions(+), 216 deletions(-)",
+  "prs": [
+   {
+    "n": 93,
+    "state": "closed",
+    "draft": true,
+    "title": "test(d9): prevent restored concurrent journals double-reserving EVM nonce",
+    "sha": "e8afa6af3db9ac9575f57beaef61886e3b79683a"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "chatgpt/zero-codex/d9-restored-terminal-20261110",
+  "ahead": 39,
+  "behind": 463,
+  "unique_commits": 37,
+  "last": "2026-11-10",
+  "diffstat": "163 files changed, 13299 insertions(+), 216 deletions(-)",
+  "prs": [
+   {
+    "n": 71,
+    "state": "closed",
+    "draft": true,
+    "title": "test(d9): recovered terminal labels require current native evidence to release nonce",
+    "sha": "06305ebaccd99fa8e2ce7a9d5eccc05d9fbde28f"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "chatgpt/zero-codex/d9-restored-prepared-20261110",
+   "chatgpt/zero-codex/d9-restored-pending-20261110",
+   "chatgpt/zero-codex/d9-restored-hash-conflict-20261110"
+  ]
+ },
+ {
+  "branch": "chatgpt/zero-codex/docs-collaboration-20261117",
+  "ahead": 1,
+  "behind": 433,
+  "unique_commits": 1,
+  "last": "2026-11-17",
+  "diffstat": "1 file changed, 34 insertions(+)",
+  "prs": [
+   {
+    "n": 131,
+    "state": "closed",
+    "draft": true,
+    "title": "docs(handoff): track GitHub collaboration inventory and blocked CI",
+    "sha": "e21a58e6a4d09c099d3249660ddec770f2164a74"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "chatgpt/zero-codex/docs-python-baseline-20261116",
+  "ahead": 1,
+  "behind": 433,
+  "unique_commits": 1,
+  "last": "2026-11-16",
+  "diffstat": "1 file changed, 1 insertion(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 129,
+    "state": "closed",
+    "draft": true,
+    "title": "docs: align operator Python baseline with supported CI version",
+    "sha": "75a5e35b56310a9660aa7c6a3855db3c64e759f4"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "chatgpt/zero-codex/docs-static-offers-status-20261116",
+  "ahead": 0,
+  "behind": 461,
+  "unique_commits": 0,
+  "last": "2026-11-16",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 121,
+    "state": "merged",
+    "draft": false,
+    "title": "docs: clarify merged synthetic Offers review versus live discovery",
+    "sha": "30efa0e158c6b50525c8e0dced494faa9f54eb08"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/docs-status-20261118",
+  "ahead": 0,
+  "behind": 361,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 139,
+    "state": "merged",
+    "draft": true,
+    "title": "docs: reconcile November 18 integration status and wiki release gates",
+    "sha": "708d937df7e4799e4ad212b3293bec923f619940"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/docs-wiki-20261110",
+  "ahead": 0,
+  "behind": 625,
+  "unique_commits": 0,
+  "last": "2026-11-11",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 68,
+    "state": "merged",
+    "draft": true,
+    "title": "docs(wiki): separate User Guide and Developer Guide, repair stale entry pages",
+    "sha": "c14cfd07a440f03b5f57e35c8d39e63cdabfd5bf"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/docs-wiki-status-20261119-108",
+  "ahead": 6,
+  "behind": 231,
+  "unique_commits": 6,
+  "last": "2026-11-18",
+  "diffstat": "5 files changed, 65 insertions(+), 9 deletions(-)",
+  "prs": [
+   {
+    "n": 178,
+    "state": "open",
+    "draft": false,
+    "title": "docs(wiki): reconcile qualified main, resumption, and merge policy",
+    "sha": "4eead2af05e3e301b9e05cc9023a63047ef6dcdf"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "chatgpt/zero-codex/g05-transport-path-binding-20261111",
+  "ahead": 0,
+  "behind": 461,
+  "unique_commits": 0,
+  "last": "2026-11-11",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 89,
+    "state": "merged",
+    "draft": true,
+    "title": "test(g05): bind transport grants to exact destination path and query",
+    "sha": "053056975ed0e6e7ff02345f0291ae7f71cb3eb9"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/g12-erc20-withdraw-binding-20261111",
+  "ahead": 0,
+  "behind": 461,
+  "unique_commits": 0,
+  "last": "2026-11-11",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 96,
+    "state": "merged",
+    "draft": true,
+    "title": "test(g12): bind historical ERC-20 recovery withdrawals to chain recipient and asset",
+    "sha": "9786b221552fbbc12ea5d4fe644d1a3b45cd36a0"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/g12-native-withdraw-recipient-20261111",
+  "ahead": 0,
+  "behind": 461,
+  "unique_commits": 0,
+  "last": "2026-11-11",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 94,
+    "state": "merged",
+    "draft": true,
+    "title": "test(g12): bind offline deferred withdrawal plans to native recipient",
+    "sha": "84bb67f6e438b26bd1d321995c427d6a86a58930"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/g12-recovery-cli-file-identity-20261111",
+  "ahead": 0,
+  "behind": 459,
+  "unique_commits": 0,
+  "last": "2026-11-11",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 87,
+    "state": "merged",
+    "draft": true,
+    "title": "fix(g12): reject symlinked and replaced recovery CLI reference files",
+    "sha": "619fc7413fa65e63db39e5a63bf1bbfdb4ff1d2b"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/g16-bilateral-replay-20261111",
+  "ahead": 0,
+  "behind": 461,
+  "unique_commits": 0,
+  "last": "2026-11-11",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 95,
+    "state": "merged",
+    "draft": true,
+    "title": "test(g16): reject buyer/seller acceptance replays across immutable EVM terms",
+    "sha": "969d02aecf86c6be18dde509b5cf0016345b0fe4"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/g18-final-chain-recheck-20261111",
+  "ahead": 0,
+  "behind": 461,
+  "unique_commits": 0,
+  "last": "2026-11-11",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 85,
+    "state": "merged",
+    "draft": true,
+    "title": "test(g18): refuse post-proof chain switches in native payment guidance",
+    "sha": "921f067769188f53c2d379f035695a40ae978083"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/g18-receipt-own-data-20261111",
+  "ahead": 0,
+  "behind": 461,
+  "unique_commits": 0,
+  "last": "2026-11-11",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 88,
+    "state": "merged",
+    "draft": true,
+    "title": "test(g18): reject inherited, accessor and proxy-backed receipt RPC evidence",
+    "sha": "c16e7617f0c5d165902ec15c67591a230d947fd2"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/g20-chat-scope-regression-20261111",
+  "ahead": 0,
+  "behind": 461,
+  "unique_commits": 0,
+  "last": "2026-11-11",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 86,
+    "state": "merged",
+    "draft": true,
+    "title": "test(g20): reject encrypted chat replay across EVM network and deployment scopes",
+    "sha": "a5c74990f0f5e9162a23450db5e9af00f37d88e8"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/g25-public-endpoint-regression-20261110",
+  "ahead": 1,
+  "behind": 462,
+  "unique_commits": 0,
+  "last": "2026-11-10",
+  "diffstat": "1 file changed, 21 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 79,
+    "state": "closed",
+    "draft": true,
+    "title": "test(g25): fail closed for credentialed public registry RPC URLs",
+    "sha": "e0a9033158d1ae874c78de7f25d0be0aa3a13157"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/g26-clear-reentrancy-20261111",
+  "ahead": 0,
+  "behind": 461,
+  "unique_commits": 0,
+  "last": "2026-11-11",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 90,
+    "state": "merged",
+    "draft": true,
+    "title": "test(g26): invalidate diagnostics export previews before reentrant clear",
+    "sha": "548495515c83fc1389837f00eb0468758cd232fd"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/http-buffer-lifecycle-20261110",
+  "ahead": 1,
+  "behind": 462,
+  "unique_commits": 0,
+  "last": "2026-11-10",
+  "diffstat": "1 file changed, 39 insertions(+)",
+  "prs": [
+   {
+    "n": 80,
+    "state": "closed",
+    "draft": true,
+    "title": "test(g05): verify HTTP upload copy, zeroization and fail-closed size limit",
+    "sha": "5f2381ab42c27984dbb1cc872468dd3e09771690"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/qr-display-chunk-regression-20261118",
+  "ahead": 0,
+  "behind": 305,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 171,
+    "state": "merged",
+    "draft": false,
+    "title": "fix(qr): bound display grouping size (D6, regression first)",
+    "sha": "5984dc823c25399a001b5f059c79db89f51a1324"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/qr-jcs-array-trap-20261118",
+  "ahead": 0,
+  "behind": 305,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 172,
+    "state": "merged",
+    "draft": false,
+    "title": "fix(qr): normalize JCS array descriptor traps (test-first)",
+    "sha": "56b904e5c4fba36a4688ab8411123926c90d1e28"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/qualify-pr61-20261110",
+  "ahead": 30,
+  "behind": 463,
+  "unique_commits": 30,
+  "last": "2026-11-11",
+  "diffstat": "1 file changed, 872 insertions(+)",
+  "prs": [
+   {
+    "n": 66,
+    "state": "closed",
+    "draft": true,
+    "title": "docs: pin PR #61 exact-head qualification and remaining security gates",
+    "sha": "a1930a3596f76eff4c29a1ee2991d6acd7f35895"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "chatgpt/zero-codex/recovery-reference-identity-20261115",
+  "ahead": 0,
+  "behind": 459,
+  "unique_commits": 0,
+  "last": "2026-11-15",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 117,
+    "state": "merged",
+    "draft": false,
+    "title": "fix(web): identify filtered recovery references by stable record ID",
+    "sha": "85849f7b267dddceffc35ef5253da4a23ef9be05"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/registry-concurrency-20261110",
+  "ahead": 1,
+  "behind": 462,
+  "unique_commits": 0,
+  "last": "2026-11-10",
+  "diffstat": "1 file changed, 49 insertions(+)",
+  "prs": [
+   {
+    "n": 78,
+    "state": "closed",
+    "draft": true,
+    "title": "test(g11): verify concurrent registry loads cannot replace authenticated snapshot",
+    "sha": "a213166ea83a0c5ec0768f693ff583413e8e976b"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/review-read-bounds-20261119-119",
+  "ahead": 0,
+  "behind": 216,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 187,
+    "state": "merged",
+    "draft": true,
+    "title": "fix(web): bound actual trade-review reads before retention (test-first)",
+    "sha": "6537693eb526969c46d94cfa7f24a5fe02e82116"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "chatgpt/zero-codex/web-recovery-unknown-20261118-0130",
+  "ahead": 0,
+  "behind": 370,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 149,
+    "state": "merged",
+    "draft": false,
+    "title": "test(web): preserve unknown-broadcast recovery references after fresh-key restore",
+    "sha": "90b9b85715f1e04522b828ecdbc4858e92a1b88e"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "claude/adoring-wozniak-850ue6",
+  "ahead": 0,
+  "behind": 615,
+  "unique_commits": 0,
+  "last": "2026-10-25",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 5,
+    "state": "merged",
+    "draft": false,
+    "title": "Bounded local profile capacity, inventory and create/restore through Worker",
+    "sha": "81c2dc889fa2a66eec2259ce3a911132386d1aa1"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "claude/compassionate-gauss-uyhfih",
+  "ahead": 1,
+  "behind": 462,
+  "unique_commits": 1,
+  "last": "2026-11-11",
+  "diffstat": "2 files changed, 34 insertions(+)",
+  "prs": [
+   {
+    "n": 116,
+    "state": "closed",
+    "draft": false,
+    "title": "Docs: preserve D1/D4/D6/D9 implementation ownership and M2A continuation tasks",
+    "sha": "970ac80f08c04e8d340ee57d901e48e26a667a18"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "claude/compassionate-turing-efv38b",
+  "ahead": 137,
+  "behind": 0,
+  "unique_commits": 79,
+  "last": "2026-12-03",
+  "diffstat": "314 files changed, 44594 insertions(+), 356 deletions(-)",
+  "prs": [],
+  "status": "unique"
+ },
+ {
+  "branch": "claude/confident-fermi-g6wjp3",
+  "ahead": 0,
+  "behind": 620,
+  "unique_commits": 0,
+  "last": "2026-11-17",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 128,
+    "state": "closed",
+    "draft": true,
+    "title": "Integrate Solana D5, red-team remediation (D9/exchange/locale), D9 and G3 reviews",
+    "sha": "64c7c1861779ea34632f2f800b80bdaecbaefa03"
+   },
+   {
+    "n": 118,
+    "state": "merged",
+    "draft": false,
+    "title": "Ultracode integration: D9 send marker, canonical reader, red-team pass, SECURITY.md",
+    "sha": "25b4be639ba6776a5ea10911a6dea7a2106a1300"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "claude/docs-screenshots",
+  "ahead": 0,
+  "behind": 569,
+  "unique_commits": 0,
+  "last": "2026-10-28",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 13,
+    "state": "merged",
+    "draft": true,
+    "title": "docs: add README screenshots",
+    "sha": "c1e31918ed5e4e370e7217a6a654ea360c71f4b4"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "claude/friendly-dijkstra-nsi310",
+  "ahead": 6,
+  "behind": 463,
+  "unique_commits": 6,
+  "last": "2026-11-10",
+  "diffstat": "10 files changed, 309 insertions(+), 4 deletions(-)",
+  "prs": [
+   {
+    "n": 65,
+    "state": "closed",
+    "draft": true,
+    "title": "M2A tranche: race/boundary evidence, audit fixes, gap table, M2B record",
+    "sha": "bd26833555e13408825942e9696157ed68e9980e"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "claude/gifted-faraday-73kydc",
+  "ahead": 13,
+  "behind": 475,
+  "unique_commits": 12,
+  "last": "2026-11-04",
+  "diffstat": "10 files changed, 715 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 49,
+    "state": "merged",
+    "draft": false,
+    "title": "Record owner acceptance of decisions D4, D6, D7 (D1/D5 from base)",
+    "sha": "8fb081b492ccf9ecef4dc47525c753cac670dacb"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "integration/p2p-consolidated-20261109"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy",
+  "ahead": 93,
+  "behind": 475,
+  "unique_commits": 93,
+  "last": "2026-11-18",
+  "diffstat": "632 files changed, 164893 insertions(+), 454 deletions(-)",
+  "prs": [
+   {
+    "n": 28,
+    "state": "open",
+    "draft": true,
+    "title": "Fix PR #26 browser, cancellation, relay and HTTP defects",
+    "sha": "b89a87a3f7ddbd7d2e0fd155013dc6743cfaa501"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-decisions",
+  "ahead": 11,
+  "behind": 475,
+  "unique_commits": 11,
+  "last": "2026-11-04",
+  "diffstat": "10 files changed, 715 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 29,
+    "state": "merged",
+    "draft": true,
+    "title": "Propose owner decision packets D1 to D9",
+    "sha": "89d0a928e9e1127a4c8911f9437359260bd06ab6"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/gifted-faraday-73kydc",
+   "integration/p2p-consolidated-20261109"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-journey",
+  "ahead": 103,
+  "behind": 475,
+  "unique_commits": 100,
+  "last": "2026-11-04",
+  "diffstat": "632 files changed, 166084 insertions(+), 454 deletions(-)",
+  "prs": [
+   {
+    "n": 35,
+    "state": "open",
+    "draft": true,
+    "title": "Fix PR #31 journey findings F01, F03 and F06 (parked pending D9)",
+    "sha": "4c5d01c639d05c0ec6ecba9bf162d5fa2a9abf05"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-m0-s01-tooling",
+  "ahead": 3,
+  "behind": 474,
+  "unique_commits": 3,
+  "last": "2026-11-04",
+  "diffstat": "20 files changed, 1205 insertions(+), 24 deletions(-)",
+  "prs": [
+   {
+    "n": 37,
+    "state": "open",
+    "draft": false,
+    "title": "Split PR #26 (1/12): gate tooling, signature oracle, Sepolia and formal EVM checks",
+    "sha": "81a295d5cd3936b88eded7e52b6f2a78989f6ea7"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-m0-s02-core-contracts-storage",
+   "claude/loving-einstein-xgzvdy-m0-s03-core-messaging",
+   "claude/loving-einstein-xgzvdy-m0-s04-wallet-release"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-m0-s02-core-contracts-storage",
+  "ahead": 7,
+  "behind": 474,
+  "unique_commits": 5,
+  "last": "2026-11-04",
+  "diffstat": "62 files changed, 3486 insertions(+), 90 deletions(-)",
+  "prs": [
+   {
+    "n": 38,
+    "state": "closed",
+    "draft": false,
+    "title": "Split PR #26 (2/12): core schemas, domain, transport, storage and identity",
+    "sha": "71a56d10405bacc7ab39f29d1b63b4bde8a82504"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-m0-s03-core-messaging",
+   "claude/loving-einstein-xgzvdy-m0-s04-wallet-release",
+   "claude/loving-einstein-xgzvdy-m0-s05-web-locale-leaf"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-m0-s03-core-messaging",
+  "ahead": 11,
+  "behind": 474,
+  "unique_commits": 7,
+  "last": "2026-11-04",
+  "diffstat": "73 files changed, 3921 insertions(+), 161 deletions(-)",
+  "prs": [
+   {
+    "n": 39,
+    "state": "closed",
+    "draft": false,
+    "title": "Split PR #26 (3/12): relay and messaging bounds with per-subscription dedupe",
+    "sha": "404dc3daa8b19904c7da29d71d49d8df0f5e03ba"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-m0-s04-wallet-release",
+   "claude/loving-einstein-xgzvdy-m0-s05-web-locale-leaf",
+   "parallel/localization-blank-warning-20261113"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-m0-s04-wallet-release",
+  "ahead": 14,
+  "behind": 474,
+  "unique_commits": 8,
+  "last": "2026-11-04",
+  "diffstat": "91 files changed, 5286 insertions(+), 201 deletions(-)",
+  "prs": [
+   {
+    "n": 40,
+    "state": "open",
+    "draft": false,
+    "title": "Split PR #26 (4/12): wallet EIP-1271 acceptance and signed asset updates",
+    "sha": "7706859d2385cae0f8e49615392de08dfee83f84"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-m0-s05-web-locale-leaf",
+   "parallel/localization-blank-warning-20261113",
+   "claude/loving-einstein-xgzvdy-m0-s06-web-runtime-ui"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-m0-s05-web-locale-leaf",
+  "ahead": 18,
+  "behind": 474,
+  "unique_commits": 10,
+  "last": "2026-11-04",
+  "diffstat": "131 files changed, 7786 insertions(+), 256 deletions(-)",
+  "prs": [
+   {
+    "n": 41,
+    "state": "closed",
+    "draft": false,
+    "title": "Split PR #26 (5/12): web locale runtime and unwired leaf modules",
+    "sha": "dd2a648140e79b0c0148ffb2a6be87fdf1b3c330"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "parallel/localization-blank-warning-20261113",
+   "claude/loving-einstein-xgzvdy-m0-s06-web-runtime-ui",
+   "claude/loving-einstein-xgzvdy-m0-s07-native-journey"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-m0-s06-web-runtime-ui",
+  "ahead": 23,
+  "behind": 474,
+  "unique_commits": 13,
+  "last": "2026-11-04",
+  "diffstat": "185 files changed, 12414 insertions(+), 425 deletions(-)",
+  "prs": [
+   {
+    "n": 42,
+    "state": "open",
+    "draft": false,
+    "title": "Split PR #26 (6/12): personalization, web runtime, UI wiring and browser qualification",
+    "sha": "58b3c876ae6036114a195af6b2dcc4c9cc2a09ad"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-m0-s07-native-journey",
+   "claude/loving-einstein-xgzvdy-m0-s08-portal-lab-docs",
+   "claude/loving-einstein-xgzvdy-m0-s09-intake"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-m0-s07-native-journey",
+  "ahead": 28,
+  "behind": 474,
+  "unique_commits": 16,
+  "last": "2026-11-04",
+  "diffstat": "206 files changed, 15085 insertions(+), 425 deletions(-)",
+  "prs": [
+   {
+    "n": 43,
+    "state": "open",
+    "draft": false,
+    "title": "Split PR #26 (7/12): native private-trade journey and retention",
+    "sha": "bc549f477f86e27516f554c7f1923a7147b82ea4"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-m0-s08-portal-lab-docs",
+   "claude/loving-einstein-xgzvdy-m0-s09-intake",
+   "claude/loving-einstein-xgzvdy-m0-s10-optional-packages"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-m0-s08-portal-lab-docs",
+  "ahead": 33,
+  "behind": 474,
+  "unique_commits": 19,
+  "last": "2026-11-04",
+  "diffstat": "245 files changed, 17297 insertions(+), 440 deletions(-)",
+  "prs": [
+   {
+    "n": 44,
+    "state": "open",
+    "draft": false,
+    "title": "Split PR #26 (8/12): recovery portal, test lab, docs tooling and distribution",
+    "sha": "f8a9aa1430129fd57fd9217402577106bebeca7a"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-m0-s09-intake",
+   "claude/loving-einstein-xgzvdy-m0-s10-optional-packages",
+   "claude/loving-einstein-xgzvdy-m0-s11-governance-ci"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-m0-s09-intake",
+  "ahead": 37,
+  "behind": 474,
+  "unique_commits": 21,
+  "last": "2026-11-04",
+  "diffstat": "272 files changed, 27251 insertions(+), 440 deletions(-)",
+  "prs": [
+   {
+    "n": 45,
+    "state": "open",
+    "draft": false,
+    "title": "Split PR #26 (9/12): dependency and candidate intake evaluations",
+    "sha": "5a9997485b9dbdc1c9bf8a23c3b372728515c295"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-m0-s10-optional-packages",
+   "claude/loving-einstein-xgzvdy-m0-s11-governance-ci",
+   "claude/loving-einstein-xgzvdy-m0-s12-evidence"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-m0-s10-optional-packages",
+  "ahead": 43,
+  "behind": 474,
+  "unique_commits": 24,
+  "last": "2026-11-04",
+  "diffstat": "406 files changed, 59781 insertions(+), 440 deletions(-)",
+  "prs": [
+   {
+    "n": 46,
+    "state": "open",
+    "draft": false,
+    "title": "Split PR #26 (10/12): optional reference packages (D7 recommends parking)",
+    "sha": "0baa3c1ae5a71e766df95217f6ff4d3db5b1cd03"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-m0-s11-governance-ci",
+   "claude/loving-einstein-xgzvdy-m0-s12-evidence"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-m0-s11-governance-ci",
+  "ahead": 49,
+  "behind": 474,
+  "unique_commits": 27,
+  "last": "2026-11-04",
+  "diffstat": "440 files changed, 62575 insertions(+), 440 deletions(-)",
+  "prs": [
+   {
+    "n": 47,
+    "state": "open",
+    "draft": false,
+    "title": "Split PR #26 (11/12): governance records, assurance packet and final CI wiring",
+    "sha": "14d7c5e267962a68feb422e551b45ccbeba832bd"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-m0-s12-evidence"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-m0-s12-evidence",
+  "ahead": 53,
+  "behind": 474,
+  "unique_commits": 28,
+  "last": "2026-11-04",
+  "diffstat": "630 files changed, 164642 insertions(+), 454 deletions(-)",
+  "prs": [
+   {
+    "n": 48,
+    "state": "open",
+    "draft": false,
+    "title": "Split PR #26 (12/12): execution evidence, review receipts and root docs",
+    "sha": "494703e837897d04bce1cb04134fa8be6b747377"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-s00-ci-triggers",
+  "ahead": 0,
+  "behind": 474,
+  "unique_commits": 0,
+  "last": "2026-11-04",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 36,
+    "state": "merged",
+    "draft": false,
+    "title": "Split PR #26 (0/12): run CI once per change and cancel superseded runs",
+    "sha": "a88560741e60146a424cc18fcb2cc1043756ae3e"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-s01-tooling",
+  "ahead": 1,
+  "behind": 474,
+  "unique_commits": 1,
+  "last": "2026-11-04",
+  "diffstat": "20 files changed, 1187 insertions(+), 24 deletions(-)",
+  "prs": [],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-s02-core-contracts-storage",
+   "claude/loving-einstein-xgzvdy-m0-s01-tooling",
+   "claude/loving-einstein-xgzvdy-s03-core-messaging"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-s02-core-contracts-storage",
+  "ahead": 2,
+  "behind": 474,
+  "unique_commits": 2,
+  "last": "2026-11-04",
+  "diffstat": "60 files changed, 3339 insertions(+), 88 deletions(-)",
+  "prs": [],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-s03-core-messaging",
+   "claude/loving-einstein-xgzvdy-s04-wallet-release",
+   "claude/loving-einstein-xgzvdy-s05-web-locale-leaf"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-s03-core-messaging",
+  "ahead": 3,
+  "behind": 474,
+  "unique_commits": 3,
+  "last": "2026-11-04",
+  "diffstat": "68 files changed, 3673 insertions(+), 153 deletions(-)",
+  "prs": [],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-s04-wallet-release",
+   "claude/loving-einstein-xgzvdy-s05-web-locale-leaf",
+   "claude/loving-einstein-xgzvdy-s06-web-runtime-ui"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-s04-wallet-release",
+  "ahead": 4,
+  "behind": 474,
+  "unique_commits": 4,
+  "last": "2026-11-04",
+  "diffstat": "85 files changed, 4854 insertions(+), 193 deletions(-)",
+  "prs": [],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-s05-web-locale-leaf",
+   "claude/loving-einstein-xgzvdy-s06-web-runtime-ui",
+   "claude/loving-einstein-xgzvdy-s07-native-journey"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-s05-web-locale-leaf",
+  "ahead": 5,
+  "behind": 474,
+  "unique_commits": 5,
+  "last": "2026-11-04",
+  "diffstat": "125 files changed, 7347 insertions(+), 248 deletions(-)",
+  "prs": [],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-s06-web-runtime-ui",
+   "claude/loving-einstein-xgzvdy-s07-native-journey",
+   "claude/loving-einstein-xgzvdy-s08-portal-lab-docs"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-s06-web-runtime-ui",
+  "ahead": 6,
+  "behind": 474,
+  "unique_commits": 6,
+  "last": "2026-11-04",
+  "diffstat": "178 files changed, 11939 insertions(+), 417 deletions(-)",
+  "prs": [],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-s07-native-journey",
+   "claude/loving-einstein-xgzvdy-s08-portal-lab-docs",
+   "claude/loving-einstein-xgzvdy-s09-intake"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-s07-native-journey",
+  "ahead": 7,
+  "behind": 474,
+  "unique_commits": 7,
+  "last": "2026-11-04",
+  "diffstat": "199 files changed, 14608 insertions(+), 417 deletions(-)",
+  "prs": [],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-s08-portal-lab-docs",
+   "claude/loving-einstein-xgzvdy-s09-intake",
+   "claude/loving-einstein-xgzvdy-s10-optional-packages"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-s08-portal-lab-docs",
+  "ahead": 8,
+  "behind": 474,
+  "unique_commits": 8,
+  "last": "2026-11-04",
+  "diffstat": "238 files changed, 16816 insertions(+), 432 deletions(-)",
+  "prs": [],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-s09-intake",
+   "claude/loving-einstein-xgzvdy-s10-optional-packages",
+   "claude/loving-einstein-xgzvdy-s11-governance-ci"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-s09-intake",
+  "ahead": 9,
+  "behind": 474,
+  "unique_commits": 9,
+  "last": "2026-11-04",
+  "diffstat": "264 files changed, 26765 insertions(+), 432 deletions(-)",
+  "prs": [],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-s10-optional-packages",
+   "claude/loving-einstein-xgzvdy-s11-governance-ci",
+   "claude/loving-einstein-xgzvdy-s12-evidence"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-s10-optional-packages",
+  "ahead": 10,
+  "behind": 474,
+  "unique_commits": 10,
+  "last": "2026-11-04",
+  "diffstat": "398 files changed, 59286 insertions(+), 432 deletions(-)",
+  "prs": [],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-s11-governance-ci",
+   "claude/loving-einstein-xgzvdy-s12-evidence"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-s11-governance-ci",
+  "ahead": 11,
+  "behind": 474,
+  "unique_commits": 11,
+  "last": "2026-11-04",
+  "diffstat": "429 files changed, 61830 insertions(+), 432 deletions(-)",
+  "prs": [],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/loving-einstein-xgzvdy-s12-evidence"
+  ]
+ },
+ {
+  "branch": "claude/loving-einstein-xgzvdy-s12-evidence",
+  "ahead": 12,
+  "behind": 474,
+  "unique_commits": 12,
+  "last": "2026-11-04",
+  "diffstat": "619 files changed, 163897 insertions(+), 446 deletions(-)",
+  "prs": [],
+  "status": "unique"
+ },
+ {
+  "branch": "claude/p2p-offramp-consolidation-k5h13u",
+  "ahead": 3,
+  "behind": 371,
+  "unique_commits": 3,
+  "last": "2026-11-18",
+  "diffstat": "8 files changed, 320 insertions(+), 17 deletions(-)",
+  "prs": [
+   {
+    "n": 142,
+    "state": "open",
+    "draft": true,
+    "title": "Consolidation run 3: post-#134 retirement script, branching rules, ledger entry",
+    "sha": "d8c56d7ddc44661f4fd86c8db6dff411d9e10d10"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "claude/p2p-offramp-evm-escrow-vc7stk",
+  "ahead": 4,
+  "behind": 371,
+  "unique_commits": 4,
+  "last": "2026-11-18",
+  "diffstat": "31 files changed, 2869 insertions(+), 65 deletions(-)",
+  "prs": [
+   {
+    "n": 159,
+    "state": "open",
+    "draft": true,
+    "title": "G1/G2: D1 peer acceptance in exchange v2, wallet signer, localnet build profile (in progress)",
+    "sha": "1d3f59a9474a058b4b09c1fc4cdbe00f46335302"
+   },
+   {
+    "n": 84,
+    "state": "merged",
+    "draft": true,
+    "title": "EVM MVP: upstream reuse matrix, viem/nostr-tools differential oracles, relay failover diagnosis",
+    "sha": "edc8a6971819a5e726f4c22813b4e51a6b9d8f9e"
+   }
+  ],
+  "status": "unique",
+  "note": "PR merged but patches not patch-id-equal on main (squash/rewrite?) \u2014 verify by content"
+ },
+ {
+  "branch": "claude/p2p-offramp-integration-aan57u",
+  "ahead": 0,
+  "behind": 611,
+  "unique_commits": 0,
+  "last": "2026-10-27",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 7,
+    "state": "merged",
+    "draft": false,
+    "title": "Unmounted trade-terms review and synthetic local EVM scenario fixtures",
+    "sha": "48074e750cf64fefc3df6b0a7997e40a4c8fcb31"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "claude/p2p-offramp-prompt-lqcgno",
+  "ahead": 3,
+  "behind": 463,
+  "unique_commits": 3,
+  "last": "2026-11-10",
+  "diffstat": "11 files changed, 231 insertions(+), 8 deletions(-)",
+  "prs": [
+   {
+    "n": 64,
+    "state": "closed",
+    "draft": true,
+    "title": "docs: M2A orchestration prompt",
+    "sha": "25a01987385b49e9c28199fdfb4a874b29a6ad89"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "claude/post-merge-followups",
+  "ahead": 0,
+  "behind": 571,
+  "unique_commits": 0,
+  "last": "2026-10-27",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 9,
+    "state": "merged",
+    "draft": false,
+    "title": "Post-merge follow-ups: Home link to terms review, responsive review check, merge record",
+    "sha": "ec65012dbb94189180d3da52de2619cc22fe0482"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "claude/quirky-knuth-3s6ysy",
+  "ahead": 1,
+  "behind": 475,
+  "unique_commits": 1,
+  "last": "2026-11-04",
+  "diffstat": "1 file changed, 547 insertions(+)",
+  "prs": [
+   {
+    "n": 27,
+    "state": "closed",
+    "draft": true,
+    "title": "Add evidence-grounded execution prompt for the next autonomous run",
+    "sha": "2f839b12768700ac6c3b674f75a144c6ec19fa93"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "claude/recovery-consolidation",
+  "ahead": 11,
+  "behind": 570,
+  "unique_commits": 11,
+  "last": "2026-10-28",
+  "diffstat": "996 files changed, 64632 insertions(+), 145 deletions(-)",
+  "prs": [
+   {
+    "n": 11,
+    "state": "merged",
+    "draft": true,
+    "title": "Consolidate recovered private-lineage source (snapshot 0770e298) with main",
+    "sha": "7586b5fd0a9daa0ec7f0b610a3a6de25442a6a25"
+   }
+  ],
+  "status": "unique",
+  "note": "PR merged but patches not patch-id-equal on main (squash/rewrite?) \u2014 verify by content"
+ },
+ {
+  "branch": "claude/relaxed-allen-n4whaq",
+  "ahead": 4,
+  "behind": 0,
+  "unique_commits": 4,
+  "last": "2026-12-03",
+  "diffstat": "1 file changed, 65 insertions(+)",
+  "prs": [
+   {
+    "n": 298,
+    "state": "open",
+    "draft": true,
+    "title": "docs: consolidation continuation prompt",
+    "sha": "ec4f69dbf061dd0453eb523ff78ca5d804a75f7e"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "claude/sleepy-fermat-4s6ocx",
+  "ahead": 0,
+  "behind": 370,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 157,
+    "state": "merged",
+    "draft": true,
+    "title": "chain-solana: settlement planner, frozen-vault policy and reader hardening",
+    "sha": "f1d9dd63a2ac9d55912899f8c6233456ebf8a499"
+   },
+   {
+    "n": 50,
+    "state": "merged",
+    "draft": true,
+    "title": "Add the D5 Solana basic escrow program and read-only adapter",
+    "sha": "e2e25cf0f5aa43c23d4f70ad8ef1c120b7df9746"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "claude/sweet-noether-arf6ne",
+  "ahead": 0,
+  "behind": 603,
+  "unique_commits": 0,
+  "last": "2026-10-30",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 10,
+    "state": "merged",
+    "draft": true,
+    "title": "EVM escrow, G12 reconcile, relay, nostr-crypto, and the NIP-17 encrypted terms exchange",
+    "sha": "391653eaba946f77057b01fd03d3c234958bcf1d"
+   },
+   {
+    "n": 3,
+    "state": "merged",
+    "draft": true,
+    "title": "Integrate noncustodial foundation and remaining-work plan",
+    "sha": "3df560fcc2cae2f6031ec258b53ce37ad03c6510"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "claude/sweet-shannon-grykla",
+  "ahead": 0,
+  "behind": 623,
+  "unique_commits": 0,
+  "last": "2026-10-30",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 12,
+    "state": "merged",
+    "draft": true,
+    "title": "Integration: #11 recovery consolidation + #10 escrow/G12/relay/nostr-crypto on main",
+    "sha": "7165626c17d8afb7ad7fce461ae7df9cbfcdba07"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "claude/tender-goodall-db3cot",
+  "ahead": 0,
+  "behind": 459,
+  "unique_commits": 0,
+  "last": "2026-11-11",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 83,
+    "state": "merged",
+    "draft": true,
+    "title": "test: integrate isolated regression tests #78\u2013#80 (Issue #82 step 2)",
+    "sha": "8783636e7a1739b5e884cec62fbecf9c77a0ceaf"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "claude/trade-review-integration",
+  "ahead": 0,
+  "behind": 596,
+  "unique_commits": 0,
+  "last": "2026-10-27",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 8,
+    "state": "merged",
+    "draft": false,
+    "title": "Local trade-terms review journey (mounted), synthetic demo build, boundary-check fix",
+    "sha": "1450c537deadf2abbb56ebf18f2bbd5e71bad62d"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "claude/vibrant-cray-ny4gum",
+  "ahead": 55,
+  "behind": 463,
+  "unique_commits": 46,
+  "last": "2026-11-11",
+  "diffstat": "302 files changed, 26401 insertions(+), 484 deletions(-)",
+  "prs": [
+   {
+    "n": 81,
+    "state": "open",
+    "draft": true,
+    "title": "Integrate #56 Sonar fixes and split-stack extractions #37/#38/#40\u2013#43",
+    "sha": "a45e932a37153590bc329c1e9012cf18e37fe12c"
+   },
+   {
+    "n": 56,
+    "state": "open",
+    "draft": true,
+    "title": "Resolve PR #54 review findings, harden agent workflow, record live project state",
+    "sha": "a45e932a37153590bc329c1e9012cf18e37fe12c"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "codex/arbitration-main-g19-20261120",
+  "ahead": 2,
+  "behind": 145,
+  "unique_commits": 1,
+  "last": "2026-11-20",
+  "diffstat": "20 files changed, 1284 insertions(+)",
+  "prs": [
+   {
+    "n": 226,
+    "state": "open",
+    "draft": false,
+    "title": "Integrate optional arbitration reference with current main",
+    "sha": "6937cb01c34c0df38055a41a5c487ecf5ac0446d"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/optional-composition-evidence-g8-20261120",
+   "codex/optional-complete-evidence-g10-20261120",
+   "codex/optional-corrected-evidence-g9-20261120"
+  ]
+ },
+ {
+  "branch": "codex/backup-cross-browser-g13-20261120",
+  "ahead": 0,
+  "behind": 159,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 217,
+    "state": "closed",
+    "draft": true,
+    "title": "Add Firefox and WebKit qualification for backup verification",
+    "sha": "973d7b046df54856e0f71688db7a3efd879e7c2d"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/backup-verification-ui-g12-20261120",
+  "ahead": 0,
+  "behind": 160,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 215,
+    "state": "closed",
+    "draft": true,
+    "title": "Complete explicit backup-file verification in Recovery",
+    "sha": "e77a2d3e758ee3b416d8d96ecd979526c7ae78ce"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/browser-funding-continuation-g37-20261120",
+  "ahead": 73,
+  "behind": 587,
+  "unique_commits": 73,
+  "last": "2026-11-20",
+  "diffstat": "1252 files changed, 73906 insertions(+), 105 deletions(-)",
+  "prs": [
+   {
+    "n": 242,
+    "state": "open",
+    "draft": true,
+    "title": "feat(solana): complete saved-proposal seller funding and recovery flow",
+    "sha": "00efff307b10c5ed9a8bd604a21eb2bf5816e7ef"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/pr242-payout-readiness-diagnostics-20261122"
+  ]
+ },
+ {
+  "branch": "codex/browser-sharing-startup-acceptance-20261121",
+  "ahead": 27,
+  "behind": 587,
+  "unique_commits": 27,
+  "last": "2026-11-23",
+  "diffstat": "281 files changed, 20019 insertions(+), 35 deletions(-)",
+  "prs": [
+   {
+    "n": 243,
+    "state": "open",
+    "draft": true,
+    "title": "test: real Chromium acceptance for generic sharing and offline startup",
+    "sha": "9a321395d89389b51c8cfbe7f12330e3b6fc8b9f"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "codex/canonical-handoff-postmerge-g17-20261120",
+  "ahead": 0,
+  "behind": 146,
+  "unique_commits": 0,
+  "last": "2026-11-20",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 222,
+    "state": "merged",
+    "draft": false,
+    "title": "docs: reconcile canonical consolidation evidence after reviewed main merge",
+    "sha": "2730d83154e54ef53e939965b1fa5f3d0de18bc9"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/ci-oracle-g12-20261120",
+  "ahead": 0,
+  "behind": 161,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 214,
+    "state": "closed",
+    "draft": false,
+    "title": "Require the independent calldata comparison in the Foundry CI job",
+    "sha": "24378d91682f7ee2957e1237aefcdb2ed062962b"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/claims-freshness-20261127",
+  "ahead": 1,
+  "behind": 73,
+  "unique_commits": 1,
+  "last": "2026-11-27",
+  "diffstat": "7 files changed, 193 insertions(+), 30 deletions(-)",
+  "prs": [
+   {
+    "n": 282,
+    "state": "open",
+    "draft": false,
+    "title": "fix(claims): require current evidence and copy validation",
+    "sha": "86268e65167f81168f7aca7a0e018ea6b93cc11a"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "codex/completion-20261116",
+  "ahead": 3,
+  "behind": 628,
+  "unique_commits": 3,
+  "last": "2026-11-16",
+  "diffstat": "19 files changed, 765 insertions(+), 31 deletions(-)",
+  "prs": [
+   {
+    "n": 120,
+    "state": "merged",
+    "draft": false,
+    "title": "Complete canonical escrow reader, consolidate D9 safety fix, and guard agent output",
+    "sha": "88f9e40bbf8ea086705edd554a2555865429b54a"
+   }
+  ],
+  "status": "unique",
+  "note": "PR merged but patches not patch-id-equal on main (squash/rewrite?) \u2014 verify by content"
+ },
+ {
+  "branch": "codex/consolidation-20261116",
+  "ahead": 0,
+  "behind": 627,
+  "unique_commits": 0,
+  "last": "2026-11-16",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 119,
+    "state": "merged",
+    "draft": false,
+    "title": "Consolidate canonical escrow reads, durable recovery migration, and output checks",
+    "sha": "274d4fe533f47ffa15aed936bd095f82ad10d9ce"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/consolidation-evidence-inventory-20261122",
+  "ahead": 0,
+  "behind": 1,
+  "unique_commits": 0,
+  "last": "2026-12-02",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 245,
+    "state": "merged",
+    "draft": false,
+    "title": "docs(consolidation): live branch inventory, dependency graph and verified blockers",
+    "sha": "763d301b40f6477cf6d0018e8be26f102e4bbace"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/consolidation-handoff-20261119",
+  "ahead": 9,
+  "behind": 183,
+  "unique_commits": 9,
+  "last": "2026-11-19",
+  "diffstat": "106 files changed, 55352 insertions(+), 223 deletions(-)",
+  "prs": [
+   {
+    "n": 200,
+    "state": "open",
+    "draft": false,
+    "title": "Record current corrections, source qualifications and continuation handoff",
+    "sha": "45420ed6dc4e16ec55b1f76f215c211db2884e09"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "codex/consolidation-ledger-20261104",
+  "ahead": 0,
+  "behind": 469,
+  "unique_commits": 0,
+  "last": "2026-11-04",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 52,
+    "state": "merged",
+    "draft": false,
+    "title": "Document branch ancestry and gated consolidation sequence",
+    "sha": "d5b959b5ed732ab3e6f7adfd37e872a841470225"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/continuation-g21-20261120",
+  "ahead": 0,
+  "behind": 622,
+  "unique_commits": 0,
+  "last": "2026-11-20",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 233,
+    "state": "merged",
+    "draft": true,
+    "title": "Fix locale changes across shell, backup, vault and QR notices",
+    "sha": "92663e46508b06645111d9c713beb82d3a6d1a0f"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/continue-completion-20261116",
+  "ahead": 0,
+  "behind": 453,
+  "unique_commits": 0,
+  "last": "2026-11-16",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 123,
+    "state": "merged",
+    "draft": false,
+    "title": "Qualify canonical escrow recovery and consolidate current development status",
+    "sha": "e7506c22e6b0bc405a9e51f1c809fa30c2fe5861"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/core-continuation-20261104",
+  "ahead": 16,
+  "behind": 470,
+  "unique_commits": 16,
+  "last": "2026-11-05",
+  "diffstat": "136 files changed, 10904 insertions(+), 147 deletions(-)",
+  "prs": [
+   {
+    "n": 54,
+    "state": "merged",
+    "draft": false,
+    "title": "Consolidate P2P Offramp core continuation and recovery fixesCodex/core continuation 20261104",
+    "sha": "edc66f6a503176302bd17dd1ca073947273f7d9a"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/post-send-reconcile-20261109",
+   "codex/rq00-evidence-20261109",
+   "gpt/p2p-beta-spec-20261109"
+  ]
+ },
+ {
+  "branch": "codex/courier-main-g19-20261120",
+  "ahead": 2,
+  "behind": 145,
+  "unique_commits": 1,
+  "last": "2026-11-20",
+  "diffstat": "24 files changed, 5185 insertions(+)",
+  "prs": [
+   {
+    "n": 230,
+    "state": "open",
+    "draft": false,
+    "title": "Integrate reviewed optional courier source with current main",
+    "sha": "16a62533925fe7b4e0aa5daf0f5ca11ef2255ab5"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/optional-composition-evidence-g8-20261120",
+   "codex/optional-complete-evidence-g10-20261120",
+   "codex/optional-corrected-evidence-g9-20261120"
+  ]
+ },
+ {
+  "branch": "codex/ctutils-remediation-20261119",
+  "ahead": 0,
+  "behind": 176,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 209,
+    "state": "closed",
+    "draft": false,
+    "title": "Update compatible ctutils lock and retain explicit dependency findings",
+    "sha": "c8695278c3b85ac75fc2ad3318830aa8a08f4d50"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/current-target-startup-recovery-20261124",
+  "ahead": 3,
+  "behind": 65,
+  "unique_commits": 1,
+  "last": "2026-11-29",
+  "diffstat": "3 files changed, 30 insertions(+), 6 deletions(-)",
+  "prs": [
+   {
+    "n": 266,
+    "state": "open",
+    "draft": true,
+    "title": "Qualify preserved startup recovery guidance against current main",
+    "sha": "9ec69f24c775b5cbb54bafe05073a1f19b96ee8c"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "codex/current-target-unsigned-staging-consolidation-20261124",
+  "ahead": 2,
+  "behind": 97,
+  "unique_commits": 1,
+  "last": "2026-11-24",
+  "diffstat": "2 files changed, 3 insertions(+), 3 deletions(-)",
+  "prs": [
+   {
+    "n": 265,
+    "state": "open",
+    "draft": true,
+    "title": "Qualify reviewed unsigned staging record refresh on current main",
+    "sha": "236c38d674a25c2712b5e1171806934ebe659cc5"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "codex/d9-migration-20261116",
+  "ahead": 0,
+  "behind": 629,
+  "unique_commits": 0,
+  "last": "2026-11-16",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 122,
+    "state": "merged",
+    "draft": false,
+    "title": "D9: persist profile-bound send markers and recover local cancelled approvals",
+    "sha": "c1f8e750beb7e22d5b9a7f0e47cca9f8cd8bdb65"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/dependency-g12-20261120",
+  "ahead": 0,
+  "behind": 161,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 216,
+    "state": "closed",
+    "draft": true,
+    "title": "Resolve the remaining bigint advisory through compatible Solana dependencies",
+    "sha": "9dd01b199a3448a7654c4719d226ec01eb93eecc"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/docs-binding-preflight-20261123",
+  "ahead": 1,
+  "behind": 97,
+  "unique_commits": 1,
+  "last": "2026-11-23",
+  "diffstat": "9 files changed, 158 insertions(+), 9 deletions(-)",
+  "prs": [
+   {
+    "n": 255,
+    "state": "open",
+    "draft": true,
+    "title": "Detect documentation binding drift before unsigned distribution builds",
+    "sha": "b403d3bcb794d31ff813592d5625f485c0c59a14"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "codex/docs-main-binding-20261127",
+  "ahead": 3,
+  "behind": 73,
+  "unique_commits": 3,
+  "last": "2026-11-27",
+  "diffstat": "4 files changed, 248 insertions(+), 8 deletions(-)",
+  "prs": [
+   {
+    "n": 283,
+    "state": "open",
+    "draft": false,
+    "title": "fix(docs): bind generated evidence to the exact main reference",
+    "sha": "e368f6de79de738c80dddbc3103d7fcae0942fe0"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "codex/eip1271-native-acceptance-recovery-20261123",
+  "ahead": 2,
+  "behind": 99,
+  "unique_commits": 2,
+  "last": "2026-11-22",
+  "diffstat": "5 files changed, 115 insertions(+)",
+  "prs": [
+   {
+    "n": 246,
+    "state": "open",
+    "draft": true,
+    "title": "test(evm): recover native EIP-1271 acceptance without changing product code",
+    "sha": "233a66a7c2a465ac7b5504564c0e3b826afedcf5"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "audit/eip1271-negative-oracle-20261123",
+   "audit/eip1271-execution-fault-negative-control-20261123",
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "codex/foundation-gates-20261104",
+  "ahead": 2,
+  "behind": 470,
+  "unique_commits": 2,
+  "last": "2026-11-04",
+  "diffstat": "8 files changed, 235 insertions(+), 10 deletions(-)",
+  "prs": [
+   {
+    "n": 53,
+    "state": "merged",
+    "draft": true,
+    "title": "Consolidate foundation boundary and signature verification gates",
+    "sha": "77fb7c52dcdde58cad17ceee45a0f43e7e22ad43"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/core-continuation-20261104",
+   "codex/post-send-reconcile-20261109",
+   "codex/rq00-evidence-20261109"
+  ]
+ },
+ {
+  "branch": "codex/generation5-core-20261119",
+  "ahead": 0,
+  "behind": 178,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 205,
+    "state": "merged",
+    "draft": true,
+    "title": "Integrate reviewed core recovery, encrypted preferences and tooling repairs",
+    "sha": "cd7d54ba075118a7ec043788c17718be842ee405"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/generation8-core-20261120",
+  "ahead": 0,
+  "behind": 177,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 207,
+    "state": "merged",
+    "draft": true,
+    "title": "Consolidate reviewed Solana expiry and lifecycle repairs",
+    "sha": "df10fe26a308407237f9ccbc636c8bb61f55b84f"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/generation9-backup-verification-20261120",
+  "ahead": 0,
+  "behind": 176,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 208,
+    "state": "closed",
+    "draft": true,
+    "title": "Complete current-runtime backup verification prerequisite",
+    "sha": "0e148564743b1ee353abdbdf8931fec464f09870"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/generic-share-continuation-g30-20261120",
+  "ahead": 16,
+  "behind": 587,
+  "unique_commits": 16,
+  "last": "2026-11-20",
+  "diffstat": "174 files changed, 12804 insertions(+), 32 deletions(-)",
+  "prs": [
+   {
+    "n": 238,
+    "state": "open",
+    "draft": false,
+    "title": "feat: connect generic app address sharing in Settings (generation 30)",
+    "sha": "1c658181fb2bd04ffc4df0d0fbdf6735da3e7fce"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/startup-compatibility-continuation-g31-20261120",
+   "codex/browser-sharing-startup-acceptance-20261121",
+   "codex/solana-prepared-funding-continuation-g32-20261120"
+  ]
+ },
+ {
+  "branch": "codex/historical-recovery-20261119",
+  "ahead": 0,
+  "behind": 185,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 190,
+    "state": "closed",
+    "draft": false,
+    "title": "Recover reviewed historical modules, tooling and durable consolidation handoff",
+    "sha": "2b23ee614ff2dd05bd3a6e79f1278658c30a3909"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/lifecycle-evidence-consistency-20261202",
+  "ahead": 1,
+  "behind": 52,
+  "unique_commits": 1,
+  "last": "2026-12-02",
+  "diffstat": "5 files changed, 124 insertions(+), 4 deletions(-)",
+  "prs": [
+   {
+    "n": 296,
+    "state": "open",
+    "draft": true,
+    "title": "fix(evm): reject contradictory transaction inclusion evidence",
+    "sha": "37f0eb2964b7e27e2a8849ce0fa91ac0243537b0"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "codex/liquidity-main-g19-20261120",
+  "ahead": 2,
+  "behind": 145,
+  "unique_commits": 1,
+  "last": "2026-11-20",
+  "diffstat": "14 files changed, 4873 insertions(+)",
+  "prs": [
+   {
+    "n": 225,
+    "state": "open",
+    "draft": false,
+    "title": "Integrate optional liquidity reference with current main",
+    "sha": "edcfe4500951eb21fcaec38a551ce85abdb9bd0d"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/optional-composition-evidence-g8-20261120",
+   "codex/optional-complete-evidence-g10-20261120",
+   "codex/optional-corrected-evidence-g9-20261120"
+  ]
+ },
+ {
+  "branch": "codex/main-consolidation-g12-20261120",
+  "ahead": 0,
+  "behind": 162,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 213,
+    "state": "closed",
+    "draft": true,
+    "title": "Consolidate the reviewed current core onto main",
+    "sha": "d30152336bb687b31ae547ab3fcecb8835a02ef4"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/main-consolidation-g28-20261120",
+  "ahead": 0,
+  "behind": 587,
+  "unique_commits": 0,
+  "last": "2026-11-20",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 236,
+    "state": "merged",
+    "draft": false,
+    "title": "Consolidate locale, backup update and vault form continuation",
+    "sha": "d9ddcf53d82100f05de7346143a0ad00d43c2c1a"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/max-consolidation-20261119",
+  "ahead": 0,
+  "behind": 196,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 188,
+    "state": "merged",
+    "draft": false,
+    "title": "Consolidate seven source branches and repair QR/Solana browser qualification",
+    "sha": "a728ce290eb2fcbe9b4a9e857cc84ced401da70f"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/meetup-main-g19-20261120",
+  "ahead": 2,
+  "behind": 145,
+  "unique_commits": 1,
+  "last": "2026-11-20",
+  "diffstat": "39 files changed, 18281 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 231,
+    "state": "open",
+    "draft": false,
+    "title": "Integrate reviewed optional meetup source with current main",
+    "sha": "efc1e3f09e19a2622c45cd3cc63ebe22734cf64d"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/optional-composition-evidence-g8-20261120",
+   "codex/optional-complete-evidence-g10-20261120",
+   "codex/optional-corrected-evidence-g9-20261120"
+  ]
+ },
+ {
+  "branch": "codex/native-funding-consolidation-g34-20261120",
+  "ahead": 48,
+  "behind": 587,
+  "unique_commits": 48,
+  "last": "2026-11-20",
+  "diffstat": "620 files changed, 48795 insertions(+), 50 deletions(-)",
+  "prs": [
+   {
+    "n": 241,
+    "state": "open",
+    "draft": true,
+    "title": "feat(solana): consolidate funding preparation, review data and core policy",
+    "sha": "29491c2842e0aedcb00a674cbfffb9edc2424013"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/browser-funding-continuation-g37-20261120",
+   "codex/pr242-payout-readiness-diagnostics-20261122"
+  ]
+ },
+ {
+  "branch": "codex/native-update-locale-continuation-g24-20261120",
+  "ahead": 0,
+  "behind": 599,
+  "unique_commits": 0,
+  "last": "2026-11-20",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 235,
+    "state": "closed",
+    "draft": true,
+    "title": "test: qualify native update composition and fix privacy locale rendering",
+    "sha": "bca96b796db18d69563ae5f0395452494a0dacd5"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/optional-arbitration-20261119",
+  "ahead": 1,
+  "behind": 187,
+  "unique_commits": 1,
+  "last": "2026-11-19",
+  "diffstat": "20 files changed, 1284 insertions(+)",
+  "prs": [
+   {
+    "n": 193,
+    "state": "open",
+    "draft": false,
+    "title": "Recover accepted optional arbitration source with independent review",
+    "sha": "f7bd867bc1ee15854b36ba268cedc275c2429c28"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/arbitration-main-g19-20261120",
+   "codex/optional-composition-evidence-g8-20261120",
+   "codex/optional-complete-evidence-g10-20261120"
+  ]
+ },
+ {
+  "branch": "codex/optional-complete-evidence-g10-20261120",
+  "ahead": 19,
+  "behind": 165,
+  "unique_commits": 10,
+  "last": "2026-11-19",
+  "diffstat": "177 files changed, 38819 insertions(+), 1 deletion(-)",
+  "prs": [],
+  "status": "unique"
+ },
+ {
+  "branch": "codex/optional-composition-evidence-g8-20261120",
+  "ahead": 10,
+  "behind": 178,
+  "unique_commits": 9,
+  "last": "2026-11-19",
+  "diffstat": "174 files changed, 35616 insertions(+), 1 deletion(-)",
+  "prs": [],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/optional-complete-evidence-g10-20261120",
+   "codex/optional-corrected-evidence-g9-20261120",
+   "codex/optional-current-core-evidence-g11-20261120"
+  ]
+ },
+ {
+  "branch": "codex/optional-corrected-evidence-g9-20261120",
+  "ahead": 19,
+  "behind": 176,
+  "unique_commits": 10,
+  "last": "2026-11-19",
+  "diffstat": "178 files changed, 38662 insertions(+), 1 deletion(-)",
+  "prs": [],
+  "status": "unique"
+ },
+ {
+  "branch": "codex/optional-courier-20261119",
+  "ahead": 1,
+  "behind": 187,
+  "unique_commits": 1,
+  "last": "2026-11-19",
+  "diffstat": "24 files changed, 5185 insertions(+)",
+  "prs": [
+   {
+    "n": 195,
+    "state": "open",
+    "draft": false,
+    "title": "Recover optional courier source with reviewed boundary repairs",
+    "sha": "8ff5f5c23dcdda88f79d8f54056515635f0b65a1"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/courier-main-g19-20261120",
+   "codex/optional-composition-evidence-g8-20261120",
+   "codex/optional-complete-evidence-g10-20261120"
+  ]
+ },
+ {
+  "branch": "codex/optional-current-core-evidence-g11-20261120",
+  "ahead": 19,
+  "behind": 162,
+  "unique_commits": 10,
+  "last": "2026-11-19",
+  "diffstat": "177 files changed, 39817 insertions(+), 1 deletion(-)",
+  "prs": [],
+  "status": "unique"
+ },
+ {
+  "branch": "codex/optional-liquidity-20261119",
+  "ahead": 1,
+  "behind": 187,
+  "unique_commits": 1,
+  "last": "2026-11-19",
+  "diffstat": "14 files changed, 4873 insertions(+)",
+  "prs": [
+   {
+    "n": 192,
+    "state": "open",
+    "draft": false,
+    "title": "Recover accepted optional liquidity source with independent review",
+    "sha": "0fb8452cb38c835e9dccb660f63f6af3156c9f91"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/liquidity-main-g19-20261120",
+   "codex/optional-composition-evidence-g8-20261120",
+   "codex/optional-complete-evidence-g10-20261120"
+  ]
+ },
+ {
+  "branch": "codex/optional-meetup-20261119",
+  "ahead": 1,
+  "behind": 187,
+  "unique_commits": 1,
+  "last": "2026-11-19",
+  "diffstat": "39 files changed, 18281 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 196,
+    "state": "open",
+    "draft": false,
+    "title": "Recover optional meetup source with reviewed boundary repairs",
+    "sha": "4bc4c7e2833b6b8540b8586624fb1697817e02e2"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/meetup-main-g19-20261120",
+   "codex/optional-composition-evidence-g8-20261120",
+   "codex/optional-complete-evidence-g10-20261120"
+  ]
+ },
+ {
+  "branch": "codex/optional-privacy-controls-20261119",
+  "ahead": 1,
+  "behind": 187,
+  "unique_commits": 1,
+  "last": "2026-11-19",
+  "diffstat": "16 files changed, 1351 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 197,
+    "state": "open",
+    "draft": false,
+    "title": "Recover optional privacy-controls source with reviewed boundary repairs",
+    "sha": "86952b1ccc8eb9c25a3be05d6a32d3c556df8c84"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/optional-composition-evidence-g8-20261120",
+   "codex/optional-complete-evidence-g10-20261120",
+   "codex/optional-corrected-evidence-g9-20261120"
+  ]
+ },
+ {
+  "branch": "codex/optional-privacy-policy-20261119",
+  "ahead": 1,
+  "behind": 187,
+  "unique_commits": 1,
+  "last": "2026-11-19",
+  "diffstat": "11 files changed, 1128 insertions(+)",
+  "prs": [
+   {
+    "n": 194,
+    "state": "open",
+    "draft": false,
+    "title": "Recover optional privacy-policy source with reviewed boundary repairs",
+    "sha": "a419b420dcee58ce99391a0f73289aa28dc6413b"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "fix/optional-privacy-policy-drain-20261125",
+   "codex/privacy-policy-isolation-20261127",
+   "codex/optional-composition-evidence-g8-20261120"
+  ]
+ },
+ {
+  "branch": "codex/optional-proof-inputs-20261119",
+  "ahead": 1,
+  "behind": 187,
+  "unique_commits": 1,
+  "last": "2026-11-19",
+  "diffstat": "12 files changed, 761 insertions(+)",
+  "prs": [
+   {
+    "n": 191,
+    "state": "open",
+    "draft": false,
+    "title": "Recover accepted optional proof-inputs source with independent review",
+    "sha": "61f0c6c05d245c4cc7524852224d00693929df3c"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/optional-composition-evidence-g8-20261120",
+   "codex/optional-complete-evidence-g10-20261120",
+   "codex/optional-corrected-evidence-g9-20261120"
+  ]
+ },
+ {
+  "branch": "codex/optional-proof-jobs-20261119",
+  "ahead": 1,
+  "behind": 187,
+  "unique_commits": 1,
+  "last": "2026-11-19",
+  "diffstat": "22 files changed, 1383 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 199,
+    "state": "open",
+    "draft": false,
+    "title": "Recover optional proof-jobs with independent source qualification",
+    "sha": "e7e1aa90072f4b0376820f0e9b28e609707de74f"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/optional-composition-evidence-g8-20261120",
+   "codex/optional-complete-evidence-g10-20261120",
+   "codex/optional-corrected-evidence-g9-20261120"
+  ]
+ },
+ {
+  "branch": "codex/optional-stealth-20261119",
+  "ahead": 1,
+  "behind": 187,
+  "unique_commits": 1,
+  "last": "2026-11-19",
+  "diffstat": "21 files changed, 1372 insertions(+)",
+  "prs": [
+   {
+    "n": 198,
+    "state": "open",
+    "draft": false,
+    "title": "Recover optional stealth with independent source qualification",
+    "sha": "8e46f3ccf6348a953cef177a4ffd6abfb971c31b"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/optional-composition-evidence-g8-20261120",
+   "codex/optional-complete-evidence-g10-20261120",
+   "codex/optional-corrected-evidence-g9-20261120"
+  ]
+ },
+ {
+  "branch": "codex/peer-acceptance-20261116",
+  "ahead": 0,
+  "behind": 448,
+  "unique_commits": 0,
+  "last": "2026-11-16",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 124,
+    "state": "merged",
+    "draft": true,
+    "title": "D1 candidate: offline wallet-to-messaging-key binding and replay defenses",
+    "sha": "b3f508420e63329ab30e1b646f61337020a1ebad"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/personalization-favorites-ui-20261119",
+  "ahead": 0,
+  "behind": 184,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 201,
+    "state": "closed",
+    "draft": false,
+    "title": "Compose encrypted saved-review favorites with fresh-review and lifecycle checks",
+    "sha": "f5241c09f268a7a6841a5760ed0faa90b5b7f005"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/personalization-templates-ui-20261119",
+  "ahead": 0,
+  "behind": 183,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 204,
+    "state": "closed",
+    "draft": false,
+    "title": "Compose encrypted templates with explicit consent and fresh draft review",
+    "sha": "98d33db64622eab3f5f4ece6141d445d255245e7"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/post-send-reconcile-20261109",
+  "ahead": 25,
+  "behind": 463,
+  "unique_commits": 24,
+  "last": "2026-11-09",
+  "diffstat": "146 files changed, 11649 insertions(+), 209 deletions(-)",
+  "prs": [
+   {
+    "n": 58,
+    "state": "merged",
+    "draft": true,
+    "title": "fix(domain): keep post-send wallet rejections uncertain",
+    "sha": "af0e1789889790c2050142ed508b5042ef5bcc85"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "parallel/locale-20261113",
+   "parallel/portable-recovery-guide-20261113",
+   "parallel/recovery-builder-help-20261113"
+  ]
+ },
+ {
+  "branch": "codex/postmerge-state-reconciliation-g18-20261120",
+  "ahead": 0,
+  "behind": 144,
+  "unique_commits": 0,
+  "last": "2026-11-20",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 223,
+    "state": "merged",
+    "draft": false,
+    "title": "docs(state): reconcile generation-18 completed main/docs consolidation",
+    "sha": "7f1c6d6b851926111accaaf3376320b44fcd138b"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/pr242-payout-readiness-diagnostics-20261122",
+  "ahead": 74,
+  "behind": 587,
+  "unique_commits": 74,
+  "last": "2026-11-22",
+  "diffstat": "1252 files changed, 73932 insertions(+), 105 deletions(-)",
+  "prs": [
+   {
+    "n": 244,
+    "state": "open",
+    "draft": true,
+    "title": "test(solana): qualify guarded payout admission after finalized release",
+    "sha": "2acdaa3714b2c263291251b18742068077cc54ea"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "codex/preserve-startup-recovery-guidance",
+  "ahead": 1,
+  "behind": 99,
+  "unique_commits": 1,
+  "last": "2026-11-23",
+  "diffstat": "3 files changed, 30 insertions(+), 6 deletions(-)",
+  "prs": [
+   {
+    "n": 252,
+    "state": "open",
+    "draft": false,
+    "title": "Keep recovery instructions visible if the workspace module fails to load",
+    "sha": "5de3606ed0c91d2795c3ca5964b92e41142ac9d1"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/current-target-startup-recovery-20261124",
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "codex/privacy-controls-main-g19-20261120",
+  "ahead": 2,
+  "behind": 145,
+  "unique_commits": 1,
+  "last": "2026-11-20",
+  "diffstat": "16 files changed, 1351 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 229,
+    "state": "open",
+    "draft": false,
+    "title": "Integrate optional privacy controls with current main",
+    "sha": "4a8f7bb02d5799d622fa71ab489591c2b557fa8d"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/optional-privacy-controls-20261119",
+   "codex/optional-composition-evidence-g8-20261120",
+   "codex/optional-complete-evidence-g10-20261120"
+  ]
+ },
+ {
+  "branch": "codex/privacy-policy-isolation-20261127",
+  "ahead": 10,
+  "behind": 73,
+  "unique_commits": 8,
+  "last": "2026-11-27",
+  "diffstat": "13 files changed, 1398 insertions(+)",
+  "prs": [
+   {
+    "n": 284,
+    "state": "open",
+    "draft": false,
+    "title": "fix(privacy-policy): preserve core operations during optional cleanup",
+    "sha": "822631209223d47a202c917f8ba79925a1f5b00d"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "codex/privacy-policy-main-g19-20261120",
+  "ahead": 2,
+  "behind": 145,
+  "unique_commits": 1,
+  "last": "2026-11-20",
+  "diffstat": "11 files changed, 1128 insertions(+)",
+  "prs": [
+   {
+    "n": 227,
+    "state": "open",
+    "draft": false,
+    "title": "Integrate reviewed optional privacy-policy source with current main",
+    "sha": "7740f4d67a0c77896d40e3bead58cf6a7e5c1cb0"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/optional-privacy-policy-20261119",
+   "fix/optional-privacy-policy-drain-20261125",
+   "codex/privacy-policy-isolation-20261127"
+  ]
+ },
+ {
+  "branch": "codex/proof-inputs-main-g19-20261120",
+  "ahead": 2,
+  "behind": 145,
+  "unique_commits": 1,
+  "last": "2026-11-20",
+  "diffstat": "12 files changed, 761 insertions(+)",
+  "prs": [
+   {
+    "n": 224,
+    "state": "open",
+    "draft": false,
+    "title": "Integrate optional proof-inputs source with current main",
+    "sha": "e1bf579169aff082cf796cfa6dd0912c255d05a6"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/optional-proof-inputs-20261119",
+   "codex/optional-composition-evidence-g8-20261120",
+   "codex/optional-complete-evidence-g10-20261120"
+  ]
+ },
+ {
+  "branch": "codex/proof-jobs-main-g19-20261120",
+  "ahead": 2,
+  "behind": 145,
+  "unique_commits": 1,
+  "last": "2026-11-20",
+  "diffstat": "22 files changed, 1383 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 228,
+    "state": "open",
+    "draft": false,
+    "title": "Integrate optional proof-jobs with current main",
+    "sha": "ded1952e50683c10edcba54236ac606fff18fd83"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/optional-proof-jobs-20261119",
+   "codex/optional-composition-evidence-g8-20261120",
+   "codex/optional-complete-evidence-g10-20261120"
+  ]
+ },
+ {
+  "branch": "codex/qr-camera-fixture-20261119",
+  "ahead": 0,
+  "behind": 194,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 189,
+    "state": "closed",
+    "draft": false,
+    "title": "Repair synthetic QR camera frame production during browser qualification",
+    "sha": "9611d6a5cb404fed5d41eeb176dafb31c01de640"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/qr-recovery-accessible-help-20261124",
+  "ahead": 2,
+  "behind": 97,
+  "unique_commits": 2,
+  "last": "2026-11-23",
+  "diffstat": "3 files changed, 52 insertions(+), 14 deletions(-)",
+  "prs": [
+   {
+    "n": 256,
+    "state": "open",
+    "draft": true,
+    "title": "Read Recovery QR instructions when focusing the related control",
+    "sha": "d9428598ef1bec09a2741ab4a071aab2c9e1f552"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "codex/relay-deletion-delivery-20261202",
+  "ahead": 1,
+  "behind": 52,
+  "unique_commits": 1,
+  "last": "2026-12-02",
+  "diffstat": "2 files changed, 78 insertions(+), 2 deletions(-)",
+  "prs": [
+   {
+    "n": 297,
+    "state": "open",
+    "draft": true,
+    "title": "fix(discovery): honor signed offer withdrawals in localnet clients",
+    "sha": "af6c78c260c5bdbc49459dfebf02f6d9893e38c3"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "codex/relay-freshness-capacity-20261120-auto2",
+  "ahead": 0,
+  "behind": 173,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 206,
+    "state": "closed",
+    "draft": true,
+    "title": "fix(relay): reject invalid ad clocks and unbounded order-book capacity",
+    "sha": "825a85a55a1e0a43d6f416696fabee94913a2f18"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/restore-current-unsigned-staging",
+  "ahead": 1,
+  "behind": 99,
+  "unique_commits": 1,
+  "last": "2026-11-23",
+  "diffstat": "2 files changed, 3 insertions(+), 3 deletions(-)",
+  "prs": [
+   {
+    "n": 253,
+    "state": "open",
+    "draft": false,
+    "title": "Restore unsigned distribution staging for the current default client",
+    "sha": "ae4d49bf035eaaf57625fe7cf0c5ce0bd9dfaa51"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/current-target-unsigned-staging-consolidation-20261124",
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "codex/retention-preview-continuation-g29-20261120",
+  "ahead": 9,
+  "behind": 587,
+  "unique_commits": 9,
+  "last": "2026-11-20",
+  "diffstat": "86 files changed, 6480 insertions(+), 26 deletions(-)",
+  "prs": [
+   {
+    "n": 237,
+    "state": "open",
+    "draft": false,
+    "title": "feat: expose offline retention preview in Settings (generation 29)",
+    "sha": "33232f62dc9cd250528ef3eb0313c0c319d99495"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/generic-share-continuation-g30-20261120",
+   "codex/startup-compatibility-continuation-g31-20261120",
+   "codex/browser-sharing-startup-acceptance-20261121"
+  ]
+ },
+ {
+  "branch": "codex/review-consolidate-20261116",
+  "ahead": 0,
+  "behind": 440,
+  "unique_commits": 0,
+  "last": "2026-11-16",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 127,
+    "state": "closed",
+    "draft": true,
+    "title": "Reject invisible-only recovery warning translations",
+    "sha": "5eadddd54f6db6e755e658c1982c95f95b37a823"
+   },
+   {
+    "n": 125,
+    "state": "merged",
+    "draft": false,
+    "title": "Consolidate D1 candidate, bounded carrier and replay qualification",
+    "sha": "bd7c36251d2a53e27cd9ea92d02e5f712fce2f74"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/reviewed-main-consolidation-g15-20261120",
+  "ahead": 0,
+  "behind": 154,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 219,
+    "state": "merged",
+    "draft": true,
+    "title": "consolidate: reviewed core, recovery interfaces and qualification gates",
+    "sha": "8537d07bf0e67715b881065fa3d6a634a34a70d7"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/reviewed-main-consolidation-g17-20261120",
+  "ahead": 0,
+  "behind": 151,
+  "unique_commits": 0,
+  "last": "2026-11-20",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 221,
+    "state": "merged",
+    "draft": false,
+    "title": "consolidate: requalify reviewed corrected main candidate after Chromium listener fix",
+    "sha": "24b67bb2db7c74654b9a5b9496279b4d44380d28"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/rq00-evidence-20261109",
+  "ahead": 25,
+  "behind": 463,
+  "unique_commits": 24,
+  "last": "2026-11-09",
+  "diffstat": "151 files changed, 12742 insertions(+), 180 deletions(-)",
+  "prs": [
+   {
+    "n": 59,
+    "state": "merged",
+    "draft": true,
+    "title": "feat(research): admit source-pinned evidence receipts without inflating results",
+    "sha": "a136909721046ec8a540ed98ecfdcbf4c4bcf8ad"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "gpt/p2p-beta-spec-20261109",
+   "parallel/locale-20261113",
+   "parallel/portable-recovery-guide-20261113"
+  ]
+ },
+ {
+  "branch": "codex/runtime-update-continuation-g22-20261120",
+  "ahead": 0,
+  "behind": 609,
+  "unique_commits": 0,
+  "last": "2026-11-20",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 234,
+    "state": "closed",
+    "draft": true,
+    "title": "Track exact profile and lock ownership for update acceptance",
+    "sha": "477777dc152cd3148ba7f25a75ce8f00dc1b03b5"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/semaphore-archival-decision-20261128",
+  "ahead": 0,
+  "behind": 69,
+  "unique_commits": 0,
+  "last": "2026-11-28",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 289,
+    "state": "merged",
+    "draft": false,
+    "title": "docs(reputation): record approved Semaphore archival decision",
+    "sha": "c8e260195c570eeb3a09ce5a67cec73117c3a6ca"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/semaphore-archival-intake-20261128",
+  "ahead": 7,
+  "behind": 71,
+  "unique_commits": 2,
+  "last": "2026-11-28",
+  "diffstat": "20 files changed, 7076 insertions(+)",
+  "prs": [
+   {
+    "n": 288,
+    "state": "merged",
+    "draft": false,
+    "title": "chore(reputation): archive Semaphore research and separate #155 intake",
+    "sha": "01c8344775b47a33fc219341cf562f910a70b2e9"
+   }
+  ],
+  "status": "unique",
+  "note": "PR merged but patches not patch-id-equal on main (squash/rewrite?) \u2014 verify by content"
+ },
+ {
+  "branch": "codex/semaphore-lock-regression-20261127",
+  "ahead": 5,
+  "behind": 344,
+  "unique_commits": 2,
+  "last": "2026-11-27",
+  "diffstat": "29 files changed, 10049 insertions(+)",
+  "prs": [
+   {
+    "n": 287,
+    "state": "open",
+    "draft": true,
+    "title": "[Archived research] test(reputation): isolate lock-file digest regression in #155",
+    "sha": "ba81f6b47d819387553a3836466dfffff165dfe6"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "archive/semaphore-v4-research-20261128"
+  ]
+ },
+ {
+  "branch": "codex/setup-autonomous-agent-20261104",
+  "ahead": 2,
+  "behind": 471,
+  "unique_commits": 2,
+  "last": "2026-11-04",
+  "diffstat": "2 files changed, 53 insertions(+), 11 deletions(-)",
+  "prs": [
+   {
+    "n": 51,
+    "state": "merged",
+    "draft": false,
+    "title": "Configure OpenAI autonomous development workflow and prompts",
+    "sha": "54e632f8f472a4d26b2fdda4ebdd3f2e02a5dba0"
+   }
+  ],
+  "status": "unique",
+  "note": "PR merged but patches not patch-id-equal on main (squash/rewrite?) \u2014 verify by content"
+ },
+ {
+  "branch": "codex/signed-update-ui-g13-20261120",
+  "ahead": 0,
+  "behind": 159,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 218,
+    "state": "closed",
+    "draft": true,
+    "title": "feat(web): add optional signed-update review interface",
+    "sha": "7d40620c8320945750bd51bf865226dadde998ca"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/solana-browser-send-repair-20261119",
+  "ahead": 0,
+  "behind": 184,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 202,
+    "state": "closed",
+    "draft": false,
+    "title": "fix: complete withheld Solana acknowledgment and qualify one browser POST",
+    "sha": "d753c0af23ff43743e34679e6b778b9ac0370da2"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/solana-payout-docs-20261109",
+  "ahead": 7,
+  "behind": 475,
+  "unique_commits": 7,
+  "last": "2026-11-09",
+  "diffstat": "37 files changed, 10186 insertions(+)",
+  "prs": [
+   {
+    "n": 57,
+    "state": "closed",
+    "draft": true,
+    "title": "docs(solana): correct release and payout rollback guidance",
+    "sha": "7e8d571ae350190e9ba0fdf50a7b9184a4730ad9"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "codex/solana-prepared-funding-continuation-g32-20261120",
+  "ahead": 34,
+  "behind": 587,
+  "unique_commits": 34,
+  "last": "2026-11-20",
+  "diffstat": "424 files changed, 32771 insertions(+), 48 deletions(-)",
+  "prs": [
+   {
+    "n": 240,
+    "state": "open",
+    "draft": true,
+    "title": "feat: add explicit native Solana funding preparation",
+    "sha": "7bd5cf595bddadaa204e51e418d0060a1d43a1bc"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/native-funding-consolidation-g34-20261120",
+   "codex/browser-funding-continuation-g37-20261120",
+   "codex/pr242-payout-readiness-diagnostics-20261122"
+  ]
+ },
+ {
+  "branch": "codex/solana-public-export-g14-20261120",
+  "ahead": 0,
+  "behind": 161,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/solana-rent-readiness-20261127",
+  "ahead": 0,
+  "behind": 72,
+  "unique_commits": 0,
+  "last": "2026-11-27",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 285,
+    "state": "merged",
+    "draft": false,
+    "title": "fix(solana): refuse payout when native rent is unknown",
+    "sha": "4d789523d3bc3efec08e23c3d42486b36b086014"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/solana-restore-ack-20261119",
+  "ahead": 0,
+  "behind": 183,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 203,
+    "state": "closed",
+    "draft": false,
+    "title": "Fix Solana restore acknowledgment and backup byte ownership",
+    "sha": "2245b3bfb462eca468b4cf759fdc12fa49c5cd3a"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/solana-rpc-regression-20261127",
+  "ahead": 0,
+  "behind": 69,
+  "unique_commits": 0,
+  "last": "2026-11-28",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 286,
+    "state": "merged",
+    "draft": false,
+    "title": "test(solana): make RPC accessor regression detect getter execution",
+    "sha": "4d4cc27e53c48ffa3b5eb9914b8bef1f396e2998"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "codex/startup-compatibility-continuation-g31-20261120",
+  "ahead": 23,
+  "behind": 587,
+  "unique_commits": 23,
+  "last": "2026-11-20",
+  "diffstat": "278 files changed, 19859 insertions(+), 34 deletions(-)",
+  "prs": [
+   {
+    "n": 239,
+    "state": "open",
+    "draft": false,
+    "title": "feat: connect offline startup compatibility and recovery guidance",
+    "sha": "708a3a2bc167cbbc15eaa3d3c168e058499c7f8e"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/browser-sharing-startup-acceptance-20261121",
+   "codex/solana-prepared-funding-continuation-g32-20261120",
+   "codex/native-funding-consolidation-g34-20261120"
+  ]
+ },
+ {
+  "branch": "codex/stealth-main-g19-20261120",
+  "ahead": 2,
+  "behind": 145,
+  "unique_commits": 1,
+  "last": "2026-11-20",
+  "diffstat": "21 files changed, 1373 insertions(+)",
+  "prs": [
+   {
+    "n": 232,
+    "state": "open",
+    "draft": false,
+    "title": "Integrate optional stealth source and restore sparse-topic test assertion",
+    "sha": "a99141d51af52b17faf357e341c5aad5685f2e2f"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/optional-stealth-20261119",
+   "codex/optional-composition-evidence-g8-20261120",
+   "codex/optional-complete-evidence-g10-20261120"
+  ]
+ },
+ {
+  "branch": "codex/successor-handoff-20261120",
+  "ahead": 2,
+  "behind": 176,
+  "unique_commits": 1,
+  "last": "2026-11-19",
+  "diffstat": "15 files changed, 2976 insertions(+), 29 deletions(-)",
+  "prs": [],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/consolidation-handoff-20261119"
+  ]
+ },
+ {
+  "branch": "codex/trade-draft-presentation-recovery-20261128",
+  "ahead": 4,
+  "behind": 65,
+  "unique_commits": 4,
+  "last": "2026-11-28",
+  "diffstat": "4 files changed, 134 insertions(+), 14 deletions(-)",
+  "prs": [
+   {
+    "n": 292,
+    "state": "open",
+    "draft": true,
+    "title": "Recover historical trade-draft amount, deadline and input presentation",
+    "sha": "1cb69e00c14f34f72204eddf51a6370e4f30f222"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "codex/transport-qualification-20261120",
+  "ahead": 0,
+  "behind": 162,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 210,
+    "state": "closed",
+    "draft": true,
+    "title": "Compose reviewed core followups and transport cleanup",
+    "sha": "d30152336bb687b31ae547ab3fcecb8835a02ef4"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "consolidation/qualified-regressions-20261116",
+  "ahead": 0,
+  "behind": 438,
+  "unique_commits": 0,
+  "last": "2026-11-16",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 126,
+    "state": "merged",
+    "draft": false,
+    "title": "Integrate historical offline wallet, transport and recovery regressions",
+    "sha": "f2375dba1b249912ac434ed9da3998e4cb0a40f0"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "consolidation/solana-browser-recovery-20261119",
+  "ahead": 0,
+  "behind": 248,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 179,
+    "state": "merged",
+    "draft": true,
+    "title": "feat(solana): compose funded recovery with exact browser transaction review",
+    "sha": "4ff4559d668e9e9f7deb311e39a6a655808983a6"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "consolidation/tooling154-20261119",
+  "ahead": 0,
+  "behind": 246,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 174,
+    "state": "merged",
+    "draft": false,
+    "title": "Repair and integrate historical documentation and lab tooling (#154)",
+    "sha": "030ba10169531dc9a6324d862bb4fad71fbb117b"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "docs/consolidation-20261119",
+  "ahead": 2,
+  "behind": 231,
+  "unique_commits": 2,
+  "last": "2026-11-18",
+  "diffstat": "78 files changed, 60594 insertions(+), 33 deletions(-)",
+  "prs": [
+   {
+    "n": 176,
+    "state": "open",
+    "draft": true,
+    "title": "Record comprehensive consolidation, verification and remaining MVP work",
+    "sha": "25edde7b6f9c93c22157fbf97bd2f7e48f3dec59"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "docs/d3-owner-runbook-status-20261124",
+  "ahead": 4,
+  "behind": 0,
+  "unique_commits": 1,
+  "last": "2026-12-02",
+  "diffstat": "1 file changed, 15 insertions(+), 10 deletions(-)",
+  "prs": [
+   {
+    "n": 264,
+    "state": "open",
+    "draft": true,
+    "title": "docs: reconcile owner testnet runbook with accepted D3 and pending D2",
+    "sha": "82b72b3635c596cd4d804526f6f0349afebba1db"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "docs/g12-implementation-status-20261130",
+  "ahead": 0,
+  "behind": 63,
+  "unique_commits": 0,
+  "last": "2026-11-30",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 293,
+    "state": "merged",
+    "draft": true,
+    "title": "docs(g12): reconcile historical transaction lifecycle implementation status",
+    "sha": "f38307628cbec96340db477066be3b34dbb3645c"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "docs/lean-release-handoff-2026-10-24",
+  "ahead": 7,
+  "behind": 613,
+  "unique_commits": 7,
+  "last": "2026-10-24",
+  "diffstat": "29 files changed, 1183 insertions(+), 69 deletions(-)",
+  "prs": [
+   {
+    "n": 6,
+    "state": "merged",
+    "draft": false,
+    "title": "docs: set one-EVM-trade scope and preserve stacked continuation",
+    "sha": "474f0505a409b7ba6f31ea5fc55618e280661c8f"
+   }
+  ],
+  "status": "unique",
+  "note": "PR merged but patches not patch-id-equal on main (squash/rewrite?) \u2014 verify by content"
+ },
+ {
+  "branch": "docs/offramp-research-tools-execution-plan-20261106",
+  "ahead": 2,
+  "behind": 463,
+  "unique_commits": 2,
+  "last": "2026-11-06",
+  "diffstat": "1 file changed, 139 insertions(+)",
+  "prs": [],
+  "status": "unique"
+ },
+ {
+  "branch": "docs/s12-spec-oracle-reproduction-20261124",
+  "ahead": 3,
+  "behind": 65,
+  "unique_commits": 2,
+  "last": "2026-11-29",
+  "diffstat": "1 file changed, 15 insertions(+), 5 deletions(-)",
+  "prs": [
+   {
+    "n": 263,
+    "state": "open",
+    "draft": true,
+    "title": "docs: restore pinned Python oracle setup in local release guide",
+    "sha": "28a6bb02770fd851f9c425a74989a8ea193d960a"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "docs/security-spec-expansion-20261021",
+  "ahead": 58,
+  "behind": 627,
+  "unique_commits": 58,
+  "last": "2026-10-21",
+  "diffstat": "55 files changed, 696 insertions(+), 670 deletions(-)",
+  "prs": [
+   {
+    "n": 1,
+    "state": "merged",
+    "draft": false,
+    "title": "docs: expand P2P off-ramp security specs and component audit matrix",
+    "sha": "0ea82ded188ed7392622616f28a1cf33c87c2ed8"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "docs/spec-readiness-and-foundations"
+  ]
+ },
+ {
+  "branch": "docs/solana-cancellation-retention-proposal-20261127",
+  "ahead": 8,
+  "behind": 65,
+  "unique_commits": 6,
+  "last": "2026-11-28",
+  "diffstat": "19 files changed, 2495 insertions(+), 115 deletions(-)",
+  "prs": [
+   {
+    "n": 281,
+    "state": "open",
+    "draft": false,
+    "title": "Implement explicit Solana journal migration and bounded cancellation retention",
+    "sha": "209f8d18fc4c7f391352b3c981fd4e66a15aa3b8"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "docs/solana-localnet-lifecycle-status-20261130",
+  "ahead": 2,
+  "behind": 0,
+  "unique_commits": 1,
+  "last": "2026-12-02",
+  "diffstat": "1 file changed, 17 insertions(+), 8 deletions(-)",
+  "prs": [
+   {
+    "n": 294,
+    "state": "open",
+    "draft": true,
+    "title": "docs: reconcile Solana localnet recovery lifecycle status",
+    "sha": "593dfcff99c250cbea510c4fd10959e1e6f10850"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "docs/solana-terms-signing-comment-20261126",
+  "ahead": 1,
+  "behind": 97,
+  "unique_commits": 1,
+  "last": "2026-11-26",
+  "diffstat": "1 file changed, 3 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 275,
+    "state": "open",
+    "draft": true,
+    "title": "Clarify canonical Solana terms bytes versus off-chain signing",
+    "sha": "9dfef1b642407a62f3e082a4e954224c49a304ca"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "docs/spec-readiness-and-foundations",
+  "ahead": 61,
+  "behind": 627,
+  "unique_commits": 61,
+  "last": "2026-10-22",
+  "diffstat": "203 files changed, 10525 insertions(+), 3107 deletions(-)",
+  "prs": [
+   {
+    "n": 2,
+    "state": "merged",
+    "draft": true,
+    "title": "Expand all off-ramp design baselines and implement vault schema/crypto foundation",
+    "sha": "6b6004bdf35b7aea14530f965756ca6d54336682"
+   }
+  ],
+  "status": "unique",
+  "note": "PR merged but patches not patch-id-equal on main (squash/rewrite?) \u2014 verify by content"
+ },
+ {
+  "branch": "feat/custodial-ledger-foundation",
+  "ahead": 16,
+  "behind": 627,
+  "unique_commits": 16,
+  "last": "2026-10-21",
+  "diffstat": "12 files changed, 603 insertions(+)",
+  "prs": [],
+  "status": "unique"
+ },
+ {
+  "branch": "feat/github-pages-functional-demo",
+  "ahead": 3,
+  "behind": 65,
+  "unique_commits": 3,
+  "last": "2026-12-02",
+  "diffstat": "30 files changed, 1534 insertions(+), 41 deletions(-)",
+  "prs": [
+   {
+    "n": 295,
+    "state": "open",
+    "draft": false,
+    "title": "Publish a functional offline P2P Off-ramp demo on GitHub Pages",
+    "sha": "32cb59d99383c1795749c97c6926f8491c228e4e"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "feat/opt-in-session-screen-counts",
+  "ahead": 2,
+  "behind": 97,
+  "unique_commits": 2,
+  "last": "2026-11-23",
+  "diffstat": "5 files changed, 98 insertions(+), 9 deletions(-)",
+  "prs": [
+   {
+    "n": 258,
+    "state": "open",
+    "draft": true,
+    "title": "Connect opt-in local screen counts to Settings",
+    "sha": "26127d310e49ab6ab956ab2b7bc168a1a550ce0e"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "feature/erc20-browser-continuation-20261118",
+  "ahead": 0,
+  "behind": 274,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 170,
+    "state": "merged",
+    "draft": false,
+    "title": "Complete localnet ERC-20 reviews, settlement and recovery with independent regressions",
+    "sha": "189f7b1ddfc1b53be7da84cc2a24c9a745d43585"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "feature/public-qr-capture-20261119",
+  "ahead": 0,
+  "behind": 225,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 183,
+    "state": "merged",
+    "draft": false,
+    "title": "feat(web): add bounded public QR capture and explicit review",
+    "sha": "ae83f6382a27b1e96bef60e39d48625d86f08e33"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "feature/same-terms-resumption-20261119",
+  "ahead": 0,
+  "behind": 249,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 175,
+    "state": "merged",
+    "draft": false,
+    "title": "Restore unfunded trades with explicit same-terms bilateral revalidation",
+    "sha": "ba90ad4cdd7e98eaee0d9595096e2812938b1722"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "fix/evm-abort-signal-hook-hardening-20261123",
+  "ahead": 4,
+  "behind": 99,
+  "unique_commits": 4,
+  "last": "2026-11-23",
+  "diffstat": "4 files changed, 184 insertions(+), 17 deletions(-)",
+  "prs": [
+   {
+    "n": 248,
+    "state": "open",
+    "draft": true,
+    "title": "fix(wallet): isolate native abort hooks before explicit EVM admission",
+    "sha": "4fc269e4fe17b8aaa9f315c29f726071f3834f5e"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "fix/evm-execution-admission-hardening-20261123",
+  "ahead": 2,
+  "behind": 99,
+  "unique_commits": 2,
+  "last": "2026-11-23",
+  "diffstat": "3 files changed, 89 insertions(+), 7 deletions(-)",
+  "prs": [
+   {
+    "n": 247,
+    "state": "open",
+    "draft": true,
+    "title": "fix(wallet): guard EVM send admission against reentrant session retirement",
+    "sha": "3f23c774b2464b04de6cfece9ab1721dd5130f86"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "fix/evm-abort-signal-hook-hardening-20261123",
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "fix/lab-dockerfile-frontend-20261204",
+  "ahead": 1,
+  "behind": 0,
+  "unique_commits": 1,
+  "last": "2026-12-04",
+  "diffstat": "2 files changed, 10 insertions(+)",
+  "prs": [
+   {
+    "n": 299,
+    "state": "open",
+    "draft": true,
+    "title": "fix(lab): select stable Dockerfile frontend for checksum downloads",
+    "sha": "a826940747f352b4bb7ca728aff2bd83b2ecdc8d"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "fix/localnet-readiness-20261119",
+  "ahead": 0,
+  "behind": 223,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 181,
+    "state": "merged",
+    "draft": false,
+    "title": "fix(web): publish current readiness during relay recovery",
+    "sha": "13e0882ab7f7efd9e23a45c8ad5cd6d814a43546"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "fix/optional-module-admission-20261127",
+  "ahead": 2,
+  "behind": 73,
+  "unique_commits": 2,
+  "last": "2026-11-27",
+  "diffstat": "6 files changed, 182 insertions(+), 5 deletions(-)",
+  "prs": [
+   {
+    "n": 280,
+    "state": "open",
+    "draft": false,
+    "title": "Keep optional packages out of every core build profile",
+    "sha": "e605ae26cc1a644e0318fbd070c687271014740a"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "fix/optional-privacy-policy-drain-20261125",
+  "ahead": 8,
+  "behind": 145,
+  "unique_commits": 7,
+  "last": "2026-11-25",
+  "diffstat": "11 files changed, 1247 insertions(+)",
+  "prs": [
+   {
+    "n": 273,
+    "state": "open",
+    "draft": true,
+    "title": "Preserve previous G14 registry drain during cancelled privacy-policy replacement",
+    "sha": "5b074513704d4c8c75ef0b93069d004c76d82665"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/privacy-policy-isolation-20261127",
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "fix/qr-async-expiry-20261120",
+  "ahead": 0,
+  "behind": 174,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 211,
+    "state": "closed",
+    "draft": true,
+    "title": "fix(qr): recheck expiry after async hash and signature verification",
+    "sha": "e7397f45f68f18fae8857ea31b58a04e248df404"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "fix/remediation-09f20d73-9524c0",
+  "ahead": 0,
+  "behind": 493,
+  "unique_commits": 0,
+  "last": "2026-11-01",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 22,
+    "state": "closed",
+    "draft": false,
+    "title": "Fix: [for cherry-picking] Updated deployment proof validation to accept",
+    "sha": "9f5201dd44a85fa90841d9a2882752b41db9360e"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "fix/remediation-f84468d6-0a97ed",
+  "ahead": 0,
+  "behind": 479,
+  "unique_commits": 0,
+  "last": "2026-11-01",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 25,
+    "state": "closed",
+    "draft": false,
+    "title": "Fix: [for cherry-picking] Inspection-only expiries now remove display w",
+    "sha": "dba5072d7a67f67e223432c48aefabc07f31f005"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "fix/s08-ignore-local-lab-output-20261124",
+  "ahead": 0,
+  "behind": 53,
+  "unique_commits": 0,
+  "last": "2026-12-02",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 259,
+    "state": "merged",
+    "draft": false,
+    "title": "Restore ignore rule for generated local test-lab evidence",
+    "sha": "d7271920280b92785abce3a0724ddbdda48d4a91"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "fix/signed-update-unconfigured-lifecycle-g16-20261120",
+  "ahead": 0,
+  "behind": 152,
+  "unique_commits": 0,
+  "last": "2026-11-20",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 220,
+    "state": "closed",
+    "draft": true,
+    "title": "fix: avoid redundant Settings visibility observer when signed updates are unconfigured",
+    "sha": "eaa7914ad2f10e932afc877e9e742e0a3117d9c4"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "fix/transport-preflight-zeroization-20261120",
+  "ahead": 0,
+  "behind": 163,
+  "unique_commits": 0,
+  "last": "2026-11-19",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 212,
+    "state": "merged",
+    "draft": true,
+    "title": "fix(transport): wipe detached POST bytes on early preflight refusal",
+    "sha": "540e1fe2660e0a6084600726d5f6f75fd5c1ee05"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "gpt/p2p-beta-spec-20261109",
+  "ahead": 32,
+  "behind": 463,
+  "unique_commits": 31,
+  "last": "2026-11-09",
+  "diffstat": "156 files changed, 13122 insertions(+), 184 deletions(-)",
+  "prs": [
+   {
+    "n": 60,
+    "state": "closed",
+    "draft": true,
+    "title": "Specify accelerated beta delivery and harden registry evidence checks",
+    "sha": "c4fb7b590639e2a1d0a3220cf6bf7936156cc8e4"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "parallel/locale-20261113",
+   "parallel/portable-recovery-guide-20261113",
+   "parallel/recovery-builder-help-20261113"
+  ]
+ },
+ {
+  "branch": "integration/all-compatible-work",
+  "ahead": 0,
+  "behind": 505,
+  "unique_commits": 0,
+  "last": "2026-10-31",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 19,
+    "state": "merged",
+    "draft": false,
+    "title": "Consolidate noncustodial work, complete local acceptance and close audit findings",
+    "sha": "dce515996f3e7b965a4cf3576b6da509c14a73e1"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "integration/browser-mvp-20261118",
+  "ahead": 1,
+  "behind": 278,
+  "unique_commits": 1,
+  "last": "2026-11-18",
+  "diffstat": "3 files changed, 8 insertions(+), 3 deletions(-)",
+  "prs": [
+   {
+    "n": 168,
+    "state": "closed",
+    "draft": true,
+    "title": "Integrate reviewed localnet browser trading, encrypted recovery, and qualification gates",
+    "sha": "823f5d3b8a26e5be8d8a5a65fc5b74766cc04c10"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "integration/core-hardening-20261118",
+  "ahead": 0,
+  "behind": 305,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 166,
+    "state": "merged",
+    "draft": false,
+    "title": "Consolidate EVM canonical reads, signing fences, and isolated localnet build",
+    "sha": "9bc9aa83d740891a01522b7398f5fd3e4049b3e8"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "integration/docs-reconciliation-20261118",
+  "ahead": 0,
+  "behind": 289,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 169,
+    "state": "merged",
+    "draft": false,
+    "title": "Consolidate four documentation branches and reconcile feature status",
+    "sha": "db3198379a0c9e12b3f1415ce09256cce18a01d7"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "integration/local-solana-seller-funding-20261128",
+  "ahead": 8,
+  "behind": 65,
+  "unique_commits": 7,
+  "last": "2026-12-03",
+  "diffstat": "41 files changed, 4579 insertions(+), 124 deletions(-)",
+  "prs": [
+   {
+    "n": 290,
+    "state": "open",
+    "draft": false,
+    "title": "Integrate native SOL seller funding and finalized recovery on localnet",
+    "sha": "6c033064543e02fe3e68d9cb2b2b444c12927ebc"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "integration/m2a-safe-fixes-20261114",
+  "ahead": 96,
+  "behind": 443,
+  "unique_commits": 72,
+  "last": "2026-11-14",
+  "diffstat": "219 files changed, 16642 insertions(+), 321 deletions(-)",
+  "prs": [
+   {
+    "n": 115,
+    "state": "merged",
+    "draft": false,
+    "title": "Fix malformed saved-review isolation and strengthen EVM boundary tests",
+    "sha": "c0bbfe62951873a0960b4218b9db9b06b616da5a"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "integration/p2p-consolidated-20261109"
+  ]
+ },
+ {
+  "branch": "integration/p2p-consolidated-20261109",
+  "ahead": 124,
+  "behind": 425,
+  "unique_commits": 94,
+  "last": "2026-11-16",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 61,
+    "state": "merged",
+    "draft": true,
+    "title": "Consolidate core continuation, beta evidence, and safe wallet reconciliation (staging)",
+    "sha": "fa28a3702517eb98293b3c5cca5070e74a2e2b57"
+   }
+  ],
+  "status": "unique",
+  "note": "PR merged but patches not patch-id-equal on main (squash/rewrite?) \u2014 verify by content"
+ },
+ {
+  "branch": "integration/pages-beta-qualification-20261112",
+  "ahead": 89,
+  "behind": 443,
+  "unique_commits": 66,
+  "last": "2026-11-14",
+  "diffstat": "213 files changed, 16575 insertions(+), 317 deletions(-)",
+  "prs": [
+   {
+    "n": 114,
+    "state": "merged",
+    "draft": false,
+    "title": "Integration: qualify latest Pages beta follow-ups and privacy disclosures",
+    "sha": "4dcddf2b4bcc9890e50647cea067f81b1b734cdd"
+   },
+   {
+    "n": 98,
+    "state": "merged",
+    "draft": false,
+    "title": "Qualify Pages artifacts, interrupted ERC-20 payout recovery and staging regressions",
+    "sha": "a0105f9abce8e389d7f0dbaff36d68d81da9f523"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "integration/m2a-safe-fixes-20261114",
+   "integration/p2p-consolidated-20261109"
+  ]
+ },
+ {
+  "branch": "integration/pages-offline-recovery-20261112",
+  "ahead": 51,
+  "behind": 443,
+  "unique_commits": 43,
+  "last": "2026-11-12",
+  "diffstat": "191 files changed, 15373 insertions(+), 242 deletions(-)",
+  "prs": [
+   {
+    "n": 101,
+    "state": "merged",
+    "draft": false,
+    "title": "Integrate offline recovery CLI file checks after #98",
+    "sha": "9550d4b182806170ee28149e9d46ffbccef56c33"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "parallel/accessibility-recovery-panels-20261113",
+   "parallel/browser-runtime-engines-20261113",
+   "parallel/docs-web-profile-recovery-20261113"
+  ]
+ },
+ {
+  "branch": "integration/privacy-endpoint-disclosures-20261109",
+  "ahead": 37,
+  "behind": 463,
+  "unique_commits": 35,
+  "last": "2026-11-09",
+  "diffstat": "162 files changed, 13382 insertions(+), 217 deletions(-)",
+  "prs": [
+   {
+    "n": 62,
+    "state": "merged",
+    "draft": false,
+    "title": "Extract G23 fail-closed privacy endpoint disclosures from reviewed split stack",
+    "sha": "07b3b2abfc548a1b69621396b1d45a52dfe79063"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "integration/pages-beta-qualification-20261112",
+   "integration/m2a-safe-fixes-20261114",
+   "integration/p2p-consolidated-20261109"
+  ]
+ },
+ {
+  "branch": "integration/settings-endpoint-details-nov28",
+  "ahead": 8,
+  "behind": 52,
+  "unique_commits": 7,
+  "last": "2026-12-02",
+  "diffstat": "17 files changed, 527 insertions(+), 43 deletions(-)",
+  "prs": [
+   {
+    "n": 291,
+    "state": "open",
+    "draft": false,
+    "title": "Connect read-only endpoint origins to Settings privacy details",
+    "sha": "14037f94f91fdd799182ac5780f31937a6bfb098"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "integration/solana-core-qualification-20261118",
+  "ahead": 0,
+  "behind": 281,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 167,
+    "state": "merged",
+    "draft": false,
+    "title": "Consolidate Solana client and recovery with native validator qualification",
+    "sha": "c277a9383f1712d70e94807a376dc8fc3f5c43e1"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/affectionate-ritchie-xq4bon",
+  "ahead": 0,
+  "behind": 404,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 132,
+    "state": "merged",
+    "draft": true,
+    "title": "Consolidation Phase 2: land the cumulative trunk (#61/#128/#127) on main, plus gameplan",
+    "sha": "86224cfb4abe19c266cf99d441bd64d52f5c57b4"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/doc-sweep-20261118",
+  "ahead": 0,
+  "behind": 348,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 164,
+    "state": "merged",
+    "draft": true,
+    "title": "docs: sync docs with current code (2026-11-18)",
+    "sha": "436b591a3a750bcca2327117e487336f6dd77470"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/epic-goldberg-sg8n96",
+  "ahead": 0,
+  "behind": 389,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 133,
+    "state": "closed",
+    "draft": true,
+    "title": "Consolidation Phase 2 fix: #132 is missing the confident-fermi tip (Solana D5, red-team fixes)",
+    "sha": "1df700355e5199c69e84d5b41b12005677b5f5ee"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/epic-newton-7bowm4",
+  "ahead": 0,
+  "behind": 335,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 165,
+    "state": "merged",
+    "draft": true,
+    "title": "docs(consolidation): record #135/#140/#150 merges and a Lane A handoff",
+    "sha": "1fe5ae00ed2105633081d71a67db2b5436da9c8d"
+   },
+   {
+    "n": 150,
+    "state": "merged",
+    "draft": false,
+    "title": "D1 peer acceptance (Option B): two-signature v2 carrier, account classification, durable replay (owner-approved Tier C)",
+    "sha": "1b4e9a45b1f19f2d20e5a8f295e6264ecb501f51"
+   },
+   {
+    "n": 140,
+    "state": "merged",
+    "draft": false,
+    "title": "D3 release-trust unification and D6 QR interchange codec (owner-approved Tier C)",
+    "sha": "ddfc7eded0c8f37cb2eb19d4ed31d7514fb74e64"
+   },
+   {
+    "n": 135,
+    "state": "merged",
+    "draft": false,
+    "title": "Locale root lang/dir and selector; Phase 2 outcome, Phase 3 plan, Lane B prompt",
+    "sha": "b601f30b83b49f9fb2727e5d85507e260d77ef3c"
+   },
+   {
+    "n": 134,
+    "state": "merged",
+    "draft": false,
+    "title": "Consolidation: land the trunk (#132 + #133) on main with the EX2/EX3 admission repair",
+    "sha": "7be1dbef7fe38204db441ffb9c29e6f06acfaecd"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx",
+  "ahead": 0,
+  "behind": 374,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 136,
+    "state": "merged",
+    "draft": true,
+    "title": "[Lane B] progress: Lane B progress record and handoff",
+    "sha": "014a10a148f8b3b69c9d650fbcb083c8142e7d28"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b1-reader-test-flake",
+  "ahead": 0,
+  "behind": 347,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 153,
+    "state": "merged",
+    "draft": true,
+    "title": "[Lane B] B1 test: prove the Solana base64 cap without a wall-clock bound (flake fix)",
+    "sha": "b7d06fed31fb7d2793da99c23f15bf6795a82b8a"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b1a-reader",
+  "ahead": 0,
+  "behind": 342,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 152,
+    "state": "merged",
+    "draft": true,
+    "title": "[Lane B] B1 Solana 2/3: reader policies, frozen-vault funded (C-L3), payout plans, margins, CI cache scope",
+    "sha": "37f074dd1d65d5f12b73182420998a152374b813"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b1b-f3",
+  "ahead": 0,
+  "behind": 62,
+  "unique_commits": 0,
+  "last": "2026-11-28",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 278,
+    "state": "merged",
+    "draft": false,
+    "title": "[Lane B] B1 Solana: a refused sendMarked CAS never broadcasts (B1b F3)",
+    "sha": "404ee61dc46dedd47f9ca35a1f8208b1e6dcf2a4"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b1b-lifecycle",
+  "ahead": 0,
+  "behind": 342,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 158,
+    "state": "merged",
+    "draft": true,
+    "title": "[Lane B] B1 Solana 3/3: transaction lifecycle, durable send marker, C-L2 sequencing, portable recovery",
+    "sha": "0b0ca2907b372071471d7e060d0a80178d4294c9"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b1c-acceptance",
+  "ahead": 0,
+  "behind": 344,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 151,
+    "state": "merged",
+    "draft": false,
+    "title": "[Lane B] B1 Solana 1/3: native off-chain peer acceptance (verify-only candidate)",
+    "sha": "236f815e79a852643d8dfa61d6d4895c8a93f54a"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b1c-f1",
+  "ahead": 0,
+  "behind": 57,
+  "unique_commits": 0,
+  "last": "2026-12-02",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 279,
+    "state": "merged",
+    "draft": false,
+    "title": "[Lane B] B1 Solana: isolate each peer-acceptance check with a single-field negative vector (B1c F1)",
+    "sha": "ad809715a92dd2ac81647e017e08c048db4d4cb3"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b2-arbitration",
+  "ahead": 2,
+  "behind": 371,
+  "unique_commits": 1,
+  "last": "2026-11-18",
+  "diffstat": "18 files changed, 1184 insertions(+)",
+  "prs": [
+   {
+    "n": 147,
+    "state": "open",
+    "draft": false,
+    "title": "[Lane B] B2 optional package 4/9: arbitration",
+    "sha": "f4840d46c3a58c182f7a0de1b7dda788b67cbace"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b2-courier",
+  "ahead": 5,
+  "behind": 227,
+  "unique_commits": 3,
+  "last": "2026-11-19",
+  "diffstat": "22 files changed, 5030 insertions(+)",
+  "prs": [
+   {
+    "n": 146,
+    "state": "open",
+    "draft": false,
+    "title": "[Lane B] B2 optional package 3/9: courier",
+    "sha": "636a3372cfe1a2306578b5a70ab9eb42858a83ac"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b2-liquidity",
+  "ahead": 2,
+  "behind": 371,
+  "unique_commits": 1,
+  "last": "2026-11-18",
+  "diffstat": "12 files changed, 4698 insertions(+)",
+  "prs": [
+   {
+    "n": 145,
+    "state": "open",
+    "draft": false,
+    "title": "[Lane B] B2 optional package 2/9: liquidity",
+    "sha": "f03ebbfb395128f839fbe069226e6d79bc143258"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b2-meetup",
+  "ahead": 3,
+  "behind": 227,
+  "unique_commits": 1,
+  "last": "2026-11-19",
+  "diffstat": "36 files changed, 18114 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 163,
+    "state": "open",
+    "draft": false,
+    "title": "[Lane B] B2 optional package 9/9: meetup",
+    "sha": "6a7e8d709fc3f5344daa86ccb8d6234e22bd931c"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b2-privacy-controls",
+  "ahead": 3,
+  "behind": 227,
+  "unique_commits": 1,
+  "last": "2026-11-19",
+  "diffstat": "14 files changed, 1198 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 160,
+    "state": "open",
+    "draft": false,
+    "title": "[Lane B] B2 optional package 6/9: privacy-controls",
+    "sha": "30a38a607a48c630c0eec2aecc2f3a5e49ab7d22"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b2-privacy-policy",
+  "ahead": 2,
+  "behind": 371,
+  "unique_commits": 1,
+  "last": "2026-11-18",
+  "diffstat": "8 files changed, 646 insertions(+)",
+  "prs": [
+   {
+    "n": 148,
+    "state": "open",
+    "draft": false,
+    "title": "[Lane B] B2 optional package 5/9: privacy-policy",
+    "sha": "7c1f3441fcaa45f076957633b2005bd5c1e25e9e"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b2-proof-inputs",
+  "ahead": 2,
+  "behind": 371,
+  "unique_commits": 1,
+  "last": "2026-11-18",
+  "diffstat": "10 files changed, 621 insertions(+)",
+  "prs": [
+   {
+    "n": 144,
+    "state": "open",
+    "draft": false,
+    "title": "[Lane B] B2 optional package 1/9: proof-inputs",
+    "sha": "0b681ed42330b9129502eb0097783cf5995e8382"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b2-proof-jobs",
+  "ahead": 5,
+  "behind": 225,
+  "unique_commits": 3,
+  "last": "2026-11-19",
+  "diffstat": "20 files changed, 1255 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 162,
+    "state": "open",
+    "draft": false,
+    "title": "[Lane B] B2 optional package 8/9: proof-jobs (own optional workflow)",
+    "sha": "8decf7f95fd5deb17f814b80deb34f2903fe8e14"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b2-stealth",
+  "ahead": 2,
+  "behind": 349,
+  "unique_commits": 1,
+  "last": "2026-11-18",
+  "diffstat": "19 files changed, 1200 insertions(+)",
+  "prs": [
+   {
+    "n": 161,
+    "state": "open",
+    "draft": false,
+    "title": "[Lane B] B2 optional package 7/9: stealth",
+    "sha": "1d78c89bb62895878b108e77c8711f2a2c88fe79"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b3-formal",
+  "ahead": 0,
+  "behind": 326,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 137,
+    "state": "merged",
+    "draft": false,
+    "title": "[Lane B] B3 formal harness: extract the EVM formal/SMT evidence harness (dev-only)",
+    "sha": "39096586e1160c3c8434a2d081339bb70aeb4c1b"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b4-governance",
+  "ahead": 10,
+  "behind": 344,
+  "unique_commits": 4,
+  "last": "2026-11-18",
+  "diffstat": "64 files changed, 12991 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 156,
+    "state": "open",
+    "draft": true,
+    "title": "[Lane B] B4 governance 3/3: inert governance records (historical), assurance packet, evidence binding",
+    "sha": "7a60893c4c1ccdf4e66bb1cffc0f38d89ec5e19b"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b4-intake",
+  "ahead": 10,
+  "behind": 56,
+  "unique_commits": 2,
+  "last": "2026-12-02",
+  "diffstat": "20 files changed, 7076 insertions(+)",
+  "prs": [
+   {
+    "n": 155,
+    "state": "open",
+    "draft": true,
+    "title": "[Lane B] B4 intake 2/3: dependency intake; Semaphore archival recorded",
+    "sha": "ad4c7d9acb2da2cfe2533b49a7540e8effb08217"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/semaphore-archival-intake-20261128"
+  ]
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b4-tooling",
+  "ahead": 0,
+  "behind": 344,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 154,
+    "state": "merged",
+    "draft": true,
+    "title": "[Lane B] B4 tooling 1/3: lab, docs consistency tooling, claims register, tool-path",
+    "sha": "3591dcbb84ff7280be3d93a27b5b160066074c06"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b5-evm-blockhash",
+  "ahead": 0,
+  "behind": 345,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 143,
+    "state": "merged",
+    "draft": false,
+    "title": "[Lane B] B5 chain-evm: bind state reads to the anchored block hash (EIP-1898, C-L1)",
+    "sha": "579b02f3775323ba273dfe2bc624b5860897431e"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-b6-verifier-mode",
+  "ahead": 0,
+  "behind": 367,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 141,
+    "state": "merged",
+    "draft": false,
+    "title": "[Lane B] B6 artifact verifier: take the scan mode from the command line (D-L4) \u2014 Tier C, owner approval",
+    "sha": "87af4088a2fde86ed7485fdc7d229b7c04a2be87"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-gov-f2",
+  "ahead": 0,
+  "behind": 94,
+  "unique_commits": 0,
+  "last": "2026-11-27",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 277,
+    "state": "merged",
+    "draft": false,
+    "title": "[Lane B] B4 governance: exercise the relative-PATH refusal in resolveTool (governance F2)",
+    "sha": "9c20b65f59bbf8f39b1ca4e6c7fb8d90859caeaa"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-gov1",
+  "ahead": 0,
+  "behind": 89,
+  "unique_commits": 0,
+  "last": "2026-11-27",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 276,
+    "state": "merged",
+    "draft": false,
+    "title": "[Lane B] B4 governance: refuse evidence bound to a commit that is not on main (GOV-1)",
+    "sha": "979d70041e6ecf443db1f99c2c0abf8c8684dc7e"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "nodata/youthful-maxwell-uwy8hx-progress-2",
+  "ahead": 0,
+  "behind": 74,
+  "unique_commits": 0,
+  "last": "2026-11-27",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 274,
+    "state": "merged",
+    "draft": false,
+    "title": "[Lane B] progress: carry forward open review findings, Needs Lane A and handoff",
+    "sha": "1d97c9a74ccf67e3f5ebc5682fb2b9a0a3dbada9"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "parallel/accessibility-recovery-panels-20261113",
+  "ahead": 51,
+  "behind": 446,
+  "unique_commits": 44,
+  "last": "2026-11-12",
+  "diffstat": "191 files changed, 15357 insertions(+), 247 deletions(-)",
+  "prs": [
+   {
+    "n": 104,
+    "state": "merged",
+    "draft": false,
+    "title": "Keep keyboard focus on recovery results and private export previews",
+    "sha": "db38fba65be8b6e19c880c78e439e712ffe7e974"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "parallel/browser-cold-nonce-20261113",
+   "parallel/browser-cold-recovery-20261113",
+   "parallel/browser-peer-offer-20261113"
+  ]
+ },
+ {
+  "branch": "parallel/browser-cold-nonce-20261113",
+  "ahead": 65,
+  "behind": 443,
+  "unique_commits": 50,
+  "last": "2026-11-12",
+  "diffstat": "201 files changed, 15883 insertions(+), 277 deletions(-)",
+  "prs": [
+   {
+    "n": 112,
+    "state": "merged",
+    "draft": false,
+    "title": "Verify a pending EVM nonce stays reserved across a full browser restart",
+    "sha": "2cacd1d5219a82d984a75668838204e3160d5791"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "integration/pages-beta-qualification-20261112",
+   "integration/m2a-safe-fixes-20261114",
+   "integration/p2p-consolidated-20261109"
+  ]
+ },
+ {
+  "branch": "parallel/browser-cold-recovery-20261113",
+  "ahead": 66,
+  "behind": 443,
+  "unique_commits": 51,
+  "last": "2026-11-12",
+  "diffstat": "200 files changed, 15896 insertions(+), 283 deletions(-)",
+  "prs": [
+   {
+    "n": 111,
+    "state": "merged",
+    "draft": false,
+    "title": "Verify private recovery references and fresh consent after a full browser restart",
+    "sha": "65efc3428ff01d4f091600baee85edfff094b347"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "integration/pages-beta-qualification-20261112",
+   "integration/m2a-safe-fixes-20261114",
+   "integration/p2p-consolidated-20261109"
+  ]
+ },
+ {
+  "branch": "parallel/browser-peer-offer-20261113",
+  "ahead": 66,
+  "behind": 443,
+  "unique_commits": 51,
+  "last": "2026-11-12",
+  "diffstat": "202 files changed, 16025 insertions(+), 270 deletions(-)",
+  "prs": [
+   {
+    "n": 113,
+    "state": "merged",
+    "draft": false,
+    "title": "Verify live and stored signed offer discovery between isolated browser peers",
+    "sha": "d6d65a47b99e68d00f82153d83fef366e532cf67"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "integration/pages-beta-qualification-20261112",
+   "integration/m2a-safe-fixes-20261114",
+   "integration/p2p-consolidated-20261109"
+  ]
+ },
+ {
+  "branch": "parallel/browser-runtime-engines-20261113",
+  "ahead": 51,
+  "behind": 446,
+  "unique_commits": 44,
+  "last": "2026-11-12",
+  "diffstat": "190 files changed, 15334 insertions(+), 243 deletions(-)",
+  "prs": [
+   {
+    "n": 103,
+    "state": "merged",
+    "draft": false,
+    "title": "Run the existing encrypted vault Worker fixture in Firefox and WebKit",
+    "sha": "378fdf92c0b9a340dff3587a0b53dd568292f3e6"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "parallel/browser-cold-nonce-20261113",
+   "parallel/browser-cold-recovery-20261113",
+   "parallel/browser-peer-offer-20261113"
+  ]
+ },
+ {
+  "branch": "parallel/cli-argument-regression-20261113",
+  "ahead": 1,
+  "behind": 459,
+  "unique_commits": 1,
+  "last": "2026-11-12",
+  "diffstat": "1 file changed, 46 insertions(+)",
+  "prs": [
+   {
+    "n": 102,
+    "state": "closed",
+    "draft": true,
+    "title": "Record ambiguous duplicate --endpoint selection in the recovery CLI",
+    "sha": "605bcd24ef3d239f6a080c129761132482029ef7"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "parallel/browser-cold-nonce-20261113",
+   "parallel/browser-cold-recovery-20261113",
+   "parallel/browser-peer-offer-20261113"
+  ]
+ },
+ {
+  "branch": "parallel/diagnostics-20261113",
+  "ahead": 37,
+  "behind": 463,
+  "unique_commits": 35,
+  "last": "2026-11-12",
+  "diffstat": "163 files changed, 13269 insertions(+), 222 deletions(-)",
+  "prs": [
+   {
+    "n": 106,
+    "state": "merged",
+    "draft": false,
+    "title": "Restore keyboard focus after a refused diagnostics export",
+    "sha": "330fa1ede8b70e532a02230e4895b0711579491e"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "integration/pages-beta-qualification-20261112",
+   "integration/m2a-safe-fixes-20261114",
+   "integration/p2p-consolidated-20261109"
+  ]
+ },
+ {
+  "branch": "parallel/docs-web-profile-recovery-20261113",
+  "ahead": 53,
+  "behind": 446,
+  "unique_commits": 45,
+  "last": "2026-11-12",
+  "diffstat": "192 files changed, 15398 insertions(+), 253 deletions(-)",
+  "prs": [
+   {
+    "n": 105,
+    "state": "merged",
+    "draft": false,
+    "title": "Document current browser profile creation, backup and recovery",
+    "sha": "3524096c0ff1f4d743b01f06421bc56bbe07b9b3"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "parallel/browser-cold-nonce-20261113",
+   "parallel/browser-cold-recovery-20261113",
+   "parallel/browser-peer-offer-20261113"
+  ]
+ },
+ {
+  "branch": "parallel/locale-20261113",
+  "ahead": 36,
+  "behind": 463,
+  "unique_commits": 34,
+  "last": "2026-11-12",
+  "diffstat": "163 files changed, 13263 insertions(+), 218 deletions(-)",
+  "prs": [
+   {
+    "n": 107,
+    "state": "merged",
+    "draft": false,
+    "title": "Show the correct static recovery guidance when scripting is disabled",
+    "sha": "c4b13ddccc5bd78406762c656df5af35958e83f9"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "integration/p2p-consolidated-20261109"
+  ]
+ },
+ {
+  "branch": "parallel/localization-blank-warning-20261113",
+  "ahead": 19,
+  "behind": 474,
+  "unique_commits": 11,
+  "last": "2026-11-12",
+  "diffstat": "132 files changed, 7800 insertions(+), 256 deletions(-)",
+  "prs": [
+   {
+    "n": 100,
+    "state": "closed",
+    "draft": true,
+    "title": "Regression evidence for blank recovery warnings in candidate locale catalogs",
+    "sha": "718208880b650b03ac380d358a00878480827870"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "parallel/portable-recovery-guide-20261113",
+  "ahead": 36,
+  "behind": 463,
+  "unique_commits": 34,
+  "last": "2026-11-12",
+  "diffstat": "161 files changed, 13309 insertions(+), 226 deletions(-)",
+  "prs": [
+   {
+    "n": 109,
+    "state": "merged",
+    "draft": false,
+    "title": "Document private reference export and historical EVM inspection",
+    "sha": "05794e754c8bf588fc6781100e8af99675418629"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "integration/pages-beta-qualification-20261112",
+   "integration/m2a-safe-fixes-20261114",
+   "integration/p2p-consolidated-20261109"
+  ]
+ },
+ {
+  "branch": "parallel/recovery-builder-help-20261113",
+  "ahead": 36,
+  "behind": 463,
+  "unique_commits": 34,
+  "last": "2026-11-12",
+  "diffstat": "162 files changed, 13293 insertions(+), 219 deletions(-)",
+  "prs": [
+   {
+    "n": 108,
+    "state": "merged",
+    "draft": false,
+    "title": "Add recovery builder help and reject ambiguous output arguments",
+    "sha": "4f75e00d0c8e7eb9f61efd633b684ca0a47b9d76"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "integration/pages-beta-qualification-20261112",
+   "integration/m2a-safe-fixes-20261114",
+   "integration/p2p-consolidated-20261109"
+  ]
+ },
+ {
+  "branch": "parallel/spec-tool-20261113",
+  "ahead": 38,
+  "behind": 463,
+  "unique_commits": 36,
+  "last": "2026-11-12",
+  "diffstat": "162 files changed, 13300 insertions(+), 218 deletions(-)",
+  "prs": [
+   {
+    "n": 110,
+    "state": "merged",
+    "draft": false,
+    "title": "Fix specification catalog checks for Markdown links and fenced examples",
+    "sha": "6d48c9b0695cacd2a166a7386f24b61a6248bc10"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "integration/pages-beta-qualification-20261112",
+   "integration/m2a-safe-fixes-20261114",
+   "integration/p2p-consolidated-20261109"
+  ]
+ },
+ {
+  "branch": "parallel/tooling-source-correspondence-20261113",
+  "ahead": 38,
+  "behind": 456,
+  "unique_commits": 34,
+  "last": "2026-11-12",
+  "diffstat": "166 files changed, 13407 insertions(+), 219 deletions(-)",
+  "prs": [
+   {
+    "n": 99,
+    "state": "merged",
+    "draft": false,
+    "title": "Require all recorded provider files during offline source verification",
+    "sha": "32a4052163553f7826d55f784ab9a6e96425e576"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "parallel/docs-web-profile-recovery-20261113",
+   "parallel/browser-cold-nonce-20261113",
+   "parallel/browser-cold-recovery-20261113"
+  ]
+ },
+ {
+  "branch": "research/code-reuse-2026-11-03",
+  "ahead": 0,
+  "behind": 474,
+  "unique_commits": 0,
+  "last": "2026-11-03",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 32,
+    "state": "merged",
+    "draft": false,
+    "title": "docs: research reusable code for unfinished P2P Offramp features",
+    "sha": "5fec2c6db018868a49c8ce40c21e186cdf702417"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "research/remaining-gaps-20261103",
+  "ahead": 0,
+  "behind": 474,
+  "unique_commits": 0,
+  "last": "2026-11-03",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 34,
+    "state": "merged",
+    "draft": false,
+    "title": "docs: map remaining research and record source-backed decisions",
+    "sha": "922a391e429d07b0840bbbe525b3a10c6d3c830c"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "research/security-addendum-20261103",
+  "ahead": 0,
+  "behind": 473,
+  "unique_commits": 0,
+  "last": "2026-11-03",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 30,
+    "state": "merged",
+    "draft": false,
+    "title": "docs: add parallel security research and prioritized implementation notes",
+    "sha": "3a523a11a87d85443c484b6a4d4284b96c5f0b41"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "research/upstream-reuse-20261103",
+  "ahead": 0,
+  "behind": 474,
+  "unique_commits": 0,
+  "last": "2026-11-03",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 33,
+    "state": "merged",
+    "draft": false,
+    "title": "docs: map unfinished features to upstream code reuse research",
+    "sha": "977b36654bab2d00ca20c6139398b60c693bab73"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "review/codebase-security-20261104-94554ec",
+  "ahead": 2,
+  "behind": 475,
+  "unique_commits": 2,
+  "last": "2026-11-03",
+  "diffstat": "5 files changed, 2779 insertions(+)",
+  "prs": [
+   {
+    "n": 31,
+    "state": "closed",
+    "draft": true,
+    "title": "Record independent security and correctness review of PR #26",
+    "sha": "6e9c0c5ea8881013d06892103cf87ef1c547476a"
+   }
+  ],
+  "status": "unique"
+ },
+ {
+  "branch": "test/erc20-browser-recovery-20261119",
+  "ahead": 0,
+  "behind": 271,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 173,
+    "state": "merged",
+    "draft": false,
+    "title": "fix(recovery): qualify ERC-20 restore and finalized nonce recovery",
+    "sha": "c7f462c6688c78c35514808177ff7cfed32b9961"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "test/favorites-foreign-preference-restore-oracle-20261125",
+  "ahead": 1,
+  "behind": 97,
+  "unique_commits": 1,
+  "last": "2026-11-25",
+  "diffstat": "1 file changed, 4 insertions(+)",
+  "prs": [
+   {
+    "n": 270,
+    "state": "open",
+    "draft": true,
+    "title": "Assert exact foreign preference preservation after favorites restore",
+    "sha": "42def54e792b25d1b5cbad6e2cc3a7b226499357"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "test/favorites-fresh-key-restore-browser-20261125",
+  "ahead": 2,
+  "behind": 97,
+  "unique_commits": 2,
+  "last": "2026-11-25",
+  "diffstat": "1 file changed, 63 insertions(+), 4 deletions(-)",
+  "prs": [
+   {
+    "n": 268,
+    "state": "open",
+    "draft": true,
+    "title": "Recover native favorite preference fresh-key restore acceptance",
+    "sha": "05664b3d1e0bb3716784564b05901b865bc69adf"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "test/favorites-native-two-document-conflict-20261125",
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "test/favorites-native-two-document-conflict-20261125",
+  "ahead": 3,
+  "behind": 97,
+  "unique_commits": 3,
+  "last": "2026-11-25",
+  "diffstat": "1 file changed, 138 insertions(+), 4 deletions(-)",
+  "prs": [
+   {
+    "n": 269,
+    "state": "open",
+    "draft": true,
+    "title": "Recover native two-document favorite conflict acceptance",
+    "sha": "b93a431a49088872d3bcdb229a448b8ebac6dd2c"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "test/favorites-persistence-replacement-20261125",
+  "ahead": 2,
+  "behind": 97,
+  "unique_commits": 2,
+  "last": "2026-11-25",
+  "diffstat": "1 file changed, 53 insertions(+)",
+  "prs": [
+   {
+    "n": 272,
+    "state": "open",
+    "draft": true,
+    "title": "Recover favorite open persistence-replacement acceptance",
+    "sha": "00838f9308bbaa31b729189393e591743ac11eaa"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "test/favorites-readonly-browser-regression-20261125",
+  "ahead": 1,
+  "behind": 97,
+  "unique_commits": 1,
+  "last": "2026-11-24",
+  "diffstat": "1 file changed, 8 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 267,
+    "state": "open",
+    "draft": true,
+    "title": "Recover S06 native favorites read-only durability assertions",
+    "sha": "8fbe66e965823a6e4622f4d38d194fd3c16c9b88"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "test/favorites-fresh-key-restore-browser-20261125",
+   "test/favorites-native-two-document-conflict-20261125",
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "test/native-mixed-favorites-restore-20261125",
+  "ahead": 2,
+  "behind": 97,
+  "unique_commits": 2,
+  "last": "2026-11-25",
+  "diffstat": "1 file changed, 242 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 271,
+    "state": "open",
+    "draft": true,
+    "title": "Recover native mixed favorite and future preference restore acceptance",
+    "sha": "7c70384031361d592d0ef54e33512e860cdf0598"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "test/nostr-relay-interop-20261119",
+  "ahead": 0,
+  "behind": 229,
+  "unique_commits": 0,
+  "last": "2026-11-18",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 180,
+    "state": "merged",
+    "draft": false,
+    "title": "test(nostr): qualify independent native relay transport and AUTH refusal",
+    "sha": "7fb274ba0380bdf6d750b95fd6aca68db8c7e4c0"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "test/pr257-browser-persistence-20261124",
+  "ahead": 3,
+  "behind": 97,
+  "unique_commits": 3,
+  "last": "2026-11-24",
+  "diffstat": "3 files changed, 360 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 261,
+    "state": "open",
+    "draft": true,
+    "title": "Verify deleted-review recovery in persistent Chromium profiles",
+    "sha": "5a13625db76e7ee9e5256be288a51d6f0e4ae70b"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "test/s06-facade-abort-recovery-20261123",
+  "ahead": 0,
+  "behind": 98,
+  "unique_commits": 0,
+  "last": "2026-11-23",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 251,
+    "state": "merged",
+    "draft": false,
+    "title": "test(web): recover S06 facade abort and durable commit regressions",
+    "sha": "02f8ade4edd1aa091042d849f0498e18830a1393"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "test/s07-d9-identical-approval-restart-20261124",
+  "ahead": 2,
+  "behind": 65,
+  "unique_commits": 1,
+  "last": "2026-11-29",
+  "diffstat": "1 file changed, 7 insertions(+), 2 deletions(-)",
+  "prs": [
+   {
+    "n": 254,
+    "state": "open",
+    "draft": true,
+    "title": "test(d9): recover S07 identical approval restart regression variants",
+    "sha": "4f271a269269250f945b74c920da63e24b18e3e9"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "test/s07-pending-exit-review-restore-20261124",
+  "ahead": 4,
+  "behind": 0,
+  "unique_commits": 2,
+  "last": "2026-12-02",
+  "diffstat": "1 file changed, 60 insertions(+)",
+  "prs": [
+   {
+    "n": 262,
+    "state": "open",
+    "draft": true,
+    "title": "test(localnet): discard pending release consent on fresh-key restore",
+    "sha": "6640db4212dcf970ff887b558c7b531d23de437f"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "test/s07-saved-review-backup-retention-20261124",
+  "ahead": 1,
+  "behind": 97,
+  "unique_commits": 1,
+  "last": "2026-11-23",
+  "diffstat": "1 file changed, 35 insertions(+)",
+  "prs": [
+   {
+    "n": 257,
+    "state": "open",
+    "draft": true,
+    "title": "Verify an older backup restores a deleted review only to a new profile",
+    "sha": "75e0b0430ff0c3e33395ce86513083868d0a5c2a"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "test/pr257-browser-persistence-20261124",
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "test/s08-retained-backup-origin-outage-20261124",
+  "ahead": 1,
+  "behind": 97,
+  "unique_commits": 1,
+  "last": "2026-11-24",
+  "diffstat": "1 file changed, 149 insertions(+), 1 deletion(-)",
+  "prs": [
+   {
+    "n": 260,
+    "state": "open",
+    "draft": true,
+    "title": "test(storage): restore retained encrypted backup during source-origin outage",
+    "sha": "f3b0d907edef0e7dd13b89d33ab65b85ba7d9744"
+   }
+  ],
+  "status": "subsumed",
+  "subsumed_by": [
+   "test/native-mixed-favorites-restore-20261125",
+   "claude/compassionate-turing-efv38b"
+  ]
+ },
+ {
+  "branch": "validation/pr237-current-main-20261121",
+  "ahead": 10,
+  "behind": 99,
+  "unique_commits": 9,
+  "last": "2026-11-21",
+  "diffstat": "86 files changed, 6480 insertions(+), 26 deletions(-)",
+  "prs": [],
+  "status": "subsumed",
+  "subsumed_by": [
+   "codex/retention-preview-continuation-g29-20261120",
+   "codex/generic-share-continuation-g30-20261120",
+   "codex/startup-compatibility-continuation-g31-20261120"
+  ]
+ },
+ {
+  "branch": "work/noncustodial-reconstruction-2026-10-24",
+  "ahead": 0,
+  "behind": 620,
+  "unique_commits": 0,
+  "last": "2026-10-24",
+  "diffstat": "",
+  "prs": [],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "work/p2p-client-shell-2026-10-24",
+  "ahead": 0,
+  "behind": 613,
+  "unique_commits": 0,
+  "last": "2026-10-24",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 4,
+    "state": "merged",
+    "draft": false,
+    "title": "Integrate noncustodial foundations and offline client-side shell",
+    "sha": "8a88d11d8e419cd402b28428947e8fe4fbcfe893"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "work/p2p-consolidated-20261030",
+  "ahead": 0,
+  "behind": 531,
+  "unique_commits": 0,
+  "last": "2026-10-30",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 18,
+    "state": "closed",
+    "draft": true,
+    "title": "Consolidate preserved P2P work, owner exchange fixes and continuation plan",
+    "sha": "68fb46920431e3311c78f931432bc4a21d066c17"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "work/p2p-exchange-close-20261030",
+  "ahead": 0,
+  "behind": 604,
+  "unique_commits": 0,
+  "last": "2026-10-30",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 14,
+    "state": "merged",
+    "draft": false,
+    "title": "fix(exchange): reject late results, expired terms, and replay overbooking",
+    "sha": "2d3135b646bf99f63935287a082856ea7fe6b74d"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "work/p2p-exchange-test-repair-20261030",
+  "ahead": 0,
+  "behind": 607,
+  "unique_commits": 0,
+  "last": "2026-10-30",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 17,
+    "state": "merged",
+    "draft": true,
+    "title": "test(exchange): repair frozen-provider close regression harness",
+    "sha": "adfbec52f964d9b07c571b8924d31fa03d54e03a"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "work/p2p-gate-reconciliation-20261030",
+  "ahead": 0,
+  "behind": 609,
+  "unique_commits": 0,
+  "last": "2026-10-30",
+  "diffstat": "",
+  "prs": [],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "work/p2p-independent-branch-review-20261030",
+  "ahead": 0,
+  "behind": 609,
+  "unique_commits": 0,
+  "last": "2026-10-30",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 16,
+    "state": "merged",
+    "draft": true,
+    "title": "docs(review): record exchange race defects and relay merge gates",
+    "sha": "9f80c9b27b943b30409710dea76a53d97a761832"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "work/p2p-pr14-finish-handoff-20261030",
+  "ahead": 0,
+  "behind": 601,
+  "unique_commits": 0,
+  "last": "2026-10-30",
+  "diffstat": "",
+  "prs": [],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "work/p2p-relay-lifetime-20261030",
+  "ahead": 0,
+  "behind": 626,
+  "unique_commits": 0,
+  "last": "2026-10-30",
+  "diffstat": "",
+  "prs": [
+   {
+    "n": 15,
+    "state": "closed",
+    "draft": true,
+    "title": "Fix relay cancellation, socket cleanup and closed-subscription handling",
+    "sha": "e0961edc8cb64b466a2a3193aa37158bfc8c3487"
+   }
+  ],
+  "status": "merged-upstream"
+ },
+ {
+  "branch": "work/p2p-validation-20261030",
+  "ahead": 0,
+  "behind": 603,
+  "unique_commits": 0,
+  "last": "2026-10-31",
+  "diffstat": "",
+  "prs": [],
+  "status": "merged-upstream"
+ }
+]
