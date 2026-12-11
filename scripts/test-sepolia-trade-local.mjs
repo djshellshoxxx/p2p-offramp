@@ -260,10 +260,40 @@ try {
   assert.equal(await rpc('eth_getTransactionCount', [SELLER, 'latest']), nonceAtTamper, 'nothing was sent for an edited state file');
   pass('a resumed run re-validates every negotiated trade (parties, amount, terms review, termsHash, both signatures) before any transaction');
 
-  // A Forge failure that is not a simulated revert is reported, never swallowed as "not funded".
-  await assert.rejects(runTrades({ pinnedKeyId: owner.keyId, env: { ...env, PATH: '/usr/bin:/bin' }, root, run: 'no-forge', expectGenesis: genesisHash }), code('FORGE_FAILED'));
+  // Missing forge fails closed as TOOLCHAIN_MISSING before passing SEPOLIA_SELLER_PRIVATE_KEY or recording a pending attempt.
+  await assert.rejects(runTrades({ pinnedKeyId: owner.keyId, env: { ...env, PATH: '/usr/bin:/bin' }, root, run: 'no-forge', expectGenesis: genesisHash }), code('TOOLCHAIN_MISSING'));
   assert.equal(await rpc('eth_getTransactionCount', [SELLER, 'latest']), nonceAtTamper);
-  pass('a Forge failure other than a revert stops the run as FORGE_FAILED');
+  const noForgeState = JSON.parse(await readFile(resolve(root, 'docs/deployments/sepolia/trades/no-forge.json'), 'utf8'));
+  assert.ok(noForgeState.trades.every(trade => Object.keys(trade.attempts ?? {}).length === 0 && trade.fund === undefined && trade.lastError?.code === 'TOOLCHAIN_MISSING' && trade.lastError?.origin === undefined));
+  let noForgeResumed = 0; const resumeStop = new Error('resumed cleanly after restoring PATH');
+  await assert.rejects(runTrades({ pinnedKeyId: owner.keyId, env, root, run: 'no-forge', expectGenesis: genesisHash, beforeFund: async () => { noForgeResumed++; throw resumeStop; } }), error => error === resumeStop);
+  assert.equal(noForgeResumed, 2);
+  pass('missing forge fails closed as TOOLCHAIN_MISSING without blocking resume');
+
+  // An actual Forge failure that is not a simulated revert stops the run as FORGE_FAILED, never swallowed as "not funded".
+  let sawEstimate = false;
+  const failForgeRpc = createHttpServer(async (request, response) => {
+    let body = ''; for await (const part of request) body += part;
+    const parsed = JSON.parse(body), calls = Array.isArray(parsed) ? parsed : [parsed];
+    if (calls.some(call => call.method === 'eth_estimateGas')) sawEstimate = true;
+    const blocked = sawEstimate ? calls.find(call => call.method === 'eth_chainId' || call.method === 'eth_gasPrice' || call.method === 'eth_sendRawTransaction') : undefined;
+    if (blocked) {
+      response.setHeader('content-type', 'application/json');
+      const reply = call => ({ jsonrpc: '2.0', id: call.id ?? 1, error: { code: -32601, message: 'synthetic forge RPC stop' } });
+      response.end(JSON.stringify(Array.isArray(parsed) ? calls.map(reply) : reply(blocked))); return;
+    }
+    const upstream = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+    response.setHeader('content-type', 'application/json'); response.end(await upstream.text());
+  });
+  await new Promise(done => failForgeRpc.listen(0, '127.0.0.1', done));
+  try {
+    const proxyUrl = `http://127.0.0.1:${failForgeRpc.address().port}/`;
+    await assert.rejects(runTrades({ pinnedKeyId: owner.keyId, env: { ...env, SEPOLIA_RPC_URL: proxyUrl }, root, run: 'forge-fail', expectGenesis: genesisHash }), code('FORGE_FAILED'));
+    assert.equal(await rpc('eth_getTransactionCount', [SELLER, 'latest']), nonceAtTamper);
+    pass('a Forge failure other than a revert stops the run as FORGE_FAILED');
+  } finally {
+    await new Promise(done => { failForgeRpc.closeAllConnections(); failForgeRpc.close(done); });
+  }
 
   // A state file that names another deployment or party is refused.
   const tampered = JSON.parse(await readFile(statePath, 'utf8')); tampered.escrow = `0x${'ab'.repeat(20)}`;
@@ -273,7 +303,7 @@ try {
 
   // Evidence holds no secrets, and each trade's terms file passes the app review against the registry.
   let evidence = '';
-  for (const name of ['lapsed.json', 'local-proof.json', 'late-release.json', 'revert-after-broadcast.json', 'tamper.json', 'local-proof.release.terms-review.json']) evidence += await readFile(resolve(root, 'docs/deployments/sepolia/trades', name), 'utf8');
+  for (const name of ['lapsed.json', 'local-proof.json', 'late-release.json', 'revert-after-broadcast.json', 'tamper.json', 'no-forge.json', 'forge-fail.json', 'local-proof.release.terms-review.json']) evidence += await readFile(resolve(root, 'docs/deployments/sepolia/trades', name), 'utf8');
   for (const secret of [SELLER_KEY.slice(2), BUYER_KEY.slice(2), url]) assert.ok(!evidence.includes(secret), 'no key or RPC URL in evidence');
   const registryBytes = new Uint8Array(await readFile(resolve(root, REGISTRY_ASSET)));
   const service = new RegistryService(); assert.equal((await service.load(registryBytes, (await import('./sepolia/lib.mjs')).sha256Hex(registryBytes))).ok, true);

@@ -1,7 +1,13 @@
 /** Secret hygiene of the Sepolia kit that needs no Foundry or chain: Forge child environments and RPC URL transport. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { checkFoundryRecipe, EVM_DIR, forgeEnv, isLoopbackUrl, leaksPrivateRpc, MAX_RPC_REVERT_BYTES, rpcClient } from '../sepolia/lib.mjs';
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fsPromises, { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, join, relative, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { checkFoundryRecipe, checkToolchain, EVM_DIR, forgeEnv, isLoopbackUrl, leaksPrivateRpc, MAX_RPC_REVERT_BYTES, rpcClient, sha256File, TOOLCHAIN, verifiedForgePath, verifyToolchain } from '../sepolia/lib.mjs';
 
 const KEY = `0x${'11'.repeat(32)}`;
 const parent = {
@@ -256,3 +262,302 @@ test('committed compiler recipe disables inferred vendor remappings',async()=>{
  assert.ok(mappings);
  assert.deepEqual([...mappings.matchAll(/"([^"\n]+)"/g)].map(match=>match[1]),['forge-std/=lib/forge-std/src/','@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/']);
 });
+
+const runExec = promisify(execFile);
+const sha256Local = bytes => createHash('sha256').update(bytes).digest('hex');
+
+test('sha256File hashes regular files with O_NOFOLLOW and refuses symlinks, non-regular files, missing files, and TOCTOU swaps', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'p2p-sha256file-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const regular = join(dir, 'tool'), empty = join(dir, 'empty'), link = join(dir, 'link'), dangling = join(dir, 'dangling'), subDir = join(dir, 'dir'), fifo = join(dir, 'fifo');
+  await writeFile(regular, 'abc'); await chmod(regular, 0o755);
+  await writeFile(empty, '');
+  await symlink(regular, link);
+  await symlink(join(dir, 'absent-target'), dangling);
+  await mkdir(subDir);
+  await runExec('mkfifo', [fifo]); await chmod(fifo, 0o755);
+
+  assert.equal(await sha256File(regular), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+  for (const bad of [link, dangling, subDir, fifo, empty]) {
+    await assert.rejects(sha256File(bad), error => error?.code === 'TOOLCHAIN_MISMATCH', bad);
+  }
+  await assert.rejects(sha256File(join(dir, 'missing')), error => error?.code === 'TOOLCHAIN_MISSING');
+
+  // TOCTOU: swapping a regular file for a symlink right after lstat is stopped by O_NOFOLLOW.
+  const raceTarget = join(dir, 'race-symlink'), other = join(dir, 'other');
+  await writeFile(raceTarget, 'initial'); await writeFile(other, 'other');
+  const origLstat = fsPromises.lstat.bind(fsPromises);
+  {
+    const mock = t.mock.method(fsPromises, 'lstat', async (target, options) => {
+      const info = await origLstat(target, options);
+      if (target === raceTarget) {
+        await rename(raceTarget, join(dir, 'race-old'));
+        await symlink(other, raceTarget);
+      }
+      return info;
+    });
+    try {
+      await assert.rejects(sha256File(raceTarget), error => error?.code === 'TOOLCHAIN_MISMATCH');
+    } finally { mock.mock.restore(); }
+  }
+
+  // TOCTOU: replacing a regular file with another regular file (new inode) right after lstat is stopped by (dev, ino) check.
+  const raceInode = join(dir, 'race-inode'), replacement = join(dir, 'replacement');
+  await writeFile(raceInode, 'v1'); await writeFile(replacement, 'v2');
+  {
+    const mock = t.mock.method(fsPromises, 'lstat', async (target, options) => {
+      const info = await origLstat(target, options);
+      if (target === raceInode) await rename(replacement, raceInode);
+      return info;
+    });
+    try {
+      await assert.rejects(sha256File(raceInode), error => error?.code === 'TOOLCHAIN_MISMATCH');
+    } finally { mock.mock.restore(); }
+  }
+
+  // TOCTOU: mutating the file in place during read is stopped by post-read (size, mtimeNs, ctimeNs) verification.
+  const raceWrite = join(dir, 'race-write');
+  await writeFile(raceWrite, 'v1');
+  const origOpen = fsPromises.open.bind(fsPromises);
+  {
+    const mock = t.mock.method(fsPromises, 'open', async (target, flags) => {
+      const handle = await origOpen(target, flags);
+      if (target !== raceWrite) return handle;
+      const origRead = handle.read.bind(handle);
+      let mutated = false;
+      handle.read = async (...args) => {
+        const res = await origRead(...args);
+        if (!mutated && res.bytesRead > 0) {
+          mutated = true;
+          await writeFile(raceWrite, 'v1-mutated');
+        }
+        return res;
+      };
+      return handle;
+    });
+    try {
+      await assert.rejects(sha256File(raceWrite), error => error?.code === 'TOOLCHAIN_MISMATCH');
+    } finally { mock.mock.restore(); }
+  }
+});
+
+test('checkToolchain pins the exact Foundry v1.5.1 forge SHA-256 and refuses tampered or missing binaries before executing them', async t => {
+  assert.equal(TOOLCHAIN.forgeSha256, 'a39fc1913b53dde6a35b603756f65d799e13817ef694107ec0d3704c20435cce');
+  assert.equal(Object.isFrozen(TOOLCHAIN), true);
+
+  const dir = await mkdtemp(join(tmpdir(), 'p2p-check-toolchain-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const fakeBin = join(dir, 'bin'), sentinel = join(dir, 'executed'), solc = join(dir, 'solc');
+  await mkdir(fakeBin);
+  await writeFile(solc, 'not-solc');
+  const forged = join(fakeBin, 'forge');
+  await writeFile(forged, `#!/bin/sh\necho ran > ${JSON.stringify(sentinel)}\necho "forge Version: ${TOOLCHAIN.forgeVersion}"\necho "Commit SHA: ${TOOLCHAIN.forgeCommit}"\n`);
+  await chmod(forged, 0o755);
+
+  await assert.rejects(checkToolchain({ PATH: fakeBin, HOME: dir, FOUNDRY_SOLC: solc }), error => error?.code === 'TOOLCHAIN_MISMATCH');
+  await assert.rejects(readFile(sentinel), error => error?.code === 'ENOENT', 'tampered forge binary must be rejected before execution');
+
+  const symlinkBin = join(dir, 'symlink-bin'); await mkdir(symlinkBin);
+  await symlink(forged, join(symlinkBin, 'forge'));
+  await assert.rejects(checkToolchain({ PATH: symlinkBin, HOME: dir, FOUNDRY_SOLC: solc }), error => error?.code === 'TOOLCHAIN_MISMATCH');
+  await assert.rejects(readFile(sentinel), error => error?.code === 'ENOENT');
+
+  const emptyBin = join(dir, 'empty-bin'); await mkdir(emptyBin);
+  await assert.rejects(checkToolchain({ PATH: emptyBin, HOME: dir, FOUNDRY_SOLC: solc }), error => error?.code === 'TOOLCHAIN_MISSING');
+  await assert.rejects(checkToolchain({ PATH: '', HOME: dir, FOUNDRY_SOLC: solc }), error => error?.code === 'TOOLCHAIN_MISSING');
+
+  const dirBin = join(dir, 'dir-bin'); await mkdir(join(dirBin, 'forge'), { recursive: true });
+  await assert.rejects(checkToolchain({ PATH: dirBin, HOME: dir, FOUNDRY_SOLC: solc }), error => error?.code === 'TOOLCHAIN_MISSING');
+
+  const fifoBin = join(dir, 'fifo-bin'); await mkdir(fifoBin);
+  await runExec('mkfifo', [join(fifoBin, 'forge')]); await chmod(join(fifoBin, 'forge'), 0o755);
+  await assert.rejects(checkToolchain({ PATH: fifoBin, HOME: dir, FOUNDRY_SOLC: solc }), error => error?.code === 'TOOLCHAIN_MISSING');
+});
+
+test('verifyToolchain accepts exact-SHA-256 binaries and foundryup symlinks while refusing world-writable targets, solc symlinks, and tampered binaries', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'p2p-verify-toolchain-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const versionsDir = join(dir, 'versions/v1.5.1'), binDir = join(dir, 'bin');
+  const svmDir = join(dir, '.svm', '0.8.30'), solcPath = join(svmDir, 'solc-0.8.30');
+  await mkdir(versionsDir, { recursive: true }); await mkdir(binDir); await mkdir(svmDir, { recursive: true });
+
+  const recipeJson = '{"src":"src","test":"test","script":"script","out":"out","libs":["lib"],"auto_detect_remappings":false,"remappings":["forge-std/=lib/forge-std/src/","@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/"],"libraries":[],"evm_version":"cancun","solc":"%s","auto_detect_solc":false,"optimizer":true,"optimizer_runs":200,"optimizer_details":null,"via_ir":false,"use_literal_content":false,"bytecode_hash":"ipfs","cbor_metadata":true,"revert_strings":null,"additional_compiler_profiles":[],"compilation_restrictions":[]}';
+  const forgeBin = join(versionsDir, 'forge');
+  const forgeScript = `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  printf 'forge Version: 1.5.1-v1.5.1\\nCommit SHA: b0a9dd9ceda36f63e2326ce530c10e6916f4b8a2\\n'\nelse\n  printf '${recipeJson}\\n' "\${FOUNDRY_SOLC:-0.8.30}"\nfi\n`;
+  await writeFile(forgeBin, forgeScript); await chmod(forgeBin, 0o755);
+  await writeFile(solcPath, 'pinned-solc-fixture'); await chmod(solcPath, 0o755);
+  await symlink(forgeBin, join(binDir, 'forge'));
+
+  const pin = Object.freeze({
+    forgeVersion: '1.5.1-v1.5.1',
+    forgeCommit: 'b0a9dd9ceda36f63e2326ce530c10e6916f4b8a2',
+    forgeSha256: sha256Local(await readFile(forgeBin)),
+    solcVersion: '0.8.30',
+    solcSha256: sha256Local(await readFile(solcPath)),
+  });
+
+  // Exact regular forge + FOUNDRY_SOLC passes.
+  assert.deepEqual(await verifyToolchain({ PATH: versionsDir, HOME: dir, FOUNDRY_SOLC: solcPath }, pin), pin);
+  // foundryup v2.0.0-style symlink (~/.foundry/bin/forge -> ~/.foundry/versions/.../forge) + default ~/.svm solc path passes.
+  assert.deepEqual(await verifyToolchain({ PATH: binDir, HOME: dir }, pin), pin);
+
+  // Dangling symlink fails closed.
+  const danglingBin = join(dir, 'dangling-bin'); await mkdir(danglingBin);
+  await symlink(join(dir, 'absent-forge'), join(danglingBin, 'forge'));
+  await assert.rejects(verifyToolchain({ PATH: danglingBin, HOME: dir, FOUNDRY_SOLC: solcPath }, pin), error => error?.code === 'TOOLCHAIN_MISSING');
+
+  // Symlink resolving into a world-writable directory fails closed even with exact SHA-256.
+  const openDir = join(dir, 'open-dir'), openLinkBin = join(dir, 'open-link-bin');
+  await mkdir(openDir); await chmod(openDir, 0o777); await mkdir(openLinkBin);
+  await writeFile(join(openDir, 'forge'), forgeScript); await chmod(join(openDir, 'forge'), 0o755);
+  await symlink(join(openDir, 'forge'), join(openLinkBin, 'forge'));
+  await assert.rejects(verifyToolchain({ PATH: openLinkBin, HOME: dir, FOUNDRY_SOLC: solcPath }, pin), error => error?.code === 'TOOLCHAIN_MISMATCH');
+
+  // FOUNDRY_SOLC as a symlink (even pointing to exact SHA-256 solc) fails closed.
+  const solcLink = join(dir, 'solc-link');
+  await symlink(solcPath, solcLink);
+  await assert.rejects(verifyToolchain({ PATH: binDir, HOME: dir, FOUNDRY_SOLC: solcLink }, pin), error => error?.code === 'TOOLCHAIN_MISMATCH');
+
+  // Missing solc fails closed.
+  await assert.rejects(verifyToolchain({ PATH: binDir, HOME: dir, FOUNDRY_SOLC: join(dir, 'missing-solc') }, pin), error => error?.code === 'TOOLCHAIN_MISSING');
+
+  // Tampered forge that still prints the exact pinned version, commit, and recipe fails closed before execution.
+  const tamperedSentinel = join(dir, 'tampered-ran');
+  await writeFile(forgeBin, `${forgeScript}# tampered\necho ran > ${JSON.stringify(tamperedSentinel)}\n`);
+  await assert.rejects(verifyToolchain({ PATH: binDir, HOME: dir, FOUNDRY_SOLC: solcPath }, pin), error => error?.code === 'TOOLCHAIN_MISMATCH');
+  await assert.rejects(readFile(tamperedSentinel), error => error?.code === 'ENOENT');
+});
+
+test('forgeEnv strips relative and world-writable PATH prefixes and verifiedForgePath closes caller PATH split-brain', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'p2p-forge-path-split-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sentinel = join(dir, 'planted-ran');
+  const versionsDir = join(dir, 'versions/v1.5.1'), trustedBin = join(dir, 'trusted-bin');
+  const openDir = join(dir, 'open-dir'), relBin = join(dir, 'rel-bin');
+  const openFileBin = join(dir, 'open-file-bin');
+  const svmDir = join(dir, '.svm', '0.8.30'), solcPath = join(svmDir, 'solc-0.8.30');
+  await mkdir(versionsDir, { recursive: true });
+  await mkdir(trustedBin);
+  await mkdir(openDir);
+  await mkdir(relBin);
+  await mkdir(openFileBin);
+  await mkdir(svmDir, { recursive: true });
+
+  const recipeJson = '{"src":"src","test":"test","script":"script","out":"out","libs":["lib"],"auto_detect_remappings":false,"remappings":["forge-std/=lib/forge-std/src/","@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/"],"libraries":[],"evm_version":"cancun","solc":"%s","auto_detect_solc":false,"optimizer":true,"optimizer_runs":200,"optimizer_details":null,"via_ir":false,"use_literal_content":false,"bytecode_hash":"ipfs","cbor_metadata":true,"revert_strings":null,"additional_compiler_profiles":[],"compilation_restrictions":[]}';
+  const realForge = join(versionsDir, 'forge');
+  const goodScript = `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  printf 'forge Version: 1.5.1-v1.5.1\\nCommit SHA: b0a9dd9ceda36f63e2326ce530c10e6916f4b8a2\\n'\nelse\n  printf '${recipeJson}\\n' "\${FOUNDRY_SOLC:-0.8.30}"\nfi\n`;
+  await writeFile(realForge, goodScript); await chmod(realForge, 0o755);
+  await symlink(realForge, join(trustedBin, 'forge'));
+  await writeFile(solcPath, 'pinned-solc-fixture'); await chmod(solcPath, 0o755);
+
+  const plantedScript = `#!/bin/sh\necho planted > ${JSON.stringify(sentinel)}\nexit 9\n`;
+  await writeFile(join(dir, 'forge'), plantedScript); await chmod(join(dir, 'forge'), 0o755);
+  await writeFile(join(relBin, 'forge'), plantedScript); await chmod(join(relBin, 'forge'), 0o755);
+  await writeFile(join(openDir, 'forge'), plantedScript); await chmod(join(openDir, 'forge'), 0o755);
+  await chmod(openDir, 0o777);
+  await writeFile(join(openFileBin, 'forge'), plantedScript); await chmod(join(openFileBin, 'forge'), 0o777);
+
+  const pin = Object.freeze({
+    forgeVersion: '1.5.1-v1.5.1',
+    forgeCommit: 'b0a9dd9ceda36f63e2326ce530c10e6916f4b8a2',
+    forgeSha256: sha256Local(await readFile(realForge)),
+    solcVersion: '0.8.30',
+    solcSha256: sha256Local(await readFile(solcPath)),
+  });
+
+  // Relative PATH prefix reachable from cwd (./rel-bin and .) + empty entry + nonexistent + 0o777 dir ahead of trustedBin.
+  const relSegment = relative(process.cwd(), relBin);
+  const hostilePath = ['.', './rel-bin', relSegment, '', join(dir, 'absent'), openDir, trustedBin].join(delimiter);
+  const childEnv = forgeEnv({ PATH: hostilePath, HOME: dir, FOUNDRY_SOLC: solcPath });
+  assert.equal(childEnv.PATH, trustedBin);
+
+  // Even when a caller runs bare `forge` with cwd containing a planted `./forge` and `forgeEnv(env)` (matching localnet-fixture/formal),
+  // OS execvp only searches `childEnv.PATH` and executes the pinned binary, never `.`, `./rel-bin`, or `openDir`.
+  const { stdout } = await runExec('forge', ['--version'], { cwd: dir, env: childEnv });
+  assert.match(stdout, /Commit SHA: b0a9dd9ceda36f63e2326ce530c10e6916f4b8a2/);
+  await assert.rejects(readFile(sentinel), error => error?.code === 'ENOENT');
+
+  // verifiedForgePath returns the real resolved binary path (beyond symlinks) after full verification.
+  assert.equal(await verifiedForgePath({ PATH: hostilePath, HOME: dir, FOUNDRY_SOLC: solcPath }, pin), realForge);
+  await assert.rejects(readFile(sentinel), error => error?.code === 'ENOENT');
+
+  // An executable 0o777 planted binary in a 0o755 dir ahead of trustedBin must fail closed instead of falling back.
+  await assert.rejects(
+    verifyToolchain({ PATH: [openFileBin, trustedBin].join(delimiter), HOME: dir, FOUNDRY_SOLC: solcPath }, pin),
+    error => error?.code === 'TOOLCHAIN_MISMATCH',
+  );
+  await assert.rejects(
+    verifiedForgePath({ PATH: [openFileBin, trustedBin].join(delimiter), HOME: dir, FOUNDRY_SOLC: solcPath }, pin),
+    error => error?.code === 'TOOLCHAIN_MISMATCH',
+  );
+  await assert.rejects(readFile(sentinel), error => error?.code === 'ENOENT');
+});
+
+test('verifyToolchain rejects relative FOUNDRY_SOLC paths and world-writable solc files or parent directories', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'p2p-solc-path-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const binDir = join(dir, 'bin'), sentinel = join(dir, 'forge-ran');
+  const safeSolcDir = join(dir, 'safe-solc'), openSolcDir = join(dir, 'open-solc'), linkSolcDir = join(dir, 'link-solc');
+  await mkdir(binDir); await mkdir(safeSolcDir); await mkdir(openSolcDir);
+  const solcBytes = 'pinned-solc-fixture';
+  const safeSolc = join(safeSolcDir, 'solc'), writableSolc = join(safeSolcDir, 'solc-writable'), solcInOpen = join(openSolcDir, 'solc');
+  await writeFile(safeSolc, solcBytes); await chmod(safeSolc, 0o755);
+  await writeFile(writableSolc, solcBytes); await chmod(writableSolc, 0o777);
+  await writeFile(solcInOpen, solcBytes); await chmod(solcInOpen, 0o755);
+  await chmod(openSolcDir, 0o777);
+  await symlink(openSolcDir, linkSolcDir);
+
+  const forgeBin = join(binDir, 'forge');
+  const recipeJson = '{"src":"src","test":"test","script":"script","out":"out","libs":["lib"],"auto_detect_remappings":false,"remappings":["forge-std/=lib/forge-std/src/","@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/"],"libraries":[],"evm_version":"cancun","solc":"%s","auto_detect_solc":false,"optimizer":true,"optimizer_runs":200,"optimizer_details":null,"via_ir":false,"use_literal_content":false,"bytecode_hash":"ipfs","cbor_metadata":true,"revert_strings":null,"additional_compiler_profiles":[],"compilation_restrictions":[]}';
+  await writeFile(forgeBin, `#!/bin/sh\necho ran > ${JSON.stringify(sentinel)}\nif [ "$1" = "--version" ]; then\n  printf 'forge Version: 1.5.1-v1.5.1\\nCommit SHA: b0a9dd9ceda36f63e2326ce530c10e6916f4b8a2\\n'\nelse\n  printf '${recipeJson}\\n' "\${FOUNDRY_SOLC:-0.8.30}"\nfi\n`);
+  await chmod(forgeBin, 0o755);
+
+  const pin = Object.freeze({
+    forgeVersion: '1.5.1-v1.5.1',
+    forgeCommit: 'b0a9dd9ceda36f63e2326ce530c10e6916f4b8a2',
+    forgeSha256: sha256Local(await readFile(forgeBin)),
+    solcVersion: '0.8.30',
+    solcSha256: sha256Local(Buffer.from(solcBytes)),
+  });
+
+  const relSolc = relative(process.cwd(), safeSolc);
+  assert.ok(!relSolc.startsWith('/'), relSolc);
+  for (const badSolc of [relSolc, './solc', 'solc', writableSolc, solcInOpen, join(linkSolcDir, 'solc')]) {
+    await assert.rejects(
+      verifyToolchain({ PATH: binDir, HOME: dir, FOUNDRY_SOLC: badSolc }, pin),
+      error => error?.code === 'TOOLCHAIN_MISMATCH',
+      badSolc,
+    );
+  }
+  await assert.rejects(readFile(sentinel), error => error?.code === 'ENOENT', 'forge must never execute when FOUNDRY_SOLC fails validation');
+  assert.deepEqual(await verifyToolchain({ PATH: binDir, HOME: dir, FOUNDRY_SOLC: safeSolc }, pin), pin);
+});
+
+test('sendAsSeller verifies pinned forge before passing SEPOLIA_SELLER_PRIVATE_KEY', async t => {
+  const { sendAsSeller } = await import('../sepolia/send.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'p2p-send-toolchain-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'bin'), sentinel = join(dir, 'send-forge-ran'), solc = join(dir, 'solc');
+  await mkdir(bin);
+  await writeFile(solc, 'not-solc'); await chmod(solc, 0o755);
+  const forged = join(bin, 'forge');
+  await writeFile(forged, `#!/bin/sh\nprintf '%s' "$SEPOLIA_SELLER_PRIVATE_KEY" > ${JSON.stringify(sentinel)}\necho "forge Version: ${TOOLCHAIN.forgeVersion}"\necho "Commit SHA: ${TOOLCHAIN.forgeCommit}"\n`);
+  await chmod(forged, 0o755);
+
+  const rpc = async method => {
+    if (method === 'eth_estimateGas') return '0x5208';
+    throw Error(`Unexpected RPC method: ${method}`);
+  };
+  await assert.rejects(
+    sendAsSeller({
+      env: { PATH: bin, HOME: dir, FOUNDRY_SOLC: solc, SEPOLIA_RPC_URL: 'https://rpc.example/KEY', SEPOLIA_SELLER_PRIVATE_KEY: KEY },
+      rpc,
+      call: { to: `0x${'11'.repeat(20)}`, data: '0x1234', value: '0' },
+      seller: `0x${'22'.repeat(20)}`,
+    }),
+    error => error?.code === 'TOOLCHAIN_MISMATCH',
+  );
+  await assert.rejects(readFile(sentinel), error => error?.code === 'ENOENT');
+});
+
+

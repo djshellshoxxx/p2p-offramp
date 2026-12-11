@@ -154,10 +154,16 @@ test('owned process groups drain on success, timeout and output overflow includi
   if(mode==='success'){assert.equal(result.code,0);assert.equal(result.stdout,'done');assert.equal(result.stderr,'separate');}if(mode==='timeout')assert.equal(result.timedOut,true);if(mode==='overflow')assert.equal(result.limited,true);
  }}finally{for(const pid of pids)try{process.kill(pid,'SIGKILL');}catch{}await rm(directory,{recursive:true,force:true});}
 });
-test('trusted tool roots are explicit and preserve existing Foundry compiler resolution',async()=>{
+test('trusted tool roots are explicit and preserve existing Foundry compiler resolution',async t=>{
  const {resolveTools}=await import('../formal/evm.mjs');assert.throws(()=>resolveTools({}));
- const tools=resolveTools({FORMAL_Z3_ROOT:'/tmp/public-z3',FORMAL_Z3_ARTIFACT:'/tmp/public.whl',FORMAL_FOUNDRY_ROOT:'/tmp/foundry',FOUNDRY_SOLC:'/tmp/compiler',PATH:'/usr/bin',HOME:'/tmp/local-home'});
- assert.equal(tools.z3,'/tmp/public-z3/bin/z3');assert.equal(tools.artifact,'/tmp/public.whl');assert.equal(tools.forge,'/tmp/foundry/forge');assert.equal(tools.solc,'/tmp/compiler');assert.equal(tools.env.PATH,'/tmp/foundry:/usr/bin');
+ const foundryDir=await mkdtemp(join(tmpdir(),'formal-foundry-'));
+ const openDir=await mkdtemp(join(tmpdir(),'formal-open-'));
+ t.after(async()=>{await rm(foundryDir,{recursive:true,force:true});await rm(openDir,{recursive:true,force:true});});
+ await chmod(openDir,0o777);
+ const tools=resolveTools({FORMAL_Z3_ROOT:'/tmp/public-z3',FORMAL_Z3_ARTIFACT:'/tmp/public.whl',FORMAL_FOUNDRY_ROOT:foundryDir,FOUNDRY_SOLC:'/tmp/compiler',PATH:'/usr/bin',HOME:'/tmp/local-home'});
+ assert.equal(tools.z3,'/tmp/public-z3/bin/z3');assert.equal(tools.artifact,'/tmp/public.whl');assert.equal(tools.forge,join(foundryDir,'forge'));assert.equal(tools.solc,'/tmp/compiler');assert.equal(tools.env.PATH,`${foundryDir}:/usr/bin`);
+ const stripped=resolveTools({FORMAL_Z3_ROOT:'/tmp/z3',FORMAL_Z3_ARTIFACT:'/tmp/z3.whl',FORMAL_FOUNDRY_ROOT:join(foundryDir,'missing'),PATH:`${openDir}:/tmp/absent:/usr/bin`,HOME:'/tmp/local-home'});
+ assert.equal(stripped.env.PATH,'/usr/bin');
  assert.equal(resolveTools({FORMAL_Z3_ROOT:'/tmp/z3',FORMAL_Z3_ARTIFACT:'/tmp/z3.whl',HOME:'/tmp/local-home'}).solc,'/tmp/local-home/.svm/0.8.30/solc-0.8.30');
 });
 

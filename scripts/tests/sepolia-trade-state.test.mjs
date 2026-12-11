@@ -85,9 +85,12 @@ function interceptRpc(t, s, observation, { nativeState, nowSeconds = 1700000000,
         } else if (observation) result = [];
         else error = { code: -32000, message: 'Synthetic stop before funding.' };
         break;
-      case 'eth_estimateGas':
-        await onEstimate(request);
-        error = { code: -32000, message: 'Public synthetic stop before Forge.' }; break;
+      case 'eth_estimateGas': {
+        const estimated = await onEstimate(request);
+        if (estimated !== undefined) result = estimated;
+        else error = { code: -32000, message: 'Public synthetic stop before Forge.' };
+        break;
+      }
       case 'eth_getTransactionReceipt':
         receipts.push(request.params[0]);
         if (receipt && receipt(request.params[0]) !== undefined) { result = receipt(request.params[0]); break; }
@@ -417,3 +420,48 @@ test('the CLI state path is derived only from a valid run id and stays inside th
     assert.throws(() => tradeStatePath(root, run), { code: 'RUN_ID_INVALID' }, String(run));
   await assert.rejects(runTrades({ root, run: '../escape' }), { code: 'RUN_ID_INVALID' }, 'refused before any lock or state file is touched');
 });
+
+test('pre-spawn toolchain failure in sendAsSeller rolls back the pending attempt so resume is not blocked', async t => {
+  const s = await fixture();
+  const { chmod, writeFile: writeBin } = await import('node:fs/promises');
+  try {
+    await negotiatedState(t, s);
+    interceptRpc(t, s, block => block, { nativeState: 'absent', onEstimate: async () => '0x5208' });
+    await assert.rejects(
+      runTrades({ ...s, env: { ...s.env, PATH: '' }, run: 'r', requireSignedRegistry: false }),
+      error => error?.code === 'TOOLCHAIN_MISSING',
+    );
+    const afterMissing = JSON.parse(await readFile(s.statePath, 'utf8'));
+    for (const trade of afterMissing.trades) {
+      assert.deepEqual(trade.attempts, {});
+      assert.equal(trade.fund, undefined);
+      assert.equal(trade.lastError?.code, 'TOOLCHAIN_MISSING');
+      assert.equal(trade.lastError?.origin, undefined);
+    }
+
+    const fakeBin = resolve(s.base, 'fake-bin');
+    await mkdir(fakeBin);
+    const forged = resolve(fakeBin, 'forge');
+    await writeBin(forged, '#!/bin/sh\nexit 0\n');
+    await chmod(forged, 0o755);
+    await assert.rejects(
+      runTrades({ ...s, env: { ...s.env, PATH: fakeBin }, run: 'r', requireSignedRegistry: false }),
+      error => error?.code === 'TOOLCHAIN_MISMATCH',
+    );
+    const afterMismatch = JSON.parse(await readFile(s.statePath, 'utf8'));
+    for (const trade of afterMismatch.trades) {
+      assert.deepEqual(trade.attempts, {});
+      assert.equal(trade.fund, undefined);
+      assert.equal(trade.lastError?.code, 'TOOLCHAIN_MISMATCH');
+      assert.equal(trade.lastError?.origin, undefined);
+    }
+
+    let resumed = 0;
+    await assert.rejects(
+      runTrades({ ...s, run: 'r', requireSignedRegistry: false, beforeFund() { resumed++; stop(); } }),
+      error => error?.code === 'TEST_STOP',
+    );
+    assert.equal(resumed, 2, 'resuming after pre-spawn toolchain failure must not hit BROADCAST_RECONCILIATION_REQUIRED');
+  } finally { await s.dispose(); }
+});
+
