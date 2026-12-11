@@ -133,9 +133,23 @@ export class SolanaRecoveryController {
     for (const trade of this.#trades.values()) {
       trade.snapshot = null;
       try {
-        trade.intents = value(await (recover ? client.recover(trade.bound) : client.reconcile(trade.bound))); this.#guard(epoch);
-        const read = value(await client.read(trade.bound)); this.#guard(epoch);
+        if (recover) {
+          trade.intents = value(await client.recover(trade.bound)); this.#guard(epoch);
+        }
+        let read = value(await client.read(trade.bound)); this.#guard(epoch);
         if (!read.escrow || read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
+        // Reconcile after read (and again if recover left an open intent) so a finalized slot advance
+        // cannot expose a settled snapshot while the preceding intent stays pending, then re-read if
+        // reconciliation observed a landing at a newer slot.
+        const intents = !recover || trade.intents.some(pending)
+          ? value(await client.reconcile(trade.bound))
+          : trade.intents;
+        this.#guard(epoch);
+        trade.intents = intents;
+        if (intents.some(r => r.outcome !== null && BigInt(r.outcome.slot) > BigInt(read.live.height))) {
+          read = value(await client.read(trade.bound)); this.#guard(epoch);
+          if (!read.escrow || read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
+        }
         trade.snapshot = read; trade.observedAt = this.#now();
       } catch (error) { this.#guard(epoch); this.#error = error instanceof SolanaUiFailure ? error.code : 'UNAVAILABLE'; }
     }
