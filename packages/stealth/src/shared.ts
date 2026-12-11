@@ -12,10 +12,35 @@ export const failure = <T = never>(code: StealthError): StealthResult<T> => Obje
 export const success = <T>(value: T): StealthResult<T> => Object.freeze({ ok: true, value });
 export function result<T>(work: () => T): StealthResult<T> { try { return success(work()); } catch (error) { return failure(codeOf(error)); } }
 export const diagnostic = <T extends object>(value: T): Readonly<T & DiagnosticOnly> => Object.freeze({ ...value, diagnosticOnly: true, economicAuthority: false });
-const nativeSignalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
+const nativeGetPrototypeOf = Object.getPrototypeOf;
+const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const nativeSignalPrototype = AbortSignal.prototype;
+const nativeEventTargetPrototype = EventTarget.prototype;
+const nativeObjectPrototype = Object.prototype;
+const nativeSignalAborted = nativeGetOwnPropertyDescriptor(nativeSignalPrototype, 'aborted')!.get!;
 const nativeSignalAny = typeof (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any === 'function'
   ? (AbortSignal as unknown as { any: (signals: AbortSignal[]) => AbortSignal }).any.bind(AbortSignal)
   : undefined;
+// On Node 24.19.0 (pinned in .devcontainer/Dockerfile), AbortSignal stores state via internal Symbols
+// so AbortSignal.any([proxy]) and the aborted getter invoke Proxy traps instead of failing brand checks.
+// In browsers (where globalThis.process is absent) and Node >= 24.22, WebIDL/internal-slot brand checks
+// reject Proxy(AbortSignal) with zero trap hits; using getBuiltinModule avoids any static node:* import.
+const nativeIsProxy: ((value: unknown) => boolean) | undefined = (() => {
+  try {
+    const ownData = (target: unknown, key: string): unknown => {
+      if (typeof target !== 'object' || target === null) return undefined;
+      const desc = nativeGetOwnPropertyDescriptor(target, key);
+      return desc && 'value' in desc ? desc.value : undefined;
+    };
+    const proc = (globalThis as { process?: unknown }).process;
+    const getBuiltin = ownData(proc, 'getBuiltinModule');
+    if (typeof getBuiltin !== 'function') return undefined;
+    const mod = Reflect.apply(getBuiltin, proc, ['node:util']);
+    const types = ownData(mod, 'types');
+    const isProxy = ownData(types, 'isProxy');
+    return typeof isProxy === 'function' ? (isProxy as (value: unknown) => boolean).bind(types) : undefined;
+  } catch { return undefined; }
+})();
 function reflect<T>(operation: () => T): T {
   try { return operation(); } catch { return stop(); }
 }
@@ -51,8 +76,23 @@ export const integer = (input: unknown): number => typeof input === 'number' && 
 export const bool = (input: unknown): boolean => typeof input === 'boolean' ? input : stop();
 export function signalAborted(signal?: AbortSignal): boolean {
   if (signal === undefined) return false;
+  if (typeof signal !== 'object' || signal === null) return stop();
   try {
-    nativeSignalAny?.([signal]);
-    return Reflect.apply(nativeSignalAborted, signal, []) as boolean;
+    if (nativeIsProxy) {
+      let current: object | null = signal;
+      let hops = 0;
+      while (current !== null) {
+        if (hops++ > 8 || nativeIsProxy(current)) return stop();
+        current = nativeGetPrototypeOf(current);
+      }
+    } else {
+      nativeSignalAny?.([signal]);
+    }
+    if (nativeGetPrototypeOf(signal) !== nativeSignalPrototype) return stop();
+    if (nativeGetPrototypeOf(nativeSignalPrototype) !== nativeEventTargetPrototype) return stop();
+    if (nativeGetPrototypeOf(nativeEventTargetPrototype) !== nativeObjectPrototype) return stop();
+    if (nativeGetOwnPropertyDescriptor(signal, 'aborted') !== undefined || nativeGetOwnPropertyDescriptor(signal, 'reason') !== undefined) return stop();
+    const aborted = Reflect.apply(nativeSignalAborted, signal, []);
+    return typeof aborted === 'boolean' ? aborted : stop();
   } catch { return stop(); }
 }
