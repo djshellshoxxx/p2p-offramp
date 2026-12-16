@@ -23,7 +23,7 @@ This is an AI-assisted review. It is not an independent professional audit.
 | --- | --- |
 | **Merged #319** (deterministic property/fuzz suites for financial invariants, schema parsers and escrow ABI) | Tier A: three added test files only. Base equalled main and 16/16 hosted checks were green (Mergify neutral). Each file passed 3/3 runs (seeded Mulberry32; no `Math.random`/`Date.now`). Four source mutations each made a test fail and were reverted: `trade-terms.ts:193` `>=`→`>`, the U128 bound, `PayoutDeferred` amount +1, and `Withdrawn` amount masked to 64 bits. An independent verifier re-ran the tests and reproduced mutation M1. |
 | Re-ran #320 `local-trade` failed job | Run 49443101573, attempt 2: **passed** (§4). |
-| Prepared F1 fix as a patch stacked on #296 | See §5. Not pushed: Tier C, and #296 rewrites the same lines. |
+| Prepared F1 fix as a patch stacked on #296; owner chose option (a) | See §5. Full suite green with the patch. Not pushed to #296: Tier C, and that branch is outside this session's scope. |
 
 ## 3. PR qualification summary (current heads)
 
@@ -77,9 +77,8 @@ Severity is low-medium. Two independent reviewers agree on this rating. It requi
   | With fix | 47 pass / 1 fail | 2,531 pass / 1 fail / 1 skip |
 
   `npm run typecheck` exits 0.
-- **Owner decision needed.** The one remaining failure is the existing test `tx-lifecycle.test.mjs:304`, "replaced: the recorded nonce was used by a different transaction; a successor must name it", in its `speedUp=true` iteration. An honest wallet speed-up made outside the journal is indistinguishable on chain from a provider hiding our receipt, so the fix necessarily changes that case. The existing assertion was not edited. Choose one:
-  - **(a)** Accept that an out-of-journal speed-up stays `pending`, holding its nonce, until a journal successor with a canonical receipt explains it, and update that assertion. This is fail-safe and recommended.
-  - **(b)** Keep current behavior. That accepts F1's risk.
+- **Owner decision recorded (2026-12-16): option (a).** An out-of-journal wallet speed-up is indistinguishable on chain from a provider hiding our receipt. Such an intent now stays `pending`, holding its nonce, until a journal successor with a canonical receipt explains it. The patch updates the `speedUp=true` assertion of `tx-lifecycle.test.mjs:304`, "replaced: the recorded nonce was used by a different transaction; a successor must name it", to expect `pending`/`pending`, with a comment citing this decision. The `speedUp=false` iteration still expects `replaced`.
+- **Final patch on #296 `d296b3a`:** focused tests 48/48 pass; full `npm test` 2,533 tests, 2,532 pass, 0 fail, 1 skip; `npm run typecheck` exit 0 (fresh `npm ci`, Node 24.22.3).
 
 ## 6. Owner decisions required (smallest set)
 
@@ -89,7 +88,7 @@ Severity is low-medium. Two independent reviewers agree on this rating. It requi
    3. Approve #305 together with a one-line fixture change in `packages/chain-solana/test/adapter.test.mjs:384-392`. The test currently builds `signed → cancelled`, which #305 forbids. The merge is textually clean, so whichever PR lands second goes red.
    4. Have #290 rebased onto #305 (4-argument → 5-argument `SolanaRecoveryController` constructor in its 6 test files), then approve it.
    5. Have #281 rebased after #290, then approve it.
-2. **#296 + F1:** approve #296, and choose either to fold the F1 patch into #296 or to land it as a follow-up.
+2. **#296 + F1:** F1 behavior is decided (option a). What remains is written Tier C approval of #296, and a choice between folding the F1 patch into #296 or landing it as a follow-up after #296 merges.
 3. **#317:** approve (Tier C because of `security/**`) once the `cryptography` version line is reconciled.
 4. **#318:** close it, and authorize an 8.23.2 intake re-evaluation.
 5. **#315 / #302:** written Tier C approvals. Both are qualified and green.

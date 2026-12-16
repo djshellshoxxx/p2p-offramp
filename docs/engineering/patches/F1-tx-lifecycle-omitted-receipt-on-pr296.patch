@@ -34,10 +34,23 @@ index a6dbfb8f..3a0d61e4 100644
      read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>, signal: AbortSignal, requireSuccess = false): Promise<boolean> {
      if (successor.submission.chain !== 'evm' || successor.submission.hash === null || successor.submission.nonce === null ||
 diff --git a/packages/domain/test/tx-lifecycle.test.mjs b/packages/domain/test/tx-lifecycle.test.mjs
-index 9561d630..16404495 100644
+index 9561d630..1413bfc3 100644
 --- a/packages/domain/test/tx-lifecycle.test.mjs
 +++ b/packages/domain/test/tx-lifecycle.test.mjs
-@@ -957,3 +957,60 @@ test('numeric bounds, NaN/negative wallet context, prototype pollution, and rest
+@@ -307,7 +307,11 @@ test('replaced: the recorded nonce was used by a different transaction; a succes
+     env.chain.broadcast({ from: ACCOUNT, to: speedUp ? ESCROW : OTHER, input: speedUp ? FUND : NOOP, value: speedUp ? '1000' : '0', nonce: 0, gas: 10 });
+     env.chain.mine(2);
+     const result = await outcome(env, prepared.intentId);
+-    assert.deepEqual([result.outcome, result.intent.state, result.intent.submission.hash, result.escrowState], ['replaced', 'replaced', sent.hash, speedUp ? 'funded' : 'absent']);
++    // Owner decision F1 (2026-12-16, option a): an out-of-journal speed-up that produced this intent's escrow
++    // effect is indistinguishable from a provider withholding our receipt, so it stays non-terminal until a
++    // journal successor with a canonical receipt explains it.
++    assert.deepEqual([result.outcome, result.intent.state, result.intent.submission.hash, result.escrowState],
++      speedUp ? ['pending', 'pending', sent.hash, 'funded'] : ['replaced', 'replaced', sent.hash, 'absent']);
+     if (!speedUp) {
+       err(await env.life.prepare(fund()), 'CONFLICT');
+       const successor = val(await env.life.prepare(fund({ supersedes: prepared.intentId })));
+@@ -957,3 +961,60 @@ test('numeric bounds, NaN/negative wallet context, prototype pollution, and rest
    } finally { close(env); }
  });
  
