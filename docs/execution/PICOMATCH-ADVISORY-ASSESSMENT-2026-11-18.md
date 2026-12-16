@@ -1,6 +1,32 @@
 # Picomatch dependency advisory assessment — 2026-11-18
 
-## Result and decision
+## Current update — advisory withdrawn
+
+Rechecked November 18, 2026 (America/Los_Angeles) at `main`
+`91ee6991d4527bba0e76b048a76e65ed7693c5a1`: both full `npm audit --json` and
+`npm audit --omit=dev --json` reported **zero findings** against the unchanged
+lockfile. The configured registry is `https://registry.npmjs.org/`, and installed
+and latest Picomatch remain `4.0.7`. The [GitHub advisory](https://github.com/advisories/GHSA-fc5q-39xc-vjpf)
+records withdrawal on November 18, 2026. The change is upstream advisory status,
+not a local patch, audit exclusion or dependency downgrade.
+
+Rechecked December 9, 2026 UTC at `main` `296e07f417d6546ca4c40599214e33fcb6157350`:
+`npm audit --omit=dev --json` reports **0 production vulnerabilities** (8 production
+dependencies, 102 total dependencies). Full `npm audit --json` reports zero
+Picomatch findings (`GHSA-fc5q-39xc-vjpf` remains withdrawn) and **2 high dev-only
+findings** tracing to `viem` (`2.57.10`, `dev: true`) -> `ws` (`8.21.0`, `dev: true`)
+under [`GHSA-37g9-w4hg-h9qr`](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)
+("ws: Memory exhaustion DoS via unbounded automatic pong responses", affecting `ws >=8.0.0 <8.23.0`);
+both packages are devDependencies excluded from all emitted browser bundles (`apps/web/src`
+and production `packages/*/src` never import `viem` or `ws`).
+
+The previous reproduction and scope assessment below remain historical evidence; do
+not read its five-high Picomatch scanner count as current. See [dependency qualification
+(generation 6)](../engineering/DEPENDENCY_QUALIFICATION_20261119.md) for the subsequent
+November 19/20 dependency qualification record (noting Cargo pins in `contracts/solana/Cargo.lock`
+are now at `ctutils` `0.4.8` and `crypto-bigint` `0.7.11`).
+
+## Historical result and decision
 
 **The complete dependency audit remains open: five high-severity package findings trace to one Picomatch advisory. There is no compatible released Picomatch fix to pin as of 2026-11-18.** A bounded local reproduction confirms excessive matching time in the locked package and through Vite's exported `createFilter` API. The affected packages are development tools, and none appears in the inspected default, demo, or localnet browser document/Worker module graphs.
 
