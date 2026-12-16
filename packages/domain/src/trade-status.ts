@@ -12,14 +12,21 @@
  *   "awaiting confirmation". Success (`completed`) requires a fresh, finalized release with nothing pending.
  * - Deadlines are judged on chain time, never the device clock. Unknown chain time never opens the release window,
  *   never closes it, and never tells a buyer to pay.
- * - A buyer is told to follow payment instructions only while finalized funding is observed before the refund
- *   deadline. Counterparty messages, screenshots or payment claims are not inputs: this module cannot represent
+ * - A buyer is told to follow payment instructions only while finalized funding is observed and at least
+ *   BUYER_PAYMENT_CUTOFF_SECONDS remain before the refund deadline. Counterparty messages, screenshots or payment claims are not inputs: this module cannot represent
  *   "payment reported" or "payment verified", and the basic escrow has no dispute path (see `notRepresented`).
  * - Malformed or hostile input (unknown enum values, accessors, inherited fields, non-canonical integers, more than
  *   64 pending actions) fails safe to `indeterminate` / `invalid-input`.
  *
- * Original work for p2p-offramp; no third-party code. Dependencies: none.
+ * Original work for p2p-offramp; no third-party code. Dependencies: the G16 escrow duration bounds only.
  */
+import { MAX_ESCROW_SECONDS, MIN_ESCROW_SECONDS } from './trade-terms.ts';
+
+/**
+ * A buyer is told to pay only while at least this long remains before escrow expiry: the seller needs time to see the
+ * payment and release, and a finalized-block timestamp lags the chain head. Equal to the G16 minimum escrow duration.
+ */
+export const BUYER_PAYMENT_CUTOFF_SECONDS = MIN_ESCROW_SECONDS;
 
 export const TRADE_STATUSES = Object.freeze(['proposed', 'accepted', 'awaiting-confirmation', 'in-escrow', 'refund-available',
   'completed', 'refunded', 'expired', 'cancelled', 'indeterminate'] as const);
@@ -38,7 +45,8 @@ export type TradeStatusReason = 'invalid-input' | 'chain-loading' | 'chain-stale
 export type TradeNextAction = 'send-offer' | 'wait-for-offer' | 'review-offer' | 'wait-for-acceptance' | 'fund-escrow' |
   'wait-for-funding' | 'wait-for-confirmation' | 'reconcile-pending' | 'check-bank-then-release' |
   'pay-with-agreed-instructions' | 'refund-escrow' | 'do-not-pay-contact-seller' | 'keep-receipt' |
-  'check-wallet-keep-receipt' | 'if-paid-contact-seller' | 'start-new-negotiation' | 'refresh';
+  'check-wallet-keep-receipt' | 'if-paid-contact-seller' | 'start-new-negotiation' | 'refresh' |
+  'too-late-to-pay' | 'check-refund-return-payment' | 'wait-to-fund';
 export type PaymentGuidance = 'not-applicable' | 'do-not-pay' | 'follow-agreed-instructions';
 export type ReleaseRequirementId = 'escrow-funded' | 'no-pending-transactions' | 'before-refund-deadline' | 'seller-confirmed-bank-receipt';
 export interface ReleaseRequirement { readonly id: ReleaseRequirementId; readonly state: 'met' | 'unmet' | 'unknown' | 'manual'; }
@@ -102,6 +110,9 @@ const NEGOTIATIONS: readonly NegotiationState[] = ['none', 'taken', 'offered', '
 const ACCEPTANCES: readonly PeerAcceptance[] = ['absent', 'verified', 'invalid', 'unknown'];
 const CHAIN_STATES: readonly ChainSettlementState[] = ['absent', 'funded', 'released', 'refunded'];
 const FRESHNESS: readonly ChainFreshness[] = ['fresh', 'loading', 'stale', 'unavailable', 'reorged'];
+const CHAIN_REASON: Readonly<Record<Exclude<ChainFreshness, 'fresh'>, TradeStatusReason>> = Object.freeze({
+  loading: 'chain-loading', stale: 'chain-stale', unavailable: 'chain-unavailable', reorged: 'chain-reorged',
+});
 const PENDING: readonly PendingAction[] = ['approve', 'fund', 'release', 'refund', 'other'];
 const MAX_PENDING = 64;
 const U64_MAX = (1n << 64n) - 1n;
@@ -178,7 +189,8 @@ function view(parsed: Parsed | null, draft: Draft): TradeStatusView {
   return Object.freeze({
     status: draft.status, reason: draft.reason ?? null, evidence: draft.evidence, nextAction: draft.nextAction, paymentGuidance,
     progress: draft.progress ? Object.freeze({ ...draft.progress }) : null,
-    releaseRequirements: Object.freeze(terminal || parsed === null ? [] : requirements(parsed)),
+    // Release is impossible once the escrow expired, so its checklist would only mislead.
+    releaseRequirements: Object.freeze(terminal || parsed === null || draft.status === 'refund-available' ? [] : requirements(parsed)),
     terminal, authorizes: false as const,
   });
 }
@@ -204,7 +216,7 @@ function pendingStep(pending: readonly PendingAction[]): TradeProgress | null {
 function derive(p: Parsed): Draft {
   const { role, chain } = p;
   // 1. Chain health vetoes every historical label (G08).
-  if (chain !== null && chain.freshness !== 'fresh') return { status: 'indeterminate', reason: `chain-${chain.freshness}` as TradeStatusReason, evidence: 'none', nextAction: 'refresh' };
+  if (chain !== null && chain.freshness !== 'fresh') return { status: 'indeterminate', reason: CHAIN_REASON[chain.freshness], evidence: 'none', nextAction: 'refresh' };
   // 2. Unresolved submissions: reconcile before anything else; never resubmit automatically.
   const chainEvidence: TradeEvidence = chain === null ? 'local' : chain.finality === 'finalized' ? 'chain-finalized' : 'chain-provisional';
   if (p.pending.length > 0) return { status: 'awaiting-confirmation', evidence: chainEvidence, nextAction: 'reconcile-pending', progress: pendingStep(p.pending) };
@@ -215,15 +227,24 @@ function derive(p: Parsed): Draft {
   }
   // 4. Finalized chain settlement is authoritative over negotiation labels.
   if (chain?.state === 'released') return { status: 'completed', evidence: 'chain-finalized', nextAction: role === 'buyer' ? 'check-wallet-keep-receipt' : 'keep-receipt', progress: { current: 'done', path: 'release' } };
-  if (chain?.state === 'refunded') return { status: 'refunded', evidence: 'chain-finalized', nextAction: role === 'buyer' ? 'if-paid-contact-seller' : 'keep-receipt', progress: { current: 'done', path: 'refund' } };
+  // refund() is callable by anyone after expiry, so the seller may hold both the crypto and a buyer's payment.
+  if (chain?.state === 'refunded') return { status: 'refunded', evidence: 'chain-finalized', nextAction: role === 'buyer' ? 'if-paid-contact-seller' : 'check-refund-return-payment', progress: { current: 'done', path: 'refund' } };
   if (chain?.state === 'funded') {
     if (p.time === null || p.expiry === null) return { status: 'in-escrow', evidence: 'chain-finalized', nextAction: 'refresh', progress: { current: 'pay', path: 'release' } };
     if (p.time >= p.expiry) return { status: 'refund-available', evidence: 'chain-finalized', nextAction: role === 'seller' ? 'refund-escrow' : 'do-not-pay-contact-seller', progress: { current: 'release', path: 'refund' } };
-    return { status: 'in-escrow', evidence: 'chain-finalized', buyerMayPay: role === 'buyer',
-      nextAction: role === 'seller' ? 'check-bank-then-release' : 'pay-with-agreed-instructions', progress: { current: 'pay', path: 'release' } };
+    // The seller may still release until expiry; the buyer must not start a payment inside the cutoff.
+    const payable = p.expiry - p.time >= BigInt(BUYER_PAYMENT_CUTOFF_SECONDS);
+    if (role === 'seller') return { status: 'in-escrow', evidence: 'chain-finalized', nextAction: 'check-bank-then-release', progress: { current: 'pay', path: 'release' } };
+    return { status: 'in-escrow', evidence: 'chain-finalized', buyerMayPay: payable,
+      nextAction: payable ? 'pay-with-agreed-instructions' : 'too-late-to-pay', progress: { current: 'pay', path: 'release' } };
   }
   // 5. Nothing funded (chain absent) or the chain is not read yet: negotiation and acceptance evidence decide.
-  const acceptanceClosed = chain !== null && p.time !== null && p.acceptBefore !== null && p.time >= p.acceptBefore;
+  // G16 funding rule (BasicEscrow._bind): fundable only while t < acceptBefore and 1800 <= expiry - t <= 604800.
+  // Time only moves forward, so a passed acceptance deadline or a too-short remaining escrow closes the agreement.
+  const known = chain !== null && p.time !== null;
+  const fundingClosed = known && ((p.acceptBefore !== null && p.time! >= p.acceptBefore) ||
+    (p.expiry !== null && p.expiry - p.time! < BigInt(MIN_ESCROW_SECONDS)));
+  const fundingNotOpen = known && p.expiry !== null && p.expiry - p.time! > BigInt(MAX_ESCROW_SECONDS);
   const expiredEvidence: TradeEvidence = chain?.finality === 'finalized' ? 'chain-finalized' : 'chain-provisional';
   if (p.peerAcceptance === 'invalid') return { status: 'indeterminate', reason: 'acceptance-invalid', evidence: 'none', nextAction: 'start-new-negotiation' };
   if (p.negotiation === 'rejected' || p.negotiation === 'cancelled') {
@@ -233,13 +254,13 @@ function derive(p: Parsed): Draft {
       : { status: 'cancelled', evidence: 'local', nextAction: 'start-new-negotiation' };
   }
   if (p.peerAcceptance === 'verified') {
-    if (acceptanceClosed) return { status: 'expired', evidence: expiredEvidence, nextAction: 'start-new-negotiation' };
-    const known = chain !== null && p.time !== null;
+    if (fundingClosed) return { status: 'expired', evidence: expiredEvidence, nextAction: 'start-new-negotiation' };
     return { status: 'accepted', evidence: 'peer-signed', progress: { current: 'fund', path: 'release' },
-      nextAction: !known ? 'refresh' : role === 'seller' ? 'fund-escrow' : 'wait-for-funding' };
+      nextAction: !known ? 'refresh' : role === 'buyer' ? 'wait-for-funding' : fundingNotOpen ? 'wait-to-fund' : 'fund-escrow' };
   }
   if (p.negotiation === 'none') return { status: 'indeterminate', reason: 'acceptance-unverified', evidence: 'none', nextAction: 'start-new-negotiation' };
-  if (acceptanceClosed && p.negotiation === 'offered') return { status: 'expired', evidence: expiredEvidence, nextAction: 'start-new-negotiation' };
+  // taken, offered or accepted-but-unverified: an agreement that can no longer be funded has expired.
+  if (fundingClosed) return { status: 'expired', evidence: expiredEvidence, nextAction: 'start-new-negotiation' };
   const proposed = (nextAction: TradeNextAction): Draft => ({ status: 'proposed', evidence: 'local', nextAction, progress: { current: 'agree', path: 'release' } });
   if (p.negotiation === 'taken') return proposed(role === 'seller' ? 'send-offer' : 'wait-for-offer');
   if (p.negotiation === 'offered') return proposed(role === 'seller' ? 'wait-for-acceptance' : 'review-offer');

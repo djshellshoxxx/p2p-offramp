@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { deriveTradeStatus, TRADE_STATUSES, TRADE_STATUS_MODEL, TRADE_PROGRESS_STEPS } from '../index.ts';
+import { deriveTradeStatus, BUYER_PAYMENT_CUTOFF_SECONDS, TRADE_STATUSES, TRADE_STATUS_MODEL, TRADE_PROGRESS_STEPS } from '../index.ts';
 
 const ACCEPT = '1000', EXPIRY = '5000';
 const fresh = (state, finality = 'finalized') => ({ state, finality, freshness: 'fresh' });
@@ -73,7 +73,49 @@ test('at or after the refund deadline the escrow becomes refundable and the buye
   assert.equal(seller.status, 'refund-available'); assert.equal(seller.nextAction, 'refund-escrow');
   const buyer = deriveTradeStatus(base({ role: 'buyer', chain: fresh('funded'), chainTimeSeconds: '9000' }));
   assert.equal(buyer.status, 'refund-available'); assert.equal(buyer.paymentGuidance, 'do-not-pay'); assert.equal(buyer.nextAction, 'do-not-pay-contact-seller');
-  assert.equal(seller.releaseRequirements.find(item => item.id === 'before-refund-deadline').state, 'unmet');
+  // Release is impossible after expiry, so no release checklist is offered.
+  assert.deepEqual(seller.releaseRequirements, []); assert.deepEqual(buyer.releaseRequirements, []);
+});
+
+test('the buyer is told to pay only while the payment cutoff remains; the seller may still release until expiry', () => {
+  assert.equal(BUYER_PAYMENT_CUTOFF_SECONDS, 1800);
+  const at = time => deriveTradeStatus(base({ role: 'buyer', chain: fresh('funded'), chainTimeSeconds: time }));
+  const last = at(String(5000 - 1800));
+  assert.equal(last.nextAction, 'pay-with-agreed-instructions'); assert.equal(last.paymentGuidance, 'follow-agreed-instructions');
+  for (const time of [String(5000 - 1799), '4999']) {
+    const late = at(time);
+    assert.equal(late.status, 'in-escrow'); assert.equal(late.nextAction, 'too-late-to-pay'); assert.equal(late.paymentGuidance, 'do-not-pay');
+  }
+  const seller = deriveTradeStatus(base({ chain: fresh('funded'), chainTimeSeconds: '4999' }));
+  assert.equal(seller.nextAction, 'check-bank-then-release');
+  assert.equal(seller.releaseRequirements.find(item => item.id === 'before-refund-deadline').state, 'met');
+});
+
+test('a refunded seller is told to return any payment; terminal views never claim nothing else is needed', () => {
+  assert.equal(deriveTradeStatus(base({ chain: fresh('refunded') })).nextAction, 'check-refund-return-payment');
+  assert.equal(deriveTradeStatus(base({ chain: fresh('released') })).nextAction, 'keep-receipt');
+});
+
+test('the G16 funding window decides whether an accepted agreement can still be funded', () => {
+  // Fundable while t < acceptBefore and 1800 <= expiry - t <= 604800 (BasicEscrow._bind).
+  const terms = { acceptBeforeSeconds: '700000', escrowExpirySeconds: '800000' };
+  const at = (time, extra = {}) => deriveTradeStatus(base({ ...terms, chainTimeSeconds: time, ...extra }));
+  assert.equal(at(String(800000 - 604801)).nextAction, 'wait-to-fund');
+  assert.equal(at(String(800000 - 604801), { role: 'buyer' }).nextAction, 'wait-for-funding');
+  assert.equal(at(String(800000 - 604800)).nextAction, 'fund-escrow');
+  assert.equal(at('699999').nextAction, 'fund-escrow');
+  assert.equal(at('700000').status, 'expired');
+  const short = { acceptBeforeSeconds: '4900', escrowExpirySeconds: '5000' };
+  assert.equal(deriveTradeStatus(base({ ...short, chainTimeSeconds: '3200' })).nextAction, 'fund-escrow');
+  for (const time of ['3201', '4899']) assert.equal(deriveTradeStatus(base({ ...short, chainTimeSeconds: time })).status, 'expired', time);
+});
+
+test('an unfunded negotiation in any open state expires once it can no longer be funded', () => {
+  for (const negotiation of ['taken', 'offered', 'accepted']) for (const peerAcceptance of ['absent', 'unknown']) {
+    const view = deriveTradeStatus(base({ negotiation, peerAcceptance, chainTimeSeconds: ACCEPT }));
+    assert.equal(view.status, 'expired', `${negotiation}/${peerAcceptance}`); assert.equal(view.nextAction, 'start-new-negotiation');
+  }
+  assert.equal(deriveTradeStatus(base({ negotiation: 'accepted', peerAcceptance: 'unknown', chainTimeSeconds: '999' })).nextAction, 'refresh');
 });
 
 test('unknown chain time never opens the release window or the refund path', () => {
@@ -155,7 +197,7 @@ test('property: every valid combination yields one frozen, non-authorizing view;
   const acceptances = ['absent', 'verified', 'invalid', 'unknown'], states = ['absent', 'funded', 'released', 'refunded'];
   const finalities = ['finalized', 'provisional'], freshnesses = ['fresh', 'loading', 'stale', 'unavailable', 'reorged'];
   const pendings = [[], ['approve'], ['fund'], ['release'], ['refund'], ['other'], ['fund', 'release']];
-  const times = [null, '0', '999', ACCEPT, '4999', EXPIRY, '18446744073709551615'];
+  const times = [null, '0', '999', ACCEPT, '3200', '3201', '4999', EXPIRY, '18446744073709551615'];
   let count = 0;
   for (const role of roles) for (const negotiation of negotiations) for (const peerAcceptance of acceptances)
     for (const chainOption of [null, ...states.flatMap(state => finalities.flatMap(finality => freshnesses.map(freshness => ({ state, finality, freshness }))))])
@@ -173,9 +215,10 @@ test('property: every valid combination yields one frozen, non-authorizing view;
         }
         if (view.paymentGuidance === 'follow-agreed-instructions') {
           assert.equal(role, 'buyer'); assert.equal(view.status, 'in-escrow');
-          assert.ok(chainTimeSeconds !== null && BigInt(chainTimeSeconds) < BigInt(EXPIRY));
+          assert.ok(chainTimeSeconds !== null && BigInt(EXPIRY) - BigInt(chainTimeSeconds) >= BigInt(BUYER_PAYMENT_CUTOFF_SECONDS));
         }
         if (role === 'seller') assert.equal(view.paymentGuidance, 'not-applicable');
+        if (view.status === 'refund-available' || view.terminal) assert.deepEqual(view.releaseRequirements, []);
         if (!healthy && chainOption !== null) assert.equal(view.status, 'indeterminate');
       }
   assert.ok(count > 10000, `exercised ${count} combinations`);
