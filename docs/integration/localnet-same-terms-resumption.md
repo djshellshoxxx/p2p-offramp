@@ -50,6 +50,13 @@ bilateral admission. Current verification still enforces the signed
 `min(acceptBeforeSeconds, notAfterSeconds)` deadline, current wallet policy,
 registry, network, canonical block, and freshness checks. Funding additionally
 requires the existing 120-second D1 margin and the native escrow funding window.
+The snapshot's resume, approval and funding gates apply that same window, upper
+bound included, at the finalized anchor time, as resume does: before the
+acceptance deadline, with 1800 to 604800 seconds left until expiry. They are
+guidance. The spending preflight remains the authority: it checks the window
+again at the latest head time and applies the 120-second D1 margin, so it can
+still refuse an offered action. Near the 604800-second bound the gates can stay
+closed until the finalized block catches up.
 Seller-only history does not qualify for a checkpoint and remains subject to its
 original advertisement-expiry tombstone.
 
