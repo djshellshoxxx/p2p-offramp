@@ -60,8 +60,10 @@ export async function world(t) {
   network.deployments[0].runtime.keccak256 = runtime;
   const registryJson = JSON.stringify(raw), config = await parseLocalnetConfig(localnetConfigDocument({ registryJson,
     registrySha256: createHash('sha256').update(registryJson).digest('hex'), escrowLayouts: { [runtime]: 'canonical-get-trade-v1' }, relayUrl: 'ws://127.0.0.1:18501/' }));
-  // `now` is the device clock; `lag` is how many seconds the latest block's timestamp trails it (a quiet node mines no new block).
-  const chain = { now: 1_800_000_000, lag: 0, chainId: '0x7a69', code, codes: new Map(), escrows: new Map(), counts: { signatures: 0, sends: 0, connects: 0 }, hold: null };
+  // `now` is the device clock; `lag` is how many seconds the latest block's timestamp trails it (a quiet node mines no new block);
+  // `finalizedLag` is how many seconds the finalized block trails the latest one. `tokens` maps a token address to its reads.
+  const chain = { now: 1_800_000_000, lag: 0, finalizedLag: 0, chainId: '0x7a69', code, codes: new Map(), escrows: new Map(), tokens: new Map(),
+    counts: { signatures: 0, sends: 0, connects: 0 }, hold: null };
   const accounts = KEYS.map(privateKeyToAccount), addresses = accounts.map(account => account.address.toLowerCase()), hub = relay(), parties = [];
   async function party(index, store = memoryStore()) {
     const listeners = new Map(), state = { account: addresses[index] }, calls = [];
@@ -75,12 +77,19 @@ export async function world(t) {
         if (method === 'eth_requestAccounts') { chain.counts.connects++; return [state.account]; }
         if (method === 'eth_accounts') return [state.account];
         if (method === 'eth_chainId') return chain.chainId;
-        if (method === 'eth_getBlockByNumber') return params[0] === '0x0'
-          ? { number: '0x0', hash: network.genesisHash, timestamp: '0x1' }
-          : { number: '0x10', hash: `0x${'12'.repeat(32)}`, timestamp: `0x${(chain.now - chain.lag).toString(16)}`, transactions: [] };
+        if (method === 'eth_getBlockByNumber') {
+          if (params[0] === '0x0') return { number: '0x0', hash: network.genesisHash, timestamp: '0x1' };
+          if (chain.finalizedLag > 0 && (params[0] === 'latest' || params[0] === '0x11'))
+            return { number: '0x11', hash: `0x${'13'.repeat(32)}`, timestamp: `0x${(chain.now - chain.lag).toString(16)}`, transactions: [] };
+          return { number: '0x10', hash: `0x${'12'.repeat(32)}`, timestamp: `0x${(chain.now - chain.lag - chain.finalizedLag).toString(16)}`, transactions: [] };
+        }
         if (method === 'eth_getCode') return params[0] === network.deployments[0].address ? chain.code : chain.codes.get(params[0]) ?? '0x';
-        if (method === 'eth_call') return chain.escrows.get(params[0].data.slice(10)) ?? `0x${'0'.repeat(384)}`;
-        if (method === 'eth_blockNumber') return '0x10';
+        if (method === 'eth_call') {
+          const token = chain.tokens.get(params[0].to.toLowerCase());
+          if (token) return `0x${BigInt(params[0].data.startsWith('0xdd62ed3e') ? token.allowance : token.balance).toString(16).padStart(64, '0')}`;
+          return chain.escrows.get(params[0].data.slice(10)) ?? `0x${'0'.repeat(384)}`;
+        }
+        if (method === 'eth_blockNumber') return chain.finalizedLag > 0 ? '0x11' : '0x10';
         if (method === 'eth_getTransactionCount') return '0x0';
         if (method === 'eth_getTransactionReceipt' || method === 'eth_getTransactionByHash') return null;
         if (method === 'eth_getBalance') return '0xffffffffffffffff';
@@ -118,9 +127,9 @@ export async function world(t) {
   for (const owner of [seller, buyer]) { await owner.command({ type: 'profile.create', passphrase: PASS }); await owner.command({ type: 'wallet.connect' }); }
   return { chain, addresses, seller, buyer, party, hub, config };
 }
-export async function negotiate(w, { complete = true, offer = {} } = {}) {
+export async function negotiate(w, { complete = true, offer = {}, ad = {} } = {}) {
   const { seller, buyer } = w;
-  await seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '1000', currency: 'USD' });
+  await seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '1000', currency: 'USD', ...ad });
   await until(() => buyer.snapshot.ads.length === 1);
   await buyer.command({ type: 'ad.take', adKey: buyer.snapshot.ads[0].key });
   await until(() => seller.snapshot.sessions.length === 1);
