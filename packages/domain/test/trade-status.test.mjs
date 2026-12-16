@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { deriveTradeStatus, BUYER_PAYMENT_CUTOFF_SECONDS, TRADE_STATUSES, TRADE_STATUS_MODEL, TRADE_PROGRESS_STEPS } from '../index.ts';
+import { deriveTradeStatus, recommendedFundingDeadline, BUYER_PAYMENT_CUTOFF_SECONDS, SELLER_FUNDING_CUTOFF_SECONDS, TRADE_STATUSES, TRADE_STATUS_MODEL, TRADE_PROGRESS_STEPS } from '../index.ts';
 
 const ACCEPT = '1000', EXPIRY = '5000';
 const fresh = (state, finality = 'finalized') => ({ state, finality, freshness: 'fresh' });
@@ -106,8 +106,42 @@ test('the G16 funding window decides whether an accepted agreement can still be 
   assert.equal(at('699999').nextAction, 'fund-escrow');
   assert.equal(at('700000').status, 'expired');
   const short = { acceptBeforeSeconds: '4900', escrowExpirySeconds: '5000' };
-  assert.equal(deriveTradeStatus(base({ ...short, chainTimeSeconds: '3200' })).nextAction, 'fund-escrow');
+  // Inside the last hour the contract still accepts funding, but a buyer would be left too little time to pay.
+  assert.equal(deriveTradeStatus(base({ ...short, chainTimeSeconds: '3200' })).nextAction, 'too-late-to-fund');
   for (const time of ['3201', '4899']) assert.equal(deriveTradeStatus(base({ ...short, chainTimeSeconds: time })).status, 'expired', time);
+});
+
+test('funding is recommended only while the buyer would still have the full payment cutoff; both roles see the same limit', () => {
+  assert.equal(SELLER_FUNDING_CUTOFF_SECONDS, 3600);
+  const terms = { acceptBeforeSeconds: '799000', escrowExpirySeconds: '800000' };
+  const at = (time, role = 'seller') => deriveTradeStatus(base({ ...terms, role, chainTimeSeconds: time }));
+  assert.equal(at('796399').nextAction, 'fund-escrow');
+  for (const time of ['796400', '798200']) {
+    for (const role of ['seller', 'buyer']) {
+      const view = at(time, role);
+      assert.equal(view.status, 'accepted'); assert.equal(view.nextAction, 'too-late-to-fund'); assert.notEqual(view.paymentGuidance, 'follow-agreed-instructions');
+    }
+  }
+  assert.equal(at('798201').status, 'expired');
+  assert.equal(recommendedFundingDeadline('790000', '800000'), '790000');
+  assert.equal(recommendedFundingDeadline('799000', '800000'), '796400');
+  for (const [accept, expiry] of [['1', '3599'], ['01', '800000'], [null, '800000'], ['1', 'x']]) assert.equal(recommendedFundingDeadline(accept, expiry), null);
+});
+
+test('release checks disappear whenever release is impossible; too-late-to-pay points at the release step', () => {
+  const after = { chainTimeSeconds: '6000' };
+  for (const extra of [{ pendingActions: ['refund'] }, { chain: fresh('refunded', 'provisional') }, { pendingActions: ['release'] }]) {
+    const view = deriveTradeStatus(base({ chain: fresh('funded'), ...after, ...extra }));
+    assert.deepEqual(view.releaseRequirements, [], JSON.stringify(extra));
+  }
+  const late = deriveTradeStatus(base({ role: 'buyer', chain: fresh('funded'), chainTimeSeconds: '4999' }));
+  assert.deepEqual(late.progress, { current: 'release', path: 'release' });
+});
+
+test('an unknown acceptance on an accepted negotiation reads as status unknown, not a discussion', () => {
+  const view = deriveTradeStatus(base({ peerAcceptance: 'unknown', chainTimeSeconds: '500' }));
+  assert.equal(view.status, 'indeterminate'); assert.equal(view.reason, 'acceptance-unverified'); assert.equal(view.nextAction, 'refresh');
+  assert.equal(deriveTradeStatus(base({ peerAcceptance: 'absent', chainTimeSeconds: '500' })).status, 'proposed');
 });
 
 test('an unfunded negotiation in any open state expires once it can no longer be funded', () => {

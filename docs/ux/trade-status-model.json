@@ -39,7 +39,7 @@
     "expired": {
       "terminal": true,
       "minimumEvidence": "chain-provisional",
-      "meaning": "Chain time reached the acceptance deadline before any funding was observed."
+      "meaning": "Chain time closed the G16 funding window (acceptance deadline passed, or less than the minimum escrow duration remains) before any funding was observed."
     },
     "cancelled": {
       "terminal": true,

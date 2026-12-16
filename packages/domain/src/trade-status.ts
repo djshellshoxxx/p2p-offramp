@@ -27,6 +27,26 @@ import { MAX_ESCROW_SECONDS, MIN_ESCROW_SECONDS } from './trade-terms.ts';
  * payment and release, and a finalized-block timestamp lags the chain head. Equal to the G16 minimum escrow duration.
  */
 export const BUYER_PAYMENT_CUTOFF_SECONDS = MIN_ESCROW_SECONDS;
+/**
+ * Funding is recommended only while more than this long remains before escrow expiry, so a buyer who sees the escrow
+ * funded still has at least BUYER_PAYMENT_CUTOFF_SECONDS to pay. The contract itself accepts funding down to
+ * MIN_ESCROW_SECONDS; this is display guidance, never an action gate.
+ */
+export const SELLER_FUNDING_CUTOFF_SECONDS = MIN_ESCROW_SECONDS + BUYER_PAYMENT_CUTOFF_SECONDS;
+
+/**
+ * Latest recommended funding time: min(acceptBefore, expiry - SELLER_FUNDING_CUTOFF_SECONDS), as a canonical u64
+ * string; fund strictly before it. null when either input is not a canonical u64 string or the escrow is too short.
+ */
+export function recommendedFundingDeadline(acceptBeforeSeconds: unknown, escrowExpirySeconds: unknown): string | null {
+  let accept: bigint | null, expiry: bigint | null;
+  try { accept = seconds(acceptBeforeSeconds); expiry = seconds(escrowExpirySeconds); }
+  catch (error) { if (error instanceof InvalidInput) return null; throw error; }
+  const cutoff = BigInt(SELLER_FUNDING_CUTOFF_SECONDS);
+  if (accept === null || expiry === null || expiry < cutoff) return null;
+  const latest = expiry - cutoff;
+  return (accept < latest ? accept : latest).toString();
+}
 
 export const TRADE_STATUSES = Object.freeze(['proposed', 'accepted', 'awaiting-confirmation', 'in-escrow', 'refund-available',
   'completed', 'refunded', 'expired', 'cancelled', 'indeterminate'] as const);
@@ -46,7 +66,7 @@ export type TradeNextAction = 'send-offer' | 'wait-for-offer' | 'review-offer' |
   'wait-for-funding' | 'wait-for-confirmation' | 'reconcile-pending' | 'check-bank-then-release' |
   'pay-with-agreed-instructions' | 'refund-escrow' | 'do-not-pay-contact-seller' | 'keep-receipt' |
   'check-wallet-keep-receipt' | 'if-paid-contact-seller' | 'start-new-negotiation' | 'refresh' |
-  'too-late-to-pay' | 'check-refund-return-payment' | 'wait-to-fund';
+  'too-late-to-pay' | 'check-refund-return-payment' | 'wait-to-fund' | 'too-late-to-fund';
 export type PaymentGuidance = 'not-applicable' | 'do-not-pay' | 'follow-agreed-instructions';
 export type ReleaseRequirementId = 'escrow-funded' | 'no-pending-transactions' | 'before-refund-deadline' | 'seller-confirmed-bank-receipt';
 export interface ReleaseRequirement { readonly id: ReleaseRequirementId; readonly state: 'met' | 'unmet' | 'unknown' | 'manual'; }
@@ -94,7 +114,7 @@ export const TRADE_STATUS_MODEL = deepFreeze({
     'refund-available': { terminal: false, minimumEvidence: 'chain-finalized', meaning: 'Finalized funding observed at or after the refund deadline; refund to the seller is possible.' },
     completed: { terminal: true, minimumEvidence: 'chain-finalized', meaning: 'Finalized release to the buyer observed.' },
     refunded: { terminal: true, minimumEvidence: 'chain-finalized', meaning: 'Finalized refund to the seller observed.' },
-    expired: { terminal: true, minimumEvidence: 'chain-provisional', meaning: 'Chain time reached the acceptance deadline before any funding was observed.' },
+    expired: { terminal: true, minimumEvidence: 'chain-provisional', meaning: 'Chain time closed the G16 funding window (acceptance deadline passed, or less than the minimum escrow duration remains) before any funding was observed.' },
     cancelled: { terminal: true, minimumEvidence: 'local', meaning: 'The negotiation was rejected or cancelled before funding.' },
     indeterminate: { terminal: false, minimumEvidence: 'none', meaning: 'The available records cannot establish a status; refresh or recover before acting.' },
   } satisfies Record<TradeStatus, ModelEntry>,
@@ -190,9 +210,14 @@ function view(parsed: Parsed | null, draft: Draft): TradeStatusView {
     status: draft.status, reason: draft.reason ?? null, evidence: draft.evidence, nextAction: draft.nextAction, paymentGuidance,
     progress: draft.progress ? Object.freeze({ ...draft.progress }) : null,
     // Release is impossible once the escrow expired, so its checklist would only mislead.
-    releaseRequirements: Object.freeze(terminal || parsed === null || draft.status === 'refund-available' ? [] : requirements(parsed)),
+    releaseRequirements: Object.freeze(terminal || parsed === null || !releasePossible(parsed, draft) ? [] : requirements(parsed)),
     terminal, authorizes: false as const,
   });
+}
+/** False once the escrow is on the refund path or chain time has reached expiry: release can no longer happen. */
+function releasePossible(p: Parsed, draft: Draft): boolean {
+  if (draft.status === 'refund-available' || draft.progress?.path === 'refund') return false;
+  return !(p.time !== null && p.expiry !== null && p.time >= p.expiry);
 }
 function requirements(p: Parsed): ReleaseRequirement[] {
   const healthy = p.chain !== null && p.chain.freshness === 'fresh';
@@ -235,8 +260,9 @@ function derive(p: Parsed): Draft {
     // The seller may still release until expiry; the buyer must not start a payment inside the cutoff.
     const payable = p.expiry - p.time >= BigInt(BUYER_PAYMENT_CUTOFF_SECONDS);
     if (role === 'seller') return { status: 'in-escrow', evidence: 'chain-finalized', nextAction: 'check-bank-then-release', progress: { current: 'pay', path: 'release' } };
+    // Too late to pay: the only remaining step is the seller's release (if the buyer already paid) or the refund.
     return { status: 'in-escrow', evidence: 'chain-finalized', buyerMayPay: payable,
-      nextAction: payable ? 'pay-with-agreed-instructions' : 'too-late-to-pay', progress: { current: 'pay', path: 'release' } };
+      nextAction: payable ? 'pay-with-agreed-instructions' : 'too-late-to-pay', progress: { current: payable ? 'pay' : 'release', path: 'release' } };
   }
   // 5. Nothing funded (chain absent) or the chain is not read yet: negotiation and acceptance evidence decide.
   // G16 funding rule (BasicEscrow._bind): fundable only while t < acceptBefore and 1800 <= expiry - t <= 604800.
@@ -245,6 +271,8 @@ function derive(p: Parsed): Draft {
   const fundingClosed = known && ((p.acceptBefore !== null && p.time! >= p.acceptBefore) ||
     (p.expiry !== null && p.expiry - p.time! < BigInt(MIN_ESCROW_SECONDS)));
   const fundingNotOpen = known && p.expiry !== null && p.expiry - p.time! > BigInt(MAX_ESCROW_SECONDS);
+  // Still fundable on chain, but a buyer would not have BUYER_PAYMENT_CUTOFF_SECONDS left once funding is seen.
+  const fundingTooLate = known && p.expiry !== null && p.expiry - p.time! <= BigInt(SELLER_FUNDING_CUTOFF_SECONDS);
   const expiredEvidence: TradeEvidence = chain?.finality === 'finalized' ? 'chain-finalized' : 'chain-provisional';
   if (p.peerAcceptance === 'invalid') return { status: 'indeterminate', reason: 'acceptance-invalid', evidence: 'none', nextAction: 'start-new-negotiation' };
   if (p.negotiation === 'rejected' || p.negotiation === 'cancelled') {
@@ -256,7 +284,7 @@ function derive(p: Parsed): Draft {
   if (p.peerAcceptance === 'verified') {
     if (fundingClosed) return { status: 'expired', evidence: expiredEvidence, nextAction: 'start-new-negotiation' };
     return { status: 'accepted', evidence: 'peer-signed', progress: { current: 'fund', path: 'release' },
-      nextAction: !known ? 'refresh' : role === 'buyer' ? 'wait-for-funding' : fundingNotOpen ? 'wait-to-fund' : 'fund-escrow' };
+      nextAction: !known ? 'refresh' : fundingTooLate ? 'too-late-to-fund' : role === 'buyer' ? 'wait-for-funding' : fundingNotOpen ? 'wait-to-fund' : 'fund-escrow' };
   }
   if (p.negotiation === 'none') return { status: 'indeterminate', reason: 'acceptance-unverified', evidence: 'none', nextAction: 'start-new-negotiation' };
   // taken, offered or accepted-but-unverified: an agreement that can no longer be funded has expired.
@@ -264,7 +292,9 @@ function derive(p: Parsed): Draft {
   const proposed = (nextAction: TradeNextAction): Draft => ({ status: 'proposed', evidence: 'local', nextAction, progress: { current: 'agree', path: 'release' } });
   if (p.negotiation === 'taken') return proposed(role === 'seller' ? 'send-offer' : 'wait-for-offer');
   if (p.negotiation === 'offered') return proposed(role === 'seller' ? 'wait-for-acceptance' : 'review-offer');
-  // `accepted` was sent but bilateral acceptance is not verified yet.
+  // `accepted` was sent but bilateral acceptance is not verified yet. 'unknown' means it cannot be checked right now
+  // (for example a restored agreement awaiting its recheck): say so rather than call it a discussion.
+  if (p.peerAcceptance === 'unknown') return { status: 'indeterminate', reason: 'acceptance-unverified', evidence: 'none', nextAction: 'refresh' };
   return proposed('refresh');
 }
 
