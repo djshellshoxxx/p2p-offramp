@@ -4,6 +4,8 @@ import { App } from './ui/App.tsx';
 import { createTradeReviewController, noApprovedRegistry, type RegistrySource, type TradeReviewController } from './trade/review-controller.ts';
 import { createLocalDiagnostics } from './diagnostics.ts';
 import { deriveGenericAppLink } from './sharing/generic-app-link.ts';
+import { probeStartupCapabilities } from './compatibility/probe.ts';
+import { startWithRequiredApis } from './compatibility/startup.ts';
 
 /**
  * Compile-time constants from vite.config.ts: `__P2P_SYNTHETIC_DEMO__` is true only for the `demo` build and
@@ -33,6 +35,7 @@ function useTradeReviewController(): TradeReviewController {
 
 export function OfflineRoot({ entryModuleUrl }: { readonly entryModuleUrl: string }) {
   const appLink = deriveGenericAppLink(entryModuleUrl);
+  const [startupCapabilities] = useState(() => probeStartupCapabilities());
   const [diagnostics] = useState(() => createLocalDiagnostics());
   const trade = useTradeReviewController();
   const [services, setServices] = useState<AppServices | null>(null);
@@ -45,12 +48,12 @@ export function OfflineRoot({ entryModuleUrl }: { readonly entryModuleUrl: strin
   useEffect(() => {
     let ended = false;
     let owned: AppServices | null = null;
-    const dispose = () => { ended = true; if (owned) void owned.dispose(); };
+    const dispose = () => { ended = true; const target = owned; owned = null; if (target) void Promise.resolve(target.dispose()).catch(() => {}); };
     const pagehide = (event: PageTransitionEvent) => { if (!event.persisted) dispose(); };
     window.addEventListener('pagehide', pagehide);
     void (async () => {
       try {
-        const result = await startAppServices();
+        const result = await startWithRequiredApis(startupCapabilities, () => startAppServices());
         if (ended) { if (result.ok) await result.value.dispose(); return; }
         if (result.ok) { owned = result.value; setServices(result.value); }
         else setStartupError(result.error.code);
@@ -58,7 +61,7 @@ export function OfflineRoot({ entryModuleUrl }: { readonly entryModuleUrl: strin
       finally { if (!ended) setStarting(false); }
     })();
     return () => { window.removeEventListener('pagehide', pagehide); dispose(); };
-  }, []);
-  return <App services={services} starting={starting} startupError={startupError} trade={trade} diagnostics={diagnostics} appLink={appLink} />;
+  }, [startupCapabilities]);
+  return <App services={services} starting={starting} startupError={startupError} trade={trade} diagnostics={diagnostics} appLink={appLink} startupCapabilities={startupCapabilities} />;
 }
 

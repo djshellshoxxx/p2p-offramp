@@ -48,3 +48,43 @@ test('actual startup failure remains distinct from missing APIs and keeps recove
   const html=renderToStaticMarkup(createElement(StartupCompatibilityNotice,{snapshot:probeStartupCapabilities(ports()),runtimeUnavailable:true}));
   assert.match(html,/Recovery remains available/);assert.match(html,/local services could not start/);assert.equal(html.includes('Missing or unavailable'),false);
 });
+
+test('startWithRequiredApis fails closed on malformed mode or non-own polluted required capability state',async()=>{
+  const priorIndexeddb=Object.getOwnPropertyDescriptor(Object.prototype,'indexeddb');
+  Object.defineProperty(Object.prototype,'indexeddb',{configurable:true,value:'present'});
+  try{
+    const base=probeStartupCapabilities(ports());
+    const partialRequired=Object.fromEntries(required.filter(k=>k!=='indexeddb').map(k=>[k,'present']));
+    const candidates=[
+      null,
+      undefined,
+      {...base,mode:'unexpected'},
+      {...base,required:{...base.required,indexeddb:'missing'}},
+      {...base,required:partialRequired},
+    ];
+    for(const malformed of candidates){
+      let calls=0;
+      const result=await startWithRequiredApis(malformed,async()=>{calls++;return {ok:true,value:'unexpected'};});
+      assert.equal(result.ok,false);assert.equal(result.error.code,'UNSUPPORTED_ENVIRONMENT');assert.equal(calls,0);
+    }
+  }finally{
+    if(priorIndexeddb)Object.defineProperty(Object.prototype,'indexeddb',priorIndexeddb);else delete Object.prototype.indexeddb;
+  }
+});
+
+test('StartupCompatibilityNotice fails closed when required capabilities are missing or polluted even if mode claims runtime-candidate',()=>{
+  const priorIndexeddb=Object.getOwnPropertyDescriptor(Object.prototype,'indexeddb');
+  Object.defineProperty(Object.prototype,'indexeddb',{configurable:true,value:'present'});
+  try{
+    const base=probeStartupCapabilities(ports());
+    const partialRequired=Object.fromEntries(required.filter(k=>k!=='indexeddb').map(k=>[k,'present']));
+    const html=renderToStaticMarkup(createElement(StartupCompatibilityNotice,{
+      snapshot:{...base,mode:'runtime-candidate',required:partialRequired},
+      runtimeUnavailable:false,
+    }));
+    assert.match(html,/Read-only browser mode/);
+    assert.match(html,/encrypted local storage/);
+  }finally{
+    if(priorIndexeddb)Object.defineProperty(Object.prototype,'indexeddb',priorIndexeddb);else delete Object.prototype.indexeddb;
+  }
+});

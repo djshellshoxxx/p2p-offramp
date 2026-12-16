@@ -22,20 +22,52 @@ export interface StartupCapabilitySnapshot {
   readonly limitations: readonly StartupLimitation[]; readonly certified: false; readonly economicActionsAllowed: false;
 }
 const keys: readonly (RequiredStartupApi | OptionalStartupApi)[] = [...REQUIRED_CAPABILITIES, ...OPTIONAL_CAPABILITIES];
+const MAX_PROTO_DEPTH = 32;
+function hasProtoProp(target: unknown, prop: string): boolean {
+  if (target === null || (typeof target !== 'object' && typeof target !== 'function')) return false;
+  let cur: object | null = target;
+  for (let depth = 0; cur !== null && cur !== Object.prototype && cur !== Function.prototype; depth++) {
+    if (depth >= MAX_PROTO_DEPTH) throw new CompatibilityError('UNAVAILABLE');
+    if (Object.hasOwn(cur, prop)) return true;
+    cur = Object.getPrototypeOf(cur);
+  }
+  return false;
+}
+function readProp(target: unknown, prop: string): unknown {
+  return hasProtoProp(target, prop) ? (target as Record<string, unknown>)[prop] : undefined;
+}
 const browserPorts: StartupProbePorts = Object.freeze({
-  'secure-context': () => globalThis.isSecureContext === true,
-  webcrypto: () => typeof globalThis.crypto?.getRandomValues === 'function' &&
-    ['digest', 'importKey', 'deriveKey', 'encrypt', 'decrypt'].every(name => typeof globalThis.crypto?.subtle?.[name as keyof SubtleCrypto] === 'function'),
+  'secure-context': () => readProp(globalThis, 'isSecureContext') === true,
+  webcrypto: () => {
+    const crypto = readProp(globalThis, 'crypto');
+    if (typeof readProp(crypto, 'getRandomValues') !== 'function') return false;
+    const subtle = readProp(crypto, 'subtle');
+    return ['digest', 'importKey', 'deriveKey', 'encrypt', 'decrypt'].every(name => typeof readProp(subtle, name) === 'function');
+  },
   // Presence of postMessage/terminate permits the existing runtime to bound an owned local worker.
   // Its actual construction/execution remains untested here and is never represented as device support.
-  'bounded-worker': () => typeof globalThis.Worker === 'function' && typeof Worker.prototype.postMessage === 'function' && typeof Worker.prototype.terminate === 'function',
-  indexeddb: () => typeof globalThis.indexedDB?.open === 'function',
-  'file-import': () => typeof globalThis.File === 'function' && typeof globalThis.Blob?.prototype.arrayBuffer === 'function',
-  'file-export': () => typeof globalThis.Blob === 'function' && typeof globalThis.URL?.createObjectURL === 'function' &&
-    typeof globalThis.URL?.revokeObjectURL === 'function' && typeof globalThis.HTMLAnchorElement === 'function' && 'download' in HTMLAnchorElement.prototype,
-  camera: () => typeof globalThis.navigator?.mediaDevices?.getUserMedia === 'function',
-  share: () => typeof globalThis.navigator?.share === 'function',
-  clipboard: () => typeof globalThis.navigator?.clipboard?.writeText === 'function',
+  'bounded-worker': () => {
+    const worker = readProp(globalThis, 'Worker');
+    if (typeof worker !== 'function') return false;
+    const proto = readProp(worker, 'prototype');
+    return typeof readProp(proto, 'postMessage') === 'function' && typeof readProp(proto, 'terminate') === 'function';
+  },
+  indexeddb: () => typeof readProp(readProp(globalThis, 'indexedDB'), 'open') === 'function',
+  'file-import': () => {
+    if (typeof readProp(globalThis, 'File') !== 'function') return false;
+    const blob = readProp(globalThis, 'Blob');
+    return typeof blob === 'function' && typeof readProp(readProp(blob, 'prototype'), 'arrayBuffer') === 'function';
+  },
+  'file-export': () => {
+    if (typeof readProp(globalThis, 'Blob') !== 'function') return false;
+    const url = readProp(globalThis, 'URL');
+    if (typeof readProp(url, 'createObjectURL') !== 'function' || typeof readProp(url, 'revokeObjectURL') !== 'function') return false;
+    const anchor = readProp(globalThis, 'HTMLAnchorElement');
+    return typeof anchor === 'function' && hasProtoProp(readProp(anchor, 'prototype'), 'download');
+  },
+  camera: () => typeof readProp(readProp(readProp(globalThis, 'navigator'), 'mediaDevices'), 'getUserMedia') === 'function',
+  share: () => typeof readProp(readProp(globalThis, 'navigator'), 'share') === 'function',
+  clipboard: () => typeof readProp(readProp(readProp(globalThis, 'navigator'), 'clipboard'), 'writeText') === 'function',
 });
 function ports(input: unknown): StartupProbePorts {
   try {
