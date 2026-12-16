@@ -1,0 +1,103 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { runInNewContext } from 'node:vm';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { transformWithOxc } from 'vite';
+import { world, negotiate } from './support/localnet-resumption-fixture.mjs';
+import { LocalnetTradeStatus } from '../src/localnet/LocalnetTradeStatus.tsx';
+import { sourceCatalog } from '../src/ui/locale/en.ts';
+
+// Same technique as localnet-resumption-ui.test.mjs: execute the real component source with stubbed JSX and hooks.
+// DOM, Worker and IndexedDB qualification stays in the browser gate.
+const emit = async (path, from, to) => {
+  const source = await readFile(new URL(path, import.meta.url), 'utf8');
+  const start = source.indexOf(from), end = to ? source.indexOf(to, start) : source.length;
+  assert.ok(start >= 0 && end > start, `${from} not found in ${path}`);
+  const body = source.slice(start, end).replace(/^export /gm, '');
+  return { source, code: (await transformWithOxc(body, 'component.tsx', { lang: 'tsx', jsx: { runtime: 'classic', pragma: 'jsx' } })).code };
+};
+const jsx = (type, props, ...children) => ({ type, props: { ...props, children } });
+const findAll = (node, predicate, found = []) => {
+  if (Array.isArray(node)) { for (const child of node) findAll(child, predicate, found); return found; }
+  if (!node || typeof node !== 'object') return found;
+  if (predicate(node)) found.push(node);
+  for (const value of Object.values(node.props ?? {})) if (value && typeof value === 'object') findAll(value, predicate, found);
+  return found;
+};
+const text = html => html.replace(/<[^>]+>/g, ' ').replace(/&#x27;/g, "'").replace(/\s+/g, ' ');
+const copy = key => sourceCatalog[key].source;
+
+test('the localnet trades list gives every trade its own status card wired to the sessions and the clock', async () => {
+  const { source, code } = await emit('../src/localnet/LocalnetRoot.tsx', 'function TradeList(');
+  const root = source.slice(source.indexOf('export function LocalnetRoot'), source.indexOf('function TradeList('));
+  assert.match(root, /<TradeList snapshot=\{snapshot\} /, 'LocalnetRoot renders the shared trades list');
+  function Trade() {} function LocalnetTradeStatus() {}
+  const context = { Trade, LocalnetTradeStatus, jsx, React: { Fragment: 'fragment' } };
+  runInNewContext(`${code}\nglobalThis.render = TradeList;`, context);
+  const trades = [{ id: 'ab'.repeat(32) }, { id: 'cd'.repeat(32) }], sessions = [{ id: 's1' }], now = () => 42, send = async () => undefined;
+  const tree = context.render({ snapshot: { trades, sessions }, busy: true, send, now });
+  const rendered = findAll(tree, node => node.type === Trade);
+  assert.equal(rendered.length, 2);
+  rendered.forEach((node, index) => {
+    assert.equal(node.props.trade, trades[index]); assert.equal(node.props.busy, true); assert.equal(node.props.send, send);
+    const status = node.props.status;
+    assert.equal(status?.type, LocalnetTradeStatus, 'each trade carries a status card');
+    assert.equal(status.props.trade, trades[index]); assert.equal(status.props.sessions, sessions); assert.equal(status.props.now, now);
+  });
+  assert.equal(findAll(context.render({ snapshot: { trades: [], sessions }, busy: false, send }), node => node.type === Trade).length, 0);
+});
+
+test('the localnet status card re-reads the clock on every render and re-renders on a 5 s timer it cleans up', async () => {
+  const { code } = await emit('../src/localnet/LocalnetTradeStatus.tsx', 'export const STATUS_TICK_MS');
+  // Minimal hook runtime: state survives re-renders, effects run after a render when their deps change.
+  const slots = [], timers = new Map(), seen = [];
+  let index = 0, rerender = false, nextTimer = 1;
+  const context = {
+    jsx, TradeStatusCard() {},
+    localnetTradeStatus: (trade, sessions, nowMs) => { seen.push(nowMs); return { status: 'accepted' }; },
+    useState(initial) {
+      const slot = index++;
+      if (!(slot in slots)) slots[slot] = typeof initial === 'function' ? initial() : initial;
+      return [slots[slot], update => { slots[slot] = typeof update === 'function' ? update(slots[slot]) : update; rerender = true; }];
+    },
+    useEffect(effect, deps) {
+      const slot = index++, previous = slots[slot];
+      if (previous && deps && deps.every((dep, k) => Object.is(dep, previous.deps[k]))) return;
+      pending.push(() => { previous?.cleanup?.(); slots[slot] = { deps, cleanup: effect() }; });
+    },
+    setInterval(callback, ms) { const id = nextTimer++; timers.set(id, { callback, ms }); return id; },
+    clearInterval(id) { timers.delete(id); },
+  };
+  const pending = [];
+  runInNewContext(`${code}\nglobalThis.Component = LocalnetTradeStatus; globalThis.tick = STATUS_TICK_MS;`, context);
+  let clock = 1_000;
+  const props = { trade: { id: 'ab'.repeat(32), escrowExpirySeconds: '1', chainTimeSeconds: '1' }, sessions: [], now: () => clock };
+  const render = () => { index = 0; rerender = false; const tree = context.Component(props); pending.splice(0).forEach(run => run()); return tree; };
+
+  render();
+  assert.deepEqual(seen, [1_000]);
+  assert.equal(context.tick, 5_000);
+  assert.deepEqual([...timers.values()].map(timer => timer.ms), [5_000], 'one refresh timer');
+  clock = 70_000; [...timers.values()][0].callback();
+  assert.equal(rerender, true, 'the timer forces a re-render');
+  render();
+  assert.deepEqual(seen, [1_000, 70_000], 'the second render reads the clock again instead of a value frozen at mount');
+  assert.equal(timers.size, 1, 'the timer is not duplicated by re-renders');
+  slots.forEach(slot => slot?.cleanup?.());
+  assert.equal(timers.size, 0, 'unmount clears the timer');
+});
+
+test('a default localnet trade from the real controller tells the seller to lock and the buyer to wait', async t => {
+  // Regression: a funding cutoff equal to the default escrow length told both people "too late" on every trade.
+  const w = await world(t); await negotiate(w);
+  for (const [who, key] of [['seller', 'tradeStatus.nextFundEscrow'], ['buyer', 'tradeStatus.nextWaitForFunding']]) {
+    const snapshot = w[who].snapshot, trade = snapshot.trades[0];
+    assert.equal(BigInt(trade.escrowExpirySeconds) - BigInt(trade.acceptBeforeSeconds), 2_700n, 'controller defaults: 900 s to accept, 3600 s escrow');
+    const html = renderToStaticMarkup(createElement(LocalnetTradeStatus, { trade, sessions: snapshot.sessions, now: () => w.chain.now * 1000 + 1000 }));
+    const body = text(html);
+    assert.ok(body.includes(copy(key)), `${who}: ${body}`);
+    assert.ok(!body.includes(copy('tradeStatus.nextTooLateToFund')), who);
+  }
+});

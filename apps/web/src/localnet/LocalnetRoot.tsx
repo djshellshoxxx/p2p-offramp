@@ -272,9 +272,14 @@ export function LocalnetRoot() {
         </section>}
         <Market config={config} snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
         <Sessions snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
-        <section aria-labelledby="trades-title"><h2 id="trades-title">Your trades</h2>{snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}{snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy || Boolean(review)} send={send} status={<LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} />} />)}</section>
+        <TradeList snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
       </div>}
       <BackupPanel key={`backup:${snapshot.profileId ?? 'locked'}`} unlocked={unlocked} busy={busy} send={send} />
     </>}
   </main>;
+}
+
+/** Every trade gets its own display-only status card, derived from the session list and the clock at render time. */
+function TradeList({ snapshot, busy, send, now }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send; now?: () => number }) {
+  return <section aria-labelledby="trades-title"><h2 id="trades-title">Your trades</h2>{snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}{snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} status={<LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now} />} />)}</section>;
 }

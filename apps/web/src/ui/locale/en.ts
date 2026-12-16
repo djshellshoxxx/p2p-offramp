@@ -908,7 +908,7 @@ const definitions = {
     "stepAgreeTitle": "Agree on the terms",
     "stepAgree": "Buyer and seller review the same exact amounts, payment method and deadlines. Nothing moves yet.",
     "stepFundTitle": "The seller locks the crypto in escrow",
-    "stepFund": "Before the acceptance deadline, and at least an hour before the escrow expires, the seller's wallet sends the crypto to the escrow contract. Check the escrow on the chain, not a message from the other person.",
+    "stepFund": "Before the acceptance deadline, and more than 45 minutes before the escrow expires, the seller's wallet sends the crypto to the escrow contract. Check the escrow on the chain, not a message from the other person.",
     "stepPayTitle": "The buyer sends the money",
     "stepPay": "Only after the escrow is confirmed, the buyer pays the exact agreed amount using the agreed payment instructions.",
     "stepReleaseTitle": "The seller checks and releases",

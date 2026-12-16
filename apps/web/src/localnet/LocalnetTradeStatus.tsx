@@ -11,7 +11,7 @@ export const STATUS_TICK_MS = 5000;
  * snapshot that outlives the controller's 60 s observation window reads as stale even when no new snapshot arrives.
  */
 export function LocalnetTradeStatus({ trade, sessions, now = Date.now }: {
-  readonly trade: LocalnetTradeView; readonly sessions: readonly LocalnetSessionView[]; readonly now?: () => number;
+  readonly trade: LocalnetTradeView; readonly sessions: readonly LocalnetSessionView[]; readonly now?: (() => number) | undefined;
 }) {
   const [, setTick] = useState(0);
   useEffect(() => { const timer = setInterval(() => setTick(tick => tick + 1), STATUS_TICK_MS); return () => clearInterval(timer); }, []);

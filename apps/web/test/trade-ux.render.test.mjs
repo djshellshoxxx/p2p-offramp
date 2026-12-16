@@ -140,9 +140,9 @@ test('summary shows both exact amounts, an exact effective price and the fee dis
   assert.doesNotMatch(html, /<button|<form|<input|href=/);
 });
 
-test('summary lock deadline matches the status card: min(acceptance deadline, expiry minus one hour)', () => {
-  // acceptBefore is later than expiry - 3600, so the earlier funding limit is shown.
-  const body = text(summary({ review: review({ acceptBeforeSeconds: '1700085000' }), nowSeconds: '1700079200' }));
+test('summary lock deadline matches the status card: min(acceptance deadline, expiry minus SELLER_FUNDING_CUTOFF_SECONDS)', () => {
+  // Expiry is 1700086400; acceptBefore is later than expiry - 2700 (1700083700), so the earlier funding limit is shown.
+  const body = text(summary({ review: review({ acceptBeforeSeconds: '1700085000' }), nowSeconds: '1700080100' }));
   assert.ok(body.includes(`${source('tradeSummary.acceptBy')} 1 h remaining`), body);
 });
 
