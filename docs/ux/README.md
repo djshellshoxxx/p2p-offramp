@@ -74,7 +74,7 @@ meaningful.
    does not invite acceptance either.
 2. While the escrow is not funded: payment guidance *Buyer: do not send money now.*
 3. *Crypto locked in escrow* and at least `BUYER_PAYMENT_CUTOFF_SECONDS` (1800 s, the G16 minimum escrow duration)
-   before expiry on chain time: *Pay the exact agreed amount using only the agreed payment instructions...* Inside the
+   before expiry on both chain time and the device clock: *Pay the exact agreed amount using only the agreed payment instructions...* Inside the
    cutoff: *Do not pay now. Too little time is left...* The cutoff covers finalized-block lag and the seller's check.
 4. *Completed*: check the wallet and keep records. *Refunded*: if you paid, contact the seller; the app cannot recover it.
 
