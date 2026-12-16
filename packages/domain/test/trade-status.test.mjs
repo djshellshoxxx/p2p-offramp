@@ -6,7 +6,7 @@ const ACCEPT = '1000', EXPIRY = '5000';
 const fresh = (state, finality = 'finalized') => ({ state, finality, freshness: 'fresh' });
 const base = (overrides = {}) => ({
   role: 'seller', negotiation: 'accepted', peerAcceptance: 'verified', chain: fresh('absent'), pendingActions: [],
-  chainTimeSeconds: '500', acceptBeforeSeconds: ACCEPT, escrowExpirySeconds: EXPIRY, ...overrides,
+  chainTimeSeconds: '500', deviceTimeSeconds: null, acceptBeforeSeconds: ACCEPT, escrowExpirySeconds: EXPIRY, ...overrides,
 });
 const SUCCESS = new Set(['completed']);
 
@@ -162,6 +162,38 @@ test('funding is not recommended inside the funding margin before the acceptance
   assert.equal(recommendedFundingDeadline(terms.acceptBeforeSeconds, terms.escrowExpirySeconds), '1880');
 });
 
+test('open discussions inside the funding margin before the acceptance deadline do not invite acceptance', () => {
+  const terms = { acceptBeforeSeconds: '2000', escrowExpirySeconds: '6000', peerAcceptance: 'absent' };
+  for (const [negotiation, role] of [['taken', 'seller'], ['taken', 'buyer'], ['offered', 'seller'], ['offered', 'buyer']]) {
+    const inside = deriveTradeStatus(base({ ...terms, negotiation, role, chainTimeSeconds: '1880' }));
+    assert.equal(inside.status, 'proposed', `${negotiation}/${role}`); assert.equal(inside.nextAction, 'too-late-to-fund', `${negotiation}/${role}`);
+    assert.equal(inside.progress, null);
+    assert.notEqual(deriveTradeStatus(base({ ...terms, negotiation, role, chainTimeSeconds: '1879' })).nextAction, 'too-late-to-fund', `${negotiation}/${role}`);
+  }
+});
+
+test('a device clock ahead of chain time only makes advice more cautious; chain time alone decides status labels', () => {
+  // Chain time lags real time (finality delay, an idle chain); the app checks its funding margin on the device clock.
+  const accepted = (chainTimeSeconds, deviceTimeSeconds, role = 'seller') => deriveTradeStatus(base({ acceptBeforeSeconds: '2000', escrowExpirySeconds: '6000', chainTimeSeconds, deviceTimeSeconds, role }));
+  assert.equal(accepted('1700', null).nextAction, 'fund-escrow');
+  assert.equal(accepted('1700', '1500').nextAction, 'fund-escrow', 'an earlier device clock is ignored');
+  for (const role of ['seller', 'buyer']) assert.equal(accepted('1700', '1880', role).nextAction, 'too-late-to-fund', role);
+  // Past the acceptance deadline on the device clock only: still accepted (not expired), but no funding advice.
+  const deviceLate = accepted('1700', '2500');
+  assert.equal(deviceLate.status, 'accepted'); assert.equal(deviceLate.nextAction, 'too-late-to-fund');
+  assert.equal(accepted('2000', '1000').status, 'expired', 'an earlier device clock cannot reopen a closed window');
+  assert.equal(accepted('1700', '3301').nextAction, 'too-late-to-fund', 'the expiry cutoff also uses the later clock');
+  // Funded escrow: the buyer payment cutoff uses the later clock; refund-available needs chain time.
+  const funded = (chainTimeSeconds, deviceTimeSeconds, role = 'buyer') => deriveTradeStatus(base({ chain: fresh('funded'), chainTimeSeconds, deviceTimeSeconds, role }));
+  assert.equal(funded('3000', null).nextAction, 'pay-with-agreed-instructions');
+  const late = funded('3000', '3201');
+  assert.equal(late.status, 'in-escrow'); assert.equal(late.nextAction, 'too-late-to-pay'); assert.equal(late.paymentGuidance, 'do-not-pay');
+  assert.equal(funded('3000', '9000').status, 'in-escrow', 'the device clock never declares the escrow expired');
+  assert.equal(funded('3000', '9000', 'seller').nextAction, 'check-bank-then-release');
+  assert.equal(funded('3000', '2000').nextAction, 'pay-with-agreed-instructions');
+  for (const bad of ['01', '', '1e3', 3000, '-1']) assert.equal(funded('3000', bad).reason, 'invalid-input', String(bad));
+});
+
 test('negotiation records keep precedence over an expired funding window', () => {
   const closed = { chainTimeSeconds: ACCEPT };
   for (const negotiation of ['rejected', 'cancelled']) {
@@ -309,8 +341,8 @@ test('property: every valid combination yields one frozen, non-authorizing view;
   let count = 0;
   for (const role of roles) for (const negotiation of negotiations) for (const peerAcceptance of acceptances)
     for (const chainOption of [null, ...states.flatMap(state => finalities.flatMap(finality => freshnesses.map(freshness => ({ state, finality, freshness }))))])
-      for (const pendingActions of pendings) for (const chainTimeSeconds of times) {
-        const input = { role, negotiation, peerAcceptance, chain: chainOption, pendingActions, chainTimeSeconds, acceptBeforeSeconds: ACCEPT, escrowExpirySeconds: EXPIRY };
+      for (const pendingActions of pendings) for (const chainTimeSeconds of times) for (const deviceTimeSeconds of [null, '3201']) {
+        const input = { role, negotiation, peerAcceptance, chain: chainOption, pendingActions, chainTimeSeconds, deviceTimeSeconds, acceptBeforeSeconds: ACCEPT, escrowExpirySeconds: EXPIRY };
         const view = deriveTradeStatus(input); count++;
         assert.ok(TRADE_STATUSES.includes(view.status));
         assert.ok(Object.isFrozen(view) && Object.isFrozen(view.releaseRequirements));
@@ -324,10 +356,12 @@ test('property: every valid combination yields one frozen, non-authorizing view;
         if (view.paymentGuidance === 'follow-agreed-instructions') {
           assert.equal(role, 'buyer'); assert.equal(view.status, 'in-escrow');
           assert.ok(chainTimeSeconds !== null && BigInt(EXPIRY) - BigInt(chainTimeSeconds) >= BigInt(BUYER_PAYMENT_CUTOFF_SECONDS));
+          assert.ok(deviceTimeSeconds === null || BigInt(EXPIRY) - BigInt(deviceTimeSeconds) >= BigInt(BUYER_PAYMENT_CUTOFF_SECONDS), JSON.stringify(input));
         }
         if (role === 'seller') assert.equal(view.paymentGuidance, 'not-applicable');
         if (view.status === 'refund-available' || view.terminal) assert.deepEqual(view.releaseRequirements, []);
         if (!healthy && chainOption !== null) assert.equal(view.status, 'indeterminate');
+        assert.notEqual(view.reason, 'invalid-input', JSON.stringify(input));
       }
   assert.ok(count > 10000, `exercised ${count} combinations`);
 });

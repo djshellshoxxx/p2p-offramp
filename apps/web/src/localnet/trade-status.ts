@@ -40,6 +40,8 @@ export function localnetStatusInput(trade: LocalnetTradeView, sessions: readonly
     // Localnet reads escrow state at the finalized block tag; freshness is the controller's 60 s observation window.
     chain: trade.chainState === null ? null : { state: trade.chainState, finality: 'finalized', freshness: fresh ? 'fresh' : 'stale' },
     pendingActions: pendingActions.slice(0, 64), chainTimeSeconds: trade.chainTimeSeconds,
+    // The exchange checks its funding margin against this clock; advice uses the later of it and chain time.
+    deviceTimeSeconds: Number.isSafeInteger(Math.floor(nowMs)) && nowMs >= 0 ? String(Math.floor(nowMs / 1000)) : null,
     acceptBeforeSeconds: trade.acceptBeforeSeconds, escrowExpirySeconds: trade.escrowExpirySeconds,
   };
 }

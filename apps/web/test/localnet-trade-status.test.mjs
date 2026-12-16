@@ -67,3 +67,13 @@ test('a buyer inside the payment cutoff is told not to pay even with a fresh fun
   const view = localnetTradeStatus(trade({ chainTimeSeconds: '1700085000' }), sessions, NOW);
   assert.equal(view.nextAction, 'too-late-to-pay'); assert.equal(view.paymentGuidance, 'do-not-pay');
 });
+
+test('the display clock reaches the domain as device time, which only makes advice more cautious', () => {
+  assert.equal(localnetStatusInput(trade(), sessions, 1_700_000_123_999).deviceTimeSeconds, '1700000123');
+  for (const nowMs of [Number.NaN, Number.POSITIVE_INFINITY, -1, 2 ** 60]) assert.equal(localnetStatusInput(trade(), sessions, nowMs).deviceTimeSeconds, null, String(nowMs));
+  // Chain time 1700000000 lags the display clock: a buyer inside the payment cutoff on the device clock is told not to pay.
+  // Expiry is 1700086400; both reads are within the 60 s freshness window of the observation.
+  const late = trade({ chainObservedAtMs: 1_700_084_560 * 1000 });
+  assert.equal(localnetTradeStatus(late, sessions, 1_700_084_570 * 1000).nextAction, 'pay-with-agreed-instructions');
+  assert.equal(localnetTradeStatus(late, sessions, 1_700_084_610 * 1000).nextAction, 'too-late-to-pay');
+});

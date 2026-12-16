@@ -98,6 +98,12 @@ export interface TradeStatusInput {
   readonly pendingActions: readonly PendingAction[];
   /** Latest observed chain timestamp (canonical unsigned decimal seconds), or null when unknown. */
   readonly chainTimeSeconds: string | null;
+  /**
+   * The device clock (canonical unsigned decimal seconds), or null. Only ever makes advice more cautious: a finalized
+   * chain timestamp lags real time (finality delay, an idle chain), so the payment cutoff and the funding thresholds use
+   * the later of the two. Status labels, evidence and countdowns use chain time alone.
+   */
+  readonly deviceTimeSeconds: string | null;
   /** Immutable terms deadlines, or null when no terms exist yet (for example a request before an offer). */
   readonly acceptBeforeSeconds: string | null;
   readonly escrowExpirySeconds: string | null;
@@ -150,12 +156,14 @@ const CHAIN_REASON: Readonly<Record<Exclude<ChainFreshness, 'fresh'>, TradeStatu
 const PENDING: readonly PendingAction[] = ['approve', 'fund', 'release', 'refund', 'other'];
 const MAX_PENDING = 64;
 const U64_MAX = (1n << 64n) - 1n;
-const INPUT_KEYS = ['role', 'negotiation', 'peerAcceptance', 'chain', 'pendingActions', 'chainTimeSeconds', 'acceptBeforeSeconds', 'escrowExpirySeconds'] as const;
+const INPUT_KEYS = ['role', 'negotiation', 'peerAcceptance', 'chain', 'pendingActions', 'chainTimeSeconds', 'deviceTimeSeconds', 'acceptBeforeSeconds', 'escrowExpirySeconds'] as const;
 const CHAIN_KEYS = ['state', 'finality', 'freshness'] as const;
 
 interface Parsed {
   role: TradeRole; negotiation: NegotiationState; peerAcceptance: PeerAcceptance; chain: ChainObservationInput | null;
   pending: readonly PendingAction[]; time: bigint | null; acceptBefore: bigint | null; expiry: bigint | null;
+  /** Chain time, or the device clock when it is later; null when chain time is unknown. Advice thresholds only. */
+  adviceTime: bigint | null;
 }
 
 class InvalidInput extends Error {}
@@ -206,10 +214,11 @@ function parse(input: unknown): Parsed {
   }
   const acceptBefore = seconds(fields.acceptBeforeSeconds), expiry = seconds(fields.escrowExpirySeconds);
   if (acceptBefore !== null && expiry !== null && acceptBefore >= expiry) invalid();
+  const time = seconds(fields.chainTimeSeconds), device = seconds(fields.deviceTimeSeconds);
   return {
     role: member(fields.role, ROLES), negotiation: member(fields.negotiation, NEGOTIATIONS),
     peerAcceptance: member(fields.peerAcceptance, ACCEPTANCES), chain, pending: pendingList(fields.pendingActions),
-    time: seconds(fields.chainTimeSeconds), acceptBefore, expiry,
+    time, acceptBefore, expiry, adviceTime: time === null ? null : device !== null && device > time ? device : time,
   };
 }
 
@@ -276,7 +285,7 @@ function derive(p: Parsed): Draft {
     if (p.time === null || p.expiry === null) return { status: 'in-escrow', evidence: 'chain-finalized', nextAction: 'refresh', progress: { current: 'pay', path: 'release' } };
     if (p.time >= p.expiry) return { status: 'refund-available', evidence: 'chain-finalized', nextAction: role === 'seller' ? 'refund-escrow' : 'do-not-pay-contact-seller', progress: { current: 'release', path: 'refund' } };
     // The seller may still release until expiry; the buyer must not start a payment inside the cutoff.
-    const payable = p.expiry - p.time >= BigInt(BUYER_PAYMENT_CUTOFF_SECONDS);
+    const payable = p.expiry - p.adviceTime! >= BigInt(BUYER_PAYMENT_CUTOFF_SECONDS);
     if (role === 'seller') return { status: 'in-escrow', evidence: 'chain-finalized', nextAction: 'check-bank-then-release', progress: { current: 'pay', path: 'release' } };
     // Too late to pay: the only remaining step is the seller's release (if the buyer already paid) or the refund.
     return { status: 'in-escrow', evidence: 'chain-finalized', buyerMayPay: payable,
@@ -291,8 +300,10 @@ function derive(p: Parsed): Draft {
   const fundingNotOpen = known && p.expiry !== null && p.expiry - p.time! > BigInt(MAX_ESCROW_SECONDS);
   // Still fundable on chain, but either a buyer would get at most BUYER_MIN_PAYMENT_WINDOW_SECONDS before the payment
   // cutoff, or the app itself would refuse to start funding this close to the acceptance deadline.
-  const fundingTooLate = known && ((p.expiry !== null && p.expiry - p.time! <= BigInt(SELLER_FUNDING_CUTOFF_SECONDS)) ||
-    (p.acceptBefore !== null && p.acceptBefore - p.time! <= BigInt(FUNDING_SUBMISSION_MARGIN_SECONDS)));
+  // Advice thresholds use adviceTime: the app's funding margin is checked against the device clock, and a lagging chain
+  // timestamp must not make the advice less cautious.
+  const fundingTooLate = known && ((p.expiry !== null && p.expiry - p.adviceTime! <= BigInt(SELLER_FUNDING_CUTOFF_SECONDS)) ||
+    (p.acceptBefore !== null && p.acceptBefore - p.adviceTime! <= BigInt(FUNDING_SUBMISSION_MARGIN_SECONDS)));
   const expiredEvidence: TradeEvidence = chain?.finality === 'finalized' ? 'chain-finalized' : 'chain-provisional';
   if (p.peerAcceptance === 'invalid') return { status: 'indeterminate', reason: 'acceptance-invalid', evidence: 'none', nextAction: 'start-new-negotiation' };
   if (p.negotiation === 'rejected' || p.negotiation === 'cancelled') {
