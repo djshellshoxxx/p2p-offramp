@@ -42,6 +42,9 @@ test('the localnet trades list gives every trade its own status card wired to th
     '      </div>}',
   ].join('\n')), 'LocalnetRoot renders the trades list once, unconditionally, inside the unlocked profile');
   assert.equal(root.split('<TradeList ').length, 2, 'exactly one trades list');
+  // ...and the block it sits in opens on the unlocked profile alone (no wallet or other condition hides the trades).
+  assert.equal(root.split('\n').filter(line => line.includes('data-private="localnet-profile"')).map(line => line.trim()).join('|'),
+    '{unlocked && <div key={`private:${snapshot.profileId}`} data-private="localnet-profile">');
   function Trade() {} function LocalnetTradeStatus() {}
   const context = { Trade, LocalnetTradeStatus, jsx, React: { Fragment: 'fragment' } };
   runInNewContext(`${code}\nglobalThis.render = TradeList;`, context);
@@ -60,6 +63,10 @@ test('the localnet trades list gives every trade its own status card wired to th
     });
     assert.equal(findAll(tree, node => node.type === 'p' && node.props.className === 'helper').length, 0, 'no empty-state text beside trades');
   }
+  // Production passes no clock, so each card must fall back to its own Date.now default.
+  const production = findAll(context.render({ snapshot: { trades, sessions }, busy: false, send }), node => node.type === LocalnetTradeStatus);
+  assert.equal(production.length, 2);
+  for (const status of production) assert.equal(status.props.now, undefined, 'TradeList adds no clock of its own');
   const empty = context.render({ snapshot: { trades: [], sessions }, busy: false, send });
   assert.equal(findAll(empty, node => node.type === Trade).length, 0);
   assert.equal(findAll(empty, node => node.type === 'p' && node.props.className === 'helper' && node.props.children.includes('Agreed terms and recovery records will appear here.')).length, 1);
@@ -142,4 +149,23 @@ test('the card stops recommending funding exactly where the controller starts re
     assert.equal(result.ok, ok, `${offset}: ${JSON.stringify(result).slice(0, 200)}`);
     if (ok) await w.seller.command({ type: 'review.cancel' }); else assert.equal(result.code, 'EXPIRED');
   }
+});
+
+test('a lagging chain timestamp cannot make the card advise funding where the controller refuses it', async t => {
+  // On an idle chain the finalized timestamp trails the clock the exchange checks its funding margin against.
+  const w = await world(t); await negotiate(w);
+  const accept = Number(w.seller.snapshot.trades[0].acceptBeforeSeconds);
+  w.chain.now = accept - 150;
+  for (const who of ['seller', 'buyer']) {
+    await w[who].command({ type: 'refresh' });
+    await until(() => w[who].snapshot.trades[0]?.chainTimeSeconds === String(w.chain.now));
+  }
+  w.chain.now = accept - 120; // 30 s pass with no new chain read; the snapshot is still fresh
+  for (const who of ['seller', 'buyer']) {
+    const snapshot = w[who].snapshot, trade = snapshot.trades[0];
+    const body = text(renderToStaticMarkup(createElement(LocalnetTradeStatus, { trade, sessions: snapshot.sessions, now: () => w.chain.now * 1000 })));
+    assert.ok(body.includes(copy('tradeStatus.nextTooLateToFund')), `${who}: ${body}`);
+  }
+  const result = await w.seller.command({ type: 'review.prepare', action: 'fund', tradeId: w.seller.snapshot.trades[0].id }, null);
+  assert.equal(result.ok, false); assert.equal(result.code, 'EXPIRED');
 });

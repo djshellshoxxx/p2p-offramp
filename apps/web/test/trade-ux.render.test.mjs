@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { deriveTradeStatus, TRADE_STATUSES } from '../../../packages/domain/index.ts';
+import { readFile } from 'node:fs/promises';
+import { deriveTradeStatus, TRADE_STATUSES, FUNDING_SUBMISSION_MARGIN_SECONDS, SELLER_FUNDING_CUTOFF_SECONDS } from '../../../packages/domain/index.ts';
 import { TradeStatusCard } from '../src/ui/trade/TradeStatusCard.tsx';
 import { TradeSummary } from '../src/ui/trade/TradeSummary.tsx';
 import { TradeGuide } from '../src/ui/guide/TradeGuide.tsx';
@@ -14,7 +15,7 @@ const text = html => html.replace(/<[^>]+>/g, ' ').replace(/&#x27;/g, "'").repla
 const card = view => renderToStaticMarkup(createElement(TradeStatusCard, { view, headingId: 'status-title' }));
 const source = key => sourceCatalog[key].source;
 const base = { role: 'buyer', negotiation: 'accepted', peerAcceptance: 'verified', chain: null, pendingActions: [],
-  chainTimeSeconds: '1700000000', acceptBeforeSeconds: '1700003600', escrowExpirySeconds: '1700086400' };
+  chainTimeSeconds: '1700000000', deviceTimeSeconds: null, acceptBeforeSeconds: '1700003600', escrowExpirySeconds: '1700086400' };
 const funded = { state: 'funded', finality: 'finalized', freshness: 'fresh' };
 
 function* inputs() {
@@ -140,10 +141,24 @@ test('summary shows both exact amounts, an exact effective price and the fee dis
   assert.doesNotMatch(html, /<button|<form|<input|href=/);
 });
 
-test('summary lock deadline matches the status card: min(acceptance deadline, expiry minus SELLER_FUNDING_CUTOFF_SECONDS)', () => {
+test('summary lock deadline matches the status card when the escrow expiry is the binding limit', () => {
   // Expiry is 1700086400; acceptBefore is later than expiry - 2700 (1700083700), so the earlier funding limit is shown.
   const body = text(summary({ review: review({ acceptBeforeSeconds: '1700085000' }), nowSeconds: '1700080100' }));
   assert.ok(body.includes(`${source('tradeSummary.acceptBy')} 1 h remaining`), body);
+});
+
+test('summary lock deadline stops at the funding margin when the acceptance deadline is the binding limit', () => {
+  // Localnet defaults: 900 s to accept, 3600 s escrow. The app refuses to fund in the last 120 s before acceptance.
+  const body = text(summary({ review: review({ acceptBeforeSeconds: '1700000900', escrowExpirySeconds: '1700003600' }), nowSeconds: '1700000000' }));
+  assert.ok(body.includes(`${source('tradeSummary.acceptBy')} 13 min remaining`), body);
+});
+
+test('copy that states funding limits follows the domain constants, and the UX spec quotes the too-late copy verbatim', async () => {
+  const stepFund = source('guide.stepFund');
+  assert.ok(stepFund.includes(`More than ${FUNDING_SUBMISSION_MARGIN_SECONDS / 60} minutes before the acceptance deadline`), stepFund);
+  assert.ok(stepFund.includes(`more than ${SELLER_FUNDING_CUTOFF_SECONDS / 60} minutes before the escrow expires`), stepFund);
+  const spec = (await readFile(new URL('../../../docs/ux/README.md', import.meta.url), 'utf8')).replace(/\s+/g, ' ');
+  assert.ok(spec.includes(source('tradeStatus.nextTooLateToFund')), 'docs/ux/README.md quotes tradeStatus.nextTooLateToFund');
 });
 
 test('summary labels a truncated price as rounded and never overstates it', () => {
