@@ -28,11 +28,18 @@ import { MAX_ESCROW_SECONDS, MIN_ESCROW_SECONDS } from './trade-terms.ts';
  */
 export const BUYER_PAYMENT_CUTOFF_SECONDS = MIN_ESCROW_SECONDS;
 /**
- * Funding is recommended only while more than this long remains before escrow expiry, so a buyer who sees the escrow
- * funded still has at least BUYER_PAYMENT_CUTOFF_SECONDS to pay. The contract itself accepts funding down to
- * MIN_ESCROW_SECONDS; this is display guidance, never an action gate.
+ * Display policy: the shortest payment window a buyer should get between funding and the payment cutoff. 15 minutes
+ * suits instant payment rails only; slower rails need longer escrow terms. It must not exceed the localnet default
+ * escrow length minus its acceptance window and the payment cutoff (3600 - 900 - 1800 = 900), or default trades would
+ * be told it is too late to fund before their acceptance deadline.
  */
-export const SELLER_FUNDING_CUTOFF_SECONDS = MIN_ESCROW_SECONDS + BUYER_PAYMENT_CUTOFF_SECONDS;
+export const BUYER_MIN_PAYMENT_WINDOW_SECONDS = 900;
+/**
+ * Funding is recommended only while more than this long remains before escrow expiry, so a buyer who sees the escrow
+ * funded still has more than BUYER_MIN_PAYMENT_WINDOW_SECONDS before the payment cutoff. The contract itself accepts
+ * funding down to MIN_ESCROW_SECONDS; this is display guidance, never an action gate.
+ */
+export const SELLER_FUNDING_CUTOFF_SECONDS = BUYER_PAYMENT_CUTOFF_SECONDS + BUYER_MIN_PAYMENT_WINDOW_SECONDS;
 
 /**
  * Latest recommended funding time: min(acceptBefore, expiry - SELLER_FUNDING_CUTOFF_SECONDS), as a canonical u64
@@ -214,9 +221,12 @@ function view(parsed: Parsed | null, draft: Draft): TradeStatusView {
     terminal, authorizes: false as const,
   });
 }
-/** False once the escrow is on the refund path or chain time has reached expiry: release can no longer happen. */
+/**
+ * False once the escrow is on the refund path or chain time has reached expiry: release can no longer happen. Also
+ * false when the app advises against funding, so the card never lists release checks next to "do not lock".
+ */
 function releasePossible(p: Parsed, draft: Draft): boolean {
-  if (draft.status === 'refund-available' || draft.progress?.path === 'refund') return false;
+  if (draft.status === 'refund-available' || draft.progress?.path === 'refund' || draft.nextAction === 'too-late-to-fund') return false;
   return !(p.time !== null && p.expiry !== null && p.time >= p.expiry);
 }
 function requirements(p: Parsed): ReleaseRequirement[] {
@@ -271,7 +281,7 @@ function derive(p: Parsed): Draft {
   const fundingClosed = known && ((p.acceptBefore !== null && p.time! >= p.acceptBefore) ||
     (p.expiry !== null && p.expiry - p.time! < BigInt(MIN_ESCROW_SECONDS)));
   const fundingNotOpen = known && p.expiry !== null && p.expiry - p.time! > BigInt(MAX_ESCROW_SECONDS);
-  // Still fundable on chain, but a buyer would not have BUYER_PAYMENT_CUTOFF_SECONDS left once funding is seen.
+  // Still fundable on chain, but a buyer would get at most BUYER_MIN_PAYMENT_WINDOW_SECONDS before the payment cutoff.
   const fundingTooLate = known && p.expiry !== null && p.expiry - p.time! <= BigInt(SELLER_FUNDING_CUTOFF_SECONDS);
   const expiredEvidence: TradeEvidence = chain?.finality === 'finalized' ? 'chain-finalized' : 'chain-provisional';
   if (p.peerAcceptance === 'invalid') return { status: 'indeterminate', reason: 'acceptance-invalid', evidence: 'none', nextAction: 'start-new-negotiation' };
@@ -281,20 +291,24 @@ function derive(p: Parsed): Draft {
       ? { status: 'indeterminate', reason: 'conflicting-records', evidence: 'none', nextAction: 'refresh' }
       : { status: 'cancelled', evidence: 'local', nextAction: 'start-new-negotiation' };
   }
+  // Any terms that can no longer be funded have expired, whatever the negotiation record says (verified acceptance,
+  // an open discussion, or no usable session at all). Rejected and cancelled negotiations were handled above.
+  if (fundingClosed) return { status: 'expired', evidence: expiredEvidence, nextAction: 'start-new-negotiation' };
   if (p.peerAcceptance === 'verified') {
-    if (fundingClosed) return { status: 'expired', evidence: expiredEvidence, nextAction: 'start-new-negotiation' };
+    // Too late to fund: no step is current, because the advice is to agree new deadlines rather than lock.
+    if (fundingTooLate) return { status: 'accepted', evidence: 'peer-signed', progress: null, nextAction: 'too-late-to-fund' };
     return { status: 'accepted', evidence: 'peer-signed', progress: { current: 'fund', path: 'release' },
-      nextAction: !known ? 'refresh' : fundingTooLate ? 'too-late-to-fund' : role === 'buyer' ? 'wait-for-funding' : fundingNotOpen ? 'wait-to-fund' : 'fund-escrow' };
+      nextAction: !known ? 'refresh' : role === 'buyer' ? 'wait-for-funding' : fundingNotOpen ? 'wait-to-fund' : 'fund-escrow' };
   }
   if (p.negotiation === 'none') return { status: 'indeterminate', reason: 'acceptance-unverified', evidence: 'none', nextAction: 'start-new-negotiation' };
-  // taken, offered or accepted-but-unverified: an agreement that can no longer be funded has expired.
-  if (fundingClosed) return { status: 'expired', evidence: expiredEvidence, nextAction: 'start-new-negotiation' };
+  // `accepted` was sent but bilateral acceptance is not verified yet. 'unknown' means it cannot be checked right now
+  // (for example a restored agreement awaiting its recheck): say so rather than call it a discussion.
+  if (p.negotiation === 'accepted' && p.peerAcceptance === 'unknown') return { status: 'indeterminate', reason: 'acceptance-unverified', evidence: 'none', nextAction: 'refresh' };
+  // An open discussion whose terms could only be funded too late: do not invite an offer or an acceptance.
+  if (fundingTooLate) return { status: 'proposed', evidence: 'local', progress: null, nextAction: 'too-late-to-fund' };
   const proposed = (nextAction: TradeNextAction): Draft => ({ status: 'proposed', evidence: 'local', nextAction, progress: { current: 'agree', path: 'release' } });
   if (p.negotiation === 'taken') return proposed(role === 'seller' ? 'send-offer' : 'wait-for-offer');
   if (p.negotiation === 'offered') return proposed(role === 'seller' ? 'wait-for-acceptance' : 'review-offer');
-  // `accepted` was sent but bilateral acceptance is not verified yet. 'unknown' means it cannot be checked right now
-  // (for example a restored agreement awaiting its recheck): say so rather than call it a discussion.
-  if (p.peerAcceptance === 'unknown') return { status: 'indeterminate', reason: 'acceptance-unverified', evidence: 'none', nextAction: 'refresh' };
   return proposed('refresh');
 }
 
