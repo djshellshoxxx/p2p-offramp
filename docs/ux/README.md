@@ -44,17 +44,22 @@ meaningful.
 1. Agree on terms → status *Offer under discussion*, then *Accepted, escrow not funded yet*; next step *Lock the crypto*.
 2. Fund escrow in the wallet → *Waiting for the chain to confirm* until the funding transaction is finalized.
 3. *Crypto locked in escrow*; next step *Check your own bank or payment account. Release only when the full agreed
-   amount has arrived.* Release requirements list shows the manual bank check as *Seller checks*.
+   amount has arrived.* Release requirements list shows the manual bank check as *Seller checks*. The seller may
+   release until the escrow expires.
 4. Release → *Waiting for the chain to confirm* → *Completed, crypto released* (chain evidence only).
-5. If the escrow expires first: *Escrow expired, refund available*; refund returns the crypto. If the buyer already
-   paid, the copy tells the seller to return the payment.
+5. If the escrow expires first: *Escrow expired, refund available* (no release checklist: release is impossible);
+   refund returns the crypto. After the refund the seller is told to return any payment the buyer made and that a
+   failed transfer may be held in the escrow for withdrawal. `refund()` is callable by anyone after expiry.
 
 ### 3.2 Buyer (money to crypto)
 
-1. Review the offer; accept only if every amount and deadline is right.
+1. Review the offer; accept only if every amount and deadline is right. The seller must lock the crypto before the
+   acceptance deadline, and only while 30 minutes to 7 days remain before escrow expiry (G16); otherwise the agreement
+   shows *Offer expired* or *wait to fund*.
 2. While the escrow is not funded: payment guidance *Buyer: do not send money now.*
-3. *Crypto locked in escrow* and chain time before expiry: *Pay the exact agreed amount using only the agreed payment
-   instructions, early enough for the seller to release before the escrow expires.*
+3. *Crypto locked in escrow* and at least `BUYER_PAYMENT_CUTOFF_SECONDS` (1800 s, the G16 minimum escrow duration)
+   before expiry on chain time: *Pay the exact agreed amount using only the agreed payment instructions...* Inside the
+   cutoff: *Do not pay now. Too little time is left...* The cutoff covers finalized-block lag and the seller's check.
 4. *Completed*: check the wallet and keep records. *Refunded*: if you paid, contact the seller; the app cannot recover it.
 
 ## 4. Trade status model
@@ -89,7 +94,13 @@ stateDiagram-v2
 ```
 
 Rule order (first match wins): invalid input → stale/unavailable chain → pending transactions → provisional result →
-released → refunded → funded (by chain time) → negotiation and acceptance. The model deliberately does **not**
+released → refunded → funded (by chain time and the buyer payment cutoff) → negotiation and acceptance, where any open
+negotiation expires once the G16 funding window has closed on chain time.
+
+Rendering rules: the *Buyer pays* step is never shown as done (it reads *Not checked by the app*), because the app
+cannot see fiat payments. The evidence line reads *the last confirmed chain read* rather than claiming confirmation.
+In the localnet build, freshness is re-checked every 5 s against the observation time, so a snapshot older than the
+controller's 60 s window reads as stale. The model deliberately does **not**
 represent *payment reported*, *payment verified* or *disputed*: the contract cannot observe fiat, and no dispute
 mechanism exists in this build.
 
@@ -103,7 +114,8 @@ Shown above the exact terms on every trade review (`apps/web/src/ui/trade/TradeS
 | The buyer sends to the seller | `fiatMinorUnits`, `fiatScale`, currency | Exact |
 | Price per 1 whole coin or token | `effectiveRate()` | bigint; truncated to fiat scale + 2 places; "Rounded down" note when inexact |
 | Fees | terms + BasicEscrow | No platform fee in these terms; the wallet shows network fees |
-| Offer must be accepted / refund possible | deadlines | Device-clock countdown (display only); chain decides |
+| Accept and lock in escrow before | `acceptBeforeSeconds` | Device-clock countdown (display only); chain decides |
+| The seller can release until | `escrowExpirySeconds` | Countdown plus "after that, only a refund to the seller" |
 
 Re-authorization on material change: terms are canonical and hashed; any change produces a new terms hash and requires
 new signatures from both people (existing negotiation machine). The summary never edits amounts.

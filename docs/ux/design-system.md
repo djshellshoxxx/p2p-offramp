@@ -33,7 +33,7 @@ Legacy aliases (`--surface`, `--text`, `--muted`, `--line`, `--accent`, `--warni
 | Component | File | Contract |
 |---|---|---|
 | `StatusBadge` | `ui/design/StatusBadge.tsx` | `tone` + `label`; decorative glyph is `aria-hidden`; colour never carries meaning alone |
-| `TradeStatusCard` | `ui/trade/TradeStatusCard.tsx` | Input is `deriveTradeStatus()` output only. Renders status, evidence, next step, buyer payment guidance, progress (`<ol>`, one `aria-current="step"`), release requirements. No controls. |
+| `TradeStatusCard` | `ui/trade/TradeStatusCard.tsx` | Input is `deriveTradeStatus()` output only. Renders status, evidence, next step, buyer payment guidance, progress (`<ol>`, one `aria-current="step"`; the pay step is never "done"), release requirements. Props `headingLevel`, `contextLabelId`. No controls. |
 | `TradeSummary` | `ui/trade/TradeSummary.tsx` | Plain-language rows over exact terms; effective price via `effectiveRate()`; invalid values show the fixed invalid notice, never the raw value |
 | `TradeGuide` | `ui/guide/TradeGuide.tsx` | Five steps, escrow does/does not, safety checklist. Teaching only. |
 | Copy maps | `ui/trade/trade-status-copy.ts` | Exhaustive `Record`s from domain enums to catalog keys: a new domain value is a compile error |
@@ -57,11 +57,12 @@ disabled actions explain why nearby.
 |---|---|---|
 | 1.4.1 Use of colour | Status badges and steps carry text and a glyph | `trade-ux.render.test.mjs` |
 | 1.4.3 / 1.4.11 Contrast | Token pairs computed | `design-tokens.test.mjs` |
-| 1.4.10 Reflow | Single-column grids, `overflow-wrap: anywhere` for addresses and amounts | 390 px screenshots (manual review) |
+| 1.4.10 Reflow | Single-column grids, `overflow-wrap: anywhere` for addresses and amounts; requirement rows wrap the badge above the text | 390 px screenshots (manual review) |
 | 2.4.7 / 2.4.11 Focus | `:focus-visible` ring token | CSS only; no automated browser check in this branch |
 | 2.5.8 Target size | `size-target-min` 44 px | `design-tokens.test.mjs` |
 | 3.3.4 Error prevention (financial) | Exact terms review before any acceptance; acceptance needs both signatures | Existing negotiation tests |
-| 4.1.3 Status messages | Existing `role="status"` notices; the status card is not a live region | Backlog: announce status transitions once |
+| 4.1.3 Status messages | The status badge sits in a `role="status"` region, so a changed label is announced once | `trade-ux.render.test.mjs` (markup only) |
+| 1.3.1 / 2.4.6 Headings | `TradeStatusCard` takes `headingLevel` (3 or 4); localnet passes 4 under the trade's h3; each card's region name includes its trade heading | `trade-ux.render.test.mjs` |
 | Forced colours / reduced motion | `@media (forced-colors: active)` and `(prefers-reduced-motion: reduce)` rules | CSS only |
 
 No automated axe or screen-reader run was made in this branch.

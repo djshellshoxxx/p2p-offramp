@@ -391,7 +391,7 @@
       "acceptance": "A testing-library test simulates a state change and checks that the same region node's text updates. A jest-axe pass. A manual NVDA and VoiceOver check announces 'Escrow funded' without moving focus. A grep finds no aria-live=assertive on routine updates.",
       "fetched": true,
       "verification": "supported",
-      "status": "Existing role=\"status\" notices; status card is intentionally not a live region (backlog: announce transitions once)"
+      "status": "Implemented: status badge in a role=\"status\" region announces changed labels once"
     },
     {
       "lane": "design-a11y",
