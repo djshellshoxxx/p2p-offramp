@@ -23,7 +23,7 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
-import { chainIdentity, checkCleanSource, checkToolchain, CLI_DEFAULT_DEPLOYMENT_ID, EVM_DIR, forgeEnv, forgeKey, hexToBytes, isDeploymentId, isMain, keccakHex, KitError, leaksPrivateRpc, parseSingleOptions, ROOT, rpcClient, SEPOLIA } from './lib.mjs';
+import { chainIdentity, checkCleanSource, CLI_DEFAULT_DEPLOYMENT_ID, EVM_DIR, forgeEnv, forgeKey, hexToBytes, isDeploymentId, isMain, keccakHex, KitError, leaksPrivateRpc, parseSingleOptions, ROOT, rpcClient, SEPOLIA, verifiedForgePath } from './lib.mjs';
 import { signedDeploymentIdentities } from './owner-release.mjs';
 import { checkPublicEndpoint, DEFAULT_REGISTRY_PATH, PENDING_FILE, recordDeployment, recordedDeploymentIds } from './record-deployment.mjs';
 import { clearForgeCache, recordedTransactions } from './send.mjs';
@@ -46,7 +46,8 @@ function deployerAddress(keyHex) {
  * Persisting an attempt BEFORE Forge consumes nonce makes an absent/unreadable record an unknown outcome,
  * never permission to create another contract. Only native transaction reconciliation clears the guard.
  */
-export async function broadcastPreparedDeployment({ env, rpc, from, outDir, broadcastDir, deploymentId, runForge = run }) {
+export async function broadcastPreparedDeployment({ env, rpc, from, outDir, broadcastDir, deploymentId, runForge = run, forgePath }) {
+  const forgeBin = forgePath ?? (runForge === run ? await verifiedForgePath(env) : 'forge');
   const nonce = BigInt(await rpc('eth_getTransactionCount', [from, 'pending'])).toString();
   const named = deploymentId === undefined ? {} : { deploymentId };
   const attempt = { format: 'p2p-offramp/deployment-attempt/v1', state: 'broadcast-unknown',
@@ -64,7 +65,7 @@ export async function broadcastPreparedDeployment({ env, rpc, from, outDir, broa
   const dir = broadcastDir ?? await mkdtemp(resolve(tmpdir(), 'p2p-sepolia-deploy-'));
   try {
     try {
-      await runForge('forge', ['script', 'script/DeployBasicEscrow.s.sol:DeployBasicEscrow', '--rpc-url', 'sepolia', '--broadcast', '--slow'],
+      await runForge(forgeBin, ['script', 'script/DeployBasicEscrow.s.sol:DeployBasicEscrow', '--rpc-url', 'sepolia', '--broadcast', '--slow'],
         { cwd: EVM_DIR, env: forgeEnv(env, { SEPOLIA_DEPLOYER_PRIVATE_KEY: forgeKey(env.SEPOLIA_DEPLOYER_PRIVATE_KEY),
           FOUNDRY_OFFLINE: 'true', FOUNDRY_BROADCAST: dir }), maxBuffer: 16 * 1024 * 1024 });
     } catch { /* A CREATE may already have left the account. The durable attempt guard stays. */ }
@@ -99,9 +100,9 @@ export async function deploy({ env = process.env, publicEndpoint, deploymentId, 
   const balance = BigInt(await rpc('eth_getBalance', [from, 'latest']));
   if (balance < minBalanceWei) fail('DEPLOYER_UNFUNDED');
   await checkCleanSource(root);
-  await checkToolchain(env);
-  try { await run('forge', ['build'], { cwd: EVM_DIR, env: forgeEnv(env, { FOUNDRY_OFFLINE: 'true' }) }); } catch { fail('BUILD_FAILED'); }
-  const created = await broadcastPreparedDeployment({ env, rpc, from, outDir, broadcastDir, deploymentId });
+  const forgePath = await verifiedForgePath(env);
+  try { await run(forgePath, ['build'], { cwd: EVM_DIR, env: forgeEnv(env, { FOUNDRY_OFFLINE: 'true' }) }); } catch { fail('BUILD_FAILED'); }
+  const created = await broadcastPreparedDeployment({ env, rpc, from, outDir, broadcastDir, deploymentId, forgePath });
   const tx = created.hash, address = typeof created.contractAddress === 'string' ? created.contractAddress.toLowerCase() : null;
   // From here a contract may exist on chain: every failure names it, and the marker blocks a second deployment.
   try {
