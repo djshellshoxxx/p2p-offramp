@@ -1,0 +1,61 @@
+# Release readiness: first-time trader UX increment (2026-12-16)
+
+Scope: branch `nodata/gifted-cerf-5w0ukw`, draft PR #321. This change is display-only. It enables no trading, signing,
+funding, network access or telemetry. `ReleaseEnabled=0` is unchanged. Escrow contracts, the Solana program, signing and
+key handling are untouched.
+
+## Verdicts
+
+| Question | Verdict | Why |
+|---|---|---|
+| Merge this PR into `main` after human review | **CONDITIONAL GO** | All local gates and the previous head's CI pass; independent AI review findings fixed and re-verified. Needs the owner's review: no human has reviewed it, and merging is not authorized by this session. |
+| Ship real-funds trading to users | **NO-GO** | Trading is disabled by design. There has been no professional audit, no human usability testing, no dispute process, and no measured performance or screen-reader evidence. |
+
+## Readiness matrix
+
+| Area | State | Evidence | Remaining |
+|---|---|---|---|
+| Trade status derivation (domain) | Done | `packages/domain/test/trade-status.test.mjs`: 21 tests, including a property sweep of more than 10,000 combinations, boundaries for the payment cutoff and the G16 funding window, hostile input, and model drift | Per-step states emitted by the domain (the UI enforces the pay-step rule today) |
+| Exact effective rate | Done | `exchange-rate.test.mjs`: 4 tests, including a 3000-case property check that the price is never overstated | Market reference rate: out of scope, there is no price feed by design |
+| Design tokens and CSS | Done | `design-tokens.test.mjs`: drift, AA contrast, 4 px grid, 44 px targets; `test:build-policy` 76/76 | Automated axe and forced-colors checks in a browser |
+| First-time guide (Home) | Done | `trade-ux.render.test.mjs`; screenshots | Moderated usability test |
+| Plain-language trade summary | Done | Render tests; `trade-terms-review.render.test.mjs` | Collapsing technical IDs into one disclosure |
+| Status card | Done | Render sweep over every reachable status: no controls, one current step, pay step never done | Screen-reader pass |
+| Localnet status integration | Done | `localnet-trade-status.test.mjs`, `localnet-resumption-ui.test.mjs`; CI `local-trade` and `local-evm` green on the pre-remediation head | CI on the remediated head |
+| Navigation target (Home / Marketplace / My trades / Wallet / Settings) | Not started | — | Needs trading enabled; changes the shell and browser gates |
+| Dispute specification | Not started | The copy avoids implying recovery | Product and legal review first |
+| Performance (LCP, INP, CLS) | Not measured | — | Lab run against the demo build |
+| UX research matrix | Done | 58 findings: 47 supported, 11 partially supported with corrections; no human participants | Moderated tests for the participant criteria |
+
+## Checks run on this branch
+
+| Check | Result |
+|---|---|
+| `npm test` (after remediation) | 3001 tests: 3000 passed, 0 failed, 1 skipped (already skipped before) |
+| `npm run build`, `build:demo` | Pass |
+| `npm run test:build-policy` | 76/76 |
+| `check:boundaries` | PASS (297 files) |
+| `check:docs`, `check:specs`, `test:tooling` | Pass (run before remediation; the remediation touched no files they check) |
+| `check:governance` | Fails with `SHALLOW_HISTORY`: the container clone is shallow, not a code issue |
+| Localnet and Solana browser gates | Not run locally (no anvil or foundry here); CI `local-trade`, `local-evm` and `browser` passed on head `26559a4` |
+| Independent review | AI review in 3 lenses, each followed by an adversarial verifier: 34 findings in total, 28 confirmed (some reported by more than one lens). All confirmed defects were fixed in `a144b06` and the commits after it. The last fix shows the escrow time left on the status card, computed from chain time. A separate workflow then re-verified the fixes. Three unconfirmed but cheap items were also fixed: an exhaustive chain-reason map, the proof-jobs fixture's tokens import, and the localnet wiring test. This is not a professional audit. |
+
+## Completion (scope of this mission, by deliverable)
+
+Completion is counted by deliverables, not by effort: done / total in each group.
+
+- Engineering deliverables (status presenter, rate, tokens, guide, summary, status card, localnet wiring, fixtures): 8/8.
+- Documentation deliverables asked for: research report and matrix, UX spec, information architecture, journeys, state
+  diagram, machine-readable states, tokens doc, component doc, control guidelines, accessibility requirements, financial
+  review spec, error guidelines, dispute note, release readiness: 14/16. Not delivered: module contracts and a test
+  qualification matrix as separate documents; this file and the design-system doc cover them only in part.
+- Mission UX targets: 5/9. Done: status, review, controls, tokens, accessibility basics. Not done: full navigation,
+  wallet area, dispute flow, measured performance.
+
+## Known risks carried forward
+
+- The buyer payment cutoff (1800 s) is a policy choice equal to the G16 minimum escrow duration. Slow payment rails need
+  a longer cutoff or a per-method setting.
+- Device-clock countdowns in the summary are for display only; the chain decides.
+- The localnet status card re-checks freshness every 5 s. The controller's action gates are unchanged and remain the
+  only authority.

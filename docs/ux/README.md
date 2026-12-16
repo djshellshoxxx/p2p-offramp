@@ -97,7 +97,7 @@ Rule order (first match wins): invalid input → stale/unavailable chain → pen
 released → refunded → funded (by chain time and the buyer payment cutoff) → negotiation and acceptance, where any open
 negotiation expires once the G16 funding window has closed on chain time.
 
-Rendering rules: the *Buyer pays* step is never shown as done (it reads *Not checked by the app*), because the app
+Rendering rules: while the escrow is active, the card shows the time left before expiry, computed from the last chain read (never the device clock). The *Buyer pays* step is never shown as done (it reads *Not checked by the app*), because the app
 cannot see fiat payments. The evidence line reads *the last confirmed chain read* rather than claiming confirmation.
 In the localnet build, freshness is re-checked every 5 s against the observation time, so a snapshot older than the
 controller's 60 s window reads as stale. The model deliberately does **not**
