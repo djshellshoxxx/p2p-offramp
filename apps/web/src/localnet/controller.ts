@@ -42,6 +42,14 @@ const bindingOf = (reviewed: ReviewedEvmTerms): TradeBinding => ({ chain: 'evm',
 const expectedOf = (reviewed: ReviewedEvmTerms) => ({ seller: reviewed.seller, buyer: reviewed.buyer, asset: reviewed.asset.address ?? ZERO,
   amountBaseUnits: reviewed.amountBaseUnits, expirySeconds: reviewed.escrowExpirySeconds });
 const pending = (intent: Intent): boolean => !['finalized', 'failed', 'expired', 'replaced'].includes(intent.state);
+/**
+ * Snapshot gate for funding, approval and resume: the same G16 rule (`checkFundingWindow`) that resume and the spending
+ * preflight enforce, upper bound included, so the UI never offers an action that those checks would refuse.
+ */
+function insideFundingWindow(reviewed: ReviewedEvmTerms, chainTimeSeconds: string): boolean {
+  try { checkFundingWindow(reviewed.acceptBeforeSeconds, reviewed.escrowExpirySeconds, chainTimeSeconds); return true; }
+  catch (error) { if (error instanceof TermsError) return false; throw error; }
+}
 
 interface Trade {
   readonly recordId: string; readonly bytes: Uint8Array; readonly reviewed: ReviewedEvmTerms; readonly role: 'seller' | 'buyer';
@@ -137,8 +145,7 @@ export class LocalnetController {
       const seller = trade.role === 'seller' && account === r.seller;
       const ownWallet = account === r[trade.role];
       const clear = !intents.some(pending);
-      const fundingWindow = trade.chainTimestamp !== null && BigInt(trade.chainTimestamp) < BigInt(r.acceptBeforeSeconds) &&
-        BigInt(r.escrowExpirySeconds) - BigInt(trade.chainTimestamp) >= 1800n;
+      const fundingWindow = trade.chainTimestamp !== null && insideFundingWindow(r, trade.chainTimestamp);
       const admission = seller && fresh && clear && fundingWindow && trade.state === 'absent' && trade.acceptance === 'both-verified' && trade.sessionId !== null &&
         (!trade.restored || trade.resumption === 'ready');
       const approval = r.asset.kind === 'erc20' && trade.tokenState ? { token: r.asset.address!, spender: r.deployment.address,

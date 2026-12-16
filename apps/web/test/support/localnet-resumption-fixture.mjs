@@ -60,7 +60,8 @@ export async function world(t) {
   network.deployments[0].runtime.keccak256 = runtime;
   const registryJson = JSON.stringify(raw), config = await parseLocalnetConfig(localnetConfigDocument({ registryJson,
     registrySha256: createHash('sha256').update(registryJson).digest('hex'), escrowLayouts: { [runtime]: 'canonical-get-trade-v1' }, relayUrl: 'ws://127.0.0.1:18501/' }));
-  const chain = { now: 1_800_000_000, chainId: '0x7a69', code, codes: new Map(), escrows: new Map(), counts: { signatures: 0, sends: 0, connects: 0 }, hold: null };
+  // `now` is the device clock; `lag` is how many seconds the latest block's timestamp trails it (a quiet node mines no new block).
+  const chain = { now: 1_800_000_000, lag: 0, chainId: '0x7a69', code, codes: new Map(), escrows: new Map(), counts: { signatures: 0, sends: 0, connects: 0 }, hold: null };
   const accounts = KEYS.map(privateKeyToAccount), addresses = accounts.map(account => account.address.toLowerCase()), hub = relay(), parties = [];
   async function party(index, store = memoryStore()) {
     const listeners = new Map(), state = { account: addresses[index] }, calls = [];
@@ -76,7 +77,7 @@ export async function world(t) {
         if (method === 'eth_chainId') return chain.chainId;
         if (method === 'eth_getBlockByNumber') return params[0] === '0x0'
           ? { number: '0x0', hash: network.genesisHash, timestamp: '0x1' }
-          : { number: '0x10', hash: `0x${'12'.repeat(32)}`, timestamp: `0x${chain.now.toString(16)}`, transactions: [] };
+          : { number: '0x10', hash: `0x${'12'.repeat(32)}`, timestamp: `0x${(chain.now - chain.lag).toString(16)}`, transactions: [] };
         if (method === 'eth_getCode') return params[0] === network.deployments[0].address ? chain.code : chain.codes.get(params[0]) ?? '0x';
         if (method === 'eth_call') return chain.escrows.get(params[0].data.slice(10)) ?? `0x${'0'.repeat(384)}`;
         if (method === 'eth_blockNumber') return '0x10';
@@ -117,7 +118,7 @@ export async function world(t) {
   for (const owner of [seller, buyer]) { await owner.command({ type: 'profile.create', passphrase: PASS }); await owner.command({ type: 'wallet.connect' }); }
   return { chain, addresses, seller, buyer, party, hub, config };
 }
-export async function negotiate(w, { complete = true } = {}) {
+export async function negotiate(w, { complete = true, offer = {} } = {}) {
   const { seller, buyer } = w;
   await seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '1000', currency: 'USD' });
   await until(() => buyer.snapshot.ads.length === 1);
@@ -125,7 +126,7 @@ export async function negotiate(w, { complete = true } = {}) {
   await until(() => seller.snapshot.sessions.length === 1);
   const sessionId = seller.snapshot.sessions[0].id;
   await seller.command({ type: 'session.select', sessionId });
-  await seller.command({ type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits: '1000', fiatScale: 2, paymentInstructions: 'Synthetic confidential payment instructions' });
+  await seller.command({ type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits: '1000', fiatScale: 2, paymentInstructions: 'Synthetic confidential payment instructions', ...offer });
   await seller.command({ type: 'review.confirm', reviewId: seller.snapshot.review.id });
   const id = seller.snapshot.trades[0].id;
   await until(() => buyer.snapshot.trades[0]?.peerAcceptance === 'seller-verified');
