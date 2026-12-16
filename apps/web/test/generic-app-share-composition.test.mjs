@@ -18,6 +18,7 @@ const words = node => Array.isArray(node) ? node.map(words).join('') : typeof no
 const inert = names => names.map(name => `export function ${name}() { return null; }`).join('\n');
 const replacements = new Map([
   [localPath('../src/ui/app.css'), ''],
+  [localPath('../src/ui/design/tokens.css'), ''],
   [localPath('../src/app-services.ts'), 'export const startAppServices = () => globalThis.ports.unexpected("startup");'],
   [localPath('../src/diagnostics.ts'), 'export const createLocalDiagnostics = () => null;'],
   [localPath('../src/trade/review-controller.ts'), 'export const noApprovedRegistry = () => null; export const createTradeReviewController = () => ({});'],

@@ -1,5 +1,6 @@
 import { lazy, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
+import './ui/design/tokens.css';
 import './ui/app.css';
 
 const entryModuleUrl = import.meta.url;

@@ -81,7 +81,10 @@ test('deadline boundaries: one second before, at, and after the acceptance deadl
   assert.ok(at.includes('1 d remaining (Unix seconds: 1700086400 )'), 'escrow expiry still counts down');
   assert.ok(at.includes(t.blockedExpired));
   const after = text(render({ review: review(), nowSeconds: '1700086400' }));
-  assert.equal((after.match(/Expired/g) ?? []).length, 2);
+  // The plain-language summary repeats both deadlines; the exact terms list must show both as expired too.
+  const [summaryPart, exactPart] = after.split(' Exact terms ');
+  assert.equal((exactPart.match(/Expired/g) ?? []).length, 2);
+  assert.equal((summaryPart.match(/Expired/g) ?? []).length, 2);
   assert.equal(acceptanceExpired(review(), '1699999999'), false);
   assert.equal(acceptanceExpired(review(), '1700000000'), true);
   assert.ok(text(render({ review: review() })).includes(t.clockNote));

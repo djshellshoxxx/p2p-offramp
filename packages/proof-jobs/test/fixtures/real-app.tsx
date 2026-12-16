@@ -9,6 +9,7 @@ import {createPublicResourceRunner,type ResourceRunner,type ResourceWorkerPort} 
 import type {ResourceBudget} from '../../src/budget.ts';
 import type {ProofWorkerCommand} from '../../src/protocol.ts';
 import resourceWorkerUrl from '../../worker/public-resource.worker.ts?worker&url';
+import '../../../../apps/web/src/ui/design/tokens.css';
 import '../../../../apps/web/src/ui/app.css';
 
 declare global {interface Window {__t87NativeResourceExit:(url:string)=>Promise<void>;}}

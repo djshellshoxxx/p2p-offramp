@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { verifyRelease } from '../../packages/security/index.ts';
 import { createDiagnostics } from '../../packages/diagnostics/index.ts';
 import { DiagnosticsPanel } from '../../apps/web/src/ui/DiagnosticsPanel.tsx';
+import '../../apps/web/src/ui/design/tokens.css';
 import '../../apps/web/src/ui/app.css';
 export async function mountDiagnosticsFixture(corpus) {
   let current = true;

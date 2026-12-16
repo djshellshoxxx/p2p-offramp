@@ -1,11 +1,12 @@
 /** Explicit localnet journey; the build policy excludes this subtree from ordinary artifacts. */
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { MAX_BACKUP_BYTES } from '../../../../packages/schemas/index.ts';
 import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
 import { createLocalnetClient } from './client.ts';
 import { LOCALNET_BANNER, loadInjectedLocalnetConfig, type LocalnetConfig } from './config.ts';
 import type { LocalnetClient, LocalnetResult, LocalnetSnapshot, LocalnetTradeView } from './protocol.ts';
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
+import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
 import './localnet.css';
 
 type Send = (command: LocalnetUiCommand) => Promise<LocalnetResult | undefined>;
@@ -143,14 +144,15 @@ function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: 
   </section>;
 }
 
-function Trade({ trade, busy, send }: { trade: LocalnetTradeView; busy: boolean; send: Send }) {
+// `status` is rendered by the caller so this function stays free of module references (see localnet-resumption-ui.test.mjs).
+function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: boolean; send: Send; status?: ReactNode }) {
   const [fiatReceived, setFiatReceived] = useState(false), [text, setText] = useState('');
   const prepare = (action: 'approve' | 'fund' | 'release' | 'refund') => {
     const confirmed = fiatReceived; setFiatReceived(false);
     void send({ type: 'review.prepare', action, tradeId: trade.id, ...(action === 'release' ? { fiatReceiptConfirmed: confirmed } : {}) });
   };
   return <article className="panel" data-trade-id={trade.id}>
-    <h3>{trade.role === 'seller' ? 'Your sale' : 'Your purchase'} · <span data-testid="chain-state">{trade.chainState ?? 'unverified'}</span></h3>
+    <h3 id={`trade-title-${trade.id}`}>{trade.role === 'seller' ? 'Your sale' : 'Your purchase'} · <span data-testid="chain-state">{trade.chainState ?? 'unverified'}</span></h3>
     <p className="helper">Trade <code>{trade.id}</code>{trade.restored ? ' · Restored profile' : ''}</p>
     <dl className="localnet-facts">
       <dt>Asset and amount</dt><dd>{trade.amountBaseUnits} base units · {trade.assetId}</dd>
@@ -161,6 +163,7 @@ function Trade({ trade, busy, send }: { trade: LocalnetTradeView; busy: boolean;
       <dt>Refund deadline</dt><dd>{trade.escrowExpirySeconds} Unix seconds</dd>
       <dt>Peer acceptance</dt><dd>{trade.peerAcceptance}</dd>
     </dl>
+    {status}
     <h4>Private payment instructions</h4><p className="localnet-preserve" data-testid="payment-instructions">{trade.paymentInstructions}</p>
     {trade.restored && trade.chainState === 'absent' && <section aria-label="Resume saved trade">
       <p>Recheck this saved agreement before preparing a transaction. Resuming verifies the original wallet acceptances; it does not ask your peer to sign again or send a transaction.</p>
@@ -269,9 +272,14 @@ export function LocalnetRoot() {
         </section>}
         <Market config={config} snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
         <Sessions snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
-        <section aria-labelledby="trades-title"><h2 id="trades-title">Your trades</h2>{snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}{snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy || Boolean(review)} send={send} />)}</section>
+        <TradeList snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
       </div>}
       <BackupPanel key={`backup:${snapshot.profileId ?? 'locked'}`} unlocked={unlocked} busy={busy} send={send} />
     </>}
   </main>;
+}
+
+/** Every trade gets its own display-only status card, derived from the session list and the clock at render time. */
+function TradeList({ snapshot, busy, send, now }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send; now?: () => number }) {
+  return <section aria-labelledby="trades-title"><h2 id="trades-title">Your trades</h2>{snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}{snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} status={<LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now} />} />)}</section>;
 }
