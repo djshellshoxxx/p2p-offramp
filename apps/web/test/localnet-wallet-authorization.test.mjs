@@ -1,0 +1,53 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createLocalnetWalletBridge } from '../src/localnet/wallet-bridge.ts';
+
+const account = '0x' + '11'.repeat(20);
+const sign = type => ({ method: 'eth_signTypedData_v4', params: [account, JSON.stringify({ primaryType: type })] });
+const first = sign('TradeTerms'), second = sign('PeerAcceptance');
+const send = { method: 'eth_sendTransaction', params: [{ from: account, to: '0x' + '22'.repeat(20),
+  data: '0x12345678', value: '0x1', nonce: '0x0', chainId: '0x7a69' }] };
+const review = (action, walletRequests, expiresAtMs = 50) => ({ id: '11'.repeat(16), action, walletRequests, expiresAtMs, fields: [] });
+
+test('a localnet review grants the prompt type for its action and at most one transaction', () => {
+  for (const candidate of [review('offer', [send]), review('accept', [first, send]), review('fund', [first]),
+    review('approve', [send, send]), review('other', [send]), review('fund', [send], NaN)]) {
+    const bridge = createLocalnetWalletBridge({ request: assert.fail }, () => 0);
+    assert.throws(() => bridge.beginReview(candidate), { code: 4100 });
+  }
+});
+
+test('wallet rejection ends the two-signature sequence and preserves the provider error', async () => {
+  const error = Object.assign(new Error('User declined'), { code: 4001 });
+  let calls = 0;
+  const bridge = createLocalnetWalletBridge({ async request() { calls++; throw error; } }, () => 0);
+  bridge.beginReview(review('offer', [first, second]));
+  await assert.rejects(bridge.request(first), e => e === error);
+  await assert.rejects(bridge.request(second), { code: 4100 });
+  assert.equal(calls, 1);
+});
+
+test('discard late signatures on expiry or review closure, retaining the prompt slot until settlement', async () => {
+  for (const close of [false, true]) {
+    let now = 0;
+    const wait = Promise.withResolvers();
+    const bridge = createLocalnetWalletBridge({ request: () => wait.promise }, () => now);
+    const end = bridge.beginReview(review('accept', [first, second]));
+    const signing = bridge.request(first);
+    if (close) end(); else now = 50;
+    assert.throws(() => bridge.beginConnect(), { code: 4100 });
+    wait.resolve('signature');
+    await assert.rejects(signing, { code: 4100 });
+    now = 0;
+    await assert.rejects(bridge.request(second), { code: 4100 });
+  }
+});
+
+test('a transaction already handed to the wallet retains its hash past the prompt deadline', async () => {
+  let now = 0;
+  const hash = '0x' + 'aa'.repeat(32);
+  const bridge = createLocalnetWalletBridge({ async request() { now = 51; return hash; } }, () => now);
+  bridge.beginReview(review('fund', [send]));
+  assert.equal(await bridge.request(send), hash);
+  await assert.rejects(bridge.request(send), { code: 4100 });
+});
