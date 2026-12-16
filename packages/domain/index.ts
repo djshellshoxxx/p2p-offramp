@@ -16,3 +16,8 @@ export type { ObservationDispatcher, ObservationDispatcherOptions, ContextHintPu
 export type { PrivacyEndpointConfiguration, PrivacyEndpointSnapshot, PrivacyEndpointPort, PrivacyEndpointOrigin, PrivacyEndpointDetails } from './src/privacy-view.ts';
 export { buildTradeDraftDocument, draftDefaultsFromReviewed } from './src/trade-draft.ts';
 export type { TradeDraftBuildOptions, TradeDraftBuildResult } from './src/trade-draft.ts';
+export { deriveTradeStatus, TRADE_STATUSES, TRADE_PROGRESS_STEPS, TRADE_STATUS_MODEL } from './src/trade-status.ts';
+export type { TradeStatus, TradeStatusView, TradeStatusInput, TradeStatusReason, TradeNextAction, TradeEvidence, TradeProgress, TradeProgressStep,
+  PaymentGuidance, ReleaseRequirement, ReleaseRequirementId, NegotiationState, PeerAcceptance, ChainObservationInput, PendingAction } from './src/trade-status.ts';
+export { effectiveRate, MAX_RATE_DECIMALS, MAX_FIAT_SCALE_FOR_RATE } from './src/exchange-rate.ts';
+export type { RateInput, EffectiveRate, RateResult } from './src/exchange-rate.ts';
