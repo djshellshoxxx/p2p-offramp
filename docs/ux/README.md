@@ -43,8 +43,12 @@ meaningful.
 
 1. Agree on terms → status *Offer under discussion*, then *Accepted, escrow not funded yet*; next step *Lock the crypto*.
    Locking is recommended only before `recommendedFundingDeadline()` = min(acceptance deadline, escrow expiry −
-   `SELLER_FUNDING_CUTOFF_SECONDS` (3600 s)), so a buyer who sees the escrow funded still has the full payment cutoff.
-   After that, both people see *Too late to lock the crypto* (display guidance only; the contract still decides).
+   `SELLER_FUNDING_CUTOFF_SECONDS`). That cutoff is 2700 s: the buyer's 1800 s payment cutoff plus
+   `BUYER_MIN_PAYMENT_WINDOW_SECONDS` (900 s), so a buyer who sees the escrow funded still has more than 15 minutes to
+   pay. After that, both people are told *Too little time is left before the escrow would expire for the buyer to pay
+   and the seller to release. Do not lock crypto or pay for this agreement. Agree new deadlines instead.* No step is
+   marked current and no release checks are listed. This is display guidance only; the contract still decides. The
+   localnet defaults (900 s to accept, 3600 s escrow) never reach this window before the acceptance deadline.
 2. Fund escrow in the wallet → *Waiting for the chain to confirm* until the funding transaction is finalized.
 3. *Crypto locked in escrow*; next step *Check your own bank or payment account. Release only when the full agreed
    amount has arrived.* Release requirements list shows the manual bank check as *Seller checks*. The seller may
@@ -58,7 +62,9 @@ meaningful.
 
 1. Review the offer; accept only if every amount and deadline is right. The seller must lock the crypto before the
    acceptance deadline, and only while 30 minutes to 7 days remain before escrow expiry (G16); otherwise the agreement
-   shows *Offer expired*, *wait to fund* (more than 7 days left) or *too late to fund* (1 hour or less left).
+   shows *Offer expired*. While the seller can still lock, the buyer is told to wait for funding and not to pay. The
+   seller is told to wait when more than 7 days remain, and both are told it is too late to lock when 45 minutes or
+   less remain. An open offer in that last window does not invite acceptance either.
 2. While the escrow is not funded: payment guidance *Buyer: do not send money now.*
 3. *Crypto locked in escrow* and at least `BUYER_PAYMENT_CUTOFF_SECONDS` (1800 s, the G16 minimum escrow duration)
    before expiry on chain time: *Pay the exact agreed amount using only the agreed payment instructions...* Inside the
@@ -99,13 +105,15 @@ stateDiagram-v2
 Rule order (first match wins): invalid input → stale/unavailable chain → pending transactions → provisional result →
 released → refunded → funded (by chain time and the buyer payment cutoff) → negotiation and acceptance, where any open
 negotiation expires once the G16 funding window has closed on chain time. An accepted negotiation whose counterparty
-acceptance cannot be verified yet reads as *status unknown* (refresh), never as an open discussion. Release checks are
-listed only while a release is still possible (not after expiry, on the refund path, or in a terminal state).
+acceptance cannot be verified yet reads as *status unknown* (refresh), never as an open discussion. Terms with no
+usable negotiation record (for example a restored agreement that cannot resume) still expire once the window closes.
+Release checks are listed only while a release is still possible: not after expiry, on the refund path, in a terminal
+state, or when the advice is not to lock.
 
 Rendering rules: while the escrow is active, the card shows the time left before expiry, computed from the last chain read (never the device clock). The *Buyer pays* step is never shown as done (it reads *Not checked by the app*), because the app
 cannot see fiat payments. The evidence line reads *the last confirmed chain read* rather than claiming confirmation.
-In the localnet build, `LocalnetTradeStatus` derives the card from the device clock at render time and re-renders
-every 5 s, so a snapshot older than the controller's 60 s window reads as stale on its first render. Each card's
+In the localnet build, `TradeList` gives every trade a `LocalnetTradeStatus` card, which derives the status from the
+device clock at render time and re-renders every 5 s, so a snapshot older than the controller's 60 s window reads as stale on its first render. Each card's
 heading carries the trade's short id so screen-reader landmarks stay unique. The model deliberately does **not**
 represent *payment reported*, *payment verified* or *disputed*: the contract cannot observe fiat, and no dispute
 mechanism exists in this build.
@@ -120,7 +128,7 @@ Shown above the exact terms on every trade review (`apps/web/src/ui/trade/TradeS
 | The buyer sends to the seller | `fiatMinorUnits`, `fiatScale`, currency | Exact |
 | Price per 1 whole coin or token | `effectiveRate()` | bigint; truncated to fiat scale + 2 places; "Rounded down" note when inexact |
 | Fees | terms + BasicEscrow | No platform fee in these terms; the wallet shows network fees |
-| Accept and lock in escrow before | `recommendedFundingDeadline(acceptBeforeSeconds, escrowExpirySeconds)` | min(acceptance deadline, expiry − 3600 s); device-clock countdown (display only); chain decides |
+| Accept and lock in escrow before | `recommendedFundingDeadline(acceptBeforeSeconds, escrowExpirySeconds)` | min(acceptance deadline, expiry − 2700 s); device-clock countdown (display only); chain decides |
 | The seller can release until | `escrowExpirySeconds` | Countdown plus "after that, only a refund to the seller" |
 
 Re-authorization on material change: terms are canonical and hashed; any change produces a new terms hash and requires

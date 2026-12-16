@@ -15,13 +15,13 @@ key handling are untouched.
 
 | Area | State | Evidence | Remaining |
 |---|---|---|---|
-| Trade status derivation (domain) | Done | `packages/domain/test/trade-status.test.mjs`: 24 tests, including a property sweep of more than 10,000 combinations, boundaries for the payment cutoff, the 3600 s funding recommendation and the G16 funding window, hostile input, and model drift | Per-step states emitted by the domain (the UI enforces the pay-step rule today) |
+| Trade status derivation (domain) | Done | `packages/domain/test/trade-status.test.mjs`: 27 tests, including a property sweep of more than 10,000 combinations, boundaries for the payment cutoff, the 2700 s funding recommendation (with a sweep of the localnet default acceptance window) and the G16 funding window, hostile input, and model drift | Per-step states emitted by the domain (the UI enforces the pay-step rule today) |
 | Exact effective rate | Done | `exchange-rate.test.mjs`: 4 tests, including a 3000-case property check that the price is never overstated | Market reference rate: out of scope, there is no price feed by design |
 | Design tokens and CSS | Done | `design-tokens.test.mjs`: drift, AA contrast, 4 px grid, 44 px targets; `test:build-policy` 76/76 | Automated axe and forced-colors checks in a browser |
 | First-time guide (Home) | Done | `trade-ux.render.test.mjs`; screenshots | Moderated usability test |
 | Plain-language trade summary | Done | Render tests; `trade-terms-review.render.test.mjs` | Collapsing technical IDs into one disclosure |
 | Status card | Done | Render sweep over every reachable status: no controls, one current step, pay step never done | Screen-reader pass |
-| Localnet status integration | Done | `localnet-trade-status.test.mjs`, `localnet-trade-status-card.render.test.mjs`, `localnet-resumption-ui.test.mjs`; CI `local-trade`, `local-evm` and `browser` green on `26559a4` | CI on the second-remediation head |
+| Localnet status integration | Done | `localnet-trade-status.test.mjs`, `localnet-trade-status-card.render.test.mjs`, `localnet-trade-status-wiring.test.mjs` (list wiring, 5 s refresh timer, a default trade through the real controller; each checked by mutation), `localnet-resumption-ui.test.mjs`; CI `local-trade`, `local-evm` and `browser` green on `26559a4` | CI on the latest head; a browser assertion on the card text |
 | Navigation target (Home / Marketplace / My trades / Wallet / Settings) | Not started | — | Needs trading enabled; changes the shell and browser gates |
 | Dispute specification | Not started | The copy avoids implying recovery | Product and legal review first |
 | Performance (LCP, INP, CLS) | Not measured | — | Lab run against the demo build |
@@ -31,17 +31,18 @@ key handling are untouched.
 
 | Check | Result |
 |---|---|
-| `npm test` (after the second remediation) | 3008 tests: 3007 passed, 0 failed, 1 skipped (already skipped before). Baseline before this branch: 2953 tests, 2952 passed, 1 skipped |
+| `npm test` (after the third remediation) | 3014 tests: 3013 passed, 0 failed, 1 skipped (already skipped before). Baseline before this branch: 2953 tests, 2952 passed, 1 skipped |
 | `npm run build`, `build:demo` | Pass |
 | `npm run test:build-policy` | 76/76 |
 | `typecheck` | Pass |
 | `check:boundaries` | PASS (298 files) |
-| `check:docs` | Pass after the second remediation |
+| `check:docs` | Pass after the third remediation |
 | `check:specs`, `test:tooling` | Pass (run before remediation; the remediation touched no files they check) |
 | `check:governance` | Fails with `SHALLOW_HISTORY`: the container clone is shallow, not a code issue |
-| Localnet and Solana browser gates | Not run locally (no anvil or foundry here); CI `local-trade`, `local-evm` and `browser` passed on head `26559a4` |
+| Localnet and Solana browser gates | Not run locally (no anvil or foundry here); CI `local-trade`, `local-evm` and `browser` passed on heads `26559a4` and `dccebb9` |
 | Independent review | AI review in 3 lenses, each followed by an adversarial verifier: 34 findings in total, 28 confirmed (some reported by more than one lens). All confirmed defects were fixed in `a144b06` and the commits after it. The last fix shows the escrow time left on the status card, computed from chain time. A separate workflow then re-verified the fixes. Three unconfirmed but cheap items were also fixed: an exhaustive chain-reason map, the proof-jobs fixture's tokens import, and the localnet wiring test. This is not a professional audit. |
 | Second review | A re-verification workflow confirmed the earlier fixes and found more defects (3 medium, the rest low). All but one are fixed on this branch: the release checklist on the refund path, restored sessions read as unavailable, duplicate card names, untested localnet wiring, a stale clock on the first render, a withdrawal while offered, seller and buyer cutoffs disagreeing, an overstated lock deadline, h3-only CSS, the wrong current step when too late to pay, the `expired` meaning, and a tautological test assertion. One (R8) is left for the owner; see the risks below. |
+| Third review | Two adversarial verifiers re-checked the second-round fixes. Confirmed: a medium regression, found by both. The 3600 s funding cutoff equalled the localnet default escrow length, so every default trade told both people it was too late to lock. Fixed by lowering the cutoff to 2700 s and adding a sweep and a real-controller test. Five low items were also fixed: a current step and a release checklist shown next to "do not lock"; open offers inviting acceptance too late; restored terms hiding an expiry; README states that do not exist; and wiring and timer behaviour without tests. |
 
 ## Completion (scope of this mission, by deliverable)
 
@@ -59,6 +60,10 @@ Completion is counted by deliverables, not by effort: done / total in each group
 
 - The buyer payment cutoff (1800 s) is a policy choice equal to the G16 minimum escrow duration. Slow payment rails need
   a longer cutoff or a per-method setting.
+- The funding recommendation leaves the buyer at least `BUYER_MIN_PAYMENT_WINDOW_SECONDS` (900 s) to pay. That suits
+  instant payment rails only; it is a display policy for the owner to confirm. While the localnet defaults stay at 900 s to
+  accept and a 3600 s escrow, it must not exceed 900 s, or default trades are told it is too late to lock (a test pins
+  this).
 - Device-clock countdowns in the summary are for display only; the chain decides.
 - The localnet status card re-checks freshness every 5 s. The controller's action gates are unchanged and remain the
   only authority.
