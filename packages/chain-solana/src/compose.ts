@@ -1,7 +1,9 @@
 /**
- * Composition entry point for the Solana escrow client; wallet, RPC and encrypted journal are injected.
+ * Composition entry point for the Solana escrow client; wallet, read/send RPC and encrypted journal are injected.
  *
- *   const client = createSolanaEscrowClient({ rpc, wallet, journal, registry, clock, margins, walletChain });
+ *   const client = createSolanaEscrowClient({
+ *     rpc, sendRpc, wallet, journal, registry, clock, margins, walletChain,
+ *   });
  *   const trade = client.bind(binding, terms);              // G16 terms bound to one registry deployment
  *   const seller = await client.connect(trade, 'seller');   // explicit, user-triggered wallet connect
  *   const review = await client.prepare(trade, seller, 'release'); // journal exact bytes, no wallet prompt
@@ -10,11 +12,12 @@
  *   await client.payout(trade, seller);                     // only after a finalized Released/Refunded read
  *
  * Every action reads a fresh finalized snapshot, plans against it, journals `prepared`, has the wallet sign,
- * journals the signature and the durable marker, then sends once. `recover` runs at startup: it cancels this
- * profile's never-marked preparations and reconciles everything else from chain state. Nothing ever resends.
- * `margins` are required: the default policy is chosen elsewhere, never here. A host MUST dispose this client
- * synchronously on wallet account/chain/disconnect changes; Wallet Standard sessions cannot observe them here.
- * A pending physical wallet prompt keeps its serial slot until it settles, even after cancellation/disposal.
+ * journals the signature and the durable marker, then sends once via `sendRpc`. `recover` runs at startup: it
+ * cancels this profile's unsigned `prepared` intents and reconciles signed and marked intents from chain state.
+ * Nothing ever resends. `margins` are required: the default policy is chosen elsewhere, never here. A host MUST
+ * dispose this client synchronously on wallet account/chain/disconnect changes; Wallet Standard sessions cannot
+ * observe them here. A pending physical wallet prompt keeps its serial slot until it settles, even after
+ * cancellation/disposal.
  */
 import { createCoreError, createOperationId, type SolanaTermsInput } from '../../domain/index.ts';
 import type { CoreErrorCode, CoreResult, TradeBinding } from '../../schemas/index.ts';
@@ -31,13 +34,14 @@ import { SolanaChainReader, type SolanaEscrowSnapshot, type SolanaReadRpc } from
 import type { SolanaFreezeAuthorityPermit } from './policy.ts';
 import {
   applyObservation, cancelIntent, markAndSend, observeIntent, prepareIntent, recheckPreparedBlockhash, signIntent,
-  type SolanaClockPort, type SolanaSubmitContext, type Stored,
+  type SolanaClockPort, type SolanaSendRpc, type SolanaSubmitContext, type Stored,
 } from './submit.ts';
 import { connectWalletRole, isWalletSession, type SolanaWalletPort, type SolanaWalletSession } from './wallet.ts';
 
 export interface SolanaEscrowClientOptions {
-  readonly rpc: SolanaReadRpc; readonly wallet: SolanaWalletPort; readonly journal: SolanaJournalPort;
-  readonly registry: SolanaRegistryView; readonly clock: SolanaClockPort; readonly margins: SolanaMargins;
+  readonly rpc: SolanaReadRpc; readonly sendRpc: SolanaSendRpc; readonly wallet: SolanaWalletPort;
+  readonly journal: SolanaJournalPort; readonly registry: SolanaRegistryView; readonly clock: SolanaClockPort;
+  readonly margins: SolanaMargins;
   /** Wallet Standard chain id of the registry network, e.g. `solana:localnet`. */
   readonly walletChain: string;
   /** Pre-funding admission pairs; absent means no mint freeze authority is accepted for new funding. */
@@ -77,7 +81,7 @@ export interface SolanaEscrowClient {
     options?: PayoutOptions & RebuildOption): Promise<CoreResult<PreparedSolanaAction>>;
   /** Consumes a review before awaiting anything. Rechecks finalized eligibility and original blockhash. */
   confirm(prepared: PreparedSolanaAction, session: SolanaWalletSession): Promise<CoreResult<SolanaSubmission>>;
-  /** Revokes this client's review immediately; cancels only its own never-marked journal record. */
+  /** Revokes this client's review immediately; cancels only its own unsigned `prepared` journal record. */
   cancel(prepared: PreparedSolanaAction): Promise<CoreResult<void>>;
   fund(trade: BoundSolanaTrade, session: SolanaWalletSession, options?: FundOptions & RebuildOption):
     Promise<CoreResult<SolanaSubmission>>;
@@ -87,9 +91,9 @@ export interface SolanaEscrowClient {
     Promise<CoreResult<SolanaSubmission>>;
   payout(trade: BoundSolanaTrade, session: SolanaWalletSession, options?: PayoutOptions & RebuildOption):
     Promise<CoreResult<SolanaSubmission>>;
-  /** Observes every open intent of the trade from chain state and journals terminal outcomes. */
+  /** Observes every open intent (except unsigned local preparations) from chain state and journals outcomes. */
   reconcile(trade: BoundSolanaTrade): Promise<CoreResult<readonly SolanaIntentRecord[]>>;
-  /** Startup: cancels this profile's never-marked preparations, then reconciles. */
+  /** Startup: cancels this profile's unsigned `prepared` intents, then reconciles the rest. */
   recover(trade: BoundSolanaTrade): Promise<CoreResult<readonly SolanaIntentRecord[]>>;
   intents(trade: BoundSolanaTrade): Promise<CoreResult<readonly SolanaIntentRecord[]>>;
   dispose(): void;
@@ -102,6 +106,9 @@ const codeOf = (error: unknown): CoreErrorCode => error instanceof UncertainWrit
   : error instanceof SolanaFailure ? error.code : 'UNAVAILABLE';
 const isLocalPreMarker = (record: SolanaIntentRecord, profile: string) =>
   (record.state === 'prepared' || record.state === 'signed') && record.sendMarkedAt === null &&
+  record.originProfileId === profile;
+const isLocalUnsigned = (record: SolanaIntentRecord, profile: string) =>
+  record.state === 'prepared' && record.signature === null && record.sendMarkedAt === null &&
   record.originProfileId === profile;
 
 type Planner = (snapshot: SolanaEscrowSnapshot) => CoreResult<SolanaMessagePlan>;
@@ -154,7 +161,10 @@ function effectVisible(record: SolanaIntentRecord, snapshot: SolanaEscrowSnapsho
 }
 
 export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): SolanaEscrowClient {
-  const { rpc, wallet, journal, registry, clock, walletChain } = options;
+  if (!options || typeof options !== 'object') fail('INVALID_INPUT');
+  const { rpc, sendRpc, wallet, journal, registry, clock, walletChain } = options;
+  if (!rpc || typeof rpc !== 'object' || !sendRpc || typeof sendRpc !== 'object' ||
+      (sendRpc as unknown) === (rpc as unknown)) fail('INVALID_INPUT');
   const margins = parseMargins(options.margins);
   const timeoutMs = options.timeoutMs ?? 10_000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) fail('INVALID_INPUT');
@@ -167,7 +177,9 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
     // A vault-backed journal revokes this capability synchronously on lock, including after a marker CAS.
     checkedProfileId(journal);
   };
-  const context: SolanaSubmitContext = { rpc, journal, clock, random, timeoutMs, floors: new Map(), assertActive };
+  const context: SolanaSubmitContext = {
+    rpc, sendRpc, journal, clock, random, timeoutMs, floors: new Map(), assertActive,
+  };
   const locks = new Map<string, Promise<unknown>>();
   const sessions = new WeakMap<object, { readonly binding: TradeBinding; readonly profileId: string }>();
   const preparations = new WeakMap<object, Preparation>();
@@ -192,10 +204,10 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
       if (checkedProfileId(journal) !== original.originProfileId) return;
       const loaded = await loadIntents(journal, trade);
       const record = loaded.records.find(entry => entry.intentId === original.intentId);
-      if (record && samePreparation(record, original) && isLocalPreMarker(record, checkedProfileId(journal))) {
+      if (record && samePreparation(record, original) && isLocalUnsigned(record, checkedProfileId(journal))) {
         await cancelIntent(context, trade, { record, revision: loaded.revision });
       }
-    } catch { /* recover() cancels it later; nothing was sent. */ }
+    } catch { /* recover() cancels unsigned records later; signed records reconcile. */ }
   }
 
   function checkSession(trade: BoundSolanaTrade, session: SolanaWalletSession, own = false): void {
@@ -333,7 +345,7 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
         if (!record || !samePreparation(record, original)) return fail('INTEGRITY_FAILURE');
         if (checkedProfileId(journal) !== original.originProfileId) return fail('LOCKED');
         if (record.state === 'cancelled') return;
-        if (!isLocalPreMarker(record, original.originProfileId)) return fail('CONFLICT');
+        if (!isLocalUnsigned(record, original.originProfileId)) return fail('CONFLICT');
         await cancelIntent(context, preparation.trade, { record, revision: loaded.revision });
       } finally { preparation.status = 'consumed'; }
     });
@@ -343,7 +355,7 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
     const profile = checkedProfileId(journal);
     let loaded = await loadIntents(journal, trade), revision = loaded.revision;
     for (const record of loaded.records) {
-      if (isTerminal(record) || isLocalPreMarker(record, profile)) continue;
+      if (isTerminal(record) || isLocalUnsigned(record, profile)) continue;
       const observation = await observeIntent(context, trade, record);
       if (observation.kind === 'landed' && observation.err === null) {
         const snapshot = await read(trade);
@@ -399,7 +411,7 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
       const profile = checkedProfileId(journal), loaded = await loadIntents(journal, trade);
       let revision = loaded.revision;
       for (const record of loaded.records) {
-        if (!isLocalPreMarker(record, profile)) continue;
+        if (!isLocalUnsigned(record, profile)) continue;
         revision = (await cancelIntent(context, trade, { record, revision })).revision;
       }
       return reconcileAll(trade);

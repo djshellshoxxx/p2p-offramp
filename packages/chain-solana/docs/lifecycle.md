@@ -27,24 +27,25 @@ Release approval remains outstanding.
 | `recovery.ts` | Portable recovery document, exits and unsigned exit messages (see `contracts/solana/RECOVERY.md`) |
 | `compose.ts` | `createSolanaEscrowClient` composition entry point |
 
-All I/O is injected: `rpc.request({ method, params, signal })` (the reader's port), the Wallet Standard
-`wallet`, the vault-backed `journal`, `clock.now()`, and `random(n)` (defaults to `crypto.getRandomValues`).
+All I/O is injected: `rpc.request({ method, params, signal })` (the read-only port), separate non-retrying
+`sendRpc.sendTransaction(wireBase64, options)` (the single-attempt send port), the Wallet Standard `wallet`, the
+vault-backed `journal`, `clock.now()`, and `random(n)` (defaults to `crypto.getRandomValues`).
 
 ## 2. State machine
 
 ```
 prepared ──sign──▶ signed ──mark (CAS, durable)──▶ sendMarked ──sendTransaction once──▶ sent | unknown
    │                 │                                │                                   │
-   │ local cancel    │ local cancel                   └──────────── observe ──────────────┤
+   │ local cancel    │ observe (even before marker)   └──────────── observe ──────────────┤
    ▼                 ▼                                                                    ▼
-cancelled        cancelled                                       finalized | failed | dropped
-prepared ──(restored, expired)──▶ dropped          signed ──(restored, observed)──▶ finalized | failed | dropped
+cancelled      finalized | failed | dropped                                   finalized | failed | dropped
+prepared ──(restored, expired)──▶ dropped
 ```
 
 | From | To |
 | --- | --- |
 | `prepared` | `signed`, `cancelled`, `dropped` |
-| `signed` | `sendMarked`, `cancelled`, `finalized`, `failed`, `dropped` |
+| `signed` | `sendMarked`, `finalized`, `failed`, `dropped` |
 | `sendMarked` | `sent`, `unknown`, `finalized`, `failed`, `dropped` |
 | `sent`, `unknown` | `finalized`, `failed`, `dropped` |
 | `finalized`, `failed`, `dropped`, `cancelled` | none (terminal) |
@@ -65,8 +66,8 @@ CAS against the trade's journal revision.
   re-forwarding on its own; the client never resends.
 - **blockhash.** `getLatestBlockhash(finalized)` must agree with `getBlock` at its context slot (same blockhash,
   `lastValidBlockHeight = blockHeight + 150`; Agave v4.1.2 `get_blockhash_last_valid_block_height`,
-  MAX_PROCESSING_AGE 150; reproduced on the local validator), must not be older than the plan's snapshot, and the
-  genesis hash is re-checked.
+  MAX_PROCESSING_AGE 150, yielding 151 inclusive valid block heights `anchorHeight..anchorHeight + 150`; reproduced on
+  the local validator), must not be older than the plan's snapshot, and the genesis hash is re-checked.
 - **dropped.** Only when the finalized block height (`getBlockHeight`, finalized) is **greater than**
   `lastValidBlockHeight`, `isBlockhashValid` agrees it is invalid, the node's ledger reaches back to the blockhash
   slot (`getFirstAvailableBlock`), and `getSignatureStatuses([sig], { searchTransactionHistory: true })` is still
@@ -77,10 +78,12 @@ CAS against the trade's journal revision.
   recorded only if a fresh finalized escrow read shows the effect (fund: escrow exists; release: `Released`;
   refund: `Refunded`; payout: paid out); if the read is older than the status slot it waits, if the effect is
   missing it is `INTEGRITY_FAILURE` and nothing is written.
-- **possibly sent.** A record is the profile's own never-sent preparation only if it is `prepared`/`signed`, has no
-  marker and `originProfileId` equals the journal's `profileId`. Anything restored (a restore yields another
-  profile id), imported (`UNKNOWN_ORIGIN`) or marked is possibly sent: it is never cancelled, only reconciled by
-  signature or settled by expiry. `recover()` at startup cancels the own never-sent ones and reconciles the rest.
+- **possibly sent / signed retention.** Only an unsigned `prepared` record whose `originProfileId` matches the
+  journal's `profileId` is safe to cancel locally (`recover()` cancels own unsigned `prepared` records). Once signed
+  (`signed`), even before `sendMarkedAt`, signed bytes remain executable until `blockHeight > lastValidBlockHeight`,
+  so cancelling `signed` is refused and `recover()` keeps it open to reconcile by signature or expiry. Anything
+  restored (a restore yields another profile id), imported (`UNKNOWN_ORIGIN`), signed, or marked is reconciled, never
+  cancelled.
 - **missing marker.** A record of this format must carry `sendMarkedAt` (number or null); one without the field is
   corrupt and the trade's journal fails closed (no new intent; the recovery document still reaches the exits). A
   shared-schema V1 record, which has no marker field, is imported as possibly sent (`fromLaneAIntent`).
@@ -123,7 +126,7 @@ or a substituted program/escrow/vault/mint/destination never pass, on creation o
 
 ```ts
 const client = createSolanaEscrowClient({
-  rpc, wallet, journal, registry, clock,
+  rpc, sendRpc, wallet, journal, registry, clock,
   margins: { submitMarginSeconds, releaseMarginSeconds },  // REQUIRED, u64 decimal strings; no default here
   walletChain: 'solana:localnet',                           // Wallet Standard chain id of the registry network
   random, timeoutMs,                                        // optional
@@ -131,10 +134,13 @@ const client = createSolanaEscrowClient({
 client.bind(binding, terms) -> BoundSolanaTrade
 client.connect(trade, 'seller' | 'buyer')       // explicit user-triggered standard:connect; account must be the role key
 client.read(trade)                              // finalized snapshot
+client.prepare(trade, session, action, extra)   // prepare without signing (`prepared`)
+client.confirm(prepared, session)               // sign and broadcast once
+client.cancel(prepared)                         // local cancel while still unsigned (`prepared`)
 client.fund | release | refund(trade, session, { rebuildOf? })
 client.payout(trade, session, { createAta?, maxRentTopUpLamports?, rebuildOf? })
 client.reconcile(trade)                         // observe open intents, journal terminal outcomes
-client.recover(trade)                           // startup: cancel own never-sent, reconcile the rest
+client.recover(trade)                           // startup: cancel own unsigned `prepared`, reconcile the rest
 client.intents(trade); client.dispose()
 ```
 

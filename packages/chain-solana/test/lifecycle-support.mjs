@@ -169,6 +169,7 @@ export function makeCluster(terms, o = {}) {
     firstAvailableBlock: 0,
     sent: [],
     calls: [],
+    sendCalls: [],
     handle: o.handle,
     sendBehavior: o.sendBehavior,
     heightOf: slot => slot - HEIGHT_OFFSET,
@@ -223,6 +224,7 @@ export function makeCluster(terms, o = {}) {
     },
     rpc: {
       async request(input) {
+        if (input.method === 'sendTransaction') throw new Error('sendTransaction must not use SolanaReadRpc');
         cluster.calls.push(input);
         if (cluster.handle) {
           const value = await cluster.handle(input, cluster);
@@ -247,11 +249,6 @@ export function makeCluster(terms, o = {}) {
               context: { slot: cluster.slot },
               value: { blockhash: cluster.hashOf(cluster.slot), lastValidBlockHeight: cluster.height + 150 },
             };
-          case 'sendTransaction': {
-            cluster.sent.push(params);
-            if (cluster.sendBehavior) return cluster.sendBehavior(params, cluster);
-            return cluster.lastSentSignature();
-          }
           case 'getSignatureStatuses':
             return {
               context: { slot: cluster.slot },
@@ -273,6 +270,24 @@ export function makeCluster(terms, o = {}) {
         }
       },
     },
+    sendRpc: {
+      async sendTransaction(wireBase64, options) {
+        const rpcOpts = {
+          encoding: options.encoding, skipPreflight: options.skipPreflight, maxRetries: options.maxRetries,
+        };
+        cluster.sendCalls.push({ wireBase64, options, rpcOptions: rpcOpts });
+        if (cluster.handle) {
+          const value = await cluster.handle(
+            { method: 'sendTransaction', params: [wireBase64, rpcOpts], signal: options.signal }, cluster,
+          );
+          if (value !== undefined) return value;
+        }
+        const params = [wireBase64, rpcOpts];
+        cluster.sent.push(params);
+        if (cluster.sendBehavior) return cluster.sendBehavior(params, cluster);
+        return cluster.lastSentSignature();
+      },
+    },
   };
   cluster.sync();
   return cluster;
@@ -287,7 +302,8 @@ export function setupClient(kind = 'native', o = {}) {
   let now = o.now ?? 1_000;
   let ids = 0;
   const client = createSolanaEscrowClient({
-    rpc: cluster.rpc,
+    rpc: o.rpc ?? cluster.rpc,
+    sendRpc: o.sendRpc ?? cluster.sendRpc,
     wallet: walletFake.wallet,
     journal: journalFake.journal,
     registry: o.registry ?? makeRegistry(),

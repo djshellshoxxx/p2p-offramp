@@ -41,8 +41,13 @@ async function mounted(t) {
     'standard:events': { version: '1.0.0', on() { return () => {}; } },
     'solana:signTransaction': { version: '1.0.0', async signTransaction() { walletCalls++; throw Error('Unexpected wallet call'); } },
   } };
-  const controller = new SolanaRecoveryController(config, wallet, { async request() { rpcCalls++; throw Error('Unexpected RPC'); } },
-    { store: data, onSnapshot: snapshot => outputs.push({ kind: 'snapshot', snapshot: structuredClone(snapshot) }) });
+  const controller = new SolanaRecoveryController(
+    config,
+    wallet,
+    { async request() { rpcCalls++; throw Error('Unexpected RPC'); } },
+    { async sendTransaction() { rpcCalls++; throw Error('Unexpected send'); } },
+    { store: data, onSnapshot: snapshot => outputs.push({ kind: 'snapshot', snapshot: structuredClone(snapshot) }) },
+  );
   const originalId = success(await controller.dispatch({ type: 'profile.create', passphrase: PASS })).snapshot.profileId;
   const backup = success(await controller.dispatch({ type: 'backup.export' })).backupBytes;
   outputs.length = 0;
