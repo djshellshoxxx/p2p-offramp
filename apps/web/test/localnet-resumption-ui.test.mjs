@@ -37,4 +37,8 @@ test('saved-trade UI requires an explicit resume action followed by a separate t
   assert.match(JSON.stringify(render({ resumption: 'unavailable' })), /Start a new negotiation from Local offers/);
   assert.match(JSON.stringify(render({ resumption: 'blocked' })), /Check the wallet and network/);
   assert.equal(find(render({ chainState: 'funded' }), node => node.props?.['aria-label'] === 'Resume saved trade'), undefined);
+  // The display-only status card is supplied by the caller and placed inside the trade article.
+  const withStatus = context.render({ trade, busy: false, send, status: { type: 'status-sentinel', props: { children: [] } } });
+  assert.ok(find(withStatus, node => node.type === 'status-sentinel'));
+  assert.equal(find(render(), node => node.type === 'status-sentinel'), undefined);
 });

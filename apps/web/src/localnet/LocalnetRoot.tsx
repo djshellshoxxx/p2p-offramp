@@ -153,7 +153,7 @@ function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: 
     void send({ type: 'review.prepare', action, tradeId: trade.id, ...(action === 'release' ? { fiatReceiptConfirmed: confirmed } : {}) });
   };
   return <article className="panel" data-trade-id={trade.id}>
-    <h3>{trade.role === 'seller' ? 'Your sale' : 'Your purchase'} · <span data-testid="chain-state">{trade.chainState ?? 'unverified'}</span></h3>
+    <h3 id={`trade-title-${trade.id}`}>{trade.role === 'seller' ? 'Your sale' : 'Your purchase'} · <span data-testid="chain-state">{trade.chainState ?? 'unverified'}</span></h3>
     <p className="helper">Trade <code>{trade.id}</code>{trade.restored ? ' · Restored profile' : ''}</p>
     <dl className="localnet-facts">
       <dt>Asset and amount</dt><dd>{trade.amountBaseUnits} base units · {trade.assetId}</dd>
@@ -203,7 +203,7 @@ function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: 
 export function LocalnetRoot() {
   const [config, setConfig] = useState<LocalnetConfig | null>(null), [snapshot, setSnapshot] = useState<LocalnetSnapshot | null>(null);
   const [startup, setStartup] = useState('Checking the local test network configuration.'), [error, setError] = useState<string | null>(null);
-  const [pending, setPending] = useState(false), [clock, setClock] = useState(Date.now());
+  const [pending, setPending] = useState(false), [clock, setClock] = useState(Date.now()), [statusNow, setStatusNow] = useState(Date.now());
   const client = useRef<LocalnetClient | null>(null), pendingRef = useRef(false), epoch = useRef(0);
   useEffect(() => {
     let ended = false, owned: LocalnetClient | null = null, unsubscribe = () => {};
@@ -230,6 +230,9 @@ export function LocalnetRoot() {
     return () => { ended = true; epoch.current++; document.removeEventListener('visibilitychange', hide); unsubscribe(); owned?.dispose(); client.current = null; };
   }, []);
   useEffect(() => { if (!snapshot?.review) return; const timer = setInterval(() => setClock(Date.now()), 500); return () => clearInterval(timer); }, [snapshot?.review]);
+  // Display-only: re-evaluates status-card freshness so an observation older than the controller's window reads as stale.
+  const hasTrades = (snapshot?.trades.length ?? 0) > 0;
+  useEffect(() => { if (!hasTrades) return; setStatusNow(Date.now()); const timer = setInterval(() => setStatusNow(Date.now()), 5000); return () => clearInterval(timer); }, [hasTrades, snapshot]);
   const send: Send = async command => {
     const owned = client.current;
     const interrupts = typeof command !== 'function' && (command.type === 'profile.lock' || command.type === 'review.cancel');
@@ -273,7 +276,7 @@ export function LocalnetRoot() {
         </section>}
         <Market config={config} snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
         <Sessions snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
-        <section aria-labelledby="trades-title"><h2 id="trades-title">Your trades</h2>{snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}{snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy || Boolean(review)} send={send} status={<TradeStatusCard view={localnetTradeStatus(trade, snapshot.sessions)} headingId={`trade-status-${trade.id}`} />} />)}</section>
+        <section aria-labelledby="trades-title"><h2 id="trades-title">Your trades</h2>{snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}{snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy || Boolean(review)} send={send} status={<TradeStatusCard view={localnetTradeStatus(trade, snapshot.sessions, statusNow)} headingId={`trade-status-${trade.id}`} headingLevel={4} contextLabelId={`trade-title-${trade.id}`} />} />)}</section>
       </div>}
       <BackupPanel key={`backup:${snapshot.profileId ?? 'locked'}`} unlocked={unlocked} busy={busy} send={send} />
     </>}

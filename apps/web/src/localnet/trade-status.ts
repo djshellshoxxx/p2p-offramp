@@ -6,30 +6,40 @@ const NEGOTIATION: ReadonlySet<string> = new Set(['taken', 'offered', 'accepted'
 const ACTIONS: ReadonlySet<string> = new Set(['approve', 'fund', 'release', 'refund']);
 // Mirrors the controller's terminal intent states; anything else is still unresolved and blocks settled labels.
 const RESOLVED_INTENT: ReadonlySet<string> = new Set(['finalized', 'failed', 'expired', 'replaced']);
+/** Same window as the controller's action gates (controller.ts `fresh`). */
+export const LOCALNET_FRESHNESS_MS = 60_000;
 
 function acceptance(value: string): PeerAcceptance {
   if (value === 'both-verified') return 'verified';
-  if (value === 'invalid' || value === 'withdrawn') return 'invalid';
-  if (value === 'none' || value === 'seller-verified' || value === 'expired') return 'absent';
+  if (value === 'invalid') return 'invalid';
+  // withdrawn accompanies a rejected or cancelled session; expired is judged on chain time by the domain.
+  if (value === 'none' || value === 'seller-verified' || value === 'expired' || value === 'withdrawn') return 'absent';
   return 'unknown'; // recheck-required and any unrecognised value: never treated as verified.
 }
 
-export function localnetStatusInput(trade: LocalnetTradeView, sessions: readonly LocalnetSessionView[]): TradeStatusInput {
+/**
+ * `nowMs` is the display clock. The snapshot's `chainFresh` was computed when it was emitted and is not re-emitted when
+ * the window lapses, so freshness is re-checked here against the observation time.
+ */
+export function localnetStatusInput(trade: LocalnetTradeView, sessions: readonly LocalnetSessionView[], nowMs: number): TradeStatusInput {
   const session = trade.sessionId === null ? undefined : sessions.find(candidate => candidate.id === trade.sessionId);
   const peerAcceptance = acceptance(trade.peerAcceptance);
-  // A restored trade has no live session; only a verified bilateral acceptance stands in for "accepted".
+  // A restored trade has no live session but was saved after agreement: show it as accepted and awaiting the
+  // recheck (unverified acceptance yields "refresh", never funding or payment guidance).
   const negotiation: NegotiationState = session && NEGOTIATION.has(session.state) ? session.state as NegotiationState
-    : peerAcceptance === 'verified' ? 'accepted' : 'none';
+    : peerAcceptance === 'verified' || (trade.restored && trade.sessionId === null) ? 'accepted' : 'none';
+  const observed = trade.chainObservedAtMs;
+  const fresh = trade.chainFresh && observed !== null && Number.isFinite(nowMs) && nowMs >= observed && nowMs - observed < LOCALNET_FRESHNESS_MS;
   const pendingActions: PendingAction[] = trade.intents.filter(intent => !RESOLVED_INTENT.has(intent.state))
     .map(intent => ACTIONS.has(intent.action) ? intent.action as PendingAction : 'other');
   return {
     role: trade.role, negotiation, peerAcceptance,
     // Localnet reads escrow state at the finalized block tag; freshness is the controller's 60 s observation window.
-    chain: trade.chainState === null ? null : { state: trade.chainState, finality: 'finalized', freshness: trade.chainFresh ? 'fresh' : 'stale' },
+    chain: trade.chainState === null ? null : { state: trade.chainState, finality: 'finalized', freshness: fresh ? 'fresh' : 'stale' },
     pendingActions: pendingActions.slice(0, 64), chainTimeSeconds: trade.chainTimeSeconds,
     acceptBeforeSeconds: trade.acceptBeforeSeconds, escrowExpirySeconds: trade.escrowExpirySeconds,
   };
 }
 
-export const localnetTradeStatus = (trade: LocalnetTradeView, sessions: readonly LocalnetSessionView[]): TradeStatusView =>
-  deriveTradeStatus(localnetStatusInput(trade, sessions));
+export const localnetTradeStatus = (trade: LocalnetTradeView, sessions: readonly LocalnetSessionView[], nowMs: number): TradeStatusView =>
+  deriveTradeStatus(localnetStatusInput(trade, sessions, nowMs));
