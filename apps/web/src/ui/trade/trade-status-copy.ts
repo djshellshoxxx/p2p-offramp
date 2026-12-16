@@ -32,6 +32,7 @@ const NEXT: Readonly<Record<TradeNextAction, Copy>> = Object.freeze({
   'keep-receipt': () => s.nextKeepReceipt, 'check-wallet-keep-receipt': () => s.nextCheckWalletKeepReceipt,
   'if-paid-contact-seller': () => s.nextIfPaidContactSeller, 'start-new-negotiation': () => s.nextStartNewNegotiation, refresh: () => s.nextRefresh,
   'too-late-to-pay': () => s.nextTooLateToPay, 'check-refund-return-payment': () => s.nextCheckRefundReturnPayment, 'wait-to-fund': () => s.nextWaitToFund,
+  'too-late-to-fund': () => s.nextTooLateToFund,
 });
 const EVIDENCE: Readonly<Record<TradeEvidence, Copy>> = Object.freeze({
   none: () => s.evidenceNone, local: () => s.evidenceLocal, 'peer-signed': () => s.evidencePeerSigned,

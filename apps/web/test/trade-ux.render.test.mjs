@@ -91,8 +91,10 @@ test('heading level and region name follow the surrounding outline; the status l
   const html = renderToStaticMarkup(createElement(TradeStatusCard, { view: deriveTradeStatus({ ...base, role: 'seller', chain: funded }),
     headingId: 'card-1', headingLevel: 4, contextLabelId: 'trade-1' }));
   assert.match(html, /^<section class="status-card" aria-labelledby="trade-1 card-1"/);
-  assert.match(html, /<h4 id="card-1">Trade status<\/h4>/); assert.match(html, /<h5>What to do now<\/h5>/);
+  assert.match(html, /<h4 id="card-1" class="status-card-title">Trade status<\/h4>/); assert.match(html, /<h5 class="status-card-subtitle">What to do now<\/h5>/);
   assert.doesNotMatch(html, /<h3|<h4>/);
+  const named = renderToStaticMarkup(createElement(TradeStatusCard, { view: deriveTradeStatus({ ...base, chain: funded }), headingId: 'c', contextLabel: 'ab12cd34' }));
+  assert.match(named, /Trade status<span class="visually-hidden"> ab12cd34<\/span><\/h3>/);
   assert.match(html, /<span role="status"><span class="status-badge tone-info">/);
 });
 
@@ -132,10 +134,16 @@ test('summary shows both exact amounts, an exact effective price and the fee dis
   assert.ok(html.includes('<span class="amount">493.80 EUR</span>'));
   assert.ok(!body.includes(source('tradeSummary.priceRounded')), 'exact price carries no rounding note');
   assert.ok(body.includes(source('tradeSummary.feesText')));
-  assert.ok(body.includes(`${source('tradeSummary.releaseUntil')} 1 d 2 h 46 min 40 s remaining`) || body.includes(source('tradeSummary.releaseUntil')));
+  assert.ok(body.includes(`${source('tradeSummary.releaseUntil')} 1 d 2 h 46 min 40 s remaining`));
   assert.ok(body.includes(source('tradeSummary.releaseUntilHelp')) && body.includes(source('tradeSummary.acceptBy')));
   assert.ok(!/refund possible/.test(body), 'the expiry countdown is never paired with refund wording');
   assert.doesNotMatch(html, /<button|<form|<input|href=/);
+});
+
+test('summary lock deadline matches the status card: min(acceptance deadline, expiry minus one hour)', () => {
+  // acceptBefore is later than expiry - 3600, so the earlier funding limit is shown.
+  const body = text(summary({ review: review({ acceptBeforeSeconds: '1700085000' }), nowSeconds: '1700079200' }));
+  assert.ok(body.includes(`${source('tradeSummary.acceptBy')} 1 h remaining`), body);
 });
 
 test('summary labels a truncated price as rounded and never overstates it', () => {

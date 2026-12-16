@@ -1,4 +1,4 @@
-import { effectiveRate, type ReviewedEvmTerms } from '../../../../../packages/domain/index.ts';
+import { effectiveRate, recommendedFundingDeadline, type ReviewedEvmTerms } from '../../../../../packages/domain/index.ts';
 import { messageGroup } from '../locale/runtime.ts';
 import { tradeMessages as t } from './trade-messages.ts';
 import { describeDeadline, formatFiatMinor, formatUnits } from './trade-terms-display.ts';
@@ -14,7 +14,9 @@ export function TradeSummary({ review, nowSeconds }: { readonly review: Reviewed
   const crypto = formatUnits(review.amountBaseUnits, asset.decimals);
   const fiat = formatFiatMinor(agreement.fiatMinorUnits, agreement.fiatScale, agreement.fiatCurrency);
   const rate = effectiveRate({ amountBaseUnits: review.amountBaseUnits, decimals: asset.decimals, fiatMinorUnits: agreement.fiatMinorUnits, fiatScale: agreement.fiatScale });
-  const acceptBy = describeDeadline(review.acceptBeforeSeconds, nowSeconds), releaseUntil = describeDeadline(review.escrowExpirySeconds, nowSeconds);
+  // Same deadline the status card uses: acceptance closes, or too little escrow time would remain for the buyer to pay.
+  const lockBy = recommendedFundingDeadline(review.acceptBeforeSeconds, review.escrowExpirySeconds);
+  const acceptBy = lockBy === null ? null : describeDeadline(lockBy, nowSeconds), releaseUntil = describeDeadline(review.escrowExpirySeconds, nowSeconds);
   return <section className="summary-card" aria-labelledby="trade-summary-title">
     <h3 id="trade-summary-title">{m.title}</h3>
     <dl className="summary-facts">
@@ -26,7 +28,7 @@ export function TradeSummary({ review, nowSeconds }: { readonly review: Reviewed
       <dd>{rate.ok ? <><span className="amount">{rate.value.perWholeUnit} {agreement.fiatCurrency}</span>
         {rate.value.exact ? null : <><br /><small className="helper">{m.priceRounded}</small></>}</> : m.priceUnavailable}</dd>
       <dt>{m.fees}</dt><dd>{m.feesText}</dd>
-      <dt>{m.acceptBy}</dt><dd>{acceptBy.ok ? acceptBy.value.text : <span className="notice error">{t.invalid}</span>}</dd>
+      <dt>{m.acceptBy}</dt><dd>{acceptBy?.ok ? acceptBy.value.text : <span className="notice error">{t.invalid}</span>}</dd>
       <dt>{m.releaseUntil}</dt><dd>{releaseUntil.ok ? releaseUntil.value.text : <span className="notice error">{t.invalid}</span>}
         <br /><small className="helper">{m.releaseUntilHelp}</small></dd>
     </dl>

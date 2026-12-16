@@ -908,7 +908,7 @@ const definitions = {
     "stepAgreeTitle": "Agree on the terms",
     "stepAgree": "Buyer and seller review the same exact amounts, payment method and deadlines. Nothing moves yet.",
     "stepFundTitle": "The seller locks the crypto in escrow",
-    "stepFund": "Before the acceptance deadline, the seller's wallet sends the crypto to the escrow contract. Check the escrow on the chain, not a message from the other person.",
+    "stepFund": "Before the acceptance deadline, and at least an hour before the escrow expires, the seller's wallet sends the crypto to the escrow contract. Check the escrow on the chain, not a message from the other person.",
     "stepPayTitle": "The buyer sends the money",
     "stepPay": "Only after the escrow is confirmed, the buyer pays the exact agreed amount using the agreed payment instructions.",
     "stepReleaseTitle": "The seller checks and releases",
@@ -981,6 +981,7 @@ const definitions = {
     "nextTooLateToPay": "Do not pay now. Too little time is left before the escrow expires for the seller to check a payment and release. If you already paid, contact the seller.",
     "nextCheckRefundReturnPayment": "The crypto was refunded to you. If the buyer paid you, return their payment. If the crypto is not in your wallet, the escrow contract may be holding it for you to withdraw.",
     "nextWaitToFund": "The escrow cannot be funded yet because its expiry is more than 7 days away. Refresh later.",
+    "nextTooLateToFund": "Too little time is left before the escrow would expire for the buyer to pay and the seller to release. Do not lock crypto or pay for this agreement. Agree new deadlines instead.",
     "paymentDoNotPay": "Buyer: do not send money now.",
     "paymentFollow": "Buyer: send money only with the agreed payment instructions.",
     "evidenceLabel": "Based on",
@@ -1068,7 +1069,7 @@ const contexts: Record<Group, string> = {
 const docsAnchor = '00_PLANNING_AND_THREAT_MODELING/feature_0.12_product_completion/module_0.12.3_localization/spec-natural-language-localization-tooltips-and-accessibility.md';
 const critical = new Set(['shell.createConsent', 'shell.restoreConsent', 'shell.uncheckedHelp', 'shell.backupVerifyScope', 'shell.retentionConsent', 'shell.retentionLimits', 'shell.retentionRestoreWarning', 'trade.risk', 'recovery.unverified', 'recovery.private', 'diagnostics.privacy', 'privacy.policyRelaxConsent', 'privacy.policyUnknownCoverage', 'drafts.confirmAmounts', 'drafts.confirmIdentities', 'drafts.confirmEmptyInstructions', 'drafts.backupLimits', 'analytics.help', 'shell.shareAppHelp']);
 for (const key of ['updates.consent', 'updates.recoveryRequired', 'updates.freshOrigin', 'updates.disabled', 'updates.acceptFailed']) critical.add(key);
-for (const key of ['guide.escrowLimits', 'guide.buyerRisk', 'guide.safetyReceipt', 'tradeSummary.priceRounded', 'tradeSummary.feesText', 'tradeStatus.paymentDoNotPay', 'tradeStatus.requirementBankReceipt', 'tradeStatus.nextCheckBankThenRelease', 'tradeStatus.nextDoNotPayContactSeller', 'tradeStatus.notAuthority', 'tradeStatus.nextTooLateToPay', 'tradeStatus.nextCheckRefundReturnPayment', 'tradeStatus.stepStateNotChecked', 'tradeSummary.releaseUntilHelp']) critical.add(key);
+for (const key of ['guide.escrowLimits', 'guide.buyerRisk', 'guide.safetyReceipt', 'tradeSummary.priceRounded', 'tradeSummary.feesText', 'tradeStatus.paymentDoNotPay', 'tradeStatus.requirementBankReceipt', 'tradeStatus.nextCheckBankThenRelease', 'tradeStatus.nextDoNotPayContactSeller', 'tradeStatus.notAuthority', 'tradeStatus.nextTooLateToPay', 'tradeStatus.nextTooLateToFund', 'tradeStatus.nextCheckRefundReturnPayment', 'tradeStatus.stepStateNotChecked', 'tradeSummary.releaseUntilHelp']) critical.add(key);
 for (const key of ['qr.intro', 'qr.chainScope', 'qr.fingerprintHelp', 'qr.unauthenticated', 'qr.inviteOpen', 'qr.confirmed', 'qr.compareHelp', 'qr.match']) critical.add(key);
 const groups: Record<string, Record<string, MessageEntry>> = Object.create(null), catalog: Record<string, MessageEntry> = Object.create(null);
 for (const group of Object.keys(definitions) as Group[]) {
