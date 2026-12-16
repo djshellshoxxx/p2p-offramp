@@ -180,3 +180,10 @@ test('property: every valid combination yields one frozen, non-authorizing view;
       }
   assert.ok(count > 10000, `exercised ${count} combinations`);
 });
+
+test('docs/ux/trade-status-model.json is the exact published copy of TRADE_STATUS_MODEL', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const published = JSON.parse(await readFile(new URL('../../../docs/ux/trade-status-model.json', import.meta.url), 'utf8'));
+  assert.deepEqual(published, JSON.parse(JSON.stringify(TRADE_STATUS_MODEL)));
+  assert.deepEqual(Object.keys(published.statuses).sort(), [...TRADE_STATUSES].sort());
+});

@@ -1,0 +1,60 @@
+{
+  "format": "p2p-offramp/trade-status-model/v1",
+  "statuses": {
+    "proposed": {
+      "terminal": false,
+      "minimumEvidence": "local",
+      "meaning": "A negotiation exists but no verified bilateral acceptance and no funding."
+    },
+    "accepted": {
+      "terminal": false,
+      "minimumEvidence": "peer-signed",
+      "meaning": "Both parties signed the same terms; the escrow is not funded."
+    },
+    "awaiting-confirmation": {
+      "terminal": false,
+      "minimumEvidence": "none",
+      "meaning": "A transaction is unresolved or the chain result is not finalized."
+    },
+    "in-escrow": {
+      "terminal": false,
+      "minimumEvidence": "chain-finalized",
+      "meaning": "Finalized funding observed and chain time is before the refund deadline, or chain time is unknown."
+    },
+    "refund-available": {
+      "terminal": false,
+      "minimumEvidence": "chain-finalized",
+      "meaning": "Finalized funding observed at or after the refund deadline; refund to the seller is possible."
+    },
+    "completed": {
+      "terminal": true,
+      "minimumEvidence": "chain-finalized",
+      "meaning": "Finalized release to the buyer observed."
+    },
+    "refunded": {
+      "terminal": true,
+      "minimumEvidence": "chain-finalized",
+      "meaning": "Finalized refund to the seller observed."
+    },
+    "expired": {
+      "terminal": true,
+      "minimumEvidence": "chain-provisional",
+      "meaning": "Chain time reached the acceptance deadline before any funding was observed."
+    },
+    "cancelled": {
+      "terminal": true,
+      "minimumEvidence": "local",
+      "meaning": "The negotiation was rejected or cancelled before funding."
+    },
+    "indeterminate": {
+      "terminal": false,
+      "minimumEvidence": "none",
+      "meaning": "The available records cannot establish a status; refresh or recover before acting."
+    }
+  },
+  "notRepresented": {
+    "payment-reported": "A payment claim is a counterparty assertion carried by chat; it is never an input to status.",
+    "payment-verified": "The application cannot verify fiat receipt or irreversibility; only the seller checks their own account.",
+    "disputed": "The basic escrow has no dispute or arbitration path; optional dispute modules are outside the core flow."
+  }
+}

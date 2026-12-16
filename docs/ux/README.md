@@ -1,0 +1,129 @@
+# First-time trader UX specification
+
+Status: draft, 2026-12-16. Engineering specification for the client UI. Trading stays disabled in the shipped build
+(`ReleaseEnabled=0`); nothing here enables funds, signing or a network.
+
+Related: [research matrix](research-to-requirements-matrix.md) · [design system](design-system.md) ·
+[status model (machine-readable)](trade-status-model.json) · [release readiness](RELEASE-READINESS-2026-12-16.md)
+
+## 1. Audience and principles
+
+The primary user has never traded peer to peer. They know their bank app and may have a wallet. They do not know what
+escrow can and cannot do. The UI therefore follows five rules, each traced to findings in the research matrix:
+
+1. **One status, one next step.** Every trade shows exactly one status, who must act and what to do now
+   (`nng-h1-visibility-of-system-status`).
+2. **Evidence before labels.** A settled or successful label needs fresh, finalized chain evidence and no pending
+   transaction. A UI label never authorizes fund movement (`TradeStatusView.authorizes` is the literal `false`).
+3. **Exact money, plain words.** Amounts are shown exactly. Derived figures (the effective price) are truncated, never
+   overstated, and labelled as rounded when inexact. Nothing is silently converted.
+4. **Say what escrow cannot do.** Escrow cannot see bank payments, cannot prove payment and cannot reverse one. A
+   dispute does not guarantee recovery. This copy is catalog severity `critical`.
+5. **No artificial urgency.** Countdowns come only from the agreed deadlines. Copy never pressures a decision.
+
+## 2. Information architecture
+
+| Area | Current route | Job | State in this branch |
+|---|---|---|---|
+| Home | `#/` | Profile unlock/create; teach the five trade steps, escrow limits and safety checks | Guide added |
+| Marketplace (Offers) | `#/offers` | Review trade terms read-only; samples in the demo build | Unchanged |
+| Trade review | `#/trade/<id>` | Plain-language summary, then exact terms, then risks and blocked reasons | Summary added |
+| My trades | localnet build only | Per-trade status card, actions gated by the controller | Status card added |
+| Wallet | not in the static build | — | Out of scope (no wallet connection in shipped build) |
+| Recovery | `#/recovery` | Encrypted backup, verification, restore | Unchanged |
+| Settings | `#/settings` | Language, privacy, diagnostics, updates | Unchanged |
+
+The mission's target navigation (Home / Marketplace / My trades / Wallet / Settings) needs routes the shipped build does
+not have yet. Adding them is backlog: it changes the shell and the browser gates, and needs trading enabled to be
+meaningful.
+
+## 3. Journeys
+
+### 3.1 Seller (crypto to money)
+
+1. Agree on terms → status *Offer under discussion*, then *Accepted, escrow not funded yet*; next step *Lock the crypto*.
+2. Fund escrow in the wallet → *Waiting for the chain to confirm* until the funding transaction is finalized.
+3. *Crypto locked in escrow*; next step *Check your own bank or payment account. Release only when the full agreed
+   amount has arrived.* Release requirements list shows the manual bank check as *Seller checks*.
+4. Release → *Waiting for the chain to confirm* → *Completed, crypto released* (chain evidence only).
+5. If the escrow expires first: *Escrow expired, refund available*; refund returns the crypto. If the buyer already
+   paid, the copy tells the seller to return the payment.
+
+### 3.2 Buyer (money to crypto)
+
+1. Review the offer; accept only if every amount and deadline is right.
+2. While the escrow is not funded: payment guidance *Buyer: do not send money now.*
+3. *Crypto locked in escrow* and chain time before expiry: *Pay the exact agreed amount using only the agreed payment
+   instructions, early enough for the seller to release before the escrow expires.*
+4. *Completed*: check the wallet and keep records. *Refunded*: if you paid, contact the seller; the app cannot recover it.
+
+## 4. Trade status model
+
+Source of truth: `packages/domain/src/trade-status.ts` (`deriveTradeStatus`). Published copy:
+[trade-status-model.json](trade-status-model.json), drift-tested in `packages/domain/test/trade-status.test.mjs`.
+
+```mermaid
+stateDiagram-v2
+  [*] --> proposed: negotiation taken/offered
+  proposed --> accepted: both acceptances verified
+  proposed --> expired: acceptance deadline passed
+  proposed --> cancelled: rejected or cancelled
+  accepted --> awaiting_confirmation: funding submitted
+  accepted --> expired: acceptance deadline passed
+  awaiting_confirmation --> in_escrow: funded, finalized
+  in_escrow --> awaiting_confirmation: release submitted
+  awaiting_confirmation --> completed: released, finalized
+  in_escrow --> refund_available: chain time >= escrow expiry
+  refund_available --> awaiting_confirmation: refund submitted
+  awaiting_confirmation --> refunded: refunded, finalized
+  completed --> [*]
+  refunded --> [*]
+  expired --> [*]
+  cancelled --> [*]
+  note right of awaiting_confirmation
+    Any pending transaction, provisional
+    result, or stale/unavailable/reorged
+    chain read blocks every settled label.
+    Unhealthy reads give "indeterminate".
+  end note
+```
+
+Rule order (first match wins): invalid input → stale/unavailable chain → pending transactions → provisional result →
+released → refunded → funded (by chain time) → negotiation and acceptance. The model deliberately does **not**
+represent *payment reported*, *payment verified* or *disputed*: the contract cannot observe fiat, and no dispute
+mechanism exists in this build.
+
+## 5. Financial review (trade summary)
+
+Shown above the exact terms on every trade review (`apps/web/src/ui/trade/TradeSummary.tsx`):
+
+| Row | Source | Rule |
+|---|---|---|
+| The seller locks in escrow | `amountBaseUnits`, asset decimals | Exact decimal, asset id |
+| The buyer sends to the seller | `fiatMinorUnits`, `fiatScale`, currency | Exact |
+| Price per 1 whole coin or token | `effectiveRate()` | bigint; truncated to fiat scale + 2 places; "Rounded down" note when inexact |
+| Fees | terms + BasicEscrow | No platform fee in these terms; the wallet shows network fees |
+| Offer must be accepted / refund possible | deadlines | Device-clock countdown (display only); chain decides |
+
+Re-authorization on material change: terms are canonical and hashed; any change produces a new terms hash and requires
+new signatures from both people (existing negotiation machine). The summary never edits amounts.
+
+## 6. Error and status copy guidelines
+
+- Say what happened, what it means for the money, and the one thing to do next. No error codes as the main message.
+- Never say *paid* or *received* for fiat. Say *the seller has checked their own account*.
+- Never say *safe*, *guaranteed*, *anonymous* or *protected* without the limit next to it.
+- Unknown state is a state: *Status unknown, do not act yet* with *Refresh the status*.
+- All copy lives in `apps/web/src/ui/locale/en.ts`; safety copy is in the `critical` set and cannot fall back silently.
+
+## 7. Disputes
+
+No dispute or mediation flow exists. The UI must not imply one. Current copy: escrow cannot guarantee that a
+disagreement ends with your money returned; after a refund the buyer must contact the seller; the app cannot recover a
+payment. A dispute specification is backlog and needs product and legal review before any UI.
+
+## 8. Performance and privacy
+
+- No telemetry was added. Components are pure renders of local state.
+- Lab Core Web Vitals (LCP ≤ 2.5 s, INP ≤ 200 ms, CLS ≤ 0.1) were **not measured** in this branch.
+- The localnet snapshot gained two read-only fields (`chainFresh`, `chainTimeSeconds`); no new storage or network use.
