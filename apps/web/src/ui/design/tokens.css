@@ -1,0 +1,65 @@
+/* Generated from tokens.json by apps/web/scripts/design-tokens.mjs. Do not edit by hand. */
+:root {
+  --color-text-default: #182d37;
+  --color-text-muted: #4f6068;
+  --color-text-inverse: #ffffff;
+  --color-text-link: #135c59;
+  --color-background-page: #f6f7f5;
+  --color-background-surface: #ffffff;
+  --color-background-sunken: #edf1ef;
+  --color-background-selected: #dce7e3;
+  --color-border-subtle: #d4dddc;
+  --color-border-control: #748884;
+  --color-action-primary: #135c59;
+  --color-action-primary-hover: #0f4a47;
+  --color-action-secondary-hover: #edf3f1;
+  --color-action-danger: #a3321f;
+  --color-action-danger-hover: #862816;
+  --color-focus-ring: #9c5200;
+  --color-status-neutral-surface: #f1f4f3;
+  --color-status-neutral-border: #748884;
+  --color-status-neutral-text: #182d37;
+  --color-status-info-surface: #eef4f8;
+  --color-status-info-border: #4b7a99;
+  --color-status-info-text: #1d4560;
+  --color-status-success-surface: #eef7f1;
+  --color-status-success-border: #4f8a63;
+  --color-status-success-text: #1d5232;
+  --color-status-warning-surface: #fff7e6;
+  --color-status-warning-border: #a87a22;
+  --color-status-warning-text: #5d400d;
+  --color-status-danger-surface: #fff6f3;
+  --color-status-danger-border: #b0604d;
+  --color-status-danger-text: #762d20;
+  --font-family-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-family-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-size-body: 1rem;
+  --font-size-small: 0.875rem;
+  --font-size-caption: 0.8125rem;
+  --font-size-lead: 1.125rem;
+  --font-size-title: 1.25rem;
+  --font-size-amount: 1.5rem;
+  --font-line-height-body: 1.6;
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-7: 3rem;
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-pill: 999px;
+  --size-target-min: 44px;
+  --size-content-max: 64rem;
+  --size-prose-max: 70ch;
+  --elevation-flat: none;
+  --elevation-raised: 0 1px 2px rgba(24, 45, 55, 0.08);
+  --elevation-overlay: 0 8px 24px rgba(24, 45, 55, 0.16);
+  --motion-duration-fast: 120ms;
+  --motion-duration-base: 200ms;
+  --motion-easing-standard: cubic-bezier(0.2, 0, 0, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  :root { --motion-duration-fast: 0ms; --motion-duration-base: 0ms; }
+}
