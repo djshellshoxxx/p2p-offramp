@@ -29,30 +29,37 @@ import { MAX_ESCROW_SECONDS, MIN_ESCROW_SECONDS } from './trade-terms.ts';
 export const BUYER_PAYMENT_CUTOFF_SECONDS = MIN_ESCROW_SECONDS;
 /**
  * Display policy: the shortest payment window a buyer should get between funding and the payment cutoff. 15 minutes
- * suits instant payment rails only; slower rails need longer escrow terms. It must not exceed the localnet default
- * escrow length minus its acceptance window and the payment cutoff (3600 - 900 - 1800 = 900), or default trades would
- * be told it is too late to fund before their acceptance deadline.
+ * suits instant payment rails only; slower rails need longer escrow terms. Raising it above 1020 s would shorten the
+ * localnet default funding window (3600 s escrow, 900 s to accept, less FUNDING_SUBMISSION_MARGIN_SECONDS); a test pins it.
  */
 export const BUYER_MIN_PAYMENT_WINDOW_SECONDS = 900;
 /**
- * Funding is recommended only while more than this long remains before escrow expiry, so a buyer who sees the escrow
- * funded still has more than BUYER_MIN_PAYMENT_WINDOW_SECONDS before the payment cutoff. The contract itself accepts
- * funding down to MIN_ESCROW_SECONDS; this is display guidance, never an action gate.
+ * Funding is recommended only while more than this long remains before escrow expiry, so that funding at the last
+ * recommended moment still leaves the buyer up to BUYER_MIN_PAYMENT_WINDOW_SECONDS, less the time the funding takes to
+ * confirm, before the payment cutoff. The contract itself accepts funding down to MIN_ESCROW_SECONDS; this is display
+ * guidance, never an action gate.
  */
 export const SELLER_FUNDING_CUTOFF_SECONDS = BUYER_PAYMENT_CUTOFF_SECONDS + BUYER_MIN_PAYMENT_WINDOW_SECONDS;
+/**
+ * The app refuses to start funding this close to the acceptance deadline (clock skew against block time). Mirrors
+ * FUNDING_SAFETY_MARGIN_SECONDS in packages/exchange, which depends on this package and so cannot be imported here; an
+ * apps/web test pins the two equal.
+ */
+export const FUNDING_SUBMISSION_MARGIN_SECONDS = 120;
 
 /**
- * Latest recommended funding time: min(acceptBefore, expiry - SELLER_FUNDING_CUTOFF_SECONDS), as a canonical u64
- * string; fund strictly before it. null when either input is not a canonical u64 string or the escrow is too short.
+ * Latest recommended funding time: min(acceptBefore - FUNDING_SUBMISSION_MARGIN_SECONDS, expiry -
+ * SELLER_FUNDING_CUTOFF_SECONDS), as a canonical u64 string; fund strictly before it. null when either input is not a
+ * canonical u64 string or no recommended funding time exists.
  */
 export function recommendedFundingDeadline(acceptBeforeSeconds: unknown, escrowExpirySeconds: unknown): string | null {
   let accept: bigint | null, expiry: bigint | null;
   try { accept = seconds(acceptBeforeSeconds); expiry = seconds(escrowExpirySeconds); }
   catch (error) { if (error instanceof InvalidInput) return null; throw error; }
-  const cutoff = BigInt(SELLER_FUNDING_CUTOFF_SECONDS);
-  if (accept === null || expiry === null || expiry < cutoff) return null;
-  const latest = expiry - cutoff;
-  return (accept < latest ? accept : latest).toString();
+  const cutoff = BigInt(SELLER_FUNDING_CUTOFF_SECONDS), margin = BigInt(FUNDING_SUBMISSION_MARGIN_SECONDS);
+  if (accept === null || expiry === null || expiry < cutoff || accept < margin) return null;
+  const byExpiry = expiry - cutoff, byAcceptance = accept - margin;
+  return (byAcceptance < byExpiry ? byAcceptance : byExpiry).toString();
 }
 
 export const TRADE_STATUSES = Object.freeze(['proposed', 'accepted', 'awaiting-confirmation', 'in-escrow', 'refund-available',
@@ -226,7 +233,8 @@ function view(parsed: Parsed | null, draft: Draft): TradeStatusView {
  * false when the app advises against funding, so the card never lists release checks next to "do not lock".
  */
 function releasePossible(p: Parsed, draft: Draft): boolean {
-  if (draft.status === 'refund-available' || draft.progress?.path === 'refund' || draft.nextAction === 'too-late-to-fund') return false;
+  if (draft.status === 'refund-available' || draft.progress?.path === 'refund') return false;
+  if (draft.nextAction === 'too-late-to-fund' || draft.nextAction === 'start-new-negotiation') return false;
   return !(p.time !== null && p.expiry !== null && p.time >= p.expiry);
 }
 function requirements(p: Parsed): ReleaseRequirement[] {
@@ -281,8 +289,10 @@ function derive(p: Parsed): Draft {
   const fundingClosed = known && ((p.acceptBefore !== null && p.time! >= p.acceptBefore) ||
     (p.expiry !== null && p.expiry - p.time! < BigInt(MIN_ESCROW_SECONDS)));
   const fundingNotOpen = known && p.expiry !== null && p.expiry - p.time! > BigInt(MAX_ESCROW_SECONDS);
-  // Still fundable on chain, but a buyer would get at most BUYER_MIN_PAYMENT_WINDOW_SECONDS before the payment cutoff.
-  const fundingTooLate = known && p.expiry !== null && p.expiry - p.time! <= BigInt(SELLER_FUNDING_CUTOFF_SECONDS);
+  // Still fundable on chain, but either a buyer would get at most BUYER_MIN_PAYMENT_WINDOW_SECONDS before the payment
+  // cutoff, or the app itself would refuse to start funding this close to the acceptance deadline.
+  const fundingTooLate = known && ((p.expiry !== null && p.expiry - p.time! <= BigInt(SELLER_FUNDING_CUTOFF_SECONDS)) ||
+    (p.acceptBefore !== null && p.acceptBefore - p.time! <= BigInt(FUNDING_SUBMISSION_MARGIN_SECONDS)));
   const expiredEvidence: TradeEvidence = chain?.finality === 'finalized' ? 'chain-finalized' : 'chain-provisional';
   if (p.peerAcceptance === 'invalid') return { status: 'indeterminate', reason: 'acceptance-invalid', evidence: 'none', nextAction: 'start-new-negotiation' };
   if (p.negotiation === 'rejected' || p.negotiation === 'cancelled') {
