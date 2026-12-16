@@ -1,6 +1,7 @@
 import { TRADE_PROGRESS_STEPS, type TradeStatusView } from '../../../../../packages/domain/index.ts';
 import { StatusBadge } from '../design/StatusBadge.tsx';
 import { messageGroup } from '../locale/runtime.ts';
+import { describeDeadline } from './trade-terms-display.ts';
 import { evidenceCopy, nextActionCopy, paymentCopy, reasonCopy, requirementCopy, requirementStateCopy, statusCopy, stepCopy } from './trade-status-copy.ts';
 
 const s = messageGroup('tradeStatus');
@@ -13,16 +14,22 @@ export interface TradeStatusCardProps {
   readonly headingLevel?: 3 | 4;
   /** Optional id of the enclosing trade heading, so each card's region name identifies its trade. */
   readonly contextLabelId?: string;
+  /** Escrow expiry and the latest observed chain time (canonical u64 seconds). Shown only while escrow is active. */
+  readonly escrowExpirySeconds?: string | null;
+  readonly chainTimeSeconds?: string | null;
 }
 
 /**
  * Display-only trade status. `view.authorizes` is always false and this component renders no controls, so it can
  * never be the reason funds move. The fiat payment step is never shown as done: the app cannot see bank payments.
  */
-export function TradeStatusCard({ view, headingId, headingLevel = 3, contextLabelId }: TradeStatusCardProps) {
+export function TradeStatusCard({ view, headingId, headingLevel = 3, contextLabelId, escrowExpirySeconds = null, chainTimeSeconds = null }: TradeStatusCardProps) {
   const Title = headingLevel === 4 ? 'h4' : 'h3', Sub = headingLevel === 4 ? 'h5' : 'h4';
   const status = statusCopy(view.status), payment = paymentCopy(view.paymentGuidance), progress = view.progress;
   const currentIndex = progress ? TRADE_PROGRESS_STEPS.indexOf(progress.current) : -1;
+  // Chain time, not the device clock, so this never invents urgency; static until the next chain read.
+  const expiry = (view.status === 'in-escrow' || view.status === 'refund-available') && escrowExpirySeconds !== null && chainTimeSeconds !== null
+    ? describeDeadline(escrowExpirySeconds, chainTimeSeconds) : null;
   return <section className="status-card" aria-labelledby={contextLabelId ? `${contextLabelId} ${headingId}` : headingId} data-trade-status={view.status}>
     <Title id={headingId}>{s.title}</Title>
     <div className="status-headline">
@@ -31,6 +38,7 @@ export function TradeStatusCard({ view, headingId, headingLevel = 3, contextLabe
       <span className="helper">{s.evidenceLabel}: {evidenceCopy(view.evidence)}</span>
     </div>
     {view.reason ? <p>{reasonCopy(view.reason)}</p> : null}
+    {expiry?.ok ? <p className="helper">{s.expiryLabel}: {expiry.value.text}</p> : null}
     <div className="next-action">
       <Sub>{s.nextTitle}</Sub>
       <p>{nextActionCopy(view.nextAction)}</p>

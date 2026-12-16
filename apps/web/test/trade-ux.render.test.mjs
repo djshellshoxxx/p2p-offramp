@@ -96,6 +96,15 @@ test('heading level and region name follow the surrounding outline; the status l
   assert.match(html, /<span role="status"><span class="status-badge tone-info">/);
 });
 
+test('active escrow shows time left on chain time; other statuses and missing chain time show none', () => {
+  const props = view => ({ view, headingId: 'h', escrowExpirySeconds: base.escrowExpirySeconds, chainTimeSeconds: '1700000000' });
+  const active = text(renderToStaticMarkup(createElement(TradeStatusCard, props(deriveTradeStatus({ ...base, chain: funded })))));
+  assert.ok(active.includes(`${source('tradeStatus.expiryLabel')}: 1 d remaining`));
+  const proposed = text(renderToStaticMarkup(createElement(TradeStatusCard, props(deriveTradeStatus({ ...base, negotiation: 'offered', peerAcceptance: 'absent' })))));
+  assert.ok(!proposed.includes(source('tradeStatus.expiryLabel')));
+  assert.ok(!text(card(deriveTradeStatus({ ...base, chain: funded }))).includes(source('tradeStatus.expiryLabel')));
+});
+
 test('unknown chain freshness never shows a settled or successful label', () => {
   for (const freshness of ['loading', 'stale', 'unavailable', 'reorged']) {
     const body = text(card(deriveTradeStatus({ ...base, chain: { ...funded, state: 'released', freshness } })));

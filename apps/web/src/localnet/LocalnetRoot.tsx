@@ -276,7 +276,7 @@ export function LocalnetRoot() {
         </section>}
         <Market config={config} snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
         <Sessions snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
-        <section aria-labelledby="trades-title"><h2 id="trades-title">Your trades</h2>{snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}{snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy || Boolean(review)} send={send} status={<TradeStatusCard view={localnetTradeStatus(trade, snapshot.sessions, statusNow)} headingId={`trade-status-${trade.id}`} headingLevel={4} contextLabelId={`trade-title-${trade.id}`} />} />)}</section>
+        <section aria-labelledby="trades-title"><h2 id="trades-title">Your trades</h2>{snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}{snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy || Boolean(review)} send={send} status={<TradeStatusCard view={localnetTradeStatus(trade, snapshot.sessions, statusNow)} headingId={`trade-status-${trade.id}`} headingLevel={4} contextLabelId={`trade-title-${trade.id}`} escrowExpirySeconds={trade.escrowExpirySeconds} chainTimeSeconds={trade.chainTimeSeconds} />} />)}</section>
       </div>}
       <BackupPanel key={`backup:${snapshot.profileId ?? 'locked'}`} unlocked={unlocked} busy={busy} send={send} />
     </>}

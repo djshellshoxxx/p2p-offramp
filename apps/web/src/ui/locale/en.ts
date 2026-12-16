@@ -1000,6 +1000,7 @@ const definitions = {
     "stepStateCurrent": "Current step",
     "stepStateLater": "Later",
     "stepStateNotChecked": "Not checked by the app",
+    "expiryLabel": "Escrow expiry, at the last chain read",
     "requirementsTitle": "Before the crypto can be released",
     "requirementEscrowFunded": "The escrow is funded on the chain.",
     "requirementNoPending": "No transaction is still pending.",
