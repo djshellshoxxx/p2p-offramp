@@ -148,7 +148,7 @@ export class LocalnetController {
         fiatScale: r.agreement.fiatScale, paymentInstructions: r.agreement.paymentInstructions, acceptBeforeSeconds: r.acceptBeforeSeconds,
         escrowExpirySeconds: r.escrowExpirySeconds, peerAcceptance: trade.acceptance, resumption: trade.resumption,
         canResume: trade.restored && trade.sessionId === null && ownWallet && fresh && clear && fundingWindow && trade.state === 'absent',
-        chainState: trade.state, chainObservedAtMs: trade.observedAt,
+        chainState: trade.state, chainObservedAtMs: trade.observedAt, chainFresh: fresh, chainTimeSeconds: trade.chainTimestamp,
         intents: intents.map(intent => ({ id: intent.intentId, action: intent.action, state: intent.state, hash: intent.submission.chain === 'evm' ? intent.submission.hash : null })),
         chat: trade.messages,
         approval, tokenReadError: trade.tokenReadError, canApprove: admission && approval !== null && approval.nextAmountBaseUnits !== null,
