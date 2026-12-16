@@ -13,6 +13,7 @@ import { SignedUpdatePanel } from './SignedUpdatePanel.tsx';
 import { GenericAppShare } from './GenericAppShare.tsx';
 import type { AssetUpdateController } from '../../../../packages/security/update-view.ts';
 import { localeStore, type BundledLocaleStore } from './locale/runtime.ts';
+import { TradeGuide } from './guide/TradeGuide.tsx';
 
 const pageTitleSources: Readonly<Record<Route['page'], () => string>> = {
   home: () => m.homeTitle, offers: () => m.offersTitle, trade: () => m.tradeTitle,
@@ -58,6 +59,7 @@ export function Home({ services, unlocked, restoredProfileId, onSelectionConsume
           </div>
         : null}
     </section>
+    <TradeGuide />
     <section className="plain-section" aria-labelledby="disabled-title">
       <h2 id="disabled-title">{m.disabledTitle}</h2><p>{m.disabledText}</p>
       <div className="actions"><a href="#/offers">{m.openOffers}<span aria-hidden="true"> →</span></a>

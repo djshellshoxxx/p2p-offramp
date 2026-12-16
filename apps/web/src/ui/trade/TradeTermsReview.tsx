@@ -2,6 +2,10 @@ import type { ReviewedEvmTerms } from '../../../../../packages/domain/index.ts';
 import { checkDisplayText } from './display-text.ts';
 import { tradeMessages as t } from './trade-messages.ts';
 import { describeDeadline, formatFiatMinor, formatUnits, fullAddress, type DisplayResult } from './trade-terms-display.ts';
+import { TradeSummary } from './TradeSummary.tsx';
+import { messageGroup } from '../locale/runtime.ts';
+
+const summaryMessages = messageGroup('tradeSummary');
 
 export type TermsSource = 'file' | 'synthetic-sample' | 'saved-review' | 'local-draft';
 export interface TradeTermsReviewProps {
@@ -62,6 +66,8 @@ export function TradeTermsReview({ review, nowSeconds, source }: TradeTermsRevie
     <h2 id="trade-terms-title">{t.title}</h2>
     <p className="helper">{t.intro}</p>
     <p className={source === 'synthetic-sample' ? 'warning' : 'helper'}>{source === 'synthetic-sample' ? t.sourceSynthetic : source === 'saved-review' ? t.sourceSaved : source === 'local-draft' ? t.sourceDraft : t.sourceFile}</p>
+    <TradeSummary review={review} nowSeconds={nowSeconds} />
+    <h3>{summaryMessages.exactTitle}</h3>
     <p className="helper">{t.addressHelp}</p>
     <dl className="terms">
       <dt>{t.amount}</dt><dd><Amount review={review} /></dd>
