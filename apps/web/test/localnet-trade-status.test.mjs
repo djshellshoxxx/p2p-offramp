@@ -21,10 +21,15 @@ test('stale observation, pending intents and restored rechecks never yield a set
   const pending = localnetTradeStatus(trade({ chainState: 'released', intents: [{ id: 'i', action: 'release', state: 'submitted', hash: null }] }), sessions, NOW);
   assert.equal(pending.status, 'awaiting-confirmation');
   assert.equal(localnetTradeStatus(trade({ intents: [{ id: 'i', action: 'release', state: 'finalized', hash: null }], chainState: 'released' }), sessions, NOW).status, 'completed');
-  const restored = localnetStatusInput(trade({ sessionId: null, restored: true, peerAcceptance: 'recheck-required', chainState: 'absent' }), sessions, NOW);
-  // A saved agreement awaiting recheck is accepted-but-unverified: refresh, never "start a new negotiation".
-  assert.equal(restored.peerAcceptance, 'unknown'); assert.equal(restored.negotiation, 'accepted');
-  assert.equal(localnetTradeStatus(trade({ sessionId: null, restored: true, peerAcceptance: 'recheck-required', chainState: 'absent' }), sessions, NOW).nextAction, 'refresh');
+  const saved = resumption => trade({ sessionId: null, restored: true, peerAcceptance: 'recheck-required', chainState: 'absent', resumption });
+  // A saved agreement awaiting (or blocked on) its recheck is status unknown with refresh; without proof only a new negotiation helps.
+  for (const resumption of ['required', 'blocked']) {
+    const restored = localnetStatusInput(saved(resumption), sessions, NOW);
+    assert.equal(restored.peerAcceptance, 'unknown'); assert.equal(restored.negotiation, 'accepted');
+    const view = localnetTradeStatus(saved(resumption), sessions, NOW);
+    assert.equal(view.status, 'indeterminate'); assert.equal(view.nextAction, 'refresh');
+  }
+  assert.equal(localnetTradeStatus(saved('unavailable'), sessions, NOW).nextAction, 'start-new-negotiation');
   assert.notEqual(localnetTradeStatus(trade({ sessionId: null, restored: true, peerAcceptance: 'recheck-required', chainState: 'absent' }), sessions, NOW).paymentGuidance, 'follow-agreed-instructions');
 });
 
@@ -36,6 +41,9 @@ test('unknown session or intent values fail closed', () => {
   // withdrawn accompanies a rejected or cancelled session: the trade reads as cancelled, not as a bad signature.
   const rejected = [{ ...sessions[0], state: 'rejected' }];
   assert.equal(localnetTradeStatus(trade({ peerAcceptance: 'withdrawn', chainState: 'absent' }), rejected, NOW).status, 'cancelled');
+  // Tombstoned terms can never be funded, even while the session still reads 'offered'.
+  const offered = [{ ...sessions[0], state: 'offered' }];
+  assert.equal(localnetTradeStatus(trade({ peerAcceptance: 'withdrawn', chainState: 'absent' }), offered, NOW).status, 'cancelled');
   assert.equal(localnetStatusInput(trade({ chainState: null }), sessions, NOW).chain, null);
 });
 

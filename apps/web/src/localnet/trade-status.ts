@@ -24,10 +24,13 @@ function acceptance(value: string): PeerAcceptance {
 export function localnetStatusInput(trade: LocalnetTradeView, sessions: readonly LocalnetSessionView[], nowMs: number): TradeStatusInput {
   const session = trade.sessionId === null ? undefined : sessions.find(candidate => candidate.id === trade.sessionId);
   const peerAcceptance = acceptance(trade.peerAcceptance);
-  // A restored trade has no live session but was saved after agreement: show it as accepted and awaiting the
-  // recheck (unverified acceptance yields "refresh", never funding or payment guidance).
-  const negotiation: NegotiationState = session && NEGOTIATION.has(session.state) ? session.state as NegotiationState
-    : peerAcceptance === 'verified' || (trade.restored && trade.sessionId === null) ? 'accepted' : 'none';
+  // Withdrawn acceptance means the terms were tombstoned: they can never be accepted or funded, whatever the session says.
+  // A restored trade has no live session: while its recheck is pending or blocked it is accepted-but-unknown (status
+  // unknown, refresh); with no bilateral proof ('unavailable') only a new negotiation can continue.
+  const restoredPending = trade.restored && trade.sessionId === null && (trade.resumption === 'required' || trade.resumption === 'blocked');
+  const negotiation: NegotiationState = trade.peerAcceptance === 'withdrawn' ? 'cancelled'
+    : session && NEGOTIATION.has(session.state) ? session.state as NegotiationState
+    : peerAcceptance === 'verified' || restoredPending ? 'accepted' : 'none';
   const observed = trade.chainObservedAtMs;
   const fresh = trade.chainFresh && observed !== null && Number.isFinite(nowMs) && nowMs >= observed && nowMs - observed < LOCALNET_FRESHNESS_MS;
   const pendingActions: PendingAction[] = trade.intents.filter(intent => !RESOLVED_INTENT.has(intent.state))
