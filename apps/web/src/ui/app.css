@@ -140,6 +140,7 @@ details.disclosure[open] > summary { border-bottom: 1px solid var(--color-border
 .trade-progress .step-text { display: flex; flex-direction: column; min-height: 2rem; justify-content: center; }
 .trade-progress .step-state { color: var(--color-text-muted); font-size: var(--font-size-small); }
 .trade-progress li[aria-current="step"] .step-label { font-weight: 700; }
+.trade-progress li[data-state="unchecked"] .step-marker { border-style: dashed; }
 @media (min-width: 800px) {
   .trade-progress { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--space-3); }
   .trade-progress li { grid-template-columns: minmax(0, 1fr); justify-items: start; }
@@ -184,7 +185,8 @@ details.disclosure[open] > summary { border-bottom: 1px solid var(--color-border
 .status-card .next-action { border-left: 4px solid var(--color-action-primary); padding: var(--space-3) var(--space-4); background: var(--color-background-sunken); border-radius: var(--radius-sm); }
 .status-card .next-action p:last-child { margin-bottom: 0; }
 .requirement-list { list-style: none; padding: 0; margin: var(--space-3) 0; display: grid; gap: var(--space-2); }
-.requirement-list li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-2); align-items: start; }
+.requirement-list li { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-2); align-items: baseline; }
+.requirement-list li > span:last-child { flex: 1 1 12rem; min-width: 0; }
 
 /* Public QR display has an unbroken quiet zone, exact text wrapping and no inline styles. */
 .qr-panel { min-width: 0; }

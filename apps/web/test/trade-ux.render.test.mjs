@@ -36,6 +36,9 @@ test('every reachable status renders complete catalog copy, one current step and
     assert.ok(body.includes(source('tradeStatus.notAuthority')));
     assert.ok((html.match(/aria-current="step"/g) ?? []).length <= 1);
     assert.match(html, new RegExp(`data-trade-status="${view.status}"`));
+    // The app cannot see fiat payments: the pay step is never rendered as done, on any path.
+    assert.doesNotMatch(html, /<li data-state="done"><span class="step-marker" aria-hidden="true">✓<\/span><span class="step-text"><span class="step-label">Buyer pays/);
+    if (view.status === 'refund-available') assert.ok(!body.includes(source('tradeStatus.requirementsTitle')));
     if (view.paymentGuidance === 'do-not-pay') assert.ok(body.includes(source('tradeStatus.paymentDoNotPay')));
     if (input.role === 'seller') assert.ok(!body.includes(source('tradeStatus.paymentDoNotPay')) && !body.includes(source('tradeStatus.paymentFollow')));
   }
@@ -67,12 +70,30 @@ test('buyer after escrow expiry is told not to pay and the fourth step reads as 
   assert.match(html, /<li data-state="current" aria-current="step">.*?Refund to seller/);
 });
 
-test('completed trade marks every step done, shows chain evidence and no release requirements', () => {
+test('completed trade marks steps done except the unchecked payment, shows chain evidence and no release requirements', () => {
   const html = card(deriveTradeStatus({ ...base, chain: { ...funded, state: 'released' } })), body = text(html);
-  assert.equal((html.match(/data-state="done"/g) ?? []).length, 5);
+  assert.equal((html.match(/data-state="done"/g) ?? []).length, 4);
+  assert.match(html, /<li data-state="unchecked"><span class="step-marker" aria-hidden="true">3<\/span><span class="step-text"><span class="step-label">Buyer pays<\/span><span class="step-state">Not checked by the app/);
   assert.doesNotMatch(html, /aria-current/);
   assert.ok(body.includes(source('tradeStatus.evidenceChainFinalized')));
   assert.ok(!body.includes(source('tradeStatus.requirementsTitle')));
+});
+
+test('a buyer inside the payment cutoff is told not to pay; a refunded seller is told to return any payment', () => {
+  const late = text(card(deriveTradeStatus({ ...base, chain: funded, chainTimeSeconds: '1700085000' })));
+  assert.ok(late.includes(source('tradeStatus.nextTooLateToPay')) && late.includes(source('tradeStatus.paymentDoNotPay')));
+  const refunded = text(card(deriveTradeStatus({ ...base, role: 'seller', chain: { ...funded, state: 'refunded' } })));
+  assert.ok(refunded.includes(source('tradeStatus.nextCheckRefundReturnPayment')));
+  assert.ok(!/Nothing else is needed/.test(refunded));
+});
+
+test('heading level and region name follow the surrounding outline; the status label is announced', () => {
+  const html = renderToStaticMarkup(createElement(TradeStatusCard, { view: deriveTradeStatus({ ...base, role: 'seller', chain: funded }),
+    headingId: 'card-1', headingLevel: 4, contextLabelId: 'trade-1' }));
+  assert.match(html, /^<section class="status-card" aria-labelledby="trade-1 card-1"/);
+  assert.match(html, /<h4 id="card-1">Trade status<\/h4>/); assert.match(html, /<h5>What to do now<\/h5>/);
+  assert.doesNotMatch(html, /<h3|<h4>/);
+  assert.match(html, /<span role="status"><span class="status-badge tone-info">/);
 });
 
 test('unknown chain freshness never shows a settled or successful label', () => {
@@ -102,6 +123,9 @@ test('summary shows both exact amounts, an exact effective price and the fee dis
   assert.ok(html.includes('<span class="amount">493.80 EUR</span>'));
   assert.ok(!body.includes(source('tradeSummary.priceRounded')), 'exact price carries no rounding note');
   assert.ok(body.includes(source('tradeSummary.feesText')));
+  assert.ok(body.includes(`${source('tradeSummary.releaseUntil')} 1 d 2 h 46 min 40 s remaining`) || body.includes(source('tradeSummary.releaseUntil')));
+  assert.ok(body.includes(source('tradeSummary.releaseUntilHelp')) && body.includes(source('tradeSummary.acceptBy')));
+  assert.ok(!/refund possible/.test(body), 'the expiry countdown is never paired with refund wording');
   assert.doesNotMatch(html, /<button|<form|<input|href=/);
 });
 

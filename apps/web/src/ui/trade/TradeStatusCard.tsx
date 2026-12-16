@@ -5,39 +5,54 @@ import { evidenceCopy, nextActionCopy, paymentCopy, reasonCopy, requirementCopy,
 
 const s = messageGroup('tradeStatus');
 
+export interface TradeStatusCardProps {
+  /** Output of deriveTradeStatus(); never constructed by hand. */
+  readonly view: TradeStatusView;
+  readonly headingId: string;
+  /** Level of the card title in the surrounding outline; sub-headings use the next level. */
+  readonly headingLevel?: 3 | 4;
+  /** Optional id of the enclosing trade heading, so each card's region name identifies its trade. */
+  readonly contextLabelId?: string;
+}
+
 /**
- * Display-only trade status. Input must come from deriveTradeStatus(); `view.authorizes` is always false and this
- * component renders no controls, so it can never be the reason funds move.
+ * Display-only trade status. `view.authorizes` is always false and this component renders no controls, so it can
+ * never be the reason funds move. The fiat payment step is never shown as done: the app cannot see bank payments.
  */
-export function TradeStatusCard({ view, headingId }: { readonly view: TradeStatusView; readonly headingId: string }) {
+export function TradeStatusCard({ view, headingId, headingLevel = 3, contextLabelId }: TradeStatusCardProps) {
+  const Title = headingLevel === 4 ? 'h4' : 'h3', Sub = headingLevel === 4 ? 'h5' : 'h4';
   const status = statusCopy(view.status), payment = paymentCopy(view.paymentGuidance), progress = view.progress;
   const currentIndex = progress ? TRADE_PROGRESS_STEPS.indexOf(progress.current) : -1;
-  return <section className="status-card" aria-labelledby={headingId} data-trade-status={view.status}>
-    <h3 id={headingId}>{s.title}</h3>
+  return <section className="status-card" aria-labelledby={contextLabelId ? `${contextLabelId} ${headingId}` : headingId} data-trade-status={view.status}>
+    <Title id={headingId}>{s.title}</Title>
     <div className="status-headline">
-      <StatusBadge tone={status.tone} label={status.text} />
+      {/* Announces a changed status label once; evidence text stays outside the live region. */}
+      <span role="status"><StatusBadge tone={status.tone} label={status.text} /></span>
       <span className="helper">{s.evidenceLabel}: {evidenceCopy(view.evidence)}</span>
     </div>
     {view.reason ? <p>{reasonCopy(view.reason)}</p> : null}
     <div className="next-action">
-      <h4>{s.nextTitle}</h4>
+      <Sub>{s.nextTitle}</Sub>
       <p>{nextActionCopy(view.nextAction)}</p>
       {payment ? <p className={view.paymentGuidance === 'do-not-pay' ? 'warning' : undefined}><strong>{payment}</strong></p> : null}
     </div>
     {progress ? <ol className="trade-progress" aria-label={s.progressLabel}>
       {TRADE_PROGRESS_STEPS.map((step, index) => {
         // A terminal "done" step is complete, not pending: mark it done rather than current.
-        const done = index < currentIndex || (step === 'done' && progress.current === 'done');
-        const current = !done && index === currentIndex;
-        return <li key={step} data-state={done ? 'done' : current ? 'current' : 'later'} aria-current={current ? 'step' : undefined}>
-          <span className="step-marker" aria-hidden="true">{done ? '✓' : String(index + 1)}</span>
+        const passed = index < currentIndex || (step === 'done' && progress.current === 'done');
+        const current = !passed && index === currentIndex;
+        // Position alone never proves a fiat payment, so a passed "pay" step is "not checked", not done.
+        const state = passed ? step === 'pay' ? 'unchecked' : 'done' : current ? 'current' : 'later';
+        return <li key={step} data-state={state} aria-current={current ? 'step' : undefined}>
+          <span className="step-marker" aria-hidden="true">{state === 'done' ? '✓' : String(index + 1)}</span>
           <span className="step-text"><span className="step-label">{stepCopy(step, progress.path)}</span>
-            <span className="step-state">{done ? s.stepStateDone : current ? s.stepStateCurrent : s.stepStateLater}</span></span>
+            <span className="step-state">{state === 'done' ? s.stepStateDone : state === 'unchecked' ? s.stepStateNotChecked
+              : current ? s.stepStateCurrent : s.stepStateLater}</span></span>
         </li>;
       })}
     </ol> : null}
     {view.releaseRequirements.length > 0 ? <>
-      <h4>{s.requirementsTitle}</h4>
+      <Sub>{s.requirementsTitle}</Sub>
       <ul className="requirement-list">
         {view.releaseRequirements.map(requirement => {
           const state = requirementStateCopy(requirement.state);

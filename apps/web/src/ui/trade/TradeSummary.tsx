@@ -14,7 +14,7 @@ export function TradeSummary({ review, nowSeconds }: { readonly review: Reviewed
   const crypto = formatUnits(review.amountBaseUnits, asset.decimals);
   const fiat = formatFiatMinor(agreement.fiatMinorUnits, agreement.fiatScale, agreement.fiatCurrency);
   const rate = effectiveRate({ amountBaseUnits: review.amountBaseUnits, decimals: asset.decimals, fiatMinorUnits: agreement.fiatMinorUnits, fiatScale: agreement.fiatScale });
-  const acceptBy = describeDeadline(review.acceptBeforeSeconds, nowSeconds), refundAfter = describeDeadline(review.escrowExpirySeconds, nowSeconds);
+  const acceptBy = describeDeadline(review.acceptBeforeSeconds, nowSeconds), releaseUntil = describeDeadline(review.escrowExpirySeconds, nowSeconds);
   return <section className="summary-card" aria-labelledby="trade-summary-title">
     <h3 id="trade-summary-title">{m.title}</h3>
     <dl className="summary-facts">
@@ -27,7 +27,8 @@ export function TradeSummary({ review, nowSeconds }: { readonly review: Reviewed
         {rate.value.exact ? null : <><br /><small className="helper">{m.priceRounded}</small></>}</> : m.priceUnavailable}</dd>
       <dt>{m.fees}</dt><dd>{m.feesText}</dd>
       <dt>{m.acceptBy}</dt><dd>{acceptBy.ok ? acceptBy.value.text : <span className="notice error">{t.invalid}</span>}</dd>
-      <dt>{m.refundAfter}</dt><dd>{refundAfter.ok ? refundAfter.value.text : <span className="notice error">{t.invalid}</span>}</dd>
+      <dt>{m.releaseUntil}</dt><dd>{releaseUntil.ok ? releaseUntil.value.text : <span className="notice error">{t.invalid}</span>}
+        <br /><small className="helper">{m.releaseUntilHelp}</small></dd>
     </dl>
   </section>;
 }

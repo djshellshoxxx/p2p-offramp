@@ -908,7 +908,7 @@ const definitions = {
     "stepAgreeTitle": "Agree on the terms",
     "stepAgree": "Buyer and seller review the same exact amounts, payment method and deadlines. Nothing moves yet.",
     "stepFundTitle": "The seller locks the crypto in escrow",
-    "stepFund": "The seller's wallet sends the crypto to the escrow contract. Check the escrow on the chain, not a message from the other person.",
+    "stepFund": "Before the acceptance deadline, the seller's wallet sends the crypto to the escrow contract. Check the escrow on the chain, not a message from the other person.",
     "stepPayTitle": "The buyer sends the money",
     "stepPay": "Only after the escrow is confirmed, the buyer pays the exact agreed amount using the agreed payment instructions.",
     "stepReleaseTitle": "The seller checks and releases",
@@ -935,8 +935,9 @@ const definitions = {
     "priceUnavailable": "Not shown: these amounts cannot be compared exactly.",
     "fees": "Fees",
     "feesText": "These terms contain no platform fee. Your wallet shows any network fee before you approve a transaction.",
-    "acceptBy": "The offer must be accepted",
-    "refundAfter": "If not released, refund possible",
+    "acceptBy": "Accept and lock in escrow before",
+    "releaseUntil": "The seller can release until",
+    "releaseUntilHelp": "After that, release is no longer possible and the crypto can only be refunded to the seller.",
     "exactTitle": "Exact terms"
   },
   "tradeStatus": {
@@ -972,19 +973,22 @@ const definitions = {
     "nextPayWithAgreedInstructions": "Pay the exact agreed amount using only the agreed payment instructions, early enough for the seller to release before the escrow expires.",
     "nextRefundEscrow": "The escrow expired and can no longer be released. You can refund the crypto to your wallet. If the buyer already paid you, return their payment.",
     "nextDoNotPayContactSeller": "Do not pay. The escrow expired and can no longer be released to you. If you already paid, contact the seller.",
-    "nextKeepReceipt": "Keep your records of this trade. Nothing else is needed.",
-    "nextCheckWalletKeepReceipt": "Check that the crypto arrived in your wallet and keep your records.",
+    "nextKeepReceipt": "Keep your records of this trade.",
+    "nextCheckWalletKeepReceipt": "Check that the crypto arrived in your wallet and keep your records. If it is not there, the escrow contract may be holding it for you to withdraw.",
     "nextIfPaidContactSeller": "The crypto was returned to the seller. If you paid, contact the seller about returning your payment. The app cannot recover it.",
     "nextStartNewNegotiation": "This trade cannot continue. Start a new negotiation if you still want to trade.",
     "nextRefresh": "Refresh the status. Do not pay or release until the status is confirmed.",
+    "nextTooLateToPay": "Do not pay now. Too little time is left before the escrow expires for the seller to check a payment and release. If you already paid, contact the seller.",
+    "nextCheckRefundReturnPayment": "The crypto was refunded to you. If the buyer paid you, return their payment. If the crypto is not in your wallet, the escrow contract may be holding it for you to withdraw.",
+    "nextWaitToFund": "The escrow cannot be funded yet because its expiry is more than 7 days away. Refresh later.",
     "paymentDoNotPay": "Buyer: do not send money now.",
     "paymentFollow": "Buyer: send money only with the agreed payment instructions.",
     "evidenceLabel": "Based on",
     "evidenceNone": "No confirmed record yet",
     "evidenceLocal": "This device's records only",
     "evidencePeerSigned": "Acceptance signed by both people",
-    "evidenceChainProvisional": "The chain, not final yet",
-    "evidenceChainFinalized": "The chain, confirmed",
+    "evidenceChainProvisional": "A chain read that is not final yet",
+    "evidenceChainFinalized": "The last confirmed chain read",
     "progressLabel": "Trade progress",
     "stepAgree": "Agree on terms",
     "stepFund": "Lock in escrow",
@@ -995,6 +999,7 @@ const definitions = {
     "stepStateDone": "Done",
     "stepStateCurrent": "Current step",
     "stepStateLater": "Later",
+    "stepStateNotChecked": "Not checked by the app",
     "requirementsTitle": "Before the crypto can be released",
     "requirementEscrowFunded": "The escrow is funded on the chain.",
     "requirementNoPending": "No transaction is still pending.",
@@ -1062,7 +1067,7 @@ const contexts: Record<Group, string> = {
 const docsAnchor = '00_PLANNING_AND_THREAT_MODELING/feature_0.12_product_completion/module_0.12.3_localization/spec-natural-language-localization-tooltips-and-accessibility.md';
 const critical = new Set(['shell.createConsent', 'shell.restoreConsent', 'shell.uncheckedHelp', 'shell.backupVerifyScope', 'shell.retentionConsent', 'shell.retentionLimits', 'shell.retentionRestoreWarning', 'trade.risk', 'recovery.unverified', 'recovery.private', 'diagnostics.privacy', 'privacy.policyRelaxConsent', 'privacy.policyUnknownCoverage', 'drafts.confirmAmounts', 'drafts.confirmIdentities', 'drafts.confirmEmptyInstructions', 'drafts.backupLimits', 'analytics.help', 'shell.shareAppHelp']);
 for (const key of ['updates.consent', 'updates.recoveryRequired', 'updates.freshOrigin', 'updates.disabled', 'updates.acceptFailed']) critical.add(key);
-for (const key of ['guide.escrowLimits', 'guide.buyerRisk', 'guide.safetyReceipt', 'tradeSummary.priceRounded', 'tradeSummary.feesText', 'tradeStatus.paymentDoNotPay', 'tradeStatus.requirementBankReceipt', 'tradeStatus.nextCheckBankThenRelease', 'tradeStatus.nextDoNotPayContactSeller', 'tradeStatus.notAuthority']) critical.add(key);
+for (const key of ['guide.escrowLimits', 'guide.buyerRisk', 'guide.safetyReceipt', 'tradeSummary.priceRounded', 'tradeSummary.feesText', 'tradeStatus.paymentDoNotPay', 'tradeStatus.requirementBankReceipt', 'tradeStatus.nextCheckBankThenRelease', 'tradeStatus.nextDoNotPayContactSeller', 'tradeStatus.notAuthority', 'tradeStatus.nextTooLateToPay', 'tradeStatus.nextCheckRefundReturnPayment', 'tradeStatus.stepStateNotChecked', 'tradeSummary.releaseUntilHelp']) critical.add(key);
 for (const key of ['qr.intro', 'qr.chainScope', 'qr.fingerprintHelp', 'qr.unauthenticated', 'qr.inviteOpen', 'qr.confirmed', 'qr.compareHelp', 'qr.match']) critical.add(key);
 const groups: Record<string, Record<string, MessageEntry>> = Object.create(null), catalog: Record<string, MessageEntry> = Object.create(null);
 for (const group of Object.keys(definitions) as Group[]) {
