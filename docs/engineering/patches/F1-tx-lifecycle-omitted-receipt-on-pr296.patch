@@ -1,0 +1,100 @@
+diff --git a/packages/domain/src/tx-lifecycle.ts b/packages/domain/src/tx-lifecycle.ts
+index a6dbfb8f..3a0d61e4 100644
+--- a/packages/domain/src/tx-lifecycle.ts
++++ b/packages/domain/src/tx-lifecycle.ts
+@@ -560,8 +560,13 @@ class EvmLifecycle implements EvmTxLifecycle {
+             // hashless action, including restored cancelled releases/refunds. Keeping those as separate
+             // successor-required replacements can otherwise make a funded exit permanently conflict.
+             nonceTakenElsewhere = hash === null && await this.#nonceFinalizedElsewhere(records, intent, account, nonce, request.chainId, finalizedNumber, read, signal);
+-            if (hash !== null) outcome = 'replaced';
+-            else if (nonceTakenElsewhere) outcome = conflict ? 'pending' : 'replaced';
++            if (hash !== null) {
++              // An omitted receipt is untrusted provider evidence. While the escrow shows this intent's effect, only a
++              // canonical successful successor at this nonce explains it; otherwise stay non-terminal and re-read later.
++              const contradicted = effects !== null && escrowState !== null && effects.includes(escrowState) &&
++                !await this.#successorExplainsEffect(records, intent, account, nonce, read, signal);
++              outcome = contradicted ? 'pending' : 'replaced';
++            } else if (nonceTakenElsewhere) outcome = conflict ? 'pending' : 'replaced';
+             // An approval without that proof or a recorded hash has no escrow effect to observe.
+             else if (effects === null) outcome = 'pending';
+             else if (escrowState !== null && effects.includes(escrowState)) {
+@@ -631,6 +636,14 @@ class EvmLifecycle implements EvmTxLifecycle {
+       await authorize(written); return done(outcome, written, escrowState, evidence);
+     }, 'UNAVAILABLE');
+   }
++  async #successorExplainsEffect(records: readonly Intent[], intent: Intent, account: string, nonce: bigint,
++    read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>, signal: AbortSignal): Promise<boolean> {
++    for (const other of records) {
++      if (other.intentId !== intent.intentId && other.replacementOf === intent.intentId &&
++        await this.#canonicalSuccessorReceipt(other, account, nonce, read, signal, true)) return true;
++    }
++    return false;
++  }
+   async #canonicalSuccessorReceipt(successor: Intent, account: string, requiredNonce: bigint | null,
+     read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>, signal: AbortSignal, requireSuccess = false): Promise<boolean> {
+     if (successor.submission.chain !== 'evm' || successor.submission.hash === null || successor.submission.nonce === null ||
+diff --git a/packages/domain/test/tx-lifecycle.test.mjs b/packages/domain/test/tx-lifecycle.test.mjs
+index 9561d630..16404495 100644
+--- a/packages/domain/test/tx-lifecycle.test.mjs
++++ b/packages/domain/test/tx-lifecycle.test.mjs
+@@ -957,3 +957,60 @@ test('numeric bounds, NaN/negative wallet context, prototype pollution, and rest
+   } finally { close(env); }
+ });
+ 
++
++/** Restarts the lifecycle over a provider that omits receipts for `hidden` and a journal whose terminal authorizations are recorded. */
++async function omittingReceipts(env, hidden) {
++  env.life.dispose();
++  const reader = env.chain.reader(), readReceipt = reader.receipt, authorized = [];
++  reader.receipt = async (hash, signal) => hash === hidden ? ok(null) : readReceipt(hash, signal);
++  const journal = { ...env.journal, authorizeTerminal: (intentId, transition, signal) => { authorized.push([intentId, transition.state]); return env.journal.authorizeTerminal(intentId, transition, signal); } };
++  env.life = createEvmTxLifecycle({ journal, reader, wallet: env.wallet.request, policy, retry });
++  await env.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: 1 });
++  return authorized;
++}
++
++test('F1: an omitted receipt for a recorded hash never retires a fund or release to replaced while the escrow shows its effect', async () => {
++  for (const action of ['fund', 'release']) {
++    const env = await setup();
++    try {
++      let target;
++      if (action === 'fund') {
++        target = val(await env.life.prepare(fund()));
++      } else {
++        const funding = val(await env.life.prepare(fund()));
++        val(await env.life.submit(funding)); env.chain.mine(2); env.chain.finalized = env.chain.latest().number;
++        assert.equal((await outcome(env, funding.intentId)).outcome, 'finalized');
++        target = val(await env.life.prepare({ binding, action: 'release', expectedEscrowState: 'funded', call: { to: ESCROW, data: NOOP, value: '0' } }));
++      }
++      const sent = val(await env.life.submit(target));
++      env.chain.mine(2);
++      if (action === 'release') env.chain.escrow[env.chain.escrow.length - 1] = env.chain.escrow[env.chain.escrow.length - 2] = 'released';
++      const authorized = await omittingReceipts(env, sent.hash);
++      const result = await outcome(env, target.intentId);
++      assert.notEqual(result.outcome, 'replaced', `${action}: contradictory evidence must not resolve optimistically`);
++      assert.deepEqual([result.outcome, result.intent.state, result.intent.submission.hash], ['pending', 'pending', sent.hash], action);
++      assert.deepEqual(authorized, [], `${action}: no terminal authority from an omitted receipt`);
++      assert.equal(env.journal.isTerminalVerified(target.intentId), false);
++      assert.equal((await stored(env, target.intentId)).state, 'pending');
++      // Once the provider serves the canonical receipt again, the inclusion is classified normally.
++      await start(env);
++      assert.equal((await outcome(env, target.intentId)).outcome, 'confirmed');
++    } finally { close(env); }
++  }
++});
++
++test('F1 control: an omitted receipt with a consumed nonce and no escrow effect still resolves to replaced', async () => {
++  const env = await setup();
++  try {
++    const funding = val(await env.life.prepare(fund()));
++    val(await env.life.submit(funding)); env.chain.mine(2); env.chain.finalized = env.chain.latest().number;
++    assert.equal((await outcome(env, funding.intentId)).outcome, 'finalized');
++    const release = val(await env.life.prepare({ binding, action: 'release', expectedEscrowState: 'funded', call: { to: ESCROW, data: NOOP, value: '0' } }));
++    const sent = val(await env.life.submit(release));
++    env.chain.mine(2); // escrow stays funded: the release effect is absent
++    const authorized = await omittingReceipts(env, sent.hash);
++    const result = await outcome(env, release.intentId);
++    assert.deepEqual([result.outcome, result.intent.state, result.escrowState], ['replaced', 'replaced', 'funded']);
++    assert.deepEqual(authorized, [[release.intentId, 'replaced']]);
++  } finally { close(env); }
++});
