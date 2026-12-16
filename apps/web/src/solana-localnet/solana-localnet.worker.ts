@@ -50,7 +50,10 @@ host.addEventListener('message', event => {
   if (message.kind === 'wallet.result') {
     const job = jobs.get(message.id); if (!job) return;
     jobs.delete(message.id); clearTimeout(job.timer);
-    if (message.ok === true) job.resolve(message.value); else job.reject(Error('WALLET_UNAUTHORIZED'));
+    if (message.ok === true) job.resolve(message.value);
+    else if (message.ok === false && message.code === 'USER_REJECTED') {
+      job.reject(Object.assign(Error('USER_REJECTED'), { code: 'USER_REJECTED' }));
+    } else job.reject(Error('WALLET_UNAUTHORIZED'));
     return;
   }
   if (message.kind !== 'command' || !Number.isSafeInteger(message.id) || message.id <= lastCommand) return;

@@ -16,13 +16,14 @@ const words = node => Array.isArray(node) ? node.map(words).join('') : typeof no
 
 // Maintained TSX handlers with controlled client results; real controller/schema coverage is separate.
 // This does not claim native browser, Worker, chain or download-manager execution.
-async function mounted(t) {
+async function mounted(t, initialTrade = {}) {
   const states = [], refs = [], effects = [], calls = [], downloads = [], blobs = [];
   let stateAt = 0, refAt = 0, effectAt = 0, live = true, listener, held;
-  let snapshot = { version: 1, phase: 'ready', profileIds: [PROFILE], profileId: PROFILE, wallet: null, review: null, error: null,
+  let snapshot = { version: 1, phase: 'ready', profileIds: [PROFILE], profileId: PROFILE, wallet: null, review: null, error: null, proposals: [], tradeCapacity: { used: 1, limit: 8 },
     trades: [{ id: TRADE, role: 'seller', seller: 'public-seller', buyer: 'public-buyer', amountBaseUnits: '100',
       deadlineSeconds: '2000', escrow: 'public-escrow', state: 'funded', paidOut: false, chainTimeSeconds: '1000',
-      restored: false, intents: [], payoutBlockedBy: [], rentTopUpLamports: null, canRelease: false, canRefund: false, canPayout: false }] };
+      restored: false, intents: [], payoutBlockedBy: [], rentTopUpLamports: null, canRelease: false, canRefund: false, canPayout: false,
+      ...initialTrade }] };
   const client = { snapshot: () => snapshot, subscribe(fn) { listener = fn; fn(snapshot); return () => {}; }, dispose() {},
     async request(command) {
       calls.push(command);
@@ -87,4 +88,21 @@ for (const retire of ['lock', 'replaceProfile', 'hide', 'unmount']) {
 test('a failed public recovery request shows its error and creates no file', async t => {
   const ui = await mounted(t), pending = ui.start(); pending.fail(); await turn();
   assert.equal(ui.downloads.length, 0); assert.equal(nodes(ui.render(), n => n.props.role === 'alert').length, 1);
+});
+test('settlement shows a replacement button only for the exact currently eligible recovery intent', async t => {
+  const dropped = { action: 'payout', state: 'dropped', signature: 'synthetic' };
+  const current = { ...dropped, id: 'current_payout', canRebuild: true };
+  const ui = await mounted(t, { state: 'released', intents: [
+    { ...dropped, id: 'superseded_payout', canRebuild: false },
+    { ...dropped, id: 'missing_authority' },
+    { ...dropped, id: 'non_boolean_authority', canRebuild: 'true' },
+    current,
+  ] });
+  assert.equal(ui.button('Review separate payout').props.disabled, true);
+  const replacements = nodes(ui.render(), n => n.type === 'button' && words(n) === 'Review a new payout after this definitive drop');
+  assert.equal(replacements.length, 1);
+  assert.equal(replacements[0].props.disabled, false);
+  replacements[0].props.onClick(); await turn();
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.calls.at(-1))),
+    { type: 'review.prepare', tradeId: TRADE, action: 'payout', maxRentTopUpLamports: '0', rebuildOf: current.id });
 });
