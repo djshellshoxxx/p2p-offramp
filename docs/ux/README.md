@@ -114,7 +114,10 @@ released → refunded → funded (by chain time and the buyer payment cutoff) �
 negotiation expires once the G16 funding window has closed on chain time. An accepted negotiation whose counterparty
 acceptance cannot be verified yet reads as *status unknown* (refresh), never as an open discussion. Terms with no
 usable negotiation record (for example a restored agreement that cannot resume) still expire once the window closes.
-Rejected, cancelled and invalid-acceptance records keep their own labels after the window closes. Release checks are
+Rejected, cancelled and invalid-acceptance records keep their own labels after the window closes. Advice thresholds
+(the buyer payment cutoff, the funding cutoff and the funding margin) use the later of chain time and the device clock,
+because a finalized chain timestamp lags real time and the exchange checks its margin on the device clock. A device clock
+can only make advice more cautious; status labels, evidence and countdowns use chain time alone. Release checks are
 listed only while a release is still possible: not after expiry, on the refund path, in a terminal state, when the
 advice is not to lock, or when the trade cannot continue (*start a new negotiation*).
 
