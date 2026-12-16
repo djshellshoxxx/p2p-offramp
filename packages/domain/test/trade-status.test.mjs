@@ -194,6 +194,28 @@ test('a device clock ahead of chain time only makes advice more cautious; chain 
   for (const bad of ['01', '', '1e3', 3000, '-1']) assert.equal(funded('3000', bad).reason, 'invalid-input', String(bad));
 });
 
+test('each half of each funding threshold is pinned to the right clock', () => {
+  const view = (terms, chainTimeSeconds, deviceTimeSeconds, extra = {}) => deriveTradeStatus(base({ ...terms, chainTimeSeconds, deviceTimeSeconds, ...extra }));
+  // Expiry cutoff (2700 s) on the later clock, isolated from the acceptance margin (acceptBefore is far away).
+  const wide = { acceptBeforeSeconds: '4000', escrowExpirySeconds: '6000' };
+  assert.equal(view(wide, '3000', null).nextAction, 'fund-escrow');
+  for (const extra of [{}, { role: 'buyer' }, { negotiation: 'offered', role: 'buyer', peerAcceptance: 'absent' }]) {
+    assert.equal(view(wide, '3000', '3300', extra).nextAction, 'too-late-to-fund', JSON.stringify(extra));
+  }
+  // The 7-day upper bound (wait-to-fund) is a contract rule: chain time alone, so a device clock ahead cannot open it.
+  const far = { acceptBeforeSeconds: '1800300000', escrowExpirySeconds: String(1_800_000_000 + 604_830) };
+  assert.equal(view(far, '1800000000', null).nextAction, 'wait-to-fund');
+  assert.equal(view(far, '1800000000', '1800000060').nextAction, 'wait-to-fund');
+  assert.equal(view(far, '1800000000', String(1_800_000_000 + 86_400)).nextAction, 'wait-to-fund');
+  // The expiry half of the closed window is chain-only too: a device clock past it gives no terminal label.
+  const late = view({ acceptBeforeSeconds: '3000', escrowExpirySeconds: '6000' }, '1700', '4300');
+  assert.equal(late.status, 'accepted'); assert.equal(late.nextAction, 'too-late-to-fund'); assert.equal(late.evidence, 'peer-signed'); assert.equal(late.terminal, false);
+  // Release checks and the refund-window requirement follow chain time as well.
+  const funded = view({}, '3000', '9000', { chain: fresh('funded') });
+  assert.deepEqual(funded.releaseRequirements.map(r => [r.id, r.state]),
+    [['escrow-funded', 'met'], ['no-pending-transactions', 'met'], ['before-refund-deadline', 'met'], ['seller-confirmed-bank-receipt', 'manual']]);
+});
+
 test('negotiation records keep precedence over an expired funding window', () => {
   const closed = { chainTimeSeconds: ACCEPT };
   for (const negotiation of ['rejected', 'cancelled']) {

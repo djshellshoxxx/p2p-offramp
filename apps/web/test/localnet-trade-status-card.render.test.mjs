@@ -31,3 +31,9 @@ test('each card names its own trade and sits under the trade heading', () => {
   assert.match(second, /<span class="visually-hidden"> cdcdcdcd<\/span>/);
   assert.match(first, /Escrow expiry, at the last chain read: 1 d remaining/);
 });
+
+test('the escrow countdown uses chain time even when the device clock is ahead of it', () => {
+  // Chain time 1700000000, expiry 1700086400: one day left on chain time. The device clock is 50,000 s later.
+  const html = render(trade({ chainObservedAtMs: 1_700_050_000_000 }), 1_700_050_010_000);
+  assert.match(html, /Escrow expiry, at the last chain read: 1 d remaining/);
+});

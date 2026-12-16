@@ -10,8 +10,9 @@
  * - Chain observation is the only authority for funding and settlement. A stale, loading, unavailable or reorged
  *   read vetoes every label, including terminal ones; provisional results or unresolved submissions are only
  *   "awaiting confirmation". Success (`completed`) requires a fresh, finalized release with nothing pending.
- * - Deadlines are judged on chain time, never the device clock. Unknown chain time never opens the release window,
- *   never closes it, and never tells a buyer to pay.
+ * - Status labels, evidence and deadlines are judged on chain time. The device clock is used only to make advice more
+ *   cautious (the payment cutoff and the funding thresholds use the later of the two clocks); it never changes a label.
+ *   Unknown chain time never opens the release window, never closes it, and never tells a buyer to pay.
  * - A buyer is told to follow payment instructions only while finalized funding is observed and at least
  *   BUYER_PAYMENT_CUTOFF_SECONDS remain before the refund deadline. Counterparty messages, screenshots or payment claims are not inputs: this module cannot represent
  *   "payment reported" or "payment verified", and the basic escrow has no dispute path (see `notRepresented`).
