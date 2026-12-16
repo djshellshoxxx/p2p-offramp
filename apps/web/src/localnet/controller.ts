@@ -43,8 +43,10 @@ const expectedOf = (reviewed: ReviewedEvmTerms) => ({ seller: reviewed.seller, b
   amountBaseUnits: reviewed.amountBaseUnits, expirySeconds: reviewed.escrowExpirySeconds });
 const pending = (intent: Intent): boolean => !['finalized', 'failed', 'expired', 'replaced'].includes(intent.state);
 /**
- * Snapshot gate for funding, approval and resume: the same G16 rule (`checkFundingWindow`) that resume and the spending
- * preflight enforce, upper bound included, so the UI never offers an action that those checks would refuse.
+ * Snapshot gate for funding, approval and resume: the G16 rule (`checkFundingWindow`, upper bound included) at the
+ * finalized anchor time, exactly as `#resume` applies it. Guidance only: the spending preflight stays the authority. It
+ * re-checks at the latest head time and with the 120 s D1 margin, so it can still refuse an offered action, and near the
+ * 604800 s bound this gate can stay closed until the finalized block catches up (fail closed).
  */
 function insideFundingWindow(reviewed: ReviewedEvmTerms, chainTimeSeconds: string): boolean {
   try { checkFundingWindow(reviewed.acceptBeforeSeconds, reviewed.escrowExpirySeconds, chainTimeSeconds); return true; }
