@@ -122,10 +122,13 @@ try {
   await page.waitForURL(/#\/trade\/[A-Za-z0-9_-]{22}$/);
   const freshUrl = page.url();
   await page.getByRole('heading', { level: 1, name: 'Trade review', exact: true }).waitFor();
+  const techDetails = main.locator('details.disclosure');
+  assert.equal(await techDetails.getAttribute('open'), null, 'technical details start collapsed');
+  await page.locator('#technical-details-summary').click();
   let text = await mainText();
   for (const expected of ['Preview only. Trading is disabled in this build.', '0.25 native', '250000000000000000 base units at 18 decimals', '123.45 EUR',
     SELLER, BUYER, '1 h remaining', '1 d 1 h remaining', 'None (core manual trade).', 'SYNTHETIC demo instructions.\nDo not send real money.',
-    'SYNTHETIC test-only sample', 'Manual settlement risk', 'Not computed in this build because signing is disabled.', '31337']) {
+    'SYNTHETIC test-only sample', 'Manual settlement risk', 'Fiat payment safety', 'Not computed in this build because signing is disabled.', '31337']) {
     assert.ok(text.includes(expected), `fresh review shows ${JSON.stringify(expected)}`);
   }
   assert.ok(!text.includes('The acceptance deadline has passed'));
@@ -152,6 +155,8 @@ try {
   await page.setInputFiles('#terms-file', await writeDoc('native.json', documentFor('native')));
   await page.getByRole('button', { name: 'Check terms', exact: true }).click();
   await page.waitForURL(/#\/trade\/[A-Za-z0-9_-]{22}$/);
+  assert.equal(await main.locator('details.disclosure').getAttribute('open'), null, 'file review technical details start collapsed');
+  await page.locator('#technical-details-summary').click();
   text = await mainText();
   for (const expected of ['1 native', '1000000000000000000 base units at 18 decimals', '50.00 USD', 'Expired', 'local-test-cap v1',
     'Not supported by this build.', 'The acceptance deadline has passed', 'The terms require optional capabilities', 'a local file you selected',

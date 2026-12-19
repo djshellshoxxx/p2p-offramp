@@ -29,6 +29,7 @@ const replacements = new Map([
     .map(name => [localPath(`../src/ui/${name}.tsx`), inert([name])]),
   [localPath('../src/localnet/LocalnetRoot.tsx'), 'export const LocalnetRoot = props => ({ type: "localnet-fixture", props });'],
   [localPath('../src/solana-localnet/SolanaLocalnetRoot.tsx'), 'export const SolanaLocalnetRoot = props => ({ type: "solana-localnet-fixture", props });'],
+  [localPath('../src/demo/PagesDemoRoot.tsx'), 'export const PagesDemoRoot = props => ({ type: "pages-demo-fixture", props });'],
 ]);
 
 // Execute the maintained main, OfflineRoot, App, Settings, share leaf and URL
@@ -39,7 +40,7 @@ const replacements = new Map([
 async function compile(localnet = false, solana = false) {
   const bundle = await build({ configFile: false, logLevel: 'silent', define: {
     __P2P_LOCALNET__: String(localnet), __P2P_SOLANA_LOCALNET__: String(solana),
-    __P2P_SYNTHETIC_DEMO__: 'false', __P2P_TESTNET__: 'false',
+    __P2P_SYNTHETIC_DEMO__: 'false', __P2P_PUBLIC_DEMO__: 'false', __P2P_TESTNET__: 'false',
   }, plugins: [{
     name: 'generic-app-share-composition-fixture', enforce: 'pre',
     resolveId(id, importer) {
