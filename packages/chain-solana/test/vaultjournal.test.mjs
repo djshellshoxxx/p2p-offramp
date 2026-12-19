@@ -43,7 +43,7 @@ function client(t, s, options = {}) {
   return env;
 }
 const records = async (s, env) => ok(await s.journal.read(env.binding)).records;
-const sendCount = env => env.cluster.calls.filter(call => call.method === 'sendTransaction').length;
+const sendCount = env => env.cluster.sendCalls.length;
 function land(env, signature, state = 1, paid = 0, err = null) {
   env.cluster.advance(2); env.cluster.land(signature, { err });
   if (err === null) env.cluster.setEscrow({ state, paid });

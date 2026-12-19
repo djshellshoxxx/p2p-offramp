@@ -3,8 +3,8 @@ import { EncryptedVaultService, EncryptedBackupService, type VaultStore } from '
 import { decodeBase64url, encodeBase64url, parseStrictJsonBytes, type VaultSession, type VaultSessionLease } from '../../../../packages/schemas/index.ts';
 import { createSolanaEscrowClient, SolanaVaultJournal, parseRecoveryDocument, recoveryBinding, recoveryExits, decodeBase64,
   encodeBase64, unsignedTransaction, type SolanaEscrowClient, type PreparedSolanaAction, type SolanaRecoveryDocument,
-  type BoundSolanaTrade, type SolanaWalletPort, type SolanaWalletSession, type SolanaReadRpc, type SolanaEscrowSnapshot,
-  type SolanaIntentRecord } from '../../../../packages/chain-solana/localnet.ts';
+  type BoundSolanaTrade, type SolanaWalletPort, type SolanaWalletSession, type SolanaReadRpc, type SolanaSendRpc,
+  type SolanaEscrowSnapshot, type SolanaIntentRecord } from '../../../../packages/chain-solana/localnet.ts';
 import type { SolanaLocalnetConfig } from './config.ts';
 import type { SolanaCommand, SolanaResult, SolanaReview, SolanaSnapshot, SolanaTradeView } from './protocol.ts';
 import { fields, fail, parseSolanaCommand, SolanaUiFailure } from './validation.ts';
@@ -27,16 +27,21 @@ export interface SolanaControllerOptions {
   readonly now?: () => number; readonly monotonicNow?: () => number;
 }
 export class SolanaRecoveryController {
-  readonly #config: SolanaLocalnetConfig; readonly #walletPort: SolanaWalletPort; readonly #rpc: SolanaReadRpc;
+  readonly #config: SolanaLocalnetConfig; readonly #walletPort: SolanaWalletPort;
+  readonly #rpc: SolanaReadRpc; readonly #sendRpc: SolanaSendRpc;
   readonly #options: SolanaControllerOptions; readonly #vault: EncryptedVaultService; readonly #backup: EncryptedBackupService;
   #session: VaultSession | null = null; #lease: VaultSessionLease | null = null; #journal: SolanaVaultJournal | null = null;
   #client: SolanaEscrowClient | null = null; #wallet: SolanaWalletSession | null = null; #review: Review | null = null;
   #trades = new Map<string, Trade>(); #profiles: readonly string[] = []; #epoch = 0; #busy = false; #closed = false;
   #dropping = false; #error: string | null = null; #abort = new AbortController(); #deadline = 0; #lastMono = 0;
   #idle: ReturnType<typeof setTimeout> | undefined; #reviewTimer: ReturnType<typeof setTimeout> | undefined;
-  constructor(config: SolanaLocalnetConfig, wallet: SolanaWalletPort, rpc: SolanaReadRpc, options: SolanaControllerOptions = {}) {
+  constructor(
+    config: SolanaLocalnetConfig, wallet: SolanaWalletPort, rpc: SolanaReadRpc, sendRpc: SolanaSendRpc,
+    options: SolanaControllerOptions = {},
+  ) {
     if (config.ReleaseEnabled !== 0 || config.network.chain !== 'solana' || config.network.environment !== 'local') fail('WRONG_CHAIN');
-    this.#config = config; this.#walletPort = wallet; this.#rpc = rpc; this.#options = options;
+    if (!rpc || typeof rpc !== 'object' || !sendRpc || typeof sendRpc !== 'object' || (sendRpc as unknown) === (rpc as unknown)) fail('INVALID_INPUT');
+    this.#config = config; this.#walletPort = wallet; this.#rpc = rpc; this.#sendRpc = sendRpc; this.#options = options;
     this.#vault = new EncryptedVaultService(options.store, crypto, { lifecycle: false });
     this.#backup = new EncryptedBackupService(options.store);
   }
@@ -69,8 +74,9 @@ export class SolanaRecoveryController {
   dispose(): void { if (!this.#closed) { this.#drop(); this.#closed = true; this.#vault.dispose(); this.#backup.dispose(); } }
   #native(): SolanaEscrowClient {
     this.#guard();
-    this.#client ??= createSolanaEscrowClient({ rpc: this.#rpc, wallet: this.#walletPort, journal: this.#journal!, registry: this.#config.registry,
-      clock: { now: this.#now }, margins: this.#config.margins, walletChain: 'solana:localnet' });
+    this.#client ??= createSolanaEscrowClient({ rpc: this.#rpc, sendRpc: this.#sendRpc, wallet: this.#walletPort,
+      journal: this.#journal!, registry: this.#config.registry, clock: { now: this.#now }, margins: this.#config.margins,
+      walletChain: 'solana:localnet' });
     return this.#client;
   }
   #emit(): void { try { this.#options.onSnapshot?.(this.snapshot()); } catch { /* Display observers have no authority. */ } }

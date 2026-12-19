@@ -16,6 +16,23 @@ export interface TradeTermsReviewProps {
   readonly source: TermsSource;
 }
 
+/**
+ * Display-only English copy for progressive disclosure and fiat payment safety checks.
+ * Kept local here so locale/ files remain untouched in this change; promote to locale/en.ts in a catalog batch.
+ */
+export const REVIEW_SAFETY_COPY = Object.freeze({
+  technicalSummary: 'Technical details (network, contract and transaction IDs)',
+  technicalNote: 'Exact protocol identifiers and hashes are kept here in full for verification. Nothing is hidden or shortened.',
+  paymentSafetyTitle: 'Fiat payment safety checks',
+  paymentSafetyIntro: 'Bank and card payments have no guaranteed finality: a transfer that appears in an account can still be reversed or charged back later, and this app cannot verify or reverse fiat payments.',
+  paymentSafetyChecks: Object.freeze([
+    'Check Confirmation of Payee: make sure the recipient name shown by your bank matches the agreed payment instructions before sending money.',
+    'Do not trust screenshots, emails, or fake payment receipts. Sellers should release only after checking their own bank or payment account directly.',
+    'Watch for chargebacks and third-party payments. Use only the agreed payment method and account details.',
+    'Ignore pressure to release early or pay to a different account outside these agreed terms.',
+  ]),
+});
+
 function Text({ result }: { readonly result: DisplayResult<string> }) {
   return result.ok ? <>{result.value}</> : <span className="notice error">{t.invalid}</span>;
 }
@@ -83,23 +100,36 @@ export function TradeTermsReview({ review, nowSeconds, source }: TradeTermsRevie
         {agreement.capabilities.map(capability => <li key={capability.id}><code><bdi dir="ltr">{capability.id}</bdi></code> <CapabilityVersion version={capability.version} />
           {review.unsupportedCapabilities.includes(capability.id) ? <> <span className="notice error">{t.capabilityUnsupported}</span></> : null}</li>)}
       </ul>}</dd>
-      <dt>{t.network}</dt><dd>{review.network.id}</dd>
-      <dt>{t.chainId}</dt><dd>{review.network.chainId}</dd>
-      <dt>{t.environment}</dt><dd>{review.network.environment}</dd>
-      <dt>{t.deployment}</dt><dd>{review.deployment.id}</dd>
-      <dt>{t.contract}</dt><dd><Address value={review.deployment.address} /></dd>
-      <dt>{t.orderId}</dt><dd><code className="exact"><bdi dir="ltr">{review.orderId}</bdi></code></dd>
-      <dt>{t.revision}</dt><dd>{review.revision}</dd>
-      <dt>{t.sellerNonce}</dt><dd><code className="exact"><bdi dir="ltr">{review.sellerNonce}</bdi></code></dd>
     </dl>
     <p className="helper">{t.clockNote}</p>
-    <h3>{t.hashes}</h3>
-    <dl className="terms">
-      <dt>{t.agreementHash}</dt><dd><code className="exact"><bdi dir="ltr">{review.privateAgreementSha256}</bdi></code></dd>
-      <dt>{t.capabilitiesHash}</dt><dd><code className="exact"><bdi dir="ltr">{review.capabilitiesSha256}</bdi></code></dd>
-      <dt>{t.termsDigest}</dt><dd>{t.termsDigestUnavailable}</dd>
-    </dl>
+    <details className="disclosure">
+      <summary id="technical-details-summary">{REVIEW_SAFETY_COPY.technicalSummary}</summary>
+      <p className="helper">{REVIEW_SAFETY_COPY.technicalNote}</p>
+      <dl className="terms">
+        <dt>{t.network}</dt><dd>{review.network.id}</dd>
+        <dt>{t.chainId}</dt><dd>{review.network.chainId}</dd>
+        <dt>{t.environment}</dt><dd>{review.network.environment}</dd>
+        <dt>{t.deployment}</dt><dd>{review.deployment.id}</dd>
+        <dt>{t.contract}</dt><dd><Address value={review.deployment.address} /></dd>
+        <dt>{t.orderId}</dt><dd><code className="exact"><bdi dir="ltr">{review.orderId}</bdi></code></dd>
+        <dt>{t.revision}</dt><dd>{review.revision}</dd>
+        <dt>{t.sellerNonce}</dt><dd><code className="exact"><bdi dir="ltr">{review.sellerNonce}</bdi></code></dd>
+      </dl>
+      <h3>{t.hashes}</h3>
+      <dl className="terms">
+        <dt>{t.agreementHash}</dt><dd><code className="exact"><bdi dir="ltr">{review.privateAgreementSha256}</bdi></code></dd>
+        <dt>{t.capabilitiesHash}</dt><dd><code className="exact"><bdi dir="ltr">{review.capabilitiesSha256}</bdi></code></dd>
+        <dt>{t.termsDigest}</dt><dd>{t.termsDigestUnavailable}</dd>
+      </dl>
+    </details>
     <section className="warning" aria-labelledby="settlement-risk-title"><h3 id="settlement-risk-title">{t.riskTitle}</h3><p>{t.risk}</p></section>
+    <section className="warning" aria-labelledby="payment-safety-title">
+      <h3 id="payment-safety-title">{REVIEW_SAFETY_COPY.paymentSafetyTitle}</h3>
+      <p>{REVIEW_SAFETY_COPY.paymentSafetyIntro}</p>
+      <ul className="check-list">
+        {REVIEW_SAFETY_COPY.paymentSafetyChecks.map(item => <li key={item}>{item}</li>)}
+      </ul>
+    </section>
     <section className="plain-section" aria-labelledby="blocked-title">
       <h3 id="blocked-title">{t.blockedTitle}</h3>
       <ul>

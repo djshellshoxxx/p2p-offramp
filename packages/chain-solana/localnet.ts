@@ -6,7 +6,8 @@ export { parseRecoveryDocument, recoveryBinding, recoveryExits } from './src/rec
 export type { SolanaRecoveryDocument } from './src/recovery.ts';
 export type { BoundSolanaTrade } from './src/bind.ts';
 export type { SolanaWalletPort, SolanaWalletSession } from './src/wallet.ts';
-export type { SolanaEscrowSnapshot, SolanaReadRpc } from './src/reader.ts';
+export type { SolanaEscrowSnapshot, SolanaReadMethod, SolanaReadRpc } from './src/reader.ts';
+export type { SolanaSendOptions, SolanaSendRpc } from './src/submit.ts';
 export type { SolanaIntentRecord } from './src/intent.ts';
 export { encodeBase64, unsignedTransaction } from './src/message.ts';
 export { decodeBase64 } from './src/codec.ts';

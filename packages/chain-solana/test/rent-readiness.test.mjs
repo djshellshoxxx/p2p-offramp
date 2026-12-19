@@ -11,7 +11,7 @@ import { account, error, key, ok, RENT, RENT_MIN, rentBytes, request, SYSTEM, SY
 const BLOCKHASH = key('rent-readiness-blockhash');
 const unknownRent = env => env.cluster.world.accounts.set(RENT, account(rentBytes(6960, '000000000000f83f'), SYSVAR));
 const knownRent = env => env.cluster.world.accounts.set(RENT, account(rentBytes(), SYSVAR));
-const sends = env => env.cluster.calls.filter(call => call.method === 'sendTransaction').length;
+const sends = env => env.cluster.sendCalls.length;
 function fixture(t, state = 1) {
   const env = setupClient('native', { clusterOptions: { world: { escrow: { state } } } });
   t.after(() => env.client.dispose());
@@ -114,8 +114,11 @@ test('a prepared payout rechecks rent before signing and before physical send', 
     error(await env.client.confirm(prepared, session), 'CONFLICT');
     assert.equal(env.walletFake.calls.sign.length, phase === 'before-sign' ? 0 : 1);
     assert.equal(sends(env), 0);
-    assert.equal(env.journalFake.records(env.binding)[0].state, 'cancelled');
-    assert.equal(env.journalFake.records(env.binding)[0].sendMarkedAt, null);
+    const record = env.journalFake.records(env.binding)[0];
+    assert.equal(record.state, phase === 'before-sign' ? 'cancelled' : 'signed');
+    assert.equal(record.sendMarkedAt, null);
+    if (phase === 'before-sign') assert.equal(record.signature, null);
+    else assert.notEqual(record.signature, null);
   }
 });
 
