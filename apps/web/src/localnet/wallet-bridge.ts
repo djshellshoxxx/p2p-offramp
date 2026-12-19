@@ -27,8 +27,19 @@ export function createLocalnetWalletBridge(provider: Eip1193Provider, now: () =>
       return () => { if (generation === epoch) connect = false; };
     },
     beginReview(review) {
-      if (disposed || physicalPrompt || connect || approval || review.expiresAtMs <= now() || review.walletRequests.length < 1 || review.walletRequests.length > 2 ||
-          review.walletRequests.some(request => !REVIEWED_METHODS.has(request.method))) return rejected();
+      if (disposed || physicalPrompt || connect || approval || !Number.isSafeInteger(review.expiresAtMs) ||
+          review.expiresAtMs <= now() || !Array.isArray(review.walletRequests)) return rejected();
+      const requests = review.walletRequests;
+      switch (review.action) {
+        case 'offer': case 'accept':
+          if (requests.length < 1 || requests.length > 2) return rejected();
+          for (const request of requests) if (request?.method !== 'eth_signTypedData_v4') return rejected();
+          break;
+        case 'approve': case 'fund': case 'release': case 'refund':
+          if (requests.length !== 1 || requests[0]?.method !== 'eth_sendTransaction') return rejected();
+          break;
+        default: return rejected();
+      }
       const current = { generation, deadline: review.expiresAtMs, requests: review.walletRequests.map(request => JSON.stringify(request)), next: 0 };
       approval = current;
       return () => { if (approval === current) approval = null; };
@@ -38,13 +49,12 @@ export function createLocalnetWalletBridge(provider: Eip1193Provider, now: () =>
       if (disposed || !request || typeof request.method !== 'string' || JSON.stringify(request).length > 80_000) return rejected();
       if (READS.has(request.method)) return provider.request(request);
       if (physicalPrompt) return rejected();
-      const epoch = generation;
+      const epoch = generation, current = approval;
       if (request.method === 'eth_requestAccounts') {
         if (!connect || request.params !== undefined && request.params.length !== 0) return rejected();
         connect = false;
       } else {
         if (!REVIEWED_METHODS.has(request.method)) return rejected();
-        const current = approval;
         if (!current || current.generation !== epoch || current.deadline <= now() || current.requests[current.next] !== JSON.stringify(request)) return rejected();
         current.next++;
       }
@@ -54,7 +64,13 @@ export function createLocalnetWalletBridge(provider: Eip1193Provider, now: () =>
         if (disposed || epoch !== generation) return rejected();
         const value = await send.call(provider, request);
         if (disposed || epoch !== generation) return rejected();
+        // A signature can still authorize subsequent work. A send may already have
+        // broadcast, so preserve its result for reconciliation after the deadline.
+        if (request.method === 'eth_signTypedData_v4' && (!current || current !== approval || current.deadline <= now())) return rejected();
         return value;
+      } catch (error) {
+        if (approval === current) approval = null;
+        throw error;
       } finally { physicalPrompt = false; }
     },
     dispose() { disposed = true; revoke(); },

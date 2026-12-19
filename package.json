@@ -36,6 +36,8 @@
     "test:browser": "node scripts/test-vault-browser.mjs && node scripts/test-runtime-browser.mjs && node scripts/test-content-policy-browser.mjs && node scripts/test-reseal-crash-browser.mjs && node scripts/test-lifecycle-tabs-browser.mjs",
     "build": "npm run typecheck && node apps/web/scripts/build.mjs",
     "build:demo": "npm run typecheck && node apps/web/scripts/build.mjs demo",
+    "build:pages-demo": "npm run typecheck && node apps/web/scripts/build.mjs pages-demo",
+    "test:pages-demo:browser": "node scripts/test-pages-demo-browser.mjs",
     "build:testnet": "npm run typecheck && node apps/web/scripts/build.mjs testnet",
     "build:localnet": "node apps/web/scripts/build.mjs localnet",
     "check:docs": "node --import ./scripts/test-support/register-tsx.mjs scripts/docs/validate.mjs",

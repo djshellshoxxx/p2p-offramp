@@ -143,12 +143,24 @@ async function finalizeProgram() {
 const sendLog = [];
 const rpcPort = {
   async request({ method, params = [], signal }) {
+    if (method === 'sendTransaction') throw new Error('sendTransaction must not use SolanaReadRpc');
     if (method === 'getGenesisHash') return COMPILED_GENESIS;
-    if (method === 'sendTransaction') sendLog.push(params[0]);
     const res = await fetch(RPC_URL, { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal });
     const json = await res.json();
     if (json.error) throw new Error(`rpc ${method} error ${json.error.code}`);
+    return json.result;
+  },
+};
+const sendRpcPort = {
+  async sendTransaction(wireBase64, options) {
+    sendLog.push(wireBase64);
+    const rpcOpts = { encoding: options.encoding, skipPreflight: options.skipPreflight, maxRetries: options.maxRetries };
+    const res = await fetch(RPC_URL, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'sendTransaction', params: [wireBase64, rpcOpts] }),
+      signal: options.signal });
+    const json = await res.json();
+    if (json.error) throw new Error(`rpc sendTransaction error ${json.error.code}`);
     return json.result;
   },
 };
@@ -206,7 +218,8 @@ function registry() {
 }
 let intentCounter = 0;
 function makeClient(journal, margins = MARGINS) {
-  return createSolanaEscrowClient({ rpc: rpcPort, wallet: keypairWallet([keys.seller, keys.buyer, keys.refundSeller]),
+  return createSolanaEscrowClient({ rpc: rpcPort, sendRpc: sendRpcPort,
+    wallet: keypairWallet([keys.seller, keys.buyer, keys.refundSeller]),
     journal, registry: registry(), clock: { now: () => Date.now() }, margins, walletChain: CHAIN,
     freezeAuthorityPermits: [{ mint: d.FREEZABLE_MINT, freezeAuthority: keys.mintAuthority.address }],
     random: n => Uint8Array.from(randomBytes(n)), timeoutMs: 15_000 });

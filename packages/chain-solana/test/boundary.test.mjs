@@ -42,11 +42,13 @@ test('src-has-no-io-or-forbidden-apis', () => {
     for (const word of forbidden) assert.ok(!text.includes(word), `${name}: ${word}`);
     if (ACCEPTANCE_SOURCES.has(name)) assert.doesNotMatch(text, SIGNING_APIS, name);
   }
-  // The exceptions are narrow: one import, one RPC method name.
+  // The exceptions are narrow: one curve import, one non-retrying sendRpc call.
   const wallet = sources.find(([name]) => name === 'wallet.ts')[1];
   assert.deepEqual(importSpecifiers(wallet).filter(spec => spec.startsWith('@noble')), ['@noble/curves/ed25519.js']);
   const submit = sources.find(([name]) => name === 'submit.ts')[1];
-  assert.equal(submit.match(/'sendTransaction'/g).length, 1);
+  assert.equal(submit.match(/['"`]sendTransaction['"`]/g), null);
+  assert.equal(submit.match(/\bsendTransaction\s*\(/g)?.length, 1);
+  assert.equal(submit.match(/\bsendRpc\.sendTransaction\b/g)?.length, 1);
 });
 
 /**
