@@ -8,8 +8,7 @@
  *      SIGKILLed before the hash returns; a fresh process reconciles to confirmed and then finalized.
  *   2. replaced: a higher-gas same-nonce transaction from the same dev account replaces the pending fund; the
  *      intent reconciles to replaced and an explicit successor at the next nonce confirms.
- *   3. dropped: the pending fund is removed from anvil's pool; past the expiry it reconciles to dropped and a
- *      same-nonce successor confirms.
+ *   3. dropped twice: a same-nonce successor confirms after two expired attempts. The seller can still release.
  *   4. Anvil consumes the nonce and funds the escrow. Hiding that receipt must keep the intent pending.
  *      Restoring the receipt allows finalization, then a separate release pays the buyer.
  *   5. A rejecting receiver defers payout. A later withdrawal drains its shared recipient/asset credit.
@@ -92,6 +91,24 @@ function connect(port) {
 }
 /** EIP-1193 request over the anvil node. Anvil's dev accounts are unlocked, so this is the "wallet" too. */
 const request = ({ method, params }) => rpc(method, params ?? []);
+
+/** Suppress exactly one receipt in the reader while keeping native nonce, block and state reads intact. */
+function receiptOmission(hash) {
+  const control = {
+    hash,
+    hidden: null,
+    async read(args) {
+      const result = await request(args);
+      if (args.method !== 'eth_getTransactionReceipt' || args.params[0] !== control.hash) return result;
+      control.hidden = result;
+      return null;
+    },
+    assertHidden() {
+      assert.deepEqual([control.hidden?.transactionHash, control.hidden?.status], [control.hash, '0x1']);
+    },
+  };
+  return control;
+}
 
 /** Journal view of a vault that refuses every mutation; the journal's empty freshness commit still runs. */
 const readOnlyVault = vault => Object.freeze({
@@ -363,13 +380,28 @@ async function main() {
 
   // A successor that actually funded the escrow must remain distinguishable from an unexplained missing receipt.
   // Re-open the journal so no in-memory verification can admit the exit.
-  const exitAfterSuccessor = async (binding, originalId, expectedState, successorId) => {
+  const exitAfterSuccessor = async (binding, originals, successorId, hiddenHash) => {
+    if (hiddenHash) {
+      // A temporary omission of the final successor's receipt revokes authority over its predecessors.
+      // Once the provider recovers, repeated reads during exit preparation must remain consistent.
+      const omission = receiptOmission(hiddenHash);
+      const interrupted = await openClient(storePath, profileId, escrow, request, false, omission.read);
+      try {
+        const firstId = originals[0][0];
+        const unresolved = val(await interrupted.life.reconcile(firstId), 'successor receipt missing');
+        omission.assertHidden();
+        assert.equal(unresolved.escrowState, 'funded');
+        assert.equal(interrupted.journal.isTerminalVerified(firstId), false);
+      } finally { interrupted.close(); }
+    }
     const client = await openClient(storePath, profileId, escrow);
     try {
       await reconcileUntil(client.life, successorId, 'finalized', 'successor finality after restart');
-      const original = val(await client.life.reconcile(originalId), 'reconcile superseded original');
-      assert.equal(original.intent.state, expectedState, 'verified successor explains the funding effect');
-      assert.equal(client.journal.isTerminalVerified(originalId), true);
+      for (const [originalId, expectedState] of originals) {
+        const original = val(await client.life.reconcile(originalId), 'reconcile superseded original');
+        assert.equal(original.intent.state, expectedState, 'verified successor explains the funding effect');
+        assert.equal(client.journal.isTerminalVerified(originalId), true);
+      }
       const release = escrowCallFor({ action: 'release', escrow, tradeId: binding.tradeId });
       const prepared = val(await client.life.prepare({ binding, action: 'release', expectedEscrowState: release.expectedEscrowState,
         call: release.call }), 'a verified successor must not strand a funded exit');
@@ -403,52 +435,62 @@ async function main() {
     const done = await reconcileUntil(client.life, successor.intentId, 'confirmed', 'successor');
     assert.deepEqual([done.evidence, done.escrowState], ['receipt', 'funded']);
     client.close();
-    await exitAfterSuccessor(input.binding, prepared.intentId, 'replaced', successor.intentId);
+    await exitAfterSuccessor(input.binding, [[prepared.intentId, 'replaced']], successor.intentId);
     pass('replaced: a higher-gas replacement and explicit next-nonce successor allow release after restart');
   }
 
   // ---- 3. dropped from the pool ----
   {
-    const client = await openClient(storePath, profileId, escrow);
+    // Fixed wallet fees reproduce two byte-identical signed transactions. Distinct journal entries can
+    // legitimately refer to the same hash after an explicit retry of a dropped call at the same nonce.
+    let gasPrice = '0x2540be400', firstHash;
+    const fixedFeeWallet = args => request(args.method === 'eth_sendTransaction'
+      ? { method: args.method, params: [{ ...args.params[0], gas: '0x7a120', gasPrice }] } : args);
+    const client = await openClient(storePath, profileId, escrow, fixedFeeWallet);
     const input = fundInput(await makeTerms(domain, seller, buyer, 10n ** 17n));
-    const prepared = val(await client.life.prepare(input), 'prepare');
-    const sent = val(await client.life.submit(prepared), 'submit');
-    await rpc('anvil_dropTransaction', [sent.hash]);
-    assert.equal(val(await client.life.reconcile(prepared.intentId), 'reconcile').outcome, 'pending', 'not dropped before the expiry');
-    const dropped = await reconcileUntil(client.life, prepared.intentId, 'dropped', 'dropped', 10);
-    assert.equal(dropped.intent.state, 'expired');
-    const successor = val(await client.life.prepare({ ...input, supersedes: prepared.intentId }), 'same-nonce successor');
-    assert.equal(successor.request.nonce, prepared.request.nonce);
-    val(await client.life.submit(successor), 'successor submit');
+    let prepared = val(await client.life.prepare(input), 'prepare');
+    const originals = [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const sent = val(await client.life.submit(prepared), 'submit');
+      if (attempt === 0) firstHash = sent.hash;
+      else {
+        assert.equal(sent.hash, firstHash, 'an identical signed transaction has the same hash');
+        const prior = val(await client.life.reconcile(originals[0][0]), 'original while identical retry is pending');
+        assert.equal(prior.intent.state, 'expired');
+      }
+      await rpc('anvil_dropTransaction', [sent.hash]);
+      assert.equal(val(await client.life.reconcile(prepared.intentId), 'reconcile').outcome, 'pending', 'not dropped before the expiry');
+      const dropped = await reconcileUntil(client.life, prepared.intentId, 'dropped', 'dropped', 10);
+      assert.equal(dropped.intent.state, 'expired');
+      originals.push([prepared.intentId, 'expired']);
+      const successor = val(await client.life.prepare({ ...input, supersedes: prepared.intentId }), 'same-nonce successor');
+      assert.equal(successor.request.nonce, prepared.request.nonce);
+      prepared = successor;
+    }
+    gasPrice = '0x4a817c800';
+    const funded = val(await client.life.submit(prepared), 'successor submit');
+    assert.notEqual(funded.hash, firstHash, 'the final fee bump produces a distinct hash');
     await mine();
-    await reconcileUntil(client.life, successor.intentId, 'confirmed', 'dropped successor');
+    await reconcileUntil(client.life, prepared.intentId, 'confirmed', 'dropped successor');
     client.close();
-    await exitAfterSuccessor(input.binding, prepared.intentId, 'expired', successor.intentId);
-    pass('dropped: a same-nonce successor after expiry allows release after restart');
+    await exitAfterSuccessor(input.binding, originals, prepared.intentId, funded.hash);
+    pass('dropped twice: identical retry, then fee bump and missing receipt recover to release after restart');
   }
 
   // ---- 4. Known-hash omission, then receipt finality and a separate release ----
   {
-    let omitHash, omitted;
-    const reader = async args => {
-      const result = await request(args);
-      if (args.method === 'eth_getTransactionReceipt' && args.params[0] === omitHash) {
-        omitted = result;
-        return null;
-      }
-      return result;
-    };
+    const omission = receiptOmission();
     const walletCalls = [];
-    const client = await openClient(storePath, profileId, escrow, args => { walletCalls.push(args.method); return request(args); }, false, reader);
+    const client = await openClient(storePath, profileId, escrow, args => { walletCalls.push(args.method); return request(args); }, false, omission.read);
     const terms = await makeTerms(domain, seller, buyer, 10n ** 17n), input = fundInput(terms);
     const prepared = val(await client.life.prepare(input), 'prepare');
     const sent = val(await client.life.submit(prepared), 'submit');
     await mine();
     // Only the receipt is suppressed. Nonce consumption, state and the eventual receipt are from the same Anvil.
-    omitHash = sent.hash;
+    omission.hash = sent.hash;
     walletCalls.length = 0;
     const held = val(await client.life.reconcile(prepared.intentId), 'omitted receipt');
-    assert.deepEqual([omitted?.transactionHash, omitted?.status], [sent.hash, '0x1']);
+    omission.assertHidden();
     assert.equal(BigInt(await rpc('eth_getTransactionCount', [seller, 'latest'])), BigInt(prepared.request.nonce) + 1n);
     assert.deepEqual([held.outcome, held.intent.state, held.intent.submission.hash, held.escrowState],
       ['pending', 'pending', sent.hash, 'funded']);
@@ -457,7 +499,7 @@ async function main() {
     const releaseInput = { binding: input.binding, action: 'release', expectedEscrowState: release.expectedEscrowState, call: release.call };
     assert.equal((await client.life.prepare(releaseInput)).error?.code, 'CONFLICT', 'no exit while funding remains unresolved');
     assert.deepEqual(walletCalls, [], 'an omitted receipt never prompts the wallet');
-    omitHash = undefined;
+    omission.hash = undefined;
     pass('omitted receipt: consumed nonce and funded escrow keep the known hash pending with no exit or resend');
     const fundFinal = await reconcileUntil(client.life, prepared.intentId, 'finalized', 'fund finality');
     assert.deepEqual([fundFinal.evidence, fundFinal.intent.state, fundFinal.intent.submission.hash, fundFinal.escrowState],
