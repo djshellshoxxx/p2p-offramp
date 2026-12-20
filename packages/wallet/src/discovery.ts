@@ -2,10 +2,11 @@
  * EIP-6963 event-compatible windowing, NOT full lifetime-listener conformance:
  * https://eips.ethereum.org/EIPS/eip-6963 ; https://eips.ethereum.org/EIPS/eip-1193
  * This project explicitly collects for three seconds and removes its listener.
- * Inherited/accessor request implementations are unsupported by this narrow port inspection.
+ * Ordinary discovery requires an own request method. Localnet also supports prototype data methods.
  */
 import { encodeBase64url } from '../../schemas/index.ts';
 import { createCoreError, createOperationId, type CoreErrorCode, type CoreResult } from '../../domain/index.ts';
+import type { Eip1193Provider } from './evm-adapter.ts';
 export const DISCOVERY_WINDOW_MS = 3000;
 export const MAX_DISCOVERED_PROVIDERS = 16;
 export const MAX_DISCOVERY_ANNOUNCEMENTS = 64;
@@ -21,8 +22,13 @@ export interface WalletDiscovery {
   isCurrent(handle: DiscoveryHandle): boolean;
   dispose(): void;
 }
+export interface LocalnetWalletDiscovery extends WalletDiscovery {
+  /** Select one exact choice from the completed round. This neither connects nor authenticates the wallet. */
+  select(handle: DiscoveryHandle): Eip1193Provider | null;
+}
 export interface WalletDiscoveryOptions { readonly target?: EventTarget; readonly now?: () => number; }
-interface StoredProvider { readonly provider: object; readonly request: (...args: never[]) => unknown; readonly choice: DiscoveredWallet; }
+type Methods = Required<Eip1193Provider>;
+interface StoredProvider { readonly provider: object; readonly methods: Methods | null; readonly choice: DiscoveredWallet; }
 interface Round { readonly generation: number; readonly providers: Map<object, StoredProvider>; finish(code?: CoreErrorCode): void; }
 // Weak on both document and provider identity: no ever-seen cap or global strong provider references.
 // Per-round/current strong references are bounded to 16 and cleared on restart/disposal.
@@ -31,6 +37,32 @@ function data(input: unknown, key: string): unknown {
   const descriptor = Object.getOwnPropertyDescriptor(input, key);
   if (!descriptor || !('value' in descriptor)) throw undefined;
   return descriptor.value;
+}
+function method<K extends keyof Methods>(provider: object, key: K): Methods[K] {
+  // Bound prototype traversal even for proxies. A shadowing accessor is never invoked or bypassed.
+  let owner: object | null = provider;
+  for (let depth = 0; depth < 8 && owner && owner !== Object.prototype; depth++) {
+    const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+    if (descriptor) {
+      if (!Object.hasOwn(descriptor, 'value') || typeof descriptor.value !== 'function') break;
+      return descriptor.value as Methods[K];
+    }
+    owner = Object.getPrototypeOf(owner);
+  }
+  throw undefined;
+}
+function inspect(provider: object): Methods | null {
+  try {
+    return { on: method(provider, 'on'), removeListener: method(provider, 'removeListener'), request: method(provider, 'request') };
+  } catch { return null; }
+}
+function selectedPort(provider: object, methods: Methods): Eip1193Provider {
+  // Capture the original receiver and methods, never a mutable lookup or a chainable emitter result.
+  return Object.freeze<Methods>({
+    request(args) { return Reflect.apply(methods.request, provider, [args]); },
+    on(event, listener) { Reflect.apply(methods.on, provider, [event, listener]); },
+    removeListener(event, listener) { Reflect.apply(methods.removeListener, provider, [event, listener]); },
+  });
 }
 function publicInfo(input: unknown): DiscoveredWallet['info'] | undefined {
   try {
@@ -49,12 +81,44 @@ function publicInfo(input: unknown): DiscoveredWallet['info'] | undefined {
 }
 class ExplicitWalletDiscovery implements WalletDiscovery {
   readonly #options: { readonly target: EventTarget | undefined; readonly now: (() => number) | undefined };
+  readonly #localnet: boolean;
+  #selecting = false;
   #closed = false;
   #generation = 0;
   #lastTime = -Infinity;
   #round: Round | undefined;
   #current = new Map<DiscoveryHandle, StoredProvider>();
-  constructor(options: WalletDiscoveryOptions) { this.#options = { target: options.target, now: options.now }; }
+  constructor(options: WalletDiscoveryOptions, localnet = false) {
+    this.#options = { target: options.target, now: options.now };
+    this.#localnet = localnet;
+  }
+  static localnet(options: WalletDiscoveryOptions): LocalnetWalletDiscovery {
+    const owner = new ExplicitWalletDiscovery(options, true);
+    return Object.freeze<LocalnetWalletDiscovery>({
+      discover: signal => owner.discover(signal),
+      isCurrent: handle => owner.isCurrent(handle),
+      select: handle => owner.#select(handle),
+      dispose: () => owner.dispose(),
+    });
+  }
+  #select(handle: DiscoveryHandle): Eip1193Provider | null {
+    if (this.#closed || this.#round || this.#selecting) return null;
+    const entry = this.#current.get(handle);
+    if (!entry?.methods) return null;
+    this.#selecting = true;
+    try {
+      const live = inspect(entry.provider);
+      // Descriptor traps can synchronously dispose, restart discovery or attempt another selection.
+      if (this.#current.get(handle) !== entry) return null;
+      if (!live || live.request !== entry.methods.request || live.on !== entry.methods.on ||
+          live.removeListener !== entry.methods.removeListener) {
+        this.#current.delete(handle);
+        return null;
+      }
+      this.#current.clear();
+      return selectedPort(entry.provider, entry.methods);
+    } finally { this.#selecting = false; }
+  }
   #time(): number {
     const now = (this.#options.now ?? (() => performance.now()))();
     if (!Number.isFinite(now) || now < this.#lastTime) throw undefined;
@@ -107,17 +171,24 @@ class ExplicitWalletDiscovery implements WalletDiscovery {
           if (round.providers.has(provider)) return;
           info = publicInfo(data(detail, 'info')); if (!info) return;
         } catch { return; }
-        let request: (...args: never[]) => unknown;
-        try { const candidate = data(provider, 'request'); if (typeof candidate !== 'function') { round.finish('UNSUPPORTED_PROVIDER'); return; } request = candidate as typeof request; }
-        catch { round.finish('UNSUPPORTED_PROVIDER'); return; }
+        let methods: Methods | null = null;
+        if (this.#localnet) {
+          methods = inspect(provider);
+          if (!methods) return;
+        } else {
+          try { if (typeof data(provider, 'request') !== 'function') { round.finish('UNSUPPORTED_PROVIDER'); return; } }
+          catch { round.finish('UNSUPPORTED_PROVIDER'); return; }
+        }
         if (!current()) return;
         try {
           let id = documentIdentity.get(provider);
           if (!id) { const bytes = crypto.getRandomValues(new Uint8Array(32)); try { id = encodeBase64url(bytes); } finally { bytes.fill(0); } documentIdentity.set(provider, id); }
-          if (!current()) return;
+          // Nested announcements during inspection share this round's count and identity limits.
+          if (this.#localnet && this.#time() >= deadline) { round.finish(); return; }
+          if (!current() || round.providers.has(provider) || round.providers.size >= MAX_DISCOVERED_PROVIDERS) return;
           const handle = Object.freeze({ id, generation, purpose: 'wallet-discovery' as const });
           const choice = Object.freeze({ handle, info, brandTrust: 'unverified' as const });
-          round.providers.set(provider, { provider, request, choice });
+          round.providers.set(provider, { provider, methods, choice });
         } catch { round.finish('UNAVAILABLE'); }
       };
       this.#round = round;
@@ -136,3 +207,6 @@ class ExplicitWalletDiscovery implements WalletDiscovery {
   dispose(): void { if (this.#closed) return; this.#closed = true; this.#generation++; this.#current.clear(); this.#round?.finish('CANCELLED'); }
 }
 export function createWalletDiscovery(options: WalletDiscoveryOptions = {}): WalletDiscovery { return new ExplicitWalletDiscovery(options); }
+export function createLocalnetWalletDiscovery(options: WalletDiscoveryOptions = {}): LocalnetWalletDiscovery {
+  return ExplicitWalletDiscovery.localnet(options);
+}

@@ -44,7 +44,7 @@ async function encryptedRow(page, id) {
     };
   }), id);
 }
-async function party(index, passphrase = PASS) {
+async function party(index, passphrase = PASS, discoverAs = null) {
   const context = await browser.newContext({ serviceWorkers: 'block', acceptDownloads: true });
   await context.route('**/*', route => {
     if (new URL(route.request().url()).origin === origin) return route.continue();
@@ -71,10 +71,10 @@ async function party(index, passphrase = PASS) {
       return { ok: true, value };
     } catch (error) { return { ok: false, code: typeof error?.code === 'number' ? error.code : 5000 }; }
   });
-  await context.addInitScript(() => {
+  await context.addInitScript(role => {
     if (location.pathname === '/index.html') return; // Reload the same profile without a wallet extension.
     const listeners = new Map();
-    Object.defineProperty(window, 'ethereum', { value: Object.freeze({
+    const wallet = Object.freeze({
       async request(request) {
         const reply = await window.__localnetFixtureRequest(request);
         if (!reply.ok) throw Object.assign(new Error('External fixture wallet refused.'), { code: reply.code });
@@ -82,12 +82,66 @@ async function party(index, passphrase = PASS) {
       },
       on(event, listener) { const set = listeners.get(event) ?? new Set(); set.add(listener); listeners.set(event, set); },
       removeListener(event, listener) { listeners.get(event)?.delete(listener); },
-    }), configurable: false });
-  });
+    });
+    const stats = { discoveries: 0, otherCalls: 0, blockedIcons: 0 };
+    Object.defineProperty(window, '__localnetDiscovery', { value: stats });
+    if (!role) Object.defineProperty(window, 'ethereum', { value: wallet, configurable: false });
+    const other = Object.freeze({
+      async request() { stats.otherCalls++; throw Error('Unselected fixture wallet'); },
+      on() { stats.otherCalls++; }, removeListener() { stats.otherCalls++; },
+    });
+    const icon = 'https://icons.invalid/untrusted-wallet.svg';
+    document.addEventListener('securitypolicyviolation', event => {
+      if (event.blockedURI.startsWith('https://icons.invalid')) stats.blockedIcons++;
+    });
+    window.addEventListener('eip6963:requestProvider', () => {
+      stats.discoveries++;
+      if (!role) return;
+      const announce = (provider, uuid, name, rdns) => {
+        const info = Object.freeze({ uuid, name, rdns, icon });
+        window.dispatchEvent(new CustomEvent('eip6963:announceProvider', { detail: Object.freeze({ info, provider }) }));
+      };
+      announce(other, '11111111-1111-4111-8111-111111111111', 'Fixture other', 'invalid.fixture.other');
+      for (let i = 0; i < 2; i++) announce(wallet, '22222222-2222-4222-8222-222222222222', 'Fixture ' + role, 'invalid.fixture.' + role);
+    });
+  }, discoverAs);
   page = await context.newPage(); pages.add(page); page.setDefaultTimeout(30_000);
   await page.goto(origin);
+  if (discoverAs) await page.getByRole('button', { name: 'Find wallets', exact: true }).waitFor();
+  else await page.getByRole('heading', { name: 'Your encrypted profile' }).waitFor();
+  await assertDiscovery(page, 0);
+  assert.equal(provider.calls.length, 0, 'startup never requests wallet data');
+  const owner = { page, context, provider, passphrase, preview, close: async () => { pages.delete(page); await context.close(); } };
+  if (discoverAs) await selectTestWallet(owner, discoverAs);
+  return owner;
+}
+async function assertDiscovery(page, discoveries) {
+  assert.deepEqual(await page.evaluate(() => window.__localnetDiscovery), { discoveries, otherCalls: 0, blockedIcons: 0 });
+  assert.deepEqual(unexpected, []);
+}
+async function selectTestWallet({ page, provider }, role) {
+  const before = { ...fixture.counts };
+  assert.equal(await page.evaluate(() => 'ethereum' in window), false);
+  assert.equal(await profileId(page), '');
+  assert.equal(await page.locator('input[type=password]').count(), 0);
+  const picker = page.getByRole('region', { name: 'Choose a local wallet' });
+  await picker.getByRole('button', { name: 'Find wallets', exact: true }).click();
+  const choose = picker.getByRole('button', { name: 'Use Fixture ' + role, exact: true });
+  await choose.waitFor();
+  assert.equal(await choose.count(), 1, 'duplicate announcements yield one wallet choice');
+  assert.equal(await picker.getByRole('button', { name: 'Use Fixture other', exact: true }).count(), 1);
+  assert.match(await picker.innerText(), /unverified/i);
+  assert.ok((await picker.getByRole('listitem').filter({ hasText: 'invalid.fixture.' + role }).innerText()).includes('Fixture ' + role));
+  assert.equal((await page.content()).includes('icons.invalid'), false);
+  await assertDiscovery(page, 1);
+  assert.equal(provider.calls.length, 0, 'discovery never requests wallet data');
+  assert.equal(await page.locator('input[type=password]').count(), 0);
+  await choose.click();
   await page.getByRole('heading', { name: 'Your encrypted profile' }).waitFor();
-  return { page, context, provider, passphrase, preview, close: async () => { pages.delete(page); await context.close(); } };
+  assert.equal(await profileId(page), '');
+  await assertDiscovery(page, 1);
+  assert.equal(provider.calls.length, 0, 'choosing a provider neither connects nor reads accounts');
+  assert.deepEqual(fixture.counts, before);
 }
 async function createProfile(owner) {
   await owner.page.getByLabel('New profile passphrase', { exact: true }).fill(owner.passphrase);
@@ -257,7 +311,7 @@ try {
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
   origin = `http://127.0.0.1:${server.address().port}`;
   browser = await chromium.launch({ executablePath: resolveChromiumPath(), args: ['--no-sandbox'] });
-  const seller = await party(0), buyer = await party(1);
+  const seller = await party(0), buyer = await party(1, PASS, 'buyer');
   await createProfile(seller); await createProfile(buyer);
   assert.notEqual(await profileId(seller.page), await profileId(buyer.page));
   await seller.page.evaluate(() => localStorage.setItem('localnet-isolation', 'seller'));
@@ -265,7 +319,13 @@ try {
   assert.equal(fixture.counts.connects, 0); assert.equal(fixture.counts.signatures, 0); assert.equal(fixture.counts.sends, 0);
   seller.provider.state.chainId = '0x1'; await seller.page.getByRole('button', { name: 'Connect wallet', exact: true }).click();
   await seller.page.getByRole('alert').waitFor(); assert.equal(await seller.page.getByTestId('wallet-account').textContent(), 'not connected');
-  seller.provider.state.chainId = '0x7a69'; await connect(seller); await connect(buyer);
+  seller.provider.state.chainId = '0x7a69'; await connect(seller);
+  await assertDiscovery(seller.page, 0); await assertDiscovery(buyer.page, 1);
+  assert.equal(buyer.provider.calls.length, 0, 'opening the buyer profile does not contact the selected wallet');
+  await connect(buyer);
+  assert.equal(buyer.provider.calls.filter(call => call.method === 'eth_requestAccounts').length, 1);
+  await assertDiscovery(buyer.page, 1);
+  pass('explicit discovery deduplicates unverified wallet choices, ignores remote icons and waits for Connect wallet before requesting accounts');
   pass('built application creates isolated encrypted profiles, performs no automatic wallet action, and refuses a wrong-chain wallet');
   const first = await negotiate(seller, buyer, '10000000000000000');
   assert.equal(fixture.counts.sends, 0);
@@ -328,7 +388,7 @@ try {
   assert.deepEqual(fixture.counts, beforeCheck);
   pass('an encrypted backup with an unresolved send authenticates at the saved revision with no wallet activity or profile mutation');
   await seller.close(); await fixture.mine();
-  const restored = await party(0, RESTORED_PASS);
+  const restored = await party(0, RESTORED_PASS, 'seller');
   await restored.page.getByText('Restore an encrypted backup', { exact: true }).click();
   await restored.page.getByLabel('Encrypted backup file', { exact: true }).setInputFiles({ name: 'profile.backup.json', mimeType: 'application/json', buffer: backup });
   await restored.page.getByLabel('Backup source passphrase', { exact: true }).fill(PASS);

@@ -36,6 +36,22 @@ own backup.
 
 ## EVM localnet recovery and payment simulation
 
+### Choose a test wallet
+
+Use a disposable account on the local chain (31337). If the default injected
+provider is absent or you want to choose another provider, select **Find
+wallets** while the profile is locked. The browser listens for EIP-6963
+announcements for three seconds and offers up to 16 choices. Names and domains
+are unverified. A displayed name cannot authenticate a wallet. Ignore unsolicited
+prompts and check the account and chain independently.
+
+Choose **Use** beside the intended wallet. Selection does not request an account.
+Open the profile, then choose **Connect wallet**. Lock the profile before changing
+providers. Selection applies to this page only. Reloading discards the choice.
+Locking the profile does not revoke permissions in the wallet.
+
+### Trade and recovery
+
 **Withdraw offer** removes your current listing from discovery locally and
 requests removal from the relay. Others may retain copies. If the relay does
 not confirm, the listing may reappear after you lock the profile. Ending a

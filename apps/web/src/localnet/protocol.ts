@@ -1,5 +1,6 @@
 /** Purpose-bound localnet Worker messages. No raw vault read, secret export or generic wallet command exists. */
 import type { BackupVerificationReceipt } from '../../../../packages/schemas/index.ts';
+import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
 
 export type LocalnetAction = 'offer' | 'accept' | 'approve' | 'fund' | 'release' | 'refund';
 export interface ManualRiskDisclosure {
@@ -112,6 +113,8 @@ export type LocalnetResult =
 
 export interface LocalnetClient {
   readonly walletAvailable: boolean;
+  /** Document-only choice. No account request, Worker transport or persistent binding. */
+  selectLockedWallet(provider: Eip1193Provider): boolean;
   request(command: LocalnetCommand): Promise<LocalnetResult>;
   subscribe(listener: (snapshot: LocalnetSnapshot) => void): () => void;
   snapshot(): LocalnetSnapshot | null;

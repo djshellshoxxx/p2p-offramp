@@ -118,6 +118,7 @@ test('default and demo module graphs reject test-only wallet execution and signi
 // ---- A3 localnet build profile: module and token exceptions exist ONLY for the localnet plugin ----
 const repositoryRoot = resolve(import.meta.dirname, '../../..');
 const LOCALNET_ONLY_MODULES = [
+  'packages/wallet/src/discovery.ts',
   ...['adapter', 'terms', 'submit', 'escrow', 'payment-preflight', 'peer-acceptance', 'peer-envelope', 'peer-replay'].map(name => `packages/wallet/src/evm-${name}.ts`),
   'packages/chain-evm/src/reader.ts', 'packages/relay/src/pool.ts', 'packages/relay/src/nip01.ts', 'packages/relay/index.ts', 'packages/exchange/index.ts', 'packages/exchange/src/exchange.ts',
   'packages/wallet/localnet.ts', 'packages/domain/localnet.ts', 'packages/chain-evm/localnet.ts', 'apps/web/src/localnet/LocalnetRoot.tsx', 'apps/web/src/localnet/config.ts',
@@ -387,6 +388,18 @@ test('default, header, demo and testnet plugins still reject every localnet-only
   for (const worker of [false, true]) for (const delivery of ['meta', 'header']) for (const path of LOCALNET_ONLY_MODULES) {
     const plugin = staticBuildPlugin(repositoryRoot, delivery, worker);
     await assert.rejects(plugin.generateBundle.call(graphContext(repositoryRoot, [path]), {}, {}), /NON_CORE_MODULE|UNREVIEWED_DEPENDENCY/, path);
+  }
+});
+test('wallet discovery rejects Solana and noncanonical module names in document and worker graphs', async () => {
+  const solana = { rpcOrigin: 'http://127.0.0.1:8899' };
+  for (const worker of [false, true]) for (const delivery of ['meta', 'header']) {
+    const plugin = staticBuildPlugin(repositoryRoot, delivery, worker, null, solana);
+    await assert.rejects(plugin.generateBundle.call(graphContext(repositoryRoot, ['packages/wallet/src/discovery.ts']), {}, {}), /NON_CORE_MODULE/);
+    for (const path of ['packages/wallet/src/Discovery.ts', 'packages/wallet/src/discovery.js', 'apps/web/packages/wallet/src/discovery.ts']) {
+      for (const [evm, sol] of [[false, false], [true, false], [false, true]]) {
+        assert.throws(() => assertModuleAdmitted(path, evm, sol, worker), /NON_CORE_MODULE/, path);
+      }
+    }
   }
 });
 test('the localnet plugin admits exactly the reviewed localnet modules and records them in the graph', async () => {

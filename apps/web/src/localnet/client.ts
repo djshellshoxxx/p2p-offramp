@@ -12,7 +12,7 @@ export interface LocalnetClientOptions {
   readonly lifecycle?: boolean;
 }
 /** A provider without all invalidation subscriptions cannot authorize any operation. */
-function attachWallet(provider: Eip1193Provider | null, post: (message: LocalnetWorkerInput) => void, forgetPayment: () => void) {
+function attachWallet(provider: Eip1193Provider | null, post: (message: LocalnetWorkerInput) => void, invalidate: () => void) {
   if (!provider) return null;
   const bridge = createLocalnetWalletBridge(provider);
   const registered: Array<[string, (...args: unknown[]) => void]> = [];
@@ -32,7 +32,8 @@ function attachWallet(provider: Eip1193Provider | null, post: (message: Localnet
     for (const event of ['accountsChanged', 'chainChanged', 'disconnect'] as const) {
       const listener = (...values: unknown[]) => {
         if (!listening) return;
-        bridge.revoke(); forgetPayment(); post({ kind: 'wallet.event', event, value: values[0] ?? null });
+        bridge.revoke(); invalidate();
+        if (listening) post({ kind: 'wallet.event', event, value: values[0] ?? null });
       };
       registered.push([event, listener]);
       provider.on(event, listener);
@@ -51,15 +52,24 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
   let paymentTimer: ReturnType<typeof setTimeout> | undefined;
   const pending = new Map<number, { readonly resolve: (result: LocalnetResult) => void; readonly end: () => void;
     readonly timer: ReturnType<typeof setTimeout>; readonly epoch: number; readonly opensProfile: boolean; readonly verifyProfile: string | null }>();
+  // A lock resolves the document promises immediately. The same Worker may still be finishing those commands.
+  let retired: Set<number> | null = new Set();
+  let workerLocked = false, selecting = false, selectionInterrupted = false;
+  let walletCalls = 0, lastWalletId = 0, walletEpoch = 0;
+  let selected = false, connectId: number | null = null;
   const post = (message: LocalnetWorkerInput): void => { if (!closed) worker.postMessage(message); };
-  const wallet = attachWallet(provider, post, () => forgetPayment()), bridge = wallet?.bridge;
+  const invalidate = (): void => { walletEpoch++; connectId = null; forgetPayment(); };
+  let wallet = attachWallet(provider, post, invalidate);
   const blank = (error: string | null = null, inventory = snapshot): LocalnetSnapshot => ({ version: 1, phase: 'locked', profileIds: inventory?.profileIds ?? [], profileId: null,
     ...(inventory?.restoredProfileId ? { restoredProfileId: inventory.restoredProfileId } : {}),
     ...(inventory?.restoreUncertain ? { restoreUncertain: true } : {}),
     publicKey: null, wallet: null, relay: 'closed', ads: [], sessions: [], trades: [], review: null, error });
   const notify = (value: LocalnetSnapshot, checkedTradeId?: string): void => {
     if (paymentTimer !== undefined) { clearTimeout(paymentTimer); paymentTimer = undefined; }
-    if (value.profileId === null) { privateBlocked = true; bridge?.revoke(); }
+    if (value.profileId === null) {
+      if (!privateBlocked) walletEpoch++;
+      privateBlocked = true; connectId = null; wallet?.bridge.revoke();
+    }
     // A queued Worker projection cannot undo a document-side lock. Only an acknowledged, current explicit
     // create/unlock/restore request can open this fence again.
     snapshot = privateBlocked ? blank(value.error, value) : value;
@@ -79,18 +89,33 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
     }
     for (const listener of [...listeners]) { try { listener(snapshot); } catch { /* UI observers have no authority. */ } }
   };
+  const locked = (value: LocalnetSnapshot): boolean => value.phase === 'locked' && value.profileId === null &&
+    value.publicKey === null && value.wallet === null && value.review === null && !value.restoreUncertain;
+  const receive = (value: LocalnetSnapshot, checkedTradeId?: string): void => {
+    // A locally redacted projection also looks locked. Only a real Worker lock permits replacement.
+    workerLocked = locked(value);
+    if (selecting && !workerLocked) selectionInterrupted = true;
+    notify(value, checkedTradeId);
+  };
   const forgetPayment = (): void => {
+    if (selecting) selectionInterrupted = true;
     paymentRequest = null;
     if (snapshot?.trades.some(trade => trade.payment)) notify(snapshot);
   };
   const cancelPending = (): void => {
+    if (!closed && retired) {
+      for (const id of pending.keys()) retired.add(id);
+      // A stalled Worker must not grow the ledger or block a lock. Lose only replacement until reload.
+      if (retired.size > 32) retired = null;
+    }
     const previous = [...pending.values()]; pending.clear();
     for (const item of previous) { clearTimeout(item.timer); item.end(); item.resolve({ ok: false, code: 'LOCKED', snapshot: snapshot ?? blank() }); }
   };
   const dispose = (): void => {
     if (closed) return;
-    closed = true; profileEpoch++; privateBlocked = true; wallet?.dispose(); worker.removeEventListener('message', onMessage); worker.removeEventListener('messageerror', dispose);
-    worker.terminate();
+    closed = true; profileEpoch++; privateBlocked = true; wallet?.dispose(); wallet = null;
+    worker.removeEventListener('message', onMessage); worker.removeEventListener('messageerror', dispose);
+    worker.terminate(); retired?.clear();
     if (options.lifecycle !== false) {
       globalThis.removeEventListener('pagehide', dispose);
       for (const event of ['visibilitychange', 'freeze', 'resume']) globalThis.document?.removeEventListener(event, forgetPayment);
@@ -101,8 +126,12 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
     if (closed) return;
     const message = event.data;
     if (!message || typeof message !== 'object') { dispose(); return; }
-    if (message.kind === 'snapshot') { notify(message.snapshot); return; }
+    if (message.kind === 'snapshot') { receive(message.snapshot); return; }
     if (message.kind === 'result') {
+      if (retired?.delete(message.id)) {
+        if (!locked(message.result.snapshot)) workerLocked = false;
+        return;
+      }
       const item = pending.get(message.id); if (!item) return;
       pending.delete(message.id); clearTimeout(item.timer); item.end();
       if (item.epoch !== profileEpoch) { item.resolve({ ok: false, code: 'LOCKED', snapshot: snapshot ?? blank() }); return; }
@@ -111,7 +140,7 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
           const receipt = parseBackupVerificationReceipt(message.result.backupVerification), next = message.result.snapshot;
           if (privateBlocked || receipt.profileId !== item.verifyProfile || next.profileId !== item.verifyProfile ||
               next.phase !== 'ready' || next.review) throw new Error();
-          notify(next);
+          receive(next);
           if (item.epoch !== profileEpoch || privateBlocked || snapshot?.phase !== 'ready' || snapshot.review ||
               snapshot.profileId !== item.verifyProfile) throw new Error();
           item.resolve({ ok: true, snapshot, backupVerification: receipt });
@@ -119,18 +148,32 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
         return;
       }
       if (item.opensProfile && message.result.ok && message.result.snapshot.profileId !== null) privateBlocked = false;
+      if (connectId === message.id && !message.result.snapshot.wallet) connectId = null;
       const checked = paymentRequest?.id === message.id ? paymentRequest : null;
       if (checked) paymentRequest = null;
-      notify(message.result.snapshot, message.result.ok ? checked?.tradeId : undefined);
+      receive(message.result.snapshot, message.result.ok ? checked?.tradeId : undefined);
       item.resolve({ ...message.result, snapshot: snapshot! }); return;
     }
     if (message.kind === 'wallet.request') {
-      if (!bridge) { post({ kind: 'wallet.result', id: message.id, ok: false, code: 4100 }); return; }
-      void bridge.request(message.request).then(value => post({ kind: 'wallet.result', id: message.id, ok: true, value }), error => {
+      // The Worker issues strictly increasing request IDs for its whole lifetime, across profile locks.
+      if (!Number.isSafeInteger(message.id) || message.id <= lastWalletId) return;
+      lastWalletId = message.id;
+      const owner = wallet, epoch = profileEpoch, generation = walletEpoch;
+      const refuse = () => post({ kind: 'wallet.result', id: message.id, ok: false, code: 4100 });
+      // Opening and wallet invalidation can both retire prepared intents. Deployment checks need no account.
+      const recovery = ['eth_chainId', 'eth_getBlockByNumber', 'eth_getCode'].includes(message.request.method) &&
+        (!privateBlocked || [...pending.values()].some(item => item.opensProfile && item.epoch === epoch));
+      if (!owner || selecting || !recovery && (privateBlocked || selected && connectId === null)) { refuse(); return; }
+      const current = () => owner === wallet && epoch === profileEpoch && generation === walletEpoch && !closed;
+      walletCalls++;
+      void owner.bridge.request(message.request).then(value => {
+        if (current()) post({ kind: 'wallet.result', id: message.id, ok: true, value });
+        else refuse();
+      }, error => {
         let code = 4100;
         try { if (typeof error?.code === 'number') code = error.code; } catch { /* Fixed refusal only. */ }
-        post({ kind: 'wallet.result', id: message.id, ok: false, code });
-      });
+        post({ kind: 'wallet.result', id: message.id, ok: false, code: current() ? code : 4100 });
+      }).finally(() => { walletCalls--; });
       return;
     }
     dispose();
@@ -140,14 +183,33 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
     globalThis.addEventListener('pagehide', dispose);
     for (const event of ['visibilitychange', 'freeze', 'resume']) globalThis.document?.addEventListener(event, forgetPayment);
   }
+  const canSelect = (): boolean => !closed && privateBlocked && workerLocked && snapshot !== null && locked(snapshot) &&
+    !pending.size && retired?.size === 0 && !walletCalls && globalThis.document?.visibilityState !== 'hidden';
   return {
-    walletAvailable: wallet !== null,
+    get walletAvailable() { return !closed && wallet !== null; },
+    selectLockedWallet(provider) {
+      if (selecting || !canSelect()) return false;
+      selecting = true; selectionInterrupted = false;
+      try {
+        // Provider hooks can call back synchronously. Retire the old binding before invoking any of them.
+        const previous = wallet;
+        wallet = null; selected = true; connectId = null; walletEpoch++;
+        previous?.dispose();
+        if (selectionInterrupted || !canSelect()) return false;
+        const candidate = attachWallet(provider, post, invalidate);
+        if (!candidate || selectionInterrupted || !canSelect()) { candidate?.dispose(); return false; }
+        wallet = candidate;
+        return true;
+      } finally { selecting = false; }
+    },
     request(command: LocalnetCommand) {
       const refuse = (code: string): Promise<LocalnetResult> => {
         if (command.type === 'backup.verify') clearVerificationInput(command);
         return Promise.resolve({ ok: false, code, snapshot: closed ? blank() : snapshot ?? blank() });
       };
       if (closed) return refuse('LOCKED');
+      if (selecting && command.type !== 'profile.lock') return refuse('BUSY');
+      const bridge = wallet?.bridge;
       const lockedCommand = command.type === 'status' || command.type === 'profile.lock' || command.type === 'backup.exportLocked';
       if (!bridge && !lockedCommand) return refuse('WALLET_REQUIRED');
       forgetPayment();
@@ -161,7 +223,7 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
       }
       let epoch = profileEpoch;
       if (changesProfile) {
-        epoch = ++profileEpoch; privateBlocked = true; bridge?.revoke(); notify(blank()); cancelPending();
+        epoch = ++profileEpoch; privateBlocked = true; workerLocked = false; bridge?.revoke(); notify(blank()); cancelPending();
         if (epoch !== profileEpoch || closed) return Promise.resolve({ ok: false, code: 'LOCKED', snapshot: snapshot ?? blank() });
       }
       let end = (): void => undefined;
@@ -169,12 +231,13 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
         if (command.type === 'review.cancel') bridge?.revoke();
         if (command.type === 'wallet.connect' && bridge) end = bridge.beginConnect();
         if (command.type === 'review.confirm') {
-          if (!bridge || !snapshot?.review || snapshot.review.id !== command.reviewId) throw new Error();
+          if (!bridge || selected && connectId === null || !snapshot?.review || snapshot.review.id !== command.reviewId) throw new Error();
           end = bridge.beginReview(snapshot.review);
         }
       } catch { return Promise.resolve({ ok: false, code: 'UNAUTHORIZED', snapshot: snapshot ?? blank() }); }
       if (pending.size >= 8) { end(); return Promise.resolve({ ok: false, code: 'BUSY', snapshot: snapshot ?? blank() }); }
       const id = ++sequence;
+      if (command.type === 'wallet.connect') connectId = id;
       if (command.type === 'payment.check') paymentRequest = { id, tradeId: command.tradeId };
       return new Promise(resolve => {
         const timer = setTimeout(() => { dispose(); }, 120_000);

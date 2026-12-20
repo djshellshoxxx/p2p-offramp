@@ -12,6 +12,7 @@ import { LocalBackupVerification, type Verify } from '../ui/LocalBackupVerificat
 import { checkDisplayText } from '../ui/trade/display-text.ts';
 import { SettlementReceipt } from './SettlementReceipt.tsx';
 import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
+import { LocalnetWalletPicker } from './LocalnetWalletPicker.tsx';
 import './localnet.css';
 
 type Send = (command: LocalnetUiCommand) => Promise<LocalnetResult | undefined>;
@@ -365,6 +366,7 @@ export function LocalnetRoot() {
   const [config, setConfig] = useState<LocalnetConfig | null>(null), [snapshot, setSnapshot] = useState<LocalnetSnapshot | null>(null);
   const [startup, setStartup] = useState('Checking the local test network configuration.'), [error, setError] = useState<string | null>(null);
   const [walletAvailable, setWalletAvailable] = useState(false);
+  const [choosingWallet, setChoosingWallet] = useState(false), [walletName, setWalletName] = useState<string | null>(null);
   const [pending, setPending] = useState(false), [clock, setClock] = useState(Date.now());
   const client = useRef<LocalnetClient | null>(null), pendingRef = useRef(false), epoch = useRef(0);
   useEffect(() => {
@@ -424,6 +426,14 @@ export function LocalnetRoot() {
   }, [verificationProfile]);
   const unlocked = snapshot?.profileId !== null && snapshot?.profileId !== undefined && snapshot.phase !== 'locked';
   const busy = pending || snapshot?.phase === 'working', review = snapshot?.review;
+  const selectWallet = (provider: Eip1193Provider, name: string): boolean => {
+    const owner = client.current;
+    if (!owner || pendingRef.current || owner.snapshot()?.phase !== 'locked') return false;
+    const selected = owner.selectLockedWallet(provider);
+    setWalletAvailable(owner.walletAvailable);
+    if (selected || !owner.walletAvailable) setWalletName(selected ? name : null);
+    return selected;
+  };
   return <main className="localnet-journey" data-profile="localnet" data-release-enabled="0">
     <p className="warning" role="note">{LOCALNET_BANNER}</p>
     <h1>Trade on your local network</h1>
@@ -442,17 +452,19 @@ export function LocalnetRoot() {
     {snapshot && config && <>
       <section className="localnet-status" aria-label="Current session" data-profile-id={snapshot.profileId ?? ''}>
         <p>Profile: <strong>{unlocked ? 'unlocked' : 'locked'}</strong> · Relay: <span data-testid="relay-state">{snapshot.relay}</span></p>
+        {walletAvailable && <p>Wallet provider: <bdi>{walletName ?? 'Browser default'}</bdi> (unverified)</p>}
         {unlocked && <><p className="helper">Profile <code>{snapshot.profileId}</code><br />Messaging identity <code>{snapshot.publicKey}</code></p>
           <p>Wallet: <code data-testid="wallet-account">{snapshot.wallet?.account ?? 'not connected'}</code></p>
           <div className="actions"><button disabled={busy} onClick={() => { void send({ type: 'wallet.connect' }); }}>Connect wallet</button><button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'refresh' }); }}>Refresh chain and messages</button><button onClick={() => { void send({ type: 'profile.lock' }); }}>Lock profile</button></div></>}
       </section>
-      {!walletAvailable && <p className="notice">No compatible EVM wallet is available. You can still export a locked profile stored in this browser. Connect a wallet and reload to open, restore or trade.</p>}
+      {!unlocked && <LocalnetWalletPicker disabled={busy || !!startup || !!snapshot.restoreUncertain} onActive={setChoosingWallet} onSelect={selectWallet} />}
+      {!walletAvailable && <p className="notice">No compatible EVM wallet is selected. You can still export a locked profile stored in this browser. Use Find wallets to select one before opening or restoring a profile.</p>}
       {snapshot.restoredProfileId && <p className="notice" role="status">
         Backup saved as profile <code>{snapshot.restoredProfileId}</code>. {snapshot.profileId === snapshot.restoredProfileId
           ? 'Connect your wallet and refresh chain state before acting.'
           : 'It is locked. Select this ID and unlock it before importing again. If identity linking was interrupted, use Finish an interrupted restore.'}
       </p>}
-      {!unlocked && walletAvailable && <ProfileForms key={snapshot.profileIds.join(',')} snapshot={snapshot} busy={busy} send={send} />}
+      {!unlocked && walletAvailable && <ProfileForms key={snapshot.profileIds.join(',')} snapshot={snapshot} busy={busy || choosingWallet} send={send} />}
       {!unlocked && snapshot.profileIds.length > 0 && <LockedBackup profiles={snapshot.profileIds} busy={busy} send={send} />}
       {unlocked && <div key={`private:${snapshot.profileId}`} data-private="localnet-profile">
         {review && <section className="panel localnet-review" role="region" aria-label="Wallet action review">
@@ -473,7 +485,7 @@ export function LocalnetRoot() {
         <Sessions snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
         <TradeList snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
       </div>}
-      {walletAvailable && <BackupPanel key={`backup:${snapshot.profileId ?? 'locked'}`} unlocked={unlocked} busy={busy} send={send} uncertain={!!snapshot.restoreUncertain} />}
+      {walletAvailable && <BackupPanel key={`backup:${snapshot.profileId ?? 'locked'}`} unlocked={unlocked} busy={busy || choosingWallet} send={send} uncertain={!!snapshot.restoreUncertain} />}
       {unlocked && snapshot.profileId && <LocalBackupVerification key={snapshot.profileId}
         profileId={snapshot.profileId} busy={busy || !!review} verify={verifyBackup} />}
     </>}

@@ -219,6 +219,7 @@ test('scanBuild: localnet markers, modules, relay origins and policy never pass 
     { js: 'export const r = "ws://127.0.0.1:7447/";\n' },
     { graphModules: [{ path: 'apps/web/src/localnet/LocalnetRoot.tsx', sha256: '0'.repeat(64) }] },
     { graphModules: [{ path: 'packages/wallet/localnet.ts', sha256: '0'.repeat(64) }] },
+    { graphModules: [{ path: 'packages/wallet/src/discovery.ts', sha256: '0'.repeat(64) }] },
     { graphModules: [{ path: 'node_modules/@noble/curves/secp256k1.js', sha256: '0'.repeat(64) }] },
   ];
   for (const leak of leaks) {
@@ -239,6 +240,20 @@ test('scanBuild: localnet markers, modules, relay origins and policy never pass 
       manifest: { version: 1, releaseId: 'local-development', delivery: 'meta', profile: 'localnet', connectOrigins: [] } }));
     await assert.rejects(scanBuild(dir, options), /LOCALNET_DATA_IN_NON_LOCALNET_BUILD/, JSON.stringify(options));
   }
+});
+
+test('scanBuild restricts the exact wallet discovery module to EVM localnet', async t => {
+  const ordinary = await fixture(), evm = await localnetFixture();
+  t.after(() => Promise.all([ordinary, evm].map(dir => rm(dir, { recursive: true, force: true }))));
+  const graph = path => JSON.stringify({ version: 1, modules: [{ path, sha256: '0'.repeat(64) }] });
+  const discovery = graph('packages/wallet/src/discovery.ts');
+  await writeFile(join(ordinary, 'core-graph-worker.json'), discovery);
+  await assert.rejects(scanBuild(ordinary, { solanaLocalnet: { rpcOrigin: 'http://127.0.0.1:8899' } }), /LOCALNET_DATA_IN_NON_LOCALNET_BUILD/);
+  const localnet = { relayOrigin: 'ws://127.0.0.1:7447' };
+  await writeFile(join(evm, 'core-graph-worker.json'), discovery);
+  assert.equal((await scanBuild(evm, { localnet })).ReleaseEnabled, 0);
+  await writeFile(join(evm, 'core-graph-worker.json'), graph('packages/wallet/src/Discovery.ts'));
+  await assert.rejects(scanBuild(evm, { localnet }), /NON_CORE_MODULE/);
 });
 
 test('scanBuild: the localnet artifact requires its markers, exact relay-only CSP, ReleaseEnabled 0 and @noble license credits', async t => {

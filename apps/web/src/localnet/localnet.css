@@ -7,6 +7,10 @@
 .localnet-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 1.5rem; }
 .localnet-status { padding: 1.25rem; background: #edf1ef; border: 1px solid var(--line); border-radius: 4px; }
 .localnet-status p:last-of-type { margin-bottom: 0; }
+.localnet-status bdi, .localnet-wallet-picker { overflow-wrap: anywhere; }
+.localnet-wallet-picker ol { padding-inline-start: 1.5rem; }
+.localnet-wallet-picker li { padding-block: .375rem; }
+.localnet-wallet-picker button { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
 .localnet-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr)); gap: 1rem; margin-top: 2rem; }
 .localnet-item { padding: 1rem; border: 1px solid var(--line); border-radius: 4px; }
 .localnet-session-list { display: flex; flex-wrap: wrap; gap: .75rem; list-style: none; padding: 0; }

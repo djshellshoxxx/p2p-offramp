@@ -22,6 +22,7 @@ The following test compositions use disposable local assets only.
 
 - **EVM localnet** supports relay discovery, listing withdrawal, negotiation, pre-acceptance cancellation and rejection,
   bilateral signatures, native and exact-transfer ERC-20 funding, seller release and timeout refund.
+  While locked, [choose a test wallet](apps/web/README.md#choose-a-test-wallet) without requesting an account.
   Each transaction has a separate review with its nonce, native value and gas estimate when available.
   A finalized receipt can show the execution fee,
   original deferred credit and current total credit for a recipient and asset. The total cannot identify
