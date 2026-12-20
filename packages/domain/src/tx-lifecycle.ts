@@ -221,6 +221,52 @@ function readTransaction(raw: unknown): EvmTransactionView {
   });
 }
 
+function sameCall(left: EvmPreparedRequest, right: EvmPreparedRequest): boolean {
+  return left.chainId === right.chainId && left.from === right.from && left.to === right.to &&
+    left.data === right.data && left.value === right.value;
+}
+
+/** Explicit retries can themselves drop or be replaced. Follow only the unique, validated journal
+ * path for this binding. The last attempt still requires native proof before it can explain an effect. */
+function successorPath(records: readonly Intent[], original: Intent, request: EvmPreparedRequest):
+  { readonly last: Intent; readonly reusesNonce: boolean } | undefined {
+  const links = new Map<string, Intent | null>();
+  for (const record of records) {
+    const parent = record.replacementOf;
+    if (parent !== null) links.set(parent, links.has(parent) ? null : record);
+  }
+  const seen = new Set<string>();
+  const known = new Map<string, { action: Intent['action']; request: EvmPreparedRequest }>();
+  let current = original, call = request, reusesNonce = false;
+  for (;;) {
+    if (seen.has(current.intentId) || current.submission.chain !== 'evm' ||
+        !sameBinding(current.binding, original.binding) || lower(current.account) !== request.from ||
+        call.chainId !== request.chainId || call.from !== request.from || call.nonce !== current.submission.nonce) {
+      return stop('INTEGRITY_FAILURE');
+    }
+    seen.add(current.intentId);
+    const hash = current.submission.hash;
+    if (hash !== null) {
+      // A wallet can return the exact same hash when resubmitting identical bytes after a drop.
+      const prior = known.get(hash);
+      if (prior && (current.action !== prior.action || prior.request.nonce !== call.nonce || !sameCall(prior.request, call))) {
+        return stop('INTEGRITY_FAILURE');
+      }
+      known.set(hash, { action: current.action, request: call });
+    }
+    const next = links.get(current.intentId);
+    if (next === undefined) return current === original ? undefined : { last: current, reusesNonce };
+    if (next === null) return stop('INTEGRITY_FAILURE');
+    const nextCall = parsePreparedRequest(next.preparedRequest);
+    if (BigInt(nextCall.nonce) < BigInt(call.nonce) ||
+        (current.state === 'expired' && nextCall.nonce !== call.nonce) ||
+        (current.state === 'replaced' && nextCall.nonce === call.nonce)) return stop('INTEGRITY_FAILURE');
+    if (current === original) reusesNonce = nextCall.nonce === call.nonce;
+    current = next;
+    call = nextCall;
+  }
+}
+
 class EvmLifecycle implements EvmTxLifecycle {
   readonly #journal: LifecycleJournal;
   readonly #reader: EvmChainReader;
@@ -351,7 +397,12 @@ class EvmLifecycle implements EvmTxLifecycle {
           // Same-nonce successor: if the dropped transaction ever reappears, at most one of the two can be included.
           if (original.submission.nonce === null || BigInt(latest) !== BigInt(original.submission.nonce)) return stop('CONFLICT');
           nonce = original.submission.nonce;
-        } else nonce = checked(await this.#read(signal, s => this.#reader.transactionCount(context.account, 'pending', s), current), isUint256Decimal);
+        } else {
+          nonce = checked(await this.#read(signal, s => this.#reader.transactionCount(context.account, 'pending', s), current), isUint256Decimal);
+          if (original.submission.nonce === null || BigInt(latest) <= BigInt(original.submission.nonce) || BigInt(nonce) < BigInt(latest)) {
+            return stop('CONFLICT');
+          }
+        }
       } else nonce = checked(await this.#read(signal, s => this.#reader.transactionCount(context.account, 'pending', s), current), isUint256Decimal);
       const previousRecords = unwrap(await this.#serial(() => this.#journal.list(signal)));
       for (const previous of previousRecords) {
@@ -559,27 +610,28 @@ class EvmLifecycle implements EvmTxLifecycle {
         evidence = 'receipt';
       } else {
         const records = unwrap(await this.#serial(() => this.#journal.list(signal)));
-        successor = records.find(other => other.intentId !== intent.intentId && other.replacementOf === intent.intentId);
-        if (successor && (!sameBinding(successor.binding, intent.binding) || lower(successor.account) !== account ||
-            successor.submission.chain !== 'evm' || successor.submission.nonce === null ||
-            (hash !== null && successor.submission.hash === hash))) return stop('INTEGRITY_FAILURE');
+        const path = successorPath(records, intent, request);
+        successor = path?.last;
+        const identicalHash = hash !== null && successor?.submission.chain === 'evm' && successor.submission.hash === hash;
         const latestCount = BigInt(checked(await read(s => this.#reader.transactionCount(account, 'latest', s)), isUint256Decimal));
         if (latestCount > nonce) {
           evidence = 'nonce';
           const visibleEffect = effects !== null && escrowState !== null && effects.includes(escrowState);
-          const proof = successor === undefined ? null :
+          const proof = successor === undefined || identicalHash ? null :
             await this.#otherInclusion(successor, account, request.chainId, latestNumber, read, canonicalAt);
           // A dropped intent's successor must reuse its nonce. A replaced intent's successor can use the
           // next nonce. Only a successful execution of the same single-use escrow call explains its effect.
           const explained = proof !== null && proof.receipt.status === 'success' && successor?.action === intent.action &&
-            BigInt(proof.request.nonce) >= nonce && proof.request.to === request.to &&
-            proof.request.data === request.data && proof.request.value === request.value;
+            sameCall(proof.request, request);
           if (conflict) {
             outcome = latched ? 'reorged' : 'pending';
             evidence = 'authority-conflict';
-          } else if (intent.state === 'expired' && proof?.request.nonce === request.nonce && (!visibleEffect || explained)) {
+          } else if (path?.reusesNonce &&
+              (explained || !visibleEffect && (hash !== null || effects !== null || proof?.request.nonce === request.nonce))) {
+            // The immediate link preserves the original drop across a reorg, even if its retry was
+            // replaced in turn. A hashless approval still needs exact-nonce evidence.
             outcome = 'dropped';
-          } else if (intent.state === 'replaced' && hash === null && proof?.receipt.status === 'success' && (!visibleEffect || explained)) {
+          } else if (path !== undefined && !path.reusesNonce && hash === null && proof?.receipt.status === 'success' && (!visibleEffect || explained)) {
             outcome = 'replaced';
           } else {
             // A different finalized journal transaction at this exact account/chain/nonce rules out every
@@ -624,9 +676,10 @@ class EvmLifecycle implements EvmTxLifecycle {
           }
           const pendingCount = BigInt(checked(await read(s => this.#reader.transactionCount(account, 'pending', s)), isUint256Decimal));
           const expired = latestNumber >= BigInt(request.preparedAtBlock) + BigInt(this.#policy.dropAfterBlocks);
-          if (intent.state === 'expired' && inPool === null && expired && pendingCount > nonce && successor !== undefined &&
+          if (path?.reusesNonce && expired && pendingCount > nonce && successor !== undefined &&
               successor.submission.chain === 'evm' && successor.submission.nonce === intent.submission.nonce &&
-              await this.#pendingSuccessorInPool(successor, account, nonce, latestNumber, read)) {
+              (identicalHash ? inPool?.blockNumber === null :
+                inPool === null && await this.#pendingSuccessorInPool(successor, account, nonce, latestNumber, read))) {
             outcome = 'dropped';
           } else {
             outcome = inPool === null && pendingCount <= nonce && expired ? 'dropped' : 'pending';
@@ -705,7 +758,7 @@ class EvmLifecycle implements EvmTxLifecycle {
     const rawTx = await read(s => this.#reader.transaction(succHash, s));
     if (rawTx === null) return false;
     const succTx = readTransaction(rawTx);
-    if (succTx.blockNumber !== null && BigInt(succTx.blockNumber) <= latestNumber) return stop('INTEGRITY_FAILURE');
+    if (succTx.blockNumber !== null) return stop(BigInt(succTx.blockNumber) <= latestNumber ? 'INTEGRITY_FAILURE' : 'CONFLICT');
     return succTx.hash === succHash && lower(succTx.from) === account && succTx.to !== null && lower(succTx.to) === req.to &&
       BigInt(succTx.nonce) === nonce && lower(succTx.input) === req.data && succTx.value === req.value;
   }

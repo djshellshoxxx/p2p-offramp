@@ -1049,6 +1049,7 @@ test('F1: a linked successor alone cannot explain a visible effect without canon
       assert.equal((await outcome(env, successor.intentId)).outcome, 'finalized');
       await outcome(env, first.intentId);
       assert.equal(env.journal.isTerminalVerified(first.intentId), true);
+      assert.equal((await outcome(env, first.intentId)).intent.state, dropped ? 'expired' : 'replaced');
       assert.equal(env.wallet.sends, 2);
     } finally { close(env); }
   }
@@ -1099,4 +1100,88 @@ test('different hashes for a single height cannot supply both inclusion and fina
       assert.equal(env.wallet.sends, 1);
     } finally { close(env); }
   }
+});
+
+test('successive explicit replacements preserve the entire nonce history across restart and allow a funded exit', async () => {
+  for (const sequence of ['drop-drop', 'replace-replace', 'drop-replace', 'replace-drop', 'identical-drop', 'unknown-replace']) {
+    const env = await setup();
+    try {
+      const history = [];
+      let prior;
+      for (const kind of sequence.split('-')) {
+        const attempt = val(await env.life.prepare(fund(prior ? { supersedes: prior.intentId } : {})));
+        if (sequence === 'identical-drop') env.chain.seq = 0; // a deterministic wallet resubmits identical bytes
+        let sent;
+        if (kind === 'unknown') {
+          env.wallet.onSend = () => { throw new Error('broadcast interrupted'); };
+          err(await env.life.submit(attempt), 'BROADCAST_UNKNOWN');
+          env.wallet.onSend = undefined;
+          sent = { hash: null };
+        } else sent = val(await env.life.submit(attempt));
+        if (prior && sequence === 'identical-drop') {
+          assert.equal(sent.hash, history[0].hash);
+          assert.equal((await outcome(env, prior.intentId)).intent.state, 'expired');
+        }
+        if (kind === 'replace') {
+          env.chain.broadcast({ from: ACCOUNT, to: OTHER, input: NOOP, value: '0', nonce: Number(attempt.request.nonce), gas: 10 });
+        } else if (sent.hash !== null) env.chain.drop(sent.hash);
+        env.chain.mine(policy.dropAfterBlocks);
+        const state = kind === 'replace' ? 'replaced' : 'expired';
+        assert.equal((await outcome(env, attempt.intentId)).intent.state, state);
+        history.push({ id: attempt.intentId, state, hash: sent.hash });
+        prior = attempt;
+      }
+      const final = val(await env.life.prepare(fund({ supersedes: prior.intentId })));
+      val(await env.life.submit(final));
+      for (const item of history) assert.equal((await outcome(env, item.id)).intent.state, item.state, sequence);
+      env.chain.mine(2);
+      env.chain.finalized = env.chain.latest().number;
+      await start(env);
+      for (const item of history) {
+        const result = await outcome(env, item.id);
+        assert.equal(result.intent.state, item.state, sequence);
+        assert.equal(result.intent.submission.hash, item.hash);
+        assert.equal(env.journal.isTerminalVerified(item.id), true);
+      }
+      assert.equal((await outcome(env, final.intentId)).outcome, 'finalized');
+      const exit = val(await env.life.prepare(fund({ action: 'release', expectedEscrowState: 'funded', call: { to: ESCROW, data: NOOP, value: '0' } })));
+      assert.equal(BigInt(exit.request.nonce), BigInt(final.request.nonce) + 1n);
+      assert.equal(env.wallet.sends, 3, 'no implicit retries');
+    } finally { close(env); }
+  }
+});
+
+test('restored successor paths reject ambiguous links, crossed bindings, nonce changes and hash reuse for different calls', async () => {
+  const env = await setup();
+  try {
+    const history = [];
+    for (let i = 0; i < 3; i++) {
+      const attempt = val(await env.life.prepare(fund(i ? { supersedes: history.at(-1).intentId } : {})));
+      const sent = val(await env.life.submit(attempt));
+      if (i !== 2) env.chain.drop(sent.hash);
+      env.chain.mine(policy.dropAfterBlocks);
+      env.chain.finalized = env.chain.latest().number;
+      history.push((await outcome(env, attempt.intentId)).intent);
+    }
+    const [first, second, last] = history;
+    const change = (entry, fields) => ({ ...entry, preparedRequest: JSON.stringify({ ...JSON.parse(entry.preparedRequest), ...fields }) });
+    for (const altered of [
+      [{ ...first, replacementOf: last.intentId }, second, last],
+      [first, second, { ...last, replacementOf: first.intentId }],
+      [first, second, { ...last, binding: { ...binding, tradeId: 'cd'.repeat(32) } }],
+      [first, second, { ...last, account: OTHER }],
+      [first, second, change(last, { chainId: '1' })],
+      [first, second, { ...change(last, { nonce: '1' }), submission: { ...last.submission, nonce: '1' } }],
+      [first, { ...change(second, { value: '2000' }), submission: first.submission }, last],
+      [first, { ...second, action: 'approve', submission: first.submission }, last],
+    ]) {
+      env.life.dispose();
+      const journal = { ...env.journal, list: async () => ok(altered) };
+      env.life = createEvmTxLifecycle({ journal, reader: env.chain.reader(), wallet: env.wallet.request, policy, retry });
+      err(await env.life.reconcile(first.intentId), 'INTEGRITY_FAILURE');
+      assert.equal(env.journal.isTerminalVerified(first.intentId), false);
+      assert.deepEqual(await stored(env, first.intentId), first);
+    }
+    assert.equal(env.wallet.sends, 3);
+  } finally { close(env); }
 });
