@@ -863,7 +863,7 @@ test('persistent stale non-canonical receipt never retires an unlatched or reorg
 });
 
 test('superseded expired and replaced intents do not flip to reorged and never block release or refund', async () => {
-  for (const mode of ['expired-unknown', 'expired-hash', 'replaced-unknown']) {
+  for (const mode of ['expired-unknown', 'expired-hash', 'replaced-unknown', 'replaced-hash']) {
     const env = await setup();
     try {
       const first = val(await env.life.prepare(fund()));
@@ -882,10 +882,12 @@ test('superseded expired and replaced intents do not flip to reorged and never b
         env.chain.drop(sent.hash);
         assert.equal((await outcome(env, first.intentId)).outcome, 'dropped');
       } else {
-        const entered = new Promise(resolve => { env.wallet.onSend = () => { resolve(); return new Promise(() => {}); }; });
-        const pending = env.life.submit(first);
-        await entered;
-        void pending;
+        if (mode === 'replaced-unknown') {
+          const entered = new Promise(resolve => { env.wallet.onSend = () => { resolve(); return new Promise(() => {}); }; });
+          const pending = env.life.submit(first);
+          await entered;
+          void pending;
+        } else val(await env.life.submit(first));
         await start(env);
         env.chain.broadcast({ from: ACCOUNT, to: OTHER, input: NOOP, value: '0', nonce: 0, gas: 10 });
         env.chain.mine(2);
@@ -896,11 +898,12 @@ test('superseded expired and replaced intents do not flip to reorged and never b
       val(await env.life.submit(successor));
       // Reconciling first while successor is in pool must not corrupt first to reorged.
       const whilePending = await outcome(env, first.intentId);
-      assert.equal(whilePending.intent.state, mode === 'replaced-unknown' ? 'replaced' : 'expired');
+      assert.equal(whilePending.intent.state, mode.startsWith('replaced') ? 'replaced' : 'expired');
       env.chain.mine(2); env.chain.finalized = env.chain.latest().number;
       assert.equal((await outcome(env, successor.intentId)).outcome, 'finalized');
+      if (mode === 'replaced-hash') await start(env);
       const afterFinal = await outcome(env, first.intentId);
-      assert.equal(afterFinal.intent.state, mode === 'replaced-unknown' ? 'replaced' : 'expired');
+      assert.equal(afterFinal.intent.state, mode.startsWith('replaced') ? 'replaced' : 'expired');
       assert.equal(env.journal.isTerminalVerified(first.intentId), true);
       const release = val(await env.life.prepare({ binding, action: 'release', expectedEscrowState: 'funded', call: { to: ESCROW, data: NOOP, value: '0' } }));
       assert.equal(release.request.nonce, String(BigInt(successor.request.nonce) + 1n));
@@ -978,8 +981,8 @@ async function omittingReceipts(env, hidden) {
   return authorized;
 }
 
-test('F1: an omitted receipt for a recorded hash never retires a fund or release to replaced while the escrow shows its effect', async () => {
-  for (const action of ['fund', 'release']) {
+test('F1: an omitted receipt never retires a fund, release or refund to replaced while the escrow shows its effect', async () => {
+  for (const action of ['fund', 'release', 'refund']) {
     const env = await setup();
     try {
       let target;
@@ -989,11 +992,11 @@ test('F1: an omitted receipt for a recorded hash never retires a fund or release
         const funding = val(await env.life.prepare(fund()));
         val(await env.life.submit(funding)); env.chain.mine(2); env.chain.finalized = env.chain.latest().number;
         assert.equal((await outcome(env, funding.intentId)).outcome, 'finalized');
-        target = val(await env.life.prepare({ binding, action: 'release', expectedEscrowState: 'funded', call: { to: ESCROW, data: NOOP, value: '0' } }));
+        target = val(await env.life.prepare({ binding, action, expectedEscrowState: 'funded', call: { to: ESCROW, data: NOOP, value: '0' } }));
       }
       const sent = val(await env.life.submit(target));
       env.chain.mine(2);
-      if (action === 'release') env.chain.escrow[env.chain.escrow.length - 1] = env.chain.escrow[env.chain.escrow.length - 2] = 'released';
+      if (action !== 'fund') env.chain.escrow.fill(action === 'release' ? 'released' : 'refunded', -2);
       const authorized = await omittingReceipts(env, sent.hash);
       const result = await outcome(env, target.intentId);
       assert.notEqual(result.outcome, 'replaced', `${action}: contradictory evidence must not resolve optimistically`);
@@ -1022,4 +1025,31 @@ test('F1 control: an omitted receipt with a consumed nonce and no escrow effect 
     assert.deepEqual([result.outcome, result.intent.state, result.escrowState], ['replaced', 'replaced', 'funded']);
     assert.deepEqual(authorized, [[release.intentId, 'replaced']]);
   } finally { close(env); }
+});
+
+test('F1: a linked successor alone cannot explain a visible effect without canonical proof', async () => {
+  for (const dropped of [true, false]) {
+    const env = await setup();
+    try {
+      const first = val(await env.life.prepare(fund()));
+      const original = val(await env.life.submit(first));
+      if (dropped) env.chain.drop(original.hash);
+      else env.chain.broadcast({ from: ACCOUNT, to: OTHER, input: NOOP, value: '0', nonce: 0, gas: 10 });
+      env.chain.mine(policy.dropAfterBlocks);
+      assert.equal((await outcome(env, first.intentId)).outcome, dropped ? 'dropped' : 'replaced');
+      const successor = val(await env.life.prepare(fund({ supersedes: first.intentId })));
+      const next = val(await env.life.submit(successor));
+      env.chain.mine(2);
+      env.chain.finalized = env.chain.latest().number;
+      const authorized = await omittingReceipts(env, next.hash);
+      await outcome(env, first.intentId);
+      assert.equal(env.journal.isTerminalVerified(first.intentId), false);
+      assert.deepEqual(authorized, []);
+      await start(env);
+      assert.equal((await outcome(env, successor.intentId)).outcome, 'finalized');
+      await outcome(env, first.intentId);
+      assert.equal(env.journal.isTerminalVerified(first.intentId), true);
+      assert.equal(env.wallet.sends, 2);
+    } finally { close(env); }
+  }
 });

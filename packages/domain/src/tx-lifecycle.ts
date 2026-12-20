@@ -1,7 +1,7 @@
 /**
  * G12 EVM transaction lifecycle: reserve -> prepare -> durable send-started -> one wallet send -> record hash ->
- * reconcile to the registry finality policy. TEST-ONLY: not exported from the domain facade, not wired into the
- * app, and it owns no provider. Chain reads arrive through an injected reader port (implemented over EIP-1193 by
+ * reconcile to the registry finality policy. The explicit localnet profile injects the provider.
+ * Chain reads arrive through an injected reader port (implemented over EIP-1193 by
  * packages/wallet/src/evm-submit.ts) and are retried only through read-retry.ts; the single send-capable call is
  * an injected EIP-1193 `request` and is never retried.
  *
@@ -11,7 +11,7 @@
  * authority reducer (authority.ts), whose contradiction detection is the reorg signal.
  */
 import type { ChainObservation, CoreErrorCode, CoreResult, Intent, NetworkV1, TradeBinding } from '../../schemas/index.ts';
-import { encodeBase64url, parseTradeBinding } from '../../schemas/index.ts';
+import { encodeBase64url, parseTradeBinding, sameBinding } from '../../schemas/index.ts';
 import { createTradeAuthority, type ReconcileRequest, type TradeAuthority } from './authority.ts';
 import { createCoreError, createOperationId } from './errors.ts';
 import { LIFECYCLE_TRANSITIONS, type LifecycleJournal } from './intent-journal.ts';
@@ -468,6 +468,7 @@ class EvmLifecycle implements EvmTxLifecycle {
       this.#journal.revokeTerminalVerification(intentId);
       if (intent.submission.chain !== 'evm' || intent.submission.nonce === null || !isUint256Decimal(intent.submission.nonce)) return stop('UNSUPPORTED_PROVIDER');
       const request = parsePreparedRequest(intent.preparedRequest), nonce = BigInt(intent.submission.nonce), account = request.from;
+      if (request.nonce !== intent.submission.nonce || account !== lower(intent.account)) return stop('INTEGRITY_FAILURE');
       const read = <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>): Promise<T> => this.#read(signal, work);
       const chainId = checked(await read(s => this.#reader.chainId(s)), isUint256Decimal);
       if (chainId !== request.chainId) return stop('WRONG_CHAIN');
@@ -542,31 +543,37 @@ class EvmLifecycle implements EvmTxLifecycle {
         evidence = 'receipt';
       } else {
         const records = unwrap(await this.#serial(() => this.#journal.list(signal)));
-        successor = (intent.state === 'expired' || intent.state === 'replaced')
-          ? records.find(other => other.intentId !== intent.intentId && other.replacementOf === intent.intentId)
-          : undefined;
+        successor = records.find(other => other.intentId !== intent.intentId && other.replacementOf === intent.intentId);
+        if (successor && (!sameBinding(successor.binding, intent.binding) || lower(successor.account) !== account ||
+            successor.submission.chain !== 'evm' || successor.submission.nonce === null ||
+            (hash !== null && successor.submission.hash === hash))) return stop('INTEGRITY_FAILURE');
         const latestCount = BigInt(checked(await read(s => this.#reader.transactionCount(account, 'latest', s)), isUint256Decimal));
         if (latestCount > nonce) {
           evidence = 'nonce';
-          if (intent.state === 'expired' && successor !== undefined && successor.submission.chain === 'evm' &&
-              successor.submission.nonce === intent.submission.nonce &&
-              (hash !== null || await this.#canonicalSuccessorReceipt(successor, account, nonce, read, signal))) {
+          const visibleEffect = effects !== null && escrowState !== null && effects.includes(escrowState);
+          const proof = successor === undefined ? null :
+            await this.#otherInclusion(successor, account, request.chainId, latestNumber, read);
+          // A dropped intent's successor must reuse its nonce. A replaced intent's successor can use the
+          // next nonce. Only a successful execution of the same single-use escrow call explains its effect.
+          const explained = proof !== null && proof.receipt.status === 'success' && successor?.action === intent.action &&
+            BigInt(proof.request.nonce) >= nonce && proof.request.to === request.to &&
+            proof.request.data === request.data && proof.request.value === request.value;
+          if (conflict) {
+            outcome = latched ? 'reorged' : 'pending';
+            evidence = 'authority-conflict';
+          } else if (intent.state === 'expired' && proof?.request.nonce === request.nonce && (!visibleEffect || explained)) {
             outcome = 'dropped';
-          } else if (intent.state === 'replaced' && hash === null && successor !== undefined &&
-              await this.#canonicalSuccessorReceipt(successor, account, null, read, signal, true)) {
+          } else if (intent.state === 'replaced' && hash === null && proof?.receipt.status === 'success' && (!visibleEffect || explained)) {
             outcome = 'replaced';
           } else {
             // A different finalized journal transaction at this exact account/chain/nonce rules out every
             // hashless action, including restored cancelled releases/refunds. Keeping those as separate
             // successor-required replacements can otherwise make a funded exit permanently conflict.
-            nonceTakenElsewhere = hash === null && await this.#nonceFinalizedElsewhere(records, intent, account, nonce, request.chainId, finalizedNumber, read, signal);
+            nonceTakenElsewhere = hash === null && await this.#nonceFinalizedElsewhere(records, intent, account, nonce, request.chainId, finalizedNumber, read);
             if (hash !== null) {
-              // An omitted receipt is untrusted provider evidence. While the escrow shows this intent's effect, only a
-              // canonical successful successor at this nonce explains it; otherwise stay non-terminal and re-read later.
-              const contradicted = effects !== null && escrowState !== null && effects.includes(escrowState) &&
-                !await this.#successorExplainsEffect(records, intent, account, nonce, read, signal);
-              outcome = contradicted ? 'pending' : 'replaced';
-            } else if (nonceTakenElsewhere) outcome = conflict ? 'pending' : 'replaced';
+              // Never infer replacement from a missing receipt and an unexplained escrow effect.
+              outcome = visibleEffect && !explained ? 'pending' : 'replaced';
+            } else if (nonceTakenElsewhere) outcome = 'replaced';
             // An approval without that proof or a recorded hash has no escrow effect to observe.
             else if (effects === null) outcome = 'pending';
             else if (escrowState !== null && effects.includes(escrowState)) {
@@ -580,7 +587,7 @@ class EvmLifecycle implements EvmTxLifecycle {
                 return stop('INTEGRITY_FAILURE');
               }
               outcome = atFinalized !== null && effects.includes(atFinalized) ? 'finalized' : atDepth !== null && effects.includes(atDepth) ? 'confirmed' : 'pending';
-            } else outcome = latched ? 'reorged' : conflict ? 'pending' : 'replaced';
+            } else outcome = latched ? 'reorged' : 'replaced';
           }
         } else if (latched) {
           // Confirmed by escrow effect earlier, but the nonce is unused again: the inclusion was reorganized away.
@@ -636,40 +643,30 @@ class EvmLifecycle implements EvmTxLifecycle {
       await authorize(written); return done(outcome, written, escrowState, evidence);
     }, 'UNAVAILABLE');
   }
-  async #successorExplainsEffect(records: readonly Intent[], intent: Intent, account: string, nonce: bigint,
-    read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>, signal: AbortSignal): Promise<boolean> {
-    for (const other of records) {
-      if (other.intentId !== intent.intentId && other.replacementOf === intent.intentId &&
-        await this.#canonicalSuccessorReceipt(other, account, nonce, read, signal, true)) return true;
-    }
-    return false;
-  }
-  async #canonicalSuccessorReceipt(successor: Intent, account: string, requiredNonce: bigint | null,
-    read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>, signal: AbortSignal, requireSuccess = false): Promise<boolean> {
-    if (successor.submission.chain !== 'evm' || successor.submission.hash === null || successor.submission.nonce === null ||
-      !isUint256Decimal(successor.submission.nonce)) return false;
-    if (requiredNonce !== null && BigInt(successor.submission.nonce) !== requiredNonce) return false;
-    let req: EvmPreparedRequest;
-    try { req = parsePreparedRequest(successor.preparedRequest); } catch { return false; }
-    if (lower(req.from) !== account) return false;
-    const succHash = successor.submission.hash;
-    const rawReceipt = await read(s => this.#reader.receipt(succHash, s));
-    if (rawReceipt === null) return false;
-    const succReceipt = readReceipt(rawReceipt);
-    if (succReceipt.transactionHash !== succHash || (requireSuccess && succReceipt.status !== 'success')) return false;
-    if (succReceipt.from !== undefined && lower(succReceipt.from) !== account) return false;
-    if (succReceipt.to !== undefined && (succReceipt.to === null || lower(succReceipt.to) !== req.to)) return false;
-    if (await read(s => this.#reader.blockHashAt(succReceipt.blockNumber, s)) !== succReceipt.blockHash) return false;
-    const rawTx = await read(s => this.#reader.transaction(succHash, s));
-    if (rawTx === null) return false;
-    const succTx = readTransaction(rawTx);
-    if (succTx.blockNumber !== succReceipt.blockNumber || succTx.hash !== succHash || lower(succTx.from) !== account ||
-      succTx.to === null || lower(succTx.to) !== req.to || BigInt(succTx.nonce) !== BigInt(successor.submission.nonce) ||
-      lower(succTx.input) !== req.data || succTx.value !== req.value) return false;
-    if (succTx.blockHash !== undefined && (succTx.blockHash === null || lower(succTx.blockHash) !== succReceipt.blockHash)) return false;
-    if (succTx.transactionIndex !== undefined && (succTx.transactionIndex === null ||
-      (succReceipt.transactionIndex !== undefined && succTx.transactionIndex !== succReceipt.transactionIndex))) return false;
-    return true;
+  /** Proof used for successor and restored-record checks. A journal link alone is not native evidence. */
+  async #otherInclusion(other: Intent, account: string, chainId: string, maxHeight: bigint,
+    read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>):
+    Promise<{ readonly request: EvmPreparedRequest; readonly receipt: EvmReceiptView } | null> {
+    if (other.submission.chain !== 'evm' || other.submission.hash === null || lower(other.account) !== account) return null;
+    const hash = other.submission.hash;
+    const request = parsePreparedRequest(other.preparedRequest);
+    if (request.nonce !== other.submission.nonce || request.from !== account || request.chainId !== chainId) return null;
+    const rawReceipt = await read(s => this.#reader.receipt(hash, s));
+    if (rawReceipt === null) return null;
+    const receipt = readReceipt(rawReceipt);
+    if (receipt.transactionHash !== hash || BigInt(receipt.blockNumber) > maxHeight ||
+        (receipt.from !== undefined && lower(receipt.from) !== account) ||
+        (receipt.to !== undefined && (receipt.to === null || lower(receipt.to) !== request.to))) return null;
+    if (await read(s => this.#reader.blockHashAt(receipt.blockNumber, s)) !== receipt.blockHash) return null;
+    const rawTx = await read(s => this.#reader.transaction(hash, s));
+    if (rawTx === null) return null;
+    const tx = readTransaction(rawTx);
+    if (tx.blockNumber !== receipt.blockNumber || tx.hash !== hash || lower(tx.from) !== account || tx.nonce !== request.nonce ||
+        tx.to === null || lower(tx.to) !== request.to || lower(tx.input) !== request.data || tx.value !== request.value ||
+        (tx.blockHash !== undefined && (tx.blockHash === null || lower(tx.blockHash) !== receipt.blockHash)) ||
+        (tx.transactionIndex !== undefined && (tx.transactionIndex === null ||
+          (receipt.transactionIndex !== undefined && tx.transactionIndex !== receipt.transactionIndex)))) return null;
+    return { request, receipt };
   }
   async #pendingSuccessorInPool(successor: Intent, account: string, nonce: bigint, latestNumber: bigint,
     read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>): Promise<boolean> {
@@ -693,33 +690,13 @@ class EvmLifecycle implements EvmTxLifecycle {
    * Restored records lose never-sent proof (new profile ID); this native check keeps them from vetoing later exits.
    */
   async #nonceFinalizedElsewhere(records: readonly Intent[], intent: Intent, account: string, nonce: bigint, chainId: string, finalizedNumber: bigint,
-    read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>, _signal: AbortSignal): Promise<boolean> {
+    read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>): Promise<boolean> {
     if (finalizedNumber < 0n) return false;
     for (const other of records) {
       if (other.intentId === intent.intentId || other.binding.chain !== 'evm' || other.binding.networkId !== intent.binding.networkId ||
         other.submission.chain !== 'evm' || other.submission.hash === null || other.submission.nonce === null ||
         !isUint256Decimal(other.submission.nonce) || BigInt(other.submission.nonce) !== nonce) continue;
-      let otherRequest: EvmPreparedRequest;
-      try { otherRequest = parsePreparedRequest(other.preparedRequest); } catch { continue; }
-      if (otherRequest.chainId !== chainId || lower(otherRequest.from) !== account) continue;
-      const otherHash = other.submission.hash;
-      const rawReceipt = await read(s => this.#reader.receipt(otherHash, s));
-      if (rawReceipt === null) continue;
-      const receipt = readReceipt(rawReceipt);
-      if (receipt.transactionHash !== otherHash || BigInt(receipt.blockNumber) > finalizedNumber ||
-        (receipt.from !== undefined && lower(receipt.from) !== account) ||
-        (receipt.to !== undefined && (receipt.to === null || lower(receipt.to) !== otherRequest.to))) continue;
-      const receiptBlock = receipt.blockNumber;
-      if (await read(s => this.#reader.blockHashAt(receiptBlock, s)) !== receipt.blockHash) continue;
-      const rawTx = await read(s => this.#reader.transaction(otherHash, s));
-      if (rawTx === null) continue;
-      const tx = readTransaction(rawTx);
-      if (tx.blockNumber !== receiptBlock || tx.hash !== otherHash || lower(tx.from) !== account ||
-        tx.to === null || lower(tx.to) !== otherRequest.to || lower(tx.input) !== otherRequest.data || tx.value !== otherRequest.value ||
-        BigInt(tx.nonce) !== nonce ||
-        (tx.blockHash !== undefined && (tx.blockHash === null || lower(tx.blockHash) !== receipt.blockHash)) ||
-        (tx.transactionIndex !== undefined && (tx.transactionIndex === null || (receipt.transactionIndex !== undefined && tx.transactionIndex !== receipt.transactionIndex)))) continue;
-      return true;
+      if (await this.#otherInclusion(other, account, chainId, finalizedNumber, read)) return true;
     }
     return false;
   }

@@ -1,6 +1,6 @@
 /**
- * G12 EVM binding for the domain transaction lifecycle (packages/domain/src/tx-lifecycle.ts). TEST-ONLY, like
- * evm-adapter and evm-escrow: not exported from any entry point and not bundled.
+ * G12 EVM binding for the domain transaction lifecycle (packages/domain/src/tx-lifecycle.ts).
+ * Browser trading is confined to the explicit localnet profile.
  *
  * - `createEip1193ChainReader` implements the lifecycle's idempotent reader port over an injected EIP-1193
  *   `request` function (eth_chainId, eth_getBlockByNumber, eth_getTransactionCount, eth_getTransactionByHash,
