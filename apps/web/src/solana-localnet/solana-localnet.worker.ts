@@ -1,4 +1,5 @@
 /** Actual module Worker: encrypted vault, native client and sole RPC capability are owned here. */
+import { clearVerificationInput } from './validation.ts';
 import { parseSolanaLocalnetConfig } from './config.ts';
 import { createSolanaLocalRpc, createSolanaLocalSendRpc } from './rpc.ts';
 import { SolanaRecoveryController } from './controller.ts';
@@ -60,8 +61,19 @@ host.addEventListener('message', event => {
     } else job.reject(Error('WALLET_UNAUTHORIZED'));
     return;
   }
-  if (message.kind !== 'command' || !Number.isSafeInteger(message.id) || message.id <= lastCommand) return;
+  if (message.kind !== 'command') return;
+  if (!Number.isSafeInteger(message.id) || message.id <= lastCommand) { clearVerificationInput(message.command); return; }
   lastCommand = message.id;
-  void controller.then(async value => { post({ kind: 'result', id: message.id, result: await value.dispatch(message.command) }); }, stop);
+  void controller.then(async value => {
+    const result = await value.dispatch(message.command);
+    if (result.ok && message.command.type === 'backup.verify') {
+      const snapshot = value.snapshot();
+      if (message.id !== lastCommand || snapshot.phase !== 'ready' || snapshot.review || snapshot.migrationReview ||
+          snapshot.profileId !== message.command.profileId || result.backupVerification?.profileId !== snapshot.profileId) {
+        post({ kind: 'result', id: message.id, result: { ok: false, code: 'CANCELLED', snapshot } }); return;
+      }
+    }
+    post({ kind: 'result', id: message.id, result });
+  }, () => { clearVerificationInput(message.command); stop(); });
 });
 host.addEventListener('messageerror', stop);

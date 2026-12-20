@@ -1,5 +1,6 @@
 /** Document owns only the external wallet and one-shot review grants. Secret profile operations live in the Worker. */
-import { isLockedCommand, parseMigrationReview } from './validation.ts';
+import { parseBackupVerificationReceipt } from '../../../../packages/schemas/index.ts';
+import { clearVerificationInput, isLockedCommand, parseMigrationReview, parseSolanaCommand } from './validation.ts';
 import type { SolanaLocalnetConfig } from './config.ts';
 import { createSolanaWalletBridge, type BrowserSolanaWallet } from './wallet-bridge.ts';
 import type { SolanaBrowserClient, SolanaCommand, SolanaResult, SolanaSnapshot, SolanaWorkerInput, SolanaWorkerOutput } from './protocol.ts';
@@ -22,7 +23,7 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
   let migration: SolanaSnapshot['migrationReview'] = null;
   let profile: string | null = null;
   const listeners = new Set<(snapshot: SolanaSnapshot) => void>();
-  const jobs = new Map<number, { resolve: (r: SolanaResult) => void; end: () => void; timer: ReturnType<typeof setTimeout>; epoch: number; type: SolanaCommand['type']; migrationTrade?: string }>();
+  const jobs = new Map<number, { resolve: (r: SolanaResult) => void; end: () => void; timer: ReturnType<typeof setTimeout>; epoch: number; type: SolanaCommand['type']; migrationTrade?: string; verificationProfile?: string }>();
   const blank = (error: string | null = null): SolanaSnapshot => ({ version: 1, phase: 'locked', profileIds: snapshot?.profileIds ?? [],
     profileId: null, wallet: null, trades: [], proposals: [], tradeCapacity: { used: 0, limit: 8 }, review: null, migrationReview: null, error });
   const post = (value: SolanaWorkerInput) => { if (!closed) worker.postMessage(value); };
@@ -70,6 +71,19 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
     const job = jobs.get(message.id); if (!job) return;
     jobs.delete(message.id); clearTimeout(job.timer); job.end();
     if (job.epoch !== epoch) { job.resolve({ ok: false, code: 'LOCKED', snapshot: snapshot ?? blank() }); return; }
+    if (job.type === 'backup.verify' && message.result.ok) {
+      const next = message.result.snapshot;
+      try {
+        const receipt = parseBackupVerificationReceipt(message.result.backupVerification);
+        if (privateBlocked || receipt.profileId !== profile || profile !== job.verificationProfile ||
+            next.phase !== 'ready' || next.profileId !== profile || next.review || next.migrationReview) throw Error();
+        notify(next);
+        if (privateBlocked || epoch !== job.epoch || snapshot?.phase !== 'ready' ||
+            snapshot.profileId !== receipt.profileId || snapshot.review || snapshot.migrationReview) throw Error();
+        job.resolve({ ok: true, backupVerification: receipt, snapshot });
+      } catch { job.resolve({ ok: false, code: 'LOCKED', snapshot: snapshot ?? blank() }); }
+      return;
+    }
     if (message.result.ok) {
       if (['profile.create', 'profile.unlock', 'backup.restore'].includes(job.type) && message.result.snapshot.profileId !== null) {
         profile = message.result.snapshot.profileId; privateBlocked = false;
@@ -89,11 +103,38 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
     }
     notify(message.result.snapshot); job.resolve({ ...message.result, snapshot: snapshot! });
   }
+  function enqueue(command: SolanaCommand, end: () => void): Promise<SolanaResult> {
+    const id = ++sequence;
+    return new Promise(resolve => {
+      const timer = setTimeout(dispose, 120000);
+      jobs.set(id, { resolve, end, timer, epoch, type: command.type,
+        ...(command.type === 'journal.migration.prepare' ? { migrationTrade: command.tradeId } : {}),
+        ...(command.type === 'backup.verify' ? { verificationProfile: command.profileId } : {}) });
+      try { post({ kind: 'command', id, command }); } catch { dispose(); }
+    });
+  }
+  function verifyBackup(input: Extract<SolanaCommand, { type: 'backup.verify' }>): Promise<SolanaResult> {
+    const refuse = (code: string): Promise<SolanaResult> => Promise.resolve({ ok: false, code, snapshot: snapshot ?? blank() });
+    try {
+      if (!bridge) return refuse('WALLET_REQUIRED');
+      if (closed || privateBlocked) return refuse('LOCKED');
+      if (migration || snapshot?.review) return refuse('REVIEW_PENDING');
+      if (jobs.size) return refuse('BUSY');
+      const command = parseSolanaCommand(input);
+      if (command.type !== 'backup.verify') return refuse('INVALID_INPUT');
+      try {
+        if (command.profileId !== profile || snapshot?.profileId !== profile) return refuse('UNAUTHORIZED');
+        return enqueue(command, () => {});
+      } finally { command.bytes.fill(0); }
+    } catch { return refuse('INVALID_INPUT'); }
+    finally { clearVerificationInput(input); }
+  }
   worker.addEventListener('message', onMessage); worker.addEventListener('messageerror', dispose); worker.addEventListener('error', dispose);
   globalThis.addEventListener('pagehide', dispose);
   return {
     exportOnly: !bridge,
     request(command) {
+      if (command.type === 'backup.verify') return verifyBackup(command);
       if (closed) return Promise.resolve({ ok: false, code: 'LOCKED', snapshot: blank() });
       if (!bridge && !isLockedCommand(command.type))
         return Promise.resolve({ ok: false, code: 'WALLET_REQUIRED', snapshot: snapshot ?? blank() });
@@ -101,6 +142,8 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
         return Promise.resolve({ ok: false, code: 'UNAUTHORIZED', snapshot: snapshot ?? blank() });
       const changesProfile = ['profile.create', 'profile.unlock', 'backup.restore', 'profile.lock'].includes(command.type);
       if (privateBlocked && !changesProfile && !isLockedCommand(command.type)) return Promise.resolve({ ok: false, code: 'LOCKED', snapshot: snapshot ?? blank() });
+      if (!changesProfile && command.type !== 'status' && [...jobs.values()].some(job => job.type === 'backup.verify'))
+        return Promise.resolve({ ok: false, code: 'BUSY', snapshot: snapshot ?? blank() });
       if (changesProfile) { epoch++; privateBlocked = true; walletBlocked = true; reviewBlocked = true; bridge?.revoke(); notify(blank()); cancelJobs(); }
       if (!changesProfile && (migration || [...jobs.values()].some(j => j.type.startsWith('journal.migration.'))) &&
           !['status', 'backup.export', 'journal.migration.confirm', 'journal.migration.cancel'].includes(command.type))
@@ -142,12 +185,7 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
         }
       } catch { return Promise.resolve({ ok: false, code: 'UNAUTHORIZED', snapshot: snapshot ?? blank() }); }
       if (jobs.size >= 8) { end(); return Promise.resolve({ ok: false, code: 'BUSY', snapshot: snapshot ?? blank() }); }
-      const id = ++sequence;
-      return new Promise(resolve => {
-        const timer = setTimeout(dispose, 120000);
-        jobs.set(id, { resolve, end, timer, epoch, type: command.type,
-          ...(command.type === 'journal.migration.prepare' ? { migrationTrade: command.tradeId } : {}) }); post({ kind: 'command', id, command });
-      });
+      return enqueue(command, end);
     },
     subscribe(listener) { listeners.add(listener); if (snapshot) listener(snapshot); return () => { listeners.delete(listener); }; },
     snapshot: () => snapshot, dispose,

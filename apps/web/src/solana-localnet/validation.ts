@@ -1,4 +1,4 @@
-import { MAX_BACKUP_BYTES, parseIntentId, parseTradeBinding } from '../../../../packages/schemas/index.ts';
+import { encodePassphrase, MAX_BACKUP_BYTES, parseIntentId, parseTradeBinding } from '../../../../packages/schemas/index.ts';
 import { dataFields } from './config.ts';
 import type { SolanaCommand, SolanaMigrationReview, SolanaRebuild, SolanaRiskAcknowledgement } from './protocol.ts';
 export class SolanaUiFailure extends Error {
@@ -43,6 +43,16 @@ export function parseMigrationReview(input: unknown): SolanaMigrationReview {
     fromVersion: 1, toVersion: 2, requiresUpgradedReader: true });
 }
 const typedByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength')!.get!;
+const typedBuffer = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'buffer')!.get!;
+/** Consume the submitted verification buffer even when validation or dispatch refuses the request. */
+export function clearVerificationInput(input: unknown): void {
+  try {
+    if (!input || typeof input !== 'object' || Object.getOwnPropertyDescriptor(input, 'type')?.value !== 'backup.verify') return;
+    const bytes: unknown = Object.getOwnPropertyDescriptor(input, 'bytes')?.value;
+    if (bytes instanceof Uint8Array && Reflect.apply(typedBuffer, bytes, []) instanceof ArrayBuffer)
+      Uint8Array.prototype.fill.call(bytes, 0);
+  } catch { /* No readable local buffer. */ }
+}
 function backupBytes(input: unknown): Uint8Array {
   if (!(input instanceof Uint8Array)) return fail();
   let length: number;
@@ -84,6 +94,15 @@ export function parseSolanaCommand(input: unknown): SolanaCommand {
     const raw = fields(input, ['type', 'profileId', 'uncheckedAcknowledged']);
     if (raw.uncheckedAcknowledged !== true) return fail();
     return { type, profileId: text(raw.profileId, 32, /^[0-9a-f]{32}$/), uncheckedAcknowledged: true };
+  }
+  if (type === 'backup.verify') {
+    const raw = fields(input, ['type', 'profileId', 'bytes', 'passphrase']);
+    const profileId = shortId(raw.profileId), passphrase = text(raw.passphrase, 1024);
+    try {
+      if (!(Reflect.apply(typedBuffer, raw.bytes, []) instanceof ArrayBuffer)) return fail();
+      encodePassphrase(passphrase).fill(0);
+    } catch { return fail(); }
+    return { type, profileId, bytes: backupBytes(raw.bytes), passphrase };
   }
   if (type === 'backup.restore') {
     const raw = fields(input, ['type', 'bytes', 'sourcePassphrase', 'destinationPassphrase']);

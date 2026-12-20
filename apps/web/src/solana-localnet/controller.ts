@@ -1,7 +1,7 @@
 /** One local trade owner per Worker. Canonical receipts and all native intents remain in the encrypted vault. */
 import { TermsError } from '../../../../packages/domain/index.ts';
 import { EncryptedVaultService, EncryptedBackupService, type VaultStore } from '../../../../packages/storage/index.ts';
-import { decodeBase64url, encodeBase64url, parseStrictJsonBytes, ValidationError, type PrivateRecordV1, type TradeBinding, type VaultSession, type VaultSessionLease } from '../../../../packages/schemas/index.ts';
+import { decodeBase64url, encodeBase64url, parseStrictJsonBytes, parseBackupVerificationReceipt, ValidationError, type BackupVerificationReceipt, type PrivateRecordV1, type TradeBinding, type VaultSession, type VaultSessionLease } from '../../../../packages/schemas/index.ts';
 import { createSolanaEscrowClient, isSolanaSendRpc, SolanaVaultJournal, createRecoveryDocument, projectNativeFundingReview, parseRecoveryDocument, recoveryBinding, recoveryExits, decodeBase64,
   encodeBase64, unsignedTransaction, type SolanaEscrowClient, type PreparedSolanaAction, type SolanaRecoveryDocument,
   type BoundSolanaTrade, type SolanaWalletPort, type SolanaWalletSession, type SolanaReadRpc, type SolanaSendRpc, type SolanaEscrowSnapshot,
@@ -11,7 +11,7 @@ import { parseSolanaFundingProposal, createSolanaFundingProposalRecord, decodeSo
 import { riskKey, riskRecord, riskRecordId, validRiskRecord } from './manual-risk.ts';
 import type { SolanaLocalnetConfig } from './config.ts';
 import type { SolanaCommand, SolanaResult, SolanaReview, SolanaRiskAcknowledgement, SolanaMigrationReview, SolanaRebuild, SolanaSnapshot, SolanaTradeView, SolanaFundingProposalView } from './protocol.ts';
-import { fields, fail, isLockedCommand, parseMigrationReview, parseSolanaCommand, SolanaUiFailure } from './validation.ts';
+import { clearVerificationInput, fields, fail, isLockedCommand, parseMigrationReview, parseSolanaCommand, SolanaUiFailure } from './validation.ts';
 
 const RECORD_FORMAT = 'p2p-offramp/solana-local-recovery/v1';
 const MAX_TRADES = 8, REVIEW_MS = 30000, IDLE_MS = 300000;
@@ -676,9 +676,41 @@ export class SolanaRecoveryController {
     await this.#refresh();
     if (review.kind === 'funding') await this.#observeProposal(review.owner.proposal);
   }
+  async #verifyBackup(command: Extract<SolanaCommand, { type: 'backup.verify' }>, epoch: number, revision: number) {
+    const session = this.#session!, signal = this.#abort.signal;
+    const current = () => {
+      this.#guard(epoch);
+      if (this.#session !== session || session.profileId !== command.profileId ||
+          this.#lease?.current()?.revision !== revision) fail('LOCKED');
+    };
+    current();
+    const verified = await this.#vault.verifyBackup(session.sessionId, command.bytes, command.passphrase, signal, current);
+    if (!verified.ok && verified.error.code === 'CONFLICT') {
+      // A different file leaves the lease live. A changed backing row invalidates it.
+      if (!this.#current(epoch)) fail('CONFLICT');
+      const fresh = value(await this.#vault.assertFresh(session.sessionId, signal)); current();
+      fail(fresh === revision ? 'BACKUP_MISMATCH' : 'CONFLICT');
+    }
+    current();
+    const receipt = parseBackupVerificationReceipt(value(verified));
+    if (receipt.profileId !== command.profileId || receipt.revision !== revision) fail('CONFLICT');
+    return receipt;
+  }
   async dispatch(input: unknown): Promise<SolanaResult> {
     let command: SolanaCommand;
     try { command = parseSolanaCommand(input); } catch (error) { return { ok: false, code: error instanceof SolanaUiFailure ? error.code : 'INVALID_INPUT', snapshot: this.snapshot() }; }
+    finally { clearVerificationInput(input); }
+    if (command.type !== 'backup.verify') return this.#execute(command);
+    const epoch = this.#epoch;
+    try {
+      const result = await this.#execute(command);
+      if (result.ok && (!this.#current(epoch) || this.#session?.profileId !== command.profileId ||
+          result.backupVerification?.revision !== this.#lease?.current()?.revision))
+        return { ok: false, code: 'LOCKED', snapshot: this.snapshot() };
+      return result;
+    } finally { command.bytes.fill(0); }
+  }
+  async #execute(command: SolanaCommand): Promise<SolanaResult> {
     if (this.#closed) return { ok: false, code: 'LOCKED', snapshot: this.snapshot() };
     if (this.#options.exportOnly && !isLockedCommand(command.type))
       return { ok: false, code: 'WALLET_REQUIRED', snapshot: this.snapshot() };
@@ -700,7 +732,7 @@ export class SolanaRecoveryController {
         this.#busy = false;
         return { ok: true, snapshot: this.snapshot(), backupBytes: backup.bytes, backupAuthentication: backup.authentication };
       }
-      let extra: { backupBytes?: Uint8Array; recoveryJson?: string; restoredProfileId?: string } = {};
+      let extra: { backupBytes?: Uint8Array; backupVerification?: BackupVerificationReceipt; recoveryJson?: string; restoredProfileId?: string } = {};
       if (command.type === 'profile.create' || command.type === 'profile.unlock' || command.type === 'backup.restore') {
         this.#drop(); const epoch = this.#epoch;
         const opening = () => { if (this.#closed || epoch !== this.#epoch) fail('LOCKED'); };
@@ -714,11 +746,16 @@ export class SolanaRecoveryController {
         opening(); await this.#activate(session); this.#guard(epoch); this.#profiles = value(await this.#vault.listProfiles()).profileIds;
       } else {
         this.#guard(); const epoch = this.#epoch;
-        value(await this.#vault.assertFresh(this.#session!.sessionId, this.#abort.signal)); this.#guard(epoch);
+        if (command.type === 'backup.verify') {
+          if (command.profileId !== this.#session!.profileId) fail('UNAUTHORIZED');
+          if (this.#review || this.#currentMigration()) fail('REVIEW_PENDING');
+        }
+        const revision = value(await this.#vault.assertFresh(this.#session!.sessionId, this.#abort.signal)); this.#guard(epoch);
         if (command.type !== 'refresh' && command.type !== 'funding.review.expire') this.#touch();
         if (this.#currentMigration() && !['journal.migration.confirm', 'journal.migration.cancel', 'backup.export'].includes(command.type))
           fail('REVIEW_ACTIVE');
-        if (command.type === 'journal.migration.prepare') await this.#prepareMigration(command.tradeId);
+        if (command.type === 'backup.verify') extra.backupVerification = await this.#verifyBackup(command, epoch, revision);
+        else if (command.type === 'journal.migration.prepare') await this.#prepareMigration(command.tradeId);
         else if (command.type === 'journal.migration.confirm' || command.type === 'journal.migration.cancel')
           await this.#finishMigration(command.reviewId, command.type === 'journal.migration.confirm');
         else if (command.type === 'manualRisk.acknowledge') await this.#acknowledge(command.acknowledgement);
