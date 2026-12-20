@@ -8,6 +8,8 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { buildWeb } from '../apps/web/scripts/build.mjs';
+import { fixture, PASS as FIXTURE_PASS, success } from '../apps/web/test/solana-funding-flow-support.mjs';
+import { readSolanaBrowserVaultRecords } from './lib/solana-localnet-send-evidence.mjs';
 import { configOption } from '../apps/web/test/solana-localnet-support.mjs';
 import { buildSolanaLocalnetContentPolicy } from '../packages/security/src/content-policy.ts';
 import { openEnvelope, disposeMaterial } from '../packages/storage/src/vault-crypto.ts';
@@ -18,9 +20,9 @@ const wait = async (check, label) => {
   const start = Date.now();
   while (!await check()) { if (Date.now() - start >= 45000) throw Error(`Timed out: ${label}`); await new Promise(done => setTimeout(done, 50)); }
 };
-export async function buildSolanaRestoreArtifact(outDir) {
+export async function buildSolanaRestoreArtifact(outDir, option = configOption()) {
   // Structural identity only: this diagnostic never imports a trade or reads/sends to this endpoint.
-  const option = configOption(), evidence = await buildWeb({ delivery: 'solana-localnet', outDir, solanaLocalnet: option });
+  const evidence = await buildWeb({ delivery: 'solana-localnet', outDir, solanaLocalnet: option });
   assert.equal(evidence.ReleaseEnabled, 0);
   const files = new Map(await Promise.all(evidence.assets.map(async asset => [asset.path, await readFile(join(outDir, asset.path))])));
   const graph = JSON.parse(files.get('core-graph-document.json').toString()).modules;
@@ -41,12 +43,40 @@ async function encryptedRow(page, profileId) {
   }), profileId);
 }
 
+// Prepare a populated v1 backup outside the browser using only the synthetic in-memory cluster.
+// Unpaired proposals can be opened offline and must stay offline throughout explicit migration.
+async function migrationFixture() {
+  const cleanup = [];
+  try {
+    const f = await fixture({ after(fn) { cleanup.push(fn); } });
+    const [{ id: proposalId }] = success(await f.save({ ...f.proposal(), terms: f.env.terms })).snapshot.proposals;
+    success(await f.controller.dispatch({ type: 'funding.wallet.connect', proposalId }));
+    success(await f.controller.dispatch({ type: 'funding.prepare', proposalId }));
+    success(await f.controller.dispatch({ type: 'review.cancel' }));
+    const bytes = success(await f.controller.dispatch({ type: 'backup.export' })).backupBytes;
+    const { registry, registrySha256, rpcUrl, margins } = f.config.document;
+    assert.equal(f.env.walletFake.calls.sign.length, 0); assert.equal(f.env.cluster.sendCalls.length, 0);
+    return { backup: Buffer.from(bytes), option: { registryBytes: Buffer.from(registry, 'base64url'), registrySha256, rpcUrl, margins } };
+  } finally { for (const dispose of cleanup) dispose(); }
+}
+async function inspectJournal(page, id, passphrase, version) {
+  const row = await encryptedRow(page, id), opened = await openEnvelope(row, passphrase, crypto);
+  try {
+    const journal = opened.snapshot.records.find(record => record.kind === 'journal');
+    assert.equal(journal.schemaVersion, version);
+    const { intents } = await readSolanaBrowserVaultRecords(opened.snapshot);
+    assert.equal(intents.length, 1); assert.equal(intents[0].state, 'cancelled');
+    return { row, journal, intents };
+  } finally { disposeMaterial(opened.material); }
+}
+
 export async function runSolanaRestoreBrowser() {
   const temporary = await mkdtemp(join(tmpdir(), 'p2p-solana-restore-browser-'));
   let server, browser;
   const unexpected = [], failures = [], workers = [];
   try {
-    const { evidence, files, headers } = await buildSolanaRestoreArtifact(join(temporary, 'app'));
+    const migration = await migrationFixture();
+    const { evidence, files, headers } = await buildSolanaRestoreArtifact(join(temporary, 'app'), migration.option);
     server = createServer((request, response) => {
       if (request.method !== 'GET') { unexpected.push(`HTTP ${request.method}`); response.writeHead(405).end(); return; }
       const path = request.url === '/' ? 'index.html' : request.url?.slice(1), bytes = files.get(path);
@@ -176,11 +206,43 @@ export async function runSolanaRestoreBrowser() {
     assert.equal(observed.walletCalls, 0); assert.equal(observed.walletRequests, 0); assert.equal(observed.buffers.length, 2);
     assert.ok(observed.buffers.every(buffer => buffer.zero)); assert.equal(observed.commands.filter(type => type === 'backup.restore').length, 1);
     assert.ok(observed.commands.every(type => ['status', 'profile.create', 'profile.unlock', 'profile.lock', 'backup.export', 'backup.restore'].includes(type)));
+    const button = name => page.getByRole('button', { name, exact: true });
+    const restore = async (buffer, source, destination, version) => {
+      await page.getByLabel('Encrypted backup', { exact: true }).setInputFiles({
+        name: 'synthetic.backup', mimeType: 'application/octet-stream', buffer });
+      await page.getByLabel('Backup passphrase', { exact: true }).fill(source);
+      await page.getByLabel('New profile passphrase', { exact: true }).fill(destination);
+      await button('Restore with a fresh key').click();
+      await page.locator('[data-journal-version="' + version + '"]').waitFor(); await idle();
+      return inspectJournal(page, await profileId(), destination, version);
+    };
+    const initial = await restore(migration.backup, FIXTURE_PASS, DEST, 1), sourceId = await profileId();
+    await button('Review journal upgrade').click(); await button('Cancel journal upgrade').click(); await idle();
+    assert.deepEqual(await encryptedRow(page, sourceId), initial.row);
+    await button('Review journal upgrade').click();
+    await page.getByText(/Older readers cannot open this journal/).waitFor();
+    assert.equal(await button('Review funding').isDisabled(), true);
+    await button('Confirm journal upgrade').click();
+    await page.locator('[data-journal-version="2"]').waitFor(); await idle();
+    const upgraded = await inspectJournal(page, sourceId, DEST, 2);
+    assert.deepEqual(upgraded.intents, initial.intents); assert.equal(upgraded.journal.id, initial.journal.id);
+    const transfer = page.waitForEvent('download'); await button('Export encrypted backup').click();
+    const exported = await readFile(await (await transfer).path()); await idle(); await lock();
+    const recovered = await restore(exported, DEST, PASS, 2);
+    assert.notEqual(await profileId(), sourceId); assert.notEqual(recovered.row.keyId, upgraded.row.keyId);
+    assert.deepEqual(recovered.journal, upgraded.journal);
+    assert.deepEqual(await encryptedRow(page, sourceId), upgraded.row);
+    assert.equal(await button('Review journal upgrade').count(), 0);
+    const end = await state();
+    assert.equal(end.walletRequests, 0); assert.equal(end.walletCalls, 0); assert.ok(end.buffers.every(b => b.zero));
+    assert.deepEqual(end.commands.slice(observed.commands.length), ['backup.restore', 'journal.migration.prepare',
+      'journal.migration.cancel', 'journal.migration.prepare', 'journal.migration.confirm', 'backup.export',
+      'profile.lock', 'backup.restore']);
     assert.equal(workers.length, 1); assert.ok(workers[0].includes('/assets/solana-localnet.worker-'));
     assert.deepEqual(unexpected, []); assert.deepEqual(failures, []);
     console.log(JSON.stringify({ ok: true, kind: 'SOLANA_RESTORE_ACK_BROWSER_DIAGNOSTIC', browser: await browser.version(),
       actualEmittedApp: true, actualModuleWorker: true, encryptedIndexedDB: true, heldActualLockResponses: heldResponses,
-      freshProfileAndKey: true, staleFileBufferDiscarded: true, submittedDocumentBufferDiscarded: true,
+      explicitJournalUpgrade: true, populatedV2FreshKeyRestore: true, freshProfileAndKey: true, staleFileBufferDiscarded: true, submittedDocumentBufferDiscarded: true,
       walletPrompts: 0, rpcRequests: 0, financialTransactions: 0, nativeChainQualified: false, ReleaseEnabled: 0,
       artifactSha256: createHash('sha256').update(JSON.stringify(evidence.assets)).digest('hex') }));
   } finally {

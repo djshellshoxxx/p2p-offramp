@@ -2,8 +2,9 @@
 import assert from 'node:assert/strict';
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { decodeBase64url, parseStrictJsonBytes, sameBinding } from '../../packages/schemas/index.ts';
-import { parseSolanaIntent, verifyIntentForTrade } from '../../packages/chain-solana/src/intent.ts';
-import { bindTrade } from '../../packages/chain-solana/src/bind.ts';
+import { exactData, hasTerminalLabel, parseSolanaIntent, verifyIntentForTrade } from '../../packages/chain-solana/src/intent.ts';
+import { parseReservationEntries } from '../../packages/chain-solana/src/reservation.ts';
+import { bindTrade, parseSolanaBinding } from '../../packages/chain-solana/src/bind.ts';
 import { parseRecoveryDocument } from '../../packages/chain-solana/src/recovery.ts';
 import { base58Encode, decodeKey } from '../../contracts/solana/vectors/derive.mjs';
 import { decodeSolanaFundingProposalRecord, SOLANA_FUNDING_PROPOSAL_RECORD_FORMAT }
@@ -14,17 +15,34 @@ export function readSolanaVaultRecords(snapshot) {
   for (const record of snapshot.records) {
     if (record.kind !== 'journal' && record.kind !== 'trade') continue;
     const raw = parseStrictJsonBytes(decodeBase64url(record.payload, 1, 262144), 262144);
-    assert.equal(record.schemaVersion, 1);
     if (record.kind === 'journal') {
-      assert.equal(raw.format, 'p2p-offramp/solana/vault-journal/v1');
-      const expectedId = createHash('sha256').update(JSON.stringify([raw.format, raw.binding.chain,
+      exactData(record, ['kind', 'schemaVersion', 'id', 'payload']);
+      const version = record.schemaVersion;
+      assert.ok(version === 1 || version === 2);
+      exactData(raw, ['format', 'binding', 'revision', version === 1 ? 'records' : 'entries']);
+      const binding = parseSolanaBinding(raw.binding);
+      const locator = 'p2p-offramp/solana/vault-journal/v1';
+      assert.equal(raw.format, version === 1 ? locator : 'p2p-offramp/solana/vault-journal/v2');
+      // The v1 namespace is permanent. Migration must replace the same row.
+      const expectedId = createHash('sha256').update(JSON.stringify([locator, raw.binding.chain,
         raw.binding.networkId, raw.binding.deploymentId, raw.binding.tradeId])).digest('hex').slice(0, 32);
-      assert.equal(record.id, expectedId); assert.ok(raw.records.length > 0);
+      assert.equal(record.id, expectedId);
+      if (version === 2) {
+        const entries = parseReservationEntries(raw.entries, binding, raw.revision);
+        intents.push(...entries.map(entry => entry.intent));
+        continue;
+      }
+      assert.ok(Array.isArray(raw.records) && raw.records.length > 0 && raw.records.length <= 32);
       assert.ok(Number.isSafeInteger(raw.revision) && raw.revision >= raw.records.length);
+      let previous = '', open = 0;
       for (const input of raw.records) {
-        const intent = parseSolanaIntent(input); assert.equal(sameBinding(raw.binding, intent.binding), true); intents.push(intent);
+        const intent = parseSolanaIntent(input); assert.equal(sameBinding(raw.binding, intent.binding), true);
+        assert.ok(intent.intentId > previous); previous = intent.intentId;
+        if (!hasTerminalLabel(intent)) assert.ok(++open <= 1);
+        intents.push(intent);
       }
     } else {
+      assert.equal(record.schemaVersion, 1);
       assert.equal(raw.format, 'p2p-offramp/solana-local-recovery/v1');
       const document = parseRecoveryDocument(raw.document);
       const expectedId = createHash('sha256').update(`${raw.format}\0${document.termsHash}`).digest('hex').slice(0, 32);
@@ -36,7 +54,7 @@ export function readSolanaVaultRecords(snapshot) {
   return { intents, documents };
 }
 
-/** Only fully validated proposal records leave the unchanged strict legacy oracle's input. */
+/** Validate proposal records separately from both exact journal formats. */
 export async function readSolanaBrowserVaultRecords(snapshot) {
   const records = [], proposals = [];
   for (const record of snapshot.records) {

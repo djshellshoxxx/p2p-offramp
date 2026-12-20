@@ -112,3 +112,20 @@ test('proposal-aware inspection adds no wallet, send, network, clock or random o
   assert.equal(f.env.walletFake.calls.connect, connects); assert.equal(f.env.walletFake.calls.sign.length, signs);
   assert.equal(f.env.cluster.sent.length, sends);
 });
+
+test('the browser oracle validates v2 generations under the original locator and rejects mixed layouts', async t => {
+  const f = await fixture(t);
+  const record = changed({ ...f.journal, schemaVersion: 2 }, raw => {
+    raw.format = 'p2p-offramp/solana/vault-journal/v2'; raw.revision = 3;
+    raw.entries = [{ generation: 2, intent: raw.records[0], replaces: null }]; delete raw.records;
+  });
+  assert.deepEqual((await inspect({ records: [record] })).intents, [f.intent]);
+  for (const invalid of [
+    { ...record, schemaVersion: 1 }, { ...f.journal, schemaVersion: 2 }, { ...record, id: 'f'.repeat(32) },
+    changed(record, body => { body.records = [f.intent]; }),
+    changed(record, body => { body.entries[0].generation = 4; }),
+    changed(record, body => { body.entries[0].replaces = { generation: 1 }; }),
+    changed(record, body => { body.entries[0].intent.binding.deploymentId = 'wrong'; }),
+    changed(record, body => { body.entries[0].intent.sendMarkedAt = 99; }),
+  ]) await assert.rejects(() => inspect({ records: [invalid] }));
+});

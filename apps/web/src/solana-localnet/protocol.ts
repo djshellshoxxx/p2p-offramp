@@ -1,19 +1,29 @@
 /** Purpose-bound seller funding and recovery. No generic RPC, secret read or acceptance command. */
+import type { SolanaReservationIdentity, RebuildOption } from '../../../../packages/chain-solana/localnet.ts';
+import type { TradeBinding } from '../../../../packages/schemas/index.ts';
 import type { NativeSolanaFundingTerms, SolanaFundingProposalRecord } from './funding-proposal.ts';
 export type RecoveryAction = 'release' | 'refund' | 'payout';
+export type SolanaRebuild = NonNullable<RebuildOption['rebuildOf']>;
+export interface SolanaMigrationReview {
+  readonly id: string; readonly expiresAtMs: number;
+  readonly binding: TradeBinding; readonly revision: number; readonly recordCount: number;
+  readonly fromVersion: 1; readonly toVersion: 2; readonly requiresUpgradedReader: true;
+}
 export type SolanaCommand =
+  | { readonly type: 'journal.migration.prepare'; readonly tradeId: string }
+  | { readonly type: 'journal.migration.confirm' | 'journal.migration.cancel'; readonly reviewId: string }
   | { readonly type: 'status' | 'profile.lock' | 'refresh' | 'review.cancel' | 'backup.export' }
   | { readonly type: 'profile.create'; readonly passphrase: string }
   | { readonly type: 'profile.unlock'; readonly profileId: string; readonly passphrase: string }
   | { readonly type: 'backup.restore'; readonly bytes: Uint8Array; readonly sourcePassphrase: string; readonly destinationPassphrase: string }
   | { readonly type: 'funding.proposal.import'; readonly text: string }
   | { readonly type: 'funding.wallet.connect'; readonly proposalId: string }
-  | { readonly type: 'funding.prepare'; readonly proposalId: string; readonly rebuildOf?: string }
+  | { readonly type: 'funding.prepare'; readonly proposalId: string; readonly rebuildOf?: SolanaRebuild }
   | { readonly type: 'recovery.import'; readonly text: string; readonly role: 'seller' | 'buyer' }
   | { readonly type: 'recovery.export'; readonly tradeId: string }
   | { readonly type: 'wallet.connect'; readonly tradeId: string }
   | { readonly type: 'review.prepare'; readonly tradeId: string; readonly action: RecoveryAction;
-      readonly fiatReceiptConfirmed?: boolean; readonly maxRentTopUpLamports?: string; readonly rebuildOf?: string }
+      readonly fiatReceiptConfirmed?: boolean; readonly maxRentTopUpLamports?: string; readonly rebuildOf?: SolanaRebuild }
   | { readonly type: 'review.confirm' | 'funding.review.expire'; readonly reviewId: string };
 export type SolanaWalletRequest = { readonly method: 'connect' } | {
   readonly method: 'signTransaction'; readonly account: string; readonly chain: 'solana:localnet'; readonly transaction: string;
@@ -32,7 +42,8 @@ export interface SolanaTradeView {
   readonly amountBaseUnits: string; readonly deadlineSeconds: string; readonly escrow: string;
   readonly state: 'unverified' | 'funded' | 'released' | 'refunded'; readonly paidOut: boolean;
   readonly chainTimeSeconds: string | null; readonly restored: boolean;
-  readonly intents: readonly { readonly id: string; readonly action: string; readonly state: string;
+  readonly journalVersion: 1 | 2 | null;
+  readonly intents: readonly { readonly id: string; readonly identity?: SolanaReservationIdentity; readonly action: string; readonly state: string;
     readonly signature: string | null; readonly canRebuild: boolean }[];
   readonly payoutBlockedBy: readonly string[]; readonly rentTopUpLamports: string | null;
   readonly canRelease: boolean; readonly canRefund: boolean; readonly canPayout: boolean;
@@ -45,13 +56,15 @@ export interface SolanaFundingProposalView {
   readonly recoveryRetained: boolean; readonly escrowConflict: boolean;
   readonly state: 'unverified' | 'absent' | 'funded' | 'released' | 'refunded';
   readonly chainTimeSeconds: string | null; readonly walletConnected: boolean;
-  readonly intents: readonly { readonly id: string; readonly action: string; readonly state: string;
+  readonly journalVersion: 1 | 2 | null;
+  readonly intents: readonly { readonly id: string; readonly identity?: SolanaReservationIdentity; readonly action: string; readonly state: string;
     readonly signature: string | null; readonly replacementOf: string | null }[];
 }
 export interface SolanaSnapshot {
   readonly version: 1; readonly phase: 'locked' | 'ready' | 'working'; readonly profileIds: readonly string[];
   readonly profileId: string | null; readonly wallet: { readonly address: string; readonly tradeId: string } | null;
   readonly proposals: readonly SolanaFundingProposalView[]; readonly tradeCapacity: { readonly used: number; readonly limit: 8 };
+  readonly migrationReview: SolanaMigrationReview | null;
   readonly trades: readonly SolanaTradeView[]; readonly review: SolanaReview | null; readonly error: string | null;
 }
 export type SolanaResult = { readonly ok: true; readonly snapshot: SolanaSnapshot; readonly backupBytes?: Uint8Array;

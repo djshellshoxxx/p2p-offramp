@@ -274,4 +274,4 @@ their current behavior until migration. `journalState`, `prepareJournalMigration
 and `confirmJournalMigration` provide the host integration boundary; they do not
 silently migrate on unlock, restore or transaction preparation. See
 [journal migration and retention](docs/retention.md) for compatibility, backup,
-full-identity rebuilds and the remaining application-control boundary.
+full-identity rebuilds and the explicit localnet upgrade controls.

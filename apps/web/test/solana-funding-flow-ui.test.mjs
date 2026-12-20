@@ -163,3 +163,58 @@ for (const interruption of ['cancel', 'lock', 'wallet']) test('document funding 
   if (interrupted) { const command = f.worker.posted.findLast(m => m.kind === 'command'); f.answer(command.id, interruption === 'lock' ? { profileId: null, phase: 'locked' } : { review: null }); await interrupted; }
   if (interruption !== 'cancel') assert.ok(f.client.snapshot().proposals.every(p => p.walletConnected === false));
 });
+
+function migrationReview() {
+  return { id: '9'.repeat(32), expiresAtMs: Date.now() + 30000, binding: proposalView.binding,
+    revision: 5, recordCount: 2, fromVersion: 1, toVersion: 2, requiresUpgradedReader: true };
+}
+test('the document never grants a wallet prompt for a journal review or revives a consumed display', async t => {
+  const f = documentFixture(t); await f.open();
+  const migration = migrationReview();
+  const pending = f.client.request({ type: 'journal.migration.prepare', tradeId: TRADE }), id = f.worker.posted.at(-1).id;
+  f.worker.emit({ kind: 'wallet.request', id: 400, request: { method: 'connect' } }); await turn();
+  assert.equal(f.worker.posted.at(-1).ok, false);
+  f.worker.emit({ kind: 'wallet.request', id: 401, request: f.walletRequest }); await turn();
+  assert.equal(f.worker.posted.at(-1).ok, false); assert.equal(f.signs, 0); assert.equal(f.connects, 0);
+  f.answer(id, { migrationReview: migration });
+  assert.deepEqual((await pending).snapshot.migrationReview, migration);
+  assert.equal((await f.client.request({ type: 'funding.wallet.connect', proposalId: proposalView.id })).ok, false);
+  const confirm = { type: 'journal.migration.confirm', reviewId: migration.id };
+  const confirming = f.client.request(confirm), confirmId = f.worker.posted.at(-1).id;
+  assert.equal(f.client.snapshot().migrationReview, null);
+  f.publish({ review: null, migrationReview: migration }); assert.equal(f.client.snapshot().migrationReview, null);
+  assert.equal((await f.client.request(confirm)).ok, false);
+  f.answer(confirmId, { migrationReview: null }); assert.equal((await confirming).ok, true);
+  f.publish({ review: null, migrationReview: migration }); assert.equal(f.client.snapshot().migrationReview, null);
+  assert.equal(f.worker.posted.filter(m => m.command?.type === confirm.type).length, 1);
+});
+
+for (const interruption of ['lock', 'wallet', 'replacement', 'expiry', 'wallet field']) {
+  test('a delayed migration display cannot reappear after ' + interruption, async t => {
+    const f = documentFixture(t); await f.open();
+    const migration = migrationReview();
+    const pending = f.client.request({ type: 'journal.migration.prepare', tradeId: TRADE }), id = f.worker.posted.at(-1).id;
+    if (interruption === 'lock' || interruption === 'replacement') {
+      const replacement = interruption === 'replacement';
+      const reset = f.client.request(replacement ? { type: 'profile.create', passphrase: 'controlled' } : { type: 'profile.lock' });
+      f.answer(f.worker.posted.at(-1).id, { profileId: replacement ? '3'.repeat(32) : null }); await reset;
+    }
+    if (interruption === 'wallet') f.change();
+    if (interruption === 'expiry') migration.expiresAtMs = Date.now() - 1;
+    if (interruption === 'wallet field') migration.walletRequest = f.walletRequest;
+    f.answer(id, { profileId: PROFILE, migrationReview: migration });
+    assert.equal((await pending).ok, false);
+    f.publish({ review: null, migrationReview: migration });
+    assert.equal(f.client.snapshot().migrationReview, null);
+    assert.equal((await f.client.request({ type: 'journal.migration.confirm', reviewId: migration.id })).ok, false);
+    assert.equal(f.signs, 0); assert.equal(f.connects, 0);
+  });
+}
+
+test('a funding rebuild passes the full captured v2 identity back to the Worker', async t => {
+  const identity = { binding: proposalView.binding, intentId: 'A'.repeat(43), generation: 12, originProfileId: PROFILE };
+  const ui = await mounted(t, { journalVersion: 2, intents: [{ id: identity.intentId, identity, action: 'fund',
+    state: 'dropped', signature: 'synthetic', replacementOf: null }] });
+  ui.button('Review new funding after this definitive drop').props.onClick(); await turn();
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.calls.at(-1))).rebuildOf, identity);
+});

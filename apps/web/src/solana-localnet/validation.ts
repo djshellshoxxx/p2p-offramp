@@ -1,6 +1,6 @@
-import { MAX_BACKUP_BYTES } from '../../../../packages/schemas/index.ts';
+import { MAX_BACKUP_BYTES, parseIntentId, parseTradeBinding } from '../../../../packages/schemas/index.ts';
 import { dataFields } from './config.ts';
-import type { SolanaCommand } from './protocol.ts';
+import type { SolanaCommand, SolanaMigrationReview, SolanaRebuild } from './protocol.ts';
 export class SolanaUiFailure extends Error {
   readonly code: string;
   constructor(code: string) { super(code); this.code = code; }
@@ -15,6 +15,33 @@ export function fields(input: unknown, required: readonly string[], optional: re
 const text = (input: unknown, max: number, pattern?: RegExp): string =>
   typeof input === 'string' && input.length > 0 && input.length <= max && (!pattern || pattern.test(input)) ? input : fail();
 const id = (input: unknown) => text(input, 64, /^[0-9a-f]{64}$/);
+const shortId = (input: unknown) => text(input, 32, /^[0-9a-f]{32}$/);
+const counter = (input: unknown, min = 0, max = Number.MAX_SAFE_INTEGER) =>
+  typeof input === 'number' && Number.isSafeInteger(input) && input >= min && input <= max ? input : fail();
+function bindingOf(input: unknown) {
+  let binding;
+  try { binding = parseTradeBinding(input); } catch { return fail(); }
+  if (binding.chain !== 'solana' || binding.networkId.includes(':')) return fail();
+  id(binding.tradeId); return binding;
+}
+function rebuild(input: unknown, tradeId?: string): SolanaRebuild {
+  if (typeof input === 'string') return text(input, 64, /^[A-Za-z0-9_-]+$/);
+  const raw = fields(input, ['binding', 'generation', 'originProfileId', 'intentId']), binding = bindingOf(raw.binding);
+  if (tradeId !== undefined && tradeId !== binding.tradeId) return fail();
+  let intentId;
+  try { intentId = parseIntentId(raw.intentId); } catch { return fail(); }
+  return Object.freeze({ binding, intentId, generation: counter(raw.generation, 1), originProfileId: shortId(raw.originProfileId) });
+}
+/** Validate the exact Worker display shape. No native handle, wallet grant, bytes or authority fields. */
+export function parseMigrationReview(input: unknown): SolanaMigrationReview {
+  const raw = fields(input, ['id', 'expiresAtMs', 'binding', 'revision', 'recordCount', 'fromVersion',
+    'toVersion', 'requiresUpgradedReader']);
+  if (raw.fromVersion !== 1 || raw.toVersion !== 2 || raw.requiresUpgradedReader !== true) return fail();
+  const recordCount = counter(raw.recordCount, 0, 32);
+  return Object.freeze({ id: shortId(raw.id), expiresAtMs: counter(raw.expiresAtMs, 1), binding: bindingOf(raw.binding),
+    revision: counter(raw.revision, recordCount, Number.MAX_SAFE_INTEGER - recordCount - 1), recordCount,
+    fromVersion: 1, toVersion: 2, requiresUpgradedReader: true });
+}
 const typedByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength')!.get!;
 function backupBytes(input: unknown): Uint8Array {
   if (!(input instanceof Uint8Array)) return fail();
@@ -31,6 +58,9 @@ export function parseSolanaCommand(input: unknown): SolanaCommand {
   try { type = Object.getOwnPropertyDescriptor(input, 'type')?.value; } catch { return fail(); }
   if (typeof type !== 'string') return fail();
   if (['status', 'profile.lock', 'refresh', 'review.cancel', 'backup.export'].includes(type)) { fields(input, ['type']); return { type } as SolanaCommand; }
+  if (type === 'journal.migration.prepare') return { type, tradeId: id(fields(input, ['type', 'tradeId']).tradeId) };
+  if (type === 'journal.migration.confirm' || type === 'journal.migration.cancel')
+    return { type, reviewId: shortId(fields(input, ['type', 'reviewId']).reviewId) };
   if (type === 'profile.create') return { type, passphrase: text(fields(input, ['type', 'passphrase']).passphrase, 1024) };
   if (type === 'profile.unlock') {
     const raw = fields(input, ['type', 'profileId', 'passphrase']);
@@ -45,7 +75,7 @@ export function parseSolanaCommand(input: unknown): SolanaCommand {
   if (type === 'funding.wallet.connect' || type === 'funding.prepare') {
     const raw = fields(input, ['type', 'proposalId'], type === 'funding.prepare' ? ['rebuildOf'] : []);
     return { type, proposalId: text(raw.proposalId, 32, /^[0-9a-f]{32}$/),
-      ...(raw.rebuildOf === undefined ? {} : { rebuildOf: text(raw.rebuildOf, 64, /^[A-Za-z0-9_-]+$/) }) };
+      ...(raw.rebuildOf === undefined ? {} : { rebuildOf: rebuild(raw.rebuildOf) }) };
   }
   if (type === 'recovery.import') {
     const raw = fields(input, ['type', 'text', 'role']);
@@ -61,7 +91,7 @@ export function parseSolanaCommand(input: unknown): SolanaCommand {
     return { type, tradeId: id(raw.tradeId), action: raw.action as 'release' | 'refund' | 'payout',
       ...(raw.fiatReceiptConfirmed === undefined ? {} : { fiatReceiptConfirmed: raw.fiatReceiptConfirmed as boolean }),
       ...(raw.maxRentTopUpLamports === undefined ? {} : { maxRentTopUpLamports: text(raw.maxRentTopUpLamports, 16, /^(0|[1-9][0-9]{0,15})$/) }),
-      ...(raw.rebuildOf === undefined ? {} : { rebuildOf: text(raw.rebuildOf, 64, /^[A-Za-z0-9_-]+$/) }) };
+      ...(raw.rebuildOf === undefined ? {} : { rebuildOf: rebuild(raw.rebuildOf, id(raw.tradeId)) }) };
   }
   return fail('UNSUPPORTED_COMMAND');
 }

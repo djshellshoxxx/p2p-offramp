@@ -3,9 +3,8 @@
 The native client supports a versioned journal with immutable reservation
 identities. The owner accepted this policy direction on 2026-11-28; the
 [design and acceptance criteria](../../../docs/engineering/SOLANA_CANCELLATION_RETENTION_PROPOSAL_20261127.md)
-remain the implementation contract. This document describes the package API.
-Application migration controls are a separate integration boundary and are not
-added by this native-package change.
+remain the implementation contract. The isolated localnet application offers an
+explicit per-trade upgrade using this API.
 
 ## Compatibility and user choice
 
@@ -82,31 +81,35 @@ generation, provenance, message bytes or replacement metadata. It still emits
 an unverified offline hint and grants no transaction authority. An empty migrated
 journal has no hint and remains counted in the opaque/unsupported total.
 
-## Application integration handoff
+## Localnet application controls
 
-The current localnet application has no migration controls. Its existing v1
-browser acceptance remains regression evidence, not qualification of a v2
-migration journey. Lane A owns the following application changes:
+In the saved proposal or escrow settlement section, **Review journal upgrade**
+opens a separate review for one trade. Check the network, deployment, terms
+hash, record count and revision. **Back up before upgrade** exports the
+existing encrypted profile. Older readers cannot open the upgraded journal.
 
-| File and entry point | Proposed change and purpose |
-| --- | --- |
-| `apps/web/src/solana-localnet/protocol.ts`: `SolanaCommand`, `SolanaSnapshot`, `SolanaTradeView` | Add separate `journal.migration.prepare`, `journal.migration.confirm`, and `journal.migration.cancel` commands. Carry only a bounded display review and a one-shot review ID across the Worker boundary. Extend the private intent view and rebuild command to preserve a complete v2 reservation identity, while accepting the existing v1 string form only for v1. Keep the generic recovery-reference DTO unchanged. |
-| `apps/web/src/solana-localnet/validation.ts`: command and snapshot parsers | Admit exact fields for the new commands and display DTO; validate the version pair, record count, bounded revision, binding, review ID and literal upgraded-reader warning. Reject transaction or wallet-grant fields in migration messages. Validate complete v2 rebuild identities without reducing them to random IDs. |
-| `apps/web/src/solana-localnet/controller.ts`: controller state, command dispatch and disposal | Retain the actual `PreparedSolanaJournalMigration` only in the Worker, paired with its public review ID, current profile/epoch and bounded expiry. Prepare and confirm through the new native methods. Clear migration authority on lock, profile replacement, disposal, expiry and completion. Refuse an overlapping transaction review until the user explicitly cancels it. Refresh only `journalState` after migration; do not invoke an RPC-producing general refresh automatically. |
-| `apps/web/src/solana-localnet/client.ts`: request and snapshot lifecycle | Dispatch migration commands without `bridge.beginReview` or any wallet grant. Revoke and hide stale migration displays when the private profile or request epoch changes, including before a delayed Worker reply. Keep transaction review capability handling separate. |
-| `apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx`: trade controls and review panel | Add explicit per-trade migration review and confirmation, the upgraded-native-reader and bounded-history-retirement consequences, and access to the existing encrypted-backup export. Do not attach migration to unlock, restore, funding or ordinary preparation. Pass the captured complete v2 identity when rebuilding a dropped intent. |
+**Cancel journal upgrade** leaves the journal unchanged. **Confirm journal
+upgrade** performs one local compare-and-swap. A review lasts at most 30
+seconds and cannot coexist with a transaction review. Only the Worker holds
+the native handle. The document receives a bounded display and a one-use ID.
+Locking, changing profile or wallet, expiry and disposal retire the review.
+Reopen the vault after an uncertain write to inspect the stored version.
 
-Before claiming application integration, test actual compiled document/Worker
-messages, encrypted IndexedDB persistence and fresh-key restore with a populated
-v2 journal. Migration prepare/confirm/cancel must cause zero RPC and wallet calls;
-stale replies, duplicate confirmations, lock, profile changes and expiry must not
-restore review authority. Keep the existing v1 browser journeys and fund,
-release/refund and separate payout behavior. Update the browser evidence oracle
-to validate both exact journal formats without weakening marker/provenance
-checks. The current v1-only oracle must not silently accept v2 as v1.
+The Worker updates its private journal view without refreshing chain state.
+The upgrade creates no wallet grant and makes no RPC call. It preserves
+outstanding signatures, including signed cancellations from older builds.
+Those signatures require reconciliation before another transaction can be
+prepared. Migration reserves the revisions needed for those observations.
 
-The separately owned seller-funding work in PR #290 also extends the native
-composition entry point. When composing that change, `fundingReviewOptions`
-must use the same synchronous full-identity rebuild capture as the other review
-paths, preserving its canonical seller token-account validation. Preserve both
-sets of public exports in `localnet.ts`.
+When a dropped transaction is rebuilt, the private localnet view passes the
+complete captured identity for v2 or the legacy intent ID for v1. The Worker
+compares it with the current journal before preparing the transaction. A
+replacement requires its own explicit review and confirmation.
+
+Run `npm run test:solana:restore:browser` with the configured Chromium
+executable to exercise the compiled document and Worker. The diagnostic
+upgrades a populated journal in encrypted IndexedDB, exports it and restores
+it with a fresh key. The script checks that cancellation preserves the
+original row, that every intent survives migration, and that the browser
+issues zero RPC requests and wallet prompts. Native validator qualification
+has a separate gate.
