@@ -61,10 +61,12 @@ async function mountedUi(env, file) {
       return client.lastRequest;
     },
   };
-  let states = [env.config, latest, '', null, true, false, Date.now()], stateAt = 0, refAt = 0;
+  let states = [], stateAt = 0, refAt = 0;
   const refs = [{ current: client }, { current: false }, { current: 0 }];
   const context = {
-    useState: () => [states[stateAt++], () => {}], useRef: () => refs[refAt++] ?? { current: null }, useEffect() {},
+    useState(initial) { const index = stateAt++; return [index < states.length ? states[index] : initial, () => {}]; },
+    useRef: () => refs[refAt++] ?? { current: null }, useEffect() {},
+    LocalnetWalletPicker: 'wallet-picker',
     MAX_BACKUP_BYTES, Uint8Array, Date, FormData, useCallback: fn => fn, LocalBackupVerification: 'verify-backup', LockedBackup() {}, runLocalnetUiCommand, LOCALNET_BANNER: 'Local test fixture', React: { Fragment: 'fragment' },
     jsx: (type, props, ...children) => ({ type, props: { ...props, children } }), setTimeout,
   };
@@ -75,7 +77,8 @@ async function mountedUi(env, file) {
     return predicate(node) ? node : find(node.props?.children, predicate);
   };
   const render = snapshot => {
-    states = [env.config, snapshot, '', null, true, false, Date.now()]; stateAt = 0; refAt = 0;
+    // Inject the session and wallet availability. Keep the component's own picker, pending and clock defaults.
+    states = [env.config, snapshot, '', null, true]; stateAt = 0; refAt = 0;
     return context.Root();
   };
   const root = render(latest), panel = find(root, node => node.type?.name === 'BackupPanel');
@@ -116,7 +119,9 @@ test('G03 committed add survives lock before adoption, with a scalar receipt and
   assert.equal(restored.snapshot.restoredProfileId, id); assert.ok(restored.snapshot.profileIds.includes(id));
   assert.equal(store.rows.get(id).revision, 0); assert.equal(store.rows.size, 2);
   const ui = await mountedUi(env);
-  const notice = ui.find(ui.render(restored.snapshot), node => node.props?.role === 'status');
+  const locked = ui.render(restored.snapshot);
+  assert.equal(ui.find(locked, node => node.type === 'wallet-picker').props.disabled, false);
+  const notice = ui.find(locked, node => node.props?.role === 'status');
   assert.ok(JSON.stringify(notice).includes(id)); assert.match(JSON.stringify(notice), /It is locked/);
   controller.dispose();
 
