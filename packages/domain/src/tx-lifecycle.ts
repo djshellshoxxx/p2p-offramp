@@ -751,9 +751,6 @@ class EvmLifecycle implements EvmTxLifecycle {
         } else if (latched) {
           // Confirmed by escrow effect earlier, but the nonce is unused again: the inclusion was reorganized away.
           outcome = 'reorged'; evidence = 'nonce';
-        } else if (hash !== null && visibleEffect) {
-          // An apparently unused nonce cannot explain an escrow effect with a missing receipt.
-          outcome = 'pending'; evidence = 'nonce';
         } else {
           evidence = 'nonce';
           const knownHash = hash;
@@ -778,6 +775,8 @@ class EvmLifecycle implements EvmTxLifecycle {
           } else {
             outcome = inPool === null && pendingCount <= nonce && expired ? 'dropped' : 'pending';
           }
+          // Check the pool evidence first. An apparently unused nonce cannot explain a visible effect.
+          if (hash !== null && visibleEffect) outcome = 'pending';
         }
       }
       if (conflict && (outcome === 'confirmed' || outcome === 'finalized' || latched)) { outcome = 'reorged'; evidence = 'authority-conflict'; }

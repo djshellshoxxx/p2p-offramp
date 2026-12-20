@@ -996,6 +996,15 @@ test('reconcile rejects mismatched blockHash, transactionIndex, receipt sender/r
     }, wallet: poolEnv.wallet.request, policy, retry });
     await poolEnv.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: 1 });
     err(await poolEnv.life.reconcile(prepared.intentId), 'INTEGRITY_FAILURE', 'pending pool view cannot claim mined at <= latest');
+    const before = await stored(poolEnv, prepared.intentId);
+    // Advance without mining the local pool transaction. The latest escrow now shows funding.
+    const waiting = poolEnv.chain.pool.splice(0);
+    poolEnv.chain.mine();
+    poolEnv.chain.pool.push(...waiting);
+    poolEnv.chain.escrow[poolEnv.chain.escrow.length - 1] = 'funded';
+    err(await poolEnv.life.reconcile(prepared.intentId), 'INTEGRITY_FAILURE', 'a visible effect cannot excuse contradictory pool evidence');
+    assert.deepEqual(await stored(poolEnv, prepared.intentId), before);
+    assert.equal(poolEnv.journal.isTerminalVerified(prepared.intentId), false);
   } finally { close(poolEnv); }
 });
 
