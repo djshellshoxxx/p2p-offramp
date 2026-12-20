@@ -3,7 +3,8 @@ import { loadInjectedLocalnetConfig } from './config.ts';
 import { LocalnetController } from './controller.ts';
 import { paymentRemainingMs } from './payment.ts';
 import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
-import type { LocalnetResult, LocalnetWorkerInput, LocalnetWorkerOutput } from './protocol.ts';
+import type { LocalnetWorkerInput, LocalnetWorkerOutput } from './protocol.ts';
+import { clearVerificationInput } from './validation.ts';
 
 const host = globalThis as unknown as {
   postMessage(message: LocalnetWorkerOutput): void;
@@ -49,15 +50,11 @@ host.addEventListener('message', event => {
     for (const listener of [...(listeners.get(message.event) ?? [])]) { try { listener(message.value); } catch { /* Adapter owns invalidation. */ } }
     return;
   }
-  if (message.kind !== 'command' || !Number.isSafeInteger(message.id) || message.id <= lastCommandId) return;
+  if (message.kind !== 'command') return;
+  if (!Number.isSafeInteger(message.id) || message.id <= lastCommandId) { clearVerificationInput(message.command); return; }
   lastCommandId = message.id;
   void controller.then(async value => {
-    let result: LocalnetResult;
-    try { result = await value.dispatch(message.command); }
-    finally {
-      // The document and parser own separate copies. Also clear the structured clone on malformed or refused input.
-      if (message.command?.type === 'backup.verify' && message.command.bytes instanceof Uint8Array) message.command.bytes.fill(0);
-    }
+    const result = await value.dispatch(message.command);
     // dispatch's finally may start relay work after capturing its result. Never overwrite a newer projection.
     let snapshot = value.snapshot();
     if (result.ok && message.command.type === 'backup.verify' &&
@@ -79,6 +76,6 @@ host.addEventListener('message', event => {
       }
     }
     post({ kind: 'result', id: message.id, result: { ...result, snapshot } });
-  }, shutdown);
+  }, () => { clearVerificationInput(message.command); shutdown(); });
 });
 host.addEventListener('messageerror', shutdown);

@@ -1,4 +1,6 @@
 /** Document side: external wallet provider and purpose-bound Worker messages only. */
+import { parseBackupVerificationReceipt } from '../../../../packages/schemas/index.ts';
+import { clearVerificationInput } from './validation.ts';
 import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
 import type { LocalnetConfig } from './config.ts';
 import type { LocalnetClient, LocalnetCommand, LocalnetResult, LocalnetSnapshot, LocalnetWorkerInput, LocalnetWorkerOutput } from './protocol.ts';
@@ -104,15 +106,22 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
       const item = pending.get(message.id); if (!item) return;
       pending.delete(message.id); clearTimeout(item.timer); item.end();
       if (item.epoch !== profileEpoch) { item.resolve({ ok: false, code: 'LOCKED', snapshot: snapshot ?? blank() }); return; }
+      if (item.verifyProfile && message.result.ok) {
+        try {
+          const receipt = parseBackupVerificationReceipt(message.result.backupVerification), next = message.result.snapshot;
+          if (privateBlocked || receipt.profileId !== item.verifyProfile || next.profileId !== item.verifyProfile ||
+              next.phase !== 'ready' || next.review) throw new Error();
+          notify(next);
+          if (item.epoch !== profileEpoch || privateBlocked || snapshot?.phase !== 'ready' || snapshot.review ||
+              snapshot.profileId !== item.verifyProfile) throw new Error();
+          item.resolve({ ok: true, snapshot, backupVerification: receipt });
+        } catch { item.resolve({ ok: false, code: 'CANCELLED', snapshot: snapshot ?? blank() }); }
+        return;
+      }
       if (item.opensProfile && message.result.ok && message.result.snapshot.profileId !== null) privateBlocked = false;
       const checked = paymentRequest?.id === message.id ? paymentRequest : null;
       if (checked) paymentRequest = null;
       notify(message.result.snapshot, message.result.ok ? checked?.tradeId : undefined);
-      if (item.verifyProfile && message.result.ok &&
-          (item.epoch !== profileEpoch || privateBlocked || snapshot?.phase !== 'ready' || snapshot.review ||
-           snapshot.profileId !== item.verifyProfile || message.result.backupVerification?.profileId !== item.verifyProfile)) {
-        item.resolve({ ok: false, code: 'CANCELLED', snapshot: snapshot ?? blank() }); return;
-      }
       item.resolve({ ...message.result, snapshot: snapshot! }); return;
     }
     if (message.kind === 'wallet.request') {
@@ -134,13 +143,22 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
   return {
     walletAvailable: wallet !== null,
     request(command: LocalnetCommand) {
-      if (closed) return Promise.resolve({ ok: false, code: 'LOCKED', snapshot: blank() });
+      const refuse = (code: string): Promise<LocalnetResult> => {
+        if (command.type === 'backup.verify') clearVerificationInput(command);
+        return Promise.resolve({ ok: false, code, snapshot: closed ? blank() : snapshot ?? blank() });
+      };
+      if (closed) return refuse('LOCKED');
       const lockedCommand = command.type === 'status' || command.type === 'profile.lock' || command.type === 'backup.exportLocked';
-      if (!bridge && !lockedCommand) return Promise.resolve({ ok: false, code: 'WALLET_REQUIRED', snapshot: snapshot ?? blank() });
+      if (!bridge && !lockedCommand) return refuse('WALLET_REQUIRED');
       forgetPayment();
       const opensProfile = command.type === 'profile.unlock' || command.type === 'profile.create' || command.type === 'backup.restore' || command.type === 'profile.adoptRestored';
       const changesProfile = opensProfile || command.type === 'profile.lock';
-      if (privateBlocked && !changesProfile && !lockedCommand) return Promise.resolve({ ok: false, code: 'LOCKED', snapshot: snapshot ?? blank() });
+      if (privateBlocked && !changesProfile && !lockedCommand) return refuse('LOCKED');
+      if (command.type === 'backup.verify') {
+        if (snapshot?.profileId !== command.profileId) return refuse('UNAUTHORIZED');
+        if (snapshot.review) return refuse('REVIEW_PENDING');
+        if (pending.size || snapshot.phase !== 'ready') return refuse('BUSY');
+      }
       let epoch = profileEpoch;
       if (changesProfile) {
         epoch = ++profileEpoch; privateBlocked = true; bridge?.revoke(); notify(blank()); cancelPending();
@@ -161,7 +179,14 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
       return new Promise(resolve => {
         const timer = setTimeout(() => { dispose(); }, 120_000);
         const verifyProfile = command.type === 'backup.verify' ? command.profileId : null;
-        pending.set(id, { resolve, end, timer, epoch, opensProfile, verifyProfile }); post({ kind: 'command', id, command });
+        pending.set(id, { resolve, end, timer, epoch, opensProfile, verifyProfile });
+        try { post({ kind: 'command', id, command }); }
+        catch (error) {
+          if (command.type !== 'backup.verify') throw error;
+          pending.delete(id); clearTimeout(timer);
+          resolve({ ok: false, code: 'INVALID_INPUT', snapshot: snapshot ?? blank() });
+        }
+        finally { if (command.type === 'backup.verify') clearVerificationInput(command); }
       });
     },
     subscribe(listener) { listeners.add(listener); if (snapshot) listener(snapshot); return () => { listeners.delete(listener); }; },

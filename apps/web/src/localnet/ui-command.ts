@@ -1,4 +1,5 @@
 import type { LocalnetCommand, LocalnetResult } from './protocol.ts';
+import { clearVerificationInput } from './validation.ts';
 
 /** File reads belong to the UI operation that requested them, before any Worker command exists. */
 export type LocalnetUiCommand = LocalnetCommand | (() => Promise<LocalnetCommand>);
@@ -15,6 +16,7 @@ export async function runLocalnetUiCommand(
     if (!current()) return undefined;
     return await request(command);
   } finally {
-    if (command?.type === 'backup.restore' || command?.type === 'backup.verify') command.bytes.fill(0);
+    if (command?.type === 'backup.restore') command.bytes.fill(0);
+    else if (command?.type === 'backup.verify') clearVerificationInput(command);
   }
 }

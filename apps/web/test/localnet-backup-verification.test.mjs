@@ -23,6 +23,19 @@ test('backup verification accepts only a bounded owned file, profile ID and vali
   assert.equal(accessed, false);
 });
 
+test('verification consumes only locally owned bytes, including malformed requests', async t => {
+  const { seller } = await world(t), profile = seller.snapshot.profileId;
+  const shared = new Uint8Array(new SharedArrayBuffer(1)).fill(1);
+  assert.equal((await seller.controller.dispatch(verify(profile, shared))).code, 'INVALID_INPUT');
+  assert.equal(shared[0], 1);
+  const rejected = Uint8Array.of(7);
+  assert.equal((await seller.controller.dispatch({ ...verify(profile, rejected), extra: true })).code, 'INVALID_INPUT');
+  assert.equal(rejected[0], 0);
+  const owned = await exported(seller);
+  assert.equal((await seller.controller.dispatch(verify(profile, owned))).ok, true);
+  assert.ok(owned.every(byte => byte === 0));
+});
+
 test('exact open-profile verification is read-only and yields one file-specific receipt only on the command', async t => {
   const { seller, buyer, hub } = await world(t);
   const profileId = seller.snapshot.profileId, bytes = await exported(seller), other = await exported(buyer);
@@ -69,7 +82,7 @@ test('a prior revision is a file mismatch and verification cannot supersede a pe
 test('the wrong file cannot mask a stale vault and a concurrent row change invalidates even an authentic file', async t => {
   const { seller, buyer } = await world(t);
   const original = await exported(seller);
-  for (const [owner, bytes, failRead] of [[seller, original, 2], [buyer, original, 1]]) {
+  for (const [owner, bytes, failRead] of [[seller, original, 3], [buyer, original, 2]]) {
     const get = owner.store.get.bind(owner.store); let reads = 0;
     owner.store.get = async id => ++reads === failRead ? undefined : get(id);
     const result = await owner.command(verify(owner.snapshot.profileId, bytes), false);
@@ -119,6 +132,15 @@ test('a late verification response cannot outlive a document lock or change the 
   try {
     const opening = client.request({ type: 'profile.unlock', profileId, passphrase: PASS });
     finish(posted.at(-1).id, { ok: true, snapshot }); await opening;
+    const bytes = Uint8Array.of(1), receipt = { profileId, revision: 1, scope: 'complete-profile-v1',
+      envelopeSha256: 'cd'.repeat(32), backupSha256: 'ef'.repeat(32) };
+    const uncloneable = Uint8Array.of(1);
+    assert.equal((await client.request({ ...verify(profileId, uncloneable), extra: () => {} })).code, 'INVALID_INPUT');
+    assert.equal(uncloneable[0], 0);
+    const current = client.request(verify(profileId, bytes));
+    assert.equal(bytes[0], 0); assert.equal(posted.at(-1).command.bytes[0], 1);
+    finish(posted.at(-1).id, { ok: true, snapshot, backupVerification: receipt });
+    assert.deepEqual((await current).backupVerification, receipt);
     const wrong = client.request(verify(profileId, Uint8Array.of(1)));
     finish(posted.at(-1).id, { ok: true, snapshot, backupVerification: { profileId: 'cd'.repeat(16) } });
     assert.equal((await wrong).ok, false); assert.equal((await wrong).backupVerification, undefined);
@@ -128,5 +150,7 @@ test('a late verification response cannot outlive a document lock or change the 
     finish(posted.at(-1).id, { ok: true, snapshot: client.snapshot() }); await locking;
     assert.equal((await checking).code, 'LOCKED'); assert.equal((await checking).backupVerification, undefined);
     assert.equal(client.snapshot().profileId, null);
+    const blocked = Uint8Array.of(1);
+    assert.equal((await client.request(verify(profileId, blocked))).code, 'LOCKED'); assert.equal(blocked[0], 0);
   } finally { client.dispose(); }
 });

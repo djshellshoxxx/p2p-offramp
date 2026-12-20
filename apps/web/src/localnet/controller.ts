@@ -25,7 +25,7 @@ import type { LocalnetConfig } from './config.ts';
 import type { LocalnetCommand, LocalnetPayment, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView, ManualRiskAcknowledgement, ManualRiskDisclosure } from './protocol.ts';
 import { createLocalnetRelayRoute, LOCALNET_RELAY_ENDPOINT } from './relay-route.ts';
 import { reviewedTermsRequest, reviewedTransactionRequest } from './review-requests.ts';
-import { LocalnetFailure, fail, fields, parseLocalnetCommand, parseManualRiskAcknowledgement } from './validation.ts';
+import { LocalnetFailure, clearVerificationInput, fail, fields, parseLocalnetCommand, parseManualRiskAcknowledgement } from './validation.ts';
 import { erc20FundingReady, nextErc20Approval, readErc20FundingState, type Erc20FundingState } from './erc20-funding.ts';
 
 const TRADE_FORMAT = 'p2p-offramp/localnet-private-trade/v1';
@@ -216,6 +216,7 @@ export class LocalnetController {
     const generation = ++this.#paymentGeneration;
     let command: LocalnetCommand;
     try { command = parseLocalnetCommand(input); } catch (error) { return { ok: false, code: error instanceof LocalnetFailure ? error.code : 'INVALID_INPUT', snapshot: this.snapshot() }; }
+    finally { clearVerificationInput(input); }
     if (this.#closed) {
       if (command.type === 'backup.verify') command.bytes.fill(0);
       return { ok: false, code: 'LOCKED', snapshot: this.snapshot() };
@@ -347,6 +348,8 @@ export class LocalnetController {
       const current = this.#lease!.current();
       if (!current || current.sessionId !== session.sessionId || current.revision !== session.revision) fail('CONFLICT');
     };
+    const revision = value(await this.#vault.assertFresh(session.sessionId, signal)); guard();
+    if (revision !== session.revision) fail('CONFLICT');
     this.#touch();
     const verified = await this.#vault.verifyBackup(session.sessionId, command.bytes, command.passphrase, signal, guard);
     if (!verified.ok && verified.error.code === 'CONFLICT' && this.#current(epoch)) {

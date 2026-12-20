@@ -6,6 +6,17 @@ export class LocalnetFailure extends Error {
   constructor(code: string) { super(code); this.name = 'LocalnetFailure'; this.code = code; }
 }
 export function fail(code = 'INVALID_INPUT'): never { throw new LocalnetFailure(code); }
+const typedArray = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const byteLength = Object.getOwnPropertyDescriptor(typedArray, 'byteLength')!.get!;
+const buffer = Object.getOwnPropertyDescriptor(typedArray, 'buffer')!.get!;
+/** Only consume local views. A shared view can be modified by another context and must never be erased. */
+export function clearVerificationInput(input: unknown): void {
+  try {
+    if (!input || typeof input !== 'object' || Object.getOwnPropertyDescriptor(input, 'type')?.value !== 'backup.verify') return;
+    const bytes: unknown = Object.getOwnPropertyDescriptor(input, 'bytes')?.value;
+    if (bytes instanceof Uint8Array && Reflect.apply(buffer, bytes, []) instanceof ArrayBuffer) Uint8Array.prototype.fill.call(bytes, 0);
+  } catch { /* No local buffer to clear. */ }
+}
 export function fields(input: unknown, required: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
   if (!input || typeof input !== 'object' || Array.isArray(input) || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) return fail();
   const keys = Reflect.ownKeys(input);
@@ -43,9 +54,9 @@ export function parseLocalnetCommand(input: unknown): LocalnetCommand {
     try {
       encodePassphrase(passphrase).fill(0);
       // Do not trust an overridden length or iterator when bounding the Worker-owned copy.
-      const getter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype) as object, 'byteLength')!.get!;
-      const length = Reflect.apply(getter, raw.bytes, []) as number;
-      if (!(raw.bytes instanceof Uint8Array) || length < 1 || length > MAX_BACKUP_BYTES) return fail();
+      const length = Reflect.apply(byteLength, raw.bytes, []) as number;
+      if (!(raw.bytes instanceof Uint8Array) || !(Reflect.apply(buffer, raw.bytes, []) instanceof ArrayBuffer) ||
+          length < 1 || length > MAX_BACKUP_BYTES) return fail();
       return { type, profileId, passphrase, bytes: new Uint8Array(raw.bytes) };
     } catch { return fail(); }
   }
