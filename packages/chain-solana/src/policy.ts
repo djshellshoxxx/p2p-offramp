@@ -10,7 +10,11 @@ import { canonicalKey } from './codec.ts';
 import type { SolanaEscrowSnapshot } from './reader.ts';
 import { settlementWindow } from './window.ts';
 
-/** A signed transaction lands at most this many blocks after its recent blockhash (`lastValidBlockHeight`). */
+/**
+ * Block-height offset from an anchor block (`lastValidBlockHeight = anchorHeight + 150`). Inclusive block heights
+ * `anchorHeight` through `anchorHeight + 150` (151 valid heights) remain usable; expired only when
+ * `blockHeight > lastValidBlockHeight` (matching Agave `MAX_PROCESSING_AGE = 150` and `submit.ts`).
+ */
 export const BLOCKHASH_VALIDITY_BLOCKS = 150;
 /** A `finalized` read trails the cluster tip by about the full vote lockout (31 votes, plus one slot). */
 export const FINALIZED_LAG_SLOTS = 32;

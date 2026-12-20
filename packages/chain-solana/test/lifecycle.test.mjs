@@ -5,7 +5,7 @@ import { SEND_CONFIG, summarizeTransactionError } from '../src/submit.ts';
 import { connected, makeCluster, makeJournal, MARGINS, setupClient } from './lifecycle-support.mjs';
 import { error, key, MINT, ok } from './support.mjs';
 
-const sendCount = env => env.cluster.calls.filter(call => call.method === 'sendTransaction').length;
+const sendCount = env => env.cluster.sendCalls.length;
 const stateOf = (env, intentId) => env.journalFake.records(env.binding).find(r => r.intentId === intentId)?.state;
 const onlyRecord = env => {
   const records = env.journalFake.records(env.binding);
@@ -35,9 +35,11 @@ test('happy-path-marker-before-send-and-reconcile', async () => {
   assert.equal(submission.state, 'sent');
   assert.ok(markerSeenBySend, 'the marker was durable when sendTransaction was called');
   assert.deepEqual(env.journalFake.writes, ['prepared', 'signed', 'sendMarked', 'sent']);
-  const send = env.cluster.calls.find(call => call.method === 'sendTransaction');
-  assert.deepEqual(send.params[1], { encoding: 'base64', skipPreflight: true, maxRetries: 0 });
-  assert.deepEqual(SEND_CONFIG, send.params[1]);
+  assert.equal(env.cluster.calls.some(call => call.method === 'sendTransaction'), false);
+  const send = env.cluster.sendCalls[0];
+  assert.deepEqual(send.rpcOptions, { encoding: 'base64', skipPreflight: true, maxRetries: 0 });
+  assert.deepEqual(SEND_CONFIG, send.rpcOptions);
+  assert.ok(send.options.signal instanceof AbortSignal);
   // Not landed yet: reconcile changes nothing and never resends.
   for (let i = 0; i < 3; i++) ok(await env.client.reconcile(env.trade));
   assert.equal(stateOf(env, submission.intentId), 'sent');
@@ -57,7 +59,7 @@ test('crash-after-sign-before-marker', async () => {
   error(await env.client.release(env.trade, seller), 'UNAVAILABLE');
   assert.equal(sendCount(env), 0);
   assert.equal(onlyRecord(env).state, 'signed');
-  // Restart: same profile, so the never-marked preparation is known not sent by this profile.
+  // Restart: signed without marker cannot be cancelled until the blockhash expires and reconciles as dropped.
   env.journalFake.hooks.before = undefined;
   const restarted = setupClient('native', {
     terms: env.terms,
@@ -66,9 +68,18 @@ test('crash-after-sign-before-marker', async () => {
     seed: 'r',
   });
   const [record] = ok(await restarted.client.recover(restarted.trade));
-  assert.equal(record.state, 'cancelled');
+  assert.equal(record.state, 'signed');
   assert.equal(record.sendMarkedAt, null);
-  const again = ok(await restarted.client.release(restarted.trade, await connected(restarted, 'seller')));
+  error(await restarted.client.release(restarted.trade, await connected(restarted, 'seller')), 'CONFLICT');
+  assert.equal(sendCount(env), 0);
+  expire(restarted, record);
+  const [dropped] = ok(await restarted.client.reconcile(restarted.trade));
+  assert.equal(dropped.state, 'dropped');
+  assert.equal(dropped.sendMarkedAt, null);
+  assert.equal(sendCount(env), 0);
+  const again = ok(await restarted.client.release(
+    restarted.trade, await connected(restarted, 'seller'), { rebuildOf: dropped.intentId },
+  ));
   assert.equal(again.state, 'sent');
   assert.equal(sendCount(env), 1);
 });
@@ -460,13 +471,22 @@ test('conflict-on-the-marker-cas-never-broadcasts', async () => {
   assert.equal(onlyRecord(env).sendMarkedAt, null);
   const markerWrites = env.journalFake.writes.filter(state => state === 'sendMarked');
   assert.equal(markerWrites.length, 1, 'one marker attempt, no retry');
-  // Recovery cancels the never-marked intent without sending it; only a fresh intent is ever broadcast.
+  // Recovery keeps the live signed intent open; only after blockhash expiry drops it may a fresh intent broadcast.
   env.journalFake.hooks.before = undefined;
   const [record] = ok(await env.client.recover(env.trade));
-  assert.equal(record.state, 'cancelled');
+  assert.equal(record.state, 'signed');
   assert.equal(record.sendMarkedAt, null);
   assert.equal(sendCount(env), 0, 'recovery never sends the conflicted intent');
-  const again = ok(await env.client.release(env.trade, await connected(env, 'seller')));
+  error(await env.client.release(env.trade, await connected(env, 'seller')), 'CONFLICT');
+  assert.equal(sendCount(env), 0);
+  expire(env, record);
+  const [dropped] = ok(await env.client.reconcile(env.trade));
+  assert.equal(dropped.state, 'dropped');
+  assert.equal(dropped.sendMarkedAt, null);
+  assert.equal(sendCount(env), 0);
+  const again = ok(await env.client.release(
+    env.trade, await connected(env, 'seller'), { rebuildOf: dropped.intentId },
+  ));
   assert.equal(again.state, 'sent');
   assert.equal(sendCount(env), 1, 'only the fresh intent was broadcast');
 });

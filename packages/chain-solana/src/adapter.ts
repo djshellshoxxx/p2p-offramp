@@ -8,13 +8,18 @@
  * `preparedRequest` string as canonical JSON (`p2p-offramp/solana-prepared/v1`).
  *
  * What it cannot carry (see "Needs Lane A" in docs/lifecycle.md): the `payout` action and the `released`/`refunded`
- * expected states (refused: UNSUPPORTED_PROVIDER); a signature journaled before the marker (`prepared` forbids a
- * signature, so `signed` maps to `prepared` without it: lossy); the finalized slot and error label (lossy);
+ * expected states (refused: UNSUPPORTED_PROVIDER); a `signed` intent before the durable send marker (refused:
+ * UNSUPPORTED_PROVIDER, because IntentV2 `prepared` forbids a signature and `broadcast-unknown` requires
+ * `sendMarkedAt`, so exporting it as unsigned `prepared` would let a round-trip downgrade a possibly broadcast
+ * transaction into cancellable own-unsigned `prepared`); the finalized slot and error label (lossy);
  * `walletGeneration` has no Solana meaning (written as 0).
  *
- * Import (`fromLaneAIntent`) never trusts a stored terminal label: a marked record comes back `unknown` and is
- * reconciled from chain state, a signed-but-unmarked one comes back `signed` (possibly sent), a V1 record has no
- * provenance (origin UNKNOWN_ORIGIN, so it is never this profile's own never-sent preparation).
+ * Import (`fromLaneAIntent`) never trusts a stored terminal label for signed transactions: a marked record comes
+ * back `unknown` and is reconciled from chain state, a signed-but-unmarked one comes back `signed` (possibly sent),
+ * an unmarked V2 `failed`/`expired` record without a signature (`sendMarkedAt: null, signature: null`) was never
+ * signed or broadcast so it comes back `cancelled`/`dropped` (preserving the 1-open-intent-per-trade and
+ * `replacementOf` invariants), and a V1 record has no provenance (origin UNKNOWN_ORIGIN, so it is never this
+ * profile's own never-sent preparation).
  */
 import { createCoreError, createOperationId } from '../../domain/index.ts';
 import { parseIntent, type CoreResult, type Intent, type IntentV2 } from '../../schemas/index.ts';
@@ -28,8 +33,8 @@ import {
 export const SOLANA_PREPARED_REQUEST_FORMAT = 'p2p-offramp/solana-prepared/v1';
 export interface LaneAIntentMapping { readonly intent: IntentV2; readonly lossy: readonly string[] }
 
-const STATE: Readonly<Record<SolanaIntentState, IntentV2['state']>> = Object.freeze({
-  prepared: 'prepared', signed: 'prepared', sendMarked: 'broadcast-unknown', sent: 'pending',
+const STATE: Readonly<Record<Exclude<SolanaIntentState, 'signed'>, IntentV2['state']>> = Object.freeze({
+  prepared: 'prepared', sendMarked: 'broadcast-unknown', sent: 'pending',
   unknown: 'broadcast-unknown', finalized: 'finalized', failed: 'failed', dropped: 'expired', cancelled: 'failed',
 });
 const REQUEST_KEYS = Object.freeze(['format', 'genesisHash', 'programId', 'programDataSha256', 'escrow', 'role',
@@ -42,13 +47,15 @@ function result<T>(work: () => T): CoreResult<T> {
   }
 }
 
-/** Maps one record onto IntentV2; `payout` (and its expected states) is not representable there. */
+/** Maps one record onto IntentV2; `payout` and `signed` (before durable marker) are refused fail-closed. */
 export function toLaneAIntent(input: SolanaIntentRecord): CoreResult<LaneAIntentMapping> {
   return result(() => {
     const record = parseSolanaIntent(input);
     if (record.action === 'payout') return fail('UNSUPPORTED_PROVIDER');
+    // Refuse `signed` rather than stripping its signature into `prepared` (defeating the non-cancellation invariant)
+    // or fabricating a `sendMarkedAt` marker.
+    if (record.state === 'signed') return fail('UNSUPPORTED_PROVIDER');
     const lossy: string[] = ['walletGeneration'];
-    if (record.state === 'signed') lossy.push('signature-before-marker');
     if (record.outcome !== null) lossy.push('outcome');
     if (record.state === 'cancelled') lossy.push('cancelled-as-failed');
     const preparedRequest = JSON.stringify({
@@ -56,7 +63,7 @@ export function toLaneAIntent(input: SolanaIntentRecord): CoreResult<LaneAIntent
       programDataSha256: record.programDataSha256, escrow: record.escrow, role: record.role, message: record.message,
       blockhashSlot: record.blockhashSlot,
     });
-    const signature = record.state === 'signed' ? null : record.signature;
+    const signature = record.signature;
     let intent: Intent;
     try {
       intent = parseIntent({
@@ -89,9 +96,16 @@ function preparedRequest(input: string): Record<string, unknown> {
 }
 function importedState(intent: Intent, signature: string | null, marker: number | null): SolanaIntentState {
   if (intent.state === 'prepared') return signature === null && marker === null ? 'prepared' : fail('INVALID_INPUT');
-  // A marked Solana intent without its signature can be settled only by expiry; the shared journal cannot write the
-  // signature with the marker today (Needs Lane A), so such a record is refused rather than misread.
-  if (signature === null) return fail('UNSUPPORTED_PROVIDER');
+  // A marked (or V1) Solana intent without its signature cannot be reconciled by signature today (Needs Lane A),
+  // so it is refused. Unmarked V2 failed/expired intents with null signature were never signed or sent, so they
+  // re-import as terminal `cancelled`/`dropped` (preserving the 1-open-intent-per-trade and replacementOf rules).
+  if (signature === null) {
+    if (intent.version === 2 && marker === null) {
+      if (intent.state === 'failed') return 'cancelled';
+      if (intent.state === 'expired') return 'dropped';
+    }
+    return fail('UNSUPPORTED_PROVIDER');
+  }
   return marker === null ? 'signed' : 'unknown';
 }
 
