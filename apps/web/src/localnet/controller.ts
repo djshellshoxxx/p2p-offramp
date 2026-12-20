@@ -84,6 +84,7 @@ export class LocalnetController {
   #book: OrderBook | null = null; #pool: RelayPool | null = null; #eventCrypto: Awaited<ReturnType<typeof createRelayEventCrypto>> | null = null;
   #route: ReturnType<typeof createLocalnetRelayRoute> | null = null; #exchange: TermsExchange | null = null;
   #trades = new Map<string, Trade>(); #sessionIds = new Set<string>(); #selectedSessionId: string | null = null; #intents: readonly Intent[] = [];
+  #selectedEndId: string | null = null;
   #review: Review | null = null; #epoch = 0; #sequence = 0; #busy = false; #closed = false; #dropping = false;
   #profileIds: readonly string[] = []; #error: string | null = null; #relay = 'closed';
   #operation = new AbortController(); #idle: ReturnType<typeof setTimeout> | undefined; #deadline = 0; #lastTime = 0;
@@ -120,7 +121,7 @@ export class LocalnetController {
     if (this.#dropping) return;
     this.#dropping = true;
     this.#epoch++; this.#operation.abort(); this.#operation = new AbortController();
-    this.#clearReview(); this.#lease?.dispose(); this.#lease = null; this.#session = null;
+    this.#clearReview(); this.#selectedEndId = null; this.#lease?.dispose(); this.#lease = null; this.#session = null;
     this.#pool?.close(); this.#pool = null; this.#route?.dispose(); this.#route = null;
     this.#exchange?.close(); this.#exchange = null; this.#ports?.dispose(); this.#ports = null;
     this.#life?.dispose(); this.#life = null; this.#journal?.dispose(); this.#journal = null; this.#native?.dispose(); this.#native = null;
@@ -174,7 +175,8 @@ export class LocalnetController {
         ads: listed.map(entry => ({ key: entry.key, maker: entry.ad.maker, assetId: entry.ad.assetId,
           amountBaseUnits: entry.ad.amountMin, currency: entry.ad.currency, expiresAtSeconds: entry.ad.expiresAtSeconds, own: entry.ad.maker === this.#publicKey })),
         sessions: open ? [...this.#sessionIds].flatMap(id => { const session = this.#exchange?.session(id); return session ? [{ id, role: session.role,
-          state: session.state, selected: id === this.#selectedSessionId, buyerAddress: session.buyerAddress, tradeId: session.terms?.hash ?? null }] : []; }) : [],
+          state: session.state, selected: id === this.#selectedSessionId, endId: this.#endIdFor(session),
+          buyerAddress: session.buyerAddress, tradeId: session.terms?.hash ?? null }] : []; }) : [],
         trades, review: open ? this.#review?.public ?? null : null, error: this.#error },
     };
   }
@@ -216,14 +218,15 @@ export class LocalnetController {
         else if (command.type === 'ad.take') {
           if (!this.#wallet) fail('WALLET_REQUIRED');
           const sent = value(await this.#exchange!.take(command.adKey, this.#wallet.account, this.#secret!)); this.#guard(epoch);
-          this.#sessionIds.add(sent.sessionId); await this.#publish(sent);
+          this.#newTake(sent.sessionId); await this.#publish(sent);
         } else if (command.type === 'session.select') {
           const session = this.#exchange!.session(command.sessionId); if (!session) fail('SESSION_NOT_FOUND');
           // Exchange selection pins seller intake against eviction. The UI's single display selection also supports
           // buyers and must not be confused with that persistent, seller-only protocol fact.
-          if (session.role === 'seller') value(this.#exchange!.select(command.sessionId));
-          this.#sessionIds.add(command.sessionId); this.#selectedSessionId = command.sessionId;
+          if (session.role === 'seller' && session.state === 'taken') value(this.#exchange!.select(command.sessionId));
+          this.#sessionIds.add(command.sessionId); this.#selectedSessionId = command.sessionId; this.#selectedEndId = random(16);
         }
+        else if (command.type === 'session.cancel' || command.type === 'session.reject') await this.#endSession(command);
         else if (command.type === 'review.prepare') await this.#prepare(command);
         else if (command.type === 'review.confirm') await this.#confirm(command.reviewId);
         else if (command.type === 'review.cancel') await this.#cancelReview();
@@ -470,6 +473,42 @@ export class LocalnetController {
     if (!result.some(outcome => outcome.status === 'accepted')) fail('RELAY_ACK_UNKNOWN');
   }
   async #publish(message: SentMessage): Promise<void> { await this.#publishEvent(message.recipientWrap); }
+  #newTake(sessionId: string): void {
+    this.#sessionIds.add(sessionId);
+    if (sessionId === this.#selectedSessionId) { this.#selectedSessionId = null; this.#selectedEndId = null; }
+  }
+  #endIdFor(session: SessionView): string | null {
+    if (session.id !== this.#selectedSessionId || this.#seconds() >= session.adExpiresAtSeconds) return null;
+    if (session.state === 'taken' && !session.terms) return this.#selectedEndId;
+    if (session.state !== 'offered' || !session.terms) return null;
+    const id = session.terms.hash, trade = this.#trades.get(id);
+    if (!trade || trade.state !== null && trade.state !== 'absent' || trade.acceptance === 'both-verified' || trade.acceptance === 'withdrawn' ||
+        this.#intents.some(intent => intent.binding.tradeId === id && pending(intent))) return null;
+    return this.#selectedEndId;
+  }
+  #recordEnd(sessionId: string, trade: Trade | undefined): void {
+    if (this.#review?.sessionId === sessionId && !this.#review.prepared) this.#clearReview();
+    // The same ad and buyer can negotiate again under this session ID. Never rebind the old trade on refresh.
+    if (trade) { trade.acceptance = 'withdrawn'; trade.sessionId = null; }
+  }
+  async #endSession(command: Extract<LocalnetCommand, { type: 'session.cancel' | 'session.reject' }>): Promise<void> {
+    if (this.#review) fail('REVIEW_PENDING');
+    const epoch = this.#epoch, session = this.#exchange!.session(command.sessionId);
+    if (!session || command.endId !== this.#endIdFor(session) || command.tradeId !== (session.terms?.hash ?? null)) fail('SESSION_CHANGED');
+    if (command.type === 'session.reject' && (session.role !== 'buyer' || session.state !== 'offered')) fail('UNAUTHORIZED');
+    const trade = session.terms ? this.#trades.get(session.terms.hash) : undefined;
+    if (trade) {
+      await this.#observe(trade); this.#guard(epoch);
+      if (trade.state !== 'absent' || this.#endIdFor(session) !== command.endId) fail('SESSION_CHANGED');
+    }
+    const sent = value(await (command.type === 'session.reject'
+      ? this.#exchange!.reject(session.id, 'declined', this.#secret!)
+      : this.#exchange!.cancel(session.id, 'withdrawn', this.#secret!)));
+    this.#guard(epoch);
+    // The exchange durably tombstones known terms before success. Relay delivery cannot undo that decision.
+    this.#recordEnd(session.id, trade);
+    try { await this.#publish(sent); } catch { this.#guard(epoch); fail('NEGOTIATION_DELIVERY_UNKNOWN'); }
+  }
   async #draft(session: SessionView, command: Extract<LocalnetCommand, { type: 'review.prepare'; action: 'offer' }>): Promise<Uint8Array> {
     const found = this.#book!.revalidate(adBookKey(session.seller, session.orderId)); if (!found.ok) fail('AD_UNAVAILABLE');
     const ad = found.ad.ad, asset = this.#config.network.assets.find(entry => entry.id === ad.assetId);
@@ -708,9 +747,15 @@ export class LocalnetController {
         const event = this.#inbox.shift()!;
         const result = await this.#exchange!.receive(event, this.#secret!); this.#guard(epoch);
         if (result.ok && !('own' in result.value)) {
-          this.#sessionIds.add(result.value.sessionId); await this.#saveSession(result.value.sessionId); this.#guard(epoch);
-          const session = this.#exchange!.session(result.value.sessionId), trade = session?.terms ? this.#trades.get(session.terms.hash) : undefined;
-          if (trade) { trade.acceptance = value(await this.#exchange!.acceptanceStatus(result.value.sessionId, 'display', this.#operation.signal)).state; this.#guard(epoch); await this.#observe(trade); }
+          const { sessionId, type } = result.value;
+          if (type === 'take-request') this.#newTake(sessionId);
+          else this.#sessionIds.add(sessionId);
+          const ended = type === 'cancel' || type === 'terms-reject';
+          if (!ended) { await this.#saveSession(sessionId); this.#guard(epoch); }
+          const session = this.#exchange!.session(sessionId), trade = session?.terms ? this.#trades.get(session.terms.hash) : undefined;
+          if (ended) this.#recordEnd(sessionId, trade);
+          else if (trade) { trade.acceptance = value(await this.#exchange!.acceptanceStatus(sessionId, 'display', this.#operation.signal)).state; this.#guard(epoch); }
+          if (trade) await this.#observe(trade);
         } else if (!result.ok && result.code !== 'DUPLICATE') {
           for (const trade of this.#trades.values()) {
             const received = await trade.chat.receive(event, this.#secret!, this.#operation.signal); this.#guard(epoch);

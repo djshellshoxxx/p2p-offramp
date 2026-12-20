@@ -8,6 +8,7 @@ export type LocalnetCommand =
   | { readonly type: 'ad.publish'; readonly assetId: string; readonly amountBaseUnits: string; readonly currency: string }
   | { readonly type: 'ad.take'; readonly adKey: string }
   | { readonly type: 'session.select'; readonly sessionId: string }
+  | { readonly type: 'session.cancel' | 'session.reject'; readonly sessionId: string; readonly endId: string; readonly tradeId: string | null }
   | { readonly type: 'trade.resume'; readonly tradeId: string }
   | { readonly type: 'review.prepare'; readonly action: 'offer'; readonly sessionId: string; readonly fiatMinorUnits: string;
       readonly fiatScale: number; readonly paymentInstructions: string; readonly acceptForSeconds?: number; readonly escrowForSeconds?: number }
@@ -35,6 +36,8 @@ export interface LocalnetSessionView {
   readonly id: string; readonly role: 'seller' | 'buyer'; readonly state: string;
   /** Current single UI selection; canonical seller intake pinning remains private to the exchange. */
   readonly selected: boolean;
+  /** Bound to one explicit selection. Repeated takes can reuse a session ID. */
+  readonly endId: string | null;
   readonly buyerAddress: string; readonly tradeId: string | null;
 }
 export interface LocalnetTradeView {

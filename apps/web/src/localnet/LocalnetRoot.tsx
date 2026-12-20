@@ -136,7 +136,7 @@ function OfferForm({ sessionId, busy, send }: { sessionId: string; busy: boolean
 }
 
 function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send }) {
-  const selected = snapshot.sessions.find(session => session.selected);
+  const selected = snapshot.sessions.find(session => session.selected), endId = selected?.endId;
   return <section className="panel" aria-labelledby="sessions-title">
     <h2 id="sessions-title">Private negotiations</h2>
     {snapshot.sessions.length === 0 && <p className="helper">A request for terms starts a private negotiation.</p>}
@@ -145,9 +145,23 @@ function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: 
     </li>)}</ul>
     {selected && <div data-session-id={selected.id}>
       <p>Buyer wallet <code>{selected.buyerAddress}</code></p>
-      {selected.role === 'seller' && !selected.tradeId && <OfferForm
+      {selected.role === 'seller' && selected.state === 'taken' && !selected.tradeId && <OfferForm
         key={`${selected.id}:${selected.buyerAddress}:${snapshot.wallet?.account}`} sessionId={selected.id} busy={busy || !snapshot.wallet} send={send} />}
-      {selected.role === 'buyer' && selected.tradeId && <button disabled={busy || !snapshot.wallet || selected.state === 'accepted'} onClick={() => { void send({ type: 'review.prepare', action: 'accept', sessionId: selected.id }); }}>Review terms to accept</button>}
+      {selected.tradeId && <p>Trade <code>{selected.tradeId}</code></p>}
+      {selected.role === 'buyer' && selected.state === 'offered' && selected.tradeId && <button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'review.prepare', action: 'accept', sessionId: selected.id }); }}>Review terms to accept</button>}
+      {endId && <details key={endId + selected.tradeId}>
+        <summary>End this negotiation</summary>
+        <p>{selected.tradeId ? 'Ending this negotiation permanently blocks these terms in this profile.' : 'This ends the current request before any terms are offered.'} Your peer may miss the message. No funds move.</p>
+        <div className="actions">
+          {selected.role === 'buyer' && selected.state === 'offered' && selected.tradeId && <button disabled={busy} onClick={() => {
+            void send({ type: 'session.reject', sessionId: selected.id, endId, tradeId: selected.tradeId });
+          }}>Reject these terms</button>}
+          <button disabled={busy} onClick={() => {
+            void send({ type: 'session.cancel', sessionId: selected.id, endId, tradeId: selected.tradeId });
+          }}>Cancel negotiation</button>
+        </div>
+      </details>}
+      {(selected.state === 'cancelled' || selected.state === 'rejected') && <p role="status">Negotiation {selected.state}. Start a new request from Local offers to negotiate again.</p>}
     </div>}
   </section>;
 }
@@ -292,7 +306,8 @@ export function LocalnetRoot() {
     <h1>Trade on your local network</h1>
     <p className="lead">Separate buyer and seller profiles, private terms, and an external wallet for every signature and transaction.</p>
     {startup && <p role="status">{startup}</p>}
-    {error && <p className="notice error" role="alert">The operation was refused: <code>{error}</code>. Review the current profile, wallet, and trade state before trying again.</p>}
+    {error === 'NEGOTIATION_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The negotiation ended here. The relay did not confirm delivery, so your peer may still see it as open.</p>
+      : error && <p className="notice error" role="alert">The operation was refused: <code>{error}</code>. Review the current profile, wallet, and trade state before trying again.</p>}
     {snapshot && config && <>
       <section className="localnet-status" aria-label="Current session" data-profile-id={snapshot.profileId ?? ''}>
         <p>Profile: <strong>{unlocked ? 'unlocked' : 'locked'}</strong> · Relay: <span data-testid="relay-state">{snapshot.relay}</span></p>
