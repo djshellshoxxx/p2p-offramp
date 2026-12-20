@@ -1053,3 +1053,50 @@ test('F1: a linked successor alone cannot explain a visible effect without canon
     } finally { close(env); }
   }
 });
+
+test('a block mined between receipt and nonce reads cannot retire an included fund to replaced', async () => {
+  const env = await setup();
+  try {
+    const prepared = val(await env.life.prepare(fund()));
+    val(await env.life.submit(prepared));
+    const reader = env.chain.reader(), transactionCount = reader.transactionCount;
+    let advance = true;
+    reader.transactionCount = async (...args) => {
+      if (advance) { advance = false; env.chain.mine(); }
+      return transactionCount(...args);
+    };
+    env.life.dispose();
+    env.life = createEvmTxLifecycle({ journal: env.journal, reader, wallet: env.wallet.request, policy, retry });
+    const before = await stored(env, prepared.intentId);
+    err(await env.life.reconcile(prepared.intentId), 'CONFLICT');
+    assert.deepEqual(await stored(env, prepared.intentId), before);
+    assert.equal(env.journal.isTerminalVerified(prepared.intentId), false);
+    env.chain.finalized = env.chain.latest().number;
+    assert.equal((await outcome(env, prepared.intentId)).outcome, 'finalized');
+    assert.equal(env.wallet.sends, 1);
+  } finally { close(env); }
+});
+
+test('different hashes for a single height cannot supply both inclusion and finality', async () => {
+  for (const mismatch of ['finalized', 'receipt']) {
+    const env = await setup();
+    try {
+      const prepared = val(await env.life.prepare(fund()));
+      val(await env.life.submit(prepared));
+      env.chain.mine();
+      const native = env.chain.reader(), other = h('contradictory header');
+      if (mismatch === 'receipt') env.chain.staleReceiptHash = other;
+      const reader = { ...native,
+        blockHashAt: async n => n === '1' ? ok(other) : native.blockHashAt(n),
+        head: async tag => mismatch === 'finalized' && tag === 'finalized' ? ok({ number: '1', hash: other }) : native.head(tag),
+      };
+      env.life.dispose();
+      env.life = createEvmTxLifecycle({ journal: env.journal, reader, wallet: env.wallet.request, policy, retry });
+      const before = await stored(env, prepared.intentId);
+      err(await env.life.reconcile(prepared.intentId), 'INTEGRITY_FAILURE');
+      assert.deepEqual(await stored(env, prepared.intentId), before);
+      assert.equal(env.journal.isTerminalVerified(prepared.intentId), false);
+      assert.equal(env.wallet.sends, 1);
+    } finally { close(env); }
+  }
+});

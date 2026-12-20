@@ -481,12 +481,28 @@ class EvmLifecycle implements EvmTxLifecycle {
       const latest = readBlock(await read(s => this.#reader.head('latest', s))) ?? stop('UNAVAILABLE');
       const latestNumber = BigInt(latest.number), finalizedNumber = finalizedHead === null ? -1n : BigInt(finalizedHead.number);
       if (finalizedNumber > latestNumber) return stop('INTEGRITY_FAILURE');
-      if (finalizedHead !== null && await read(s => this.#reader.blockHashAt(finalizedHead.number, s)) !== finalizedHead.hash) return stop('INTEGRITY_FAILURE');
+      // Tags, escrow anchors and numbered lookups must agree at shared heights, including when a
+      // provider swaps its canonical answer between a finality check and a receipt check.
+      const hashes = new Map([[latest.number, latest.hash]]);
+      const remember = (number: string, hash: string): void => {
+        if (hashes.has(number) && hashes.get(number) !== hash) stop('INTEGRITY_FAILURE');
+        hashes.set(number, hash);
+      };
+      const canonicalAt = async (number: string): Promise<string | null> => {
+        const hash = await read(s => this.#reader.blockHashAt(number, s));
+        if (hash !== null) remember(number, hash);
+        else if (hashes.has(number)) stop('INTEGRITY_FAILURE');
+        return hash;
+      };
       if (observed.ok) {
-        const anchorHeight = BigInt(observed.value.anchor.height);
-        if (latestNumber < anchorHeight) return stop('INTEGRITY_FAILURE');
-        if (latestNumber === anchorHeight && latest.hash !== observed.value.anchor.hash) return stop('INTEGRITY_FAILURE');
-        if (latestNumber > anchorHeight && await read(s => this.#reader.blockHashAt(observed.value.anchor.height, s)) !== observed.value.anchor.hash) return stop('INTEGRITY_FAILURE');
+        const { height, hash } = observed.value.anchor;
+        if (latestNumber < BigInt(height)) return stop('INTEGRITY_FAILURE');
+        remember(height, hash);
+        if (latestNumber > BigInt(height)) await canonicalAt(height);
+      }
+      if (finalizedHead !== null) {
+        remember(finalizedHead.number, finalizedHead.hash);
+        await canonicalAt(finalizedHead.number);
       }
       const effects = EFFECTS[intent.action];
       const latched = LATCHED.includes(intent.state);
@@ -509,7 +525,7 @@ class EvmLifecycle implements EvmTxLifecycle {
           }
           const receiptBlock = parsedReceipt.blockNumber;
           // A receipt is only evidence while its block is still canonical at that height.
-          const canonical = await read(s => this.#reader.blockHashAt(receiptBlock, s));
+          const canonical = await canonicalAt(receiptBlock);
           if (canonical !== parsedReceipt.blockHash) noncanonicalReceipt = true;
           else {
             const rawTx = await read(s => this.#reader.transaction(knownHash, s));
@@ -552,7 +568,7 @@ class EvmLifecycle implements EvmTxLifecycle {
           evidence = 'nonce';
           const visibleEffect = effects !== null && escrowState !== null && effects.includes(escrowState);
           const proof = successor === undefined ? null :
-            await this.#otherInclusion(successor, account, request.chainId, latestNumber, read);
+            await this.#otherInclusion(successor, account, request.chainId, latestNumber, read, canonicalAt);
           // A dropped intent's successor must reuse its nonce. A replaced intent's successor can use the
           // next nonce. Only a successful execution of the same single-use escrow call explains its effect.
           const explained = proof !== null && proof.receipt.status === 'success' && successor?.action === intent.action &&
@@ -569,7 +585,7 @@ class EvmLifecycle implements EvmTxLifecycle {
             // A different finalized journal transaction at this exact account/chain/nonce rules out every
             // hashless action, including restored cancelled releases/refunds. Keeping those as separate
             // successor-required replacements can otherwise make a funded exit permanently conflict.
-            nonceTakenElsewhere = hash === null && await this.#nonceFinalizedElsewhere(records, intent, account, nonce, request.chainId, finalizedNumber, read);
+            nonceTakenElsewhere = hash === null && await this.#nonceFinalizedElsewhere(records, intent, account, nonce, request.chainId, finalizedNumber, read, canonicalAt);
             if (hash !== null) {
               // Never infer replacement from a missing receipt and an unexplained escrow effect.
               outcome = visibleEffect && !explained ? 'pending' : 'replaced';
@@ -618,6 +634,15 @@ class EvmLifecycle implements EvmTxLifecycle {
         }
       }
       if (conflict && (outcome === 'confirmed' || outcome === 'finalized' || latched)) { outcome = 'reorged'; evidence = 'authority-conflict'; }
+      if (outcome === 'replaced' || outcome === 'dropped') {
+        // A nonce read at a newer head can already include the transaction whose receipt we just
+        // missed. Preserve the reservation until both observations come from one stable tip.
+        if (!observed.ok || observed.value.anchor.height !== latest.number) return stop('CONFLICT');
+        const tip = readBlock(await read(s => this.#reader.head('latest', s))) ?? stop('UNAVAILABLE');
+        if (BigInt(tip.number) < latestNumber) return stop('INTEGRITY_FAILURE');
+        if (tip.number !== latest.number) return stop('CONFLICT');
+        remember(tip.number, tip.hash);
+      }
 
       let target: Intent['state'] | null = outcome === 'pending' ? (hash !== null ? 'pending' : null) : outcome === 'confirmed' ? 'confirmed' : outcome === 'finalized' ? 'finalized' :
         outcome === 'replaced' ? 'replaced' : outcome === 'dropped' ? 'expired' : outcome === 'reverted' ? 'failed' : outcome === 'reorged' ? 'reorged' : null;
@@ -645,7 +670,7 @@ class EvmLifecycle implements EvmTxLifecycle {
   }
   /** Proof used for successor and restored-record checks. A journal link alone is not native evidence. */
   async #otherInclusion(other: Intent, account: string, chainId: string, maxHeight: bigint,
-    read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>):
+    read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>, canonicalAt: (number: string) => Promise<string | null>):
     Promise<{ readonly request: EvmPreparedRequest; readonly receipt: EvmReceiptView } | null> {
     if (other.submission.chain !== 'evm' || other.submission.hash === null || lower(other.account) !== account) return null;
     const hash = other.submission.hash;
@@ -657,7 +682,7 @@ class EvmLifecycle implements EvmTxLifecycle {
     if (receipt.transactionHash !== hash || BigInt(receipt.blockNumber) > maxHeight ||
         (receipt.from !== undefined && lower(receipt.from) !== account) ||
         (receipt.to !== undefined && (receipt.to === null || lower(receipt.to) !== request.to))) return null;
-    if (await read(s => this.#reader.blockHashAt(receipt.blockNumber, s)) !== receipt.blockHash) return null;
+    if (await canonicalAt(receipt.blockNumber) !== receipt.blockHash) return null;
     const rawTx = await read(s => this.#reader.transaction(hash, s));
     if (rawTx === null) return null;
     const tx = readTransaction(rawTx);
@@ -690,13 +715,13 @@ class EvmLifecycle implements EvmTxLifecycle {
    * Restored records lose never-sent proof (new profile ID); this native check keeps them from vetoing later exits.
    */
   async #nonceFinalizedElsewhere(records: readonly Intent[], intent: Intent, account: string, nonce: bigint, chainId: string, finalizedNumber: bigint,
-    read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>): Promise<boolean> {
+    read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>, canonicalAt: (number: string) => Promise<string | null>): Promise<boolean> {
     if (finalizedNumber < 0n) return false;
     for (const other of records) {
       if (other.intentId === intent.intentId || other.binding.chain !== 'evm' || other.binding.networkId !== intent.binding.networkId ||
         other.submission.chain !== 'evm' || other.submission.hash === null || other.submission.nonce === null ||
         !isUint256Decimal(other.submission.nonce) || BigInt(other.submission.nonce) !== nonce) continue;
-      if (await this.#otherInclusion(other, account, chainId, finalizedNumber, read)) return true;
+      if (await this.#otherInclusion(other, account, chainId, finalizedNumber, read, canonicalAt)) return true;
     }
     return false;
   }
