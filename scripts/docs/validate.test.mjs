@@ -495,3 +495,12 @@ test('preflight CLI enforces non-zero exit codes for drift, symlinks, shallow re
   await writeFile(resolve(temp,'.git/shallow'),`${commit}\n`);
   assert.equal(runCli('--pull-request').status,1);
 });
+
+test('strict UTF-8 validation still binds leading byte order marks on pages and link targets', async () => {
+  for (const name of ['Home.md', 'User-Guide.md']) {
+    await assert.rejects(fixture(async temp => {
+      const path = resolve(temp, 'docs/wiki-source', name);
+      await writeFile(path, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), await readFile(path)]));
+    }), { message: 'DOCS_STALE' });
+  }
+});

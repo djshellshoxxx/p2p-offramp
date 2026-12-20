@@ -13,7 +13,8 @@ import{resolveTool}from'../lib/tool-path.mjs';
 /** Global link bound across all pages; per-page extraction stays at 128. */
 const MAX_LINKS_TOTAL=256;
 const ROOT=fileURLToPath(new URL('../../',import.meta.url)), sha=b=>createHash('sha256').update(b).digest('hex');
-const utf8=new TextDecoder('utf-8',{fatal:true});
+// Hash the exact UTF-8 bytes, including any leading BOM.
+const utf8=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
 const refuse=()=>{throw Error('DOCS_STALE');
 };
 const decodeUtf8=bytes=>{try{return utf8.decode(bytes);}catch{return refuse();}};
