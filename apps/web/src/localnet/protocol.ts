@@ -24,6 +24,7 @@ export type LocalnetCommand =
   | { readonly type: 'session.select'; readonly sessionId: string }
   | { readonly type: 'session.cancel' | 'session.reject'; readonly sessionId: string; readonly endId: string; readonly tradeId: string | null }
   | { readonly type: 'receipt.check'; readonly tradeId: string; readonly hash: string }
+  | { readonly type: 'approval.recover'; readonly tradeId: string; readonly intentId: string; readonly hash: string }
   | { readonly type: 'trade.resume'; readonly tradeId: string }
   | { readonly type: 'payment.check'; readonly tradeId: string }
   | { readonly type: 'review.prepare'; readonly action: 'offer'; readonly sessionId: string; readonly fiatMinorUnits: string;
@@ -85,7 +86,8 @@ export interface LocalnetTradeView {
   readonly chainState: 'absent' | 'funded' | 'released' | 'refunded' | null; readonly chainObservedAtMs: number | null;
   /** Display only: observation younger than the controller's 60 s action window, and the finalized anchor's timestamp. */
   readonly chainFresh: boolean; readonly chainTimeSeconds: string | null;
-  readonly intents: readonly { readonly id: string; readonly action: string; readonly state: string; readonly hash: string | null }[];
+  readonly intents: readonly { readonly id: string; readonly action: string; readonly state: string; readonly hash: string | null;
+    readonly canRecoverApproval?: boolean }[];
   readonly chatUnavailable: boolean;
   readonly chat: readonly { readonly id: string; readonly direction: 'inbound' | 'outbound'; readonly text: string; readonly createdAt: number }[];
   readonly approval: { readonly token: string; readonly spender: string; readonly allowanceBaseUnits: string;

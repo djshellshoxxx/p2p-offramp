@@ -1,5 +1,5 @@
 /** Explicit localnet journey; the build policy excludes this subtree from ordinary artifacts. */
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { MAX_BACKUP_BYTES } from '../../../../packages/schemas/index.ts';
 import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
 import { createLocalnetClient } from './client.ts';
@@ -263,6 +263,8 @@ function ReviewActions({ review, busy, expired, send }: { review: LocalnetReview
 // `status` is rendered by the caller so this function stays free of module references (see localnet-resumption-ui.test.mjs).
 function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: boolean; send: Send; status?: ReactNode }) {
   const [fiatReceived, setFiatReceived] = useState(false), [text, setText] = useState('');
+  const [checkedApproval, setCheckedApproval] = useState<string | null>(null);
+  const recovered = trade.intents.find(intent => intent.id === checkedApproval && intent.action === 'approve' && intent.hash);
   // Drop the bank check on wallet or chain invalidation without discarding the unsent message.
   useEffect(() => { if (!trade.canRelease) setFiatReceived(false); }, [trade.canRelease]);
   const prepare = (action: 'approve' | 'fund' | 'release' | 'refund') => {
@@ -312,6 +314,14 @@ function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: 
       <button disabled={busy || !trade.canRefund} onClick={() => prepare('refund')}>Review refund</button>
     </div>
     {trade.intents.length > 0 && <details><summary>Transaction recovery status</summary><ul>{trade.intents.map(intent => <li key={intent.id}>{intent.action} · {intent.state}{intent.hash && <> · <code>{intent.hash}</code></>}</li>)}</ul><p className="helper">An uncertain submission must be reconciled before another transaction can be prepared.</p></details>}
+    {trade.intents.map(intent => intent.canRecoverApproval === true && intent.action === 'approve' &&
+      intent.state === 'broadcast-unknown' && intent.hash === null
+      ? <ApprovalRecovery key={`${trade.id}:${intent.id}`} tradeId={trade.id} intentId={intent.id} busy={busy} send={send}
+          onVerified={setCheckedApproval} />
+      : null)}
+    {recovered && (recovered.state === 'finalized' || recovered.state === 'failed') &&
+      <p role="status">Approval receipt verified. The original transaction {recovered.state === 'failed' ? 'reverted' : 'succeeded'}.
+        This check sent no transaction. See Transaction recovery status for the hash.</p>}
     <h4>Encrypted trade messages</h4>
     {trade.chatUnavailable ? <p className="notice" role="status">Encrypted chat history is unavailable. Refresh to try again. See the escrow status above for release or refund options.</p> : <>
       <ol className="localnet-messages" aria-label="Trade messages">{trade.chat.map(message => <li key={message.id}><strong>{message.direction === 'outbound' ? 'You' : 'Peer'}:</strong> <span className="localnet-preserve">{message.text}</span></li>)}</ol>
@@ -321,6 +331,33 @@ function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: 
       </form>
     </>}
   </article>;
+}
+
+function ApprovalRecovery({ tradeId, intentId, busy, send, onVerified }: {
+  tradeId: string; intentId: string; busy: boolean; send: Send; onVerified: (id: string) => void;
+}) {
+  const id = useId(), [valid, setValid] = useState<boolean | null>(null);
+  const matches = (value: string) => value.length === 66 && /^0x[0-9a-fA-F]{64}$/.test(value);
+  const check = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const field = event.currentTarget.elements.namedItem('approval-hash') as HTMLInputElement;
+    if (busy || !matches(field.value)) return;
+    const hash = field.value.toLowerCase();
+    field.value = ''; setValid(null);
+    void send({ type: 'approval.recover', tradeId, intentId, hash }).then(result => {
+      if (result?.ok) onVerified(intentId);
+    });
+  };
+  return <form aria-label="Recover an unconfirmed approval" autoComplete="off" onSubmit={check}>
+    <p className="helper" id={id + '-help'}>Find the original token approval in your wallet history. Enter its hash as 0x followed by 64 hexadecimal characters.
+      This check opens no wallet prompt and never retries the approval. Its status stays uncertain until a matching receipt is finalized.</p>
+    <label htmlFor={id}>Approval transaction hash</label>
+    {/* One extra character keeps a long paste invalid instead of silently truncating it to a valid hash. */}
+    <input id={id} name="approval-hash" type="text" dir="ltr" required maxLength={67} disabled={busy} autoComplete="off" spellCheck={false}
+      autoCapitalize="none" autoCorrect="off" aria-describedby={id + '-help'} aria-invalid={valid === false}
+      pattern="0x[0-9a-fA-F]{64}" onChange={event => setValid(matches(event.currentTarget.value))} />
+    <div className="actions"><button type="submit" disabled={busy || !valid}>Check approval receipt</button></div>
+  </form>;
 }
 
 export function LocalnetRoot() {
@@ -397,6 +434,7 @@ export function LocalnetRoot() {
       : error === 'NEGOTIATION_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The negotiation ended here. The relay did not confirm delivery, so your peer may still see it as open.</p>
       : error === 'AD_WITHDRAWAL_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The offer was withdrawn in this session. The relay did not confirm the request. The offer may reappear until it expires.</p>
       : error === 'AD_UNAVAILABLE' ? <p className="notice error" role="alert">This offer changed or is no longer available. Check the current listing before trying again.</p>
+      : error === 'APPROVAL_UNVERIFIED' ? <p className="notice error" role="alert">The approval receipt could not be verified. The transaction remains uncertain. Check the original transaction in your wallet history. Do not submit another approval.</p>
       : error === 'RECEIPT_UNVERIFIED' ? <p className="notice error" role="alert">{t.receiptFailed}</p>
       : error && <p className="notice error" role="alert">The operation was refused: <code>{error}</code>. Review the current profile, wallet, and trade state before trying again.</p>}
     {snapshot && config && <>

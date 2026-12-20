@@ -24,6 +24,17 @@ Source observation: main `a8dec242a647f33bd4d64be03d38fb1e147d0dcc`. This is a d
 
 Sections 3, 4 and 7 reflect the local reconciliation checks for lifecycle `c966e0cc` and Anvil harness `810f0f85`. The earlier source snapshot, V1 examples and Iteration 3 backlog remain historical. These checks grant no deployment or release approval.
 
+The [EVM localnet client](../../../apps/web/README.md#recover-an-erc-20-approval)
+can also recover a lost approval reply. The seller supplies a transaction hash
+as a lookup key. `recoverApproval` applies only to a marked V2 `broadcast-unknown`
+approval with no recorded hash. The original journal request determines the exact
+call. A finalized receipt and transaction must agree on the canonical block and
+index, sender, destination and hash. The chain, consumed nonce, value, spender and
+amount must match the original request. Ambiguous ownership, missing evidence
+or a conflicting observation leaves the hold in place. A verified success or
+revert uses one guarded journal transition and preserves the original marker.
+The check neither prompts the wallet nor grants authority to resume or fund.
+
 ## 2. Objective
 
 Recover economic intent after tab crashes, uncertain wallet/provider responses and chain reorganization without blind resubmission. Journal status is an observation and reservation mechanism; it is not a ledger balance or proof of fiat payment.

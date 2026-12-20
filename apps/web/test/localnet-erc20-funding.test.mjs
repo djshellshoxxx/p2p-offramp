@@ -87,3 +87,17 @@ test('approval commands cannot choose a token, spender, amount or raw transactio
   for (const extra of [{ token }, { spender }, { amountBaseUnits: '9999999' }, { data: '0x095ea7b3' }, { approvalAmount: '25' }])
     assert.throws(() => parseLocalnetCommand({ ...command, ...extra }));
 });
+
+test('approval recovery accepts one exact journal ID and hash, never transaction or allowance authority', () => {
+  const cmd = { type: 'approval.recover', tradeId: '0b'.repeat(32), intentId: Buffer.alloc(32, 5).toString('base64url'), hash: hash('bc') };
+  assert.deepEqual(parseLocalnetCommand(cmd), cmd);
+  for (const change of [
+    { tradeId: cmd.intentId }, { intentId: cmd.tradeId }, { intentId: cmd.intentId + '=' },
+    { hash: null }, { hash: cmd.hash.toUpperCase() }, { hash: cmd.hash.slice(1) }, { hash: cmd.hash + '00' },
+    { action: 'approve' }, { value: '0' }, { token }, { nonce: '1' }, { state: 'finalized' }, { spender },
+  ]) assert.throws(() => parseLocalnetCommand({ ...cmd, ...change }));
+  let touched = false;
+  const accessor = Object.defineProperty({ ...cmd }, 'hash', { get() { touched = true; return cmd.hash; } });
+  assert.throws(() => parseLocalnetCommand(accessor));
+  assert.equal(touched, false);
+});

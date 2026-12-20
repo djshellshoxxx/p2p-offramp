@@ -1,4 +1,4 @@
-import { encodePassphrase, MAX_BACKUP_BYTES } from '../../../../packages/schemas/index.ts';
+import { encodePassphrase, MAX_BACKUP_BYTES, parseIntentId } from '../../../../packages/schemas/index.ts';
 import type { LocalnetCommand, ManualRiskAcknowledgement } from './protocol.ts';
 
 export class LocalnetFailure extends Error {
@@ -95,6 +95,12 @@ export function parseLocalnetCommand(input: unknown): LocalnetCommand {
   if (type === 'receipt.check') {
     const raw = fields(input, ['type', 'tradeId', 'hash']);
     return { type, tradeId: string(raw.tradeId, 64, /^[0-9a-f]{64}$/), hash: string(raw.hash, 66, /^0x[0-9a-f]{64}$/) };
+  }
+  if (type === 'approval.recover') {
+    const raw = fields(input, ['type', 'tradeId', 'intentId', 'hash']);
+    let intentId: string;
+    try { intentId = parseIntentId(raw.intentId); } catch { return fail(); }
+    return { type, intentId, tradeId: string(raw.tradeId, 64, /^[0-9a-f]{64}$/), hash: string(raw.hash, 66, /^0x[0-9a-f]{64}$/) };
   }
   if (type === 'trade.resume' || type === 'payment.check') return { type, tradeId: string(fields(input, ['type', 'tradeId']).tradeId, 64, /^[0-9a-f]{64}$/) };
   if (type === 'review.confirm') {

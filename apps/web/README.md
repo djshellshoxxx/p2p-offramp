@@ -53,6 +53,24 @@ choose **Check escrow for simulated payment** after funding. Refreshing clears
 the result. A successful check establishes escrow conditions only. The seller
 must check receipt independently before reviewing a release.
 
+### Recover an ERC-20 approval
+
+If your wallet submitted a localnet token approval but the reply was lost, keep
+the encrypted profile and reconnect the original seller wallet. On the affected
+trade, find **Approval transaction hash**. Paste the approval hash from that
+wallet's history on the same local chain and choose **Check approval receipt**.
+Use only the 66-character transaction hash. Never paste a private key or seed phrase.
+
+The check cannot sign or send. The Worker verifies the finalized transaction
+against the original account, nonce, token, spender and amount. It records a
+matching success or revert under **Transaction recovery status**. A visible
+allowance alone cannot identify the transaction. If evidence is missing or
+contradictory, keep the original record and do not repeat the approval.
+
+After a restore, **Recheck and resume saved trade** still requires the original
+agreement and a live funding window. Every new transaction requires its own
+review and wallet confirmation.
+
 ## Public Solana recovery document in the local validator profile
 
 In the separate Solana localnet recovery app, unlock the profile containing an

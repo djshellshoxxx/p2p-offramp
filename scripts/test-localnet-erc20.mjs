@@ -208,6 +208,8 @@ try {
   const unknown = await restored.command({ type: 'review.confirm', reviewId: unknownApproval.id }, false); assert.equal(unknown.code, 'BROADCAST_UNKNOWN');
   const unknownIntent = findTrade(restored, third).intents.find(intent => intent.action === 'approve');
   assert.equal(unknownIntent.state, 'broadcast-unknown'); assert.equal(unknownIntent.hash, null);
+  // Anvil automines this one send. Only the test sees its hash until the user explicitly supplies it after restore.
+  const approvalBlock = await rpc('eth_getBlockByNumber', ['latest', true]);
   const unknownBackup = await restored.command({ type: 'backup.export' }), uncertainOrigin = restored.snapshot.profileId, unknownSendCount = counts.sends;
   await restored.close(); await mine();
   const finalPass = `${PASS} twice-restored`, held = await createParty(0, memoryStore(), finalPass);
@@ -221,6 +223,53 @@ try {
   await held.command({ type: 'review.prepare', action: 'fund', tradeId: third }, false); assert.equal(counts.sends, unknownSendCount);
   pass('an approval with a lost response stays held across fresh-key restore; observed allowance never authorizes retry or funding');
   assert.equal(markers, counts.sends);
+
+  assert.equal(approvalBlock.transactions.length, 1);
+  const [approvalTx] = approvalBlock.transactions, [reviewedApproval] = unknownApproval.walletRequests[0].params;
+  assert.deepEqual([approvalTx.from, approvalTx.to, approvalTx.nonce, approvalTx.input, approvalTx.value],
+    [reviewedApproval.from, reviewedApproval.to, reviewedApproval.nonce, reviewedApproval.data, reviewedApproval.value]);
+  assert.match(approvalTx.hash, /^0x[0-9a-f]{64}$/);
+  assert.ok(BigInt(approvalBlock.number) <= BigInt((await rpc('eth_getBlockByNumber', ['finalized', false])).number));
+  const recovery = { type: 'approval.recover', tradeId: third, intentId: unknownIntent.id, hash: approvalTx.hash };
+  const otherApproval = findTrade(held, second).intents.find(intent => intent.action === 'approve' && intent.state === 'finalized');
+  assert.match(otherApproval.hash, /^0x[0-9a-f]{64}$/);
+  assert.notEqual(otherApproval.hash, recovery.hash);
+  assert.equal(recovered.intents.find(intent => intent.id === unknownIntent.id).canRecoverApproval, true);
+  for (const trade of held.snapshot.trades) for (const intent of trade.intents) {
+    if (intent.id !== unknownIntent.id) assert.equal(intent.canRecoverApproval ?? false, false);
+  }
+  const beforeRecovery = { ...counts }, originalRows = structuredClone(held.store.rows);
+  await held.command({ ...recovery, tradeId: second }, false);
+  assert.equal((await held.command({ ...recovery, hash: otherApproval.hash }, false)).code, 'APPROVAL_UNVERIFIED');
+  assert.deepEqual(held.store.rows, originalRows, 'neither a different trade nor another finalized approval can bind the missing hash');
+  assert.deepEqual(findTrade(held, third).intents, recovered.intents);
+  assert.deepEqual(counts, beforeRecovery);
+  pass('recovery refuses a mismatched trade and a real approval for another nonce without changing the encrypted journal');
+
+  await held.command(recovery);
+  const resolved = findTrade(held, third);
+  assert.deepEqual(resolved.intents.map(({ id, action, state, hash }) => ({ id, action, state, hash })),
+    [{ id: unknownIntent.id, action: 'approve', state: 'finalized', hash: approvalTx.hash }]);
+  assert.equal(resolved.intents[0].canRecoverApproval ?? false, false);
+  assert.equal(resolved.chainState, 'absent'); assert.equal(resolved.approval.allowanceBaseUnits, '700');
+  assert.equal(resolved.canApprove, false); assert.equal(resolved.canFund, false); assert.equal(resolved.canResume, true);
+  assert.equal(held.snapshot.review, null);
+  const durable = await openEnvelope(held.store.rows.get(held.snapshot.profileId), finalPass, crypto);
+  try {
+    const records = durable.snapshot.records.filter(record => record.kind === 'journal').map(record => decodeIntentPayload(record.payload));
+    const saved = records.filter(intent => intent.binding.tradeId === third);
+    assert.equal(saved.length, 1); assert.equal(saved[0].originProfileId, uncertainOrigin);
+    assert.equal(saved[0].intentId, unknownIntent.id); assert.equal(saved[0].submission.hash, approvalTx.hash);
+    assert.equal(saved[0].state, 'finalized'); assert.ok(Number.isSafeInteger(saved[0].sendMarkedAt));
+  } finally { disposeMaterial(durable.material); }
+  assert.equal((await held.command({ type: 'review.prepare', action: 'fund', tradeId: third }, false)).code, 'PEER_REACCEPTANCE_REQUIRED');
+  await held.command({ type: 'trade.resume', tradeId: third });
+  const resumed = findTrade(held, third);
+  assert.equal(resumed.resumption, 'ready'); assert.equal(resumed.canFund, true); assert.equal(resumed.canApprove, false);
+  assert.equal(resumed.chainState, 'absent'); assert.equal(held.snapshot.review, null);
+  assert.deepEqual(counts, beforeRecovery, 'recovery and explicit resumption cannot reconnect, sign or send');
+  assert.equal(markers, unknownSendCount);
+  pass('finalized proof restores the original approval hash and provenance; separate terms resumption enables a future funding review');
   console.log(JSON.stringify({ ok: true, checks: results.length, signatures: counts.signatures, sends: counts.sends, durableExactMarkers: markers, ReleaseEnabled: config.ReleaseEnabled }, null, 2));
 } finally {
   for (const party of [...clients]) await party.close();

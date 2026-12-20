@@ -25,6 +25,8 @@ The following test compositions use disposable local assets only.
   The wallet reviews each transaction separately. A finalized receipt can show the execution fee,
   original deferred credit and current total credit for a recipient and asset. The total cannot identify
   a specific withdrawal. Uncertain submissions require reconciliation before another send.
+  Sellers can [check a missing ERC-20 approval receipt](apps/web/README.md#recover-an-erc-20-approval)
+  against a transaction hash from the original wallet.
 - **[Solana localnet](docs/consolidation/SOLANA_BROWSER_RECOVERY.md)** supports reviewed seller funding of a
   fixed native SOL proposal, watch-only recovery, release or timeout refund and a separate payout.
   [Journal upgrades](packages/chain-solana/docs/retention.md) require an explicit per-trade review.

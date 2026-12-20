@@ -164,6 +164,14 @@ export class LocalnetController {
       !this.#review && !trade.paymentConflict && trade.state === 'funded' && !!trade.observedAnchor &&
       this.#intents.every(intent => intent.binding.tradeId !== id || !pending(intent) && this.#journal!.isTerminalVerified(intent.intentId));
   }
+  #canRecoverApproval(id: string, trade: Trade, intent: Intent): boolean {
+    const { seller, asset, network, deployment } = trade.reviewed;
+    return !this.#review && trade.role === 'seller' && this.#wallet?.account === seller && asset.kind === 'erc20' &&
+      intent.account === seller && intent.binding.tradeId === id && intent.binding.chain === 'evm' &&
+      intent.binding.networkId === network.id && intent.binding.deploymentId === deployment.id &&
+      intent.version === 2 && intent.sendMarkedAt !== null && intent.action === 'approve' && intent.state === 'broadcast-unknown' &&
+      intent.submission.chain === 'evm' && intent.submission.hash === null && intent.submission.nonce !== null;
+  }
   #snapshot(payment?: LocalnetPayment): { readonly snapshot: LocalnetSnapshot; readonly bookKey: string } {
     const open = this.#current(), account = this.#wallet?.account;
     const listed = open ? (this.#book?.list() ?? []) : [];
@@ -188,7 +196,9 @@ export class LocalnetController {
         manualRiskAcknowledged: trade.manualRiskAcknowledged,
         canResume: trade.restored && trade.sessionId === null && ownWallet && fresh && clear && fundingWindow && trade.state === 'absent',
         settlement: trade.settlement ?? null, chainState: trade.state, chainObservedAtMs: trade.observedAt, chainFresh: fresh, chainTimeSeconds: trade.chainTimestamp,
-        intents: intents.map(intent => ({ id: intent.intentId, action: intent.action, state: intent.state, hash: intent.submission.chain === 'evm' ? intent.submission.hash : null })),
+        intents: intents.map(intent => ({ id: intent.intentId, action: intent.action, state: intent.state,
+          hash: intent.submission.chain === 'evm' ? intent.submission.hash : null,
+          ...(this.#canRecoverApproval(id, trade, intent) ? { canRecoverApproval: true } : {}) })),
         chat: trade.messages ?? [], chatUnavailable: trade.messages === null,
         approval, tokenReadError: trade.tokenReadError, canApprove: admission && approval !== null && approval.nextAmountBaseUnits !== null,
         canFund: admission && (r.asset.kind === 'native' || trade.tokenState !== null && erc20FundingReady(r.amountBaseUnits, trade.tokenState)),
@@ -310,6 +320,7 @@ export class LocalnetController {
         else if (command.type === 'review.cancel') await this.#cancelReview();
         else if (command.type === 'refresh') await this.#refresh();
         else if (command.type === 'receipt.check') await this.#checkReceipt(command.tradeId, command.hash);
+        else if (command.type === 'approval.recover') await this.#recoverApproval(command);
         else if (command.type === 'trade.resume') await this.#resume(command.tradeId);
         else if (command.type === 'payment.check') payment = await this.#checkPayment(command.tradeId, generation);
         else if (command.type === 'chat.send') await this.#sendChat(command.tradeId, command.text);
@@ -829,6 +840,27 @@ export class LocalnetController {
       if (this.#current(epoch)) this.#intents = value(await this.#journal!.list(this.#operation.signal));
       throw error;
     } finally { review.bytes?.fill(0); }
+  }
+  /** A wallet-history hash can locate evidence. The encrypted request remains the only source of the call. */
+  async #recoverApproval({ tradeId, intentId, hash }: Extract<LocalnetCommand, { type: 'approval.recover' }>): Promise<void> {
+    const trade = this.#trades.get(tradeId), intent = this.#intents.find(item => item.intentId === intentId);
+    if (!trade || !intent || !this.#canRecoverApproval(tradeId, trade, intent)) return fail('UNAUTHORIZED');
+    const epoch = this.#epoch, signal = this.#operation.signal;
+    value(await this.#validateIntent(intent)); this.#guard(epoch);
+    if (signal.aborted) fail('CANCELLED');
+    const result = await this.#life!.recoverApproval(intentId, hash, signal);
+    this.#guard(epoch);
+    if (!result.ok) {
+      const { code } = result.error;
+      if (['LOCKED', 'CONFLICT', 'STORAGE_UNAVAILABLE', 'BROADCAST_UNKNOWN', 'CANCELLED'].includes(code)) fail(code);
+      return fail('APPROVAL_UNVERIFIED');
+    }
+    if (signal.aborted) fail('CANCELLED');
+    // The journal write has committed. Keep that fact even if a later read is unavailable.
+    // #observe clears the old allowance synchronously. A receipt cannot replace that check or grant consent.
+    this.#intents = this.#intents.map(item => item.intentId === intentId ? result.value.intent : item);
+    await this.#observe(trade); this.#guard(epoch);
+    if (signal.aborted) fail('CANCELLED');
   }
   async #validateIntent(intent: Readonly<Intent>): Promise<CoreResult<void>> {
     try {
