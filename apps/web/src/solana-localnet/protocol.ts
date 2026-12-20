@@ -20,6 +20,8 @@ export type SolanaWalletRequest = { readonly method: 'connect' } | {
 };
 interface SolanaReviewBase {
   readonly id: string; readonly expiresAtMs: number;
+  /** Compare timeOrigin + now() across the Worker and document time origins. */
+  readonly monotonicExpiresAtMs: number;
   readonly fields: readonly { readonly label: string; readonly value: string }[];
   readonly walletRequest: Extract<SolanaWalletRequest, { method: 'signTransaction' }>;
 }

@@ -49,9 +49,11 @@ function method(wallet: BrowserSolanaWallet, featureName: string, name: string):
   return { feature, call: (...args) => Promise.resolve(Reflect.apply(fn, feature, args)) };
 }
 const identity = (value: ReturnType<typeof publicAccount>) => JSON.stringify({ ...value, publicKey: Array.from(value.publicKey) });
-export function createSolanaWalletBridge(wallet: BrowserSolanaWallet, onChange: () => void, now: () => number = Date.now) {
+export function createSolanaWalletBridge(wallet: BrowserSolanaWallet, onChange: () => void,
+  now: () => number = Date.now, monotonicNow = () => performance.timeOrigin + performance.now()) {
   let generation = 0, disposed = false, connectAllowed = false, physical: 'connect' | 'sign' | null = null;
-  let approval: { readonly generation: number; readonly expires: number; readonly request: string } | null = null;
+  let approval: { readonly generation: number; readonly expires: number; readonly started: number;
+    readonly deadline: number; readonly request: string } | null = null;
   const accounts = new Map<string, { original: unknown; identity: string }>();
   const revoke = () => { generation++; connectAllowed = false; approval = null; };
   const events = own(wallet.features, 'standard:events');
@@ -78,12 +80,17 @@ export function createSolanaWalletBridge(wallet: BrowserSolanaWallet, onChange: 
       return () => { if (epoch === generation) connectAllowed = false; };
     },
     beginReview(review: SolanaReview) {
-      const currentTime = now();
+      const currentTime = now(), started = monotonicNow();
       if (disposed || physical || connectAllowed || approval || !Number.isSafeInteger(review.expiresAtMs) ||
-          !Number.isSafeInteger(currentTime) || currentTime < 0 || review.expiresAtMs <= currentTime) return refuse();
+          !Number.isSafeInteger(currentTime) || currentTime < 0 || review.expiresAtMs <= currentTime ||
+          !Number.isFinite(started) || !Number.isFinite(review.monotonicExpiresAtMs) ||
+          review.monotonicExpiresAtMs <= started) return refuse();
       if (review.walletRequest.method !== 'signTransaction' || review.walletRequest.chain !== 'solana:localnet') return refuse();
       wireBytes(review.walletRequest.transaction);
-      approval = { generation, expires: review.expiresAtMs, request: JSON.stringify(review.walletRequest) };
+      // Confirmation can only shorten the remaining review time. A stalled clock cannot renew it.
+      approval = { generation, expires: review.expiresAtMs, started,
+        deadline: Math.min(review.monotonicExpiresAtMs, started + (review.expiresAtMs - currentTime)),
+        request: JSON.stringify(review.walletRequest) };
       const current = approval; return () => { if (approval === current) approval = null; };
     },
     revoke,
@@ -105,10 +112,11 @@ export function createSolanaWalletBridge(wallet: BrowserSolanaWallet, onChange: 
       }
       if (request.method !== 'signTransaction' || !approval || approval.generation !== epoch || approval.expires <= now() ||
           approval.request !== JSON.stringify(request)) return refuse();
-      const expires = approval.expires;
+      const { expires, started, deadline } = approval;
       const authorized = () => {
-        const currentTime = now();
-        if (!Number.isSafeInteger(currentTime) || currentTime < 0 || currentTime >= expires) return refuse();
+        const currentTime = now(), mono = monotonicNow();
+        if (!Number.isSafeInteger(currentTime) || currentTime < 0 || currentTime >= expires ||
+            !Number.isFinite(mono) || mono < started || mono >= deadline) return refuse();
         active(epoch);
       };
       approval = null; physical = 'sign';

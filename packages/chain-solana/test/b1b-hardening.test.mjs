@@ -348,3 +348,28 @@ test('reopening a finalized release rejects older or contradictory observations 
     assert.equal(payout.action, 'payout');
   }
 });
+
+test('a later signature observation in one reconciliation cannot contradict an earlier finalized decision', async t => {
+  const env = setupClient(), other = setupClient('native', { seed: 'other' });
+  t.after(() => { env.client.dispose(); other.client.dispose(); });
+  ok(await env.client.release(env.trade, await connected(env, 'seller')));
+  other.cluster.advance(2, 3601);
+  ok(await other.client.refund(other.trade, await connected(other, 'seller')));
+  const release = onlyRecord(env), refund = onlyRecord(other);
+  release.state = 'cancelled'; release.sendMarkedAt = null;
+  const journal = env.journalFake.journal;
+  ok(await journal.write(env.binding, ok(await journal.read(env.binding)).revision,
+    { ...refund, state: 'cancelled', sendMarkedAt: null }));
+  env.cluster.advance(3, 3602);
+  env.cluster.land(release.signature); env.cluster.land(refund.signature);
+  env.cluster.handle = input => {
+    if (input.method !== 'getSignatureStatuses') return;
+    env.cluster.advance(1);
+    env.cluster.setEscrow({ state: input.params[0][0] === release.signature ? 1 : 2 });
+  };
+  error(await env.client.reconcile(env.trade), 'INTEGRITY_FAILURE');
+  const records = env.journalFake.records(env.binding);
+  assert.equal(records.filter(r => r.state === 'finalized').length, 1);
+  assert.equal(records.filter(r => r.state === 'cancelled').length, 1);
+  assert.equal(env.cluster.sendCalls.length, 1);
+});

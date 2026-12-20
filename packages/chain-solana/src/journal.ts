@@ -228,6 +228,12 @@ export async function storeIntentV2(
   return revision;
 }
 
+// Upgrading cannot exhaust the revisions needed for outstanding cancellations and observations.
+export function checkMigrationCapacity(revision: number, records: readonly SolanaIntentRecord[]): void {
+  const unresolved = records.filter(record => !isTerminal(record)).length;
+  if (revision > Number.MAX_SAFE_INTEGER - (records.length + 1 + unresolved)) return fail('LIMIT_EXCEEDED');
+}
+
 /** Explicit migration only; never retry or invoke a wallet after an uncertain result. */
 export async function migrateIntents(
   journal: SolanaJournalPort, trade: BoundSolanaTrade, expectedRevision: number, signal?: AbortSignal,
@@ -237,7 +243,7 @@ export async function migrateIntents(
   // Full trade verification happens before mutation; the same embedded revision is required at the vault CAS.
   const previous = await loadIntents(journal, trade, signal);
   if (previous.version !== 1 || previous.revision !== expected) return fail('CONFLICT');
-  if (expected > Number.MAX_SAFE_INTEGER - (previous.records.length + 1)) return fail('LIMIT_EXCEEDED');
+  checkMigrationCapacity(expected, previous.records);
   if (!supportsJournalMigration(journal)) return fail('UNSUPPORTED_VERSION');
   const loaded = loadedSnapshot(await v2Write(() => journal.migrate!(trade.binding, expected, signal)), trade);
   if (loaded.version !== 2 || expected > Number.MAX_SAFE_INTEGER - (loaded.records.length + 1) ||

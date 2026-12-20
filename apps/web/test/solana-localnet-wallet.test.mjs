@@ -4,7 +4,7 @@ import { createSolanaWalletBridge } from '../src/solana-localnet/wallet-bridge.t
 
 const transaction = Buffer.from(new Uint8Array(100).fill(7)).toString('base64');
 const account = { address: 'wallet-role', publicKey: new Uint8Array(32).fill(4), chains: ['solana:localnet'], features: ['solana:signTransaction'] };
-function fixture(now = () => 1000) {
+function fixture(now = () => 1000, mono = () => 5000) {
   let listener, signs = 0, settle;
   const wallet = { accounts: [account], features: {
     'standard:connect': { version: '1.0.0', async connect() { return { accounts: wallet.accounts }; } },
@@ -15,9 +15,9 @@ function fixture(now = () => 1000) {
     'solana:signAndSendTransaction': { signAndSendTransaction() { assert.fail('sign and send must never be reached'); } },
   } };
   let invalidations = 0;
-  const bridge = createSolanaWalletBridge(wallet, () => { invalidations++; }, now);
+  const bridge = createSolanaWalletBridge(wallet, () => { invalidations++; }, now, mono);
   const request = { method: 'signTransaction', account: account.address, chain: 'solana:localnet', transaction };
-  const review = { id: 'review', expiresAtMs: 1500, walletRequest: request };
+  const review = { id: 'review', expiresAtMs: 1500, monotonicExpiresAtMs: 5500, walletRequest: request };
   return { bridge, wallet, request, review, change() { listener?.({ accounts: [] }); }, settle() { settle(); }, get signs() { return signs; }, get invalidations() { return invalidations; } };
 }
 const connect = async f => { f.bridge.beginConnect(); return f.bridge.request({ method: 'connect' }); };
@@ -89,6 +89,34 @@ test('provider accessors cannot extend a review during account validation', asyn
   t.after(() => f.bridge.dispose());
   await connect(f); f.bridge.beginReview(f.review);
   Object.defineProperty(f.wallet, 'accounts', { get() { time = 1500; return [account]; } });
+  const result = f.bridge.request(f.request);
+  if (f.signs) f.settle();
+  await assert.rejects(result, /WALLET_UNAUTHORIZED/);
+  assert.equal(f.signs, 0);
+});
+
+test('a stalled or rolled-back wall clock cannot extend the original Worker signing budget', async t => {
+  let wall = 1000, mono = 5499;
+  const f = fixture(() => wall, () => mono);
+  t.after(() => f.bridge.dispose());
+  await connect(f);
+  for (const deadline of [undefined, NaN, Infinity, mono]) {
+    assert.throws(() => f.bridge.beginReview({ ...f.review, monotonicExpiresAtMs: deadline }));
+  }
+  f.bridge.beginReview(f.review);
+  const held = f.bridge.request(f.request);
+  assert.equal(f.signs, 1);
+  wall = 900; mono = 5500; f.settle();
+  await assert.rejects(held, /WALLET_UNAUTHORIZED/);
+  assert.throws(() => f.bridge.beginReview(f.review));
+});
+
+test('a shorter wall budget also bounds monotonic signing time', async t => {
+  let wall = 1499, mono = 5000;
+  const f = fixture(() => wall, () => mono);
+  t.after(() => f.bridge.dispose());
+  await connect(f); f.bridge.beginReview(f.review);
+  mono++; wall = 1000;
   const result = f.bridge.request(f.request);
   if (f.signs) f.settle();
   await assert.rejects(result, /WALLET_UNAUTHORIZED/);

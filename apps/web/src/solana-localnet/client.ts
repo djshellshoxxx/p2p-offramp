@@ -82,7 +82,8 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
           if (!snapshot?.review || snapshot.review.id !== command.reviewId || reviewBlocked) throw Error();
           try { end = bridge.beginReview(snapshot.review); }
           catch (error) {
-            if (snapshot.review.action !== 'fund' || snapshot.review.expiresAtMs > Date.now()) throw error;
+            if (snapshot.review.action !== 'fund' || (snapshot.review.expiresAtMs > Date.now() &&
+                snapshot.review.monotonicExpiresAtMs > performance.timeOrigin + performance.now())) throw error;
             command = { type: 'funding.review.expire', reviewId: snapshot.review.id };
           }
         }

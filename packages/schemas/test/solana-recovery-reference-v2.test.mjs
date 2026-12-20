@@ -234,3 +234,14 @@ test('an explicitly migrated empty journal has no invented hint and retains comp
     totalJournalRecords: 1, unsupported: 1, items: [] });
   assert.deepEqual(await privateRecord(s), record); assert.equal(s.store.writes, writes);
 });
+
+test('a pending legacy signed cancellation outranks terminal hints in both journal versions', async t => {
+  const s = await setup(t), signed = { ...local(s, rows[1]), intentId: id(41), state: 'cancelled' };
+  const terminal = { ...local(s, rows[0]), intentId: id(42), state: 'cancelled', updatedAt: signed.updatedAt + 10000 };
+  await seed(s, [signed, terminal], 10);
+  const before = await privateRecord(s); ok(await s.journal.migrate(binding, 10));
+  const record = await privateRecord(s), page = project(record);
+  assert.deepEqual(page, project(before)); assert.equal(page.items[0].intentId, signed.intentId);
+  assert.equal(page.items[0].storedState, 'cancelled'); assert.equal(page.items[0].chainReference, signed.signature);
+  assertPrivateProjection(page, record);
+});

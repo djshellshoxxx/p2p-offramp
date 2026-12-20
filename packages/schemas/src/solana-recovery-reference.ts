@@ -199,7 +199,7 @@ function inspectEntries(input: unknown, binding: TradeBinding, revision: number)
   return entries.map(entry => entry.intent);
 }
 
-/** The sole open intent wins over all stored terminal labels; otherwise latest update, then greatest intent id. */
+/** Prefer open intents, then unresolved legacy signatures, then the most recently updated terminal record. */
 export function decodeSolanaJournalRecoveryHint(payload: unknown, schemaVersion: number = 1): SolanaJournalRecoveryHint {
   let bytes: Uint8Array | undefined;
   try {
@@ -222,7 +222,8 @@ export function decodeSolanaJournalRecoveryHint(payload: unknown, schemaVersion:
     const open = records.filter(record => record.open);
     if (open.length > 1) return invalid();
     if (open.length === 1) return open[0]!.hint;
-    return records.reduce((latest, current) => current.updatedAt > latest.updatedAt ||
+    const pending = records.filter(record => record.hint.storedState === 'cancelled' && record.hint.chainReference !== null);
+    return (pending.length ? pending : records).reduce((latest, current) => current.updatedAt > latest.updatedAt ||
       current.updatedAt === latest.updatedAt && current.hint.intentId > latest.hint.intentId ? current : latest).hint;
   } catch { return invalid(); }
   finally { bytes?.fill(0); }

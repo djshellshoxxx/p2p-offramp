@@ -19,6 +19,12 @@ const randomId = () => hex(crypto.getRandomValues(new Uint8Array(16)));
 // Older clients persisted signed cancellations. Their signatures can still land and require reconciliation.
 const displayState = (r: SolanaIntentRecord) => r.state === 'cancelled' && r.signature !== null ? 'signed' : r.state;
 const pending = (r: SolanaIntentRecord) => !['finalized', 'failed', 'dropped', 'cancelled'].includes(displayState(r));
+// A finalized signature can be observed after the first escrow read even at the same slot.
+// Require the native reader to validate that effect before exposing any further actions.
+function needsPostReconcileRead(previous: readonly SolanaIntentRecord[], intents: readonly SolanaIntentRecord[], slot: string) {
+  return intents.some(r => r.outcome !== null && (BigInt(r.outcome.slot) > BigInt(slot) ||
+    r.state === 'finalized' && !previous.some(p => p.intentId === r.intentId && p.state === 'finalized')));
+}
 /** Mirror the journal's replacement selection without turning a stale UI choice into a storage conflict. */
 function intentSelectionAllowed(records: readonly SolanaIntentRecord[], action: string, rebuildOf?: string): boolean {
   const successors = new Set(records.map(record => record.replacementOf).filter(id => id !== null));
@@ -98,6 +104,12 @@ export class SolanaRecoveryController {
   }
   #now = () => (this.#options.now ?? Date.now)();
   #mono = () => (this.#options.monotonicNow ?? (() => performance.now()))();
+  #reviewDeadlines() {
+    return { expiresAtMs: this.#now() + REVIEW_MS, monotonicExpiresAtMs: performance.timeOrigin + this.#mono() + REVIEW_MS };
+  }
+  #reviewFresh(review: SolanaReview): boolean {
+    return this.#now() < review.expiresAtMs && performance.timeOrigin + this.#mono() < review.monotonicExpiresAtMs;
+  }
   #current(epoch = this.#epoch): boolean {
     const now = this.#mono();
     if (!Number.isFinite(now) || now < this.#lastMono || this.#session && now >= this.#deadline) { this.#drop(); return false; }
@@ -260,8 +272,9 @@ export class SolanaRecoveryController {
           ? value(await client.reconcile(trade.bound))
           : trade.intents;
         this.#guard(epoch);
+        const recheck = needsPostReconcileRead(trade.intents, intents, read.live.height);
         trade.intents = intents;
-        if (intents.some(r => r.outcome !== null && BigInt(r.outcome.slot) > BigInt(read.live.height))) {
+        if (recheck) {
           read = value(await client.read(trade.bound)); this.#guard(epoch);
           if (!read.escrow || read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
         }
@@ -369,8 +382,19 @@ export class SolanaRecoveryController {
     if ([...this.#trades.values()].some(trade => trade.bound.escrow.address === proposal.bound!.escrow.address)) return;
     let read: SolanaEscrowSnapshot;
     try {
+      // Restored proposals can share a PDA. Probe before recovery so a mismatched proposal cannot
+      // block promotion of the actual funded terms. Keep all recovery and write conflicts fatal.
+      if ([...this.#proposals.values()].some(p => p !== proposal &&
+          p.bound?.escrow.address === proposal.bound!.escrow.address)) {
+        const probe = await client.read(proposal.bound); this.#guard(epoch);
+        if (!probe.ok && probe.error.code === 'CONFLICT') {
+          value(await this.#vault.assertFresh(this.#session!.sessionId, this.#abort.signal)); this.#guard(epoch);
+          return;
+        }
+        value(probe);
+      }
       const retained = this.#review;
-      const liveReview = retained && retained.public.expiresAtMs > this.#now() &&
+      const liveReview = retained && this.#reviewFresh(retained.public) &&
         retained.kind === 'funding' && retained.owner.proposal === proposal && this.#ownsFunding(retained.owner);
       if (!liveReview) {
         state.intents = value(await client.recover(proposal.bound)); this.#guard(epoch);
@@ -383,8 +407,9 @@ export class SolanaRecoveryController {
         ? value(await client.reconcile(proposal.bound))
         : state.intents;
       this.#guard(epoch);
+      const recheck = needsPostReconcileRead(state.intents, intents, read.live.height);
       state.intents = intents;
-      if (intents.some(r => r.outcome !== null && BigInt(r.outcome.slot) > BigInt(read.live.height))) {
+      if (recheck) {
         read = value(await client.read(proposal.bound)); this.#guard(epoch);
         if (read.escrow && read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
       }
@@ -438,7 +463,7 @@ export class SolanaRecoveryController {
       if (!this.#ownsFunding(owner)) fail('WALLET_REQUIRED');
       const projection = projectNativeFundingReview(owner.bound, prepared);
       const publicReview: SolanaReview = { id: randomId(), action: 'fund', proposalId: owner.proposalId,
-        expiresAtMs: this.#now() + REVIEW_MS, fields: fundingFields(projection),
+        ...this.#reviewDeadlines(), fields: fundingFields(projection),
         walletRequest: { method: 'signTransaction', account: owner.wallet.address, chain: 'solana:localnet',
           transaction: encodeBase64(unsignedTransaction(decodeBase64(prepared.message, 1644))) } };
       proposal.observation.intents = value(await owner.client.intents(owner.bound)); this.#guard(epoch);
@@ -507,7 +532,7 @@ export class SolanaRecoveryController {
       ['Rent top-up (lamports)', prepared.shape.action === 'payout' ? prepared.shape.rentTopUpLamports ?? '0' : '0'],
       ['Settlement', command.action === 'payout' ? 'Separate payout to the original recipient' : 'State change only; payout requires another review'],
     ].map(([label, value]) => ({ label: label!, value: value! }));
-    const publicReview: SolanaReview = { id: randomId(), action: command.action, expiresAtMs: this.#now() + REVIEW_MS, fields,
+    const publicReview: SolanaReview = { id: randomId(), action: command.action, ...this.#reviewDeadlines(), fields,
       walletRequest: { method: 'signTransaction', account: wallet.address, chain: 'solana:localnet',
         transaction: encodeBase64(unsignedTransaction(decodeBase64(prepared.message, 1644))) } };
     this.#review = { kind: 'recovery', public: publicReview, prepared, wallet, epoch, client: this.#native() };
@@ -521,7 +546,7 @@ export class SolanaRecoveryController {
       if (!this.#ownsFunding(review.owner)) fail('REVIEW_EXPIRED');
       this.#fundingProposal(review.owner.proposalId);
     }
-    if (review.public.expiresAtMs <= this.#now()) {
+    if (!this.#reviewFresh(review.public)) {
       await this.#cancel();
       fail('REVIEW_EXPIRED');
     }

@@ -459,3 +459,27 @@ test('parseReservationEntries and loadIntents reject array traps, extra properti
     generation: 2, intent: { ...rows[0], state: 'bogus' }, replaces: null,
   }], binding, 2));
 });
+
+test('migration must leave a terminal write for every unresolved signature', async t => {
+  const { binding, rows, trade } = await fixture();
+  for (const remaining of [0, 1, 2]) await t.test(String(remaining), async t => {
+    const s = await setup(t), revision = Number.MAX_SAFE_INTEGER - remaining - 3;
+    await seedV1(s, binding, [cancelled(s, rows[1], 1), local(s, rows[1], 2)], revision);
+    const env = setupClient('native', { journalFake: { journal: s.journal } });
+    t.after(() => env.client.dispose());
+    const before = await raw(s, binding), review = await env.client.prepareJournalMigration(env.trade);
+    if (remaining < 2) {
+      error(review, 'LIMIT_EXCEEDED');
+      await assert.rejects(migrateIntents(s.journal, trade, revision), e => e.code === 'LIMIT_EXCEEDED');
+      error(await s.journal.migrate(binding, revision), 'LIMIT_EXCEEDED');
+      assert.deepEqual(await raw(s, binding), before);
+    } else {
+      ok(await env.client.confirmJournalMigration(ok(review)));
+      env.cluster.advance(2); env.cluster.land(rows[1].signature); env.cluster.setEscrow({ state: 1 });
+      env.cluster.advance(1);
+      assert.deepEqual(ok(await env.client.reconcile(env.trade)).map(r => r.state), ['finalized', 'finalized']);
+      assert.equal(ok(await s.journal.read(binding)).revision, Number.MAX_SAFE_INTEGER);
+    }
+    assert.equal(env.cluster.sendCalls.length, 0);
+  });
+});

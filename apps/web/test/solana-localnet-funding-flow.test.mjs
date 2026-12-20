@@ -274,3 +274,15 @@ test('idle expiry between snapshot ownership checks keeps each projection cohere
   assert.equal(f.env.cluster.calls.length, calls); assert.equal(f.env.walletFake.calls.sign.length, 0);
   assert.equal(f.env.cluster.sent.length, 0); assert.equal((await records(f)).intents.length, 0);
 });
+
+test('worker confirmation rejects a funding review beyond its original monotonic deadline', async t => {
+  const f = await ready(t); let mono = 0;
+  f.setMonotonic(() => mono);
+  const review = success(await f.prepare()).snapshot.review;
+  mono = 30000;
+  const expired = await f.confirm(review);
+  assert.equal(expired.code, 'REVIEW_EXPIRED');
+  assert.equal(expired.snapshot.review, null);
+  assert.equal(f.env.walletFake.calls.sign.length, 0);
+  assert.equal(f.env.cluster.sendCalls.length, 0);
+});

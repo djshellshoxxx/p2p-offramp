@@ -18,7 +18,7 @@ import { fail, failureCode, hex } from './codec.ts';
 import {
   exactData, hasTerminalLabel, parseSolanaIntent, transitionIntent, UNKNOWN_ORIGIN, type SolanaIntentRecord,
 } from './intent.ts';
-import { admitIntent, admitIntentWithoutCapacity, MAX_INTENTS_PER_TRADE,
+import { admitIntent, admitIntentWithoutCapacity, checkMigrationCapacity, MAX_INTENTS_PER_TRADE,
   type SolanaJournalPort, type SolanaJournalSnapshot, type SolanaJournalSnapshotV2 } from './journal.ts';
 import { eligibleForRetirement, identityFromEntry, intentOrder, MAX_RESERVATION_REVISION, parseReservationEntries,
   parseReservationIdentity,
@@ -220,7 +220,7 @@ export class SolanaVaultJournal implements SolanaJournalPort {
     catch (error) { return Promise.resolve(refused(failureCode(error, 'INVALID_INPUT'))); }
     return this.#run(bound, signal, state => {
       if (state.version !== 1 || state.revision !== expected) return fail('CONFLICT');
-      if (state.revision > Number.MAX_SAFE_INTEGER - (state.records.length + 1)) return fail('LIMIT_EXCEEDED');
+      checkMigrationCapacity(state.revision, state.records);
       const references = new Map(state.records.map((intent, index) => [intent.intentId, Object.freeze({
         originProfileId: intent.originProfileId, intentId: intent.intentId, generation: state.revision + index + 1,
       })]));

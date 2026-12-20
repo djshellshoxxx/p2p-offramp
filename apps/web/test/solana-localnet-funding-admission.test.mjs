@@ -277,3 +277,18 @@ test('historical competing proposals both remain readable with collision flags a
   assert.ok(opened.snapshot.proposals.every(p => p.escrowConflict)); assert.equal(opened.snapshot.tradeCapacity.used, 2);
   assert.equal(f.env.cluster.calls.length, 0); assert.equal(f.env.walletFake.calls.sign.length, 0);
 });
+
+test('a competing proposal cannot prevent promotion of the true funded escrow', async t => {
+  const f = await fixture(t);
+  const make = changes => createSolanaFundingProposalRecord(json({ format: FORMAT, terms: { ...f.env.terms, ...changes } }),
+    f.config, f.id);
+  const wrong = await make({ amountBaseUnits: '123' }), right = await make({});
+  success(await f.seed([wrong.record, right.record]));
+  const refreshed = success(await f.controller.dispatch({ type: 'refresh' })).snapshot;
+  assert.equal(refreshed.profileId, f.id);
+  assert.equal(refreshed.trades.length, 1);
+  assert.equal(refreshed.trades[0].id, f.recovery.termsHash);
+  assert.equal(refreshed.proposals.filter(p => p.escrowConflict).length, 2);
+  assert.equal(refreshed.proposals.find(p => p.id === wrong.record.id).state, 'unverified');
+  assert.equal(f.env.cluster.sendCalls.length, 0); assert.equal(f.env.walletFake.calls.sign.length, 0);
+});

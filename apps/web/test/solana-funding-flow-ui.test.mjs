@@ -68,7 +68,7 @@ function documentFixture(t, rejectSigning) {
   const client = createSolanaRecoveryClient({ ReleaseEnabled: 0 }, wallet);
   t.after(() => { signRelease?.(); client.dispose(); for (const [k, descriptor] of globals) { if (descriptor) Object.defineProperty(globalThis, k, descriptor); else delete globalThis[k]; } });
   const walletRequest = { method: 'signTransaction', account: account.address, chain: 'solana:localnet', transaction: Buffer.from(new Uint8Array(100).fill(7)).toString('base64') };
-  const review = { id: 'e'.repeat(32), action: 'fund', proposalId: proposalView.id, fields: [], expiresAtMs: Date.now() + 30000, walletRequest };
+  const review = { id: 'e'.repeat(32), action: 'fund', proposalId: proposalView.id, fields: [], expiresAtMs: Date.now() + 30000, monotonicExpiresAtMs: performance.timeOrigin + performance.now() + 30000, walletRequest };
   let snapshot = { version: 1, phase: 'ready', profileIds: [PROFILE], profileId: PROFILE, wallet: { address: account.address, tradeId: TRADE },
     trades: [], proposals: [{ ...proposalView, bindingStatus: 'available', state: 'absent', recoveryRetained: false, escrowConflict: false, walletConnected: true }],
     tradeCapacity: { used: 1, limit: 8 }, review: null, error: null };

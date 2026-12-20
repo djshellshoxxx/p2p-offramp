@@ -157,7 +157,8 @@ for (const [label, action, escrowState, expectedState] of [
   });
 }
 
-test('reverse slot-advance race: finalized slot advancing between read and reconcile keeps snapshot in sync with finalized intent', async t => {
+for (const offset of [0, 1]) test('reconciliation supersedes an older escrow projection even when its successful ' +
+  'status slot differs from the pre-reconcile read by ' + offset, async t => {
   const f = await setupRaceController(t);
   const { signature } = await submitAction(f, 'release');
   const sendsAfterSubmit = f.env.cluster.sent.length;
@@ -175,7 +176,7 @@ test('reverse slot-advance race: finalized slot advancing between read and recon
       };
       cluster.advance(1);
       cluster.setEscrow({ state: 1 });
-      cluster.land(signature, { level: 'finalized', slot: landSlot + 1 });
+      cluster.land(signature, { level: 'finalized', slot: landSlot + offset });
       cluster.advance(1);
       return reply;
     }

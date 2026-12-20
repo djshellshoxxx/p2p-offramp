@@ -25,7 +25,7 @@ import { bindSolanaTrade, isBoundSolanaTrade, type BoundSolanaTrade, type Solana
 import { canonicalKey, decimalU64, fail, SolanaFailure } from './codec.ts';
 import { checkJournalObservation, effectVisible, exactData, isTerminal, type SolanaIntentRecord } from './intent.ts';
 import {
-  checkedProfileId, identityForRecord, loadIntents, migrateIntents, parseReservationIdentity,
+  checkMigrationCapacity, checkedProfileId, identityForRecord, loadIntents, migrateIntents, parseReservationIdentity,
   sameReservationIdentity, supportsJournalMigration, UncertainWrite, type LoadedIntents, type SolanaJournalPort,
   type SolanaReservationIdentity,
 } from './journal.ts';
@@ -460,17 +460,22 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
   async function reconcileAll(trade: BoundSolanaTrade): Promise<readonly SolanaIntentRecord[]> {
     const profile = checkedProfileId(journal);
     let loaded = await loadIntents(journal, trade), revision = loaded.revision;
-    for (const record of loaded.records) {
+    // A legacy journal may contain several unobserved signatures. Each earlier CAS in this
+    // pass also constrains the next read, even before the final full journal reload.
+    const observed = [...loaded.records];
+    for (const [index, record] of loaded.records.entries()) {
       if (isTerminal(record) || isLocalUnsigned(record, profile)) continue;
       const observation = await observeIntent(context, trade, record);
       if (observation.kind === 'landed' && observation.err === null) {
-        const snapshot = await read(trade, loaded.records);
+        const snapshot = await read(trade, observed);
         // Not yet visible to this finalized read: try again later. Visible but absent: the status was false.
         if (BigInt(snapshot.live.height) < BigInt(observation.slot)) continue;
         if (!snapshot.escrow || !effectVisible(record, snapshot.escrow.state, snapshot.escrow.paidOut))
           return fail('INTEGRITY_FAILURE');
       }
-      revision = (await applyObservation(context, trade, storedFrom(loaded, record, revision), observation)).revision;
+      const applied = await applyObservation(context, trade, storedFrom(loaded, record, revision), observation);
+      observed[index] = applied.record;
+      revision = applied.revision;
     }
     loaded = await loadIntents(journal, trade);
     return loaded.records;
@@ -485,7 +490,7 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
     if (checkedProfileId(journal) !== profileId) return fail('LOCKED');
     if (!supportsJournalMigration(journal)) return fail('UNSUPPORTED_VERSION');
     if (loaded.version !== 1) return fail('CONFLICT');
-    if (loaded.revision > Number.MAX_SAFE_INTEGER - (loaded.records.length + 1)) return fail('LIMIT_EXCEEDED');
+    checkMigrationCapacity(loaded.revision, loaded.records);
     const view = Object.freeze({ binding: Object.freeze({ ...trade.binding }), revision: loaded.revision,
       recordCount: loaded.records.length, fromVersion: 1, toVersion: 2, requiresUpgradedReader: true,
     }) as PreparedSolanaJournalMigration;
