@@ -1204,6 +1204,24 @@ test('F1 control: an omitted receipt with a consumed nonce and no escrow effect 
   } finally { close(env); }
 });
 
+test('F1: a visible escrow effect prevents dropping a known hash when the nonce appears unused', async () => {
+  const env = await setup();
+  try {
+    const prepared = val(await env.life.prepare(fund()));
+    const sent = val(await env.life.submit(prepared));
+    env.chain.drop(sent.hash);
+    env.chain.mine(policy.dropAfterBlocks);
+    env.chain.escrow[env.chain.escrow.length - 1] = 'funded';
+    const authorized = await omittingReceipts(env, sent.hash);
+    const result = await outcome(env, prepared.intentId);
+    assert.deepEqual([result.outcome, result.intent.state, result.intent.submission.hash, result.escrowState],
+      ['pending', 'pending', sent.hash, 'funded']);
+    assert.deepEqual(authorized, []);
+    assert.equal(env.journal.isTerminalVerified(prepared.intentId), false);
+    assert.equal(env.wallet.sends, 1);
+  } finally { close(env); }
+});
+
 test('F1: a linked successor alone cannot explain a visible effect without canonical proof', async () => {
   for (const dropped of [true, false]) {
     const env = await setup();
