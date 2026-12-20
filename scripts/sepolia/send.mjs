@@ -24,7 +24,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { EVM_DIR, forgeEnv, forgeKey, SEPOLIA, verifiedForgePath } from './lib.mjs';
+import { EVM_DIR, forgeEnv, forgeKey, KitError, SEPOLIA, verifiedForgePath } from './lib.mjs';
 
 const run = promisify(execFile);
 export class SendError extends Error {
@@ -75,6 +75,8 @@ export async function sendAsSeller({ env, rpc, call, seller, pollMs = 3000, maxP
     FOUNDRY_OFFLINE: 'true', FOUNDRY_BROADCAST: dir, CALL_TO: call.to, CALL_DATA: call.data, CALL_VALUE: BigInt(call.value).toString(), CALL_GAS: gas.toString() });
   try {
     const nonceBefore = BigInt(await rpc('eth_getTransactionCount', [seller, 'pending']));
+    // Recheck after the asynchronous RPC read, before handing any key to Forge.
+    if (await verifiedForgePath(env) !== forgePath) throw new KitError('TOOLCHAIN_MISMATCH');
     let forgeFailure;
     try {
       await run(forgePath, ['script', 'script/SendCall.s.sol:SendCall', '--rpc-url', 'sepolia', '--broadcast'], { cwd: EVM_DIR, env: childEnv, maxBuffer: 16 * 1024 * 1024 });

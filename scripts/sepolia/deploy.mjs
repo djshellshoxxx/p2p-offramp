@@ -49,6 +49,7 @@ function deployerAddress(keyHex) {
 export async function broadcastPreparedDeployment({ env, rpc, from, outDir, broadcastDir, deploymentId, runForge = run }) {
   const forgeBin = runForge === run ? await verifiedForgePath(env) : 'forge';
   const nonce = BigInt(await rpc('eth_getTransactionCount', [from, 'pending'])).toString();
+  if (runForge === run && await verifiedForgePath(env) !== forgeBin) throw new KitError('TOOLCHAIN_MISMATCH');
   const named = deploymentId === undefined ? {} : { deploymentId };
   const attempt = { format: 'p2p-offramp/deployment-attempt/v1', state: 'broadcast-unknown',
     chainId: SEPOLIA.chainId.toString(), from, nonce, tx: null, address: null, ...named, at: new Date().toISOString() };
