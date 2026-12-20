@@ -125,6 +125,183 @@ const outcome = async (env, intentId) => val(await env.life.reconcile(intentId))
 const close = env => { env.life.dispose(); env.journal.dispose(); env.vault.dispose(); };
 const never = () => new Promise(() => {});
 
+// A lost wallet reply leaves a durable marker and no hash. Reopen the journal with a reader
+// exposing the full inclusion fields returned by the native adapter. Recovery has no wallet.
+async function lostApproval(t) {
+  const env = await setup();
+  t.after(() => close(env));
+  const data = '0x095ea7b3' + ESCROW.slice(2).padStart(64, '0') + '1'.padStart(64, '0');
+  const prepared = val(await env.life.prepare(fund({ action: 'approve', call: { to: OTHER, data, value: '0' } })));
+  const { intentId } = prepared;
+  let hash;
+  env.wallet.onSend = async tx => {
+    hash = env.chain.broadcast(tx);
+    await env.life.walletChanged(null);
+    throw Error('reply invalidated');
+  };
+  err(await env.life.submit(prepared), 'BROADCAST_UNKNOWN');
+  err(await env.life.recoverApproval(intentId, hash), 'LOCKED');
+  env.life.dispose(); env.journal.dispose();
+  env.canonical = true;
+  env.journal = createLifecycleJournal({ vault: env.vault, session: env.session,
+    validateCanonical: () => env.canonical ? ok(undefined) : { ok: false, error: { code: 'INTEGRITY_FAILURE' } } });
+  const native = env.chain.reader();
+  const reader = {
+    ...native,
+    async receipt(hash) {
+      const body = val(await native.receipt(hash)), tx = env.chain.txs.get(hash);
+      return ok(body && { ...body, from: tx.from, to: tx.to, transactionIndex: '0' });
+    },
+    async transaction(hash) {
+      const tx = val(await native.transaction(hash));
+      return ok(tx?.blockNumber == null ? tx : { ...tx, blockHash: env.chain.blocks[Number(tx.blockNumber)].hash, transactionIndex: '0' });
+    },
+  };
+  const journal = { ...env.journal };
+  let calls = 0;
+  env.life = createEvmTxLifecycle({ journal, reader, policy, retry, wallet: async () => { calls++; throw Error('wallet unavailable'); } });
+  await env.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: 2 });
+  t.after(() => { assert.equal(calls, 0); assert.equal(env.wallet.sends, 1); });
+  const original = await stored(env, intentId);
+  assert.equal(original.state, 'broadcast-unknown'); assert.equal(original.submission.hash, null);
+  assert.notEqual(original.sendMarkedAt, null);
+  return { env, hash, intentId, original, reader, journal, writes: env.store.writes,
+    recover: signal => env.life.recoverApproval(intentId, hash, signal) };
+}
+
+test('approval recovery verifies an exact finalized transaction once after wallet invalidation and restart', async t => {
+  const { env, hash, intentId, original, recover, writes } = await lostApproval(t);
+  for (const malformed of [hash.toUpperCase(), hash + '\n', hash.slice(1), null]) {
+    err(await env.life.recoverApproval(intentId, malformed), 'INVALID_INPUT');
+  }
+  err(await recover(), 'INTEGRITY_FAILURE'); // still pending
+  env.chain.mine(2);
+  err(await recover(), 'INTEGRITY_FAILURE'); // not finalized
+  env.chain.finalized = 1;
+  err(await env.life.recoverApproval(intentId, h('unrelated')), 'INTEGRITY_FAILURE');
+  assert.deepEqual(await stored(env, intentId), original); assert.equal(env.store.writes, writes);
+  env.chain.mine(); env.chain.escrow[3] = 'funded'; // later escrow activity cannot prove or disprove the approval
+  const result = val(await recover());
+  assert.equal(result.outcome, 'finalized'); assert.equal(result.evidence, 'receipt'); assert.equal(result.escrowState, 'funded');
+  assert.equal(result.intent.state, 'finalized'); assert.equal(result.intent.submission.hash, hash);
+  assert.equal(result.intent.sendMarkedAt, original.sendMarkedAt); assert.equal(env.journal.isTerminalVerified(intentId), true);
+  assert.deepEqual(await stored(env, intentId), result.intent);
+  err(await recover(), 'INVALID_INPUT');
+  assert.equal(env.store.writes, writes + 1);
+});
+
+test('approval recovery requires both finality and the existing depth before recording a proven revert', async t => {
+  const { env, hash, intentId, original, recover, writes } = await lostApproval(t);
+  env.chain.mine(); env.chain.finalized = 1; env.chain.txs.get(hash).status = 'reverted';
+  err(await recover(), 'UNAVAILABLE');
+  assert.equal(env.store.writes, writes);
+  env.chain.mine();
+  const result = val(await recover());
+  assert.equal(result.outcome, 'reverted'); assert.equal(result.intent.state, 'failed');
+  assert.equal(result.intent.sendMarkedAt, original.sendMarkedAt); assert.equal(result.intent.submission.hash, hash);
+  assert.equal(env.journal.isTerminalVerified(intentId), true); assert.equal(env.store.writes, writes + 1);
+});
+
+test('approval recovery refuses missing or inconsistent native evidence without learning a hash', async t => {
+  const { env, reader, recover, intentId, original, writes } = await lostApproval(t);
+  env.chain.mine(3); env.chain.finalized = 2;
+  const native = { ...reader };
+  for (const [method, fields] of [
+    ['receipt', { from: OTHER, to: ESCROW, transactionHash: h('wrong'), blockHash: h('fork'), blockNumber: '2', status: 'unknown', transactionIndex: '1' }],
+    ['transaction', { hash: h('wrong'), from: OTHER, to: ESCROW, input: NOOP, value: '1', nonce: '1', blockNumber: null, blockHash: h('fork'), transactionIndex: '1' }],
+  ]) {
+    reader[method] = async () => ok(null);
+    err(await recover(), 'INTEGRITY_FAILURE');
+    for (const [field, changed] of Object.entries(fields)) {
+      for (const omit of [true, false]) {
+        reader[method] = async hash => {
+          const view = { ...val(await native[method](hash)) };
+          if (omit) delete view[field]; else view[field] = changed;
+          return ok(view);
+        };
+        err(await recover(), 'INTEGRITY_FAILURE');
+      }
+    }
+    reader[method] = native[method];
+  }
+  for (const overrides of [
+    { transactionCount: async () => ok('0') },
+    { blockHashAt: async number => number === '1' ? ok(h('fork')) : native.blockHashAt(number) },
+    { blockHashAt: async number => number === '2' ? ok(null) : native.blockHashAt(number) },
+    { blockHashAt: async number => number === '3' ? ok(h('moved')) : native.blockHashAt(number) },
+    { escrowObservation: async (...args) => ok({ ...val(await native.escrowObservation(...args)), state: 'funded' }) },
+  ]) {
+    Object.assign(reader, overrides);
+    err(await recover(), 'INTEGRITY_FAILURE');
+    Object.assign(reader, native);
+  }
+  assert.equal(env.store.writes, writes); assert.deepEqual(await stored(env, intentId), original);
+  assert.equal(env.journal.isTerminalVerified(intentId), false);
+});
+
+test('approval recovery checks eligibility, distinct native nonce ownership across aliases, and canonical validation', async t => {
+  const { env, journal, hash, original, recover, writes } = await lostApproval(t);
+  env.chain.mine(2); env.chain.finalized = 1;
+  const request = changes => JSON.stringify({ ...JSON.parse(original.preparedRequest), ...changes });
+  const submission = changes => ({ ...original.submission, ...changes });
+  for (const change of [
+    { version: 1 }, { sendMarkedAt: null }, { action: 'fund' }, { state: 'reorged' }, { expectedEscrowState: 'funded' },
+    { submission: submission({ hash: h('known') }) }, { submission: submission({ nonce: null }) },
+    { submission: submission({ nonce: '1' }) }, { preparedRequest: request({ value: '1' }) }, { preparedRequest: request({ preparedAtBlock: '1' }) },
+  ]) {
+    journal.list = async () => ok([{ ...original, ...change }]);
+    assert.equal((await recover()).ok, false);
+  }
+  const alias = { ...original, intentId: 'cd'.repeat(32), binding: { ...binding, networkId: 'other-alias' } };
+  for (const change of [
+    {}, { preparedRequest: 'invalid' }, { submission: submission({ nonce: '1' }) }, { submission: submission({ nonce: null }) },
+    { preparedRequest: request({ nonce: '1' }) }, { account: OTHER }, { preparedRequest: request({ from: OTHER }) },
+    { preparedRequest: request({ nonce: '1' }), submission: submission({ nonce: '1', hash }) },
+    { sendMarkedAt: null, state: 'failed', originProfileId: 'other' },
+  ]) {
+    journal.list = async () => ok([original, { ...alias, ...change }]);
+    err(await recover(), 'INTEGRITY_FAILURE');
+  }
+  journal.list = env.journal.list;
+  env.canonical = false;
+  assert.equal((await recover()).ok, false);
+  assert.equal(env.store.writes, writes);
+  env.canonical = true;
+  journal.list = async () => ok([original,
+    { ...alias, sendMarkedAt: null, state: 'failed' },
+    { ...alias, intentId: 'de'.repeat(32), preparedRequest: request({ chainId: '1' }), submission: submission({ nonce: null }) },
+    { ...alias, intentId: 'ef'.repeat(32), account: OTHER, preparedRequest: request({ from: OTHER }) },
+  ]);
+  assert.equal(val(await recover()).intent.submission.hash, hash);
+  assert.equal(env.store.writes, writes + 1);
+});
+
+test('approval recovery fences session, generation, cancellation, disposal and concurrent journal changes', async t => {
+  const { env, reader, journal, recover, writes } = await lostApproval(t);
+  env.chain.mine(2); env.chain.finalized = 1;
+  const connect = (generation, account = ACCOUNT, chainId = '31337') => env.life.walletChanged({ account, chainId, generation });
+  await connect(3, OTHER); err(await recover(), 'UNAUTHORIZED');
+  await connect(4, ACCOUNT, '1'); err(await recover(), 'WRONG_CHAIN');
+  await connect(5);
+  const native = { ...reader };
+  reader.chainId = async () => ok('1'); err(await recover(), 'WRONG_CHAIN');
+  reader.chainId = native.chainId;
+  const cancel = new AbortController();
+  reader.transaction = async hash => { cancel.abort(); return native.transaction(hash); };
+  err(await recover(cancel.signal), 'CANCELLED');
+  reader.transaction = async hash => { await connect(6); return native.transaction(hash); };
+  err(await recover(), 'CANCELLED');
+  reader.transaction = async hash => {
+    journal.currentRevision = () => env.journal.currentRevision() + 1;
+    return native.transaction(hash);
+  };
+  err(await recover(), 'CONFLICT');
+  journal.currentRevision = env.journal.currentRevision;
+  reader.transaction = async hash => { env.life.dispose(); return native.transaction(hash); };
+  assert.equal((await recover()).ok, false); err(await recover(), 'LOCKED');
+  assert.equal(env.store.writes, writes);
+});
+
 test('unknown-broadcast reconciliation keeps the finalized hash when asking for its escrow effect', async () => {
   const env=await setup();
   try {
