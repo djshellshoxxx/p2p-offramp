@@ -67,6 +67,16 @@ export function TradeTermsReview({ review, nowSeconds, source }: TradeTermsRevie
     <p className="helper">{t.intro}</p>
     <p className={source === 'synthetic-sample' ? 'warning' : 'helper'}>{source === 'synthetic-sample' ? t.sourceSynthetic : source === 'saved-review' ? t.sourceSaved : source === 'local-draft' ? t.sourceDraft : t.sourceFile}</p>
     <TradeSummary review={review} nowSeconds={nowSeconds} />
+    <section className="warning" aria-labelledby="settlement-risk-title"><h3 id="settlement-risk-title">{t.riskTitle}</h3><p>{t.risk}</p></section>
+    <section className="warning" aria-labelledby="payment-safety-title">
+      <h3 id="payment-safety-title">{t.paymentSafetyTitle}</h3>
+      <ul className="check-list">
+        <li>{t.paymentSafetyReview}</li>
+        <li>{t.paymentSafetyPayee}</li>
+        <li>{t.paymentSafetyReceipt}</li>
+        <li>{t.paymentSafetyReversal}</li>
+      </ul>
+    </section>
     <h3>{summaryMessages.exactTitle}</h3>
     <p className="helper">{t.addressHelp}</p>
     <dl className="terms">
@@ -86,20 +96,24 @@ export function TradeTermsReview({ review, nowSeconds, source }: TradeTermsRevie
       <dt>{t.network}</dt><dd>{review.network.id}</dd>
       <dt>{t.chainId}</dt><dd>{review.network.chainId}</dd>
       <dt>{t.environment}</dt><dd>{review.network.environment}</dd>
-      <dt>{t.deployment}</dt><dd>{review.deployment.id}</dd>
       <dt>{t.contract}</dt><dd><Address value={review.deployment.address} /></dd>
-      <dt>{t.orderId}</dt><dd><code className="exact"><bdi dir="ltr">{review.orderId}</bdi></code></dd>
-      <dt>{t.revision}</dt><dd>{review.revision}</dd>
-      <dt>{t.sellerNonce}</dt><dd><code className="exact"><bdi dir="ltr">{review.sellerNonce}</bdi></code></dd>
     </dl>
     <p className="helper">{t.clockNote}</p>
-    <h3>{t.hashes}</h3>
-    <dl className="terms">
-      <dt>{t.agreementHash}</dt><dd><code className="exact"><bdi dir="ltr">{review.privateAgreementSha256}</bdi></code></dd>
-      <dt>{t.capabilitiesHash}</dt><dd><code className="exact"><bdi dir="ltr">{review.capabilitiesSha256}</bdi></code></dd>
-      <dt>{t.termsDigest}</dt><dd>{t.termsDigestUnavailable}</dd>
-    </dl>
-    <section className="warning" aria-labelledby="settlement-risk-title"><h3 id="settlement-risk-title">{t.riskTitle}</h3><p>{t.risk}</p></section>
+    <details className="disclosure">
+      <summary>{t.technicalSummary}</summary>
+      <dl className="terms">
+        <dt>{t.deployment}</dt><dd>{review.deployment.id}</dd>
+        <dt>{t.orderId}</dt><dd><code className="exact"><bdi dir="ltr">{review.orderId}</bdi></code></dd>
+        <dt>{t.revision}</dt><dd>{review.revision}</dd>
+        <dt>{t.sellerNonce}</dt><dd><code className="exact"><bdi dir="ltr">{review.sellerNonce}</bdi></code></dd>
+      </dl>
+      <h3>{t.hashes}</h3>
+      <dl className="terms">
+        <dt>{t.agreementHash}</dt><dd><code className="exact"><bdi dir="ltr">{review.privateAgreementSha256}</bdi></code></dd>
+        <dt>{t.capabilitiesHash}</dt><dd><code className="exact"><bdi dir="ltr">{review.capabilitiesSha256}</bdi></code></dd>
+        <dt>{t.termsDigest}</dt><dd>{t.termsDigestUnavailable}</dd>
+      </dl>
+    </details>
     <section className="plain-section" aria-labelledby="blocked-title">
       <h3 id="blocked-title">{t.blockedTitle}</h3>
       <ul>

@@ -631,7 +631,7 @@ const definitions = {
     "tokenAddress": "Token contract",
     "amount": "Crypto amount",
     "fiat": "Fiat amount",
-    "instructions": "Payment instructions (from the counterparty, exactly as agreed)",
+    "instructions": "Payment instructions in these terms (unverified)",
     "instructionsEmpty": "None supplied.",
     "instructionsHidden": "Hidden: the text contains characters that can disguise its meaning. Ask the counterparty for plain text.",
     "mixedScript": "Warning: some words mix Latin with Cyrillic or Greek letters, which can imitate other words.",
@@ -649,7 +649,13 @@ const definitions = {
     "termsDigest": "Signed terms digest (EIP-712)",
     "termsDigestUnavailable": "Not computed in this build because signing is disabled.",
     "riskTitle": "Manual settlement risk",
-    "risk": "The seller releases crypto only after confirming fiat receipt. A dishonest seller can withhold release after you pay; at expiry the escrowed crypto refunds to the seller. This app cannot verify fiat payments or make them reversible.",
+    "risk": "Only the seller can release crypto to the buyer before expiry. If the seller withholds release, the buyer can lose the fiat payment. From expiry, anyone can request a refund of the crypto, but only to the seller. This app cannot verify or recover fiat payments.",
+    "paymentSafetyTitle": "Fiat payment safety checks",
+    "paymentSafetyReview": "Do not pay from this preview. It does not confirm that escrow is funded. Ignore pressure to change the amount, account or payment method.",
+    "paymentSafetyPayee": "If your bank offers Confirmation of Payee, check the recipient name. If it does not match the agreed details, do not pay.",
+    "paymentSafetyReceipt": "Before releasing crypto, check the amount, currency, recipient and payment status in your own account. Screenshots, receipts and emails can be faked.",
+    "paymentSafetyReversal": "A bank or card provider may reverse a payment after it appears in your account. A chargeback cannot undo a crypto release.",
+    "technicalSummary": "Technical details (deployment, order ID and integrity checks)",
     "blockedTitle": "Why these terms cannot be accepted here",
     "blockedTrading": "Trading, wallet connections, signing and funding are disabled in this build.",
     "blockedExpired": "The acceptance deadline has passed by this device’s clock.",
@@ -1068,6 +1074,7 @@ const contexts: Record<Group, string> = {
 };
 const docsAnchor = '00_PLANNING_AND_THREAT_MODELING/feature_0.12_product_completion/module_0.12.3_localization/spec-natural-language-localization-tooltips-and-accessibility.md';
 const critical = new Set(['shell.createConsent', 'shell.restoreConsent', 'shell.uncheckedHelp', 'shell.backupVerifyScope', 'shell.retentionConsent', 'shell.retentionLimits', 'shell.retentionRestoreWarning', 'trade.risk', 'recovery.unverified', 'recovery.private', 'diagnostics.privacy', 'privacy.policyRelaxConsent', 'privacy.policyUnknownCoverage', 'drafts.confirmAmounts', 'drafts.confirmIdentities', 'drafts.confirmEmptyInstructions', 'drafts.backupLimits', 'analytics.help', 'shell.shareAppHelp']);
+for (const key of ['trade.paymentSafetyReview', 'trade.paymentSafetyPayee', 'trade.paymentSafetyReceipt', 'trade.paymentSafetyReversal']) critical.add(key);
 for (const key of ['updates.consent', 'updates.recoveryRequired', 'updates.freshOrigin', 'updates.disabled', 'updates.acceptFailed']) critical.add(key);
 for (const key of ['guide.escrowLimits', 'guide.buyerRisk', 'guide.safetyReceipt', 'tradeSummary.priceRounded', 'tradeSummary.feesText', 'tradeStatus.paymentDoNotPay', 'tradeStatus.requirementBankReceipt', 'tradeStatus.nextCheckBankThenRelease', 'tradeStatus.nextDoNotPayContactSeller', 'tradeStatus.notAuthority', 'tradeStatus.nextTooLateToPay', 'tradeStatus.nextTooLateToFund', 'tradeStatus.nextCheckRefundReturnPayment', 'tradeStatus.stepStateNotChecked', 'tradeSummary.releaseUntilHelp']) critical.add(key);
 for (const key of ['qr.intro', 'qr.chainScope', 'qr.fingerprintHelp', 'qr.unauthenticated', 'qr.inviteOpen', 'qr.confirmed', 'qr.compareHelp', 'qr.match']) critical.add(key);

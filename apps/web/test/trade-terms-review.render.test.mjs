@@ -4,6 +4,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { TradeTermsReview, acceptanceExpired } from '../src/ui/trade/TradeTermsReview.tsx';
 import { tradeMessages as t } from '../src/ui/trade/trade-messages.ts';
+import { sourceCatalog } from '../src/ui/locale/en.ts';
 
 // Static DOM render of the real component (react-dom/server, .tsx loaded via scripts/test-support/register-tsx.mjs).
 // Values mirror the synthetic local scenario; they are regression inputs, not independent golden vectors.
@@ -34,6 +35,44 @@ test('disabled-trading banner, read-only intro and manual settlement risk always
   assert.ok(text(html).includes(t.blockedTrading));
   assert.ok(text(html).includes(t.termsDigestUnavailable));
   assert.doesNotMatch(html, /<button|<form|<input|href=/, 'review is display only: no actions');
+});
+
+test('one collapsed disclosure preserves exact identifiers without hiding the network, addresses or risks', () => {
+  const terms = review({ asset: { id: 'test-usd', kind: 'erc20', address: TOKEN, decimals: 6 } });
+  const html = render({ review: terms });
+  assert.equal((html.match(/<details\b/g) ?? []).length, 1);
+  const [details, inside] = html.match(/<details class="disclosure">([\s\S]*?)<\/details>/) ?? [];
+  assert.ok(inside?.startsWith(`<summary>${t.technicalSummary}</summary>`));
+  const outside = html.replace(details, '');
+  for (const value of [terms.orderId, terms.sellerNonce, terms.privateAgreementSha256, terms.capabilitiesSha256, t.termsDigestUnavailable]) {
+    assert.ok(inside.includes(value));
+    assert.ok(!outside.includes(value));
+  }
+  for (const value of [SELLER, BUYER, TOKEN, CONTRACT, terms.network.chainId, terms.network.id, terms.network.environment,
+    t.risk, t.paymentSafetyTitle, t.paymentSafetyReview, t.paymentSafetyPayee, t.paymentSafetyReceipt, t.paymentSafetyReversal]) {
+    assert.ok(text(outside).includes(value), value);
+  }
+});
+
+test('critical manual payment guidance precedes untrusted instructions, including expired and restored reviews', () => {
+  for (const source of ['file', 'synthetic-sample', 'saved-review', 'local-draft']) {
+    const terms = review();
+    const html = render({ source, review: terms, nowSeconds: terms.escrowExpirySeconds });
+    const body = text(html);
+    const instructions = body.indexOf(terms.agreement.paymentInstructions);
+    assert.match(html, /<section class="warning" aria-labelledby="payment-safety-title"><h3 id="payment-safety-title">Fiat payment safety checks<\/h3>/);
+    for (const key of ['risk', 'paymentSafetyReview', 'paymentSafetyPayee', 'paymentSafetyReceipt', 'paymentSafetyReversal']) {
+      assert.equal(sourceCatalog[`trade.${key}`].severity, 'critical');
+      const warning = body.indexOf(t[key]);
+      assert.ok(warning !== -1 && warning < instructions, key);
+    }
+  }
+  assert.match(t.risk, /only the seller.*before expiry/i);
+  assert.match(t.risk, /anyone.*refund.*only to the seller/i);
+  assert.match(t.paymentSafetyReview, /do not pay/i);
+  assert.match(t.paymentSafetyPayee, /Confirmation of Payee.*do not pay/i);
+  assert.match(t.paymentSafetyReceipt, /own account.*screenshots/i);
+  assert.match(t.paymentSafetyReversal, /chargeback/i);
 });
 
 test('exact amounts: native 18 decimals, ERC-20 6 decimals, uint256 maximum, fiat minor units', () => {
