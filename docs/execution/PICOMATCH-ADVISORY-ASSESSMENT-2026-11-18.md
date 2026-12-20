@@ -1,6 +1,33 @@
 # Picomatch dependency advisory assessment — 2026-11-18
 
-## Result and decision
+## Withdrawal and dated evidence
+
+GitHub [withdrew GHSA-fc5q-39xc-vjpf](https://github.com/advisories/GHSA-fc5q-39xc-vjpf)
+on 18 November 2026 at 15:38:56 UTC. The five High findings below were a historical
+scanner result. The advisory was withdrawn upstream without changing the lockfile.
+
+[PR #312 at `60105cfb`](https://github.com/djshellshoxxx/p2p-offramp/commit/60105cfba455552648be0e78ac5e251ed76251fe) recorded two follow-up checks.
+
+- On 18 November 2026 Pacific, `main` at `91ee6991d4527bba0e76b048a76e65ed7693c5a1`
+  reported zero findings in both `npm audit --json` and `npm audit --omit=dev --json`.
+  The registry was `https://registry.npmjs.org/`. Both installed and latest Picomatch were `4.0.7`.
+- On 9 December 2026 UTC, `main` at `296e07f417d6546ca4c40599214e33fcb6157350`
+  reported zero production findings across 8 production dependencies (102 total).
+  The full audit reported zero Picomatch findings and two High development-only
+  findings for `viem@2.57.10` and its `ws@8.21.0` dependency. Both were excluded
+  from the browser bundles. The Solana lockfile then used `ctutils@0.4.8` and
+  `crypto-bigint@0.7.11`. See the [November qualification record](../engineering/DEPENDENCY_QUALIFICATION_20261119.md).
+
+On 20 December 2026, the [integration candidate](../engineering/CORE_INTEGRATION_20261220.md)
+at `e104254b8324dbf5e2624de9ac764c1beaa0f88e` had a root `ws` override of `8.23.2`
+and exactly one `ws` lockfile entry, development-only `8.23.2`. The first fixed
+8.x version for [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)
+is `8.23.0`. This comparison checks the pinned version only. Consult the candidate
+checks for dependency evidence.
+
+## Historical result and decision before withdrawal
+
+The original 18 November assessment and its reproduction follow unchanged.
 
 **The complete dependency audit remains open: five high-severity package findings trace to one Picomatch advisory. There is no compatible released Picomatch fix to pin as of 2026-11-18.** A bounded local reproduction confirms excessive matching time in the locked package and through Vite's exported `createFilter` API. The affected packages are development tools, and none appears in the inspected default, demo, or localnet browser document/Worker module graphs.
 
