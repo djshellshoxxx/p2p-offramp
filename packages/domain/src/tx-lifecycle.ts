@@ -126,9 +126,6 @@ class LifecycleFailure extends Error {
   constructor(code: CoreErrorCode, readOnly = false) { super('EVM transaction lifecycle step unavailable.'); this.code = code; this.readOnly = readOnly; }
 }
 const stop = (code: CoreErrorCode): never => { throw new LifecycleFailure(code); };
-// Only the observation is retryable. A caller preparing a transaction unwraps the error at its
-// own boundary, so this never asks it to replay a preparation, journal write or wallet operation.
-const movingTip = (): never => { throw new LifecycleFailure('UNAVAILABLE', true); };
 function unwrap<T>(result: CoreResult<T>): T { if (result.ok) return result.value; return stop(result.error.code); }
 const lower = (value: string): string => value.toLowerCase();
 const isUint256Decimal = (value: unknown): value is string => typeof value === 'string' && DECIMAL.test(value) && BigInt(value) < U256_LIMIT;
@@ -514,7 +511,11 @@ class EvmLifecycle implements EvmTxLifecycle {
       if (typeof intentId !== 'string') return stop('INVALID_INPUT');
       const signal = external ?? new AbortController().signal;
       let intent = await this.#find(intentId, signal);
-      if (this.#abandonedCandidate(intent)) intent = await this.#expirePrepared(intent, signal) ?? intent;
+      // Expiring a preparation can already commit a journal write. Only pure observations may
+      // request a retry. A surrounding prepare also unwraps the error at its own boundary.
+      const abandoned = this.#abandonedCandidate(intent);
+      if (abandoned) intent = await this.#expirePrepared(intent, signal) ?? intent;
+      const movingTip = (): never => { throw new LifecycleFailure('UNAVAILABLE', !abandoned); };
       const done = (outcome: EvmOutcome, value: Intent, escrowState: EscrowState | null, evidence: EvmReconciliation['evidence']): EvmReconciliation =>
         Object.freeze({ outcome, intent: value, escrowState, evidence });
       const settledOutcome = OUTCOME_OF[intent.state];
@@ -683,7 +684,7 @@ class EvmLifecycle implements EvmTxLifecycle {
           if (path?.reusesNonce && expired && pendingCount > nonce && successor !== undefined &&
               successor.submission.chain === 'evm' && successor.submission.nonce === intent.submission.nonce &&
               (identicalHash ? inPool?.blockNumber === null :
-                inPool === null && await this.#pendingSuccessorInPool(successor, account, nonce, latestNumber, read))) {
+                inPool === null && await this.#pendingSuccessorInPool(successor, account, nonce, latestNumber, read, movingTip))) {
             outcome = 'dropped';
           } else {
             outcome = inPool === null && pendingCount <= nonce && expired ? 'dropped' : 'pending';
@@ -752,7 +753,7 @@ class EvmLifecycle implements EvmTxLifecycle {
     return { request, receipt };
   }
   async #pendingSuccessorInPool(successor: Intent, account: string, nonce: bigint, latestNumber: bigint,
-    read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>): Promise<boolean> {
+    read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>, movingTip: () => never): Promise<boolean> {
     if (successor.submission.chain !== 'evm' || successor.submission.nonce === null || !isUint256Decimal(successor.submission.nonce) ||
       BigInt(successor.submission.nonce) !== nonce) return false;
     let req: EvmPreparedRequest;

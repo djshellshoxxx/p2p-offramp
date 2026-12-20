@@ -1217,3 +1217,27 @@ test('a moving escrow anchor defers drop verification while a real journal confl
     assert.equal(env.wallet.sends, 1);
   } finally { close(env); }
 });
+
+test('expiration of a restored preparation consumes retry permission before a later tip change', async () => {
+  const env = await setup();
+  try {
+    const first = val(await env.life.prepare(fund()));
+    await start(env);
+    env.chain.mine(policy.dropAfterBlocks);
+    const native = env.chain.reader();
+    const reader = { ...native, async escrowObservation(...args) {
+      const result = await native.escrowObservation(...args);
+      env.chain.mine();
+      return result;
+    } };
+    env.life.dispose();
+    env.life = createEvmTxLifecycle({ journal: env.journal, reader, wallet: env.wallet.request, policy, retry });
+    const before = env.store.writes;
+    const result = err(await env.life.reconcile(first.intentId), 'UNAVAILABLE');
+    assert.equal((await stored(env, first.intentId)).state, 'failed');
+    assert.equal(env.store.writes, before + 1, 'the abandoned preparation was already cancelled');
+    assert.equal(result.retryable, false, 'an invocation that writes is never automatically retried');
+    assert.equal(env.journal.isTerminalVerified(first.intentId), false);
+    assert.equal(env.wallet.sends, 0);
+  } finally { close(env); }
+});
