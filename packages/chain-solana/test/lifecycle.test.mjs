@@ -51,6 +51,18 @@ test('happy-path-marker-before-send-and-reconcile', async () => {
   assert.equal(sendCount(env), 1);
 });
 
+test('a direct release rechecks eligibility after the wallet returns a late signature', async () => {
+  const env = setupClient('native', { wallet: { output: wire => {
+    env.cluster.advance(1, 3_300);
+    return [{ signedTransaction: wire }];
+  } } });
+  error(await env.client.release(env.trade, await connected(env, 'seller')), 'EXPIRED');
+  assert.equal(env.walletFake.calls.sign.length, 1);
+  assert.equal(onlyRecord(env).state, 'signed');
+  assert.equal(onlyRecord(env).sendMarkedAt, null);
+  assert.equal(sendCount(env), 0);
+});
+
 test('crash-after-sign-before-marker', async () => {
   const env = setupClient('native', {
     journal: { hooks: { before: record => (record.state === 'sendMarked' ? 'throw' : undefined) } },
