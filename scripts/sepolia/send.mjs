@@ -24,7 +24,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { EVM_DIR, forgeEnv, forgeKey, SEPOLIA } from './lib.mjs';
+import { EVM_DIR, forgeEnv, forgeKey, SEPOLIA, verifiedForgePath } from './lib.mjs';
 
 const run = promisify(execFile);
 export class SendError extends Error {
@@ -68,14 +68,16 @@ export async function sendAsSeller({ env, rpc, call, seller, pollMs = 3000, maxP
   catch (error) { if (error?.code === 'RPC_ERROR_3') fail('SIMULATION_REVERTED'); throw error; } // JSON-RPC 3 = execution reverted
   const gas = estimate + estimate / 5n + 10_000n;
   if (gas > 2_000_000n) fail('GAS_LIMIT_UNREASONABLE');
+  const forgePath = await verifiedForgePath(env);
+  const sellerKey = sellerKeyEnv(env);
   const dir = broadcastDir ?? await mkdtemp(resolve(tmpdir(), 'p2p-sepolia-send-'));
-  const childEnv = forgeEnv(env, { SEPOLIA_SELLER_PRIVATE_KEY: sellerKeyEnv(env),
+  const childEnv = forgeEnv(env, { SEPOLIA_SELLER_PRIVATE_KEY: sellerKey,
     FOUNDRY_OFFLINE: 'true', FOUNDRY_BROADCAST: dir, CALL_TO: call.to, CALL_DATA: call.data, CALL_VALUE: BigInt(call.value).toString(), CALL_GAS: gas.toString() });
   try {
     const nonceBefore = BigInt(await rpc('eth_getTransactionCount', [seller, 'pending']));
     let forgeFailure;
     try {
-      await run('forge', ['script', 'script/SendCall.s.sol:SendCall', '--rpc-url', 'sepolia', '--broadcast'], { cwd: EVM_DIR, env: childEnv, maxBuffer: 16 * 1024 * 1024 });
+      await run(forgePath, ['script', 'script/SendCall.s.sol:SendCall', '--rpc-url', 'sepolia', '--broadcast'], { cwd: EVM_DIR, env: childEnv, maxBuffer: 16 * 1024 * 1024 });
     } catch (error) { forgeFailure = `${error?.stdout ?? ''}\n${error?.stderr ?? ''}`; } // Forge output may echo RPC details: matched, never relayed
     finally { await clearForgeCache('SendCall.s.sol'); }
     const sent = await recordedTransactions(dir, 'SendCall.s.sol');
