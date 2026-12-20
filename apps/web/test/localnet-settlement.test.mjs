@@ -52,3 +52,14 @@ test('unrelated token, contradictory events, incorrect amount and extra document
   assert.throws(() => parseLocalnetCommand({ ...command, data: '0x12345678' }));
   assert.throws(() => parseLocalnetCommand({ ...command, hash: '0x12' }));
 });
+
+test('repeat checks agree on the immutable exit and permit shared credit changes only on a later anchor', () => {
+  const prior = settlementView(trade, proof);
+  for (const change of [
+    { transactionHash: '0x' + '1'.repeat(64) }, { blockHash: '0x' + '2'.repeat(64) }, { height: '78' },
+    { feeWei: '13' }, { logs: [release] }, { aggregateCredit: '0' }, { anchor: { ...proof.anchor, hash: '0x' + '3'.repeat(64) } },
+  ]) assert.throws(() => settlementView(trade, { ...proof, ...change }, prior));
+  assert.deepEqual(settlementView(trade, proof, prior), prior);
+  const next = { ...proof, aggregateCredit: '0', anchor: { height: '124', hash: '0x' + '4'.repeat(64) } };
+  assert.equal(settlementView(trade, next, prior).aggregateCredit, '0');
+});

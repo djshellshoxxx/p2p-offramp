@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
 import type { LocalnetTradeView } from './protocol.ts';
 
 export function SettlementReceipt({ trade, busy, check }: {
@@ -10,26 +11,27 @@ export function SettlementReceipt({ trade, busy, check }: {
   const known = trade.intents.find(intent => intent.action === action && intent.state === 'finalized' && intent.hash);
   const hash = entered ?? known?.hash ?? '';
   const receipt = trade.settlement?.hash === hash ? trade.settlement : null;
-  return <section aria-label="Settlement receipt">
-    <h4>Settlement receipt</h4>
-    <p>Escrow finality alone does not prove delivery or irreversible bank payment. Check the {action} transaction against this trade.</p>
+  return <section aria-label={t.receiptTitle}>
+    <h4>{t.receiptTitle}</h4>
+    <p>{t.receiptScope}</p>
     <form onSubmit={event => { event.preventDefault(); check(hash); }}>
-      <label htmlFor={`receipt-${trade.id}`}>{action === 'release' ? 'Release' : 'Refund'} transaction hash</label>
+      <label htmlFor={`receipt-${trade.id}`}>{action === 'release' ? t.receiptReleaseHash : t.receiptRefundHash}</label>
       <input id={`receipt-${trade.id}`} autoComplete="off" spellCheck={false} maxLength={66} value={hash}
         placeholder="0x…" onChange={event => setEntered(event.target.value.trim().toLowerCase())} />
-      <button disabled={busy || !/^0x[0-9a-f]{64}$/.test(hash)}>Check finalized receipt</button>
+      <button disabled={busy || !/^0x[0-9a-f]{64}$/.test(hash)}>{t.receiptCheck}</button>
     </form>
     {receipt ? <div role="status" data-testid="settlement-receipt">
       <dl className="localnet-facts">
-        <dt>Finalized {action}</dt><dd><code>{receipt.hash}</code></dd>
-        <dt>Inclusion block</dt><dd>{receipt.block} · <code>{receipt.blockHash}</code></dd>
-        <dt>Principal</dt><dd>{trade.amountBaseUnits} base units · {trade.assetId}</dd>
-        <dt>Recipient</dt><dd><code>{receipt.recipient}</code></dd>
-        <dt>Execution gas fee</dt><dd>{receipt.feeWei} wei paid by <code>{receipt.payer}</code></dd>
-        <dt>Original payout</dt><dd>{receipt.deferred ? 'Deferred credit recorded. Check withdrawal history.' : 'No deferred credit reported in this receipt.'}</dd>
-        <dt>Recipient credit across all trades in this asset</dt><dd>{receipt.aggregateCredit} base units at finalized block {receipt.observedBlock} · <code>{receipt.observedHash}</code></dd>
+        <dt>{action === 'release' ? t.receiptRelease : t.receiptRefund}</dt><dd><code>{receipt.hash}</code></dd>
+        <dt>{t.receiptBlock}</dt><dd>{receipt.block} · <code>{receipt.blockHash}</code></dd>
+        <dt>{t.receiptPrincipal}</dt><dd>{trade.amountBaseUnits} {t.receiptUnits} · {trade.assetId}</dd>
+        <dt>{t.receiptRecipient}</dt><dd><code>{receipt.recipient}</code></dd>
+        <dt>{t.receiptFee}</dt><dd>{receipt.feeWei} {t.receiptFeePayer} <code>{receipt.payer}</code></dd>
+        <dt>{t.receiptPayout}</dt><dd>{receipt.deferred ? t.receiptDeferred : t.receiptDirect}</dd>
+        <dt>{t.receiptAggregate}</dt>
+        <dd>{receipt.aggregateCredit} {t.receiptUnits} {t.receiptAtBlock} {receipt.observedBlock} · <code>{receipt.observedHash}</code></dd>
       </dl>
-      <p>This shared balance cannot tell you whether this specific payout has been withdrawn. Check the recipient wallet independently.</p>
-    </div> : <p className="helper">Payout and fee details unverified. Use the transaction hash from your wallet or ask the other party for it.</p>}
+      <p>{t.receiptCreditWarning}</p>
+    </div> : <p className="helper">{t.receiptUnverified}</p>}
   </section>;
 }

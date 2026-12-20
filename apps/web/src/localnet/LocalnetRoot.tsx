@@ -315,6 +315,7 @@ export function LocalnetRoot() {
     <p className="lead">Separate buyer and seller profiles, private terms, and an external wallet for every signature and transaction.</p>
     {startup && <p role="status">{startup}</p>}
     {error === 'NEGOTIATION_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The negotiation ended here. The relay did not confirm delivery, so your peer may still see it as open.</p>
+      : error === 'RECEIPT_UNVERIFIED' ? <p className="notice error" role="alert">{t.receiptFailed}</p>
       : error && <p className="notice error" role="alert">The operation was refused: <code>{error}</code>. Review the current profile, wallet, and trade state before trying again.</p>}
     {snapshot && config && <>
       <section className="localnet-status" aria-label="Current session" data-profile-id={snapshot.profileId ?? ''}>
@@ -343,8 +344,13 @@ export function LocalnetRoot() {
 
 /** Every trade gets its own display-only status card, derived from the session list and the clock at render time. */
 function TradeList({ snapshot, busy, send, now }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send; now?: () => number }) {
-  return <section aria-labelledby="trades-title"><h2 id="trades-title">Your trades</h2>{snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}{snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} status={
-    <LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now}
-      renderReceipt={() => <SettlementReceipt trade={trade} busy={busy} check={hash => { void send({ type: 'receipt.check', tradeId: trade.id, hash }); }} />} />
-  } />)}</section>;
+  return <section aria-labelledby="trades-title">
+    <h2 id="trades-title">Your trades</h2>
+    {snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}
+    {snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} status={
+      <LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now}
+        renderReceipt={() => <SettlementReceipt trade={trade} busy={busy}
+          check={hash => { void send({ type: 'receipt.check', tradeId: trade.id, hash }); }} />} />
+    } />)}
+  </section>;
 }

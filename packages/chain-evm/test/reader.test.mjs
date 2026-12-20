@@ -505,10 +505,15 @@ test('settlement evidence requires one coherent finalized execution, matching de
  const request={state:'released',hash:txhash,to:contract,data,creditData:'0x87654321',observed};
  const log={transactionHash:txhash,transactionIndex:'0x2',blockHash:finalized.hash,blockNumber:'0xa',removed:false,
    address:contract,data:'0x'+word(zero)+word(1000),topics:[hx('1')],logIndex:'0x4'};
- async function inspect({receipt,tx,changes,credit,prior=observed,at=observed,expected=wanted,encoded=terminal,verb='released'}={}) {
+ async function inspect({receipt,tx,changes,credit,priorFork,prior=observed,at=observed,expected=wanted,encoded=terminal,verb='released'}={}) {
+  let readsAtNine = 0;
+  const older = prior.height === '9' && priorFork !== 'late' ? {blockNumber:'0x9',blockHash:priorFork === 'hash' ? hx('9') : prior.hash} : {};
   const s=setup({options:{escrowLayouts:{[codehash]:'canonical-get-trade-v1'}},handle:i=>{
-   if(i.method==='eth_getTransactionReceipt')return {...nativeReceipt,transactionIndex:'0x2',logs:[{...log,...changes}],effectiveGasPrice:'0x2',gasUsed:'0x5208',...receipt};
-   if(i.method==='eth_getTransactionByHash')return {...nativeTx,transactionIndex:'0x2',chainId:'0x7a69',gas:'0x6000',gasPrice:'0x2',...tx};
+   if(i.method==='eth_getBlockByNumber' && i.params[0]==='0x9') return ++readsAtNine===1
+     ? {number:'0x9',hash:prior.hash,timestamp:'0x5a'}
+     : {number:'0x9',hash:older.blockHash,timestamp:priorFork==='time'?'0x5b':'0x5a'};
+   if(i.method==='eth_getTransactionReceipt')return {...nativeReceipt,...older,transactionIndex:'0x2',logs:[{...log,...older,...changes}],effectiveGasPrice:'0x2',gasUsed:'0x5208',...receipt};
+   if(i.method==='eth_getTransactionByHash')return {...nativeTx,...older,transactionIndex:'0x2',chainId:'0x7a69',gas:'0x6000',gasPrice:'0x2',...tx};
    if(i.method==='eth_call'){strictBlock(i.params[1]);return i.params[0].data===request.creditData?credit??'0x'+word(1700):encoded;}
   }});
   try {return await s.reader.settlement(binding,expected,{...request,observed:at,previous:prior,state:verb});}finally{s.reader.dispose();}
@@ -516,6 +521,9 @@ test('settlement evidence requires one coherent finalized execution, matching de
  const valid=ok(await inspect());
  assert.equal(valid.feeWei,'42000');assert.equal(valid.aggregateCredit,'1700');assert.equal(valid.payer,seller);
  assert.equal(valid.anchor.hash,observed.hash);assert.equal(valid.logs.length,1);
+ const prior={...observed,height:'9',hash:hx('8'),timestampSeconds:'90'};
+ ok(await inspect({prior}));
+ for(const priorFork of ['hash','time','late']) error(await inspect({prior,priorFork}),'INTEGRITY_FAILURE');
  const expired=terminal.replace(word(2000),word(100));
  const refund=terminal.replace(word(2),word(3));
  for(const patch of [

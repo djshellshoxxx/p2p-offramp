@@ -47,3 +47,16 @@ test('the escrow countdown uses chain time even when the device clock is ahead o
   const html = render(trade({ chainObservedAtMs: 1_700_050_000_000 }), 1_700_050_010_000);
   assert.match(html, /Escrow expiry, at the last chain read: 1 d remaining/);
 });
+
+test('receipt details require a resolved terminal trade and a current observation at render time', () => {
+  const renderReceipt = () => createElement('div', null, 'Verified receipt data');
+  const status = (patch, now = 1_000_010) => renderToStaticMarkup(createElement(LocalnetTradeStatus, {
+    trade: trade(patch), sessions, now: () => now, renderReceipt,
+  }));
+  for (const chainState of ['released', 'refunded']) {
+    assert.match(status({ chainState }), /Verified receipt data/);
+    assert.doesNotMatch(status({ chainState }, 1_060_000), /Verified receipt data/);
+    assert.doesNotMatch(status({ chainState, intents: [{ action: 'fund', state: 'reorged' }] }), /Verified receipt data/);
+  }
+  assert.doesNotMatch(status({ chainState: 'funded' }), /Verified receipt data/);
+});

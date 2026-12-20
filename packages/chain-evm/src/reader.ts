@@ -88,14 +88,21 @@ function counter(value: number): number { if (!Number.isSafeInteger(value) || va
 function header(input: unknown): { height: bigint; hash: string; timestamp: bigint } {
   return { height: quantity(own(input, 'number')), hash: hash(own(input, 'hash')), timestamp: quantity(own(input, 'timestamp')) };
 }
+function arraySize(input: unknown, limit: number): number {
+  if (!Array.isArray(input)) return fail();
+  const length = Object.getOwnPropertyDescriptor(input, 'length')?.value;
+  if (!Number.isSafeInteger(length) || length < 1 || length > limit) return fail();
+  return length;
+}
 // Snapshot the transaction-scoped fields before another provider call. Only bounded escrow events leave the reader.
 function executionDetail(receipt: unknown, tx: string, block: string, height: bigint, escrow: string) {
   const index = quantity(own(receipt,'transactionIndex')), gasUsed = quantity(own(receipt,'gasUsed'));
   const gasPrice = quantity(own(receipt,'effectiveGasPrice')), raw = own(receipt,'logs');
-  if (!gasUsed || gasUsed * gasPrice >= 1n << 256n || !Array.isArray(raw) || raw.length > 64) return fail();
+  const count = arraySize(raw, 64);
+  if (!gasUsed || gasUsed * gasPrice >= 1n << 256n) return fail();
   const logs = [];
   let last = -1n;
-  for (let i = 0; i < raw.length; i++) {
+  for (let i = 0; i < count; i++) {
     const log = Object.getOwnPropertyDescriptor(raw, String(i))?.value;
     const position = quantity(own(log,'logIndex'));
     if (position <= last || own(log,'removed') !== false || hash(own(log,'transactionHash')) !== tx ||
@@ -104,10 +111,10 @@ function executionDetail(receipt: unknown, tx: string, block: string, height: bi
     last = position;
     if (address(own(log,'address')) !== escrow) continue;
     const values = own(log,'topics'), data = own(log,'data');
-    if (logs.length >= 2 || !Array.isArray(values) || values.length < 1 || values.length > 4 ||
-        typeof data !== 'string' || !/^0x[0-9a-f]{128}$/.test(data)) return fail();
+    const topicCount = arraySize(values, 4);
+    if (logs.length >= 2 || typeof data !== 'string' || !/^0x[0-9a-f]{128}$/.test(data)) return fail();
     const topics: string[] = [];
-    for (let j = 0; j < values.length; j++) topics.push(hash(Object.getOwnPropertyDescriptor(values,String(j))?.value));
+    for (let j = 0; j < topicCount; j++) topics.push(hash(Object.getOwnPropertyDescriptor(values,String(j))?.value));
     logs.push(Object.freeze({address:escrow, topics:Object.freeze(topics), data}));
   }
   if (!logs.length) return fail();
@@ -311,14 +318,22 @@ export class EvmChainReader {
       await checkAnchor(minimum, minimumHash, minimumTime);
       if (priorHeight === minimum) {
         if (minimumHash !== priorHash || minimumTime !== priorTime) return fail();
-      } else await checkAnchor(priorHeight, priorHash, priorTime);
+      } else {
+        if (priorHeight < minimum ? priorTime > minimumTime : priorTime < minimumTime) return fail();
+        await checkAnchor(priorHeight, priorHash, priorTime);
+      }
       const escrow = await this.#escrowAt(binding,wanted,live,context);
       if (escrow.state !== state) return fail();
       const included = await this.#inclusion(context,live,transactionHash,state === 'released' ? wanted.seller : null,to,data,'0',undefined,true);
       if (!included || included.height > BigInt(live.anchor.height)) return fail('UNAVAILABLE');
       const { payer, blockHash, height, status, canonical, detail } = included;
-      if (status !== 1n || canonical.hash !== blockHash || !detail || height > minimum ||
-          canonical.timestamp > minimumTime || (height === minimum && (blockHash !== minimumHash || canonical.timestamp !== minimumTime)) ||
+      // Each earlier observation already showed the terminal state. An inclusion at that
+      // same height must name the very same block, even across different RPC backends.
+      const predates = (number: bigint, digest: string, time: bigint) => height < number
+        ? canonical.timestamp <= time
+        : height === number && blockHash === digest && canonical.timestamp === time;
+      if (status !== 1n || canonical.hash !== blockHash || !detail ||
+          !predates(minimum, minimumHash, minimumTime) || !predates(priorHeight, priorHash, priorTime) ||
           (canonical.timestamp < BigInt(wanted.expirySeconds)) !== (state === 'released')) return fail();
       const credit = await context.call('eth_call', [{to,data:creditData},live.stateAt]);
       if (typeof credit !== 'string' || !/^0x[0-9a-f]{64}$/.test(credit)) return fail();

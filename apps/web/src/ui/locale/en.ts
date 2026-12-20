@@ -658,6 +658,27 @@ const definitions = {
     "paymentSafetyPayee": "If your bank offers Confirmation of Payee, check the recipient name. If it does not match the agreed details, do not pay.",
     "paymentSafetyReceipt": "Before releasing crypto, check the amount, currency, recipient and payment status in your own account. Screenshots, receipts and emails can be faked.",
     "paymentSafetyReversal": "A bank or card provider may reverse a payment after it appears in your account. A chargeback cannot undo a crypto release.",
+    "receiptTitle": "Settlement receipt",
+    "receiptScope": "A finalized escrow does not prove that the recipient got the funds or that a bank payment is irreversible.",
+    "receiptReleaseHash": "Release transaction hash",
+    "receiptRefundHash": "Refund transaction hash",
+    "receiptCheck": "Check finalized receipt",
+    "receiptRelease": "Finalized release",
+    "receiptRefund": "Finalized refund",
+    "receiptBlock": "Inclusion block",
+    "receiptPrincipal": "Principal",
+    "receiptUnits": "base units",
+    "receiptRecipient": "Recipient",
+    "receiptFee": "Execution gas fee",
+    "receiptFeePayer": "wei paid by",
+    "receiptPayout": "Original payout",
+    "receiptDeferred": "Deferred credit recorded. Check withdrawal history.",
+    "receiptDirect": "No deferred credit reported in this receipt.",
+    "receiptAggregate": "Recipient credit across all trades in this asset",
+    "receiptAtBlock": "at finalized block",
+    "receiptCreditWarning": "The shared balance cannot tell you whether this payout has been withdrawn. Check the recipient wallet independently.",
+    "receiptUnverified": "Payout and fee details are unverified. Enter the transaction hash from your wallet or ask the other party for it.",
+    "receiptFailed": "Could not verify this receipt. Refresh the trade, resolve any pending transactions and check the hash against your wallet.",
     "technicalSummary": "Technical details (deployment, order ID and integrity checks)",
     "blockedTitle": "Why these terms cannot be accepted here",
     "blockedTrading": "Trading, wallet connections, signing and funding are disabled in this build.",
@@ -1078,6 +1099,7 @@ const contexts: Record<Group, string> = {
 const docsAnchor = '00_PLANNING_AND_THREAT_MODELING/feature_0.12_product_completion/module_0.12.3_localization/spec-natural-language-localization-tooltips-and-accessibility.md';
 const critical = new Set(['shell.createConsent', 'shell.restoreConsent', 'shell.uncheckedHelp', 'shell.backupVerifyScope', 'shell.retentionConsent', 'shell.retentionLimits', 'shell.retentionRestoreWarning', 'trade.risk', 'recovery.unverified', 'recovery.private', 'diagnostics.privacy', 'privacy.policyRelaxConsent', 'privacy.policyUnknownCoverage', 'drafts.confirmAmounts', 'drafts.confirmIdentities', 'drafts.confirmEmptyInstructions', 'drafts.backupLimits', 'analytics.help', 'shell.shareAppHelp']);
 for (const key of ['trade.manualTerms', 'trade.sellerRiskConsent', 'trade.buyerRiskConsent']) critical.add(key);
+for (const key of ['trade.receiptScope', 'trade.receiptCreditWarning', 'trade.receiptUnverified', 'trade.receiptFailed']) critical.add(key);
 for (const key of ['trade.paymentSafetyReview', 'trade.paymentSafetyPayee', 'trade.paymentSafetyReceipt', 'trade.paymentSafetyReversal']) critical.add(key);
 for (const key of ['updates.consent', 'updates.recoveryRequired', 'updates.freshOrigin', 'updates.disabled', 'updates.acceptFailed']) critical.add(key);
 for (const key of ['guide.escrowLimits', 'guide.buyerRisk', 'guide.safetyReceipt', 'tradeSummary.priceRounded', 'tradeSummary.feesText', 'tradeStatus.paymentDoNotPay', 'tradeStatus.requirementBankReceipt', 'tradeStatus.nextCheckBankThenRelease', 'tradeStatus.nextDoNotPayContactSeller', 'tradeStatus.notAuthority', 'tradeStatus.nextTooLateToPay', 'tradeStatus.nextTooLateToFund', 'tradeStatus.nextCheckRefundReturnPayment', 'tradeStatus.stepStateNotChecked', 'tradeSummary.releaseUntilHelp']) critical.add(key);

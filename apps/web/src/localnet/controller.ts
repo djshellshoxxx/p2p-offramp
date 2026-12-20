@@ -67,7 +67,9 @@ interface Trade {
   manualRiskAcknowledged: boolean;
   resumption: LocalnetTradeView['resumption'];
   state: LocalnetTradeView['chainState']; observedAt: number | null; chainTimestamp: string | null; tokenState: Erc20FundingState | null;
-  observedAnchor?: LiveAnchor; receiptAnchor?: LiveAnchor; settlement?: LocalnetTradeView['settlement']; tokenReadError: boolean; chat: DurableTradeChat;
+  observedAnchor?: LiveAnchor;
+  checkedReceipt?: { anchor: LiveAnchor; view: NonNullable<LocalnetTradeView['settlement']> };
+  settlement?: LocalnetTradeView['settlement']; tokenReadError: boolean; chat: DurableTradeChat;
   messages: LocalnetTradeView['chat'];
 }
 interface Review {
@@ -762,7 +764,12 @@ export class LocalnetController {
     const eligible = () => {
       const now = this.#now();
       return trade.observedAt !== null && now >= trade.observedAt && now - trade.observedAt < 60_000 &&
-        !this.#intents.some(intent => intent.binding.tradeId === id && pending(intent));
+        this.#intents.every(intent => {
+          if (intent.binding.tradeId !== id) return true;
+          if (pending(intent) || !this.#journal!.isTerminalVerified(intent.intentId)) return false;
+          if (intent.state !== 'finalized' || intent.action !== (state === 'released' ? 'release' : 'refund')) return true;
+          return intent.submission.chain === 'evm' && (intent.submission.hash === null || intent.submission.hash === hash);
+        });
     };
     if (!observed || !eligible()) return fail('RECEIPT_UNVERIFIED');
     if (state !== 'released' && state !== 'refunded') return fail('INVALID_INPUT');
@@ -771,12 +778,14 @@ export class LocalnetController {
     const { to, data } = (released ? buildRelease : buildRefund)(escrow, id);
     const creditData = buildPendingWithdrawals(escrow, released ? buyer : seller, token).data;
     const proof = await this.#native!.settlement(bindingOf(reviewed), expectedOf(reviewed),
-      { hash, state, to, data, creditData, observed, previous: trade.receiptAnchor ?? observed }, signal);
+      { hash, state, to, data, creditData, observed, previous: trade.checkedReceipt?.anchor ?? observed }, signal);
     this.#guard(epoch);
     if (!proof.ok || !eligible() || signal.aborted || observed !== trade.observedAnchor) return fail('RECEIPT_UNVERIFIED');
-    try { trade.settlement = settlementView({ id, state, escrow, seller, buyer, token, amount }, proof.value); }
-    catch { fail('RECEIPT_UNVERIFIED'); }
-    trade.receiptAnchor = proof.value.anchor;
+    try {
+      const view = settlementView({ id, state, escrow, seller, buyer, token, amount }, proof.value, trade.checkedReceipt?.view);
+      trade.checkedReceipt = { anchor: proof.value.anchor, view };
+      trade.settlement = view;
+    } catch { fail('RECEIPT_UNVERIFIED'); }
   }
   async #observe(trade: Trade): Promise<void> {
     trade.settlement = null;
