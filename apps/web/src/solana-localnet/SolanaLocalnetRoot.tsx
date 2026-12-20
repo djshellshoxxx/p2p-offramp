@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { MAX_BACKUP_BYTES } from '../../../../packages/schemas/index.ts';
 import { SOLANA_LOCALNET_BANNER, parseSolanaLocalnetConfig } from './config.ts';
+import { LockedBackup } from '../ui/LockedBackup.tsx';
 import { createSolanaRecoveryClient } from './client.ts';
 import { discoverSolanaWallets, type DiscoveredSolanaWallet } from './discovery.ts';
 import type { RecoveryAction, SolanaBrowserClient, SolanaCommand, SolanaRebuild, SolanaSnapshot, SolanaTradeView } from './protocol.ts';
@@ -25,6 +26,7 @@ export function SolanaLocalnetRoot() {
   const [riskChecks, setRiskChecks] = useState<Record<string, boolean>>({});
   const [received, setReceived] = useState<Record<string, boolean>>({}), [topUp, setTopUp] = useState<Record<string, string>>({});
   const busy = pending || snapshot?.phase === 'working', open = !!snapshot?.profileId;
+  const exportOnly = client.current?.exportOnly === true, privateControls = !!client.current && !exportOnly;
   const clearPrivate = () => {
     inputEpoch.current++; backupBytes.current?.fill(0); backupBytes.current = null;
     if (backupInput.current) backupInput.current.value = '';
@@ -46,7 +48,7 @@ export function SolanaLocalnetRoot() {
       if (!active.current || generation !== commandEpoch.current || client.current !== owned) return null;
       if (command.type === 'funding.proposal.import' && (!profileId || result.snapshot.profileId !== profileId || owned.snapshot()?.profileId !== profileId)) return null;
       if (!result.ok) setError(result.code);
-      else if (result.backupBytes) download(result.backupBytes);
+      else if (command.type === 'backup.export' && result.backupBytes) download(result.backupBytes);
       else if (command.type === 'recovery.export' && result.recoveryJson && profileId &&
         result.snapshot.profileId === profileId && owned.snapshot()?.profileId === profileId) {
         download(new TextEncoder().encode(result.recoveryJson), `solana-escrow-${command.tradeId}.recovery.json`, 'application/json');
@@ -81,22 +83,23 @@ export function SolanaLocalnetRoot() {
     document.addEventListener('visibilitychange', hide);
     return () => { active.current = false; commandEpoch.current++; clearPrivate(); stop(); document.removeEventListener('visibilitychange', hide); client.current?.dispose(); client.current = null; };
   }, []);
-  async function selectWallet() {
+  async function selectWallet(lockedOnly = false) {
     if (client.current) return;
     const selected = wallets.find(w => String(w.id) === choice);
-    if (!selected) { setError('Select a Wallet Standard wallet.'); return; }
+    if (!lockedOnly && !selected) { setError('Select a Wallet Standard wallet.'); return; }
     try {
       const config = await parseSolanaLocalnetConfig(__P2P_SOLANA_LOCALNET_CONFIG__);
       if (!active.current || client.current) return;
-      const created = createSolanaRecoveryClient(config, selected.wallet); client.current = created;
-      created.subscribe(next => { if (active.current) {
+      const created = createSolanaRecoveryClient(config, lockedOnly ? null : selected!.wallet); client.current = created;
+      created.subscribe(next => { if (active.current && client.current === created) {
         if (next.profileId === null || next.profileId !== observedProfile.current) clearPrivate();
         const scope = next.wallet ? next.wallet.tradeId + ':' + next.wallet.address : null;
         if (scope !== walletScope.current) { setReceived({}); setRiskChecks({}); }
         walletScope.current = scope; observedProfile.current = next.profileId; setSnapshot(next);
       } });
       await request({ type: 'status' });
-    } catch { setError('This wallet does not support localnet sign-only transactions and change notifications.'); }
+    } catch { setError(lockedOnly ? 'Locked backup export is unavailable.' :
+      'This wallet does not support localnet sign-only transactions and change notifications.'); }
   }
   async function prepare(trade: SolanaTradeView, action: RecoveryAction, rebuildOf?: SolanaRebuild) {
     const confirmed = received[trade.id] === true; setReceived({});
@@ -173,8 +176,20 @@ export function SolanaLocalnetRoot() {
     {!client.current && <section><h2>Choose your wallet</h2><div className="solana-field"><label htmlFor="solana-wallet-choice">Wallet Standard wallet</label><select id="solana-wallet-choice" value={choice} onChange={e => setChoice(e.target.value)}>
       <option value="">Select wallet</option>{wallets.map(w => <option key={w.id} value={String(w.id)}>{w.name}</option>)}</select></div>
       <button type="button" onClick={() => void selectWallet()}>Use selected wallet</button>
-      {!wallets.length && <p>No compatible wallet has registered with this page.</p>}</section>}
-    {client.current && <section><h2>Your encrypted recovery profile</h2>
+      {!wallets.length && <p>No compatible wallet has registered with this page.</p>}
+      <button type="button" onClick={() => void selectWallet(true)}>Export a locked backup without a wallet</button></section>}
+    {exportOnly && <section><h2>Locked backup export</h2>
+      <p>Only encrypted copies of profiles stored in this browser are available here. Choose a wallet to open or restore a profile.</p>
+      {!busy && !snapshot?.profileIds.length && !message && <p>No local profiles found.</p>}
+      <button disabled={busy} onClick={() => {
+        if (pendingRequest.current || !client.current?.exportOnly) return;
+        const previous = client.current; client.current = null; previous.dispose();
+        setSnapshot(null); setError(null); clearPrivate();
+      }}>Return to wallet selection</button>
+    </section>}
+    {!open && !!snapshot?.profileIds.length && <LockedBackup profiles={snapshot.profileIds} busy={busy}
+      send={async command => (await request(command)) ?? undefined} />}
+    {privateControls && <section><h2>Your encrypted recovery profile</h2>
       {!open ? <><div className="solana-field"><label htmlFor="solana-profile-choice">Profile</label><select id="solana-profile-choice" disabled={busy} value={profile} onChange={e => setProfile(e.target.value)}><option value="">Choose an existing profile</option>
         {snapshot?.profileIds.map(id => <option key={id} value={id}>{id}</option>)}</select></div>
         <label>Profile passphrase<input type="password" disabled={busy} value={passphrase} autoComplete="off" onChange={e => setPassphrase(e.target.value)} /></label>
@@ -184,7 +199,7 @@ export function SolanaLocalnetRoot() {
           <button disabled={busy} onClick={() => void request({ type: 'backup.export' })}>Export encrypted backup</button>
           <button disabled={blocked} onClick={() => void request({ type: 'refresh' })}>Refresh finalized state</button></div></>}
     </section>}
-    {client.current && !open && <section><h2>Restore an encrypted backup</h2>
+    {privateControls && !open && <section><h2>Restore an encrypted backup</h2>
       <label>Encrypted backup<input ref={backupInput} type="file" disabled={busy} onChange={e => readBackup(e.target.files?.[0])} /></label>
       <label>Backup passphrase<input type="password" disabled={busy} value={sourcePass} autoComplete="off" onChange={e => setSourcePass(e.target.value)} /></label>
       <label>New profile passphrase<input type="password" disabled={busy} value={newPass} autoComplete="off" onChange={e => setNewPass(e.target.value)} /></label>

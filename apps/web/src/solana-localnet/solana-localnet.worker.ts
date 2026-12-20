@@ -5,7 +5,7 @@ import { SolanaRecoveryController } from './controller.ts';
 import { wireBase64, wireBytes } from './wallet-bridge.ts';
 import type { SolanaWalletPort } from '../../../../packages/chain-solana/localnet.ts';
 import type { SolanaWalletRequest, SolanaWorkerInput, SolanaWorkerOutput } from './protocol.ts';
-const host = globalThis as unknown as { postMessage(value: SolanaWorkerOutput): void;
+const host = globalThis as unknown as { readonly name: string; postMessage(value: SolanaWorkerOutput): void;
   addEventListener(type: string, listener: (event: MessageEvent<unknown>) => void): void; close(): void };
 let closed = false, sequence = 0, lastCommand = 0;
 const jobs = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
@@ -37,7 +37,9 @@ const controller = parseSolanaLocalnetConfig(__P2P_SOLANA_LOCALNET_CONFIG__).the
   if (closed) throw Error('LOCKED');
   rpc = createSolanaLocalRpc(config.rpcUrl);
   sendRpc = createSolanaLocalSendRpc(config.rpcUrl);
-  active = new SolanaRecoveryController(config, wallet, rpc, sendRpc, { onSnapshot: snapshot => post({ kind: 'snapshot', snapshot }) });
+  active = new SolanaRecoveryController(config, wallet, rpc, sendRpc, {
+    exportOnly: host.name !== 'solana-localnet', onSnapshot: snapshot => post({ kind: 'snapshot', snapshot }),
+  });
   return active;
 });
 function stop(): void {

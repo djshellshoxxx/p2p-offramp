@@ -1,5 +1,5 @@
 /** Document owns only the external wallet and one-shot review grants. Secret profile operations live in the Worker. */
-import { parseMigrationReview } from './validation.ts';
+import { isLockedCommand, parseMigrationReview } from './validation.ts';
 import type { SolanaLocalnetConfig } from './config.ts';
 import { createSolanaWalletBridge, type BrowserSolanaWallet } from './wallet-bridge.ts';
 import type { SolanaBrowserClient, SolanaCommand, SolanaResult, SolanaSnapshot, SolanaWorkerInput, SolanaWorkerOutput } from './protocol.ts';
@@ -12,9 +12,11 @@ function isWalletRefusal(error: unknown): boolean {
   } catch { return false; }
 }
 
-export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet: BrowserSolanaWallet): SolanaBrowserClient {
+export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet: BrowserSolanaWallet | null): SolanaBrowserClient {
   if (config.ReleaseEnabled !== 0) throw Error('LOCAL_PROFILE_REQUIRED');
-  const worker = new Worker(new URL('./solana-localnet.worker.ts', import.meta.url), { type: 'module' });
+  const worker = wallet === null
+    ? new Worker(new URL('./solana-localnet.worker.ts', import.meta.url), { type: 'module', name: 'solana-locked-export' })
+    : new Worker(new URL('./solana-localnet.worker.ts', import.meta.url), { type: 'module', name: 'solana-localnet' });
   let closed = false, sequence = 0, epoch = 0, privateBlocked = true, walletBlocked = true, reviewBlocked = true;
   let snapshot: SolanaSnapshot | null = null;
   let migration: SolanaSnapshot['migrationReview'] = null;
@@ -25,7 +27,7 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
     profileId: null, wallet: null, trades: [], proposals: [], tradeCapacity: { used: 0, limit: 8 }, review: null, migrationReview: null, error });
   const post = (value: SolanaWorkerInput) => { if (!closed) worker.postMessage(value); };
   function notify(next: SolanaSnapshot): void {
-    if (next.profileId === null) { privateBlocked = true; profile = null; bridge.revoke(); }
+    if (next.profileId === null) { privateBlocked = true; profile = null; bridge?.revoke(); }
     if (next.profileId !== null && !privateBlocked && profile !== next.profileId) return;
     // Only a validated prepare reply may establish a display. Unsolicited snapshots can only retire it.
     if (privateBlocked || !migration || next.migrationReview?.id !== migration.id ||
@@ -41,15 +43,15 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
     const old = [...jobs.values()]; jobs.clear();
     for (const job of old) { clearTimeout(job.timer); job.end(); job.resolve({ ok: false, code: 'CANCELLED', snapshot: snapshot ?? blank() }); }
   }
-  let bridge: ReturnType<typeof createSolanaWalletBridge>;
-  try { bridge = createSolanaWalletBridge(wallet, () => {
+  let bridge: ReturnType<typeof createSolanaWalletBridge> | null;
+  try { bridge = wallet === null ? null : createSolanaWalletBridge(wallet, () => {
     epoch++; walletBlocked = true; reviewBlocked = true; migration = null;
     if (snapshot) notify({ ...snapshot, wallet: null, review: null });
     cancelJobs();
     post({ kind: 'wallet.changed' });
   }); } catch (error) { worker.terminate(); throw error; }
   function dispose(): void {
-    if (closed) return; closed = true; epoch++; privateBlocked = true; bridge.dispose();
+    if (closed) return; closed = true; epoch++; privateBlocked = true; bridge?.dispose();
     worker.removeEventListener('message', onMessage); worker.terminate(); globalThis.removeEventListener('pagehide', dispose);
     notify(blank('UNAVAILABLE')); cancelJobs(); listeners.clear();
   }
@@ -59,6 +61,7 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
     if (!message || typeof message !== 'object') { dispose(); return; }
     if (message.kind === 'snapshot') { notify(message.snapshot); return; }
     if (message.kind === 'wallet.request') {
+      if (!bridge) { post({ kind: 'wallet.result', id: message.id, ok: false }); return; }
       void bridge.request(message.request).then(value => post({ kind: 'wallet.result', id: message.id, ok: true, value }),
         error => post({ kind: 'wallet.result', id: message.id, ok: false,
           ...(isWalletRefusal(error) ? { code: 'USER_REJECTED' } : {}) })); return;
@@ -89,11 +92,16 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
   worker.addEventListener('message', onMessage); worker.addEventListener('messageerror', dispose); worker.addEventListener('error', dispose);
   globalThis.addEventListener('pagehide', dispose);
   return {
+    exportOnly: !bridge,
     request(command) {
       if (closed) return Promise.resolve({ ok: false, code: 'LOCKED', snapshot: blank() });
+      if (!bridge && !isLockedCommand(command.type))
+        return Promise.resolve({ ok: false, code: 'WALLET_REQUIRED', snapshot: snapshot ?? blank() });
+      if (!privateBlocked && command.type === 'backup.exportLocked')
+        return Promise.resolve({ ok: false, code: 'UNAUTHORIZED', snapshot: snapshot ?? blank() });
       const changesProfile = ['profile.create', 'profile.unlock', 'backup.restore', 'profile.lock'].includes(command.type);
-      if (privateBlocked && !changesProfile && command.type !== 'status') return Promise.resolve({ ok: false, code: 'LOCKED', snapshot: snapshot ?? blank() });
-      if (changesProfile) { epoch++; privateBlocked = true; walletBlocked = true; reviewBlocked = true; bridge.revoke(); notify(blank()); cancelJobs(); }
+      if (privateBlocked && !changesProfile && !isLockedCommand(command.type)) return Promise.resolve({ ok: false, code: 'LOCKED', snapshot: snapshot ?? blank() });
+      if (changesProfile) { epoch++; privateBlocked = true; walletBlocked = true; reviewBlocked = true; bridge?.revoke(); notify(blank()); cancelJobs(); }
       if (!changesProfile && (migration || [...jobs.values()].some(j => j.type.startsWith('journal.migration.'))) &&
           !['status', 'backup.export', 'journal.migration.confirm', 'journal.migration.cancel'].includes(command.type))
         return Promise.resolve({ ok: false, code: 'REVIEW_ACTIVE', snapshot: snapshot ?? blank() });
@@ -106,7 +114,7 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
         migration = null; notify({ ...snapshot, migrationReview: null });
         if (expired) return Promise.resolve({ ok: false, code: 'REVIEW_EXPIRED', snapshot });
       }
-      if (command.type === 'review.cancel') { epoch++; reviewBlocked = true; bridge.revoke(); cancelJobs(); }
+      if (command.type === 'review.cancel') { epoch++; reviewBlocked = true; bridge?.revoke(); cancelJobs(); }
       let end = () => {};
       try {
         if (command.type === 'wallet.connect' || command.type === 'funding.wallet.connect') {
@@ -115,10 +123,11 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
             : snapshot?.proposals.find(p => p.id === connect.proposalId);
           if (selected?.manualRiskAcknowledged !== true)
             return Promise.resolve({ ok: false, code: 'MANUAL_RISK_REQUIRED', snapshot: snapshot ?? blank() });
+          if (!bridge) throw Error();
           end = bridge.beginConnect();
         }
         if (command.type === 'review.confirm') {
-          if (!snapshot?.review || snapshot.review.id !== command.reviewId || reviewBlocked) throw Error();
+          if (!bridge || !snapshot?.review || snapshot.review.id !== command.reviewId || reviewBlocked) throw Error();
           const review = snapshot.review, tradeId = snapshot.wallet?.tradeId;
           const selected = review.action === 'fund' ? snapshot.proposals.find(p => p.id === review.proposalId)
             : snapshot.trades.find(t => t.id === tradeId);

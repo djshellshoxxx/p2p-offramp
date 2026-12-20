@@ -81,7 +81,7 @@ async function mounted(t) {
     SOLANA_LOCALNET_BANNER: 'Local fixture', __P2P_SOLANA_LOCALNET_CONFIG__: documentConfig,
     parseSolanaLocalnetConfig, createSolanaRecoveryClient(...args) { client = createSolanaRecoveryClient(...args); createdClient.resolve(); return client; },
     discoverSolanaWallets(onChange) { onChange([{ id: 1, name: wallet.name, wallet }]); return () => {}; },
-    React: { Fragment: 'fragment' }, jsx: (type, props, ...children) => ({ type, props: { ...props, children } }),
+    LockedBackup: 'locked-backup', React: { Fragment: 'fragment' }, jsx: (type, props, ...children) => ({ type, props: { ...props, children } }),
   };
   runInNewContext(`${emitted}\nglobalThis.Root = SolanaLocalnetRoot;`, context);
   const find = (node, predicate) => {

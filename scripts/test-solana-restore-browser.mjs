@@ -148,6 +148,7 @@ export async function runSolanaRestoreBrowser() {
           heldLockResult: !!held?.result, heldLockedSnapshot: !!held?.locked, heldFileRead: !!fileGate?.entered,
           buffers: buffers.map(buffer => ({ length: buffer.byteLength, zero: new Uint8Array(buffer).every(value => value === 0) })) }; },
       };
+      if (sessionStorage.getItem('fixture-wallet') === 'absent') return;
       const wallet = { name: 'Local restore-only wallet', version: '1.0.0', chains: ['solana:localnet'], accounts: [], features: {
         'standard:connect': { version: '1.0.0', async connect() { walletCalls++; throw Error('Wallet not allowed in profile diagnostic'); } },
         'standard:events': { version: '1.0.0', on() { return () => {}; } },
@@ -250,9 +251,39 @@ export async function runSolanaRestoreBrowser() {
       'journal.migration.cancel', 'manualRisk.acknowledge', 'journal.migration.prepare', 'journal.migration.confirm', 'backup.export',
       'profile.lock', 'backup.restore']);
     assert.equal(workers.length, 1); assert.ok(workers[0].includes('/assets/solana-localnet.worker-'));
+    // Same IndexedDB, freshly emitted page with no wallet installation. Download the
+    // original upgraded ciphertext, without opening the vault or touching the RPC.
+    await lock();
+    await page.evaluate(() => sessionStorage.setItem('fixture-wallet', 'absent'));
+    await page.reload();
+    await page.getByText('No compatible wallet has registered with this page.').waitFor();
+    await button('Export a locked backup without a wallet').click();
+    await page.getByText('Export a locked profile', { exact: true }).click(); await idle();
+    assert.equal(await profileId(), '');
+    assert.equal(await page.locator('input[type=password],input[type=file],textarea').count(), 0);
+    assert.equal(await button('Export public recovery JSON').count(), 0);
+    const download = button('Download unchecked encrypted backup');
+    assert.equal(await download.isDisabled(), true);
+    await page.getByLabel('Profile to export', { exact: true }).selectOption(sourceId);
+    assert.equal(await download.isDisabled(), true);
+    await page.getByText('Authentication not checked', { exact: true }).waitFor();
+    await page.locator('#locked-export-profile').locator('..').getByRole('checkbox').check();
+    const received = [];
+    page.on('download', file => received.push(file));
+    const locked = page.waitForEvent('download'); await download.click();
+    assert.deepEqual(await readFile(await (await locked).path()), exported); await idle();
+    assert.equal(await download.isDisabled(), true);
+    assert.deepEqual(await encryptedRow(page, sourceId), upgraded.row);
+    const restricted = await state();
+    assert.deepEqual(restricted.commands, ['status', 'backup.exportLocked']);
+    assert.equal(restricted.walletCalls, 0); assert.equal(restricted.walletRequests, 0);
+    assert.equal(workers.length, 2); assert.equal(workers[1], workers[0]);
+    await button('Return to wallet selection').click();
+    await button('Use selected wallet').waitFor();
+    assert.equal(received.length, 1); assert.equal(await profileId(), '');
     assert.deepEqual(unexpected, []); assert.deepEqual(failures, []);
     console.log(JSON.stringify({ ok: true, kind: 'SOLANA_RESTORE_ACK_BROWSER_DIAGNOSTIC', browser: await browser.version(),
-      actualEmittedApp: true, actualModuleWorker: true, encryptedIndexedDB: true, heldActualLockResponses: heldResponses,
+      lockedCiphertextWithoutWallet: true, actualEmittedApp: true, actualModuleWorker: true, encryptedIndexedDB: true, heldActualLockResponses: heldResponses,
       manualRiskAcknowledged: true, freshConsentRequiredAfterRestore: true, explicitJournalUpgrade: true, populatedV2FreshKeyRestore: true, freshProfileAndKey: true, staleFileBufferDiscarded: true, submittedDocumentBufferDiscarded: true,
       walletPrompts: 0, rpcRequests: 0, financialTransactions: 0, nativeChainQualified: false, ReleaseEnabled: 0,
       artifactSha256: createHash('sha256').update(JSON.stringify(evidence.assets)).digest('hex') }));

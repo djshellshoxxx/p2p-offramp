@@ -17,3 +17,6 @@
 .solana-risk h3 { margin: 0; }
 .solana-risk fieldset { min-width: 0; border: 1px solid #99754a; }
 .solana-risk legend { padding: 0 6px; font-weight: 700; }
+.solana-recovery details.panel { margin: 20px 0; padding: 16px; border: 1px solid #bac8ce; border-radius: 8px; }
+.solana-recovery details.panel summary { cursor: pointer; font-weight: 700; }
+.solana-recovery details.panel .checkbox-label { flex-direction: row; align-items: flex-start; }

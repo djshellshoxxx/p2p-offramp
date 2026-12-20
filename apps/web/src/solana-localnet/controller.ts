@@ -11,7 +11,7 @@ import { parseSolanaFundingProposal, createSolanaFundingProposalRecord, decodeSo
 import { riskKey, riskRecord, riskRecordId, validRiskRecord } from './manual-risk.ts';
 import type { SolanaLocalnetConfig } from './config.ts';
 import type { SolanaCommand, SolanaResult, SolanaReview, SolanaRiskAcknowledgement, SolanaMigrationReview, SolanaRebuild, SolanaSnapshot, SolanaTradeView, SolanaFundingProposalView } from './protocol.ts';
-import { fields, fail, parseMigrationReview, parseSolanaCommand, SolanaUiFailure } from './validation.ts';
+import { fields, fail, isLockedCommand, parseMigrationReview, parseSolanaCommand, SolanaUiFailure } from './validation.ts';
 
 const RECORD_FORMAT = 'p2p-offramp/solana-local-recovery/v1';
 const MAX_TRADES = 8, REVIEW_MS = 30000, IDLE_MS = 300000;
@@ -84,6 +84,7 @@ function fundingFields(view: ReturnType<typeof projectNativeFundingReview>): Sol
   ].map(([label, value]) => ({ label: label!, value: value! }));
 }
 export interface SolanaControllerOptions {
+  readonly exportOnly?: boolean;
   readonly store?: VaultStore; readonly onSnapshot?: (snapshot: SolanaSnapshot) => void;
   readonly now?: () => number; readonly monotonicNow?: () => number;
 }
@@ -679,6 +680,8 @@ export class SolanaRecoveryController {
     let command: SolanaCommand;
     try { command = parseSolanaCommand(input); } catch (error) { return { ok: false, code: error instanceof SolanaUiFailure ? error.code : 'INVALID_INPUT', snapshot: this.snapshot() }; }
     if (this.#closed) return { ok: false, code: 'LOCKED', snapshot: this.snapshot() };
+    if (this.#options.exportOnly && !isLockedCommand(command.type))
+      return { ok: false, code: 'WALLET_REQUIRED', snapshot: this.snapshot() };
     if (command.type === 'profile.lock') { this.#drop(); this.#emit(); return { ok: true, snapshot: this.snapshot() }; }
     if (command.type === 'status') {
       try { this.#profiles = value(await this.#vault.listProfiles()).profileIds; } catch { this.#error = 'STORAGE_UNAVAILABLE'; }
@@ -688,6 +691,15 @@ export class SolanaRecoveryController {
     if (this.#busy) return { ok: false, code: 'BUSY', snapshot: this.snapshot() };
     this.#busy = true; this.#error = null; this.#emit();
     try {
+      if (command.type === 'backup.exportLocked') {
+        // G03 allows only an explicit, unchecked copy of one known committed envelope.
+        if (this.#session || !this.#profiles.includes(command.profileId)) fail('UNAUTHORIZED');
+        const epoch = this.#epoch, signal = this.#abort.signal;
+        const backup = await this.#backup.exportWithStatus(command.profileId, signal);
+        if (signal.aborted || this.#closed || epoch !== this.#epoch || this.#session) fail('LOCKED');
+        this.#busy = false;
+        return { ok: true, snapshot: this.snapshot(), backupBytes: backup.bytes, backupAuthentication: backup.authentication };
+      }
       let extra: { backupBytes?: Uint8Array; recoveryJson?: string; restoredProfileId?: string } = {};
       if (command.type === 'profile.create' || command.type === 'profile.unlock' || command.type === 'backup.restore') {
         this.#drop(); const epoch = this.#epoch;

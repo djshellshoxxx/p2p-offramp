@@ -21,6 +21,7 @@ export type SolanaCommand =
   | { readonly type: 'status' | 'profile.lock' | 'refresh' | 'review.cancel' | 'backup.export' }
   | { readonly type: 'profile.create'; readonly passphrase: string }
   | { readonly type: 'profile.unlock'; readonly profileId: string; readonly passphrase: string }
+  | { readonly type: 'backup.exportLocked'; readonly profileId: string; readonly uncheckedAcknowledged: true }
   | { readonly type: 'backup.restore'; readonly bytes: Uint8Array; readonly sourcePassphrase: string; readonly destinationPassphrase: string }
   | { readonly type: 'funding.proposal.import'; readonly text: string }
   | { readonly type: 'funding.wallet.connect'; readonly proposalId: string }
@@ -76,9 +77,10 @@ export interface SolanaSnapshot {
   readonly trades: readonly SolanaTradeView[]; readonly review: SolanaReview | null; readonly error: string | null;
 }
 export type SolanaResult = { readonly ok: true; readonly snapshot: SolanaSnapshot; readonly backupBytes?: Uint8Array;
-  readonly recoveryJson?: string; readonly restoredProfileId?: string }
+  readonly backupAuthentication?: 'not-checked'; readonly recoveryJson?: string; readonly restoredProfileId?: string }
   | { readonly ok: false; readonly code: string; readonly snapshot: SolanaSnapshot };
 export interface SolanaBrowserClient {
+  readonly exportOnly: boolean;
   request(command: SolanaCommand): Promise<SolanaResult>;
   subscribe(listener: (snapshot: SolanaSnapshot) => void): () => void;
   snapshot(): SolanaSnapshot | null;

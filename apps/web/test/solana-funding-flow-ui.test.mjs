@@ -44,11 +44,11 @@ test('lock retires a held funding UI result and the original handler cannot dupl
   assert.equal(nodes(ui.render(), n => n.props.role === 'alert').some(n => words(n).includes('RETIRED_FUNDING_RESULT')), false);
 });
 
-function documentFixture(t, rejectSigning) {
+function documentFixture(t, rejectSigning, exportOnly = false) {
   let worker, changed, signRelease, signs = 0, connects = 0;
   class Worker {
     callbacks = new Map(); posted = [];
-    constructor() { worker = this; }
+    constructor(_url, options) { this.name = options.name; worker = this; }
     addEventListener(type, fn) { this.callbacks.set(type, fn); } removeEventListener(type) { this.callbacks.delete(type); }
     postMessage(message) { this.posted.push(structuredClone(message)); } terminate() {}
     emit(message) { this.callbacks.get('message')?.({ data: structuredClone(message) }); }
@@ -65,7 +65,7 @@ function documentFixture(t, rejectSigning) {
       await new Promise(resolve => { signRelease = resolve; }); return [{ signedTransaction: input.transaction }];
     } },
   } };
-  const client = createSolanaRecoveryClient({ ReleaseEnabled: 0 }, wallet);
+  const client = createSolanaRecoveryClient({ ReleaseEnabled: 0 }, exportOnly ? null : wallet);
   t.after(() => { signRelease?.(); client.dispose(); for (const [k, descriptor] of globals) { if (descriptor) Object.defineProperty(globalThis, k, descriptor); else delete globalThis[k]; } });
   const walletRequest = { method: 'signTransaction', account: account.address, chain: 'solana:localnet', transaction: Buffer.from(new Uint8Array(100).fill(7)).toString('base64') };
   const review = { id: 'e'.repeat(32), action: 'fund', proposalId: proposalView.id, fields: [], expiresAtMs: Date.now() + 30000, monotonicExpiresAtMs: performance.timeOrigin + performance.now() + 30000, walletRequest };
@@ -234,4 +234,27 @@ test('document refuses a wallet capability for selected terms with missing risk 
   assert.equal(denied.code, 'MANUAL_RISK_REQUIRED');
   f.worker.emit({ kind: 'wallet.request', id: 505, request: f.walletRequest }); await turn();
   assert.equal(f.worker.posted.at(-1).ok, false); assert.equal(f.signs, 0);
+});
+
+test('the no-wallet document refuses private commands and unsolicited prompt requests before any profile access', async t => {
+  const f = documentFixture(t, undefined, true);
+  assert.equal(f.client.exportOnly, true); assert.equal(f.worker.name, 'solana-locked-export');
+  for (const command of [{ type: 'profile.unlock', profileId: PROFILE, passphrase: 'controlled' },
+    { type: 'profile.create', passphrase: 'controlled' }, { type: 'backup.restore' }, { type: 'refresh' },
+    { type: 'wallet.connect', tradeId: TRADE }, { type: 'review.confirm', reviewId: f.review.id },
+    { type: 'recovery.export', tradeId: TRADE }, { type: 'backup.export' }]) {
+    assert.equal((await f.client.request(command)).code, 'WALLET_REQUIRED');
+  }
+  assert.deepEqual(f.worker.posted, []);
+  for (const request of [{ method: 'connect' }, f.walletRequest]) {
+    f.worker.emit({ kind: 'wallet.request', id: 101, request });
+    assert.deepEqual(f.worker.posted.at(-1), { kind: 'wallet.result', id: 101, ok: false });
+  }
+  const pending = f.client.request({ type: 'backup.exportLocked', profileId: PROFILE, uncheckedAcknowledged: true });
+  const id = f.worker.posted.at(-1).id;
+  const lock = f.client.request({ type: 'profile.lock' });
+  assert.equal((await pending).code, 'CANCELLED');
+  f.answer(id); f.answer(f.worker.posted.at(-1).id, { profileId: null, phase: 'locked' });
+  assert.equal((await lock).ok, true);
+  assert.equal(f.client.snapshot().profileId, null); assert.equal(f.connects + f.signs, 0);
 });

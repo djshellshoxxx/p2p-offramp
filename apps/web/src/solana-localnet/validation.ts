@@ -61,6 +61,9 @@ export function parseRiskAcknowledgement(input: unknown): SolanaRiskAcknowledgem
   return Object.freeze({ termsHash: id(raw.termsHash), role: raw.role, disclosureVersion: 'manual-v1',
     sellerWithholdingAcknowledged: true, railReversibilityAcknowledged: true, deadlineRiskAcknowledged: true });
 }
+export function isLockedCommand(type: SolanaCommand['type']): boolean {
+  return type === 'status' || type === 'profile.lock' || type === 'backup.exportLocked';
+}
 export function parseSolanaCommand(input: unknown): SolanaCommand {
   if (!input || typeof input !== 'object') return fail();
   let type: unknown;
@@ -76,6 +79,11 @@ export function parseSolanaCommand(input: unknown): SolanaCommand {
   if (type === 'profile.unlock') {
     const raw = fields(input, ['type', 'profileId', 'passphrase']);
     return { type, profileId: text(raw.profileId, 32, /^[0-9a-f]{32}$/), passphrase: text(raw.passphrase, 1024) };
+  }
+  if (type === 'backup.exportLocked') {
+    const raw = fields(input, ['type', 'profileId', 'uncheckedAcknowledged']);
+    if (raw.uncheckedAcknowledged !== true) return fail();
+    return { type, profileId: text(raw.profileId, 32, /^[0-9a-f]{32}$/), uncheckedAcknowledged: true };
   }
   if (type === 'backup.restore') {
     const raw = fields(input, ['type', 'bytes', 'sourcePassphrase', 'destinationPassphrase']);
