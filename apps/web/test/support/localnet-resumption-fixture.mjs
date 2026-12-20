@@ -1,5 +1,6 @@
 /** Real encrypted controllers and signed NIP-17 messages; in-memory relay/RPC only. No browser or chain claim. */
 import assert from 'node:assert/strict';
+import { confirmManualRisk } from '../../../../scripts/lib/localnet-manual-risk.mjs';
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { privateKeyToAccount } from 'viem/accounts';
@@ -136,12 +137,12 @@ export async function negotiate(w, { complete = true, offer = {}, ad = {} } = {}
   const sessionId = seller.snapshot.sessions[0].id;
   await seller.command({ type: 'session.select', sessionId });
   await seller.command({ type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits: '1000', fiatScale: 2, paymentInstructions: 'Synthetic confidential payment instructions', ...offer });
-  await seller.command({ type: 'review.confirm', reviewId: seller.snapshot.review.id });
+  await seller.command(confirmManualRisk(seller.snapshot.review, 'seller'));
   const id = seller.snapshot.trades[0].id;
   await until(() => buyer.snapshot.trades[0]?.peerAcceptance === 'seller-verified');
   if (complete) {
     await buyer.command({ type: 'review.prepare', action: 'accept', sessionId });
-    await buyer.command({ type: 'review.confirm', reviewId: buyer.snapshot.review.id });
+    await buyer.command(confirmManualRisk(buyer.snapshot.review, 'buyer'));
     await until(() => seller.snapshot.trades[0]?.peerAcceptance === 'both-verified');
   }
   return id;

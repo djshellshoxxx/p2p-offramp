@@ -1,5 +1,13 @@
 /** Purpose-bound localnet Worker messages. No raw vault read, secret export or generic wallet command exists. */
 export type LocalnetAction = 'offer' | 'accept' | 'approve' | 'fund' | 'release' | 'refund';
+export interface ManualRiskDisclosure {
+  readonly termsHash: string; readonly role: 'seller' | 'buyer'; readonly disclosureVersion: 'manual-v1';
+}
+export interface ManualRiskAcknowledgement extends ManualRiskDisclosure {
+  readonly sellerWithholdingAcknowledged: true;
+  readonly railReversibilityAcknowledged: true;
+  readonly deadlineRiskAcknowledged: true;
+}
 export type LocalnetCommand =
   | { readonly type: 'status' | 'profile.lock' | 'wallet.connect' | 'refresh' | 'review.cancel' | 'backup.export' }
   | { readonly type: 'profile.create'; readonly passphrase: string }
@@ -17,12 +25,14 @@ export type LocalnetCommand =
   | { readonly type: 'review.prepare'; readonly action: 'approve' | 'fund' | 'release' | 'refund'; readonly tradeId: string;
       /** Required only for release: the seller explicitly checked their bank account. Never inferred from chat. */
       readonly fiatReceiptConfirmed?: boolean }
-  | { readonly type: 'review.confirm'; readonly reviewId: string }
+  | { readonly type: 'review.confirm'; readonly reviewId: string; readonly manualRisk?: ManualRiskAcknowledgement }
   | { readonly type: 'chat.send'; readonly tradeId: string; readonly text: string };
 
 export interface LocalnetWalletRequest { readonly method: 'eth_signTypedData_v4' | 'eth_sendTransaction'; readonly params: readonly unknown[]; }
 export interface LocalnetReview {
   readonly id: string; readonly action: LocalnetAction; readonly expiresAtMs: number;
+  /** Always required for terms signatures. A legacy trade can renew missing consent during transaction review. */
+  readonly manualRisk: ManualRiskDisclosure | null;
   /** Worker and document have different performance time origins. Compare timeOrigin + now() in each. */
   readonly monotonicExpiresAtMs: number;
   readonly fields: readonly { readonly label: string; readonly value: string }[];
@@ -53,6 +63,8 @@ export interface LocalnetTradeView {
   readonly fiatCurrency: string; readonly fiatMinorUnits: string; readonly fiatScale: number; readonly paymentInstructions: string;
   readonly acceptBeforeSeconds: string; readonly escrowExpirySeconds: string;
   readonly peerAcceptance: string;
+  /** Display only. Neither a peer signature nor evidence of fiat receipt. */
+  readonly manualRiskAcknowledged: boolean;
   readonly resumption: 'not-required' | 'required' | 'ready' | 'unavailable' | 'blocked';
   readonly canResume: boolean;
   readonly chainState: 'absent' | 'funded' | 'released' | 'refunded' | null; readonly chainObservedAtMs: number | null;

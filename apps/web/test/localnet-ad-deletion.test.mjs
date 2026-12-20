@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { confirmManualRisk } from '../../../scripts/lib/localnet-manual-risk.mjs';
 import { world, until, memoryStore, PASS } from './support/localnet-resumption-fixture.mjs';
 import { LocalnetController } from '../src/localnet/controller.ts';
 import { createLocalnetWalletBridge } from '../src/localnet/wallet-bridge.ts';
@@ -396,7 +397,7 @@ test('seller review.confirm (offer) refuses ad withdrawn after review.prepare wi
   await publishSellerDeletion(w, publish, provider, ownAd.key);
   await until(() => !w.seller.snapshot.ads.some(ad => ad.key === ownAd.key), 'seller orderbook removes ad before confirm');
 
-  const confirmRes = await w.seller.command({ type: 'review.confirm', reviewId }, false);
+  const confirmRes = await w.seller.command(confirmManualRisk(w.seller.snapshot.review, 'seller'), false);
   assert.equal(confirmRes.code, 'AD_UNAVAILABLE', 'confirm refuses withdrawn offer before wallet prompt');
   assert.equal(w.seller.external.calls.length, callsBeforeConfirm, 'zero wallet RPC calls on withdrawn offer');
   assert.deepEqual(w.chain.counts, countsBeforeConfirm, 'zero wallet signatures or sends on withdrawn offer');

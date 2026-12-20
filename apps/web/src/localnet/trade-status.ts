@@ -46,5 +46,11 @@ export function localnetStatusInput(trade: LocalnetTradeView, sessions: readonly
   };
 }
 
-export const localnetTradeStatus = (trade: LocalnetTradeView, sessions: readonly LocalnetSessionView[], nowMs: number): TradeStatusView =>
-  deriveTradeStatus(localnetStatusInput(trade, sessions, nowMs));
+export function localnetTradeStatus(trade: LocalnetTradeView, sessions: readonly LocalnetSessionView[], nowMs: number): TradeStatusView {
+  const view = deriveTradeStatus(localnetStatusInput(trade, sessions, nowMs));
+  // Keep finalized evidence and deadlines visible. A legacy profile or unaccepted offer cannot invite payment.
+  if (view.paymentGuidance === 'follow-agreed-instructions' && trade.manualRiskAcknowledged !== true) {
+    return Object.freeze({ ...view, nextAction: 'refresh', paymentGuidance: 'do-not-pay', progress: null });
+  }
+  return view;
+}

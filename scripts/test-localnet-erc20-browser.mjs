@@ -134,6 +134,16 @@ try {
   await prepare(seller, first, 'Review funding'); await confirm(seller); await settled(seller, first, 'funded');
   assert.equal(chain.counts.sends, 3); assert.equal(await balance(chain.escrow), 2500n);
   assert.equal(await trade(seller, first).getByRole('button', { name: 'Review release', exact: true }).isEnabled(), false);
+  const bankCheck = trade(seller, first).getByRole('checkbox'), draft = trade(seller, first).getByLabel('Message to peer');
+  await draft.fill('Synthetic unsent message'); await bankCheck.check();
+  const beforeDisconnect = { ...chain.counts };
+  await seller.emit('disconnect', { code: 4900, message: 'Synthetic wallet disconnect before review' });
+  await bankCheck.waitFor({ state: 'hidden' });
+  assert.deepEqual(chain.counts, beforeDisconnect);
+  await connect(seller); await bankCheck.waitFor();
+  assert.equal(await bankCheck.isChecked(), false, 'a previous bank check cannot survive lost release eligibility');
+  assert.equal(await draft.inputValue(), 'Synthetic unsent message', 'the private chat draft survives wallet reconnection');
+  assert.equal(await trade(seller, first).getByRole('button', { name: 'Review release', exact: true }).isEnabled(), false);
   await trade(seller, first).getByRole('checkbox').check(); await prepare(seller, first, 'Review release'); await confirm(seller); await settled(seller, first, 'released');
   assert.equal(await balance(chain.accounts[1]), buyerBefore + 2500n); assert.equal(await balance(chain.escrow), 0n);
   pass('a separate funding review and explicit bank-receipt release pay the exact token principal to the bound buyer');

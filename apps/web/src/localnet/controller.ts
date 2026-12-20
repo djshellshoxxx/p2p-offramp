@@ -18,14 +18,21 @@ import { createRelayPool, createOrderBook, createAdEvent, AD_KIND, DELETION_KIND
 import { createTermsExchange, adBookKey, type TermsExchange, type SentMessage, type SessionView } from '../../../../packages/exchange/index.ts';
 import { createDurableTradeChat, encodeMessage, type DurableTradeChat } from '../../../../packages/messaging/index.ts';
 import type { LocalnetConfig } from './config.ts';
-import type { LocalnetCommand, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView } from './protocol.ts';
+import type { LocalnetCommand, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView, ManualRiskAcknowledgement, ManualRiskDisclosure } from './protocol.ts';
 import { createLocalnetRelayRoute, LOCALNET_RELAY_ENDPOINT } from './relay-route.ts';
 import { reviewedTermsRequest, reviewedTransactionRequest } from './review-requests.ts';
-import { LocalnetFailure, fail, fields, parseLocalnetCommand } from './validation.ts';
+import { LocalnetFailure, fail, fields, parseLocalnetCommand, parseManualRiskAcknowledgement } from './validation.ts';
 import { erc20FundingReady, nextErc20Approval, readErc20FundingState, type Erc20FundingState } from './erc20-funding.ts';
 
 const TRADE_FORMAT = 'p2p-offramp/localnet-private-trade/v1';
 const HISTORY_FORMAT = 'p2p-offramp/localnet-exchange-history/v1';
+const CONSENT_FORMAT = 'p2p-offramp/localnet-manual-risk/v1';
+interface ManualRiskConsent extends ManualRiskAcknowledgement {
+  readonly version: 1; readonly acceptedAtLocalMs: number;
+}
+async function consentId(termsHash: string, role: ManualRiskDisclosure['role']): Promise<string> {
+  return (await sha256Hex(new TextEncoder().encode(`${CONSENT_FORMAT}:${role}:${termsHash}`))).slice(0, 32);
+}
 const REVIEW_MS = 30_000, IDLE_MS = 5 * 60_000, MAX_TRADES = 8;
 const hex = (bytes: Uint8Array): string => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 const random = (length: number): string => hex(crypto.getRandomValues(new Uint8Array(length)));
@@ -57,6 +64,7 @@ function insideFundingWindow(reviewed: ReviewedEvmTerms, chainTimeSeconds: strin
 interface Trade {
   readonly recordId: string; readonly bytes: Uint8Array; readonly reviewed: ReviewedEvmTerms; readonly role: 'seller' | 'buyer';
   readonly counterparty: string; readonly restored: boolean; sessionId: string | null; acceptance: string;
+  manualRiskAcknowledged: boolean;
   resumption: LocalnetTradeView['resumption'];
   state: LocalnetTradeView['chainState']; observedAt: number | null; chainTimestamp: string | null; tokenState: Erc20FundingState | null;
   observedAnchor?: LiveAnchor; receiptAnchor?: LiveAnchor; settlement?: LocalnetTradeView['settlement']; tokenReadError: boolean; chat: DurableTradeChat;
@@ -159,6 +167,7 @@ export class LocalnetController {
         assetId: r.asset.id, amountBaseUnits: r.amountBaseUnits, fiatCurrency: r.agreement.fiatCurrency, fiatMinorUnits: r.agreement.fiatMinorUnits,
         fiatScale: r.agreement.fiatScale, paymentInstructions: r.agreement.paymentInstructions, acceptBeforeSeconds: r.acceptBeforeSeconds,
         escrowExpirySeconds: r.escrowExpirySeconds, peerAcceptance: trade.acceptance, resumption: trade.resumption,
+        manualRiskAcknowledged: trade.manualRiskAcknowledged,
         canResume: trade.restored && trade.sessionId === null && ownWallet && fresh && clear && fundingWindow && trade.state === 'absent',
         settlement: trade.settlement ?? null, chainState: trade.state, chainObservedAtMs: trade.observedAt, chainFresh: fresh, chainTimeSeconds: trade.chainTimestamp,
         intents: intents.map(intent => ({ id: intent.intentId, action: intent.action, state: intent.state, hash: intent.submission.chain === 'evm' ? intent.submission.hash : null })),
@@ -230,7 +239,7 @@ export class LocalnetController {
         }
         else if (command.type === 'session.cancel' || command.type === 'session.reject') await this.#endSession(command);
         else if (command.type === 'review.prepare') await this.#prepare(command);
-        else if (command.type === 'review.confirm') await this.#confirm(command.reviewId);
+        else if (command.type === 'review.confirm') await this.#confirm(command);
         else if (command.type === 'review.cancel') await this.#cancelReview();
         else if (command.type === 'refresh') await this.#refresh();
         else if (command.type === 'receipt.check') await this.#checkReceipt(command.tradeId, command.hash);
@@ -335,6 +344,35 @@ export class LocalnetController {
       onEvent: event => { if (!this.#current(epoch) || this.#inbox.length >= 64) return; this.#inbox.push(event); void this.#drain(); },
     }));
   }
+  /** Consent is local to this encrypted profile. Old or unreadable preferences never hide a funded trade. */
+  async #hasConsent(termsHash: string, role: Trade['role']): Promise<boolean> {
+    const epoch = this.#epoch, id = await consentId(termsHash, role); this.#guard(epoch);
+    const record = value(await this.#vault.read(this.#session!.sessionId, id)); this.#guard(epoch);
+    if (record?.kind !== 'preference' || record.schemaVersion !== 1) return false;
+    try {
+      const bytes = decodeBase64url(record.payload, 1, 1024);
+      try {
+        const { version, acceptedAtLocalMs, ...rest } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+        const ack = parseManualRiskAcknowledgement(rest);
+        return version === 1 && Number.isSafeInteger(acceptedAtLocalMs) && acceptedAtLocalMs >= 0 && ack.termsHash === termsHash && ack.role === role;
+      } finally { bytes.fill(0); }
+    } catch { return false; }
+  }
+  async #saveConsent(ack: ManualRiskAcknowledgement, guard: () => void): Promise<void> {
+    const acceptedAtLocalMs = this.#now();
+    if (!Number.isSafeInteger(acceptedAtLocalMs) || acceptedAtLocalMs < 0) fail('INVALID_INPUT');
+    const consent: ManualRiskConsent = { version: 1, ...ack, acceptedAtLocalMs };
+    const id = await consentId(ack.termsHash, ack.role); guard();
+    const sessionId = this.#session!.sessionId;
+    const previous = value(await this.#vault.read(sessionId, id)); guard();
+    if (previous && (previous.kind !== 'preference' || previous.schemaVersion !== 1)) fail('INTEGRITY_FAILURE');
+    const bytes = new TextEncoder().encode(JSON.stringify(consent));
+    try {
+      value(await this.#vault.commit(sessionId, this.#lease!.current()!.revision,
+        [{ op: 'put', record: { id, kind: 'preference', schemaVersion: 1, payload: encodeBase64url(bytes) } }], this.#operation.signal, guard));
+      guard();
+    } finally { bytes.fill(0); }
+  }
   async #loadTrades(): Promise<void> {
     const epoch = this.#epoch, records = value(await this.#vault.list(this.#session!.sessionId, 'trade')); this.#guard(epoch);
     for (const record of records) {
@@ -352,14 +390,15 @@ export class LocalnetController {
       try {
         const reviewed = value(await reviewTermsBytes(this.#config.registry, bytes)); this.#guard(epoch);
         if (!this.#supported(reviewed) || reviewed.unsupportedCapabilities.length || this.#trades.size >= MAX_TRADES || this.#trades.has(idOf(reviewed))) fail('INTEGRITY_FAILURE');
-        this.#trades.set(idOf(reviewed), this.#newTrade(record.id, bytes, reviewed, raw.role, raw.counterpartyPublicKey, null, true));
+        const id = idOf(reviewed), acknowledged = await this.#hasConsent(id, raw.role); this.#guard(epoch);
+        this.#trades.set(id, this.#newTrade(record.id, bytes, reviewed, raw.role, raw.counterpartyPublicKey, null, true, acknowledged));
       } finally { bytes.fill(0); }
     }
   }
-  #newTrade(recordId: string, bytes: Uint8Array, reviewed: ReviewedEvmTerms, role: 'seller' | 'buyer', counterparty: string, sessionId: string | null, restored: boolean): Trade {
+  #newTrade(recordId: string, bytes: Uint8Array, reviewed: ReviewedEvmTerms, role: 'seller' | 'buyer', counterparty: string, sessionId: string | null, restored: boolean, manualRiskAcknowledged: boolean): Trade {
     const chat = value(createDurableTradeChat({ vault: this.#vault, session: this.#session!, provider: this.#messaging,
       binding: bindingOf(reviewed), participants: [this.#publicKey!, counterparty], selfPublicKey: this.#publicKey!, now: this.#seconds, nowMs: this.#now }));
-    return { recordId, bytes: Uint8Array.from(bytes), reviewed, role, counterparty, sessionId, restored, acceptance: restored ? 'recheck-required' : 'none',
+    return { recordId, bytes: Uint8Array.from(bytes), reviewed, role, counterparty, sessionId, restored, manualRiskAcknowledged, acceptance: restored ? 'recheck-required' : 'none',
       resumption: restored ? 'required' : 'not-required', state: null, observedAt: null, chainTimestamp: null, tokenState: null, tokenReadError: false, chat, messages: [] };
   }
   #supported(reviewed: ReviewedEvmTerms): boolean {
@@ -374,7 +413,10 @@ export class LocalnetController {
     try {
       if (!this.#supported(reviewed) || reviewed.unsupportedCapabilities.length) fail('UNSUPPORTED_ASSET');
       const existing = this.#trades.get(id);
+      const acknowledged = await this.#hasConsent(id, session.role); this.#guard(epoch);
       if (existing) {
+        if (existing.role !== session.role) fail('INTEGRITY_FAILURE');
+        existing.manualRiskAcknowledged = acknowledged;
         // Relay redelivery can rebuild negotiation memory, but cannot authorize a restored trade implicitly.
         if (!existing.restored || existing.resumption === 'ready') existing.sessionId = sessionId;
         await this.#saveCheckpoint(existing, sessionId); return;
@@ -385,7 +427,7 @@ export class LocalnetController {
       try {
         value(await this.#vault.commit(this.#session!.sessionId, this.#lease!.current()!.revision, [{ op: 'put', record: { id: recordId, kind: 'trade', schemaVersion: 1, payload: encodeBase64url(plaintext) } }], this.#operation.signal));
       } finally { plaintext.fill(0); }
-      this.#guard(epoch); const trade = this.#newTrade(recordId, bytes, reviewed, session.role, counterparty, sessionId, false);
+      this.#guard(epoch); const trade = this.#newTrade(recordId, bytes, reviewed, session.role, counterparty, sessionId, false, acknowledged);
       this.#trades.set(id, trade); await this.#saveCheckpoint(trade, sessionId);
     } finally { bytes.fill(0); }
   }
@@ -596,20 +638,34 @@ export class LocalnetController {
         { label: 'New allowance in base units', value: approvalAmount }, { label: 'Allowance change', value: approvalAmount === '0' ? 'Reset existing allowance to zero.' : 'Approve only this trade\'s exact principal.' });
       if (command.action === 'release') fields.push({ label: 'Bank receipt', value: 'Seller explicitly confirmed receipt in their bank account.' });
       if (supersedes !== null) fields.push({ label: 'Supersedes reconciled intent', value: supersedes }, { label: 'Transaction nonce', value: prepared!.request.nonce });
-      const created = this.#mono();
-      const publicReview: LocalnetReview = { id: random(16), action: command.action, expiresAtMs: this.#now() + REVIEW_MS,
+      const tradeId = idOf(reviewed), created = this.#mono();
+      const manualRisk: ManualRiskDisclosure | null = prepared && this.#trades.get(tradeId)?.manualRiskAcknowledged
+        ? null : { termsHash: tradeId, role: peerBinding?.role ?? 'seller', disclosureVersion: 'manual-v1' };
+      const publicReview: LocalnetReview = { id: random(16), action: command.action, manualRisk, expiresAtMs: this.#now() + REVIEW_MS,
         monotonicExpiresAtMs: performance.timeOrigin + created + REVIEW_MS, fields,
         walletRequests: prepared ? [reviewedTransactionRequest(prepared.request)] : [reviewedTermsRequest(wallet.account, domainOf(reviewed), evmTermsFromReviewed(reviewed)),
           { method: 'eth_signTypedData_v4', params: [wallet.account, peerAcceptanceTypedData(domainOf(reviewed), peerBinding!)] }] };
-      this.#review = { public: publicReview, epoch, wallet, created, bytes, sessionId, tradeId: idOf(reviewed), peerBinding, prepared }; bytes = null;
+      this.#review = { public: publicReview, epoch, wallet, created, bytes, sessionId, tradeId, peerBinding, prepared }; bytes = null;
     } finally { bytes?.fill(0); }
   }
-  async #confirm(reviewId: string): Promise<void> {
+  async #confirm({ reviewId, manualRisk }: Extract<LocalnetCommand, { type: 'review.confirm' }>): Promise<void> {
     const review = this.#review;
-    if (!review || review.public.id !== reviewId || review.epoch !== this.#epoch || this.#wallet !== review.wallet || this.#now() >= review.public.expiresAtMs || this.#mono() - review.created >= REVIEW_MS) fail('REVIEW_EXPIRED');
+    if (!review || review.public.id !== reviewId) fail('REVIEW_EXPIRED');
+    const guard = (): void => {
+      this.#guard(review.epoch);
+      if (this.#wallet !== review.wallet || this.#now() >= review.public.expiresAtMs || this.#mono() - review.created >= REVIEW_MS) fail('REVIEW_EXPIRED');
+    };
+    guard();
+    // Derive the requirement from private review state, never from the document's copy of the disclosure.
+    const trade = this.#trades.get(review.tradeId);
+    if (!review.prepared || !trade?.manualRiskAcknowledged) {
+      if (!manualRisk || manualRisk.termsHash !== review.tradeId || manualRisk.role !== (review.peerBinding?.role ?? 'seller')) fail('UNAUTHORIZED');
+    } else if (manualRisk) fail('INVALID_INPUT');
     this.#review = null; const epoch = this.#epoch; // one-shot before any awaited work or physical prompt
     try {
       if (review.prepared) {
+        if (!trade || trade.role !== 'seller') fail('UNAUTHORIZED');
+        if (manualRisk) { await this.#saveConsent(manualRisk, guard); guard(); trade.manualRiskAcknowledged = true; }
         value(await this.#life!.submit(review.prepared, this.#operation.signal)); this.#guard(epoch);
       } else {
         const assertOfferAdAvailable = (): void => {
@@ -617,9 +673,11 @@ export class LocalnetController {
           const session = this.#exchange!.session(review.sessionId!);
           if (!session || !this.#book!.revalidate(adBookKey(session.seller, session.orderId)).ok) fail('AD_UNAVAILABLE');
         };
-        const reviewed = value(await reviewTermsBytes(this.#config.registry, review.bytes!)); this.#guard(epoch);
-        assertOfferAdAvailable();
+        const reviewed = value(await reviewTermsBytes(this.#config.registry, review.bytes!)); guard();
         const terms = evmTermsFromReviewed(reviewed), binding = review.peerBinding!;
+        if (binding.termsHash !== review.tradeId || idOf(reviewed) !== review.tradeId) fail('INTEGRITY_FAILURE');
+        assertOfferAdAvailable();
+        await this.#saveConsent(manualRisk!, guard); guard(); assertOfferAdAvailable();
         const signature = value(await this.#adapter.signTerms(review.wallet, domainOf(reviewed), terms, binding.role, this.#operation.signal)); this.#guard(epoch);
         const peer = value(await this.#adapter.signPeerAcceptance(review.wallet, terms, { role: binding.role, ownMessagingKey: binding.ownMessagingKey,
           counterpartyMessagingKey: binding.counterpartyMessagingKey, notAfterSeconds: binding.notAfterSeconds, nowSeconds: String(this.#seconds()) }, this.#operation.signal)); this.#guard(epoch);

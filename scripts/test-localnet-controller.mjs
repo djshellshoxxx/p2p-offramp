@@ -2,6 +2,7 @@
 /** Real localnet controller/bridge qualification: independent encrypted profiles, Anvil escrow and Nostr relay.
  * No browser UI claim: native browser qualification is a separate hosted gate. Wallet keys stay in the shared public Anvil fixture. */
 import assert from 'node:assert/strict';
+import { confirmManualRisk } from './lib/localnet-manual-risk.mjs';
 import { LocalnetController } from '../apps/web/src/localnet/controller.ts';
 import { createLocalnetWalletBridge } from '../apps/web/src/localnet/wallet-bridge.ts';
 import { VaultStorageError } from '../packages/storage/src/idb-vault-store.ts';
@@ -84,14 +85,14 @@ async function acceptTrade(seller, buyer) {
   const offered = await review(seller, { action: 'offer', sessionId: session.id, fiatMinorUnits: '2500', fiatScale: 2,
     paymentInstructions: 'SYNTHETIC private bank instructions only for local test funds.' });
   assert.equal(offered.walletRequests.length, 2);
-  await seller.command({ type: 'review.confirm', reviewId: offered.id });
+  await seller.command(confirmManualRisk(offered, 'seller'));
   const id = seller.snapshot.trades.find(trade => trade.sessionId === session.id).id;
   await waitTrade(buyer, id, trade => trade?.peerAcceptance === 'seller-verified');
   const buyerSession = buyer.snapshot.trades.find(trade => trade.id === id).sessionId;
   await buyer.command({ type: 'session.select', sessionId: buyerSession });
   assert.deepEqual(buyer.snapshot.sessions.filter(item => item.selected).map(item => item.id), [buyerSession], 'buyer can select received terms for the UI acceptance review');
   const accepted = await review(buyer, { action: 'accept', sessionId: buyerSession });
-  await buyer.command({ type: 'review.confirm', reviewId: accepted.id });
+  await buyer.command(confirmManualRisk(accepted, 'buyer'));
   await waitTrade(seller, id, trade => trade?.peerAcceptance === 'both-verified');
   assert.equal(seller.snapshot.trades.find(trade => trade.id === id).chainState, 'absent');
   return id;

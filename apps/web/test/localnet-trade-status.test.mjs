@@ -6,7 +6,7 @@ import { localnetStatusInput, localnetTradeStatus } from '../src/localnet/trade-
 const trade = (patch = {}) => ({ id: 'ab'.repeat(32), sessionId: 's1', role: 'buyer', restored: false, seller: '0x1', buyer: '0x2',
   assetId: 'native', amountBaseUnits: '1', fiatCurrency: 'EUR', fiatMinorUnits: '100', fiatScale: 2, paymentInstructions: '',
   acceptBeforeSeconds: '1700003600', escrowExpirySeconds: '1700086400', peerAcceptance: 'both-verified', resumption: 'not-required',
-  canResume: false, chainState: 'funded', chainObservedAtMs: 1, chainFresh: true, chainTimeSeconds: '1700000000', intents: [], chat: [],
+  manualRiskAcknowledged: true, canResume: false, chainState: 'funded', chainObservedAtMs: 1, chainFresh: true, chainTimeSeconds: '1700000000', intents: [], chat: [],
   approval: null, tokenReadError: false, canApprove: false, canFund: false, canRelease: false, canRefund: false, ...patch });
 const NOW = 30_000; // display clock, 30 s after the fixture observation at 1 ms
 const sessions = [{ id: 's1', role: 'buyer', state: 'accepted', selected: true, buyerAddress: '0x2', tradeId: null }];

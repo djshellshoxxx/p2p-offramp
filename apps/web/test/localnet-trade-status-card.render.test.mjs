@@ -8,7 +8,7 @@ import { LocalnetTradeStatus } from '../src/localnet/LocalnetTradeStatus.tsx';
 const trade = (patch = {}) => ({ id: 'ab'.repeat(32), sessionId: 's1', role: 'buyer', restored: false, seller: '0x1', buyer: '0x2',
   assetId: 'native', amountBaseUnits: '1', fiatCurrency: 'EUR', fiatMinorUnits: '100', fiatScale: 2, paymentInstructions: '',
   acceptBeforeSeconds: '1700003600', escrowExpirySeconds: '1700086400', peerAcceptance: 'both-verified', resumption: 'not-required',
-  canResume: false, chainState: 'funded', chainObservedAtMs: 1_000_000, chainFresh: true, chainTimeSeconds: '1700000000', intents: [], chat: [],
+  manualRiskAcknowledged: true, canResume: false, chainState: 'funded', chainObservedAtMs: 1_000_000, chainFresh: true, chainTimeSeconds: '1700000000', intents: [], chat: [],
   approval: null, tokenReadError: false, canApprove: false, canFund: false, canRelease: false, canRefund: false, ...patch });
 const sessions = [{ id: 's1', role: 'buyer', state: 'accepted', selected: true, buyerAddress: '0x2', tradeId: null }];
 const render = (row, nowMs) => renderToStaticMarkup(createElement(LocalnetTradeStatus, { trade: row, sessions, now: () => nowMs }));
@@ -22,6 +22,16 @@ test('the card reads the clock at render time: a snapshot older than 60 s is sta
   assert.match(stale, /The chain status is out of date/);
   assert.doesNotMatch(stale, /send money only/);
   assert.doesNotMatch(stale, /<button|<form|<input/);
+});
+
+test('missing local consent hides payment directions while preserving the finalized funded state and deadline', () => {
+  for (const manualRiskAcknowledged of [false, undefined]) {
+    const html = render(trade({ manualRiskAcknowledged }), 1_000_010);
+    assert.match(html, /data-trade-status="in-escrow"/);
+    assert.match(html, /Escrow expiry, at the last chain read: 1 d remaining/);
+    assert.match(html, /Buyer: do not send money now/);
+    assert.doesNotMatch(html, /send money only|aria-current="step"/);
+  }
 });
 
 test('each card names its own trade and sits under the trade heading', () => {

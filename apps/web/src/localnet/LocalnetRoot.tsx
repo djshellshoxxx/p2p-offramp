@@ -171,24 +171,27 @@ function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: 
  * The parent keys this component by that ID and role. This local consent never proves fiat receipt. */
 function ReviewActions({ review, busy, expired, send }: { review: LocalnetReview; busy: boolean; expired: boolean; send: Send }) {
   const [acknowledged, setAcknowledged] = useState(false);
-  const terms = review.action === 'offer' || review.action === 'accept';
-  const blocked = busy || expired || (terms && !acknowledged);
+  const disclosure = review.manualRisk;
+  const required = review.action === 'offer' || review.action === 'accept' || disclosure !== null;
+  const blocked = busy || expired || (required && (!acknowledged || disclosure?.disclosureVersion !== 'manual-v1' ||
+    disclosure.role !== (review.action === 'accept' ? 'buyer' : 'seller')));
   const confirm = () => {
     if (blocked || Date.now() >= review.expiresAtMs) return;
     setAcknowledged(false);
-    void send({ type: 'review.confirm', reviewId: review.id });
+    void send({ type: 'review.confirm', reviewId: review.id, ...(disclosure ? { manualRisk: { ...disclosure,
+      sellerWithholdingAcknowledged: true, railReversibilityAcknowledged: true, deadlineRiskAcknowledged: true } } : {}) });
   };
   return <>
-    {terms && <section className="warning" aria-labelledby="manual-risk-title">
+    {disclosure && <section className="warning" aria-labelledby="manual-risk-title">
       <h3 id="manual-risk-title">{t.riskTitle}</h3>
       <p>{t.manualTerms}</p>
       <p>{t.risk}</p>
-      <p>{review.action === 'offer' ? t.paymentSafetyReceipt : t.paymentSafetyPayee}</p>
+      <p>{disclosure.role === 'seller' ? t.paymentSafetyReceipt : t.paymentSafetyPayee}</p>
       <p>{t.paymentSafetyReversal}</p>
       <label className="checkbox-label">
         <input type="checkbox" autoComplete="off" checked={acknowledged} disabled={busy || expired}
           onChange={event => setAcknowledged(event.target.checked)} />
-        {review.action === 'offer' ? t.sellerRiskConsent : t.buyerRiskConsent}
+        {disclosure.role === 'seller' ? t.sellerRiskConsent : t.buyerRiskConsent}
       </label>
     </section>}
     <div className="actions">
@@ -201,6 +204,8 @@ function ReviewActions({ review, busy, expired, send }: { review: LocalnetReview
 // `status` is rendered by the caller so this function stays free of module references (see localnet-resumption-ui.test.mjs).
 function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: boolean; send: Send; status?: ReactNode }) {
   const [fiatReceived, setFiatReceived] = useState(false), [text, setText] = useState('');
+  // Drop the bank check on wallet or chain invalidation without discarding the unsent message.
+  useEffect(() => { if (!trade.canRelease) setFiatReceived(false); }, [trade.canRelease]);
   const prepare = (action: 'approve' | 'fund' | 'release' | 'refund') => {
     const confirmed = fiatReceived; setFiatReceived(false);
     void send({ type: 'review.prepare', action, tradeId: trade.id, ...(action === 'release' ? { fiatReceiptConfirmed: confirmed } : {}) });
@@ -228,7 +233,9 @@ function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: 
         <button disabled={busy || !trade.canResume} onClick={() => { void send({ type: 'trade.resume', tradeId: trade.id }); }}>Recheck and resume saved trade</button>
       </>}
     </section>}
-    {trade.role === 'buyer' && <p className="helper">Refresh and verify that escrow is funded before following the agreed payment instructions. A chat message is not evidence of a bank payment.</p>}
+    {trade.role === 'buyer' && (trade.manualRiskAcknowledged
+      ? <p className="helper">Refresh and verify that escrow is funded before following the agreed payment instructions. A chat message is not evidence of a bank payment.</p>
+      : <p className="warning">Do not pay. This profile has no current acknowledgement of the manual settlement risks for these terms.</p>)}
     {trade.canRelease && <label className="checkbox-label"><input type="checkbox" checked={fiatReceived} onChange={event => setFiatReceived(event.target.checked)} />I checked my bank account and received the agreed fiat payment.</label>}
     {trade.tokenReadError && <p className="notice" role="status">Token allowance could not be checked. Refresh before preparing an approval or funding this trade.</p>}
     {trade.approval && <section aria-label="Token allowance">

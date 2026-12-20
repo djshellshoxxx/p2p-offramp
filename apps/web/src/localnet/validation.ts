@@ -1,5 +1,5 @@
 import { MAX_BACKUP_BYTES } from '../../../../packages/schemas/index.ts';
-import type { LocalnetCommand } from './protocol.ts';
+import type { LocalnetCommand, ManualRiskAcknowledgement } from './protocol.ts';
 
 export class LocalnetFailure extends Error {
   readonly code: string;
@@ -20,6 +20,13 @@ const string = (value: unknown, max: number, pattern?: RegExp): string => {
 const integer = (value: unknown, min: number, max: number): number => {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) return fail(); return value;
 };
+export function parseManualRiskAcknowledgement(input: unknown): ManualRiskAcknowledgement {
+  const raw = fields(input, ['termsHash', 'role', 'disclosureVersion', 'sellerWithholdingAcknowledged', 'railReversibilityAcknowledged', 'deadlineRiskAcknowledged']);
+  if (raw.role !== 'seller' && raw.role !== 'buyer' || raw.disclosureVersion !== 'manual-v1' ||
+      raw.sellerWithholdingAcknowledged !== true || raw.railReversibilityAcknowledged !== true || raw.deadlineRiskAcknowledged !== true) return fail();
+  return { termsHash: string(raw.termsHash, 64, /^[0-9a-f]{64}$/), role: raw.role, disclosureVersion: raw.disclosureVersion,
+    sellerWithholdingAcknowledged: true, railReversibilityAcknowledged: true, deadlineRiskAcknowledged: true };
+}
 export function parseLocalnetCommand(input: unknown): LocalnetCommand {
   if (!input || typeof input !== 'object') return fail();
   const type = Object.getOwnPropertyDescriptor(input, 'type')?.value as unknown;
@@ -51,7 +58,11 @@ export function parseLocalnetCommand(input: unknown): LocalnetCommand {
     return { type, tradeId: string(raw.tradeId, 64, /^[0-9a-f]{64}$/), hash: string(raw.hash, 66, /^0x[0-9a-f]{64}$/) };
   }
   if (type === 'trade.resume') return { type, tradeId: string(fields(input, ['type', 'tradeId']).tradeId, 64, /^[0-9a-f]{64}$/) };
-  if (type === 'review.confirm') return { type, reviewId: string(fields(input, ['type', 'reviewId']).reviewId, 32, /^[0-9a-f]{32}$/) };
+  if (type === 'review.confirm') {
+    const raw = fields(input, ['type', 'reviewId'], ['manualRisk']);
+    return { type, reviewId: string(raw.reviewId, 32, /^[0-9a-f]{32}$/),
+      ...(Object.hasOwn(raw, 'manualRisk') ? { manualRisk: parseManualRiskAcknowledgement(raw.manualRisk) } : {}) };
+  }
   if (type === 'chat.send') {
     const raw = fields(input, ['type', 'tradeId', 'text']);
     return { type, tradeId: string(raw.tradeId, 64, /^[0-9a-f]{64}$/), text: string(raw.text, 4096) };
