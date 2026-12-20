@@ -122,9 +122,13 @@ const OUTCOME_OF: Readonly<Partial<Record<Intent['state'], EvmOutcome>>> = Objec
 
 class LifecycleFailure extends Error {
   readonly code: CoreErrorCode;
-  constructor(code: CoreErrorCode) { super('EVM transaction lifecycle step unavailable.'); this.code = code; }
+  readonly readOnly: boolean;
+  constructor(code: CoreErrorCode, readOnly = false) { super('EVM transaction lifecycle step unavailable.'); this.code = code; this.readOnly = readOnly; }
 }
 const stop = (code: CoreErrorCode): never => { throw new LifecycleFailure(code); };
+// Only the observation is retryable. A caller preparing a transaction unwraps the error at its
+// own boundary, so this never asks it to replay a preparation, journal write or wallet operation.
+const movingTip = (): never => { throw new LifecycleFailure('UNAVAILABLE', true); };
 function unwrap<T>(result: CoreResult<T>): T { if (result.ok) return result.value; return stop(result.error.code); }
 const lower = (value: string): string => value.toLowerCase();
 const isUint256Decimal = (value: unknown): value is string => typeof value === 'string' && DECIMAL.test(value) && BigInt(value) < U256_LIMIT;
@@ -301,7 +305,7 @@ class EvmLifecycle implements EvmTxLifecycle {
     if (this.#disposed) return this.#fail('LOCKED');
     try { return { ok: true, value: await work() }; }
     catch (error) {
-      try { if (error instanceof LifecycleFailure) return this.#fail(error.code); } catch { /* fall through */ }
+      try { if (error instanceof LifecycleFailure) return this.#fail(error.code, error.readOnly); } catch { /* fall through */ }
       return this.#fail(fallback);
     }
   }
@@ -690,10 +694,11 @@ class EvmLifecycle implements EvmTxLifecycle {
       if (outcome === 'replaced' || outcome === 'dropped') {
         // A nonce read at a newer head can already include the transaction whose receipt we just
         // missed. Preserve the reservation until both observations come from one stable tip.
-        if (!observed.ok || observed.value.anchor.height !== latest.number) return stop('CONFLICT');
+        if (!observed.ok) return stop(observed.error.code);
+        if (observed.value.anchor.height !== latest.number) return movingTip();
         const tip = readBlock(await read(s => this.#reader.head('latest', s))) ?? stop('UNAVAILABLE');
         if (BigInt(tip.number) < latestNumber) return stop('INTEGRITY_FAILURE');
-        if (tip.number !== latest.number) return stop('CONFLICT');
+        if (tip.number !== latest.number) return movingTip();
         remember(tip.number, tip.hash);
       }
 
@@ -758,7 +763,7 @@ class EvmLifecycle implements EvmTxLifecycle {
     const rawTx = await read(s => this.#reader.transaction(succHash, s));
     if (rawTx === null) return false;
     const succTx = readTransaction(rawTx);
-    if (succTx.blockNumber !== null) return stop(BigInt(succTx.blockNumber) <= latestNumber ? 'INTEGRITY_FAILURE' : 'CONFLICT');
+    if (succTx.blockNumber !== null) return BigInt(succTx.blockNumber) <= latestNumber ? stop('INTEGRITY_FAILURE') : movingTip();
     return succTx.hash === succHash && lower(succTx.from) === account && succTx.to !== null && lower(succTx.to) === req.to &&
       BigInt(succTx.nonce) === nonce && lower(succTx.input) === req.data && succTx.value === req.value;
   }

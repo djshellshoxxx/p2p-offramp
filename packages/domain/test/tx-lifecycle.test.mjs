@@ -1069,7 +1069,8 @@ test('a block mined between receipt and nonce reads cannot retire an included fu
     env.life.dispose();
     env.life = createEvmTxLifecycle({ journal: env.journal, reader, wallet: env.wallet.request, policy, retry });
     const before = await stored(env, prepared.intentId);
-    err(await env.life.reconcile(prepared.intentId), 'CONFLICT');
+    const error = err(await env.life.reconcile(prepared.intentId), 'UNAVAILABLE');
+    assert.equal(error.retryable, true, 'a moving tip needs a new read, not a vault reload');
     assert.deepEqual(await stored(env, prepared.intentId), before);
     assert.equal(env.journal.isTerminalVerified(prepared.intentId), false);
     env.chain.finalized = env.chain.latest().number;
@@ -1183,5 +1184,36 @@ test('restored successor paths reject ambiguous links, crossed bindings, nonce c
       assert.deepEqual(await stored(env, first.intentId), first);
     }
     assert.equal(env.wallet.sends, 3);
+  } finally { close(env); }
+});
+
+test('a moving escrow anchor defers drop verification while a real journal conflict still requires reload', async () => {
+  const env = await setup();
+  try {
+    const first = val(await env.life.prepare(fund()));
+    const sent = val(await env.life.submit(first));
+    env.chain.drop(sent.hash); env.chain.mine(policy.dropAfterBlocks);
+    const original = await stored(env, first.intentId), native = env.chain.reader();
+    let advance = true, writes = 0;
+    const reader = { ...native, async escrowObservation(...args) {
+      const result = await native.escrowObservation(...args);
+      if (advance) env.chain.mine();
+      return result;
+    } };
+    const journal = { ...env.journal, async observe() {
+      writes++;
+      return { ok: false, error: { code: 'CONFLICT' } };
+    } };
+    env.life.dispose();
+    env.life = createEvmTxLifecycle({ journal, reader, wallet: env.wallet.request, policy, retry });
+    const transient = err(await env.life.reconcile(first.intentId), 'UNAVAILABLE');
+    assert.deepEqual([transient.retryable, writes], [true, 0]);
+    assert.equal(env.journal.isTerminalVerified(first.intentId), false);
+    advance = false;
+    const conflict = err(await env.life.reconcile(first.intentId), 'CONFLICT');
+    assert.deepEqual([conflict.retryable, conflict.action, writes], [false, 'reload', 1]);
+    assert.deepEqual(await stored(env, first.intentId), original);
+    assert.equal(env.journal.isTerminalVerified(first.intentId), false);
+    assert.equal(env.wallet.sends, 1);
   } finally { close(env); }
 });
