@@ -263,3 +263,88 @@ test('item-3: createSolanaEscrowClient requires distinct rpc and sendRpc ports',
       e => e?.code === 'INVALID_INPUT');
   }
 });
+
+test('direct actions refuse a wallet session from a different or retired client', async t => {
+  const other = setupClient(), env = setupClient('native', { journal: { profileId: 'b'.repeat(32) } });
+  t.after(() => env.client.dispose());
+  const foreign = await connected(other, 'seller');
+  other.client.dispose();
+  for (const action of ['release', 'fund', 'refund', 'payout']) {
+    error(await env.client[action](env.trade, foreign), 'UNAUTHORIZED');
+  }
+  const current = await connected(env, 'seller');
+  env.journalFake.setProfile('c'.repeat(32));
+  error(await env.client.release(env.trade, current), 'LOCKED');
+  for (const instance of [other, env]) {
+    assert.equal(instance.cluster.calls.length, 0);
+    assert.equal(instance.walletFake.calls.sign.length, 0);
+    assert.equal(instance.cluster.sendCalls.length, 0);
+    assert.equal(instance.journalFake.writes.length, 0);
+  }
+});
+
+test('a direct submission loses authorization if the profile changes during its read', async t => {
+  const env = setupClient();
+  t.after(() => env.client.dispose());
+  const current = await connected(env, 'seller');
+  env.cluster.handle = () => { env.journalFake.setProfile('b'.repeat(32)); };
+  error(await env.client.release(env.trade, current), 'LOCKED');
+  assert.equal(env.walletFake.calls.sign.length, 0);
+  assert.equal(env.cluster.sendCalls.length, 0);
+  assert.equal(env.journalFake.writes.length, 0);
+});
+
+test('legacy signed cancellations stay reserved until signature reconciliation', async t => {
+  for (const landed of [true, false]) {
+    const env = makeSignedEnv(), seller = await connected(env, 'seller');
+    t.after(() => env.client.dispose());
+    error(await env.client.release(env.trade, seller), 'CONFLICT');
+    const legacy = onlyRecord(env);
+    legacy.state = 'cancelled';
+    env.journalFake.hooks.before = undefined;
+    const writes = env.journalFake.writes.length;
+    assert.equal(ok(await env.client.recover(env.trade))[0].state, 'cancelled');
+    assert.equal(env.journalFake.writes.length, writes);
+    assert.ok(env.cluster.calls.some(c => c.method === 'getSignatureStatuses'));
+    error(await env.client.prepare(env.trade, seller, 'release'), 'CONFLICT');
+    if (landed) {
+      env.cluster.advance(2); env.cluster.land(legacy.signature); env.cluster.setEscrow({ state: 1 });
+      env.cluster.advance(1);
+    } else expire(env, legacy);
+    const [resolved] = ok(await env.client.reconcile(env.trade));
+    assert.equal(resolved.state, landed ? 'finalized' : 'dropped');
+    assert.equal(resolved.signature, legacy.signature);
+    assert.equal(resolved.sendMarkedAt, null);
+    assert.equal(env.cluster.sendCalls.length, 0);
+    assert.equal(env.walletFake.calls.sign.length, 1);
+  }
+});
+
+test('reopening a finalized release rejects older or contradictory observations before further wallet action',
+  async t => {
+  const first = setupClient(), seller = await connected(first, 'seller');
+  t.after(() => first.client.dispose());
+  const sent = ok(await first.client.release(first.trade, seller));
+  first.cluster.advance(3); first.cluster.land(sent.signature); first.cluster.setEscrow({ state: 1 });
+  assert.equal(ok(await first.client.reconcile(first.trade))[0].state, 'finalized');
+  for (const delta of [1, 6]) {
+    const next = setupClient('native', { journal: { store: first.journalFake.backup() }, seed: 'next' });
+    t.after(() => next.client.dispose());
+    next.cluster.advance(delta);
+    const current = await connected(next, 'seller');
+    ok(await next.client.recover(next.trade));
+    error(await next.client.read(next.trade), 'INTEGRITY_FAILURE');
+    error(await next.client.prepare(next.trade, current, 'release'), 'INTEGRITY_FAILURE');
+    error(await next.client.release(next.trade, current), 'INTEGRITY_FAILURE');
+    assert.equal(next.walletFake.calls.sign.length, 0);
+    assert.equal(next.cluster.sendCalls.length, 0);
+    assert.equal(next.journalFake.writes.length, 0);
+    next.cluster.setEscrow({ state: 1 });
+    if (delta < 3) {
+      error(await next.client.prepare(next.trade, current, 'payout'), 'INTEGRITY_FAILURE');
+      next.cluster.advance(4);
+    }
+    const payout = ok(await next.client.prepare(next.trade, current, 'payout'));
+    assert.equal(payout.action, 'payout');
+  }
+});

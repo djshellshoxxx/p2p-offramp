@@ -178,6 +178,12 @@ test('finalized recovery wins over a conflicting unfunded proposal while the pro
   assert.equal(imported.snapshot.proposals[0].escrowConflict, true); assert.equal(imported.snapshot.proposals[0].recoveryRetained, false);
   success(await f.controller.dispatch({ type: 'profile.lock' })); const opened = success(await f.reopen());
   assert.equal(opened.snapshot.trades.length, 1); assert.equal(opened.snapshot.proposals[0].escrowConflict, true);
+  success(await f.controller.dispatch({ type: 'wallet.connect', tradeId: f.recovery.termsHash }));
+  const refreshed = success(await f.controller.dispatch({ type: 'refresh' }));
+  assert.equal(refreshed.snapshot.trades[0].canRelease, true);
+  assert.equal(refreshed.snapshot.proposals[0].escrowConflict, true);
+  assert.equal(refreshed.snapshot.proposals[0].state, 'unverified');
+  assert.equal(f.env.cluster.sendCalls.length, 0);
 });
 test('unknown or non-trade data occupying a prospective proposal record ID is never overwritten', async t => {
   for (const kind of ['trade', 'journal']) {

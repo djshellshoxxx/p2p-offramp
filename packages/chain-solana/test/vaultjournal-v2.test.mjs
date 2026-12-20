@@ -243,6 +243,27 @@ test('repeated fresh-key restore of an older v2 backup preserves history without
   }
 });
 
+test('multiple legacy signed cancellations survive migration and reconcile without a resend', async t => {
+  const s = await setup(t), { binding, trade, rows } = await fixture();
+  const history = [cancelled(s, rows[1], 1), cancelled(s, rows[1], 2), { ...local(s, rows[2], 3), sendMarkedAt: 100 }];
+  await seedV1(s, binding, history, 12);
+  const migrated = await migrateIntents(s.journal, trade, 12);
+  assert.deepEqual(migrated.records, history.sort(byId));
+  const restored = await restore(t, s), env = setupClient('native', { journalFake: { journal: restored.journal } });
+  t.after(() => env.client.dispose());
+  const before = await raw(restored, binding);
+  assert.deepEqual(ok(await env.client.recover(env.trade)), history);
+  error(await env.client.prepare(env.trade, await connected(env, 'seller'), 'release'), 'CONFLICT');
+  assert.deepEqual(await raw(restored, binding), before);
+  env.cluster.advance(2); env.cluster.land(rows[1].signature); env.cluster.setEscrow({ state: 1 });
+  env.cluster.advance(1);
+  const resolved = ok(await env.client.reconcile(env.trade));
+  assert.deepEqual(resolved.map(r => r.state), ['finalized', 'finalized', 'finalized']);
+  assert.deepEqual(resolved.map(r => r.sendMarkedAt), history.map(r => r.sendMarkedAt));
+  assert.equal(env.cluster.sendCalls.length, 0);
+  assert.equal(env.walletFake.calls.sign.length, 0);
+});
+
 test('a full signed-cancellation history is protected even under retirement pressure', async t => {
   const s = await setup(t), { binding, trade, rows } = await fixture();
   const history = Array.from({ length: 32 }, (_, n) => cancelled(s, rows[1], n));

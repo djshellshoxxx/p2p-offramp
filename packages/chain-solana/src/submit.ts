@@ -30,7 +30,8 @@ import type { CoreErrorCode, TradeBinding } from '../../schemas/index.ts';
 import type { BoundSolanaTrade } from './bind.ts';
 import { canonicalKey, decodeBase64, fail, SolanaFailure } from './codec.ts';
 import {
-  parseSolanaIntent, SOLANA_INTENT_FORMAT, transitionIntent, verifyIntentForTrade, type SolanaIntentRecord,
+  checkJournalObservation, parseSolanaIntent, SOLANA_INTENT_FORMAT,
+  transitionIntent, verifyIntentForTrade, type SolanaIntentRecord,
 } from './intent.ts';
 import {
   admitIntent, checkedProfileId, chooseRetirementCandidate, identityForRecord, loadIntents,
@@ -273,6 +274,8 @@ export async function prepareIntent(
 ): Promise<Stored> {
   const profile = checkedProfileId(context.journal);
   const loaded = await loadIntents(context.journal, trade, signal);
+  // Each plan requires an absent, funded, or decided-but-unpaid escrow at this finalized slot.
+  checkJournalObservation(loaded.records, plan.snapshotSlot, plan.expectedEscrowState, false);
   if (loaded.revision > MAX_RESERVATION_REVISION) return fail('LIMIT_EXCEEDED');
   const replacementIdentity = replacement !== null && typeof replacement !== 'string'
     ? parseReservationIdentity(replacement) : null;

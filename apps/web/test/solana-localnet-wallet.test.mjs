@@ -4,7 +4,7 @@ import { createSolanaWalletBridge } from '../src/solana-localnet/wallet-bridge.t
 
 const transaction = Buffer.from(new Uint8Array(100).fill(7)).toString('base64');
 const account = { address: 'wallet-role', publicKey: new Uint8Array(32).fill(4), chains: ['solana:localnet'], features: ['solana:signTransaction'] };
-function fixture() {
+function fixture(now = () => 1000) {
   let listener, signs = 0, settle;
   const wallet = { accounts: [account], features: {
     'standard:connect': { version: '1.0.0', async connect() { return { accounts: wallet.accounts }; } },
@@ -15,7 +15,7 @@ function fixture() {
     'solana:signAndSendTransaction': { signAndSendTransaction() { assert.fail('sign and send must never be reached'); } },
   } };
   let invalidations = 0;
-  const bridge = createSolanaWalletBridge(wallet, () => { invalidations++; }, () => 1000);
+  const bridge = createSolanaWalletBridge(wallet, () => { invalidations++; }, now);
   const request = { method: 'signTransaction', account: account.address, chain: 'solana:localnet', transaction };
   const review = { id: 'review', expiresAtMs: 1500, walletRequest: request };
   return { bridge, wallet, request, review, change() { listener?.({ accounts: [] }); }, settle() { settle(); }, get signs() { return signs; }, get invalidations() { return invalidations; } };
@@ -67,4 +67,30 @@ test('wallet byte views are bounded before copy and custom iterators never execu
   Object.defineProperty(oversized, Symbol.iterator, { value() { iterated++; throw Error('external iterator'); } });
   g.wallet.accounts = [{ ...account, publicKey: oversized }];
   await assert.rejects(connect(g)); assert.equal(iterated, 0); g.bridge.dispose();
+});
+
+test('a wallet reply arriving at the signing deadline is discarded and cannot re-use the grant', async t => {
+  let time = 1000;
+  const f = fixture(() => time);
+  t.after(() => f.bridge.dispose());
+  await connect(f); f.bridge.beginReview(f.review);
+  const pending = f.bridge.request(f.request);
+  assert.equal(f.signs, 1);
+  time = f.review.expiresAtMs;
+  f.settle(); await assert.rejects(pending, /WALLET_UNAUTHORIZED/);
+  time = 1000;
+  await assert.rejects(f.bridge.request(f.request));
+  f.bridge.beginReview(f.review)();
+});
+
+test('provider accessors cannot extend a review during account validation', async t => {
+  let time = 1000;
+  const f = fixture(() => time);
+  t.after(() => f.bridge.dispose());
+  await connect(f); f.bridge.beginReview(f.review);
+  Object.defineProperty(f.wallet, 'accounts', { get() { time = 1500; return [account]; } });
+  const result = f.bridge.request(f.request);
+  if (f.signs) f.settle();
+  await assert.rejects(result, /WALLET_UNAUTHORIZED/);
+  assert.equal(f.signs, 0);
 });

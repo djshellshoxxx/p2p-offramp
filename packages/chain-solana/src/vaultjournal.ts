@@ -16,7 +16,7 @@ import {
 import { parseSolanaBinding } from './bind.ts';
 import { fail, failureCode, hex } from './codec.ts';
 import {
-  exactData, isTerminal, parseSolanaIntent, transitionIntent, UNKNOWN_ORIGIN, type SolanaIntentRecord,
+  exactData, hasTerminalLabel, parseSolanaIntent, transitionIntent, UNKNOWN_ORIGIN, type SolanaIntentRecord,
 } from './intent.ts';
 import { admitIntent, admitIntentWithoutCapacity, MAX_INTENTS_PER_TRADE,
   type SolanaJournalPort, type SolanaJournalSnapshot, type SolanaJournalSnapshotV2 } from './journal.ts';
@@ -84,7 +84,7 @@ function decode(record: PrivateRecordV1 | null, binding: TradeBinding): State {
     const records: SolanaIntentRecord[] = raw.records.map((input: unknown) => parseSolanaIntent(input));
     if (records.some((entry, index) => !sameBinding(entry.binding, binding) ||
         (index > 0 && ordered(records[index - 1]!, entry) >= 0)) ||
-        records.filter(entry => !isTerminal(entry)).length > 1) return fail('INTEGRITY_FAILURE');
+        records.filter(entry => !hasTerminalLabel(entry)).length > 1) return fail('INTEGRITY_FAILURE');
     return { version: 1, revision: current, records: Object.freeze(records) };
   } catch (error) {
     return fail(failureCode(error, 'INTEGRITY_FAILURE') === 'UNSUPPORTED_VERSION'
@@ -253,6 +253,7 @@ export class SolanaVaultJournal implements SolanaJournalPort {
       if (copy.state !== 'prepared' || copy.originProfileId !== profileId || copy.updatedAt !== copy.createdAt) {
         return fail('CONFLICT');
       }
+      if (state.entries.length === MAX_INTENTS_PER_TRADE && candidate === null) return fail('LIMIT_EXCEEDED');
       // Check all original records, including the proposed retirement target, before making capacity.
       admitIntentWithoutCapacity(state.entries.map(entry => entry.intent), copy);
       if ((copy.replacementOf === null) !== (predecessor === null)) return fail('CONFLICT');

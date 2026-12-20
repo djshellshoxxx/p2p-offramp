@@ -16,7 +16,9 @@ const RECORD_FORMAT = 'p2p-offramp/solana-local-recovery/v1';
 const MAX_TRADES = 8, REVIEW_MS = 30000, IDLE_MS = 300000;
 const hex = (bytes: Uint8Array): string => Array.from(bytes, x => x.toString(16).padStart(2, '0')).join('');
 const randomId = () => hex(crypto.getRandomValues(new Uint8Array(16)));
-const pending = (r: SolanaIntentRecord) => !['finalized', 'failed', 'dropped', 'cancelled'].includes(r.state);
+// Older clients persisted signed cancellations. Their signatures can still land and require reconciliation.
+const displayState = (r: SolanaIntentRecord) => r.state === 'cancelled' && r.signature !== null ? 'signed' : r.state;
+const pending = (r: SolanaIntentRecord) => !['finalized', 'failed', 'dropped', 'cancelled'].includes(displayState(r));
 /** Mirror the journal's replacement selection without turning a stale UI choice into a storage conflict. */
 function intentSelectionAllowed(records: readonly SolanaIntentRecord[], action: string, rebuildOf?: string): boolean {
   const successors = new Set(records.map(record => record.replacementOf).filter(id => id !== null));
@@ -170,7 +172,7 @@ export class SolanaRecoveryController {
       return { id: d.termsHash, role: trade.role, seller: d.roles.seller, buyer: d.roles.buyer, amountBaseUnits: d.terms.amountBaseUnits,
         deadlineSeconds: d.terms.escrowExpirySeconds, escrow: d.escrow.address, state: fresh && s?.escrow ? s.escrow.state : 'unverified',
         paidOut: fresh && s?.escrow?.paidOut === true, chainTimeSeconds: fresh ? s!.live.timestampSeconds : null, restored: trade.restored,
-        intents: trade.intents.map(r => ({ id: r.intentId, action: r.action, state: r.state, signature: r.signature,
+        intents: trade.intents.map(r => ({ id: r.intentId, action: r.action, state: displayState(r), signature: r.signature,
           canRebuild: (r.action === 'release' || r.action === 'refund' || r.action === 'payout') && eligible(r.action, r.intentId) })),
         payoutBlockedBy: blockers, rentTopUpLamports: topUp, canRelease: eligible('release'), canRefund: eligible('refund'),
         canPayout: eligible('payout') };
@@ -189,7 +191,7 @@ export class SolanaRecoveryController {
         recoveryRetained: recovered.has(bindingId(data.binding)),
         state: fresh ? read.escrow?.state ?? 'absent' : 'unverified', chainTimeSeconds: fresh ? read.live.timestampSeconds : null,
         walletConnected: this.#fundingWallet?.proposal === proposal && this.#fundingReferences(this.#fundingWallet),
-        intents: observation.intents.map(r => ({ id: r.intentId, action: r.action, state: r.state, signature: r.signature, replacementOf: r.replacementOf })),
+        intents: observation.intents.map(r => ({ id: r.intentId, action: r.action, state: displayState(r), signature: r.signature, replacementOf: r.replacementOf })),
         escrowConflict: reservations(data.proposal.terms, escrow).some(key => (groups.get(key)?.size ?? 0) > 1) };
     }) : [];
     return { version: 1, phase: this.#busy ? 'working' : !open ? 'locked' : 'ready', profileIds: this.#profiles,
@@ -362,6 +364,9 @@ export class SolanaRecoveryController {
   async #observeProposal(proposal: Proposal): Promise<void> {
     if (!proposal.bound || this.#paired(proposal)) return;
     const epoch = this.#epoch, client = this.#native(), state = proposal.observation; state.snapshot = null;
+    // A retained recovery has priority over an unfunded proposal for the same escrow. Reading it against
+    // conflicting proposal terms would lock the profile and hide the genuine trade's recovery controls.
+    if ([...this.#trades.values()].some(trade => trade.bound.escrow.address === proposal.bound!.escrow.address)) return;
     let read: SolanaEscrowSnapshot;
     try {
       const retained = this.#review;

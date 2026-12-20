@@ -2,7 +2,7 @@
 import { parseIntentId, sameBinding, type TradeBinding } from '../../schemas/index.ts';
 import { parseSolanaBinding } from './bind.ts';
 import { fail, SolanaFailure } from './codec.ts';
-import { exactData, isTerminal, parseSolanaIntent, UNKNOWN_ORIGIN, type SolanaIntentRecord } from './intent.ts';
+import { exactData, hasTerminalLabel, parseSolanaIntent, UNKNOWN_ORIGIN, type SolanaIntentRecord } from './intent.ts';
 
 export const MAX_INTENTS_PER_TRADE = 32;
 /** A new intent needs room for preparation, signature, marker, send result and terminal observation. */
@@ -104,7 +104,7 @@ export function parseReservationEntries(
         (replaces !== null && replaces.intentId !== intent.replacementOf)) return fail('INTEGRITY_FAILURE');
     generations.add(generation); entries.push(Object.freeze({ generation, intent, replaces }));
   }
-  if (entries.filter(entry => !isTerminal(entry.intent)).length > 1) return fail('INTEGRITY_FAILURE');
+  if (entries.filter(entry => !hasTerminalLabel(entry.intent)).length > 1) return fail('INTEGRITY_FAILURE');
   const predecessors = new Map<number, number>(), successors = new Set<number>();
   for (const entry of entries) {
     if (entry.replaces === null) continue;

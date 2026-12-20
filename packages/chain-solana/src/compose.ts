@@ -23,7 +23,7 @@ import { createCoreError, createOperationId, type SolanaTermsInput } from '../..
 import { parseIntentId, type CoreErrorCode, type CoreResult, type TradeBinding } from '../../schemas/index.ts';
 import { bindSolanaTrade, isBoundSolanaTrade, type BoundSolanaTrade, type SolanaRegistryView } from './bind.ts';
 import { canonicalKey, decimalU64, fail, SolanaFailure } from './codec.ts';
-import { exactData, isTerminal, type SolanaIntentRecord } from './intent.ts';
+import { checkJournalObservation, effectVisible, exactData, isTerminal, type SolanaIntentRecord } from './intent.ts';
 import {
   checkedProfileId, identityForRecord, loadIntents, migrateIntents, parseReservationIdentity,
   sameReservationIdentity, supportsJournalMigration, UncertainWrite, type LoadedIntents, type SolanaJournalPort,
@@ -213,16 +213,6 @@ function samePreparation(first: SolanaIntentRecord, second: SolanaIntentRecord):
   return JSON.stringify(original(first)) === JSON.stringify(original(second));
 }
 
-/** The finalized effect a successful intent must have left (corroborates a "finalized, no error" status). */
-function effectVisible(record: SolanaIntentRecord, snapshot: SolanaEscrowSnapshot): boolean {
-  const escrow = snapshot.escrow;
-  if (escrow === null) return false;
-  if (record.action === 'fund') return true;
-  if (record.action === 'release') return escrow.state === 'released';
-  if (record.action === 'refund') return escrow.state === 'refunded';
-  return escrow.paidOut && escrow.state === record.expectedEscrowState;
-}
-
 export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): SolanaEscrowClient {
   if (!options || typeof options !== 'object') fail('INVALID_INPUT');
   const { rpc, sendRpc, wallet, journal, registry, clock, walletChain } = options;
@@ -267,7 +257,12 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
     return run;
   }
   const request = () => ({ generation: 0, requestSequence: ++sequence, signal: new AbortController().signal });
-  const read = async (trade: BoundSolanaTrade) => value(await readTrustedSnapshot(reader, trade, request()));
+  const read = async (trade: BoundSolanaTrade, records?: readonly SolanaIntentRecord[]) => {
+    const snapshot = value(await readTrustedSnapshot(reader, trade, request()));
+    if (records) checkJournalObservation(records, snapshot.live.height, snapshot.escrow?.state ?? 'absent',
+      snapshot.escrow?.paidOut ?? false);
+    return snapshot;
+  };
 
   function storedFrom(loaded: LoadedIntents, record: SolanaIntentRecord, revision = loaded.revision): Stored {
     return { record, revision, identity: identityForRecord(loaded, record) };
@@ -295,16 +290,14 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
     } catch { /* recover() cancels unsigned records later; signed records reconcile. */ }
   }
 
-  function checkSession(trade: BoundSolanaTrade, session: SolanaWalletSession, own = false): void {
+  function checkSession(trade: BoundSolanaTrade, session: SolanaWalletSession): void {
     if (!isWalletSession(session) || session.tradeId !== trade.binding.tradeId) return fail('UNAUTHORIZED');
     if (session.chain !== walletChain) return fail('WRONG_CHAIN');
-    if (own) {
-      const connected = sessions.get(session);
-      if (!connected || connected.binding.networkId !== trade.binding.networkId ||
-          connected.binding.deploymentId !== trade.binding.deploymentId ||
-          connected.binding.tradeId !== trade.binding.tradeId) return fail('UNAUTHORIZED');
-      if (connected.profileId !== checkedProfileId(journal)) return fail('LOCKED');
-    }
+    const connected = sessions.get(session);
+    if (!connected || connected.binding.networkId !== trade.binding.networkId ||
+        connected.binding.deploymentId !== trade.binding.deploymentId ||
+        connected.binding.tradeId !== trade.binding.tradeId) return fail('UNAUTHORIZED');
+    if (connected.profileId !== checkedProfileId(journal)) return fail('LOCKED');
   }
 
   async function submitPrepared(
@@ -336,14 +329,15 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
   ): Promise<SolanaSubmission> {
     checkSession(trade, session);
     const replacement = rebuildOf === undefined ? null : captureRebuild(rebuildOf), epoch = authorityEpoch(trade);
-    const planned = value(plan(await read(trade)));
-    if (planned.role !== session.role || planned.feePayer !== session.address) return fail('UNAUTHORIZED');
-    const stored = await prepareIntent(context, trade, planned, replacement);
     const active = { ...context, assertActive: () => {
       assertActive();
       if (authorityEpoch(trade) !== epoch) fail('CANCELLED');
-      if (checkedProfileId(journal) !== stored.record.originProfileId) fail('LOCKED');
+      checkSession(trade, session);
     } };
+    const planned = value(plan(await read(trade)));
+    active.assertActive();
+    if (planned.role !== session.role || planned.feePayer !== session.address) return fail('UNAUTHORIZED');
+    const stored = await prepareIntent(active, trade, planned, replacement);
     return submitPrepared(trade, session, stored, active);
   }
 
@@ -369,7 +363,7 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
     trade: BoundSolanaTrade, session: SolanaWalletSession, action: PreparedSolanaActionKind | 'fund',
     extra: Readonly<FundOptions & PayoutOptions & RebuildOption>,
   ): Promise<PreparedSolanaAction | PreparedSolanaFunding> {
-    assertActive(); checkSession(trade, session, true);
+    assertActive(); checkSession(trade, session);
     const profile = checkedProfileId(journal), epoch = authorityEpoch(trade);
     let preparation: Preparation | undefined;
     const active: SolanaSubmitContext = { ...context, assertActive: () => {
@@ -377,7 +371,7 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
       if (authorityEpoch(trade) !== epoch) fail('CANCELLED');
       if (checkedProfileId(journal) !== profile) fail('LOCKED');
       if (preparation?.revoked) fail('CANCELLED');
-      checkSession(trade, session, true);
+      checkSession(trade, session);
     } };
     const plan: Planner = snapshot => action === 'fund' ? planFund(trade, snapshot, session.role, margins, extra)
       : action === 'release' ? planRelease(trade, snapshot, session.role, margins)
@@ -409,7 +403,7 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
         !samePreparation(record, preparation.stored.record)) return fail('INTEGRITY_FAILURE');
     if (record.state !== stored.record.state || record.signature !== stored.record.signature ||
         !isLocalPreMarker(record, preparation.stored.record.originProfileId)) return fail('CONFLICT');
-    const planned = value(preparation.plan(await read(trade)));
+    const planned = value(preparation.plan(await read(trade, loaded.records)));
     active.assertActive?.();
     if (planned.role !== record.role || planned.feePayer !== record.feePayer ||
         planned.action !== record.action || planned.expectedEscrowState !== record.expectedEscrowState ||
@@ -470,10 +464,11 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
       if (isTerminal(record) || isLocalUnsigned(record, profile)) continue;
       const observation = await observeIntent(context, trade, record);
       if (observation.kind === 'landed' && observation.err === null) {
-        const snapshot = await read(trade);
+        const snapshot = await read(trade, loaded.records);
         // Not yet visible to this finalized read: try again later. Visible but absent: the status was false.
         if (BigInt(snapshot.live.height) < BigInt(observation.slot)) continue;
-        if (!effectVisible(record, snapshot)) return fail('INTEGRITY_FAILURE');
+        if (!snapshot.escrow || !effectVisible(record, snapshot.escrow.state, snapshot.escrow.paidOut))
+          return fail('INTEGRITY_FAILURE');
       }
       revision = (await applyObservation(context, trade, storedFrom(loaded, record, revision), observation)).revision;
     }
@@ -537,7 +532,8 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
         return result;
       } catch (error) { return failure(codeOf(error)); }
     },
-    read: (trade: BoundSolanaTrade) => serialized(trade, () => read(trade)),
+    read: (trade: BoundSolanaTrade) => serialized(trade, async () =>
+      read(trade, (await loadIntents(journal, trade)).records)),
     prepare: (trade: BoundSolanaTrade, session: SolanaWalletSession, action: PreparedSolanaActionKind,
       extra: PayoutOptions & RebuildOption = {}) => {
       try {
