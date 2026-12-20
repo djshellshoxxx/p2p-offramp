@@ -37,8 +37,10 @@ party's encrypted backup private.
 
 To save ciphertext without selecting a wallet, choose **Export a locked backup
 without a wallet**. Under **Export a locked profile**, select the local ID, read
-the notice and choose **Download unchecked encrypted backup**. This download
-does not authenticate the saved file.
+the notice and choose **Download unchecked encrypted backup**. To check the
+saved file, return to wallet selection, open the matching original profile and
+follow the [backup verification steps](../../apps/web/README.md#backups-in-the-local-trading-apps).
+After a journal upgrade, export again to capture the new revision.
 
 The main document discovers Wallet Standard registrations, then requires explicit wallet selection and connection.
 Only `standard:connect`, `standard:events` and legacy `solana:signTransaction` are used. There is no generic signer or

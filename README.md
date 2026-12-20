@@ -20,7 +20,7 @@ remains in force. No application-owned server or custodian is required.
 
 The following test compositions use disposable local assets only.
 
-- **EVM localnet** supports relay discovery, negotiation, pre-acceptance cancellation and rejection,
+- **EVM localnet** supports relay discovery, listing withdrawal, negotiation, pre-acceptance cancellation and rejection,
   bilateral signatures, native and exact-transfer ERC-20 funding, seller release and timeout refund.
   The wallet reviews each transaction separately. A finalized receipt can show the execution fee,
   original deferred credit and current total credit for a recipient and asset. The total cannot identify
@@ -29,6 +29,9 @@ The following test compositions use disposable local assets only.
   fixed native SOL proposal, watch-only recovery, release or timeout refund and a separate payout.
   [Journal upgrades](packages/chain-solana/docs/retention.md) require an explicit per-trade review.
   The browser has no fresh Solana negotiation or SPL funding flow.
+
+Both local apps can [export encrypted profiles while locked and authenticate a saved file](apps/web/README.md#backups-in-the-local-trading-apps)
+against the exact unlocked revision. Neither action moves funds or recovers an external wallet.
 
 Never send real money in these builds. Basic escrow has no arbitrator. A seller who withholds release
 can cause the buyer to lose a fiat payment. Check the agreed amount and beneficiary in your own

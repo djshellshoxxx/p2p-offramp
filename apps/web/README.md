@@ -23,10 +23,25 @@ Restoring and unlocking a separate profile exercises fresh-key recovery. **Open 
 
 Profiles live in this browser's IndexedDB. A different origin can show an empty list even when the source profile still exists. With a profile unlocked, the **Offline transaction recovery references** section lets you inspect and export selected journal references. Keep the full encrypted backup for profile recovery. For historical chain inspection using those references, see the [canonical EVM recovery guide](../../docs/recovery/CANONICAL-EVM.md).
 
+## Backups in the local trading apps
+
+In either localnet app, **Export a locked profile** saves an unchecked
+encrypted copy without connecting a wallet. To check the actual download,
+unlock its original profile on the same browser origin. Under **Authenticate a
+backup file against this profile**, select the saved file and enter its
+passphrase. Choose **Verify this backup file**. Check the profile ID, revision
+and file digest. A match applies only to that check. Export and verify again
+after changing the profile. A fresh-key restore has its own ID and needs its
+own backup.
+
 ## EVM localnet recovery and payment simulation
 
-In the separate EVM localnet app, choose **Export a locked profile** to save an
-unchecked encrypted copy without a wallet. If a restore was interrupted, first
+**Withdraw offer** removes your current listing from discovery locally and
+requests removal from the relay. Others may retain copies. If the relay does
+not confirm, the listing may reappear after you lock the profile. Ending a
+private negotiation is a separate action. Neither changes accepted terms.
+
+If an EVM localnet restore was interrupted, first
 try unlocking the saved destination. If its messaging identity still needs
 linking, select that destination and open **Finish an interrupted restore**.
 Check both IDs. Enter the original file's `envelope.profileId` and the
