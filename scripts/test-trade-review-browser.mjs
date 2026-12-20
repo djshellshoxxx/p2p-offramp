@@ -12,7 +12,7 @@ import { resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { resolveChromiumPath } from './lib/chromium-path.mjs';
-import { buildWeb } from '../apps/web/scripts/build.mjs';
+import { buildWeb, scanBuild } from '../apps/web/scripts/build.mjs';
 import { encodePrivateAgreement } from '../packages/domain/src/trade-terms.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -66,6 +66,10 @@ try {
   const evidence = await buildWeb({ delivery: 'demo', outDir: out });
   assert.equal(evidence.syntheticDemo, true);
   assert.equal(evidence.ReleaseEnabled, 0);
+  const repeat = resolve(temporary, 'repeat-demo');
+  await buildWeb({ delivery: 'demo', outDir: repeat });
+  const flags = { syntheticDemo: true };
+  assert.deepEqual((await scanBuild(out, flags)).assets, (await scanBuild(repeat, flags)).assets, 'Repeated local demo builds must match byte hashes');
 
   server = createServer((request, response) => {
     response.setHeader('Cache-Control', 'no-store'); response.setHeader('X-Content-Type-Options', 'nosniff');
