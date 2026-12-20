@@ -16,10 +16,19 @@ export interface WalletBridge {
  * The physical prompt slot survives lock/cancel and lasts until the provider settles. A confirmation consumes one
  * exact finite request list; reads, relay messages and worker notifications can never mint another prompt budget.
  */
-export function createLocalnetWalletBridge(provider: Eip1193Provider, now: () => number = Date.now): WalletBridge {
+export function createLocalnetWalletBridge(provider: Eip1193Provider, now: () => number = Date.now,
+  monotonicNow: () => number = () => performance.now()): WalletBridge {
   let disposed = false, connect = false, physicalPrompt = false, generation = 0;
-  let approval: { readonly generation: number; readonly deadline: number; readonly requests: readonly string[]; next: number } | null = null;
+  type Approval = { readonly generation: number; readonly deadline: number; readonly monotonicDeadline: number;
+    readonly requests: readonly string[]; next: number };
+  let approval: Approval | null = null;
   const revoke = (): void => { generation++; connect = false; approval = null; };
+  const stillApproved = (current: Approval): boolean => {
+    const fresh = now() < current.deadline && monotonicNow() < current.monotonicDeadline;
+    if (current !== approval) return false;
+    if (!fresh) approval = null;
+    return fresh;
+  };
   return {
     beginConnect() {
       if (disposed || physicalPrompt || connect || approval) return rejected();
@@ -28,7 +37,10 @@ export function createLocalnetWalletBridge(provider: Eip1193Provider, now: () =>
     },
     beginReview(review) {
       if (disposed || physicalPrompt || connect || approval || !Number.isSafeInteger(review.expiresAtMs) ||
-          review.expiresAtMs <= now() || !Array.isArray(review.walletRequests)) return rejected();
+          !Array.isArray(review.walletRequests)) return rejected();
+      // Match the controller's two clocks. A wall-clock rollback during a prompt must not extend consent.
+      const start = monotonicNow(), remaining = review.expiresAtMs - now();
+      if (!Number.isFinite(start) || !Number.isSafeInteger(remaining) || remaining <= 0) return rejected();
       const requests = review.walletRequests;
       switch (review.action) {
         case 'offer': case 'accept':
@@ -40,33 +52,39 @@ export function createLocalnetWalletBridge(provider: Eip1193Provider, now: () =>
           break;
         default: return rejected();
       }
-      const current = { generation, deadline: review.expiresAtMs, requests: review.walletRequests.map(request => JSON.stringify(request)), next: 0 };
+      const current = { generation, deadline: review.expiresAtMs, monotonicDeadline: start + remaining,
+        requests: requests.map(request => JSON.stringify(request)), next: 0 };
       approval = current;
       return () => { if (approval === current) approval = null; };
     },
     revoke,
     async request(request) {
-      if (disposed || !request || typeof request.method !== 'string' || JSON.stringify(request).length > 80_000) return rejected();
-      if (READS.has(request.method)) return provider.request(request);
+      if (disposed || !request) return rejected();
+      // The provider owns its argument after dispatch. Never consult it to decide whether a late reply grants signing authority.
+      const { method } = request;
+      const payload = JSON.stringify(request);
+      if (typeof method !== 'string' || typeof payload !== 'string' || payload.length > 80_000) return rejected();
+      if (READS.has(method)) return provider.request(request);
       if (physicalPrompt) return rejected();
       const epoch = generation, current = approval;
-      if (request.method === 'eth_requestAccounts') {
+      if (method === 'eth_requestAccounts') {
         if (!connect || request.params !== undefined && request.params.length !== 0) return rejected();
         connect = false;
       } else {
-        if (!REVIEWED_METHODS.has(request.method)) return rejected();
-        if (!current || current.generation !== epoch || current.deadline <= now() || current.requests[current.next] !== JSON.stringify(request)) return rejected();
+        if (!REVIEWED_METHODS.has(method)) return rejected();
+        if (!current || current.generation !== epoch || !stillApproved(current) || current.requests[current.next] !== payload) return rejected();
         current.next++;
       }
       physicalPrompt = true;
       try {
         const send = provider.request;
+        if (current && !stillApproved(current)) return rejected();
         if (disposed || epoch !== generation) return rejected();
-        const value = await send.call(provider, request);
+        const value = await Reflect.apply(send, provider, [request]);
         if (disposed || epoch !== generation) return rejected();
         // A signature can still authorize subsequent work. A send may already have
         // broadcast, so preserve its result for reconciliation after the deadline.
-        if (request.method === 'eth_signTypedData_v4' && (!current || current !== approval || current.deadline <= now())) return rejected();
+        if (method === 'eth_signTypedData_v4' && (!current || !stillApproved(current))) return rejected();
         return value;
       } catch (error) {
         if (approval === current) approval = null;

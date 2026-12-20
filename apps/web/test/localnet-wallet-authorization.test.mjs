@@ -51,3 +51,53 @@ test('a transaction already handed to the wallet retains its hash past the promp
   assert.equal(await bridge.request(send), hash);
   await assert.rejects(bridge.request(send), { code: 4100 });
 });
+
+test('a provider mutating its request cannot turn an expired signature into a send result', async () => {
+  let now = 0;
+  const bridge = createLocalnetWalletBridge({ async request(input) {
+    input.method = 'eth_sendTransaction';
+    now = 50;
+    return 'signature';
+  } }, () => now);
+  bridge.beginReview(review('offer', [first, second]));
+  await assert.rejects(bridge.request(structuredClone(first)), { code: 4100 });
+  now = 0;
+  await assert.rejects(bridge.request(second), { code: 4100 });
+});
+
+test('reading the wallet method cannot delay a transaction prompt past its review deadline', async () => {
+  let now = 0, calls = 0;
+  const bridge = createLocalnetWalletBridge({ get request() {
+    now = 50;
+    return async () => { calls++; };
+  } }, () => now);
+  bridge.beginReview(review('fund', [send]));
+  await assert.rejects(bridge.request(send), { code: 4100 });
+  assert.equal(calls, 0);
+});
+
+test('an observed expiry permanently retires the grant even if the wall clock rolls back', async () => {
+  let now = 0, calls = 0;
+  const bridge = createLocalnetWalletBridge({ async request() { calls++; } }, () => now);
+  bridge.beginReview(review('approve', [send]));
+  now = 50;
+  await assert.rejects(bridge.request(send), { code: 4100 });
+  now = 1;
+  await assert.rejects(bridge.request(send), { code: 4100 });
+  assert.equal(calls, 0);
+});
+
+test('the remaining review lifetime also bounds prompts and signatures when the wall clock stalls', async () => {
+  let elapsed = 100, calls = 0;
+  const bridge = createLocalnetWalletBridge({ async request() {
+    calls++;
+    elapsed += 10;
+    return 'signature';
+  } }, () => 40, () => elapsed);
+  bridge.beginReview(review('offer', [first, second]));
+  await assert.rejects(bridge.request(first), { code: 4100 });
+  bridge.beginReview(review('release', [send]));
+  elapsed += 10;
+  await assert.rejects(bridge.request(send), { code: 4100 });
+  assert.equal(calls, 1);
+});
