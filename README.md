@@ -1,17 +1,9 @@
 # P2P Off-ramp
 
-New research: [reusable upstream code for unfinished features](docs/research/reuse-2026-11-03/README.md)
-(2026-11-03; current gaps, exact source/license evidence and intended integration points).
-
-Current engineering checkpoint: [continuous consolidation handoff](docs/engineering/CONSOLIDATION_HANDOFF.md),
-[machine-readable state](docs/engineering/consolidation-state.json), and
-[source-backed feature matrix](docs/engineering/FEATURE_MATRIX.md). The inventory covers 192 branches at
-`main@5c5a84e`; seven retained source branches are combined on `codex/max-consolidation-20261119`.
-The handoff distinguishes verified source, staging integration, hosted qualification and remaining release work.
-Start with the **[User Guide](docs/wiki-source/User-Guide.md)** or **[Developer Guide](docs/wiki-source/Developer-Guide.md)**.
-The [November 18 reconciliation](docs/consolidation/2026-11-18-documentation-reconciliation.md),
-[earlier consolidation report](docs/execution/CONSOLIDATION-RESULT-2026-11-18.md) and
-[task ledger](tasks/todo.md) preserve historical checkpoints. Their older draft/merge statements are not current status.
+Start with the [User Guide](docs/wiki-source/User-Guide.md) or [Developer Guide](docs/wiki-source/Developer-Guide.md).
+For the current development candidate, see the [pinned inventory and completion plan](docs/engineering/CORE_INTEGRATION_20261220.md).
+The [November handoff](docs/engineering/CONSOLIDATION_HANDOFF.md), [reuse research](docs/research/reuse-2026-11-03/README.md)
+and [task ledger](tasks/todo.md) preserve earlier evidence.
 
 Experimental **software artwork** exploring client-side, noncustodial peer-to-peer exchange. The functional descriptions, development status, risks, licensing and acceptance gates below remain applicable.
 
@@ -22,28 +14,30 @@ confirmation; the application cannot guarantee that fiat is received or irrevers
 
 ## Current state
 
-The baseline `main@5c5a84ef6300330700c8b0ca54d074ac113f08be` already includes encrypted profiles and
-fresh-key recovery, signed EVM terms and bilateral peer acceptance, native/ERC-20 escrow, isolated localnet
-buyer/seller browser workflows, exact-token approval and settlement recovery, same-terms resumption,
-independent native Nostr relay interoperability tests, and the Solana native client with durable recovery.
-These are source capabilities with explicit acceptance scopes, not proof of production release readiness.
+The ordinary app is an offline, encrypted workspace for reviewing and recovering local data.
+The synthetic demo adds example terms. Neither build can trade. The [client-side requirement](docs/adr/ADR-CLIENT-SIDE-2026-10-24.md)
+remains in force. No application-owned server or custodian is required.
 
-The current staging source also combines bounded file review, relay-readiness publication, QR grouping/parser
-repairs, public QR image/camera review, funded Solana browser exits, and documentation/lab tooling.
-QR and Solana form labels have been corrected, and the combined build checks preserve separate public-decoder,
-EVM and Solana runtime boundaries. Exact source parents, test results and unresolved hosted checks are recorded
-in the [consolidation handoff](docs/engineering/CONSOLIDATION_HANDOFF.md).
+The following test compositions use disposable local assets only.
 
-The ordinary static application provides encrypted local workspace and offline review. Native EVM and Solana
-trading compositions remain explicit isolated localnet profiles. Approved live trust/bootstrap, production
-wallet/device qualification and an authorized deployment remain separate. `ReleaseEnabled=0`; no real-funds
-readiness is claimed. No mandatory application-owned backend exists; the
-[client-side requirement](docs/adr/ADR-CLIENT-SIDE-2026-10-24.md) remains normative.
+- **EVM localnet** supports relay discovery, negotiation, pre-acceptance cancellation and rejection,
+  bilateral signatures, native and exact-transfer ERC-20 funding, seller release and timeout refund.
+  The wallet reviews each transaction separately. A finalized receipt can show the execution fee,
+  original deferred credit and current total credit for a recipient and asset. The total cannot identify
+  a specific withdrawal. Uncertain submissions require reconciliation before another send.
+- **[Solana localnet](docs/consolidation/SOLANA_BROWSER_RECOVERY.md)** supports reviewed seller funding of a
+  fixed native SOL proposal, watch-only recovery, release or timeout refund and a separate payout.
+  [Journal upgrades](packages/chain-solana/docs/retention.md) require an explicit per-trade review.
+  The browser has no fresh Solana negotiation or SPL funding flow.
 
-Solana's staged browser feature recovers already funded native-SOL escrows; it does not complete Solana offer,
-negotiation or funding UI parity. QR decoding and fingerprint equality do not authenticate an invite or establish
-backup recoverability. Arbitration, proof, location, courier and advanced privacy references remain separate
-experimental work. The basic escrow has seller release and timeout refund, without an arbitration authority.
+Never send real money in these builds. Basic escrow has no arbitrator. A seller who withholds release
+can cause the buyer to lose a fiat payment. Check the agreed amount and beneficiary in your own
+account before release. A chat message or screenshot cannot establish receipt or irreversibility.
+QR decoding and matching fingerprints cannot establish invite authenticity or backup recoverability.
+
+**Release remains disabled** (`ReleaseEnabled=0`). The [accepted decisions](docs/adr/ACCEPTED-DECISIONS-2026-11-04.md)
+leave D2 testnet trust, signing and deployment with the owner. Local evidence does not qualify public
+networks, external wallet products, physical devices or a production release.
 
 ## Future features
 
@@ -61,7 +55,8 @@ Captured from the synthetic, test-only demo build (`npm run build:demo`), which 
 
 ## Local checks
 
-Requires Node 24+ and Python 3.12+ for the spec tool. Dependencies are pinned in package-lock.json; emitted runtime assets retain third-party MIT attribution. Chromium is required for local browser checks, not as an app-owned server.
+Use Node 24 and Python 3.12 with the pinned dependencies. Chromium runs the browser checks.
+The [third-party notices](THIRD_PARTY_NOTICES.md) include the QR decoder’s Apache 2.0 license.
 
 ```sh
 npm ci --ignore-scripts
@@ -72,18 +67,18 @@ npm run check:specs
 npm run check:boundaries
 npm run test:build-policy
 npm run build
-npm run build:demo   # synthetic test-only demo artifact; never deploy
+npm run build:demo   # synthetic tests only
 npm run test:browser
 npm run test:web:browser
 ```
 
-Optional independent fixture verification requires Python `cryptography`:
+Use Python `cryptography` for the independent vault fixture check.
 
 ```sh
 python packages/storage/test/fixtures/verify_vault_fixture.py
 ```
 
-`npm run test:specs` also runs the independent G16 OpenSSL signature oracle (`scripts/vectors/check_g16_evm_openssl.py`), which imports `cryptography` and fails without it. CI installs the complete hash-pinned development closure; that pin set admits only CPython 3.12 on Linux x86_64 (manylinux) wheels, so use a matching virtual environment locally:
+`npm run test:specs` also runs the independent G16 OpenSSL signature oracle (`scripts/vectors/check_g16_evm_openssl.py`), which imports `cryptography` and fails without it. CI uses the hash-pinned wheels for CPython 3.12 on Linux x86_64. Use a matching virtual environment for these checks.
 
 ```sh
 python3.12 -m venv .venv-oracle
@@ -103,7 +98,8 @@ Trading remains disabled; these checks do not qualify a real-funds release.
 The [autonomous local EVM pass](docs/execution/EXECUTION-STATUS.md) adds immutable test escrow,
 read-only chain/receipt validation, explicit journaled execution, bounded signed discovery/transport,
 and a real two-party loopback-chain recovery test. Run `npm ci --ignore-scripts --prefix packages/escrow-evm`
-on Linux x64, then `npm run test:escrow` and `npm run test:local-evm`. These modules remain excluded from
+in a separate clean checkout on Linux x64, then `npm run test:escrow` and `npm run test:local-evm`.
+Keep that nested installation out of the ordinary build workspace to preserve the import boundary. These modules remain excluded from
 the shipped app. The [full code audit](docs/execution/CODE-AUDIT-2026-10-30.md) records nine resolved
 findings, verification and remaining human-input/later-integration gates.
 

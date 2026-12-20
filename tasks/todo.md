@@ -1,4 +1,9 @@
-# Autonomous task ledger — 2026-10-31
+# Core integration
+
+Use the [20 December inventory and ordered plan](../docs/engineering/CORE_INTEGRATION_20261220.md) for the current candidate.
+The EVM localnet now uses D1 bilateral acceptance. Hosted qualification and D8 Tier C approval remain separate gates.
+
+## Historical task ledger — 2026-10-31
 
 November 16 D1 continuation: [candidate EOA proof contract](../docs/integration/peer-acceptance-v1-candidate.md)
 implements the offline two-signature primitive, exact proposed fields/vectors,

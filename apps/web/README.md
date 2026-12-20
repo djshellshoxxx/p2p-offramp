@@ -39,7 +39,8 @@ public JSON can be used with the existing
 which deployment and terms to inspect and does not establish current chain state.
 The separate local-validator build also supports seller-directed native SOL funding.
 Open an encrypted profile and paste the fixed proposal into **Funding proposal JSON**.
-Choose **Save seller funding proposal**, then **Connect seller wallet** on the saved card.
+Choose **Save seller funding proposal**. Read and check each disclosure and choose
+**Acknowledge settlement risks**, then **Connect seller wallet** on the saved card.
 Choose **Review funding**, check the seller, buyer, lamports, deadlines, escrow address and
 fee information, then choose **Confirm and sign in wallet**. Use **Refresh finalized state**
 to check the outcome. The recovery card appears once the validator reports the finalized escrow.

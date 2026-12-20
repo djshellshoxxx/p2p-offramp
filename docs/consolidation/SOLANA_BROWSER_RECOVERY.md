@@ -17,7 +17,8 @@ JSON.stringify({ format: 'p2p-offramp/solana-local-funding-proposal/v1', terms }
 
 Paste that JSON (up to 4,096 UTF-8 bytes) into **Funding proposal JSON** in an open profile.
 **Save seller funding proposal** records the terms in the encrypted vault. On that proposal,
-choose **Connect seller wallet**, then **Review funding**. Check the parties, principal in
+review the manual risks and check each acknowledgment. Choose **Acknowledge settlement risks**,
+then **Connect seller wallet** and **Review funding**. Check the parties, principal in
 lamports, escrow and deadlines. Fees, rent and total debit are shown as unknown.
 **Confirm and sign in wallet** requests one signature for the reviewed message.
 An uncertain send stays in the journal. Use **Refresh finalized state** to reconcile it.
@@ -41,6 +42,10 @@ proposal-only profiles load local journal history and require an explicit refres
 reconciliation. Neither path automatically resends. Recovery import refuses an occupied private record ID, including
 unknown record families, and retains the revision inspected before that read for its single encrypted commit.
 
+Either party may inspect an imported escrow without connecting or approving the risks.
+Before connecting, acknowledge the risks for the selected role, terms and profile. A fresh-key
+restore needs a fresh acknowledgment. Risk consent never substitutes for checking a bank receipt.
+Use **Review journal upgrade** only after reading the [format and retention policy](../../packages/chain-solana/docs/retention.md).
 Recovery reviews require an explicit connection matching the saved seller or buyer role. A definitively dropped
 exit requires its own eligible replacement review; ordinary review cannot silently replace it. A dropped predecessor
 with a successor cannot be reused, including after that successor is cancelled or fails. Stale selectors are refused

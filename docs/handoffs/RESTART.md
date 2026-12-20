@@ -1,7 +1,12 @@
-# P2P Offramp restart — one EVM trade
+# P2P Offramp restart
 
-**Current restart contract (2026-11-04):** M-0 (land PR #26) is split, fixed and waiting on the owner.
-Start from this section; the 2026-10-31 contract and everything below it are historical provenance.
+Start with the [20 December integration plan](../engineering/CORE_INTEGRATION_20261220.md) and the
+[accepted decisions](../adr/ACCEPTED-DECISIONS-2026-11-04.md). Refresh the main and pull request head IDs
+before relying on hosted checks. Preserve the D8 approval gate and the owner-controlled D2 trust root.
+
+## Historical restart contract from 4 November 2026
+
+The following records describe the old split of PR #26. They are retained for provenance.
 
 - **`main`:** `e9b9db3`, unchanged by the 2026-11-04 run. Nothing was merged: the merge policy (D8) is
   undecided, and Tier C stages always need owner approval.
