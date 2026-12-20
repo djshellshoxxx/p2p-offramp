@@ -127,6 +127,22 @@ try {
   assert.equal(decodeTrade(await rpc('eth_call', [{ to: escrow, data: buildGetTrade(escrow, first).data }, 'latest'])).state, 'released');
   pass('seller release reaches canonical native escrow state after a new exact transaction review');
 
+  const releaseHash = seller.snapshot.trades.find(trade => trade.id === first).intents.find(intent => intent.action === 'release').hash;
+  await buyer.command({ type: 'refresh' });
+  const check = { type: 'receipt.check', tradeId: first, hash: releaseHash };
+  await buyer.command(check);
+  const receipt = buyer.snapshot.trades.find(trade => trade.id === first).settlement;
+  const inclusion = await rpc('eth_getTransactionReceipt', [releaseHash]);
+  assert.equal(receipt.feeWei, (BigInt(inclusion.gasUsed) * BigInt(inclusion.effectiveGasPrice)).toString());
+  assert.equal(receipt.payer, inclusion.from); assert.equal(receipt.hash, releaseHash);
+  assert.equal(receipt.recipient, buyer.snapshot.wallet.account); assert.equal(receipt.deferred, false);
+  assert.equal(receipt.aggregateCredit, '0'); assert.equal(receipt.blockHash, inclusion.blockHash);
+  const badReceipt = await buyer.command({ ...check, hash: '0x' + 'ff'.repeat(32) }, false);
+  assert.equal(badReceipt.code, 'RECEIPT_UNVERIFIED');
+  assert.equal(buyer.snapshot.trades.find(trade => trade.id === first).settlement, null);
+  assert.equal(counts.sends, 2);
+  pass('buyer independently checks the finalized release fee and payout without signing, and a missing receipt clears the previous result');
+
   // A second negotiation in the same two independent profiles exercises real UI session selection and full history backup.
   const recoverySeller = seller, recoveryBuyer = buyer;
   const second = await acceptTrade(recoverySeller, recoveryBuyer);
@@ -182,6 +198,12 @@ try {
   assert.equal(restored.snapshot.trades.find(trade => trade.id === second).chainState, 'refunded'); assert.equal(counts.sends, beforeRestoreSends + 1);
   assert.equal(decodeTrade(await rpc('eth_call', [{ to: escrow, data: buildGetTrade(escrow, second).data }, 'latest'])).state, 'refunded');
   assert.equal(markers, counts.sends);
+  const refundHash = restored.snapshot.trades.find(trade => trade.id === second).intents.find(intent => intent.action === 'refund').hash;
+  await restored.command({ type: 'receipt.check', tradeId: second, hash: refundHash });
+  const refundReceipt = restored.snapshot.trades.find(trade => trade.id === second).settlement;
+  assert.equal(refundReceipt.recipient, restored.snapshot.wallet.account);
+  assert.equal(refundReceipt.state, 'refunded'); assert.equal(refundReceipt.deferred, false);
+  assert.equal(counts.sends, beforeRestoreSends + 1);
   pass('restored original seller refunds after native expiry through one new reviewed transaction and canonical journal');
   const wire = JSON.stringify(relay.events);
   for (const privateText of ['SYNTHETIC private bank', 'SYNTHETIC durable private chat', addresses[0], addresses[1], 'terms-accept', 'sellerNonce']) assert.equal(wire.includes(privateText), false);

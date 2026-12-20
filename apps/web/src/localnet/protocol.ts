@@ -9,6 +9,7 @@ export type LocalnetCommand =
   | { readonly type: 'ad.take'; readonly adKey: string }
   | { readonly type: 'session.select'; readonly sessionId: string }
   | { readonly type: 'session.cancel' | 'session.reject'; readonly sessionId: string; readonly endId: string; readonly tradeId: string | null }
+  | { readonly type: 'receipt.check'; readonly tradeId: string; readonly hash: string }
   | { readonly type: 'trade.resume'; readonly tradeId: string }
   | { readonly type: 'review.prepare'; readonly action: 'offer'; readonly sessionId: string; readonly fiatMinorUnits: string;
       readonly fiatScale: number; readonly paymentInstructions: string; readonly acceptForSeconds?: number; readonly escrowForSeconds?: number }
@@ -40,7 +41,13 @@ export interface LocalnetSessionView {
   readonly endId: string | null;
   readonly buyerAddress: string; readonly tradeId: string | null;
 }
+export interface LocalnetSettlement {
+  readonly state: 'released' | 'refunded'; readonly recipient: string; readonly deferred: boolean;
+  readonly hash: string; readonly payer: string; readonly feeWei: string; readonly block: string; readonly blockHash: string;
+  readonly aggregateCredit: string; readonly observedBlock: string; readonly observedHash: string;
+}
 export interface LocalnetTradeView {
+  readonly settlement: LocalnetSettlement | null;
   readonly id: string; readonly sessionId: string | null; readonly role: 'seller' | 'buyer'; readonly restored: boolean;
   readonly seller: string; readonly buyer: string; readonly assetId: string; readonly amountBaseUnits: string;
   readonly fiatCurrency: string; readonly fiatMinorUnits: string; readonly fiatScale: number; readonly paymentInstructions: string;

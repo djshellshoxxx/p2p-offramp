@@ -163,6 +163,9 @@ try {
   assert.equal((await seller.command({ type: 'review.prepare', action: 'release', tradeId: first }, false)).code, 'FIAT_RECEIPT_CONFIRMATION_REQUIRED');
   await confirm(seller, await review(seller, { action: 'release', tradeId: first, fiatReceiptConfirmed: true })); await refreshBoth(seller, buyer);
   assert.equal(findTrade(seller, first).chainState, 'released'); assert.equal(await balance(addresses[1]), buyerBefore + 2500n);
+  await seller.command({ type: 'receipt.check', tradeId: first, hash: findTrade(seller, first).intents.find(intent => intent.action === 'release').hash });
+  assert.equal(findTrade(seller, first).settlement.deferred, false);
+  assert.equal(findTrade(seller, first).settlement.aggregateCredit, '0');
   assert.equal(await balance(fixture.escrow), 0n); assert.equal(counts.sends, 4);
   pass('independent funding and seller bank-receipt release transfer the exact ERC20 principal to the bound buyer');
 
@@ -187,6 +190,9 @@ try {
   };
   await confirm(restored, await review(restored, { action: 'refund', tradeId: second })); await mine(); await restored.command({ type: 'refresh' });
   assert.equal(findTrade(restored, second).chainState, 'refunded'); assert.equal(await balance(addresses[0]), sellerBeforeRefundTrade);
+  await restored.command({ type: 'receipt.check', tradeId: second, hash: findTrade(restored, second).intents.find(intent => intent.action === 'refund').hash });
+  assert.equal(findTrade(restored, second).settlement.deferred, false);
+  assert.equal(findTrade(restored, second).settlement.aggregateCredit, '0');
   assert.equal(counts.sends, beforeRestore + 1); restored.external.request = originalRequest;
   pass('fresh-key restoration preserves ERC20 history and refund exits without renewed D1 or an allowance-query veto');
 

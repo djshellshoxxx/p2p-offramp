@@ -198,6 +198,13 @@ try {
   assert.equal(await trade(seller.page, first).getByRole('button', { name: 'Review release', exact: true }).isEnabled(), false);
   await trade(seller.page, first).getByRole('checkbox').check(); await prepare(seller, first, 'release'); await confirm(seller);
   await fixture.mine(); await refresh(seller); await state(seller.page, first, 'released');
+  const panel = trade(seller.page, first).getByRole('region', { name: 'Settlement receipt' });
+  await panel.getByRole('button', { name: 'Check finalized receipt' }).click();
+  const receipt = panel.getByTestId('settlement-receipt');
+  await receipt.waitFor();
+  assert.match(await receipt.textContent(), /Execution gas fee[1-9][0-9]* wei paid by/);
+  assert.equal(fixture.counts.sends, 2, 'receipt inspection grants no send');
+
   assert.equal(decodeTrade(await fixture.rpc('eth_call', [{ to: fixture.escrow, data: buildGetTrade(fixture.escrow, first).data }, 'latest'])).state, 'released');
   pass('explicit funding and bank-receipt release reach the real escrow; cancelled review and chat alone send nothing');
 

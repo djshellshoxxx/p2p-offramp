@@ -32,6 +32,16 @@ export interface ReceiptObservation {
   readonly succeeded: boolean | null;
   readonly nonce: string | null;
 }
+export interface SettlementRequest {
+  readonly state: 'released' | 'refunded'; readonly hash: string; readonly observed: LiveAnchor; readonly previous: LiveAnchor;
+  /** Built by the trusted wallet ABI facade, never supplied by the document. */
+  readonly to: string; readonly data: string; readonly creditData: string;
+}
+export interface SettlementEvidence {
+  readonly transactionHash: string; readonly payer: string; readonly blockHash: string; readonly height: string;
+  readonly anchor: LiveAnchor; readonly feeWei: string; readonly aggregateCredit: string;
+  readonly logs: readonly {readonly address:string; readonly topics: readonly string[]; readonly data:string}[];
+}
 class ReadFailure extends Error { readonly code: CoreErrorCode; constructor(code: CoreErrorCode) { super('EVM read unavailable.'); this.code = code; } }
 const fail = (code: CoreErrorCode = 'INTEGRITY_FAILURE'): never => { throw new ReadFailure(code); };
 const hex = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
@@ -77,6 +87,31 @@ function calldata(value: unknown): string { if (typeof value !== 'string' || val
 function counter(value: number): number { if (!Number.isSafeInteger(value) || value < 0) return fail('INVALID_INPUT'); return value; }
 function header(input: unknown): { height: bigint; hash: string; timestamp: bigint } {
   return { height: quantity(own(input, 'number')), hash: hash(own(input, 'hash')), timestamp: quantity(own(input, 'timestamp')) };
+}
+// Snapshot the transaction-scoped fields before another provider call. Only bounded escrow events leave the reader.
+function executionDetail(receipt: unknown, tx: string, block: string, height: bigint, escrow: string) {
+  const index = quantity(own(receipt,'transactionIndex')), gasUsed = quantity(own(receipt,'gasUsed'));
+  const gasPrice = quantity(own(receipt,'effectiveGasPrice')), raw = own(receipt,'logs');
+  if (!gasUsed || gasUsed * gasPrice >= 1n << 256n || !Array.isArray(raw) || raw.length > 64) return fail();
+  const logs = [];
+  let last = -1n;
+  for (let i = 0; i < raw.length; i++) {
+    const log = Object.getOwnPropertyDescriptor(raw, String(i))?.value;
+    const position = quantity(own(log,'logIndex'));
+    if (position <= last || own(log,'removed') !== false || hash(own(log,'transactionHash')) !== tx ||
+        hash(own(log,'blockHash')) !== block || quantity(own(log,'blockNumber')) !== height ||
+        quantity(own(log,'transactionIndex')) !== index) return fail();
+    last = position;
+    if (address(own(log,'address')) !== escrow) continue;
+    const values = own(log,'topics'), data = own(log,'data');
+    if (logs.length >= 2 || !Array.isArray(values) || values.length < 1 || values.length > 4 ||
+        typeof data !== 'string' || !/^0x[0-9a-f]{128}$/.test(data)) return fail();
+    const topics: string[] = [];
+    for (let j = 0; j < values.length; j++) topics.push(hash(Object.getOwnPropertyDescriptor(values,String(j))?.value));
+    logs.push(Object.freeze({address:escrow, topics:Object.freeze(topics), data}));
+  }
+  if (!logs.length) return fail();
+  return { index, gasUsed, gasPrice, logs:Object.freeze(logs) };
 }
 function expectation(input: EscrowExpectation): EscrowExpectation {
   const seller = address(own(input, 'seller')), buyer = address(own(input, 'buyer'));
@@ -177,6 +212,15 @@ export class EvmChainReader {
   validateLive(networkId: string, deploymentId: string, signal?: AbortSignal): Promise<CoreResult<LiveAnchor>> {
     return this.#run(signal,async context => { const live = await this.#live(networkId,deploymentId,context); await this.#recheck(live,context); return live.anchor; });
   }
+  async #escrowAt(binding: TradeBinding, wanted: EscrowExpectation, live: Live, context: Context) {
+    const asset = live.network.assets.find(value => wanted.asset === ZERO ? value.kind === 'native' : value.kind === 'erc20' && value.address === wanted.asset);
+    if (!asset || !live.deployment.supportedAssetIds.includes(asset.id)) return fail('UNSUPPORTED_PROVIDER');
+    const layout = this.#layouts === undefined ? 'legacy-escrows-v1' : this.#layouts[live.anchor.codeKeccak256];
+    if (layout === undefined) return fail('UNSUPPORTED_PROVIDER');
+    const escrow = decodeEscrow(await context.call('eth_call',[{to:live.deployment.address,data:`0x${SELECTORS[layout]}${binding.tradeId}`},live.stateAt]), layout);
+    if (escrow.state !== 'absent' && (escrow.seller !== wanted.seller || escrow.buyer !== wanted.buyer || escrow.asset !== wanted.asset || escrow.amountBaseUnits !== wanted.amountBaseUnits || escrow.expirySeconds !== wanted.expirySeconds)) return fail();
+    return escrow;
+  }
   read(input: TradeBinding, request: EvmReadRequest, expected: EscrowExpectation): Promise<CoreResult<EvmEscrowSnapshot>> {
     return this.#run(request.signal, async context => {
       let binding: TradeBinding;
@@ -184,12 +228,7 @@ export class EvmChainReader {
       if (binding.chain !== 'evm' || !/^[0-9a-f]{64}$/.test(binding.tradeId)) return fail('INVALID_INPUT');
       const generation = counter(request.generation), requestSequence = counter(request.requestSequence), wanted = expectation(expected);
       const live = await this.#live(binding.networkId,binding.deploymentId,context);
-      const asset = live.network.assets.find(value => wanted.asset === ZERO ? value.kind === 'native' : value.kind === 'erc20' && value.address === wanted.asset);
-      if (!asset || !live.deployment.supportedAssetIds.includes(asset.id)) return fail('UNSUPPORTED_PROVIDER');
-      const layout = this.#layouts === undefined ? 'legacy-escrows-v1' : this.#layouts[live.anchor.codeKeccak256];
-      if (layout === undefined) return fail('UNSUPPORTED_PROVIDER');
-      const escrow = decodeEscrow(await context.call('eth_call',[{to:live.deployment.address,data:`0x${SELECTORS[layout]}${binding.tradeId}`},live.stateAt]), layout);
-      if (escrow.state !== 'absent' && (escrow.seller !== wanted.seller || escrow.buyer !== wanted.buyer || escrow.asset !== wanted.asset || escrow.amountBaseUnits !== wanted.amountBaseUnits || escrow.expirySeconds !== wanted.expirySeconds)) return fail();
+      const escrow = await this.#escrowAt(binding, wanted, live, context);
       await this.#recheck(live,context);
       const observedAt = counter((this.#options.now ?? Date.now)());
       return Object.freeze({escrow,anchor:live.anchor,observation:Object.freeze({binding,generation,requestSequence,anchor:Object.freeze({height:live.anchor.height,hash:live.anchor.hash}),state:escrow.state,finality:'finalized' as const,observedAt})});
@@ -198,6 +237,30 @@ export class EvmChainReader {
   async readValidated(binding: TradeBinding, request: EvmReadRequest, expected: EscrowExpectation): Promise<CoreResult<ChainObservation>> {
     const result = await this.read(binding,request,expected);
     return result.ok ? {ok:true,value:result.value.observation} : result;
+  }
+  async #inclusion(context: Context, live: Live, transactionHash: string, from: string | null, to: string,
+    expectedData: string, expectedValue: string, nonceExpected: string | undefined, detailed: boolean) {
+    const receipt = await context.call('eth_getTransactionReceipt',[transactionHash]);
+    if (receipt === null) return null;
+    const receiptHash = hash(own(receipt,'transactionHash')), blockHash = hash(own(receipt,'blockHash')), height = quantity(own(receipt,'blockNumber'));
+    const status = quantity(own(receipt,'status'));
+    const payer = address(own(receipt,'from'));
+    if (status > 1n || receiptHash !== transactionHash || (from !== null && payer !== from) || address(own(receipt,'to')) !== to) return fail();
+    const detail = detailed ? executionDetail(receipt, transactionHash, blockHash, height, to) : null;
+    const transaction = await context.call('eth_getTransactionByHash',[transactionHash]);
+    if (hash(own(transaction,'hash')) !== transactionHash || address(own(transaction,'from')) !== payer || address(own(transaction,'to')) !== to || hash(own(transaction,'blockHash')) !== blockHash || quantity(own(transaction,'blockNumber')) !== height) return fail();
+    if (own(transaction,'input') !== expectedData || quantity(own(transaction,'value')).toString() !== expectedValue) return fail();
+    const nonce = quantity(own(transaction,'nonce')).toString();
+    if (nonceExpected !== undefined && nonce !== nonceExpected) return fail();
+    if (detail && (quantity(own(transaction,'transactionIndex')) !== detail.index ||
+        quantity(own(transaction,'chainId')).toString() !== live.network.chainIdentity ||
+        quantity(own(transaction,'gas')) < detail.gasUsed || quantity(own(transaction,'gasPrice')) !== detail.gasPrice)) return fail();
+    const canonical = header(await context.call('eth_getBlockByNumber',[`0x${height.toString(16)}`,false]));
+    if (canonical.height !== height) return fail();
+    // At the anchored height the validated anchor is the reference: a header for N from another backend that
+    // disagrees with H is refused, as the recheck would. Below N the header is still matched by height only.
+    if (height === BigInt(live.anchor.height) && canonical.hash !== live.anchor.hash) return fail();
+    return { payer, blockHash, height, status, nonce, canonical, detail };
   }
   receipt(input: TradeBinding, expected: ExpectedEscrowTransaction, signal?: AbortSignal): Promise<CoreResult<ReceiptObservation>> {
     return this.#run(signal, async context => {
@@ -210,23 +273,58 @@ export class EvmChainReader {
       const expectedData = calldata(own(expected,'data')), expectedValue = decimal(own(expected,'value'));
       const live = await this.#live(binding.networkId,binding.deploymentId,context);
       if (to !== live.deployment.address) return fail('WRONG_CHAIN');
-      const receipt = await context.call('eth_getTransactionReceipt',[transactionHash]);
-      if (receipt === null) { await this.#recheck(live,context); return Object.freeze({kind:'unknown' as const,transactionHash,anchor:null,succeeded:null,nonce:null}); }
-      const receiptHash = hash(own(receipt,'transactionHash')), blockHash = hash(own(receipt,'blockHash')), height = quantity(own(receipt,'blockNumber'));
-      const status = quantity(own(receipt,'status'));
-      if (status > 1n || receiptHash !== transactionHash || address(own(receipt,'from')) !== from || address(own(receipt,'to')) !== to) return fail();
-      const transaction = await context.call('eth_getTransactionByHash',[transactionHash]);
-      if (hash(own(transaction,'hash')) !== transactionHash || address(own(transaction,'from')) !== from || address(own(transaction,'to')) !== to || hash(own(transaction,'blockHash')) !== blockHash || quantity(own(transaction,'blockNumber')) !== height) return fail();
-      if (own(transaction,'input') !== expectedData || quantity(own(transaction,'value')).toString() !== expectedValue) return fail();
-      const nonce = quantity(own(transaction,'nonce')).toString();
-      if (nonceExpected !== undefined && nonce !== nonceExpected) return fail();
-      const canonical = header(await context.call('eth_getBlockByNumber',[`0x${height.toString(16)}`,false]));
-      if (canonical.height !== height) return fail();
-      // At the anchored height the validated anchor is the reference: a header for N from another backend that
-      // disagrees with H is refused, as the recheck would. Below N the header is still matched by height only.
-      if (height === BigInt(live.anchor.height) && canonical.hash !== live.anchor.hash) return fail();
+      const inclusion = await this.#inclusion(context,live,transactionHash,from,to,expectedData,expectedValue,nonceExpected,false);
       await this.#recheck(live,context);
+      if (!inclusion) return Object.freeze({kind:'unknown' as const,transactionHash,anchor:null,succeeded:null,nonce:null});
+      const { blockHash, height, status, nonce, canonical } = inclusion;
       return Object.freeze({kind:canonical.hash !== blockHash ? 'reorged' as const : height <= BigInt(live.anchor.height) ? 'finalized' as const : 'pending' as const,transactionHash,anchor:Object.freeze({height:height.toString(),hash:blockHash}),succeeded:canonical.hash === blockHash ? status === 1n : null,nonce});
+    });
+  }
+  /** Canonical localnet only. No journal mutation. The caller checks decoded events against the same terms. */
+  settlement(input: TradeBinding, expected: EscrowExpectation, request: SettlementRequest, signal?: AbortSignal): Promise<CoreResult<SettlementEvidence>> {
+    return this.#run(signal, async context => {
+      let binding: TradeBinding;
+      try { binding = parseTradeBinding(input); } catch { return fail('INVALID_INPUT'); }
+      if (binding.chain !== 'evm' || !/^[0-9a-f]{64}$/.test(binding.tradeId)) return fail('INVALID_INPUT');
+      const wanted = expectation(expected), transactionHash = hash(own(request,'hash'));
+      const state = own(request,'state'), to = address(own(request,'to')), data = calldata(own(request,'data'));
+      const creditData = calldata(own(request,'creditData')), observed = own(request,'observed');
+      const previous = own(request, 'previous');
+      const priorHeight = BigInt(decimal(own(previous, 'height'))), priorHash = hash(own(previous, 'hash'));
+      const priorTime = BigInt(decimal(own(previous, 'timestampSeconds')));
+      const minimum = BigInt(decimal(own(observed,'height'))), minimumHash = hash(own(observed,'hash'));
+      const minimumTime = BigInt(decimal(own(observed,'timestampSeconds')));
+      if (state !== 'released' && state !== 'refunded') return fail('INVALID_INPUT');
+      const live = await this.#live(binding.networkId,binding.deploymentId,context);
+      if (to !== live.deployment.address || this.#layouts?.[live.anchor.codeKeccak256] !== 'canonical-get-trade-v1') return fail('UNSUPPORTED_PROVIDER');
+      const head = BigInt(live.anchor.height), headTime = BigInt(live.anchor.timestampSeconds);
+      // Both the last trade refresh and last displayed credit must remain canonical.
+      const checkAnchor = async (height: bigint, digest: string, timestamp: bigint) => {
+        if (head < height || headTime < timestamp) return fail();
+        if (head === height) {
+          if (live.anchor.hash !== digest || headTime !== timestamp) return fail();
+          return;
+        }
+        const block = header(await context.call('eth_getBlockByNumber', [`0x${height.toString(16)}`,false]));
+        if (block.height !== height || block.hash !== digest || block.timestamp !== timestamp) return fail();
+      };
+      await checkAnchor(minimum, minimumHash, minimumTime);
+      if (priorHeight === minimum) {
+        if (minimumHash !== priorHash || minimumTime !== priorTime) return fail();
+      } else await checkAnchor(priorHeight, priorHash, priorTime);
+      const escrow = await this.#escrowAt(binding,wanted,live,context);
+      if (escrow.state !== state) return fail();
+      const included = await this.#inclusion(context,live,transactionHash,state === 'released' ? wanted.seller : null,to,data,'0',undefined,true);
+      if (!included || included.height > BigInt(live.anchor.height)) return fail('UNAVAILABLE');
+      const { payer, blockHash, height, status, canonical, detail } = included;
+      if (status !== 1n || canonical.hash !== blockHash || !detail || height > minimum ||
+          canonical.timestamp > minimumTime || (height === minimum && (blockHash !== minimumHash || canonical.timestamp !== minimumTime)) ||
+          (canonical.timestamp < BigInt(wanted.expirySeconds)) !== (state === 'released')) return fail();
+      const credit = await context.call('eth_call', [{to,data:creditData},live.stateAt]);
+      if (typeof credit !== 'string' || !/^0x[0-9a-f]{64}$/.test(credit)) return fail();
+      await this.#recheck(live,context);
+      return Object.freeze({transactionHash, payer, blockHash, height:height.toString(), anchor:live.anchor,
+        feeWei:(detail.gasUsed * detail.gasPrice).toString(), aggregateCredit:BigInt(credit).toString(), logs:detail.logs});
     });
   }
   dispose(): void { if (this.#disposed) return; this.#disposed = true; for (const controller of this.#jobs) controller.abort(); }

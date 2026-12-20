@@ -7,6 +7,7 @@ import { LOCALNET_BANNER, loadInjectedLocalnetConfig, type LocalnetConfig } from
 import type { LocalnetClient, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView } from './protocol.ts';
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
+import { SettlementReceipt } from './SettlementReceipt.tsx';
 import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
 import './localnet.css';
 
@@ -335,5 +336,8 @@ export function LocalnetRoot() {
 
 /** Every trade gets its own display-only status card, derived from the session list and the clock at render time. */
 function TradeList({ snapshot, busy, send, now }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send; now?: () => number }) {
-  return <section aria-labelledby="trades-title"><h2 id="trades-title">Your trades</h2>{snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}{snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} status={<LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now} />} />)}</section>;
+  return <section aria-labelledby="trades-title"><h2 id="trades-title">Your trades</h2>{snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}{snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} status={
+    <LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now}
+      renderReceipt={() => <SettlementReceipt trade={trade} busy={busy} check={hash => { void send({ type: 'receipt.check', tradeId: trade.id, hash }); }} />} />
+  } />)}</section>;
 }

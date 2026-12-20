@@ -498,3 +498,31 @@ test('C-L1: every state read sends exactly {blockHash: anchor, requireCanonical:
  const hostile=setup({handle:i=>{if(i.method==='eth_getCode'){Reflect.set(i.params[1],'blockHash',hx('f'));Reflect.set(i.params[1],'requireCanonical',false);}}});
  try{ok(await hostile.reader.read(binding,request(),wanted));assert.ok(stateReads(hostile.calls).every(x=>exactAnchor(x.params[1])));}finally{hostile.reader.dispose();}
 });
+
+test('settlement evidence requires one coherent finalized execution, matching deadline, payer, gas, logs and credit', async () => {
+ const observed={height:'10',hash:finalized.hash,timestampSeconds:'100'};
+ const terminal='0x'+[word(seller),word(2000),word(2),word(buyer),word(zero),word(1000)].join('');
+ const request={state:'released',hash:txhash,to:contract,data,creditData:'0x87654321',observed};
+ const log={transactionHash:txhash,transactionIndex:'0x2',blockHash:finalized.hash,blockNumber:'0xa',removed:false,
+   address:contract,data:'0x'+word(zero)+word(1000),topics:[hx('1')],logIndex:'0x4'};
+ async function inspect({receipt,tx,changes,credit,prior=observed,at=observed,expected=wanted,encoded=terminal,verb='released'}={}) {
+  const s=setup({options:{escrowLayouts:{[codehash]:'canonical-get-trade-v1'}},handle:i=>{
+   if(i.method==='eth_getTransactionReceipt')return {...nativeReceipt,transactionIndex:'0x2',logs:[{...log,...changes}],effectiveGasPrice:'0x2',gasUsed:'0x5208',...receipt};
+   if(i.method==='eth_getTransactionByHash')return {...nativeTx,transactionIndex:'0x2',chainId:'0x7a69',gas:'0x6000',gasPrice:'0x2',...tx};
+   if(i.method==='eth_call'){strictBlock(i.params[1]);return i.params[0].data===request.creditData?credit??'0x'+word(1700):encoded;}
+  }});
+  try {return await s.reader.settlement(binding,expected,{...request,observed:at,previous:prior,state:verb});}finally{s.reader.dispose();}
+ }
+ const valid=ok(await inspect());
+ assert.equal(valid.feeWei,'42000');assert.equal(valid.aggregateCredit,'1700');assert.equal(valid.payer,seller);
+ assert.equal(valid.anchor.hash,observed.hash);assert.equal(valid.logs.length,1);
+ const expired=terminal.replace(word(2000),word(100));
+ const refund=terminal.replace(word(2),word(3));
+ for(const patch of [
+  {receipt:{status:'0x0'}},{receipt:{logs:[]}},{receipt:{logs:[log,log]}},{receipt:{logs:Array(65).fill(log)}},
+  {tx:{transactionIndex:'0x3'}},{tx:{chainId:'0x1'}},{tx:{gas:'0x5207'}},{tx:{gasPrice:'0x3'}},
+  {changes:{removed:true}},{changes:{address:buyer}},{changes:{blockHash:hx('c')}},{changes:{transactionHash:hx('1')}},
+  {prior:{...observed,height:'20'}},{prior:{...observed,hash:hx('d')}},{at:{...observed,hash:hx('a')}},{at:{...observed,timestampSeconds:'99'}},{at:{...observed,height:'11'}},
+  {credit:'0x0'},{expected:{...wanted,expirySeconds:'100'},encoded:expired},{verb:'refunded',encoded:refund},
+ ])error(await inspect(patch),'INTEGRITY_FAILURE');
+});

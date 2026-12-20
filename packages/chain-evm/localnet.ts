@@ -6,5 +6,5 @@
 export { EvmChainReader, MAX_RPC_READS, MAX_RUNTIME_CODE_BYTES } from './src/reader.ts';
 export type {
   EvmReadRpc, EvmRegistryView, EscrowLayout, EvmReaderOptions, LiveAnchor, EscrowExpectation, DecodedEscrow, EvmEscrowSnapshot, EvmReadRequest,
-  ExpectedEscrowTransaction, ReceiptObservation,
+  ExpectedEscrowTransaction, ReceiptObservation, SettlementEvidence, SettlementRequest,
 } from './src/reader.ts';

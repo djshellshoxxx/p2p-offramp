@@ -10,7 +10,8 @@ import { createCoreError, createOperationId, reviewTermsBytes, TERMS_REVIEW_FORM
   checkFundingWindow, sha256Hex, TermsError, type ReviewedEvmTerms, type PrivateAgreementV1 } from '../../../../packages/domain/index.ts';
 import { createLifecycleJournal, createEvmTxLifecycle, evmFinalityPolicy, type EvmTxLifecycle, type LifecycleJournal, type PreparedEvmIntent } from '../../../../packages/domain/localnet.ts';
 import { EvmChainReader, type LiveAnchor } from '../../../../packages/chain-evm/localnet.ts';
-import { EvmWalletAdapter, createEvmPeerAcceptancePorts, createEip1193ChainReader, escrowCallFor, evmTermsFromReviewed, evmTermsHash,
+import { settlementView } from './settlement.ts';
+import { buildPendingWithdrawals, buildRefund, buildRelease, EvmWalletAdapter, createEvmPeerAcceptancePorts, createEip1193ChainReader, escrowCallFor, evmTermsFromReviewed, evmTermsHash,
   peerAcceptanceTypedData, type Eip1193Provider, type WalletSession, type EvmPeerPorts, type PeerAcceptanceV1 } from '../../../../packages/wallet/localnet.ts';
 import { createLocalNobleNostrProvider, createRelayEventCrypto } from '../../../../packages/nostr-crypto/index.ts';
 import { createRelayPool, createOrderBook, createAdEvent, AD_KIND, DELETION_KIND, type RelayPool, type OrderBook, type NostrEvent, type RelayConnector } from '../../../../packages/relay/index.ts';
@@ -58,7 +59,7 @@ interface Trade {
   readonly counterparty: string; readonly restored: boolean; sessionId: string | null; acceptance: string;
   resumption: LocalnetTradeView['resumption'];
   state: LocalnetTradeView['chainState']; observedAt: number | null; chainTimestamp: string | null; tokenState: Erc20FundingState | null;
-  tokenReadError: boolean; chat: DurableTradeChat;
+  observedAnchor?: LiveAnchor; receiptAnchor?: LiveAnchor; settlement?: LocalnetTradeView['settlement']; tokenReadError: boolean; chat: DurableTradeChat;
   messages: LocalnetTradeView['chat'];
 }
 interface Review {
@@ -97,6 +98,7 @@ export class LocalnetController {
     this.#adapter = new EvmWalletAdapter(provider, 'localnet-external-wallet', config.registry);
     this.#adapter.subscribe(() => {
       this.#wallet = null; this.#clearReview(); this.#operation.abort(); this.#operation = new AbortController();
+      for (const trade of this.#trades.values()) trade.settlement = null;
       void this.#life?.walletChanged(null); this.#emit();
     });
   }
@@ -158,7 +160,7 @@ export class LocalnetController {
         fiatScale: r.agreement.fiatScale, paymentInstructions: r.agreement.paymentInstructions, acceptBeforeSeconds: r.acceptBeforeSeconds,
         escrowExpirySeconds: r.escrowExpirySeconds, peerAcceptance: trade.acceptance, resumption: trade.resumption,
         canResume: trade.restored && trade.sessionId === null && ownWallet && fresh && clear && fundingWindow && trade.state === 'absent',
-        chainState: trade.state, chainObservedAtMs: trade.observedAt, chainFresh: fresh, chainTimeSeconds: trade.chainTimestamp,
+        settlement: trade.settlement ?? null, chainState: trade.state, chainObservedAtMs: trade.observedAt, chainFresh: fresh, chainTimeSeconds: trade.chainTimestamp,
         intents: intents.map(intent => ({ id: intent.intentId, action: intent.action, state: intent.state, hash: intent.submission.chain === 'evm' ? intent.submission.hash : null })),
         chat: trade.messages,
         approval, tokenReadError: trade.tokenReadError, canApprove: admission && approval !== null && approval.nextAmountBaseUnits !== null,
@@ -231,6 +233,7 @@ export class LocalnetController {
         else if (command.type === 'review.confirm') await this.#confirm(command.reviewId);
         else if (command.type === 'review.cancel') await this.#cancelReview();
         else if (command.type === 'refresh') await this.#refresh();
+        else if (command.type === 'receipt.check') await this.#checkReceipt(command.tradeId, command.hash);
         else if (command.type === 'trade.resume') await this.#resume(command.tradeId);
         else if (command.type === 'chat.send') await this.#sendChat(command.tradeId, command.text);
         else if (command.type === 'backup.export') { extra = { backupBytes: (await this.#backup.exportWithStatus(this.#session!.profileId, this.#operation.signal)).bytes }; }
@@ -693,8 +696,33 @@ export class LocalnetController {
       spender: reviewed.deployment.address, signal: this.#operation.signal, assertCurrent: () => this.#guard(epoch),
       request: async request => { const send = this.#provider.request; this.#guard(epoch); const output = await send.call(this.#provider, request); this.#guard(epoch); return output; } });
   }
+  async #checkReceipt(id: string, hash: string): Promise<void> {
+    const epoch = this.#epoch, trade = this.#trades.get(id);
+    if (!trade) return fail('TRADE_NOT_FOUND');
+    trade.settlement = null;
+    const state = trade.state, reviewed = trade.reviewed, observed = trade.observedAnchor, signal = this.#operation.signal;
+    const eligible = () => {
+      const now = this.#now();
+      return trade.observedAt !== null && now >= trade.observedAt && now - trade.observedAt < 60_000 &&
+        !this.#intents.some(intent => intent.binding.tradeId === id && pending(intent));
+    };
+    if (!observed || !eligible()) return fail('RECEIPT_UNVERIFIED');
+    if (state !== 'released' && state !== 'refunded') return fail('INVALID_INPUT');
+    const { seller, buyer, asset: token, amountBaseUnits: amount } = expectedOf(reviewed);
+    const escrow = reviewed.deployment.address, released = state === 'released';
+    const { to, data } = (released ? buildRelease : buildRefund)(escrow, id);
+    const creditData = buildPendingWithdrawals(escrow, released ? buyer : seller, token).data;
+    const proof = await this.#native!.settlement(bindingOf(reviewed), expectedOf(reviewed),
+      { hash, state, to, data, creditData, observed, previous: trade.receiptAnchor ?? observed }, signal);
+    this.#guard(epoch);
+    if (!proof.ok || !eligible() || signal.aborted || observed !== trade.observedAnchor) return fail('RECEIPT_UNVERIFIED');
+    try { trade.settlement = settlementView({ id, state, escrow, seller, buyer, token, amount }, proof.value); }
+    catch { fail('RECEIPT_UNVERIFIED'); }
+    trade.receiptAnchor = proof.value.anchor;
+  }
   async #observe(trade: Trade): Promise<void> {
-    trade.observedAt = null; trade.chainTimestamp = null; trade.tokenState = null; trade.tokenReadError = false;
+    trade.settlement = null;
+    delete trade.observedAnchor; trade.observedAt = null; trade.chainTimestamp = null; trade.tokenState = null; trade.tokenReadError = false;
     const epoch = this.#epoch, read = value(await this.#native!.read(bindingOf(trade.reviewed), { generation: epoch, requestSequence: ++this.#sequence,
       signal: this.#operation.signal }, expectedOf(trade.reviewed))); this.#guard(epoch);
     // Once funded, allowances are irrelevant to release/refund and must not add a new veto to either exit.
@@ -709,9 +737,10 @@ export class LocalnetController {
         trade.tokenReadError = true;
       }
     }
-    trade.state = read.escrow.state; trade.observedAt = read.observation.observedAt; trade.chainTimestamp = read.anchor.timestampSeconds;
+    trade.observedAnchor = read.anchor; trade.state = read.escrow.state; trade.observedAt = read.observation.observedAt; trade.chainTimestamp = read.anchor.timestampSeconds;
   }
   async #refresh(): Promise<void> {
+    for (const trade of this.#trades.values()) trade.settlement = null;
     const epoch = this.#epoch; this.#guard(epoch);
     const intents = value(await this.#journal!.list(this.#operation.signal)); this.#guard(epoch);
     for (const intent of intents) {
