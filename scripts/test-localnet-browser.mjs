@@ -229,6 +229,28 @@ try {
   await seller.page.getByRole('button', { name: 'Cancel review', exact: true }).click();
   assert.equal(fixture.counts.sends, 0); await prepare(seller, first, 'funding'); await confirm(seller);
   await fixture.mine(); await refresh(seller); await refresh(buyer); await state(seller.page, first, 'funded'); await state(buyer.page, first, 'funded');
+  const beforePaymentCheck = { ...fixture.counts }, purchase = trade(buyer.page, first);
+  const instructions = purchase.getByTestId('payment-instructions');
+  const assertPaymentView = async visible => {
+    assert.equal(await instructions.count(), visible ? 1 : 0);
+    const text = await purchase.textContent();
+    assert.equal(text.includes(PAYMENT), visible);
+    assert.doesNotMatch(text, /Pay the exact agreed amount|Buyer: send money only/);
+    if (visible) {
+      assert.match(text, /Simulation only\. Never send real money\./);
+      assert.equal(await instructions.textContent(), PAYMENT + ' revised');
+      assert.equal(await instructions.locator('img').count(), 0);
+    }
+  };
+  await assertPaymentView(false);
+  await purchase.getByRole('button', { name: 'Check escrow for simulated payment', exact: true }).click();
+  await instructions.waitFor();
+  await assertPaymentView(true);
+  await refresh(buyer);
+  await instructions.waitFor({ state: 'detached' });
+  await assertPaymentView(false);
+  assert.deepEqual(fixture.counts, beforePaymentCheck);
+  pass('buyer payment instructions require a fresh escrow check and disappear on refresh without wallet prompts');
   assert.equal(await trade(seller.page, first).getByRole('button', { name: 'Review release', exact: true }).isEnabled(), false);
   await trade(seller.page, first).getByRole('checkbox').check(); await prepare(seller, first, 'release'); await confirm(seller);
   await fixture.mine(); await refresh(seller); await state(seller.page, first, 'released');
