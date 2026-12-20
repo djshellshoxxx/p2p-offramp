@@ -1,4 +1,4 @@
-import { MAX_BACKUP_BYTES } from '../../../../packages/schemas/index.ts';
+import { encodePassphrase, MAX_BACKUP_BYTES } from '../../../../packages/schemas/index.ts';
 import type { LocalnetCommand, ManualRiskAcknowledgement } from './protocol.ts';
 
 export class LocalnetFailure extends Error {
@@ -36,6 +36,18 @@ export function parseLocalnetCommand(input: unknown): LocalnetCommand {
     const raw = fields(input, ['type', 'profileId', 'uncheckedAcknowledged']);
     if (raw.uncheckedAcknowledged !== true) return fail();
     return { type, profileId: string(raw.profileId, 32, /^[0-9a-f]{32}$/), uncheckedAcknowledged: true };
+  }
+  if (type === 'backup.verify') {
+    const raw = fields(input, ['type', 'profileId', 'bytes', 'passphrase']);
+    const profileId = string(raw.profileId, 32, /^[0-9a-f]{32}$/), passphrase = string(raw.passphrase, 1024);
+    try {
+      encodePassphrase(passphrase).fill(0);
+      // Do not trust an overridden length or iterator when bounding the Worker-owned copy.
+      const getter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype) as object, 'byteLength')!.get!;
+      const length = Reflect.apply(getter, raw.bytes, []) as number;
+      if (!(raw.bytes instanceof Uint8Array) || length < 1 || length > MAX_BACKUP_BYTES) return fail();
+      return { type, profileId, passphrase, bytes: new Uint8Array(raw.bytes) };
+    } catch { return fail(); }
   }
   if (type === 'profile.create' || type === 'profile.unlock') {
     const raw = fields(input, type === 'profile.create' ? ['type', 'passphrase'] : ['type', 'profileId', 'passphrase']);

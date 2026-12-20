@@ -1,4 +1,6 @@
 /** Purpose-bound localnet Worker messages. No raw vault read, secret export or generic wallet command exists. */
+import type { BackupVerificationReceipt } from '../../../../packages/schemas/index.ts';
+
 export type LocalnetAction = 'offer' | 'accept' | 'approve' | 'fund' | 'release' | 'refund';
 export interface ManualRiskDisclosure {
   readonly termsHash: string; readonly role: 'seller' | 'buyer'; readonly disclosureVersion: 'manual-v1';
@@ -13,6 +15,7 @@ export type LocalnetCommand =
   | { readonly type: 'profile.create'; readonly passphrase: string }
   | { readonly type: 'profile.unlock'; readonly profileId: string; readonly passphrase: string }
   | { readonly type: 'backup.exportLocked'; readonly profileId: string; readonly uncheckedAcknowledged: true }
+  | { readonly type: 'backup.verify'; readonly profileId: string; readonly bytes: Uint8Array; readonly passphrase: string }
   | { readonly type: 'profile.adoptRestored'; readonly profileId: string; readonly sourceProfileId: string; readonly passphrase: string; readonly confirmed: true }
   | { readonly type: 'backup.restore'; readonly bytes: Uint8Array; readonly sourcePassphrase: string; readonly destinationPassphrase: string }
   | { readonly type: 'ad.publish'; readonly assetId: string; readonly amountBaseUnits: string; readonly currency: string }
@@ -101,7 +104,8 @@ export interface LocalnetSnapshot {
   readonly error: string | null;
 }
 export type LocalnetResult =
-  | { readonly ok: true; readonly snapshot: LocalnetSnapshot; readonly backupBytes?: Uint8Array; readonly backupAuthentication?: 'not-checked'; readonly restoredProfileId?: string }
+  | { readonly ok: true; readonly snapshot: LocalnetSnapshot; readonly backupBytes?: Uint8Array; readonly backupAuthentication?: 'not-checked';
+      readonly restoredProfileId?: string; readonly backupVerification?: BackupVerificationReceipt }
   | { readonly ok: false; readonly code: string; readonly snapshot: LocalnetSnapshot };
 
 export interface LocalnetClient {

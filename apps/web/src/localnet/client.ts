@@ -48,7 +48,7 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
   let paymentRequest: { id: number; tradeId: string } | null = null;
   let paymentTimer: ReturnType<typeof setTimeout> | undefined;
   const pending = new Map<number, { readonly resolve: (result: LocalnetResult) => void; readonly end: () => void;
-    readonly timer: ReturnType<typeof setTimeout>; readonly epoch: number; readonly opensProfile: boolean }>();
+    readonly timer: ReturnType<typeof setTimeout>; readonly epoch: number; readonly opensProfile: boolean; readonly verifyProfile: string | null }>();
   const post = (message: LocalnetWorkerInput): void => { if (!closed) worker.postMessage(message); };
   const wallet = attachWallet(provider, post, () => forgetPayment()), bridge = wallet?.bridge;
   const blank = (error: string | null = null, inventory = snapshot): LocalnetSnapshot => ({ version: 1, phase: 'locked', profileIds: inventory?.profileIds ?? [], profileId: null,
@@ -108,6 +108,11 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
       const checked = paymentRequest?.id === message.id ? paymentRequest : null;
       if (checked) paymentRequest = null;
       notify(message.result.snapshot, message.result.ok ? checked?.tradeId : undefined);
+      if (item.verifyProfile && message.result.ok &&
+          (item.epoch !== profileEpoch || privateBlocked || snapshot?.phase !== 'ready' || snapshot.review ||
+           snapshot.profileId !== item.verifyProfile || message.result.backupVerification?.profileId !== item.verifyProfile)) {
+        item.resolve({ ok: false, code: 'CANCELLED', snapshot: snapshot ?? blank() }); return;
+      }
       item.resolve({ ...message.result, snapshot: snapshot! }); return;
     }
     if (message.kind === 'wallet.request') {
@@ -155,7 +160,8 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
       if (command.type === 'payment.check') paymentRequest = { id, tradeId: command.tradeId };
       return new Promise(resolve => {
         const timer = setTimeout(() => { dispose(); }, 120_000);
-        pending.set(id, { resolve, end, timer, epoch, opensProfile }); post({ kind: 'command', id, command });
+        const verifyProfile = command.type === 'backup.verify' ? command.profileId : null;
+        pending.set(id, { resolve, end, timer, epoch, opensProfile, verifyProfile }); post({ kind: 'command', id, command });
       });
     },
     subscribe(listener) { listeners.add(listener); if (snapshot) listener(snapshot); return () => { listeners.delete(listener); }; },

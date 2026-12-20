@@ -3,7 +3,7 @@ import { loadInjectedLocalnetConfig } from './config.ts';
 import { LocalnetController } from './controller.ts';
 import { paymentRemainingMs } from './payment.ts';
 import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
-import type { LocalnetWorkerInput, LocalnetWorkerOutput } from './protocol.ts';
+import type { LocalnetResult, LocalnetWorkerInput, LocalnetWorkerOutput } from './protocol.ts';
 
 const host = globalThis as unknown as {
   postMessage(message: LocalnetWorkerOutput): void;
@@ -52,9 +52,20 @@ host.addEventListener('message', event => {
   if (message.kind !== 'command' || !Number.isSafeInteger(message.id) || message.id <= lastCommandId) return;
   lastCommandId = message.id;
   void controller.then(async value => {
-    const result = await value.dispatch(message.command);
+    let result: LocalnetResult;
+    try { result = await value.dispatch(message.command); }
+    finally {
+      // The document and parser own separate copies. Also clear the structured clone on malformed or refused input.
+      if (message.command?.type === 'backup.verify' && message.command.bytes instanceof Uint8Array) message.command.bytes.fill(0);
+    }
     // dispatch's finally may start relay work after capturing its result. Never overwrite a newer projection.
     let snapshot = value.snapshot();
+    if (result.ok && message.command.type === 'backup.verify' &&
+        (message.id !== lastCommandId || snapshot.phase !== 'ready' || snapshot.review ||
+         snapshot.profileId !== message.command.profileId || result.backupVerification?.profileId !== snapshot.profileId)) {
+      post({ kind: 'result', id: message.id, result: { ok: false, code: 'CANCELLED', snapshot } });
+      return;
+    }
     if (result.ok && message.command.type === 'payment.check' && message.id === lastCommandId && snapshot.phase === 'ready' &&
         snapshot.profileId !== null && snapshot.profileId === result.snapshot.profileId && snapshot.wallet &&
         snapshot.wallet.account === result.snapshot.wallet?.account) {

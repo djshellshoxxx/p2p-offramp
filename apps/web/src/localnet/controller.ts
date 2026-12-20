@@ -5,7 +5,7 @@
  */
 import { BackupError, EncryptedVaultService, EncryptedBackupService, type VaultStore } from '../../../../packages/storage/index.ts';
 import { decodeBase64url, encodeBase64url, decodeIdentityPayload, encodeIdentityPayload, IDENTITY_PROVIDER_ID, MAX_PAYLOAD_BYTES, MAX_VAULT_PROFILES,
-  type PrivateIdentityRecordV1, type VaultSession, type VaultSessionLease, type Intent, type CoreResult, type TradeBinding } from '../../../../packages/schemas/index.ts';
+  parseBackupVerificationReceipt, type BackupVerificationReceipt, type PrivateIdentityRecordV1, type VaultSession, type VaultSessionLease, type Intent, type CoreResult, type TradeBinding } from '../../../../packages/schemas/index.ts';
 import { createCoreError, createOperationId, reviewTermsBytes, TERMS_REVIEW_FORMAT, encodePrivateAgreement, encodeCapabilities,
   checkFundingWindow, sha256Hex, TermsError, type ReviewedEvmTerms, type PrivateAgreementV1 } from '../../../../packages/domain/index.ts';
 import { createLifecycleJournal, createEvmTxLifecycle, evmFinalityPolicy, type EvmTxLifecycle, type LifecycleJournal, type PreparedEvmIntent } from '../../../../packages/domain/localnet.ts';
@@ -216,7 +216,10 @@ export class LocalnetController {
     const generation = ++this.#paymentGeneration;
     let command: LocalnetCommand;
     try { command = parseLocalnetCommand(input); } catch (error) { return { ok: false, code: error instanceof LocalnetFailure ? error.code : 'INVALID_INPUT', snapshot: this.snapshot() }; }
-    if (this.#closed) return { ok: false, code: 'LOCKED', snapshot: this.snapshot() };
+    if (this.#closed) {
+      if (command.type === 'backup.verify') command.bytes.fill(0);
+      return { ok: false, code: 'LOCKED', snapshot: this.snapshot() };
+    }
     if (command.type === 'profile.lock') { this.#drop(); this.#error = null; this.#emit(); return { ok: true, snapshot: this.snapshot() }; }
     if (command.type === 'status') {
       const epoch = this.#epoch, checkingRestore = this.#restoreUncertain && !this.#busy;
@@ -230,10 +233,20 @@ export class LocalnetController {
       } catch { this.#error = 'STORAGE_UNAVAILABLE'; }
       this.#emit(); return { ok: true, snapshot: this.snapshot() };
     }
-    if (this.#busy || this.#draining) return { ok: false, code: 'BUSY', snapshot: this.snapshot() };
+    if (this.#busy || this.#draining) {
+      if (command.type === 'backup.verify') command.bytes.fill(0);
+      return { ok: false, code: 'BUSY', snapshot: this.snapshot() };
+    }
     this.#busy = true; this.#error = null; this.#emit();
     let savedId: string | undefined;
     try {
+      if (command.type === 'backup.verify') {
+        const backupVerification = await this.#verifyBackup(command);
+        this.#busy = false;
+        const snapshot = this.snapshot();
+        if (snapshot.profileId !== backupVerification.profileId || snapshot.phase !== 'ready') fail('LOCKED');
+        return { ok: true, snapshot, backupVerification };
+      }
       // G03 permits an unchecked export of one known, committed encrypted envelope.
       // No unlock, relay, account request or recovery operation is needed.
       if (command.type === 'backup.exportLocked') {
@@ -317,9 +330,33 @@ export class LocalnetController {
       }
       this.#busy = false; return { ok: false, code, snapshot: this.snapshot() };
     } finally {
-      if (command.type === 'backup.restore') command.bytes.fill(0);
+      if (command.type === 'backup.restore' || command.type === 'backup.verify') command.bytes.fill(0);
       this.#busy = false; this.#emit(); void this.#drain();
     }
+  }
+  /** Point-in-time evidence only. No restored profile, cached verification state or grant to spend. */
+  async #verifyBackup(command: Extract<LocalnetCommand, { type: 'backup.verify' }>): Promise<BackupVerificationReceipt> {
+    this.#guard();
+    const session = this.#lease!.current() ?? fail('LOCKED');
+    if (session.profileId !== command.profileId) fail('UNAUTHORIZED');
+    if (this.#review) fail('REVIEW_PENDING');
+    const epoch = this.#epoch, signal = this.#operation.signal;
+    const guard = () => {
+      this.#guard(epoch);
+      if (signal.aborted || this.#review) fail('CANCELLED');
+      const current = this.#lease!.current();
+      if (!current || current.sessionId !== session.sessionId || current.revision !== session.revision) fail('CONFLICT');
+    };
+    this.#touch();
+    const verified = await this.#vault.verifyBackup(session.sessionId, command.bytes, command.passphrase, signal, guard);
+    if (!verified.ok && verified.error.code === 'CONFLICT' && this.#current(epoch)) {
+      // A different file and an externally changed vault both report CONFLICT. Only a fresh row can keep its session.
+      value(await this.#vault.assertFresh(session.sessionId, signal)); guard();
+      fail('BACKUP_MISMATCH');
+    }
+    const receipt = parseBackupVerificationReceipt(value(verified)); guard();
+    if (receipt.profileId !== session.profileId || receipt.revision !== session.revision) fail('CONFLICT');
+    return receipt;
   }
   async #activate(session: VaultSession, restoreSource: string | undefined, signal: AbortSignal): Promise<void> {
     if (restoreSource && (session.revision !== 0 || restoreSource === session.profileId)) fail('INVALID_IDENTITY');
