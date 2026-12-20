@@ -51,14 +51,16 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
     readonly timer: ReturnType<typeof setTimeout>; readonly epoch: number; readonly opensProfile: boolean }>();
   const post = (message: LocalnetWorkerInput): void => { if (!closed) worker.postMessage(message); };
   const wallet = attachWallet(provider, post, () => forgetPayment()), bridge = wallet?.bridge;
-  const blank = (error: string | null = null): LocalnetSnapshot => ({ version: 1, phase: 'locked', profileIds: snapshot?.profileIds ?? [], profileId: null,
+  const blank = (error: string | null = null, inventory = snapshot): LocalnetSnapshot => ({ version: 1, phase: 'locked', profileIds: inventory?.profileIds ?? [], profileId: null,
+    ...(inventory?.restoredProfileId ? { restoredProfileId: inventory.restoredProfileId } : {}),
+    ...(inventory?.restoreUncertain ? { restoreUncertain: true } : {}),
     publicKey: null, wallet: null, relay: 'closed', ads: [], sessions: [], trades: [], review: null, error });
   const notify = (value: LocalnetSnapshot, checkedTradeId?: string): void => {
     if (paymentTimer !== undefined) { clearTimeout(paymentTimer); paymentTimer = undefined; }
     if (value.profileId === null) { privateBlocked = true; bridge?.revoke(); }
     // A queued Worker projection cannot undo a document-side lock. Only an acknowledged, current explicit
     // create/unlock/restore request can open this fence again.
-    snapshot = privateBlocked ? { ...blank(value.error), profileIds: value.profileIds } : value;
+    snapshot = privateBlocked ? blank(value.error, value) : value;
     // A grant travels only in the matching command result. Status updates, replays and old wallet epochs
     // cannot bring the instructions back. The deadline includes time already spent in the Worker.
     if (snapshot.trades.some(trade => trade.payment)) {
@@ -131,7 +133,7 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
       const lockedCommand = command.type === 'status' || command.type === 'profile.lock' || command.type === 'backup.exportLocked';
       if (!bridge && !lockedCommand) return Promise.resolve({ ok: false, code: 'WALLET_REQUIRED', snapshot: snapshot ?? blank() });
       forgetPayment();
-      const opensProfile = command.type === 'profile.unlock' || command.type === 'profile.create' || command.type === 'backup.restore';
+      const opensProfile = command.type === 'profile.unlock' || command.type === 'profile.create' || command.type === 'backup.restore' || command.type === 'profile.adoptRestored';
       const changesProfile = opensProfile || command.type === 'profile.lock';
       if (privateBlocked && !changesProfile && !lockedCommand) return Promise.resolve({ ok: false, code: 'LOCKED', snapshot: snapshot ?? blank() });
       let epoch = profileEpoch;

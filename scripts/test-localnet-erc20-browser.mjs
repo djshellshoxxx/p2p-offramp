@@ -92,7 +92,7 @@ async function restore(owner) {
   const oldId = await owner.profileId(), before = { ...fixture.chain.counts };
   await owner.page.evaluate(() => localStorage.setItem('erc20-source-profile', 'source'));
   const [download] = await Promise.all([owner.page.waitForEvent('download'),
-    owner.page.getByRole('button', { name: 'Download encrypted backup', exact: true }).click()]);
+    owner.page.getByRole('button', { name: 'Download unchecked encrypted backup', exact: true }).click()]);
   const backup = await readFile(await download.path());
   assert.equal(backup.toString().includes(PAYMENT), false, 'payment instructions remain encrypted in exported backup');
   await owner.close(); await fixture.chain.mine();

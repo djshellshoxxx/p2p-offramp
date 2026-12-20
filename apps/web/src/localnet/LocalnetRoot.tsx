@@ -7,7 +7,7 @@ import { LOCALNET_BANNER, loadInjectedLocalnetConfig, type LocalnetConfig } from
 import type { LocalnetClient, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView } from './protocol.ts';
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
-import { LockedBackup } from '../ui/LockedBackup.tsx';
+import { downloadEncryptedBackup, LockedBackup } from '../ui/LockedBackup.tsx';
 import { checkDisplayText } from '../ui/trade/display-text.ts';
 import { SettlementReceipt } from './SettlementReceipt.tsx';
 import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
@@ -17,9 +17,36 @@ type Send = (command: LocalnetUiCommand) => Promise<LocalnetResult | undefined>;
 const labels = { offer: 'Offer these terms', accept: 'Accept these terms', approve: 'Submit this allowance change', fund: 'Fund escrow', release: 'Release to buyer', refund: 'Refund to seller' };
 const safeCode = (code: string) => /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'OPERATION_REFUSED';
 
+function InterruptedRestore({ profileId, busy, send }: { profileId: string; busy: boolean; send: Send }) {
+  const finish = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const form = event.currentTarget, data = new FormData(form);
+    const sourceProfileId = data.get('source'), passphrase = data.get('passphrase');
+    if (busy || data.get('confirm') !== 'yes' || typeof sourceProfileId !== 'string' || typeof passphrase !== 'string') return;
+    form.reset();
+    void send({ type: 'profile.adoptRestored', profileId, sourceProfileId, passphrase, confirmed: true });
+  };
+  return <details>
+    <summary>Finish an interrupted restore</summary>
+    <p>Try unlocking first. Use this only if a restore saved the selected profile but stopped before linking its messaging identity.</p>
+    <p>Destination profile <code>{profileId}</code></p>
+    <form onSubmit={finish}>
+      <label htmlFor="localnet-recovery-source">Original profile ID</label>
+      <input id="localnet-recovery-source" name="source" required pattern="[0-9a-f]{32}" maxLength={32} autoComplete="off" aria-describedby="localnet-recovery-help" />
+      <p id="localnet-recovery-help" className="helper">Use the 32 lowercase hexadecimal characters in <code>envelope.profileId</code> in your original backup file. Keep the file private.</p>
+      <label htmlFor="localnet-recovery-pass">Destination profile passphrase</label>
+      <input id="localnet-recovery-pass" name="passphrase" type="password" autoComplete="off" maxLength={1024} required />
+      <label className="checkbox-label"><input name="confirm" type="checkbox" value="yes" required />
+        I checked both IDs and want to link the same messaging key to this profile. Other copies may still exist.</label>
+      <button type="submit" disabled={busy}>Link messaging identity and unlock</button>
+    </form>
+  </details>;
+}
+
 function ProfileForms({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send }) {
   const [createPass, setCreatePass] = useState(''), [unlockPass, setUnlockPass] = useState('');
-  const [profile, setProfile] = useState(snapshot.profileIds[0] ?? '');
+  const [profile, setProfile] = useState(snapshot.restoredProfileId && snapshot.profileIds.includes(snapshot.restoredProfileId)
+    ? snapshot.restoredProfileId : snapshot.profileIds[0] ?? '');
   const create = (event: FormEvent) => { event.preventDefault(); const passphrase = createPass; setCreatePass(''); void send({ type: 'profile.create', passphrase }); };
   const unlock = (event: FormEvent) => { event.preventDefault(); const passphrase = unlockPass; setUnlockPass(''); void send({ type: 'profile.unlock', profileId: profile, passphrase }); };
   return <section className="panel" aria-labelledby="profile-title">
@@ -30,13 +57,13 @@ function ProfileForms({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; bu
         <h3>Create a profile</h3>
         <label htmlFor="localnet-create-pass">New profile passphrase</label>
         <input id="localnet-create-pass" type="password" autoComplete="new-password" minLength={12} maxLength={1024} required value={createPass} onChange={event => setCreatePass(event.target.value)} />
-        <p className="helper">Use at least 12 characters. Keep the passphrase with your encrypted backup.</p>
+        <p className="helper">Use at least 12 characters. Store the passphrase separately from your encrypted backup.</p>
         <button className="primary" disabled={busy} type="submit">Create profile</button>
       </form>
       {snapshot.profileIds.length > 0 && <form onSubmit={unlock}>
         <h3>Open an existing profile</h3>
         <label htmlFor="localnet-profile">Stored profile</label>
-        <select id="localnet-profile" value={profile} onChange={event => setProfile(event.target.value)} required>
+        <select id="localnet-profile" value={profile} onChange={event => { setProfile(event.target.value); setUnlockPass(''); }} required>
           <option value="" disabled>Choose a profile</option>
           {snapshot.profileIds.map(id => <option key={id} value={id}>{id}</option>)}
         </select>
@@ -45,43 +72,46 @@ function ProfileForms({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; bu
         <div className="actions"><button disabled={busy} type="submit">Unlock profile</button></div>
       </form>}
     </div>
+    {snapshot.profileIds.includes(profile) && <InterruptedRestore key={profile} profileId={profile} busy={busy} send={send} />}
   </section>;
 }
 
-function BackupPanel({ unlocked, busy, send }: { unlocked: boolean; busy: boolean; send: Send }) {
+function BackupPanel({ unlocked, busy, send, uncertain }: { unlocked: boolean; busy: boolean; send: Send; uncertain: boolean }) {
   const [sourcePass, setSourcePass] = useState(''), [destinationPass, setDestinationPass] = useState('');
   const [file, setFile] = useState<File | null>(null), [notice, setNotice] = useState('');
   const [restoring, setRestoring] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const exportBackup = async () => {
     const result = await send({ type: 'backup.export' });
-    if (!result?.ok || !result.backupBytes) return;
-    const bytes = Uint8Array.from(result.backupBytes);
-    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
-    const link = document.createElement('a'); link.href = url; link.download = 'p2p-offramp-profile.backup.json';
-    document.body.append(link); link.click(); link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setNotice('Encrypted backup downloaded. A download alone does not verify its passphrase or recovery contents.');
+    if (!result?.ok || !result.backupBytes || result.backupAuthentication !== 'not-checked') return;
+    setNotice(downloadEncryptedBackup(result.backupBytes));
   };
   const restore = async (event: FormEvent) => {
     event.preventDefault();
-    if (!file || restoring) return;
+    if (!file || restoring || uncertain) return;
     if (file.size === 0 || file.size > MAX_BACKUP_BYTES) { setNotice('Choose a supported encrypted backup no larger than 12 MiB.'); return; }
     const selected = file, sourcePassphrase = sourcePass, destinationPassphrase = destinationPass;
     setSourcePass(''); setDestinationPass(''); setFile(null); if (fileInput.current) fileInput.current.value = '';
     setRestoring(true); setNotice('');
     try {
-      const result = await send(async () => ({ type: 'backup.restore', bytes: new Uint8Array(await selected.arrayBuffer()),
+      await send(async () => ({ type: 'backup.restore', bytes: new Uint8Array(await selected.arrayBuffer()),
         sourcePassphrase, destinationPassphrase }));
-      if (result?.ok) setNotice('Backup restored into a fresh profile. Connect your wallet and refresh chain state before acting.');
     } catch { setNotice('The backup file could not be read.'); }
     finally { setRestoring(false); }
   };
   return <section className="panel" aria-labelledby="backup-title">
     <h2 id="backup-title">Backup and recovery</h2>
-    {unlocked && <button disabled={busy} onClick={() => { void exportBackup(); }}>Download encrypted backup</button>}
+    {unlocked && <>
+      <p className="helper">Export copies encrypted data without checking its authentication or testing your passphrase. Store the file and passphrase separately.</p>
+      <button disabled={busy} onClick={() => { void exportBackup(); }}>Download unchecked encrypted backup</button>
+    </>}
+    {uncertain && <div className="notice error" role="alert">
+      <p>The restore may have saved a profile. Check the complete list of stored profiles before importing again. A listed ID alone cannot confirm which profile was saved.</p>
+      <button disabled={busy} onClick={() => { void send({ type: 'status' }); }}>Recheck stored profiles</button>
+    </div>}
     <details><summary>Restore an encrypted backup</summary>
-      <p className="helper">Restoring creates a fresh profile with a new encryption key. Chain state is checked again before any transaction.</p>
+      <p>The age of an offline backup cannot be verified. An old file can omit recent changes or bring back deleted records.</p>
+      <p className="helper">Restoring creates a separate profile with a fresh encryption key and links the same messaging identity. Existing profiles stay intact. Check chain state before acting on saved trades.</p>
       <form onSubmit={event => { void restore(event); }}>
         <label htmlFor="localnet-backup-file">Encrypted backup file</label>
         <input ref={fileInput} id="localnet-backup-file" type="file" accept=".json,application/json,application/octet-stream" required onChange={event => setFile(event.target.files?.[0] ?? null)} />
@@ -89,7 +119,7 @@ function BackupPanel({ unlocked, busy, send }: { unlocked: boolean; busy: boolea
         <input id="localnet-source-pass" type="password" autoComplete="off" maxLength={1024} required value={sourcePass} onChange={event => setSourcePass(event.target.value)} />
         <label htmlFor="localnet-restore-pass">Restored profile passphrase</label>
         <input id="localnet-restore-pass" type="password" autoComplete="new-password" minLength={12} maxLength={1024} required value={destinationPass} onChange={event => setDestinationPass(event.target.value)} />
-        <div className="actions"><button disabled={busy || restoring} type="submit">Restore to a fresh profile</button></div>
+        <div className="actions"><button disabled={busy || restoring || uncertain} type="submit">Restore to a fresh profile</button></div>
       </form>
     </details>
     {notice && <p role="status" className="notice">{notice}</p>}
@@ -339,7 +369,12 @@ export function LocalnetRoot() {
           <div className="actions"><button disabled={busy} onClick={() => { void send({ type: 'wallet.connect' }); }}>Connect wallet</button><button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'refresh' }); }}>Refresh chain and messages</button><button onClick={() => { void send({ type: 'profile.lock' }); }}>Lock profile</button></div></>}
       </section>
       {!walletAvailable && <p className="notice">No compatible EVM wallet is available. You can still export a locked profile stored in this browser. Connect a wallet and reload to open, restore or trade.</p>}
-      {!unlocked && walletAvailable && <ProfileForms snapshot={snapshot} busy={busy} send={send} />}
+      {snapshot.restoredProfileId && <p className="notice" role="status">
+        Backup saved as profile <code>{snapshot.restoredProfileId}</code>. {snapshot.profileId === snapshot.restoredProfileId
+          ? 'Connect your wallet and refresh chain state before acting.'
+          : 'It is locked. Select this ID and unlock it before importing again. If identity linking was interrupted, use Finish an interrupted restore.'}
+      </p>}
+      {!unlocked && walletAvailable && <ProfileForms key={snapshot.profileIds.join(',')} snapshot={snapshot} busy={busy} send={send} />}
       {!unlocked && snapshot.profileIds.length > 0 && <LockedBackup profiles={snapshot.profileIds} busy={busy} send={send} />}
       {unlocked && <div key={`private:${snapshot.profileId}`} data-private="localnet-profile">
         {review && <section className="panel localnet-review" role="region" aria-label="Wallet action review">
@@ -360,7 +395,7 @@ export function LocalnetRoot() {
         <Sessions snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
         <TradeList snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
       </div>}
-      {walletAvailable && <BackupPanel key={`backup:${snapshot.profileId ?? 'locked'}`} unlocked={unlocked} busy={busy} send={send} />}
+      {walletAvailable && <BackupPanel key={`backup:${snapshot.profileId ?? 'locked'}`} unlocked={unlocked} busy={busy} send={send} uncertain={!!snapshot.restoreUncertain} />}
     </>}
   </main>;
 }

@@ -42,6 +42,12 @@ export function parseLocalnetCommand(input: unknown): LocalnetCommand {
     const passphrase = string(raw.passphrase, 1024);
     return type === 'profile.create' ? { type, passphrase } : { type, passphrase, profileId: string(raw.profileId, 32, /^[0-9a-f]{32}$/) };
   }
+  if (type === 'profile.adoptRestored') {
+    const raw = fields(input, ['type', 'profileId', 'sourceProfileId', 'passphrase', 'confirmed']);
+    const profileId = string(raw.profileId, 32, /^[0-9a-f]{32}$/), sourceProfileId = string(raw.sourceProfileId, 32, /^[0-9a-f]{32}$/);
+    if (profileId === sourceProfileId || raw.confirmed !== true) return fail();
+    return { type, profileId, sourceProfileId, passphrase: string(raw.passphrase, 1024), confirmed: true };
+  }
   if (type === 'backup.restore') {
     const raw = fields(input, ['type', 'bytes', 'sourcePassphrase', 'destinationPassphrase']);
     if (!(raw.bytes instanceof Uint8Array) || raw.bytes.length < 1 || raw.bytes.length > MAX_BACKUP_BYTES) return fail();

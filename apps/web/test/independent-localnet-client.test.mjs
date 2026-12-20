@@ -138,6 +138,28 @@ test('independent review: lock supersedes a queued opening result', async () => 
   } finally { client.dispose(); }
 });
 
+test('a lock preserves a late restore receipt without publishing private projections or accepting an unsolicited unlock', async () => {
+  const { client, worker, posted } = setup();
+  try {
+    const restoring = client.request({ type: 'backup.restore', bytes: Uint8Array.of(1), sourcePassphrase: 'source', destinationPassphrase: 'destination' });
+    const locking = client.request({ type: 'profile.lock' });
+    assert.equal((await restoring).code, 'LOCKED');
+    const id = privateSnapshot().profileId;
+    worker.emit({ kind: 'result', id: posted.at(-1).id, result: { ok: true, snapshot: client.snapshot() } });
+    await locking;
+    worker.emit({ kind: 'snapshot', snapshot: { ...privateSnapshot(), restoredProfileId: id } });
+    assert.equal(client.snapshot().restoredProfileId, id);
+    assert.equal(client.snapshot().profileId, null); assert.equal(client.snapshot().publicKey, null);
+    assert.deepEqual(client.snapshot().trades, []); assert.equal(client.snapshot().wallet, null);
+    worker.emit({ kind: 'snapshot', snapshot: { ...privateSnapshot(), restoreUncertain: true } });
+    assert.equal(client.snapshot().restoreUncertain, true); assert.equal(client.snapshot().restoredProfileId, undefined);
+    const opening = client.request({ type: 'profile.adoptRestored', profileId: id, sourceProfileId: '55'.repeat(16), passphrase: 'destination', confirmed: true });
+    assert.equal(posted.at(-1).command.type, 'profile.adoptRestored'); assert.equal(client.snapshot().profileId, null);
+    worker.emit({ kind: 'result', id: posted.at(-1).id, result: { ok: true, snapshot: privateSnapshot() } });
+    assert.equal((await opening).snapshot.profileId, id);
+  } finally { client.dispose(); }
+});
+
 test('independent review: a full document command queue cannot prevent a lock command', async () => {
   const { client, worker, posted } = setup();
   try {

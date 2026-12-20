@@ -3,8 +3,8 @@
  * transaction journal never leave this owner. Relay claims do not create chain authority; reviews grant one
  * finite wallet action and are consumed before any prompt. Restored journals are reconciled and never resent.
  */
-import { EncryptedVaultService, EncryptedBackupService, type VaultStore } from '../../../../packages/storage/index.ts';
-import { decodeBase64url, encodeBase64url, decodeIdentityPayload, encodeIdentityPayload, IDENTITY_PROVIDER_ID, MAX_PAYLOAD_BYTES,
+import { BackupError, EncryptedVaultService, EncryptedBackupService, type VaultStore } from '../../../../packages/storage/index.ts';
+import { decodeBase64url, encodeBase64url, decodeIdentityPayload, encodeIdentityPayload, IDENTITY_PROVIDER_ID, MAX_PAYLOAD_BYTES, MAX_VAULT_PROFILES,
   type PrivateIdentityRecordV1, type VaultSession, type VaultSessionLease, type Intent, type CoreResult, type TradeBinding } from '../../../../packages/schemas/index.ts';
 import { createCoreError, createOperationId, reviewTermsBytes, TERMS_REVIEW_FORMAT, encodePrivateAgreement, encodeCapabilities,
   checkFundingWindow, sha256Hex, TermsError, type ReviewedEvmTerms, type PrivateAgreementV1 } from '../../../../packages/domain/index.ts';
@@ -102,6 +102,7 @@ export class LocalnetController {
   #selectedEndId: string | null = null;
   #review: Review | null = null; #epoch = 0; #sequence = 0; #busy = false; #closed = false; #dropping = false;
   #profileIds: readonly string[] = []; #error: string | null = null; #relay = 'closed';
+  #restoredProfileId: string | null = null; #restoreUncertain = false;
   #operation = new AbortController(); #idle: ReturnType<typeof setTimeout> | undefined; #deadline = 0; #lastTime = 0;
   #inbox: NostrEvent[] = []; #draining = false; #emittedBook = '';
   #paymentGeneration = 0;
@@ -197,6 +198,8 @@ export class LocalnetController {
     return {
       bookKey: listed.map(entry => entry.eventId).join(','),
       snapshot: { version: 1, phase: !open ? 'locked' : this.#busy || this.#draining ? 'working' : 'ready', profileIds: this.#profileIds,
+        ...(this.#restoredProfileId ? { restoredProfileId: this.#restoredProfileId } : {}),
+        ...(this.#restoreUncertain ? { restoreUncertain: true } : {}),
         profileId: open ? this.#session!.profileId : null, publicKey: open ? this.#publicKey : null,
         wallet: open && account ? { account, chainId: '31337' } : null, relay: this.#relay,
         ads: listed.map(entry => ({ key: entry.key, maker: entry.ad.maker, assetId: entry.ad.assetId,
@@ -215,11 +218,20 @@ export class LocalnetController {
     if (this.#closed) return { ok: false, code: 'LOCKED', snapshot: this.snapshot() };
     if (command.type === 'profile.lock') { this.#drop(); this.#error = null; this.#emit(); return { ok: true, snapshot: this.snapshot() }; }
     if (command.type === 'status') {
-      try { this.#profileIds = value(await this.#vault.listProfiles()).profileIds; } catch { this.#error = 'STORAGE_UNAVAILABLE'; }
+      const epoch = this.#epoch, checkingRestore = this.#restoreUncertain && !this.#busy;
+      try {
+        const inventory = value(await this.#vault.listProfiles());
+        if (epoch === this.#epoch && !this.#busy) {
+          this.#profileIds = inventory.profileIds;
+          // Neither an old read nor an incomplete list can resolve an unacknowledged add.
+          if (checkingRestore && !inventory.truncated) { this.#restoreUncertain = false; this.#error = null; }
+        }
+      } catch { this.#error = 'STORAGE_UNAVAILABLE'; }
       this.#emit(); return { ok: true, snapshot: this.snapshot() };
     }
     if (this.#busy || this.#draining) return { ok: false, code: 'BUSY', snapshot: this.snapshot() };
     this.#busy = true; this.#error = null; this.#emit();
+    let savedId: string | undefined;
     try {
       // G03 permits an unchecked export of one known, committed encrypted envelope.
       // No unlock, relay, account request or recovery operation is needed.
@@ -230,20 +242,32 @@ export class LocalnetController {
         if (signal.aborted || this.#closed || this.#epoch !== epoch || this.#session) return fail('LOCKED');
         return { ok: true, snapshot: this.snapshot(), backupBytes: backup.bytes, backupAuthentication: backup.authentication };
       }
-      let extra: { readonly backupBytes?: Uint8Array; readonly restoredProfileId?: string } = {};
       let payment: LocalnetPayment | undefined;
-      if (command.type === 'profile.create' || command.type === 'profile.unlock' || command.type === 'backup.restore') {
-        this.#drop(); const epoch = this.#epoch;
-        const openingCurrent = (): void => { if (epoch !== this.#epoch || this.#closed) fail('LOCKED'); };
+      let extra: { readonly backupBytes?: Uint8Array; readonly backupAuthentication?: 'not-checked'; readonly restoredProfileId?: string } = {};
+      if (command.type === 'profile.create' || command.type === 'profile.unlock' || command.type === 'profile.adoptRestored' || command.type === 'backup.restore') {
+        this.#drop(); const epoch = this.#epoch, signal = this.#operation.signal;
+        const openingCurrent = (): void => { if (epoch !== this.#epoch || this.#closed || signal.aborted) fail('LOCKED'); };
         let session: VaultSession, source: string | undefined;
         if (command.type === 'backup.restore') {
-          const receipt = await this.#backup.restore(command.bytes, command.sourcePassphrase, command.destinationPassphrase, this.#operation.signal, openingCurrent);
-          openingCurrent(); source = receipt.sourceProfileId; extra = { restoredProfileId: receipt.newProfileId };
-          session = value(await this.#vault.unlock(receipt.newProfileId, command.destinationPassphrase, this.#operation.signal));
-        } else session = value(await (command.type === 'profile.create' ? this.#vault.create(command.passphrase, this.#operation.signal, openingCurrent)
-          : this.#vault.unlock(command.profileId, command.passphrase, this.#operation.signal)));
-        openingCurrent(); await this.#activate(session, source); this.#guard(epoch);
-        this.#profileIds = value(await this.#vault.listProfiles()).profileIds;
+          if (this.#restoreUncertain) fail('RESTORE_INVENTORY_REQUIRED');
+          this.#restoredProfileId = null;
+          const receipt = await this.#backup.restore(command.bytes, command.sourcePassphrase, command.destinationPassphrase, signal, openingCurrent);
+          // G03 committed its byte-preserving add. Lock, cancellation or a later consumer failure cannot undo it.
+          savedId = this.#restoredProfileId = receipt.newProfileId;
+          this.#profileIds = [savedId, ...this.#profileIds.filter(id => id !== savedId)].slice(0, MAX_VAULT_PROFILES);
+          extra = { restoredProfileId: savedId }; source = receipt.sourceProfileId;
+          this.#emit(); openingCurrent();
+          session = value(await this.#vault.unlock(savedId, command.destinationPassphrase, signal));
+          if (session.profileId !== savedId) fail('INVALID_IDENTITY');
+        } else if (command.type === 'profile.create') session = value(await this.#vault.create(command.passphrase, signal, openingCurrent));
+        else {
+          if (command.type === 'profile.adoptRestored') source = command.sourceProfileId;
+          session = value(await this.#vault.unlock(command.profileId, command.passphrase, signal));
+          if (session.profileId !== command.profileId) fail('INVALID_IDENTITY');
+        }
+        openingCurrent(); await this.#activate(session, source, signal); this.#guard(epoch);
+        this.#profileIds = value(await this.#vault.listProfiles(signal)).profileIds;
+        openingCurrent(); this.#guard(epoch);
       } else {
         this.#guard(); const epoch = this.#epoch;
         value(await this.#vault.assertFresh(this.#session!.sessionId, this.#operation.signal)); this.#guard(epoch);
@@ -273,52 +297,69 @@ export class LocalnetController {
         else if (command.type === 'trade.resume') await this.#resume(command.tradeId);
         else if (command.type === 'payment.check') payment = await this.#checkPayment(command.tradeId, generation);
         else if (command.type === 'chat.send') await this.#sendChat(command.tradeId, command.text);
-        else if (command.type === 'backup.export') { extra = { backupBytes: (await this.#backup.exportWithStatus(this.#session!.profileId, this.#operation.signal)).bytes }; }
+        else if (command.type === 'backup.export') {
+          const exported = await this.#backup.exportWithStatus(this.#session!.profileId, this.#operation.signal);
+          extra = { backupBytes: exported.bytes, backupAuthentication: exported.authentication };
+        }
         else fail('UNSUPPORTED_COMMAND');
         this.#guard(epoch);
       }
       if (payment && generation !== this.#paymentGeneration) fail('CANCELLED');
       this.#busy = false; return { ok: true, ...extra, snapshot: this.#snapshot(payment).snapshot };
     } catch (error) {
-      const code = error instanceof LocalnetFailure ? error.code : 'UNAVAILABLE'; this.#error = code;
-      if (['LOCKED', 'CONFLICT', 'STORAGE_UNAVAILABLE'].includes(code) || ['profile.create', 'profile.unlock', 'backup.restore'].includes(command.type)) this.#drop();
+      const code = error instanceof LocalnetFailure || error instanceof BackupError ? error.code : 'UNAVAILABLE'; this.#error = code;
+      if (['LOCKED', 'CONFLICT', 'STORAGE_UNAVAILABLE'].includes(code) || ['profile.create', 'profile.unlock', 'profile.adoptRestored', 'backup.restore'].includes(command.type)) this.#drop();
+      if (command.type === 'backup.restore') {
+        if (savedId) { this.#busy = false; return { ok: true, restoredProfileId: savedId, snapshot: this.snapshot() }; }
+        if (['CANCELLED', 'LOCKED', 'STORAGE_UNAVAILABLE', 'UNAVAILABLE'].includes(code)) this.#restoreUncertain = true;
+      }
       this.#busy = false; return { ok: false, code, snapshot: this.snapshot() };
     } finally {
       if (command.type === 'backup.restore') command.bytes.fill(0);
       this.#busy = false; this.#emit(); void this.#drain();
     }
   }
-  async #activate(session: VaultSession, restoreSource?: string): Promise<void> {
+  async #activate(session: VaultSession, restoreSource: string | undefined, signal: AbortSignal): Promise<void> {
+    if (restoreSource && (session.revision !== 0 || restoreSource === session.profileId)) fail('INVALID_IDENTITY');
     const epoch = this.#epoch; this.#session = session; this.#deadline = this.#mono() + IDLE_MS;
     this.#lease = value(this.#vault.captureSession(session, () => { this.#drop(); this.#emit(); })); this.#touch();
     const records = value(await this.#vault.list(session.sessionId, 'identity')); this.#guard(epoch);
     let identity: PrivateIdentityRecordV1 | null = null;
     for (const record of records) {
       if (record.schemaVersion !== 1) fail('INVALID_IDENTITY');
-      const candidate = decodeIdentityPayload(record.payload);
+      let candidate: PrivateIdentityRecordV1;
+      try { candidate = decodeIdentityPayload(record.payload); } catch { fail('INVALID_IDENTITY'); }
       if (candidate.identityRecordId !== record.id) fail('INVALID_IDENTITY');
       if (candidate.state !== 'active') continue;
       if (identity) fail('INVALID_IDENTITY'); identity = candidate;
     }
     if (identity) {
-      if (identity.profileId !== session.profileId && identity.profileId !== restoreSource) fail('INVALID_IDENTITY');
+      if (identity.profileId !== (restoreSource ?? session.profileId)) fail('INVALID_IDENTITY');
       const secret = decodeBase64url(identity.secretKey, 32, 32);
       try {
         if (await this.#messaging.publicKey(secret) !== identity.publicKey) fail('INVALID_IDENTITY'); this.#guard(epoch);
-        this.#secret = secret; this.#publicKey = identity.publicKey;
-        if (identity.profileId !== session.profileId) {
-          identity = { ...identity, profileId: session.profileId };
-          value(await this.#vault.commit(session.sessionId, this.#lease!.current()!.revision, [{ op: 'put', record: { id: identity.identityRecordId, kind: 'identity', schemaVersion: 1, payload: encodeIdentityPayload(identity) } }], this.#operation.signal));
+        if (restoreSource) {
+          // Only the caller's independently expected source may be rebound, never a value inferred from this row.
+          const id = identity.identityRecordId, payload = encodeIdentityPayload({ ...identity, profileId: session.profileId });
+          value(await this.#vault.commit(session.sessionId, 0, [{ op: 'put', record: { id, kind: 'identity', schemaVersion: 1, payload } }], signal, () => this.#guard(epoch)));
           this.#guard(epoch);
+          const rebound = value(await this.#vault.readPersisted(session.sessionId, signal)).find(record => record.id === id);
+          this.#guard(epoch);
+          if (rebound?.kind !== 'identity' || rebound.schemaVersion !== 1 || rebound.payload !== payload) fail('INVALID_IDENTITY');
         }
+        if (signal.aborted) fail('LOCKED');
+        this.#secret = secret; this.#publicKey = identity.publicKey;
       } catch (error) { secret.fill(0); throw error; }
     } else {
+      // A new, empty profile can finish interrupted creation. Never invent an identity over restored history.
+      if (restoreSource || session.revision !== 0 || value(await this.#vault.list(session.sessionId)).length !== 0) fail('INVALID_IDENTITY');
+      this.#guard(epoch);
       const pair = await this.#messaging.generate();
       try {
         this.#guard(epoch);
         identity = { format: 'p2p-offramp-messaging-identity', version: 1, profileId: session.profileId, identityRecordId: random(16),
           purpose: 'messaging', providerId: IDENTITY_PROVIDER_ID, publicKey: pair.publicKey, secretKey: encodeBase64url(pair.secretKey), state: 'active' };
-        value(await this.#vault.commit(session.sessionId, this.#lease!.current()!.revision, [{ op: 'put', record: { id: identity.identityRecordId, kind: 'identity', schemaVersion: 1, payload: encodeIdentityPayload(identity) } }], this.#operation.signal));
+        value(await this.#vault.commit(session.sessionId, 0, [{ op: 'put', record: { id: identity.identityRecordId, kind: 'identity', schemaVersion: 1, payload: encodeIdentityPayload(identity) } }], signal, () => this.#guard(epoch)));
         this.#guard(epoch); this.#secret = pair.secretKey; this.#publicKey = pair.publicKey;
       } catch (error) { pair.secretKey.fill(0); throw error; }
     }

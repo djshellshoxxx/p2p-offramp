@@ -270,7 +270,7 @@ try {
   await seller.page.getByRole('alert').filter({ hasText: 'BROADCAST_UNKNOWN' }).waitFor();
   assert.ok((await trade(seller.page, second).textContent()).includes('broadcast-unknown'));
   const oldId = await profileId(seller.page), beforeRestore = fixture.counts.sends, signaturesBeforeRestore = fixture.counts.signatures;
-  const [download] = await Promise.all([seller.page.waitForEvent('download'), seller.page.getByRole('button', { name: 'Download encrypted backup', exact: true }).click()]);
+  const [download] = await Promise.all([seller.page.waitForEvent('download'), seller.page.getByRole('button', { name: 'Download unchecked encrypted backup', exact: true }).click()]);
   const backup = await readFile(await download.path());
   for (const privateText of [PAYMENT, MESSAGE]) assert.equal(backup.toString().includes(privateText), false);
   await seller.close(); await fixture.mine();

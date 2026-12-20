@@ -13,6 +13,7 @@ export type LocalnetCommand =
   | { readonly type: 'profile.create'; readonly passphrase: string }
   | { readonly type: 'profile.unlock'; readonly profileId: string; readonly passphrase: string }
   | { readonly type: 'backup.exportLocked'; readonly profileId: string; readonly uncheckedAcknowledged: true }
+  | { readonly type: 'profile.adoptRestored'; readonly profileId: string; readonly sourceProfileId: string; readonly passphrase: string; readonly confirmed: true }
   | { readonly type: 'backup.restore'; readonly bytes: Uint8Array; readonly sourcePassphrase: string; readonly destinationPassphrase: string }
   | { readonly type: 'ad.publish'; readonly assetId: string; readonly amountBaseUnits: string; readonly currency: string }
   | { readonly type: 'ad.take'; readonly adKey: string }
@@ -88,6 +89,8 @@ export interface LocalnetTradeView {
 }
 export interface LocalnetSnapshot {
   readonly version: 1; readonly phase: 'locked' | 'ready' | 'working'; readonly profileIds: readonly string[];
+  /** Public inventory information survives a lock even if the opening request was cancelled. */
+  readonly restoredProfileId?: string; readonly restoreUncertain?: boolean;
   readonly profileId: string | null; readonly publicKey: string | null;
   readonly wallet: { readonly account: string; readonly chainId: '31337' } | null;
   readonly relay: string; readonly ads: readonly LocalnetAdView[]; readonly sessions: readonly LocalnetSessionView[];
