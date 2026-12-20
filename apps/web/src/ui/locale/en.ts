@@ -650,6 +650,9 @@ const definitions = {
     "termsDigestUnavailable": "Not computed in this build because signing is disabled.",
     "riskTitle": "Manual settlement risk",
     "risk": "Only the seller can release crypto to the buyer before expiry. If the seller withholds release, the buyer can lose the fiat payment. From expiry, anyone can request a refund of the crypto, but only to the seller. This app cannot verify or recover fiat payments.",
+    "manualTerms": "The seller funds escrow. The buyer pays outside it. No operator can force a release or refund a fiat payment. Never send real money on this test network.",
+    "sellerRiskConsent": "As the seller, I accept these terms and the risk of payment reversal. I must check my own account before releasing crypto and act before expiry.",
+    "buyerRiskConsent": "As the buyer, I accept these terms and the risk of losing my payment if the seller does not release before expiry.",
     "paymentSafetyTitle": "Fiat payment safety checks",
     "paymentSafetyReview": "Do not pay from this preview. It does not confirm that escrow is funded. Ignore pressure to change the amount, account or payment method.",
     "paymentSafetyPayee": "If your bank offers Confirmation of Payee, check the recipient name. If it does not match the agreed details, do not pay.",
@@ -1074,6 +1077,7 @@ const contexts: Record<Group, string> = {
 };
 const docsAnchor = '00_PLANNING_AND_THREAT_MODELING/feature_0.12_product_completion/module_0.12.3_localization/spec-natural-language-localization-tooltips-and-accessibility.md';
 const critical = new Set(['shell.createConsent', 'shell.restoreConsent', 'shell.uncheckedHelp', 'shell.backupVerifyScope', 'shell.retentionConsent', 'shell.retentionLimits', 'shell.retentionRestoreWarning', 'trade.risk', 'recovery.unverified', 'recovery.private', 'diagnostics.privacy', 'privacy.policyRelaxConsent', 'privacy.policyUnknownCoverage', 'drafts.confirmAmounts', 'drafts.confirmIdentities', 'drafts.confirmEmptyInstructions', 'drafts.backupLimits', 'analytics.help', 'shell.shareAppHelp']);
+for (const key of ['trade.manualTerms', 'trade.sellerRiskConsent', 'trade.buyerRiskConsent']) critical.add(key);
 for (const key of ['trade.paymentSafetyReview', 'trade.paymentSafetyPayee', 'trade.paymentSafetyReceipt', 'trade.paymentSafetyReversal']) critical.add(key);
 for (const key of ['updates.consent', 'updates.recoveryRequired', 'updates.freshOrigin', 'updates.disabled', 'updates.acceptFailed']) critical.add(key);
 for (const key of ['guide.escrowLimits', 'guide.buyerRisk', 'guide.safetyReceipt', 'tradeSummary.priceRounded', 'tradeSummary.feesText', 'tradeStatus.paymentDoNotPay', 'tradeStatus.requirementBankReceipt', 'tradeStatus.nextCheckBankThenRelease', 'tradeStatus.nextDoNotPayContactSeller', 'tradeStatus.notAuthority', 'tradeStatus.nextTooLateToPay', 'tradeStatus.nextTooLateToFund', 'tradeStatus.nextCheckRefundReturnPayment', 'tradeStatus.stepStateNotChecked', 'tradeSummary.releaseUntilHelp']) critical.add(key);

@@ -35,6 +35,21 @@ export async function waitLocalnetBrowser(check, label, timeout = 30_000) {
 }
 export const idleLocalnetBrowser = party => waitLocalnetBrowser(() => party.page.getByRole('button', { name: 'Connect wallet', exact: true }).isEnabled(), 'localnet command completion');
 
+export async function acknowledgeManualRisk(owner, role) {
+  const review = owner.page.getByRole('region', { name: 'Wallet action review' });
+  await review.waitFor();
+  const confirm = review.getByTestId('review-confirm');
+  assert.equal(await confirm.isEnabled(), false, 'offer and acceptance require explicit consent');
+  const consent = review.getByRole('checkbox', { name: new RegExp(`^As the ${role},`) });
+  assert.equal(await consent.isChecked(), false, 'fresh review starts unchecked');
+  const warning = await review.innerText();
+  assert.match(warning, /Only the seller can release crypto to the buyer before expiry/);
+  assert.match(warning, /the buyer can lose the fiat payment/);
+  assert.match(warning, /chargeback/i);
+  await consent.check();
+  assert.equal(await confirm.isEnabled(), true);
+}
+
 export async function startLocalnetBrowserFixture(options = {}) {
   let chain, browser, server, temporary, closed = false, markers = 0;
   const unexpected = [];

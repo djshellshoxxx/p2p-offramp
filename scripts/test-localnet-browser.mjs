@@ -14,6 +14,7 @@ import { buildGetTrade, decodeTrade } from '../packages/wallet/localnet.ts';
 import { resolveChromiumPath } from './lib/chromium-path.mjs';
 import { startLocalnetFixture } from './lib/localnet-fixture.mjs';
 import { assertLocalnetSendMarked } from './lib/localnet-send-evidence.mjs';
+import { acknowledgeManualRisk } from './lib/localnet-browser-fixture.mjs';
 
 const PASS = 'public synthetic localnet browser profile passphrase';
 const RESTORED_PASS = 'public synthetic restored localnet browser passphrase';
@@ -86,6 +87,7 @@ async function createProfile(owner) {
   await owner.page.locator('[data-private="localnet-profile"]').waitFor();
 }
 async function connect(owner) {
+  await idle(owner);
   await owner.page.getByRole('button', { name: 'Connect wallet', exact: true }).click();
   await until(async () => await owner.page.getByTestId('wallet-account').textContent() === owner.provider.state.account, 'external wallet connection');
   await idle(owner);
@@ -112,9 +114,23 @@ async function negotiate(seller, buyer, amount) {
   await until(async () => (await seller.page.locator('[data-session-key]').evaluateAll(items => items.map(item => item.getAttribute('data-session-key')))).some(id => !known.includes(id)), 'new private seller negotiation');
   const session = (await seller.page.locator('[data-session-key]').evaluateAll(items => items.map(item => item.getAttribute('data-session-key')))).find(id => !known.includes(id));
   await seller.page.locator(`[data-session-key="${session}"]`).click();
-  await seller.page.getByLabel('Private payment instructions', { exact: true }).fill(PAYMENT);
-  await seller.page.getByRole('button', { name: 'Review terms to offer', exact: true }).click();
+  const instructions = seller.page.getByLabel('Private payment instructions', { exact: true });
+  assert.equal(await instructions.inputValue(), '', 'a different negotiation must never inherit private payment details');
+  await instructions.fill(PAYMENT);
+  const offerButton = seller.page.getByRole('button', { name: 'Review terms to offer', exact: true });
+  await offerButton.click();
   await seller.page.getByRole('region', { name: 'Wallet action review' }).waitFor();
+  await acknowledgeManualRisk(seller, 'seller');
+  if (known.length === 0) {
+    assert.equal(await instructions.isEnabled(), false, 'cancel review before changing the agreed details');
+    await seller.page.getByRole('button', { name: 'Cancel review', exact: true }).click();
+    await idle(seller);
+    assert.equal(fixture.counts.signatures, before, 'declining a checked review opens no wallet');
+    await instructions.fill(PAYMENT + ' revised');
+    await offerButton.click();
+    await acknowledgeManualRisk(seller, 'seller');
+    assert.ok((await seller.page.getByRole('region', { name: 'Wallet action review' }).innerText()).includes(PAYMENT + ' revised'));
+  }
   assert.equal(fixture.counts.signatures, before, 'review preparation does not open a signing prompt');
   assert.equal(await seller.page.locator('[data-private] img').count(), 0, 'hostile payment text stays text');
   await confirm(seller);
@@ -126,7 +142,10 @@ async function negotiate(seller, buyer, amount) {
   await trade(buyer.page, id).waitFor();
   const buyerSession = await buyer.page.locator('[data-session-key]').last().getAttribute('data-session-key');
   await buyer.page.locator(`[data-session-key="${buyerSession}"]`).click();
-  await buyer.page.getByRole('button', { name: 'Review terms to accept', exact: true }).click(); await confirm(buyer);
+  await buyer.page.getByRole('button', { name: 'Review terms to accept', exact: true }).click();
+  await acknowledgeManualRisk(buyer, 'buyer');
+  assert.equal(fixture.counts.signatures, before + 2, 'risk consent alone cannot authorize signatures');
+  await confirm(buyer);
   await until(async () => await trade(seller.page, id).getByRole('button', { name: 'Review funding', exact: true }).isEnabled(), 'both wallet-to-messaging acceptances');
   assert.equal(fixture.counts.signatures, before + 4);
   assert.equal(await buyer.page.evaluate(() => globalThis.localnetInjected ?? false), false);

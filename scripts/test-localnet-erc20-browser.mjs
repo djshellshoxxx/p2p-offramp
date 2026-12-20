@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { buildErc20Approve, buildErc20BalanceOf, buildGetTrade, decodeTrade } from '../packages/wallet/localnet.ts';
-import { idleLocalnetBrowser as idle, startLocalnetBrowserFixture, waitLocalnetBrowser as until } from './lib/localnet-browser-fixture.mjs';
+import { acknowledgeManualRisk, idleLocalnetBrowser as idle, startLocalnetBrowserFixture, waitLocalnetBrowser as until } from './lib/localnet-browser-fixture.mjs';
 
 const PASS = 'public synthetic ERC20 browser profile passphrase';
 const RESTORED_PASS = 'public synthetic restored ERC20 browser passphrase';
@@ -48,12 +48,14 @@ async function negotiate(seller, buyer, amount, allowanceButton) {
   await seller.page.locator(`[data-session-key="${session}"]`).click(); await idle(seller);
   await seller.page.getByLabel('Private payment instructions', { exact: true }).fill(PAYMENT);
   await seller.page.getByRole('button', { name: 'Review terms to offer', exact: true }).click(); await region(seller).waitFor();
+  await acknowledgeManualRisk(seller, 'seller');
   assert.equal(await field(seller, 'Token contract'), fixture.chain.token); assert.equal(fixture.chain.counts.signatures, signatures); await confirm(seller);
   const id = await fieldFromTradeSession(seller, session);
   await trade(buyer, id).waitFor(); await idle(buyer);
   const buyerSession = await buyer.page.locator('[data-session-key]').last().getAttribute('data-session-key');
   await buyer.page.locator(`[data-session-key="${buyerSession}"]`).click(); await idle(buyer);
-  await buyer.page.getByRole('button', { name: 'Review terms to accept', exact: true }).click(); await region(buyer).waitFor(); await confirm(buyer);
+  await buyer.page.getByRole('button', { name: 'Review terms to accept', exact: true }).click(); await region(buyer).waitFor();
+  await acknowledgeManualRisk(buyer, 'buyer'); await confirm(buyer);
   await until(() => trade(seller, id).getByRole('button', { name: allowanceButton, exact: true }).isEnabled(), 'both acceptances and canonical token state');
   assert.equal(fixture.chain.counts.signatures, signatures + 4); return id;
 }

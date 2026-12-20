@@ -4,8 +4,9 @@ import { MAX_BACKUP_BYTES } from '../../../../packages/schemas/index.ts';
 import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
 import { createLocalnetClient } from './client.ts';
 import { LOCALNET_BANNER, loadInjectedLocalnetConfig, type LocalnetConfig } from './config.ts';
-import type { LocalnetClient, LocalnetResult, LocalnetSnapshot, LocalnetTradeView } from './protocol.ts';
+import type { LocalnetClient, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView } from './protocol.ts';
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
+import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
 import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
 import './localnet.css';
 
@@ -118,8 +119,23 @@ function Market({ config, snapshot, busy, send }: { config: LocalnetConfig; snap
   </section>;
 }
 
-function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send }) {
+/** Remount when the negotiation or wallet changes so private drafts cannot cross counterparties. */
+function OfferForm({ sessionId, busy, send }: { sessionId: string; busy: boolean; send: Send }) {
   const [fiatMinorUnits, setFiat] = useState('1000'), [paymentInstructions, setPayment] = useState('');
+  return <form autoComplete="off" onSubmit={event => {
+    event.preventDefault();
+    if (!busy) void send({ type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits, fiatScale: 2, paymentInstructions });
+  }}>
+    <label htmlFor="localnet-fiat">Fiat amount in minor units</label>
+    <input id="localnet-fiat" type="text" inputMode="numeric" pattern="[1-9][0-9]*" maxLength={30} required disabled={busy} value={fiatMinorUnits} onChange={event => setFiat(event.target.value)} />
+    <p className="helper">Scale 2: 1000 minor units means 10.00 in the offer's currency.</p>
+    <label htmlFor="localnet-payment">Private payment instructions</label>
+    <textarea id="localnet-payment" rows={4} maxLength={4000} required disabled={busy} spellCheck={false} value={paymentInstructions} onChange={event => setPayment(event.target.value)} />
+    <div className="actions"><button disabled={busy} type="submit">Review terms to offer</button></div>
+  </form>;
+}
+
+function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send }) {
   const selected = snapshot.sessions.find(session => session.selected);
   return <section className="panel" aria-labelledby="sessions-title">
     <h2 id="sessions-title">Private negotiations</h2>
@@ -129,19 +145,42 @@ function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: 
     </li>)}</ul>
     {selected && <div data-session-id={selected.id}>
       <p>Buyer wallet <code>{selected.buyerAddress}</code></p>
-      {selected.role === 'seller' && !selected.tradeId && <form onSubmit={event => {
-        event.preventDefault(); void send({ type: 'review.prepare', action: 'offer', sessionId: selected.id, fiatMinorUnits, fiatScale: 2, paymentInstructions });
-      }}>
-        <label htmlFor="localnet-fiat">Fiat amount in minor units</label>
-        <input id="localnet-fiat" type="text" inputMode="numeric" pattern="[1-9][0-9]*" maxLength={30} required value={fiatMinorUnits} onChange={event => setFiat(event.target.value)} />
-        <p className="helper">Scale 2: 1000 minor units means 10.00 in the offer's currency.</p>
-        <label htmlFor="localnet-payment">Private payment instructions</label>
-        <textarea id="localnet-payment" rows={4} maxLength={4000} required value={paymentInstructions} onChange={event => setPayment(event.target.value)} />
-        <div className="actions"><button disabled={busy || !snapshot.wallet} type="submit">Review terms to offer</button></div>
-      </form>}
+      {selected.role === 'seller' && !selected.tradeId && <OfferForm
+        key={`${selected.id}:${selected.buyerAddress}:${snapshot.wallet?.account}`} sessionId={selected.id} busy={busy || !snapshot.wallet} send={send} />}
       {selected.role === 'buyer' && selected.tradeId && <button disabled={busy || !snapshot.wallet || selected.state === 'accepted'} onClick={() => { void send({ type: 'review.prepare', action: 'accept', sessionId: selected.id }); }}>Review terms to accept</button>}
     </div>}
   </section>;
+}
+
+/** The Worker issues a new one-shot review ID for the exact terms and wallet prompt sequence.
+ * The parent keys this component by that ID and role. This local consent never proves fiat receipt. */
+function ReviewActions({ review, busy, expired, send }: { review: LocalnetReview; busy: boolean; expired: boolean; send: Send }) {
+  const [acknowledged, setAcknowledged] = useState(false);
+  const terms = review.action === 'offer' || review.action === 'accept';
+  const blocked = busy || expired || (terms && !acknowledged);
+  const confirm = () => {
+    if (blocked || Date.now() >= review.expiresAtMs) return;
+    setAcknowledged(false);
+    void send({ type: 'review.confirm', reviewId: review.id });
+  };
+  return <>
+    {terms && <section className="warning" aria-labelledby="manual-risk-title">
+      <h3 id="manual-risk-title">{t.riskTitle}</h3>
+      <p>{t.manualTerms}</p>
+      <p>{t.risk}</p>
+      <p>{review.action === 'offer' ? t.paymentSafetyReceipt : t.paymentSafetyPayee}</p>
+      <p>{t.paymentSafetyReversal}</p>
+      <label className="checkbox-label">
+        <input type="checkbox" autoComplete="off" checked={acknowledged} disabled={busy || expired}
+          onChange={event => setAcknowledged(event.target.checked)} />
+        {review.action === 'offer' ? t.sellerRiskConsent : t.buyerRiskConsent}
+      </label>
+    </section>}
+    <div className="actions">
+      <button className="primary" data-testid="review-confirm" disabled={blocked} onClick={confirm}>Confirm and open wallet</button>
+      <button onClick={() => { setAcknowledged(false); void send({ type: 'review.cancel' }); }}>Cancel review</button>
+    </div>
+  </>;
 }
 
 // `status` is rendered by the caller so this function stays free of module references (see localnet-resumption-ui.test.mjs).
@@ -268,7 +307,7 @@ export function LocalnetRoot() {
           <dl className="localnet-facts">{review.fields.map((field, index) => <div key={index}><dt>{field.label}</dt><dd className="localnet-preserve">{field.value}</dd></div>)}</dl>
           <p>{review.walletRequests.length} wallet {review.walletRequests.length === 1 ? 'prompt' : 'prompts'} will follow your confirmation. Check each wallet request against these terms.</p>
           {clock >= review.expiresAtMs && <p role="alert">This review expired. Cancel it and prepare a fresh review.</p>}
-          <div className="actions"><button className="primary" data-testid="review-confirm" disabled={busy || clock >= review.expiresAtMs} onClick={() => { void send({ type: 'review.confirm', reviewId: review.id }); }}>Confirm and open wallet</button><button onClick={() => { void send({ type: 'review.cancel' }); }}>Cancel review</button></div>
+          <ReviewActions key={`${review.action}:${review.id}`} review={review} busy={busy} expired={clock >= review.expiresAtMs} send={send} />
         </section>}
         <Market config={config} snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
         <Sessions snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
