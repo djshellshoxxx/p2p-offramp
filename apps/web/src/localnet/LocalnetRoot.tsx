@@ -7,6 +7,7 @@ import { LOCALNET_BANNER, loadInjectedLocalnetConfig, type LocalnetConfig } from
 import type { LocalnetClient, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView } from './protocol.ts';
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
+import { LockedBackup } from './LockedBackup.tsx';
 import { SettlementReceipt } from './SettlementReceipt.tsx';
 import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
 import './localnet.css';
@@ -265,6 +266,7 @@ function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: 
 export function LocalnetRoot() {
   const [config, setConfig] = useState<LocalnetConfig | null>(null), [snapshot, setSnapshot] = useState<LocalnetSnapshot | null>(null);
   const [startup, setStartup] = useState('Checking the local test network configuration.'), [error, setError] = useState<string | null>(null);
+  const [walletAvailable, setWalletAvailable] = useState(false);
   const [pending, setPending] = useState(false), [clock, setClock] = useState(Date.now());
   const client = useRef<LocalnetClient | null>(null), pendingRef = useRef(false), epoch = useRef(0);
   useEffect(() => {
@@ -272,9 +274,13 @@ export function LocalnetRoot() {
     void (async () => {
       try {
         const loaded = await loadInjectedLocalnetConfig(); if (ended) return;
-        const provider = (window as Window & { ethereum?: Eip1193Provider }).ethereum;
-        if (!provider || typeof provider.request !== 'function') { setStartup('Connect an external EVM wallet extension, then reload this local test page.'); return; }
-        owned = createLocalnetClient(loaded, provider); client.current = owned; setConfig(loaded);
+        let provider: Eip1193Provider | null = null;
+        try {
+          const candidate = (window as Window & { ethereum?: Eip1193Provider }).ethereum;
+          if (candidate && typeof candidate.request === 'function' && typeof candidate.on === 'function' &&
+              typeof candidate.removeListener === 'function') provider = candidate;
+        } catch { /* Locked ciphertext export remains available without an injected wallet. */ }
+        owned = createLocalnetClient(loaded, provider); client.current = owned; setConfig(loaded); setWalletAvailable(!!provider);
         unsubscribe = owned.subscribe(value => { if (!ended) setSnapshot(value); });
         const result = await owned.request({ type: 'status' });
         if (!ended) { setSnapshot(result.snapshot); setStartup(''); }
@@ -326,7 +332,9 @@ export function LocalnetRoot() {
           <p>Wallet: <code data-testid="wallet-account">{snapshot.wallet?.account ?? 'not connected'}</code></p>
           <div className="actions"><button disabled={busy} onClick={() => { void send({ type: 'wallet.connect' }); }}>Connect wallet</button><button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'refresh' }); }}>Refresh chain and messages</button><button onClick={() => { void send({ type: 'profile.lock' }); }}>Lock profile</button></div></>}
       </section>
-      {!unlocked && <ProfileForms snapshot={snapshot} busy={busy} send={send} />}
+      {!walletAvailable && <p className="notice">No compatible EVM wallet is available. You can still export a locked profile stored in this browser. Connect a wallet and reload to open, restore or trade.</p>}
+      {!unlocked && walletAvailable && <ProfileForms snapshot={snapshot} busy={busy} send={send} />}
+      {!unlocked && snapshot.profileIds.length > 0 && <LockedBackup profiles={snapshot.profileIds} busy={busy} send={send} />}
       {unlocked && <div key={`private:${snapshot.profileId}`} data-private="localnet-profile">
         {review && <section className="panel localnet-review" role="region" aria-label="Wallet action review">
           <h2>Review: {labels[review.action]}</h2>
@@ -339,7 +347,7 @@ export function LocalnetRoot() {
         <Sessions snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
         <TradeList snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
       </div>}
-      <BackupPanel key={`backup:${snapshot.profileId ?? 'locked'}`} unlocked={unlocked} busy={busy} send={send} />
+      {walletAvailable && <BackupPanel key={`backup:${snapshot.profileId ?? 'locked'}`} unlocked={unlocked} busy={busy} send={send} />}
     </>}
   </main>;
 }

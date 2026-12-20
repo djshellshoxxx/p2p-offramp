@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { createLocalnetWalletBridge } from '../src/localnet/wallet-bridge.ts';
 import { parseLocalnetCommand } from '../src/localnet/validation.ts';
 import { createLocalnetRelayRoute, LOCALNET_RELAY_ENDPOINT } from '../src/localnet/relay-route.ts';
+import { createLocalnetClient } from '../src/localnet/client.ts';
 import { LocalnetController } from '../src/localnet/controller.ts';
 import { localnetConfigDocument, parseLocalnetConfig } from '../src/localnet/config.ts';
 import { VaultStorageError } from '../../../packages/storage/src/idb-vault-store.ts';
@@ -118,4 +119,59 @@ test('lock during pending vault creation prevents a late private session or encr
     await controller.dispatch({ type: 'profile.lock' }); gate.resolve(); const result = await create;
     assert.equal(result.ok, false); assert.equal(result.snapshot.phase, 'locked'); assert.equal(result.snapshot.publicKey, null); assert.equal(store.rows.size, 0);
   } finally { gate.resolve(); controller.dispose(); }
+});
+
+test('locked export needs an inventoried profile and acknowledgement and returns only its committed ciphertext', async () => {
+  const store = memoryStore();
+  let relay = 0, requests = 0;
+  const controller = new LocalnetController(await config(), { ...provider(), request() { requests++; throw Error(); } },
+    { store, connectRelay() { relay++; throw Error(); } });
+  try {
+    const created = await controller.dispatch({ type: 'profile.create', passphrase: PASS });
+    const { profileId } = created.snapshot;
+    const request = { type: 'backup.exportLocked', profileId, uncheckedAcknowledged: true };
+    assert.equal((await controller.dispatch(request)).ok, false, 'not a cross-profile export during a private session');
+    const expected = (await controller.dispatch({ type: 'backup.export' })).backupBytes;
+    await controller.dispatch({ type: 'profile.lock' });
+    const before = { relay, requests };
+    for (const patch of [{ uncheckedAcknowledged: false }, { profileId: '00'.repeat(16) }, { recordId: profileId }]) {
+      const result = await controller.dispatch({ ...request, ...patch });
+      assert.equal(result.ok, false); assert.equal(result.backupBytes, undefined);
+    }
+    const result = await controller.dispatch(request);
+    assert.equal(result.ok, true); assert.deepEqual(result.backupBytes, expected);
+    assert.equal(result.backupAuthentication, 'not-checked');
+    assert.equal(result.snapshot.phase, 'locked'); assert.equal(result.snapshot.publicKey, null);
+    assert.deepEqual({ relay, requests }, before);
+    const started = deferred(), hold = deferred(), get = store.get;
+    store.get = async id => { started.resolve(); await hold.promise; return get(id); };
+    const interrupted = controller.dispatch(request);
+    await started.promise; await controller.dispatch({ type: 'profile.lock' }); hold.resolve();
+    const refused = await interrupted;
+    assert.equal(refused.ok, false); assert.equal(refused.backupBytes, undefined);
+  } finally { controller.dispose(); }
+});
+
+test('without a wallet, the document can never open a private session, request access or approve a prompt', async () => {
+  const posted = [], listeners = new Map();
+  const worker = { addEventListener: (name, fn) => listeners.set(name, fn),
+    removeEventListener: name => listeners.delete(name), terminate() {}, postMessage: value => posted.push(value) };
+  const client = createLocalnetClient(await config(), null, { createWorker: () => worker, lifecycle: false });
+  try {
+    for (const type of ['profile.unlock', 'profile.create', 'backup.restore', 'wallet.connect', 'refresh', 'review.confirm']) {
+      const refused = await client.request({ type });
+      assert.equal(refused.ok, false); assert.equal(refused.snapshot.profileId, null);
+    }
+    assert.deepEqual(posted, []);
+    listeners.get('message')({ data: { kind: 'wallet.request', id: 42, request: { method: 'eth_requestAccounts' } } });
+    assert.deepEqual(posted, [{ kind: 'wallet.result', id: 42, ok: false, code: 4100 }]);
+    const pending = client.request({ type: 'status' });
+    const profileIds = ['ab'.repeat(16)];
+    listeners.get('message')({ data: { kind: 'result', id: posted.at(-1).id, result: {
+      ok: true, snapshot: { phase: 'ready', profileIds, profileId: profileIds[0], publicKey: 'hidden', error: null },
+    } } });
+    const { snapshot } = await pending;
+    assert.deepEqual(snapshot.profileIds, profileIds);
+    assert.equal(snapshot.phase, 'locked'); assert.equal(snapshot.publicKey, null);
+  } finally { client.dispose(); }
 });

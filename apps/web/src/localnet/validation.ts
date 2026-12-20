@@ -32,6 +32,11 @@ export function parseLocalnetCommand(input: unknown): LocalnetCommand {
   const type = Object.getOwnPropertyDescriptor(input, 'type')?.value as unknown;
   if (typeof type !== 'string') return fail();
   if (['status', 'profile.lock', 'wallet.connect', 'refresh', 'review.cancel', 'backup.export'].includes(type)) { fields(input, ['type']); return { type } as LocalnetCommand; }
+  if (type === 'backup.exportLocked') {
+    const raw = fields(input, ['type', 'profileId', 'uncheckedAcknowledged']);
+    if (raw.uncheckedAcknowledged !== true) return fail();
+    return { type, profileId: string(raw.profileId, 32, /^[0-9a-f]{32}$/), uncheckedAcknowledged: true };
+  }
   if (type === 'profile.create' || type === 'profile.unlock') {
     const raw = fields(input, type === 'profile.create' ? ['type', 'passphrase'] : ['type', 'profileId', 'passphrase']);
     const passphrase = string(raw.passphrase, 1024);

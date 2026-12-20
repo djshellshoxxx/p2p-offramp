@@ -206,6 +206,15 @@ export class LocalnetController {
     if (this.#busy || this.#draining) return { ok: false, code: 'BUSY', snapshot: this.snapshot() };
     this.#busy = true; this.#error = null; this.#emit();
     try {
+      // G03 permits an unchecked export of one known, committed encrypted envelope.
+      // No unlock, relay, account request or recovery operation is needed.
+      if (command.type === 'backup.exportLocked') {
+        if (this.#session || !this.#profileIds.includes(command.profileId)) fail('UNAUTHORIZED');
+        const epoch = this.#epoch, signal = this.#operation.signal;
+        const backup = await this.#backup.exportWithStatus(command.profileId, signal);
+        if (signal.aborted || this.#closed || this.#epoch !== epoch || this.#session) return fail('LOCKED');
+        return { ok: true, snapshot: this.snapshot(), backupBytes: backup.bytes, backupAuthentication: backup.authentication };
+      }
       let extra: { readonly backupBytes?: Uint8Array; readonly restoredProfileId?: string } = {};
       if (command.type === 'profile.create' || command.type === 'profile.unlock' || command.type === 'backup.restore') {
         this.#drop(); const epoch = this.#epoch;

@@ -65,6 +65,7 @@ async function party(index, passphrase = PASS) {
     catch (error) { return { ok: false, code: typeof error?.code === 'number' ? error.code : 5000 }; }
   });
   await context.addInitScript(() => {
+    if (location.pathname === '/index.html') return; // Reload the same profile without a wallet extension.
     const listeners = new Map();
     Object.defineProperty(window, 'ethereum', { value: Object.freeze({
       async request(request) {
@@ -282,6 +283,7 @@ try {
   await prepare(restored, second, 'refund'); await confirm(restored); await fixture.mine(); await refresh(restored); await state(restored.page, second, 'refunded');
   assert.equal(decodeTrade(await fixture.rpc('eth_call', [{ to: fixture.escrow, data: buildGetTrade(fixture.escrow, second).data }, 'latest'])).state, 'refunded');
   assert.equal(fixture.counts.sends, beforeRestore + 3); assert.equal(markers, fixture.counts.sends);
+  const restoredId = await profileId(restored.page);
   await restored.page.getByRole('button', { name: 'Lock profile', exact: true }).click();
   await restored.page.locator('[data-private]').waitFor({ state: 'hidden' });
   const locked = await restored.page.locator('body').textContent(); assert.equal(locked.includes(PAYMENT), false); assert.equal(locked.includes(MESSAGE), false);
@@ -289,6 +291,23 @@ try {
   for (const privateText of [PAYMENT, MESSAGE, ...fixture.accounts, 'sellerNonce', 'terms-accept']) assert.equal(wire.includes(privateText), false);
   assert.deepEqual(unexpected, []);
   pass('refund follows native chain expiry after restore; every send has an IndexedDB marker and lock removes private views without network leakage');
+  const committed = await encryptedRow(restored.page, restoredId);
+  const priorCounts = { ...fixture.counts }, sockets = [];
+  restored.page.on('websocket', socket => sockets.push(socket.url()));
+  await restored.page.goto(origin + '/index.html');
+  await restored.page.getByText('Export a locked profile', { exact: true }).click();
+  assert.equal(await restored.page.evaluate(() => 'ethereum' in window), false);
+  assert.equal(await restored.page.locator('[data-private],input[type=password]').count(), 0);
+  await restored.page.getByLabel('Profile to export', { exact: true }).selectOption(restoredId);
+  const lockedDownload = restored.page.getByRole('button', { name: 'Download unchecked encrypted backup', exact: true });
+  assert.equal(await lockedDownload.isDisabled(), true);
+  await restored.page.getByRole('checkbox', { name: /this encrypted export is unchecked/ }).check();
+  const [encrypted] = await Promise.all([restored.page.waitForEvent('download'), lockedDownload.click()]);
+  const exported = JSON.parse(await readFile(await encrypted.path(), 'utf8'));
+  assert.deepEqual(exported.envelope, committed);
+  assert.deepEqual(fixture.counts, priorCounts);
+  assert.deepEqual(sockets, []); assert.deepEqual(unexpected, []);
+  pass('locked export without an injected wallet reproduces the encrypted profile and opens no relay or wallet connection');
   console.log(JSON.stringify({ ok: true, kind: 'LOCAL_BROWSER_PROOF', engine: browser.version(), checks: checks.length, ...fixture.counts, durableMarkers: markers, ReleaseEnabled: 0,
     externalWallet: 'Node-hosted public Anvil fixture; physical wallet compatibility not tested', publicTestnetQualification: false }, null, 2));
 } catch (error) {

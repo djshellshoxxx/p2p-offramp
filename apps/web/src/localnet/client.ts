@@ -8,10 +8,11 @@ export interface LocalnetClientOptions {
   readonly createWorker?: () => Pick<Worker, 'postMessage' | 'addEventListener' | 'removeEventListener' | 'terminate'>;
   readonly lifecycle?: boolean;
 }
-export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Provider, options: LocalnetClientOptions = {}): LocalnetClient {
-  if (config.ReleaseEnabled !== 0 || config.network.chainIdentity !== '31337' || typeof provider.on !== 'function' || typeof provider.removeListener !== 'function') throw new Error('LOCALNET_PROVIDER_REQUIRED');
+export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Provider | null, options: LocalnetClientOptions = {}): LocalnetClient {
+  if (config.ReleaseEnabled !== 0 || config.network.chainIdentity !== '31337' ||
+      provider !== null && (typeof provider.request !== 'function' || typeof provider.on !== 'function' || typeof provider.removeListener !== 'function')) throw new Error('LOCALNET_PROVIDER_REQUIRED');
   const worker = options.createWorker?.() ?? new Worker(new URL('./localnet.worker.ts', import.meta.url), { type: 'module' });
-  const bridge = createLocalnetWalletBridge(provider), listeners = new Set<(snapshot: LocalnetSnapshot) => void>();
+  const bridge = provider && createLocalnetWalletBridge(provider), listeners = new Set<(snapshot: LocalnetSnapshot) => void>();
   let snapshot: LocalnetSnapshot | null = null, sequence = 0, closed = false, profileEpoch = 0, privateBlocked = true;
   const pending = new Map<number, { readonly resolve: (result: LocalnetResult) => void; readonly end: () => void;
     readonly timer: ReturnType<typeof setTimeout>; readonly epoch: number; readonly opensProfile: boolean }>();
@@ -19,7 +20,7 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
   const blank = (error: string | null = null): LocalnetSnapshot => ({ version: 1, phase: 'locked', profileIds: snapshot?.profileIds ?? [], profileId: null,
     publicKey: null, wallet: null, relay: 'closed', ads: [], sessions: [], trades: [], review: null, error });
   const notify = (value: LocalnetSnapshot): void => {
-    if (value.profileId === null) { privateBlocked = true; bridge.revoke(); }
+    if (value.profileId === null) { privateBlocked = true; bridge?.revoke(); }
     // A queued Worker projection cannot undo a document-side lock. Only an acknowledged, current explicit
     // create/unlock/restore request can open this fence again.
     snapshot = privateBlocked ? { ...blank(value.error), profileIds: value.profileIds } : value;
@@ -31,9 +32,9 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
   };
   const dispose = (): void => {
     if (closed) return;
-    closed = true; profileEpoch++; privateBlocked = true; bridge.dispose(); worker.removeEventListener('message', onMessage); worker.removeEventListener('messageerror', dispose);
+    closed = true; profileEpoch++; privateBlocked = true; bridge?.dispose(); worker.removeEventListener('message', onMessage); worker.removeEventListener('messageerror', dispose);
     worker.terminate();
-    for (const [event, listener] of events) provider.removeListener!(event, listener);
+    for (const [event, listener] of events) provider?.removeListener!(event, listener);
     if (options.lifecycle !== false) globalThis.removeEventListener('pagehide', dispose);
     notify(blank('UNAVAILABLE')); cancelPending(); listeners.clear();
   };
@@ -50,6 +51,7 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
       notify(message.result.snapshot); item.resolve({ ...message.result, snapshot: snapshot! }); return;
     }
     if (message.kind === 'wallet.request') {
+      if (!bridge) { post({ kind: 'wallet.result', id: message.id, ok: false, code: 4100 }); return; }
       void bridge.request(message.request).then(value => post({ kind: 'wallet.result', id: message.id, ok: true, value }), error => {
         let code = 4100;
         try { if (typeof error?.code === 'number') code = error.code; } catch { /* Fixed refusal only. */ }
@@ -59,7 +61,7 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
     }
     dispose();
   };
-  const events = (['accountsChanged', 'chainChanged', 'disconnect'] as const).map(event => {
+  const events = !provider || !bridge ? [] : (['accountsChanged', 'chainChanged', 'disconnect'] as const).map(event => {
     const listener = (...values: unknown[]): void => { bridge.revoke(); post({ kind: 'wallet.event', event, value: values[0] ?? null }); };
     provider.on!(event, listener); return [event, listener] as const;
   });
@@ -68,20 +70,22 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
   return {
     request(command: LocalnetCommand) {
       if (closed) return Promise.resolve({ ok: false, code: 'LOCKED', snapshot: blank() });
+      const lockedCommand = command.type === 'status' || command.type === 'profile.lock' || command.type === 'backup.exportLocked';
+      if (!bridge && !lockedCommand) return Promise.resolve({ ok: false, code: 'WALLET_REQUIRED', snapshot: snapshot ?? blank() });
       const opensProfile = command.type === 'profile.unlock' || command.type === 'profile.create' || command.type === 'backup.restore';
       const changesProfile = opensProfile || command.type === 'profile.lock';
-      if (privateBlocked && !changesProfile && command.type !== 'status') return Promise.resolve({ ok: false, code: 'LOCKED', snapshot: snapshot ?? blank() });
+      if (privateBlocked && !changesProfile && !lockedCommand) return Promise.resolve({ ok: false, code: 'LOCKED', snapshot: snapshot ?? blank() });
       let epoch = profileEpoch;
       if (changesProfile) {
-        epoch = ++profileEpoch; privateBlocked = true; bridge.revoke(); notify(blank()); cancelPending();
+        epoch = ++profileEpoch; privateBlocked = true; bridge?.revoke(); notify(blank()); cancelPending();
         if (epoch !== profileEpoch || closed) return Promise.resolve({ ok: false, code: 'LOCKED', snapshot: snapshot ?? blank() });
       }
       let end = (): void => undefined;
       try {
-        if (command.type === 'review.cancel') bridge.revoke();
-        if (command.type === 'wallet.connect') end = bridge.beginConnect();
+        if (command.type === 'review.cancel') bridge?.revoke();
+        if (command.type === 'wallet.connect' && bridge) end = bridge.beginConnect();
         if (command.type === 'review.confirm') {
-          if (!snapshot?.review || snapshot.review.id !== command.reviewId) throw new Error();
+          if (!bridge || !snapshot?.review || snapshot.review.id !== command.reviewId) throw new Error();
           end = bridge.beginReview(snapshot.review);
         }
       } catch { return Promise.resolve({ ok: false, code: 'UNAUTHORIZED', snapshot: snapshot ?? blank() }); }

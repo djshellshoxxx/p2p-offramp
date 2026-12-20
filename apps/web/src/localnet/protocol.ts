@@ -12,6 +12,7 @@ export type LocalnetCommand =
   | { readonly type: 'status' | 'profile.lock' | 'wallet.connect' | 'refresh' | 'review.cancel' | 'backup.export' }
   | { readonly type: 'profile.create'; readonly passphrase: string }
   | { readonly type: 'profile.unlock'; readonly profileId: string; readonly passphrase: string }
+  | { readonly type: 'backup.exportLocked'; readonly profileId: string; readonly uncheckedAcknowledged: true }
   | { readonly type: 'backup.restore'; readonly bytes: Uint8Array; readonly sourcePassphrase: string; readonly destinationPassphrase: string }
   | { readonly type: 'ad.publish'; readonly assetId: string; readonly amountBaseUnits: string; readonly currency: string }
   | { readonly type: 'ad.take'; readonly adKey: string }
@@ -87,7 +88,7 @@ export interface LocalnetSnapshot {
   readonly error: string | null;
 }
 export type LocalnetResult =
-  | { readonly ok: true; readonly snapshot: LocalnetSnapshot; readonly backupBytes?: Uint8Array; readonly restoredProfileId?: string }
+  | { readonly ok: true; readonly snapshot: LocalnetSnapshot; readonly backupBytes?: Uint8Array; readonly backupAuthentication?: 'not-checked'; readonly restoredProfileId?: string }
   | { readonly ok: false; readonly code: string; readonly snapshot: LocalnetSnapshot };
 
 export interface LocalnetClient {
