@@ -105,14 +105,26 @@ async function confirm(owner) {
   // Review authority is consumed before signing/submission settles; wait for the UI operation too.
   await idle(owner);
 }
-async function negotiate(seller, buyer, amount) {
-  const before = fixture.counts.signatures, known = await seller.page.locator('[data-session-key]').evaluateAll(items => items.map(item => item.getAttribute('data-session-key')));
-  await seller.page.getByLabel('Amount in base units', { exact: true }).fill(amount);
-  await seller.page.getByRole('button', { name: 'Publish sell offer', exact: true }).click();
-  const offer = buyer.page.locator('[data-ad-key]').filter({ hasText: `${amount} base units` });
-  await offer.getByRole('button', { name: 'Request private terms', exact: true }).click();
-  await until(async () => (await seller.page.locator('[data-session-key]').evaluateAll(items => items.map(item => item.getAttribute('data-session-key')))).some(id => !known.includes(id)), 'new private seller negotiation');
-  const session = (await seller.page.locator('[data-session-key]').evaluateAll(items => items.map(item => item.getAttribute('data-session-key')))).find(id => !known.includes(id));
+async function endAndRetake(seller, buyer, session, request, rejectedId = null) {
+  const before = { ...fixture.counts }, actor = rejectedId ? buyer : seller;
+  const selected = actor.page.locator(`[data-session-id="${session}"]`);
+  await selected.getByText('End this negotiation', { exact: true }).click();
+  await selected.getByRole('button', { name: rejectedId ? 'Reject these terms' : 'Cancel negotiation', exact: true }).click();
+  for (const owner of [seller, buyer]) {
+    await owner.page.locator(`[data-session-key="${session}"]`).filter({ hasText: rejectedId ? '· rejected ·' : '· cancelled ·' }).waitFor();
+    await idle(owner);
+    if (rejectedId) await trade(owner.page, rejectedId).getByText('withdrawn', { exact: true }).waitFor();
+  }
+  await request.click();
+  for (const owner of [seller, buyer]) {
+    const fresh = owner.page.locator(`[data-session-key="${session}"]`).filter({ hasText: '· taken ·' });
+    await fresh.waitFor();
+    assert.equal(await fresh.getAttribute('aria-pressed'), 'false', 'a repeated request does not inherit the old selection');
+  }
+  assert.deepEqual(fixture.counts, before, 'ending and requesting terms again never reconnect, sign or send');
+}
+async function offerTerms(seller, buyer, session, revise) {
+  const before = fixture.counts.signatures;
   await seller.page.locator(`[data-session-key="${session}"]`).click();
   const instructions = seller.page.getByLabel('Private payment instructions', { exact: true });
   assert.equal(await instructions.inputValue(), '', 'a different negotiation must never inherit private payment details');
@@ -121,7 +133,7 @@ async function negotiate(seller, buyer, amount) {
   await offerButton.click();
   await seller.page.getByRole('region', { name: 'Wallet action review' }).waitFor();
   await acknowledgeManualRisk(seller, 'seller');
-  if (known.length === 0) {
+  if (revise) {
     assert.equal(await instructions.isEnabled(), false, 'cancel review before changing the agreed details');
     await seller.page.getByRole('button', { name: 'Cancel review', exact: true }).click();
     await idle(seller);
@@ -134,20 +146,41 @@ async function negotiate(seller, buyer, amount) {
   assert.equal(fixture.counts.signatures, before, 'review preparation does not open a signing prompt');
   assert.equal(await seller.page.locator('[data-private] img').count(), 0, 'hostile payment text stays text');
   await confirm(seller);
-  const id = await seller.page.locator(`[data-session-id="${session}"]`).evaluate(element => {
-    const all = [...document.querySelectorAll('[data-trade-id]')];
-    return all.at(-1)?.getAttribute('data-trade-id');
-  });
+  const id = await seller.page.locator(`[data-session-id="${session}"] p`).filter({ hasText: /^Trade / }).locator('code').textContent();
   assert.match(id, /^[0-9a-f]{64}$/);
   await trade(buyer.page, id).waitFor();
-  const buyerSession = await buyer.page.locator('[data-session-key]').last().getAttribute('data-session-key');
-  await buyer.page.locator(`[data-session-key="${buyerSession}"]`).click();
+  await buyer.page.locator(`[data-session-key="${session}"]`).click();
+  return id;
+}
+async function negotiate(seller, buyer, amount) {
+  const known = await seller.page.locator('[data-session-key]').evaluateAll(items => items.map(item => item.getAttribute('data-session-key')));
+  await seller.page.getByLabel('Amount in base units', { exact: true }).fill(amount);
+  await seller.page.getByRole('button', { name: 'Publish sell offer', exact: true }).click();
+  const offer = buyer.page.locator('[data-ad-key]').filter({ hasText: `${amount} base units` });
+  const request = offer.getByRole('button', { name: 'Request private terms', exact: true });
+  await request.click();
+  await until(async () => (await seller.page.locator('[data-session-key]').evaluateAll(items => items.map(item => item.getAttribute('data-session-key')))).some(id => !known.includes(id)), 'new private seller negotiation');
+  const session = (await seller.page.locator('[data-session-key]').evaluateAll(items => items.map(item => item.getAttribute('data-session-key')))).find(id => !known.includes(id));
+  let rejectedId;
+  if (known.length === 0) {
+    await seller.page.locator(`[data-session-key="${session}"]`).click();
+    await endAndRetake(seller, buyer, session, request);
+    rejectedId = await offerTerms(seller, buyer, session, false);
+    await endAndRetake(seller, buyer, session, request, rejectedId);
+  }
+  const before = fixture.counts.signatures, id = await offerTerms(seller, buyer, session, known.length === 0);
   await buyer.page.getByRole('button', { name: 'Review terms to accept', exact: true }).click();
   await acknowledgeManualRisk(buyer, 'buyer');
   assert.equal(fixture.counts.signatures, before + 2, 'risk consent alone cannot authorize signatures');
   await confirm(buyer);
   await until(async () => await trade(seller.page, id).getByRole('button', { name: 'Review funding', exact: true }).isEnabled(), 'both wallet-to-messaging acceptances');
   assert.equal(fixture.counts.signatures, before + 4);
+  if (rejectedId) {
+    assert.notEqual(id, rejectedId);
+    for (const owner of [seller, buyer]) await trade(owner.page, rejectedId).getByText('withdrawn', { exact: true }).waitFor();
+    assert.equal(await trade(seller.page, rejectedId).getByRole('button', { name: 'Review funding', exact: true }).isEnabled(), false);
+    pass('seller cancellation and buyer rejection permit fresh terms on the same offer while rejected terms remain blocked');
+  }
   assert.equal(await buyer.page.evaluate(() => globalThis.localnetInjected ?? false), false);
   return id;
 }

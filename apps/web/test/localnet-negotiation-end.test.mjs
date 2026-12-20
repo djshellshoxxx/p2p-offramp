@@ -6,6 +6,7 @@ import { transformWithOxc } from 'vite';
 import { parseLocalnetCommand } from '../src/localnet/validation.ts';
 import { EncryptedVaultService } from '../../../packages/storage/index.ts';
 import { CandidatePeerReplayLedger } from '../../../packages/wallet/localnet.ts';
+import { confirmManualRisk } from '../../../scripts/lib/localnet-manual-risk.mjs';
 import { PASS, RESTORED_PASS, world, negotiate, until } from './support/localnet-resumption-fixture.mjs';
 
 const end = (session, type = 'session.cancel') => ({ type, sessionId: session.id, endId: session.endId, tradeId: session.tradeId });
@@ -163,7 +164,7 @@ test('accepted sessions cannot end, even from an offered snapshot captured befor
   await negotiate(w, { complete: false });
   const command = end(seller.snapshot.sessions[0]);
   await buyer.command({ type: 'review.prepare', action: 'accept', sessionId: command.sessionId });
-  await buyer.command({ type: 'review.confirm', reviewId: buyer.snapshot.review.id });
+  await buyer.command(confirmManualRisk(buyer.snapshot.review, 'buyer'));
   await until(() => seller.snapshot.trades[0].peerAcceptance === 'both-verified');
   const before = { ...chain.counts };
   assert.equal(seller.snapshot.sessions[0].endId, null);
