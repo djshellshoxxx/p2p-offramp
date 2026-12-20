@@ -1,6 +1,8 @@
 /** Explicit local funding and recovery facade. App imports are confined to the separate Solana localnet profile. */
 export { createSolanaEscrowClient } from './src/compose.ts';
 export type { SolanaEscrowClient, SolanaSubmission, PreparedSolanaAction, PreparedSolanaFunding } from './src/compose.ts';
+export type { PreparedSolanaJournalMigration, SolanaJournalState, RebuildOption } from './src/compose.ts';
+export type { SolanaReservationIdentity, SolanaReservationRef } from './src/journal.ts';
 export { SolanaVaultJournal } from './src/vaultjournal.ts';
 export { projectNativeFundingReview } from './src/funding-review.ts';
 export { createRecoveryDocument, parseRecoveryDocument, recoveryBinding, recoveryExits } from './src/recovery.ts';
