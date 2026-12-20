@@ -161,7 +161,7 @@ function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: 
           }}>Cancel negotiation</button>
         </div>
       </details>}
-      {(selected.state === 'cancelled' || selected.state === 'rejected') && <p role="status">Negotiation {selected.state}. Start a new request from Local offers to negotiate again.</p>}
+      {(selected.state === 'cancelled' || selected.state === 'rejected') && <p role="status">Negotiation {selected.state}. The other party may miss this message. A new request on the same offer may be ignored until the old request expires. Relay delivery does not mean acceptance.</p>}
     </div>}
   </section>;
 }
