@@ -17,7 +17,7 @@ export interface WalletBridge {
  * exact finite request list; reads, relay messages and worker notifications can never mint another prompt budget.
  */
 export function createLocalnetWalletBridge(provider: Eip1193Provider, now: () => number = Date.now,
-  monotonicNow: () => number = () => performance.now()): WalletBridge {
+  monotonicNow: () => number = () => performance.timeOrigin + performance.now()): WalletBridge {
   let disposed = false, connect = false, physicalPrompt = false, generation = 0;
   type Approval = { readonly generation: number; readonly deadline: number; readonly monotonicDeadline: number;
     readonly requests: readonly string[]; next: number };
@@ -38,9 +38,11 @@ export function createLocalnetWalletBridge(provider: Eip1193Provider, now: () =>
     beginReview(review) {
       if (disposed || physicalPrompt || connect || approval || !Number.isSafeInteger(review.expiresAtMs) ||
           !Array.isArray(review.walletRequests)) return rejected();
-      // Match the controller's two clocks. A wall-clock rollback during a prompt must not extend consent.
-      const start = monotonicNow(), remaining = review.expiresAtMs - now();
-      if (!Number.isFinite(start) || !Number.isSafeInteger(remaining) || remaining <= 0) return rejected();
+      // The original monotonic deadline includes time spent reviewing and in transit from the Worker.
+      // The remaining wall time can shorten that budget, but a stalled or rolled-back clock cannot renew it.
+      const start = monotonicNow(), remaining = review.expiresAtMs - now(), originalDeadline = review.monotonicExpiresAtMs;
+      if (!Number.isFinite(start) || !Number.isFinite(originalDeadline) || originalDeadline <= start ||
+          !Number.isSafeInteger(remaining) || remaining <= 0) return rejected();
       const requests = review.walletRequests;
       switch (review.action) {
         case 'offer': case 'accept':
@@ -52,7 +54,7 @@ export function createLocalnetWalletBridge(provider: Eip1193Provider, now: () =>
           break;
         default: return rejected();
       }
-      const current = { generation, deadline: review.expiresAtMs, monotonicDeadline: start + remaining,
+      const current = { generation, deadline: review.expiresAtMs, monotonicDeadline: Math.min(originalDeadline, start + remaining),
         requests: requests.map(request => JSON.stringify(request)), next: 0 };
       approval = current;
       return () => { if (approval === current) approval = null; };

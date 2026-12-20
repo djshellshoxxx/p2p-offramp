@@ -53,10 +53,10 @@ test('independent review: a pre-lock worker snapshot cannot republish private da
 
 test('independent review: a review cannot grant a signing method outside the bridge protocol', async () => {
   const sent = [];
-  const bridge = createLocalnetWalletBridge({ request: async request => { sent.push(request); return 'signature'; } }, () => 0);
+  const bridge = createLocalnetWalletBridge({ request: async request => { sent.push(request); return 'signature'; } }, () => 0, () => 0);
   const unexpected = { method: 'personal_sign', params: ['0x01', `0x${'33'.repeat(20)}`] };
   try {
-    try { bridge.beginReview({ id: '55'.repeat(16), action: 'offer', expiresAtMs: 30_000, fields: [], walletRequests: [unexpected] }); }
+    try { bridge.beginReview({ id: '55'.repeat(16), action: 'offer', expiresAtMs: 30_000, monotonicExpiresAtMs: 30_000, fields: [], walletRequests: [unexpected] }); }
     catch { assert.equal(sent.length, 0); return; }
     await assert.rejects(bridge.request(unexpected));
     assert.equal(sent.length, 0);
@@ -66,9 +66,9 @@ test('independent review: a review cannot grant a signing method outside the bri
 test('independent review: invalidation from a provider request getter prevents the physical prompt', async () => {
   let sent = 0, bridge;
   const provider = { get request() { bridge.revoke(); return async () => { sent++; return 'signature'; }; } };
-  bridge = createLocalnetWalletBridge(provider, () => 0);
+  bridge = createLocalnetWalletBridge(provider, () => 0, () => 0);
   const expected = { method: 'eth_signTypedData_v4', params: [`0x${'33'.repeat(20)}`, '{}'] };
-  bridge.beginReview({ id: '66'.repeat(16), action: 'offer', expiresAtMs: 30_000, fields: [], walletRequests: [expected] });
+  bridge.beginReview({ id: '66'.repeat(16), action: 'offer', expiresAtMs: 30_000, monotonicExpiresAtMs: 30_000, fields: [], walletRequests: [expected] });
   try { await assert.rejects(bridge.request(expected)); assert.equal(sent, 0); }
   finally { bridge.dispose(); }
 });

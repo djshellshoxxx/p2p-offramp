@@ -10,7 +10,7 @@ const prepared = {
 };
 const request = reviewedTransactionRequest(prepared);
 const review = {
-  id: '33'.repeat(16), action: 'fund', fields: [], expiresAtMs: 30_000, walletRequests: [request],
+  id: '33'.repeat(16), action: 'fund', fields: [], expiresAtMs: 30_000, monotonicExpiresAtMs: 30_000, walletRequests: [request],
 };
 
 test('50,000 decimal quantities preserve reviewed atomic value, nonce and full call (seed 0x31337)', () => {
@@ -33,7 +33,7 @@ test('50,000 decimal quantities preserve reviewed atomic value, nonce and full c
 
 test('changing any reviewed transaction parameter requires a matching review', async () => {
   const sent = [];
-  const bridge = createLocalnetWalletBridge({ request: async call => sent.push(call) }, () => 0);
+  const bridge = createLocalnetWalletBridge({ request: async call => sent.push(call) }, () => 0, () => 0);
   try {
     for (const [key, value] of Object.entries({
       from: prepared.to, to: prepared.from, data: '0x01234568', value: '9007199254740992', nonce: '17', chainId: '31338',
@@ -48,7 +48,7 @@ test('changing any reviewed transaction parameter requires a matching review', a
 
 test('10,000 delayed sends each consume one prompt, including 5,000 provider failures', async () => {
   let calls = 0, pending;
-  const bridge = createLocalnetWalletBridge({ request() { calls++; return pending.promise; } }, () => 0);
+  const bridge = createLocalnetWalletBridge({ request() { calls++; return pending.promise; } }, () => 0, () => 0);
   const hash = '0x' + 'aa'.repeat(32);
   try {
     for (let i = 0; i < 10_000; i++) {
@@ -97,7 +97,7 @@ for (const [event, value] of Object.entries({ accountsChanged: [prepared.to], ch
       const snapshot = { ...client.snapshot(), phase: 'ready', profileId, wallet: { account: prepared.from, chainId: '31337' } };
       emit({ kind: 'result', id: posted.at(-1).id, result: { ok: true, snapshot } });
       assert.equal((await open).ok, true);
-      emit({ kind: 'snapshot', snapshot: { ...snapshot, review: { ...review, expiresAtMs: Date.now() + 30_000 } } });
+      emit({ kind: 'snapshot', snapshot: { ...snapshot, review: { ...review, expiresAtMs: Date.now() + 30_000, monotonicExpiresAtMs: performance.timeOrigin + performance.now() + 30_000 } } });
       const confirm = client.request({ type: 'review.confirm', reviewId: review.id });
       assert.equal(posted.at(-1).command.type, 'review.confirm');
       emit({ kind: 'wallet.request', id: 3, request });

@@ -554,10 +554,12 @@ export class LocalnetController {
         { label: 'New allowance in base units', value: approvalAmount }, { label: 'Allowance change', value: approvalAmount === '0' ? 'Reset existing allowance to zero.' : 'Approve only this trade\'s exact principal.' });
       if (command.action === 'release') fields.push({ label: 'Bank receipt', value: 'Seller explicitly confirmed receipt in their bank account.' });
       if (supersedes !== null) fields.push({ label: 'Supersedes reconciled intent', value: supersedes }, { label: 'Transaction nonce', value: prepared!.request.nonce });
-      const publicReview: LocalnetReview = { id: random(16), action: command.action, expiresAtMs: this.#now() + REVIEW_MS, fields,
+      const created = this.#mono();
+      const publicReview: LocalnetReview = { id: random(16), action: command.action, expiresAtMs: this.#now() + REVIEW_MS,
+        monotonicExpiresAtMs: performance.timeOrigin + created + REVIEW_MS, fields,
         walletRequests: prepared ? [reviewedTransactionRequest(prepared.request)] : [reviewedTermsRequest(wallet.account, domainOf(reviewed), evmTermsFromReviewed(reviewed)),
           { method: 'eth_signTypedData_v4', params: [wallet.account, peerAcceptanceTypedData(domainOf(reviewed), peerBinding!)] }] };
-      this.#review = { public: publicReview, epoch, wallet, created: this.#mono(), bytes, sessionId, tradeId: idOf(reviewed), peerBinding, prepared }; bytes = null;
+      this.#review = { public: publicReview, epoch, wallet, created, bytes, sessionId, tradeId: idOf(reviewed), peerBinding, prepared }; bytes = null;
     } finally { bytes?.fill(0); }
   }
   async #confirm(reviewId: string): Promise<void> {

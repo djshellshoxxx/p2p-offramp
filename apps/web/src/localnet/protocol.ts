@@ -21,6 +21,8 @@ export type LocalnetCommand =
 export interface LocalnetWalletRequest { readonly method: 'eth_signTypedData_v4' | 'eth_sendTransaction'; readonly params: readonly unknown[]; }
 export interface LocalnetReview {
   readonly id: string; readonly action: LocalnetAction; readonly expiresAtMs: number;
+  /** Worker and document have different performance time origins. Compare timeOrigin + now() in each. */
+  readonly monotonicExpiresAtMs: number;
   readonly fields: readonly { readonly label: string; readonly value: string }[];
   /** The exact, finite prompt sequence. The document bridge matches it byte for byte before each wallet request. */
   readonly walletRequests: readonly LocalnetWalletRequest[];

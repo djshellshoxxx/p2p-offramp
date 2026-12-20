@@ -20,12 +20,12 @@ try {
     const sign = { method: 'eth_signTypedData_v4', params: [account, '{}'] };
     const tx = { method: 'eth_sendTransaction', params: [{ from: account, to: '0x' + '22'.repeat(20),
       data: '0x12345678', value: '0x1', nonce: '0x0', chainId: '0x7a69' }] };
-    const review = (action, walletRequests) => ({ id: '33'.repeat(16), fields: [], action, walletRequests, expiresAtMs: 30_000 });
+    const review = (action, walletRequests) => ({ id: '33'.repeat(16), fields: [], action, walletRequests, expiresAtMs: 30_000, monotonicExpiresAtMs: 30_000 });
     const bridge = createLocalnetWalletBridge({ async request() {
       calls++;
       await new Promise(resolve => setTimeout(resolve, 1));
       return 'result';
-    } }, () => now);
+    } }, () => now, () => 0);
     const code = promise => promise.catch(error => error.code);
     bridge.beginReview(review('offer', [sign, sign]));
     const late = code(bridge.request(sign));
