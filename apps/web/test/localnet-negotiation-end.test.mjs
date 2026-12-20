@@ -48,13 +48,43 @@ test('taken cancellation retires a matching seller offer review and a repeated t
   assert.equal(seller.snapshot.sessions[0].selected, false);
   assert.equal(buyer.snapshot.sessions[0].selected, false);
   const next = await select(buyer);
-  assert.equal(session.id, next.id);
+  assert.notEqual(session.id, next.id);
+  assert.equal(next.id, seller.snapshot.sessions[0].id);
   assert.notEqual(session.endId, next.endId);
   await buyer.command(end(session), false);
   assert.equal(buyer.snapshot.sessions[0].state, 'taken');
   await seller.command(end(await select(seller)));
   await until(() => buyer.snapshot.sessions[0].state === 'cancelled');
   assert.deepEqual(chain.counts, before);
+});
+
+test('a delayed seller cancellation cannot end the next unanswered take or clear its selection', async t => {
+  const w = await world(t), { buyer, seller, chain, hub } = w;
+  await taken(w);
+  const first = await select(buyer), original = await select(seller), before = { ...chain.counts };
+  hub.delayNext();
+  await seller.command(end(original));
+  assert.equal(buyer.snapshot.sessions[0].state, 'taken');
+  await buyer.command(end(first));
+  await buyer.command({ type: 'ad.take', adKey: buyer.snapshot.ads[0].key });
+  await until(() => seller.snapshot.sessions[0]?.state === 'taken');
+  const next = await select(buyer), replacement = await select(seller);
+  hub.deliverDelayed();
+  // A later genuine message on this relay gives a positive ordering barrier for the delayed wrap.
+  await seller.command({ type: 'review.prepare', action: 'offer', sessionId: replacement.id,
+    fiatMinorUnits: '1000', fiatScale: 2, paymentInstructions: 'Synthetic' });
+  assert.deepEqual(chain.counts, before);
+  await seller.command(confirmManualRisk(seller.snapshot.review, 'seller'));
+  await until(() => buyer.snapshot.phase === 'ready' && buyer.snapshot.sessions[0]?.state !== 'taken');
+  const current = buyer.snapshot.sessions[0];
+  assert.equal(current.state, 'offered');
+  assert.equal(current.id, next.id);
+  assert.notEqual(current.id, first.id);
+  assert.equal(current.selected, true);
+  assert.equal(current.endId, next.endId);
+  assert.equal(chain.counts.sends, before.sends);
+  await buyer.command(end(next), false);
+  assert.equal(buyer.snapshot.sessions[0].state, 'offered');
 });
 
 test('buyer rejection tombstones both peers, survives fresh-key restore and cannot authorize funding', async t => {
@@ -183,6 +213,56 @@ test('a newly funded escrow refuses stale cancellation and keeps its exit', asyn
   assert.equal(seller.snapshot.trades[0].canRelease, true);
   assert.equal(seller.snapshot.trades[0].peerAcceptance, 'seller-verified');
   assert.deepEqual(chain.counts, before);
+});
+
+test('funding visible only at latest vetoes cancellation without granting a finalized exit', async t => {
+  const w = await world(t), { seller, chain, hub } = w, id = await negotiate(w, { complete: false });
+  const command = end(seller.snapshot.sessions[0]), trade = seller.snapshot.trades[0], before = { ...chain.counts };
+  const previous = seller.external.request, events = hub.events.length;
+  chain.finalizedLag = 1;
+  let checked = false;
+  seller.external.request = async request => {
+    if (request.method === 'eth_call' && request.params[1].blockHash === '0x' + '13'.repeat(32)) {
+      assert.equal(request.params[0].data.slice(10), id);
+      assert.equal(request.params[1].requireCanonical, true);
+      checked = true;
+      return '0x' + [trade.seller, trade.escrowExpirySeconds, 1, trade.buyer, 0, trade.amountBaseUnits]
+        .map(value => BigInt(value).toString(16).padStart(64, '0')).join('');
+    }
+    return previous(request);
+  };
+  const refused = await seller.command(command, false);
+  assert.equal(refused.code, 'SESSION_CHANGED');
+  assert.ok(checked);
+  assert.equal(seller.snapshot.sessions[0].state, 'offered');
+  assert.equal(seller.snapshot.trades[0].canRelease, false);
+  assert.equal(seller.snapshot.trades[0].peerAcceptance, 'seller-verified');
+  assert.equal(hub.events.length, events);
+  assert.deepEqual(chain.counts, before);
+});
+
+test('a changed finalized anchor during the latest check blocks withdrawal', async t => {
+  const w = await world(t), { seller, chain, hub } = w;
+  await negotiate(w, { complete: false });
+  const previous = seller.external.request, events = hub.events.length;
+  chain.finalizedLag = 1;
+  let sawLatest = false, rechecked = false;
+  seller.external.request = async request => {
+    const result = await previous(request);
+    if (request.method === 'eth_getBlockByNumber') {
+      if (request.params[0] === 'latest') sawLatest = true;
+      if (sawLatest && request.params[0] === '0x10') {
+        rechecked = true;
+        return { ...result, hash: '0x' + '14'.repeat(32) };
+      }
+    }
+    return result;
+  };
+  const result = await seller.command(end(seller.snapshot.sessions[0]), false);
+  assert.equal(result.code, 'SESSION_CHANGED');
+  assert.ok(rechecked);
+  assert.equal(seller.snapshot.sessions[0].state, 'offered');
+  assert.equal(hub.events.length, events);
 });
 
 test('a failed local tombstone write never reports success or publishes a cancellation', async t => {

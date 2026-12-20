@@ -22,13 +22,12 @@ a version 1 `{revision}` never produces any "accepted" label (see the tests name
 ## Version 2 carrier (packages/exchange)
 
 `packages/exchange/src/peer-acceptance.ts` defines the wire format, the parser and two port types. The exchange
-never imports a wallet module (a test scans its sources). Without the ports, every version 1 behavior, wire byte and
-result is unchanged and a version 2 envelope is MALFORMED. With them (`createTermsExchange({ peerAcceptance })`) the
+never imports a wallet module (a test scans its sources). Without the ports, the exchange uses version 1 envelopes and refuses version 2 as MALFORMED. With them (`createTermsExchange({ peerAcceptance })`) the
 exchange runs in D1 mode:
 
 | Message | D1 mode |
 |---|---|
-| take-request, terms-reject, cancel | version 1, unchanged on the wire |
+| take-request, terms-reject, cancel | version 1 with request binding |
 | terms-offer | version 2 only: `{terms, acceptance}` with the seller statement |
 | terms-accept | version 2 only: `{revision, acceptance}` with the buyer statement |
 | version 1 terms-offer / terms-accept | refused `DOWNGRADE`, both directions; local `offer`/`accept` refused `ACCEPTANCE_REQUIRED` |
@@ -37,6 +36,27 @@ exchange runs in D1 mode:
 binding must name the sender as signer, the recipient as counterparty, the envelope termsHash and the role implied by
 the message type. Mixed v1/v2 sessions are not negotiated: both clients must run D1 mode, otherwise the v2 offer fails
 closed at the v1 reader.
+
+### Request identity and compatibility
+
+Both peers must upgrade before starting a new negotiation. The encrypted rumor topic is
+`p2p-offramp-terms-request-v1`. The exact v1 and v2 envelope keys, G16 terms, wallet signatures and
+public relay filters stay unchanged. Older readers reject this topic. Upgraded readers reject the old
+topic for live traffic, with no retry or fallback.
+
+A buyer generates a fresh random 32-byte envelope nonce for each take. The authenticated inner take
+rumor ID becomes the request ID. Every offer, acceptance, rejection and cancellation echoes it in the
+envelope `nonce`. This has no effect on encryption nonces. The SDK returns an opaque session ID specific
+to the advertisement, buyer and request. Callers use the returned ID for every operation and discard
+selection and pending reviews when the request disappears. The replay budget remains shared per pair.
+A pre-offer cancellation carries a null terms hash. Once a peer has reviewed terms, cancellation and
+buyer rejection require the exact terms hash as well. Acceptance is terminal.
+
+Recovery checks both authenticated messages against the stored session. Earlier completed checkpoints
+with a pair-only ID require the original `p2p-offramp-terms-v1` topic. New checkpoints require the
+request topic and both matching request IDs. Restoring either form grants no cancellation authority.
+A user must explicitly resume and recheck the saved terms before a separate funding review.
+Missing history cannot authorize funding or veto an independent release or refund.
 
 ### Strict parsing and byte budget
 

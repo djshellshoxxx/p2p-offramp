@@ -18,7 +18,7 @@ import { buildPendingWithdrawals, buildRefund, buildRelease, EvmWalletAdapter, c
 import { createLocalNobleNostrProvider, createRelayEventCrypto, unwrapGiftWrap, KIND_PRIVATE_DIRECT_MESSAGE, MAX_RUMOR_JSON_BYTES } from '../../../../packages/nostr-crypto/index.ts';
 import { createRelayPool, createOrderBook, createAdEvent, createDeletionEvent, parseDeletion, AD_KIND, DELETION_KIND,
   type RelayPool, type OrderBook, type NostrEvent, type RelayConnector, type VerifiedAd } from '../../../../packages/relay/index.ts';
-import { createTermsExchange, adBookKey, parseExchangeCheckpoint, parseEnvelopeV2, envelopeTags, MAX_ENVELOPE_BYTES,
+import { createTermsExchange, adBookKey, checkpointMatchesRequest, parseExchangeCheckpoint, parseEnvelopeV2, checkpointEnvelopeTags, MAX_ENVELOPE_BYTES,
   type TermsExchange, type SentMessage, type SessionView } from '../../../../packages/exchange/index.ts';
 import { createDurableTradeChat, encodeMessage, type DurableTradeChat } from '../../../../packages/messaging/index.ts';
 import type { LocalnetConfig } from './config.ts';
@@ -96,6 +96,7 @@ export class LocalnetController {
   readonly #vault: EncryptedVaultService; readonly #backup: EncryptedBackupService;
   readonly #messaging = createLocalNobleNostrProvider(); readonly #adapter: EvmWalletAdapter;
   #session: VaultSession | null = null; #lease: VaultSessionLease | null = null; #secret: Uint8Array | null = null; #publicKey: string | null = null;
+  #reader: ReturnType<typeof createEip1193ChainReader> | null = null;
   #wallet: WalletSession | null = null; #native: EvmChainReader | null = null; #ports: EvmPeerPorts | null = null;
   #journal: LifecycleJournal | null = null; #life: EvmTxLifecycle | null = null;
   #book: OrderBook | null = null; #pool: RelayPool | null = null; #eventCrypto: Awaited<ReturnType<typeof createRelayEventCrypto>> | null = null;
@@ -145,7 +146,7 @@ export class LocalnetController {
     this.#clearReview(); this.#selectedEndId = null; this.#lease?.dispose(); this.#lease = null; this.#session = null;
     this.#pool?.close(); this.#pool = null; this.#route?.dispose(); this.#route = null;
     this.#exchange?.close(); this.#exchange = null; this.#ports?.dispose(); this.#ports = null;
-    this.#life?.dispose(); this.#life = null; this.#journal?.dispose(); this.#journal = null; this.#native?.dispose(); this.#native = null;
+    this.#life?.dispose(); this.#life = null; this.#journal?.dispose(); this.#journal = null; this.#native?.dispose(); this.#native = null; this.#reader = null;
     for (const trade of this.#trades.values()) { trade.bytes.fill(0); trade.chat.close(); }
     this.#trades.clear(); this.#sessionIds.clear(); this.#selectedSessionId = null; this.#intents = []; this.#book = null; this.#emittedBook = ''; this.#eventCrypto?.dispose(); this.#eventCrypto = null; this.#inbox = [];
     this.#secret?.fill(0); this.#secret = null; this.#publicKey = null; this.#wallet = null; this.#relay = 'closed';
@@ -314,7 +315,7 @@ export class LocalnetController {
         else if (command.type === 'ad.take') {
           if (!this.#wallet) fail('WALLET_REQUIRED');
           const sent = value(await this.#exchange!.take(command.adKey, this.#wallet.account, this.#secret!)); this.#guard(epoch);
-          this.#newTake(sent.sessionId); await this.#publish(sent);
+          this.#syncSessions(sent.sessionId); await this.#publish(sent);
         } else if (command.type === 'session.select') {
           const session = this.#exchange!.session(command.sessionId); if (!session) fail('SESSION_NOT_FOUND');
           // Exchange selection pins seller intake against eviction. The UI's single display selection also supports
@@ -455,7 +456,8 @@ export class LocalnetController {
       },
     });
     const deployment = this.#config.network.deployments[0]!;
-    this.#life = createEvmTxLifecycle({ journal: this.#journal, reader: createEip1193ChainReader({ request, escrow: deployment.address, now: this.#now }),
+    this.#reader = createEip1193ChainReader({ request, escrow: deployment.address, now: this.#now });
+    this.#life = createEvmTxLifecycle({ journal: this.#journal, reader: this.#reader,
       wallet: request, policy: evmFinalityPolicy(this.#config.network, 1, 12), now: this.#now });
     await this.#loadTrades(); this.#guard(epoch);
     // Canonical recovery keeps value-moving prepares until their block lease expires. Unknown/broadcast intents retain provenance.
@@ -589,6 +591,10 @@ export class LocalnetController {
       this.#guard(epoch);
     } finally { bytes.fill(0); }
   }
+  async #fundingAcceptance(sessionId: string, tradeId: string): Promise<void> {
+    const status = value(await this.#exchange!.acceptanceStatus(sessionId, 'fund', this.#operation.signal));
+    if (status.state !== 'both-verified' || status.termsHash !== tradeId) fail('ACCEPTANCE_REQUIRED');
+  }
   /** Explicit recovery rechecks old authorization; it never renews a peer signing epoch or enters the wallet. */
   async #resume(tradeId: string): Promise<void> {
     const trade = this.#trades.get(tradeId); if (!trade || !trade.restored) fail('RESUMPTION_UNAVAILABLE');
@@ -603,7 +609,7 @@ export class LocalnetController {
       if (trade.chainTimestamp === null) fail('INTEGRITY_FAILURE');
       checkFundingWindow(trade.reviewed.acceptBeforeSeconds, trade.reviewed.escrowExpirySeconds, trade.chainTimestamp);
       if (trade.sessionId !== null && trade.resumption === 'ready') {
-        value(await this.#exchange!.acceptanceStatus(trade.sessionId, 'fund', this.#operation.signal)); this.#guard(epoch);
+        await this.#fundingAcceptance(trade.sessionId, tradeId); this.#guard(epoch);
         if (this.#wallet !== wallet) fail('LOCKED'); return;
       }
       const recordId = await this.#historyId(tradeId); this.#guard(epoch);
@@ -623,9 +629,9 @@ export class LocalnetController {
             session.seller !== (trade.role === 'seller' ? this.#publicKey : trade.counterparty) ||
             session.buyer !== (trade.role === 'buyer' ? this.#publicKey : trade.counterparty) ||
             session.terms.bytes.length !== trade.bytes.length || session.terms.bytes.some((byte, index) => byte !== trade.bytes[index])) fail('INTEGRITY_FAILURE');
-        const acceptance = value(await this.#exchange!.acceptanceStatus(session.id, 'fund', this.#operation.signal)); this.#guard(epoch);
-        if (acceptance.state !== 'both-verified' || this.#wallet !== wallet) fail('ACCEPTANCE_REQUIRED');
-        trade.sessionId = session.id; trade.acceptance = acceptance.state; trade.resumption = 'ready'; this.#sessionIds.add(session.id);
+        await this.#fundingAcceptance(session.id, tradeId); this.#guard(epoch);
+        if (this.#wallet !== wallet) fail('ACCEPTANCE_REQUIRED');
+        trade.sessionId = session.id; trade.acceptance = 'both-verified'; trade.resumption = 'ready'; this.#syncSessions(session.id);
       } finally { session.terms?.bytes.fill(0); }
     } catch (error) {
       if (this.#current(epoch)) {
@@ -672,9 +678,19 @@ export class LocalnetController {
     if (!result.some(outcome => outcome.status === 'accepted')) fail('RELAY_ACK_UNKNOWN');
   }
   async #publish(message: SentMessage): Promise<void> { await this.#publishEvent(message.recipientWrap); }
-  #newTake(sessionId: string): void {
-    this.#sessionIds.add(sessionId);
-    if (sessionId === this.#selectedSessionId) { this.#selectedSessionId = null; this.#selectedEndId = null; }
+  #syncSessions(sessionId?: string): void {
+    // Bound the display index to the exchange's live slots, including after re-takes and intake eviction.
+    for (const id of this.#sessionIds) {
+      if (this.#exchange!.session(id)) continue;
+      this.#sessionIds.delete(id);
+      if (id === this.#selectedSessionId) { this.#selectedSessionId = null; this.#selectedEndId = null; }
+      if (this.#review?.sessionId === id) this.#clearReview();
+      for (const trade of this.#trades.values()) if (trade.sessionId === id) {
+        trade.sessionId = null; trade.acceptance = 'recheck-required';
+        if (trade.resumption === 'ready') trade.resumption = 'required';
+      }
+    }
+    if (sessionId) this.#sessionIds.add(sessionId);
   }
   #endIdFor(session: SessionView): string | null {
     if (session.id !== this.#selectedSessionId || this.#seconds() >= session.adExpiresAtSeconds) return null;
@@ -687,7 +703,7 @@ export class LocalnetController {
   }
   #recordEnd(sessionId: string, trade: Trade | undefined): void {
     if (this.#review?.sessionId === sessionId && !this.#review.prepared) this.#clearReview();
-    // The same ad and buyer can negotiate again under this session ID. Never rebind the old trade on refresh.
+    // Preserve the trade for recovery while retiring its negotiation authority.
     if (trade) { trade.acceptance = 'withdrawn'; trade.sessionId = null; }
   }
   async #endSession(command: Extract<LocalnetCommand, { type: 'session.cancel' | 'session.reject' }>): Promise<void> {
@@ -698,7 +714,16 @@ export class LocalnetController {
     const trade = session.terms ? this.#trades.get(session.terms.hash) : undefined;
     if (trade) {
       await this.#observe(trade); this.#guard(epoch);
-      if (trade.state !== 'absent' || this.#endIdFor(session) !== command.endId) fail('SESSION_CHANGED');
+      const finalized = trade.observedAnchor;
+      if (trade.state !== 'absent' || !finalized) fail('SESSION_CHANGED');
+      // Funding can appear before finality. A pending read can veto withdrawal but never authorize an exit.
+      const latest = value(await this.#reader!.escrowObservation(bindingOf(trade.reviewed),
+        { generation: epoch, requestSequence: ++this.#sequence, signal: this.#operation.signal })); this.#guard(epoch);
+      if (latest.state !== 'absent' || BigInt(latest.anchor.height) < BigInt(finalized.height)) fail('SESSION_CHANGED');
+      const canonical = latest.anchor.height === finalized.height ? latest.anchor.hash :
+        value(await this.#reader!.blockHashAt(finalized.height, this.#operation.signal));
+      this.#guard(epoch);
+      if (canonical !== finalized.hash || this.#endIdFor(session) !== command.endId) fail('SESSION_CHANGED');
     }
     const sent = value(await (command.type === 'session.reject'
       ? this.#exchange!.reject(session.id, 'declined', this.#secret!)
@@ -747,7 +772,9 @@ export class LocalnetController {
         if (command.action === 'offer') bytes = await this.#draft(session, command);
         else {
           if (session.role !== 'buyer' || !session.terms) fail('UNAUTHORIZED');
-          value(await this.#exchange!.acceptanceStatus(session.id, 'accept', this.#operation.signal)); this.#guard(epoch); bytes = Uint8Array.from(session.terms.bytes);
+          const status = value(await this.#exchange!.acceptanceStatus(session.id, 'accept', this.#operation.signal)); this.#guard(epoch);
+          if (status.termsHash !== session.terms.hash) fail('ACCEPTANCE_REQUIRED');
+          bytes = Uint8Array.from(session.terms.bytes);
         }
         reviewed = value(await reviewTermsBytes(this.#config.registry, bytes)); this.#guard(epoch);
         if (!this.#supported(reviewed) || reviewed.unsupportedCapabilities.length || wallet.account !== reviewed[session.role]) fail('UNAUTHORIZED');
@@ -760,7 +787,7 @@ export class LocalnetController {
         await this.#observe(trade); this.#guard(epoch);
         if (command.action === 'fund' || command.action === 'approve') {
           if (!trade.sessionId || trade.restored && trade.resumption !== 'ready') fail('PEER_REACCEPTANCE_REQUIRED');
-          value(await this.#exchange!.acceptanceStatus(trade.sessionId, 'fund', this.#operation.signal)); this.#guard(epoch);
+          await this.#fundingAcceptance(trade.sessionId, command.tradeId); this.#guard(epoch);
         }
         if (command.action === 'approve') {
           if (reviewed.asset.kind !== 'erc20') fail('UNSUPPORTED_ASSET');
@@ -933,7 +960,7 @@ export class LocalnetController {
       if (intent.action === 'fund' || intent.action === 'approve') {
         checkFundingWindow(r.acceptBeforeSeconds, r.escrowExpirySeconds, time.toString());
         if (!trade.sessionId || trade.restored && trade.resumption !== 'ready') fail('UNAUTHORIZED');
-        value(await this.#exchange!.acceptanceStatus(trade.sessionId, 'fund', this.#operation.signal)); this.#guard(epoch);
+        await this.#fundingAcceptance(trade.sessionId, intent.binding.tradeId); this.#guard(epoch);
         if (r.asset.kind === 'erc20') {
           const state = await this.#tokenState(r); this.#guard(epoch);
           if (intent.action === 'fund' ? !erc20FundingReady(r.amountBaseUnits, state) :
@@ -1006,8 +1033,8 @@ export class LocalnetController {
         guard();
         const env = parseEnvelopeV2(rumor.content), offer = item.type === 'terms-offer', role = offer ? 'seller' : 'buyer';
         if (!env || env.type !== item.type || env.sender !== rumor.pubkey || env.termsHash !== id ||
-            env.ad !== session.ad || env.orderId !== session.orderId || env.sender !== session[role] ||
-            env.recipient !== (offer ? session.buyer : session.seller) || JSON.stringify(rumor.tags) !== JSON.stringify(envelopeTags(env))) fail('INTEGRITY_FAILURE');
+            !checkpointMatchesRequest(session, env.nonce) || env.ad !== session.ad || env.orderId !== session.orderId || env.sender !== session[role] ||
+            env.recipient !== (offer ? session.buyer : session.seller) || JSON.stringify(rumor.tags) !== JSON.stringify(checkpointEnvelopeTags(session, env))) fail('INTEGRITY_FAILURE');
         const binding = env.body.acceptance.binding;
         if (binding.termsHash !== id || binding.role !== role || binding.account !== trade.reviewed[role] ||
             binding.ownMessagingKey !== env.sender || binding.counterpartyMessagingKey !== env.recipient ||
@@ -1100,6 +1127,11 @@ export class LocalnetController {
     }
     trade.observedAnchor = read.anchor; trade.state = read.escrow.state; trade.observedAt = read.observation.observedAt; trade.chainTimestamp = read.anchor.timestampSeconds;
   }
+  async #displayAcceptance(trade: Trade): Promise<void> {
+    const epoch = this.#epoch;
+    const status = value(await this.#exchange!.acceptanceStatus(trade.sessionId!, 'display', this.#operation.signal)); this.#guard(epoch);
+    trade.acceptance = status.termsHash === idOf(trade.reviewed) ? status.state : 'invalid';
+  }
   async #refresh(): Promise<void> {
     for (const trade of this.#trades.values()) trade.settlement = null;
     const epoch = this.#epoch; this.#guard(epoch);
@@ -1114,10 +1146,11 @@ export class LocalnetController {
       }
     }
     this.#intents = value(await this.#journal!.list(this.#operation.signal));
+    this.#syncSessions();
     // G20: finish all native observations before reading optional, locally stored chat proofs.
     for (const trade of this.#trades.values()) { await this.#observe(trade); this.#guard(epoch); }
     for (const trade of this.#trades.values()) {
-      if (trade.sessionId) { trade.acceptance = value(await this.#exchange!.acceptanceStatus(trade.sessionId, 'display', this.#operation.signal)).state; this.#guard(epoch); }
+      if (trade.sessionId) { await this.#displayAcceptance(trade); this.#guard(epoch); }
     }
     for (const trade of this.#trades.values()) {
       const history = await trade.chat.list(this.#secret!, this.#operation.signal); this.#guard(epoch);
@@ -1149,13 +1182,13 @@ export class LocalnetController {
         const result = await this.#exchange!.receive(event, this.#secret!); this.#guard(epoch);
         if (result.ok && !('own' in result.value)) {
           const { sessionId, type } = result.value;
-          if (type === 'take-request') this.#newTake(sessionId);
+          if (type === 'take-request') this.#syncSessions(sessionId);
           else this.#sessionIds.add(sessionId);
           const ended = type === 'cancel' || type === 'terms-reject';
           if (!ended) { await this.#saveSession(sessionId); this.#guard(epoch); }
           const session = this.#exchange!.session(sessionId), trade = session?.terms ? this.#trades.get(session.terms.hash) : undefined;
           if (ended) this.#recordEnd(sessionId, trade);
-          else if (trade) { trade.acceptance = value(await this.#exchange!.acceptanceStatus(sessionId, 'display', this.#operation.signal)).state; this.#guard(epoch); }
+          else if (trade?.sessionId === sessionId) { await this.#displayAcceptance(trade); this.#guard(epoch); }
           if (trade) await this.#observe(trade);
         } else if (!result.ok && result.code !== 'DUPLICATE') {
           for (const trade of this.#trades.values()) {

@@ -188,12 +188,19 @@ async function endAndRetake(seller, buyer, session, request, rejectedId = null) 
     if (rejectedId) await trade(owner.page, rejectedId).getByText('withdrawn', { exact: true }).waitFor();
   }
   await request.click();
+  let replacement;
   for (const owner of [seller, buyer]) {
-    const fresh = owner.page.locator(`[data-session-key="${session}"]`).filter({ hasText: '· taken ·' });
+    const fresh = owner.page.locator('[data-session-key]').filter({ hasText: '· taken ·' });
     await fresh.waitFor();
+    const id = await fresh.getAttribute('data-session-key');
+    assert.ok(id && id !== session, 'a fresh request has a distinct session ID');
+    replacement ??= id;
+    assert.equal(id, replacement, 'both parties see the same request');
+    assert.equal(await owner.page.locator(`[data-session-key="${session}"]`).count(), 0);
     assert.equal(await fresh.getAttribute('aria-pressed'), 'false', 'a repeated request does not inherit the old selection');
   }
   assert.deepEqual(fixture.counts, before, 'ending and requesting terms again never reconnect, sign or send');
+  return replacement;
 }
 async function offerTerms(seller, buyer, session, revise) {
   const before = fixture.counts.signatures;
@@ -234,13 +241,13 @@ async function negotiate(seller, buyer, amount) {
   const request = offer.getByRole('button', { name: 'Request private terms', exact: true });
   await request.click();
   await until(async () => (await seller.page.locator('[data-session-key]').evaluateAll(items => items.map(item => item.getAttribute('data-session-key')))).some(id => !known.includes(id)), 'new private seller negotiation');
-  const session = (await seller.page.locator('[data-session-key]').evaluateAll(items => items.map(item => item.getAttribute('data-session-key')))).find(id => !known.includes(id));
+  let session = (await seller.page.locator('[data-session-key]').evaluateAll(items => items.map(item => item.getAttribute('data-session-key')))).find(id => !known.includes(id));
   let rejectedId;
   if (known.length === 0) {
     await seller.page.locator(`[data-session-key="${session}"]`).click();
-    await endAndRetake(seller, buyer, session, request);
+    session = await endAndRetake(seller, buyer, session, request);
     rejectedId = await offerTerms(seller, buyer, session, false);
-    await endAndRetake(seller, buyer, session, request, rejectedId);
+    session = await endAndRetake(seller, buyer, session, request, rejectedId);
   }
   const before = fixture.counts.signatures, id = await offerTerms(seller, buyer, session, known.length === 0);
   await buyer.page.getByRole('button', { name: 'Review terms to accept', exact: true }).click();
