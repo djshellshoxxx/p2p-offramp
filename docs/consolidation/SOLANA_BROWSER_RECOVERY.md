@@ -28,6 +28,18 @@ bilateral acceptance, browser SPL funding and public networks remain outside its
 
 ## Authority and recovery
 
+For a buyer's read-only view, choose **Use selected wallet**. Selection alone
+does not connect the wallet. Open a separate buyer profile and paste the seller's
+public recovery document into **Recovery JSON**. Set **Your role** to **Buyer**
+and choose **Verify and save recovery document**. Choose **Decline and stay
+read-only**, then **Refresh finalized state** to inspect the escrow. Keep each
+party's encrypted backup private.
+
+To save ciphertext without selecting a wallet, choose **Export a locked backup
+without a wallet**. Under **Export a locked profile**, select the local ID, read
+the notice and choose **Download unchecked encrypted backup**. This download
+does not authenticate the saved file.
+
 The main document discovers Wallet Standard registrations, then requires explicit wallet selection and connection.
 Only `standard:connect`, `standard:events` and legacy `solana:signTransaction` are used. There is no generic signer or
 sign-and-send command. A one-shot document grant names the exact base64 wire, account and local wallet chain.

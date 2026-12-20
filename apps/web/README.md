@@ -23,6 +23,21 @@ Restoring and unlocking a separate profile exercises fresh-key recovery. **Open 
 
 Profiles live in this browser's IndexedDB. A different origin can show an empty list even when the source profile still exists. With a profile unlocked, the **Offline transaction recovery references** section lets you inspect and export selected journal references. Keep the full encrypted backup for profile recovery. For historical chain inspection using those references, see the [canonical EVM recovery guide](../../docs/recovery/CANONICAL-EVM.md).
 
+## EVM localnet recovery and payment simulation
+
+In the separate EVM localnet app, choose **Export a locked profile** to save an
+unchecked encrypted copy without a wallet. If a restore was interrupted, first
+try unlocking the saved destination. If its messaging identity still needs
+linking, select that destination and open **Finish an interrupted restore**.
+Check both IDs. Enter the original file's `envelope.profileId` and the
+destination passphrase. Linking requires an unchanged revision-zero destination
+and the matching source identity. Keep the original file private.
+
+Use disposable assets and fictitious payment details only. The buyer can
+choose **Check escrow for simulated payment** after funding. Refreshing clears
+the result. A successful check establishes escrow conditions only. The seller
+must check receipt independently before reviewing a release.
+
 ## Public Solana recovery document in the local validator profile
 
 In the separate Solana localnet recovery app, unlock the profile containing an
