@@ -1,3 +1,4 @@
+import { maskTrustedCdlHomeLink } from './cdl-brand-policy.mjs';
 /** Bounded static checks complement browser probes; they do not prove absence of XSS. */
 import { createScanner, SyntaxKind } from 'typescript/unstable/ast';
 
@@ -53,7 +54,7 @@ export function inspectArtifactFiles(files) {
     if (path.endsWith('.html')) {
       if (/\s(?:on[a-z]+|style|srcset|poster|action)\s*=/i.test(text) || /http-equiv\s*=\s*["']?\s*refresh\b/i.test(text) || /<(?:style|iframe|object|embed|base)\b/i.test(text)) fail();
       for (const script of text.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) if (script[2].trim() || !/\bsrc\s*=/.test(script[1])) fail();
-      for (const match of text.matchAll(/\b(?:src|href)\s*=\s*["']([^"']*)["']/gi)) {
+      for (const match of maskTrustedCdlHomeLink(text).matchAll(/\b(?:src|href)\s*=\s*["']([^"']*)["']/gi)) {
         if (!localResource(match[1]) && !/^#\/[a-z/]*$/.test(match[1])) fail();
         if (localResource(match[1]) && !Object.hasOwn(files, match[1].replace(/^\.\//, ''))) fail();
       }
