@@ -1,15 +1,25 @@
 # Solana transaction lifecycle, submission and recovery (B1b)
 
-Status: **native adapter, encrypted vault journal, and offline recovery projection implemented**.
+Status: **native adapter, encrypted vault journal, offline recovery projection, and separate localnet browser recovery implemented**.
 The native modules live in `packages/chain-solana/src/{message,auxiliary,plan,wallet,intent,journal,vaultjournal,
 submit,adapter,recovery,compose}.ts`. Independent core and vault reviews, with reproduced defects and repairs,
 are recorded in `docs/execution/INDEPENDENT-CORE-REVIEW-2026-11-18.md` and
 `docs/execution/INDEPENDENT-NATIVE-VAULT-REVIEW-2026-11-18.md`. A real-validator driver exists at
-`contracts/solana/localnet/client-run.mjs`; the current consolidated run was blocked before startup by the host's
+`contracts/solana/localnet/client-run.mjs`; the dated November 18 consolidated run was blocked before startup by the host's
 io_uring restrictions. Earlier source-PR validator results below are historical, not current combined qualification.
-Native wallet and transaction actions are **not wired** into apps/web and have not been qualified in a browser or
-on a public cluster. The offline browser build includes only the pure recovery-hint parser, not this native package.
-Release approval remains outstanding.
+
+The ordinary offline browser build includes only the pure recovery-hint parser, not this native package.
+A separate [localnet recovery application](../../../apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx)
+uses a [module Worker](../../../apps/web/src/solana-localnet/solana-localnet.worker.ts), the
+[localnet facade](../localnet.ts), an encrypted native journal and an explicitly selected Wallet Standard wallet.
+Its [localnet protocol](../../../apps/web/src/solana-localnet/protocol.ts) supports reviewed seller funding of
+a saved native SOL proposal, recovery of funded escrows, release, refund and a separate payout.
+[Journal upgrades](retention.md) require separate per-trade consent. The browser does not negotiate new
+terms with a peer or fund SPL tokens. The maintained
+[browser acceptance driver](../../../scripts/test-solana-localnet-browser.mjs) exercises the built application,
+actual Worker, encrypted IndexedDB and a local validator, including a real refund wait. This describes implemented
+scope and the acceptance harness, not a new test result or public-cluster qualification.
+Production activation remains unapproved; `ReleaseEnabled=0`.
 
 ## 1. Pieces and ports
 
@@ -198,7 +208,7 @@ ordinary offline build imports no Solana RPC, wallet or cryptographic verificati
 Its parser checks bounded structural consistency, including message account/blockhash
 metadata, and never substitutes for the native client's signature, terms, PDA, network
 or live-state verification. No generic private-record read or transaction action is
-added to the worker protocol.
+added to the ordinary offline worker protocol; the separate localnet recovery protocol is purpose-bound.
 
 `test/vaultjournal.test.mjs` exercises the actual `EncryptedVaultService` and
 `EncryptedBackupService` with an in-memory backing-store implementation. It verifies
@@ -210,7 +220,7 @@ IndexedDB browser execution; the application's storage and browser suites cover
 that backing store separately.
 
 The dated [integration qualification](integration-qualification-20261118.md) records
-the consolidated core's native build/LiteSVM/IDL evidence and the current container's
+the November 18 consolidated core's native build/LiteSVM/IDL evidence and that container's
 blocked real-validator startup. Earlier local-validator summaries below are source
 PR evidence and do not qualify a later combined commit.
 
@@ -237,7 +247,8 @@ Real validator (`client-run.mjs`, Agave 4.1.2, synthetic localnet program/mints/
 The proposals below predate `SolanaVaultJournal`. The current encrypted native journal stores the complete
 native lifecycle without a lossy `IntentV2` conversion, and the offline projection reads that native format.
 These shared-schema proposals are retained for future consolidation; they are not implemented requirements
-for using the current native journal. Browser wallet/exchange composition remains a separate integration task.
+for using the current native journal. The separate localnet recovery application described above is implemented;
+production wallet/exchange composition and fresh negotiation remain separate integration tasks.
 
 1. `packages/schemas/src/intent.ts` (`IntentV1.action`, `IntentV1.expectedEscrowState`, `parseIntent`): add
    `'payout'` and `'released' | 'refunded'` for Solana bindings only, with `payout ⇔ released|refunded`. Older
@@ -283,9 +294,9 @@ early expiry (then a rebuilt intent and the original could both land; the escrow
 change or payout succeed, so the cost is fees), hide a landed transaction until expiry, or fake a consistent
 finalized world. The finalized Clock lags the tip; margins absorb it. Wallet claims (rejection) are not evidence;
 a malicious wallet holds the key anyway. Fees and the ATA rent of a failed payout are paid by the fee payer.
-A same-profile storage rollback (the vault returned to an older state without a new profile id) can show a marked
-intent as `signed` without its marker; `recover()` would then cancel it as never sent (the same residual as Lane A's
-A-N4). The escrow program still lets only one state change and one payout succeed per escrow.
+A same-profile storage rollback can hide a marker. A remaining signature still requires reconciliation until
+the transaction finalizes or its blockhash expires. Neither local nor restored history proves non-execution.
+The escrow program still permits only one terminal decision and one payout per escrow.
 
 ## 8. Local validator run record (2026-11-18)
 
