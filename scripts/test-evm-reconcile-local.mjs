@@ -11,7 +11,8 @@
  *   3. dropped twice: a same-nonce successor confirms after two expired attempts. The seller can still release.
  *   4. Anvil consumes the nonce and funds the escrow. Hiding that receipt must keep the intent pending.
  *      Restoring the receipt allows finalization, then a separate release pays the buyer.
- *   5. A rejecting receiver defers payout. A later withdrawal drains its shared recipient/asset credit.
+ *   5. A rejecting receiver defers payout. A withdrawal and a second trade change its shared credit
+ *      without changing either trade's finalized settlement evidence.
  *   6. A finalized receipt disappears on an alternate chain. A read-only observer loses terminal verification,
  *      and fresh clients durably reconcile the original journal to reorged without sending.
  *   7. Early refund, late release and late fund revert. An explicit timeout refund succeeds.
@@ -31,6 +32,9 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { checkToolchain, forgeEnv, rpcClient } from './sepolia/lib.mjs';
+import { settlementView } from '../apps/web/src/localnet/settlement.ts';
+import { EvmChainReader } from '../packages/chain-evm/localnet.ts';
+import { RegistryService } from '../packages/domain/index.ts';
 import { decodeIntentPayload } from '../packages/schemas/index.ts';
 import { EncryptedVaultService } from '../packages/storage/src/vault-service.ts';
 import { JournalNativeRetentionAuthority, RETENTION_REVIEW_AGE_MS, RetentionService } from '../packages/storage/src/retention-service.ts';
@@ -249,6 +253,24 @@ async function deploy(contract, args) {
 }
 const mine = (blocks = 1) => rpc('anvil_mine', [`0x${blocks.toString(16)}`]);
 const sha = label => createHash('sha256').update(label).digest('hex');
+/** Pin the layout and runtime to the local Forge build, independently of the RPC's code response. */
+async function settlementReader(escrow, token) {
+  const document = JSON.parse(readFileSync(new URL('../packages/domain/test/fixtures/local-evm-scenario/registry.json', import.meta.url)));
+  const network = document.networks[0], deployment = network.deployments[0];
+  const artifact = JSON.parse(readFileSync(join(EVM_DIR, 'out/BasicEscrow.sol/BasicEscrow.json')));
+  const runtime = Buffer.from(keccak256(Buffer.from(artifact.deployedBytecode.object.slice(2), 'hex'))).toString('hex');
+  network.genesisHash = (await rpc('eth_getBlockByNumber', ['0x0', false])).hash;
+  network.endpoints[0].url = `${rpcUrl}/`;
+  Object.assign(network.assets.find(asset => asset.kind === 'erc20'), { address: token, decimals: 18 });
+  deployment.address = escrow;
+  deployment.artifactSha256 = sha(Buffer.from(artifact.bytecode.object.slice(2), 'hex'));
+  deployment.runtime.keccak256 = runtime;
+  const registry = new RegistryService(), bytes = new TextEncoder().encode(JSON.stringify(document));
+  val(await registry.load(bytes, sha(bytes)), 'local settlement registry');
+  const reads = new Set(['eth_chainId', 'eth_getBlockByNumber', 'eth_getCode', 'eth_call', 'eth_getTransactionByHash', 'eth_getTransactionReceipt']);
+  return new EvmChainReader({ registry, escrowLayouts: { [runtime]: 'canonical-get-trade-v1' },
+    rpc: { request(input) { assert.ok(reads.has(input.method), 'settlement inspection is read-only'); return request(input); } } });
+}
 let counter = 0;
 async function makeTerms(domain, seller, buyer, amount) {
   const label = `reconcile-${++counter}`, now = Number(BigInt((await rpc('eth_getBlockByNumber', ['latest', false])).timestamp));
@@ -567,35 +589,65 @@ async function main() {
 
   // ---- 5. terminal escrow still owing a deferred native payout ----
   {
+    const reader = await settlementReader(escrow, token);
     const client = await openClient(storePath, profileId, escrow);
     try {
-      const terms = await makeTerms(domain, seller, receiver, 10n ** 16n), input = fundInput(terms);
-      const credit = buildPendingWithdrawals(escrow, receiver, terms.asset);
-      const aggregateAt = async tag => BigInt(await rpc('eth_call', [{ to: credit.to, data: credit.data }, tag]));
-      const funding = val(await client.life.prepare(input), 'deferred fund prepare');
-      val(await client.life.submit(funding), 'deferred fund submit');
-      await mine();
-      await reconcileUntil(client.life, funding.intentId, 'finalized', 'deferred fund finality');
-      const aggregateBefore = await aggregateAt('finalized');
-      assert.equal(aggregateBefore, 0n, 'the freshly deployed RevertingReceiver holds no recipient/asset credit before this release');
-      const release = escrowCallFor({ action: 'release', escrow, tradeId: input.binding.tradeId });
-      const releasing = val(await client.life.prepare({ binding: input.binding, action: 'release', expectedEscrowState: release.expectedEscrowState,
-        call: release.call }), 'deferred release prepare');
-      const released = val(await client.life.submit(releasing), 'deferred release submit');
-      await mine();
-      assert.equal((await reconcileUntil(client.life, releasing.intentId, 'finalized', 'deferred release finality')).escrowState, 'released');
-      // Per-trade deferral evidence is this trade's own PayoutDeferred event in its finalized release receipt. The
-      // recipient/asset aggregate is shared by every trade paying the receiver and is only observed here.
-      const releaseReceipt = await rpc('eth_getTransactionReceipt', [released.hash]);
-      assert.equal(releaseReceipt.status, '0x1');
-      assert.ok(BigInt(releaseReceipt.blockNumber) <= BigInt((await rpc('eth_getBlockByNumber', ['finalized', false])).number));
-      const deferred = releaseReceipt.logs.filter(log => log.address.toLowerCase() === escrow).map(log => decodeEscrowLog(escrow, log))
-        .filter(event => event.kind === 'PayoutDeferred');
-      assert.deepEqual(deferred, [{ kind: 'PayoutDeferred', tradeId: input.binding.tradeId, recipient: receiver, token: terms.asset,
-        amount: terms.amountBaseUnits }], 'this trade\'s own finalized release deferred its payout');
-      assert.equal(await aggregateAt('finalized'), aggregateBefore + BigInt(terms.amountBaseUnits),
-        'the release credited the shared recipient/asset aggregate');
-
+      const setReceiver = async accept => {
+        const call = buildSetAccept(receiver, accept);
+        const hash = await rpc('eth_sendTransaction', [{ from: third, to: call.to, data: call.data, value: '0x0', gas: '0x7a120' }]);
+        await mine();
+        assert.equal((await rpc('eth_getTransactionReceipt', [hash])).status, '0x1');
+      };
+      let sequence = 0;
+      const deferPayout = async principal => {
+        const terms = await makeTerms(domain, seller, receiver, principal), input = fundInput(terms);
+        const credit = buildPendingWithdrawals(escrow, receiver, terms.asset);
+        const aggregateAt = async tag => BigInt(await rpc('eth_call', [{ to: credit.to, data: credit.data }, tag]));
+        const funding = val(await client.life.prepare(input), 'deferred fund prepare');
+        val(await client.life.submit(funding), 'deferred fund submit');
+        await mine();
+        await reconcileUntil(client.life, funding.intentId, 'finalized', 'deferred fund finality');
+        const aggregateBefore = await aggregateAt('finalized');
+        assert.equal(aggregateBefore, 0n, 'the receiver starts with zero credit for this asset');
+        const release = escrowCallFor({ action: 'release', escrow, tradeId: input.binding.tradeId });
+        const releasing = val(await client.life.prepare({ binding: input.binding, action: 'release', expectedEscrowState: release.expectedEscrowState,
+          call: release.call }), 'deferred release prepare');
+        const released = val(await client.life.submit(releasing), 'deferred release submit');
+        await mine();
+        assert.equal((await reconcileUntil(client.life, releasing.intentId, 'finalized', 'deferred release finality')).escrowState, 'released');
+        // Per-trade deferral evidence is this trade's own PayoutDeferred event in its finalized release receipt. The
+        // recipient/asset aggregate is shared by every trade paying the receiver and is only observed here.
+        const releaseReceipt = await rpc('eth_getTransactionReceipt', [released.hash]);
+        assert.equal(releaseReceipt.status, '0x1');
+        assert.ok(BigInt(releaseReceipt.blockNumber) <= BigInt((await rpc('eth_getBlockByNumber', ['finalized', false])).number));
+        const deferred = releaseReceipt.logs.filter(log => log.address.toLowerCase() === escrow).map(log => decodeEscrowLog(escrow, log))
+          .filter(event => event.kind === 'PayoutDeferred');
+        assert.deepEqual(deferred, [{ kind: 'PayoutDeferred', tradeId: input.binding.tradeId, recipient: receiver, token: terms.asset,
+          amount: terms.amountBaseUnits }], 'this trade\'s own finalized release deferred its payout');
+        assert.equal(await aggregateAt('finalized'), aggregateBefore + BigInt(terms.amountBaseUnits),
+          'the release credited the shared recipient/asset aggregate');
+        // Match the Worker's receipt path using real finalized state, fee data and escrow events.
+        const expected = { seller, buyer: receiver, asset: terms.asset, amountBaseUnits: terms.amountBaseUnits, expirySeconds: terms.escrowExpirySeconds };
+        const trade = { id: input.binding.tradeId, state: 'released', escrow, seller, buyer: receiver, token: terms.asset, amount: terms.amountBaseUnits };
+        let previous, view;
+        const check = async aggregate => {
+          const observed = val(await reader.read(input.binding, { generation: 1, requestSequence: ++sequence,
+            signal: new AbortController().signal }, expected), 'finalized escrow').anchor;
+          const evidence = val(await reader.settlement(input.binding, expected, { to: release.call.to, data: release.call.data, state: 'released', hash: released.hash,
+            creditData: credit.data, observed, previous: previous ?? observed }), 'deferred settlement');
+          view = settlementView(trade, evidence, view);
+          previous = evidence.anchor;
+          assert.deepEqual([view.hash, view.blockHash, view.deferred, view.recipient, view.payer, view.feeWei, view.aggregateCredit],
+            [released.hash, releaseReceipt.blockHash, true, receiver, seller,
+              (BigInt(releaseReceipt.gasUsed) * BigInt(releaseReceipt.effectiveGasPrice)).toString(), String(aggregate)]);
+          const other = buildPendingWithdrawals(escrow, receiver, token);
+          assert.equal(BigInt(await rpc('eth_call', [{ to: escrow, data: other.data },
+            { blockHash: view.observedHash, requireCanonical: true }])), 0n, 'same recipient, independent token credit');
+        };
+        await check(principal);
+        return { input, terms, aggregateAt, funding, releasing, check };
+      };
+      const { input, terms, aggregateAt, funding, releasing, check } = await deferPayout(10n ** 16n);
       const sourceEnvelope = await client.store.get(profileId);
       const copy = await copyTradeJournal(client, storePath, input.binding.tradeId);
       assert.deepEqual(copy.records.map(record => decodeIntentPayload(record.payload).intentId).sort(),
@@ -621,10 +673,7 @@ async function main() {
 
         // Delivery to the fixed recipient: it starts accepting, and a third party (not the lifecycle wallet) withdraws.
         const balanceBefore = BigInt(await rpc('eth_getBalance', [receiver, 'latest']));
-        const enable = buildSetAccept(receiver, true);
-        const enabled = await rpc('eth_sendTransaction', [{ from: third, to: enable.to, data: enable.data, value: '0x0', gas: '0x7a120' }]);
-        await mine();
-        assert.equal((await rpc('eth_getTransactionReceipt', [enabled])).status, '0x1');
+        await setReceiver(true);
         const aggregateBeforeWithdraw = await aggregateAt('latest');
         const withdraw = buildWithdraw(escrow, receiver, terms.asset);
         const withdrawn = await rpc('eth_sendTransaction', [{ from: third, to: withdraw.to, data: withdraw.data, value: '0x0', gas: '0x7a120' }]);
@@ -641,6 +690,7 @@ async function main() {
         assert.equal(BigInt(await rpc('eth_getBalance', [receiver, 'latest'])), balanceBefore + aggregateBeforeWithdraw,
           'the receiver actually received the drained credit');
         assert.equal(await aggregateAt('finalized'), 0n, 'zero recipient/asset aggregate at the finalized head');
+        await check(0n);
 
         const nonceBefore = await rpc('eth_getTransactionCount', [seller, 'pending']), beforeWrites = scoped.store.writes;
         const plan = val(await retention.reviewRetention(Date.now()), 'withdrawn zero-credit payout review');
@@ -652,7 +702,14 @@ async function main() {
         assert.equal(await rpc('eth_getTransactionCount', [seller, 'pending']), nonceBefore, 'retention never sends');
         assert.deepEqual(await client.store.get(profileId), sourceEnvelope, 'the source envelope is unchanged');
       } finally { dispose(); scoped.close(); }
-    } finally { client.close(); }
+
+      // A different trade fills the same bucket again. The first receipt still describes its original exit.
+      await setReceiver(false);
+      const second = await deferPayout(2n * 10n ** 16n);
+      assert.notEqual(second.input.binding.tradeId, input.binding.tradeId);
+      await check(BigInt(second.terms.amountBaseUnits));
+      pass('settlement: finalized deferred receipts keep their fees and recipients through withdrawal and re-credit');
+    } finally { reader.dispose(); client.close(); }
     pass('retention: deferred payout kept while recipient credit is non-zero; finalized withdraw to zero -> deleted');
   }
 
