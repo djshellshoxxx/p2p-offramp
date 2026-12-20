@@ -132,6 +132,16 @@ function Market({ config, snapshot, busy, send }: { config: LocalnetConfig; snap
     asset.transferPolicy === 'exact-transfer' && config.network.deployments[0]!.supportedAssetIds.includes(asset.id));
   const [assetId, setAssetId] = useState(assets[0]?.id ?? ''), [amount, setAmount] = useState('10000000000000000'), [currency, setCurrency] = useState('USD');
   const [withdrawnKey, setWithdrawnKey] = useState<string | null>(null);
+  // Retire idle listings locally. The Worker still revalidates each action against its verified book.
+  const [expiredThrough, setExpiredThrough] = useState(0);
+  const now = Math.max(expiredThrough, Date.now());
+  const offers = snapshot.ads.filter(ad => Number(ad.expiresAtSeconds) * 1000 > now);
+  const nextExpiry = Math.min(...offers.map(ad => Number(ad.expiresAtSeconds) * 1000));
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return;
+    const timer = setTimeout(() => setExpiredThrough(nextExpiry), Math.max(0, nextExpiry - Date.now()));
+    return () => clearTimeout(timer);
+  }, [nextExpiry]);
   useEffect(() => {
     if (withdrawnKey && (busy || snapshot.ads.some(ad => ad.key === withdrawnKey))) setWithdrawnKey(null);
   }, [busy, snapshot.ads, withdrawnKey]);
@@ -154,8 +164,8 @@ function Market({ config, snapshot, busy, send }: { config: LocalnetConfig; snap
     </form>
     {withdrawnKey && <p role="status">The relay accepted the withdrawal request. Others may still see the offer until it expires.</p>}
     <div className="localnet-list" aria-label="Available offers">
-      {snapshot.ads.length === 0 && <p className="helper">No verified offers received.</p>}
-      {snapshot.ads.map(ad => <article className="localnet-item" key={ad.withdrawEventId ?? ad.key} data-ad-key={ad.key}>
+      {offers.length === 0 && <p className="helper">No current verified offers.</p>}
+      {offers.map(ad => <article className="localnet-item" key={ad.withdrawEventId ?? ad.key} data-ad-key={ad.key}>
         <h3>{ad.amountBaseUnits} base units · {ad.assetId} / {ad.currency}</h3>
         <p className="helper">Maker <code>{ad.maker}</code></p>
         <p className="helper">Expires {new Date(Number(ad.expiresAtSeconds) * 1000).toLocaleString()}</p>
