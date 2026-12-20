@@ -16,7 +16,8 @@ import { checkDisplayText } from '../ui/trade/display-text.ts';
 import { buildPendingWithdrawals, buildRefund, buildRelease, EvmWalletAdapter, createEvmPeerAcceptancePorts, createEip1193ChainReader, escrowCallFor, evmTermsFromReviewed, evmTermsHash,
   createEvmPaymentPreflight, peerAcceptanceTypedData, type Eip1193Provider, type WalletSession, type EvmPeerPorts, type PeerAcceptanceV1 } from '../../../../packages/wallet/localnet.ts';
 import { createLocalNobleNostrProvider, createRelayEventCrypto, unwrapGiftWrap, KIND_PRIVATE_DIRECT_MESSAGE, MAX_RUMOR_JSON_BYTES } from '../../../../packages/nostr-crypto/index.ts';
-import { createRelayPool, createOrderBook, createAdEvent, AD_KIND, DELETION_KIND, type RelayPool, type OrderBook, type NostrEvent, type RelayConnector } from '../../../../packages/relay/index.ts';
+import { createRelayPool, createOrderBook, createAdEvent, createDeletionEvent, parseDeletion, AD_KIND, DELETION_KIND,
+  type RelayPool, type OrderBook, type NostrEvent, type RelayConnector, type VerifiedAd } from '../../../../packages/relay/index.ts';
 import { createTermsExchange, adBookKey, parseExchangeCheckpoint, parseEnvelopeV2, envelopeTags, MAX_ENVELOPE_BYTES,
   type TermsExchange, type SentMessage, type SessionView } from '../../../../packages/exchange/index.ts';
 import { createDurableTradeChat, encodeMessage, type DurableTradeChat } from '../../../../packages/messaging/index.ts';
@@ -202,7 +203,7 @@ export class LocalnetController {
         ...(this.#restoreUncertain ? { restoreUncertain: true } : {}),
         profileId: open ? this.#session!.profileId : null, publicKey: open ? this.#publicKey : null,
         wallet: open && account ? { account, chainId: '31337' } : null, relay: this.#relay,
-        ads: listed.map(entry => ({ key: entry.key, maker: entry.ad.maker, assetId: entry.ad.assetId,
+        ads: listed.map(entry => ({ key: entry.key, maker: entry.ad.maker, assetId: entry.ad.assetId, withdrawEventId: this.#withdrawEventId(entry),
           amountBaseUnits: entry.ad.amountMin, currency: entry.ad.currency, expiresAtSeconds: entry.ad.expiresAtSeconds, own: entry.ad.maker === this.#publicKey })),
         sessions: open ? [...this.#sessionIds].flatMap(id => { const session = this.#exchange?.session(id); return session ? [{ id, role: session.role,
           state: session.state, selected: id === this.#selectedSessionId, endId: this.#endIdFor(session),
@@ -277,6 +278,7 @@ export class LocalnetController {
           await this.#life!.walletChanged({ account: session.account, chainId: '31337', generation: session.generation }); this.#guard(epoch);
           await this.#refresh();
         } else if (command.type === 'ad.publish') await this.#advertise(command);
+        else if (command.type === 'ad.withdraw') await this.#withdrawAd(command);
         else if (command.type === 'ad.take') {
           if (!this.#wallet) fail('WALLET_REQUIRED');
           const sent = value(await this.#exchange!.take(command.adKey, this.#wallet.account, this.#secret!)); this.#guard(epoch);
@@ -582,6 +584,27 @@ export class LocalnetController {
       assetId: asset.id, amountMin: command.amountBaseUnits, amountMax: command.amountBaseUnits, currency: command.currency, railClass: 'bank-transfer',
       expiresAtSeconds: String(now + 3600), maker: this.#publicKey! }, now);
     this.#guard(epoch); this.#book!.ingest(event); await this.#publishEvent(event);
+  }
+  #withdrawEventId(entry: VerifiedAd): string | null {
+    return entry.author === this.#publicKey && entry.ad.networkId === this.#config.network.id ? entry.eventId : null;
+  }
+  async #withdrawAd(command: Extract<LocalnetCommand, { type: 'ad.withdraw' }>): Promise<void> {
+    if (this.#review) fail('REVIEW_PENDING');
+    const epoch = this.#epoch;
+    const current = (): VerifiedAd => {
+      this.#guard(epoch);
+      const found = this.#book!.revalidate(command.adKey);
+      if (!found.ok || found.ad.eventId !== command.eventId) fail('AD_UNAVAILABLE');
+      if (this.#withdrawEventId(found.ad) === null) fail('UNAUTHORIZED');
+      return found.ad;
+    };
+    // A kind-5 request targets the entire address through its timestamp, including a same-second ad.
+    const entry = current(), createdAt = Math.max(entry.createdAt, this.#seconds());
+    const event = await createDeletionEvent(this.#eventCrypto!, entry.author, entry.ad.orderId, createdAt);
+    current();
+    if (parseDeletion(event)?.key !== entry.key || event.created_at !== createdAt || this.#book!.ingest(event) !== 'accepted') fail('AD_UNAVAILABLE');
+    // Keep the local discovery tombstone even without a relay acknowledgement. Private agreements are independent.
+    try { await this.#publishEvent(event); } catch { this.#guard(epoch); fail('AD_WITHDRAWAL_DELIVERY_UNKNOWN'); }
   }
   async #publishEvent(event: NostrEvent): Promise<void> {
     const epoch = this.#epoch, result = value(await this.#pool!.publish(event, this.#operation.signal)); this.#guard(epoch);

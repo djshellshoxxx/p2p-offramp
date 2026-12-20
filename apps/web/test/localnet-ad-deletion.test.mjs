@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { confirmManualRisk } from '../../../scripts/lib/localnet-manual-risk.mjs';
-import { world, until, memoryStore, PASS } from './support/localnet-resumption-fixture.mjs';
+import { world, until, memoryStore, negotiate, PASS } from './support/localnet-resumption-fixture.mjs';
 import { LocalnetController } from '../src/localnet/controller.ts';
+import { parseLocalnetCommand } from '../src/localnet/validation.ts';
 import { createLocalnetWalletBridge } from '../src/localnet/wallet-bridge.ts';
 import { createLocalNobleNostrProvider, createRelayEventCrypto } from '../../../packages/nostr-crypto/index.ts';
 import { AD_KIND, DELETION_KIND, adKey, createAdEvent, createDeletionEvent, createOrderBook, createRelayPool, matchesFilters, POOL_LIMITS } from '../../../packages/relay/index.ts';
@@ -12,6 +13,79 @@ import { openEnvelope, disposeMaterial } from '../../../packages/storage/src/vau
 
 // Actual controllers, encrypted profiles, canonical relay subscriptions and native Nostr signatures.
 // The existing fixture supplies only the in-memory relay/RPC; no browser or native-chain claim.
+const withdraw = ad => ({ type: 'ad.withdraw', adKey: ad.key, eventId: ad.withdrawEventId });
+
+test('ad withdrawal accepts only the exact public address and signed event ID', () => {
+  const command = { type: 'ad.withdraw', adKey: adKey('aa'.repeat(32), 'bb'.repeat(32)), eventId: 'cc'.repeat(32) };
+  assert.deepEqual(parseLocalnetCommand(command), command);
+  for (const invalid of [{ ...command, adKey: 'bb'.repeat(32) }, { ...command, eventId: null }, { ...command, eventId: 'CC'.repeat(32) },
+    { ...command, author: 'aa'.repeat(32) }, { ...command, createdAt: 1 }, { ...command, reason: 'private' }]) {
+    assert.throws(() => parseLocalnetCommand(invalid), { code: 'INVALID_INPUT' });
+  }
+});
+
+test('only the maker withdraws the current listing, preserving accepted terms and both escrow exits', async t => {
+  const w = await world(t), { seller, buyer, chain, hub } = w, id = await negotiate(w);
+  const command = withdraw(seller.snapshot.ads[0]), original = hub.events.find(event => event.kind === AD_KIND);
+  assert.equal(command.eventId, original.id);
+  assert.equal(buyer.snapshot.ads[0].withdrawEventId, null);
+  const calls = [seller.external.calls.length, buyer.external.calls.length], events = hub.events.length;
+  const saved = structuredClone(seller.store.rows);
+  assert.equal((await buyer.command(command, false)).code, 'UNAUTHORIZED');
+  assert.equal((await seller.command({ ...command, eventId: '0'.repeat(64) }, false)).code, 'AD_UNAVAILABLE');
+  assert.equal(hub.events.length, events);
+  assert.equal(seller.snapshot.trades[0].canFund, true);
+  await seller.command(command);
+  await until(() => !buyer.snapshot.ads.length, 'buyer observes maker withdrawal');
+  const deletion = hub.events.at(-1);
+  assert.equal(deletion.kind, DELETION_KIND);
+  assert.equal(deletion.pubkey, original.pubkey);
+  assert.equal(deletion.created_at, original.created_at);
+  assert.equal(deletion.content, '');
+  assert.deepEqual(deletion.tags, [['a', `${AD_KIND}:${command.adKey}`], ['k', String(AD_KIND)]]);
+  assert.equal((await seller.command(command, false)).code, 'AD_UNAVAILABLE');
+  assert.equal((await buyer.command({ type: 'ad.take', adKey: command.adKey }, false)).code, 'AD_UNAVAILABLE');
+  assert.equal(hub.events.length, events + 1);
+  assert.deepEqual([seller.external.calls.length, buyer.external.calls.length], calls);
+  assert.deepEqual(seller.store.rows, saved);
+  for (const party of [seller, buyer]) {
+    assert.deepEqual(party.snapshot.ads, []);
+    assert.equal(party.snapshot.sessions[0].state, 'accepted');
+    assert.equal(party.snapshot.trades[0].peerAcceptance, 'both-verified');
+  }
+  const trade = seller.snapshot.trades[0], word = value => BigInt(value).toString(16).padStart(64, '0');
+  assert.equal(trade.canFund, true);
+  chain.escrows.set(id, '0x' + [trade.seller, trade.escrowExpirySeconds, 1, trade.buyer, 0, trade.amountBaseUnits].map(word).join(''));
+  await seller.command({ type: 'refresh' });
+  assert.equal(seller.snapshot.trades[0].canRelease, true);
+  chain.now = Number(trade.escrowExpirySeconds);
+  await seller.command({ type: 'refresh' });
+  assert.equal(seller.snapshot.trades[0].canRefund, true);
+  assert.equal(chain.counts.sends, 0);
+});
+
+test('an unconfirmed maker withdrawal hides only the selected offer locally and never retries', async t => {
+  const { seller, buyer, hub, chain } = await world(t);
+  for (const amountBaseUnits of ['1000', '2000']) await seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits, currency: 'USD' });
+  const [first, second] = seller.snapshot.ads.map(withdraw), profileId = seller.snapshot.profileId;
+  await seller.command({ type: 'profile.lock' });
+  await seller.command({ type: 'profile.unlock', profileId, passphrase: PASS });
+  await until(() => seller.snapshot.ads.length === 2 && buyer.snapshot.ads.length === 2);
+  assert.equal(seller.snapshot.wallet, null);
+  const calls = seller.external.calls.length, attempts = [];
+  hub.events.push = event => { attempts.push(event); throw new Error('Synthetic relay disconnect'); };
+  assert.equal((await seller.command({ ...first, eventId: second.eventId }, false)).code, 'AD_UNAVAILABLE');
+  const result = await seller.command(first, false);
+  assert.equal(result.code, 'AD_WITHDRAWAL_DELIVERY_UNKNOWN');
+  assert.deepEqual(result.snapshot.ads.map(withdraw), [second]);
+  assert.equal(buyer.snapshot.ads.length, 2);
+  assert.equal((await seller.command(first, false)).code, 'AD_UNAVAILABLE');
+  chain.now = Number(seller.snapshot.ads[0].expiresAtSeconds);
+  assert.equal((await seller.command(second, false)).code, 'AD_UNAVAILABLE');
+  assert.deepEqual(attempts.map(event => event.kind), [DELETION_KIND]);
+  assert.equal(seller.external.calls.length, calls);
+});
+
 test('localnet discovery observes signed ad deletion, replay bounds and current ownership', { timeout: 30_000 }, async t => {
   const w = await world(t), provider = createLocalNobleNostrProvider();
   const owner = await provider.generate(), stranger = await provider.generate();
@@ -116,7 +190,7 @@ function controllableRelay() {
   };
 }
 
-async function publishSellerDeletion(w, publish, provider, targetAdKey) {
+async function withSellerSigner(w, run) {
   const sellerRow = w.seller.store.rows.get(w.seller.snapshot.profileId);
   const opened = await openEnvelope(sellerRow, PASS, crypto);
   let sellerSigner;
@@ -124,9 +198,8 @@ async function publishSellerDeletion(w, publish, provider, targetAdKey) {
   const identity = decodeIdentityPayload(identityRecord.payload);
   const sellerSecret = decodeBase64url(identity.secretKey, 32, 32);
   try {
-    sellerSigner = await createRelayEventCrypto(provider, sellerSecret);
-    const orderId = targetAdKey.split(':').at(-1);
-    await publish(await createDeletionEvent(sellerSigner, w.seller.snapshot.publicKey, orderId, w.chain.now));
+    sellerSigner = await createRelayEventCrypto(createLocalNobleNostrProvider(), sellerSecret);
+    await run(sellerSigner);
   } finally {
     sellerSecret.fill(0);
     disposeMaterial(opened.material);
@@ -355,8 +428,31 @@ function hubPublisher(w, t) {
   };
 }
 
+test('a stale ad withdrawal cannot remove a newer signed revision or target another network', async t => {
+  const w = await world(t), { seller, buyer, hub, chain } = w, publish = hubPublisher(w, t);
+  await seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '1000', currency: 'USD' });
+  const old = withdraw(seller.snapshot.ads[0]), ad = JSON.parse(hub.events[0].content);
+  await withSellerSigner(w, async signer => {
+    await publish(await createAdEvent(signer, { ...ad, revision: 2 }, chain.now + 10));
+    const current = withdraw(seller.snapshot.ads[0]);
+    assert.equal(current.adKey, old.adKey);
+    assert.notEqual(current.eventId, old.eventId);
+    assert.equal((await seller.command(old, false)).code, 'AD_UNAVAILABLE');
+    await seller.command(current);
+    assert.equal(hub.events.at(-1).created_at, chain.now + 10, 'cover the accepted clock skew');
+    assert.deepEqual(buyer.snapshot.ads, []);
+
+    const other = await createAdEvent(signer, { ...ad, orderId: 'dd'.repeat(32), networkId: 'other-test-network' }, chain.now);
+    await publish(other);
+    const foreign = seller.snapshot.ads[0];
+    assert.equal(foreign.withdrawEventId, null);
+    assert.equal((await seller.command({ type: 'ad.withdraw', adKey: foreign.key, eventId: other.id }, false)).code, 'UNAUTHORIZED');
+    assert.equal(hub.events.filter(event => event.kind === DELETION_KIND).length, 1);
+  });
+});
+
 test('seller review.prepare (offer) refuses withdrawn ad even after a buyer session already opened', { timeout: 60_000 }, async t => {
-  const w = await world(t), provider = createLocalNobleNostrProvider(), publish = hubPublisher(w, t);
+  const w = await world(t);
   await w.seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '2000', currency: 'USD' });
   const ownAd = w.seller.snapshot.ads.find(ad => ad.own && ad.amountBaseUnits === '2000');
   assert.ok(ownAd);
@@ -366,7 +462,7 @@ test('seller review.prepare (offer) refuses withdrawn ad even after a buyer sess
   const sessionId = w.seller.snapshot.sessions[0].id;
   await w.seller.command({ type: 'session.select', sessionId });
 
-  await publishSellerDeletion(w, publish, provider, ownAd.key);
+  await w.seller.command(withdraw(ownAd));
   await until(() => !w.seller.snapshot.ads.some(ad => ad.key === ownAd.key), 'seller orderbook removes withdrawn ad');
   const prepared = await w.seller.command({
     type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits: '1000', fiatScale: 2, paymentInstructions: 'Synthetic bank details',
@@ -375,7 +471,7 @@ test('seller review.prepare (offer) refuses withdrawn ad even after a buyer sess
 });
 
 test('seller review.confirm (offer) refuses ad withdrawn after review.prepare with AD_UNAVAILABLE and zero wallet calls', { timeout: 60_000 }, async t => {
-  const w = await world(t), provider = createLocalNobleNostrProvider(), publish = hubPublisher(w, t);
+  const w = await world(t), publish = hubPublisher(w, t);
   await w.seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '3000', currency: 'USD' });
   const ownAd = w.seller.snapshot.ads.find(ad => ad.own && ad.amountBaseUnits === '3000');
   assert.ok(ownAd);
@@ -389,12 +485,14 @@ test('seller review.confirm (offer) refuses ad withdrawn after review.prepare wi
   });
   const reviewId = w.seller.snapshot.review?.id;
   assert.ok(reviewId, 'offer review prepared');
+  assert.equal((await w.seller.command(withdraw(ownAd), false)).code, 'REVIEW_PENDING');
+  assert.equal(w.seller.snapshot.review.id, reviewId);
 
   const callsBeforeConfirm = w.seller.external.calls.length;
   const countsBeforeConfirm = structuredClone(w.chain.counts);
   const buyerTradesBefore = w.buyer.snapshot.trades.length;
 
-  await publishSellerDeletion(w, publish, provider, ownAd.key);
+  await withSellerSigner(w, async signer => publish(await createDeletionEvent(signer, ownAd.maker, ownAd.key.split(':').at(-1), w.chain.now)));
   await until(() => !w.seller.snapshot.ads.some(ad => ad.key === ownAd.key), 'seller orderbook removes ad before confirm');
 
   const confirmRes = await w.seller.command(confirmManualRisk(w.seller.snapshot.review, 'seller'), false);

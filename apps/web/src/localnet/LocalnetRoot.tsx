@@ -130,9 +130,19 @@ function Market({ config, snapshot, busy, send }: { config: LocalnetConfig; snap
   const assets = config.network.assets.filter(asset => (asset.kind === 'native' || asset.kind === 'erc20') &&
     asset.transferPolicy === 'exact-transfer' && config.network.deployments[0]!.supportedAssetIds.includes(asset.id));
   const [assetId, setAssetId] = useState(assets[0]?.id ?? ''), [amount, setAmount] = useState('10000000000000000'), [currency, setCurrency] = useState('USD');
+  const [withdrawnKey, setWithdrawnKey] = useState<string | null>(null);
+  useEffect(() => {
+    if (withdrawnKey && (busy || snapshot.ads.some(ad => ad.key === withdrawnKey))) setWithdrawnKey(null);
+  }, [busy, snapshot.ads, withdrawnKey]);
+  const withdraw = async (adKey: string, eventId: string | null) => {
+    if (busy || !eventId) return;
+    const result = await send({ type: 'ad.withdraw', adKey, eventId });
+    if (result?.ok) setWithdrawnKey(adKey);
+  };
   return <section className="panel" aria-labelledby="market-title">
     <h2 id="market-title">Local offers</h2>
     <p>Publish a public sell offer or request terms from another profile. Only the chosen trade's private messages carry payment instructions.</p>
+    <p className="helper">Your public offer expires in one hour. Relays and observers may keep copies after expiry or withdrawal.</p>
     <form onSubmit={event => { event.preventDefault(); void send({ type: 'ad.publish', assetId, amountBaseUnits: amount, currency }); }}>
       <div className="localnet-columns">
         <div><label htmlFor="localnet-asset">Asset</label><select id="localnet-asset" value={assetId} onChange={event => setAssetId(event.target.value)}>{assets.map(asset => <option key={asset.id} value={asset.id}>{asset.id} · {asset.decimals} decimals</option>)}</select></div>
@@ -141,12 +151,18 @@ function Market({ config, snapshot, busy, send }: { config: LocalnetConfig; snap
       </div>
       <div className="actions"><button disabled={busy || !snapshot.wallet || !assetId} type="submit">Publish sell offer</button></div>
     </form>
+    {withdrawnKey && <p role="status">The relay accepted the withdrawal request. Others may still see the offer until it expires.</p>}
     <div className="localnet-list" aria-label="Available offers">
       {snapshot.ads.length === 0 && <p className="helper">No verified offers received.</p>}
-      {snapshot.ads.map(ad => <article className="localnet-item" key={ad.key} data-ad-key={ad.key}>
+      {snapshot.ads.map(ad => <article className="localnet-item" key={ad.withdrawEventId ?? ad.key} data-ad-key={ad.key}>
         <h3>{ad.amountBaseUnits} base units · {ad.assetId} / {ad.currency}</h3>
         <p className="helper">Maker <code>{ad.maker}</code></p>
+        <p className="helper">Expires {new Date(Number(ad.expiresAtSeconds) * 1000).toLocaleString()}</p>
         {ad.own ? <p>Your offer</p> : <button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'ad.take', adKey: ad.key }); }}>Request private terms</button>}
+        {ad.own && ad.withdrawEventId && <>
+          <p>Withdrawing the public listing leaves private agreements and funds unchanged.</p>
+          <button disabled={busy} onClick={() => { void withdraw(ad.key, ad.withdrawEventId); }}>Withdraw offer</button>
+        </>}
       </article>)}
     </div>
   </section>;
@@ -359,6 +375,8 @@ export function LocalnetRoot() {
       : error === 'PAYMENT_UNVERIFIED' ? <p className="warning" role="alert">{t.paymentUnavailable}</p>
       : error === 'UNSAFE_PAYMENT_TEXT' ? <p className="warning" role="alert">{t.instructionsHidden}</p>
       : error === 'NEGOTIATION_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The negotiation ended here. The relay did not confirm delivery, so your peer may still see it as open.</p>
+      : error === 'AD_WITHDRAWAL_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The offer was withdrawn in this session. The relay did not confirm the request. The offer may reappear until it expires.</p>
+      : error === 'AD_UNAVAILABLE' ? <p className="notice error" role="alert">This offer changed or is no longer available. Check the current listing before trying again.</p>
       : error === 'RECEIPT_UNVERIFIED' ? <p className="notice error" role="alert">{t.receiptFailed}</p>
       : error && <p className="notice error" role="alert">The operation was refused: <code>{error}</code>. Review the current profile, wallet, and trade state before trying again.</p>}
     {snapshot && config && <>

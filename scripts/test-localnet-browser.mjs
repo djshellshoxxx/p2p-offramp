@@ -181,6 +181,17 @@ async function negotiate(seller, buyer, amount) {
     for (const owner of [seller, buyer]) await trade(owner.page, rejectedId).getByText('withdrawn', { exact: true }).waitFor();
     assert.equal(await trade(seller.page, rejectedId).getByRole('button', { name: 'Review funding', exact: true }).isEnabled(), false);
     pass('seller cancellation and buyer rejection permit fresh terms on the same offer while rejected terms remain blocked');
+    const beforeWithdrawal = { ...fixture.counts };
+    assert.equal(await offer.getByRole('button', { name: 'Withdraw offer', exact: true }).count(), 0);
+    const listing = seller.page.locator('[data-ad-key]').filter({ hasText: `${amount} base units` });
+    assert.equal(await listing.getAttribute('data-ad-key'), await offer.getAttribute('data-ad-key'));
+    await listing.getByRole('button', { name: 'Withdraw offer', exact: true }).click();
+    await seller.page.getByRole('status').filter({ hasText: 'The relay accepted the withdrawal request.' }).waitFor();
+    await listing.waitFor({ state: 'detached' });
+    await offer.waitFor({ state: 'detached' });
+    assert.deepEqual(fixture.counts, beforeWithdrawal);
+    assert.equal(await trade(seller.page, id).getByRole('button', { name: 'Review funding', exact: true }).isEnabled(), true);
+    pass('only the maker can withdraw a public offer, both peers remove it and accepted terms stay fundable without another wallet prompt');
   }
   assert.equal(await buyer.page.evaluate(() => globalThis.localnetInjected ?? false), false);
   return id;

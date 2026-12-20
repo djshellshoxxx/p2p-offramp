@@ -58,6 +58,11 @@ export function parseLocalnetCommand(input: unknown): LocalnetCommand {
     return { type, assetId: string(raw.assetId, 128), amountBaseUnits: string(raw.amountBaseUnits, 38, /^[1-9][0-9]*$/), currency: string(raw.currency, 3, /^[A-Z]{3}$/) };
   }
   if (type === 'ad.take') return { type, adKey: string(fields(input, ['type', 'adKey']).adKey, 180) };
+  if (type === 'ad.withdraw') {
+    const raw = fields(input, ['type', 'adKey', 'eventId']);
+    return { type, adKey: string(raw.adKey, 180, /^[0-9a-f]{64}:p2p-offramp:v1:[0-9a-f]{64}$/),
+      eventId: string(raw.eventId, 64, /^[0-9a-f]{64}$/) };
+  }
   if (type === 'session.select') return { type, sessionId: string(fields(input, ['type', 'sessionId']).sessionId, 300) };
   if (type === 'session.cancel' || type === 'session.reject') {
     const raw = fields(input, ['type', 'sessionId', 'endId', 'tradeId']);

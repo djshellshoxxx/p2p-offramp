@@ -17,6 +17,7 @@ export type LocalnetCommand =
   | { readonly type: 'backup.restore'; readonly bytes: Uint8Array; readonly sourcePassphrase: string; readonly destinationPassphrase: string }
   | { readonly type: 'ad.publish'; readonly assetId: string; readonly amountBaseUnits: string; readonly currency: string }
   | { readonly type: 'ad.take'; readonly adKey: string }
+  | { readonly type: 'ad.withdraw'; readonly adKey: string; readonly eventId: string }
   | { readonly type: 'session.select'; readonly sessionId: string }
   | { readonly type: 'session.cancel' | 'session.reject'; readonly sessionId: string; readonly endId: string; readonly tradeId: string | null }
   | { readonly type: 'receipt.check'; readonly tradeId: string; readonly hash: string }
@@ -45,6 +46,8 @@ export interface LocalnetReview {
 export interface LocalnetAdView {
   readonly key: string; readonly maker: string; readonly assetId: string; readonly amountBaseUnits: string;
   readonly currency: string; readonly expiresAtSeconds: string; readonly own: boolean;
+  /** Current signed revision of this profile's localnet offer. A replacement uses the same key. */
+  readonly withdrawEventId: string | null;
 }
 export interface LocalnetSessionView {
   readonly id: string; readonly role: 'seller' | 'buyer'; readonly state: string;
