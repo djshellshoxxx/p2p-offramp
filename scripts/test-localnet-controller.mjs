@@ -120,6 +120,12 @@ try {
   const funding = await review(seller, { action: 'fund', tradeId: first }); await seller.command({ type: 'review.confirm', reviewId: funding.id }); await mine();
   await seller.command({ type: 'refresh' }); await buyer.command({ type: 'refresh' });
   assert.equal(seller.snapshot.trades.find(trade => trade.id === first).chainState, 'funded'); assert.equal(counts.sends, 1);
+  const beforeCheck = { ...counts };
+  assert.equal(buyer.snapshot.trades.find(trade => trade.id === first).payment, null);
+  const checked = await buyer.command({ type: 'payment.check', tradeId: first });
+  assert.equal(checked.snapshot.trades.find(trade => trade.id === first).payment.instructions, 'SYNTHETIC private bank instructions only for local test funds.');
+  assert.equal(buyer.snapshot.trades.find(trade => trade.id === first).payment, null, 'ordinary snapshots cannot replay a check');
+  assert.deepEqual(counts, beforeCheck, 'buyer escrow check is read only');
   const refusedRelease = await seller.command({ type: 'review.prepare', action: 'release', tradeId: first }, false); assert.equal(refusedRelease.code, 'FIAT_RECEIPT_CONFIRMATION_REQUIRED');
   pass('cancelled preparation sends nothing; funding writes a durable marker and release requires explicit bank-receipt confirmation');
   const releasing = await review(seller, { action: 'release', tradeId: first, fiatReceiptConfirmed: true });

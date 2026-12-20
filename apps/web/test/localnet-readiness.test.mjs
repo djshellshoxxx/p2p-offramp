@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 import { transformWithOxc } from 'vite';
 import { LocalnetController } from '../src/localnet/controller.ts';
 import { createLocalnetWalletBridge } from '../src/localnet/wallet-bridge.ts';
+import { paymentRemainingMs } from '../src/localnet/payment.ts';
 import { world, negotiate, memoryStore, PASS, RESTORED_PASS, until } from './support/localnet-resumption-fixture.mjs';
 
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
@@ -75,12 +76,12 @@ const opened = (profileId = '11'.repeat(16)) => ({ version: 1, phase: 'ready', p
   publicKey: '22'.repeat(32), wallet: null, relay: 'open', ads: [], sessions: [], trades: [], review: null, error: null });
 
 // Run the actual Worker endpoint with deterministic controller completion. Only its imports are supplied by the fixture.
-async function workerCompletion(currentSnapshot) {
+async function workerCompletion(currentSnapshot, initial = opened(), command = { type: 'backup.restore' }) {
   const source = await readFile(new URL('../src/localnet/localnet.worker.ts', import.meta.url), 'utf8');
   const body = source.replace(/^import[^\n]*\n/gm, '');
   const emitted = (await transformWithOxc(body, 'localnet.worker.ts', { lang: 'ts' })).code;
   const listeners = new Map(), messages = [], ready = deferred(), completed = deferred();
-  let current = opened();
+  let current = initial;
   class Controller {
     constructor(_config, _provider, options) { this.options = options; ready.resolve(); }
     dispatch(command) {
@@ -94,15 +95,28 @@ async function workerCompletion(currentSnapshot) {
     snapshot() { return current; }
     dispose() {}
   }
-  const context = { LocalnetController: Controller, loadInjectedLocalnetConfig: async () => ({}), setTimeout, clearTimeout,
+  const context = { LocalnetController: Controller, loadInjectedLocalnetConfig: async () => ({}), setTimeout, clearTimeout, paymentRemainingMs,
     postMessage(message) { const copy = structuredClone(message); messages.push(copy); if (copy.kind === 'result') completed.resolve(copy); },
     addEventListener(type, listener) { listeners.set(type, listener); }, close() {},
   };
   runInNewContext(emitted, context);
   await ready.promise;
-  listeners.get('message')({ data: { kind: 'command', id: 1, command: { type: 'backup.restore' } } });
+  listeners.get('message')({ data: { kind: 'command', id: 1, command } });
   return { result: (await completed.promise).result, messages };
 }
+
+test('Worker carries one current successful buyer check across the result handoff, never a stale payment projection', async () => {
+  const id = 'aa'.repeat(32), command = { type: 'payment.check', tradeId: id };
+  const payment = { termsHash: id, instructions: 'synthetic', startedAtMs: Date.now(), monotonicStartedAtMs: performance.timeOrigin + performance.now(), lifetimeMs: 30_000 };
+  const row = { id, canCheckPayment: true, chainFresh: true, chainTimeSeconds: '120', chainObservedAtMs: 100, payment: null };
+  const current = { ...opened(), wallet: { account: '0x' + '11'.repeat(20) }, trades: [row] };
+  const initial = { ...current, trades: [{ ...row, payment }] };
+  assert.deepEqual((await workerCompletion(() => current, initial, command)).result.snapshot, initial);
+  for (const patch of [{ phase: 'working' }, { wallet: null }, { trades: [{ ...row, chainObservedAtMs: 101 }] }, { trades: [{ ...row, canCheckPayment: false }] }]) {
+    const latest = { ...current, ...patch };
+    assert.deepEqual((await workerCompletion(() => latest, initial, command)).result.snapshot, latest);
+  }
+});
 
 for (const [name, current] of [
   ['relay work began', () => ({ ...opened(), phase: 'working' })],

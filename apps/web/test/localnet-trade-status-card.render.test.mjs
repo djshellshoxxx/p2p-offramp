@@ -6,7 +6,9 @@ import { LocalnetTradeStatus } from '../src/localnet/LocalnetTradeStatus.tsx';
 
 // Synthetic snapshot rows; the component is display-only and renders no controls.
 const trade = (patch = {}) => ({ id: 'ab'.repeat(32), sessionId: 's1', role: 'buyer', restored: false, seller: '0x1', buyer: '0x2',
-  assetId: 'native', amountBaseUnits: '1', fiatCurrency: 'EUR', fiatMinorUnits: '100', fiatScale: 2, paymentInstructions: '',
+  assetId: 'native', amountBaseUnits: '1', fiatCurrency: 'EUR', fiatMinorUnits: '100', fiatScale: 2, canCheckPayment: true,
+  payment: { termsHash: 'ab'.repeat(32), instructions: 'Synthetic details <img src=x>', startedAtMs: patch.chainObservedAtMs ?? 1_000_000,
+    monotonicStartedAtMs: performance.timeOrigin + performance.now(), lifetimeMs: 30_000 },
   acceptBeforeSeconds: '1700003600', escrowExpirySeconds: '1700086400', peerAcceptance: 'both-verified', resumption: 'not-required',
   manualRiskAcknowledged: true, canResume: false, chainState: 'funded', chainObservedAtMs: 1_000_000, chainFresh: true, chainTimeSeconds: '1700000000', intents: [], chat: [],
   approval: null, tokenReadError: false, canApprove: false, canFund: false, canRelease: false, canRefund: false, ...patch });
@@ -16,7 +18,13 @@ const render = (row, nowMs) => renderToStaticMarkup(createElement(LocalnetTradeS
 test('the card reads the clock at render time: a snapshot older than 60 s is stale even if chainFresh was true', () => {
   const fresh = render(trade(), 1_000_000 + 10_000);
   assert.match(fresh, /data-trade-status="in-escrow"/);
-  assert.match(fresh, /Buyer: send money only with the agreed payment instructions/);
+  assert.match(fresh, /Simulation only\. Never send real money\./);
+  assert.match(fresh, /Synthetic details &lt;img src=x&gt;/);
+  assert.doesNotMatch(fresh, /Pay the exact agreed amount|Buyer: send money only|<img/);
+  const expiredCheck = render(trade(), 1_000_000 + 30_000);
+  assert.match(expiredCheck, /data-trade-status="in-escrow"/);
+  assert.match(expiredCheck, /Buyer: do not send money now/);
+  assert.doesNotMatch(expiredCheck, /Synthetic details|payment-instructions/);
   const stale = render(trade(), 1_000_000 + 60_000);
   assert.match(stale, /data-trade-status="indeterminate"/);
   assert.match(stale, /The chain status is out of date/);

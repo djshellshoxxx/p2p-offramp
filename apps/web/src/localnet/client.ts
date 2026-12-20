@@ -3,13 +3,14 @@ import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
 import type { LocalnetConfig } from './config.ts';
 import type { LocalnetClient, LocalnetCommand, LocalnetResult, LocalnetSnapshot, LocalnetWorkerInput, LocalnetWorkerOutput } from './protocol.ts';
 import { createLocalnetWalletBridge } from './wallet-bridge.ts';
+import { paymentRemainingMs } from './payment.ts';
 
 export interface LocalnetClientOptions {
   readonly createWorker?: () => Pick<Worker, 'postMessage' | 'addEventListener' | 'removeEventListener' | 'terminate'>;
   readonly lifecycle?: boolean;
 }
 /** A provider without all invalidation subscriptions cannot authorize any operation. */
-function attachWallet(provider: Eip1193Provider | null, post: (message: LocalnetWorkerInput) => void) {
+function attachWallet(provider: Eip1193Provider | null, post: (message: LocalnetWorkerInput) => void, forgetPayment: () => void) {
   if (!provider) return null;
   const bridge = createLocalnetWalletBridge(provider);
   const registered: Array<[string, (...args: unknown[]) => void]> = [];
@@ -29,7 +30,7 @@ function attachWallet(provider: Eip1193Provider | null, post: (message: Localnet
     for (const event of ['accountsChanged', 'chainChanged', 'disconnect'] as const) {
       const listener = (...values: unknown[]) => {
         if (!listening) return;
-        bridge.revoke(); post({ kind: 'wallet.event', event, value: values[0] ?? null });
+        bridge.revoke(); forgetPayment(); post({ kind: 'wallet.event', event, value: values[0] ?? null });
       };
       registered.push([event, listener]);
       provider.on(event, listener);
@@ -44,18 +45,39 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
   const worker = options.createWorker?.() ?? new Worker(new URL('./localnet.worker.ts', import.meta.url), { type: 'module' });
   const listeners = new Set<(snapshot: LocalnetSnapshot) => void>();
   let snapshot: LocalnetSnapshot | null = null, sequence = 0, closed = false, profileEpoch = 0, privateBlocked = true;
+  let paymentRequest: { id: number; tradeId: string } | null = null;
+  let paymentTimer: ReturnType<typeof setTimeout> | undefined;
   const pending = new Map<number, { readonly resolve: (result: LocalnetResult) => void; readonly end: () => void;
     readonly timer: ReturnType<typeof setTimeout>; readonly epoch: number; readonly opensProfile: boolean }>();
   const post = (message: LocalnetWorkerInput): void => { if (!closed) worker.postMessage(message); };
-  const wallet = attachWallet(provider, post), bridge = wallet?.bridge;
+  const wallet = attachWallet(provider, post, () => forgetPayment()), bridge = wallet?.bridge;
   const blank = (error: string | null = null): LocalnetSnapshot => ({ version: 1, phase: 'locked', profileIds: snapshot?.profileIds ?? [], profileId: null,
     publicKey: null, wallet: null, relay: 'closed', ads: [], sessions: [], trades: [], review: null, error });
-  const notify = (value: LocalnetSnapshot): void => {
+  const notify = (value: LocalnetSnapshot, checkedTradeId?: string): void => {
+    if (paymentTimer !== undefined) { clearTimeout(paymentTimer); paymentTimer = undefined; }
     if (value.profileId === null) { privateBlocked = true; bridge?.revoke(); }
     // A queued Worker projection cannot undo a document-side lock. Only an acknowledged, current explicit
     // create/unlock/restore request can open this fence again.
     snapshot = privateBlocked ? { ...blank(value.error), profileIds: value.profileIds } : value;
+    // A grant travels only in the matching command result. Status updates, replays and old wallet epochs
+    // cannot bring the instructions back. The deadline includes time already spent in the Worker.
+    if (snapshot.trades.some(trade => trade.payment)) {
+      const trades = snapshot.trades.map(trade => {
+        if (!trade.payment) return trade;
+        const remaining = paymentRemainingMs(trade.payment);
+        if (checkedTradeId !== trade.id || trade.id !== trade.payment.termsHash || !trade.canCheckPayment || trade.role !== 'buyer' ||
+            trade.buyer !== value.wallet?.account || !trade.manualRiskAcknowledged || value.phase !== 'ready' ||
+            globalThis.document?.visibilityState === 'hidden' || remaining <= 0) return { ...trade, payment: null };
+        paymentTimer = setTimeout(() => { if (snapshot) notify(snapshot); }, remaining);
+        return trade;
+      });
+      snapshot = { ...snapshot, trades };
+    }
     for (const listener of [...listeners]) { try { listener(snapshot); } catch { /* UI observers have no authority. */ } }
+  };
+  const forgetPayment = (): void => {
+    paymentRequest = null;
+    if (snapshot?.trades.some(trade => trade.payment)) notify(snapshot);
   };
   const cancelPending = (): void => {
     const previous = [...pending.values()]; pending.clear();
@@ -65,7 +87,10 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
     if (closed) return;
     closed = true; profileEpoch++; privateBlocked = true; wallet?.dispose(); worker.removeEventListener('message', onMessage); worker.removeEventListener('messageerror', dispose);
     worker.terminate();
-    if (options.lifecycle !== false) globalThis.removeEventListener('pagehide', dispose);
+    if (options.lifecycle !== false) {
+      globalThis.removeEventListener('pagehide', dispose);
+      for (const event of ['visibilitychange', 'freeze', 'resume']) globalThis.document?.removeEventListener(event, forgetPayment);
+    }
     notify(blank('UNAVAILABLE')); cancelPending(); listeners.clear();
   };
   const onMessage = (event: MessageEvent<LocalnetWorkerOutput>): void => {
@@ -78,7 +103,10 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
       pending.delete(message.id); clearTimeout(item.timer); item.end();
       if (item.epoch !== profileEpoch) { item.resolve({ ok: false, code: 'LOCKED', snapshot: snapshot ?? blank() }); return; }
       if (item.opensProfile && message.result.ok && message.result.snapshot.profileId !== null) privateBlocked = false;
-      notify(message.result.snapshot); item.resolve({ ...message.result, snapshot: snapshot! }); return;
+      const checked = paymentRequest?.id === message.id ? paymentRequest : null;
+      if (checked) paymentRequest = null;
+      notify(message.result.snapshot, message.result.ok ? checked?.tradeId : undefined);
+      item.resolve({ ...message.result, snapshot: snapshot! }); return;
     }
     if (message.kind === 'wallet.request') {
       if (!bridge) { post({ kind: 'wallet.result', id: message.id, ok: false, code: 4100 }); return; }
@@ -92,13 +120,17 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
     dispose();
   };
   worker.addEventListener('message', onMessage); worker.addEventListener('messageerror', dispose);
-  if (options.lifecycle !== false) globalThis.addEventListener('pagehide', dispose);
+  if (options.lifecycle !== false) {
+    globalThis.addEventListener('pagehide', dispose);
+    for (const event of ['visibilitychange', 'freeze', 'resume']) globalThis.document?.addEventListener(event, forgetPayment);
+  }
   return {
     walletAvailable: wallet !== null,
     request(command: LocalnetCommand) {
       if (closed) return Promise.resolve({ ok: false, code: 'LOCKED', snapshot: blank() });
       const lockedCommand = command.type === 'status' || command.type === 'profile.lock' || command.type === 'backup.exportLocked';
       if (!bridge && !lockedCommand) return Promise.resolve({ ok: false, code: 'WALLET_REQUIRED', snapshot: snapshot ?? blank() });
+      forgetPayment();
       const opensProfile = command.type === 'profile.unlock' || command.type === 'profile.create' || command.type === 'backup.restore';
       const changesProfile = opensProfile || command.type === 'profile.lock';
       if (privateBlocked && !changesProfile && !lockedCommand) return Promise.resolve({ ok: false, code: 'LOCKED', snapshot: snapshot ?? blank() });
@@ -118,13 +150,17 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
       } catch { return Promise.resolve({ ok: false, code: 'UNAUTHORIZED', snapshot: snapshot ?? blank() }); }
       if (pending.size >= 8) { end(); return Promise.resolve({ ok: false, code: 'BUSY', snapshot: snapshot ?? blank() }); }
       const id = ++sequence;
+      if (command.type === 'payment.check') paymentRequest = { id, tradeId: command.tradeId };
       return new Promise(resolve => {
         const timer = setTimeout(() => { dispose(); }, 120_000);
         pending.set(id, { resolve, end, timer, epoch, opensProfile }); post({ kind: 'command', id, command });
       });
     },
     subscribe(listener) { listeners.add(listener); if (snapshot) listener(snapshot); return () => { listeners.delete(listener); }; },
-    snapshot: () => snapshot,
+    snapshot: () => {
+      if (snapshot?.trades.some(trade => trade.payment && !paymentRemainingMs(trade.payment))) forgetPayment();
+      return snapshot;
+    },
     dispose,
   };
 }

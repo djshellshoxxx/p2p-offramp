@@ -62,7 +62,7 @@ export function parseLocalnetCommand(input: unknown): LocalnetCommand {
     const raw = fields(input, ['type', 'tradeId', 'hash']);
     return { type, tradeId: string(raw.tradeId, 64, /^[0-9a-f]{64}$/), hash: string(raw.hash, 66, /^0x[0-9a-f]{64}$/) };
   }
-  if (type === 'trade.resume') return { type, tradeId: string(fields(input, ['type', 'tradeId']).tradeId, 64, /^[0-9a-f]{64}$/) };
+  if (type === 'trade.resume' || type === 'payment.check') return { type, tradeId: string(fields(input, ['type', 'tradeId']).tradeId, 64, /^[0-9a-f]{64}$/) };
   if (type === 'review.confirm') {
     const raw = fields(input, ['type', 'reviewId'], ['manualRisk']);
     return { type, reviewId: string(raw.reviewId, 32, /^[0-9a-f]{32}$/),

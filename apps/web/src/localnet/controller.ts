@@ -11,14 +11,17 @@ import { createCoreError, createOperationId, reviewTermsBytes, TERMS_REVIEW_FORM
 import { createLifecycleJournal, createEvmTxLifecycle, evmFinalityPolicy, type EvmTxLifecycle, type LifecycleJournal, type PreparedEvmIntent } from '../../../../packages/domain/localnet.ts';
 import { EvmChainReader, type LiveAnchor } from '../../../../packages/chain-evm/localnet.ts';
 import { settlementView } from './settlement.ts';
+import { paymentLifetimeMs, paymentRemainingMs } from './payment.ts';
+import { checkDisplayText } from '../ui/trade/display-text.ts';
 import { buildPendingWithdrawals, buildRefund, buildRelease, EvmWalletAdapter, createEvmPeerAcceptancePorts, createEip1193ChainReader, escrowCallFor, evmTermsFromReviewed, evmTermsHash,
-  peerAcceptanceTypedData, type Eip1193Provider, type WalletSession, type EvmPeerPorts, type PeerAcceptanceV1 } from '../../../../packages/wallet/localnet.ts';
-import { createLocalNobleNostrProvider, createRelayEventCrypto } from '../../../../packages/nostr-crypto/index.ts';
+  createEvmPaymentPreflight, peerAcceptanceTypedData, type Eip1193Provider, type WalletSession, type EvmPeerPorts, type PeerAcceptanceV1 } from '../../../../packages/wallet/localnet.ts';
+import { createLocalNobleNostrProvider, createRelayEventCrypto, unwrapGiftWrap, KIND_PRIVATE_DIRECT_MESSAGE, MAX_RUMOR_JSON_BYTES } from '../../../../packages/nostr-crypto/index.ts';
 import { createRelayPool, createOrderBook, createAdEvent, AD_KIND, DELETION_KIND, type RelayPool, type OrderBook, type NostrEvent, type RelayConnector } from '../../../../packages/relay/index.ts';
-import { createTermsExchange, adBookKey, type TermsExchange, type SentMessage, type SessionView } from '../../../../packages/exchange/index.ts';
+import { createTermsExchange, adBookKey, parseExchangeCheckpoint, parseEnvelopeV2, envelopeTags, MAX_ENVELOPE_BYTES,
+  type TermsExchange, type SentMessage, type SessionView } from '../../../../packages/exchange/index.ts';
 import { createDurableTradeChat, encodeMessage, type DurableTradeChat } from '../../../../packages/messaging/index.ts';
 import type { LocalnetConfig } from './config.ts';
-import type { LocalnetCommand, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView, ManualRiskAcknowledgement, ManualRiskDisclosure } from './protocol.ts';
+import type { LocalnetCommand, LocalnetPayment, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView, ManualRiskAcknowledgement, ManualRiskDisclosure } from './protocol.ts';
 import { createLocalnetRelayRoute, LOCALNET_RELAY_ENDPOINT } from './relay-route.ts';
 import { reviewedTermsRequest, reviewedTransactionRequest } from './review-requests.ts';
 import { LocalnetFailure, fail, fields, parseLocalnetCommand, parseManualRiskAcknowledgement } from './validation.ts';
@@ -65,6 +68,7 @@ interface Trade {
   readonly recordId: string; readonly bytes: Uint8Array; readonly reviewed: ReviewedEvmTerms; readonly role: 'seller' | 'buyer';
   readonly counterparty: string; readonly restored: boolean; sessionId: string | null; acceptance: string;
   manualRiskAcknowledged: boolean;
+  paymentAnchor?: LiveAnchor; paymentConflict?: boolean;
   resumption: LocalnetTradeView['resumption'];
   state: LocalnetTradeView['chainState']; observedAt: number | null; chainTimestamp: string | null; tokenState: Erc20FundingState | null;
   observedAnchor?: LiveAnchor;
@@ -100,6 +104,7 @@ export class LocalnetController {
   #profileIds: readonly string[] = []; #error: string | null = null; #relay = 'closed';
   #operation = new AbortController(); #idle: ReturnType<typeof setTimeout> | undefined; #deadline = 0; #lastTime = 0;
   #inbox: NostrEvent[] = []; #draining = false; #emittedBook = '';
+  #paymentGeneration = 0;
   constructor(config: LocalnetConfig, provider: Eip1193Provider, options: LocalnetControllerOptions = {}) {
     if (config.ReleaseEnabled !== 0 || config.network.chainIdentity !== '31337' || config.network.deployments.length !== 1) fail('LOCALNET_CONFIG_INVALID');
     this.#config = config; this.#provider = provider; this.#options = options;
@@ -151,7 +156,13 @@ export class LocalnetController {
       this.#options.onSnapshot?.(snapshot);
     } catch { /* Observation cannot grant authority. */ }
   }
-  #snapshot(): { readonly snapshot: LocalnetSnapshot; readonly bookKey: string } {
+  #canCheckPayment(id: string, trade: Trade): boolean {
+    return trade.role === 'buyer' && this.#wallet?.account === trade.reviewed.buyer && trade.manualRiskAcknowledged &&
+      trade.acceptance !== 'invalid' && trade.acceptance !== 'withdrawn' &&
+      !this.#review && !trade.paymentConflict && trade.state === 'funded' && !!trade.observedAnchor &&
+      this.#intents.every(intent => intent.binding.tradeId !== id || !pending(intent) && this.#journal!.isTerminalVerified(intent.intentId));
+  }
+  #snapshot(payment?: LocalnetPayment): { readonly snapshot: LocalnetSnapshot; readonly bookKey: string } {
     const open = this.#current(), account = this.#wallet?.account;
     const listed = open ? (this.#book?.list() ?? []) : [];
     const trades: LocalnetTradeView[] = open ? [...this.#trades].map(([id, trade]) => {
@@ -159,6 +170,7 @@ export class LocalnetController {
       const fresh = trade.observedAt !== null && this.#now() >= trade.observedAt && this.#now() - trade.observedAt < 60_000;
       const seller = trade.role === 'seller' && account === r.seller;
       const ownWallet = account === r[trade.role];
+      const canCheckPayment = this.#canCheckPayment(id, trade);
       const clear = !intents.some(pending);
       const fundingWindow = trade.chainTimestamp !== null && insideFundingWindow(r, trade.chainTimestamp);
       const admission = seller && fresh && clear && fundingWindow && trade.state === 'absent' && trade.acceptance === 'both-verified' && trade.sessionId !== null &&
@@ -167,7 +179,9 @@ export class LocalnetController {
         ...trade.tokenState, nextAmountBaseUnits: nextErc20Approval(r.amountBaseUnits, trade.tokenState) } : null;
       return { id, sessionId: trade.sessionId, role: trade.role, restored: trade.restored, seller: r.seller, buyer: r.buyer,
         assetId: r.asset.id, amountBaseUnits: r.amountBaseUnits, fiatCurrency: r.agreement.fiatCurrency, fiatMinorUnits: r.agreement.fiatMinorUnits,
-        fiatScale: r.agreement.fiatScale, paymentInstructions: r.agreement.paymentInstructions, acceptBeforeSeconds: r.acceptBeforeSeconds,
+        fiatScale: r.agreement.fiatScale, acceptBeforeSeconds: r.acceptBeforeSeconds, canCheckPayment,
+        payment: canCheckPayment && fresh && payment?.termsHash === id &&
+          paymentRemainingMs(payment, this.#now(), performance.timeOrigin + this.#mono()) > 0 ? payment : null,
         escrowExpirySeconds: r.escrowExpirySeconds, peerAcceptance: trade.acceptance, resumption: trade.resumption,
         manualRiskAcknowledged: trade.manualRiskAcknowledged,
         canResume: trade.restored && trade.sessionId === null && ownWallet && fresh && clear && fundingWindow && trade.state === 'absent',
@@ -195,6 +209,7 @@ export class LocalnetController {
   }
   snapshot(): LocalnetSnapshot { return this.#snapshot().snapshot; }
   async dispatch(input: unknown): Promise<LocalnetResult> {
+    const generation = ++this.#paymentGeneration;
     let command: LocalnetCommand;
     try { command = parseLocalnetCommand(input); } catch (error) { return { ok: false, code: error instanceof LocalnetFailure ? error.code : 'INVALID_INPUT', snapshot: this.snapshot() }; }
     if (this.#closed) return { ok: false, code: 'LOCKED', snapshot: this.snapshot() };
@@ -216,6 +231,7 @@ export class LocalnetController {
         return { ok: true, snapshot: this.snapshot(), backupBytes: backup.bytes, backupAuthentication: backup.authentication };
       }
       let extra: { readonly backupBytes?: Uint8Array; readonly restoredProfileId?: string } = {};
+      let payment: LocalnetPayment | undefined;
       if (command.type === 'profile.create' || command.type === 'profile.unlock' || command.type === 'backup.restore') {
         this.#drop(); const epoch = this.#epoch;
         const openingCurrent = (): void => { if (epoch !== this.#epoch || this.#closed) fail('LOCKED'); };
@@ -255,12 +271,14 @@ export class LocalnetController {
         else if (command.type === 'refresh') await this.#refresh();
         else if (command.type === 'receipt.check') await this.#checkReceipt(command.tradeId, command.hash);
         else if (command.type === 'trade.resume') await this.#resume(command.tradeId);
+        else if (command.type === 'payment.check') payment = await this.#checkPayment(command.tradeId, generation);
         else if (command.type === 'chat.send') await this.#sendChat(command.tradeId, command.text);
         else if (command.type === 'backup.export') { extra = { backupBytes: (await this.#backup.exportWithStatus(this.#session!.profileId, this.#operation.signal)).bytes }; }
         else fail('UNSUPPORTED_COMMAND');
         this.#guard(epoch);
       }
-      this.#busy = false; return { ok: true, ...extra, snapshot: this.snapshot() };
+      if (payment && generation !== this.#paymentGeneration) fail('CANCELLED');
+      this.#busy = false; return { ok: true, ...extra, snapshot: this.#snapshot(payment).snapshot };
     } catch (error) {
       const code = error instanceof LocalnetFailure ? error.code : 'UNAVAILABLE'; this.#error = code;
       if (['LOCKED', 'CONFLICT', 'STORAGE_UNAVAILABLE'].includes(code) || ['profile.create', 'profile.unlock', 'backup.restore'].includes(command.type)) this.#drop();
@@ -606,6 +624,7 @@ export class LocalnetController {
         }
         reviewed = value(await reviewTermsBytes(this.#config.registry, bytes)); this.#guard(epoch);
         if (!this.#supported(reviewed) || reviewed.unsupportedCapabilities.length || wallet.account !== reviewed[session.role]) fail('UNAUTHORIZED');
+        if (!checkDisplayText(reviewed.agreement.paymentInstructions).ok) fail('UNSAFE_PAYMENT_TEXT');
         peerBinding = value(await this.#exchange!.acceptanceStatement(session.id, bytes, reviewed.acceptBeforeSeconds)).binding; this.#guard(epoch);
       } else {
         const trade = this.#trades.get(command.tradeId); if (!trade) fail('TRADE_NOT_FOUND'); reviewed = trade.reviewed;
@@ -641,7 +660,7 @@ export class LocalnetController {
         { label: 'Seller', value: reviewed.seller }, { label: 'Buyer', value: reviewed.buyer }, { label: 'Asset', value: reviewed.asset.id },
         { label: 'Crypto base units', value: reviewed.amountBaseUnits }, { label: 'Fiat currency', value: reviewed.agreement.fiatCurrency },
         { label: 'Fiat minor units', value: reviewed.agreement.fiatMinorUnits }, { label: 'Fiat decimal places', value: String(reviewed.agreement.fiatScale) },
-        { label: 'Payment instructions', value: reviewed.agreement.paymentInstructions },
+        ...(!prepared ? [{ label: 'Payment instructions', value: reviewed.agreement.paymentInstructions }] : []),
         { label: 'Accept before (unix seconds)', value: reviewed.acceptBeforeSeconds }, { label: 'Refund after (unix seconds)', value: reviewed.escrowExpirySeconds },
       ];
       if (reviewed.asset.kind === 'erc20') fields.push({ label: 'Token contract', value: reviewed.asset.address! });
@@ -796,6 +815,96 @@ export class LocalnetController {
       trade.settlement = view;
     } catch { fail('RECEIPT_UNVERIFIED'); }
   }
+  /** The encrypted checkpoint is written only after both statements completed admission. Unlike unfunded
+   * resumption, reading this history grants no signature authority and does not renew an acceptance deadline. */
+  async #requireBuyerHistory(id: string, trade: Trade, guard: () => void): Promise<void> {
+    const recordId = await this.#historyId(id); guard();
+    const record = value(await this.#vault.read(this.#session!.sessionId, recordId)); guard();
+    if (record?.kind !== 'preference' || record.schemaVersion !== 1) fail('ACCEPTANCE_REQUIRED');
+    const bytes = decodeBase64url(record.payload, 1, MAX_PAYLOAD_BYTES);
+    try {
+      const raw = fields(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)), ['format', 'tradeId', 'checkpoint']);
+      const checkpoint = parseExchangeCheckpoint(raw.checkpoint), session = checkpoint?.session;
+      if (raw.format !== HISTORY_FORMAT || raw.tradeId !== id || !checkpoint || !session || session.role !== 'buyer' ||
+          session.buyer !== this.#publicKey || session.seller !== trade.counterparty || session.orderId !== trade.reviewed.orderId ||
+          session.buyerAddress !== trade.reviewed.buyer || session.adAsset !== trade.reviewed.asset.id ||
+          session.adNetwork !== trade.reviewed.network.id || session.adCurrency !== trade.reviewed.agreement.fiatCurrency ||
+          BigInt(session.adMin) > BigInt(trade.reviewed.amountBaseUnits) || BigInt(session.adMax) < BigInt(trade.reviewed.amountBaseUnits) ||
+          trade.sessionId !== null && session.id !== trade.sessionId) fail('ACCEPTANCE_REQUIRED');
+      // Authenticate both stored senders and match the exact inner agreement. Outer wrap signatures alone
+      // do not bind the terms. This is previously admitted local history, never a new peer authorization.
+      for (const item of checkpoint.history) {
+        const { rumor } = await unwrapGiftWrap(item.wrap, this.#secret!, this.#messaging, { now: this.#seconds(),
+          rumorLimits: { maxContentBytes: MAX_ENVELOPE_BYTES, maxTags: 4, maxTagItems: 2, maxTagItemBytes: 256,
+            maxJsonBytes: MAX_RUMOR_JSON_BYTES, allowedKinds: [KIND_PRIVATE_DIRECT_MESSAGE] } });
+        guard();
+        const env = parseEnvelopeV2(rumor.content), offer = item.type === 'terms-offer', role = offer ? 'seller' : 'buyer';
+        if (!env || env.type !== item.type || env.sender !== rumor.pubkey || env.termsHash !== id ||
+            env.ad !== session.ad || env.orderId !== session.orderId || env.sender !== session[role] ||
+            env.recipient !== (offer ? session.buyer : session.seller) || JSON.stringify(rumor.tags) !== JSON.stringify(envelopeTags(env))) fail('INTEGRITY_FAILURE');
+        const binding = env.body.acceptance.binding;
+        if (binding.termsHash !== id || binding.role !== role || binding.account !== trade.reviewed[role] ||
+            binding.ownMessagingKey !== env.sender || binding.counterpartyMessagingKey !== env.recipient ||
+            BigInt(item.admittedAtSeconds) >= BigInt(binding.notAfterSeconds) ||
+            BigInt(item.admittedAtSeconds) >= BigInt(trade.reviewed.acceptBeforeSeconds) ||
+            BigInt(item.admittedAtSeconds) >= BigInt(env.expiresAtSeconds)) fail('INTEGRITY_FAILURE');
+        if ('terms' in env.body) {
+          const offered = new TextEncoder().encode(env.body.terms);
+          try {
+            if (!offer || offered.length !== trade.bytes.length || offered.some((byte, index) => byte !== trade.bytes[index])) fail('INTEGRITY_FAILURE');
+          } finally { offered.fill(0); }
+        } else if (offer || env.body.revision !== trade.reviewed.revision) fail('INTEGRITY_FAILURE');
+      }
+    } finally { bytes.fill(0); }
+  }
+  /** G18 is a read-only display check. No wallet prompt, signature, send or durable payment authorization. */
+  async #checkPayment(id: string, generation: number): Promise<LocalnetPayment> {
+    const trade = this.#trades.get(id), wallet = this.#wallet, epoch = this.#epoch, signal = this.#operation.signal;
+    if (!trade || !wallet || !this.#canCheckPayment(id, trade)) fail('UNAUTHORIZED');
+    const startedAtMs = this.#now(), monotonicStartedAtMs = performance.timeOrigin + this.#mono();
+    const guard = () => {
+      this.#guard(epoch);
+      if (signal.aborted || generation !== this.#paymentGeneration || this.#wallet !== wallet ||
+          this.#adapter.inspect() !== wallet || this.#inbox.length || this.#trades.get(id) !== trade) fail('CANCELLED');
+    };
+    const request = async (args: { readonly method: string; readonly params?: readonly unknown[] }) => {
+      guard(); const result = await this.#provider.request(args); guard(); return result;
+    };
+    const checkBuyer = async () => {
+      const accounts = await request({ method: 'eth_accounts' });
+      const first = Array.isArray(accounts) ? Object.getOwnPropertyDescriptor(accounts, '0')?.value : null;
+      if (typeof first !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(first) || first.toLowerCase() !== wallet.account) fail('UNAUTHORIZED');
+      if (await request({ method: 'eth_chainId' }) !== '0x7a69') fail('WRONG_CHAIN');
+    };
+    await this.#requireBuyerHistory(id, trade, guard); guard();
+    const reviewed = value(await reviewTermsBytes(this.#config.registry, trade.bytes)); guard();
+    const display = checkDisplayText(reviewed.agreement.paymentInstructions);
+    if (!display.ok || !display.text.trim()) fail('UNSAFE_PAYMENT_TEXT');
+    if (!this.#supported(reviewed) || reviewed.unsupportedCapabilities.length || idOf(reviewed) !== id || reviewed.buyer !== wallet.account) fail('INTEGRITY_FAILURE');
+    await checkBuyer(); guard();
+    const binding = bindingOf(reviewed);
+    const gate = value(createEvmPaymentPreflight({ registry: this.#config.registry, binding, terms: evmTermsFromReviewed(reviewed),
+      request, monotonicNow: this.#mono }));
+    try {
+      const checked = value(await gate.read(signal)); guard();
+      if (checked.decision !== 'allow-guidance') fail(checked.reason === 'near-expiry' ? 'PAYMENT_WINDOW_CLOSED' : 'PAYMENT_UNVERIFIED');
+      // Rejoin the actual finalized escrow and journal after the latest-head veto. A different anchor needs a new check.
+      await this.#observe(trade); guard();
+      this.#intents = value(await this.#journal!.list(signal)); guard();
+      await checkBuyer(); guard();
+      value(await this.#vault.assertFresh(this.#session!.sessionId, signal)); guard();
+      const current = value(gate.view());
+      if (!this.#canCheckPayment(id, trade) || current.decision !== 'allow-guidance' || current.reason !== 'ok' ||
+          current.termsHash !== id || current.binding.tradeId !== id || current.binding.networkId !== binding.networkId ||
+          current.binding.deploymentId !== binding.deploymentId || current.finalizedAnchor !== trade.observedAnchor?.hash ||
+          current.finalizedAnchor !== checked.finalizedAnchor || current.expiry !== reviewed.escrowExpirySeconds ||
+          BigInt(current.checkedChainTime) < BigInt(trade.observedAnchor.timestampSeconds)) fail('PAYMENT_UNVERIFIED');
+      const lifetimeMs = paymentLifetimeMs(current.expiry, current.checkedChainTime, startedAtMs);
+      const payment = { termsHash: id, instructions: display.text, mixedScript: display.mixedScript, startedAtMs, monotonicStartedAtMs, lifetimeMs };
+      if (!paymentRemainingMs(payment, this.#now(), performance.timeOrigin + this.#mono())) fail('PAYMENT_WINDOW_CLOSED');
+      return payment;
+    } finally { gate.dispose(); }
+  }
   async #observe(trade: Trade): Promise<void> {
     trade.settlement = null;
     delete trade.observedAnchor; trade.observedAt = null; trade.chainTimestamp = null; trade.tokenState = null; trade.tokenReadError = false;
@@ -812,6 +921,16 @@ export class LocalnetController {
         if (error instanceof LocalnetFailure && !['INTEGRITY_FAILURE', 'UNAVAILABLE', 'TIMEOUT'].includes(error.code)) throw error;
         trade.tokenReadError = true;
       }
+    }
+    if (trade.role === 'buyer') {
+      // A later endpoint cannot erase a terminal observation or roll back the finalized funding used for guidance.
+      const previous = trade.paymentAnchor;
+      if (read.escrow.state === 'released' || read.escrow.state === 'refunded' || previous && (BigInt(read.anchor.height) < BigInt(previous.height) ||
+          BigInt(read.anchor.timestampSeconds) < BigInt(previous.timestampSeconds) ||
+          read.anchor.height === previous.height && (read.anchor.hash !== previous.hash ||
+            read.anchor.timestampSeconds !== previous.timestampSeconds || read.escrow.state !== trade.state) ||
+          trade.state === 'funded' && read.escrow.state === 'absent')) trade.paymentConflict = true;
+      trade.paymentAnchor = read.anchor;
     }
     trade.observedAnchor = read.anchor; trade.state = read.escrow.state; trade.observedAt = read.observation.observedAt; trade.chainTimestamp = read.anchor.timestampSeconds;
   }

@@ -160,6 +160,12 @@ try {
   assert.equal(fund.walletRequests.length, 1); assert.equal(fund.walletRequests[0].params[0].to, fixture.escrow); assert.equal(fund.walletRequests[0].params[0].value, '0x0');
   await confirm(seller, fund); await refreshBoth(seller, buyer);
   assert.equal(findTrade(seller, first).chainState, 'funded'); assert.equal(await balance(fixture.escrow), 2500n);
+  const beforeCheck = { ...counts };
+  assert.equal(findTrade(buyer, first).payment, null);
+  const checked = await buyer.command({ type: 'payment.check', tradeId: first });
+  assert.equal(checked.snapshot.trades.find(trade => trade.id === first).payment.instructions, 'SYNTHETIC private bank instructions only for local test funds.');
+  assert.equal(findTrade(buyer, first).payment, null, 'ordinary snapshots cannot replay a token check');
+  assert.deepEqual(counts, beforeCheck, 'token payment check is read only');
   assert.equal(await balance(addresses[0]), sellerBefore - 2500n);
   assert.equal((await seller.command({ type: 'review.prepare', action: 'release', tradeId: first }, false)).code, 'FIAT_RECEIPT_CONFIRMATION_REQUIRED');
   await confirm(seller, await review(seller, { action: 'release', tradeId: first, fiatReceiptConfirmed: true })); await refreshBoth(seller, buyer);

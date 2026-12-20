@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { TRADE_PROGRESS_STEPS, type TradeStatusView } from '../../../../../packages/domain/index.ts';
 import { StatusBadge } from '../design/StatusBadge.tsx';
 import { messageGroup } from '../locale/runtime.ts';
@@ -7,6 +8,8 @@ import { evidenceCopy, nextActionCopy, paymentCopy, reasonCopy, requirementCopy,
 const s = messageGroup('tradeStatus');
 
 export interface TradeStatusCardProps {
+  /** Replaces both live-money directions in a simulation. Never overrides a refusal. */
+  readonly simulatedPayment?: ReactNode;
   /** Output of deriveTradeStatus(); never constructed by hand. */
   readonly view: TradeStatusView;
   readonly headingId: string;
@@ -25,7 +28,7 @@ export interface TradeStatusCardProps {
  * Display-only trade status. `view.authorizes` is always false and this component renders no controls, so it can
  * never be the reason funds move. The fiat payment step is never shown as done: the app cannot see bank payments.
  */
-export function TradeStatusCard({ view, headingId, headingLevel = 3, contextLabelId, contextLabel, escrowExpirySeconds = null, chainTimeSeconds = null }: TradeStatusCardProps) {
+export function TradeStatusCard({ view, headingId, headingLevel = 3, contextLabelId, contextLabel, escrowExpirySeconds = null, chainTimeSeconds = null, simulatedPayment }: TradeStatusCardProps) {
   const Title = headingLevel === 4 ? 'h4' : 'h3', Sub = headingLevel === 4 ? 'h5' : 'h4';
   const status = statusCopy(view.status), payment = paymentCopy(view.paymentGuidance), progress = view.progress;
   const currentIndex = progress ? TRADE_PROGRESS_STEPS.indexOf(progress.current) : -1;
@@ -43,8 +46,10 @@ export function TradeStatusCard({ view, headingId, headingLevel = 3, contextLabe
     {expiry?.ok ? <p className="helper">{s.expiryLabel}: {expiry.value.text}</p> : null}
     <div className="next-action">
       <Sub className="status-card-subtitle">{s.nextTitle}</Sub>
-      <p>{nextActionCopy(view.nextAction)}</p>
-      {payment ? <p className={view.paymentGuidance === 'do-not-pay' ? 'warning' : undefined}><strong>{payment}</strong></p> : null}
+      {simulatedPayment && view.paymentGuidance === 'follow-agreed-instructions' ? simulatedPayment : <>
+        <p>{nextActionCopy(view.nextAction)}</p>
+        {payment ? <p className={view.paymentGuidance === 'do-not-pay' ? 'warning' : undefined}><strong>{payment}</strong></p> : null}
+      </>}
     </div>
     {progress ? <ol className="trade-progress" aria-label={s.progressLabel}>
       {TRADE_PROGRESS_STEPS.map((step, index) => {

@@ -20,6 +20,7 @@ export type LocalnetCommand =
   | { readonly type: 'session.cancel' | 'session.reject'; readonly sessionId: string; readonly endId: string; readonly tradeId: string | null }
   | { readonly type: 'receipt.check'; readonly tradeId: string; readonly hash: string }
   | { readonly type: 'trade.resume'; readonly tradeId: string }
+  | { readonly type: 'payment.check'; readonly tradeId: string }
   | { readonly type: 'review.prepare'; readonly action: 'offer'; readonly sessionId: string; readonly fiatMinorUnits: string;
       readonly fiatScale: number; readonly paymentInstructions: string; readonly acceptForSeconds?: number; readonly escrowForSeconds?: number }
   | { readonly type: 'review.prepare'; readonly action: 'accept'; readonly sessionId: string }
@@ -57,11 +58,17 @@ export interface LocalnetSettlement {
   readonly hash: string; readonly payer: string; readonly feeWei: string; readonly block: string; readonly blockHash: string;
   readonly aggregateCredit: string; readonly observedBlock: string; readonly observedHash: string;
 }
+/** Returned only in the result of a successful buyer check. Never stored or replayed by status snapshots. */
+export interface LocalnetPayment {
+  readonly termsHash: string; readonly instructions: string; readonly mixedScript: boolean;
+  readonly startedAtMs: number; readonly monotonicStartedAtMs: number; readonly lifetimeMs: number;
+}
 export interface LocalnetTradeView {
   readonly settlement: LocalnetSettlement | null;
   readonly id: string; readonly sessionId: string | null; readonly role: 'seller' | 'buyer'; readonly restored: boolean;
   readonly seller: string; readonly buyer: string; readonly assetId: string; readonly amountBaseUnits: string;
-  readonly fiatCurrency: string; readonly fiatMinorUnits: string; readonly fiatScale: number; readonly paymentInstructions: string;
+  readonly fiatCurrency: string; readonly fiatMinorUnits: string; readonly fiatScale: number;
+  readonly canCheckPayment: boolean; readonly payment: LocalnetPayment | null;
   readonly acceptBeforeSeconds: string; readonly escrowExpirySeconds: string;
   readonly peerAcceptance: string;
   /** Display only. Neither a peer signature nor evidence of fiat receipt. */

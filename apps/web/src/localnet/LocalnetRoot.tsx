@@ -8,6 +8,7 @@ import type { LocalnetClient, LocalnetResult, LocalnetReview, LocalnetSnapshot, 
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
 import { LockedBackup } from './LockedBackup.tsx';
+import { checkDisplayText } from '../ui/trade/display-text.ts';
 import { SettlementReceipt } from './SettlementReceipt.tsx';
 import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
 import './localnet.css';
@@ -224,7 +225,6 @@ function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: 
       <dt>Peer acceptance</dt><dd>{trade.peerAcceptance}</dd>
     </dl>
     {status}
-    <h4>Private payment instructions</h4><p className="localnet-preserve" data-testid="payment-instructions">{trade.paymentInstructions}</p>
     {trade.restored && trade.chainState === 'absent' && <section aria-label="Resume saved trade">
       <p>Recheck this saved agreement before preparing a transaction. Resuming verifies the original wallet acceptances; it does not ask your peer to sign again or send a transaction.</p>
       {trade.resumption === 'ready' ? <p role="status">The original agreement has been rechecked. Each allowance or funding transaction still needs its own review and wallet confirmation.</p> : <>
@@ -235,7 +235,10 @@ function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: 
       </>}
     </section>}
     {trade.role === 'buyer' && (trade.manualRiskAcknowledged
-      ? <p className="helper">Refresh and verify that escrow is funded before following the agreed payment instructions. A chat message is not evidence of a bank payment.</p>
+      ? <div>
+        <p className="helper">Use test funds only. Check escrow again after any interruption. Chat cannot verify a payment.</p>
+        <button disabled={busy || !trade.canCheckPayment} onClick={() => { void send({ type: 'payment.check', tradeId: trade.id }); }}>Check escrow for simulated payment</button>
+      </div>
       : <p className="warning">Do not pay. This profile has no current acknowledgement of the manual settlement risks for these terms.</p>)}
     {trade.canRelease && <label className="checkbox-label"><input type="checkbox" checked={fiatReceived} onChange={event => setFiatReceived(event.target.checked)} />I checked my bank account and received the agreed fiat payment.</label>}
     {trade.tokenReadError && <p className="notice" role="status">Token allowance could not be checked. Refresh before preparing an approval or funding this trade.</p>}
@@ -308,7 +311,9 @@ export function LocalnetRoot() {
         () => generation === epoch.current && client.current === owned && owned.snapshot()?.profileId === profileId,
         prepared => owned.request(prepared));
       if (!result || generation !== epoch.current) return undefined;
-      setSnapshot(result.snapshot); if (!result.ok) setError(safeCode(result.code));
+      setSnapshot(owned.snapshot());
+      if (!result.ok) setError(typeof command !== 'function' && command.type === 'payment.check' && result.code !== 'PAYMENT_WINDOW_CLOSED'
+        ? 'PAYMENT_UNVERIFIED' : safeCode(result.code));
       return result;
     } catch { if (generation === epoch.current) setError('SERVICE_UNAVAILABLE'); return undefined; }
     finally { if (generation === epoch.current) { pendingRef.current = false; setPending(false); } }
@@ -320,7 +325,10 @@ export function LocalnetRoot() {
     <h1>Trade on your local network</h1>
     <p className="lead">Separate buyer and seller profiles, private terms, and an external wallet for every signature and transaction.</p>
     {startup && <p role="status">{startup}</p>}
-    {error === 'NEGOTIATION_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The negotiation ended here. The relay did not confirm delivery, so your peer may still see it as open.</p>
+    {error === 'PAYMENT_WINDOW_CLOSED' ? <p className="warning" role="alert">{t.paymentWindowClosed}</p>
+      : error === 'PAYMENT_UNVERIFIED' ? <p className="warning" role="alert">{t.paymentUnavailable}</p>
+      : error === 'UNSAFE_PAYMENT_TEXT' ? <p className="warning" role="alert">{t.instructionsHidden}</p>
+      : error === 'NEGOTIATION_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The negotiation ended here. The relay did not confirm delivery, so your peer may still see it as open.</p>
       : error === 'RECEIPT_UNVERIFIED' ? <p className="notice error" role="alert">{t.receiptFailed}</p>
       : error && <p className="notice error" role="alert">The operation was refused: <code>{error}</code>. Review the current profile, wallet, and trade state before trying again.</p>}
     {snapshot && config && <>
@@ -336,7 +344,14 @@ export function LocalnetRoot() {
       {unlocked && <div key={`private:${snapshot.profileId}`} data-private="localnet-profile">
         {review && <section className="panel localnet-review" role="region" aria-label="Wallet action review">
           <h2>Review: {labels[review.action]}</h2>
-          <dl className="localnet-facts">{review.fields.map((field, index) => <div key={index}><dt>{field.label}</dt><dd className="localnet-preserve">{field.value}</dd></div>)}</dl>
+          {(review.action === 'offer' || review.action === 'accept') && <p className="warning">{t.paymentSafetyReview}</p>}
+          <dl className="localnet-facts">{review.fields.map((field, index) => {
+            const checked = field.label === 'Payment instructions' ? checkDisplayText(field.value) : null;
+            return <div key={index}><dt>{field.label}</dt><dd className="localnet-preserve">
+              {checked?.ok && checked.mixedScript && <span className="notice error" role="alert">{t.mixedScript}</span>}
+              {checked && !checked.ok ? t.instructionsHidden : field.value}
+            </dd></div>;
+          })}</dl>
           <p>{review.walletRequests.length} wallet {review.walletRequests.length === 1 ? 'prompt' : 'prompts'} will follow your confirmation. Check each wallet request against these terms.</p>
           {clock >= review.expiresAtMs && <p role="alert">This review expired. Cancel it and prepare a fresh review.</p>}
           <ReviewActions key={`${review.action}:${review.id}`} review={review} busy={busy} expired={clock >= review.expiresAtMs} send={send} />
