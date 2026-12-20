@@ -66,8 +66,36 @@ async function createParty(index, store = memoryStore(), restoredPassphrase = PA
 }
 async function waitTrade(party, id, predicate) { await until(() => predicate(party.snapshot.trades.find(trade => trade.id === id)), `trade ${id} update for ${party.snapshot.publicKey}`); }
 async function review(party, command) {
-  const before = counts.signatures + counts.sends; await party.command({ type: 'review.prepare', ...command });
-  assert.equal(counts.signatures + counts.sends, before, 'preparation never prompts or sends'); const candidate = party.snapshot.review; assert.ok(candidate);
+  const before = { ...counts }, beforeMarkers = markers, start = party.external.calls.length;
+  await party.command({ type: 'review.prepare', ...command });
+  assert.deepEqual(counts, before, 'preparation never connects, signs or sends');
+  assert.equal(markers, beforeMarkers);
+  const candidate = party.snapshot.review; assert.ok(candidate);
+  if (command.action === 'approve' || command.action === 'fund') {
+    const field = label => {
+      const matches = candidate.fields.filter(row => row.label === label);
+      assert.equal(matches.length, 1, `one ${label} per ${command.action} review`);
+      return matches[0].value;
+    };
+    const calls = party.external.calls.slice(start), [request] = candidate.walletRequests;
+    assert.equal(candidate.walletRequests.length, 1);
+    assert.equal(request.method, 'eth_sendTransaction');
+    assert.deepEqual(calls.filter(call => call.method === 'eth_estimateGas').map(call => call.params), [request.params]);
+    assert.equal(calls.filter(call => call.method === 'eth_gasPrice').length, 1);
+    const [tx] = request.params;
+    assert.equal(tx.to, command.action === 'approve' ? fixture.token : fixture.escrow);
+    assert.equal(field('Transaction nonce'), BigInt(tx.nonce).toString());
+    assert.equal(field('Token contract'), fixture.token);
+    assert.equal(field('Crypto base units'), findTrade(party, command.tradeId).amountBaseUnits);
+    assert.equal(tx.value, '0x0');
+    assert.equal(field('Native value (wei)'), '0');
+    const gas = field('Estimated gas units'), price = field('Gas price (wei per gas)');
+    assert.match(gas, /^[1-9][0-9]*$/); assert.match(price, /^(0|[1-9][0-9]*)$/);
+    const fee = (BigInt(gas) * BigInt(price)).toString();
+    assert.equal(field('Estimated network fee (wei)'), fee);
+    assert.equal(field('Estimated native debit (wei)'), fee, 'token principal is separate from the ETH gas cost');
+    assert.match(field('Network fee'), /wallet/i);
+  }
   return candidate;
 }
 async function acceptTrade(seller, buyer, amount = '2500') {

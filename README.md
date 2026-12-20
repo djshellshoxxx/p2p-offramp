@@ -22,7 +22,8 @@ The following test compositions use disposable local assets only.
 
 - **EVM localnet** supports relay discovery, listing withdrawal, negotiation, pre-acceptance cancellation and rejection,
   bilateral signatures, native and exact-transfer ERC-20 funding, seller release and timeout refund.
-  The wallet reviews each transaction separately. A finalized receipt can show the execution fee,
+  Each transaction has a separate review with its nonce, native value and gas estimate when available.
+  A finalized receipt can show the execution fee,
   original deferred credit and current total credit for a recipient and asset. The total cannot identify
   a specific withdrawal. Uncertain submissions require reconciliation before another send.
   Sellers can [check a missing ERC-20 approval receipt](apps/web/README.md#recover-an-erc-20-approval)

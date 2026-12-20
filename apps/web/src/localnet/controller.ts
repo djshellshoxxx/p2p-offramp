@@ -25,6 +25,7 @@ import type { LocalnetConfig } from './config.ts';
 import type { LocalnetCommand, LocalnetPayment, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView, ManualRiskAcknowledgement, ManualRiskDisclosure } from './protocol.ts';
 import { createLocalnetRelayRoute, LOCALNET_RELAY_ENDPOINT } from './relay-route.ts';
 import { reviewedTermsRequest, reviewedTransactionRequest } from './review-requests.ts';
+import { readFeePreview, transactionFeeFields } from './fee-preview.ts';
 import { LocalnetFailure, clearVerificationInput, fail, fields, parseLocalnetCommand, parseManualRiskAcknowledgement } from './validation.ts';
 import { erc20FundingReady, nextErc20Approval, readErc20FundingState, type Erc20FundingState } from './erc20-funding.ts';
 
@@ -102,6 +103,7 @@ export class LocalnetController {
   #trades = new Map<string, Trade>(); #sessionIds = new Set<string>(); #selectedSessionId: string | null = null; #intents: readonly Intent[] = [];
   #selectedEndId: string | null = null;
   #review: Review | null = null; #epoch = 0; #sequence = 0; #busy = false; #closed = false; #dropping = false;
+  #preparing: AbortController | null = null;
   #profileIds: readonly string[] = []; #error: string | null = null; #relay = 'closed';
   #restoredProfileId: string | null = null; #restoreUncertain = false;
   #operation = new AbortController(); #idle: ReturnType<typeof setTimeout> | undefined; #deadline = 0; #lastTime = 0;
@@ -232,6 +234,11 @@ export class LocalnetController {
       return { ok: false, code: 'LOCKED', snapshot: this.snapshot() };
     }
     if (command.type === 'profile.lock') { this.#drop(); this.#error = null; this.#emit(); return { ok: true, snapshot: this.snapshot() }; }
+    if (command.type === 'review.cancel' && this.#preparing) {
+      // The active prepare owns journal cleanup. Never race it with a second lifecycle operation.
+      this.#preparing.abort(); this.#clearReview();
+      return { ok: true, snapshot: this.snapshot() };
+    }
     if (command.type === 'status') {
       const epoch = this.#epoch, checkingRestore = this.#restoreUncertain && !this.#busy;
       try {
@@ -248,6 +255,7 @@ export class LocalnetController {
       if (command.type === 'backup.verify') command.bytes.fill(0);
       return { ok: false, code: 'BUSY', snapshot: this.snapshot() };
     }
+    this.#preparing = command.type === 'review.prepare' ? new AbortController() : null;
     this.#busy = true; this.#error = null; this.#emit();
     let savedId: string | undefined;
     try {
@@ -315,7 +323,7 @@ export class LocalnetController {
           this.#sessionIds.add(command.sessionId); this.#selectedSessionId = command.sessionId; this.#selectedEndId = random(16);
         }
         else if (command.type === 'session.cancel' || command.type === 'session.reject') await this.#endSession(command);
-        else if (command.type === 'review.prepare') await this.#prepare(command);
+        else if (command.type === 'review.prepare') await this.#prepare(command, this.#preparing!.signal);
         else if (command.type === 'review.confirm') await this.#confirm(command);
         else if (command.type === 'review.cancel') await this.#cancelReview();
         else if (command.type === 'refresh') await this.#refresh();
@@ -345,7 +353,7 @@ export class LocalnetController {
       this.#busy = false; return { ok: false, code, snapshot: this.snapshot() };
     } finally {
       if (command.type === 'backup.restore' || command.type === 'backup.verify') command.bytes.fill(0);
-      this.#busy = false; this.#emit(); void this.#drain();
+      this.#preparing = null; this.#busy = false; this.#emit(); void this.#drain();
     }
   }
   /** Point-in-time evidence only. No restored profile, cached verification state or grant to spend. */
@@ -726,9 +734,11 @@ export class LocalnetController {
       this.#intents = value(await this.#journal!.list(this.#operation.signal));
     }
   }
-  async #prepare(command: Extract<LocalnetCommand, { type: 'review.prepare' }>): Promise<void> {
+  async #prepare(command: Extract<LocalnetCommand, { type: 'review.prepare' }>, cancellation: AbortSignal): Promise<void> {
     if (!this.#wallet) fail('WALLET_REQUIRED');
     await this.#cancelReview(); const epoch = this.#epoch, wallet = this.#wallet!; this.#guard(epoch);
+    if (cancellation.aborted) fail('CANCELLED');
+    if (!wallet) fail('WALLET_REQUIRED');
     let reviewed: ReviewedEvmTerms, bytes: Uint8Array | null = null, sessionId: string | null = null, prepared: PreparedEvmIntent | null = null, peerBinding: PeerAcceptanceV1 | null = null;
     let supersedes: string | null = null, approvalAmount: string | null = null;
     try {
@@ -766,10 +776,12 @@ export class LocalnetController {
         const successors = this.#intents.filter(intent => intent.binding.tradeId === command.tradeId && ['expired', 'replaced'].includes(intent.state) && !replaced.has(intent.intentId));
         if (successors.length > 1) fail('CONFLICT');
         supersedes = successors[0]?.intentId ?? null;
+        if (cancellation.aborted) fail('CANCELLED');
         prepared = value(await this.#life!.prepare({ binding: bindingOf(reviewed), action: command.action, ...canonical,
           ...(supersedes === null ? {} : { supersedes }) }, this.#operation.signal)); this.#guard(epoch);
         this.#intents = value(await this.#journal!.list(this.#operation.signal));
       }
+      if (cancellation.aborted) fail('CANCELLED');
       if (this.#wallet !== wallet) fail('LOCKED');
       const fields = [
         { label: 'Action', value: command.action }, { label: 'Wallet account', value: wallet.account }, { label: 'Chain', value: '31337' },
@@ -784,15 +796,31 @@ export class LocalnetController {
       if (approvalAmount !== null) fields.push({ label: 'Allowance spender', value: reviewed.deployment.address },
         { label: 'New allowance in base units', value: approvalAmount }, { label: 'Allowance change', value: approvalAmount === '0' ? 'Reset existing allowance to zero.' : 'Approve only this trade\'s exact principal.' });
       if (command.action === 'release') fields.push({ label: 'Bank receipt', value: 'Seller explicitly confirmed receipt in their bank account.' });
-      if (supersedes !== null) fields.push({ label: 'Supersedes reconciled intent', value: supersedes }, { label: 'Transaction nonce', value: prepared!.request.nonce });
-      const tradeId = idOf(reviewed), created = this.#mono();
+      if (supersedes !== null) fields.push({ label: 'Supersedes reconciled intent', value: supersedes });
+      const tradeId = idOf(reviewed), created = this.#mono(), expiresAtMs = this.#now() + REVIEW_MS;
+      if (prepared) {
+        const signal = AbortSignal.any([this.#operation.signal, cancellation]);
+        const assertCurrent = (): void => {
+          this.#guard(epoch);
+          if (this.#wallet !== wallet || signal.aborted) fail('CANCELLED');
+          if (this.#now() >= expiresAtMs || this.#mono() - created >= REVIEW_MS) fail('REVIEW_EXPIRED');
+        };
+        const quote = await readFeePreview({ prepared: prepared.request, signal, assertCurrent,
+          request: async input => { const send = this.#provider.request; assertCurrent(); return send.call(this.#provider, input); } });
+        assertCurrent();
+        fields.push(...transactionFeeFields(prepared.request, quote));
+      }
       const manualRisk: ManualRiskDisclosure | null = prepared && this.#trades.get(tradeId)?.manualRiskAcknowledged
         ? null : { termsHash: tradeId, role: peerBinding?.role ?? 'seller', disclosureVersion: 'manual-v1' };
-      const publicReview: LocalnetReview = { id: random(16), action: command.action, manualRisk, expiresAtMs: this.#now() + REVIEW_MS,
+      const publicReview: LocalnetReview = { id: random(16), action: command.action, manualRisk, expiresAtMs,
         monotonicExpiresAtMs: performance.timeOrigin + created + REVIEW_MS, fields,
         walletRequests: prepared ? [reviewedTransactionRequest(prepared.request)] : [reviewedTermsRequest(wallet.account, domainOf(reviewed), evmTermsFromReviewed(reviewed)),
           { method: 'eth_signTypedData_v4', params: [wallet.account, peerAcceptanceTypedData(domainOf(reviewed), peerBinding!)] }] };
       this.#review = { public: publicReview, epoch, wallet, created, bytes, sessionId, tradeId, peerBinding, prepared }; bytes = null;
+    } catch (error) {
+      // A prepared, unpublished review cannot be confirmed. Retire it through the same journal path as Cancel.
+      if (prepared && this.#current(epoch) && this.#wallet === wallet) await this.#cancelReview();
+      throw error;
     } finally { bytes?.fill(0); }
   }
   async #confirm({ reviewId, manualRisk }: Extract<LocalnetCommand, { type: 'review.confirm' }>): Promise<void> {

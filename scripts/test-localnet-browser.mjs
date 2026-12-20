@@ -52,7 +52,9 @@ async function party(index, passphrase = PASS) {
   });
   await context.routeWebSocket(url => url.href !== fixture.config.relayUrl, socket => { unexpected.push(socket.url()); socket.close(); });
   let page;
+  const preview = {};
   const provider = fixture.provider(index, { beforeSend: async request => {
+    assert.deepEqual(request, preview.reviewed, 'the exact transaction shown in the fee estimate reaches the wallet');
     const id = await profileId(page), row = await encryptedRow(page, id);
     const opened = await openEnvelope(row, passphrase, crypto);
     try {
@@ -62,8 +64,12 @@ async function party(index, passphrase = PASS) {
     } finally { disposeMaterial(opened.material); }
   } });
   await context.exposeBinding('__localnetFixtureRequest', async (_source, request) => {
-    try { return { ok: true, value: await provider.request(request) }; }
-    catch (error) { return { ok: false, code: typeof error?.code === 'number' ? error.code : 5000 }; }
+    try {
+      const value = await provider.request(request);
+      if (request.method === 'eth_estimateGas') preview.quote = { transaction: request.params[0], gas: value };
+      if (request.method === 'eth_gasPrice' && preview.quote) preview.quote.price = value;
+      return { ok: true, value };
+    } catch (error) { return { ok: false, code: typeof error?.code === 'number' ? error.code : 5000 }; }
   });
   await context.addInitScript(() => {
     if (location.pathname === '/index.html') return; // Reload the same profile without a wallet extension.
@@ -81,7 +87,7 @@ async function party(index, passphrase = PASS) {
   page = await context.newPage(); pages.add(page); page.setDefaultTimeout(30_000);
   await page.goto(origin);
   await page.getByRole('heading', { name: 'Your encrypted profile' }).waitFor();
-  return { page, context, provider, passphrase, close: async () => { pages.delete(page); await context.close(); } };
+  return { page, context, provider, passphrase, preview, close: async () => { pages.delete(page); await context.close(); } };
 }
 async function createProfile(owner) {
   await owner.page.getByLabel('New profile passphrase', { exact: true }).fill(owner.passphrase);
@@ -106,6 +112,16 @@ async function confirm(owner) {
   await owner.page.getByRole('region', { name: 'Wallet action review' }).waitFor({ state: 'hidden' });
   // Review authority is consumed before signing/submission settles; wait for the UI operation too.
   await idle(owner);
+}
+const reviewFields = owner => owner.page.getByRole('region', { name: 'Wallet action review' }).locator('dt')
+  .evaluateAll(labels => Object.fromEntries(labels.map(label => [label.textContent, label.nextElementSibling.textContent])));
+async function assertOffchainReview(owner) {
+  const fields = await reviewFields(owner);
+  assert.match(fields.Action, /^(offer|accept)$/);
+  for (const label of ['Transaction nonce', 'Native value (wei)', 'Estimated gas units', 'Gas price (wei per gas)',
+    'Estimated network fee (wei)', 'Estimated native debit (wei)', 'Network fee']) {
+    assert.equal(Object.hasOwn(fields, label), false, 'offchain signatures do not show a transaction fee estimate');
+  }
 }
 async function endAndRetake(seller, buyer, session, request, rejectedId = null) {
   const before = { ...fixture.counts }, actor = rejectedId ? buyer : seller;
@@ -134,6 +150,7 @@ async function offerTerms(seller, buyer, session, revise) {
   const offerButton = seller.page.getByRole('button', { name: 'Review terms to offer', exact: true });
   await offerButton.click();
   await seller.page.getByRole('region', { name: 'Wallet action review' }).waitFor();
+  await assertOffchainReview(seller);
   await acknowledgeManualRisk(seller, 'seller');
   if (revise) {
     assert.equal(await instructions.isEnabled(), false, 'cancel review before changing the agreed details');
@@ -143,6 +160,7 @@ async function offerTerms(seller, buyer, session, revise) {
     await instructions.fill(PAYMENT + ' revised');
     await offerButton.click();
     await acknowledgeManualRisk(seller, 'seller');
+    await assertOffchainReview(seller);
     assert.ok((await seller.page.getByRole('region', { name: 'Wallet action review' }).innerText()).includes(PAYMENT + ' revised'));
   }
   assert.equal(fixture.counts.signatures, before, 'review preparation does not open a signing prompt');
@@ -173,6 +191,7 @@ async function negotiate(seller, buyer, amount) {
   const before = fixture.counts.signatures, id = await offerTerms(seller, buyer, session, known.length === 0);
   await buyer.page.getByRole('button', { name: 'Review terms to accept', exact: true }).click();
   await acknowledgeManualRisk(buyer, 'buyer');
+  await assertOffchainReview(buyer);
   assert.equal(fixture.counts.signatures, before + 2, 'risk consent alone cannot authorize signatures');
   await confirm(buyer);
   await until(async () => await trade(seller.page, id).getByRole('button', { name: 'Review funding', exact: true }).isEnabled(), 'both wallet-to-messaging acceptances');
@@ -198,10 +217,28 @@ async function negotiate(seller, buyer, amount) {
   return id;
 }
 async function prepare(owner, id, action) {
-  const before = fixture.counts.sends;
+  const before = { ...fixture.counts };
+  owner.preview.quote = null; owner.preview.reviewed = null;
   await trade(owner.page, id).getByRole('button', { name: `Review ${action}`, exact: true }).click();
   await owner.page.getByRole('region', { name: 'Wallet action review' }).waitFor();
-  assert.equal(fixture.counts.sends, before, 'transaction preparation does not send');
+  assert.deepEqual(fixture.counts, before, 'transaction preparation does not connect, sign or send');
+  const fields = await reviewFields(owner);
+  assert.ok(owner.preview.quote, 'each transaction review obtains a fresh estimate');
+  const { transaction, gas, price } = owner.preview.quote;
+  const fee = BigInt(gas) * BigInt(price), value = BigInt(transaction.value);
+  assert.ok(BigInt(gas) > 0n);
+  assert.equal(transaction.from, owner.provider.state.account);
+  assert.equal(transaction.to, fixture.escrow);
+  assert.equal(transaction.chainId, owner.provider.state.chainId);
+  assert.equal(value, action === 'funding' ? BigInt(fields['Crypto base units']) : 0n);
+  assert.equal(fields['Transaction nonce'], BigInt(transaction.nonce).toString());
+  assert.equal(fields['Native value (wei)'], value.toString());
+  assert.equal(fields['Estimated gas units'], BigInt(gas).toString());
+  assert.equal(fields['Gas price (wei per gas)'], BigInt(price).toString());
+  assert.equal(fields['Estimated network fee (wei)'], fee.toString());
+  assert.equal(fields['Estimated native debit (wei)'], (value + fee).toString());
+  assert.match(fields['Network fee'], /wallet/i);
+  owner.preview.reviewed = transaction;
 }
 
 try {

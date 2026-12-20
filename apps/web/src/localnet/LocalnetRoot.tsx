@@ -305,7 +305,8 @@ function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: 
       <p>Token <code>{trade.approval.token}</code> · Escrow spender <code>{trade.approval.spender}</code></p>
       <p>Finalized allowance: {trade.approval.allowanceBaseUnits} base units. Available balance: {trade.approval.balanceBaseUnits} base units.</p>
       {!trade.approval.settled && <p className="helper">The latest allowance or token code differs from finalized state. Refresh after finality before continuing.</p>}
-      <p className="helper">Each allowance change has its own wallet review. An existing non-exact allowance is reset to zero first; the next approval grants only this trade's principal. Funding requires a separate review.</p>
+      <p className="helper">Each allowance change has its own wallet review. An existing non-exact allowance is reset to zero first. The next approval grants only this trade's principal. Funding requires a separate review.</p>
+      {trade.approval.allowanceBaseUnits !== '0' && <p className="helper">Ending a negotiation leaves token approvals in place. If you abandon this trade, check the token and spender above before revoking any unused allowance in your wallet.</p>}
     </section>}
     <div className="actions">
       {trade.approval && <button disabled={busy || !trade.canApprove} onClick={() => prepare('approve')}>{trade.approval.nextAmountBaseUnits === '0' ? 'Review allowance reset' : 'Review exact token allowance'}</button>}
@@ -434,6 +435,7 @@ export function LocalnetRoot() {
       : error === 'NEGOTIATION_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The negotiation ended here. The relay did not confirm delivery, so your peer may still see it as open.</p>
       : error === 'AD_WITHDRAWAL_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The offer was withdrawn in this session. The relay did not confirm the request. The offer may reappear until it expires.</p>
       : error === 'AD_UNAVAILABLE' ? <p className="notice error" role="alert">This offer changed or is no longer available. Check the current listing before trying again.</p>
+      : error === 'WRONG_CHAIN' ? <p className="notice error" role="alert"><code>WRONG_CHAIN</code>. Reconnect the original wallet on local chain 31337 and refresh. If a transaction is still marked prepared, wait for more blocks and refresh again before starting a new review.</p>
       : error === 'APPROVAL_UNVERIFIED' ? <p className="notice error" role="alert">The approval receipt could not be verified. The transaction remains uncertain. Check the original transaction in your wallet history. Do not submit another approval.</p>
       : error === 'RECEIPT_UNVERIFIED' ? <p className="notice error" role="alert">{t.receiptFailed}</p>
       : error && <p className="notice error" role="alert">The operation was refused: <code>{error}</code>. Review the current profile, wallet, and trade state before trying again.</p>}

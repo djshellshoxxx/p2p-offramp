@@ -53,6 +53,13 @@ choose **Check escrow for simulated payment** after funding. Refreshing clears
 the result. A successful check establishes escrow conditions only. The seller
 must check receipt independently before reviewing a release.
 
+On each EVM transaction review, compare the nonce, native value, estimated gas
+fee and estimated total native debit with your wallet. The estimate uses the
+prepared transaction and current gas price. It can change, and a revert can
+still cost gas. **Unknown** means the estimate is unavailable. Check the final
+fee in the wallet before signing. Token principal and allowances are separate
+from gas. Ending a negotiation leaves any unused allowance in place.
+
 ### Recover an ERC-20 approval
 
 If your wallet submitted a localnet token approval but the reply was lost, keep
