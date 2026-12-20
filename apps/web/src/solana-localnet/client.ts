@@ -109,10 +109,22 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
       if (command.type === 'review.cancel') { epoch++; reviewBlocked = true; bridge.revoke(); cancelJobs(); }
       let end = () => {};
       try {
-        if (command.type === 'wallet.connect' || command.type === 'funding.wallet.connect') end = bridge.beginConnect();
+        if (command.type === 'wallet.connect' || command.type === 'funding.wallet.connect') {
+          const connect = command;
+          const selected = connect.type === 'wallet.connect' ? snapshot?.trades.find(t => t.id === connect.tradeId)
+            : snapshot?.proposals.find(p => p.id === connect.proposalId);
+          if (selected?.manualRiskAcknowledged !== true)
+            return Promise.resolve({ ok: false, code: 'MANUAL_RISK_REQUIRED', snapshot: snapshot ?? blank() });
+          end = bridge.beginConnect();
+        }
         if (command.type === 'review.confirm') {
           if (!snapshot?.review || snapshot.review.id !== command.reviewId || reviewBlocked) throw Error();
-          try { end = bridge.beginReview(snapshot.review); }
+          const review = snapshot.review, tradeId = snapshot.wallet?.tradeId;
+          const selected = review.action === 'fund' ? snapshot.proposals.find(p => p.id === review.proposalId)
+            : snapshot.trades.find(t => t.id === tradeId);
+          if (selected?.manualRiskAcknowledged !== true)
+            return Promise.resolve({ ok: false, code: 'MANUAL_RISK_REQUIRED', snapshot });
+          try { end = bridge.beginReview(review); }
           catch (error) {
             if (snapshot.review.action !== 'fund' || (snapshot.review.expiresAtMs > Date.now() &&
                 snapshot.review.monotonicExpiresAtMs > performance.timeOrigin + performance.now())) throw error;

@@ -218,3 +218,20 @@ test('a funding rebuild passes the full captured v2 identity back to the Worker'
   ui.button('Review new funding after this definitive drop').props.onClick(); await turn();
   assert.deepEqual(JSON.parse(JSON.stringify(ui.calls.at(-1))).rebuildOf, identity);
 });
+
+test('document refuses a wallet capability for selected terms with missing risk consent', async t => {
+  const f = documentFixture(t); await f.open();
+  f.publish({ review: null, proposals: [{ ...proposalView, manualRiskAcknowledged: false }] });
+  const jobs = f.worker.posted.length;
+  const refused = await f.client.request({ type: 'funding.wallet.connect', proposalId: proposalView.id });
+  assert.equal(refused.code, 'MANUAL_RISK_REQUIRED'); assert.equal(f.worker.posted.length, jobs);
+  f.worker.emit({ kind: 'wallet.request', id: 504, request: { method: 'connect' } }); await turn();
+  assert.equal(f.worker.posted.at(-1).ok, false); assert.equal(f.connects, 0);
+  const preparing = f.client.request({ type: 'funding.prepare', proposalId: proposalView.id });
+  f.answer(f.worker.posted.at(-1).id, { review: f.review, proposals: [{ ...proposalView, manualRiskAcknowledged: false }] });
+  await preparing;
+  const denied = await f.client.request({ type: 'review.confirm', reviewId: f.review.id });
+  assert.equal(denied.code, 'MANUAL_RISK_REQUIRED');
+  f.worker.emit({ kind: 'wallet.request', id: 505, request: f.walletRequest }); await turn();
+  assert.equal(f.worker.posted.at(-1).ok, false); assert.equal(f.signs, 0);
+});

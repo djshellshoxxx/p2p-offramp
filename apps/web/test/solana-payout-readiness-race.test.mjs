@@ -1,3 +1,4 @@
+import { acknowledgeAndConnect } from '../../../scripts/lib/solana-localnet-manual-risk.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -60,7 +61,7 @@ async function setupRaceController(t, options = {}) {
     try { return readSolanaVaultRecords(opened.snapshot); } finally { disposeMaterial(opened.material); }
   };
   success(await controller.dispatch({ type: 'recovery.import', text: JSON.stringify(document), role: options.role ?? 'seller' }));
-  success(await controller.dispatch({ type: 'wallet.connect', tradeId: document.termsHash }));
+  success(await acknowledgeAndConnect(controller, { tradeId: document.termsHash }));
   return {
     env, data, config, controller, profileId, document, readVault,
     advanceNow(ms) { now += ms; },
@@ -230,7 +231,7 @@ test('unknown send outcome finalizing between recover and read (unlock & wallet.
 
       const result = trigger === 'unlock'
         ? success(await f.controller.dispatch({ type: 'profile.unlock', profileId: f.profileId, passphrase: PASS }))
-        : success(await f.controller.dispatch({ type: 'wallet.connect', tradeId: f.document.termsHash }));
+        : success(await acknowledgeAndConnect(f.controller, { tradeId: f.document.termsHash }));
       const trade = result.snapshot.trades[0];
       assert.equal(trade.state, 'refunded');
       assert.equal(trade.paidOut, false);
@@ -239,7 +240,7 @@ test('unknown send outcome finalizing between recover and read (unlock & wallet.
       if (trigger === 'wallet.connect') {
         assert.equal(trade.canPayout, true);
       } else {
-        const connected = success(await f.controller.dispatch({ type: 'wallet.connect', tradeId: f.document.termsHash }));
+        const connected = success(await acknowledgeAndConnect(f.controller, { tradeId: f.document.termsHash }));
         assert.equal(connected.snapshot.trades[0].canPayout, true);
       }
       assert.equal(f.env.cluster.sent.length, sendsAfterSubmit);
@@ -452,6 +453,16 @@ test('mounted SolanaLocalnetRoot renders Review separate payout enabled immediat
       find(render(), n => n.type === 'textarea' && n.props.id === 'solana-recovery-json').props.onChange({ target: { value: JSON.stringify(recoveryDoc) } });
       button('Verify and save recovery document').props.onClick();
       success(await flush());
+      assert.equal(button('Connect seller wallet').props.disabled, true);
+      for (let i = 0; i < 3; i++) {
+        const risk = find(render(), n => n.props?.['data-manual-risk'] === 'required');
+        const check = find(risk, n => n.type === 'input' && n.props.type === 'checkbox' && !n.props.checked);
+        assert.equal(button('Acknowledge settlement risks').props.disabled, true);
+        check.props.onChange({ target: { checked: true } });
+      }
+      button('Acknowledge settlement risks').props.onClick();
+      success(await flush());
+      assert.equal(button('Connect seller wallet').props.disabled, false);
       button('Connect seller wallet').props.onClick();
       success(await flush());
       button('Review refund').props.onClick();
@@ -528,7 +539,7 @@ for (const mode of ['forward', 'reverse']) {
     const proposalText = JSON.stringify({ format: 'p2p-offramp/solana-local-funding-proposal/v1', terms: env.terms });
     const saved = success(await controller.dispatch({ type: 'funding.proposal.import', text: proposalText }));
     const proposalId = saved.snapshot.proposals[0].id;
-    success(await controller.dispatch({ type: 'funding.wallet.connect', proposalId }));
+    success(await acknowledgeAndConnect(controller, { proposalId }));
     const prep = success(await controller.dispatch({ type: 'funding.prepare', proposalId }));
     success(await controller.dispatch({ type: 'review.confirm', reviewId: prep.snapshot.review.id }));
     const signature = env.cluster.lastSentSignature();

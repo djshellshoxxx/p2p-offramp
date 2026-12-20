@@ -1,3 +1,4 @@
+import { acknowledgeAndConnect } from '../../../scripts/lib/solana-localnet-manual-risk.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SolanaRecoveryController } from '../src/solana-localnet/controller.ts';
@@ -44,7 +45,7 @@ async function composed(t, options = {}) {
     try { return { snapshot: opened.snapshot, ...readSolanaVaultRecords(opened.snapshot) }; } finally { disposeMaterial(opened.material); }
   };
   const importTrade = async () => success(await controller.dispatch({ type: 'recovery.import', text: JSON.stringify(document), role: options.role ?? 'seller' }));
-  const connect = async () => success(await controller.dispatch({ type: 'wallet.connect', tradeId: document.termsHash }));
+  const connect = async () => success(await acknowledgeAndConnect(controller, { tradeId: document.termsHash }));
   const prepare = async (extra = {}) => success(await controller.dispatch({ type: 'review.prepare', tradeId: document.termsHash, action: 'release', fiatReceiptConfirmed: true, ...extra }));
   return { env, data, config, controller, id, document, read, importTrade, connect, prepare };
 }

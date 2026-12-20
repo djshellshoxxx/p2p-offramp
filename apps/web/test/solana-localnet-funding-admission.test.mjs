@@ -1,3 +1,4 @@
+import { acknowledgeAndConnect } from '../../../scripts/lib/solana-localnet-manual-risk.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SolanaRecoveryController } from '../src/solana-localnet/controller.ts';
@@ -167,7 +168,7 @@ test('mixed-version overflow loads valid proposal and funded recovery records an
   assert.equal((await f.save(f.proposal(9))).code, 'LIMIT_EXCEEDED');
   const exported = success(await f.controller.dispatch({ type: 'recovery.export', tradeId: f.recovery.termsHash }));
   assert.deepEqual(JSON.parse(exported.recoveryJson), f.recovery);
-  const connected = success(await f.controller.dispatch({ type: 'wallet.connect', tradeId: f.recovery.termsHash }));
+  const connected = success(await acknowledgeAndConnect(f.controller, { tradeId: f.recovery.termsHash }));
   assert.equal(connected.snapshot.trades[0].canRelease, true);
   assert.equal(f.env.walletFake.calls.sign.length, 0); assert.equal(f.env.cluster.sent.length, 0);
 });
@@ -178,7 +179,7 @@ test('finalized recovery wins over a conflicting unfunded proposal while the pro
   assert.equal(imported.snapshot.proposals[0].escrowConflict, true); assert.equal(imported.snapshot.proposals[0].recoveryRetained, false);
   success(await f.controller.dispatch({ type: 'profile.lock' })); const opened = success(await f.reopen());
   assert.equal(opened.snapshot.trades.length, 1); assert.equal(opened.snapshot.proposals[0].escrowConflict, true);
-  success(await f.controller.dispatch({ type: 'wallet.connect', tradeId: f.recovery.termsHash }));
+  success(await acknowledgeAndConnect(f.controller, { tradeId: f.recovery.termsHash }));
   const refreshed = success(await f.controller.dispatch({ type: 'refresh' }));
   assert.equal(refreshed.snapshot.trades[0].canRelease, true);
   assert.equal(refreshed.snapshot.proposals[0].escrowConflict, true);

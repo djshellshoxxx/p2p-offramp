@@ -1,3 +1,4 @@
+import { acknowledgeAndConnect, acknowledgeSolanaRisk } from '../../../scripts/lib/solana-localnet-manual-risk.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -10,7 +11,7 @@ import { readSolanaBrowserVaultRecords } from '../../../scripts/lib/solana-local
 const dispatch = (f, type, fields = {}) => f.controller.dispatch({ type, ...fields });
 const tradeId = f => f.recovery.termsHash;
 const importRecovery = (f, role) => dispatch(f, 'recovery.import', { text: JSON.stringify(f.recovery), role });
-const connectRecovery = f => dispatch(f, 'wallet.connect', { tradeId: tradeId(f) });
+const connectRecovery = f => acknowledgeAndConnect(f.controller, { tradeId: tradeId(f) });
 const prepareExit = (f, action, fields = {}) => dispatch(f, 'review.prepare', { tradeId: tradeId(f), action, ...fields });
 const prepareRelease = (f, fields) => prepareExit(f, 'release', { fiatReceiptConfirmed: true, ...fields });
 const recoveryId = f => createHash('sha256').update(`p2p-offramp/solana-local-recovery/v1\0${tradeId(f)}`).digest('hex').slice(0, 32);
@@ -22,7 +23,7 @@ async function connectedFunding(t) {
   const f = await fixture(t);
   success(await f.save({ format: 'p2p-offramp/solana-local-funding-proposal/v1', terms: f.env.terms }));
   const { id } = f.controller.snapshot().proposals[0];
-  success(await dispatch(f, 'funding.wallet.connect', { proposalId: id }));
+  success(await acknowledgeAndConnect(f.controller, { proposalId: id }));
   return { f, proposalId: id };
 }
 
@@ -237,7 +238,7 @@ test('an obsolete request for a different paired proposal preserves the current 
   assert.equal(paired.proposals.find(proposal => proposal.id === pairedId).recoveryRetained, true);
   success(await f.save(f.proposal(2)));
   const { id: proposalId } = f.controller.snapshot().proposals.find(proposal => proposal.id !== pairedId);
-  success(await dispatch(f, 'funding.wallet.connect', { proposalId }));
+  success(await acknowledgeAndConnect(f.controller, { proposalId }));
   const active = success(await dispatch(f, 'funding.prepare', { proposalId })).snapshot;
   const intent = active.proposals.find(proposal => proposal.id === proposalId).intents.find(intent => intent.state === 'prepared');
   assert.ok(intent);
@@ -331,10 +332,11 @@ test('switching to funding wallet connection cancels active recovery review and 
   success(await importRecovery(f, 'seller'));
   success(await f.save(f.proposal(2)));
   const proposalId = f.controller.snapshot().proposals[0].id;
+  await acknowledgeSolanaRisk(f.controller, { proposalId });
   success(await connectRecovery(f));
   success(await prepareRelease(f));
   assert.equal(f.controller.snapshot().trades[0].intents[0].state, 'prepared');
-  const switched = success(await dispatch(f, 'funding.wallet.connect', { proposalId })).snapshot;
+  const switched = success(await acknowledgeAndConnect(f.controller, { proposalId })).snapshot;
   assert.equal(switched.review, null);
   assert.equal(switched.trades[0].intents[0].state, 'cancelled');
   assert.equal((await readSolanaBrowserVaultRecords(await f.read())).intents[0].state, 'cancelled');

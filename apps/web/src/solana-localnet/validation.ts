@@ -1,6 +1,6 @@
 import { MAX_BACKUP_BYTES, parseIntentId, parseTradeBinding } from '../../../../packages/schemas/index.ts';
 import { dataFields } from './config.ts';
-import type { SolanaCommand, SolanaMigrationReview, SolanaRebuild } from './protocol.ts';
+import type { SolanaCommand, SolanaMigrationReview, SolanaRebuild, SolanaRiskAcknowledgement } from './protocol.ts';
 export class SolanaUiFailure extends Error {
   readonly code: string;
   constructor(code: string) { super(code); this.code = code; }
@@ -52,12 +52,23 @@ function backupBytes(input: unknown): Uint8Array {
   try { Uint8Array.prototype.set.call(copy, input); } catch { return fail(); }
   return copy;
 }
+export function parseRiskAcknowledgement(input: unknown): SolanaRiskAcknowledgement {
+  const raw = fields(input, ['termsHash', 'role', 'disclosureVersion', 'sellerWithholdingAcknowledged',
+    'railReversibilityAcknowledged', 'deadlineRiskAcknowledged']);
+  if ((raw.role !== 'seller' && raw.role !== 'buyer') || raw.disclosureVersion !== 'manual-v1' ||
+      raw.sellerWithholdingAcknowledged !== true || raw.railReversibilityAcknowledged !== true ||
+      raw.deadlineRiskAcknowledged !== true) return fail();
+  return Object.freeze({ termsHash: id(raw.termsHash), role: raw.role, disclosureVersion: 'manual-v1',
+    sellerWithholdingAcknowledged: true, railReversibilityAcknowledged: true, deadlineRiskAcknowledged: true });
+}
 export function parseSolanaCommand(input: unknown): SolanaCommand {
   if (!input || typeof input !== 'object') return fail();
   let type: unknown;
   try { type = Object.getOwnPropertyDescriptor(input, 'type')?.value; } catch { return fail(); }
   if (typeof type !== 'string') return fail();
   if (['status', 'profile.lock', 'refresh', 'review.cancel', 'backup.export'].includes(type)) { fields(input, ['type']); return { type } as SolanaCommand; }
+  if (type === 'manualRisk.acknowledge') return { type,
+    acknowledgement: parseRiskAcknowledgement(fields(input, ['type', 'acknowledgement']).acknowledgement) };
   if (type === 'journal.migration.prepare') return { type, tradeId: id(fields(input, ['type', 'tradeId']).tradeId) };
   if (type === 'journal.migration.confirm' || type === 'journal.migration.cancel')
     return { type, reviewId: shortId(fields(input, ['type', 'reviewId']).reviewId) };

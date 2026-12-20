@@ -1,3 +1,4 @@
+import { acknowledgeAndConnect } from '../../../scripts/lib/solana-localnet-manual-risk.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -12,7 +13,7 @@ const records = async f => readSolanaBrowserVaultRecords(await f.read());
 async function ready(t, options) {
   const f = await fixture(t, options); success(await f.save({ format: 'p2p-offramp/solana-local-funding-proposal/v1', terms: f.env.terms }));
   f.proposalId = f.controller.snapshot().proposals[0].id;
-  f.connect = () => f.controller.dispatch({ type: 'funding.wallet.connect', proposalId: f.proposalId });
+  f.connect = () => acknowledgeAndConnect(f.controller, { proposalId: f.proposalId });
   f.prepare = (extra = {}) => f.controller.dispatch({ type: 'funding.prepare', proposalId: f.proposalId, ...extra });
   f.confirm = review => f.controller.dispatch({ type: 'review.confirm', reviewId: review.id });
   f.refresh = () => f.controller.dispatch({ type: 'refresh' });
@@ -188,7 +189,7 @@ test('known paired buyer recovery keeps original role and encrypted payload with
   const f = await ready(t); f.env.cluster.setEscrow();
   success(await f.controller.dispatch({ type: 'recovery.import', text: JSON.stringify(f.recovery), role: 'buyer' }));
   const before = await f.read(), writes = f.data.writes; success(await f.refresh()); assert.deepEqual(await f.read(), before); assert.equal(f.data.writes, writes);
-  success(await f.controller.dispatch({ type: 'wallet.connect', tradeId: f.recovery.termsHash }));
+  success(await acknowledgeAndConnect(f.controller, { tradeId: f.recovery.termsHash }));
   assert.equal(f.controller.snapshot().trades[0].role, 'buyer'); assert.equal(f.controller.snapshot().proposals[0].walletConnected, false);
 });
 test('automatic promotion counts its existing binding once in a historical overflow inventory', async t => {
@@ -238,7 +239,7 @@ for (const [label, options] of [
   ['non-core commitment', { termsChanges: { capabilitiesHash: '00'.repeat(32) } }],
 ]) test('native funding policy refuses ' + label + ' before preparation or signing', async t => {
   const f = await fixture(t, options); success(await f.save({ format: 'p2p-offramp/solana-local-funding-proposal/v1', terms: f.env.terms }));
-  const proposalId = f.controller.snapshot().proposals[0].id, connected = await f.controller.dispatch({ type: 'funding.wallet.connect', proposalId });
+  const proposalId = f.controller.snapshot().proposals[0].id, connected = await acknowledgeAndConnect(f.controller, { proposalId });
   const result = connected.ok ? await f.controller.dispatch({ type: 'funding.prepare', proposalId }) : connected;
   assert.equal(result.ok, false); assert.equal(f.env.walletFake.calls.sign.length, 0); assert.equal(f.env.cluster.sent.length, 0);
   assert.equal((await records(f)).intents.length, 0); assert.equal((await records(f)).documents.length, 0);

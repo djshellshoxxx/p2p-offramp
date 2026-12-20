@@ -9,7 +9,13 @@ export interface SolanaMigrationReview {
   readonly binding: TradeBinding; readonly revision: number; readonly recordCount: number;
   readonly fromVersion: 1; readonly toVersion: 2; readonly requiresUpgradedReader: true;
 }
+export interface SolanaRiskAcknowledgement {
+  readonly termsHash: string; readonly role: 'seller' | 'buyer'; readonly disclosureVersion: 'manual-v1';
+  readonly sellerWithholdingAcknowledged: true; readonly railReversibilityAcknowledged: true;
+  readonly deadlineRiskAcknowledged: true;
+}
 export type SolanaCommand =
+  | { readonly type: 'manualRisk.acknowledge'; readonly acknowledgement: SolanaRiskAcknowledgement }
   | { readonly type: 'journal.migration.prepare'; readonly tradeId: string }
   | { readonly type: 'journal.migration.confirm' | 'journal.migration.cancel'; readonly reviewId: string }
   | { readonly type: 'status' | 'profile.lock' | 'refresh' | 'review.cancel' | 'backup.export' }
@@ -42,6 +48,7 @@ export interface SolanaTradeView {
   readonly amountBaseUnits: string; readonly deadlineSeconds: string; readonly escrow: string;
   readonly state: 'unverified' | 'funded' | 'released' | 'refunded'; readonly paidOut: boolean;
   readonly chainTimeSeconds: string | null; readonly restored: boolean;
+  readonly manualRiskAcknowledged: boolean;
   readonly journalVersion: 1 | 2 | null;
   readonly intents: readonly { readonly id: string; readonly identity?: SolanaReservationIdentity; readonly action: string; readonly state: string;
     readonly signature: string | null; readonly canRebuild: boolean }[];
@@ -56,6 +63,7 @@ export interface SolanaFundingProposalView {
   readonly recoveryRetained: boolean; readonly escrowConflict: boolean;
   readonly state: 'unverified' | 'absent' | 'funded' | 'released' | 'refunded';
   readonly chainTimeSeconds: string | null; readonly walletConnected: boolean;
+  readonly manualRiskAcknowledged: boolean;
   readonly journalVersion: 1 | 2 | null;
   readonly intents: readonly { readonly id: string; readonly identity?: SolanaReservationIdentity; readonly action: string; readonly state: string;
     readonly signature: string | null; readonly replacementOf: string | null }[];

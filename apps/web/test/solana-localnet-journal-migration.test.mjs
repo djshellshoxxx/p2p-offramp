@@ -1,3 +1,4 @@
+import { acknowledgeAndConnect } from '../../../scripts/lib/solana-localnet-manual-risk.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { decodeBase64url, MAX_PAYLOAD_BYTES } from '../../../packages/schemas/index.ts';
@@ -18,13 +19,13 @@ async function ready(t, action = 'fund') {
   const f = await fixture(t), tradeId = f.recovery.termsHash;
   if (action === 'fund') {
     const [{ id: proposalId }] = success(await f.save({ ...f.proposal(), terms: f.env.terms })).snapshot.proposals;
-    f.connect = () => command(f, 'funding.wallet.connect', { proposalId });
+    f.connect = () => acknowledgeAndConnect(f.controller, { proposalId });
     f.transaction = fields => command(f, 'funding.prepare', { proposalId, ...fields });
     f.view = snapshot => snapshot.proposals[0];
   } else {
     f.env.cluster.setEscrow();
     success(await f.importRecovery());
-    f.connect = () => command(f, 'wallet.connect', { tradeId });
+    f.connect = () => acknowledgeAndConnect(f.controller, { tradeId });
     f.transaction = fields => command(f, 'review.prepare', { action, tradeId, fiatReceiptConfirmed: true, ...fields });
     f.view = snapshot => snapshot.trades[0];
   }

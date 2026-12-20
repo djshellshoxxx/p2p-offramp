@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { readClock, getBalance, getAccount, decodeEscrow } from '../contracts/solana/localnet/driver.mjs';
+import { acknowledgeSolanaRiskInBrowser } from './lib/solana-localnet-manual-risk.mjs';
 import { waitSolana } from './lib/solana-localnet-fixture.mjs';
 import { startSolanaBrowserFixture, waitSolanaBrowser as until } from './lib/solana-localnet-browser-fixture.mjs';
 import { assertPayoutJournalTerminal, withSolanaPayoutDiagnostics } from './lib/solana-localnet-payout-diagnostics.mjs';
@@ -31,8 +32,42 @@ async function unlock(id, passphrase) {
   assert.equal(await fixture.page.getByLabel('Funding proposal JSON', { exact: true }).inputValue(), '', 'lock/switch clears prior profile proposal input');
 }
 async function connect(id) {
+  await acknowledgeSolanaRiskInBrowser(card(id)); await idle();
   await card(id).getByRole('button', { name: 'Connect seller wallet', exact: true }).click();
   await until(async () => await fixture.page.locator('main').getAttribute('data-wallet-trade') === id, 'explicit role wallet connection'); await idle();
+}
+async function watchAsBuyer(originalProfile, tradeId, documentBytes) {
+  const { page, chain } = fixture, passphrase = 'synthetic independent buyer read only profile';
+  const counts = () => [fixture.walletConnects, fixture.prompts.length, chain.summary.appSends.length];
+  const before = counts();
+  const lock = async () => {
+    await page.getByRole('button', { name: 'Lock profile', exact: true }).click();
+    await until(async () => await fixture.profileId() === '', 'redacted profile'); await idle();
+  };
+  await lock(); fixture.setPassphrase(passphrase);
+  await page.getByLabel('Profile passphrase', { exact: true }).fill(passphrase);
+  await page.getByRole('button', { name: 'Create recovery profile', exact: true }).click();
+  await until(async () => /^[0-9a-f]{32}$/.test(await fixture.profileId()), 'independent buyer profile'); await idle();
+  const buyer = await fixture.profileId(); assert.notEqual(buyer, originalProfile);
+  await page.getByLabel('Your role', { exact: true }).selectOption('buyer');
+  await page.getByLabel('Recovery JSON', { exact: true }).fill(documentBytes.toString('utf8'));
+  await page.getByRole('button', { name: 'Verify and save recovery document', exact: true }).click();
+  const section = card(tradeId); await section.waitFor(); await idle();
+  await section.getByRole('button', { name: 'Decline and stay read-only', exact: true }).click();
+  await refresh();
+  assert.equal(await section.getAttribute('data-chain-state'), 'funded');
+  assert.equal(await section.getAttribute('data-paid-out'), 'false');
+  assert.equal(await section.getByRole('button', { name: 'Export public recovery JSON', exact: true }).isEnabled(), true);
+  for (const name of ['Connect buyer wallet', 'Review release', 'Review refund', 'Review separate payout'])
+    assert.equal(await section.getByRole('button', { name, exact: true }).isDisabled(), true);
+  const vault = await fixture.vault();
+  assert.deepEqual(vault.documents, [{ document: chain.documents.absent, originProfileId: buyer, role: 'buyer' }]);
+  assert.equal(vault.intents.length, 0); assert.equal(vault.proposals.length, 0);
+  assert.equal(vault.snapshot.records.some(r => r.kind === 'preference'), false);
+  await lock(); await unlock(originalProfile, PASS);
+  assert.equal(await page.getByLabel('Your role', { exact: true }).inputValue(), 'seller');
+  assert.deepEqual(counts(), before);
+  return { buyer, passphrase };
 }
 async function prepare(id, action, rebuild = false, markStage = () => {}) {
   if (action === 'release') await card(id).getByRole('checkbox').check();
@@ -117,6 +152,10 @@ try {
   // Fund immediately: this existing proposal's +600 acceptance window retains the installed 300-second margin.
   const sellerBeforeFunding = await getBalance(chain.rpc, chain.seller, 'finalized');
   const buyerBeforeFunding = await getBalance(chain.rpc, chain.buyer, 'finalized');
+  await acknowledgeSolanaRiskInBrowser(proposalCard(savedProposal.record.id)); await idle();
+  assert.equal(fixture.walletConnects, connectsBeforeProposal);
+  assert.equal(fixture.prompts.length, promptsBeforeProposal);
+  assert.equal(chain.summary.appSends.length, sendsBeforeProposal);
   await proposalCard(savedProposal.record.id).getByRole('button', { name: 'Connect seller wallet', exact: true }).click();
   await until(async () => await proposalCard(savedProposal.record.id).getAttribute('data-wallet-connected') === 'true' &&
     await proposalCard(savedProposal.record.id).getAttribute('data-proposal-state') === 'absent', 'explicit seller proposal connection and finalized absence');
@@ -173,6 +212,8 @@ try {
   const fundingRevision = (await fixture.vault()).snapshot.revision;
   await noAutomaticSend(1, 1); assert.equal((await fixture.vault()).snapshot.revision, fundingRevision, 'repeated finalized observation does not rewrite recovery');
   pass('one reviewed seller funding send finalizes exact principal and rent, preserves proposal provenance and adds exportable recovery');
+  const watcher = await watchAsBuyer(originalProfile, ids.absent, fundedPublicBytes);
+  pass('a separate buyer imports the public document and watches finalized funding without consent, wallet or send');
   for (const name of ['release', 'rebuild', 'refund']) {
     await page.getByLabel('Recovery JSON', { exact: true }).fill(JSON.stringify(chain.documents[name]));
     await page.getByRole('button', { name: 'Verify and save recovery document', exact: true }).click();
@@ -357,6 +398,15 @@ try {
   assert.deepEqual(fixture.unexpected, []); assert.deepEqual(fixture.errors, []); assert.deepEqual(chain.summary.fixtureErrors, []);
   pass('real chain time opens refund; separate reviewed refund and payout return original seller principal minus actual fees');
   await page.getByRole('button', { name: 'Lock profile', exact: true }).click(); await until(async () => await fixture.profileId() === '', 'final profile lock');
+  await idle(); await unlock(watcher.buyer, watcher.passphrase);
+  assert.equal(await card(ids.absent).getAttribute('data-chain-state'), 'released');
+  assert.equal(await card(ids.absent).getAttribute('data-paid-out'), 'true');
+  assert.equal((await fixture.vault()).intents.length, 0);
+  assert.equal(chain.summary.appSends.length, 10); assert.equal(fixture.prompts.length, 11);
+  await page.getByRole('button', { name: 'Lock profile', exact: true }).click();
+  await until(async () => await fixture.profileId() === '', 'buyer profile lock'); await idle();
+  assert.deepEqual(fixture.unexpected, []); assert.deepEqual(fixture.errors, []); assert.deepEqual(chain.summary.fixtureErrors, []);
+  pass('the read-only buyer later sees finalized release and payout without a wallet prompt');
   console.log(JSON.stringify({ ok: true, kind: 'SOLANA_LOCAL_BROWSER_PROOF', checks, durationSeconds: Math.round((Date.now() - began) / 1000),
     ReleaseEnabled: 0, actualModuleWorker: true, encryptedIndexedDB: true, genesisRpcRewritten: false, clockWarped: false,
     originalProfile, freshProfile, walletConnects: fixture.walletConnects, walletPrompts: fixture.prompts, ...chain.summary,

@@ -12,6 +12,7 @@ import { openEnvelope, disposeMaterial } from '../../packages/storage/src/vault-
 import { parseSolanaLocalnetConfig, solanaLocalnetConfigDocument } from '../../apps/web/src/solana-localnet/config.ts';
 import { base58Encode } from '../../contracts/solana/vectors/derive.mjs';
 import { resolveChromiumPath } from './chromium-path.mjs';
+import { assertSolanaRiskRecord } from './solana-localnet-manual-risk.mjs';
 import { startSolanaLocalnetFixture } from './solana-localnet-fixture.mjs';
 import { assertSolanaSendMarked, assertSolanaFundingSendMarked, readSolanaBrowserVaultRecords } from './solana-localnet-send-evidence.mjs';
 
@@ -79,6 +80,7 @@ export async function startSolanaBrowserFixture() {
       assert.equal(wire.subarray(65).toString('base64'), displayedMessage, 'wallet receives exactly the message reviewed by the person');
       const stored = await vault(), matching = stored.intents.filter(record => record.state === 'prepared' && record.message === displayedMessage && record.originProfileId === stored.id);
       assert.equal(matching.length, 1, 'the reviewed intent is durable before the external wallet prompt');
+      assertSolanaRiskRecord(stored.snapshot, stored.id, matching[0].binding.tradeId, matching[0].role);
       prompts.push({ intentId: matching[0].intentId, profileId: stored.id, action: matching[0].action,
         messageSha256: createHash('sha256').update(wire.subarray(65)).digest('hex') });
       if (holdNext) { holdNext = false; await new Promise(resolve => { heldSign = { resolve }; }); heldSign = null; }

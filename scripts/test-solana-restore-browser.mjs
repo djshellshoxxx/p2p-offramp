@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { buildWeb } from '../apps/web/scripts/build.mjs';
 import { fixture, PASS as FIXTURE_PASS, success } from '../apps/web/test/solana-funding-flow-support.mjs';
+import { acknowledgeAndConnect, acknowledgeSolanaRiskInBrowser } from './lib/solana-localnet-manual-risk.mjs';
 import { readSolanaBrowserVaultRecords } from './lib/solana-localnet-send-evidence.mjs';
 import { configOption } from '../apps/web/test/solana-localnet-support.mjs';
 import { buildSolanaLocalnetContentPolicy } from '../packages/security/src/content-policy.ts';
@@ -50,7 +51,7 @@ async function migrationFixture() {
   try {
     const f = await fixture({ after(fn) { cleanup.push(fn); } });
     const [{ id: proposalId }] = success(await f.save({ ...f.proposal(), terms: f.env.terms })).snapshot.proposals;
-    success(await f.controller.dispatch({ type: 'funding.wallet.connect', proposalId }));
+    success(await acknowledgeAndConnect(f.controller, { proposalId }));
     success(await f.controller.dispatch({ type: 'funding.prepare', proposalId }));
     success(await f.controller.dispatch({ type: 'review.cancel' }));
     const bytes = success(await f.controller.dispatch({ type: 'backup.export' })).backupBytes;
@@ -219,6 +220,14 @@ export async function runSolanaRestoreBrowser() {
     const initial = await restore(migration.backup, FIXTURE_PASS, DEST, 1), sourceId = await profileId();
     await button('Review journal upgrade').click(); await button('Cancel journal upgrade').click(); await idle();
     assert.deepEqual(await encryptedRow(page, sourceId), initial.row);
+    const proposal = page.locator('[data-proposal-id]');
+    assert.equal(await button('Connect seller wallet').isDisabled(), true);
+    await proposal.getByRole('checkbox').first().check();
+    await button('Decline and stay read-only').click();
+    assert.equal(await button('Connect seller wallet').isDisabled(), true);
+    assert.deepEqual(await encryptedRow(page, sourceId), initial.row);
+    await acknowledgeSolanaRiskInBrowser(proposal); await idle();
+    assert.equal(await button('Connect seller wallet').isEnabled(), true);
     await button('Review journal upgrade').click();
     await page.getByText(/Older readers cannot open this journal/).waitFor();
     assert.equal(await button('Review funding').isDisabled(), true);
@@ -233,16 +242,18 @@ export async function runSolanaRestoreBrowser() {
     assert.deepEqual(recovered.journal, upgraded.journal);
     assert.deepEqual(await encryptedRow(page, sourceId), upgraded.row);
     assert.equal(await button('Review journal upgrade').count(), 0);
+    assert.equal(await button('Connect seller wallet').isDisabled(), true);
+    assert.equal(await proposal.locator('[data-manual-risk="required"]').count(), 1, 'fresh profile needs its own consent');
     const end = await state();
     assert.equal(end.walletRequests, 0); assert.equal(end.walletCalls, 0); assert.ok(end.buffers.every(b => b.zero));
     assert.deepEqual(end.commands.slice(observed.commands.length), ['backup.restore', 'journal.migration.prepare',
-      'journal.migration.cancel', 'journal.migration.prepare', 'journal.migration.confirm', 'backup.export',
+      'journal.migration.cancel', 'manualRisk.acknowledge', 'journal.migration.prepare', 'journal.migration.confirm', 'backup.export',
       'profile.lock', 'backup.restore']);
     assert.equal(workers.length, 1); assert.ok(workers[0].includes('/assets/solana-localnet.worker-'));
     assert.deepEqual(unexpected, []); assert.deepEqual(failures, []);
     console.log(JSON.stringify({ ok: true, kind: 'SOLANA_RESTORE_ACK_BROWSER_DIAGNOSTIC', browser: await browser.version(),
       actualEmittedApp: true, actualModuleWorker: true, encryptedIndexedDB: true, heldActualLockResponses: heldResponses,
-      explicitJournalUpgrade: true, populatedV2FreshKeyRestore: true, freshProfileAndKey: true, staleFileBufferDiscarded: true, submittedDocumentBufferDiscarded: true,
+      manualRiskAcknowledged: true, freshConsentRequiredAfterRestore: true, explicitJournalUpgrade: true, populatedV2FreshKeyRestore: true, freshProfileAndKey: true, staleFileBufferDiscarded: true, submittedDocumentBufferDiscarded: true,
       walletPrompts: 0, rpcRequests: 0, financialTransactions: 0, nativeChainQualified: false, ReleaseEnabled: 0,
       artifactSha256: createHash('sha256').update(JSON.stringify(evidence.assets)).digest('hex') }));
   } finally {

@@ -21,12 +21,14 @@ export function SolanaLocalnetRoot() {
   const [passphrase, setPassphrase] = useState(''), [profile, setProfile] = useState('');
   const [proposal, setProposal] = useState(''), [recovery, setRecovery] = useState(''), [role, setRole] = useState<'seller' | 'buyer'>('seller');
   const [backup, setBackup] = useState<Uint8Array | null>(null), [sourcePass, setSourcePass] = useState(''), [newPass, setNewPass] = useState('');
+  const walletScope = useRef<string | null>(null);
+  const [riskChecks, setRiskChecks] = useState<Record<string, boolean>>({});
   const [received, setReceived] = useState<Record<string, boolean>>({}), [topUp, setTopUp] = useState<Record<string, string>>({});
   const busy = pending || snapshot?.phase === 'working', open = !!snapshot?.profileId;
   const clearPrivate = () => {
     inputEpoch.current++; backupBytes.current?.fill(0); backupBytes.current = null;
     if (backupInput.current) backupInput.current.value = '';
-    setPassphrase(''); setSourcePass(''); setNewPass(''); setReceived({}); setProposal(''); setRecovery(''); setBackup(null); setTopUp({});
+    setPassphrase(''); setSourcePass(''); setNewPass(''); setRiskChecks({}); setReceived({}); setProposal(''); setRecovery(''); setRole('seller'); setBackup(null); setTopUp({});
   };
   async function request(command: SolanaCommand) {
     const owned = client.current, interrupts = command.type === 'profile.lock' || command.type === 'review.cancel';
@@ -89,7 +91,9 @@ export function SolanaLocalnetRoot() {
       const created = createSolanaRecoveryClient(config, selected.wallet); client.current = created;
       created.subscribe(next => { if (active.current) {
         if (next.profileId === null || next.profileId !== observedProfile.current) clearPrivate();
-        observedProfile.current = next.profileId; setSnapshot(next);
+        const scope = next.wallet ? next.wallet.tradeId + ':' + next.wallet.address : null;
+        if (scope !== walletScope.current) { setReceived({}); setRiskChecks({}); }
+        walletScope.current = scope; observedProfile.current = next.profileId; setSnapshot(next);
       } });
       await request({ type: 'status' });
     } catch { setError('This wallet does not support localnet sign-only transactions and change notifications.'); }
@@ -101,8 +105,45 @@ export function SolanaLocalnetRoot() {
       ...(action === 'payout' ? { maxRentTopUpLamports: topUp[trade.id] ?? '0' } : {}),
       ...(rebuildOf ? { rebuildOf } : {}) });
   }
+  const message = error ?? snapshot?.error;
   const migration = snapshot?.migrationReview;
   const blocked = busy || !!migration;
+  function manualRisk(termsHash: string, role: 'seller' | 'buyer', acknowledged: boolean) {
+    const key = role + ':' + termsHash + ':';
+    const withholding = riskChecks[key + 'withholding'] === true;
+    const reversal = riskChecks[key + 'reversal'] === true;
+    const deadline = riskChecks[key + 'deadline'] === true;
+    const check = (name: string, label: string) => <label className="solana-check">
+      <input type="checkbox" checked={riskChecks[key + name] === true} disabled={blocked || !!snapshot?.review}
+        onChange={event => setRiskChecks({ ...riskChecks, [key + name]: event.target.checked })} />{label}
+    </label>;
+    return <div className="solana-risk" data-manual-risk={acknowledged ? 'acknowledged' : 'required'}>
+      <h3>Manual settlement risks for the {role}</h3>
+      <p>The seller funds SOL. The buyer sends fiat outside escrow and may lose it if the seller withholds release.
+        No operator can force release or return the fiat.</p>
+      <p>Only the seller can release before expiry. The seller must independently check the correct fiat amount,
+        beneficiary and payment status. A payment may still be reversed after apparent receipt.</p>
+      <p>At expiry anyone can refund an undecided escrow to the original seller only. After a decision,
+        a separate payout transfers the SOL to the fixed recipient.</p>
+      {acknowledged ? <p>Risks acknowledged for these terms. This does not verify payment or peer acceptance.</p> :
+        <fieldset><legend>Before connecting a wallet, acknowledge each risk for these terms</legend>
+          {check('withholding', 'I understand the buyer can lose fiat if the seller withholds release.')}
+          {check('reversal', 'I understand fiat payments can be reversed after receipt.')}
+          {check('deadline', 'I understand the seller alone can release before expiry and refunds go only to the seller.')}
+          <div className="solana-actions">
+            <button disabled={blocked || !!snapshot?.review || !withholding || !reversal || !deadline}
+              onClick={() => {
+                if (pendingRequest.current || !withholding || !reversal || !deadline) return;
+                setRiskChecks({});
+                void request({ type: 'manualRisk.acknowledge', acknowledgement: { termsHash, role,
+                  disclosureVersion: 'manual-v1', sellerWithholdingAcknowledged: withholding,
+                  railReversibilityAcknowledged: reversal, deadlineRiskAcknowledged: deadline } });
+              }}>Acknowledge settlement risks</button>
+            <button disabled={blocked} onClick={() => setRiskChecks({})}>Decline and stay read-only</button>
+          </div>
+        </fieldset>}
+    </div>;
+  }
   function journal(tradeId: string, version: 1 | 2 | null) {
     if (!version) return null;
     return <div data-journal-version={version}>
@@ -174,9 +215,11 @@ export function SolanaLocalnetRoot() {
           ['Seller nonce', proposal.terms.sellerNonce], ['Revision', proposal.terms.revision], ['Principal (lamports)', proposal.terms.amountBaseUnits],
           ['Acceptance deadline (chain seconds)', proposal.terms.acceptBeforeSeconds], ['Escrow expiry (chain seconds)', proposal.terms.escrowExpirySeconds],
         ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+      {proposal.bindingStatus === 'available' && !proposal.recoveryRetained && !proposal.escrowConflict &&
+        manualRisk(proposal.binding.tradeId, 'seller', proposal.manualRiskAcknowledged)}
       {proposal.bindingStatus === 'available' && !proposal.recoveryRetained && !proposal.escrowConflict && <div className="solana-actions">
-        <button disabled={blocked} onClick={() => void request({ type: 'funding.wallet.connect', proposalId: proposal.id })}>Connect seller wallet</button>
-        <button disabled={blocked || !proposal.walletConnected || proposal.state !== 'absent' ||
+        <button disabled={blocked || !proposal.manualRiskAcknowledged} onClick={() => void request({ type: 'funding.wallet.connect', proposalId: proposal.id })}>Connect seller wallet</button>
+        <button disabled={blocked || !proposal.manualRiskAcknowledged || !proposal.walletConnected || proposal.state !== 'absent' ||
           proposal.intents.some(intent => !['finalized', 'failed', 'dropped', 'cancelled'].includes(intent.state)) ||
           proposal.intents.some(intent => intent.action === 'fund' && intent.state === 'dropped' && !proposal.intents.some(next => next.replacementOf === intent.id))}
           onClick={() => void request({ type: 'funding.prepare', proposalId: proposal.id })}>Review funding</button>
@@ -186,7 +229,7 @@ export function SolanaLocalnetRoot() {
       <ul>{proposal.intents.map(intent => <li key={intent.id}>{intent.action}: {intent.state} {intent.signature && <code>{intent.signature}</code>}
         {intent.action === 'fund' && intent.state === 'dropped' && !proposal.intents.some(next => next.replacementOf === intent.id) &&
           proposal.bindingStatus === 'available' && !proposal.recoveryRetained && !proposal.escrowConflict &&
-          <button disabled={blocked || !proposal.walletConnected || proposal.state !== 'absent' ||
+          <button disabled={blocked || !proposal.manualRiskAcknowledged || !proposal.walletConnected || proposal.state !== 'absent' ||
             proposal.intents.some(record => !['finalized', 'failed', 'dropped', 'cancelled'].includes(record.state))}
             onClick={() => void request({ type: 'funding.prepare', proposalId: proposal.id, rebuildOf: intent.identity ?? intent.id })}>Review new funding after this definitive drop</button>}
       </li>)}</ul>
@@ -204,16 +247,17 @@ export function SolanaLocalnetRoot() {
       {trade.restored && <p>Recovered into this fresh profile. Original transaction provenance is preserved.</p>}
       <button disabled={blocked} onClick={() => void request({ type: 'recovery.export', tradeId: trade.id })}>Export public recovery JSON</button>
       <p>Public file: original trade terms, wallet addresses and deployment identity. Keep an encrypted backup for your private profile and transaction journal.</p>
-      <button disabled={blocked} onClick={() => void request({ type: 'wallet.connect', tradeId: trade.id })}>Connect {trade.role} wallet</button>
-      {trade.role === 'seller' && <label className="solana-check"><input type="checkbox" checked={received[trade.id] === true} onChange={e => setReceived({ ...received, [trade.id]: e.target.checked })} />I checked my bank account and received the agreed fiat payment.</label>}
-      <div className="solana-actions"><button disabled={blocked || !trade.canRelease || !received[trade.id]} onClick={() => void prepare(trade, 'release')}>Review release</button>
-        <button disabled={blocked || !trade.canRefund} onClick={() => void prepare(trade, 'refund')}>Review refund</button>
-        <button disabled={blocked || !trade.canPayout} onClick={() => void prepare(trade, 'payout')}>Review separate payout</button></div>
+      {manualRisk(trade.id, trade.role, trade.manualRiskAcknowledged)}
+      <button disabled={blocked || !trade.manualRiskAcknowledged} onClick={() => void request({ type: 'wallet.connect', tradeId: trade.id })}>Connect {trade.role} wallet</button>
+      {trade.role === 'seller' && <label className="solana-check"><input type="checkbox" disabled={blocked || !trade.manualRiskAcknowledged || snapshot.wallet?.tradeId !== trade.id} checked={received[trade.id] === true} onChange={e => setReceived({ ...received, [trade.id]: e.target.checked })} />I checked my bank account and received the agreed fiat payment.</label>}
+      <div className="solana-actions"><button disabled={blocked || !trade.manualRiskAcknowledged || !trade.canRelease || !received[trade.id]} onClick={() => void prepare(trade, 'release')}>Review release</button>
+        <button disabled={blocked || !trade.manualRiskAcknowledged || !trade.canRefund} onClick={() => void prepare(trade, 'refund')}>Review refund</button>
+        <button disabled={blocked || !trade.manualRiskAcknowledged || !trade.canPayout} onClick={() => void prepare(trade, 'payout')}>Review separate payout</button></div>
       {trade.rentTopUpLamports !== null && <label>Maximum rent top-up (lamports; required: {trade.rentTopUpLamports})<input value={topUp[trade.id] ?? '0'} inputMode="numeric" onChange={e => setTopUp({ ...topUp, [trade.id]: e.target.value })} /></label>}
       {trade.payoutBlockedBy.length > 0 && <p>Payout condition: {trade.payoutBlockedBy.join(', ')}</p>}
       {journal(trade.id, trade.journalVersion)}
       <ul>{trade.intents.map(intent => <li key={intent.id}>{intent.action}: {intent.state} {intent.signature && <code>{intent.signature}</code>}
-        {intent.canRebuild === true && intent.state === 'dropped' && ['release', 'refund', 'payout'].includes(intent.action) && <button disabled={blocked || (intent.action === 'release' && !received[trade.id])}
+        {intent.canRebuild === true && intent.state === 'dropped' && ['release', 'refund', 'payout'].includes(intent.action) && <button disabled={blocked || !trade.manualRiskAcknowledged || (intent.action === 'release' && !received[trade.id])}
           onClick={() => void prepare(trade, intent.action as RecoveryAction, intent.identity ?? intent.id)}>Review a new {intent.action} after this definitive drop</button>}</li>)}</ul>
     </section>)}
     {snapshot?.review && <section aria-labelledby="solana-review-title" data-review-id={snapshot.review.id}><h2 id="solana-review-title">Review this exact transaction</h2>
@@ -221,6 +265,8 @@ export function SolanaLocalnetRoot() {
       <p>Your wallet signs only this message. The client records the transaction signature before one broadcast attempt.</p>
       <button disabled={busy} onClick={() => void request({ type: 'review.confirm', reviewId: snapshot.review!.id })}>Confirm and sign in wallet</button>
       <button onClick={() => void request({ type: 'review.cancel' })}>Cancel transaction review</button></section>}
-    {(error || snapshot?.error) && <p role="alert">{error ?? snapshot?.error}</p>}
+    {message && <p role="alert">{message === 'MANUAL_RISK_CONFLICT'
+      ? 'An incompatible local record prevents acknowledgement. Export an encrypted backup, then restore it with a fresh key to acknowledge these terms in a new profile.'
+      : message === 'MANUAL_RISK_REQUIRED' ? 'Acknowledge the settlement risks for these terms before connecting a wallet.' : message}</p>}
   </main>;
 }

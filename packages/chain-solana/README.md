@@ -37,6 +37,14 @@ The local-validator browser calls this projection for an imported native SOL sel
 The Worker retains the prepared handle and the browser presents its fields for explicit confirmation.
 Browser funding of SPL assets remains outside this profile.
 
+The local browser keeps G17 acknowledgement separate from peer acceptance, fiat receipt and the exact
+transaction review. Before connecting a wallet, the user acknowledges withholding, reversal and deadline
+risks. The Worker saves the three acknowledgements and local time as an encrypted preference bound to
+the profile, role, terms hash and `manual-v1` disclosure. A fresh-key restore needs its own acknowledgement.
+A buyer can import the original public recovery document, refresh finalized state and export the document
+without acknowledging or connecting a wallet. A seller must still confirm actual fiat receipt separately
+before reviewing a release.
+
 ## Explicit prepared funding (generation 32)
 
 The native client in `src/compose.ts` adds a separate
@@ -56,7 +64,7 @@ excludes this native package.
 Funding options are captured synchronously as plain own data properties before
 any queued or asynchronous work. Only `sellerTokenAccount` and `rebuildOf` are
 accepted. A supplied SPL source address must be a canonical 32-byte base58 key;
-an explicit replacement must be an existing-format intent ID. Unknown, symbol,
+an explicit replacement must use the v1 intent ID or the complete v2 reservation identity. Unknown, symbol,
 accessor and non-plain fields are refused without evaluating field getters.
 Later caller mutation cannot alter the retained planner or reviewed bytes.
 The existing planner chooses the default SPL source ATA when no override is

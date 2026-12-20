@@ -10,7 +10,7 @@ const body = source.slice(source.indexOf('function download')).replace('export f
 const emitted = (await transformWithOxc(body, 'SolanaLocalnetRoot.tsx', { lang: 'tsx', jsx: { runtime: 'classic', pragma: 'jsx' } })).code;
 const PROFILE = 'a'.repeat(32), TRADE = 'b'.repeat(64), PUBLIC_JSON = '{"format":"ordinary-public-recovery-fixture"}\n';
 const terms = makeTerms(), proposalText = JSON.stringify({ format: 'p2p-offramp/solana-local-funding-proposal/v1', terms });
-const proposalView = { id: 'd'.repeat(32), binding: { chain: 'solana', networkId: 'local', deploymentId: 'original', tradeId: TRADE }, terms, escrow: 'original-escrow', restored: true, bindingStatus: 'configuration-mismatch', recoveryRetained: true, escrowConflict: true, state: 'unverified', chainTimeSeconds: null, walletConnected: false, intents: [] };
+const proposalView = { manualRiskAcknowledged: true, id: 'd'.repeat(32), binding: { chain: 'solana', networkId: 'local', deploymentId: 'original', tradeId: TRADE }, terms, escrow: 'original-escrow', restored: true, bindingStatus: 'configuration-mismatch', recoveryRetained: true, escrowConflict: true, state: 'unverified', chainTimeSeconds: null, walletConnected: false, intents: [] };
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 const nodes = (node, predicate) => Array.isArray(node) ? node.flatMap(child => nodes(child, predicate)) :
   !node || typeof node !== 'object' ? [] : [...(predicate(node) ? [node] : []), ...nodes(node.props?.children, predicate)];
@@ -22,7 +22,7 @@ async function mounted(t, initialProposal = {}) {
   const states = [], refs = [], effects = [], calls = [], downloads = [], blobs = [];
   let stateAt = 0, refAt = 0, effectAt = 0, live = true, listener, held;
   let snapshot = { version: 1, phase: 'ready', profileIds: [PROFILE], profileId: PROFILE, wallet: null, review: null, error: null, proposals: [{ ...proposalView, bindingStatus: 'available', recoveryRetained: false, escrowConflict: false, state: 'absent', walletConnected: true, ...initialProposal }], tradeCapacity: { used: 1, limit: 8 },
-    trades: [{ id: TRADE, role: 'seller', seller: 'public-seller', buyer: 'public-buyer', amountBaseUnits: '100',
+    trades: [{ id: TRADE, manualRiskAcknowledged: true, role: 'seller', seller: 'public-seller', buyer: 'public-buyer', amountBaseUnits: '100',
       deadlineSeconds: '2000', escrow: 'public-escrow', state: 'funded', paidOut: false, chainTimeSeconds: '1000',
       restored: false, intents: [], payoutBlockedBy: [], rentTopUpLamports: null, canRelease: false, canRefund: false, canPayout: false }] };
   const client = { snapshot: () => snapshot, subscribe(fn) { listener = fn; fn(snapshot); return () => {}; }, dispose() {},
