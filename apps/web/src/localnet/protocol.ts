@@ -71,6 +71,7 @@ export interface LocalnetTradeView {
   /** Display only: observation younger than the controller's 60 s action window, and the finalized anchor's timestamp. */
   readonly chainFresh: boolean; readonly chainTimeSeconds: string | null;
   readonly intents: readonly { readonly id: string; readonly action: string; readonly state: string; readonly hash: string | null }[];
+  readonly chatUnavailable: boolean;
   readonly chat: readonly { readonly id: string; readonly direction: 'inbound' | 'outbound'; readonly text: string; readonly createdAt: number }[];
   readonly approval: { readonly token: string; readonly spender: string; readonly allowanceBaseUnits: string;
     readonly balanceBaseUnits: string; readonly settled: boolean; readonly nextAmountBaseUnits: string | null } | null;

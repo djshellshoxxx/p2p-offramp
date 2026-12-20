@@ -70,7 +70,7 @@ interface Trade {
   observedAnchor?: LiveAnchor;
   checkedReceipt?: { anchor: LiveAnchor; view: NonNullable<LocalnetTradeView['settlement']> };
   settlement?: LocalnetTradeView['settlement']; tokenReadError: boolean; chat: DurableTradeChat;
-  messages: LocalnetTradeView['chat'];
+  messages: LocalnetTradeView['chat'] | null;
 }
 interface Review {
   readonly public: LocalnetReview; readonly epoch: number; readonly wallet: WalletSession; readonly created: number;
@@ -173,7 +173,7 @@ export class LocalnetController {
         canResume: trade.restored && trade.sessionId === null && ownWallet && fresh && clear && fundingWindow && trade.state === 'absent',
         settlement: trade.settlement ?? null, chainState: trade.state, chainObservedAtMs: trade.observedAt, chainFresh: fresh, chainTimeSeconds: trade.chainTimestamp,
         intents: intents.map(intent => ({ id: intent.intentId, action: intent.action, state: intent.state, hash: intent.submission.chain === 'evm' ? intent.submission.hash : null })),
-        chat: trade.messages,
+        chat: trade.messages ?? [], chatUnavailable: trade.messages === null,
         approval, tokenReadError: trade.tokenReadError, canApprove: admission && approval !== null && approval.nextAmountBaseUnits !== null,
         canFund: admission && (r.asset.kind === 'native' || trade.tokenState !== null && erc20FundingReady(r.amountBaseUnits, trade.tokenState)),
         canRelease: seller && fresh && clear && trade.state === 'funded' && trade.chainTimestamp !== null && BigInt(trade.chainTimestamp) < BigInt(r.escrowExpirySeconds),
@@ -820,11 +820,22 @@ export class LocalnetController {
       }
     }
     this.#intents = value(await this.#journal!.list(this.#operation.signal));
+    // G20: finish all native observations before reading optional, locally stored chat proofs.
+    for (const trade of this.#trades.values()) { await this.#observe(trade); this.#guard(epoch); }
     for (const trade of this.#trades.values()) {
-      await this.#observe(trade); this.#guard(epoch);
       if (trade.sessionId) { trade.acceptance = value(await this.#exchange!.acceptanceStatus(trade.sessionId, 'display', this.#operation.signal)).state; this.#guard(epoch); }
-      const history = value(await trade.chat.list(this.#secret!, this.#operation.signal)); this.#guard(epoch);
-      trade.messages = history.messages.map(item => ({ id: item.message.messageId, direction: item.direction, text: item.message.body, createdAt: item.message.createdAt }));
+    }
+    for (const trade of this.#trades.values()) {
+      const history = await trade.chat.list(this.#secret!, this.#operation.signal); this.#guard(epoch);
+      if (!history.ok) {
+        const code = history.error.code;
+        if (!['UNSUPPORTED_VERSION', 'UNSUPPORTED_PROVIDER', 'INTEGRITY_FAILURE', 'UNAUTHORIZED', 'INVALID_INPUT'].includes(code)) fail(code);
+        // A damaged persisted wrap and a malformed storage response can both report INVALID_INPUT.
+        if (code === 'INVALID_INPUT') { value(await this.#vault.assertFresh(this.#session!.sessionId, this.#operation.signal)); this.#guard(epoch); }
+        trade.messages = null;
+        continue;
+      }
+      trade.messages = history.value.messages.map(item => ({ id: item.message.messageId, direction: item.direction, text: item.message.body, createdAt: item.message.createdAt }));
     }
   }
   async #sendChat(tradeId: string, text: string): Promise<void> {

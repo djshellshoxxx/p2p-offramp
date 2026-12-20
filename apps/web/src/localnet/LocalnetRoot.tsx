@@ -252,11 +252,13 @@ function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: 
     </div>
     {trade.intents.length > 0 && <details><summary>Transaction recovery status</summary><ul>{trade.intents.map(intent => <li key={intent.id}>{intent.action} · {intent.state}{intent.hash && <> · <code>{intent.hash}</code></>}</li>)}</ul><p className="helper">An uncertain submission must be reconciled before another transaction can be prepared.</p></details>}
     <h4>Encrypted trade messages</h4>
-    <ol className="localnet-messages" aria-label="Trade messages">{trade.chat.map(message => <li key={message.id}><strong>{message.direction === 'outbound' ? 'You' : 'Peer'}:</strong> <span className="localnet-preserve">{message.text}</span></li>)}</ol>
-    <form onSubmit={event => { event.preventDefault(); const body = text; setText(''); void send({ type: 'chat.send', tradeId: trade.id, text: body }); }}>
-      <label htmlFor={`chat-${trade.id}`}>Message to peer</label><textarea id={`chat-${trade.id}`} rows={2} maxLength={4000} required value={text} onChange={event => setText(event.target.value)} />
-      <div className="actions"><button disabled={busy || !text.trim()} type="submit">Send encrypted message</button></div>
-    </form>
+    {trade.chatUnavailable ? <p className="notice" role="status">Encrypted chat history is unavailable. Refresh to try again. See the escrow status above for release or refund options.</p> : <>
+      <ol className="localnet-messages" aria-label="Trade messages">{trade.chat.map(message => <li key={message.id}><strong>{message.direction === 'outbound' ? 'You' : 'Peer'}:</strong> <span className="localnet-preserve">{message.text}</span></li>)}</ol>
+      <form onSubmit={event => { event.preventDefault(); const body = text; setText(''); void send({ type: 'chat.send', tradeId: trade.id, text: body }); }}>
+        <label htmlFor={`chat-${trade.id}`}>Message to peer</label><textarea id={`chat-${trade.id}`} rows={2} maxLength={4000} required value={text} onChange={event => setText(event.target.value)} />
+        <div className="actions"><button disabled={busy || !text.trim()} type="submit">Send encrypted message</button></div>
+      </form>
+    </>}
   </article>;
 }
 

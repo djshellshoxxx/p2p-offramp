@@ -62,5 +62,11 @@ test('saved-trade UI requires an explicit resume action followed by a separate t
   assert.equal(box(restored).props.checked, false, 'restored release eligibility requires a fresh bank check');
   assert.equal(button(restored, 'Review release').props.disabled, true);
   assert.equal(draft(restored).props.value, 'My private unsent message');
+  const noChat = render({ chainState: 'funded', canRefund: true, chatUnavailable: true });
+  assert.match(JSON.stringify(noChat), /Encrypted chat history is unavailable/);
+  assert.doesNotMatch(JSON.stringify(noChat), /My private unsent message/);
+  assert.equal(draft(noChat), undefined);
+  assert.equal(button(noChat, 'Send encrypted message'), undefined);
+  assert.equal(button(noChat, 'Review refund').props.disabled, false);
   assert.equal(calls.length, 2, 'wallet changes cannot send or prepare a transaction');
 });
