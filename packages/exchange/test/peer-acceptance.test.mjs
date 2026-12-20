@@ -262,6 +262,39 @@ test('cancel and reject durably tombstone the termsHash before the state changes
   const y = await world(), tid = await toTaken(y); ok(await y.buyer.ex.cancel(tid, 'withdrawn', y.buyer.secret));
   assert.equal(y.buyer.ports.calls.length, 0);
 });
+test('delayed pre-offer cancellations cannot withdraw reviewed terms after the same buyer retakes an ad', async () => {
+  const w = await world(), first = await toTaken(w);
+  ok(w.seller.ex.select(first));
+  // Both peers cancel locally, but neither encrypted envelope reaches its recipient yet.
+  const oldBuyer = ok(await w.buyer.ex.cancel(first, 'withdrawn', w.buyer.secret));
+  const oldSeller = ok(await w.seller.ex.cancel(first, 'withdrawn', w.seller.secret));
+  const fresh = await toOffered(w, { selected: true });
+  assert.equal(fresh.id, first, 'session IDs are reused by this pair');
+  for (const [receiver, delayed] of [[w.buyer, oldSeller], [w.seller, oldBuyer]]) {
+    const calls = receiver.ports.calls.length;
+    fail(await receiver.ex.receive(delayed.recipientWrap, receiver.secret), 'HASH_MISMATCH');
+    assert.equal(receiver.ports.calls.length, calls, 'no tombstone write or verification');
+    assert.equal(receiver.ex.session(fresh.id).state, 'offered');
+    assert.equal(receiver.ex.session(fresh.id).terms.hash, fresh.statement.termsHash);
+    assert.equal(receiver.ports.tombstones.size, 0);
+  }
+  // A cancellation bound to these exact terms still withdraws them on both sides.
+  const current = ok(await w.buyer.ex.cancel(fresh.id, 'withdrawn', w.buyer.secret));
+  assert.equal(ok(await w.seller.ex.receive(current.recipientWrap, w.seller.secret)).state, 'cancelled');
+  for (const peer of [w.buyer, w.seller]) assert.deepEqual([...peer.ports.tombstones], [fresh.statement.termsHash]);
+});
+test('a pre-offer cancel crossing an offer neither withdraws unknown terms nor authorizes funding', async () => {
+  const w = await world(), id = await toTaken(w), bytes = termsBytes();
+  const cancel = ok(await w.buyer.ex.cancel(id, 'withdrawn', w.buyer.secret));
+  const statement = ok(await w.seller.ex.acceptanceStatement(id, bytes, String(NOW + 5000)));
+  const offer = ok(await w.seller.ex.offerWithAcceptance(id, bytes, wire(statement), w.seller.secret));
+  fail(await w.seller.ex.receive(cancel.recipientWrap, w.seller.secret), 'HASH_MISMATCH');
+  fail(await w.buyer.ex.receive(offer.recipientWrap, w.buyer.secret), 'OUT_OF_ORDER');
+  assert.equal(w.buyer.ex.session(id).state, 'cancelled');
+  assert.equal(w.seller.ex.session(id).state, 'offered');
+  assert.equal(w.seller.ports.tombstones.size, 0);
+  fail(await w.seller.ex.acceptanceStatus(id, 'fund'), 'OUT_OF_ORDER');
+});
 test('cancellation races: a cancel and an acceptance in flight together never leave a valid-looking acceptance', async () => {
   // Order 1: the seller's tombstone lands first; the buyer's accept is then refused by the seller's ledger.
   {

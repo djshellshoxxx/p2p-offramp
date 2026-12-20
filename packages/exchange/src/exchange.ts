@@ -1104,9 +1104,10 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
               if (session.history) session.history.accept = Object.freeze({ type: 'terms-accept', admittedAtSeconds: still.value, wrap: receivedWrap });
             }
           }
-        } else if (session.terms !== null && env.termsHash !== null && env.termsHash !== session.terms.hash) return bad('HASH_MISMATCH');
-        else if (session.terms === null && env.termsHash !== null) return bad('HASH_MISMATCH');
-        else {
+        } else {
+          // An ad and buyer can negotiate again under the same session ID. A delayed pre-offer
+          // cancellation (null hash) must never tombstone terms the sender did not identify.
+          if (env.termsHash !== (session.terms?.hash ?? null)) return bad('HASH_MISMATCH');
           const ready = readyToCommit(session, expectedState, rumor.id, expires); if (!ready.ok) return ready;
           if (d1 !== null && session.terms !== null) {
             // An authenticated cancel of reviewed terms is durably tombstoned before the session changes.
