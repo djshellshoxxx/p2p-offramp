@@ -92,6 +92,7 @@ export type LocalnetResult =
   | { readonly ok: false; readonly code: string; readonly snapshot: LocalnetSnapshot };
 
 export interface LocalnetClient {
+  readonly walletAvailable: boolean;
   request(command: LocalnetCommand): Promise<LocalnetResult>;
   subscribe(listener: (snapshot: LocalnetSnapshot) => void): () => void;
   snapshot(): LocalnetSnapshot | null;

@@ -8,15 +8,46 @@ export interface LocalnetClientOptions {
   readonly createWorker?: () => Pick<Worker, 'postMessage' | 'addEventListener' | 'removeEventListener' | 'terminate'>;
   readonly lifecycle?: boolean;
 }
+/** A provider without all invalidation subscriptions cannot authorize any operation. */
+function attachWallet(provider: Eip1193Provider | null, post: (message: LocalnetWorkerInput) => void) {
+  if (!provider) return null;
+  const bridge = createLocalnetWalletBridge(provider);
+  const registered: Array<[string, (...args: unknown[]) => void]> = [];
+  let listening = false;
+  const dispose = () => {
+    listening = false;
+    bridge.dispose();
+    for (const [name, listener] of registered) {
+      try { provider.removeListener!(name, listener); } catch { /* Retained callbacks are inert. */ }
+    }
+    registered.length = 0;
+  };
+  try {
+    if (typeof provider.request !== 'function' || typeof provider.on !== 'function' || typeof provider.removeListener !== 'function') {
+      dispose(); return null;
+    }
+    for (const event of ['accountsChanged', 'chainChanged', 'disconnect'] as const) {
+      const listener = (...values: unknown[]) => {
+        if (!listening) return;
+        bridge.revoke(); post({ kind: 'wallet.event', event, value: values[0] ?? null });
+      };
+      registered.push([event, listener]);
+      provider.on(event, listener);
+    }
+    listening = true;
+    return { bridge, dispose };
+  } catch { dispose(); return null; }
+}
+
 export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Provider | null, options: LocalnetClientOptions = {}): LocalnetClient {
-  if (config.ReleaseEnabled !== 0 || config.network.chainIdentity !== '31337' ||
-      provider !== null && (typeof provider.request !== 'function' || typeof provider.on !== 'function' || typeof provider.removeListener !== 'function')) throw new Error('LOCALNET_PROVIDER_REQUIRED');
+  if (config.ReleaseEnabled !== 0 || config.network.chainIdentity !== '31337') throw new Error('LOCALNET_CONFIG_INVALID');
   const worker = options.createWorker?.() ?? new Worker(new URL('./localnet.worker.ts', import.meta.url), { type: 'module' });
-  const bridge = provider && createLocalnetWalletBridge(provider), listeners = new Set<(snapshot: LocalnetSnapshot) => void>();
+  const listeners = new Set<(snapshot: LocalnetSnapshot) => void>();
   let snapshot: LocalnetSnapshot | null = null, sequence = 0, closed = false, profileEpoch = 0, privateBlocked = true;
   const pending = new Map<number, { readonly resolve: (result: LocalnetResult) => void; readonly end: () => void;
     readonly timer: ReturnType<typeof setTimeout>; readonly epoch: number; readonly opensProfile: boolean }>();
   const post = (message: LocalnetWorkerInput): void => { if (!closed) worker.postMessage(message); };
+  const wallet = attachWallet(provider, post), bridge = wallet?.bridge;
   const blank = (error: string | null = null): LocalnetSnapshot => ({ version: 1, phase: 'locked', profileIds: snapshot?.profileIds ?? [], profileId: null,
     publicKey: null, wallet: null, relay: 'closed', ads: [], sessions: [], trades: [], review: null, error });
   const notify = (value: LocalnetSnapshot): void => {
@@ -32,9 +63,8 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
   };
   const dispose = (): void => {
     if (closed) return;
-    closed = true; profileEpoch++; privateBlocked = true; bridge?.dispose(); worker.removeEventListener('message', onMessage); worker.removeEventListener('messageerror', dispose);
+    closed = true; profileEpoch++; privateBlocked = true; wallet?.dispose(); worker.removeEventListener('message', onMessage); worker.removeEventListener('messageerror', dispose);
     worker.terminate();
-    for (const [event, listener] of events) provider?.removeListener!(event, listener);
     if (options.lifecycle !== false) globalThis.removeEventListener('pagehide', dispose);
     notify(blank('UNAVAILABLE')); cancelPending(); listeners.clear();
   };
@@ -61,13 +91,10 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
     }
     dispose();
   };
-  const events = !provider || !bridge ? [] : (['accountsChanged', 'chainChanged', 'disconnect'] as const).map(event => {
-    const listener = (...values: unknown[]): void => { bridge.revoke(); post({ kind: 'wallet.event', event, value: values[0] ?? null }); };
-    provider.on!(event, listener); return [event, listener] as const;
-  });
   worker.addEventListener('message', onMessage); worker.addEventListener('messageerror', dispose);
   if (options.lifecycle !== false) globalThis.addEventListener('pagehide', dispose);
   return {
+    walletAvailable: wallet !== null,
     request(command: LocalnetCommand) {
       if (closed) return Promise.resolve({ ok: false, code: 'LOCKED', snapshot: blank() });
       const lockedCommand = command.type === 'status' || command.type === 'profile.lock' || command.type === 'backup.exportLocked';

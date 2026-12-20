@@ -276,11 +276,9 @@ export function LocalnetRoot() {
         const loaded = await loadInjectedLocalnetConfig(); if (ended) return;
         let provider: Eip1193Provider | null = null;
         try {
-          const candidate = (window as Window & { ethereum?: Eip1193Provider }).ethereum;
-          if (candidate && typeof candidate.request === 'function' && typeof candidate.on === 'function' &&
-              typeof candidate.removeListener === 'function') provider = candidate;
+          provider = (window as Window & { ethereum?: Eip1193Provider }).ethereum ?? null;
         } catch { /* Locked ciphertext export remains available without an injected wallet. */ }
-        owned = createLocalnetClient(loaded, provider); client.current = owned; setConfig(loaded); setWalletAvailable(!!provider);
+        owned = createLocalnetClient(loaded, provider); client.current = owned; setConfig(loaded); setWalletAvailable(owned.walletAvailable);
         unsubscribe = owned.subscribe(value => { if (!ended) setSnapshot(value); });
         const result = await owned.request({ type: 'status' });
         if (!ended) { setSnapshot(result.snapshot); setStartup(''); }

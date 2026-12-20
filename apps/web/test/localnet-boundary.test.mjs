@@ -175,3 +175,27 @@ test('without a wallet, the document can never open a private session, request a
     assert.equal(snapshot.phase, 'locked'); assert.equal(snapshot.publicKey, null);
   } finally { client.dispose(); }
 });
+
+test('incomplete wallet event registration leaves locked export available and retires partial listeners', async () => {
+  const posted = [], events = [], removed = [], listeners = new Map();
+  const incompatible = {
+    async request() { throw new Error('no wallet requests allowed'); },
+    on(name, fn) { events.push(fn); if (name === 'chainChanged') throw Error('failed after registration'); },
+    removeListener(name) { removed.push(name); throw Error('incompatible extension'); },
+  };
+  const worker = { postMessage: message => posted.push(message), terminate() {},
+    addEventListener: (name, fn) => listeners.set(name, fn), removeEventListener: name => listeners.delete(name) };
+  const client = createLocalnetClient(await config(), incompatible, { createWorker: () => worker, lifecycle: false });
+  try {
+    assert.equal(client.walletAvailable, false);
+    assert.deepEqual(removed, ['accountsChanged', 'chainChanged']);
+    for (const callback of events) callback('stale');
+    assert.equal((await client.request({ type: 'wallet.connect' })).ok, false);
+    assert.deepEqual(posted, []);
+    const command = { type: 'backup.exportLocked', profileId: 'ab'.repeat(16), uncheckedAcknowledged: true };
+    const result = client.request(command);
+    assert.deepEqual(posted[0].command, command);
+    client.dispose();
+    assert.equal((await result).ok, false);
+  } finally { client.dispose(); }
+});
