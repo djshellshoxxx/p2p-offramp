@@ -1,5 +1,5 @@
 /** Explicit localnet journey; the build policy excludes this subtree from ordinary artifacts. */
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { MAX_BACKUP_BYTES } from '../../../../packages/schemas/index.ts';
 import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
 import { createLocalnetClient } from './client.ts';
@@ -8,6 +8,7 @@ import type { LocalnetClient, LocalnetResult, LocalnetReview, LocalnetSnapshot, 
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
 import { downloadEncryptedBackup, LockedBackup } from '../ui/LockedBackup.tsx';
+import { LocalBackupVerification, type Verify } from '../ui/LocalBackupVerification.tsx';
 import { checkDisplayText } from '../ui/trade/display-text.ts';
 import { SettlementReceipt } from './SettlementReceipt.tsx';
 import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
@@ -358,12 +359,21 @@ export function LocalnetRoot() {
         prepared => owned.request(prepared));
       if (!result || generation !== epoch.current) return undefined;
       setSnapshot(owned.snapshot());
-      if (!result.ok) setError(typeof command !== 'function' && command.type === 'payment.check' && result.code !== 'PAYMENT_WINDOW_CLOSED'
+      if (!result.ok && !(typeof command !== 'function' && command.type === 'backup.verify' && result.snapshot.profileId))
+        setError(typeof command !== 'function' && command.type === 'payment.check' && result.code !== 'PAYMENT_WINDOW_CLOSED'
         ? 'PAYMENT_UNVERIFIED' : safeCode(result.code));
       return result;
     } catch { if (generation === epoch.current) setError('SERVICE_UNAVAILABLE'); return undefined; }
     finally { if (generation === epoch.current) { pendingRef.current = false; setPending(false); } }
   };
+  const verificationProfile = snapshot?.profileId;
+  const verifyBackup = useCallback<Verify>(async command => {
+    const owner = client.current;
+    if (!owner || verificationProfile !== command.profileId || owner.snapshot()?.profileId !== command.profileId) return null;
+    const result = await send(command);
+    if (!result || owner !== client.current || owner.snapshot()?.profileId !== command.profileId) return null;
+    return result.ok ? result.backupVerification ?? null : result.code;
+  }, [verificationProfile]);
   const unlocked = snapshot?.profileId !== null && snapshot?.profileId !== undefined && snapshot.phase !== 'locked';
   const busy = pending || snapshot?.phase === 'working', review = snapshot?.review;
   return <main className="localnet-journey" data-profile="localnet" data-release-enabled="0">
@@ -414,6 +424,8 @@ export function LocalnetRoot() {
         <TradeList snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
       </div>}
       {walletAvailable && <BackupPanel key={`backup:${snapshot.profileId ?? 'locked'}`} unlocked={unlocked} busy={busy} send={send} uncertain={!!snapshot.restoreUncertain} />}
+      {unlocked && snapshot.profileId && <LocalBackupVerification key={snapshot.profileId}
+        profileId={snapshot.profileId} busy={busy || !!review} verify={verifyBackup} />}
     </>}
   </main>;
 }

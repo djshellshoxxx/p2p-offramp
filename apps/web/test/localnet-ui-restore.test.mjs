@@ -65,7 +65,7 @@ async function mountedUi(env, file) {
   const refs = [{ current: client }, { current: false }, { current: 0 }];
   const context = {
     useState: () => [states[stateAt++], () => {}], useRef: () => refs[refAt++] ?? { current: null }, useEffect() {},
-    MAX_BACKUP_BYTES, Uint8Array, Date, FormData, LockedBackup() {}, runLocalnetUiCommand, LOCALNET_BANNER: 'Local test fixture', React: { Fragment: 'fragment' },
+    MAX_BACKUP_BYTES, Uint8Array, Date, FormData, useCallback: fn => fn, LocalBackupVerification: 'verify-backup', LockedBackup() {}, runLocalnetUiCommand, LOCALNET_BANNER: 'Local test fixture', React: { Fragment: 'fragment' },
     jsx: (type, props, ...children) => ({ type, props: { ...props, children } }), setTimeout,
   };
   runInNewContext(`${emitted}\nglobalThis.Root = LocalnetRoot;`, context);

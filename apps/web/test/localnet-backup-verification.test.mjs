@@ -57,6 +57,7 @@ test('exact open-profile verification is read-only and yields one file-specific 
   ]) {
     const refusal = await seller.command({ ...command, ...patch }, false);
     assert.equal(refusal.code, code); assert.equal(refusal.backupVerification, undefined);
+    assert.equal(refusal.snapshot.error, null);
     assert.equal(refusal.snapshot.profileId, profileId); assert.equal(refusal.snapshot.backupVerification, undefined);
   }
   const status = await seller.command({ type: 'status' });

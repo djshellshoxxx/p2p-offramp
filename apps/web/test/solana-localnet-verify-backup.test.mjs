@@ -44,6 +44,7 @@ test('only an exact live complete-profile file verifies, with no writes, wallet,
     [verify(f.id, new Uint8Array([1, 2, 3])), 'INVALID_INPUT']]) {
     refused(await send(input), code); wiped(input.bytes);
     assert.equal(f.controller.snapshot().profileId, f.id);
+    assert.equal(f.controller.snapshot().error, null);
   }
   const request = verify(f.id, current.slice());
   const pending = send(request); wiped(request.bytes);
@@ -83,6 +84,7 @@ test('a stale backing row remains a real conflict and locks the session', async 
     return read(id);
   };
   refused(await send(verify(f.id, older)), 'CONFLICT'); wiped(older);
+  assert.equal(f.controller.snapshot().error, 'CONFLICT');
   assert.equal(f.controller.snapshot().profileId, null); assert.deepEqual(activity(f), before);
 });
 

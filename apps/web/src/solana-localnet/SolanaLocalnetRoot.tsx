@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { MAX_BACKUP_BYTES } from '../../../../packages/schemas/index.ts';
 import { SOLANA_LOCALNET_BANNER, parseSolanaLocalnetConfig } from './config.ts';
 import { LockedBackup } from '../ui/LockedBackup.tsx';
+import { LocalBackupVerification, type Verify } from '../ui/LocalBackupVerification.tsx';
 import { createSolanaRecoveryClient } from './client.ts';
 import { discoverSolanaWallets, type DiscoveredSolanaWallet } from './discovery.ts';
 import type { RecoveryAction, SolanaBrowserClient, SolanaCommand, SolanaRebuild, SolanaSnapshot, SolanaTradeView } from './protocol.ts';
@@ -35,7 +36,7 @@ export function SolanaLocalnetRoot() {
   async function request(command: SolanaCommand) {
     const owned = client.current, interrupts = command.type === 'profile.lock' || command.type === 'review.cancel';
     if (!active.current || !owned || pendingRequest.current && !interrupts) {
-      if (command.type === 'backup.restore') command.bytes.fill(0);
+      if (command.type === 'backup.restore' || command.type === 'backup.verify') command.bytes.fill(0);
       return null;
     }
     const generation = ++commandEpoch.current, profileId = owned.snapshot()?.profileId;
@@ -43,12 +44,13 @@ export function SolanaLocalnetRoot() {
     try {
       const response = owned.request(command);
       // postMessage has synchronously cloned the payload; the document retains no submitted bytes.
-      if (command.type === 'backup.restore') command.bytes.fill(0);
+      if (command.type === 'backup.restore' || command.type === 'backup.verify') command.bytes.fill(0);
       const result = await response;
       if (!active.current || generation !== commandEpoch.current || client.current !== owned) return null;
       if (command.type === 'funding.proposal.import' && (!profileId || result.snapshot.profileId !== profileId || owned.snapshot()?.profileId !== profileId)) return null;
-      if (!result.ok) setError(result.code);
-      else if (command.type === 'backup.export' && result.backupBytes) download(result.backupBytes);
+      if (!result.ok) {
+        if (command.type !== 'backup.verify' || !result.snapshot.profileId) setError(result.code);
+      } else if (command.type === 'backup.export' && result.backupBytes) download(result.backupBytes);
       else if (command.type === 'recovery.export' && result.recoveryJson && profileId &&
         result.snapshot.profileId === profileId && owned.snapshot()?.profileId === profileId) {
         download(new TextEncoder().encode(result.recoveryJson), `solana-escrow-${command.tradeId}.recovery.json`, 'application/json');
@@ -56,10 +58,18 @@ export function SolanaLocalnetRoot() {
       return result;
     } catch { if (active.current && generation === commandEpoch.current) setError('UNAVAILABLE'); return null; }
     finally {
-      if (command.type === 'backup.restore') command.bytes.fill(0);
+      if (command.type === 'backup.restore' || command.type === 'backup.verify') command.bytes.fill(0);
       if (active.current && generation === commandEpoch.current) { pendingRequest.current = false; setPending(false); }
     }
   }
+  const verificationProfile = snapshot?.profileId;
+  const verifyBackup = useCallback<Verify>(async command => {
+    const owner = client.current;
+    if (!owner || verificationProfile !== command.profileId || owner.snapshot()?.profileId !== command.profileId) return null;
+    const result = await request(command);
+    if (!result || owner !== client.current || owner.snapshot()?.profileId !== command.profileId) return null;
+    return result.ok ? result.backupVerification ?? null : result.code;
+  }, [verificationProfile]);
   async function readBackup(file: File | undefined) {
     const generation = ++inputEpoch.current, owned = client.current;
     backupBytes.current?.fill(0); backupBytes.current = null; setBackup(null);
@@ -199,6 +209,8 @@ export function SolanaLocalnetRoot() {
           <button disabled={busy} onClick={() => void request({ type: 'backup.export' })}>Export encrypted backup</button>
           <button disabled={blocked} onClick={() => void request({ type: 'refresh' })}>Refresh finalized state</button></div></>}
     </section>}
+    {privateControls && verificationProfile && <LocalBackupVerification key={verificationProfile}
+      profileId={verificationProfile} busy={blocked || !!snapshot?.review} verify={verifyBackup} />}
     {privateControls && !open && <section><h2>Restore an encrypted backup</h2>
       <label>Encrypted backup<input ref={backupInput} type="file" disabled={busy} onChange={e => readBackup(e.target.files?.[0])} /></label>
       <label>Backup passphrase<input type="password" disabled={busy} value={sourcePass} autoComplete="off" onChange={e => setSourcePass(e.target.value)} /></label>

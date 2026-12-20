@@ -413,7 +413,7 @@ test('mounted SolanaLocalnetRoot renders Review separate payout enabled immediat
         parseSolanaLocalnetConfig,
         createSolanaRecoveryClient(...args) { client = createSolanaRecoveryClient(...args); createdClient.resolve(); return client; },
         discoverSolanaWallets(onChange) { onChange([{ id: 1, name: standardWallet.name, wallet: standardWallet }]); return () => {}; },
-        LockedBackup: 'locked-backup', React: { Fragment: 'fragment' }, jsx: (type, props, ...children) => ({ type, props: { ...props, children } }),
+        useCallback: fn => fn, LocalBackupVerification: 'verify-backup', LockedBackup: 'locked-backup', React: { Fragment: 'fragment' }, jsx: (type, props, ...children) => ({ type, props: { ...props, children } }),
       };
       runInNewContext(`${emitted}\nglobalThis.Root = SolanaLocalnetRoot;`, context);
 

@@ -788,8 +788,10 @@ export class SolanaRecoveryController {
       }
       this.#busy = false; return { ok: true, ...extra, snapshot: this.snapshot() };
     } catch (error) {
-      const code = error instanceof SolanaUiFailure ? error.code : 'UNAVAILABLE'; this.#error = code;
+      const code = error instanceof SolanaUiFailure ? error.code : 'UNAVAILABLE';
       if (['LOCKED', 'CONFLICT', 'STORAGE_UNAVAILABLE'].includes(code) || ['profile.create', 'profile.unlock', 'backup.restore'].includes(command.type)) this.#drop();
+      // Do not replay a dismissed form's verification error through unsolicited snapshots.
+      if (command.type !== 'backup.verify' || !this.#session) this.#error = code;
       this.#busy = false; return { ok: false, code, snapshot: this.snapshot() };
     } finally { this.#busy = false; if (command.type === 'backup.restore') command.bytes.fill(0); this.#emit(); }
   }

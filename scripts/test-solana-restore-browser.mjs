@@ -15,6 +15,7 @@ import { configOption } from '../apps/web/test/solana-localnet-support.mjs';
 import { buildSolanaLocalnetContentPolicy } from '../packages/security/src/content-policy.ts';
 import { openEnvelope, disposeMaterial } from '../packages/storage/src/vault-crypto.ts';
 import { resolveChromiumPath } from './lib/chromium-path.mjs';
+import { verifyLocalBackup } from './lib/verify-local-backup-browser.mjs';
 
 const PASS = 'public browser restore source passphrase', DEST = 'public browser restore destination passphrase';
 const wait = async (check, label) => {
@@ -237,7 +238,11 @@ export async function runSolanaRestoreBrowser() {
     const upgraded = await inspectJournal(page, sourceId, DEST, 2);
     assert.deepEqual(upgraded.intents, initial.intents); assert.equal(upgraded.journal.id, initial.journal.id);
     const transfer = page.waitForEvent('download'); await button('Export encrypted backup').click();
-    const exported = await readFile(await (await transfer).path()); await idle(); await lock();
+    const exported = await readFile(await (await transfer).path()); await idle();
+    await verifyLocalBackup(page, upgraded.row, exported, DEST);
+    assert.deepEqual(await encryptedRow(page, sourceId), upgraded.row);
+    await lock();
+    assert.equal(await page.getByTestId('local-backup-verification-result').count(), 0);
     const recovered = await restore(exported, DEST, PASS, 2);
     assert.notEqual(await profileId(), sourceId); assert.notEqual(recovered.row.keyId, upgraded.row.keyId);
     assert.deepEqual(recovered.journal, upgraded.journal);
@@ -249,7 +254,7 @@ export async function runSolanaRestoreBrowser() {
     assert.equal(end.walletRequests, 0); assert.equal(end.walletCalls, 0); assert.ok(end.buffers.every(b => b.zero));
     assert.deepEqual(end.commands.slice(observed.commands.length), ['backup.restore', 'journal.migration.prepare',
       'journal.migration.cancel', 'manualRisk.acknowledge', 'journal.migration.prepare', 'journal.migration.confirm', 'backup.export',
-      'profile.lock', 'backup.restore']);
+      'backup.verify', 'profile.lock', 'backup.restore']);
     assert.equal(workers.length, 1); assert.ok(workers[0].includes('/assets/solana-localnet.worker-'));
     // Same IndexedDB, freshly emitted page with no wallet installation. Download the
     // original upgraded ciphertext, without opening the vault or touching the RPC.
@@ -283,7 +288,7 @@ export async function runSolanaRestoreBrowser() {
     assert.equal(received.length, 1); assert.equal(await profileId(), '');
     assert.deepEqual(unexpected, []); assert.deepEqual(failures, []);
     console.log(JSON.stringify({ ok: true, kind: 'SOLANA_RESTORE_ACK_BROWSER_DIAGNOSTIC', browser: await browser.version(),
-      lockedCiphertextWithoutWallet: true, actualEmittedApp: true, actualModuleWorker: true, encryptedIndexedDB: true, heldActualLockResponses: heldResponses,
+      verifiedUpgradedBackup: true, lockedCiphertextWithoutWallet: true, actualEmittedApp: true, actualModuleWorker: true, encryptedIndexedDB: true, heldActualLockResponses: heldResponses,
       manualRiskAcknowledged: true, freshConsentRequiredAfterRestore: true, explicitJournalUpgrade: true, populatedV2FreshKeyRestore: true, freshProfileAndKey: true, staleFileBufferDiscarded: true, submittedDocumentBufferDiscarded: true,
       walletPrompts: 0, rpcRequests: 0, financialTransactions: 0, nativeChainQualified: false, ReleaseEnabled: 0,
       artifactSha256: createHash('sha256').update(JSON.stringify(evidence.assets)).digest('hex') }));

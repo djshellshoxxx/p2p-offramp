@@ -3,7 +3,8 @@ import { parseBackupVerificationReceipt, type BackupVerificationReceipt } from '
 import { LocalPolicyError, localPolicyCode, runBoundedImport } from '../content-policy/local-policy.ts';
 import { messages as m } from './messages.ts';
 
-type Verify = (command: { type: 'backup.verify'; profileId: string; bytes: Uint8Array; passphrase: string }) => Promise<BackupVerificationReceipt | null>;
+export type Verify = (command: { type: 'backup.verify'; profileId: string; bytes: Uint8Array; passphrase: string }) =>
+  Promise<BackupVerificationReceipt | string | null>;
 interface Attempt { controller: AbortController; passphrase: string; dispatched: boolean; }
 
 /** Both local fixtures mount this only for an unlocked session and provide a stable, profile-bound callback. */
@@ -60,7 +61,14 @@ export function LocalBackupVerification({ profileId, busy, verify }: { profileId
         finally { attempt.passphrase = ''; }
       });
       if (!current()) return;
-      if (response === null) { setResult(m.errors.AUTHENTICATION_FAILED); return; }
+      if (response === null || typeof response === 'string') {
+        if (response === 'BACKUP_MISMATCH') setResult(m.backupVerifyMismatch);
+        else if (response === 'AUTHENTICATION_FAILED') setResult(m.errors.AUTHENTICATION_FAILED);
+        else if (response === 'INVALID_INPUT') setResult(m.errors.INVALID_INPUT);
+        else if (response === 'BUSY') setResult(m.errors.BUSY);
+        else setResult(m.errors.PROTOCOL_ERROR);
+        return;
+      }
       const receipt = parseBackupVerificationReceipt(response);
       if (current()) setResult(receipt.profileId === profileId ? receipt : m.backupVerifyMismatch);
     } catch (error) {
@@ -87,11 +95,13 @@ export function LocalBackupVerification({ profileId, busy, verify }: { profileId
         required disabled={blocked} onChange={changed} />
       <div className="actions">
         <button className="primary" type="submit" disabled={blocked}>{m.backupVerify}</button>
-        {working && <button type="button" onClick={() => { changed(); form.current?.reset(); }}>{m.backupVerifyCancel}</button>}
+        {working && <button type="button" onClick={() => {
+          changed(); form.current?.reset(); setResult(m.backupVerifyCancelled);
+        }}>{m.backupVerifyCancel}</button>}
       </div>
     </form>
     {working && <p role="status">{m.backupVerifying}</p>}
-    {!blocked && result && (typeof result === 'string' ? <p className="notice error" role="alert">{result}</p>
+    {result === m.backupVerifyCancelled ? <p role="status">{result}</p> : !blocked && result && (typeof result === 'string' ? <p className="notice error" role="alert">{result}</p>
       : <div className="notice" role="status" data-testid="local-backup-verification-result">
         <p>{m.backupVerified(result.profileId, result.revision)}</p>
         <dl><dt>{m.backupVerifyFileDigest}</dt><dd><code><bdi dir="ltr">{result.backupSha256}</bdi></code></dd></dl>

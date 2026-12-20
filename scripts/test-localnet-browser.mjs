@@ -15,6 +15,7 @@ import { resolveChromiumPath } from './lib/chromium-path.mjs';
 import { startLocalnetFixture } from './lib/localnet-fixture.mjs';
 import { assertLocalnetSendMarked } from './lib/localnet-send-evidence.mjs';
 import { acknowledgeManualRisk } from './lib/localnet-browser-fixture.mjs';
+import { verifyLocalBackup } from './lib/verify-local-backup-browser.mjs';
 
 const PASS = 'public synthetic localnet browser profile passphrase';
 const RESTORED_PASS = 'public synthetic restored localnet browser passphrase';
@@ -284,6 +285,11 @@ try {
   const [download] = await Promise.all([seller.page.waitForEvent('download'), seller.page.getByRole('button', { name: 'Download unchecked encrypted backup', exact: true }).click()]);
   const backup = await readFile(await download.path());
   for (const privateText of [PAYMENT, MESSAGE]) assert.equal(backup.toString().includes(privateText), false);
+  const sourceRow = await encryptedRow(seller.page, oldId), beforeCheck = { ...fixture.counts };
+  await verifyLocalBackup(seller.page, sourceRow, backup, PASS);
+  assert.deepEqual(await encryptedRow(seller.page, oldId), sourceRow);
+  assert.deepEqual(fixture.counts, beforeCheck);
+  pass('an encrypted backup with an unresolved send authenticates at the saved revision with no wallet activity or profile mutation');
   await seller.close(); await fixture.mine();
   const restored = await party(0, RESTORED_PASS);
   await restored.page.getByText('Restore an encrypted backup', { exact: true }).click();

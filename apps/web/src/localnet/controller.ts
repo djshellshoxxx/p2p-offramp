@@ -323,8 +323,10 @@ export class LocalnetController {
       if (payment && generation !== this.#paymentGeneration) fail('CANCELLED');
       this.#busy = false; return { ok: true, ...extra, snapshot: this.#snapshot(payment).snapshot };
     } catch (error) {
-      const code = error instanceof LocalnetFailure || error instanceof BackupError ? error.code : 'UNAVAILABLE'; this.#error = code;
+      const code = error instanceof LocalnetFailure || error instanceof BackupError ? error.code : 'UNAVAILABLE';
       if (['LOCKED', 'CONFLICT', 'STORAGE_UNAVAILABLE'].includes(code) || ['profile.create', 'profile.unlock', 'profile.adoptRestored', 'backup.restore'].includes(command.type)) this.#drop();
+      // Recoverable file errors belong to the requesting form, which may have been dismissed.
+      if (command.type !== 'backup.verify' || !this.#session) this.#error = code;
       if (command.type === 'backup.restore') {
         if (savedId) { this.#busy = false; return { ok: true, restoredProfileId: savedId, snapshot: this.snapshot() }; }
         if (['CANCELLED', 'LOCKED', 'STORAGE_UNAVAILABLE', 'UNAVAILABLE'].includes(code)) this.#restoreUncertain = true;

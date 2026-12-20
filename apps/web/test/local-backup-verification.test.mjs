@@ -15,7 +15,7 @@ const profileId = 'aa'.repeat(16), other = 'bb'.repeat(16);
 const receipt = { profileId, scope: 'complete-profile-v1', revision: 7, backupSha256: 'cc'.repeat(32), envelopeSha256: 'dd'.repeat(32) };
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { resolve, promise }; };
 const source = await readFile(new URL('../src/ui/LocalBackupVerification.tsx', import.meta.url), 'utf8');
-const { code } = await transformWithOxc(source.replace(/^import .*$/gm, '').replace('export function', 'function'),
+const { code } = await transformWithOxc(source.replace(/^import .*$/gm, '').replace(/^export (type|function) /gm, '$1 '),
   'LocalBackupVerification.tsx', { lang: 'tsx', jsx: { runtime: 'classic', pragma: 'jsx' } });
 const find = (tree, match) => Array.isArray(tree) ? tree.map(child => find(child, match)).find(Boolean) :
   !tree?.props ? undefined : match(tree) ? tree : find(tree.props.children, match);
@@ -97,10 +97,12 @@ test('an oversized or empty import, mismatched profile, malformed receipt and pr
   ui.select(() => { reads++; return new ArrayBuffer(1); }, MAX_BACKUP_BYTES + 1); await ui.submit();
   assert.equal(reads, 0);
   ui.select(async () => new ArrayBuffer(0), 0); await ui.submit(); assert.equal(ui.calls.length, 0);
-  for (response of [null, { ...receipt, profileId: other }, { ...receipt, current: true }, { ...receipt, revision: -1 },
+  for (response of [null, 'BACKUP_MISMATCH', 'AUTHENTICATION_FAILED', 'private worker failure',
+    { ...receipt, profileId: other }, { ...receipt, current: true }, { ...receipt, revision: -1 },
     { ...receipt, envelopeSha256: 'short' }, new Error('private worker failure')]) {
     ui.select(); await ui.submit();
     assert.equal(ui.success(), undefined); assert.ok(find(ui.render(), node => node.props.role === 'alert'));
+    if (response === 'BACKUP_MISMATCH') assert.ok(JSON.stringify(ui.render()).includes(m.backupVerifyMismatch));
     assert.doesNotMatch(JSON.stringify(ui.render()), /private worker failure|synthetic secret|private\.backup/);
     assert.ok(ui.calls.at(-1).bytes.every(byte => byte === 0));
   }
@@ -122,4 +124,17 @@ test('a replaced session wipes an in-flight buffer and suppresses a late matchin
   ui.render({ verify: async () => null });
   assert.ok(ui.calls[0].bytes.every(byte => byte === 0));
   held.resolve(receipt); await pending; assert.equal(ui.success(), undefined);
+});
+
+test('cancelling verification suppresses late file errors and leaves only a dismissal notice', async t => {
+  const held = deferred(), ui = mount(t, () => held.promise);
+  ui.select(); const pending = ui.submit(); await turn();
+  const cancel = find(ui.render({ busy: true }), node => node.type === 'button' && node.props.type === 'button');
+  cancel.props.onClick();
+  assert.ok(ui.calls[0].bytes.every(byte => byte === 0));
+  held.resolve('BACKUP_MISMATCH'); await pending;
+  const tree = ui.render({ busy: false });
+  assert.ok(JSON.stringify(tree).includes(m.backupVerifyCancelled));
+  assert.equal(find(tree, node => node.props.role === 'alert'), undefined);
+  assert.equal(ui.success(), undefined);
 });
