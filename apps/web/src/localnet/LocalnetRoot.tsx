@@ -7,7 +7,7 @@ import { LOCALNET_BANNER, loadInjectedLocalnetConfig, type LocalnetConfig } from
 import type { LocalnetClient, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView } from './protocol.ts';
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
-import { LockedBackup } from './LockedBackup.tsx';
+import { LockedBackup } from '../ui/LockedBackup.tsx';
 import { checkDisplayText } from '../ui/trade/display-text.ts';
 import { SettlementReceipt } from './SettlementReceipt.tsx';
 import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
