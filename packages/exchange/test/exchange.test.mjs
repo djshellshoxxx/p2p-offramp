@@ -203,10 +203,10 @@ test('negative: tampered terms bytes never reach accept', async () => {
   fail(await w.seller.ex.offer(take.sessionId, utf8.encode('{"not":"terms"}'), w.seller.secret), 'REVIEW_FAILED');
   // A hostile seller key hand-crafts: terms altered after the hash was computed -> buyer detects HASH_MISMATCH.
   const tampered = new TextDecoder().decode(termsBytes(docFor({ ...set.terms, amountBaseUnits: '1000000000000000001' })));
-  fail(await w.buyer.ex.receive(await craft(w.seller, w.buyer, w.address, 'terms-offer', { terms: tampered }, { termsHash: set.expectedEvmTermsHash }), w.buyer.secret), 'HASH_MISMATCH');
+  fail(await w.buyer.ex.receive(await craft(w.seller, w.buyer, w.address, 'terms-offer', { terms: tampered }, { termsHash: set.expectedEvmTermsHash, nonce: take.rumorId }), w.buyer.secret), 'HASH_MISMATCH');
   // Terms naming a different buyer address or order do not bind this session.
   const otherBuyer = new TextDecoder().decode(termsBytes(docFor({ ...set.terms, buyer: scenario.sets.erc20.terms.seller })));
-  fail(await w.buyer.ex.receive(await craft(w.seller, w.buyer, w.address, 'terms-offer', { terms: otherBuyer }, { termsHash: set.expectedEvmTermsHash, nonce: 'ee'.repeat(32) }), w.buyer.secret), 'REVIEW_FAILED');
+  fail(await w.buyer.ex.receive(await craft(w.seller, w.buyer, w.address, 'terms-offer', { terms: otherBuyer }, { termsHash: set.expectedEvmTermsHash, nonce: take.rumorId }), w.buyer.secret), 'REVIEW_FAILED');
   assert.equal(w.buyer.ex.session(take.sessionId).terms, null);
   // Good offer, then the buyer's accept must carry exactly the reviewed bytes.
   const offer = ok(await w.seller.ex.offer(take.sessionId, termsBytes(), w.seller.secret));
@@ -219,17 +219,18 @@ test('negative: tampered terms bytes never reach accept', async () => {
 
 test('negative: acceptance of a different revision or different terms is refused by the seller', async () => {
   const w = await world();
-  const { id } = await toOffered(w);
+  const { id, take } = await toOffered(w);
+  const nonce = take.rumorId;
   const rev2 = { ...set.terms, revision: '2' }; // a different G16 trade: its hash differs
   const rev2Hash = evmTermsHash(scenario.domain, rev2); assert.notEqual(rev2Hash, set.expectedEvmTermsHash);
-  fail(await w.seller.ex.receive(await craft(w.buyer, w.seller, w.address, 'terms-accept', { revision: '2' }, { termsHash: rev2Hash }), w.seller.secret), 'HASH_MISMATCH');
-  fail(await w.seller.ex.receive(await craft(w.buyer, w.seller, w.address, 'terms-accept', { revision: '2' }, { termsHash: set.expectedEvmTermsHash, nonce: '11'.repeat(32) }), w.seller.secret), 'REVISION_MISMATCH');
-  fail(await w.seller.ex.receive(await craft(w.buyer, w.seller, w.address, 'terms-accept', { revision: '1' }, { termsHash: scenario.sets.erc20.expectedEvmTermsHash, nonce: '22'.repeat(32) }), w.seller.secret), 'HASH_MISMATCH');
+  fail(await w.seller.ex.receive(await craft(w.buyer, w.seller, w.address, 'terms-accept', { revision: '2' }, { termsHash: rev2Hash, nonce }), w.seller.secret), 'HASH_MISMATCH');
+  fail(await w.seller.ex.receive(await craft(w.buyer, w.seller, w.address, 'terms-accept', { revision: '2' }, { termsHash: set.expectedEvmTermsHash, nonce }), w.seller.secret), 'REVISION_MISMATCH');
+  fail(await w.seller.ex.receive(await craft(w.buyer, w.seller, w.address, 'terms-accept', { revision: '1' }, { termsHash: scenario.sets.erc20.expectedEvmTermsHash, nonce }), w.seller.secret), 'HASH_MISMATCH');
   assert.equal(w.seller.ex.session(id).state, 'offered');
   const accept = ok(await w.buyer.ex.accept(id, termsBytes(), w.buyer.secret));
   assert.equal(ok(await w.seller.ex.receive(accept.recipientWrap, w.seller.secret)).state, 'accepted');
   // Terminal: nothing more is accepted for this session, and a late cancel cannot undo an accept.
-  fail(await w.seller.ex.receive(await craft(w.buyer, w.seller, w.address, 'cancel', { reason: 'withdrawn' }, { nonce: '33'.repeat(32) }), w.seller.secret), 'OUT_OF_ORDER');
+  fail(await w.seller.ex.receive(await craft(w.buyer, w.seller, w.address, 'cancel', { reason: 'withdrawn' }, { nonce }), w.seller.secret), 'OUT_OF_ORDER');
   fail(await w.buyer.ex.cancel(id, 'withdrawn', w.buyer.secret), 'OUT_OF_ORDER');
 });
 
@@ -260,18 +261,20 @@ test('negative: an expired ad cannot be taken, offered on or accepted', async ()
 
 test('negative: a message from a third pubkey, or from the wrong side, changes nothing', async () => {
   const w = await world();
-  const { id } = await toOffered(w);
+  const { id, take } = await toOffered(w);
+  const nonce = take.rumorId;
   for (const [type, body, hash] of [['terms-accept', { revision: '1' }, set.expectedEvmTermsHash], ['terms-reject', { reason: 'declined' }, set.expectedEvmTermsHash], ['cancel', { reason: 'withdrawn' }, null]]) {
-    fail(await w.seller.ex.receive(await craft(w.third, w.seller, w.address, type, body, { termsHash: hash, nonce: type.length.toString(16).repeat(64).slice(0, 64) }), w.seller.secret), 'UNKNOWN_SESSION');
-    fail(await w.buyer.ex.receive(await craft(w.third, w.buyer, w.address, type, body, { termsHash: hash, nonce: type.length.toString(16).repeat(64).slice(0, 64) }), w.buyer.secret), 'NOT_SELLER');
+    fail(await w.seller.ex.receive(await craft(w.third, w.seller, w.address, type, body, { termsHash: hash, nonce }), w.seller.secret), 'UNKNOWN_SESSION');
+    fail(await w.buyer.ex.receive(await craft(w.third, w.buyer, w.address, type, body, { termsHash: hash, nonce }), w.buyer.secret), 'NOT_SELLER');
   }
   // The seller cannot accept on the buyer's behalf, and a second taker cannot accept someone else's offer.
-  fail(await w.buyer.ex.receive(await craft(w.seller, w.buyer, w.address, 'terms-accept', { revision: '1' }, { termsHash: set.expectedEvmTermsHash, nonce: '44'.repeat(32) }), w.buyer.secret), 'NOT_COUNTERPARTY');
-  assert.equal(ok(await w.seller.ex.receive(await craft(w.third, w.seller, w.address, 'take-request', takeBody(w.third), { nonce: '55'.repeat(32) }), w.seller.secret)).state, 'taken');
-  fail(await w.seller.ex.receive(await craft(w.third, w.seller, w.address, 'terms-accept', { revision: '1' }, { termsHash: set.expectedEvmTermsHash, nonce: '66'.repeat(32) }), w.seller.secret), 'OUT_OF_ORDER');
+  fail(await w.buyer.ex.receive(await craft(w.seller, w.buyer, w.address, 'terms-accept', { revision: '1' }, { termsHash: set.expectedEvmTermsHash, nonce }), w.buyer.secret), 'NOT_COUNTERPARTY');
+  const other = ok(await w.seller.ex.receive(await craft(w.third, w.seller, w.address, 'take-request', takeBody(w.third)), w.seller.secret));
+  assert.equal(other.state, 'taken');
+  fail(await w.seller.ex.receive(await craft(w.third, w.seller, w.address, 'terms-accept', { revision: '1' }, { termsHash: set.expectedEvmTermsHash, nonce: other.rumorId }), w.seller.secret), 'OUT_OF_ORDER');
   assert.equal(w.seller.ex.session(id).state, 'offered'); assert.equal(w.buyer.ex.session(id).state, 'offered');
   // Out of order on the right session: duplicate offer and a cancel after reject.
-  fail(await w.buyer.ex.receive(await craft(w.seller, w.buyer, w.address, 'terms-offer', { terms: new TextDecoder().decode(termsBytes()) }, { termsHash: set.expectedEvmTermsHash, nonce: '77'.repeat(32) }), w.buyer.secret), 'OUT_OF_ORDER');
+  fail(await w.buyer.ex.receive(await craft(w.seller, w.buyer, w.address, 'terms-offer', { terms: new TextDecoder().decode(termsBytes()) }, { termsHash: set.expectedEvmTermsHash, nonce }), w.buyer.secret), 'OUT_OF_ORDER');
   const reject = ok(await w.buyer.ex.reject(id, 'declined', w.buyer.secret));
   assert.equal(ok(await w.seller.ex.receive(reject.recipientWrap, w.seller.secret)).state, 'rejected');
   fail(await w.buyer.ex.accept(id, termsBytes(), w.buyer.secret), 'OUT_OF_ORDER');
@@ -345,3 +348,46 @@ for (const operation of ['take', 'offer', 'accept', 'reject', 'cancel', 'receive
     w.seller.ex.close(); w.buyer.ex.close();
   });
 }
+
+test('reusing a take envelope nonce with a different rumor cannot revive an old request', async () => {
+  const w = await world();
+  const nonce = 'aa'.repeat(32);
+  const receiveTake = async (takeNonce, expires) => {
+    const wrap = await craft(w.buyer, w.seller, w.address, 'take-request', takeBody(w.buyer), { nonce: takeNonce, expires });
+    return { wrap, received: await w.seller.ex.receive(wrap, w.seller.secret) };
+  };
+  const first = await receiveTake(nonce, NOW + 600);
+  const a = ok(first.received);
+  const delayed = await craft(w.buyer, w.seller, w.address, 'cancel', { reason: 'withdrawn' }, { nonce: a.rumorId });
+  ok(w.seller.ex.select(a.sessionId));
+  ok(await w.seller.ex.cancel(a.sessionId, 'declined', w.seller.secret));
+
+  const b = ok((await receiveTake('bb'.repeat(32), NOW + 600)).received);
+  ok(w.seller.ex.select(b.sessionId));
+  ok(await w.seller.ex.cancel(b.sessionId, 'declined', w.seller.secret));
+  fail(await w.seller.ex.receive(first.wrap, w.seller.secret), 'DUPLICATE');
+
+  const latest = ok((await receiveTake(nonce, NOW + 601)).received);
+  assert.notEqual(latest.sessionId, a.sessionId);
+  assert.notEqual(latest.sessionId, b.sessionId);
+  assert.equal(w.seller.ex.session(a.sessionId), null);
+  assert.equal(w.seller.ex.session(b.sessionId), null);
+  fail(await w.seller.ex.receive(delayed, w.seller.secret), 'UNKNOWN_SESSION');
+  assert.equal(w.seller.ex.session(latest.sessionId).state, 'taken');
+});
+
+test('an offer delivered after a re-take cannot attach to the new request', async () => {
+  const w = await world();
+  const first = ok(await w.buyer.ex.take(w.key, set.terms.buyer, w.buyer.secret));
+  ok(await w.seller.ex.receive(first.recipientWrap, w.seller.secret));
+  const oldOffer = ok(await w.seller.ex.offer(first.sessionId, termsBytes(), w.seller.secret));
+  ok(await w.buyer.ex.cancel(first.sessionId, 'withdrawn', w.buyer.secret));
+  ok(await w.seller.ex.cancel(first.sessionId, 'declined', w.seller.secret));
+
+  const next = ok(await w.buyer.ex.take(w.key, set.terms.buyer, w.buyer.secret));
+  ok(await w.seller.ex.receive(next.recipientWrap, w.seller.secret));
+  fail(await w.buyer.ex.receive(oldOffer.recipientWrap, w.buyer.secret), 'UNKNOWN_SESSION');
+  assert.equal(w.buyer.ex.session(next.sessionId).state, 'taken');
+  const offer = ok(await w.seller.ex.offer(next.sessionId, termsBytes(), w.seller.secret));
+  assert.equal(ok(await w.buyer.ex.receive(offer.recipientWrap, w.buyer.secret)).sessionId, next.sessionId);
+});

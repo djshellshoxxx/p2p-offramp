@@ -49,6 +49,7 @@ export type PeerAcceptBody = { readonly revision: string; readonly acceptance: P
 export interface ExchangeEnvelopeV2 {
   readonly v: 2; readonly type: PeerMessageType;
   readonly ad: string; readonly orderId: string; readonly sender: string; readonly recipient: string;
+  /** Authenticated take rumor ID, shared with the v1 control messages. */
   readonly nonce: string; readonly expiresAtSeconds: string; readonly termsHash: string;
   readonly body: PeerOfferBody | PeerAcceptBody;
 }

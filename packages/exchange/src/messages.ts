@@ -6,7 +6,8 @@
  */
 import { parseEventJson } from '../../nostr-crypto/index.ts';
 
-export const EXCHANGE_TOPIC = 'p2p-offramp-terms-v1';
+export const EXCHANGE_TOPIC = 'p2p-offramp-terms-request-v1';
+export const LEGACY_EXCHANGE_TOPIC = 'p2p-offramp-terms-v1';
 export const AD_KIND = 30078;
 export const AD_D_PREFIX = 'p2p-offramp:v1:';
 export const MESSAGE_TYPES = Object.freeze(['take-request', 'terms-offer', 'terms-accept', 'terms-reject', 'cancel'] as const);
@@ -27,7 +28,7 @@ export interface ExchangeEnvelopeV1 {
   readonly v: 1; readonly type: MessageType;
   /** `30078:<seller pubkey>:p2p-offramp:v1:<orderId>` */
   readonly ad: string; readonly orderId: string; readonly sender: string; readonly recipient: string;
-  /** 32 random bytes, hex: makes otherwise identical messages distinct rumors. */
+  /** Random 32-byte hex for a take, authenticated take rumor ID for a follow-up. */
   readonly nonce: string; readonly expiresAtSeconds: string;
   /** G16 evmTermsHash (hex) once terms exist; null for take-request and for a cancel before any offer. */
   readonly termsHash: string | null;
@@ -48,8 +49,9 @@ export function parseAdAddress(value: unknown): { readonly author: string; reado
 export function adBookKey(author: string, orderId: string): string { return `${author}:${AD_D_PREFIX}${orderId}`; }
 
 /** Exact rumor tags for an envelope, in order. The receiver requires exactly these. */
-export function envelopeTags(envelope: Pick<ExchangeEnvelopeV1, 'recipient' | 'ad' | 'termsHash'>): string[][] {
-  const tags = [['p', envelope.recipient], ['a', envelope.ad], ['t', EXCHANGE_TOPIC]];
+export function envelopeTags(envelope: Pick<ExchangeEnvelopeV1, 'recipient' | 'ad' | 'termsHash'>,
+  topic: typeof EXCHANGE_TOPIC | typeof LEGACY_EXCHANGE_TOPIC = EXCHANGE_TOPIC): string[][] {
+  const tags = [['p', envelope.recipient], ['a', envelope.ad], ['t', topic]];
   if (envelope.termsHash !== null) tags.push(['trade', envelope.termsHash]);
   return tags;
 }

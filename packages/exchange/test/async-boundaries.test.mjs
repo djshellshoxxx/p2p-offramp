@@ -109,9 +109,10 @@ for (const replacementAddress of [terms.buyer, `0x${'2'.repeat(40)}`]) {
       gate.arm(); const pending = w.buyer.ex.receive(offer.recipientWrap, w.buyer.secret);
       await gate.entered;
       ok(await w.buyer.ex.cancel(id, 'withdrawn', w.buyer.secret));
-      ok(await w.buyer.ex.take(w.key, replacementAddress, w.buyer.secret));
+      const replacement = ok(await w.buyer.ex.take(w.key, replacementAddress, w.buyer.secret));
       gate.release(); refused(await pending, 'OUT_OF_ORDER');
-      const session = w.buyer.ex.session(id);
+      assert.equal(w.buyer.ex.session(id), null);
+      const session = w.buyer.ex.session(replacement.sessionId);
       assert.equal(session.buyerAddress, replacementAddress); assert.equal(session.state, 'taken'); assert.equal(session.terms, null);
     } finally { gate.release(); w.close(); }
   });
