@@ -9,6 +9,7 @@ import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
 import { downloadEncryptedBackup, LockedBackup } from '../ui/LockedBackup.tsx';
 import { LocalBackupVerification, type Verify } from '../ui/LocalBackupVerification.tsx';
+import { LOCAL_RESTORE_UNCERTAIN, localRestoreRefusal } from '../ui/local-restore-outcome.ts';
 import { checkDisplayText } from '../ui/trade/display-text.ts';
 import { formatUnits } from '../ui/trade/trade-terms-display.ts';
 import { SettlementReceipt } from './SettlementReceipt.tsx';
@@ -97,8 +98,10 @@ function BackupPanel({ unlocked, busy, send, uncertain }: { unlocked: boolean; b
     setSourcePass(''); setDestinationPass(''); setFile(null); if (fileInput.current) fileInput.current.value = '';
     setRestoring(true); setNotice('');
     try {
-      await send(async () => ({ type: 'backup.restore', bytes: new Uint8Array(await selected.arrayBuffer()),
+      const result = await send(async () => ({ type: 'backup.restore', bytes: new Uint8Array(await selected.arrayBuffer()),
         sourcePassphrase, destinationPassphrase }));
+      // Only a definitive refusal says nothing was saved. An uncertain outcome keeps the inventory hold below.
+      if (result && !result.ok) setNotice(localRestoreRefusal(result.code) ?? '');
     } catch { setNotice('The backup file could not be read.'); }
     finally { setRestoring(false); }
   };
@@ -109,7 +112,7 @@ function BackupPanel({ unlocked, busy, send, uncertain }: { unlocked: boolean; b
       <button disabled={busy} onClick={() => { void exportBackup(); }}>Download unchecked encrypted backup</button>
     </>}
     {uncertain && <div className="notice error" role="alert">
-      <p>The restore may have saved a profile. Check the complete list of stored profiles before importing again. A listed ID alone cannot confirm which profile was saved.</p>
+      <p>{LOCAL_RESTORE_UNCERTAIN}</p>
       <button disabled={busy} onClick={() => { void send({ type: 'status' }); }}>Recheck stored profiles</button>
     </div>}
     <details><summary>Restore an encrypted backup</summary>
