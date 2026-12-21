@@ -37,7 +37,15 @@ export function memoryStore() {
 function relay() {
   const sockets = new Set(), events = [];
   const deliver = (socket, message) => queueMicrotask(() => { if (!socket.closed) socket.onmessage?.({ data: JSON.stringify(message) }); });
-  return { events, connect() {
+  let holdNext = false;
+  const held = [];
+  const broadcast = event => {
+    for (const peer of sockets) for (const [id, filters] of peer.subscriptions) if (matchesFilters(event, filters)) deliver(peer, ['EVENT', id, event]);
+  };
+  return { events,
+    delayNext() { holdNext = true; },
+    deliverDelayed() { assert.equal(held.length, 1); broadcast(held.shift()); },
+    connect() {
     const socket = { closed: false, onopen: null, onmessage: null, onclose: null, onerror: null, subscriptions: new Map(),
       send(text) {
         const message = JSON.parse(text);
@@ -47,7 +55,7 @@ function relay() {
           deliver(socket, ['EOSE', message[1]]);
         } else if (message[0] === 'EVENT') {
           events.push(message[1]); deliver(socket, ['OK', message[1].id, true, '']);
-          for (const peer of sockets) for (const [id, filters] of peer.subscriptions) if (matchesFilters(message[1], filters)) deliver(peer, ['EVENT', id, message[1]]);
+          if (holdNext) { held.push(message[1]); holdNext = false; } else broadcast(message[1]);
         } else if (message[0] === 'CLOSE') socket.subscriptions.delete(message[1]);
       },
       close() { socket.closed = true; sockets.delete(socket); queueMicrotask(() => socket.onclose?.({})); },

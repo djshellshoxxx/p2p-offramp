@@ -100,7 +100,7 @@ test('REDTEAM-EX1 offer for another network/asset/currency than the advert is re
   ok(await w.seller.ex.receive(take.recipientWrap, w.seller.secret));
   // Offer (crafted by the real seller key): NATIVE asset on 'local-evm', priced in USD.
   const wrap = await craft(w.seller, w.buyer, w.address, 'terms-offer', { terms: new TextDecoder().decode(termsBytes()) },
-    { termsHash: set.expectedEvmTermsHash, nonce: freshNonce() });
+    { termsHash: set.expectedEvmTermsHash, nonce: take.rumorId });
   const got = await w.buyer.ex.receive(wrap, w.buyer.secret);
   assert.equal(got.ok, false, `buyer accepted mismatched offer as reviewed: ${JSON.stringify(got.ok && [got.value.state, got.value.reviewed.network.id, got.value.reviewed.asset.id, got.value.reviewed.agreement.fiatCurrency])}`);
   const offer = await w.seller.ex.offer(take.sessionId, termsBytes(), w.seller.secret);
@@ -122,11 +122,11 @@ test('REDTEAM-EX2 one peer cannot freeze the exchange by filling the replay memo
   const codes = [];
   for (let i = 0; i < 8; i++) {
     const t = await w.seller.ex.receive(await craft(w.third, w.seller, w.address, 'take-request', body, { nonce: freshNonce(), expires: NOW + 900 }), w.seller.secret);
-    const c = await w.seller.ex.receive(await craft(w.third, w.seller, w.address, 'cancel', { reason: 'withdrawn' }, { nonce: freshNonce(), expires: NOW + 900 }), w.seller.secret);
+    const c = await w.seller.ex.receive(await craft(w.third, w.seller, w.address, 'cancel', { reason: 'withdrawn' }, { nonce: t.ok ? t.value.rumorId : freshNonce(), expires: NOW + 900 }), w.seller.secret);
     codes.push(t.ok ? 'ok' : t.code, c.ok ? 'ok' : c.code);
   }
   assert.deepEqual(codes.slice(0, 2), ['ok', 'ok']);
-  assert.ok(codes.slice(2).every(code => code === 'OUT_OF_ORDER'), JSON.stringify(codes));
+  assert.deepEqual(codes.slice(2), Array.from({ length: 7 }, () => ['OUT_OF_ORDER', 'UNKNOWN_SESSION']).flat());
   assert.equal(w.seller.ex.replayIdCount, 3);
   w.clock.now = NOW + 300; // inside the ad lifetime and the attacker's window
   const offer = await w.seller.ex.offer(take.sessionId, termsBytes(), w.seller.secret);
@@ -161,7 +161,7 @@ test('EX1 each advert binding (network, asset, currency) is enforced on both sid
     const take = ok(await w.buyer.ex.take(w.key, set.terms.buyer, w.buyer.secret));
     ok(await w.seller.ex.receive(take.recipientWrap, w.seller.secret));
     fail(await w.seller.ex.offer(take.sessionId, termsBytes(), w.seller.secret), 'AD_MISMATCH');
-    const wrap = await craft(w.seller, w.buyer, w.address, 'terms-offer', { terms: new TextDecoder().decode(termsBytes()) }, { termsHash: set.expectedEvmTermsHash, nonce: freshNonce() });
+    const wrap = await craft(w.seller, w.buyer, w.address, 'terms-offer', { terms: new TextDecoder().decode(termsBytes()) }, { termsHash: set.expectedEvmTermsHash, nonce: take.rumorId });
     fail(await w.buyer.ex.receive(wrap, w.buyer.secret), 'AD_MISMATCH');
     assert.equal(w.buyer.ex.session(take.sessionId).state, 'taken');
   }
@@ -181,13 +181,14 @@ test('EX2 replay memory is bounded per session: one key is capped, honest new bu
   const body = { buyerAddress: `0x${'77'.repeat(20)}`, buyerMessagingKey: w.third.pub };
   const attack = [];
   for (let i = 0; i < 8; i++) {
-    for (const [type, msg] of [['take-request', body], ['cancel', { reason: 'withdrawn' }]]) {
-      const wrap = await craft(w.third, w.seller, w.address, type, msg, { nonce: freshNonce(), expires: NOW + 1020 });
-      attack.push([wrap, await w.seller.ex.receive(wrap, w.seller.secret)]);
-    }
+    const request = await craft(w.third, w.seller, w.address, 'take-request', body, { nonce: freshNonce(), expires: NOW + 1020 });
+    const received = await w.seller.ex.receive(request, w.seller.secret);
+    const cancel = await craft(w.third, w.seller, w.address, 'cancel', { reason: 'withdrawn' },
+      { nonce: received.ok ? received.value.rumorId : freshNonce(), expires: NOW + 1020 });
+    attack.push([request, received], [cancel, await w.seller.ex.receive(cancel, w.seller.secret)]);
   }
   assert.equal(attack.filter(([, r]) => r.ok).length, 2, 'attacker holds one take and one cancel');
-  for (const [, r] of attack.slice(2)) fail(r, 'OUT_OF_ORDER');
+  for (const [index, [, result]] of attack.slice(2).entries()) fail(result, index % 2 === 0 ? 'OUT_OF_ORDER' : 'UNKNOWN_SESSION');
   fail(await w.seller.ex.receive(attack[0][0], w.seller.secret), 'DUPLICATE');
   // A different honest buyer can still open a session, and the existing session can still offer.
   const other = await party();

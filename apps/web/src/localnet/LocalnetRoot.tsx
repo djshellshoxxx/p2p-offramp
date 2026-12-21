@@ -202,7 +202,7 @@ function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: 
     <h2 id="sessions-title">Private negotiations</h2>
     {snapshot.sessions.length === 0 && <p className="helper">A request for terms starts a private negotiation.</p>}
     <ul className="localnet-session-list">{snapshot.sessions.map(session => <li key={session.id}>
-      <button data-session-key={session.id} disabled={busy} aria-pressed={session.selected} onClick={() => { void send({ type: 'session.select', sessionId: session.id }); }}>{session.role} · {session.state} · {session.id.slice(0, 12)}</button>
+      <button data-session-key={session.id} disabled={busy} aria-pressed={session.selected} onClick={() => { void send({ type: 'session.select', sessionId: session.id }); }}>{session.role} · {session.state} · {session.id.slice(-12)}</button>
     </li>)}</ul>
     {selected && <div data-session-id={selected.id}>
       <p>Buyer wallet <code>{selected.buyerAddress}</code></p>

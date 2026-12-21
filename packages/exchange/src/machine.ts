@@ -1,5 +1,5 @@
 /**
- * Explicit per-(ad, counterparty) negotiation state machine. States are communication states only:
+ * Explicit per-request negotiation state machine. States are communication states only:
  * `accepted` means the buyer sent an acceptance of reviewed terms, NOT that anything is funded or owed.
  * Chain observation (G08 authority) remains the only source of funding and settlement.
  */

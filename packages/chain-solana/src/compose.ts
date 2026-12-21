@@ -302,18 +302,18 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
 
   async function submitPrepared(
     trade: BoundSolanaTrade, session: SolanaWalletSession, original: Stored, active: SolanaSubmitContext,
-    revalidate?: (stored: Stored) => Promise<Stored>,
+    revalidate: (stored: Stored) => Promise<Stored>,
   ): Promise<SolanaSubmission> {
     let stored = original, signed;
     try {
       active.assertActive?.();
-      if (revalidate) stored = await revalidate(stored);
+      stored = await revalidate(stored);
       active.assertActive?.();
       const result = await signIntent(active, trade, stored, session);
       stored = result; signed = result.signed;
       active.assertActive?.();
       // The wallet may remain open past expiry or a chain-state change. Never send that late approval.
-      if (revalidate) stored = await revalidate(stored);
+      stored = await revalidate(stored);
       active.assertActive?.();
     } catch (error) {
       await cancelLocal(trade, original);
@@ -338,7 +338,8 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
     active.assertActive();
     if (planned.role !== session.role || planned.feePayer !== session.address) return fail('UNAUTHORIZED');
     const stored = await prepareIntent(active, trade, planned, replacement);
-    return submitPrepared(trade, session, stored, active);
+    return submitPrepared(trade, session, stored, active,
+      current => revalidatePrepared({ trade, stored, plan, context: active }, current));
   }
 
   function directAction<T extends RebuildOption>(
@@ -393,7 +394,9 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
     return view;
   }
 
-  async function revalidateReview(preparation: Preparation, stored: Stored): Promise<Stored> {
+  async function revalidatePrepared(
+    preparation: Pick<Preparation, 'trade' | 'context' | 'stored' | 'plan'>, stored: Stored,
+  ): Promise<Stored> {
     const { trade, context: active } = preparation;
     active.assertActive?.();
     const loaded = await loadIntents(journal, trade);
@@ -426,7 +429,7 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
         return await submitPrepared(preparation.trade, preparation.session, preparation.stored, preparation.context,
           stored => {
             if (session !== preparation.session) return Promise.reject(new SolanaFailure('UNAUTHORIZED'));
-            return revalidateReview(preparation, stored);
+            return revalidatePrepared(preparation, stored);
           });
       } finally { preparation.status = 'consumed'; }
     });
