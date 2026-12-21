@@ -51,9 +51,9 @@ in use; response-header framing protection is not claimed. Build evidence contin
 
 ## Publishing
 
-`.github/workflows/pages-demo.yml` validates pull requests without publishing them. A push to
-`main` or a manual run on `main` builds, browser-tests and verifies the same directory, uploads
-only that directory, then deploys it to the `github-pages` environment. The deployment job
+`.github/workflows/pages-demo.yml` validates pull requests and pushes to `main` without publishing
+them. Only a manual run on `main`, started by the owner, builds, browser-tests and verifies the same
+directory, uploads only that directory, then deploys it to the `github-pages` environment. The deployment job
 alone receives Pages and OIDC write permissions. Existing repository CI and review requirements
 still apply before merge.
 
