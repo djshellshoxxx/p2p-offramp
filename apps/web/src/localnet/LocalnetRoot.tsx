@@ -10,6 +10,7 @@ import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
 import { downloadEncryptedBackup, LockedBackup } from '../ui/LockedBackup.tsx';
 import { LocalBackupVerification, type Verify } from '../ui/LocalBackupVerification.tsx';
 import { checkDisplayText } from '../ui/trade/display-text.ts';
+import { formatUnits } from '../ui/trade/trade-terms-display.ts';
 import { SettlementReceipt } from './SettlementReceipt.tsx';
 import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
 import { LocalnetWalletPicker } from './LocalnetWalletPicker.tsx';
@@ -133,6 +134,13 @@ function Market({ config, snapshot, busy, send }: { config: LocalnetConfig; snap
     asset.transferPolicy === 'exact-transfer' && config.network.deployments[0]!.supportedAssetIds.includes(asset.id));
   const [assetId, setAssetId] = useState(assets[0]?.id ?? ''), [amount, setAmount] = useState('10000000000000000'), [currency, setCurrency] = useState('USD');
   const [withdrawnKey, setWithdrawnKey] = useState<string | null>(null);
+  // Exact bigint display only. The Worker and wallet review remain the authority for the amount that is signed.
+  const decimalsOf = (id: string) => config.network.assets.find(asset => asset.id === id)?.decimals;
+  const exact = (units: string, id: string) => {
+    const decimals = decimalsOf(id), shown = decimals === undefined || !/^[1-9][0-9]*$/.test(units) ? null : formatUnits(units, decimals);
+    return shown?.ok ? `${shown.value} ${id}` : null;
+  };
+  const entered = exact(amount, assetId);
   // Retire idle listings locally. The Worker still revalidates each action against its verified book.
   const [expiredThrough, setExpiredThrough] = useState(0);
   const now = Math.max(expiredThrough, Date.now());
@@ -158,7 +166,9 @@ function Market({ config, snapshot, busy, send }: { config: LocalnetConfig; snap
     <form onSubmit={event => { event.preventDefault(); void send({ type: 'ad.publish', assetId, amountBaseUnits: amount, currency }); }}>
       <div className="localnet-columns">
         <div><label htmlFor="localnet-asset">Asset</label><select id="localnet-asset" value={assetId} onChange={event => setAssetId(event.target.value)}>{assets.map(asset => <option key={asset.id} value={asset.id}>{asset.id} · {asset.decimals} decimals</option>)}</select></div>
-        <div><label htmlFor="localnet-amount">Amount in base units</label><input id="localnet-amount" type="text" inputMode="numeric" pattern="[1-9][0-9]*" maxLength={78} required value={amount} onChange={event => setAmount(event.target.value)} /></div>
+        <div><label htmlFor="localnet-amount">Amount in base units</label><input id="localnet-amount" type="text" inputMode="numeric" pattern="[1-9][0-9]*" maxLength={78} required aria-describedby="localnet-amount-display" value={amount} onChange={event => setAmount(event.target.value)} />
+          <p className="helper" id="localnet-amount-display" aria-live="polite">{entered === null ? 'Enter a whole number of base units, without leading zeros.'
+            : `${entered}. The buyer receives exactly this amount on release. No protocol fee is deducted. Network fees are paid separately and shown in each wallet review.`}</p></div>
         <div><label htmlFor="localnet-currency">Fiat currency</label><input id="localnet-currency" type="text" pattern="[A-Z]{3}" maxLength={3} required value={currency} onChange={event => setCurrency(event.target.value.toUpperCase())} /></div>
       </div>
       <div className="actions"><button disabled={busy || !snapshot.wallet || !assetId} type="submit">Publish sell offer</button></div>
@@ -168,6 +178,7 @@ function Market({ config, snapshot, busy, send }: { config: LocalnetConfig; snap
       {offers.length === 0 && <p className="helper">No current verified offers.</p>}
       {offers.map(ad => <article className="localnet-item" key={ad.withdrawEventId ?? ad.key} data-ad-key={ad.key}>
         <h3>{ad.amountBaseUnits} base units · {ad.assetId} / {ad.currency}</h3>
+        {exact(ad.amountBaseUnits, ad.assetId) !== null && <p className="helper">{exact(ad.amountBaseUnits, ad.assetId)}</p>}
         <p className="helper">Maker <code>{ad.maker}</code></p>
         <p className="helper">Expires {new Date(Number(ad.expiresAtSeconds) * 1000).toLocaleString()}</p>
         {ad.own ? <p>Your offer</p> : <button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'ad.take', adKey: ad.key }); }}>Request private terms</button>}
@@ -455,6 +466,9 @@ export function LocalnetRoot() {
         {walletAvailable && <p>Wallet provider: <bdi>{walletName ?? 'Browser default'}</bdi> (unverified)</p>}
         {unlocked && <><p className="helper">Profile <code>{snapshot.profileId}</code><br />Messaging identity <code>{snapshot.publicKey}</code></p>
           <p>Wallet: <code data-testid="wallet-account">{snapshot.wallet?.account ?? 'not connected'}</code></p>
+          <p className="helper" data-testid="wallet-network">Wallet prompts here use local EVM chain <code>{config.network.chainIdentity}</code> and
+            escrow <code>{config.network.deployments[0]?.address}</code>. Check that your wallet shows this chain before approving.
+            Connecting asks your wallet to share an account. It moves no funds.</p>
           <div className="actions"><button disabled={busy} onClick={() => { void send({ type: 'wallet.connect' }); }}>Connect wallet</button><button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'refresh' }); }}>Refresh chain and messages</button><button onClick={() => { void send({ type: 'profile.lock' }); }}>Lock profile</button></div></>}
       </section>
       {!unlocked && <LocalnetWalletPicker disabled={busy || !!startup || !!snapshot.restoreUncertain} onActive={setChoosingWallet} onSelect={selectWallet} />}
