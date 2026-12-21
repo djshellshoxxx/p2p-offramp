@@ -704,10 +704,10 @@ class EvmLifecycle implements EvmTxLifecycle {
         const path = successorPath(records, intent, request);
         successor = path?.last;
         const identicalHash = hash !== null && successor?.submission.chain === 'evm' && successor.submission.hash === hash;
+        const visibleEffect = effects !== null && escrowState !== null && effects.includes(escrowState);
         const latestCount = BigInt(checked(await read(s => this.#reader.transactionCount(account, 'latest', s)), isUint256Decimal));
         if (latestCount > nonce) {
           evidence = 'nonce';
-          const visibleEffect = effects !== null && escrowState !== null && effects.includes(escrowState);
           const proof = successor === undefined || identicalHash ? null :
             await this.#otherInclusion(successor, account, request.chainId, latestNumber, read, canonicalAt);
           // A dropped intent's successor must reuse its nonce. A replaced intent's successor can use the
@@ -775,6 +775,8 @@ class EvmLifecycle implements EvmTxLifecycle {
           } else {
             outcome = inPool === null && pendingCount <= nonce && expired ? 'dropped' : 'pending';
           }
+          // Check the pool evidence first. An apparently unused nonce cannot explain a visible effect.
+          if (hash !== null && visibleEffect) outcome = 'pending';
         }
       }
       if (conflict && (outcome === 'confirmed' || outcome === 'finalized' || latched)) { outcome = 'reorged'; evidence = 'authority-conflict'; }

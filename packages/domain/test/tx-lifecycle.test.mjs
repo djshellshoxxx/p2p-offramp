@@ -996,6 +996,15 @@ test('reconcile rejects mismatched blockHash, transactionIndex, receipt sender/r
     }, wallet: poolEnv.wallet.request, policy, retry });
     await poolEnv.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: 1 });
     err(await poolEnv.life.reconcile(prepared.intentId), 'INTEGRITY_FAILURE', 'pending pool view cannot claim mined at <= latest');
+    const before = await stored(poolEnv, prepared.intentId);
+    // Advance without mining the local pool transaction. The latest escrow now shows funding.
+    const waiting = poolEnv.chain.pool.splice(0);
+    poolEnv.chain.mine();
+    poolEnv.chain.pool.push(...waiting);
+    poolEnv.chain.escrow[poolEnv.chain.escrow.length - 1] = 'funded';
+    err(await poolEnv.life.reconcile(prepared.intentId), 'INTEGRITY_FAILURE', 'a visible effect cannot excuse contradictory pool evidence');
+    assert.deepEqual(await stored(poolEnv, prepared.intentId), before);
+    assert.equal(poolEnv.journal.isTerminalVerified(prepared.intentId), false);
   } finally { close(poolEnv); }
 });
 
@@ -1201,6 +1210,24 @@ test('F1 control: an omitted receipt with a consumed nonce and no escrow effect 
     const result = await outcome(env, release.intentId);
     assert.deepEqual([result.outcome, result.intent.state, result.escrowState], ['replaced', 'replaced', 'funded']);
     assert.deepEqual(authorized, [[release.intentId, 'replaced']]);
+  } finally { close(env); }
+});
+
+test('F1: a visible escrow effect prevents dropping a known hash when the nonce appears unused', async () => {
+  const env = await setup();
+  try {
+    const prepared = val(await env.life.prepare(fund()));
+    const sent = val(await env.life.submit(prepared));
+    env.chain.drop(sent.hash);
+    env.chain.mine(policy.dropAfterBlocks);
+    env.chain.escrow[env.chain.escrow.length - 1] = 'funded';
+    const authorized = await omittingReceipts(env, sent.hash);
+    const result = await outcome(env, prepared.intentId);
+    assert.deepEqual([result.outcome, result.intent.state, result.intent.submission.hash, result.escrowState],
+      ['pending', 'pending', sent.hash, 'funded']);
+    assert.deepEqual(authorized, []);
+    assert.equal(env.journal.isTerminalVerified(prepared.intentId), false);
+    assert.equal(env.wallet.sends, 1);
   } finally { close(env); }
 });
 
