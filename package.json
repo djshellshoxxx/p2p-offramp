@@ -11,6 +11,7 @@
     "test:specs": "python -m unittest discover -s scripts/tests -v",
     "test:evm": "cd contracts/evm && forge test",
     "test:evm:local": "node --import ./scripts/test-support/register-tsx.mjs scripts/test-evm-local-trade.mjs",
+    "test:eip1271:local": "node --import ./scripts/test-support/register-tsx.mjs scripts/test-eip1271-local.mjs",
     "test:exchange:evm": "node --import ./scripts/test-support/register-tsx.mjs scripts/test-exchange-evm-local.mjs",
     "test:payment:preflight": "node --test scripts/tests/fixture-receipt.test.mjs && node --import ./scripts/test-support/register-tsx.mjs scripts/test-payment-preflight-local.mjs",
     "test:locator:browser": "node scripts/test-release-locator-browser.mjs",
@@ -18,6 +19,7 @@
     "test:diagnostics:browser": "node scripts/test-diagnostics-browser.mjs",
     "test:backup:browser": "node scripts/test-backup-verification-browser.mjs",
     "test:update:runtime:browser": "node --test scripts/tests/update-attempts.test.mjs && node scripts/test-update-runtime-browser.mjs",
+    "test:updates:browser": "node scripts/test-release-update-browser.mjs",
     "test:recovery:browser": "node scripts/test-recovery-references-browser.mjs",
     "test:recovery:evm": "node --import ./scripts/test-support/register-tsx.mjs --test scripts/tests/evm-recovery.test.mjs scripts/tests/evm-recovery-endpoint-options.test.mjs scripts/tests/sepolia-release-assets.test.mjs && node --import ./scripts/test-support/register-tsx.mjs scripts/test-evm-recovery-local.mjs && node --import ./scripts/test-support/register-tsx.mjs scripts/test-evm-recovery-releases-local.mjs",
     "acceptance:report": "node scripts/acceptance-report.mjs",
@@ -39,16 +41,17 @@
     "build:testnet": "npm run typecheck && node apps/web/scripts/build.mjs testnet",
     "build:localnet": "node apps/web/scripts/build.mjs localnet",
     "check:docs": "node --import ./scripts/test-support/register-tsx.mjs scripts/docs/validate.mjs",
+    "check:docs:bindings": "node --import ./scripts/test-support/register-tsx.mjs scripts/docs/preflight.mjs",
     "test:tooling": "node --import ./scripts/test-support/register-tsx.mjs --test scripts/docs/validate.test.mjs scripts/docs/generate.test.mjs scripts/lab/recipe.test.mjs scripts/tests/tool-path.test.mjs scripts/portal/build.test.mjs scripts/distribution/stage.test.mjs scripts/tests/refresh-evidence-manifest.test.mjs scripts/tests/governance-main-ancestry.test.mjs scripts/tests/update-attempts.test.mjs",
     "test:portal:browser": "node scripts/test-scriptless-portal-browser.mjs",
     "test:distribution:browser": "node scripts/distribution/browser.test.mjs",
     "check:governance": "node --import ./scripts/test-support/register-tsx.mjs scripts/governance/check-all.mjs && node scripts/governance/refresh-evidence-manifest.mjs --check",
-    "test:web:browser": "node scripts/test-web-build-browser.mjs && node scripts/test-trade-review-browser.mjs && node scripts/test-saved-reviews-browser.mjs && node scripts/test-saved-review-recovery-browser.mjs && node scripts/test-testnet-build-browser.mjs && npm run test:qr:browser",
+    "test:web:browser": "node scripts/test-web-build-browser.mjs && node scripts/test-trade-review-browser.mjs && node scripts/test-saved-reviews-browser.mjs && node scripts/test-saved-review-recovery-browser.mjs && node scripts/test-testnet-build-browser.mjs && npm run test:qr:browser && node scripts/test-sharing-startup-browser.mjs",
     "test:templates:browser": "node scripts/test-trade-templates-browser.mjs",
     "test:favorites:browser": "node scripts/test-saved-review-favorites-browser.mjs",
     "check:boundaries": "node scripts/check-import-boundaries.mjs",
     "test:build-policy": "node --test apps/web/scripts/artifact-policy.test.mjs apps/web/scripts/scan-build.test.mjs apps/web/scripts/source-locale.test.mjs scripts/tests/import-boundaries.test.mjs scripts/tests/verify-web-artifact.test.mjs apps/web/scripts/qr-build-policy.test.mjs",
-    "test:diagnostics": "node --test scripts/tests/capture-labels.test.mjs",
+    "test:diagnostics": "node --test scripts/tests/capture-labels.test.mjs scripts/tests/solana-payout-diagnostics.test.mjs",
     "test:fuzz": "node --test scripts/tests/evm-agreement-fuzz.test.mjs",
     "test:private:browser": "node scripts/test-g16-browser.mjs && node scripts/test-g16-adapter-browser.mjs && node scripts/test-g16-physical-browser.mjs && node scripts/test-release-browser.mjs",
     "test:escrow": "npm --prefix packages/escrow-evm test",
@@ -78,14 +81,17 @@
     "playwright-core": "1.64.1",
     "typescript": "7.0.2",
     "viem": "2.57.10",
-    "vite": "8.3.5"
+    "vite": "8.3.7"
   },
   "dependencies": {
     "@noble/ciphers": "2.4.0",
     "@noble/curves": "2.4.0",
     "@noble/hashes": "2.4.0",
+    "jsqr": "1.4.0",
     "react": "19.3.1",
-    "react-dom": "19.3.1",
-    "jsqr": "1.4.0"
+    "react-dom": "19.3.1"
+  },
+  "overrides": {
+    "ws": "8.23.2"
   }
 }

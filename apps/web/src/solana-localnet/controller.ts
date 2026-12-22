@@ -1,19 +1,39 @@
-/** One local recovery owner per Worker. Canonical receipts and all native intents remain in the encrypted vault. */
+/** One local trade owner per Worker. Canonical receipts and all native intents remain in the encrypted vault. */
+import { TermsError } from '../../../../packages/domain/index.ts';
 import { EncryptedVaultService, EncryptedBackupService, type VaultStore } from '../../../../packages/storage/index.ts';
-import { decodeBase64url, encodeBase64url, parseStrictJsonBytes, type VaultSession, type VaultSessionLease } from '../../../../packages/schemas/index.ts';
-import { createSolanaEscrowClient, SolanaVaultJournal, parseRecoveryDocument, recoveryBinding, recoveryExits, decodeBase64,
+import { decodeBase64url, encodeBase64url, parseStrictJsonBytes, parseBackupVerificationReceipt, ValidationError, type BackupVerificationReceipt, type PrivateRecordV1, type TradeBinding, type VaultSession, type VaultSessionLease } from '../../../../packages/schemas/index.ts';
+import { createSolanaEscrowClient, isSolanaSendRpc, SolanaVaultJournal, createRecoveryDocument, projectNativeFundingReview, parseRecoveryDocument, recoveryBinding, recoveryExits, decodeBase64,
   encodeBase64, unsignedTransaction, type SolanaEscrowClient, type PreparedSolanaAction, type SolanaRecoveryDocument,
-  type BoundSolanaTrade, type SolanaWalletPort, type SolanaWalletSession, type SolanaReadRpc, type SolanaEscrowSnapshot,
-  type SolanaIntentRecord } from '../../../../packages/chain-solana/localnet.ts';
+  type BoundSolanaTrade, type SolanaWalletPort, type SolanaWalletSession, type SolanaReadRpc, type SolanaSendRpc, type SolanaEscrowSnapshot,
+  type SolanaIntentRecord, type PreparedSolanaFunding, type SolanaJournalState, type PreparedSolanaJournalMigration } from '../../../../packages/chain-solana/localnet.ts';
+import { parseSolanaFundingProposal, createSolanaFundingProposalRecord, decodeSolanaFundingProposalRecord,
+  SOLANA_FUNDING_PROPOSAL_RECORD_FORMAT, type NativeSolanaFundingTerms, type SolanaFundingProposalRecord } from './funding-proposal.ts';
+import { riskKey, riskRecord, riskRecordId, validRiskRecord } from './manual-risk.ts';
 import type { SolanaLocalnetConfig } from './config.ts';
-import type { SolanaCommand, SolanaResult, SolanaReview, SolanaSnapshot, SolanaTradeView } from './protocol.ts';
-import { fields, fail, parseSolanaCommand, SolanaUiFailure } from './validation.ts';
+import type { SolanaCommand, SolanaResult, SolanaReview, SolanaRiskAcknowledgement, SolanaMigrationReview, SolanaRebuild, SolanaSnapshot, SolanaTradeView, SolanaFundingProposalView } from './protocol.ts';
+import { clearVerificationInput, fields, fail, isLockedCommand, parseMigrationReview, parseSolanaCommand, SolanaUiFailure } from './validation.ts';
 
 const RECORD_FORMAT = 'p2p-offramp/solana-local-recovery/v1';
 const MAX_TRADES = 8, REVIEW_MS = 30000, IDLE_MS = 300000;
 const hex = (bytes: Uint8Array): string => Array.from(bytes, x => x.toString(16).padStart(2, '0')).join('');
 const randomId = () => hex(crypto.getRandomValues(new Uint8Array(16)));
-const pending = (r: SolanaIntentRecord) => !['finalized', 'failed', 'dropped', 'cancelled'].includes(r.state);
+// Older clients persisted signed cancellations. Their signatures can still land and require reconciliation.
+const displayState = (r: SolanaIntentRecord) => r.state === 'cancelled' && r.signature !== null ? 'signed' : r.state;
+const pending = (r: SolanaIntentRecord) => !['finalized', 'failed', 'dropped', 'cancelled'].includes(displayState(r));
+// A finalized signature can be observed after the first escrow read even at the same slot.
+// Require the native reader to validate that effect before exposing any further actions.
+function needsPostReconcileRead(previous: readonly SolanaIntentRecord[], intents: readonly SolanaIntentRecord[], slot: string) {
+  return intents.some(r => r.outcome !== null && (BigInt(r.outcome.slot) > BigInt(slot) ||
+    r.state === 'finalized' && !previous.some(p => p.intentId === r.intentId && p.state === 'finalized')));
+}
+/** Mirror the journal's replacement selection without turning a stale UI choice into a storage conflict. */
+function intentSelectionAllowed(records: readonly SolanaIntentRecord[], action: string, rebuildOf?: string): boolean {
+  const successors = new Set(records.map(record => record.replacementOf).filter(id => id !== null));
+  if (rebuildOf !== undefined) return records.some(record => record.intentId === rebuildOf &&
+    record.action === action && record.state === 'dropped' && !successors.has(record.intentId));
+  const latest = records.filter(record => record.action === action).sort((a, b) => a.createdAt - b.createdAt).at(-1);
+  return latest?.state !== 'dropped' || successors.has(latest.intentId);
+}
 function value<T>(r: { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: { readonly code: string } }): T {
   return r.ok ? r.value : fail(r.error.code);
 }
@@ -21,27 +41,84 @@ interface Trade {
   readonly document: SolanaRecoveryDocument; readonly bound: BoundSolanaTrade; readonly role: 'seller' | 'buyer'; readonly restored: boolean;
   snapshot: SolanaEscrowSnapshot | null; observedAt: number; intents: readonly SolanaIntentRecord[];
 }
-interface Review { readonly public: SolanaReview; readonly prepared: PreparedSolanaAction; readonly wallet: SolanaWalletSession; readonly epoch: number }
+interface Proposal {
+  readonly record: PrivateRecordV1; readonly value: SolanaFundingProposalRecord; readonly bound: BoundSolanaTrade | null;
+  readonly bindingStatus: SolanaFundingProposalView['bindingStatus'];
+  readonly observation: { snapshot: SolanaEscrowSnapshot | null; observedAt: number; intents: readonly SolanaIntentRecord[] };
+}
+const bindingId = (binding: TradeBinding): string => JSON.stringify([binding.chain, binding.networkId, binding.deploymentId, binding.tradeId]);
+function reservations(terms: Pick<NativeSolanaFundingTerms, 'genesisHash' | 'programId' | 'seller' | 'sellerNonce'>, escrow: string | null): string[] {
+  return [`seed:${JSON.stringify([terms.genesisHash, terms.programId, terms.seller, terms.sellerNonce])}`,
+    ...(escrow === null ? [] : [`address:${JSON.stringify([terms.genesisHash, escrow])}`])];
+}
+interface FundingWalletOwner {
+  readonly proposalId: string; readonly proposal: Proposal; readonly bound: BoundSolanaTrade;
+  readonly wallet: SolanaWalletSession; readonly client: SolanaEscrowClient;
+  readonly profileId: string; readonly sessionId: string; readonly epoch: number;
+}
+interface Migration {
+  readonly public: SolanaMigrationReview; readonly prepared: PreparedSolanaJournalMigration;
+  readonly epoch: number; readonly profileId: string; readonly deadline: number; readonly client: SolanaEscrowClient;
+}
+interface ReviewBase {
+  readonly public: SolanaReview; readonly wallet: SolanaWalletSession; readonly epoch: number; readonly client: SolanaEscrowClient;
+}
+type Review = (ReviewBase & { readonly kind: 'recovery'; readonly prepared: PreparedSolanaAction })
+  | (ReviewBase & { readonly kind: 'funding'; readonly prepared: PreparedSolanaFunding; readonly owner: FundingWalletOwner });
+function fundingFields(view: ReturnType<typeof projectNativeFundingReview>): SolanaReview['fields'] {
+  return [
+    ['Action', 'fund'], ['Network', view.network.id], ['Network genesis', view.network.genesisHash],
+    ['Deployment', view.deployment.id], ['Immutable program', view.deployment.programId],
+    ['ProgramData address', view.deployment.programDataAddress], ['ProgramData SHA-256', view.deployment.programDataSha256],
+    ['Artifact SHA-256', view.deployment.artifactSha256], ['Deployment pin evidence', 'Supplied bound trade'],
+    ['Escrow', view.escrow], ['Terms SHA-256', view.terms.hash], ['Order ID', view.terms.orderId],
+    ['Seller', view.terms.seller], ['Buyer', view.terms.buyer], ['Seller nonce', view.terms.sellerNonce],
+    ['Revision', view.terms.revision], ['Private agreement SHA-256', view.terms.privateAgreementHash],
+    ['Capabilities SHA-256', view.terms.capabilitiesHash], ['Asset', 'Native SOL (' + view.principal.assetId + ')'],
+    ['Principal (lamports)', view.principal.amountBaseUnits], ['Funding source', view.fundingSource.address],
+    ['Acceptance deadline (chain seconds)', view.terms.acceptBeforeSeconds], ['Escrow expiry (chain seconds)', view.terms.escrowExpirySeconds],
+    ['Fee payer', view.transaction.feePayer], ['Recent blockhash', view.transaction.blockhash],
+    ['Last valid block height', view.transaction.lastValidBlockHeight], ['Height evidence', 'Supplied metadata; confirmation rechecks freshness'],
+    ['Message (base64)', view.transaction.message], ['Network fee (lamports)', 'Unknown'], ['Escrow rent (lamports)', 'Unknown'],
+    ['Total debit (lamports)', 'Unknown'], ['Peer acceptance', 'Not established'], ['Funding outcome', 'Not established'],
+  ].map(([label, value]) => ({ label: label!, value: value! }));
+}
 export interface SolanaControllerOptions {
+  readonly exportOnly?: boolean;
   readonly store?: VaultStore; readonly onSnapshot?: (snapshot: SolanaSnapshot) => void;
   readonly now?: () => number; readonly monotonicNow?: () => number;
 }
 export class SolanaRecoveryController {
-  readonly #config: SolanaLocalnetConfig; readonly #walletPort: SolanaWalletPort; readonly #rpc: SolanaReadRpc;
+  readonly #config: SolanaLocalnetConfig; readonly #walletPort: SolanaWalletPort;
+  readonly #rpc: SolanaReadRpc; readonly #sendRpc: SolanaSendRpc;
   readonly #options: SolanaControllerOptions; readonly #vault: EncryptedVaultService; readonly #backup: EncryptedBackupService;
   #session: VaultSession | null = null; #lease: VaultSessionLease | null = null; #journal: SolanaVaultJournal | null = null;
   #client: SolanaEscrowClient | null = null; #wallet: SolanaWalletSession | null = null; #review: Review | null = null;
-  #trades = new Map<string, Trade>(); #profiles: readonly string[] = []; #epoch = 0; #busy = false; #closed = false;
+  #fundingWallet: FundingWalletOwner | null = null;
+  readonly #acknowledged = new Set<string>();
+  readonly #journals = new Map<string, SolanaJournalState>();
+  #migration: Migration | null = null;
+  #trades = new Map<string, Trade>(); #proposals = new Map<string, Proposal>(); #profiles: readonly string[] = []; #epoch = 0; #busy = false; #closed = false;
   #dropping = false; #error: string | null = null; #abort = new AbortController(); #deadline = 0; #lastMono = 0;
   #idle: ReturnType<typeof setTimeout> | undefined; #reviewTimer: ReturnType<typeof setTimeout> | undefined;
-  constructor(config: SolanaLocalnetConfig, wallet: SolanaWalletPort, rpc: SolanaReadRpc, options: SolanaControllerOptions = {}) {
+  constructor(
+    config: SolanaLocalnetConfig, wallet: SolanaWalletPort, rpc: SolanaReadRpc, sendRpc: SolanaSendRpc,
+    options: SolanaControllerOptions = {},
+  ) {
     if (config.ReleaseEnabled !== 0 || config.network.chain !== 'solana' || config.network.environment !== 'local') fail('WRONG_CHAIN');
-    this.#config = config; this.#walletPort = wallet; this.#rpc = rpc; this.#options = options;
+    if (!rpc || typeof rpc !== 'object' || !isSolanaSendRpc(sendRpc) || (sendRpc as unknown) === (rpc as unknown)) fail('INVALID_INPUT');
+    this.#config = config; this.#walletPort = wallet; this.#rpc = rpc; this.#sendRpc = sendRpc; this.#options = options;
     this.#vault = new EncryptedVaultService(options.store, crypto, { lifecycle: false });
     this.#backup = new EncryptedBackupService(options.store);
   }
   #now = () => (this.#options.now ?? Date.now)();
   #mono = () => (this.#options.monotonicNow ?? (() => performance.now()))();
+  #reviewDeadlines() {
+    return { expiresAtMs: this.#now() + REVIEW_MS, monotonicExpiresAtMs: performance.timeOrigin + this.#mono() + REVIEW_MS };
+  }
+  #reviewFresh(review: SolanaReview): boolean {
+    return this.#now() < review.expiresAtMs && performance.timeOrigin + this.#mono() < review.monotonicExpiresAtMs;
+  }
   #current(epoch = this.#epoch): boolean {
     const now = this.#mono();
     if (!Number.isFinite(now) || now < this.#lastMono || this.#session && now >= this.#deadline) { this.#drop(); return false; }
@@ -53,25 +130,134 @@ export class SolanaRecoveryController {
     clearTimeout(this.#idle); this.#deadline = this.#mono() + IDLE_MS;
     this.#idle = setTimeout(() => { this.#drop(); this.#emit(); }, IDLE_MS);
   }
-  #clearReview(): void { this.#review = null; clearTimeout(this.#reviewTimer); }
+  #clearReview(): void { this.#migration = null; this.#review = null; clearTimeout(this.#reviewTimer); }
   #drop(): void {
     if (this.#dropping) return; this.#dropping = true;
     this.#epoch++; this.#abort.abort(); this.#abort = new AbortController(); clearTimeout(this.#idle); this.#clearReview();
     this.#client?.dispose(); this.#client = null; this.#journal?.dispose(); this.#journal = null;
-    this.#wallet = null; this.#lease?.dispose(); this.#lease = null; this.#session = null;
-    this.#vault.lockAll(); this.#trades.clear(); this.#dropping = false;
+    this.#wallet = null; this.#fundingWallet = null; this.#lease?.dispose(); this.#lease = null; this.#session = null;
+    this.#vault.lockAll(); this.#acknowledged.clear(); this.#journals.clear(); this.#trades.clear(); this.#proposals.clear(); this.#dropping = false;
   }
   /** Called synchronously by the Worker event handler. No existing prepared handle survives a wallet change. */
   walletChanged(): void {
     this.#epoch++; this.#abort.abort(); this.#abort = new AbortController(); this.#clearReview();
-    this.#client?.dispose(); this.#client = null; this.#wallet = null; this.#emit();
+    this.#client?.dispose(); this.#client = null; this.#wallet = null; this.#fundingWallet = null; this.#emit();
   }
   dispose(): void { if (!this.#closed) { this.#drop(); this.#closed = true; this.#vault.dispose(); this.#backup.dispose(); } }
   #native(): SolanaEscrowClient {
     this.#guard();
-    this.#client ??= createSolanaEscrowClient({ rpc: this.#rpc, wallet: this.#walletPort, journal: this.#journal!, registry: this.#config.registry,
-      clock: { now: this.#now }, margins: this.#config.margins, walletChain: 'solana:localnet' });
+    this.#client ??= createSolanaEscrowClient({ rpc: this.#rpc, sendRpc: this.#sendRpc, wallet: this.#walletPort,
+      journal: this.#journal!, registry: this.#config.registry, clock: { now: this.#now }, margins: this.#config.margins,
+      walletChain: 'solana:localnet' });
     return this.#client;
+  }
+  async #readRisk(termsHash: string, role: Trade['role'], epoch: number) {
+    const key = riskKey(termsHash, role), session = this.#session!;
+    const id = await riskRecordId(session.profileId, key); this.#guard(epoch);
+    const record = value(await this.#vault.read(session.sessionId, id)); this.#guard(epoch);
+    if (validRiskRecord(record, key)) this.#acknowledged.add(key);
+    else this.#acknowledged.delete(key);
+    return { key, id, record };
+  }
+  async #acknowledge(ack: SolanaRiskAcknowledgement): Promise<void> {
+    if (this.#review) fail('REVIEW_ACTIVE');
+    const trade = this.#trades.get(ack.termsHash);
+    if (trade ? trade.role !== ack.role : ack.role !== 'seller' ||
+        ![...this.#proposals.values()].some(p => p.bound?.termsHash === ack.termsHash)) fail('UNAUTHORIZED');
+    const epoch = this.#epoch, session = this.#session!, revision = this.#lease!.current()!.revision;
+    const { key, id, record } = await this.#readRisk(ack.termsHash, ack.role, epoch);
+    if (this.#acknowledged.has(key)) return;
+    // A reserved ID is never permission to replace an unknown, future or malformed preference.
+    if (record !== null) fail('MANUAL_RISK_CONFLICT');
+    value(await this.#vault.commit(session.sessionId, revision,
+      [{ op: 'put', record: riskRecord(id, ack, this.#now()) }], this.#abort.signal, () => this.#guard(epoch)));
+    this.#guard(epoch); this.#acknowledged.add(key);
+  }
+  #requireConsent(termsHash: string, role: Trade['role']): void {
+    if (!this.#acknowledged.has(riskKey(termsHash, role))) fail('MANUAL_RISK_REQUIRED');
+  }
+  async #records(bound: BoundSolanaTrade, epoch: number): Promise<readonly SolanaIntentRecord[]> {
+    const journal = value(await this.#native().journalState(bound)); this.#guard(epoch);
+    this.#journals.set(bindingId(bound.binding), journal);
+    return journal.entries.map(entry => entry.record);
+  }
+  #identity(record: SolanaIntentRecord) {
+    if (record.state !== 'dropped') return {};
+    const entry = this.#journals.get(bindingId(record.binding))?.entries.find(e => e.record.intentId === record.intentId);
+    return entry?.identity ? { identity: entry.identity } : {};
+  }
+  #checkSelection(bound: BoundSolanaTrade, records: readonly SolanaIntentRecord[], action: string, rebuild?: SolanaRebuild) {
+    const id = typeof rebuild === 'string' ? rebuild : rebuild?.intentId;
+    if (!intentSelectionAllowed(records, action, id)) fail('REPLACEMENT_REQUIRED');
+    if (rebuild === undefined) return;
+    const journal = this.#journals.get(bindingId(bound.binding));
+    const captured = journal?.entries.find(e => e.record.intentId === id)?.identity;
+    if (typeof rebuild === 'string' ? journal?.version !== 1 : !captured ||
+        captured.originProfileId !== rebuild.originProfileId || captured.generation !== rebuild.generation ||
+        bindingId(captured.binding) !== bindingId(rebuild.binding)) fail('REPLACEMENT_REQUIRED');
+  }
+  #currentMigration(): Migration | null {
+    const review = this.#migration;
+    if (review && (review.epoch !== this.#epoch || review.profileId !== this.#session?.profileId ||
+        review.client !== this.#client || !(this.#now() < review.public.expiresAtMs) || !(this.#mono() < review.deadline))) {
+      this.#clearReview();
+    }
+    return this.#migration;
+  }
+  async #prepareMigration(tradeId: string): Promise<void> {
+    if (this.#review || this.#currentMigration()) fail('REVIEW_ACTIVE');
+    const trade = this.#trades.get(tradeId);
+    const proposal = [...this.#proposals.values()].find(p => p.bound?.binding.tradeId === tradeId);
+    const bound = trade?.bound ?? proposal?.bound;
+    if (!bound) fail('TRADE_NOT_FOUND');
+    const epoch = this.#epoch, client = this.#native();
+    const journal = value(await client.journalState(bound)); this.#guard(epoch);
+    if (journal.version === 2) fail('ALREADY_UPGRADED');
+    const prepared = value(await client.prepareJournalMigration(bound)); this.#guard(epoch);
+    const display = parseMigrationReview({ ...prepared, id: randomId(), expiresAtMs: this.#now() + REVIEW_MS });
+    const review = { public: display, prepared, epoch, profileId: this.#session!.profileId,
+      client, deadline: this.#mono() + REVIEW_MS };
+    this.#migration = review;
+    this.#reviewTimer = setTimeout(() => {
+      if (this.#migration === review) { this.#clearReview(); this.#emit(); }
+    }, REVIEW_MS);
+  }
+  async #finishMigration(id: string, confirm: boolean): Promise<void> {
+    const review = this.#currentMigration();
+    if (!review || review.public.id !== id) fail('REVIEW_EXPIRED');
+    this.#clearReview();
+    if (!confirm) return;
+    // The opaque handle is consumed before any write. No general refresh, network or wallet action.
+    try {
+      const journal = value(await review.client.confirmJournalMigration(review.prepared)); this.#guard(review.epoch);
+      this.#journals.set(bindingId(review.prepared.binding), journal);
+    } catch (error) {
+      // Reopen the vault to determine the outcome of an uncertain CAS. Never retry it automatically.
+      this.#drop(); throw error;
+    }
+  }
+  #inventory(): readonly { readonly identity: string; readonly reservations: readonly string[] }[] {
+    return [...[...this.#trades.values()].map(trade => ({ identity: bindingId(trade.bound.binding),
+      reservations: reservations(trade.document.terms, trade.bound.escrow.address) })),
+    ...[...this.#proposals.values()].map(proposal => ({ identity: bindingId(proposal.value.binding),
+      reservations: reservations(proposal.value.proposal.terms, proposal.bound?.escrow.address ?? null) }))];
+  }
+  #capacity(binding: TradeBinding): void {
+    const identities = new Set(this.#inventory().map(item => item.identity));
+    if (!identities.has(bindingId(binding)) && identities.size >= MAX_TRADES) fail('LIMIT_EXCEEDED');
+  }
+  #retainedProposal(record: PrivateRecordV1, data: SolanaFundingProposalRecord): Proposal {
+    const config = this.#config, network = config.network, deployment = network.deployments[0]!, pins = data.configuration;
+    const compatible = data.binding.networkId === network.id && data.binding.deploymentId === deployment.id &&
+      data.proposal.terms.genesisHash === network.genesisHash && data.proposal.terms.programId === deployment.address &&
+      pins.registrySha256 === config.registrySha256 && deployment.runtime.kind === 'solana-program' &&
+      pins.programDataSha256 === deployment.runtime.programDataSha256 && pins.artifactSha256 === deployment.artifactSha256 &&
+      pins.assetId === network.assets[0]!.id && pins.rpcUrl === config.rpcUrl &&
+      pins.margins.submitMarginSeconds === config.margins.submitMarginSeconds && pins.margins.releaseMarginSeconds === config.margins.releaseMarginSeconds;
+    const bound = compatible ? this.#native().bind(data.binding, data.proposal.terms) : null;
+    return Object.freeze({ record: Object.freeze({ ...record }), value: data, bound: bound?.ok ? bound.value : null,
+      bindingStatus: !compatible ? 'configuration-mismatch' : bound?.ok ? 'available' : 'unsupported',
+      observation: { snapshot: null, observedAt: 0, intents: [] } });
   }
   #emit(): void { try { this.#options.onSnapshot?.(this.snapshot()); } catch { /* Display observers have no authority. */ } }
   snapshot(): SolanaSnapshot {
@@ -83,19 +269,45 @@ export class SolanaRecoveryController {
       const topUp = custody?.kind === 'native' && blockers.includes('rent-shortfall') && custody.rentExemptMinimum !== null
         ? (BigInt(custody.rentExemptMinimum) - (BigInt(custody.lamports) - BigInt(custody.principalHeld))).toString() : null;
       // A known shortfall may enter review; prepare still enforces the caller's explicit top-up cap.
-      const eligible = (name: 'release' | 'refund' | 'payout') => !!wallet && wallet.tradeId === d.termsHash &&
-        !trade.intents.some(pending) && exits?.ok === true && exits.value.exits.some(e => e.exit === name && e.roles.includes(trade.role) &&
+      const manualRiskAcknowledged = this.#acknowledged.has(riskKey(d.termsHash, trade.role));
+      const eligible = (name: 'release' | 'refund' | 'payout', rebuildOf?: string) => manualRiskAcknowledged && !!wallet &&
+        wallet.tradeId === d.termsHash && wallet.role === trade.role && !trade.intents.some(pending) &&
+        intentSelectionAllowed(trade.intents, name, rebuildOf) &&
+        (name !== 'payout' || !blockers.includes('rent-unknown')) && exits?.ok === true &&
+        exits.value.exits.some(e => e.exit === name && e.roles.includes(trade.role) &&
           (e.open || name === 'payout' && e.reason === 'rent-shortfall' && topUp !== null));
       return { id: d.termsHash, role: trade.role, seller: d.roles.seller, buyer: d.roles.buyer, amountBaseUnits: d.terms.amountBaseUnits,
         deadlineSeconds: d.terms.escrowExpirySeconds, escrow: d.escrow.address, state: fresh && s?.escrow ? s.escrow.state : 'unverified',
         paidOut: fresh && s?.escrow?.paidOut === true, chainTimeSeconds: fresh ? s!.live.timestampSeconds : null, restored: trade.restored,
-        intents: trade.intents.map(r => ({ id: r.intentId, action: r.action, state: r.state, signature: r.signature })),
+        manualRiskAcknowledged, journalVersion: this.#journals.get(bindingId(trade.bound.binding))?.version ?? null,
+        intents: trade.intents.map(r => ({ ...this.#identity(r), id: r.intentId, action: r.action, state: displayState(r), signature: r.signature,
+          canRebuild: (r.action === 'release' || r.action === 'refund' || r.action === 'payout') && eligible(r.action, r.intentId) })),
         payoutBlockedBy: blockers, rentTopUpLamports: topUp, canRelease: eligible('release'), canRefund: eligible('refund'),
-        canPayout: eligible('payout') && !blockers.includes('rent-unknown') };
+        canPayout: eligible('payout') };
+    }) : [];
+    const inventory = open ? this.#inventory() : [], groups = new Map<string, Set<string>>();
+    for (const item of inventory) for (const key of item.reservations) {
+      const identities = groups.get(key) ?? new Set<string>(); identities.add(item.identity); groups.set(key, identities);
+    }
+    const recovered = new Set(open ? [...this.#trades.values()].map(trade => bindingId(trade.bound.binding)) : []);
+    const proposals: SolanaFundingProposalView[] = open ? [...this.#proposals.values()].map(proposal => {
+      const data = proposal.value, escrow = proposal.bound?.escrow.address ?? null;
+      const observation = this.#paired(proposal) ?? proposal.observation, read = observation.snapshot;
+      const fresh = read !== null && this.#now() >= observation.observedAt && this.#now() - observation.observedAt < 60000;
+      return { id: proposal.record.id, binding: data.binding, terms: data.proposal.terms, escrow,
+        restored: data.originProfileId !== this.#session!.profileId, bindingStatus: proposal.bindingStatus,
+        recoveryRetained: recovered.has(bindingId(data.binding)),
+        state: fresh ? read.escrow?.state ?? 'absent' : 'unverified', chainTimeSeconds: fresh ? read.live.timestampSeconds : null,
+        walletConnected: this.#fundingWallet?.proposal === proposal && this.#fundingReferences(this.#fundingWallet),
+        manualRiskAcknowledged: this.#acknowledged.has(riskKey(data.binding.tradeId, 'seller')),
+        journalVersion: this.#journals.get(bindingId(data.binding))?.version ?? null,
+        intents: observation.intents.map(r => ({ ...this.#identity(r), id: r.intentId, action: r.action, state: displayState(r), signature: r.signature, replacementOf: r.replacementOf })),
+        escrowConflict: reservations(data.proposal.terms, escrow).some(key => (groups.get(key)?.size ?? 0) > 1) };
     }) : [];
     return { version: 1, phase: this.#busy ? 'working' : !open ? 'locked' : 'ready', profileIds: this.#profiles,
       profileId: open ? this.#session!.profileId : null, wallet: open && wallet ? { address: wallet.address, tradeId: wallet.tradeId } : null,
-      trades, review: open ? this.#review?.public ?? null : null, error: this.#error };
+      migrationReview: open ? this.#currentMigration()?.public ?? null : null,
+      trades, proposals, tradeCapacity: { used: new Set(inventory.map(item => item.identity)).size, limit: MAX_TRADES }, review: open ? this.#review?.public ?? null : null, error: this.#error };
   }
   #bind(document: SolanaRecoveryDocument): BoundSolanaTrade {
     const network = this.#config.network, deployment = network.deployments[0]!;
@@ -115,16 +327,32 @@ export class SolanaRecoveryController {
     this.#lease = value(this.#vault.captureSession(session, () => { this.#drop(); this.#emit(); }));
     this.#journal = new SolanaVaultJournal(this.#vault, session);
     const records = value(await this.#vault.list(session.sessionId, 'trade')); this.#guard(epoch);
+    const trades = new Map<string, Trade>(), proposals = new Map<string, Proposal>(), proposalBindings = new Set<string>();
     for (const record of records) {
       const raw = parseStrictJsonBytes(decodeBase64url(record.payload, 1, 16384), 16384) as Record<string, unknown>;
+      if (raw?.format === SOLANA_FUNDING_PROPOSAL_RECORD_FORMAT) {
+        const data = await decodeSolanaFundingProposalRecord(record); this.#guard(epoch);
+        const identity = bindingId(data.binding);
+        if (proposalBindings.has(identity) || proposals.has(record.id)) fail('INTEGRITY_FAILURE');
+        proposalBindings.add(identity); proposals.set(record.id, this.#retainedProposal(record, data)); continue;
+      }
       if (!raw || raw.format !== RECORD_FORMAT) continue;
       const data = fields(raw, ['format', 'document', 'role', 'originProfileId']);
       if (record.schemaVersion !== 1 || !['seller', 'buyer'].includes(data.role as string) || typeof data.originProfileId !== 'string' || !/^[0-9a-f]{32}$/.test(data.originProfileId)) fail('INTEGRITY_FAILURE');
       const document = parseRecoveryDocument(data.document), bound = this.#bind(document);
-      if (record.id !== await this.#recordId(document.termsHash) || this.#trades.has(document.termsHash) || this.#trades.size >= MAX_TRADES) fail('INTEGRITY_FAILURE');
+      if (record.id !== await this.#recordId(document.termsHash) || trades.has(document.termsHash)) fail('INTEGRITY_FAILURE');
       this.#guard(epoch);
-      this.#trades.set(document.termsHash, { document, bound, role: data.role as 'seller' | 'buyer', restored: data.originProfileId !== session.profileId,
+      trades.set(document.termsHash, { document, bound, role: data.role as 'seller' | 'buyer', restored: data.originProfileId !== session.profileId,
         snapshot: null, observedAt: 0, intents: [] });
+    }
+    this.#guard(epoch); this.#trades = trades; this.#proposals = proposals;
+    for (const proposal of proposals.values()) if (proposal.bound) {
+      await this.#readRisk(proposal.bound.termsHash, 'seller', epoch);
+      proposal.observation.intents = await this.#records(proposal.bound, epoch);
+    }
+    for (const trade of trades.values()) {
+      await this.#readRisk(trade.bound.termsHash, trade.role, epoch);
+      trade.intents = await this.#records(trade.bound, epoch);
     }
     await this.#refresh(true);
   }
@@ -133,39 +361,274 @@ export class SolanaRecoveryController {
     for (const trade of this.#trades.values()) {
       trade.snapshot = null;
       try {
-        trade.intents = value(await (recover ? client.recover(trade.bound) : client.reconcile(trade.bound))); this.#guard(epoch);
-        const read = value(await client.read(trade.bound)); this.#guard(epoch);
+        if (recover) {
+          trade.intents = value(await client.recover(trade.bound)); this.#guard(epoch);
+        }
+        let read = value(await client.read(trade.bound)); this.#guard(epoch);
         if (!read.escrow || read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
+        // Reconcile after read (and again if recover left an open intent) so a finalized slot advance
+        // cannot expose a settled snapshot while the preceding intent stays pending, then re-read if
+        // reconciliation observed a landing at a newer slot.
+        const intents = !recover || trade.intents.some(pending)
+          ? value(await client.reconcile(trade.bound))
+          : trade.intents;
+        this.#guard(epoch);
+        const recheck = needsPostReconcileRead(trade.intents, intents, read.live.height);
+        trade.intents = intents;
+        if (recheck) {
+          read = value(await client.read(trade.bound)); this.#guard(epoch);
+          if (!read.escrow || read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
+        }
         trade.snapshot = read; trade.observedAt = this.#now();
-      } catch (error) { this.#guard(epoch); this.#error = error instanceof SolanaUiFailure ? error.code : 'UNAVAILABLE'; }
+      } catch (error) {
+        const code = error instanceof SolanaUiFailure ? error.code : 'UNAVAILABLE';
+        if (['LOCKED', 'CONFLICT', 'STORAGE_UNAVAILABLE'].includes(code)) fail(code);
+        this.#guard(epoch);
+        this.#error = code;
+      }
     }
   }
   async #import(text: string, role: 'seller' | 'buyer'): Promise<void> {
-    if (this.#trades.size >= MAX_TRADES) fail('LIMIT_EXCEEDED');
     const epoch = this.#epoch, document = parseRecoveryDocument(parseStrictJsonBytes(new TextEncoder().encode(text), 16384));
     if (this.#trades.has(document.termsHash)) fail('CONFLICT');
-    const bound = this.#bind(document), client = this.#native(), read = value(await client.read(bound)); this.#guard(epoch);
+    const bound = this.#bind(document); this.#capacity(bound.binding);
+    const client = this.#native(), read = value(await client.read(bound)); this.#guard(epoch);
     if (!read.escrow || read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
     const id = await this.#recordId(document.termsHash); this.#guard(epoch);
-    const payload = encodeBase64url(new TextEncoder().encode(JSON.stringify({ format: RECORD_FORMAT, document, role, originProfileId: this.#session!.profileId })));
-    value(await this.#vault.commit(this.#session!.sessionId, this.#lease!.current()!.revision, [{ op: 'put', record: { id, kind: 'trade', schemaVersion: 1, payload } }], this.#abort.signal, () => this.#guard(epoch)));
+    const session = this.#session!, revision = this.#lease!.current()!.revision, signal = this.#abort.signal;
+    const occupied = value(await this.#vault.read(session.sessionId, id)); this.#guard(epoch);
+    if (occupied !== null) fail('CONFLICT');
+    const payload = encodeBase64url(new TextEncoder().encode(JSON.stringify({ format: RECORD_FORMAT, document, role, originProfileId: session.profileId })));
+    value(await this.#vault.commit(session.sessionId, revision, [{ op: 'put', record: { id, kind: 'trade', schemaVersion: 1, payload } }], signal, () => this.#guard(epoch)));
     this.#guard(epoch);
-    this.#trades.set(document.termsHash, { document, bound, role, restored: false, snapshot: read, observedAt: this.#now(), intents: [] });
+    const intents = await this.#records(bound, epoch);
+    this.#trades.set(document.termsHash, { document, bound, role, restored: false, snapshot: read, observedAt: this.#now(), intents });
+    await this.#cancel(); this.#guard(epoch);
     await this.#refresh(true);
+  }
+  async #importProposal(text: string): Promise<void> {
+    const epoch = this.#epoch, session = this.#session!, signal = this.#abort.signal, bytes = new TextEncoder().encode(text);
+    let parsed: Awaited<ReturnType<typeof parseSolanaFundingProposal>>;
+    try { parsed = await parseSolanaFundingProposal(bytes); }
+    catch (error) { if (error instanceof TermsError || error instanceof ValidationError) fail(error.code); throw error; }
+    this.#guard(epoch);
+    const binding: TradeBinding = { chain: 'solana', networkId: this.#config.network.id,
+      deploymentId: this.#config.network.deployments[0]!.id, tradeId: parsed.termsHash }, identity = bindingId(binding);
+    if ([...this.#trades.values()].some(trade => bindingId(trade.bound.binding) === identity)) fail('CONFLICT');
+    const retained = [...this.#proposals.values()].find(proposal => bindingId(proposal.value.binding) === identity);
+    if (retained) {
+      if (JSON.stringify(retained.value.proposal) !== JSON.stringify(parsed.document)) fail('CONFLICT');
+      return;
+    }
+    const candidate = await createSolanaFundingProposalRecord(bytes, this.#config, session.profileId); this.#guard(epoch);
+    const bound = value(this.#native().bind(candidate.value.binding, candidate.value.proposal.terms));
+    const occupied = reservations(bound.terms, bound.escrow.address);
+    if (this.#inventory().some(item => item.identity !== identity && item.reservations.some(key => occupied.includes(key)))) fail('CONFLICT');
+    this.#capacity(bound.binding);
+    const revision = this.#lease!.current()!.revision;
+    const existing = value(await this.#vault.read(session.sessionId, candidate.record.id)); this.#guard(epoch);
+    if (existing !== null) fail('CONFLICT');
+    value(await this.#vault.commit(session.sessionId, revision, [{ op: 'put', record: candidate.record }],
+      signal, () => this.#guard(epoch))); this.#guard(epoch);
+    const intents = await this.#records(bound, epoch);
+    this.#proposals.set(candidate.record.id, Object.freeze({ ...candidate, bound, bindingStatus: 'available',
+      observation: { snapshot: null, observedAt: 0, intents } }));
+  }
+  #paired(proposal: Proposal): Trade | null {
+    const trade = this.#trades.get(proposal.value.binding.tradeId);
+    return trade && bindingId(trade.bound.binding) === bindingId(proposal.value.binding) ? trade : null;
+  }
+  /** Pure projection after snapshot's currentness admission; never revoke a session midway through its view. */
+  #fundingReferences(owner: FundingWalletOwner): boolean {
+    return this.#epoch === owner.epoch && this.#fundingWallet === owner && this.#client === owner.client && this.#wallet === owner.wallet &&
+      this.#session?.profileId === owner.profileId && this.#session?.sessionId === owner.sessionId &&
+      this.#proposals.get(owner.proposalId) === owner.proposal && owner.proposal.bound === owner.bound;
+  }
+  #ownsFunding(owner: FundingWalletOwner): boolean {
+    return this.#current(owner.epoch) && this.#fundingReferences(owner);
+  }
+  #fundingProposal(id: string): Proposal {
+    const proposal = this.#proposals.get(id); if (!proposal) fail('PROPOSAL_NOT_FOUND');
+    if (!proposal.bound || proposal.bindingStatus !== 'available') fail('WRONG_CHAIN');
+    const identity = bindingId(proposal.value.binding), occupied = reservations(proposal.value.proposal.terms, proposal.bound.escrow.address);
+    if (this.#paired(proposal) || this.#inventory().some(item => item.identity !== identity && item.reservations.some(key => occupied.includes(key)))) fail('CONFLICT');
+    return proposal;
+  }
+  async #promote(proposal: Proposal, read: SolanaEscrowSnapshot, epoch: number): Promise<void> {
+    this.#guard(epoch);
+    const bound = proposal.bound;
+    if (!bound || this.#proposals.get(proposal.record.id) !== proposal || !read.escrow || read.custody?.kind !== 'native') fail('INTEGRITY_FAILURE');
+    const existing = this.#trades.get(bound.termsHash);
+    if (existing) {
+      if (bindingId(existing.bound.binding) !== bindingId(bound.binding)) fail('CONFLICT');
+      return;
+    }
+    const document = value(createRecoveryDocument(bound));
+    // Maintained validation authenticates this reader snapshot, full binding and finalized observation.
+    value(recoveryExits(document, bound, read, this.#config.margins));
+    const id = await this.#recordId(document.termsHash); this.#guard(epoch);
+    const session = this.#session!, revision = this.#lease!.current()!.revision;
+    const occupied = value(await this.#vault.read(session.sessionId, id)); this.#guard(epoch);
+    if (occupied !== null) fail('CONFLICT');
+    const payload = encodeBase64url(new TextEncoder().encode(JSON.stringify({ format: RECORD_FORMAT, document,
+      role: 'seller', originProfileId: proposal.value.originProfileId })));
+    value(await this.#vault.commit(session.sessionId, revision, [{ op: 'put', record: { id, kind: 'trade', schemaVersion: 1, payload } }],
+      this.#abort.signal, () => this.#guard(epoch))); this.#guard(epoch);
+    this.#trades.set(document.termsHash, { document, bound, role: 'seller', restored: proposal.value.originProfileId !== session.profileId,
+      snapshot: read, observedAt: proposal.observation.observedAt, intents: proposal.observation.intents });
+  }
+  async #observeProposal(proposal: Proposal): Promise<void> {
+    if (!proposal.bound || this.#paired(proposal)) return;
+    const epoch = this.#epoch, client = this.#native(), state = proposal.observation; state.snapshot = null;
+    // A retained recovery has priority over an unfunded proposal for the same escrow. Reading it against
+    // conflicting proposal terms would lock the profile and hide the genuine trade's recovery controls.
+    if ([...this.#trades.values()].some(trade => trade.bound.escrow.address === proposal.bound!.escrow.address)) return;
+    let read: SolanaEscrowSnapshot;
+    try {
+      // Restored proposals can share a PDA. Probe before recovery so a mismatched proposal cannot
+      // block promotion of the actual funded terms. Keep all recovery and write conflicts fatal.
+      if ([...this.#proposals.values()].some(p => p !== proposal &&
+          p.bound?.escrow.address === proposal.bound!.escrow.address)) {
+        const probe = await client.read(proposal.bound); this.#guard(epoch);
+        if (!probe.ok && probe.error.code === 'CONFLICT') {
+          value(await this.#vault.assertFresh(this.#session!.sessionId, this.#abort.signal)); this.#guard(epoch);
+          return;
+        }
+        value(probe);
+      }
+      const retained = this.#review;
+      const liveReview = retained && this.#reviewFresh(retained.public) &&
+        retained.kind === 'funding' && retained.owner.proposal === proposal && this.#ownsFunding(retained.owner);
+      if (!liveReview) {
+        state.intents = value(await client.recover(proposal.bound)); this.#guard(epoch);
+      }
+      read = value(await client.read(proposal.bound)); this.#guard(epoch);
+      if (read.escrow && read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
+      // Reconcile after read so a finalized slot advance cannot promote a funded trade while its funding
+      // intent stays pending, then re-read if reconciliation observed a landing at a newer slot.
+      const intents = liveReview || state.intents.some(pending)
+        ? value(await client.reconcile(proposal.bound))
+        : state.intents;
+      this.#guard(epoch);
+      const recheck = needsPostReconcileRead(state.intents, intents, read.live.height);
+      state.intents = intents;
+      if (recheck) {
+        read = value(await client.read(proposal.bound)); this.#guard(epoch);
+        if (read.escrow && read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
+      }
+      state.snapshot = read; state.observedAt = this.#now();
+    } catch (error) {
+      this.#guard(epoch); const code = error instanceof SolanaUiFailure ? error.code : 'UNAVAILABLE';
+      if (['LOCKED', 'CONFLICT', 'STORAGE_UNAVAILABLE'].includes(code)) fail(code);
+      this.#error = code; return;
+    }
+    // Persistence failures reach dispatch's lock/revocation path, outside the ordinary read-error catch.
+    if (read.escrow) {
+      if (this.#review?.kind === 'funding' && this.#review.owner.proposal === proposal) {
+        await this.#cancel(); this.#guard(epoch);
+      }
+      await this.#promote(proposal, read, epoch);
+    }
+  }
+  async #refreshProposals(): Promise<void> {
+    for (const proposal of this.#proposals.values()) await this.#observeProposal(proposal);
+  }
+  async #connectFunding(id: string): Promise<void> {
+    const epoch = this.#epoch, proposal = this.#fundingProposal(id), bound = proposal.bound!, client = this.#native();
+    this.#requireConsent(bound.termsHash, 'seller');
+    await this.#cancel(); this.#guard(epoch);
+    this.#fundingWallet = null; this.#wallet = null;
+    const wallet = value(await client.connect(bound, 'seller')); this.#guard(epoch);
+    this.#wallet = wallet; this.#fundingWallet = { proposalId: id, proposal, bound, client, wallet,
+      profileId: this.#session!.profileId, sessionId: this.#session!.sessionId, epoch };
+    await this.#observeProposal(proposal);
+  }
+  async #prepareFunding(command: Extract<SolanaCommand, { type: 'funding.prepare' }>): Promise<void> {
+    const epoch = this.#epoch;
+    const proposal = this.#proposals.get(command.proposalId), owner = this.#fundingWallet;
+    if (!proposal) fail('PROPOSAL_NOT_FOUND');
+    if (!owner || owner.proposal !== proposal || !this.#ownsFunding(owner)) fail('WALLET_REQUIRED');
+    if (this.#paired(proposal)) fail('RECOVERY_REQUIRED');
+    this.#fundingProposal(command.proposalId);
+    this.#requireConsent(owner.bound.termsHash, 'seller');
+    const intents = await this.#records(owner.bound, epoch);
+    if (!this.#ownsFunding(owner)) fail('WALLET_REQUIRED');
+    proposal.observation.intents = intents;
+    this.#checkSelection(owner.bound, intents, 'fund', command.rebuildOf);
+    await this.#cancel(); this.#guard(epoch);
+    await this.#observeProposal(proposal); this.#guard(epoch);
+    if (this.#paired(proposal)) return;
+    this.#fundingProposal(command.proposalId);
+    if (!this.#ownsFunding(owner)) fail('WALLET_REQUIRED');
+    if (proposal.observation.intents.some(pending)) fail('PENDING_TRANSACTION');
+    this.#checkSelection(owner.bound, proposal.observation.intents, 'fund', command.rebuildOf);
+    const prepared = value(await owner.client.prepareFunding(owner.bound, owner.wallet,
+      command.rebuildOf === undefined ? {} : { rebuildOf: command.rebuildOf })); this.#guard(epoch);
+    try {
+      if (!this.#ownsFunding(owner)) fail('WALLET_REQUIRED');
+      const projection = projectNativeFundingReview(owner.bound, prepared);
+      const publicReview: SolanaReview = { id: randomId(), action: 'fund', proposalId: owner.proposalId,
+        ...this.#reviewDeadlines(), fields: fundingFields(projection),
+        walletRequest: { method: 'signTransaction', account: owner.wallet.address, chain: 'solana:localnet',
+          transaction: encodeBase64(unsignedTransaction(decodeBase64(prepared.message, 1644))) } };
+      proposal.observation.intents = await this.#records(owner.bound, epoch);
+      this.#review = { kind: 'funding', public: publicReview, prepared, owner, client: owner.client, wallet: owner.wallet, epoch };
+      this.#reviewTimer = setTimeout(() => this.#expireFundingWhenIdle(publicReview.id), REVIEW_MS);
+    } catch (error) {
+      if (this.#ownsFunding(owner)) value(await owner.client.cancel(prepared));
+      throw error;
+    }
+  }
+  #expireFundingWhenIdle(reviewId: string): void {
+    if (this.#review?.public.id !== reviewId) return;
+    if (this.#busy) {
+      this.#reviewTimer = setTimeout(() => this.#expireFundingWhenIdle(reviewId), 100);
+      return;
+    }
+    void this.dispatch({ type: 'funding.review.expire', reviewId });
   }
   async #cancel(): Promise<void> {
     const review = this.#review; this.#clearReview();
-    if (review && this.#client) value(await this.#client.cancel(review.prepared));
+    if (review && this.#client === review.client) {
+      value(await review.client.cancel(review.prepared)); this.#guard(review.epoch);
+      if (review.kind === 'funding') {
+        review.owner.proposal.observation.intents = await this.#records(review.owner.bound, review.epoch);
+        const paired = this.#paired(review.owner.proposal);
+        if (paired) paired.intents = review.owner.proposal.observation.intents;
+      } else {
+        const trade = this.#trades.get(review.wallet.tradeId);
+        if (trade) {
+          trade.intents = await this.#records(trade.bound, review.epoch);
+        }
+      }
+    }
   }
   async #prepare(command: Extract<SolanaCommand, { type: 'review.prepare' }>): Promise<void> {
-    await this.#cancel(); const epoch = this.#epoch;
+    const epoch = this.#epoch;
     const trade = this.#trades.get(command.tradeId), wallet = this.#wallet;
-    if (!trade || !wallet || wallet.tradeId !== command.tradeId) fail('WALLET_REQUIRED');
+    if (!trade || !wallet || wallet.tradeId !== command.tradeId || wallet.role !== trade.role) fail('WALLET_REQUIRED');
+    this.#requireConsent(trade.bound.termsHash, trade.role);
+    if (command.action !== 'payout' && trade.role !== 'seller') fail('UNAUTHORIZED');
     if (command.action === 'release' && command.fiatReceiptConfirmed !== true) fail('FIAT_RECEIPT_REQUIRED');
-    const prepared = value(await this.#native().prepare(trade.bound, wallet, command.action, {
+    const client = this.#native();
+    const currentIntents = await this.#records(trade.bound, epoch);
+    trade.intents = currentIntents;
+    this.#checkSelection(trade.bound, trade.intents, command.action, command.rebuildOf);
+    await this.#cancel(); this.#guard(epoch);
+    trade.intents = await this.#records(trade.bound, epoch);
+    if (trade.intents.some(pending)) fail('PENDING_TRANSACTION');
+    this.#checkSelection(trade.bound, trade.intents, command.action, command.rebuildOf);
+    const prepared = value(await client.prepare(trade.bound, wallet, command.action, {
       ...(command.maxRentTopUpLamports === undefined ? {} : { maxRentTopUpLamports: command.maxRentTopUpLamports }),
       ...(command.rebuildOf === undefined ? {} : { rebuildOf: command.rebuildOf }),
     })); this.#guard(epoch);
+    try {
+      const intents = await this.#records(trade.bound, epoch);
+      trade.intents = intents;
+    } catch (error) {
+      if (this.#current(epoch) && this.#client === client && this.#wallet === wallet) value(await client.cancel(prepared));
+      throw error;
+    }
     const fields = [
       ['Action', command.action], ['Network genesis', trade.document.network.genesisHash], ['Immutable program', prepared.programId],
       ['ProgramData SHA-256', trade.document.network.programDataSha256], ['Escrow', prepared.escrow], ['Terms SHA-256', trade.document.termsHash],
@@ -175,22 +638,82 @@ export class SolanaRecoveryController {
       ['Rent top-up (lamports)', prepared.shape.action === 'payout' ? prepared.shape.rentTopUpLamports ?? '0' : '0'],
       ['Settlement', command.action === 'payout' ? 'Separate payout to the original recipient' : 'State change only; payout requires another review'],
     ].map(([label, value]) => ({ label: label!, value: value! }));
-    const publicReview: SolanaReview = { id: randomId(), action: command.action, expiresAtMs: this.#now() + REVIEW_MS, fields,
+    const publicReview: SolanaReview = { id: randomId(), action: command.action, ...this.#reviewDeadlines(), fields,
       walletRequest: { method: 'signTransaction', account: wallet.address, chain: 'solana:localnet',
         transaction: encodeBase64(unsignedTransaction(decodeBase64(prepared.message, 1644))) } };
-    this.#review = { public: publicReview, prepared, wallet, epoch };
+    this.#review = { kind: 'recovery', public: publicReview, prepared, wallet, epoch, client: this.#native() };
     this.#reviewTimer = setTimeout(() => { if (this.#review?.public.id === publicReview.id) { this.walletChanged(); } }, REVIEW_MS);
   }
   async #confirm(id: string): Promise<void> {
-    const review = this.#review; this.#clearReview();
-    if (!review || review.public.id !== id || review.public.expiresAtMs <= this.#now() || review.wallet !== this.#wallet) fail('REVIEW_EXPIRED');
-    this.#guard(review.epoch); value(await this.#native().confirm(review.prepared, review.wallet)); this.#guard(review.epoch);
+    const review = this.#review;
+    if (!review || review.public.id !== id || review.wallet !== this.#wallet || this.#client !== review.client) fail('REVIEW_EXPIRED');
+    this.#guard(review.epoch);
+    this.#requireConsent(review.prepared.binding.tradeId, review.prepared.role);
+    if (review.kind === 'funding') {
+      if (!this.#ownsFunding(review.owner)) fail('REVIEW_EXPIRED');
+      this.#fundingProposal(review.owner.proposalId);
+    }
+    if (!this.#reviewFresh(review.public)) {
+      await this.#cancel();
+      fail('REVIEW_EXPIRED');
+    }
+    this.#clearReview();
+    const result = await review.client.confirm(review.prepared, review.wallet);
+    this.#guard(review.epoch);
+    if (!result.ok && review.kind === 'funding' && this.#ownsFunding(review.owner)) {
+      // A wallet refusal can cancel an intent before broadcasting. Read only the local journal.
+      const intents = await review.client.intents(review.owner.bound);
+      if (intents.ok && this.#ownsFunding(review.owner)) review.owner.proposal.observation.intents = intents.value;
+    } else if (!result.ok && review.kind === 'recovery' && this.#client === review.client && this.#wallet === review.wallet) {
+      const trade = this.#trades.get(review.wallet.tradeId);
+      if (trade) {
+        const intents = await review.client.intents(trade.bound);
+        if (intents.ok && this.#current(review.epoch) && this.#client === review.client && this.#wallet === review.wallet &&
+            this.#trades.get(review.wallet.tradeId) === trade) trade.intents = intents.value;
+      }
+    }
+    value(result);
     await this.#refresh();
+    if (review.kind === 'funding') await this.#observeProposal(review.owner.proposal);
+  }
+  async #verifyBackup(command: Extract<SolanaCommand, { type: 'backup.verify' }>, epoch: number, revision: number) {
+    const session = this.#session!, signal = this.#abort.signal;
+    const current = () => {
+      this.#guard(epoch);
+      if (this.#session !== session || session.profileId !== command.profileId ||
+          this.#lease?.current()?.revision !== revision) fail('LOCKED');
+    };
+    current();
+    const verified = await this.#vault.verifyBackup(session.sessionId, command.bytes, command.passphrase, signal, current);
+    if (!verified.ok && verified.error.code === 'CONFLICT') {
+      // A different file leaves the lease live. A changed backing row invalidates it.
+      if (!this.#current(epoch)) fail('CONFLICT');
+      const fresh = value(await this.#vault.assertFresh(session.sessionId, signal)); current();
+      fail(fresh === revision ? 'BACKUP_MISMATCH' : 'CONFLICT');
+    }
+    current();
+    const receipt = parseBackupVerificationReceipt(value(verified));
+    if (receipt.profileId !== command.profileId || receipt.revision !== revision) fail('CONFLICT');
+    return receipt;
   }
   async dispatch(input: unknown): Promise<SolanaResult> {
     let command: SolanaCommand;
     try { command = parseSolanaCommand(input); } catch (error) { return { ok: false, code: error instanceof SolanaUiFailure ? error.code : 'INVALID_INPUT', snapshot: this.snapshot() }; }
+    finally { clearVerificationInput(input); }
+    if (command.type !== 'backup.verify') return this.#execute(command);
+    const epoch = this.#epoch;
+    try {
+      const result = await this.#execute(command);
+      if (result.ok && (!this.#current(epoch) || this.#session?.profileId !== command.profileId ||
+          result.backupVerification?.revision !== this.#lease?.current()?.revision))
+        return { ok: false, code: 'LOCKED', snapshot: this.snapshot() };
+      return result;
+    } finally { command.bytes.fill(0); }
+  }
+  async #execute(command: SolanaCommand): Promise<SolanaResult> {
     if (this.#closed) return { ok: false, code: 'LOCKED', snapshot: this.snapshot() };
+    if (this.#options.exportOnly && !isLockedCommand(command.type))
+      return { ok: false, code: 'WALLET_REQUIRED', snapshot: this.snapshot() };
     if (command.type === 'profile.lock') { this.#drop(); this.#emit(); return { ok: true, snapshot: this.snapshot() }; }
     if (command.type === 'status') {
       try { this.#profiles = value(await this.#vault.listProfiles()).profileIds; } catch { this.#error = 'STORAGE_UNAVAILABLE'; }
@@ -200,7 +723,16 @@ export class SolanaRecoveryController {
     if (this.#busy) return { ok: false, code: 'BUSY', snapshot: this.snapshot() };
     this.#busy = true; this.#error = null; this.#emit();
     try {
-      let extra: { backupBytes?: Uint8Array; recoveryJson?: string; restoredProfileId?: string } = {};
+      if (command.type === 'backup.exportLocked') {
+        // G03 allows only an explicit, unchecked copy of one known committed envelope.
+        if (this.#session || !this.#profiles.includes(command.profileId)) fail('UNAUTHORIZED');
+        const epoch = this.#epoch, signal = this.#abort.signal;
+        const backup = await this.#backup.exportWithStatus(command.profileId, signal);
+        if (signal.aborted || this.#closed || epoch !== this.#epoch || this.#session) fail('LOCKED');
+        this.#busy = false;
+        return { ok: true, snapshot: this.snapshot(), backupBytes: backup.bytes, backupAuthentication: backup.authentication };
+      }
+      let extra: { backupBytes?: Uint8Array; backupVerification?: BackupVerificationReceipt; recoveryJson?: string; restoredProfileId?: string } = {};
       if (command.type === 'profile.create' || command.type === 'profile.unlock' || command.type === 'backup.restore') {
         this.#drop(); const epoch = this.#epoch;
         const opening = () => { if (this.#closed || epoch !== this.#epoch) fail('LOCKED'); };
@@ -214,9 +746,23 @@ export class SolanaRecoveryController {
         opening(); await this.#activate(session); this.#guard(epoch); this.#profiles = value(await this.#vault.listProfiles()).profileIds;
       } else {
         this.#guard(); const epoch = this.#epoch;
-        value(await this.#vault.assertFresh(this.#session!.sessionId, this.#abort.signal)); this.#guard(epoch);
-        if (command.type !== 'refresh') this.#touch();
-        if (command.type === 'recovery.import') await this.#import(command.text, command.role);
+        if (command.type === 'backup.verify') {
+          if (command.profileId !== this.#session!.profileId) fail('UNAUTHORIZED');
+          if (this.#review || this.#currentMigration()) fail('REVIEW_PENDING');
+        }
+        const revision = value(await this.#vault.assertFresh(this.#session!.sessionId, this.#abort.signal)); this.#guard(epoch);
+        if (command.type !== 'refresh' && command.type !== 'funding.review.expire') this.#touch();
+        if (this.#currentMigration() && !['journal.migration.confirm', 'journal.migration.cancel', 'backup.export'].includes(command.type))
+          fail('REVIEW_ACTIVE');
+        if (command.type === 'backup.verify') extra.backupVerification = await this.#verifyBackup(command, epoch, revision);
+        else if (command.type === 'journal.migration.prepare') await this.#prepareMigration(command.tradeId);
+        else if (command.type === 'journal.migration.confirm' || command.type === 'journal.migration.cancel')
+          await this.#finishMigration(command.reviewId, command.type === 'journal.migration.confirm');
+        else if (command.type === 'manualRisk.acknowledge') await this.#acknowledge(command.acknowledgement);
+        else if (command.type === 'funding.proposal.import') await this.#importProposal(command.text);
+        else if (command.type === 'funding.wallet.connect') await this.#connectFunding(command.proposalId);
+        else if (command.type === 'funding.prepare') await this.#prepareFunding(command);
+        else if (command.type === 'recovery.import') await this.#import(command.text, command.role);
         else if (command.type === 'recovery.export') {
           const trade = this.#trades.get(command.tradeId); if (!trade) fail('TRADE_NOT_FOUND');
           // The retained document passed the canonical parser on import/unlock. Export no profile or journal wrapper.
@@ -225,10 +771,16 @@ export class SolanaRecoveryController {
           extra.recoveryJson = json;
         }
         else if (command.type === 'wallet.connect') {
-          await this.#cancel(); const trade = this.#trades.get(command.tradeId); if (!trade) fail('TRADE_NOT_FOUND');
+          const trade = this.#trades.get(command.tradeId); if (!trade) fail('TRADE_NOT_FOUND');
+          this.#requireConsent(trade.bound.termsHash, trade.role);
+          await this.#cancel(); this.#guard(epoch); this.#fundingWallet = null;
           this.#wallet = value(await this.#native().connect(trade.bound, trade.role)); this.#guard(epoch); await this.#refresh(true);
-        } else if (command.type === 'refresh') await this.#refresh();
+        } else if (command.type === 'refresh') { await this.#refresh(); await this.#refreshProposals(); }
         else if (command.type === 'review.prepare') await this.#prepare(command);
+        else if (command.type === 'funding.review.expire') {
+          if (this.#review?.kind === 'funding' && this.#review.public.id === command.reviewId) await this.#cancel();
+          fail('REVIEW_EXPIRED');
+        }
         else if (command.type === 'review.confirm') await this.#confirm(command.reviewId);
         else if (command.type === 'review.cancel') { await this.#cancel(); await this.#refresh(); }
         else if (command.type === 'backup.export') extra.backupBytes = (await this.#backup.exportWithStatus(this.#session!.profileId, this.#abort.signal)).bytes;
@@ -236,8 +788,10 @@ export class SolanaRecoveryController {
       }
       this.#busy = false; return { ok: true, ...extra, snapshot: this.snapshot() };
     } catch (error) {
-      const code = error instanceof SolanaUiFailure ? error.code : 'UNAVAILABLE'; this.#error = code;
+      const code = error instanceof SolanaUiFailure ? error.code : 'UNAVAILABLE';
       if (['LOCKED', 'CONFLICT', 'STORAGE_UNAVAILABLE'].includes(code) || ['profile.create', 'profile.unlock', 'backup.restore'].includes(command.type)) this.#drop();
+      // Do not replay a dismissed form's verification error through unsolicited snapshots.
+      if (command.type !== 'backup.verify' || !this.#session) this.#error = code;
       this.#busy = false; return { ok: false, code, snapshot: this.snapshot() };
     } finally { this.#busy = false; if (command.type === 'backup.restore') command.bytes.fill(0); this.#emit(); }
   }

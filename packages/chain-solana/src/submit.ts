@@ -30,21 +30,38 @@ import type { CoreErrorCode, TradeBinding } from '../../schemas/index.ts';
 import type { BoundSolanaTrade } from './bind.ts';
 import { canonicalKey, decodeBase64, fail, SolanaFailure } from './codec.ts';
 import {
-  parseSolanaIntent, SOLANA_INTENT_FORMAT, transitionIntent, verifyIntentForTrade, type SolanaIntentRecord,
+  checkJournalObservation, parseSolanaIntent, SOLANA_INTENT_FORMAT,
+  transitionIntent, verifyIntentForTrade, type SolanaIntentRecord,
 } from './intent.ts';
 import {
-  admitIntent, checkedProfileId, loadIntents, storeIntent, UncertainWrite, type SolanaJournalPort,
+  admitIntent, checkedProfileId, chooseRetirementCandidate, identityForRecord, loadIntents,
+  parseReservationIdentity, reservationRef, reserveIntentV2, sameReservationIdentity, storeIntent,
+  storeIntentV2, UncertainWrite, type SolanaJournalPort, type SolanaReservationIdentity,
 } from './journal.ts';
+import { MAX_RESERVATION_REVISION } from './reservation.ts';
 import { encodeBase64, MAX_TRANSACTION_BYTES } from './message.ts';
 import { compilePlan, type SolanaMessagePlan } from './plan.ts';
-import type { SolanaReadRpc } from './reader.ts';
+import type { SolanaReadMethod, SolanaReadRpc } from './reader.ts';
 import { signWithWallet, type SignedSolanaTransaction, type SolanaWalletSession } from './wallet.ts';
 
 export const MAX_PROCESSING_AGE = 150;
-/** The one sendTransaction configuration this client uses. */
-export const SEND_CONFIG = Object.freeze({ encoding: 'base64', skipPreflight: true, maxRetries: 0 });
+/** The one broadcast configuration this client uses. */
+export const SEND_CONFIG = Object.freeze({ encoding: 'base64', skipPreflight: true, maxRetries: 0 } as const);
+export interface SolanaSendOptions {
+  readonly encoding: 'base64'; readonly skipPreflight: true; readonly maxRetries: 0; readonly signal?: AbortSignal;
+}
+export interface SolanaSendRpc {
+  sendTransaction(wireBase64: string, options: SolanaSendOptions): Promise<unknown>;
+}
+/** Refuse a missing or inaccessible send port before any durable reservation or wallet request. */
+export function isSolanaSendRpc(candidate: unknown): candidate is SolanaSendRpc {
+  try {
+    return candidate !== null && typeof candidate === 'object' &&
+      typeof (candidate as SolanaSendRpc).sendTransaction === 'function';
+  } catch { return false; }
+}
 export interface SolanaClockPort { now(): number }
-export interface SolanaSubmitContext {
+export interface SolanaReadContext {
   readonly rpc: SolanaReadRpc; readonly journal: SolanaJournalPort; readonly clock: SolanaClockPort;
   readonly random: (length: number) => Uint8Array; readonly timeoutMs: number;
   /** Highest finalized block height seen per network; a lower later answer is inconsistent. */
@@ -52,18 +69,53 @@ export interface SolanaSubmitContext {
   /** Session guard checked before marking and again before the only broadcast. */
   readonly assertActive?: () => void;
 }
+export interface SolanaSubmitContext extends SolanaReadContext {
+  readonly sendRpc: SolanaSendRpc;
+}
 export type SolanaObservation =
   | { readonly kind: 'open' }
   | { readonly kind: 'landed'; readonly slot: string; readonly err: string | null }
   | { readonly kind: 'dropped' };
-export interface Stored { readonly record: SolanaIntentRecord; readonly revision: number }
+export interface Stored {
+  readonly record: SolanaIntentRecord; readonly revision: number;
+  /** Captured at allocation/read time. A null v1 identity must never be upgraded by an update. */
+  readonly identity: SolanaReservationIdentity | null;
+}
+
+/** Updates retain the caller's original identity; the v1 write port refuses a migrated journal. */
+async function updateStored(
+  context: SolanaReadContext, trade: BoundSolanaTrade, stored: Stored, next: SolanaIntentRecord,
+): Promise<Stored> {
+  const identity = stored.identity ?? null;
+  const revision = identity === null
+    ? await storeIntent(context.journal, trade, stored.revision, next)
+    : await storeIntentV2(context.journal, trade, stored.revision, identity, next);
+  return { record: next, revision, identity };
+}
+
+/** A fresh revision cannot promote an old reservation into a newer allocation or journal format. */
+async function assertStoredCurrent(
+  context: SolanaReadContext, trade: BoundSolanaTrade, stored: Stored,
+): Promise<void> {
+  context.assertActive?.();
+  const loaded = await loadIntents(context.journal, trade);
+  context.assertActive?.();
+  const current = loaded.records.find(record => record.intentId === stored.record.intentId);
+  if (!current || loaded.revision !== stored.revision || JSON.stringify(current) !== JSON.stringify(stored.record)) {
+    return fail('CONFLICT');
+  }
+  const original = stored.identity ?? null, identity = identityForRecord(loaded, current);
+  if (original === null || identity === null) {
+    if (original !== identity) return fail('CONFLICT');
+  } else if (!sameReservationIdentity(original, identity)) return fail('CONFLICT');
+}
 
 interface Boxed { readonly value: unknown }
 type Raced = { readonly boxed: Boxed } | { readonly stop: CoreErrorCode };
 
-/** One RPC request with a timeout; the result is boxed so no `then` of provider data is ever looked up. */
+/** One read RPC request with a timeout; the result is boxed so no `then` of provider data is ever looked up. */
 async function call(
-  context: SolanaSubmitContext, method: string, params: readonly unknown[], signal?: AbortSignal,
+  context: SolanaReadContext, method: SolanaReadMethod, params: readonly unknown[], signal?: AbortSignal,
 ): Promise<Boxed> {
   if (signal?.aborted) return fail('CANCELLED');
   const controller = new AbortController();
@@ -90,6 +142,32 @@ async function call(
   } finally {
     clearTimeout(timer);
     if (onAbort) signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+/** Single non-retrying broadcast through the separate send port; external abort is never passed on. */
+async function sendOnce(context: SolanaSubmitContext, wireBase64: string): Promise<Boxed> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stop = new Promise<Raced>(resolve => {
+    timer = setTimeout(() => { resolve({ stop: 'TIMEOUT' }); controller.abort(); }, context.timeoutMs);
+  });
+  const physical = Promise.resolve()
+    .then(() => {
+      // Check in the physical continuation: disposal or lock can win after scheduling this microtask.
+      context.assertActive?.();
+      const sendRpc = context.sendRpc, send = sendRpc.sendTransaction;
+      // An injected accessor can synchronously revoke the session while exposing the callable.
+      context.assertActive?.();
+      return Reflect.apply(send, sendRpc, [wireBase64, { ...SEND_CONFIG, signal: controller.signal }]);
+    })
+    .then((value): Raced => ({ boxed: { value } }), (): Raced => ({ stop: 'UNAVAILABLE' }));
+  try {
+    const raced = await Promise.race([physical, stop]);
+    if ('stop' in raced) return fail(raced.stop);
+    return raced.boxed;
+  } finally {
+    clearTimeout(timer);
   }
 }
 function own(input: unknown, key: string): unknown {
@@ -123,19 +201,19 @@ function safeInt(input: unknown): number {
   if (typeof input !== 'number' || !Number.isSafeInteger(input) || input < 0) return fail();
   return input;
 }
-function clockNow(context: SolanaSubmitContext): number {
+function clockNow(context: SolanaReadContext): number {
   let now: unknown;
   try { now = context.clock.now(); } catch { return fail('INVALID_INPUT'); }
   if (typeof now !== 'number' || !Number.isSafeInteger(now) || now < 0) return fail('INVALID_INPUT');
   return now;
 }
-function newIntentId(context: SolanaSubmitContext): string {
+function newIntentId(context: SolanaReadContext): string {
   let bytes: unknown;
   try { bytes = context.random(32); } catch { return fail('UNAVAILABLE'); }
   if (!(bytes instanceof Uint8Array) || bytes.length !== 32 || bytes.every(byte => byte === 0)) return fail();
   return encodeBase64(bytes).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 }
-function raiseFloor(context: SolanaSubmitContext, binding: TradeBinding, height: number): void {
+function raiseFloor(context: SolanaReadContext, binding: TradeBinding, height: number): void {
   const floor = context.floors.get(binding.networkId) ?? 0;
   if (height < floor) return fail('INTEGRITY_FAILURE');
   context.floors.set(binding.networkId, height);
@@ -170,7 +248,7 @@ export function summarizeTransactionError(err: unknown): string {
  * genesis hash must still match the registry.
  */
 export async function anchorBlockhash(
-  context: SolanaSubmitContext, trade: BoundSolanaTrade, plan: SolanaMessagePlan, signal?: AbortSignal,
+  context: SolanaReadContext, trade: BoundSolanaTrade, plan: SolanaMessagePlan, signal?: AbortSignal,
 ): Promise<{ readonly blockhash: string; readonly slot: number; readonly lastValidBlockHeight: number }> {
   const latest = (await call(context, 'getLatestBlockhash', [{ commitment: 'finalized' }], signal)).value;
   const slot = safeInt(own(own(latest, 'context'), 'slot')), value = own(latest, 'value');
@@ -190,11 +268,25 @@ export async function anchorBlockhash(
 
 /** Journals a `prepared` intent for a plan after the admission rule; nothing is signed yet. */
 export async function prepareIntent(
-  context: SolanaSubmitContext, trade: BoundSolanaTrade, plan: SolanaMessagePlan, replacementOf: string | null,
+  context: SolanaReadContext, trade: BoundSolanaTrade, plan: SolanaMessagePlan,
+  replacement: string | SolanaReservationIdentity | null,
   signal?: AbortSignal,
 ): Promise<Stored> {
   const profile = checkedProfileId(context.journal);
   const loaded = await loadIntents(context.journal, trade, signal);
+  // Each plan requires an absent, funded, or decided-but-unpaid escrow at this finalized slot.
+  checkJournalObservation(loaded.records, plan.snapshotSlot, plan.expectedEscrowState, false);
+  if (loaded.revision > MAX_RESERVATION_REVISION) return fail('LIMIT_EXCEEDED');
+  const replacementIdentity = replacement !== null && typeof replacement !== 'string'
+    ? parseReservationIdentity(replacement) : null;
+  const replacementOf = replacementIdentity?.intentId ?? (replacement as string | null);
+  if (loaded.version === 1 && replacementIdentity !== null ||
+      loaded.version === 2 && replacement !== null && replacementIdentity === null) return fail('INVALID_INPUT');
+  if (replacementIdentity !== null) {
+    const predecessor = loaded.records.find(record => record.intentId === replacementIdentity.intentId);
+    const actual = predecessor ? identityForRecord(loaded, predecessor) : null;
+    if (actual === null || !sameReservationIdentity(actual, replacementIdentity)) return fail('CONFLICT');
+  }
   const anchor = await anchorBlockhash(context, trade, plan, signal);
   const message = compilePlan(plan, anchor.blockhash), now = clockNow(context);
   const runtime = trade.deployment.runtime;
@@ -209,10 +301,16 @@ export async function prepareIntent(
     sendMarkedAt: null, outcome: null, replacementOf, originProfileId: profile, createdAt: now, updatedAt: now,
   });
   verifyIntentForTrade(record, trade);
-  admitIntent(loaded.records, record);
   context.assertActive?.();
   if (checkedProfileId(context.journal) !== profile) return fail('LOCKED');
-  return { record, revision: await storeIntent(context.journal, trade, loaded.revision, record, signal) };
+  if (loaded.version === 2) {
+    return reserveIntentV2(context.journal, trade, loaded.revision, record,
+      replacementIdentity === null ? null : reservationRef(replacementIdentity),
+      chooseRetirementCandidate(loaded, profile), signal);
+  }
+  admitIntent(loaded.records, record);
+  return { record, revision: await storeIntent(context.journal, trade, loaded.revision, record, signal),
+    identity: null };
 }
 
 /**
@@ -220,7 +318,7 @@ export async function prepareIntent(
  * Bracket the fresh finalized height and processed validity with genesis checks, and reject stale contexts.
  */
 export async function recheckPreparedBlockhash(
-  context: SolanaSubmitContext, trade: BoundSolanaTrade, record: SolanaIntentRecord, plan: SolanaMessagePlan,
+  context: SolanaReadContext, trade: BoundSolanaTrade, record: SolanaIntentRecord, plan: SolanaMessagePlan,
 ): Promise<void> {
   if ((record.state !== 'prepared' && record.state !== 'signed') || record.sendMarkedAt !== null) {
     return fail('CONFLICT');
@@ -251,19 +349,20 @@ const messageOf = (record: SolanaIntentRecord) => decodeBase64(record.message, M
 
 /** Wallet signature for a `prepared` intent of this session, then the CAS to `signed`. */
 export async function signIntent(
-  context: SolanaSubmitContext, trade: BoundSolanaTrade, stored: Stored, session: SolanaWalletSession,
+  context: SolanaReadContext, trade: BoundSolanaTrade, stored: Stored, session: SolanaWalletSession,
 ): Promise<Stored & { readonly signed: SignedSolanaTransaction }> {
   const { record } = stored;
   if (record.state !== 'prepared' || session.address !== record.feePayer || session.role !== record.role ||
       session.tradeId !== trade.binding.tradeId) return fail('UNAUTHORIZED');
+  await assertStoredCurrent(context, trade, stored);
   const result = await signWithWallet(session, messageOf(record), context.assertActive);
   if (!result.ok) return fail(result.error.code);
   // Cancellation/lock can win while the physical prompt is open. Do not persist a late signature as authority.
   context.assertActive?.();
   // transitionIntent re-parses the record, which verifies the signature over the journaled message again.
   const next = transitionIntent(record, 'signed', clockNow(context), { signature: result.value.signature });
-  const revision = await storeIntent(context.journal, trade, stored.revision, next);
-  return { record: next, revision, signed: result.value };
+  const updated = await updateStored(context, trade, stored, next);
+  return { ...updated, signed: result.value };
 }
 
 /**
@@ -279,32 +378,33 @@ export async function markAndSend(
   if (record.state !== 'signed' || record.signature !== signed.signature) return fail('CONFLICT');
   context.assertActive?.();
   const marked = transitionIntent(record, 'sendMarked', clockNow(context));
-  let revision: number;
-  try { revision = await storeIntent(context.journal, trade, stored.revision, marked); } catch (error) {
+  let markedStored: Stored;
+  try { markedStored = await updateStored(context, trade, stored, marked); } catch (error) {
     if (error instanceof UncertainWrite) return fail('UNAVAILABLE');
     throw error;
   }
   // Disposal during the marker write prevents broadcast. The durable marker stays for reconciliation.
   context.assertActive?.();
+  await assertStoredCurrent(context, trade, markedStored);
   // The marker is durable: from here on nothing may be retried, and the external abort signal is not passed on.
   let state: 'sent' | 'unknown' = 'unknown';
   try {
-    const answer = (await call(context, 'sendTransaction', [encodeBase64(signed.wire), SEND_CONFIG])).value;
+    const answer = (await sendOnce(context, encodeBase64(signed.wire))).value;
     if (answer === signed.signature) state = 'sent';
   } catch { state = 'unknown'; }
   let after: SolanaIntentRecord;
   try {
     after = transitionIntent(marked, state, clockNow(context));
-    return { record: after, revision: await storeIntent(context.journal, trade, revision, after) };
+    return await updateStored(context, trade, markedStored, after);
   } catch {
     // The marker already records "possibly sent"; reconciliation reads the chain.
-    return { record: marked, revision };
+    return markedStored;
   }
 }
 
 interface Status { readonly finalized: boolean; readonly slot: number; readonly err: string | null }
 async function signatureStatus(
-  context: SolanaSubmitContext, record: SolanaIntentRecord, signal?: AbortSignal,
+  context: SolanaReadContext, record: SolanaIntentRecord, signal?: AbortSignal,
   minimumSlot = Number(record.blockhashSlot),
 ): Promise<Status | null> {
   const params = [[record.signature], { searchTransactionHistory: true }];
@@ -330,7 +430,7 @@ interface ObservedEvidence { readonly observation: SolanaObservation; readonly h
 
 /** Collects evidence without mutating the network height floor before its final identity check. */
 async function observeEvidence(
-  context: SolanaSubmitContext, record: SolanaIntentRecord, signal?: AbortSignal,
+  context: SolanaReadContext, record: SolanaIntentRecord, signal?: AbortSignal,
 ): Promise<ObservedEvidence> {
   if (record.signature !== null) {
     const status = await signatureStatus(context, record, signal);
@@ -372,7 +472,7 @@ async function observeEvidence(
  * switching networks must not turn uncertainty into a terminal record or poison the correct network's floor.
  */
 export async function observeIntent(
-  context: SolanaSubmitContext, trade: BoundSolanaTrade, record: SolanaIntentRecord, signal?: AbortSignal,
+  context: SolanaReadContext, trade: BoundSolanaTrade, record: SolanaIntentRecord, signal?: AbortSignal,
 ): Promise<SolanaObservation> {
   const identity = async () => {
     if ((await call(context, 'getGenesisHash', [], signal)).value !== trade.network.genesisHash) fail('WRONG_CHAIN');
@@ -388,25 +488,25 @@ export async function observeIntent(
 
 /** CAS write of a terminal observation; an open observation changes nothing. */
 export async function applyObservation(
-  context: SolanaSubmitContext, trade: BoundSolanaTrade, stored: Stored, observation: SolanaObservation,
+  context: SolanaReadContext, trade: BoundSolanaTrade, stored: Stored, observation: SolanaObservation,
 ): Promise<Stored> {
   if (observation.kind === 'open') return stored;
   const now = clockNow(context);
   const next = observation.kind === 'dropped' ? transitionIntent(stored.record, 'dropped', now)
     : transitionIntent(stored.record, observation.err === null ? 'finalized' : 'failed', now,
       { outcome: { slot: observation.slot, err: observation.err } });
-  return { record: next, revision: await storeIntent(context.journal, trade, stored.revision, next) };
+  return updateStored(context, trade, stored, next);
 }
 
-/** Local cancel of a never-marked intent this profile wrote. */
+/** Local cancel of an unsigned `prepared` intent this profile wrote. Signed intents stay open until reconciled. */
 export async function cancelIntent(
-  context: SolanaSubmitContext, trade: BoundSolanaTrade, stored: Stored,
+  context: SolanaReadContext, trade: BoundSolanaTrade, stored: Stored,
 ): Promise<Stored> {
   const { record } = stored;
-  if ((record.state !== 'prepared' && record.state !== 'signed') || record.sendMarkedAt !== null ||
+  if (record.state !== 'prepared' || record.signature !== null || record.sendMarkedAt !== null ||
       record.originProfileId !== checkedProfileId(context.journal)) return fail('CONFLICT');
   const next = transitionIntent(record, 'cancelled', clockNow(context));
-  return { record: next, revision: await storeIntent(context.journal, trade, stored.revision, next) };
+  return updateStored(context, trade, stored, next);
 }
 
 export const isUncertainWrite = (error: unknown) => error instanceof UncertainWrite;

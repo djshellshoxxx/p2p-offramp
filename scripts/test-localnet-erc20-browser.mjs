@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { buildErc20Approve, buildErc20BalanceOf, buildGetTrade, decodeTrade } from '../packages/wallet/localnet.ts';
-import { idleLocalnetBrowser as idle, startLocalnetBrowserFixture, waitLocalnetBrowser as until } from './lib/localnet-browser-fixture.mjs';
+import { acknowledgeManualRisk, idleLocalnetBrowser as idle, startLocalnetBrowserFixture, waitLocalnetBrowser as until } from './lib/localnet-browser-fixture.mjs';
 
 const PASS = 'public synthetic ERC20 browser profile passphrase';
 const RESTORED_PASS = 'public synthetic restored ERC20 browser passphrase';
@@ -48,12 +48,14 @@ async function negotiate(seller, buyer, amount, allowanceButton) {
   await seller.page.locator(`[data-session-key="${session}"]`).click(); await idle(seller);
   await seller.page.getByLabel('Private payment instructions', { exact: true }).fill(PAYMENT);
   await seller.page.getByRole('button', { name: 'Review terms to offer', exact: true }).click(); await region(seller).waitFor();
+  await acknowledgeManualRisk(seller, 'seller');
   assert.equal(await field(seller, 'Token contract'), fixture.chain.token); assert.equal(fixture.chain.counts.signatures, signatures); await confirm(seller);
   const id = await fieldFromTradeSession(seller, session);
   await trade(buyer, id).waitFor(); await idle(buyer);
   const buyerSession = await buyer.page.locator('[data-session-key]').last().getAttribute('data-session-key');
   await buyer.page.locator(`[data-session-key="${buyerSession}"]`).click(); await idle(buyer);
-  await buyer.page.getByRole('button', { name: 'Review terms to accept', exact: true }).click(); await region(buyer).waitFor(); await confirm(buyer);
+  await buyer.page.getByRole('button', { name: 'Review terms to accept', exact: true }).click(); await region(buyer).waitFor();
+  await acknowledgeManualRisk(buyer, 'buyer'); await confirm(buyer);
   await until(() => trade(seller, id).getByRole('button', { name: allowanceButton, exact: true }).isEnabled(), 'both acceptances and canonical token state');
   assert.equal(fixture.chain.counts.signatures, signatures + 4); return id;
 }
@@ -90,7 +92,7 @@ async function restore(owner) {
   const oldId = await owner.profileId(), before = { ...fixture.chain.counts };
   await owner.page.evaluate(() => localStorage.setItem('erc20-source-profile', 'source'));
   const [download] = await Promise.all([owner.page.waitForEvent('download'),
-    owner.page.getByRole('button', { name: 'Download encrypted backup', exact: true }).click()]);
+    owner.page.getByRole('button', { name: 'Download unchecked encrypted backup', exact: true }).click()]);
   const backup = await readFile(await download.path());
   assert.equal(backup.toString().includes(PAYMENT), false, 'payment instructions remain encrypted in exported backup');
   await owner.close(); await fixture.chain.mine();
@@ -112,7 +114,7 @@ async function restore(owner) {
 try {
   fixture = await startLocalnetBrowserFixture({ erc20: true });
   const { chain } = fixture, seed = buildErc20Approve(chain.token, chain.escrow, '1');
-  await chain.rpc('eth_sendTransaction', [{ from: chain.accounts[0], to: seed.to, data: seed.data, value: '0x0' }]); await chain.mine();
+  const seedHash = await chain.rpc('eth_sendTransaction', [{ from: chain.accounts[0], to: seed.to, data: seed.data, value: '0x0' }]); await chain.mine();
   const seller = await fixture.party(0, PASS), buyer = await fixture.party(1, PASS);
   await create(seller); await create(buyer); assert.notEqual(await seller.profileId(), await buyer.profileId());
   assert.deepEqual(chain.counts, { signatures: 0, sends: 0, connects: 0 }); await connect(seller); await connect(buyer);
@@ -131,6 +133,16 @@ try {
   const buyerBefore = await balance(chain.accounts[1]);
   await prepare(seller, first, 'Review funding'); await confirm(seller); await settled(seller, first, 'funded');
   assert.equal(chain.counts.sends, 3); assert.equal(await balance(chain.escrow), 2500n);
+  assert.equal(await trade(seller, first).getByRole('button', { name: 'Review release', exact: true }).isEnabled(), false);
+  const bankCheck = trade(seller, first).getByRole('checkbox'), draft = trade(seller, first).getByLabel('Message to peer');
+  await draft.fill('Synthetic unsent message'); await bankCheck.check();
+  const beforeDisconnect = { ...chain.counts };
+  await seller.emit('disconnect', { code: 4900, message: 'Synthetic wallet disconnect before review' });
+  await bankCheck.waitFor({ state: 'hidden' });
+  assert.deepEqual(chain.counts, beforeDisconnect);
+  await connect(seller); await bankCheck.waitFor();
+  assert.equal(await bankCheck.isChecked(), false, 'a previous bank check cannot survive lost release eligibility');
+  assert.equal(await draft.inputValue(), 'Synthetic unsent message', 'the private chat draft survives wallet reconnection');
   assert.equal(await trade(seller, first).getByRole('button', { name: 'Review release', exact: true }).isEnabled(), false);
   await trade(seller, first).getByRole('checkbox').check(); await prepare(seller, first, 'Review release'); await confirm(seller); await settled(seller, first, 'released');
   assert.equal(await balance(chain.accounts[1]), buyerBefore + 2500n); assert.equal(await balance(chain.escrow), 0n);
@@ -179,6 +191,13 @@ try {
   assert.equal(chain.counts.sends, 9);
   const approvals = seller.provider.calls.filter(request => request.method === 'eth_sendTransaction' && request.params[0].to === chain.token);
   assert.deepEqual(approvals.map(request => request.params[0].data), ['0', '2500', '1100', '700', '500'].map(amount => buildErc20Approve(chain.token, chain.escrow, amount).data));
+  // Only the test inspects the automined block. The wallet still loses the response before export.
+  const lost = approvals.at(-1).params[0], block = await chain.rpc('eth_getBlockByNumber', ['latest', true]);
+  const matches = block.transactions.filter(tx => tx.from.toLowerCase() === lost.from && tx.to?.toLowerCase() === lost.to &&
+    tx.nonce === lost.nonce && tx.input === lost.data && tx.value === lost.value);
+  assert.equal(matches.length, 1, 'one mined transaction matches the exact lost approval');
+  const approvalHash = matches[0].hash;
+  assert.match(approvalHash, /^0x[0-9a-f]{64}$/); assert.notEqual(approvalHash, seedHash);
   const restored = await restore(seller);
   // The later recorded approval consumed the three cancelled releases' shared nonce. Only its
   // finalized native receipt/body can settle those restored records; their null markers cannot.
@@ -213,6 +232,40 @@ try {
   assert.equal(decodeTrade(await chain.rpc('eth_call', [{ to: chain.escrow, data: buildGetTrade(chain.escrow, third).data }, 'latest'])).state, 'refunded');
   assert.equal(chain.counts.sends, 11); assert.equal(fixture.markers, 11);
   assert.equal(await held.getByRole('button', { name: 'Review funding', exact: true }).isEnabled(), false);
+
+  const recovery = held.getByRole('form', { name: 'Recover an unconfirmed approval', exact: true });
+  const input = recovery.getByLabel('Approval transaction hash', { exact: true });
+  const check = recovery.getByRole('button', { name: 'Check approval receipt', exact: true });
+  const refused = restored.page.getByRole('alert').filter({ hasText: 'The approval receipt could not be verified.' });
+  const beforeCheck = { ...chain.counts }, callsBeforeCheck = restored.provider.calls.length;
+  const assertReadOnly = async () => {
+    assert.deepEqual(chain.counts, beforeCheck, 'receipt checks cannot reconnect, sign or send');
+    assert.equal(fixture.markers, 11);
+    const methods = restored.provider.calls.slice(callsBeforeCheck).map(call => call.method);
+    assert.deepEqual(methods.filter(method => ['eth_requestAccounts', 'eth_signTypedData_v4', 'eth_sendTransaction'].includes(method)), []);
+    assert.equal(await region(restored).count(), 0);
+    assert.equal(await held.getByRole('button', { name: 'Review funding', exact: true }).isEnabled(), false);
+    assert.equal(await held.getByRole('button', { name: 'Review exact token allowance', exact: true }).isEnabled(), false);
+    assert.equal(await held.getByRole('button', { name: 'Recheck and resume saved trade', exact: true }).count(), 1, 'no restored spending grant');
+  };
+  // The earlier approval is a real receipt for the same seller, token and spender, with another nonce and amount.
+  await input.fill(seedHash); await check.click(); await refused.waitFor(); await idle(restored);
+  assert.equal(await input.inputValue(), '');
+  assert.match(await held.textContent(), /approve · (broadcast-unknown|pending)/);
+  assert.equal(await held.locator('details code').count(), 0);
+  await assertReadOnly();
+
+  const callsBeforeMatch = restored.provider.calls.length;
+  await input.fill(approvalHash); await check.click();
+  const finalized = held.locator('details li').filter({ hasText: /^approve · finalized/ });
+  await finalized.waitFor({ state: 'attached' }); await idle(restored);
+  await held.getByRole('status').filter({ hasText: 'Approval receipt verified. The original transaction succeeded.' }).waitFor();
+  assert.equal(await finalized.locator('code').textContent(), approvalHash);
+  assert.equal(await recovery.count(), 0); assert.equal(await refused.count(), 0);
+  assert.ok(restored.provider.calls.slice(callsBeforeMatch).some(call =>
+    call.method === 'eth_getTransactionReceipt' && call.params[0] === approvalHash), 'the application reads the submitted receipt from Anvil');
+  await assertReadOnly();
+  pass('a restored seller rejects an unrelated approval and verifies the lost transaction without a new wallet prompt or spending grant');
   await restored.page.getByRole('button', { name: 'Lock profile', exact: true }).click(); await restored.page.locator('[data-private]').waitFor({ state: 'hidden' });
   assert.equal((await restored.page.locator('body').textContent()).includes(PAYMENT), false); assert.deepEqual(fixture.unexpected, []);
   pass('restored token release and chain-time refund pay their bound recipients despite an unrelated unknown approval; all eleven sends have IndexedDB markers and lock removes private views');

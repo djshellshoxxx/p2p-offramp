@@ -73,6 +73,21 @@ test('npm peer-install metadata is boolean-only and does not alter review eligib
  Object.defineProperty(f.lock.packages['node_modules/@test/curve'],'peer',{enumerable:true,get(){touched++;throw Error('SECRET peer metadata');}});
  const report=await run(f);assert.equal(touched,0);assert.ok(codes(report).includes('UNSUPPORTED_RUNTIME'));assert.doesNotMatch(JSON.stringify(report),/SECRET/);
 });
+test('Linux libc selectors are limited to optional dev bindings and do not waive integrity checks', async () => {
+ const check = changes => {
+  const f = fixture();
+  Object.assign(f.lock.packages['node_modules/@test/curve'],
+    { dev: true, optional: true, os: ['linux'], libc: ['glibc'] }, changes);
+  return run(f);
+ };
+ for (const libc of [['glibc'], ['musl']]) assert.deepEqual(codes(await check({ libc })), ['MISSING_REVIEW']);
+ for (const invalid of [{ dev: false }, { optional: false }, { os: ['darwin'] }, { os: ['linux', 'win32'] },
+   { libc: [] }, { libc: 'glibc' }, { libc: ['other'] }, { libc: ['musl', 'glibc'] }, { libcOverride: true }]) {
+  assert.deepEqual(codes(await check(invalid)), ['UNSUPPORTED_RUNTIME']);
+ }
+ assert.ok(codes(await check({ integrity: 'sha512-' + Buffer.alloc(64, 8).toString('base64') })).includes('INTEGRITY_MISMATCH'));
+ assert.ok(codes(await check({ dependencies: { '@test/other': '1.0.0' } })).includes('UNDECLARED_CRYPTO'));
+});
 test('peer-install metadata cannot bypass exact package provenance or dependency closure',async()=>{
  const controls=[['INTEGRITY_MISMATCH',f=>f.lock.packages['node_modules/@test/curve'].integrity='sha512-'+Buffer.alloc(64,8).toString('base64')],
   ['UNPINNED_VERSION',f=>f.lock.packages['node_modules/@test/curve'].version='2.4.1'],

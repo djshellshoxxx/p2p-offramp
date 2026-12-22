@@ -34,7 +34,7 @@ sequenceDiagram
 
 ## 3. Architecture and data contracts
 
-Every message is the content of a NIP-17 kind-14 rumor, sealed (kind 13, NIP-44 v2 to the recipient) and gift-wrapped (kind 1059, one-time key, single `p` tag). Each send produces a recipient wrap and a self-copy wrap. Rumor tags are exactly `["p",recipient]`, `["a","30078:<sellerPubkey>:p2p-offramp:v1:<orderId>"]`, `["t","p2p-offramp-terms-v1"]` and, once terms exist, `["trade","<termsHash>"]`.
+Every message is the content of a NIP-17 kind-14 rumor, sealed (kind 13, NIP-44 v2 to the recipient) and gift-wrapped (kind 1059, one-time key, single `p` tag). Each send produces a recipient wrap and a self-copy wrap. Rumor tags are exactly `["p",recipient]`, `["a","30078:<sellerPubkey>:p2p-offramp:v1:<orderId>"]`, `["t","p2p-offramp-terms-request-v1"]` and, once terms exist, `["trade","<termsHash>"]`.
 
 ```typescript
 interface ExchangeEnvelopeV1 {            // exact keys; UTF-8 JSON; <= 24576 bytes; rumor JSON <= 40960 bytes
@@ -43,7 +43,7 @@ interface ExchangeEnvelopeV1 {            // exact keys; UTF-8 JSON; <= 24576 by
   ad: string;                              // kind-30078 address of the advert
   orderId: string;                         // 64 hex, equals the address orderId
   sender: string; recipient: string;       // x-only Nostr keys, 64 lowercase hex, distinct; sender == authenticated seal author
-  nonce: string;                           // 32 random bytes, hex
+  nonce: string;                           // take: 32 random bytes, hex. Follow-ups: authenticated take rumor ID.
   expiresAtSeconds: string;                // <= receipt time + 3600 and > receipt time
   termsHash: string | null;                // G16 evmTermsHash (hex); null for take-request, optional for cancel, required otherwise
   body:
@@ -53,7 +53,7 @@ interface ExchangeEnvelopeV1 {            // exact keys; UTF-8 JSON; <= 24576 by
     | { reason: "declined" | "review-failed" | "expired" }  // terms-reject
     | { reason: "withdrawn" | "declined" | "expired" };     // cancel
 }
-type SessionState = "taken" | "offered" | "accepted" | "rejected" | "cancelled";   // per (ad address, buyer key)
+type SessionState = "taken" | "offered" | "accepted" | "rejected" | "cancelled";   // per (ad address, buyer key, take rumor ID)
 ```
 
 State machine (sender role is derived from the ad, never from the message): `none -take-request(buyer)-> taken -terms-offer(seller)-> offered -terms-accept(buyer)-> accepted`; `offered -terms-reject(buyer)-> rejected`; `taken|offered -cancel(either)-> cancelled`. Every other combination is `OUT_OF_ORDER`. `accepted`, `rejected` and `cancelled` are terminal; a cancelled or rejected pair may start a fresh `take-request`.
@@ -61,6 +61,10 @@ State machine (sender role is derived from the ad, never from the message): `non
 Limits: 64 live sessions (new sessions are refused, nothing is evicted while live), 1024 remembered rumor ids (only expired ids are pruned, so a live replay is always recognised), message ttl 900 s by default and never beyond the ad expiry, 120 s future skew for the sender-claimed rumor time. Types containing native ABI/IDL declarations describe that chain interface, not a shared executable TypeScript module. Public strings/keys use the selected canonical encoding; unknown fields and incompatible versions fail closed.
 
 ## 4. Algorithms and invariants
+
+**Request identity.** Every fresh take uses a random envelope nonce. Both peers use the verified inner take rumor ID as the request ID. A new seal or gift wrap of that same rumor represents the same request. Each follow-up echoes the ID in its encrypted envelope `nonce`, including a cancellation before any terms exist. This field is separate from the encryption nonces and the seller nonce. Replay and intake limits still apply across all requests for the same ad and buyer. Once terms exist, a cancellation or rejection also needs the exact reviewed terms hash. Neither operation is available after acceptance.
+
+The request topic distinguishes this live protocol from the earlier `p2p-offramp-terms-v1` topic, whose follow-ups carried unrelated random nonces. Both peers must upgrade for a new negotiation. Only complete encrypted acceptance history can use the old topic during explicit recovery. See [D1 compatibility](../../../docs/integration/D1-peer-acceptance.md).
 
 **Send.** Validate the session and role, run local review where terms are involved, build the envelope, create the rumor with `createUnsignedEvent`, then seal and wrap it twice (recipient, self) with fresh one-time keys. The local state advances only after wrapping succeeds.
 

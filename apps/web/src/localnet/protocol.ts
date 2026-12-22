@@ -1,26 +1,49 @@
 /** Purpose-bound localnet Worker messages. No raw vault read, secret export or generic wallet command exists. */
+import type { BackupVerificationReceipt } from '../../../../packages/schemas/index.ts';
+import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
+
 export type LocalnetAction = 'offer' | 'accept' | 'approve' | 'fund' | 'release' | 'refund';
+export interface ManualRiskDisclosure {
+  readonly termsHash: string; readonly role: 'seller' | 'buyer'; readonly disclosureVersion: 'manual-v1';
+}
+export interface ManualRiskAcknowledgement extends ManualRiskDisclosure {
+  readonly sellerWithholdingAcknowledged: true;
+  readonly railReversibilityAcknowledged: true;
+  readonly deadlineRiskAcknowledged: true;
+}
 export type LocalnetCommand =
   | { readonly type: 'status' | 'profile.lock' | 'wallet.connect' | 'refresh' | 'review.cancel' | 'backup.export' }
   | { readonly type: 'profile.create'; readonly passphrase: string }
   | { readonly type: 'profile.unlock'; readonly profileId: string; readonly passphrase: string }
+  | { readonly type: 'backup.exportLocked'; readonly profileId: string; readonly uncheckedAcknowledged: true }
+  | { readonly type: 'backup.verify'; readonly profileId: string; readonly bytes: Uint8Array; readonly passphrase: string }
+  | { readonly type: 'profile.adoptRestored'; readonly profileId: string; readonly sourceProfileId: string; readonly passphrase: string; readonly confirmed: true }
   | { readonly type: 'backup.restore'; readonly bytes: Uint8Array; readonly sourcePassphrase: string; readonly destinationPassphrase: string }
   | { readonly type: 'ad.publish'; readonly assetId: string; readonly amountBaseUnits: string; readonly currency: string }
   | { readonly type: 'ad.take'; readonly adKey: string }
+  | { readonly type: 'ad.withdraw'; readonly adKey: string; readonly eventId: string }
   | { readonly type: 'session.select'; readonly sessionId: string }
+  | { readonly type: 'session.cancel' | 'session.reject'; readonly sessionId: string; readonly endId: string; readonly tradeId: string | null }
+  | { readonly type: 'receipt.check'; readonly tradeId: string; readonly hash: string }
+  | { readonly type: 'approval.recover'; readonly tradeId: string; readonly intentId: string; readonly hash: string }
   | { readonly type: 'trade.resume'; readonly tradeId: string }
+  | { readonly type: 'payment.check'; readonly tradeId: string }
   | { readonly type: 'review.prepare'; readonly action: 'offer'; readonly sessionId: string; readonly fiatMinorUnits: string;
       readonly fiatScale: number; readonly paymentInstructions: string; readonly acceptForSeconds?: number; readonly escrowForSeconds?: number }
   | { readonly type: 'review.prepare'; readonly action: 'accept'; readonly sessionId: string }
   | { readonly type: 'review.prepare'; readonly action: 'approve' | 'fund' | 'release' | 'refund'; readonly tradeId: string;
       /** Required only for release: the seller explicitly checked their bank account. Never inferred from chat. */
       readonly fiatReceiptConfirmed?: boolean }
-  | { readonly type: 'review.confirm'; readonly reviewId: string }
+  | { readonly type: 'review.confirm'; readonly reviewId: string; readonly manualRisk?: ManualRiskAcknowledgement }
   | { readonly type: 'chat.send'; readonly tradeId: string; readonly text: string };
 
 export interface LocalnetWalletRequest { readonly method: 'eth_signTypedData_v4' | 'eth_sendTransaction'; readonly params: readonly unknown[]; }
 export interface LocalnetReview {
   readonly id: string; readonly action: LocalnetAction; readonly expiresAtMs: number;
+  /** Always required for terms signatures. A legacy trade can renew missing consent during transaction review. */
+  readonly manualRisk: ManualRiskDisclosure | null;
+  /** Worker and document have different performance time origins. Compare timeOrigin + now() in each. */
+  readonly monotonicExpiresAtMs: number;
   readonly fields: readonly { readonly label: string; readonly value: string }[];
   /** The exact, finite prompt sequence. The document bridge matches it byte for byte before each wallet request. */
   readonly walletRequests: readonly LocalnetWalletRequest[];
@@ -28,25 +51,45 @@ export interface LocalnetReview {
 export interface LocalnetAdView {
   readonly key: string; readonly maker: string; readonly assetId: string; readonly amountBaseUnits: string;
   readonly currency: string; readonly expiresAtSeconds: string; readonly own: boolean;
+  /** Current signed revision of this profile's localnet offer. A replacement uses the same key. */
+  readonly withdrawEventId: string | null;
 }
 export interface LocalnetSessionView {
   readonly id: string; readonly role: 'seller' | 'buyer'; readonly state: string;
   /** Current single UI selection; canonical seller intake pinning remains private to the exchange. */
   readonly selected: boolean;
+  /** Bound to one explicit selection. Repeated takes can reuse a session ID. */
+  readonly endId: string | null;
   readonly buyerAddress: string; readonly tradeId: string | null;
 }
+export interface LocalnetSettlement {
+  readonly state: 'released' | 'refunded'; readonly recipient: string; readonly deferred: boolean;
+  readonly hash: string; readonly payer: string; readonly feeWei: string; readonly block: string; readonly blockHash: string;
+  readonly aggregateCredit: string; readonly observedBlock: string; readonly observedHash: string;
+}
+/** Returned only in the result of a successful buyer check. Never stored or replayed by status snapshots. */
+export interface LocalnetPayment {
+  readonly termsHash: string; readonly instructions: string; readonly mixedScript: boolean;
+  readonly startedAtMs: number; readonly monotonicStartedAtMs: number; readonly lifetimeMs: number;
+}
 export interface LocalnetTradeView {
+  readonly settlement: LocalnetSettlement | null;
   readonly id: string; readonly sessionId: string | null; readonly role: 'seller' | 'buyer'; readonly restored: boolean;
   readonly seller: string; readonly buyer: string; readonly assetId: string; readonly amountBaseUnits: string;
-  readonly fiatCurrency: string; readonly fiatMinorUnits: string; readonly fiatScale: number; readonly paymentInstructions: string;
+  readonly fiatCurrency: string; readonly fiatMinorUnits: string; readonly fiatScale: number;
+  readonly canCheckPayment: boolean; readonly payment: LocalnetPayment | null;
   readonly acceptBeforeSeconds: string; readonly escrowExpirySeconds: string;
   readonly peerAcceptance: string;
+  /** Display only. Neither a peer signature nor evidence of fiat receipt. */
+  readonly manualRiskAcknowledged: boolean;
   readonly resumption: 'not-required' | 'required' | 'ready' | 'unavailable' | 'blocked';
   readonly canResume: boolean;
   readonly chainState: 'absent' | 'funded' | 'released' | 'refunded' | null; readonly chainObservedAtMs: number | null;
   /** Display only: observation younger than the controller's 60 s action window, and the finalized anchor's timestamp. */
   readonly chainFresh: boolean; readonly chainTimeSeconds: string | null;
-  readonly intents: readonly { readonly id: string; readonly action: string; readonly state: string; readonly hash: string | null }[];
+  readonly intents: readonly { readonly id: string; readonly action: string; readonly state: string; readonly hash: string | null;
+    readonly canRecoverApproval?: boolean }[];
+  readonly chatUnavailable: boolean;
   readonly chat: readonly { readonly id: string; readonly direction: 'inbound' | 'outbound'; readonly text: string; readonly createdAt: number }[];
   readonly approval: { readonly token: string; readonly spender: string; readonly allowanceBaseUnits: string;
     readonly balanceBaseUnits: string; readonly settled: boolean; readonly nextAmountBaseUnits: string | null } | null;
@@ -55,6 +98,8 @@ export interface LocalnetTradeView {
 }
 export interface LocalnetSnapshot {
   readonly version: 1; readonly phase: 'locked' | 'ready' | 'working'; readonly profileIds: readonly string[];
+  /** Public inventory information survives a lock even if the opening request was cancelled. */
+  readonly restoredProfileId?: string; readonly restoreUncertain?: boolean;
   readonly profileId: string | null; readonly publicKey: string | null;
   readonly wallet: { readonly account: string; readonly chainId: '31337' } | null;
   readonly relay: string; readonly ads: readonly LocalnetAdView[]; readonly sessions: readonly LocalnetSessionView[];
@@ -62,10 +107,14 @@ export interface LocalnetSnapshot {
   readonly error: string | null;
 }
 export type LocalnetResult =
-  | { readonly ok: true; readonly snapshot: LocalnetSnapshot; readonly backupBytes?: Uint8Array; readonly restoredProfileId?: string }
+  | { readonly ok: true; readonly snapshot: LocalnetSnapshot; readonly backupBytes?: Uint8Array; readonly backupAuthentication?: 'not-checked';
+      readonly restoredProfileId?: string; readonly backupVerification?: BackupVerificationReceipt }
   | { readonly ok: false; readonly code: string; readonly snapshot: LocalnetSnapshot };
 
 export interface LocalnetClient {
+  readonly walletAvailable: boolean;
+  /** Document-only choice. No account request, Worker transport or persistent binding. */
+  selectLockedWallet(provider: Eip1193Provider): boolean;
   request(command: LocalnetCommand): Promise<LocalnetResult>;
   subscribe(listener: (snapshot: LocalnetSnapshot) => void): () => void;
   snapshot(): LocalnetSnapshot | null;

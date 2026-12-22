@@ -14,7 +14,7 @@ const ACCEPTANCE_IMPORTS = new Set(['@noble/curves/ed25519.js', '@noble/curves/s
 const SIGNING_APIS = /\.sign\(|getPublicKey|keygen|randomSecretKey|randomBytes|getSharedSecret|secretKey/;
 /** Lifecycle (B1b) modules. Only wallet.ts verifies Ed25519 and only submit.ts may name the one send method. */
 const LIFECYCLE = ['adapter.ts', 'auxiliary.ts', 'compose.ts', 'intent.ts', 'journal.ts', 'message.ts', 'plan.ts',
-  'recovery.ts', 'submit.ts', 'vaultjournal.ts', 'wallet.ts'];
+  'recovery.ts', 'reservation.ts', 'submit.ts', 'vaultjournal.ts', 'wallet.ts'];
 const LIFECYCLE_EXCEPTIONS = { 'wallet.ts': '@noble/curves', 'submit.ts': 'sendTransaction' };
 
 test('src-has-no-io-or-forbidden-apis', () => {
@@ -23,6 +23,7 @@ test('src-has-no-io-or-forbidden-apis', () => {
     'address.ts',
     'bind.ts',
     'codec.ts',
+    'funding-review.ts',
     'instructions.ts',
     'layout.ts',
     'offchain.ts',
@@ -42,11 +43,13 @@ test('src-has-no-io-or-forbidden-apis', () => {
     for (const word of forbidden) assert.ok(!text.includes(word), `${name}: ${word}`);
     if (ACCEPTANCE_SOURCES.has(name)) assert.doesNotMatch(text, SIGNING_APIS, name);
   }
-  // The exceptions are narrow: one import, one RPC method name.
+  // The exceptions are narrow: one curve import, one non-retrying sendRpc call.
   const wallet = sources.find(([name]) => name === 'wallet.ts')[1];
   assert.deepEqual(importSpecifiers(wallet).filter(spec => spec.startsWith('@noble')), ['@noble/curves/ed25519.js']);
   const submit = sources.find(([name]) => name === 'submit.ts')[1];
-  assert.equal(submit.match(/'sendTransaction'/g).length, 1);
+  assert.equal(submit.match(/['"`]sendTransaction['"`]/g), null);
+  assert.equal(submit.match(/\bsendTransaction\s*\(/g)?.length, 1);
+  assert.equal(submit.match(/\bsendRpc\.sendTransaction\b/g)?.length, 1);
 });
 
 /**

@@ -31,9 +31,9 @@ test('independent review: an RPC accessor cannot dispatch after revoking the vau
     async write(...args) {
       const result = await native.write(...args);
       if (result.ok && args[2].state === 'sendMarked') {
-        const request = env.cluster.rpc.request;
-        Object.defineProperty(env.cluster.rpc, 'request', { configurable: true,
-          get() { getterCalls++; vault.lock(session.sessionId); return request; } });
+        const send = env.cluster.sendRpc.sendTransaction;
+        Object.defineProperty(env.cluster.sendRpc, 'sendTransaction', { configurable: true,
+          get() { getterCalls++; vault.lock(session.sessionId); return send; } });
       }
       return result;
     } };
@@ -41,8 +41,9 @@ test('independent review: an RPC accessor cannot dispatch after revoking the vau
   t.after(() => env.client.dispose());
   const outcome = await env.client.release(env.trade, await connected(env, 'seller'));
   assert.equal(getterCalls, 1);
-  assert.equal(env.cluster.calls.filter(call => call.method === 'sendTransaction').length, 0,
+  assert.equal(env.cluster.sendCalls.length, 0,
     'final provider accessor revocation must precede and prevent physical submission');
+  assert.equal(env.cluster.calls.filter(call => call.method === 'sendTransaction').length, 0);
   assert.equal(ok(outcome).state, 'sendMarked');
   const reopened = new SolanaVaultJournal(vault, ok(await vault.unlock(session.profileId, PASS)));
   t.after(() => reopened.dispose());

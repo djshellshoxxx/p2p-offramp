@@ -1,6 +1,7 @@
 /** Maps a localnet snapshot trade to the portable display-only status input. Never grants or gates an action. */
 import { deriveTradeStatus, type NegotiationState, type PeerAcceptance, type PendingAction, type TradeStatusInput, type TradeStatusView } from '../../../../packages/domain/index.ts';
 import type { LocalnetSessionView, LocalnetTradeView } from './protocol.ts';
+import { paymentRemainingMs } from './payment.ts';
 
 const NEGOTIATION: ReadonlySet<string> = new Set(['taken', 'offered', 'accepted', 'rejected', 'cancelled']);
 const ACTIONS: ReadonlySet<string> = new Set(['approve', 'fund', 'release', 'refund']);
@@ -46,5 +47,12 @@ export function localnetStatusInput(trade: LocalnetTradeView, sessions: readonly
   };
 }
 
-export const localnetTradeStatus = (trade: LocalnetTradeView, sessions: readonly LocalnetSessionView[], nowMs: number): TradeStatusView =>
-  deriveTradeStatus(localnetStatusInput(trade, sessions, nowMs));
+export function localnetTradeStatus(trade: LocalnetTradeView, sessions: readonly LocalnetSessionView[], nowMs: number, monotonicMs?: number): TradeStatusView {
+  const view = deriveTradeStatus(localnetStatusInput(trade, sessions, nowMs));
+  // The ordinary 60-second chain display alone never admits payment details.
+  if (view.paymentGuidance === 'follow-agreed-instructions' && (trade.manualRiskAcknowledged !== true || !trade.canCheckPayment ||
+      !trade.payment || trade.payment.termsHash !== trade.id || !paymentRemainingMs(trade.payment, nowMs, monotonicMs))) {
+    return Object.freeze({ ...view, nextAction: 'refresh', paymentGuidance: 'do-not-pay', progress: null });
+  }
+  return view;
+}

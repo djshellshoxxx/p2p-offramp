@@ -5,6 +5,7 @@
  * signs typed data. evm-execution.ts (test-only RPC execution) is deliberately NOT exported.
  */
 export * from './src/evm-adapter.ts';
+export { createLocalnetWalletDiscovery, type LocalnetWalletDiscovery, type DiscoveredWallet, type DiscoveryHandle } from './src/discovery.ts';
 export * from './src/evm-terms.ts';
 export * from './src/evm-escrow.ts';
 export { createEip1193ChainReader, escrowCallFor } from './src/evm-submit.ts';

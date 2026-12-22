@@ -2,6 +2,7 @@
 /** ERC-20 localnet application acceptance against real Anvil, independent encrypted profiles and current D1.
  * Disposable published fixture keys stay in Node; this command does not claim browser or public testnet acceptance. */
 import assert from 'node:assert/strict';
+import { confirmManualRisk } from './lib/localnet-manual-risk.mjs';
 import { LocalnetController } from '../apps/web/src/localnet/controller.ts';
 import { createLocalnetWalletBridge } from '../apps/web/src/localnet/wallet-bridge.ts';
 import { VaultStorageError } from '../packages/storage/src/idb-vault-store.ts';
@@ -65,8 +66,36 @@ async function createParty(index, store = memoryStore(), restoredPassphrase = PA
 }
 async function waitTrade(party, id, predicate) { await until(() => predicate(party.snapshot.trades.find(trade => trade.id === id)), `trade ${id} update for ${party.snapshot.publicKey}`); }
 async function review(party, command) {
-  const before = counts.signatures + counts.sends; await party.command({ type: 'review.prepare', ...command });
-  assert.equal(counts.signatures + counts.sends, before, 'preparation never prompts or sends'); const candidate = party.snapshot.review; assert.ok(candidate);
+  const before = { ...counts }, beforeMarkers = markers, start = party.external.calls.length;
+  await party.command({ type: 'review.prepare', ...command });
+  assert.deepEqual(counts, before, 'preparation never connects, signs or sends');
+  assert.equal(markers, beforeMarkers);
+  const candidate = party.snapshot.review; assert.ok(candidate);
+  if (command.action === 'approve' || command.action === 'fund') {
+    const field = label => {
+      const matches = candidate.fields.filter(row => row.label === label);
+      assert.equal(matches.length, 1, `one ${label} per ${command.action} review`);
+      return matches[0].value;
+    };
+    const calls = party.external.calls.slice(start), [request] = candidate.walletRequests;
+    assert.equal(candidate.walletRequests.length, 1);
+    assert.equal(request.method, 'eth_sendTransaction');
+    assert.deepEqual(calls.filter(call => call.method === 'eth_estimateGas').map(call => call.params), [request.params]);
+    assert.equal(calls.filter(call => call.method === 'eth_gasPrice').length, 1);
+    const [tx] = request.params;
+    assert.equal(tx.to, command.action === 'approve' ? fixture.token : fixture.escrow);
+    assert.equal(field('Transaction nonce'), BigInt(tx.nonce).toString());
+    assert.equal(field('Token contract'), fixture.token);
+    assert.equal(field('Crypto base units'), findTrade(party, command.tradeId).amountBaseUnits);
+    assert.equal(tx.value, '0x0');
+    assert.equal(field('Native value (wei)'), '0');
+    const gas = field('Estimated gas units'), price = field('Gas price (wei per gas)');
+    assert.match(gas, /^[1-9][0-9]*$/); assert.match(price, /^(0|[1-9][0-9]*)$/);
+    const fee = (BigInt(gas) * BigInt(price)).toString();
+    assert.equal(field('Estimated network fee (wei)'), fee);
+    assert.equal(field('Estimated native debit (wei)'), fee, 'token principal is separate from the ETH gas cost');
+    assert.match(field('Network fee'), /wallet/i);
+  }
   return candidate;
 }
 async function acceptTrade(seller, buyer, amount = '2500') {
@@ -85,14 +114,14 @@ async function acceptTrade(seller, buyer, amount = '2500') {
   const offered = await review(seller, { action: 'offer', sessionId: session.id, fiatMinorUnits: '2500', fiatScale: 2,
     paymentInstructions: 'SYNTHETIC private bank instructions only for local test funds.' });
   assert.equal(offered.walletRequests.length, 2);
-  await seller.command({ type: 'review.confirm', reviewId: offered.id });
+  await seller.command(confirmManualRisk(offered, 'seller'));
   const id = seller.snapshot.trades.find(trade => trade.sessionId === session.id).id;
   await waitTrade(buyer, id, trade => trade?.peerAcceptance === 'seller-verified');
   const buyerSession = buyer.snapshot.trades.find(trade => trade.id === id).sessionId;
   await buyer.command({ type: 'session.select', sessionId: buyerSession });
   assert.deepEqual(buyer.snapshot.sessions.filter(item => item.selected).map(item => item.id), [buyerSession], 'buyer can select received terms for the UI acceptance review');
   const accepted = await review(buyer, { action: 'accept', sessionId: buyerSession });
-  await buyer.command({ type: 'review.confirm', reviewId: accepted.id });
+  await buyer.command(confirmManualRisk(accepted, 'buyer'));
   await waitTrade(seller, id, trade => trade?.peerAcceptance === 'both-verified');
   await until(() => seller.snapshot.phase === 'ready' && buyer.snapshot.phase === 'ready', 'both peers finish canonical token-state observation');
   assert.equal(seller.snapshot.trades.find(trade => trade.id === id).chainState, 'absent');
@@ -159,10 +188,19 @@ try {
   assert.equal(fund.walletRequests.length, 1); assert.equal(fund.walletRequests[0].params[0].to, fixture.escrow); assert.equal(fund.walletRequests[0].params[0].value, '0x0');
   await confirm(seller, fund); await refreshBoth(seller, buyer);
   assert.equal(findTrade(seller, first).chainState, 'funded'); assert.equal(await balance(fixture.escrow), 2500n);
+  const beforeCheck = { ...counts };
+  assert.equal(findTrade(buyer, first).payment, null);
+  const checked = await buyer.command({ type: 'payment.check', tradeId: first });
+  assert.equal(checked.snapshot.trades.find(trade => trade.id === first).payment.instructions, 'SYNTHETIC private bank instructions only for local test funds.');
+  assert.equal(findTrade(buyer, first).payment, null, 'ordinary snapshots cannot replay a token check');
+  assert.deepEqual(counts, beforeCheck, 'token payment check is read only');
   assert.equal(await balance(addresses[0]), sellerBefore - 2500n);
   assert.equal((await seller.command({ type: 'review.prepare', action: 'release', tradeId: first }, false)).code, 'FIAT_RECEIPT_CONFIRMATION_REQUIRED');
   await confirm(seller, await review(seller, { action: 'release', tradeId: first, fiatReceiptConfirmed: true })); await refreshBoth(seller, buyer);
   assert.equal(findTrade(seller, first).chainState, 'released'); assert.equal(await balance(addresses[1]), buyerBefore + 2500n);
+  await seller.command({ type: 'receipt.check', tradeId: first, hash: findTrade(seller, first).intents.find(intent => intent.action === 'release').hash });
+  assert.equal(findTrade(seller, first).settlement.deferred, false);
+  assert.equal(findTrade(seller, first).settlement.aggregateCredit, '0');
   assert.equal(await balance(fixture.escrow), 0n); assert.equal(counts.sends, 4);
   pass('independent funding and seller bank-receipt release transfer the exact ERC20 principal to the bound buyer');
 
@@ -187,6 +225,9 @@ try {
   };
   await confirm(restored, await review(restored, { action: 'refund', tradeId: second })); await mine(); await restored.command({ type: 'refresh' });
   assert.equal(findTrade(restored, second).chainState, 'refunded'); assert.equal(await balance(addresses[0]), sellerBeforeRefundTrade);
+  await restored.command({ type: 'receipt.check', tradeId: second, hash: findTrade(restored, second).intents.find(intent => intent.action === 'refund').hash });
+  assert.equal(findTrade(restored, second).settlement.deferred, false);
+  assert.equal(findTrade(restored, second).settlement.aggregateCredit, '0');
   assert.equal(counts.sends, beforeRestore + 1); restored.external.request = originalRequest;
   pass('fresh-key restoration preserves ERC20 history and refund exits without renewed D1 or an allowance-query veto');
 
@@ -195,6 +236,8 @@ try {
   const unknown = await restored.command({ type: 'review.confirm', reviewId: unknownApproval.id }, false); assert.equal(unknown.code, 'BROADCAST_UNKNOWN');
   const unknownIntent = findTrade(restored, third).intents.find(intent => intent.action === 'approve');
   assert.equal(unknownIntent.state, 'broadcast-unknown'); assert.equal(unknownIntent.hash, null);
+  // Anvil automines this one send. Only the test sees its hash until the user explicitly supplies it after restore.
+  const approvalBlock = await rpc('eth_getBlockByNumber', ['latest', true]);
   const unknownBackup = await restored.command({ type: 'backup.export' }), uncertainOrigin = restored.snapshot.profileId, unknownSendCount = counts.sends;
   await restored.close(); await mine();
   const finalPass = `${PASS} twice-restored`, held = await createParty(0, memoryStore(), finalPass);
@@ -208,6 +251,53 @@ try {
   await held.command({ type: 'review.prepare', action: 'fund', tradeId: third }, false); assert.equal(counts.sends, unknownSendCount);
   pass('an approval with a lost response stays held across fresh-key restore; observed allowance never authorizes retry or funding');
   assert.equal(markers, counts.sends);
+
+  assert.equal(approvalBlock.transactions.length, 1);
+  const [approvalTx] = approvalBlock.transactions, [reviewedApproval] = unknownApproval.walletRequests[0].params;
+  assert.deepEqual([approvalTx.from, approvalTx.to, approvalTx.nonce, approvalTx.input, approvalTx.value],
+    [reviewedApproval.from, reviewedApproval.to, reviewedApproval.nonce, reviewedApproval.data, reviewedApproval.value]);
+  assert.match(approvalTx.hash, /^0x[0-9a-f]{64}$/);
+  assert.ok(BigInt(approvalBlock.number) <= BigInt((await rpc('eth_getBlockByNumber', ['finalized', false])).number));
+  const recovery = { type: 'approval.recover', tradeId: third, intentId: unknownIntent.id, hash: approvalTx.hash };
+  const otherApproval = findTrade(held, second).intents.find(intent => intent.action === 'approve' && intent.state === 'finalized');
+  assert.match(otherApproval.hash, /^0x[0-9a-f]{64}$/);
+  assert.notEqual(otherApproval.hash, recovery.hash);
+  assert.equal(recovered.intents.find(intent => intent.id === unknownIntent.id).canRecoverApproval, true);
+  for (const trade of held.snapshot.trades) for (const intent of trade.intents) {
+    if (intent.id !== unknownIntent.id) assert.equal(intent.canRecoverApproval ?? false, false);
+  }
+  const beforeRecovery = { ...counts }, originalRows = structuredClone(held.store.rows);
+  await held.command({ ...recovery, tradeId: second }, false);
+  assert.equal((await held.command({ ...recovery, hash: otherApproval.hash }, false)).code, 'APPROVAL_UNVERIFIED');
+  assert.deepEqual(held.store.rows, originalRows, 'neither a different trade nor another finalized approval can bind the missing hash');
+  assert.deepEqual(findTrade(held, third).intents, recovered.intents);
+  assert.deepEqual(counts, beforeRecovery);
+  pass('recovery refuses a mismatched trade and a real approval for another nonce without changing the encrypted journal');
+
+  await held.command(recovery);
+  const resolved = findTrade(held, third);
+  assert.deepEqual(resolved.intents.map(({ id, action, state, hash }) => ({ id, action, state, hash })),
+    [{ id: unknownIntent.id, action: 'approve', state: 'finalized', hash: approvalTx.hash }]);
+  assert.equal(resolved.intents[0].canRecoverApproval ?? false, false);
+  assert.equal(resolved.chainState, 'absent'); assert.equal(resolved.approval.allowanceBaseUnits, '700');
+  assert.equal(resolved.canApprove, false); assert.equal(resolved.canFund, false); assert.equal(resolved.canResume, true);
+  assert.equal(held.snapshot.review, null);
+  const durable = await openEnvelope(held.store.rows.get(held.snapshot.profileId), finalPass, crypto);
+  try {
+    const records = durable.snapshot.records.filter(record => record.kind === 'journal').map(record => decodeIntentPayload(record.payload));
+    const saved = records.filter(intent => intent.binding.tradeId === third);
+    assert.equal(saved.length, 1); assert.equal(saved[0].originProfileId, uncertainOrigin);
+    assert.equal(saved[0].intentId, unknownIntent.id); assert.equal(saved[0].submission.hash, approvalTx.hash);
+    assert.equal(saved[0].state, 'finalized'); assert.ok(Number.isSafeInteger(saved[0].sendMarkedAt));
+  } finally { disposeMaterial(durable.material); }
+  assert.equal((await held.command({ type: 'review.prepare', action: 'fund', tradeId: third }, false)).code, 'PEER_REACCEPTANCE_REQUIRED');
+  await held.command({ type: 'trade.resume', tradeId: third });
+  const resumed = findTrade(held, third);
+  assert.equal(resumed.resumption, 'ready'); assert.equal(resumed.canFund, true); assert.equal(resumed.canApprove, false);
+  assert.equal(resumed.chainState, 'absent'); assert.equal(held.snapshot.review, null);
+  assert.deepEqual(counts, beforeRecovery, 'recovery and explicit resumption cannot reconnect, sign or send');
+  assert.equal(markers, unknownSendCount);
+  pass('finalized proof restores the original approval hash and provenance; separate terms resumption enables a future funding review');
   console.log(JSON.stringify({ ok: true, checks: results.length, signatures: counts.signatures, sends: counts.sends, durableExactMarkers: markers, ReleaseEnabled: config.ReleaseEnabled }, null, 2));
 } finally {
   for (const party of [...clients]) await party.close();

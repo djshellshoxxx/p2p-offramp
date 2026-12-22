@@ -145,7 +145,7 @@ test('P2-EX3 seller-side inbound expiry is capped at ttl + skew and at the adver
   const short = await worldAd({ expiresAtSeconds: String(NOW + 600) });
   fail((await sybilTake(short, { expires: NOW + 601 })).result, 'MALFORMED'); // within the hold window but after the advert
   const admitted = await sybilTake(short, { expires: NOW + 600 }); ok(admitted.result);
-  fail(await short.seller.ex.receive(await craft(admitted.sybil, short.seller, short.address, 'cancel', { reason: 'withdrawn' }, { nonce: freshNonce(), expires: NOW + 601 }), short.seller.secret), 'MALFORMED');
+  fail(await short.seller.ex.receive(await craft(admitted.sybil, short.seller, short.address, 'cancel', { reason: 'withdrawn' }, { nonce: admitted.result.value.rumorId, expires: NOW + 601 }), short.seller.secret), 'MALFORMED');
   // Recovery is bounded by the window: a full advert accepts the honest buyer once the flood's ids have expired.
   for (let i = 0; i < 7; i++) ok((await sybilTake(w, { expires: HOLD })).result);
   const take = ok(await w.buyer.ex.take(w.key, set.terms.buyer, w.buyer.secret));
@@ -160,7 +160,7 @@ test('P2-EX3 a take followed by a late cancel holds a slot for at most two windo
   const w = await worldAd({ expiresAtSeconds: String(NOW + 3600) }, { maxSessionsPerAd: 1 });
   const held = await sybilTake(w, { expires: HOLD }); ok(held.result);
   w.clock.now = HOLD - 1;
-  ok(await w.seller.ex.receive(await craft(held.sybil, w.seller, w.address, 'cancel', { reason: 'withdrawn' }, { nonce: freshNonce(), expires: w.clock.now + 1020 }), w.seller.secret));
+  ok(await w.seller.ex.receive(await craft(held.sybil, w.seller, w.address, 'cancel', { reason: 'withdrawn' }, { nonce: held.result.value.rumorId, expires: w.clock.now + 1020 }), w.seller.secret));
   w.clock.now = HOLD + 1020 - 2;
   fail((await sybilTake(w, { expires: w.clock.now + 900 })).result, 'LIMIT_EXCEEDED'); // inside the second window
   w.clock.now = HOLD + 1020;
@@ -235,7 +235,7 @@ test('REDTEAM-P2-EX2 retained replay ids of evicted sybil sessions cannot block 
   for (let i = 0; i < 10; i++) {
     const sybil = await party();
     const t = await w.seller.ex.receive(await craft(sybil, w.seller, w.address, 'take-request', takeBody(sybil), { nonce: freshNonce() }), w.seller.secret);
-    const c = await w.seller.ex.receive(await craft(sybil, w.seller, w.address, 'cancel', { reason: 'withdrawn' }, { nonce: freshNonce() }), w.seller.secret);
+    const c = await w.seller.ex.receive(await craft(sybil, w.seller, w.address, 'cancel', { reason: 'withdrawn' }, { nonce: t.ok ? t.value.rumorId : freshNonce() }), w.seller.secret);
     outcomes.push([t.ok, c.ok]);
   }
   assert.deepEqual(outcomes.slice(0, 4), Array(4).fill([true, true]), 'four take/cancel pairs fill the advert with tombstones');
@@ -266,10 +266,11 @@ test('P2-EX2 a key cannot refresh its unanswered slot by cancelling and re-takin
   assert.equal(w.seller.ex.session(take.sessionId).state, 'cancelled'); assert.equal(w.seller.ex.replayIdCount, 2);
   // Once the tombstone's ids expire the pair may take again (the buyer cancels its local attempt first).
   w.clock.now = NOW + 901;
-  ok(await w.buyer.ex.cancel(take.sessionId, 'withdrawn', w.buyer.secret));
+  ok(await w.buyer.ex.cancel(again.sessionId, 'withdrawn', w.buyer.secret));
   const later = ok(await w.buyer.ex.take(w.key, set.terms.buyer, w.buyer.secret));
   ok(await w.seller.ex.receive(later.recipientWrap, w.seller.secret));
-  assert.equal(w.seller.ex.session(take.sessionId).state, 'taken');
+  assert.equal(w.seller.ex.session(take.sessionId), null);
+  assert.equal(w.seller.ex.session(later.sessionId).state, 'taken');
 });
 
 test('P2-EX2 an answered session may be re-taken at once after cancel; the seller engaged with it', async () => {
@@ -321,7 +322,7 @@ test('P2-EX2 tombstones count as intake, so a flood across adverts leaves room f
     for (let i = 0; i < 4; i++) {
       const sybil = await party();
       const t = await w.seller.ex.receive(await craft(sybil, w.seller, w.address, 'take-request', takeBody(sybil), { nonce: freshNonce() }), w.seller.secret);
-      if (t.ok && withCancel) ok(await w.seller.ex.receive(await craft(sybil, w.seller, w.address, 'cancel', { reason: 'withdrawn' }, { nonce: freshNonce() }), w.seller.secret));
+      if (t.ok && withCancel) ok(await w.seller.ex.receive(await craft(sybil, w.seller, w.address, 'cancel', { reason: 'withdrawn' }, { nonce: t.value.rumorId }), w.seller.secret));
       flood.push(t);
     }
     assert.equal(flood.filter(r => r.ok).length, 3); fail(flood[3], 'LIMIT_EXCEEDED');
@@ -350,7 +351,7 @@ test('P2-EX2/EX3 bounds hold under a randomized flood with expiry and honest pro
     const env = address === w.address ? {} : { orderId: other.orderId };
     const expires = Math.min(w.clock.now + 30 + rand(990), NOW + 1800);
     const t = await w.seller.ex.receive(await craft(sybil, w.seller, address, 'take-request', takeBody(sybil), { nonce: freshNonce(), expires, envelope: env }), w.seller.secret);
-    if (t.ok && rand(2) === 0) ok(await w.seller.ex.receive(await craft(sybil, w.seller, address, 'cancel', { reason: 'withdrawn' }, { nonce: freshNonce(), expires, envelope: env }), w.seller.secret));
+    if (t.ok && rand(2) === 0) ok(await w.seller.ex.receive(await craft(sybil, w.seller, address, 'cancel', { reason: 'withdrawn' }, { nonce: t.value.rumorId, expires, envelope: env }), w.seller.secret));
     if (!t.ok) assert.equal(t.code, 'LIMIT_EXCEEDED');
     if (rand(4) === 0) w.clock.now += rand(200);
     assert.ok(w.seller.ex.sessionCount <= caps.maxSessions);

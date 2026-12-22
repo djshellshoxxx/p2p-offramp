@@ -45,7 +45,7 @@ export const SYNTHETIC_MARKERS = Object.freeze(['test-local-only', '14e7ecfb5aff
 /** Strings only the localnet artifact carries (embedded config format and the visible test-funds banner). */
 export const LOCALNET_MARKERS = Object.freeze([LOCALNET_CONFIG_FORMAT, LOCALNET_BANNER]);
 /** Module paths only the localnet build may contain (mirrors static-build-plugin.mjs localnet admissions). */
-const LOCALNET_GRAPH_MODULE = /^(?:apps\/web\/src\/localnet\/|packages\/(?:wallet|domain|chain-evm)\/localnet\.ts$|packages\/(?:chain-evm|relay|exchange)\/|packages\/wallet\/src\/evm-|node_modules\/@noble\/)/;
+const LOCALNET_GRAPH_MODULE = /^(?:apps\/web\/src\/localnet\/|packages\/(?:wallet|domain|chain-evm)\/localnet\.ts$|packages\/(?:chain-evm|relay|exchange)\/|packages\/wallet\/src\/(?:evm-|discovery\.ts$)|node_modules\/@noble\/)/;
 export const SOLANA_LOCALNET_MARKERS = Object.freeze([SOLANA_LOCALNET_FORMAT, SOLANA_LOCALNET_BANNER]);
 const SOLANA_LOCALNET_GRAPH_MODULE = /^(?:apps\/web\/src\/solana-localnet\/|packages\/chain-solana\/)/;
 const decodeAttribute = value => value.replaceAll('&#39;', "'").replaceAll('&quot;', '"').replaceAll('&lt;', '<').replaceAll('&amp;', '&');
@@ -130,6 +130,8 @@ export async function scanBuild(directory, { syntheticDemo = false, testnet = fa
     const modules = JSON.parse(files[graph]).modules;
     return Array.isArray(modules) ? modules.map(module => module?.path).filter(path => typeof path === 'string') : [];
   });
+  if (graphPaths.some(path => /(?:^|\/)packages\/wallet\/src\/discovery/i.test(path) &&
+      path !== 'packages/wallet/src/discovery.ts')) throw new Error('NON_CORE_MODULE');
   const localnetPolicyDocument = (() => { try { return JSON.parse(files['content-policy.json'] ?? 'null')?.manifest?.profile === 'localnet'; } catch { return false; } })();
   const containsLocalnet = localnetPolicyDocument || graphPaths.some(path => LOCALNET_GRAPH_MODULE.test(path) && !(solanaLocalnet && path.startsWith('node_modules/@noble/'))) ||
     Object.values(files).some(text => text.includes('ws://') || LOCALNET_MARKERS.some(marker => text.includes(marker)));

@@ -18,6 +18,7 @@ const passphrase = 'synthetic complete backup browser passphrase';
 const destinationPassphrase = 'synthetic fresh profile browser passphrase';
 const unexpected = [];
 let browser, server;
+let phase = 'offline build';
 try {
   const out = resolve(temporary, 'app'), evidence = await buildWeb({ outDir: out });
   assert.equal(evidence.ReleaseEnabled, 0);
@@ -35,6 +36,7 @@ try {
   });
   await new Promise((done, fail) => { server.once('error', fail); server.listen(0, '127.0.0.1', done); });
   const origin = `http://127.0.0.1:${server.address().port}`;
+  phase = 'browser launch';
   browser = await browserType.launch(browserName === 'chromium' ?
     { executablePath: resolveChromiumPath(), args: ['--no-sandbox'] } : {});
   const context = await browser.newContext({ acceptDownloads: true, serviceWorkers: 'block' });
@@ -59,8 +61,10 @@ try {
   const page = await context.newPage(); page.setDefaultTimeout(30_000);
   page.on('pageerror', () => unexpected.push('PAGE_ERROR'));
   page.on('dialog', dialog => { unexpected.push('DIALOG'); void dialog.dismiss(); });
+  phase = 'private workspace startup';
   await page.goto(origin + '/#/home');
   await page.getByRole('button', { name: 'Create new profile', exact: true }).click();
+  phase = 'profile creation';
   await page.getByLabel('New passphrase', { exact: true }).fill(passphrase);
   await page.getByLabel('Confirm new passphrase', { exact: true }).fill(passphrase);
   await page.getByLabel(/no passphrase reset/).check();
@@ -99,24 +103,31 @@ try {
     await panel().getByLabel('Passphrase for this backup file', { exact: true }).fill(secret);
     await panel().getByRole('button', { name: 'Verify this backup file', exact: true }).click();
   };
+  phase = 'initial recovery check';
   await recovery();
   assert.deepEqual(await page.evaluate(() => window.__backupObservation.operations), [], 'navigation does not authenticate or recheck');
   await recheck().click(); await absent().waitFor();
+  phase = 'source backup download';
   const backup = await downloadBackup(sourceId);
   await recheck().click(); await absent().waitFor();
+  phase = 'source authentication';
   await verify(backup, passphrase); await result(sourceId).waitFor();
   assert.equal(await panel().getByLabel('Passphrase for this backup file', { exact: true }).inputValue(), '');
   assert.equal(await panel().getByLabel('Backup file to authenticate', { exact: true }).inputValue(), '');
   const digest = createHash('sha256').update(backup).digest('hex');
   assert.ok((await panel().innerText()).includes(digest), 'the visible digest describes the exact authenticated file');
+  phase = 'verified revision recheck';
   await recheck().click(); await result(sourceId).waitFor();
+  phase = 'wrong passphrase refusal';
   await verify(backup, 'different synthetic passphrase'); await panel().getByRole('alert').waitFor();
   assert.equal(await result(sourceId).count(), 0);
   await recheck().click(); await absent().waitFor();
+  phase = 'lock and unlock';
   await verify(backup, passphrase); await result(sourceId).waitFor(); await lock();
   assert.equal(await result(sourceId).count(), 0); assert.ok(await recheck().isDisabled());
   await unlock(sourceId, passphrase); await recheck().click(); await absent().waitFor();
   // Fresh-key restore creates another local profile. Its file must be exported and authenticated independently.
+  phase = 'fresh profile restore';
   const restore = page.getByRole('form', { name: 'Restore an encrypted file', exact: true });
   await restore.getByLabel('Encrypted backup file', { exact: true }).setInputFiles({
     name: 'source-backup.json', mimeType: 'application/json', buffer: backup,
@@ -128,11 +139,16 @@ try {
   const restored = restore.getByRole('status').filter({ hasText: 'Restored as a new locked profile' }); await restored.waitFor();
   const destinationId = /Restored as a new locked profile ([0-9a-f]{32})/.exec(await restored.innerText())?.[1];
   assert.ok(destinationId); assert.notEqual(destinationId, sourceId);
+  phase = 'restored profile unlock';
   await lock(); await unlock(destinationId, destinationPassphrase); await recheck().click(); await absent().waitFor();
+  phase = 'wrong profile refusal';
   await verify(backup, passphrase); await panel().getByRole('alert').waitFor();
   assert.equal(await result(destinationId).count(), 0);
+  phase = 'restored backup download';
   const destinationBackup = await downloadBackup(destinationId);
+  phase = 'restored backup authentication';
   await verify(destinationBackup, destinationPassphrase); await result(destinationId).waitFor();
+  phase = 'layout and operation checks';
   for (const width of [320, 768, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `layout at ${width}px`);
@@ -140,6 +156,7 @@ try {
   const operations = await page.evaluate(() => window.__backupObservation.operations);
   assert.equal(operations.filter(value => value === 'verifyBackup').length, 5);
   assert.equal(await page.evaluate(() => window.__backupObservation.walletPrompts), 0);
+  phase = 'reload and privacy checks';
   await page.reload(); await panel().getByText(/Unlock the matching local profile/).waitFor();
   assert.equal(await result(destinationId).count(), 0); assert.ok(await recheck().isDisabled());
   assert.deepEqual(unexpected, []);
@@ -148,6 +165,10 @@ try {
     actualFileAuthenticated: true, displayedDigestMatched: true, explicitRecheck: true, wrongPassphraseRefused: true,
     lockAndReloadClear: true, restoredProfileRequiresOwnBackup: true, responsiveWidths: [320, 768, 1440],
     ReleaseEnabled: 0, walletPrompts: 0 }));
+} catch (error) {
+  // Annotations are visible separately from the job log. Only include fixed stage names.
+  if (process.env.GITHUB_ACTIONS === 'true') console.error(`::error::Backup verification failed during ${phase}`);
+  throw error;
 } finally {
   await browser?.close();
   if (server) { server.closeAllConnections(); await new Promise(done => server.close(done)); }

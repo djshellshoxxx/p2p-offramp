@@ -12,7 +12,7 @@
  *   finalized landed at finalized commitment without error (corroborated by a finalized escrow read)
  *   failed    landed at finalized commitment with an error (`outcome.err`)
  *   dropped   finalized block height > lastValidBlockHeight and no status: it can never land
- *   cancelled never marked and known not sent by this profile (local cancel before the marker)
+ *   cancelled local cancellation with no persisted signature. Older signed cancellations still need observation.
  */
 import { parseIntentId, parseTradeBinding, type TradeBinding } from '../../schemas/index.ts';
 import type { BoundSolanaTrade } from './bind.ts';
@@ -46,7 +46,7 @@ export interface SolanaIntentRecord {
 /** Allowed state changes; everything else in a record is immutable except as `transitionIntent` permits. */
 export const SOLANA_TRANSITIONS: Readonly<Record<SolanaIntentState, readonly SolanaIntentState[]>> = Object.freeze({
   prepared: Object.freeze(['signed', 'cancelled', 'dropped'] as const),
-  signed: Object.freeze(['sendMarked', 'cancelled', 'finalized', 'failed', 'dropped'] as const),
+  signed: Object.freeze(['sendMarked', 'finalized', 'failed', 'dropped'] as const),
   sendMarked: Object.freeze(['sent', 'unknown', 'finalized', 'failed', 'dropped'] as const),
   sent: Object.freeze(['finalized', 'failed', 'dropped'] as const),
   unknown: Object.freeze(['finalized', 'failed', 'dropped'] as const),
@@ -189,7 +189,31 @@ export function verifyIntentForTrade(record: SolanaIntentRecord, trade: BoundSol
   verifyPlanMessage(trade, record.action, record.expectedEscrowState, record.feePayer, messageBytes(record.message));
 }
 
-export const isTerminal = (record: SolanaIntentRecord) => TERMINAL_STATES.includes(record.state);
+// Legacy payloads can contain multiple signed cancellations alongside one open reservation. Keep their
+// structural labels intact, but treat each stored signature as possibly broadcast until reconciled.
+export const hasTerminalLabel = (record: SolanaIntentRecord) => TERMINAL_STATES.includes(record.state);
+export const isLegacySignedCancellation = (record: SolanaIntentRecord) =>
+  record.state === 'cancelled' && record.signature !== null;
+export const isTerminal = (record: SolanaIntentRecord) =>
+  hasTerminalLabel(record) && !isLegacySignedCancellation(record);
+
+/** A finalized effect is irreversible. A stored result can veto, but never establish, a chain observation. */
+export function effectVisible(
+  record: SolanaIntentRecord, state: ExpectedEscrowState, paidOut: boolean,
+): boolean {
+  if (record.action === 'fund') return state !== 'absent';
+  if (record.action === 'release') return state === 'released';
+  if (record.action === 'refund') return state === 'refunded';
+  return paidOut && state === record.expectedEscrowState;
+}
+export function checkJournalObservation(
+  records: readonly SolanaIntentRecord[], slot: string, state: ExpectedEscrowState, paidOut: boolean,
+): void {
+  for (const record of records) {
+    if (record.outcome !== null && (BigInt(slot) < BigInt(record.outcome.slot) ||
+        record.state === 'finalized' && !effectVisible(record, state, paidOut))) return fail('INTEGRITY_FAILURE');
+  }
+}
 
 /**
  * The next record for one transition. Only `state`, `updatedAt` (never backwards) and, once each, `signature`
@@ -199,7 +223,9 @@ export function transitionIntent(
   current: SolanaIntentRecord, state: SolanaIntentState, now: number,
   changes: { readonly signature?: string; readonly outcome?: SolanaIntentOutcome } = {},
 ): SolanaIntentRecord {
-  if (!SOLANA_TRANSITIONS[current.state].includes(state)) return fail('CONFLICT');
+  const legacyObservation = isLegacySignedCancellation(current) &&
+    (state === 'failed' || state === 'finalized' || state === 'dropped');
+  if (!legacyObservation && !SOLANA_TRANSITIONS[current.state].includes(state)) return fail('CONFLICT');
   const updatedAt = Math.max(counter(now), current.updatedAt);
   const signature = changes.signature ?? current.signature;
   if (changes.signature !== undefined && (current.state !== 'prepared' || state !== 'signed')) return fail('CONFLICT');

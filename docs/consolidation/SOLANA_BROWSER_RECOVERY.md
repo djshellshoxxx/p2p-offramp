@@ -1,16 +1,46 @@
-# Native SOL funded recovery browser slice
+# Native SOL seller funding and recovery in the local browser
 
-This source adds an explicit local-validator browser profile for an **already funded, original native SOL escrow**.
-It imports and encrypts the complete canonical recovery document; verifies the actual finalized program, immutable
-ProgramData hash, genesis, escrow PDA/account and custody; connects an explicitly selected Wallet Standard role;
-and reviews **release, refund and a separate payout** before each signature. `ReleaseEnabled` remains `0`.
+The local-validator build supports two starting points. A seller can import fixed native SOL
+terms and fund the proposed escrow, or either party can import an existing funded escrow's
+public recovery document. Release, refund and payout each require their own review.
+The default app has no Solana wallet or RPC connection. `ReleaseEnabled` remains `0`.
 
-Fresh Solana offers, bilateral economic acceptance, funding from this browser, SPL assets and public-network
-deployment are outside this slice. The existing candidate-only Solana acceptance verifier remains candidate-only.
-Accepted D1 wire/composition work is still required before a new browser negotiation can authorize economic work.
-This is neither a public release nor permission to use real funds.
+## Start with fixed terms
+
+Use the complete `terms` object produced for the intended local validator and immutable program.
+For a disposable test ledger the maintained browser fixture uses `chain.documents.absent.terms`
+in `scripts/test-solana-localnet-browser.mjs`. Wrap those original terms as follows.
+
+```js
+JSON.stringify({ format: 'p2p-offramp/solana-local-funding-proposal/v1', terms })
+```
+
+Paste that JSON (up to 4,096 UTF-8 bytes) into **Funding proposal JSON** in an open profile.
+**Save seller funding proposal** records the terms in the encrypted vault. On that proposal,
+review the manual risks and check each acknowledgment. Choose **Acknowledge settlement risks**,
+then **Connect seller wallet** and **Review funding**. Check the parties, principal in
+lamports, escrow and deadlines. Fees, rent and total debit are shown as unknown.
+**Confirm and sign in wallet** requests one signature for the reviewed message.
+An uncertain send stays in the journal. Use **Refresh finalized state** to reconcile it.
+A finalized escrow adds a recovery card. A definitively dropped funding attempt requires an
+explicit replacement review. This flow covers seller-directed funding. Negotiating terms,
+bilateral acceptance, browser SPL funding and public networks remain outside its scope.
 
 ## Authority and recovery
+
+For a buyer's read-only view, choose **Use selected wallet**. Selection alone
+does not connect the wallet. Open a separate buyer profile and paste the seller's
+public recovery document into **Recovery JSON**. Set **Your role** to **Buyer**
+and choose **Verify and save recovery document**. Choose **Decline and stay
+read-only**, then **Refresh finalized state** to inspect the escrow. Keep each
+party's encrypted backup private.
+
+To save ciphertext without selecting a wallet, choose **Export a locked backup
+without a wallet**. Under **Export a locked profile**, select the local ID, read
+the notice and choose **Download unchecked encrypted backup**. To check the
+saved file, return to wallet selection, open the matching original profile and
+follow the [backup verification steps](../../apps/web/README.md#backups-in-the-local-trading-apps).
+After a journal upgrade, export again to capture the new revision.
 
 The main document discovers Wallet Standard registrations, then requires explicit wallet selection and connection.
 Only `standard:connect`, `standard:events` and legacy `solana:signTransaction` are used. There is no generic signer or
@@ -20,8 +50,21 @@ provider prompt remains occupied until its original promise settles, even after 
 
 The actual module Worker owns the vault session, canonical recovery documents, native client and sole RPC transport.
 The document is checked against the separately embedded registry pin; it cannot install a new deployment or endpoint.
-An absent escrow is refused. Backup restore creates a fresh profile/key while preserving original document and intent
-provenance, signatures, uncertain markers and terminal history. Startup reconciles; it never automatically resends.
+Importing a recovery document requires an existing escrow. Funding preparation requires an absent escrow. Backup restore creates a fresh profile/key while preserving original document and intent
+provenance, signatures, uncertain markers and terminal history. Startup reconciles retained recovery documents;
+proposal-only profiles load local journal history and require an explicit refresh or seller connection for chain
+reconciliation. Neither path automatically resends. Recovery import refuses an occupied private record ID, including
+unknown record families, and retains the revision inspected before that read for its single encrypted commit.
+
+Either party may inspect an imported escrow without connecting or approving the risks.
+Before connecting, acknowledge the risks for the selected role, terms and profile. A fresh-key
+restore needs a fresh acknowledgment. Risk consent never substitutes for checking a bank receipt.
+Use **Review journal upgrade** only after reading the [format and retention policy](../../packages/chain-solana/docs/retention.md).
+Recovery reviews require an explicit connection matching the saved seller or buyer role. A definitively dropped
+exit requires its own eligible replacement review; ordinary review cannot silently replace it. A dropped predecessor
+with a successor cannot be reused, including after that successor is cancelled or fails. Stale selectors are refused
+without locking the profile, while genuine storage conflicts still retire the session. Replacement controls also
+require current chain eligibility and are revoked immediately when the wallet changes.
 
 The native `prepare` handle is immutable, client/session branded and one-shot. The review shows the original roles,
 principal, deadline, program pins, escrow, fee payer, exact message, recent blockhash, last valid height and payout

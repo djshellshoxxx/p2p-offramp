@@ -1,5 +1,6 @@
 /** Real encrypted controllers and signed NIP-17 messages; in-memory relay/RPC only. No browser or chain claim. */
 import assert from 'node:assert/strict';
+import { confirmManualRisk } from '../../../../scripts/lib/localnet-manual-risk.mjs';
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { privateKeyToAccount } from 'viem/accounts';
@@ -36,7 +37,15 @@ export function memoryStore() {
 function relay() {
   const sockets = new Set(), events = [];
   const deliver = (socket, message) => queueMicrotask(() => { if (!socket.closed) socket.onmessage?.({ data: JSON.stringify(message) }); });
-  return { events, connect() {
+  let holdNext = false;
+  const held = [];
+  const broadcast = event => {
+    for (const peer of sockets) for (const [id, filters] of peer.subscriptions) if (matchesFilters(event, filters)) deliver(peer, ['EVENT', id, event]);
+  };
+  return { events,
+    delayNext() { holdNext = true; },
+    deliverDelayed() { assert.equal(held.length, 1); broadcast(held.shift()); },
+    connect() {
     const socket = { closed: false, onopen: null, onmessage: null, onclose: null, onerror: null, subscriptions: new Map(),
       send(text) {
         const message = JSON.parse(text);
@@ -46,7 +55,7 @@ function relay() {
           deliver(socket, ['EOSE', message[1]]);
         } else if (message[0] === 'EVENT') {
           events.push(message[1]); deliver(socket, ['OK', message[1].id, true, '']);
-          for (const peer of sockets) for (const [id, filters] of peer.subscriptions) if (matchesFilters(message[1], filters)) deliver(peer, ['EVENT', id, message[1]]);
+          if (holdNext) { held.push(message[1]); holdNext = false; } else broadcast(message[1]);
         } else if (message[0] === 'CLOSE') socket.subscriptions.delete(message[1]);
       },
       close() { socket.closed = true; sockets.delete(socket); queueMicrotask(() => socket.onclose?.({})); },
@@ -136,12 +145,12 @@ export async function negotiate(w, { complete = true, offer = {}, ad = {} } = {}
   const sessionId = seller.snapshot.sessions[0].id;
   await seller.command({ type: 'session.select', sessionId });
   await seller.command({ type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits: '1000', fiatScale: 2, paymentInstructions: 'Synthetic confidential payment instructions', ...offer });
-  await seller.command({ type: 'review.confirm', reviewId: seller.snapshot.review.id });
+  await seller.command(confirmManualRisk(seller.snapshot.review, 'seller'));
   const id = seller.snapshot.trades[0].id;
   await until(() => buyer.snapshot.trades[0]?.peerAcceptance === 'seller-verified');
   if (complete) {
     await buyer.command({ type: 'review.prepare', action: 'accept', sessionId });
-    await buyer.command({ type: 'review.confirm', reviewId: buyer.snapshot.review.id });
+    await buyer.command(confirmManualRisk(buyer.snapshot.review, 'buyer'));
     await until(() => seller.snapshot.trades[0]?.peerAcceptance === 'both-verified');
   }
   return id;

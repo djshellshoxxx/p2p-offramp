@@ -23,6 +23,77 @@ Restoring and unlocking a separate profile exercises fresh-key recovery. **Open 
 
 Profiles live in this browser's IndexedDB. A different origin can show an empty list even when the source profile still exists. With a profile unlocked, the **Offline transaction recovery references** section lets you inspect and export selected journal references. Keep the full encrypted backup for profile recovery. For historical chain inspection using those references, see the [canonical EVM recovery guide](../../docs/recovery/CANONICAL-EVM.md).
 
+## Backups in the local trading apps
+
+In either localnet app, **Export a locked profile** saves an unchecked
+encrypted copy without connecting a wallet. To check the actual download,
+unlock its original profile on the same browser origin. Under **Authenticate a
+backup file against this profile**, select the saved file and enter its
+passphrase. Choose **Verify this backup file**. Check the profile ID, revision
+and file digest. A match applies only to that check. Export and verify again
+after changing the profile. A fresh-key restore has its own ID and needs its
+own backup.
+
+## EVM localnet recovery and payment simulation
+
+### Choose a test wallet
+
+Use a disposable account on the local chain (31337). If the default injected
+provider is absent or you want to choose another provider, select **Find
+wallets** while the profile is locked. The browser listens for EIP-6963
+announcements for three seconds and offers up to 16 choices. Names and domains
+are unverified. A displayed name cannot authenticate a wallet. Ignore unsolicited
+prompts and check the account and chain independently.
+
+Choose **Use** beside the intended wallet. Selection does not request an account.
+Open the profile, then choose **Connect wallet**. Lock the profile before changing
+providers. Selection applies to this page only. Reloading discards the choice.
+Locking the profile does not revoke permissions in the wallet.
+
+### Trade and recovery
+
+**Withdraw offer** removes your current listing from discovery locally and
+requests removal from the relay. Others may retain copies. If the relay does
+not confirm, the listing may reappear after you lock the profile. Ending a
+private negotiation is a separate action. Neither changes accepted terms.
+
+If an EVM localnet restore was interrupted, first
+try unlocking the saved destination. If its messaging identity still needs
+linking, select that destination and open **Finish an interrupted restore**.
+Check both IDs. Enter the original file's `envelope.profileId` and the
+destination passphrase. Linking requires an unchanged revision-zero destination
+and the matching source identity. Keep the original file private.
+
+Use disposable assets and fictitious payment details only. The buyer can
+choose **Check escrow for simulated payment** after funding. Refreshing clears
+the result. A successful check establishes escrow conditions only. The seller
+must check receipt independently before reviewing a release.
+
+On each EVM transaction review, compare the nonce, native value, estimated gas
+fee and estimated total native debit with your wallet. The estimate uses the
+prepared transaction and current gas price. It can change, and a revert can
+still cost gas. **Unknown** means the estimate is unavailable. Check the final
+fee in the wallet before signing. Token principal and allowances are separate
+from gas. Ending a negotiation leaves any unused allowance in place.
+
+### Recover an ERC-20 approval
+
+If your wallet submitted a localnet token approval but the reply was lost, keep
+the encrypted profile and reconnect the original seller wallet. On the affected
+trade, find **Approval transaction hash**. Paste the approval hash from that
+wallet's history on the same local chain and choose **Check approval receipt**.
+Use only the 66-character transaction hash. Never paste a private key or seed phrase.
+
+The check cannot sign or send. The Worker verifies the finalized transaction
+against the original account, nonce, token, spender and amount. It records a
+matching success or revert under **Transaction recovery status**. A visible
+allowance alone cannot identify the transaction. If evidence is missing or
+contradictory, keep the original record and do not repeat the approval.
+
+After a restore, **Recheck and resume saved trade** still requires the original
+agreement and a live funding window. Every new transaction requires its own
+review and wallet confirmation.
+
 ## Public Solana recovery document in the local validator profile
 
 In the separate Solana localnet recovery app, unlock the profile containing an
@@ -37,8 +108,14 @@ Keep the encrypted backup for the private profile and transaction journal; the
 public JSON can be used with the existing
 [portable Solana recovery tooling](../../contracts/solana/RECOVERY.md). It fixes
 which deployment and terms to inspect and does not establish current chain state.
-The localnet profile remains limited to funded native-SOL exits, with
-`ReleaseEnabled=0`; discovery, negotiation and new funding are not added.
+The separate local-validator build also supports seller-directed native SOL funding.
+Open an encrypted profile and paste the fixed proposal into **Funding proposal JSON**.
+Choose **Save seller funding proposal**. Read and check each disclosure and choose
+**Acknowledge settlement risks**, then **Connect seller wallet** on the saved card.
+Choose **Review funding**, check the seller, buyer, lamports, deadlines, escrow address and
+fee information, then choose **Confirm and sign in wallet**. Use **Refresh finalized state**
+to check the outcome. The recovery card appears once the validator reports the finalized escrow.
+The [local-validator guide](../../docs/consolidation/SOLANA_BROWSER_RECOVERY.md) describes the proposal input.
 
 ## Developer guide
 

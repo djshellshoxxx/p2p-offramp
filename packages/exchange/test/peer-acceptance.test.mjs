@@ -11,7 +11,7 @@ import { createUnsignedEvent, createSeal, createGiftWrap, createLocalNobleNostrP
 import { createAdEvent, createOrderBook } from '../../relay/index.ts';
 import {
   createRelayEventCrypto, createTermsExchange, adAddress, adBookKey, encodeEnvelope, envelopeTags, parseEnvelope, parseEnvelopeV2, encodeEnvelopeV2,
-  parsePeerAcceptanceWire, BOTH_VERIFIED_LABEL, MAX_PEER_SIGNATURE_BYTES, MAX_OFFER_TERMS_BYTES, MAX_PEER_ACCEPT_HORIZON_SECONDS, MAX_ENVELOPE_BYTES,
+  parsePeerAcceptanceWire, BOTH_VERIFIED_LABEL, LEGACY_EXCHANGE_TOPIC, MAX_PEER_SIGNATURE_BYTES, MAX_OFFER_TERMS_BYTES, MAX_PEER_ACCEPT_HORIZON_SECONDS, MAX_ENVELOPE_BYTES,
 } from '../index.ts';
 
 const dir = new URL('../../domain/test/fixtures/local-evm-scenario/', import.meta.url);
@@ -86,10 +86,11 @@ const wire = (statement, signatures = {}) => ({ binding: { ...statement.binding 
 async function toTaken(w) {
   const take = ok(await w.buyer.ex.take(w.key, set.terms.buyer, w.buyer.secret));
   ok(await w.seller.ex.receive(take.recipientWrap, w.seller.secret));
+  w.buyer.takeMessage = take;
   return take.sessionId;
 }
-async function toOffered(w, { selected = false } = {}) {
-  const id = await toTaken(w), bytes = termsBytes();
+async function toOffered(w, { selected = false, takenId } = {}) {
+  const id = takenId ?? await toTaken(w), bytes = termsBytes();
   if (selected) ok(w.seller.ex.select(id));
   const statement = ok(await w.seller.ex.acceptanceStatement(id, bytes, String(NOW + 5000)));
   const offer = ok(await w.seller.ex.offerWithAcceptance(id, bytes, wire(statement), w.seller.secret));
@@ -111,7 +112,7 @@ async function craft(from, to, content, tags) {
 const v2Envelope = (w, from, to, type, termsHash, body, over = {}) => ({ v: 2, type, ad: w.address, orderId: ORDER, sender: from.pub, recipient: to.pub,
   nonce: 'ab'.repeat(32), expiresAtSeconds: String(NOW + 600), termsHash, body, ...over });
 
-test('without ports: v2 is MALFORMED, v1 is byte-identical, and {revision} never yields "accepted by peer"', async () => {
+test('without ports: v2 is MALFORMED, the v1 encoding is unchanged, and {revision} never yields "accepted by peer"', async () => {
   const w = await world({ d1: false }), id = await toTaken(w);
   const offer = ok(await w.seller.ex.offer(id, termsBytes(), w.seller.secret));
   const got = ok(await w.buyer.ex.receive(offer.recipientWrap, w.buyer.secret));
@@ -119,7 +120,7 @@ test('without ports: v2 is MALFORMED, v1 is byte-identical, and {revision} never
   const accept = ok(await w.buyer.ex.accept(id, termsBytes(), w.buyer.secret));
   const done = ok(await w.seller.ex.receive(accept.recipientWrap, w.seller.secret));
   assert.equal(done.state, 'accepted'); assert.ok(!('acceptance' in done));
-  assert.deepEqual(Object.keys(w.seller.ex.session(id)).sort(), ['ad', 'adExpiresAtSeconds', 'buyer', 'buyerAddress', 'id', 'orderId', 'role', 'selected', 'seller', 'state', 'terms']);
+  assert.deepEqual(Object.keys(w.seller.ex.session(id)).sort(), ['ad', 'adExpiresAtSeconds', 'buyer', 'buyerAddress', 'id', 'orderId', 'requestId', 'role', 'selected', 'seller', 'state', 'terms']);
   for (const ex of [w.seller.ex, w.buyer.ex]) fail(await ex.acceptanceStatus(id, 'display'), 'ACCEPTANCE_DISABLED');
   fail(await w.seller.ex.offerWithAcceptance(id, termsBytes(), {}, w.seller.secret), 'ACCEPTANCE_DISABLED');
   fail(await w.seller.ex.acceptanceStatement(id, termsBytes(), String(NOW + 10)), 'ACCEPTANCE_DISABLED');
@@ -207,7 +208,7 @@ test('admission only after authentication: forged, misaddressed, wrong-role or u
   fail(await w.seller.ex.receive(await craft(w.buyer, w.seller, JSON.stringify(wrongRole), envelopeTags(wrongRole)), w.seller.secret), 'MALFORMED');
   assert.equal(w.buyer.ports.calls.length + w.seller.ports.calls.length, 0);
   // Authenticated, well-formed, but the binding names another account than the reviewed terms: refused before the port.
-  const otherAccount = v2Envelope(w, w.seller, w.buyer, 'terms-offer', statement.termsHash, { terms, acceptance: { ...wire(statement), binding: { ...statement.binding, account: set.terms.buyer } } });
+  const otherAccount = v2Envelope(w, w.seller, w.buyer, 'terms-offer', statement.termsHash, { terms, acceptance: { ...wire(statement), binding: { ...statement.binding, account: set.terms.buyer } } }, { nonce: w.buyer.ex.session(id).requestId });
   const refused = fail(await w.buyer.ex.receive(await craft(w.seller, w.buyer, JSON.stringify(otherAccount), envelopeTags(otherAccount)), w.buyer.secret), 'ACCEPTANCE_REFUSED');
   assert.equal(refused.acceptance, 'UNAUTHORIZED'); assert.equal(w.buyer.ports.calls.length, 0);
 });
@@ -261,6 +262,45 @@ test('cancel and reject durably tombstone the termsHash before the state changes
   // A cancel before any terms has nothing to tombstone.
   const y = await world(), tid = await toTaken(y); ok(await y.buyer.ex.cancel(tid, 'withdrawn', y.buyer.secret));
   assert.equal(y.buyer.ports.calls.length, 0);
+});
+test('delayed pre-offer cancellations cannot withdraw reviewed terms after the same buyer retakes an ad', async () => {
+  const w = await world(), first = await toTaken(w);
+  ok(w.seller.ex.select(first));
+  // Both peers cancel locally, but neither encrypted envelope reaches its recipient yet.
+  const oldBuyer = ok(await w.buyer.ex.cancel(first, 'withdrawn', w.buyer.secret));
+  const oldSeller = ok(await w.seller.ex.cancel(first, 'withdrawn', w.seller.secret));
+  const next = await toTaken(w);
+  assert.notEqual(next, first);
+  for (const [receiver, delayed] of [[w.buyer, oldSeller], [w.seller, oldBuyer]]) {
+    assert.equal(receiver.ex.session(first), null);
+    fail(await receiver.ex.receive(delayed.recipientWrap, receiver.secret), 'UNKNOWN_SESSION');
+    assert.equal(receiver.ex.session(next).state, 'taken');
+  }
+  const fresh = await toOffered(w, { selected: true, takenId: next });
+  for (const [receiver, delayed] of [[w.buyer, oldSeller], [w.seller, oldBuyer]]) {
+    const calls = receiver.ports.calls.length;
+    fail(await receiver.ex.receive(delayed.recipientWrap, receiver.secret), 'UNKNOWN_SESSION');
+    assert.equal(receiver.ports.calls.length, calls, 'no tombstone write or verification');
+    assert.equal(receiver.ex.session(fresh.id).state, 'offered');
+    assert.equal(receiver.ex.session(fresh.id).terms.hash, fresh.statement.termsHash);
+    assert.equal(receiver.ports.tombstones.size, 0);
+  }
+  // A cancellation bound to these exact terms still withdraws them on both sides.
+  const current = ok(await w.buyer.ex.cancel(fresh.id, 'withdrawn', w.buyer.secret));
+  assert.equal(ok(await w.seller.ex.receive(current.recipientWrap, w.seller.secret)).state, 'cancelled');
+  for (const peer of [w.buyer, w.seller]) assert.deepEqual([...peer.ports.tombstones], [fresh.statement.termsHash]);
+});
+test('a pre-offer cancel crossing an offer neither withdraws unknown terms nor authorizes funding', async () => {
+  const w = await world(), id = await toTaken(w), bytes = termsBytes();
+  const cancel = ok(await w.buyer.ex.cancel(id, 'withdrawn', w.buyer.secret));
+  const statement = ok(await w.seller.ex.acceptanceStatement(id, bytes, String(NOW + 5000)));
+  const offer = ok(await w.seller.ex.offerWithAcceptance(id, bytes, wire(statement), w.seller.secret));
+  fail(await w.seller.ex.receive(cancel.recipientWrap, w.seller.secret), 'HASH_MISMATCH');
+  fail(await w.buyer.ex.receive(offer.recipientWrap, w.buyer.secret), 'OUT_OF_ORDER');
+  assert.equal(w.buyer.ex.session(id).state, 'cancelled');
+  assert.equal(w.seller.ex.session(id).state, 'offered');
+  assert.equal(w.seller.ports.tombstones.size, 0);
+  fail(await w.seller.ex.acceptanceStatus(id, 'fund'), 'OUT_OF_ORDER');
 });
 test('cancellation races: a cancel and an acceptance in flight together never leave a valid-looking acceptance', async () => {
   // Order 1: the seller's tombstone lands first; the buyer's accept is then refused by the seller's ledger.
@@ -335,7 +375,7 @@ test('review LOW: copies of one wrap or a second statement in a session cannot o
   const copies = Array.from({ length: 6 }, () => w.seller.ex.receive(accept.recipientWrap, w.seller.secret));
   while (running === 0) await new Promise(r2 => setImmediate(r2));
   // A different rumor for the same session while one verification runs is BUSY (not remembered, retryable).
-  const second = v2Envelope(w, w.buyer, w.seller, 'terms-accept', statement.termsHash, { revision: '1', acceptance: wire(statement) }, { nonce: 'ee'.repeat(32) });
+  const second = v2Envelope(w, w.buyer, w.seller, 'terms-accept', statement.termsHash, { revision: '1', acceptance: wire(statement) }, { nonce: w.seller.ex.session(r.id).requestId });
   fail(await w.seller.ex.receive(await craft(w.buyer, w.seller, JSON.stringify(second), envelopeTags(second)), w.seller.secret), 'BUSY');
   assert.equal(running, 1, 'one verification for the session, whatever the number of copies');
   assert.equal(ok(await w.seller.ex.receive(honest.recipientWrap, w.seller.secret)).state, 'accepted', 'another session is not starved');
@@ -544,7 +584,7 @@ test('checkpoint: conflicting existing sessions are preserved and restored histo
   const buyer = createTermsExchange({ provider, selfPublicKey: w.buyer.pub, ads: w.buyer.book, registry, hashTerms,
     now: () => w.clock.now, sha256: nodeSha256, peerAcceptance: { verifier: w.buyer.ports.verifier, replay: w.buyer.ports.replay } });
   const take = ok(await buyer.take(w.key, set.terms.seller, w.buyer.secret)); ok(await ex.receive(take.recipientWrap, w.seller.secret));
-  fail(await ex.restoreCheckpoint(checkpoint, w.seller.secret), 'OUT_OF_ORDER'); assert.equal(ex.session(r.id).state, 'taken');
+  fail(await ex.restoreCheckpoint(checkpoint, w.seller.secret), 'OUT_OF_ORDER'); assert.equal(ex.session(take.sessionId).state, 'taken');
   ex.close(); buyer.close();
   const full = reopening(w, w.seller, { ads: w.seller.book, maxSessions: 1, maxSessionsPerAd: 1 });
   const other = createTermsExchange({ provider, selfPublicKey: w.third.pub, ads: w.buyer.book, registry, hashTerms, now: () => w.clock.now, sha256: nodeSha256 });
@@ -569,12 +609,12 @@ test('checkpoint: a re-signed changed binding or revision cannot renew previousl
   const w = await world(), r = await toAccepted(w), checkpoint = ok(w.seller.ex.checkpoint(r.id));
   const changed = structuredClone(checkpoint), acceptance = wire(r.statement);
   acceptance.binding.notAfterSeconds = String(NOW + 5001);
-  const envelope = v2Envelope(w, w.seller, w.buyer, 'terms-offer', r.statement.termsHash, { terms: new TextDecoder().decode(termsBytes()), acceptance });
+  const envelope = v2Envelope(w, w.seller, w.buyer, 'terms-offer', r.statement.termsHash, { terms: new TextDecoder().decode(termsBytes()), acceptance }, { nonce: w.seller.ex.session(r.id).requestId });
   changed.history[0].wrap = await craft(w.seller, w.seller, encodeEnvelopeV2(envelope), envelopeTags(envelope));
   let ex = reopening(w, w.seller); fail(await ex.restoreCheckpoint(changed, w.seller.secret), 'ACCEPTANCE_CONFLICT');
   assert.equal(ex.sessionCount, 0); ex.close();
   const badRevision = structuredClone(checkpoint), accept = v2Envelope(w, w.buyer, w.seller, 'terms-accept', r.statement.termsHash,
-    { revision: '2', acceptance: wire(r.buyerStatement) });
+    { revision: '2', acceptance: wire(r.buyerStatement) }, { nonce: w.seller.ex.session(r.id).requestId });
   badRevision.history[1].wrap = await craft(w.buyer, w.seller, encodeEnvelopeV2(accept), envelopeTags(accept));
   ex = reopening(w, w.seller); fail(await ex.restoreCheckpoint(badRevision, w.seller.secret), 'REVISION_MISMATCH');
   assert.equal(ex.sessionCount, 0); ex.close();
@@ -593,18 +633,88 @@ test('checkpoint: an ordinary peer session admitted during restoration is not re
   while (!w.seller.ports.calls.slice(before).some(call => call.port === 'verify')) await new Promise(resolve => setTimeout(resolve, 0));
   const buyer = createTermsExchange({ provider, selfPublicKey: w.buyer.pub, ads: w.buyer.book, registry, hashTerms, now: () => w.clock.now, sha256: nodeSha256 });
   const take = ok(await buyer.take(w.key, set.terms.buyer, w.buyer.secret)); ok(await ex.receive(take.recipientWrap, w.seller.secret));
-  gate.resolve(); fail(await restoring, 'OUT_OF_ORDER'); assert.equal(ex.session(r.id).state, 'taken');
+  gate.resolve(); fail(await restoring, 'OUT_OF_ORDER'); assert.equal(ex.session(take.sessionId).state, 'taken');
   ex.close(); buyer.close();
 });
 test('checkpoint: compatible take redelivery restores complete proof without selecting the placeholder', async () => {
   const w = await world(), r = await toAccepted(w, { selected: true }), checkpoint = ok(w.seller.ex.checkpoint(r.id));
   const ex = reopening(w, w.seller, { ads: w.seller.book });
-  const buyer = createTermsExchange({ provider, selfPublicKey: w.buyer.pub, ads: w.buyer.book, registry, hashTerms, now: () => w.clock.now, sha256: nodeSha256 });
-  const take = ok(await buyer.take(w.key, set.terms.buyer, w.buyer.secret)); ok(await ex.receive(take.recipientWrap, w.seller.secret));
-  assert.equal(ex.session(r.id).state, 'taken'); assert.equal(ex.session(r.id).selected, false);
+  const take = w.buyer.takeMessage;
+  ok(await ex.receive(take.recipientWrap, w.seller.secret));
+  assert.equal(ex.session(take.sessionId).state, 'taken'); assert.equal(ex.session(r.id).selected, false);
   assert.equal(checkpoint.session.selected, true);
   const restored = ok(await ex.restoreCheckpoint(checkpoint, w.seller.secret));
   assert.equal(restored.state, 'accepted'); assert.equal(restored.selected, true); assert.equal(ex.sessionCount, 1);
   assert.equal(ok(await ex.acceptanceStatus(r.id, 'fund')).state, 'both-verified');
-  ex.close(); buyer.close();
+  ex.close();
+});
+
+test('checkpoint: legacy pair IDs and independent message nonces restore completed history only', async () => {
+  const w = await world(), r = await toAccepted(w);
+  const legacy = structuredClone(ok(w.buyer.ex.checkpoint(r.id)));
+  legacy.session.id = `${legacy.session.ad}|${legacy.session.buyer}`;
+  const offer = v2Envelope(w, w.seller, w.buyer, 'terms-offer', r.statement.termsHash,
+    { terms: new TextDecoder().decode(termsBytes()), acceptance: wire(r.statement) });
+  const accept = v2Envelope(w, w.buyer, w.seller, 'terms-accept', r.statement.termsHash,
+    { revision: '1', acceptance: wire(r.buyerStatement) }, { nonce: 'cd'.repeat(32) });
+  legacy.history[0].wrap = await craft(w.seller, w.buyer, encodeEnvelopeV2(offer), envelopeTags(offer, LEGACY_EXCHANGE_TOPIC));
+  legacy.history[1].wrap = await craft(w.buyer, w.buyer, encodeEnvelopeV2(accept), envelopeTags(accept, LEGACY_EXCHANGE_TOPIC));
+
+  const ex = reopening(w, w.buyer, { ads: w.buyer.book });
+  const restored = ok(await ex.restoreCheckpoint(legacy, w.buyer.secret));
+  assert.equal(restored.requestId, null);
+  assert.equal(restored.state, 'accepted');
+  assert.equal(ok(await ex.acceptanceStatus(restored.id, 'fund')).state, 'both-verified');
+  fail(await ex.cancel(restored.id, 'withdrawn', w.buyer.secret), 'OUT_OF_ORDER');
+  assert.deepEqual(ok(ex.checkpoint(restored.id)), legacy);
+  w.clock.now = NOW + 1801;
+  const refreshed = await createAdEvent(w.seller.crypto, { app: 'p2p-offramp', v: 1, orderId: ORDER, revision: 2, networkId: 'eip155:31337', assetId: 'native',
+    amountMin: '1000000000000000000', amountMax: '2000000000000000000', currency: 'USD', railClass: 'bank-transfer',
+    expiresAtSeconds: String(w.clock.now + 1800), maker: w.seller.pub }, w.clock.now);
+  assert.equal(w.buyer.book.ingest(refreshed), 'accepted');
+  const next = ok(await ex.take(w.key, set.terms.buyer, w.buyer.secret));
+  assert.notEqual(next.sessionId, restored.id);
+  assert.equal(ex.session(next.sessionId).state, 'taken');
+  ex.close();
+});
+
+test('checkpoint: claimed request ID must match both authenticated history messages', async () => {
+  const w = await world(), r = await toAccepted(w), current = ok(w.seller.ex.checkpoint(r.id));
+  const pairId = `${current.session.ad}|${current.session.buyer}`;
+  const ex = reopening(w, w.seller);
+  const before = w.seller.ports.calls.length;
+  for (const id of [`${pairId}|${'ab'.repeat(32)}`, pairId]) {
+    const changed = structuredClone(current);
+    changed.session.id = id;
+    fail(await ex.restoreCheckpoint(changed, w.seller.secret), 'MALFORMED');
+  }
+  assert.equal(w.seller.ports.calls.length, before);
+  assert.equal(ex.sessionCount, 0);
+  ex.close();
+});
+
+test('checkpoint: a finished or expired unanswered sibling does not occupy the recovery slot', async () => {
+  for (const ended of ['cancelled', 'expired intake']) {
+    const w = await world(), r = await toAccepted(w), checkpoint = ok(w.seller.ex.checkpoint(r.id));
+    const ex = reopening(w, w.seller, { ads: w.seller.book, maxSessions: 1 });
+    const buyer = createTermsExchange({ provider, selfPublicKey: w.buyer.pub, ads: w.buyer.book, registry, hashTerms, now: () => w.clock.now, sha256: nodeSha256 });
+    const sibling = ok(await buyer.take(w.key, set.terms.buyer, w.buyer.secret));
+    ok(await ex.receive(sibling.recipientWrap, w.seller.secret));
+    if (ended === 'cancelled') ok(await ex.cancel(sibling.sessionId, 'declined', w.seller.secret));
+    else w.clock.now = NOW + 901;
+    assert.equal(ok(await ex.restoreCheckpoint(checkpoint, w.seller.secret)).state, 'accepted');
+    assert.equal(ex.sessionCount, 1);
+    assert.equal(ex.session(sibling.sessionId), null);
+    fail(await ex.receive(sibling.recipientWrap, w.seller.secret), ended === 'cancelled' ? 'DUPLICATE' : 'EXPIRED');
+    ex.close(); buyer.close();
+  }
+});
+
+test('a live exchange refuses the historical unbound topic even with the right request ID', async () => {
+  const w = await world(), id = await toTaken(w);
+  const envelope = { v: 1, type: 'cancel', ad: w.address, orderId: ORDER, sender: w.buyer.pub, recipient: w.seller.pub,
+    nonce: w.seller.ex.session(id).requestId, expiresAtSeconds: String(NOW + 600), termsHash: null, body: { reason: 'withdrawn' } };
+  const wrap = await craft(w.buyer, w.seller, encodeEnvelope(envelope), envelopeTags(envelope, LEGACY_EXCHANGE_TOPIC));
+  fail(await w.seller.ex.receive(wrap, w.seller.secret), 'MALFORMED');
+  assert.equal(w.seller.ex.session(id).state, 'taken');
 });

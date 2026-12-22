@@ -4,16 +4,22 @@ import { localnetStatusInput, localnetTradeStatus } from '../src/localnet/trade-
 
 // Synthetic snapshot rows only; the mapping is display-only and never feeds the controller's can* gates.
 const trade = (patch = {}) => ({ id: 'ab'.repeat(32), sessionId: 's1', role: 'buyer', restored: false, seller: '0x1', buyer: '0x2',
-  assetId: 'native', amountBaseUnits: '1', fiatCurrency: 'EUR', fiatMinorUnits: '100', fiatScale: 2, paymentInstructions: '',
+  assetId: 'native', amountBaseUnits: '1', fiatCurrency: 'EUR', fiatMinorUnits: '100', fiatScale: 2, canCheckPayment: true,
+  payment: { termsHash: 'ab'.repeat(32), instructions: 'Synthetic details', startedAtMs: patch.chainObservedAtMs ?? 1,
+    monotonicStartedAtMs: performance.timeOrigin + performance.now(), lifetimeMs: 30_000 },
   acceptBeforeSeconds: '1700003600', escrowExpirySeconds: '1700086400', peerAcceptance: 'both-verified', resumption: 'not-required',
-  canResume: false, chainState: 'funded', chainObservedAtMs: 1, chainFresh: true, chainTimeSeconds: '1700000000', intents: [], chat: [],
+  manualRiskAcknowledged: true, canResume: false, chainState: 'funded', chainObservedAtMs: 1, chainFresh: true, chainTimeSeconds: '1700000000', intents: [], chat: [],
   approval: null, tokenReadError: false, canApprove: false, canFund: false, canRelease: false, canRefund: false, ...patch });
 const NOW = 30_000; // display clock, 30 s after the fixture observation at 1 ms
 const sessions = [{ id: 's1', role: 'buyer', state: 'accepted', selected: true, buyerAddress: '0x2', tradeId: null }];
 
-test('fresh funded escrow before expiry tells the buyer to pay with the agreed instructions only', () => {
+test('only a fresh matched payment check can accompany a funded trade with positive guidance', () => {
   const view = localnetTradeStatus(trade(), sessions, NOW);
   assert.equal(view.status, 'in-escrow'); assert.equal(view.paymentGuidance, 'follow-agreed-instructions'); assert.equal(view.authorizes, false);
+  for (const row of [trade({ payment: null }), trade({ canCheckPayment: false }), trade({ id: 'cd'.repeat(32) }), trade({ manualRiskAcknowledged: false })]) {
+    const blocked = localnetTradeStatus(row, sessions, NOW);
+    assert.equal(blocked.paymentGuidance, 'do-not-pay'); assert.notEqual(blocked.nextAction, 'pay-with-agreed-instructions');
+  }
 });
 
 test('stale observation, pending intents and restored rechecks never yield a settled or payable state', () => {

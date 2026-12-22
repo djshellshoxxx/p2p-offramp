@@ -1,3 +1,4 @@
+import { acknowledgeAndConnect } from '../../../scripts/lib/solana-localnet-manual-risk.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SolanaRecoveryController } from '../src/solana-localnet/controller.ts';
@@ -32,7 +33,9 @@ async function composed(t, options = {}) {
     network.deployments[0].runtime.programDataSha256 = env.trade.deployment.runtime.programDataSha256;
   });
   const config = await parseSolanaLocalnetConfig(solanaLocalnetConfigDocument(option));
-  const controller = new SolanaRecoveryController(config, env.walletFake.wallet, env.cluster.rpc, { store: data, ...options.controller });
+  const controller = new SolanaRecoveryController(
+    config, env.walletFake.wallet, env.cluster.rpc, env.cluster.sendRpc, { store: data, ...options.controller },
+  );
   t.after(() => { controller.dispose(); env.client.dispose(); });
   const id = success(await controller.dispatch({ type: 'profile.create', passphrase: PASS })).snapshot.profileId;
   const receipt = createRecoveryDocument(env.trade); assert.equal(receipt.ok, true);
@@ -42,14 +45,20 @@ async function composed(t, options = {}) {
     try { return { snapshot: opened.snapshot, ...readSolanaVaultRecords(opened.snapshot) }; } finally { disposeMaterial(opened.material); }
   };
   const importTrade = async () => success(await controller.dispatch({ type: 'recovery.import', text: JSON.stringify(document), role: options.role ?? 'seller' }));
-  const connect = async () => success(await controller.dispatch({ type: 'wallet.connect', tradeId: document.termsHash }));
+  const connect = async () => success(await acknowledgeAndConnect(controller, { tradeId: document.termsHash }));
   const prepare = async (extra = {}) => success(await controller.dispatch({ type: 'review.prepare', tradeId: document.termsHash, action: 'release', fiatReceiptConfirmed: true, ...extra }));
   return { env, data, config, controller, id, document, read, importTrade, connect, prepare };
 }
 test('locked recovery Worker refuses every economic command and never touches RPC or wallet', async () => {
   const config = await parseSolanaLocalnetConfig(solanaLocalnetConfigDocument(configOption()));
   let calls = 0;
-  const controller = new SolanaRecoveryController(config, { features: {} }, { request: async () => { calls++; throw Error(); } }, { store: store() });
+  const controller = new SolanaRecoveryController(
+    config,
+    { features: {} },
+    { request: async () => { calls++; throw Error(); } },
+    { sendTransaction: async () => { calls++; throw Error(); } },
+    { store: store() },
+  );
   for (const command of [{ type: 'wallet.connect', tradeId: 'ab'.repeat(32) },
     { type: 'review.prepare', tradeId: 'ab'.repeat(32), action: 'release', fiatReceiptConfirmed: true },
     { type: 'recovery.import', text: '{}', role: 'seller' }]) {
@@ -57,9 +66,25 @@ test('locked recovery Worker refuses every economic command and never touches RP
   }
   assert.equal(calls, 0); controller.dispose();
 });
+test('controller rejects shared rpc/sendRpc reference and never sends through read rpc', async () => {
+  const config = await parseSolanaLocalnetConfig(solanaLocalnetConfigDocument(configOption()));
+  const shared = { request: async () => { throw Error(); }, sendTransaction: async () => { throw Error(); } };
+  for (const invalid of [shared, { store: store() }, { get sendTransaction() { throw Error('private'); } }]) {
+    assert.throws(
+      () => new SolanaRecoveryController(config, { features: {} }, shared, invalid, { store: store() }),
+      error => error?.code === 'INVALID_INPUT',
+    );
+  }
+});
 test('profile lock revokes the controller immediately; unsupported commands cannot mint authority', async () => {
   const config = await parseSolanaLocalnetConfig(solanaLocalnetConfigDocument(configOption()));
-  const controller = new SolanaRecoveryController(config, { features: {} }, { request: async () => { throw Error(); } }, { store: store() });
+  const controller = new SolanaRecoveryController(
+    config,
+    { features: {} },
+    { request: async () => { throw Error(); } },
+    { sendTransaction: async () => { throw Error(); } },
+    { store: store() },
+  );
   const created = await controller.dispatch({ type: 'profile.create', passphrase: 'test-only recovery controller passphrase' });
   assert.equal(created.ok, true, JSON.stringify(created)); assert.equal(created.snapshot.trades.length, 0);
   assert.equal((await controller.dispatch({ type: 'review.prepare', action: 'fund', tradeId: 'ab'.repeat(32) })).ok, false);

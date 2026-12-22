@@ -9,10 +9,9 @@ repair `f5b12c6a4a6e59a28b5f522d868bc0c90a4e6532` and fixes failed/blocked Index
 open retry and terminal-close handling. Current source and tests use the existing
 transport broker without changing its policy or error types.
 
-This is an internal implementation, not a completed application update feature.
-The historical native-browser composition remains in its original branch. No
-update UI, trust key, endpoint, gateway or navigation capability is registered by
-this extraction, and no public facade export is added.
+The controller stays internal. The local browser harness uses synthetic trust
+and loopback origins. The extraction exposes no public controller and registers
+no application trust key, endpoint, gateway or navigation capability.
 
 The generation 9 prerequisite adds current-profile backup verification to the
 existing private application runtime. `AppServices.verifyBackup(bytes, passphrase)`
@@ -30,8 +29,8 @@ synchronously cloned it; the Worker clears its separately parsed copy when
 dispatch ends, including early refusal. Caller bytes are unchanged. This is
 owned-copy cleanup, not a claim to erase all browser or JavaScript string copies.
 This prerequisite adds no update UI, trust configuration, transport grant,
-navigation adapter or wallet owner. The historical browser harness still needs
-selective recovery and qualification against the current runtime.
+navigation adapter or wallet owner. The restored browser harness exercises
+the lease in a local test environment.
 
 ## Optional review interface
 
@@ -66,8 +65,8 @@ Ordinary synthetic-controller UI checks and the default static build qualify
 only this interface. Generation 22 supplies the runtime-owned lease below,
 completing the specific prerequisite recorded in the
 [generation 10 report](../../docs/engineering/SECURITY_REVIEW_UPDATER_COMPOSITION_GENERATION10_20261120.md).
-Its historical browser adapter was not revived. Configured application updates
-and native origin transitions still require their own composition and qualification.
+The local harness exercises an origin transition independently of that panel.
+Configured application updates still require their own composition and qualification.
 See the [generation 13 UI report](../../docs/engineering/SIGNED_UPDATE_UI_GENERATION13_20261120.md)
 for that interface's source, commands and limits. F24 remains partial and trading
 remains disabled.
@@ -211,11 +210,11 @@ node --import ./scripts/test-support/register-tsx.mjs --test apps/web/test/runti
 npm run typecheck
 npm run check:boundaries
 npm run build
+npm run test:updates:browser
 ```
 
-Current focused tests use the real transport broker and release verification with
-synthetic signed fixtures. IndexedDB lifecycle tests model native event ordering;
-they do not claim a real browser or native database execution. They cover retry,
+The Node tests use the real transport broker and release verification with
+synthetic signed fixtures. Their IndexedDB model covers event ordering, retry,
 late blocked success, disposal, fixed errors, unchanged rollback state, CAS
 idempotence/conflicts, monotonic sequence and strict transaction durability.
 
@@ -229,11 +228,22 @@ native Worker/IndexedDB execution, physical-wallet or device acceptance, or a
 configured application origin transition. The default App still supplies no
 configured updater or production trust/origin inputs; `ReleaseEnabled=0` remains.
 
-The historical browser harness at `a45e932a37153590bc329c1e9012cf18e37fe12c`
-(`scripts/test-release-update-browser.mjs` and its fixture) uses synthetic HTTPS
-origins, actual native fetch/IndexedDB, AppServices and a held synthetic EIP-1193
-provider. Adapting and qualifying that composition is a separate integration gate;
-its earlier results are not new evidence for this extraction.
+`npm run test:updates:browser` requires local Chromium and OpenSSL. The test
+builds an isolated fixture with an ephemeral release key and pins the public
+key of a temporary loopback HTTPS certificate. It runs the controller, HTTP
+reader, G05 broker, native IndexedDB store, AppServices, vault Worker and EVM
+adapter with a synthetic EIP-1193 provider. It makes no external requests.
+
+- A changed asset, invalid manifest signature, foreign key or mismatched signed
+  locator must leave the accepted release floor empty.
+- Two documents race to advance the same floor in five rounds. Each round
+  permits one write and returns one conflict.
+- Acceptance requires a current backup. The controller returns `BUSY` while a
+  wallet prompt remains pending, including after cancellation. Before the
+  next explicit acceptance navigates to the new origin, the harness observes
+  a committed floor, wallet disconnect and the vault
+  Worker's lock acknowledgment. It checks fresh-key restore at the destination
+  and verifies that the source ciphertext remains unchanged.
 
 Distinct exact-source review remains required. No first hostile visit, production
 trust/source/route/wallet integration, nonempty deployment wire, archive,

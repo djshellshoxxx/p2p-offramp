@@ -73,6 +73,9 @@ async function launch(profileDirectory = userDataDir) {
   assert.ok(!launches.some(item => item.pid === pid), 'a relaunch must use a different browser process');
   launches.push({ pid, profile: profileDirectory === userDataDir ? 'retained' : 'clean' });
   await cdp.detach();
+  // Chromium may restore an app tab before addInitScript. A hash-only navigation
+  // would keep that unobserved document alive. Force a new document on the same disk profile.
+  await page.goto('about:blank');
   await page.goto(origin + '/#/offers');
   await page.getByText('Vault locked', { exact: true }).waitFor();
   await page.getByRole('button', { name: 'Refresh vault status', exact: true }).waitFor();

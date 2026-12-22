@@ -1,8 +1,10 @@
 /** Same-origin module Worker. Only purpose-bound commands and exact external-wallet bridge requests cross it. */
 import { loadInjectedLocalnetConfig } from './config.ts';
 import { LocalnetController } from './controller.ts';
+import { paymentRemainingMs } from './payment.ts';
 import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
 import type { LocalnetWorkerInput, LocalnetWorkerOutput } from './protocol.ts';
+import { clearVerificationInput } from './validation.ts';
 
 const host = globalThis as unknown as {
   postMessage(message: LocalnetWorkerOutput): void;
@@ -48,12 +50,32 @@ host.addEventListener('message', event => {
     for (const listener of [...(listeners.get(message.event) ?? [])]) { try { listener(message.value); } catch { /* Adapter owns invalidation. */ } }
     return;
   }
-  if (message.kind !== 'command' || !Number.isSafeInteger(message.id) || message.id <= lastCommandId) return;
+  if (message.kind !== 'command') return;
+  if (!Number.isSafeInteger(message.id) || message.id <= lastCommandId) { clearVerificationInput(message.command); return; }
   lastCommandId = message.id;
   void controller.then(async value => {
     const result = await value.dispatch(message.command);
     // dispatch's finally may start relay work after capturing its result. Never overwrite a newer projection.
-    post({ kind: 'result', id: message.id, result: { ...result, snapshot: value.snapshot() } });
-  }, shutdown);
+    let snapshot = value.snapshot();
+    if (result.ok && message.command.type === 'backup.verify' &&
+        (message.id !== lastCommandId || snapshot.phase !== 'ready' || snapshot.review ||
+         snapshot.profileId !== message.command.profileId || result.backupVerification?.profileId !== snapshot.profileId)) {
+      post({ kind: 'result', id: message.id, result: { ok: false, code: 'CANCELLED', snapshot } });
+      return;
+    }
+    if (result.ok && message.command.type === 'payment.check' && message.id === lastCommandId && snapshot.phase === 'ready' &&
+        snapshot.profileId !== null && snapshot.profileId === result.snapshot.profileId && snapshot.wallet &&
+        snapshot.wallet.account === result.snapshot.wallet?.account) {
+      const id = message.command.tradeId, checked = result.snapshot.trades.find(trade => trade.id === id);
+      const payment = checked?.payment;
+      // Keep only the explicitly requested, still-current details. Never replace a newer chain or wallet projection.
+      if (payment && payment.termsHash === id && paymentRemainingMs(payment) > 0) {
+        snapshot = { ...snapshot, trades: snapshot.trades.map(trade => trade.id === id && trade.canCheckPayment &&
+          trade.chainFresh && trade.chainObservedAtMs === checked.chainObservedAtMs && trade.chainTimeSeconds === checked.chainTimeSeconds
+          ? { ...trade, payment } : trade) };
+      }
+    }
+    post({ kind: 'result', id: message.id, result: { ...result, snapshot } });
+  }, () => { clearVerificationInput(message.command); shutdown(); });
 });
 host.addEventListener('messageerror', shutdown);

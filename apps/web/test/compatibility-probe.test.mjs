@@ -60,3 +60,114 @@ test('default browser probes inspect API presence without constructing workers, 
     assert.equal(snapshot.storageAccess,'unverified');assert.equal(snapshot.compatibilityStatus,'untested');
   }finally{for(const name of names){const descriptor=descriptors.get(name);if(descriptor)Object.defineProperty(globalThis,name,descriptor);else delete globalThis[name];}}
 });
+
+test('missing Blob or prototype-less constructors report missing rather than throwing TypeError as unavailable',()=>{
+  const names=['isSecureContext','crypto','Worker','indexedDB','File','Blob','URL','HTMLAnchorElement','navigator'];
+  const descriptors=new Map(names.map(name=>[name,Object.getOwnPropertyDescriptor(globalThis,name)]));
+  const noop=()=>{};
+  function FakeFile(){}
+  function FakeUrl(){}
+  FakeUrl.createObjectURL=noop;FakeUrl.revokeObjectURL=noop;
+  const arrowWorker=()=>undefined;
+  const arrowAnchor=()=>undefined;
+  const values={
+    isSecureContext:true,
+    crypto:{getRandomValues:noop,subtle:{digest:noop,importKey:noop,deriveKey:noop,encrypt:noop,decrypt:noop}},
+    Worker:arrowWorker,
+    indexedDB:{open:noop},
+    File:FakeFile,
+    Blob:undefined,
+    URL:FakeUrl,
+    HTMLAnchorElement:arrowAnchor,
+    navigator:{},
+  };
+  try{
+    for(const name of names)Object.defineProperty(globalThis,name,{configurable:true,value:values[name]});
+    const snapshot=probeStartupCapabilities();
+    assert.equal(snapshot.required['file-import'],'missing');
+    assert.equal(snapshot.required['bounded-worker'],'missing');
+    assert.equal(snapshot.required['file-export'],'missing');
+    assert.equal(snapshot.mode,'read-only');
+  }finally{for(const name of names){const descriptor=descriptors.get(name);if(descriptor)Object.defineProperty(globalThis,name,descriptor);else delete globalThis[name];}}
+});
+
+test('prototype pollution on Object.prototype and Function.prototype cannot forge API presence or inject throwing getters',()=>{
+  const names=['isSecureContext','crypto','Worker','indexedDB','File','Blob','URL','HTMLAnchorElement','navigator'];
+  const descriptors=new Map(names.map(name=>[name,Object.getOwnPropertyDescriptor(globalThis,name)]));
+  const pollutedKeys=['isSecureContext','getRandomValues','subtle','digest','importKey','deriveKey','encrypt','decrypt','postMessage','terminate','open','arrayBuffer','createObjectURL','revokeObjectURL','download','mediaDevices','getUserMedia','share','clipboard','writeText'];
+  const priorObj=new Map(pollutedKeys.map(k=>[k,Object.getOwnPropertyDescriptor(Object.prototype,k)]));
+  const priorFnCreate=Object.getOwnPropertyDescriptor(Function.prototype,'createObjectURL');
+  const priorFnRevoke=Object.getOwnPropertyDescriptor(Function.prototype,'revokeObjectURL');
+  const noop=()=>{};
+  function EmptyWorker(){}
+  function EmptyFile(){}
+  function EmptyBlob(){}
+  function EmptyUrl(){}
+  function EmptyAnchor(){}
+  try{
+    Object.defineProperty(Object.prototype,'isSecureContext',{configurable:true,value:true});
+    Object.defineProperty(Object.prototype,'getRandomValues',{configurable:true,value:noop});
+    Object.defineProperty(Object.prototype,'subtle',{configurable:true,value:{digest:noop,importKey:noop,deriveKey:noop,encrypt:noop,decrypt:noop}});
+    for(const k of ['digest','importKey','deriveKey','encrypt','decrypt','postMessage','terminate','open','arrayBuffer','createObjectURL','revokeObjectURL','getUserMedia','writeText']){
+      Object.defineProperty(Object.prototype,k,{configurable:true,value:noop});
+    }
+    Object.defineProperty(Object.prototype,'download',{configurable:true,value:''});
+    Object.defineProperty(Object.prototype,'mediaDevices',{configurable:true,value:{getUserMedia:noop}});
+    Object.defineProperty(Object.prototype,'clipboard',{configurable:true,value:{writeText:noop}});
+    Object.defineProperty(Object.prototype,'share',{configurable:true,get(){throw Error('PRIVATE_PROTO_POLLUTION');}});
+    Object.defineProperty(Function.prototype,'createObjectURL',{configurable:true,value:noop});
+    Object.defineProperty(Function.prototype,'revokeObjectURL',{configurable:true,value:noop});
+    const hostGlobal=Object.assign(Object.create(null),{crypto:{},Worker:EmptyWorker,indexedDB:{},File:EmptyFile,Blob:EmptyBlob,URL:EmptyUrl,HTMLAnchorElement:EmptyAnchor,navigator:{}});
+    for(const name of names){if(name in hostGlobal)Object.defineProperty(globalThis,name,{configurable:true,value:hostGlobal[name]});else delete globalThis[name];}
+    const snapshot=probeStartupCapabilities();
+    assert.equal(snapshot.mode,'read-only');
+    for(const key of required)assert.equal(snapshot.required[key],'missing',key);
+    for(const key of optional)assert.equal(snapshot.optional[key],'missing',key);
+    assert.equal(JSON.stringify(snapshot).includes('PRIVATE_PROTO_POLLUTION'),false);
+  }finally{
+    for(const name of names){const descriptor=descriptors.get(name);if(descriptor)Object.defineProperty(globalThis,name,descriptor);else delete globalThis[name];}
+    for(const [k,d] of priorObj){if(d)Object.defineProperty(Object.prototype,k,d);else delete Object.prototype[k];}
+    if(priorFnCreate)Object.defineProperty(Function.prototype,'createObjectURL',priorFnCreate);else delete Function.prototype.createObjectURL;
+    if(priorFnRevoke)Object.defineProperty(Function.prototype,'revokeObjectURL',priorFnRevoke);else delete Function.prototype.revokeObjectURL;
+  }
+});
+
+test('hostile throwing globals and cyclic prototype proxies fail closed to unavailable without hanging or leaking errors',()=>{
+  const names=['isSecureContext','crypto','Worker','indexedDB','File','Blob','URL','HTMLAnchorElement','navigator'];
+  const descriptors=new Map(names.map(name=>[name,Object.getOwnPropertyDescriptor(globalThis,name)]));
+  const cyclic=new Proxy({},{getPrototypeOf(){return cyclic;}});
+  const fail=()=>{throw Error('PRIVATE_HOSTILE_DETAIL');};
+  const noop=()=>{};
+  function FakeWorker(){} FakeWorker.prototype={};
+  Object.defineProperty(FakeWorker.prototype,'postMessage',{get:fail});
+  function FakeFile(){} function FakeBlob(){} FakeBlob.prototype.arrayBuffer=noop;
+  function FakeUrl(){} FakeUrl.createObjectURL=noop; FakeUrl.revokeObjectURL=noop;
+  function FakeAnchor(){} Object.defineProperty(FakeAnchor.prototype,'download',{value:''});
+  const hostGlobal={
+    isSecureContext:true,
+    crypto:{getRandomValues:noop,get subtle(){throw Error('PRIVATE_SUBTLE_DETAIL');}},
+    Worker:FakeWorker,
+    indexedDB:cyclic,
+    File:FakeFile,
+    Blob:FakeBlob,
+    URL:FakeUrl,
+    HTMLAnchorElement:FakeAnchor,
+    navigator:{
+      get clipboard(){throw Error('PRIVATE_CLIPBOARD_DETAIL');},
+      get mediaDevices(){throw Error('PRIVATE_CAMERA_DETAIL');},
+      get share(){throw Error('PRIVATE_SHARE_DETAIL');},
+    },
+  };
+  try{
+    for(const name of names)Object.defineProperty(globalThis,name,{configurable:true,value:hostGlobal[name]});
+    const snapshot=probeStartupCapabilities();
+    assert.equal(snapshot.mode,'read-only');
+    assert.equal(snapshot.required.webcrypto,'unavailable');
+    assert.equal(snapshot.required['bounded-worker'],'unavailable');
+    assert.equal(snapshot.required.indexeddb,'unavailable');
+    assert.equal(snapshot.optional.clipboard,'unavailable');
+    assert.equal(snapshot.optional.camera,'unavailable');
+    assert.equal(snapshot.optional.share,'unavailable');
+    assert.doesNotMatch(JSON.stringify(snapshot),/PRIVATE_/);
+  }finally{for(const name of names){const descriptor=descriptors.get(name);if(descriptor)Object.defineProperty(globalThis,name,descriptor);else delete globalThis[name];}}
+});

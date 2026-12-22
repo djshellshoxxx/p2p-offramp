@@ -5,6 +5,39 @@ This is the one living ledger for branch and PR consolidation. It supersedes the
 Regenerate the table with `python3 scripts/consolidation/branch-ledger.py <candidate> out.json out.md` on a full,
 unshallowed fetch. The script is read-only.
 
+## Consolidation snapshot from 9 December 2026 UTC
+
+[PR #312 at `60105cfb`](https://github.com/djshellshoxxx/p2p-offramp/commit/60105cfba455552648be0e78ac5e251ed76251fe) recorded the following queue, checks and decisions for `main` at
+`296e07f417d6546ca4c40599214e33fcb6157350`. All statuses in this section apply only to that checkpoint.
+The default client had no connect origins and `ReleaseEnabled=0`. See the
+[20 December integration inventory](../engineering/CORE_INTEGRATION_20261220.md)
+for the later candidate and the required owner review.
+
+The 34 merges that day brought the total to 37 since 3 December. The team closed 26 superseded or integrated PRs and retained their branches.
+
+| Disposition on 9 December | Sources |
+| --- | --- |
+| Seven of nine D7 packages isolated from core builds under `#280` | `privacy-policy` (`#227` integration + `#284` isolation cleanup), `arbitration` (`#226`), `proof-jobs` (`#228`), `liquidity` (`#225`), `courier` (`#230`), `stealth` (`#232`), and `proof-inputs` (`#224`) |
+| Security, infrastructure, UI and documentation | `#280`, `#299`, `#303`, `#304`, `#297`, `#291`, `#292`, `#266`, `#252`, `#253`, `#265`, `#282`, `#263`, `#264` |
+| Tests and regressions | `#254`, `#256`, `#257`, `#260`–`#262`, `#267`–`#272` (plus Dec 2–3 merges `#245`, `#259`, `#278`, `#279`, `#293`) |
+| Closed with branches preserved | `#37`, `#44`, `#47`, `#56`, `#81`, `#144`, `#145`, `#146`, `#147`, `#148`, `#156`, `#159`, `#161`, `#162`, `#184`, `#185`, `#186`, `#191`, `#192`, `#193`, `#194`, `#195`, `#198`, `#199`, `#200`, `#273`. |
+| EVM awaiting D8 approval | `#296` (`d296b3ad`, inclusion consistency), `#247` (`59b7fdc4`, execution admission hardening), `#248` (`acf04dc9`, hostile `AbortSignal`, stacked on `#247`), `#246` (`c877ad32`, EIP-1271 native Anvil acceptance, subsumes `#249`/`#250`) |
+| Solana and tooling awaiting D8 approval | `#300` (`ceaa09a1`, refund-to-payout readiness stall), `#301` (`7c5731b8`, B1b F2 lossy intent adapter symmetry), `#281` (`24e41b1a`, explicit `v1->v2` migration & 32-cancel retention), `#290` (`dffa503e`, native SOL seller funding & recovery, subsumes `#240`–`#242`/`#244`. The five files shared with `#281` were `contracts/solana/localnet/client-run.mjs`, `packages/chain-solana/localnet.ts`, `packages/chain-solana/README.md`, `packages/chain-solana/src/compose.ts`, `packages/chain-solana/test/boundary.test.mjs`), `#302` (`bb964d87`, Foundry `forge` SHA-256 pin), `#305` (`423ced69`, 151-height comment, non-cancellable `signed`, separate `SolanaSendRpc`), `#275` (`b2b49152`, `trade-terms.ts` Solana JSDoc on Tier C path) |
+| Tier A/B queue | `#283` (`7caa0a1e`, 15/15 CI green), `#258` (`3a1b664d`), `#307` (`f4103c35`), `#229` (`a2e3251a`, D7 `privacy-controls`), `#231` (`d187720d`, D7 `meetup`, `CONFLICTING` / needed rebase after `#224`–`#232`), `#237` (`21e6fc26`), `#238` (`a1d0b55c`), `#239` (`e35877f2`), `#243` (`4baf65da`), `#255` (`3a13c483`) |
+| External drafts, decisions and historical references | `#306` (`1fa35743`), `#308` (`f26f2c24`), `#309` (`d840e06e`), `#310` (`e947830d`), `#295` (`32cb59d9`, Pages demo deploy decision), `#155` (`89afd91d`), `#287` (`ba81f6b4`), `#294`, `#298`, and historical donor/docs refs (`#26`, `#28`, `#35`, `#40`, `#42`, `#43`, `#45`, `#46`, `#48`, `#142`, `#160`, `#163`, `#176`, `#178`, `#196`, `#197`) |
+
+All 11 Tier C heads had successful executable checks. They remained unmerged pending written D8 owner approval.
+The local run recorded 2,862 passes and one skip without `cast`. Mission §20 separately reported
+2,862/2,862 and 11 passing Chromium browser/WASM suites with zero unexpected requests.
+Build policy passed 76/76, tooling passed 59/59 and all 173 specifications had working links.
+
+The production audit reported zero findings. The full audit flagged a development-only `viem` dependency on `ws`
+under `GHSA-37g9-w4hg-h9qr`. The Cargo pins included `ctutils 0.4.8` and `crypto-bigint 0.7.11`.
+Pending decisions included the D2 key, D1/D5/D6, G1 composition, Pages `#295` and intake `#155`.
+Release still required professional audits, physical device, wallet and Tor checks, human translations
+and private vulnerability reporting and contact verification. See the
+[dated tracker](../engineering/FEATURE_COMPLETION_TRACKER.md) for the individual receipts.
+
 ## Settings endpoint details · November 28, 2026
 
 [PR #291](https://github.com/djshellshoxxx/p2p-offramp/pull/291) recovers the Settings portion of [#42](https://github.com/djshellshoxxx/p2p-offramp/pull/42) at `58b3c876ae6036114a195af6b2dcc4c9cc2a09ad` and `autonomous/completion-20261102` at `94554ecf9854e4604f9f56afe5bebedeee931994`. The historical panel and three render tests have identical Git blobs at those two refs. Base `f4dc63569b906de9a7832f78f46b2368533e6241`.

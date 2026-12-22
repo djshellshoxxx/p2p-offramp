@@ -52,7 +52,7 @@ export function policyMarkup(policy) {
  * apps/web/src/localnet subtree and the @noble/{curves,hashes,ciphers} dependencies. Every other profile keeps the prior
  * rules and additionally refuses each localnet-only module, so a default/demo/testnet build that reached one fails.
  */
-const LOCALNET_WALLET_MODULES = /^packages\/wallet\/src\/evm-(?:adapter|terms|submit|escrow|payment-preflight|peer-acceptance|peer-envelope|peer-replay|peer-verifier|peer-port)\.ts$/;
+const LOCALNET_WALLET_MODULES = /^packages\/wallet\/src\/(?:discovery|evm-(?:adapter|terms|submit|escrow|payment-preflight|peer-acceptance|peer-envelope|peer-replay|peer-verifier|peer-port))\.ts$/;
 const LOCALNET_ONLY_MODULES = [LOCALNET_WALLET_MODULES, /^packages\/(?:wallet|domain|chain-evm)\/localnet\.ts$/, /^packages\/(?:chain-evm|relay|exchange)\//, /^apps\/web\/src\/localnet\//];
 const LOCALNET_DEPENDENCIES = /^node_modules\/@noble\/(?:curves|hashes|ciphers)\//;
 export const LOCALNET_WEBSOCKET_MODULE = 'packages/relay/src/pool.ts';
@@ -76,6 +76,7 @@ export function assertModuleAdmitted(path, localnet = false, solanaLocalnet = fa
   // Exactly the reviewed favorites/templates facades and native consumers are Worker-only.
   // The broad package barrel and nested/look-alike paths never acquire this permission.
   if (/(?:^|\/)packages\/personalization(?:\/|$)/i.test(path) && (!privateWorker || !PERSONALIZATION_WORKER_MODULES.has(path))) throw new Error('NON_CORE_MODULE');
+  if (/(?:^|\/)packages\/wallet\/src\/discovery/i.test(path) && !LOCALNET_WALLET_MODULES.test(path)) throw new Error('NON_CORE_MODULE');
   if (solanaLocalnet) {
     if (path.startsWith('../') || /(?:^|\/)(?:test|tests|fixtures)(?:\/|$)/i.test(path) ||
         /(?:^|\/)packages\/(?:extensions|chain-evm|relay|exchange|wallet)(?:\/|$)|(?:^|\/)(?:05_ADVANCED|06_)/i.test(path) ||

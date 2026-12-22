@@ -49,9 +49,11 @@ function method(wallet: BrowserSolanaWallet, featureName: string, name: string):
   return { feature, call: (...args) => Promise.resolve(Reflect.apply(fn, feature, args)) };
 }
 const identity = (value: ReturnType<typeof publicAccount>) => JSON.stringify({ ...value, publicKey: Array.from(value.publicKey) });
-export function createSolanaWalletBridge(wallet: BrowserSolanaWallet, onChange: () => void, now: () => number = Date.now) {
+export function createSolanaWalletBridge(wallet: BrowserSolanaWallet, onChange: () => void,
+  now: () => number = Date.now, monotonicNow = () => performance.timeOrigin + performance.now()) {
   let generation = 0, disposed = false, connectAllowed = false, physical: 'connect' | 'sign' | null = null;
-  let approval: { readonly generation: number; readonly expires: number; readonly request: string } | null = null;
+  let approval: { readonly generation: number; readonly expires: number; readonly started: number;
+    readonly deadline: number; readonly request: string } | null = null;
   const accounts = new Map<string, { original: unknown; identity: string }>();
   const revoke = () => { generation++; connectAllowed = false; approval = null; };
   const events = own(wallet.features, 'standard:events');
@@ -78,10 +80,17 @@ export function createSolanaWalletBridge(wallet: BrowserSolanaWallet, onChange: 
       return () => { if (epoch === generation) connectAllowed = false; };
     },
     beginReview(review: SolanaReview) {
-      if (disposed || physical || connectAllowed || approval || !Number.isSafeInteger(review.expiresAtMs) || review.expiresAtMs <= now()) return refuse();
+      const currentTime = now(), started = monotonicNow();
+      if (disposed || physical || connectAllowed || approval || !Number.isSafeInteger(review.expiresAtMs) ||
+          !Number.isSafeInteger(currentTime) || currentTime < 0 || review.expiresAtMs <= currentTime ||
+          !Number.isFinite(started) || !Number.isFinite(review.monotonicExpiresAtMs) ||
+          review.monotonicExpiresAtMs <= started) return refuse();
       if (review.walletRequest.method !== 'signTransaction' || review.walletRequest.chain !== 'solana:localnet') return refuse();
       wireBytes(review.walletRequest.transaction);
-      approval = { generation, expires: review.expiresAtMs, request: JSON.stringify(review.walletRequest) };
+      // Confirmation can only shorten the remaining review time. A stalled clock cannot renew it.
+      approval = { generation, expires: review.expiresAtMs, started,
+        deadline: Math.min(review.monotonicExpiresAtMs, started + (review.expiresAtMs - currentTime)),
+        request: JSON.stringify(review.walletRequest) };
       const current = approval; return () => { if (approval === current) approval = null; };
     },
     revoke,
@@ -103,17 +112,27 @@ export function createSolanaWalletBridge(wallet: BrowserSolanaWallet, onChange: 
       }
       if (request.method !== 'signTransaction' || !approval || approval.generation !== epoch || approval.expires <= now() ||
           approval.request !== JSON.stringify(request)) return refuse();
+      const { expires, started, deadline } = approval;
+      const authorized = () => {
+        const currentTime = now(), mono = monotonicNow();
+        if (!Number.isSafeInteger(currentTime) || currentTime < 0 || currentTime >= expires ||
+            !Number.isFinite(mono) || mono < started || mono >= deadline) return refuse();
+        active(epoch);
+      };
       approval = null; physical = 'sign';
       try {
         const original = currentAccount(request.account), input = publicAccount(original);
         if (!input.chains.includes('solana:localnet') || !input.features.includes('solana:signTransaction')) return refuse();
         const { call, feature } = method(wallet, 'solana:signTransaction', 'signTransaction');
         if (!array(own(feature, 'supportedTransactionVersions'), 4).includes('legacy')) return refuse();
-        active(epoch);
-        const result = await call({ account: original, chain: request.chain, transaction: wireBytes(request.transaction) });
-        active(epoch); currentAccount(request.account); active(epoch);
+        const transaction = wireBytes(request.transaction);
+        authorized();
+        const result = await call({ account: original, chain: request.chain, transaction });
+        authorized(); currentAccount(request.account);
         const output = array(result, 1); if (output.length !== 1) return refuse();
-        return { signedTransaction: wireBase64(bytes(own(output[0], 'signedTransaction'))) };
+        const signedTransaction = wireBase64(bytes(own(output[0], 'signedTransaction')));
+        authorized();
+        return { signedTransaction };
       } finally { physical = null; }
     },
     dispose() { if (!disposed) { disposed = true; revoke(); accounts.clear();

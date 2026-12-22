@@ -7,7 +7,7 @@ const privateSnapshot = () => ({
   version: 1, phase: 'ready', profileIds: ['11'.repeat(16)], profileId: '11'.repeat(16),
   publicKey: '22'.repeat(32), wallet: { account: `0x${'33'.repeat(20)}`, chainId: '31337' },
   relay: 'open', ads: [], sessions: [], review: null, error: null,
-  trades: [{ id: '44'.repeat(32), paymentInstructions: 'PRIVATE payment instructions', chat: [] }],
+  trades: [{ id: '44'.repeat(32), role: 'buyer', buyer: `0x${'33'.repeat(20)}`, manualRiskAcknowledged: true, canCheckPayment: true, payment: null, chat: [] }],
 });
 function setup() {
   const listeners = new Map(), posted = [];
@@ -17,10 +17,12 @@ function setup() {
     postMessage(message) { posted.push(structuredClone(message)); }, terminate() {},
     emit(message) { listeners.get('message')?.({ data: structuredClone(message) }); },
   };
-  const provider = { on() {}, removeListener() {}, request: async () => { throw new Error('unexpected wallet call'); } };
+  const events = new Map();
+  const provider = { on(event, listener) { events.set(event, listener); }, removeListener(event) { events.delete(event); },
+    request: async () => { throw new Error('unexpected wallet call'); } };
   const client = createLocalnetClient({ ReleaseEnabled: 0, network: { chainIdentity: '31337' } }, provider,
     { createWorker: () => worker, lifecycle: false });
-  return { client, worker, posted };
+  return { client, worker, posted, events };
 }
 async function open({ client, worker, posted }) {
   const opening = client.request({ type: 'profile.unlock', profileId: '11'.repeat(16), passphrase: 'synthetic' });
@@ -28,6 +30,31 @@ async function open({ client, worker, posted }) {
   assert.equal((await opening).ok, true);
   assert.equal(client.snapshot().profileId, '11'.repeat(16));
 }
+
+test('a late, replayed or invalidated payment check never restores buyer instructions in the document', async () => {
+  const env = setup(), { client, worker, posted, events } = env;
+  await open(env);
+  const tradeId = privateSnapshot().trades[0].id;
+  const checked = privateSnapshot();
+  checked.trades[0].payment = { termsHash: tradeId, instructions: 'synthetic private details',
+    startedAtMs: Date.now(), monotonicStartedAtMs: performance.timeOrigin + performance.now(), lifetimeMs: 30_000 };
+  const begin = () => client.request({ type: 'payment.check', tradeId });
+  const finish = () => worker.emit({ kind: 'result', id: posted.findLast(message => message.kind === 'command').id, result: { ok: true, snapshot: checked } });
+  const hidden = () => assert.equal(client.snapshot().trades[0].payment, null);
+  try {
+    for (const event of ['accountsChanged', 'chainChanged', 'disconnect']) {
+      const check = begin(); finish(); await check;
+      assert.equal(client.snapshot().trades[0].payment.instructions, 'synthetic private details');
+      events.get(event)(); hidden();
+      worker.emit({ kind: 'snapshot', snapshot: checked }); hidden();
+      const late = begin(); events.get(event)(); finish(); await late; hidden();
+    }
+    const fresh = begin(); finish(); await fresh;
+    const refresh = client.request({ type: 'refresh' }); hidden(); finish(); await refresh; hidden();
+    checked.trades[0].payment.monotonicStartedAtMs -= 30_000;
+    const stale = begin(); finish(); await stale; hidden();
+  } finally { client.dispose(); }
+});
 
 test('independent review: locking redacts the document projection before worker acknowledgement', async () => {
   const env = setup(), { client } = env;
@@ -53,10 +80,10 @@ test('independent review: a pre-lock worker snapshot cannot republish private da
 
 test('independent review: a review cannot grant a signing method outside the bridge protocol', async () => {
   const sent = [];
-  const bridge = createLocalnetWalletBridge({ request: async request => { sent.push(request); return 'signature'; } }, () => 0);
+  const bridge = createLocalnetWalletBridge({ request: async request => { sent.push(request); return 'signature'; } }, () => 0, () => 0);
   const unexpected = { method: 'personal_sign', params: ['0x01', `0x${'33'.repeat(20)}`] };
   try {
-    try { bridge.beginReview({ id: '55'.repeat(16), action: 'offer', expiresAtMs: 30_000, fields: [], walletRequests: [unexpected] }); }
+    try { bridge.beginReview({ id: '55'.repeat(16), action: 'offer', expiresAtMs: 30_000, monotonicExpiresAtMs: 30_000, fields: [], walletRequests: [unexpected] }); }
     catch { assert.equal(sent.length, 0); return; }
     await assert.rejects(bridge.request(unexpected));
     assert.equal(sent.length, 0);
@@ -66,9 +93,9 @@ test('independent review: a review cannot grant a signing method outside the bri
 test('independent review: invalidation from a provider request getter prevents the physical prompt', async () => {
   let sent = 0, bridge;
   const provider = { get request() { bridge.revoke(); return async () => { sent++; return 'signature'; }; } };
-  bridge = createLocalnetWalletBridge(provider, () => 0);
+  bridge = createLocalnetWalletBridge(provider, () => 0, () => 0);
   const expected = { method: 'eth_signTypedData_v4', params: [`0x${'33'.repeat(20)}`, '{}'] };
-  bridge.beginReview({ id: '66'.repeat(16), action: 'offer', expiresAtMs: 30_000, fields: [], walletRequests: [expected] });
+  bridge.beginReview({ id: '66'.repeat(16), action: 'offer', expiresAtMs: 30_000, monotonicExpiresAtMs: 30_000, fields: [], walletRequests: [expected] });
   try { await assert.rejects(bridge.request(expected)); assert.equal(sent, 0); }
   finally { bridge.dispose(); }
 });
@@ -108,6 +135,28 @@ test('independent review: lock supersedes a queued opening result', async () => 
     assert.equal(client.snapshot().profileId, null);
     worker.emit({ kind: 'result', id: lockId, result: { ok: true, snapshot: client.snapshot() } });
     assert.equal((await locking).ok, true);
+  } finally { client.dispose(); }
+});
+
+test('a lock preserves a late restore receipt without publishing private projections or accepting an unsolicited unlock', async () => {
+  const { client, worker, posted } = setup();
+  try {
+    const restoring = client.request({ type: 'backup.restore', bytes: Uint8Array.of(1), sourcePassphrase: 'source', destinationPassphrase: 'destination' });
+    const locking = client.request({ type: 'profile.lock' });
+    assert.equal((await restoring).code, 'LOCKED');
+    const id = privateSnapshot().profileId;
+    worker.emit({ kind: 'result', id: posted.at(-1).id, result: { ok: true, snapshot: client.snapshot() } });
+    await locking;
+    worker.emit({ kind: 'snapshot', snapshot: { ...privateSnapshot(), restoredProfileId: id } });
+    assert.equal(client.snapshot().restoredProfileId, id);
+    assert.equal(client.snapshot().profileId, null); assert.equal(client.snapshot().publicKey, null);
+    assert.deepEqual(client.snapshot().trades, []); assert.equal(client.snapshot().wallet, null);
+    worker.emit({ kind: 'snapshot', snapshot: { ...privateSnapshot(), restoreUncertain: true } });
+    assert.equal(client.snapshot().restoreUncertain, true); assert.equal(client.snapshot().restoredProfileId, undefined);
+    const opening = client.request({ type: 'profile.adoptRestored', profileId: id, sourceProfileId: '55'.repeat(16), passphrase: 'destination', confirmed: true });
+    assert.equal(posted.at(-1).command.type, 'profile.adoptRestored'); assert.equal(client.snapshot().profileId, null);
+    worker.emit({ kind: 'result', id: posted.at(-1).id, result: { ok: true, snapshot: privateSnapshot() } });
+    assert.equal((await opening).snapshot.profileId, id);
   } finally { client.dispose(); }
 });
 

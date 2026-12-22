@@ -2,6 +2,7 @@
 /** Real localnet controller/bridge qualification: independent encrypted profiles, Anvil escrow and Nostr relay.
  * No browser UI claim: native browser qualification is a separate hosted gate. Wallet keys stay in the shared public Anvil fixture. */
 import assert from 'node:assert/strict';
+import { confirmManualRisk } from './lib/localnet-manual-risk.mjs';
 import { LocalnetController } from '../apps/web/src/localnet/controller.ts';
 import { createLocalnetWalletBridge } from '../apps/web/src/localnet/wallet-bridge.ts';
 import { VaultStorageError } from '../packages/storage/src/idb-vault-store.ts';
@@ -84,14 +85,14 @@ async function acceptTrade(seller, buyer) {
   const offered = await review(seller, { action: 'offer', sessionId: session.id, fiatMinorUnits: '2500', fiatScale: 2,
     paymentInstructions: 'SYNTHETIC private bank instructions only for local test funds.' });
   assert.equal(offered.walletRequests.length, 2);
-  await seller.command({ type: 'review.confirm', reviewId: offered.id });
+  await seller.command(confirmManualRisk(offered, 'seller'));
   const id = seller.snapshot.trades.find(trade => trade.sessionId === session.id).id;
   await waitTrade(buyer, id, trade => trade?.peerAcceptance === 'seller-verified');
   const buyerSession = buyer.snapshot.trades.find(trade => trade.id === id).sessionId;
   await buyer.command({ type: 'session.select', sessionId: buyerSession });
   assert.deepEqual(buyer.snapshot.sessions.filter(item => item.selected).map(item => item.id), [buyerSession], 'buyer can select received terms for the UI acceptance review');
   const accepted = await review(buyer, { action: 'accept', sessionId: buyerSession });
-  await buyer.command({ type: 'review.confirm', reviewId: accepted.id });
+  await buyer.command(confirmManualRisk(accepted, 'buyer'));
   await waitTrade(seller, id, trade => trade?.peerAcceptance === 'both-verified');
   assert.equal(seller.snapshot.trades.find(trade => trade.id === id).chainState, 'absent');
   return id;
@@ -119,6 +120,12 @@ try {
   const funding = await review(seller, { action: 'fund', tradeId: first }); await seller.command({ type: 'review.confirm', reviewId: funding.id }); await mine();
   await seller.command({ type: 'refresh' }); await buyer.command({ type: 'refresh' });
   assert.equal(seller.snapshot.trades.find(trade => trade.id === first).chainState, 'funded'); assert.equal(counts.sends, 1);
+  const beforeCheck = { ...counts };
+  assert.equal(buyer.snapshot.trades.find(trade => trade.id === first).payment, null);
+  const checked = await buyer.command({ type: 'payment.check', tradeId: first });
+  assert.equal(checked.snapshot.trades.find(trade => trade.id === first).payment.instructions, 'SYNTHETIC private bank instructions only for local test funds.');
+  assert.equal(buyer.snapshot.trades.find(trade => trade.id === first).payment, null, 'ordinary snapshots cannot replay a check');
+  assert.deepEqual(counts, beforeCheck, 'buyer escrow check is read only');
   const refusedRelease = await seller.command({ type: 'review.prepare', action: 'release', tradeId: first }, false); assert.equal(refusedRelease.code, 'FIAT_RECEIPT_CONFIRMATION_REQUIRED');
   pass('cancelled preparation sends nothing; funding writes a durable marker and release requires explicit bank-receipt confirmation');
   const releasing = await review(seller, { action: 'release', tradeId: first, fiatReceiptConfirmed: true });
@@ -126,6 +133,22 @@ try {
   assert.equal(seller.snapshot.trades.find(trade => trade.id === first).chainState, 'released');
   assert.equal(decodeTrade(await rpc('eth_call', [{ to: escrow, data: buildGetTrade(escrow, first).data }, 'latest'])).state, 'released');
   pass('seller release reaches canonical native escrow state after a new exact transaction review');
+
+  const releaseHash = seller.snapshot.trades.find(trade => trade.id === first).intents.find(intent => intent.action === 'release').hash;
+  await buyer.command({ type: 'refresh' });
+  const check = { type: 'receipt.check', tradeId: first, hash: releaseHash };
+  await buyer.command(check);
+  const receipt = buyer.snapshot.trades.find(trade => trade.id === first).settlement;
+  const inclusion = await rpc('eth_getTransactionReceipt', [releaseHash]);
+  assert.equal(receipt.feeWei, (BigInt(inclusion.gasUsed) * BigInt(inclusion.effectiveGasPrice)).toString());
+  assert.equal(receipt.payer, inclusion.from); assert.equal(receipt.hash, releaseHash);
+  assert.equal(receipt.recipient, buyer.snapshot.wallet.account); assert.equal(receipt.deferred, false);
+  assert.equal(receipt.aggregateCredit, '0'); assert.equal(receipt.blockHash, inclusion.blockHash);
+  const badReceipt = await buyer.command({ ...check, hash: '0x' + 'ff'.repeat(32) }, false);
+  assert.equal(badReceipt.code, 'RECEIPT_UNVERIFIED');
+  assert.equal(buyer.snapshot.trades.find(trade => trade.id === first).settlement, null);
+  assert.equal(counts.sends, 2);
+  pass('buyer independently checks the finalized release fee and payout without signing, and a missing receipt clears the previous result');
 
   // A second negotiation in the same two independent profiles exercises real UI session selection and full history backup.
   const recoverySeller = seller, recoveryBuyer = buyer;
@@ -182,6 +205,12 @@ try {
   assert.equal(restored.snapshot.trades.find(trade => trade.id === second).chainState, 'refunded'); assert.equal(counts.sends, beforeRestoreSends + 1);
   assert.equal(decodeTrade(await rpc('eth_call', [{ to: escrow, data: buildGetTrade(escrow, second).data }, 'latest'])).state, 'refunded');
   assert.equal(markers, counts.sends);
+  const refundHash = restored.snapshot.trades.find(trade => trade.id === second).intents.find(intent => intent.action === 'refund').hash;
+  await restored.command({ type: 'receipt.check', tradeId: second, hash: refundHash });
+  const refundReceipt = restored.snapshot.trades.find(trade => trade.id === second).settlement;
+  assert.equal(refundReceipt.recipient, restored.snapshot.wallet.account);
+  assert.equal(refundReceipt.state, 'refunded'); assert.equal(refundReceipt.deferred, false);
+  assert.equal(counts.sends, beforeRestoreSends + 1);
   pass('restored original seller refunds after native expiry through one new reviewed transaction and canonical journal');
   const wire = JSON.stringify(relay.events);
   for (const privateText of ['SYNTHETIC private bank', 'SYNTHETIC durable private chat', addresses[0], addresses[1], 'terms-accept', 'sellerNonce']) assert.equal(wire.includes(privateText), false);

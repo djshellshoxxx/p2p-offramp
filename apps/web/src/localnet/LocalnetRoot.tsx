@@ -1,21 +1,54 @@
 /** Explicit localnet journey; the build policy excludes this subtree from ordinary artifacts. */
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { MAX_BACKUP_BYTES } from '../../../../packages/schemas/index.ts';
 import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
 import { createLocalnetClient } from './client.ts';
 import { LOCALNET_BANNER, loadInjectedLocalnetConfig, type LocalnetConfig } from './config.ts';
-import type { LocalnetClient, LocalnetResult, LocalnetSnapshot, LocalnetTradeView } from './protocol.ts';
+import type { LocalnetClient, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView } from './protocol.ts';
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
+import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
+import { downloadEncryptedBackup, LockedBackup } from '../ui/LockedBackup.tsx';
+import { LocalBackupVerification, type Verify } from '../ui/LocalBackupVerification.tsx';
+import { checkDisplayText } from '../ui/trade/display-text.ts';
+import { SettlementReceipt } from './SettlementReceipt.tsx';
 import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
+import { LocalnetWalletPicker } from './LocalnetWalletPicker.tsx';
 import './localnet.css';
 
 type Send = (command: LocalnetUiCommand) => Promise<LocalnetResult | undefined>;
 const labels = { offer: 'Offer these terms', accept: 'Accept these terms', approve: 'Submit this allowance change', fund: 'Fund escrow', release: 'Release to buyer', refund: 'Refund to seller' };
 const safeCode = (code: string) => /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'OPERATION_REFUSED';
 
+function InterruptedRestore({ profileId, busy, send }: { profileId: string; busy: boolean; send: Send }) {
+  const finish = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const form = event.currentTarget, data = new FormData(form);
+    const sourceProfileId = data.get('source'), passphrase = data.get('passphrase');
+    if (busy || data.get('confirm') !== 'yes' || typeof sourceProfileId !== 'string' || typeof passphrase !== 'string') return;
+    form.reset();
+    void send({ type: 'profile.adoptRestored', profileId, sourceProfileId, passphrase, confirmed: true });
+  };
+  return <details>
+    <summary>Finish an interrupted restore</summary>
+    <p>Try unlocking first. Use this only if a restore saved the selected profile but stopped before linking its messaging identity.</p>
+    <p>Destination profile <code>{profileId}</code></p>
+    <form onSubmit={finish}>
+      <label htmlFor="localnet-recovery-source">Original profile ID</label>
+      <input id="localnet-recovery-source" name="source" required pattern="[0-9a-f]{32}" maxLength={32} autoComplete="off" aria-describedby="localnet-recovery-help" />
+      <p id="localnet-recovery-help" className="helper">Use the 32 lowercase hexadecimal characters in <code>envelope.profileId</code> in your original backup file. Keep the file private.</p>
+      <label htmlFor="localnet-recovery-pass">Destination profile passphrase</label>
+      <input id="localnet-recovery-pass" name="passphrase" type="password" autoComplete="off" maxLength={1024} required />
+      <label className="checkbox-label"><input name="confirm" type="checkbox" value="yes" required />
+        I checked both IDs and want to link the same messaging key to this profile. Other copies may still exist.</label>
+      <button type="submit" disabled={busy}>Link messaging identity and unlock</button>
+    </form>
+  </details>;
+}
+
 function ProfileForms({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send }) {
   const [createPass, setCreatePass] = useState(''), [unlockPass, setUnlockPass] = useState('');
-  const [profile, setProfile] = useState(snapshot.profileIds[0] ?? '');
+  const [profile, setProfile] = useState(snapshot.restoredProfileId && snapshot.profileIds.includes(snapshot.restoredProfileId)
+    ? snapshot.restoredProfileId : snapshot.profileIds[0] ?? '');
   const create = (event: FormEvent) => { event.preventDefault(); const passphrase = createPass; setCreatePass(''); void send({ type: 'profile.create', passphrase }); };
   const unlock = (event: FormEvent) => { event.preventDefault(); const passphrase = unlockPass; setUnlockPass(''); void send({ type: 'profile.unlock', profileId: profile, passphrase }); };
   return <section className="panel" aria-labelledby="profile-title">
@@ -26,13 +59,13 @@ function ProfileForms({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; bu
         <h3>Create a profile</h3>
         <label htmlFor="localnet-create-pass">New profile passphrase</label>
         <input id="localnet-create-pass" type="password" autoComplete="new-password" minLength={12} maxLength={1024} required value={createPass} onChange={event => setCreatePass(event.target.value)} />
-        <p className="helper">Use at least 12 characters. Keep the passphrase with your encrypted backup.</p>
+        <p className="helper">Use at least 12 characters. Store the passphrase separately from your encrypted backup.</p>
         <button className="primary" disabled={busy} type="submit">Create profile</button>
       </form>
       {snapshot.profileIds.length > 0 && <form onSubmit={unlock}>
         <h3>Open an existing profile</h3>
         <label htmlFor="localnet-profile">Stored profile</label>
-        <select id="localnet-profile" value={profile} onChange={event => setProfile(event.target.value)} required>
+        <select id="localnet-profile" value={profile} onChange={event => { setProfile(event.target.value); setUnlockPass(''); }} required>
           <option value="" disabled>Choose a profile</option>
           {snapshot.profileIds.map(id => <option key={id} value={id}>{id}</option>)}
         </select>
@@ -41,43 +74,46 @@ function ProfileForms({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; bu
         <div className="actions"><button disabled={busy} type="submit">Unlock profile</button></div>
       </form>}
     </div>
+    {snapshot.profileIds.includes(profile) && <InterruptedRestore key={profile} profileId={profile} busy={busy} send={send} />}
   </section>;
 }
 
-function BackupPanel({ unlocked, busy, send }: { unlocked: boolean; busy: boolean; send: Send }) {
+function BackupPanel({ unlocked, busy, send, uncertain }: { unlocked: boolean; busy: boolean; send: Send; uncertain: boolean }) {
   const [sourcePass, setSourcePass] = useState(''), [destinationPass, setDestinationPass] = useState('');
   const [file, setFile] = useState<File | null>(null), [notice, setNotice] = useState('');
   const [restoring, setRestoring] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const exportBackup = async () => {
     const result = await send({ type: 'backup.export' });
-    if (!result?.ok || !result.backupBytes) return;
-    const bytes = Uint8Array.from(result.backupBytes);
-    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
-    const link = document.createElement('a'); link.href = url; link.download = 'p2p-offramp-profile.backup.json';
-    document.body.append(link); link.click(); link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setNotice('Encrypted backup downloaded. A download alone does not verify its passphrase or recovery contents.');
+    if (!result?.ok || !result.backupBytes || result.backupAuthentication !== 'not-checked') return;
+    setNotice(downloadEncryptedBackup(result.backupBytes));
   };
   const restore = async (event: FormEvent) => {
     event.preventDefault();
-    if (!file || restoring) return;
+    if (!file || restoring || uncertain) return;
     if (file.size === 0 || file.size > MAX_BACKUP_BYTES) { setNotice('Choose a supported encrypted backup no larger than 12 MiB.'); return; }
     const selected = file, sourcePassphrase = sourcePass, destinationPassphrase = destinationPass;
     setSourcePass(''); setDestinationPass(''); setFile(null); if (fileInput.current) fileInput.current.value = '';
     setRestoring(true); setNotice('');
     try {
-      const result = await send(async () => ({ type: 'backup.restore', bytes: new Uint8Array(await selected.arrayBuffer()),
+      await send(async () => ({ type: 'backup.restore', bytes: new Uint8Array(await selected.arrayBuffer()),
         sourcePassphrase, destinationPassphrase }));
-      if (result?.ok) setNotice('Backup restored into a fresh profile. Connect your wallet and refresh chain state before acting.');
     } catch { setNotice('The backup file could not be read.'); }
     finally { setRestoring(false); }
   };
   return <section className="panel" aria-labelledby="backup-title">
     <h2 id="backup-title">Backup and recovery</h2>
-    {unlocked && <button disabled={busy} onClick={() => { void exportBackup(); }}>Download encrypted backup</button>}
+    {unlocked && <>
+      <p className="helper">Export copies encrypted data without checking its authentication or testing your passphrase. Store the file and passphrase separately.</p>
+      <button disabled={busy} onClick={() => { void exportBackup(); }}>Download unchecked encrypted backup</button>
+    </>}
+    {uncertain && <div className="notice error" role="alert">
+      <p>The restore may have saved a profile. Check the complete list of stored profiles before importing again. A listed ID alone cannot confirm which profile was saved.</p>
+      <button disabled={busy} onClick={() => { void send({ type: 'status' }); }}>Recheck stored profiles</button>
+    </div>}
     <details><summary>Restore an encrypted backup</summary>
-      <p className="helper">Restoring creates a fresh profile with a new encryption key. Chain state is checked again before any transaction.</p>
+      <p>The age of an offline backup cannot be verified. An old file can omit recent changes or bring back deleted records.</p>
+      <p className="helper">Restoring creates a separate profile with a fresh encryption key and links the same messaging identity. Existing profiles stay intact. Check chain state before acting on saved trades.</p>
       <form onSubmit={event => { void restore(event); }}>
         <label htmlFor="localnet-backup-file">Encrypted backup file</label>
         <input ref={fileInput} id="localnet-backup-file" type="file" accept=".json,application/json,application/octet-stream" required onChange={event => setFile(event.target.files?.[0] ?? null)} />
@@ -85,7 +121,7 @@ function BackupPanel({ unlocked, busy, send }: { unlocked: boolean; busy: boolea
         <input id="localnet-source-pass" type="password" autoComplete="off" maxLength={1024} required value={sourcePass} onChange={event => setSourcePass(event.target.value)} />
         <label htmlFor="localnet-restore-pass">Restored profile passphrase</label>
         <input id="localnet-restore-pass" type="password" autoComplete="new-password" minLength={12} maxLength={1024} required value={destinationPass} onChange={event => setDestinationPass(event.target.value)} />
-        <div className="actions"><button disabled={busy || restoring} type="submit">Restore to a fresh profile</button></div>
+        <div className="actions"><button disabled={busy || restoring || uncertain} type="submit">Restore to a fresh profile</button></div>
       </form>
     </details>
     {notice && <p role="status" className="notice">{notice}</p>}
@@ -96,9 +132,29 @@ function Market({ config, snapshot, busy, send }: { config: LocalnetConfig; snap
   const assets = config.network.assets.filter(asset => (asset.kind === 'native' || asset.kind === 'erc20') &&
     asset.transferPolicy === 'exact-transfer' && config.network.deployments[0]!.supportedAssetIds.includes(asset.id));
   const [assetId, setAssetId] = useState(assets[0]?.id ?? ''), [amount, setAmount] = useState('10000000000000000'), [currency, setCurrency] = useState('USD');
+  const [withdrawnKey, setWithdrawnKey] = useState<string | null>(null);
+  // Retire idle listings locally. The Worker still revalidates each action against its verified book.
+  const [expiredThrough, setExpiredThrough] = useState(0);
+  const now = Math.max(expiredThrough, Date.now());
+  const offers = snapshot.ads.filter(ad => Number(ad.expiresAtSeconds) * 1000 > now);
+  const nextExpiry = Math.min(...offers.map(ad => Number(ad.expiresAtSeconds) * 1000));
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return;
+    const timer = setTimeout(() => setExpiredThrough(nextExpiry), Math.max(0, nextExpiry - Date.now()));
+    return () => clearTimeout(timer);
+  }, [nextExpiry]);
+  useEffect(() => {
+    if (withdrawnKey && (busy || snapshot.ads.some(ad => ad.key === withdrawnKey))) setWithdrawnKey(null);
+  }, [busy, snapshot.ads, withdrawnKey]);
+  const withdraw = async (adKey: string, eventId: string | null) => {
+    if (busy || !eventId) return;
+    const result = await send({ type: 'ad.withdraw', adKey, eventId });
+    if (result?.ok) setWithdrawnKey(adKey);
+  };
   return <section className="panel" aria-labelledby="market-title">
     <h2 id="market-title">Local offers</h2>
     <p>Publish a public sell offer or request terms from another profile. Only the chosen trade's private messages carry payment instructions.</p>
+    <p className="helper">Your public offer expires in one hour. Relays and observers may keep copies after expiry or withdrawal.</p>
     <form onSubmit={event => { event.preventDefault(); void send({ type: 'ad.publish', assetId, amountBaseUnits: amount, currency }); }}>
       <div className="localnet-columns">
         <div><label htmlFor="localnet-asset">Asset</label><select id="localnet-asset" value={assetId} onChange={event => setAssetId(event.target.value)}>{assets.map(asset => <option key={asset.id} value={asset.id}>{asset.id} · {asset.decimals} decimals</option>)}</select></div>
@@ -107,46 +163,111 @@ function Market({ config, snapshot, busy, send }: { config: LocalnetConfig; snap
       </div>
       <div className="actions"><button disabled={busy || !snapshot.wallet || !assetId} type="submit">Publish sell offer</button></div>
     </form>
+    {withdrawnKey && <p role="status">The relay accepted the withdrawal request. Others may still see the offer until it expires.</p>}
     <div className="localnet-list" aria-label="Available offers">
-      {snapshot.ads.length === 0 && <p className="helper">No verified offers received.</p>}
-      {snapshot.ads.map(ad => <article className="localnet-item" key={ad.key} data-ad-key={ad.key}>
+      {offers.length === 0 && <p className="helper">No current verified offers.</p>}
+      {offers.map(ad => <article className="localnet-item" key={ad.withdrawEventId ?? ad.key} data-ad-key={ad.key}>
         <h3>{ad.amountBaseUnits} base units · {ad.assetId} / {ad.currency}</h3>
         <p className="helper">Maker <code>{ad.maker}</code></p>
+        <p className="helper">Expires {new Date(Number(ad.expiresAtSeconds) * 1000).toLocaleString()}</p>
         {ad.own ? <p>Your offer</p> : <button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'ad.take', adKey: ad.key }); }}>Request private terms</button>}
+        {ad.own && ad.withdrawEventId && <>
+          <p>Withdrawing the public listing leaves private agreements and funds unchanged.</p>
+          <button disabled={busy} onClick={() => { void withdraw(ad.key, ad.withdrawEventId); }}>Withdraw offer</button>
+        </>}
       </article>)}
     </div>
   </section>;
 }
 
-function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send }) {
+/** Remount when the negotiation or wallet changes so private drafts cannot cross counterparties. */
+function OfferForm({ sessionId, busy, send }: { sessionId: string; busy: boolean; send: Send }) {
   const [fiatMinorUnits, setFiat] = useState('1000'), [paymentInstructions, setPayment] = useState('');
-  const selected = snapshot.sessions.find(session => session.selected);
+  return <form autoComplete="off" onSubmit={event => {
+    event.preventDefault();
+    if (!busy) void send({ type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits, fiatScale: 2, paymentInstructions });
+  }}>
+    <label htmlFor="localnet-fiat">Fiat amount in minor units</label>
+    <input id="localnet-fiat" type="text" inputMode="numeric" pattern="[1-9][0-9]*" maxLength={30} required disabled={busy} value={fiatMinorUnits} onChange={event => setFiat(event.target.value)} />
+    <p className="helper">Scale 2: 1000 minor units means 10.00 in the offer's currency.</p>
+    <label htmlFor="localnet-payment">Private payment instructions</label>
+    <textarea id="localnet-payment" rows={4} maxLength={4000} required disabled={busy} spellCheck={false} value={paymentInstructions} onChange={event => setPayment(event.target.value)} />
+    <div className="actions"><button disabled={busy} type="submit">Review terms to offer</button></div>
+  </form>;
+}
+
+function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send }) {
+  const selected = snapshot.sessions.find(session => session.selected), endId = selected?.endId;
   return <section className="panel" aria-labelledby="sessions-title">
     <h2 id="sessions-title">Private negotiations</h2>
     {snapshot.sessions.length === 0 && <p className="helper">A request for terms starts a private negotiation.</p>}
     <ul className="localnet-session-list">{snapshot.sessions.map(session => <li key={session.id}>
-      <button data-session-key={session.id} disabled={busy} aria-pressed={session.selected} onClick={() => { void send({ type: 'session.select', sessionId: session.id }); }}>{session.role} · {session.state} · {session.id.slice(0, 12)}</button>
+      <button data-session-key={session.id} disabled={busy} aria-pressed={session.selected} onClick={() => { void send({ type: 'session.select', sessionId: session.id }); }}>{session.role} · {session.state} · {session.id.slice(-12)}</button>
     </li>)}</ul>
     {selected && <div data-session-id={selected.id}>
       <p>Buyer wallet <code>{selected.buyerAddress}</code></p>
-      {selected.role === 'seller' && !selected.tradeId && <form onSubmit={event => {
-        event.preventDefault(); void send({ type: 'review.prepare', action: 'offer', sessionId: selected.id, fiatMinorUnits, fiatScale: 2, paymentInstructions });
-      }}>
-        <label htmlFor="localnet-fiat">Fiat amount in minor units</label>
-        <input id="localnet-fiat" type="text" inputMode="numeric" pattern="[1-9][0-9]*" maxLength={30} required value={fiatMinorUnits} onChange={event => setFiat(event.target.value)} />
-        <p className="helper">Scale 2: 1000 minor units means 10.00 in the offer's currency.</p>
-        <label htmlFor="localnet-payment">Private payment instructions</label>
-        <textarea id="localnet-payment" rows={4} maxLength={4000} required value={paymentInstructions} onChange={event => setPayment(event.target.value)} />
-        <div className="actions"><button disabled={busy || !snapshot.wallet} type="submit">Review terms to offer</button></div>
-      </form>}
-      {selected.role === 'buyer' && selected.tradeId && <button disabled={busy || !snapshot.wallet || selected.state === 'accepted'} onClick={() => { void send({ type: 'review.prepare', action: 'accept', sessionId: selected.id }); }}>Review terms to accept</button>}
+      {selected.role === 'seller' && selected.state === 'taken' && !selected.tradeId && <OfferForm
+        key={`${selected.id}:${selected.buyerAddress}:${snapshot.wallet?.account}`} sessionId={selected.id} busy={busy || !snapshot.wallet} send={send} />}
+      {selected.tradeId && <p>Trade <code>{selected.tradeId}</code></p>}
+      {selected.role === 'buyer' && selected.state === 'offered' && selected.tradeId && <button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'review.prepare', action: 'accept', sessionId: selected.id }); }}>Review terms to accept</button>}
+      {endId && <details key={endId + selected.tradeId}>
+        <summary>End this negotiation</summary>
+        <p>{selected.tradeId ? 'Ending this negotiation permanently blocks these terms in this profile.' : 'This ends the current request before any terms are offered.'} Your peer may miss the message. No funds move.</p>
+        <div className="actions">
+          {selected.role === 'buyer' && selected.state === 'offered' && selected.tradeId && <button disabled={busy} onClick={() => {
+            void send({ type: 'session.reject', sessionId: selected.id, endId, tradeId: selected.tradeId });
+          }}>Reject these terms</button>}
+          <button disabled={busy} onClick={() => {
+            void send({ type: 'session.cancel', sessionId: selected.id, endId, tradeId: selected.tradeId });
+          }}>Cancel negotiation</button>
+        </div>
+      </details>}
+      {(selected.state === 'cancelled' || selected.state === 'rejected') && <p role="status">Negotiation {selected.state}. The other party may miss this message. A new request on the same offer may be ignored until the old request expires. Relay delivery does not mean acceptance.</p>}
     </div>}
   </section>;
+}
+
+/** The Worker issues a new one-shot review ID for the exact terms and wallet prompt sequence.
+ * The parent keys this component by that ID and role. This local consent never proves fiat receipt. */
+function ReviewActions({ review, busy, expired, send }: { review: LocalnetReview; busy: boolean; expired: boolean; send: Send }) {
+  const [acknowledged, setAcknowledged] = useState(false);
+  const disclosure = review.manualRisk;
+  const required = review.action === 'offer' || review.action === 'accept' || disclosure !== null;
+  const blocked = busy || expired || (required && (!acknowledged || disclosure?.disclosureVersion !== 'manual-v1' ||
+    disclosure.role !== (review.action === 'accept' ? 'buyer' : 'seller')));
+  const confirm = () => {
+    if (blocked || Date.now() >= review.expiresAtMs) return;
+    setAcknowledged(false);
+    void send({ type: 'review.confirm', reviewId: review.id, ...(disclosure ? { manualRisk: { ...disclosure,
+      sellerWithholdingAcknowledged: true, railReversibilityAcknowledged: true, deadlineRiskAcknowledged: true } } : {}) });
+  };
+  return <>
+    {disclosure && <section className="warning" aria-labelledby="manual-risk-title">
+      <h3 id="manual-risk-title">{t.riskTitle}</h3>
+      <p>{t.manualTerms}</p>
+      <p>{t.risk}</p>
+      <p>{disclosure.role === 'seller' ? t.paymentSafetyReceipt : t.paymentSafetyPayee}</p>
+      <p>{t.paymentSafetyReversal}</p>
+      <label className="checkbox-label">
+        <input type="checkbox" autoComplete="off" checked={acknowledged} disabled={busy || expired}
+          onChange={event => setAcknowledged(event.target.checked)} />
+        {disclosure.role === 'seller' ? t.sellerRiskConsent : t.buyerRiskConsent}
+      </label>
+    </section>}
+    <div className="actions">
+      <button className="primary" data-testid="review-confirm" disabled={blocked} onClick={confirm}>Confirm and open wallet</button>
+      <button onClick={() => { setAcknowledged(false); void send({ type: 'review.cancel' }); }}>Cancel review</button>
+    </div>
+  </>;
 }
 
 // `status` is rendered by the caller so this function stays free of module references (see localnet-resumption-ui.test.mjs).
 function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: boolean; send: Send; status?: ReactNode }) {
   const [fiatReceived, setFiatReceived] = useState(false), [text, setText] = useState('');
+  const [checkedApproval, setCheckedApproval] = useState<string | null>(null);
+  const recovered = trade.intents.find(intent => intent.id === checkedApproval && intent.action === 'approve' && intent.hash);
+  // Drop the bank check on wallet or chain invalidation without discarding the unsent message.
+  useEffect(() => { if (!trade.canRelease) setFiatReceived(false); }, [trade.canRelease]);
   const prepare = (action: 'approve' | 'fund' | 'release' | 'refund') => {
     const confirmed = fiatReceived; setFiatReceived(false);
     void send({ type: 'review.prepare', action, tradeId: trade.id, ...(action === 'release' ? { fiatReceiptConfirmed: confirmed } : {}) });
@@ -164,7 +285,6 @@ function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: 
       <dt>Peer acceptance</dt><dd>{trade.peerAcceptance}</dd>
     </dl>
     {status}
-    <h4>Private payment instructions</h4><p className="localnet-preserve" data-testid="payment-instructions">{trade.paymentInstructions}</p>
     {trade.restored && trade.chainState === 'absent' && <section aria-label="Resume saved trade">
       <p>Recheck this saved agreement before preparing a transaction. Resuming verifies the original wallet acceptances; it does not ask your peer to sign again or send a transaction.</p>
       {trade.resumption === 'ready' ? <p role="status">The original agreement has been rechecked. Each allowance or funding transaction still needs its own review and wallet confirmation.</p> : <>
@@ -174,14 +294,20 @@ function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: 
         <button disabled={busy || !trade.canResume} onClick={() => { void send({ type: 'trade.resume', tradeId: trade.id }); }}>Recheck and resume saved trade</button>
       </>}
     </section>}
-    {trade.role === 'buyer' && <p className="helper">Refresh and verify that escrow is funded before following the agreed payment instructions. A chat message is not evidence of a bank payment.</p>}
+    {trade.role === 'buyer' && (trade.manualRiskAcknowledged
+      ? <div>
+        <p className="helper">Use test funds only. Check escrow again after any interruption. Chat cannot verify a payment.</p>
+        <button disabled={busy || !trade.canCheckPayment} onClick={() => { void send({ type: 'payment.check', tradeId: trade.id }); }}>Check escrow for simulated payment</button>
+      </div>
+      : <p className="warning">Do not pay. This profile has no current acknowledgement of the manual settlement risks for these terms.</p>)}
     {trade.canRelease && <label className="checkbox-label"><input type="checkbox" checked={fiatReceived} onChange={event => setFiatReceived(event.target.checked)} />I checked my bank account and received the agreed fiat payment.</label>}
     {trade.tokenReadError && <p className="notice" role="status">Token allowance could not be checked. Refresh before preparing an approval or funding this trade.</p>}
     {trade.approval && <section aria-label="Token allowance">
       <p>Token <code>{trade.approval.token}</code> · Escrow spender <code>{trade.approval.spender}</code></p>
       <p>Finalized allowance: {trade.approval.allowanceBaseUnits} base units. Available balance: {trade.approval.balanceBaseUnits} base units.</p>
       {!trade.approval.settled && <p className="helper">The latest allowance or token code differs from finalized state. Refresh after finality before continuing.</p>}
-      <p className="helper">Each allowance change has its own wallet review. An existing non-exact allowance is reset to zero first; the next approval grants only this trade's principal. Funding requires a separate review.</p>
+      <p className="helper">Each allowance change has its own wallet review. An existing non-exact allowance is reset to zero first. The next approval grants only this trade's principal. Funding requires a separate review.</p>
+      {trade.approval.allowanceBaseUnits !== '0' && <p className="helper">Ending a negotiation leaves token approvals in place. If you abandon this trade, check the token and spender above before revoking any unused allowance in your wallet.</p>}
     </section>}
     <div className="actions">
       {trade.approval && <button disabled={busy || !trade.canApprove} onClick={() => prepare('approve')}>{trade.approval.nextAmountBaseUnits === '0' ? 'Review allowance reset' : 'Review exact token allowance'}</button>}
@@ -190,18 +316,57 @@ function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: 
       <button disabled={busy || !trade.canRefund} onClick={() => prepare('refund')}>Review refund</button>
     </div>
     {trade.intents.length > 0 && <details><summary>Transaction recovery status</summary><ul>{trade.intents.map(intent => <li key={intent.id}>{intent.action} · {intent.state}{intent.hash && <> · <code>{intent.hash}</code></>}</li>)}</ul><p className="helper">An uncertain submission must be reconciled before another transaction can be prepared.</p></details>}
+    {trade.intents.map(intent => intent.canRecoverApproval === true && intent.action === 'approve' &&
+      intent.state === 'broadcast-unknown' && intent.hash === null
+      ? <ApprovalRecovery key={`${trade.id}:${intent.id}`} tradeId={trade.id} intentId={intent.id} busy={busy} send={send}
+          onVerified={setCheckedApproval} />
+      : null)}
+    {recovered && (recovered.state === 'finalized' || recovered.state === 'failed') &&
+      <p role="status">Approval receipt verified. The original transaction {recovered.state === 'failed' ? 'reverted' : 'succeeded'}.
+        This check sent no transaction. See Transaction recovery status for the hash.</p>}
     <h4>Encrypted trade messages</h4>
-    <ol className="localnet-messages" aria-label="Trade messages">{trade.chat.map(message => <li key={message.id}><strong>{message.direction === 'outbound' ? 'You' : 'Peer'}:</strong> <span className="localnet-preserve">{message.text}</span></li>)}</ol>
-    <form onSubmit={event => { event.preventDefault(); const body = text; setText(''); void send({ type: 'chat.send', tradeId: trade.id, text: body }); }}>
-      <label htmlFor={`chat-${trade.id}`}>Message to peer</label><textarea id={`chat-${trade.id}`} rows={2} maxLength={4000} required value={text} onChange={event => setText(event.target.value)} />
-      <div className="actions"><button disabled={busy || !text.trim()} type="submit">Send encrypted message</button></div>
-    </form>
+    {trade.chatUnavailable ? <p className="notice" role="status">Encrypted chat history is unavailable. Refresh to try again. See the escrow status above for release or refund options.</p> : <>
+      <ol className="localnet-messages" aria-label="Trade messages">{trade.chat.map(message => <li key={message.id}><strong>{message.direction === 'outbound' ? 'You' : 'Peer'}:</strong> <span className="localnet-preserve">{message.text}</span></li>)}</ol>
+      <form onSubmit={event => { event.preventDefault(); const body = text; setText(''); void send({ type: 'chat.send', tradeId: trade.id, text: body }); }}>
+        <label htmlFor={`chat-${trade.id}`}>Message to peer</label><textarea id={`chat-${trade.id}`} rows={2} maxLength={4000} required value={text} onChange={event => setText(event.target.value)} />
+        <div className="actions"><button disabled={busy || !text.trim()} type="submit">Send encrypted message</button></div>
+      </form>
+    </>}
   </article>;
+}
+
+function ApprovalRecovery({ tradeId, intentId, busy, send, onVerified }: {
+  tradeId: string; intentId: string; busy: boolean; send: Send; onVerified: (id: string) => void;
+}) {
+  const id = useId(), [valid, setValid] = useState<boolean | null>(null);
+  const matches = (value: string) => value.length === 66 && /^0x[0-9a-fA-F]{64}$/.test(value);
+  const check = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const field = event.currentTarget.elements.namedItem('approval-hash') as HTMLInputElement;
+    if (busy || !matches(field.value)) return;
+    const hash = field.value.toLowerCase();
+    field.value = ''; setValid(null);
+    void send({ type: 'approval.recover', tradeId, intentId, hash }).then(result => {
+      if (result?.ok) onVerified(intentId);
+    });
+  };
+  return <form aria-label="Recover an unconfirmed approval" autoComplete="off" onSubmit={check}>
+    <p className="helper" id={id + '-help'}>Find the original token approval in your wallet history. Enter its hash as 0x followed by 64 hexadecimal characters.
+      This check opens no wallet prompt and never retries the approval. Its status stays uncertain until a matching receipt is finalized.</p>
+    <label htmlFor={id}>Approval transaction hash</label>
+    {/* One extra character keeps a long paste invalid instead of silently truncating it to a valid hash. */}
+    <input id={id} name="approval-hash" type="text" dir="ltr" required maxLength={67} disabled={busy} autoComplete="off" spellCheck={false}
+      autoCapitalize="none" autoCorrect="off" aria-describedby={id + '-help'} aria-invalid={valid === false}
+      pattern="0x[0-9a-fA-F]{64}" onChange={event => setValid(matches(event.currentTarget.value))} />
+    <div className="actions"><button type="submit" disabled={busy || !valid}>Check approval receipt</button></div>
+  </form>;
 }
 
 export function LocalnetRoot() {
   const [config, setConfig] = useState<LocalnetConfig | null>(null), [snapshot, setSnapshot] = useState<LocalnetSnapshot | null>(null);
   const [startup, setStartup] = useState('Checking the local test network configuration.'), [error, setError] = useState<string | null>(null);
+  const [walletAvailable, setWalletAvailable] = useState(false);
+  const [choosingWallet, setChoosingWallet] = useState(false), [walletName, setWalletName] = useState<string | null>(null);
   const [pending, setPending] = useState(false), [clock, setClock] = useState(Date.now());
   const client = useRef<LocalnetClient | null>(null), pendingRef = useRef(false), epoch = useRef(0);
   useEffect(() => {
@@ -209,9 +374,11 @@ export function LocalnetRoot() {
     void (async () => {
       try {
         const loaded = await loadInjectedLocalnetConfig(); if (ended) return;
-        const provider = (window as Window & { ethereum?: Eip1193Provider }).ethereum;
-        if (!provider || typeof provider.request !== 'function') { setStartup('Connect an external EVM wallet extension, then reload this local test page.'); return; }
-        owned = createLocalnetClient(loaded, provider); client.current = owned; setConfig(loaded);
+        let provider: Eip1193Provider | null = null;
+        try {
+          provider = (window as Window & { ethereum?: Eip1193Provider }).ethereum ?? null;
+        } catch { /* Locked ciphertext export remains available without an injected wallet. */ }
+        owned = createLocalnetClient(loaded, provider); client.current = owned; setConfig(loaded); setWalletAvailable(owned.walletAvailable);
         unsubscribe = owned.subscribe(value => { if (!ended) setSnapshot(value); });
         const result = await owned.request({ type: 'status' });
         if (!ended) { setSnapshot(result.snapshot); setStartup(''); }
@@ -241,45 +408,99 @@ export function LocalnetRoot() {
         () => generation === epoch.current && client.current === owned && owned.snapshot()?.profileId === profileId,
         prepared => owned.request(prepared));
       if (!result || generation !== epoch.current) return undefined;
-      setSnapshot(result.snapshot); if (!result.ok) setError(safeCode(result.code));
+      setSnapshot(owned.snapshot());
+      if (!result.ok && !(typeof command !== 'function' && command.type === 'backup.verify' && result.snapshot.profileId))
+        setError(typeof command !== 'function' && command.type === 'payment.check' && result.code !== 'PAYMENT_WINDOW_CLOSED'
+        ? 'PAYMENT_UNVERIFIED' : safeCode(result.code));
       return result;
     } catch { if (generation === epoch.current) setError('SERVICE_UNAVAILABLE'); return undefined; }
     finally { if (generation === epoch.current) { pendingRef.current = false; setPending(false); } }
   };
+  const verificationProfile = snapshot?.profileId;
+  const verifyBackup = useCallback<Verify>(async command => {
+    const owner = client.current;
+    if (!owner || verificationProfile !== command.profileId || owner.snapshot()?.profileId !== command.profileId) return null;
+    const result = await send(command);
+    if (!result || owner !== client.current || owner.snapshot()?.profileId !== command.profileId) return null;
+    return result.ok ? result.backupVerification ?? null : result.code;
+  }, [verificationProfile]);
   const unlocked = snapshot?.profileId !== null && snapshot?.profileId !== undefined && snapshot.phase !== 'locked';
   const busy = pending || snapshot?.phase === 'working', review = snapshot?.review;
+  const selectWallet = (provider: Eip1193Provider, name: string): boolean => {
+    const owner = client.current;
+    if (!owner || pendingRef.current || owner.snapshot()?.phase !== 'locked') return false;
+    const selected = owner.selectLockedWallet(provider);
+    setWalletAvailable(owner.walletAvailable);
+    if (selected || !owner.walletAvailable) setWalletName(selected ? name : null);
+    return selected;
+  };
   return <main className="localnet-journey" data-profile="localnet" data-release-enabled="0">
     <p className="warning" role="note">{LOCALNET_BANNER}</p>
     <h1>Trade on your local network</h1>
     <p className="lead">Separate buyer and seller profiles, private terms, and an external wallet for every signature and transaction.</p>
     {startup && <p role="status">{startup}</p>}
-    {error && <p className="notice error" role="alert">The operation was refused: <code>{error}</code>. Review the current profile, wallet, and trade state before trying again.</p>}
+    {error === 'PAYMENT_WINDOW_CLOSED' ? <p className="warning" role="alert">{t.paymentWindowClosed}</p>
+      : error === 'PAYMENT_UNVERIFIED' ? <p className="warning" role="alert">{t.paymentUnavailable}</p>
+      : error === 'UNSAFE_PAYMENT_TEXT' ? <p className="warning" role="alert">{t.instructionsHidden}</p>
+      : error === 'NEGOTIATION_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The negotiation ended here. The relay did not confirm delivery, so your peer may still see it as open.</p>
+      : error === 'AD_WITHDRAWAL_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The offer was withdrawn in this session. The relay did not confirm the request. The offer may reappear until it expires.</p>
+      : error === 'AD_UNAVAILABLE' ? <p className="notice error" role="alert">This offer changed or is no longer available. Check the current listing before trying again.</p>
+      : error === 'WRONG_CHAIN' ? <p className="notice error" role="alert"><code>WRONG_CHAIN</code>. Reconnect the original wallet on local chain 31337 and refresh. If a transaction is still marked prepared, wait for more blocks and refresh again before starting a new review.</p>
+      : error === 'APPROVAL_UNVERIFIED' ? <p className="notice error" role="alert">The approval receipt could not be verified. The transaction remains uncertain. Check the original transaction in your wallet history. Do not submit another approval.</p>
+      : error === 'RECEIPT_UNVERIFIED' ? <p className="notice error" role="alert">{t.receiptFailed}</p>
+      : error && <p className="notice error" role="alert">The operation was refused: <code>{error}</code>. Review the current profile, wallet, and trade state before trying again.</p>}
     {snapshot && config && <>
       <section className="localnet-status" aria-label="Current session" data-profile-id={snapshot.profileId ?? ''}>
         <p>Profile: <strong>{unlocked ? 'unlocked' : 'locked'}</strong> · Relay: <span data-testid="relay-state">{snapshot.relay}</span></p>
+        {walletAvailable && <p>Wallet provider: <bdi>{walletName ?? 'Browser default'}</bdi> (unverified)</p>}
         {unlocked && <><p className="helper">Profile <code>{snapshot.profileId}</code><br />Messaging identity <code>{snapshot.publicKey}</code></p>
           <p>Wallet: <code data-testid="wallet-account">{snapshot.wallet?.account ?? 'not connected'}</code></p>
           <div className="actions"><button disabled={busy} onClick={() => { void send({ type: 'wallet.connect' }); }}>Connect wallet</button><button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'refresh' }); }}>Refresh chain and messages</button><button onClick={() => { void send({ type: 'profile.lock' }); }}>Lock profile</button></div></>}
       </section>
-      {!unlocked && <ProfileForms snapshot={snapshot} busy={busy} send={send} />}
+      {!unlocked && <LocalnetWalletPicker disabled={busy || !!startup || !!snapshot.restoreUncertain} onActive={setChoosingWallet} onSelect={selectWallet} />}
+      {!walletAvailable && <p className="notice">No compatible EVM wallet is selected. You can still export a locked profile stored in this browser. Use Find wallets to select one before opening or restoring a profile.</p>}
+      {snapshot.restoredProfileId && <p className="notice" role="status">
+        Backup saved as profile <code>{snapshot.restoredProfileId}</code>. {snapshot.profileId === snapshot.restoredProfileId
+          ? 'Connect your wallet and refresh chain state before acting.'
+          : 'It is locked. Select this ID and unlock it before importing again. If identity linking was interrupted, use Finish an interrupted restore.'}
+      </p>}
+      {!unlocked && walletAvailable && <ProfileForms key={snapshot.profileIds.join(',')} snapshot={snapshot} busy={busy || choosingWallet} send={send} />}
+      {!unlocked && snapshot.profileIds.length > 0 && <LockedBackup profiles={snapshot.profileIds} busy={busy} send={send} />}
       {unlocked && <div key={`private:${snapshot.profileId}`} data-private="localnet-profile">
         {review && <section className="panel localnet-review" role="region" aria-label="Wallet action review">
           <h2>Review: {labels[review.action]}</h2>
-          <dl className="localnet-facts">{review.fields.map((field, index) => <div key={index}><dt>{field.label}</dt><dd className="localnet-preserve">{field.value}</dd></div>)}</dl>
+          {(review.action === 'offer' || review.action === 'accept') && <p className="warning">{t.paymentSafetyReview}</p>}
+          <dl className="localnet-facts">{review.fields.map((field, index) => {
+            const checked = field.label === 'Payment instructions' ? checkDisplayText(field.value) : null;
+            return <div key={index}><dt>{field.label}</dt><dd className="localnet-preserve">
+              {checked?.ok && checked.mixedScript && <span className="notice error" role="alert">{t.mixedScript}</span>}
+              {checked && !checked.ok ? t.instructionsHidden : field.value}
+            </dd></div>;
+          })}</dl>
           <p>{review.walletRequests.length} wallet {review.walletRequests.length === 1 ? 'prompt' : 'prompts'} will follow your confirmation. Check each wallet request against these terms.</p>
           {clock >= review.expiresAtMs && <p role="alert">This review expired. Cancel it and prepare a fresh review.</p>}
-          <div className="actions"><button className="primary" data-testid="review-confirm" disabled={busy || clock >= review.expiresAtMs} onClick={() => { void send({ type: 'review.confirm', reviewId: review.id }); }}>Confirm and open wallet</button><button onClick={() => { void send({ type: 'review.cancel' }); }}>Cancel review</button></div>
+          <ReviewActions key={`${review.action}:${review.id}`} review={review} busy={busy} expired={clock >= review.expiresAtMs} send={send} />
         </section>}
         <Market config={config} snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
         <Sessions snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
         <TradeList snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
       </div>}
-      <BackupPanel key={`backup:${snapshot.profileId ?? 'locked'}`} unlocked={unlocked} busy={busy} send={send} />
+      {walletAvailable && <BackupPanel key={`backup:${snapshot.profileId ?? 'locked'}`} unlocked={unlocked} busy={busy || choosingWallet} send={send} uncertain={!!snapshot.restoreUncertain} />}
+      {unlocked && snapshot.profileId && <LocalBackupVerification key={snapshot.profileId}
+        profileId={snapshot.profileId} busy={busy || !!review} verify={verifyBackup} />}
     </>}
   </main>;
 }
 
 /** Every trade gets its own display-only status card, derived from the session list and the clock at render time. */
 function TradeList({ snapshot, busy, send, now }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send; now?: () => number }) {
-  return <section aria-labelledby="trades-title"><h2 id="trades-title">Your trades</h2>{snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}{snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} status={<LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now} />} />)}</section>;
+  return <section aria-labelledby="trades-title">
+    <h2 id="trades-title">Your trades</h2>
+    {snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}
+    {snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} status={
+      <LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now}
+        renderReceipt={() => <SettlementReceipt trade={trade} busy={busy}
+          check={hash => { void send({ type: 'receipt.check', tradeId: trade.id, hash }); }} />} />
+    } />)}
+  </section>;
 }

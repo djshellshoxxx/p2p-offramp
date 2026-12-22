@@ -1,6 +1,7 @@
 /** Bounded private recovery history. Wallet statements remain inside NIP-59 ciphertext, never in a public session view. */
 import { verifyEventSync, type NostrEvent, type EventLimits } from '../../nostr-crypto/index.ts';
-import { isEvmAddress, isHex64, parseAdAddress } from './messages.ts';
+import { envelopeTags, isEvmAddress, isHex64, LEGACY_EXCHANGE_TOPIC, parseAdAddress } from './messages.ts';
+import type { ExchangeEnvelopeV1 } from './messages.ts';
 import type { Role } from './machine.ts';
 
 export const EXCHANGE_CHECKPOINT_FORMAT = 'p2p-offramp/exchange-checkpoint/v1';
@@ -45,6 +46,18 @@ function data(input: unknown, keys: readonly string[]): Record<string, unknown> 
   }
   return result;
 }
+/** Match the take rumor ID echoed in authenticated history. Completed legacy checkpoints have no request ID. */
+export function checkpointMatchesRequest(session: ExchangeCheckpointSession, nonce: string): boolean {
+  const pairId = `${session.ad}|${session.buyer}`;
+  return session.id === pairId || session.id === `${pairId}|${nonce}`;
+}
+
+/** Authenticate completed history using the topic its checkpoint generation requires. */
+export function checkpointEnvelopeTags(session: ExchangeCheckpointSession,
+  envelope: Pick<ExchangeEnvelopeV1, 'recipient' | 'ad' | 'termsHash'>): string[][] {
+  return session.id === `${session.ad}|${session.buyer}` ? envelopeTags(envelope, LEGACY_EXCHANGE_TOPIC) : envelopeTags(envelope);
+}
+
 /** Strict snapshot before any await. Outer signatures authenticate ciphertext only; restore must check the full history. */
 export function parseExchangeCheckpoint(input: unknown): Readonly<ExchangeCheckpoint> | null {
   try {
@@ -54,11 +67,14 @@ export function parseExchangeCheckpoint(input: unknown): Readonly<ExchangeCheckp
     if (s === null) return null;
     const address = parseAdAddress(s.ad);
     if (address === null || s.orderId !== address.orderId || s.seller !== address.author || !isHex64(s.buyer) || s.buyer === s.seller ||
-        s.id !== `${s.ad}|${s.buyer}` || (s.role !== 'seller' && s.role !== 'buyer') || !isEvmAddress(s.buyerAddress) ||
+        (s.role !== 'seller' && s.role !== 'buyer') || !isEvmAddress(s.buyerAddress) ||
         !seconds(s.adExpiresAtSeconds) || s.adExpiresAtSeconds === 0 || !amount(s.adMin) || !amount(s.adMax) || BigInt(s.adMin) > BigInt(s.adMax) ||
         typeof s.adNetwork !== 'string' || !/^[a-z0-9:_-]{1,64}$/.test(s.adNetwork) ||
         typeof s.adAsset !== 'string' || !/^[A-Za-z0-9:._-]{1,128}$/.test(s.adAsset) ||
         typeof s.adCurrency !== 'string' || !/^[A-Z]{3}$/.test(s.adCurrency) || typeof s.selected !== 'boolean' || (s.role === 'buyer' && s.selected)) return null;
+    const pairId = `${s.ad}|${s.buyer}`;
+    const boundId = typeof s.id === 'string' && s.id.startsWith(`${pairId}|`) && isHex64(s.id.slice(pairId.length + 1));
+    if (s.id !== pairId && !boundId) return null;
     const session: ExchangeCheckpointSession = Object.freeze({ id: s.id as string, role: s.role, ad: s.ad as string, orderId: s.orderId as string,
       seller: s.seller as string, buyer: s.buyer, buyerAddress: s.buyerAddress, adExpiresAtSeconds: s.adExpiresAtSeconds,
       adMin: s.adMin, adMax: s.adMax, adNetwork: s.adNetwork, adAsset: s.adAsset, adCurrency: s.adCurrency, selected: s.selected });

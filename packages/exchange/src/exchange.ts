@@ -1,6 +1,9 @@
 /**
  * Encrypted G16 terms exchange over NIP-17 (kind-14 rumor -> NIP-44 seal -> NIP-59 gift wrap), bound to a G19 advert.
  *
+ * The authenticated take rumor ID identifies the request. Every follow-up echoes this ID in its envelope nonce.
+ * Live traffic uses a distinct authenticated topic so clients without request binding refuse these messages.
+ *
  * Flow: buyer `take` -> seller `offer` (canonical G16 terms bytes) -> buyer local review (domain `reviewTermsBytes`
  * against an injected registry) -> buyer `accept` / `reject`; either side may `cancel` before an accept.
  *
@@ -37,9 +40,9 @@
  * - Refused takes get no reply (the buyer learns nothing and keeps its local `taken` session until it cancels). The app
  *   must call `select` when the seller opens a request, so a slow human answer never loses the session.
  *
- * D1 peer acceptance (Option B, optional `peerAcceptance` ports; see ./peer-acceptance.ts). Without the ports every
- * behavior above, every wire byte and every result is unchanged: a version 2 envelope is MALFORMED and `{revision}` stays a
- * negotiation statement that never yields "accepted by peer". With the ports the exchange runs in D1 mode:
+ * D1 peer acceptance (Option B, optional `peerAcceptance` ports; see ./peer-acceptance.ts). Without the ports
+ * a version 2 envelope is MALFORMED and `{revision}` stays a negotiation statement that never yields "accepted by peer".
+ * With the ports the exchange runs in D1 mode:
  * - terms-offer and terms-accept travel only as version 2 envelopes carrying the sender's two wallet signatures. A
  *   version 1 offer or accept is refused (DOWNGRADE) in both directions; take-request, terms-reject and cancel stay v1.
  * - A statement is verified (injected verifier: registry-derived domain, account class from pinned code, both
@@ -65,7 +68,7 @@ import type { OrderBook } from '../../relay/index.ts';
 import { transition } from './machine.ts';
 import type { Role, SessionState } from './machine.ts';
 import {
-  adAddress, adBookKey, encodeEnvelope, envelopeTags, isEvmAddress, isHex64, MAX_ENVELOPE_BYTES, MAX_FUTURE_SKEW_SECONDS,
+  adAddress, adBookKey, CANCEL_REASONS, REJECT_REASONS, encodeEnvelope, envelopeTags, isEvmAddress, isHex64, MAX_ENVELOPE_BYTES, MAX_FUTURE_SKEW_SECONDS,
   MAX_MESSAGE_LIFETIME_SECONDS, MAX_OFFER_TERMS_BYTES, parseAdAddress, parseEnvelope,
 } from './messages.ts';
 import type { CancelReason, ExchangeEnvelopeV1, MessageType, RejectReason } from './messages.ts';
@@ -77,7 +80,7 @@ import type {
   ExchangeEnvelopeV2, PeerAcceptanceBinding, PeerAcceptanceCode, PeerAcceptanceOptions, PeerAcceptanceRoleView, PeerAcceptanceState,
   PeerAcceptanceStatus, PeerAcceptanceWire, PeerReplayScope, PeerVerifiedEvidence,
 } from './peer-acceptance.ts';
-import { EXCHANGE_CHECKPOINT_FORMAT, parseExchangeCheckpoint } from './checkpoint.ts';
+import { checkpointEnvelopeTags, checkpointMatchesRequest, EXCHANGE_CHECKPOINT_FORMAT, parseExchangeCheckpoint } from './checkpoint.ts';
 import type { ExchangeCheckpoint, ExchangeCheckpointMessage, ExchangeCheckpointSession } from './checkpoint.ts';
 
 export type ExchangeCode =
@@ -122,7 +125,7 @@ export interface ExchangeOptions {
   readonly maxIntakeSessionsPerAd?: number;
   /** Replay ids remembered in total. Only operations that open a session (take) are refused when it is full. */
   readonly maxSeenMessages?: number;
-  /** Replay ids remembered per session (ad + buyer key), so one peer cannot exhaust the shared memory. Clamped to maxSeenMessages. */
+  /** Replay ids remembered per advert and buyer, so one peer cannot exhaust the shared memory. Clamped to maxSeenMessages. */
   readonly maxSeenMessagesPerSession?: number;
   readonly messageTtlSeconds?: number;
   /** D1 Option B ports, injected by composition (this package never imports a wallet). Absent: version 1 only. */
@@ -130,6 +133,8 @@ export interface ExchangeOptions {
 }
 export interface SessionView {
   readonly id: string; readonly role: Role; readonly ad: string; readonly orderId: string; readonly seller: string; readonly buyer: string;
+  /** Authenticated take rumor ID, null for completed legacy recovery history. */
+  readonly requestId: string | null;
   readonly buyerAddress: string; readonly state: SessionState; readonly adExpiresAtSeconds: number;
   /** Seller side only: the seller pinned this `taken` session with `select`, so new intake can never displace it. */
   readonly selected: boolean;
@@ -196,6 +201,8 @@ export interface TermsExchange {
 }
 
 interface Session {
+  readonly requestId: string | null;
+  readonly pairId: string;
   readonly id: string; readonly role: Role; readonly ad: string; readonly orderId: string; readonly seller: string; readonly buyer: string;
   readonly buyerAddress: string; readonly adExpires: number; readonly adMin: bigint; readonly adMax: bigint;
   /** The signed advert's network, asset and fiat currency; reviewed terms must name exactly these. */
@@ -233,7 +240,8 @@ function peerBad(code: unknown, reason?: unknown): { ok: false; code: ExchangeCo
 const UINT64_DECIMAL = /^[1-9][0-9]{0,19}$/;
 const toHex = (bytes: Uint8Array): string => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.byteLength === b.byteLength && a.every((byte, index) => byte === b[index]);
-export const sessionIdFor = (ad: string, buyer: string): string => `${ad}|${buyer}`;
+export const sessionIdFor = (ad: string, buyer: string, requestId?: string): string =>
+  requestId === undefined ? `${ad}|${buyer}` : `${ad}|${buyer}|${requestId}`;
 
 export function createTermsExchange(options: ExchangeOptions): TermsExchange {
   const { provider, selfPublicKey: self, registry } = options;
@@ -255,9 +263,8 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
   // Insertion order is admission order: the first evictable intake session found is the least recently admitted.
   const sessions = new Map<string, Session>();
   /**
-   * session id (ad|buyer key) -> rumor id -> message expiry. Only expired entries are ever removed, and a session leaves
-   * `sessions` only when its map holds no unexpired entry, so a live replay is always recognised and every retained id
-   * belongs to a held session. Each session's memory is bounded on its own; the total bound only refuses opening new
+   * Pair ID (ad|buyer key) -> rumor ID -> expiry. The pair keeps its replay IDs during request replacement and loses
+   * its last session only when they have expired. Replay memory is bounded per pair. The total bound only refuses opening new
    * sessions, never messages of sessions that are already live.
    */
   const seen = new Map<string, Map<string, number>>();
@@ -272,10 +279,9 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
 
   const clock = (): number | null => { try { const value = options.now(); return Number.isSafeInteger(value) && value >= 0 ? value : null; } catch { return null; } };
   const view = (s: Session): SessionView => {
-    const base = { id: s.id, role: s.role, ad: s.ad, orderId: s.orderId, seller: s.seller, buyer: s.buyer, buyerAddress: s.buyerAddress,
+    const base = { id: s.id, requestId: s.requestId, role: s.role, ad: s.ad, orderId: s.orderId, seller: s.seller, buyer: s.buyer, buyerAddress: s.buyerAddress,
       state: s.state, adExpiresAtSeconds: s.adExpires, selected: s.selected,
       terms: s.terms === null ? null : Object.freeze({ hash: s.terms.hash, bytes: new Uint8Array(s.terms.bytes), reviewed: s.terms.reviewed }) };
-    // Version 1 views keep their exact shape; only D1 mode adds the recorded-statement flags.
     return Object.freeze(s.peer === null ? base : { ...base, acceptance: Object.freeze({ sellerRecorded: s.peer.seller !== null,
       buyerRecorded: s.peer.buyer !== null, recheckRequired: true as const }) });
   };
@@ -292,7 +298,7 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
     ids.set(rumorId, expiry);
   }
   /** After `sweep`: the session still carries a replay obligation. */
-  const holdsReplay = (s: Session): boolean => (seen.get(s.id)?.size ?? 0) > 0;
+  const holdsReplay = (s: Session): boolean => (seen.get(s.pairId)?.size ?? 0) > 0;
   /** Finished from this side's view: it can be replaced by a new take from the same pair. */
   const finished = (s: Session, now: number): boolean => s.state === 'cancelled' || s.state === 'rejected' || now >= s.adExpires;
   /** Untrusted intake: opened by an anonymous peer, not selected and not answered (no terms), tombstones included. */
@@ -305,40 +311,46 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
     for (const [id, s] of sessions) if (finished(s, now) && s.pins === 0 && !holdsReplay(s)) sessions.delete(id);
   }
   /** `opening`: the message would create a session; only then does the shared total apply. */
-  function replayError(sessionId: string, id: string | null, now: number, opening: boolean): ExchangeCode | null {
+  function replayError(pairId: string, id: string | null, now: number, opening: boolean): ExchangeCode | null {
     // Capacity is checked again immediately before each synchronous state commit.
     // Concurrent crypto/review completions cannot overbook or evict live replay ids.
     sweep(now);
-    const ids = seen.get(sessionId);
+    const ids = seen.get(pairId);
     if (id !== null && ids?.has(id) === true) return 'DUPLICATE';
     if ((ids?.size ?? 0) >= maxSeenPerSession) return 'LIMIT_EXCEEDED';
     return opening && seenEntries >= maxSeen ? 'LIMIT_EXCEEDED' : null;
+  }
+  /** A pair may hold only one live request. Unanswered intake cannot renew its replay window by re-taking. */
+  function canOpen(pairId: string, id: string | null, now: number): boolean {
+    for (const s of sessions.values()) {
+      if (s.pairId !== pairId) continue;
+      if (s.id === id || !finished(s, now) || (untrusted(s) && holdsReplay(s))) return false;
+    }
+    return true;
   }
   function readyToCommit(s: Session, expectedState: SessionState | null, id: string, expires: number, acceptBefore?: string): ExchangeResult<number> {
     if (closed) return bad('CLOSED');
     const now = clock();
     if (now === null) return bad('INVALID_INPUT');
     if (closed) return bad('CLOSED');
-    const current = sessions.get(s.id);
-    if (expectedState === null) {
-      if (current !== undefined && current.state !== 'cancelled' && current.state !== 'rejected' && now < current.adExpires) return bad('OUT_OF_ORDER');
-    } else if (current !== s || s.state !== expectedState) return bad('OUT_OF_ORDER');
+    if (expectedState !== null && (sessions.get(s.id) !== s || s.state !== expectedState)) return bad('OUT_OF_ORDER');
     if (now >= s.adExpires) return bad('AD_EXPIRED');
     if (now >= expires || (acceptBefore !== undefined && BigInt(acceptBefore) <= BigInt(now))) return bad('EXPIRED');
-    const replay = replayError(s.id, id, now, expectedState === null); if (replay !== null) return bad(replay);
+    const replay = replayError(s.pairId, id, now, expectedState === null); if (replay !== null) return bad(replay);
+    if (expectedState === null && !canOpen(s.pairId, s.id, now)) return bad('OUT_OF_ORDER');
     return { ok: true, value: now };
   }
   /**
-   * Admit `s` atomically, replacing a finished session of the same pair (whose replay ids stay with the pair). Caps:
+   * Admit `s` atomically, transferring the slot and retaining the pair's replay obligations. Caps:
    * per advert, in total, and for untrusted intake. Only evictable intake is displaced, oldest first and from the same
    * advert when that advert is the full one. Synchronous, so concurrent completions cannot overbook. Nothing changes
    * (beyond dropping already-dead tombstones) unless admission succeeds.
    */
   function admit(s: Session, now: number): boolean {
-    const previous = sessions.get(s.id);
-    if (previous !== undefined && !finished(previous, now)) return false;
     const victims = new Set<string>();
-    const held = (other: Session): boolean => other.id !== s.id && !victims.has(other.id);
+    // Keep one intake or negotiation slot per pair. A replaced request's replay ids remain charged against that pair.
+    const previous = [...sessions.values()].find(other => other.pairId === s.pairId && other.requestId !== null);
+    const held = (other: Session): boolean => other !== previous && !victims.has(other.id);
     const count = (filter: (other: Session) => boolean): number => { let n = 0; for (const other of sessions.values()) if (held(other) && filter(other)) n++; return n; };
     const adFull = (): boolean => count(other => other.ad === s.ad) >= maxPerAd ||
       (untrusted(s) && count(other => other.ad === s.ad && untrusted(other)) >= maxIntakePerAd);
@@ -352,8 +364,8 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       victims.add(victim.id);
     }
     for (const id of victims) sessions.delete(id);
-    // Re-insert so admission order stays insertion order.
-    sessions.delete(s.id); sessions.set(s.id, s); return true;
+    if (previous !== undefined) sessions.delete(previous.id);
+    sessions.set(s.id, s); return true;
   }
 
   /** Local review plus every binding of the terms to this session; shared by seller (before offering) and buyer (on receipt). */
@@ -390,15 +402,16 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       const recipient = s.role === 'seller' ? s.buyer : s.seller;
       const expires = Math.min(now + ttl, s.adExpires);
       if (expires <= now) return bad('AD_EXPIRED');
-      const nonce = new Uint8Array(32); globalThis.crypto.getRandomValues(nonce);
+      const nonce = type === 'take-request' ? toHex(globalThis.crypto.getRandomValues(new Uint8Array(32))) : s.requestId;
+      if (nonce === null) return bad('OUT_OF_ORDER');
       let envelope: ExchangeEnvelopeV1 | ExchangeEnvelopeV2, content: string;
       if (acceptance === undefined) {
-        const v1: ExchangeEnvelopeV1 = { v: 1, type, ad: s.ad, orderId: s.orderId, sender: self, recipient, nonce: toHex(nonce), expiresAtSeconds: String(expires), termsHash, body };
+        const v1: ExchangeEnvelopeV1 = { v: 1, type, ad: s.ad, orderId: s.orderId, sender: self, recipient, nonce, expiresAtSeconds: String(expires), termsHash, body };
         envelope = v1; content = encodeEnvelope(v1);
       } else {
         if ((type !== 'terms-offer' && type !== 'terms-accept') || termsHash === null) return bad('INVALID_INPUT');
         const peerBody = type === 'terms-offer' ? { terms: body.terms as string, acceptance } : { revision: body.revision as string, acceptance };
-        const v2: ExchangeEnvelopeV2 = { v: 2, type, ad: s.ad, orderId: s.orderId, sender: self, recipient, nonce: toHex(nonce), expiresAtSeconds: String(expires), termsHash, body: peerBody };
+        const v2: ExchangeEnvelopeV2 = { v: 2, type, ad: s.ad, orderId: s.orderId, sender: self, recipient, nonce, expiresAtSeconds: String(expires), termsHash, body: peerBody };
         content = encodeEnvelopeV2(v2);
         if (new TextEncoder().encode(content).byteLength > MAX_ENVELOPE_BYTES) return bad('LIMIT_EXCEEDED');
         // What a D1 peer will parse is exactly what was verified locally; anything else is never sent.
@@ -416,7 +429,7 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
     } catch { return bad('INVALID_INPUT'); }
   }
   const sent = (s: Session, type: MessageType, built: { rumorId: string; recipientWrap: NostrEvent; selfWrap: NostrEvent }, expires: string): SentMessage => {
-    remember(s.id, built.rumorId, Number(expires));
+    remember(s.pairId, built.rumorId, Number(expires));
     return Object.freeze({ sessionId: s.id, rumorId: built.rumorId, type, state: s.state, recipientWrap: built.recipientWrap, selfWrap: built.selfWrap });
   };
   /** Common precondition for local sends: open exchange, valid clock, known live session in the role the call requires. */
@@ -566,8 +579,19 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
     const captured = parseExchangeCheckpoint(input);
     if (captured === null) return bad('INVALID_INPUT');
     const saved = captured.session, localKey = saved.role === 'seller' ? saved.seller : saved.buyer;
+    const pairId = sessionIdFor(saved.ad, saved.buyer);
+    const requestId = saved.id === pairId ? null : saved.id.slice(pairId.length + 1);
+    const sibling = (): Session | undefined => requestId === null ? undefined : [...sessions.values()].find(session =>
+      session.pairId === pairId && session.requestId !== null && session.id !== saved.id);
+    const conflicts = (now: number): boolean => {
+      const other = sibling();
+      return other !== undefined && (other.pins > 0 || other.verifying === true || (!finished(other, now) && !evictable(other)));
+    };
     if (localKey !== self) return bad('WRONG_SIGNER');
     if (pendingRestores.has(saved.id)) return bad('BUSY');
+    const startingAt = clock(); if (startingAt === null) return bad('INVALID_INPUT');
+    sweep(startingAt);
+    if (conflicts(startingAt)) return bad('OUT_OF_ORDER');
     const previous = sessions.get(saved.id);
     // Relay reconnect can redeliver the original take before the user resumes. It carries no competing terms;
     // the full durable history still has to pass every check below before replacing this compatible placeholder.
@@ -582,13 +606,14 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       }
     }
     const previousState = previous?.state, previousTerms = previous?.terms;
-    const room = (): boolean => previous !== undefined || (sessions.size < maxSessions &&
+    const room = (): boolean => previous !== undefined || sibling() !== undefined || (sessions.size < maxSessions &&
       [...sessions.values()].filter(session => session.ad === saved.ad).length < maxPerAd);
     const reservations = [...pendingRestores.values()].filter(item => item.opening);
-    if (previous === undefined && (!room() || sessions.size + reservations.length >= maxSessions ||
+    const opening = previous === undefined && sibling() === undefined;
+    if (opening && (!room() || sessions.size + reservations.length >= maxSessions ||
         [...sessions.values()].filter(session => session.ad === saved.ad).length + reservations.filter(item => item.ad === saved.ad).length >= maxPerAd)) return bad('LIMIT_EXCEEDED');
     const token = Symbol();
-    pendingRestores.set(saved.id, { token, ad: saved.ad, opening: previous === undefined });
+    pendingRestores.set(saved.id, { token, ad: saved.ad, opening });
     if (previous) previous.verifying = true;
     const key = new Uint8Array(secret);
     const gate = (): ExchangeResult<number> => {
@@ -597,12 +622,14 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       if (pendingRestores.get(saved.id)?.token !== token || sessions.get(saved.id) !== previous ||
           previous?.state !== previousState || previous?.terms !== previousTerms) return bad('OUT_OF_ORDER');
       if (previous && withdrawnLocally(previous)) return peerBad('TOMBSTONED');
-      const now = clock(); return now === null ? bad('INVALID_INPUT') : { ok: true, value: now };
+      const now = clock(); if (now === null) return bad('INVALID_INPUT');
+      sweep(now);
+      return conflicts(now) ? bad('OUT_OF_ORDER') : { ok: true, value: now };
     };
     try {
       if (await provider.publicKey(key) !== self) return bad('WRONG_SIGNER');
       let ready = gate(); if (!ready.ok) return ready;
-      const s: Session = { id: saved.id, role: saved.role, ad: saved.ad, orderId: saved.orderId, seller: saved.seller, buyer: saved.buyer,
+      const s: Session = { id: saved.id, pairId, requestId, role: saved.role, ad: saved.ad, orderId: saved.orderId, seller: saved.seller, buyer: saved.buyer,
         buyerAddress: saved.buyerAddress, adExpires: saved.adExpiresAtSeconds, adMin: BigInt(saved.adMin), adMax: BigInt(saved.adMax),
         adNetwork: saved.adNetwork, adAsset: saved.adAsset, adCurrency: saved.adCurrency, state: 'accepted', terms: null,
         selected: saved.selected, pins: 0, peer: { seller: null, buyer: null }, history: { offer: captured.history[0]!, accept: captured.history[1]! } };
@@ -613,9 +640,9 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
         ready = gate(); if (!ready.ok) return ready;
         const rumor = opened.rumor, env = parseEnvelopeV2(rumor.content);
         if (env === null || rumor.kind !== KIND_PRIVATE_DIRECT_MESSAGE || env.type !== item.type || env.sender !== rumor.pubkey ||
-            env.ad !== s.ad || env.orderId !== s.orderId ||
+            env.ad !== s.ad || env.orderId !== s.orderId || !checkpointMatchesRequest(saved, env.nonce) ||
             env.sender !== (item.type === 'terms-offer' ? s.seller : s.buyer) || env.recipient !== (item.type === 'terms-offer' ? s.buyer : s.seller)) return bad('MALFORMED');
-        const tags = envelopeTags(env);
+        const tags = checkpointEnvelopeTags(saved, env);
         if (rumor.tags.length !== tags.length || rumor.tags.some((tag, index) => tag.length !== 2 || tag[0] !== tags[index]![0] || tag[1] !== tags[index]![1])) return bad('MALFORMED');
         const expires = Number(env.expiresAtSeconds), admittedAt = item.admittedAtSeconds;
         // An expired transport envelope is usable only as previously admitted history, never as a new arrival.
@@ -663,10 +690,12 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       if (!room()) return bad('LIMIT_EXCEEDED');
       const restoredAt = ready.value;
       sweep(restoredAt);
-      const ids = seen.get(s.id), live = history.filter(item => item.expires > restoredAt && !ids?.has(item.rumorId));
+      const ids = seen.get(s.pairId), live = history.filter(item => item.expires > restoredAt && !ids?.has(item.rumorId));
       if ((ids?.size ?? 0) + live.length > maxSeenPerSession || seenEntries + live.length > maxSeen) return bad('LIMIT_EXCEEDED');
+      const staleSibling = sibling();
+      if (staleSibling !== undefined) sessions.delete(staleSibling.id);
       sessions.set(s.id, s);
-      for (const item of live) remember(s.id, item.rumorId, item.expires);
+      for (const item of live) remember(s.pairId, item.rumorId, item.expires);
       return { ok: true, value: view(s) };
     } catch {
       const ready = gate(); return ready.ok ? bad('WRAP_INVALID') : ready;
@@ -708,26 +737,28 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       const address = adAddress(author, ad.orderId);
       const expiresAt = Number(ad.expiresAtSeconds);
       if (now >= expiresAt) return bad('AD_EXPIRED');
-      const s: Session = { id: sessionIdFor(address, self), role: 'buyer', ad: address, orderId: ad.orderId, seller: author, buyer: self, buyerAddress, adExpires: expiresAt,
+      const pairId = sessionIdFor(address, self);
+      const draft: Session = { id: pairId, pairId, requestId: null, role: 'buyer', ad: address, orderId: ad.orderId, seller: author, buyer: self, buyerAddress, adExpires: expiresAt,
         adMin: BigInt(ad.amountMin), adMax: BigInt(ad.amountMax), adNetwork: ad.networkId, adAsset: ad.assetId, adCurrency: ad.currency, state: 'taken', terms: null, selected: false, pins: 0,
         peer: d1 === null ? null : { seller: null, buyer: null } };
-      const replay = replayError(s.id, null, now, true); if (replay !== null) return bad(replay);
-      const previous = sessions.get(s.id);
-      if (previous !== undefined && previous.state !== 'cancelled' && previous.state !== 'rejected' && now < previous.adExpires) return bad('OUT_OF_ORDER');
-      if (!pendingTakes.has(s.id) && pendingTakes.size >= maxSessions) return bad('LIMIT_EXCEEDED');
+      const replay = replayError(pairId, null, now, true); if (replay !== null) return bad(replay);
+      if (!canOpen(pairId, null, now)) return bad('OUT_OF_ORDER');
+      if (!pendingTakes.has(pairId) && pendingTakes.size >= maxSessions) return bad('LIMIT_EXCEEDED');
       const generation = Symbol();
-      pendingTakes.set(s.id, generation);
+      pendingTakes.set(pairId, generation);
       try {
-        const built = await build(s, 'take-request', { buyerAddress, buyerMessagingKey: self }, null, secret);
+        const built = await build(draft, 'take-request', { buyerAddress, buyerMessagingKey: self }, null, secret);
         if (closed) return bad('CLOSED');
         if (!built.ok) return built;
-        if (pendingTakes.get(s.id) !== generation) return bad('OUT_OF_ORDER');
+        if (pendingTakes.get(pairId) !== generation) return bad('OUT_OF_ORDER');
+        const requestId = built.value.rumorId;
+        const s: Session = { ...draft, id: sessionIdFor(address, self, requestId), requestId };
         const ready = readyToCommit(s, null, built.value.rumorId, Number(built.value.envelope.expiresAtSeconds));
         if (!ready.ok) return ready;
         if (!admit(s, ready.value)) return bad('LIMIT_EXCEEDED');
         return { ok: true, value: sent(s, 'take-request', built.value, built.value.envelope.expiresAtSeconds) };
       } finally {
-        if (pendingTakes.get(s.id) === generation) pendingTakes.delete(s.id);
+        if (pendingTakes.get(pairId) === generation) pendingTakes.delete(pairId);
       }
     },
 
@@ -738,7 +769,7 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       const s = live.value;
       if (!(termsBytes instanceof Uint8Array)) return bad('INVALID_INPUT');
       if (transition(s.state, 'terms-offer', 'seller') === null) return bad('OUT_OF_ORDER');
-      const replay = replayError(s.id, null, now!, false); if (replay !== null) return bad(replay);
+      const replay = replayError(s.pairId, null, now!, false); if (replay !== null) return bad(replay);
       if (termsBytes.byteLength === 0 || termsBytes.byteLength > MAX_OFFER_TERMS_BYTES) return bad('LIMIT_EXCEEDED');
       const copy = new Uint8Array(termsBytes);
       // An offer being prepared is progress: new intake cannot displace the session while review and signing run.
@@ -768,7 +799,7 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       // The acceptance covers exactly the bytes that passed local review; anything else is refused before signing.
       if (!sameBytes(s.terms.bytes, termsBytes)) return bad('TERMS_MISMATCH');
       if (BigInt(s.terms.reviewed.acceptBeforeSeconds) <= BigInt(now!)) return bad('EXPIRED');
-      const replay = replayError(s.id, null, now!, false); if (replay !== null) return bad(replay);
+      const replay = replayError(s.pairId, null, now!, false); if (replay !== null) return bad(replay);
       const { hash, reviewed } = s.terms;
       const built = await build(s, 'terms-accept', { revision: reviewed.revision }, hash, secret);
       if (closed) return bad('CLOSED');
@@ -780,10 +811,11 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
     },
 
     async reject(sessionId, reason, secret) {
+      if (!REJECT_REASONS.includes(reason)) return bad('INVALID_INPUT');
       const now = clock(); const live = liveSession(sessionId, 'buyer', now); if (!live.ok) return live;
       const s = live.value;
       if (transition(s.state, 'terms-reject', 'buyer') === null || s.terms === null) return bad('OUT_OF_ORDER');
-      const replay = replayError(s.id, null, now!, false); if (replay !== null) return bad(replay);
+      const replay = replayError(s.pairId, null, now!, false); if (replay !== null) return bad(replay);
       const built = await build(s, 'terms-reject', { reason }, s.terms.hash, secret);
       if (closed) return bad('CLOSED');
       if (!built.ok) return built;
@@ -801,12 +833,13 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
 
     async cancel(sessionId, reason, secret) {
       if (closed) return bad('CLOSED');
+      if (!CANCEL_REASONS.includes(reason)) return bad('INVALID_INPUT');
       const now = clock(); const s = sessions.get(sessionId);
       if (now === null) return bad('INVALID_INPUT');
       if (s === undefined) return bad('UNKNOWN_SESSION');
       if (now >= s.adExpires) return bad('AD_EXPIRED');
       if (transition(s.state, 'cancel', s.role) === null) return bad('OUT_OF_ORDER');
-      const replay = replayError(s.id, null, now, false); if (replay !== null) return bad(replay);
+      const replay = replayError(s.pairId, null, now, false); if (replay !== null) return bad(replay);
       const expectedState = s.state;
       s.pins++;
       try {
@@ -859,7 +892,7 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       if (!(termsBytes instanceof Uint8Array)) return bad('INVALID_INPUT');
       const wire = parsePeerAcceptanceWire(acceptance); if (wire === null) return bad('INVALID_INPUT');
       if (transition(s.state, 'terms-offer', 'seller') === null) return bad('OUT_OF_ORDER');
-      const replay = replayError(s.id, null, now!, false); if (replay !== null) return bad(replay);
+      const replay = replayError(s.pairId, null, now!, false); if (replay !== null) return bad(replay);
       if (termsBytes.byteLength === 0 || termsBytes.byteLength > MAX_OFFER_TERMS_BYTES) return bad('LIMIT_EXCEEDED');
       const copy = new Uint8Array(termsBytes);
       s.pins++;
@@ -903,7 +936,7 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       if (transition(s.state, 'terms-accept', 'buyer') === null || s.terms === null) return bad('OUT_OF_ORDER');
       if (!sameBytes(s.terms.bytes, termsBytes)) return bad('TERMS_MISMATCH');
       if (BigInt(s.terms.reviewed.acceptBeforeSeconds) <= BigInt(now!)) return bad('EXPIRED');
-      const replay = replayError(s.id, null, now!, false); if (replay !== null) return bad(replay);
+      const replay = replayError(s.pairId, null, now!, false); if (replay !== null) return bad(replay);
       const terms = s.terms, { hash, reviewed } = terms;
       const seller = s.peer!.seller;
       if (seller === null) return bad('OUT_OF_ORDER');
@@ -1022,15 +1055,15 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       // The cap uses at least the protocol default TTL so a locally shortened TTL never refuses default-TTL peers.
       if (iAmSeller && expires > now + Math.max(ttl, EXCHANGE_LIMITS.defaultMessageTtlSeconds) + MAX_FUTURE_SKEW_SECONDS) return bad('MALFORMED');
       const buyerKey = iAmSeller ? from : self;
-      const id = sessionIdFor(env.ad, buyerKey);
-      const replay = replayError(id, rumor.id, now, env.type === 'take-request'); if (replay !== null) return bad(replay);
+      const pairId = sessionIdFor(env.ad, buyerKey);
+      const requestId = env.type === 'take-request' ? rumor.id : env.nonce;
+      const id = sessionIdFor(env.ad, buyerKey, requestId);
+      const replay = replayError(pairId, rumor.id, now, env.type === 'take-request'); if (replay !== null) return bad(replay);
 
       const session = sessions.get(id);
       if (env.type === 'take-request') {
         if (!iAmSeller || from === seller) return bad('NOT_SELLER');
-        if (session !== undefined && session.state !== 'cancelled' && session.state !== 'rejected' && now < session.adExpires) return bad('OUT_OF_ORDER');
-        // No self-refresh: an unanswered tombstone keeps its slot until its replay ids expire (replayError swept them).
-        if (session !== undefined && untrusted(session) && holdsReplay(session)) return bad('OUT_OF_ORDER');
+        if (!canOpen(pairId, id, now)) return bad('OUT_OF_ORDER');
         const found = options.ads.revalidate(adBookKey(seller, address.orderId));
         if (!found.ok) return bad(found.reason === 'expired' ? 'AD_EXPIRED' : 'AD_UNAVAILABLE');
         const { ad, author } = found.ad;
@@ -1038,12 +1071,12 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
         const adExpires = Number(ad.expiresAtSeconds);
         if (now >= adExpires) return bad('AD_EXPIRED');
         if (expires > adExpires) return bad('MALFORMED');
-        const fresh: Session = { id, role: 'seller', ad: env.ad, orderId: address.orderId, seller, buyer: from, buyerAddress: body.buyerAddress as string, adExpires,
+        const fresh: Session = { id, pairId, requestId, role: 'seller', ad: env.ad, orderId: address.orderId, seller, buyer: from, buyerAddress: body.buyerAddress as string, adExpires,
           adMin: BigInt(ad.amountMin), adMax: BigInt(ad.amountMax), adNetwork: ad.networkId, adAsset: ad.assetId, adCurrency: ad.currency, state: 'taken', terms: null, selected: false, pins: 0,
           peer: d1 === null ? null : { seller: null, buyer: null } };
         const ready = readyToCommit(fresh, null, rumor.id, expires); if (!ready.ok) return ready;
         if (!admit(fresh, ready.value)) return bad('LIMIT_EXCEEDED');
-        remember(id, rumor.id, expires);
+        remember(pairId, rumor.id, expires);
         return { ok: true, value: Object.freeze({ sessionId: id, rumorId: rumor.id, type: env.type, from, state: fresh.state, termsHash: null, reviewed: null }) };
       }
 
@@ -1104,9 +1137,9 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
               if (session.history) session.history.accept = Object.freeze({ type: 'terms-accept', admittedAtSeconds: still.value, wrap: receivedWrap });
             }
           }
-        } else if (session.terms !== null && env.termsHash !== null && env.termsHash !== session.terms.hash) return bad('HASH_MISMATCH');
-        else if (session.terms === null && env.termsHash !== null) return bad('HASH_MISMATCH');
-        else {
+        } else {
+          // Even on this exact request, a pre-offer cancellation cannot tombstone reviewed terms.
+          if (env.termsHash !== (session.terms?.hash ?? null)) return bad('HASH_MISMATCH');
           const ready = readyToCommit(session, expectedState, rumor.id, expires); if (!ready.ok) return ready;
           if (d1 !== null && session.terms !== null) {
             // An authenticated cancel of reviewed terms is durably tombstoned before the session changes.
@@ -1116,7 +1149,7 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
         }
 
         session.state = transition(session.state, env.type, senderRole)!;
-        remember(id, rumor.id, expires);
+        remember(pairId, rumor.id, expires);
         const result = { sessionId: id, rumorId: rumor.id, type: env.type, from, state: session.state, termsHash: env.termsHash, reviewed };
         return { ok: true, value: Object.freeze(statement === null ? result : { ...result, acceptance: roleView(session, statement.evidence, now) }) };
       };
