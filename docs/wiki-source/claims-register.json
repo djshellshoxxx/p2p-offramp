@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "sourceCommit": "d39e36a9d21b722277df3467d1df1ca0a936d9ab",
+  "sourceCommit": "84323b56b8258decff3c7e6649383ccbe0246387",
   "reviewers": [],
   "approvedRelease": null,
   "claims": [
@@ -132,7 +132,7 @@
   ],
   "copySource": {
     "path": "apps/web/src/ui/locale/en.ts",
-    "sha256": "88ba56b7b0634cde96d66e2a3d4c49fdeb69e4a1c404a2ef43192121eff44c28"
+    "sha256": "971308f406044b05c4f42e389a7b8c7908834fb29461771ca07f22c0753692be"
   },
   "copyKeys": [
     {
