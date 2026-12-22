@@ -62,13 +62,150 @@ function selectedAccount(value: unknown): string | null {
     return ADDRESS.test(account) && !/^0x0{40}$/.test(account) ? account : null;
   } catch { return null; }
 }
+
+/** Use intrinsic native signal operations rather than caller-supplied property hooks. */
+const reflectApply = Reflect.apply;
+const objectCreate = Object.create;
+const objectAssign = Object.assign;
+const defineProperty = Object.defineProperty;
+const getPrototypeOf = Object.getPrototypeOf;
+const objectFreeze = Object.freeze;
+const nullProto = <T extends object>(props: T): T => objectAssign(objectCreate(null), props);
+const AbortControllerCtor = AbortController;
+const AbortSignalCtor = AbortSignal;
+const AbortSignalProto = AbortSignalCtor.prototype;
+const nativeSignalAny = typeof AbortSignalCtor.any === 'function' ? AbortSignalCtor.any : undefined;
+const nativeAborted = Object.getOwnPropertyDescriptor(AbortSignalProto, 'aborted')?.get;
+const nativeControllerSignal = Object.getOwnPropertyDescriptor(AbortControllerCtor.prototype, 'signal')?.get;
+const nativeAbort = AbortControllerCtor.prototype.abort;
+const nativeAddAbort = EventTarget.prototype.addEventListener;
+const nativeRemoveAbort = EventTarget.prototype.removeEventListener;
+const nativeDispatchEvent = EventTarget.prototype.dispatchEvent;
+const nativeIteratorSymbol = Symbol.iterator;
+const nativeArrayIterator = Array.prototype[Symbol.iterator];
+const PromiseCtor = Promise;
+const nativePromiseRace = PromiseCtor.race;
+const racePromises = <T>(items: Promise<T>[]): Promise<T> => {
+  defineProperty(items, nativeIteratorSymbol, nullProto({ value: nativeArrayIterator, configurable: true }));
+  return reflectApply(nativePromiseRace, PromiseCtor, [items]) as Promise<T>;
+};
+const ONCE_OPTIONS: AddEventListenerOptions = objectFreeze(nullProto({ once: true }));
+const shieldSignal = (signal: AbortSignal): void => {
+  defineProperty(signal, 'aborted', nullProto({
+    get: () => reflectApply(nativeAborted!, signal, []),
+    configurable: false,
+  }));
+  defineProperty(signal, 'constructor', nullProto({
+    value: AbortSignalCtor,
+    configurable: false,
+  }));
+  defineProperty(signal, 'dispatchEvent', nullProto({
+    value: nativeDispatchEvent,
+    configurable: false,
+  }));
+};
+
+interface IsolatedAbortSignal {
+  readonly signal: AbortSignal | undefined;
+  readonly isAborted: () => boolean;
+  readonly setOnAbort: (cb: () => void) => void;
+  readonly close: () => void;
+}
+function isolateAbortSignal(untrusted: AbortSignal | undefined): IsolatedAbortSignal | null {
+  if (untrusted === undefined) return { signal: undefined, isAborted: () => false, setOnAbort: () => {}, close: () => {} };
+  if (typeof untrusted !== 'object' || untrusted === null || !nativeSignalAny || !nativeAborted || !nativeControllerSignal) return null;
+  let wrapped: AbortSignal;
+  try {
+    const signals: AbortSignal[] = [untrusted];
+    defineProperty(signals, nativeIteratorSymbol, nullProto({ value: nativeArrayIterator, configurable: true }));
+    wrapped = reflectApply(nativeSignalAny, AbortSignalCtor, [signals]);
+    if (getPrototypeOf(untrusted) !== AbortSignalProto) return null;
+  } catch {
+    return null;
+  }
+  const owned = new AbortControllerCtor();
+  let privateSignal: AbortSignal;
+  try {
+    privateSignal = reflectApply(nativeControllerSignal, owned, []);
+    shieldSignal(wrapped);
+    shieldSignal(privateSignal);
+  } catch {
+    return null;
+  }
+  let abortedFlag = false;
+  let directOnAbort: (() => void) | undefined;
+  const stop = () => {
+    abortedFlag = true;
+    try { reflectApply(nativeAbort, owned, []); } catch {}
+    const cb = directOnAbort;
+    directOnAbort = undefined;
+    if (cb) {
+      try { cb(); } catch {}
+    }
+  };
+  let linked = false;
+  try {
+    const wrappedAborted: unknown = reflectApply(nativeAborted, wrapped, []);
+    const untrustedAborted: unknown = reflectApply(nativeAborted, untrusted, []);
+    if (typeof wrappedAborted !== 'boolean' || typeof untrustedAborted !== 'boolean') return null;
+    if (wrappedAborted || untrustedAborted) {
+      stop();
+      return {
+        signal: privateSignal,
+        isAborted: () => true,
+        setOnAbort: (cb: () => void) => { cb(); },
+        close: () => { directOnAbort = undefined; },
+      };
+    }
+    reflectApply(nativeAddAbort, wrapped, ['abort', stop, ONCE_OPTIONS]);
+    linked = true;
+    if (reflectApply(nativeAborted, wrapped, []) || reflectApply(nativeAborted, untrusted, [])) stop();
+    return {
+      signal: privateSignal,
+      isAborted: () => {
+        if (abortedFlag) return true;
+        try {
+          return reflectApply(nativeAborted, privateSignal, []) === true ||
+            reflectApply(nativeAborted, wrapped, []) === true ||
+            reflectApply(nativeAborted, untrusted, []) === true;
+        } catch {
+          return true;
+        }
+      },
+      setOnAbort: (cb: () => void) => {
+        directOnAbort = cb;
+        if (abortedFlag) {
+          directOnAbort = undefined;
+          cb();
+        }
+      },
+      close: () => {
+        directOnAbort = undefined;
+        if (linked) {
+          linked = false;
+          try { reflectApply(nativeRemoveAbort, wrapped, ['abort', stop]); } catch {}
+        }
+      },
+    };
+  } catch {
+    directOnAbort = undefined;
+    if (linked) try { reflectApply(nativeRemoveAbort, wrapped, ['abort', stop]); } catch {}
+    return null;
+  }
+}
+
 /** The physical slot is held until the provider settles, even when it ignores cancellation. */
 export function createEvmExecution(options: EvmExecutionOptions) {
   let active = false, disposed = false;
-  const lifecycle = new AbortController();
+  let activeStopDisposed: (() => void) | undefined;
+  const lifecycle = new AbortControllerCtor();
+  let lifecycleSignal: AbortSignal;
   let originalSession: ExecutionSession, session: ExecutionSession;
   let provider: Eip1193Provider, isCurrent: EvmExecutionOptions['isCurrent'], journal: ExecutionJournalPort, validateCanonical: EvmExecutionOptions['validateCanonical'];
   try {
+    if (!nativeAborted || !nativeControllerSignal) throw Error();
+    lifecycleSignal = reflectApply(nativeControllerSignal, lifecycle, []);
+    shieldSignal(lifecycleSignal);
     if (typeof options !== 'object' || options === null) throw Error();
     provider = options.provider;
     isCurrent = options.isCurrent;
@@ -93,110 +230,152 @@ export function createEvmExecution(options: EvmExecutionOptions) {
   return Object.freeze({
     async submit(input: Intent, expectedRevision: number, signal?: AbortSignal): Promise<CoreResult<{readonly hash:string}>> {
       if (!current()) return fail('LOCKED');
-      if (signal?.aborted) return fail('CANCELLED');
-      if (active) return fail('CONFLICT');
-      active=true; let sent=false, marking=false;
-      const guard = (): CoreResult<never> | undefined => !current() ? fail('LOCKED') : signal?.aborted ? fail('CANCELLED') : undefined;
-      const work = async (): Promise<CoreResult<{readonly hash:string}>> => {
-      try {
-        let intent:Intent,request:PreparedEvmRequestV1;
-        try {
-          if (typeof expectedRevision !== 'number' || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0) return fail('INVALID_INPUT');
-          intent=parseIntent(input);request=parsePreparedEvmRequest(intent.preparedRequest);
-          if (intent.binding.chain!=='evm' || intent.submission.chain!=='evm' || intent.state!=='prepared' || intent.submission.hash!==null ||
-              intent.account!==session.account || request.from!==session.account || request.chainId!==session.chainId ||
-              intent.walletGeneration!==session.generation || intent.submission.nonce!==request.nonce || intent.replacementOf!==null) return fail('INVALID_INPUT');
-        } catch { return fail('INVALID_INPUT'); }
-        const afterInput=guard();if(afterInput)return afterInput;
-        const valid:unknown=await validateCanonical(intent,request);
-        const stopped=guard();if(stopped)return stopped;
-        const validOk=(()=>{
-          try{
-            const ok=Object.getOwnPropertyDescriptor(valid,'ok');
-            if(!ok || !('value' in ok) || ok.value!==true)return false;
-            const raw=intentData(valid,['ok','value']);
-            return raw.ok===true && raw.value===undefined;
-          }catch{return false;}
-        })();
-        const afterValid=guard();if(afterValid)return afterValid;
-        if(!validOk)return fail('INTEGRITY_FAILURE');
-        const requestAccount=provider.request;
-        const beforeAccounts=guard();if(beforeAccounts)return beforeAccounts;
-        if(typeof requestAccount!=='function')return fail('UNAVAILABLE');
-        const account=selectedAccount(await Reflect.apply(requestAccount,provider,[{method:'eth_accounts'}]));
-        const afterAccounts=guard();if(afterAccounts)return afterAccounts;
-        if(account!==session.account)return fail('UNAUTHORIZED');
-        const requestChain=provider.request;
-        const beforeChain=guard();if(beforeChain)return beforeChain;
-        if(typeof requestChain!=='function')return fail('UNAVAILABLE');
-        const chain=await Reflect.apply(requestChain,provider,[{method:'eth_chainId'}]);
-        const changed=guard();if(changed)return changed;
-        if(typeof chain!=='string' || chain.length>66 || !/^0x[0-9a-f]+$/.test(chain) || BigInt(chain).toString()!==session.chainId)return fail('WRONG_CHAIN');
-        const reserve=journal.reserve;
-        const beforeReserve=guard();if(beforeReserve)return beforeReserve;
-        if(typeof reserve!=='function')return fail('UNAVAILABLE');
-        const reserved:unknown=await Reflect.apply(reserve,journal,[intent,expectedRevision,signal]);
-        const afterReserve=guard();if(afterReserve)return afterReserve;
-        const reservedOk=readOk(reserved);
-        const afterReserveRead=guard();if(afterReserveRead)return afterReserveRead;
-        if(reservedOk===false){
-          const errorDesc=Object.getOwnPropertyDescriptor(reserved,'error');
-          const afterErrorRead=guard();if(afterErrorRead)return afterErrorRead;
-          if(!errorDesc || !('value' in errorDesc) || typeof errorDesc.value!=='object' || errorDesc.value===null)return fail('INTEGRITY_FAILURE');
-          return reserved as CoreResult<never>;
-        }
-        if(reservedOk!==true)return fail('INTEGRITY_FAILURE');
-        const markSending=journal.markSending;
-        const beforeMarker=guard();if(beforeMarker)return beforeMarker;
-        if(typeof markSending!=='function')return fail('UNAVAILABLE');
-        marking=true;
-        // The marker may have reached durable storage even if the journal reports an error.
-        // Never surface a retry-safe code after a send-capable marker attempt.
-        const marked:unknown=await Reflect.apply(markSending,journal,[intent.intentId,signal]);
-        const afterMarker=guard();if(afterMarker || readOk(marked)!==true || guard())return fail('BROADCAST_UNKNOWN');
-        // A wallet may omit change events while durable preparation waits on storage.
-        const finalAccountsReq=provider.request;
-        if(typeof finalAccountsReq!=='function' || guard())return fail('BROADCAST_UNKNOWN');
-        const finalAccount=selectedAccount(await Reflect.apply(finalAccountsReq,provider,[{method:'eth_accounts'}]));
-        if(guard() || finalAccount!==session.account)return fail('BROADCAST_UNKNOWN');
-        const finalChainReq=provider.request;
-        if(typeof finalChainReq!=='function' || guard())return fail('BROADCAST_UNKNOWN');
-        const finalChain=await Reflect.apply(finalChainReq,provider,[{method:'eth_chainId'}]);
-        if(guard() || typeof finalChain!=='string' || finalChain.length>66 || !/^0x[0-9a-f]+$/.test(finalChain) || BigInt(finalChain).toString()!==session.chainId)return fail('BROADCAST_UNKNOWN');
-        // The final capability lookup may retire the session via an injected property getter.
-        const sendRequest=provider.request;
-        if(typeof sendRequest!=='function' || guard())return fail('BROADCAST_UNKNOWN');
-        // A persisted marker consumes this explicit attempt even if the following wallet call rejects.
-        sent=true;
-        const result=await Reflect.apply(sendRequest,provider,[{method:'eth_sendTransaction',params:[{from:request.from,to:request.to,value:quantity(request.value),data:request.data,nonce:quantity(request.nonce),chainId:quantity(request.chainId)}]}]);
-        if(typeof result!=='string' || !HASH.test(result))return fail('BROADCAST_UNKNOWN');
-        const late=guard();if(late)return fail('BROADCAST_UNKNOWN');
-        const canonicalHash=result.toLowerCase();
-        const recordBroadcast=journal.recordBroadcast;
-        if(typeof recordBroadcast!=='function' || guard())return fail('BROADCAST_UNKNOWN');
-        const recorded:unknown=await Reflect.apply(recordBroadcast,journal,[intent.intentId,canonicalHash,signal]);
-        if(readOk(recorded)!==true || guard())return fail('BROADCAST_UNKNOWN');
-        return Object.freeze({ok:true,value:Object.freeze({hash:canonicalHash})});
-      } catch(error) {
-        if(sent || marking)return fail('BROADCAST_UNKNOWN');
-        const code=errorCode(error);
-        const stopped=guard();if(stopped)return stopped;
-        return fail(code===4001?'USER_REJECTED':'UNAVAILABLE');
-      } finally {active=false;}
-      };
+      const isolated = isolateAbortSignal(signal);
+      if (!isolated) return fail('INVALID_INPUT');
+      let stopDisposed: (() => void) | undefined;
       let onAbort: (() => void) | undefined;
-      const running=work();
-      const disposedResult = new Promise<CoreResult<never>>(resolve => {
-        const stop = () => resolve(fail(sent || marking ? 'BROADCAST_UNKNOWN' : 'LOCKED'));
-        lifecycle.signal.addEventListener('abort', stop, {once:true});
-        running.finally(() => lifecycle.signal.removeEventListener('abort', stop));
-        if (lifecycle.signal.aborted) stop();
-      });
-      if (!signal) return Promise.race([running, disposedResult]);
-      const cancelled=new Promise<CoreResult<never>>(resolve=>{onAbort=()=>resolve(fail(sent || marking?'BROADCAST_UNKNOWN':'CANCELLED'));signal.addEventListener('abort',onAbort,{once:true});if(signal.aborted)onAbort();});
-      try {return await Promise.race([running,cancelled,disposedResult]);}
-      finally {if(onAbort)signal.removeEventListener('abort',onAbort);}
+      let disposedAdded = false;
+      let abortAdded = false;
+      const privateSignal = isolated.signal;
+      try {
+        // A reflective input proxy or tampered prototype can retire the owner during native brand checking.
+        if (signal !== undefined && !current()) return fail('LOCKED');
+        if (isolated.isAborted()) return fail('CANCELLED');
+        if (active) return fail('CONFLICT');
+
+        let sent = false, marking = false;
+        const disposedResult = new Promise<CoreResult<never>>(resolve => {
+          stopDisposed = () => resolve(fail(sent || marking ? 'BROADCAST_UNKNOWN' : 'LOCKED'));
+        });
+        const cancelled = privateSignal
+          ? new Promise<CoreResult<never>>(resolve => {
+              onAbort = () => resolve(fail(sent || marking ? 'BROADCAST_UNKNOWN' : 'CANCELLED'));
+            })
+          : undefined;
+
+        try {
+          reflectApply(nativeAddAbort, lifecycleSignal, ['abort', stopDisposed!, ONCE_OPTIONS]);
+          disposedAdded = true;
+          activeStopDisposed = stopDisposed;
+          if (disposed || reflectApply(nativeAborted!, lifecycleSignal, [])) return fail('LOCKED');
+
+          if (privateSignal && onAbort) {
+            reflectApply(nativeAddAbort, privateSignal, ['abort', onAbort, ONCE_OPTIONS]);
+            abortAdded = true;
+            isolated.setOnAbort(onAbort);
+            if (isolated.isAborted()) return fail('CANCELLED');
+          }
+        } catch {
+          return fail(disposed || !current() ? 'LOCKED' : 'INVALID_INPUT');
+        }
+
+        if (!current()) return fail('LOCKED');
+        if (active) return fail('CONFLICT');
+
+        active=true;
+        const guard = (): CoreResult<never> | undefined => !current() ? fail('LOCKED') : isolated.isAborted() ? fail('CANCELLED') : undefined;
+        const work = async (): Promise<CoreResult<{readonly hash:string}>> => {
+        try {
+          let intent:Intent,request:PreparedEvmRequestV1;
+          try {
+            if (typeof expectedRevision !== 'number' || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0) return fail('INVALID_INPUT');
+            intent=parseIntent(input);request=parsePreparedEvmRequest(intent.preparedRequest);
+            if (intent.binding.chain!=='evm' || intent.submission.chain!=='evm' || intent.state!=='prepared' || intent.submission.hash!==null ||
+                intent.account!==session.account || request.from!==session.account || request.chainId!==session.chainId ||
+                intent.walletGeneration!==session.generation || intent.submission.nonce!==request.nonce || intent.replacementOf!==null) return fail('INVALID_INPUT');
+          } catch { return fail('INVALID_INPUT'); }
+          const afterInput=guard();if(afterInput)return afterInput;
+          const valid:unknown=await validateCanonical(intent,request);
+          const stopped=guard();if(stopped)return stopped;
+          const validOk=(()=>{
+            try{
+              const ok=Object.getOwnPropertyDescriptor(valid,'ok');
+              if(!ok || !('value' in ok) || ok.value!==true)return false;
+              const raw=intentData(valid,['ok','value']);
+              return raw.ok===true && raw.value===undefined;
+            }catch{return false;}
+          })();
+          const afterValid=guard();if(afterValid)return afterValid;
+          if(!validOk)return fail('INTEGRITY_FAILURE');
+          const requestAccount=provider.request;
+          const beforeAccounts=guard();if(beforeAccounts)return beforeAccounts;
+          if(typeof requestAccount!=='function')return fail('UNAVAILABLE');
+          const account=selectedAccount(await Reflect.apply(requestAccount,provider,[{method:'eth_accounts'}]));
+          const afterAccounts=guard();if(afterAccounts)return afterAccounts;
+          if(account!==session.account)return fail('UNAUTHORIZED');
+          const requestChain=provider.request;
+          const beforeChain=guard();if(beforeChain)return beforeChain;
+          if(typeof requestChain!=='function')return fail('UNAVAILABLE');
+          const chain=await Reflect.apply(requestChain,provider,[{method:'eth_chainId'}]);
+          const changed=guard();if(changed)return changed;
+          if(typeof chain!=='string' || chain.length>66 || !/^0x[0-9a-f]+$/.test(chain) || BigInt(chain).toString()!==session.chainId)return fail('WRONG_CHAIN');
+          const reserve=journal.reserve;
+          const beforeReserve=guard();if(beforeReserve)return beforeReserve;
+          if(typeof reserve!=='function')return fail('UNAVAILABLE');
+          const reserved:unknown=await Reflect.apply(reserve,journal,[intent,expectedRevision,privateSignal]);
+          const afterReserve=guard();if(afterReserve)return afterReserve;
+          const reservedOk=readOk(reserved);
+          const afterReserveRead=guard();if(afterReserveRead)return afterReserveRead;
+          if(reservedOk===false){
+            const errorDesc=Object.getOwnPropertyDescriptor(reserved,'error');
+            const afterErrorRead=guard();if(afterErrorRead)return afterErrorRead;
+            if(!errorDesc || !('value' in errorDesc) || typeof errorDesc.value!=='object' || errorDesc.value===null)return fail('INTEGRITY_FAILURE');
+            return reserved as CoreResult<never>;
+          }
+          if(reservedOk!==true)return fail('INTEGRITY_FAILURE');
+          const markSending=journal.markSending;
+          const beforeMarker=guard();if(beforeMarker)return beforeMarker;
+          if(typeof markSending!=='function')return fail('UNAVAILABLE');
+          marking=true;
+          // The marker may have reached durable storage even if the journal reports an error.
+          // Never surface a retry-safe code after a send-capable marker attempt.
+          const marked:unknown=await Reflect.apply(markSending,journal,[intent.intentId,privateSignal]);
+          const afterMarker=guard();if(afterMarker || readOk(marked)!==true || guard())return fail('BROADCAST_UNKNOWN');
+          // A wallet may omit change events while durable preparation waits on storage.
+          const finalAccountsReq=provider.request;
+          if(typeof finalAccountsReq!=='function' || guard())return fail('BROADCAST_UNKNOWN');
+          const finalAccount=selectedAccount(await Reflect.apply(finalAccountsReq,provider,[{method:'eth_accounts'}]));
+          if(guard() || finalAccount!==session.account)return fail('BROADCAST_UNKNOWN');
+          const finalChainReq=provider.request;
+          if(typeof finalChainReq!=='function' || guard())return fail('BROADCAST_UNKNOWN');
+          const finalChain=await Reflect.apply(finalChainReq,provider,[{method:'eth_chainId'}]);
+          if(guard() || typeof finalChain!=='string' || finalChain.length>66 || !/^0x[0-9a-f]+$/.test(finalChain) || BigInt(finalChain).toString()!==session.chainId)return fail('BROADCAST_UNKNOWN');
+          // The final capability lookup may retire the session via an injected property getter.
+          const sendRequest=provider.request;
+          if(typeof sendRequest!=='function' || guard())return fail('BROADCAST_UNKNOWN');
+          // A persisted marker consumes this explicit attempt even if the following wallet call rejects.
+          sent=true;
+          const result=await Reflect.apply(sendRequest,provider,[{method:'eth_sendTransaction',params:[{from:request.from,to:request.to,value:quantity(request.value),data:request.data,nonce:quantity(request.nonce),chainId:quantity(request.chainId)}]}]);
+          if(typeof result!=='string' || !HASH.test(result))return fail('BROADCAST_UNKNOWN');
+          const late=guard();if(late)return fail('BROADCAST_UNKNOWN');
+          const canonicalHash=result.toLowerCase();
+          const recordBroadcast=journal.recordBroadcast;
+          if(typeof recordBroadcast!=='function' || guard())return fail('BROADCAST_UNKNOWN');
+          const recorded:unknown=await Reflect.apply(recordBroadcast,journal,[intent.intentId,canonicalHash,privateSignal]);
+          if(readOk(recorded)!==true || guard())return fail('BROADCAST_UNKNOWN');
+          return Object.freeze({ok:true,value:Object.freeze({hash:canonicalHash})});
+        } catch(error) {
+          if(sent || marking)return fail('BROADCAST_UNKNOWN');
+          const code=errorCode(error);
+          const stopped=guard();if(stopped)return stopped;
+          return fail(code===4001?'USER_REJECTED':'UNAVAILABLE');
+        } finally {active=false;}
+        };
+        const running=work();
+        return cancelled ? await racePromises([running, cancelled, disposedResult]) : await racePromises([running, disposedResult]);
+      } finally {
+        if (activeStopDisposed === stopDisposed) activeStopDisposed = undefined;
+        if (abortAdded && privateSignal && onAbort) try { reflectApply(nativeRemoveAbort, privateSignal, ['abort', onAbort]); } catch {}
+        if (disposedAdded && stopDisposed) try { reflectApply(nativeRemoveAbort, lifecycleSignal, ['abort', stopDisposed]); } catch {}
+        isolated.close();
+      }
     },
-    dispose(){disposed=true;lifecycle.abort();},
+    dispose(){
+      disposed=true;
+      const stop=activeStopDisposed;
+      activeStopDisposed=undefined;
+      if(stop){try{stop();}catch{}}
+      try{reflectApply(nativeAbort, lifecycle, []);}catch{}
+    },
   });
 }
