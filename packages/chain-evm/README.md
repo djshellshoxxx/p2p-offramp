@@ -5,6 +5,7 @@
 - `validateLive(networkId, deploymentId, signal?)` checks `eth_chainId`, block-zero genesis hash, finalized block, deployment runtime Keccak and a repeated anchor.
 - `read(binding, request, expectation)` returns both a `ChainObservation` and decoded immutable escrow fields. `readValidated` returns just the observation for the existing authority reducer. Without an explicit layout policy, the six-word `escrows(bytes32)` getter remains pinned to the legacy local basic escrow interface. `binding.tradeId` is the 64 lowercase hex EIP-712 terms digest without `0x`.
 - `receipt(binding, expectedTransaction, signal?)` checks the exact expected transaction hash, sender, destination, optional nonce, calldata and principal against native transaction and receipt responses. The trusted preparation layer must bind that expected calldata to the requested action and accepted terms. A receipt alone does not establish escrow state; call `read` to check the actual stored trade.
+- `credit(binding, recipient, token, signal?)` reads `pendingWithdrawals(recipient, token)` of a canonical deployment and needs no transaction hash. `token` is the zero address for the native asset. It returns `{recipient, token, assetId, aggregateCredit, anchor}`. See "Recipient credit" below.
 
 Expectations use canonical lowercase EVM addresses, decimal base-unit strings and `expirySeconds`. Transactions use canonical even hex calldata and decimal `value`. Registry entries remain the source for permitted assets, genesis, runtime identity and finalized policy. Absent slots must be all zero. Existing slots must match every expected immutable field.
 
@@ -38,7 +39,7 @@ Each job resolves the `finalized` header once (number `N`, hash `H`). Every stat
 {"method":"eth_call","params":[{"to":"<deployment address>","data":"0x<selector><tradeId>"},{"blockHash":"H","requireCanonical":true}]}
 ```
 
-`requireCanonical` is always `true`, and the object is frozen per job. These are the only block-parameter state reads the reader makes; it does not call `eth_getBalance`, `eth_getStorageAt`, `eth_getTransactionCount` or `eth_getProof`. The final recheck asks `eth_getBlockByNumber(N)` and requires the same hash and timestamp.
+`requireCanonical` is always `true`, and the object is frozen per job. These are the only block-parameter state reads the reader makes (`credit()` and `settlement()` send the `pendingWithdrawals` getter through the same `eth_call` form); it does not call `eth_getBalance`, `eth_getStorageAt`, `eth_getTransactionCount` or `eth_getProof`. The final recheck asks `eth_getBlockByNumber(N)` and requires the same hash and timestamp.
 
 What this establishes, within one result:
 
@@ -68,6 +69,17 @@ The walk covers at most `MAX_ANCESTOR_WALK` (256) blocks. A receipt further belo
 
 The reader compares the hashes the RPC reports. It does not recompute a header's Keccak hash or check a receipt against `receiptsRoot`, so a dishonest RPC can still invent a linked chain. In `settlement()`, the two earlier observations are still compared with headers at their own heights and are not part of the walk.
 
+### Recipient credit
+
+The canonical escrow pushes a payout and, if the push fails, credits `pendingWithdrawals[recipient][token]`. `credit()` reads that amount with the same steps as the other reads: chain, genesis, finalized anchor `H`, runtime hash, one `eth_call` bound to `H`, then the anchor recheck. It requires an explicit `canonical-get-trade-v1` layout and an asset the registry allows for the deployment, otherwise it fails with `UNSUPPORTED_PROVIDER` before the call.
+
+- A failed read means the credit is unknown. Only an exact 32-byte zero word is reported as `aggregateCredit: "0"`; an empty, short, long or non-hex answer fails with `INTEGRITY_FAILURE` and a refused call with `UNAVAILABLE`. Callers must not show either as zero.
+- The amount is the total for that recipient and token across every trade of the deployment. It does not show that a particular trade's payout was deferred, and zero does not show that a payout was delivered: a credit may already have been withdrawn.
+- The binding selects the network and deployment only. The trade's state and parties are not read, so take `recipient` and `token` from validated terms and use `read()` for the state.
+- Each call takes its own anchor. Compare `anchor` with the one from `read()` before presenting the two as one observation.
+
+It builds no transaction and does not withdraw. [CANONICAL-EVM.md](../../docs/recovery/CANONICAL-EVM.md) covers preparing a withdrawal for an external wallet.
+
 Evidence for the node behaviour: the success path with the object form runs against real Anvil in CI through
 `npm run test:evm:viem` (Anvil 1.5.1) and `npm run test:evm:local` (Anvil 1.7.1). The refusal codes (-32001 for an
 unknown hash or one dropped by `evm_revert`, -32602 for a malformed object) were checked by hand on 2026-11-18 against
@@ -82,4 +94,4 @@ node packages/chain-evm/test/reader.test.mjs
 npm run typecheck
 ```
 
-Tests cover native finalized-state validation, immutable mismatches, bad chain/genesis/code/anchors, malformed ABI/quantities, hostile response accessors, exact receipt bindings, pending/failure/reorg/unknown outcomes, cancellation, physical drain bounds and timeouts. The C-L1 tests use injected round-robin RPCs over honest EIP-1898 fake nodes (forked, ahead, behind). They check the exact block parameter, rejection of the object form, a reorged-out anchor, and that no result pairs the anchor with state from another block. The load-balancer regression test fails on the earlier number-pinned reader. The S2 tests cover the parent-hash walk: a linked chain, a consistent fork, one inconsistent backend, broken links, the depth bound, and stopping on abort, dispose or timeout. Real local-EVM integration is owned by the coordinator/escrow harness.
+Tests cover native finalized-state validation, immutable mismatches, bad chain/genesis/code/anchors, malformed ABI/quantities, hostile response accessors, exact receipt bindings, pending/failure/reorg/unknown outcomes, cancellation, physical drain bounds and timeouts. The C-L1 tests use injected round-robin RPCs over honest EIP-1898 fake nodes (forked, ahead, behind). They check the exact block parameter, rejection of the object form, a reorged-out anchor, and that no result pairs the anchor with state from another block. The load-balancer regression test fails on the earlier number-pinned reader. The S2 tests cover the parent-hash walk: a linked chain, a consistent fork, one inconsistent backend, broken links, the depth bound, and stopping on abort, dispose or timeout. The credit tests cover the exact getter call, input and layout refusals, malformed or refused answers, a moved anchor, inconsistent backends, and abort, dispose and timeout. Real local-EVM integration is owned by the coordinator/escrow harness.
