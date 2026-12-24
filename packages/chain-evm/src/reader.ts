@@ -44,6 +44,11 @@ export interface SettlementEvidence {
   readonly anchor: LiveAnchor; readonly feeWei: string; readonly aggregateCredit: string;
   readonly logs: readonly {readonly address:string; readonly topics: readonly string[]; readonly data:string}[];
 }
+/** `pendingWithdrawals[recipient][token]` at the anchor. An aggregate over every trade of this deployment, never one trade's payout. */
+export interface RecipientCredit {
+  readonly recipient: string; readonly token: string; readonly assetId: string;
+  readonly aggregateCredit: string; readonly anchor: LiveAnchor;
+}
 class ReadFailure extends Error { readonly code: CoreErrorCode; constructor(code: CoreErrorCode) { super('EVM read unavailable.'); this.code = code; } }
 const fail = (code: CoreErrorCode = 'INTEGRITY_FAILURE'): never => { throw new ReadFailure(code); };
 const hex = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
@@ -54,6 +59,7 @@ const LAYOUTS = Object.freeze({
 });
 const SELECTORS = Object.freeze(Object.fromEntries(Object.entries(LAYOUTS).map(([name, layout]) =>
   [name, hex(keccak_256(new TextEncoder().encode(layout.signature))).slice(0, 8)])));
+const CREDIT_SELECTOR = hex(keccak_256(new TextEncoder().encode('pendingWithdrawals(address,address)'))).slice(0, 8);
 const ZERO = `0x${'0'.repeat(40)}`;
 const STATES = ['absent', 'funded', 'released', 'refunded'] as const;
 function own(input: unknown, key: string): unknown {
@@ -75,6 +81,9 @@ function optionalOwn(input: unknown, key: string): unknown {
 }
 function hash(value: unknown): string { if (typeof value !== 'string' || !/^0x[0-9a-f]{64}$/.test(value)) return fail(); return value; }
 function address(value: unknown, zero = false): string { if (typeof value !== 'string' || !/^0x[0-9a-f]{40}$/.test(value) || !zero && value === ZERO) return fail(); return value; }
+function inputAddress(value: unknown, zero = false): string { try { return address(value, zero); } catch { return fail('INVALID_INPUT'); } }
+/** Exactly one ABI word. An empty or malformed answer fails; it is never read as zero credit. */
+function creditWord(value: unknown): string { return BigInt(hash(value)).toString(); }
 function quantity(value: unknown): bigint {
   if (typeof value !== 'string' || value.length > 66 || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/.test(value)) return fail();
   return BigInt(value);
@@ -224,9 +233,13 @@ export class EvmChainReader {
   validateLive(networkId: string, deploymentId: string, signal?: AbortSignal): Promise<CoreResult<LiveAnchor>> {
     return this.#run(signal,async context => { const live = await this.#live(networkId,deploymentId,context); await this.#recheck(live,context); return live.anchor; });
   }
-  async #escrowAt(binding: TradeBinding, wanted: EscrowExpectation, live: Live, context: Context) {
-    const asset = live.network.assets.find(value => wanted.asset === ZERO ? value.kind === 'native' : value.kind === 'erc20' && value.address === wanted.asset);
+  #asset(live: Live, token: string) {
+    const asset = live.network.assets.find(value => token === ZERO ? value.kind === 'native' : value.kind === 'erc20' && value.address === token);
     if (!asset || !live.deployment.supportedAssetIds.includes(asset.id)) return fail('UNSUPPORTED_PROVIDER');
+    return asset;
+  }
+  async #escrowAt(binding: TradeBinding, wanted: EscrowExpectation, live: Live, context: Context) {
+    this.#asset(live, wanted.asset);
     const layout = this.#layouts === undefined ? 'legacy-escrows-v1' : this.#layouts[live.anchor.codeKeccak256];
     if (layout === undefined) return fail('UNSUPPORTED_PROVIDER');
     const escrow = decodeEscrow(await context.call('eth_call',[{to:live.deployment.address,data:`0x${SELECTORS[layout]}${binding.tradeId}`},live.stateAt]), layout);
@@ -355,11 +368,28 @@ export class EvmChainReader {
       if (status !== 1n || canonical.hash !== blockHash || !detail ||
           !predates(minimum, minimumHash, minimumTime) || !predates(priorHeight, priorHash, priorTime) ||
           (canonical.timestamp < BigInt(wanted.expirySeconds)) !== (state === 'released')) return fail();
-      const credit = await context.call('eth_call', [{to,data:creditData},live.stateAt]);
-      if (typeof credit !== 'string' || !/^0x[0-9a-f]{64}$/.test(credit)) return fail();
+      const aggregateCredit = creditWord(await context.call('eth_call', [{to,data:creditData},live.stateAt]));
       await this.#recheck(live,context);
       return Object.freeze({transactionHash, payer, blockHash, height:height.toString(), anchor:live.anchor,
-        feeWei:(detail.gasUsed * detail.gasPrice).toString(), aggregateCredit:BigInt(credit).toString(), logs:detail.logs});
+        feeWei:(detail.gasUsed * detail.gasPrice).toString(), aggregateCredit, logs:detail.logs});
+    });
+  }
+  /** Read-only credit left by failed payouts, for canonical deployments. Needs no transaction hash. The binding selects
+   * the network and deployment; the trade's own state and parties are not read, so callers take `recipient` and `token`
+   * from validated terms. A failure means the credit is unknown, not zero. */
+  credit(input: TradeBinding, recipient: string, token: string, signal?: AbortSignal): Promise<CoreResult<RecipientCredit>> {
+    return this.#run(signal, async context => {
+      let binding: TradeBinding;
+      try { binding = parseTradeBinding(input); } catch { return fail('INVALID_INPUT'); }
+      if (binding.chain !== 'evm' || !/^[0-9a-f]{64}$/.test(binding.tradeId)) return fail('INVALID_INPUT');
+      const holder = inputAddress(recipient), asset = inputAddress(token, true);
+      const live = await this.#live(binding.networkId,binding.deploymentId,context);
+      if (this.#layouts?.[live.anchor.codeKeccak256] !== 'canonical-get-trade-v1') return fail('UNSUPPORTED_PROVIDER');
+      const assetId = this.#asset(live, asset).id;
+      const data = `0x${CREDIT_SELECTOR}${[holder, asset].map(value => value.slice(2).padStart(64, '0')).join('')}`;
+      const aggregateCredit = creditWord(await context.call('eth_call', [{to:live.deployment.address,data},live.stateAt]));
+      await this.#recheck(live,context);
+      return Object.freeze({recipient:holder, token:asset, assetId, aggregateCredit, anchor:live.anchor});
     });
   }
   dispose(): void { if (this.#disposed) return; this.#disposed = true; for (const controller of this.#jobs) controller.abort(); }
