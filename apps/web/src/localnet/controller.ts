@@ -86,7 +86,7 @@ interface Trade {
   state: LocalnetTradeView['chainState']; observedAt: number | null; chainTimestamp: string | null; tokenState: Erc20FundingState | null;
   observedAnchor?: LiveAnchor;
   checkedReceipt?: { anchor: LiveAnchor; view: NonNullable<LocalnetTradeView['settlement']> };
-  settlement?: LocalnetTradeView['settlement']; tokenReadError: boolean; chat: DurableTradeChat;
+  settlement?: LocalnetTradeView['settlement']; recipientCredit?: LocalnetTradeView['recipientCredit']; tokenReadError: boolean; chat: DurableTradeChat;
   messages: LocalnetTradeView['chat'] | null;
 }
 interface Review {
@@ -149,7 +149,7 @@ export class LocalnetController {
     this.#adapter = new EvmWalletAdapter(provider, 'localnet-external-wallet', config.registry);
     this.#adapter.subscribe(() => {
       this.#wallet = null; this.#head = null; this.#clearReview(); this.#operation.abort(); this.#operation = new AbortController();
-      for (const trade of this.#trades.values()) trade.settlement = null;
+      for (const trade of this.#trades.values()) { trade.settlement = null; trade.recipientCredit = null; }
       const life = this.#life;
       if (life) {
         // Synchronous invalidation happens inside walletChanged(null) before its first await; retain the tail so commands wait for durable cancellation.
@@ -257,7 +257,7 @@ export class LocalnetController {
         canResume: trade.restored && trade.sessionId === null && ownWallet && fresh && clear && fundingWindow && trade.state === 'absent',
         canArchive: !this.#review && fresh && this.#intentsSettled(id) && (trade.state === 'released' || trade.state === 'refunded' ||
           trade.state === 'absent' && BigInt(this.#seconds()) >= BigInt(r.acceptBeforeSeconds)),
-        settlement: trade.settlement ?? null, chainState: trade.state, chainObservedAtMs: trade.observedAt, chainFresh: fresh, chainTimeSeconds: trade.chainTimestamp,
+        settlement: trade.settlement ?? null, recipientCredit: trade.recipientCredit ?? null, chainState: trade.state, chainObservedAtMs: trade.observedAt, chainFresh: fresh, chainTimeSeconds: trade.chainTimestamp,
         chainLagSeconds: this.#head?.lagSeconds ?? null,
         intents: intents.map(intent => ({ id: intent.intentId, action: intent.action, state: intent.state,
           hash: intent.submission.chain === 'evm' ? intent.submission.hash : null,
@@ -1364,8 +1364,23 @@ export class LocalnetController {
       return payment;
     } finally { gate.dispose(); }
   }
+  /**
+   * Display only, for a settled trade: what the escrow still records for the party this trade paid. Needs no transaction hash,
+   * so a buyer sees a deferred release too. The amount covers every trade of that recipient in this asset. Any failure, or a
+   * block older than the settled escrow read, leaves it unknown. It never reads as zero and never vetoes the observation.
+   */
+  async #recipientCredit({ reviewed }: Trade, state: 'released' | 'refunded', settled: LiveAnchor): Promise<LocalnetTradeView['recipientCredit']> {
+    const epoch = this.#epoch, signal = this.#operation.signal, { seller, buyer, asset } = expectedOf(reviewed);
+    const recipient = state === 'released' ? buyer : seller;
+    const read = await this.#native!.credit(bindingOf(reviewed), recipient, asset, signal); this.#guard(epoch);
+    if (!read.ok || signal.aborted) return 'unavailable';
+    const { anchor, assetId, aggregateCredit } = read.value;
+    if (assetId !== reviewed.asset.id || BigInt(anchor.height) < BigInt(settled.height) ||
+        anchor.height === settled.height && anchor.hash !== settled.hash) return 'unavailable';
+    return { recipient, assetId, amountBaseUnits: aggregateCredit, observedBlock: anchor.height };
+  }
   async #observe(trade: Trade): Promise<void> {
-    trade.settlement = null;
+    trade.settlement = null; trade.recipientCredit = null;
     delete trade.observedAnchor; trade.observedAt = null; trade.chainTimestamp = null; trade.tokenState = null; trade.tokenReadError = false;
     const epoch = this.#epoch, read = value(await this.#native!.read(bindingOf(trade.reviewed), { generation: epoch, requestSequence: ++this.#sequence,
       signal: this.#operation.signal }, expectedOf(trade.reviewed))); this.#guard(epoch);
@@ -1392,6 +1407,10 @@ export class LocalnetController {
       trade.paymentAnchor = read.anchor;
     }
     trade.observedAnchor = read.anchor; trade.state = read.escrow.state; trade.observedAt = read.observation.observedAt; trade.chainTimestamp = read.anchor.timestampSeconds;
+    if (read.escrow.state === 'released' || read.escrow.state === 'refunded') {
+      const credit = await this.#recipientCredit(trade, read.escrow.state, read.anchor); this.#guard(epoch);
+      if (trade.observedAnchor === read.anchor) trade.recipientCredit = credit;
+    }
   }
   async #displayAcceptance(trade: Trade): Promise<void> {
     const epoch = this.#epoch;
@@ -1407,7 +1426,7 @@ export class LocalnetController {
     this.#guard(epoch); this.#head = signal.aborted ? null : head;
   }
   async #refresh(): Promise<void> {
-    for (const trade of this.#trades.values()) trade.settlement = null;
+    for (const trade of this.#trades.values()) { trade.settlement = null; trade.recipientCredit = null; }
     const epoch = this.#epoch; this.#guard(epoch);
     const intents = value(await this.#journal!.list(this.#operation.signal)); this.#guard(epoch);
     for (const intent of intents) {

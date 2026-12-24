@@ -79,6 +79,10 @@ export interface LocalnetSettlement {
   readonly hash: string; readonly payer: string; readonly feeWei: string; readonly block: string; readonly blockHash: string;
   readonly aggregateCredit: string; readonly observedBlock: string; readonly observedHash: string;
 }
+/** The escrow's `pendingWithdrawals` for this recipient and asset, across every trade of the deployment. Never one trade's payout. */
+export interface LocalnetRecipientCredit {
+  readonly recipient: string; readonly assetId: string; readonly amountBaseUnits: string; readonly observedBlock: string;
+}
 /** Returned only in the result of a successful buyer check. Never stored or replayed by status snapshots. */
 export interface LocalnetPayment {
   readonly termsHash: string; readonly instructions: string; readonly mixedScript: boolean;
@@ -86,6 +90,8 @@ export interface LocalnetPayment {
 }
 export interface LocalnetTradeView {
   readonly settlement: LocalnetSettlement | null;
+  /** Display only, for a finalized release or refund. `unavailable`: the read failed, so the credit is unknown and never zero. */
+  readonly recipientCredit: LocalnetRecipientCredit | 'unavailable' | null;
   readonly id: string; readonly sessionId: string | null; readonly role: 'seller' | 'buyer'; readonly restored: boolean;
   readonly seller: string; readonly buyer: string; readonly assetId: string; readonly amountBaseUnits: string;
   readonly fiatCurrency: string; readonly fiatMinorUnits: string; readonly fiatScale: number;
