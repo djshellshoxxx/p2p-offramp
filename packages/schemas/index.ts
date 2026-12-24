@@ -18,3 +18,4 @@ export * from './src/saved-review.ts';
 export * from './src/backup-verification.ts';
 export * from './src/trade-drafts.ts';
 export * from './src/transport-selection.ts';
+export * from './src/lifecycle-semantics.ts';
