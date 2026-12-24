@@ -84,10 +84,18 @@ function InterruptedRestore({ profileId, busy, send }: { profileId: string; busy
 }
 
 function ProfileForms({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send }) {
-  const [createPass, setCreatePass] = useState(''), [unlockPass, setUnlockPass] = useState('');
+  const [createPass, setCreatePass] = useState(''), [createConfirm, setCreateConfirm] = useState(''), [unlockPass, setUnlockPass] = useState('');
   const [profile, setProfile] = useState(snapshot.restoredProfileId && snapshot.profileIds.includes(snapshot.restoredProfileId)
     ? snapshot.restoredProfileId : snapshot.profileIds[0] ?? '');
-  const create = (event: FormEvent) => { event.preventDefault(); const passphrase = createPass; setCreatePass(''); void send({ type: 'profile.create', passphrase }); };
+  // A typo here locks the profile for good: there is no passphrase recovery, and backups need the same passphrase. The vault imposes
+  // no minimum, so it is enforced here. The second field only reports a mismatch once it is as long as the first.
+  const createReady = createPass.length >= 12 && createPass === createConfirm;
+  const mismatch = createConfirm !== '' && createConfirm.length >= createPass.length && createConfirm !== createPass;
+  const create = (event: FormEvent) => {
+    event.preventDefault();
+    if (busy || !createReady) return;
+    const passphrase = createPass; setCreatePass(''); setCreateConfirm(''); void send({ type: 'profile.create', passphrase });
+  };
   const unlock = (event: FormEvent) => { event.preventDefault(); const passphrase = unlockPass; setUnlockPass(''); void send({ type: 'profile.unlock', profileId: profile, passphrase }); };
   return <section className="panel" aria-labelledby="profile-title">
     <h2 id="profile-title">Your encrypted profile</h2>
@@ -96,9 +104,12 @@ function ProfileForms({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; bu
       <form onSubmit={create}>
         <h3>Create a profile</h3>
         <label htmlFor="localnet-create-pass">New profile passphrase</label>
-        <input id="localnet-create-pass" type="password" autoComplete="new-password" minLength={12} maxLength={1024} required value={createPass} onChange={event => setCreatePass(event.target.value)} />
-        <p className="helper">Use at least 12 characters. Store the passphrase separately from your encrypted backup.</p>
-        <button className="primary" disabled={busy} type="submit">Create profile</button>
+        <input id="localnet-create-pass" type="password" autoComplete="new-password" minLength={12} maxLength={1024} required aria-describedby="localnet-create-help" value={createPass} onChange={event => setCreatePass(event.target.value)} />
+        <label htmlFor="localnet-create-confirm">Confirm new passphrase</label>
+        <input id="localnet-create-confirm" type="password" autoComplete="new-password" minLength={12} maxLength={1024} required aria-invalid={mismatch} aria-describedby="localnet-create-help" value={createConfirm} onChange={event => setCreateConfirm(event.target.value)} />
+        <p className="helper" id="localnet-create-help">Use at least 12 characters. There is no passphrase reset: a typo here locks this profile for good, and its encrypted backups need the same passphrase. Store the passphrase separately from your encrypted backup.</p>
+        {mismatch && <p className="notice error" id="localnet-create-mismatch" role="alert">The passphrases do not match.</p>}
+        <button className="primary" disabled={busy || !createReady} type="submit">Create profile</button>
       </form>
       {snapshot.profileIds.length > 0 && <form onSubmit={unlock}>
         <h3>Open an existing profile</h3>
