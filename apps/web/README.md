@@ -134,6 +134,12 @@ review and wallet confirmation.
   automatically. A take, offer or accept that the relay does not acknowledge reports
   `RELAY_ACK_UNKNOWN`. A cancel or reject that cannot be published reports
   `NEGOTIATION_DELIVERY_UNKNOWN`. Any later send is a new action the user starts.
+- Ending a negotiation is final locally, so it first waits (at most 10 seconds) for a free
+  relay publish slot. Without one, a manual cancel or reject ends and sends nothing and
+  reports `NEGOTIATION_END_NOT_SENT`. After `ad.withdraw`, takes whose cancel could not be
+  sent stay open and are reported once as `NEGOTIATION_STILL_OPEN`, or as
+  `NEGOTIATION_PARTLY_OPEN` when another take ended here without confirmed delivery. The
+  user ends each remaining one by hand. Nothing is sent later automatically.
 - A take, offer or accept that was not acknowledged can be republished by the explicit
   `delivery.retry` command (**Retry delivery** in Private negotiations). It resends the
   identical held wrap, signs nothing and makes no wallet or RPC call. It is refused while
