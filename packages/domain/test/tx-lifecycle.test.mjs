@@ -1283,6 +1283,58 @@ test('a block mined between receipt and nonce reads cannot retire an included fu
   } finally { close(env); }
 });
 
+// A block can be mined between the head read and the receipt read. The receipt is then newer than the observed head.
+test('a receipt newer than the observed head is a moving tip that records nothing', async () => {
+  for (const [label, wrap] of [
+    ['canonical header already visible', native => native],
+    ['header read still lags behind the receipt', native => ({ ...native, blockHashAt: async number => number === '1' ? ok(null) : native.blockHashAt(number) })],
+    ['header read answers from another fork', native => ({ ...native, blockHashAt: async number => number === '1' ? ok(h('other fork')) : native.blockHashAt(number) })],
+  ]) {
+    const env = await setup();
+    try {
+      const prepared = val(await env.life.prepare(fund()));
+      val(await env.life.submit(prepared));
+      const native = env.chain.reader();
+      let advance = true;
+      const reader = { ...wrap(native), async receipt(...args) {
+        if (advance) { advance = false; env.chain.mine(); }
+        return native.receipt(...args);
+      } };
+      env.life.dispose();
+      env.life = createEvmTxLifecycle({ journal: env.journal, reader, wallet: env.wallet.request, policy, retry });
+      const before = await stored(env, prepared.intentId), writes = env.store.writes;
+      const error = err(await env.life.reconcile(prepared.intentId), 'UNAVAILABLE');
+      assert.equal(error.retryable, true, label);
+      assert.deepEqual(await stored(env, prepared.intentId), before, label);
+      assert.equal(env.store.writes, writes, `${label}: no journal write`);
+      assert.equal(env.journal.isTerminalVerified(prepared.intentId), false);
+      await start(env);
+      assert.deepEqual([(await outcome(env, prepared.intentId)).outcome, (await stored(env, prepared.intentId)).state], ['pending', 'pending']);
+      env.chain.mine(); env.chain.finalized = env.chain.latest().number;
+      assert.equal((await outcome(env, prepared.intentId)).outcome, 'finalized', 'the next explicit reconcile sees one stable tip');
+      assert.equal(env.wallet.sends, 1, 'nothing is resent');
+    } finally { close(env); }
+  }
+});
+
+test('a receipt newer than the observed head does not excuse a contradictory transaction body', async () => {
+  const env = await setup();
+  try {
+    const prepared = val(await env.life.prepare(fund()));
+    val(await env.life.submit(prepared));
+    const native = env.chain.reader();
+    const reader = { ...native,
+      async receipt(...args) { if (env.chain.blocks.length === 1) env.chain.mine(); return native.receipt(...args); },
+      transaction: async hash => ok({ ...val(await native.transaction(hash)), value: '1' }),
+    };
+    env.life.dispose();
+    env.life = createEvmTxLifecycle({ journal: env.journal, reader, wallet: env.wallet.request, policy, retry });
+    const before = await stored(env, prepared.intentId);
+    err(await env.life.reconcile(prepared.intentId), 'INTEGRITY_FAILURE');
+    assert.deepEqual(await stored(env, prepared.intentId), before);
+  } finally { close(env); }
+});
+
 test('different hashes for a single height cannot supply both inclusion and finality', async () => {
   for (const mismatch of ['finalized', 'receipt']) {
     const env = await setup();

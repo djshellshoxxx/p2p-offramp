@@ -668,8 +668,11 @@ class EvmLifecycle implements EvmTxLifecycle {
           const receiptBlock = parsedReceipt.blockNumber;
           // A receipt is only evidence while its block is still canonical at that height.
           const canonical = await canonicalAt(receiptBlock);
-          if (canonical !== parsedReceipt.blockHash) noncanonicalReceipt = true;
-          else {
+          if (canonical !== parsedReceipt.blockHash) {
+            // Above the observed head neither a missing nor a different header proves this receipt stale.
+            if (BigInt(receiptBlock) > latestNumber) return movingTip();
+            noncanonicalReceipt = true;
+          } else {
             const rawTx = await read(s => this.#reader.transaction(knownHash, s));
             const tx = rawTx === null ? null : readTransaction(rawTx);
             // The receipt and body must describe the same inclusion, not a pending or differently mined view.
@@ -685,7 +688,8 @@ class EvmLifecycle implements EvmTxLifecycle {
       }
       if (receipt !== null) {
         const block = BigInt(receipt.blockNumber);
-        if (block > latestNumber) return stop('INTEGRITY_FAILURE');
+        // Mined after the head was read. Only a new read of one stable tip can classify it.
+        if (block > latestNumber) return movingTip();
         const deep = latestNumber - block + 1n >= BigInt(this.#policy.confirmations);
         evidence = 'receipt';
         if (receipt.status === 'reverted') outcome = deep ? 'reverted' : 'pending';
