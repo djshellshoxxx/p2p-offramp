@@ -11,11 +11,16 @@
  * whole message before this code sees it, so the frame cap bounds parse/crypto cost, not transient network buffering.
  * Read and publication sockets share maxRelays slots, including sockets closing without a close event. Publications
  * return LIMIT_EXCEEDED before opening any socket when all targets cannot fit; they are never queued or retried.
+ *
+ * Opt-in stored-history credit: the live token bucket alone would drop most of a stored replay. With the option on,
+ * a subscription may receive up to the sum of its own filter limits outside the bucket until its EOSE. Invariant:
+ * every frame parsed is paid for by one live token or by one unit of the per-connection history bound, and nothing
+ * a relay sends (or withholds) adds credit.
  */
 import type { Permit, SessionTransportPolicy, TransportScope } from '../../transport/index.ts';
 import type { RouteError } from '../../transport/index.ts';
 import { encodeClose, encodeEvent, encodeReq, matchesFilters, parseEvent, parseRelayFrame, FRAME_LIMITS, isHex64, withinBytes } from './nip01.ts';
-import type { EventCrypto, NostrEvent, RelayFilter } from './nip01.ts';
+import type { EventCrypto, FrameParse, NostrEvent, RelayFilter } from './nip01.ts';
 import { indexedValues } from './snapshot.ts';
 
 const GIFT_WRAP_KIND = 1059;
@@ -45,6 +50,10 @@ export const POOL_LIMITS = Object.freeze({
   maxGiftWrapHistorySeconds: 259_200,
   eventsPerMinute: 120, burst: 20, overloadWindowMs: 10_000, overloadWindowsToDisconnect: 3, maxEventsPerSubscription: 1000,
   maxDedupIds: 4096, maxPublishInFlight: 32, banPenalty: 10, maxReconnects: 6,
+  /** Stored-history credit (opt-in). 804 = 4 subscriptions x (2 filters x limit 100 + 1 EOSE); bytes are credited per unit of filter limit. */
+  maxHistoryFramesPerConnection: 804, historyBytesPerEvent: 16_384, historyWindowMs: 60_000,
+  /** Connections per relay that carry credit, as 1 + maxReconnects; stable uptime does not renew it, only an explicit retry or a new subscription set does. */
+  maxHistoryConnections: 7,
 });
 export interface PoolTiming {
   readonly backoffCeilingsMs: readonly number[]; readonly stableMs: number; readonly connectTimeoutMs: number; readonly publishTimeoutMs: number;
@@ -63,6 +72,8 @@ export interface PoolOptions {
   readonly nowSeconds?: () => number | null; // wall clock for history windows
   readonly timing?: Partial<PoolTiming>;
   readonly maxRelays?: number;
+  /** Admit stored history up to the requested filter limits, once per connection, outside the live rate limit. Default off. */
+  readonly storedHistoryCredit?: boolean;
   readonly onStatus?: (status: readonly RelayStatus[]) => void;
 }
 export interface SubscriptionHandlers {
@@ -82,12 +93,16 @@ export interface RelayPool {
 }
 
 interface Sub { readonly id: string; readonly filters: readonly RelayFilter[]; readonly handlers: SubscriptionHandlers; }
+interface HistoryCredit { events: number; bytes: number; readonly until: number; }
 interface RelayRec {
   readonly cfg: RelayConfig; state: RelayState; reason: string | null; failures: number; penalty: number;
   socket: RelaySocketLike | null; scope: TransportScope | null; timer: ReturnType<typeof setTimeout> | undefined; openedAt: number;
   tokens: number; refilledAt: number; windowIndex: number; windowDropped: number; overloadedWindows: number;
   counts: Map<string, number>; closedSubs: Set<string>; generation: number; connecting: AbortController | null;
+  /** Unspent credit per subscription still awaiting EOSE, inside the connection-wide frame and byte bounds. */
+  history: Map<string, HistoryCredit>; historyFrames: number; historyBytes: number; historyConnections: number;
 }
+const encoder = new TextEncoder();
 const refuse = (error: PoolError): PoolResult<never> => Object.freeze({ ok: false, error });
 /** Data-descriptor lookup up a bounded prototype chain (class instances, Object.create). Never invokes accessors; Object.prototype is not consulted. */
 const MAX_HANDLER_PROTO_DEPTH = 16;
@@ -106,6 +121,7 @@ export function createRelayPool(options: PoolOptions): RelayPool {
   const clock = options.clock ?? (() => performance.now());
   const random = options.random ?? Math.random;
   const connect = options.connect ?? webSocketConnector;
+  const storedHistoryCredit = options.storedHistoryCredit === true;
   const maxActive = Math.max(1, Math.min(options.maxRelays ?? POOL_LIMITS.maxRelays, POOL_LIMITS.maxRelays));
   // Delivery dedupe is keyed by (subscription, event id): one subscription's history never suppresses another's.
   // Invariant: at most maxDedupIds entries pool-wide (oldest evicted first); each value is its owning subscription id.
@@ -120,7 +136,8 @@ export function createRelayPool(options: PoolOptions): RelayPool {
     if (seenEndpoints.has(cfg.endpointId)) throw new RangeError('duplicate relay');
     seenEndpoints.add(cfg.endpointId);
     recs.push({ cfg: Object.freeze({ ...cfg }), state: 'idle', reason: null, failures: 0, penalty: 0, socket: null, scope: null, timer: undefined, openedAt: 0,
-      tokens: POOL_LIMITS.burst, refilledAt: clock(), windowIndex: 0, windowDropped: 0, overloadedWindows: 0, counts: new Map(), closedSubs: new Set(), generation: 0, connecting: null });
+      tokens: POOL_LIMITS.burst, refilledAt: clock(), windowIndex: 0, windowDropped: 0, overloadedWindows: 0, counts: new Map(), closedSubs: new Set(), generation: 0, connecting: null,
+      history: new Map(), historyFrames: 0, historyBytes: 0, historyConnections: 0 });
   }
   let closed = false, subCounter = 0, inFlight = 0;
 
@@ -137,7 +154,7 @@ export function createRelayPool(options: PoolOptions): RelayPool {
     const socket = r.socket, scope = r.scope; r.socket = null; r.scope = null;
     if (socket) { socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null; try { socket.close(); } catch { /* already closed */ } }
     try { scope?.dispose(); } catch { /* broker faults are fixed refusals */ }
-    r.counts.clear(); r.closedSubs.clear();
+    r.counts.clear(); r.closedSubs.clear(); r.history.clear(); r.historyFrames = 0; r.historyBytes = 0;
   }
   function fill(): void {
     if (closed || subs.size === 0) return;
@@ -180,6 +197,35 @@ export function createRelayPool(options: PoolOptions): RelayPool {
     r.windowDropped++;
     return false;
   }
+  function startHistory(r: RelayRec): void {
+    if (!storedHistoryCredit || r.historyConnections >= POOL_LIMITS.maxHistoryConnections) return;
+    r.historyConnections++;
+    r.historyFrames = POOL_LIMITS.maxHistoryFramesPerConnection; r.historyBytes = r.historyFrames * POOL_LIMITS.historyBytesPerEvent;
+  }
+  function grantHistory(r: RelayRec, sub: Sub): void {
+    if (r.historyFrames === 0) return;
+    const events = sub.filters.reduce((sum, filter) => sum + filter.limit, 0);
+    r.history.set(sub.id, { events, bytes: events * POOL_LIMITS.historyBytesPerEvent, until: clock() + POOL_LIMITS.historyWindowMs });
+  }
+  /** True when this frame may be parsed before the token bucket is consulted; settleHistory must then account for it. */
+  function historyAdmits(r: RelayRec, bytes: number): boolean {
+    if (r.history.size === 0) return false;
+    const now = clock();
+    for (const [id, credit] of r.history) if (now >= credit.until) r.history.delete(id);
+    return r.history.size > 0 && r.historyFrames > 0 && bytes <= r.historyBytes;
+  }
+  /** Charge stored events (and the EOSE ending them) to credit; anything else needs a live token, or is dropped at the connection's expense. */
+  function settleHistory(r: RelayRec, parsed: FrameParse, bytes: number): boolean {
+    let stored = false;
+    if (parsed.ok && (parsed.frame.type === 'EVENT' || parsed.frame.type === 'EOSE')) {
+      const credit = r.history.get(parsed.frame.subId);
+      if (credit !== undefined && parsed.frame.type === 'EOSE') stored = true;
+      else if (credit !== undefined && credit.events > 0 && bytes <= credit.bytes) { credit.events--; credit.bytes -= bytes; stored = true; }
+    }
+    if (!stored && take(r)) return true;
+    r.historyFrames--; r.historyBytes -= bytes;
+    return stored;
+  }
   // Subscription ids are `s<n>` (no ':') and event ids are 64 hex, so the composite key is unambiguous.
   const deliveryKey = (subId: string, eventId: string): string => `${subId}:${eventId}`;
   function remember(subId: string, eventId: string): void {
@@ -190,7 +236,7 @@ export function createRelayPool(options: PoolOptions): RelayPool {
     let open = 0;
     for (const sub of subs.values()) {
       if (open >= POOL_LIMITS.maxSubscriptionsPerRelay) break;
-      open++; r.counts.set(sub.id, 0);
+      open++; r.counts.set(sub.id, 0); grantHistory(r, sub);
       try { r.socket?.send(encodeReq(sub.id, sub.filters)); } catch { fail(r, null, 'send-failed'); return; }
     }
   }
@@ -199,11 +245,13 @@ export function createRelayPool(options: PoolOptions): RelayPool {
     if (r.scope === null || !r.scope.current()) { fail(r, null, 'revoked'); return; }
     if (typeof data !== 'string') { penalize(r, PENALTY.binary, 'binary-frame'); return; }
     if (!withinBytes(data, FRAME_LIMITS.maxFrameBytes)) { penalize(r, PENALTY.oversized, 'oversized-frame'); return; }
-    if (!take(r)) {
+    const bytes = r.history.size > 0 ? encoder.encode(data).byteLength : 0;
+    const early = historyAdmits(r, bytes) ? parseRelayFrame(data) : null;
+    if (!(early === null ? take(r) : settleHistory(r, early, bytes))) {
       if (r.overloadedWindows >= POOL_LIMITS.overloadWindowsToDisconnect) fail(r, null, 'overload');
       return;
     }
-    const parsed = parseRelayFrame(data);
+    const parsed = early ?? parseRelayFrame(data);
     if (!parsed.ok) { if (parsed.reason !== 'ignored') penalize(r, parsed.reason === 'oversized' ? PENALTY.oversized : PENALTY.malformed, parsed.reason); return; }
     const frame = parsed.frame;
     switch (frame.type) {
@@ -234,6 +282,7 @@ export function createRelayPool(options: PoolOptions): RelayPool {
       case 'EOSE': {
         const sub = subs.get(frame.subId);
         if (!sub || !r.counts.has(frame.subId)) { penalize(r, PENALTY.wrongSubscription, 'wrong-subscription'); return; }
+        r.history.delete(frame.subId); // stored replay is over: unused credit is forfeited
         if (r.closedSubs.has(frame.subId)) return;
         try { sub.handlers.onEose?.(r.cfg.endpointId); } catch { /* ignore */ }
         return;
@@ -242,7 +291,7 @@ export function createRelayPool(options: PoolOptions): RelayPool {
         // Only a currently requested subscription can end. Unsolicited ids must not consume
         // memory or pre-empt a future subscription whose id happens to match.
         if (!subs.has(frame.subId) || !r.counts.has(frame.subId)) { penalize(r, PENALTY.wrongSubscription, 'wrong-subscription'); return; }
-        r.closedSubs.add(frame.subId); return; // relay refused or ended it; never auto-resubscribed
+        r.history.delete(frame.subId); r.closedSubs.add(frame.subId); return; // relay refused or ended it; never auto-resubscribed
       case 'NOTICE': return; // text is never interpreted or surfaced
       case 'OK': penalize(r, PENALTY.unexpected, 'unexpected-ok');
     }
@@ -335,6 +384,7 @@ export function createRelayPool(options: PoolOptions): RelayPool {
     }
     r.socket = opened.socket; r.scope = opened.scope; r.openedAt = clock();
     r.tokens = POOL_LIMITS.burst; r.refilledAt = r.openedAt; r.windowIndex = Math.floor(r.openedAt / POOL_LIMITS.overloadWindowMs); r.windowDropped = 0; r.overloadedWindows = 0;
+    startHistory(r);
     setState(r, 'open'); emitStatus();
     // An observer may close the pool/subscription or revoke the broker synchronously.
     if (closed || r.generation !== generation) return;
@@ -389,9 +439,10 @@ export function createRelayPool(options: PoolOptions): RelayPool {
     }
     for (const r of recs) {
       if (r.state === 'open' && r.counts.delete(id)) { try { r.socket?.send(encodeClose(id)); } catch { /* ignore */ } }
-      r.closedSubs.delete(id);
+      r.closedSubs.delete(id); r.history.delete(id);
     }
     if (subs.size === 0) for (const r of recs) if (active(r)) { teardown(r); setState(r, 'idle'); r.failures = 0; }
+    if (subs.size === 0) for (const r of recs) r.historyConnections = 0;
     emitStatus();
   }
   async function publishOne(r: RelayRec, event: NostrEvent, signal: AbortSignal | undefined): Promise<PublishResult> {
@@ -448,8 +499,8 @@ export function createRelayPool(options: PoolOptions): RelayPool {
       if (closed) return refuse('CLOSED');
       if (subs.size >= POOL_LIMITS.maxSubscriptionsPerRelay) return refuse('LIMIT_EXCEEDED');
       const id = `s${++subCounter}`;
-      subs.set(id, { id, filters: normalized, handlers: captured });
-      for (const r of recs) if (r.state === 'open') { r.counts.set(id, 0); try { r.socket?.send(encodeReq(id, normalized)); } catch { fail(r, null, 'send-failed'); } }
+      const sub: Sub = { id, filters: normalized, handlers: captured }; subs.set(id, sub);
+      for (const r of recs) if (r.state === 'open') { r.counts.set(id, 0); grantHistory(r, sub); try { r.socket?.send(encodeReq(id, normalized)); } catch { fail(r, null, 'send-failed'); } }
       fill();
       return { ok: true as const, value: Object.freeze({ id, close: () => closeSub(id) }) };
     },
@@ -470,7 +521,7 @@ export function createRelayPool(options: PoolOptions): RelayPool {
     retry(endpointId) {
       const r = recs.find(x => x.cfg.endpointId === endpointId);
       if (!r || closed || (r.state !== 'failed' && r.state !== 'blocked')) return;
-      r.failures = 0; setState(r, 'idle'); emitStatus(); fill();
+      r.failures = 0; r.historyConnections = 0; setState(r, 'idle'); emitStatus(); fill();
     },
     status: status_,
     close() {
