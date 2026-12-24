@@ -169,7 +169,8 @@ export async function runSolanaRestoreBrowser() {
     await page.getByLabel('Wallet Standard wallet', { exact: true }).selectOption({ label: 'Local restore-only wallet' });
     await page.getByRole('button', { name: 'Use selected wallet', exact: true }).click();
     await page.getByRole('heading', { name: 'Your encrypted recovery profile', exact: true }).waitFor(); await idle();
-    await page.getByLabel('Profile passphrase', { exact: true }).fill(PASS);
+    await page.getByLabel('Passphrase for the new profile', { exact: true }).fill(PASS);
+    await page.getByLabel('Confirm passphrase for the new profile', { exact: true }).fill(PASS);
     await page.getByRole('button', { name: 'Create recovery profile', exact: true }).click();
     await wait(async () => /^[0-9a-f]{32}$/.test(await profileId()), 'created encrypted profile'); await idle();
     const originalId = await profileId(), originalRow = await encryptedRow(page, originalId);
@@ -181,7 +182,7 @@ export async function runSolanaRestoreBrowser() {
     await page.getByRole('button', { name: 'Lock profile', exact: true }).click();
     await wait(async () => (await state()).heldLockResult, 'real Worker lock result held at the document boundary');
     assert.equal(await profileId(), ''); assert.equal(await main.getAttribute('aria-busy'), 'true');
-    for (const label of ['Encrypted backup', 'Backup passphrase', 'New profile passphrase', 'Profile passphrase']) assert.equal(await page.getByLabel(label, { exact: true }).isDisabled(), true);
+    for (const label of ['Encrypted backup', 'Backup passphrase', 'New profile passphrase', 'Profile passphrase', 'Passphrase for the new profile', 'Confirm passphrase for the new profile']) assert.equal(await page.getByLabel(label, { exact: true }).isDisabled(), true);
     assert.equal(await page.getByRole('button', { name: 'Restore with a fresh key', exact: true }).isDisabled(), true);
     const heldResponses = await page.evaluate(() => window.__solanaRestoreFixture.releaseLock()); assert.ok(heldResponses >= 2); await idle();
     const chooseBackup = () => page.getByLabel('Encrypted backup', { exact: true }).setInputFiles({ name: 'public-restore.backup', mimeType: 'application/octet-stream', buffer: backup });
@@ -194,7 +195,7 @@ export async function runSolanaRestoreBrowser() {
     assert.notEqual(restoredRow.snapshot.ciphertext, originalRow.snapshot.ciphertext); assert.deepEqual(await encryptedRow(page, originalId), originalRow);
     assert.equal((await state()).buffers[0].zero, true, 'submitted document buffer was disposed after native Worker cloning');
     await lock();
-    for (const label of ['Encrypted backup', 'Backup passphrase', 'New profile passphrase', 'Profile passphrase']) assert.equal(await page.getByLabel(label, { exact: true }).inputValue(), '');
+    for (const label of ['Encrypted backup', 'Backup passphrase', 'New profile passphrase', 'Profile passphrase', 'Passphrase for the new profile', 'Confirm passphrase for the new profile']) assert.equal(await page.getByLabel(label, { exact: true }).inputValue(), '');
     await page.evaluate(() => window.__solanaRestoreFixture.armFile()); await chooseBackup();
     await wait(async () => (await state()).heldFileRead, 'actual native File read held');
     await page.getByLabel('Profile', { exact: true }).selectOption(restoredId); await page.getByLabel('Profile passphrase', { exact: true }).fill(DEST);
