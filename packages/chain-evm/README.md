@@ -38,7 +38,7 @@ Each job resolves the `finalized` header once (number `N`, hash `H`). Every stat
 {"method":"eth_call","params":[{"to":"<deployment address>","data":"0x<selector><tradeId>"},{"blockHash":"H","requireCanonical":true}]}
 ```
 
-`requireCanonical` is always `true`, and the object is frozen per job. These are the only block-parameter state reads the reader makes; it does not call `eth_getBalance`, `eth_getStorageAt`, `eth_getTransactionCount` or `eth_getProof`. Header reads are unchanged: the final recheck still asks `eth_getBlockByNumber(N)` and requires the same hash and timestamp, and receipts are still compared with the block at their own height.
+`requireCanonical` is always `true`, and the object is frozen per job. These are the only block-parameter state reads the reader makes; it does not call `eth_getBalance`, `eth_getStorageAt`, `eth_getTransactionCount` or `eth_getProof`. The final recheck asks `eth_getBlockByNumber(N)` and requires the same hash and timestamp.
 
 What this establishes, within one result:
 
@@ -50,15 +50,23 @@ What it does not establish:
 
 - That `H` is really finalized or canonical on the actual chain, or that the returned bytes are the state at `H`. The reader checks no state proof (`eth_getProof` against the header's `stateRoot`) and runs no light client. A dishonest RPC, or a non-compliant node that ignores the object and answers from another block, can still lie consistently.
 - Liveness. Behind a load balancer with lagging or forked backends, more reads fail closed than before. A caller may retry the whole read later; each job takes a new anchor.
-- Receipt finality below the anchor. `receipt()` compares the receipt's block with the header at the receipt's own
-  height. At the anchored height `N` that header must equal `H`, otherwise the read fails with `INTEGRITY_FAILURE`.
-  Below `N` the header is still matched by height only, so a backend on a short fork can answer the receipt, the
-  transaction and the header at that height consistently with each other but not with `H`'s chain. Binding older
-  receipts to `H` needs a parent-hash walk or a state proof, and is not implemented.
 - Other readers. The wallet's payment preflight, submit and contract-acceptance readers and the historical recovery
   tool also pin state by canonical block hash. The transaction lifecycle passes its observed finalized hash to its
   escrow-state reader, so that lookup cannot silently choose another block at the same height. Separate observations
-  still require honest RPC responses; no reader verifies state proofs or ancestry between independently read heights.
+  still require honest RPC responses; no reader verifies state proofs, and only the receipt walk below checks ancestry between heights.
+
+### Receipts below the anchor (parent-hash walk)
+
+`receipt()` and `settlement()` bind a receipt's block to `H`:
+
+- At height `N` the header must equal `H`, otherwise the read fails with `INTEGRITY_FAILURE`.
+- Below `N` the reader starts from the `parentHash` in the finalized header response that named `H`, and reads one header per height with `eth_getBlockByNumber`, down to the receipt's height. Each header must have the hash its child names. A null, malformed, mislabelled or mismatched header fails with `INTEGRITY_FAILURE`; a refused request fails with `UNAVAILABLE`. A backend on a short fork can no longer make its own receipt, transaction and header at an older height look final.
+- If the walk completes and the receipt names a different block at that height, the result is `reorged` with unknown success.
+- Above `N` the header is matched by height only. Such a receipt is never more than `pending`, but a forked backend can still affect whether it reads `pending` or `reorged`.
+
+The walk covers at most `MAX_ANCESTOR_WALK` (256) blocks. A receipt further below `H` fails with `UNAVAILABLE` before any ancestor header is read. The reads are sequential, use one job slot and share the job's deadline, so a slow RPC can reach `TIMEOUT` earlier. Neither result says anything about the transaction, and neither makes it safe to resend. Nothing falls back to a height-only match or to `latest`. Older receipts would need a state or receipt proof, which is not implemented; `read()` still reports the escrow state at `H`.
+
+The reader compares the hashes the RPC reports. It does not recompute a header's Keccak hash or check a receipt against `receiptsRoot`, so a dishonest RPC can still invent a linked chain. In `settlement()`, the two earlier observations are still compared with headers at their own heights and are not part of the walk.
 
 Evidence for the node behaviour: the success path with the object form runs against real Anvil in CI through
 `npm run test:evm:viem` (Anvil 1.5.1) and `npm run test:evm:local` (Anvil 1.7.1). The refusal codes (-32001 for an
@@ -74,4 +82,4 @@ node packages/chain-evm/test/reader.test.mjs
 npm run typecheck
 ```
 
-Tests cover native finalized-state validation, immutable mismatches, bad chain/genesis/code/anchors, malformed ABI/quantities, hostile response accessors, exact receipt bindings, pending/failure/reorg/unknown outcomes, cancellation, physical drain bounds and timeouts. The C-L1 tests use injected round-robin RPCs over honest EIP-1898 fake nodes (forked, ahead, behind). They check the exact block parameter, rejection of the object form, a reorged-out anchor, and that no result pairs the anchor with state from another block. The load-balancer regression test fails on the earlier number-pinned reader. Real local-EVM integration is owned by the coordinator/escrow harness.
+Tests cover native finalized-state validation, immutable mismatches, bad chain/genesis/code/anchors, malformed ABI/quantities, hostile response accessors, exact receipt bindings, pending/failure/reorg/unknown outcomes, cancellation, physical drain bounds and timeouts. The C-L1 tests use injected round-robin RPCs over honest EIP-1898 fake nodes (forked, ahead, behind). They check the exact block parameter, rejection of the object form, a reorged-out anchor, and that no result pairs the anchor with state from another block. The load-balancer regression test fails on the earlier number-pinned reader. The S2 tests cover the parent-hash walk: a linked chain, a consistent fork, one inconsistent backend, broken links, the depth bound, and stopping on abort, dispose or timeout. Real local-EVM integration is owned by the coordinator/escrow harness.
