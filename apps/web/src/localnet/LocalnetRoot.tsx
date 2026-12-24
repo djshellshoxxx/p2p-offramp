@@ -4,7 +4,7 @@ import { MAX_BACKUP_BYTES } from '../../../../packages/schemas/index.ts';
 import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
 import { createLocalnetClient } from './client.ts';
 import { LOCALNET_BANNER, loadInjectedLocalnetConfig, type LocalnetConfig } from './config.ts';
-import type { LocalnetClient, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView } from './protocol.ts';
+import type { LocalnetClient, LocalnetQuarantinedTrade, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView } from './protocol.ts';
 import { AUTO_LOCK_NOTICE, AUTO_LOCK_TITLE, SESSION_LOCK_NOTE, observeLock, reviewCountdown, type LockEvent, type LockWatch } from './lock-notice.ts';
 import { resultCopy } from './result-copy.ts';
 import { exactAmount } from './display.ts';
@@ -679,11 +679,37 @@ function TradeList({ snapshot, busy, send, now }: { snapshot: LocalnetSnapshot; 
     <h2 id="trades-title">Your trades</h2>
     {capacity && <p className="helper" data-testid="trade-capacity">Trade slots used: {capacity.used} of {capacity.limit}</p>}
     {capacity && capacity.used >= capacity.limit && <p className="notice" role="status">This profile cannot save another trade. New terms cannot be offered or accepted until you archive a finished one. Open trades keep working.</p>}
-    {snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}
+    {snapshot.quarantinedTrades?.map(trade => <QuarantinedTrade key={trade.key} trade={trade} />)}
+    {snapshot.trades.length === 0 && !snapshot.quarantinedTrades && <p className="helper">Agreed terms and recovery records will appear here.</p>}
     {snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} facts={() => <LocalnetTradeFacts trade={trade} />} notes={() => <TradeNotes trade={trade} />} status={
       <LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now}
         renderReceipt={() => <SettlementReceipt trade={trade} busy={busy}
           check={hash => { void send({ type: 'receipt.check', tradeId: trade.id, hash }); }} />} />
     } />)}
   </section>;
+}
+
+/** Read-only record of a saved trade this build cannot act on. It takes no `send`, so it can never offer an action. */
+function QuarantinedTrade({ trade }: { trade: LocalnetQuarantinedTrade }) {
+  const reasons: Record<LocalnetQuarantinedTrade['reason'], string> = {
+    UNKNOWN_NETWORK: 'This build does not list its network.', UNKNOWN_DEPLOYMENT: 'This build does not list its escrow deployment.',
+    UNSUPPORTED_ASSET: 'This build does not support its asset.', UNSUPPORTED_CAPABILITY: 'Its terms need a capability this build does not support.',
+    DEPLOYMENT_CHANGED: 'This build lists a different escrow address under the same deployment ID.',
+    OVER_CAPACITY: 'This profile holds more trades than this build can open at once.' };
+  return <article className="panel" data-testid="quarantined-trade">
+    <h3>{trade.role === 'seller' ? 'Your sale' : 'Your purchase'} · not supported by this build</h3>
+    <p className="notice" role="status"><code>{trade.reason}</code>. {reasons[trade.reason]} This record is read-only. Its chain state was not checked, so do not pay or assume that it is settled.</p>
+    <dl className="localnet-facts">
+      <dt>Trade ID (terms hash)</dt><dd>{trade.termsHash ? <code>{trade.termsHash}</code> : 'Unknown. This profile has no complete acceptance proof for these terms.'}</dd>
+      <dt>Network and deployment</dt><dd><code>{trade.networkId}</code> · <code>{trade.deploymentId}</code></dd>
+      <dt>Asset and amount</dt><dd>{trade.amountBaseUnits} base units · {trade.assetKind} <code>{trade.asset}</code></dd>
+      <dt>Seller wallet</dt><dd><code>{trade.seller}</code></dd>
+      <dt>Buyer wallet</dt><dd><code>{trade.buyer}</code></dd>
+      <dt>Refund deadline</dt><dd>{trade.escrowExpirySeconds} Unix seconds</dd>
+    </dl>
+    <p>If this escrow was funded, use the offline canonical EVM recovery guide, <code>docs/recovery/CANONICAL-EVM.md</code>, with the trade ID and the original deployment.
+      Its <code>inspect</code> command reads the escrow. <code>prepare-release</code>, <code>prepare-refund</code> and <code>prepare-withdraw</code> build unsigned calls for your own wallet.</p>
+    <p className="helper">{trade.reason === 'OVER_CAPACITY' ? 'Archive a finished trade, then lock and unlock this profile to open this one.'
+      : 'A build that lists the original deployment and asset opens this trade again.'} It uses one trade slot and cannot be archived here.</p>
+  </article>;
 }

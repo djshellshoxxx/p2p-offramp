@@ -7,7 +7,7 @@ import { BackupError, EncryptedVaultService, EncryptedBackupService, type VaultS
 import { decodeBase64url, encodeBase64url, decodeIdentityPayload, encodeIdentityPayload, IDENTITY_PROVIDER_ID, MAX_PAYLOAD_BYTES, MAX_VAULT_PROFILES,
   parseBackupVerificationReceipt, type BackupVerificationReceipt, type PrivateIdentityRecordV1, type VaultSession, type VaultSessionLease, type Intent, type CoreResult, type TradeBinding } from '../../../../packages/schemas/index.ts';
 import { createCoreError, createOperationId, reviewTermsBytes, TERMS_REVIEW_FORMAT, encodePrivateAgreement, encodeCapabilities,
-  checkFundingWindow, sha256Hex, TermsError, type ReviewedEvmTerms, type PrivateAgreementV1 } from '../../../../packages/domain/index.ts';
+  checkFundingWindow, sha256Hex, TermsError, type EvmTradeTermsV1, type ReviewedEvmTerms, type PrivateAgreementV1 } from '../../../../packages/domain/index.ts';
 import { createLifecycleJournal, createEvmTxLifecycle, evmFinalityPolicy, type EvmTxLifecycle, type LifecycleJournal, type PreparedEvmIntent } from '../../../../packages/domain/localnet.ts';
 import { EvmChainReader, type LiveAnchor } from '../../../../packages/chain-evm/localnet.ts';
 import { settlementView } from './settlement.ts';
@@ -22,7 +22,7 @@ import { createTermsExchange, adAddress, adBookKey, checkpointMatchesRequest, pa
   type TermsExchange, type SentMessage, type SessionView } from '../../../../packages/exchange/index.ts';
 import { createDurableTradeChat, encodeMessage, DEFAULT_HISTORY_MESSAGES, type DurableTradeChat } from '../../../../packages/messaging/index.ts';
 import type { LocalnetConfig } from './config.ts';
-import type { LocalnetCommand, LocalnetOfferRefusal, LocalnetPayment, LocalnetResult, LocalnetReview, LocalnetSessionView, LocalnetSnapshot, LocalnetTradeView, ManualRiskAcknowledgement, ManualRiskDisclosure } from './protocol.ts';
+import type { LocalnetCommand, LocalnetOfferRefusal, LocalnetPayment, LocalnetQuarantinedTrade, LocalnetResult, LocalnetReview, LocalnetSessionView, LocalnetSnapshot, LocalnetTradeView, ManualRiskAcknowledgement, ManualRiskDisclosure } from './protocol.ts';
 import { createLocalnetRelayRoute, LOCALNET_RELAY_ENDPOINT } from './relay-route.ts';
 import { reviewedTermsRequest, reviewedTransactionRequest } from './review-requests.ts';
 import { readFeePreview, transactionFeeFields } from './fee-preview.ts';
@@ -77,6 +77,9 @@ function insideFundingWindow(reviewed: ReviewedEvmTerms, chainTimeSeconds: strin
   catch (error) { if (error instanceof TermsError) return false; throw error; }
 }
 
+/** Valid saved terms that this build's registry does not list. Every other review refusal means a damaged record. */
+const UNLISTED_TERMS: readonly string[] = ['UNKNOWN_NETWORK', 'UNKNOWN_DEPLOYMENT', 'UNSUPPORTED_ASSET'] satisfies readonly LocalnetQuarantinedTrade['reason'][];
+
 interface Trade {
   readonly recordId: string; readonly bytes: Uint8Array; readonly reviewed: ReviewedEvmTerms; readonly role: 'seller' | 'buyer';
   readonly counterparty: string; readonly restored: boolean; sessionId: string | null; acceptance: string;
@@ -120,6 +123,8 @@ export class LocalnetController {
   #journal: LifecycleJournal | null = null; #life: EvmTxLifecycle | null = null;
   #book: OrderBook | null = null; #pool: RelayPool | null = null; #eventCrypto: Awaited<ReturnType<typeof createRelayEventCrypto>> | null = null;
   #route: ReturnType<typeof createLocalnetRelayRoute> | null = null; #exchange: TermsExchange | null = null;
+  /** Saved trades this build cannot act on, by terms hash or record digest. Display and capacity only: no command looks here. */
+  #quarantined = new Map<string, LocalnetQuarantinedTrade>();
   #trades = new Map<string, Trade>(); #sessionIds = new Set<string>(); #selectedSessionId: string | null = null; #intents: readonly Intent[] = [];
   #selectedEndId: string | null = null;
   #review: Review | null = null; #epoch = 0; #sequence = 0; #busy = false; #closed = false; #dropping = false;
@@ -185,7 +190,7 @@ export class LocalnetController {
     this.#exchange?.close(); this.#exchange = null; this.#ports?.dispose(); this.#ports = null;
     this.#life?.dispose(); this.#life = null; this.#journal?.dispose(); this.#journal = null; this.#native?.dispose(); this.#native = null; this.#reader = null;
     for (const trade of this.#trades.values()) { trade.bytes.fill(0); trade.chat.close(); }
-    this.#trades.clear(); this.#sessionIds.clear(); this.#selectedSessionId = null; this.#intents = []; this.#book = null; this.#emittedBook = ''; this.#eventCrypto?.dispose(); this.#eventCrypto = null; this.#inbox = [];
+    this.#trades.clear(); this.#quarantined.clear(); this.#sessionIds.clear(); this.#selectedSessionId = null; this.#intents = []; this.#book = null; this.#emittedBook = ''; this.#eventCrypto?.dispose(); this.#eventCrypto = null; this.#inbox = [];
     for (const feed of this.#feeds) if (feed.timer !== undefined) clearTimeout(feed.timer);
     this.#feeds = []; this.#wraps = null; this.#kept.clear(); this.#tries.clear(); this.#handled.clear(); this.#missed = false; this.#lost = false; this.#undelivered.clear(); this.#refusedOffers.clear(); this.#head = null;
     this.#secret?.fill(0); this.#secret = null; this.#publicKey = null; this.#wallet = null; this.#relay = 'closed';
@@ -283,7 +288,8 @@ export class LocalnetController {
           buyerAddress: session.buyerAddress, tradeId: session.terms?.hash ?? null, ...this.#offerContext(session, listed),
           refusedOffer: session.state === 'taken' ? this.#refusedOffers.get(id) ?? null : null, deliveryPending: this.#deliveryView(id) }] : []; }) : [],
         trades, review: open ? this.#review?.public ?? null : null,
-        ...(open ? { tradeCapacity: { used: this.#trades.size, limit: MAX_TRADES } } : {}), error: this.#error },
+        ...(open && this.#quarantined.size ? { quarantinedTrades: [...this.#quarantined.values()] } : {}),
+        ...(open ? { tradeCapacity: { used: this.#trades.size + this.#quarantined.size, limit: MAX_TRADES } } : {}), error: this.#error },
     };
   }
   /** An open socket is not enough: say so when a subscription stayed closed or a message could not be recovered. Unlocking again replays. */
@@ -668,12 +674,55 @@ export class LocalnetController {
           raw.counterpartyPublicKey === this.#publicKey || raw.role !== 'seller' && raw.role !== 'buyer') fail('INTEGRITY_FAILURE');
       const bytes = decodeBase64url(raw.terms, 1, 64 * 1024);
       try {
-        const reviewed = value(await reviewTermsBytes(this.#config.registry, bytes)); this.#guard(epoch);
-        if (!this.#supported(reviewed) || reviewed.unsupportedCapabilities.length || this.#trades.size >= MAX_TRADES || this.#trades.has(idOf(reviewed))) fail('INTEGRITY_FAILURE');
-        const id = idOf(reviewed), acknowledged = await this.#hasConsent(id, raw.role); this.#guard(epoch);
-        this.#trades.set(id, this.#newTrade(record.id, bytes, reviewed, raw.role, raw.counterpartyPublicKey, null, true, acknowledged));
+        const result = await reviewTermsBytes(this.#config.registry, bytes); this.#guard(epoch);
+        if (!result.ok && !UNLISTED_TERMS.includes(result.code)) return fail(result.code);
+        // An unlisted result comes after every shape and hash check of the terms, so the same bytes hold canonical terms.
+        const terms = result.ok ? evmTermsFromReviewed(result.value) : (JSON.parse(new TextDecoder().decode(bytes)) as { terms: EvmTradeTermsV1 }).terms;
+        const deployment = this.#config.registry.deployment(terms.networkId, terms.deploymentId);
+        const id = deployment && evmTermsHash({ chainId: this.#config.network.chainIdentity, verifyingContract: deployment.address }, terms);
+        const acknowledged = id !== null && await this.#hasConsent(id, raw.role); this.#guard(epoch);
+        // Terms name a deployment ID, not its address. Without consent at this hash, the signed history says which hash was agreed.
+        const agreed = acknowledged ? id : await this.#agreedHash(bytes, terms.orderId); this.#guard(epoch);
+        const termsHash = agreed ?? id, key = termsHash ?? await sha256Hex(Uint8Array.from(bytes)); this.#guard(epoch);
+        if (this.#trades.has(key) || this.#quarantined.has(key)) fail('INTEGRITY_FAILURE');
+        const reason = !result.ok ? result.code as LocalnetQuarantinedTrade['reason'] : result.value.unsupportedCapabilities.length ? 'UNSUPPORTED_CAPABILITY'
+          : !this.#supported(result.value) ? 'UNSUPPORTED_ASSET' : termsHash !== id ? 'DEPLOYMENT_CHANGED'
+          : this.#trades.size >= MAX_TRADES ? 'OVER_CAPACITY' : null;
+        if (reason === null && result.ok) {
+          this.#trades.set(key, this.#newTrade(record.id, bytes, result.value, raw.role, raw.counterpartyPublicKey, null, true, acknowledged));
+        } else this.#quarantined.set(key, Object.freeze({ key, termsHash, reason: reason!, role: raw.role, networkId: terms.networkId, deploymentId: terms.deploymentId,
+          seller: terms.seller, buyer: terms.buyer, assetKind: terms.assetKind, asset: terms.asset, amountBaseUnits: terms.amountBaseUnits,
+          escrowExpirySeconds: terms.escrowExpirySeconds }));
       } finally { bytes.fill(0); }
     }
+  }
+  /**
+   * The terms hash inside this profile's saved acceptance history whose signed offer carries exactly these terms, or null.
+   * Read-only: unreadable or unrelated history is skipped, as on every unlock, and grants nothing.
+   */
+  async #agreedHash(terms: Uint8Array, orderId: string): Promise<string | null> {
+    const epoch = this.#epoch, records = value(await this.#vault.list(this.#session!.sessionId, 'preference')); this.#guard(epoch);
+    for (const record of records) {
+      let raw: { format?: unknown; tradeId?: unknown; checkpoint?: unknown } | null;
+      try {
+        const bytes = decodeBase64url(record.payload, 1, MAX_PAYLOAD_BYTES);
+        try { raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); } finally { bytes.fill(0); }
+      } catch { continue; }
+      if (raw?.format !== HISTORY_FORMAT) continue;
+      const checkpoint = parseExchangeCheckpoint(raw.checkpoint), offer = checkpoint?.history[0];
+      if (!offer || checkpoint.session.orderId !== orderId) continue;
+      const opened = await unwrapGiftWrap(offer.wrap, this.#secret!, this.#messaging, { now: this.#seconds(),
+        rumorLimits: { maxContentBytes: MAX_ENVELOPE_BYTES, maxTags: 4, maxTagItems: 2, maxTagItemBytes: 256,
+          maxJsonBytes: MAX_RUMOR_JSON_BYTES, allowedKinds: [KIND_PRIVATE_DIRECT_MESSAGE] } }).catch(() => null);
+      this.#guard(epoch);
+      const env = opened && parseEnvelopeV2(opened.rumor.content);
+      if (!env || env.type !== 'terms-offer' || env.sender !== opened.rumor.pubkey || env.sender !== checkpoint.session.seller ||
+          !('terms' in env.body) || env.termsHash !== raw.tradeId || env.body.acceptance.binding.termsHash !== env.termsHash) continue;
+      const offered = new TextEncoder().encode(env.body.terms);
+      try { if (offered.length === terms.length && offered.every((byte, index) => byte === terms[index])) return env.termsHash; }
+      finally { offered.fill(0); }
+    }
+    return null;
   }
   #newTrade(recordId: string, bytes: Uint8Array, reviewed: ReviewedEvmTerms, role: 'seller' | 'buyer', counterparty: string, sessionId: string | null, restored: boolean, manualRiskAcknowledged: boolean): Trade {
     const chat = value(createDurableTradeChat({ vault: this.#vault, session: this.#session!, provider: this.#messaging,
@@ -687,9 +736,10 @@ export class LocalnetController {
       reviewed.network.id === this.#config.network.id && reviewed.deployment.id === this.#config.network.deployments[0]!.id &&
       reviewed.deployment.address === deployment.address && deployment.supportedAssetIds.includes(reviewed.asset.id);
   }
-  /** True when these terms would need a new record and none is free. A saved trade never needs a second one. */
+  /** True when these terms would need a new record and none is free. A saved trade never needs a second one, quarantined or not. */
   #atCapacity(termsHash: string | null): boolean {
-    return this.#trades.size >= MAX_TRADES && (termsHash === null || !this.#trades.has(termsHash));
+    if (termsHash !== null && this.#quarantined.has(termsHash)) return true;
+    return this.#trades.size + this.#quarantined.size >= MAX_TRADES && (termsHash === null || !this.#trades.has(termsHash));
   }
   async #saveSession(sessionId: string): Promise<void> {
     const session = this.#exchange!.session(sessionId); if (!session?.terms) return;

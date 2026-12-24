@@ -122,6 +122,15 @@ export interface LocalnetTradeView {
   readonly tokenReadError: boolean;
   readonly canApprove: boolean; readonly canFund: boolean; readonly canRelease: boolean; readonly canRefund: boolean;
 }
+/** A saved trade this build cannot act on. Read-only: no command accepts it, and it holds no payment instructions. */
+export interface LocalnetQuarantinedTrade {
+  readonly key: string;
+  /** The escrow's trade ID. Null when no saved history or registered deployment establishes it; it is never guessed. */
+  readonly termsHash: string | null;
+  readonly reason: 'UNKNOWN_NETWORK' | 'UNKNOWN_DEPLOYMENT' | 'UNSUPPORTED_ASSET' | 'UNSUPPORTED_CAPABILITY' | 'DEPLOYMENT_CHANGED' | 'OVER_CAPACITY';
+  readonly role: 'seller' | 'buyer'; readonly networkId: string; readonly deploymentId: string; readonly seller: string; readonly buyer: string;
+  readonly assetKind: 'native' | 'erc20'; readonly asset: string; readonly amountBaseUnits: string; readonly escrowExpirySeconds: string;
+}
 export interface LocalnetSnapshot {
   readonly version: 1; readonly phase: 'locked' | 'ready' | 'working'; readonly profileIds: readonly string[];
   /** Public inventory information survives a lock even if the opening request was cancelled. */
@@ -130,7 +139,9 @@ export interface LocalnetSnapshot {
   readonly wallet: { readonly account: string; readonly chainId: '31337' } | null;
   readonly relay: string; readonly ads: readonly LocalnetAdView[]; readonly sessions: readonly LocalnetSessionView[];
   readonly trades: readonly LocalnetTradeView[]; readonly review: LocalnetReview | null;
-  /** Saved trades in the open profile. Absent while locked. */
+  /** Absent while locked and when every saved trade is supported. */
+  readonly quarantinedTrades?: readonly LocalnetQuarantinedTrade[];
+  /** Saved trades in the open profile, quarantined ones included. Absent while locked. */
   readonly tradeCapacity?: { readonly used: number; readonly limit: number };
   readonly error: string | null;
 }
