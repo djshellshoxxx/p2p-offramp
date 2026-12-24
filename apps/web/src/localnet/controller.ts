@@ -27,6 +27,7 @@ import { createLocalnetRelayRoute, LOCALNET_RELAY_ENDPOINT } from './relay-route
 import { reviewedTermsRequest, reviewedTransactionRequest } from './review-requests.ts';
 import { readFeePreview, transactionFeeFields } from './fee-preview.ts';
 import { LocalnetFailure, clearVerificationInput, fail, fields, parseLocalnetCommand, parseManualRiskAcknowledgement } from './validation.ts';
+import { HOLD_BLOCKS, holdUntilBlock, latestHead, type LatestHead } from './hold-status.ts';
 import { erc20FundingReady, nextErc20Approval, readErc20FundingState, type Erc20FundingState } from './erc20-funding.ts';
 
 const TRADE_FORMAT = 'p2p-offramp/localnet-private-trade/v1';
@@ -133,6 +134,8 @@ export class LocalnetController {
   /** `missed`: a wrap was dropped at a bound and only relay replay can return it. `lost`: a kept wrap ran out of attempts. */
   #missed = false; #lost = false;
   #paymentGeneration = 0;
+  /** Latest block of the last refresh. Display only: every gate and preflight reads the chain itself. */
+  #head: LatestHead | null = null;
   #walletRevocation: Promise<void> = Promise.resolve();
   constructor(config: LocalnetConfig, provider: Eip1193Provider, options: LocalnetControllerOptions = {}) {
     if (config.ReleaseEnabled !== 0 || config.network.chainIdentity !== '31337' || config.network.deployments.length !== 1) fail('LOCALNET_CONFIG_INVALID');
@@ -141,7 +144,7 @@ export class LocalnetController {
     this.#backup = new EncryptedBackupService(options.store);
     this.#adapter = new EvmWalletAdapter(provider, 'localnet-external-wallet', config.registry);
     this.#adapter.subscribe(() => {
-      this.#wallet = null; this.#clearReview(); this.#operation.abort(); this.#operation = new AbortController();
+      this.#wallet = null; this.#head = null; this.#clearReview(); this.#operation.abort(); this.#operation = new AbortController();
       for (const trade of this.#trades.values()) trade.settlement = null;
       const life = this.#life;
       if (life) {
@@ -180,7 +183,7 @@ export class LocalnetController {
     for (const trade of this.#trades.values()) { trade.bytes.fill(0); trade.chat.close(); }
     this.#trades.clear(); this.#sessionIds.clear(); this.#selectedSessionId = null; this.#intents = []; this.#book = null; this.#emittedBook = ''; this.#eventCrypto?.dispose(); this.#eventCrypto = null; this.#inbox = [];
     for (const feed of this.#feeds) if (feed.timer !== undefined) clearTimeout(feed.timer);
-    this.#feeds = []; this.#wraps = null; this.#kept.clear(); this.#tries.clear(); this.#handled.clear(); this.#missed = false; this.#lost = false; this.#undelivered.clear();
+    this.#feeds = []; this.#wraps = null; this.#kept.clear(); this.#tries.clear(); this.#handled.clear(); this.#missed = false; this.#lost = false; this.#undelivered.clear(); this.#head = null;
     this.#secret?.fill(0); this.#secret = null; this.#publicKey = null; this.#wallet = null; this.#relay = 'closed';
     this.#adapter.disconnect(); this.#vault.lockAll();
     if (this.#idle !== undefined) clearTimeout(this.#idle); this.#idle = undefined; this.#dropping = false;
@@ -211,6 +214,12 @@ export class LocalnetController {
       intent.version === 2 && intent.sendMarkedAt !== null && intent.action === 'approve' && intent.state === 'broadcast-unknown' &&
       intent.submission.chain === 'evm' && intent.submission.hash === null && intent.submission.nonce !== null;
   }
+  /** When reconciliation may classify a marked send that left no hash. The marker itself stays untouched. */
+  #holdView(intent: Intent): Pick<LocalnetTradeView['intents'][number], 'holdUntilBlock' | 'latestBlock'> {
+    const until = intent.state === 'broadcast-unknown' && intent.submission.chain === 'evm' && intent.submission.hash === null
+      ? holdUntilBlock(intent.preparedRequest) : null;
+    return until === null ? {} : { holdUntilBlock: until, latestBlock: this.#head?.block ?? null };
+  }
   #snapshot(payment?: LocalnetPayment): { readonly snapshot: LocalnetSnapshot; readonly bookKey: string } {
     const open = this.#current(), account = this.#wallet?.account;
     const listed = open ? (this.#book?.list() ?? []) : [];
@@ -237,9 +246,10 @@ export class LocalnetController {
         canArchive: !this.#review && fresh && this.#intentsSettled(id) && (trade.state === 'released' || trade.state === 'refunded' ||
           trade.state === 'absent' && BigInt(this.#seconds()) >= BigInt(r.acceptBeforeSeconds)),
         settlement: trade.settlement ?? null, chainState: trade.state, chainObservedAtMs: trade.observedAt, chainFresh: fresh, chainTimeSeconds: trade.chainTimestamp,
+        chainLagSeconds: this.#head?.lagSeconds ?? null,
         intents: intents.map(intent => ({ id: intent.intentId, action: intent.action, state: intent.state,
           hash: intent.submission.chain === 'evm' ? intent.submission.hash : null,
-          ...(this.#canRecoverApproval(id, trade, intent) ? { canRecoverApproval: true } : {}) })),
+          ...this.#holdView(intent), ...(this.#canRecoverApproval(id, trade, intent) ? { canRecoverApproval: true } : {}) })),
         chat: trade.messages ?? [], chatUnavailable: trade.messages === null,
         approval, tokenReadError: trade.tokenReadError, canApprove: admission && approval !== null && approval.nextAmountBaseUnits !== null,
         canFund: admission && (r.asset.kind === 'native' || trade.tokenState !== null && erc20FundingReady(r.amountBaseUnits, trade.tokenState)),
@@ -516,7 +526,7 @@ export class LocalnetController {
     const deployment = this.#config.network.deployments[0]!;
     this.#reader = createEip1193ChainReader({ request, escrow: deployment.address, now: this.#now });
     this.#life = createEvmTxLifecycle({ journal: this.#journal, reader: this.#reader,
-      wallet: request, policy: evmFinalityPolicy(this.#config.network, 1, 12), now: this.#now });
+      wallet: request, policy: evmFinalityPolicy(this.#config.network, 1, HOLD_BLOCKS), now: this.#now });
     await this.#loadTrades(); this.#guard(epoch);
     // Canonical recovery keeps value-moving prepares until their block lease expires. Unknown/broadcast intents retain provenance.
     value(await this.#life.recover(this.#operation.signal)); this.#guard(epoch); this.#intents = value(await this.#journal.list(this.#operation.signal));
@@ -1375,6 +1385,14 @@ export class LocalnetController {
     const status = value(await this.#exchange!.acceptanceStatus(trade.sessionId!, 'display', this.#operation.signal)); this.#guard(epoch);
     trade.acceptance = status.termsHash === idOf(trade.reviewed) ? status.state : 'invalid';
   }
+  /** One latest-block read for the hold and chain-clock notes. A failure only leaves them out. */
+  async #readHead(): Promise<void> {
+    const epoch = this.#epoch, signal = this.#operation.signal;
+    let head: LatestHead | null = null;
+    try { head = latestHead(await this.#provider.request({ method: 'eth_getBlockByNumber', params: ['latest', false] }), this.#seconds()); }
+    catch { /* No note without a reading. */ }
+    this.#guard(epoch); this.#head = signal.aborted ? null : head;
+  }
   async #refresh(): Promise<void> {
     for (const trade of this.#trades.values()) trade.settlement = null;
     const epoch = this.#epoch; this.#guard(epoch);
@@ -1392,6 +1410,7 @@ export class LocalnetController {
     this.#syncSessions();
     // G20: finish all native observations before reading optional, locally stored chat proofs.
     for (const trade of this.#trades.values()) { await this.#observe(trade); this.#guard(epoch); }
+    if (this.#trades.size) await this.#readHead();
     for (const trade of this.#trades.values()) {
       if (trade.sessionId) { await this.#displayAcceptance(trade); this.#guard(epoch); }
     }

@@ -9,6 +9,7 @@ import { AUTO_LOCK_NOTICE, AUTO_LOCK_TITLE, SESSION_LOCK_NOTE, observeLock, revi
 import { resultCopy } from './result-copy.ts';
 import { exactAmount } from './display.ts';
 import { ACCEPT_MINUTES, ESCROW_HOURS, parseOfferTiming } from './offer-timing.ts';
+import { chainLagNote, holdNote } from './hold-status.ts';
 import { relayOffersNote, relayStatusNote, walletNote } from './relay-note.ts';
 import { autoRefreshPausedNote, isEditingField, scheduleAutoRefresh, shouldAutoRefresh } from './refresh-schedule.ts';
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
@@ -55,6 +56,14 @@ function WalletNote() {
 function AutoRefreshPausedNote({ snapshot }: { snapshot: LocalnetSnapshot }) {
   const note = autoRefreshPausedNote(snapshot);
   return note ? <p className="helper" data-testid="auto-refresh-paused">{note}</p> : null;
+}
+// Why a trade is waiting on the chain. Passed to each trade as a render function, like its facts.
+function TradeNotes({ trade }: { trade: LocalnetTradeView }) {
+  const lag = chainLagNote(trade);
+  return <>
+    {trade.intents.map(intent => { const note = holdNote(intent); return note && <p className="notice" role="status" data-testid="hold-note" key={intent.id}>{intent.action} · {note}</p>; })}
+    {lag && <p className="notice" role="status" data-testid="chain-lag-note">{lag}</p>}
+  </>;
 }
 // Hands the registry's asset decimals to every trade card below it. Its context is read inside the component, never in
 // the slices of this file that the tests execute.
@@ -359,9 +368,9 @@ function ReviewActions({ review, busy, expired, send }: { review: LocalnetReview
   </>;
 }
 
-// `status` and `facts` come from the caller so this function stays free of module references (see localnet-resumption-ui.test.mjs).
-// `facts` is a render function because the tests that execute TradeList do not define the component it renders.
-function Trade({ trade, busy, send, status, facts }: { trade: LocalnetTradeView; busy: boolean; send: Send; status?: ReactNode; facts?: () => ReactNode }) {
+// `status`, `facts` and `notes` come from the caller so this function stays free of module references (see localnet-resumption-ui.test.mjs).
+// `facts` and `notes` are render functions because the tests that execute TradeList do not define the components they render.
+function Trade({ trade, busy, send, status, facts, notes }: { trade: LocalnetTradeView; busy: boolean; send: Send; status?: ReactNode; facts?: () => ReactNode; notes?: () => ReactNode }) {
   const [fiatReceived, setFiatReceived] = useState(false), [text, setText] = useState('');
   const [checkedApproval, setCheckedApproval] = useState<string | null>(null);
   const recovered = trade.intents.find(intent => intent.id === checkedApproval && intent.action === 'approve' && intent.hash);
@@ -385,6 +394,7 @@ function Trade({ trade, busy, send, status, facts }: { trade: LocalnetTradeView;
     </dl>
     {facts?.()}
     {status}
+    {notes?.()}
     {trade.restored && trade.chainState === 'absent' && <section aria-label="Resume saved trade">
       <p>Recheck this saved agreement before preparing a transaction. Resuming verifies the original wallet acceptances; it does not ask your peer to sign again or send a transaction.</p>
       {trade.resumption === 'ready' ? <p role="status">The original agreement has been rechecked. Each allowance or funding transaction still needs its own review and wallet confirmation.</p> : <>
@@ -658,7 +668,7 @@ function TradeList({ snapshot, busy, send, now }: { snapshot: LocalnetSnapshot; 
     {capacity && <p className="helper" data-testid="trade-capacity">Trade slots used: {capacity.used} of {capacity.limit}</p>}
     {capacity && capacity.used >= capacity.limit && <p className="notice" role="status">This profile cannot save another trade. New terms cannot be offered or accepted until you archive a finished one. Open trades keep working.</p>}
     {snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}
-    {snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} facts={() => <LocalnetTradeFacts trade={trade} />} status={
+    {snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} facts={() => <LocalnetTradeFacts trade={trade} />} notes={() => <TradeNotes trade={trade} />} status={
       <LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now}
         renderReceipt={() => <SettlementReceipt trade={trade} busy={busy}
           check={hash => { void send({ type: 'receipt.check', tradeId: trade.id, hash }); }} />} />

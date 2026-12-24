@@ -95,8 +95,12 @@ export interface LocalnetTradeView {
   readonly chainState: 'absent' | 'funded' | 'released' | 'refunded' | null; readonly chainObservedAtMs: number | null;
   /** Display only: observation younger than the controller's 60 s action window, and the finalized anchor's timestamp. */
   readonly chainFresh: boolean; readonly chainTimeSeconds: string | null;
+  /** Display only: device clock minus the latest block's timestamp at the last refresh. Chain time alone decides release and refund. */
+  readonly chainLagSeconds: number | null;
   readonly intents: readonly { readonly id: string; readonly action: string; readonly state: string; readonly hash: string | null;
-    readonly canRecoverApproval?: boolean }[];
+    readonly canRecoverApproval?: boolean;
+    /** Display only, for a send without a hash: the block that ends its hold, and the latest block at the last refresh. */
+    readonly holdUntilBlock?: string; readonly latestBlock?: string | null }[];
   readonly chatUnavailable: boolean;
   readonly chat: readonly { readonly id: string; readonly direction: 'inbound' | 'outbound'; readonly text: string; readonly createdAt: number }[];
   readonly approval: { readonly token: string; readonly spender: string; readonly allowanceBaseUnits: string;
