@@ -125,6 +125,13 @@ review and wallet confirmation.
   automatically. A take, offer or accept that the relay does not acknowledge reports
   `RELAY_ACK_UNKNOWN`. A cancel or reject that cannot be published reports
   `NEGOTIATION_DELIVERY_UNKNOWN`. Any later send is a new action the user starts.
+- A take, offer or accept that was not acknowledged can be republished by the explicit
+  `delivery.retry` command (**Retry delivery** in Private negotiations). It resends the
+  identical held wrap, signs nothing and makes no wallet or RPC call. It is refused while
+  a review is pending or once the message has been superseded, expired, ended or locked,
+  and allows at most 5 attempts per message. The held wrap is kept in memory only, so a
+  lock or reload discards it. A failed cancel or reject is never held. This command awaits
+  owner contract review (`docs/engineering/FEATURE_COMPLETION_TRACKER.md`).
 
 ## Public Solana recovery document in the local validator profile
 
