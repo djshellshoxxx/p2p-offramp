@@ -226,6 +226,37 @@ for (const [name, change, code] of [
   assert.equal(ui.button('Restore with a fresh key').props.disabled, false, 'a definitive refusal does not hold a corrected retry');
 });
 
+// S1: LIMIT_EXCEEDED is also the store's 16-profile cap, and QUOTA_EXCEEDED is a typed storage-full refusal. Both abort the
+// add transaction, so both are definitive "nothing saved" outcomes with their own cause named.
+for (const [code, causes] of [
+  ['LIMIT_EXCEEDED', [/12 MiB/, /maximum number of profiles/]],
+  ['QUOTA_EXCEEDED', [/storage is full/i, /free/i]],
+]) test(`a ${code} restore refusal names its real cause and keeps a corrected retry open`, async t => {
+  const ui = await mounted(t); await ui.lock();
+  const rows = structuredClone(ui.data.rows);
+  ui.data.add = async () => { throw new VaultStorageError(code); };
+  await prepareRestore(ui);
+  ui.button('Restore with a fresh key').props.onClick();
+  const result = await ui.flush();
+  assert.equal(result.ok, false); assert.equal(result.code, code);
+  assert.deepEqual(ui.data.rows, rows, 'nothing is partially adopted');
+  assert.equal(ui.client.snapshot().restoredProfileId, undefined); assert.equal(ui.client.snapshot().restoreUncertain, undefined);
+  const shown = ui.words(ui.alert());
+  assert.equal(shown, localRestoreRefusal(code)); assert.match(shown, /No profile was saved/);
+  for (const cause of causes) assert.match(shown, cause);
+  assert.doesNotMatch(shown, /transaction list|transaction either way/i, 'a restore refusal never falls back to the trade-journal wording');
+  await prepareRestore(ui);
+  assert.equal(ui.button('Restore with a fresh key').props.disabled, false, 'a definitive refusal does not hold a retry');
+});
+
+test('the 16-profile cap is not blamed on file size alone, and storage-full is a definitive refusal', () => {
+  const limit = localRestoreRefusal('LIMIT_EXCEEDED'), quota = localRestoreRefusal('QUOTA_EXCEEDED');
+  assert.match(limit, /12 MiB/); assert.match(limit, /already (?:stores|holds) the maximum number of profiles/); assert.match(limit, /No profile was saved/);
+  assert.equal(typeof quota, 'string'); assert.match(quota, /storage is full/i); assert.match(quota, /No profile was saved/);
+  // An outcome that may already have committed stays uncertain and gets no definitive text.
+  for (const code of ['CANCELLED', 'LOCKED', 'STORAGE_UNAVAILABLE', 'UNAVAILABLE', 'TIMEOUT', 'PROTOCOL_ERROR']) assert.equal(localRestoreRefusal(code), null, code);
+});
+
 test('an unacknowledged restore add holds another import until a complete inventory recheck', async t => {
   const ui = await mounted(t); await ui.lock();
   const add = ui.data.add.bind(ui.data);
