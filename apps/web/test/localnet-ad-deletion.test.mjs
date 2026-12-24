@@ -86,6 +86,88 @@ test('an unconfirmed maker withdrawal hides only the selected offer locally and 
   assert.equal(seller.external.calls.length, calls);
 });
 
+const GIFT_WRAP_KIND = 1059;
+
+test('withdrawal cancels only that ad\'s unanswered takes, so the taker is told why without terms or wallet work', async t => {
+  const { seller, buyer, hub, chain } = await world(t);
+  for (const amountBaseUnits of ['1000', '2000']) await seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits, currency: 'USD' });
+  await until(() => buyer.snapshot.ads.length === 2);
+  const [withdrawn, kept] = seller.snapshot.ads;
+  // Takes arrive in this order, so the display index pairs sessions with ads.
+  await buyer.command({ type: 'ad.take', adKey: withdrawn.key });
+  await until(() => seller.snapshot.sessions.length === 1);
+  await buyer.command({ type: 'ad.take', adKey: kept.key });
+  await until(() => seller.snapshot.sessions.length === 2);
+  const [gone, stays] = seller.snapshot.sessions.map(session => session.id);
+  // A pinned take is still unanswered: selecting it is not an offer.
+  await seller.command({ type: 'session.select', sessionId: gone });
+  assert.equal(seller.snapshot.sessions[0].selected, true);
+  assert.deepEqual(buyer.snapshot.sessions.map(session => session.state), ['taken', 'taken']);
+  const before = { ...chain.counts }, calls = [seller.external.calls.length, buyer.external.calls.length], events = hub.events.length;
+  await seller.command(withdraw(withdrawn));
+  assert.deepEqual(hub.events.slice(events).map(event => event.kind), [DELETION_KIND, GIFT_WRAP_KIND], 'one deletion, then one cancel gift wrap');
+  await until(() => buyer.snapshot.sessions.find(session => session.id === gone)?.state === 'cancelled');
+  for (const party of [seller, buyer]) {
+    assert.deepEqual(party.snapshot.sessions.map(session => [session.id, session.state]), [[gone, 'cancelled'], [stays, 'taken']]);
+    assert.equal(party.snapshot.sessions[0].endId, null);
+    assert.equal(party.snapshot.trades.length, 0, 'a take has no terms, so nothing is tombstoned or saved');
+    assert.equal(party.snapshot.review, null);
+  }
+  assert.equal(seller.snapshot.error, null);
+  assert.equal(seller.snapshot.sessions[0].deliveryPending, null);
+  assert.deepEqual(chain.counts, before);
+  assert.deepEqual([seller.external.calls.length, buyer.external.calls.length], calls);
+  // The other ad is untouched and its take stays open.
+  assert.deepEqual(seller.snapshot.ads.map(ad => ad.key), [kept.key]);
+  assert.equal(hub.events.length, events + 2);
+});
+
+test('withdrawal leaves offered sessions to their own end commands', async t => {
+  const w = await world(t), { seller, buyer, hub, chain } = w;
+  await negotiate(w, { complete: false });
+  const before = { ...chain.counts }, events = hub.events.length, command = withdraw(seller.snapshot.ads[0]);
+  assert.equal(seller.snapshot.sessions[0].state, 'offered');
+  await seller.command(command);
+  await until(() => !buyer.snapshot.ads.length, 'buyer observes maker withdrawal');
+  assert.deepEqual(hub.events.slice(events).map(event => event.kind), [DELETION_KIND], 'no cancel was published');
+  for (const party of [seller, buyer]) assert.equal(party.snapshot.sessions[0].state, 'offered');
+  assert.equal(seller.snapshot.trades[0].peerAcceptance, 'seller-verified');
+  assert.deepEqual(chain.counts, before);
+});
+
+test('an unconfirmed take cancellation is reported once, keeps the local end and is never republished', async t => {
+  const { seller, buyer, hub, chain } = await world(t);
+  await seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '1000', currency: 'USD' });
+  await until(() => buyer.snapshot.ads.length === 1);
+  await buyer.command({ type: 'ad.take', adKey: buyer.snapshot.ads[0].key });
+  await until(() => seller.snapshot.sessions.length === 1);
+  const command = withdraw(seller.snapshot.ads[0]), before = { ...chain.counts }, push = hub.events.push.bind(hub.events), attempts = [];
+  // The signed deletion is confirmed; only the private cancel cannot reach the relay.
+  hub.events.push = event => { if (event.kind === DELETION_KIND) return push(event); attempts.push(event); throw new Error('Synthetic relay failure'); };
+  const result = await seller.command(command, false);
+  assert.equal(result.code, 'NEGOTIATION_DELIVERY_UNKNOWN');
+  assert.deepEqual(result.snapshot.ads, []);
+  assert.equal(result.snapshot.sessions[0].state, 'cancelled');
+  assert.equal(result.snapshot.sessions[0].deliveryPending, null, 'ending is final: no retry is offered');
+  assert.equal(buyer.snapshot.sessions[0].state, 'taken');
+  assert.equal((await seller.command(command, false)).code, 'AD_UNAVAILABLE');
+  assert.deepEqual(attempts.map(event => event.kind), [GIFT_WRAP_KIND]);
+  assert.deepEqual(chain.counts, before);
+});
+
+test('an unconfirmed withdrawal sends no cancel, so the seller can still end each take by hand', async t => {
+  const { seller, buyer, hub } = await world(t);
+  await seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '1000', currency: 'USD' });
+  await until(() => buyer.snapshot.ads.length === 1);
+  await buyer.command({ type: 'ad.take', adKey: buyer.snapshot.ads[0].key });
+  await until(() => seller.snapshot.sessions.length === 1);
+  const command = withdraw(seller.snapshot.ads[0]), attempts = [];
+  hub.events.push = event => { attempts.push(event); throw new Error('Synthetic relay disconnect'); };
+  assert.equal((await seller.command(command, false)).code, 'AD_WITHDRAWAL_DELIVERY_UNKNOWN');
+  assert.deepEqual(attempts.map(event => event.kind), [DELETION_KIND]);
+  assert.equal(seller.snapshot.sessions[0].state, 'taken');
+});
+
 test('localnet discovery observes signed ad deletion, replay bounds and current ownership', { timeout: 30_000 }, async t => {
   const w = await world(t), provider = createLocalNobleNostrProvider();
   const owner = await provider.generate(), stranger = await provider.generate();
