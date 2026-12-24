@@ -5,6 +5,7 @@ import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
 import { createLocalnetClient } from './client.ts';
 import { LOCALNET_BANNER, loadInjectedLocalnetConfig, type LocalnetConfig } from './config.ts';
 import type { LocalnetClient, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView } from './protocol.ts';
+import { resultCopy } from './result-copy.ts';
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
 import { downloadEncryptedBackup, LockedBackup } from '../ui/LockedBackup.tsx';
@@ -18,6 +19,12 @@ import './localnet.css';
 type Send = (command: LocalnetUiCommand) => Promise<LocalnetResult | undefined>;
 const labels = { offer: 'Offer these terms', accept: 'Accept these terms', approve: 'Submit this allowance change', fund: 'Fund escrow', release: 'Release to buyer', refund: 'Refund to seller' };
 const safeCode = (code: string) => /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'OPERATION_REFUSED';
+
+/** Fallback notice for a controller code with no dedicated notice above it. The literal code stays in a code element. */
+function ResultNotice({ code }: { code: string }) {
+  const copy = resultCopy(code);
+  return <p className="notice error" role="alert" data-tone={copy.tone}>{copy.lead ? `${copy.lead} ` : ''}<code>{code}</code>. {copy.text}</p>;
+}
 
 function InterruptedRestore({ profileId, busy, send }: { profileId: string; busy: boolean; send: Send }) {
   const finish = (event: FormEvent<HTMLFormElement>) => {
@@ -449,7 +456,7 @@ export function LocalnetRoot() {
       : error === 'WRONG_CHAIN' ? <p className="notice error" role="alert"><code>WRONG_CHAIN</code>. Reconnect the original wallet on local chain 31337 and refresh. If a transaction is still marked prepared, wait for more blocks and refresh again before starting a new review.</p>
       : error === 'APPROVAL_UNVERIFIED' ? <p className="notice error" role="alert">The approval receipt could not be verified. The transaction remains uncertain. Check the original transaction in your wallet history. Do not submit another approval.</p>
       : error === 'RECEIPT_UNVERIFIED' ? <p className="notice error" role="alert">{t.receiptFailed}</p>
-      : error && <p className="notice error" role="alert">The operation was refused: <code>{error}</code>. Review the current profile, wallet, and trade state before trying again.</p>}
+      : error && <ResultNotice code={error} />}
     {snapshot && config && <>
       <section className="localnet-status" aria-label="Current session" data-profile-id={snapshot.profileId ?? ''}>
         <p>Profile: <strong>{unlocked ? 'unlocked' : 'locked'}</strong> · Relay: <span data-testid="relay-state">{snapshot.relay}</span></p>
