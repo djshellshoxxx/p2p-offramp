@@ -191,7 +191,7 @@ test('malicious relay: flood is bounded by the subscription limit, valid events 
     await until(() => fakes[0].received.length > 0); await wait(300);
     const delivered = got.filter(g => g[0] !== 'eose').length;
     // Bounded by the subscription's own history limit (not the bucket alone), plus a few tokens refilled meanwhile.
-    assert.ok(delivered >= POOL_LIMITS.burst && delivered <= filter().limit + 5, `delivered ${delivered}`);
+    assert.ok(delivered >= filter().limit && delivered <= filter().limit + 5, `delivered ${delivered}`);
   });
 });
 
