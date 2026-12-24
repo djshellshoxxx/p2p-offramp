@@ -97,6 +97,18 @@ test('Worker reports the revision cap as REKEY_REQUIRED for every encrypted writ
   assert.equal(worker.store.attempts, 0);
 });
 
+test('the revision-cap guidance works: an encrypted export restores into a new profile that can write again', async () => {
+  const worker = await cappedWorker(), row = clone(worker.store.rows.get(profileId)), destination = 'local rekey destination passphrase';
+  const bytes = (await worker.send('exportEncrypted', { profileId })).result.value.bytes;
+  const restored = val((await worker.send('restore', { bytes, sourcePassphrase: pass, destinationPassphrase: destination })).result);
+  assert.match(restored.newProfileId, /^[0-9a-f]{32}$/);
+  assert.notEqual(restored.newProfileId, profileId);
+  assert.equal(restored.records, 1);
+  assert.equal((await worker.send('unlock', { profileId: restored.newProfileId, passphrase: destination })).result.ok, true);
+  assert.equal((await worker.send('deleteTermsReview', { profileId: restored.newProfileId, recordId: savedId })).result.ok, true);
+  assert.deepEqual(worker.store.rows.get(profileId), row, 'the original profile is left as it was');
+});
+
 test('Worker carries a backup-service REKEY_REQUIRED unchanged', async () => {
   const unused = async () => { throw Error('unused'); };
   const worker = endpoint({ vault: { unlock: unused, create: unused, listProfiles: unused, captureSession: unused, lock() {}, lockAll() {}, dispose() {} },
