@@ -274,6 +274,28 @@ send. A recipient that would end below its rent-exempt minimum, or that is execu
 `solanaPayoutBlock(result.error)` names the exact missing lamports. Release and refund never depend on it. SPL payout
 destinations are still checked only by the program.
 
+### Document-only recovery through the facade
+
+`localnet.ts` exports everything steps 1 to 4 of [RECOVERY.md](../../contracts/solana/RECOVERY.md) need, so a host
+never imports `src/`. The document is the only input besides an RPC, margins and a finalized blockhash. There is no
+app registry, journal, wallet or send port here, and the result is unsigned.
+
+```ts
+const document = parseRecoveryDocument(JSON.parse(json));           // throws on any inconsistency
+const trade = bindRecoveryTrade(document);                          // CoreResult, as are the calls below
+const reader = new SolanaChainReader({ rpc, registry: recoveryRegistry(document) });
+const snapshot = await readTrustedSnapshot(reader, trade.value, request);
+recoveryExits(document, trade.value, snapshot.value, margins);      // release, refund, payout and why each is closed
+buildRecoveryMessage(document, trade.value, snapshot.value, 'refund', 'seller', margins, recentBlockhash);
+```
+
+Pass the snapshot object itself: copies and deserialized snapshots give `INVALID_INPUT`. `buildRecoveryMessage` does
+not read the payout recipient. Before signing a native payout, call
+`reader.readPayout(trade.value.binding, request, trade.value.terms)` and continue only when `pending.kind` is
+`ready`. `rent-top-up` there means the recipient wallet itself is short, which no payout message can fix. If
+`pending` is `blocked` with `rent-shortfall`, the escrow is short and the recipient has not been checked yet.
+These exports stay inside the Solana localnet build profile; no other build may import this package.
+
 `SolanaVaultJournal` in `src/vaultjournal.ts` implements the port with the real encrypted vault's session lease
 and persistent CAS. It keeps full native intents per trade, preserving pre-marker signatures, uncertain markers,
 payouts and outcomes across fresh-key backup restore. The client rechecks the live journal capability immediately
