@@ -286,3 +286,158 @@ test('recovery CLI refuses reference inode replacement between lstat and open', 
     assert.equal(readReplaced,0,'replacement file contents must not be read after the inode mismatch');
   } finally { fsPromises.open=actualOpen;syncBuiltinESMExports(); }
 });
+
+// ---------- receipt verification: settlement, credit creation and withdrawal are three separate facts ----------
+const { encodeAbiParameters, encodeEventTopics, encodeFunctionData } = await import('viem');
+const parsedAbi = JSON.parse(Buffer.from(abiBytes)), abi = Array.isArray(parsedAbi) ? parsedAbi : parsedAbi.abi;
+const TRADE = 'ab'.repeat(32), SECOND = 'cd'.repeat(32), PAYER = '0x'+'77'.repeat(20), TOKEN = '0x'+'44'.repeat(20), ROUTER = '0x'+'88'.repeat(20);
+const RELEASE = '0x'+'d1'.repeat(32), SECOND_RELEASE = '0x'+'d2'.repeat(32), REFUND = '0x'+'d3'.repeat(32), WITHDRAW = '0x'+'e1'.repeat(32);
+const B1 = '0x'+'01'.repeat(32), B2 = '0x'+'02'.repeat(32), B3 = '0x'+'03'.repeat(32);
+const calldata = (functionName, args) => encodeFunctionData({ abi, functionName, args }).toLowerCase();
+const escrowLog = (eventName, args, token, amount) => ({ topics: encodeEventTopics({ abi, eventName, args }),
+  data: encodeAbiParameters([{ type: 'address' }, { type: 'uint256' }], [token, amount]) });
+const released = (id, token = ZERO) => escrowLog('Released', { tradeId: '0x'+id, buyer: BUYER }, token, 1000n);
+const deferredLog = (id, token = ZERO, recipient = BUYER) => escrowLog('PayoutDeferred', { tradeId: '0x'+id, recipient }, token, 1000n);
+const withdrawnLog = (amount, { token = ZERO, recipient = BUYER, caller = PAYER } = {}) => escrowLog('Withdrawn', { recipient, caller }, token, amount);
+async function verificationProfile() {
+  const f = await fixture(), { keccak256 } = await import('../../packages/wallet/src/evm-terms.ts');
+  const profile = structuredClone(f.profile), raw = JSON.parse(Buffer.from(profile.registry.bytes, 'base64url'));
+  raw.networks[0].assets.push({ id: 'token', kind: 'erc20', address: TOKEN, decimals: 6, transferPolicy: 'exact-transfer' });
+  raw.networks[0].deployments[0].supportedAssetIds.push('token');
+  raw.networks[0].deployments[0].runtime.keccak256 = Buffer.from(keccak256(Buffer.from('6000','hex'))).toString('hex');
+  const bytes = Buffer.from(JSON.stringify(raw)); profile.registry.bytes = bytes.toString('base64url'); profile.registry.sha256 = sha(bytes);
+  return { profile, escrow: raw.networks[0].deployments[0].address, genesis: raw.networks[0].genesisHash };
+}
+/** Finalized blocks 1 (exits), 2 (withdrawal) and 3 (later exits); the finalized head is 0x10. */
+async function history({ token = ZERO, credit = 0n, edit = () => {} } = {}) {
+  const { profile, escrow, genesis } = await verificationProfile(), calls = [];
+  const blocks = { '0x0': { number: '0x0', hash: genesis, timestamp: '0x0' }, '0x1': { number: '0x1', hash: B1, timestamp: '0x100' },
+    '0x2': { number: '0x2', hash: B2, timestamp: '0x200' }, '0x3': { number: '0x3', hash: B3, timestamp: '0x900' }, '0x10': { number: '0x10', hash: H, timestamp: '0xa00' } };
+  const tx = (hash, from, input, block, logs) => ({ hash, from, to: escrow, input, value: '0x0', status: '0x1', block, logs: logs.map(log => ({ address: escrow, ...log })) });
+  const chain = { finalized: '0x10', blocks, credit, trades: { [TRADE]: [2, token], [SECOND]: [2, token] }, txs: Object.fromEntries([
+    tx(RELEASE, SELLER, calldata('release', ['0x'+TRADE]), '0x1', [released(TRADE, token), deferredLog(TRADE, token)]),
+    tx(SECOND_RELEASE, SELLER, calldata('release', ['0x'+SECOND]), '0x1', [released(SECOND, token), deferredLog(SECOND, token)]),
+    tx(WITHDRAW, PAYER, calldata('withdraw', [BUYER, token]), '0x2', [withdrawnLog(2000n, { token })]),
+  ].map(value => [value.hash, value])) };
+  edit(chain, { tx, escrow });
+  const request = async ({ method, params = [] }) => {
+    calls.push({ method, params });
+    if (method === 'eth_chainId') return '0x7a69';
+    if (method === 'eth_getCode') return '0x6000';
+    if (method === 'eth_getBlockByNumber') return chain.blocks[params[0] === 'finalized' ? chain.finalized : params[0]] ?? null;
+    if (method === 'eth_call') {
+      assert.deepEqual(params[1], { blockHash: chain.blocks[chain.finalized].hash, requireCanonical: true });
+      if (params[0].data.startsWith(calldata('pendingWithdrawals', [BUYER, token]).slice(0, 10))) return '0x'+word(chain.credit);
+      const [phase, asset] = chain.trades[params[0].data.slice(10)] ?? [0];
+      return '0x'+(phase ? [SELLER, 2000, phase, BUYER, asset, 1000] : [0,0,0,0,0,0]).map(word).join('');
+    }
+    const found = chain.txs[params[0]];
+    if (!found) return null;
+    const at = { blockNumber: found.block, blockHash: found.blockHash ?? chain.blocks[found.block].hash, transactionIndex: '0x0' };
+    if (method === 'eth_getTransactionReceipt') return { transactionHash: found.hash, from: found.from, to: found.to, status: found.status, gasUsed: '0x5208', effectiveGasPrice: '0x2', ...at,
+      logs: found.logs.map((log, index) => ({ ...log, ...at, transactionHash: found.hash, logIndex: `0x${index}`, removed: false })) };
+    if (method === 'eth_getTransactionByHash') return { hash: found.hash, from: found.from, to: found.to, input: found.input, value: found.value, nonce: '0x0', gas: '0x7a120', gasPrice: '0x2', chainId: '0x7a69', ...at };
+    throw Error('PRIVATE provider error');
+  };
+  const common = { profile, endpointId: 'loopback-fixture', request };
+  return { calls, chain, common,
+    settlement: (hash, tradeId = TRADE) => api.verifyEvmSettlement({ ...common, hash, binding: { chain: 'evm', networkId: 'local-evm', deploymentId: 'escrow-fixture', tradeId } }),
+    withdrawal: (hash = WITHDRAW, recipient = BUYER, asset = token) => api.verifyEvmWithdrawal({ ...common, hash, recipient, token: asset }) };
+}
+const refuses = (promise, code, label) => assert.rejects(promise, error => { assert.equal(error.code, code, label); return true; }, label);
+
+test('settlement verification keeps the exit, the credit it created and the aggregate credit apart', async () => {
+  const c = await history(), value = await c.settlement(RELEASE), bucket = { recipient: BUYER, token: ZERO };
+  assert.deepEqual(JSON.parse(JSON.stringify(value)), { kind: 'settlement', binding: { chain: 'evm', networkId: 'local-evm', deploymentId: 'escrow-fixture', tradeId: TRADE },
+    settlement: { state: 'released', caller: SELLER, ...bucket, amount: '1000' }, creditCreated: { ...bucket, amount: '1000' },
+    aggregateCredit: { scope: 'recipient-asset-bucket', ...bucket, amount: '0' },
+    transaction: { hash: RELEASE, block: { number: '1', hash: B1 }, feeWei: '42000' }, anchor: value.anchor, historicalOnly: true, releaseEnabled: false });
+  assert.equal(value.anchor.hash, H);
+  // The credit is already zero here, yet nothing in a settlement result claims a withdrawal.
+  assert.doesNotMatch(JSON.stringify(value), /withdraw/i);
+  assert.ok(c.calls.length <= 20, `${c.calls.length} reads`);
+  const direct = await history({ credit: 5000n, edit: chain => { chain.txs[RELEASE].logs.pop(); } }), paid = await direct.settlement(RELEASE);
+  assert.equal(paid.creditCreated, null); assert.equal(paid.aggregateCredit.amount, '5000', 'another trade may own the shared credit');
+});
+test('a third-party refund reports its caller separately from the bound seller', async () => {
+  const edit = (chain, { tx }) => { chain.trades[TRADE] = [3, ZERO];
+    chain.txs[REFUND] = tx(REFUND, PAYER, calldata('refund', ['0x'+TRADE]), '0x3', [escrowLog('Refunded', { tradeId: '0x'+TRADE, seller: SELLER, caller: PAYER }, ZERO, 1000n)]); };
+  const c = await history({ edit }), value = await c.settlement(REFUND);
+  assert.equal(value.settlement.state, 'refunded'); assert.equal(value.settlement.caller, PAYER); assert.equal(value.settlement.recipient, SELLER); assert.equal(value.creditCreated, null);
+  await refuses(c.settlement(RELEASE), 'INTEGRITY_FAILURE', 'a release hash cannot explain a refunded trade');
+  const early = await history({ edit: (chain, tools) => { edit(chain, tools); chain.txs[REFUND].block = '0x2'; } });
+  await refuses(early.settlement(REFUND), 'INTEGRITY_FAILURE', 'refund before the deadline');
+});
+test('one withdrawal of a bucket shared by two trades names neither trade, before and after a new credit', async () => {
+  for (const token of [ZERO, TOKEN]) for (const credit of [0n, 1000n]) {
+    const c = await history({ token, credit });
+    for (const [hash, id] of [[RELEASE, TRADE], [SECOND_RELEASE, SECOND]]) assert.equal((await c.settlement(hash, id)).creditCreated.amount, '1000');
+    c.calls.length = 0;
+    const value = await c.withdrawal();
+    assert.deepEqual(JSON.parse(JSON.stringify(value)), { kind: 'withdrawal', scope: 'recipient-asset-bucket', networkId: 'local-evm', deploymentId: 'escrow-fixture',
+      withdrawal: { caller: PAYER, recipient: BUYER, token, amount: '2000' }, transaction: { hash: WITHDRAW, block: { number: '2', hash: B2 }, feeWei: '42000' },
+      anchor: value.anchor, historicalOnly: true, releaseEnabled: false });
+    assert.doesNotMatch(JSON.stringify(value), new RegExp(`trade|${TRADE}|${SECOND}`, 'i'));
+    assert.ok(c.calls.length <= 20); assert.equal(c.calls.some(call => call.method === 'eth_call'), false, 'a balance is never evidence of a withdrawal');
+  }
+});
+test('verification refuses wrong hash types, terms, buckets, logs and uncertain inclusion', async () => {
+  const c = await history();
+  await refuses(c.withdrawal(RELEASE), 'INTEGRITY_FAILURE', 'release hash'); await refuses(c.settlement(WITHDRAW), 'INTEGRITY_FAILURE', 'withdrawal hash');
+  await refuses(c.settlement(SECOND_RELEASE), 'INTEGRITY_FAILURE', 'other trade release'); await refuses(c.settlement(RELEASE, 'ef'.repeat(32)), 'UNAVAILABLE', 'absent trade');
+  await refuses(c.withdrawal(WITHDRAW, SELLER), 'INTEGRITY_FAILURE', 'other recipient'); await refuses(c.withdrawal(WITHDRAW, BUYER, TOKEN), 'INTEGRITY_FAILURE', 'other token');
+  await refuses(c.withdrawal(WITHDRAW, BUYER, ROUTER), 'UNSUPPORTED_PROVIDER', 'unregistered token');
+  const unknown = '0x'+'ff'.repeat(32);
+  await refuses(c.withdrawal(unknown), 'UNAVAILABLE', 'unknown'); await refuses(c.settlement(unknown), 'UNAVAILABLE', 'unknown');
+  const cases = {
+    'not yet terminal': ['settlement', 'UNAVAILABLE', chain => { chain.trades[TRADE][0] = 1; }],
+    'pending withdrawal': ['withdrawal', 'UNAVAILABLE', chain => { chain.blocks['0x11'] = { number: '0x11', hash: L, timestamp: '0xa01' }; chain.txs[WITHDRAW].block = '0x11'; }],
+    'reverted withdrawal': ['withdrawal', 'CONFLICT', chain => { Object.assign(chain.txs[WITHDRAW], { status: '0x0', logs: [] }); }],
+    'reverted release': ['settlement', 'INTEGRITY_FAILURE', chain => { Object.assign(chain.txs[RELEASE], { status: '0x0', logs: [] }); }],
+    'reorged withdrawal': ['withdrawal', 'INTEGRITY_FAILURE', chain => { chain.txs[WITHDRAW].blockHash = B3; }],
+    'reorged release': ['settlement', 'INTEGRITY_FAILURE', chain => { chain.txs[RELEASE].blockHash = B3; }],
+    'routed withdrawal': ['withdrawal', 'INTEGRITY_FAILURE', chain => { chain.txs[WITHDRAW].to = ROUTER; }],
+    'second withdrawal event': ['withdrawal', 'INTEGRITY_FAILURE', chain => { chain.txs[WITHDRAW].logs.push(chain.txs[WITHDRAW].logs[0]); }],
+    'event for another recipient': ['withdrawal', 'INTEGRITY_FAILURE', (chain, { escrow }) => { chain.txs[WITHDRAW].logs = [{ address: escrow, ...withdrawnLog(2000n, { recipient: SELLER }) }]; }],
+    'credit without an exit': ['settlement', 'INTEGRITY_FAILURE', chain => { chain.txs[RELEASE].logs.shift(); }],
+    'credit before its exit': ['settlement', 'INTEGRITY_FAILURE', chain => { chain.txs[RELEASE].logs.reverse(); }],
+    'credit for another trade': ['settlement', 'INTEGRITY_FAILURE', (chain, { escrow }) => { chain.txs[RELEASE].logs[1] = { address: escrow, ...deferredLog(SECOND) }; }],
+    'credit for another recipient': ['settlement', 'INTEGRITY_FAILURE', (chain, { escrow }) => { chain.txs[RELEASE].logs[1] = { address: escrow, ...deferredLog(TRADE, ZERO, SELLER) }; }],
+    'exit event for another trade': ['settlement', 'INTEGRITY_FAILURE', (chain, { escrow }) => { chain.txs[RELEASE].logs[0] = { address: escrow, ...released(SECOND) }; }],
+    'withdrawal beside the exit': ['settlement', 'INTEGRITY_FAILURE', (chain, { escrow }) => { chain.txs[RELEASE].logs[1] = { address: escrow, ...withdrawnLog(1000n, { caller: SELLER }) }; }],
+    'unknown escrow event': ['settlement', 'INTEGRITY_FAILURE', (chain, { escrow }) => { chain.txs[RELEASE].logs[1] = { address: escrow, topics: [H], data: '0x'+word(0)+word(1) }; }],
+  };
+  for (const [label, [command, code, edit]] of Object.entries(cases)) await refuses((await history({ edit }))[command](command === 'settlement' ? RELEASE : WITHDRAW), code, label);
+});
+test('verification checks its inputs before networking, honours cancellation and only ever reads', async () => {
+  const c = await history(), { common } = c;
+  for (const hash of [undefined, '', 'ab'.repeat(32), RELEASE.toUpperCase(), RELEASE+'00']) { await refuses(c.settlement(hash), 'INVALID_INPUT'); await refuses(c.withdrawal(hash ?? null), 'INVALID_INPUT'); }
+  for (const [recipient, token] of [[ZERO, ZERO], [undefined, ZERO], [BUYER, undefined], [BUYER, 'native'], [BUYER.slice(2), ZERO]])
+    await refuses(api.verifyEvmWithdrawal({ ...common, hash: WITHDRAW, recipient, token }), 'INVALID_INPUT');
+  const binding = { chain: 'evm', networkId: 'local-evm', deploymentId: 'other', tradeId: TRADE };
+  await refuses(api.verifyEvmSettlement({ ...common, hash: RELEASE, binding }), 'WRONG_CHAIN');
+  await refuses(api.verifyEvmWithdrawal({ ...common, hash: WITHDRAW, recipient: BUYER, token: ZERO, endpointId: 'unregistered' }), 'UNSUPPORTED_PROVIDER');
+  await refuses(api.verifyEvmWithdrawal({ ...common, hash: WITHDRAW, recipient: BUYER, token: ZERO, signal: AbortSignal.abort() }), 'CANCELLED');
+  assert.equal(c.calls.length, 0);
+  await c.settlement(RELEASE); await c.withdrawal();
+  assert.deepEqual([...new Set(c.calls.map(call => call.method))].sort(),
+    ['eth_call', 'eth_chainId', 'eth_getBlockByNumber', 'eth_getCode', 'eth_getTransactionByHash', 'eth_getTransactionReceipt']);
+});
+test('the CLI accepts a hash only for verification and never links a withdrawal to a trade', async () => {
+  const { runRecoveryCli } = await import('../recovery/evm-cli.mjs');
+  const { profile } = await verificationProfile(), config = { expected: {}, profile }, endpoint = ['--endpoint', 'unregistered'];
+  const trade = ['--trade-id', TRADE], hash = ['--hash', RELEASE], bucket = ['--recipient', BUYER, '--token', ZERO];
+  const attempt = args => runRecoveryCli(args, config, temporary);
+  await refuses(attempt(['verify-settlement', ...endpoint, ...trade, ...hash]), 'UNSUPPORTED_PROVIDER', 'reaches endpoint selection');
+  await refuses(attempt(['verify-withdrawal', ...endpoint, ...hash, ...bucket]), 'UNSUPPORTED_PROVIDER', 'reaches endpoint selection');
+  for (const args of [
+    ['verify-settlement', ...endpoint, ...trade], ['verify-settlement', ...endpoint, ...hash], ['verify-settlement', ...trade, ...hash],
+    ['verify-settlement', ...endpoint, ...trade, ...hash, '--from', SELLER], ['verify-settlement', ...endpoint, ...trade, ...hash, ...bucket],
+    ['verify-settlement', ...endpoint, ...trade, ...hash, ...hash], ['verify-settlement', ...endpoint, ...trade, '--hash', ''],
+    ['verify-withdrawal', ...endpoint, ...bucket], ['verify-withdrawal', ...endpoint, ...hash], ['verify-withdrawal', ...hash, ...bucket],
+    ['verify-withdrawal', ...endpoint, ...hash, '--recipient', BUYER], ['verify-withdrawal', ...endpoint, ...hash, '--token', ZERO],
+    ['verify-withdrawal', ...endpoint, ...hash, ...bucket, ...trade], ['verify-withdrawal', ...endpoint, ...hash, ...bucket, '--from', SELLER],
+    ['verify-withdrawal', ...endpoint, ...hash, ...bucket, '--reference', 'a', '--item', '0'], ['verify-withdrawal', 'extra', ...endpoint, ...hash, ...bucket],
+    ['inspect', ...endpoint, ...trade, ...hash], ['prepare-withdraw', ...endpoint, ...trade, '--from', SELLER, '--recipient', PAYER], ['prepare-release', ...endpoint, ...trade, '--from', SELLER, ...hash],
+  ]) await refuses(attempt(args), 'INVALID_INPUT', args.join(' '));
+});

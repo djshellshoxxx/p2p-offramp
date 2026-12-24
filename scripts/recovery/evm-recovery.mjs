@@ -2,7 +2,7 @@
 import { RegistryService } from '../../packages/domain/index.ts';
 import { parseTradeBinding } from '../../packages/schemas/index.ts';
 import { EvmChainReader } from '../../packages/chain-evm/src/reader.ts';
-import { buildGetTrade, buildPendingWithdrawals, buildRelease, buildRefund, buildWithdraw, decodeTrade } from '../../packages/wallet/src/evm-escrow.ts';
+import { buildGetTrade, buildPendingWithdrawals, buildRelease, buildRefund, buildWithdraw, decodeEscrowLog, decodeTrade } from '../../packages/wallet/src/evm-escrow.ts';
 import { rpcClient } from '../sepolia/lib.mjs';
 
 export const RECOVERY_FORMAT = 'p2p-offramp/canonical-evm-recovery/v1';
@@ -66,8 +66,9 @@ export async function loadArchivedRecoveryProfile(input) {
   } catch (error) { return refuseRecovery(recoveryErrorCode(error)); }
 }
 
-/** Fresh native read. The isolated reader is used only for validateLive, never its escrow ABI. */
-async function readRecovery({ profile, binding: input, endpointId, request, signal }) {
+/** One bounded read-only session: a registered endpoint, one deadline and at most 20 reads. `input` is a trade binding,
+ * or null when the command names no trade. The reader decodes only the canonical layout for the pinned runtime. */
+async function recoverySession({ profile, endpointId, request, signal }, input, work) {
   let live;
   try {
     const deadline = performance.now()+10_000;
@@ -78,10 +79,10 @@ async function readRecovery({ profile, binding: input, endpointId, request, sign
       if (performance.now() >= deadline) refuseRecovery('TIMEOUT');
     };
     guard();
-    const binding = parseTradeBinding(input);
+    const binding = input === null ? null : parseTradeBinding(input);
     const selected = await loadArchivedRecoveryProfile(profile); guard();
     const { registry, network, deployment } = selected;
-    if (binding.chain !== 'evm' || !DIGEST.test(binding.tradeId) || binding.networkId !== selected.profile.networkId || binding.deploymentId !== selected.profile.deploymentId) return refuseRecovery('WRONG_CHAIN');
+    if (binding && (binding.chain !== 'evm' || !DIGEST.test(binding.tradeId) || binding.networkId !== selected.profile.networkId || binding.deploymentId !== selected.profile.deploymentId)) return refuseRecovery('WRONG_CHAIN');
     const endpoint = network.endpoints.find(item => item.id === endpointId);
     if (!endpoint) return refuseRecovery('UNSUPPORTED_PROVIDER');
     const rpc = request ?? (({method,params}) => transport(method,params));
@@ -96,7 +97,17 @@ async function readRecovery({ profile, binding: input, endpointId, request, sign
         const answer = await Promise.race([physical,cancelled]); guard(); return answer;
       } finally { readSignal.removeEventListener('abort',onAbort); }
     };
-    live = new EvmChainReader({ registry, rpc: { request: ({method,params}) => call(method,params) }, timeoutMs: 10_000 });
+    live = new EvmChainReader({ registry, rpc: { request: ({method,params}) => call(method,params) }, timeoutMs: 10_000,
+      escrowLayouts: { [deployment.runtime.keccak256]: 'canonical-get-trade-v1' } });
+    const answer = await work({ binding, network, deployment, live, call, guard, readSignal }); guard();
+    return answer;
+  } catch (error) { return refuseRecovery(recoveryErrorCode(error)); }
+  finally { live?.dispose(); }
+}
+
+/** Fresh native read. The isolated reader is used only for validateLive, never its escrow ABI. */
+function readRecovery(options) {
+  return recoverySession(options, options.binding, async ({ binding, network, deployment, live, call, guard, readSignal }) => {
     const identity = await live.validateLive(binding.networkId,binding.deploymentId,readSignal); guard();
     const identityAnchor = unwrap(identity);
     const anchor = header(await call('eth_getBlockByNumber',['latest',false]));
@@ -123,8 +134,7 @@ async function readRecovery({ profile, binding: input, endpointId, request, sign
     if (!sameHeader(anchor,header(await call('eth_getBlockByNumber',[tag(anchor.number),false])))) return refuseRecovery('INTEGRITY_FAILURE');
     guard();
     return { snapshot:Object.freeze({ binding, trade, anchor, identityAnchor, pendingWithdrawal, historicalOnly:true, releaseEnabled:false }),network,deployment };
-  } catch (error) { return refuseRecovery(recoveryErrorCode(error)); }
-  finally { live?.dispose(); }
+  });
 }
 
 export async function inspectEvmRecovery(options) { return (await readRecovery(options)).snapshot; }
@@ -153,5 +163,57 @@ export async function prepareEvmRecovery(options) {
     }
     if (signal?.aborted) return refuseRecovery('CANCELLED');
     return Object.freeze({ ...snapshot, transaction:Object.freeze({chainId:tag(network.chainIdentity),from,to:call.to,data:call.data,value:'0x0'}) });
+  } catch (error) { return refuseRecovery(recoveryErrorCode(error)); }
+}
+
+const decoded = work => { try { return work(); } catch { return refuseRecovery('INTEGRITY_FAILURE'); } };
+const transactionOf = proof => Object.freeze({ hash:proof.transactionHash, block:Object.freeze({number:proof.height,hash:proof.blockHash}), feeWei:proof.feeWei });
+
+/** Reads back one finalized release or refund. The exit, the credit it may have created and the bucket's current
+ * aggregate credit are separate facts. None of them says whether a withdrawal happened. */
+export async function verifyEvmSettlement(options) {
+  try {
+    const transactionHash = text(options.hash,HASH);
+    return await recoverySession(options, options.binding, async ({ binding, deployment, live, call, guard, readSignal }) => {
+      const identity = await live.validateLive(binding.networkId,binding.deploymentId,readSignal); guard();
+      const observed = unwrap(identity), escrow = deployment.address, getTrade = buildGetTrade(escrow,binding.tradeId);
+      const raw = await call('eth_call',[{to:getTrade.to,data:getTrade.data},Object.freeze({blockHash:observed.hash,requireCanonical:true})]);
+      const trade = decoded(() => decodeTrade(raw)), released = trade.state === 'released';
+      // Not terminal at the finalized head: the exit may still be pending, so this is not a contradiction.
+      if (!released && trade.state !== 'refunded') return refuseRecovery('UNAVAILABLE');
+      const recipient = released ? trade.buyer : trade.seller, bucket = { recipient, token:trade.token };
+      const exitCall = (released ? buildRelease : buildRefund)(escrow,binding.tradeId);
+      // The reader rereads the trade at its own finalized anchor and refuses any difference from these terms.
+      const result = await live.settlement(binding,
+        { seller:trade.seller, buyer:trade.buyer, asset:trade.token, amountBaseUnits:trade.amount, expirySeconds:trade.deadline },
+        { hash:transactionHash, state:trade.state, to:exitCall.to, data:exitCall.data,
+          creditData:buildPendingWithdrawals(escrow,recipient,trade.token).data, observed, previous:observed }, readSignal); guard();
+      const proof = unwrap(result), [exit,credit,...extra] = decoded(() => proof.logs.map(log => decodeEscrowLog(escrow,log)));
+      const matches = event => event.tradeId === binding.tradeId && event.token === trade.token && event.amount === trade.amount;
+      if (!exit || extra.length || exit.kind !== (released ? 'Released' : 'Refunded') || !matches(exit) ||
+          (released ? exit.buyer !== recipient || proof.payer !== trade.seller : exit.seller !== recipient || exit.caller !== proof.payer) ||
+          credit && (credit.kind !== 'PayoutDeferred' || credit.recipient !== recipient || !matches(credit))) return refuseRecovery('INTEGRITY_FAILURE');
+      return Object.freeze({ kind:'settlement', binding,
+        settlement:Object.freeze({ state:trade.state, caller:proof.payer, ...bucket, amount:trade.amount }),
+        creditCreated:credit ? Object.freeze({ ...bucket, amount:credit.amount }) : null,
+        aggregateCredit:Object.freeze({ scope:'recipient-asset-bucket', ...bucket, amount:proof.aggregateCredit }),
+        transaction:transactionOf(proof), anchor:proof.anchor, historicalOnly:true, releaseEnabled:false });
+    });
+  } catch (error) { return refuseRecovery(recoveryErrorCode(error)); }
+}
+
+/** Verifies one direct withdraw() call for a recipient and asset. It takes no trade and reports no trade: the contract
+ * pays the whole shared credit and its event carries no trade ID. */
+export async function verifyEvmWithdrawal(options) {
+  try {
+    const hash = text(options.hash,HASH), recipient = text(options.recipient,ADDRESS), token = text(options.token,ADDRESS);
+    if (recipient === ZERO) return refuseRecovery('INVALID_INPUT');
+    return await recoverySession(options, null, async ({ network, deployment, live, guard, readSignal }) => {
+      const result = await live.withdrawal({ networkId:network.id, deploymentId:deployment.id, hash, recipient, token }, readSignal); guard();
+      const proof = unwrap(result);
+      return Object.freeze({ kind:'withdrawal', scope:proof.scope, networkId:network.id, deploymentId:deployment.id,
+        withdrawal:Object.freeze({ caller:proof.caller, recipient:proof.recipient, token:proof.token, amount:proof.amount }),
+        transaction:transactionOf(proof), anchor:proof.anchor, historicalOnly:true, releaseEnabled:false });
+    });
   } catch (error) { return refuseRecovery(recoveryErrorCode(error)); }
 }

@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { verifyRelease } from '../packages/security/src/release-manifest.ts';
 import { fixture, sha } from '../packages/security/test/lib/release-fixture.mjs';
-import { buildFundNative, buildGetTrade, buildSetAccept, decodeTrade } from '../packages/wallet/src/evm-escrow.ts';
+import { buildFundNative, buildGetTrade, buildSetAccept, buildWithdraw, decodeTrade } from '../packages/wallet/src/evm-escrow.ts';
 import { evmTermsHash, keccak256 } from '../packages/wallet/src/evm-terms.ts';
 import { buildEvmRecoveryPackage } from './recovery/build-evm.mjs';
 import { checkToolchain, forgeEnv, rpcClient } from './sepolia/lib.mjs';
@@ -30,7 +30,9 @@ const ZERO = `0x${'0'.repeat(40)}`, AMOUNT = 1_000_000_000_000_000n;
 const quantity = value => `0x${BigInt(value).toString(16)}`;
 const hex = value => Buffer.from(value).toString('hex');
 const good = result => { assert.equal(result.ok, true, JSON.stringify(result)); return result.value; };
-const methods = [], checks = [], allowed = new Set(['eth_chainId', 'eth_getBlockByNumber', 'eth_getCode', 'eth_call']);
+const methods = [], checks = [], stateReads = new Set(['eth_chainId', 'eth_getBlockByNumber', 'eth_getCode', 'eth_call']);
+// Only the verify commands may also read one receipt and its transaction.
+const allowed = new Set([...stateReads, 'eth_getTransactionReceipt', 'eth_getTransactionByHash']);
 const pass = label => { checks.push(label); console.log(`ok - ${label}`); };
 const temporary = await mkdtemp(resolve(tmpdir(), 'p2p-evm-recovery-'));
 const certificatePath = resolve(temporary, 'loopback-cert.pem');
@@ -68,19 +70,25 @@ async function fund(label, buyer) {
   return { terms: value, tradeId: evmTermsHash(domain, value) };
 }
 async function cli(command, args, { succeeds = true, fault = null, endpointId = 'recovery-loopback' } = {}) {
-  mode = fault; latestAnchor = undefined;
+  mode = fault; latestAnchor = undefined; const firstRead = methods.length;
   let result;
   try {
     result = await run(process.execPath, [portable, command, '--endpoint', endpointId, ...args],
       { cwd: resolve(temporary, 'consumer'), env: { PATH: inherited.PATH ?? '', TZ: 'UTC', NODE_EXTRA_CA_CERTS: certificatePath }, timeout: 15_000, maxBuffer: 128 * 1024 });
   } catch (error) { result = error; }
   finally { mode = null; }
+  if (!command.startsWith('verify-')) assert.ok(methods.slice(firstRead).every(method => stateReads.has(method)), `${command} read a receipt`);
   const parsed = JSON.parse(result.stdout);
   assert.equal(parsed.ok, succeeds, `${command}: ${result.stdout}`);
   if (succeeds) { assert.equal(result.code, undefined); return parsed.value; }
   assert.ok(result.code !== undefined); assert.equal(typeof parsed.error.code, 'string');
   assert.equal(Object.hasOwn(parsed, 'value'), false); assert.doesNotMatch(result.stdout, /https?:|SECRET|privateKey/);
   return parsed.error;
+}
+const verifySettlement = (trade, hash, options) => cli('verify-settlement', ['--trade-id', trade.tradeId, '--hash', hash], options);
+async function verifyWithdrawal(hash, recipient, options) {
+  const value = await cli('verify-withdrawal', ['--hash', hash, '--recipient', recipient, '--token', ZERO], options);
+  assert.doesNotMatch(JSON.stringify(value), /trade/i); return value;
 }
 async function deploy(target, args = []) {
   const result = await run('forge', ['create', target, '--rpc-url', rpc.url, '--private-key', KEY, '--broadcast', '--json', ...args],
@@ -159,7 +167,7 @@ try {
   await cli('prepare-release', ['--trade-id', release.tradeId, '--from', accounts[2]], { succeeds: false });
   await cli('prepare-refund', ['--trade-id', release.tradeId, '--from', accounts[2]], { succeeds: false });
   const buyerBefore = BigInt(await rpc('eth_getBalance', [accounts[1], 'latest']));
-  await send(accounts[0], releasePlan.transaction); await mine();
+  const releaseHash = (await send(accounts[0], releasePlan.transaction)).transactionHash; await mine();
   assert.equal((await stored(release.tradeId)).state, 'released');
   assert.equal(BigInt(await rpc('eth_getBalance', [accounts[1], 'latest'])) - buyerBefore, AMOUNT);
   await cli('prepare-release', ['--trade-id', release.tradeId, '--from', accounts[0]], { succeeds: false });
@@ -170,7 +178,7 @@ try {
   await cli('prepare-release', ['--trade-id', refund.tradeId, '--from', accounts[0]], { succeeds: false });
   const refundPlan = await cli('prepare-refund', ['--trade-id', refund.tradeId, '--from', accounts[2]]);
   const sellerBefore = BigInt(await rpc('eth_getBalance', [accounts[0], 'latest']));
-  await send(accounts[2], refundPlan.transaction); await mine();
+  const refundHash = (await send(accounts[2], refundPlan.transaction)).transactionHash; await mine();
   assert.equal((await stored(refund.tradeId)).state, 'refunded');
   assert.equal(BigInt(await rpc('eth_getBalance', [accounts[0], 'latest'])) - sellerBefore, AMOUNT);
   pass('latest chain deadline disables release and permits anyone to refund only the bound seller');
@@ -178,18 +186,71 @@ try {
   const receiver = await deploy('test/mocks/Mocks.sol:RevertingReceiver');
   const deferred = await fund('deferred', receiver);
   const deferredPlan = await cli('prepare-release', ['--trade-id', deferred.tradeId, '--from', accounts[0]]);
-  await send(accounts[0], deferredPlan.transaction); await mine();
+  const deferredHash = (await send(accounts[0], deferredPlan.transaction)).transactionHash; await mine();
   const credit = await cli('inspect', ['--trade-id', deferred.tradeId]);
   assert.equal(credit.pendingWithdrawal.recipient, receiver); assert.equal(credit.pendingWithdrawal.amount, String(AMOUNT));
   await send(accounts[0], buildSetAccept(receiver, true));
   const withdrawal = await cli('prepare-withdraw', ['--trade-id', deferred.tradeId, '--from', accounts[2]]);
   assert.equal(withdrawal.pendingWithdrawal.recipient, receiver);
   await cli('prepare-withdraw', ['--trade-id', deferred.tradeId, '--from', accounts[2], '--recipient', accounts[2]], { succeeds: false });
-  await send(accounts[2], withdrawal.transaction); await mine();
+  const settledBefore = await verifySettlement(deferred, deferredHash);
+  const withdrawalHash = (await send(accounts[2], withdrawal.transaction)).transactionHash;
+  assert.equal((await verifyWithdrawal(withdrawalHash, receiver, { succeeds: false })).code, 'UNAVAILABLE', 'mined but not finalized');
+  await mine();
   assert.equal(BigInt(await rpc('eth_getBalance', [receiver, 'latest'])), AMOUNT);
   assert.equal((await cli('inspect', ['--trade-id', deferred.tradeId])).pendingWithdrawal.amount, '0');
   assert.equal(BigInt(await rpc('eth_getBalance', [escrow, 'latest'])), 0n);
   pass('deferred principal is withdrawn only to its immutable native beneficiary by a separate fixture wallet');
+
+  const direct = await verifySettlement(release, releaseHash), thirdParty = await verifySettlement(refund, refundHash);
+  assert.deepEqual(direct.settlement, { state: 'released', caller: accounts[0], recipient: accounts[1], token: ZERO, amount: String(AMOUNT) });
+  assert.equal(direct.creditCreated, null);
+  assert.deepEqual(thirdParty.settlement, { state: 'refunded', caller: accounts[2], recipient: accounts[0], token: ZERO, amount: String(AMOUNT) });
+  const settledAfter = await verifySettlement(deferred, deferredHash);
+  assert.equal(settledBefore.aggregateCredit.amount, String(AMOUNT)); assert.equal(settledAfter.aggregateCredit.amount, '0');
+  for (const value of [settledBefore, settledAfter]) assert.equal(value.creditCreated.amount, String(AMOUNT));
+  const paid = await verifyWithdrawal(withdrawalHash, receiver), receipt = await rpc('eth_getTransactionReceipt', [withdrawalHash]);
+  assert.deepEqual(paid.withdrawal, { caller: accounts[2], recipient: receiver, token: ZERO, amount: String(AMOUNT) });
+  assert.equal(paid.transaction.feeWei, String(BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice)));
+  pass('copied bundle verifies a direct release, a third-party refund, a deferred release and its later withdrawal by hash');
+
+  await send(accounts[0], buildSetAccept(receiver, false));
+  const shared = [], deferRelease = async label => {
+    const trade = await fund(label, receiver), plan = await cli('prepare-release', ['--trade-id', trade.tradeId, '--from', accounts[0]]);
+    return { ...trade, hash: (await send(accounts[0], plan.transaction)).transactionHash };
+  };
+  shared.push(await deferRelease('shared-one'), await deferRelease('shared-two'));
+  const withdraw = buildWithdraw(escrow, receiver, ZERO);
+  // The fixture wallet's explicit gas lets Anvil include the failing call, as a user's wallet could.
+  const revertedHash = await rpc('eth_sendTransaction', [{ from: accounts[3], to: withdraw.to, data: withdraw.data, value: '0x0', gas: '0x7a120' }]); await mine();
+  assert.equal((await rpc('eth_getTransactionReceipt', [revertedHash])).status, '0x0');
+  assert.equal((await verifyWithdrawal(revertedHash, receiver, { succeeds: false })).code, 'CONFLICT');
+  await send(accounts[0], buildSetAccept(receiver, true));
+  const beforeWithdrawal = await rpc('evm_snapshot');
+  const orphaned = (await send(accounts[4], withdraw)).transactionHash; await mine();
+  assert.equal((await verifyWithdrawal(orphaned, receiver)).withdrawal.amount, String(2n * AMOUNT));
+  assert.equal(await rpc('evm_revert', [beforeWithdrawal]), true); await mine();
+  assert.equal((await verifyWithdrawal(orphaned, receiver, { succeeds: false })).code, 'UNAVAILABLE', 'a removed withdrawal no longer verifies');
+  const sharedHash = (await send(accounts[3], withdraw)).transactionHash;
+  await send(accounts[0], buildSetAccept(receiver, false));
+  const later = await deferRelease('after-withdrawal'); await mine();
+  const both = await verifyWithdrawal(sharedHash, receiver);
+  assert.deepEqual(both.withdrawal, { caller: accounts[3], recipient: receiver, token: ZERO, amount: String(2n * AMOUNT) });
+  for (const trade of [...shared, later]) {
+    assert.equal(JSON.stringify(both).includes(trade.tradeId), false);
+    const value = await verifySettlement(trade, trade.hash);
+    assert.equal(value.creditCreated.amount, String(AMOUNT)); assert.equal(value.aggregateCredit.amount, String(AMOUNT), 'only the later credit remains');
+  }
+  pass('one withdrawal of a credit shared by two trades stays bucket-level; reverted, removed and re-credited cases do not mislead');
+
+  for (const attempt of [
+    () => verifyWithdrawal(deferredHash, receiver, { succeeds: false }), () => verifySettlement(deferred, withdrawalHash, { succeeds: false }),
+    () => verifySettlement(shared[0], shared[1].hash, { succeeds: false }), () => verifyWithdrawal(withdrawalHash, accounts[1], { succeeds: false }),
+  ]) assert.equal((await attempt()).code, 'INTEGRITY_FAILURE');
+  for (const fault of ['chain', 'genesis', 'runtime']) {
+    await verifyWithdrawal(withdrawalHash, receiver, { succeeds: false, fault }); await verifySettlement(deferred, deferredHash, { succeeds: false, fault });
+  }
+  pass('wrong hash type, trade, recipient, chain, genesis or runtime refuses receipt verification');
 
   for (const fault of ['chain', 'genesis', 'runtime', 'anchor'])
     await cli('inspect', ['--trade-id', deferred.tradeId], { succeeds: false, fault });

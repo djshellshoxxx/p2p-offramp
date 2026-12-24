@@ -1,6 +1,7 @@
 # Canonical EVM recovery package
 
-This package prepares unsigned calls to one original `contracts/evm` BasicEscrow.
+This package prepares unsigned calls to one original `contracts/evm` BasicEscrow
+and verifies finalized settlement and withdrawal transactions by hash.
 It requires Node 24 or newer; no frontend, browser storage, wallet plugin,
 package installation or running app is needed. It cannot sign, send, fund,
 approve a token allowance or replay a journal request. Trading stays disabled.
@@ -107,8 +108,8 @@ regardless of the caller. A permanently rejecting recipient can still prevent
 delivery. There is no alternate recipient, sweep, retry or automated send.
 
 After manually sending through an external wallet, retain its transaction hash,
-wait for the original registry's finalized policy, and independently reread the
-receipt, canonical inclusion and escrow state. Rerun inspection before deciding
+wait for the original registry's finalized policy, and verify it as described in
+the next section. Rerun inspection before deciding
 whether another action is needed. An uncertain broadcast is not proof that no
 transaction was sent. Do not replay a journal or automatically submit again.
 
@@ -118,6 +119,63 @@ current-release, new-funding, deployment, wallet or fiat authority. Fresh reads
 still require matching chain/genesis/runtime and stable block anchors. One RPC's
 answers are not independent consensus verification. Wrong identity, malformed
 state, unavailable RPC or changing anchors stops transaction construction.
+
+## Verify a finalized transaction
+
+Both commands only read. They need the transaction hash from your wallet, with
+its `0x` prefix, in lowercase. They never take a hash from a reference file.
+Running one shows the endpoint that hash together with your IP address.
+
+A payout can involve three separate facts, and the tool never infers one from another:
+
+1. **Settlement**: the release or refund ended the trade.
+2. **Credit creation**: the direct payment failed in that same transaction, so
+   the escrow credited the recipient instead.
+3. **Withdrawal**: a later transaction paid the recipient's credit out.
+
+### Settlement
+
+```sh
+settlement_hash='0x-your-release-or-refund-transaction-hash'
+node recover.mjs verify-settlement --endpoint "$endpoint" --trade-id "$trade_id" --hash "$settlement_hash"
+```
+
+`--reference` with `--item` works in place of `--trade-id`.
+
+- `value.settlement` is the release or refund: its caller, recipient, token and amount.
+- `value.creditCreated` is the credit made by this transaction. `null` means the
+  escrow recorded no deferral. An amount means the recipient was not paid by
+  this transaction.
+- `value.aggregateCredit` is the current credit for that recipient and token at
+  `value.anchor`, across all trades. It can rise or fall because of other
+  trades. A zero here does not prove a withdrawal.
+- `value.transaction` has the hash, block and network fee in wei.
+
+### Withdrawal
+
+Take the recipient and token from `value.settlement`. The token is the zero
+address (`0x` and 40 zeros) for native currency.
+
+```sh
+withdrawal_hash='0x-your-withdrawal-transaction-hash'
+recipient='your-lowercase-recipient-address'
+token='your-lowercase-token-or-zero-address'
+node recover.mjs verify-withdrawal --endpoint "$endpoint" --hash "$withdrawal_hash" --recipient "$recipient" --token "$token"
+```
+
+Success means one finalized transaction called the escrow's `withdraw` directly
+for that recipient and token and emitted one matching `Withdrawn` event.
+`value.withdrawal` gives its caller, recipient, token and amount.
+
+The escrow pays out the whole credit for a recipient and token at once. Several
+trades can share it, and the event names none of them. The result therefore has
+`scope: "recipient-asset-bucket"` and no trade ID. Do not read it as payment of
+one particular trade.
+
+A withdrawal made through another contract, such as a smart-contract wallet or
+a batching service, is refused. That refusal does not prove that no withdrawal
+happened; this tool just cannot verify that route. Neither command says anything
+about a fiat payment.
 
 ## When a command refuses
 
@@ -129,7 +187,9 @@ exits with status 1. Check the exit status before consuming `value`.
 | `TRUST_CONTEXT_REQUIRED` | Use the authenticated package's `recover.mjs`. The source entry point lacks the embedded historical profile. |
 | `ASSET_MISMATCH` | Check the package files against independently authenticated originals. Even editing the bundled README changes its digest. |
 | `WRONG_CHAIN` | Compare the reference network and deployment with the package profile, and check the selected endpoint's chain identity. |
-| `CONFLICT` | Inspect the trade again. Release and refund depend on state and chain time. Withdrawal requires a positive pending balance. |
+| `CONFLICT` | Inspect the trade again. Release and refund depend on state and chain time. Withdrawal requires a positive pending balance. For `verify-withdrawal`, the finalized transaction reverted and withdrew nothing. |
+| `UNAVAILABLE` | For a verify command, the transaction is unknown to the endpoint or not finalized, the trade is not finalized as released or refunded, or a read failed. This is uncertain, not a failure. Check again later and do not send another transaction because of it. |
+| `INTEGRITY_FAILURE` | For a verify command, the transaction does not match. Check that the hash is of the right kind and belongs to this trade, or to this recipient and token. A reverted settlement, a reorganized block and a call routed through another contract are also refused with this code. |
 | `USER_REJECTED` | For `prepare-release`, compare `--from` with the stored seller. This code can occur before a wallet is involved. |
 
 ## Building the package

@@ -304,7 +304,7 @@ export class EvmChainReader {
       return Object.freeze({kind:canonical.hash !== blockHash ? 'reorged' as const : height <= BigInt(live.anchor.height) ? 'finalized' as const : 'pending' as const,transactionHash,anchor:Object.freeze({height:height.toString(),hash:blockHash}),succeeded:canonical.hash === blockHash ? status === 1n : null,nonce});
     });
   }
-  /** Canonical localnet only. No journal mutation. The caller checks decoded events against the same terms. */
+  /** Canonical layout only (localnet app and portable recovery tool). No journal mutation. The caller checks decoded events against the same terms. */
   settlement(input: TradeBinding, expected: EscrowExpectation, request: SettlementRequest, signal?: AbortSignal): Promise<CoreResult<SettlementEvidence>> {
     return this.#run(signal, async context => {
       let binding: TradeBinding;
