@@ -360,7 +360,27 @@ function Trade({ trade, busy, send, status, facts }: { trade: LocalnetTradeView;
         <div className="actions"><button disabled={busy || !text.trim()} type="submit">Send encrypted message</button></div>
       </form>
     </>}
+    {trade.canArchive && <ArchiveTrade key={`archive:${trade.id}`} tradeId={trade.id} settled={trade.chainState !== 'absent'} busy={busy} send={send} />}
   </article>;
+}
+
+/** Explicit, per-trade deletion. Unmounting drops the tick, so a trade that stops qualifying needs a new decision. */
+function ArchiveTrade({ tradeId, settled, busy, send }: { tradeId: string; settled: boolean; busy: boolean; send: Send }) {
+  const [confirmed, setConfirmed] = useState(false);
+  const archive = () => {
+    if (busy || !confirmed) return;
+    setConfirmed(false);
+    void send({ type: 'trade.archive', tradeId, confirmed: true });
+  };
+  return <details>
+    <summary>Archive this trade</summary>
+    <p>Archiving permanently deletes the saved terms, payment instructions and acceptance proof of this trade from this profile, and frees one trade slot. It cannot be undone, opens no wallet prompt and moves no funds. These terms stay blocked in this profile.</p>
+    <p>First use Download unchecked encrypted backup under Backup and recovery if you may need this record later.{settled ? ' If the payout was deferred, check the settlement receipt and note the escrow address before you archive.' : ''}</p>
+    <p className="helper">Encrypted messages and transaction recovery records stay in the profile. They are no longer shown here.</p>
+    <label className="checkbox-label"><input type="checkbox" autoComplete="off" checked={confirmed} disabled={busy} onChange={event => setConfirmed(event.target.checked)} />
+      I understand that this profile will permanently lose its record of this trade.</label>
+    <div className="actions"><button disabled={busy || !confirmed} onClick={archive}>Archive trade permanently</button></div>
+  </details>;
 }
 
 function ApprovalRecovery({ tradeId, intentId, busy, send, onVerified }: {
@@ -479,6 +499,9 @@ export function LocalnetRoot() {
       : error === 'AD_UNAVAILABLE' ? <p className="notice error" role="alert">This offer changed or is no longer available. Check the current listing before trying again.</p>
       : error === 'WRONG_CHAIN' ? <p className="notice error" role="alert"><code>WRONG_CHAIN</code>. Reconnect the original wallet on local chain 31337 and refresh. If a transaction is still marked prepared, wait for more blocks and refresh again before starting a new review.</p>
       : error === 'APPROVAL_UNVERIFIED' ? <p className="notice error" role="alert">The approval receipt could not be verified. The transaction remains uncertain. Check the original transaction in your wallet history. Do not submit another approval.</p>
+      : error === 'TRADE_NOT_ARCHIVABLE' ? <p className="notice error" role="alert">This trade cannot be archived yet, and nothing was deleted. It must be released or refunded, or stay unfunded past its acceptance deadline on the chain, with no unresolved transaction. Refresh and check again.</p>
+      : error === 'LIMIT_EXCEEDED' && snapshot?.tradeCapacity && snapshot.tradeCapacity.used >= snapshot.tradeCapacity.limit
+        ? <p className="notice error" role="alert">All {snapshot.tradeCapacity.limit} trade slots in this profile are in use. Archive a finished trade under Your trades, then try again.</p>
       : error === 'RECEIPT_UNVERIFIED' ? <p className="notice error" role="alert">{t.receiptFailed}</p>
       : error && <ResultNotice code={error} />}
     {snapshot && config && <>
@@ -530,8 +553,11 @@ export function LocalnetRoot() {
 
 /** Every trade gets its own display-only status card, derived from the session list and the clock at render time. */
 function TradeList({ snapshot, busy, send, now }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send; now?: () => number }) {
+  const capacity = snapshot.tradeCapacity;
   return <section aria-labelledby="trades-title">
     <h2 id="trades-title">Your trades</h2>
+    {capacity && <p className="helper" data-testid="trade-capacity">Trade slots used: {capacity.used} of {capacity.limit}</p>}
+    {capacity && capacity.used >= capacity.limit && <p className="notice" role="status">This profile cannot save another trade. New terms cannot be offered or accepted until you archive a finished one. Open trades keep working.</p>}
     {snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}
     {snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} facts={() => <LocalnetTradeFacts trade={trade} />} status={
       <LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now}

@@ -18,7 +18,7 @@ import { buildPendingWithdrawals, buildRefund, buildRelease, EvmWalletAdapter, c
 import { createLocalNobleNostrProvider, createRelayEventCrypto, unwrapGiftWrap, KIND_PRIVATE_DIRECT_MESSAGE, MAX_RUMOR_JSON_BYTES } from '../../../../packages/nostr-crypto/index.ts';
 import { createRelayPool, createOrderBook, createAdEvent, createDeletionEvent, parseDeletion, AD_KIND, DELETION_KIND,
   type RelayPool, type OrderBook, type NostrEvent, type RelayConnector, type RelayFilter, type RelaySubscription, type VerifiedAd } from '../../../../packages/relay/index.ts';
-import { createTermsExchange, adBookKey, checkpointMatchesRequest, parseExchangeCheckpoint, parseEnvelopeV2, checkpointEnvelopeTags, MAX_ENVELOPE_BYTES,
+import { createTermsExchange, adAddress, adBookKey, checkpointMatchesRequest, parseExchangeCheckpoint, parseEnvelopeV2, checkpointEnvelopeTags, MAX_ENVELOPE_BYTES,
   type TermsExchange, type SentMessage, type SessionView } from '../../../../packages/exchange/index.ts';
 import { createDurableTradeChat, encodeMessage, type DurableTradeChat } from '../../../../packages/messaging/index.ts';
 import type { LocalnetConfig } from './config.ts';
@@ -192,7 +192,11 @@ export class LocalnetController {
     return trade.role === 'buyer' && this.#wallet?.account === trade.reviewed.buyer && trade.manualRiskAcknowledged &&
       trade.acceptance !== 'invalid' && trade.acceptance !== 'withdrawn' &&
       !this.#review && !trade.paymentConflict && trade.state === 'funded' && !!trade.observedAnchor &&
-      this.#intents.every(intent => intent.binding.tradeId !== id || !pending(intent) && this.#journal!.isTerminalVerified(intent.intentId));
+      this.#intentsSettled(id);
+  }
+  /** No attempt can still change the chain: every intent is terminal and natively verified in this session. */
+  #intentsSettled(id: string): boolean {
+    return this.#intents.every(intent => intent.binding.tradeId !== id || !pending(intent) && this.#journal!.isTerminalVerified(intent.intentId));
   }
   #canRecoverApproval(id: string, trade: Trade, intent: Intent): boolean {
     const { seller, asset, network, deployment } = trade.reviewed;
@@ -225,6 +229,8 @@ export class LocalnetController {
         escrowExpirySeconds: r.escrowExpirySeconds, peerAcceptance: trade.acceptance, resumption: trade.resumption,
         manualRiskAcknowledged: trade.manualRiskAcknowledged,
         canResume: trade.restored && trade.sessionId === null && ownWallet && fresh && clear && fundingWindow && trade.state === 'absent',
+        canArchive: !this.#review && fresh && this.#intentsSettled(id) && (trade.state === 'released' || trade.state === 'refunded' ||
+          trade.state === 'absent' && BigInt(this.#seconds()) >= BigInt(r.acceptBeforeSeconds)),
         settlement: trade.settlement ?? null, chainState: trade.state, chainObservedAtMs: trade.observedAt, chainFresh: fresh, chainTimeSeconds: trade.chainTimestamp,
         intents: intents.map(intent => ({ id: intent.intentId, action: intent.action, state: intent.state,
           hash: intent.submission.chain === 'evm' ? intent.submission.hash : null,
@@ -248,7 +254,8 @@ export class LocalnetController {
         sessions: open ? [...this.#sessionIds].flatMap(id => { const session = this.#exchange?.session(id); return session ? [{ id, role: session.role,
           state: session.state, selected: id === this.#selectedSessionId, endId: this.#endIdFor(session),
           buyerAddress: session.buyerAddress, tradeId: session.terms?.hash ?? null }] : []; }) : [],
-        trades, review: open ? this.#review?.public ?? null : null, error: this.#error },
+        trades, review: open ? this.#review?.public ?? null : null,
+        ...(open ? { tradeCapacity: { used: this.#trades.size, limit: MAX_TRADES } } : {}), error: this.#error },
     };
   }
   /** An open socket is not enough: say so when a subscription stayed closed or a message could not be recovered. Unlocking again replays. */
@@ -361,6 +368,7 @@ export class LocalnetController {
         else if (command.type === 'refresh') await this.#refresh();
         else if (command.type === 'receipt.check') await this.#checkReceipt(command.tradeId, command.hash);
         else if (command.type === 'approval.recover') await this.#recoverApproval(command);
+        else if (command.type === 'trade.archive') await this.#archive(command.tradeId);
         else if (command.type === 'trade.resume') await this.#resume(command.tradeId);
         else if (command.type === 'payment.check') payment = await this.#checkPayment(command.tradeId, generation);
         else if (command.type === 'chat.send') await this.#sendChat(command.tradeId, command.text);
@@ -649,6 +657,10 @@ export class LocalnetController {
       reviewed.network.id === this.#config.network.id && reviewed.deployment.id === this.#config.network.deployments[0]!.id &&
       reviewed.deployment.address === deployment.address && deployment.supportedAssetIds.includes(reviewed.asset.id);
   }
+  /** True when these terms would need a new record and none is free. A saved trade never needs a second one. */
+  #atCapacity(termsHash: string | null): boolean {
+    return this.#trades.size >= MAX_TRADES && (termsHash === null || !this.#trades.has(termsHash));
+  }
   async #saveSession(sessionId: string): Promise<void> {
     const session = this.#exchange!.session(sessionId); if (!session?.terms) return;
     const { reviewed, bytes } = session.terms, id = idOf(reviewed), epoch = this.#epoch;
@@ -663,7 +675,7 @@ export class LocalnetController {
         if (!existing.restored || existing.resumption === 'ready') existing.sessionId = sessionId;
         await this.#saveCheckpoint(existing, sessionId); return;
       }
-      if (this.#trades.size >= MAX_TRADES) fail('LIMIT_EXCEEDED');
+      if (this.#atCapacity(id)) fail('LIMIT_EXCEEDED');
       const counterparty = session.role === 'seller' ? session.buyer : session.seller, recordId = random(16);
       const plaintext = new TextEncoder().encode(JSON.stringify({ format: TRADE_FORMAT, terms: encodeBase64url(bytes), ownPublicKey: this.#publicKey, counterpartyPublicKey: counterparty, role: session.role }));
       try {
@@ -813,6 +825,56 @@ export class LocalnetController {
     // Preserve the trade for recovery while retiring its negotiation authority.
     if (trade) { trade.acceptance = 'withdrawn'; trade.sessionId = null; }
   }
+  /** After #observe: the latest block that also shows no escrow, on the same chain as the finalized read, or null. */
+  async #latestAbsent(trade: Trade): Promise<{ readonly height: string; readonly hash: string } | null> {
+    const epoch = this.#epoch, finalized = trade.observedAnchor;
+    if (trade.state !== 'absent' || !finalized) return null;
+    // Funding can appear before finality. A pending read can veto withdrawal but never authorize an exit.
+    const latest = value(await this.#reader!.escrowObservation(bindingOf(trade.reviewed),
+      { generation: epoch, requestSequence: ++this.#sequence, signal: this.#operation.signal })); this.#guard(epoch);
+    if (latest.state !== 'absent' || BigInt(latest.anchor.height) < BigInt(finalized.height)) return null;
+    const canonical = latest.anchor.height === finalized.height ? latest.anchor.hash :
+      value(await this.#reader!.blockHashAt(finalized.height, this.#operation.signal));
+    this.#guard(epoch);
+    return canonical === finalized.hash ? latest.anchor : null;
+  }
+  /**
+   * Delete one finished trade's saved record to free its slot. Eligible only when no attempt is outstanding and the
+   * finalized escrow is released/refunded, or no escrow exists and the latest block is already past the acceptance
+   * deadline, after which the contract refuses funding. Journal, chat and replay records stay. No wallet request.
+   */
+  async #archive(id: string): Promise<void> {
+    if (this.#review) fail('REVIEW_PENDING');
+    const trade = this.#trades.get(id); if (!trade) return fail('TRADE_NOT_FOUND');
+    const epoch = this.#epoch, signal = this.#operation.signal, r = trade.reviewed;
+    const guard = (): void => { this.#guard(epoch); if (signal.aborted) fail('CANCELLED'); };
+    await this.#observe(trade); guard();
+    if (trade.state !== 'released' && trade.state !== 'refunded') {
+      const latest = await this.#latestAbsent(trade); guard();
+      if (!latest) return fail('TRADE_NOT_ARCHIVABLE');
+      // Read the time of the very block that showed no escrow, not of whichever block is latest now.
+      const head = await this.#provider.request({ method: 'eth_getBlockByNumber', params: [`0x${BigInt(latest.height).toString(16)}`, false] }) as
+        { hash?: unknown; timestamp?: unknown } | null; guard();
+      if (head?.hash !== latest.hash || typeof head.timestamp !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/.test(head.timestamp)) return fail('INTEGRITY_FAILURE');
+      if (BigInt(head.timestamp) < BigInt(r.acceptBeforeSeconds)) fail('TRADE_NOT_ARCHIVABLE');
+    }
+    this.#intents = value(await this.#journal!.list(signal)); guard();
+    if (!this.#intentsSettled(id)) fail('TRADE_NOT_ARCHIVABLE');
+    const recordIds = [trade.recordId, await this.#historyId(id), await consentId(id, trade.role)]; guard();
+    // Block the terms durably first: a redelivered or repeated offer must not bring the deleted trade back.
+    value(await this.#ports!.replay.tombstone(id, { ad: adAddress(trade.role === 'seller' ? this.#publicKey! : trade.counterparty, r.orderId),
+      peer: trade.counterparty, acceptBeforeSeconds: r.acceptBeforeSeconds, nowSeconds: this.#seconds(),
+      closesAtSeconds: Number(r.acceptBeforeSeconds), priority: true })); guard();
+    value(await this.#vault.commit(this.#session!.sessionId, this.#lease!.current()!.revision,
+      recordIds.map(recordId => ({ op: 'delete' as const, id: recordId })), signal, guard));
+    this.#guard(epoch);
+    this.#trades.delete(id); trade.bytes.fill(0); trade.chat.close();
+    for (const sessionId of this.#sessionIds) {
+      if (this.#exchange!.session(sessionId)?.terms?.hash !== id) continue;
+      this.#sessionIds.delete(sessionId);
+      if (sessionId === this.#selectedSessionId) { this.#selectedSessionId = null; this.#selectedEndId = null; }
+    }
+  }
   async #endSession(command: Extract<LocalnetCommand, { type: 'session.cancel' | 'session.reject' }>): Promise<void> {
     if (this.#review) fail('REVIEW_PENDING');
     const epoch = this.#epoch, session = this.#exchange!.session(command.sessionId);
@@ -821,16 +883,7 @@ export class LocalnetController {
     const trade = session.terms ? this.#trades.get(session.terms.hash) : undefined;
     if (trade) {
       await this.#observe(trade); this.#guard(epoch);
-      const finalized = trade.observedAnchor;
-      if (trade.state !== 'absent' || !finalized) fail('SESSION_CHANGED');
-      // Funding can appear before finality. A pending read can veto withdrawal but never authorize an exit.
-      const latest = value(await this.#reader!.escrowObservation(bindingOf(trade.reviewed),
-        { generation: epoch, requestSequence: ++this.#sequence, signal: this.#operation.signal })); this.#guard(epoch);
-      if (latest.state !== 'absent' || BigInt(latest.anchor.height) < BigInt(finalized.height)) fail('SESSION_CHANGED');
-      const canonical = latest.anchor.height === finalized.height ? latest.anchor.hash :
-        value(await this.#reader!.blockHashAt(finalized.height, this.#operation.signal));
-      this.#guard(epoch);
-      if (canonical !== finalized.hash || this.#endIdFor(session) !== command.endId) fail('SESSION_CHANGED');
+      if (!await this.#latestAbsent(trade) || this.#endIdFor(session) !== command.endId) fail('SESSION_CHANGED');
     }
     const sent = value(await (command.type === 'session.reject'
       ? this.#exchange!.reject(session.id, 'declined', this.#secret!)
@@ -876,6 +929,8 @@ export class LocalnetController {
     try {
       if (command.action === 'offer' || command.action === 'accept') {
         const session = this.#exchange!.session(command.sessionId); if (!session) fail('SESSION_NOT_FOUND'); sessionId = session.id;
+        // Refuse before any wallet prompt or exchange change. Offered terms are always new; #saveSession stays the backstop.
+        if (this.#atCapacity(command.action === 'offer' ? null : session.terms?.hash ?? null)) fail('LIMIT_EXCEEDED');
         if (command.action === 'offer') bytes = await this.#draft(session, command);
         else {
           if (session.role !== 'buyer' || !session.terms) fail('UNAUTHORIZED');
@@ -1300,8 +1355,11 @@ export class LocalnetController {
           if (type === 'take-request') this.#syncSessions(sessionId);
           else this.#sessionIds.add(sessionId);
           const ended = type === 'cancel' || type === 'terms-reject';
-          if (!ended) { await this.#saveSession(sessionId); this.#guard(epoch); }
-          const session = this.#exchange!.session(sessionId), trade = session?.terms ? this.#trades.get(session.terms.hash) : undefined;
+          const session = this.#exchange!.session(sessionId);
+          // At capacity the terms stay in this session's negotiation, so later messages still arrive and they can be accepted once a slot is free.
+          if (!ended && session?.terms && this.#atCapacity(session.terms.hash)) this.#error = 'LIMIT_EXCEEDED';
+          else if (!ended) { await this.#saveSession(sessionId); this.#guard(epoch); }
+          const trade = session?.terms ? this.#trades.get(session.terms.hash) : undefined;
           if (ended) this.#recordEnd(sessionId, trade);
           else if (trade?.sessionId === sessionId) { await this.#displayAcceptance(trade); this.#guard(epoch); }
           if (trade) await this.#observe(trade);

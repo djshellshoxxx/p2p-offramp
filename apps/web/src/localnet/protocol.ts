@@ -28,6 +28,8 @@ export type LocalnetCommand =
   | { readonly type: 'approval.recover'; readonly tradeId: string; readonly intentId: string; readonly hash: string }
   | { readonly type: 'trade.resume'; readonly tradeId: string }
   | { readonly type: 'payment.check'; readonly tradeId: string }
+  /** Permanently deletes this profile's record of one finished trade. The Worker re-checks chain state itself. */
+  | { readonly type: 'trade.archive'; readonly tradeId: string; readonly confirmed: true }
   | { readonly type: 'review.prepare'; readonly action: 'offer'; readonly sessionId: string; readonly fiatMinorUnits: string;
       readonly fiatScale: number; readonly paymentInstructions: string; readonly acceptForSeconds?: number; readonly escrowForSeconds?: number }
   | { readonly type: 'review.prepare'; readonly action: 'accept'; readonly sessionId: string }
@@ -84,6 +86,8 @@ export interface LocalnetTradeView {
   readonly manualRiskAcknowledged: boolean;
   readonly resumption: 'not-required' | 'required' | 'ready' | 'unavailable' | 'blocked';
   readonly canResume: boolean;
+  /** Display hint only: `trade.archive` repeats every check against finalized and latest state. */
+  readonly canArchive: boolean;
   readonly chainState: 'absent' | 'funded' | 'released' | 'refunded' | null; readonly chainObservedAtMs: number | null;
   /** Display only: observation younger than the controller's 60 s action window, and the finalized anchor's timestamp. */
   readonly chainFresh: boolean; readonly chainTimeSeconds: string | null;
@@ -104,6 +108,8 @@ export interface LocalnetSnapshot {
   readonly wallet: { readonly account: string; readonly chainId: '31337' } | null;
   readonly relay: string; readonly ads: readonly LocalnetAdView[]; readonly sessions: readonly LocalnetSessionView[];
   readonly trades: readonly LocalnetTradeView[]; readonly review: LocalnetReview | null;
+  /** Saved trades in the open profile. Absent while locked. */
+  readonly tradeCapacity?: { readonly used: number; readonly limit: number };
   readonly error: string | null;
 }
 export type LocalnetResult =
