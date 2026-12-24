@@ -23,7 +23,13 @@ export async function verifyWebArtifact(directory, referenceFile, options = {}) 
   if (fromRoot !== '..' && !fromRoot.startsWith('..' + sep) && !isAbsolute(fromRoot)) {
     throw new Error('INDEPENDENT_EVIDENCE_REQUIRED');
   }
-  const copiedInventory = await stat(join(root, inventoryName), { throwIfNoEntry: false });
+  // Map only a missing inventory to an integrity failure; other stat errors are real failures and propagate.
+  let copiedInventory;
+  try {
+    copiedInventory = await stat(join(root, inventoryName));
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
   if (!copiedInventory?.isFile()) throw new Error('ARTIFACT_INTEGRITY_MISMATCH');
   // One handle for the identity check and the read, so the reference cannot be swapped between them.
   const handle = await open(referencePath, 'r');
