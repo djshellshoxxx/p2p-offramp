@@ -8,6 +8,7 @@ import { createSolanaEscrowClient, isSolanaSendRpc, SolanaVaultJournal, createRe
   type SolanaIntentRecord, type PreparedSolanaFunding, type SolanaJournalState, type PreparedSolanaJournalMigration } from '../../../../packages/chain-solana/localnet.ts';
 import { parseSolanaFundingProposal, createSolanaFundingProposalRecord, decodeSolanaFundingProposalRecord,
   SOLANA_FUNDING_PROPOSAL_RECORD_FORMAT, type NativeSolanaFundingTerms, type SolanaFundingProposalRecord } from './funding-proposal.ts';
+import { completeSolanaProposal, draftSolanaProposal, type ComposedSolanaProposal } from './proposal-composer.ts';
 import { riskKey, riskRecord, riskRecordId, validRiskRecord } from './manual-risk.ts';
 import type { SolanaLocalnetConfig } from './config.ts';
 import type { SolanaCommand, SolanaResult, SolanaReview, SolanaRiskAcknowledgement, SolanaMigrationReview, SolanaRebuild, SolanaSnapshot, SolanaTradeView, SolanaFundingProposalView } from './protocol.ts';
@@ -439,6 +440,17 @@ export class SolanaRecoveryController {
     this.#proposals.set(candidate.record.id, Object.freeze({ ...candidate, bound, bindingStatus: 'available',
       observation: { snapshot: null, observedAt: 0, intents } }));
   }
+  /** Unsaved, unsigned terms. The strict import command remains the only admission path. */
+  async #composeProposal(command: Extract<SolanaCommand, { type: 'funding.proposal.compose' }>): Promise<ComposedSolanaProposal> {
+    const epoch = this.#epoch, network = this.#config.network, deployment = network.deployments[0]!, client = this.#native();
+    const bind = (terms: NativeSolanaFundingTerms, tradeId: string) => value(client.bind(
+      { chain: 'solana', networkId: network.id, deploymentId: deployment.id, tradeId }, terms));
+    const draft = await draftSolanaProposal(command, { genesisHash: network.genesisHash!, programId: deployment.address }); this.#guard(epoch);
+    const read = value(await client.read(bind(draft.candidate, draft.candidateHash))); this.#guard(epoch);
+    const { terms, ...composed } = await completeSolanaProposal(draft, read.live.timestampSeconds, this.#config.margins.submitMarginSeconds);
+    this.#guard(epoch); bind(terms, composed.termsHash);
+    return composed;
+  }
   #paired(proposal: Proposal): Trade | null {
     const trade = this.#trades.get(proposal.value.binding.tradeId);
     return trade && bindingId(trade.bound.binding) === bindingId(proposal.value.binding) ? trade : null;
@@ -750,7 +762,7 @@ export class SolanaRecoveryController {
         this.#busy = false;
         return { ok: true, snapshot: this.snapshot(), backupBytes: backup.bytes, backupAuthentication: backup.authentication };
       }
-      let extra: { backupBytes?: Uint8Array; backupVerification?: BackupVerificationReceipt; recoveryJson?: string; restoredProfileId?: string } = {};
+      let extra: { backupBytes?: Uint8Array; backupVerification?: BackupVerificationReceipt; recoveryJson?: string; restoredProfileId?: string; composedProposal?: ComposedSolanaProposal } = {};
       if (command.type === 'profile.create' || command.type === 'profile.unlock' || command.type === 'backup.restore') {
         this.#drop(); const epoch = this.#epoch;
         const opening = () => { if (this.#closed || epoch !== this.#epoch) fail('LOCKED'); };
@@ -783,6 +795,7 @@ export class SolanaRecoveryController {
           await this.#finishMigration(command.reviewId, command.type === 'journal.migration.confirm');
         else if (command.type === 'manualRisk.acknowledge') await this.#acknowledge(command.acknowledgement);
         else if (command.type === 'funding.proposal.import') await this.#importProposal(command.text);
+        else if (command.type === 'funding.proposal.compose') extra.composedProposal = await this.#composeProposal(command);
         else if (command.type === 'funding.wallet.connect') await this.#connectFunding(command.proposalId);
         else if (command.type === 'funding.prepare') await this.#prepareFunding(command);
         else if (command.type === 'recovery.import') await this.#import(command.text, command.role);

@@ -2,6 +2,7 @@
 import type { SolanaReservationIdentity, RebuildOption } from '../../../../packages/chain-solana/localnet.ts';
 import type { BackupVerificationReceipt, TradeBinding } from '../../../../packages/schemas/index.ts';
 import type { NativeSolanaFundingTerms, SolanaFundingProposalRecord } from './funding-proposal.ts';
+import type { ComposedSolanaProposal, SolanaProposalInput } from './proposal-composer.ts';
 export type RecoveryAction = 'release' | 'refund' | 'payout';
 export type SolanaRebuild = NonNullable<RebuildOption['rebuildOf']>;
 export interface SolanaMigrationReview {
@@ -25,6 +26,7 @@ export type SolanaCommand =
   | { readonly type: 'backup.verify'; readonly profileId: string; readonly bytes: Uint8Array; readonly passphrase: string }
   | { readonly type: 'backup.restore'; readonly bytes: Uint8Array; readonly sourcePassphrase: string; readonly destinationPassphrase: string }
   | { readonly type: 'funding.proposal.import'; readonly text: string }
+  | ({ readonly type: 'funding.proposal.compose' } & SolanaProposalInput)
   | { readonly type: 'funding.wallet.connect'; readonly proposalId: string }
   | { readonly type: 'funding.prepare'; readonly proposalId: string; readonly rebuildOf?: SolanaRebuild }
   | { readonly type: 'recovery.import'; readonly text: string; readonly role: 'seller' | 'buyer' }
@@ -85,7 +87,9 @@ export interface SolanaSnapshot {
 }
 export type SolanaResult = { readonly ok: true; readonly snapshot: SolanaSnapshot; readonly backupBytes?: Uint8Array;
   readonly backupVerification?: BackupVerificationReceipt;
-  readonly backupAuthentication?: 'not-checked'; readonly recoveryJson?: string; readonly restoredProfileId?: string }
+  readonly backupAuthentication?: 'not-checked'; readonly recoveryJson?: string; readonly restoredProfileId?: string;
+  /** Unsaved text for the document only. The private agreement never enters a snapshot or the vault. */
+  readonly composedProposal?: ComposedSolanaProposal }
   | { readonly ok: false; readonly code: string; readonly snapshot: SolanaSnapshot };
 export interface SolanaBrowserClient {
   readonly exportOnly: boolean;

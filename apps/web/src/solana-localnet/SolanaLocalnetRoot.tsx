@@ -6,6 +6,7 @@ import { LocalBackupVerification, type Verify } from '../ui/LocalBackupVerificat
 import { LOCAL_RESTORE_UNCERTAIN, localRestoreRefusal } from '../ui/local-restore-outcome.ts';
 import { createSolanaRecoveryClient } from './client.ts';
 import { discoverSolanaWallets, type DiscoveredSolanaWallet } from './discovery.ts';
+import type { ComposedSolanaProposal } from './proposal-composer.ts';
 import type { RecoveryAction, SolanaBrowserClient, SolanaCommand, SolanaRebuild, SolanaSnapshot, SolanaTradeView } from './protocol.ts';
 import './solana-localnet.css';
 
@@ -14,6 +15,8 @@ function download(bytes: Uint8Array, name = 'solana-recovery-encrypted.backup', 
   const anchor = document.createElement('a'); anchor.href = url; anchor.download = name; anchor.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+const EMPTY_DRAFT = { seller: '', buyer: '', amountBaseUnits: '', fiatCurrency: '', fiatMinorUnits: '', fiatScale: '2',
+  acceptWindowSeconds: '3600', escrowWindowSeconds: '86400', paymentInstructions: '' };
 export function SolanaLocalnetRoot() {
   const client = useRef<SolanaBrowserClient | null>(null), observedProfile = useRef<string | null>(null);
   const active = useRef(true), commandEpoch = useRef(0), pendingRequest = useRef(false), inputEpoch = useRef(0);
@@ -24,6 +27,7 @@ export function SolanaLocalnetRoot() {
   const [passphrase, setPassphrase] = useState(''), [profile, setProfile] = useState('');
   const [proposal, setProposal] = useState(''), [recovery, setRecovery] = useState(''), [role, setRole] = useState<'seller' | 'buyer'>('seller');
   const [backup, setBackup] = useState<Uint8Array | null>(null), [sourcePass, setSourcePass] = useState(''), [newPass, setNewPass] = useState('');
+  const [draft, setDraft] = useState(EMPTY_DRAFT), [composed, setComposed] = useState<ComposedSolanaProposal | null>(null);
   const walletScope = useRef<string | null>(null);
   const [riskChecks, setRiskChecks] = useState<Record<string, boolean>>({});
   const [received, setReceived] = useState<Record<string, boolean>>({}), [topUp, setTopUp] = useState<Record<string, string>>({});
@@ -32,7 +36,7 @@ export function SolanaLocalnetRoot() {
   const clearPrivate = () => {
     inputEpoch.current++; backupBytes.current?.fill(0); backupBytes.current = null;
     if (backupInput.current) backupInput.current.value = '';
-    setPassphrase(''); setSourcePass(''); setNewPass(''); setRiskChecks({}); setReceived({}); setProposal(''); setRecovery(''); setRole('seller'); setBackup(null); setTopUp({});
+    setPassphrase(''); setSourcePass(''); setNewPass(''); setRiskChecks({}); setReceived({}); setProposal(''); setDraft(EMPTY_DRAFT); setComposed(null); setRecovery(''); setRole('seller'); setBackup(null); setTopUp({});
   };
   async function request(command: SolanaCommand) {
     const owned = client.current, interrupts = command.type === 'profile.lock' || command.type === 'review.cancel';
@@ -48,7 +52,7 @@ export function SolanaLocalnetRoot() {
       if (command.type === 'backup.restore' || command.type === 'backup.verify') command.bytes.fill(0);
       const result = await response;
       if (!active.current || generation !== commandEpoch.current || client.current !== owned) return null;
-      if (command.type === 'funding.proposal.import' && (!profileId || result.snapshot.profileId !== profileId || owned.snapshot()?.profileId !== profileId)) return null;
+      if ((command.type === 'funding.proposal.import' || command.type === 'funding.proposal.compose') && (!profileId || result.snapshot.profileId !== profileId || owned.snapshot()?.profileId !== profileId)) return null;
       if (!result.ok) {
         if (command.type !== 'backup.verify' || !result.snapshot.profileId)
           setError(command.type === 'backup.restore' ? localRestoreRefusal(result.code) ?? result.code : result.code);
@@ -120,6 +124,17 @@ export function SolanaLocalnetRoot() {
       ...(action === 'payout' ? { maxRentTopUpLamports: topUp[trade.id] ?? '0' } : {}),
       ...(rebuildOf ? { rebuildOf } : {}) });
   }
+  async function compose() {
+    if (pendingRequest.current) return;
+    setComposed(null);
+    const result = await request({ type: 'funding.proposal.compose', ...draft, fiatScale: Number(draft.fiatScale) });
+    if (!result?.ok || !result.composedProposal) return;
+    setComposed(result.composedProposal); setProposal(result.composedProposal.proposalJson); setDraft(EMPTY_DRAFT);
+  }
+  const draftInput = (name: keyof typeof EMPTY_DRAFT, label: string, maxLength: number, numeric = false) => <div className="solana-field">
+    <label htmlFor={'solana-compose-' + name}>{label}</label>
+    <input id={'solana-compose-' + name} value={draft[name]} maxLength={maxLength} inputMode={numeric ? 'numeric' : 'text'} autoComplete="off"
+      spellCheck={false} disabled={blocked} onChange={event => setDraft({ ...draft, [name]: event.target.value })} /></div>;
   const message = error ?? snapshot?.error;
   const migration = snapshot?.migrationReview;
   const blocked = busy || !!migration;
@@ -233,6 +248,29 @@ export function SolanaLocalnetRoot() {
       <button disabled={busy || !backup || !sourcePass || !newPass || !!snapshot?.restoreUncertain} onClick={() => { if (!backup || pendingRequest.current) return; const bytes = backup, s = sourcePass, d = newPass; backupBytes.current = null; clearPrivate(); void request({ type: 'backup.restore', bytes, sourcePassphrase: s, destinationPassphrase: d }); }}>Restore with a fresh key</button>
       <p>Restored transactions are reconciled with finalized chain state. They are never resent automatically.</p>
     </section>}
+    {open && <section><h2>Compose a seller funding proposal</h2>
+      <p>Fill in native SOL terms for this local validator. Composing does not sign, send, save or establish peer acceptance.
+        Deadlines count from the finalized chain time, not this device's clock.</p>
+      {draftInput('seller', 'Seller address (your wallet, checked when you connect)', 44)}
+      {draftInput('buyer', 'Buyer address', 44)}
+      {draftInput('amountBaseUnits', 'Principal in lamports (1 SOL = 1000000000 lamports)', 20, true)}
+      {draftInput('fiatCurrency', 'Fiat currency code (three capital letters)', 3)}
+      {draftInput('fiatMinorUnits', 'Fiat amount in minor units (12500 with 2 decimal places is 125.00)', 39, true)}
+      <div className="solana-field"><label htmlFor="solana-compose-fiatScale">Fiat decimal places</label><select id="solana-compose-fiatScale" value={draft.fiatScale} disabled={blocked} onChange={event => setDraft({ ...draft, fiatScale: event.target.value })}>
+        {['0', '1', '2', '3', '4', '5', '6'].map(scale => <option key={scale} value={scale}>{scale}</option>)}</select></div>
+      {draftInput('acceptWindowSeconds', 'Time left to fund, in seconds', 6, true)}
+      {draftInput('escrowWindowSeconds', 'Time until escrow expiry, in seconds (at least 1800 plus the submit margin, at most 604800)', 6, true)}
+      <div className="solana-field"><label htmlFor="solana-compose-paymentInstructions">Private payment instructions</label><textarea id="solana-compose-paymentInstructions" rows={4} value={draft.paymentInstructions} maxLength={4096} spellCheck={false} disabled={blocked} onChange={event => setDraft({ ...draft, paymentInstructions: event.target.value })} /></div>
+      <button disabled={blocked || Object.values(draft).some(entry => !entry)} onClick={() => void compose()}>Compose proposal</button>
+      {composed && <div data-composed-terms={composed.termsHash}>
+        <p>Composed terms SHA-256: <code>{composed.termsHash}</code>. The proposal JSON is copied to the form below. Composing did not save it.</p>
+        <p>The private agreement holds the fiat amount and payment instructions in plain text. This app does not keep it, and it cannot be
+          rebuilt from the proposal. Download it now, keep a copy, and share it only with the buyer over a private channel.</p>
+        <div className="solana-actions">
+          <button onClick={() => download(new TextEncoder().encode(composed.privateAgreementJson), `solana-private-agreement-${composed.termsHash}.json`, 'application/json')}>Download private agreement JSON</button>
+          <button onClick={() => download(new TextEncoder().encode(composed.proposalJson), `solana-funding-proposal-${composed.termsHash}.json`, 'application/json')}>Download proposal JSON</button>
+        </div></div>}
+    </section>}
     {open && <section><h2>Save a seller funding proposal</h2>
       <p>Paste the complete proposal JSON for this local validator. Saving retains the fixed terms in your encrypted profile. Peer acceptance has not been established, and saving does not prepare or send a transaction.</p>
       <div className="solana-field"><label htmlFor="solana-funding-proposal-json">Funding proposal JSON</label><textarea id="solana-funding-proposal-json" rows={5} value={proposal} maxLength={4096} disabled={blocked} onChange={e => setProposal(e.target.value)} /></div>
@@ -310,6 +348,8 @@ export function SolanaLocalnetRoot() {
       <button onClick={() => void request({ type: 'review.cancel' })}>Cancel transaction review</button></section>}
     {message && <p role="alert">{message === 'MANUAL_RISK_CONFLICT'
       ? 'An incompatible local record prevents acknowledgement. Export an encrypted backup, then restore it with a fresh key to acknowledge these terms in a new profile.'
-      : message === 'MANUAL_RISK_REQUIRED' ? 'Acknowledge the settlement risks for these terms before connecting a wallet.' : message}</p>}
+      : message === 'MANUAL_RISK_REQUIRED' ? 'Acknowledge the settlement risks for these terms before connecting a wallet.'
+      : message === 'UNFUNDABLE_WINDOW' ? 'These time limits cannot be funded. Allow more time to fund, and keep escrow expiry between 30 minutes plus the submit margin and 7 days.'
+      : message === 'UNSAFE_PAYMENT_TEXT' ? 'The payment instructions contain hidden or control characters. Type them again as plain text.' : message}</p>}
   </main>;
 }
