@@ -371,6 +371,42 @@ test('a third-party refund reports its caller separately from the bound seller',
   const early = await history({ edit: (chain, tools) => { edit(chain, tools); chain.txs[REFUND].block = '0x2'; } });
   await refuses(early.settlement(REFUND), 'INTEGRITY_FAILURE', 'refund before the deadline');
 });
+test('settlement verification refuses an exit or credit event with another party, token or amount', async () => {
+  const exitLog = (buyer, token, amount) => escrowLog('Released', { tradeId: '0x'+TRADE, buyer }, token, amount);
+  const creditLog = (token, amount) => escrowLog('PayoutDeferred', { tradeId: '0x'+TRADE, recipient: BUYER }, token, amount);
+  const refundLog = (seller, caller, token = ZERO, amount = 1000n) => escrowLog('Refunded', { tradeId: '0x'+TRADE, seller, caller }, token, amount);
+  const good = exitLog(BUYER, ZERO, 1000n);
+  const release = logs => history({ edit: (chain, { escrow }) => { chain.txs[RELEASE].logs = logs.map(log => ({ address: escrow, ...log })); } });
+  const refund = log => history({ edit: (chain, { tx }) => { chain.trades[TRADE] = [3, ZERO]; chain.txs[REFUND] = tx(REFUND, PAYER, calldata('refund', ['0x'+TRADE]), '0x3', [log]); } });
+  assert.equal((await (await release([good, creditLog(ZERO, 1000n)])).settlement(RELEASE)).creditCreated.amount, '1000');
+  assert.equal((await (await refund(refundLog(SELLER, PAYER))).settlement(REFUND)).settlement.caller, PAYER);
+  for (const [label, logs] of Object.entries({
+    'released to another buyer': [exitLog(PAYER, ZERO, 1000n)], 'released token': [exitLog(BUYER, TOKEN, 1000n)], 'released amount': [exitLog(BUYER, ZERO, 999n)],
+    'credit token': [good, creditLog(TOKEN, 1000n)], 'credit amount': [good, creditLog(ZERO, 999n)],
+  })) await refuses((await release(logs)).settlement(RELEASE), 'INTEGRITY_FAILURE', label);
+  for (const [label, log] of Object.entries({
+    'refunded to another seller': refundLog(PAYER, PAYER), 'refunded by another caller': refundLog(SELLER, BUYER),
+    'refunded token': refundLog(SELLER, PAYER, TOKEN), 'refunded amount': refundLog(SELLER, PAYER, ZERO, 1001n),
+  })) await refuses((await refund(log)).settlement(REFUND), 'INTEGRITY_FAILURE', label);
+});
+test('a finalized reverted exit of a still-funded trade is a conflict, never an uncertain or successful settlement', async () => {
+  const funded = edit => history({ edit: (chain, tools) => { chain.trades[TRADE][0] = 1; edit?.(chain, tools); } });
+  const reverted = (hash, from, action, block = '0x3', id = TRADE) => funded((chain, { tx }) => { chain.txs[hash] = { ...tx(hash, from, calldata(action, ['0x'+id]), block, []), status: '0x0' }; });
+  await refuses((await reverted(RELEASE, SELLER, 'release')).settlement(RELEASE), 'CONFLICT', 'late release');
+  await refuses((await reverted(RELEASE, PAYER, 'release')).settlement(RELEASE), 'CONFLICT', 'release by another account');
+  await refuses((await reverted(REFUND, PAYER, 'refund', '0x2')).settlement(REFUND), 'CONFLICT', 'early refund');
+  // Uncertain evidence stays uncertain, including a success that the observed finalized state does not show.
+  await refuses((await funded()).settlement('0x'+'ff'.repeat(32)), 'UNAVAILABLE', 'unknown');
+  await refuses((await funded()).settlement(RELEASE), 'UNAVAILABLE', 'finalized success against a funded read');
+  const pending = await funded(chain => { chain.blocks['0x11'] = { number: '0x11', hash: L, parentHash: H, timestamp: '0xa01' }; Object.assign(chain.txs[RELEASE], { block: '0x11', status: '0x0', logs: [] }); });
+  await refuses(pending.settlement(RELEASE), 'UNAVAILABLE', 'a revert that is not finalized');
+  // Only a call to this escrow for this trade can explain it.
+  await refuses((await reverted(RELEASE, SELLER, 'release', '0x3', SECOND)).settlement(RELEASE), 'INTEGRITY_FAILURE', 'another trade');
+  await refuses((await funded()).settlement(WITHDRAW), 'INTEGRITY_FAILURE', 'withdrawal hash');
+  await refuses((await funded(chain => { Object.assign(chain.txs[RELEASE], { status: '0x0', logs: [], to: ROUTER }); })).settlement(RELEASE), 'INTEGRITY_FAILURE', 'routed');
+  await refuses((await funded(chain => { Object.assign(chain.txs[RELEASE], { status: '0x0', logs: [], blockHash: B3 }); })).settlement(RELEASE), 'INTEGRITY_FAILURE', 'reorged');
+  await refuses((await funded(chain => { Object.assign(chain.txs[RELEASE], { status: '0x0', logs: [] }); chain.blocks['0x2'].parentHash = L; })).settlement(RELEASE), 'INTEGRITY_FAILURE', 'not an ancestor of the finalized head');
+});
 test('one withdrawal of a bucket shared by two trades names neither trade, before and after a new credit', async () => {
   for (const token of [ZERO, TOKEN]) for (const credit of [0n, 1000n]) {
     const c = await history({ token, credit });

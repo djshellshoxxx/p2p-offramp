@@ -30,13 +30,14 @@ function object(value, names) {
 const text = (value, pattern) => typeof value === 'string' && pattern.test(value) ? value : refuseRecovery('INVALID_INPUT');
 const quantity = value => typeof value === 'string' && /^0x(?:0|[1-9a-f][0-9a-f]{0,63})$/.test(value) ? BigInt(value).toString() : refuseRecovery('INTEGRITY_FAILURE');
 const tag = number => '0x'+BigInt(number).toString(16);
+function own(value, name) {
+  if (typeof value !== 'object' || value === null) return refuseRecovery('INTEGRITY_FAILURE');
+  const d = Object.getOwnPropertyDescriptor(value,name);
+  if (!d || !('value' in d)) return refuseRecovery('INTEGRITY_FAILURE');
+  return d.value;
+}
 function header(value) {
-  const field = name => {
-    if (typeof value !== 'object' || value === null) return refuseRecovery('INTEGRITY_FAILURE');
-    const d = Object.getOwnPropertyDescriptor(value,name);
-    if (!d || !('value' in d)) return refuseRecovery('INTEGRITY_FAILURE');
-    return d.value;
-  };
+  const field = name => own(value,name);
   const number = quantity(field('number')), timestamp = quantity(field('timestamp'));
   if (BigInt(timestamp) >= 1n << 64n) return refuseRecovery('INTEGRITY_FAILURE');
   return Object.freeze({ number, hash: text(field('hash'), HASH), timestamp });
@@ -171,17 +172,32 @@ export async function prepareEvmRecovery(options) {
 const decoded = work => { try { return work(); } catch { return refuseRecovery('INTEGRITY_FAILURE'); } };
 const transactionOf = proof => Object.freeze({ hash:proof.transactionHash, block:Object.freeze({number:proof.height,hash:proof.blockHash}), feeWei:proof.feeWei });
 
+/** The trade is still funded at the finalized head, so this hash settled nothing there. Only its own finalized receipt can
+ * show that it reverted; a pending, unknown or unexpectedly successful exit stays uncertain. */
+async function refuseUnsettledExit({ binding, deployment, live, call, guard, readSignal }, hash) {
+  const sent = await call('eth_getTransactionByHash',[hash]);
+  if (sent === null) return refuseRecovery('UNAVAILABLE');
+  const input = own(sent,'input'), exit = [buildRelease,buildRefund].map(build => build(deployment.address,binding.tradeId)).find(item => item.data === input);
+  if (!exit) return refuseRecovery('INTEGRITY_FAILURE');
+  const result = await live.receipt(binding,{ hash, from:own(sent,'from'), to:exit.to, data:exit.data, value:'0' },readSignal); guard();
+  const seen = unwrap(result);
+  if (seen.kind === 'reorged') return refuseRecovery('INTEGRITY_FAILURE');
+  return refuseRecovery(seen.kind === 'finalized' && seen.succeeded === false ? 'CONFLICT' : 'UNAVAILABLE');
+}
+
 /** Reads back one finalized release or refund. The exit, the credit it may have created and the bucket's current
  * aggregate credit are separate facts. None of them says whether a withdrawal happened. */
 export async function verifyEvmSettlement(options) {
   try {
     const transactionHash = text(options.hash,HASH);
-    return await recoverySession(options, options.binding, MAX_VERIFY_READS, async ({ binding, deployment, live, call, guard, readSignal }) => {
+    return await recoverySession(options, options.binding, MAX_VERIFY_READS, async session => {
+      const { binding, deployment, live, call, guard, readSignal } = session;
       const identity = await live.validateLive(binding.networkId,binding.deploymentId,readSignal); guard();
       const observed = unwrap(identity), escrow = deployment.address, getTrade = buildGetTrade(escrow,binding.tradeId);
       const raw = await call('eth_call',[{to:getTrade.to,data:getTrade.data},Object.freeze({blockHash:observed.hash,requireCanonical:true})]);
       const trade = decoded(() => decodeTrade(raw)), released = trade.state === 'released';
-      // Not terminal at the finalized head: the exit may still be pending, so this is not a contradiction.
+      if (trade.state === 'funded') return refuseUnsettledExit(session,transactionHash);
+      // No trade at the finalized head: its funding may still be pending, so this is not a contradiction.
       if (!released && trade.state !== 'refunded') return refuseRecovery('UNAVAILABLE');
       const recipient = released ? trade.buyer : trade.seller, bucket = { recipient, token:trade.token };
       const exitCall = (released ? buildRelease : buildRefund)(escrow,binding.tradeId);
