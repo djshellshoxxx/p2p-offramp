@@ -10,6 +10,7 @@ import { resultCopy } from './result-copy.ts';
 import { exactAmount } from './display.ts';
 import { ACCEPT_MINUTES, ESCROW_HOURS, parseOfferTiming } from './offer-timing.ts';
 import { relayOffersNote, relayStatusNote, walletNote } from './relay-note.ts';
+import { isEditingField, scheduleAutoRefresh, shouldAutoRefresh } from './refresh-schedule.ts';
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
 import { downloadEncryptedBackup, LockedBackup } from '../ui/LockedBackup.tsx';
@@ -543,6 +544,20 @@ export function LocalnetRoot() {
     return result.ok ? result.backupVerification ?? null : result.code;
   }, [verificationProfile]);
   const unlocked = snapshot?.profileId !== null && snapshot?.profileId !== undefined && snapshot.phase !== 'locked';
+  // Chain state changes only on explicit commands, and a trade card is stale after 60 s. While this tab is visible, repeat the same
+  // read-only refresh the button sends, every 30 s, for a profile that has a trade waiting on the chain. Any other command stays
+  // explicit. The loop is armed only when a trade exists and no error is showing (so a silent poll never wipes a notice and a failed
+  // one pauses until a person acts); each tick re-judges visibility, wallet, review, typing and any command in flight on live state.
+  // `refresh` is not counted as activity by the controller, so polling cannot extend the idle lock. While it runs, the screen is busy.
+  const watchChain = unlocked && !error && (snapshot?.trades.length ?? 0) > 0;
+  useEffect(() => {
+    if (!watchChain) return;
+    return scheduleAutoRefresh({
+      due: () => shouldAutoRefresh(client.current?.snapshot() ?? null,
+        { visible: document.visibilityState === 'visible', pending: pendingRef.current, editing: isEditingField(document.activeElement) }),
+      run: () => send({ type: 'refresh' }),
+    });
+  }, [watchChain]);
   const busy = pending || snapshot?.phase === 'working', review = snapshot?.review;
   const selectWallet = (provider: Eip1193Provider, name: string): boolean => {
     const owner = client.current;
