@@ -9,6 +9,7 @@ import { AUTO_LOCK_NOTICE, AUTO_LOCK_TITLE, SESSION_LOCK_NOTE, observeLock, revi
 import { resultCopy } from './result-copy.ts';
 import { exactAmount } from './display.ts';
 import { ACCEPT_MINUTES, ESCROW_HOURS, parseOfferTiming } from './offer-timing.ts';
+import { relayOffersNote, relayStatusNote, walletNote } from './relay-note.ts';
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
 import { downloadEncryptedBackup, LockedBackup } from '../ui/LockedBackup.tsx';
@@ -41,6 +42,14 @@ function AutoLockNotice() {
 function ReviewCountdown({ expiresAtMs, now }: { expiresAtMs: number; now: number }) {
   const text = reviewCountdown(expiresAtMs, now);
   return text ? <p className="helper" data-testid="review-seconds-left">{text}</p> : null;
+}
+// Sentences for the relay and a missing wallet. Their helpers are read inside the components, never in the slices of this file
+// that the tests execute, and the notes reach Market as props (see localnet-relay-note.test.mjs).
+function RelayNote({ state, offers }: { state: string; offers?: boolean }) {
+  return <>{offers ? relayOffersNote(state) : relayStatusNote(state)}</>;
+}
+function WalletNote() {
+  return <>{walletNote(null)}</>;
 }
 // Hands the registry's asset decimals to every trade card below it. Its context is read inside the component, never in
 // the slices of this file that the tests execute.
@@ -160,9 +169,13 @@ function BackupPanel({ unlocked, busy, send, uncertain }: { unlocked: boolean; b
 }
 
 // `exact` comes from the caller so this function stays free of module references (see localnet-market-expiry.test.mjs).
-function Market({ config, snapshot, busy, send, exact }: { config: LocalnetConfig; snapshot: LocalnetSnapshot; busy: boolean; send: Send;
+function Market({ config, snapshot, busy, send, exact, relayNote, walletNote: walletReason }: { config: LocalnetConfig; snapshot: LocalnetSnapshot; busy: boolean; send: Send;
   /** Display only: the exact decimal amount, or null. The Worker and the wallet review stay the authority for what is signed. */
-  exact: (baseUnits: string, assetId: string) => string | null }) {
+  exact: (baseUnits: string, assetId: string) => string | null;
+  /** Display only. Set while the relay is not open, so an empty list is not read as an empty market. */
+  relayNote?: ReactNode;
+  /** Display only. Set while no wallet account is connected, to say why the offer buttons are off. */
+  walletNote?: ReactNode }) {
   const assets = config.network.assets.filter(asset => (asset.kind === 'native' || asset.kind === 'erc20') &&
     asset.transferPolicy === 'exact-transfer' && config.network.deployments[0]!.supportedAssetIds.includes(asset.id));
   const [assetId, setAssetId] = useState(assets[0]?.id ?? ''), [amount, setAmount] = useState('10000000000000000'), [currency, setCurrency] = useState('USD');
@@ -190,6 +203,7 @@ function Market({ config, snapshot, busy, send, exact }: { config: LocalnetConfi
     <h2 id="market-title">Local offers</h2>
     <p>Publish a public sell offer or request terms from another profile. Only the chosen trade's private messages carry payment instructions.</p>
     <p className="helper">Your public offer expires in one hour. Relays and observers may keep copies after expiry or withdrawal.</p>
+    {relayNote && <p className="notice" role="status" data-testid="relay-note">{relayNote}</p>}
     <form onSubmit={event => { event.preventDefault(); void send({ type: 'ad.publish', assetId, amountBaseUnits: amount, currency }); }}>
       <div className="localnet-columns">
         <div><label htmlFor="localnet-asset">Asset</label><select id="localnet-asset" value={assetId} onChange={event => setAssetId(event.target.value)}>{assets.map(asset => <option key={asset.id} value={asset.id}>{asset.id} · {asset.decimals} decimals</option>)}</select></div>
@@ -198,17 +212,18 @@ function Market({ config, snapshot, busy, send, exact }: { config: LocalnetConfi
             : `${entered}. The buyer receives exactly this amount on release. No protocol fee is deducted. Network fees are paid separately and shown in each wallet review.`}</p></div>
         <div><label htmlFor="localnet-currency">Fiat currency</label><input id="localnet-currency" type="text" pattern="[A-Z]{3}" maxLength={3} required value={currency} onChange={event => setCurrency(event.target.value.toUpperCase())} /></div>
       </div>
-      <div className="actions"><button disabled={busy || !snapshot.wallet || !assetId} type="submit">Publish sell offer</button></div>
+      {walletReason && <p className="helper" id="localnet-wallet-note" data-testid="wallet-note">{walletReason}</p>}
+      <div className="actions"><button disabled={busy || !snapshot.wallet || !assetId} aria-describedby={walletReason ? 'localnet-wallet-note' : undefined} type="submit">Publish sell offer</button></div>
     </form>
     {withdrawnKey && <p role="status">The relay accepted the withdrawal request. Others may still see the offer until it expires.</p>}
     <div className="localnet-list" aria-label="Available offers">
-      {offers.length === 0 && <p className="helper">No current verified offers.</p>}
+      {offers.length === 0 && !relayNote && <p className="helper">No current verified offers.</p>}
       {offers.map(ad => { const amountText = exact(ad.amountBaseUnits, ad.assetId); return <article className="localnet-item" key={ad.withdrawEventId ?? ad.key} data-ad-key={ad.key}>
         <h3>{ad.amountBaseUnits} base units · {ad.assetId} / {ad.currency}</h3>
         {amountText !== null && <p className="helper">{amountText}</p>}
         <p className="helper">Maker <code>{ad.maker}</code></p>
         <p className="helper">Expires {new Date(Number(ad.expiresAtSeconds) * 1000).toLocaleString()}</p>
-        {ad.own ? <p>Your offer</p> : <button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'ad.take', adKey: ad.key }); }}>Request private terms</button>}
+        {ad.own ? <p>Your offer</p> : <button disabled={busy || !snapshot.wallet} aria-describedby={walletReason ? 'localnet-wallet-note' : undefined} onClick={() => { void send({ type: 'ad.take', adKey: ad.key }); }}>Request private terms</button>}
         {ad.own && ad.withdrawEventId && <>
           <p>Withdrawing the public listing leaves private agreements and funds unchanged.</p>
           <button disabled={busy} onClick={() => { void withdraw(ad.key, ad.withdrawEventId); }}>Withdraw offer</button>
@@ -551,6 +566,7 @@ export function LocalnetRoot() {
     {snapshot && config && <>
       <section className="localnet-status" aria-label="Current session" data-profile-id={snapshot.profileId ?? ''}>
         <p>Profile: <strong>{unlocked ? 'unlocked' : 'locked'}</strong> · Relay: <span data-testid="relay-state">{snapshot.relay}</span></p>
+        <p className="helper" data-testid="relay-sentence"><RelayNote state={snapshot.relay} /></p>
         {walletAvailable && <p>Wallet provider: <bdi>{walletName ?? 'Browser default'}</bdi> (unverified)</p>}
         {unlocked && <><p className="helper">Profile <code>{snapshot.profileId}</code><br />Messaging identity <code>{snapshot.publicKey}</code></p>
           <p>Wallet: <code data-testid="wallet-account">{snapshot.wallet?.account ?? 'not connected'}</code></p>
@@ -588,7 +604,9 @@ export function LocalnetRoot() {
           <ReviewActions key={`${review.action}:${review.id}`} review={review} busy={busy} expired={clock >= review.expiresAtMs} send={send} />
         </section>}
         <Market config={config} snapshot={snapshot} busy={busy || Boolean(review)} send={send}
-          exact={(baseUnits, assetId) => exactAmount(baseUnits, assetId, config.network.assets)} />
+          exact={(baseUnits, assetId) => exactAmount(baseUnits, assetId, config.network.assets)}
+          relayNote={snapshot.relay === 'open' ? undefined : <RelayNote state={snapshot.relay} offers />}
+          walletNote={snapshot.wallet ? undefined : <WalletNote />} />
         <Sessions snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
         <TradeList snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
       </div>}
