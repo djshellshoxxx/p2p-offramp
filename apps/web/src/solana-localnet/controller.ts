@@ -11,7 +11,7 @@ import { parseSolanaFundingProposal, createSolanaFundingProposalRecord, decodeSo
 import { completeSolanaProposal, draftSolanaProposal, type ComposedSolanaProposal } from './proposal-composer.ts';
 import { riskKey, riskRecord, riskRecordId, validRiskRecord } from './manual-risk.ts';
 import type { SolanaLocalnetConfig } from './config.ts';
-import type { SolanaCommand, SolanaResult, SolanaReview, SolanaRiskAcknowledgement, SolanaMigrationReview, SolanaRebuild, SolanaSnapshot, SolanaTradeView, SolanaFundingProposalView } from './protocol.ts';
+import type { SolanaCommand, SolanaResult, SolanaReview, SolanaRiskAcknowledgement, SolanaMigrationReview, SolanaRebuild, SolanaSnapshot, SolanaTradeView, SolanaFundingProposalView, SolanaExitReason } from './protocol.ts';
 import { clearVerificationInput, fields, fail, isLockedCommand, parseMigrationReview, parseSolanaCommand, SolanaUiFailure } from './validation.ts';
 
 const RECORD_FORMAT = 'p2p-offramp/solana-local-recovery/v1';
@@ -273,6 +273,11 @@ export class SolanaRecoveryController {
         ? (BigInt(custody.rentExemptMinimum) - (BigInt(custody.lamports) - BigInt(custody.principalHeld))).toString() : null;
       // A known shortfall may enter review; prepare still enforces the caller's explicit top-up cap.
       const manualRiskAcknowledged = this.#acknowledged.has(riskKey(d.termsHash, trade.role));
+      // Display only. The same finalized exits that gate `eligible` say why an exit is closed; nothing here grants anything.
+      const reasonFor = (name: 'release' | 'refund' | 'payout'): SolanaExitReason => {
+        const exit = exits?.ok === true ? exits.value.exits.find(e => e.exit === name) : undefined;
+        return !exit ? 'unverified' : !exit.roles.includes(trade.role) ? 'seller-only' : exit.reason;
+      };
       const eligible = (name: 'release' | 'refund' | 'payout', rebuildOf?: string) => manualRiskAcknowledged && !!wallet &&
         wallet.tradeId === d.termsHash && wallet.role === trade.role && !trade.intents.some(pending) &&
         intentSelectionAllowed(trade.intents, name, rebuildOf) &&
@@ -287,7 +292,8 @@ export class SolanaRecoveryController {
         intents: trade.intents.map(r => ({ ...this.#identity(r), id: r.intentId, action: r.action, state: displayState(r), signature: r.signature,
           canRebuild: (r.action === 'release' || r.action === 'refund' || r.action === 'payout') && eligible(r.action, r.intentId) })),
         payoutBlockedBy: blockers, rentTopUpLamports: topUp, canRelease: eligible('release'), canRefund: eligible('refund'),
-        canPayout: eligible('payout') };
+        canPayout: eligible('payout'), releaseMarginSeconds: this.#config.margins.releaseMarginSeconds,
+        exitReasons: { release: reasonFor('release'), refund: reasonFor('refund'), payout: reasonFor('payout') } };
     }) : [];
     const inventory = open ? this.#inventory() : [], groups = new Map<string, Set<string>>();
     for (const item of inventory) for (const key of item.reservations) {
