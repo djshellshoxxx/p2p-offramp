@@ -3,6 +3,7 @@ import { MAX_BACKUP_BYTES } from '../../../../packages/schemas/index.ts';
 import { SOLANA_LOCALNET_BANNER, parseSolanaLocalnetConfig } from './config.ts';
 import { LockedBackup } from '../ui/LockedBackup.tsx';
 import { LocalBackupVerification, type Verify } from '../ui/LocalBackupVerification.tsx';
+import { LOCAL_RESTORE_UNCERTAIN, localRestoreRefusal } from '../ui/local-restore-outcome.ts';
 import { createSolanaRecoveryClient } from './client.ts';
 import { discoverSolanaWallets, type DiscoveredSolanaWallet } from './discovery.ts';
 import type { RecoveryAction, SolanaBrowserClient, SolanaCommand, SolanaRebuild, SolanaSnapshot, SolanaTradeView } from './protocol.ts';
@@ -49,7 +50,8 @@ export function SolanaLocalnetRoot() {
       if (!active.current || generation !== commandEpoch.current || client.current !== owned) return null;
       if (command.type === 'funding.proposal.import' && (!profileId || result.snapshot.profileId !== profileId || owned.snapshot()?.profileId !== profileId)) return null;
       if (!result.ok) {
-        if (command.type !== 'backup.verify' || !result.snapshot.profileId) setError(result.code);
+        if (command.type !== 'backup.verify' || !result.snapshot.profileId)
+          setError(command.type === 'backup.restore' ? localRestoreRefusal(result.code) ?? result.code : result.code);
       } else if (command.type === 'backup.export' && result.backupBytes) download(result.backupBytes);
       else if (command.type === 'recovery.export' && result.recoveryJson && profileId &&
         result.snapshot.profileId === profileId && owned.snapshot()?.profileId === profileId) {
@@ -211,11 +213,15 @@ export function SolanaLocalnetRoot() {
     </section>}
     {privateControls && verificationProfile && <LocalBackupVerification key={verificationProfile}
       profileId={verificationProfile} busy={blocked || !!snapshot?.review} verify={verifyBackup} />}
+    {privateControls && !open && snapshot?.restoredProfileId && <p role="status">Backup saved as profile <code>{snapshot.restoredProfileId}</code>.
+      It is locked. Choose this profile and unlock it with the new passphrase before importing the file again.</p>}
+    {privateControls && !open && snapshot?.restoreUncertain && <div role="alert"><p>{LOCAL_RESTORE_UNCERTAIN}</p>
+      <button disabled={busy} onClick={() => void request({ type: 'status' })}>Recheck stored profiles</button></div>}
     {privateControls && !open && <section><h2>Restore an encrypted backup</h2>
       <label>Encrypted backup<input ref={backupInput} type="file" disabled={busy} onChange={e => readBackup(e.target.files?.[0])} /></label>
       <label>Backup passphrase<input type="password" disabled={busy} value={sourcePass} autoComplete="off" onChange={e => setSourcePass(e.target.value)} /></label>
       <label>New profile passphrase<input type="password" disabled={busy} value={newPass} autoComplete="off" onChange={e => setNewPass(e.target.value)} /></label>
-      <button disabled={busy || !backup || !sourcePass || !newPass} onClick={() => { if (!backup || pendingRequest.current) return; const bytes = backup, s = sourcePass, d = newPass; backupBytes.current = null; clearPrivate(); void request({ type: 'backup.restore', bytes, sourcePassphrase: s, destinationPassphrase: d }); }}>Restore with a fresh key</button>
+      <button disabled={busy || !backup || !sourcePass || !newPass || !!snapshot?.restoreUncertain} onClick={() => { if (!backup || pendingRequest.current) return; const bytes = backup, s = sourcePass, d = newPass; backupBytes.current = null; clearPrivate(); void request({ type: 'backup.restore', bytes, sourcePassphrase: s, destinationPassphrase: d }); }}>Restore with a fresh key</button>
       <p>Restored transactions are reconciled with finalized chain state. They are never resent automatically.</p>
     </section>}
     {open && <section><h2>Save a seller funding proposal</h2>

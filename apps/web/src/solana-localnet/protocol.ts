@@ -72,6 +72,10 @@ export interface SolanaFundingProposalView {
 }
 export interface SolanaSnapshot {
   readonly version: 1; readonly phase: 'locked' | 'ready' | 'working'; readonly profileIds: readonly string[];
+  /** A committed restore destination, reported even when opening it failed. Display only; never an unlock grant. */
+  readonly restoredProfileId?: string;
+  /** A restore add may have committed without acknowledgement. Another restore waits for a complete inventory check. */
+  readonly restoreUncertain?: true;
   readonly profileId: string | null; readonly wallet: { readonly address: string; readonly tradeId: string } | null;
   readonly proposals: readonly SolanaFundingProposalView[]; readonly tradeCapacity: { readonly used: number; readonly limit: 8 };
   readonly migrationReview: SolanaMigrationReview | null;
