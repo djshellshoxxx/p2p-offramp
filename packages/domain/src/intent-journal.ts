@@ -3,7 +3,7 @@
  * A successful marker records conservative recovery metadata; it is not spending authority.
  */
 import { CoreSchemaError, parseTradeBinding, sameBinding, type CoreErrorCode, type CoreResult, type TradeBinding } from '../../schemas/index.ts';
-import { decodeIntentPayload, encodeIntentPayload, intentData, IntentSchemaError, parseIntent, parseIntentAccount, parseIntentId, type Intent } from '../../schemas/index.ts';
+import { classifyJournalRecord, encodeIntentPayload, intentData, IntentSchemaError, nativeSolanaJournalRecordId, parseIntent, parseIntentAccount, parseIntentId, type Intent } from '../../schemas/index.ts';
 import { MAX_RECORDS, MAX_REVISION, MAX_SNAPSHOT_JSON_BYTES } from '../../schemas/index.ts';
 import type { Result, VaultService, VaultSession, VaultSessionAuthority, VaultSessionLease } from '../../schemas/index.ts';
 import { createCoreError, createOperationId, normalizeError } from './errors.ts';
@@ -160,22 +160,32 @@ class EncryptedIntentJournal implements IntentJournal {
     const revision = vaultValue(await this.#vault.commit(session.sessionId, job.revision, [], job.controller.signal));
     this.#guard(job); if (revision !== job.revision) return fail('CONFLICT'); return session;
   }
+  /** Every journal record is accounted for: a shared intent, or a complete native Solana sibling at its own locator.
+   * Siblings count toward every limit but are never returned, reserved against or written. Anything else blocks the profile. */
   async #scan(job: Job): Promise<readonly StoredIntent[]> {
     const session = await this.#synchronize(job);
     const records = vaultValue(await this.#vault.list(session.sessionId, 'journal')); this.#guard(job);
     try {
       if (!Array.isArray(records) || Object.getPrototypeOf(records) !== Array.prototype || records.length > MAX_RECORDS || Reflect.ownKeys(records).length !== records.length + 1) return fail('INTEGRITY_FAILURE');
-      const stored: StoredIntent[] = []; const intentIds = new Set<string>(), recordIds = new Set<string>(); let bytes = 0;
+      const stored: StoredIntent[] = [], siblings: { readonly recordId: string; readonly binding: TradeBinding }[] = []; const intentIds = new Set<string>(), recordIds = new Set<string>(); let bytes = 0;
       for (let index = 0; index < records.length; index++) {
         const descriptor = Object.getOwnPropertyDescriptor(records, String(index)); if (!descriptor || !('value' in descriptor)) return fail('INTEGRITY_FAILURE');
         const raw = intentData(descriptor.value, ['id', 'kind', 'schemaVersion', 'payload']);
         if (raw.kind !== 'journal' || typeof raw.id !== 'string' || !/^[0-9a-f]{32}$/.test(raw.id) || typeof raw.payload !== 'string') return fail('INTEGRITY_FAILURE');
-        if (raw.schemaVersion !== 1) return fail('UNSUPPORTED_VERSION');
-        bytes += JSON.stringify({ id: raw.id, kind: 'journal', schemaVersion: 1, payload: '' }).length + raw.payload.length + (index ? 1 : 0);
+        if (raw.schemaVersion !== 1 && raw.schemaVersion !== 2) return fail('UNSUPPORTED_VERSION');
+        bytes += JSON.stringify({ id: raw.id, kind: 'journal', schemaVersion: raw.schemaVersion, payload: '' }).length + raw.payload.length + (index ? 1 : 0);
         if (bytes > MAX_SNAPSHOT_JSON_BYTES) return fail('LIMIT_EXCEEDED');
-        const intent = decodeIntentPayload(raw.payload);
-        if (intentIds.has(intent.intentId) || recordIds.has(raw.id)) return fail('INTEGRITY_FAILURE'); intentIds.add(intent.intentId); recordIds.add(raw.id);
+        const classified = classifyJournalRecord(raw);
+        if (recordIds.has(raw.id)) return fail('INTEGRITY_FAILURE'); recordIds.add(raw.id);
+        if (classified.kind === 'native-solana') { siblings.push({ recordId: raw.id, binding: classified.binding }); continue; }
+        const intent = classified.intent;
+        if (intentIds.has(intent.intentId)) return fail('INTEGRITY_FAILURE'); intentIds.add(intent.intentId);
         stored.push(Object.freeze({ recordId: raw.id, intent }));
+      }
+      // The locator is derived from the full binding, so a match also excludes a second aggregate for the same trade.
+      for (const sibling of siblings) {
+        const expected = await nativeSolanaJournalRecordId(sibling.binding); this.#guard(job);
+        if (expected !== sibling.recordId) return fail('INTEGRITY_FAILURE');
       }
       this.#guard(job);
       for (const { intent } of stored) {
