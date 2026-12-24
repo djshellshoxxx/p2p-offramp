@@ -32,6 +32,11 @@ export function SettlementReceipt({ trade, busy, check }: {
         <dd>{receipt.aggregateCredit} {t.receiptUnits} {t.receiptAtBlock} {receipt.observedBlock} · <code>{receipt.observedHash}</code></dd>
       </dl>
       <p>{t.receiptCreditWarning}</p>
+      {receipt.deferred ? <p>
+        This app cannot withdraw a deferred payout. The escrow's <code>withdraw(recipient, asset)</code> is callable by anyone,
+        but it pays only the recorded recipient. To claim it, use the offline canonical EVM recovery guide,
+        <code>docs/recovery/CANONICAL-EVM.md</code>, and its <code>prepare-withdraw</code> command.
+      </p> : null}
     </div> : <p className="helper">{t.receiptUnverified}</p>}
   </section>;
 }
