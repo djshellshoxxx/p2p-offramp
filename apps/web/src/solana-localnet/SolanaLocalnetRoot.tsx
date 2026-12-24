@@ -212,6 +212,8 @@ export function SolanaLocalnetRoot() {
   const [, setTick] = useState(0);
   const lockWatch = useRef({ open: false, userLock: false }), reviewWatch = useRef<{ id: string; expiresAtMs: number } | null>(null), closedReview = useRef<string | null>(null);
   const [passphrase, setPassphrase] = useState(''), [profile, setProfile] = useState('');
+  // The create passphrase is its own state, asked twice, because a typo locks the new profile for good.
+  const [createPass, setCreatePass] = useState(''), [createConfirm, setCreateConfirm] = useState('');
   const [proposal, setProposal] = useState(''), [recovery, setRecovery] = useState(''), [role, setRole] = useState<'seller' | 'buyer'>('seller');
   const [backup, setBackup] = useState<Uint8Array | null>(null), [sourcePass, setSourcePass] = useState(''), [newPass, setNewPass] = useState('');
   const [draft, setDraft] = useState(EMPTY_DRAFT), [composed, setComposed] = useState<ComposedSolanaProposal | null>(null);
@@ -223,7 +225,7 @@ export function SolanaLocalnetRoot() {
   const clearPrivate = () => {
     inputEpoch.current++; backupBytes.current?.fill(0); backupBytes.current = null;
     if (backupInput.current) backupInput.current.value = '';
-    setPassphrase(''); setSourcePass(''); setNewPass(''); setRiskChecks({}); setReceived({}); setProposal(''); setDraft(EMPTY_DRAFT); setComposed(null); setRecovery(''); setRole('seller'); setBackup(null); setTopUp({});
+    setPassphrase(''); setCreatePass(''); setCreateConfirm(''); setSourcePass(''); setNewPass(''); setRiskChecks({}); setReceived({}); setProposal(''); setDraft(EMPTY_DRAFT); setComposed(null); setRecovery(''); setRole('seller'); setBackup(null); setTopUp({});
   };
   async function request(command: SolanaCommand) {
     const owned = client.current, interrupts = command.type === 'profile.lock' || command.type === 'review.cancel';
@@ -349,6 +351,9 @@ export function SolanaLocalnetRoot() {
     <label htmlFor={'solana-compose-' + name}>{label}</label>
     <input id={'solana-compose-' + name} value={draft[name]} maxLength={maxLength} inputMode={numeric ? 'numeric' : 'text'} autoComplete="off"
       spellCheck={false} disabled={blocked} onChange={event => setDraft({ ...draft, [name]: event.target.value })} /></div>;
+  // No passphrase recovery exists, and the vault imposes no minimum, so the 12-character floor and the match are enforced here.
+  const createReady = createPass.length >= 12 && createPass === createConfirm;
+  const createMismatch = createConfirm !== '' && createConfirm.length >= createPass.length && createConfirm !== createPass;
   const message = error ?? snapshot?.error;
   const failure = message ? describeFailure(message, error === null ? null : failed, snapshot) : null, now = Date.now();
   const migration = snapshot?.migrationReview;
@@ -437,7 +442,7 @@ export function SolanaLocalnetRoot() {
       {!open ? <><div className="solana-field"><label htmlFor="solana-profile-choice">Profile</label><select id="solana-profile-choice" disabled={busy} value={profile} onChange={e => setProfile(e.target.value)}><option value="">Choose an existing profile</option>
         {snapshot?.profileIds.map(id => <option key={id} value={id}>{id}</option>)}</select></div>
         <label>Profile passphrase<input type="password" disabled={busy} value={passphrase} autoComplete="off" onChange={e => setPassphrase(e.target.value)} /></label>
-        <div className="solana-actions"><button disabled={busy || !passphrase} onClick={() => { const p = passphrase; clearPrivate(); void request({ type: 'profile.create', passphrase: p }); }}>Create recovery profile</button>
+        <div className="solana-actions">
           <button disabled={busy || !profile || !passphrase} onClick={() => { const p = passphrase; clearPrivate(); void request({ type: 'profile.unlock', profileId: profile, passphrase: p }); }}>Unlock recovery profile</button>
           <button disabled={busy || !!snapshot?.restoreUncertain} onClick={() => {
             // Selection is not connection: a locked document may retire this binding before any account request.
@@ -446,7 +451,19 @@ export function SolanaLocalnetRoot() {
             if (pendingRequest.current || !previous || previous.exportOnly || previous.snapshot()?.profileId !== null || previous.snapshot()?.restoreUncertain) return;
             commandEpoch.current++; client.current = null; previous.dispose(); walletScope.current = null; observedProfile.current = null;
             setSnapshot(null); setError(null); setChoice(''); clearPrivate();
-          }}>Choose a different wallet</button></div></>
+          }}>Choose a different wallet</button></div>
+        <h3>Create a new profile</h3>
+        <label>Passphrase for the new profile<input type="password" disabled={busy} value={createPass} minLength={12} maxLength={1024} autoComplete="new-password"
+          aria-describedby="solana-create-help" onChange={e => setCreatePass(e.target.value)} /></label>
+        <label>Confirm passphrase for the new profile<input type="password" disabled={busy} value={createConfirm} minLength={12} maxLength={1024} autoComplete="new-password"
+          aria-invalid={createMismatch} aria-describedby="solana-create-help" onChange={e => setCreateConfirm(e.target.value)} /></label>
+        <p id="solana-create-help">Use at least 12 characters. There is no passphrase reset: a typo here locks this profile for good, and its encrypted backups need the same passphrase.
+          Store the passphrase separately from your encrypted backup.</p>
+        {createMismatch && <p role="alert">The passphrases do not match.</p>}
+        <div className="solana-actions"><button disabled={busy || !createReady} onClick={() => {
+          if (pendingRequest.current || !createReady) return;
+          const p = createPass; clearPrivate(); void request({ type: 'profile.create', passphrase: p });
+        }}>Create recovery profile</button></div></>
         : <><p>Profile: <code>{snapshot?.profileId}</code></p>{snapshot?.wallet && <p>Connected wallet: <code>{snapshot.wallet.address}</code></p>}<div className="solana-actions"><button onClick={() => { lockWatch.current.userLock = true; clearPrivate(); void request({ type: 'profile.lock' }); }}>Lock profile</button>
           <button disabled={busy} onClick={() => void request({ type: 'backup.export' })}>Export encrypted backup</button>
           <button disabled={blocked} onClick={() => void request({ type: 'refresh' })}>Refresh finalized state</button></div>

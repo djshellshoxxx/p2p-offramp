@@ -8,6 +8,9 @@ import type { LocalnetClient, LocalnetResult, LocalnetReview, LocalnetSnapshot, 
 import { AUTO_LOCK_NOTICE, AUTO_LOCK_TITLE, SESSION_LOCK_NOTE, observeLock, reviewCountdown, type LockEvent, type LockWatch } from './lock-notice.ts';
 import { resultCopy } from './result-copy.ts';
 import { exactAmount } from './display.ts';
+import { ACCEPT_MINUTES, ESCROW_HOURS, parseOfferTiming } from './offer-timing.ts';
+import { relayOffersNote, relayStatusNote, walletNote } from './relay-note.ts';
+import { autoRefreshPausedNote, isEditingField, scheduleAutoRefresh, shouldAutoRefresh } from './refresh-schedule.ts';
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
 import { downloadEncryptedBackup, LockedBackup } from '../ui/LockedBackup.tsx';
@@ -40,6 +43,18 @@ function AutoLockNotice() {
 function ReviewCountdown({ expiresAtMs, now }: { expiresAtMs: number; now: number }) {
   const text = reviewCountdown(expiresAtMs, now);
   return text ? <p className="helper" data-testid="review-seconds-left">{text}</p> : null;
+}
+// Sentences for the relay and a missing wallet. Their helpers are read inside the components, never in the slices of this file
+// that the tests execute, and the notes reach Market as props (see localnet-relay-note.test.mjs).
+function RelayNote({ state, offers }: { state: string; offers?: boolean }) {
+  return <>{offers ? relayOffersNote(state) : relayStatusNote(state)}</>;
+}
+function WalletNote() {
+  return <>{walletNote(null)}</>;
+}
+function AutoRefreshPausedNote({ snapshot }: { snapshot: LocalnetSnapshot }) {
+  const note = autoRefreshPausedNote(snapshot);
+  return note ? <p className="helper" data-testid="auto-refresh-paused">{note}</p> : null;
 }
 // Hands the registry's asset decimals to every trade card below it. Its context is read inside the component, never in
 // the slices of this file that the tests execute.
@@ -74,10 +89,18 @@ function InterruptedRestore({ profileId, busy, send }: { profileId: string; busy
 }
 
 function ProfileForms({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send }) {
-  const [createPass, setCreatePass] = useState(''), [unlockPass, setUnlockPass] = useState('');
+  const [createPass, setCreatePass] = useState(''), [createConfirm, setCreateConfirm] = useState(''), [unlockPass, setUnlockPass] = useState('');
   const [profile, setProfile] = useState(snapshot.restoredProfileId && snapshot.profileIds.includes(snapshot.restoredProfileId)
     ? snapshot.restoredProfileId : snapshot.profileIds[0] ?? '');
-  const create = (event: FormEvent) => { event.preventDefault(); const passphrase = createPass; setCreatePass(''); void send({ type: 'profile.create', passphrase }); };
+  // A typo here locks the profile for good: there is no passphrase recovery, and backups need the same passphrase. The vault imposes
+  // no minimum, so it is enforced here. The second field only reports a mismatch once it is as long as the first.
+  const createReady = createPass.length >= 12 && createPass === createConfirm;
+  const mismatch = createConfirm !== '' && createConfirm.length >= createPass.length && createConfirm !== createPass;
+  const create = (event: FormEvent) => {
+    event.preventDefault();
+    if (busy || !createReady) return;
+    const passphrase = createPass; setCreatePass(''); setCreateConfirm(''); void send({ type: 'profile.create', passphrase });
+  };
   const unlock = (event: FormEvent) => { event.preventDefault(); const passphrase = unlockPass; setUnlockPass(''); void send({ type: 'profile.unlock', profileId: profile, passphrase }); };
   return <section className="panel" aria-labelledby="profile-title">
     <h2 id="profile-title">Your encrypted profile</h2>
@@ -86,9 +109,12 @@ function ProfileForms({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; bu
       <form onSubmit={create}>
         <h3>Create a profile</h3>
         <label htmlFor="localnet-create-pass">New profile passphrase</label>
-        <input id="localnet-create-pass" type="password" autoComplete="new-password" minLength={12} maxLength={1024} required value={createPass} onChange={event => setCreatePass(event.target.value)} />
-        <p className="helper">Use at least 12 characters. Store the passphrase separately from your encrypted backup.</p>
-        <button className="primary" disabled={busy} type="submit">Create profile</button>
+        <input id="localnet-create-pass" type="password" autoComplete="new-password" minLength={12} maxLength={1024} required aria-describedby="localnet-create-help" value={createPass} onChange={event => setCreatePass(event.target.value)} />
+        <label htmlFor="localnet-create-confirm">Confirm new passphrase</label>
+        <input id="localnet-create-confirm" type="password" autoComplete="new-password" minLength={12} maxLength={1024} required aria-invalid={mismatch} aria-describedby="localnet-create-help" value={createConfirm} onChange={event => setCreateConfirm(event.target.value)} />
+        <p className="helper" id="localnet-create-help">Use at least 12 characters. There is no passphrase reset: a typo here locks this profile for good, and its encrypted backups need the same passphrase. Store the passphrase separately from your encrypted backup.</p>
+        {mismatch && <p className="notice error" id="localnet-create-mismatch" role="alert">The passphrases do not match.</p>}
+        <button className="primary" disabled={busy || !createReady} type="submit">Create profile</button>
       </form>
       {snapshot.profileIds.length > 0 && <form onSubmit={unlock}>
         <h3>Open an existing profile</h3>
@@ -159,9 +185,13 @@ function BackupPanel({ unlocked, busy, send, uncertain }: { unlocked: boolean; b
 }
 
 // `exact` comes from the caller so this function stays free of module references (see localnet-market-expiry.test.mjs).
-function Market({ config, snapshot, busy, send, exact }: { config: LocalnetConfig; snapshot: LocalnetSnapshot; busy: boolean; send: Send;
+function Market({ config, snapshot, busy, send, exact, relayNote, walletNote: walletReason }: { config: LocalnetConfig; snapshot: LocalnetSnapshot; busy: boolean; send: Send;
   /** Display only: the exact decimal amount, or null. The Worker and the wallet review stay the authority for what is signed. */
-  exact: (baseUnits: string, assetId: string) => string | null }) {
+  exact: (baseUnits: string, assetId: string) => string | null;
+  /** Display only. Set while the relay is not open, so an empty list is not read as an empty market. */
+  relayNote?: ReactNode;
+  /** Display only. Set while no wallet account is connected, to say why the offer buttons are off. */
+  walletNote?: ReactNode }) {
   const assets = config.network.assets.filter(asset => (asset.kind === 'native' || asset.kind === 'erc20') &&
     asset.transferPolicy === 'exact-transfer' && config.network.deployments[0]!.supportedAssetIds.includes(asset.id));
   const [assetId, setAssetId] = useState(assets[0]?.id ?? ''), [amount, setAmount] = useState('10000000000000000'), [currency, setCurrency] = useState('USD');
@@ -189,6 +219,7 @@ function Market({ config, snapshot, busy, send, exact }: { config: LocalnetConfi
     <h2 id="market-title">Local offers</h2>
     <p>Publish a public sell offer or request terms from another profile. Only the chosen trade's private messages carry payment instructions.</p>
     <p className="helper">Your public offer expires in one hour. Relays and observers may keep copies after expiry or withdrawal.</p>
+    {relayNote && <p className="notice" role="status" data-testid="relay-note">{relayNote}</p>}
     <form onSubmit={event => { event.preventDefault(); void send({ type: 'ad.publish', assetId, amountBaseUnits: amount, currency }); }}>
       <div className="localnet-columns">
         <div><label htmlFor="localnet-asset">Asset</label><select id="localnet-asset" value={assetId} onChange={event => setAssetId(event.target.value)}>{assets.map(asset => <option key={asset.id} value={asset.id}>{asset.id} · {asset.decimals} decimals</option>)}</select></div>
@@ -197,17 +228,18 @@ function Market({ config, snapshot, busy, send, exact }: { config: LocalnetConfi
             : `${entered}. The buyer receives exactly this amount on release. No protocol fee is deducted. Network fees are paid separately and shown in each wallet review.`}</p></div>
         <div><label htmlFor="localnet-currency">Fiat currency</label><input id="localnet-currency" type="text" pattern="[A-Z]{3}" maxLength={3} required value={currency} onChange={event => setCurrency(event.target.value.toUpperCase())} /></div>
       </div>
-      <div className="actions"><button disabled={busy || !snapshot.wallet || !assetId} type="submit">Publish sell offer</button></div>
+      {walletReason && <p className="helper" id="localnet-wallet-note" data-testid="wallet-note">{walletReason}</p>}
+      <div className="actions"><button disabled={busy || !snapshot.wallet || !assetId} aria-describedby={walletReason ? 'localnet-wallet-note' : undefined} type="submit">Publish sell offer</button></div>
     </form>
     {withdrawnKey && <p role="status">The relay accepted the withdrawal request. Others may still see the offer until it expires.</p>}
     <div className="localnet-list" aria-label="Available offers">
-      {offers.length === 0 && <p className="helper">No current verified offers.</p>}
+      {offers.length === 0 && !relayNote && <p className="helper">No current verified offers.</p>}
       {offers.map(ad => { const amountText = exact(ad.amountBaseUnits, ad.assetId); return <article className="localnet-item" key={ad.withdrawEventId ?? ad.key} data-ad-key={ad.key}>
         <h3>{ad.amountBaseUnits} base units · {ad.assetId} / {ad.currency}</h3>
         {amountText !== null && <p className="helper">{amountText}</p>}
         <p className="helper">Maker <code>{ad.maker}</code></p>
         <p className="helper">Expires {new Date(Number(ad.expiresAtSeconds) * 1000).toLocaleString()}</p>
-        {ad.own ? <p>Your offer</p> : <button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'ad.take', adKey: ad.key }); }}>Request private terms</button>}
+        {ad.own ? <p>Your offer</p> : <button disabled={busy || !snapshot.wallet} aria-describedby={walletReason ? 'localnet-wallet-note' : undefined} onClick={() => { void send({ type: 'ad.take', adKey: ad.key }); }}>Request private terms</button>}
         {ad.own && ad.withdrawEventId && <>
           <p>Withdrawing the public listing leaves private agreements and funds unchanged.</p>
           <button disabled={busy} onClick={() => { void withdraw(ad.key, ad.withdrawEventId); }}>Withdraw offer</button>
@@ -220,16 +252,38 @@ function Market({ config, snapshot, busy, send, exact }: { config: LocalnetConfi
 /** Remount when the negotiation or wallet changes so private drafts cannot cross counterparties. */
 function OfferForm({ sessionId, busy, send }: { sessionId: string; busy: boolean; send: Send }) {
   const [fiatMinorUnits, setFiat] = useState('1000'), [paymentInstructions, setPayment] = useState('');
+  const [acceptMinutes, setAcceptMinutes] = useState(String(ACCEPT_MINUTES.default)), [escrowHours, setEscrowHours] = useState(String(ESCROW_HOURS.default));
+  // Display and pre-check only. The Worker counts the deadlines from its own clock when the review opens, and both reviews show them.
+  const timing = parseOfferTiming(acceptMinutes, escrowHours, Date.now());
   return <form autoComplete="off" onSubmit={event => {
     event.preventDefault();
-    if (!busy) void send({ type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits, fiatScale: 2, paymentInstructions });
+    if (!busy && timing.ok) void send({ type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits, fiatScale: 2, paymentInstructions,
+      acceptForSeconds: timing.timing.acceptForSeconds, escrowForSeconds: timing.timing.escrowForSeconds });
   }}>
     <label htmlFor="localnet-fiat">Fiat amount in minor units</label>
     <input id="localnet-fiat" type="text" inputMode="numeric" pattern="[1-9][0-9]*" maxLength={30} required disabled={busy} value={fiatMinorUnits} onChange={event => setFiat(event.target.value)} />
     <p className="helper">Scale 2: 1000 minor units means 10.00 in the offer's currency.</p>
     <label htmlFor="localnet-payment">Private payment instructions</label>
     <textarea id="localnet-payment" rows={4} maxLength={4000} required disabled={busy} spellCheck={false} value={paymentInstructions} onChange={event => setPayment(event.target.value)} />
-    <div className="actions"><button disabled={busy} type="submit">Review terms to offer</button></div>
+    <div className="localnet-columns">
+      <div>
+        <label htmlFor="localnet-accept-minutes">Minutes to accept and fund</label>
+        <input id="localnet-accept-minutes" type="number" inputMode="numeric" min={ACCEPT_MINUTES.min} max={ACCEPT_MINUTES.max} step={1} required disabled={busy}
+          aria-describedby="localnet-timing-help" aria-invalid={!timing.ok} value={acceptMinutes} onChange={event => setAcceptMinutes(event.target.value)} />
+        <p className="helper">{ACCEPT_MINUTES.min} to {ACCEPT_MINUTES.max} minutes. The buyer must accept and you must fund before this deadline. Default {ACCEPT_MINUTES.default}.</p>
+      </div>
+      <div>
+        <label htmlFor="localnet-escrow-hours">Hours until refund deadline</label>
+        <input id="localnet-escrow-hours" type="number" inputMode="numeric" min={ESCROW_HOURS.min} max={ESCROW_HOURS.max} step={1} required disabled={busy}
+          aria-describedby="localnet-timing-help" aria-invalid={!timing.ok} value={escrowHours} onChange={event => setEscrowHours(event.target.value)} />
+        <p className="helper">{ESCROW_HOURS.min} to {ESCROW_HOURS.max} hours. The escrow stays locked until then unless you release it. Default {ESCROW_HOURS.default}.</p>
+      </div>
+    </div>
+    <p className="helper" id="localnet-timing-help">The buyer pays by bank transfer and you check it before this deadline, so slower payment methods need more hours. After the refund deadline you can take the funds back if you did not release them.</p>
+    {timing.ok
+      ? <p className="helper" id="localnet-timing-times" aria-live="polite">If you review now: accept and fund by {new Date(timing.timing.acceptAtMs).toLocaleString()}, refund opens {new Date(timing.timing.refundAtMs).toLocaleString()}. The review shows the exact deadlines.</p>
+      : <p className="notice error" id="localnet-timing-error" role="alert">{timing.error}</p>}
+    <div className="actions"><button disabled={busy || !timing.ok} type="submit">Review terms to offer</button></div>
   </form>;
 }
 
@@ -494,6 +548,22 @@ export function LocalnetRoot() {
     return result.ok ? result.backupVerification ?? null : result.code;
   }, [verificationProfile]);
   const unlocked = snapshot?.profileId !== null && snapshot?.profileId !== undefined && snapshot.phase !== 'locked';
+  // Chain state changes only on explicit commands, and a trade card is stale after 60 s. While this tab is visible, repeat the same
+  // read-only refresh the button sends, every 30 s, for a profile that has a trade waiting on the chain. Any other command stays
+  // explicit. The loop is armed only when a trade exists and no error is showing (so a silent poll never wipes a notice and a failed
+  // one pauses until a person acts); each tick re-judges visibility, wallet, review, typing and any command in flight on live state.
+  // `refresh` is not counted as activity by the controller, so polling cannot extend the idle lock. While it runs, the screen is busy.
+  // Known and accepted: the controller's refresh clears each trade's checked settlement receipt, exactly as the button does, so a
+  // receipt shown for a settled trade can disappear on a tick while another trade still waits. Checking it again brings it back.
+  const watchChain = unlocked && !error && (snapshot?.trades.length ?? 0) > 0;
+  useEffect(() => {
+    if (!watchChain) return;
+    return scheduleAutoRefresh({
+      due: () => shouldAutoRefresh(client.current?.snapshot() ?? null,
+        { visible: document.visibilityState === 'visible', pending: pendingRef.current, editing: isEditingField(document.activeElement) }),
+      run: () => send({ type: 'refresh' }),
+    });
+  }, [watchChain]);
   const busy = pending || snapshot?.phase === 'working', review = snapshot?.review;
   const selectWallet = (provider: Eip1193Provider, name: string): boolean => {
     const owner = client.current;
@@ -528,6 +598,7 @@ export function LocalnetRoot() {
     {snapshot && config && <>
       <section className="localnet-status" aria-label="Current session" data-profile-id={snapshot.profileId ?? ''}>
         <p>Profile: <strong>{unlocked ? 'unlocked' : 'locked'}</strong> · Relay: <span data-testid="relay-state">{snapshot.relay}</span></p>
+        <p className="helper" data-testid="relay-sentence"><RelayNote state={snapshot.relay} /></p>
         {walletAvailable && <p>Wallet provider: <bdi>{walletName ?? 'Browser default'}</bdi> (unverified)</p>}
         {unlocked && <><p className="helper">Profile <code>{snapshot.profileId}</code><br />Messaging identity <code>{snapshot.publicKey}</code></p>
           <p>Wallet: <code data-testid="wallet-account">{snapshot.wallet?.account ?? 'not connected'}</code></p>
@@ -535,7 +606,8 @@ export function LocalnetRoot() {
           <p className="helper" data-testid="wallet-network">Wallet prompts here use local EVM chain <code>{config.network.chainIdentity}</code> and
             escrow <code>{config.network.deployments[0]?.address}</code>. Check that your wallet shows this chain before approving.
             Connecting asks your wallet to share an account. It moves no funds.</p>
-          <div className="actions"><button disabled={busy} onClick={() => { void send({ type: 'wallet.connect' }); }}>Connect wallet</button><button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'refresh' }); }}>Refresh chain and messages</button><button onClick={() => { watchLock({ type: 'user-lock' }); void send({ type: 'profile.lock' }); }}>Lock profile</button></div></>}
+          <div className="actions"><button disabled={busy} onClick={() => { void send({ type: 'wallet.connect' }); }}>Connect wallet</button><button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'refresh' }); }}>Refresh chain and messages</button><button onClick={() => { watchLock({ type: 'user-lock' }); void send({ type: 'profile.lock' }); }}>Lock profile</button></div>
+          {error && <AutoRefreshPausedNote snapshot={snapshot} />}</>}
       </section>
       {!unlocked && autoLocked && <AutoLockNotice />}
       {!unlocked && <LocalnetWalletPicker disabled={busy || !!startup || !!snapshot.restoreUncertain} onActive={setChoosingWallet} onSelect={selectWallet} />}
@@ -565,7 +637,9 @@ export function LocalnetRoot() {
           <ReviewActions key={`${review.action}:${review.id}`} review={review} busy={busy} expired={clock >= review.expiresAtMs} send={send} />
         </section>}
         <Market config={config} snapshot={snapshot} busy={busy || Boolean(review)} send={send}
-          exact={(baseUnits, assetId) => exactAmount(baseUnits, assetId, config.network.assets)} />
+          exact={(baseUnits, assetId) => exactAmount(baseUnits, assetId, config.network.assets)}
+          relayNote={snapshot.relay === 'open' ? undefined : <RelayNote state={snapshot.relay} offers />}
+          walletNote={snapshot.wallet ? undefined : <WalletNote />} />
         <Sessions snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
         <TradeList snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
       </div>}
