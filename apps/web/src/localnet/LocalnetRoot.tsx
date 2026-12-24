@@ -62,6 +62,7 @@ function TradeNotes({ trade }: { trade: LocalnetTradeView }) {
   const lag = chainLagNote(trade);
   return <>
     {trade.intents.map(intent => { const note = holdNote(intent); return note && <p className="notice" role="status" data-testid="hold-note" key={intent.id}>{intent.action} · {note}</p>; })}
+    {trade.chatRefusal && <p className="notice" role="status" data-testid="chat-refusal"><code>{trade.chatRefusal}</code>. The saved chat of this trade is full. New messages in either direction are not saved or shown here. Release, refund and receipt checks work directly on chain without chat.</p>}
     {lag && <p className="notice" role="status" data-testid="chain-lag-note">{lag}</p>}
   </>;
 }
@@ -301,6 +302,8 @@ function OfferForm({ sessionId, offer, busy, send }: { sessionId: string;
 
 function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send }) {
   const selected = snapshot.sessions.find(session => session.selected), endId = selected?.endId;
+  const refusals = { REVIEW_FAILED: 'Its terms did not pass the review on this device.', AD_MISMATCH: 'Its terms differ from the public offer.',
+    TERMS_MISMATCH: 'Its terms name another order or buyer wallet.', EXPIRED: 'It arrived after its deadline.' };
   const offerOf = (session: LocalnetSnapshot['sessions'][number]) => session.amountBaseUnits ? `${session.amountBaseUnits} base units · ${session.assetId} / ${session.currency}` : null;
   return <section className="panel" aria-labelledby="sessions-title">
     <h2 id="sessions-title">Private negotiations</h2>
@@ -314,6 +317,10 @@ function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: 
       <p className="helper">Retry works only in this unlocked session and until the message expires. After a lock or reload it is unavailable: cancel the negotiation if that is still offered, or wait for it to expire, then negotiate again from Local offers.</p>
       <div className="actions"><button aria-describedby={'delivery-' + deliveryPending.rumorId} disabled={busy || deliveryPending.retriesLeft < 1}
         onClick={() => { void send({ type: 'delivery.retry', sessionId: id, rumorId: deliveryPending.rumorId }); }}>Retry delivery</button></div>
+    </section>)}
+    {snapshot.sessions.map(({ id, role, state, refusedOffer }) => refusedOffer && <section className="notice" key={'refused:' + id} aria-label="Refused offer" data-refused-session={id}>
+      <p role="status">An offer in {role} · {state} · {id.slice(-12)} was refused here with <code>{refusedOffer}</code>. {refusals[refusedOffer]} You cannot accept it, and nothing was signed or sent.</p>
+      <p className="helper">Your seller may still see that offer as open until it expires. To stop waiting, select this negotiation and use Cancel negotiation under End this negotiation, then request terms again from Local offers.</p>
     </section>)}
     {selected && <div data-session-id={selected.id}>
       <p>Buyer wallet <code>{selected.buyerAddress}</code></p>
@@ -443,7 +450,7 @@ function Trade({ trade, busy, send, status, facts, notes }: { trade: LocalnetTra
       <ol className="localnet-messages" aria-label="Trade messages">{trade.chat.map(message => <li key={message.id}><strong>{message.direction === 'outbound' ? 'You' : 'Peer'}:</strong> <span className="localnet-preserve">{message.text}</span></li>)}</ol>
       <form onSubmit={event => { event.preventDefault(); const body = text; setText(''); void send({ type: 'chat.send', tradeId: trade.id, text: body }); }}>
         <label htmlFor={`chat-${trade.id}`}>Message to peer</label><textarea id={`chat-${trade.id}`} rows={2} maxLength={4000} required value={text} onChange={event => setText(event.target.value)} />
-        <div className="actions"><button disabled={busy || !text.trim()} type="submit">Send encrypted message</button></div>
+        <div className="actions"><button disabled={busy || !!trade.chatRefusal || !text.trim()} type="submit">Send encrypted message</button></div>
       </form>
     </>}
     {trade.canArchive && <ArchiveTrade key={`archive:${trade.id}`} tradeId={trade.id} settled={trade.chainState !== 'absent'} busy={busy} send={send} />}
@@ -601,6 +608,7 @@ export function LocalnetRoot() {
       : error === 'DELIVERY_RETRY_UNAVAILABLE' ? <p className="notice error" role="alert">This message can no longer be sent again, and nothing was sent. The negotiation moved on, the message expired, or its attempts are used up. Check Private negotiations. If it is stuck, cancel it where offered or wait for it to expire, then negotiate again from Local offers.</p>
       : error === 'AD_WITHDRAWAL_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The offer was withdrawn in this session. The relay did not confirm the request. The offer may reappear until it expires.</p>
       : error === 'CHAT_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The message was saved locally, but the relay did not confirm delivery. Your peer may not see it. Funded escrow release, timeout refund, and receipt checks work directly on chain without chat.</p>
+      : error === 'CHAT_HISTORY_FULL' ? <p className="notice error" role="alert"><code>CHAT_HISTORY_FULL</code>. The message was not sent, because the saved chat of this trade is full. Release, refund and receipt checks work directly on chain without chat.</p>
       : error === 'AD_UNAVAILABLE' ? <p className="notice error" role="alert">This offer changed or is no longer available. Check the current listing before trying again.</p>
       : error === 'WRONG_CHAIN' ? <p className="notice error" role="alert"><code>WRONG_CHAIN</code>. Reconnect the original wallet on local chain 31337 and refresh. If a transaction is still marked prepared, wait for more blocks and refresh again before starting a new review.</p>
       : error === 'APPROVAL_UNVERIFIED' ? <p className="notice error" role="alert">The approval receipt could not be verified. The transaction remains uncertain. Check the original transaction in your wallet history. Do not submit another approval.</p>

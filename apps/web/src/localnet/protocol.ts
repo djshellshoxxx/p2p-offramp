@@ -58,6 +58,8 @@ export interface LocalnetAdView {
   /** Current signed revision of this profile's localnet offer. A replacement uses the same key. */
   readonly withdrawEventId: string | null;
 }
+/** Fixed codes only: why this profile's own checks refused an offer from the seller of this negotiation. */
+export type LocalnetOfferRefusal = 'REVIEW_FAILED' | 'AD_MISMATCH' | 'TERMS_MISMATCH' | 'EXPIRED';
 export interface LocalnetSessionView {
   readonly id: string; readonly role: 'seller' | 'buyer'; readonly state: string;
   /** Current single UI selection; canonical seller intake pinning remains private to the exchange. */
@@ -67,6 +69,8 @@ export interface LocalnetSessionView {
   readonly buyerAddress: string; readonly tradeId: string | null;
   /** Display only: the offer under negotiation, keyed as in `ads`. The rest is null once it is unlisted or no longer matches the terms. */
   readonly adKey: string; readonly assetId: string | null; readonly amountBaseUnits: string | null; readonly currency: string | null;
+  /** Buyer only, while no acceptable offer arrived. Memory only, never sent to the peer. */
+  readonly refusedOffer: LocalnetOfferRefusal | null;
   /** The latest message of this negotiation that no relay acknowledged. Memory only: a lock or reload clears it. */
   readonly deliveryPending: { readonly rumorId: string; readonly retriesLeft: number } | null;
 }
@@ -104,6 +108,8 @@ export interface LocalnetTradeView {
     /** Display only, for a send without a hash: the block that ends its hold, and the latest block at the last refresh. */
     readonly holdUntilBlock?: string; readonly latestBlock?: string | null }[];
   readonly chatUnavailable: boolean;
+  /** The saved history holds its maximum, so further messages in either direction are refused. */
+  readonly chatRefusal: 'CHAT_HISTORY_FULL' | null;
   readonly chat: readonly { readonly id: string; readonly direction: 'inbound' | 'outbound'; readonly text: string; readonly createdAt: number }[];
   readonly approval: { readonly token: string; readonly spender: string; readonly allowanceBaseUnits: string;
     readonly balanceBaseUnits: string; readonly settled: boolean; readonly nextAmountBaseUnits: string | null } | null;
