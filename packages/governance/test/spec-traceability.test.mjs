@@ -1,8 +1,8 @@
 /**
  * C12-6 drift test for docs/engineering/spec-traceability.json, inert data that nothing reads at runtime. Row ids and
  * spec paths come from the DEVELOPMENT_ROADMAP.md table, listed files must exist and be linked by an import or a path
- * reference, and unreachedSource is recomputed from the page entry script. status and residual are judgements; the test
- * only bounds them.
+ * reference, and unreachedSource and localOnlySource are recomputed from the page entry script. status and residual are
+ * judgements; the test only bounds them.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,6 +16,9 @@ const DOCUMENT = 'docs/engineering/spec-traceability.json';
 const SOURCE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const TEST_FILE = /\.test\.mjs$/;
 const STATUSES = ['implemented', 'partial', 'missing', 'out-of-scope'];
+// 'implemented' and 'out-of-scope' close a spec; using either needs a reviewed change to this list.
+const ASSIGNABLE = ['partial', 'missing'];
+const LOCAL_APP = /^apps\/web\/src\/(?:solana-)?localnet\//;
 const CLAIMS = /\b(?:approved|audited|certified|accepted|production[- ]ready|release[- ]ready|fully implemented|independently reviewed|passed review)\b/i;
 const rel = path => relative(ROOT, path).split(sep).join('/');
 
@@ -45,11 +48,11 @@ async function imports(path) {
   }
   return cache.get(path);
 }
-async function closure(entry) {
+async function closure(entry, follow = () => true) {
   const files = new Set(), queue = [entry];
   while (queue.length) {
     const path = queue.pop();
-    if (files.has(path)) continue;
+    if (files.has(path) || !follow(path)) continue;
     files.add(path);
     if (SOURCE.test(path)) queue.push(...await imports(path));
   }
@@ -58,6 +61,8 @@ async function closure(entry) {
 
 /** Everything a runtime import from the page's one entry script can load, lazy imports and Workers included. */
 const reach = new Set([...await closure(resolve(ROOT, 'apps/web/src/main.tsx'))].map(rel));
+/** The same without entering a local profile directory: a reached source missing here is wired in local profiles only. */
+const sharedReach = new Set([...await closure(resolve(ROOT, 'apps/web/src/main.tsx'), path => !LOCAL_APP.test(rel(path)))].map(rel));
 
 const isFile = path => typeof path === 'string' && !path.startsWith('/') && !path.split('/').includes('..') && existsSync(resolve(ROOT, path)) && statSync(resolve(ROOT, path)).isFile();
 const list = value => Array.isArray(value) && value.every(item => typeof item === 'string') && JSON.stringify(value) === JSON.stringify([...new Set(value)].sort());
@@ -70,11 +75,12 @@ async function findings(document) {
   }
   for (const row of rows) {
     const bad = detail => out.push(`${row.id}: ${detail}`);
-    if (Object.keys(row).join() !== 'id,specPath,status,source,tests,unreachedSource,residual') bad('fields');
+    if (Object.keys(row).join() !== 'id,specPath,status,source,tests,unreachedSource,localOnlySource,residual') bad('fields');
     const spec = roadmap.find(item => item.id === row.id);
     if (spec && row.specPath !== spec.link) bad(`specPath differs from the roadmap: ${spec.link}`);
     if (!isFile(row.specPath)) bad(`spec file not found: ${row.specPath}`);
     if (!STATUSES.includes(row.status)) bad(`status ${row.status}`);
+    else if (!ASSIGNABLE.includes(row.status)) bad(`status ${row.status} needs a reviewed change to this test`);
     if (typeof row.residual !== 'string' || !row.residual.trim()) bad('residual note required');
     else if (CLAIMS.test(row.residual)) bad(`residual makes an approval or review claim: ${CLAIMS.exec(row.residual)[0]}`);
     if (!list(row.source) || !list(row.tests)) { bad('source and tests must be sorted unique path lists'); continue; }
@@ -93,6 +99,11 @@ async function findings(document) {
     for (const source of sources) if (!reached.has(source)) bad(`no listed test imports or names ${source}`);
     const unreached = sources.filter(source => !reach.has(source));
     if (JSON.stringify(row.unreachedSource) !== JSON.stringify(unreached)) bad(`unreachedSource is ${JSON.stringify(unreached)} in source`);
+    const localOnly = sources.filter(source => reach.has(source) && !sharedReach.has(source));
+    if (JSON.stringify(row.localOnlySource) !== JSON.stringify(localOnly)) bad(`localOnlySource is ${JSON.stringify(localOnly)} in source`);
+    if (localOnly.length && localOnly.length === sources.length - unreached.length && !/\blocal profiles? only\b/i.test(row.residual)) {
+      bad('every wired source is local only; the residual must say "local profiles only"');
+    }
   }
   return out;
 }
@@ -125,6 +136,10 @@ test('missing, renamed, unlinked or overstated rows are reported', async () => {
     ['missing row with code', document => { at(document, 'G02').status = 'missing'; }, /G02: a missing row lists no source or tests/],
     ['unknown status', document => { at(document, 'G02').status = 'done'; }, /G02: status done/],
     ['review claim', document => { at(document, 'G02').residual = 'Independently reviewed and approved.'; }, /G02: residual makes/],
+    ['hidden local wiring', document => { at(document, 'G19').localOnlySource = []; }, /G19: localOnlySource is \["packages\/exchange/],
+    ['unstated local wiring', document => { at(document, 'G20').residual = 'No delivery state.'; }, /G20: every wired source is local only/],
+    ['promotion', document => { at(document, 'G02').status = 'implemented'; }, /G02: status implemented needs a reviewed change/],
+    ['exclusion', document => Object.assign(at(document, 'G29'), { status: 'out-of-scope', source: [], tests: [], unreachedSource: [], localOnlySource: [] }), /G29: status out-of-scope needs a reviewed change/],
     ['claimed wiring', document => { at(document, 'G14').unreachedSource = []; }, /G14: unreachedSource is \["packages\/extensions/],
   ];
   for (const [label, tamper, expected] of cases) {

@@ -7,6 +7,7 @@
     "missing": "No code implements the spec.",
     "out-of-scope": "Excluded from the approved scope.",
     "unreachedSource": "Listed sources that no runtime import from the app entry script reaches, so they are unwired. A source not listed here may still be unused: an import through a package barrel is not a call.",
+    "localOnlySource": "Listed sources reached from the app entry script only through apps/web/src/localnet or apps/web/src/solana-localnet, so they are wired in local profiles only.",
     "residual": "Known limits found by reading and probing the baseline commit. Not re-derived by the drift test, so later commits can make them stale."
   },
   "releaseEnabled": 0,
@@ -28,6 +29,10 @@
         "packages/identity/test/schema.test.mjs"
       ],
       "unreachedSource": [],
+      "localOnlySource": [
+        "packages/identity/src/identity-service.ts",
+        "packages/identity/src/noble-provider.ts"
+      ],
       "residual": "The app has no direct import of the identity package, so the key lifecycle service (idle lock, retirement) is not shown composed there."
     },
     {
@@ -47,6 +52,7 @@
         "packages/storage/test/vault-service.test.mjs"
       ],
       "unreachedSource": [],
+      "localOnlySource": [],
       "residual": "Process-kill qualification of ordinary commit, create and restore is not covered; section 7 asks for interrupted-commit restart tests."
     },
     {
@@ -64,6 +70,7 @@
         "packages/storage/test/backup-verification.test.mjs"
       ],
       "unreachedSource": [],
+      "localOnlySource": [],
       "residual": "After device loss a backup file can be authenticated only by restoring it. One incompatible trade record can block the whole restored profile."
     },
     {
@@ -79,6 +86,7 @@
       "unreachedSource": [
         "packages/security/src/content-policy.ts"
       ],
+      "localOnlySource": [],
       "residual": "The artifact scan does not check the emitted offline CSP for the default, demo and testnet builds. The policy is applied by the build, not imported at runtime. Deployed response headers are unverified."
     },
     {
@@ -99,6 +107,7 @@
         "packages/transport/src/http-driver.ts",
         "packages/transport/src/policy.ts"
       ],
+      "localOnlySource": [],
       "residual": "No private-route adapter is qualified, so strict mode has nothing to allow. The app imports only transport types; the localnet build supplies its own relay route."
     },
     {
@@ -116,6 +125,7 @@
         "packages/security/src/crypto-inventory.ts",
         "security/crypto-inventory.json"
       ],
+      "localOnlySource": [],
       "residual": "The inventory and its verifier exist. Most dependency reviews in the inventory are still pending."
     },
     {
@@ -133,6 +143,7 @@
         "apps/web/test/worker-endpoint.test.mjs"
       ],
       "unreachedSource": [],
+      "localOnlySource": [],
       "residual": "Nested-path and IPFS-style hosting, denied-storage and mobile matrices are not part of npm test."
     },
     {
@@ -150,6 +161,9 @@
         "packages/domain/test/trade-status.test.mjs"
       ],
       "unreachedSource": [],
+      "localOnlySource": [
+        "packages/domain/src/authority.ts"
+      ],
       "residual": "At this baseline one EVM intent that cannot be reconciled stops the refresh before any trade is observed, which can hide exits of other trades."
     },
     {
@@ -163,6 +177,7 @@
         "packages/storage/test/migration-service.test.mjs"
       ],
       "unreachedSource": [],
+      "localOnlySource": [],
       "residual": "No application caller, because no version 2 record schema exists."
     },
     {
@@ -181,6 +196,11 @@
         "packages/wallet/test/localnet-discovery.test.mjs"
       ],
       "unreachedSource": [],
+      "localOnlySource": [
+        "packages/chain-solana/src/wallet.ts",
+        "packages/wallet/src/discovery.ts",
+        "packages/wallet/src/evm-adapter.ts"
+      ],
       "residual": "Local profiles only. No browser, mobile or hardware provider compatibility matrix is recorded."
     },
     {
@@ -195,6 +215,7 @@
         "packages/domain/test/registry.test.mjs"
       ],
       "unreachedSource": [],
+      "localOnlySource": [],
       "residual": "No signed release configures a network. The Solana local profile does not reject a public-cluster genesis labelled as local."
     },
     {
@@ -216,6 +237,12 @@
         "packages/schemas/test/intent.test.mjs"
       ],
       "unreachedSource": [],
+      "localOnlySource": [
+        "packages/chain-solana/src/journal.ts",
+        "packages/chain-solana/src/vaultjournal.ts",
+        "packages/domain/src/intent-journal.ts",
+        "packages/domain/src/tx-lifecycle.ts"
+      ],
       "residual": "A wallet speed-up made outside the journal can leave release and refund blocked. A sent Solana intent whose history the node has pruned stays open with no guidance."
     },
     {
@@ -233,6 +260,9 @@
         "packages/schemas/test/core.test.mjs"
       ],
       "unreachedSource": [],
+      "localOnlySource": [
+        "packages/domain/src/read-retry.ts"
+      ],
       "residual": "No specific gap is known, but the spec clauses have not been verified one by one."
     },
     {
@@ -250,7 +280,8 @@
         "packages/extensions/src/manifest.ts",
         "packages/extensions/src/registry.ts"
       ],
-      "residual": "Unwired: the application does not import the registry, and no mapping to signed trade terms exists."
+      "localOnlySource": [],
+      "residual": "Unwired: the application does not import the registry, and no mapping to signed trade terms exists. That mapping is blocked on an owner decision."
     },
     {
       "id": "G15",
@@ -275,6 +306,7 @@
         "packages/security/src/release-update-store.ts",
         "packages/security/src/release-update.ts"
       ],
+      "localOnlySource": [],
       "residual": "No signed release or pinned trust root exists (owner decision). The app imports no update runtime. IPFS publication and two-origin evidence are not recorded."
     },
     {
@@ -301,6 +333,10 @@
         "packages/chain-solana/src/acceptance.ts",
         "packages/chain-solana/src/offchain.ts"
       ],
+      "localOnlySource": [
+        "packages/wallet/src/evm-peer-acceptance.ts",
+        "packages/wallet/src/evm-terms.ts"
+      ],
       "residual": "Solana bilateral acceptance is verify-only code that no facade exports. Core funding refuses any non-empty capability list."
     },
     {
@@ -316,6 +352,10 @@
         "apps/web/test/solana-localnet-manual-risk.test.mjs"
       ],
       "unreachedSource": [],
+      "localOnlySource": [
+        "apps/web/src/localnet/controller.ts",
+        "apps/web/src/solana-localnet/manual-risk.ts"
+      ],
       "residual": "Consent is wired in the two local profiles only. Guidance after the fiat payment is thin."
     },
     {
@@ -335,7 +375,11 @@
       "unreachedSource": [
         "packages/domain/src/payment-preflight.ts"
       ],
-      "residual": "The payment instructions show no pay-by time. An expiry during send preflight can still record a send marker for a prompt that was never shown. The app does not import the domain preflight module."
+      "localOnlySource": [
+        "apps/web/src/localnet/payment.ts",
+        "packages/wallet/src/evm-payment-preflight.ts"
+      ],
+      "residual": "Local profiles only. The payment instructions show no pay-by time. An expiry during send preflight can still record a send marker for a prompt that was never shown. The app does not import the domain preflight module."
     },
     {
       "id": "G19",
@@ -354,7 +398,11 @@
       "unreachedSource": [
         "packages/relay/src/advertisement.ts"
       ],
-      "residual": "Invite-only mode and UI preview are pending per the spec header. A buyer can still sign acceptance of a withdrawn listing."
+      "localOnlySource": [
+        "packages/exchange/src/exchange.ts",
+        "packages/relay/src/ad.ts"
+      ],
+      "residual": "Local profiles only. Invite-only mode and UI preview are pending per the spec header. A buyer can still sign acceptance of a withdrawn listing."
     },
     {
       "id": "G20",
@@ -375,7 +423,14 @@
         "packages/nostr-crypto/test/nip59.test.mjs"
       ],
       "unreachedSource": [],
-      "residual": "Inbound wraps can be dropped without notice and there is no delivery state or resend. No independent cryptographic review is recorded."
+      "localOnlySource": [
+        "packages/messaging/src/durable-chat.ts",
+        "packages/messaging/src/envelope.ts",
+        "packages/nostr-crypto/src/nip17.ts",
+        "packages/nostr-crypto/src/nip44.ts",
+        "packages/nostr-crypto/src/nip59.ts"
+      ],
+      "residual": "Local profiles only. Inbound wraps can be dropped without notice and there is no delivery state or resend. No independent cryptographic review is recorded."
     },
     {
       "id": "G21",
@@ -391,7 +446,11 @@
         "packages/relay/test/pool.test.mjs"
       ],
       "unreachedSource": [],
-      "residual": "Stored history beyond the subscription burst can be dropped. Evidence uses local fake or loopback relays, not real networks."
+      "localOnlySource": [
+        "packages/relay/src/nip01.ts",
+        "packages/relay/src/pool.ts"
+      ],
+      "residual": "Local profiles only. Stored history beyond the subscription burst can be dropped. Evidence uses local fake or loopback relays, not real networks."
     },
     {
       "id": "G22",
@@ -408,7 +467,11 @@
         "packages/domain/test/journey-view.test.mjs"
       ],
       "unreachedSource": [],
-      "residual": "Local profiles only. A deferred EVM payout has no browser action, and Solana SPL browser funding is out of scope."
+      "localOnlySource": [
+        "apps/web/src/localnet/controller.ts",
+        "apps/web/src/solana-localnet/controller.ts"
+      ],
+      "residual": "Local profiles only. A deferred EVM payout has no browser action. Solana SPL browser funding is not implemented in the local profile."
     },
     {
       "id": "G23",
@@ -423,6 +486,7 @@
         "packages/domain/test/privacy-view.test.mjs"
       ],
       "unreachedSource": [],
+      "localOnlySource": [],
       "residual": "A bounded local display reader; broader integration is pending per the spec header. Configuration shown is not a routing guarantee."
     },
     {
@@ -440,6 +504,7 @@
       "unreachedSource": [
         "scripts/acceptance-report.mjs"
       ],
+      "localOnlySource": [],
       "residual": "Gate tooling only. The end-to-end matrix with real wallets and a test network has not been run."
     },
     {
@@ -457,6 +522,7 @@
         "scripts/sepolia/lib.mjs",
         "scripts/sepolia/record-deployment.mjs"
       ],
+      "localOnlySource": [],
       "residual": "Tooling and runbook only. No test-network deployment, signed release or recovery rehearsal is recorded; those are owner actions."
     },
     {
@@ -470,6 +536,7 @@
         "packages/diagnostics/test/diagnostics.test.mjs"
       ],
       "unreachedSource": [],
+      "localOnlySource": [],
       "residual": "Nothing in the app records events, so an export has nothing to show. No incident drill or contact channel is recorded."
     },
     {
@@ -479,6 +546,7 @@
       "source": [],
       "tests": [],
       "unreachedSource": [],
+      "localOnlySource": [],
       "residual": "No code binds a stealth recipient into signed trade terms. packages/stealth is an optional offline math comparison."
     },
     {
@@ -488,6 +556,7 @@
       "source": [],
       "tests": [],
       "unreachedSource": [],
+      "localOnlySource": [],
       "residual": "No reputation proof consumption or order eligibility code. Later phase, not started."
     },
     {
@@ -508,6 +577,7 @@
         "packages/proof-jobs/src/protocol.ts",
         "packages/proof-jobs/src/supervisor.ts"
       ],
+      "localOnlySource": [],
       "residual": "Optional and unwired. No proof provider is registered, so every request is unsupported."
     },
     {
@@ -517,6 +587,7 @@
       "source": [],
       "tests": [],
       "unreachedSource": [],
+      "localOnlySource": [],
       "residual": "No evidence states or settlement policy. No proof, message or screenshot is treated as payment; packages/proof-inputs only parses data shapes."
     },
     {
@@ -532,6 +603,7 @@
       "unreachedSource": [
         "packages/meetup/src/consent.ts"
       ],
+      "localOnlySource": [],
       "residual": "Optional and unwired reference code; browser geolocation behaviour is not qualified."
     },
     {
@@ -547,6 +619,7 @@
       "unreachedSource": [
         "packages/courier/src/custody.ts"
       ],
+      "localOnlySource": [],
       "residual": "Optional and unwired local model. It gives no authority over escrow and no cash guarantee."
     },
     {
@@ -556,6 +629,7 @@
       "source": [],
       "tests": [],
       "unreachedSource": [],
+      "localOnlySource": [],
       "residual": "No arbitration contracts or version binding with basic escrow; new contracts need an owner decision. packages/arbitration is diagnostic calculation only."
     },
     {
@@ -571,7 +645,8 @@
       "unreachedSource": [
         "packages/arbitration/src/clock.ts"
       ],
-      "residual": "Optional offline stage clock only. No contracts, randomness service or settlement recovery."
+      "localOnlySource": [],
+      "residual": "Optional offline stage clock only. No contracts, randomness service or settlement recovery. New contracts need an owner decision."
     }
   ]
 }
