@@ -43,8 +43,8 @@ existing offline content policy with `connect-src 'none'`. Assets and fonts are 
 The page footer has two outbound links, both plain anchors that only navigate on click:
 the CDL home link (see `CDL_BRANDING.md`) and a "View source" link to the project repository,
 `https://github.com/djshellshoxxx/p2p-offramp`. The repository link is a project link, not a
-brand link. The artifact policy checks HTML `href`/`src` only, so the repository link is not
-checked by the build; it is disclosed here instead. The
+brand link. The artifact policy checks HTML `href`/`src` only, so no build check enforces the
+repository link's target; it is disclosed here instead. The
 app includes no analytics service or application backend; the hosting provider still receives
 ordinary requests for the site's static files. The in-memory simulation does not create a
 vault or store records. The existing workspace creates encrypted browser storage only through
