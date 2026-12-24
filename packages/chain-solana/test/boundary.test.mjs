@@ -32,6 +32,7 @@ test('src-has-no-io-or-forbidden-apis', () => {
     'reader.ts',
     'replay.ts',
     'settlement.ts',
+    'spl-funding-source.ts',
     'window.ts',
     ...LIFECYCLE,
   ].sort());
