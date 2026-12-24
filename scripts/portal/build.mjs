@@ -1,3 +1,4 @@
+import { maskTrustedCdlHomeLink } from '../../apps/web/scripts/cdl-brand-policy.mjs';
 /** Standalone unsigned source-reference portal. No release proof or recovery executable is minted here. */
 import { constants } from 'node:fs';
 import { lstat, open, mkdir, writeFile, rm, readdir } from 'node:fs/promises';
@@ -20,7 +21,7 @@ export const PORTAL_DOWNLOADS = Object.freeze([
   Object.freeze({ source: 'docs/recovery/CANONICAL-EVM.md', path: 'downloads/CANONICAL-EVM.md', label: 'Canonical EVM recovery instructions' }),
 ]);
 const INPUTS = [...PORTAL_DOWNLOADS.map(item => item.source), 'apps/portal/index.html', 'apps/portal/portal.css',
-  'scripts/portal/build.mjs', 'scripts/portal/policy.mjs', 'apps/web/src/testnet/sepolia-network.ts'];
+  'scripts/portal/build.mjs', 'scripts/portal/policy.mjs', 'apps/web/scripts/cdl-brand-policy.mjs', 'apps/web/src/testnet/sepolia-network.ts'];
 const fail = code => { throw new Error(code); };
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const escape = text => text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;');
@@ -60,8 +61,10 @@ export function validatePortalFiles(files) {
     safeArtifactPath(path);
     if (!(bytes instanceof Uint8Array) || bytes.byteLength > MAX_BYTES) fail('PORTAL_ASSET_LIMIT');
   }
-  const html = Buffer.from(files['index.html']).toString('utf8'), css = Buffer.from(files['portal.css']).toString('utf8');
-  if (/<(?:script|iframe|object|embed|base|form|input|button|textarea|svg|math|img|audio|video)\b/i.test(html) || /\s(?:on[a-z]+|style|src|srcset|action)\s*=/i.test(html) || /http-equiv\s*=\s*["']refresh/i.test(html) || /__PORTAL_/.test(html)) fail('PORTAL_EXECUTABLE_CONTENT');
+  const rawHtml = Buffer.from(files['index.html']).toString('utf8'), css = Buffer.from(files['portal.css']).toString('utf8');
+  if (/<(?:script|iframe|object|embed|base|form|input|button|textarea|math|img|audio|video)\b/i.test(rawHtml) || /\s(?:on[a-z]+|style|src|srcset|action)\s*=/i.test(rawHtml) || /http-equiv\s*=\s*["']refresh/i.test(rawHtml) || /__PORTAL_/.test(rawHtml)) fail('PORTAL_EXECUTABLE_CONTENT');
+  const html = maskTrustedCdlHomeLink(rawHtml);
+  if (/<svg\b/i.test(html)) fail('PORTAL_EXECUTABLE_CONTENT');
   // This is a closed authored-template grammar, not a general HTML sanitizer.
   const tags = new Set(['html','head','meta','title','link','body','a','header','p','strong','h1','main','section','h2','code','ol','li','ul','footer']);
   const globals = ['id','class','aria-labelledby','tabindex','lang'];
