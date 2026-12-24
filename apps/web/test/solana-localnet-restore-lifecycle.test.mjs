@@ -257,6 +257,52 @@ test('the 16-profile cap is not blamed on file size alone, and storage-full is a
   for (const code of ['CANCELLED', 'LOCKED', 'STORAGE_UNAVAILABLE', 'UNAVAILABLE', 'TIMEOUT', 'PROTOCOL_ERROR']) assert.equal(localRestoreRefusal(code), null, code);
 });
 
+// S2: the saved-profile notice belongs to the interrupted-opening case only. Once any profile opens normally it is retired.
+test('a restore that opens normally leaves no saved-profile notice behind on a later lock', async t => {
+  const ui = await mounted(t); await ui.lock();
+  await prepareRestore(ui);
+  ui.button('Restore with a fresh key').props.onClick();
+  const restored = success(await ui.flush());
+  const saved = restored.restoredProfileId;
+  assert.equal(restored.snapshot.profileId, saved, 'the restored profile opened');
+  assert.equal(ui.client.snapshot().restoredProfileId, undefined, 'an open profile carries no pending saved-profile notice');
+  assert.doesNotMatch(ui.text(), /Backup saved as profile/);
+  await ui.lock();
+  assert.equal(ui.client.snapshot().profileId, null);
+  assert.equal(ui.client.snapshot().restoredProfileId, undefined, 'a later lock does not replay the restore notice');
+  assert.doesNotMatch(ui.text(), /Backup saved as profile/);
+  assert.ok(ui.options('solana-profile-choice').includes(saved), 'the restored profile is still listed');
+});
+
+test('the interrupted-opening notice is retired once any profile opens, and does not return on later locks', async t => {
+  const ui = await mounted(t); await ui.lock();
+  const add = ui.data.add.bind(ui.data);
+  ui.data.add = async (row, options) => { await add(row, options); void ui.controller.dispatch({ type: 'profile.lock' }); };
+  await prepareRestore(ui);
+  ui.button('Restore with a fresh key').props.onClick();
+  const interrupted = success(await ui.flush()); const saved = interrupted.restoredProfileId;
+  ui.data.add = add;
+  assert.match(ui.text(), new RegExp(`Backup saved as profile ${saved}`), 'fixture: the interrupted opening shows the notice');
+  // A failed unlock opens nothing, so the saved profile is still the one to choose.
+  ui.select('solana-profile-choice', saved); ui.fill('Profile passphrase', 'a wrong public synthetic passphrase');
+  ui.button('Unlock recovery profile').props.onClick();
+  const wrong = await ui.flush(); assert.equal(wrong.ok, false); assert.equal(wrong.code, 'AUTHENTICATION_FAILED');
+  assert.equal(ui.client.snapshot().restoredProfileId, saved, 'a refused unlock does not retire the notice');
+  // Opening a different profile retires it for good.
+  ui.select('solana-profile-choice', ui.originalId); ui.fill('Profile passphrase', PASS);
+  ui.button('Unlock recovery profile').props.onClick(); success(await ui.flush());
+  assert.equal(ui.client.snapshot().profileId, ui.originalId);
+  assert.equal(ui.client.snapshot().restoredProfileId, undefined);
+  await ui.lock();
+  assert.equal(ui.client.snapshot().restoredProfileId, undefined);
+  assert.doesNotMatch(ui.text(), /Backup saved as profile/, 'the banner does not return on a later lock');
+  // The next lock after opening the restored profile itself is clean too.
+  ui.select('solana-profile-choice', saved); ui.fill('Profile passphrase', DEST);
+  ui.button('Unlock recovery profile').props.onClick(); success(await ui.flush());
+  await ui.lock();
+  assert.doesNotMatch(ui.text(), /Backup saved as profile/);
+});
+
 test('an unacknowledged restore add holds another import until a complete inventory recheck', async t => {
   const ui = await mounted(t); await ui.lock();
   const add = ui.data.add.bind(ui.data);

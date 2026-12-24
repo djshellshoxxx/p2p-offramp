@@ -840,6 +840,9 @@ export class SolanaRecoveryController {
         } else session = value(await (command.type === 'profile.create' ? this.#vault.create(command.passphrase, this.#abort.signal, opening)
           : this.#vault.unlock(command.profileId, command.passphrase, this.#abort.signal)));
         opening(); await this.#activate(session); this.#guard(epoch); this.#profiles = value(await this.#vault.listProfiles()).profileIds;
+        // The saved-profile notice is for a restore whose opening was interrupted. Once a profile is open it is retired,
+        // so a later lock never replays it. A lock during the inventory read keeps it: that opening was interrupted.
+        if (this.#current(epoch)) this.#restoredProfileId = null;
       } else {
         this.#guard(); const epoch = this.#epoch;
         if (command.type === 'backup.verify') {
