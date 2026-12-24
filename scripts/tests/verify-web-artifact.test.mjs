@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cp, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,8 +23,11 @@ async function artifact(t, contentMode, claim = contentMode) {
   t.after(() => rm(base, { recursive: true, force: true }));
   const source = join(base, 'source'), directory = join(base, 'pages'), reference = join(base, 'retained.json');
   await mkdir(join(source, 'assets'), { recursive: true });
+  const [policy, header] = ['meta', 'header'].map(delivery => buildOfflineContentPolicy({ version: 1, releaseId: 'local-development', delivery }));
   const files = {
-    'index.html': '<!doctype html><html><head><script type="module" src="./assets/index-a.js"></script></head><body></body></html>',
+    'content-policy.json': JSON.stringify({ ...policy, ReleaseEnabled: 0, releaseAcceptance: false }),
+    '_headers': '/*\n' + Object.entries(header.headers).map(([name, value]) => `  ${name}: ${value}\n`).join(''),
+    'index.html': `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${policy.csp}"><script type="module" src="./assets/index-a.js"></script></head><body></body></html>`,
     'assets/index-a.js': js,
     'assets/vault.worker-a.js': 'export {};\n',
     'third-party-licenses.json': JSON.stringify(['react', 'react-dom', 'scheduler'].map(name => ({ name, identifier: 'MIT', text: MIT }))),
@@ -33,8 +37,6 @@ async function artifact(t, contentMode, claim = contentMode) {
   if (contentMode === 'pages-demo') {
     files['core-graph-document.json'] = JSON.stringify({ version: 1, modules: [{ path: PUBLIC_DEMO_ENTRY, sha256: '0'.repeat(64) }] });
     files['public-demo.json'] = JSON.stringify({ format: PUBLIC_DEMO_FORMAT, profile: 'pages-demo', ReleaseEnabled: 0, simulatedFunds: true, walletConnections: false });
-    files['content-policy.json'] = JSON.stringify({ ...buildOfflineContentPolicy({ version: 1, releaseId: 'local-development', delivery: 'meta' }), ReleaseEnabled: 0, releaseAcceptance: false });
-    files['index.html'] = files['index.html'].replace('<head>', `<head><meta http-equiv="Content-Security-Policy" content="${JSON.parse(files['content-policy.json']).csp}">`);
   }
   for (const [path, contents] of Object.entries(files)) await writeFile(join(source, path), contents);
   const evidence = await scanBuild(source, FLAGS[contentMode]);
@@ -64,6 +66,22 @@ test('a public presentation cannot be relabelled as the legacy demo or published
   await assert.rejects(verifyWebArtifact(mislabelled.directory, mislabelled.reference, { mode: 'demo' }), /PUBLIC_DEMO_IN_OTHER_BUILD/);
   const legacy = await artifact(t, 'demo', 'pages-demo');
   await assert.rejects(verifyWebArtifact(legacy.directory, legacy.reference, { mode: 'pages-demo' }), /PUBLIC_DEMO_DATA_MISSING/);
+});
+
+test('a weakened policy is refused even when the retained reference was rewritten to match its bytes', async t => {
+  for (const mode of ['default', 'demo', 'pages-demo', 'testnet']) {
+    for (const [path, from, to] of [['content-policy.json', '"ReleaseEnabled":0', '"ReleaseEnabled":1'], ['content-policy.json', '"releaseAcceptance":false', '"releaseAcceptance":true'],
+      ['index.html', "connect-src 'none'", 'connect-src *'], ['_headers', "connect-src 'none'", 'connect-src *']]) {
+      const { directory, reference } = await artifact(t, mode);
+      const text = (await readFile(join(directory, path), 'utf8')).replace(from, to);
+      assert.ok(text.includes(to));
+      await writeFile(join(directory, path), text);
+      const evidence = JSON.parse(await readFile(reference, 'utf8'));
+      evidence.assets = evidence.assets.map(asset => asset.path === path ? { path, bytes: Buffer.byteLength(text), sha256: createHash('sha256').update(text).digest('hex') } : asset);
+      for (const target of [reference, join(directory, 'local-build-evidence.json')]) await writeFile(target, JSON.stringify(evidence, null, 2) + '\n');
+      await assert.rejects(verifyWebArtifact(directory, reference, { mode }), { message: mode === 'pages-demo' ? 'PUBLIC_DEMO_POLICY_MISMATCH' : 'OFFLINE_POLICY_MISMATCH' }, `${mode}: ${path} ${to}`);
+    }
+  }
 });
 
 test('the default mode is strict when none is given', async t => {
