@@ -79,8 +79,9 @@ const PEER_ACCEPTANCE: Readonly<Record<string, string>> = Object.freeze({
 const CHAIN_STATE: Readonly<Record<string, string>> = Object.freeze({
   absent: 'No escrow has been funded for these terms yet',
   funded: 'The escrow is funded and holds the seller\'s crypto',
-  released: 'The escrow released the crypto to the buyer',
-  refunded: 'The escrow refunded the crypto to the seller',
+  // Settled, not delivered: when the direct transfer fails the escrow records the payout as credit for the recipient to withdraw.
+  released: 'The escrow released the trade to the buyer. The payout may be waiting as credit in the escrow, so check the settlement receipt',
+  refunded: 'The escrow refunded the trade to the seller. The payout may be waiting as credit in the escrow, so check the settlement receipt',
 });
 const INTENT_STATE: Readonly<Record<string, string>> = Object.freeze({
   prepared: 'Prepared, not sent',
