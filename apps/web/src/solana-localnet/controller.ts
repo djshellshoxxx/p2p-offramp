@@ -816,7 +816,7 @@ export class SolanaRecoveryController {
       // Do not replay a dismissed form's verification error through unsolicited snapshots.
       if (command.type !== 'backup.verify' || !this.#session) this.#error = code;
       if (command.type === 'backup.restore') {
-        if (savedId) { this.#busy = false; return { ok: true, restoredProfileId: savedId, snapshot: this.snapshot() }; }
+        if (savedId) { this.#error = null; this.#busy = false; return { ok: true, restoredProfileId: savedId, snapshot: this.snapshot() }; }
         if (['CANCELLED', 'LOCKED', 'STORAGE_UNAVAILABLE', 'UNAVAILABLE'].includes(code)) this.#restoreUncertain = true;
       }
       this.#busy = false; return { ok: false, code, snapshot: this.snapshot() };

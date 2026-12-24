@@ -208,10 +208,11 @@ export function SolanaLocalnetRoot() {
         <label>Profile passphrase<input type="password" disabled={busy} value={passphrase} autoComplete="off" onChange={e => setPassphrase(e.target.value)} /></label>
         <div className="solana-actions"><button disabled={busy || !passphrase} onClick={() => { const p = passphrase; clearPrivate(); void request({ type: 'profile.create', passphrase: p }); }}>Create recovery profile</button>
           <button disabled={busy || !profile || !passphrase} onClick={() => { const p = passphrase; clearPrivate(); void request({ type: 'profile.unlock', profileId: profile, passphrase: p }); }}>Unlock recovery profile</button>
-          <button disabled={busy} onClick={() => {
+          <button disabled={busy || !!snapshot?.restoreUncertain} onClick={() => {
             // Selection is not connection: a locked document may retire this binding before any account request.
             const previous = client.current;
-            if (pendingRequest.current || !previous || previous.exportOnly || previous.snapshot()?.profileId !== null) return;
+            // Disposing the Worker drops its in-memory restore hold, so an unresolved add keeps this binding.
+            if (pendingRequest.current || !previous || previous.exportOnly || previous.snapshot()?.profileId !== null || previous.snapshot()?.restoreUncertain) return;
             commandEpoch.current++; client.current = null; previous.dispose(); walletScope.current = null; observedProfile.current = null;
             setSnapshot(null); setError(null); setChoice(''); clearPrivate();
           }}>Choose a different wallet</button></div></>

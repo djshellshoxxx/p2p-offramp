@@ -199,6 +199,7 @@ test('a committed restore whose opening is interrupted reports the saved locked 
   assert.equal(ui.client.snapshot().profileId, null);
   assert.equal(ui.client.snapshot().restoredProfileId, saved, 'the document keeps the committed destination ID while locked');
   assert.equal(ui.client.snapshot().restoreUncertain, undefined, 'a known commit is not an uncertain add');
+  assert.equal(ui.client.snapshot().error, null, 'the interrupted opening is not shown next to the saved-profile notice');
   assert.match(ui.text(), new RegExp(`Backup saved as profile ${saved}`));
   assert.match(ui.text(), /It is locked\. Choose this profile and unlock it/);
   assert.ok(ui.options('solana-profile-choice').includes(saved), 'the saved destination can be chosen and unlocked');
@@ -240,12 +241,18 @@ test('an unacknowledged restore add holds another import until a complete invent
   assert.match(ui.text(), new RegExp(LOCAL_RESTORE_UNCERTAIN.slice(0, 40)));
   await prepareRestore(ui);
   assert.equal(ui.button('Restore with a fresh key').props.disabled, true, 'retry stays held while the add is unresolved');
+  // Disposing the client terminates the Worker and drops its in-memory hold, so wallet reset must not bypass it.
+  assert.equal(ui.button('Choose a different wallet').props.disabled, true, 'wallet reset is held while the add is unresolved');
+  ui.button('Choose a different wallet').props.onClick();
+  assert.notEqual(ui.worker.terminated, true, 'the handler guard keeps the Worker that holds the restore hold');
+  assert.equal(ui.client.snapshot().restoreUncertain, true);
   const direct = await ui.controller.dispatch({ type: 'backup.restore', bytes: ui.backup.slice(), sourcePassphrase: PASS, destinationPassphrase: DEST });
   assert.equal(direct.code, 'RESTORE_INVENTORY_REQUIRED'); assert.equal(ui.data.rows.size, 2, 'the Worker also refuses a direct retry');
   ui.button('Recheck stored profiles').props.onClick();
   const checked = await ui.flush();
   assert.equal(checked.ok, true); assert.equal(checked.snapshot.restoreUncertain, undefined);
   assert.equal(checked.snapshot.restoredProfileId, undefined, 'a listed ID is not attributed to the interrupted restore');
+  assert.equal(ui.button('Choose a different wallet').props.disabled, false, 'the hold is resolved, so the wallet may change');
   assert.deepEqual([...ui.options('solana-profile-choice')].filter(Boolean).sort(), [...ui.data.rows.keys()].sort());
   await prepareRestore(ui);
   assert.equal(ui.button('Restore with a fresh key').props.disabled, false);
