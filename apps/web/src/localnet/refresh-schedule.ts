@@ -30,11 +30,14 @@ export interface RefreshContext {
   readonly editing: boolean;
 }
 
-/** Whether one automatic refresh is due right now, judged on the latest snapshot. Fails closed on anything missing. */
+/** Whether one automatic refresh is due right now, judged on the latest snapshot. Fails closed on anything missing. A trade showing checked payment instructions holds it back. */
 export function shouldAutoRefresh(snapshot: Pick<LocalnetSnapshot, 'phase' | 'profileId' | 'wallet' | 'review' | 'trades'> | null | undefined,
   context: RefreshContext): boolean {
   if (!snapshot || !context.visible || context.pending || context.editing) return false;
   if (snapshot.phase !== 'ready' || snapshot.profileId === null || snapshot.wallet === null || snapshot.review !== null) return false;
+  // A checked payment instruction is on screen. Any command, `refresh` included, makes the client forget it at once, so a tick would
+  // wipe what the buyer is reading. It expires by itself within its 30 s freshness window, and the next tick then runs as usual.
+  if (snapshot.trades.some(trade => trade.payment)) return false;
   return snapshot.trades.some(awaitsChain);
 }
 

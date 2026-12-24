@@ -94,6 +94,17 @@ test('plain labels cover every protocol token the card prints and leave an unkno
   assert.doesNotMatch(display.chainStateLabel('funded'), /paid|payment received/i);
 });
 
+test('a settled escrow state line never claims the crypto arrived, because a failed direct transfer leaves it as credit in the escrow', () => {
+  for (const [token, party] of [['released', 'buyer'], ['refunded', 'seller']]) {
+    const label = display.chainStateLabel(token);
+    assert.match(label, new RegExp(`to the ${party}\\b`), `${token} still names who the escrow settled with`);
+    assert.doesNotMatch(label, /crypto (?:to|back to) the/i, `${token} does not say the crypto was delivered`);
+    assert.doesNotMatch(label, /\b(?:arrived|delivered|received|sent)\b/i, token);
+    assert.match(label, /payout may be waiting as credit in the escrow/i, `${token} says the payout may be a credit`);
+    assert.match(label, /settlement receipt/i, `${token} points to the receipt`);
+  }
+});
+
 const trade = patch => ({ assetId: 'native', amountBaseUnits: '10000000000000000', fiatCurrency: 'USD', fiatMinorUnits: '1000', fiatScale: 2,
   acceptBeforeSeconds: String(BigInt(NEW_YEAR) + 900n), escrowExpirySeconds: String(BigInt(NEW_YEAR) + 3_600n), peerAcceptance: 'both-verified',
   chainState: 'absent', chainTimeSeconds: NEW_YEAR, intents: [], ...patch });

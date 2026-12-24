@@ -38,6 +38,16 @@ test('a refresh is due only on a ready, unlocked profile with a wallet, no revie
   assert.equal(shouldAutoRefresh({ ...ready, trades: [{ chainState: null }] }, idle), true, 'an unread trade is read');
 });
 
+test('a refresh is held back while a checked payment instruction is on screen, because the refresh would forget it at once', () => {
+  const payment = { instructions: 'pay here', startedAtMs: 1, monotonicStartedAtMs: 1, lifetimeMs: 30_000 };
+  assert.equal(shouldAutoRefresh({ ...ready, trades: [{ chainState: 'funded', payment }] }, idle), false, 'funded trade showing its instructions');
+  assert.equal(shouldAutoRefresh({ ...ready, trades: [{ chainState: 'absent', payment }] }, idle), false, 'unfunded trade showing its instructions');
+  assert.equal(shouldAutoRefresh({ ...ready, trades: [{ chainState: 'released' }, { chainState: 'funded', payment }] }, idle), false, 'one trade among several');
+  assert.equal(shouldAutoRefresh({ ...ready, trades: [{ chainState: 'funded', payment }, { chainState: 'funded', payment: null }] }, idle), false, 'any trade holding instructions');
+  assert.equal(shouldAutoRefresh({ ...ready, trades: [{ chainState: 'funded', payment: null }] }, idle), true, 'no instructions on screen: refresh as before');
+  assert.equal(shouldAutoRefresh({ ...ready, trades: [{ chainState: 'funded' }] }, idle), true, 'no payment field: refresh as before');
+});
+
 test('a focused text field or textarea counts as typing only while it holds text; a select, an empty field or a button never blocks', () => {
   for (const element of [{ tagName: 'TEXTAREA', value: 'IBAN' }, { tagName: 'textarea', value: 'x' }, { tagName: 'INPUT', type: 'text', value: 'a' }, { tagName: 'INPUT', type: 'password', value: 'p' },
     { tagName: 'INPUT', type: 'number', value: '15' }, { tagName: 'DIV', isContentEditable: true }, { tagName: 'DIV', isContentEditable: true, value: '' },
@@ -203,6 +213,17 @@ test('a tick refreshes nothing while the tab is hidden, a field is focused, a re
   ui.emit(ui.view({ trades: [{ id: 'ab'.repeat(32), chainState: 'funded' }] })); await ui.settle(); await ui.tick();
   assert.equal(ui.refreshes(), 1, 'a funded trade waits for release or refund');
   assert.equal(ui.timers.active.length, 1, 'every skipped tick re-armed the loop');
+});
+
+test('a tick leaves checked payment instructions on screen and resumes once they are gone', async t => {
+  const ui = await mount(t), payment = { instructions: 'pay here', startedAtMs: 1, monotonicStartedAtMs: 1, lifetimeMs: 30_000 };
+  const id = 'ab'.repeat(32);
+  ui.emit(ui.view({ trades: [{ id, chainState: 'funded', payment }] })); await ui.settle();
+  await ui.tick(); assert.equal(ui.refreshes(), 0, 'instructions showing: the tick sent nothing, so they are not forgotten');
+  assert.equal(ui.timers.active.length, 1, 'the skipped tick re-armed the loop');
+  await ui.tick(); assert.equal(ui.refreshes(), 0, 'still showing');
+  ui.emit(ui.view({ trades: [{ id, chainState: 'funded', payment: null }] })); await ui.settle();
+  await ui.tick(); assert.equal(ui.refreshes(), 1, 'the instructions expired: the loop refreshes again');
 });
 
 test('a select or an empty field left focused does not stop the loop, but typed text still does', async t => {
