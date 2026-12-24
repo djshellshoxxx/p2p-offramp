@@ -18,7 +18,7 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
   withoutWallet: 'locked-export' | 'watch-only' = 'locked-export'): SolanaBrowserClient {
   if (config.ReleaseEnabled !== 0) throw Error('LOCAL_PROFILE_REQUIRED');
   const watchOnly = withoutWallet === 'watch-only';
-  if (watchOnly && wallet !== null) throw Error('WATCH_ONLY_WALLET');
+  if (watchOnly && wallet !== null) throw Error('INVALID_INPUT');
   const worker = watchOnly
     ? new Worker(new URL('./solana-localnet.worker.ts', import.meta.url), { type: 'module', name: 'solana-watch-only' })
     : wallet === null

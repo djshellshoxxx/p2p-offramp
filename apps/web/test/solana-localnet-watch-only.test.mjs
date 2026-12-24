@@ -9,6 +9,8 @@ import { solanaLocalnetConfigDocument } from '../src/solana-localnet/config.ts';
 import { readSolanaBrowserVaultRecords } from '../../../scripts/lib/solana-localnet-send-evidence.mjs';
 import { fixture, success, deferred, PASS, DEST } from './solana-funding-flow-support.mjs';
 import { mounted, nodes, words, proposalView, PROFILE, TRADE } from './solana-funding-flow-ui-support.mjs';
+import { SELLER, BUYER } from '../../../packages/chain-solana/test/lifecycle-support.mjs';
+import { VaultStorageError } from '../../../packages/storage/src/idb-vault-store.ts';
 import { configOption } from './solana-localnet-support.mjs';
 
 const REVIEW = 'e'.repeat(32), WATCH = 'watch-only destination passphrase';
@@ -17,7 +19,10 @@ const RISK = { termsHash: TRADE, role: 'seller', disclosureVersion: 'manual-v1',
 /** Every command that connects, funds, reviews, signs, sends, cancels or migrates, in its valid shape. */
 const refusedCommands = (tradeId = TRADE, proposalId = proposalView.id) => [
   { type: 'wallet.connect', tradeId }, { type: 'funding.wallet.connect', proposalId },
-  { type: 'funding.proposal.import', text: '{}' }, { type: 'funding.prepare', proposalId },
+  { type: 'funding.proposal.import', text: '{}' },
+  { type: 'funding.proposal.compose', seller: SELLER.address, buyer: BUYER.address, amountBaseUnits: '1500000000', acceptWindowSeconds: '3600',
+    escrowWindowSeconds: '86400', fiatCurrency: 'USD', fiatMinorUnits: '12500', fiatScale: 2, paymentInstructions: 'Synthetic bank' },
+  { type: 'funding.prepare', proposalId },
   { type: 'funding.prepare', proposalId, rebuildOf: 'A'.repeat(43) }, { type: 'funding.review.expire', reviewId: REVIEW },
   { type: 'review.prepare', tradeId, action: 'release', fiatReceiptConfirmed: true },
   { type: 'review.prepare', tradeId, action: 'refund' }, { type: 'review.prepare', tradeId, action: 'payout', maxRentTopUpLamports: '0' },
@@ -242,7 +247,7 @@ test('the watch-only document posts only allowed commands and redacts authority 
 test('watch-only is explicit: a missing wallet alone stays export-only and a selected wallet cannot enter it', t => {
   const { client, worker } = documentFixture(t, null);
   assert.equal(client.watchOnly, false); assert.equal(client.exportOnly, true); assert.equal(worker.name, 'solana-locked-export');
-  assert.throws(() => documentFixture(t, { accounts: [], features: {} }, 'watch-only'), /WATCH_ONLY_WALLET/);
+  assert.throws(() => documentFixture(t, { accounts: [], features: {} }, 'watch-only'), /INVALID_INPUT/);
 });
 
 test('the watch-only Worker starts without ports and answers signing commands with a typed refusal', async t => {
@@ -273,7 +278,25 @@ test('the watch-only Worker starts without ports and answers signing commands wi
     assert.deepEqual(await run(name, [create]), ['WALLET_REQUIRED'], 'any other name keeps the narrowest mode');
 });
 
-const SIGNING_LABELS = /^(?:Connect|Review|Confirm|Cancel|Acknowledge|Save seller|Back up before)/;
+test('watch-only keeps the restore hold: an unacknowledged add blocks another import until a complete recheck', async t => {
+  const f = await fixture(t), bytes = success(await f.controller.dispatch({ type: 'backup.export' })).backupBytes;
+  f.controller.dispose();
+  const before = external(f), add = f.data.add, list = f.data.listProfileIds, w = watch(t, f);
+  let adds = 0, truncated = true;
+  f.data.add = async function (...args) { adds++; await add.apply(this, args); throw new VaultStorageError('UNAVAILABLE'); };
+  f.data.listProfileIds = async function () { return { ...await list.call(this), truncated }; };
+  const restore = () => w.send({ type: 'backup.restore', bytes: Uint8Array.from(bytes), sourcePassphrase: PASS, destinationPassphrase: WATCH });
+  const uncertain = await restore();
+  assert.equal(uncertain.ok, false); assert.equal(uncertain.snapshot.restoreUncertain, true); assert.equal(adds, 1);
+  assert.equal((await restore()).code, 'RESTORE_INVENTORY_REQUIRED');
+  assert.equal(success(await w.send({ type: 'status' })).snapshot.restoreUncertain, true, 'an incomplete list resolves nothing');
+  assert.equal((await restore()).code, 'RESTORE_INVENTORY_REQUIRED'); assert.equal(adds, 1);
+  truncated = false; const checked = success(await w.send({ type: 'status' })).snapshot;
+  assert.equal(checked.restoreUncertain, undefined); assert.equal(checked.profileIds.length, 2);
+  assert.deepEqual(external(f), before);
+});
+
+const SIGNING_LABELS = /^(?:Connect|Review|Confirm|Cancel|Acknowledge|Save seller|Back up before|Compose|Download|Verify backup)/;
 test('the watch-only view is labelled and offers no signing, funding, consent or migration control', async t => {
   const dropped = { id: 'dropped', action: 'fund', state: 'dropped', signature: 'synthetic', replacementOf: null };
   const ui = await mounted(t, { journalVersion: 1, intents: [dropped], manualRiskAcknowledged: false }, { watchOnly: true, trade: {
@@ -301,4 +324,66 @@ test('the wallet-connected view keeps every existing control and no watch-only l
   const ui = await mounted(t), text = words(ui.render());
   assert.doesNotMatch(text, /Watch-only mode/); assert.equal(ui.render().props['data-watch-only'], undefined);
   for (const label of ['Connect seller wallet', 'Review funding', 'Review release', 'Save seller funding proposal']) assert.ok(ui.button(label));
+});
+
+const byTestId = (ui, id) => nodes(ui.render(), n => n.props['data-testid'] === id);
+const reasons = (release, refund, payout) => ({ release, refund, payout });
+const FUNDED = { networkId: 'local-solana-fixture', genesisHash: 'fixture-genesis-hash', walletChain: 'solana:localnet', chainTimeSeconds: '1000',
+  deadlineSeconds: '9000', releaseMarginSeconds: '300', exitReasons: reasons('open', 'before-deadline', 'not-terminal') };
+const LOCKED = { phase: 'locked', profileId: null, trades: [], proposals: [], tradeCapacity: { used: 0, limit: 8 } };
+test('watch-only offers no proposal composer and no composed or pasted terms', async t => {
+  const ui = await mounted(t, {}, { watchOnly: true }), root = ui.render();
+  assert.doesNotMatch(words(root), /Compose a seller funding proposal|Save a seller funding proposal/);
+  assert.deepEqual(nodes(root, n => String(n.props.id ?? '').startsWith('solana-compose-') || n.props.id === 'solana-funding-proposal-json'), []);
+  assert.ok((await mounted(t)).button('Compose proposal'), 'the wallet view keeps it');
+});
+test('watch-only keeps the network identity, deadline timing and exit explanations readable without wallet steps', async t => {
+  const ui = await mounted(t, {}, { watchOnly: true, trade: FUNDED }), text = words(ui.render());
+  for (const shown of [/local-solana-fixture/, /fixture-genesis-hash/, /Wallet chainsolana:localnet/]) assert.match(text, shown);
+  assert.match(words(byTestId(ui, 'deadline-notes')), /Refund opens in ~8000 s .*Release stays open for ~7700 s/);
+  const notes = words(byTestId(ui, 'exit-notes'));
+  assert.match(notes, /Release is open to the seller\. It closes 300 s/); assert.match(notes, /Refund is closed until the deadline/);
+  assert.match(notes, /Separate payout is closed until the escrow has been released or refunded/);
+  assert.doesNotMatch(notes, /Connect the|Acknowledge the|Tick the box|Use the "Review/);
+  ui.changeTrade({ manualRiskAcknowledged: false }); assert.doesNotMatch(words(byTestId(ui, 'exit-notes')), /Acknowledge the/);
+  ui.changeTrade({ state: 'released', rentTopUpLamports: '1000', exitReasons: reasons('not-funded', 'not-funded', 'rent-shortfall') });
+  assert.match(words(byTestId(ui, 'exit-notes')), /needs a rent top-up of 1000 lamports/);
+  assert.doesNotMatch(words(byTestId(ui, 'exit-notes')), /your wallet|Set the maximum/, 'no step this mode cannot take');
+  assert.equal(nodes(ui.render(), n => n.type === 'input').length, 0, 'no top-up, receipt or consent input');
+});
+test('watch-only ignores a review, balance check or journal upgrade claimed by a snapshot', async t => {
+  const ui = await mounted(t, {}, { watchOnly: true, trade: { ...FUNDED, journalVersion: 1 } }), expiresAtMs = Date.now() + 20000;
+  ui.emit({ review: { id: REVIEW, action: 'fund', proposalId: proposalView.id, expiresAtMs, monotonicExpiresAtMs: expiresAtMs,
+    balanceCheck: { status: 'insufficient', balanceLamports: '1', requiredLamports: '2' }, fields: [{ label: 'Seller balance check', value: 'Warning: claimed' }] },
+  migrationReview: { id: REVIEW, expiresAtMs, binding: { ...proposalView.binding }, revision: 1, recordCount: 1, fromVersion: 1, toVersion: 2, requiresUpgradedReader: true } });
+  const root = ui.render();
+  assert.doesNotMatch(words(root), /Seller balance check|Review this exact transaction|Upgrade this journal|seconds left/);
+  assert.deepEqual(nodes(root, n => n.type === 'button').map(words).filter(label => SIGNING_LABELS.test(label)), []);
+  assert.equal(ui.button('Refresh finalized state').props.disabled, false, 'a claimed upgrade cannot block reading');
+});
+test('watch-only session notes describe the lock without telling the person to reconnect a wallet', async t => {
+  const ui = await mounted(t, {}, { watchOnly: true });
+  const [note] = byTestId(ui, 'session-lock-note'); assert.match(words(note), /tab is hidden and after 5 minutes without a command/);
+  assert.doesNotMatch(words(note), /reconnect your wallet|review/i);
+  ui.emit(LOCKED); const [notice] = byTestId(ui, 'auto-lock-notice');
+  assert.match(words(notice), /^Locked automatically .*unlock the profile and refresh finalized state/);
+  assert.doesNotMatch(words(notice), /reconnect your wallet|review/i);
+});
+test('watch-only create asks for the passphrase twice and the restore hold keeps the binding', async t => {
+  const ui = await mounted(t, {}, { watchOnly: true, snapshot: LOCKED });
+  const fields = nodes(ui.render(), n => n.type === 'input' && n.props.autoComplete === 'new-password'); assert.equal(fields.length, 2);
+  fields[0].props.onChange({ target: { value: WATCH } }); assert.equal(ui.button('Create recovery profile').props.disabled, true);
+  nodes(ui.render(), n => n.type === 'input' && n.props.autoComplete === 'new-password')[1].props.onChange({ target: { value: WATCH } });
+  ui.button('Create recovery profile').props.onClick(); await turn();
+  assert.equal(ui.calls.at(-1).type, 'profile.create'); assert.equal(ui.calls.at(-1).passphrase, WATCH);
+  ui.emit({ restoreUncertain: true });
+  const back = ui.button('Return to wallet selection'); assert.equal(back.props.disabled, true);
+  back.props.onClick(); assert.equal(ui.disposals(), 0, 'leaving would drop the unresolved restore hold');
+  ui.button('Recheck stored profiles').props.onClick(); await turn(); assert.equal(ui.calls.at(-1).type, 'status');
+});
+test('a refusal in watch-only reads as a sentence with its literal code', async t => {
+  const ui = await mounted(t, {}, { watchOnly: true }); ui.failNext('RPC_UNAVAILABLE');
+  ui.button('Refresh finalized state').props.onClick(); await turn();
+  const [alert] = nodes(ui.render(), n => n.props.role === 'alert' && n.props['data-error-code'] === 'RPC_UNAVAILABLE');
+  assert.match(words(alert), /The local validator did not answer/);
 });

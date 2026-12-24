@@ -771,6 +771,45 @@ test('D9 writes a permanent v2 marker in the same durable transition before wall
  }finally{close(env);}
 });
 
+test('a set-aside trade only lets its own never-marked approval be cancelled',async()=>{
+ const refuse=()=>({ok:false,error:{code:'INTEGRITY_FAILURE'}}),approval=fund({action:'approve',call:{to:ESCROW,data:NOOP,value:'0'}});
+ const reopen=async(env,isSetAside)=>{
+  env.life.dispose();env.journal.dispose();
+  env.journal=createLifecycleJournal({vault:env.vault,session:env.session,validateCanonical:refuse,isSetAside});
+  env.life=createEvmTxLifecycle({journal:env.journal,reader:env.chain.reader(),wallet:env.wallet.request,policy,retry});
+  await env.life.walletChanged({account:ACCOUNT,chainId:'31337',generation:1});
+ };
+ const cancel={state:'failed',hash:null,from:'prepared'};
+ const unsent=await setup();
+ try{
+  const {intentId}=val(await unsent.life.prepare(approval));
+  for(const known of [undefined,()=>false]){await reopen(unsent,known);err(await unsent.life.recover(),'INTEGRITY_FAILURE');}
+  assert.equal((await stored(unsent,intentId)).state,'prepared');
+  await reopen(unsent,()=>true);
+  err(await unsent.journal.markSending(intentId),'INTEGRITY_FAILURE');
+  err(await unsent.life.prepare({...approval,binding:{...binding,tradeId:'cd'.repeat(32)}}),'INTEGRITY_FAILURE');
+  assert.deepEqual(val(await unsent.life.recover()),[]);
+  const cancelled=await stored(unsent,intentId);
+  assert.deepEqual([cancelled.state,cancelled.sendMarkedAt,cancelled.submission.hash],['failed',null,null]);
+  assert.equal(unsent.wallet.sends,0);
+ }finally{close(unsent);}
+ // A value-moving preparation and a marked approval keep their record and their nonce.
+ const funding=await setup();
+ try{
+  const {intentId}=val(await funding.life.prepare(fund()));await reopen(funding,()=>true);
+  assert.deepEqual(val(await funding.life.recover()).map(intent=>intent.intentId),[intentId]);
+  err(await funding.journal.observe(intentId,cancel),'INTEGRITY_FAILURE');
+  assert.equal((await stored(funding,intentId)).state,'prepared');
+ }finally{close(funding);}
+ const marked=await setup();
+ try{
+  const {intentId}=val(await marked.life.prepare(approval));val(await marked.journal.markSending(intentId));await reopen(marked,()=>true);
+  err(await marked.journal.observe(intentId,cancel),'CONFLICT');
+  err(await marked.journal.observe(intentId,{state:'failed',hash:null}),'INTEGRITY_FAILURE');
+  assert.equal((await stored(marked,intentId)).state,'broadcast-unknown');
+ }finally{close(marked);}
+});
+
 test('D9 cancelled local approvals remain skippable after later funding and a restart beyond the scan window',async()=>{
  for(const [differentNonce,differentCalldata] of [[false,false],[false,true],[true,false],[true,true]]){
   const env=await setup();
