@@ -114,6 +114,17 @@ test('watch-only never cancels the profile\'s own unsigned intent; only the wall
   assert.deepEqual(states(reopened.snapshot.trades[0].intents), ['payout:cancelled', 'release:finalized']);
 });
 
+test('after expiry a restored unsigned intent is recorded as dropped while this profile\'s own stays prepared', async t => {
+  const f = await history(t, 'prepared'), bytes = success(await f.controller.dispatch({ type: 'backup.export' })).backupBytes;
+  f.controller.dispose(); const before = external(f), w = watch(t, f);
+  success(await w.send({ type: 'backup.restore', bytes, sourcePassphrase: PASS, destinationPassphrase: WATCH }));
+  f.env.cluster.advance(400);
+  assert.deepEqual(states(success(await w.send({ type: 'refresh' })).snapshot.trades[0].intents), ['payout:dropped', 'release:finalized']);
+  const own = success(await w.send({ type: 'profile.unlock', profileId: f.id, passphrase: PASS }));
+  assert.deepEqual(states(own.snapshot.trades[0].intents), f.expected);
+  assert.deepEqual(external(f), before);
+});
+
 test('a new watch-only profile imports a document for either role and follows its exits', async t => {
   for (const role of ['seller', 'buyer']) {
     const f = await fixture(t), w = watch(t, f), tradeId = f.recovery.termsHash; f.env.cluster.setEscrow();
@@ -302,12 +313,16 @@ test('the watch-only view is labelled and offers no signing, funding, consent or
   const ui = await mounted(t, { journalVersion: 1, intents: [dropped], manualRiskAcknowledged: false }, { watchOnly: true, trade: {
     journalVersion: 1, manualRiskAcknowledged: false, canRelease: true, canRefund: true, canPayout: true, rentTopUpLamports: '5',
     intents: [{ ...dropped, action: 'payout', canRebuild: true }],
-    exits: [{ exit: 'release', roles: ['seller'], open: true, reason: 'open' }, { exit: 'refund', roles: ['seller'], open: false, reason: 'before-deadline' }] } });
+    exits: [{ exit: 'release', roles: ['seller'], open: true, reason: 'open' }, { exit: 'refund', roles: ['seller'], open: false, reason: 'before-deadline' },
+      { exit: 'payout', roles: ['seller', 'buyer'], open: false, reason: 'not-terminal' }] } });
   assert.deepEqual(ui.created.map(args => args.slice(1)), [[null, 'watch-only']]);
   const root = ui.render(), text = words(root);
   assert.equal(root.props['data-watch-only'], 'true');
   assert.match(text, /Watch-only mode/); assert.match(text, /cannot sign, send, cancel or upgrade/);
-  assert.match(text, /release: open/); assert.match(text, /refund: closed \(before-deadline\)/);
+  assert.match(text, /release \(seller\): open/); assert.match(text, /refund \(seller\): closed \(before-deadline\)/);
+  assert.match(text, /payout \(seller or buyer\): closed \(not-terminal\)/);
+  assert.match(text, /An unsigned transaction created in this profile stays listed as prepared here\. A restored one may be recorded as dropped after it expires\./);
+  assert.match(text, /may save finalized, failed or dropped outcomes/);
   assert.match(text, /payout: dropped/); assert.match(text, /buyer sends fiat outside escrow and may lose it/);
   const buttons = nodes(root, n => n.type === 'button');
   assert.deepEqual(buttons.map(words).filter(label => SIGNING_LABELS.test(label)), []);
@@ -326,6 +341,12 @@ test('the wallet-connected view keeps every existing control and no watch-only l
   for (const label of ['Connect seller wallet', 'Review funding', 'Review release', 'Save seller funding proposal']) assert.ok(ui.button(label));
 });
 
+test('the locked-export panel points to wallet selection for both a wallet and watch-only', async t => {
+  const ui = await mounted(t, {}, { exportOnly: true, snapshot: LOCKED }), text = words(ui.render());
+  assert.match(text, /Return to wallet selection to open or restore a profile, with a wallet or watch-only\./);
+  assert.doesNotMatch(text, /Choose a wallet to open or restore/);
+  ui.button('Return to wallet selection').props.onClick(); assert.ok(ui.button('Open watch-only without a wallet'));
+});
 const byTestId = (ui, id) => nodes(ui.render(), n => n.props['data-testid'] === id);
 const reasons = (release, refund, payout) => ({ release, refund, payout });
 const FUNDED = { networkId: 'local-solana-fixture', genesisHash: 'fixture-genesis-hash', walletChain: 'solana:localnet', chainTimeSeconds: '1000',

@@ -41,7 +41,7 @@ async function mounted(t, initialProposal = {}, options = {}) {
       restored: false, intents: [], payoutBlockedBy: [], rentTopUpLamports: null, canRelease: false, canRefund: false, canPayout: false, ...options.trade }] };
   if (options.snapshot) snapshot = { ...snapshot, ...options.snapshot };
   const created = [];
-  const client = { exportOnly: false, watchOnly: options.watchOnly === true, snapshot: () => snapshot, subscribe(fn) { listener = fn; fn(snapshot); return () => {}; }, dispose() { disposals++; },
+  const client = { exportOnly: options.exportOnly === true, watchOnly: options.watchOnly === true, snapshot: () => snapshot, subscribe(fn) { listener = fn; fn(snapshot); return () => {}; }, dispose() { disposals++; },
     async request(command) {
       calls.push(command);
       if (forced) { const next = forced; forced = null; return next(); }
@@ -83,6 +83,7 @@ async function mounted(t, initialProposal = {}, options = {}) {
   const unmount = () => { if (live) { for (const effect of effects) effect.stop?.(); live = false; } };
   t.after(unmount); render();
   if (options.watchOnly) button('Open watch-only without a wallet').props.onClick();
+  else if (options.exportOnly) button('Export a locked backup without a wallet').props.onClick();
   else {
     nodes(render(), n => n.type === 'select' && n.props.id === 'solana-wallet-choice')[0].props.onChange({ target: { value: '1' } });
     button('Use selected wallet').props.onClick();

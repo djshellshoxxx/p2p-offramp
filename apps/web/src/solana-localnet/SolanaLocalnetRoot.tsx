@@ -442,11 +442,13 @@ export function SolanaLocalnetRoot() {
       <button type="button" onClick={() => void selectWallet(true)}>Export a locked backup without a wallet</button></section>}
     {watchOnly && <section aria-labelledby="solana-watch-only-title"><h2 id="solana-watch-only-title">Watch-only mode</h2>
       <p>No wallet is in use. This view cannot sign, send, cancel or upgrade anything. It can open or restore a profile,
-        import a recovery document, export backups and refresh finalized state. Opening, restoring or refreshing may save what the chain finalized in your encrypted profile.</p>
-      <p>An unsigned transaction stays listed as prepared here. To act on an escrow, lock the profile, return to wallet selection and use the matching wallet.</p>
+        import a recovery document, export backups and refresh finalized state. Opening, restoring, importing or refreshing
+        may save finalized, failed or dropped outcomes in your encrypted profile, and the recovery document of a proposal that was funded.</p>
+      <p>An unsigned transaction created in this profile stays listed as prepared here. A restored one may be recorded as dropped after it expires.
+        To act on an escrow, lock the profile, return to wallet selection and use the matching wallet.</p>
     </section>}
     {exportOnly && <section><h2>Locked backup export</h2>
-      <p>Only encrypted copies of profiles stored in this browser are available here. Choose a wallet to open or restore a profile.</p>
+      <p>Only encrypted copies of profiles stored in this browser are available here. Return to wallet selection to open or restore a profile, with a wallet or watch-only.</p>
       {!busy && !snapshot?.profileIds.length && !message && <p>No local profiles found.</p>}
       <button disabled={busy} onClick={() => {
         if (pendingRequest.current || !client.current?.exportOnly) return;
@@ -585,7 +587,7 @@ export function SolanaLocalnetRoot() {
       <p>Public file: original trade terms, wallet addresses and deployment identity. Keep an encrypted backup for your private profile and transaction journal.</p>
       {manualRisk(trade.id, trade.role, trade.manualRiskAcknowledged)}
       {watchOnly && <><h3>Exits at the last finalized check</h3>
-        {trade.exits?.length ? <ul>{trade.exits.map(exit => <li key={exit.exit}>{exit.exit}: {exit.open ? 'open' : `closed (${exit.reason})`}</li>)}</ul>
+        {trade.exits?.length ? <ul>{trade.exits.map(exit => <li key={exit.exit}>{exit.exit} ({exit.roles.join(' or ')}): {exit.open ? 'open' : `closed (${exit.reason})`}</li>)}</ul>
           : <p>Unavailable. Refresh finalized state to check again.</p>}</>}
       {!watchOnly && <>
       <button disabled={blocked || !trade.manualRiskAcknowledged} onClick={() => void request({ type: 'wallet.connect', tradeId: trade.id })}>Connect {trade.role} wallet</button>
