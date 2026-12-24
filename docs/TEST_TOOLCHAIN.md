@@ -33,7 +33,7 @@ Use this order in a new git worktree. Each step prevents a failure that looks un
    fixes in `packages/wallet/src/evm-execution.ts` and `scripts/verify-web-artifact.mjs`, Node
    22.24.0 gave 8 failures (7 wallet, 1 build-policy). With both fixes in place, Node 22.24.0
    passes the wallet suite (`node --test packages/wallet/test/*.test.mjs`: 287 pass, 0 fail,
-   1 skipped) and `npm run test:build-policy` (78/78). The wallet suite also passes on Node
+   1 skipped) and `npm run test:build-policy` (88/88). The wallet suite also passes on Node
    24.19.0 and 24.21.0. The full test suite was not run on Node 22, so the declared floor stays
    at 24 until it is.
 2. Full history: `check:docs` and `check:docs:bindings` need a full-history clone. Run
