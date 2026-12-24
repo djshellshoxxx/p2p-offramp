@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {keccak_256} from '@noble/hashes/sha3.js';
-import {EvmChainReader,MAX_RPC_READS,MAX_RUNTIME_CODE_BYTES} from '../src/reader.ts';
+import {EvmChainReader,MAX_ANCESTOR_WALK,MAX_RPC_READS,MAX_RUNTIME_CODE_BYTES} from '../src/reader.ts';
 import {decodeTrade} from '../../wallet/src/evm-escrow.ts';
 const hx = n => '0x'+n.repeat(64);
 const seller='0x'+'11'.repeat(20),buyer='0x'+'22'.repeat(20),contract='0x'+'33'.repeat(20),token='0x'+'44'.repeat(20),zero='0x'+'00'.repeat(20);
@@ -505,10 +505,11 @@ test('settlement evidence requires one coherent finalized execution, matching de
  const request={state:'released',hash:txhash,to:contract,data,creditData:'0x87654321',observed};
  const log={transactionHash:txhash,transactionIndex:'0x2',blockHash:finalized.hash,blockNumber:'0xa',removed:false,
    address:contract,data:'0x'+word(zero)+word(1000),topics:[hx('1')],logIndex:'0x4'};
- async function inspect({receipt,tx,changes,credit,priorFork,prior=observed,at=observed,expected=wanted,encoded=terminal,verb='released'}={}) {
+ async function inspect({receipt,tx,changes,credit,priorFork,parentHash,prior=observed,at=observed,expected=wanted,encoded=terminal,verb='released'}={}) {
   let readsAtNine = 0;
   const older = prior.height === '9' && priorFork !== 'late' ? {blockNumber:'0x9',blockHash:priorFork === 'hash' ? hx('9') : prior.hash} : {};
   const s=setup({options:{escrowLayouts:{[codehash]:'canonical-get-trade-v1'}},handle:i=>{
+   if(i.method==='eth_getBlockByNumber' && i.params[0]==='finalized') return {...finalized,parentHash:parentHash??prior.hash};
    if(i.method==='eth_getBlockByNumber' && i.params[0]==='0x9') return ++readsAtNine===1
      ? {number:'0x9',hash:prior.hash,timestamp:'0x5a'}
      : {number:'0x9',hash:older.blockHash,timestamp:priorFork==='time'?'0x5b':'0x5a'};
@@ -523,6 +524,8 @@ test('settlement evidence requires one coherent finalized execution, matching de
  assert.equal(valid.anchor.hash,observed.hash);assert.equal(valid.logs.length,1);
  const prior={...observed,height:'9',hash:hx('8'),timestampSeconds:'90'};
  ok(await inspect({prior}));
+ // The same self-consistent receipt, transaction and header at 0x9 are refused when H names another parent.
+ error(await inspect({prior,parentHash:hx('7')}),'INTEGRITY_FAILURE');
  for(const priorFork of ['hash','time','late']) error(await inspect({prior,priorFork}),'INTEGRITY_FAILURE');
  const expired=terminal.replace(word(2000),word(100));
  const refund=terminal.replace(word(2),word(3));
@@ -533,4 +536,100 @@ test('settlement evidence requires one coherent finalized execution, matching de
   {prior:{...observed,height:'20'}},{prior:{...observed,hash:hx('d')}},{at:{...observed,hash:hx('a')}},{at:{...observed,timestampSeconds:'99'}},{at:{...observed,height:'11'}},
   {credit:'0x0'},{expected:{...wanted,expirySeconds:'100'},encoded:expired},{verb:'refunded',encoded:refund},
  ])error(await inspect(patch),'INTEGRITY_FAILURE');
+});
+
+// ---------- S2: a receipt below the anchor is bound to H by a bounded parent-hash walk ----------
+const at=n=>`0x${n.toString(16)}`;
+const chainHash=(n,fork='')=>'0x'+Buffer.from(keccak_256(Buffer.from(`${fork}${n}`))).toString('hex');
+/** Linked headers 0..top; blocks at or above `forkFrom` belong to the named fork, below it both chains are shared. */
+function linkedChain(top,fork='',forkFrom=Infinity) {
+ const hashOf=n=>n===0?genesis.hash:chainHash(n,n>=forkFrom?fork:'');
+ return number=>{const n=Number(BigInt(number));return n>top?null:{number:at(n),hash:hashOf(n),parentHash:n?hashOf(n-1):hx('0'),timestamp:at(n+1)};};
+}
+/** The header source answers by number; receipt and transaction name `block` consistently. `header` can override one answer. */
+function walkSetup({top,height,chain=linkedChain(top),block=chain(at(height)),header,options}) {
+ return setup({options,handle:i=>{
+  if(i.method==='eth_getBlockByNumber'&&i.params[0]!=='0x0'){
+   const number=i.params[0]==='finalized'?at(top):i.params[0],changed=header?.(i.params[0],chain);
+   return changed===undefined?chain(number):changed;
+  }
+  if(i.method==='eth_getCode')return code;
+  if(i.method==='eth_getTransactionReceipt')return{...nativeReceipt,blockHash:block.hash,blockNumber:at(height)};
+  if(i.method==='eth_getTransactionByHash')return{...nativeTx,blockHash:block.hash,blockNumber:at(height)};
+ }});
+}
+const headerReads=calls=>calls.filter(x=>x.method==='eth_getBlockByNumber').map(x=>x.params[0]);
+
+test('S2: a receipt below the anchor is finalized only through parent hashes from H down to its block',async()=>{
+ const s=walkSetup({top:20,height:16});
+ try{
+  const result=ok(await s.reader.receipt(binding,expectedTx));
+  assert.deepEqual([result.kind,result.succeeded,result.anchor],['finalized',true,{height:'16',hash:chainHash(16)}]);
+  assert.deepEqual(headerReads(s.calls),['0x0','finalized','0x13','0x12','0x11','0x10','0x14'],'one ordered walk, then the anchor recheck');
+ }finally{s.reader.dispose();}
+ // On H's chain the header is authoritative: a receipt that names another block there is reorged, with success unknown.
+ const other=walkSetup({top:20,height:16,block:{hash:chainHash(16,'fork')}});
+ try{const result=ok(await other.reader.receipt(binding,expectedTx));assert.deepEqual([result.kind,result.succeeded],['reorged',null]);}finally{other.reader.dispose();}
+});
+
+test('S2: a fork backend with a consistent receipt, transaction and header below the anchor fails closed',async()=>{
+ const fork=linkedChain(20,'fork',15);
+ // The fork answers only the receipt height, then every height below the anchor.
+ for(const served of [n=>n==='0x10',n=>!['finalized','0x14'].includes(n)]){
+  const s=walkSetup({top:20,height:16,block:fork(at(16)),header:n=>served(n)?fork(n):undefined});
+  try{error(await s.reader.receipt(binding,expectedTx),'INTEGRITY_FAILURE');}finally{s.reader.dispose();}
+ }
+ // One backend of several answers a single intermediate height from the fork: the walk is refused, never repaired or retried.
+ for(const wrong of ['0x13','0x12','0x11']){
+  const s=walkSetup({top:20,height:16,header:n=>n===wrong?fork(n):undefined});
+  try{error(await s.reader.receipt(binding,expectedTx),'INTEGRITY_FAILURE');assert.equal(headerReads(s.calls).at(-1),wrong,'nothing runs after the broken link');}finally{s.reader.dispose();}
+ }
+});
+
+test('S2: missing, malformed or mislabelled links and a failed header read never complete the walk',async()=>{
+ let touched=0;
+ const without=b=>{const {parentHash:_parentHash,...rest}=b;return rest;};
+ const accessor=b=>Object.defineProperty(without(b),'parentHash',{enumerable:true,get(){touched++;return b.parentHash;}});
+ const cases=[
+  ['finalized',without],['finalized',accessor],['finalized',b=>({...b,parentHash:null})],['finalized',b=>({...b,parentHash:b.parentHash.toUpperCase()})],
+  ['0x12',()=>null],['0x12',without],['0x12',accessor],['0x12',b=>({...b,parentHash:'0x'})],['0x12',b=>({...b,number:'0x11'})],['0x10',()=>null],
+ ];
+ for(const [where,change] of cases){
+  const s=walkSetup({top:20,height:16,header:(n,chain)=>n===where?change(chain(n==='finalized'?'0x14':n)):undefined});
+  try{error(await s.reader.receipt(binding,expectedTx),'INTEGRITY_FAILURE');}finally{s.reader.dispose();}
+ }
+ assert.equal(touched,0,'link accessors are never run');
+ const down=walkSetup({top:20,height:16,header:n=>{if(n==='0x12')throw Error('SECRET https://rpc.invalid');}});
+ try{error(await down.reader.receipt(binding,expectedTx),'UNAVAILABLE');assert.equal(headerReads(down.calls).filter(n=>n==='0x12').length,1);}finally{down.reader.dispose();}
+ // The anchor is replaced during the walk: the recheck still refuses the result.
+ const moved=walkSetup({top:20,height:16,header:n=>n==='0x14'?linkedChain(20,'fork',20)(n):undefined});
+ try{error(await moved.reader.receipt(binding,expectedTx),'INTEGRITY_FAILURE');}finally{moved.reader.dispose();}
+});
+
+test('S2: the walk is bounded; a deeper receipt is unavailable before any ancestor read and has no fallback',async()=>{
+ const height=5,edge=walkSetup({top:height+MAX_ANCESTOR_WALK,height});
+ try{
+  assert.equal(ok(await edge.reader.receipt(binding,expectedTx)).kind,'finalized');
+  assert.equal(headerReads(edge.calls).length,MAX_ANCESTOR_WALK+3,'genesis, anchor, the walk and the recheck');
+ }finally{edge.reader.dispose();}
+ const over=walkSetup({top:height+MAX_ANCESTOR_WALK+1,height});
+ try{
+  error(await over.reader.receipt(binding,expectedTx),'UNAVAILABLE');
+  assert.deepEqual(headerReads(over.calls),['0x0','finalized'],'no height-only header lookup, no latest');
+ }finally{over.reader.dispose();}
+});
+
+test('S2: abort, dispose and timeout stop the walk between reads',async()=>{
+ for(const how of ['abort','dispose','timeout']){
+  let release;const s=walkSetup({top:20,height:16,options:how==='timeout'?{timeoutMs:50}:{},header:(n,chain)=>n==='0x12'?new Promise(resolve=>{release=()=>resolve(chain(n));}):undefined});
+  const controller=new AbortController(),pending=s.reader.receipt(binding,expectedTx,controller.signal);
+  try{
+   for(let spins=0;!release&&spins<1000;spins++)await new Promise(resolve=>setImmediate(resolve));
+   assert.ok(release,'the walk reached the held header');
+   if(how==='abort')controller.abort();if(how==='dispose')s.reader.dispose();
+   error(await pending,how==='timeout'?'TIMEOUT':'CANCELLED');
+   const before=s.calls.length;release();await new Promise(resolve=>setImmediate(resolve));
+   assert.equal(s.calls.length,before,'a late header issues no further read');
+  }finally{s.reader.dispose();}
+ }
 });

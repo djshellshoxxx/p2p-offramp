@@ -4,6 +4,8 @@ import { createCoreError, createOperationId } from '../../domain/index.ts';
 import { parseTradeBinding, type ChainObservation, type CoreErrorCode, type CoreResult, type DeploymentV1, type NetworkV1, type TradeBinding } from '../../schemas/index.ts';
 
 export const MAX_RPC_READS = 4;
+/** Most blocks a receipt may lie below the anchor. One header read per block; a deeper receipt is UNAVAILABLE. */
+export const MAX_ANCESTOR_WALK = 256;
 export const MAX_RUNTIME_CODE_BYTES = 24_576;
 export interface EvmReadRpc { request(input: { readonly method: string; readonly params?: readonly unknown[]; readonly signal?: AbortSignal }): Promise<unknown>; }
 export interface EvmRegistryView { network(id: string): NetworkV1 | null; deployment(networkId: string, deploymentId: string): DeploymentV1 | null; }
@@ -143,7 +145,9 @@ interface AnchoredBlock { readonly blockHash: string; readonly requireCanonical:
 /** `blockTag` is used only for the header recheck; every state read (`eth_getCode`, `eth_call`) carries `stateAt`.
  * A node or proxy that rejects the object form, or no longer has the block canonical, fails the read; there is no
  * fallback to block-number pinning, because a number can resolve to a different block on another backend. */
-interface Live { readonly network: NetworkV1; readonly deployment: DeploymentV1; readonly anchor: LiveAnchor; readonly blockTag: string; readonly stateAt: AnchoredBlock; }
+interface Live { readonly network: NetworkV1; readonly deployment: DeploymentV1; readonly anchor: LiveAnchor; readonly blockTag: string; readonly stateAt: AnchoredBlock;
+  /** `parentHash` of the same header response that named the anchor, checked only when a walk starts from it. */
+  readonly parentHash: unknown; }
 const anchoredBlock = (blockHash: string): AnchoredBlock => Object.freeze({ blockHash, requireCanonical: true as const });
 
 function snapshotLayouts(input: unknown): Readonly<Record<string, EscrowLayout>> | undefined {
@@ -204,13 +208,14 @@ export class EvmChainReader {
     if (quantity(await context.call('eth_chainId')).toString() !== network.chainIdentity) return fail('WRONG_CHAIN');
     const genesis = header(await context.call('eth_getBlockByNumber', ['0x0',false]));
     if (genesis.height !== 0n || genesis.hash !== network.genesisHash) return fail('WRONG_CHAIN');
-    const block = header(await context.call('eth_getBlockByNumber',['finalized',false]));
+    const finalized = await context.call('eth_getBlockByNumber',['finalized',false]);
+    const block = header(finalized), parentHash = optionalOwn(finalized,'parentHash');
     const blockTag = `0x${block.height.toString(16)}`, stateAt = anchoredBlock(block.hash);
     const code = await context.call('eth_getCode',[deployment.address,stateAt]);
     if (typeof code !== 'string' || code.length > 2 + MAX_RUNTIME_CODE_BYTES * 2 || !/^0x(?:[0-9a-f]{2})+$/.test(code)) return fail();
     const codeKeccak256 = hex(keccak_256(fromHex(code.slice(2))));
     if (codeKeccak256 !== deployment.runtime.keccak256) return fail();
-    return { network, deployment, blockTag, stateAt, anchor:Object.freeze({height:block.height.toString(),hash:block.hash,timestampSeconds:block.timestamp.toString(),codeKeccak256}) };
+    return { network, deployment, blockTag, stateAt, parentHash, anchor:Object.freeze({height:block.height.toString(),hash:block.hash,timestampSeconds:block.timestamp.toString(),codeKeccak256}) };
   }
   async #recheck(live: Live, context: Context): Promise<void> {
     const block = header(await context.call('eth_getBlockByNumber',[live.blockTag,false]));
@@ -245,6 +250,20 @@ export class EvmChainReader {
     const result = await this.read(binding,request,expected);
     return result.ok ? {ok:true,value:result.value.observation} : result;
   }
+  /** The header at `height` on the chain that ends in the anchor H: every block from H's parent down must carry the
+   * hash its child names. Any gap, mismatch or excess depth fails the read; no header is accepted by height alone. */
+  async #ancestor(context: Context, live: Live, height: bigint) {
+    const head = BigInt(live.anchor.height);
+    if (height >= head) return fail();
+    if (head - height > BigInt(MAX_ANCESTOR_WALK)) return fail('UNAVAILABLE');
+    let expected = hash(live.parentHash);
+    for (let number = head - 1n; ; number--) {
+      const raw = await context.call('eth_getBlockByNumber',[`0x${number.toString(16)}`,false]), block = header(raw);
+      if (block.height !== number || block.hash !== expected) return fail();
+      if (number === height) return block;
+      expected = hash(own(raw,'parentHash'));
+    }
+  }
   async #inclusion(context: Context, live: Live, transactionHash: string, from: string | null, to: string,
     expectedData: string, expectedValue: string, nonceExpected: string | undefined, detailed: boolean) {
     const receipt = await context.call('eth_getTransactionReceipt',[transactionHash]);
@@ -262,11 +281,12 @@ export class EvmChainReader {
     if (detail && (quantity(own(transaction,'transactionIndex')) !== detail.index ||
         quantity(own(transaction,'chainId')).toString() !== live.network.chainIdentity ||
         quantity(own(transaction,'gas')) < detail.gasUsed || quantity(own(transaction,'gasPrice')) !== detail.gasPrice)) return fail();
-    const canonical = header(await context.call('eth_getBlockByNumber',[`0x${height.toString(16)}`,false]));
-    if (canonical.height !== height) return fail();
-    // At the anchored height the validated anchor is the reference: a header for N from another backend that
-    // disagrees with H is refused, as the recheck would. Below N the header is still matched by height only.
-    if (height === BigInt(live.anchor.height) && canonical.hash !== live.anchor.hash) return fail();
+    // Below the anchored height the header must be an ancestor of H. At N it must be H itself, as in the recheck.
+    // Above N nothing is final yet: the header is matched by height only and can report no more than pending.
+    const head = BigInt(live.anchor.height);
+    const canonical = height < head ? await this.#ancestor(context,live,height)
+      : header(await context.call('eth_getBlockByNumber',[`0x${height.toString(16)}`,false]));
+    if (canonical.height !== height || height === head && canonical.hash !== live.anchor.hash) return fail();
     return { payer, blockHash, height, status, nonce, canonical, detail };
   }
   receipt(input: TradeBinding, expected: ExpectedEscrowTransaction, signal?: AbortSignal): Promise<CoreResult<ReceiptObservation>> {
