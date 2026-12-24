@@ -46,7 +46,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   program:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # Both independent validator gates wait through the contract's 1800-second refund minimum.
     timeout-minutes: 150
     env:
@@ -63,7 +63,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4, official ref checked 2026-10-24
         with:
-          node-version: '24'
+          node-version: '24.19.0'
           cache: npm
       - run: npm ci --ignore-scripts
       - name: Independent JavaScript vectors
@@ -125,11 +125,13 @@ jobs:
           df -h "$GITHUB_WORKSPACE" /tmp
           rm -rf contracts/solana/target/client-localnet contracts/solana/target/debug
           df -h "$GITHUB_WORKSPACE" /tmp
-      - name: Chromium for actual native browser composition
+      - name: Use the preinstalled runner Chrome
         id: solana-chrome
-        uses: browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce # Same pinned revision as the existing browser gate.
-        with:
-          chrome-version: stable
+        run: |
+          p=/opt/google/chrome/chrome
+          test -x "$p" || { echo "::error::Preinstalled Google Chrome is missing at $p"; exit 1; }
+          "$p" --version
+          echo "chrome-path=$p" >> "$GITHUB_OUTPUT"
       - name: Actual Worker encrypted Solana recovery and real-time refund
         timeout-minutes: 60
         env:

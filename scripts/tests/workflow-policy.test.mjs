@@ -1,7 +1,7 @@
 // CI rules for .github/workflows, enforced without any dependency.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 
 const root = new URL('../../', import.meta.url);
 const read = (path) => readFileSync(new URL(path, root), 'utf8');
@@ -79,6 +79,199 @@ function parseYaml(source) {
   if (peek()) fail('trailing content');
   return document;
 }
+
+const RUNNER = 'ubuntu-26.04';
+const NODE = '24.19.0';
+const TRIGGERS = ['push', 'pull_request', 'schedule', 'workflow_dispatch'];
+const FIRST_PARTY = /^actions\/[\w.-]+(\/[\w./-]+)?@[0-9a-f]{40}$/;
+const DOCS_CHECK = /check:(docs|governance|specs)|spec_audit\.py/;
+const MANUAL_MAIN = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'";
+// The only jobs allowed to hold write scopes. Neither may be reachable from a push or a pull request.
+const WRITE_JOBS = { 'openai-agents.yml/publish': ['contents', 'pull-requests'], 'pages-demo.yml/deploy': ['pages', 'id-token'] };
+// The one way a job may obtain a browser: the runner's own Chrome, failing the step when it is absent.
+const CHROME_STEP = `p=/opt/google/chrome/chrome
+test -x "$p" || { echo "::error::Preinstalled Google Chrome is missing at $p"; exit 1; }
+"$p" --version
+echo "chrome-path=$p" >> "$GITHUB_OUTPUT"
+`;
+
+function violations(file, doc) {
+  const found = [];
+  const report = (code, where = '') => found.push(where ? `${code} ${where}` : code);
+  const triggers = typeof doc.on === 'string' ? { [doc.on]: null } : Array.isArray(doc.on) ? Object.fromEntries(doc.on.map((name) => [name, null])) : doc.on ?? {};
+  const names = Object.keys(triggers);
+  const manualOnly = names.length === 1 && names[0] === 'workflow_dispatch';
+  for (const name of names) {
+    if (!TRIGGERS.includes(name)) report('UNREVIEWED_TRIGGER', name);
+    if (triggers[name]?.['paths-ignore']) report('PATHS_IGNORE', name);
+  }
+  if (JSON.stringify(doc.permissions) !== '{"contents":"read"}') report('TOP_PERMISSIONS');
+  let publishes = false;
+  for (const [id, job] of Object.entries(doc.jobs)) {
+    const timeout = job['timeout-minutes'];
+    if (!Number.isInteger(timeout) || timeout < 1 || timeout >= 360) report('TIMEOUT', id);
+    if (job['runs-on'] !== RUNNER) report('RUNNER', id);
+    if ('continue-on-error' in job) report('CONTINUE_ON_ERROR', id);
+    if ('uses' in job && !FIRST_PARTY.test(job.uses)) report('ACTION', id);
+    if ('permissions' in job) {
+      const scopes = typeof job.permissions === 'object' && job.permissions ? Object.entries(job.permissions) : [['*', job.permissions]];
+      const writes = scopes.filter(([, level]) => level !== 'read' && level !== 'none').map(([scope]) => scope);
+      if (writes.length) {
+        publishes = true;
+        const allowed = WRITE_JOBS[`${file}/${id}`] ?? [];
+        if (!writes.every((scope) => allowed.includes(scope))) report('WRITE_PERMISSION', id);
+        if (!manualOnly && job.if !== MANUAL_MAIN) report('WRITE_NOT_MANUAL', id);
+      }
+    }
+    const earlier = new Map();
+    for (const [index, step] of (job.steps ?? []).entries()) {
+      const where = `${id}/${index}`;
+      if ('continue-on-error' in step) report('CONTINUE_ON_ERROR', where);
+      const uses = step.uses ?? '';
+      if ('uses' in step && !FIRST_PARTY.test(uses)) report('ACTION', where);
+      if (uses.startsWith('actions/checkout@') && step.with?.['persist-credentials'] !== false) report('CHECKOUT_CREDENTIALS', where);
+      if (uses.startsWith('actions/setup-node@') && step.with?.['node-version'] !== NODE) report('NODE_PIN', where);
+      if (uses.startsWith('actions/cache') && /(^|\/)(target|node_modules|dist[\w-]*)(\/|$)/m.test(step.with?.path ?? '')) report('CACHED_BUILD_TREE', where);
+      for (const value of Object.values(step.env ?? {})) {
+        for (const [, source] of String(value).matchAll(/steps\.([\w-]+)\.outputs/g)) if (!earlier.has(source)) report('MISSING_STEP_OUTPUT', where);
+      }
+      const browser = step.env?.P2P_CHROMIUM;
+      if (browser !== undefined) {
+        const source = earlier.get(/^\$\{\{ steps\.([\w-]+)\.outputs\.chrome-path \}\}$/.exec(browser)?.[1]);
+        if (!source || 'if' in source || source.run !== CHROME_STEP) report('CHROME_NOT_CHECKED', where);
+      }
+      if (step.id) earlier.set(step.id, step);
+      if (DOCS_CHECK.test(step.run ?? '') && names.some((name) => triggers[name]?.paths)) report('FILTERED_DOCS_CHECK', where);
+    }
+  }
+  const concurrency = doc.concurrency;
+  // A publication is never cancelled half way; every other push or pull request run yields to a newer one.
+  if (publishes) { if (concurrency?.['cancel-in-progress'] !== false) report('PUBLISH_CANCELLABLE'); }
+  else if (names.includes('push') || names.includes('pull_request')) {
+    if (concurrency?.['cancel-in-progress'] !== true || !concurrency.group?.includes('${{ github.ref }}')) report('CANCEL_IN_PROGRESS');
+  }
+  return found;
+}
+
+const VALID = `name: Fixture
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: \${{ github.workflow }}-\${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  gate:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # pinned
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.19.0'
+          cache: npm
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/cache
+      - name: Use the preinstalled runner Chrome
+        id: chrome
+        run: |
+${CHROME_STEP.trimEnd().replace(/^/gm, '          ')}
+      - run: npm run test:browser
+        env:
+          P2P_CHROMIUM: \${{ steps.chrome.outputs.chrome-path }}
+      - run: npm run check:docs
+`;
+
+const changed = (from, to) => {
+  assert.ok(VALID.includes(from), `fixture lacks ${from}`);
+  return parseYaml(VALID.replace(from, () => to));
+};
+const codes = (doc, file = 'fixture.yml') => [...new Set(violations(file, doc).map((entry) => entry.split(' ')[0]))];
+
+test('the compliant fixture passes every rule', () => {
+  assert.deepEqual(violations('fixture.yml', parseYaml(VALID)), []);
+});
+
+test('each rule rejects a workflow that breaks only that rule', () => {
+  const cases = [
+    ['TIMEOUT', '    timeout-minutes: 10\n', ''],
+    ['TIMEOUT', 'timeout-minutes: 10', 'timeout-minutes: 360'],
+    ['RUNNER', 'runs-on: ubuntu-26.04', 'runs-on: ubuntu-latest'],
+    ['ACTION', 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262', 'actions/checkout@v4'],
+    ['ACTION', 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020', 'browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce'],
+    ['ACTION', 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262', './local-action'],
+    ['TOP_PERMISSIONS', 'permissions:\n  contents: read\n', ''],
+    ['TOP_PERMISSIONS', '  contents: read\n', '  contents: write\n'],
+    ['TOP_PERMISSIONS', '  contents: read\n', '  contents: read\n  packages: read\n'],
+    ['CHECKOUT_CREDENTIALS', 'persist-credentials: false', 'persist-credentials: true'],
+    ['CHECKOUT_CREDENTIALS', '        with:\n          persist-credentials: false\n', ''],
+    ['CHECKOUT_CREDENTIALS', 'persist-credentials: false', "persist-credentials: 'false'"],
+    ['CANCEL_IN_PROGRESS', 'cancel-in-progress: true', 'cancel-in-progress: false'],
+    ['CANCEL_IN_PROGRESS', '-${{ github.ref }}', ''],
+    ['CONTINUE_ON_ERROR', '    timeout-minutes: 10\n', '    timeout-minutes: 10\n    continue-on-error: true\n'],
+    ['CONTINUE_ON_ERROR', '      - run: npm run check:docs\n', '      - run: npm run check:docs\n        continue-on-error: false\n'],
+    ['NODE_PIN', "node-version: '24.19.0'", "node-version: '24'"],
+    ['CACHED_BUILD_TREE', '~/.cargo/registry/cache', 'contracts/solana/target'],
+    ['CHROME_NOT_CHECKED', 'test -x "$p" ||', 'true ||'],
+    ['CHROME_NOT_CHECKED', '        id: chrome\n', "        id: chrome\n        if: github.event_name == 'push'\n"],
+    ['MISSING_STEP_OUTPUT', '      - run: npm run check:docs\n', '      - run: npm run check:docs\n        env:\n          X: ${{ steps.absent.outputs.path }}\n'],
+    ['WRITE_PERMISSION', '    timeout-minutes: 10\n', '    timeout-minutes: 10\n    permissions:\n      contents: write\n'],
+    ['UNREVIEWED_TRIGGER', '  pull_request:\n', '  pull_request:\n  pull_request_target:\n'],
+    ['PATHS_IGNORE', '  pull_request:\n', "  pull_request:\n    paths-ignore:\n      - 'docs/**'\n"],
+    ['FILTERED_DOCS_CHECK', '  pull_request:\n', "  pull_request:\n    paths:\n      - 'apps/**'\n"],
+  ];
+  for (const [code, from, to] of cases) assert.ok(codes(changed(from, to)).includes(code), `${code} for ${JSON.stringify(to || from)}`);
+});
+
+test('write scopes stay limited to the named manual publication jobs', () => {
+  const job = (condition) => changed('    timeout-minutes: 10\n', `    timeout-minutes: 10\n${condition}    permissions:\n      pages: write\n`);
+  assert.deepEqual(codes(job(''), 'pages-demo.yml'), ['WRITE_PERMISSION', 'WRITE_NOT_MANUAL', 'PUBLISH_CANCELLABLE']);
+  const deploy = (condition, cancel) => parseYaml(VALID.replace('  gate:\n', '  deploy:\n').replace('cancel-in-progress: true', `cancel-in-progress: ${cancel}`)
+    .replace('    timeout-minutes: 10\n', () => `    timeout-minutes: 10\n${condition}    permissions:\n      pages: write\n`));
+  const manual = `    if: ${MANUAL_MAIN}\n`;
+  assert.deepEqual(violations('pages-demo.yml', deploy(manual, false)), []);
+  assert.deepEqual(codes(deploy(manual, true), 'pages-demo.yml'), ['PUBLISH_CANCELLABLE']);
+  assert.deepEqual(codes(deploy('', false), 'pages-demo.yml'), ['WRITE_NOT_MANUAL']);
+  assert.deepEqual(codes(deploy("    if: github.ref == 'refs/heads/main'\n", false), 'pages-demo.yml'), ['WRITE_NOT_MANUAL']);
+});
+
+test('YAML outside the understood subset is refused rather than read loosely', () => {
+  for (const source of ['jobs: &shared\n  a: 1', 'jobs: { a: 1 }', 'a: 1\na: 2', 'a:\n\tb: 1', 'a: one\n  two', 'a: >\n  folded', '"a": 1', 'a:\n- b', '---\na: 1', 'a: "x\\n"'])
+    assert.throws(() => parseYaml(source), /UNSUPPORTED_YAML/, JSON.stringify(source));
+});
+
+const workflows = readdirSync(new URL('.github/workflows/', root)).filter((name) => /\.ya?ml$/.test(name));
+
+test('every committed workflow satisfies the CI rules', () => {
+  assert.ok(workflows.includes('vault-foundation.yml') && workflows.includes('devcontainer.yml'), 'workflows not found');
+  assert.deepEqual(workflows.flatMap((name) => violations(name, workflow(name)).map((entry) => `${name}: ${entry}`)), []);
+});
+
+test('the container build cannot be skipped and still report success', () => {
+  const doc = workflow('devcontainer.yml'), job = doc.jobs.devcontainer;
+  assert.deepEqual(doc.on.push, { branches: ['main'] });
+  assert.ok(!('if' in job) && !('needs' in job));
+  const build = job.steps.find((step) => /^docker build /.test(step.run ?? ''));
+  assert.ok(build && !('if' in build), 'the image build step must run unconditionally');
+});
+
+test('the pinned Node release is the devcontainer release', () => {
+  assert.ok(read('scripts/lab/recipe.mjs').includes(`export const NODE_VERSION = 'v${NODE}';`));
+});
+
+test('the documentation job runs this policy unconditionally', () => {
+  assert.equal(JSON.parse(read('package.json')).scripts['test:workflow-policy'], 'node --test scripts/tests/workflow-policy.test.mjs');
+  const job = workflow('vault-foundation.yml').jobs['docs-tooling'];
+  assert.ok(!('if' in job));
+  assert.ok(job.steps.some((step) => step.run === 'npm run test:workflow-policy' && !('if' in step)));
+});
 
 test('the Solana job releases finished gate output between the two real-time gates', () => {
   const steps = workflow('solana-escrow.yml').jobs.program.steps;

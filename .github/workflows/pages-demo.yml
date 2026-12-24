@@ -35,7 +35,7 @@ concurrency:
 # deploy run only when the owner starts this workflow by hand on main.
 jobs:
   pages-demo-checks:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -43,18 +43,20 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: '24'
+          node-version: '24.19.0'
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run check:boundaries
       - run: npm run test:build-policy
       - name: Build the public offline demo
         run: npm run build:pages-demo
-      - name: Install Chromium
+      - name: Use the preinstalled runner Chrome
         id: chrome
-        uses: browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce
-        with:
-          chrome-version: stable
+        run: |
+          p=/opt/google/chrome/chrome
+          test -x "$p" || { echo "::error::Preinstalled Google Chrome is missing at $p"; exit 1; }
+          "$p" --version
+          echo "chrome-path=$p" >> "$GITHUB_OUTPUT"
       - name: Exercise the exact Pages artifact
         run: npm run test:pages-demo:browser -- --artifact apps/web/dist-pages-demo
         env:
@@ -72,7 +74,7 @@ jobs:
   deploy:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     needs: pages-demo-checks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
