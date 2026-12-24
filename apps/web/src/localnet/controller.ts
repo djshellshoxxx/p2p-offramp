@@ -879,28 +879,29 @@ export class LocalnetController {
   /**
    * Tell each buyer whose take of this withdrawn ad is still unanswered, using the existing term-less cancel. A take has no
    * terms, so nothing is tombstoned and no wallet or chain work happens. Offered and accepted sessions keep their own end
-   * rules. Best effort: one failed delivery never stops the rest. The result is one code for all takes, or null: ended here with
-   * an unconfirmed cancel, or else still open because the relay pool had no free socket to send with.
+   * rules. Best effort: one failed delivery never stops the rest. The result is one code for all takes, or null: some ended here
+   * with an unconfirmed cancel, some are still open because their cancel could not be sent, or both.
    */
-  async #cancelUnansweredTakes(ad: VerifiedAd): Promise<'NEGOTIATION_DELIVERY_UNKNOWN' | 'NEGOTIATION_STILL_OPEN' | null> {
+  async #cancelUnansweredTakes(ad: VerifiedAd): Promise<'NEGOTIATION_DELIVERY_UNKNOWN' | 'NEGOTIATION_STILL_OPEN' | 'NEGOTIATION_PARTLY_OPEN' | null> {
     const epoch = this.#epoch, address = adAddress(ad.author, ad.ad.orderId);
     const unanswered = (id: string): boolean => {
       const session = this.#exchange!.session(id);
       return session?.role === 'seller' && session.state === 'taken' && session.terms === null && session.ad === address;
     };
-    let delivered = true;
+    let delivered = true, open = false;
     for (const id of [...this.#sessionIds]) {
       if (!unanswered(id)) continue;
       // The previous publish holds its socket until the native close event. Ending is final here, so never end without a slot:
       // the rest of the takes stay open for the seller to end by hand.
       const free = await this.#pool!.publishSlot(this.#operation.signal); this.#guard(epoch);
       if (!unanswered(id)) continue;
-      if (!free) return delivered ? 'NEGOTIATION_STILL_OPEN' : 'NEGOTIATION_DELIVERY_UNKNOWN';
+      if (!free) { open = true; break; }
       const sent = await this.#exchange!.cancel(id, 'withdrawn', this.#secret!); this.#guard(epoch);
-      // Answered or expired meanwhile: nothing left to end.
-      if (!sent.ok) { if (sent.code !== 'OUT_OF_ORDER' && sent.code !== 'AD_EXPIRED') delivered = false; continue; }
+      // Answered or expired meanwhile: nothing left to end. Any other refusal ended nothing, so the take is still open.
+      if (!sent.ok) { if (sent.code !== 'OUT_OF_ORDER' && sent.code !== 'AD_EXPIRED') open = true; continue; }
       try { await this.#publish(sent.value); } catch { this.#guard(epoch); delivered = false; }
     }
+    if (open) return delivered ? 'NEGOTIATION_STILL_OPEN' : 'NEGOTIATION_PARTLY_OPEN';
     return delivered ? null : 'NEGOTIATION_DELIVERY_UNKNOWN';
   }
   async #publishEvent(event: NostrEvent): Promise<void> {

@@ -21,6 +21,9 @@ const TABLE = {
   ACCEPTANCE_REQUIRED: ['action', [/both wallets/i, /refresh/i]],
   FIAT_RECEIPT_CONFIRMATION_REQUIRED: ['action', [/bank account/i, /review release/i]],
   LOCKED: ['action', [/locked/i, /unlock/i, /reconnect your wallet/i, /refresh/i]],
+  NEGOTIATION_STILL_OPEN: ['action', [/offer was withdrawn/i, /still open/i, /have not been told/i, /Private negotiations/, /Cancel negotiation/]],
+  NEGOTIATION_PARTLY_OPEN: ['action', [/offer was withdrawn/i, /ended here/i, /did not confirm/i, /still open/i, /Private negotiations/, /Cancel negotiation/]],
+  NEGOTIATION_END_NOT_SENT: ['action', [/still open/i, /nothing was sent/i, /not been told/i, /Private negotiations/, /again/i]],
 };
 
 test('every mapped code has one specific notice with the tone and words a reader acts on', () => {
@@ -44,6 +47,13 @@ test('unknown-outcome codes never read as a plain refusal and never invite a rep
   }
   // Codes that mean "nothing was done yet" stay actionable instead of alarming.
   for (const code of Object.keys(TABLE).filter(code => !code.endsWith('_UNKNOWN'))) assert.equal(resultCopy(code).tone, 'action', code);
+});
+
+test('codes that leave a negotiation open never claim that every negotiation ended', () => {
+  for (const code of ['NEGOTIATION_STILL_OPEN', 'NEGOTIATION_END_NOT_SENT']) assert.doesNotMatch(resultCopy(code).text, /ended here|is final/i, code);
+  assert.match(resultCopy('NEGOTIATION_PARTLY_OPEN').text, /^The offer was withdrawn\. At least one negotiation ended here/);
+  // A manual end says nothing about an offer: either side may use it, and the offer may still be listed.
+  assert.doesNotMatch(resultCopy('NEGOTIATION_END_NOT_SENT').text, /withdrawn/i);
 });
 
 test('any other code falls back to the generic refusal text', () => {
