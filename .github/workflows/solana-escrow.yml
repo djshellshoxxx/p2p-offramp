@@ -118,6 +118,13 @@ jobs:
         env:
           SOLANA_LOCALNET_DIR: ${{ github.workspace }}/contracts/solana/target/client-localnet
         run: node --import ./scripts/test-support/register-tsx.mjs contracts/solana/localnet/client-run.mjs
+      # A validator ledger grows by gigabytes over a real-time refund wait, and the browser gate starts a second
+      # one on the same disk. Drop the finished gate's ledger and the host build output; target/deploy stays.
+      - name: Release disk held by finished gates
+        run: |
+          df -h "$GITHUB_WORKSPACE" /tmp
+          rm -rf contracts/solana/target/client-localnet contracts/solana/target/debug
+          df -h "$GITHUB_WORKSPACE" /tmp
       - name: Chromium for actual native browser composition
         id: solana-chrome
         uses: browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce # Same pinned revision as the existing browser gate.
