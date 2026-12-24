@@ -1049,6 +1049,12 @@ const definitions = {
     "requirementUnmet": "Not yet",
     "requirementUnknown": "Unknown",
     "requirementManual": "Seller checks",
+    "paidTitle": "If you already sent money",
+    "paidRecords": "Keep your bank or payment reference, the trade ID and any transaction hashes for this trade.",
+    "paidContact": "Contact the seller, and your bank or payment provider.",
+    "paidWithholding": "The seller can withhold release. If they do not release before the escrow expires, the crypto can be refunded only to the seller, even if you paid.",
+    "paidLimits": "Getting your money back is not guaranteed. There is no arbitration, and this app cannot verify, reverse or recover a bank payment.",
+    "paidNoSecond": "Never send a second payment for this trade.",
     "notAuthority": "This status is a summary for reading only. Funds move only through your wallet and the escrow contract, never because of this label."
   },
   "labels": {
@@ -1112,6 +1118,7 @@ for (const key of ['trade.receiptScope', 'trade.receiptCreditWarning', 'trade.re
 for (const key of ['trade.paymentSafetyReview', 'trade.paymentSafetyPayee', 'trade.paymentSafetyReceipt', 'trade.paymentSafetyReversal']) critical.add(key);
 for (const key of ['updates.consent', 'updates.recoveryRequired', 'updates.freshOrigin', 'updates.disabled', 'updates.acceptFailed']) critical.add(key);
 for (const key of ['guide.escrowLimits', 'guide.buyerRisk', 'guide.safetyReceipt', 'tradeSummary.priceRounded', 'tradeSummary.feesText', 'tradeStatus.paymentDoNotPay', 'tradeStatus.requirementBankReceipt', 'tradeStatus.nextCheckBankThenRelease', 'tradeStatus.nextDoNotPayContactSeller', 'tradeStatus.notAuthority', 'tradeStatus.nextTooLateToPay', 'tradeStatus.nextTooLateToFund', 'tradeStatus.nextCheckRefundReturnPayment', 'tradeStatus.stepStateNotChecked', 'tradeSummary.releaseUntilHelp']) critical.add(key);
+for (const key of ['tradeStatus.paidTitle', 'tradeStatus.paidRecords', 'tradeStatus.paidContact', 'tradeStatus.paidWithholding', 'tradeStatus.paidLimits', 'tradeStatus.paidNoSecond']) critical.add(key);
 for (const key of ['qr.intro', 'qr.chainScope', 'qr.fingerprintHelp', 'qr.unauthenticated', 'qr.inviteOpen', 'qr.confirmed', 'qr.compareHelp', 'qr.match']) critical.add(key);
 const groups: Record<string, Record<string, MessageEntry>> = Object.create(null), catalog: Record<string, MessageEntry> = Object.create(null);
 for (const group of Object.keys(definitions) as Group[]) {
