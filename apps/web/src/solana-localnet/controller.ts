@@ -67,7 +67,7 @@ type Review = (ReviewBase & { readonly kind: 'recovery'; readonly prepared: Prep
   | (ReviewBase & { readonly kind: 'funding'; readonly prepared: PreparedSolanaFunding; readonly owner: FundingWalletOwner });
 function fundingFields(view: ReturnType<typeof projectNativeFundingReview>): SolanaReview['fields'] {
   return [
-    ['Action', 'fund'], ['Network', view.network.id], ['Network genesis', view.network.genesisHash],
+    ['Action', 'fund'], ['Network', view.network.id], ['Network genesis', view.network.genesisHash], ['Wallet chain', 'solana:localnet'],
     ['Deployment', view.deployment.id], ['Immutable program', view.deployment.programId],
     ['ProgramData address', view.deployment.programDataAddress], ['ProgramData SHA-256', view.deployment.programDataSha256],
     ['Artifact SHA-256', view.deployment.artifactSha256], ['Deployment pin evidence', 'Supplied bound trade'],
@@ -279,6 +279,7 @@ export class SolanaRecoveryController {
         exits.value.exits.some(e => e.exit === name && e.roles.includes(trade.role) &&
           (e.open || name === 'payout' && e.reason === 'rent-shortfall' && topUp !== null));
       return { id: d.termsHash, role: trade.role, seller: d.roles.seller, buyer: d.roles.buyer, amountBaseUnits: d.terms.amountBaseUnits,
+        networkId: d.network.networkId, genesisHash: d.network.genesisHash, walletChain: 'solana:localnet',
         deadlineSeconds: d.terms.escrowExpirySeconds, escrow: d.escrow.address, state: fresh && s?.escrow ? s.escrow.state : 'unverified',
         paidOut: fresh && s?.escrow?.paidOut === true, chainTimeSeconds: fresh ? s!.live.timestampSeconds : null, restored: trade.restored,
         manualRiskAcknowledged, journalVersion: this.#journals.get(bindingId(trade.bound.binding))?.version ?? null,
@@ -634,12 +635,16 @@ export class SolanaRecoveryController {
       throw error;
     }
     const fields = [
-      ['Action', command.action], ['Network genesis', trade.document.network.genesisHash], ['Immutable program', prepared.programId],
+      ['Action', command.action], ['Network', trade.document.network.networkId], ['Network genesis', trade.document.network.genesisHash],
+      ['Wallet chain', 'solana:localnet'], ['Signing wallet', wallet.address],
+      ['Deployment', trade.document.network.deploymentId], ['Immutable program', prepared.programId],
       ['ProgramData SHA-256', trade.document.network.programDataSha256], ['Escrow', prepared.escrow], ['Terms SHA-256', trade.document.termsHash],
       ['Seller', trade.document.roles.seller], ['Buyer', trade.document.roles.buyer], ['Principal (lamports)', trade.document.terms.amountBaseUnits],
       ['Deadline (chain seconds)', trade.document.terms.escrowExpirySeconds], ['Fee payer', prepared.feePayer], ['Recent blockhash', prepared.blockhash],
       ['Last valid block height', prepared.lastValidBlockHeight], ['Message (base64)', prepared.message],
       ['Rent top-up (lamports)', prepared.shape.action === 'payout' ? prepared.shape.rentTopUpLamports ?? '0' : '0'],
+      // No fee quote is fetched here; the wallet shows its own fee. Never present an estimate as known.
+      ['Network fee (lamports)', 'Unknown'], ['Total debit (lamports)', 'Unknown'],
       ['Settlement', command.action === 'payout' ? 'Separate payout to the original recipient' : 'State change only; payout requires another review'],
     ].map(([label, value]) => ({ label: label!, value: value! }));
     const publicReview: SolanaReview = { id: randomId(), action: command.action, ...this.#reviewDeadlines(), fields,

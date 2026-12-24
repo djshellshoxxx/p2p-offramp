@@ -48,6 +48,8 @@ export type SolanaReview = (SolanaReviewBase & { readonly action: RecoveryAction
 export interface SolanaTradeView {
   readonly id: string; readonly role: 'seller' | 'buyer'; readonly seller: string; readonly buyer: string;
   readonly amountBaseUnits: string; readonly deadlineSeconds: string; readonly escrow: string;
+  /** Display-only cluster identity from the verified recovery document, shown before any wallet prompt. */
+  readonly networkId: string; readonly genesisHash: string; readonly walletChain: 'solana:localnet';
   readonly state: 'unverified' | 'funded' | 'released' | 'refunded'; readonly paidOut: boolean;
   readonly chainTimeSeconds: string | null; readonly restored: boolean;
   readonly manualRiskAcknowledged: boolean;

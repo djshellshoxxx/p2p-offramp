@@ -36,6 +36,7 @@ test('original funding review sends once and only finalized escrow adds recovery
   assert.equal(fields['Acceptance deadline (chain seconds)'], f.env.terms.acceptBeforeSeconds);
   assert.equal(fields['Escrow expiry (chain seconds)'], f.env.terms.escrowExpirySeconds);
   for (const label of ['Network fee (lamports)', 'Escrow rent (lamports)', 'Total debit (lamports)']) assert.equal(fields[label], 'Unknown');
+  assert.equal(fields['Wallet chain'], review.walletRequest.chain); assert.equal(review.walletRequest.chain, 'solana:localnet');
   assert.equal(fields['Peer acceptance'], 'Not established');
   assert.equal((await records(f)).intents[0].message, fields['Message (base64)']); assert.equal(f.env.cluster.sent.length, 0);
   success(await f.confirm(review)); assert.equal(f.env.cluster.sent.length, 1); assert.equal(f.env.walletFake.calls.sign.length, 1);
