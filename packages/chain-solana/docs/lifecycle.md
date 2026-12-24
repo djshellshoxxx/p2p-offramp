@@ -112,7 +112,7 @@ CAS against the trade's journal revision.
 | fund | seller | escrow absent; funding window open at `t` and `t + submitMargin` | `fund_native` or `fund_spl` |
 | release | seller | `Funded`; `t + releaseMargin < deadline` | `release` |
 | refund | seller | `Funded`; `t >= deadline` | `refund` |
-| payout | seller or buyer | `Released`/`Refunded`, unpaid, native rent known, vault not frozen | `[CreateIdempotent]? [Transfer top-up]? payout_*` |
+| payout | seller or buyer | `Released`/`Refunded`, unpaid, native rent known, native recipient can be credited, vault not frozen | `[CreateIdempotent]? [Transfer top-up]? payout_*` |
 
 The SPL payout prepends `CreateIdempotent` for the recipient's canonical ATA (payer funds it). A native payout
 prepends a System transfer of exactly the reader-reported rent shortfall when one exists, only up to the caller's
@@ -120,6 +120,25 @@ prepends a System transfer of exactly the reader-reported rent shortfall when on
 even if the escrow has surplus lamports or the caller supplies a large top-up limit. No intent is prepared and no
 wallet signature or send is requested. Prepared reviews recheck the same condition before signing and before
 physical send. Release and refund remain state-only actions and do not depend on payout rent readiness.
+
+A native payout credits exactly the principal. If the stored recipient (buyer after release, seller after refund)
+would then hold less than its rent-exempt minimum, or is executable, the transaction would fail on chain. The client
+therefore plans every native payout from `readPayout`, which reads the recipient and the Rent sysvar in the same
+finalized `getMultipleAccounts` as the escrow. `prepare`, `payout`, the recheck before signing and the recheck after
+signing all refuse with `LIMIT_EXCEEDED`; `solanaPayoutBlock(result.error)` returns the typed reason:
+`recipient-rent-shortfall` (recipient, exact missing lamports, minimum) or `recipient-executable`. A refusal at
+preparation writes no intent. A refusal before signing cancels the unsigned intent. A refusal after signing keeps the
+`signed` record, without a marker or send, until expiry is proven. When the escrow itself is short of rent, the reader
+reports only that, so the client reads the recipient separately before accepting the top-up.
+
+- No recipient top-up instruction exists: message bytes and stored records are unchanged. Someone has to fund that
+  wallet first. An empty wallet needs a transfer of at least the whole minimum, because a smaller transfer would fail
+  the same rent rule. After that, a new explicit payout can succeed.
+- A failed recipient read refuses the payout only. Release and refund never read a recipient.
+- The check is a finalized observation, not a guarantee: the recipient can still change before the payout lands. It
+  also leaves out the network fee and any escrow top-up paid by the recipient's own wallet when that is the fee payer.
+- `client.payoutRecipients(trade)` gives the same answer for both parties at any time, including before funding. It is
+  advice and gates nothing. `buildRecoveryMessage` does not run this check; see the package README.
 
 `recoveryExits` reports `rent-shortfall` and `rent-unknown` as closed payout exits; a completed payout still reports
 `paid-out`. A known shortfall can be addressed by an explicit `buildRecoveryMessage` top-up within the caller's
@@ -144,6 +163,7 @@ const client = createSolanaEscrowClient({
 client.bind(binding, terms) -> BoundSolanaTrade
 client.connect(trade, 'seller' | 'buyer')       // explicit user-triggered standard:connect; account must be the role key
 client.read(trade)                              // finalized snapshot
+client.payoutRecipients(trade)                  // native: can each recipient be credited now? advice only
 client.prepare(trade, session, action, extra)   // prepare without signing (`prepared`)
 client.confirm(prepared, session)               // sign and broadcast once
 client.cancel(prepared)                         // local cancel while still unsigned (`prepared`)

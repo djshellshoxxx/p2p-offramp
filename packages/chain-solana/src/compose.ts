@@ -20,7 +20,9 @@
  * cancellation/disposal.
  */
 import { createCoreError, createOperationId, type SolanaTermsInput } from '../../domain/index.ts';
-import { parseIntentId, type CoreErrorCode, type CoreResult, type TradeBinding } from '../../schemas/index.ts';
+import {
+  parseIntentId, type CoreError, type CoreErrorCode, type CoreResult, type TradeBinding,
+} from '../../schemas/index.ts';
 import { bindSolanaTrade, isBoundSolanaTrade, type BoundSolanaTrade, type SolanaRegistryView } from './bind.ts';
 import { canonicalKey, decimalU64, fail, SolanaFailure } from './codec.ts';
 import { checkJournalObservation, effectVisible, exactData, isTerminal, type SolanaIntentRecord } from './intent.ts';
@@ -31,8 +33,9 @@ import {
 } from './journal.ts';
 import { encodeBase64 } from './message.ts';
 import {
-  compilePlan, parseMargins, planFund, planPayout, planRefund, planRelease, readTrustedSnapshot, type FundOptions,
-  type PayoutOptions, type PlanShape, type SolanaMargins, type SolanaMessagePlan,
+  compilePlan, parseMargins, planFund, planPayout, planRefund, planRelease, readNativePayout, readTrustedSnapshot,
+  type FundOptions, type PayoutOptions, type PlanShape, type SolanaAction, type SolanaMargins, type SolanaMessagePlan,
+  type SolanaPayoutRecipientBlock,
 } from './plan.ts';
 import { SolanaChainReader, type SolanaEscrowSnapshot, type SolanaReadRpc } from './reader.ts';
 import type { SolanaFreezeAuthorityPermit } from './policy.ts';
@@ -77,6 +80,10 @@ export interface PreparedSolanaAction {
   readonly message: string; readonly blockhash: string; readonly lastValidBlockHeight: string;
   readonly shape: Readonly<PlanShape>;
 }
+/** Whether the buyer (after a release) and the seller (after a refund) could be credited with the principal now. */
+export interface SolanaPayoutRecipients {
+  readonly buyer: SolanaPayoutRecipientBlock | null; readonly seller: SolanaPayoutRecipientBlock | null;
+}
 /** Native funding review; the existing exit-only action type and prepare entry remain unchanged. */
 export interface PreparedSolanaFunding extends Omit<PreparedSolanaAction,
   'action' | 'role' | 'expectedEscrowState' | 'shape'> {
@@ -99,7 +106,16 @@ export interface SolanaEscrowClient {
   bind(binding: TradeBinding, terms: SolanaTermsInput): CoreResult<BoundSolanaTrade>;
   connect(trade: BoundSolanaTrade, role: SolanaWalletSession['role']): Promise<CoreResult<SolanaWalletSession>>;
   read(trade: BoundSolanaTrade): Promise<CoreResult<SolanaEscrowSnapshot>>;
-  /** Exit actions only. Persists an exact-message review; never signs or sends. */
+  /**
+   * Advice from one finalized read, also before funding; native trades only. It never opens or closes an action:
+   * funding, release and refund ignore it, and a payout re-reads the stored recipient itself.
+   */
+  payoutRecipients(trade: BoundSolanaTrade): Promise<CoreResult<SolanaPayoutRecipients>>;
+  /**
+   * Exit actions only. Persists an exact-message review; never signs or sends. A native payout here, in `payout`
+   * and at both rechecks of `confirm` is refused with `LIMIT_EXCEEDED` when the stored recipient cannot be
+   * credited; `solanaPayoutBlock(result.error)` then gives the reason and exact shortfall.
+   */
   prepare(trade: BoundSolanaTrade, session: SolanaWalletSession, action: PreparedSolanaActionKind,
     options?: PayoutOptions & RebuildOption): Promise<CoreResult<PreparedSolanaAction>>;
   /** Explicit native funding review. Persists exact bytes with no wallet prompt or broadcast. */
@@ -137,6 +153,20 @@ const failure = (code: CoreErrorCode): CoreResult<never> =>
 const value = <T>(result: CoreResult<T>): T => result.ok ? result.value : fail(result.error.code);
 const codeOf = (error: unknown): CoreErrorCode => error instanceof UncertainWrite ? 'UNAVAILABLE'
   : error instanceof SolanaFailure ? error.code : 'UNAVAILABLE';
+/** Kept beside the fixed public error, whose shape stays unchanged. */
+const PAYOUT_BLOCKS = new WeakMap<object, SolanaPayoutRecipientBlock>();
+class PayoutRecipientRefusal extends SolanaFailure {
+  readonly block: SolanaPayoutRecipientBlock;
+  constructor(block: SolanaPayoutRecipientBlock) { super('LIMIT_EXCEEDED'); this.block = block; }
+}
+/** The recipient reason of a payout this module refused, or null for every other error (copies included). */
+export const solanaPayoutBlock = (error: CoreError): SolanaPayoutRecipientBlock | null =>
+  PAYOUT_BLOCKS.get(error) ?? null;
+function failed(error: unknown): CoreResult<never> {
+  const result = failure(codeOf(error));
+  if (!result.ok && error instanceof PayoutRecipientRefusal) PAYOUT_BLOCKS.set(result.error, error.block);
+  return result;
+}
 const isLocalPreMarker = (record: SolanaIntentRecord, profile: string) =>
   (record.state === 'prepared' || record.state === 'signed') && record.sendMarkedAt === null &&
   record.originProfileId === profile;
@@ -144,7 +174,10 @@ const isLocalUnsigned = (record: SolanaIntentRecord, profile: string) =>
   record.state === 'prepared' && record.signature === null && record.sendMarkedAt === null &&
   record.originProfileId === profile;
 
-type Planner = (snapshot: SolanaEscrowSnapshot) => CoreResult<SolanaMessagePlan>;
+interface Planner {
+  readonly action: SolanaAction;
+  readonly plan: (snapshot: SolanaEscrowSnapshot) => CoreResult<SolanaMessagePlan>;
+}
 interface Preparation {
   readonly trade: BoundSolanaTrade; readonly session: SolanaWalletSession; readonly stored: Stored;
   readonly plan: Planner; readonly context: SolanaSubmitContext; readonly epoch: number;
@@ -251,17 +284,31 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
     const key = tradeKey(trade);
     const run = (locks.get(key) ?? Promise.resolve()).then(async (): Promise<CoreResult<T>> => {
       if (disposed) return failure('CANCELLED');
-      try { return { ok: true, value: await work() }; } catch (error) { return failure(codeOf(error)); }
+      try { return { ok: true, value: await work() }; } catch (error) { return failed(error); }
     });
     locks.set(key, run.then(() => undefined));
     return run;
   }
   const request = () => ({ generation: 0, requestSequence: ++sequence, signal: new AbortController().signal });
+  const checkRecords = (records: readonly SolanaIntentRecord[], snapshot: SolanaEscrowSnapshot) =>
+    checkJournalObservation(records, snapshot.live.height, snapshot.escrow?.state ?? 'absent',
+      snapshot.escrow?.paidOut ?? false);
   const read = async (trade: BoundSolanaTrade, records?: readonly SolanaIntentRecord[]) => {
     const snapshot = value(await readTrustedSnapshot(reader, trade, request()));
-    if (records) checkJournalObservation(records, snapshot.live.height, snapshot.escrow?.state ?? 'absent',
-      snapshot.escrow?.paidOut ?? false);
+    if (records) checkRecords(records, snapshot);
     return snapshot;
+  };
+  /** A plan against a fresh read. Only a native payout also reads its recipient; no other action depends on it. */
+  const planFresh = async (trade: BoundSolanaTrade, planner: Planner, records?: readonly SolanaIntentRecord[]) => {
+    if (planner.action !== 'payout' || trade.terms.assetKind !== 'native') {
+      return value(planner.plan(await read(trade, records)));
+    }
+    const { snapshot, buyer, seller } = await readNativePayout(reader, trade, request);
+    if (records) checkRecords(records, snapshot);
+    const planned = value(planner.plan(snapshot));
+    const block = planned.expectedEscrowState === 'released' ? buyer : seller;
+    if (block !== null) throw new PayoutRecipientRefusal(block);
+    return planned;
   };
 
   function storedFrom(loaded: LoadedIntents, record: SolanaIntentRecord, revision = loaded.revision): Stored {
@@ -334,7 +381,7 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
       if (authorityEpoch(trade) !== epoch) fail('CANCELLED');
       checkSession(trade, session);
     } };
-    const planned = value(plan(await read(trade)));
+    const planned = await planFresh(trade, plan);
     active.assertActive();
     if (planned.role !== session.role || planned.feePayer !== session.address) return fail('UNAUTHORIZED');
     const stored = await prepareIntent(active, trade, planned, replacement);
@@ -344,11 +391,13 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
 
   function directAction<T extends RebuildOption>(
     trade: BoundSolanaTrade, session: SolanaWalletSession, extra: T, capture: (input: T) => Readonly<T>,
+    action: SolanaAction,
     plan: (snapshot: SolanaEscrowSnapshot, options: Readonly<T>) => CoreResult<SolanaMessagePlan>,
   ): Promise<CoreResult<SolanaSubmission>> {
     try {
       const captured = capture(extra);
-      return serialized(trade, () => act(trade, session, captured.rebuildOf, snapshot => plan(snapshot, captured)));
+      return serialized(trade, () => act(trade, session, captured.rebuildOf,
+        { action, plan: snapshot => plan(snapshot, captured) }));
     } catch (error) { return Promise.resolve(failure(codeOf(error))); }
   }
 
@@ -374,11 +423,12 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
       if (preparation?.revoked) fail('CANCELLED');
       checkSession(trade, session);
     } };
-    const plan: Planner = snapshot => action === 'fund' ? planFund(trade, snapshot, session.role, margins, extra)
+    const plan: Planner = { action, plan: snapshot => action === 'fund'
+      ? planFund(trade, snapshot, session.role, margins, extra)
       : action === 'release' ? planRelease(trade, snapshot, session.role, margins)
       : action === 'refund' ? planRefund(trade, snapshot, session.role, margins)
-        : planPayout(trade, snapshot, session.role, extra);
-    const planned = value(plan(await read(trade)));
+        : planPayout(trade, snapshot, session.role, extra) };
+    const planned = await planFresh(trade, plan);
     active.assertActive?.();
     if (planned.role !== session.role || planned.feePayer !== session.address) return fail('UNAUTHORIZED');
     const stored = await prepareIntent(active, trade, planned, extra.rebuildOf ?? null);
@@ -406,7 +456,7 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
         !samePreparation(record, preparation.stored.record)) return fail('INTEGRITY_FAILURE');
     if (record.state !== stored.record.state || record.signature !== stored.record.signature ||
         !isLocalPreMarker(record, preparation.stored.record.originProfileId)) return fail('CONFLICT');
-    const planned = value(preparation.plan(await read(trade, loaded.records)));
+    const planned = await planFresh(trade, preparation.plan, loaded.records);
     active.assertActive?.();
     if (planned.role !== record.role || planned.feePayer !== record.feePayer ||
         planned.action !== record.action || planned.expectedEscrowState !== record.expectedEscrowState ||
@@ -542,6 +592,10 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
     },
     read: (trade: BoundSolanaTrade) => serialized(trade, async () =>
       read(trade, (await loadIntents(journal, trade)).records)),
+    payoutRecipients: (trade: BoundSolanaTrade) => serialized(trade, async () => {
+      const { buyer, seller } = await readNativePayout(reader, trade, request);
+      return Object.freeze({ buyer, seller });
+    }),
     prepare: (trade: BoundSolanaTrade, session: SolanaWalletSession, action: PreparedSolanaActionKind,
       extra: PayoutOptions & RebuildOption = {}) => {
       try {
@@ -561,16 +615,16 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
     },
     confirm, cancel,
     fund: (trade: BoundSolanaTrade, session: SolanaWalletSession, extra: FundOptions & RebuildOption = {}) =>
-      directAction(trade, session, extra, fundingOptions,
+      directAction(trade, session, extra, fundingOptions, 'fund',
         (snapshot, captured) => planFund(trade, snapshot, session.role, margins, captured)),
     release: (trade: BoundSolanaTrade, session: SolanaWalletSession, extra: RebuildOption = {}) =>
-      directAction(trade, session, extra, captureRebuildOption,
+      directAction(trade, session, extra, captureRebuildOption, 'release',
         snapshot => planRelease(trade, snapshot, session.role, margins)),
     refund: (trade: BoundSolanaTrade, session: SolanaWalletSession, extra: RebuildOption = {}) =>
-      directAction(trade, session, extra, captureRebuildOption,
+      directAction(trade, session, extra, captureRebuildOption, 'refund',
         snapshot => planRefund(trade, snapshot, session.role, margins)),
     payout: (trade: BoundSolanaTrade, session: SolanaWalletSession, extra: PayoutOptions & RebuildOption = {}) =>
-      directAction(trade, session, extra, reviewOptions,
+      directAction(trade, session, extra, reviewOptions, 'payout',
         (snapshot, captured) => planPayout(trade, snapshot, session.role, captured)),
     reconcile: (trade: BoundSolanaTrade) => serialized(trade, () => reconcileAll(trade)),
     recover: (trade: BoundSolanaTrade) => serialized(trade, async () => {
