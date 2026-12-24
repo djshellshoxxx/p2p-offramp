@@ -24,6 +24,8 @@ export type LocalnetCommand =
   | { readonly type: 'ad.withdraw'; readonly adKey: string; readonly eventId: string }
   | { readonly type: 'session.select'; readonly sessionId: string }
   | { readonly type: 'session.cancel' | 'session.reject'; readonly sessionId: string; readonly endId: string; readonly tradeId: string | null }
+  /** Republishes the identical, already signed envelope of one unacknowledged message. Never signs, rebuilds or repeats itself. */
+  | { readonly type: 'delivery.retry'; readonly sessionId: string; readonly rumorId: string }
   | { readonly type: 'receipt.check'; readonly tradeId: string; readonly hash: string }
   | { readonly type: 'approval.recover'; readonly tradeId: string; readonly intentId: string; readonly hash: string }
   | { readonly type: 'trade.resume'; readonly tradeId: string }
@@ -63,6 +65,8 @@ export interface LocalnetSessionView {
   /** Bound to one explicit selection. Repeated takes can reuse a session ID. */
   readonly endId: string | null;
   readonly buyerAddress: string; readonly tradeId: string | null;
+  /** The latest message of this negotiation that no relay acknowledged. Memory only: a lock or reload clears it. */
+  readonly deliveryPending: { readonly rumorId: string; readonly retriesLeft: number } | null;
 }
 export interface LocalnetSettlement {
   readonly state: 'released' | 'refunded'; readonly recipient: string; readonly deferred: boolean;
