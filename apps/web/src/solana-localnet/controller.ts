@@ -11,7 +11,7 @@ import { parseSolanaFundingProposal, createSolanaFundingProposalRecord, decodeSo
 import { completeSolanaProposal, draftSolanaProposal, type ComposedSolanaProposal } from './proposal-composer.ts';
 import { riskKey, riskRecord, riskRecordId, validRiskRecord } from './manual-risk.ts';
 import type { SolanaLocalnetConfig } from './config.ts';
-import type { SolanaCommand, SolanaResult, SolanaReview, SolanaRiskAcknowledgement, SolanaMigrationReview, SolanaRebuild, SolanaSnapshot, SolanaTradeView, SolanaFundingProposalView, SolanaExitReason } from './protocol.ts';
+import type { SolanaCommand, SolanaResult, SolanaReview, SolanaRiskAcknowledgement, SolanaMigrationReview, SolanaFundingBalanceCheck, SolanaRebuild, SolanaSnapshot, SolanaTradeView, SolanaFundingProposalView, SolanaExitReason } from './protocol.ts';
 import { clearVerificationInput, fields, fail, isLockedCommand, parseMigrationReview, parseSolanaCommand, SolanaUiFailure } from './validation.ts';
 
 const RECORD_FORMAT = 'p2p-offramp/solana-local-recovery/v1';
@@ -66,7 +66,50 @@ interface ReviewBase {
 }
 type Review = (ReviewBase & { readonly kind: 'recovery'; readonly prepared: PreparedSolanaAction })
   | (ReviewBase & { readonly kind: 'funding'; readonly prepared: PreparedSolanaFunding; readonly owner: FundingWalletOwner });
-function fundingFields(view: ReturnType<typeof projectNativeFundingReview>): SolanaReview['fields'] {
+// Display-only seller affordability. The chain-solana facade does not export its rent rule, so this mirrors
+// `escrowRentMinimum` (222-byte escrow, only the exact f64 rent thresholds 1.0 and 2.0); a test pins both against it.
+const RENT_SYSVAR_ID = 'SysvarRent111111111111111111111111111111111', SYSVAR_OWNER_ID = 'Sysvar1111111111111111111111111111111111111';
+const ESCROW_ACCOUNT_BYTES = 222n, RENT_SYSVAR_BYTES = 17, BALANCE_READ_MS = 5000;
+interface SellerFunds { readonly balance: bigint | null; readonly rentMinimum: bigint | null }
+const attr = (input: unknown, key: string): unknown => typeof input === 'object' && input !== null ? (input as Record<string, unknown>)[key] : undefined;
+function escrowRentMinimum(rent: Uint8Array): bigint | null {
+  if (rent.length !== RENT_SYSVAR_BYTES) return null;
+  const view = new DataView(rent.buffer, rent.byteOffset, rent.byteLength), threshold = view.getFloat64(8, true);
+  const base = (128n + ESCROW_ACCOUNT_BYTES) * view.getBigUint64(0, true);
+  return threshold === 1 ? base : threshold === 2 ? 2n * base : null;
+}
+/** Anything unexpected is unknown: this read never throws and never decides whether funding may proceed. */
+function parseSellerFunds(reply: unknown): SellerFunds {
+  const entries = attr(reply, 'value');
+  if (!Number.isSafeInteger(attr(attr(reply, 'context'), 'slot')) || !Array.isArray(entries) || entries.length !== 2) return { balance: null, rentMinimum: null };
+  let balance: bigint | null = null, rentMinimum: bigint | null = null;
+  const seller: unknown = entries[0], lamports = attr(seller, 'lamports');
+  // A null entry is a nonexistent account: zero lamports.
+  if (seller === null) balance = 0n;
+  else if (typeof lamports === 'number' && Number.isSafeInteger(lamports) && lamports >= 0) balance = BigInt(lamports);
+  try {
+    const rent: unknown = entries[1], data = attr(rent, 'data');
+    if (attr(rent, 'owner') === SYSVAR_OWNER_ID && attr(rent, 'executable') === false && Array.isArray(data) && data[1] === 'base64')
+      rentMinimum = escrowRentMinimum(decodeBase64(data[0], 24));
+  } catch { rentMinimum = null; }
+  return { balance, rentMinimum };
+}
+function fundingBalanceCheck(principal: string, funds: SellerFunds): SolanaFundingBalanceCheck {
+  const required = funds.rentMinimum === null ? null : BigInt(principal) + funds.rentMinimum;
+  const status = funds.balance === null || required === null ? 'unknown' : funds.balance >= required ? 'sufficient' : 'insufficient';
+  return { status, balanceLamports: funds.balance === null ? null : String(funds.balance), requiredLamports: required === null ? null : String(required) };
+}
+function balanceFields(check: SolanaFundingBalanceCheck): SolanaReview['fields'] {
+  const balance = check.balanceLamports ?? 'Unknown', required = check.requiredLamports ?? 'Unknown';
+  const verdict = check.status === 'insufficient'
+    ? `Warning: balance ${balance}, needs at least ${required} before fees. This funding can fail on chain and still burn its network fee. Nothing is blocked.`
+    : check.status === 'sufficient'
+      ? `Balance ${balance} covers the principal and escrow rent minimum (${required}) before fees. Network fees are not included.`
+      : 'Unknown: the finalized seller balance or the escrow rent minimum could not be read. Nothing is blocked.';
+  return [{ label: 'Seller balance, finalized (lamports)', value: balance },
+    { label: 'Needed before fees, at least (lamports)', value: required }, { label: 'Seller balance check', value: verdict }];
+}
+function fundingFields(view: ReturnType<typeof projectNativeFundingReview>, check: SolanaFundingBalanceCheck): SolanaReview['fields'] {
   return [
     ['Action', 'fund'], ['Network', view.network.id], ['Network genesis', view.network.genesisHash], ['Wallet chain', 'solana:localnet'],
     ['Deployment', view.deployment.id], ['Immutable program', view.deployment.programId],
@@ -81,8 +124,9 @@ function fundingFields(view: ReturnType<typeof projectNativeFundingReview>): Sol
     ['Fee payer', view.transaction.feePayer], ['Recent blockhash', view.transaction.blockhash],
     ['Last valid block height', view.transaction.lastValidBlockHeight], ['Height evidence', 'Supplied metadata; confirmation rechecks freshness'],
     ['Message (base64)', view.transaction.message], ['Network fee (lamports)', 'Unknown'], ['Escrow rent (lamports)', 'Unknown'],
-    ['Total debit (lamports)', 'Unknown'], ['Peer acceptance', 'Not established'], ['Funding outcome', 'Not established'],
-  ].map(([label, value]) => ({ label: label!, value: value! }));
+    ['Total debit (lamports)', 'Unknown'],
+  ].map(([label, value]) => ({ label: label!, value: value! })).concat(balanceFields(check),
+    [['Peer acceptance', 'Not established'], ['Funding outcome', 'Not established']].map(([label, value]) => ({ label: label!, value: value! })));
 }
 export interface SolanaControllerOptions {
   readonly exportOnly?: boolean;
@@ -566,6 +610,14 @@ export class SolanaRecoveryController {
       profileId: this.#session!.profileId, sessionId: this.#session!.sessionId, epoch };
     await this.#observeProposal(proposal);
   }
+  /** One finalized getMultipleAccounts over the existing read port: the seller and the Rent sysvar. Failure is `unknown`, never an error. */
+  async #readSellerFunds(seller: string): Promise<SellerFunds> {
+    try {
+      const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(BALANCE_READ_MS)]);
+      return parseSellerFunds(await this.#rpc.request({ method: 'getMultipleAccounts',
+        params: [[seller, RENT_SYSVAR_ID], { commitment: 'finalized', encoding: 'base64' }], signal }));
+    } catch { return { balance: null, rentMinimum: null }; }
+  }
   async #prepareFunding(command: Extract<SolanaCommand, { type: 'funding.prepare' }>): Promise<void> {
     const epoch = this.#epoch;
     const proposal = this.#proposals.get(command.proposalId), owner = this.#fundingWallet;
@@ -585,13 +637,16 @@ export class SolanaRecoveryController {
     if (!this.#ownsFunding(owner)) fail('WALLET_REQUIRED');
     if (proposal.observation.intents.some(pending)) fail('PENDING_TRANSACTION');
     this.#checkSelection(owner.bound, proposal.observation.intents, 'fund', command.rebuildOf);
+    // Before preparation, so no prepared intent waits on this display-only read. Locking or a wallet change aborts it.
+    const balanceCheck = fundingBalanceCheck(owner.bound.terms.amountBaseUnits, await this.#readSellerFunds(owner.bound.terms.seller));
+    this.#guard(epoch); if (!this.#ownsFunding(owner)) fail('WALLET_REQUIRED');
     const prepared = value(await owner.client.prepareFunding(owner.bound, owner.wallet,
       command.rebuildOf === undefined ? {} : { rebuildOf: command.rebuildOf })); this.#guard(epoch);
     try {
       if (!this.#ownsFunding(owner)) fail('WALLET_REQUIRED');
       const projection = projectNativeFundingReview(owner.bound, prepared);
-      const publicReview: SolanaReview = { id: randomId(), action: 'fund', proposalId: owner.proposalId,
-        ...this.#reviewDeadlines(), fields: fundingFields(projection),
+      const publicReview: SolanaReview = { id: randomId(), action: 'fund', proposalId: owner.proposalId, balanceCheck,
+        ...this.#reviewDeadlines(), fields: fundingFields(projection, balanceCheck),
         walletRequest: { method: 'signTransaction', account: owner.wallet.address, chain: 'solana:localnet',
           transaction: encodeBase64(unsignedTransaction(decodeBase64(prepared.message, 1644))) } };
       proposal.observation.intents = await this.#records(owner.bound, epoch);

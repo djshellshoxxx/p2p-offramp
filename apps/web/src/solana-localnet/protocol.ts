@@ -45,8 +45,19 @@ interface SolanaReviewBase {
   readonly fields: readonly { readonly label: string; readonly value: string }[];
   readonly walletRequest: Extract<SolanaWalletRequest, { method: 'signTransaction' }>;
 }
+/**
+ * Display-only affordability hint for a funding review. It never gates, alters or retries anything: a read failure or an
+ * unrecognized rent rule is `unknown`, and a shortfall only warns. Network fees are not included and not estimated.
+ */
+export interface SolanaFundingBalanceCheck {
+  readonly status: 'sufficient' | 'insufficient' | 'unknown';
+  /** Seller lamports in the finalized read (a missing account is `'0'`), or null when the read could not be established. */
+  readonly balanceLamports: string | null;
+  /** Principal plus the escrow rent-exempt minimum, before network fees (u64 decimal), or null when the rent rule is unknown. */
+  readonly requiredLamports: string | null;
+}
 export type SolanaReview = (SolanaReviewBase & { readonly action: RecoveryAction })
-  | (SolanaReviewBase & { readonly action: 'fund'; readonly proposalId: string });
+  | (SolanaReviewBase & { readonly action: 'fund'; readonly proposalId: string; readonly balanceCheck: SolanaFundingBalanceCheck });
 /**
  * Why one settlement exit is, or is not, open in the finalized snapshot. Display only: eligibility is still decided by the
  * `can*` flags. The first nine mirror chain-solana `RecoveryExitState['reason']`; the last two are added by the controller.
