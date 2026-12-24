@@ -97,3 +97,29 @@ test('without a free socket the takes stay open and are reported once, and the s
   await seller.command({ type: 'session.cancel', sessionId, endId, tradeId: null });
   await until(() => states(buyer)[0] === 'cancelled', 'buyer receives the manual cancel');
 });
+
+test('one unconfirmed cancel and one take left open are reported as both, not as every negotiation ended', { timeout: 60_000 }, async t => {
+  // The first private cancel is lost while sending, and its socket never reports the close, so the second take gets no slot.
+  let armed = false, hold = false; const held = [];
+  const w = await nativeWorld(t, socket => {
+    const face = { onopen: null, onmessage: null, onclose: null, onerror: null, close: () => socket.close(), send(text) {
+      if (armed && JSON.parse(text)[1]?.kind === GIFT_WRAP_KIND) { hold = true; throw new Error('Synthetic send failure'); }
+      socket.send(text);
+    } };
+    for (const name of ['onopen', 'onmessage', 'onerror']) socket[name] = event => face[name]?.(event);
+    socket.onclose = event => { if (hold) held.push(() => face.onclose?.(event)); else face.onclose?.(event); };
+    return face;
+  }), { seller, hub, party } = w;
+  await takenAd(w);
+  const third = await party(1);
+  await third.command({ type: 'profile.create', passphrase: 'public synthetic third party passphrase' });
+  await third.command({ type: 'wallet.connect' });
+  await until(() => third.snapshot.ads.length === 1, 'advert for the third party');
+  await third.command({ type: 'ad.take', adKey: third.snapshot.ads[0].key });
+  await until(() => seller.snapshot.sessions.length === 2, 'second take'); await settle();
+  const events = hub.events.length; armed = true;
+  const result = await seller.command(withdraw(seller.snapshot.ads[0]), false);
+  assert.deepEqual(states(seller).sort(), ['cancelled', 'taken']);
+  assert.equal(result.code, 'NEGOTIATION_PARTLY_OPEN');
+  assert.deepEqual(hub.events.slice(events).map(event => event.kind), [DELETION_KIND]);
+});

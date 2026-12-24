@@ -43,6 +43,15 @@ const COPY: ReadonlyMap<string, ResultCopy> = new Map([
   // A lock can interrupt a step after the relay or wallet already acted, so this copy claims nothing about what was done.
   ['LOCKED', action('The profile locked while this was running. ' +
     'Unlock it, reconnect your wallet, refresh, and check the trade\'s Transaction recovery status before trying again.')],
+  // Ending is final here, so a negotiation whose cancel or reject could not be sent stays open. NEGOTIATION_DELIVERY_UNKNOWN
+  // (ended here, delivery unconfirmed) has its own notice.
+  ['NEGOTIATION_STILL_OPEN', action('The offer was withdrawn. Some takes are still open because the app could not send their cancel, ' +
+    'so those buyers have not been told. Under Private negotiations, select each open one and use Cancel negotiation.')],
+  ['NEGOTIATION_PARTLY_OPEN', action('The offer was withdrawn. At least one negotiation ended here, but the relay did not confirm delivery, ' +
+    'so that buyer may still see it as open. Others are still open because the app could not send their cancel. ' +
+    'Under Private negotiations, select each open one and use Cancel negotiation.')],
+  ['NEGOTIATION_END_NOT_SENT', action('This negotiation is still open. The relay connection was not free, so nothing was sent and your peer has not been told. ' +
+    'Wait a moment, then end it again under Private negotiations.')],
 ]);
 
 const GENERIC: ResultCopy = Object.freeze({ tone: 'refused', lead: 'The operation was refused:',
