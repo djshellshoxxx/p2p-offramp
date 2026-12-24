@@ -70,6 +70,8 @@ Later caller mutation cannot alter the retained planner or reviewed bytes.
 The existing planner chooses the default SPL source ATA when no override is
 given; source-account ownership and execution remain program checks, not a
 new claim made by preparation.
+An advisory SPL funding-source assessor exists in `src/spl-funding-source.ts`
+(see `docs/spl-funding-source.md`); preparation does not use it.
 
 Funding reviews share the existing private per-client capability map,
 confirmation and cancellation path. Copies and serialized views have no
