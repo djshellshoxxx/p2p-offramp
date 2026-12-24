@@ -218,7 +218,7 @@ test('the deadline shows as a UTC date and unreadable values never throw', () =>
   assert.equal(H.span(120n), '120 s (2 min)'); assert.equal(H.span(3600n), '3600 s (1 h 0 min)'); assert.equal(H.span(90061n), '90061 s (1 d 1 h 1 min)');
 });
 
-const view = fields => ({ deadlineSeconds: '10000', chainTimeSeconds: '5000', releaseMarginSeconds: '300', ...fields });
+const view = fields => ({ state: 'funded', paidOut: false, deadlineSeconds: '10000', chainTimeSeconds: '5000', releaseMarginSeconds: '300', ...fields });
 test('deadline notes count in finalized chain time and explain the gap where neither release nor refund is open', () => {
   const open = H.deadlineNotes(view());
   assert.match(open[0], /^Refund opens in ~5000 s \(1 h 23 min\) of finalized chain time\.$/);
@@ -238,6 +238,29 @@ test('deadline notes count in finalized chain time and explain the gap where nei
   for (const missing of [null, 'garbage']) assert.deepEqual([...H.deadlineNotes(view({ chainTimeSeconds: missing }))], ['Finalized chain time is unavailable, so the time left cannot be shown. Refresh finalized state.']);
 });
 
+test('deadline notes make no refund or release timing claim for an escrow that is not funded', () => {
+  const timing = /Refund opens in|Release stays open|Gap window|neither release nor refund can be sent|not this device's clock/;
+  const closed = [
+    view({ state: 'released', paidOut: true }), view({ state: 'released' }), view({ state: 'refunded' }), view({ state: 'unverified' }),
+    view({ paidOut: true }), view({ exitReasons: { release: 'not-funded', refund: 'not-funded', payout: 'not-terminal' } }),
+    view({ exitReasons: { release: 'unverified', refund: 'unverified', payout: 'unverified' } }),
+    // The same states after the deadline, where the funded wording would say refund is available.
+    view({ state: 'released', paidOut: true, chainTimeSeconds: '10001' }), view({ state: 'refunded', chainTimeSeconds: '10000' }),
+  ];
+  for (const trade of closed) {
+    const notes = H.deadlineNotes(trade);
+    assert.equal(notes.length, 1, JSON.stringify(trade)); assert.doesNotMatch(notes[0], timing, JSON.stringify(trade));
+    assert.doesNotMatch(notes[0], /Refund is available/, JSON.stringify(trade));
+    assert.match(notes[0], /No release or refund timing applies, so the deadline above is for reference only\.$/);
+  }
+  assert.match(H.deadlineNotes(view({ state: 'released', paidOut: true }))[0], /^Finalized state shows this escrow as released and paid out\./);
+  assert.match(H.deadlineNotes(view({ state: 'refunded' }))[0], /^Finalized state shows this escrow as refunded\./);
+  assert.match(H.deadlineNotes(view({ state: 'unverified' }))[0], /^Finalized state shows no funded escrow\./);
+  // A funded escrow is unchanged, with or without per-exit reasons.
+  for (const exitReasons of [undefined, { release: 'open', refund: 'before-deadline', payout: 'not-terminal' }, { release: 'seller-only', refund: 'seller-only', payout: 'not-terminal' }])
+    assert.match(H.deadlineNotes(view({ exitReasons }))[0], /^Refund opens in ~5000 s/);
+});
+
 test('each exit reason has its own sentence, and a reason this build does not know never says open', () => {
   const t = view({ rentTopUpLamports: '1000' });
   const expected = [
@@ -246,7 +269,7 @@ test('each exit reason has its own sentence, and a reason this build does not kn
     ['release', 'deadline-margin', /accepts it only more than 300 s of finalized chain time before the deadline, and that point has passed/],
     ['release', 'seller-only', /^Release is for the seller wallet only\.$/],
     ['release', 'unverified', /cannot be explained now.*Refresh finalized state/],
-    ['refund', 'open', /^Refund is open: the deadline has passed and the escrow is undecided\. It returns the SOL to the original seller only\.$/],
+    ['refund', 'open', /^Refund is open: the deadline has passed and the escrow is undecided\. It only marks the escrow refunded for the original seller\. The SOL moves in the separate payout afterwards\.$/],
     ['refund', 'before-deadline', /^Refund is closed until the deadline\. It opens in ~5000 s \(1 h 23 min\) of finalized chain time\.$/],
     ['refund', 'not-funded', /^Refund is closed: finalized state shows no funded escrow\.$/],
     ['refund', 'seller-only', /^Refund is for the seller wallet only\.$/],

@@ -129,10 +129,22 @@ function span(seconds: bigint): string {
   const days = seconds / 86400n, hours = seconds % 86400n / 3600n, minutes = seconds % 3600n / 60n;
   return `${seconds} s (${[days > 0n ? `${days} d` : '', days > 0n || hours > 0n ? `${hours} h` : '', `${minutes} min`].filter(Boolean).join(' ')})`;
 }
+/**
+ * The deadline opens refund and closes release only for an escrow that finalized state shows as funded and undecided.
+ * For a released, refunded, paid-out, absent or unread escrow the timing lines would contradict the exit notes.
+ */
+function deadlineTimingApplies(trade: SolanaTradeView): boolean {
+  if (trade.state !== 'funded' || trade.paidOut) return false;
+  const reasons = trade.exitReasons;
+  return !reasons || ![reasons.release, reasons.refund].some(reason => reason === 'not-funded' || reason === 'unverified');
+}
 /** What the deadline means in finalized chain time, including the gap where neither release nor refund is open. */
 function deadlineNotes(trade: SolanaTradeView): readonly string[] {
   const deadline = chainSeconds(trade.deadlineSeconds), now = chainSeconds(trade.chainTimeSeconds), margin = chainSeconds(trade.releaseMarginSeconds);
   if (deadline === null || now === null) return ['Finalized chain time is unavailable, so the time left cannot be shown. Refresh finalized state.'];
+  if (!deadlineTimingApplies(trade)) return [
+    `${trade.state === 'released' || trade.state === 'refunded' ? `Finalized state shows this escrow as ${trade.state}${trade.paidOut ? ' and paid out' : ''}.` : 'Finalized state shows no funded escrow.'} ` +
+    'No release or refund timing applies, so the deadline above is for reference only.'];
   if (now >= deadline) return ['The deadline has passed in finalized chain time. Release is closed. Refund is available only while the escrow is still undecided.'];
   const notes = [`Refund opens in ~${span(deadline - now)} of finalized chain time.`];
   if (margin !== null) notes.push(now + margin < deadline
@@ -154,7 +166,7 @@ function exitNote(exit: Exit, reason: SolanaExitReason, trade: SolanaTradeView):
     if (reason === 'deadline-margin') return `Release is closed: the program accepts it only more than ${margin ? margin + ' s of finalized chain time' : 'a safety margin'} before the deadline, and that point has passed.`;
   }
   if (exit === 'refund') {
-    if (reason === 'open') return 'Refund is open: the deadline has passed and the escrow is undecided. It returns the SOL to the original seller only.';
+    if (reason === 'open') return 'Refund is open: the deadline has passed and the escrow is undecided. It only marks the escrow refunded for the original seller. The SOL moves in the separate payout afterwards.';
     if (reason === 'before-deadline') return deadline !== null && now !== null && now < deadline
       ? `Refund is closed until the deadline. It opens in ~${span(deadline - now)} of finalized chain time.` : 'Refund is closed until the deadline.';
   }
@@ -248,6 +260,8 @@ export function SolanaLocalnetRoot() {
       if (active.current && generation === commandEpoch.current) { pendingRequest.current = false; setPending(false); }
     }
   }
+  // An error that no command caused must not inherit the wording of an earlier failed command.
+  const refuse = (code: string) => { setFailed(null); setError(code); };
   const verificationProfile = snapshot?.profileId;
   const verifyBackup = useCallback<Verify>(async command => {
     const owner = client.current;
@@ -262,14 +276,14 @@ export function SolanaLocalnetRoot() {
     const current = () => active.current && generation === inputEpoch.current && client.current === owned &&
       !pendingRequest.current && owned?.snapshot()?.profileId === null && owned.snapshot()?.phase !== 'working';
     if (!current()) return;
-    if (!file || !file.size || file.size > MAX_BACKUP_BYTES) { setError('BACKUP_TOO_LARGE'); return; }
+    if (!file || !file.size || file.size > MAX_BACKUP_BYTES) { refuse('BACKUP_TOO_LARGE'); return; }
     let bytes: Uint8Array | null = null;
     try {
       bytes = new Uint8Array(await file.arrayBuffer());
       if (!current()) return;
-      if (bytes.byteLength !== file.size || bytes.byteLength > MAX_BACKUP_BYTES) { setError('BACKUP_TOO_LARGE'); return; }
+      if (bytes.byteLength !== file.size || bytes.byteLength > MAX_BACKUP_BYTES) { refuse('BACKUP_TOO_LARGE'); return; }
       backupBytes.current = bytes; setBackup(bytes); bytes = null;
-    } catch { if (current()) setError('UNAVAILABLE'); }
+    } catch { if (current()) refuse('UNAVAILABLE'); }
     finally { bytes?.fill(0); }
   }
   const liveReviewId = snapshot?.review?.id ?? snapshot?.migrationReview?.id ?? null;
@@ -301,7 +315,7 @@ export function SolanaLocalnetRoot() {
   async function selectWallet(lockedOnly = false) {
     if (client.current) return;
     const selected = wallets.find(w => String(w.id) === choice);
-    if (!lockedOnly && !selected) { setError('Select a Wallet Standard wallet.'); return; }
+    if (!lockedOnly && !selected) { refuse('Select a Wallet Standard wallet.'); return; }
     try {
       const config = await parseSolanaLocalnetConfig(__P2P_SOLANA_LOCALNET_CONFIG__);
       if (!active.current || client.current) return;
@@ -314,7 +328,7 @@ export function SolanaLocalnetRoot() {
         watchSession(next);
       } });
       await request({ type: 'status' });
-    } catch { setError(lockedOnly ? 'Locked backup export is unavailable.' :
+    } catch { refuse(lockedOnly ? 'Locked backup export is unavailable.' :
       'This wallet does not support localnet sign-only transactions and change notifications.'); }
   }
   async function prepare(trade: SolanaTradeView, action: RecoveryAction, rebuildOf?: SolanaRebuild) {
@@ -354,8 +368,8 @@ export function SolanaLocalnetRoot() {
         No operator can force release or return the fiat.</p>
       <p>Only the seller can release before expiry. The seller must independently check the correct fiat amount,
         beneficiary and payment status. A payment may still be reversed after apparent receipt.</p>
-      <p>At expiry anyone can refund an undecided escrow to the original seller only. After a decision,
-        a separate payout transfers the SOL to the fixed recipient.</p>
+      <p>At expiry anyone can refund an undecided escrow, and only for the original seller. This app offers refund to the seller wallet only.
+        Release and refund only record the decision. After it, a separate payout transfers the SOL to the fixed recipient.</p>
       {acknowledged ? <p>Risks acknowledged for these terms. This does not verify payment or peer acceptance.</p> :
         <fieldset><legend>Before connecting a wallet, acknowledge each risk for these terms</legend>
           {check('withholding', 'I understand the buyer can lose fiat if the seller withholds release.')}

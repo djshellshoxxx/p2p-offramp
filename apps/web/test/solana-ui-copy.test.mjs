@@ -49,8 +49,34 @@ test('after the deadline refund reads as open and release as closed, from the sa
   const ui = await mounted(t, {}, { trade: { ...open, chainTimeSeconds: DEADLINE, exitReasons: exits('deadline-margin', 'open', 'not-terminal') } });
   const text = words(settlement(ui));
   assert.match(text, /The deadline has passed in finalized chain time\. Release is closed\./);
-  assert.match(text, /Refund is open: the deadline has passed and the escrow is undecided\. It returns the SOL to the original seller only\./);
+  assert.match(text, /Refund is open: the deadline has passed and the escrow is undecided\. It only marks the escrow refunded for the original seller\. The SOL moves in the separate payout afterwards\./);
   assert.doesNotMatch(text, /Gap window/);
+});
+
+test('a released, refunded or paid-out escrow never claims refund will open or release will stay open', async t => {
+  const timing = /Refund opens in|Release stays open|Gap window|Release closed|neither release nor refund can be sent/i;
+  // Before the deadline, where a funded escrow would show both timing lines.
+  const settled = [
+    ['released and paid out', { state: 'released', paidOut: true, exitReasons: exits('not-funded', 'not-funded', 'paid-out') }, /Finalized state shows this escrow as released and paid out\./],
+    ['released, not yet paid out', { state: 'released', exitReasons: exits('not-funded', 'not-funded', 'open') }, /Finalized state shows this escrow as released\. No release or refund timing applies/],
+    ['refunded', { state: 'refunded', exitReasons: exits('not-funded', 'not-funded', 'open') }, /Finalized state shows this escrow as refunded\./],
+    ['no funded escrow read', { state: 'unverified', exitReasons: exits('not-funded', 'not-funded', 'not-terminal') }, /Finalized state shows no funded escrow\. No release or refund timing applies/],
+    // Even a snapshot whose reasons were not updated cannot make a settled state read as live.
+    ['settled state with live-looking reasons', { state: 'released', paidOut: true }, /Finalized state shows this escrow as released and paid out\./],
+  ];
+  for (const [name, fields, expected] of settled) {
+    const ui = await mounted(t, {}, { trade: { ...open, ...fields } });
+    const notes = words(byTestId(ui, 'deadline-notes')[0]);
+    assert.match(notes, expected, name); assert.doesNotMatch(notes, timing, name);
+    assert.doesNotMatch(notes, /not this device's clock/, name);
+    // The date itself and the exit notes stay on the page.
+    assert.match(words(settlement(ui)), /Deadline2026-11-04 10:00:00 UTC \(chain second 1793786400\)/, name);
+    if (fields.exitReasons) assert.match(words(byTestId(ui, 'exit-notes')[0]), /Release is closed: finalized state shows no funded escrow\./, name);
+  }
+  // A funded escrow still gets its timing, whichever wallet is looking at it.
+  const buyer = await mounted(t, {}, { trade: { ...open, role: 'buyer', exitReasons: exits('seller-only', 'seller-only', 'not-terminal') } });
+  assert.match(words(byTestId(buyer, 'deadline-notes')[0]), /Refund opens in ~3600 s/);
+  assert.match(words(byTestId(buyer, 'deadline-notes')[0]), /Release stays open for ~3300 s/);
 });
 
 test('a snapshot with no exit reasons keeps the old buttons and shows only the deadline facts', async t => {
@@ -213,6 +239,18 @@ test('a journal upgrade review shows its countdown, and its silent expiry says t
   done.emit({ migrationReview: migration() }); done.render(); done.setNow(T + 30001);
   done.button('Confirm journal upgrade').props.onClick(); await turn(); done.emit({ migrationReview: null });
   assert.equal(byTestId(done, 'review-expired-notice').length, 0);
+});
+
+test('an error that no command caused does not borrow the wording of an earlier failed Confirm', async t => {
+  const ui = await mounted(t); ui.emit({ review: review() }); ui.render();
+  ui.failNext('UNAVAILABLE'); ui.button('Confirm and sign in wallet').props.onClick(); await turn();
+  assert.match(words(alerts(ui)[0]), /may already have been sent/);
+  // The profile locks by itself, then a backup file the browser cannot read is chosen. Nothing was sent by that step.
+  ui.emit({ profileId: null, phase: 'locked', review: null, wallet: null, trades: [], proposals: [], tradeCapacity: { used: 0, limit: 8 } });
+  const file = { size: 10, arrayBuffer: async () => { throw new Error('unreadable'); } };
+  nodes(ui.render(), n => n.type === 'input' && n.props.type === 'file')[0].props.onChange({ target: { files: [file] } }); await turn();
+  const [alert] = alerts(ui); assert.equal(alert.props['data-error-code'], 'UNAVAILABLE'); assert.equal(alert.props['data-tone'], 'action');
+  assert.doesNotMatch(words(alert), /may already have been sent|Do not repeat it/);
 });
 
 test('a refusal that is already a sentence is printed as it came, without a code', async t => {
