@@ -36,9 +36,10 @@ The rules are those of `contracts/solana/programs/basic-escrow/src/instructions/
 
 ## Errors are not findings
 
-`INVALID_INPUT`: an unbound or native trade, a malformed read, an accessor, an unknown field, or an SPL Token account
-whose 165 bytes were not supplied. `INTEGRITY_FAILURE`: token bytes that cannot exist, such as an unknown state or
-option tag, or an account of the bound mint marked as wrapped SOL. A caller must treat both as unknown, never as
+`INVALID_INPUT`: an unbound or native trade, a malformed read, an accessor, an unknown field, an SPL Token account
+whose 165 bytes were not supplied, or the trade's own escrow, vault or mint address as the source (`buildFundSpl`
+refuses the same three). `INTEGRITY_FAILURE`: a token account that cannot exist, such as an unknown state or option
+tag, no lamports, or an account of the bound mint marked as wrapped SOL. A caller must treat both as unknown, never as
 `ready`.
 
 The caller vouches that `account` was read at `address`, at finalized commitment. The module cannot check that.
@@ -51,8 +52,8 @@ input field is refused) and assumes no default:
 - `mint-freeze-authority-policy`: whether a mint that can freeze accounts is acceptable (D5 question 2).
 - `client-deadline-margin`: how close to the acceptance deadline a client may still fund (D5 question 4).
 
-It also does not check the seller's lamports for rent and fees, the funding window, the escrow or vault addresses, the
-mint account and its decimals, or the program's compiled mint allowlist.
+It also does not check the seller's lamports for rent and fees, whether the source account is rent exempt, the funding
+window, the escrow, vault and mint accounts on chain, the mint's decimals, or the program's compiled mint allowlist.
 
 ## Account layout
 

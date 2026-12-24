@@ -65,6 +65,8 @@ function shallow(input: unknown): ShallowAccount | null {
   }
   // Token bytes the caller did not supply are missing evidence, not a finding about the account.
   if (data === null) return fail('INVALID_INPUT');
+  // An account without lamports does not exist on chain; an absent source is read as null.
+  if (lamports === 0) return fail();
   const copy = new Uint8Array(TOKEN_ACCOUNT_BYTES);
   copy.set(data as Uint8Array);
   return { owner, executable, lamports, dataLength, data: copy };
@@ -96,6 +98,10 @@ export function assessSplFundingSource(
   try {
     if (!isBoundSolanaTrade(trade) || trade.terms.assetKind !== 'spl') return fail('INVALID_INPUT');
     const input = record(read, READ_KEYS), source = canonicalKey(input.address, 'INVALID_INPUT');
+    // The same refusal as buildFundSpl: no caller may pair token bytes with one of the trade's own accounts.
+    if (source === trade.escrow.address || source === trade.vault!.address || source === trade.terms.mint) {
+      return fail('INVALID_INPUT');
+    }
     const reason = blocker(trade, shallow(input.account));
     return { ok: true, value: Object.freeze(reason === null ? { kind: 'ready', source, notAssessed: NOT_ASSESSED }
       : { kind: 'blocked', source, reason, notAssessed: NOT_ASSESSED }) };

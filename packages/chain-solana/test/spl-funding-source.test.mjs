@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import * as facade from '../localnet.ts';
 import { bindSolanaTrade } from '../src/bind.ts';
+import { buildFundSpl } from '../src/instructions.ts';
 import { compilePlan, planFund, readTrustedSnapshot } from '../src/plan.ts';
 import { SolanaChainReader } from '../src/reader.ts';
 import { assessSplFundingSource } from '../src/spl-funding-source.ts';
@@ -93,6 +94,21 @@ test('seller-owned-non-ata-override-is-allowed-as-in-the-program', () => {
   assert.deepEqual(assess(token({ owner: key('new-owner') })), blocked('source-wrong-authority'));
   // fund.rs does not restrict a close authority on the source.
   assert.deepEqual(assess(token({ close: 1 })), ready());
+});
+
+test('addresses-the-funding-builder-refuses-are-never-ready', () => {
+  for (const address of [TRADE.escrow.address, TRADE.vault.address, TRADE.terms.mint]) {
+    error(buildFundSpl(TRADE, address), 'INVALID_INPUT');
+    for (const account of [shallow(bytesOf()), null]) {
+      error(assessSplFundingSource(TRADE, read(account, address)), 'INVALID_INPUT');
+    }
+  }
+});
+
+test('token-account-without-lamports-cannot-exist', () => {
+  error(assessSplFundingSource(TRADE, read(shallow(bytesOf(), { lamports: 0 }))), 'INTEGRITY_FAILURE');
+  // Rent is not judged here: any funded read is assessed on its token fields alone.
+  assert.deepEqual(assess(read(shallow(bytesOf(), { lamports: 1 }))), ready());
 });
 
 test('impossible-token-bytes-are-errors-not-advice', () => {
@@ -198,14 +214,17 @@ test('prepared-funding-bytes-are-unchanged-and-ignore-the-assessor', async () =>
 
 test('assessor-is-unwired', () => {
   assert.ok(!Object.keys(facade).some(name => /fundingsource/i.test(name)));
-  const files = (directory, pattern) => readdirSync(directory, { recursive: true })
-    .filter(name => pattern.test(name) && !name.includes('node_modules'))
-    .map(name => [name, readFileSync(new URL(name, directory), 'utf8')]);
-  const product = [
-    ['localnet.ts', readFileSync(new URL('../localnet.ts', import.meta.url), 'utf8')],
-    ...files(new URL('../src/', import.meta.url), /\.ts$/).filter(([name]) => name !== 'spl-funding-source.ts'),
-    ...files(new URL('../../../apps/web/src/', import.meta.url), /\.(?:tsx?|mjs|js)$/),
-  ];
-  assert.ok(product.length > 25);
-  for (const [name, text] of product) assert.doesNotMatch(text, /spl-funding-source|SplFundingSource/, name);
+  const root = new URL('../../../', import.meta.url), own = 'packages/chain-solana/src/spl-funding-source.ts';
+  const product = ['packages/', 'apps/'].flatMap(top => readdirSync(new URL(top, root), { recursive: true })
+    .map(name => top + name.replaceAll('\\', '/')))
+    .filter(name => /\.(?:[cm]?[jt]s|[jt]sx)$/.test(name) && name !== own &&
+      !/(?:^|\/)(?:node_modules|dist|tests?)\/|\.test\.[^/]+$/.test(name));
+  for (const known of ['packages/chain-solana/localnet.ts', 'packages/chain-solana/src/plan.ts',
+    'packages/exchange/index.ts', 'apps/web/src/solana-localnet/controller.ts']) {
+    assert.ok(product.includes(known), known);
+  }
+  assert.ok(product.length > 300);
+  for (const name of product) {
+    assert.doesNotMatch(readFileSync(new URL(name, root), 'utf8'), /spl-funding-source|SplFundingSource/, name);
+  }
 });
