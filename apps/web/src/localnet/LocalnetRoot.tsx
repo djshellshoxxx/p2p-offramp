@@ -8,6 +8,7 @@ import type { LocalnetClient, LocalnetResult, LocalnetReview, LocalnetSnapshot, 
 import { AUTO_LOCK_NOTICE, AUTO_LOCK_TITLE, SESSION_LOCK_NOTE, observeLock, reviewCountdown, type LockEvent, type LockWatch } from './lock-notice.ts';
 import { resultCopy } from './result-copy.ts';
 import { exactAmount } from './display.ts';
+import { ACCEPT_MINUTES, ESCROW_HOURS, parseOfferTiming } from './offer-timing.ts';
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
 import { downloadEncryptedBackup, LockedBackup } from '../ui/LockedBackup.tsx';
@@ -220,16 +221,38 @@ function Market({ config, snapshot, busy, send, exact }: { config: LocalnetConfi
 /** Remount when the negotiation or wallet changes so private drafts cannot cross counterparties. */
 function OfferForm({ sessionId, busy, send }: { sessionId: string; busy: boolean; send: Send }) {
   const [fiatMinorUnits, setFiat] = useState('1000'), [paymentInstructions, setPayment] = useState('');
+  const [acceptMinutes, setAcceptMinutes] = useState(String(ACCEPT_MINUTES.default)), [escrowHours, setEscrowHours] = useState(String(ESCROW_HOURS.default));
+  // Display and pre-check only. The Worker counts the deadlines from its own clock when the review opens, and both reviews show them.
+  const timing = parseOfferTiming(acceptMinutes, escrowHours, Date.now());
   return <form autoComplete="off" onSubmit={event => {
     event.preventDefault();
-    if (!busy) void send({ type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits, fiatScale: 2, paymentInstructions });
+    if (!busy && timing.ok) void send({ type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits, fiatScale: 2, paymentInstructions,
+      acceptForSeconds: timing.timing.acceptForSeconds, escrowForSeconds: timing.timing.escrowForSeconds });
   }}>
     <label htmlFor="localnet-fiat">Fiat amount in minor units</label>
     <input id="localnet-fiat" type="text" inputMode="numeric" pattern="[1-9][0-9]*" maxLength={30} required disabled={busy} value={fiatMinorUnits} onChange={event => setFiat(event.target.value)} />
     <p className="helper">Scale 2: 1000 minor units means 10.00 in the offer's currency.</p>
     <label htmlFor="localnet-payment">Private payment instructions</label>
     <textarea id="localnet-payment" rows={4} maxLength={4000} required disabled={busy} spellCheck={false} value={paymentInstructions} onChange={event => setPayment(event.target.value)} />
-    <div className="actions"><button disabled={busy} type="submit">Review terms to offer</button></div>
+    <div className="localnet-columns">
+      <div>
+        <label htmlFor="localnet-accept-minutes">Minutes to accept and fund</label>
+        <input id="localnet-accept-minutes" type="number" inputMode="numeric" min={ACCEPT_MINUTES.min} max={ACCEPT_MINUTES.max} step={1} required disabled={busy}
+          aria-describedby="localnet-timing-help" aria-invalid={!timing.ok} value={acceptMinutes} onChange={event => setAcceptMinutes(event.target.value)} />
+        <p className="helper">{ACCEPT_MINUTES.min} to {ACCEPT_MINUTES.max} minutes. The buyer must accept and you must fund before this deadline. Default {ACCEPT_MINUTES.default}.</p>
+      </div>
+      <div>
+        <label htmlFor="localnet-escrow-hours">Hours until refund deadline</label>
+        <input id="localnet-escrow-hours" type="number" inputMode="numeric" min={ESCROW_HOURS.min} max={ESCROW_HOURS.max} step={1} required disabled={busy}
+          aria-describedby="localnet-timing-help" aria-invalid={!timing.ok} value={escrowHours} onChange={event => setEscrowHours(event.target.value)} />
+        <p className="helper">{ESCROW_HOURS.min} to {ESCROW_HOURS.max} hours. The escrow stays locked until then unless you release it. Default {ESCROW_HOURS.default}.</p>
+      </div>
+    </div>
+    <p className="helper" id="localnet-timing-help">The buyer pays by bank transfer and you check it before this deadline, so slower payment methods need more hours. After the refund deadline you can take the funds back if you did not release them.</p>
+    {timing.ok
+      ? <p className="helper" id="localnet-timing-times" aria-live="polite">If you review now: accept and fund by {new Date(timing.timing.acceptAtMs).toLocaleString()}, refund opens {new Date(timing.timing.refundAtMs).toLocaleString()}. The review shows the exact deadlines.</p>
+      : <p className="notice error" id="localnet-timing-error" role="alert">{timing.error}</p>}
+    <div className="actions"><button disabled={busy || !timing.ok} type="submit">Review terms to offer</button></div>
   </form>;
 }
 
