@@ -68,12 +68,18 @@ const reflectApply = Reflect.apply;
 const objectCreate = Object.create;
 const objectAssign = Object.assign;
 const defineProperty = Object.defineProperty;
+const deleteProperty = Reflect.deleteProperty;
 const getPrototypeOf = Object.getPrototypeOf;
+const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const ownKeys = Reflect.ownKeys;
 const objectFreeze = Object.freeze;
 const nullProto = <T extends object>(props: T): T => objectAssign(objectCreate(null), props);
 const AbortControllerCtor = AbortController;
 const AbortSignalCtor = AbortSignal;
 const AbortSignalProto = AbortSignalCtor.prototype;
+const EventTargetProto = EventTarget.prototype;
+const ObjectProto = Object.prototype;
+const nativeToStringTag = Symbol.toStringTag;
 const nativeSignalAny = typeof AbortSignalCtor.any === 'function' ? AbortSignalCtor.any : undefined;
 const nativeAborted = Object.getOwnPropertyDescriptor(AbortSignalProto, 'aborted')?.get;
 const nativeControllerSignal = Object.getOwnPropertyDescriptor(AbortControllerCtor.prototype, 'signal')?.get;
@@ -90,6 +96,11 @@ const racePromises = <T>(items: Promise<T>[]): Promise<T> => {
   return reflectApply(nativePromiseRace, PromiseCtor, [items]) as Promise<T>;
 };
 const ONCE_OPTIONS: AddEventListenerOptions = objectFreeze(nullProto({ once: true }));
+const anySignal = (signal: AbortSignal): AbortSignal => {
+  const signals: AbortSignal[] = [signal];
+  defineProperty(signals, nativeIteratorSymbol, nullProto({ value: nativeArrayIterator, configurable: true }));
+  return reflectApply(nativeSignalAny!, AbortSignalCtor, [signals]);
+};
 const shieldSignal = (signal: AbortSignal): void => {
   defineProperty(signal, 'aborted', nullProto({
     get: () => reflectApply(nativeAborted!, signal, []),
@@ -105,6 +116,82 @@ const shieldSignal = (signal: AbortSignal): void => {
   }));
 };
 
+/** Before Node 24.22 (the devcontainer pins 24.19.0) signal state lives in inherited symbol properties, so
+ * AbortSignal.any() reads the caller's own `aborted` and Proxy traps run instead of failing a brand check.
+ * Detected by behavior: only there does any() accept an object that merely inherits from a signal.
+ * Undefined in browsers and newer Node, which keep the brand-checked path. */
+interface SymbolStateRuntime {
+  readonly isProxy: ((value: unknown) => boolean) | undefined;
+  readonly compositeKey: PropertyKey | undefined;
+  readonly reasonKey: PropertyKey | undefined;
+}
+const symbolState: SymbolStateRuntime | undefined = (() => {
+  if (!nativeAborted || !nativeSignalAny) return undefined;
+  const plain = new AbortControllerCtor().signal;
+  try { anySignal(objectCreate(plain)); } catch { return undefined; }
+  const own = (target: unknown, key: PropertyKey): unknown =>
+    (typeof target === 'object' && target !== null) || typeof target === 'function' ? getOwnPropertyDescriptor(target, key)?.value : undefined;
+  const reason = {};
+  const composite = reflectApply(nativeSignalAny, AbortSignalCtor, [[]]), aborted = AbortSignalCtor.abort(reason);
+  let isProxy: SymbolStateRuntime['isProxy'];
+  try {
+    // getBuiltinModule avoids a static node:* import in browser-reachable source.
+    const proc = (globalThis as { process?: unknown }).process, getBuiltin = own(proc, 'getBuiltinModule');
+    const candidate = typeof getBuiltin === 'function' ? own(own(reflectApply(getBuiltin, proc, ['node:util']), 'types'), 'isProxy') : undefined;
+    if (typeof candidate === 'function') isProxy = value => reflectApply(candidate, undefined, [value]) === true;
+  } catch { /* Without a Proxy check every supplied signal is refused below. */ }
+  return {
+    isProxy,
+    compositeKey: ownKeys(composite).find(key => own(composite, key) === true && own(plain, key) === false),
+    reasonKey: ownKeys(aborted).find(key => own(aborted, key) === reason),
+  };
+})();
+/** Symbol-state runtimes only: an owned view inherits the genuine internal state while its own shields hide
+ * every caller-defined property that native reads and listener removal would otherwise look up. */
+function shieldedView(untrusted: AbortSignal, runtime: SymbolStateRuntime): AbortSignal | null {
+  const { isProxy, compositeKey, reasonKey } = runtime;
+  if (!isProxy || compositeKey === undefined || reasonKey === undefined || isProxy(untrusted)) return null;
+  if (getPrototypeOf(untrusted) !== AbortSignalProto || getPrototypeOf(AbortSignalProto) !== EventTargetProto ||
+      getPrototypeOf(EventTargetProto) !== ObjectProto) return null;
+  const keys = ownKeys(untrusted);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    if (typeof key !== 'symbol' || key === nativeToStringTag) continue;
+    const descriptor = getOwnPropertyDescriptor(untrusted, key);
+    if (!descriptor || !('value' in descriptor)) return null;
+    // An abort reason is opaque caller data; it is never inspected or forwarded to the journal.
+    if (key !== reasonKey && (typeof descriptor.value === 'function' || isProxy(descriptor.value))) return null;
+  }
+  const view = objectCreate(untrusted) as AbortSignal;
+  shieldSignal(view);
+  return view;
+}
+/** Symbol-state runtimes only: register on the genuine signal, whose `constructor` and (for timeouts) `aborted`
+ * are looked up natively. Intrinsics cover both for this synchronous call only; no foreign code runs meanwhile. */
+function addShadowedAbort(untrusted: AbortSignal, listener: () => void): void {
+  const constructor = getOwnPropertyDescriptor(untrusted, 'constructor'), aborted = getOwnPropertyDescriptor(untrusted, 'aborted');
+  if (constructor && !constructor.configurable) throw Error();
+  if (aborted && !aborted.configurable) {
+    // Only timeout signals read `aborted` here, and they carry an own `true` marker.
+    const keys = ownKeys(untrusted);
+    for (let i = 0; i < keys.length; i++) {
+      if (typeof keys[i] === 'symbol' && getOwnPropertyDescriptor(untrusted, keys[i]!)?.value === true) throw Error();
+    }
+  }
+  const restore = (key: PropertyKey, descriptor: PropertyDescriptor | undefined) => {
+    if (descriptor) defineProperty(untrusted, key, objectAssign(objectCreate(null), descriptor));
+    else deleteProperty(untrusted, key);
+  };
+  try {
+    defineProperty(untrusted, 'constructor', nullProto({ value: AbortSignalCtor, configurable: true }));
+    if (!aborted || aborted.configurable) defineProperty(untrusted, 'aborted', nullProto({ get: nativeAborted!, configurable: true }));
+    reflectApply(nativeAddAbort, untrusted, ['abort', listener, ONCE_OPTIONS]);
+  } finally {
+    restore('constructor', constructor);
+    if (!aborted || aborted.configurable) restore('aborted', aborted);
+  }
+}
+
 interface IsolatedAbortSignal {
   readonly signal: AbortSignal | undefined;
   readonly isAborted: () => boolean;
@@ -114,12 +201,20 @@ interface IsolatedAbortSignal {
 function isolateAbortSignal(untrusted: AbortSignal | undefined): IsolatedAbortSignal | null {
   if (untrusted === undefined) return { signal: undefined, isAborted: () => false, setOnAbort: () => {}, close: () => {} };
   if (typeof untrusted !== 'object' || untrusted === null || !nativeSignalAny || !nativeAborted || !nativeControllerSignal) return null;
-  let wrapped: AbortSignal;
+  let wrapped: AbortSignal, polled = untrusted, direct = false;
   try {
-    const signals: AbortSignal[] = [untrusted];
-    defineProperty(signals, nativeIteratorSymbol, nullProto({ value: nativeArrayIterator, configurable: true }));
-    wrapped = reflectApply(nativeSignalAny, AbortSignalCtor, [signals]);
-    if (getPrototypeOf(untrusted) !== AbortSignalProto) return null;
+    if (symbolState) {
+      const view = shieldedView(untrusted, symbolState);
+      if (!view) return null;
+      // Following a composite writes state to the receiver, so its sources are followed by an owned composite.
+      const composite = getOwnPropertyDescriptor(untrusted, symbolState.compositeKey!)?.value === true;
+      direct = !composite || reflectApply(nativeAborted, view, []) === true;
+      wrapped = direct ? view : anySignal(view);
+      polled = wrapped;
+    } else {
+      wrapped = anySignal(untrusted);
+      if (getPrototypeOf(untrusted) !== AbortSignalProto) return null;
+    }
   } catch {
     return null;
   }
@@ -127,7 +222,7 @@ function isolateAbortSignal(untrusted: AbortSignal | undefined): IsolatedAbortSi
   let privateSignal: AbortSignal;
   try {
     privateSignal = reflectApply(nativeControllerSignal, owned, []);
-    shieldSignal(wrapped);
+    if (!direct) shieldSignal(wrapped);
     shieldSignal(privateSignal);
   } catch {
     return null;
@@ -146,7 +241,7 @@ function isolateAbortSignal(untrusted: AbortSignal | undefined): IsolatedAbortSi
   let linked = false;
   try {
     const wrappedAborted: unknown = reflectApply(nativeAborted, wrapped, []);
-    const untrustedAborted: unknown = reflectApply(nativeAborted, untrusted, []);
+    const untrustedAborted: unknown = reflectApply(nativeAborted, polled, []);
     if (typeof wrappedAborted !== 'boolean' || typeof untrustedAborted !== 'boolean') return null;
     if (wrappedAborted || untrustedAborted) {
       stop();
@@ -157,9 +252,10 @@ function isolateAbortSignal(untrusted: AbortSignal | undefined): IsolatedAbortSi
         close: () => { directOnAbort = undefined; },
       };
     }
-    reflectApply(nativeAddAbort, wrapped, ['abort', stop, ONCE_OPTIONS]);
+    if (direct) addShadowedAbort(untrusted, stop);
+    else reflectApply(nativeAddAbort, wrapped, ['abort', stop, ONCE_OPTIONS]);
     linked = true;
-    if (reflectApply(nativeAborted, wrapped, []) || reflectApply(nativeAborted, untrusted, [])) stop();
+    if (reflectApply(nativeAborted, wrapped, []) || reflectApply(nativeAborted, polled, [])) stop();
     return {
       signal: privateSignal,
       isAborted: () => {
@@ -167,7 +263,7 @@ function isolateAbortSignal(untrusted: AbortSignal | undefined): IsolatedAbortSi
         try {
           return reflectApply(nativeAborted, privateSignal, []) === true ||
             reflectApply(nativeAborted, wrapped, []) === true ||
-            reflectApply(nativeAborted, untrusted, []) === true;
+            reflectApply(nativeAborted, polled, []) === true;
         } catch {
           return true;
         }

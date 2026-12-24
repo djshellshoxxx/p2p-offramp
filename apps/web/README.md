@@ -94,6 +94,60 @@ After a restore, **Recheck and resume saved trade** still requires the original
 agreement and a live funding window. Every new transaction requires its own
 review and wallet confirmation.
 
+### Localnet operating requirements and known limits
+
+- Release, refund and funding are judged on chain time and the `finalized` tag.
+  The local chain must keep producing blocks. The test harness starts Anvil with
+  `--slots-in-an-epoch 1` in `scripts/lib/localnet-fixture.mjs`, and its `mine()`
+  helper calls `anvil_mine`. Without new blocks, the chain time these checks read
+  does not move.
+- A wallet rejection or a lost `eth_sendTransaction` reply is treated as possibly
+  broadcast (`BROADCAST_UNKNOWN`). The durable marker is kept and nothing is resent.
+  The lifecycle uses `evmFinalityPolicy(network, 1, 12)` in
+  `apps/web/src/localnet/controller.ts`. A dropped-nonce classification needs
+  `latest >= preparedAtBlock + 12`, so the trade stays held until then. Only a fresh,
+  explicit attempt can send again.
+- Deferred payout credit is paid out outside the app. There is no retry, sweep or
+  automated send. See `docs/recovery/CANONICAL-EVM.md`, `prepare-withdraw` (lines 103-110).
+  The settlement receipt shows the same note when the payout was deferred. After any
+  external send, keep the transaction hash, wait for the finalized policy, and reread
+  the receipt, inclusion and escrow state independently.
+- The profile holds at most 8 trades (`MAX_TRADES` in `apps/web/src/localnet/controller.ts`).
+  A new trade is refused while the cap is full and no saved trade matches.
+- `trade.archive` (confirmed command, `apps/web/src/localnet/validation.ts`) deletes the
+  trade's saved record, history and consent entries, and frees its slot. It is allowed
+  only when no attempt is outstanding and no review is pending, and either the finalized
+  escrow is released or refunded, or the finalized and latest reads both show no escrow
+  and that block's timestamp is at or after the acceptance deadline. It tombstones the
+  terms in the replay store first, so a repeated offer does not bring the trade back.
+  It makes no wallet request.
+- A saved trade that this build cannot support (unknown network or deployment, unlisted
+  asset or capability, a changed deployment address, or over capacity) no longer blocks
+  unlock. It is listed read-only as quarantined with its reason and terms hash, counts
+  toward the 8-trade cap, and grants no action, including archive. Damaged records
+  (bad encoding, wrong own key, hash mismatch, duplicates) still abort the unlock. Use
+  `docs/recovery/CANONICAL-EVM.md` for any exit of a quarantined trade.
+- After a finalized release or refund, the receipt shows the recipient's credit
+  (`pendingWithdrawals`) for both roles without a transaction hash. A failed or older
+  read is shown as unavailable, never as zero.
+- Failed negotiation publishes are shown as unknown outcomes and are not resent
+  automatically. A take, offer or accept that the relay does not acknowledge reports
+  `RELAY_ACK_UNKNOWN`. A cancel or reject that cannot be published reports
+  `NEGOTIATION_DELIVERY_UNKNOWN`. Any later send is a new action the user starts.
+- Ending a negotiation is final locally, so it first waits (at most 10 seconds) for a free
+  relay publish slot. Without one, a manual cancel or reject ends and sends nothing and
+  reports `NEGOTIATION_END_NOT_SENT`. After `ad.withdraw`, takes whose cancel could not be
+  sent stay open and are reported once as `NEGOTIATION_STILL_OPEN`, or as
+  `NEGOTIATION_PARTLY_OPEN` when another take ended here without confirmed delivery. The
+  user ends each remaining one by hand. Nothing is sent later automatically.
+- A take, offer or accept that was not acknowledged can be republished by the explicit
+  `delivery.retry` command (**Retry delivery** in Private negotiations). It resends the
+  identical held wrap, signs nothing and makes no wallet or RPC call. It is refused while
+  a review is pending or once the message has been superseded, expired, ended or locked,
+  and allows at most 5 attempts per message. The held wrap is kept in memory only, so a
+  lock or reload discards it. A failed cancel or reject is never held. This command awaits
+  owner contract review (`docs/engineering/FEATURE_COMPLETION_TRACKER.md`).
+
 ## Public Solana recovery document in the local validator profile
 
 In the separate Solana localnet recovery app, unlock the profile containing an

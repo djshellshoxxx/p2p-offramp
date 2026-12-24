@@ -61,6 +61,10 @@ test('localnet command schema refuses raw vault/wallet operations, accessor payl
   for (const command of [{ type: 'vault.read', recordId: '11'.repeat(16) }, { type: 'wallet.request', method: 'eth_sendTransaction' },
     { type: 'status', secret: true }, { type: 'profile.create', passphrase: 'x'.repeat(1025) },
     { type: 'review.prepare', action: 'offer', sessionId: 'session', fiatMinorUnits: '1', fiatScale: 2, paymentInstructions: 'x', acceptForSeconds: 60 }]) assert.throws(() => parseLocalnetCommand(command));
+  const retry = { type: 'delivery.retry', sessionId: 'session', rumorId: 'ab'.repeat(32) };
+  assert.deepEqual(parseLocalnetCommand(retry), retry);
+  for (const patch of [{ rumorId: 'AB'.repeat(32) }, { rumorId: 'ab' }, { rumorId: undefined }, { sessionId: '' }, { sessionId: 'a'.repeat(301) },
+    { event: {} }, { recipientWrap: {} }, { force: true }]) assert.throws(() => parseLocalnetCommand({ ...retry, ...patch }));
   let accessed = false;
   assert.throws(() => parseLocalnetCommand({ type: 'profile.create', get passphrase() { accessed = true; return PASS; } })); assert.equal(accessed, false);
   assert.deepEqual(parseLocalnetCommand({ type: 'review.prepare', action: 'release', tradeId: 'aa'.repeat(32), fiatReceiptConfirmed: true }),

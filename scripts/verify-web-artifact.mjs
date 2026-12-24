@@ -24,7 +24,8 @@ export async function verifyWebArtifact(directory, referenceFile, options = {}) 
   if (fromRoot !== '..' && !fromRoot.startsWith('..' + sep) && !isAbsolute(fromRoot)) {
     throw new Error('INDEPENDENT_EVIDENCE_REQUIRED');
   }
-  let copiedInventory = null;
+  // Map only a missing inventory to an integrity failure; other stat errors are real failures and propagate.
+  let copiedInventory;
   try {
     copiedInventory = await stat(join(root, inventoryName));
   } catch (error) {
