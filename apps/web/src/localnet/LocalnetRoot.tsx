@@ -5,6 +5,8 @@ import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
 import { createLocalnetClient } from './client.ts';
 import { LOCALNET_BANNER, loadInjectedLocalnetConfig, type LocalnetConfig } from './config.ts';
 import type { LocalnetClient, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView } from './protocol.ts';
+import { AUTO_LOCK_NOTICE, AUTO_LOCK_TITLE, SESSION_LOCK_NOTE, observeLock, reviewCountdown, type LockEvent, type LockWatch } from './lock-notice.ts';
+import { resultCopy } from './result-copy.ts';
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
 import { downloadEncryptedBackup, LockedBackup } from '../ui/LockedBackup.tsx';
@@ -12,12 +14,36 @@ import { LocalBackupVerification, type Verify } from '../ui/LocalBackupVerificat
 import { checkDisplayText } from '../ui/trade/display-text.ts';
 import { SettlementReceipt } from './SettlementReceipt.tsx';
 import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
+import { LocalnetAssetsContext, LocalnetReviewReading, LocalnetTradeFacts } from './LocalnetTradeFacts.tsx';
 import { LocalnetWalletPicker } from './LocalnetWalletPicker.tsx';
 import './localnet.css';
 
 type Send = (command: LocalnetUiCommand) => Promise<LocalnetResult | undefined>;
 const labels = { offer: 'Offer these terms', accept: 'Accept these terms', approve: 'Submit this allowance change', fund: 'Fund escrow', release: 'Release to buyer', refund: 'Refund to seller' };
 const safeCode = (code: string) => /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'OPERATION_REFUSED';
+
+/** Fallback notice for a controller code with no dedicated notice above it. The literal code stays in a code element. */
+function ResultNotice({ code }: { code: string }) {
+  const copy = resultCopy(code);
+  return <p className="notice error" role="alert" data-tone={copy.tone}>{copy.lead ? `${copy.lead} ` : ''}<code>{code}</code>. {copy.text}</p>;
+}
+
+// The session-limit notes read their copy inside the component, so the tests that execute slices of this file need no imports.
+function SessionLockNote() {
+  return <p className="helper" data-testid="session-lock-note">{SESSION_LOCK_NOTE}</p>;
+}
+function AutoLockNotice() {
+  return <div className="notice" role="status" data-testid="auto-lock-notice"><strong>{AUTO_LOCK_TITLE}</strong> {AUTO_LOCK_NOTICE}</div>;
+}
+function ReviewCountdown({ expiresAtMs, now }: { expiresAtMs: number; now: number }) {
+  const text = reviewCountdown(expiresAtMs, now);
+  return text ? <p className="helper" data-testid="review-seconds-left">{text}</p> : null;
+}
+// Hands the registry's asset decimals to every trade card below it. Its context is read inside the component, never in
+// the slices of this file that the tests execute.
+function FactsScope({ config, children }: { config: LocalnetConfig | null; children: ReactNode }) {
+  return <LocalnetAssetsContext.Provider value={config?.network.assets ?? null}>{children}</LocalnetAssetsContext.Provider>;
+}
 
 function InterruptedRestore({ profileId, busy, send }: { profileId: string; busy: boolean; send: Send }) {
   const finish = (event: FormEvent<HTMLFormElement>) => {
@@ -261,8 +287,9 @@ function ReviewActions({ review, busy, expired, send }: { review: LocalnetReview
   </>;
 }
 
-// `status` is rendered by the caller so this function stays free of module references (see localnet-resumption-ui.test.mjs).
-function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: boolean; send: Send; status?: ReactNode }) {
+// `status` and `facts` come from the caller so this function stays free of module references (see localnet-resumption-ui.test.mjs).
+// `facts` is a render function because the tests that execute TradeList do not define the component it renders.
+function Trade({ trade, busy, send, status, facts }: { trade: LocalnetTradeView; busy: boolean; send: Send; status?: ReactNode; facts?: () => ReactNode }) {
   const [fiatReceived, setFiatReceived] = useState(false), [text, setText] = useState('');
   const [checkedApproval, setCheckedApproval] = useState<string | null>(null);
   const recovered = trade.intents.find(intent => intent.id === checkedApproval && intent.action === 'approve' && intent.hash);
@@ -284,6 +311,7 @@ function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: 
       <dt>Refund deadline</dt><dd>{trade.escrowExpirySeconds} Unix seconds</dd>
       <dt>Peer acceptance</dt><dd>{trade.peerAcceptance}</dd>
     </dl>
+    {facts?.()}
     {status}
     {trade.restored && trade.chainState === 'absent' && <section aria-label="Resume saved trade">
       <p>Recheck this saved agreement before preparing a transaction. Resuming verifies the original wallet acceptances; it does not ask your peer to sign again or send a transaction.</p>
@@ -368,7 +396,8 @@ export function LocalnetRoot() {
   const [walletAvailable, setWalletAvailable] = useState(false);
   const [choosingWallet, setChoosingWallet] = useState(false), [walletName, setWalletName] = useState<string | null>(null);
   const [pending, setPending] = useState(false), [clock, setClock] = useState(Date.now());
-  const client = useRef<LocalnetClient | null>(null), pendingRef = useRef(false), epoch = useRef(0);
+  const [autoLocked, setAutoLocked] = useState(false);
+  const client = useRef<LocalnetClient | null>(null), pendingRef = useRef(false), epoch = useRef(0), lockWatch = useRef<LockWatch | null>(null);
   useEffect(() => {
     let ended = false, owned: LocalnetClient | null = null, unsubscribe = () => {};
     void (async () => {
@@ -395,6 +424,8 @@ export function LocalnetRoot() {
     document.addEventListener('visibilitychange', hide);
     return () => { ended = true; epoch.current++; document.removeEventListener('visibilitychange', hide); unsubscribe(); owned?.dispose(); client.current = null; };
   }, []);
+  const watchLock = (event: LockEvent) => { const next = observeLock(lockWatch.current, event); lockWatch.current = next; setAutoLocked(next.notice); };
+  useEffect(() => { watchLock({ type: 'snapshot', snapshot }); }, [snapshot]);
   useEffect(() => { if (!snapshot?.review) return; const timer = setInterval(() => setClock(Date.now()), 500); return () => clearInterval(timer); }, [snapshot?.review]);
   const send: Send = async command => {
     const owned = client.current;
@@ -434,7 +465,7 @@ export function LocalnetRoot() {
     if (selected || !owner.walletAvailable) setWalletName(selected ? name : null);
     return selected;
   };
-  return <main className="localnet-journey" data-profile="localnet" data-release-enabled="0">
+  return <FactsScope config={config}><main className="localnet-journey" data-profile="localnet" data-release-enabled="0">
     <p className="warning" role="note">{LOCALNET_BANNER}</p>
     <h1>Trade on your local network</h1>
     <p className="lead">Separate buyer and seller profiles, private terms, and an external wallet for every signature and transaction.</p>
@@ -449,15 +480,17 @@ export function LocalnetRoot() {
       : error === 'WRONG_CHAIN' ? <p className="notice error" role="alert"><code>WRONG_CHAIN</code>. Reconnect the original wallet on local chain 31337 and refresh. If a transaction is still marked prepared, wait for more blocks and refresh again before starting a new review.</p>
       : error === 'APPROVAL_UNVERIFIED' ? <p className="notice error" role="alert">The approval receipt could not be verified. The transaction remains uncertain. Check the original transaction in your wallet history. Do not submit another approval.</p>
       : error === 'RECEIPT_UNVERIFIED' ? <p className="notice error" role="alert">{t.receiptFailed}</p>
-      : error && <p className="notice error" role="alert">The operation was refused: <code>{error}</code>. Review the current profile, wallet, and trade state before trying again.</p>}
+      : error && <ResultNotice code={error} />}
     {snapshot && config && <>
       <section className="localnet-status" aria-label="Current session" data-profile-id={snapshot.profileId ?? ''}>
         <p>Profile: <strong>{unlocked ? 'unlocked' : 'locked'}</strong> · Relay: <span data-testid="relay-state">{snapshot.relay}</span></p>
         {walletAvailable && <p>Wallet provider: <bdi>{walletName ?? 'Browser default'}</bdi> (unverified)</p>}
         {unlocked && <><p className="helper">Profile <code>{snapshot.profileId}</code><br />Messaging identity <code>{snapshot.publicKey}</code></p>
           <p>Wallet: <code data-testid="wallet-account">{snapshot.wallet?.account ?? 'not connected'}</code></p>
-          <div className="actions"><button disabled={busy} onClick={() => { void send({ type: 'wallet.connect' }); }}>Connect wallet</button><button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'refresh' }); }}>Refresh chain and messages</button><button onClick={() => { void send({ type: 'profile.lock' }); }}>Lock profile</button></div></>}
+          <SessionLockNote />
+          <div className="actions"><button disabled={busy} onClick={() => { void send({ type: 'wallet.connect' }); }}>Connect wallet</button><button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'refresh' }); }}>Refresh chain and messages</button><button onClick={() => { watchLock({ type: 'user-lock' }); void send({ type: 'profile.lock' }); }}>Lock profile</button></div></>}
       </section>
+      {!unlocked && autoLocked && <AutoLockNotice />}
       {!unlocked && <LocalnetWalletPicker disabled={busy || !!startup || !!snapshot.restoreUncertain} onActive={setChoosingWallet} onSelect={selectWallet} />}
       {!walletAvailable && <p className="notice">No compatible EVM wallet is selected. You can still export a locked profile stored in this browser. Use Find wallets to select one before opening or restoring a profile.</p>}
       {snapshot.restoredProfileId && <p className="notice" role="status">
@@ -478,7 +511,9 @@ export function LocalnetRoot() {
               {checked && !checked.ok ? t.instructionsHidden : field.value}
             </dd></div>;
           })}</dl>
+          <LocalnetReviewReading fields={review.fields} assets={config.network.assets} />
           <p>{review.walletRequests.length} wallet {review.walletRequests.length === 1 ? 'prompt' : 'prompts'} will follow your confirmation. Check each wallet request against these terms.</p>
+          <ReviewCountdown expiresAtMs={review.expiresAtMs} now={clock} />
           {clock >= review.expiresAtMs && <p role="alert">This review expired. Cancel it and prepare a fresh review.</p>}
           <ReviewActions key={`${review.action}:${review.id}`} review={review} busy={busy} expired={clock >= review.expiresAtMs} send={send} />
         </section>}
@@ -490,7 +525,7 @@ export function LocalnetRoot() {
       {unlocked && snapshot.profileId && <LocalBackupVerification key={snapshot.profileId}
         profileId={snapshot.profileId} busy={busy || !!review} verify={verifyBackup} />}
     </>}
-  </main>;
+  </main></FactsScope>;
 }
 
 /** Every trade gets its own display-only status card, derived from the session list and the clock at render time. */
@@ -498,7 +533,7 @@ function TradeList({ snapshot, busy, send, now }: { snapshot: LocalnetSnapshot; 
   return <section aria-labelledby="trades-title">
     <h2 id="trades-title">Your trades</h2>
     {snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}
-    {snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} status={
+    {snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} facts={() => <LocalnetTradeFacts trade={trade} />} status={
       <LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now}
         renderReceipt={() => <SettlementReceipt trade={trade} busy={busy}
           check={hash => { void send({ type: 'receipt.check', tradeId: trade.id, hash }); }} />} />
