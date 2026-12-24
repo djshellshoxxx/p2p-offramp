@@ -9,7 +9,7 @@ import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import { setImmediate as turn } from 'node:timers/promises';
 import { transformWithOxc } from 'vite';
-import { AUTO_REFRESH_MS, awaitsChain, isEditingField, scheduleAutoRefresh, shouldAutoRefresh } from '../src/localnet/refresh-schedule.ts';
+import { AUTO_REFRESH_MS, AUTO_REFRESH_PAUSED_NOTE, autoRefreshPausedNote, awaitsChain, isEditingField, scheduleAutoRefresh, shouldAutoRefresh } from '../src/localnet/refresh-schedule.ts';
 import { runLocalnetUiCommand } from '../src/localnet/ui-command.ts';
 import * as lock from '../src/localnet/lock-notice.ts';
 import { resultCopy } from '../src/localnet/result-copy.ts';
@@ -38,11 +38,23 @@ test('a refresh is due only on a ready, unlocked profile with a wallet, no revie
   assert.equal(shouldAutoRefresh({ ...ready, trades: [{ chainState: null }] }, idle), true, 'an unread trade is read');
 });
 
-test('only a focused text field, textarea, select or editable region counts as typing', () => {
-  for (const element of [{ tagName: 'TEXTAREA' }, { tagName: 'textarea' }, { tagName: 'SELECT' }, { tagName: 'INPUT', type: 'text' }, { tagName: 'INPUT', type: 'password' },
-    { tagName: 'INPUT', type: 'number' }, { tagName: 'INPUT' }, { tagName: 'DIV', isContentEditable: true }]) assert.equal(isEditingField(element), true, JSON.stringify(element));
-  for (const element of [null, undefined, {}, { tagName: 'BODY' }, { tagName: 'BUTTON' }, { tagName: 'INPUT', type: 'checkbox' }, { tagName: 'INPUT', type: 'radio' },
+test('a focused text field or textarea counts as typing only while it holds text; a select, an empty field or a button never blocks', () => {
+  for (const element of [{ tagName: 'TEXTAREA', value: 'IBAN' }, { tagName: 'textarea', value: 'x' }, { tagName: 'INPUT', type: 'text', value: 'a' }, { tagName: 'INPUT', type: 'password', value: 'p' },
+    { tagName: 'INPUT', type: 'number', value: '15' }, { tagName: 'DIV', isContentEditable: true }, { tagName: 'DIV', isContentEditable: true, value: '' },
+    // No readable value: fail closed and treat it as typing.
+    { tagName: 'TEXTAREA' }, { tagName: 'INPUT', type: 'text' }, { tagName: 'INPUT' }]) assert.equal(isEditingField(element), true, JSON.stringify(element));
+  for (const element of [{ tagName: 'TEXTAREA', value: '' }, { tagName: 'INPUT', type: 'text', value: '' }, { tagName: 'INPUT', value: '' }, { tagName: 'SELECT', value: 'asset-1' },
+    { tagName: 'SELECT' }, null, undefined, {}, { tagName: 'BODY' }, { tagName: 'BUTTON' }, { tagName: 'INPUT', type: 'checkbox' }, { tagName: 'INPUT', type: 'radio' },
     { tagName: 'INPUT', type: 'file' }, { tagName: 'INPUT', type: 'submit' }, { tagName: 'A' }]) assert.equal(isEditingField(element), false, JSON.stringify(element));
+});
+
+test('the paused note is offered only when a connected profile has a trade that waits on the chain and no review is open', () => {
+  assert.equal(autoRefreshPausedNote(ready), AUTO_REFRESH_PAUSED_NOTE);
+  assert.match(AUTO_REFRESH_PAUSED_NOTE, /Automatic refresh is paused/);
+  for (const [name, snapshot] of [['no snapshot', null], ['no wallet', { ...ready, wallet: null }], ['review open', { ...ready, review: { id: 'r' } }],
+    ['no trades', { ...ready, trades: [] }], ['only settled trades', { ...ready, trades: [{ chainState: 'released' }, { chainState: 'refunded' }] }]]) {
+    assert.equal(autoRefreshPausedNote(snapshot), null, name);
+  }
 });
 
 function fakeTimers() {
@@ -92,6 +104,7 @@ test('cancel clears the armed timer, and a failing or throwing run neither stops
 
 // Execute the real LocalnetRoot component, hooks and effects against a fake document, fake timers and a recording client.
 const jsx = (type, props, ...children) => ({ type, props: { ...props, children } });
+const words = node => Array.isArray(node) ? node.map(words).join('') : typeof node === 'string' ? node : node?.props ? words(node.props.children) : '';
 const all = (node, predicate, found = []) => {
   if (Array.isArray(node)) { for (const child of node) all(child, predicate, found); return found; }
   if (!node || typeof node !== 'object') return found;
@@ -124,7 +137,7 @@ async function mount(t) {
   const context = {
     Date, Uint8Array, FormData, setTimeout, clearTimeout, setInterval() { return 0; }, clearInterval() {}, document, window: {}, React: { Fragment: 'fragment' }, jsx,
     runLocalnetUiCommand, resultCopy, ...lock, LocalnetAssetsContext, LocalnetReviewReading, LocalnetTradeFacts,
-    scheduleAutoRefresh: options => scheduleAutoRefresh({ ...options, timers }), shouldAutoRefresh, isEditingField,
+    scheduleAutoRefresh: options => scheduleAutoRefresh({ ...options, timers }), shouldAutoRefresh, isEditingField, autoRefreshPausedNote,
     createLocalnetClient: () => client, loadInjectedLocalnetConfig: async () => ({ network: { assets: [], deployments: [{ supportedAssetIds: [] }] } }),
     LOCALNET_BANNER: 'Local test fixture', MAX_BACKUP_BYTES: 1, LocalnetWalletPicker: 'wallet-picker', LockedBackup: 'locked-backup', LocalBackupVerification: 'verify-backup',
     LocalnetTradeStatus: 'trade-status', SettlementReceipt: 'receipt', checkDisplayText: () => ({ ok: true, mixedScript: false }),
@@ -151,6 +164,7 @@ async function mount(t) {
   return { requests, timers, document, view, lockedView, emit, settle, setReply: fn => { reply = fn; },
     press: label => { const [button] = all(tree, node => node.type === 'button' && node.props.children.includes(label)); assert.ok(button, label); button.props.onClick(); },
     refreshes: () => requests.filter(type => type === 'refresh').length,
+    paused: () => all(tree, node => node.type?.name === 'AutoRefreshPausedNote'),
     async tick() { await timers.fire(); await settle(); } };
 }
 
@@ -191,6 +205,13 @@ test('a tick refreshes nothing while the tab is hidden, a field is focused, a re
   assert.equal(ui.timers.active.length, 1, 'every skipped tick re-armed the loop');
 });
 
+test('a select or an empty field left focused does not stop the loop, but typed text still does', async t => {
+  const ui = await mount(t);
+  ui.document.activeElement = { tagName: 'TEXTAREA', value: 'half a message' }; await ui.tick(); assert.equal(ui.refreshes(), 0, 'text in a field');
+  ui.document.activeElement = { tagName: 'SELECT', value: 'asset-1' }; await ui.tick(); assert.equal(ui.refreshes(), 1, 'a focused select');
+  ui.document.activeElement = { tagName: 'INPUT', type: 'text', value: '' }; await ui.tick(); assert.equal(ui.refreshes(), 2, 'an empty field');
+});
+
 test('a tick never races a command that is already running', async t => {
   const ui = await mount(t), hold = deferred();
   ui.setReply(command => command.type === 'refresh' ? hold.promise.then(() => undefined) : undefined);
@@ -207,10 +228,14 @@ test('an error pauses the loop so a notice is never wiped by a silent poll, and 
   ui.setReply(command => command.type === 'refresh' ? { ok: false, code: 'RPC_UNAVAILABLE', snapshot: ui.view() } : undefined);
   await ui.tick(); assert.equal(ui.refreshes(), 1);
   assert.equal(ui.timers.active.length, 0, 'the failed refresh shows its error and stops polling');
+  const [note] = ui.paused();
+  assert.ok(note, 'the screen says polling is paused while the notice shows');
+  assert.equal(words(note.type(note.props)), AUTO_REFRESH_PAUSED_NOTE);
   ui.setReply(() => undefined);
   ui.press('Refresh chain and messages'); await ui.settle(); await ui.settle();
   assert.equal(ui.refreshes(), 2, 'the person pressed refresh');
   assert.equal(ui.timers.active.length, 1, 'a successful command clears the error and the loop resumes');
+  assert.equal(ui.paused().length, 0, 'the note goes away with the notice');
   await ui.tick(); assert.equal(ui.refreshes(), 3);
 });
 

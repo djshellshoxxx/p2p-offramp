@@ -39,13 +39,24 @@ export function shouldAutoRefresh(snapshot: Pick<LocalnetSnapshot, 'phase' | 'pr
 }
 
 const NON_TEXT_INPUTS = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'range', 'color', 'image']);
-/** True for a focused control that takes typed text or an open choice. Plain buttons, checkboxes and the page itself are not. */
-export function isEditingField(element: { readonly tagName?: string; readonly type?: string; readonly isContentEditable?: boolean } | null | undefined): boolean {
+/**
+ * True for a focused control that holds text the person is typing. The refresh disables the form while it runs, which drops focus
+ * mid-word, so a field with text in it holds the tick back. An empty field does not, and neither does a select (its choice lives in
+ * state and survives), so a field left focused after use cannot stop the loop for good. An unknown value counts as text: fail closed.
+ */
+export function isEditingField(element: { readonly tagName?: string; readonly type?: string; readonly isContentEditable?: boolean; readonly value?: unknown } | null | undefined): boolean {
   if (!element) return false;
   if (element.isContentEditable === true) return true;
   const tag = typeof element.tagName === 'string' ? element.tagName.toUpperCase() : '';
-  if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
-  return tag === 'INPUT' && !NON_TEXT_INPUTS.has(String(element.type ?? 'text').toLowerCase());
+  const holdsText = element.value !== '';
+  if (tag === 'TEXTAREA') return holdsText;
+  return tag === 'INPUT' && !NON_TEXT_INPUTS.has(String(element.type ?? 'text').toLowerCase()) && holdsText;
+}
+
+/** Shown while an error notice stops the loop, so a buyer who is only waiting knows the screen is not updating itself. Null when nothing is waiting on the chain. */
+export const AUTO_REFRESH_PAUSED_NOTE = 'Automatic refresh is paused while this notice is showing. Your next action, or Refresh chain and messages, turns it back on.';
+export function autoRefreshPausedNote(snapshot: Pick<LocalnetSnapshot, 'wallet' | 'review' | 'trades'> | null | undefined): string | null {
+  return snapshot && snapshot.wallet !== null && snapshot.review === null && snapshot.trades.some(awaitsChain) ? AUTO_REFRESH_PAUSED_NOTE : null;
 }
 
 export interface RefreshTimers {

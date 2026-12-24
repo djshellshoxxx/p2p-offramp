@@ -10,7 +10,7 @@ import { resultCopy } from './result-copy.ts';
 import { exactAmount } from './display.ts';
 import { ACCEPT_MINUTES, ESCROW_HOURS, parseOfferTiming } from './offer-timing.ts';
 import { relayOffersNote, relayStatusNote, walletNote } from './relay-note.ts';
-import { isEditingField, scheduleAutoRefresh, shouldAutoRefresh } from './refresh-schedule.ts';
+import { autoRefreshPausedNote, isEditingField, scheduleAutoRefresh, shouldAutoRefresh } from './refresh-schedule.ts';
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
 import { downloadEncryptedBackup, LockedBackup } from '../ui/LockedBackup.tsx';
@@ -51,6 +51,10 @@ function RelayNote({ state, offers }: { state: string; offers?: boolean }) {
 }
 function WalletNote() {
   return <>{walletNote(null)}</>;
+}
+function AutoRefreshPausedNote({ snapshot }: { snapshot: LocalnetSnapshot }) {
+  const note = autoRefreshPausedNote(snapshot);
+  return note ? <p className="helper" data-testid="auto-refresh-paused">{note}</p> : null;
 }
 // Hands the registry's asset decimals to every trade card below it. Its context is read inside the component, never in
 // the slices of this file that the tests execute.
@@ -600,7 +604,8 @@ export function LocalnetRoot() {
           <p className="helper" data-testid="wallet-network">Wallet prompts here use local EVM chain <code>{config.network.chainIdentity}</code> and
             escrow <code>{config.network.deployments[0]?.address}</code>. Check that your wallet shows this chain before approving.
             Connecting asks your wallet to share an account. It moves no funds.</p>
-          <div className="actions"><button disabled={busy} onClick={() => { void send({ type: 'wallet.connect' }); }}>Connect wallet</button><button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'refresh' }); }}>Refresh chain and messages</button><button onClick={() => { watchLock({ type: 'user-lock' }); void send({ type: 'profile.lock' }); }}>Lock profile</button></div></>}
+          <div className="actions"><button disabled={busy} onClick={() => { void send({ type: 'wallet.connect' }); }}>Connect wallet</button><button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'refresh' }); }}>Refresh chain and messages</button><button onClick={() => { watchLock({ type: 'user-lock' }); void send({ type: 'profile.lock' }); }}>Lock profile</button></div>
+          {error && <AutoRefreshPausedNote snapshot={snapshot} />}</>}
       </section>
       {!unlocked && autoLocked && <AutoLockNotice />}
       {!unlocked && <LocalnetWalletPicker disabled={busy || !!startup || !!snapshot.restoreUncertain} onActive={setChoosingWallet} onSelect={selectWallet} />}
