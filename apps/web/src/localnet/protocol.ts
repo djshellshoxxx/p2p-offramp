@@ -65,6 +65,8 @@ export interface LocalnetSessionView {
   /** Bound to one explicit selection. Repeated takes can reuse a session ID. */
   readonly endId: string | null;
   readonly buyerAddress: string; readonly tradeId: string | null;
+  /** Display only: the offer under negotiation, keyed as in `ads`. The rest is null once it is unlisted or no longer matches the terms. */
+  readonly adKey: string; readonly assetId: string | null; readonly amountBaseUnits: string | null; readonly currency: string | null;
   /** The latest message of this negotiation that no relay acknowledged. Memory only: a lock or reload clears it. */
   readonly deliveryPending: { readonly rumorId: string; readonly retriesLeft: number } | null;
 }

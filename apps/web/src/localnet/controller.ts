@@ -214,6 +214,13 @@ export class LocalnetController {
       intent.version === 2 && intent.sendMarkedAt !== null && intent.action === 'approve' && intent.state === 'broadcast-unknown' &&
       intent.submission.chain === 'evm' && intent.submission.hash === null && intent.submission.nonce !== null;
   }
+  /** What a negotiation is about, from the public listing. A relisted offer that differs from agreed terms is not shown as theirs. */
+  #offerContext(session: SessionView, listed: readonly VerifiedAd[]): Pick<LocalnetSessionView, 'adKey' | 'assetId' | 'amountBaseUnits' | 'currency'> {
+    const adKey = adBookKey(session.seller, session.orderId), ad = listed.find(entry => entry.key === adKey)?.ad, terms = session.terms?.reviewed;
+    return ad && (!terms || terms.asset.id === ad.assetId && terms.amountBaseUnits === ad.amountMin && terms.agreement.fiatCurrency === ad.currency)
+      ? { adKey, assetId: ad.assetId, amountBaseUnits: ad.amountMin, currency: ad.currency }
+      : { adKey, assetId: null, amountBaseUnits: null, currency: null };
+  }
   /** When reconciliation may classify a marked send that left no hash. The marker itself stays untouched. */
   #holdView(intent: Intent): Pick<LocalnetTradeView['intents'][number], 'holdUntilBlock' | 'latestBlock'> {
     const until = intent.state === 'broadcast-unknown' && intent.submission.chain === 'evm' && intent.submission.hash === null
@@ -268,7 +275,7 @@ export class LocalnetController {
           amountBaseUnits: entry.ad.amountMin, currency: entry.ad.currency, expiresAtSeconds: entry.ad.expiresAtSeconds, own: entry.ad.maker === this.#publicKey })),
         sessions: open ? [...this.#sessionIds].flatMap(id => { const session = this.#exchange?.session(id); return session ? [{ id, role: session.role,
           state: session.state, selected: id === this.#selectedSessionId, endId: this.#endIdFor(session),
-          buyerAddress: session.buyerAddress, tradeId: session.terms?.hash ?? null, deliveryPending: this.#deliveryView(id) }] : []; }) : [],
+          buyerAddress: session.buyerAddress, tradeId: session.terms?.hash ?? null, ...this.#offerContext(session, listed), deliveryPending: this.#deliveryView(id) }] : []; }) : [],
         trades, review: open ? this.#review?.public ?? null : null,
         ...(open ? { tradeCapacity: { used: this.#trades.size, limit: MAX_TRADES } } : {}), error: this.#error },
     };

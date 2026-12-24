@@ -259,7 +259,9 @@ function Market({ config, snapshot, busy, send, exact, relayNote, walletNote: wa
 }
 
 /** Remount when the negotiation or wallet changes so private drafts cannot cross counterparties. */
-function OfferForm({ sessionId, busy, send }: { sessionId: string; busy: boolean; send: Send }) {
+function OfferForm({ sessionId, offer, busy, send }: { sessionId: string;
+  /** Display only. The Worker reads the listing again when it drafts the terms. */
+  offer?: string | null; busy: boolean; send: Send }) {
   const [fiatMinorUnits, setFiat] = useState('1000'), [paymentInstructions, setPayment] = useState('');
   const [acceptMinutes, setAcceptMinutes] = useState(String(ACCEPT_MINUTES.default)), [escrowHours, setEscrowHours] = useState(String(ESCROW_HOURS.default));
   // Display and pre-check only. The Worker counts the deadlines from its own clock when the review opens, and both reviews show them.
@@ -269,6 +271,7 @@ function OfferForm({ sessionId, busy, send }: { sessionId: string; busy: boolean
     if (!busy && timing.ok) void send({ type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits, fiatScale: 2, paymentInstructions,
       acceptForSeconds: timing.timing.acceptForSeconds, escrowForSeconds: timing.timing.escrowForSeconds });
   }}>
+    <h3>{offer ? `Terms for your offer: ${offer}` : 'Terms for an offer that is no longer listed'}</h3>
     <label htmlFor="localnet-fiat">Fiat amount in minor units</label>
     <input id="localnet-fiat" type="text" inputMode="numeric" pattern="[1-9][0-9]*" maxLength={30} required disabled={busy} value={fiatMinorUnits} onChange={event => setFiat(event.target.value)} />
     <p className="helper">Scale 2: 1000 minor units means 10.00 in the offer's currency.</p>
@@ -298,11 +301,12 @@ function OfferForm({ sessionId, busy, send }: { sessionId: string; busy: boolean
 
 function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send }) {
   const selected = snapshot.sessions.find(session => session.selected), endId = selected?.endId;
+  const offerOf = (session: LocalnetSnapshot['sessions'][number]) => session.amountBaseUnits ? `${session.amountBaseUnits} base units · ${session.assetId} / ${session.currency}` : null;
   return <section className="panel" aria-labelledby="sessions-title">
     <h2 id="sessions-title">Private negotiations</h2>
     {snapshot.sessions.length === 0 && <p className="helper">A request for terms starts a private negotiation.</p>}
     <ul className="localnet-session-list">{snapshot.sessions.map(session => <li key={session.id}>
-      <button data-session-key={session.id} disabled={busy} aria-pressed={session.selected} onClick={() => { void send({ type: 'session.select', sessionId: session.id }); }}>{session.role} · {session.state} · {session.id.slice(-12)}</button>
+      <button data-session-key={session.id} disabled={busy} aria-pressed={session.selected} onClick={() => { void send({ type: 'session.select', sessionId: session.id }); }}>{session.role} · {session.state} · {offerOf(session) ?? 'offer no longer listed'} · {session.id.slice(-12)}</button>
     </li>)}</ul>
     {snapshot.sessions.map(({ id, role, state, deliveryPending }) => deliveryPending && <section className="notice" key={'delivery:' + deliveryPending.rumorId} aria-label="Unconfirmed message" data-delivery-session={id}>
       <p id={'delivery-' + deliveryPending.rumorId}>The relay did not confirm your last message in {role} · {state} · {id.slice(-12)}. Your peer may not have it.</p>
@@ -314,7 +318,7 @@ function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: 
     {selected && <div data-session-id={selected.id}>
       <p>Buyer wallet <code>{selected.buyerAddress}</code></p>
       {selected.role === 'seller' && selected.state === 'taken' && !selected.tradeId && <OfferForm
-        key={`${selected.id}:${selected.buyerAddress}:${snapshot.wallet?.account}`} sessionId={selected.id} busy={busy || !snapshot.wallet} send={send} />}
+        key={`${selected.id}:${selected.buyerAddress}:${snapshot.wallet?.account}`} sessionId={selected.id} offer={offerOf(selected)} busy={busy || !snapshot.wallet} send={send} />}
       {selected.tradeId && <p>Trade <code>{selected.tradeId}</code></p>}
       {selected.role === 'buyer' && selected.state === 'offered' && selected.tradeId && <button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'review.prepare', action: 'accept', sessionId: selected.id }); }}>Review terms to accept</button>}
       {endId && <details key={endId + selected.tradeId}>
