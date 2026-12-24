@@ -308,13 +308,16 @@ async function verificationProfile() {
   const bytes = Buffer.from(JSON.stringify(raw)); profile.registry.bytes = bytes.toString('base64url'); profile.registry.sha256 = sha(bytes);
   return { profile, escrow: raw.networks[0].deployments[0].address, genesis: raw.networks[0].genesisHash };
 }
-/** Finalized blocks 1 (exits), 2 (withdrawal) and 3 (later exits); the finalized head is 0x10. */
-async function history({ token = ZERO, credit = 0n, edit = () => {} } = {}) {
+/** Finalized blocks 1 (exits), 2 (withdrawal) and 3 (later exits) below a parent-linked finalized head, 0x10 by default. */
+async function history({ token = ZERO, credit = 0n, top = 0x10, edit = () => {} } = {}) {
   const { profile, escrow, genesis } = await verificationProfile(), calls = [];
-  const blocks = { '0x0': { number: '0x0', hash: genesis, timestamp: '0x0' }, '0x1': { number: '0x1', hash: B1, timestamp: '0x100' },
-    '0x2': { number: '0x2', hash: B2, timestamp: '0x200' }, '0x3': { number: '0x3', hash: B3, timestamp: '0x900' }, '0x10': { number: '0x10', hash: H, timestamp: '0xa00' } };
+  const finalized = '0x'+top.toString(16), blocks = {};
+  for (let n = 0, parentHash = '0x'+word(0); n <= top; n++) {
+    const number = '0x'+n.toString(16), hash = n === top ? H : [genesis, B1, B2, B3][n] ?? '0x'+word(0xb10c0000 + n);
+    blocks[number] = { number, hash, parentHash, timestamp: n === top ? '0xa00' : ['0x0', '0x100', '0x200'][n] ?? '0x900' }; parentHash = hash;
+  }
   const tx = (hash, from, input, block, logs) => ({ hash, from, to: escrow, input, value: '0x0', status: '0x1', block, logs: logs.map(log => ({ address: escrow, ...log })) });
-  const chain = { finalized: '0x10', blocks, credit, trades: { [TRADE]: [2, token], [SECOND]: [2, token] }, txs: Object.fromEntries([
+  const chain = { finalized, blocks, credit, trades: { [TRADE]: [2, token], [SECOND]: [2, token] }, txs: Object.fromEntries([
     tx(RELEASE, SELLER, calldata('release', ['0x'+TRADE]), '0x1', [released(TRADE, token), deferredLog(TRADE, token)]),
     tx(SECOND_RELEASE, SELLER, calldata('release', ['0x'+SECOND]), '0x1', [released(SECOND, token), deferredLog(SECOND, token)]),
     tx(WITHDRAW, PAYER, calldata('withdraw', [BUYER, token]), '0x2', [withdrawnLog(2000n, { token })]),
@@ -355,7 +358,7 @@ test('settlement verification keeps the exit, the credit it created and the aggr
   assert.equal(value.anchor.hash, H);
   // The credit is already zero here, yet nothing in a settlement result claims a withdrawal.
   assert.doesNotMatch(JSON.stringify(value), /withdraw/i);
-  assert.ok(c.calls.length <= 20, `${c.calls.length} reads`);
+  assert.ok(c.calls.length <= 20 + 0x10 - 1, `${c.calls.length} reads: 20 plus one per ancestor header`);
   const direct = await history({ credit: 5000n, edit: chain => { chain.txs[RELEASE].logs.pop(); } }), paid = await direct.settlement(RELEASE);
   assert.equal(paid.creditCreated, null); assert.equal(paid.aggregateCredit.amount, '5000', 'another trade may own the shared credit');
 });
@@ -378,7 +381,7 @@ test('one withdrawal of a bucket shared by two trades names neither trade, befor
       withdrawal: { caller: PAYER, recipient: BUYER, token, amount: '2000' }, transaction: { hash: WITHDRAW, block: { number: '2', hash: B2 }, feeWei: '42000' },
       anchor: value.anchor, historicalOnly: true, releaseEnabled: false });
     assert.doesNotMatch(JSON.stringify(value), new RegExp(`trade|${TRADE}|${SECOND}`, 'i'));
-    assert.ok(c.calls.length <= 20); assert.equal(c.calls.some(call => call.method === 'eth_call'), false, 'a balance is never evidence of a withdrawal');
+    assert.ok(c.calls.length <= 20 + 0x10 - 2); assert.equal(c.calls.some(call => call.method === 'eth_call'), false, 'a balance is never evidence of a withdrawal');
   }
 });
 test('verification refuses wrong hash types, terms, buckets, logs and uncertain inclusion', async () => {
@@ -408,6 +411,22 @@ test('verification refuses wrong hash types, terms, buckets, logs and uncertain 
     'unknown escrow event': ['settlement', 'INTEGRITY_FAILURE', (chain, { escrow }) => { chain.txs[RELEASE].logs[1] = { address: escrow, topics: [H], data: '0x'+word(0)+word(1) }; }],
   };
   for (const [label, [command, code, edit]] of Object.entries(cases)) await refuses((await history({ edit }))[command](command === 'settlement' ? RELEASE : WITHDRAW), code, label);
+});
+test('verification binds a receipt to the finalized head through every parent hash, up to the reader bound', async () => {
+  const { MAX_ANCESTOR_WALK } = await import('../../packages/chain-evm/src/reader.ts');
+  for (const [command, height] of [['settlement', 1], ['withdrawal', 2]]) {
+    const hash = command === 'settlement' ? RELEASE : WITHDRAW;
+    const edge = await history({ top: height + MAX_ANCESTOR_WALK });
+    assert.equal((await edge[command](hash)).transaction.block.number, String(height), `${command} at the bound`);
+    const over = await history({ top: height + MAX_ANCESTOR_WALK + 1 });
+    await refuses(over[command](hash), 'UNAVAILABLE', `${command} beyond the bound`);
+    assert.equal(over.calls.some(call => call.params[0] === '0x'+height.toString(16)), false, 'no height-only header lookup');
+    // The header at the receipt's own height agrees with the receipt, but the finalized head does not descend from it.
+    for (const broken of ['0x10', '0xa', '0x3']) {
+      const fork = await history({ edit: chain => { chain.blocks[broken] = { ...chain.blocks[broken], parentHash: L }; } });
+      await refuses(fork[command](hash), 'INTEGRITY_FAILURE', `${command} with a broken link at ${broken}`);
+    }
+  }
 });
 test('verification checks its inputs before networking, honours cancellation and only ever reads', async () => {
   const c = await history(), { common } = c;

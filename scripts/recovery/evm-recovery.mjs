@@ -1,13 +1,15 @@
 /** Historical canonical-EVM recovery only. No signing, sending, funding or journal replay. */
 import { RegistryService } from '../../packages/domain/index.ts';
 import { parseTradeBinding } from '../../packages/schemas/index.ts';
-import { EvmChainReader } from '../../packages/chain-evm/src/reader.ts';
+import { EvmChainReader, MAX_ANCESTOR_WALK } from '../../packages/chain-evm/src/reader.ts';
 import { buildGetTrade, buildPendingWithdrawals, buildRelease, buildRefund, buildWithdraw, decodeEscrowLog, decodeTrade } from '../../packages/wallet/src/evm-escrow.ts';
 import { rpcClient } from '../sepolia/lib.mjs';
 
 export const RECOVERY_FORMAT = 'p2p-offramp/canonical-evm-recovery/v1';
 const HASH = /^0x[0-9a-f]{64}$/, DIGEST = /^[0-9a-f]{64}$/, ADDRESS = /^0x[0-9a-f]{40}$/;
 const ZERO = '0x'+'0'.repeat(40), codes = new WeakMap();
+// Verification also reads one header per block between a receipt and the finalized head, within the reader's own bound.
+const MAX_READS = 20, MAX_VERIFY_READS = MAX_READS + MAX_ANCESTOR_WALK;
 export class RecoveryError extends Error {
   constructor(code) { super('EVM recovery refused.'); this.code = code; codes.set(this, code); }
 }
@@ -66,9 +68,9 @@ export async function loadArchivedRecoveryProfile(input) {
   } catch (error) { return refuseRecovery(recoveryErrorCode(error)); }
 }
 
-/** One bounded read-only session: a registered endpoint, one deadline and at most 20 reads. `input` is a trade binding,
+/** One bounded read-only session: a registered endpoint, one deadline and at most `maxReads` reads. `input` is a trade binding,
  * or null when the command names no trade. The reader decodes only the canonical layout for the pinned runtime. */
-async function recoverySession({ profile, endpointId, request, signal }, input, work) {
+async function recoverySession({ profile, endpointId, request, signal }, input, maxReads, work) {
   let live;
   try {
     const deadline = performance.now()+10_000;
@@ -89,7 +91,7 @@ async function recoverySession({ profile, endpointId, request, signal }, input, 
     const transport = request ? undefined : rpcClient(endpoint.url, { timeoutMs: 10_000 });
     let reads = 0;
     const call = async (method, params = []) => {
-      guard(); if (++reads > 20) return refuseRecovery('LIMIT_EXCEEDED');
+      guard(); if (++reads > maxReads) return refuseRecovery('LIMIT_EXCEEDED');
       let onAbort;
       const cancelled = new Promise((_,reject) => { onAbort=()=>reject(stopped()); readSignal.addEventListener('abort',onAbort,{once:true}); });
       try {
@@ -107,7 +109,7 @@ async function recoverySession({ profile, endpointId, request, signal }, input, 
 
 /** Fresh native read. The isolated reader is used only for validateLive, never its escrow ABI. */
 function readRecovery(options) {
-  return recoverySession(options, options.binding, async ({ binding, network, deployment, live, call, guard, readSignal }) => {
+  return recoverySession(options, options.binding, MAX_READS, async ({ binding, network, deployment, live, call, guard, readSignal }) => {
     const identity = await live.validateLive(binding.networkId,binding.deploymentId,readSignal); guard();
     const identityAnchor = unwrap(identity);
     const anchor = header(await call('eth_getBlockByNumber',['latest',false]));
@@ -174,7 +176,7 @@ const transactionOf = proof => Object.freeze({ hash:proof.transactionHash, block
 export async function verifyEvmSettlement(options) {
   try {
     const transactionHash = text(options.hash,HASH);
-    return await recoverySession(options, options.binding, async ({ binding, deployment, live, call, guard, readSignal }) => {
+    return await recoverySession(options, options.binding, MAX_VERIFY_READS, async ({ binding, deployment, live, call, guard, readSignal }) => {
       const identity = await live.validateLive(binding.networkId,binding.deploymentId,readSignal); guard();
       const observed = unwrap(identity), escrow = deployment.address, getTrade = buildGetTrade(escrow,binding.tradeId);
       const raw = await call('eth_call',[{to:getTrade.to,data:getTrade.data},Object.freeze({blockHash:observed.hash,requireCanonical:true})]);
@@ -208,7 +210,7 @@ export async function verifyEvmWithdrawal(options) {
   try {
     const hash = text(options.hash,HASH), recipient = text(options.recipient,ADDRESS), token = text(options.token,ADDRESS);
     if (recipient === ZERO) return refuseRecovery('INVALID_INPUT');
-    return await recoverySession(options, null, async ({ network, deployment, live, guard, readSignal }) => {
+    return await recoverySession(options, null, MAX_VERIFY_READS, async ({ network, deployment, live, guard, readSignal }) => {
       const result = await live.withdrawal({ networkId:network.id, deploymentId:deployment.id, hash, recipient, token }, readSignal); guard();
       const proof = unwrap(result);
       return Object.freeze({ kind:'withdrawal', scope:proof.scope, networkId:network.id, deploymentId:deployment.id,

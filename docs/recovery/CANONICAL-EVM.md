@@ -126,6 +126,14 @@ Both commands only read. They need the transaction hash from your wallet, with
 its `0x` prefix, in lowercase. They never take a hash from a reference file.
 Running one shows the endpoint that hash together with your IP address.
 
+Verify soon after the transaction is finalized, and keep the output. The tool
+ties the transaction's block to the finalized head by reading every block
+header in between, at most 256 blocks. It refuses an older transaction with
+`UNAVAILABLE`, however often you try. A slow endpoint can hit the 10-second
+limit (`TIMEOUT`) before that. Neither code says that the transaction failed.
+For an older transaction, `inspect` still shows the trade's current state and
+the recipient's current credit, but it cannot prove a withdrawal.
+
 A payout can involve three separate facts, and the tool never infers one from another:
 
 1. **Settlement**: the release or refund ended the trade.
@@ -188,7 +196,8 @@ exits with status 1. Check the exit status before consuming `value`.
 | `ASSET_MISMATCH` | Check the package files against independently authenticated originals. Even editing the bundled README changes its digest. |
 | `WRONG_CHAIN` | Compare the reference network and deployment with the package profile, and check the selected endpoint's chain identity. |
 | `CONFLICT` | Inspect the trade again. Release and refund depend on state and chain time. Withdrawal requires a positive pending balance. For `verify-withdrawal`, the finalized transaction reverted and withdrew nothing. |
-| `UNAVAILABLE` | For a verify command, the transaction is unknown to the endpoint or not finalized, the trade is not finalized as released or refunded, or a read failed. This is uncertain, not a failure. Check again later and do not send another transaction because of it. |
+| `UNAVAILABLE` | For a verify command, the transaction is unknown to the endpoint or not finalized, the trade is not finalized as released or refunded, or a read failed. It is also returned when the transaction is more than 256 blocks below the finalized head, where checking again does not help. This is uncertain, not a failure. Otherwise check again later. Do not send another transaction because of this code. |
+| `TIMEOUT` | The endpoint did not answer every read within 10 seconds. For a verify command this is as uncertain as `UNAVAILABLE`. |
 | `INTEGRITY_FAILURE` | For a verify command, the transaction does not match. Check that the hash is of the right kind and belongs to this trade, or to this recipient and token. A reverted settlement, a reorganized block and a call routed through another contract are also refused with this code. |
 | `USER_REJECTED` | For `prepare-release`, compare `--from` with the stored seller. This code can occur before a wallet is involved. |
 

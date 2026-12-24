@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {encodeAbiParameters,encodeEventTopics,encodeFunctionData} from 'viem';
 import {keccak_256} from '@noble/hashes/sha3.js';
 import {readFile} from 'node:fs/promises';
-import {EvmChainReader} from '../src/reader.ts';
+import {EvmChainReader,MAX_ANCESTOR_WALK} from '../src/reader.ts';
 const {abi}=await readFile(new URL('../../../contracts/evm/abi/BasicEscrow.json',import.meta.url),'utf8').then(text=>{const raw=JSON.parse(text);return Array.isArray(raw)?{abi:raw}:raw;});
 const hx=n=>'0x'+n.repeat(64),addr=n=>'0x'+n.repeat(20);
 const recipient=addr('22'),caller=addr('77'),contract=addr('33'),token=addr('44'),zero=addr('00'),router=addr('88');
@@ -102,6 +102,27 @@ test('missing, unfinalized, reorged and reverted withdrawals stay distinct and n
  error((await inspect({receipt:{status:'0x0'},tx:{input:input(caller,zero)},logs:[]})).result,'INTEGRITY_FAILURE','a revert of another call');
  let finalReads=0;
  error((await inspect({handle:call=>call.method==='eth_getBlockByNumber'&&call.params[0]==='0xa'&&++finalReads===2?{...finalized,hash:hx('c')}:undefined})).result,'INTEGRITY_FAILURE','anchor changed during the read');
+});
+
+test('a withdrawal below the anchor is proven only through the parent hashes from the finalized head',async()=>{
+ const at=n=>'0x'+n.toString(16),name=(n,fork='')=>'0x'+Buffer.from(keccak_256(Buffer.from(`${fork}${n}`))).toString('hex');
+ const chain=(top,edit=block=>block)=>tag=>{const n=tag==='finalized'?top:Number(BigInt(tag));return edit(n?{number:at(n),hash:name(n),parentHash:n===1?genesis.hash:name(n-1),timestamp:at(n+1)}:genesis);};
+ const run=({top,height=5,block=name(height),edit,status='0x1'})=>{
+  const where={blockNumber:at(height),blockHash:block},headers=chain(top,edit);
+  return inspect({receipt:{...where,status},tx:where,logs:status==='0x1'?[place(withdrawn(),'0x4',where)]:[],handle:call=>call.method==='eth_getBlockByNumber'?headers(call.params[0]):undefined});
+ };
+ const read=calls=>calls.filter(call=>call.method==='eth_getBlockByNumber').map(call=>call.params[0]);
+ const near=await run({top:8}),value=ok(near.result);
+ assert.deepEqual([value.height,value.blockHash,value.anchor.hash,value.amount],['5',name(5),name(8),'2000']);
+ assert.deepEqual(read(near.calls),['0x0','finalized','0x7','0x6','0x5','0x8']);
+ error((await run({top:8,status:'0x0'})).result,'CONFLICT','finalized revert below the head');
+ error((await run({top:8,block:name(5,'fork')})).result,'INTEGRITY_FAILURE','the finalized chain has another block at that height');
+ // A fork backend answers the receipt, the transaction and the header at that height consistently with each other.
+ for(const status of ['0x1','0x0'])error((await run({top:8,status,block:name(5,'fork'),edit:b=>b.number==='0x5'?{...b,hash:name(5,'fork')}:b})).result,'INTEGRITY_FAILURE','consistent fork');
+ for(const broken of ['0x8','0x7','0x6'])error((await run({top:8,edit:b=>b.number===broken?{...b,parentHash:hx('f')}:b})).result,'INTEGRITY_FAILURE',`broken link at ${broken}`);
+ ok((await run({top:5+MAX_ANCESTOR_WALK})).result);
+ const deep=await run({top:6+MAX_ANCESTOR_WALK});
+ error(deep.result,'UNAVAILABLE','too deep to bind');assert.deepEqual(read(deep.calls),['0x0','finalized']);
 });
 
 test('request, deployment policy, asset and provider failures are refused with fixed codes',async()=>{
