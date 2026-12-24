@@ -96,15 +96,16 @@ function parseSellerFunds(reply: unknown): SellerFunds {
 }
 function fundingBalanceCheck(principal: string, funds: SellerFunds): SolanaFundingBalanceCheck {
   const required = funds.rentMinimum === null ? null : BigInt(principal) + funds.rentMinimum;
-  const status = funds.balance === null || required === null ? 'unknown' : funds.balance >= required ? 'sufficient' : 'insufficient';
+  const status = funds.balance === null || required === null ? 'unknown' : funds.balance >= required ? 'meets-minimum' : 'insufficient';
   return { status, balanceLamports: funds.balance === null ? null : String(funds.balance), requiredLamports: required === null ? null : String(required) };
 }
 function balanceFields(check: SolanaFundingBalanceCheck): SolanaReview['fields'] {
   const balance = check.balanceLamports ?? 'Unknown', required = check.requiredLamports ?? 'Unknown';
   const verdict = check.status === 'insufficient'
     ? `Warning: balance ${balance}, needs at least ${required} before fees. This funding can fail on chain and still burn its network fee. Nothing is blocked.`
-    : check.status === 'sufficient'
-      ? `Balance ${balance} covers the principal and escrow rent minimum (${required}) before fees. Network fees are not included.`
+    : check.status === 'meets-minimum'
+      ? `Balance ${balance} is at least the necessary minimum (${required}): principal plus escrow rent. This is a lower bound, not a guarantee. ` +
+        `The network fee and your wallet's own rent-exempt reserve are not included, so this funding can still fail on chain and burn its network fee. Nothing is blocked.`
       : 'Unknown: the finalized seller balance or the escrow rent minimum could not be read. Nothing is blocked.';
   return [{ label: 'Seller balance, finalized (lamports)', value: balance },
     { label: 'Needed before fees, at least (lamports)', value: required }, { label: 'Seller balance check', value: verdict }];

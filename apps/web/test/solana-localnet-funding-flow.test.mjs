@@ -298,7 +298,7 @@ const setSeller = (f, lamports) => lamports === null ? f.env.cluster.world.accou
   : f.env.cluster.world.accounts.set(SELLER.address, account(new Uint8Array(0), SYSTEM, { lamports }));
 const sellerReads = f => f.env.cluster.calls.filter(c => c.method === 'getMultipleAccounts' && c.params[0][0] === SELLER.address);
 const rentMinimum = () => escrowRentMinimum(rentBytes());
-for (const [label, lamports, status] of [['covers principal plus rent exactly', 502436000, 'sufficient'], ['is one lamport short', 502435999, 'insufficient'],
+for (const [label, lamports, status] of [['meets the principal plus rent minimum exactly', 502436000, 'meets-minimum'], ['is one lamport short', 502435999, 'insufficient'],
   ['is a missing account', null, 'insufficient']]) test('funding review seller balance ' + label + ' and never blocks confirmation', async t => {
   const f = await ready(t); setSeller(f, lamports);
   const required = (BigInt(f.env.terms.amountBaseUnits) + rentMinimum()).toString(), balance = String(lamports ?? 0);
@@ -307,7 +307,14 @@ for (const [label, lamports, status] of [['covers principal plus rent exactly', 
   assert.deepEqual(review.balanceCheck, { status, balanceLamports: balance, requiredLamports: required });
   assert.equal(fields[BALANCE], balance); assert.equal(fields[NEEDED], required);
   if (status === 'insufficient') assert.match(fields[CHECK], new RegExp('^Warning: balance ' + balance + ', needs at least ' + required + ' before fees'));
-  else assert.doesNotMatch(fields[CHECK], /Warning/);
+  else {
+    assert.doesNotMatch(fields[CHECK], /Warning/);
+    // The minimum is necessary, not enough: the fee and the seller's own rent-exempt reserve are outside it, so the line must not say "covers".
+    assert.match(fields[CHECK], new RegExp('^Balance ' + balance + ' is at least the necessary minimum \\(' + required + '\\)'));
+    assert.match(fields[CHECK], /lower bound, not a guarantee/); assert.match(fields[CHECK], /network fee/);
+    assert.match(fields[CHECK], /your wallet's own rent-exempt reserve are not included/); assert.match(fields[CHECK], /can still fail/);
+    assert.doesNotMatch(fields[CHECK], /covers|sufficient|enough to fund/i);
+  }
   for (const cost of ['Network fee (lamports)', 'Escrow rent (lamports)', 'Total debit (lamports)']) assert.equal(fields[cost], 'Unknown');
   const reads = sellerReads(f); assert.equal(reads.length, 1);
   assert.deepEqual(reads[0].params, [[SELLER.address, RENT], { commitment: 'finalized', encoding: 'base64' }]);
@@ -317,7 +324,7 @@ for (const [label, lamports, status] of [['covers principal plus rent exactly', 
 test('seller balance check adds no RPC method and leaves the message, planner and send untouched', async t => {
   const rich = await ready(t), poor = await ready(t); setSeller(rich, 10 ** 12); setSeller(poor, 1);
   const a = success(await rich.prepare()).snapshot.review, b = success(await poor.prepare()).snapshot.review;
-  assert.equal(a.balanceCheck.status, 'sufficient'); assert.equal(b.balanceCheck.status, 'insufficient');
+  assert.equal(a.balanceCheck.status, 'meets-minimum'); assert.equal(b.balanceCheck.status, 'insufficient');
   assert.deepEqual(a.walletRequest, b.walletRequest); assert.equal(fieldsOf(a)['Message (base64)'], fieldsOf(b)['Message (base64)']);
   for (const f of [rich, poor]) {
     const allowed = new Set(['getGenesisHash', 'getMultipleAccounts', 'getBlock', 'getLatestBlockhash', 'getSignatureStatuses', 'getBlockHeight', 'isBlockhashValid', 'getFirstAvailableBlock']);
@@ -332,7 +339,7 @@ test('seller balance check follows the Rent sysvar threshold and reports unknown
     const f = await ready(t); f.env.cluster.world.accounts.set(RENT, account(rentBytes(6960, threshold), SYSVAR)); setSeller(f, 10 ** 12);
     const review = success(await f.prepare()).snapshot.review;
     assert.equal(review.balanceCheck.requiredLamports, String(BigInt(f.env.terms.amountBaseUnits) + factor * rentMinimum()));
-    assert.equal(review.balanceCheck.status, 'sufficient');
+    assert.equal(review.balanceCheck.status, 'meets-minimum');
   }
   const odd = await ready(t); odd.env.cluster.world.accounts.set(RENT, account(rentBytes(6960, '000000000000e03f'), SYSVAR)); setSeller(odd, 10 ** 12);
   // The reader's own finalized read tolerates an unrecognized rent rule before funding; the display degrades instead of blocking.

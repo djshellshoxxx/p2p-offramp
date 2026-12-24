@@ -47,10 +47,12 @@ interface SolanaReviewBase {
 }
 /**
  * Display-only affordability hint for a funding review. It never gates, alters or retries anything: a read failure or an
- * unrecognized rent rule is `unknown`, and a shortfall only warns. Network fees are not included and not estimated.
+ * unrecognized rent rule is `unknown`, and a shortfall only warns. `meets-minimum` is a necessary lower bound, never a
+ * promise: the network fee and the seller wallet's own rent-exempt reserve are neither included nor estimated, so funding
+ * can still fail.
  */
 export interface SolanaFundingBalanceCheck {
-  readonly status: 'sufficient' | 'insufficient' | 'unknown';
+  readonly status: 'meets-minimum' | 'insufficient' | 'unknown';
   /** Seller lamports in the finalized read (a missing account is `'0'`), or null when the read could not be established. */
   readonly balanceLamports: string | null;
   /** Principal plus the escrow rent-exempt minimum, before network fees (u64 decimal), or null when the rent rule is unknown. */
