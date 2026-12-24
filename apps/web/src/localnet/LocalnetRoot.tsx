@@ -9,7 +9,9 @@ import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
 import { downloadEncryptedBackup, LockedBackup } from '../ui/LockedBackup.tsx';
 import { LocalBackupVerification, type Verify } from '../ui/LocalBackupVerification.tsx';
+import { LOCAL_RESTORE_UNCERTAIN, localRestoreRefusal } from '../ui/local-restore-outcome.ts';
 import { checkDisplayText } from '../ui/trade/display-text.ts';
+import { formatUnits } from '../ui/trade/trade-terms-display.ts';
 import { SettlementReceipt } from './SettlementReceipt.tsx';
 import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
 import { LocalnetWalletPicker } from './LocalnetWalletPicker.tsx';
@@ -96,8 +98,10 @@ function BackupPanel({ unlocked, busy, send, uncertain }: { unlocked: boolean; b
     setSourcePass(''); setDestinationPass(''); setFile(null); if (fileInput.current) fileInput.current.value = '';
     setRestoring(true); setNotice('');
     try {
-      await send(async () => ({ type: 'backup.restore', bytes: new Uint8Array(await selected.arrayBuffer()),
+      const result = await send(async () => ({ type: 'backup.restore', bytes: new Uint8Array(await selected.arrayBuffer()),
         sourcePassphrase, destinationPassphrase }));
+      // Only a definitive refusal says nothing was saved. An uncertain outcome keeps the inventory hold below.
+      if (result && !result.ok) setNotice(localRestoreRefusal(result.code) ?? '');
     } catch { setNotice('The backup file could not be read.'); }
     finally { setRestoring(false); }
   };
@@ -108,7 +112,7 @@ function BackupPanel({ unlocked, busy, send, uncertain }: { unlocked: boolean; b
       <button disabled={busy} onClick={() => { void exportBackup(); }}>Download unchecked encrypted backup</button>
     </>}
     {uncertain && <div className="notice error" role="alert">
-      <p>The restore may have saved a profile. Check the complete list of stored profiles before importing again. A listed ID alone cannot confirm which profile was saved.</p>
+      <p>{LOCAL_RESTORE_UNCERTAIN}</p>
       <button disabled={busy} onClick={() => { void send({ type: 'status' }); }}>Recheck stored profiles</button>
     </div>}
     <details><summary>Restore an encrypted backup</summary>
@@ -133,6 +137,13 @@ function Market({ config, snapshot, busy, send }: { config: LocalnetConfig; snap
     asset.transferPolicy === 'exact-transfer' && config.network.deployments[0]!.supportedAssetIds.includes(asset.id));
   const [assetId, setAssetId] = useState(assets[0]?.id ?? ''), [amount, setAmount] = useState('10000000000000000'), [currency, setCurrency] = useState('USD');
   const [withdrawnKey, setWithdrawnKey] = useState<string | null>(null);
+  // Exact bigint display only. The Worker and wallet review remain the authority for the amount that is signed.
+  const decimalsOf = (id: string) => config.network.assets.find(asset => asset.id === id)?.decimals;
+  const exact = (units: string, id: string) => {
+    const decimals = decimalsOf(id), shown = decimals === undefined || !/^[1-9][0-9]*$/.test(units) ? null : formatUnits(units, decimals);
+    return shown?.ok ? `${shown.value} ${id}` : null;
+  };
+  const entered = exact(amount, assetId);
   // Retire idle listings locally. The Worker still revalidates each action against its verified book.
   const [expiredThrough, setExpiredThrough] = useState(0);
   const now = Math.max(expiredThrough, Date.now());
@@ -158,7 +169,9 @@ function Market({ config, snapshot, busy, send }: { config: LocalnetConfig; snap
     <form onSubmit={event => { event.preventDefault(); void send({ type: 'ad.publish', assetId, amountBaseUnits: amount, currency }); }}>
       <div className="localnet-columns">
         <div><label htmlFor="localnet-asset">Asset</label><select id="localnet-asset" value={assetId} onChange={event => setAssetId(event.target.value)}>{assets.map(asset => <option key={asset.id} value={asset.id}>{asset.id} · {asset.decimals} decimals</option>)}</select></div>
-        <div><label htmlFor="localnet-amount">Amount in base units</label><input id="localnet-amount" type="text" inputMode="numeric" pattern="[1-9][0-9]*" maxLength={78} required value={amount} onChange={event => setAmount(event.target.value)} /></div>
+        <div><label htmlFor="localnet-amount">Amount in base units</label><input id="localnet-amount" type="text" inputMode="numeric" pattern="[1-9][0-9]*" maxLength={78} required aria-describedby="localnet-amount-display" value={amount} onChange={event => setAmount(event.target.value)} />
+          <p className="helper" id="localnet-amount-display" aria-live="polite">{entered === null ? 'Enter a whole number of base units, without leading zeros.'
+            : `${entered}. The buyer receives exactly this amount on release. No protocol fee is deducted. Network fees are paid separately and shown in each wallet review.`}</p></div>
         <div><label htmlFor="localnet-currency">Fiat currency</label><input id="localnet-currency" type="text" pattern="[A-Z]{3}" maxLength={3} required value={currency} onChange={event => setCurrency(event.target.value.toUpperCase())} /></div>
       </div>
       <div className="actions"><button disabled={busy || !snapshot.wallet || !assetId} type="submit">Publish sell offer</button></div>
@@ -168,6 +181,7 @@ function Market({ config, snapshot, busy, send }: { config: LocalnetConfig; snap
       {offers.length === 0 && <p className="helper">No current verified offers.</p>}
       {offers.map(ad => <article className="localnet-item" key={ad.withdrawEventId ?? ad.key} data-ad-key={ad.key}>
         <h3>{ad.amountBaseUnits} base units · {ad.assetId} / {ad.currency}</h3>
+        {exact(ad.amountBaseUnits, ad.assetId) !== null && <p className="helper">{exact(ad.amountBaseUnits, ad.assetId)}</p>}
         <p className="helper">Maker <code>{ad.maker}</code></p>
         <p className="helper">Expires {new Date(Number(ad.expiresAtSeconds) * 1000).toLocaleString()}</p>
         {ad.own ? <p>Your offer</p> : <button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'ad.take', adKey: ad.key }); }}>Request private terms</button>}
@@ -325,7 +339,7 @@ function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: 
       <p role="status">Approval receipt verified. The original transaction {recovered.state === 'failed' ? 'reverted' : 'succeeded'}.
         This check sent no transaction. See Transaction recovery status for the hash.</p>}
     <h4>Encrypted trade messages</h4>
-    {trade.chatUnavailable ? <p className="notice" role="status">Encrypted chat history is unavailable. Refresh to try again. See the escrow status above for release or refund options.</p> : <>
+    {trade.chatUnavailable ? <p className="notice" role="status">Encrypted chat history is unavailable. Refresh to try again. See the escrow status above for release, refund, or receipt options that work directly on chain without chat.</p> : <>
       <ol className="localnet-messages" aria-label="Trade messages">{trade.chat.map(message => <li key={message.id}><strong>{message.direction === 'outbound' ? 'You' : 'Peer'}:</strong> <span className="localnet-preserve">{message.text}</span></li>)}</ol>
       <form onSubmit={event => { event.preventDefault(); const body = text; setText(''); void send({ type: 'chat.send', tradeId: trade.id, text: body }); }}>
         <label htmlFor={`chat-${trade.id}`}>Message to peer</label><textarea id={`chat-${trade.id}`} rows={2} maxLength={4000} required value={text} onChange={event => setText(event.target.value)} />
@@ -444,6 +458,7 @@ export function LocalnetRoot() {
       : error === 'UNSAFE_PAYMENT_TEXT' ? <p className="warning" role="alert">{t.instructionsHidden}</p>
       : error === 'NEGOTIATION_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The negotiation ended here. The relay did not confirm delivery, so your peer may still see it as open.</p>
       : error === 'AD_WITHDRAWAL_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The offer was withdrawn in this session. The relay did not confirm the request. The offer may reappear until it expires.</p>
+      : error === 'CHAT_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The message was saved locally, but the relay did not confirm delivery. Your peer may not see it. Funded escrow release, timeout refund, and receipt checks work directly on chain without chat.</p>
       : error === 'AD_UNAVAILABLE' ? <p className="notice error" role="alert">This offer changed or is no longer available. Check the current listing before trying again.</p>
       : error === 'WRONG_CHAIN' ? <p className="notice error" role="alert"><code>WRONG_CHAIN</code>. Reconnect the original wallet on local chain 31337 and refresh. If a transaction is still marked prepared, wait for more blocks and refresh again before starting a new review.</p>
       : error === 'APPROVAL_UNVERIFIED' ? <p className="notice error" role="alert">The approval receipt could not be verified. The transaction remains uncertain. Check the original transaction in your wallet history. Do not submit another approval.</p>
@@ -455,6 +470,9 @@ export function LocalnetRoot() {
         {walletAvailable && <p>Wallet provider: <bdi>{walletName ?? 'Browser default'}</bdi> (unverified)</p>}
         {unlocked && <><p className="helper">Profile <code>{snapshot.profileId}</code><br />Messaging identity <code>{snapshot.publicKey}</code></p>
           <p>Wallet: <code data-testid="wallet-account">{snapshot.wallet?.account ?? 'not connected'}</code></p>
+          <p className="helper" data-testid="wallet-network">Wallet prompts here use local EVM chain <code>{config.network.chainIdentity}</code> and
+            escrow <code>{config.network.deployments[0]?.address}</code>. Check that your wallet shows this chain before approving.
+            Connecting asks your wallet to share an account. It moves no funds.</p>
           <div className="actions"><button disabled={busy} onClick={() => { void send({ type: 'wallet.connect' }); }}>Connect wallet</button><button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'refresh' }); }}>Refresh chain and messages</button><button onClick={() => { void send({ type: 'profile.lock' }); }}>Lock profile</button></div></>}
       </section>
       {!unlocked && <LocalnetWalletPicker disabled={busy || !!startup || !!snapshot.restoreUncertain} onActive={setChoosingWallet} onSelect={selectWallet} />}
