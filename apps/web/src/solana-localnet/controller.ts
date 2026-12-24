@@ -12,6 +12,7 @@ import { riskKey, riskRecord, riskRecordId, validRiskRecord } from './manual-ris
 import type { SolanaLocalnetConfig } from './config.ts';
 import type { SolanaCommand, SolanaResult, SolanaReview, SolanaRiskAcknowledgement, SolanaMigrationReview, SolanaRebuild, SolanaSnapshot, SolanaTradeView, SolanaFundingProposalView } from './protocol.ts';
 import { clearVerificationInput, fields, fail, isLockedCommand, parseMigrationReview, parseSolanaCommand, SolanaUiFailure } from './validation.ts';
+import { WATCH_ONLY_COMMANDS } from './protocol.ts';
 
 const RECORD_FORMAT = 'p2p-offramp/solana-local-recovery/v1';
 const MAX_TRADES = 8, REVIEW_MS = 30000, IDLE_MS = 300000;
@@ -83,8 +84,17 @@ function fundingFields(view: ReturnType<typeof projectNativeFundingReview>): Sol
     ['Total debit (lamports)', 'Unknown'], ['Peer acceptance', 'Not established'], ['Funding outcome', 'Not established'],
   ].map(([label, value]) => ({ label: label!, value: value! }));
 }
+const refuseWatchOnly = async (): Promise<never> => { throw Error('WATCH_ONLY'); };
+/** The native client requires both ports. In watch-only mode it holds these, which can only refuse. */
+const WATCH_ONLY_WALLET: SolanaWalletPort = { features: {
+  'standard:connect': { version: '1.0.0', connect: refuseWatchOnly },
+  'solana:signTransaction': { version: '1.0.0', supportedTransactionVersions: [], signTransaction: refuseWatchOnly },
+} };
+const WATCH_ONLY_SEND: SolanaSendRpc = { sendTransaction: refuseWatchOnly };
 export interface SolanaControllerOptions {
   readonly exportOnly?: boolean;
+  /** Read finalized state without a wallet. Both ports must be null, so no caller can hand this mode a signer or sender. */
+  readonly watchOnly?: boolean;
   readonly store?: VaultStore; readonly onSnapshot?: (snapshot: SolanaSnapshot) => void;
   readonly now?: () => number; readonly monotonicNow?: () => number;
 }
@@ -104,9 +114,14 @@ export class SolanaRecoveryController {
   #restoredProfileId: string | null = null; #restoreUncertain = false;
   #idle: ReturnType<typeof setTimeout> | undefined; #reviewTimer: ReturnType<typeof setTimeout> | undefined;
   constructor(
-    config: SolanaLocalnetConfig, wallet: SolanaWalletPort, rpc: SolanaReadRpc, sendRpc: SolanaSendRpc,
+    config: SolanaLocalnetConfig, wallet: SolanaWalletPort | null, rpc: SolanaReadRpc, sendRpc: SolanaSendRpc | null,
     options: SolanaControllerOptions = {},
   ) {
+    if (options.watchOnly) {
+      if (wallet !== null || sendRpc !== null || options.exportOnly) fail('INVALID_INPUT');
+      wallet = WATCH_ONLY_WALLET; sendRpc = WATCH_ONLY_SEND;
+    }
+    if (wallet === null) fail('INVALID_INPUT');
     if (config.ReleaseEnabled !== 0 || config.network.chain !== 'solana' || config.network.environment !== 'local') fail('WRONG_CHAIN');
     if (!rpc || typeof rpc !== 'object' || !isSolanaSendRpc(sendRpc) || (sendRpc as unknown) === (rpc as unknown)) fail('INVALID_INPUT');
     this.#config = config; this.#walletPort = wallet; this.#rpc = rpc; this.#sendRpc = sendRpc; this.#options = options;
@@ -286,7 +301,8 @@ export class SolanaRecoveryController {
         intents: trade.intents.map(r => ({ ...this.#identity(r), id: r.intentId, action: r.action, state: displayState(r), signature: r.signature,
           canRebuild: (r.action === 'release' || r.action === 'refund' || r.action === 'payout') && eligible(r.action, r.intentId) })),
         payoutBlockedBy: blockers, rentTopUpLamports: topUp, canRelease: eligible('release'), canRefund: eligible('refund'),
-        canPayout: eligible('payout') };
+        canPayout: eligible('payout'),
+        ...(this.#options.watchOnly ? { exits: exits?.ok ? exits.value.exits : [] } : {}) };
     }) : [];
     const inventory = open ? this.#inventory() : [], groups = new Map<string, Set<string>>();
     for (const item of inventory) for (const key of item.reservations) {
@@ -361,13 +377,17 @@ export class SolanaRecoveryController {
     }
     await this.#refresh(true);
   }
+  /** Startup recovery cancels this profile's unsigned intents. Watch-only observes them and leaves that write to the wallet mode. */
+  #recover(client: SolanaEscrowClient, bound: BoundSolanaTrade) {
+    return this.#options.watchOnly ? client.reconcile(bound) : client.recover(bound);
+  }
   async #refresh(recover = false): Promise<void> {
     const epoch = this.#epoch, client = this.#native();
     for (const trade of this.#trades.values()) {
       trade.snapshot = null;
       try {
         if (recover) {
-          trade.intents = value(await client.recover(trade.bound)); this.#guard(epoch);
+          trade.intents = value(await this.#recover(client, trade.bound)); this.#guard(epoch);
         }
         let read = value(await client.read(trade.bound)); this.#guard(epoch);
         if (!read.escrow || read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
@@ -505,7 +525,7 @@ export class SolanaRecoveryController {
       const liveReview = retained && this.#reviewFresh(retained.public) &&
         retained.kind === 'funding' && retained.owner.proposal === proposal && this.#ownsFunding(retained.owner);
       if (!liveReview) {
-        state.intents = value(await client.recover(proposal.bound)); this.#guard(epoch);
+        state.intents = value(await this.#recover(client, proposal.bound)); this.#guard(epoch);
       }
       read = value(await client.read(proposal.bound)); this.#guard(epoch);
       if (read.escrow && read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
@@ -722,6 +742,8 @@ export class SolanaRecoveryController {
   async #execute(command: SolanaCommand): Promise<SolanaResult> {
     if (this.#closed) return { ok: false, code: 'LOCKED', snapshot: this.snapshot() };
     if (this.#options.exportOnly && !isLockedCommand(command.type))
+      return { ok: false, code: 'WALLET_REQUIRED', snapshot: this.snapshot() };
+    if (this.#options.watchOnly && !WATCH_ONLY_COMMANDS.has(command.type))
       return { ok: false, code: 'WALLET_REQUIRED', snapshot: this.snapshot() };
     if (command.type === 'profile.lock') { this.#drop(); this.#emit(); return { ok: true, snapshot: this.snapshot() }; }
     if (command.type === 'status') {

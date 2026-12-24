@@ -18,14 +18,15 @@ const words = node => Array.isArray(node) ? node.map(words).join('') : typeof no
 
 // Maintained TSX handlers with controlled client results; real controller/schema coverage is separate.
 // This does not claim native browser, Worker, chain or download-manager execution.
-async function mounted(t, initialProposal = {}) {
+async function mounted(t, initialProposal = {}, options = {}) {
   const states = [], refs = [], effects = [], calls = [], downloads = [], blobs = [];
   let stateAt = 0, refAt = 0, effectAt = 0, live = true, listener, held, disposals = 0;
   let snapshot = { version: 1, phase: 'ready', profileIds: [PROFILE], profileId: PROFILE, wallet: null, review: null, error: null, proposals: [{ ...proposalView, bindingStatus: 'available', recoveryRetained: false, escrowConflict: false, state: 'absent', walletConnected: true, ...initialProposal }], tradeCapacity: { used: 1, limit: 8 },
     trades: [{ id: TRADE, manualRiskAcknowledged: true, role: 'seller', seller: 'public-seller', buyer: 'public-buyer', amountBaseUnits: '100',
       deadlineSeconds: '2000', escrow: 'public-escrow', state: 'funded', paidOut: false, chainTimeSeconds: '1000',
-      restored: false, intents: [], payoutBlockedBy: [], rentTopUpLamports: null, canRelease: false, canRefund: false, canPayout: false }] };
-  const client = { snapshot: () => snapshot, subscribe(fn) { listener = fn; fn(snapshot); return () => {}; }, dispose() { disposals++; },
+      restored: false, intents: [], payoutBlockedBy: [], rentTopUpLamports: null, canRelease: false, canRefund: false, canPayout: false, ...options.trade }] };
+  const created = [];
+  const client = { exportOnly: false, watchOnly: options.watchOnly === true, snapshot: () => snapshot, subscribe(fn) { listener = fn; fn(snapshot); return () => {}; }, dispose() { disposals++; },
     async request(command) {
       calls.push(command);
       if (['funding.proposal.import', 'funding.prepare', 'funding.wallet.connect'].includes(command.type) && held) return held.promise;
@@ -44,8 +45,8 @@ async function mounted(t, initialProposal = {}) {
     MAX_BACKUP_BYTES: 64 * 1024 * 1024, Uint8Array, TextEncoder, Blob, document,
     URL: { createObjectURL(blob) { blobs.push(blob); return 'blob:ordinary-recovery-test'; }, revokeObjectURL() {} }, setTimeout() {},
     SOLANA_LOCALNET_BANNER: 'Local test', __P2P_SOLANA_LOCALNET_CONFIG__: {}, parseSolanaLocalnetConfig: async () => ({}),
-    createSolanaRecoveryClient: () => client,
-    discoverSolanaWallets(fn) { fn([{ id: 1, name: 'Ordinary fixture wallet', wallet: {} }]); return () => {}; },
+    createSolanaRecoveryClient(...args) { created.push(args); return client; },
+    discoverSolanaWallets(fn) { fn(options.watchOnly ? [] : [{ id: 1, name: 'Ordinary fixture wallet', wallet: {} }]); return () => {}; },
     useCallback: fn => fn, LocalBackupVerification: 'verify-backup', LockedBackup: 'locked-backup', React: { Fragment: 'fragment' }, jsx: (type, props, ...children) => ({ type, props: { ...props, children } }),
   };
   runInNewContext(`${emitted}\nglobalThis.Root = SolanaLocalnetRoot;`, context);
@@ -57,11 +58,15 @@ async function mounted(t, initialProposal = {}) {
   const button = label => { const node = nodes(render(), n => n.type === 'button' && words(n) === label)[0]; assert.ok(node); return node; };
   const unmount = () => { if (live) { for (const effect of effects) effect.stop?.(); live = false; } };
   t.after(unmount); render();
-  nodes(render(), n => n.type === 'select' && n.props.id === 'solana-wallet-choice')[0].props.onChange({ target: { value: '1' } });
-  button('Use selected wallet').props.onClick(); await turn();
+  if (options.watchOnly) button('Open watch-only without a wallet').props.onClick();
+  else {
+    nodes(render(), n => n.type === 'select' && n.props.id === 'solana-wallet-choice')[0].props.onChange({ target: { value: '1' } });
+    button('Use selected wallet').props.onClick();
+  }
+  await turn();
   const input = () => { const node = nodes(render(), n => n.type === 'textarea' && n.props.id === 'solana-funding-proposal-json')[0]; assert.ok(node); return node; };
   const fill = () => input().props.onChange({ target: { value: proposalText } });
-  return { render, button, input, fill, calls, downloads, unmount,
+  return { render, button, input, fill, calls, created, downloads, unmount,
     disposals: () => disposals,
     changeTrade(fields) { snapshot = { ...snapshot, trades: [{ ...snapshot.trades[0], ...fields }] }; listener(snapshot); },
     changeProposal(fields) { snapshot = { ...snapshot, proposals: [{ ...snapshot.proposals[0], ...fields }] }; listener(snapshot); },

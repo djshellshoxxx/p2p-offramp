@@ -3,6 +3,7 @@ import { parseBackupVerificationReceipt } from '../../../../packages/schemas/ind
 import { clearVerificationInput, isLockedCommand, parseMigrationReview, parseSolanaCommand } from './validation.ts';
 import type { SolanaLocalnetConfig } from './config.ts';
 import { createSolanaWalletBridge, type BrowserSolanaWallet } from './wallet-bridge.ts';
+import { WATCH_ONLY_COMMANDS } from './protocol.ts';
 import type { SolanaBrowserClient, SolanaCommand, SolanaResult, SolanaSnapshot, SolanaWorkerInput, SolanaWorkerOutput } from './protocol.ts';
 
 function isWalletRefusal(error: unknown): boolean {
@@ -13,9 +14,14 @@ function isWalletRefusal(error: unknown): boolean {
   } catch { return false; }
 }
 
-export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet: BrowserSolanaWallet | null): SolanaBrowserClient {
+export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet: BrowserSolanaWallet | null,
+  withoutWallet: 'locked-export' | 'watch-only' = 'locked-export'): SolanaBrowserClient {
   if (config.ReleaseEnabled !== 0) throw Error('LOCAL_PROFILE_REQUIRED');
-  const worker = wallet === null
+  const watchOnly = withoutWallet === 'watch-only';
+  if (watchOnly && wallet !== null) throw Error('WATCH_ONLY_WALLET');
+  const worker = watchOnly
+    ? new Worker(new URL('./solana-localnet.worker.ts', import.meta.url), { type: 'module', name: 'solana-watch-only' })
+    : wallet === null
     ? new Worker(new URL('./solana-localnet.worker.ts', import.meta.url), { type: 'module', name: 'solana-locked-export' })
     : new Worker(new URL('./solana-localnet.worker.ts', import.meta.url), { type: 'module', name: 'solana-localnet' });
   let closed = false, sequence = 0, epoch = 0, privateBlocked = true, walletBlocked = true, reviewBlocked = true;
@@ -134,11 +140,11 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
   worker.addEventListener('message', onMessage); worker.addEventListener('messageerror', dispose); worker.addEventListener('error', dispose);
   globalThis.addEventListener('pagehide', dispose);
   return {
-    exportOnly: !bridge,
+    exportOnly: !bridge && !watchOnly, watchOnly,
     request(command) {
       if (command.type === 'backup.verify') return verifyBackup(command);
       if (closed) return Promise.resolve({ ok: false, code: 'LOCKED', snapshot: blank() });
-      if (!bridge && !isLockedCommand(command.type))
+      if (!bridge && !(watchOnly ? WATCH_ONLY_COMMANDS.has(command.type) : isLockedCommand(command.type)))
         return Promise.resolve({ ok: false, code: 'WALLET_REQUIRED', snapshot: snapshot ?? blank() });
       if (!privateBlocked && command.type === 'backup.exportLocked')
         return Promise.resolve({ ok: false, code: 'UNAUTHORIZED', snapshot: snapshot ?? blank() });

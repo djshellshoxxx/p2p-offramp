@@ -33,6 +33,11 @@ export type SolanaCommand =
   | { readonly type: 'review.prepare'; readonly tradeId: string; readonly action: RecoveryAction;
       readonly fiatReceiptConfirmed?: boolean; readonly maxRentTopUpLamports?: string; readonly rebuildOf?: SolanaRebuild }
   | { readonly type: 'review.confirm' | 'funding.review.expire'; readonly reviewId: string };
+/** The complete watch-only surface. Anything absent here, including every later command, is refused without a wallet. */
+export const WATCH_ONLY_COMMANDS: ReadonlySet<SolanaCommand['type']> = new Set<SolanaCommand['type']>([
+  'status', 'profile.create', 'profile.unlock', 'profile.lock', 'backup.restore', 'backup.export', 'backup.exportLocked',
+  'recovery.import', 'recovery.export', 'refresh',
+]);
 export type SolanaWalletRequest = { readonly method: 'connect' } | {
   readonly method: 'signTransaction'; readonly account: string; readonly chain: 'solana:localnet'; readonly transaction: string;
 };
@@ -58,6 +63,8 @@ export interface SolanaTradeView {
     readonly signature: string | null; readonly canRebuild: boolean }[];
   readonly payoutBlockedBy: readonly string[]; readonly rentTopUpLamports: string | null;
   readonly canRelease: boolean; readonly canRefund: boolean; readonly canPayout: boolean;
+  /** Watch-only display of the exits a fresh finalized snapshot allows. Never eligibility to sign; empty when not fresh. */
+  readonly exits?: readonly { readonly exit: RecoveryAction; readonly roles: readonly ('seller' | 'buyer')[]; readonly open: boolean; readonly reason: string }[];
 }
 export interface SolanaFundingProposalView {
   readonly id: string; readonly binding: SolanaFundingProposalRecord['binding'];
@@ -89,6 +96,7 @@ export type SolanaResult = { readonly ok: true; readonly snapshot: SolanaSnapsho
   | { readonly ok: false; readonly code: string; readonly snapshot: SolanaSnapshot };
 export interface SolanaBrowserClient {
   readonly exportOnly: boolean;
+  readonly watchOnly: boolean;
   request(command: SolanaCommand): Promise<SolanaResult>;
   subscribe(listener: (snapshot: SolanaSnapshot) => void): () => void;
   snapshot(): SolanaSnapshot | null;
