@@ -182,7 +182,7 @@ test('backoff is full-jitter within the 1/2/4/8/16/30 s ceilings and resets only
   } finally { globalThis.setTimeout = realSetTimeout; pool.close(); }
 });
 
-test('malicious relay: flood is rate limited, valid events pass, memory use stays bounded', async () => {
+test('malicious relay: flood is bounded by the subscription limit, valid events pass, memory use stays bounded', async () => {
   const flood = [];
   for (let i = 0; i < 200; i++) flood.push(await signedAd({ orderId: i.toString(16).padStart(64, '0') }));
   await withRelays(1, [{ onMessage(conn, m) { if (m[0] === 'REQ') { conn.subs.set(m[1], []); for (const e of flood) conn.send(JSON.stringify(['EVENT', m[1], e])); return true; } return false; } }], async (fakes, keep) => {
@@ -190,7 +190,8 @@ test('malicious relay: flood is rate limited, valid events pass, memory use stay
     pool.subscribe([filter()], handlers);
     await until(() => fakes[0].received.length > 0); await wait(300);
     const delivered = got.filter(g => g[0] !== 'eose').length;
-    assert.ok(delivered >= 1 && delivered <= POOL_LIMITS.burst + 5, `delivered ${delivered}`);
+    // Bounded by the subscription's own history limit (not the bucket alone), plus a few tokens refilled meanwhile.
+    assert.ok(delivered >= POOL_LIMITS.burst && delivered <= filter().limit + 5, `delivered ${delivered}`);
   });
 });
 
