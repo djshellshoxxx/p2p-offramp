@@ -798,6 +798,27 @@ export class LocalnetController {
     if (parseDeletion(event)?.key !== entry.key || event.created_at !== createdAt || this.#book!.ingest(event) !== 'accepted') fail('AD_UNAVAILABLE');
     // Keep the local discovery tombstone even without a relay acknowledgement. Private agreements are independent.
     try { await this.#publishEvent(event); } catch { this.#guard(epoch); fail('AD_WITHDRAWAL_DELIVERY_UNKNOWN'); }
+    // Only after the relay confirmed the withdrawal: with an unconfirmed one, ending is final here and cannot be retried,
+    // so the seller keeps each take open to end by hand once the relay is back.
+    if (!await this.#cancelUnansweredTakes(entry)) fail('NEGOTIATION_DELIVERY_UNKNOWN');
+  }
+  /**
+   * Tell each buyer whose take of this withdrawn ad is still unanswered, using the existing term-less cancel. A take has no
+   * terms, so nothing is tombstoned and no wallet or chain work happens. Offered and accepted sessions keep their own end
+   * rules. Best effort: one failed delivery never stops the rest. False when any cancel was not delivered, reported once.
+   */
+  async #cancelUnansweredTakes(ad: VerifiedAd): Promise<boolean> {
+    const epoch = this.#epoch, address = adAddress(ad.author, ad.ad.orderId);
+    let delivered = true;
+    for (const id of [...this.#sessionIds]) {
+      const session = this.#exchange!.session(id);
+      if (session?.role !== 'seller' || session.state !== 'taken' || session.terms !== null || session.ad !== address) continue;
+      const sent = await this.#exchange!.cancel(id, 'withdrawn', this.#secret!); this.#guard(epoch);
+      // Answered or expired meanwhile: nothing left to end.
+      if (!sent.ok) { if (sent.code !== 'OUT_OF_ORDER' && sent.code !== 'AD_EXPIRED') delivered = false; continue; }
+      try { await this.#publish(sent.value); } catch { this.#guard(epoch); delivered = false; }
+    }
+    return delivered;
   }
   async #publishEvent(event: NostrEvent): Promise<void> {
     const epoch = this.#epoch, result = value(await this.#pool!.publish(event, this.#operation.signal)); this.#guard(epoch);
