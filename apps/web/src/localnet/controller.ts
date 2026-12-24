@@ -17,7 +17,7 @@ import { buildPendingWithdrawals, buildRefund, buildRelease, EvmWalletAdapter, c
   createEvmPaymentPreflight, peerAcceptanceTypedData, type Eip1193Provider, type WalletSession, type EvmPeerPorts, type PeerAcceptanceV1 } from '../../../../packages/wallet/localnet.ts';
 import { createLocalNobleNostrProvider, createRelayEventCrypto, unwrapGiftWrap, KIND_PRIVATE_DIRECT_MESSAGE, MAX_RUMOR_JSON_BYTES } from '../../../../packages/nostr-crypto/index.ts';
 import { createRelayPool, createOrderBook, createAdEvent, createDeletionEvent, parseDeletion, AD_KIND, DELETION_KIND,
-  type RelayPool, type OrderBook, type NostrEvent, type RelayConnector, type VerifiedAd } from '../../../../packages/relay/index.ts';
+  type RelayPool, type OrderBook, type NostrEvent, type RelayConnector, type RelayFilter, type RelaySubscription, type VerifiedAd } from '../../../../packages/relay/index.ts';
 import { createTermsExchange, adBookKey, checkpointMatchesRequest, parseExchangeCheckpoint, parseEnvelopeV2, checkpointEnvelopeTags, MAX_ENVELOPE_BYTES,
   type TermsExchange, type SentMessage, type SessionView } from '../../../../packages/exchange/index.ts';
 import { createDurableTradeChat, encodeMessage, type DurableTradeChat } from '../../../../packages/messaging/index.ts';
@@ -38,6 +38,12 @@ interface ManualRiskConsent extends ManualRiskAcknowledgement {
 async function consentId(termsHash: string, role: ManualRiskDisclosure['role']): Promise<string> {
   return (await sha256Hex(new TextEncoder().encode(`${CONSENT_FORMAT}:${role}:${termsHash}`))).slice(0, 32);
 }
+/** Refused before anything was remembered or committed; the exchange documents that redelivery of the same wrap can succeed. */
+const RETRYABLE: readonly string[] = ['BUSY', 'ACCEPTANCE_UNAVAILABLE', 'LIMIT_EXCEEDED'];
+/** Can also be the consequence of an earlier message that is still waiting for redelivery. */
+const ORDER_DEPENDENT: readonly string[] = ['OUT_OF_ORDER', 'UNKNOWN_SESSION', 'HASH_MISMATCH'];
+const MAX_INBOX = 64, MAX_KEPT = 32, MAX_HANDLED = 1024;
+const RESYNC = Object.freeze({ maxAttempts: 6, perMinute: 4, baseMs: 1000, ceilingMs: 30_000, windowMs: 60_000, busyPollMs: 250 });
 const REVIEW_MS = 30_000, IDLE_MS = 5 * 60_000, MAX_TRADES = 8;
 const hex = (bytes: Uint8Array): string => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 const random = (length: number): string => hex(crypto.getRandomValues(new Uint8Array(length)));
@@ -83,6 +89,12 @@ interface Review {
   readonly bytes: Uint8Array | null; readonly sessionId: string | null; readonly tradeId: string;
   readonly peerBinding: PeerAcceptanceV1 | null; readonly prepared: PreparedEvmIntent | null;
 }
+/** One relay subscription this owner keeps open. Reopening is a read-only REQ and never publishes, signs or sends. */
+interface Feed {
+  readonly filter: () => RelayFilter; readonly onEvent: (event: NostrEvent) => void;
+  sub: RelaySubscription | null; timer: ReturnType<typeof setTimeout> | undefined;
+  openedAt: number; reopened: number[]; attempts: number; degraded: boolean;
+}
 export interface LocalnetControllerOptions {
   /** Tests inject an encrypted store and loopback socket connector. Neither capability crosses the document protocol. */
   readonly store?: VaultStore;
@@ -109,6 +121,12 @@ export class LocalnetController {
   #restoredProfileId: string | null = null; #restoreUncertain = false;
   #operation = new AbortController(); #idle: ReturnType<typeof setTimeout> | undefined; #deadline = 0; #lastTime = 0;
   #inbox: NostrEvent[] = []; #draining = false; #emittedBook = '';
+  #feeds: Feed[] = []; #wraps: Feed | null = null;
+  /** Wraps refused with a retryable code, how often each was tried, and ids that need no further processing. All bounded. */
+  #kept = new Map<string, { readonly event: NostrEvent; readonly code: string }>(); #tries = new Map<string, number>(); #handled = new Set<string>();
+  #receiving: string | null = null;
+  /** `missed`: a wrap was dropped at a bound and only relay replay can return it. `lost`: a kept wrap ran out of attempts. */
+  #missed = false; #lost = false;
   #paymentGeneration = 0;
   #walletRevocation: Promise<void> = Promise.resolve();
   constructor(config: LocalnetConfig, provider: Eip1193Provider, options: LocalnetControllerOptions = {}) {
@@ -156,6 +174,8 @@ export class LocalnetController {
     this.#life?.dispose(); this.#life = null; this.#journal?.dispose(); this.#journal = null; this.#native?.dispose(); this.#native = null; this.#reader = null;
     for (const trade of this.#trades.values()) { trade.bytes.fill(0); trade.chat.close(); }
     this.#trades.clear(); this.#sessionIds.clear(); this.#selectedSessionId = null; this.#intents = []; this.#book = null; this.#emittedBook = ''; this.#eventCrypto?.dispose(); this.#eventCrypto = null; this.#inbox = [];
+    for (const feed of this.#feeds) if (feed.timer !== undefined) clearTimeout(feed.timer);
+    this.#feeds = []; this.#wraps = null; this.#kept.clear(); this.#tries.clear(); this.#handled.clear(); this.#missed = false; this.#lost = false;
     this.#secret?.fill(0); this.#secret = null; this.#publicKey = null; this.#wallet = null; this.#relay = 'closed';
     this.#adapter.disconnect(); this.#vault.lockAll();
     if (this.#idle !== undefined) clearTimeout(this.#idle); this.#idle = undefined; this.#dropping = false;
@@ -222,7 +242,7 @@ export class LocalnetController {
         ...(this.#restoredProfileId ? { restoredProfileId: this.#restoredProfileId } : {}),
         ...(this.#restoreUncertain ? { restoreUncertain: true } : {}),
         profileId: open ? this.#session!.profileId : null, publicKey: open ? this.#publicKey : null,
-        wallet: open && account ? { account, chainId: '31337' } : null, relay: this.#relay,
+        wallet: open && account ? { account, chainId: '31337' } : null, relay: this.#relayView(),
         ads: listed.map(entry => ({ key: entry.key, maker: entry.ad.maker, assetId: entry.ad.assetId, withdrawEventId: this.#withdrawEventId(entry),
           amountBaseUnits: entry.ad.amountMin, currency: entry.ad.currency, expiresAtSeconds: entry.ad.expiresAtSeconds, own: entry.ad.maker === this.#publicKey })),
         sessions: open ? [...this.#sessionIds].flatMap(id => { const session = this.#exchange?.session(id); return session ? [{ id, role: session.role,
@@ -231,6 +251,8 @@ export class LocalnetController {
         trades, review: open ? this.#review?.public ?? null : null, error: this.#error },
     };
   }
+  /** An open socket is not enough: say so when a subscription stayed closed or a message could not be recovered. Unlocking again replays. */
+  #relayView(): string { return this.#relay === 'open' && (this.#lost || this.#feeds.some(feed => feed.degraded)) ? 'degraded' : this.#relay; }
   snapshot(): LocalnetSnapshot { return this.#snapshot().snapshot; }
   async dispatch(input: unknown): Promise<LocalnetResult> {
     const generation = ++this.#paymentGeneration;
@@ -486,7 +508,6 @@ export class LocalnetController {
     this.#route = createLocalnetRelayRoute(this.#config.relayUrl, () => this.#current(epoch), this.#options.connectRelay);
     this.#pool = createRelayPool({ broker: this.#route.broker, relays: [LOCALNET_RELAY_ENDPOINT], connect: this.#route.connect,
       verifier: this.#eventCrypto, nowSeconds: this.#seconds, maxRelays: 2, onStatus: status => { if (this.#current(epoch)) { this.#relay = status[0]?.state ?? 'closed'; this.#emit(); } } });
-    const now = this.#seconds();
     const ingestBook = (event: NostrEvent): void => {
       if (!this.#current(epoch)) return;
       this.#book!.ingest(event);
@@ -494,11 +515,76 @@ export class LocalnetController {
       const bookKey = this.#book!.list().map(entry => entry.eventId).join(',');
       if (bookKey !== this.#emittedBook) this.#emit();
     };
-    value(this.#pool.subscribe([{ kinds: [AD_KIND], '#t': ['p2p-offramp-ad-v1'], since: Math.max(0, now - 3600), limit: 50 }], { onEvent: ingestBook }));
-    value(this.#pool.subscribe([{ kinds: [DELETION_KIND], '#k': [String(AD_KIND)], since: Math.max(0, now - 3600), limit: 100 }], { onEvent: ingestBook }));
-    value(this.#pool.subscribe([{ kinds: [1059], '#p': [this.#publicKey!], since: Math.max(0, now - 250_000), limit: 100 }], {
-      onEvent: event => { if (!this.#current(epoch) || this.#inbox.length >= 64) return; this.#inbox.push(event); void this.#drain(); },
-    }));
+    // `since` is recomputed on every open, so a reopened feed keeps the same bounded history window.
+    const since = (seconds: number): number => Math.max(0, this.#seconds() - seconds), self = this.#publicKey!;
+    this.#follow(() => ({ kinds: [AD_KIND], '#t': ['p2p-offramp-ad-v1'], since: since(3600), limit: 50 }), ingestBook);
+    this.#follow(() => ({ kinds: [DELETION_KIND], '#k': [String(AD_KIND)], since: since(3600), limit: 100 }), ingestBook);
+    this.#wraps = this.#follow(() => ({ kinds: [1059], '#p': [self], since: since(250_000), limit: 100 }), event => {
+      if (!this.#current(epoch) || this.#handled.has(event.id) || this.#kept.has(event.id) || this.#receiving === event.id || this.#inbox.some(queued => queued.id === event.id)) return;
+      if (this.#inbox.length >= MAX_INBOX) this.#missed = true; else this.#inbox.push(event);
+      void this.#drain();
+    });
+  }
+  #follow(filter: Feed['filter'], onEvent: Feed['onEvent']): Feed {
+    const feed: Feed = { filter, onEvent, sub: null, timer: undefined, openedAt: 0, reopened: [], attempts: 0, degraded: false };
+    value(this.#subscribe(feed)); this.#feeds.push(feed); return feed;
+  }
+  #subscribe(feed: Feed): ReturnType<RelayPool['subscribe']> {
+    const epoch = this.#epoch;
+    const opened = this.#pool!.subscribe([feed.filter()], { onEvent: feed.onEvent,
+      // A reconnect replays into the same subscription id, whose dedupe hides a missed wrap: only our own reopen clears that.
+      onEose: () => { if (feed.degraded && this.#current(epoch) && !(feed === this.#wraps && this.#missed)) { feed.degraded = false; this.#emit(); } },
+      onClosed: () => { if (this.#current(epoch)) this.#resync(feed); } });
+    feed.openedAt = this.#mono(); feed.sub = opened.ok ? opened.value : null;
+    return opened;
+  }
+  /**
+   * The one bounded recovery path for an ended subscription, a refused wrap and an overflowed inbox: after a backoff, reopen
+   * the feed under a new subscription id so the relay replays its history. At most `perMinute` reopens per feed. Consecutive
+   * attempts end in a visible degraded state, except while a kept wrap still has attempts of its own (so other traffic cannot
+   * spend them). A feed that stayed quiet for a window starts over.
+   */
+  #resync(feed: Feed): void {
+    if (feed.timer !== undefined) return;
+    const epoch = this.#epoch, now = this.#mono(), kept = feed === this.#wraps && this.#kept.size > 0;
+    if (now - feed.openedAt >= RESYNC.windowMs) feed.attempts = 0;
+    if (feed.attempts >= RESYNC.maxAttempts && !kept) { feed.degraded = true; this.#emit(); return; }
+    feed.reopened = feed.reopened.filter(at => now - at < RESYNC.windowMs);
+    const backoff = Math.min(RESYNC.ceilingMs, RESYNC.baseMs * 2 ** feed.attempts++);
+    const capped = feed.reopened.length >= RESYNC.perMinute ? feed.reopened[0]! + RESYNC.windowMs - now : 0;
+    const run = (): void => {
+      feed.timer = undefined;
+      if (!this.#current(epoch)) return;
+      if (feed === this.#wraps && (this.#busy || this.#draining || this.#inbox.length)) {
+        void this.#drain(); feed.timer = setTimeout(run, RESYNC.busyPollMs); return;
+      }
+      if (feed === this.#wraps) {
+        // Kept wraps go first, in arrival order: a later message can depend on them, and the relay may have dropped them.
+        this.#inbox = [...this.#kept.values()].map(entry => entry.event); this.#kept.clear(); this.#missed = false;
+      }
+      // CLOSE and REQ leave together. The other feeds keep the pool's socket in use meanwhile.
+      feed.sub?.close(); feed.reopened.push(this.#mono());
+      if (!this.#current(epoch)) return; // closing reports status, which can observe an expired deadline
+      if (!this.#subscribe(feed).ok) this.#resync(feed);
+      void this.#drain();
+    };
+    feed.timer = setTimeout(run, Math.max(backoff, capped));
+  }
+  #settle(id: string): void {
+    this.#tries.delete(id); this.#handled.add(id);
+    if (this.#handled.size > MAX_HANDLED) this.#handled.delete(this.#handled.values().next().value!);
+  }
+  /** Keep one refused wrap for redelivery. Anonymous intake can cause LIMIT_EXCEEDED at will, so it never displaces another refusal. */
+  #keep(event: NostrEvent, code: string): void {
+    const tries = (this.#tries.get(event.id) ?? 0) + 1;
+    if (tries >= RESYNC.maxAttempts) { this.#settle(event.id); this.#lost = true; return; }
+    if (this.#kept.size >= MAX_KEPT) {
+      this.#missed = true;
+      const displaced = code === 'LIMIT_EXCEEDED' ? undefined : [...this.#kept].find(([, entry]) => entry.code === 'LIMIT_EXCEEDED');
+      if (!displaced) { this.#tries.delete(event.id); return; }
+      this.#kept.delete(displaced[0]); this.#tries.delete(displaced[0]);
+    }
+    this.#tries.set(event.id, tries); this.#kept.set(event.id, { event, code });
   }
   /** Consent is local to this encrypted profile. Old or unreadable preferences never hide a funded trade. */
   async #hasConsent(termsHash: string, role: Trade['role']): Promise<boolean> {
@@ -1204,8 +1290,11 @@ export class LocalnetController {
     try {
       this.#emit();
       while (this.#inbox.length && this.#current(epoch)) {
-        const event = this.#inbox.shift()!;
+        const event = this.#inbox.shift()!; this.#receiving = event.id;
         const result = await this.#exchange!.receive(event, this.#secret!); this.#guard(epoch);
+        if (!result.ok && RETRYABLE.includes(result.code)) { this.#keep(event, result.code); this.#emit(); continue; }
+        // While an earlier message is outstanding, leave a dependent one to the replay instead of finishing it.
+        if (result.ok || !ORDER_DEPENDENT.includes(result.code) || !this.#kept.size && !this.#missed) this.#settle(event.id);
         if (result.ok && !('own' in result.value)) {
           const { sessionId, type } = result.value;
           if (type === 'take-request') this.#syncSessions(sessionId);
@@ -1228,6 +1317,9 @@ export class LocalnetController {
         this.#emit();
       }
     } catch (error) { if (this.#current(epoch)) { this.#error = error instanceof LocalnetFailure ? error.code : 'UNAVAILABLE'; this.#emit(); } }
-    finally { this.#draining = false; this.#emit(); }
+    finally {
+      this.#draining = false; this.#receiving = null; this.#emit();
+      if (this.#wraps && this.#current(epoch) && (this.#kept.size || this.#missed)) this.#resync(this.#wraps);
+    }
   }
 }
