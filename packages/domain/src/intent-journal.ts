@@ -15,6 +15,9 @@ export interface IntentJournalOptions {
   /** Bundled native adapter validates canonical encoding only; never an imported/UI approval.
    * No adapter exists by default. Test fixture validators do not establish chain or wallet truth. */
   readonly validateCanonical?: (intent: Readonly<Intent>) => CoreResult<void> | Promise<CoreResult<void>>;
+  /** True for an intent whose saved trade this build set aside, so `validateCanonical` can never accept it. The only effect
+   * is that its own never-marked approval may still be cancelled. It cannot be reserved, marked, sent or otherwise moved. */
+  readonly isSetAside?: (intent: Readonly<Intent>) => boolean;
   /** Trusted bundled reader verifies exact request, receipt, nonce, deployment and canonical chain anchor. */
   readonly readNative?: (intent: Readonly<Intent>, signal: AbortSignal) => Promise<CoreResult<NativeIntentObservation>>;
   readonly now?: () => number;
@@ -107,6 +110,7 @@ function lifecycleReservable(records: readonly StoredIntent[], intent: Intent, v
 class EncryptedIntentJournal implements IntentJournal {
   readonly #vault: JournalVaultPort;
   readonly #validate: IntentJournalOptions['validateCanonical'];
+  readonly #setAside: IntentJournalOptions['isSetAside'];
   readonly #now: () => number;
   readonly #readNative: IntentJournalOptions['readNative'];
   readonly #lifecycle: boolean;
@@ -118,7 +122,7 @@ class EncryptedIntentJournal implements IntentJournal {
   readonly #verifiedTerminals = new Set<string>();
   readonly #localPreparations = new Set<string>();
   constructor(options: IntentJournalOptions, lifecycle = false) {
-    this.#vault = options.vault; this.#validate = options.validateCanonical; this.#readNative = options.readNative;
+    this.#vault = options.vault; this.#validate = options.validateCanonical; this.#setAside = options.isSetAside; this.#readNative = options.readNative;
     this.#now = options.now ?? Date.now; this.#lifecycle = lifecycle;
     try { this.#lease = vaultValue(this.#vault.captureSession(options.session, () => { this.#epoch++; this.#active?.controller.abort(); })); }
     catch (error) { this.#initialError = knownErrorCode(error, 'journal') ?? 'LOCKED'; }
@@ -375,7 +379,11 @@ class EncryptedIntentJournal implements IntentJournal {
       if (current.state === 'prepared' && nextHash !== null) return fail('CONFLICT');
       if (nextState === 'pending' && nextHash === null) return fail('INVALID_INPUT');
       if (current.state === 'pending' && nextState === 'pending') return fail('CONFLICT');
-      await this.#canonical(job, current); this.#guard(job);
+      // The never-sent proof of a local approval is its missing send marker, not its call. Without this a set-aside trade
+      // would keep the account nonce and block the exit of every other trade. The CAS above still lets another tab's marker win.
+      const cancelsUnsentApproval = current.state === 'prepared' && nextState === 'failed' && current.action === 'approve' && this.hasLocalPreparation(current);
+      if (!(cancelsUnsentApproval && this.#setAside?.(current) === true)) await this.#canonical(job, current);
+      this.#guard(job);
       const now = this.#now(); if (!Number.isSafeInteger(now) || now < 0) return fail('INVALID_INPUT');
       const next = parseIntent({ ...current, state: nextState, submission: { ...current.submission, hash: nextHash }, updatedAt: Math.max(now, current.updatedAt) });
       const session = this.#guard(job);

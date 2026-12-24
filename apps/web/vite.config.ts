@@ -21,7 +21,7 @@ export interface SolanaLocalnetViteInput { readonly document: unknown; readonly 
  * its single connect origin is the injected loopback relay, and ReleaseEnabled stays 0.
  */
 export function createViteConfig(mode: string, localnet: LocalnetViteInput | null = null, solanaLocalnet: SolanaLocalnetViteInput | null = null): UserConfig {
-  if (!['production', 'meta', 'header', 'development', 'demo', 'testnet', 'localnet', 'solana-localnet'].includes(mode)) throw new Error('UNSUPPORTED_BUILD_PROFILE');
+  if (!['production', 'meta', 'header', 'development', 'demo', 'pages-demo', 'testnet', 'localnet', 'solana-localnet'].includes(mode)) throw new Error('UNSUPPORTED_BUILD_PROFILE');
   if (mode === 'localnet' && localnet === null) throw new Error('LOCALNET_CONFIG_REQUIRED');
   if (mode !== 'localnet' && localnet !== null) throw new Error('LOCALNET_PROFILE_ONLY');
   if (mode === 'solana-localnet' && solanaLocalnet === null) throw new Error('SOLANA_LOCALNET_CONFIG_REQUIRED');
@@ -31,7 +31,8 @@ export function createViteConfig(mode: string, localnet: LocalnetViteInput | nul
   const solanaProfile = solanaLocalnet ? { rpcOrigin: solanaLocalnet.rpcOrigin } : null;
   return {
     root, base: './', envPrefix: [], publicDir: false,
-    define: { __P2P_SYNTHETIC_DEMO__: JSON.stringify(mode === 'demo'), __P2P_TESTNET__: JSON.stringify(mode === 'testnet'), __P2P_TESTNET_TRUST__: 'null', __P2P_TESTNET_LOCAL_PROOF_KEY_ID__: 'null',
+    define: { __P2P_SYNTHETIC_DEMO__: JSON.stringify(mode === 'demo' || mode === 'pages-demo'), __P2P_PUBLIC_DEMO__: JSON.stringify(mode === 'pages-demo'),
+      __P2P_TESTNET__: JSON.stringify(mode === 'testnet'), __P2P_TESTNET_TRUST__: 'null', __P2P_TESTNET_LOCAL_PROOF_KEY_ID__: 'null',
       __P2P_LOCALNET__: JSON.stringify(localnet !== null), __P2P_LOCALNET_CONFIG__: localnet ? JSON.stringify(localnet.document) : 'null',
       __P2P_SOLANA_LOCALNET__: JSON.stringify(solanaLocalnet !== null), __P2P_SOLANA_LOCALNET_CONFIG__: solanaLocalnet ? JSON.stringify(solanaLocalnet.document) : 'null' },
     plugins: [react(), sourceLocalePlugin(), staticBuildPlugin(repositoryRoot, delivery, false, profile, solanaProfile)],
