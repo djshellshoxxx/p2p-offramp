@@ -11,8 +11,12 @@ import { checkFundingWindow } from '../../../../packages/domain/index.ts';
 
 /** Minutes the buyer has to accept, and the seller to fund, counted from the review. 15 matches the controller default (900 s). */
 export const ACCEPT_MINUTES = Object.freeze({ min: 3, max: 30, default: 15 });
-/** Hours until the refund deadline, counted from the review. 1 matches the controller default (3600 s). 168 h is the 604800 s maximum. */
-export const ESCROW_HOURS = Object.freeze({ min: 1, max: 168, default: 1 });
+/**
+ * Hours until the refund deadline, counted from the review. 1 matches the controller default (3600 s). The parser takes up to 168 h
+ * (604800 s), but funding is judged against observed chain time with that upper bound included, so a chain clock that lags the
+ * wall clock would refuse a trade offered at exactly 168 h. The form stops one hour short; no bound elsewhere moves.
+ */
+export const ESCROW_HOURS = Object.freeze({ min: 1, max: 167, default: 1 });
 
 export interface OfferTiming {
   readonly acceptForSeconds: number; readonly escrowForSeconds: number;

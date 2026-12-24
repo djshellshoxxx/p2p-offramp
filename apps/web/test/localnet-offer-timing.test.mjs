@@ -23,10 +23,11 @@ test('the defaults keep the controller defaults: 15 minutes to accept and one ho
   assert.deepEqual(result.timing, { acceptForSeconds: 900, escrowForSeconds: 3600, acceptAtMs: NOW + 900_000, refundAtMs: NOW + 3_600_000 });
 });
 
-test('the hints are the bounds the parser accepts, and the extremes round-trip through it', () => {
+test('the hints sit inside the bounds the parser accepts, and the extremes round-trip through it', () => {
   assert.deepEqual([ACCEPT_MINUTES.min, ACCEPT_MINUTES.max], [3, 30]);
-  assert.deepEqual([ESCROW_HOURS.min, ESCROW_HOURS.max], [1, 168]);
-  assert.equal(ESCROW_HOURS.max * 3600, MAX_ESCROW_SECONDS);
+  assert.deepEqual([ESCROW_HOURS.min, ESCROW_HOURS.max], [1, 167]);
+  // One hour under the parser maximum: funding allows exactly 604800 s from the observed chain time, so a lagging chain clock would refuse 168 h.
+  assert.equal(ESCROW_HOURS.max * 3600, MAX_ESCROW_SECONDS - 3600);
   for (const minutes of [ACCEPT_MINUTES.min, 15, ACCEPT_MINUTES.max]) for (const hours of [ESCROW_HOURS.min, 24, ESCROW_HOURS.max]) {
     const result = parseOfferTiming(String(minutes), String(hours), NOW);
     assert.equal(result.ok, true, `${minutes} min, ${hours} h`);
@@ -41,7 +42,7 @@ test('the hints are the bounds the parser accepts, and the extremes round-trip t
 test('anything outside the bounds, or not a plain whole number, is refused with a sentence that names the range', () => {
   for (const [minutes, hours, mentions] of [
     ['2', '1', /3 to 30 minutes/], ['31', '1', /3 to 30 minutes/], ['0', '1', /3 to 30 minutes/], ['', '1', /3 to 30 minutes/],
-    ['15', '0', /1 to 168 hours/], ['15', '169', /1 to 168 hours/], ['15', '', /1 to 168 hours/],
+    ['15', '0', /1 to 167 hours/], ['15', '168', /1 to 167 hours/], ['15', '169', /1 to 167 hours/], ['15', '', /1 to 167 hours/],
     ['1.5', '1', /whole number/], ['-5', '1', /whole number/], ['1e1', '1', /whole number/], ['0x10', '1', /whole number/], [' 15', '1', /whole number/],
     ['15', '1.5', /whole number/], ['15', '+2', /whole number/], ['15', '٣', /whole number/], ['9'.repeat(40), '1', /3 to 30 minutes/],
   ]) {
@@ -54,13 +55,15 @@ test('anything outside the bounds, or not a plain whole number, is refused with 
   for (const [acceptForSeconds, escrowForSeconds] of [[120, 3600], [1860, 3600], [900, 1800], [900, 604_860]]) {
     assert.throws(() => parseLocalnetCommand(offer({ acceptForSeconds, escrowForSeconds })), undefined, `${acceptForSeconds}/${escrowForSeconds}`);
   }
+  // The form is stricter than the parser at the top edge only: 168 h stays a valid command, it is just not offered.
+  assert.equal(parseLocalnetCommand(offer({ acceptForSeconds: 900, escrowForSeconds: MAX_ESCROW_SECONDS })).escrowForSeconds, MAX_ESCROW_SECONDS);
 });
 
 test('the derived times count from the clock it is given and stay exact across the whole range', () => {
-  const result = parseOfferTiming('30', '168', NOW);
+  const result = parseOfferTiming('30', '167', NOW);
   assert.equal(result.ok, true);
   assert.equal(result.timing.acceptAtMs, NOW + 1_800_000);
-  assert.equal(result.timing.refundAtMs, NOW + 604_800_000);
+  assert.equal(result.timing.refundAtMs, NOW + 601_200_000);
   assert.equal(parseOfferTiming('15', '2', NOW + 5_000).timing.refundAtMs, NOW + 5_000 + 7_200_000);
 });
 
@@ -90,9 +93,9 @@ test('the form starts at 15 minutes and 1 hour, names the range, and submits the
   const ui = await offerForm();
   assert.equal(ui.field('localnet-accept-minutes').props.value, '15'); assert.equal(ui.field('localnet-escrow-hours').props.value, '1');
   assert.equal(ui.field('localnet-accept-minutes').props.min, 3); assert.equal(ui.field('localnet-accept-minutes').props.max, 30);
-  assert.equal(ui.field('localnet-escrow-hours').props.min, 1); assert.equal(ui.field('localnet-escrow-hours').props.max, 168);
+  assert.equal(ui.field('localnet-escrow-hours').props.min, 1); assert.equal(ui.field('localnet-escrow-hours').props.max, 167);
   const shown = words(ui.render());
-  assert.match(shown, /3 to 30 minutes/); assert.match(shown, /1 to 168 hours/);
+  assert.match(shown, /3 to 30 minutes/); assert.match(shown, /1 to 167 hours/);
   ui.type('localnet-payment', 'IBAN of the seller');
   ui.type('localnet-accept-minutes', '30'); ui.type('localnet-escrow-hours', '4');
   ui.submit();
@@ -104,7 +107,7 @@ test('the form starts at 15 minutes and 1 hour, names the range, and submits the
 test('an invalid choice shows the reason, sends nothing, and the derived times follow the inputs', async () => {
   const ui = await offerForm();
   ui.type('localnet-payment', 'x');
-  for (const [minutes, hours] of [['2', '1'], ['31', '1'], ['15', '0'], ['15', '169'], ['', '1'], ['15', '1.5']]) {
+  for (const [minutes, hours] of [['2', '1'], ['31', '1'], ['15', '0'], ['15', '168'], ['15', '169'], ['', '1'], ['15', '1.5']]) {
     ui.type('localnet-accept-minutes', minutes); ui.type('localnet-escrow-hours', hours);
     ui.submit();
     assert.deepEqual(ui.sent, [], `${minutes}/${hours} is refused before submit`);
