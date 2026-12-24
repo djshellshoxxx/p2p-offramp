@@ -20,13 +20,14 @@ import { createRelayPool, createOrderBook, createAdEvent, createDeletionEvent, p
   type RelayPool, type OrderBook, type NostrEvent, type RelayConnector, type RelayFilter, type RelaySubscription, type VerifiedAd } from '../../../../packages/relay/index.ts';
 import { createTermsExchange, adAddress, adBookKey, checkpointMatchesRequest, parseExchangeCheckpoint, parseEnvelopeV2, checkpointEnvelopeTags, MAX_ENVELOPE_BYTES,
   type TermsExchange, type SentMessage, type SessionView } from '../../../../packages/exchange/index.ts';
-import { createDurableTradeChat, encodeMessage, type DurableTradeChat } from '../../../../packages/messaging/index.ts';
+import { createDurableTradeChat, encodeMessage, DEFAULT_HISTORY_MESSAGES, type DurableTradeChat } from '../../../../packages/messaging/index.ts';
 import type { LocalnetConfig } from './config.ts';
-import type { LocalnetCommand, LocalnetPayment, LocalnetResult, LocalnetReview, LocalnetSessionView, LocalnetSnapshot, LocalnetTradeView, ManualRiskAcknowledgement, ManualRiskDisclosure } from './protocol.ts';
+import type { LocalnetCommand, LocalnetOfferRefusal, LocalnetPayment, LocalnetResult, LocalnetReview, LocalnetSessionView, LocalnetSnapshot, LocalnetTradeView, ManualRiskAcknowledgement, ManualRiskDisclosure } from './protocol.ts';
 import { createLocalnetRelayRoute, LOCALNET_RELAY_ENDPOINT } from './relay-route.ts';
 import { reviewedTermsRequest, reviewedTransactionRequest } from './review-requests.ts';
 import { readFeePreview, transactionFeeFields } from './fee-preview.ts';
 import { LocalnetFailure, clearVerificationInput, fail, fields, parseLocalnetCommand, parseManualRiskAcknowledgement } from './validation.ts';
+import { HOLD_BLOCKS, holdUntilBlock, latestHead, type LatestHead } from './hold-status.ts';
 import { erc20FundingReady, nextErc20Approval, readErc20FundingState, type Erc20FundingState } from './erc20-funding.ts';
 
 const TRADE_FORMAT = 'p2p-offramp/localnet-private-trade/v1';
@@ -42,6 +43,8 @@ async function consentId(termsHash: string, role: ManualRiskDisclosure['role']):
 const RETRYABLE: readonly string[] = ['BUSY', 'ACCEPTANCE_UNAVAILABLE', 'LIMIT_EXCEEDED'];
 /** Can also be the consequence of an earlier message that is still waiting for redelivery. */
 const ORDER_DEPENDENT: readonly string[] = ['OUT_OF_ORDER', 'UNKNOWN_SESSION', 'HASH_MISMATCH'];
+/** An offer that failed this buyer's local review. The exchange drops it, so without a notice only the seller sees an open offer. */
+const OFFER_REFUSALS: readonly string[] = ['REVIEW_FAILED', 'AD_MISMATCH', 'TERMS_MISMATCH', 'EXPIRED'] satisfies readonly LocalnetOfferRefusal[];
 const MAX_INBOX = 64, MAX_KEPT = 32, MAX_HANDLED = 1024;
 const RESYNC = Object.freeze({ maxAttempts: 6, perMinute: 4, baseMs: 1000, ceilingMs: 30_000, windowMs: 60_000, busyPollMs: 250 });
 const REVIEW_MS = 30_000, IDLE_MS = 5 * 60_000, MAX_TRADES = 8, MAX_SESSIONS = 16;
@@ -130,9 +133,13 @@ export class LocalnetController {
   #kept = new Map<string, { readonly event: NostrEvent; readonly code: string }>(); #tries = new Map<string, number>(); #handled = new Set<string>();
   #receiving: string | null = null;
   #undelivered = new Map<string, Undelivered>();
+  /** Latest refused offer per buyer session, as a fixed code. Bounded by the live sessions. */
+  #refusedOffers = new Map<string, LocalnetOfferRefusal>();
   /** `missed`: a wrap was dropped at a bound and only relay replay can return it. `lost`: a kept wrap ran out of attempts. */
   #missed = false; #lost = false;
   #paymentGeneration = 0;
+  /** Latest block of the last refresh. Display only: every gate and preflight reads the chain itself. */
+  #head: LatestHead | null = null;
   #walletRevocation: Promise<void> = Promise.resolve();
   constructor(config: LocalnetConfig, provider: Eip1193Provider, options: LocalnetControllerOptions = {}) {
     if (config.ReleaseEnabled !== 0 || config.network.chainIdentity !== '31337' || config.network.deployments.length !== 1) fail('LOCALNET_CONFIG_INVALID');
@@ -141,7 +148,7 @@ export class LocalnetController {
     this.#backup = new EncryptedBackupService(options.store);
     this.#adapter = new EvmWalletAdapter(provider, 'localnet-external-wallet', config.registry);
     this.#adapter.subscribe(() => {
-      this.#wallet = null; this.#clearReview(); this.#operation.abort(); this.#operation = new AbortController();
+      this.#wallet = null; this.#head = null; this.#clearReview(); this.#operation.abort(); this.#operation = new AbortController();
       for (const trade of this.#trades.values()) trade.settlement = null;
       const life = this.#life;
       if (life) {
@@ -180,7 +187,7 @@ export class LocalnetController {
     for (const trade of this.#trades.values()) { trade.bytes.fill(0); trade.chat.close(); }
     this.#trades.clear(); this.#sessionIds.clear(); this.#selectedSessionId = null; this.#intents = []; this.#book = null; this.#emittedBook = ''; this.#eventCrypto?.dispose(); this.#eventCrypto = null; this.#inbox = [];
     for (const feed of this.#feeds) if (feed.timer !== undefined) clearTimeout(feed.timer);
-    this.#feeds = []; this.#wraps = null; this.#kept.clear(); this.#tries.clear(); this.#handled.clear(); this.#missed = false; this.#lost = false; this.#undelivered.clear();
+    this.#feeds = []; this.#wraps = null; this.#kept.clear(); this.#tries.clear(); this.#handled.clear(); this.#missed = false; this.#lost = false; this.#undelivered.clear(); this.#refusedOffers.clear(); this.#head = null;
     this.#secret?.fill(0); this.#secret = null; this.#publicKey = null; this.#wallet = null; this.#relay = 'closed';
     this.#adapter.disconnect(); this.#vault.lockAll();
     if (this.#idle !== undefined) clearTimeout(this.#idle); this.#idle = undefined; this.#dropping = false;
@@ -211,6 +218,20 @@ export class LocalnetController {
       intent.version === 2 && intent.sendMarkedAt !== null && intent.action === 'approve' && intent.state === 'broadcast-unknown' &&
       intent.submission.chain === 'evm' && intent.submission.hash === null && intent.submission.nonce !== null;
   }
+  #chatFull(trade: Trade): boolean { return (trade.messages?.length ?? 0) >= DEFAULT_HISTORY_MESSAGES; }
+  /** What a negotiation is about, from the public listing. A relisted offer that differs from agreed terms is not shown as theirs. */
+  #offerContext(session: SessionView, listed: readonly VerifiedAd[]): Pick<LocalnetSessionView, 'adKey' | 'assetId' | 'amountBaseUnits' | 'currency'> {
+    const adKey = adBookKey(session.seller, session.orderId), ad = listed.find(entry => entry.key === adKey)?.ad, terms = session.terms?.reviewed;
+    return ad && (!terms || terms.asset.id === ad.assetId && terms.amountBaseUnits === ad.amountMin && terms.agreement.fiatCurrency === ad.currency)
+      ? { adKey, assetId: ad.assetId, amountBaseUnits: ad.amountMin, currency: ad.currency }
+      : { adKey, assetId: null, amountBaseUnits: null, currency: null };
+  }
+  /** When reconciliation may classify a marked send that left no hash. The marker itself stays untouched. */
+  #holdView(intent: Intent): Pick<LocalnetTradeView['intents'][number], 'holdUntilBlock' | 'latestBlock'> {
+    const until = intent.state === 'broadcast-unknown' && intent.submission.chain === 'evm' && intent.submission.hash === null
+      ? holdUntilBlock(intent.preparedRequest) : null;
+    return until === null ? {} : { holdUntilBlock: until, latestBlock: this.#head?.block ?? null };
+  }
   #snapshot(payment?: LocalnetPayment): { readonly snapshot: LocalnetSnapshot; readonly bookKey: string } {
     const open = this.#current(), account = this.#wallet?.account;
     const listed = open ? (this.#book?.list() ?? []) : [];
@@ -237,10 +258,11 @@ export class LocalnetController {
         canArchive: !this.#review && fresh && this.#intentsSettled(id) && (trade.state === 'released' || trade.state === 'refunded' ||
           trade.state === 'absent' && BigInt(this.#seconds()) >= BigInt(r.acceptBeforeSeconds)),
         settlement: trade.settlement ?? null, chainState: trade.state, chainObservedAtMs: trade.observedAt, chainFresh: fresh, chainTimeSeconds: trade.chainTimestamp,
+        chainLagSeconds: this.#head?.lagSeconds ?? null,
         intents: intents.map(intent => ({ id: intent.intentId, action: intent.action, state: intent.state,
           hash: intent.submission.chain === 'evm' ? intent.submission.hash : null,
-          ...(this.#canRecoverApproval(id, trade, intent) ? { canRecoverApproval: true } : {}) })),
-        chat: trade.messages ?? [], chatUnavailable: trade.messages === null,
+          ...this.#holdView(intent), ...(this.#canRecoverApproval(id, trade, intent) ? { canRecoverApproval: true } : {}) })),
+        chat: trade.messages ?? [], chatUnavailable: trade.messages === null, chatRefusal: this.#chatFull(trade) ? 'CHAT_HISTORY_FULL' : null,
         approval, tokenReadError: trade.tokenReadError, canApprove: admission && approval !== null && approval.nextAmountBaseUnits !== null,
         canFund: admission && (r.asset.kind === 'native' || trade.tokenState !== null && erc20FundingReady(r.amountBaseUnits, trade.tokenState)),
         canRelease: seller && fresh && clear && trade.state === 'funded' && trade.chainTimestamp !== null && BigInt(trade.chainTimestamp) < BigInt(r.escrowExpirySeconds),
@@ -258,7 +280,8 @@ export class LocalnetController {
           amountBaseUnits: entry.ad.amountMin, currency: entry.ad.currency, expiresAtSeconds: entry.ad.expiresAtSeconds, own: entry.ad.maker === this.#publicKey })),
         sessions: open ? [...this.#sessionIds].flatMap(id => { const session = this.#exchange?.session(id); return session ? [{ id, role: session.role,
           state: session.state, selected: id === this.#selectedSessionId, endId: this.#endIdFor(session),
-          buyerAddress: session.buyerAddress, tradeId: session.terms?.hash ?? null, deliveryPending: this.#deliveryView(id) }] : []; }) : [],
+          buyerAddress: session.buyerAddress, tradeId: session.terms?.hash ?? null, ...this.#offerContext(session, listed),
+          refusedOffer: session.state === 'taken' ? this.#refusedOffers.get(id) ?? null : null, deliveryPending: this.#deliveryView(id) }] : []; }) : [],
         trades, review: open ? this.#review?.public ?? null : null,
         ...(open ? { tradeCapacity: { used: this.#trades.size, limit: MAX_TRADES } } : {}), error: this.#error },
     };
@@ -516,7 +539,7 @@ export class LocalnetController {
     const deployment = this.#config.network.deployments[0]!;
     this.#reader = createEip1193ChainReader({ request, escrow: deployment.address, now: this.#now });
     this.#life = createEvmTxLifecycle({ journal: this.#journal, reader: this.#reader,
-      wallet: request, policy: evmFinalityPolicy(this.#config.network, 1, 12), now: this.#now });
+      wallet: request, policy: evmFinalityPolicy(this.#config.network, 1, HOLD_BLOCKS), now: this.#now });
     await this.#loadTrades(); this.#guard(epoch);
     // Canonical recovery keeps value-moving prepares until their block lease expires. Unknown/broadcast intents retain provenance.
     value(await this.#life.recover(this.#operation.signal)); this.#guard(epoch); this.#intents = value(await this.#journal.list(this.#operation.signal));
@@ -879,7 +902,7 @@ export class LocalnetController {
     // Bound the display index to the exchange's live slots, including after re-takes and intake eviction.
     for (const id of this.#sessionIds) {
       if (this.#exchange!.session(id)) continue;
-      this.#sessionIds.delete(id);
+      this.#sessionIds.delete(id); this.#refusedOffers.delete(id);
       if (id === this.#selectedSessionId) { this.#selectedSessionId = null; this.#selectedEndId = null; }
       if (this.#review?.sessionId === id) this.#clearReview();
       for (const trade of this.#trades.values()) if (trade.sessionId === id) {
@@ -1375,6 +1398,14 @@ export class LocalnetController {
     const status = value(await this.#exchange!.acceptanceStatus(trade.sessionId!, 'display', this.#operation.signal)); this.#guard(epoch);
     trade.acceptance = status.termsHash === idOf(trade.reviewed) ? status.state : 'invalid';
   }
+  /** One latest-block read for the hold and chain-clock notes. A failure only leaves them out. */
+  async #readHead(): Promise<void> {
+    const epoch = this.#epoch, signal = this.#operation.signal;
+    let head: LatestHead | null = null;
+    try { head = latestHead(await this.#provider.request({ method: 'eth_getBlockByNumber', params: ['latest', false] }), this.#seconds()); }
+    catch { /* No note without a reading. */ }
+    this.#guard(epoch); this.#head = signal.aborted ? null : head;
+  }
   async #refresh(): Promise<void> {
     for (const trade of this.#trades.values()) trade.settlement = null;
     const epoch = this.#epoch; this.#guard(epoch);
@@ -1392,6 +1423,7 @@ export class LocalnetController {
     this.#syncSessions();
     // G20: finish all native observations before reading optional, locally stored chat proofs.
     for (const trade of this.#trades.values()) { await this.#observe(trade); this.#guard(epoch); }
+    if (this.#trades.size) await this.#readHead();
     for (const trade of this.#trades.values()) {
       if (trade.sessionId) { await this.#displayAcceptance(trade); this.#guard(epoch); }
     }
@@ -1413,12 +1445,29 @@ export class LocalnetController {
     const bytes = value(encodeMessage({ format: 'p2p-offramp-message', version: 1, binding: bindingOf(trade.reviewed), termsHash: tradeId,
       messageId: random(16), sender: this.#publicKey!, recipient: trade.counterparty, kind: 'text', createdAt: this.#now(), body: text }));
     try {
-      const sent = value(await trade.chat.send(bytes, this.#secret!, this.#operation.signal)); this.#guard(epoch);
+      const result = await trade.chat.send(bytes, this.#secret!, this.#operation.signal); this.#guard(epoch);
+      if (!result.ok && result.error.code === 'LIMIT_EXCEEDED' && this.#chatFull(trade)) fail('CHAT_HISTORY_FULL');
+      const sent = value(result);
       let delivered = true;
       try { await this.#publishEvent(sent.recipientWrap); } catch { this.#guard(epoch); delivered = false; }
       await this.#refresh();
       if (!delivered) fail('CHAT_DELIVERY_UNKNOWN');
     } finally { bytes.fill(0); }
+  }
+  /** Attribute a refused offer to the negotiation it answers. Only its authenticated seller can cause a notice, and no peer text is kept. */
+  async #noteRefusedOffer(event: NostrEvent, code: LocalnetOfferRefusal): Promise<void> {
+    const epoch = this.#epoch;
+    const opened = await unwrapGiftWrap(event, this.#secret!, this.#messaging, { now: this.#seconds(),
+      rumorLimits: { maxContentBytes: MAX_ENVELOPE_BYTES, maxTags: 4, maxTagItems: 2, maxTagItemBytes: 256,
+        maxJsonBytes: MAX_RUMOR_JSON_BYTES, allowedKinds: [KIND_PRIVATE_DIRECT_MESSAGE] } }).catch(() => null);
+    this.#guard(epoch);
+    const env = opened && parseEnvelopeV2(opened.rumor.content);
+    if (!env || env.type !== 'terms-offer') return;
+    for (const id of this.#sessionIds) {
+      const session = this.#exchange!.session(id);
+      if (session?.role === 'buyer' && session.state === 'taken' && session.ad === env.ad && session.requestId === env.nonce &&
+          session.seller === opened.rumor.pubkey) this.#refusedOffers.set(id, code);
+    }
   }
   async #drain(): Promise<void> {
     if (this.#busy || this.#draining || !this.#inbox.length || !this.#current()) return;
@@ -1445,6 +1494,7 @@ export class LocalnetController {
           else if (trade?.sessionId === sessionId) { await this.#displayAcceptance(trade); this.#guard(epoch); }
           if (trade) await this.#observe(trade);
         } else if (!result.ok && result.code !== 'DUPLICATE') {
+          if (OFFER_REFUSALS.includes(result.code)) await this.#noteRefusedOffer(event, result.code as LocalnetOfferRefusal);
           for (const trade of this.#trades.values()) {
             const received = await trade.chat.receive(event, this.#secret!, this.#operation.signal); this.#guard(epoch);
             if (received.ok) {

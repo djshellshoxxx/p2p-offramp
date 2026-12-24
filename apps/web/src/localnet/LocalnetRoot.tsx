@@ -9,6 +9,7 @@ import { AUTO_LOCK_NOTICE, AUTO_LOCK_TITLE, SESSION_LOCK_NOTE, observeLock, revi
 import { resultCopy } from './result-copy.ts';
 import { exactAmount } from './display.ts';
 import { ACCEPT_MINUTES, ESCROW_HOURS, parseOfferTiming } from './offer-timing.ts';
+import { chainLagNote, holdNote } from './hold-status.ts';
 import { relayOffersNote, relayStatusNote, walletNote } from './relay-note.ts';
 import { autoRefreshPausedNote, isEditingField, scheduleAutoRefresh, shouldAutoRefresh } from './refresh-schedule.ts';
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
@@ -55,6 +56,15 @@ function WalletNote() {
 function AutoRefreshPausedNote({ snapshot }: { snapshot: LocalnetSnapshot }) {
   const note = autoRefreshPausedNote(snapshot);
   return note ? <p className="helper" data-testid="auto-refresh-paused">{note}</p> : null;
+}
+// Why a trade is waiting on the chain. Passed to each trade as a render function, like its facts.
+function TradeNotes({ trade }: { trade: LocalnetTradeView }) {
+  const lag = chainLagNote(trade);
+  return <>
+    {trade.intents.map(intent => { const note = holdNote(intent); return note && <p className="notice" role="status" data-testid="hold-note" key={intent.id}>{intent.action} · {note}</p>; })}
+    {trade.chatRefusal && <p className="notice" role="status" data-testid="chat-refusal"><code>{trade.chatRefusal}</code>. The saved chat of this trade is full. New messages in either direction are not saved or shown here. Release, refund and receipt checks work directly on chain without chat.</p>}
+    {lag && <p className="notice" role="status" data-testid="chain-lag-note">{lag}</p>}
+  </>;
 }
 // Hands the registry's asset decimals to every trade card below it. Its context is read inside the component, never in
 // the slices of this file that the tests execute.
@@ -250,7 +260,9 @@ function Market({ config, snapshot, busy, send, exact, relayNote, walletNote: wa
 }
 
 /** Remount when the negotiation or wallet changes so private drafts cannot cross counterparties. */
-function OfferForm({ sessionId, busy, send }: { sessionId: string; busy: boolean; send: Send }) {
+function OfferForm({ sessionId, offer, busy, send }: { sessionId: string;
+  /** Display only. The Worker reads the listing again when it drafts the terms. */
+  offer?: string | null; busy: boolean; send: Send }) {
   const [fiatMinorUnits, setFiat] = useState('1000'), [paymentInstructions, setPayment] = useState('');
   const [acceptMinutes, setAcceptMinutes] = useState(String(ACCEPT_MINUTES.default)), [escrowHours, setEscrowHours] = useState(String(ESCROW_HOURS.default));
   // Display and pre-check only. The Worker counts the deadlines from its own clock when the review opens, and both reviews show them.
@@ -260,6 +272,7 @@ function OfferForm({ sessionId, busy, send }: { sessionId: string; busy: boolean
     if (!busy && timing.ok) void send({ type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits, fiatScale: 2, paymentInstructions,
       acceptForSeconds: timing.timing.acceptForSeconds, escrowForSeconds: timing.timing.escrowForSeconds });
   }}>
+    <h3>{offer ? `Terms for your offer: ${offer}` : 'Terms for an offer that is no longer listed'}</h3>
     <label htmlFor="localnet-fiat">Fiat amount in minor units</label>
     <input id="localnet-fiat" type="text" inputMode="numeric" pattern="[1-9][0-9]*" maxLength={30} required disabled={busy} value={fiatMinorUnits} onChange={event => setFiat(event.target.value)} />
     <p className="helper">Scale 2: 1000 minor units means 10.00 in the offer's currency.</p>
@@ -289,11 +302,14 @@ function OfferForm({ sessionId, busy, send }: { sessionId: string; busy: boolean
 
 function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send }) {
   const selected = snapshot.sessions.find(session => session.selected), endId = selected?.endId;
+  const refusals = { REVIEW_FAILED: 'Its terms did not pass the review on this device.', AD_MISMATCH: 'Its terms differ from the public offer.',
+    TERMS_MISMATCH: 'Its terms name another order or buyer wallet.', EXPIRED: 'It arrived after its deadline.' };
+  const offerOf = (session: LocalnetSnapshot['sessions'][number]) => session.amountBaseUnits ? `${session.amountBaseUnits} base units · ${session.assetId} / ${session.currency}` : null;
   return <section className="panel" aria-labelledby="sessions-title">
     <h2 id="sessions-title">Private negotiations</h2>
     {snapshot.sessions.length === 0 && <p className="helper">A request for terms starts a private negotiation.</p>}
     <ul className="localnet-session-list">{snapshot.sessions.map(session => <li key={session.id}>
-      <button data-session-key={session.id} disabled={busy} aria-pressed={session.selected} onClick={() => { void send({ type: 'session.select', sessionId: session.id }); }}>{session.role} · {session.state} · {session.id.slice(-12)}</button>
+      <button data-session-key={session.id} disabled={busy} aria-pressed={session.selected} onClick={() => { void send({ type: 'session.select', sessionId: session.id }); }}>{session.role} · {session.state} · {offerOf(session) ?? 'offer no longer listed'} · {session.id.slice(-12)}</button>
     </li>)}</ul>
     {snapshot.sessions.map(({ id, role, state, deliveryPending }) => deliveryPending && <section className="notice" key={'delivery:' + deliveryPending.rumorId} aria-label="Unconfirmed message" data-delivery-session={id}>
       <p id={'delivery-' + deliveryPending.rumorId}>The relay did not confirm your last message in {role} · {state} · {id.slice(-12)}. Your peer may not have it.</p>
@@ -302,10 +318,14 @@ function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: 
       <div className="actions"><button aria-describedby={'delivery-' + deliveryPending.rumorId} disabled={busy || deliveryPending.retriesLeft < 1}
         onClick={() => { void send({ type: 'delivery.retry', sessionId: id, rumorId: deliveryPending.rumorId }); }}>Retry delivery</button></div>
     </section>)}
+    {snapshot.sessions.map(({ id, role, state, refusedOffer }) => refusedOffer && <section className="notice" key={'refused:' + id} aria-label="Refused offer" data-refused-session={id}>
+      <p role="status">An offer in {role} · {state} · {id.slice(-12)} was refused here with <code>{refusedOffer}</code>. {refusals[refusedOffer]} You cannot accept it, and nothing was signed or sent.</p>
+      <p className="helper">Your seller may still see that offer as open until it expires. To stop waiting, select this negotiation and use Cancel negotiation under End this negotiation, then request terms again from Local offers.</p>
+    </section>)}
     {selected && <div data-session-id={selected.id}>
       <p>Buyer wallet <code>{selected.buyerAddress}</code></p>
       {selected.role === 'seller' && selected.state === 'taken' && !selected.tradeId && <OfferForm
-        key={`${selected.id}:${selected.buyerAddress}:${snapshot.wallet?.account}`} sessionId={selected.id} busy={busy || !snapshot.wallet} send={send} />}
+        key={`${selected.id}:${selected.buyerAddress}:${snapshot.wallet?.account}`} sessionId={selected.id} offer={offerOf(selected)} busy={busy || !snapshot.wallet} send={send} />}
       {selected.tradeId && <p>Trade <code>{selected.tradeId}</code></p>}
       {selected.role === 'buyer' && selected.state === 'offered' && selected.tradeId && <button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'review.prepare', action: 'accept', sessionId: selected.id }); }}>Review terms to accept</button>}
       {endId && <details key={endId + selected.tradeId}>
@@ -359,9 +379,9 @@ function ReviewActions({ review, busy, expired, send }: { review: LocalnetReview
   </>;
 }
 
-// `status` and `facts` come from the caller so this function stays free of module references (see localnet-resumption-ui.test.mjs).
-// `facts` is a render function because the tests that execute TradeList do not define the component it renders.
-function Trade({ trade, busy, send, status, facts }: { trade: LocalnetTradeView; busy: boolean; send: Send; status?: ReactNode; facts?: () => ReactNode }) {
+// `status`, `facts` and `notes` come from the caller so this function stays free of module references (see localnet-resumption-ui.test.mjs).
+// `facts` and `notes` are render functions because the tests that execute TradeList do not define the components they render.
+function Trade({ trade, busy, send, status, facts, notes }: { trade: LocalnetTradeView; busy: boolean; send: Send; status?: ReactNode; facts?: () => ReactNode; notes?: () => ReactNode }) {
   const [fiatReceived, setFiatReceived] = useState(false), [text, setText] = useState('');
   const [checkedApproval, setCheckedApproval] = useState<string | null>(null);
   const recovered = trade.intents.find(intent => intent.id === checkedApproval && intent.action === 'approve' && intent.hash);
@@ -385,6 +405,7 @@ function Trade({ trade, busy, send, status, facts }: { trade: LocalnetTradeView;
     </dl>
     {facts?.()}
     {status}
+    {notes?.()}
     {trade.restored && trade.chainState === 'absent' && <section aria-label="Resume saved trade">
       <p>Recheck this saved agreement before preparing a transaction. Resuming verifies the original wallet acceptances; it does not ask your peer to sign again or send a transaction.</p>
       {trade.resumption === 'ready' ? <p role="status">The original agreement has been rechecked. Each allowance or funding transaction still needs its own review and wallet confirmation.</p> : <>
@@ -429,7 +450,7 @@ function Trade({ trade, busy, send, status, facts }: { trade: LocalnetTradeView;
       <ol className="localnet-messages" aria-label="Trade messages">{trade.chat.map(message => <li key={message.id}><strong>{message.direction === 'outbound' ? 'You' : 'Peer'}:</strong> <span className="localnet-preserve">{message.text}</span></li>)}</ol>
       <form onSubmit={event => { event.preventDefault(); const body = text; setText(''); void send({ type: 'chat.send', tradeId: trade.id, text: body }); }}>
         <label htmlFor={`chat-${trade.id}`}>Message to peer</label><textarea id={`chat-${trade.id}`} rows={2} maxLength={4000} required value={text} onChange={event => setText(event.target.value)} />
-        <div className="actions"><button disabled={busy || !text.trim()} type="submit">Send encrypted message</button></div>
+        <div className="actions"><button disabled={busy || !!trade.chatRefusal || !text.trim()} type="submit">Send encrypted message</button></div>
       </form>
     </>}
     {trade.canArchive && <ArchiveTrade key={`archive:${trade.id}`} tradeId={trade.id} settled={trade.chainState !== 'absent'} busy={busy} send={send} />}
@@ -587,6 +608,7 @@ export function LocalnetRoot() {
       : error === 'DELIVERY_RETRY_UNAVAILABLE' ? <p className="notice error" role="alert">This message can no longer be sent again, and nothing was sent. The negotiation moved on, the message expired, or its attempts are used up. Check Private negotiations. If it is stuck, cancel it where offered or wait for it to expire, then negotiate again from Local offers.</p>
       : error === 'AD_WITHDRAWAL_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The offer was withdrawn in this session. The relay did not confirm the request. The offer may reappear until it expires.</p>
       : error === 'CHAT_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The message was saved locally, but the relay did not confirm delivery. Your peer may not see it. Funded escrow release, timeout refund, and receipt checks work directly on chain without chat.</p>
+      : error === 'CHAT_HISTORY_FULL' ? <p className="notice error" role="alert"><code>CHAT_HISTORY_FULL</code>. The message was not sent, because the saved chat of this trade is full. Release, refund and receipt checks work directly on chain without chat.</p>
       : error === 'AD_UNAVAILABLE' ? <p className="notice error" role="alert">This offer changed or is no longer available. Check the current listing before trying again.</p>
       : error === 'WRONG_CHAIN' ? <p className="notice error" role="alert"><code>WRONG_CHAIN</code>. Reconnect the original wallet on local chain 31337 and refresh. If a transaction is still marked prepared, wait for more blocks and refresh again before starting a new review.</p>
       : error === 'APPROVAL_UNVERIFIED' ? <p className="notice error" role="alert">The approval receipt could not be verified. The transaction remains uncertain. Check the original transaction in your wallet history. Do not submit another approval.</p>
@@ -658,7 +680,7 @@ function TradeList({ snapshot, busy, send, now }: { snapshot: LocalnetSnapshot; 
     {capacity && <p className="helper" data-testid="trade-capacity">Trade slots used: {capacity.used} of {capacity.limit}</p>}
     {capacity && capacity.used >= capacity.limit && <p className="notice" role="status">This profile cannot save another trade. New terms cannot be offered or accepted until you archive a finished one. Open trades keep working.</p>}
     {snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}
-    {snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} facts={() => <LocalnetTradeFacts trade={trade} />} status={
+    {snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} facts={() => <LocalnetTradeFacts trade={trade} />} notes={() => <TradeNotes trade={trade} />} status={
       <LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now}
         renderReceipt={() => <SettlementReceipt trade={trade} busy={busy}
           check={hash => { void send({ type: 'receipt.check', tradeId: trade.id, hash }); }} />} />
