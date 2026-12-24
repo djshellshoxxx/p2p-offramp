@@ -90,7 +90,7 @@ async function assertReceipt(page, outcome) {
 }
 
 try {
-  // --artifact verifies and exercises the exact directory that the workflow subsequently uploads.
+  // --artifact verifies and exercises the exact directory that any later publication step would use.
   // It never rebuilds, rewrites, or removes the supplied directory.
   const evidence = argv.length ? JSON.parse(await readFile(resolve(out, 'local-build-evidence.json'), 'utf8'))
     : await buildWeb({ delivery: 'pages-demo', outDir: out });

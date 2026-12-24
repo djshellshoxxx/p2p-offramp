@@ -15,8 +15,12 @@ link. The anchor sends no referrer; it contains no parameters or private data.
 
 ## Content boundary
 
-This one canonical link is a task-specific exception. The general external-link,
-script, event-attribute and resource restrictions stay in place. The portal CSP,
+This one canonical link is the only exception to the external-link policy for the portal
+and static HTML. The pages-demo React bundle also renders a plain "View source" anchor to the
+project repository (`https://github.com/djshellshoxxx/p2p-offramp`). That is a project link,
+not a CDL brand link. The HTML artifact policy does not inspect it, so no check enforces its
+target; it is disclosed in `PUBLIC_DEMO.md`. The external-link, script, event-attribute and
+resource restrictions stay in place for every authored HTML document. The portal CSP,
 including `img-src 'none'`, `connect-src 'none'` and `script-src 'none'`, is unchanged.
 The policy helper recognizes only one byte-exact element in the authored document
 footer directly under `html/body` (or a standalone footer test fixture), optionally
