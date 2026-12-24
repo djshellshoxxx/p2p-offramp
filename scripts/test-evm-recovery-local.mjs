@@ -15,8 +15,8 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { verifyRelease } from '../packages/security/src/release-manifest.ts';
 import { fixture, sha } from '../packages/security/test/lib/release-fixture.mjs';
-import { buildFundNative, buildGetTrade, buildRelease, buildSetAccept, buildWithdraw, decodeTrade } from '../packages/wallet/src/evm-escrow.ts';
-import { evmTermsHash, keccak256 } from '../packages/wallet/src/evm-terms.ts';
+import { FUNCTION_SIGNATURES, buildErc20Approve, buildFundNative, buildFundToken, buildGetTrade, buildPendingWithdrawals, buildRelease, buildSetAccept, buildWithdraw, decodeTrade, selectorOf } from '../packages/wallet/src/evm-escrow.ts';
+import { addressWord, evmTermsHash, keccak256, uintWord } from '../packages/wallet/src/evm-terms.ts';
 import { buildEvmRecoveryPackage } from './recovery/build-evm.mjs';
 import { checkToolchain, forgeEnv, rpcClient } from './sepolia/lib.mjs';
 
@@ -26,7 +26,7 @@ const inherited = Object.fromEntries(Object.entries(process.env).filter(([name])
 const ENV = { ...inherited, PATH: `${FOUNDRY}:${inherited.PATH ?? ''}` };
 const ANVIL = existsSync(`${FOUNDRY}/anvil`) ? `${FOUNDRY}/anvil` : 'anvil';
 const KEY = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80'; // Published Anvil development key.
-const ZERO = `0x${'0'.repeat(40)}`, AMOUNT = 1_000_000_000_000_000n;
+const ZERO = `0x${'0'.repeat(40)}`, AMOUNT = 1_000_000_000_000_000n, TOKEN_AMOUNT = 25n * 10n ** 18n, U256 = (1n << 256n) - 1n;
 const quantity = value => `0x${BigInt(value).toString(16)}`;
 const hex = value => Buffer.from(value).toString('hex');
 const good = result => { assert.equal(result.ok, true, JSON.stringify(result)); return result.value; };
@@ -36,7 +36,7 @@ const allowed = new Set([...stateReads, 'eth_getTransactionReceipt', 'eth_getTra
 const pass = label => { checks.push(label); console.log(`ok - ${label}`); };
 const temporary = await mkdtemp(resolve(tmpdir(), 'p2p-evm-recovery-'));
 const certificatePath = resolve(temporary, 'loopback-cert.pem');
-let anvil, proxy, rpc, accounts, escrow, portable, mode = null, latestAnchor;
+let anvil, proxy, rpc, accounts, escrow, token, portable, mode = null, latestAnchor;
 
 const freePort = () => new Promise((done, fail) => {
   const server = createServer(); server.once('error', fail);
@@ -69,6 +69,21 @@ async function fund(label, buyer) {
   await send(accounts[0], buildFundNative(domain, value)); await mine();
   return { terms: value, tradeId: evmTermsHash(domain, value) };
 }
+async function fundToken(label, buyer) {
+  const value = { ...terms(label, await chainTime(), buyer), assetKind: 'erc20', asset: token, amountBaseUnits: String(TOKEN_AMOUNT) };
+  const domain = { chainId: '31337', verifyingContract: escrow };
+  await send(accounts[0], buildErc20Approve(token, escrow, value.amountBaseUnits));
+  await send(accounts[0], buildFundToken(domain, value)); await mine();
+  return { terms: value, tradeId: evmTermsHash(domain, value) };
+}
+const tokenCall = (signature, ...words) => ({ to: token, data: `0x${selectorOf(signature)}${words.map(hex).join('')}` });
+const tokenBalance = async account => BigInt(await rpc('eth_call', [tokenCall(FUNCTION_SIGNATURES.balanceOf, addressWord(account)), 'latest']));
+const nativeBalance = async account => BigInt(await rpc('eth_getBalance', [account, 'latest']));
+const setBlocked = (account, blocked) => send(accounts[0], tokenCall('setBlacklisted(address,bool)', addressWord(account), uintWord(blocked ? 1n : 0n, 1n)));
+async function pendingCredit(recipient, asset) {
+  const call = buildPendingWithdrawals(escrow, recipient, asset);
+  return BigInt(await rpc('eth_call', [{ to: call.to, data: call.data }, 'latest']));
+}
 async function cli(command, args, { succeeds = true, fault = null, endpointId = 'recovery-loopback' } = {}) {
   mode = fault; latestAnchor = undefined; const firstRead = methods.length;
   let result;
@@ -86,8 +101,8 @@ async function cli(command, args, { succeeds = true, fault = null, endpointId = 
   return parsed.error;
 }
 const verifySettlement = (trade, hash, options) => cli('verify-settlement', ['--trade-id', trade.tradeId, '--hash', hash], options);
-async function verifyWithdrawal(hash, recipient, options) {
-  const value = await cli('verify-withdrawal', ['--hash', hash, '--recipient', recipient, '--token', ZERO], options);
+async function verifyWithdrawal(hash, recipient, { asset = ZERO, ...options } = {}) {
+  const value = await cli('verify-withdrawal', ['--hash', hash, '--recipient', recipient, '--token', asset], options);
   assert.doesNotMatch(JSON.stringify(value), /trade/i); return value;
 }
 async function deploy(target, args = []) {
@@ -108,7 +123,8 @@ try {
     catch { if (spawnError || anvil.exitCode !== null || attempt >= 100) throw Error('Local Anvil startup failed'); await new Promise(done => setTimeout(done, 50)); }
   }
   accounts = (await rpc('eth_accounts')).map(value => value.toLowerCase());
-  escrow = await deploy('src/BasicEscrow.sol:BasicEscrow', ['--constructor-args', '[]']); await mine();
+  token = await deploy('test/mocks/Mocks.sol:BlacklistToken');
+  escrow = await deploy('src/BasicEscrow.sol:BasicEscrow', ['--constructor-args', `[${token}]`]); await mine();
 
   const certificateKeyPath = resolve(temporary, 'loopback-key.pem');
   await run('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', certificateKeyPath, '-out', certificatePath,
@@ -132,9 +148,10 @@ try {
   const raw = JSON.parse(await readFile(resolve(ROOT, 'packages/domain/test/fixtures/local-evm-scenario/registry.json')));
   raw.releaseId = 'recovery-local-fixture';
   const network = raw.networks[0]; network.genesisHash = (await block('0x0')).hash;
-  network.endpoints = [{ id: 'recovery-loopback', url: proxyUrl }]; network.assets = network.assets.filter(value => value.kind === 'native');
+  network.endpoints = [{ id: 'recovery-loopback', url: proxyUrl }];
+  network.assets = network.assets.map(value => value.kind === 'erc20' ? { ...value, address: token, decimals: 18 } : value);
   network.deployments = [{ ...network.deployments[0], address: escrow,
-    runtime: { kind: 'evm-code', keccak256: hex(keccak256(Buffer.from((await rpc('eth_getCode', [escrow, 'latest'])).slice(2), 'hex'))), upgradeable: false }, supportedAssetIds: ['native'] }];
+    runtime: { kind: 'evm-code', keccak256: hex(keccak256(Buffer.from((await rpc('eth_getCode', [escrow, 'latest'])).slice(2), 'hex'))), upgradeable: false } }];
   const registryBytes = new TextEncoder().encode(JSON.stringify(raw)), registryPath = 'registry.json';
   const abiBytes = new Uint8Array(await readFile(resolve(ROOT, 'contracts/evm/abi/BasicEscrow.json'))), abiPath = 'BasicEscrow.json';
   const assets = [{ path: abiPath, bytes: abiBytes }, { path: registryPath, bytes: registryBytes }];
@@ -255,6 +272,60 @@ try {
     await verifyWithdrawal(withdrawalHash, receiver, { succeeds: false, fault }); await verifySettlement(deferred, deferredHash, { succeeds: false, fault });
   }
   pass('wrong hash type, trade, recipient, chain, genesis or runtime refuses receipt verification');
+
+  const blocked = await deploy('test/mocks/Mocks.sol:RevertingReceiver');
+  const exit = async trade => {
+    const plan = await cli('prepare-release', ['--trade-id', trade.tradeId, '--from', accounts[0]]);
+    const hash = (await send(accounts[0], plan.transaction)).transactionHash; await mine(); return hash;
+  };
+  const nativeHeld = await fund('held-native', blocked); await exit(nativeHeld);
+  await send(accounts[0], tokenCall('mint(address,uint256)', addressWord(accounts[0]), uintWord(2n * TOKEN_AMOUNT, U256)));
+  const tokenTrade = await fundToken('deferred-token', blocked);
+  await setBlocked(blocked, true);
+  const tokenExitHash = await exit(tokenTrade), tokenCredit = { recipient: blocked, token, amount: String(TOKEN_AMOUNT) };
+  assert.equal((await stored(tokenTrade.tradeId)).state, 'released');
+  assert.equal(await tokenBalance(blocked), 0n); assert.equal(await tokenBalance(escrow), TOKEN_AMOUNT);
+  assert.equal(await pendingCredit(blocked, token), TOKEN_AMOUNT); assert.equal(await pendingCredit(blocked, ZERO), AMOUNT);
+  assert.deepEqual((await cli('inspect', ['--trade-id', tokenTrade.tradeId])).pendingWithdrawal, tokenCredit);
+  const tokenSettled = await verifySettlement(tokenTrade, tokenExitHash);
+  assert.deepEqual(tokenSettled.settlement, { state: 'released', caller: accounts[0], ...tokenCredit });
+  assert.deepEqual(tokenSettled.creditCreated, tokenCredit); assert.equal(tokenSettled.aggregateCredit.amount, String(TOKEN_AMOUNT));
+  const prepareTokenWithdrawal = () => cli('prepare-withdraw', ['--trade-id', tokenTrade.tradeId, '--from', accounts[2]]);
+  const early = (await prepareTokenWithdrawal()).transaction;
+  const failedHash = await rpc('eth_sendTransaction', [{ from: early.from, to: early.to, data: early.data, value: early.value, gas: '0x7a120' }]); await mine();
+  assert.equal((await rpc('eth_getTransactionReceipt', [failedHash])).status, '0x0');
+  assert.equal((await verifyWithdrawal(failedHash, blocked, { asset: token, succeeds: false })).code, 'CONFLICT');
+  assert.equal(await pendingCredit(blocked, token), TOKEN_AMOUNT); assert.equal(await pendingCredit(blocked, ZERO), AMOUNT);
+  pass('a token payout to a blacklisted buyer is deferred beside a native credit, and a withdrawal while still blocked keeps both');
+
+  await setBlocked(blocked, false);
+  const tokenPlan = await prepareTokenWithdrawal();
+  assert.deepEqual(tokenPlan.pendingWithdrawal, tokenCredit);
+  assert.deepEqual(tokenPlan.transaction, { chainId: '0x7a69', from: accounts[2], to: escrow, data: buildWithdraw(escrow, blocked, token).data, value: '0x0' });
+  const escrowNative = await nativeBalance(escrow);
+  const tokenWithdrawalHash = (await send(accounts[2], tokenPlan.transaction)).transactionHash; await mine();
+  assert.equal(await tokenBalance(blocked), TOKEN_AMOUNT); assert.equal(await tokenBalance(accounts[2]), 0n); assert.equal(await tokenBalance(escrow), 0n);
+  assert.equal(await pendingCredit(blocked, token), 0n); assert.equal(await pendingCredit(blocked, ZERO), AMOUNT);
+  assert.equal(await nativeBalance(blocked), 0n); assert.equal(await nativeBalance(escrow), escrowNative);
+  assert.equal((await cli('inspect', ['--trade-id', nativeHeld.tradeId])).pendingWithdrawal.amount, String(AMOUNT));
+  const tokenPaid = await verifyWithdrawal(tokenWithdrawalHash, blocked, { asset: token });
+  assert.deepEqual(tokenPaid.withdrawal, { caller: accounts[2], ...tokenCredit });
+  assert.equal((await verifyWithdrawal(tokenWithdrawalHash, blocked, { succeeds: false })).code, 'INTEGRITY_FAILURE');
+  assert.equal((await cli('prepare-withdraw', ['--trade-id', tokenTrade.tradeId, '--from', accounts[2]], { succeeds: false })).code, 'CONFLICT');
+  pass('the token credit is withdrawn to its bound recipient by a separate fixture wallet and verified; the native credit is unchanged');
+
+  const secondToken = await fundToken('deferred-token-again', blocked);
+  await setBlocked(blocked, true); await exit(secondToken); await setBlocked(blocked, false);
+  await send(accounts[0], buildSetAccept(blocked, true));
+  const nativePlan = await cli('prepare-withdraw', ['--trade-id', nativeHeld.tradeId, '--from', accounts[2]]);
+  const nativeBefore = await nativeBalance(escrow);
+  const nativeWithdrawalHash = (await send(accounts[2], nativePlan.transaction)).transactionHash; await mine();
+  assert.equal(await nativeBalance(blocked), AMOUNT); assert.equal(nativeBefore - await nativeBalance(escrow), AMOUNT);
+  assert.equal(await tokenBalance(blocked), TOKEN_AMOUNT); assert.equal(await tokenBalance(escrow), TOKEN_AMOUNT);
+  assert.equal(await pendingCredit(blocked, ZERO), 0n); assert.equal(await pendingCredit(blocked, token), TOKEN_AMOUNT);
+  assert.deepEqual((await verifyWithdrawal(nativeWithdrawalHash, blocked)).withdrawal, { caller: accounts[2], recipient: blocked, token: ZERO, amount: String(AMOUNT) });
+  assert.equal((await verifyWithdrawal(nativeWithdrawalHash, blocked, { asset: token, succeeds: false })).code, 'INTEGRITY_FAILURE');
+  pass('the native withdrawal for the same recipient leaves its token credit and token balances unchanged');
 
   for (const fault of ['chain', 'genesis', 'runtime', 'anchor'])
     await cli('inspect', ['--trade-id', deferred.tradeId], { succeeds: false, fault });
