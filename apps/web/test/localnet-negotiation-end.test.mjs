@@ -299,6 +299,17 @@ test('session UI sends only selected negotiation commands and removes actions fr
   button(render(), 'Reject these terms').props.onClick();
   button(render({ tradeId: null, state: 'taken' }), 'Cancel negotiation').props.onClick();
   assert.deepEqual(calls, [end(session, 'session.reject'), end({ ...session, tradeId: null })]);
+  assert.equal(button(render(), 'Retry delivery'), undefined);
+  calls.length = 0;
+  const rumorId = 'cc'.repeat(32), waiting = { state: 'accepted', endId: null, selected: false, deliveryPending: { rumorId, retriesLeft: 2 } };
+  assert.equal(button(render(waiting, true), 'Retry delivery').props.disabled, true);
+  assert.equal(button(render({ ...waiting, deliveryPending: { rumorId, retriesLeft: 0 } }), 'Retry delivery').props.disabled, true);
+  const shown = render(waiting);
+  assert.match(JSON.stringify(shown), /After a lock or reload it is unavailable: cancel the negotiation if that is still offered/);
+  assert.match(JSON.stringify(shown), /signs nothing and moves no funds/);
+  assert.deepEqual(calls, [], 'rendering never retries');
+  button(shown, 'Retry delivery').props.onClick();
+  assert.deepEqual(calls, [{ type: 'delivery.retry', sessionId: 'active', rumorId }]);
   for (const state of ['cancelled', 'rejected', 'accepted']) {
     const tree = render({ state, endId: null });
     for (const label of ['Reject these terms', 'Cancel negotiation', 'Review terms to accept']) assert.equal(button(tree, label), undefined);

@@ -15,6 +15,45 @@ do not mix books, filters, frames or constructors across these implementations.
 Both remain excluded from the default app graph. The canonical normative contracts
 and remote evidence remain at their original specification/handoff paths.
 
+## Canonical pool: stored history and subscription end
+
+Both rules live in `createRelayPool` (`src/pool.ts`) and are covered by `pool-history-replay.test.mjs` and
+`pool-subscription-closed.test.mjs`.
+
+**Stored-history allowance.** A relay replays stored events right after `REQ`, faster than the per-relay token bucket
+(burst 20, 120 per minute), so the bucket alone delivered only about 20 of a 50-event replay. Each subscription now has a
+pre-EOSE allowance on each relay: the sum of its normalized filter limits, at most `POOL_LIMITS.maxFilterLimit` (100).
+Frames that arrive over the bucket are inspected only while a subscription is still before EOSE, and are delivered while
+that subscription has allowance left, so the pre-EOSE total is bounded by the sum of the live subscriptions' limits.
+
+- Duplicates (same subscription and event id) never consume the allowance and still do no signature work.
+- A bounded inspection budget (twice the allowance per subscription) caps how many over-bucket frames are parsed, so a
+  flood cannot turn the allowance into unbounded parse work.
+- After EOSE, beyond the subscription limit, or for any frame that is not stored history of a live subscription, the
+  existing bucket, overload ban (three consecutive overloaded 10 s windows) and penalties apply unchanged. Shed frames
+  are not penalized and over-bucket frames still count toward the overload windows.
+- A reconnect re-sends `REQ`, re-arms the allowance and replays through the same dedupe, so no event is delivered twice.
+
+**Subscription end signal.** The pool ends a subscription on one relay in two cases: it received
+`POOL_LIMITS.maxEventsPerSubscription` (1000) new events and sent `CLOSE`, or the relay sent `CLOSED`. Both used to be
+silent, so ad discovery or the gift-wrap inbox could just stop. `SubscriptionHandlers` has an optional
+`onClosed(relayId, reason)` where `reason` is `'event-cap'` or `'relay-closed'`.
+
+- Fixed vocabulary only: relay-supplied `CLOSED` text is never surfaced.
+- Called at most once per connection, for each relay and subscription. Not called for `closeSub`, `pool.close()` or a
+  reconnect. After a reconnect the re-sent `REQ` can end again on the new connection, and then it is called once more.
+- A throwing handler is ignored, and the handler may close its subscription or the pool.
+- The relay stays `open`, nothing is penalized and the pool never resubscribes by itself. The owner decides whether to
+  subscribe again, for example with a new `since`. A later reconnect still re-sends the original `REQ`.
+
+## Canonical pool: publish slots
+
+Read and publish sockets share the `maxRelays` budget. A publish settles on the relay's answer, but its
+socket keeps the slot until the native close event, which arrives in a later task. A publish started before that is refused
+with `LIMIT_EXCEEDED` and opens nothing. `publishSlot(signal)` waits for the slots, for at most `publishTimeoutMs`, and
+returns whether they are free. It sends and reserves nothing. Call it before a step that cannot be undone and must be
+followed by a publish. It is covered by `pool-publish-slot.test.mjs`.
+
 ## Restricted local advertisement and relay boundary
 
 These modules implement test-only G19/G21 validation and bounded relay orchestration. They are excluded from the

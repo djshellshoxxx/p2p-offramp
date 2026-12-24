@@ -11,6 +11,13 @@
  * whole message before this code sees it, so the frame cap bounds parse/crypto cost, not transient network buffering.
  * Read and publication sockets share maxRelays slots, including sockets closing without a close event. Publications
  * return LIMIT_EXCEEDED before opening any socket when all targets cannot fit; they are never queued or retried.
+ *
+ * Stored history: a relay replays stored events right after REQ, faster than the steady per-relay bucket. Each
+ * subscription therefore has a pre-EOSE allowance (its normalized filter limits, at most maxFilterLimit) that admits
+ * over-bucket frames until EOSE. Duplicates never consume it, a bounded inspection budget caps the parse work, and after
+ * EOSE or beyond the limit the bucket, overload ban and penalties apply unchanged.
+ * A subscription the pool (event cap) or the relay (CLOSED) ends is reported once through the optional `onClosed`
+ * handler with a fixed reason; the pool never resubscribes by itself and never forwards relay-supplied text.
  */
 import type { Permit, SessionTransportPolicy, TransportScope } from '../../transport/index.ts';
 import type { RouteError } from '../../transport/index.ts';
@@ -65,33 +72,52 @@ export interface PoolOptions {
   readonly maxRelays?: number;
   readonly onStatus?: (status: readonly RelayStatus[]) => void;
 }
+/** Why one relay stopped serving a subscription. Fixed vocabulary: relay-supplied CLOSED text is never surfaced. */
+export type SubscriptionClosedReason = 'event-cap' | 'relay-closed';
 export interface SubscriptionHandlers {
   /** Called once per distinct, verified, filter-matching event id across all relays. Data is discovery-only. */
   readonly onEvent: (event: NostrEvent, relayId: string) => void;
   readonly onEose?: (relayId: string) => void;
+  /**
+   * Called at most once per connection, for each relay and subscription, when the pool (maxEventsPerSubscription reached) or that relay
+   * (CLOSED frame) ends the subscription. Not called for closeSub, pool.close or a reconnect. The relay stays `open`
+   * and the pool never resubscribes on that connection: the owner decides. A reconnect re-sends the REQ, so the new
+   * connection can end it, and call this, once more. A throwing handler is ignored.
+   */
+  readonly onClosed?: (relayId: string, reason: SubscriptionClosedReason) => void;
 }
 export interface RelaySubscription { readonly id: string; close(): void; }
 export interface RelayPool {
   subscribe(filters: readonly RelayFilter[], handlers: SubscriptionHandlers): PoolResult<RelaySubscription>;
   /** One explicit publish: at most one EVENT per selected relay, no automatic retry. ACK means relay acceptance only. */
   publish(event: NostrEvent, signal?: AbortSignal): Promise<PoolResult<readonly PublishResult[]>>;
+  /**
+   * Waits until `publish` would find its socket slots free, for at most `publishTimeoutMs`. A finished publish keeps its slot
+   * until the native close event, which is a later task. False when none became free, no relay is left to publish to, the
+   * caller aborted, or the pool closed. It opens nothing, sends nothing and reserves nothing.
+   */
+  publishSlot(signal?: AbortSignal): Promise<boolean>;
   /** Explicit user retry after a relay reached `failed` or `blocked`. Does not clear `banned`. */
   retry(endpointId: string): void;
   status(): readonly RelayStatus[];
   close(): void;
 }
 
-interface Sub { readonly id: string; readonly filters: readonly RelayFilter[]; readonly handlers: SubscriptionHandlers; }
+interface Sub { readonly id: string; readonly filters: readonly RelayFilter[]; readonly handlers: SubscriptionHandlers; readonly history: number; }
+/** Remaining pre-EOSE stored-history budget of one subscription on one relay. */
+interface History { events: number; frames: number; }
+/** Over-bucket frames inspected per allowed history event, so duplicates cannot hide an unbounded parse load. */
+const HISTORY_FRAME_FACTOR = 2;
 interface RelayRec {
   readonly cfg: RelayConfig; state: RelayState; reason: string | null; failures: number; penalty: number;
   socket: RelaySocketLike | null; scope: TransportScope | null; timer: ReturnType<typeof setTimeout> | undefined; openedAt: number;
   tokens: number; refilledAt: number; windowIndex: number; windowDropped: number; overloadedWindows: number;
-  counts: Map<string, number>; closedSubs: Set<string>; generation: number; connecting: AbortController | null;
+  counts: Map<string, number>; closedSubs: Set<string>; history: Map<string, History>; generation: number; connecting: AbortController | null;
 }
 const refuse = (error: PoolError): PoolResult<never> => Object.freeze({ ok: false, error });
 /** Data-descriptor lookup up a bounded prototype chain (class instances, Object.create). Never invokes accessors; Object.prototype is not consulted. */
 const MAX_HANDLER_PROTO_DEPTH = 16;
-function handlerDescriptor(target: object, key: 'onEvent' | 'onEose'): PropertyDescriptor | undefined {
+function handlerDescriptor(target: object, key: 'onEvent' | 'onEose' | 'onClosed'): PropertyDescriptor | undefined {
   let depth = 0;
   for (let o: object | null = target; o !== null && o !== Object.prototype; o = Reflect.getPrototypeOf(o)) {
     if (++depth > MAX_HANDLER_PROTO_DEPTH) throw new RangeError('handler prototype chain too deep');
@@ -114,13 +140,14 @@ export function createRelayPool(options: PoolOptions): RelayPool {
   const publications = new Set<AbortController>();
   // Read and short-lived publish sockets share one physical budget. Calling close is not proof of closure.
   const sockets = new Set<object>();
+  const slotWaiters = new Set<() => void>();
   const seenEndpoints = new Set<string>();
   const recs: RelayRec[] = [];
   for (const cfg of options.relays) {
     if (seenEndpoints.has(cfg.endpointId)) throw new RangeError('duplicate relay');
     seenEndpoints.add(cfg.endpointId);
     recs.push({ cfg: Object.freeze({ ...cfg }), state: 'idle', reason: null, failures: 0, penalty: 0, socket: null, scope: null, timer: undefined, openedAt: 0,
-      tokens: POOL_LIMITS.burst, refilledAt: clock(), windowIndex: 0, windowDropped: 0, overloadedWindows: 0, counts: new Map(), closedSubs: new Set(), generation: 0, connecting: null });
+      tokens: POOL_LIMITS.burst, refilledAt: clock(), windowIndex: 0, windowDropped: 0, overloadedWindows: 0, counts: new Map(), closedSubs: new Set(), history: new Map(), generation: 0, connecting: null });
   }
   let closed = false, subCounter = 0, inFlight = 0;
 
@@ -137,7 +164,7 @@ export function createRelayPool(options: PoolOptions): RelayPool {
     const socket = r.socket, scope = r.scope; r.socket = null; r.scope = null;
     if (socket) { socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null; try { socket.close(); } catch { /* already closed */ } }
     try { scope?.dispose(); } catch { /* broker faults are fixed refusals */ }
-    r.counts.clear(); r.closedSubs.clear();
+    r.counts.clear(); r.closedSubs.clear(); r.history.clear();
   }
   function fill(): void {
     if (closed || subs.size === 0) return;
@@ -180,6 +207,22 @@ export function createRelayPool(options: PoolOptions): RelayPool {
     r.windowDropped++;
     return false;
   }
+  /** Spends one over-bucket inspection slot of any subscription still before EOSE; false when none is left. */
+  function chargeHistory(r: RelayRec): boolean {
+    for (const h of r.history.values()) if (h.frames > 0) { h.frames--; return true; }
+    return false;
+  }
+  /** Registers a subscription's REQ on this relay: event counter, closed-state and the pre-EOSE history budget. */
+  function armSub(r: RelayRec, sub: Sub): void {
+    r.counts.set(sub.id, 0);
+    r.history.set(sub.id, { events: sub.history, frames: sub.history * HISTORY_FRAME_FACTOR });
+  }
+  /** The pool or the relay ended one subscription on this relay: it stays ended until the owner decides; the owner is told once. */
+  function endSub(r: RelayRec, sub: Sub, reason: SubscriptionClosedReason): void {
+    r.closedSubs.add(sub.id); r.history.delete(sub.id);
+    if (reason === 'event-cap') { try { r.socket?.send(encodeClose(sub.id)); } catch { /* the relay is already misbehaving */ } }
+    try { sub.handlers.onClosed?.(r.cfg.endpointId, reason); } catch { /* handler faults are not relay faults */ }
+  }
   // Subscription ids are `s<n>` (no ':') and event ids are 64 hex, so the composite key is unambiguous.
   const deliveryKey = (subId: string, eventId: string): string => `${subId}:${eventId}`;
   function remember(subId: string, eventId: string): void {
@@ -190,7 +233,7 @@ export function createRelayPool(options: PoolOptions): RelayPool {
     let open = 0;
     for (const sub of subs.values()) {
       if (open >= POOL_LIMITS.maxSubscriptionsPerRelay) break;
-      open++; r.counts.set(sub.id, 0);
+      open++; armSub(r, sub);
       try { r.socket?.send(encodeReq(sub.id, sub.filters)); } catch { fail(r, null, 'send-failed'); return; }
     }
   }
@@ -199,27 +242,31 @@ export function createRelayPool(options: PoolOptions): RelayPool {
     if (r.scope === null || !r.scope.current()) { fail(r, null, 'revoked'); return; }
     if (typeof data !== 'string') { penalize(r, PENALTY.binary, 'binary-frame'); return; }
     if (!withinBytes(data, FRAME_LIMITS.maxFrameBytes)) { penalize(r, PENALTY.oversized, 'oversized-frame'); return; }
+    // An over-bucket frame (already counted toward the overload windows) is inspected only while a subscription
+    // is still before EOSE, so stored history is not lost; everything else over the bucket is shed unparsed.
+    let overBucket = false;
     if (!take(r)) {
-      if (r.overloadedWindows >= POOL_LIMITS.overloadWindowsToDisconnect) fail(r, null, 'overload');
-      return;
+      if (r.overloadedWindows >= POOL_LIMITS.overloadWindowsToDisconnect) { fail(r, null, 'overload'); return; }
+      if (!chargeHistory(r)) return;
+      overBucket = true;
     }
     const parsed = parseRelayFrame(data);
-    if (!parsed.ok) { if (parsed.reason !== 'ignored') penalize(r, parsed.reason === 'oversized' ? PENALTY.oversized : PENALTY.malformed, parsed.reason); return; }
+    if (!parsed.ok) { if (!overBucket && parsed.reason !== 'ignored') penalize(r, parsed.reason === 'oversized' ? PENALTY.oversized : PENALTY.malformed, parsed.reason); return; }
     const frame = parsed.frame;
+    if (overBucket && frame.type !== 'EVENT' && frame.type !== 'EOSE') return;
     switch (frame.type) {
       case 'EVENT': {
-        const sub = subs.get(frame.subId);
+        const sub = subs.get(frame.subId), history = r.history.get(frame.subId);
+        if (overBucket && (!sub || !history)) return; // not stored history of a live subscription: shed without penalty
         if (!sub || !r.counts.has(frame.subId)) { penalize(r, PENALTY.wrongSubscription, 'wrong-subscription'); return; }
         if (r.closedSubs.has(frame.subId)) return;
-        if (seenIds.has(deliveryKey(frame.subId, frame.event.id))) return; // dedupe before any signature work
+        if (seenIds.has(deliveryKey(frame.subId, frame.event.id))) return; // dedupe before any signature work; duplicates never spend the allowance
+        if (overBucket && (history?.events ?? 0) <= 0) return; // past the subscription limit before EOSE: the bucket decides, so shed
         if (!matchesFilters(frame.event, sub.filters)) { penalize(r, PENALTY.outsideFilter, 'outside-filter'); return; }
+        if (history !== undefined && history.events > 0) history.events--;
         const count = (r.counts.get(frame.subId) ?? 0) + 1;
         r.counts.set(frame.subId, count);
-        if (count > POOL_LIMITS.maxEventsPerSubscription) {
-          r.closedSubs.add(frame.subId);
-          try { r.socket?.send(encodeClose(frame.subId)); } catch { /* the relay is already misbehaving */ }
-          return;
-        }
+        if (count > POOL_LIMITS.maxEventsPerSubscription) { endSub(r, sub, 'event-cap'); return; }
         let valid = false;
         try { valid = options.verifier.verifyEvent(frame.event) === true; } catch { valid = false; }
         // Injected verification can retire the subscription, revoke transport or close the pool.
@@ -233,16 +280,21 @@ export function createRelayPool(options: PoolOptions): RelayPool {
       }
       case 'EOSE': {
         const sub = subs.get(frame.subId);
+        if (overBucket && (!sub || !r.history.has(frame.subId))) return; // EOSE is admitted over the bucket only to end history
         if (!sub || !r.counts.has(frame.subId)) { penalize(r, PENALTY.wrongSubscription, 'wrong-subscription'); return; }
         if (r.closedSubs.has(frame.subId)) return;
+        r.history.delete(frame.subId); // stored history is complete: only the bucket applies from here
         try { sub.handlers.onEose?.(r.cfg.endpointId); } catch { /* ignore */ }
         return;
       }
-      case 'CLOSED':
+      case 'CLOSED': {
         // Only a currently requested subscription can end. Unsolicited ids must not consume
         // memory or pre-empt a future subscription whose id happens to match.
-        if (!subs.has(frame.subId) || !r.counts.has(frame.subId)) { penalize(r, PENALTY.wrongSubscription, 'wrong-subscription'); return; }
-        r.closedSubs.add(frame.subId); return; // relay refused or ended it; never auto-resubscribed
+        const sub = subs.get(frame.subId);
+        if (!sub || !r.counts.has(frame.subId)) { penalize(r, PENALTY.wrongSubscription, 'wrong-subscription'); return; }
+        if (!r.closedSubs.has(frame.subId)) endSub(r, sub, 'relay-closed'); // relay refused or ended it; never auto-resubscribed
+        return;
+      }
       case 'NOTICE': return; // text is never interpreted or surfaced
       case 'OK': penalize(r, PENALTY.unexpected, 'unexpected-ok');
     }
@@ -300,7 +352,7 @@ export function createRelayPool(options: PoolOptions): RelayPool {
           if (!sockets.delete(token)) return;
           native.onopen = native.onmessage = native.onerror = null;
           wrapped.onclose?.(event);
-          queueMicrotask(fill);
+          queueMicrotask(() => { fill(); for (const wake of [...slotWaiters]) wake(); });
         };
         socket = wrapped;
         if (done) { discard(); return; }
@@ -389,7 +441,7 @@ export function createRelayPool(options: PoolOptions): RelayPool {
     }
     for (const r of recs) {
       if (r.state === 'open' && r.counts.delete(id)) { try { r.socket?.send(encodeClose(id)); } catch { /* ignore */ } }
-      r.closedSubs.delete(id);
+      r.closedSubs.delete(id); r.history.delete(id);
     }
     if (subs.size === 0) for (const r of recs) if (active(r)) { teardown(r); setState(r, 'idle'); r.failures = 0; }
     emitStatus();
@@ -431,6 +483,8 @@ export function createRelayPool(options: PoolOptions): RelayPool {
       publications.delete(controller);
     }
   }
+  const publishTargets = (): readonly RelayRec[] => recs.filter(r => r.state !== 'banned').slice(0, maxActive);
+  const publishFits = (count: number): boolean => inFlight + count <= POOL_LIMITS.maxPublishInFlight && sockets.size + count <= maxActive;
   function status_(): readonly RelayStatus[] { return status(); }
   const pool: RelayPool = {
     subscribe(filters, handlers) {
@@ -439,17 +493,21 @@ export function createRelayPool(options: PoolOptions): RelayPool {
       try {
         normalized = normalize(filters); if (normalized === null) return refuse('INVALID_FILTER');
         if (typeof handlers !== 'object' || handlers === null || Array.isArray(handlers)) return refuse('INVALID_FILTER');
-        const event = handlerDescriptor(handlers, 'onEvent'), eose = handlerDescriptor(handlers, 'onEose');
-        if (!event || !('value' in event) || typeof event.value !== 'function' || eose && (!('value' in eose) || eose.value !== undefined && typeof eose.value !== 'function')) return refuse('INVALID_FILTER');
-        const onEvent = event.value, onEose = eose?.value;
+        const event = handlerDescriptor(handlers, 'onEvent'), eose = handlerDescriptor(handlers, 'onEose'), ended = handlerDescriptor(handlers, 'onClosed');
+        const badOptional = (d: PropertyDescriptor | undefined): boolean => d !== undefined && (!('value' in d) || d.value !== undefined && typeof d.value !== 'function');
+        if (!event || !('value' in event) || typeof event.value !== 'function' || badOptional(eose) || badOptional(ended)) return refuse('INVALID_FILTER');
+        const onEvent = event.value, onEose = eose?.value, onClosed = ended?.value;
         captured = Object.freeze({ onEvent: (event: NostrEvent, relayId: string) => { Reflect.apply(onEvent, handlers, [event, relayId]); },
-          ...(onEose === undefined ? {} : { onEose: (relayId: string) => { Reflect.apply(onEose, handlers, [relayId]); } }) });
+          ...(onEose === undefined ? {} : { onEose: (relayId: string) => { Reflect.apply(onEose, handlers, [relayId]); } }),
+          ...(onClosed === undefined ? {} : { onClosed: (relayId: string, reason: SubscriptionClosedReason) => { Reflect.apply(onClosed, handlers, [relayId, reason]); } }) });
       } catch { return refuse('INVALID_FILTER'); }
       if (closed) return refuse('CLOSED');
       if (subs.size >= POOL_LIMITS.maxSubscriptionsPerRelay) return refuse('LIMIT_EXCEEDED');
       const id = `s${++subCounter}`;
-      subs.set(id, { id, filters: normalized, handlers: captured });
-      for (const r of recs) if (r.state === 'open') { r.counts.set(id, 0); try { r.socket?.send(encodeReq(id, normalized)); } catch { fail(r, null, 'send-failed'); } }
+      // Stored history is bounded by the subscription's own filter limits, never above one filter's cap.
+      const sub: Sub = { id, filters: normalized, handlers: captured, history: Math.min(POOL_LIMITS.maxFilterLimit, normalized.reduce((sum, f) => sum + f.limit, 0)) };
+      subs.set(id, sub);
+      for (const r of recs) if (r.state === 'open') { armSub(r, sub); try { r.socket?.send(encodeReq(id, normalized)); } catch { fail(r, null, 'send-failed'); } }
       fill();
       return { ok: true as const, value: Object.freeze({ id, close: () => closeSub(id) }) };
     },
@@ -461,11 +519,26 @@ export function createRelayPool(options: PoolOptions): RelayPool {
       try { valid = checked !== null && options.verifier.verifyEvent(checked) === true; } catch { valid = false; }
       if (closed) return refuse('CLOSED');
       if (checked === null || !valid || signal?.aborted) return refuse('INVALID_FILTER');
-      const targets = recs.filter(r => r.state !== 'banned').slice(0, maxActive);
-      if (inFlight + targets.length > POOL_LIMITS.maxPublishInFlight || sockets.size + targets.length > maxActive) return refuse('LIMIT_EXCEEDED');
+      const targets = publishTargets();
+      if (!publishFits(targets.length)) return refuse('LIMIT_EXCEEDED');
       inFlight += targets.length;
       try { return { ok: true as const, value: Object.freeze(await Promise.all(targets.map(r => publishOne(r, checked, signal)))) }; }
       finally { inFlight -= targets.length; }
+    },
+    publishSlot(signal) {
+      return new Promise<boolean>(resolve => {
+        const finish = (free: boolean): void => {
+          clearTimeout(timer); slotWaiters.delete(check); signal?.removeEventListener('abort', check); resolve(free);
+        };
+        const check = (): void => {
+          const count = publishTargets().length;
+          if (closed || signal?.aborted || count === 0) finish(false);
+          else if (publishFits(count)) finish(true);
+        };
+        const timer = setTimeout(() => finish(false), timing.publishTimeoutMs);
+        slotWaiters.add(check); signal?.addEventListener('abort', check, { once: true });
+        check();
+      });
     },
     retry(endpointId) {
       const r = recs.find(x => x.cfg.endpointId === endpointId);
@@ -478,6 +551,7 @@ export function createRelayPool(options: PoolOptions): RelayPool {
       for (const controller of publications) controller.abort();
       for (const r of recs) { teardown(r); setState(r, 'idle'); }
       subs.clear(); seenIds.clear();
+      for (const wake of [...slotWaiters]) wake();
     },
   };
   return Object.freeze(pool);
