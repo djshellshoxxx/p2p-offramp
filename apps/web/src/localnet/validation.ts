@@ -92,6 +92,10 @@ export function parseLocalnetCommand(input: unknown): LocalnetCommand {
     return { type, sessionId: string(raw.sessionId, 300), endId: string(raw.endId, 32, /^[0-9a-f]{32}$/),
       tradeId: type === 'session.cancel' && raw.tradeId === null ? null : string(raw.tradeId, 64, /^[0-9a-f]{64}$/) };
   }
+  if (type === 'delivery.retry') {
+    const raw = fields(input, ['type', 'sessionId', 'rumorId']);
+    return { type, sessionId: string(raw.sessionId, 300), rumorId: string(raw.rumorId, 64, /^[0-9a-f]{64}$/) };
+  }
   if (type === 'receipt.check') {
     const raw = fields(input, ['type', 'tradeId', 'hash']);
     return { type, tradeId: string(raw.tradeId, 64, /^[0-9a-f]{64}$/), hash: string(raw.hash, 66, /^0x[0-9a-f]{64}$/) };

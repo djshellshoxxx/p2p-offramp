@@ -7,10 +7,12 @@ import { LOCALNET_BANNER, loadInjectedLocalnetConfig, type LocalnetConfig } from
 import type { LocalnetClient, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView } from './protocol.ts';
 import { AUTO_LOCK_NOTICE, AUTO_LOCK_TITLE, SESSION_LOCK_NOTE, observeLock, reviewCountdown, type LockEvent, type LockWatch } from './lock-notice.ts';
 import { resultCopy } from './result-copy.ts';
+import { exactAmount } from './display.ts';
 import { runLocalnetUiCommand, type LocalnetUiCommand } from './ui-command.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
 import { downloadEncryptedBackup, LockedBackup } from '../ui/LockedBackup.tsx';
 import { LocalBackupVerification, type Verify } from '../ui/LocalBackupVerification.tsx';
+import { LOCAL_RESTORE_UNCERTAIN, localRestoreRefusal } from '../ui/local-restore-outcome.ts';
 import { checkDisplayText } from '../ui/trade/display-text.ts';
 import { SettlementReceipt } from './SettlementReceipt.tsx';
 import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
@@ -122,8 +124,10 @@ function BackupPanel({ unlocked, busy, send, uncertain }: { unlocked: boolean; b
     setSourcePass(''); setDestinationPass(''); setFile(null); if (fileInput.current) fileInput.current.value = '';
     setRestoring(true); setNotice('');
     try {
-      await send(async () => ({ type: 'backup.restore', bytes: new Uint8Array(await selected.arrayBuffer()),
+      const result = await send(async () => ({ type: 'backup.restore', bytes: new Uint8Array(await selected.arrayBuffer()),
         sourcePassphrase, destinationPassphrase }));
+      // Only a definitive refusal says nothing was saved. An uncertain outcome keeps the inventory hold below.
+      if (result && !result.ok) setNotice(localRestoreRefusal(result.code) ?? '');
     } catch { setNotice('The backup file could not be read.'); }
     finally { setRestoring(false); }
   };
@@ -134,7 +138,7 @@ function BackupPanel({ unlocked, busy, send, uncertain }: { unlocked: boolean; b
       <button disabled={busy} onClick={() => { void exportBackup(); }}>Download unchecked encrypted backup</button>
     </>}
     {uncertain && <div className="notice error" role="alert">
-      <p>The restore may have saved a profile. Check the complete list of stored profiles before importing again. A listed ID alone cannot confirm which profile was saved.</p>
+      <p>{LOCAL_RESTORE_UNCERTAIN}</p>
       <button disabled={busy} onClick={() => { void send({ type: 'status' }); }}>Recheck stored profiles</button>
     </div>}
     <details><summary>Restore an encrypted backup</summary>
@@ -154,11 +158,15 @@ function BackupPanel({ unlocked, busy, send, uncertain }: { unlocked: boolean; b
   </section>;
 }
 
-function Market({ config, snapshot, busy, send }: { config: LocalnetConfig; snapshot: LocalnetSnapshot; busy: boolean; send: Send }) {
+// `exact` comes from the caller so this function stays free of module references (see localnet-market-expiry.test.mjs).
+function Market({ config, snapshot, busy, send, exact }: { config: LocalnetConfig; snapshot: LocalnetSnapshot; busy: boolean; send: Send;
+  /** Display only: the exact decimal amount, or null. The Worker and the wallet review stay the authority for what is signed. */
+  exact: (baseUnits: string, assetId: string) => string | null }) {
   const assets = config.network.assets.filter(asset => (asset.kind === 'native' || asset.kind === 'erc20') &&
     asset.transferPolicy === 'exact-transfer' && config.network.deployments[0]!.supportedAssetIds.includes(asset.id));
   const [assetId, setAssetId] = useState(assets[0]?.id ?? ''), [amount, setAmount] = useState('10000000000000000'), [currency, setCurrency] = useState('USD');
   const [withdrawnKey, setWithdrawnKey] = useState<string | null>(null);
+  const entered = /^[1-9][0-9]*$/.test(amount) ? exact(amount, assetId) : null;
   // Retire idle listings locally. The Worker still revalidates each action against its verified book.
   const [expiredThrough, setExpiredThrough] = useState(0);
   const now = Math.max(expiredThrough, Date.now());
@@ -184,7 +192,9 @@ function Market({ config, snapshot, busy, send }: { config: LocalnetConfig; snap
     <form onSubmit={event => { event.preventDefault(); void send({ type: 'ad.publish', assetId, amountBaseUnits: amount, currency }); }}>
       <div className="localnet-columns">
         <div><label htmlFor="localnet-asset">Asset</label><select id="localnet-asset" value={assetId} onChange={event => setAssetId(event.target.value)}>{assets.map(asset => <option key={asset.id} value={asset.id}>{asset.id} · {asset.decimals} decimals</option>)}</select></div>
-        <div><label htmlFor="localnet-amount">Amount in base units</label><input id="localnet-amount" type="text" inputMode="numeric" pattern="[1-9][0-9]*" maxLength={78} required value={amount} onChange={event => setAmount(event.target.value)} /></div>
+        <div><label htmlFor="localnet-amount">Amount in base units</label><input id="localnet-amount" type="text" inputMode="numeric" pattern="[1-9][0-9]*" maxLength={78} required aria-describedby="localnet-amount-display" value={amount} onChange={event => setAmount(event.target.value)} />
+          <p className="helper" id="localnet-amount-display" aria-live="polite">{entered === null ? 'Enter a whole number of base units, without leading zeros.'
+            : `${entered}. The buyer receives exactly this amount on release. No protocol fee is deducted. Network fees are paid separately and shown in each wallet review.`}</p></div>
         <div><label htmlFor="localnet-currency">Fiat currency</label><input id="localnet-currency" type="text" pattern="[A-Z]{3}" maxLength={3} required value={currency} onChange={event => setCurrency(event.target.value.toUpperCase())} /></div>
       </div>
       <div className="actions"><button disabled={busy || !snapshot.wallet || !assetId} type="submit">Publish sell offer</button></div>
@@ -192,8 +202,9 @@ function Market({ config, snapshot, busy, send }: { config: LocalnetConfig; snap
     {withdrawnKey && <p role="status">The relay accepted the withdrawal request. Others may still see the offer until it expires.</p>}
     <div className="localnet-list" aria-label="Available offers">
       {offers.length === 0 && <p className="helper">No current verified offers.</p>}
-      {offers.map(ad => <article className="localnet-item" key={ad.withdrawEventId ?? ad.key} data-ad-key={ad.key}>
+      {offers.map(ad => { const amountText = exact(ad.amountBaseUnits, ad.assetId); return <article className="localnet-item" key={ad.withdrawEventId ?? ad.key} data-ad-key={ad.key}>
         <h3>{ad.amountBaseUnits} base units · {ad.assetId} / {ad.currency}</h3>
+        {amountText !== null && <p className="helper">{amountText}</p>}
         <p className="helper">Maker <code>{ad.maker}</code></p>
         <p className="helper">Expires {new Date(Number(ad.expiresAtSeconds) * 1000).toLocaleString()}</p>
         {ad.own ? <p>Your offer</p> : <button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'ad.take', adKey: ad.key }); }}>Request private terms</button>}
@@ -201,7 +212,7 @@ function Market({ config, snapshot, busy, send }: { config: LocalnetConfig; snap
           <p>Withdrawing the public listing leaves private agreements and funds unchanged.</p>
           <button disabled={busy} onClick={() => { void withdraw(ad.key, ad.withdrawEventId); }}>Withdraw offer</button>
         </>}
-      </article>)}
+      </article>; })}
     </div>
   </section>;
 }
@@ -230,6 +241,13 @@ function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: 
     <ul className="localnet-session-list">{snapshot.sessions.map(session => <li key={session.id}>
       <button data-session-key={session.id} disabled={busy} aria-pressed={session.selected} onClick={() => { void send({ type: 'session.select', sessionId: session.id }); }}>{session.role} · {session.state} · {session.id.slice(-12)}</button>
     </li>)}</ul>
+    {snapshot.sessions.map(({ id, role, state, deliveryPending }) => deliveryPending && <section className="notice" key={'delivery:' + deliveryPending.rumorId} aria-label="Unconfirmed message" data-delivery-session={id}>
+      <p id={'delivery-' + deliveryPending.rumorId}>The relay did not confirm your last message in {role} · {state} · {id.slice(-12)}. Your peer may not have it.</p>
+      <p className="helper">Retry delivery sends the identical signed message again. It opens no wallet prompt, signs nothing and moves no funds. Attempts left: {deliveryPending.retriesLeft}.</p>
+      <p className="helper">Retry works only in this unlocked session and until the message expires. After a lock or reload it is unavailable: cancel the negotiation if that is still offered, or wait for it to expire, then negotiate again from Local offers.</p>
+      <div className="actions"><button aria-describedby={'delivery-' + deliveryPending.rumorId} disabled={busy || deliveryPending.retriesLeft < 1}
+        onClick={() => { void send({ type: 'delivery.retry', sessionId: id, rumorId: deliveryPending.rumorId }); }}>Retry delivery</button></div>
+    </section>)}
     {selected && <div data-session-id={selected.id}>
       <p>Buyer wallet <code>{selected.buyerAddress}</code></p>
       {selected.role === 'seller' && selected.state === 'taken' && !selected.tradeId && <OfferForm
@@ -493,7 +511,10 @@ export function LocalnetRoot() {
     {error === 'PAYMENT_WINDOW_CLOSED' ? <p className="warning" role="alert">{t.paymentWindowClosed}</p>
       : error === 'PAYMENT_UNVERIFIED' ? <p className="warning" role="alert">{t.paymentUnavailable}</p>
       : error === 'UNSAFE_PAYMENT_TEXT' ? <p className="warning" role="alert">{t.instructionsHidden}</p>
-      : error === 'NEGOTIATION_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The negotiation ended here. The relay did not confirm delivery, so your peer may still see it as open.</p>
+      : error === 'NEGOTIATION_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The negotiation ended here. The relay did not confirm delivery, so your peer may still see it as open. Ending is final here and this message cannot be retried.</p>
+      : error === 'RELAY_ACK_UNKNOWN' && snapshot?.sessions.some(session => session.deliveryPending && session.deliveryPending.retriesLeft > 0)
+        ? <p className="notice error" role="alert"><code>RELAY_ACK_UNKNOWN</code>. The relay did not confirm it received the last message, so it may already have been delivered. Messages waiting for confirmation are listed under Private negotiations, where Retry delivery sends the identical message again. Do not create or sign a new one.</p>
+      : error === 'DELIVERY_RETRY_UNAVAILABLE' ? <p className="notice error" role="alert">This message can no longer be sent again, and nothing was sent. The negotiation moved on, the message expired, or its attempts are used up. Check Private negotiations. If it is stuck, cancel it where offered or wait for it to expire, then negotiate again from Local offers.</p>
       : error === 'AD_WITHDRAWAL_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The offer was withdrawn in this session. The relay did not confirm the request. The offer may reappear until it expires.</p>
       : error === 'CHAT_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The message was saved locally, but the relay did not confirm delivery. Your peer may not see it. Funded escrow release, timeout refund, and receipt checks work directly on chain without chat.</p>
       : error === 'AD_UNAVAILABLE' ? <p className="notice error" role="alert">This offer changed or is no longer available. Check the current listing before trying again.</p>
@@ -511,6 +532,9 @@ export function LocalnetRoot() {
         {unlocked && <><p className="helper">Profile <code>{snapshot.profileId}</code><br />Messaging identity <code>{snapshot.publicKey}</code></p>
           <p>Wallet: <code data-testid="wallet-account">{snapshot.wallet?.account ?? 'not connected'}</code></p>
           <SessionLockNote />
+          <p className="helper" data-testid="wallet-network">Wallet prompts here use local EVM chain <code>{config.network.chainIdentity}</code> and
+            escrow <code>{config.network.deployments[0]?.address}</code>. Check that your wallet shows this chain before approving.
+            Connecting asks your wallet to share an account. It moves no funds.</p>
           <div className="actions"><button disabled={busy} onClick={() => { void send({ type: 'wallet.connect' }); }}>Connect wallet</button><button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'refresh' }); }}>Refresh chain and messages</button><button onClick={() => { watchLock({ type: 'user-lock' }); void send({ type: 'profile.lock' }); }}>Lock profile</button></div></>}
       </section>
       {!unlocked && autoLocked && <AutoLockNotice />}
@@ -540,7 +564,8 @@ export function LocalnetRoot() {
           {clock >= review.expiresAtMs && <p role="alert">This review expired. Cancel it and prepare a fresh review.</p>}
           <ReviewActions key={`${review.action}:${review.id}`} review={review} busy={busy} expired={clock >= review.expiresAtMs} send={send} />
         </section>}
-        <Market config={config} snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
+        <Market config={config} snapshot={snapshot} busy={busy || Boolean(review)} send={send}
+          exact={(baseUnits, assetId) => exactAmount(baseUnits, assetId, config.network.assets)} />
         <Sessions snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
         <TradeList snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
       </div>}
