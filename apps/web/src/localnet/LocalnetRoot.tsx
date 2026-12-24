@@ -553,6 +553,8 @@ export function LocalnetRoot() {
   // explicit. The loop is armed only when a trade exists and no error is showing (so a silent poll never wipes a notice and a failed
   // one pauses until a person acts); each tick re-judges visibility, wallet, review, typing and any command in flight on live state.
   // `refresh` is not counted as activity by the controller, so polling cannot extend the idle lock. While it runs, the screen is busy.
+  // Known and accepted: the controller's refresh clears each trade's checked settlement receipt, exactly as the button does, so a
+  // receipt shown for a settled trade can disappear on a tick while another trade still waits. Checking it again brings it back.
   const watchChain = unlocked && !error && (snapshot?.trades.length ?? 0) > 0;
   useEffect(() => {
     if (!watchChain) return;
