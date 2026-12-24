@@ -6,6 +6,7 @@
     "economicAuthority": "Always false: nothing in this file confers authority over funds.",
     "entrypoints": "Source files at the package root. exports = sorted runtime export names (types are not listed).",
     "admittedBy": "Build profiles whose module admission and source token policy accept the entrypoint and its whole runtime import graph. Admission is permission only: it does not mean the profile bundles it. workerOnly lists profiles that accept it only in a Worker graph.",
+    "sourceAdmittedBy": "Every non-test source file, with the build profiles whose module admission accepts that path by itself (dependencies and source tokens not considered); name:worker = in a Worker graph only; empty = no profile. A widened gate shows here even while a dependency still refuses the graph.",
     "importedByApp": "apps/web/src groups (app, demo, testnet, localnet, solana-localnet) whose runtime imports, starting from the page entry script, reach it. Empty = unwired. Reachability does not show that a feature is enabled or complete.",
     "internalDeps": "Other packages/ directories imported (types included) by non-test source. This is what exists, so a new edge needs review here; the allowed-edge policy belongs to the boundary checker.",
     "flags": "Tokens found in the package's own non-test source (internalDeps are not followed). network: browser network APIs and RPC method names passed to an injected port. signing: signing operation names. storage: browser storage APIs and vault, store or journal port calls. Empty = none found, not a proof of absence.",
@@ -77,6 +78,18 @@
           "workerOnly": [],
           "importedByApp": []
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/arbitration/index.ts": "",
+        "packages/arbitration/src/accounting.ts": "",
+        "packages/arbitration/src/appeal.ts": "",
+        "packages/arbitration/src/clock.ts": "",
+        "packages/arbitration/src/draft.ts": "",
+        "packages/arbitration/src/payment-assertions.ts": "",
+        "packages/arbitration/src/penalty.ts": "",
+        "packages/arbitration/src/shared.ts": "",
+        "packages/arbitration/src/tally.ts": "",
+        "packages/arbitration/src/vote.ts": ""
       }
     },
     {
@@ -118,6 +131,10 @@
             "localnet"
           ]
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/chain-evm/localnet.ts": "localnet",
+        "packages/chain-evm/src/reader.ts": "localnet"
       }
     },
     {
@@ -180,6 +197,35 @@
             "solana-localnet"
           ]
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/chain-solana/localnet.ts": "solana-localnet",
+        "packages/chain-solana/src/acceptance.ts": "solana-localnet",
+        "packages/chain-solana/src/adapter.ts": "solana-localnet",
+        "packages/chain-solana/src/address.ts": "solana-localnet",
+        "packages/chain-solana/src/auxiliary.ts": "solana-localnet",
+        "packages/chain-solana/src/bind.ts": "solana-localnet",
+        "packages/chain-solana/src/codec.ts": "solana-localnet",
+        "packages/chain-solana/src/compose.ts": "solana-localnet",
+        "packages/chain-solana/src/funding-review.ts": "solana-localnet",
+        "packages/chain-solana/src/instructions.ts": "solana-localnet",
+        "packages/chain-solana/src/intent.ts": "solana-localnet",
+        "packages/chain-solana/src/journal.ts": "solana-localnet",
+        "packages/chain-solana/src/layout.ts": "solana-localnet",
+        "packages/chain-solana/src/message.ts": "solana-localnet",
+        "packages/chain-solana/src/offchain.ts": "solana-localnet",
+        "packages/chain-solana/src/payout.ts": "solana-localnet",
+        "packages/chain-solana/src/plan.ts": "solana-localnet",
+        "packages/chain-solana/src/policy.ts": "solana-localnet",
+        "packages/chain-solana/src/reader.ts": "solana-localnet",
+        "packages/chain-solana/src/recovery.ts": "solana-localnet",
+        "packages/chain-solana/src/replay.ts": "solana-localnet",
+        "packages/chain-solana/src/reservation.ts": "solana-localnet",
+        "packages/chain-solana/src/settlement.ts": "solana-localnet",
+        "packages/chain-solana/src/submit.ts": "solana-localnet",
+        "packages/chain-solana/src/vaultjournal.ts": "solana-localnet",
+        "packages/chain-solana/src/wallet.ts": "solana-localnet",
+        "packages/chain-solana/src/window.ts": "solana-localnet"
       }
     },
     {
@@ -219,6 +265,10 @@
           "workerOnly": [],
           "importedByApp": []
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/claims/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/claims/src/claims.ts": "default demo testnet localnet solana-localnet"
       }
     },
     {
@@ -266,6 +316,18 @@
           "workerOnly": [],
           "importedByApp": []
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/courier/index.ts": "",
+        "packages/courier/src/accounting.ts": "",
+        "packages/courier/src/challenge.ts": "",
+        "packages/courier/src/commitment.ts": "",
+        "packages/courier/src/custody.ts": "",
+        "packages/courier/src/locker.ts": "",
+        "packages/courier/src/records.ts": "",
+        "packages/courier/src/secrets.ts": "",
+        "packages/courier/src/shared.ts": "",
+        "packages/courier/src/verification.ts": ""
       }
     },
     {
@@ -309,6 +371,10 @@
             "demo"
           ]
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/diagnostics/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/diagnostics/src/diagnostics.ts": "default demo testnet localnet solana-localnet"
       }
     },
     {
@@ -416,6 +482,26 @@
             "localnet"
           ]
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/domain/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/localnet.ts": "localnet",
+        "packages/domain/src/authority.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/errors.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/exchange-rate.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/intent-journal.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/journey-view.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/observation-dispatcher.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/payment-preflight.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/privacy-view.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/read-retry.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/registry.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/terms-review.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/trade-composition.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/trade-draft.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/trade-status.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/trade-terms.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/tx-lifecycle.ts": "default demo testnet localnet solana-localnet"
       }
     },
     {
@@ -430,7 +516,11 @@
         "storage": []
       },
       "ownerDecisions": [],
-      "entrypoints": {}
+      "entrypoints": {},
+      "sourceAdmittedBy": {
+        "packages/escrow-evm/scripts/compile.mjs": "default demo testnet localnet solana-localnet",
+        "packages/escrow-evm/scripts/evidence.mjs": "default demo testnet localnet solana-localnet"
+      }
     },
     {
       "name": "exchange",
@@ -505,6 +595,14 @@
             "localnet"
           ]
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/exchange/index.ts": "localnet",
+        "packages/exchange/src/checkpoint.ts": "localnet",
+        "packages/exchange/src/exchange.ts": "localnet",
+        "packages/exchange/src/machine.ts": "localnet",
+        "packages/exchange/src/messages.ts": "localnet",
+        "packages/exchange/src/peer-acceptance.ts": "localnet"
       }
     },
     {
@@ -533,6 +631,11 @@
           "workerOnly": [],
           "importedByApp": []
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/extensions/index.ts": "",
+        "packages/extensions/src/manifest.ts": "",
+        "packages/extensions/src/registry.ts": ""
       }
     },
     {
@@ -577,6 +680,11 @@
           "workerOnly": [],
           "importedByApp": []
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/governance/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/governance/src/assurance.ts": "default demo testnet localnet solana-localnet",
+        "packages/governance/src/records.ts": "default demo testnet localnet solana-localnet"
       }
     },
     {
@@ -616,6 +724,11 @@
             "localnet"
           ]
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/identity/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/identity/src/identity-service.ts": "default demo testnet localnet solana-localnet",
+        "packages/identity/src/noble-provider.ts": "default demo testnet localnet solana-localnet"
       }
     },
     {
@@ -646,6 +759,12 @@
           "workerOnly": [],
           "importedByApp": []
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/liquidity/index.ts": "",
+        "packages/liquidity/src/accounting.ts": "",
+        "packages/liquidity/src/reservations.ts": "",
+        "packages/liquidity/src/shared.ts": ""
       }
     },
     {
@@ -716,6 +835,22 @@
           "workerOnly": [],
           "importedByApp": []
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/meetup/index.ts": "",
+        "packages/meetup/src/blur.ts": "",
+        "packages/meetup/src/budget-record.ts": "",
+        "packages/meetup/src/consent.ts": "",
+        "packages/meetup/src/disclosure-budget.ts": "",
+        "packages/meetup/src/geofence.ts": "",
+        "packages/meetup/src/geohash.ts": "",
+        "packages/meetup/src/location-claim.ts": "",
+        "packages/meetup/src/map-manifest.ts": "",
+        "packages/meetup/src/policy-data.ts": "",
+        "packages/meetup/src/rtc-policy.ts": "",
+        "packages/meetup/src/shared.ts": "",
+        "packages/meetup/src/signaling-model.ts": "",
+        "packages/meetup/src/venue-directory.ts": ""
       }
     },
     {
@@ -763,6 +898,11 @@
             "localnet"
           ]
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/messaging/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/messaging/src/durable-chat.ts": "default demo testnet localnet solana-localnet",
+        "packages/messaging/src/envelope.ts": "default demo testnet localnet solana-localnet"
       }
     },
     {
@@ -821,6 +961,17 @@
             "localnet"
           ]
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/nostr-crypto/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/nostr-crypto/src/bytes.ts": "default demo testnet localnet solana-localnet",
+        "packages/nostr-crypto/src/chacha20.ts": "default demo testnet localnet solana-localnet",
+        "packages/nostr-crypto/src/event.ts": "default demo testnet localnet solana-localnet",
+        "packages/nostr-crypto/src/nip17.ts": "default demo testnet localnet solana-localnet",
+        "packages/nostr-crypto/src/nip44.ts": "default demo testnet localnet solana-localnet",
+        "packages/nostr-crypto/src/nip59.ts": "default demo testnet localnet solana-localnet",
+        "packages/nostr-crypto/src/provider.ts": "default demo testnet localnet solana-localnet",
+        "packages/nostr-crypto/src/relay-event-crypto.ts": "default demo testnet localnet solana-localnet"
       }
     },
     {
@@ -900,6 +1051,13 @@
             "demo"
           ]
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/personalization/favorites.ts": "default:worker demo:worker testnet:worker localnet:worker solana-localnet:worker",
+        "packages/personalization/index.ts": "",
+        "packages/personalization/src/favorites.ts": "default:worker demo:worker testnet:worker localnet:worker solana-localnet:worker",
+        "packages/personalization/src/trade-draft-store.ts": "default:worker demo:worker testnet:worker localnet:worker solana-localnet:worker",
+        "packages/personalization/templates.ts": "default:worker demo:worker testnet:worker localnet:worker solana-localnet:worker"
       }
     },
     {
@@ -938,6 +1096,13 @@
           "workerOnly": [],
           "importedByApp": []
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/privacy-controls/index.ts": "",
+        "packages/privacy-controls/src/duress.ts": "",
+        "packages/privacy-controls/src/preferences.ts": "",
+        "packages/privacy-controls/src/shared.ts": "",
+        "packages/privacy-controls/src/sweep.ts": ""
       }
     },
     {
@@ -972,6 +1137,12 @@
           "workerOnly": [],
           "importedByApp": []
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/privacy-policy/index.ts": "",
+        "packages/privacy-policy/src/mode.ts": "",
+        "packages/privacy-policy/src/plan.ts": "",
+        "packages/privacy-policy/src/policy.ts": ""
       }
     },
     {
@@ -999,6 +1170,12 @@
           "workerOnly": [],
           "importedByApp": []
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/proof-inputs/index.ts": "",
+        "packages/proof-inputs/src/boundary.ts": "",
+        "packages/proof-inputs/src/parsers.ts": "",
+        "packages/proof-inputs/src/types.ts": ""
       }
     },
     {
@@ -1026,6 +1203,15 @@
           "workerOnly": [],
           "importedByApp": []
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/proof-jobs/index.ts": "",
+        "packages/proof-jobs/src/budget.ts": "",
+        "packages/proof-jobs/src/data.ts": "",
+        "packages/proof-jobs/src/protocol.ts": "",
+        "packages/proof-jobs/src/provider-boundary.ts": "",
+        "packages/proof-jobs/src/supervisor.ts": "",
+        "packages/proof-jobs/worker/public-resource.worker.ts": ""
       }
     },
     {
@@ -1136,6 +1322,16 @@
             "demo"
           ]
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/qr/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/qr/src/base45.ts": "default demo testnet localnet solana-localnet",
+        "packages/qr/src/envelope.ts": "default demo testnet localnet solana-localnet",
+        "packages/qr/src/jcs.ts": "default demo testnet localnet solana-localnet",
+        "packages/qr/src/qr-matrix.ts": "default demo testnet localnet solana-localnet",
+        "packages/qr/src/review.ts": "default demo testnet localnet solana-localnet",
+        "packages/qr/src/text-codec.ts": "default demo testnet localnet solana-localnet",
+        "packages/qr/src/utf8.ts": "default demo testnet localnet solana-localnet"
       }
     },
     {
@@ -1204,6 +1400,15 @@
             "localnet"
           ]
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/relay/index.ts": "localnet",
+        "packages/relay/src/ad.ts": "localnet",
+        "packages/relay/src/advertisement.ts": "localnet",
+        "packages/relay/src/local-pool.ts": "localnet",
+        "packages/relay/src/nip01.ts": "localnet",
+        "packages/relay/src/pool.ts": "localnet",
+        "packages/relay/src/snapshot.ts": "localnet"
       }
     },
     {
@@ -1350,6 +1555,27 @@
             "testnet"
           ]
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/schemas/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/backup-verification.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/backup.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/core.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/evm-agreement-control.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/evm-agreement-input.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/evm-agreement-protocol.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/identity.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/intent.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/recovery-reference.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/registry.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/runtime.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/saved-review.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/solana-recovery-reference.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/trade-drafts.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/transport-selection.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/transport.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/vault-service.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/vault.ts": "default demo testnet localnet solana-localnet"
       }
     },
     {
@@ -1431,6 +1657,20 @@
           "workerOnly": [],
           "importedByApp": []
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/security/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/release-context.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/acceptance-gates.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/content-policy.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/crypto-inventory.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/release-locator.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/release-manifest.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/release-proof.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/release-update-http.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/release-update-store.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/release-update.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/update-view.ts": "default demo testnet localnet solana-localnet"
       }
     },
     {
@@ -1466,6 +1706,17 @@
           "workerOnly": [],
           "importedByApp": []
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/stealth/index.ts": "",
+        "packages/stealth/src/announcer.ts": "",
+        "packages/stealth/src/math.ts": "",
+        "packages/stealth/src/pages.ts": "",
+        "packages/stealth/src/profiles.ts": "",
+        "packages/stealth/src/records.ts": "",
+        "packages/stealth/src/service.ts": "",
+        "packages/stealth/src/shared.ts": "",
+        "packages/stealth/src/store.ts": ""
       }
     },
     {
@@ -1526,6 +1777,16 @@
             "solana-localnet"
           ]
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/storage/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/storage/src/backup-service.ts": "default demo testnet localnet solana-localnet",
+        "packages/storage/src/idb-vault-store.ts": "default demo testnet localnet solana-localnet",
+        "packages/storage/src/migration-service.ts": "default demo testnet localnet solana-localnet",
+        "packages/storage/src/recovery-slot.ts": "default demo testnet localnet solana-localnet",
+        "packages/storage/src/retention-service.ts": "default demo testnet localnet solana-localnet",
+        "packages/storage/src/vault-crypto.ts": "default demo testnet localnet solana-localnet",
+        "packages/storage/src/vault-service.ts": "default demo testnet localnet solana-localnet"
       }
     },
     {
@@ -1563,6 +1824,11 @@
           "workerOnly": [],
           "importedByApp": []
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/transport/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/transport/src/http-driver.ts": "default demo testnet localnet solana-localnet",
+        "packages/transport/src/policy.ts": "default demo testnet localnet solana-localnet"
       }
     },
     {
@@ -1696,6 +1962,24 @@
             "localnet"
           ]
         }
+      },
+      "sourceAdmittedBy": {
+        "packages/wallet/contract-acceptance.ts": "default demo testnet localnet",
+        "packages/wallet/localnet.ts": "localnet",
+        "packages/wallet/src/discovery.ts": "localnet",
+        "packages/wallet/src/evm-adapter.ts": "localnet",
+        "packages/wallet/src/evm-agreement.ts": "default demo testnet",
+        "packages/wallet/src/evm-contract-acceptance.ts": "default demo testnet",
+        "packages/wallet/src/evm-escrow.ts": "localnet",
+        "packages/wallet/src/evm-execution.ts": "",
+        "packages/wallet/src/evm-payment-preflight.ts": "localnet",
+        "packages/wallet/src/evm-peer-acceptance.ts": "localnet",
+        "packages/wallet/src/evm-peer-envelope.ts": "localnet",
+        "packages/wallet/src/evm-peer-port.ts": "localnet",
+        "packages/wallet/src/evm-peer-replay.ts": "localnet",
+        "packages/wallet/src/evm-peer-verifier.ts": "localnet",
+        "packages/wallet/src/evm-submit.ts": "localnet",
+        "packages/wallet/src/evm-terms.ts": "localnet"
       }
     }
   ]

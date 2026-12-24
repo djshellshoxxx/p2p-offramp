@@ -4,6 +4,7 @@
  * tree. After a source change has been reviewed, regenerate and review the diff:
  *   CAPABILITY_DECLARATION_OUT=docs/engineering/capability-declaration.json \
  *     node --import ./scripts/test-support/register-tsx.mjs --test packages/governance/test/capability-declaration.test.mjs
+ * A run with the variable set writes the file and then fails the comparison on purpose.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -48,6 +49,7 @@ const HEADER = Object.freeze({
     economicAuthority: 'Always false: nothing in this file confers authority over funds.',
     entrypoints: 'Source files at the package root. exports = sorted runtime export names (types are not listed).',
     admittedBy: 'Build profiles whose module admission and source token policy accept the entrypoint and its whole runtime import graph. Admission is permission only: it does not mean the profile bundles it. workerOnly lists profiles that accept it only in a Worker graph.',
+    sourceAdmittedBy: 'Every non-test source file, with the build profiles whose module admission accepts that path by itself (dependencies and source tokens not considered); name:worker = in a Worker graph only; empty = no profile. A widened gate shows here even while a dependency still refuses the graph.',
     importedByApp: 'apps/web/src groups (app, demo, testnet, localnet, solana-localnet) whose runtime imports, starting from the page entry script, reach it. Empty = unwired. Reachability does not show that a feature is enabled or complete.',
     internalDeps: 'Other packages/ directories imported (types included) by non-test source. This is what exists, so a new edge needs review here; the allowed-edge policy belongs to the boundary checker.',
     flags: 'Tokens found in the package\'s own non-test source (internalDeps are not followed). network: browser network APIs and RPC method names passed to an injected port. signing: signing operation names. storage: browser storage APIs and vault, store or journal port calls. Empty = none found, not a proof of absence.',
@@ -148,6 +150,18 @@ async function appReach() {
   return reach;
 }
 
+function refused(error) {
+  if (/^(?:NON_CORE_MODULE|UNREVIEWED_DEPENDENCY|SOURCE_POLICY|QR_DECODER_MODULE)/.test(error.message)) return false;
+  throw error;
+}
+/** The gate's decision on one path alone, so a refused dependency cannot hide a widened admission of the file itself. */
+function pathProfiles(path) {
+  const accepts = (profile, worker) => {
+    try { assertModuleAdmitted(path, PROFILES[profile].localnet, PROFILES[profile].solanaLocalnet, worker); return true; }
+    catch (error) { return refused(error); }
+  };
+  return Object.keys(PROFILES).flatMap(profile => accepts(profile, false) ? [profile] : accepts(profile, true) ? [`${profile}:worker`] : []).join(' ');
+}
 function admits(graph, profile, worker) {
   const { localnet, solanaLocalnet } = PROFILES[profile];
   try {
@@ -162,8 +176,7 @@ function admits(graph, profile, worker) {
     }
     return true;
   } catch (error) {
-    if (/^(?:NON_CORE_MODULE|UNREVIEWED_DEPENDENCY|SOURCE_POLICY|QR_DECODER_MODULE)/.test(error.message)) return false;
-    throw error;
+    return refused(error);
   }
 }
 
@@ -228,6 +241,7 @@ async function derive() {
       flags: await flags(files),
       ownerDecisions: existsSync(decisions) ? ownerDecisions(decisions) : [],
       entrypoints,
+      sourceAdmittedBy: Object.fromEntries(files.map(rel).sort().map(path => [path, pathProfiles(path)])),
     });
   }
   return {
@@ -268,6 +282,8 @@ const declared = () => JSON.parse(readFileSync(resolve(ROOT, DECLARATION), 'utf8
 const row = (document, name) => document.packages.find(item => item.name === name);
 
 test('the declaration matches the source tree; a difference needs review and an updated declaration', () => {
+  // With the variable set the file was just rewritten from source, so comparing it proves nothing.
+  assert.ok(!process.env.CAPABILITY_DECLARATION_OUT, 'regenerated: review the diff, then run again without CAPABILITY_DECLARATION_OUT');
   assert.deepEqual(differences(declared(), derived), []);
 });
 
@@ -302,6 +318,10 @@ test('localnet, worker-only and optional facades keep their expected admission',
   }
   for (const name of ['chain-evm', 'relay', 'exchange']) assert.deepEqual(row(document, name).importedByApp, ['localnet'], name);
   assert.deepEqual(row(document, 'chain-solana').importedByApp, ['solana-localnet']);
+  const pathAdmissions = name => sorted(Object.values(row(document, name).sourceAdmittedBy));
+  for (const name of ['chain-evm', 'relay', 'exchange']) assert.deepEqual(pathAdmissions(name), ['localnet'], name);
+  assert.deepEqual(pathAdmissions('chain-solana'), ['solana-localnet']);
+  for (const name of OPTIONAL_PACKAGE_NAMES) assert.deepEqual(pathAdmissions(name), [''], name);
 });
 
 test('wallet/localnet exposes and imports nothing from the test-only evm-execution module', async () => {
@@ -319,6 +339,7 @@ test('a tampered declaration is reported at the tampered path', () => {
     ['added export', document => row(document, 'wallet').entrypoints[facade].exports.push('sendNow'), /packages\.wallet\.entrypoints\.packages\/wallet\/localnet\.ts\.exports:.*sendNow/],
     ['removed export', document => row(document, 'wallet').entrypoints[facade].exports.pop(), /wallet.*\.exports: source adds \[".+"\]/],
     ['widened admission', document => row(document, 'wallet').entrypoints[facade].admittedBy.unshift('default'), /wallet.*\.admittedBy:.*default/],
+    ['widened source admission', document => { row(document, 'exchange').sourceAdmittedBy['packages/exchange/src/exchange.ts'] = 'default localnet'; }, /exchange\.sourceAdmittedBy\..*exchange\.ts: declared "default localnet", source "localnet"/],
     ['missing entrypoint', document => delete row(document, 'wallet').entrypoints[facade], /wallet.*localnet\.ts: not declared/],
     ['new internal edge', document => row(document, 'schemas').internalDeps.push('wallet'), /packages\.schemas\.internalDeps:.*wallet/],
     ['cleared signing flag', document => { row(document, 'wallet').flags.signing = []; }, /packages\.wallet\.flags\.signing:/],
