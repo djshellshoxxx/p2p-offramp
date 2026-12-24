@@ -73,6 +73,12 @@ The signature and durable send marker are written with encrypted vault CAS **bef
 intent stays unresolved until finalized history proves an outcome or definitive expiry. Replacement then needs an
 explicit new review; its provenance belongs to the new current profile. Release/refund never bundle payout.
 
+Preparing or confirming a payout first reads the fixed recipient wallet at finalized commitment. If the principal
+would leave that wallet below its rent-exempt minimum, the app refuses before the wallet opens and names the exact
+missing lamports and the minimum. An executable recipient is refused too. The profile stays unlocked, no transaction
+is sent, and the SOL stays in escrow. Bring that wallet to the stated minimum, then review the payout again. A failed
+recipient read also refuses the payout, with a general error. Release and refund never depend on the recipient's balance.
+
 ## Local fixture boundary
 
 `buildWeb({ delivery: 'solana-localnet', solanaLocalnet: ... })` is a library-only entry. It requires explicit registry

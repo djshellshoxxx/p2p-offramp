@@ -297,6 +297,9 @@ export function SolanaLocalnetRoot() {
         <button disabled={blocked || !trade.manualRiskAcknowledged || !trade.canPayout} onClick={() => void prepare(trade, 'payout')}>Review separate payout</button></div>
       {trade.rentTopUpLamports !== null && <label>Maximum rent top-up (lamports; required: {trade.rentTopUpLamports})<input value={topUp[trade.id] ?? '0'} inputMode="numeric" onChange={e => setTopUp({ ...topUp, [trade.id]: e.target.value })} /></label>}
       {trade.payoutBlockedBy.length > 0 && <p>Payout condition: {trade.payoutBlockedBy.join(', ')}</p>}
+      {trade.payoutRecipientBlock && <p data-payout-recipient-block={trade.payoutRecipientBlock.reason}>No payout was sent. The SOL is still in escrow for the fixed recipient <code>{trade.payoutRecipientBlock.recipient}</code>. {trade.payoutRecipientBlock.reason === 'recipient-executable'
+        ? 'That address is a program account, so this payout cannot be delivered to it.'
+        : `With this principal that wallet would still be ${trade.payoutRecipientBlock.shortfallLamports} lamports below the ${trade.payoutRecipientBlock.rentExemptMinimum} lamports the network requires it to hold. Once its own balance is at least ${trade.payoutRecipientBlock.rentExemptMinimum} lamports, review the payout again.`}</p>}
       {journal(trade.id, trade.journalVersion)}
       <ul>{trade.intents.map(intent => <li key={intent.id}>{intent.action}: {intent.state} {intent.signature && <code>{intent.signature}</code>}
         {intent.canRebuild === true && intent.state === 'dropped' && ['release', 'refund', 'payout'].includes(intent.action) && <button disabled={blocked || !trade.manualRiskAcknowledged || (intent.action === 'release' && !received[trade.id])}

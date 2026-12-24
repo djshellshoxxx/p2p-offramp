@@ -1,5 +1,6 @@
 /** Purpose-bound seller funding and recovery. No generic RPC, secret read or acceptance command. */
 import type { SolanaReservationIdentity, RebuildOption } from '../../../../packages/chain-solana/localnet.ts';
+import type { SolanaPayoutRecipientBlock } from '../../../../packages/chain-solana/localnet.ts';
 import type { BackupVerificationReceipt, TradeBinding } from '../../../../packages/schemas/index.ts';
 import type { NativeSolanaFundingTerms, SolanaFundingProposalRecord } from './funding-proposal.ts';
 export type RecoveryAction = 'release' | 'refund' | 'payout';
@@ -57,6 +58,8 @@ export interface SolanaTradeView {
   readonly intents: readonly { readonly id: string; readonly identity?: SolanaReservationIdentity; readonly action: string; readonly state: string;
     readonly signature: string | null; readonly canRebuild: boolean }[];
   readonly payoutBlockedBy: readonly string[]; readonly rentTopUpLamports: string | null;
+  /** Why the last payout review or confirmation was refused; null again after a new review or finalized read. */
+  readonly payoutRecipientBlock: SolanaPayoutRecipientBlock | null;
   readonly canRelease: boolean; readonly canRefund: boolean; readonly canPayout: boolean;
 }
 export interface SolanaFundingProposalView {

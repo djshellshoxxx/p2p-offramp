@@ -194,11 +194,12 @@ required for `seller` and must be absent for other roles. A holding seller waits
 - A step describes one snapshot; it never says a send is safe. After any uncertain outcome (timeout, dropped or
   unknown signature), G12 (the journal) must reconcile the transaction and re-observe finalized state before any
   retry. The planner cannot tell "not sent" from "sent, not yet finalized" and must not be used as that check.
-- Neither the native recipient nor the SPL destination account is read, so recipient-side failures show up only
-  as a failed payout, while the planner still says `payout` / `payout-pending`. A native payout that would leave
-  an empty recipient below the rent-exempt minimum (rent for 0 bytes) fails until the recipient is funded. A
-  missing, frozen (`DestinationFrozen`) or re-owned (`WrongRecipient`, after SetAuthority) recipient ATA fails as
-  well. Each failure leaves the escrow terminal and retryable.
+- This planner reads neither the native recipient nor the SPL destination account, so recipient-side failures
+  show up only as a failed payout, while it still says `payout` / `payout-pending`. A native payout that would
+  leave an empty recipient below the rent-exempt minimum (rent for 0 bytes) fails until the recipient is funded.
+  A missing, frozen (`DestinationFrozen`) or re-owned (`WrongRecipient`, after SetAuthority) recipient ATA fails
+  as well. Each failure leaves the escrow terminal and retryable. The client checks a native recipient itself
+  (below).
 
 ## What it does NOT prove
 
@@ -267,6 +268,11 @@ guidance also closes payouts for `rent-unknown` and `rent-shortfall`. A known sh
 paid with an exact top-up bounded by the caller's explicit limit; the limit defaults to zero. Rent blockers never
 close funded release or refund. See the [C-L2 rules](docs/lifecycle.md#3-c-l2-releaserefund-never-bundled-with-payout)
 for the distinction between a blocked exit and an explicitly bounded recovery review.
+
+The client also reads the stored native recipient in the same finalized read before a payout intent, signature or
+send. A recipient that would end below its rent-exempt minimum, or that is executable, gives `LIMIT_EXCEEDED`, and
+`solanaPayoutBlock(result.error)` names the exact missing lamports. Release and refund never depend on it. SPL payout
+destinations are still checked only by the program.
 
 `SolanaVaultJournal` in `src/vaultjournal.ts` implements the port with the real encrypted vault's session lease
 and persistent CAS. It keeps full native intents per trade, preserving pre-marker signatures, uncertain markers,

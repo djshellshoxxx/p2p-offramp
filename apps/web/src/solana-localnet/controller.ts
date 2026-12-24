@@ -6,6 +6,7 @@ import { createSolanaEscrowClient, isSolanaSendRpc, SolanaVaultJournal, createRe
   encodeBase64, unsignedTransaction, type SolanaEscrowClient, type PreparedSolanaAction, type SolanaRecoveryDocument,
   type BoundSolanaTrade, type SolanaWalletPort, type SolanaWalletSession, type SolanaReadRpc, type SolanaSendRpc, type SolanaEscrowSnapshot,
   type SolanaIntentRecord, type PreparedSolanaFunding, type SolanaJournalState, type PreparedSolanaJournalMigration } from '../../../../packages/chain-solana/localnet.ts';
+import { solanaPayoutBlock, type SolanaPayoutRecipientBlock } from '../../../../packages/chain-solana/localnet.ts';
 import { parseSolanaFundingProposal, createSolanaFundingProposalRecord, decodeSolanaFundingProposalRecord,
   SOLANA_FUNDING_PROPOSAL_RECORD_FORMAT, type NativeSolanaFundingTerms, type SolanaFundingProposalRecord } from './funding-proposal.ts';
 import { riskKey, riskRecord, riskRecordId, validRiskRecord } from './manual-risk.ts';
@@ -40,6 +41,8 @@ function value<T>(r: { readonly ok: true; readonly value: T } | { readonly ok: f
 interface Trade {
   readonly document: SolanaRecoveryDocument; readonly bound: BoundSolanaTrade; readonly role: 'seller' | 'buyer'; readonly restored: boolean;
   snapshot: SolanaEscrowSnapshot | null; observedAt: number; intents: readonly SolanaIntentRecord[];
+  /** Shown only beside the escrow read it was refused against, so a refresh retires it. */
+  payoutRefusal?: { readonly block: SolanaPayoutRecipientBlock; readonly snapshot: SolanaEscrowSnapshot | null } | null;
 }
 interface Proposal {
   readonly record: PrivateRecordV1; readonly value: SolanaFundingProposalRecord; readonly bound: BoundSolanaTrade | null;
@@ -285,6 +288,7 @@ export class SolanaRecoveryController {
         manualRiskAcknowledged, journalVersion: this.#journals.get(bindingId(trade.bound.binding))?.version ?? null,
         intents: trade.intents.map(r => ({ ...this.#identity(r), id: r.intentId, action: r.action, state: displayState(r), signature: r.signature,
           canRebuild: (r.action === 'release' || r.action === 'refund' || r.action === 'payout') && eligible(r.action, r.intentId) })),
+        payoutRecipientBlock: fresh && trade.payoutRefusal?.snapshot === s ? trade.payoutRefusal.block : null,
         payoutBlockedBy: blockers, rentTopUpLamports: topUp, canRelease: eligible('release'), canRefund: eligible('refund'),
         canPayout: eligible('payout') };
     }) : [];
@@ -608,6 +612,13 @@ export class SolanaRecoveryController {
       }
     }
   }
+  /** A recipient refusal is chain advice, never a storage conflict: keep the profile open and show the reason. */
+  #refusePayout(trade: Trade | undefined, error: Parameters<typeof solanaPayoutBlock>[0], epoch: number): void {
+    const block = solanaPayoutBlock(error);
+    if (!trade || !block || !this.#current(epoch)) return;
+    trade.payoutRefusal = { block, snapshot: trade.snapshot };
+    fail(block.reason === 'recipient-executable' ? 'PAYOUT_RECIPIENT_EXECUTABLE' : 'PAYOUT_RECIPIENT_RENT_SHORTFALL');
+  }
   async #prepare(command: Extract<SolanaCommand, { type: 'review.prepare' }>): Promise<void> {
     const epoch = this.#epoch;
     const trade = this.#trades.get(command.tradeId), wallet = this.#wallet;
@@ -623,10 +634,13 @@ export class SolanaRecoveryController {
     trade.intents = await this.#records(trade.bound, epoch);
     if (trade.intents.some(pending)) fail('PENDING_TRANSACTION');
     this.#checkSelection(trade.bound, trade.intents, command.action, command.rebuildOf);
-    const prepared = value(await client.prepare(trade.bound, wallet, command.action, {
+    trade.payoutRefusal = null;
+    const outcome = await client.prepare(trade.bound, wallet, command.action, {
       ...(command.maxRentTopUpLamports === undefined ? {} : { maxRentTopUpLamports: command.maxRentTopUpLamports }),
       ...(command.rebuildOf === undefined ? {} : { rebuildOf: command.rebuildOf }),
-    })); this.#guard(epoch);
+    });
+    if (!outcome.ok) this.#refusePayout(trade, outcome.error, epoch);
+    const prepared = value(outcome); this.#guard(epoch);
     try {
       const intents = await this.#records(trade.bound, epoch);
       trade.intents = intents;
@@ -680,6 +694,7 @@ export class SolanaRecoveryController {
         if (intents.ok && this.#current(review.epoch) && this.#client === review.client && this.#wallet === review.wallet &&
             this.#trades.get(review.wallet.tradeId) === trade) trade.intents = intents.value;
       }
+      this.#refusePayout(trade, result.error, review.epoch);
     }
     value(result);
     await this.#refresh();

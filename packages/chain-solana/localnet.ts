@@ -2,6 +2,9 @@
 export { createSolanaEscrowClient } from './src/compose.ts';
 export type { SolanaEscrowClient, SolanaSubmission, PreparedSolanaAction, PreparedSolanaFunding } from './src/compose.ts';
 export type { PreparedSolanaJournalMigration, SolanaJournalState, RebuildOption } from './src/compose.ts';
+export { solanaPayoutBlock } from './src/compose.ts';
+export type { SolanaPayoutRecipients } from './src/compose.ts';
+export type { SolanaPayoutRecipientBlock } from './src/plan.ts';
 export type { SolanaReservationIdentity, SolanaReservationRef } from './src/journal.ts';
 export { SolanaVaultJournal } from './src/vaultjournal.ts';
 export { projectNativeFundingReview } from './src/funding-review.ts';
