@@ -8,6 +8,7 @@ import { NATIVE_PAYMENT_PREFLIGHT_LIMITS } from '../../../packages/wallet/localn
 import { runLocalnetUiCommand } from '../src/localnet/ui-command.ts';
 import * as lock from '../src/localnet/lock-notice.ts';
 import { resultCopy } from '../src/localnet/result-copy.ts';
+import { LocalnetAssetsContext, LocalnetReviewReading, LocalnetTradeFacts } from '../src/localnet/LocalnetTradeFacts.tsx';
 
 const unlocked = { phase: 'ready', profileId: 'p1' }, working = { phase: 'working', profileId: 'p1' };
 const locked = { phase: 'locked', profileId: null };
@@ -113,7 +114,7 @@ async function mount(t, { startLocked = false } = {}) {
   const emit = next => { current = next; for (const listener of listeners) listener(next); };
   const context = {
     Date: class extends Date { static now() { return now; } }, Uint8Array, FormData, setTimeout, clearTimeout, setInterval() { return 0; }, clearInterval() {},
-    document, window: {}, React: { Fragment: 'fragment' }, jsx, runLocalnetUiCommand, resultCopy, ...lock,
+    document, window: {}, React: { Fragment: 'fragment' }, jsx, runLocalnetUiCommand, resultCopy, ...lock, LocalnetAssetsContext, LocalnetReviewReading, LocalnetTradeFacts,
     createLocalnetClient: () => client, loadInjectedLocalnetConfig: async () => ({ network: { assets: [], deployments: [{ supportedAssetIds: [] }] } }),
     LOCALNET_BANNER: 'Local test fixture', MAX_BACKUP_BYTES: 1, LocalnetWalletPicker: 'wallet-picker', LockedBackup: 'locked-backup', LocalBackupVerification: 'verify-backup',
     LocalnetTradeStatus: 'trade-status', SettlementReceipt: 'receipt', checkDisplayText: () => ({ ok: true, mixedScript: false }),

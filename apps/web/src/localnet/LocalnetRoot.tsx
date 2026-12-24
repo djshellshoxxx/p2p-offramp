@@ -14,6 +14,7 @@ import { LocalBackupVerification, type Verify } from '../ui/LocalBackupVerificat
 import { checkDisplayText } from '../ui/trade/display-text.ts';
 import { SettlementReceipt } from './SettlementReceipt.tsx';
 import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
+import { LocalnetAssetsContext, LocalnetReviewReading, LocalnetTradeFacts } from './LocalnetTradeFacts.tsx';
 import { LocalnetWalletPicker } from './LocalnetWalletPicker.tsx';
 import './localnet.css';
 
@@ -37,6 +38,11 @@ function AutoLockNotice() {
 function ReviewCountdown({ expiresAtMs, now }: { expiresAtMs: number; now: number }) {
   const text = reviewCountdown(expiresAtMs, now);
   return text ? <p className="helper" data-testid="review-seconds-left">{text}</p> : null;
+}
+// Hands the registry's asset decimals to every trade card below it. Its context is read inside the component, never in
+// the slices of this file that the tests execute.
+function FactsScope({ config, children }: { config: LocalnetConfig | null; children: ReactNode }) {
+  return <LocalnetAssetsContext.Provider value={config?.network.assets ?? null}>{children}</LocalnetAssetsContext.Provider>;
 }
 
 function InterruptedRestore({ profileId, busy, send }: { profileId: string; busy: boolean; send: Send }) {
@@ -281,8 +287,9 @@ function ReviewActions({ review, busy, expired, send }: { review: LocalnetReview
   </>;
 }
 
-// `status` is rendered by the caller so this function stays free of module references (see localnet-resumption-ui.test.mjs).
-function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: boolean; send: Send; status?: ReactNode }) {
+// `status` and `facts` come from the caller so this function stays free of module references (see localnet-resumption-ui.test.mjs).
+// `facts` is a render function because the tests that execute TradeList do not define the component it renders.
+function Trade({ trade, busy, send, status, facts }: { trade: LocalnetTradeView; busy: boolean; send: Send; status?: ReactNode; facts?: () => ReactNode }) {
   const [fiatReceived, setFiatReceived] = useState(false), [text, setText] = useState('');
   const [checkedApproval, setCheckedApproval] = useState<string | null>(null);
   const recovered = trade.intents.find(intent => intent.id === checkedApproval && intent.action === 'approve' && intent.hash);
@@ -304,6 +311,7 @@ function Trade({ trade, busy, send, status }: { trade: LocalnetTradeView; busy: 
       <dt>Refund deadline</dt><dd>{trade.escrowExpirySeconds} Unix seconds</dd>
       <dt>Peer acceptance</dt><dd>{trade.peerAcceptance}</dd>
     </dl>
+    {facts?.()}
     {status}
     {trade.restored && trade.chainState === 'absent' && <section aria-label="Resume saved trade">
       <p>Recheck this saved agreement before preparing a transaction. Resuming verifies the original wallet acceptances; it does not ask your peer to sign again or send a transaction.</p>
@@ -457,7 +465,7 @@ export function LocalnetRoot() {
     if (selected || !owner.walletAvailable) setWalletName(selected ? name : null);
     return selected;
   };
-  return <main className="localnet-journey" data-profile="localnet" data-release-enabled="0">
+  return <FactsScope config={config}><main className="localnet-journey" data-profile="localnet" data-release-enabled="0">
     <p className="warning" role="note">{LOCALNET_BANNER}</p>
     <h1>Trade on your local network</h1>
     <p className="lead">Separate buyer and seller profiles, private terms, and an external wallet for every signature and transaction.</p>
@@ -503,6 +511,7 @@ export function LocalnetRoot() {
               {checked && !checked.ok ? t.instructionsHidden : field.value}
             </dd></div>;
           })}</dl>
+          <LocalnetReviewReading fields={review.fields} assets={config.network.assets} />
           <p>{review.walletRequests.length} wallet {review.walletRequests.length === 1 ? 'prompt' : 'prompts'} will follow your confirmation. Check each wallet request against these terms.</p>
           <ReviewCountdown expiresAtMs={review.expiresAtMs} now={clock} />
           {clock >= review.expiresAtMs && <p role="alert">This review expired. Cancel it and prepare a fresh review.</p>}
@@ -516,7 +525,7 @@ export function LocalnetRoot() {
       {unlocked && snapshot.profileId && <LocalBackupVerification key={snapshot.profileId}
         profileId={snapshot.profileId} busy={busy || !!review} verify={verifyBackup} />}
     </>}
-  </main>;
+  </main></FactsScope>;
 }
 
 /** Every trade gets its own display-only status card, derived from the session list and the clock at render time. */
@@ -524,7 +533,7 @@ function TradeList({ snapshot, busy, send, now }: { snapshot: LocalnetSnapshot; 
   return <section aria-labelledby="trades-title">
     <h2 id="trades-title">Your trades</h2>
     {snapshot.trades.length === 0 && <p className="helper">Agreed terms and recovery records will appear here.</p>}
-    {snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} status={
+    {snapshot.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} facts={() => <LocalnetTradeFacts trade={trade} />} status={
       <LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now}
         renderReceipt={() => <SettlementReceipt trade={trade} busy={busy}
           check={hash => { void send({ type: 'receipt.check', tradeId: trade.id, hash }); }} />} />
