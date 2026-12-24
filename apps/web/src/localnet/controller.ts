@@ -1044,6 +1044,10 @@ export class LocalnetController {
     if (!session || command.endId !== this.#endIdFor(session) || command.tradeId !== (session.terms?.hash ?? null)) fail('SESSION_CHANGED');
     if (command.type === 'session.reject' && (session.role !== 'buyer' || session.state !== 'offered')) fail('UNAUTHORIZED');
     const trade = session.terms ? this.#trades.get(session.terms.hash) : undefined;
+    // Ending is final here, so never end without a free slot to send it (see #cancelUnansweredTakes). The chain reads below come
+    // after the wait, so funding that appears meanwhile still vetoes the end.
+    const free = await this.#pool!.publishSlot(this.#operation.signal); this.#guard(epoch);
+    if (!free) fail('NEGOTIATION_END_NOT_SENT');
     if (trade) {
       await this.#observe(trade); this.#guard(epoch);
       if (!await this.#latestAbsent(trade) || this.#endIdFor(session) !== command.endId) fail('SESSION_CHANGED');
