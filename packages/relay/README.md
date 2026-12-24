@@ -40,10 +40,19 @@ silent, so ad discovery or the gift-wrap inbox could just stop. `SubscriptionHan
 `onClosed(relayId, reason)` where `reason` is `'event-cap'` or `'relay-closed'`.
 
 - Fixed vocabulary only: relay-supplied `CLOSED` text is never surfaced.
-- Called at most once per relay and subscription. Not called for `closeSub`, `pool.close()` or a reconnect.
+- Called at most once per connection, for each relay and subscription. Not called for `closeSub`, `pool.close()` or a
+  reconnect. After a reconnect the re-sent `REQ` can end again on the new connection, and then it is called once more.
 - A throwing handler is ignored, and the handler may close its subscription or the pool.
 - The relay stays `open`, nothing is penalized and the pool never resubscribes by itself. The owner decides whether to
   subscribe again, for example with a new `since`. A later reconnect still re-sends the original `REQ`.
+
+## Canonical pool: publish slots
+
+Read and publish sockets share the `maxRelays` budget. A publish settles on the relay's answer, but its
+socket keeps the slot until the native close event, which arrives in a later task. A publish started before that is refused
+with `LIMIT_EXCEEDED` and opens nothing. `publishSlot(signal)` waits for the slots, for at most `publishTimeoutMs`, and
+returns whether they are free. It sends and reserves nothing. Call it before a step that cannot be undone and must be
+followed by a publish. It is covered by `pool-publish-slot.test.mjs`.
 
 ## Restricted local advertisement and relay boundary
 

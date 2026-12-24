@@ -79,9 +79,10 @@ export interface SubscriptionHandlers {
   readonly onEvent: (event: NostrEvent, relayId: string) => void;
   readonly onEose?: (relayId: string) => void;
   /**
-   * Called at most once per relay and subscription when the pool (maxEventsPerSubscription reached) or that relay
+   * Called at most once per connection, for each relay and subscription, when the pool (maxEventsPerSubscription reached) or that relay
    * (CLOSED frame) ends the subscription. Not called for closeSub, pool.close or a reconnect. The relay stays `open`
-   * and the pool never resubscribes: the owner decides. A throwing handler is ignored.
+   * and the pool never resubscribes on that connection: the owner decides. A reconnect re-sends the REQ, so the new
+   * connection can end it, and call this, once more. A throwing handler is ignored.
    */
   readonly onClosed?: (relayId: string, reason: SubscriptionClosedReason) => void;
 }
@@ -90,6 +91,12 @@ export interface RelayPool {
   subscribe(filters: readonly RelayFilter[], handlers: SubscriptionHandlers): PoolResult<RelaySubscription>;
   /** One explicit publish: at most one EVENT per selected relay, no automatic retry. ACK means relay acceptance only. */
   publish(event: NostrEvent, signal?: AbortSignal): Promise<PoolResult<readonly PublishResult[]>>;
+  /**
+   * Waits until `publish` would find its socket slots free, for at most `publishTimeoutMs`. A finished publish keeps its slot
+   * until the native close event, which is a later task. False when none became free, no relay is left to publish to, the
+   * caller aborted, or the pool closed. It opens nothing, sends nothing and reserves nothing.
+   */
+  publishSlot(signal?: AbortSignal): Promise<boolean>;
   /** Explicit user retry after a relay reached `failed` or `blocked`. Does not clear `banned`. */
   retry(endpointId: string): void;
   status(): readonly RelayStatus[];
@@ -133,6 +140,7 @@ export function createRelayPool(options: PoolOptions): RelayPool {
   const publications = new Set<AbortController>();
   // Read and short-lived publish sockets share one physical budget. Calling close is not proof of closure.
   const sockets = new Set<object>();
+  const slotWaiters = new Set<() => void>();
   const seenEndpoints = new Set<string>();
   const recs: RelayRec[] = [];
   for (const cfg of options.relays) {
@@ -344,7 +352,7 @@ export function createRelayPool(options: PoolOptions): RelayPool {
           if (!sockets.delete(token)) return;
           native.onopen = native.onmessage = native.onerror = null;
           wrapped.onclose?.(event);
-          queueMicrotask(fill);
+          queueMicrotask(() => { fill(); for (const wake of [...slotWaiters]) wake(); });
         };
         socket = wrapped;
         if (done) { discard(); return; }
@@ -475,6 +483,8 @@ export function createRelayPool(options: PoolOptions): RelayPool {
       publications.delete(controller);
     }
   }
+  const publishTargets = (): readonly RelayRec[] => recs.filter(r => r.state !== 'banned').slice(0, maxActive);
+  const publishFits = (count: number): boolean => inFlight + count <= POOL_LIMITS.maxPublishInFlight && sockets.size + count <= maxActive;
   function status_(): readonly RelayStatus[] { return status(); }
   const pool: RelayPool = {
     subscribe(filters, handlers) {
@@ -509,11 +519,26 @@ export function createRelayPool(options: PoolOptions): RelayPool {
       try { valid = checked !== null && options.verifier.verifyEvent(checked) === true; } catch { valid = false; }
       if (closed) return refuse('CLOSED');
       if (checked === null || !valid || signal?.aborted) return refuse('INVALID_FILTER');
-      const targets = recs.filter(r => r.state !== 'banned').slice(0, maxActive);
-      if (inFlight + targets.length > POOL_LIMITS.maxPublishInFlight || sockets.size + targets.length > maxActive) return refuse('LIMIT_EXCEEDED');
+      const targets = publishTargets();
+      if (!publishFits(targets.length)) return refuse('LIMIT_EXCEEDED');
       inFlight += targets.length;
       try { return { ok: true as const, value: Object.freeze(await Promise.all(targets.map(r => publishOne(r, checked, signal)))) }; }
       finally { inFlight -= targets.length; }
+    },
+    publishSlot(signal) {
+      return new Promise<boolean>(resolve => {
+        const finish = (free: boolean): void => {
+          clearTimeout(timer); slotWaiters.delete(check); signal?.removeEventListener('abort', check); resolve(free);
+        };
+        const check = (): void => {
+          const count = publishTargets().length;
+          if (closed || signal?.aborted || count === 0) finish(false);
+          else if (publishFits(count)) finish(true);
+        };
+        const timer = setTimeout(() => finish(false), timing.publishTimeoutMs);
+        slotWaiters.add(check); signal?.addEventListener('abort', check, { once: true });
+        check();
+      });
     },
     retry(endpointId) {
       const r = recs.find(x => x.cfg.endpointId === endpointId);
@@ -526,6 +551,7 @@ export function createRelayPool(options: PoolOptions): RelayPool {
       for (const controller of publications) controller.abort();
       for (const r of recs) { teardown(r); setState(r, 'idle'); }
       subs.clear(); seenIds.clear();
+      for (const wake of [...slotWaiters]) wake();
     },
   };
   return Object.freeze(pool);

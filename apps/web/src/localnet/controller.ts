@@ -514,7 +514,8 @@ export class LocalnetController {
     this.#book = createOrderBook({ verifier: this.#eventCrypto, nowSeconds: this.#seconds, maxOrders: 32 });
     this.#exchange = createTermsExchange({ provider: this.#messaging, selfPublicKey: this.#publicKey!, ads: this.#book, registry: this.#config.registry,
       hashTerms: idOf, now: this.#seconds, peerAcceptance: this.#ports, maxSessions: MAX_SESSIONS, messageTtlSeconds: MESSAGE_TTL_SECONDS });
-    const journal = createLifecycleJournal({ vault: this.#vault, session, validateCanonical: intent => this.#validateIntent(intent) });
+    const journal = createLifecycleJournal({ vault: this.#vault, session, validateCanonical: intent => this.#validateIntent(intent),
+      isSetAside: intent => this.#quarantined.has(intent.binding.tradeId) });
     let journalTail: Promise<unknown> = Promise.resolve();
     const serialJournal = <T>(work: () => Promise<T>): Promise<T> => {
       const run = journalTail.then(work, work);
@@ -873,25 +874,34 @@ export class LocalnetController {
     try { await this.#publishEvent(event); } catch { this.#guard(epoch); fail('AD_WITHDRAWAL_DELIVERY_UNKNOWN'); }
     // Only after the relay confirmed the withdrawal: with an unconfirmed one, ending is final here and cannot be retried,
     // so the seller keeps each take open to end by hand once the relay is back.
-    if (!await this.#cancelUnansweredTakes(entry)) fail('NEGOTIATION_DELIVERY_UNKNOWN');
+    const failure = await this.#cancelUnansweredTakes(entry); if (failure) fail(failure);
   }
   /**
    * Tell each buyer whose take of this withdrawn ad is still unanswered, using the existing term-less cancel. A take has no
    * terms, so nothing is tombstoned and no wallet or chain work happens. Offered and accepted sessions keep their own end
-   * rules. Best effort: one failed delivery never stops the rest. False when any cancel was not delivered, reported once.
+   * rules. Best effort: one failed delivery never stops the rest. The result is one code for all takes, or null: ended here with
+   * an unconfirmed cancel, or else still open because the relay pool had no free socket to send with.
    */
-  async #cancelUnansweredTakes(ad: VerifiedAd): Promise<boolean> {
+  async #cancelUnansweredTakes(ad: VerifiedAd): Promise<'NEGOTIATION_DELIVERY_UNKNOWN' | 'NEGOTIATION_STILL_OPEN' | null> {
     const epoch = this.#epoch, address = adAddress(ad.author, ad.ad.orderId);
+    const unanswered = (id: string): boolean => {
+      const session = this.#exchange!.session(id);
+      return session?.role === 'seller' && session.state === 'taken' && session.terms === null && session.ad === address;
+    };
     let delivered = true;
     for (const id of [...this.#sessionIds]) {
-      const session = this.#exchange!.session(id);
-      if (session?.role !== 'seller' || session.state !== 'taken' || session.terms !== null || session.ad !== address) continue;
+      if (!unanswered(id)) continue;
+      // The previous publish holds its socket until the native close event. Ending is final here, so never end without a slot:
+      // the rest of the takes stay open for the seller to end by hand.
+      const free = await this.#pool!.publishSlot(this.#operation.signal); this.#guard(epoch);
+      if (!unanswered(id)) continue;
+      if (!free) return delivered ? 'NEGOTIATION_STILL_OPEN' : 'NEGOTIATION_DELIVERY_UNKNOWN';
       const sent = await this.#exchange!.cancel(id, 'withdrawn', this.#secret!); this.#guard(epoch);
       // Answered or expired meanwhile: nothing left to end.
       if (!sent.ok) { if (sent.code !== 'OUT_OF_ORDER' && sent.code !== 'AD_EXPIRED') delivered = false; continue; }
       try { await this.#publish(sent.value); } catch { this.#guard(epoch); delivered = false; }
     }
-    return delivered;
+    return delivered ? null : 'NEGOTIATION_DELIVERY_UNKNOWN';
   }
   async #publishEvent(event: NostrEvent): Promise<void> {
     const epoch = this.#epoch, result = value(await this.#pool!.publish(event, this.#operation.signal)); this.#guard(epoch);
