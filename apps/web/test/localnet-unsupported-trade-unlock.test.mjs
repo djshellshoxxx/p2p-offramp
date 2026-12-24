@@ -110,6 +110,30 @@ test('a removed asset quarantines only its trade, and the exit of another funded
   assert.equal(app.snapshot.quarantinedTrades, undefined);
 });
 
+test('an unsent approval left on a trade that becomes quarantined refuses neither the unlock nor the exit of another trade', async t => {
+  const w = await world(t), { seller, chain } = w, native = await round(w), token = await round(w, { assetId: 'test-usd' });
+  chain.escrows.set(native, escrow(seller.snapshot.trades.find(trade => trade.id === native), 1));
+  const address = `0x${'7a'.repeat(20)}`; chain.tokens.set(address, { allowance: 0, balance: 1000 }); chain.codes.set(address, '0x6000');
+  await seller.command({ type: 'wallet.connect' });
+  await seller.command({ type: 'review.prepare', action: 'approve', tradeId: token });
+  const sends = chain.counts.sends, build = await rebuilt(w.config, withoutToken);
+  // Locking leaves the reviewed approval in the journal, prepared and never sent.
+  const app = await reopen(t, w, seller, build);
+  assert.deepEqual(app.snapshot.trades.map(trade => trade.id), [native]);
+  assert.deepEqual(app.snapshot.quarantinedTrades.map(trade => [trade.termsHash, trade.reason]), [[token, 'UNSUPPORTED_ASSET']]);
+  assert.equal(chain.counts.sends, sends, 'opening the profile sends nothing');
+  await app.command({ type: 'wallet.connect' });
+  // Both transactions would use the same account nonce, so a held approval would refuse this review.
+  await app.command({ type: 'review.prepare', action: 'release', tradeId: native, fiatReceiptConfirmed: true });
+  await app.command({ type: 'review.confirm', reviewId: app.snapshot.review.id });
+  assert.equal(chain.counts.sends, sends + 1, 'only the confirmed release is sent');
+  // The original build lists the trade again. Its cancelled approval was never sent and is not revived.
+  app.dispose();
+  const original = await reopen(t, w, seller, w.config);
+  assert.deepEqual(new Set(original.snapshot.trades.map(trade => trade.id)), new Set([native, token]));
+  assert.equal(chain.counts.sends, sends + 1);
+});
+
 test('an unlisted or moved deployment keeps the agreed terms hash for both roles, and the original build opens the trade again', async t => {
   const w = await world(t), id = await round(w), open = await round(w, { complete: false });
   const cases = [[otherDeployment, 'UNKNOWN_DEPLOYMENT'], [network => { network.id = 'local-evm-2'; }, 'UNKNOWN_NETWORK'],

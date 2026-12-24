@@ -514,7 +514,8 @@ export class LocalnetController {
     this.#book = createOrderBook({ verifier: this.#eventCrypto, nowSeconds: this.#seconds, maxOrders: 32 });
     this.#exchange = createTermsExchange({ provider: this.#messaging, selfPublicKey: this.#publicKey!, ads: this.#book, registry: this.#config.registry,
       hashTerms: idOf, now: this.#seconds, peerAcceptance: this.#ports, maxSessions: MAX_SESSIONS, messageTtlSeconds: MESSAGE_TTL_SECONDS });
-    const journal = createLifecycleJournal({ vault: this.#vault, session, validateCanonical: intent => this.#validateIntent(intent) });
+    const journal = createLifecycleJournal({ vault: this.#vault, session, validateCanonical: intent => this.#validateIntent(intent),
+      isSetAside: intent => this.#quarantined.has(intent.binding.tradeId) });
     let journalTail: Promise<unknown> = Promise.resolve();
     const serialJournal = <T>(work: () => Promise<T>): Promise<T> => {
       const run = journalTail.then(work, work);
