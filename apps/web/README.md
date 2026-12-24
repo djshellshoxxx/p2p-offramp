@@ -121,6 +121,15 @@ review and wallet confirmation.
   and that block's timestamp is at or after the acceptance deadline. It tombstones the
   terms in the replay store first, so a repeated offer does not bring the trade back.
   It makes no wallet request.
+- A saved trade that this build cannot support (unknown network or deployment, unlisted
+  asset or capability, a changed deployment address, or over capacity) no longer blocks
+  unlock. It is listed read-only as quarantined with its reason and terms hash, counts
+  toward the 8-trade cap, and grants no action, including archive. Damaged records
+  (bad encoding, wrong own key, hash mismatch, duplicates) still abort the unlock. Use
+  `docs/recovery/CANONICAL-EVM.md` for any exit of a quarantined trade.
+- After a finalized release or refund, the receipt shows the recipient's credit
+  (`pendingWithdrawals`) for both roles without a transaction hash. A failed or older
+  read is shown as unavailable, never as zero.
 - Failed negotiation publishes are shown as unknown outcomes and are not resent
   automatically. A take, offer or accept that the relay does not acknowledge reports
   `RELAY_ACK_UNKNOWN`. A cancel or reject that cannot be published reports
