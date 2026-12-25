@@ -3,8 +3,9 @@
  * (hashes recomputed, wallet statements valid); the unmodified controller must refuse them before any wallet prompt.
  * The hostile seller is built from public package facades over the seller fixture's messaging identity and wallet.
  *
- * The same unsupported-capability check in the buyer payment check has no case here: only the two admission paths
- * covered below put a trade into memory, so capability terms never reach it.
+ * A saved trade with a capability is set aside at unlock and never becomes a usable trade.
+ * The same unsupported-capability check in the buyer payment check has no case here: neither path below puts capability
+ * terms into the usable trades, so they never reach it.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -147,18 +148,22 @@ test('control: a saved seller trade without a capability loads', async t => {
   assert.equal(w.seller.snapshot.trades[0].id, tradeId);
 });
 
-test('a saved trade with one capability closes the profile before any fund preparation or wallet prompt', async t => {
+test('a saved trade with one capability is set aside read-only, with no fund preparation or wallet prompt', async t => {
   const { w, profileId, tradeId } = await savedSellerTrade(t, [CAPABILITY]);
-  const before = { ...w.chain.counts }, prompts = walletPrompts(w.seller);
-  const unlocked = await w.seller.command({ type: 'profile.unlock', profileId, passphrase: PASS }, false);
-  assert.equal(unlocked.code, 'INTEGRITY_FAILURE');
+  const atUnlock = { ...w.chain.counts }, atUnlockPrompts = walletPrompts(w.seller);
+  const unlocked = await w.seller.command({ type: 'profile.unlock', profileId, passphrase: PASS });
   assert.deepEqual(unlocked.snapshot.trades, []);
-  await w.seller.command({ type: 'wallet.connect' }, false);
-  for (const action of ['approve', 'fund']) {
-    const result = await w.seller.command({ type: 'review.prepare', action, tradeId }, false);
-    assert.equal(result.code, 'LOCKED');
+  assert.deepEqual(unlocked.snapshot.quarantinedTrades.map(trade => [trade.termsHash, trade.reason]), [[tradeId, 'UNSUPPORTED_CAPABILITY']]);
+  assert.deepEqual(w.chain.counts, atUnlock, 'unlocking connects, signs and sends nothing');
+  assert.equal(walletPrompts(w.seller), atUnlockPrompts);
+  await w.seller.command({ type: 'wallet.connect' });
+  const before = { ...w.chain.counts }, prompts = walletPrompts(w.seller);
+  for (const command of [...['approve', 'fund', 'refund'].map(action => ({ type: 'review.prepare', action, tradeId })),
+    { type: 'review.prepare', action: 'release', tradeId, fiatReceiptConfirmed: true }, { type: 'trade.resume', tradeId }]) {
+    const result = await w.seller.command(command, false);
+    assert.equal(result.code, command.type === 'trade.resume' ? 'RESUMPTION_UNAVAILABLE' : 'TRADE_NOT_FOUND', command.action ?? command.type);
     assert.equal(result.snapshot.review, null);
   }
-  assert.deepEqual(w.chain.counts, before, 'no wallet connect, signature or send');
-  assert.equal(walletPrompts(w.seller), prompts);
+  assert.deepEqual(w.chain.counts, before, 'no wallet signature or send');
+  assert.equal(walletPrompts(w.seller), prompts, 'no wallet prompt of any kind');
 });
