@@ -9,11 +9,22 @@ import { scanBuild, SYNTHETIC_MARKERS, PUBLIC_DEMO_ENTRY, PUBLIC_DEMO_FORMAT } f
 import { buildOfflineContentPolicy } from '../../../packages/security/src/content-policy.ts';
 
 const MIT = 'Permission is hereby granted, free of charge';
-async function fixture({ js = 'export const app = 1;\n', graphModules = [] } = {}) {
+/** The exact policy files the real offline build emits (static-build-plugin.mjs), for `delivery` meta or header. */
+function offlineFiles(delivery = 'meta') {
+  const policy = buildOfflineContentPolicy({ version: 1, releaseId: 'local-development', delivery });
+  const header = buildOfflineContentPolicy({ version: 1, releaseId: 'local-development', delivery: 'header' });
+  const meta = delivery === 'meta' ? `<meta http-equiv="Content-Security-Policy" content="${policy.csp}">` : '';
+  return {
+    'index.html': `<!doctype html><html><head>${meta}<script type="module" src="./assets/index-a.js"></script></head><body></body></html>`,
+    'content-policy.json': JSON.stringify({ ...policy, releaseAcceptance: false, ReleaseEnabled: 0 }, null, 2) + '\n',
+    '_headers': '/*\n' + Object.entries(header.headers).map(([name, value]) => `  ${name}: ${value}`).join('\n') + '\n',
+  };
+}
+async function fixture({ js = 'export const app = 1;\n', graphModules = [], delivery = 'meta' } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'p2p-scan-build-'));
   await mkdir(join(dir, 'assets'));
   const files = {
-    'index.html': '<!doctype html><html><head><script type="module" src="./assets/index-a.js"></script></head><body></body></html>',
+    ...offlineFiles(delivery),
     'assets/index-a.js': js,
     'assets/vault.worker-a.js': 'export {};\n',
     'third-party-licenses.json': JSON.stringify(['react', 'react-dom', 'scheduler'].map(name => ({ name, identifier: 'MIT', text: MIT }))),
@@ -60,8 +71,7 @@ test('public Pages demo requires its own profile and keeps offline permissions a
   const flags = { syntheticDemo: true, publicDemo: true };
   const manifest = { format: PUBLIC_DEMO_FORMAT, profile: 'pages-demo', ReleaseEnabled: 0, simulatedFunds: true, walletConnections: false };
   const policy = { ...buildOfflineContentPolicy({ version: 1, releaseId: 'local-development', delivery: 'meta' }), ReleaseEnabled: 0, releaseAcceptance: false };
-  const html = (await readFile(join(directory, 'index.html'), 'utf8')).replace('<head>', `<head><meta http-equiv="Content-Security-Policy" content="${policy.csp}">`);
-  await writeFile(join(directory, 'index.html'), html);
+  const html = await readFile(join(directory, 'index.html'), 'utf8');
   await writeFile(join(directory, 'public-demo.json'), JSON.stringify(manifest));
   await writeFile(join(directory, 'content-policy.json'), JSON.stringify(policy));
   assert.equal((await scanBuild(directory, flags)).publicDemo, true);
@@ -86,6 +96,137 @@ test('public Pages demo requires its own profile and keeps offline permissions a
   await writeFile(join(directory, 'index.html'), html);
   await rm(join(directory, 'public-demo.json'));
   await assert.rejects(scanBuild(directory, flags), /PUBLIC_DEMO_POLICY_MISMATCH/);
+});
+
+const OFFLINE_PROFILES = [
+  { name: 'default', options: {}, js: '', graphModules: [], code: /^OFFLINE_POLICY_MISMATCH$/, release: /^OFFLINE_RELEASE_ENABLED$/ },
+  { name: 'demo', options: { syntheticDemo: true }, js: `export const s = ${JSON.stringify(SYNTHETIC_MARKERS[0])};\n`, graphModules: [], code: /^OFFLINE_POLICY_MISMATCH$/, release: /^OFFLINE_RELEASE_ENABLED$/ },
+  { name: 'testnet', options: { testnet: true }, js: 'export const n = "p2p-offramp/testnet-trust/v2";\n', graphModules: [], code: /^OFFLINE_POLICY_MISMATCH$/, release: /^OFFLINE_RELEASE_ENABLED$/ },
+  { name: 'pages-demo', options: { syntheticDemo: true, publicDemo: true }, js: '', graphModules: [{ path: PUBLIC_DEMO_ENTRY, sha256: '0'.repeat(64) }], code: /^PUBLIC_DEMO_POLICY_MISMATCH$/, release: /^OFFLINE_RELEASE_ENABLED$/ },
+];
+/** Each `change` maps the conforming files of one artifact to the replaced ones; null removes a file. */
+async function offlineArtifact(t, profile, { js = '', delivery = 'meta', change = () => ({}) } = {}) {
+  const dir = await fixture({ js: 'export const app = {ReleaseEnabled:0};\n' + profile.js + js, graphModules: profile.graphModules, delivery });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  if (profile.options.publicDemo) await writeFile(join(dir, 'public-demo.json'), JSON.stringify({ format: PUBLIC_DEMO_FORMAT, profile: 'pages-demo', ReleaseEnabled: 0, simulatedFunds: true, walletConnections: false }));
+  for (const [path, contents] of Object.entries(change(offlineFiles(delivery)))) {
+    if (contents === null) await rm(join(dir, path)); else await writeFile(join(dir, path), contents);
+  }
+  return dir;
+}
+
+test('scanBuild: default, demo, testnet and Pages artifacts require the exact offline policy document, headers and document CSP', async t => {
+  const document = mutate => files => { const policy = JSON.parse(files['content-policy.json']); mutate(policy); return { 'content-policy.json': JSON.stringify(policy) }; };
+  const html = mutate => files => ({ 'index.html': mutate(files['index.html'], /<meta http-equiv[^>]*>/.exec(files['index.html'])[0]) });
+  const headers = mutate => files => ({ _headers: mutate(files._headers) });
+  const wide = text => text.replace("connect-src 'none'", 'connect-src *');
+  const cases = {
+    'missing policy document': () => ({ 'content-policy.json': null }),
+    'malformed policy document': () => ({ 'content-policy.json': '{"ReleaseEnabled":0' }),
+    'null policy document': () => ({ 'content-policy.json': 'null' }),
+    'array policy document': () => ({ 'content-policy.json': '[]' }),
+    'policy without manifest': document(policy => { delete policy.manifest; }),
+    'policy with unknown delivery': document(policy => { policy.manifest.delivery = 'none'; }),
+    'policy with prototype delivery': document(policy => { policy.manifest.delivery = 'constructor'; }),
+    'policy ReleaseEnabled 1': document(policy => { policy.ReleaseEnabled = 1; }),
+    'policy ReleaseEnabled as text': document(policy => { policy.ReleaseEnabled = '0'; }),
+    'policy without ReleaseEnabled': document(policy => { delete policy.ReleaseEnabled; }),
+    'policy releaseAcceptance true': document(policy => { policy.releaseAcceptance = true; }),
+    'policy extra origin': document(policy => { policy.manifest.connectOrigins = ['https://rpc.invalid']; }),
+    'policy other release': document(policy => { policy.manifest.releaseId = 'v1'; }),
+    'policy claims framing protection': document(policy => { policy.manifest.framingProtected = true; }),
+    'policy unknown key': document(policy => { policy.extra = 1; }),
+    'policy without notices': document(policy => { policy.notices = []; }),
+    'policy wildcard connect-src': document(policy => { policy.csp = wide(policy.csp); }),
+    'policy, meta and headers wildcard together': files => Object.fromEntries(Object.entries(files).map(([path, text]) => [path, text.replaceAll("connect-src 'none'", 'connect-src *')])),
+    'missing _headers': () => ({ _headers: null }),
+    'empty _headers': headers(() => ''),
+    'wildcard _headers': headers(wide),
+    'extra header': headers(text => text + '  Access-Control-Allow-Origin: *\n'),
+    'extra route': headers(text => text + '/assets/*\n  Content-Security-Policy: default-src *\n'),
+    'narrower route': headers(text => text.replace('/*', '/index.html')),
+    'missing Referrer-Policy': headers(text => text.replace(/^ {2}Referrer-Policy.*\n/m, '')),
+    'missing document CSP': html((text, meta) => text.replace(meta, '')),
+    'wildcard document CSP': html(wide),
+    'second document CSP': html((text, meta) => text.replace(meta, meta + meta)),
+    'second CSP in other quoting': html((text, meta) => text.replace('</head>', "<META HTTP-EQUIV=content-security-policy content='default-src *'></head>")),
+    'document CSP after the script': html((text, meta) => text.replace(meta, '').replace('</head>', meta + '</head>')),
+    'document CSP after a stylesheet': html((text, meta) => text.replace(meta, '<link rel="stylesheet" href="./assets/a.css">' + meta)),
+    'document CSP after an image': html((text, meta) => text.replace(meta, '<img src="./assets/a.png">' + meta)),
+    'document CSP inside a comment': html((text, meta) => text.replace(meta, `<!-- ${meta} -->`)),
+    'document CSP inside a template': html((text, meta) => text.replace(meta, `<template>${meta}</template>`)),
+    'document CSP inside an attribute': html((text, meta) => text.replace('<html><head>', `<html title='`).replace(meta, meta + `'><head>`)),
+    'second page without a CSP': () => ({ 'other.html': '<!doctype html><script type="module" src="./assets/index-a.js"></script>' }),
+    'header-delivery document in a meta artifact': () => ({ 'content-policy.json': offlineFiles('header')['content-policy.json'] }),
+  };
+  for (const profile of OFFLINE_PROFILES) {
+    const accepted = await scanBuild(await offlineArtifact(t, profile), profile.options);
+    assert.equal(accepted.ReleaseEnabled, 0, profile.name);
+    for (const [name, change] of Object.entries(cases)) {
+      const dir = await offlineArtifact(t, profile, { change });
+      await writeFile(join(dir, 'assets/a.css'), ''); await writeFile(join(dir, 'assets/a.png'), '');
+      await assert.rejects(scanBuild(dir, profile.options), { message: profile.code }, `${profile.name}: ${name}`);
+    }
+  }
+});
+
+test('scanBuild: only the default artifact may use header delivery, and then its document carries no CSP meta', async t => {
+  const [ordinary, ...others] = OFFLINE_PROFILES;
+  assert.equal((await scanBuild(await offlineArtifact(t, ordinary, { delivery: 'header' }))).ReleaseEnabled, 0);
+  const withMeta = await offlineArtifact(t, ordinary, { delivery: 'header', change: () => ({ 'index.html': offlineFiles('meta')['index.html'] }) });
+  await assert.rejects(scanBuild(withMeta), { message: ordinary.code });
+  const withoutHeaders = await offlineArtifact(t, ordinary, { delivery: 'header', change: () => ({ _headers: null }) });
+  await assert.rejects(scanBuild(withoutHeaders), { message: ordinary.code });
+  for (const profile of others) await assert.rejects(scanBuild(await offlineArtifact(t, profile, { delivery: 'header' }), profile.options), { message: profile.code }, profile.name);
+});
+
+test('scanBuild: every stated JavaScript ReleaseEnabled value in an offline artifact is the literal 0', async t => {
+  for (const profile of OFFLINE_PROFILES) {
+    const accepted = 'export const c = {"ReleaseEnabled": 0, v: 1}; export const d = x => x.ReleaseEnabled !== 0 || x.ReleaseEnabled === 1 || x.ReleaseEnabled <= 1 || x.ReleaseEnabled >= 1 || x.ReleaseEnabled && 1; export const k = [`ReleaseEnabled`, 1];\n';
+    assert.equal((await scanBuild(await offlineArtifact(t, profile, { js: accepted }), profile.options)).ReleaseEnabled, 0, profile.name);
+    for (const js of ['{ReleaseEnabled:1}', '{"ReleaseEnabled":1}', "{'ReleaseEnabled' : 1}", '{[`ReleaseEnabled`]:1}', '{ReleaseEnabled:!0}', '{ReleaseEnabled:true}', '{ReleaseEnabled:01}',
+      '{ReleaseEnabled:0 || 1}', '{ReleaseEnabled:0+1}', '{ReleaseEnabled:x}', '{ReleaseEnabled:"0"}', 'JSON.parse("{\\"ReleaseEnabled\\":1}")', '(y.ReleaseEnabled=1)',
+      '(y.ReleaseEnabled||=1)', '(y.ReleaseEnabled??=1)', '(y.ReleaseEnabled&&=1)', '(y.ReleaseEnabled+=1)', '(y.ReleaseEnabled|=1)', '(y.ReleaseEnabled**=2)', '(y.ReleaseEnabled>>>=1)', '(y["ReleaseEnabled"]||=1)'])
+      await assert.rejects(scanBuild(await offlineArtifact(t, profile, { js: `export const bad = ${js};\n` }), profile.options), { message: profile.release }, `${profile.name}: ${js}`);
+  }
+});
+
+test('buildWeb(pages-demo): the emitted public artifact is refused once its offline CSP or ReleaseEnabled 0 is weakened', { timeout: 300_000 }, async t => {
+  const { buildWeb } = await import('./build.mjs');
+  const { CDL_HOME_LINK, CDL_HOME_URL } = await import('./cdl-brand-policy.mjs');
+  const { readdir } = await import('node:fs/promises');
+  const temporary = await mkdtemp(join(tmpdir(), 'p2p-pages-demo-policy-'));
+  t.after(() => rm(temporary, { recursive: true, force: true }));
+  const outDir = join(temporary, 'built'), flags = { syntheticDemo: true, publicDemo: true };
+  assert.equal((await buildWeb({ delivery: 'pages-demo', outDir })).ReleaseEnabled, 0);
+  assert.equal((await readFile(join(outDir, 'index.html'), 'utf8')).split(CDL_HOME_LINK).length, 2, 'the one documented external link');
+  const assets = await readdir(join(outDir, 'assets'));
+  const chunks = await Promise.all(assets.filter(name => name.endsWith('.js')).map(async name => [`assets/${name}`, await readFile(join(outDir, 'assets', name), 'utf8')]));
+  const script = chunks.find(([, text]) => text.includes('ReleaseEnabled:0'))?.[0];
+  assert.ok(script, 'the emitted JavaScript states ReleaseEnabled');
+  /** A copy of the real artifact with one file rewritten. */
+  const weakened = async (path, rewrite) => {
+    const dir = await mkdtemp(join(temporary, 'weakened-'));
+    await cp(outDir, dir, { recursive: true });
+    const text = await readFile(join(dir, path), 'utf8'), changed = rewrite(text);
+    assert.notEqual(changed, text, path);
+    await writeFile(join(dir, path), changed);
+    return dir;
+  };
+  const wide = text => text.replace("connect-src 'none'", 'connect-src *');
+  const enabled = text => text.replace('"ReleaseEnabled": 0', '"ReleaseEnabled": 1');
+  for (const [path, rewrite, message] of [
+    ['index.html', wide, 'PUBLIC_DEMO_POLICY_MISMATCH'],
+    ['index.html', text => text.replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/, ''), 'PUBLIC_DEMO_POLICY_MISMATCH'],
+    ['content-policy.json', wide, 'PUBLIC_DEMO_POLICY_MISMATCH'],
+    ['_headers', wide, 'PUBLIC_DEMO_POLICY_MISMATCH'],
+    ['content-policy.json', enabled, 'PUBLIC_DEMO_POLICY_MISMATCH'],
+    ['public-demo.json', enabled, 'PUBLIC_DEMO_POLICY_MISMATCH'],
+    [script, text => text.replace('ReleaseEnabled:0', 'ReleaseEnabled:1'), 'OFFLINE_RELEASE_ENABLED'],
+    // The link exception covers that exact element once: not another target, and not a second copy.
+    ['index.html', text => text.replace(CDL_HOME_URL, 'https://example.invalid/'), 'ARTIFACT_POLICY: index.html'],
+    ['index.html', text => text.replace(CDL_HOME_LINK, () => CDL_HOME_LINK + CDL_HOME_LINK), 'ARTIFACT_POLICY: index.html'],
+  ]) await assert.rejects(scanBuild(await weakened(path, rewrite), flags), { message }, `${path} ${message}`);
 });
 
 test('scanBuild records portable paths and refuses unsupported filesystem entries', async t => {
@@ -119,7 +260,7 @@ test('a copied Pages directory must match the independently retained build evide
   const cli = fileURLToPath(new URL('../../../scripts/verify-web-artifact.mjs', import.meta.url));
   const verify = (expected = reference) => execFileSync(process.execPath, [cli, candidate, expected], { encoding: 'utf8', stdio: 'pipe' });
 
-  assert.equal(JSON.parse(verify()).verifiedAssets, 6);
+  assert.equal(JSON.parse(verify()).verifiedAssets, 8);
   assert.throws(() => verify(source), /INVALID_LOCAL_BUILD_EVIDENCE/);
   assert.throws(() => verify(join(candidate, evidenceName)), /INDEPENDENT_EVIDENCE_REQUIRED/);
   const sharedCopy = join(temporary, 'shared-inode.json');

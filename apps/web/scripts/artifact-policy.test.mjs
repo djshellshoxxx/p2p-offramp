@@ -10,13 +10,17 @@ import { assertModuleAdmitted, staticBuildPlugin } from './static-build-plugin.m
 import { isOptionalPackagePath } from '../../../scripts/lib/optional-packages.mjs';
 import { resolve } from 'node:path';
 import { scanBuild } from './build.mjs';
+import { buildOfflineContentPolicy } from '../../../packages/security/src/content-policy.ts';
 
 async function syntheticBuild(t, payload, payloadPath = 'assets/payload.bin') {
   const directory = await mkdtemp(join(tmpdir(), 'p2p-artifact-bytes-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   await mkdir(join(directory, 'assets'));
+  const [policy, header] = ['meta', 'header'].map(delivery => buildOfflineContentPolicy({ version: 1, releaseId: 'local-development', delivery }));
   const files = {
-    'index.html': '<!doctype html><script type="module" src="./assets/main.js"></script>',
+    'index.html': `<!doctype html><meta http-equiv="Content-Security-Policy" content="${policy.csp}"><script type="module" src="./assets/main.js"></script>`,
+    'content-policy.json': JSON.stringify({ ...policy, releaseAcceptance: false, ReleaseEnabled: 0 }),
+    '_headers': '/*\n' + Object.entries(header.headers).map(([name, value]) => `  ${name}: ${value}\n`).join(''),
     'assets/main.js': 'export const fixture = true;\n',
     'assets/vault.worker-fixture.js': 'export {};\n',
     'core-graph-document.json': '{"version":1,"modules":[]}\n',

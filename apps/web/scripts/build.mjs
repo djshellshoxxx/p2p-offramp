@@ -3,6 +3,7 @@ import { build } from 'vite';
 import { readdir, readFile, lstat, realpath, writeFile } from 'node:fs/promises';
 import { resolve, relative, sep, isAbsolute, dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
 import { inspectArtifactFiles, safeArtifactPath } from './artifact-policy.mjs';
 import { loadTestnetTrust, TESTNET_TRUST_FORMAT_PREFIX } from './testnet-trust.mjs';
@@ -96,6 +97,30 @@ function checkSolanaLocalnetArtifact(files, graphPaths, rpcOrigin) {
   }
   return { rpcOrigin, testFundsOnly: true, connectOrigins: [rpcOrigin] };
 }
+/** Only inert, attribute-restricted markup may precede the document CSP, so nothing can load before it, hide it or move it out of head. */
+const BEFORE_DOCUMENT_POLICY = /^<!doctype html>\s*(?:<html(?:\s+(?:lang|dir)="[A-Za-z-]*")*>\s*)?(?:<head>\s*)?(?:<meta charset="utf-8">\s*)?$/i;
+/** Any stated or assigned (also compound-assigned) ReleaseEnabled value, under a plain, quoted, escaped or computed key, other than the bare literal 0. */
+const RELEASE_ENABLED_NOT_ZERO = /\bReleaseEnabled(?:\\*["'`])?\s*\]?\s*(?::|(?:\*\*|&&|\|\||\?\?|<<|>>>?|[-+*/%&|^])?=(?!=))(?!\s*0\s*[,;})])/;
+/**
+ * Every non-localnet artifact: content-policy.json, _headers and each HTML document must carry exactly the offline policy
+ * that static-build-plugin.mjs emits, and no script may state another ReleaseEnabled value. Only the default profile has a
+ * header-delivery build; its document then carries no CSP meta. The public demo keeps its own policy error code.
+ */
+function checkOfflineArtifact(files, { metaOnly, code }) {
+  const offline = delivery => buildOfflineContentPolicy({ version: 1, releaseId: 'local-development', delivery });
+  let policy;
+  try { policy = JSON.parse(files['content-policy.json'] ?? 'null'); } catch { throw new Error(code); }
+  const delivery = !metaOnly && policy?.manifest?.delivery === 'header' ? 'header' : 'meta', expected = offline(delivery);
+  if (!isDeepStrictEqual(policy, JSON.parse(JSON.stringify({ ...expected, releaseAcceptance: false, ReleaseEnabled: 0 })))) throw new Error(code);
+  if (files._headers !== '/*\n' + Object.entries(offline('header').headers).map(([name, value]) => `  ${name}: ${value}\n`).join('')) throw new Error(code);
+  const documents = Object.keys(files).filter(path => /\.x?html?$/i.test(path)).map(path => files[path]);
+  if (files['index.html'] === undefined || !documents.every(text => {
+    if (delivery === 'header') return !/http-equiv/i.test(text);
+    const parts = text.split(`<meta http-equiv="Content-Security-Policy" content="${expected.csp}">`);
+    return parts.length === 2 && BEFORE_DOCUMENT_POLICY.test(parts[0]) && !/http-equiv/i.test(parts[1]);
+  })) throw new Error(code);
+  if (Object.entries(files).some(([path, text]) => /\.[cm]?js$/i.test(path) && RELEASE_ENABLED_NOT_ZERO.test(text))) throw new Error('OFFLINE_RELEASE_ENABLED');
+}
 /**
  * `localnet` ({ relayOrigin }) is passed only for the library-only localnet artifact. Every other scan refuses any localnet
  * marker, module, `ws://` string or localnet policy, so default/demo/testnet artifacts cannot carry localnet data.
@@ -135,12 +160,13 @@ export async function scanBuild(directory, { syntheticDemo = false, publicDemo =
   });
   if (graphPaths.some(path => /(?:^|\/)packages\/wallet\/src\/discovery/i.test(path) &&
       path !== 'packages/wallet/src/discovery.ts')) throw new Error('NON_CORE_MODULE');
-  const localnetPolicyDocument = (() => { try { return JSON.parse(files['content-policy.json'] ?? 'null')?.manifest?.profile === 'localnet'; } catch { return false; } })();
-  const containsLocalnet = localnetPolicyDocument || graphPaths.some(path => LOCALNET_GRAPH_MODULE.test(path) && !(solanaLocalnet && path.startsWith('node_modules/@noble/'))) ||
+  // A malformed document has no profile here; the profile's own policy check below refuses it.
+  const policyProfile = (() => { try { return JSON.parse(files['content-policy.json'] ?? 'null')?.manifest?.profile; } catch { return undefined; } })();
+  const containsLocalnet = policyProfile === 'localnet' || graphPaths.some(path => LOCALNET_GRAPH_MODULE.test(path) && !(solanaLocalnet && path.startsWith('node_modules/@noble/'))) ||
     Object.values(files).some(text => text.includes('ws://') || LOCALNET_MARKERS.some(marker => text.includes(marker)));
   if (containsLocalnet !== Boolean(localnet)) throw new Error(localnet ? 'LOCALNET_DATA_MISSING' : 'LOCALNET_DATA_IN_NON_LOCALNET_BUILD');
   const containsSolana = graphPaths.some(path => SOLANA_LOCALNET_GRAPH_MODULE.test(path)) ||
-    Object.values(files).some(value => SOLANA_LOCALNET_MARKERS.some(marker => value.includes(marker))) || JSON.parse(files['content-policy.json'] ?? 'null')?.manifest?.profile === 'solana-localnet';
+    Object.values(files).some(value => SOLANA_LOCALNET_MARKERS.some(marker => value.includes(marker))) || policyProfile === 'solana-localnet';
   if (containsSolana !== Boolean(solanaLocalnet)) throw new Error(solanaLocalnet ? 'SOLANA_LOCALNET_DATA_MISSING' : 'SOLANA_DATA_IN_NON_SOLANA_BUILD');
   if (!workers[0].path.startsWith(solanaLocalnet ? 'assets/solana-localnet.worker-' : localnet ? 'assets/localnet.worker-' : 'assets/vault.worker-')) throw new Error('WORKER_PROFILE_MISMATCH');
   const localnetEvidence = localnet ? checkLocalnetArtifact(files, graphPaths, localnet.relayOrigin) : null;
@@ -154,14 +180,8 @@ export async function scanBuild(directory, { syntheticDemo = false, publicDemo =
   if ((publicPresentation || publicManifest !== undefined) !== publicDemo) throw new Error(publicDemo ? 'PUBLIC_DEMO_DATA_MISSING' : 'PUBLIC_DEMO_IN_OTHER_BUILD');
   if (publicDemo) {
     const manifest = JSON.parse(publicManifest ?? 'null');
-    const policy = JSON.parse(files['content-policy.json'] ?? 'null');
-    const expectedPolicy = buildOfflineContentPolicy({ version: 1, releaseId: 'local-development', delivery: 'meta' });
-    const documentPolicies = [...(files['index.html'] ?? '').matchAll(/<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]*)"/gi)].map(match => decodeAttribute(match[1]));
     if (!publicPresentation || manifest?.format !== PUBLIC_DEMO_FORMAT || manifest.profile !== 'pages-demo' ||
-        manifest.ReleaseEnabled !== 0 || manifest.simulatedFunds !== true || manifest.walletConnections !== false ||
-        policy?.ReleaseEnabled !== 0 || policy.releaseAcceptance !== false ||
-        JSON.stringify(policy.manifest?.connectOrigins) !== '[]' || policy.csp !== expectedPolicy.csp ||
-        documentPolicies.length !== 1 || documentPolicies[0] !== expectedPolicy.csp) throw new Error('PUBLIC_DEMO_POLICY_MISMATCH');
+        manifest.ReleaseEnabled !== 0 || manifest.simulatedFunds !== true || manifest.walletConnections !== false) throw new Error('PUBLIC_DEMO_POLICY_MISMATCH');
   }
   // The testnet registry source and its embedded trust bundle belong to the testnet build only, and must be there.
   const testnetModules = ['core-graph-document.json', 'core-graph-worker.json']
@@ -169,6 +189,8 @@ export async function scanBuild(directory, { syntheticDemo = false, publicDemo =
   // Any bundle version (the current one or a refused legacy one) counts as testnet trust data.
   const containsTestnet = testnetModules || Object.values(files).some(text => text.includes(TESTNET_TRUST_FORMAT_PREFIX));
   if (containsTestnet !== testnet) throw new Error(testnet ? 'TESTNET_TRUST_DATA_MISSING' : 'TESTNET_DATA_IN_NON_TESTNET_BUILD');
+  // Last, so a foreign-profile artifact keeps its specific refusal code.
+  if (!localnet && !solanaLocalnet) checkOfflineArtifact(files, { metaOnly: syntheticDemo || testnet, code: publicDemo ? 'PUBLIC_DEMO_POLICY_MISMATCH' : 'OFFLINE_POLICY_MISMATCH' });
   return { version: 1, ReleaseEnabled: 0, syntheticDemo, publicDemo, testnet, signedRelease: false, releaseAcceptance: false, framingAttestation: false, inspection, assets,
     ...(localnetEvidence ? { localnet: localnetEvidence } : {}), ...(solanaEvidence ? { solanaLocalnet: solanaEvidence } : {}), ...(qr ? { qr } : {}) };
 }

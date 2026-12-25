@@ -4,11 +4,13 @@ import { parseSolanaLocalnetConfig, solanaLocalnetConfigDocument, parseSolanaRpc
 import { buildSolanaLocalnetContentPolicy, buildOfflineContentPolicy } from '../../../packages/security/src/content-policy.ts';
 import { assertModuleAdmitted } from '../scripts/static-build-plugin.mjs';
 import { inspectApplicationSource } from '../scripts/artifact-policy.mjs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildWeb, scanBuild } from '../scripts/build.mjs';
 import { createViteConfig } from '../vite.config.ts';
+import { RegistryService } from '../../../packages/domain/index.ts';
+import { decodeBase64url } from '../../../packages/schemas/index.ts';
 
 import { GENESIS, rpcUrl, configOption } from './solana-localnet-support.mjs';
 test('Solana profile pins one local native network and exact registry bytes; policies are explicit', async () => {
@@ -29,6 +31,33 @@ test('Solana profile refuses nonlocal, SPL, multiple deployment and mutable prog
     n => { n.assets.push({ ...n.assets[0], id: 'spl', kind: 'spl', address: n.deployments[0].address }); }]) {
     await assert.rejects(parseSolanaLocalnetConfig(solanaLocalnetConfigDocument(configOption(mutate))));
   }
+});
+// Public cluster genesis hashes as published at https://docs.anza.xyz/clusters/available.
+const PUBLIC_GENESIS = {
+  'mainnet-beta': '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d',
+  devnet: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
+  testnet: '4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY',
+};
+const withGenesis = hash => configOption(network => { network.genesisHash = hash; network.chainIdentity = hash; });
+test('a loopback registry naming a public cluster genesis is refused by the profile, not by the registry schema', async () => {
+  for (const [cluster, hash] of Object.entries(PUBLIC_GENESIS)) {
+    const document = solanaLocalnetConfigDocument(withGenesis(hash));
+    // The registry itself stays valid: historical and recovery records are parsed by the same service.
+    const loaded = await new RegistryService().load(decodeBase64url(document.registry, 1, 65536), document.registrySha256);
+    assert.equal(loaded.ok, true, cluster);
+    await assert.rejects(parseSolanaLocalnetConfig(document), /^Error: SOLANA_LOCALNET_CONFIG_INVALID$/, cluster);
+  }
+});
+test('a public cluster genesis stops the Solana build before any artifact is written', async () => {
+  const temporary = await mkdtemp(join(tmpdir(), 'p2p-solana-public-genesis-test-'));
+  try {
+    for (const [cluster, hash] of Object.entries(PUBLIC_GENESIS)) {
+      const outDir = join(temporary, cluster);
+      await assert.rejects(buildWeb({ delivery: 'solana-localnet', outDir, solanaLocalnet: withGenesis(hash) }),
+        /^Error: SOLANA_LOCALNET_CONFIG_INVALID$/, cluster);
+      await assert.rejects(stat(outDir), { code: 'ENOENT' }, cluster);
+    }
+  } finally { await rm(temporary, { recursive: true, force: true }); }
 });
 test('RPC configuration is a literal IPv4 loopback origin, canonical root URL and explicit port', () => {
   assert.equal(parseSolanaRpcUrl(rpcUrl).origin, 'http://127.0.0.1:18999');
