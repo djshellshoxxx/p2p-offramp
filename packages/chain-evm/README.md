@@ -6,6 +6,7 @@
 - `read(binding, request, expectation)` returns both a `ChainObservation` and decoded immutable escrow fields. `readValidated` returns just the observation for the existing authority reducer. Without an explicit layout policy, the six-word `escrows(bytes32)` getter remains pinned to the legacy local basic escrow interface. `binding.tradeId` is the 64 lowercase hex EIP-712 terms digest without `0x`.
 - `receipt(binding, expectedTransaction, signal?)` checks the exact expected transaction hash, sender, destination, optional nonce, calldata and principal against native transaction and receipt responses. The trusted preparation layer must bind that expected calldata to the requested action and accepted terms. A receipt alone does not establish escrow state; call `read` to check the actual stored trade.
 - `credit(binding, recipient, token, signal?)` reads `pendingWithdrawals(recipient, token)` of a canonical deployment and needs no transaction hash. `token` is the zero address for the native asset. It returns `{recipient, token, assetId, aggregateCredit, anchor}`. See "Recipient credit" below.
+- `withdrawal({networkId, deploymentId, hash, recipient, token}, signal?)` proves one finalized direct `withdraw(recipient, token)` call from its own receipt and event. It reads no credit and no balance, because neither can prove a withdrawal. It returns `{scope: 'recipient-asset-bucket', transactionHash, caller, recipient, token, amount, feeWei, blockHash, height, anchor}`. The amount is the whole bucket and is never attributed to a trade.
 
 Expectations use canonical lowercase EVM addresses, decimal base-unit strings and `expirySeconds`. Transactions use canonical even hex calldata and decimal `value`. Registry entries remain the source for permitted assets, genesis, runtime identity and finalized policy. Absent slots must be all zero. Existing slots must match every expected immutable field.
 
@@ -58,7 +59,7 @@ What it does not establish:
 
 ### Receipts below the anchor (parent-hash walk)
 
-`receipt()` and `settlement()` bind a receipt's block to `H`:
+`receipt()`, `settlement()` and `withdrawal()` bind a receipt's block to `H`:
 
 - At height `N` the header must equal `H`, otherwise the read fails with `INTEGRITY_FAILURE`.
 - Below `N` the reader starts from the `parentHash` in the finalized header response that named `H`, and reads one header per height with `eth_getBlockByNumber`, down to the receipt's height. Each header must have the hash its child names. A null, malformed, mislabelled or mismatched header fails with `INTEGRITY_FAILURE`; a refused request fails with `UNAVAILABLE`. A backend on a short fork can no longer make its own receipt, transaction and header at an older height look final.

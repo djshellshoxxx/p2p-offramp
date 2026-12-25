@@ -400,6 +400,9 @@ test('a finalized reverted exit of a still-funded trade is a conflict, never an 
   await refuses((await funded()).settlement(RELEASE), 'UNAVAILABLE', 'finalized success against a funded read');
   const pending = await funded(chain => { chain.blocks['0x11'] = { number: '0x11', hash: L, parentHash: H, timestamp: '0xa01' }; Object.assign(chain.txs[RELEASE], { block: '0x11', status: '0x0', logs: [] }); });
   await refuses(pending.settlement(RELEASE), 'UNAVAILABLE', 'a revert that is not finalized');
+  // A block that lost a reorganization above the finalized head is ordinary uncertainty, as it is for verify-withdrawal.
+  const lostBlock = await funded(chain => { chain.blocks['0x11'] = { number: '0x11', hash: L, parentHash: H, timestamp: '0xa01' }; Object.assign(chain.txs[RELEASE], { block: '0x11', blockHash: B3, status: '0x0', logs: [] }); });
+  await refuses(lostBlock.settlement(RELEASE), 'UNAVAILABLE', 'an unfinalized exit in a block that is no longer canonical');
   // Only a call to this escrow for this trade can explain it.
   await refuses((await reverted(RELEASE, SELLER, 'release', '0x3', SECOND)).settlement(RELEASE), 'INTEGRITY_FAILURE', 'another trade');
   await refuses((await funded()).settlement(WITHDRAW), 'INTEGRITY_FAILURE', 'withdrawal hash');
