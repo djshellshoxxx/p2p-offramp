@@ -4,11 +4,11 @@
 
 [Explore Circuit Drift Labs](https://djshellshoxxx.github.io/circuitdriftlabs/) · [Project index](https://djshellshoxxx.github.io/circuitdriftlabs/#projects)
 
-**[Interactive demo](https://djshellshoxxx.github.io/p2p-offramp/)** — try a simulated trade,
+**Interactive demo (not published)** — the demo build lets you try a simulated trade,
 including seller receipt confirmation and a timeout refund, then explore the real encrypted
-local workspace. No wallet or real funds are involved. A demo build profile exists, but publication
+local workspace. No wallet or real funds are involved. Publication
 is not enabled and needs explicit owner authorization. See the [public demo guide](docs/PUBLIC_DEMO.md)
-for the explicit demo-only deployment profile and verification steps.
+for the explicit demo-only deployment profile, the intended address and verification steps.
 
 Start with the [User Guide](docs/wiki-source/User-Guide.md) or [Developer Guide](docs/wiki-source/Developer-Guide.md).
 For the current development candidate, see the [pinned inventory and completion plan](docs/engineering/CORE_INTEGRATION_20261220.md).

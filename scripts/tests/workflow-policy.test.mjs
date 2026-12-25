@@ -62,6 +62,7 @@ function parseYaml(source) {
         continue;
       }
       const [, key, rest = ''] = /^([A-Za-z0-9_.-]+):(?: +(.*))?$/.exec(line.text) ?? fail('mapping entry');
+      if (key === '__proto__') fail('reserved key');
       if (Object.hasOwn(out, key)) fail(`duplicate key ${key}`);
       const value = uncomment(rest);
       at++;
@@ -291,7 +292,7 @@ test('the Pages workflow only checks, on pull requests and on demand', () => {
 });
 
 test('YAML outside the understood subset is refused rather than read loosely', () => {
-  for (const source of ['jobs: &shared\n  a: 1', 'jobs: { a: 1 }', 'a: 1\na: 2', 'a:\n\tb: 1', 'a: one\n  two', 'a: >\n  folded', '"a": 1', 'a:\n- b', '---\na: 1', 'a: "x\\n"'])
+  for (const source of ['jobs: &shared\n  a: 1', 'jobs: { a: 1 }', 'a: 1\na: 2', 'a:\n\tb: 1', 'a: one\n  two', 'a: >\n  folded', '"a": 1', 'a:\n- b', '---\na: 1', 'a: "x\\n"', 'jobs:\n  __proto__:\n    a: 1'])
     assert.throws(() => parseYaml(source), /UNSUPPORTED_YAML/, JSON.stringify(source));
 });
 
@@ -308,6 +309,19 @@ test('the container build cannot be skipped and still report success', () => {
   assert.ok(!('if' in job) && !('needs' in job));
   const build = job.steps.find((step) => /^docker build /.test(step.run ?? ''));
   assert.ok(build && !('if' in build), 'the image build step must run unconditionally');
+  // A build that swallows its own failure, or a qualification step that is switched off, would still report success.
+  assert.equal(build.run, 'docker build --progress=plain -f .devcontainer/Dockerfile -t p2p-offramp-lab:ci .devcontainer');
+  assert.ok(doc.on.pull_request && 'workflow_dispatch' in doc.on, 'pull requests and manual runs must still build the container');
+  const conditional = job.steps.filter((step) => 'if' in step).map((step) => [step.name, step.if]);
+  assert.deepEqual(conditional, [
+    ['Emit bounded foundation lab failure summary', "failure() && steps.lab-run.outputs.work_dir != ''"],
+    ['Clean up isolated lab workspace', "always() && steps.lab-run.outputs.work_dir != ''"],
+  ], 'only the failure summary and the cleanup may be conditional');
+  assert.deepEqual(job.steps.map((step) => step.name), [
+    'Checkout repository', 'Build devcontainer image', 'Verify non-root container environment and pinned toolchain',
+    'Run foundation lab inside devcontainer', 'Verify generated foundation lab evidence',
+    'Emit bounded foundation lab failure summary', 'Clean up isolated lab workspace',
+  ]);
 });
 
 test('the pinned Node release is the devcontainer release', () => {
