@@ -115,6 +115,19 @@ test('successful calls and operations outside the closed list record nothing', a
   await services.dispose();
 });
 
+test('a failure code that the diagnostics list does not name is returned unchanged and records nothing', async () => {
+  const { diagnostics } = await configured(), port = new Port(), services = await begin(port, diagnostics);
+  // REKEY_REQUIRED is a runtime code, but the closed diagnostics list (a specified schema) does not name it.
+  port.code = 'REKEY_REQUIRED';
+  const result = await services.status();
+  assert.equal(result.ok, false); assert.equal(result.error.code, 'REKEY_REQUIRED');
+  assert.deepEqual(storage.writes, []); assert.deepEqual(stored(), []);
+  port.code = 'STORAGE_UNAVAILABLE';
+  assert.equal((await services.status()).ok, false);
+  assert.deepEqual(stored().map(brief), [['runtime', 'status', 'STORAGE_UNAVAILABLE', 'unknown', 'none']], 'recording still works afterwards');
+  await services.dispose();
+});
+
 test('a failed startup is recorded as init', async () => {
   const { diagnostics } = await configured();
   const result = await startAppServices({ createWorker: () => { throw Error('SECRET worker detail'); }, lifecycle: false, diagnostics });

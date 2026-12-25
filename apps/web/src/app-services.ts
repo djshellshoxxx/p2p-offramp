@@ -63,9 +63,11 @@ export type AppServicesOptions = AppRuntimeOptions & { readonly diagnostics?: Pi
 export async function startAppServices(options: AppServicesOptions = {}): Promise<AppResult<AppServices>> {
   const { diagnostics, ...runtimeOptions } = options;
   /** Diagnostics receive fixed labels and the typed failure code only, never the result, its input or error text.
-   * The library drops anything outside its closed lists. Operations without a listed name are not reported. */
+   * The library drops anything outside its closed lists. Operations without a listed name are not reported.
+   * A runtime code that the diagnostics list does not name (REKEY_REQUIRED) is refused there, so it is not recorded;
+   * the cast below only states that the library, not this caller, decides which codes it keeps. */
   const report = <R extends RuntimeResult<unknown>>(module: DiagnosticInput['module'], operation: DiagnosticInput['operation'], result: R): R => {
-    try { if (!result.ok) diagnostics?.record({ module, operation, errorCode: result.error.code, routeState: 'unknown', chainNamespace: 'none' }); }
+    try { if (!result.ok) diagnostics?.record({ module, operation, errorCode: result.error.code as DiagnosticInput['errorCode'], routeState: 'unknown', chainNamespace: 'none' }); }
     catch { /* A diagnostics failure never changes the caller's result. */ }
     return result;
   };
