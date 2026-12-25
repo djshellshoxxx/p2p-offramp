@@ -66,6 +66,10 @@ function vaultValue<T>(result: Result<T>): T {
 interface Job { readonly epoch: number; readonly controller: AbortController; readonly operationId: string; revision: number; committed: boolean; markerWrite: boolean; reservedId?: string; }
 interface StoredIntent { readonly recordId: string; readonly intent: Intent; }
 const sameAccount = (chain: TradeBinding['chain'], left: string, right: string): boolean => chain === 'evm' ? left.toLowerCase() === right.toLowerCase() : left === right;
+/** No method here can settle a Solana intent: SolanaVaultJournal owns them. Older stored ones stay listed and unresolved. */
+function evmOnly(intent: Intent): void {
+  if (intent.binding.chain !== 'evm' || intent.submission.chain !== 'evm') return fail('UNSUPPORTED_PROVIDER');
+}
 function preparedOnly(intent: Intent, allowReplacement = false): void {
   if (intent.state !== 'prepared' || (intent.submission.chain === 'evm' ? intent.submission.hash !== null : intent.submission.signature !== null)) return fail('CONFLICT');
   if (intent.replacementOf !== null && !allowReplacement) return fail('UNSUPPORTED_PROVIDER');
@@ -193,7 +197,7 @@ class EncryptedIntentJournal implements IntentJournal {
       }
       this.#guard(job);
       for (const { intent } of stored) {
-        if (this.#lifecycle && intent.action === 'approve' && intent.state === 'failed' && this.hasLocalPreparation(intent)) this.#verifiedTerminals.add(intent.intentId);
+        if (this.#lifecycle && intent.submission.chain === 'evm' && intent.action === 'approve' && intent.state === 'failed' && this.hasLocalPreparation(intent)) this.#verifiedTerminals.add(intent.intentId);
       }
       return stored;
     } catch (error) {
@@ -215,7 +219,7 @@ class EncryptedIntentJournal implements IntentJournal {
   }
   reserve(input: Intent, expectedRevision: number, signal?: AbortSignal): Promise<CoreResult<string>> {
     return this.#run(signal, async job => {
-      const intent = parseIntent(input);
+      const intent = parseIntent(input); evmOnly(intent);
       if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || expectedRevision > MAX_REVISION) return fail('INVALID_INPUT');
       if (expectedRevision !== job.revision) return fail('CONFLICT');
       preparedOnly(intent, this.#lifecycle);
@@ -245,7 +249,7 @@ class EncryptedIntentJournal implements IntentJournal {
     return this.#run(signal, async job => {
       const intentId = parseIntentId(input); const records = await this.#scan(job);
       const record = records.find(entry => entry.intent.intentId === intentId);
-      if (!record) return fail('CONFLICT'); preparedOnly(record.intent, this.#lifecycle);
+      if (!record) return fail('CONFLICT'); evmOnly(record.intent); preparedOnly(record.intent, this.#lifecycle);
       if (!this.#localPreparations.has(intentId) && !this.hasLocalPreparation(record.intent)) return fail('BROADCAST_UNKNOWN');
       if (record.intent.replacementOf !== null && !lifecycleReservable(records.filter(entry => entry !== record), record.intent, this.#verifiedTerminals)) return fail('CONFLICT');
       await this.#canonical(job, record.intent); this.#guard(job);
@@ -285,7 +289,7 @@ class EncryptedIntentJournal implements IntentJournal {
     return Object.freeze({...raw,binding,anchor:Object.freeze(anchor)}) as unknown as NativeIntentObservation;
   }
   async #resolved(job: Job, intent: Intent): Promise<boolean> {
-    if (!this.#readNative || !['finalized','failed','replaced'].includes(intent.state)) return false;
+    if (!this.#readNative || intent.submission.chain !== 'evm' || !['finalized','failed','replaced'].includes(intent.state)) return false;
     const observation = await this.#native(job,intent);
     return observation.finalized && observation.canonical && ['finalized','failed','replaced'].includes(observation.state);
   }
@@ -294,7 +298,8 @@ class EncryptedIntentJournal implements IntentJournal {
       const intentId = parseIntentId(input);
       if (typeof hash !== 'string' || !/^0x[0-9a-f]{64}$/.test(hash)) return fail('INVALID_INPUT');
       const records = await this.#scan(job), record = records.find(entry => entry.intent.intentId === intentId);
-      if (!record || record.intent.submission.chain !== 'evm') return fail('CONFLICT');
+      if (!record) return fail('CONFLICT');
+      if (record.intent.submission.chain !== 'evm') return fail('UNSUPPORTED_PROVIDER');
       if (record.intent.state === 'pending' && record.intent.submission.hash === hash) return;
       if (record.intent.state !== 'broadcast-unknown' || record.intent.submission.hash !== null) return fail('CONFLICT');
       const next = parseIntent({...record.intent,state:'pending',submission:{...record.intent.submission,hash},updatedAt:this.#updatedAt(record.intent)});
@@ -313,7 +318,9 @@ class EncryptedIntentJournal implements IntentJournal {
   reconcileNative(input: string, signal?: AbortSignal): Promise<CoreResult<Intent>> {
     return this.#run(signal, async job => {
       const intentId = parseIntentId(input), records = await this.#scan(job), record = records.find(entry => entry.intent.intentId === intentId);
-      if (!record || record.intent.state === 'prepared' || record.intent.submission.chain !== 'evm') return fail('CONFLICT');
+      if (!record) return fail('CONFLICT');
+      if (record.intent.submission.chain !== 'evm') return fail('UNSUPPORTED_PROVIDER');
+      if (record.intent.state === 'prepared') return fail('CONFLICT');
       const observation = await this.#native(job,record.intent);
       // Noncanonical results only revoke confidence; they never turn a receipt into terminal authority.
       const state = observation.canonical ? observation.state : 'reorged';
