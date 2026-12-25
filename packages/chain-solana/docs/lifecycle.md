@@ -123,13 +123,14 @@ physical send. Release and refund remain state-only actions and do not depend on
 
 A native payout credits exactly the principal. If the stored recipient (buyer after release, seller after refund)
 would then hold less than its rent-exempt minimum, or is executable, the transaction would fail on chain. The client
-therefore plans every native payout from `readPayout`, which reads the recipient and the Rent sysvar in the same
-finalized `getMultipleAccounts` as the escrow. `prepare`, `payout`, the recheck before signing and the recheck after
+therefore reads that recipient and the Rent sysvar in a second finalized read, never at an earlier slot than the escrow
+snapshot it plans from. `prepare`, `payout`, the recheck before signing and the recheck after
 signing all refuse with `LIMIT_EXCEEDED`; `solanaPayoutBlock(result.error)` returns the typed reason:
 `recipient-rent-shortfall` (recipient, exact missing lamports, minimum) or `recipient-executable`. A refusal at
 preparation writes no intent. A refusal before signing cancels the unsigned intent. A refusal after signing keeps the
-`signed` record, without a marker or send, until expiry is proven. When the escrow itself is short of rent, the reader
-reports only that, so the client reads the recipient separately before accepting the top-up.
+`signed` record, without a marker or send, until expiry is proven. The second read goes through `readPayout` with probe
+terms that have no escrow, so an escrow rent shortfall does not hide the recipient. The counterparty is replaced by a
+derived, unused key: an oversized or malformed counterparty account cannot stop the other party's payout.
 
 - No recipient top-up instruction exists: message bytes and stored records are unchanged. Someone has to fund that
   wallet first. An empty wallet needs a transfer of at least the whole minimum, because a smaller transfer would fail
@@ -137,8 +138,9 @@ reports only that, so the client reads the recipient separately before accepting
 - A failed recipient read refuses the payout only. Release and refund never read a recipient.
 - The check is a finalized observation, not a guarantee: the recipient can still change before the payout lands. It
   also leaves out the network fee and any escrow top-up paid by the recipient's own wallet when that is the fee payer.
-- `client.payoutRecipients(trade)` gives the same answer for both parties at any time, including before funding. It is
-  advice and gates nothing. `buildRecoveryMessage` does not run this check; see the package README.
+- `client.payoutRecipients(trade)` answers for both parties at any time, including before funding. It reads both wallets
+  together, so it fails when either cannot be read. It is advice and gates nothing. `buildRecoveryMessage`
+  does not run this check; see the package README.
 
 `recoveryExits` reports `rent-shortfall` and `rent-unknown` as closed payout exits; a completed payout still reports
 `paid-out`. A known shortfall can be addressed by an explicit `buildRecoveryMessage` top-up within the caller's

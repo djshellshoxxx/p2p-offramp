@@ -140,6 +140,38 @@ test('an unreadable recipient fails closed, without a payout reason or any promp
   }
 });
 
+test('an unreadable or oversized counterparty never blocks the payout of the other party', async t => {
+  const REPLY_LIMIT = 2 * 1024 * 1024; // The browser transport refuses a larger JSON-RPC reply.
+  const limited = cluster => input => {
+    if (input.method !== 'getMultipleAccounts') return undefined;
+    const accounts = input.params[0].map(key => cluster.world.accounts.get(key) ?? null);
+    if (JSON.stringify(accounts).length > REPLY_LIMIT) throw Error('RPC_UNAVAILABLE');
+    return undefined;
+  };
+  for (const [state, recipient] of outcomes) for (const role of ['seller', 'buyer']) for (const short of [0, 1000]) {
+    for (const entry of [account(new Uint8Array(1_600_000), SYSTEM, { lamports: 20_000_000_000 }),
+      { ...account(NO_BYTES, SYSTEM), space: 7 }]) {
+      const env = fixture(t, { state }), session = await connected(env, role);
+      const other = recipient === BUYER ? SELLER : BUYER, options = { maxRentTopUpLamports: String(short) };
+      env.cluster.setEscrow({ state }, SMALL + RENT_MIN - short);
+      env.cluster.world.accounts.set(other.address, entry);
+      env.cluster.handle = limited(env.cluster);
+      // The recipient itself is still checked, so an unpayable one stays refused.
+      refused(await env.client.prepare(env.trade, session, 'payout', options),
+        shortfall(recipient, WALLET_RENT - SMALL));
+      env.untouched();
+      env.wallet(recipient, WALLET_RENT);
+      const prepared = ok(await env.client.prepare(env.trade, session, 'payout', options));
+      assert.equal(prepared.shape.rentTopUpLamports, short === 0 ? null : String(short));
+      assert.equal(ok(await env.client.confirm(prepared, session)).state, 'sent');
+      assert.equal(env.cluster.sendCalls.length, 1);
+      const reads = env.cluster.calls.filter(call => call.method === 'getMultipleAccounts');
+      assert.equal(reads.some(call => call.params[0].includes(other.address)), false);
+      assert.equal(reads.some(call => call.params[0].includes(recipient.address)), true);
+    }
+  }
+});
+
 test('release and refund never read or wait for a payout recipient', async t => {
   for (const action of ['release', 'refund']) for (const direct of [true, false]) {
     const env = fixture(t, { state: 0 }), session = await connected(env, 'seller');

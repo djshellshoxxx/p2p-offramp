@@ -75,6 +75,28 @@ test('an unreadable recipient fails closed without locking the profile or naming
   assert.equal(f.sign.length, 0); assert.equal(f.sent.length, 0);
 });
 
+/** The size rule of the browser RPC (`rpc.ts`): a reply above 2 MiB is refused as a whole. */
+function limitReplies({ cluster }) {
+  cluster.handle = input => {
+    if (input.method !== 'getMultipleAccounts') return undefined;
+    const accounts = input.params[0].map(key => cluster.world.accounts.get(key) ?? null);
+    if (JSON.stringify(accounts).length > 2 * 1024 * 1024) throw Error('RPC_UNAVAILABLE');
+    return undefined;
+  };
+}
+const OVERSIZED = account(new Uint8Array(1_600_000), SYSTEM, { lamports: 20_000_000_000 });
+test('a counterparty account too large to read never blocks a payout by either role', async t => {
+  for (const [state, recipient, other] of [[1, BUYER, SELLER], [2, SELLER, BUYER]]) for (const role of ['seller', 'buyer']) {
+    const f = await settled(t, { role, state }); f.fund(recipient);
+    f.env.cluster.world.accounts.set(other.address, OVERSIZED); limitReplies(f.env);
+    assert.equal(f.trade().canPayout, true);
+    const { review } = success(await f.prepare()).snapshot;
+    assert.equal(f.sign.length, 0); assert.equal(f.sent.length, 0);
+    success(await f.controller.dispatch({ type: 'review.confirm', reviewId: review.id }));
+    assert.equal(f.sign.length, 1); assert.equal(f.sent.length, 1);
+  }
+});
+
 test('release and refund reviews ignore payout recipients', async t => {
   for (const action of ['release', 'refund']) {
     const f = await settled(t, { role: 'seller', state: 0 });
@@ -118,7 +140,7 @@ test('funding review warns beside the seller balance when the principal is too s
   const f = await funding(t); f.buyer(null);
   const { review, line, labels } = await f.review();
   assert.equal(labels.indexOf(LABEL), labels.indexOf('Seller balance check') + 1);
-  assert.match(line, /^Warning: the principal is too small/); assert.match(line, /390880 lamports below the 890880 lamports/); assert.match(line, /Nothing is blocked\.$/);
+  assert.match(line, /^Warning: the principal is too small/); assert.match(line, /390880 lamports below the 890880 lamports/); assert.match(line, /Funding is not blocked\.$/);
   assert.equal(f.sign.length, 0); assert.equal(f.sent.length, 0);
   success(await f.confirm(review)); assert.equal(f.sign.length, 1); assert.equal(f.sent.length, 1);
 });
@@ -133,7 +155,7 @@ test('the readiness line follows the exact rent boundary and never changes the m
   assert.match((await large.review()).line, /^The buyer wallet could receive/, 'a principal at the minimum opens an empty wallet');
   const program = await funding(t); program.buyer({ executable: true });
   const { review, line } = await program.review();
-  assert.match(line, /^Warning: the buyer address is a program account/); assert.doesNotMatch(line, /lamports/);
+  assert.match(line, /^Warning: the buyer address is a program account.* Funding is not blocked\.$/); assert.doesNotMatch(line, /lamports/);
   success(await program.confirm(review)); assert.equal(program.sent.length, 1);
 });
 test('an unreadable or oversized buyer wallet shows Unknown and funding still proceeds', async t => {
@@ -144,7 +166,7 @@ test('an unreadable or oversized buyer wallet shows Unknown and funding still pr
       return break_({ context: { apiVersion: '4.1.2', slot: cluster.world.slot }, value: input.params[0].map(key => structuredClone(cluster.world.accounts.get(key) ?? null)) });
     };
     const { review, line } = await f.review();
-    assert.equal(line, 'Unknown: the buyer wallet could not be checked. Nothing is blocked.');
+    assert.equal(line, 'Unknown: the buyer wallet could not be checked. Funding is not blocked. After a release, this app refuses the payout while that wallet cannot be read.');
     assert.equal(review.balanceCheck.status === 'unknown', false, 'the seller check does not depend on this read');
     success(await f.confirm(review)); assert.equal(f.sent.length, 1);
   }

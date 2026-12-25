@@ -14,7 +14,7 @@ import type { CoreErrorCode, CoreResult } from '../../schemas/index.ts';
 import { associatedTokenAddress, ATA_PROGRAM_ID, SYSTEM_PROGRAM_ID } from './address.ts';
 import { buildCreateAtaIdempotent, buildSystemTransfer } from './auxiliary.ts';
 import { isBoundSolanaTrade, type BoundSolanaTrade } from './bind.ts';
-import { decimalU64, equalBytes, fail, failureCode, hex, readU64 } from './codec.ts';
+import { decimalU64, encodeBase58, equalBytes, fail, failureCode, hex, readU64 } from './codec.ts';
 import {
   buildFundNative, buildFundSpl, buildPayout, buildRefund, buildRelease, type SolanaInstruction,
 } from './instructions.ts';
@@ -89,9 +89,8 @@ export type SolanaPayoutRecipientBlock =
     readonly shortfallLamports: string; readonly rentExemptMinimum: string;
   }
   | { readonly reason: 'recipient-executable'; readonly recipient: string };
-export interface NativePayoutRead {
-  readonly snapshot: SolanaEscrowSnapshot;
-  /** The recipient after a release and after a refund; null when it can be credited, or once paid out. */
+/** The recipient after a release and after a refund; null when it can be credited, or once paid out. */
+export interface NativePayoutRecipients {
   readonly buyer: SolanaPayoutRecipientBlock | null; readonly seller: SolanaPayoutRecipientBlock | null;
 }
 
@@ -107,30 +106,57 @@ function recipientBlock(plan: SolanaPayoutPlan | null): SolanaPayoutRecipientBlo
   return fail('CONFLICT');
 }
 
+async function readPayout(
+  reader: SolanaChainReader, binding: BoundSolanaTrade['binding'], terms: BoundSolanaTrade['terms'],
+  request: SolanaReadRequest,
+): Promise<SolanaPayoutReadiness> {
+  return value(await SolanaChainReader.prototype.readPayout.call(reader, binding, request, terms));
+}
 /**
- * A trusted finalized snapshot plus whether each native recipient can be credited, from the reader's `readPayout`.
- * The reader names the escrow's own `rent-shortfall` before it looks at the recipient, and that shortfall may be
- * topped up in the payout message. The recipient then has to be read on its own: the same parties and principal
- * under a derived, unused seller nonce have no escrow, so nothing comes before the recipient check. Those probe
- * terms never leave this function and their snapshot is never trusted for planning.
+ * Recipients without the escrow: the same principal under a derived, unused seller nonce has no escrow, so nothing
+ * comes before the recipient check. With `only`, the other party is a derived, unused key too, so its real account
+ * is never requested. The probe terms never leave this module and their snapshot is never trusted for planning.
  */
-export async function readNativePayout(
-  reader: SolanaChainReader, trade: BoundSolanaTrade, request: () => SolanaReadRequest,
-): Promise<NativePayoutRead> {
+async function probeRecipients(
+  reader: SolanaChainReader, trade: BoundSolanaTrade, snapshot: SolanaEscrowSnapshot, request: SolanaReadRequest,
+  only?: SolanaRole,
+): Promise<SolanaPayoutReadiness> {
+  const unused = (label: string) =>
+    sha256(new TextEncoder().encode(`${label}:${trade.binding.tradeId}:${snapshot.live.hash}`));
+  const other = only === undefined ? {}
+    : { [only === 'buyer' ? 'seller' : 'buyer']: encodeBase58(unused('payout-counterparty')) };
+  const terms = { ...trade.terms, ...other, sellerNonce: hex(unused('payout-recipient')) };
+  const probe = await readPayout(reader, { ...trade.binding, tradeId: hex(sha256(encodeSolanaTerms(terms))) },
+    terms, request);
+  if (probe.snapshot.escrow !== null) return fail('UNAVAILABLE');
+  return probe;
+}
+
+/**
+ * Why the stored recipient of a native payout cannot be credited, or null. It reads that recipient alone: a payout
+ * must not wait for the counterparty, whose account can be too large for a bounded RPC reply or malformed.
+ * The reader's slot floor keeps this read at or after `snapshot`.
+ */
+export async function readNativeRecipient(
+  reader: SolanaChainReader, trade: BoundSolanaTrade, snapshot: SolanaEscrowSnapshot, recipient: SolanaRole,
+  request: SolanaReadRequest,
+): Promise<SolanaPayoutRecipientBlock | null> {
   if (!isBoundSolanaTrade(trade) || trade.terms.assetKind !== 'native') return fail('INVALID_INPUT');
-  const readPayout = async (binding: BoundSolanaTrade['binding'], terms: BoundSolanaTrade['terms']) =>
-    value(await SolanaChainReader.prototype.readPayout.call(reader, binding, request(), terms));
-  const read = await readPayout(trade.binding, trade.terms), snapshot = read.snapshot;
-  let recipients: SolanaPayoutReadiness = read;
-  if (snapshot.custody?.kind === 'native' && snapshot.custody.payoutBlockedBy.includes('rent-shortfall')) {
-    const seed = `payout-recipient:${trade.binding.tradeId}:${snapshot.live.hash}`;
-    const terms = { ...trade.terms, sellerNonce: hex(sha256(new TextEncoder().encode(seed))) };
-    recipients = await readPayout({ ...trade.binding, tradeId: hex(sha256(encodeSolanaTerms(terms))) }, terms);
-    if (recipients.snapshot.escrow !== null) return fail('UNAVAILABLE');
-  }
-  const buyer = recipientBlock(recipients.buyer), seller = recipientBlock(recipients.seller);
-  TRUSTED.add(snapshot);
-  return Object.freeze({ snapshot, buyer, seller });
+  return recipientBlock((await probeRecipients(reader, trade, snapshot, request, recipient))[recipient]);
+}
+
+/**
+ * Advice for both native recipients from the reader's `readPayout`; it fails when either wallet cannot be read.
+ * The reader names the escrow's own `rent-shortfall` before it looks at a recipient, so that case needs the probe.
+ */
+export async function readNativeRecipients(
+  reader: SolanaChainReader, trade: BoundSolanaTrade, request: () => SolanaReadRequest,
+): Promise<NativePayoutRecipients> {
+  if (!isBoundSolanaTrade(trade) || trade.terms.assetKind !== 'native') return fail('INVALID_INPUT');
+  const read = await readPayout(reader, trade.binding, trade.terms, request()), custody = read.snapshot.custody;
+  const recipients = custody?.kind === 'native' && custody.payoutBlockedBy.includes('rent-shortfall')
+    ? await probeRecipients(reader, trade, read.snapshot, request()) : read;
+  return Object.freeze({ buyer: recipientBlock(recipients.buyer), seller: recipientBlock(recipients.seller) });
 }
 
 export function roleKey(trade: BoundSolanaTrade, role: SolanaRole): string {

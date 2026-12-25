@@ -114,7 +114,8 @@ Preparing or confirming a payout first reads the fixed recipient wallet at final
 would leave that wallet below its rent-exempt minimum, the app refuses before the wallet opens and names the exact
 missing lamports and the minimum. An executable recipient is refused too. The profile stays unlocked, no transaction
 is sent, and the SOL stays in escrow. Bring that wallet to the stated minimum, then review the payout again. A failed
-recipient read also refuses the payout, with a general error. Release and refund never depend on the recipient's balance.
+recipient read also refuses the payout, with a general error. The other party's wallet is not read for a payout, so its
+state cannot block one. Release and refund never depend on the recipient's balance.
 
 ## Local fixture boundary
 

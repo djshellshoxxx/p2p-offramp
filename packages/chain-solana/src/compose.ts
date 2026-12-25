@@ -33,7 +33,8 @@ import {
 } from './journal.ts';
 import { encodeBase64 } from './message.ts';
 import {
-  compilePlan, parseMargins, planFund, planPayout, planRefund, planRelease, readNativePayout, readTrustedSnapshot,
+  compilePlan, parseMargins, planFund, planPayout, planRefund, planRelease, readNativeRecipient,
+  readNativeRecipients, readTrustedSnapshot,
   type FundOptions, type PayoutOptions, type PlanShape, type SolanaAction, type SolanaMargins, type SolanaMessagePlan,
   type SolanaPayoutRecipientBlock,
 } from './plan.ts';
@@ -107,8 +108,9 @@ export interface SolanaEscrowClient {
   connect(trade: BoundSolanaTrade, role: SolanaWalletSession['role']): Promise<CoreResult<SolanaWalletSession>>;
   read(trade: BoundSolanaTrade): Promise<CoreResult<SolanaEscrowSnapshot>>;
   /**
-   * Advice from one finalized read, also before funding; native trades only. It never opens or closes an action:
-   * funding, release and refund ignore it, and a payout re-reads the stored recipient itself.
+   * Advice for both parties, also before funding; native trades only. It fails when either wallet cannot be read,
+   * and never opens or closes an action: funding, release and refund ignore it, and a payout reads its own stored
+   * recipient, never the counterparty.
    */
   payoutRecipients(trade: BoundSolanaTrade): Promise<CoreResult<SolanaPayoutRecipients>>;
   /**
@@ -300,13 +302,10 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
   };
   /** A plan against a fresh read. Only a native payout also reads its recipient; no other action depends on it. */
   const planFresh = async (trade: BoundSolanaTrade, planner: Planner, records?: readonly SolanaIntentRecord[]) => {
-    if (planner.action !== 'payout' || trade.terms.assetKind !== 'native') {
-      return value(planner.plan(await read(trade, records)));
-    }
-    const { snapshot, buyer, seller } = await readNativePayout(reader, trade, request);
-    if (records) checkRecords(records, snapshot);
-    const planned = value(planner.plan(snapshot));
-    const block = planned.expectedEscrowState === 'released' ? buyer : seller;
+    const snapshot = await read(trade, records), planned = value(planner.plan(snapshot));
+    if (planner.action !== 'payout' || trade.terms.assetKind !== 'native') return planned;
+    const recipient = planned.expectedEscrowState === 'released' ? 'buyer' : 'seller';
+    const block = await readNativeRecipient(reader, trade, snapshot, recipient, request());
     if (block !== null) throw new PayoutRecipientRefusal(block);
     return planned;
   };
@@ -592,10 +591,8 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
     },
     read: (trade: BoundSolanaTrade) => serialized(trade, async () =>
       read(trade, (await loadIntents(journal, trade)).records)),
-    payoutRecipients: (trade: BoundSolanaTrade) => serialized(trade, async () => {
-      const { buyer, seller } = await readNativePayout(reader, trade, request);
-      return Object.freeze({ buyer, seller });
-    }),
+    payoutRecipients: (trade: BoundSolanaTrade) => serialized(trade, () =>
+      readNativeRecipients(reader, trade, request)),
     prepare: (trade: BoundSolanaTrade, session: SolanaWalletSession, action: PreparedSolanaActionKind,
       extra: PayoutOptions & RebuildOption = {}) => {
       try {

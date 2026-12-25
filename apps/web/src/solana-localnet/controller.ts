@@ -117,11 +117,11 @@ function balanceFields(check: SolanaFundingBalanceCheck): SolanaReview['fields']
 /** Advice beside the seller balance. Null means that the read failed, which is never a claim about the wallet. */
 function readinessField(recipients: SolanaPayoutRecipients | null): SolanaReview['fields'][number] {
   const block = recipients?.buyer ?? null;
-  const verdict = recipients === null ? 'Unknown: the buyer wallet could not be checked. Nothing is blocked.'
+  const verdict = recipients === null ? 'Unknown: the buyer wallet could not be checked. Funding is not blocked. After a release, this app refuses the payout while that wallet cannot be read.'
     : block === null ? 'The buyer wallet could receive this principal at this finalized check. That can change before a payout.'
-      : block.reason === 'recipient-executable' ? 'Warning: the buyer address is a program account and cannot receive a payout. Nothing is blocked.'
+      : block.reason === 'recipient-executable' ? 'Warning: the buyer address is a program account and cannot receive a payout. Funding is not blocked.'
         : `Warning: the principal is too small for the buyer wallet to receive now. After a payout it would still be ${block.shortfallLamports} lamports below the ${block.rentExemptMinimum} lamports the network requires. ` +
-          `A release would still work, but the payout would have to wait until that wallet holds at least ${block.rentExemptMinimum} lamports of its own. Nothing is blocked.`;
+          `A release would still work, but the payout would have to wait until that wallet holds at least ${block.rentExemptMinimum} lamports of its own. Funding is not blocked.`;
   return { label: 'Buyer payout readiness', value: verdict };
 }
 function fundingFields(view: ReturnType<typeof projectNativeFundingReview>, check: SolanaFundingBalanceCheck, recipients: SolanaPayoutRecipients | null): SolanaReview['fields'] {
