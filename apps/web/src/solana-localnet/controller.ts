@@ -6,7 +6,7 @@ import { createSolanaEscrowClient, isSolanaSendRpc, SolanaVaultJournal, createRe
   encodeBase64, unsignedTransaction, type SolanaEscrowClient, type PreparedSolanaAction, type SolanaRecoveryDocument,
   type BoundSolanaTrade, type SolanaWalletPort, type SolanaWalletSession, type SolanaReadRpc, type SolanaSendRpc, type SolanaEscrowSnapshot,
   type SolanaIntentRecord, type PreparedSolanaFunding, type SolanaJournalState, type PreparedSolanaJournalMigration } from '../../../../packages/chain-solana/localnet.ts';
-import { solanaPayoutBlock, type SolanaPayoutRecipientBlock } from '../../../../packages/chain-solana/localnet.ts';
+import { solanaPayoutBlock, type SolanaPayoutRecipientBlock, type SolanaPayoutRecipients } from '../../../../packages/chain-solana/localnet.ts';
 import { parseSolanaFundingProposal, createSolanaFundingProposalRecord, decodeSolanaFundingProposalRecord,
   SOLANA_FUNDING_PROPOSAL_RECORD_FORMAT, type NativeSolanaFundingTerms, type SolanaFundingProposalRecord } from './funding-proposal.ts';
 import { completeSolanaProposal, draftSolanaProposal, type ComposedSolanaProposal } from './proposal-composer.ts';
@@ -114,7 +114,17 @@ function balanceFields(check: SolanaFundingBalanceCheck): SolanaReview['fields']
   return [{ label: 'Seller balance, finalized (lamports)', value: balance },
     { label: 'Needed before fees, at least (lamports)', value: required }, { label: 'Seller balance check', value: verdict }];
 }
-function fundingFields(view: ReturnType<typeof projectNativeFundingReview>, check: SolanaFundingBalanceCheck): SolanaReview['fields'] {
+/** Advice beside the seller balance. Null means that the read failed, which is never a claim about the wallet. */
+function readinessField(recipients: SolanaPayoutRecipients | null): SolanaReview['fields'][number] {
+  const block = recipients?.buyer ?? null;
+  const verdict = recipients === null ? 'Unknown: the buyer wallet could not be checked. Nothing is blocked.'
+    : block === null ? 'The buyer wallet could receive this principal at this finalized check. That can change before a payout.'
+      : block.reason === 'recipient-executable' ? 'Warning: the buyer address is a program account and cannot receive a payout. Nothing is blocked.'
+        : `Warning: the principal is too small for the buyer wallet to receive now. After a payout it would still be ${block.shortfallLamports} lamports below the ${block.rentExemptMinimum} lamports the network requires. ` +
+          `A release would still work, but the payout would have to wait until that wallet holds at least ${block.rentExemptMinimum} lamports of its own. Nothing is blocked.`;
+  return { label: 'Buyer payout readiness', value: verdict };
+}
+function fundingFields(view: ReturnType<typeof projectNativeFundingReview>, check: SolanaFundingBalanceCheck, recipients: SolanaPayoutRecipients | null): SolanaReview['fields'] {
   return [
     ['Action', 'fund'], ['Network', view.network.id], ['Network genesis', view.network.genesisHash], ['Wallet chain', 'solana:localnet'],
     ['Deployment', view.deployment.id], ['Immutable program', view.deployment.programId],
@@ -130,7 +140,7 @@ function fundingFields(view: ReturnType<typeof projectNativeFundingReview>, chec
     ['Last valid block height', view.transaction.lastValidBlockHeight], ['Height evidence', 'Supplied metadata; confirmation rechecks freshness'],
     ['Message (base64)', view.transaction.message], ['Network fee (lamports)', 'Unknown'], ['Escrow rent (lamports)', 'Unknown'],
     ['Total debit (lamports)', 'Unknown'],
-  ].map(([label, value]) => ({ label: label!, value: value! })).concat(balanceFields(check),
+  ].map(([label, value]) => ({ label: label!, value: value! })).concat(balanceFields(check), readinessField(recipients),
     [['Peer acceptance', 'Not established'], ['Funding outcome', 'Not established']].map(([label, value]) => ({ label: label!, value: value! })));
 }
 const refuseWatchOnly = async (): Promise<never> => { throw Error('WALLET_REQUIRED'); };
@@ -663,7 +673,8 @@ export class SolanaRecoveryController {
     if (proposal.observation.intents.some(pending)) fail('PENDING_TRANSACTION');
     this.#checkSelection(owner.bound, proposal.observation.intents, 'fund', command.rebuildOf);
     // Before preparation, so no prepared intent waits on this display-only read. Locking or a wallet change aborts it.
-    const balanceCheck = fundingBalanceCheck(owner.bound.terms.amountBaseUnits, await this.#readSellerFunds(owner.bound.terms.seller));
+    const [funds, recipients] = await Promise.all([this.#readSellerFunds(owner.bound.terms.seller), owner.client.payoutRecipients(owner.bound)]);
+    const balanceCheck = fundingBalanceCheck(owner.bound.terms.amountBaseUnits, funds);
     this.#guard(epoch); if (!this.#ownsFunding(owner)) fail('WALLET_REQUIRED');
     const prepared = value(await owner.client.prepareFunding(owner.bound, owner.wallet,
       command.rebuildOf === undefined ? {} : { rebuildOf: command.rebuildOf })); this.#guard(epoch);
@@ -671,7 +682,7 @@ export class SolanaRecoveryController {
       if (!this.#ownsFunding(owner)) fail('WALLET_REQUIRED');
       const projection = projectNativeFundingReview(owner.bound, prepared);
       const publicReview: SolanaReview = { id: randomId(), action: 'fund', proposalId: owner.proposalId, balanceCheck,
-        ...this.#reviewDeadlines(), fields: fundingFields(projection, balanceCheck),
+        ...this.#reviewDeadlines(), fields: fundingFields(projection, balanceCheck, recipients.ok ? recipients.value : null),
         walletRequest: { method: 'signTransaction', account: owner.wallet.address, chain: 'solana:localnet',
           transaction: encodeBase64(unsignedTransaction(decodeBase64(prepared.message, 1644))) } };
       proposal.observation.intents = await this.#records(owner.bound, epoch);

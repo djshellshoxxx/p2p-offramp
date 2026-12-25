@@ -5,7 +5,7 @@ import { createRecoveryDocument } from '../../../packages/chain-solana/src/recov
 import { BUYER, makeCluster, SELLER } from '../../../packages/chain-solana/test/lifecycle-support.mjs';
 import { account, makeTerms, SYSTEM } from '../../../packages/chain-solana/test/support.mjs';
 import { fixture, success, value } from './solana-funding-flow-support.mjs';
-import { mounted, nodes, words } from './solana-funding-flow-ui-support.mjs';
+import { mounted, nodes, words, helpers } from './solana-funding-flow-ui-support.mjs';
 
 const WALLET_RENT = 128 * 6960, SMALL = 500_000;
 const shortfall = pair => ({ reason: 'recipient-rent-shortfall', recipient: pair.address,
@@ -96,4 +96,83 @@ test('the trade view names the recipient, the exact shortfall and the minimum ba
   page.changeTrade({ payoutRecipientBlock: { reason: 'recipient-executable', recipient: BUYER.address } });
   assert.match(text(), /No payout was sent/); assert.match(text(), /program account/); assert.ok(text().includes(BUYER.address));
   assert.doesNotMatch(text(), /lamports/);
+});
+
+const LABEL = 'Buyer payout readiness';
+/** A connected seller with an absent escrow, so the next command is an explicit funding review. */
+async function funding(t, amountBaseUnits = String(SMALL)) {
+  const f = await fixture(t), terms = { ...f.env.terms, amountBaseUnits };
+  const [{ id: proposalId }] = success(await f.save({ ...f.proposal(), terms })).snapshot.proposals;
+  success(await acknowledgeAndConnect(f.controller, { proposalId }));
+  const { world, calls, sent } = f.env.cluster;
+  return { ...f, sent, sign: f.env.walletFake.calls.sign, calls,
+    buyer: options => options === null ? world.accounts.delete(BUYER.address)
+      : world.accounts.set(BUYER.address, account(new Uint8Array(0), SYSTEM, { lamports: WALLET_RENT, ...options })),
+    async review() {
+      const { review } = success(await f.controller.dispatch({ type: 'funding.prepare', proposalId })).snapshot;
+      return { review, line: review.fields.find(field => field.label === LABEL)?.value, labels: review.fields.map(field => field.label) };
+    },
+    confirm: review => f.controller.dispatch({ type: 'review.confirm', reviewId: review.id }) };
+}
+test('funding review warns beside the seller balance when the principal is too small for the buyer wallet, and blocks nothing', async t => {
+  const f = await funding(t); f.buyer(null);
+  const { review, line, labels } = await f.review();
+  assert.equal(labels.indexOf(LABEL), labels.indexOf('Seller balance check') + 1);
+  assert.match(line, /^Warning: the principal is too small/); assert.match(line, /390880 lamports below the 890880 lamports/); assert.match(line, /Nothing is blocked\.$/);
+  assert.equal(f.sign.length, 0); assert.equal(f.sent.length, 0);
+  success(await f.confirm(review)); assert.equal(f.sign.length, 1); assert.equal(f.sent.length, 1);
+});
+test('the readiness line follows the exact rent boundary and never changes the message', async t => {
+  const messages = [];
+  for (const [lamports, expected] of [[WALLET_RENT - SMALL - 1, /^Warning: .* 1 lamports below/], [WALLET_RENT - SMALL, /^The buyer wallet could receive/], [WALLET_RENT, /^The buyer wallet could receive/]]) {
+    const f = await funding(t); f.buyer({ lamports });
+    const { review, line } = await f.review(); assert.match(line, expected); messages.push(review.walletRequest.transaction);
+  }
+  assert.equal(new Set(messages).size, 1);
+  const large = await funding(t, String(WALLET_RENT)); large.buyer(null);
+  assert.match((await large.review()).line, /^The buyer wallet could receive/, 'a principal at the minimum opens an empty wallet');
+  const program = await funding(t); program.buyer({ executable: true });
+  const { review, line } = await program.review();
+  assert.match(line, /^Warning: the buyer address is a program account/); assert.doesNotMatch(line, /lamports/);
+  success(await program.confirm(review)); assert.equal(program.sent.length, 1);
+});
+test('an unreadable or oversized buyer wallet shows Unknown and funding still proceeds', async t => {
+  for (const break_ of [() => { throw Error('offline'); }, reply => ({ ...reply, value: [...reply.value.slice(0, 5), { lamports: 'many' }, ...reply.value.slice(6)] })]) {
+    const f = await funding(t), { cluster } = f.env;
+    cluster.handle = input => {
+      if (input.method !== 'getMultipleAccounts' || !input.params[0].includes(BUYER.address)) return undefined;
+      return break_({ context: { apiVersion: '4.1.2', slot: cluster.world.slot }, value: input.params[0].map(key => structuredClone(cluster.world.accounts.get(key) ?? null)) });
+    };
+    const { review, line } = await f.review();
+    assert.equal(line, 'Unknown: the buyer wallet could not be checked. Nothing is blocked.');
+    assert.equal(review.balanceCheck.status === 'unknown', false, 'the seller check does not depend on this read');
+    success(await f.confirm(review)); assert.equal(f.sent.length, 1);
+  }
+});
+test('the seller balance is still read once and the readiness read is display only', async t => {
+  const f = await funding(t); f.buyer({}); const before = f.calls.length; await f.review();
+  const reads = f.calls.slice(before).filter(call => call.method === 'getMultipleAccounts');
+  assert.equal(reads.filter(call => call.params[0][0] === SELLER.address).length, 1);
+  assert.equal(reads.filter(call => call.params[0].includes(BUYER.address)).length, 1);
+});
+test('locking or changing the wallet during the buyer read prepares nothing', async t => {
+  for (const interrupt of ['lock', 'wallet']) {
+    const f = await funding(t), entered = Promise.withResolvers(), held = Promise.withResolvers();
+    f.env.cluster.handle = async input => {
+      if (input.method === 'getMultipleAccounts' && input.params[0].includes(BUYER.address)) { entered.resolve(); await held.promise; }
+    };
+    const { proposals: [{ id: proposalId }] } = f.controller.snapshot();
+    const result = f.controller.dispatch({ type: 'funding.prepare', proposalId }); await entered.promise;
+    if (interrupt === 'lock') success(await f.controller.dispatch({ type: 'profile.lock' })); else f.controller.walletChanged();
+    held.resolve(); assert.equal((await result).ok, false); assert.equal(f.controller.snapshot().review, null);
+    assert.equal(f.sign.length, 0); assert.equal(f.sent.length, 0);
+  }
+});
+test('each payout refusal has its own sentence that says nothing was sent', () => {
+  for (const [code, reason] of [['PAYOUT_RECIPIENT_RENT_SHORTFALL', /below the balance the network requires/], ['PAYOUT_RECIPIENT_EXECUTABLE', /program account/]])
+    for (const type of ['review.prepare', 'review.confirm']) {
+      const shown = helpers.describeFailure(code, { type, target: 'x', action: 'payout' }, null);
+      assert.equal(shown.code, code); assert.equal(shown.tone, 'action');
+      assert.match(shown.text, reason); assert.match(shown.text, /No payout was sent/); assert.doesNotMatch(shown.text, /may already have been sent|request was refused|\u2014/);
+    }
 });

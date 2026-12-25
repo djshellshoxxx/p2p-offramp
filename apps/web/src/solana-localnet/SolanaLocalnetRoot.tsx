@@ -71,6 +71,11 @@ const FAILURES: Readonly<Record<string, FailureCopy>> = {
   UNFUNDABLE_WINDOW: said('action', 'These time limits cannot be funded. Allow more time to fund, and keep escrow expiry between 30 minutes plus the submit margin and 7 days.'),
   UNSAFE_PAYMENT_TEXT: said('action', 'The payment instructions contain hidden or control characters. Type them again as plain text.'),
 };
+/** Payout refusals from the recipient check. The app never sent the payout, before or after the wallet signed. */
+const PAYOUT_REFUSALS: Readonly<Record<string, FailureCopy>> = {
+  PAYOUT_RECIPIENT_RENT_SHORTFALL: said('action', 'The fixed recipient wallet cannot receive this payout yet, because it would stay below the balance the network requires. No payout was sent. Read the exact missing lamports on this trade.'),
+  PAYOUT_RECIPIENT_EXECUTABLE: said('action', 'The fixed recipient address is a program account, so it cannot receive this payout. No payout was sent. The SOL is still in escrow.'),
+};
 const GENERIC_FAILURE = said('refused', 'The request was refused. Nothing here confirms a transaction either way. Refresh finalized state and read the trade\'s transaction list before trying again.');
 /** After Confirm, any of these may mean the wallet or network already acted. The text then never invites a repeat. */
 const MAY_BE_SENT_CODES: ReadonlySet<string> = new Set(['BROADCAST_UNKNOWN', 'TIMEOUT', 'UNAVAILABLE', 'CANCELLED', 'LOCKED', 'CONFLICT',
@@ -99,6 +104,7 @@ function describeFailure(message: string, failed: FailedCommand, snapshot: Solan
   const copy = message === 'LIMIT_EXCEEDED' ? limitCopy(failed, snapshot)
     : failed?.type === 'review.confirm' && MAY_BE_SENT_CODES.has(message) ? said('unknown-outcome', MAY_BE_SENT)
     : failed?.type === 'journal.migration.confirm' && MAY_BE_SENT_CODES.has(message) ? said('unknown-outcome', UPGRADE_UNCERTAIN)
+    : Object.hasOwn(PAYOUT_REFUSALS, message) ? PAYOUT_REFUSALS[message]!
     : Object.hasOwn(FAILURES, message) ? FAILURES[message]! : GENERIC_FAILURE;
   return { text: copy.text, code: message, tone: copy.tone };
 }
