@@ -6,8 +6,8 @@
 
 **[Interactive demo](https://djshellshoxxx.github.io/p2p-offramp/)** — try a simulated trade,
 including seller receipt confirmation and a timeout refund, then explore the real encrypted
-local workspace. No wallet or real funds are involved. The demo is published only from `main`
-after the owner enables GitHub Pages. See the [public demo guide](docs/PUBLIC_DEMO.md)
+local workspace. No wallet or real funds are involved. A demo build profile exists, but publication
+is not enabled and needs explicit owner authorization. See the [public demo guide](docs/PUBLIC_DEMO.md)
 for the explicit demo-only deployment profile and verification steps.
 
 Start with the [User Guide](docs/wiki-source/User-Guide.md) or [Developer Guide](docs/wiki-source/Developer-Guide.md).

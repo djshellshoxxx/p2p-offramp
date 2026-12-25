@@ -86,8 +86,12 @@ const TRIGGERS = ['push', 'pull_request', 'schedule', 'workflow_dispatch'];
 const FIRST_PARTY = /^actions\/[\w.-]+(\/[\w./-]+)?@[0-9a-f]{40}$/;
 const DOCS_CHECK = /check:(docs|governance|specs)|spec_audit\.py/;
 const MANUAL_MAIN = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'";
-// The only jobs allowed to hold write scopes. Neither may be reachable from a push or a pull request.
-const WRITE_JOBS = { 'openai-agents.yml/publish': ['contents', 'pull-requests'], 'pages-demo.yml/deploy': ['pages', 'id-token'] };
+// The only job allowed to hold write scopes. It may not be reachable from a push or a pull request.
+const WRITE_JOBS = { 'openai-agents.yml/publish': ['contents', 'pull-requests'] };
+// Owner directive: no workflow may be able to publish a site. No file or job is exempt.
+const PUBLICATION_SCOPES = ['pages', 'id-token'];
+const PUBLICATION_ACTION = /^actions\/(deploy-pages|upload-pages-artifact|configure-pages)[@/]/i;
+const requestsPublication = (permissions) => permissions === 'write-all' || PUBLICATION_SCOPES.some((scope) => permissions?.[scope] === 'write');
 // The one way a job may obtain a browser: the runner's own Chrome, failing the step when it is absent.
 const CHROME_STEP = `p=/opt/google/chrome/chrome
 test -x "$p" || { echo "::error::Preinstalled Google Chrome is missing at $p"; exit 1; }
@@ -106,6 +110,7 @@ function violations(file, doc) {
     if (triggers[name]?.['paths-ignore']) report('PATHS_IGNORE', name);
   }
   if (JSON.stringify(doc.permissions) !== '{"contents":"read"}') report('TOP_PERMISSIONS');
+  if (requestsPublication(doc.permissions)) report('PUBLICATION');
   let publishes = false;
   for (const [id, job] of Object.entries(doc.jobs)) {
     const timeout = job['timeout-minutes'];
@@ -113,6 +118,7 @@ function violations(file, doc) {
     if (job['runs-on'] !== RUNNER) report('RUNNER', id);
     if ('continue-on-error' in job) report('CONTINUE_ON_ERROR', id);
     if ('uses' in job && !FIRST_PARTY.test(job.uses)) report('ACTION', id);
+    if (requestsPublication(job.permissions) || PUBLICATION_ACTION.test(job.uses ?? '')) report('PUBLICATION', id);
     if ('permissions' in job) {
       const scopes = typeof job.permissions === 'object' && job.permissions ? Object.entries(job.permissions) : [['*', job.permissions]];
       const writes = scopes.filter(([, level]) => level !== 'read' && level !== 'none').map(([scope]) => scope);
@@ -129,6 +135,7 @@ function violations(file, doc) {
       if ('continue-on-error' in step) report('CONTINUE_ON_ERROR', where);
       const uses = step.uses ?? '';
       if ('uses' in step && !FIRST_PARTY.test(uses)) report('ACTION', where);
+      if (PUBLICATION_ACTION.test(uses)) report('PUBLICATION', where);
       if (uses.startsWith('actions/checkout@') && step.with?.['persist-credentials'] !== false) report('CHECKOUT_CREDENTIALS', where);
       if (uses.startsWith('actions/setup-node@') && step.with?.['node-version'] !== NODE) report('NODE_PIN', where);
       if (uses.startsWith('actions/cache') && /(^|\/)(target|node_modules|dist[\w-]*)(\/|$)/m.test(step.with?.path ?? '')) report('CACHED_BUILD_TREE', where);
@@ -231,15 +238,56 @@ test('each rule rejects a workflow that breaks only that rule', () => {
 });
 
 test('write scopes stay limited to the named manual publication jobs', () => {
-  const job = (condition) => changed('    timeout-minutes: 10\n', `    timeout-minutes: 10\n${condition}    permissions:\n      pages: write\n`);
-  assert.deepEqual(codes(job(''), 'pages-demo.yml'), ['WRITE_PERMISSION', 'WRITE_NOT_MANUAL', 'PUBLISH_CANCELLABLE']);
-  const deploy = (condition, cancel) => parseYaml(VALID.replace('  gate:\n', '  deploy:\n').replace('cancel-in-progress: true', `cancel-in-progress: ${cancel}`)
-    .replace('    timeout-minutes: 10\n', () => `    timeout-minutes: 10\n${condition}    permissions:\n      pages: write\n`));
+  const job = (condition) => changed('    timeout-minutes: 10\n', `    timeout-minutes: 10\n${condition}    permissions:\n      contents: write\n`);
+  assert.deepEqual(codes(job(''), 'openai-agents.yml'), ['WRITE_PERMISSION', 'WRITE_NOT_MANUAL', 'PUBLISH_CANCELLABLE']);
+  const publish = (condition, cancel) => parseYaml(VALID.replace('  gate:\n', '  publish:\n').replace('cancel-in-progress: true', `cancel-in-progress: ${cancel}`)
+    .replace('    timeout-minutes: 10\n', () => `    timeout-minutes: 10\n${condition}    permissions:\n      contents: write\n`));
   const manual = `    if: ${MANUAL_MAIN}\n`;
-  assert.deepEqual(violations('pages-demo.yml', deploy(manual, false)), []);
-  assert.deepEqual(codes(deploy(manual, true), 'pages-demo.yml'), ['PUBLISH_CANCELLABLE']);
-  assert.deepEqual(codes(deploy('', false), 'pages-demo.yml'), ['WRITE_NOT_MANUAL']);
-  assert.deepEqual(codes(deploy("    if: github.ref == 'refs/heads/main'\n", false), 'pages-demo.yml'), ['WRITE_NOT_MANUAL']);
+  assert.deepEqual(violations('openai-agents.yml', publish(manual, false)), []);
+  assert.deepEqual(codes(publish(manual, true), 'openai-agents.yml'), ['PUBLISH_CANCELLABLE']);
+  assert.deepEqual(codes(publish('', false), 'openai-agents.yml'), ['WRITE_NOT_MANUAL']);
+  assert.deepEqual(codes(publish("    if: github.ref == 'refs/heads/main'\n", false), 'openai-agents.yml'), ['WRITE_NOT_MANUAL']);
+});
+
+test('no workflow may request a publication scope or use a Pages action, manual runs included', () => {
+  const permit = (scopes) => ['    timeout-minutes: 10\n', `    timeout-minutes: 10\n    if: ${MANUAL_MAIN}\n    permissions:${scopes}\n`];
+  const action = (name) => ['      - run: npm run check:docs\n', `      - run: npm run check:docs\n      - uses: ${name}@983d7736d9b0ae728b81ab479565c72886d7745b\n`];
+  const cases = [
+    permit('\n      pages: write'),
+    permit('\n      id-token: write'),
+    permit(' write-all'),
+    ['  contents: read\n', '  contents: read\n  pages: write\n'],
+    ['  contents: read\n', '  contents: read\n  id-token: write\n'],
+    ['permissions:\n  contents: read\n', 'permissions: write-all\n'],
+    action('actions/deploy-pages'),
+    action('actions/upload-pages-artifact'),
+    action('actions/configure-pages'),
+    action('Actions/Deploy-Pages'),
+    ['      - run: npm run check:docs\n', "      - run: npm run check:docs\n      - uses: 'actions/deploy-pages@v4'\n"],
+    ['  gate:\n', '  call:\n    uses: actions/deploy-pages/.github/workflows/x.yml@983d7736d9b0ae728b81ab479565c72886d7745b\n    runs-on: ubuntu-26.04\n    timeout-minutes: 10\n  gate:\n'],
+  ];
+  // Every file name is refused, the previous Pages workflow and the one write-capable workflow included.
+  for (const file of ['fixture.yml', 'pages-demo.yml', 'openai-agents.yml'])
+    for (const [from, to] of cases) assert.ok(codes(changed(from, to), file).includes('PUBLICATION'), `${file}: ${JSON.stringify(to)}`);
+  for (const [from, to] of [permit('\n      pages: read'), permit('\n      id-token: none'), permit(' read-all'), action('actions/upload-artifact')])
+    assert.ok(!codes(changed(from, to)).includes('PUBLICATION'), JSON.stringify(to));
+});
+
+test('the Pages workflow only checks, on pull requests and on demand', () => {
+  const doc = workflow('pages-demo.yml');
+  assert.ok('pull_request' in doc.on && 'workflow_dispatch' in doc.on);
+  assert.deepEqual(Object.keys(doc.jobs), ['pages-demo-checks']);
+  const job = doc.jobs['pages-demo-checks'];
+  assert.ok(!('if' in job) && !('needs' in job) && !('environment' in job) && !('permissions' in job));
+  assert.ok(job.steps.every((step) => !('if' in step)), 'no check may be conditional');
+  const commands = job.steps.map((step) => step.run ?? '').join('\n');
+  for (const command of [
+    'npm run check:boundaries',
+    'npm run test:build-policy',
+    'npm run build:pages-demo',
+    'npm run test:pages-demo:browser -- --artifact apps/web/dist-pages-demo',
+    'node scripts/verify-web-artifact.mjs --pages-demo apps/web/dist-pages-demo "$RUNNER_TEMP/pages-demo-evidence.json"',
+  ]) assert.ok(commands.split('\n').includes(command), command);
 });
 
 test('YAML outside the understood subset is refused rather than read loosely', () => {
