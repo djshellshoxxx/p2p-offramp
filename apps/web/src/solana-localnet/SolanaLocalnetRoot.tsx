@@ -196,6 +196,11 @@ function exitNote(exit: Exit, reason: SolanaExitReason, trade: SolanaTradeView):
 /** The same note without the top-up step, which needs a wallet. */
 const watchExitNote = (exit: Exit, reason: SolanaExitReason, trade: SolanaTradeView): string => exit === 'payout' && reason === 'rent-shortfall' && trade.rentTopUpLamports
   ? `Separate payout needs a rent top-up of ${trade.rentTopUpLamports} lamports from the wallet that sends it.` : exitNote(exit, reason, trade);
+/** Whose exit it is and whether it is open, before the sentence. Empty when the finalized read is not fresh. */
+function watchExitState(exit: Exit, trade: SolanaTradeView): string {
+  const state = trade.exits?.find(e => e.exit === exit);
+  return state ? `${exit} (${state.roles.join(' or ')}): ${state.open ? 'open' : 'closed'}. ` : '';
+}
 const exitNoteId = (trade: SolanaTradeView, exit: Exit) => `solana-exit-${exit}-${trade.id}`;
 /** Ties a disabled button to the sentence that says why, for assistive technology. */
 const describedBy = (trade: SolanaTradeView, exit: Exit) => trade.exitReasons ? { 'aria-describedby': exitNoteId(trade, exit) } : {};
@@ -592,9 +597,7 @@ export function SolanaLocalnetRoot() {
       <button disabled={blocked} onClick={() => void request({ type: 'recovery.export', tradeId: trade.id })}>Export public recovery JSON</button>
       <p>Public file: original trade terms, wallet addresses and deployment identity. Keep an encrypted backup for your private profile and transaction journal.</p>
       {manualRisk(trade.id, trade.role, trade.manualRiskAcknowledged)}
-      {watchOnly && <><h3>Exits at the last finalized check</h3>
-        {trade.exits?.length ? <ul>{trade.exits.map(exit => <li key={exit.exit}>{exit.exit} ({exit.roles.join(' or ')}): {exit.open ? 'open' : `closed (${exit.reason})`}</li>)}</ul>
-          : <p>Unavailable. Refresh finalized state to check again.</p>}</>}
+      {watchOnly && <h3>Exits at the last finalized check</h3>}
       {!watchOnly && <>
       <button disabled={blocked || !trade.manualRiskAcknowledged} onClick={() => void request({ type: 'wallet.connect', tradeId: trade.id })}>Connect {trade.role} wallet</button>
       {trade.role === 'seller' && <label className="solana-check"><input type="checkbox" disabled={blocked || !trade.manualRiskAcknowledged || snapshot.wallet?.tradeId !== trade.id} checked={received[trade.id] === true} onChange={e => setReceived({ ...received, [trade.id]: e.target.checked })} />I checked my bank account and received the agreed fiat payment.</label>}
@@ -603,7 +606,7 @@ export function SolanaLocalnetRoot() {
         <button {...describedBy(trade, 'payout')} disabled={blocked || !trade.manualRiskAcknowledged || !trade.canPayout} onClick={() => void prepare(trade, 'payout')}>Review separate payout</button></div>
       </>}
       {trade.exitReasons && <ul data-testid="exit-notes">{(['release', 'refund', 'payout'] as const).map(exit => <li key={exit} id={exitNoteId(trade, exit)} data-exit={exit} data-exit-reason={trade.exitReasons[exit]}>
-        {(watchOnly ? watchExitNote : exitNote)(exit, trade.exitReasons[exit], trade)}{' '}{!watchOnly && localBlock(exit, trade, snapshot.wallet?.tradeId === trade.id, received[trade.id] === true)}</li>)}</ul>}
+        {watchOnly && watchExitState(exit, trade)}{(watchOnly ? watchExitNote : exitNote)(exit, trade.exitReasons[exit], trade)}{' '}{!watchOnly && localBlock(exit, trade, snapshot.wallet?.tradeId === trade.id, received[trade.id] === true)}</li>)}</ul>}
       {!watchOnly && trade.rentTopUpLamports !== null && <label>Maximum rent top-up (lamports; required: {trade.rentTopUpLamports})<input value={topUp[trade.id] ?? '0'} inputMode="numeric" onChange={e => setTopUp({ ...topUp, [trade.id]: e.target.value })} /></label>}
       {trade.payoutBlockedBy.length > 0 && <p>Payout condition: {trade.payoutBlockedBy.join(', ')}</p>}
       {trade.payoutRecipientBlock && <p data-payout-recipient-block={trade.payoutRecipientBlock.reason}>No payout was sent. The SOL is still in escrow for the fixed recipient <code>{trade.payoutRecipientBlock.recipient}</code>. {trade.payoutRecipientBlock.reason === 'recipient-executable'

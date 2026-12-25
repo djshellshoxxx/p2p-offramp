@@ -314,13 +314,16 @@ test('the watch-only view is labelled and offers no signing, funding, consent or
     journalVersion: 1, manualRiskAcknowledged: false, canRelease: true, canRefund: true, canPayout: true, rentTopUpLamports: '5',
     intents: [{ ...dropped, action: 'payout', canRebuild: true }],
     exits: [{ exit: 'release', roles: ['seller'], open: true, reason: 'open' }, { exit: 'refund', roles: ['seller'], open: false, reason: 'before-deadline' },
-      { exit: 'payout', roles: ['seller', 'buyer'], open: false, reason: 'not-terminal' }] } });
+      { exit: 'payout', roles: ['seller', 'buyer'], open: false, reason: 'not-terminal' }],
+    exitReasons: reasons('open', 'before-deadline', 'not-terminal') } });
   assert.deepEqual(ui.created.map(args => args.slice(1)), [[null, 'watch-only']]);
   const root = ui.render(), text = words(root);
   assert.equal(root.props['data-watch-only'], 'true');
   assert.match(text, /Watch-only mode/); assert.match(text, /cannot sign, send, cancel or upgrade/);
-  assert.match(text, /release \(seller\): open/); assert.match(text, /refund \(seller\): closed \(before-deadline\)/);
-  assert.match(text, /payout \(seller or buyer\): closed \(not-terminal\)/);
+  assert.match(text, /release \(seller\): open\. Release is open/); assert.match(text, /refund \(seller\): closed\. Refund is closed until the deadline/);
+  assert.match(text, /payout \(seller or buyer\): closed\. Separate payout is closed until/);
+  assert.equal(text.match(/refund \(seller\)/g).length, 1, 'each exit is listed once');
+  assert.doesNotMatch(text, /before-deadline|not-terminal/, 'no raw reason code');
   assert.match(text, /An unsigned transaction created in this profile stays listed as prepared here\. A restored one may be recorded as dropped after it expires\./);
   assert.match(text, /may save finalized, failed or dropped outcomes/);
   assert.match(text, /payout: dropped/); assert.match(text, /buyer sends fiat outside escrow and may lose it/);
@@ -371,6 +374,18 @@ test('watch-only keeps the network identity, deadline timing and exit explanatio
   assert.match(words(byTestId(ui, 'exit-notes')), /needs a rent top-up of 1000 lamports/);
   assert.doesNotMatch(words(byTestId(ui, 'exit-notes')), /your wallet|Set the maximum/, 'no step this mode cannot take');
   assert.equal(nodes(ui.render(), n => n.type === 'input').length, 0, 'no top-up, receipt or consent input');
+});
+test('watch-only tells a buyer whether a seller exit is open, and claims no state without a fresh read', async t => {
+  const exits = [{ exit: 'release', roles: ['seller'], open: true, reason: 'open' }, { exit: 'refund', roles: ['seller'], open: false, reason: 'before-deadline' },
+    { exit: 'payout', roles: ['seller', 'buyer'], open: false, reason: 'not-terminal' }];
+  const ui = await mounted(t, {}, { watchOnly: true, trade: { ...FUNDED, role: 'buyer', exits, exitReasons: reasons('seller-only', 'seller-only', 'not-terminal') } });
+  assert.match(words(byTestId(ui, 'exit-notes')), /release \(seller\): open\. Release is for the seller wallet only\..*refund \(seller\): closed\. Refund is for the seller wallet only\./);
+  ui.changeTrade({ exits: [], exitReasons: reasons('unverified', 'unverified', 'unverified') });
+  const stale = words(byTestId(ui, 'exit-notes'));
+  assert.match(stale, /Release cannot be explained now: finalized state was not read in the last minute\. Refresh finalized state/);
+  assert.doesNotMatch(stale, /\): (?:open|closed)/);
+  const wallet = await mounted(t, {}, { trade: { ...FUNDED, exits } });
+  assert.doesNotMatch(words(byTestId(wallet, 'exit-notes')), /release \(seller\)/, 'the wallet view is unchanged');
 });
 test('watch-only ignores a review, balance check or journal upgrade claimed by a snapshot', async t => {
   const ui = await mounted(t, {}, { watchOnly: true, trade: { ...FUNDED, journalVersion: 1 } }), expiresAtMs = Date.now() + 20000;
