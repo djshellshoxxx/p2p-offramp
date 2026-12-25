@@ -5,6 +5,7 @@ import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, posix as pathPosix, relative, resolve, sep, win32 } from 'node:path';
 import { isMain } from './lib/is-main.mjs';
 import { OPTIONAL_PACKAGE_NAMES, isOptionalPackagePath } from './lib/optional-packages.mjs';
+import { isAllowedPackageEdge } from './lib/package-layers.mjs';
 import { API } from 'typescript/unstable/sync';
 import {
   isArrayLiteralExpression,
@@ -479,6 +480,10 @@ export async function inspectImportBoundaries(rootDir = process.cwd()) {
             addFinding(findings, parsed, imported.node, 'APP_IMPORT_OUTSIDE_BOUNDARY', imported.value);
           }
         } else if (kind?.kind === 'package') {
+          // Independent of the facade rule below: a public facade does not make an edge allowed.
+          if (targetPackage && targetPackage !== kind.name && !isAllowedPackageEdge(kind.name, targetPackage)) {
+            addFinding(findings, parsed, imported.node, 'PACKAGE_LAYER_VIOLATION', `${kind.name} -> ${targetPackage}`);
+          }
           if (targetPackage && targetPackage !== kind.name && !isPublicPackageFacade(root, resolved.path)) {
             addFinding(findings, parsed, imported.node, 'CROSS_PACKAGE_PRIVATE_IMPORT', imported.value);
           } else if (within(root, resolved.path) && !targetPackage && !isAppSource(root, resolved.path)) {
