@@ -243,7 +243,7 @@
         "packages/domain/src/intent-journal.ts",
         "packages/domain/src/tx-lifecycle.ts"
       ],
-      "residual": "A wallet speed-up made outside the journal can leave release and refund blocked. A sent Solana intent whose history the node has pruned stays open, with no guidance specific to that case."
+      "residual": "A wallet speed-up made outside the journal can leave release and refund blocked. A sent Solana intent whose history the node has pruned stays open, with no guidance specific to that case. The journal and lifecycle behaviour is wired in local profiles only."
     },
     {
       "id": "G13",
