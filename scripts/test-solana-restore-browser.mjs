@@ -287,9 +287,30 @@ export async function runSolanaRestoreBrowser() {
     await button('Return to wallet selection').click();
     await button('Use selected wallet').waitFor();
     assert.equal(received.length, 1); assert.equal(await profileId(), '');
+    // Same page and profiles, still no wallet: watch-only opens, exports and restores but offers no signing control.
+    await button('Open watch-only without a wallet').click();
+    await page.getByRole('heading', { name: 'Watch-only mode', exact: true }).waitFor(); await idle();
+    assert.equal(await main.getAttribute('data-watch-only'), 'true');
+    const noSigning = async () => assert.equal(await page.getByRole('button', { name: /^(Connect|Review|Confirm|Cancel|Acknowledge|Compose|Save seller|Verify this backup file)/ }).count(), 0);
+    await page.getByLabel('Profile', { exact: true }).selectOption(sourceId);
+    await page.getByLabel('Profile passphrase', { exact: true }).fill(DEST);
+    await button('Unlock recovery profile').click();
+    await wait(async () => await profileId() === sourceId, 'watch-only open'); await idle();
+    await page.locator('[data-journal-version="2"]').waitFor(); await noSigning();
+    const watchExport = page.waitForEvent('download'); await button('Export encrypted backup').click();
+    assert.deepEqual(await readFile(await (await watchExport).path()), exported); await idle();
+    assert.deepEqual(await encryptedRow(page, sourceId), upgraded.row, 'watch-only opening and export leave the encrypted row unchanged');
+    await lock(); const watchRestored = await restore(exported, DEST, PASS, 2); await noSigning();
+    assert.notEqual(await profileId(), sourceId); assert.deepEqual(watchRestored.journal, upgraded.journal);
+    assert.deepEqual(await encryptedRow(page, sourceId), upgraded.row);
+    await lock(); await button('Return to wallet selection').click(); await button('Use selected wallet').waitFor();
+    const watched = await state();
+    assert.deepEqual(watched.commands.slice(restricted.commands.length), ['status', 'profile.unlock', 'backup.export', 'profile.lock', 'backup.restore', 'profile.lock']);
+    assert.equal(watched.walletCalls, 0); assert.equal(watched.walletRequests, 0); assert.ok(watched.buffers.every(b => b.zero));
+    assert.equal(workers.length, 3); assert.equal(workers[2], workers[0]);
     assert.deepEqual(unexpected, []); assert.deepEqual(failures, []);
     console.log(JSON.stringify({ ok: true, kind: 'SOLANA_RESTORE_ACK_BROWSER_DIAGNOSTIC', browser: await browser.version(),
-      verifiedUpgradedBackup: true, lockedCiphertextWithoutWallet: true, actualEmittedApp: true, actualModuleWorker: true, encryptedIndexedDB: true, heldActualLockResponses: heldResponses,
+      verifiedUpgradedBackup: true, lockedCiphertextWithoutWallet: true, watchOnlyWithoutWallet: true, actualEmittedApp: true, actualModuleWorker: true, encryptedIndexedDB: true, heldActualLockResponses: heldResponses,
       manualRiskAcknowledged: true, freshConsentRequiredAfterRestore: true, explicitJournalUpgrade: true, populatedV2FreshKeyRestore: true, freshProfileAndKey: true, staleFileBufferDiscarded: true, submittedDocumentBufferDiscarded: true,
       walletPrompts: 0, rpcRequests: 0, financialTransactions: 0, nativeChainQualified: false, ReleaseEnabled: 0,
       artifactSha256: createHash('sha256').update(JSON.stringify(evidence.assets)).digest('hex') }));

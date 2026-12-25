@@ -4,6 +4,7 @@ import { runInNewContext } from 'node:vm';
 import { setImmediate as turn } from 'node:timers/promises';
 import { transformWithOxc } from 'vite';
 import { makeTerms } from '../../../packages/chain-solana/test/support.mjs';
+import { LOCAL_RESTORE_UNCERTAIN, localRestoreRefusal } from '../src/ui/local-restore-outcome.ts';
 
 const source = await readFile(new URL('../src/solana-localnet/SolanaLocalnetRoot.tsx', import.meta.url), 'utf8');
 const body = source.slice(source.indexOf('function download')).replace('export function SolanaLocalnetRoot', 'function SolanaLocalnetRoot');
@@ -39,7 +40,8 @@ async function mounted(t, initialProposal = {}, options = {}) {
       deadlineSeconds: '2000', escrow: 'public-escrow', state: 'funded', paidOut: false, chainTimeSeconds: '1000',
       restored: false, intents: [], payoutBlockedBy: [], rentTopUpLamports: null, canRelease: false, canRefund: false, canPayout: false, ...options.trade }] };
   if (options.snapshot) snapshot = { ...snapshot, ...options.snapshot };
-  const client = { snapshot: () => snapshot, subscribe(fn) { listener = fn; fn(snapshot); return () => {}; }, dispose() { disposals++; },
+  const created = [];
+  const client = { exportOnly: options.exportOnly === true, watchOnly: options.watchOnly === true, snapshot: () => snapshot, subscribe(fn) { listener = fn; fn(snapshot); return () => {}; }, dispose() { disposals++; },
     async request(command) {
       calls.push(command);
       if (forced) { const next = forced; forced = null; return next(); }
@@ -62,12 +64,13 @@ async function mounted(t, initialProposal = {}, options = {}) {
         previous.stop?.(); effects[at] = { callback, deps };
       } else effects[at] ??= { callback, deps };
     },
+    LOCAL_RESTORE_UNCERTAIN, localRestoreRefusal,
     MAX_BACKUP_BYTES: 64 * 1024 * 1024, Uint8Array, TextEncoder, Blob, document,
     URL: { createObjectURL(blob) { blobs.push(blob); return 'blob:ordinary-recovery-test'; }, revokeObjectURL() {} }, setTimeout() {},
     Date: ClockDate, setInterval(fn, ms) { timers.push({ fn, ms }); return timers.length; }, clearInterval(id) { cleared.push(id); },
     SOLANA_LOCALNET_BANNER: 'Local test', __P2P_SOLANA_LOCALNET_CONFIG__: {}, parseSolanaLocalnetConfig: async () => ({}),
-    createSolanaRecoveryClient: () => client,
-    discoverSolanaWallets(fn) { fn([{ id: 1, name: 'Ordinary fixture wallet', wallet: {} }]); return () => {}; },
+    createSolanaRecoveryClient(...args) { created.push(args); return client; },
+    discoverSolanaWallets(fn) { fn(options.watchOnly ? [] : [{ id: 1, name: 'Ordinary fixture wallet', wallet: {} }]); return () => {}; },
     useCallback: fn => fn, LocalBackupVerification: 'verify-backup', LockedBackup: 'locked-backup', React: { Fragment: 'fragment' }, jsx: (type, props, ...children) => ({ type, props: { ...props, children } }),
   };
   runInNewContext(`${emitted}\nglobalThis.Root = SolanaLocalnetRoot;`, context);
@@ -79,11 +82,16 @@ async function mounted(t, initialProposal = {}, options = {}) {
   const button = label => { const node = nodes(render(), n => n.type === 'button' && words(n) === label)[0]; assert.ok(node); return node; };
   const unmount = () => { if (live) { for (const effect of effects) effect.stop?.(); live = false; } };
   t.after(unmount); render();
-  nodes(render(), n => n.type === 'select' && n.props.id === 'solana-wallet-choice')[0].props.onChange({ target: { value: '1' } });
-  button('Use selected wallet').props.onClick(); await turn();
+  if (options.watchOnly) button('Open watch-only without a wallet').props.onClick();
+  else if (options.exportOnly) button('Export a locked backup without a wallet').props.onClick();
+  else {
+    nodes(render(), n => n.type === 'select' && n.props.id === 'solana-wallet-choice')[0].props.onChange({ target: { value: '1' } });
+    button('Use selected wallet').props.onClick();
+  }
+  await turn();
   const input = () => { const node = nodes(render(), n => n.type === 'textarea' && n.props.id === 'solana-funding-proposal-json')[0]; assert.ok(node); return node; };
   const fill = () => input().props.onChange({ target: { value: proposalText } });
-  return { render, button, input, fill, calls, downloads, unmount,
+  return { render, button, input, fill, calls, created, downloads, unmount,
     disposals: () => disposals, timers, cleared,
     /** Replace the snapshot the way a Worker broadcast would, and notify the document client's subscriber. */
     emit(fields) { snapshot = { ...snapshot, ...fields }; listener(snapshot); },

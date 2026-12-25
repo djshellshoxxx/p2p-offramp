@@ -1,5 +1,7 @@
 /** Purpose-bound seller funding and recovery. No generic RPC, secret read or acceptance command. */
 import type { SolanaReservationIdentity, RebuildOption } from '../../../../packages/chain-solana/localnet.ts';
+import type { SolanaPayoutRecipientBlock } from '../../../../packages/chain-solana/localnet.ts';
+import type { SolanaIntentDiagnostic } from '../../../../packages/chain-solana/localnet.ts';
 import type { BackupVerificationReceipt, TradeBinding } from '../../../../packages/schemas/index.ts';
 import type { NativeSolanaFundingTerms, SolanaFundingProposalRecord } from './funding-proposal.ts';
 import type { ComposedSolanaProposal, SolanaProposalInput } from './proposal-composer.ts';
@@ -35,6 +37,11 @@ export type SolanaCommand =
   | { readonly type: 'review.prepare'; readonly tradeId: string; readonly action: RecoveryAction;
       readonly fiatReceiptConfirmed?: boolean; readonly maxRentTopUpLamports?: string; readonly rebuildOf?: SolanaRebuild }
   | { readonly type: 'review.confirm' | 'funding.review.expire'; readonly reviewId: string };
+/** The complete watch-only surface. Anything absent here, including every later command, is refused without a wallet. */
+export const WATCH_ONLY_COMMANDS: ReadonlySet<SolanaCommand['type']> = new Set<SolanaCommand['type']>([
+  'status', 'profile.create', 'profile.unlock', 'profile.lock', 'backup.restore', 'backup.export', 'backup.exportLocked',
+  'recovery.import', 'recovery.export', 'refresh',
+]);
 export type SolanaWalletRequest = { readonly method: 'connect' } | {
   readonly method: 'signTransaction'; readonly account: string; readonly chain: 'solana:localnet'; readonly transaction: string;
 };
@@ -84,11 +91,17 @@ export interface SolanaTradeView {
   readonly journalVersion: 1 | 2 | null;
   readonly intents: readonly { readonly id: string; readonly identity?: SolanaReservationIdentity; readonly action: string; readonly state: string;
     readonly signature: string | null; readonly canRebuild: boolean }[];
+  /** Display only: why the last refresh could not settle an intent. Matches `intents` by id; grants and changes nothing. */
+  readonly intentDiagnostics?: readonly SolanaIntentDiagnostic[];
   readonly payoutBlockedBy: readonly string[]; readonly rentTopUpLamports: string | null;
+  /** Why the last payout review or confirmation was refused; null again after a new review or finalized read. */
+  readonly payoutRecipientBlock: SolanaPayoutRecipientBlock | null;
   readonly canRelease: boolean; readonly canRefund: boolean; readonly canPayout: boolean;
   readonly exitReasons: SolanaExitReasons;
   /** Display-only: release stops this many finalized chain seconds before the deadline (u64 decimal). */
   readonly releaseMarginSeconds: string;
+  /** Watch-only display of the exits a fresh finalized snapshot allows. Never eligibility to sign; empty when not fresh. */
+  readonly exits?: readonly { readonly exit: RecoveryAction; readonly roles: readonly ('seller' | 'buyer')[]; readonly open: boolean; readonly reason: string }[];
 }
 export interface SolanaFundingProposalView {
   readonly id: string; readonly binding: SolanaFundingProposalRecord['binding'];
@@ -102,6 +115,7 @@ export interface SolanaFundingProposalView {
   readonly journalVersion: 1 | 2 | null;
   readonly intents: readonly { readonly id: string; readonly identity?: SolanaReservationIdentity; readonly action: string; readonly state: string;
     readonly signature: string | null; readonly replacementOf: string | null }[];
+  readonly intentDiagnostics?: readonly SolanaIntentDiagnostic[];
 }
 export interface SolanaSnapshot {
   readonly version: 1; readonly phase: 'locked' | 'ready' | 'working'; readonly profileIds: readonly string[];
@@ -122,6 +136,7 @@ export type SolanaResult = { readonly ok: true; readonly snapshot: SolanaSnapsho
   | { readonly ok: false; readonly code: string; readonly snapshot: SolanaSnapshot };
 export interface SolanaBrowserClient {
   readonly exportOnly: boolean;
+  readonly watchOnly: boolean;
   request(command: SolanaCommand): Promise<SolanaResult>;
   subscribe(listener: (snapshot: SolanaSnapshot) => void): () => void;
   snapshot(): SolanaSnapshot | null;

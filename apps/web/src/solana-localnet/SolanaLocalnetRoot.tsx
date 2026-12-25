@@ -71,6 +71,11 @@ const FAILURES: Readonly<Record<string, FailureCopy>> = {
   UNFUNDABLE_WINDOW: said('action', 'These time limits cannot be funded. Allow more time to fund, and keep escrow expiry between 30 minutes plus the submit margin and 7 days.'),
   UNSAFE_PAYMENT_TEXT: said('action', 'The payment instructions contain hidden or control characters. Type them again as plain text.'),
 };
+/** Payout refusals from the recipient check. The app never sent the payout, before or after the wallet signed. */
+const PAYOUT_REFUSALS: Readonly<Record<string, FailureCopy>> = {
+  PAYOUT_RECIPIENT_RENT_SHORTFALL: said('action', 'The fixed recipient wallet cannot receive this payout yet, because it would stay below the balance the network requires. No payout was sent. Read the exact missing lamports on this trade.'),
+  PAYOUT_RECIPIENT_EXECUTABLE: said('action', 'The fixed recipient address is a program account, so it cannot receive this payout. No payout was sent. The SOL is still in escrow.'),
+};
 const GENERIC_FAILURE = said('refused', 'The request was refused. Nothing here confirms a transaction either way. Refresh finalized state and read the trade\'s transaction list before trying again.');
 /** After Confirm, any of these may mean the wallet or network already acted. The text then never invites a repeat. */
 const MAY_BE_SENT_CODES: ReadonlySet<string> = new Set(['BROADCAST_UNKNOWN', 'TIMEOUT', 'UNAVAILABLE', 'CANCELLED', 'LOCKED', 'CONFLICT',
@@ -99,6 +104,7 @@ function describeFailure(message: string, failed: FailedCommand, snapshot: Solan
   const copy = message === 'LIMIT_EXCEEDED' ? limitCopy(failed, snapshot)
     : failed?.type === 'review.confirm' && MAY_BE_SENT_CODES.has(message) ? said('unknown-outcome', MAY_BE_SENT)
     : failed?.type === 'journal.migration.confirm' && MAY_BE_SENT_CODES.has(message) ? said('unknown-outcome', UPGRADE_UNCERTAIN)
+    : Object.hasOwn(PAYOUT_REFUSALS, message) ? PAYOUT_REFUSALS[message]!
     : Object.hasOwn(FAILURES, message) ? FAILURES[message]! : GENERIC_FAILURE;
   return { text: copy.text, code: message, tone: copy.tone };
 }
@@ -106,6 +112,11 @@ const SESSION_LOCK_NOTE = `This profile locks by itself when this tab is hidden 
   `A review you have not confirmed is discarded when the profile locks, and every review expires after ${REVIEW_SECONDS} seconds. After a lock, unlock the profile, reconnect your wallet and refresh finalized state.`;
 const AUTO_LOCK_NOTICE = 'This profile locked without you pressing Lock profile. The tab was hidden, the session sat idle, or a step ended it. ' +
   'Any review you had not confirmed was discarded. To continue, unlock the profile, reconnect your wallet and refresh finalized state.';
+// Watch-only has no wallet to reconnect and no review to lose, so its notes name only the steps that mode has.
+const WATCH_LOCK_NOTE = `This profile locks by itself when this tab is hidden and after ${IDLE_MINUTES} minutes without a command. Refresh finalized state does not reset that timer. ` +
+  'After a lock, unlock the profile and refresh finalized state.';
+const WATCH_AUTO_LOCK_NOTICE = 'This profile locked without you pressing Lock profile. The tab was hidden, the session sat idle, or a step ended it. ' +
+  'To continue, unlock the profile and refresh finalized state.';
 const REVIEW_EXPIRED_NOTICE = `The review expired after ${REVIEW_SECONDS} seconds. Nothing was signed, sent or changed. Prepare it again, then confirm before the countdown ends.`;
 /** Whole seconds left, rounded up and never above one review, or null once expired or when an input is not finite. */
 function reviewSecondsLeft(expiresAtMs: number, nowMs: number): number | null {
@@ -182,6 +193,14 @@ function exitNote(exit: Exit, reason: SolanaExitReason, trade: SolanaTradeView):
   }
   return `${name} is closed.`;
 }
+/** The same note without the top-up step, which needs a wallet. */
+const watchExitNote = (exit: Exit, reason: SolanaExitReason, trade: SolanaTradeView): string => exit === 'payout' && reason === 'rent-shortfall' && trade.rentTopUpLamports
+  ? `Separate payout needs a rent top-up of ${trade.rentTopUpLamports} lamports from the wallet that sends it.` : exitNote(exit, reason, trade);
+/** Whose exit it is and whether it is open, before the sentence. Empty when the finalized read is not fresh. */
+function watchExitState(exit: Exit, trade: SolanaTradeView): string {
+  const state = trade.exits?.find(e => e.exit === exit);
+  return state ? `${exit} (${state.roles.join(' or ')}): ${state.open ? 'open' : 'closed'}. ` : '';
+}
 const exitNoteId = (trade: SolanaTradeView, exit: Exit) => `solana-exit-${exit}-${trade.id}`;
 /** Ties a disabled button to the sentence that says why, for assistive technology. */
 const describedBy = (trade: SolanaTradeView, exit: Exit) => trade.exitReasons ? { 'aria-describedby': exitNoteId(trade, exit) } : {};
@@ -197,6 +216,32 @@ function localBlock(exit: Exit, trade: SolanaTradeView, walletReady: boolean, re
   if (!flag && trade.intents.some(i => i.action === exit && i.state === 'dropped'))
     return `An earlier ${exit} was dropped. Use the "Review a new ${exit} after this definitive drop" button in the list below.`;
   return null;
+}
+type IntentDiagnostic = NonNullable<SolanaTradeView['intentDiagnostics']>[number];
+/** What the finalized escrow read says about one action. It never says which transaction caused it. */
+const effectText = (action: string, visible: boolean): string => action === 'fund' ? visible ? 'the escrow existed' : 'no escrow existed'
+  : `the escrow was ${visible ? '' : 'not '}${action === 'release' ? 'released' : action === 'refund' ? 'refunded' : 'paid out'}`;
+/** Why this record cannot be settled here and which independent route still works. Explains only; it offers no action. */
+function diagnosticText(why: IntentDiagnostic, action: string, watchOnly: boolean): readonly string[] {
+  const visible = why.effect === 'visible', seen = `At finalized slot ${why.observedSlot} ${effectText(action, visible)}.`;
+  if (why.reason === 'dropped-effect-visible') return [
+    `${seen} This restored record is still marked dropped: the backup held no signature for it, so this app cannot tell which transaction did it.`,
+    `Do not start this ${action} again. The exits shown above follow the escrow, not this record.`];
+  const history = 'To settle this record itself, run this app against a local validator that still has the full history, then refresh finalized state.';
+  const reason = [`This ${action} expired, so it can no longer be added to the chain, but this local validator cannot show whether it landed before that. ` +
+    `Its history starts at slot ${why.historyFromSlot} and would have to reach back to slot ${why.requiredSlot}.`,
+    why.effect === 'unknown' ? 'The escrow could not be checked after the expiry. Refresh finalized state to check it.'
+      : visible ? `${seen} That does not prove that this transaction did it, so the record stays open.`
+        : `${seen} The record stays open, because this app settles a record only from the transaction history.`,
+    'Nothing is sent again. Refreshing against the same history will not settle it, and this profile starts no other transaction for the trade while it is open.'];
+  if (action === 'fund' && !visible) return [...reason, ...(why.effect === 'absent' ? ['Without an escrow there is nothing to recover.'] : []), history];
+  if (action === 'payout' && visible) return [...reason, 'Nothing is left to pay out.', history];
+  return [...reason, 'To use the exits the escrow still allows, choose "Export public recovery JSON" on this trade, lock this profile, create a new profile and import that file with the same role. ' +
+    `This profile and its record stay as they are.${watchOnly ? ' Watch-only mode cannot sign, so open the new profile with a wallet selected.' : ''}`, history];
+}
+function intentDiagnostic(list: readonly IntentDiagnostic[] | undefined, intent: { readonly id: string; readonly action: string }, watchOnly: boolean) {
+  const why = list?.find(d => d.intentId === intent.id);
+  return why ? <div data-intent-diagnostic={why.reason} data-effect={why.effect}>{diagnosticText(why, intent.action, watchOnly).map(text => <p key={text}>{text}</p>)}</div> : null;
 }
 const EMPTY_DRAFT = { seller: '', buyer: '', amountBaseUnits: '', fiatCurrency: '', fiatMinorUnits: '', fiatScale: '2',
   acceptWindowSeconds: '3600', escrowWindowSeconds: '86400', paymentInstructions: '' };
@@ -222,6 +267,7 @@ export function SolanaLocalnetRoot() {
   const [received, setReceived] = useState<Record<string, boolean>>({}), [topUp, setTopUp] = useState<Record<string, string>>({});
   const busy = pending || snapshot?.phase === 'working', open = !!snapshot?.profileId;
   const exportOnly = client.current?.exportOnly === true, privateControls = !!client.current && !exportOnly;
+  const watchOnly = client.current?.watchOnly === true;
   const clearPrivate = () => {
     inputEpoch.current++; backupBytes.current?.fill(0); backupBytes.current = null;
     if (backupInput.current) backupInput.current.value = '';
@@ -314,14 +360,15 @@ export function SolanaLocalnetRoot() {
       if (next.profileId !== null && closedReview.current !== seen.id && Date.now() >= seen.expiresAtMs - 1500) setReviewExpired(true);
     }
   }
-  async function selectWallet(lockedOnly = false) {
+  async function selectWallet(lockedOnly = false, watch = false) {
     if (client.current) return;
     const selected = wallets.find(w => String(w.id) === choice);
-    if (!lockedOnly && !selected) { refuse('Select a Wallet Standard wallet.'); return; }
+    if (!lockedOnly && !watch && !selected) { refuse('Select a Wallet Standard wallet.'); return; }
     try {
       const config = await parseSolanaLocalnetConfig(__P2P_SOLANA_LOCALNET_CONFIG__);
       if (!active.current || client.current) return;
-      const created = createSolanaRecoveryClient(config, lockedOnly ? null : selected!.wallet); client.current = created;
+      const created = watch ? createSolanaRecoveryClient(config, null, 'watch-only')
+        : createSolanaRecoveryClient(config, lockedOnly ? null : selected!.wallet); client.current = created;
       created.subscribe(next => { if (active.current && client.current === created) {
         if (next.profileId === null || next.profileId !== observedProfile.current) clearPrivate();
         const scope = next.wallet ? next.wallet.tradeId + ':' + next.wallet.address : null;
@@ -330,7 +377,7 @@ export function SolanaLocalnetRoot() {
         watchSession(next);
       } });
       await request({ type: 'status' });
-    } catch { refuse(lockedOnly ? 'Locked backup export is unavailable.' :
+    } catch { refuse(watch ? 'Watch-only mode is unavailable.' : lockedOnly ? 'Locked backup export is unavailable.' :
       'This wallet does not support localnet sign-only transactions and change notifications.'); }
   }
   async function prepare(trade: SolanaTradeView, action: RecoveryAction, rebuildOf?: SolanaRebuild) {
@@ -356,7 +403,7 @@ export function SolanaLocalnetRoot() {
   const createMismatch = createConfirm !== '' && createConfirm.length >= createPass.length && createConfirm !== createPass;
   const message = error ?? snapshot?.error;
   const failure = message ? describeFailure(message, error === null ? null : failed, snapshot) : null, now = Date.now();
-  const migration = snapshot?.migrationReview;
+  const migration = watchOnly ? null : snapshot?.migrationReview;
   const blocked = busy || !!migration;
   function manualRisk(termsHash: string, role: 'seller' | 'buyer', acknowledged: boolean) {
     const key = role + ':' + termsHash + ':';
@@ -375,7 +422,7 @@ export function SolanaLocalnetRoot() {
         beneficiary and payment status. A payment may still be reversed after apparent receipt.</p>
       <p>At expiry anyone can refund an undecided escrow, and only for the original seller. This app offers refund to the seller wallet only.
         Release and refund only record the decision. After it, a separate payout transfers the SOL to the fixed recipient.</p>
-      {acknowledged ? <p>Risks acknowledged for these terms. This does not verify payment or peer acceptance.</p> :
+      {acknowledged ? <p>Risks acknowledged for these terms. This does not verify payment or peer acceptance.</p> : watchOnly ? null :
         <fieldset><legend>Before connecting a wallet, acknowledge each risk for these terms</legend>
           {check('withholding', 'I understand the buyer can lose fiat if the seller withholds release.')}
           {check('reversal', 'I understand fiat payments can be reversed after receipt.')}
@@ -398,7 +445,7 @@ export function SolanaLocalnetRoot() {
     if (!version) return null;
     return <div data-journal-version={version}>
       <p>Encrypted transaction journal v{version}</p>
-      {version === 1 && !migration && <button disabled={busy || !!snapshot?.review}
+      {version === 1 && !migration && !watchOnly && <button disabled={busy || !!snapshot?.review}
         onClick={() => void request({ type: 'journal.migration.prepare', tradeId })}>Review journal upgrade</button>}
       {migration?.binding.tradeId === tradeId && <div data-migration-id={migration.id}>
         <h3>Upgrade this journal from v1 to v2</h3>
@@ -418,6 +465,7 @@ export function SolanaLocalnetRoot() {
     </div>;
   }
   return <main className="solana-recovery" aria-busy={busy} data-release-enabled="0" data-profile-id={snapshot?.profileId ?? ''}
+    data-watch-only={watchOnly ? 'true' : undefined}
     data-phase={snapshot?.phase ?? 'locked'} data-wallet-account={snapshot?.wallet?.address ?? ''} data-wallet-trade={snapshot?.wallet?.tradeId ?? ''}>
     <header><p className="solana-banner">{SOLANA_LOCALNET_BANNER}</p><h1>Local Solana proposals and recovery</h1>
       <p>Save fixed seller proposals, explicitly review native SOL funding, or import the original recovery document for finalized escrow settlement.</p></header>
@@ -426,9 +474,18 @@ export function SolanaLocalnetRoot() {
       <p>Wallet names are unverified. Choosing a wallet does not connect it or request an account. Each connection asks separately after you review the local cluster.</p>
       <button type="button" onClick={() => void selectWallet()}>Use selected wallet</button>
       {!wallets.length && <p>No compatible wallet has registered with this page.</p>}
+      <p>Without a wallet you can still open or restore a profile, import a recovery document and check finalized escrow state.</p>
+      <button type="button" onClick={() => void selectWallet(false, true)}>Open watch-only without a wallet</button>
       <button type="button" onClick={() => void selectWallet(true)}>Export a locked backup without a wallet</button></section>}
+    {watchOnly && <section aria-labelledby="solana-watch-only-title"><h2 id="solana-watch-only-title">Watch-only mode</h2>
+      <p>No wallet is in use. This view cannot sign, send, cancel or upgrade anything. It can open or restore a profile,
+        import a recovery document, export backups and refresh finalized state. Opening, restoring, importing or refreshing
+        may save finalized, failed or dropped outcomes in your encrypted profile, and the recovery document of a proposal that was funded.</p>
+      <p>An unsigned transaction created in this profile stays listed as prepared here. A restored one may be recorded as dropped after it expires.
+        To act on an escrow, lock the profile, return to wallet selection and use the matching wallet.</p>
+    </section>}
     {exportOnly && <section><h2>Locked backup export</h2>
-      <p>Only encrypted copies of profiles stored in this browser are available here. Choose a wallet to open or restore a profile.</p>
+      <p>Only encrypted copies of profiles stored in this browser are available here. Return to wallet selection to open or restore a profile, with a wallet or watch-only.</p>
       {!busy && !snapshot?.profileIds.length && !message && <p>No local profiles found.</p>}
       <button disabled={busy} onClick={() => {
         if (pendingRequest.current || !client.current?.exportOnly) return;
@@ -451,7 +508,7 @@ export function SolanaLocalnetRoot() {
             if (pendingRequest.current || !previous || previous.exportOnly || previous.snapshot()?.profileId !== null || previous.snapshot()?.restoreUncertain) return;
             commandEpoch.current++; client.current = null; previous.dispose(); walletScope.current = null; observedProfile.current = null;
             setSnapshot(null); setError(null); setChoice(''); clearPrivate();
-          }}>Choose a different wallet</button></div>
+          }}>{watchOnly ? 'Return to wallet selection' : 'Choose a different wallet'}</button></div>
         <h3>Create a new profile</h3>
         <label>Passphrase for the new profile<input type="password" disabled={busy} value={createPass} minLength={12} maxLength={1024} autoComplete="new-password"
           aria-describedby="solana-create-help" onChange={e => setCreatePass(e.target.value)} /></label>
@@ -467,11 +524,11 @@ export function SolanaLocalnetRoot() {
         : <><p>Profile: <code>{snapshot?.profileId}</code></p>{snapshot?.wallet && <p>Connected wallet: <code>{snapshot.wallet.address}</code></p>}<div className="solana-actions"><button onClick={() => { lockWatch.current.userLock = true; clearPrivate(); void request({ type: 'profile.lock' }); }}>Lock profile</button>
           <button disabled={busy} onClick={() => void request({ type: 'backup.export' })}>Export encrypted backup</button>
           <button disabled={blocked} onClick={() => void request({ type: 'refresh' })}>Refresh finalized state</button></div>
-          <p data-testid="session-lock-note">{SESSION_LOCK_NOTE}</p></>}
+          <p data-testid="session-lock-note">{watchOnly ? WATCH_LOCK_NOTE : SESSION_LOCK_NOTE}</p></>}
     </section>}
-    {!open && autoLocked && <div role="status" data-testid="auto-lock-notice"><strong>Locked automatically</strong> {AUTO_LOCK_NOTICE}</div>}
+    {!open && autoLocked && <div role="status" data-testid="auto-lock-notice"><strong>Locked automatically</strong> {watchOnly ? WATCH_AUTO_LOCK_NOTICE : AUTO_LOCK_NOTICE}</div>}
     {reviewExpired && !snapshot?.review && !migration && <p role="status" data-testid="review-expired-notice">{REVIEW_EXPIRED_NOTICE}</p>}
-    {privateControls && verificationProfile && <LocalBackupVerification key={verificationProfile}
+    {privateControls && !watchOnly && verificationProfile && <LocalBackupVerification key={verificationProfile}
       profileId={verificationProfile} busy={blocked || !!snapshot?.review} verify={verifyBackup} />}
     {privateControls && !open && snapshot?.restoredProfileId && <p role="status">Backup saved as profile <code>{snapshot.restoredProfileId}</code>.
       It is locked. Choose this profile and unlock it with the new passphrase before importing the file again.</p>}
@@ -484,7 +541,7 @@ export function SolanaLocalnetRoot() {
       <button disabled={busy || !backup || !sourcePass || !newPass || !!snapshot?.restoreUncertain} onClick={() => { if (!backup || pendingRequest.current) return; const bytes = backup, s = sourcePass, d = newPass; backupBytes.current = null; clearPrivate(); void request({ type: 'backup.restore', bytes, sourcePassphrase: s, destinationPassphrase: d }); }}>Restore with a fresh key</button>
       <p>Restored transactions are reconciled with finalized chain state. They are never resent automatically.</p>
     </section>}
-    {open && <section><h2>Compose a seller funding proposal</h2>
+    {open && !watchOnly && <section><h2>Compose a seller funding proposal</h2>
       <p>Fill in native SOL terms for this local validator. Composing does not sign, send, save or establish peer acceptance.
         Deadlines count from the finalized chain time, not this device's clock.</p>
       {draftInput('seller', 'Seller address (your wallet, checked when you connect)', 44)}
@@ -507,7 +564,7 @@ export function SolanaLocalnetRoot() {
           <button onClick={() => download(new TextEncoder().encode(composed.proposalJson), `solana-funding-proposal-${composed.termsHash}.json`, 'application/json')}>Download proposal JSON</button>
         </div></div>}
     </section>}
-    {open && <section><h2>Save a seller funding proposal</h2>
+    {open && !watchOnly && <section><h2>Save a seller funding proposal</h2>
       <p>Paste the complete proposal JSON for this local validator. Saving retains the fixed terms in your encrypted profile. Peer acceptance has not been established, and saving does not prepare or send a transaction.</p>
       <div className="solana-field"><label htmlFor="solana-funding-proposal-json">Funding proposal JSON</label><textarea id="solana-funding-proposal-json" rows={5} value={proposal} maxLength={4096} disabled={blocked} onChange={e => setProposal(e.target.value)} /></div>
       <button disabled={blocked || !proposal} onClick={() => { if (pendingRequest.current) return; const text = proposal; setProposal(''); void request({ type: 'funding.proposal.import', text }); }}>Save seller funding proposal</button>
@@ -533,7 +590,7 @@ export function SolanaLocalnetRoot() {
         ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
       {proposal.bindingStatus === 'available' && !proposal.recoveryRetained && !proposal.escrowConflict &&
         manualRisk(proposal.binding.tradeId, 'seller', proposal.manualRiskAcknowledged)}
-      {proposal.bindingStatus === 'available' && !proposal.recoveryRetained && !proposal.escrowConflict && <div className="solana-actions">
+      {!watchOnly && proposal.bindingStatus === 'available' && !proposal.recoveryRetained && !proposal.escrowConflict && <div className="solana-actions">
         <button disabled={blocked || !proposal.manualRiskAcknowledged} onClick={() => void request({ type: 'funding.wallet.connect', proposalId: proposal.id })}>Connect seller wallet</button>
         <button disabled={blocked || !proposal.manualRiskAcknowledged || !proposal.walletConnected || proposal.state !== 'absent' ||
           proposal.intents.some(intent => !['finalized', 'failed', 'dropped', 'cancelled'].includes(intent.state)) ||
@@ -543,11 +600,12 @@ export function SolanaLocalnetRoot() {
       {proposal.bindingStatus === 'available' && !proposal.recoveryRetained && !proposal.escrowConflict &&
         journal(proposal.binding.tradeId, proposal.journalVersion)}
       <ul>{proposal.intents.map(intent => <li key={intent.id}>{intent.action}: {intent.state} {intent.signature && <code>{intent.signature}</code>}
-        {intent.action === 'fund' && intent.state === 'dropped' && !proposal.intents.some(next => next.replacementOf === intent.id) &&
+        {!watchOnly && intent.action === 'fund' && intent.state === 'dropped' && !proposal.intents.some(next => next.replacementOf === intent.id) &&
           proposal.bindingStatus === 'available' && !proposal.recoveryRetained && !proposal.escrowConflict &&
           <button disabled={blocked || !proposal.manualRiskAcknowledged || !proposal.walletConnected || proposal.state !== 'absent' ||
             proposal.intents.some(record => !['finalized', 'failed', 'dropped', 'cancelled'].includes(record.state))}
             onClick={() => void request({ type: 'funding.prepare', proposalId: proposal.id, rebuildOf: intent.identity ?? intent.id })}>Review new funding after this definitive drop</button>}
+        {!proposal.recoveryRetained && intentDiagnostic(proposal.intentDiagnostics, intent, watchOnly)}
       </li>)}</ul>
     </section>)}
     {open && <section><h2>Import the original recovery document</h2>
@@ -566,21 +624,28 @@ export function SolanaLocalnetRoot() {
       <button disabled={blocked} onClick={() => void request({ type: 'recovery.export', tradeId: trade.id })}>Export public recovery JSON</button>
       <p>Public file: original trade terms, wallet addresses and deployment identity. Keep an encrypted backup for your private profile and transaction journal.</p>
       {manualRisk(trade.id, trade.role, trade.manualRiskAcknowledged)}
+      {watchOnly && <h3>Exits at the last finalized check</h3>}
+      {!watchOnly && <>
       <button disabled={blocked || !trade.manualRiskAcknowledged} onClick={() => void request({ type: 'wallet.connect', tradeId: trade.id })}>Connect {trade.role} wallet</button>
       {trade.role === 'seller' && <label className="solana-check"><input type="checkbox" disabled={blocked || !trade.manualRiskAcknowledged || snapshot.wallet?.tradeId !== trade.id} checked={received[trade.id] === true} onChange={e => setReceived({ ...received, [trade.id]: e.target.checked })} />I checked my bank account and received the agreed fiat payment.</label>}
       <div className="solana-actions"><button {...describedBy(trade, 'release')} disabled={blocked || !trade.manualRiskAcknowledged || !trade.canRelease || !received[trade.id]} onClick={() => void prepare(trade, 'release')}>Review release</button>
         <button {...describedBy(trade, 'refund')} disabled={blocked || !trade.manualRiskAcknowledged || !trade.canRefund} onClick={() => void prepare(trade, 'refund')}>Review refund</button>
         <button {...describedBy(trade, 'payout')} disabled={blocked || !trade.manualRiskAcknowledged || !trade.canPayout} onClick={() => void prepare(trade, 'payout')}>Review separate payout</button></div>
+      </>}
       {trade.exitReasons && <ul data-testid="exit-notes">{(['release', 'refund', 'payout'] as const).map(exit => <li key={exit} id={exitNoteId(trade, exit)} data-exit={exit} data-exit-reason={trade.exitReasons[exit]}>
-        {exitNote(exit, trade.exitReasons[exit], trade)}{' '}{localBlock(exit, trade, snapshot.wallet?.tradeId === trade.id, received[trade.id] === true)}</li>)}</ul>}
-      {trade.rentTopUpLamports !== null && <label>Maximum rent top-up (lamports; required: {trade.rentTopUpLamports})<input value={topUp[trade.id] ?? '0'} inputMode="numeric" onChange={e => setTopUp({ ...topUp, [trade.id]: e.target.value })} /></label>}
+        {watchOnly && watchExitState(exit, trade)}{(watchOnly ? watchExitNote : exitNote)(exit, trade.exitReasons[exit], trade)}{' '}{!watchOnly && localBlock(exit, trade, snapshot.wallet?.tradeId === trade.id, received[trade.id] === true)}</li>)}</ul>}
+      {!watchOnly && trade.rentTopUpLamports !== null && <label>Maximum rent top-up (lamports; required: {trade.rentTopUpLamports})<input value={topUp[trade.id] ?? '0'} inputMode="numeric" onChange={e => setTopUp({ ...topUp, [trade.id]: e.target.value })} /></label>}
       {trade.payoutBlockedBy.length > 0 && <p>Payout condition: {trade.payoutBlockedBy.join(', ')}</p>}
+      {trade.payoutRecipientBlock && <p data-payout-recipient-block={trade.payoutRecipientBlock.reason}>No payout was sent. The SOL is still in escrow for the fixed recipient <code>{trade.payoutRecipientBlock.recipient}</code>. {trade.payoutRecipientBlock.reason === 'recipient-executable'
+        ? 'That address is a program account, so this payout cannot be delivered to it.'
+        : `With this principal that wallet would still be ${trade.payoutRecipientBlock.shortfallLamports} lamports below the ${trade.payoutRecipientBlock.rentExemptMinimum} lamports the network requires it to hold. Once its own balance is at least ${trade.payoutRecipientBlock.rentExemptMinimum} lamports, review the payout again.`}</p>}
       {journal(trade.id, trade.journalVersion)}
       <ul>{trade.intents.map(intent => <li key={intent.id}>{intent.action}: {intent.state} {intent.signature && <code>{intent.signature}</code>}
-        {intent.canRebuild === true && intent.state === 'dropped' && ['release', 'refund', 'payout'].includes(intent.action) && <button disabled={blocked || !trade.manualRiskAcknowledged || (intent.action === 'release' && !received[trade.id])}
+        {intentDiagnostic(trade.intentDiagnostics, intent, watchOnly)}
+        {!watchOnly && intent.canRebuild === true && intent.state === 'dropped' && ['release', 'refund', 'payout'].includes(intent.action) && <button disabled={blocked || !trade.manualRiskAcknowledged || (intent.action === 'release' && !received[trade.id])}
           onClick={() => void prepare(trade, intent.action as RecoveryAction, intent.identity ?? intent.id)}>Review a new {intent.action} after this definitive drop</button>}</li>)}</ul>
     </section>)}
-    {snapshot?.review && <section aria-labelledby="solana-review-title" data-review-id={snapshot.review.id}><h2 id="solana-review-title">Review this exact transaction</h2>
+    {!watchOnly && snapshot?.review && <section aria-labelledby="solana-review-title" data-review-id={snapshot.review.id}><h2 id="solana-review-title">Review this exact transaction</h2>
       <dl>{snapshot.review.fields.map(field => <div key={field.label}><dt>{field.label}</dt><dd>{field.value}</dd></div>)}</dl>
       <p data-testid="review-seconds-left">{reviewCountdown(snapshot.review.expiresAtMs, now)}</p>
       <p>Your wallet signs only this message. The client records the transaction signature before one broadcast attempt.</p>

@@ -48,6 +48,8 @@ Paste that JSON (up to 4,096 UTF-8 bytes) into **Funding proposal JSON** in an o
 review the manual risks and check each acknowledgment. Choose **Acknowledge settlement risks**,
 then **Connect seller wallet** and **Review funding**. Check the parties, principal in
 lamports, escrow and deadlines. Fees, rent and total debit are shown as unknown.
+**Buyer payout readiness** warns when the principal is too small for the buyer's wallet to receive. It is advice from
+one finalized read: a warning or an unknown result never blocks funding.
 **Confirm and sign in wallet** requests one signature for the reviewed message.
 An uncertain send stays in the journal. Use **Refresh finalized state** to reconcile it.
 A finalized escrow adds a recovery card. A definitively dropped funding attempt requires an
@@ -62,6 +64,13 @@ public recovery document into **Recovery JSON**. Set **Your role** to **Buyer**
 and choose **Verify and save recovery document**. Choose **Decline and stay
 read-only**, then **Refresh finalized state** to inspect the escrow. Keep each
 party's encrypted backup private.
+
+To inspect trades without a wallet, choose **Open watch-only without a wallet**. You can open, create or restore a
+profile, import a recovery document, export, and refresh finalized escrow state and exits. This mode cannot connect,
+compose or save a proposal, fund, review, sign, send, cancel or upgrade a journal. It may save finalized, failed or
+dropped outcomes in the encrypted profile, and the recovery document of a proposal that was funded. An unsigned
+transaction created in this profile stays listed as prepared; opening the same profile with a wallet selected cancels
+it. A restored unsigned transaction may be recorded as dropped after it expires.
 
 To save ciphertext without selecting a wallet, choose **Export a locked backup
 without a wallet**. Under **Export a locked profile**, select the local ID, read
@@ -100,6 +109,34 @@ top-up. Confirmation rechecks finalized eligibility and the original blockhash b
 The signature and durable send marker are written with encrypted vault CAS **before** one RPC send. An uncertain
 intent stays unresolved until finalized history proves an outcome or definitive expiry. Replacement then needs an
 explicit new review; its provenance belongs to the new current profile. Release/refund never bundle payout.
+
+Preparing or confirming a payout first reads the fixed recipient wallet at finalized commitment. If the principal
+would leave that wallet below its rent-exempt minimum, the app refuses before the wallet opens and names the exact
+missing lamports and the minimum. An executable recipient is refused too. The profile stays unlocked, no transaction
+is sent, and the SOL stays in escrow. Bring that wallet to the stated minimum, then review the payout again. A failed
+recipient read also refuses the payout, with a general error. The other party's wallet is not read for a payout, so its
+state cannot block one. Release and refund never depend on the recipient's balance.
+
+### When a transaction cannot be settled here
+
+A validator that no longer keeps the blocks around an expired transaction cannot show whether it landed. The record then
+stays open and this profile starts no other transaction for that trade. **Refresh finalized state** shows the reason
+under the transaction, also in watch-only mode: the first slot the validator still has, the slot it would need, and what
+the escrow showed at a named finalized slot after the expiry. The escrow state is not proof of what that transaction did.
+Nothing is sent again, and the saved record does not change.
+
+Two routes work:
+
+- **Use the exits the escrow still allows.** Choose **Export public recovery JSON** on the trade, lock the profile, create
+  a new profile and import the file with the same role. The new profile starts from finalized escrow state. The first
+  profile and its record stay as they are.
+- **Settle the record.** Run the app against a local validator that still has the full history and refresh.
+
+An uncertain funding attempt without an escrow has nothing to recover, so only the second route applies to it.
+
+A restored transaction without a saved signature is recorded as dropped after it expires. If the escrow shows its effect
+anyway, for example a release sent from the original device, the app says so beside the record and does not name a sender.
+The state stays dropped, and a payout the escrow allows stays available.
 
 ## Local fixture boundary
 
