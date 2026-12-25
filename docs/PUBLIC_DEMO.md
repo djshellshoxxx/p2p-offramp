@@ -7,9 +7,15 @@ deployment, or activation of the separate EVM and Solana localnet compositions.
 
 **Publication is on hold.** On December 20, 2026 the owner wrote on
 [pull request 326](https://github.com/djshellshoxxx/p2p-offramp/pull/326): "No Pages publication or
-public activation is authorized by this work." Publication stays held until the owner approves a
-non-deploying landing configuration or gives explicit deployment authority. Nothing in this
-repository publishes the demo.
+public activation is authorized by this work." About the Pages workflow the owner wrote the same day:
+"The current owner directive prohibits deployment; `ReleaseEnabled=0` does not itself gate this
+workflow. Keep the demo build, artifact verification and browser checks, but hold any integration
+that would introduce automatic publication until the owner supplies an approved non-deploying landing
+configuration or explicit deployment authority."
+
+The checks-only workflow described under Publishing is a proposal for such a configuration. It is not
+the owner's approval and it does not lift the prohibition on deployment. Nothing in this repository
+publishes the demo.
 
 ## Try it
 
@@ -64,8 +70,11 @@ in use; response-header framing protection is not claimed. Build evidence contin
 
 The repository has the `pages-demo` build profile, its verification and a checks-only workflow,
 `.github/workflows/pages-demo.yml`, that builds and verifies the demo. That workflow has no upload or
-deploy step and requests no Pages permission; `scripts/tests/workflow-policy.test.mjs` fails any
-workflow that does. Nothing here publishes automatically. Publication
+deploy step and requests no Pages permission. `scripts/tests/workflow-policy.test.mjs` refuses any
+workflow that requests `write-all`, the `pages` or the `id-token` write permission, or that uses a
+Pages action (`actions/configure-pages`, `actions/upload-pages-artifact`, `actions/deploy-pages`). The
+test cannot recognise a deployment made by an ordinary command in a `run` step, so every workflow
+change still needs review. Nothing here publishes automatically. Publication
 requires a separate reviewed change that the owner approves, and a deployment run started by the
 owner on `main`. Existing repository CI and review requirements still apply before merge.
 

@@ -57,6 +57,14 @@ export { MAX_BACKUP_BYTES, MAX_VAULT_PROFILES } from '../../../packages/schemas/
 const LOCKED: PublicStatus = Object.freeze({ state: 'locked' });
 const UNLOCKED: PublicStatus = Object.freeze({ state: 'unlocked' });
 
+/**
+ * Runtime failure codes that the closed diagnostics error list (a specified schema) does not name. They are skipped,
+ * never recorded. The mapped type keeps the two lists in step: a new runtime code that diagnostics does not know fails
+ * the typecheck here until it is named below or added to the diagnostics list, which is an owner decision.
+ */
+type UnrecordedCode = Exclude<RuntimeErrorCode, DiagnosticInput['errorCode']>;
+const UNRECORDED: Readonly<Record<UnrecordedCode, true>> = Object.freeze({ REKEY_REQUIRED: true });
+
 export type AppServicesOptions = AppRuntimeOptions & { readonly diagnostics?: Pick<Diagnostics, 'record'> | null };
 
 /** Options are trusted composition/test dependencies; no imported configuration can enable a wallet or network. */
@@ -64,11 +72,14 @@ export async function startAppServices(options: AppServicesOptions = {}): Promis
   const { diagnostics, ...runtimeOptions } = options;
   /** Diagnostics receive fixed labels and the typed failure code only, never the result, its input or error text.
    * The library drops anything outside its closed lists. Operations without a listed name are not reported.
-   * A runtime code that the diagnostics list does not name (REKEY_REQUIRED) is refused there, so it is not recorded;
-   * the cast below only states that the library, not this caller, decides which codes it keeps. */
+   * A runtime code that the diagnostics list does not name is skipped here and never recorded (see UNRECORDED). */
   const report = <R extends RuntimeResult<unknown>>(module: DiagnosticInput['module'], operation: DiagnosticInput['operation'], result: R): R => {
-    try { if (!result.ok) diagnostics?.record({ module, operation, errorCode: result.error.code as DiagnosticInput['errorCode'], routeState: 'unknown', chainNamespace: 'none' }); }
-    catch { /* A diagnostics failure never changes the caller's result. */ }
+    try {
+      if (!result.ok) {
+        const code: RuntimeErrorCode = result.error.code;
+        if (!Object.hasOwn(UNRECORDED, code)) diagnostics?.record({ module, operation, errorCode: code as Exclude<RuntimeErrorCode, UnrecordedCode>, routeState: 'unknown', chainNamespace: 'none' });
+      }
+    } catch { /* A diagnostics failure never changes the caller's result. */ }
     return result;
   };
   const opened = await AppRuntime.start({ version: 1, ReleaseEnabled: 0, connectOrigins: [] }, {

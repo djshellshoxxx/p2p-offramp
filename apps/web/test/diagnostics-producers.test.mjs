@@ -128,6 +128,18 @@ test('a failure code that the diagnostics list does not name is returned unchang
   await services.dispose();
 });
 
+test('a failure code outside the diagnostics list is never handed to the recorder', async () => {
+  // The recorder would refuse the code anyway; the caller must not depend on that refusal.
+  const seen = [], port = new Port(), services = await begin(port, { record: input => { seen.push(input.errorCode); return { ok: true }; } });
+  port.code = 'REKEY_REQUIRED';
+  assert.equal((await services.status()).error.code, 'REKEY_REQUIRED');
+  assert.deepEqual(seen, [], 'an unlisted code is skipped before the recorder is called');
+  port.code = 'LOCKED';
+  assert.equal((await services.status()).error.code, 'LOCKED');
+  assert.deepEqual(seen, ['LOCKED'], 'a listed code still reaches the recorder');
+  await services.dispose();
+});
+
 test('a failed startup is recorded as init', async () => {
   const { diagnostics } = await configured();
   const result = await startAppServices({ createWorker: () => { throw Error('SECRET worker detail'); }, lifecycle: false, diagnostics });

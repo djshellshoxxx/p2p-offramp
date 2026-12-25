@@ -1,6 +1,7 @@
 // CI rules for .github/workflows, enforced without any dependency.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 
 const root = new URL('../../', import.meta.url);
@@ -322,6 +323,33 @@ test('the container build cannot be skipped and still report success', () => {
     'Run foundation lab inside devcontainer', 'Verify generated foundation lab evidence',
     'Emit bounded foundation lab failure summary', 'Clean up isolated lab workspace',
   ]);
+});
+
+// The assertions above name the intent. They cannot list every way to switch a step off (a swallowed exit status, a
+// replaced body, another shell, a default, a narrowed trigger), so the whole parsed workflow is pinned as well: triggers
+// with their filters, defaults, permissions, concurrency and every key of every step. A reviewed change to
+// devcontainer.yml updates this digest in the same commit, which makes the change visible to the reviewer of this test.
+const canonical = (value) => Array.isArray(value) ? value.map(canonical)
+  : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonical(value[key])])) : value;
+const digest = (value) => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
+const QUALIFICATION_WORKFLOW_SHA256 = 'aec3b6d2499e964f45168b9a3e980f1444f2f3995409876be604560356cef132';
+
+test('the container qualification workflow is pinned as a whole', () => {
+  const doc = workflow('devcontainer.yml'), job = doc.jobs.devcontainer;
+  assert.deepEqual(Object.keys(doc).sort(), ['concurrency', 'jobs', 'name', 'on', 'permissions'], 'no workflow-level defaults or env');
+  assert.deepEqual(Object.keys(doc.jobs), ['devcontainer'], 'one job');
+  assert.deepEqual(Object.keys(doc.on.pull_request), ['paths'], 'pull requests are filtered by path only, never by branch or activity type');
+  assert.ok(!('defaults' in job) && !('continue-on-error' in job) && !('strategy' in job));
+  for (const step of job.steps) assert.ok(!('shell' in step) && !('continue-on-error' in step), `${step.name}: no shell override and no tolerated failure`);
+  assert.equal(digest(doc), QUALIFICATION_WORKFLOW_SHA256,
+    'devcontainer.yml changed: check that no trigger, default, shell or step body weakens the qualification, then update the pin');
+});
+
+test('the digest ignores key order and comments but not content', () => {
+  const base = parseYaml('a:\n  b: 1\n  c: [x, y]\nd: one');
+  assert.equal(digest(parseYaml('# note\nd: one\na:\n  c: [x, y]\n  b: 1')), digest(base));
+  for (const other of ['a:\n  b: 1\n  c: [y, x]\nd: one', 'a:\n  b: 2\n  c: [x, y]\nd: one', 'a:\n  b: 1\n  c: [x, y]\nd: one\ne: 1', 'a:\n  b: 1\n  c: [x, y]\nd: "one "'])
+    assert.notEqual(digest(parseYaml(other)), digest(base), JSON.stringify(other));
 });
 
 test('the pinned Node release is the devcontainer release', () => {
