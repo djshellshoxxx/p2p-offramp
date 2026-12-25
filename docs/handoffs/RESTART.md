@@ -4,6 +4,8 @@ Start with the [20 December integration plan](../engineering/CORE_INTEGRATION_20
 [accepted decisions](../adr/ACCEPTED-DECISIONS-2026-11-04.md). Refresh the main and pull request head IDs
 before relying on hosted checks. Preserve the D8 approval gate and the owner-controlled D2 trust root.
 
+**Provenance of the split-stack withdrawal.** [#306 at `2055a692`](https://github.com/djshellshoxxx/p2p-offramp/blob/2055a6921c72c482642a8e84d2f7a1590e529546/docs/handoffs/RESTART.md) (blob `28536ac5`) is the donor of this pointer. On 9 December 2026 it withdrew the 4 November plan to merge the split stack #36 to #48 in order. The owner had chosen per-area extraction onto fresh branches from `main` on 18 November, and the donor mapped each stack stage to its current area. Do not follow the merge order below. The living dispositions are in the [consolidation ledger](../consolidation/LEDGER.md), which pins that donor mapping.
+
 ## Historical restart contract from 4 November 2026
 
 The following records describe the old split of PR #26. They are retained for provenance.
