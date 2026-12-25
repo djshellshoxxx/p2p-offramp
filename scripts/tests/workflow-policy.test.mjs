@@ -9,27 +9,37 @@ const read = (path) => readFileSync(new URL(path, root), 'utf8');
 const workflow = (name) => parseYaml(read(`.github/workflows/${name}`));
 
 // The YAML subset the workflows use. Anything outside it throws, so no construct can hide from a rule.
+// Reject control chars (except LF/CR/HT) and all Unicode whitespace/format chars so JS regexes cannot
+// disagree with YAML on indentation, blank lines, comments or token boundaries (e.g. U+00A0 NBSP).
+const FORBIDDEN_YAML_CHAR = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00a0\u1680\u2000-\u200f\u2028-\u202f\u205f\u2060\u3000\ufeff]/;
+const trimAsciiSpaces = (s) => s.replace(/^ +| +$/g, '');
+
 function parseYaml(source) {
+  if (FORBIDDEN_YAML_CHAR.test(source)) throw new Error('UNSUPPORTED_YAML: forbidden whitespace or control character');
+  if (/\r(?!\n)/.test(source)) throw new Error('UNSUPPORTED_YAML: bare carriage return');
   const lines = source.split(/\r?\n/);
   let at = 0;
   const fail = (why) => { throw new Error(`UNSUPPORTED_YAML line ${at + 1}: ${why}`); };
   const peek = () => {
-    while (at < lines.length && /^\s*(#.*)?$/.test(lines[at])) at++;
+    while (at < lines.length && /^ *(?:#.*)?$/.test(lines[at])) at++;
     if (at >= lines.length) return null;
     const [, space, text] = /^( *)(.*)$/.exec(lines[at]);
     if (text.startsWith('\t')) fail('tab indentation');
     return { indent: space.length, text };
   };
   const uncomment = (value) => {
-    const quoted = /^('(?:[^']|'')*'|"[^"]*")(\s+#.*)?\s*$/.exec(value);
-    return quoted ? quoted[1] : value.replace(/(^|\s)#.*$/, '').trim();
+    const quoted = /^('(?:[^']|'')*'|"[^"]*")([ ]+#.*)? *$/.exec(value);
+    if (quoted) return quoted[1];
+    if (value.includes('\t')) fail('tab character');
+    return trimAsciiSpaces(value.replace(/(^| +)#.*$/, ''));
   };
   const scalar = (value) => {
+    if (value.includes('\t')) fail('tab character');
     if (value.startsWith("'")) return (/^'((?:[^']|'')*)'$/.exec(value) ?? fail('quoted scalar'))[1].replaceAll("''", "'");
     if (value.startsWith('"')) return (/^"([^"\\]*)"$/.exec(value) ?? fail('quoted scalar'))[1];
     if (value.startsWith('[')) {
       const inner = (/^\[([^[\]{}]*)\]$/.exec(value) ?? fail('flow sequence'))[1];
-      return inner.split(',').map((item) => item.trim()).filter(Boolean).map(scalar);
+      return inner.split(',').map(trimAsciiSpaces).filter(Boolean).map(scalar);
     }
     if (/^[&*!{}<>|%@`?]/.test(value) || /: |:$/.test(value)) fail('unsupported syntax');
     if (value === 'true' || value === 'false') return value === 'true';
@@ -38,8 +48,11 @@ function parseYaml(source) {
   const literal = (indent, chomp) => {
     const body = [];
     for (let inner = 0; at < lines.length; at++) {
-      const line = lines[at], width = line.length - line.trimStart().length;
-      if (line.trim() === '') { body.push(''); continue; }
+      const line = lines[at];
+      if (/^ *$/.test(line)) { body.push(''); continue; }
+      const [, leading, rest] = /^( *)(.*)$/.exec(line);
+      if (rest.startsWith('\t') && leading.length <= indent) fail('tab indentation');
+      const width = leading.length;
       if (width <= indent) break;
       inner ||= width;
       if (width < inner) fail('block scalar indentation');
@@ -293,15 +306,35 @@ test('the Pages workflow only checks, on pull requests and on demand', () => {
 });
 
 test('YAML outside the understood subset is refused rather than read loosely', () => {
-  for (const source of ['jobs: &shared\n  a: 1', 'jobs: { a: 1 }', 'a: 1\na: 2', 'a:\n\tb: 1', 'a: one\n  two', 'a: >\n  folded', '"a": 1', 'a:\n- b', '---\na: 1', 'a: "x\\n"', 'jobs:\n  __proto__:\n    a: 1'])
+  for (const source of [
+    'jobs: &shared\n  a: 1', 'jobs: { a: 1 }', 'a: 1\na: 2', 'a:\n\tb: 1', 'a: one\n  two', 'a: >\n  folded',
+    '"a": 1', 'a:\n- b', '---\na: 1', 'a: "x\\n"', 'jobs:\n  __proto__:\n    a: 1',
+    // Unicode whitespace & control-char parser-differential mutations (e.g. NBSP hiding commands in run blocks)
+    'a:\n\u00a0\u00a0b: 1', 'run: |\n  echo ok\n\u00a0\u00a0docker build fallback', '\ufeffname: x',
+    'a: 1\u00a0# comment', 'a: 1\u2028b: 2', 'a: 1\u2029b: 2', 'a: 1\x0bb: 2', 'a: 1\x0cb: 2',
+    'a: 1\rb: 2', 'a: 1\t# tab before comment', 'a: [1,\t2]', 'a: 1\u200b',
+  ])
     assert.throws(() => parseYaml(source), /UNSUPPORTED_YAML/, JSON.stringify(source));
 });
 
 const workflows = readdirSync(new URL('.github/workflows/', root)).filter((name) => /\.ya?ml$/.test(name));
 
-test('every committed workflow satisfies the CI rules', () => {
+test('every committed workflow satisfies the CI rules and has unique name and concurrency group', () => {
   assert.ok(workflows.includes('vault-foundation.yml') && workflows.includes('devcontainer.yml'), 'workflows not found');
-  assert.deepEqual(workflows.flatMap((name) => violations(name, workflow(name)).map((entry) => `${name}: ${entry}`)), []);
+  const parsed = workflows.map((name) => [name, workflow(name)]);
+  assert.deepEqual(parsed.flatMap(([name, doc]) => violations(name, doc).map((entry) => `${name}: ${entry}`)), []);
+  const seenNames = new Map(), seenGroups = new Map();
+  for (const [file, doc] of parsed) {
+    assert.equal(typeof doc.name, 'string', `${file}: workflow name must be a string`);
+    assert.ok(doc.name.trim().length > 0, `${file}: workflow name must be non-empty`);
+    assert.ok(!seenNames.has(doc.name), `duplicate workflow name ${JSON.stringify(doc.name)} in ${file} and ${seenNames.get(doc.name)}`);
+    seenNames.set(doc.name, file);
+    const group = doc.concurrency?.group;
+    if (typeof group === 'string' && !group.includes('${{ github.workflow }}')) {
+      assert.ok(!seenGroups.has(group), `duplicate literal concurrency group ${JSON.stringify(group)} in ${file} and ${seenGroups.get(group)}`);
+      seenGroups.set(group, file);
+    }
+  }
 });
 
 test('the container build cannot be skipped and still report success', () => {
