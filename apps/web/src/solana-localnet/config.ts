@@ -14,6 +14,15 @@ export interface SolanaLocalnetConfig {
   readonly network: NetworkV1; readonly registrySha256: string; readonly rpcUrl: string; readonly rpcOrigin: string;
   readonly margins: SolanaLocalnetDocument['margins'];
 }
+/**
+ * Mainnet-beta, devnet and testnet genesis hashes (https://docs.anza.xyz/clusters/available). A loopback URL can proxy
+ * a public cluster, so this profile refuses them; a local validator's genesis is random and cannot be pinned instead.
+ */
+const PUBLIC_CLUSTER_GENESIS: ReadonlySet<string> = new Set([
+  '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d',
+  'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
+  '4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY',
+]);
 export const failConfig = (): never => { throw Error('SOLANA_LOCALNET_CONFIG_INVALID'); };
 export function dataFields(input: unknown, keys: readonly string[]): Record<string, unknown> {
   try {
@@ -75,7 +84,8 @@ export async function parseSolanaLocalnetConfig(input: unknown): Promise<SolanaL
   if (loaded.value.networks.length !== 1 || !network || network.chain !== 'solana' || network.environment !== 'local' ||
       network.endpoints.length !== 1 || network.endpoints[0]?.url !== rpc.url || network.assets.length !== 1 ||
       network.assets[0]?.kind !== 'native' || network.assets[0].decimals !== 9 || network.deployments.length !== 1 ||
-      network.finality.kind !== 'solana-commitment' || network.finality.commitment !== 'finalized') return failConfig();
+      network.finality.kind !== 'solana-commitment' || network.finality.commitment !== 'finalized' ||
+      PUBLIC_CLUSTER_GENESIS.has(network.genesisHash)) return failConfig();
   const deployment = network.deployments[0]!;
   if (deployment.runtime.kind !== 'solana-program' || deployment.runtime.upgradeAuthority !== null ||
       deployment.supportedAssetIds.length !== 1 || deployment.supportedAssetIds[0] !== network.assets[0].id) return failConfig();
