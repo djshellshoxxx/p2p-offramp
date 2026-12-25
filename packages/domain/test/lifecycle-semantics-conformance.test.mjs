@@ -117,7 +117,9 @@ test('L11-3 an EVM label is settled exactly when the journal can release a recor
   }
 });
 
-test('L11-3 a hashless failed label is settled exactly when the journal admits another intent beside it', async () => {
+// Scope: a cancellation in the same journal session. After a restart the journal still holds a locally cancelled,
+// value-moving record until native reconciliation; that hold is not asserted here (open follow-up, review 11b-R1-RR1-F1).
+test('L11-3 a hashless failed label cancelled in the same session is settled exactly when the journal admits another intent beside it', async () => {
   const store = memoryStore(), vault = new EncryptedVaultService(store, crypto, { lifecycle: false });
   const session = value(await vault.create(passphrase));
   const journal = createLifecycleJournal({ vault, session, validateCanonical: accept });

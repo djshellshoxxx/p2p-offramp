@@ -52,6 +52,8 @@ const EVM: Readonly<Record<IntentState, LifecycleStateSemantics>> = Object.freez
   finalized: either(SETTLED_REVERSIBLE),
   // Without a hash, 'none' is this profile's cancelled preparation. A restored or legacy preparation ('unknown') is
   // cancelled without never-sent proof, so its original may still be included.
+  // 'none' is closed because nothing was sent. After a restart the journal can still hold that value-moving record
+  // until native reconciliation, so closed here does not say that the journal has released the trade.
   failed: state(by(LIVE_REVERSIBLE, CLOSED_UNSENT_REVERSIBLE, SETTLED_REVERSIBLE), any(SETTLED_REVERSIBLE)),
   reorged: either(LIVE),
   // The node lost the transaction while its nonce was unused: it can still be included until that nonce is consumed.
