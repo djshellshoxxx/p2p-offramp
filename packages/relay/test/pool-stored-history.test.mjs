@@ -189,3 +189,47 @@ test('a relay that keeps dropping the connection gets one allowance for each of 
     assert.equal(statusOf(pool).state, 'failed'); assert.equal(net.sockets.length, 1 + POOL_LIMITS.maxReconnects);
   } finally { pool.close(); }
 });
+
+test('a live advert flood after its EOSE does not spend the deletion and wrap history still on its way', async () => {
+  const { pool, s, ads, deletions, wraps } = await unlock();
+  try {
+    flood(s, ads.id, 24); eose(s, ads.id);
+    flood(s, ads.id, 600);
+    flood(s, deletions.id, 100, DELETION_KIND); eose(s, deletions.id);
+    flood(s, wraps.id, 1, WRAP_KIND); eose(s, wraps.id);
+    assert.deepEqual([deletions.events, wraps.events], [100, 1]);
+    assert.deepEqual([deletions.eose, wraps.eose], [1, 1]);
+    assert.equal(statusOf(pool).state, 'open'); assert.equal(statusOf(pool).penalty, 0);
+  } finally { pool.close(); }
+});
+
+test('one subscription flooded with new or repeated events before EOSE leaves the other histories whole', async () => {
+  for (const repeated of [false, true]) {
+    const { pool, s, ads, deletions, wraps } = await unlock();
+    try {
+      const same = fake(); for (let i = 0; i < 2000; i++) event(s, ads.id, repeated ? same : fake());
+      assert.equal(ads.events, repeated ? 1 : 50);
+      flood(s, deletions.id, 100, DELETION_KIND); eose(s, deletions.id);
+      flood(s, wraps.id, 100, WRAP_KIND); eose(s, wraps.id);
+      assert.deepEqual([deletions.events, wraps.events], [100, 100]);
+      assert.deepEqual([deletions.eose, wraps.eose], [1, 1]);
+    } finally { pool.close(); }
+  }
+});
+
+test('an over-bucket frame that names no pending subscription is shed without being parsed', async () => {
+  const { net, pool, subscribe, open } = setup();
+  try {
+    const ads = subscribe(adFilter(50)), wraps = subscribe(wrapFilter(100)); await open();
+    const s = net.sockets[0]; eose(s, ads.id);
+    flood(s, ads.id, 100); // empties the bucket
+    const late = JSON.stringify(['EVENT', ads.id, fake()]);
+    const cost = parseCost(() => {
+      for (const frame of [late, '["NOTICE","x"]', '["CLOSED","' + wraps.id + '","x"]', '{not json', '["EVENT","nope",{}]', '["EVENT","s\\u0032",{}]']) s.deliver(frame);
+    });
+    assert.equal(cost.frames, 0);
+    assert.equal(statusOf(pool).penalty, 0);
+    s.deliver(JSON.stringify(['EVENT', wraps.id, fake(WRAP_KIND)], null, 1));
+    assert.equal(wraps.events, 1, 'whitespace between the elements does not lose stored history');
+  } finally { pool.close(); }
+});

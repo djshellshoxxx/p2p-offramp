@@ -108,6 +108,8 @@ interface Sub { readonly id: string; readonly filters: readonly RelayFilter[]; r
 interface History { events: number; frames: number; }
 /** Over-bucket frames inspected per allowed history event, so duplicates cannot hide an unbounded parse load. */
 const HISTORY_FRAME_FACTOR = 2;
+/** The subscription an EVENT or EOSE frame names, read from its opening bytes so an over-bucket frame is attributed without parsing it. */
+const HISTORY_FRAME_HEAD = /^[ \t\r\n]*\[[ \t\r\n]*"(?:EVENT|EOSE)"[ \t\r\n]*,[ \t\r\n]*"([^"\\]{1,64})"/;
 interface RelayRec {
   readonly cfg: RelayConfig; state: RelayState; reason: string | null; failures: number; penalty: number;
   socket: RelaySocketLike | null; scope: TransportScope | null; timer: ReturnType<typeof setTimeout> | undefined; openedAt: number;
@@ -207,10 +209,11 @@ export function createRelayPool(options: PoolOptions): RelayPool {
     r.windowDropped++;
     return false;
   }
-  /** Spends one over-bucket inspection slot of any subscription still before EOSE; false when none is left. */
-  function chargeHistory(r: RelayRec): boolean {
-    for (const h of r.history.values()) if (h.frames > 0) { h.frames--; return true; }
-    return false;
+  /** Spends one over-bucket inspection slot of the pending subscription this frame names; one subscription never spends another's. */
+  function chargeHistory(r: RelayRec, data: string): boolean {
+    const history = r.history.get(HISTORY_FRAME_HEAD.exec(data)?.[1] ?? '');
+    if (history === undefined || history.frames <= 0) return false;
+    history.frames--; return true;
   }
   /** Registers a subscription's REQ on this relay: event counter, closed-state and the pre-EOSE history budget. */
   function armSub(r: RelayRec, sub: Sub): void {
@@ -242,12 +245,12 @@ export function createRelayPool(options: PoolOptions): RelayPool {
     if (r.scope === null || !r.scope.current()) { fail(r, null, 'revoked'); return; }
     if (typeof data !== 'string') { penalize(r, PENALTY.binary, 'binary-frame'); return; }
     if (!withinBytes(data, FRAME_LIMITS.maxFrameBytes)) { penalize(r, PENALTY.oversized, 'oversized-frame'); return; }
-    // An over-bucket frame (already counted toward the overload windows) is inspected only while a subscription
-    // is still before EOSE, so stored history is not lost; everything else over the bucket is shed unparsed.
+    // An over-bucket frame (already counted toward the overload windows) is inspected only while the subscription it
+    // names is still before EOSE, so stored history is not lost; everything else over the bucket is shed unparsed.
     let overBucket = false;
     if (!take(r)) {
       if (r.overloadedWindows >= POOL_LIMITS.overloadWindowsToDisconnect) { fail(r, null, 'overload'); return; }
-      if (!chargeHistory(r)) return;
+      if (!chargeHistory(r, data)) return;
       overBucket = true;
     }
     const parsed = parseRelayFrame(data);
