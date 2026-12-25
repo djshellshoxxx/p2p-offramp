@@ -1,5 +1,5 @@
 /** Bounded private recovery history. Wallet statements remain inside NIP-59 ciphertext, never in a public session view. */
-import { verifyEventSync, type NostrEvent, type EventLimits } from '../../nostr-crypto/index.ts';
+import { parseEventJson, verifyEventSync, type NostrEvent, type EventLimits } from '../../nostr-crypto/index.ts';
 import { envelopeTags, isEvmAddress, isHex64, LEGACY_EXCHANGE_TOPIC, parseAdAddress } from './messages.ts';
 import type { ExchangeEnvelopeV1 } from './messages.ts';
 import type { Role } from './machine.ts';
@@ -78,6 +78,7 @@ export function parseExchangeCheckpoint(input: unknown): Readonly<ExchangeCheckp
     const session: ExchangeCheckpointSession = Object.freeze({ id: s.id as string, role: s.role, ad: s.ad as string, orderId: s.orderId as string,
       seller: s.seller as string, buyer: s.buyer, buyerAddress: s.buyerAddress, adExpiresAtSeconds: s.adExpiresAtSeconds,
       adMin: s.adMin, adMax: s.adMax, adNetwork: s.adNetwork, adAsset: s.adAsset, adCurrency: s.adCurrency, selected: s.selected });
+    const localKey = session.role === 'seller' ? session.seller : session.buyer;
     const items = raw.history;
     if (!Array.isArray(items) || Object.getPrototypeOf(items) !== Array.prototype ||
         Object.getOwnPropertyDescriptor(items, 'length')?.value !== 2 || Reflect.ownKeys(items).length !== 3) return null;
@@ -86,8 +87,11 @@ export function parseExchangeCheckpoint(input: unknown): Readonly<ExchangeCheckp
       const descriptor = Object.getOwnPropertyDescriptor(items, index);
       if (!descriptor || !('value' in descriptor)) return null;
       const item = data(descriptor.value, ['type', 'admittedAtSeconds', 'wrap']);
-      if (item === null || (item.type !== 'terms-offer' && item.type !== 'terms-accept') || !seconds(item.admittedAtSeconds)) return null;
+      if (item === null || (item.type !== 'terms-offer' && item.type !== 'terms-accept') ||
+          !seconds(item.admittedAtSeconds) || item.admittedAtSeconds === 0 || item.admittedAtSeconds >= session.adExpiresAtSeconds) return null;
       const wrap = verifyEventSync(item.wrap, WRAP_LIMITS);
+      const recipients = wrap.tags.filter(tag => tag[0] === 'p');
+      if (recipients.length !== 1 || recipients[0]!.length !== 2 || recipients[0]![1] !== localKey) return null;
       history.push(Object.freeze({ type: item.type, admittedAtSeconds: item.admittedAtSeconds, wrap }));
     }
     if (history[0]!.type === history[1]!.type || history[0]!.wrap.id === history[1]!.wrap.id) return null;
@@ -97,3 +101,20 @@ export function parseExchangeCheckpoint(input: unknown): Readonly<ExchangeCheckp
     return new TextEncoder().encode(JSON.stringify(checkpoint)).byteLength <= MAX_EXCHANGE_CHECKPOINT_BYTES ? checkpoint : null;
   } catch { return null; }
 }
+
+/** Canonical JSON encoding of a verified checkpoint for cross-session private storage. */
+export function serializeExchangeCheckpoint(input: unknown): string | null {
+  const checkpoint = parseExchangeCheckpoint(input);
+  if (checkpoint === null) return null;
+  const text = JSON.stringify(checkpoint);
+  return new TextEncoder().encode(text).byteLength <= MAX_EXCHANGE_CHECKPOINT_BYTES ? text : null;
+}
+
+/** Strict JSON parse and structural/signature verification for cross-session checkpoint recovery. Rejects duplicate keys. */
+export function parseExchangeCheckpointJson(text: unknown): Readonly<ExchangeCheckpoint> | null {
+  if (typeof text !== 'string') return null;
+  let raw: unknown;
+  try { raw = parseEventJson(text, MAX_EXCHANGE_CHECKPOINT_BYTES, 6); } catch { return null; }
+  return parseExchangeCheckpoint(raw);
+}
+
