@@ -182,12 +182,51 @@ test('scanBuild: only the default artifact may use header delivery, and then its
 
 test('scanBuild: every stated JavaScript ReleaseEnabled value in an offline artifact is the literal 0', async t => {
   for (const profile of OFFLINE_PROFILES) {
-    const accepted = 'export const c = {"ReleaseEnabled": 0, v: 1}; export const d = x => x.ReleaseEnabled !== 0 || x.ReleaseEnabled === 1; export const k = [`ReleaseEnabled`, 1];\n';
+    const accepted = 'export const c = {"ReleaseEnabled": 0, v: 1}; export const d = x => x.ReleaseEnabled !== 0 || x.ReleaseEnabled === 1 || x.ReleaseEnabled <= 1 || x.ReleaseEnabled >= 1 || x.ReleaseEnabled && 1; export const k = [`ReleaseEnabled`, 1];\n';
     assert.equal((await scanBuild(await offlineArtifact(t, profile, { js: accepted }), profile.options)).ReleaseEnabled, 0, profile.name);
     for (const js of ['{ReleaseEnabled:1}', '{"ReleaseEnabled":1}', "{'ReleaseEnabled' : 1}", '{[`ReleaseEnabled`]:1}', '{ReleaseEnabled:!0}', '{ReleaseEnabled:true}', '{ReleaseEnabled:01}',
-      '{ReleaseEnabled:0 || 1}', '{ReleaseEnabled:0+1}', '{ReleaseEnabled:x}', '{ReleaseEnabled:"0"}', 'JSON.parse("{\\"ReleaseEnabled\\":1}")', '(y.ReleaseEnabled=1)'])
+      '{ReleaseEnabled:0 || 1}', '{ReleaseEnabled:0+1}', '{ReleaseEnabled:x}', '{ReleaseEnabled:"0"}', 'JSON.parse("{\\"ReleaseEnabled\\":1}")', '(y.ReleaseEnabled=1)',
+      '(y.ReleaseEnabled||=1)', '(y.ReleaseEnabled??=1)', '(y.ReleaseEnabled&&=1)', '(y.ReleaseEnabled+=1)', '(y.ReleaseEnabled|=1)', '(y.ReleaseEnabled**=2)', '(y.ReleaseEnabled>>>=1)', '(y["ReleaseEnabled"]||=1)'])
       await assert.rejects(scanBuild(await offlineArtifact(t, profile, { js: `export const bad = ${js};\n` }), profile.options), { message: profile.release }, `${profile.name}: ${js}`);
   }
+});
+
+test('buildWeb(pages-demo): the emitted public artifact is refused once its offline CSP or ReleaseEnabled 0 is weakened', { timeout: 300_000 }, async t => {
+  const { buildWeb } = await import('./build.mjs');
+  const { CDL_HOME_LINK, CDL_HOME_URL } = await import('./cdl-brand-policy.mjs');
+  const { readdir } = await import('node:fs/promises');
+  const temporary = await mkdtemp(join(tmpdir(), 'p2p-pages-demo-policy-'));
+  t.after(() => rm(temporary, { recursive: true, force: true }));
+  const outDir = join(temporary, 'built'), flags = { syntheticDemo: true, publicDemo: true };
+  assert.equal((await buildWeb({ delivery: 'pages-demo', outDir })).ReleaseEnabled, 0);
+  assert.equal((await readFile(join(outDir, 'index.html'), 'utf8')).split(CDL_HOME_LINK).length, 2, 'the one documented external link');
+  const assets = await readdir(join(outDir, 'assets'));
+  const chunks = await Promise.all(assets.filter(name => name.endsWith('.js')).map(async name => [`assets/${name}`, await readFile(join(outDir, 'assets', name), 'utf8')]));
+  const script = chunks.find(([, text]) => text.includes('ReleaseEnabled:0'))?.[0];
+  assert.ok(script, 'the emitted JavaScript states ReleaseEnabled');
+  /** A copy of the real artifact with one file rewritten. */
+  const weakened = async (path, rewrite) => {
+    const dir = await mkdtemp(join(temporary, 'weakened-'));
+    await cp(outDir, dir, { recursive: true });
+    const text = await readFile(join(dir, path), 'utf8'), changed = rewrite(text);
+    assert.notEqual(changed, text, path);
+    await writeFile(join(dir, path), changed);
+    return dir;
+  };
+  const wide = text => text.replace("connect-src 'none'", 'connect-src *');
+  const enabled = text => text.replace('"ReleaseEnabled": 0', '"ReleaseEnabled": 1');
+  for (const [path, rewrite, message] of [
+    ['index.html', wide, 'PUBLIC_DEMO_POLICY_MISMATCH'],
+    ['index.html', text => text.replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/, ''), 'PUBLIC_DEMO_POLICY_MISMATCH'],
+    ['content-policy.json', wide, 'PUBLIC_DEMO_POLICY_MISMATCH'],
+    ['_headers', wide, 'PUBLIC_DEMO_POLICY_MISMATCH'],
+    ['content-policy.json', enabled, 'PUBLIC_DEMO_POLICY_MISMATCH'],
+    ['public-demo.json', enabled, 'PUBLIC_DEMO_POLICY_MISMATCH'],
+    [script, text => text.replace('ReleaseEnabled:0', 'ReleaseEnabled:1'), 'OFFLINE_RELEASE_ENABLED'],
+    // The link exception covers that exact element once: not another target, and not a second copy.
+    ['index.html', text => text.replace(CDL_HOME_URL, 'https://example.invalid/'), 'ARTIFACT_POLICY: index.html'],
+    ['index.html', text => text.replace(CDL_HOME_LINK, () => CDL_HOME_LINK + CDL_HOME_LINK), 'ARTIFACT_POLICY: index.html'],
+  ]) await assert.rejects(scanBuild(await weakened(path, rewrite), flags), { message }, `${path} ${message}`);
 });
 
 test('scanBuild records portable paths and refuses unsupported filesystem entries', async t => {

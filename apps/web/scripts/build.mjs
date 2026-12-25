@@ -99,8 +99,8 @@ function checkSolanaLocalnetArtifact(files, graphPaths, rpcOrigin) {
 }
 /** Only inert, attribute-restricted markup may precede the document CSP, so nothing can load before it, hide it or move it out of head. */
 const BEFORE_DOCUMENT_POLICY = /^<!doctype html>\s*(?:<html(?:\s+(?:lang|dir)="[A-Za-z-]*")*>\s*)?(?:<head>\s*)?(?:<meta charset="utf-8">\s*)?$/i;
-/** Any stated or assigned ReleaseEnabled value (plain, quoted, escaped or computed key) other than the bare literal 0. */
-const RELEASE_ENABLED_NOT_ZERO = /\bReleaseEnabled(?:\\*["'`])?\s*\]?\s*(?::|=(?!=))(?!\s*0\s*[,;})])/;
+/** Any stated or assigned (also compound-assigned) ReleaseEnabled value, under a plain, quoted, escaped or computed key, other than the bare literal 0. */
+const RELEASE_ENABLED_NOT_ZERO = /\bReleaseEnabled(?:\\*["'`])?\s*\]?\s*(?::|(?:\*\*|&&|\|\||\?\?|<<|>>>?|[-+*/%&|^])?=(?!=))(?!\s*0\s*[,;})])/;
 /**
  * Every non-localnet artifact: content-policy.json, _headers and each HTML document must carry exactly the offline policy
  * that static-build-plugin.mjs emits, and no script may state another ReleaseEnabled value. Only the default profile has a
