@@ -10,11 +10,10 @@ import {
   policyCopy,
   assertPolicyCanonical,
   createPolicyOwner,
-  createPolicyVault,
   type PolicyResult,
   type PolicyScope,
-  type PolicyVaultOptions,
 } from "./policy-data.ts";
+import { createPolicyVault, type PolicyVaultOptions } from "./policy-vault.ts";
 const DAY = 86400000,
   HISTORY = 90 * DAY,
   FORMAT = "p2p-offramp/venue-history/local/v1";

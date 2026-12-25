@@ -10,7 +10,6 @@ import {
   data,
   eventTargetAddListener,
   eventTargetRemoveListener,
-  list,
   integer,
   finite,
   hex,
