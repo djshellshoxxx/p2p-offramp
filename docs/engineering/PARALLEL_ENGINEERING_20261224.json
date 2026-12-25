@@ -6,7 +6,10 @@
   "trunk_merge": "31e7ceb00f3c7325565de88b55d54c885222ecdd",
   "trunk_branch": "nodata/friendly-dirac-00uns2",
   "frozen_pr325_head": "eb1258724",
-  "pr325_merge": "84323b56"
+  "pr325_merge": "84323b56",
+  "pr334_head": "85f89bee14ea86e873dd173b75cff4a7048fcbbc",
+  "trunk_pr334_merge": "0fa4c2be5b00470365f20a903b271516d02e2808",
+  "trunk_first_push": "36d08468800fd2f12f7cfaa8f1ff961aa3d82ca8"
  },
  "dedupe": {
   "C02-02-1": "L05-1",
@@ -47,7 +50,7 @@
        ],
        "hub_regions": [],
        "registry": [],
-       "status": "in progress",
+       "status": "implemented; review cut off; reviewed as 01-R1",
        "head": null
       }
      ]
@@ -81,7 +84,7 @@
        "registry": [
         "`packages/schemas/index.ts`: one export line for the new module"
        ],
-       "status": "in progress",
+       "status": "cut off mid-stage; finished as 11-R1",
        "head": null
       }
      ]
@@ -112,7 +115,7 @@
        "registry": [
         "`packages/schemas/index.ts`: one export line for the new module"
        ],
-       "status": "in progress",
+       "status": "review found one blocker; fix landed and reviewed as 11b-R1",
        "head": null
       }
      ]
@@ -145,7 +148,7 @@
        ],
        "hub_regions": [],
        "registry": [],
-       "status": "in progress",
+       "status": "approved on the old base; ported and reviewed again as 06-R1",
        "head": null
       },
       {
@@ -163,7 +166,7 @@
        ],
        "hub_regions": [],
        "registry": [],
-       "status": "in progress",
+       "status": "cut off mid-stage; finished inside 06-R1",
        "head": null
       }
      ]
@@ -194,7 +197,7 @@
        ],
        "hub_regions": [],
        "registry": [],
-       "status": "in progress",
+       "status": "approved on the old base; reconciled with #334 as 13-R1",
        "head": null
       }
      ]
@@ -225,7 +228,7 @@
         "`apps/web/src/localnet/LocalnetRoot.tsx`: a per-trade notice in the trade card explaining why that trade's actions are unavailable"
        ],
        "registry": [],
-       "status": "in progress",
+       "status": "implemented; review cut off; reviewed as 05-R1",
        "head": null
       },
       {
@@ -245,7 +248,7 @@
         "`apps/web/src/localnet/controller.ts`: `#confirm`, the markSending/submit wrapper around `#life.submit` (PR #326 `serialJournal` region), `#cancelReview` call site for the pre-marker case only"
        ],
        "registry": [],
-       "status": "in progress",
+       "status": "not started in wave 1; done as 05-R2",
        "head": null
       }
      ]
@@ -278,7 +281,7 @@
         "`apps/web/src/localnet/LocalnetRoot.tsx`: the review panel rendering of signed statements"
        ],
        "registry": [],
-       "status": "in progress",
+       "status": "approved on the old trunk; ported and reviewed again inside 05-R1",
        "head": null
       },
       {
@@ -302,7 +305,7 @@
         "`apps/web/src/localnet/LocalnetRoot.tsx`: a specific message for UNSUPPORTED_ACCOUNT"
        ],
        "registry": [],
-       "status": "in progress",
+       "status": "cut off mid-stage; finished as 05-R3",
        "head": null
       }
      ]
@@ -334,7 +337,7 @@
         "`apps/web/src/localnet/LocalnetRoot.tsx`: chat panel notice"
        ],
        "registry": [],
-       "status": "in progress",
+       "status": "cut off mid-stage; package part continued as 14-R1, hub part not granted",
        "head": null
       },
       {
@@ -358,7 +361,7 @@
         "`apps/web/src/localnet/LocalnetRoot.tsx`: one notice line if needed"
        ],
        "registry": [],
-       "status": "in progress",
+       "status": "not started; #334 keeps refused and overflowed inbound wraps; remaining scope to be re-checked",
        "head": null
       }
      ]
@@ -398,7 +401,7 @@
         "`apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx`: payout section message"
        ],
        "registry": [],
-       "status": "in progress",
+       "status": "implemented in part; review cut off; reviewed inside 09-R1",
        "head": null
       },
       {
@@ -426,7 +429,7 @@
         "`apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx`: diagnostic panel"
        ],
        "registry": [],
-       "status": "in progress",
+       "status": "not started in wave 1; done as 09-R2",
        "head": null
       }
      ]
@@ -459,7 +462,7 @@
         "`apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx`: watch-only presentation and disabled signing controls"
        ],
        "registry": [],
-       "status": "in progress",
+       "status": "approved on the old trunk; ported and reviewed again as 09-R1",
        "head": null
       },
       {
@@ -482,7 +485,7 @@
         "`apps/web/src/solana-localnet/controller.ts` and `protocol.ts`: view field lines only if strictly needed"
        ],
        "registry": [],
-       "status": "in progress",
+       "status": "cut off mid-stage; draft saved; deferred (the new trunk already explains disabled exits and errors in plain text)",
        "head": null
       }
      ]
@@ -510,8 +513,8 @@
        ],
        "hub_regions": [],
        "registry": [],
-       "status": "in progress",
-       "head": null
+       "status": "review blocker closed (exact source list, README note); merged",
+       "head": "bef2ad5e"
       },
       {
        "stage": "10-S2",
@@ -535,7 +538,7 @@
        ],
        "hub_regions": [],
        "registry": [],
-       "status": "in progress",
+       "status": "not started; #334 delivers decision packets for Solana negotiation and SPL funding; remaining scope to be re-checked",
        "head": null
       }
      ]
@@ -564,7 +567,7 @@
        ],
        "hub_regions": [],
        "registry": [],
-       "status": "in progress",
+       "status": "implemented; review cut off; reviewed as 22-R1",
        "head": null
       },
       {
@@ -583,7 +586,7 @@
        ],
        "hub_regions": [],
        "registry": [],
-       "status": "in progress",
+       "status": "not started in wave 1; done as 22-R2",
        "head": null
       }
      ]
@@ -614,7 +617,7 @@
        "registry": [
         "`apps/web/src/ui/locale/en.ts`: only the message entries this item needs"
        ],
-       "status": "in progress",
+       "status": "implemented in part; review cut off; reviewed as 16-R1",
        "head": null
       },
       {
@@ -634,7 +637,7 @@
        "registry": [
         "`package.json`: one script line `test:vault:crash:browser`"
        ],
-       "status": "in progress",
+       "status": "not started; queued",
        "head": null
       }
      ]
@@ -664,8 +667,8 @@
        ],
        "hub_regions": [],
        "registry": [],
-       "status": "in progress",
-       "head": null
+       "status": "approved; merged",
+       "head": "87020e48"
       }
      ]
     },
@@ -698,8 +701,8 @@
        "registry": [
         "`apps/web/src/ui/locale/en.ts`: only the message entries C07-L15-2 needs"
        ],
-       "status": "in progress",
-       "head": null
+       "status": "approved; merged",
+       "head": "1fa33980"
       },
       {
        "stage": "15-S2",
@@ -722,7 +725,7 @@
        ],
        "hub_regions": [],
        "registry": [],
-       "status": "in progress",
+       "status": "cut off mid-stage; draft saved; deferred (the new trunk already shows exact amounts and plain deadlines on EVM)",
        "head": null
       }
      ]
@@ -752,7 +755,7 @@
        "registry": [
         "`package.json`: one script line for the workflow policy test if no existing script would run it"
        ],
-       "status": "in progress",
+       "status": "implemented; never reported or reviewed; reviewed as 23-R1",
        "head": null
       }
      ]
@@ -786,7 +789,7 @@
        "registry": [
         "`packages/domain/index.ts`: only the export line(s) C12-2 needs"
        ],
-       "status": "in progress",
+       "status": "implemented; review cut off; reviewed as 24-R1",
        "head": null
       }
      ]
@@ -816,7 +819,7 @@
        ],
        "hub_regions": [],
        "registry": [],
-       "status": "in progress",
+       "status": "one review round fixed; re-review cut off; reviewed inside 24-R1",
        "head": null
       }
      ]
@@ -844,7 +847,995 @@
        "registry": [
         "`package.json`: one script line `test:localnet:erc20:nonconforming`"
        ],
+       "status": "cut off mid-stage; finished as 04-R1",
+       "head": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "wave": "1R",
+   "tracks": [
+    {
+     "track": "01",
+     "branch": "lane/01-evm-reconcile",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "01-R1",
+       "title": "Moving-tip receipt and block-anchored nonce read on the new trunk",
+       "tier": "C",
+       "items": [
+        "L01-3",
+        "L01-2"
+       ],
+       "lanes": [
+        "01"
+       ],
+       "own": [
+        "packages/domain/src/tx-lifecycle.ts",
+        "packages/wallet/src/evm-submit.ts",
+        "packages/domain/test/tx-lifecycle*.test.mjs (existing and new)",
+        "packages/wallet/test/evm-submit*.test.mjs (existing and new)",
+        "scripts/test-evm-reconcile-local.mjs",
+        "ONLY if L01-2 strictly requires admitting the EIP-1898 object form: apps/web/src/localnet/wallet-bridge.ts, scripts/lib/localnet-fixture.mjs, apps/web/test/support/localnet-resumption-fixture.mjs (minimal change + test)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (five minor review findings queued as a follow-up stage; see the owner question on the lifecycle parent walk)",
+       "head": "16a1463167100162dceb9b3eed01a16648dc96ac"
+      }
+     ]
+    },
+    {
+     "track": "05",
+     "branch": "lane/05-exit-isolation",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "05-R1",
+       "title": "Per-trade refresh isolation and signed-statement review on the new trunk",
+       "tier": "C",
+       "items": [
+        "L05-1",
+        "L03-2"
+       ],
+       "lanes": [
+        "05",
+        "03"
+       ],
+       "own": [
+        "apps/web/test/localnet-refresh-isolation.test.mjs (new)",
+        "apps/web/src/localnet/review-requests.ts",
+        "apps/web/test/localnet-signed-statement-review.test.mjs (new)",
+        "apps/web/test/localnet-review-requests*.test.mjs (existing/new)"
+       ],
+       "hub_regions": [
+        "single owner of the EVM localnet hub files for wave 1R"
+       ],
+       "registry": [],
+       "status": "approved by independent review after one fix round (two major findings fixed); integration waits on the lane's remaining stages",
+       "head": null
+      },
+      {
+       "stage": "05-R2",
+       "title": "Review deadline enforced before the durable send marker",
+       "tier": "C",
+       "items": [
+        "L03-1"
+       ],
+       "lanes": [
+        "03"
+       ],
+       "own": [
+        "apps/web/test/localnet-send-deadline.test.mjs (new)"
+       ],
+       "hub_regions": [
+        "single owner of the EVM localnet hub files for wave 1R"
+       ],
+       "registry": [],
        "status": "in progress",
+       "head": null
+      },
+      {
+       "stage": "05-R3",
+       "title": "Unsupported signer account classes refused before any signature request",
+       "tier": "C",
+       "items": [
+        "L03-3"
+       ],
+       "lanes": [
+        "03"
+       ],
+       "own": [
+        "packages/wallet/src/evm-peer-verifier.ts",
+        "packages/wallet/localnet.ts",
+        "packages/wallet/test/evm-peer-verifier*.test.mjs (existing and new)",
+        "apps/web/test/localnet-signer-account-class.test.mjs (new)"
+       ],
+       "hub_regions": [
+        "single owner of the EVM localnet hub files for wave 1R"
+       ],
+       "registry": [],
+       "status": "queued behind 05-R2",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "06",
+     "branch": "lane/06-settlement-evidence",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "06-R1",
+       "title": "Settlement and withdrawal receipt verification on the new trunk; deferred ERC-20 payout coverage",
+       "tier": "C",
+       "items": [
+        "C02-06-1",
+        "C02-06-3"
+       ],
+       "lanes": [
+        "06"
+       ],
+       "own": [
+        "packages/chain-evm/src/reader.ts",
+        "packages/chain-evm/localnet.ts",
+        "packages/chain-evm/test/reader*.test.mjs (existing and new)",
+        "scripts/recovery/evm-recovery.mjs",
+        "scripts/recovery/evm-cli.mjs",
+        "scripts/tests/evm-recovery*.test.mjs",
+        "scripts/test-evm-recovery-local.mjs",
+        "docs/recovery/CANONICAL-EVM.md"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (review follow-ups 06-R1-F1 and F3 closed by the coordinator (`ec9af15d`))",
+       "head": "ec9af15d5ef3933d36d72e920446d1e57fe9efd8"
+      }
+     ]
+    },
+    {
+     "track": "09",
+     "branch": "lane/09-sol-watch-only",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "09-R1",
+       "title": "Wallet-free watch-only mode and native payout readiness on the new trunk",
+       "tier": "C",
+       "items": [
+        "L09-1",
+        "L08-1",
+        "C12-1"
+       ],
+       "lanes": [
+        "09",
+        "08",
+        "24"
+       ],
+       "own": [
+        "apps/web/src/solana-localnet/client.ts",
+        "apps/web/src/solana-localnet/solana-localnet.worker.ts",
+        "apps/web/test/solana-localnet-watch-only.test.mjs (new)",
+        "apps/web/test/solana-funding-flow-ui-support.mjs",
+        "packages/chain-solana/src/compose.ts",
+        "packages/chain-solana/src/plan.ts",
+        "packages/chain-solana/localnet.ts",
+        "packages/chain-solana/README.md",
+        "packages/chain-solana/docs/lifecycle.md",
+        "docs/consolidation/SOLANA_BROWSER_RECOVERY.md",
+        "packages/chain-solana/test/recipient-readiness.test.mjs (new)",
+        "packages/chain-solana/test/recovery-facade.test.mjs (new)",
+        "apps/web/test/solana-localnet-recipient-readiness.test.mjs (new)",
+        "docs/consolidation/SOLANA_BROWSER_RECOVERY.md",
+        "scripts/test-solana-restore-browser.mjs"
+       ],
+       "hub_regions": [
+        "single owner of the Solana localnet hub files for wave 1R"
+       ],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (one major review finding fixed and reviewed again; minor findings queued as follow-up FU-09-1)",
+       "head": "b52719bceeb94b91139376ae3ae32cba2a5f3ae1"
+      },
+      {
+       "stage": "09-R2",
+       "title": "Read-only diagnostic for an uncertain Solana intent",
+       "tier": "C",
+       "items": [
+        "L07-1"
+       ],
+       "lanes": [
+        "07"
+       ],
+       "own": [
+        "packages/chain-solana/src/submit.ts",
+        "packages/chain-solana/src/compose.ts",
+        "packages/chain-solana/localnet.ts",
+        "packages/chain-solana/docs/lifecycle.md",
+        "docs/consolidation/SOLANA_BROWSER_RECOVERY.md",
+        "packages/chain-solana/test/unresolved-evidence.test.mjs (new)",
+        "apps/web/test/solana-localnet-unresolved-intent.test.mjs (new)"
+       ],
+       "hub_regions": [
+        "single owner of the Solana localnet hub files for wave 1R"
+       ],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (six minor review findings queued as follow-up FU-09-1; two of them concern what a user with a stuck trade is told)",
+       "head": "b52719bceeb94b91139376ae3ae32cba2a5f3ae1"
+      }
+     ]
+    },
+    {
+     "track": "11",
+     "branch": "lane/11-crosschain-journal",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "11-R1",
+       "title": "EVM recovery beside valid Solana journal records; Solana intents refused in the EVM journal",
+       "tier": "C",
+       "items": [
+        "L11-1",
+        "L11-2"
+       ],
+       "lanes": [
+        "11"
+       ],
+       "own": [
+        "packages/domain/src/intent-journal.ts",
+        "packages/domain/test/intent-journal*.test.mjs (existing and new)",
+        "packages/schemas/src/journal-record.ts (new)",
+        "packages/schemas/src/solana-recovery-reference.ts",
+        "packages/schemas/test/journal-record.test.mjs (new)",
+        "apps/web/test/localnet-mixed-chain-profile.test.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (open follow-up: `recover()` should skip a stored local Solana approve (11-R1-F1, pre-existing))",
+       "head": "3cbfe579563b0df122fbc2335782647cd6d8a9d8"
+      }
+     ]
+    },
+    {
+     "track": "22",
+     "branch": "lane/22-release-trust",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "22-R1",
+       "title": "Build fails closed on offline CSP and ReleaseEnabled for every offline artifact, pages-demo included",
+       "tier": "C",
+       "items": [
+        "C11-22-1"
+       ],
+       "lanes": [
+        "22"
+       ],
+       "own": [
+        "apps/web/scripts/build.mjs",
+        "apps/web/scripts/scan-build.test.mjs",
+        "apps/web/scripts/artifact-policy.test.mjs",
+        "scripts/tests/verify-web-artifact.test.mjs",
+        "apps/web/scripts/artifact-policy.mjs (pages-demo check only)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (five minor findings on the limits of the static scan queued as a follow-up stage)",
+       "head": "558887d64122d2295eaee78b64b8e332ab80809a"
+      },
+      {
+       "stage": "22-R2",
+       "title": "Public Solana cluster genesis hashes refused in the solana-localnet profile",
+       "tier": "C",
+       "items": [
+        "C11-22-2"
+       ],
+       "lanes": [
+        "22"
+       ],
+       "own": [
+        "apps/web/src/solana-localnet/config.ts",
+        "apps/web/test/solana-localnet-policy.test.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (no findings)",
+       "head": "558887d64122d2295eaee78b64b8e332ab80809a"
+      }
+     ]
+    },
+    {
+     "track": "11b",
+     "branch": "lane/11b-lifecycle-semantics",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "11b-R1",
+       "title": "Cross-chain lifecycle semantics table with the EVM expired fix",
+       "tier": "B",
+       "items": [
+        "L11-3"
+       ],
+       "lanes": [
+        "11"
+       ],
+       "own": [
+        "packages/schemas/src/lifecycle-semantics.ts (new)",
+        "packages/schemas/test/lifecycle-semantics.test.mjs (new)",
+        "packages/chain-solana/test/lifecycle-semantics-conformance.test.mjs (new)",
+        "packages/domain/test/lifecycle-semantics-conformance.test.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (one blocker found, fixed and re-reviewed; restart case of the hashless failed cell stays open)",
+       "head": "8b9807b26982972e5e41073cccfc0f724241573e"
+      }
+     ]
+    },
+    {
+     "track": "04",
+     "branch": "lane/04-erc20-nonconforming",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "04-R1",
+       "title": "Nonconforming ERC-20 anvil harness",
+       "tier": "A",
+       "items": [
+        "C02-04-1"
+       ],
+       "lanes": [
+        "04"
+       ],
+       "own": [
+        "scripts/test-localnet-erc20-nonconforming.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (one major review finding fixed and reviewed again; test harness only; the harness reports a defect that needs an owner decision (FU-04-1))",
+       "head": "fba92d604c4602a5e0a7e38dc15f8c360af27a76"
+      }
+     ]
+    },
+    {
+     "track": "16",
+     "branch": "lane/16-vault-runtime",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "16-R1",
+       "title": "REKEY_REQUIRED carried through the runtime to user guidance",
+       "tier": "B",
+       "items": [
+        "W16-2"
+       ],
+       "lanes": [
+        "16"
+       ],
+       "own": [
+        "packages/schemas/src/runtime.ts",
+        "apps/web/src/runtime/worker-endpoint.ts",
+        "apps/web/src/ui/messages.ts",
+        "apps/web/test/worker-endpoint*.test.mjs (existing and new)",
+        "apps/web/src/ui/trade/TradePages.tsx (one call site)",
+        "apps/web/src/ui/trade/TradeDraftPanel.tsx (one call site)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (review follow-up 16R1-2 closed by the coordinator (`b11be510`))",
+       "head": "b11be510b76870753923d1e8964e46aee644a7a7"
+      }
+     ]
+    },
+    {
+     "track": "23",
+     "branch": "lane/23-ci-hardening",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "23-R1",
+       "title": "CI hardening, checks-only Pages workflow proposal, measured speed-ups",
+       "tier": "A",
+       "items": [
+        "C11-23-1",
+        "C11-23-2"
+       ],
+       "lanes": [
+        "23"
+       ],
+       "own": [
+        ".github/workflows/*.yml",
+        "scripts/tests/workflow-policy.test.mjs (new)",
+        ".github/workflows/*.yml",
+        "README.md (one sentence)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (review follow-ups closed by the coordinator (`59dc2bac`); hosted proof of the runner Chrome path and the Solana disk step comes with the next hosted run)",
+       "head": "59dc2bac96a2219d09195dbc766bcfe75aeedcd5"
+      }
+     ]
+    },
+    {
+     "track": "13",
+     "branch": "lane/13-relay-core",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "13-R1",
+       "title": "Relay pool and ad book reconciled with #334",
+       "tier": "B",
+       "items": [
+        "C06-L13-W1",
+        "C06-L13-W4"
+       ],
+       "lanes": [
+        "13"
+       ],
+       "own": [
+        "packages/relay/src/pool.ts",
+        "packages/relay/src/ad.ts",
+        "packages/relay/test/pool*.test.mjs (existing and new)",
+        "packages/relay/test/ad*.test.mjs (existing and new)",
+        "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.4_order_discovery/module_1.4.3_relay_resilience/spec-relay-failover-and-abuse-limits.md"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (three minor review findings queued as follow-up FU-13-1; the reserved-author protection of the ad book is not wired into the localnet controller yet (FU-13-2))",
+       "head": "0eb0587b773cdeb3683549fb5fc91cf547c3964d"
+      }
+     ]
+    },
+    {
+     "track": "24",
+     "branch": "lane/24-interfaces",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "24-R1",
+       "title": "Interface regressions, package layering check, inert declarations",
+       "tier": "A",
+       "items": [
+        "C12-2",
+        "C12-3",
+        "C12-4",
+        "C12-6"
+       ],
+       "lanes": [
+        "24"
+       ],
+       "own": [
+        "packages/domain/src/authority.ts",
+        "apps/web/test/localnet-core-capability.test.mjs (new)",
+        "packages/chain-evm/test/authority-conformance.test.mjs (new)",
+        "scripts/check-import-boundaries.mjs",
+        "scripts/tests/import-boundaries.test.mjs",
+        "scripts/lib/package-layers.mjs (new)",
+        "docs/engineering/capability-declaration.json (new)",
+        "packages/governance/test/capability-declaration.test.mjs (new)",
+        "docs/engineering/spec-traceability.json (new)",
+        "packages/governance/test/spec-traceability.test.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (review follow-ups closed or documented by the coordinator (`d1c015ac`); widening the layer scan stays open)",
+       "head": "d1c015acff8f172d0906a1ea5564d42a828404cd"
+      }
+     ]
+    },
+    {
+     "track": "14",
+     "branch": "lane/14-comms-exit-independence",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "14-R1",
+       "title": "Bounded chat proof checks; whether chat can still delay release or refund",
+       "tier": "B",
+       "items": [
+        "C07-L14-1"
+       ],
+       "lanes": [
+        "14"
+       ],
+       "own": [
+        "packages/messaging/src/durable-chat.ts",
+        "packages/messaging/test/durable-chat*.test.mjs (existing and new)",
+        "apps/web/test/localnet-chat-exit-independence.test.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "review findings being fixed: the package part is under a second review; the controller part is a patch proposal for the EVM hub that no reviewer has approved (see the first section)",
+       "head": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "wave": 2,
+   "tracks": [
+    {
+     "track": "01c",
+     "branch": "lane/01c-lifecycle-followups",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "01c-S1",
+       "title": "Lifecycle receipt follow-ups and a recover() that skips foreign-chain records",
+       "tier": "C",
+       "items": [
+        "FU-01-1",
+        "FU-01-2"
+       ],
+       "lanes": [
+        "01"
+       ],
+       "own": [
+        "packages/domain/src/tx-lifecycle.ts",
+        "packages/domain/test/tx-lifecycle*.test.mjs (existing and new)",
+        "packages/domain/test/redteam-d9.test.mjs",
+        "packages/domain/test/redteam-pass2-d9.test.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      },
+      {
+       "stage": "01c-S2",
+       "title": "Reproduce and settle the `reorged` label on terminal records whose nonce is used",
+       "tier": "C",
+       "items": [
+        "FU-01-3"
+       ],
+       "lanes": [
+        "01"
+       ],
+       "own": [
+        "packages/domain/src/tx-lifecycle.ts",
+        "packages/domain/test/tx-lifecycle*.test.mjs (existing and new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "queued behind 01c-S1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "11c",
+     "branch": "lane/11c-status-evidence",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "11c-S1",
+       "title": "Separate settlement decision from delivery in the shared status model; restart case for the hashless failed cell",
+       "tier": "B",
+       "items": [
+        "L11-5",
+        "FU-11-1"
+       ],
+       "lanes": [
+        "11"
+       ],
+       "own": [
+        "packages/domain/src/trade-status.ts",
+        "packages/domain/src/journey-view.ts",
+        "packages/domain/test/trade-status*.test.mjs",
+        "packages/domain/test/journey-view*.test.mjs",
+        "docs/ux/trade-status-model.json",
+        "apps/web/src/ui/trade/TradeStatusCard.tsx and its existing tests ONLY if a type change forces a mechanical update",
+        "packages/domain/test/lifecycle-semantics-conformance.test.mjs (the new restart case only)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      },
+      {
+       "stage": "11c-S2",
+       "title": "Show unresolved submission evidence in recovery references",
+       "tier": "C",
+       "items": [
+        "L11-4"
+       ],
+       "lanes": [
+        "11"
+       ],
+       "own": [
+        "packages/schemas/src/recovery-reference.ts",
+        "packages/schemas/src/solana-recovery-reference.ts",
+        "packages/schemas/test/recovery-reference*.test.mjs (existing and new)",
+        "packages/schemas/test/solana-recovery-reference*.test.mjs (existing and new)",
+        "apps/web/src/ui/RecoveryReferencesPanel.tsx",
+        "apps/web/test/recovery-references*.test.mjs (existing and new)"
+       ],
+       "hub_regions": [],
+       "registry": [
+        "`apps/web/src/ui/locale/en.ts`: only the entries this item needs"
+       ],
+       "status": "queued behind 11c-S1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "17",
+     "branch": "lane/17-backup-inspection",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "17-S1",
+       "title": "Read-only authenticated backup inspection",
+       "tier": "C",
+       "items": [
+        "W17-3"
+       ],
+       "lanes": [
+        "17"
+       ],
+       "own": [
+        "packages/storage/src/backup-service.ts",
+        "packages/storage/test/backup-inspection.test.mjs (new)",
+        "packages/storage/test/backup*.test.mjs (existing)",
+        "packages/schemas/src/backup-inspection.ts (new)",
+        "packages/schemas/src/runtime.ts",
+        "apps/web/src/runtime/worker-endpoint.ts",
+        "apps/web/src/runtime/app-runtime.ts",
+        "apps/web/src/runtime/pending-metadata.ts",
+        "apps/web/src/app-services.ts",
+        "apps/web/src/ui/Pages.tsx",
+        "apps/web/src/ui/BackupInspectionForm.tsx (new)",
+        "apps/web/test/backup-inspection-ui.test.mjs (new)",
+        "apps/web/test/worker-endpoint*.test.mjs",
+        "apps/web/test/app-services*.test.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [
+        "`packages/schemas/index.ts`: one export line",
+        "`apps/web/src/ui/locale/en.ts`: only the entries this item needs"
+       ],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "22b",
+     "branch": "lane/22b-scan-hardening",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "22b-S1",
+       "title": "Close the known gaps of the static build scan",
+       "tier": "C",
+       "items": [
+        "FU-22-1"
+       ],
+       "lanes": [
+        "22"
+       ],
+       "own": [
+        "apps/web/scripts/build.mjs",
+        "apps/web/scripts/scan-build.test.mjs",
+        "apps/web/scripts/artifact-policy.mjs",
+        "scripts/tests/verify-web-artifact.test.mjs",
+        "scripts/verify-web-artifact.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "16b",
+     "branch": "lane/16b-vault-crash",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "16b-S1",
+       "title": "Process-kill qualification for commit, send-marker commit, create and restore",
+       "tier": "A",
+       "items": [
+        "W16-1"
+       ],
+       "lanes": [
+        "16"
+       ],
+       "own": [
+        "scripts/test-vault-crash-browser.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [
+        "`package.json`: one script line `test:vault:crash:browser`"
+       ],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "13c",
+     "branch": "lane/13c-relay-followups",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "13c-S1",
+       "title": "Relay pool: reserved EOSE inspection, forfeiture test, documentation",
+       "tier": "B",
+       "items": [
+        "FU-13-1"
+       ],
+       "lanes": [
+        "13"
+       ],
+       "own": [
+        "packages/relay/src/pool.ts",
+        "packages/relay/test/pool*.test.mjs (existing and new)",
+        "packages/relay/README.md",
+        "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.4_order_discovery/module_1.4.2_discovery_policy/spec-orderbook-visibility-and-expiry.md (the Capacity paragraph only)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "24c",
+     "branch": "lane/24c-layer-scan",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "24c-S1",
+       "title": "Widen the package layer check to every package source",
+       "tier": "A",
+       "items": [
+        "FU-24-1"
+       ],
+       "lanes": [
+        "24"
+       ],
+       "own": [
+        "scripts/check-import-boundaries.mjs",
+        "scripts/lib/package-layers.mjs",
+        "scripts/tests/import-boundaries.test.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "23b",
+     "branch": "lane/23b-solana-ci-split",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "23b-S1",
+       "title": "Run the two Solana real-time gates as parallel jobs with one shared program build",
+       "tier": "A",
+       "items": [
+        "FU-23-1"
+       ],
+       "lanes": [
+        "23"
+       ],
+       "own": [
+        ".github/workflows/solana-escrow.yml",
+        "scripts/tests/workflow-policy.test.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      },
+      {
+       "stage": "23b-S2",
+       "title": "Run the nonconforming ERC-20 harness in the hosted EVM workflow",
+       "tier": "A",
+       "items": [
+        "FU-04-2"
+       ],
+       "lanes": [
+        "23"
+       ],
+       "own": [
+        ".github/workflows/evm-escrow.yml",
+        "scripts/tests/workflow-policy.test.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "queued behind 23b-S1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "06c",
+     "branch": "lane/06c-recovery-finality",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "06c-S1",
+       "title": "Standalone EVM recovery tool: finalized-height comparison pinned by tests; exact README statements",
+       "tier": "C",
+       "items": [
+        "FU-06-1"
+       ],
+       "lanes": [
+        "06"
+       ],
+       "own": [
+        "scripts/recovery/evm-recovery.mjs",
+        "scripts/tests/evm-recovery.test.mjs",
+        "packages/chain-evm/README.md (the section 'Receipts below the anchor (parent-hash walk)' only)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "18",
+     "branch": "lane/18-sol-recovery-cli",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "18-S1",
+       "title": "Standalone Solana recovery CLI (document-only, unsigned)",
+       "tier": "C",
+       "items": [
+        "C09-18-4"
+       ],
+       "lanes": [
+        "18"
+       ],
+       "own": [
+        "scripts/recovery/solana-recovery.mjs (new)",
+        "scripts/recovery/solana-cli.mjs (new)",
+        "scripts/tests/solana-recovery.test.mjs (new)",
+        "docs/recovery/CANONICAL-SOLANA.md (new)"
+       ],
+       "hub_regions": [],
+       "registry": [
+        "`package.json`: one script line `test:recovery:solana`"
+       ],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      },
+      {
+       "stage": "18-S2",
+       "title": "Offline developer integration examples using public facades",
+       "tier": "A",
+       "items": [
+        "C12-5"
+       ],
+       "lanes": [
+        "24"
+       ],
+       "own": [
+        "docs/examples/** (new)",
+        "packages/domain/test/developer-examples.test.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "queued behind 18-S1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "09c",
+     "branch": "lane/09c-sol-hub-followups",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "09c-S1",
+       "title": "Solana localnet: correct what a user with a stuck transaction is told; close the test gaps of the reviews",
+       "tier": "C",
+       "items": [
+        "FU-09-1"
+       ],
+       "lanes": [
+        "09"
+       ],
+       "own": [
+        "apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx (the functions `localBlock`, `diagnosticText`, `intentDiagnostic` and their call sites only)",
+        "apps/web/test/solana-localnet-unresolved-intent.test.mjs",
+        "apps/web/test/solana-localnet-watch-only.test.mjs",
+        "apps/web/test/solana-localnet-recipient-readiness.test.mjs",
+        "packages/chain-solana/test/unresolved-evidence.test.mjs",
+        "packages/chain-solana/test/recipient-readiness.test.mjs",
+        "packages/chain-solana/README.md (the sentence about the recipient read only)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (started on 25 December 2026 at 01:58Z; single owner of the Solana localnet hub files in wave 2)",
+       "head": null
+      },
+      {
+       "stage": "09c-S2",
+       "title": "Solana: retain mismatched recovery trades read-only instead of blocking the profile",
+       "tier": "C",
+       "items": [
+        "W17-2"
+       ],
+       "lanes": [
+        "17"
+       ],
+       "own": [
+        "apps/web/test/solana-localnet-deployment-mismatch.test.mjs (new)"
+       ],
+       "hub_regions": [
+        "`apps/web/src/solana-localnet/controller.ts`: `#activate` record loading and the export path, following the existing `#retainedProposal` pattern",
+        "`apps/web/src/solana-localnet/protocol.ts` and `validation.ts`: new view state lines",
+        "`apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx`: read-only presentation"
+       ],
+       "registry": [],
+       "status": "queued behind 09c-S1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "21b",
+     "branch": "lane/21b-portal-checklist",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "21b-S1",
+       "title": "Portal checklist: Solana separate payout",
+       "tier": "A",
+       "items": [
+        "C10-L21-W4"
+       ],
+       "lanes": [
+        "21"
+       ],
+       "own": [
+        "apps/portal/index.html",
+        "scripts/test-scriptless-portal-browser.mjs",
+        "scripts/portal/build.test.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
        "head": null
       }
      ]
@@ -912,7 +1903,7 @@
    "tier": "A",
    "priority": 3,
    "title": "Prove the client fails safely with nonconforming tokens",
-   "state": "wave 1, stage 04-S1: in progress",
+   "state": "wave 1R, stage 04-R1: approved by independent review; merged into the trunk (one major review finding fixed and reviewed again; test harness only; the harness reports a defect that needs an owner decision (FU-04-1)) at `fba92d604c`",
    "files_modify": [
     "package.json"
    ],
@@ -926,7 +1917,7 @@
    "tier": "C",
    "priority": 1,
    "title": "Verify settlement and withdrawal receipts in the recovery tool",
-   "state": "wave 1, stage 06-S1: in progress",
+   "state": "wave 1R, stage 06-R1: approved by independent review; merged into the trunk (review follow-ups 06-R1-F1 and F3 closed by the coordinator (`ec9af15d`)) at `ec9af15d5e`",
    "files_modify": [
     "packages/chain-evm/src/reader.ts",
     "packages/chain-evm/localnet.ts",
@@ -966,7 +1957,7 @@
    "tier": "A",
    "priority": 3,
    "title": "Cover deferred ERC-20 payouts in the portable recovery test",
-   "state": "wave 1, stage 06-S2: in progress",
+   "state": "wave 1R, stage 06-R1: approved by independent review; merged into the trunk (review follow-ups 06-R1-F1 and F3 closed by the coordinator (`ec9af15d`)) at `ec9af15d5e`",
    "files_modify": [
     "scripts/test-evm-recovery-local.mjs"
    ],
@@ -978,7 +1969,7 @@
    "tier": "B",
    "priority": 1,
    "title": "Keep and re-process inbound wraps refused for transient reasons",
-   "state": "wave 1, stage 14-S2: in progress",
+   "state": "wave 1, stage 14-S2: not started; #334 keeps refused and overflowed inbound wraps; remaining scope to be re-checked",
    "files_modify": [
     "apps/web/src/localnet/controller.ts",
     "apps/web/src/localnet/protocol.ts",
@@ -995,7 +1986,7 @@
    "tier": "B",
    "priority": 2,
    "title": "Refuse buyer acceptance when the listing is withdrawn or conflicted",
-   "state": "wave 2",
+   "state": "open; queued for the EVM hub wave",
    "files_modify": [
     "apps/web/src/localnet/controller.ts",
     "apps/web/test/localnet-ad-deletion.test.mjs"
@@ -1008,7 +1999,7 @@
    "tier": "B",
    "priority": 1,
    "title": "Do not drop stored relay history under the live-event rate limit",
-   "state": "wave 1, stage 13-S1 (package part): in progress; controller wiring in wave 2",
+   "state": "wave 1R, stage 13-R1: approved by independent review; merged into the trunk (three minor review findings queued as follow-up FU-13-1; the reserved-author protection of the ad book is not wired into the localnet controller yet (FU-13-2)) at `0eb0587b77`",
    "files_modify": [
     "packages/relay/src/pool.ts",
     "apps/web/src/localnet/controller.ts",
@@ -1024,7 +2015,7 @@
    "tier": "B",
    "priority": 2,
    "title": "Explicit re-send of the identical signed event after unknown delivery",
-   "state": "wave 2",
+   "state": "re-checked on 25 December against the trunk (code reading, no new test): #334 gives an explicit `delivery.retry` that sends the identical signed message again for the running session, with a bounded number of attempts. Still open: the same for adverts and deletions, and keeping an offer or acceptance available after a relay acknowledgement. Surviving a restart is one of the decisions #334 leaves to the owner. Queued for the EVM hub wave",
    "files_modify": [
     "apps/web/src/localnet/controller.ts",
     "apps/web/src/localnet/protocol.ts",
@@ -1042,7 +2033,7 @@
    "tier": "B",
    "priority": 3,
    "title": "Explicit relay reconnect without locking the profile",
-   "state": "wave 2",
+   "state": "open: #334 re-opens closed subscriptions within limits; an explicit reconnect command that keeps the sessions is not there. Queued for the EVM hub wave with FU-13-2",
    "files_modify": [
     "apps/web/src/localnet/controller.ts",
     "apps/web/src/localnet/protocol.ts",
@@ -1059,7 +2050,7 @@
    "tier": "B",
    "priority": 4,
    "title": "Keep the user's own listing from being evicted by others",
-   "state": "wave 1, stage 13-S1 (package part): in progress; controller wiring in wave 2",
+   "state": "wave 1R, stage 13-R1: approved by independent review; merged into the trunk (three minor review findings queued as follow-up FU-13-1; the reserved-author protection of the ad book is not wired into the localnet controller yet (FU-13-2)) at `0eb0587b77`",
    "files_modify": [
     "packages/relay/src/ad.ts",
     "packages/relay/test/ad.test.mjs",
@@ -1073,7 +2064,7 @@
    "tier": "B",
    "priority": 1,
    "title": "Stop chat re-authentication from holding up release and refund",
-   "state": "wave 1, stage 14-S1: in progress",
+   "state": "wave 1R, stage 14-R1: review findings being fixed: the package part is under a second review; the controller part is a patch proposal for the EVM hub that no reviewer has approved (see the first section)",
    "files_modify": [
     "apps/web/src/localnet/controller.ts",
     "packages/messaging/src/durable-chat.ts"
@@ -1088,7 +2079,7 @@
    "tier": "B",
    "priority": 2,
    "title": "Remove silent loss of inbound trade messages",
-   "state": "wave 2",
+   "state": "re-checked on 25 December against the trunk (code reading, no new test): #334 keeps refused and overflowed inbound messages for a bounded number of replays and shows the relay as degraded when one is lost. Whether junk can still crowd out a real negotiation event within the relay limit was not re-tested. Queued for the EVM hub wave as a test-first check",
    "files_modify": [
     "apps/web/src/localnet/controller.ts",
     "apps/web/src/localnet/protocol.ts",
@@ -1104,7 +2095,7 @@
    "tier": "B",
    "priority": 3,
    "title": "Per-message relay state and explicit resend",
-   "state": "wave 3",
+   "state": "open; queued for the EVM hub wave",
    "files_modify": [
     "apps/web/src/localnet/controller.ts",
     "apps/web/src/localnet/protocol.ts",
@@ -1121,7 +2112,7 @@
    "tier": "B",
    "priority": 4,
    "title": "Safe, ordered chat transcript",
-   "state": "wave 3",
+   "state": "open; queued for the EVM hub wave",
    "files_modify": [
     "apps/web/src/localnet/LocalnetRoot.tsx"
    ],
@@ -1153,7 +2144,7 @@
    "tier": "B",
    "priority": 2,
    "title": "After-payment and dispute guidance in the live journey",
-   "state": "wave 1, stage 15-S1: in progress",
+   "state": "wave 1, stage 15-S1: approved; merged at `1fa33980`",
    "files_modify": [
     "apps/web/src/ui/trade/TradeStatusCard.tsx",
     "apps/web/src/ui/locale/en.ts",
@@ -1221,7 +2212,7 @@
    "tier": "C",
    "priority": 4,
    "title": "Standalone Solana recovery CLI",
-   "state": "wave 2, after 08-S1",
+   "state": "wave 2, stage 18-S1: in progress (wave 2 started on 25 December 2026 at 01:51Z)",
    "files_modify": [
     "contracts/solana/../../docs/recovery/CANONICAL-EVM.md"
    ],
@@ -1237,7 +2228,7 @@
    "tier": "B",
    "priority": 5,
    "title": "Allow watch-only refresh without a wallet in EVM localnet",
-   "state": "wave 2",
+   "state": "open; queued for the EVM hub wave",
    "files_modify": [
     "apps/web/src/localnet/LocalnetRoot.tsx"
    ],
@@ -1251,7 +2242,7 @@
    "tier": "B",
    "priority": 1,
    "title": "Feed typed failures into local redacted diagnostics",
-   "state": "wave 1, stage 19-S1: in progress",
+   "state": "wave 1, stage 19-S1: approved; merged at `87020e48`",
    "files_modify": [
     "apps/web/src/diagnostics.ts",
     "apps/web/src/OfflineRoot.tsx",
@@ -1285,7 +2276,7 @@
    "tier": "B",
    "priority": 2,
    "title": "Human-readable amounts and deadlines on localnet and Solana review screens",
-   "state": "wave 1, stage 15-S2 (formatter module): in progress; root wiring in wave 3",
+   "state": "wave 1, stage 15-S2: cut off mid-stage; draft saved; deferred (the new trunk already shows exact amounts and plain deadlines on EVM)",
    "files_modify": [
     "apps/web/src/localnet/LocalnetRoot.tsx",
     "apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx",
@@ -1302,7 +2293,7 @@
    "tier": "B",
    "priority": 1,
    "title": "Plain-language Solana trade and transaction status",
-   "state": "wave 1, stage 09-S2: in progress",
+   "state": "wave 1, stage 09-S2: cut off mid-stage; draft saved; deferred (the new trunk already explains disabled exits and errors in plain text)",
    "files_modify": [
     "apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx",
     "apps/web/src/solana-localnet/controller.ts",
@@ -1352,7 +2343,7 @@
    "tier": "A",
    "priority": 4,
    "title": "Portal checklist: Solana separate payout",
-   "state": "wave 1, stage 15-S2: in progress",
+   "state": "wave 2, stage 21b-S1: in progress (wave 2 started on 25 December 2026 at 01:51Z)",
    "files_modify": [
     "apps/portal/index.html",
     "scripts/test-scriptless-portal-browser.mjs",
@@ -1366,7 +2357,7 @@
    "tier": "C",
    "priority": 1,
    "title": "Fail closed on offline CSP and ReleaseEnabled for default, demo and testnet artifacts",
-   "state": "wave 1, stage 22-S1: in progress",
+   "state": "wave 1R, stage 22-R1: approved by independent review; merged into the trunk (five minor findings on the limits of the static scan queued as a follow-up stage) at `558887d641`",
    "files_modify": [
     "apps/web/scripts/build.mjs",
     "apps/web/scripts/scan-build.test.mjs",
@@ -1381,7 +2372,7 @@
    "tier": "C",
    "priority": 2,
    "title": "Refuse public Solana cluster genesis hashes in the solana-localnet profile",
-   "state": "wave 1, stage 22-S2: in progress",
+   "state": "wave 1R, stage 22-R2: approved by independent review; merged into the trunk (no findings) at `558887d641`",
    "files_modify": [
     "apps/web/src/solana-localnet/config.ts",
     "apps/web/test/solana-localnet-policy.test.mjs"
@@ -1394,7 +2385,7 @@
    "tier": "A",
    "priority": 1,
    "title": "Stop the Solana job running out of runner disk before the browser refund gate",
-   "state": "wave 1, stage 23-S1: in progress",
+   "state": "wave 1R, stage 23-R1: approved by independent review; merged into the trunk (review follow-ups closed by the coordinator (`59dc2bac`); hosted proof of the runner Chrome path and the Solana disk step comes with the next hosted run) at `59dc2bac96`",
    "files_modify": [
     ".github/workflows/solana-escrow.yml"
    ],
@@ -1406,7 +2397,7 @@
    "tier": "A",
    "priority": 2,
    "title": "Harden workflows and enforce the CI rules with a test",
-   "state": "wave 1, stage 23-S1: in progress",
+   "state": "wave 1R, stage 23-R1: approved by independent review; merged into the trunk (review follow-ups closed by the coordinator (`59dc2bac`); hosted proof of the runner Chrome path and the Solana disk step comes with the next hosted run) at `59dc2bac96`",
    "files_modify": [
     ".github/workflows/evm-escrow.yml",
     ".github/workflows/vault-foundation.yml",
@@ -1426,7 +2417,7 @@
    "tier": "C",
    "priority": 1,
    "title": "Expose Solana document-only recovery through the public facade",
-   "state": "wave 1, stage 08-S1: in progress",
+   "state": "wave 1R, stage 09-R1: approved by independent review; merged into the trunk (one major review finding fixed and reviewed again; minor findings queued as follow-up FU-09-1) at `b52719bcee`",
    "files_modify": [
     "packages/chain-solana/localnet.ts",
     "packages/chain-solana/README.md"
@@ -1441,7 +2432,7 @@
    "tier": "A",
    "priority": 2,
    "title": "Regression for EVM D4 refusal and chain read conformance",
-   "state": "wave 1, stage 24-S1: in progress",
+   "state": "wave 1R, stage 24-R1: approved by independent review; merged into the trunk (review follow-ups closed or documented by the coordinator (`d1c015ac`); widening the layer scan stays open) at `d1c015acff`",
    "files_modify": [
     "packages/domain/index.ts",
     "packages/domain/src/authority.ts"
@@ -1457,7 +2448,7 @@
    "tier": "A",
    "priority": 3,
    "title": "Enforce package layering in the import boundary check",
-   "state": "wave 1, stage 24-S1: in progress",
+   "state": "wave 1R, stage 24-R1: approved by independent review; merged into the trunk (review follow-ups closed or documented by the coordinator (`d1c015ac`); widening the layer scan stays open) at `d1c015acff`",
    "files_modify": [
     "scripts/check-import-boundaries.mjs",
     "scripts/tests/import-boundaries.test.mjs"
@@ -1472,7 +2463,7 @@
    "tier": "A",
    "priority": 4,
    "title": "Inert machine-readable capability declaration with drift test",
-   "state": "wave 1, stage 24b-S1: in progress",
+   "state": "wave 1R, stage 24-R1: approved by independent review; merged into the trunk (review follow-ups closed or documented by the coordinator (`d1c015ac`); widening the layer scan stays open) at `d1c015acff`",
    "files_modify": [],
    "files_create": [
     "docs/engineering/capability-declaration.json",
@@ -1485,7 +2476,7 @@
    "tier": "A",
    "priority": 5,
    "title": "Offline developer integration examples using public facades",
-   "state": "wave 2, after 08-S1",
+   "state": "wave 2, stage 18-S2: queued behind 18-S1",
    "files_modify": [],
    "files_create": [
     "docs/examples/README.md",
@@ -1501,7 +2492,7 @@
    "tier": "A",
    "priority": 6,
    "title": "Checked specification traceability map",
-   "state": "wave 1, stage 24b-S1: in progress",
+   "state": "wave 1R, stage 24-R1: approved by independent review; merged into the trunk (review follow-ups closed or documented by the coordinator (`d1c015ac`); widening the layer scan stays open) at `d1c015acff`",
    "files_modify": [],
    "files_create": [
     "docs/engineering/spec-traceability.json",
@@ -1536,7 +2527,7 @@
    "tier": "C",
    "priority": 2,
    "title": "Anchor the consumed-nonce read to the observed block",
-   "state": "wave 1, stage 01-S1: in progress",
+   "state": "wave 1R, stage 01-R1: approved by independent review; merged into the trunk (five minor review findings queued as a follow-up stage; see the owner question on the lifecycle parent walk) at `16a1463167`",
    "files_modify": [
     "packages/wallet/src/evm-submit.ts",
     "packages/domain/src/tx-lifecycle.ts",
@@ -1551,7 +2542,7 @@
    "tier": "C",
    "priority": 3,
    "title": "Treat a receipt newer than the observed head as a moving tip",
-   "state": "wave 1, stage 01-S1: in progress",
+   "state": "wave 1R, stage 01-R1: approved by independent review; merged into the trunk (five minor review findings queued as a follow-up stage; see the owner question on the lifecycle parent walk) at `16a1463167`",
    "files_modify": [
     "packages/domain/src/tx-lifecycle.ts",
     "packages/domain/test/tx-lifecycle.test.mjs"
@@ -1564,7 +2555,7 @@
    "tier": "C",
    "priority": 1,
    "title": "Enforce the review deadline before the durable send marker",
-   "state": "wave 1, stage 05-S2: in progress",
+   "state": "wave 1R, stage 05-R2: in progress",
    "files_modify": [
     "apps/web/src/localnet/controller.ts"
    ],
@@ -1578,7 +2569,7 @@
    "tier": "C",
    "priority": 2,
    "title": "Show every signed statement in the terms review",
-   "state": "wave 1, stage 03-S1: in progress",
+   "state": "wave 1R, stage 05-R1: approved by independent review after one fix round (two major findings fixed); integration waits on the lane's remaining stages",
    "files_modify": [
     "apps/web/src/localnet/review-requests.ts",
     "apps/web/src/localnet/protocol.ts",
@@ -1595,7 +2586,7 @@
    "tier": "C",
    "priority": 3,
    "title": "Refuse unsupported signer accounts before any signature request",
-   "state": "wave 1, stage 03-S2: in progress",
+   "state": "wave 1R, stage 05-R3: queued behind 05-R2",
    "files_modify": [
     "packages/wallet/src/evm-peer-verifier.ts",
     "packages/wallet/localnet.ts",
@@ -1613,7 +2604,7 @@
    "tier": "C",
    "priority": 4,
    "title": "Apply the acceptance deadline to the TradeTerms signature",
-   "state": "wave 2",
+   "state": "open; queued for the EVM hub wave (Tier C)",
    "files_modify": [
     "packages/wallet/src/evm-adapter.ts",
     "apps/web/src/localnet/controller.ts",
@@ -1632,7 +2623,7 @@
    "tier": "C",
    "priority": 1,
    "title": "Isolate per-trade reconciliation failures in the controller refresh",
-   "state": "wave 1, stage 05-S1: in progress",
+   "state": "wave 1R, stage 05-R1: approved by independent review after one fix round (two major findings fixed); integration waits on the lane's remaining stages",
    "files_modify": [
     "apps/web/src/localnet/controller.ts"
    ],
@@ -1646,7 +2637,7 @@
    "tier": "C",
    "priority": 2,
    "title": "Settle a hashless approval by proof that another transaction used its nonce",
-   "state": "wave 2, after L01-1",
+   "state": "open; queued behind the lifecycle follow-ups of wave 2 (same file) and the EVM hub wave (Tier C)",
    "files_modify": [
     "packages/domain/src/tx-lifecycle.ts",
     "packages/domain/src/intent-journal.ts",
@@ -1663,7 +2654,7 @@
    "tier": "A",
    "priority": 3,
    "title": "Controller-level two-tab regression test",
-   "state": "wave 2",
+   "state": "open; queued for the EVM hub wave",
    "files_modify": [],
    "files_create": [
     "apps/web/test/localnet-multi-tab.test.mjs"
@@ -1675,7 +2666,7 @@
    "tier": "C",
    "priority": 2,
    "title": "Explain why an uncertain Solana intent cannot be resolved and point to independent recovery",
-   "state": "wave 1, stage 08-S2: in progress",
+   "state": "wave 1R, stage 09-R2: approved by independent review; merged into the trunk (six minor review findings queued as follow-up FU-09-1; two of them concern what a user with a stuck trade is told) at `b52719bcee`",
    "files_modify": [
     "packages/chain-solana/src/submit.ts",
     "packages/chain-solana/src/compose.ts",
@@ -1697,7 +2688,7 @@
    "tier": "C",
    "priority": 1,
    "title": "Refuse a native payout that the recipient wallet cannot receive, before the wallet prompt",
-   "state": "wave 1, stage 08-S1: in progress",
+   "state": "wave 1R, stage 09-R1: approved by independent review; merged into the trunk (one major review finding fixed and reviewed again; minor findings queued as follow-up FU-09-1) at `b52719bcee`",
    "files_modify": [
     "packages/chain-solana/src/compose.ts",
     "packages/chain-solana/src/plan.ts",
@@ -1720,7 +2711,7 @@
    "tier": "C",
    "priority": 1,
    "title": "Wallet-free watch-only mode for opening, restoring, importing and refreshing Solana trades",
-   "state": "wave 1, stage 09-S1: in progress",
+   "state": "wave 1R, stage 09-R1: approved by independent review; merged into the trunk (one major review finding fixed and reviewed again; minor findings queued as follow-up FU-09-1) at `b52719bcee`",
    "files_modify": [
     "apps/web/src/solana-localnet/client.ts",
     "apps/web/src/solana-localnet/solana-localnet.worker.ts",
@@ -1739,7 +2730,7 @@
    "tier": "C",
    "priority": 1,
    "title": "Unwired SPL funding-source assessor",
-   "state": "wave 1, stage 10-S1: in progress",
+   "state": "wave 1, stage 10-S1: review blocker closed (exact source list, README note); merged at `bef2ad5e`",
    "files_modify": [
     "packages/chain-solana/README.md"
    ],
@@ -1754,7 +2745,7 @@
    "tier": "A",
    "priority": 2,
    "title": "Solana peer-negotiation interface contract and dependency inventory",
-   "state": "wave 1, stage 10-S2: in progress",
+   "state": "wave 1, stage 10-S2: not started; #334 delivers decision packets for Solana negotiation and SPL funding; remaining scope to be re-checked",
    "files_modify": [
     "packages/chain-solana/docs/acceptance.md"
    ],
@@ -1770,7 +2761,7 @@
    "tier": "A",
    "priority": 3,
    "title": "SPL browser funding contract, gate inventory and plan",
-   "state": "wave 1, stage 10-S2: in progress",
+   "state": "wave 1, stage 10-S2: not started; #334 delivers decision packets for Solana negotiation and SPL funding; remaining scope to be re-checked",
    "files_modify": [],
    "files_create": [
     "packages/chain-solana/src/spl-funding-contract.ts",
@@ -1784,7 +2775,7 @@
    "tier": "C",
    "priority": 1,
    "title": "Keep EVM recovery available beside a valid Solana journal",
-   "state": "wave 1, stage 11-S1: in progress",
+   "state": "wave 1R, stage 11-R1: approved by independent review; merged into the trunk (open follow-up: `recover()` should skip a stored local Solana approve (11-R1-F1, pre-existing)) at `3cbfe57956`",
    "files_modify": [
     "packages/domain/src/intent-journal.ts",
     "packages/schemas/src/solana-recovery-reference.ts",
@@ -1803,7 +2794,7 @@
    "tier": "C",
    "priority": 2,
    "title": "Refuse Solana intents in the shared EVM journal before any write",
-   "state": "wave 1, stage 11-S1: in progress",
+   "state": "wave 1R, stage 11-R1: approved by independent review; merged into the trunk (open follow-up: `recover()` should skip a stored local Solana approve (11-R1-F1, pre-existing)) at `3cbfe57956`",
    "files_modify": [
     "packages/domain/src/intent-journal.ts",
     "packages/domain/test/intent-journal.test.mjs"
@@ -1816,7 +2807,7 @@
    "tier": "B",
    "priority": 3,
    "title": "Typed cross-chain lifecycle semantics contract",
-   "state": "wave 1, stage 11b-S1: in progress",
+   "state": "wave 1R, stage 11b-R1: approved by independent review; merged into the trunk (one blocker found, fixed and re-reviewed; restart case of the hashless failed cell stays open) at `8b9807b269`",
    "files_modify": [
     "packages/schemas/index.ts",
     "packages/chain-solana/docs/lifecycle.md"
@@ -1833,7 +2824,7 @@
    "tier": "C",
    "priority": 4,
    "title": "Show unresolved submission evidence in recovery references",
-   "state": "wave 2",
+   "state": "wave 2, stage 11c-S2: queued behind 11c-S1",
    "files_modify": [
     "packages/schemas/src/recovery-reference.ts",
     "packages/schemas/src/solana-recovery-reference.ts",
@@ -1849,7 +2840,7 @@
    "tier": "B",
    "priority": 5,
    "title": "Separate settlement decision from delivery in shared status",
-   "state": "wave 2",
+   "state": "wave 2, stage 11c-S1: in progress (wave 2 started on 25 December 2026 at 01:51Z)",
    "files_modify": [
     "packages/domain/src/trade-status.ts",
     "packages/domain/src/journey-view.ts",
@@ -1865,7 +2856,7 @@
    "tier": "A",
    "priority": 1,
    "title": "Process-kill qualification for commit, create and restore",
-   "state": "wave 1, stage 16-S2: in progress",
+   "state": "wave 2, stage 16b-S1: in progress (wave 2 started on 25 December 2026 at 01:51Z)",
    "files_modify": [
     "package.json"
    ],
@@ -1879,7 +2870,7 @@
    "tier": "B",
    "priority": 2,
    "title": "Show correct guidance when a fresh key is required",
-   "state": "wave 1, stage 16-S1: in progress",
+   "state": "wave 1R, stage 16-R1: approved by independent review; merged into the trunk (review follow-up 16R1-2 closed by the coordinator (`b11be510`)) at `b11be510b7`",
    "files_modify": [
     "packages/schemas/src/runtime.ts",
     "apps/web/src/runtime/worker-endpoint.ts",
@@ -1912,7 +2903,7 @@
    "tier": "C",
    "priority": 2,
    "title": "Solana: retain mismatched recovery trades instead of blocking the profile",
-   "state": "wave 2",
+   "state": "wave 2, stage 09c-S2: queued behind 09c-S1",
    "files_modify": [
     "apps/web/src/solana-localnet/controller.ts",
     "apps/web/src/solana-localnet/protocol.ts",
@@ -1929,7 +2920,7 @@
    "tier": "C",
    "priority": 3,
    "title": "Read-only authenticated backup inspection",
-   "state": "wave 2, after 16-S1",
+   "state": "wave 2, stage 17-S1: in progress (wave 2 started on 25 December 2026 at 01:51Z)",
    "files_modify": [
     "packages/storage/src/backup-service.ts",
     "packages/schemas/src/runtime.ts",
@@ -3647,5 +4638,61 @@
     "21"
    ]
   }
+ ],
+ "truth": [
+  "[#325](https://github.com/djshellshoxxx/p2p-offramp/pull/325) merged on 22 December 2026 as `84323b56`. Its head `codex/core-completion-20261220` at `eb1258724` is frozen and was not modified. Main then advanced through [#329](https://github.com/djshellshoxxx/p2p-offramp/pull/329), [#330](https://github.com/djshellshoxxx/p2p-offramp/pull/330), [#331](https://github.com/djshellshoxxx/p2p-offramp/pull/331) and [#332](https://github.com/djshellshoxxx/p2p-offramp/pull/332).",
+  "Open at intake: [#326](https://github.com/djshellshoxxx/p2p-offramp/pull/326) (draft, merges cleanly to main), [#324](https://github.com/djshellshoxxx/p2p-offramp/pull/324) (conflicting, superseded), [#295](https://github.com/djshellshoxxx/p2p-offramp/pull/295), [#328](https://github.com/djshellshoxxx/p2p-offramp/pull/328) (draft, based on the branch of closed #327), [#176](https://github.com/djshellshoxxx/p2p-offramp/pull/176), [#142](https://github.com/djshellshoxxx/p2p-offramp/pull/142), and the historical journeys [#48](https://github.com/djshellshoxxx/p2p-offramp/pull/48), [#46](https://github.com/djshellshoxxx/p2p-offramp/pull/46), [#45](https://github.com/djshellshoxxx/p2p-offramp/pull/45), [#43](https://github.com/djshellshoxxx/p2p-offramp/pull/43), [#42](https://github.com/djshellshoxxx/p2p-offramp/pull/42), [#40](https://github.com/djshellshoxxx/p2p-offramp/pull/40), [#35](https://github.com/djshellshoxxx/p2p-offramp/pull/35), [#28](https://github.com/djshellshoxxx/p2p-offramp/pull/28), [#26](https://github.com/djshellshoxxx/p2p-offramp/pull/26).",
+  "The donor pull requests #296, #322, #320, #311, #246, #249, #250, #301, #305, #281, #290, #300, #244, #240, #241, #242, #294, #275, #239, #243, #309, #302, #317, #315, #316, #312 and #255 were closed unmerged on 22 December as superseded by #325. Each was still compared with main; see the consolidation ledger.",
+  "The one red check on [#326](https://github.com/djshellshoxxx/p2p-offramp/pull/326) (job `program`, step for the Worker encrypted Solana recovery and real-time refund) was the runner running out of disk during the real-time refund wait, after which the validator stopped. It was not a code defect. Lane 23 addresses the disk use.",
+  "Main has no branch protection.",
+  "The remote had 321 branches. Against main: 179 are ancestors, 8 have their content in main, 2 are patch-equivalent, 27 were merged and then diverged, and 105 are residual. The 132 non-trivial branches were triaged into 19 families.",
+  "No Docker daemon is available in the engineering environment. The devcontainer image was not built and no container check is claimed.",
+  "The engineering checkout was shallow at intake. Full history was fetched before the documentation and governance gates were run.",
+  "Hosted GitHub Actions started running again on 24 December 2026 (between 15:06Z and 15:41Z). Before that no job had started since 2026-12-22T00:58Z, so main at the base commit never had a real hosted run.",
+  "A concurrent engineering session opened [#334](https://github.com/djshellshoxxx/p2p-offramp/pull/334) (`nodata/stoic-dijkstra-onzcpk`, 100 commits, 119 files) on 24 December. It ports [#326](https://github.com/djshellshoxxx/p2p-offramp/pull/326)'s content (43 of its 45 files; it leaves out `.github/workflows/pages-demo.yml` and the README section) and adds a completion round, recorded in [`COMPLETION_ROUND_20261224.md`](COMPLETION_ROUND_20261224.md). Its files overlap lanes 01, 03, 05, 06, 08, 09, 11, 13, 22 and 23. To avoid two competing lines the trunk now includes #334's head `85f89bee` merged unchanged as `0fa4c2be5`. This effort therefore depends on #334: if #334 changes, the trunk must merge the new head.",
+  "The merge of #334 conflicted in 14 files (35 hunks), all because both branches carry #326's content. Every conflict was resolved to #334's version. The trunk tree at `0fa4c2be5` equals #334's tree plus #326's Pages workflow and README section plus this ledger.",
+  "The first real hosted run of the trunk (`36d08468`) had one red check, `Build and qualify foundation lab`. Cause: the devcontainer pins Node 24.19.0, and six wallet tests depend on `AbortSignal.any()` behaviour that differs before Node 24.22. `packages/wallet/src/evm-execution.ts` is identical on main, so main fails the same way inside the container. Reproduced locally under Node 24.19.0 (3917 pass, 6 fail). #334's commit `343cabd0` fixes it; with it the trunk passes 4201 of 4201 under Node 24.19.0 and 24.24.0, and the hosted check is green on `0fa4c2be5`.",
+  "Wave 1 was stopped by an account usage limit on 24 December at about 15:10Z, with 17 sub-agent sessions cut off. Six stages had an independent approval by then. Work that was implemented but not reviewed, or interrupted, was not counted as verified: wave 1R ports each lane onto the new trunk and reviews it again.",
+  "The owner's hold of 20 December on #326 (no integration that introduces automatic Pages publication until an approved non-deploying configuration or explicit deployment authority) still stands. #326's workflow uploads and deploys only on a manual dispatch on main. The trunk replaces it with lane 23's checks-only variant, which has no upload or deploy step and requests no Pages permission; the choice of configuration is still the owner's.",
+  "Issue [#130](https://github.com/djshellshoxxx/p2p-offramp/issues/130) (workflow runs queued indefinitely with zero jobs) was reviewed at intake on 24 December 2026 (lane 23 scout): all 15 orphaned runs report completed with conclusion cancelled. A cancelled run is not counted as verification anywhere in this ledger. The issue is still open; closing it is the owner's step.",
+  "Hosted CI on the trunk at `0fa4c2be5` finished on 25 December 2026 at 00:51Z: 17 checks succeeded, including `Build and qualify foundation lab` and the Solana `program` job (70 minutes); `deploy` was skipped (it could only run on a manual dispatch on main) and the merge-queue check was neutral.",
+  "Lanes 13, 04 and 09 were integrated on 25 December 2026 after independent approval, which makes fourteen lane branches in the trunk (01, 04, 06, 09, 10, 11, 11b, 13, 15, 16, 19, 22, 23, 24). Lane 05 (stage 05-R1 approved, 05-R2 and 05-R3 in work) and lane 14 are not in the trunk.",
+  "Chat can still block an exit on the trunk. Stage 14-R1 reproduced it, and its reviewer confirmed it: release and refund are refused with `BUSY` behind a queued or stuck chat proof check, `wallet.connect` waits on a stuck chat history, and a chat history over the limit fails the connect. This breaks the rule that a failed chat session must never prevent a valid release, refund or recovery action. The package part of the fix is under a second review. The controller part exists only as a patch proposal for the EVM hub: it changes behaviour (a chat error no longer fails refresh or connect) and no reviewer has approved it. It is the first stage planned on the EVM hub after lane 05.",
+  "An independent reviewer examined the nine commits the coordinator made during integration and asked for changes: one major and six minor findings. Commit `5c3efbfd` closes four of them. The container guard pinned only part of `devcontainer.yml`, and twelve ways to switch the qualification off stayed green; the whole workflow is now pinned by a SHA-256 over its parsed form, and all twenty of the reviewer's mutations fail the policy test. `docs/PUBLIC_DEMO.md` now quotes the owner's hold word for word and names exactly what the Pages policy test refuses. The cast between the runtime and diagnostics error lists is replaced by a typed list. Two findings on the standalone EVM recovery tool are queued as FU-06-1. The last finding cannot be closed without rewriting history, so it is recorded here: the message of `d1c015ac` says that 33 of 33 tests in three governance suites passed, but on that commit alone one governance test fails (28 of 29; it passes from `fbfff88b` on); and the message of `79e08fa4` cites `c19ff449` where the commit is `c19ff444`.",
+  "The first local gate run on `f6d732eb` reported four failures (`test:escrow`, `test:local-evm`, `test:sepolia:kit`, `test:sepolia:trade`). The cause was the integration worktree, not the source: the escrow sub-package was not installed, and forge had cloned the uninitialised Solidity submodules itself and written an untracked `contracts/evm/foundry.lock`, which the Sepolia kit correctly refused as a dirty source. With the worktree set up like the hosted jobs, all four pass on the same commit. The gate script now refuses to run on a worktree that is dirty or not set up.",
+  "Lane 23 pins every job to the runner label `ubuntu-26.04`. The hosted job logs of `0fa4c2be5` show that `ubuntu-latest` already resolved to the image `ubuntu-26.04` (version 20261214.36.1), so the pin changes no image today. The published software list of that image names Google Chrome 159 but gives no install path, so the step that uses the preinstalled Chrome at `/opt/google/chrome/chrome` is proven only by the first hosted run of the new files. The step fails closed if the file is missing."
+ ],
+ "owner_decisions": [
+  "D2 trust root and key pin remain owner-only. `ReleaseEnabled=0`.",
+  "Main has no branch protection. Whether to add it is the owner's call; no lane changes it.",
+  "D1 open items: withdrawing an acceptance; latest versus finalized funding recheck; the wallet prompt for the second statement; mixed v1 and v2 sessions; inbox and relay-auth policy.",
+  "D5 open items: production deadline margin; per-mint freeze policy. D6: invite signing-key profile.",
+  "F1 edge cases: a finalized effect whose receipt is permanently unavailable; an approval with an omitted receipt classified as replaced; a wallet-chosen different nonce.",
+  "Record formats: binding a stored trade to its deployment (W17-1) and the rule for version 1 records; a new intent action for an app-sent journaled withdrawal; storing a user-supplied, natively proven replacement hash as a journal successor (L01-1).",
+  "Reviewed retention deletion (DATA01, slice S2); the whole-profile deletion contract; a message expiry envelope; kind 10050 and NIP-42 policy; page-hidden auto-lock on mobile.",
+  "Every Tier C lane needs written owner approval and independent review before it may merge to main.",
+  "Pages demo workflow: the owner's hold of 20 December on #326 stands. Three configurations exist: #326's (upload and deploy only on a manual dispatch on main), #334's (no workflow) and lane 23's (checks only, no deploy job, no artifact upload and no Pages permission). The trunk now carries lane 23's checks-only workflow as a proposed non-deploying configuration. It is a proposal, not the owner's approval. A policy test refuses any workflow that requests `write-all`, the `pages` or the `id-token` write permission, or that uses one of the three Pages actions; it cannot recognise a deployment made by an ordinary command in a `run` step, so workflow changes still need review. The owner chooses, and publication stays unauthorized. `docs/PUBLIC_DEMO.md` still records the 1 December publication request, with the owner's 20 December hold now quoted above it: the owner should confirm which stands. #326's CDL link-policy exception also needs confirmation.",
+  "Documentation copy bindings: stages 15-S1 and 16-R1 change `apps/web/src/ui/locale/en.ts`. All six monitored strings still match, pull-request mode warns and passes, strict main fails until the bindings are refreshed from a reviewed main commit. The owner must agree to that two-step landing, as for #325.",
+  "The 16 decisions that #334 records in [`COMPLETION_ROUND_20261224.md`](COMPLETION_ROUND_20261224.md) (in-app EVM withdrawal, SOL-4, SOL-5, SOL-7, SOL-8, NIP-42, kind 10050, session durability before acceptance, durable negotiation redelivery, contract review W4, the idle-lock disclosure text, the CI disk budget for the Solana program job, the Node floor and devcontainer pin, archive tags, the localnet harness, the non-deploying Pages workflow). None is resolved here.",
+  "Whether a failed escrow observation for one trade should be isolated like an unreconcilable intent (stage 05-R1 implements only the ordered part).",
+  "Whether watch-only mode may allow backup verification, which needs no wallet but reads the vault (stage 09-R1 keeps it closed).",
+  "Whether contract-wallet users may act as local signers. Stage 05-R3 refuses them with a typed reason and adds no support.",
+  "Journaled EVM lifecycle and the parent-hash walk (found by stage 01-R1, present on the trunk before it): the lifecycle checks a receipt's block by height only, so a provider that serves a consistent receipt, body and header from a fork below finality can make reconcile record `finalized` or `failed` although the receipt reader's 256-block parent walk refuses the same receipt. Requiring the walk needs an owner rule for receipts deeper than 256 blocks. Not changed here; a probe is saved.",
+  "A latched intent whose stale receipt sits above a shrunken chain head (review 01-R1, finding R1-2): the trunk now writes nothing and returns a retryable `UNAVAILABLE`, where it recorded `reorged` before. Terminal authority is revoked in both. The owner may prefer the earlier label.",
+  "Provider requirement implied by stage 01-R1: `eth_getTransactionCount` must accept the EIP-1898 block object. This was checked on local anvil only; a provider that silently ignores the object cannot be detected.",
+  "Whether `REKEY_REQUIRED` joins the diagnostics closed error list (a specified schema). Today such a failure reaches the user with guidance but is not recorded in local diagnostics.",
+  "CI workflow edits in lane 23 (pinned runner image and Node release, job timeouts, the preinstalled runner Chrome in place of a third-party action, the Solana disk-release step). #334's record says the Solana disk edit needs the owner's confirmation. None of them removes a check; hosted proof comes with the first hosted run of the new files.",
+  "A wallet-refused send blocks other trades (FU-04-1). The journal keeps the nonce of a send that has no hash, also after the record expires, so a review for another trade on the same nonce is refused with `CONFLICT` and the controller locks the profile. That is fail-closed under D9, but one refused wallet prompt can stop release and refund of unrelated trades until the wallet uses that nonce outside the app. The owner must say when, if ever, such a nonce may be used for another trade. Nothing is changed here.",
+  "The controller part of the lane 14 fix changes behaviour: a chat error would no longer fail refresh or connect, and a loaded chat history would not be read again on refresh. It needs the owner's acceptance together with an independent review before it lands.",
+  "Relay limits found by review 13-R1: every reconnect re-arms the stored-history allowance, there is no byte budget beyond the frame cap, and a relay can get a fresh allowance on the same connection by closing a subscription (bounded by the resync limits). The reserved share of the ad book for the user's own adverts is proposed as 8 of 32. The owner accepts or changes these bounds.",
+  "Solana (reviews 09-R1 and 09-R2): a recipient whose own account does not fit the 2 MiB RPC reply is refused a payout in this app (fail-closed, documented). Whether the app may advise funding the same proposal again from a new profile when an expired funding shows no escrow and its history is gone. Closing an intent whose history no node can prove would need a new class of terminal evidence; none is added."
+ ],
+ "milestones": [
+  "24 December 2026: intake and baseline pins; 13 read-only scouts returned 66 evidence-backed work items and 28 shared-file claims, each resolved to one owner; wave 1 started with 19 tracks and 29 stages.",
+  "24 December 2026, about 15:10Z: wave 1 stopped by an account usage limit. Six stages approved by independent review (06-S1, 13-S1, 03-S1, 09-S1, 19-S1, 15-S1); seven implemented without a completed review; the rest interrupted.",
+  "24 December 2026, 23:29Z: trunk moved onto #334 (`0fa4c2be5`) and pushed. The red container check is green on that head. Wave 1R started: 13 tracks, 17 stages.",
+  "25 December 2026, 01:27Z: eleven lanes integrated on the local trunk `f6d732ebd` (01, 06, 10, 11, 11b, 15, 16, 19, 22, 23, 24). The full local gate run passes on that commit: `npm test` 4368 of 4368 under Node 24.19.0 and under Node 24.24.0, and every static check and named EVM script (four of them on a second run, after the worktree set-up was corrected).",
+  "25 December 2026, about 01:45Z: findings of the independent review of the coordinator commits closed (`5c3efbfd`); lanes 13, 04 and 09 integrated, fourteen lanes in all; trunk code head `2467c041a`. Wave 1R still has lane 05 (stages 05-R2 and 05-R3) and lane 14 (second review) in work.",
+  "25 December 2026, 01:51Z: wave 2 started from `2467c041a`: twelve tracks and seventeen stages. Eleven tracks touch neither localnet hub and run five at a time (lifecycle follow-ups, the finalized-height comparison of the EVM recovery tool, a standalone Solana recovery tool that only reads and prints, read-only backup inspection, status and recovery-reference evidence, build-scan hardening, relay follow-ups, a vault crash qualification, two CI changes, the layer scan, one portal checklist line). The twelfth is the new single owner of the Solana localnet hub files (review follow-ups, then read-only retention of recovery trades whose deployment does not match). The EVM localnet hub stays with lane 05 until its last stage is reviewed."
  ]
 }
