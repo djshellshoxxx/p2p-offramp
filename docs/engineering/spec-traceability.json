@@ -8,7 +8,7 @@
     "out-of-scope": "Excluded from the approved scope.",
     "unreachedSource": "Listed sources that no runtime import from the app entry script reaches, so they are unwired. A source not listed here may still be unused: an import through a package barrel is not a call.",
     "localOnlySource": "Listed sources reached from the app entry script only through apps/web/src/localnet or apps/web/src/solana-localnet, so they are wired in local profiles only.",
-    "residual": "Known limits found by reading and probing the baseline commit. Not re-derived by the drift test, so later commits can make them stale."
+    "residual": "Known limits found by reading and probing an earlier commit, then reconciled by reading against the baseline commit; only rows whose code changed in between were rechecked. Not re-derived by the drift test, so later commits can make them stale."
   },
   "releaseEnabled": 0,
   "baseline": "0fa4c2be5b00470365f20a903b271516d02e2808",

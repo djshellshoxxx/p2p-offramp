@@ -3,6 +3,11 @@
  * sources may import, type-only imports included. A package without a row may import none. Adding an edge is an
  * architecture change and belongs in review. identity, nostr-crypto and messaging form an existing cycle; it is
  * recorded here, not endorsed, and must not grow.
+ *
+ * Known limit: scripts/check-import-boundaries.mjs applies these rows to packages/<name>/src, to the package index
+ * files and to its listed side entries only. A source file elsewhere under packages/<name>/ (a root file that is not an
+ * index, or a directory such as worker/) is not scanned for layer edges by that check. The package declaration test
+ * (packages/governance/test/capability-declaration.test.mjs) is the backstop for those files.
  */
 const layers = {
   arbitration: [],
