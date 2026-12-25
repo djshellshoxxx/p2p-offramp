@@ -5,6 +5,7 @@ import { SOLANA_RECOVERY_STATES } from '../../schemas/src/solana-recovery-refere
 import {
   isLegacySignedCancellation, isTerminal, parseSolanaIntent, SOLANA_TRANSITIONS, TERMINAL_STATES, transitionIntent,
 } from '../src/intent.ts';
+import { admitIntent } from '../src/journal.ts';
 import { connected, setupClient } from './lifecycle-support.mjs';
 import { ok } from './support.mjs';
 
@@ -75,6 +76,24 @@ test('L11-3 a Solana cell exists exactly when the native parser accepts it, and 
     }
   }
   assert.ok(accepted > states.length);
+});
+
+test('L11-3 a Solana label is settled exactly when the journal admits another intent beside it', async () => {
+  const record = await sentRecord(), semantics = table();
+  // Another action, so that the rule naming a dropped predecessor does not apply.
+  const intentId = Buffer.alloc(32, 9).toString('base64url');
+  const next = { ...record, intentId, action: 'refund', replacementOf: null };
+  for (const state of Object.keys(SOLANA_TRANSITIONS)) {
+    for (const [reference, signed] of [['absent', false], ['present', true]]) {
+      for (const [marker, marked] of [['unknown', false], ['none', false], ['marked', true]]) {
+        const stored = parsed(variant(record, state, signed, marked));
+        if (stored === null) continue;
+        let released = true;
+        try { admitIntent([stored], next); } catch (error) { assert.equal(error.code, 'CONFLICT'); released = false; }
+        assert.equal(semantics[state][reference][marker].open, !released, `${state} ${reference} ${marker}`);
+      }
+    }
+  }
 });
 
 test('L11-3 a legacy signed Solana cancellation is unresolved and an unsigned one is closed', async () => {
