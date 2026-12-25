@@ -50,8 +50,9 @@ const EVM: Readonly<Record<IntentState, LifecycleStateSemantics>> = Object.freez
   pending: either(LIVE_REVERSIBLE),
   confirmed: either(LIVE_REVERSIBLE),
   finalized: either(SETTLED_REVERSIBLE),
-  // Without a hash or a marker this is this profile's cancelled preparation. A restored copy of one is 'unknown'.
-  failed: state(by(SETTLED_REVERSIBLE, CLOSED_UNSENT_REVERSIBLE, SETTLED_REVERSIBLE), any(SETTLED_REVERSIBLE)),
+  // Without a hash, 'none' is this profile's cancelled preparation. A restored or legacy preparation ('unknown') is
+  // cancelled without never-sent proof, so its original may still be included.
+  failed: state(by(LIVE_REVERSIBLE, CLOSED_UNSENT_REVERSIBLE, SETTLED_REVERSIBLE), any(SETTLED_REVERSIBLE)),
   reorged: either(LIVE),
   // The node lost the transaction while its nonce was unused: it can still be included until that nonce is consumed.
   // Unlike Solana 'dropped', this is not proof of non-inclusion.

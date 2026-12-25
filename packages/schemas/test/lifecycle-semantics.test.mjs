@@ -18,7 +18,7 @@ const EXPECTED = {
     pending: [all('OBR'), all('OBR')],
     confirmed: [all('OBR'), all('OBR')],
     finalized: [all('-BR'), all('-BR')],
-    failed: [['-BR', '--R', '-BR'], all('-BR')],
+    failed: [['OBR', '--R', '-BR'], all('-BR')],
     reorged: [all('OB-'), all('OB-')],
     expired: [all('OBR'), all('OBR')],
     replaced: [all('-BR'), all('-BR')],
