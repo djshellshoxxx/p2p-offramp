@@ -79,8 +79,8 @@ export function createQrReviewController(options: QrReviewOptions) {
       reviewContext = context.key;
       publish({ ...(retain ? previous : EMPTY), ...result, busy: false, error: null }); return QR_OK;
     } catch (error) {
-      let failure = disposed || generation !== epoch || controller.signal.aborted ? fixedFailure({}) : fixedFailure(error);
-      if (disposed || generation !== epoch || controller.signal.aborted) failure = { ok: false, code: 'CANCELLED' };
+      let failure: { readonly ok: false; readonly code: QrAppCode } =
+        disposed || generation !== epoch || controller.signal.aborted ? { ok: false, code: 'CANCELLED' } : fixedFailure(error);
       const policy = localPolicyCode(error);
       if (failure.code === 'UNAVAILABLE' && policy === 'LOCAL_LIMIT_REACHED') failure = { ok: false, code: 'LOCAL_LIMIT_REACHED' };
       reviewContext = null;
@@ -90,6 +90,11 @@ export function createQrReviewController(options: QrReviewOptions) {
       physical = false; if (abort === controller) abort = null;
       if (!disposed && snapshot.busy) publish({ ...EMPTY });
     }
+  }
+  async function digestHex(bytes: Uint8Array<ArrayBuffer>, active: () => void): Promise<string> {
+    const hash = new Uint8Array(await sha256(bytes)); active();
+    if (hash.length !== 32) refuse('UNAVAILABLE');
+    return Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('');
   }
   async function decode(text: unknown, context: ReturnType<typeof readContext>, active: () => void, admit: boolean): Promise<QrImportReview> {
     if (typeof text !== 'string') refuse('INVALID_INPUT');
@@ -140,9 +145,7 @@ export function createQrReviewController(options: QrReviewOptions) {
         const format = fingerprintFormat(selectedFormat);
         return withQrFile(file, RECOVERY_FINGERPRINT_FORMATS[format], signal, async bytes => {
           checkFingerprintFile(bytes, format); active();
-          const hash = new Uint8Array(await sha256(bytes)); active();
-          if (hash.length !== 32) refuse('UNAVAILABLE');
-          const digest = Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('');
+          const digest = await digestHex(bytes, active);
           const created = await createQrEnvelope({ type: 'recovery-fingerprint', chain: null,
             payload: { format, byteLength: bytes.length, sha256: digest } }, { sha256, nowSeconds, randomBytes }); active();
           if (!created.ok) refuse(created.code);
@@ -172,10 +175,8 @@ export function createQrReviewController(options: QrReviewOptions) {
         const payload = fingerprint.payload, format = fingerprintFormat(payload.format);
         return withQrFile(file, RECOVERY_FINGERPRINT_FORMATS[format], signal, async bytes => {
           checkFingerprintFile(bytes, format); active();
-          const hash = new Uint8Array(await sha256(bytes)); active();
-          if (hash.length !== 32) refuse('UNAVAILABLE');
+          const digest = await digestHex(bytes, active);
           await decode(prior.text, context, active, false); active();
-          const digest = Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('');
           return { phase: 'confirmed', comparison: bytes.length === payload.byteLength && digest === payload.sha256 ? 'match' : 'different' };
         });
       }, true);

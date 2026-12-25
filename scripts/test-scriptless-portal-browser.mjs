@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { chromium } from 'playwright-core';
-import { buildPortal, PORTAL_DOWNLOADS, readPortalSource } from './portal/build.mjs';
+import { buildPortal } from './portal/build.mjs';
 import { PORTAL_HEADERS } from './portal/policy.mjs';
 import { resolveChromiumPath } from './lib/chromium-path.mjs';
 

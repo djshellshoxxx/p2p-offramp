@@ -1,5 +1,5 @@
 /** Revisioned local asserted-custody models. No network acknowledgment, durable journal or physical proof. */
-import { parseCourierRecord, type CourierRecord } from "./records.ts";
+import { parseCourierRecord } from "./records.ts";
 import {
   evidenceOf,
   assertVerifierCurrent,

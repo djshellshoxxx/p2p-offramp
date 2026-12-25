@@ -519,7 +519,6 @@ export function createGeofence(options: {
 import {
   policyResult,
   policyStop,
-  policyText,
   policyBytes,
   policyCopy,
   policyJson,

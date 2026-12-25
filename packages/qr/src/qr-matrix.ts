@@ -105,8 +105,6 @@ export function dataCodewords(version: number, level: QrEcLevel): number {
 }
 const countBits = (mode: QrSegmentMode, version: number): number =>
   mode === 'alphanumeric' ? (version <= 9 ? 9 : version <= 26 ? 11 : 13) : (version <= 9 ? 8 : 16);
-const segmentBits = (mode: QrSegmentMode, length: number): number =>
-  mode === 'alphanumeric' ? 11 * Math.floor(length / 2) + 6 * (length % 2) : 8 * length;
 /** Largest number of characters (alphanumeric) or bytes (byte mode) one symbol holds. */
 export function qrCapacity(version: number, level: QrEcLevel, mode: QrSegmentMode): number {
   const available = dataCodewords(version, level) * 8 - 4 - countBits(mode, version);

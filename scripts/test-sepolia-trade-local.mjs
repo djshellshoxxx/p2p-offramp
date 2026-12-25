@@ -23,7 +23,7 @@ import { recordDeployment } from './sepolia/record-deployment.mjs';
 import { keygen, REGISTRY_ASSET, signRelease, writeSignedRelease } from './sepolia/owner-release.mjs';
 import { TRUSTED_KEY_PATH } from './sepolia/verify-release.mjs';
 import { runTrades as runTradesFor } from './sepolia/trade.mjs';
-import { chainIdentity, EVM_DIR, ROOT, rpcClient, SEPOLIA } from './sepolia/lib.mjs';
+import { chainIdentity, EVM_DIR, ROOT, SEPOLIA } from './sepolia/lib.mjs';
 import { reviewTermsBytes, RegistryService } from '../packages/domain/index.ts';
 import { evmTermsHash } from '../packages/wallet/src/evm-terms.ts';
 

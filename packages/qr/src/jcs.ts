@@ -23,7 +23,7 @@ export class JcsError extends Error {
 }
 const fail = (code: JcsErrorCode): never => { throw new JcsError(code); };
 
-export const DEFAULT_MAX_DEPTH = 32;
+const DEFAULT_MAX_DEPTH = 32;
 
 /** UTF-16 code-unit order, which is what the relational string operators compare. */
 export const compareUtf16 = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);

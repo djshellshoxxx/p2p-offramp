@@ -94,14 +94,6 @@ export class CandidateAttemptAdmission {
     this.#attempts.push(time);
   }
 }
-const profiles = new WeakMap<ProfileSelectionPort, ProfileAttemptAdmission>();
-/** Same facade keeps cooldowns across component remounts, lock/unlock and profile reselection. */
-export function profileAttemptAdmission(selection: ProfileSelectionPort): ProfileAttemptAdmission {
-  let admission = profiles.get(selection);
-  if (!admission) { admission = new ProfileAttemptAdmission(selection); profiles.set(selection, admission); }
-  return admission;
-}
-
 export interface ImportFile { readonly size: number; arrayBuffer(): Promise<ArrayBuffer>; }
 const nativeAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
 const fillBytes = Uint8Array.prototype.fill;

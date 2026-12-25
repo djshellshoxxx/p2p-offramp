@@ -45,7 +45,7 @@ const code = (e: unknown): PolicyCode =>
   typeof e === "object" && e !== null
     ? (errors.get(e) ?? sharedCode(e))
     : "INVALID_INPUT";
-export const policyFailure = (c: PolicyCode): PolicyResult<never> =>
+const policyFailure = (c: PolicyCode): PolicyResult<never> =>
   Object.freeze({ ok: false, error: Object.freeze({ code: c }) });
 export function policyResult<T>(work: () => T): PolicyResult<T> {
   try {
@@ -61,7 +61,7 @@ export interface PolicyScope {
   readonly accountKey: string;
   readonly peerKey: string;
 }
-export function parsePolicyScope(input: unknown): PolicyScope {
+function parsePolicyScope(input: unknown): PolicyScope {
   const s = data(input, [
       "binding",
       "tradeHash",

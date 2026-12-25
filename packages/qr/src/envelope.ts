@@ -83,7 +83,7 @@ export type QrEnvelope = { [T in QrType]: QrEnvelopeOf<T> }[QrType];
 /** Any SHA-256 provider: Web Crypto `crypto.subtle.digest('SHA-256', b)` or a Node hash both fit. */
 export type Sha256 = (bytes: Uint8Array<ArrayBuffer>) => Promise<ArrayBuffer | Uint8Array>;
 
-export class QrError extends Error {
+class QrError extends Error {
   readonly code: QrErrorCode;
   constructor(code: QrErrorCode) { super(`QR refused: ${code}.`); this.name = 'QrError'; this.code = code; }
 }
@@ -95,7 +95,7 @@ export function toFailure(error: unknown): QrFailure {
   if (error instanceof JcsError) return failure(jcsCode(error.code));
   return failure('UNAVAILABLE');
 }
-export function jcsCode(code: JcsErrorCode): QrErrorCode {
+function jcsCode(code: JcsErrorCode): QrErrorCode {
   switch (code) {
     case 'INVALID_UNICODE': return 'INVALID_UNICODE';
     case 'NON_CANONICAL': return 'NON_CANONICAL';

@@ -1,6 +1,6 @@
 /** MEET01/03 optional local consumer. No sensor, transport, proof, spending or publication surface. */
 import type { Mutation, PrivateRecordV1, Result, VaultService, VaultSession, VaultSessionAuthority, VaultSessionLease } from '../../schemas/index.ts';
-import { readConsent, type LocationConsent, type ConsentScope } from './consent.ts';
+import { readConsent, type LocationConsent } from './consent.ts';
 import { assessClaim, parseClaim, type LocationClaim } from './location-claim.ts';
 import { blurMarker } from './blur.ts';
 import type { BlurredMarker } from './geohash.ts';

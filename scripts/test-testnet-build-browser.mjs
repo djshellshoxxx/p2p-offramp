@@ -14,7 +14,7 @@ import { resolveChromiumPath } from './lib/chromium-path.mjs';
 import { buildWeb } from '../apps/web/scripts/build.mjs';
 import { englishGroup } from '../apps/web/src/ui/locale/en.ts';
 import { TESTNET_TRUST_FILES } from '../apps/web/scripts/testnet-trust.mjs';
-import { fixtureTermsDocument, FIXTURE_ESCROW, writeTestnetTrust } from './lib/testnet-fixture.mjs';
+import { FIXTURE_ESCROW, writeTestnetTrust } from './lib/testnet-fixture.mjs';
 
 const temporary = await mkdtemp(resolve(tmpdir(), 'p2p-testnet-build-'));
 const unexpected = [];

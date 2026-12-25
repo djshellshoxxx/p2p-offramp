@@ -27,7 +27,6 @@ import {
   unique,
   canonical,
   asyncResult,
-  result,
   stop,
   failure,
   codeOf,
