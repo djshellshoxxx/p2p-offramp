@@ -11,3 +11,70 @@ export type { AcceptanceCandidate, AcceptanceRequirement, AcceptanceTarget, Acce
   GateRecord, GateEvaluation, AcceptanceFinding, AcceptanceCode, EvidenceOutcome, ReviewRole, TargetKind,
   Milestone, SpecDigest, ArtifactDigest } from './src/acceptance-gates.ts';
 export type { ReleaseBoundRegistry, ReleaseErrorCode, ReleaseManifest, ReleaseResult, ReleaseRegistryResult } from './src/release-manifest.ts';
+
+export {
+  ABI_IDL_LIMITS,
+  REQUIRED_EVM_ESCROW_FUNCTIONS,
+  REQUIRED_EVM_ESCROW_EVENTS,
+  REQUIRED_SOLANA_ESCROW_INSTRUCTIONS,
+  parseStrictArtifactJson,
+  canonicalizeJson,
+  computeArtifactDigests,
+  canonicalJsonSha256,
+  verifyEvmAbiIdentity,
+  verifySolanaIdlIdentity,
+  verifyDeploymentArtifactIdentity,
+} from './src/abi-idl-identity.ts';
+export type {
+  Sha256DigestFn,
+  AbiIdlErrorCode,
+  AbiIdlResult,
+  EvmFunctionSpec,
+  RequiredSolanaInstructionName,
+  ArtifactDigests,
+  VerifyEvmAbiOptions,
+  VerifySolanaIdlOptions,
+  VerifiedEvmAbiIdentity,
+  VerifiedSolanaIdlIdentity,
+} from './src/abi-idl-identity.ts';
+
+export {
+  DEPLOYMENT_ARCHIVE_FORMAT,
+  DEPLOYMENT_ARCHIVE_LIMITS,
+  extractDeploymentFingerprints,
+  verifyRegistryContinuity,
+  verifyDeploymentArchive,
+  createTrustedRegistryAnchor,
+  verifyRecoveryBinding,
+} from './src/deployment-archive.ts';
+export type {
+  DeploymentArchiveErrorCode,
+  DeploymentArchiveResult,
+  DeploymentTrustRoot,
+  DeploymentFingerprint,
+  TrustedRegistryAnchor,
+  RegistryContinuityCandidate,
+  RegistryContinuityOptions,
+  RegistryContinuityResult,
+  ArchiveArtifactInput,
+  ImmutableDeploymentArchiveInput,
+  VerifyDeploymentArchiveOptions,
+  VerifiedArchiveArtifact,
+  VerifiedDeploymentArchive,
+  RecoveryBindingRecord,
+  VerifiedRecoveryBinding,
+} from './src/deployment-archive.ts';
+
+export {
+  OFFLINE_RECOVERY_BUNDLE_FORMAT,
+  OFFLINE_RECOVERY_REPORT_FORMAT,
+  SUPPORTED_RECOVERY_BUNDLE_VERSION,
+  verifyOfflineRecoveryBundle,
+} from './src/offline-recovery-verifier.ts';
+export type {
+  RecoveryCheckId,
+  RecoveryVerificationCheck,
+  OfflineRecoveryBundleV1,
+  OfflineRecoveryVerifyOptions,
+  OfflineRecoveryVerificationReport,
+} from './src/offline-recovery-verifier.ts';
