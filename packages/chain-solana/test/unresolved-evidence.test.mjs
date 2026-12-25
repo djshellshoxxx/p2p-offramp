@@ -35,7 +35,7 @@ async function sent(action) {
 }
 
 for (const action of Object.keys(ACTIONS)) for (const landed of [true, false]) {
-  test(`${action} ${landed ? 'landed' : 'not landed'}, but the node lost the history: exact reason, unchanged record`, async () => {
+  test(`${action} ${landed ? 'landed' : 'not landed'}, node history gone: exact reason, unchanged record`, async () => {
     const env = await sent(action), record = structuredClone(only(env));
     if (landed) env.cluster.setEscrow(ACTIONS[action].landed);
     expire(env, record);
@@ -49,8 +49,8 @@ for (const action of Object.keys(ACTIONS)) for (const landed of [true, false]) {
     }]);
     assert.equal(footprint(env), before, 'no write, wallet request or send');
     // Admission is unchanged: the open record still blocks every new action in this profile.
-    const [, session] = [env.cluster.setEscrow({ state: 1 }), await connected(env, 'seller')];
-    error(await env.client.payout(env.trade, session), 'CONFLICT');
+    env.cluster.setEscrow({ state: 1 });
+    error(await env.client.payout(env.trade, await connected(env, 'seller')), 'CONFLICT');
   });
 }
 
@@ -129,7 +129,7 @@ async function restoredUnsigned() {
   return { env, record };
 }
 
-test('a restored unsigned record marked dropped is annotated when its effect is visible, and never held open', async () => {
+test('a restored unsigned dropped record is annotated when its effect is visible, never held open', async () => {
   const { env, record } = await restoredUnsigned();
   env.cluster.setEscrow({ state: 1 });
   expire(env, record);
@@ -140,10 +140,11 @@ test('a restored unsigned record marked dropped is annotated when its effect is 
     observedSlot: String(env.cluster.slot), historyFromSlot: null, requiredSlot: record.blockhashSlot,
   }]);
   assert.equal(footprint(env), before);
-  assert.equal(ok(await env.client.payout(env.trade, await connected(env, 'seller'))).state, 'sent', 'the payout stays available');
+  const payout = ok(await env.client.payout(env.trade, await connected(env, 'seller')));
+  assert.equal(payout.state, 'sent', 'the payout stays available');
 });
 
-test('a restored unsigned record is not annotated without a visible effect, a readable escrow or an unknown sender', async () => {
+test('a dropped record is not annotated without a visible effect, a readable escrow or an unknown sender', async () => {
   const absent = await restoredUnsigned();
   expire(absent.env, absent.record);
   assert.equal(ok(await absent.env.client.reconcile(absent.env.trade))[0].state, 'dropped');
@@ -158,7 +159,8 @@ test('a restored unsigned record is not annotated without a visible effect, a re
   absent.env.cluster.land(replacement.signature);
   absent.env.cluster.setEscrow({ state: 1 });
   absent.env.cluster.advance(1);
-  assert.deepEqual(ok(await absent.env.client.reconcile(absent.env.trade)).map(r => r.state).sort(), ['dropped', 'finalized']);
+  const settled = ok(await absent.env.client.reconcile(absent.env.trade));
+  assert.deepEqual(settled.map(r => r.state).sort(), ['dropped', 'finalized']);
   assert.deepEqual(await explain(absent.env), []);
 });
 
