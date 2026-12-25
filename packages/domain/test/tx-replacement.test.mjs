@@ -411,7 +411,10 @@ test('L01-1 async adoptExternalReplacement verifies via EvmChainReader and detec
       return { ok: true, value: { number: n, hash: bHash(n) } };
     },
     blockHashAt: async n => ({ ok: true, value: bHash(n) }),
-    transactionCount: async () => ({ ok: true, value: '5' }),
+    transactionCount: async (_account, at) => {
+      assert.deepEqual(at, { blockHash: bHash('15') });
+      return { ok: true, value: '5' };
+    },
     transaction: async hash => ({
       ok: true,
       value: hash === speedupHash

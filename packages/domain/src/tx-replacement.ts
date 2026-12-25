@@ -1176,7 +1176,7 @@ export async function adoptExternalReplacement(
 
     const transaction = readVal(await chainReader.transaction(candidateHash, signal));
     const receipt = readVal(await chainReader.receipt(candidateHash, signal));
-    const accountLatestNonce = readVal(await chainReader.transactionCount(request.from, 'latest', signal));
+    const accountLatestNonce = readVal(await chainReader.transactionCount(request.from, { blockHash: latestHead.hash }, signal));
 
     let escrowObservation: ChainObservation | null = null;
     let finalizedEscrowState: EscrowState | null = null;
