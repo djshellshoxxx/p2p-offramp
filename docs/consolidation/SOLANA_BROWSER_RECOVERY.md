@@ -117,6 +117,27 @@ is sent, and the SOL stays in escrow. Bring that wallet to the stated minimum, t
 recipient read also refuses the payout, with a general error. The other party's wallet is not read for a payout, so its
 state cannot block one. Release and refund never depend on the recipient's balance.
 
+### When a transaction cannot be settled here
+
+A validator that no longer keeps the blocks around an expired transaction cannot show whether it landed. The record then
+stays open and this profile starts no other transaction for that trade. **Refresh finalized state** shows the reason
+under the transaction, also in watch-only mode: the first slot the validator still has, the slot it would need, and what
+the escrow showed at a named finalized slot after the expiry. The escrow state is not proof of what that transaction did.
+Nothing is sent again, and the saved record does not change.
+
+Two routes work:
+
+- **Use the exits the escrow still allows.** Choose **Export public recovery JSON** on the trade, lock the profile, create
+  a new profile and import the file with the same role. The new profile starts from finalized escrow state. The first
+  profile and its record stay as they are.
+- **Settle the record.** Run the app against a local validator that still has the full history and refresh.
+
+An uncertain funding attempt without an escrow has nothing to recover, so only the second route applies to it.
+
+A restored transaction without a saved signature is recorded as dropped after it expires. If the escrow shows its effect
+anyway, for example a release sent from the original device, the app says so beside the record and does not name a sender.
+The state stays dropped, and a payout the escrow allows stays available.
+
 ## Local fixture boundary
 
 `buildWeb({ delivery: 'solana-localnet', solanaLocalnet: ... })` is a library-only entry. It requires explicit registry

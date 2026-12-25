@@ -7,6 +7,7 @@ import { createSolanaEscrowClient, isSolanaSendRpc, SolanaVaultJournal, createRe
   type BoundSolanaTrade, type SolanaWalletPort, type SolanaWalletSession, type SolanaReadRpc, type SolanaSendRpc, type SolanaEscrowSnapshot,
   type SolanaIntentRecord, type PreparedSolanaFunding, type SolanaJournalState, type PreparedSolanaJournalMigration } from '../../../../packages/chain-solana/localnet.ts';
 import { solanaPayoutBlock, type SolanaPayoutRecipientBlock, type SolanaPayoutRecipients } from '../../../../packages/chain-solana/localnet.ts';
+import type { SolanaIntentDiagnostic } from '../../../../packages/chain-solana/localnet.ts';
 import { parseSolanaFundingProposal, createSolanaFundingProposalRecord, decodeSolanaFundingProposalRecord,
   SOLANA_FUNDING_PROPOSAL_RECORD_FORMAT, type NativeSolanaFundingTerms, type SolanaFundingProposalRecord } from './funding-proposal.ts';
 import { completeSolanaProposal, draftSolanaProposal, type ComposedSolanaProposal } from './proposal-composer.ts';
@@ -45,11 +46,13 @@ interface Trade {
   snapshot: SolanaEscrowSnapshot | null; observedAt: number; intents: readonly SolanaIntentRecord[];
   /** Shown only beside the escrow read it was refused against, so a refresh retires it. */
   payoutRefusal?: { readonly block: SolanaPayoutRecipientBlock; readonly snapshot: SolanaEscrowSnapshot | null } | null;
+  diagnostics?: readonly SolanaIntentDiagnostic[];
 }
 interface Proposal {
   readonly record: PrivateRecordV1; readonly value: SolanaFundingProposalRecord; readonly bound: BoundSolanaTrade | null;
   readonly bindingStatus: SolanaFundingProposalView['bindingStatus'];
-  readonly observation: { snapshot: SolanaEscrowSnapshot | null; observedAt: number; intents: readonly SolanaIntentRecord[] };
+  readonly observation: { snapshot: SolanaEscrowSnapshot | null; observedAt: number; intents: readonly SolanaIntentRecord[];
+    diagnostics?: readonly SolanaIntentDiagnostic[] };
 }
 const bindingId = (binding: TradeBinding): string => JSON.stringify([binding.chain, binding.networkId, binding.deploymentId, binding.tradeId]);
 function reservations(terms: Pick<NativeSolanaFundingTerms, 'genesisHash' | 'programId' | 'seller' | 'sellerNonce'>, escrow: string | null): string[] {
@@ -364,6 +367,7 @@ export class SolanaRecoveryController {
         manualRiskAcknowledged, journalVersion: this.#journals.get(bindingId(trade.bound.binding))?.version ?? null,
         intents: trade.intents.map(r => ({ ...this.#identity(r), id: r.intentId, action: r.action, state: displayState(r), signature: r.signature,
           canRebuild: (r.action === 'release' || r.action === 'refund' || r.action === 'payout') && eligible(r.action, r.intentId) })),
+        intentDiagnostics: trade.diagnostics ?? [],
         payoutRecipientBlock: fresh && trade.payoutRefusal?.snapshot === s ? trade.payoutRefusal.block : null,
         payoutBlockedBy: blockers, rentTopUpLamports: topUp, canRelease: eligible('release'), canRefund: eligible('refund'),
         canPayout: eligible('payout'), releaseMarginSeconds: this.#config.margins.releaseMarginSeconds,
@@ -387,6 +391,7 @@ export class SolanaRecoveryController {
         manualRiskAcknowledged: this.#acknowledged.has(riskKey(data.binding.tradeId, 'seller')),
         journalVersion: this.#journals.get(bindingId(data.binding))?.version ?? null,
         intents: observation.intents.map(r => ({ ...this.#identity(r), id: r.intentId, action: r.action, state: displayState(r), signature: r.signature, replacementOf: r.replacementOf })),
+        intentDiagnostics: observation.diagnostics ?? [],
         escrowConflict: reservations(data.proposal.terms, escrow).some(key => (groups.get(key)?.size ?? 0) > 1) };
     }) : [];
     return { version: 1, phase: this.#busy ? 'working' : !open ? 'locked' : 'ready', profileIds: this.#profiles,
@@ -447,10 +452,17 @@ export class SolanaRecoveryController {
   #recover(client: SolanaEscrowClient, bound: BoundSolanaTrade) {
     return this.#options.watchOnly ? client.reconcile(bound) : client.recover(bound);
   }
+  /** Display only. A failed explanation is simply absent: it never changes a record, the escrow read or an exit. */
+  async #explain(client: SolanaEscrowClient, bound: BoundSolanaTrade, intents: readonly SolanaIntentRecord[], epoch: number) {
+    if (!intents.some(r => pending(r) || r.state === 'dropped' && r.signature === null)) return [];
+    const explained = await client.explainIntents(bound); this.#guard(epoch);
+    return explained.ok ? explained.value : [];
+  }
   async #refresh(recover = false): Promise<void> {
     const epoch = this.#epoch, client = this.#native();
     for (const trade of this.#trades.values()) {
       trade.snapshot = null;
+      trade.diagnostics = [];
       try {
         if (recover) {
           trade.intents = value(await this.#recover(client, trade.bound)); this.#guard(epoch);
@@ -471,6 +483,7 @@ export class SolanaRecoveryController {
           if (!read.escrow || read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
         }
         trade.snapshot = read; trade.observedAt = this.#now();
+        trade.diagnostics = await this.#explain(client, trade.bound, intents, epoch);
       } catch (error) {
         const code = error instanceof SolanaUiFailure ? error.code : 'UNAVAILABLE';
         if (['LOCKED', 'CONFLICT', 'STORAGE_UNAVAILABLE'].includes(code)) fail(code);
@@ -577,11 +590,13 @@ export class SolanaRecoveryController {
     value(await this.#vault.commit(session.sessionId, revision, [{ op: 'put', record: { id, kind: 'trade', schemaVersion: 1, payload } }],
       this.#abort.signal, () => this.#guard(epoch))); this.#guard(epoch);
     this.#trades.set(document.termsHash, { document, bound, role: 'seller', restored: proposal.value.originProfileId !== session.profileId,
+      diagnostics: proposal.observation.diagnostics ?? [],
       snapshot: read, observedAt: proposal.observation.observedAt, intents: proposal.observation.intents });
   }
   async #observeProposal(proposal: Proposal): Promise<void> {
     if (!proposal.bound || this.#paired(proposal)) return;
     const epoch = this.#epoch, client = this.#native(), state = proposal.observation; state.snapshot = null;
+    state.diagnostics = [];
     // A retained recovery has priority over an unfunded proposal for the same escrow. Reading it against
     // conflicting proposal terms would lock the profile and hide the genuine trade's recovery controls.
     if ([...this.#trades.values()].some(trade => trade.bound.escrow.address === proposal.bound!.escrow.address)) return;
@@ -619,6 +634,7 @@ export class SolanaRecoveryController {
         if (read.escrow && read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
       }
       state.snapshot = read; state.observedAt = this.#now();
+      state.diagnostics = await this.#explain(client, proposal.bound, intents, epoch);
     } catch (error) {
       this.#guard(epoch); const code = error instanceof SolanaUiFailure ? error.code : 'UNAVAILABLE';
       if (['LOCKED', 'CONFLICT', 'STORAGE_UNAVAILABLE'].includes(code)) fail(code);

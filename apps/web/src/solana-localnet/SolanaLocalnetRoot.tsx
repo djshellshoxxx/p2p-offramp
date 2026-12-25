@@ -217,6 +217,32 @@ function localBlock(exit: Exit, trade: SolanaTradeView, walletReady: boolean, re
     return `An earlier ${exit} was dropped. Use the "Review a new ${exit} after this definitive drop" button in the list below.`;
   return null;
 }
+type IntentDiagnostic = NonNullable<SolanaTradeView['intentDiagnostics']>[number];
+/** What the finalized escrow read says about one action. It never says which transaction caused it. */
+const effectText = (action: string, visible: boolean): string => action === 'fund' ? visible ? 'the escrow existed' : 'no escrow existed'
+  : `the escrow was ${visible ? '' : 'not '}${action === 'release' ? 'released' : action === 'refund' ? 'refunded' : 'paid out'}`;
+/** Why this record cannot be settled here and which independent route still works. Explains only; it offers no action. */
+function diagnosticText(why: IntentDiagnostic, action: string, watchOnly: boolean): readonly string[] {
+  const visible = why.effect === 'visible', seen = `At finalized slot ${why.observedSlot} ${effectText(action, visible)}.`;
+  if (why.reason === 'dropped-effect-visible') return [
+    `${seen} This restored record is still marked dropped: the backup held no signature for it, so this app cannot tell which transaction did it.`,
+    `Do not start this ${action} again. The exits shown above follow the escrow, not this record.`];
+  const history = 'To settle this record itself, run this app against a local validator that still has the full history, then refresh finalized state.';
+  const reason = [`This ${action} expired, so it can no longer be added to the chain, but this local validator cannot show whether it landed before that. ` +
+    `Its history starts at slot ${why.historyFromSlot} and would have to reach back to slot ${why.requiredSlot}.`,
+    why.effect === 'unknown' ? 'The escrow could not be checked after the expiry. Refresh finalized state to check it.'
+      : visible ? `${seen} That does not prove that this transaction did it, so the record stays open.`
+        : `${seen} The record stays open, because this app settles a record only from the transaction history.`,
+    'Nothing is sent again. Refreshing against the same history will not settle it, and this profile starts no other transaction for the trade while it is open.'];
+  if (action === 'fund' && !visible) return [...reason, ...(why.effect === 'absent' ? ['Without an escrow there is nothing to recover.'] : []), history];
+  if (action === 'payout' && visible) return [...reason, 'Nothing is left to pay out.', history];
+  return [...reason, 'To use the exits the escrow still allows, choose "Export public recovery JSON" on this trade, lock this profile, create a new profile and import that file with the same role. ' +
+    `This profile and its record stay as they are.${watchOnly ? ' Watch-only mode cannot sign, so open the new profile with a wallet selected.' : ''}`, history];
+}
+function intentDiagnostic(list: readonly IntentDiagnostic[] | undefined, intent: { readonly id: string; readonly action: string }, watchOnly: boolean) {
+  const why = list?.find(d => d.intentId === intent.id);
+  return why ? <div data-intent-diagnostic={why.reason} data-effect={why.effect}>{diagnosticText(why, intent.action, watchOnly).map(text => <p key={text}>{text}</p>)}</div> : null;
+}
 const EMPTY_DRAFT = { seller: '', buyer: '', amountBaseUnits: '', fiatCurrency: '', fiatMinorUnits: '', fiatScale: '2',
   acceptWindowSeconds: '3600', escrowWindowSeconds: '86400', paymentInstructions: '' };
 export function SolanaLocalnetRoot() {
@@ -579,6 +605,7 @@ export function SolanaLocalnetRoot() {
           <button disabled={blocked || !proposal.manualRiskAcknowledged || !proposal.walletConnected || proposal.state !== 'absent' ||
             proposal.intents.some(record => !['finalized', 'failed', 'dropped', 'cancelled'].includes(record.state))}
             onClick={() => void request({ type: 'funding.prepare', proposalId: proposal.id, rebuildOf: intent.identity ?? intent.id })}>Review new funding after this definitive drop</button>}
+        {!proposal.recoveryRetained && intentDiagnostic(proposal.intentDiagnostics, intent, watchOnly)}
       </li>)}</ul>
     </section>)}
     {open && <section><h2>Import the original recovery document</h2>
@@ -614,6 +641,7 @@ export function SolanaLocalnetRoot() {
         : `With this principal that wallet would still be ${trade.payoutRecipientBlock.shortfallLamports} lamports below the ${trade.payoutRecipientBlock.rentExemptMinimum} lamports the network requires it to hold. Once its own balance is at least ${trade.payoutRecipientBlock.rentExemptMinimum} lamports, review the payout again.`}</p>}
       {journal(trade.id, trade.journalVersion)}
       <ul>{trade.intents.map(intent => <li key={intent.id}>{intent.action}: {intent.state} {intent.signature && <code>{intent.signature}</code>}
+        {intentDiagnostic(trade.intentDiagnostics, intent, watchOnly)}
         {!watchOnly && intent.canRebuild === true && intent.state === 'dropped' && ['release', 'refund', 'payout'].includes(intent.action) && <button disabled={blocked || !trade.manualRiskAcknowledged || (intent.action === 'release' && !received[trade.id])}
           onClick={() => void prepare(trade, intent.action as RecoveryAction, intent.identity ?? intent.id)}>Review a new {intent.action} after this definitive drop</button>}</li>)}</ul>
     </section>)}
