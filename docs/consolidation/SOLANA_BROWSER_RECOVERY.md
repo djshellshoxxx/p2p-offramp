@@ -48,6 +48,8 @@ Paste that JSON (up to 4,096 UTF-8 bytes) into **Funding proposal JSON** in an o
 review the manual risks and check each acknowledgment. Choose **Acknowledge settlement risks**,
 then **Connect seller wallet** and **Review funding**. Check the parties, principal in
 lamports, escrow and deadlines. Fees, rent and total debit are shown as unknown.
+**Buyer payout readiness** warns when the principal is too small for the buyer's wallet to receive. It is advice from
+one finalized read: a warning or an unknown result never blocks funding.
 **Confirm and sign in wallet** requests one signature for the reviewed message.
 An uncertain send stays in the journal. Use **Refresh finalized state** to reconcile it.
 A finalized escrow adds a recovery card. A definitively dropped funding attempt requires an
@@ -62,6 +64,13 @@ public recovery document into **Recovery JSON**. Set **Your role** to **Buyer**
 and choose **Verify and save recovery document**. Choose **Decline and stay
 read-only**, then **Refresh finalized state** to inspect the escrow. Keep each
 party's encrypted backup private.
+
+To inspect trades without a wallet, choose **Open watch-only without a wallet**. You can open, create or restore a
+profile, import a recovery document, export, and refresh finalized escrow state and exits. This mode cannot connect,
+compose or save a proposal, fund, review, sign, send, cancel or upgrade a journal. It may save finalized, failed or
+dropped outcomes in the encrypted profile, and the recovery document of a proposal that was funded. An unsigned
+transaction created in this profile stays listed as prepared; opening the same profile with a wallet selected cancels
+it. A restored unsigned transaction may be recorded as dropped after it expires.
 
 To save ciphertext without selecting a wallet, choose **Export a locked backup
 without a wallet**. Under **Export a locked profile**, select the local ID, read
