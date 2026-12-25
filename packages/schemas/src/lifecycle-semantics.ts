@@ -6,8 +6,10 @@
  *   mayHaveBroadcast  this record cannot rule out that its transaction reached a network
  *   reversible        the label can later be withdrawn as `reorged` (EVM only; a Solana finalized result cannot)
  *
- * `open: false` never means "not sent": read both flags. 'evm' is the shared Intent vocabulary of EVM records and
- * 'solana' the native Solana record vocabulary. A shared-schema Solana intent is neither and is not classified here.
+ * `open: false` never means "not sent": read both flags. Nor does it mean that a successor may be reserved without
+ * naming this record: the journals keep their own `replacementOf` rules. 'evm' is the shared Intent vocabulary of EVM
+ * records and 'solana' the native Solana record vocabulary. A shared-schema Solana intent is neither and is not
+ * classified here.
  */
 import { IntentSchemaError, type IntentState } from './intent.ts';
 import type { SolanaRecoveryStoredState } from './solana-recovery-reference.ts';
@@ -51,7 +53,9 @@ const EVM: Readonly<Record<IntentState, LifecycleStateSemantics>> = Object.freez
   // Without a hash or a marker this is this profile's cancelled preparation. A restored copy of one is 'unknown'.
   failed: state(by(SETTLED_REVERSIBLE, CLOSED_UNSENT_REVERSIBLE, SETTLED_REVERSIBLE), any(SETTLED_REVERSIBLE)),
   reorged: either(LIVE),
-  expired: either(SETTLED_REVERSIBLE),
+  // The node lost the transaction while its nonce was unused: it can still be included until that nonce is consumed.
+  // Unlike Solana 'dropped', this is not proof of non-inclusion.
+  expired: either(LIVE_REVERSIBLE),
   replaced: either(SETTLED_REVERSIBLE),
 });
 const SOLANA: Readonly<Record<SolanaRecoveryStoredState, LifecycleStateSemantics>> = Object.freeze({

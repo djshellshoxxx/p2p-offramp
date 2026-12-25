@@ -20,7 +20,7 @@ const EXPECTED = {
     finalized: [all('-BR'), all('-BR')],
     failed: [['-BR', '--R', '-BR'], all('-BR')],
     reorged: [all('OB-'), all('OB-')],
-    expired: [all('-BR'), all('-BR')],
+    expired: [all('OBR'), all('OBR')],
     replaced: [all('-BR'), all('-BR')],
   },
   solana: {
