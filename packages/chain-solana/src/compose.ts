@@ -43,7 +43,7 @@ import type { SolanaFreezeAuthorityPermit } from './policy.ts';
 import {
   applyObservation, cancelIntent, isSolanaSendRpc, markAndSend, observeIntent, prepareIntent,
   recheckPreparedBlockhash, signIntent,
-  type SolanaClockPort, type SolanaSendRpc, type SolanaSubmitContext, type Stored,
+  type SolanaClockPort, type SolanaMissingHistory, type SolanaSendRpc, type SolanaSubmitContext, type Stored,
 } from './submit.ts';
 import { connectWalletRole, isWalletSession, type SolanaWalletPort, type SolanaWalletSession } from './wallet.ts';
 
@@ -96,6 +96,25 @@ export interface SolanaJournalState {
   readonly entries: readonly Readonly<{ readonly record: SolanaIntentRecord;
     readonly identity: SolanaReservationIdentity | null }>[];
 }
+/**
+ * Display-only reason beside an unchanged record. It never establishes an outcome and never permits an action,
+ * a cancellation or a replacement; no field may be used as proof.
+ */
+export interface SolanaIntentDiagnostic {
+  readonly intentId: string;
+  /**
+   * `expired-history-unavailable`: the transaction can no longer land, but the node cannot show whether it did.
+   * `dropped-effect-visible`: a record without a signature expired, yet the escrow shows the effect it was for, so
+   * another holder of that preparation or another transaction caused it.
+   */
+  readonly reason: 'expired-history-unavailable' | 'dropped-effect-visible';
+  /** The action's effect in a finalized escrow read made after the expiry was proven; `unknown` without such a read. */
+  readonly effect: 'visible' | 'absent' | 'unknown';
+  /** Finalized slot of that escrow read, or null when `effect` is `unknown`. */
+  readonly observedSlot: string | null;
+  /** First slot the node still has (null for a dropped record), and the slot its history must reach back to. */
+  readonly historyFromSlot: string | null; readonly requiredSlot: string;
+}
 declare const PREPARED_SOLANA_JOURNAL_MIGRATION: unique symbol;
 /** Local, one-shot upgrade review. Copies and serialized data have no migration authority. */
 export interface PreparedSolanaJournalMigration {
@@ -141,6 +160,11 @@ export interface SolanaEscrowClient {
   /** Startup: cancels this profile's unsigned `prepared` intents, then reconciles the rest. */
   recover(trade: BoundSolanaTrade): Promise<CoreResult<readonly SolanaIntentRecord[]>>;
   intents(trade: BoundSolanaTrade): Promise<CoreResult<readonly SolanaIntentRecord[]>>;
+  /**
+   * Explains records the last `reconcile` or `recover` of this client could not settle, plus dropped unsigned
+   * records whose effect is visible. Reads the journal, and the escrow only when there is something to explain.
+   */
+  explainIntents(trade: BoundSolanaTrade): Promise<CoreResult<readonly SolanaIntentDiagnostic[]>>;
   /** Fresh private journal state, including full v2 references; no RPC or wallet operation. */
   journalState(trade: BoundSolanaTrade): Promise<CoreResult<SolanaJournalState>>;
   /** Explicit compatibility review only. Migration is never performed during an action or recovery. */
@@ -272,6 +296,8 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
   const sessions = new WeakMap<object, { readonly binding: TradeBinding; readonly profileId: string }>();
   const preparations = new WeakMap<object, Preparation>();
   const migrations = new WeakMap<object, MigrationPreparation>();
+  /** Per trade, what the last reconciliation could not prove. In memory only: explanation, never evidence. */
+  const unproven = new Map<string, ReadonlyMap<string, SolanaMissingHistory>>();
   const authorityEpochs = new Map<string, number>();
   const tradeKey = (trade: BoundSolanaTrade) =>
     `${trade.binding.networkId}:${trade.binding.deploymentId}:${trade.binding.tradeId}`;
@@ -510,7 +536,8 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
   }
 
   async function reconcileAll(trade: BoundSolanaTrade): Promise<readonly SolanaIntentRecord[]> {
-    const profile = checkedProfileId(journal);
+    const profile = checkedProfileId(journal), missing = new Map<string, SolanaMissingHistory>();
+    unproven.delete(tradeKey(trade));
     let loaded = await loadIntents(journal, trade), revision = loaded.revision;
     // A legacy journal may contain several unobserved signatures. Each earlier CAS in this
     // pass also constrains the next read, even before the final full journal reload.
@@ -518,6 +545,9 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
     for (const [index, record] of loaded.records.entries()) {
       if (isTerminal(record) || isLocalUnsigned(record, profile)) continue;
       const observation = await observeIntent(context, trade, record);
+      if (observation.kind === 'open' && observation.missingHistory) {
+        missing.set(record.intentId, observation.missingHistory);
+      }
       if (observation.kind === 'landed' && observation.err === null) {
         const snapshot = await read(trade, observed);
         // Not yet visible to this finalized read: try again later. Visible but absent: the status was false.
@@ -530,7 +560,36 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
       revision = applied.revision;
     }
     loaded = await loadIntents(journal, trade);
+    if (missing.size > 0) unproven.set(tradeKey(trade), missing);
     return loaded.records;
+  }
+
+  async function explainAll(trade: BoundSolanaTrade): Promise<readonly SolanaIntentDiagnostic[]> {
+    assertActive();
+    const { records } = await loadIntents(journal, trade), missing = unproven.get(tradeKey(trade));
+    assertActive();
+    const open = records.filter(record => !isTerminal(record) && missing?.has(record.intentId));
+    // Without a signature the drop proof covers only the expiry. A finalized one of this action names the sender.
+    const dropped = records.filter(record => record.state === 'dropped' && record.signature === null &&
+      !records.some(other => other.action === record.action && other.state === 'finalized'));
+    if (open.length + dropped.length === 0) return [];
+    let snapshot: SolanaEscrowSnapshot | null = null;
+    try { snapshot = await read(trade, records); } catch { /* The effect stays unknown. */ }
+    assertActive();
+    const visible = (record: SolanaIntentRecord) => snapshot !== null &&
+      effectVisible(record, snapshot.escrow?.state ?? 'absent', snapshot.escrow?.paidOut ?? false);
+    const slot = snapshot?.live.height ?? null;
+    return Object.freeze([...open.map((record): SolanaIntentDiagnostic => {
+      const history = missing!.get(record.intentId)!;
+      // An older read may precede a landing, so it can show the effect but never its absence.
+      const effect = visible(record) ? 'visible'
+        : slot !== null && BigInt(slot) >= BigInt(history.expiredAtSlot) ? 'absent' : 'unknown';
+      return Object.freeze({ intentId: record.intentId, reason: 'expired-history-unavailable', effect,
+        observedSlot: effect === 'unknown' ? null : slot, historyFromSlot: history.firstAvailableSlot,
+        requiredSlot: history.requiredSlot });
+    }), ...dropped.filter(visible).map((record): SolanaIntentDiagnostic => Object.freeze({
+      intentId: record.intentId, reason: 'dropped-effect-visible', effect: 'visible', observedSlot: slot,
+      historyFromSlot: null, requiredSlot: record.blockhashSlot }))]);
   }
 
   async function prepareJournalMigration(trade: BoundSolanaTrade): Promise<PreparedSolanaJournalMigration> {
@@ -635,6 +694,7 @@ export function createSolanaEscrowClient(options: SolanaEscrowClientOptions): So
     }),
     intents: (trade: BoundSolanaTrade) => serialized(trade, async () => (await loadIntents(journal, trade))
       .records),
+    explainIntents: (trade: BoundSolanaTrade) => serialized(trade, () => explainAll(trade)),
     journalState: (trade: BoundSolanaTrade) => serialized(trade, async () => {
       assertActive(); const loaded = await loadIntents(journal, trade); assertActive(); return journalView(loaded);
     }),

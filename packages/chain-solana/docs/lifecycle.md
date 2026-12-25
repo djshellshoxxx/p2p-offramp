@@ -82,6 +82,16 @@ CAS against the trade's journal revision.
   `lastValidBlockHeight`, `isBlockhashValid` agrees it is invalid, the node's ledger reaches back to the blockhash
   slot (`getFirstAvailableBlock`), and `getSignatureStatuses([sig], { searchTransactionHistory: true })` is still
   empty when read after the height. Height == lastValid is still open. Otherwise the outcome stays open.
+- **unresolved, explained.** When expiry is proven but `getFirstAvailableBlock` is later than the blockhash slot, the
+  record stays open and keeps blocking new intents in this profile. `client.explainIntents(trade)` then returns
+  `expired-history-unavailable` with the first slot the node has, the slot it needs, and whether a finalized escrow
+  read made after the expiry shows the action's effect (`visible`, `absent`, or `unknown` without such a read). It also
+  returns `dropped-effect-visible` for a `dropped` record that has no signature while the escrow shows its effect and
+  no finalized record of the same action explains it. The explanation lives in memory and comes from the last
+  `reconcile` or `recover` of this client. It writes nothing, changes no state, drop proof, admission or replacement
+  rule, and a visible or absent effect is never proof of what this transaction did. Two ways forward exist: a node that
+  still has the history settles the record, and a new profile that imports the recovery document reaches the remaining
+  exits from chain state alone.
 - **finalized / failed.** A status with `confirmationStatus: 'finalized'` (and `confirmations: null`) at a slot after
   the blockhash slot and not above the response's context slot. `err` becomes a compact label
   (`InstructionError:1:Custom:6016`, `BlockhashNotFound`, or `Unrecognized`). A "finalized, no error" status is
@@ -173,6 +183,7 @@ client.fund | release | refund(trade, session, { rebuildOf? })
 client.payout(trade, session, { createAta?, maxRentTopUpLamports?, rebuildOf? })
 client.reconcile(trade)                         // observe open intents, journal terminal outcomes
 client.recover(trade)                           // startup: cancel own unsigned `prepared`, reconcile the rest
+client.explainIntents(trade)                    // display-only reasons for records reconciliation cannot settle
 client.intents(trade); client.dispose()
 ```
 
