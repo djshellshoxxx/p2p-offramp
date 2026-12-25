@@ -49,6 +49,16 @@ export interface RecipientCredit {
   readonly recipient: string; readonly token: string; readonly assetId: string;
   readonly aggregateCredit: string; readonly anchor: LiveAnchor;
 }
+/** Names a recipient and asset, never a trade: the contract pays out the whole shared credit for that pair. */
+export interface WithdrawalRequest {
+  readonly networkId: string; readonly deploymentId: string; readonly hash: string;
+  readonly recipient: string; /** Zero address for native. */ readonly token: string;
+}
+export interface WithdrawalEvidence {
+  readonly scope: 'recipient-asset-bucket';
+  readonly transactionHash: string; readonly caller: string; readonly recipient: string; readonly token: string; readonly amount: string;
+  readonly feeWei: string; readonly blockHash: string; readonly height: string; readonly anchor: LiveAnchor;
+}
 class ReadFailure extends Error { readonly code: CoreErrorCode; constructor(code: CoreErrorCode) { super('EVM read unavailable.'); this.code = code; } }
 const fail = (code: CoreErrorCode = 'INTEGRITY_FAILURE'): never => { throw new ReadFailure(code); };
 const hex = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
@@ -61,6 +71,9 @@ const SELECTORS = Object.freeze(Object.fromEntries(Object.entries(LAYOUTS).map((
   [name, hex(keccak_256(new TextEncoder().encode(layout.signature))).slice(0, 8)])));
 const CREDIT_SELECTOR = hex(keccak_256(new TextEncoder().encode('pendingWithdrawals(address,address)'))).slice(0, 8);
 const ZERO = `0x${'0'.repeat(40)}`;
+const WITHDRAW_SELECTOR = hex(keccak_256(new TextEncoder().encode('withdraw(address,address)'))).slice(0, 8);
+const WITHDRAWN_TOPIC = `0x${hex(keccak_256(new TextEncoder().encode('Withdrawn(address,address,address,uint256)')))}`;
+const addressWord = (value: string) => value.slice(2).padStart(64, '0');
 const STATES = ['absent', 'funded', 'released', 'refunded'] as const;
 function own(input: unknown, key: string): unknown {
   try {
@@ -285,7 +298,8 @@ export class EvmChainReader {
     const status = quantity(own(receipt,'status'));
     const payer = address(own(receipt,'from'));
     if (status > 1n || receiptHash !== transactionHash || (from !== null && payer !== from) || address(own(receipt,'to')) !== to) return fail();
-    const detail = detailed ? executionDetail(receipt, transactionHash, blockHash, height, to) : null;
+    // A reverted execution has no logs. Its status stays available so callers never mistake it for missing evidence.
+    const detail = detailed && status === 1n ? executionDetail(receipt, transactionHash, blockHash, height, to) : null;
     const transaction = await context.call('eth_getTransactionByHash',[transactionHash]);
     if (hash(own(transaction,'hash')) !== transactionHash || address(own(transaction,'from')) !== payer || address(own(transaction,'to')) !== to || hash(own(transaction,'blockHash')) !== blockHash || quantity(own(transaction,'blockNumber')) !== height) return fail();
     if (own(transaction,'input') !== expectedData || quantity(own(transaction,'value')).toString() !== expectedValue) return fail();
@@ -320,7 +334,7 @@ export class EvmChainReader {
       return Object.freeze({kind:canonical.hash !== blockHash ? 'reorged' as const : height <= BigInt(live.anchor.height) ? 'finalized' as const : 'pending' as const,transactionHash,anchor:Object.freeze({height:height.toString(),hash:blockHash}),succeeded:canonical.hash === blockHash ? status === 1n : null,nonce});
     });
   }
-  /** Canonical localnet only. No journal mutation. The caller checks decoded events against the same terms. */
+  /** Canonical layout only (localnet app and portable recovery tool). No journal mutation. The caller checks decoded events against the same terms. */
   settlement(input: TradeBinding, expected: EscrowExpectation, request: SettlementRequest, signal?: AbortSignal): Promise<CoreResult<SettlementEvidence>> {
     return this.#run(signal, async context => {
       let binding: TradeBinding;
@@ -390,6 +404,36 @@ export class EvmChainReader {
       const aggregateCredit = creditWord(await context.call('eth_call', [{to:live.deployment.address,data},live.stateAt]));
       await this.#recheck(live,context);
       return Object.freeze({recipient:holder, token:asset, assetId, aggregateCredit, anchor:live.anchor});
+    });
+  }
+  /** One finalized direct `withdraw(recipient, token)` call, proven by its own receipt and event. No credit or balance is
+   * read: neither can prove a withdrawal. The amount is the whole bucket and is never attributed to a trade. */
+  withdrawal(request: WithdrawalRequest, signal?: AbortSignal): Promise<CoreResult<WithdrawalEvidence>> {
+    return this.#run(signal, async context => {
+      let networkId: unknown, deploymentId: unknown, transactionHash: string, recipient: string, token: string;
+      try {
+        networkId = own(request,'networkId'); deploymentId = own(request,'deploymentId'); transactionHash = hash(own(request,'hash'));
+        recipient = address(own(request,'recipient')); token = address(own(request,'token'), true);
+      } catch { return fail('INVALID_INPUT'); }
+      if (typeof networkId !== 'string' || typeof deploymentId !== 'string') return fail('INVALID_INPUT');
+      const live = await this.#live(networkId,deploymentId,context);
+      if (this.#layouts?.[live.anchor.codeKeccak256] !== 'canonical-get-trade-v1') return fail('UNSUPPORTED_PROVIDER');
+      this.#asset(live, token);
+      const data = `0x${WITHDRAW_SELECTOR}${addressWord(recipient)}${addressWord(token)}`;
+      const included = await this.#inclusion(context,live,transactionHash,null,live.deployment.address,data,'0',undefined,true);
+      if (!included || included.height > BigInt(live.anchor.height)) return fail('UNAVAILABLE');
+      const { payer, blockHash, height, status, canonical, detail } = included;
+      if (canonical.hash !== blockHash) return fail();
+      await this.#recheck(live,context);
+      if (status !== 1n) return fail('CONFLICT');
+      const [log, ...extra] = detail?.logs ?? [];
+      if (!log || extra.length || log.topics.length !== 3 || log.topics[0] !== WITHDRAWN_TOPIC ||
+          log.topics[1] !== `0x${addressWord(recipient)}` || log.topics[2] !== `0x${addressWord(payer)}` ||
+          log.data.slice(2,66) !== addressWord(token)) return fail();
+      const amount = BigInt(`0x${log.data.slice(66)}`);
+      if (!amount) return fail();
+      return Object.freeze({scope:'recipient-asset-bucket' as const, transactionHash, caller:payer, recipient, token, amount:amount.toString(),
+        feeWei:(detail!.gasUsed * detail!.gasPrice).toString(), blockHash, height:height.toString(), anchor:live.anchor});
     });
   }
   dispose(): void { if (this.#disposed) return; this.#disposed = true; for (const controller of this.#jobs) controller.abort(); }
