@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {keccak_256} from '@noble/hashes/sha3.js';
-import {EvmChainReader,MAX_RPC_READS,MAX_RUNTIME_CODE_BYTES} from '../src/reader.ts';
-import {decodeTrade} from '../../wallet/src/evm-escrow.ts';
+import {EvmChainReader,MAX_ANCESTOR_WALK,MAX_RPC_READS,MAX_RUNTIME_CODE_BYTES} from '../src/reader.ts';
+import {buildPendingWithdrawals,decodeTrade} from '../../wallet/src/evm-escrow.ts';
 const hx = n => '0x'+n.repeat(64);
 const seller='0x'+'11'.repeat(20),buyer='0x'+'22'.repeat(20),contract='0x'+'33'.repeat(20),token='0x'+'44'.repeat(20),zero='0x'+'00'.repeat(20);
 const binding={chain:'evm',networkId:'local',deploymentId:'escrow',tradeId:'55'.repeat(32)};
@@ -335,7 +335,7 @@ const TRUTH=new Map([[parent.hash,'funded'],[forkA.hash,'funded'],[forkB.hash,'r
 const plainRegistry={network:id=>id==='local'?network:null,deployment:(_n,id)=>id==='escrow'?deployment:null};
 /** Honest EIP-1898 node over its own view. `canonical` lists its chain (genesis first, finalized head last);
  * `known` also holds side blocks it has seen. Number params resolve on its own canonical chain. */
-function honestNode({canonical,known=[]}) {
+function honestNode({canonical,known=[],stateAt=STATE_AT}) {
  const view={canonical,known};
  const byNumber=number=>view.canonical.find(b=>b.number===number)??(()=>{throw rpcError(-32000,'header not found');})();
  const resolve=param=>{
@@ -358,7 +358,7 @@ function honestNode({canonical,known=[]}) {
    // Real nodes answer an unknown block number with a null result, not an error.
    case'eth_getBlockByNumber':return params[0]==='finalized'?view.canonical.at(-1):view.canonical.find(b=>b.number===params[0])??null;
    case'eth_getCode':resolve(params[1]);return code;
-   case'eth_call':return STATE_AT.get(resolve(params[1]).hash);
+   case'eth_call':return stateAt.get(resolve(params[1]).hash);
    default:throw rpcError(-32601,'method not found');
   }
  }};
@@ -505,10 +505,11 @@ test('settlement evidence requires one coherent finalized execution, matching de
  const request={state:'released',hash:txhash,to:contract,data,creditData:'0x87654321',observed};
  const log={transactionHash:txhash,transactionIndex:'0x2',blockHash:finalized.hash,blockNumber:'0xa',removed:false,
    address:contract,data:'0x'+word(zero)+word(1000),topics:[hx('1')],logIndex:'0x4'};
- async function inspect({receipt,tx,changes,credit,priorFork,prior=observed,at=observed,expected=wanted,encoded=terminal,verb='released'}={}) {
+ async function inspect({receipt,tx,changes,credit,priorFork,parentHash,prior=observed,at=observed,expected=wanted,encoded=terminal,verb='released'}={}) {
   let readsAtNine = 0;
   const older = prior.height === '9' && priorFork !== 'late' ? {blockNumber:'0x9',blockHash:priorFork === 'hash' ? hx('9') : prior.hash} : {};
   const s=setup({options:{escrowLayouts:{[codehash]:'canonical-get-trade-v1'}},handle:i=>{
+   if(i.method==='eth_getBlockByNumber' && i.params[0]==='finalized') return {...finalized,parentHash:parentHash??prior.hash};
    if(i.method==='eth_getBlockByNumber' && i.params[0]==='0x9') return ++readsAtNine===1
      ? {number:'0x9',hash:prior.hash,timestamp:'0x5a'}
      : {number:'0x9',hash:older.blockHash,timestamp:priorFork==='time'?'0x5b':'0x5a'};
@@ -523,6 +524,8 @@ test('settlement evidence requires one coherent finalized execution, matching de
  assert.equal(valid.anchor.hash,observed.hash);assert.equal(valid.logs.length,1);
  const prior={...observed,height:'9',hash:hx('8'),timestampSeconds:'90'};
  ok(await inspect({prior}));
+ // The same self-consistent receipt, transaction and header at 0x9 are refused when H names another parent.
+ error(await inspect({prior,parentHash:hx('7')}),'INTEGRITY_FAILURE');
  for(const priorFork of ['hash','time','late']) error(await inspect({prior,priorFork}),'INTEGRITY_FAILURE');
  const expired=terminal.replace(word(2000),word(100));
  const refund=terminal.replace(word(2),word(3));
@@ -533,4 +536,207 @@ test('settlement evidence requires one coherent finalized execution, matching de
   {prior:{...observed,height:'20'}},{prior:{...observed,hash:hx('d')}},{at:{...observed,hash:hx('a')}},{at:{...observed,timestampSeconds:'99'}},{at:{...observed,height:'11'}},
   {credit:'0x0'},{expected:{...wanted,expirySeconds:'100'},encoded:expired},{verb:'refunded',encoded:refund},
  ])error(await inspect(patch),'INTEGRITY_FAILURE');
+});
+
+// ---------- S2: a receipt below the anchor is bound to H by a bounded parent-hash walk ----------
+const at=n=>`0x${n.toString(16)}`;
+const chainHash=(n,fork='')=>'0x'+Buffer.from(keccak_256(Buffer.from(`${fork}${n}`))).toString('hex');
+/** Linked headers 0..top; blocks at or above `forkFrom` belong to the named fork, below it both chains are shared. */
+function linkedChain(top,fork='',forkFrom=Infinity) {
+ const hashOf=n=>n===0?genesis.hash:chainHash(n,n>=forkFrom?fork:'');
+ return number=>{const n=Number(BigInt(number));return n>top?null:{number:at(n),hash:hashOf(n),parentHash:n?hashOf(n-1):hx('0'),timestamp:at(n+1)};};
+}
+/** The header source answers by number; receipt and transaction name `block` consistently. `header` can override one answer. */
+function walkSetup({top,height,chain=linkedChain(top),block=chain(at(height)),header,options}) {
+ return setup({options,handle:i=>{
+  if(i.method==='eth_getBlockByNumber'&&i.params[0]!=='0x0'){
+   const number=i.params[0]==='finalized'?at(top):i.params[0],changed=header?.(i.params[0],chain);
+   return changed===undefined?chain(number):changed;
+  }
+  if(i.method==='eth_getCode')return code;
+  if(i.method==='eth_getTransactionReceipt')return{...nativeReceipt,blockHash:block.hash,blockNumber:at(height)};
+  if(i.method==='eth_getTransactionByHash')return{...nativeTx,blockHash:block.hash,blockNumber:at(height)};
+ }});
+}
+const headerReads=calls=>calls.filter(x=>x.method==='eth_getBlockByNumber').map(x=>x.params[0]);
+
+test('S2: a receipt below the anchor is finalized only through parent hashes from H down to its block',async()=>{
+ const s=walkSetup({top:20,height:16});
+ try{
+  const result=ok(await s.reader.receipt(binding,expectedTx));
+  assert.deepEqual([result.kind,result.succeeded,result.anchor],['finalized',true,{height:'16',hash:chainHash(16)}]);
+  assert.deepEqual(headerReads(s.calls),['0x0','finalized','0x13','0x12','0x11','0x10','0x14'],'one ordered walk, then the anchor recheck');
+ }finally{s.reader.dispose();}
+ // On H's chain the header is authoritative: a receipt that names another block there is reorged, with success unknown.
+ const other=walkSetup({top:20,height:16,block:{hash:chainHash(16,'fork')}});
+ try{const result=ok(await other.reader.receipt(binding,expectedTx));assert.deepEqual([result.kind,result.succeeded],['reorged',null]);}finally{other.reader.dispose();}
+});
+
+test('S2: a fork backend with a consistent receipt, transaction and header below the anchor fails closed',async()=>{
+ const fork=linkedChain(20,'fork',15);
+ // The fork answers only the receipt height, then every height below the anchor.
+ for(const served of [n=>n==='0x10',n=>!['finalized','0x14'].includes(n)]){
+  const s=walkSetup({top:20,height:16,block:fork(at(16)),header:n=>served(n)?fork(n):undefined});
+  try{error(await s.reader.receipt(binding,expectedTx),'INTEGRITY_FAILURE');}finally{s.reader.dispose();}
+ }
+ // One backend of several answers a single intermediate height from the fork: the walk is refused, never repaired or retried.
+ for(const wrong of ['0x13','0x12','0x11']){
+  const s=walkSetup({top:20,height:16,header:n=>n===wrong?fork(n):undefined});
+  try{error(await s.reader.receipt(binding,expectedTx),'INTEGRITY_FAILURE');assert.equal(headerReads(s.calls).at(-1),wrong,'nothing runs after the broken link');}finally{s.reader.dispose();}
+ }
+});
+
+test('S2: missing, malformed or mislabelled links and a failed header read never complete the walk',async()=>{
+ let touched=0;
+ const without=b=>{const {parentHash:_parentHash,...rest}=b;return rest;};
+ const accessor=b=>Object.defineProperty(without(b),'parentHash',{enumerable:true,get(){touched++;return b.parentHash;}});
+ const cases=[
+  ['finalized',without],['finalized',accessor],['finalized',b=>({...b,parentHash:null})],['finalized',b=>({...b,parentHash:b.parentHash.toUpperCase()})],
+  ['0x12',()=>null],['0x12',without],['0x12',accessor],['0x12',b=>({...b,parentHash:'0x'})],['0x12',b=>({...b,number:'0x11'})],['0x10',()=>null],
+ ];
+ for(const [where,change] of cases){
+  const s=walkSetup({top:20,height:16,header:(n,chain)=>n===where?change(chain(n==='finalized'?'0x14':n)):undefined});
+  try{error(await s.reader.receipt(binding,expectedTx),'INTEGRITY_FAILURE');}finally{s.reader.dispose();}
+ }
+ assert.equal(touched,0,'link accessors are never run');
+ const down=walkSetup({top:20,height:16,header:n=>{if(n==='0x12')throw Error('SECRET https://rpc.invalid');}});
+ try{error(await down.reader.receipt(binding,expectedTx),'UNAVAILABLE');assert.equal(headerReads(down.calls).filter(n=>n==='0x12').length,1);}finally{down.reader.dispose();}
+ // The anchor is replaced during the walk: the recheck still refuses the result.
+ const moved=walkSetup({top:20,height:16,header:n=>n==='0x14'?linkedChain(20,'fork',20)(n):undefined});
+ try{error(await moved.reader.receipt(binding,expectedTx),'INTEGRITY_FAILURE');}finally{moved.reader.dispose();}
+});
+
+test('S2: the walk is bounded; a deeper receipt is unavailable before any ancestor read and has no fallback',async()=>{
+ const height=5,edge=walkSetup({top:height+MAX_ANCESTOR_WALK,height});
+ try{
+  assert.equal(ok(await edge.reader.receipt(binding,expectedTx)).kind,'finalized');
+  assert.equal(headerReads(edge.calls).length,MAX_ANCESTOR_WALK+3,'genesis, anchor, the walk and the recheck');
+ }finally{edge.reader.dispose();}
+ const over=walkSetup({top:height+MAX_ANCESTOR_WALK+1,height});
+ try{
+  error(await over.reader.receipt(binding,expectedTx),'UNAVAILABLE');
+  assert.deepEqual(headerReads(over.calls),['0x0','finalized'],'no height-only header lookup, no latest');
+ }finally{over.reader.dispose();}
+});
+
+test('S2: abort, dispose and timeout stop the walk between reads',async()=>{
+ for(const how of ['abort','dispose','timeout']){
+  let release;const s=walkSetup({top:20,height:16,options:how==='timeout'?{timeoutMs:50}:{},header:(n,chain)=>n==='0x12'?new Promise(resolve=>{release=()=>resolve(chain(n));}):undefined});
+  const controller=new AbortController(),pending=s.reader.receipt(binding,expectedTx,controller.signal);
+  try{
+   for(let spins=0;!release&&spins<1000;spins++)await new Promise(resolve=>setImmediate(resolve));
+   assert.ok(release,'the walk reached the held header');
+   if(how==='abort')controller.abort();if(how==='dispose')s.reader.dispose();
+   error(await pending,how==='timeout'?'TIMEOUT':'CANCELLED');
+   const before=s.calls.length;release();await new Promise(resolve=>setImmediate(resolve));
+   assert.equal(s.calls.length,before,'a late header issues no further read');
+  }finally{s.reader.dispose();}
+ }
+});
+
+// ---------- Recipient credit: read-only pendingWithdrawals(recipient, token) at H ----------
+const creditCall=(who=buyer,asset=zero)=>({to:contract,data:`0x${sel('pendingWithdrawals(address,address)')}${word(who)}${word(asset)}`});
+const creditSetup=(changes={})=>canonicalSetup({escrow:'0x'+word(1700),...changes});
+
+test('credit reads pendingWithdrawals(recipient,token) once, bound to H, and matches the wallet encoder',async()=>{
+ const s=creditSetup();try{
+  const value=ok(await s.reader.credit(binding,buyer,zero));
+  assert.deepEqual(value,{recipient:buyer,token:zero,assetId:'native',aggregateCredit:'1700',anchor:{height:'10',hash:finalized.hash,timestampSeconds:'100',codeKeccak256:codehash}});
+  assert.ok(Object.isFrozen(value)&&Object.isFrozen(value.anchor));
+  assert.deepEqual(methodsOf(s.calls),['eth_chainId','eth_getBlockByNumber','eth_getBlockByNumber','eth_getCode','eth_call','eth_getBlockByNumber']);
+  assert.deepEqual(headerReads(s.calls),['0x0','finalized','0xa']);
+  assert.deepEqual(s.calls[4].params,[creditCall(),anchored]);assert.ok(exactAnchor(s.calls[4].params[1]));
+  assert.equal(creditCall().data,buildPendingWithdrawals(contract,buyer,zero).data);
+  s.setEscrow('0x'+word((1n<<256n)-1n));
+  const erc20=ok(await s.reader.credit(binding,seller,token));
+  assert.deepEqual([erc20.recipient,erc20.token,erc20.assetId,erc20.aggregateCredit],[seller,token,'token',((1n<<256n)-1n).toString()]);
+  assert.deepEqual(s.calls.findLast(x=>x.method==='eth_call').params,[{to:contract,data:buildPendingWithdrawals(contract,seller,token).data},anchored]);
+  s.setEscrow('0x'+word(0));assert.equal(ok(await s.reader.credit(binding,buyer,zero)).aggregateCredit,'0','only an exact zero word reads as zero');
+ }finally{s.reader.dispose();}
+});
+
+test('credit rejects bad input before any RPC and unsupported asset or layout before any state call',async()=>{
+ const s=creditSetup();try{
+  for(const who of [zero,buyer.slice(0,-1),'0x'+'AB'.repeat(20),null,undefined,{},[buyer]])error(await s.reader.credit(binding,who,zero),'INVALID_INPUT');
+  for(const asset of ['0x','native','0x'+'AB'.repeat(20),null,undefined,{}])error(await s.reader.credit(binding,buyer,asset),'INVALID_INPUT');
+  for(const bad of [{...binding,tradeId:'not-a-digest'},{...binding,chain:'solana'},null])error(await s.reader.credit(bad,buyer,zero),'INVALID_INPUT');
+  assert.equal(s.calls.length,0);
+  error(await s.reader.credit(binding,buyer,'0x'+'66'.repeat(20)),'UNSUPPORTED_PROVIDER');
+  error(await s.reader.credit({...binding,networkId:'unknown'},buyer,zero),'UNSUPPORTED_PROVIDER');
+  assert.equal(methodsOf(s.calls).includes('eth_call'),false);
+ }finally{s.reader.dispose();}
+ for(const changes of [{deployment:{supportedAssetIds:['token']}},{options:{escrowLayouts:undefined}},{options:{escrowLayouts:{}}},{options:{escrowLayouts:{[codehash]:'legacy-escrows-v1'}}}]){
+  const x=creditSetup(changes);try{error(await x.reader.credit(binding,buyer,zero),'UNSUPPORTED_PROVIDER');assert.equal(methodsOf(x.calls).includes('eth_call'),false);}finally{x.reader.dispose();}
+ }
+});
+
+test('credit: a malformed return or refused read is a failure, never zero credit',async()=>{
+ for(const raw of ['0x','0x0','0x'+word(0).slice(1),'0x'+word(0)+'00','0x'+word(0)+word(0),word(0),'0X'+word(0),'0x'+'F'.repeat(64),null,0,0n,'',false,{result:'0x'+word(0)},['0x'+word(0)]]){
+  const s=creditSetup({escrow:raw});try{
+   const result=await s.reader.credit(binding,buyer,zero);error(result,'INTEGRITY_FAILURE');assert.equal('value' in result,false);
+   assert.equal(s.calls.at(-1).method,'eth_call','no retry after a malformed answer');
+  }finally{s.reader.dispose();}
+ }
+ for(const refusal of [rpcError(-32602,'invalid block parameter'),rpcError(3,'execution reverted'),Error('SECRET https://rpc.invalid')]){
+  const s=creditSetup({handle:i=>{if(i.method==='eth_call')throw refusal;}});try{
+   error(await s.reader.credit(binding,buyer,zero),'UNAVAILABLE');
+   assert.equal(s.calls.at(-1).method,'eth_call');assert.equal(s.calls.filter(x=>x.method==='eth_call').length,1,'no retry or block-number fallback');
+  }finally{s.reader.dispose();}
+ }
+});
+
+test('credit keeps chain, genesis, runtime and anchor-moved defenses',async()=>{
+ for(const [changes,expected] of [
+  [{handle:i=>i.method==='eth_chainId'?'0x1':undefined},'WRONG_CHAIN'],[{network:{genesisHash:hx('c')}},'WRONG_CHAIN'],
+  [{handle:i=>i.method==='eth_getCode'?'0x60016001':undefined},'INTEGRITY_FAILURE'],
+  [{handle:i=>i.method==='eth_getBlockByNumber'&&i.params[0]==='finalized'?null:undefined},'INTEGRITY_FAILURE'],
+ ]){const s=creditSetup(changes);try{error(await s.reader.credit(binding,buyer,zero),expected);assert.equal(methodsOf(s.calls).includes('eth_call'),false);}finally{s.reader.dispose();}}
+ for(const moved of [{hash:hx('c')},{timestamp:'0x65'},{number:'0xb'},null]){
+  const s=creditSetup({handle:i=>i.method==='eth_getBlockByNumber'&&i.params[0]==='0xa'?moved&&{...finalized,...moved}:undefined});
+  try{error(await s.reader.credit(binding,buyer,zero),'INTEGRITY_FAILURE');assert.deepEqual(methodsOf(s.calls).slice(-2),['eth_call','eth_getBlockByNumber']);}finally{s.reader.dispose();}
+ }
+});
+
+test('credit through inconsistent honest backends is the credit at H or a failure',async()=>{
+ // forkA and its ancestor hold no credit; the competing block and the later child do.
+ const credits=new Map([[parent.hash,0],[forkA.hash,0],[forkB.hash,1700],[child.hash,1700]]);
+ const stateAt=new Map([...credits].map(([key,value])=>[key,'0x'+word(value)]));
+ const node=(canonical,known)=>honestNode({canonical,known,stateAt});
+ const main=()=>node([genesis,parent,forkA]);
+ const run=async(backends,offset=0)=>{
+  const rpc=roundRobin(backends,offset),reader=new EvmChainReader({rpc,registry:plainRegistry,escrowLayouts:{[codehash]:'canonical-get-trade-v1'}});
+  try{return{result:await reader.credit(binding,buyer,zero),calls:rpc.calls};}finally{reader.dispose();}
+ };
+ assert.equal(ok((await run([main()])).result).aggregateCredit,'0');
+ assert.equal(ok((await run([node([genesis,parent,forkA,child])])).result).aggregateCredit,'1700');
+ const outcomes=[];
+ for(const other of [()=>node([genesis,parent,forkB]),()=>node([genesis,parent,forkB],[forkA]),()=>node([genesis,parent,forkA,child]),()=>node([genesis,parent])])
+  for(let offset=0;offset<3;offset++){
+   const {result}=await run([main(),other(),main()],offset);outcomes.push(result.ok);
+   if(result.ok)assert.equal(result.value.aggregateCredit,String(credits.get(result.value.anchor.hash)));
+   else assert.ok(['UNAVAILABLE','INTEGRITY_FAILURE'].includes(result.error.code));
+  }
+ assert.deepEqual(outcomes,[false,false,false,false,false,false,true,true,false,false,false,true]);
+ // The forked backend is asked for the credit itself: it refuses H, and nothing follows.
+ const forked=await run([main(),node([genesis,parent,forkB]),main()]);
+ error(forked.result,'UNAVAILABLE');assert.deepEqual([forked.calls.at(-1).method,forked.calls.at(-1).backend],['eth_call',1]);
+});
+
+test('credit abort, dispose and timeout publish nothing and hold the slot until the RPC settles',async()=>{
+ for(const how of ['abort','dispose','timeout']){
+  const held=[],s=creditSetup({options:how==='timeout'?{timeoutMs:50}:{},handle:i=>i.method==='eth_call'?new Promise(resolve=>held.push(resolve)):undefined});
+  const controller=new AbortController(),jobs=Array.from({length:MAX_RPC_READS},()=>s.reader.credit(binding,buyer,zero,controller.signal));
+  try{
+   error(await s.reader.credit(binding,buyer,zero),'LIMIT_EXCEEDED');
+   for(let spins=0;held.length<MAX_RPC_READS&&spins<1000;spins++)await new Promise(resolve=>setImmediate(resolve));
+   assert.equal(held.length,MAX_RPC_READS);
+   if(how==='abort')controller.abort();if(how==='dispose')s.reader.dispose();
+   for(const job of jobs)error(await job,how==='timeout'?'TIMEOUT':'CANCELLED');
+   if(how!=='dispose')error(await s.reader.credit(binding,buyer,zero),'LIMIT_EXCEEDED');
+   const before=s.calls.length;for(const release of held)release('0x'+word(0));await new Promise(resolve=>setImmediate(resolve));
+   assert.equal(s.calls.length,before,'a late credit issues no further read');
+  }finally{s.reader.dispose();}
+ }
+ const s=creditSetup(),controller=new AbortController();controller.abort();
+ try{error(await s.reader.credit(binding,buyer,zero,controller.signal),'CANCELLED');assert.equal(s.calls.length,0);}finally{s.reader.dispose();}
 });

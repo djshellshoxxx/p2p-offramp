@@ -1,13 +1,41 @@
 # Native SOL seller funding and recovery in the local browser
 
-The local-validator build supports two starting points. A seller can import fixed native SOL
+The local-validator build supports two starting points. A seller can compose or import fixed native SOL
 terms and fund the proposed escrow, or either party can import an existing funded escrow's
 public recovery document. Release, refund and payout each require their own review.
 The default app has no Solana wallet or RPC connection. `ReleaseEnabled` remains `0`.
 
+## Compose terms in the app
+
+In an open profile, fill in **Compose a seller funding proposal** and choose **Compose proposal**.
+
+| Field | Unit and limit |
+| --- | --- |
+| Seller, buyer | Two different Solana addresses. The seller address is checked against the wallet only at **Connect seller wallet**. |
+| Principal | Whole lamports, at most 9007199254740991 |
+| Fiat amount | Minor units with 0 to 6 decimal places. `12500` with 2 places is 125.00 |
+| Time left to fund | Seconds from the finalized chain time. It must be longer than the configured submit margin and no longer than the time until expiry |
+| Time until escrow expiry | Seconds from the finalized chain time: at least 1800 plus the submit margin, at most 604800 |
+| Private payment instructions | Up to 4,096 UTF-8 bytes, without hidden or control characters |
+
+The Worker reads finalized chain time through the existing read methods and turns both windows into absolute
+chain-second deadlines. It generates the order ID, seller nonce and agreement salt. Network genesis and program
+come from the embedded configuration. Capabilities are always empty.
+
+Composing does not sign, send, save or establish peer acceptance. It returns two texts:
+
+- **Proposal JSON** contains the public terms. The app copies it into **Funding proposal JSON**, where saving uses the
+  same strict import as pasted terms.
+- **Private agreement JSON** contains the fiat amount, payment instructions and salt in plain text. Only its hash is in
+  the proposal. The app does not store it, and an encrypted backup does not contain it. Download it before you lock or
+  leave the profile, and share it only with the buyer over a private channel.
+
+The deadlines keep running while you exchange these files. Funding checks both windows again at review and refuses
+expired terms. Compose new terms in that case.
+
 ## Start with fixed terms
 
-Use the complete `terms` object produced for the intended local validator and immutable program.
+To use existing terms instead, take the complete `terms` object produced for the intended local validator and immutable program.
 For a disposable test ledger the maintained browser fixture uses `chain.documents.absent.terms`
 in `scripts/test-solana-localnet-browser.mjs`. Wrap those original terms as follows.
 
@@ -23,7 +51,7 @@ lamports, escrow and deadlines. Fees, rent and total debit are shown as unknown.
 **Confirm and sign in wallet** requests one signature for the reviewed message.
 An uncertain send stays in the journal. Use **Refresh finalized state** to reconcile it.
 A finalized escrow adds a recovery card. A definitively dropped funding attempt requires an
-explicit replacement review. This flow covers seller-directed funding. Negotiating terms,
+explicit replacement review. This flow covers seller-directed funding. In-app negotiation of terms,
 bilateral acceptance, browser SPL funding and public networks remain outside its scope.
 
 ## Authority and recovery
