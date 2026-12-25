@@ -1760,7 +1760,8 @@
             "MigrationRegistry",
             "RETENTION_REVIEW_AGE_MS",
             "RecordMigrationService",
-            "RetentionService"
+            "RetentionService",
+            "requestPersistentStorage"
           ],
           "admittedBy": [
             "default",
@@ -1783,6 +1784,7 @@
         "packages/storage/src/backup-service.ts": "default demo testnet localnet solana-localnet",
         "packages/storage/src/idb-vault-store.ts": "default demo testnet localnet solana-localnet",
         "packages/storage/src/migration-service.ts": "default demo testnet localnet solana-localnet",
+        "packages/storage/src/persistence.ts": "default demo testnet localnet solana-localnet",
         "packages/storage/src/recovery-slot.ts": "default demo testnet localnet solana-localnet",
         "packages/storage/src/retention-service.ts": "default demo testnet localnet solana-localnet",
         "packages/storage/src/vault-crypto.ts": "default demo testnet localnet solana-localnet",

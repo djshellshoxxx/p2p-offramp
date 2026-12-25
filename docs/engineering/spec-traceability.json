@@ -11,7 +11,7 @@
     "residual": "Known limits found by reading and probing the baseline commit. Not re-derived by the drift test, so later commits can make them stale."
   },
   "releaseEnabled": 0,
-  "baseline": "31e7ceb00f3c7325565de88b55d54c885222ecdd",
+  "baseline": "0fa4c2be5b00470365f20a903b271516d02e2808",
   "rows": [
     {
       "id": "G01",
@@ -71,7 +71,7 @@
       ],
       "unreachedSource": [],
       "localOnlySource": [],
-      "residual": "After device loss a backup file can be authenticated only by restoring it. One incompatible trade record can block the whole restored profile."
+      "residual": "After device loss a backup file can be authenticated only by restoring it. A damaged trade record blocks unlock of the whole restored profile; the EVM local profile sets an unsupported saved trade aside read-only."
     },
     {
       "id": "G04",
@@ -164,7 +164,7 @@
       "localOnlySource": [
         "packages/domain/src/authority.ts"
       ],
-      "residual": "At this baseline one EVM intent that cannot be reconciled stops the refresh before any trade is observed, which can hide exits of other trades."
+      "residual": "One EVM intent that cannot be reconciled stops the refresh before any trade is observed, which can hide exits of other trades."
     },
     {
       "id": "G09",
@@ -243,7 +243,7 @@
         "packages/domain/src/intent-journal.ts",
         "packages/domain/src/tx-lifecycle.ts"
       ],
-      "residual": "A wallet speed-up made outside the journal can leave release and refund blocked. A sent Solana intent whose history the node has pruned stays open with no guidance."
+      "residual": "A wallet speed-up made outside the journal can leave release and refund blocked. A sent Solana intent whose history the node has pruned stays open, with no guidance specific to that case."
     },
     {
       "id": "G13",
@@ -430,7 +430,7 @@
         "packages/nostr-crypto/src/nip44.ts",
         "packages/nostr-crypto/src/nip59.ts"
       ],
-      "residual": "Local profiles only. Inbound wraps can be dropped without notice and there is no delivery state or resend. No independent cryptographic review is recorded."
+      "residual": "Local profiles only. A dropped or refused inbound wrap depends on relay replay within fixed attempt bounds. Resend covers only an unacknowledged negotiation message, is held in memory, is lost on lock or reload and awaits owner contract review. Chat messages have no stored delivery state or resend. No independent cryptographic review is recorded."
     },
     {
       "id": "G21",
@@ -441,6 +441,7 @@
         "packages/relay/src/pool.ts"
       ],
       "tests": [
+        "packages/relay/test/pool-history-replay.test.mjs",
         "packages/relay/test/pool-subscriptions.test.mjs",
         "packages/relay/test/pool-url-binding.test.mjs",
         "packages/relay/test/pool.test.mjs"
@@ -450,7 +451,7 @@
         "packages/relay/src/nip01.ts",
         "packages/relay/src/pool.ts"
       ],
-      "residual": "Local profiles only. Stored history beyond the subscription burst can be dropped. Evidence uses local fake or loopback relays, not real networks."
+      "residual": "Local profiles only. Stored history above the rate limit is admitted only up to the subscription filter limits and only before the relay marks the end of stored events. Evidence uses local fake or loopback relays, not real networks."
     },
     {
       "id": "G22",
@@ -471,7 +472,7 @@
         "apps/web/src/localnet/controller.ts",
         "apps/web/src/solana-localnet/controller.ts"
       ],
-      "residual": "Local profiles only. A deferred EVM payout has no browser action. Solana SPL browser funding is not implemented in the local profile."
+      "residual": "Local profiles only. A deferred EVM payout shows its pending credit but has no browser action to withdraw it. Solana SPL browser funding is not implemented in the local profile."
     },
     {
       "id": "G23",

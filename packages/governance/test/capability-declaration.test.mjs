@@ -16,6 +16,7 @@ import { parseSync, transformWithOxc } from 'vite';
 import { assertModuleAdmitted, LOCALNET_WEBSOCKET_MODULE } from '../../../apps/web/scripts/static-build-plugin.mjs';
 import { inspectApplicationSource } from '../../../apps/web/scripts/artifact-policy.mjs';
 import { OPTIONAL_PACKAGE_NAMES } from '../../../scripts/lib/optional-packages.mjs';
+import { isAllowedPackageEdge } from '../../../scripts/lib/package-layers.mjs';
 import { RELEASE_ENABLED } from '../../domain/localnet.ts';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -280,6 +281,7 @@ const derived = await derive();
 if (process.env.CAPABILITY_DECLARATION_OUT) writeFileSync(resolve(ROOT, process.env.CAPABILITY_DECLARATION_OUT), `${JSON.stringify(derived, null, 2)}\n`);
 const declared = () => JSON.parse(readFileSync(resolve(ROOT, DECLARATION), 'utf8'));
 const row = (document, name) => document.packages.find(item => item.name === name);
+const outsideLayers = document => document.packages.flatMap(item => item.internalDeps.filter(to => !isAllowedPackageEdge(item.name, to)).map(to => `${item.name} -> ${to}`));
 
 test('the declaration matches the source tree; a difference needs review and an updated declaration', () => {
   // With the variable set the file was just rewritten from source, so comparing it proves nothing.
@@ -293,6 +295,16 @@ test('every packages/ directory has exactly one row, and no row grants economic 
   assert.deepEqual(document.packages.map(item => item.name), directories);
   assert.ok(document.packages.every(item => item.economicAuthority === false));
   assert.equal(document.releaseEnabled, 0);
+});
+
+// internalDeps records what exists; the boundary checker's table says what may exist. The rows also cover package-root
+// files other than index and the listed side entries, which the checker does not scan.
+test('every declared internal dependency is an edge the package layer table allows', () => {
+  assert.deepEqual(outsideLayers(declared()), []);
+  const document = structuredClone(declared());
+  row(document, 'schemas').internalDeps.push('wallet');
+  row(document, 'wallet').internalDeps.push('relay');
+  assert.deepEqual(outsideLayers(document), ['schemas -> wallet', 'wallet -> relay']);
 });
 
 test('the declared build profiles cover every delivery that build.mjs accepts', () => {
