@@ -177,7 +177,11 @@
       "entrypoints": {
         "packages/chain-solana/localnet.ts": {
           "exports": [
+            "SOLANA_RECOVERY_FORMAT",
+            "SolanaChainReader",
             "SolanaVaultJournal",
+            "bindRecoveryTrade",
+            "buildRecoveryMessage",
             "createRecoveryDocument",
             "createSolanaEscrowClient",
             "decodeBase64",
@@ -185,8 +189,11 @@
             "isSolanaSendRpc",
             "parseRecoveryDocument",
             "projectNativeFundingReview",
+            "readTrustedSnapshot",
             "recoveryBinding",
             "recoveryExits",
+            "recoveryRegistry",
+            "solanaPayoutBlock",
             "unsignedTransaction"
           ],
           "admittedBy": [
