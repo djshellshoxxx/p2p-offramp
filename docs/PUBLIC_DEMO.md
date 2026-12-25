@@ -5,6 +5,12 @@ This authorizes publication of the explicit `pages-demo` presentation only. It d
 authorize a real-funds release, new trust keys, public RPC or relay connections, contract
 deployment, or activation of the separate EVM and Solana localnet compositions.
 
+**Publication is on hold.** On December 20, 2026 the owner wrote on
+[pull request 326](https://github.com/djshellshoxxx/p2p-offramp/pull/326): "No Pages publication or
+public activation is authorized by this work." Publication stays held until the owner approves a
+non-deploying landing configuration or gives explicit deployment authority. Nothing in this
+repository publishes the demo.
+
 ## Try it
 
 The intended destination, once the owner publishes it, is <https://djshellshoxxx.github.io/p2p-offramp/>.
@@ -56,8 +62,10 @@ in use; response-header framing protection is not claimed. Build evidence contin
 
 ## Publishing
 
-This change adds the `pages-demo` build profile and its verification only. It adds no GitHub Pages
-workflow and no upload or deploy step, and nothing here publishes automatically. Publication
+The repository has the `pages-demo` build profile, its verification and a checks-only workflow,
+`.github/workflows/pages-demo.yml`, that builds and verifies the demo. That workflow has no upload or
+deploy step and requests no Pages permission; `scripts/tests/workflow-policy.test.mjs` fails any
+workflow that does. Nothing here publishes automatically. Publication
 requires a separate reviewed change that the owner approves, and a deployment run started by the
 owner on `main`. Existing repository CI and review requirements still apply before merge.
 

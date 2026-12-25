@@ -29,13 +29,13 @@ permissions:
 
 concurrency:
   group: pages-demo-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
-# Owner directive: no automatic publication. Checks run on push and PR; upload and
-# deploy run only when the owner starts this workflow by hand on main.
+# Checks only. This workflow builds and verifies the demo and cannot publish it: publication is held until the
+# owner gives explicit authorization (docs/PUBLIC_DEMO.md). scripts/tests/workflow-policy.test.mjs enforces this.
 jobs:
   pages-demo-checks:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -43,18 +43,20 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: '24'
+          node-version: '24.19.0'
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run check:boundaries
       - run: npm run test:build-policy
       - name: Build the public offline demo
         run: npm run build:pages-demo
-      - name: Install Chromium
+      - name: Use the preinstalled runner Chrome
         id: chrome
-        uses: browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce
-        with:
-          chrome-version: stable
+        run: |
+          p=/opt/google/chrome/chrome
+          test -x "$p" || { echo "::error::Preinstalled Google Chrome is missing at $p"; exit 1; }
+          "$p" --version
+          echo "chrome-path=$p" >> "$GITHUB_OUTPUT"
       - name: Exercise the exact Pages artifact
         run: npm run test:pages-demo:browser -- --artifact apps/web/dist-pages-demo
         env:
@@ -63,28 +65,3 @@ jobs:
         run: |
           cp apps/web/dist-pages-demo/local-build-evidence.json "$RUNNER_TEMP/pages-demo-evidence.json"
           node scripts/verify-web-artifact.mjs --pages-demo apps/web/dist-pages-demo "$RUNNER_TEMP/pages-demo-evidence.json"
-      - name: Upload only the checked public demo
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
-        with:
-          path: apps/web/dist-pages-demo
-
-  deploy:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-    needs: pages-demo-checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Check the existing Pages configuration
-        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
-      - name: Publish the simulated demo
-        id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
