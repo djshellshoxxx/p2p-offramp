@@ -1,0 +1,1986 @@
+{
+  "format": "p2p-offramp/capability-declaration/v1",
+  "notice": "Inert description of the source tree. Nothing reads it at runtime. It grants nothing, is not a G16 capability, never feeds capabilitiesHash or G14 negotiation, and is not a release, review or approval record.",
+  "definitions": {
+    "classification": "optional = named in scripts/lib/optional-packages.mjs (excluded from every build); core = every other packages/ directory. core does not mean wired or released.",
+    "economicAuthority": "Always false: nothing in this file confers authority over funds.",
+    "entrypoints": "Source files at the package root. exports = sorted runtime export names (types are not listed).",
+    "admittedBy": "Build profiles whose module admission and source token policy accept the entrypoint and its whole runtime import graph. Admission is permission only: it does not mean the profile bundles it. workerOnly lists profiles that accept it only in a Worker graph.",
+    "sourceAdmittedBy": "Every non-test source file, with the build profiles whose module admission accepts that path by itself (dependencies and source tokens not considered); name:worker = in a Worker graph only; empty = no profile. A widened gate shows here even while a dependency still refuses the graph.",
+    "importedByApp": "apps/web/src groups (app, demo, testnet, localnet, solana-localnet) whose runtime imports, starting from the page entry script, reach it. Empty = unwired. Reachability does not show that a feature is enabled or complete.",
+    "internalDeps": "Other packages/ directories imported (types included) by non-test source. This is what exists, so a new edge needs review here; the allowed-edge policy belongs to the boundary checker.",
+    "flags": "Tokens found in the package's own non-test source (internalDeps are not followed). network: browser network APIs and RPC method names passed to an injected port. signing: signing operation names. storage: browser storage APIs and vault, store or journal port calls. Empty = none found, not a proof of absence.",
+    "ownerDecisions": "Derived from the package DECISIONS.json when present: BLOCKED_* values and approval fields that are false."
+  },
+  "releaseEnabled": 0,
+  "profiles": {
+    "default": [
+      "meta",
+      "header"
+    ],
+    "demo": [
+      "demo",
+      "pages-demo"
+    ],
+    "testnet": [
+      "testnet"
+    ],
+    "localnet": [
+      "localnet"
+    ],
+    "solana-localnet": [
+      "solana-localnet"
+    ]
+  },
+  "packages": [
+    {
+      "name": "arbitration",
+      "classification": "optional",
+      "economicAuthority": false,
+      "importedByApp": [],
+      "internalDeps": [],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": []
+      },
+      "ownerDecisions": [
+        "BLOCKED_CONTRACT",
+        "BLOCKED_PROFILE"
+      ],
+      "entrypoints": {
+        "packages/arbitration/index.ts": {
+          "exports": [
+            "ACCOUNTING_GRACE_SECONDS",
+            "DAY",
+            "HARD_STOP_SECONDS",
+            "HOUR",
+            "MAX_DRAW_ATTEMPTS",
+            "MAX_DRAW_STEPS",
+            "MAX_POOL",
+            "VOTE_TYPE",
+            "VOTE_TYPEHASH",
+            "buildCaseSchedule",
+            "calculateFeeConservation",
+            "calculateNonRevealPenalty",
+            "calculateTally",
+            "checkBondConservation",
+            "createAppealModel",
+            "createDraftModel",
+            "createPaymentAssertionModel",
+            "createRoundModel",
+            "encodeVoteVector",
+            "phaseAt",
+            "quoteFeeReserve",
+            "quoteSeatBond"
+          ],
+          "admittedBy": [],
+          "workerOnly": [],
+          "importedByApp": []
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/arbitration/index.ts": "",
+        "packages/arbitration/src/accounting.ts": "",
+        "packages/arbitration/src/appeal.ts": "",
+        "packages/arbitration/src/clock.ts": "",
+        "packages/arbitration/src/draft.ts": "",
+        "packages/arbitration/src/payment-assertions.ts": "",
+        "packages/arbitration/src/penalty.ts": "",
+        "packages/arbitration/src/shared.ts": "",
+        "packages/arbitration/src/tally.ts": "",
+        "packages/arbitration/src/vote.ts": ""
+      }
+    },
+    {
+      "name": "chain-evm",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [
+        "localnet"
+      ],
+      "internalDeps": [
+        "domain",
+        "schemas"
+      ],
+      "flags": {
+        "network": [
+          "eth_call",
+          "eth_chainId",
+          "eth_getBlockByNumber",
+          "eth_getCode",
+          "eth_getTransactionByHash",
+          "eth_getTransactionReceipt"
+        ],
+        "signing": [],
+        "storage": []
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/chain-evm/localnet.ts": {
+          "exports": [
+            "EvmChainReader",
+            "MAX_RPC_READS",
+            "MAX_RUNTIME_CODE_BYTES"
+          ],
+          "admittedBy": [
+            "localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": [
+            "localnet"
+          ]
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/chain-evm/localnet.ts": "localnet",
+        "packages/chain-evm/src/reader.ts": "localnet"
+      }
+    },
+    {
+      "name": "chain-solana",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [
+        "solana-localnet"
+      ],
+      "internalDeps": [
+        "domain",
+        "schemas"
+      ],
+      "flags": {
+        "network": [
+          "getBlock",
+          "getBlockHeight",
+          "getFirstAvailableBlock",
+          "getGenesisHash",
+          "getLatestBlockhash",
+          "getMultipleAccounts",
+          "getSignatureStatuses",
+          "isBlockhashValid",
+          "sendTransaction"
+        ],
+        "signing": [
+          "sign",
+          "signIntent",
+          "signTransaction",
+          "signWithWallet",
+          "solana:signTransaction"
+        ],
+        "storage": [
+          "port:commit",
+          "port:read",
+          "port:write"
+        ]
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/chain-solana/localnet.ts": {
+          "exports": [
+            "SolanaVaultJournal",
+            "createRecoveryDocument",
+            "createSolanaEscrowClient",
+            "decodeBase64",
+            "encodeBase64",
+            "isSolanaSendRpc",
+            "parseRecoveryDocument",
+            "projectNativeFundingReview",
+            "recoveryBinding",
+            "recoveryExits",
+            "unsignedTransaction"
+          ],
+          "admittedBy": [
+            "solana-localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": [
+            "solana-localnet"
+          ]
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/chain-solana/localnet.ts": "solana-localnet",
+        "packages/chain-solana/src/acceptance.ts": "solana-localnet",
+        "packages/chain-solana/src/adapter.ts": "solana-localnet",
+        "packages/chain-solana/src/address.ts": "solana-localnet",
+        "packages/chain-solana/src/auxiliary.ts": "solana-localnet",
+        "packages/chain-solana/src/bind.ts": "solana-localnet",
+        "packages/chain-solana/src/codec.ts": "solana-localnet",
+        "packages/chain-solana/src/compose.ts": "solana-localnet",
+        "packages/chain-solana/src/funding-review.ts": "solana-localnet",
+        "packages/chain-solana/src/instructions.ts": "solana-localnet",
+        "packages/chain-solana/src/intent.ts": "solana-localnet",
+        "packages/chain-solana/src/journal.ts": "solana-localnet",
+        "packages/chain-solana/src/layout.ts": "solana-localnet",
+        "packages/chain-solana/src/message.ts": "solana-localnet",
+        "packages/chain-solana/src/offchain.ts": "solana-localnet",
+        "packages/chain-solana/src/payout.ts": "solana-localnet",
+        "packages/chain-solana/src/plan.ts": "solana-localnet",
+        "packages/chain-solana/src/policy.ts": "solana-localnet",
+        "packages/chain-solana/src/reader.ts": "solana-localnet",
+        "packages/chain-solana/src/recovery.ts": "solana-localnet",
+        "packages/chain-solana/src/replay.ts": "solana-localnet",
+        "packages/chain-solana/src/reservation.ts": "solana-localnet",
+        "packages/chain-solana/src/settlement.ts": "solana-localnet",
+        "packages/chain-solana/src/submit.ts": "solana-localnet",
+        "packages/chain-solana/src/vaultjournal.ts": "solana-localnet",
+        "packages/chain-solana/src/wallet.ts": "solana-localnet",
+        "packages/chain-solana/src/window.ts": "solana-localnet"
+      }
+    },
+    {
+      "name": "claims",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [],
+      "internalDeps": [
+        "schemas"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": []
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/claims/index.ts": {
+          "exports": [
+            "CLAIM_CATALOG",
+            "CLAIM_COPY_BINDINGS",
+            "canDisplayTestedClaim",
+            "claimCopyText",
+            "claimFor",
+            "parseClaimsBytes",
+            "parsePrivacyClaim",
+            "projectClaimsRegister",
+            "safeClaimPath"
+          ],
+          "admittedBy": [
+            "default",
+            "demo",
+            "testnet",
+            "localnet",
+            "solana-localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": []
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/claims/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/claims/src/claims.ts": "default demo testnet localnet solana-localnet"
+      }
+    },
+    {
+      "name": "courier",
+      "classification": "optional",
+      "economicAuthority": false,
+      "importedByApp": [],
+      "internalDeps": [
+        "domain",
+        "schemas"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": [
+          "port:commit",
+          "port:read"
+        ]
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/courier/index.ts": {
+          "exports": [
+            "authorizeRouteFields",
+            "commitContainerOpening",
+            "containerCommitmentBytes",
+            "createContainerSecrets",
+            "createCourierVerifier",
+            "createCustodyModel",
+            "createFeeModel",
+            "createHandoffChallenge",
+            "createInspectionModel",
+            "createLockerModel",
+            "createRecoveryModel",
+            "createStakeModel",
+            "decodeCourierRecord",
+            "encodeCourierRecord",
+            "evaluateAccessWindow",
+            "parseCourierRecord",
+            "projectCooperativeDeduction",
+            "sameContext",
+            "verifyContainerOpening"
+          ],
+          "admittedBy": [],
+          "workerOnly": [],
+          "importedByApp": []
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/courier/index.ts": "",
+        "packages/courier/src/accounting.ts": "",
+        "packages/courier/src/challenge.ts": "",
+        "packages/courier/src/commitment.ts": "",
+        "packages/courier/src/custody.ts": "",
+        "packages/courier/src/locker.ts": "",
+        "packages/courier/src/records.ts": "",
+        "packages/courier/src/secrets.ts": "",
+        "packages/courier/src/shared.ts": "",
+        "packages/courier/src/verification.ts": ""
+      }
+    },
+    {
+      "name": "diagnostics",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [
+        "app",
+        "demo"
+      ],
+      "internalDeps": [
+        "security"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": []
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/diagnostics/index.ts": {
+          "exports": [
+            "DIAGNOSTIC_CHAINS",
+            "DIAGNOSTIC_ERRORS",
+            "DIAGNOSTIC_LIMITS",
+            "DIAGNOSTIC_MODULES",
+            "DIAGNOSTIC_OPERATIONS",
+            "DIAGNOSTIC_ROUTES",
+            "createDiagnostics"
+          ],
+          "admittedBy": [
+            "default",
+            "demo",
+            "testnet",
+            "localnet",
+            "solana-localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": [
+            "app",
+            "demo"
+          ]
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/diagnostics/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/diagnostics/src/diagnostics.ts": "default demo testnet localnet solana-localnet"
+      }
+    },
+    {
+      "name": "domain",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [
+        "app",
+        "demo",
+        "localnet",
+        "solana-localnet",
+        "testnet"
+      ],
+      "internalDeps": [
+        "schemas"
+      ],
+      "flags": {
+        "network": [
+          "eth_accounts",
+          "eth_chainId",
+          "eth_sendTransaction"
+        ],
+        "signing": [
+          "eth_sendTransaction"
+        ],
+        "storage": [
+          "port:commit",
+          "port:list",
+          "port:read"
+        ]
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/domain/index.ts": {
+          "exports": [
+            "BUYER_MIN_PAYMENT_WINDOW_SECONDS",
+            "BUYER_PAYMENT_CUTOFF_SECONDS",
+            "FUNDING_SUBMISSION_MARGIN_SECONDS",
+            "MAX_FIAT_SCALE_FOR_RATE",
+            "MAX_HINT_OBSERVERS",
+            "MAX_RATE_DECIMALS",
+            "MAX_TERMS_REVIEW_BYTES",
+            "OBSERVATION_TTL_MS",
+            "RegistryService",
+            "SELLER_FUNDING_CUTOFF_SECONDS",
+            "TERMS_REVIEW_FORMAT",
+            "TRADE_PROGRESS_STEPS",
+            "TRADE_STATUSES",
+            "TRADE_STATUS_MODEL",
+            "TermsError",
+            "buildTradeDraftDocument",
+            "checkFundingWindow",
+            "createCoreError",
+            "createJourneyProjection",
+            "createObservationDispatcher",
+            "createOperationId",
+            "createPrivacyViewReader",
+            "deriveTradeStatus",
+            "draftDefaultsFromReviewed",
+            "effectiveRate",
+            "encodeCapabilities",
+            "encodePrivateAgreement",
+            "encodeSolanaTerms",
+            "normalizeError",
+            "recommendedFundingDeadline",
+            "reviewTermsBytes",
+            "reviewTermsDocument",
+            "sha256Hex"
+          ],
+          "admittedBy": [
+            "default",
+            "demo",
+            "testnet",
+            "localnet",
+            "solana-localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": [
+            "app",
+            "demo",
+            "localnet",
+            "solana-localnet",
+            "testnet"
+          ]
+        },
+        "packages/domain/localnet.ts": {
+          "exports": [
+            "DISPLAY_MAX_AGE_MS",
+            "LIFECYCLE_TRANSITIONS",
+            "MAX_PENDING_RECONCILIATIONS",
+            "RELEASE_ENABLED",
+            "createEvmTxLifecycle",
+            "createIntentJournal",
+            "createJourneyProjection",
+            "createLifecycleJournal",
+            "createTradeAuthority",
+            "createTradeComposition",
+            "evmFinalityPolicy"
+          ],
+          "admittedBy": [
+            "localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": [
+            "localnet"
+          ]
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/domain/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/localnet.ts": "localnet",
+        "packages/domain/src/authority.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/errors.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/exchange-rate.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/intent-journal.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/journey-view.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/observation-dispatcher.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/payment-preflight.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/privacy-view.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/read-retry.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/registry.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/terms-review.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/trade-composition.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/trade-draft.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/trade-status.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/trade-terms.ts": "default demo testnet localnet solana-localnet",
+        "packages/domain/src/tx-lifecycle.ts": "default demo testnet localnet solana-localnet"
+      }
+    },
+    {
+      "name": "escrow-evm",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [],
+      "internalDeps": [],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": []
+      },
+      "ownerDecisions": [],
+      "entrypoints": {},
+      "sourceAdmittedBy": {
+        "packages/escrow-evm/scripts/compile.mjs": "default demo testnet localnet solana-localnet",
+        "packages/escrow-evm/scripts/evidence.mjs": "default demo testnet localnet solana-localnet"
+      }
+    },
+    {
+      "name": "exchange",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [
+        "localnet"
+      ],
+      "internalDeps": [
+        "domain",
+        "nostr-crypto",
+        "relay"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": []
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/exchange/index.ts": {
+          "exports": [
+            "AD_D_PREFIX",
+            "AD_KIND",
+            "BOTH_VERIFIED_LABEL",
+            "CANCEL_REASONS",
+            "EXCHANGE_CHECKPOINT_FORMAT",
+            "EXCHANGE_LIMITS",
+            "EXCHANGE_TOPIC",
+            "FUNDING_SAFETY_MARGIN_SECONDS",
+            "LEGACY_EXCHANGE_TOPIC",
+            "MAX_ENVELOPE_BYTES",
+            "MAX_EXCHANGE_CHECKPOINT_BYTES",
+            "MAX_FUTURE_SKEW_SECONDS",
+            "MAX_MESSAGE_LIFETIME_SECONDS",
+            "MAX_OFFER_TERMS_BYTES",
+            "MAX_PEER_ACCEPT_HORIZON_SECONDS",
+            "MAX_PEER_SIGNATURE_BYTES",
+            "MESSAGE_TYPES",
+            "PEER_ACCEPTANCE_BINDING_VERSION",
+            "REJECT_REASONS",
+            "TERMINAL_STATES",
+            "ZERO_ADDRESS",
+            "adAddress",
+            "adBookKey",
+            "checkpointEnvelopeTags",
+            "checkpointMatchesRequest",
+            "createRelayEventCrypto",
+            "createTermsExchange",
+            "encodeEnvelope",
+            "encodeEnvelopeV2",
+            "envelopeTags",
+            "isEvmAddress",
+            "isHex64",
+            "isPeerSignatureHex",
+            "isTerminal",
+            "parseAdAddress",
+            "parseEnvelope",
+            "parseEnvelopeV2",
+            "parseExchangeCheckpoint",
+            "parsePeerAcceptanceBinding",
+            "parsePeerAcceptanceWire",
+            "peerRoleLabel",
+            "sessionIdFor",
+            "transition"
+          ],
+          "admittedBy": [
+            "localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": [
+            "localnet"
+          ]
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/exchange/index.ts": "localnet",
+        "packages/exchange/src/checkpoint.ts": "localnet",
+        "packages/exchange/src/exchange.ts": "localnet",
+        "packages/exchange/src/machine.ts": "localnet",
+        "packages/exchange/src/messages.ts": "localnet",
+        "packages/exchange/src/peer-acceptance.ts": "localnet"
+      }
+    },
+    {
+      "name": "extensions",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [],
+      "internalDeps": [
+        "domain",
+        "schemas"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": []
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/extensions/index.ts": {
+          "exports": [
+            "EXTENSION_LIMITS",
+            "createExtensionRegistry",
+            "parseExtensionManifest"
+          ],
+          "admittedBy": [],
+          "workerOnly": [],
+          "importedByApp": []
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/extensions/index.ts": "",
+        "packages/extensions/src/manifest.ts": "",
+        "packages/extensions/src/registry.ts": ""
+      }
+    },
+    {
+      "name": "governance",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [],
+      "internalDeps": [
+        "domain",
+        "schemas"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": []
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/governance/index.ts": {
+          "exports": [
+            "ASSURANCE_LIMITS",
+            "GOVERNANCE_LIMITS",
+            "buildAssuranceReviewPacket",
+            "diffRoleFacts",
+            "evaluateCompatibility",
+            "governancePath",
+            "validateAttackCase",
+            "validateAuthorityDecision",
+            "validateIncidentRecord",
+            "validateJurisdictionAssessment",
+            "validateJurisdictionMatrix",
+            "validateProposal",
+            "validateRoleFacts"
+          ],
+          "admittedBy": [
+            "default",
+            "demo",
+            "testnet",
+            "localnet",
+            "solana-localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": []
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/governance/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/governance/src/assurance.ts": "default demo testnet localnet solana-localnet",
+        "packages/governance/src/records.ts": "default demo testnet localnet solana-localnet"
+      }
+    },
+    {
+      "name": "identity",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [
+        "localnet"
+      ],
+      "internalDeps": [
+        "messaging",
+        "nostr-crypto",
+        "schemas"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": [
+          "port:commit",
+          "port:list",
+          "port:read"
+        ]
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/identity/index.ts": {
+          "exports": [
+            "createIdentityHistoryRetention",
+            "createLocalNobleIdentityProvider"
+          ],
+          "admittedBy": [
+            "localnet",
+            "solana-localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": [
+            "localnet"
+          ]
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/identity/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/identity/src/identity-service.ts": "default demo testnet localnet solana-localnet",
+        "packages/identity/src/noble-provider.ts": "default demo testnet localnet solana-localnet"
+      }
+    },
+    {
+      "name": "liquidity",
+      "classification": "optional",
+      "economicAuthority": false,
+      "importedByApp": [],
+      "internalDeps": [
+        "domain",
+        "schemas"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": []
+      },
+      "ownerDecisions": [
+        "BLOCKED_UNDEFINED_CONTRACT",
+        "productionProfileApproved=false"
+      ],
+      "entrypoints": {
+        "packages/liquidity/index.ts": {
+          "exports": [
+            "createLiquidityReference",
+            "inspectVaultAccounting"
+          ],
+          "admittedBy": [],
+          "workerOnly": [],
+          "importedByApp": []
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/liquidity/index.ts": "",
+        "packages/liquidity/src/accounting.ts": "",
+        "packages/liquidity/src/reservations.ts": "",
+        "packages/liquidity/src/shared.ts": ""
+      }
+    },
+    {
+      "name": "meetup",
+      "classification": "optional",
+      "economicAuthority": false,
+      "importedByApp": [],
+      "internalDeps": [
+        "domain",
+        "schemas"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": [
+          "port:commit",
+          "port:list",
+          "port:read",
+          "port:write"
+        ]
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/meetup/index.ts": {
+          "exports": [
+            "BUDGET_LOCK_NAME",
+            "BUDGET_OPERATION_MS",
+            "DISTANCE_THRESHOLD_CM",
+            "GEOHASH_ALPHABET",
+            "LEDGER_RECORD_ID",
+            "MAP_LIMITS",
+            "MARKER_RECORD_ID",
+            "MAX_BUDGET_ENTRIES",
+            "MAX_CONSENT_MS",
+            "MAX_LIFETIME_TRADES",
+            "SENSOR_OPTIONS",
+            "assessClaim",
+            "assessSelectedPair",
+            "checkMapDecodeLimits",
+            "createDisclosureBudget",
+            "createGeofence",
+            "createLocationConsentController",
+            "createMapValidator",
+            "createMeetupReplayProjection",
+            "createSignalDiagnosticModel",
+            "createVenueDirectory",
+            "decodeGeohash",
+            "encodeGeohash",
+            "encodeMapManifest",
+            "encodeMeetupClaimEvent",
+            "encodeVenueRecord",
+            "encodeVenueRevocation",
+            "inspectRelayCandidate",
+            "inspectRelaySdp",
+            "mapTileKey",
+            "parseFencePlan",
+            "parseMapManifest",
+            "parseMeetupClaimEvent",
+            "parseVenueRecord",
+            "parseVenueRevocation",
+            "regionFor",
+            "relayConfigurationTemplate",
+            "rtcAvailability",
+            "validateDiscoveryRegion",
+            "xyzForDisplay"
+          ],
+          "admittedBy": [],
+          "workerOnly": [],
+          "importedByApp": []
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/meetup/index.ts": "",
+        "packages/meetup/src/blur.ts": "",
+        "packages/meetup/src/budget-record.ts": "",
+        "packages/meetup/src/consent.ts": "",
+        "packages/meetup/src/disclosure-budget.ts": "",
+        "packages/meetup/src/geofence.ts": "",
+        "packages/meetup/src/geohash.ts": "",
+        "packages/meetup/src/location-claim.ts": "",
+        "packages/meetup/src/map-manifest.ts": "",
+        "packages/meetup/src/policy-data.ts": "",
+        "packages/meetup/src/rtc-policy.ts": "",
+        "packages/meetup/src/shared.ts": "",
+        "packages/meetup/src/signaling-model.ts": "",
+        "packages/meetup/src/venue-directory.ts": ""
+      }
+    },
+    {
+      "name": "messaging",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [
+        "localnet"
+      ],
+      "internalDeps": [
+        "domain",
+        "nostr-crypto",
+        "schemas"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": [
+          "port:commit",
+          "port:list",
+          "port:read"
+        ]
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/messaging/index.ts": {
+          "exports": [
+            "DEFAULT_HISTORY_MESSAGES",
+            "HISTORY_FORMAT",
+            "MAX_HISTORY_BYTES",
+            "MAX_HISTORY_MESSAGES",
+            "MAX_MESSAGE_BYTES",
+            "MAX_TEXT_BYTES",
+            "MESSAGE_FORMAT",
+            "createDurableTradeChat",
+            "decodeMessage",
+            "encodeMessage"
+          ],
+          "admittedBy": [
+            "localnet",
+            "solana-localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": [
+            "localnet"
+          ]
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/messaging/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/messaging/src/durable-chat.ts": "default demo testnet localnet solana-localnet",
+        "packages/messaging/src/envelope.ts": "default demo testnet localnet solana-localnet"
+      }
+    },
+    {
+      "name": "nostr-crypto",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [
+        "localnet"
+      ],
+      "internalDeps": [
+        "domain",
+        "identity",
+        "schemas"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [
+          "sign",
+          "signEvent",
+          "signNostrEvent",
+          "signSchnorr"
+        ],
+        "storage": []
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/nostr-crypto/index.ts": {
+          "exports": [
+            "DEFAULT_EVENT_LIMITS",
+            "KIND_GIFT_WRAP",
+            "KIND_PRIVATE_DIRECT_MESSAGE",
+            "KIND_SEAL",
+            "MAX_RUMOR_JSON_BYTES",
+            "NostrCryptoError",
+            "computeEventId",
+            "createGiftWrap",
+            "createLocalNobleNostrProvider",
+            "createRelayEventCrypto",
+            "createSeal",
+            "createTradeChat",
+            "createUnsignedEvent",
+            "parseEventJson",
+            "parseUnsignedEvent",
+            "signEvent",
+            "tradeConversationId",
+            "unwrapGiftWrap",
+            "verifyEvent",
+            "verifyEventSync"
+          ],
+          "admittedBy": [
+            "localnet",
+            "solana-localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": [
+            "localnet"
+          ]
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/nostr-crypto/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/nostr-crypto/src/bytes.ts": "default demo testnet localnet solana-localnet",
+        "packages/nostr-crypto/src/chacha20.ts": "default demo testnet localnet solana-localnet",
+        "packages/nostr-crypto/src/event.ts": "default demo testnet localnet solana-localnet",
+        "packages/nostr-crypto/src/nip17.ts": "default demo testnet localnet solana-localnet",
+        "packages/nostr-crypto/src/nip44.ts": "default demo testnet localnet solana-localnet",
+        "packages/nostr-crypto/src/nip59.ts": "default demo testnet localnet solana-localnet",
+        "packages/nostr-crypto/src/provider.ts": "default demo testnet localnet solana-localnet",
+        "packages/nostr-crypto/src/relay-event-crypto.ts": "default demo testnet localnet solana-localnet"
+      }
+    },
+    {
+      "name": "personalization",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [
+        "app",
+        "demo"
+      ],
+      "internalDeps": [
+        "schemas"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": [
+          "port:commit",
+          "port:list"
+        ]
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/personalization/favorites.ts": {
+          "exports": [
+            "createSavedReviewFavorites"
+          ],
+          "admittedBy": [
+            "default",
+            "demo",
+            "testnet",
+            "localnet",
+            "solana-localnet"
+          ],
+          "workerOnly": [
+            "default",
+            "demo",
+            "testnet",
+            "localnet",
+            "solana-localnet"
+          ],
+          "importedByApp": [
+            "app",
+            "demo"
+          ]
+        },
+        "packages/personalization/index.ts": {
+          "exports": [
+            "REVIEW_FAVORITES_RECORD_ID",
+            "createSavedReviewFavorites",
+            "createTradeDraftStore"
+          ],
+          "admittedBy": [],
+          "workerOnly": [],
+          "importedByApp": []
+        },
+        "packages/personalization/templates.ts": {
+          "exports": [
+            "createTradeDraftStore"
+          ],
+          "admittedBy": [
+            "default",
+            "demo",
+            "testnet",
+            "localnet",
+            "solana-localnet"
+          ],
+          "workerOnly": [
+            "default",
+            "demo",
+            "testnet",
+            "localnet",
+            "solana-localnet"
+          ],
+          "importedByApp": [
+            "app",
+            "demo"
+          ]
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/personalization/favorites.ts": "default:worker demo:worker testnet:worker localnet:worker solana-localnet:worker",
+        "packages/personalization/index.ts": "",
+        "packages/personalization/src/favorites.ts": "default:worker demo:worker testnet:worker localnet:worker solana-localnet:worker",
+        "packages/personalization/src/trade-draft-store.ts": "default:worker demo:worker testnet:worker localnet:worker solana-localnet:worker",
+        "packages/personalization/templates.ts": "default:worker demo:worker testnet:worker localnet:worker solana-localnet:worker"
+      }
+    },
+    {
+      "name": "privacy-controls",
+      "classification": "optional",
+      "economicAuthority": false,
+      "importedByApp": [],
+      "internalDeps": [
+        "domain",
+        "schemas"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": [
+          "port:commit",
+          "port:create",
+          "port:list",
+          "port:put",
+          "port:read",
+          "port:unlock"
+        ]
+      },
+      "ownerDecisions": [
+        "productionProfileApproved=false"
+      ],
+      "entrypoints": {
+        "packages/privacy-controls/index.ts": {
+          "exports": [
+            "createDecoyProfile",
+            "createDuressController",
+            "createSweepReminders",
+            "validateLocalSweepPlan"
+          ],
+          "admittedBy": [],
+          "workerOnly": [],
+          "importedByApp": []
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/privacy-controls/index.ts": "",
+        "packages/privacy-controls/src/duress.ts": "",
+        "packages/privacy-controls/src/preferences.ts": "",
+        "packages/privacy-controls/src/shared.ts": "",
+        "packages/privacy-controls/src/sweep.ts": ""
+      }
+    },
+    {
+      "name": "privacy-policy",
+      "classification": "optional",
+      "economicAuthority": false,
+      "importedByApp": [],
+      "internalDeps": [
+        "domain",
+        "extensions",
+        "schemas",
+        "transport"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": []
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/privacy-policy/index.ts": {
+          "exports": [
+            "POLICY_LIMITS",
+            "createModeController",
+            "createPolicyRuntime",
+            "diffPolicy",
+            "evaluatePolicy",
+            "parsePolicy",
+            "validatePrivacyPlan"
+          ],
+          "admittedBy": [],
+          "workerOnly": [],
+          "importedByApp": []
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/privacy-policy/index.ts": "",
+        "packages/privacy-policy/src/mode.ts": "",
+        "packages/privacy-policy/src/plan.ts": "",
+        "packages/privacy-policy/src/policy.ts": ""
+      }
+    },
+    {
+      "name": "proof-inputs",
+      "classification": "optional",
+      "economicAuthority": false,
+      "importedByApp": [],
+      "internalDeps": [
+        "domain",
+        "schemas"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": []
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/proof-inputs/index.ts": {
+          "exports": [
+            "LOCAL_DEFAULT_BOUNDS",
+            "createProofInputParsers"
+          ],
+          "admittedBy": [],
+          "workerOnly": [],
+          "importedByApp": []
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/proof-inputs/index.ts": "",
+        "packages/proof-inputs/src/boundary.ts": "",
+        "packages/proof-inputs/src/parsers.ts": "",
+        "packages/proof-inputs/src/types.ts": ""
+      }
+    },
+    {
+      "name": "proof-jobs",
+      "classification": "optional",
+      "economicAuthority": false,
+      "importedByApp": [],
+      "internalDeps": [
+        "domain",
+        "schemas"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": []
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/proof-jobs/index.ts": {
+          "exports": [
+            "G29_BUDGET",
+            "createProofJobs"
+          ],
+          "admittedBy": [],
+          "workerOnly": [],
+          "importedByApp": []
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/proof-jobs/index.ts": "",
+        "packages/proof-jobs/src/budget.ts": "",
+        "packages/proof-jobs/src/data.ts": "",
+        "packages/proof-jobs/src/protocol.ts": "",
+        "packages/proof-jobs/src/provider-boundary.ts": "",
+        "packages/proof-jobs/src/supervisor.ts": "",
+        "packages/proof-jobs/worker/public-resource.worker.ts": ""
+      }
+    },
+    {
+      "name": "qr",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [
+        "app",
+        "demo"
+      ],
+      "internalDeps": [],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": []
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/qr/index.ts": {
+          "exports": [
+            "BASE45_ALPHABET",
+            "DEFAULT_INVITE_LIFETIME_SECONDS",
+            "DEFAULT_QR_EC_LEVEL",
+            "DEFAULT_REPLAY_LEDGER_ENTRIES",
+            "DEFAULT_REPLAY_RETENTION_SECONDS",
+            "EXPIRY_SAFETY_MARGIN_SECONDS",
+            "GENERATION_TARGET_BYTES",
+            "INVITE_SIGNING_DOMAIN",
+            "JcsError",
+            "MAX_ENVELOPE_BYTES",
+            "MAX_ENVELOPE_DEPTH",
+            "MAX_FUTURE_SKEW_SECONDS",
+            "MAX_INVITE_LIFETIME_SECONDS",
+            "MAX_QR_TEXT_LENGTH",
+            "MAX_QR_VERSION",
+            "MAX_REPLAY_LEDGER_ENTRIES",
+            "MAX_REPLAY_RETENTION_SECONDS",
+            "MAX_TIMESTAMP_SECONDS",
+            "MIN_INVITE_LIFETIME_SECONDS",
+            "MIN_QR_VERSION",
+            "MIN_QUIET_ZONE_MODULES",
+            "QR_EC_LEVELS",
+            "QR_ENVELOPE_VERSION",
+            "QR_PROTOCOL",
+            "QR_TEXT_PREFIX",
+            "QR_TEXT_PREFIX_FAMILY",
+            "QR_TYPES",
+            "RECOVERY_FINGERPRINT_FORMATS",
+            "SIGNABLE_QR_TYPE",
+            "Utf8Error",
+            "alignmentPositions",
+            "attachInviteSignature",
+            "canonicalBytes",
+            "canonicalize",
+            "chainFamily",
+            "compareUtf16",
+            "createQrEnvelope",
+            "createReplayLedger",
+            "dataCodewords",
+            "decodeBase45",
+            "decodeQrText",
+            "decodeUtf8",
+            "encodeBase45",
+            "encodeQrMatrix",
+            "encodeQrText",
+            "encodeUtf8",
+            "envelopeBytes",
+            "formatInformation",
+            "groupDigits",
+            "groupForDisplay",
+            "inviteSigningDigest",
+            "inviteSigningMessage",
+            "isOriginHint",
+            "isQrChain",
+            "isQrImportReview",
+            "isSecretKeyName",
+            "isSecretLike",
+            "isSecretLikeHostname",
+            "isSecretLikeText",
+            "isUrlLike",
+            "isWellFormedString",
+            "maxBase45Length",
+            "parseAdReference",
+            "parseCanonicalJsonBytes",
+            "parseQrEnvelope",
+            "parseStrictJson",
+            "payloadDigestHex",
+            "penaltyScore",
+            "qrCapacity",
+            "qrDataCodewords",
+            "qrTextToBytes",
+            "rawDataModules",
+            "reedSolomonGenerator",
+            "reedSolomonRemainder",
+            "renderQrSvg",
+            "versionInformation"
+          ],
+          "admittedBy": [
+            "default",
+            "demo",
+            "testnet",
+            "localnet",
+            "solana-localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": [
+            "app",
+            "demo"
+          ]
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/qr/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/qr/src/base45.ts": "default demo testnet localnet solana-localnet",
+        "packages/qr/src/envelope.ts": "default demo testnet localnet solana-localnet",
+        "packages/qr/src/jcs.ts": "default demo testnet localnet solana-localnet",
+        "packages/qr/src/qr-matrix.ts": "default demo testnet localnet solana-localnet",
+        "packages/qr/src/review.ts": "default demo testnet localnet solana-localnet",
+        "packages/qr/src/text-codec.ts": "default demo testnet localnet solana-localnet",
+        "packages/qr/src/utf8.ts": "default demo testnet localnet solana-localnet"
+      }
+    },
+    {
+      "name": "relay",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [
+        "localnet"
+      ],
+      "internalDeps": [
+        "schemas",
+        "transport"
+      ],
+      "flags": {
+        "network": [
+          "WebSocket"
+        ],
+        "signing": [
+          "signEvent"
+        ],
+        "storage": []
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/relay/index.ts": {
+          "exports": [
+            "AD_D_PREFIX",
+            "AD_KIND",
+            "AD_TOPIC",
+            "DEFAULT_TIMING",
+            "DELETION_KIND",
+            "FRAME_LIMITS",
+            "MAX_AD_CONTENT_BYTES",
+            "MAX_AD_LIFETIME_SECONDS",
+            "MAX_FUTURE_SKEW_SECONDS",
+            "MAX_RETAINED_ORDERS",
+            "MAX_REVISION",
+            "MAX_TOMBSTONES",
+            "POOL_LIMITS",
+            "RAIL_CLASSES",
+            "adKey",
+            "adTags",
+            "createAdEvent",
+            "createDeletionEvent",
+            "createOrderBook",
+            "createRelayPool",
+            "encodeClose",
+            "encodeEvent",
+            "encodeReq",
+            "isHex64",
+            "matchesFilters",
+            "parseAdContent",
+            "parseDeletion",
+            "parseEvent",
+            "parseRelayFrame",
+            "serializeAd",
+            "validateAdEvent",
+            "webSocketConnector",
+            "withinBytes"
+          ],
+          "admittedBy": [
+            "localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": [
+            "localnet"
+          ]
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/relay/index.ts": "localnet",
+        "packages/relay/src/ad.ts": "localnet",
+        "packages/relay/src/advertisement.ts": "localnet",
+        "packages/relay/src/local-pool.ts": "localnet",
+        "packages/relay/src/nip01.ts": "localnet",
+        "packages/relay/src/pool.ts": "localnet",
+        "packages/relay/src/snapshot.ts": "localnet"
+      }
+    },
+    {
+      "name": "schemas",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [
+        "app",
+        "demo",
+        "localnet",
+        "solana-localnet",
+        "testnet"
+      ],
+      "internalDeps": [],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": []
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/schemas/index.ts": {
+          "exports": [
+            "CoreSchemaError",
+            "IDENTITY_PROVIDER_ID",
+            "IdentityError",
+            "IntentSchemaError",
+            "MAX_ASSETS",
+            "MAX_BACKUP_BYTES",
+            "MAX_DEPLOYMENTS",
+            "MAX_DRAFT_INSTRUCTIONS_BYTES",
+            "MAX_ENCRYPTIONS_PER_HANDLE",
+            "MAX_ENDPOINTS",
+            "MAX_IDENTITY_JSON_BYTES",
+            "MAX_NETWORKS",
+            "MAX_OBSERVATION_BYTES",
+            "MAX_PAYLOAD_BYTES",
+            "MAX_PREPARED_REQUEST_BYTES",
+            "MAX_RECORDS",
+            "MAX_RECOVERY_REFERENCE_EXPORT_BYTES",
+            "MAX_REGISTRY_BYTES",
+            "MAX_REVISION",
+            "MAX_RUNTIME_SEQUENCE",
+            "MAX_SAVED_REVIEWS",
+            "MAX_SAVED_REVIEW_BYTES",
+            "MAX_SNAPSHOT_BYTES",
+            "MAX_SNAPSHOT_JSON_BYTES",
+            "MAX_TRADE_DRAFT_LIBRARY_BYTES",
+            "MAX_TRADE_TEMPLATES",
+            "MAX_TRANSPORT_SELECTION_GENERATION",
+            "MAX_VAULT_PROFILES",
+            "RECOVERY_REFERENCE_PAGE_SIZE",
+            "RUNTIME_DISPOSE_TIMEOUT_MS",
+            "RUNTIME_IDLE_TIMEOUT_MS",
+            "RUNTIME_REQUEST_TIMEOUT_MS",
+            "RuntimeBoundaryError",
+            "SAVED_REVIEW_FORMAT",
+            "SAVED_REVIEW_SCHEMA_VERSION",
+            "SNAPSHOT_BLOCK_BYTES",
+            "TRADE_DRAFT_LIBRARY_FORMAT",
+            "TRADE_DRAFT_RECORD_ID",
+            "TRADE_DRAFT_SCHEMA_VERSION",
+            "TRANSPORT_CHANNELS",
+            "TransportSelectionValidationError",
+            "TransportValidationError",
+            "ValidationError",
+            "canonicalEnvelopeBytes",
+            "decodeBase64url",
+            "decodeIdentityPayload",
+            "decodeIntentPayload",
+            "decodeSnapshot",
+            "decodeTradeDraftLibraryPayload",
+            "encodeBackup",
+            "encodeBase64url",
+            "encodeIdentityPayload",
+            "encodeIntentPayload",
+            "encodePassphrase",
+            "encodeSavedReviewPayload",
+            "encodeSnapshot",
+            "encodeTradeDraftLibraryPayload",
+            "identityPublicKey",
+            "identityRecordId",
+            "intentData",
+            "isSavedReviewSource",
+            "parseBackup",
+            "parseBackupBytes",
+            "parseBackupVerificationReceipt",
+            "parseChainObservation",
+            "parseIdentityHandle",
+            "parseIdentityRecord",
+            "parseIntent",
+            "parseIntentAccount",
+            "parseIntentId",
+            "parseJournalPendingHint",
+            "parseObservationEnvelope",
+            "parseObservationJson",
+            "parsePrivateSnapshot",
+            "parseRecoveryOffset",
+            "parseRecoveryReferenceExportBytes",
+            "parseRecoveryReferences",
+            "parseRecoveryRevision",
+            "parseRegistryBytes",
+            "parseRelayOrderHint",
+            "parseRuntimeCommand",
+            "parseRuntimeConfig",
+            "parseRuntimeMessage",
+            "parseRuntimeRetentionPreview",
+            "parseRuntimeSelectTransportMode",
+            "parseRuntimeStatus",
+            "parseRuntimeTradeTemplatePreview",
+            "parseRuntimeTradeTemplateReceipt",
+            "parseRuntimeTradeTemplates",
+            "parseRuntimeTransportSelection",
+            "parseSavedReviewPayload",
+            "parseStrictJsonBytes",
+            "parseTradeBinding",
+            "parseTradeDraftChange",
+            "parseTradeDraftDefaults",
+            "parseTradeDraftInput",
+            "parseTradeDraftLibrary",
+            "parseTransportEvidence",
+            "parseTransportGrant",
+            "parseTransportRequest",
+            "parseVaultEnvelope",
+            "projectRecoveryReferences",
+            "runtimeFailure",
+            "sameBinding",
+            "transportChannel",
+            "transportId"
+          ],
+          "admittedBy": [
+            "default",
+            "demo",
+            "testnet",
+            "localnet",
+            "solana-localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": [
+            "app",
+            "demo",
+            "localnet",
+            "solana-localnet",
+            "testnet"
+          ]
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/schemas/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/backup-verification.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/backup.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/core.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/evm-agreement-control.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/evm-agreement-input.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/evm-agreement-protocol.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/identity.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/intent.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/recovery-reference.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/registry.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/runtime.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/saved-review.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/solana-recovery-reference.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/trade-drafts.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/transport-selection.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/transport.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/vault-service.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/vault.ts": "default demo testnet localnet solana-localnet"
+      }
+    },
+    {
+      "name": "security",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [
+        "app",
+        "demo",
+        "testnet"
+      ],
+      "internalDeps": [
+        "domain",
+        "schemas",
+        "transport"
+      ],
+      "flags": {
+        "network": [
+          "fetch"
+        ],
+        "signing": [],
+        "storage": [
+          "indexedDB",
+          "port:put",
+          "port:read"
+        ]
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/security/index.ts": {
+          "exports": [
+            "ACCEPTANCE_LIMITS",
+            "RELEASE_LIMITS",
+            "RELEASE_LOCATOR_LIMITS",
+            "createReleaseRegistry",
+            "evaluateGate",
+            "revalidateRelease",
+            "verifyRelease",
+            "verifyReleaseLocator"
+          ],
+          "admittedBy": [
+            "default",
+            "demo",
+            "testnet",
+            "localnet",
+            "solana-localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": [
+            "testnet"
+          ]
+        },
+        "packages/security/release-context.ts": {
+          "exports": [
+            "revalidateRelease"
+          ],
+          "admittedBy": [
+            "default",
+            "demo",
+            "testnet",
+            "localnet",
+            "solana-localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": [
+            "app",
+            "demo"
+          ]
+        },
+        "packages/security/update-view.ts": {
+          "exports": [],
+          "admittedBy": [
+            "default",
+            "demo",
+            "testnet",
+            "localnet",
+            "solana-localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": []
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/security/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/release-context.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/acceptance-gates.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/content-policy.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/crypto-inventory.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/release-locator.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/release-manifest.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/release-proof.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/release-update-http.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/release-update-store.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/src/release-update.ts": "default demo testnet localnet solana-localnet",
+        "packages/security/update-view.ts": "default demo testnet localnet solana-localnet"
+      }
+    },
+    {
+      "name": "stealth",
+      "classification": "optional",
+      "economicAuthority": false,
+      "importedByApp": [],
+      "internalDeps": [
+        "schemas"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": [
+          "port:commit",
+          "port:list",
+          "port:read"
+        ]
+      },
+      "ownerDecisions": [
+        "wireInteroperabilityApproved=false"
+      ],
+      "entrypoints": {
+        "packages/stealth/index.ts": {
+          "exports": [
+            "ANNOUNCEMENT_TOPIC0",
+            "createEncryptedComparisonStore",
+            "createOfflineStealth",
+            "decodeAnnouncement",
+            "parseMetadataHex"
+          ],
+          "admittedBy": [],
+          "workerOnly": [],
+          "importedByApp": []
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/stealth/index.ts": "",
+        "packages/stealth/src/announcer.ts": "",
+        "packages/stealth/src/math.ts": "",
+        "packages/stealth/src/pages.ts": "",
+        "packages/stealth/src/profiles.ts": "",
+        "packages/stealth/src/records.ts": "",
+        "packages/stealth/src/service.ts": "",
+        "packages/stealth/src/shared.ts": "",
+        "packages/stealth/src/store.ts": ""
+      }
+    },
+    {
+      "name": "storage",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [
+        "app",
+        "demo",
+        "localnet",
+        "solana-localnet"
+      ],
+      "internalDeps": [
+        "schemas"
+      ],
+      "flags": {
+        "network": [],
+        "signing": [],
+        "storage": [
+          "indexedDB",
+          "port:add",
+          "port:commit",
+          "port:compareAndSwap",
+          "port:list",
+          "port:readPersisted"
+        ]
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/storage/index.ts": {
+          "exports": [
+            "BackupError",
+            "EncryptedBackupService",
+            "EncryptedVaultService",
+            "InternalMigrationResealer",
+            "JournalNativeRetentionAuthority",
+            "MAX_IN_PLACE_CHANGES",
+            "MAX_MIGRATION_STEPS",
+            "MAX_RETENTION_DELETES",
+            "MigrationError",
+            "MigrationRegistry",
+            "RETENTION_REVIEW_AGE_MS",
+            "RecordMigrationService",
+            "RetentionService"
+          ],
+          "admittedBy": [
+            "default",
+            "demo",
+            "testnet",
+            "localnet",
+            "solana-localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": [
+            "app",
+            "demo",
+            "localnet",
+            "solana-localnet"
+          ]
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/storage/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/storage/src/backup-service.ts": "default demo testnet localnet solana-localnet",
+        "packages/storage/src/idb-vault-store.ts": "default demo testnet localnet solana-localnet",
+        "packages/storage/src/migration-service.ts": "default demo testnet localnet solana-localnet",
+        "packages/storage/src/recovery-slot.ts": "default demo testnet localnet solana-localnet",
+        "packages/storage/src/retention-service.ts": "default demo testnet localnet solana-localnet",
+        "packages/storage/src/vault-crypto.ts": "default demo testnet localnet solana-localnet",
+        "packages/storage/src/vault-service.ts": "default demo testnet localnet solana-localnet"
+      }
+    },
+    {
+      "name": "transport",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [],
+      "internalDeps": [
+        "schemas"
+      ],
+      "flags": {
+        "network": [
+          "fetch"
+        ],
+        "signing": [],
+        "storage": []
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/transport/index.ts": {
+          "exports": [
+            "MAX_TRANSPORT_OBSERVERS",
+            "MAX_TRANSPORT_PERMITS",
+            "MAX_UNSETTLED_TRANSPORT_OPERATIONS",
+            "SessionTransportPolicy",
+            "TRANSPORT_OPERATION_TIMEOUT_MS"
+          ],
+          "admittedBy": [
+            "default",
+            "demo",
+            "testnet",
+            "localnet",
+            "solana-localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": []
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/transport/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/transport/src/http-driver.ts": "default demo testnet localnet solana-localnet",
+        "packages/transport/src/policy.ts": "default demo testnet localnet solana-localnet"
+      }
+    },
+    {
+      "name": "wallet",
+      "classification": "core",
+      "economicAuthority": false,
+      "importedByApp": [
+        "localnet"
+      ],
+      "internalDeps": [
+        "domain",
+        "exchange",
+        "schemas"
+      ],
+      "flags": {
+        "network": [
+          "eth_accounts",
+          "eth_call",
+          "eth_chainId",
+          "eth_getBlockByNumber",
+          "eth_getCode",
+          "eth_getTransactionByHash",
+          "eth_getTransactionCount",
+          "eth_getTransactionReceipt",
+          "eth_requestAccounts",
+          "eth_sendTransaction",
+          "sendTransaction"
+        ],
+        "signing": [
+          "eth_sendTransaction",
+          "eth_signTypedData_v4",
+          "signPeerAcceptance",
+          "signTerms",
+          "signTransaction"
+        ],
+        "storage": [
+          "port:commit",
+          "port:read"
+        ]
+      },
+      "ownerDecisions": [],
+      "entrypoints": {
+        "packages/wallet/contract-acceptance.ts": {
+          "exports": [
+            "CONTRACT_ACCEPTANCE_LIMITS",
+            "createContractAcceptanceVerifier"
+          ],
+          "admittedBy": [],
+          "workerOnly": [],
+          "importedByApp": []
+        },
+        "packages/wallet/localnet.ts": {
+          "exports": [
+            "CandidatePeerReplayLedger",
+            "DOMAIN_TYPE",
+            "ERROR_SIGNATURES",
+            "EVENT_SIGNATURES",
+            "EvmEscrowError",
+            "EvmTermsError",
+            "EvmWalletAdapter",
+            "FUNCTION_SIGNATURES",
+            "MAX_PEER_ENVELOPE_BYTES",
+            "MAX_PEER_MESSAGE_LIFETIME_SECONDS",
+            "MAX_PEER_REPLAY_TERMS",
+            "MAX_PEER_REPLAY_TERMS_PER_AD",
+            "MAX_PEER_REPLAY_TERMS_PER_PEER",
+            "MAX_PEER_REPLAY_TOMBSTONES",
+            "MAX_PEER_TERMS_BYTES",
+            "NATIVE_PAYMENT_PREFLIGHT_LIMITS",
+            "PEER_ACCEPTANCE_FIELDS",
+            "PEER_ACCEPTANCE_TYPE",
+            "PEER_REPLAY_FORMAT",
+            "PEER_REPLAY_FORMAT_V2",
+            "PEER_REPLAY_PRIORITY_RESERVE",
+            "PEER_REPLAY_RECORD_ID",
+            "PEER_REPLAY_RETIRE_SKEW_SECONDS",
+            "RECEIVER_FUNCTION_SIGNATURES",
+            "TRADE_TERMS_TYPE",
+            "addressWord",
+            "approveAmountFor",
+            "buildChainObservation",
+            "buildErc20Approve",
+            "buildErc20BalanceOf",
+            "buildFundNative",
+            "buildFundToken",
+            "buildGetTrade",
+            "buildPendingWithdrawals",
+            "buildRefund",
+            "buildRelease",
+            "buildSetAccept",
+            "buildTradeIdOf",
+            "buildWithdraw",
+            "bytes32Word",
+            "createEip1193ChainReader",
+            "createEvmPaymentPreflight",
+            "createEvmPeerAcceptancePorts",
+            "createLocalnetWalletDiscovery",
+            "decodeEscrowLog",
+            "decodeEscrowRevert",
+            "decodeTrade",
+            "domainSeparator",
+            "eip712Digest",
+            "escrowCallFor",
+            "evmTermsFromReviewed",
+            "evmTermsHash",
+            "keccak256",
+            "parseCandidatePeerEnvelope",
+            "peerAcceptanceHash",
+            "peerAcceptanceTypedData",
+            "resolvePeerDomain",
+            "selectorOf",
+            "snapshotEvmDomain",
+            "snapshotEvmTerms",
+            "snapshotPeerAcceptance",
+            "stateFromLogs",
+            "stringWord",
+            "topicOf",
+            "tradeMatchesTerms",
+            "tradeTermsStructHash",
+            "uintWord",
+            "verifyCandidatePeerEnvelope",
+            "verifyEoaAcceptance",
+            "verifyEoaPeerAcceptance",
+            "verifyEoaSignature"
+          ],
+          "admittedBy": [
+            "localnet"
+          ],
+          "workerOnly": [],
+          "importedByApp": [
+            "localnet"
+          ]
+        }
+      },
+      "sourceAdmittedBy": {
+        "packages/wallet/contract-acceptance.ts": "default demo testnet localnet",
+        "packages/wallet/localnet.ts": "localnet",
+        "packages/wallet/src/discovery.ts": "localnet",
+        "packages/wallet/src/evm-adapter.ts": "localnet",
+        "packages/wallet/src/evm-agreement.ts": "default demo testnet",
+        "packages/wallet/src/evm-contract-acceptance.ts": "default demo testnet",
+        "packages/wallet/src/evm-escrow.ts": "localnet",
+        "packages/wallet/src/evm-execution.ts": "",
+        "packages/wallet/src/evm-payment-preflight.ts": "localnet",
+        "packages/wallet/src/evm-peer-acceptance.ts": "localnet",
+        "packages/wallet/src/evm-peer-envelope.ts": "localnet",
+        "packages/wallet/src/evm-peer-port.ts": "localnet",
+        "packages/wallet/src/evm-peer-replay.ts": "localnet",
+        "packages/wallet/src/evm-peer-verifier.ts": "localnet",
+        "packages/wallet/src/evm-submit.ts": "localnet",
+        "packages/wallet/src/evm-terms.ts": "localnet"
+      }
+    }
+  ]
+}

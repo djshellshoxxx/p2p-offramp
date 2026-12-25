@@ -1,0 +1,652 @@
+{
+  "format": "p2p-offramp/spec-traceability/v1",
+  "notice": "Inert map from the DEVELOPMENT_ROADMAP.md specification ids to code and tests. Nothing reads it at runtime. It records no review, approval, test run or release readiness.",
+  "definitions": {
+    "implemented": "Every clause of the spec has code and tests. No row uses it until that has been checked clause by clause.",
+    "partial": "Some of the spec has code and tests; the note names a known limit. Local or package code is not a released feature.",
+    "missing": "No code implements the spec.",
+    "out-of-scope": "Excluded from the approved scope.",
+    "unreachedSource": "Listed sources that no runtime import from the app entry script reaches, so they are unwired. A source not listed here may still be unused: an import through a package barrel is not a call.",
+    "localOnlySource": "Listed sources reached from the app entry script only through apps/web/src/localnet or apps/web/src/solana-localnet, so they are wired in local profiles only.",
+    "residual": "Known limits found by reading and probing the baseline commit. Not re-derived by the drift test, so later commits can make them stale."
+  },
+  "releaseEnabled": 0,
+  "baseline": "31e7ceb00f3c7325565de88b55d54c885222ecdd",
+  "rows": [
+    {
+      "id": "G01",
+      "specPath": "05_ADVANCED_PRIVACY_INFRASTRUCTURE/feature_5.11_key_management/module_5.11.1_key_lifecycle/spec-client-key-lifecycle.md",
+      "status": "partial",
+      "source": [
+        "packages/identity/src/identity-service.ts",
+        "packages/identity/src/noble-provider.ts",
+        "packages/schemas/src/identity.ts"
+      ],
+      "tests": [
+        "packages/identity/test/history-retention.test.mjs",
+        "packages/identity/test/identity.test.mjs",
+        "packages/identity/test/provider.test.mjs",
+        "packages/identity/test/schema.test.mjs"
+      ],
+      "unreachedSource": [],
+      "localOnlySource": [
+        "packages/identity/src/identity-service.ts",
+        "packages/identity/src/noble-provider.ts"
+      ],
+      "residual": "The app has no direct import of the identity package, so the key lifecycle service (idle lock, retirement) is not shown composed there."
+    },
+    {
+      "id": "G02",
+      "specPath": "05_ADVANCED_PRIVACY_INFRASTRUCTURE/feature_5.7_local_data_isolation/module_5.7.2_indexeddb_vault/spec-indexeddb-encrypted-records.md",
+      "status": "partial",
+      "source": [
+        "packages/schemas/src/vault.ts",
+        "packages/storage/src/idb-vault-store.ts",
+        "packages/storage/src/vault-crypto.ts",
+        "packages/storage/src/vault-service.ts"
+      ],
+      "tests": [
+        "packages/schemas/test/vault.test.mjs",
+        "packages/storage/test/idb-vault-store.test.mjs",
+        "packages/storage/test/vault-crypto.test.mjs",
+        "packages/storage/test/vault-service.test.mjs"
+      ],
+      "unreachedSource": [],
+      "localOnlySource": [],
+      "residual": "Process-kill qualification of ordinary commit, create and restore is not covered; section 7 asks for interrupted-commit restart tests."
+    },
+    {
+      "id": "G03",
+      "specPath": "05_ADVANCED_PRIVACY_INFRASTRUCTURE/feature_5.7_local_data_isolation/module_5.7.2_indexeddb_vault/spec-encrypted-backup-recovery.md",
+      "status": "partial",
+      "source": [
+        "packages/schemas/src/backup.ts",
+        "packages/storage/src/backup-service.ts",
+        "packages/storage/src/recovery-slot.ts"
+      ],
+      "tests": [
+        "packages/schemas/test/backup.test.mjs",
+        "packages/storage/test/backup-service.test.mjs",
+        "packages/storage/test/backup-verification.test.mjs"
+      ],
+      "unreachedSource": [],
+      "localOnlySource": [],
+      "residual": "After device loss a backup file can be authenticated only by restoring it. One incompatible trade record can block the whole restored profile."
+    },
+    {
+      "id": "G04",
+      "specPath": "05_ADVANCED_PRIVACY_INFRASTRUCTURE/feature_5.12_browser_security/module_5.12.1_content_boundary/spec-client-content-security-policy.md",
+      "status": "partial",
+      "source": [
+        "packages/security/src/content-policy.ts"
+      ],
+      "tests": [
+        "packages/security/test/content-policy.test.mjs"
+      ],
+      "unreachedSource": [
+        "packages/security/src/content-policy.ts"
+      ],
+      "localOnlySource": [],
+      "residual": "The artifact scan does not check the emitted offline CSP for the default, demo and testnet builds. The policy is applied by the build, not imported at runtime. Deployed response headers are unverified."
+    },
+    {
+      "id": "G05",
+      "specPath": "05_ADVANCED_PRIVACY_INFRASTRUCTURE/feature_5.1_network_privacy/module_5.1.2_transport_policy/spec-transport-policy-enforcement.md",
+      "status": "partial",
+      "source": [
+        "packages/schemas/src/transport.ts",
+        "packages/transport/src/http-driver.ts",
+        "packages/transport/src/policy.ts"
+      ],
+      "tests": [
+        "packages/schemas/test/transport.test.mjs",
+        "packages/transport/test/http-driver.test.mjs",
+        "packages/transport/test/policy.test.mjs"
+      ],
+      "unreachedSource": [
+        "packages/transport/src/http-driver.ts",
+        "packages/transport/src/policy.ts"
+      ],
+      "localOnlySource": [],
+      "residual": "No private-route adapter is qualified, so strict mode has nothing to allow. The app imports only transport types; the localnet build supplies its own relay route."
+    },
+    {
+      "id": "G06",
+      "specPath": "00_PLANNING_AND_THREAT_MODELING/feature_0.9_security_assurance/module_0.9.1_dependency_provenance/spec-cryptographic-dependency-policy.md",
+      "status": "partial",
+      "source": [
+        "packages/security/src/crypto-inventory.ts",
+        "security/crypto-inventory.json"
+      ],
+      "tests": [
+        "packages/security/test/crypto-inventory.test.mjs"
+      ],
+      "unreachedSource": [
+        "packages/security/src/crypto-inventory.ts",
+        "security/crypto-inventory.json"
+      ],
+      "localOnlySource": [],
+      "residual": "The inventory and its verifier exist. Most dependency reviews in the inventory are still pending."
+    },
+    {
+      "id": "G07",
+      "specPath": "00_PLANNING_AND_THREAT_MODELING/feature_0.4_architecture_planning/module_0.4.3_frontend_shell/spec-static-frontend-architecture.md",
+      "status": "partial",
+      "source": [
+        "apps/web/src/runtime/app-runtime.ts",
+        "apps/web/src/runtime/worker-endpoint.ts",
+        "apps/web/src/ui/routes.ts"
+      ],
+      "tests": [
+        "apps/web/test/app-runtime.test.mjs",
+        "apps/web/test/ui-routes.test.mjs",
+        "apps/web/test/worker-endpoint.test.mjs"
+      ],
+      "unreachedSource": [],
+      "localOnlySource": [],
+      "residual": "Nested-path and IPFS-style hosting, denied-storage and mobile matrices are not part of npm test."
+    },
+    {
+      "id": "G08",
+      "specPath": "00_PLANNING_AND_THREAT_MODELING/feature_0.4_architecture_planning/module_0.4.4_state_management/spec-client-state-authority.md",
+      "status": "partial",
+      "source": [
+        "packages/domain/src/authority.ts",
+        "packages/domain/src/journey-view.ts",
+        "packages/domain/src/trade-status.ts"
+      ],
+      "tests": [
+        "packages/domain/test/authority.test.mjs",
+        "packages/domain/test/journey-view.test.mjs",
+        "packages/domain/test/trade-status.test.mjs"
+      ],
+      "unreachedSource": [],
+      "localOnlySource": [
+        "packages/domain/src/authority.ts"
+      ],
+      "residual": "At this baseline one EVM intent that cannot be reconciled stops the refresh before any trade is observed, which can hide exits of other trades."
+    },
+    {
+      "id": "G09",
+      "specPath": "00_PLANNING_AND_THREAT_MODELING/feature_0.4_architecture_planning/module_0.4.4_state_management/spec-storage-schema-migrations.md",
+      "status": "partial",
+      "source": [
+        "packages/storage/src/migration-service.ts"
+      ],
+      "tests": [
+        "packages/storage/test/migration-service.test.mjs"
+      ],
+      "unreachedSource": [],
+      "localOnlySource": [],
+      "residual": "No application caller, because no version 2 record schema exists."
+    },
+    {
+      "id": "G10",
+      "specPath": "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.6_wallet_connectivity/module_1.6.1_provider_boundary/spec-wallet-provider-interface.md",
+      "status": "partial",
+      "source": [
+        "packages/chain-solana/src/wallet.ts",
+        "packages/wallet/src/discovery.ts",
+        "packages/wallet/src/evm-adapter.ts"
+      ],
+      "tests": [
+        "packages/chain-solana/test/wallet.test.mjs",
+        "packages/wallet/test/discovery.test.mjs",
+        "packages/wallet/test/evm-adapter.test.mjs",
+        "packages/wallet/test/localnet-discovery.test.mjs"
+      ],
+      "unreachedSource": [],
+      "localOnlySource": [
+        "packages/chain-solana/src/wallet.ts",
+        "packages/wallet/src/discovery.ts",
+        "packages/wallet/src/evm-adapter.ts"
+      ],
+      "residual": "Local profiles only. No browser, mobile or hardware provider compatibility matrix is recorded."
+    },
+    {
+      "id": "G11",
+      "specPath": "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.6_wallet_connectivity/module_1.6.2_rpc_registry/spec-chain-network-registry.md",
+      "status": "partial",
+      "source": [
+        "packages/domain/src/registry.ts",
+        "packages/schemas/src/registry.ts"
+      ],
+      "tests": [
+        "packages/domain/test/registry.test.mjs"
+      ],
+      "unreachedSource": [],
+      "localOnlySource": [],
+      "residual": "No signed release configures a network. The Solana local profile does not reject a public-cluster genesis labelled as local."
+    },
+    {
+      "id": "G12",
+      "specPath": "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.7_transaction_recovery/module_1.7.1_transaction_journal/spec-transaction-lifecycle-journal.md",
+      "status": "partial",
+      "source": [
+        "packages/chain-solana/src/journal.ts",
+        "packages/chain-solana/src/vaultjournal.ts",
+        "packages/domain/src/intent-journal.ts",
+        "packages/domain/src/tx-lifecycle.ts",
+        "packages/schemas/src/intent.ts"
+      ],
+      "tests": [
+        "packages/chain-solana/test/lifecycle.test.mjs",
+        "packages/chain-solana/test/vaultjournal.test.mjs",
+        "packages/domain/test/intent-journal.test.mjs",
+        "packages/domain/test/tx-lifecycle.test.mjs",
+        "packages/schemas/test/intent.test.mjs"
+      ],
+      "unreachedSource": [],
+      "localOnlySource": [
+        "packages/chain-solana/src/journal.ts",
+        "packages/chain-solana/src/vaultjournal.ts",
+        "packages/domain/src/intent-journal.ts",
+        "packages/domain/src/tx-lifecycle.ts"
+      ],
+      "residual": "A wallet speed-up made outside the journal can leave release and refund blocked. A sent Solana intent whose history the node has pruned stays open with no guidance."
+    },
+    {
+      "id": "G13",
+      "specPath": "00_PLANNING_AND_THREAT_MODELING/feature_0.4_architecture_planning/module_0.4.5_failure_contract/spec-typed-errors-and-retries.md",
+      "status": "partial",
+      "source": [
+        "packages/domain/src/errors.ts",
+        "packages/domain/src/read-retry.ts",
+        "packages/schemas/src/core.ts"
+      ],
+      "tests": [
+        "packages/domain/test/errors.test.mjs",
+        "packages/domain/test/read-retry.test.mjs",
+        "packages/schemas/test/core.test.mjs"
+      ],
+      "unreachedSource": [],
+      "localOnlySource": [
+        "packages/domain/src/read-retry.ts"
+      ],
+      "residual": "No specific gap is known, but the spec clauses have not been verified one by one."
+    },
+    {
+      "id": "G14",
+      "specPath": "00_PLANNING_AND_THREAT_MODELING/feature_0.4_architecture_planning/module_0.4.6_extension_contract/spec-optional-module-interface.md",
+      "status": "partial",
+      "source": [
+        "packages/extensions/src/manifest.ts",
+        "packages/extensions/src/registry.ts"
+      ],
+      "tests": [
+        "packages/extensions/test/registry.test.mjs"
+      ],
+      "unreachedSource": [
+        "packages/extensions/src/manifest.ts",
+        "packages/extensions/src/registry.ts"
+      ],
+      "localOnlySource": [],
+      "residual": "Unwired: the application does not import the registry, and no mapping to signed trade terms exists. That mapping is blocked on an owner decision."
+    },
+    {
+      "id": "G15",
+      "specPath": "00_PLANNING_AND_THREAT_MODELING/feature_0.3_system_integration/module_0.3.3_release_distribution/spec-ipfs-origin-and-update-policy.md",
+      "status": "partial",
+      "source": [
+        "packages/security/src/release-locator.ts",
+        "packages/security/src/release-manifest.ts",
+        "packages/security/src/release-update-http.ts",
+        "packages/security/src/release-update-store.ts",
+        "packages/security/src/release-update.ts"
+      ],
+      "tests": [
+        "packages/security/test/release-locator.test.mjs",
+        "packages/security/test/release-manifest.test.mjs",
+        "packages/security/test/release-update-http-encoding.test.mjs",
+        "packages/security/test/release-update-store.test.mjs",
+        "packages/security/test/release-update.test.mjs"
+      ],
+      "unreachedSource": [
+        "packages/security/src/release-update-http.ts",
+        "packages/security/src/release-update-store.ts",
+        "packages/security/src/release-update.ts"
+      ],
+      "localOnlySource": [],
+      "residual": "No signed release or pinned trust root exists (owner decision). The app imports no update runtime. IPFS publication and two-origin evidence are not recorded."
+    },
+    {
+      "id": "G16",
+      "specPath": "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.8_trade_coordination/module_1.8.1_trade_terms/spec-signed-trade-terms.md",
+      "status": "partial",
+      "source": [
+        "packages/chain-solana/src/acceptance.ts",
+        "packages/chain-solana/src/offchain.ts",
+        "packages/domain/src/terms-review.ts",
+        "packages/domain/src/trade-terms.ts",
+        "packages/wallet/src/evm-peer-acceptance.ts",
+        "packages/wallet/src/evm-terms.ts"
+      ],
+      "tests": [
+        "packages/chain-solana/test/acceptance.test.mjs",
+        "packages/chain-solana/test/offchain.test.mjs",
+        "packages/domain/test/terms-review.test.mjs",
+        "packages/domain/test/trade-terms.test.mjs",
+        "packages/wallet/test/evm-peer-acceptance.test.mjs",
+        "packages/wallet/test/evm-terms.test.mjs"
+      ],
+      "unreachedSource": [
+        "packages/chain-solana/src/acceptance.ts",
+        "packages/chain-solana/src/offchain.ts"
+      ],
+      "localOnlySource": [
+        "packages/wallet/src/evm-peer-acceptance.ts",
+        "packages/wallet/src/evm-terms.ts"
+      ],
+      "residual": "Solana bilateral acceptance is verify-only code that no facade exports. Core funding refuses any non-empty capability list."
+    },
+    {
+      "id": "G17",
+      "specPath": "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.1_multichain_escrow/module_1.1.3_basic_settlement/spec-manual-settlement-risk-policy.md",
+      "status": "partial",
+      "source": [
+        "apps/web/src/localnet/controller.ts",
+        "apps/web/src/solana-localnet/manual-risk.ts"
+      ],
+      "tests": [
+        "apps/web/test/localnet-manual-risk.test.mjs",
+        "apps/web/test/solana-localnet-manual-risk.test.mjs"
+      ],
+      "unreachedSource": [],
+      "localOnlySource": [
+        "apps/web/src/localnet/controller.ts",
+        "apps/web/src/solana-localnet/manual-risk.ts"
+      ],
+      "residual": "Consent is wired in the two local profiles only. Guidance after the fiat payment is thin."
+    },
+    {
+      "id": "G18",
+      "specPath": "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.1_multichain_escrow/module_1.1.3_basic_settlement/spec-escrow-deadline-preflight.md",
+      "status": "partial",
+      "source": [
+        "apps/web/src/localnet/payment.ts",
+        "packages/domain/src/payment-preflight.ts",
+        "packages/wallet/src/evm-payment-preflight.ts"
+      ],
+      "tests": [
+        "apps/web/test/localnet-payment.test.mjs",
+        "packages/domain/test/payment-preflight.test.mjs",
+        "packages/wallet/test/evm-payment-preflight.test.mjs"
+      ],
+      "unreachedSource": [
+        "packages/domain/src/payment-preflight.ts"
+      ],
+      "localOnlySource": [
+        "apps/web/src/localnet/payment.ts",
+        "packages/wallet/src/evm-payment-preflight.ts"
+      ],
+      "residual": "Local profiles only. The payment instructions show no pay-by time. An expiry during send preflight can still record a send marker for a prompt that was never shown. The app does not import the domain preflight module."
+    },
+    {
+      "id": "G19",
+      "specPath": "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.4_order_discovery/module_1.4.2_discovery_policy/spec-orderbook-visibility-and-expiry.md",
+      "status": "partial",
+      "source": [
+        "packages/exchange/src/exchange.ts",
+        "packages/relay/src/ad.ts",
+        "packages/relay/src/advertisement.ts"
+      ],
+      "tests": [
+        "packages/exchange/test/exchange.test.mjs",
+        "packages/relay/test/ad.test.mjs",
+        "packages/relay/test/advertisement.test.mjs"
+      ],
+      "unreachedSource": [
+        "packages/relay/src/advertisement.ts"
+      ],
+      "localOnlySource": [
+        "packages/exchange/src/exchange.ts",
+        "packages/relay/src/ad.ts"
+      ],
+      "residual": "Local profiles only. Invite-only mode and UI preview are pending per the spec header. A buyer can still sign acceptance of a withdrawn listing."
+    },
+    {
+      "id": "G20",
+      "specPath": "05_ADVANCED_PRIVACY_INFRASTRUCTURE/feature_5.3_encrypted_messaging/module_5.3.2_private_chat/spec-nip17-trade-chat.md",
+      "status": "partial",
+      "source": [
+        "packages/messaging/src/durable-chat.ts",
+        "packages/messaging/src/envelope.ts",
+        "packages/nostr-crypto/src/nip17.ts",
+        "packages/nostr-crypto/src/nip44.ts",
+        "packages/nostr-crypto/src/nip59.ts"
+      ],
+      "tests": [
+        "packages/messaging/test/durable-chat.test.mjs",
+        "packages/messaging/test/envelope.test.mjs",
+        "packages/nostr-crypto/test/nip17.test.mjs",
+        "packages/nostr-crypto/test/nip44.test.mjs",
+        "packages/nostr-crypto/test/nip59.test.mjs"
+      ],
+      "unreachedSource": [],
+      "localOnlySource": [
+        "packages/messaging/src/durable-chat.ts",
+        "packages/messaging/src/envelope.ts",
+        "packages/nostr-crypto/src/nip17.ts",
+        "packages/nostr-crypto/src/nip44.ts",
+        "packages/nostr-crypto/src/nip59.ts"
+      ],
+      "residual": "Local profiles only. Inbound wraps can be dropped without notice and there is no delivery state or resend. No independent cryptographic review is recorded."
+    },
+    {
+      "id": "G21",
+      "specPath": "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.4_order_discovery/module_1.4.3_relay_resilience/spec-relay-failover-and-abuse-limits.md",
+      "status": "partial",
+      "source": [
+        "packages/relay/src/nip01.ts",
+        "packages/relay/src/pool.ts"
+      ],
+      "tests": [
+        "packages/relay/test/pool-subscriptions.test.mjs",
+        "packages/relay/test/pool-url-binding.test.mjs",
+        "packages/relay/test/pool.test.mjs"
+      ],
+      "unreachedSource": [],
+      "localOnlySource": [
+        "packages/relay/src/nip01.ts",
+        "packages/relay/src/pool.ts"
+      ],
+      "residual": "Local profiles only. Stored history beyond the subscription burst can be dropped. Evidence uses local fake or loopback relays, not real networks."
+    },
+    {
+      "id": "G22",
+      "specPath": "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.9_trade_interface/module_1.9.1_trade_journey/spec-mvp-trade-user-journey.md",
+      "status": "partial",
+      "source": [
+        "apps/web/src/localnet/controller.ts",
+        "apps/web/src/solana-localnet/controller.ts",
+        "packages/domain/src/journey-view.ts"
+      ],
+      "tests": [
+        "apps/web/test/localnet-resumption.test.mjs",
+        "apps/web/test/solana-localnet-controller.test.mjs",
+        "packages/domain/test/journey-view.test.mjs"
+      ],
+      "unreachedSource": [],
+      "localOnlySource": [
+        "apps/web/src/localnet/controller.ts",
+        "apps/web/src/solana-localnet/controller.ts"
+      ],
+      "residual": "Local profiles only. A deferred EVM payout has no browser action. Solana SPL browser funding is not implemented in the local profile."
+    },
+    {
+      "id": "G23",
+      "specPath": "05_ADVANCED_PRIVACY_INFRASTRUCTURE/feature_5.10_security_modes/module_5.10.2_privacy_indicators/spec-ui-privacy-status-indicators.md",
+      "status": "partial",
+      "source": [
+        "apps/web/src/ui/PrivacyStatusPanel.tsx",
+        "packages/domain/src/privacy-view.ts"
+      ],
+      "tests": [
+        "apps/web/test/privacy-status-panel.render.test.mjs",
+        "packages/domain/test/privacy-view.test.mjs"
+      ],
+      "unreachedSource": [],
+      "localOnlySource": [],
+      "residual": "A bounded local display reader; broader integration is pending per the spec header. Configuration shown is not a routing guarantee."
+    },
+    {
+      "id": "G24",
+      "specPath": "00_PLANNING_AND_THREAT_MODELING/feature_0.10_quality_assurance/module_0.10.1_mvp_validation/spec-mvp-end-to-end-test-matrix.md",
+      "status": "partial",
+      "source": [
+        "packages/security/src/acceptance-gates.ts",
+        "scripts/acceptance-report.mjs"
+      ],
+      "tests": [
+        "packages/security/test/acceptance-gates.test.mjs",
+        "scripts/tests/acceptance-entry.test.mjs"
+      ],
+      "unreachedSource": [
+        "scripts/acceptance-report.mjs"
+      ],
+      "localOnlySource": [],
+      "residual": "Gate tooling only. The end-to-end matrix with real wallets and a test network has not been run."
+    },
+    {
+      "id": "G25",
+      "specPath": "00_PLANNING_AND_THREAT_MODELING/feature_0.3_system_integration/module_0.3.4_deployment_runbook/spec-mvp-deployment-and-rollback.md",
+      "status": "partial",
+      "source": [
+        "scripts/sepolia/lib.mjs",
+        "scripts/sepolia/record-deployment.mjs"
+      ],
+      "tests": [
+        "scripts/tests/deployment-record.test.mjs"
+      ],
+      "unreachedSource": [
+        "scripts/sepolia/lib.mjs",
+        "scripts/sepolia/record-deployment.mjs"
+      ],
+      "localOnlySource": [],
+      "residual": "Tooling and runbook only. No test-network deployment, signed release or recovery rehearsal is recorded; those are owner actions."
+    },
+    {
+      "id": "G26",
+      "specPath": "00_PLANNING_AND_THREAT_MODELING/feature_0.11_operations/module_0.11.1_privacy_operations/spec-incident-response-and-redacted-diagnostics.md",
+      "status": "partial",
+      "source": [
+        "packages/diagnostics/src/diagnostics.ts"
+      ],
+      "tests": [
+        "packages/diagnostics/test/diagnostics.test.mjs"
+      ],
+      "unreachedSource": [],
+      "localOnlySource": [],
+      "residual": "Nothing in the app records events, so an export has nothing to show. No incident drill or contact channel is recorded."
+    },
+    {
+      "id": "G27",
+      "specPath": "05_ADVANCED_PRIVACY_INFRASTRUCTURE/feature_5.2_financial_privacy/module_5.2.2_stealth_trade_binding/spec-stealth-recipient-trade-binding.md",
+      "status": "missing",
+      "source": [],
+      "tests": [],
+      "unreachedSource": [],
+      "localOnlySource": [],
+      "residual": "No code binds a stealth recipient into signed trade terms. packages/stealth is an optional offline math comparison."
+    },
+    {
+      "id": "G28",
+      "specPath": "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.3_zk_reputation/module_1.3.3_reputation_portability/spec-reputation-proof-consumption.md",
+      "status": "missing",
+      "source": [],
+      "tests": [],
+      "unreachedSource": [],
+      "localOnlySource": [],
+      "residual": "No reputation proof consumption or order eligibility code. Later phase, not started."
+    },
+    {
+      "id": "G29",
+      "specPath": "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.2_zktls_fiat_verification/module_1.2.3_proof_jobs/spec-proof-job-resource-budget.md",
+      "status": "partial",
+      "source": [
+        "packages/proof-jobs/src/budget.ts",
+        "packages/proof-jobs/src/protocol.ts",
+        "packages/proof-jobs/src/supervisor.ts"
+      ],
+      "tests": [
+        "packages/proof-jobs/test/protocol.test.mjs",
+        "packages/proof-jobs/test/supervisor.test.mjs"
+      ],
+      "unreachedSource": [
+        "packages/proof-jobs/src/budget.ts",
+        "packages/proof-jobs/src/protocol.ts",
+        "packages/proof-jobs/src/supervisor.ts"
+      ],
+      "localOnlySource": [],
+      "residual": "Optional and unwired. No proof provider is registered, so every request is unsupported."
+    },
+    {
+      "id": "G30",
+      "specPath": "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.2_zktls_fiat_verification/module_1.2.4_evidence_policy/spec-fiat-proof-settlement-policy.md",
+      "status": "missing",
+      "source": [],
+      "tests": [],
+      "unreachedSource": [],
+      "localOnlySource": [],
+      "residual": "No evidence states or settlement policy. No proof, message or screenshot is treated as payment; packages/proof-inputs only parses data shapes."
+    },
+    {
+      "id": "G31",
+      "specPath": "02_SMART_MEETUP_GEOLOCATION_ENGINE/feature_2.7_consent_management/module_2.7.1_location_permissions/spec-location-consent-lifecycle.md",
+      "status": "partial",
+      "source": [
+        "packages/meetup/src/consent.ts"
+      ],
+      "tests": [
+        "packages/meetup/test/primitives.test.mjs"
+      ],
+      "unreachedSource": [
+        "packages/meetup/src/consent.ts"
+      ],
+      "localOnlySource": [],
+      "residual": "Optional and unwired reference code; browser geolocation behaviour is not qualified."
+    },
+    {
+      "id": "G32",
+      "specPath": "03_CASH_IN_TRANSIT_BLIND_COURIERS/feature_3.7_coordination_recovery/module_3.7.1_custody_timeouts/spec-physical-handoff-failure-policy.md",
+      "status": "partial",
+      "source": [
+        "packages/courier/src/custody.ts"
+      ],
+      "tests": [
+        "packages/courier/test/custody.test.mjs"
+      ],
+      "unreachedSource": [
+        "packages/courier/src/custody.ts"
+      ],
+      "localOnlySource": [],
+      "residual": "Optional and unwired local model. It gives no authority over escrow and no cash guarantee."
+    },
+    {
+      "id": "G33",
+      "specPath": "04_WEB3_DISPUTE_ARBITERS/feature_4.7_protocol_integration/module_4.7.1_arbitration_opt_in/spec-arbitration-version-binding.md",
+      "status": "missing",
+      "source": [],
+      "tests": [],
+      "unreachedSource": [],
+      "localOnlySource": [],
+      "residual": "No arbitration contracts or version binding with basic escrow; new contracts need an owner decision. packages/arbitration is diagnostic calculation only."
+    },
+    {
+      "id": "G34",
+      "specPath": "04_WEB3_DISPUTE_ARBITERS/feature_4.7_protocol_integration/module_4.7.2_arbitration_liveness/spec-arbitration-outage-and-finality.md",
+      "status": "partial",
+      "source": [
+        "packages/arbitration/src/clock.ts"
+      ],
+      "tests": [
+        "packages/arbitration/test/reference.test.mjs"
+      ],
+      "unreachedSource": [
+        "packages/arbitration/src/clock.ts"
+      ],
+      "localOnlySource": [],
+      "residual": "Optional offline stage clock only. No contracts, randomness service or settlement recovery. New contracts need an owner decision."
+    }
+  ]
+}
