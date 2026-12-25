@@ -301,3 +301,248 @@ test('SettlementReceipt wires deferred-payout reconciliation separating fee, tra
   assert.match(withdrawnHtml, /third-party caller/);
   assert.match(withdrawnHtml, /2500 base units from other trades/);
 });
+
+test('SolanaLocalnetRoot renders all 7 explicit fund-state badges for proposals and escrows without altering action gating', async t => {
+  const { mounted, nodes, words, TRADE, proposalView } = await import('./solana-funding-flow-ui-support.mjs');
+  const section = (ui, attr, value) => nodes(ui.render(), n => n.type === 'section' && n.props[attr] === value)[0];
+  const badgeOf = card => {
+    const el = nodes(card, n => n.props?.['data-testid'] === 'solana-fund-status')[0];
+    assert.ok(el, 'expected solana-fund-status badge');
+    return { state: el.props['data-fund-state'], text: words(el) };
+  };
+
+  // 1. Uncommitted (saved proposal, absent on chain, wallet not connected)
+  const ui = await mounted(t, { state: 'absent', walletConnected: false, manualRiskAcknowledged: true });
+  let badge = badgeOf(section(ui, 'data-proposal-id', proposalView.id));
+  assert.equal(badge.state, 'uncommitted');
+  assert.match(badge.text, /^Fund status: Uncommitted\./);
+
+  // 2. Awaiting funding (saved proposal, absent on chain, risks acknowledged & wallet connected)
+  ui.changeProposal({ walletConnected: true, manualRiskAcknowledged: true, state: 'absent', intents: [] });
+  badge = badgeOf(section(ui, 'data-proposal-id', proposalView.id));
+  assert.equal(badge.state, 'awaiting-funding');
+  assert.match(badge.text, /^Fund status: Awaiting funding\./);
+
+  // 3. Awaiting confirmation (proposal funding tx sent)
+  ui.changeProposal({ intents: [{ id: 'f1', action: 'fund', state: 'sent', signature: 'sig-fund-1', replacementOf: null }] });
+  badge = badgeOf(section(ui, 'data-proposal-id', proposalView.id));
+  assert.equal(badge.state, 'awaiting-confirmation');
+  assert.match(badge.text, /^Fund status: Awaiting confirmation\./);
+
+  // 4. Locked (funded escrow)
+  badge = badgeOf(section(ui, 'data-trade-id', TRADE));
+  assert.equal(badge.state, 'locked');
+  assert.match(badge.text, /^Fund status: Locked\./);
+
+  // 5. Awaiting confirmation on escrow settlement (sent release tx)
+  ui.changeTrade({ state: 'funded', intents: [{ id: 'r1', action: 'release', state: 'sent', signature: 'sig-rel-1', canRebuild: false }] });
+  badge = badgeOf(section(ui, 'data-trade-id', TRADE));
+  assert.equal(badge.state, 'awaiting-confirmation');
+  assert.match(badge.text, /^Fund status: Awaiting confirmation\./);
+
+  // 6. Released (both pending separate payout and paid out)
+  ui.changeTrade({ state: 'released', paidOut: false, intents: [{ id: 'r1', action: 'release', state: 'finalized', signature: 'sig-rel-1', canRebuild: false }] });
+  badge = badgeOf(section(ui, 'data-trade-id', TRADE));
+  assert.equal(badge.state, 'released');
+  assert.match(badge.text, /^Fund status: Released\./);
+  assert.match(badge.text, /separate payout completes/);
+
+  ui.changeTrade({ state: 'released', paidOut: true });
+  badge = badgeOf(section(ui, 'data-trade-id', TRADE));
+  assert.equal(badge.state, 'released');
+  assert.match(badge.text, /paid out to the fixed recipient/);
+
+  // 7. Refunded (pending separate payout and paid out)
+  ui.changeTrade({ state: 'refunded', paidOut: false });
+  badge = badgeOf(section(ui, 'data-trade-id', TRADE));
+  assert.equal(badge.state, 'refunded');
+  assert.match(badge.text, /^Fund status: Refunded\./);
+  assert.match(badge.text, /separate payout completes/);
+
+  ui.changeTrade({ state: 'refunded', paidOut: true });
+  badge = badgeOf(section(ui, 'data-trade-id', TRADE));
+  assert.equal(badge.state, 'refunded');
+  assert.match(badge.text, /paid out to the original seller/);
+
+  // 8. Unresolved (unknown intent, expired history diagnostic, or unverified read)
+  ui.changeTrade({
+    state: 'funded',
+    paidOut: false,
+    intents: [{ id: 'u1', action: 'release', state: 'unknown', signature: 'sig-unk-1', canRebuild: false }],
+  });
+  badge = badgeOf(section(ui, 'data-trade-id', TRADE));
+  assert.equal(badge.state, 'unresolved');
+  assert.match(badge.text, /^Fund status: Unresolved\./);
+
+  ui.changeTrade({ state: 'unverified', intents: [] });
+  badge = badgeOf(section(ui, 'data-trade-id', TRADE));
+  assert.equal(badge.state, 'unresolved');
+});
+
+test('SolanaLocalnetRoot copy-with-fallback works for trade ID, escrow PDA, and tx signature with clipboard and fallback paths', async t => {
+  const { setImmediate: turn } = await import('node:timers/promises');
+  const { readFile } = await import('node:fs/promises');
+  const { runInNewContext } = await import('node:vm');
+  const { transformWithOxc } = await import('vite');
+  const { mounted, nodes, words, TRADE, PROFILE, proposalView } = await import('./solana-funding-flow-ui-support.mjs');
+
+  const section = (ui, attr, value) => nodes(ui.render(), n => n.type === 'section' && n.props[attr] === value)[0];
+  const findButton = (root, label) => nodes(root, n => n.type === 'button' && words(n) === label)[0];
+
+  // Fallback path (VM harness has no navigator.clipboard): trade ID, escrow PDA, and tx signature
+  const ui = await mounted(
+    t,
+    {},
+    {
+      watchOnly: true,
+      trade: {
+        intents: [{ id: 'sig-intent', action: 'release', state: 'finalized', signature: '5SolanaTxSigFixture111', canRebuild: false }],
+      },
+    },
+  );
+  const callsBefore = ui.calls.length;
+  const tradeCard = () => section(ui, 'data-trade-id', TRADE);
+
+  for (const [label, expectedValue] of [
+    ['Copy trade ID', TRADE],
+    ['Copy escrow PDA', 'public-escrow'],
+    ['Copy signature', '5SolanaTxSigFixture111'],
+  ]) {
+    const btn = findButton(tradeCard(), label);
+    assert.ok(btn, `missing ${label} button`);
+    btn.props.onClick();
+    await turn();
+    const status = nodes(tradeCard(), n => n.props?.['data-testid'] === 'solana-copy-status')[0];
+    assert.ok(status, `missing copy status after clicking ${label}`);
+    assert.equal(status.props.role, 'status');
+    assert.equal(status.props['data-copy-status'], 'fallback');
+    assert.match(words(status), /Clipboard unavailable/);
+    assert.ok(words(status).includes(expectedValue));
+  }
+  // Never calls Worker/wallet commands and never renders any <input> in watch-only mode
+  assert.equal(ui.calls.length, callsBefore);
+  assert.equal(nodes(ui.render(), n => n.type === 'input').length, 0);
+
+  // Locking clears copy feedback so values do not persist across locked/other profiles
+  ui.button('Lock profile').props.onClick();
+  await turn();
+  assert.equal(nodes(ui.render(), n => n.props?.['data-testid'] === 'solana-copy-status').length, 0);
+
+  // Clipboard success + rejection paths using navigator.clipboard.writeText
+  const source = await readFile(new URL('../src/solana-localnet/SolanaLocalnetRoot.tsx', import.meta.url), 'utf8');
+  const body = source.slice(source.indexOf('function download')).replace('export function SolanaLocalnetRoot', 'function SolanaLocalnetRoot');
+  const emitted = (await transformWithOxc(body, 'SolanaLocalnetRoot.tsx', { lang: 'tsx', jsx: { runtime: 'classic', pragma: 'jsx' } })).code;
+  const copied = [];
+  let rejectNext = false;
+  const states = [], refs = [], effects = [];
+  let stateAt = 0, refAt = 0, effectAt = 0;
+  const snapshot = {
+    version: 1,
+    phase: 'ready',
+    profileIds: [PROFILE],
+    profileId: PROFILE,
+    wallet: null,
+    review: null,
+    migrationReview: null,
+    error: null,
+    proposals: [{ ...proposalView, bindingStatus: 'available', recoveryRetained: false, escrowConflict: false, state: 'absent', walletConnected: false }],
+    tradeCapacity: { used: 1, limit: 8 },
+    trades: [{
+      id: TRADE,
+      manualRiskAcknowledged: true,
+      role: 'seller',
+      seller: 's',
+      buyer: 'b',
+      amountBaseUnits: '100',
+      deadlineSeconds: '2000',
+      escrow: 'pda-address-1',
+      networkId: 'local',
+      genesisHash: 'gen',
+      walletChain: 'solana:localnet',
+      state: 'funded',
+      paidOut: false,
+      chainTimeSeconds: '1000',
+      restored: false,
+      journalVersion: 1,
+      intents: [{ id: 'i1', action: 'release', state: 'finalized', signature: 'sig-ok-1', canRebuild: false }],
+      payoutBlockedBy: [],
+      rentTopUpLamports: null,
+      payoutRecipientBlock: null,
+      canRelease: false,
+      canRefund: false,
+      canPayout: false,
+      exitReasons: { release: 'open', refund: 'before-deadline', payout: 'not-terminal' },
+      releaseMarginSeconds: '300',
+    }],
+  };
+  const client = {
+    exportOnly: false,
+    watchOnly: true,
+    snapshot: () => snapshot,
+    subscribe: fn => { fn(snapshot); return () => {}; },
+    dispose() {},
+    request: async () => ({ ok: true, snapshot }),
+  };
+  const ctx = {
+    useState(initial) { const at = stateAt++; if (!(at in states)) states[at] = initial; return [states[at], v => { states[at] = typeof v === 'function' ? v(states[at]) : v; }]; },
+    useRef(initial) { const at = refAt++; return refs[at] ??= { current: initial }; },
+    useEffect(cb, deps) { const at = effectAt++; effects[at] ??= { cb, deps, ran: false }; },
+    useCallback: fn => fn,
+    navigator: {
+      clipboard: {
+        async writeText(val) {
+          if (rejectNext) throw new Error('denied');
+          copied.push(val);
+        },
+      },
+    },
+    LOCAL_RESTORE_UNCERTAIN: '',
+    localRestoreRefusal: () => null,
+    MAX_BACKUP_BYTES: 12 * 1024 * 1024,
+    Uint8Array,
+    TextEncoder,
+    Blob,
+    document: Object.assign(new EventTarget(), { hidden: false, createElement: () => ({ click() {} }) }),
+    URL: { createObjectURL: () => '', revokeObjectURL() {} },
+    setTimeout() {},
+    Date,
+    setInterval: () => 1,
+    clearInterval() {},
+    SOLANA_LOCALNET_BANNER: 'Local test',
+    __P2P_SOLANA_LOCALNET_CONFIG__: {},
+    parseSolanaLocalnetConfig: async () => ({}),
+    createSolanaRecoveryClient: () => client,
+    discoverSolanaWallets: fn => { fn([]); return () => {}; },
+    LocalBackupVerification: 'verify-backup',
+    LockedBackup: 'locked-backup',
+    React: { Fragment: 'fragment' },
+    jsx: (type, props, ...children) => ({ type, props: { ...props, children } }),
+  };
+  runInNewContext(`${emitted}\nglobalThis.Root = SolanaLocalnetRoot;`, ctx);
+  const render = () => {
+    stateAt = refAt = effectAt = 0;
+    const root = ctx.Root();
+    for (const e of effects) if (!e.ran) { e.ran = true; e.cb(); }
+    return root;
+  };
+  findButton(render(), 'Open watch-only without a wallet').props.onClick();
+  await turn();
+
+  const card = () => nodes(render(), n => n.type === 'section' && n.props['data-trade-id'] === TRADE)[0];
+  findButton(card(), 'Copy escrow PDA').props.onClick();
+  await turn();
+  assert.deepEqual(copied, ['pda-address-1']);
+  let status = nodes(card(), n => n.props?.['data-testid'] === 'solana-copy-status')[0];
+  assert.equal(status.props['data-copy-status'], 'copied');
+  assert.match(words(status), /Copied escrow PDA: pda-address-1/);
+
+  // Clipboard rejection falls back cleanly without throwing or raising an alert
+  rejectNext = true;
+  findButton(card(), 'Copy signature').props.onClick();
+  await turn();
+  status = nodes(card(), n => n.props?.['data-testid'] === 'solana-copy-status')[0];
+  assert.equal(status.props['data-copy-status'], 'fallback');
+  assert.match(words(status), /Clipboard unavailable\. Copy transaction signature manually: sig-ok-1/);
+  assert.equal(nodes(render(), n => n.props?.role === 'alert').length, 0);
+});
+
