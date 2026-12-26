@@ -423,3 +423,18 @@ test('analyzeChanged retains per-file behavioral fallbacks alongside direct test
   assert.equal(mixed.verificationCommands.filter(command => command === 'npm run typecheck').length, 1);
   assert.equal(mixed.verificationCommands.filter(command => command === 'npm run check:boundaries').length, 1);
 });
+
+test('D8 Tier B guidance retains named automated review and answered findings', () => {
+  const result = classifyChangesTier(['apps/web/src/ui/App.tsx']);
+  assert.equal(result.tier, 'Tier B');
+  assert.match(result.approvalHint, /CodeRabbit or Qodo/);
+  assert.match(result.approvalHint, /findings answered in the PR/);
+  assert.match(result.approvalHint, /independent review with 0 open High\/Medium/);
+  const mixed = classifyChangesTier(['agents.md', 'apps/web/src/ui/App.tsx']);
+  assert.equal(mixed.tier, 'Tier B');
+  assert.equal(mixed.approvalHint, result.approvalHint);
+  const escalated = classifyChangesTier(['packages/schemas/src/registry.ts', 'apps/web/src/ui/App.tsx']);
+  assert.equal(escalated.tier, 'Tier C');
+  assert.match(escalated.approvalHint, /Written owner approval/);
+  assert.equal(classifyChangesTier(['agents.md']).tier, 'Tier A');
+});
