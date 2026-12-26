@@ -444,8 +444,10 @@ test('mounted SolanaLocalnetRoot renders Review separate payout enabled immediat
       await createdClient.promise;
       await flush();
 
-      const passInput = find(find(render(), n => n.type === 'label' && words(n).startsWith('Profile passphrase')), n => n.type === 'input');
-      passInput.props.onChange({ target: { value: PASS } });
+      // Create has its own passphrase and a confirm field, apart from the unlock passphrase.
+      for (const label of ['Passphrase for the new profile', 'Confirm passphrase for the new profile']) {
+        find(find(render(), n => n.type === 'label' && words(n).startsWith(label)), n => n.type === 'input').props.onChange({ target: { value: PASS } });
+      }
       button('Create recovery profile').props.onClick();
       success(await flush());
 

@@ -5,6 +5,14 @@ This is the one living ledger for branch and PR consolidation. It supersedes the
 Regenerate the table with `python3 scripts/consolidation/branch-ledger.py <candidate> out.json out.md` on a full,
 unshallowed fetch. The script is read-only.
 
+## Pinned historical references
+
+These are dated records at exact donor commits. They are provenance, not current state, and their numbers must not be read as current.
+
+- **#306 restart mapping.** [`docs/handoffs/RESTART.md` at `2055a692`](https://github.com/djshellshoxxx/p2p-offramp/blob/2055a6921c72c482642a8e84d2f7a1590e529546/docs/handoffs/RESTART.md) (blob `28536ac5`) maps each split-stack donor (#40, #42, #43, #45, #46, #48) to its area on 9 December, from `main` `05644f3`.
+- **#176 consolidation records.** Three dated files exist only at [`25edde7b`](https://github.com/djshellshoxxx/p2p-offramp/commit/25edde7b6f9c93c22157fbf97bd2f7e48f3dec59) and return 404 on `main` and on the integration candidate: [`BRANCH-INVENTORY.md`](https://github.com/djshellshoxxx/p2p-offramp/blob/25edde7b6f9c93c22157fbf97bd2f7e48f3dec59/docs/consolidation/BRANCH-INVENTORY.md) (blob `2e353268`), [`FEATURE-COMPLETION.md`](https://github.com/djshellshoxxx/p2p-offramp/blob/25edde7b6f9c93c22157fbf97bd2f7e48f3dec59/docs/consolidation/FEATURE-COMPLETION.md) (blob `1ecbe0b6`) and [`evidence/README.md`](https://github.com/djshellshoxxx/p2p-offramp/blob/25edde7b6f9c93c22157fbf97bd2f7e48f3dec59/docs/consolidation/evidence/README.md) (blob `b4af26b5`). #176 changed 78 paths and not all of them are reconciled, so it stays open and is not equivalent to this ledger.
+- **#142 retirement scripts.** [#142 at `d8c56d7d`](https://github.com/djshellshoxxx/p2p-offramp/commit/d8c56d7ddc44661f4fd86c8db6dff411d9e10d10) includes branch-retirement scripts and deletion instructions. They are outside current owner authority and are not executed or integrated here.
+
 ## Consolidation snapshot from 9 December 2026 UTC
 
 [PR #312 at `60105cfb`](https://github.com/djshellshoxxx/p2p-offramp/commit/60105cfba455552648be0e78ac5e251ed76251fe) recorded the following queue, checks and decisions for `main` at

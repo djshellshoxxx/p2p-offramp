@@ -1,17 +1,21 @@
 /** One local trade owner per Worker. Canonical receipts and all native intents remain in the encrypted vault. */
 import { TermsError } from '../../../../packages/domain/index.ts';
-import { EncryptedVaultService, EncryptedBackupService, type VaultStore } from '../../../../packages/storage/index.ts';
+import { BackupError, EncryptedVaultService, EncryptedBackupService, type VaultStore } from '../../../../packages/storage/index.ts';
 import { decodeBase64url, encodeBase64url, parseStrictJsonBytes, parseBackupVerificationReceipt, ValidationError, type BackupVerificationReceipt, type PrivateRecordV1, type TradeBinding, type VaultSession, type VaultSessionLease } from '../../../../packages/schemas/index.ts';
 import { createSolanaEscrowClient, isSolanaSendRpc, SolanaVaultJournal, createRecoveryDocument, projectNativeFundingReview, parseRecoveryDocument, recoveryBinding, recoveryExits, decodeBase64,
   encodeBase64, unsignedTransaction, type SolanaEscrowClient, type PreparedSolanaAction, type SolanaRecoveryDocument,
   type BoundSolanaTrade, type SolanaWalletPort, type SolanaWalletSession, type SolanaReadRpc, type SolanaSendRpc, type SolanaEscrowSnapshot,
   type SolanaIntentRecord, type PreparedSolanaFunding, type SolanaJournalState, type PreparedSolanaJournalMigration } from '../../../../packages/chain-solana/localnet.ts';
+import { solanaPayoutBlock, type SolanaPayoutRecipientBlock, type SolanaPayoutRecipients } from '../../../../packages/chain-solana/localnet.ts';
+import type { SolanaIntentDiagnostic } from '../../../../packages/chain-solana/localnet.ts';
 import { parseSolanaFundingProposal, createSolanaFundingProposalRecord, decodeSolanaFundingProposalRecord,
   SOLANA_FUNDING_PROPOSAL_RECORD_FORMAT, type NativeSolanaFundingTerms, type SolanaFundingProposalRecord } from './funding-proposal.ts';
+import { completeSolanaProposal, draftSolanaProposal, type ComposedSolanaProposal } from './proposal-composer.ts';
 import { riskKey, riskRecord, riskRecordId, validRiskRecord } from './manual-risk.ts';
 import type { SolanaLocalnetConfig } from './config.ts';
-import type { SolanaCommand, SolanaResult, SolanaReview, SolanaRiskAcknowledgement, SolanaMigrationReview, SolanaRebuild, SolanaSnapshot, SolanaTradeView, SolanaFundingProposalView } from './protocol.ts';
+import type { SolanaCommand, SolanaResult, SolanaReview, SolanaRiskAcknowledgement, SolanaMigrationReview, SolanaFundingBalanceCheck, SolanaRebuild, SolanaSnapshot, SolanaTradeView, SolanaFundingProposalView, SolanaExitReason } from './protocol.ts';
 import { clearVerificationInput, fields, fail, isLockedCommand, parseMigrationReview, parseSolanaCommand, SolanaUiFailure } from './validation.ts';
+import { WATCH_ONLY_COMMANDS } from './protocol.ts';
 
 const RECORD_FORMAT = 'p2p-offramp/solana-local-recovery/v1';
 const MAX_TRADES = 8, REVIEW_MS = 30000, IDLE_MS = 300000;
@@ -40,11 +44,15 @@ function value<T>(r: { readonly ok: true; readonly value: T } | { readonly ok: f
 interface Trade {
   readonly document: SolanaRecoveryDocument; readonly bound: BoundSolanaTrade; readonly role: 'seller' | 'buyer'; readonly restored: boolean;
   snapshot: SolanaEscrowSnapshot | null; observedAt: number; intents: readonly SolanaIntentRecord[];
+  /** Shown only beside the escrow read it was refused against, so a refresh retires it. */
+  payoutRefusal?: { readonly block: SolanaPayoutRecipientBlock; readonly snapshot: SolanaEscrowSnapshot | null } | null;
+  diagnostics?: readonly SolanaIntentDiagnostic[];
 }
 interface Proposal {
   readonly record: PrivateRecordV1; readonly value: SolanaFundingProposalRecord; readonly bound: BoundSolanaTrade | null;
   readonly bindingStatus: SolanaFundingProposalView['bindingStatus'];
-  readonly observation: { snapshot: SolanaEscrowSnapshot | null; observedAt: number; intents: readonly SolanaIntentRecord[] };
+  readonly observation: { snapshot: SolanaEscrowSnapshot | null; observedAt: number; intents: readonly SolanaIntentRecord[];
+    diagnostics?: readonly SolanaIntentDiagnostic[] };
 }
 const bindingId = (binding: TradeBinding): string => JSON.stringify([binding.chain, binding.networkId, binding.deploymentId, binding.tradeId]);
 function reservations(terms: Pick<NativeSolanaFundingTerms, 'genesisHash' | 'programId' | 'seller' | 'sellerNonce'>, escrow: string | null): string[] {
@@ -65,9 +73,63 @@ interface ReviewBase {
 }
 type Review = (ReviewBase & { readonly kind: 'recovery'; readonly prepared: PreparedSolanaAction })
   | (ReviewBase & { readonly kind: 'funding'; readonly prepared: PreparedSolanaFunding; readonly owner: FundingWalletOwner });
-function fundingFields(view: ReturnType<typeof projectNativeFundingReview>): SolanaReview['fields'] {
+// Display-only seller affordability. The chain-solana facade does not export its rent rule, so this mirrors
+// `escrowRentMinimum` (222-byte escrow, only the exact f64 rent thresholds 1.0 and 2.0); a test pins both against it.
+const RENT_SYSVAR_ID = 'SysvarRent111111111111111111111111111111111', SYSVAR_OWNER_ID = 'Sysvar1111111111111111111111111111111111111';
+const ESCROW_ACCOUNT_BYTES = 222n, RENT_SYSVAR_BYTES = 17, BALANCE_READ_MS = 5000;
+interface SellerFunds { readonly balance: bigint | null; readonly rentMinimum: bigint | null }
+const attr = (input: unknown, key: string): unknown => typeof input === 'object' && input !== null ? (input as Record<string, unknown>)[key] : undefined;
+function escrowRentMinimum(rent: Uint8Array): bigint | null {
+  if (rent.length !== RENT_SYSVAR_BYTES) return null;
+  const view = new DataView(rent.buffer, rent.byteOffset, rent.byteLength), threshold = view.getFloat64(8, true);
+  const base = (128n + ESCROW_ACCOUNT_BYTES) * view.getBigUint64(0, true);
+  return threshold === 1 ? base : threshold === 2 ? 2n * base : null;
+}
+/** Anything unexpected is unknown: this read never throws and never decides whether funding may proceed. */
+function parseSellerFunds(reply: unknown): SellerFunds {
+  const entries = attr(reply, 'value');
+  if (!Number.isSafeInteger(attr(attr(reply, 'context'), 'slot')) || !Array.isArray(entries) || entries.length !== 2) return { balance: null, rentMinimum: null };
+  let balance: bigint | null = null, rentMinimum: bigint | null = null;
+  const seller: unknown = entries[0], lamports = attr(seller, 'lamports');
+  // A null entry is a nonexistent account: zero lamports.
+  if (seller === null) balance = 0n;
+  else if (typeof lamports === 'number' && Number.isSafeInteger(lamports) && lamports >= 0) balance = BigInt(lamports);
+  try {
+    const rent: unknown = entries[1], data = attr(rent, 'data');
+    if (attr(rent, 'owner') === SYSVAR_OWNER_ID && attr(rent, 'executable') === false && Array.isArray(data) && data[1] === 'base64')
+      rentMinimum = escrowRentMinimum(decodeBase64(data[0], 24));
+  } catch { rentMinimum = null; }
+  return { balance, rentMinimum };
+}
+function fundingBalanceCheck(principal: string, funds: SellerFunds): SolanaFundingBalanceCheck {
+  const required = funds.rentMinimum === null ? null : BigInt(principal) + funds.rentMinimum;
+  const status = funds.balance === null || required === null ? 'unknown' : funds.balance >= required ? 'meets-minimum' : 'insufficient';
+  return { status, balanceLamports: funds.balance === null ? null : String(funds.balance), requiredLamports: required === null ? null : String(required) };
+}
+function balanceFields(check: SolanaFundingBalanceCheck): SolanaReview['fields'] {
+  const balance = check.balanceLamports ?? 'Unknown', required = check.requiredLamports ?? 'Unknown';
+  const verdict = check.status === 'insufficient'
+    ? `Warning: balance ${balance}, needs at least ${required} before fees. This funding can fail on chain and still burn its network fee. Nothing is blocked.`
+    : check.status === 'meets-minimum'
+      ? `Balance ${balance} is at least the necessary minimum (${required}): principal plus escrow rent. This is a lower bound, not a guarantee. ` +
+        `The network fee and your wallet's own rent-exempt reserve are not included, so this funding can still fail on chain and burn its network fee. Nothing is blocked.`
+      : 'Unknown: the finalized seller balance or the escrow rent minimum could not be read. Nothing is blocked.';
+  return [{ label: 'Seller balance, finalized (lamports)', value: balance },
+    { label: 'Needed before fees, at least (lamports)', value: required }, { label: 'Seller balance check', value: verdict }];
+}
+/** Advice beside the seller balance. Null means that the read failed, which is never a claim about the wallet. */
+function readinessField(recipients: SolanaPayoutRecipients | null): SolanaReview['fields'][number] {
+  const block = recipients?.buyer ?? null;
+  const verdict = recipients === null ? 'Unknown: the buyer wallet could not be checked. Funding is not blocked. After a release, this app refuses the payout while that wallet cannot be read.'
+    : block === null ? 'The buyer wallet could receive this principal at this finalized check. That can change before a payout.'
+      : block.reason === 'recipient-executable' ? 'Warning: the buyer address is a program account and cannot receive a payout. Funding is not blocked.'
+        : `Warning: the principal is too small for the buyer wallet to receive now. After a payout it would still be ${block.shortfallLamports} lamports below the ${block.rentExemptMinimum} lamports the network requires. ` +
+          `A release would still work, but the payout would have to wait until that wallet holds at least ${block.rentExemptMinimum} lamports of its own. Funding is not blocked.`;
+  return { label: 'Buyer payout readiness', value: verdict };
+}
+function fundingFields(view: ReturnType<typeof projectNativeFundingReview>, check: SolanaFundingBalanceCheck, recipients: SolanaPayoutRecipients | null): SolanaReview['fields'] {
   return [
-    ['Action', 'fund'], ['Network', view.network.id], ['Network genesis', view.network.genesisHash],
+    ['Action', 'fund'], ['Network', view.network.id], ['Network genesis', view.network.genesisHash], ['Wallet chain', 'solana:localnet'],
     ['Deployment', view.deployment.id], ['Immutable program', view.deployment.programId],
     ['ProgramData address', view.deployment.programDataAddress], ['ProgramData SHA-256', view.deployment.programDataSha256],
     ['Artifact SHA-256', view.deployment.artifactSha256], ['Deployment pin evidence', 'Supplied bound trade'],
@@ -80,11 +142,21 @@ function fundingFields(view: ReturnType<typeof projectNativeFundingReview>): Sol
     ['Fee payer', view.transaction.feePayer], ['Recent blockhash', view.transaction.blockhash],
     ['Last valid block height', view.transaction.lastValidBlockHeight], ['Height evidence', 'Supplied metadata; confirmation rechecks freshness'],
     ['Message (base64)', view.transaction.message], ['Network fee (lamports)', 'Unknown'], ['Escrow rent (lamports)', 'Unknown'],
-    ['Total debit (lamports)', 'Unknown'], ['Peer acceptance', 'Not established'], ['Funding outcome', 'Not established'],
-  ].map(([label, value]) => ({ label: label!, value: value! }));
+    ['Total debit (lamports)', 'Unknown'],
+  ].map(([label, value]) => ({ label: label!, value: value! })).concat(balanceFields(check), readinessField(recipients),
+    [['Peer acceptance', 'Not established'], ['Funding outcome', 'Not established']].map(([label, value]) => ({ label: label!, value: value! })));
 }
+const refuseWatchOnly = async (): Promise<never> => { throw Error('WALLET_REQUIRED'); };
+/** The native client requires both ports. In watch-only mode it holds these, which can only refuse. */
+const WATCH_ONLY_WALLET: SolanaWalletPort = { features: {
+  'standard:connect': { version: '1.0.0', connect: refuseWatchOnly },
+  'solana:signTransaction': { version: '1.0.0', supportedTransactionVersions: [], signTransaction: refuseWatchOnly },
+} };
+const WATCH_ONLY_SEND: SolanaSendRpc = { sendTransaction: refuseWatchOnly };
 export interface SolanaControllerOptions {
   readonly exportOnly?: boolean;
+  /** Read finalized state without a wallet. Both ports must be null, so no caller can hand this mode a signer or sender. */
+  readonly watchOnly?: boolean;
   readonly store?: VaultStore; readonly onSnapshot?: (snapshot: SolanaSnapshot) => void;
   readonly now?: () => number; readonly monotonicNow?: () => number;
 }
@@ -100,11 +172,18 @@ export class SolanaRecoveryController {
   #migration: Migration | null = null;
   #trades = new Map<string, Trade>(); #proposals = new Map<string, Proposal>(); #profiles: readonly string[] = []; #epoch = 0; #busy = false; #closed = false;
   #dropping = false; #error: string | null = null; #abort = new AbortController(); #deadline = 0; #lastMono = 0;
+  /** G03: a committed restore destination stays reported; an unacknowledged add holds retries until a complete inventory. */
+  #restoredProfileId: string | null = null; #restoreUncertain = false;
   #idle: ReturnType<typeof setTimeout> | undefined; #reviewTimer: ReturnType<typeof setTimeout> | undefined;
   constructor(
-    config: SolanaLocalnetConfig, wallet: SolanaWalletPort, rpc: SolanaReadRpc, sendRpc: SolanaSendRpc,
+    config: SolanaLocalnetConfig, wallet: SolanaWalletPort | null, rpc: SolanaReadRpc, sendRpc: SolanaSendRpc | null,
     options: SolanaControllerOptions = {},
   ) {
+    if (options.watchOnly) {
+      if (wallet !== null || sendRpc !== null || options.exportOnly) fail('INVALID_INPUT');
+      wallet = WATCH_ONLY_WALLET; sendRpc = WATCH_ONLY_SEND;
+    }
+    if (wallet === null) fail('INVALID_INPUT');
     if (config.ReleaseEnabled !== 0 || config.network.chain !== 'solana' || config.network.environment !== 'local') fail('WRONG_CHAIN');
     if (!rpc || typeof rpc !== 'object' || !isSolanaSendRpc(sendRpc) || (sendRpc as unknown) === (rpc as unknown)) fail('INVALID_INPUT');
     this.#config = config; this.#walletPort = wallet; this.#rpc = rpc; this.#sendRpc = sendRpc; this.#options = options;
@@ -270,6 +349,11 @@ export class SolanaRecoveryController {
         ? (BigInt(custody.rentExemptMinimum) - (BigInt(custody.lamports) - BigInt(custody.principalHeld))).toString() : null;
       // A known shortfall may enter review; prepare still enforces the caller's explicit top-up cap.
       const manualRiskAcknowledged = this.#acknowledged.has(riskKey(d.termsHash, trade.role));
+      // Display only. The same finalized exits that gate `eligible` say why an exit is closed; nothing here grants anything.
+      const reasonFor = (name: 'release' | 'refund' | 'payout'): SolanaExitReason => {
+        const exit = exits?.ok === true ? exits.value.exits.find(e => e.exit === name) : undefined;
+        return !exit ? 'unverified' : !exit.roles.includes(trade.role) ? 'seller-only' : exit.reason;
+      };
       const eligible = (name: 'release' | 'refund' | 'payout', rebuildOf?: string) => manualRiskAcknowledged && !!wallet &&
         wallet.tradeId === d.termsHash && wallet.role === trade.role && !trade.intents.some(pending) &&
         intentSelectionAllowed(trade.intents, name, rebuildOf) &&
@@ -277,13 +361,18 @@ export class SolanaRecoveryController {
         exits.value.exits.some(e => e.exit === name && e.roles.includes(trade.role) &&
           (e.open || name === 'payout' && e.reason === 'rent-shortfall' && topUp !== null));
       return { id: d.termsHash, role: trade.role, seller: d.roles.seller, buyer: d.roles.buyer, amountBaseUnits: d.terms.amountBaseUnits,
+        networkId: d.network.networkId, genesisHash: d.network.genesisHash, walletChain: 'solana:localnet',
         deadlineSeconds: d.terms.escrowExpirySeconds, escrow: d.escrow.address, state: fresh && s?.escrow ? s.escrow.state : 'unverified',
         paidOut: fresh && s?.escrow?.paidOut === true, chainTimeSeconds: fresh ? s!.live.timestampSeconds : null, restored: trade.restored,
         manualRiskAcknowledged, journalVersion: this.#journals.get(bindingId(trade.bound.binding))?.version ?? null,
         intents: trade.intents.map(r => ({ ...this.#identity(r), id: r.intentId, action: r.action, state: displayState(r), signature: r.signature,
           canRebuild: (r.action === 'release' || r.action === 'refund' || r.action === 'payout') && eligible(r.action, r.intentId) })),
+        intentDiagnostics: trade.diagnostics ?? [],
+        payoutRecipientBlock: fresh && trade.payoutRefusal?.snapshot === s ? trade.payoutRefusal.block : null,
         payoutBlockedBy: blockers, rentTopUpLamports: topUp, canRelease: eligible('release'), canRefund: eligible('refund'),
-        canPayout: eligible('payout') };
+        canPayout: eligible('payout'), releaseMarginSeconds: this.#config.margins.releaseMarginSeconds,
+        exitReasons: { release: reasonFor('release'), refund: reasonFor('refund'), payout: reasonFor('payout') },
+        ...(this.#options.watchOnly ? { exits: exits?.ok ? exits.value.exits : [] } : {}) };
     }) : [];
     const inventory = open ? this.#inventory() : [], groups = new Map<string, Set<string>>();
     for (const item of inventory) for (const key of item.reservations) {
@@ -302,9 +391,12 @@ export class SolanaRecoveryController {
         manualRiskAcknowledged: this.#acknowledged.has(riskKey(data.binding.tradeId, 'seller')),
         journalVersion: this.#journals.get(bindingId(data.binding))?.version ?? null,
         intents: observation.intents.map(r => ({ ...this.#identity(r), id: r.intentId, action: r.action, state: displayState(r), signature: r.signature, replacementOf: r.replacementOf })),
+        intentDiagnostics: observation.diagnostics ?? [],
         escrowConflict: reservations(data.proposal.terms, escrow).some(key => (groups.get(key)?.size ?? 0) > 1) };
     }) : [];
     return { version: 1, phase: this.#busy ? 'working' : !open ? 'locked' : 'ready', profileIds: this.#profiles,
+      ...(this.#restoredProfileId ? { restoredProfileId: this.#restoredProfileId } : {}),
+      ...(this.#restoreUncertain ? { restoreUncertain: true as const } : {}),
       profileId: open ? this.#session!.profileId : null, wallet: open && wallet ? { address: wallet.address, tradeId: wallet.tradeId } : null,
       migrationReview: open ? this.#currentMigration()?.public ?? null : null,
       trades, proposals, tradeCapacity: { used: new Set(inventory.map(item => item.identity)).size, limit: MAX_TRADES }, review: open ? this.#review?.public ?? null : null, error: this.#error };
@@ -356,13 +448,24 @@ export class SolanaRecoveryController {
     }
     await this.#refresh(true);
   }
+  /** Startup recovery cancels this profile's unsigned intents. Watch-only observes them and leaves that write to the wallet mode. */
+  #recover(client: SolanaEscrowClient, bound: BoundSolanaTrade) {
+    return this.#options.watchOnly ? client.reconcile(bound) : client.recover(bound);
+  }
+  /** Display only. A failed explanation is simply absent: it never changes a record, the escrow read or an exit. */
+  async #explain(client: SolanaEscrowClient, bound: BoundSolanaTrade, intents: readonly SolanaIntentRecord[], epoch: number) {
+    if (!intents.some(r => pending(r) || r.state === 'dropped' && r.signature === null)) return [];
+    const explained = await client.explainIntents(bound); this.#guard(epoch);
+    return explained.ok ? explained.value : [];
+  }
   async #refresh(recover = false): Promise<void> {
     const epoch = this.#epoch, client = this.#native();
     for (const trade of this.#trades.values()) {
       trade.snapshot = null;
+      trade.diagnostics = [];
       try {
         if (recover) {
-          trade.intents = value(await client.recover(trade.bound)); this.#guard(epoch);
+          trade.intents = value(await this.#recover(client, trade.bound)); this.#guard(epoch);
         }
         let read = value(await client.read(trade.bound)); this.#guard(epoch);
         if (!read.escrow || read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
@@ -380,6 +483,7 @@ export class SolanaRecoveryController {
           if (!read.escrow || read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
         }
         trade.snapshot = read; trade.observedAt = this.#now();
+        trade.diagnostics = await this.#explain(client, trade.bound, intents, epoch);
       } catch (error) {
         const code = error instanceof SolanaUiFailure ? error.code : 'UNAVAILABLE';
         if (['LOCKED', 'CONFLICT', 'STORAGE_UNAVAILABLE'].includes(code)) fail(code);
@@ -434,6 +538,17 @@ export class SolanaRecoveryController {
     this.#proposals.set(candidate.record.id, Object.freeze({ ...candidate, bound, bindingStatus: 'available',
       observation: { snapshot: null, observedAt: 0, intents } }));
   }
+  /** Unsaved, unsigned terms. The strict import command remains the only admission path. */
+  async #composeProposal(command: Extract<SolanaCommand, { type: 'funding.proposal.compose' }>): Promise<ComposedSolanaProposal> {
+    const epoch = this.#epoch, network = this.#config.network, deployment = network.deployments[0]!, client = this.#native();
+    const bind = (terms: NativeSolanaFundingTerms, tradeId: string) => value(client.bind(
+      { chain: 'solana', networkId: network.id, deploymentId: deployment.id, tradeId }, terms));
+    const draft = await draftSolanaProposal(command, { genesisHash: network.genesisHash!, programId: deployment.address }); this.#guard(epoch);
+    const read = value(await client.read(bind(draft.candidate, draft.candidateHash))); this.#guard(epoch);
+    const { terms, ...composed } = await completeSolanaProposal(draft, read.live.timestampSeconds, this.#config.margins.submitMarginSeconds);
+    this.#guard(epoch); bind(terms, composed.termsHash);
+    return composed;
+  }
   #paired(proposal: Proposal): Trade | null {
     const trade = this.#trades.get(proposal.value.binding.tradeId);
     return trade && bindingId(trade.bound.binding) === bindingId(proposal.value.binding) ? trade : null;
@@ -475,11 +590,13 @@ export class SolanaRecoveryController {
     value(await this.#vault.commit(session.sessionId, revision, [{ op: 'put', record: { id, kind: 'trade', schemaVersion: 1, payload } }],
       this.#abort.signal, () => this.#guard(epoch))); this.#guard(epoch);
     this.#trades.set(document.termsHash, { document, bound, role: 'seller', restored: proposal.value.originProfileId !== session.profileId,
+      diagnostics: proposal.observation.diagnostics ?? [],
       snapshot: read, observedAt: proposal.observation.observedAt, intents: proposal.observation.intents });
   }
   async #observeProposal(proposal: Proposal): Promise<void> {
     if (!proposal.bound || this.#paired(proposal)) return;
     const epoch = this.#epoch, client = this.#native(), state = proposal.observation; state.snapshot = null;
+    state.diagnostics = [];
     // A retained recovery has priority over an unfunded proposal for the same escrow. Reading it against
     // conflicting proposal terms would lock the profile and hide the genuine trade's recovery controls.
     if ([...this.#trades.values()].some(trade => trade.bound.escrow.address === proposal.bound!.escrow.address)) return;
@@ -500,7 +617,7 @@ export class SolanaRecoveryController {
       const liveReview = retained && this.#reviewFresh(retained.public) &&
         retained.kind === 'funding' && retained.owner.proposal === proposal && this.#ownsFunding(retained.owner);
       if (!liveReview) {
-        state.intents = value(await client.recover(proposal.bound)); this.#guard(epoch);
+        state.intents = value(await this.#recover(client, proposal.bound)); this.#guard(epoch);
       }
       read = value(await client.read(proposal.bound)); this.#guard(epoch);
       if (read.escrow && read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
@@ -517,6 +634,7 @@ export class SolanaRecoveryController {
         if (read.escrow && read.custody?.kind !== 'native') fail('FUNDED_ESCROW_REQUIRED');
       }
       state.snapshot = read; state.observedAt = this.#now();
+      state.diagnostics = await this.#explain(client, proposal.bound, intents, epoch);
     } catch (error) {
       this.#guard(epoch); const code = error instanceof SolanaUiFailure ? error.code : 'UNAVAILABLE';
       if (['LOCKED', 'CONFLICT', 'STORAGE_UNAVAILABLE'].includes(code)) fail(code);
@@ -543,6 +661,14 @@ export class SolanaRecoveryController {
       profileId: this.#session!.profileId, sessionId: this.#session!.sessionId, epoch };
     await this.#observeProposal(proposal);
   }
+  /** One finalized getMultipleAccounts over the existing read port: the seller and the Rent sysvar. Failure is `unknown`, never an error. */
+  async #readSellerFunds(seller: string): Promise<SellerFunds> {
+    try {
+      const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(BALANCE_READ_MS)]);
+      return parseSellerFunds(await this.#rpc.request({ method: 'getMultipleAccounts',
+        params: [[seller, RENT_SYSVAR_ID], { commitment: 'finalized', encoding: 'base64' }], signal }));
+    } catch { return { balance: null, rentMinimum: null }; }
+  }
   async #prepareFunding(command: Extract<SolanaCommand, { type: 'funding.prepare' }>): Promise<void> {
     const epoch = this.#epoch;
     const proposal = this.#proposals.get(command.proposalId), owner = this.#fundingWallet;
@@ -562,13 +688,17 @@ export class SolanaRecoveryController {
     if (!this.#ownsFunding(owner)) fail('WALLET_REQUIRED');
     if (proposal.observation.intents.some(pending)) fail('PENDING_TRANSACTION');
     this.#checkSelection(owner.bound, proposal.observation.intents, 'fund', command.rebuildOf);
+    // Before preparation, so no prepared intent waits on this display-only read. Locking or a wallet change aborts it.
+    const [funds, recipients] = await Promise.all([this.#readSellerFunds(owner.bound.terms.seller), owner.client.payoutRecipients(owner.bound)]);
+    const balanceCheck = fundingBalanceCheck(owner.bound.terms.amountBaseUnits, funds);
+    this.#guard(epoch); if (!this.#ownsFunding(owner)) fail('WALLET_REQUIRED');
     const prepared = value(await owner.client.prepareFunding(owner.bound, owner.wallet,
       command.rebuildOf === undefined ? {} : { rebuildOf: command.rebuildOf })); this.#guard(epoch);
     try {
       if (!this.#ownsFunding(owner)) fail('WALLET_REQUIRED');
       const projection = projectNativeFundingReview(owner.bound, prepared);
-      const publicReview: SolanaReview = { id: randomId(), action: 'fund', proposalId: owner.proposalId,
-        ...this.#reviewDeadlines(), fields: fundingFields(projection),
+      const publicReview: SolanaReview = { id: randomId(), action: 'fund', proposalId: owner.proposalId, balanceCheck,
+        ...this.#reviewDeadlines(), fields: fundingFields(projection, balanceCheck, recipients.ok ? recipients.value : null),
         walletRequest: { method: 'signTransaction', account: owner.wallet.address, chain: 'solana:localnet',
           transaction: encodeBase64(unsignedTransaction(decodeBase64(prepared.message, 1644))) } };
       proposal.observation.intents = await this.#records(owner.bound, epoch);
@@ -603,6 +733,13 @@ export class SolanaRecoveryController {
       }
     }
   }
+  /** A recipient refusal is chain advice, never a storage conflict: keep the profile open and show the reason. */
+  #refusePayout(trade: Trade | undefined, error: Parameters<typeof solanaPayoutBlock>[0], epoch: number): void {
+    const block = solanaPayoutBlock(error);
+    if (!trade || !block || !this.#current(epoch)) return;
+    trade.payoutRefusal = { block, snapshot: trade.snapshot };
+    fail(block.reason === 'recipient-executable' ? 'PAYOUT_RECIPIENT_EXECUTABLE' : 'PAYOUT_RECIPIENT_RENT_SHORTFALL');
+  }
   async #prepare(command: Extract<SolanaCommand, { type: 'review.prepare' }>): Promise<void> {
     const epoch = this.#epoch;
     const trade = this.#trades.get(command.tradeId), wallet = this.#wallet;
@@ -618,10 +755,13 @@ export class SolanaRecoveryController {
     trade.intents = await this.#records(trade.bound, epoch);
     if (trade.intents.some(pending)) fail('PENDING_TRANSACTION');
     this.#checkSelection(trade.bound, trade.intents, command.action, command.rebuildOf);
-    const prepared = value(await client.prepare(trade.bound, wallet, command.action, {
+    trade.payoutRefusal = null;
+    const outcome = await client.prepare(trade.bound, wallet, command.action, {
       ...(command.maxRentTopUpLamports === undefined ? {} : { maxRentTopUpLamports: command.maxRentTopUpLamports }),
       ...(command.rebuildOf === undefined ? {} : { rebuildOf: command.rebuildOf }),
-    })); this.#guard(epoch);
+    });
+    if (!outcome.ok) this.#refusePayout(trade, outcome.error, epoch);
+    const prepared = value(outcome); this.#guard(epoch);
     try {
       const intents = await this.#records(trade.bound, epoch);
       trade.intents = intents;
@@ -630,12 +770,16 @@ export class SolanaRecoveryController {
       throw error;
     }
     const fields = [
-      ['Action', command.action], ['Network genesis', trade.document.network.genesisHash], ['Immutable program', prepared.programId],
+      ['Action', command.action], ['Network', trade.document.network.networkId], ['Network genesis', trade.document.network.genesisHash],
+      ['Wallet chain', 'solana:localnet'], ['Signing wallet', wallet.address],
+      ['Deployment', trade.document.network.deploymentId], ['Immutable program', prepared.programId],
       ['ProgramData SHA-256', trade.document.network.programDataSha256], ['Escrow', prepared.escrow], ['Terms SHA-256', trade.document.termsHash],
       ['Seller', trade.document.roles.seller], ['Buyer', trade.document.roles.buyer], ['Principal (lamports)', trade.document.terms.amountBaseUnits],
       ['Deadline (chain seconds)', trade.document.terms.escrowExpirySeconds], ['Fee payer', prepared.feePayer], ['Recent blockhash', prepared.blockhash],
       ['Last valid block height', prepared.lastValidBlockHeight], ['Message (base64)', prepared.message],
       ['Rent top-up (lamports)', prepared.shape.action === 'payout' ? prepared.shape.rentTopUpLamports ?? '0' : '0'],
+      // No fee quote is fetched here; the wallet shows its own fee. Never present an estimate as known.
+      ['Network fee (lamports)', 'Unknown'], ['Total debit (lamports)', 'Unknown'],
       ['Settlement', command.action === 'payout' ? 'Separate payout to the original recipient' : 'State change only; payout requires another review'],
     ].map(([label, value]) => ({ label: label!, value: value! }));
     const publicReview: SolanaReview = { id: randomId(), action: command.action, ...this.#reviewDeadlines(), fields,
@@ -671,6 +815,7 @@ export class SolanaRecoveryController {
         if (intents.ok && this.#current(review.epoch) && this.#client === review.client && this.#wallet === review.wallet &&
             this.#trades.get(review.wallet.tradeId) === trade) trade.intents = intents.value;
       }
+      this.#refusePayout(trade, result.error, review.epoch);
     }
     value(result);
     await this.#refresh();
@@ -714,14 +859,25 @@ export class SolanaRecoveryController {
     if (this.#closed) return { ok: false, code: 'LOCKED', snapshot: this.snapshot() };
     if (this.#options.exportOnly && !isLockedCommand(command.type))
       return { ok: false, code: 'WALLET_REQUIRED', snapshot: this.snapshot() };
+    if (this.#options.watchOnly && !WATCH_ONLY_COMMANDS.has(command.type))
+      return { ok: false, code: 'WALLET_REQUIRED', snapshot: this.snapshot() };
     if (command.type === 'profile.lock') { this.#drop(); this.#emit(); return { ok: true, snapshot: this.snapshot() }; }
     if (command.type === 'status') {
-      try { this.#profiles = value(await this.#vault.listProfiles()).profileIds; } catch { this.#error = 'STORAGE_UNAVAILABLE'; }
+      const epoch = this.#epoch, checkingRestore = this.#restoreUncertain && !this.#busy;
+      try {
+        const inventory = value(await this.#vault.listProfiles());
+        if (epoch === this.#epoch && !this.#busy) {
+          this.#profiles = inventory.profileIds;
+          // Neither an old read nor an incomplete list can resolve an unacknowledged add.
+          if (checkingRestore && !inventory.truncated) { this.#restoreUncertain = false; this.#error = null; }
+        }
+      } catch { this.#error = 'STORAGE_UNAVAILABLE'; }
       return { ok: true, snapshot: this.snapshot() };
     }
     if (command.type === 'review.cancel' && this.#busy) { this.walletChanged(); return { ok: true, snapshot: this.snapshot() }; }
     if (this.#busy) return { ok: false, code: 'BUSY', snapshot: this.snapshot() };
     this.#busy = true; this.#error = null; this.#emit();
+    let savedId: string | undefined;
     try {
       if (command.type === 'backup.exportLocked') {
         // G03 allows only an explicit, unchecked copy of one known committed envelope.
@@ -732,18 +888,26 @@ export class SolanaRecoveryController {
         this.#busy = false;
         return { ok: true, snapshot: this.snapshot(), backupBytes: backup.bytes, backupAuthentication: backup.authentication };
       }
-      let extra: { backupBytes?: Uint8Array; backupVerification?: BackupVerificationReceipt; recoveryJson?: string; restoredProfileId?: string } = {};
+      let extra: { backupBytes?: Uint8Array; backupVerification?: BackupVerificationReceipt; recoveryJson?: string; restoredProfileId?: string; composedProposal?: ComposedSolanaProposal } = {};
       if (command.type === 'profile.create' || command.type === 'profile.unlock' || command.type === 'backup.restore') {
         this.#drop(); const epoch = this.#epoch;
         const opening = () => { if (this.#closed || epoch !== this.#epoch) fail('LOCKED'); };
         let session: VaultSession;
         if (command.type === 'backup.restore') {
+          if (this.#restoreUncertain) fail('RESTORE_INVENTORY_REQUIRED');
+          this.#restoredProfileId = null;
           const receipt = await this.#backup.restore(command.bytes, command.sourcePassphrase, command.destinationPassphrase, this.#abort.signal, opening);
-          opening(); extra.restoredProfileId = receipt.newProfileId;
+          // G03 committed its byte-preserving add. Lock, cancellation or a later opening failure cannot undo it.
+          savedId = this.#restoredProfileId = receipt.newProfileId;
+          this.#profiles = [savedId, ...this.#profiles.filter(id => id !== savedId)];
+          this.#emit(); opening(); extra.restoredProfileId = receipt.newProfileId;
           session = value(await this.#vault.unlock(receipt.newProfileId, command.destinationPassphrase, this.#abort.signal));
         } else session = value(await (command.type === 'profile.create' ? this.#vault.create(command.passphrase, this.#abort.signal, opening)
           : this.#vault.unlock(command.profileId, command.passphrase, this.#abort.signal)));
         opening(); await this.#activate(session); this.#guard(epoch); this.#profiles = value(await this.#vault.listProfiles()).profileIds;
+        // The saved-profile notice is for a restore whose opening was interrupted. Once a profile is open it is retired,
+        // so a later lock never replays it. A lock during the inventory read keeps it: that opening was interrupted.
+        if (this.#current(epoch)) this.#restoredProfileId = null;
       } else {
         this.#guard(); const epoch = this.#epoch;
         if (command.type === 'backup.verify') {
@@ -760,6 +924,7 @@ export class SolanaRecoveryController {
           await this.#finishMigration(command.reviewId, command.type === 'journal.migration.confirm');
         else if (command.type === 'manualRisk.acknowledge') await this.#acknowledge(command.acknowledgement);
         else if (command.type === 'funding.proposal.import') await this.#importProposal(command.text);
+        else if (command.type === 'funding.proposal.compose') extra.composedProposal = await this.#composeProposal(command);
         else if (command.type === 'funding.wallet.connect') await this.#connectFunding(command.proposalId);
         else if (command.type === 'funding.prepare') await this.#prepareFunding(command);
         else if (command.type === 'recovery.import') await this.#import(command.text, command.role);
@@ -788,10 +953,14 @@ export class SolanaRecoveryController {
       }
       this.#busy = false; return { ok: true, ...extra, snapshot: this.snapshot() };
     } catch (error) {
-      const code = error instanceof SolanaUiFailure ? error.code : 'UNAVAILABLE';
+      const code = error instanceof SolanaUiFailure || error instanceof BackupError ? error.code : 'UNAVAILABLE';
       if (['LOCKED', 'CONFLICT', 'STORAGE_UNAVAILABLE'].includes(code) || ['profile.create', 'profile.unlock', 'backup.restore'].includes(command.type)) this.#drop();
       // Do not replay a dismissed form's verification error through unsolicited snapshots.
       if (command.type !== 'backup.verify' || !this.#session) this.#error = code;
+      if (command.type === 'backup.restore') {
+        if (savedId) { this.#error = null; this.#busy = false; return { ok: true, restoredProfileId: savedId, snapshot: this.snapshot() }; }
+        if (['CANCELLED', 'LOCKED', 'STORAGE_UNAVAILABLE', 'UNAVAILABLE'].includes(code)) this.#restoreUncertain = true;
+      }
       this.#busy = false; return { ok: false, code, snapshot: this.snapshot() };
     } finally { this.#busy = false; if (command.type === 'backup.restore') command.bytes.fill(0); this.#emit(); }
   }
