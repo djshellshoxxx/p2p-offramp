@@ -16,8 +16,8 @@ Pair with [`agents.md`](../agents.md) and `node scripts/dev/repo-nav.mjs`.
 | `default` | `npm run build` | `apps/web/dist` | Offline vault/backups/recovery refs (`ReleaseEnabled=0`, `connectOrigins: []`). |
 | `demo` | `npm run build:demo` | `apps/web/dist-demo` | Synthetic chain-31337 registry (`__P2P_SYNTHETIC_DEMO__`), read-only review. |
 | `testnet` | `npm run build:testnet` | `apps/web/dist-testnet` | Owner-signed Sepolia G15 bundle (`__P2P_TESTNET_TRUST__`, 11155111); refuses `KEY_UNPINNED` until D2. |
-| `localnet` | `npm run build:localnet` | `apps/web/dist-localnet` | Disposable Anvil + Nostr relay via dynamic `__P2P_LOCALNET__` (`apps/web/src/localnet/`). |
-| `solana-localnet` | `buildWeb({ delivery: 'solana-localnet', ... })` | Fixture dir | Library-only native SOL localnet (`apps/web/src/solana-localnet/`); no CLI flag. |
+| `localnet` | `buildWeb({ delivery: 'localnet', outDir, localnet: ... })` | Fixture dir | Library-only Anvil + Nostr relay (`apps/web/src/localnet/`); `npm run build:localnet` exits 1 (`LOCALNET_CONFIG_REQUIRED`). |
+| `solana-localnet` | `buildWeb({ delivery: 'solana-localnet', outDir, solanaLocalnet: ... })` | Fixture dir | Library-only native SOL localnet (`apps/web/src/solana-localnet/`); no CLI flag. |
 
 ## 2. Package Inventory (29 Packages)
 
@@ -62,10 +62,10 @@ Enforced by `scripts/lib/optional-packages.mjs` + `check-import-boundaries.mjs`:
 | --- | --- | --- | --- |
 | Vault & backups | `packages/storage/src/*` | `workers/vault.worker.ts`, `runtime/worker-endpoint.ts`, `ui/{BackupVerificationForm,LocalBackupVerification}.tsx` | `ADR-CLIENT-SIDE-2026-10-24.md` |
 | Terms & drafts | `packages/domain/src/{terms-review,trade-terms,trade-draft,registry}.ts`, `personalization` | `trade/`, `ui/trade/{TradeTermsReview,TradeDraftPanel,TradePages}.tsx` | `docs/OPERATOR.md` |
-| EVM localnet | `contracts/evm/src/BasicEscrow.sol`, `packages/{wallet,chain-evm}/src/` | `localnet/{LocalnetRoot,LocalnetTradeStatus,SettlementReceipt,client,config}.ts` | `CANONICAL-EVM.md` |
-| Solana localnet | `contracts/solana/programs/basic-escrow/src/`, `packages/chain-solana/src/` | `solana-localnet/{SolanaLocalnetRoot,controller,funding-proposal,discovery}.ts` | `SOLANA_BROWSER_RECOVERY.md` |
+| EVM localnet | `contracts/evm/src/BasicEscrow.sol`, `packages/{wallet,chain-evm}/src/` | `localnet/{LocalnetRoot,LocalnetTradeStatus,SettlementReceipt}.tsx`, `localnet/{client,config}.ts` | `CANONICAL-EVM.md` |
+| Solana localnet | `contracts/solana/programs/basic-escrow/src/`, `packages/chain-solana/src/` | `solana-localnet/SolanaLocalnetRoot.tsx`, `solana-localnet/{controller,funding-proposal,discovery}.ts` | `SOLANA_BROWSER_RECOVERY.md` |
 | D1 & Nostr | `packages/wallet/src/evm-peer-*.ts`, `packages/{exchange,relay,nostr-crypto,messaging}/src/` | `localnet/`, `context-adapters/observations.ts` | `D1-peer-acceptance.md` |
-| D6 QR codec | `packages/qr/src/` | `qr/{decode.worker,decode-client,capture-controller,display}.ts` | `D6-qr-payload-profiles.md` |
+| D6 QR codec | `packages/qr/src/` | `qr/{decode.worker,decode-client,capture-controller}.ts`, `qr/display.tsx` | `D6-qr-payload-profiles.md` |
 | G15 & Sepolia | `packages/security/src/{release-manifest,release-update,release-locator}.ts`, `scripts/sepolia/` | `testnet/`, `apps/web/scripts/testnet-trust.mjs` | `OWNER-TESTNET-RELEASE-RUNBOOK.md` |
 | EVM recovery | `scripts/recovery/{evm-cli,evm-recovery}.mjs`, `schemas/src/recovery-reference.ts` | `ui/RecoveryReferencesPanel.tsx` | `CANONICAL-EVM.md` |
 | Locale/claims | `packages/claims/index.ts`, `scripts/docs/{validate,preflight,copy-source}.mjs` | `ui/locale/{en,catalog,bundled,runtime}.ts` | `claims-register.json` |
@@ -115,6 +115,6 @@ Enforced by `scripts/lib/optional-packages.mjs` + `check-import-boundaries.mjs`:
 1. **`ReleaseEnabled=0`, `connectOrigins: []`** in default/demo/testnet builds.
 2. **Client-side only:** static assets + same-origin native module Worker; no server, custodian, or service worker.
 3. **Pure core:** `packages/domain` & `packages/schemas` forbid npm imports, Node builtins, and browser/wallet globals.
-4. **Facade isolation:** D7 packages excluded from core; `personalization` only in `worker-endpoint.ts`; `localnet.ts` dynamically imported only in `apps/web/src/{localnet,solana-localnet}/`.
+4. **Facade isolation:** D7 packages excluded from core; `personalization` only in `worker-endpoint.ts`; `packages/{wallet,domain,chain-evm}/localnet.ts` only in `apps/web/src/localnet/`, `packages/chain-solana/localnet.ts` only in `apps/web/src/solana-localnet/`, and other app code may only dynamically import `apps/web/src/{localnet,solana-localnet}/`.
 5. **Monitored `en.ts`:** 6 strings hash-bound in `claims-register.json`; edits require `python scripts/docs/generate.py <reviewed-main-sha>` after `origin/main` review.
 6. **Caps & custody:** `MAX_VAULT_PROFILES=16`, max 8 unsaved / 8 saved reviews, monotonic D9 `sendMarkedAt`, no auto-resend, chat/screenshots never prove fiat receipt.
