@@ -829,7 +829,7 @@ export function classifyChangesTier(files) {
       highest === 'Tier C'
         ? 'Written owner approval + green CI + independent review required (D8 Tier C)'
         : highest === 'Tier B'
-          ? 'Green CI + independent review with 0 open High/Medium findings (D8 Tier B)'
+          ? 'Green CI + CodeRabbit or Qodo review pass, findings answered in the PR + independent review with 0 open High/Medium findings (D8 Tier B)'
           : 'Green CI + review (D8 Tier A: docs/tests/CI/dev-tooling)',
     reasons: [...reasonsByTier[highest]].slice(0, 12),
     warnings: [...warnings],
