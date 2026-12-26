@@ -12,3 +12,6 @@ export type { StorageManagerPort, StoragePersistence } from './src/persistence.t
 
 export { RetentionService, JournalNativeRetentionAuthority, RETENTION_REVIEW_AGE_MS, MAX_RETENTION_DELETES } from './src/retention-service.ts';
 export type { RetentionPurpose, RetentionErrorCode, RetentionResult, RetentionCandidate, RetentionScope, NativeRetentionLease, NativeRetentionAuthority, RetentionPlan, RetentionConsent, RetentionDeleteReceipt, RetentionJournalPort, RetentionReconcilerPort, NativePayoutClosureLease, NativePayoutClosureAuthority, JournalRetentionOptions } from './src/retention-service.ts';
+export { claimRecoverySlotLease, claimRecoverySlot, isRecoverySlotHeld, currentRecoverySlotEpoch } from './src/recovery-slot.ts';
+export type { RecoverySlotLease } from './src/recovery-slot.ts';
+

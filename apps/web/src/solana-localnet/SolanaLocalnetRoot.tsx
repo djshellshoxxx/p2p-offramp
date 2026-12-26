@@ -7,7 +7,7 @@ import { LOCAL_RESTORE_UNCERTAIN, localRestoreRefusal } from '../ui/local-restor
 import { createSolanaRecoveryClient } from './client.ts';
 import { discoverSolanaWallets, type DiscoveredSolanaWallet } from './discovery.ts';
 import type { ComposedSolanaProposal } from './proposal-composer.ts';
-import type { RecoveryAction, SolanaBrowserClient, SolanaCommand, SolanaExitReason, SolanaRebuild, SolanaSnapshot, SolanaTradeView } from './protocol.ts';
+import type { RecoveryAction, SolanaBrowserClient, SolanaCommand, SolanaExitReason, SolanaFundingProposalView, SolanaRebuild, SolanaSnapshot, SolanaTradeView } from './protocol.ts';
 import './solana-localnet.css';
 
 function download(bytes: Uint8Array, name = 'solana-recovery-encrypted.backup', type = 'application/octet-stream'): void {
@@ -243,6 +243,64 @@ function intentDiagnostic(list: readonly IntentDiagnostic[] | undefined, intent:
   const why = list?.find(d => d.intentId === intent.id);
   return why ? <div data-intent-diagnostic={why.reason} data-effect={why.effect}>{diagnosticText(why, intent.action, watchOnly).map(text => <p key={text}>{text}</p>)}</div> : null;
 }
+type SolanaFundStateId = 'uncommitted' | 'awaiting-funding' | 'locked' | 'awaiting-confirmation' | 'released' | 'refunded' | 'unresolved';
+interface SolanaFundBadge { readonly state: SolanaFundStateId; readonly label: string; readonly note: string }
+interface SolanaCopyFeedback { readonly scope: string; readonly label: string; readonly value: string; readonly status: 'copied' | 'fallback' }
+/** Display-only fund-state summary for a saved proposal. Never grants, gates or changes any action. */
+function solanaProposalFundState(proposal: SolanaFundingProposalView): SolanaFundBadge {
+  if (proposal.bindingStatus !== 'available' || proposal.escrowConflict) {
+    return { state: 'unresolved', label: 'Unresolved', note: 'Saved proposal does not match the active local configuration or conflicts with another retained escrow.' };
+  }
+  const hasUnknown = proposal.intents.some(i => i.state === 'unknown' || i.state === 'broadcast-unknown') ||
+    (proposal.intentDiagnostics?.some(d => d.reason === 'expired-history-unavailable') ?? false);
+  if (hasUnknown) {
+    return { state: 'unresolved', label: 'Unresolved', note: 'A funding transaction outcome is unconfirmed. Do not repeat it; refresh finalized state and read the transaction list.' };
+  }
+  if (proposal.state === 'released') return { state: 'released', label: 'Released', note: 'Finalized chain state shows this escrow was released.' };
+  if (proposal.state === 'refunded') return { state: 'refunded', label: 'Refunded', note: 'Finalized chain state shows this escrow was refunded.' };
+  if (proposal.state === 'funded') return { state: 'locked', label: 'Locked', note: 'Finalized chain state shows SOL locked in escrow. Use Escrow settlement to inspect exits.' };
+  if (proposal.intents.some(i => i.state === 'sent' || i.state === 'signed')) {
+    return { state: 'awaiting-confirmation', label: 'Awaiting confirmation', note: 'A funding transaction has been signed or sent and is waiting for finalized confirmation.' };
+  }
+  if (proposal.state === 'unverified') {
+    return { state: 'unresolved', label: 'Unresolved', note: 'Finalized chain state has not been verified yet. Refresh finalized state to check whether an escrow exists.' };
+  }
+  if (proposal.manualRiskAcknowledged && proposal.walletConnected) {
+    return { state: 'awaiting-funding', label: 'Awaiting funding', note: 'No funded escrow exists yet in finalized state. Review funding to lock principal on chain.' };
+  }
+  return { state: 'uncommitted', label: 'Uncommitted', note: 'Saved terms only. Peer acceptance is not established and no SOL is locked in escrow.' };
+}
+/** Display-only fund-state summary for a tracked escrow. Never grants, gates or changes any action. */
+function solanaTradeFundState(trade: SolanaTradeView): SolanaFundBadge {
+  if (trade.state === 'released' && trade.paidOut) {
+    return { state: 'released', label: 'Released', note: 'Finalized state shows the escrow is released and paid out to the fixed recipient.' };
+  }
+  if (trade.state === 'refunded' && trade.paidOut) {
+    return { state: 'refunded', label: 'Refunded', note: 'Finalized state shows the escrow is refunded and paid out to the original seller.' };
+  }
+  const hasUnknown = trade.intents.some(i => i.state === 'unknown' || i.state === 'broadcast-unknown') ||
+    (trade.intentDiagnostics?.some(d => d.reason === 'expired-history-unavailable') ?? false);
+  if (hasUnknown) {
+    return { state: 'unresolved', label: 'Unresolved', note: 'A transaction outcome could not be confirmed from validator history. Do not repeat it; refresh finalized state and read the transaction list.' };
+  }
+  const allUnverified = trade.exitReasons?.release === 'unverified' && trade.exitReasons?.refund === 'unverified' && trade.exitReasons?.payout === 'unverified';
+  if (trade.state === 'unverified' || allUnverified) {
+    return { state: 'unresolved', label: 'Unresolved', note: 'Finalized escrow state has not been verified in a fresh read. Refresh finalized state before taking action.' };
+  }
+  if (trade.intents.some(i => i.state === 'sent' || i.state === 'signed')) {
+    return { state: 'awaiting-confirmation', label: 'Awaiting confirmation', note: 'A settlement transaction has been signed or sent and is waiting for finalized confirmation.' };
+  }
+  if (trade.state === 'released') {
+    return { state: 'released', label: 'Released', note: 'Finalized state shows the escrow is released. The SOL stays in escrow until the separate payout completes.' };
+  }
+  if (trade.state === 'refunded') {
+    return { state: 'refunded', label: 'Refunded', note: 'Finalized state shows the escrow is refunded for the original seller. The SOL stays in escrow until the separate payout completes.' };
+  }
+  if (trade.state === 'funded') {
+    return { state: 'locked', label: 'Locked', note: 'Finalized state shows SOL principal is locked in escrow.' };
+  }
+  return { state: 'unresolved', label: 'Unresolved', note: 'Finalized escrow state could not be classified. Refresh finalized state.' };
+}
 const EMPTY_DRAFT = { seller: '', buyer: '', amountBaseUnits: '', fiatCurrency: '', fiatMinorUnits: '', fiatScale: '2',
   acceptWindowSeconds: '3600', escrowWindowSeconds: '86400', paymentInstructions: '' };
 export function SolanaLocalnetRoot() {
@@ -265,14 +323,28 @@ export function SolanaLocalnetRoot() {
   const walletScope = useRef<string | null>(null);
   const [riskChecks, setRiskChecks] = useState<Record<string, boolean>>({});
   const [received, setReceived] = useState<Record<string, boolean>>({}), [topUp, setTopUp] = useState<Record<string, string>>({});
+  const [copyFeedback, setCopyFeedback] = useState<SolanaCopyFeedback | null>(null);
   const busy = pending || snapshot?.phase === 'working', open = !!snapshot?.profileId;
   const exportOnly = client.current?.exportOnly === true, privateControls = !!client.current && !exportOnly;
   const watchOnly = client.current?.watchOnly === true;
   const clearPrivate = () => {
     inputEpoch.current++; backupBytes.current?.fill(0); backupBytes.current = null;
     if (backupInput.current) backupInput.current.value = '';
-    setPassphrase(''); setCreatePass(''); setCreateConfirm(''); setSourcePass(''); setNewPass(''); setRiskChecks({}); setReceived({}); setProposal(''); setDraft(EMPTY_DRAFT); setComposed(null); setRecovery(''); setRole('seller'); setBackup(null); setTopUp({});
+    setPassphrase(''); setCreatePass(''); setCreateConfirm(''); setSourcePass(''); setNewPass(''); setRiskChecks({}); setReceived({}); setProposal(''); setDraft(EMPTY_DRAFT); setComposed(null); setRecovery(''); setRole('seller'); setBackup(null); setTopUp({}); setCopyFeedback(null);
   };
+  async function copyWithFallback(scope: string, label: string, value: string) {
+    const clip = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
+    if (clip && typeof clip.writeText === 'function') {
+      try {
+        await clip.writeText(value);
+        if (active.current) setCopyFeedback({ scope, label, value, status: 'copied' });
+        return;
+      } catch {
+        // Fall through to manual-copy status below when clipboard access is denied or unavailable.
+      }
+    }
+    if (active.current) setCopyFeedback({ scope, label, value, status: 'fallback' });
+  }
   async function request(command: SolanaCommand) {
     const owned = client.current, interrupts = command.type === 'profile.lock' || command.type === 'review.cancel';
     if (!active.current || !owned || pendingRequest.current && !interrupts) {
@@ -570,9 +642,11 @@ export function SolanaLocalnetRoot() {
       <button disabled={blocked || !proposal} onClick={() => { if (pendingRequest.current) return; const text = proposal; setProposal(''); void request({ type: 'funding.proposal.import', text }); }}>Save seller funding proposal</button>
       <p>Retained trade bindings: {snapshot?.tradeCapacity.used} of {snapshot?.tradeCapacity.limit}. Existing recovery remains available when a restored profile exceeds this admission limit.</p>
     </section>}
-    {snapshot?.proposals.map(proposal => <section key={proposal.id} data-proposal-id={proposal.id} data-binding-status={proposal.bindingStatus}
+    {snapshot?.proposals.map(proposal => { const fundBadge = solanaProposalFundState(proposal), proposalCopyable = proposal.bindingStatus === 'available' && !proposal.recoveryRetained && !proposal.escrowConflict, copyScope = `proposal:${proposal.id}`; return <section key={proposal.id} data-proposal-id={proposal.id} data-binding-status={proposal.bindingStatus}
       data-proposal-state={proposal.state} data-wallet-connected={String(proposal.walletConnected)}>
-      <h2>Saved proposal</h2><p>Peer acceptance has not been established. Saving these terms does not prepare or send a transaction.</p>
+      <h2>Saved proposal</h2>
+      <p data-testid="solana-fund-status" data-fund-state={fundBadge.state}><strong>Fund status: {fundBadge.label}</strong>. {fundBadge.note}</p>
+      <p>Peer acceptance has not been established. Saving these terms does not prepare or send a transaction.</p>
       <p>Finalized escrow observation: {proposal.state}. Chain time: {proposal.chainTimeSeconds ?? 'Unavailable'}.</p>
       {proposal.restored && <p>Original provenance preserved after restore</p>}
       {proposal.bindingStatus === 'configuration-mismatch' && <p>Saved with a different local configuration</p>}
@@ -588,37 +662,50 @@ export function SolanaLocalnetRoot() {
           ['Seller nonce', proposal.terms.sellerNonce], ['Revision', proposal.terms.revision], ['Principal (lamports)', proposal.terms.amountBaseUnits],
           ['Acceptance deadline (chain seconds)', proposal.terms.acceptBeforeSeconds], ['Escrow expiry (chain seconds)', proposal.terms.escrowExpirySeconds],
         ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-      {proposal.bindingStatus === 'available' && !proposal.recoveryRetained && !proposal.escrowConflict &&
-        manualRisk(proposal.binding.tradeId, 'seller', proposal.manualRiskAcknowledged)}
-      {!watchOnly && proposal.bindingStatus === 'available' && !proposal.recoveryRetained && !proposal.escrowConflict && <div className="solana-actions">
+      {proposalCopyable && <div className="solana-actions" data-testid="solana-copy-actions">
+        <button type="button" onClick={() => void copyWithFallback(copyScope, 'trade ID', proposal.binding.tradeId)}>Copy trade ID</button>
+        {proposal.escrow && <button type="button" onClick={() => void copyWithFallback(copyScope, 'escrow PDA', proposal.escrow!)}>Copy escrow PDA</button>}
+      </div>}
+      {copyFeedback?.scope === copyScope && <p role="status" data-testid="solana-copy-status" data-copy-status={copyFeedback.status}>
+        {copyFeedback.status === 'copied' ? `Copied ${copyFeedback.label}: ` : `Clipboard unavailable. Copy ${copyFeedback.label} manually: `}<code>{copyFeedback.value}</code></p>}
+      {proposalCopyable && manualRisk(proposal.binding.tradeId, 'seller', proposal.manualRiskAcknowledged)}
+      {!watchOnly && proposalCopyable && <div className="solana-actions">
         <button disabled={blocked || !proposal.manualRiskAcknowledged} onClick={() => void request({ type: 'funding.wallet.connect', proposalId: proposal.id })}>Connect seller wallet</button>
         <button disabled={blocked || !proposal.manualRiskAcknowledged || !proposal.walletConnected || proposal.state !== 'absent' ||
           proposal.intents.some(intent => !['finalized', 'failed', 'dropped', 'cancelled'].includes(intent.state)) ||
           proposal.intents.some(intent => intent.action === 'fund' && intent.state === 'dropped' && !proposal.intents.some(next => next.replacementOf === intent.id))}
           onClick={() => void request({ type: 'funding.prepare', proposalId: proposal.id })}>Review funding</button>
       </div>}
-      {proposal.bindingStatus === 'available' && !proposal.recoveryRetained && !proposal.escrowConflict &&
-        journal(proposal.binding.tradeId, proposal.journalVersion)}
+      {proposalCopyable && journal(proposal.binding.tradeId, proposal.journalVersion)}
       <ul>{proposal.intents.map(intent => <li key={intent.id}>{intent.action}: {intent.state} {intent.signature && <code>{intent.signature}</code>}
+        {intent.signature && proposalCopyable && <button type="button" onClick={() => void copyWithFallback(copyScope, 'transaction signature', intent.signature!)}>Copy signature</button>}
         {!watchOnly && intent.action === 'fund' && intent.state === 'dropped' && !proposal.intents.some(next => next.replacementOf === intent.id) &&
-          proposal.bindingStatus === 'available' && !proposal.recoveryRetained && !proposal.escrowConflict &&
+          proposalCopyable &&
           <button disabled={blocked || !proposal.manualRiskAcknowledged || !proposal.walletConnected || proposal.state !== 'absent' ||
             proposal.intents.some(record => !['finalized', 'failed', 'dropped', 'cancelled'].includes(record.state))}
             onClick={() => void request({ type: 'funding.prepare', proposalId: proposal.id, rebuildOf: intent.identity ?? intent.id })}>Review new funding after this definitive drop</button>}
         {!proposal.recoveryRetained && intentDiagnostic(proposal.intentDiagnostics, intent, watchOnly)}
       </li>)}</ul>
-    </section>)}
+    </section>; })}
     {open && <section><h2>Import the original recovery document</h2>
       <div className="solana-field"><label htmlFor="solana-recovery-json">Recovery JSON</label><textarea id="solana-recovery-json" rows={5} value={recovery} maxLength={16384} onChange={e => setRecovery(e.target.value)} /></div>
       <div className="solana-field"><label htmlFor="solana-recovery-role">Your role</label><select id="solana-recovery-role" value={role} onChange={e => setRole(e.target.value as 'seller' | 'buyer')}><option value="seller">Seller</option><option value="buyer">Buyer</option></select></div>
       <button disabled={blocked || !recovery} onClick={() => void request({ type: 'recovery.import', text: recovery, role })}>Verify and save recovery document</button>
       <p>The document must name this local validator and the original immutable program. The escrow must already be funded.</p>
     </section>}
-    {snapshot?.trades.map(trade => <section key={trade.id} data-trade-id={trade.id} data-chain-state={trade.state} data-paid-out={String(trade.paidOut)}>
-      <h2>Escrow settlement</h2><dl><dt>Local network</dt><dd>{trade.networkId}</dd><dt>Network genesis</dt><dd>{trade.genesisHash}</dd>
+    {snapshot?.trades.map(trade => { const fundBadge = solanaTradeFundState(trade), copyScope = `trade:${trade.id}`; return <section key={trade.id} data-trade-id={trade.id} data-chain-state={trade.state} data-paid-out={String(trade.paidOut)}>
+      <h2>Escrow settlement</h2>
+      <p data-testid="solana-fund-status" data-fund-state={fundBadge.state}><strong>Fund status: {fundBadge.label}</strong>. {fundBadge.note}</p>
+      <dl><dt>Local network</dt><dd>{trade.networkId}</dd><dt>Network genesis</dt><dd>{trade.genesisHash}</dd>
         <dt>Wallet chain</dt><dd>{trade.walletChain}</dd><dt>Escrow</dt><dd>{trade.escrow}</dd><dt>Terms SHA-256</dt><dd>{trade.id}</dd><dt>Principal</dt><dd>{trade.amountBaseUnits} lamports</dd>
         <dt>Seller</dt><dd>{trade.seller}</dd><dt>Buyer</dt><dd>{trade.buyer}</dd><dt>Finalized state</dt><dd>{trade.state}{trade.paidOut ? ' · paid out' : ''}</dd>
         <dt>Finalized chain time</dt><dd>{trade.chainTimeSeconds ?? 'Unavailable'}</dd><dt>Deadline</dt><dd>{utc(trade.deadlineSeconds) ?? 'Date out of range'} (chain second {trade.deadlineSeconds})</dd></dl>
+      <div className="solana-actions" data-testid="solana-copy-actions">
+        <button type="button" onClick={() => void copyWithFallback(copyScope, 'trade ID', trade.id)}>Copy trade ID</button>
+        <button type="button" onClick={() => void copyWithFallback(copyScope, 'escrow PDA', trade.escrow)}>Copy escrow PDA</button>
+      </div>
+      {copyFeedback?.scope === copyScope && <p role="status" data-testid="solana-copy-status" data-copy-status={copyFeedback.status}>
+        {copyFeedback.status === 'copied' ? `Copied ${copyFeedback.label}: ` : `Clipboard unavailable. Copy ${copyFeedback.label} manually: `}<code>{copyFeedback.value}</code></p>}
       <ul data-testid="deadline-notes">{deadlineNotes(trade).map(note => <li key={note}>{note}</li>)}</ul>
       {trade.restored && <p>Recovered into this fresh profile. Original transaction provenance is preserved.</p>}
       <button disabled={blocked} onClick={() => void request({ type: 'recovery.export', tradeId: trade.id })}>Export public recovery JSON</button>
@@ -641,10 +728,11 @@ export function SolanaLocalnetRoot() {
         : `With this principal that wallet would still be ${trade.payoutRecipientBlock.shortfallLamports} lamports below the ${trade.payoutRecipientBlock.rentExemptMinimum} lamports the network requires it to hold. Once its own balance is at least ${trade.payoutRecipientBlock.rentExemptMinimum} lamports, review the payout again.`}</p>}
       {journal(trade.id, trade.journalVersion)}
       <ul>{trade.intents.map(intent => <li key={intent.id}>{intent.action}: {intent.state} {intent.signature && <code>{intent.signature}</code>}
+        {intent.signature && <button type="button" onClick={() => void copyWithFallback(copyScope, 'transaction signature', intent.signature!)}>Copy signature</button>}
         {intentDiagnostic(trade.intentDiagnostics, intent, watchOnly)}
         {!watchOnly && intent.canRebuild === true && intent.state === 'dropped' && ['release', 'refund', 'payout'].includes(intent.action) && <button disabled={blocked || !trade.manualRiskAcknowledged || (intent.action === 'release' && !received[trade.id])}
           onClick={() => void prepare(trade, intent.action as RecoveryAction, intent.identity ?? intent.id)}>Review a new {intent.action} after this definitive drop</button>}</li>)}</ul>
-    </section>)}
+    </section>; })}
     {!watchOnly && snapshot?.review && <section aria-labelledby="solana-review-title" data-review-id={snapshot.review.id}><h2 id="solana-review-title">Review this exact transaction</h2>
       <dl>{snapshot.review.fields.map(field => <div key={field.label}><dt>{field.label}</dt><dd>{field.value}</dd></div>)}</dl>
       <p data-testid="review-seconds-left">{reviewCountdown(snapshot.review.expiresAtMs, now)}</p>
