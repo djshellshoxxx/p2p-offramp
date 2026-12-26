@@ -393,7 +393,12 @@ export class LocalnetController {
           const session = this.#exchange!.session(command.sessionId); if (!session) fail('SESSION_NOT_FOUND');
           // Exchange selection pins seller intake against eviction. The UI's single display selection also supports
           // buyers and must not be confused with that persistent, seller-only protocol fact.
-          if (session.role === 'seller' && session.state === 'taken') value(this.#exchange!.select(command.sessionId));
+          if (session.role === 'seller' && session.state === 'taken') {
+            const pin = this.#exchange!.select(command.sessionId);
+            // A withdrawn listing cannot pin seller intake for a new offer (exchange.offer still refuses AD_UNAVAILABLE),
+            // but the seller must still be able to select an unanswered open take in the UI to obtain endId and cancel it.
+            if (!pin.ok && pin.code !== 'AD_UNAVAILABLE') value(pin);
+          }
           this.#sessionIds.add(command.sessionId); this.#selectedSessionId = command.sessionId; this.#selectedEndId = random(16);
         }
         else if (command.type === 'session.cancel' || command.type === 'session.reject') await this.#endSession(command);
