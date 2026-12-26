@@ -55,6 +55,7 @@ const FEATURE_ALIASES = Object.freeze({
 
 // Aligned with docs/adr/proposed/D8-merge-policy-and-branch-protection.md:31.
 const TIER_C_PATTERNS = [
+  { re: /^packages\/schemas\/src\/registry\.ts$/, reason: 'registry trust / strict release-verification JSON parser' },
   { re: /^contracts\//, reason: 'smart contract / escrow code (contracts/**)' },
   { re: /^packages\/escrow-evm\//, reason: 'EVM escrow package (packages/escrow-evm/**)' },
   { re: /^packages\/wallet\/(?:src\/|localnet\.ts$|contract-acceptance\.ts$)/, reason: 'wallet signing / EIP-712 / peer acceptance / execution (packages/wallet)' },
@@ -920,6 +921,7 @@ export function analyzeChanged(root = DEFAULT_ROOT, baseRef = 'HEAD', options = 
   const reverseDependentPackages = new Set();
   const affectedAreas = new Set();
   const verificationCommands = new Set();
+  const fallbackCommands = new Set();
   const directTests = new Set();
 
   for (const file of changedFiles) {
@@ -959,11 +961,14 @@ export function analyzeChanged(root = DEFAULT_ROOT, baseRef = 'HEAD', options = 
       affectedAreas.add('tooling');
     }
 
-    // Collect direct unit tests if file exists
+    // Collect direct tests or the existing per-file fallback verification commands
     if (existsSync(resolve(root, file)) && (file.startsWith('packages/') || file.startsWith('apps/web/') || file.startsWith('scripts/dev/'))) {
       try {
         const res = findTests(root, file);
         for (const t of res.directTests) directTests.add(t);
+        if (res.directTests.length === 0) {
+          for (const command of res.recommendedCommands) fallbackCommands.add(command);
+        }
       } catch {
         // Ignore deleted or non-mappable files
       }
@@ -1019,6 +1024,8 @@ export function analyzeChanged(root = DEFAULT_ROOT, baseRef = 'HEAD', options = 
       verificationCommands.add('npm run check:docs && npm run check:docs:bindings');
     }
   }
+
+  for (const command of fallbackCommands) verificationCommands.add(command);
 
   const tierInfo = classifyChangesTier(changedFiles);
 
