@@ -53,17 +53,27 @@ function GuidedDemo({ state, dispatch }: { readonly state: DemoState; readonly d
   const stageTitle = useRef<HTMLHeadingElement>(null);
   const main = useRef<HTMLElement>(null);
   const initialStage = useRef(true);
+  const manualReceiptField = useRef<HTMLTextAreaElement>(null);
   const [downloadNotice, setDownloadNotice] = useState('');
+  const [copyNotice, setCopyNotice] = useState('');
+  const [manualReceiptJson, setManualReceiptJson] = useState<string | null>(null);
   const liveQuote = quoteDemo(state.offerId, state.amount);
   const quote = state.quote ?? (liveQuote.ok ? liveQuote.value : null);
   const offer = DEMO_OFFERS.find(item => item.id === state.offerId) ?? DEMO_OFFERS[0]!;
   const finished = state.stage === 'completed' || state.stage === 'refunded';
   useEffect(() => {
     setDownloadNotice('');
+    setCopyNotice('');
+    setManualReceiptJson(null);
     if (initialStage.current) { initialStage.current = false; return; }
     if (state.stage === 'choose') amountInput.current?.focus();
     else stageTitle.current?.focus();
   }, [state.stage]);
+  useEffect(() => {
+    if (!manualReceiptJson) return;
+    manualReceiptField.current?.focus();
+    manualReceiptField.current?.select();
+  }, [manualReceiptJson]);
   function downloadReceipt() {
     const receipt = demoReceipt(state);
     if (!receipt) return;
@@ -78,6 +88,23 @@ function GuidedDemo({ state, dispatch }: { readonly state: DemoState; readonly d
       link.remove();
       if (url) { const objectUrl = url; window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000); }
     }
+  }
+  async function copyReceiptJson() {
+    const receipt = demoReceipt(state);
+    if (!receipt) return;
+    const payload = JSON.stringify(receipt, null, 2) + '\n';
+    const writer = typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function'
+      ? navigator.clipboard : null;
+    if (writer) {
+      try {
+        await writer.writeText(payload);
+        setManualReceiptJson(null);
+        setCopyNotice('Fictional demo receipt JSON copied to clipboard. It contains simulated data only.');
+        return;
+      } catch { /* Fall back to manual selection below. */ }
+    }
+    setManualReceiptJson(payload);
+    setCopyNotice('Clipboard unavailable — select and copy the fictional receipt JSON manually.');
   }
   return <div className="pages-demo">
     <a className="demo-skip" href="#/demo" onClick={event => { event.preventDefault(); main.current?.focus(); }}>Skip to demo</a>
@@ -158,8 +185,16 @@ function GuidedDemo({ state, dispatch }: { readonly state: DemoState; readonly d
               <div className="demo-state-symbol" aria-hidden="true">{state.stage === 'completed' ? '✓' : '↶'}</div>
               <p className="demo-muted">{state.stage === 'completed' ? <>You confirmed the fictional payment and released {decimalAmount(quote.amountMinor)} demo USDC to {quote.offer.name}.</> : <>You returned {decimalAmount(quote.amountMinor)} demo USDC to the seller after the simulated timeout.</>}</p>
               <p className="demo-complete-note">No crypto or fiat was transferred.</p>
-              <button className="demo-primary" type="button" onClick={downloadReceipt}>Download demo receipt <Arrow /></button>
+              <div className="demo-receipt-actions">
+                <button className="demo-primary" type="button" onClick={downloadReceipt}>Download demo receipt <Arrow /></button>
+                <button className="demo-secondary" type="button" onClick={() => { void copyReceiptJson(); }}>Copy fictional receipt JSON</button>
+              </div>
               {downloadNotice ? <p className="demo-helper" role="status">{downloadNotice}</p> : null}
+              {copyNotice ? <p className="demo-helper" role="status">{copyNotice}</p> : null}
+              {manualReceiptJson ? <div className="demo-receipt-fallback">
+                <label htmlFor="demo-receipt-json">Fictional receipt JSON (select and copy)</label>
+                <textarea id="demo-receipt-json" ref={manualReceiptField} readOnly rows={8} value={manualReceiptJson} onFocus={event => event.currentTarget.select()} />
+              </div> : null}
               <p className="demo-helper">The JSON receipt records this fictional walkthrough. It is not proof of payment.</p>
               <button className="demo-secondary" type="button" onClick={() => dispatch({ type: 'reset' })}>Try another demo trade</button>
             </> : null}
