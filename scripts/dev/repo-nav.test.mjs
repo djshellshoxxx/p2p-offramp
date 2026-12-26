@@ -1,0 +1,383 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_ROOT,
+  analyzeChanged,
+  classifyChangesTier,
+  classifyPathTier,
+  extractRelativeSpecifiers,
+  findFeature,
+  findTests,
+  formatSummary,
+  getDeps,
+  getSummary,
+  parseCliArgs,
+  runCli,
+  scanWorkspaceDeps,
+} from './repo-nav.mjs';
+import { resolveTool } from '../lib/tool-path.mjs';
+
+const CLI_PATH = fileURLToPath(new URL('./repo-nav.mjs', import.meta.url));
+
+function writeFixtureFile(root, relPath, content) {
+  const full = resolve(root, relPath);
+  mkdirSync(dirname(full), { recursive: true });
+  writeFileSync(full, content, 'utf8');
+}
+
+function runCaptured(argv) {
+  const out = [];
+  const err = [];
+  const code = runCli(argv, {
+    stdout: line => out.push(line),
+    stderr: line => err.push(line),
+  });
+  return { code, stdout: out.join('\n'), stderr: err.join('\n') };
+}
+
+test('summary returns compact <1,500-token orientation with exact repository inventory', () => {
+  const data = getSummary(DEFAULT_ROOT);
+  assert.equal(data.counts.packagesOptionalD7, 9);
+  assert.equal(data.counts.packagesCore + data.counts.packagesOptionalD7, data.counts.packagesTotal);
+  assert.ok(data.counts.packagesTotal >= 29);
+  assert.ok(data.counts.specs >= 173, `expected >=173 specs, got ${data.counts.specs}`);
+  assert.ok(data.apps.includes('web'));
+  assert.ok(data.contracts.includes('evm'));
+  assert.ok(data.contracts.includes('solana'));
+  assert.ok(data.authoritativeDocs.includes('agents.md'));
+  assert.ok(data.authoritativeDocs.includes('docs/ENGINEERING_MAP.md'));
+
+  const text = formatSummary(data);
+  const estTokens = Math.ceil(Buffer.byteLength(text, 'utf8') / 4);
+  assert.ok(estTokens < 1500, `expected <1500 est tokens, got ${estTokens}`);
+  assert.match(text, /ReleaseEnabled=0/);
+  assert.match(text, /D8 merge policy/);
+});
+
+test('feature lookup matches specs, packages, contracts, tests, and active docs without archive noise', () => {
+  const res = findFeature(DEFAULT_ROOT, 'escrow');
+  assert.ok(res.packages.some(p => p.package === 'wallet' || p.package === 'escrow-evm' || p.package === 'chain-solana'));
+  assert.ok(res.specs.some(s => s.path.includes('feature_1.1_multichain_escrow')));
+  assert.ok(res.appAndContracts.some(a => a.path.includes('BasicEscrow.sol')));
+  assert.ok(res.tests.length > 0);
+  assert.ok(res.docs.every(d => !d.path.startsWith('docs/archive/')));
+
+  const d9 = findFeature(DEFAULT_ROOT, 'd9');
+  assert.ok(d9.matchedTokens.includes('intent-journal'));
+  assert.ok(d9.packages.some(p => p.package === 'domain'));
+});
+
+test('tests maps source files, packages, escrow-evm nested tests, apps, contracts, and dev scripts', () => {
+  const tx = findTests(DEFAULT_ROOT, 'packages/domain/src/tx-lifecycle.ts');
+  assert.equal(tx.package, 'domain');
+  assert.ok(tx.directTests.includes('packages/domain/test/tx-lifecycle.test.mjs'));
+  assert.ok(tx.packageTests.length >= 10);
+  assert.ok(tx.recommendedCommands.some(c => c.includes('tx-lifecycle.test.mjs')));
+  assert.ok(tx.recommendedCommands.includes('npm run typecheck'));
+  assert.ok(tx.recommendedCommands.includes('npm run check:boundaries'));
+
+  const pkgOnly = findTests(DEFAULT_ROOT, 'exchange');
+  assert.equal(pkgOnly.targetKind, 'package');
+  assert.equal(pkgOnly.package, 'exchange');
+  assert.ok(pkgOnly.packageTests.length > 0);
+  assert.ok(pkgOnly.npmScripts.some(s => s.name === 'test' || s.name === 'test:exchange:evm'));
+
+  // L1: nested escrow-evm test discovery & npm run test:escrow recommendation
+  const escrowEvm = findTests(DEFAULT_ROOT, 'escrow-evm');
+  assert.equal(escrowEvm.package, 'escrow-evm');
+  assert.ok(escrowEvm.packageTests.includes('packages/escrow-evm/test/integration/escrow.test.mjs'));
+  assert.ok(escrowEvm.recommendedCommands.includes('npm run test:escrow'));
+
+  const navSelf = findTests(DEFAULT_ROOT, 'scripts/dev/repo-nav.mjs');
+  assert.ok(navSelf.directTests.includes('scripts/dev/repo-nav.test.mjs'));
+  assert.ok(navSelf.recommendedCommands.includes('node --test scripts/dev/repo-nav.test.mjs'));
+
+  const enCopy = findTests(DEFAULT_ROOT, 'apps/web/src/ui/locale/en.ts');
+  assert.ok(enCopy.recommendedCommands.some(c => c.includes('check:docs:bindings')));
+});
+
+test('M2: findTests rejects absolute paths, traversal escapes, outside symlinks, and canonicalizes internal .. paths', t => {
+  assert.throws(() => findTests(DEFAULT_ROOT, '/etc/passwd'), err => err.exitCode === 2 && /relative/i.test(err.message));
+  assert.throws(() => findTests(DEFAULT_ROOT, '../../../../etc/passwd'), err => err.exitCode === 2 && /escapes/i.test(err.message));
+
+  // Canonicalizes packages/domain/../../package.json -> package.json (never assigned to domain!)
+  const canonical = findTests(DEFAULT_ROOT, 'packages/domain/../../package.json');
+  assert.equal(canonical.sourcePath, 'package.json');
+  assert.equal(canonical.package, null);
+
+  // Symlink pointing outside repository root must be refused
+  const outer = mkdtempSync(join(tmpdir(), 'repo-nav-outer-'));
+  const repo = mkdtempSync(join(tmpdir(), 'repo-nav-repo-'));
+  t.after(() => {
+    rmSync(outer, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  });
+  const outsideFile = join(outer, 'secret.txt');
+  writeFileSync(outsideFile, 'secret\n', 'utf8');
+  mkdirSync(join(repo, 'packages/domain/src'), { recursive: true });
+  symlinkSync(outsideFile, join(repo, 'packages/domain/src/escape.ts'));
+  assert.throws(
+    () => findTests(repo, 'packages/domain/src/escape.ts'),
+    err => err.exitCode === 2 && /symlink/i.test(err.message)
+  );
+});
+
+test('deps resolves direct, reverse, transitive, and app consumers accurately', () => {
+  const ex = getDeps(DEFAULT_ROOT, 'exchange');
+  assert.equal(ex.target, 'exchange');
+  assert.equal(ex.optional, false);
+  assert.deepEqual(ex.directDeps, ['domain', 'nostr-crypto', 'relay']);
+  assert.ok(ex.reverseDeps.includes('wallet'));
+  assert.ok(ex.appConsumers.includes('apps/web/src/localnet'));
+  assert.ok(ex.transitiveDeps.includes('schemas'));
+  assert.ok(ex.transitiveDeps.includes('transport'));
+
+  const schemas = getDeps(DEFAULT_ROOT, 'packages/schemas');
+  assert.deepEqual(schemas.directDeps, []);
+  assert.ok(schemas.reverseDeps.includes('domain'));
+  assert.equal(schemas.kind, 'core-pure');
+
+  const meetup = getDeps(DEFAULT_ROOT, 'meetup');
+  assert.equal(meetup.optional, true);
+  assert.equal(meetup.kind, 'optional-d7');
+
+  const web = getDeps(DEFAULT_ROOT, 'apps/web');
+  assert.equal(web.kind, 'app');
+  assert.ok(web.directDeps.includes('domain'));
+  assert.ok(web.directDeps.includes('schemas'));
+  assert.ok(!web.directDeps.includes('meetup'));
+});
+
+test('M1: extractRelativeSpecifiers runs in linear time on adversarial ReDoS inputs and ignores comments', t => {
+  const adversarial = 'import' + ' '.repeat(2000) + 'from' + ' '.repeat(2000) + 'x';
+  const start = performance.now();
+  assert.deepEqual(extractRelativeSpecifiers(adversarial), []);
+  const elapsedMs = performance.now() - start;
+  assert.ok(elapsedMs < 50, `expected <50 ms on adversarial input, took ${elapsedMs.toFixed(2)} ms`);
+
+  // Also test unclosed block-comment storm
+  const unclosed = '/* '.repeat(4000);
+  const start2 = performance.now();
+  assert.deepEqual(extractRelativeSpecifiers(unclosed), []);
+  const elapsed2 = performance.now() - start2;
+  assert.ok(elapsed2 < 50, `expected <50 ms on unclosed comment input, took ${elapsed2.toFixed(2)} ms`);
+
+  // Positive extraction across from, side-effect, and dynamic imports
+  const sample = [
+    '// import { ghost } from "../gamma/index.ts";',
+    '/* export * from "../delta/index.ts"; */',
+    'import { a } from "../alpha/index.ts";',
+    'import "./side-effect.ts";',
+    'export * from "../beta/index.ts";',
+    'const lazy = () => import("../epsilon/index.ts");',
+  ].join('\n');
+  assert.deepEqual(extractRelativeSpecifiers(sample), [
+    '../alpha/index.ts',
+    '../beta/index.ts',
+    './side-effect.ts',
+    '../epsilon/index.ts',
+  ]);
+
+  const dir = mkdtempSync(join(tmpdir(), 'repo-nav-deps-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFixtureFile(dir, 'packages/alpha/index.ts', 'export const a = 1;\n');
+  writeFixtureFile(dir, 'packages/beta/index.ts', [
+    '// import { ghost } from "../gamma/index.ts";',
+    '/* export * from "../gamma/index.ts"; */',
+    'import { a } from "../alpha/index.ts";',
+    'export const b = a + 1;',
+  ].join('\n'));
+  writeFixtureFile(dir, 'packages/gamma/index.ts', 'export const ghost = 0;\n');
+  writeFixtureFile(dir, 'apps/web/src/ui/Main.tsx', 'import { b } from "../../../../packages/beta/index.ts";\nconsole.log(b);\n');
+
+  const graph = scanWorkspaceDeps(dir);
+  assert.deepEqual(graph.packages.get('beta').directDeps, ['alpha']);
+  assert.deepEqual(graph.packages.get('gamma').reverseDeps, []);
+  assert.deepEqual(graph.packages.get('alpha').reverseDeps, ['beta']);
+  assert.deepEqual(graph.packages.get('beta').appConsumers, ['apps/web/src/ui']);
+});
+
+test('H1: normative D8 Tier C rules, fail-closed Tier B default, and binding warnings', () => {
+  // Explicit Tier A allowlist
+  assert.equal(classifyPathTier('agents.md').tier, 'Tier A');
+  assert.equal(classifyPathTier('docs/ENGINEERING_MAP.md').tier, 'Tier A');
+  assert.equal(classifyPathTier('scripts/dev/repo-nav.mjs').tier, 'Tier A');
+  assert.equal(classifyPathTier('packages/domain/test/tx-lifecycle.test.mjs').tier, 'Tier A');
+
+  // Tier B product code + fail-closed default for non-allowlisted paths
+  assert.equal(classifyPathTier('packages/qr/src/codec.ts').tier, 'Tier B');
+  assert.equal(classifyPathTier('apps/web/src/ui/App.tsx').tier, 'Tier B');
+  assert.equal(classifyPathTier('apps/web/src/ui/locale/en.ts').tier, 'Tier B');
+  assert.equal(classifyPathTier('package.json').tier, 'Tier B');
+  assert.equal(classifyPathTier('package-lock.json').tier, 'Tier B');
+  assert.equal(classifyPathTier('tsconfig.json').tier, 'Tier B');
+  assert.equal(classifyPathTier('scripts/distribution/stage.mjs').tier, 'Tier B');
+  assert.equal(classifyPathTier('scripts/portal/build.mjs').tier, 'Tier B');
+  assert.equal(classifyPathTier('unknown-top-level.cfg').tier, 'Tier B');
+
+  // Normative D8 Tier C paths (aligned with D8-merge-policy-and-branch-protection.md:31)
+  const tierCPaths = [
+    'contracts/evm/src/BasicEscrow.sol',
+    'contracts/solana/programs/basic-escrow/src/lib.rs',
+    'packages/escrow-evm/package.json',
+    'packages/escrow-evm/test/integration/escrow.test.mjs',
+    'packages/wallet/src/evm-terms.ts',
+    'packages/wallet/localnet.ts',
+    'packages/chain-evm/src/reader.ts',
+    'packages/chain-solana/src/submit.ts',
+    'packages/nostr-crypto/src/nip44.ts',
+    'packages/identity/src/service.ts',
+    'packages/identity/index.ts',
+    'packages/security/index.ts',
+    'packages/security/release-context.ts',
+    'packages/security/update-view.ts',
+    'packages/security/src/release-manifest.ts',
+    'packages/security/src/content-policy.ts',
+    'packages/storage/index.ts',
+    'packages/storage/src/vault-crypto.ts',
+    'packages/domain/index.ts',
+    'packages/domain/localnet.ts',
+    'packages/domain/src/tx-lifecycle.ts',
+    'packages/exchange/src/messages.ts',
+    'packages/exchange/src/peer-acceptance.ts',
+    'docs/governance/README.md',
+    'docs/governance/qr-profile.decision.json',
+    'docs/wiki-source/claims-register.json',
+    'scripts/recovery/evm-cli.mjs',
+    'scripts/sepolia/deploy.mjs',
+    'security/testnet-trust/sepolia-release-key.pub.json',
+  ];
+  for (const p of tierCPaths) {
+    assert.equal(classifyPathTier(p).tier, 'Tier C', `expected Tier C for ${p}`);
+  }
+
+  const mixed = classifyChangesTier(['docs/ENGINEERING_MAP.md', 'apps/web/src/ui/locale/en.ts', 'packages/meetup/src/zone.ts']);
+  assert.equal(mixed.tier, 'Tier B');
+  assert.ok(mixed.warnings.some(w => w.includes('claims-register.json')));
+  assert.ok(mixed.warnings.some(w => w.includes('D7 optional package')));
+
+  const escalated = classifyChangesTier(['agents.md', 'contracts/evm/src/BasicEscrow.sol']);
+  assert.equal(escalated.tier, 'Tier C');
+  assert.match(escalated.approvalHint, /Written owner approval/);
+});
+
+test('H1/M3/L1: analyzeChanged preserves Tier C on renames, rejects pathspecs as refs, handles UTF-8 & untracked files, and maps tooling cleanly', t => {
+  // M3: repo file/dir names must be rejected as invalid refs (never silently treated as git pathspecs)
+  assert.throws(() => analyzeChanged(DEFAULT_ROOT, 'agents.md'), err => err.exitCode === 2 && /Invalid git ref/.test(err.message));
+  assert.throws(() => analyzeChanged(DEFAULT_ROOT, 'docs'), err => err.exitCode === 2 && /Invalid git ref/.test(err.message));
+
+  // L1: tooling area mapping & non-duplicated dev direct tests
+  const toolingRes = analyzeChanged(DEFAULT_ROOT, 'HEAD', {
+    files: ['scripts/distribution/stage.mjs', 'scripts/tests/tool-path.test.mjs', 'scripts/lib/tool-path.mjs'],
+  });
+  assert.ok(toolingRes.affectedAreas.includes('tooling'));
+  assert.ok(toolingRes.verificationCommands.includes('npm run test:tooling'));
+
+  const devPlusPkg = analyzeChanged(DEFAULT_ROOT, 'HEAD', {
+    files: ['scripts/dev/repo-nav.mjs', 'packages/domain/src/tx-lifecycle.ts'],
+  });
+  const navCmds = devPlusPkg.verificationCommands.filter(c => c.includes('repo-nav.test.mjs'));
+  assert.equal(navCmds.length, 1, `expected repo-nav.test.mjs once, got: ${JSON.stringify(navCmds)}`);
+
+  // Real git repo: clean, dirty, untracked on non-HEAD ref, UTF-8 path, and Tier C rename (--no-renames)
+  const dir = mkdtempSync(join(tmpdir(), 'repo-nav-git-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = resolveTool('git');
+  const runGit = args => execFileSync(git, args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+
+  writeFixtureFile(dir, 'package.json', JSON.stringify({ name: 'fixture', scripts: { test: 'node --test' } }));
+  writeFixtureFile(dir, 'packages/schemas/index.ts', 'export const v = 1;\n');
+  writeFixtureFile(dir, 'packages/domain/index.ts', 'import { v } from "../schemas/index.ts";\nexport const d = v;\n');
+  writeFixtureFile(dir, 'packages/domain/src/tx-lifecycle.ts', 'export const step = 1;\n');
+  writeFixtureFile(dir, 'packages/domain/test/tx-lifecycle.test.mjs', 'import "../src/tx-lifecycle.ts";\n');
+  writeFixtureFile(dir, 'packages/wallet/src/evm-terms.ts', 'export const terms = 1;\n');
+
+  runGit(['init', '-q']);
+  runGit(['config', 'user.email', 'test@example.invalid']);
+  runGit(['config', 'user.name', 'Test']);
+  runGit(['add', '.']);
+  runGit(['commit', '-q', '-m', 'init']);
+
+  // Clean tree vs HEAD
+  const clean = analyzeChanged(dir, 'HEAD');
+  assert.equal(clean.changedCount, 0);
+  assert.equal(clean.d8Tier, 'Tier A');
+
+  // H1: renaming a Tier C file into docs/ must still classify as Tier C via --no-renames!
+  mkdirSync(join(dir, 'docs'), { recursive: true });
+  runGit(['mv', 'packages/wallet/src/evm-terms.ts', 'docs/moved-terms.md']);
+  runGit(['commit', '-q', '-m', 'move tier c file to docs']);
+  const renamed = analyzeChanged(dir, 'HEAD~1');
+  assert.ok(renamed.changedFiles.includes('packages/wallet/src/evm-terms.ts'));
+  assert.equal(renamed.d8Tier, 'Tier C');
+
+  // M3: untracked working-tree file + non-ASCII UTF-8 filename included on non-HEAD single ref (HEAD~1)
+  writeFixtureFile(dir, 'docs/café-notes.md', '# Café\n');
+  const withUntracked = analyzeChanged(dir, 'HEAD~1');
+  assert.ok(withUntracked.changedFiles.includes('docs/café-notes.md'));
+
+  // Committed range HEAD~1..HEAD must NOT include untracked working-tree files
+  const rangeOnly = analyzeChanged(dir, 'HEAD~1..HEAD');
+  assert.ok(!rangeOnly.changedFiles.includes('docs/café-notes.md'));
+  assert.equal(rangeOnly.d8Tier, 'Tier C');
+});
+
+test('CLI handles --json, --help, argument errors, and rejects git option injection', () => {
+  assert.deepEqual(parseCliArgs(['--json', 'deps', 'exchange']), {
+    command: 'deps',
+    args: ['exchange'],
+    json: true,
+    help: false,
+    root: DEFAULT_ROOT,
+  });
+
+  const helpRes = runCaptured(['--help']);
+  assert.equal(helpRes.code, 0);
+  assert.match(helpRes.stdout, /Usage: node scripts\/dev\/repo-nav\.mjs/);
+
+  const missingCmd = runCaptured([]);
+  assert.equal(missingCmd.code, 2);
+
+  const badCmd = runCaptured(['nonexistent', '--json']);
+  assert.equal(badCmd.code, 2);
+  assert.equal(JSON.parse(badCmd.stdout).ok, false);
+
+  const unknownPkg = runCaptured(['deps', 'does-not-exist', '--json']);
+  assert.equal(unknownPkg.code, 1);
+  assert.equal(JSON.parse(unknownPkg.stdout).ok, false);
+
+  const injection = runCaptured(['changed', '--exec=evil', '--json']);
+  assert.equal(injection.code, 2);
+
+  const refDash = runCaptured(['changed', 'bad ref with spaces', '--json']);
+  assert.equal(refDash.code, 2);
+  assert.match(JSON.parse(refDash.stdout).error, /Invalid git ref/);
+
+  const pathspecRef = runCaptured(['changed', 'agents.md', '--json']);
+  assert.equal(pathspecRef.code, 2);
+  assert.match(JSON.parse(pathspecRef.stdout).error, /Invalid git ref/);
+});
+
+test('subprocess CLI emits valid JSON for all five subcommands quickly', () => {
+  const cases = [
+    ['summary', '--json'],
+    ['feature', 'escrow', '--json'],
+    ['tests', 'packages/domain/src/tx-lifecycle.ts', '--json'],
+    ['deps', 'exchange', '--json'],
+    ['changed', 'HEAD', '--json'],
+  ];
+  for (const args of cases) {
+    const start = performance.now();
+    const raw = execFileSync(process.execPath, [CLI_PATH, ...args], { cwd: DEFAULT_ROOT, encoding: 'utf8' });
+    const elapsedMs = performance.now() - start;
+    const parsed = JSON.parse(raw);
+    assert.equal(typeof parsed, 'object');
+    assert.ok(parsed !== null);
+    assert.ok(elapsedMs < 1000, `command "${args.join(' ')}" took ${elapsedMs.toFixed(1)} ms`);
+  }
+});
