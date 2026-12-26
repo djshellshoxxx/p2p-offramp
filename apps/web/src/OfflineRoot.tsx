@@ -33,7 +33,31 @@ function useTradeReviewController(): TradeReviewController {
   return trade;
 }
 
-let lastDisposal: Promise<void> = Promise.resolve();
+const DISPOSE_WAIT_TIMEOUT_MS = 2_500;
+let lifecycleQueue: Promise<void> = Promise.resolve();
+
+function boundedSettle(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  return new Promise<void>(resolve => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    promise.then(finish, finish);
+  });
+}
+
+function enqueueDisposal(target: AppServices): Promise<void> {
+  const next = () => {
+    try { return boundedSettle(Promise.resolve(target.dispose()), DISPOSE_WAIT_TIMEOUT_MS); }
+    catch { return Promise.resolve(); }
+  };
+  lifecycleQueue = lifecycleQueue.then(next, next);
+  return lifecycleQueue;
+}
 
 export function OfflineRoot({ entryModuleUrl }: { readonly entryModuleUrl: string }) {
   const appLink = deriveGenericAppLink(entryModuleUrl);
@@ -54,29 +78,29 @@ export function OfflineRoot({ entryModuleUrl }: { readonly entryModuleUrl: strin
       ended = true;
       const target = owned;
       owned = null;
-      // Start disposal synchronously on pagehide/unmount and retire ownership exactly once,
-      // chaining onto lastDisposal so rapid SPA remounts wait for prior Worker cleanup.
-      if (target) {
-        try { lastDisposal = Promise.resolve(target.dispose()).catch(() => {}); }
-        catch { lastDisposal = Promise.resolve(); }
-      }
+      if (target) void enqueueDisposal(target);
     };
     const pagehide = (event: PageTransitionEvent) => { if (!event.persisted) dispose(); };
     window.addEventListener('pagehide', pagehide);
-    void (async () => {
+    // Serialize startup behind any in-flight prior startup/teardown on lifecycleQueue so
+    // StrictMode double-mounts and rapid SPA round-trips never overlap two vault Workers.
+    const startupStep = async () => {
+      if (ended) return;
       try {
-        await lastDisposal;
-        if (ended) return;
         const result = await startWithRequiredApis(startupCapabilities, () => startAppServices({ diagnostics }));
         if (ended) {
-          if (result.ok) { lastDisposal = Promise.resolve(result.value.dispose()).catch(() => {}); await lastDisposal; }
+          if (result.ok) {
+            try { await boundedSettle(Promise.resolve(result.value.dispose()), DISPOSE_WAIT_TIMEOUT_MS); }
+            catch { /* No UI to publish to after retirement. */ }
+          }
           return;
         }
         if (result.ok) { owned = result.value; setServices(result.value); }
         else setStartupError(result.error.code);
       } catch { if (!ended) setStartupError('PROTOCOL_ERROR'); }
       finally { if (!ended) setStarting(false); }
-    })();
+    };
+    lifecycleQueue = lifecycleQueue.then(startupStep, startupStep);
     return () => { window.removeEventListener('pagehide', pagehide); dispose(); };
   }, [startupCapabilities, diagnostics]);
   return <App services={services} starting={starting} startupError={startupError} trade={trade} diagnostics={diagnostics} appLink={appLink} startupCapabilities={startupCapabilities} />;

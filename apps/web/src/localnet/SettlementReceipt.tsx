@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useContext, useState } from 'react';
 import {
   EVM_ZERO_ADDRESS,
   reconcileDeferredPayout,
@@ -8,6 +8,7 @@ import {
 } from '../../../../packages/domain/index.ts';
 import { formatExactBaseUnits } from '../ui/trade/review-field-format.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
+import { LocalnetAssetsContext } from './LocalnetTradeFacts.tsx';
 import type { LocalnetSettlement, LocalnetTradeView } from './protocol.ts';
 
 const EVM_ADDRESS = /^0x[0-9a-f]{40}$/;
@@ -23,6 +24,7 @@ const RECONCILIATION_STATUS_LABEL: Readonly<Record<DeferredPayoutStatus, string>
 });
 
 export interface LocalnetSettlementReconcileOptions {
+  readonly assetAddress?: string | null | undefined;
   readonly escrowAddress?: string | undefined;
   readonly priorCreditOf?: string | undefined;
   readonly withdrawalReceipt?: VerifiedWithdrawnReceipt | null | undefined;
@@ -45,7 +47,7 @@ export function reconcileLocalnetSettlement(
       : null;
   if (disposition === null) return null;
 
-  const rawToken = trade.approval?.token?.toLowerCase();
+  const rawToken = (options.assetAddress ?? trade.approval?.token)?.toLowerCase();
   const asset = rawToken && EVM_ADDRESS.test(rawToken) ? rawToken : EVM_ZERO_ADDRESS;
   const rawEscrow = (options.escrowAddress ?? trade.approval?.spender)?.toLowerCase();
   const escrowAddress = rawEscrow && EVM_ADDRESS.test(rawEscrow) && rawEscrow !== EVM_ZERO_ADDRESS
@@ -121,17 +123,21 @@ function aggregateCreditNote(reconciliation: Readonly<DeferredPayoutReconciliati
     : 'Verified finalized Withdrawn receipt covers this trade\'s deferred principal.';
 }
 
-export function SettlementReceipt({ trade, busy, check, escrowAddress, priorCreditOf, withdrawalReceipt }: {
+export function SettlementReceipt({ trade, busy, check, assetAddress, escrowAddress, priorCreditOf, withdrawalReceipt }: {
   trade: LocalnetTradeView; busy: boolean; check: (hash: string) => void;
-  escrowAddress?: string; priorCreditOf?: string; withdrawalReceipt?: VerifiedWithdrawnReceipt | null;
+  assetAddress?: string | null; escrowAddress?: string; priorCreditOf?: string; withdrawalReceipt?: VerifiedWithdrawnReceipt | null;
 }) {
   const [entered, setEntered] = useState<string | null>(null);
+  const assets = useContext(LocalnetAssetsContext);
   if (trade.chainState !== 'released' && trade.chainState !== 'refunded') return null;
   const action = trade.chainState === 'released' ? 'release' : 'refund';
   const known = trade.intents.find(intent => intent.action === action && intent.state === 'finalized' && intent.hash);
   const hash = entered ?? known?.hash ?? '';
   const receipt = trade.settlement?.hash === hash ? trade.settlement : null;
-  const reconciliation = receipt ? reconcileLocalnetSettlement(trade, receipt, { escrowAddress, priorCreditOf, withdrawalReceipt }) : null;
+  const resolvedAssetAddress = assetAddress ?? assets?.find(candidate => candidate.id === trade.assetId)?.address ?? undefined;
+  const reconciliation = receipt
+    ? reconcileLocalnetSettlement(trade, receipt, { assetAddress: resolvedAssetAddress, escrowAddress, priorCreditOf, withdrawalReceipt })
+    : null;
   // Read with the escrow state, without a transaction hash, so both roles see a payout that the escrow still holds.
   const credit = trade.recipientCredit ?? null, recorded = credit !== null && credit !== 'unavailable' ? credit : null;
   const settlementCallerRole = receipt

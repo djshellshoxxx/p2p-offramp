@@ -105,7 +105,7 @@ export const offlineRecoveryVerifierMessages = Object.freeze({
   fileLabel: 'Load JSON artifact file (optional)',
   payloadLabel: 'Recovery package, archive, references, or ABI/IDL JSON',
   payloadPlaceholder: '{"format":"p2p-offramp/offline-recovery-references/v1",...}',
-  trustRootLabel: 'Pinned trust root JSON (required for signed bundles & archives unless embedded)',
+  trustRootLabel: 'Pinned trust root JSON (required out of band for signed bundles & archives)',
   trustRootPlaceholder: '{"pinnedKeyId":"...","trustedKeys":[...],"expectedChannel":"..."}',
   anchorLabel: 'Previous trusted registry anchor JSON (optional anti-rollback check)',
   anchorPlaceholder: '{"channel":"...","sequence":1,"epoch":1,...}',
@@ -765,11 +765,11 @@ export async function verifyOfflineRecoveryInput(
     const payloadObj = parsedPayload.value;
     const isWrapper = isPlainRecord(payloadObj) && isPlainRecord(payloadObj.archive);
     const rawArchive = isWrapper ? payloadObj.archive : payloadObj;
-    const trustRoot = uiTrustRoot ?? (isWrapper && isPlainRecord(payloadObj.trustRoot) ? (payloadObj.trustRoot as unknown as DeploymentTrustRoot) : null);
-    const previousAnchor = uiAnchor ?? (isWrapper && isPlainRecord(payloadObj.previousAnchor) ? (payloadObj.previousAnchor as unknown as TrustedRegistryAnchor) : undefined);
-    const archiveMode =
-      input.archiveMode ??
-      (isWrapper && (payloadObj.mode === 'current' || payloadObj.mode === 'historical-offline') ? payloadObj.mode : 'historical-offline');
+    // Security (D2 fail-closed): NEVER read trustRoot, previousAnchor, or verification mode
+    // from inside the untrusted payload being verified. Only caller/UI-supplied out-of-band pins are trusted.
+    const trustRoot = uiTrustRoot;
+    const previousAnchor = uiAnchor;
+    const archiveMode = input.archiveMode ?? 'historical-offline';
 
     const hydratedArchive = hydrateArchiveInput(rawArchive);
     if (!hydratedArchive) {
@@ -851,11 +851,10 @@ export async function verifyOfflineRecoveryInput(
   const payloadObj = parsedPayload.value;
   const isWrapper = isPlainRecord(payloadObj) && isPlainRecord(payloadObj.bundle);
   const rawBundle = isWrapper ? payloadObj.bundle : payloadObj;
-  const trustRoot = uiTrustRoot ?? (isWrapper && isPlainRecord(payloadObj.trustRoot) ? (payloadObj.trustRoot as unknown as DeploymentTrustRoot) : null);
-  const previousAnchor = uiAnchor ?? (isWrapper && isPlainRecord(payloadObj.previousAnchor) ? (payloadObj.previousAnchor as unknown as TrustedRegistryAnchor) : undefined);
-  const archiveMode =
-    input.archiveMode ??
-    (isWrapper && (payloadObj.archiveMode === 'current' || payloadObj.archiveMode === 'historical-offline') ? payloadObj.archiveMode : 'historical-offline');
+  // Security (D2 fail-closed): NEVER read trustRoot, previousAnchor, or archiveMode from untrusted payload JSON.
+  const trustRoot = uiTrustRoot;
+  const previousAnchor = uiAnchor;
+  const archiveMode = input.archiveMode ?? 'historical-offline';
 
   const hydratedBundle = hydrateBundleInput(rawBundle);
   if (!hydratedBundle) {

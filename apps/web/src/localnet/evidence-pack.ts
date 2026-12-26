@@ -577,9 +577,7 @@ export function redactPaymentReferencePreview(reference: string): string {
   const cleaned = redactSensitiveEvidenceText(reference).replace(/\s+/g, ' ').trim();
   if (cleaned.length === 0) return '[REDACTED_REF]';
   if (/\[REDACTED_(?:EMAIL|IBAN|HANDLE|NUMBER|SECRET)\]/.test(cleaned)) {
-    return cleaned.length > EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars
-      ? `${cleaned.slice(0, EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars)}...`
-      : cleaned;
+    return '[REDACTED_REF]';
   }
   if (cleaned.length <= 4) return '[REDACTED_REF]';
   const tail = cleaned.slice(-4);
@@ -1374,12 +1372,20 @@ export async function buildEvidencePack(
       if (input.disclosureScope === 'full-private-for-counterparty' && sessionEntry.domainRecord !== null) {
         const priv = sessionEntry.domainRecord.privateLocalFields;
         if (priv.paymentReference !== null) {
+          const refSecret = detectForbiddenSecretPatterns(priv.paymentReference);
+          if (refSecret !== null) {
+            return fail('FORBIDDEN_SECRET_MATERIAL', `In-memory payment reference appears to contain ${refSecret} and was refused.`);
+          }
           const refHash = await digestSha256Hex(sha256, concatBytes([utf8.encode('ref:'), utf8.encode(priv.paymentReference)]));
           if (refHash !== verified.value.paymentReferenceSha256) {
             return fail('ENTRY_INTEGRITY_MISMATCH', 'In-memory payment reference does not match its SHA-256 commitment.');
           }
         }
         if (priv.note !== null) {
+          const noteSecret = detectForbiddenSecretPatterns(priv.note);
+          if (noteSecret !== null) {
+            return fail('FORBIDDEN_SECRET_MATERIAL', `In-memory evidence note appears to contain ${noteSecret} and was refused.`);
+          }
           const noteHash = await digestSha256Hex(sha256, concatBytes([utf8.encode('note:'), utf8.encode(priv.note)]));
           if (noteHash !== verified.value.noteSha256) {
             return fail('ENTRY_INTEGRITY_MISMATCH', 'In-memory evidence note does not match its SHA-256 commitment.');

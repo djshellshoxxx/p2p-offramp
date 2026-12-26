@@ -301,6 +301,15 @@ test('offline verifier authenticates signed recovery bundles, enforces D2 KEY_UN
   assert.equal(unpinned.status, 'unpinned');
   assert.equal(unpinned.code, 'KEY_UNPINNED');
 
+  // 2b. D2 fail-closed: attacker-forged trustRoot embedded in wrapper or bundle payload JSON MUST NEVER verify.
+  const wrappedEmbeddedBundle = JSON.stringify({ bundle: bundleJsonObj, trustRoot });
+  const wrappedUnpinned = await verifyOfflineRecoveryInput({ payloadText: wrappedEmbeddedBundle });
+  assert.equal(wrappedUnpinned.status, 'unpinned');
+  assert.equal(wrappedUnpinned.code, 'KEY_UNPINNED');
+  const flatEmbeddedBundle = JSON.stringify({ ...bundleJsonObj, trustRoot });
+  const flatRejected = await verifyOfflineRecoveryInput({ payloadText: flatEmbeddedBundle });
+  assert.notEqual(flatRejected.status, 'verified');
+
   // 3. Tampered bundle termsHash is refused offline.
   const tampered = structuredClone(bundleJsonObj);
   tampered.termsHash = '0'.repeat(64);
@@ -350,6 +359,18 @@ test('offline verifier authenticates standalone deployment archives, EVM ABI, So
   });
   assert.equal(archiveUnpinned.status, 'unpinned');
   assert.equal(archiveUnpinned.code, 'KEY_UNPINNED');
+
+  // Embedded trustRoot inside a standalone deployment archive wrapper or payload MUST also be ignored (D2 fail-closed).
+  const archiveWrappedUnpinned = await verifyOfflineRecoveryInput({
+    payloadText: JSON.stringify({ archive: archiveJsonObj, trustRoot }),
+  });
+  assert.equal(archiveWrappedUnpinned.status, 'unpinned');
+  assert.equal(archiveWrappedUnpinned.code, 'KEY_UNPINNED');
+  const archiveEmbeddedUnpinned = await verifyOfflineRecoveryInput({
+    payloadText: JSON.stringify({ ...archiveJsonObj, trustRoot }),
+  });
+  assert.equal(archiveEmbeddedUnpinned.status, 'unpinned');
+  assert.equal(archiveEmbeddedUnpinned.code, 'KEY_UNPINNED');
 
   // Recovery references export validation (never claims signed authority).
   const refsValid = await verifyOfflineRecoveryInput({ payloadText: recoveryReferencesText });

@@ -16,7 +16,6 @@ import {
   createEvidenceEntry,
   EVIDENCE_PACK_LIMITS,
   evaluateDisputeEligibility,
-  getDefaultLocalEvidenceStorage,
   loadTradeEvidenceState,
   LOCAL_EVIDENCE_KINDS,
   PAYMENT_EVIDENCE_NON_AUTHORITY,
@@ -50,7 +49,7 @@ export const localnetEvidenceMessages = Object.freeze({
   openSummaryHelp:
     'Do not enter passphrases, private keys, bank account numbers, IBANs, or emails. Stored summaries are strictly PII-redacted.',
   openButton: 'Open local evidence record',
-  openedNotice: 'Local payment evidence record is open for this trade. Only SHA-256 commitments and redacted previews are saved in browser storage.',
+  openedNotice: 'Local payment evidence record is open for this trade. Only SHA-256 commitments and redacted previews are kept in session state.',
   recoveredNotice: 'Restored saved local evidence commitments for this trade after reload.',
   corruptedNotice: (ignored: number) =>
     ignored > 0
@@ -175,16 +174,22 @@ export function LocalnetEvidencePanel({ trade, nowMs, storage, sha256 }: Localne
   const [verifyError, setVerifyError] = useState<string | null>(null);
   const verifyResultRef = useRef<HTMLDivElement>(null);
 
-  const resolveStorage = (): EvidenceStorageLike | null =>
-    storage !== undefined ? storage : getDefaultLocalEvidenceStorage();
+  // Privacy boundary: keep evidence state session-only in memory unless a caller explicitly injects
+  // a vault-backed or test storage adapter. Never write unencrypted trade IDs or previews to window.localStorage.
+  const resolveStorage = (): EvidenceStorageLike | null => storage ?? null;
 
-  // Restore persisted digest-only evidence commitments for this trade on mount or trade change.
+  // Reset session state and draft inputs on mount or trade change; restore only when an explicit storage adapter is injected.
   useEffect(() => {
     let active = true;
     setRecordOpen(false);
     setOpenedAtSeconds(null);
     setSummaryNote('');
     setEntries([]);
+    setPaymentRef('');
+    setArtifactSha256('');
+    setNote('');
+    setRailHint('');
+    setVerifyText('');
     setStatusNotice(null);
     setErrorNotice(null);
     setBuiltPack(null);

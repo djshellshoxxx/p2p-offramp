@@ -60,22 +60,26 @@ export interface ChatProjectionOptions {
 
 export type TradeChatInput = Pick<LocalnetTradeView, 'chat' | 'chatUnavailable' | 'chatRefusal'>;
 
-const MAX_DATE_SECONDS = 8_640_000_000_000;
+/** Threshold separating Unix seconds (valid through year 5138) from Unix milliseconds (Date.now() ~ 1.7e12). */
+const MILLISECOND_THRESHOLD = 100_000_000_000;
+const MAX_DATE_MS = 8_640_000_000_000_000;
 const UNAVAILABLE_RELAY_STATES = new Set(['closed', 'failed', 'banned', 'blocked']);
 const DEGRADED_RELAY_STATES = new Set(['degraded', 'backoff', 'connecting', 'idle']);
 
-/** Formats a Unix-second chat timestamp safely without ever throwing or rendering "Invalid Date". */
-export function formatChatTimestamp(createdAtSeconds: number, options: Pick<ChatProjectionOptions, 'locale' | 'timeZone'> = {}): string {
-  if (typeof createdAtSeconds !== 'number' || !Number.isFinite(createdAtSeconds) || createdAtSeconds <= 0 || createdAtSeconds > MAX_DATE_SECONDS) {
+/** Formats a Unix-second or Unix-millisecond chat timestamp safely without ever throwing or rendering "Invalid Date". */
+export function formatChatTimestamp(createdAt: number, options: Pick<ChatProjectionOptions, 'locale' | 'timeZone'> = {}): string {
+  if (typeof createdAt !== 'number' || !Number.isFinite(createdAt) || createdAt <= 0 || createdAt > MAX_DATE_MS) {
     return 'Time unavailable';
   }
-  const wholeSeconds = Math.trunc(createdAtSeconds);
+  const whole = Math.trunc(createdAt);
+  const epochMs = whole >= MILLISECOND_THRESHOLD ? whole : whole * 1000;
+  if (epochMs <= 0 || epochMs > MAX_DATE_MS) return 'Time unavailable';
   try {
     return new Intl.DateTimeFormat(options.locale, {
       dateStyle: 'short',
       timeStyle: 'short',
       ...(options.timeZone === undefined ? {} : { timeZone: options.timeZone }),
-    }).format(wholeSeconds * 1000);
+    }).format(epochMs);
   } catch {
     return 'Time unavailable';
   }

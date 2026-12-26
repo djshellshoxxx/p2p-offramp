@@ -39,12 +39,12 @@ export type CopyResult =
   | { readonly ok: true; readonly fallback: false; readonly message: string; readonly selected: false }
   | { readonly ok: false; readonly fallback: true; readonly message: string; readonly selected: boolean };
 
-const PEM_BEGIN_TOKEN = '-----BEGIN ';
-const PEM_PRIVATE_KEY_TOKEN = 'PRIVATE KEY-----';
+const PEM_PRIVATE_KEY_RE = /-----BEGIN\s+[A-Z0-9\s-]*PRIVATE KEY-----/i;
+const NOSTR_NSEC_RE = /\bnsec1[023456789acdefghjklmnpqrstuvwxyz]{20,}\b/i;
+const EXTENDED_XPRV_RE = /\b[tx]prv[1-9A-HJ-NP-Za-km-z]{20,}\b/;
 
 function containsPrivateKeyMarker(value: string): boolean {
-  const start = value.indexOf(PEM_BEGIN_TOKEN);
-  return start >= 0 && value.indexOf(PEM_PRIVATE_KEY_TOKEN, start) > start;
+  return PEM_PRIVATE_KEY_RE.test(value) || NOSTR_NSEC_RE.test(value) || EXTENDED_XPRV_RE.test(value);
 }
 
 function isSelectableInput(target: unknown): target is SelectableInputLike {

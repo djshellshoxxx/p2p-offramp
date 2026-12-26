@@ -238,7 +238,8 @@ test('privacy redaction and secret-material detection refuse keys, passphrases, 
     assert.match(redacted, /\[REDACTED_SECRET\]/);
   }
 
-  assert.equal(redactPaymentReferencePreview('ACCT-9876543210'), 'ACCT-[REDACTED_NUMBER]');
+  assert.equal(redactPaymentReferencePreview('ACCT-9876543210'), '[REDACTED_REF]');
+  assert.equal(redactPaymentReferencePreview('Jane Doe acct 123456 ref TX99A'), '[REDACTED_REF]');
   assert.equal(redactPaymentReferencePreview('WIRE-AB12CD'), '***12CD');
   assert.equal(redactPaymentReferencePreview('123'), '[REDACTED_REF]');
 
@@ -366,6 +367,29 @@ test('tamper-evident evidence pack requires explicit consent, redacts PII in red
   const protoPollution = await verifyEvidencePackJson('{"__proto__":{"polluted":true}}');
   assert.equal(protoPollution.ok, false);
   assert.equal(protoPollution.code, 'MALFORMED_JSON');
+
+  // Refuses secret material injected into privateLocalFields even if caller bypassed createEvidenceEntry.
+  const injectedSecretEntry = {
+    record: entry.value.record,
+    privatePlaintextAvailable: true,
+    domainRecord: {
+      ...entry.value.domainRecord,
+      privateLocalFields: {
+        paymentReference: 'nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq',
+        note: null,
+      },
+    },
+  };
+  const secretExport = await buildEvidencePack({
+    trade,
+    entries: [injectedSecretEntry],
+    disclosureScope: 'full-private-for-counterparty',
+    disclosureConsentConfirmed: true,
+    disputeOpenedAtSeconds: '1700000150',
+    exportedAtSeconds: '1700000300',
+  });
+  assert.equal(secretExport.ok, false);
+  assert.equal(secretExport.error.code, 'FORBIDDEN_SECRET_MATERIAL');
 
   // Enforces <= 32 entries cap.
   const tooMany = await buildEvidencePack({

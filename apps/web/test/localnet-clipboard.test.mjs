@@ -92,6 +92,20 @@ test('copyTextToClipboard refuses empty inputs and PEM private-key blocks withou
   const pem = ['-----BEGIN ', 'EC ', 'PRIVATE KEY-----\nabc'].join('');
   const refused = await copyTextToClipboard(pem, { clipboard });
   assert.deepEqual(refused, { ok: false, fallback: true, message: CLIPBOARD_SECRET_REFUSED_MESSAGE, selected: false });
+
+  const lowerPem = ['-----begin ', 'private key-----\nabc'].join('');
+  assert.deepEqual(
+    await copyTextToClipboard(lowerPem, { clipboard }),
+    { ok: false, fallback: true, message: CLIPBOARD_SECRET_REFUSED_MESSAGE, selected: false },
+  );
+  assert.deepEqual(
+    await copyTextToClipboard('nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq', { clipboard }),
+    { ok: false, fallback: true, message: CLIPBOARD_SECRET_REFUSED_MESSAGE, selected: false },
+  );
+  assert.deepEqual(
+    await copyTextToClipboard('xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi', { clipboard }),
+    { ok: false, fallback: true, message: CLIPBOARD_SECRET_REFUSED_MESSAGE, selected: false },
+  );
   assert.equal(writes, 0);
 
   // Failing selection helper never throws.

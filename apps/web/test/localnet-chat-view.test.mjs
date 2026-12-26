@@ -94,9 +94,11 @@ test('projectTradeChat handles chatUnavailable, chatRefusal, relay degradation, 
   assert.equal(projectTradeChat({ chat: [], chatUnavailable: false, chatRefusal: null }, { relayState: 'backoff' }).commsStatus, 'degraded');
   assert.equal(projectTradeChat({ chat: [], chatUnavailable: false, chatRefusal: null }, { relayState: 'closed' }).commsStatus, 'unavailable');
 
-  // Timestamp formatting never throws or prints Invalid Date.
+  // Timestamp formatting handles both Unix seconds and Date.now()-scale Unix milliseconds without throwing or year-57953 overflow.
   assert.match(formatChatTimestamp(TS_BASE, { locale: 'en-US', timeZone: 'UTC' }), /1\/1\/26/);
-  for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 9_000_000_000_000]) {
+  assert.match(formatChatTimestamp(TS_BASE * 1000, { locale: 'en-US', timeZone: 'UTC' }), /1\/1\/26/);
+  assert.doesNotMatch(formatChatTimestamp(TS_BASE * 1000, { locale: 'en-US', timeZone: 'UTC' }), /579\d\d/);
+  for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 9_000_000_000_000_000]) {
     assert.equal(formatChatTimestamp(bad, { locale: 'en-US', timeZone: 'UTC' }), 'Time unavailable');
   }
   assert.equal(formatChatTimestamp(TS_BASE, { locale: 'not-a-valid-locale-tag-!!!' }), 'Time unavailable');

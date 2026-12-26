@@ -7,7 +7,11 @@ import { describeDeadline, formatFiatMinor, formatUnits } from '../ui/trade/trad
 import type { LocalnetReview, LocalnetTradeView } from './protocol.ts';
 
 /** The shape of `config.network.assets` this module needs. */
-export interface AssetDecimals { readonly id: string; readonly decimals: number }
+export interface AssetDecimals {
+  readonly id: string;
+  readonly decimals: number;
+  readonly address?: string | null | undefined;
+}
 
 /**
  * The single exact-decimal helper for the localnet screens: bigint arithmetic, no float, no rounding, trailing fractional

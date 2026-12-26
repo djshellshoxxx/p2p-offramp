@@ -546,3 +546,55 @@ test('SolanaLocalnetRoot copy-with-fallback works for trade ID, escrow PDA, and 
   assert.equal(nodes(render(), n => n.props?.role === 'alert').length, 0);
 });
 
+test('reconcileLocalnetSettlement and SettlementReceipt resolve ERC-20 asset address when trade.approval is null', () => {
+  const erc20Address = `0x${'a'.repeat(40)}`;
+  const erc20Trade = makeTrade({
+    assetId: 'test-usd',
+    chainState: 'released',
+    amountBaseUnits: '1000',
+    approval: null,
+    intents: [{ id: 'r1', action: 'release', state: 'finalized', hash: TX_HASH }],
+    settlement: makeReceipt({ deferred: true, aggregateCredit: '0', observedBlock: '86' }),
+  });
+  const erc20Withdrawal = {
+    recipient: BUYER,
+    caller: THIRD_PARTY,
+    asset: erc20Address,
+    withdrawnAmount: '1000',
+    withdrawalBlock: '85',
+    withdrawalTxHash: `0x${'99'.repeat(32)}`,
+    executionGasFeeWei: '42000000000000',
+    finality: 'finalized',
+  };
+
+  // Explicit assetAddress preserves ERC-20 identity instead of falling back to EVM_ZERO_ADDRESS.
+  const reconciled = reconcileLocalnetSettlement(erc20Trade, erc20Trade.settlement, {
+    assetAddress: erc20Address,
+    withdrawalReceipt: erc20Withdrawal,
+  });
+  assert.ok(reconciled);
+  assert.equal(reconciled.status, 'withdrawn-finalized');
+  assert.equal(reconciled.aggregateCredit.asset, erc20Address);
+  assert.equal(reconciled.tradeSettlement?.asset, erc20Address);
+
+  // SettlementReceipt resolves ERC-20 asset address automatically from LocalnetAssetsContext.
+  const assetsWithAddresses = [
+    { id: 'native', decimals: 18, address: null },
+    { id: 'test-usd', decimals: 6, address: erc20Address },
+  ];
+  const html = renderToStaticMarkup(
+    createElement(
+      LocalnetAssetsContext.Provider,
+      { value: assetsWithAddresses },
+      createElement(SettlementReceipt, {
+        trade: erc20Trade,
+        busy: false,
+        check: () => {},
+        withdrawalReceipt: erc20Withdrawal,
+      }),
+    ),
+  );
+  assert.match(html, /data-reconciliation-status="withdrawn-finalized"/);
+});
+
+
