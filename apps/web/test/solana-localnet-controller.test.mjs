@@ -262,3 +262,22 @@ test('unknown rent is refused by payout review even with a connected wallet and 
   assert.deepEqual((await f.read()).intents, []);
   assert.equal(f.env.walletFake.calls.sign.length, 0); assert.equal(f.env.cluster.sent.length, 0);
 });
+test('settlement and payout reviews name the cluster, wallet chain, signer and unknown costs before any wallet prompt', async t => {
+  const f = await composed(t); await f.importTrade();
+  const before = success(await f.controller.dispatch({ type: 'status' })).snapshot.trades[0];
+  assert.equal(before.networkId, f.document.network.networkId, 'the trade names its cluster before the connect prompt');
+  assert.equal(before.genesisHash, f.document.network.genesisHash);
+  assert.equal(before.walletChain, 'solana:localnet');
+  await f.connect();
+  const review = (await f.prepare()).snapshot.review, fields = Object.fromEntries(review.fields.map(field => [field.label, field.value]));
+  assert.equal(review.fields.length, Object.keys(fields).length, 'labels stay unique');
+  assert.equal(fields.Network, f.document.network.networkId);
+  assert.equal(fields.Deployment, f.document.network.deploymentId);
+  assert.equal(fields['Network genesis'], f.document.network.genesisHash);
+  assert.equal(fields['Wallet chain'], review.walletRequest.chain);
+  assert.equal(fields['Signing wallet'], review.walletRequest.account);
+  for (const label of ['Network fee (lamports)', 'Total debit (lamports)']) assert.equal(fields[label], 'Unknown');
+  const labels = review.fields.map(field => field.label);
+  assert.ok(labels.indexOf('Network') < labels.indexOf('Message (base64)'), 'the cluster precedes the opaque message');
+  assert.equal(f.env.walletFake.calls.sign.length, 0); assert.equal(f.env.cluster.sent.length, 0);
+});

@@ -110,6 +110,7 @@ export class LocalnetController {
   #operation = new AbortController(); #idle: ReturnType<typeof setTimeout> | undefined; #deadline = 0; #lastTime = 0;
   #inbox: NostrEvent[] = []; #draining = false; #emittedBook = '';
   #paymentGeneration = 0;
+  #walletRevocation: Promise<void> = Promise.resolve();
   constructor(config: LocalnetConfig, provider: Eip1193Provider, options: LocalnetControllerOptions = {}) {
     if (config.ReleaseEnabled !== 0 || config.network.chainIdentity !== '31337' || config.network.deployments.length !== 1) fail('LOCALNET_CONFIG_INVALID');
     this.#config = config; this.#provider = provider; this.#options = options;
@@ -119,7 +120,13 @@ export class LocalnetController {
     this.#adapter.subscribe(() => {
       this.#wallet = null; this.#clearReview(); this.#operation.abort(); this.#operation = new AbortController();
       for (const trade of this.#trades.values()) trade.settlement = null;
-      void this.#life?.walletChanged(null); this.#emit();
+      const life = this.#life;
+      if (life) {
+        // Synchronous invalidation happens inside walletChanged(null) before its first await; retain the tail so commands wait for durable cancellation.
+        const revoked = life.walletChanged(null).catch(() => undefined);
+        this.#walletRevocation = this.#walletRevocation.then(() => revoked, () => revoked);
+      }
+      this.#emit();
     });
   }
   #now = (): number => (this.#options.now ?? Date.now)();
@@ -142,7 +149,7 @@ export class LocalnetController {
   #drop(): void {
     if (this.#dropping) return;
     this.#dropping = true;
-    this.#epoch++; this.#operation.abort(); this.#operation = new AbortController();
+    this.#epoch++; this.#operation.abort(); this.#operation = new AbortController(); this.#walletRevocation = Promise.resolve();
     this.#clearReview(); this.#selectedEndId = null; this.#lease?.dispose(); this.#lease = null; this.#session = null;
     this.#pool?.close(); this.#pool = null; this.#route?.dispose(); this.#route = null;
     this.#exchange?.close(); this.#exchange = null; this.#ports?.dispose(); this.#ports = null;
@@ -303,6 +310,8 @@ export class LocalnetController {
         this.#profileIds = value(await this.#vault.listProfiles(signal)).profileIds;
         openingCurrent(); this.#guard(epoch);
       } else {
+        let revocation: Promise<void>;
+        do { revocation = this.#walletRevocation; await revocation; } while (revocation !== this.#walletRevocation);
         this.#guard(); const epoch = this.#epoch;
         value(await this.#vault.assertFresh(this.#session!.sessionId, this.#operation.signal)); this.#guard(epoch);
         if (command.type !== 'refresh') this.#touch();
@@ -440,20 +449,32 @@ export class LocalnetController {
     this.#exchange = createTermsExchange({ provider: this.#messaging, selfPublicKey: this.#publicKey!, ads: this.#book, registry: this.#config.registry,
       hashTerms: idOf, now: this.#seconds, peerAcceptance: this.#ports, maxSessions: 16 });
     const journal = createLifecycleJournal({ vault: this.#vault, session, validateCanonical: intent => this.#validateIntent(intent) });
+    let journalTail: Promise<unknown> = Promise.resolve();
+    const serialJournal = <T>(work: () => Promise<T>): Promise<T> => {
+      const run = journalTail.then(work, work);
+      journalTail = run.then(() => undefined, () => undefined);
+      return run;
+    };
     // Encoding/native validation also runs for cancellation and reconciliation. Fresh communication and time gates
     // belong only to the two spending admission points; a lost/expired D1 session must never veto recovery or exits.
     this.#journal = Object.freeze({ ...journal,
-      reserve: async (intent: Intent, revision: number, signal?: AbortSignal) => {
+      authorizeTerminal: (id: string, transition: Parameters<typeof journal.authorizeTerminal>[1], sig?: AbortSignal) => serialJournal(() => journal.authorizeTerminal(id, transition, sig)),
+      reserve: (intent: Intent, revision: number, sig?: AbortSignal) => serialJournal(async () => {
         const admitted = await this.#spendingPreflight(intent); if (!admitted.ok) return admitted;
-        return journal.reserve(intent, revision, signal);
-      },
-      markSending: async (id: string, signal?: AbortSignal) => {
-        const listed = await journal.list(signal); if (!listed.ok) return listed;
+        return journal.reserve(intent, revision, sig);
+      }),
+      markSending: (id: string, sig?: AbortSignal) => serialJournal(async () => {
+        const listed = await journal.list(sig); if (!listed.ok) return listed;
         const intent = listed.value.find(candidate => candidate.intentId === id);
         if (!intent) return { ok: false as const, error: createCoreError('CONFLICT', { operationId: createOperationId(), readOnly: false }) };
         const admitted = await this.#spendingPreflight(intent); if (!admitted.ok) return admitted;
-        return journal.markSending(id, signal);
-      },
+        return journal.markSending(id, sig);
+      }),
+      recordBroadcast: (id: string, hash: string, sig?: AbortSignal) => serialJournal(() => journal.recordBroadcast(id, hash, sig)),
+      reconcileNative: (id: string, sig?: AbortSignal) => serialJournal(() => journal.reconcileNative(id, sig)),
+      unresolved: (binding: Parameters<typeof journal.unresolved>[0], account: string, sig?: AbortSignal) => serialJournal(() => journal.unresolved(binding, account, sig)),
+      observe: (id: string, transition: Parameters<typeof journal.observe>[1], sig?: AbortSignal) => serialJournal(() => journal.observe(id, transition, sig)),
+      list: (sig?: AbortSignal) => serialJournal(() => journal.list(sig)),
     });
     const deployment = this.#config.network.deployments[0]!;
     this.#reader = createEip1193ChainReader({ request, escrow: deployment.address, now: this.#now });
@@ -1169,8 +1190,13 @@ export class LocalnetController {
     const trade = this.#trades.get(tradeId); if (!trade) fail('TRADE_NOT_FOUND'); const epoch = this.#epoch;
     const bytes = value(encodeMessage({ format: 'p2p-offramp-message', version: 1, binding: bindingOf(trade.reviewed), termsHash: tradeId,
       messageId: random(16), sender: this.#publicKey!, recipient: trade.counterparty, kind: 'text', createdAt: this.#now(), body: text }));
-    try { const sent = value(await trade.chat.send(bytes, this.#secret!, this.#operation.signal)); this.#guard(epoch); await this.#publishEvent(sent.recipientWrap); await this.#refresh(); }
-    finally { bytes.fill(0); }
+    try {
+      const sent = value(await trade.chat.send(bytes, this.#secret!, this.#operation.signal)); this.#guard(epoch);
+      let delivered = true;
+      try { await this.#publishEvent(sent.recipientWrap); } catch { this.#guard(epoch); delivered = false; }
+      await this.#refresh();
+      if (!delivered) fail('CHAT_DELIVERY_UNKNOWN');
+    } finally { bytes.fill(0); }
   }
   async #drain(): Promise<void> {
     if (this.#busy || this.#draining || !this.#inbox.length || !this.#current()) return;
