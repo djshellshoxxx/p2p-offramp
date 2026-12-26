@@ -1,27 +1,111 @@
-.localnet-journey { max-width: 76rem; }
+.localnet-journey { max-width: 76rem; min-width: 0; overflow-wrap: anywhere; }
 .localnet-journey h3 { margin: 1rem 0 .5rem; font-size: 1.05rem; }
 .localnet-journey h4 { margin: 1.5rem 0 .5rem; }
-.localnet-journey select, .localnet-journey textarea { width: 100%; min-height: 44px; padding: .6rem .75rem; color: var(--text); background: var(--surface); border: 1px solid #869995; border-radius: 4px; font: inherit; }
+.localnet-journey select,
+.localnet-journey textarea,
+.localnet-journey input[type="text"],
+.localnet-journey input[type="number"],
+.localnet-journey input[type="search"],
+.localnet-journey input[type="password"] {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: .6rem .75rem;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid #869995;
+  border-radius: 4px;
+  font: inherit;
+}
 .localnet-journey textarea { resize: vertical; }
-.localnet-journey code { font-size: .82em; overflow-wrap: anywhere; }
+.localnet-journey code { font-size: .82em; overflow-wrap: anywhere; word-break: break-word; }
+.localnet-journey pre { max-width: 100%; overflow-wrap: anywhere; word-break: break-word; white-space: pre-wrap; }
+.localnet-journey .panel { min-width: 0; max-width: 100%; }
+.localnet-journey button { max-width: 100%; min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
 .localnet-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 1.5rem; }
-.localnet-status { padding: 1.25rem; background: #edf1ef; border: 1px solid var(--line); border-radius: 4px; }
+.localnet-columns > * { min-width: 0; }
+.localnet-status { padding: 1.25rem; background: #edf1ef; border: 1px solid var(--line); border-radius: 4px; min-width: 0; overflow-wrap: anywhere; }
 .localnet-status p:last-of-type { margin-bottom: 0; }
 .localnet-status bdi, .localnet-wallet-picker { overflow-wrap: anywhere; }
 .localnet-wallet-picker ol { padding-inline-start: 1.5rem; }
 .localnet-wallet-picker li { padding-block: .375rem; }
 .localnet-wallet-picker button { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
-.localnet-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr)); gap: 1rem; margin-top: 2rem; }
-.localnet-item { padding: 1rem; border: 1px solid var(--line); border-radius: 4px; }
+
+/* Marketplace filter bar and offer grid */
+.localnet-filter-bar { margin-top: 1.5rem; padding: 1rem; border: 1px solid var(--line); border-radius: 4px; background: #f6f8f7; min-width: 0; }
+.localnet-filter-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: .75rem 1rem; }
+.localnet-filter-grid > * { min-width: 0; }
+.localnet-filter-grid label { margin-top: 0; font-size: .88rem; }
+.localnet-filter-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; margin-top: 1rem; }
+.localnet-filter-footer .helper { margin: 0; }
+.localnet-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr)); gap: 1rem; margin-top: 1.5rem; }
+.localnet-item { padding: 1rem; border: 1px solid var(--line); border-radius: 4px; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+.localnet-item-actions .actions { margin-top: .75rem; }
+
+/* Trade history filter tabs and search */
+.localnet-trade-filters { display: grid; gap: 1rem; margin: 1.25rem 0 1.5rem; padding: 1rem; border: 1px solid var(--line); border-radius: 4px; background: #f6f8f7; min-width: 0; }
+.localnet-filter-tabs { display: flex; flex-wrap: wrap; gap: .5rem; }
+.localnet-filter-tab { min-height: 44px; padding: .45rem .85rem; }
+.localnet-filter-tab[aria-pressed="true"] { background: #dce7e3; border-color: var(--accent); font-weight: 650; }
+.localnet-trade-search { min-width: 0; }
+.localnet-trade-search label { margin-top: 0; font-size: .9rem; }
+.localnet-trade-search-row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: stretch; }
+.localnet-trade-search-row input { flex: 1 1 14rem; }
+
+/* Copyable identifiers */
+.localnet-copy-row { overflow-wrap: anywhere; word-break: break-word; }
+.localnet-copy-wrap { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .4rem; vertical-align: middle; max-width: 100%; }
+.localnet-copy-btn { min-height: 44px; padding: .35rem .7rem; font-size: .84rem; }
+.localnet-copy-status { font-size: .82rem; color: var(--muted); overflow-wrap: anywhere; }
+
+/* Private negotiations and facts */
 .localnet-session-list { display: flex; flex-wrap: wrap; gap: .75rem; list-style: none; padding: 0; }
+.localnet-session-list li { max-width: 100%; min-width: 0; }
+.localnet-session-list button { text-align: left; }
 .localnet-session-list [aria-pressed="true"] { background: #dce7e3; border-color: var(--accent); }
-.localnet-facts { margin: 1rem 0; }
+.localnet-facts { margin: 1rem 0; min-width: 0; }
 .localnet-facts dt { margin-top: .8rem; color: var(--muted); font-size: .85rem; }
-.localnet-facts dd { margin: .15rem 0 0; }
-.localnet-preserve { white-space: pre-wrap; overflow-wrap: anywhere; }
-.localnet-journey details { margin-top: 1.5rem; }
-.localnet-journey summary { min-height: 44px; cursor: pointer; font-weight: 650; }
+.localnet-facts dd { margin: .15rem 0 0; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+.localnet-preserve { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+.localnet-journey details { margin-top: 1.5rem; min-width: 0; }
+.localnet-journey summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; font-weight: 650; }
 .localnet-review { border: 2px solid var(--accent); background: #f7fcf9; }
-.localnet-messages { padding-left: 1.3rem; }
-.localnet-messages li { padding: .5rem 0; }
+
+/* Ordered trade chat transcript */
+.localnet-messages { list-style: none; padding: 0; margin: .75rem 0 1rem; display: grid; gap: .65rem; }
+.localnet-message { padding: .75rem; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+.localnet-message-outbound { background: #f5faf8; border-color: #b7d2c9; }
+.localnet-message-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .55rem; margin-bottom: .35rem; font-size: .85rem; }
+.localnet-message-seq { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .78rem; padding: .1rem .35rem; border: 1px solid var(--line); border-radius: 3px; color: var(--muted); }
+.localnet-message-time { color: var(--muted); font-size: .8rem; }
+.localnet-delivery-badge { font-size: .76rem; padding: .12rem .45rem; border-radius: 3px; border: 1px solid var(--line); color: var(--muted); background: #edf1ef; }
+.localnet-delivery-peer-received { color: #19543f; background: #e6f4ee; border-color: #9bcab8; }
+.localnet-delivery-saved-local { color: #6c4a0d; background: #fbf4e4; border-color: #dfc389; }
+
 .localnet-journey button:disabled { cursor: default; }
+
+@media (max-width: 640px) {
+  .localnet-journey .panel,
+  .localnet-status,
+  .localnet-filter-bar,
+  .localnet-trade-filters { padding: .875rem; }
+  .localnet-columns,
+  .localnet-list,
+  .localnet-filter-grid { grid-template-columns: minmax(0, 1fr); gap: .875rem; }
+  .localnet-journey .actions { gap: .6rem; }
+  .localnet-journey .actions > button { flex: 1 1 100%; width: 100%; min-height: 44px; }
+  .localnet-filter-footer > button,
+  .localnet-trade-search-row > button { width: 100%; min-height: 44px; }
+  .localnet-filter-tab { flex: 1 1 auto; min-height: 44px; }
+  .localnet-copy-btn { min-height: 44px; }
+}
+
+@media (forced-colors: active) {
+  .localnet-filter-bar,
+  .localnet-trade-filters,
+  .localnet-message,
+  .localnet-message-seq,
+  .localnet-delivery-badge { border: 1px solid CanvasText; }
+  .localnet-filter-tab[aria-pressed="true"] { outline: 2px solid Highlight; }
+}

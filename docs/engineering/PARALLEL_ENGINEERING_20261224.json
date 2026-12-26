@@ -1,0 +1,4698 @@
+{
+ "format": "p2p-offramp/parallel-engineering-ledger/v1",
+ "baseline": {
+  "main": "f860818bb8f914f3c894ef84f737cf16c6dd5dc5",
+  "pr326_head": "7f89d227e1c493ed0ba192067db1ec4ea66f5854",
+  "trunk_merge": "31e7ceb00f3c7325565de88b55d54c885222ecdd",
+  "trunk_branch": "nodata/friendly-dirac-00uns2",
+  "frozen_pr325_head": "eb1258724",
+  "pr325_merge": "84323b56",
+  "pr334_head": "85f89bee14ea86e873dd173b75cff4a7048fcbbc",
+  "trunk_pr334_merge": "0fa4c2be5b00470365f20a903b271516d02e2808",
+  "trunk_first_push": "36d08468800fd2f12f7cfaa8f1ff961aa3d82ca8"
+ },
+ "dedupe": {
+  "C02-02-1": "L05-1",
+  "C09-18-1": "L05-1",
+  "C02-02-2": "L01-1",
+  "C09-18-2": "C02-06-2",
+  "C10-L20-W1": "C02-06-2",
+  "C09-18-3": "W17-1"
+ },
+ "waves": [
+  {
+   "wave": 1,
+   "tracks": [
+    {
+     "track": "01",
+     "branch": "lane/01-evm-reconcile",
+     "base": "main",
+     "base_sha": "f860818bb8f914f3c894ef84f737cf16c6dd5dc5",
+     "stages": [
+      {
+       "stage": "01-S1",
+       "title": "Moving-tip receipt and block-anchored consumed-nonce read",
+       "tier": "C",
+       "items": [
+        "L01-3",
+        "L01-2"
+       ],
+       "lanes": [
+        "01"
+       ],
+       "own": [
+        "packages/domain/src/tx-lifecycle.ts",
+        "packages/wallet/src/evm-submit.ts",
+        "packages/domain/test/tx-lifecycle*.test.mjs (existing and new)",
+        "packages/wallet/test/evm-submit*.test.mjs (existing and new)",
+        "scripts/test-evm-reconcile-local.mjs",
+        "ONLY if L01-2 strictly requires admitting the EIP-1898 object form: apps/web/src/localnet/wallet-bridge.ts, scripts/lib/localnet-fixture.mjs, apps/web/test/support/localnet-resumption-fixture.mjs (minimal change + test)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "implemented; review cut off; reviewed as 01-R1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "11",
+     "branch": "lane/11-crosschain-journal",
+     "base": "main",
+     "base_sha": "f860818bb8f914f3c894ef84f737cf16c6dd5dc5",
+     "stages": [
+      {
+       "stage": "11-S1",
+       "title": "Keep EVM recovery available beside valid Solana journal records; refuse Solana intents in the EVM journal",
+       "tier": "C",
+       "items": [
+        "L11-1",
+        "L11-2"
+       ],
+       "lanes": [
+        "11"
+       ],
+       "own": [
+        "packages/domain/src/intent-journal.ts",
+        "packages/domain/test/intent-journal*.test.mjs (existing and new)",
+        "packages/schemas/src/journal-record.ts (new)",
+        "packages/schemas/src/solana-recovery-reference.ts",
+        "packages/schemas/test/journal-record.test.mjs (new)",
+        "apps/web/test/localnet-mixed-chain-profile.test.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [
+        "`packages/schemas/index.ts`: one export line for the new module"
+       ],
+       "status": "cut off mid-stage; finished as 11-R1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "11b",
+     "branch": "lane/11b-lifecycle-semantics",
+     "base": "main",
+     "base_sha": "f860818bb8f914f3c894ef84f737cf16c6dd5dc5",
+     "stages": [
+      {
+       "stage": "11b-S1",
+       "title": "Typed cross-chain lifecycle semantics contract",
+       "tier": "B",
+       "items": [
+        "L11-3"
+       ],
+       "lanes": [
+        "11"
+       ],
+       "own": [
+        "packages/schemas/src/lifecycle-semantics.ts (new)",
+        "packages/schemas/test/lifecycle-semantics.test.mjs (new)",
+        "packages/chain-solana/test/lifecycle-semantics-conformance.test.mjs (new)",
+        "packages/domain/test/lifecycle-semantics-conformance.test.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [
+        "`packages/schemas/index.ts`: one export line for the new module"
+       ],
+       "status": "review found one blocker; fix landed and reviewed as 11b-R1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "06",
+     "branch": "lane/06-settlement-evidence",
+     "base": "main",
+     "base_sha": "f860818bb8f914f3c894ef84f737cf16c6dd5dc5",
+     "stages": [
+      {
+       "stage": "06-S1",
+       "title": "Verify settlement and individual withdrawal receipts in the reader and the standalone recovery tool",
+       "tier": "C",
+       "items": [
+        "C02-06-1"
+       ],
+       "lanes": [
+        "06"
+       ],
+       "own": [
+        "packages/chain-evm/src/reader.ts",
+        "packages/chain-evm/localnet.ts",
+        "packages/chain-evm/test/reader*.test.mjs (existing and new)",
+        "scripts/recovery/evm-recovery.mjs",
+        "scripts/recovery/evm-cli.mjs",
+        "scripts/tests/evm-recovery*.test.mjs",
+        "scripts/test-evm-recovery-local.mjs",
+        "docs/recovery/CANONICAL-EVM.md"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved on the old base; ported and reviewed again as 06-R1",
+       "head": null
+      },
+      {
+       "stage": "06-S2",
+       "title": "Cover deferred ERC-20 payouts in the portable recovery test",
+       "tier": "A",
+       "items": [
+        "C02-06-3"
+       ],
+       "lanes": [
+        "06"
+       ],
+       "own": [
+        "scripts/test-evm-recovery-local.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "cut off mid-stage; finished inside 06-R1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "13",
+     "branch": "lane/13-relay-core",
+     "base": "main",
+     "base_sha": "f860818bb8f914f3c894ef84f737cf16c6dd5dc5",
+     "stages": [
+      {
+       "stage": "13-S1",
+       "title": "Relay pool: bounded stored-history credit; ad book: reserved author (package parts only)",
+       "tier": "B",
+       "items": [
+        "C06-L13-W1",
+        "C06-L13-W4"
+       ],
+       "lanes": [
+        "13"
+       ],
+       "own": [
+        "packages/relay/src/pool.ts",
+        "packages/relay/src/ad.ts",
+        "packages/relay/test/pool*.test.mjs (existing and new)",
+        "packages/relay/test/ad*.test.mjs (existing and new)",
+        "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.4_order_discovery/module_1.4.3_relay_resilience/spec-relay-failover-and-abuse-limits.md"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved on the old base; reconciled with #334 as 13-R1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "05",
+     "branch": "lane/05-exit-isolation",
+     "base": "trunk",
+     "base_sha": "31e7ceb0",
+     "stages": [
+      {
+       "stage": "05-S1",
+       "title": "Per-trade refresh isolation: one unreconcilable intent must not close other trades' exits",
+       "tier": "C",
+       "items": [
+        "L05-1"
+       ],
+       "lanes": [
+        "05"
+       ],
+       "own": [
+        "apps/web/test/localnet-refresh-isolation.test.mjs (new)"
+       ],
+       "hub_regions": [
+        "`apps/web/src/localnet/controller.ts`: `#refresh` reconcile loop and trade-observation loop ONLY (NOT the chat-history loop: lane 14), the `Trade` interface (new field), the trade view object in `#snapshot` (new field lines only)",
+        "`apps/web/src/localnet/protocol.ts`: new optional field(s) on the trade view type",
+        "`apps/web/src/localnet/validation.ts`: only if a snapshot/command validator must admit the new field",
+        "`apps/web/src/localnet/LocalnetRoot.tsx`: a per-trade notice in the trade card explaining why that trade's actions are unavailable"
+       ],
+       "registry": [],
+       "status": "implemented; review cut off; reviewed as 05-R1",
+       "head": null
+      },
+      {
+       "stage": "05-S2",
+       "title": "Enforce the review deadline before the durable send marker",
+       "tier": "C",
+       "items": [
+        "L03-1"
+       ],
+       "lanes": [
+        "03"
+       ],
+       "own": [
+        "apps/web/test/localnet-send-deadline.test.mjs (new)"
+       ],
+       "hub_regions": [
+        "`apps/web/src/localnet/controller.ts`: `#confirm`, the markSending/submit wrapper around `#life.submit` (PR #326 `serialJournal` region), `#cancelReview` call site for the pre-marker case only"
+       ],
+       "registry": [],
+       "status": "not started in wave 1; done as 05-R2",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "03",
+     "branch": "lane/03-wallet-authorization",
+     "base": "trunk",
+     "base_sha": "31e7ceb0",
+     "stages": [
+      {
+       "stage": "03-S1",
+       "title": "Show every signed statement in the terms review",
+       "tier": "C",
+       "items": [
+        "L03-2"
+       ],
+       "lanes": [
+        "03"
+       ],
+       "own": [
+        "apps/web/src/localnet/review-requests.ts",
+        "apps/web/test/localnet-signed-statement-review.test.mjs (new)",
+        "apps/web/test/localnet-review-requests*.test.mjs (existing/new)"
+       ],
+       "hub_regions": [
+        "`apps/web/src/localnet/controller.ts`: `#prepare` offer/accept branches (review field construction only)",
+        "`apps/web/src/localnet/protocol.ts`: review public type (new field lines)",
+        "`apps/web/src/localnet/validation.ts`: only if a validator must admit the new field",
+        "`apps/web/src/localnet/LocalnetRoot.tsx`: the review panel rendering of signed statements"
+       ],
+       "registry": [],
+       "status": "approved on the old trunk; ported and reviewed again inside 05-R1",
+       "head": null
+      },
+      {
+       "stage": "03-S2",
+       "title": "Refuse unsupported signer account classes before any signature request",
+       "tier": "C",
+       "items": [
+        "L03-3"
+       ],
+       "lanes": [
+        "03"
+       ],
+       "own": [
+        "packages/wallet/src/evm-peer-verifier.ts",
+        "packages/wallet/localnet.ts",
+        "packages/wallet/test/evm-peer-verifier*.test.mjs (existing and new)",
+        "apps/web/test/localnet-signer-account-class.test.mjs (new)"
+       ],
+       "hub_regions": [
+        "`apps/web/src/localnet/controller.ts`: `#prepare` offer/accept branches (account-class check before the review is shown and again immediately before the first prompt)",
+        "`apps/web/src/localnet/LocalnetRoot.tsx`: a specific message for UNSUPPORTED_ACCOUNT"
+       ],
+       "registry": [],
+       "status": "cut off mid-stage; finished as 05-R3",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "14",
+     "branch": "lane/14-comms-exit-independence",
+     "base": "trunk",
+     "base_sha": "31e7ceb0",
+     "stages": [
+      {
+       "stage": "14-S1",
+       "title": "Chat re-authentication must never hold up release, refund or refresh",
+       "tier": "B",
+       "items": [
+        "C07-L14-1"
+       ],
+       "lanes": [
+        "14"
+       ],
+       "own": [
+        "packages/messaging/src/durable-chat.ts",
+        "packages/messaging/test/durable-chat*.test.mjs (existing and new)",
+        "apps/web/test/localnet-chat-exit-independence.test.mjs (new)"
+       ],
+       "hub_regions": [
+        "`apps/web/src/localnet/controller.ts`: chat session/authentication paths, `#sendChat`, the chat-history loop inside `#refresh` ONLY (NOT the reconcile/observation loops: lane 05), chat-related lines of `#activate`/`#resume`",
+        "`apps/web/src/localnet/protocol.ts`: chat availability field lines",
+        "`apps/web/src/localnet/LocalnetRoot.tsx`: chat panel notice"
+       ],
+       "registry": [],
+       "status": "cut off mid-stage; package part continued as 14-R1, hub part not granted",
+       "head": null
+      },
+      {
+       "stage": "14-S2",
+       "title": "Keep and re-process inbound negotiation wraps refused for transient reasons",
+       "tier": "B",
+       "items": [
+        "C06-L12-W1"
+       ],
+       "lanes": [
+        "12"
+       ],
+       "own": [
+        "apps/web/src/localnet/negotiation-inbox.ts (new)",
+        "apps/web/test/localnet-negotiation-redelivery.test.mjs (new)",
+        "apps/web/test/negotiation-inbox.test.mjs (new)"
+       ],
+       "hub_regions": [
+        "`apps/web/src/localnet/controller.ts`: `#drain` and the inbound queue plumbing only",
+        "`apps/web/src/localnet/protocol.ts`: one optional snapshot field if needed",
+        "`apps/web/src/localnet/LocalnetRoot.tsx`: one notice line if needed"
+       ],
+       "registry": [],
+       "status": "not started; #334 keeps refused and overflowed inbound wraps; remaining scope to be re-checked",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "08",
+     "branch": "lane/08-sol-payout-readiness",
+     "base": "trunk",
+     "base_sha": "31e7ceb0",
+     "stages": [
+      {
+       "stage": "08-S1",
+       "title": "Refuse a native payout the recipient cannot receive, before the wallet prompt; expose document-only recovery on the facade",
+       "tier": "C",
+       "items": [
+        "L08-1",
+        "C12-1"
+       ],
+       "lanes": [
+        "08",
+        "24"
+       ],
+       "own": [
+        "packages/chain-solana/src/compose.ts",
+        "packages/chain-solana/src/plan.ts",
+        "packages/chain-solana/localnet.ts",
+        "packages/chain-solana/README.md",
+        "packages/chain-solana/docs/lifecycle.md",
+        "docs/consolidation/SOLANA_BROWSER_RECOVERY.md",
+        "packages/chain-solana/test/recipient-readiness.test.mjs (new)",
+        "packages/chain-solana/test/recovery-facade.test.mjs (new)",
+        "apps/web/test/solana-localnet-recipient-readiness.test.mjs (new)"
+       ],
+       "hub_regions": [
+        "`apps/web/src/solana-localnet/controller.ts`: the payout prepare/review path only",
+        "`apps/web/src/solana-localnet/protocol.ts`: new field/code lines",
+        "`apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx`: payout section message"
+       ],
+       "registry": [],
+       "status": "implemented in part; review cut off; reviewed inside 09-R1",
+       "head": null
+      },
+      {
+       "stage": "08-S2",
+       "title": "Explain why an uncertain Solana intent cannot be resolved and point to independent recovery (read-only diagnostic)",
+       "tier": "C",
+       "items": [
+        "L07-1"
+       ],
+       "lanes": [
+        "07"
+       ],
+       "own": [
+        "packages/chain-solana/src/submit.ts",
+        "packages/chain-solana/src/compose.ts",
+        "packages/chain-solana/localnet.ts",
+        "packages/chain-solana/docs/lifecycle.md",
+        "docs/consolidation/SOLANA_BROWSER_RECOVERY.md",
+        "packages/chain-solana/test/unresolved-evidence.test.mjs (new)",
+        "apps/web/test/solana-localnet-unresolved-intent.test.mjs (new)"
+       ],
+       "hub_regions": [
+        "`apps/web/src/solana-localnet/controller.ts`: intent diagnostic view lines only",
+        "`apps/web/src/solana-localnet/protocol.ts`: new field lines",
+        "`apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx`: diagnostic panel"
+       ],
+       "registry": [],
+       "status": "not started in wave 1; done as 09-R2",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "09",
+     "branch": "lane/09-sol-watch-only",
+     "base": "trunk",
+     "base_sha": "31e7ceb0",
+     "stages": [
+      {
+       "stage": "09-S1",
+       "title": "Wallet-free watch-only mode for opening, restoring, importing and refreshing Solana trades",
+       "tier": "C",
+       "items": [
+        "L09-1"
+       ],
+       "lanes": [
+        "09"
+       ],
+       "own": [
+        "apps/web/src/solana-localnet/client.ts",
+        "apps/web/src/solana-localnet/solana-localnet.worker.ts",
+        "apps/web/test/solana-localnet-watch-only.test.mjs (new)",
+        "apps/web/test/solana-funding-flow-ui-support.mjs"
+       ],
+       "hub_regions": [
+        "`apps/web/src/solana-localnet/controller.ts`: wallet gating of open/restore/import/refresh only (NOT the payout prepare path: lane 08)",
+        "`apps/web/src/solana-localnet/protocol.ts`: command/snapshot field lines",
+        "`apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx`: watch-only presentation and disabled signing controls"
+       ],
+       "registry": [],
+       "status": "approved on the old trunk; ported and reviewed again as 09-R1",
+       "head": null
+      },
+      {
+       "stage": "09-S2",
+       "title": "Plain-language Solana trade and transaction status",
+       "tier": "B",
+       "items": [
+        "C10-L21-W1"
+       ],
+       "lanes": [
+        "21"
+       ],
+       "own": [
+        "apps/web/src/solana-localnet/trade-status.ts (new)",
+        "apps/web/test/solana-localnet-trade-status.test.mjs (new)",
+        "apps/web/test/solana-funding-flow-ui-support.mjs"
+       ],
+       "hub_regions": [
+        "`apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx`: status text rendering",
+        "`apps/web/src/solana-localnet/controller.ts` and `protocol.ts`: view field lines only if strictly needed"
+       ],
+       "registry": [],
+       "status": "cut off mid-stage; draft saved; deferred (the new trunk already explains disabled exits and errors in plain text)",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "10",
+     "branch": "lane/10-spl-prep",
+     "base": "main",
+     "base_sha": "f860818bb8f914f3c894ef84f737cf16c6dd5dc5",
+     "stages": [
+      {
+       "stage": "10-S1",
+       "title": "Unwired SPL funding-source assessor",
+       "tier": "C",
+       "items": [
+        "L10-1"
+       ],
+       "lanes": [
+        "10"
+       ],
+       "own": [
+        "packages/chain-solana/src/spl-funding-source.ts (new)",
+        "packages/chain-solana/test/spl-funding-source.test.mjs (new)",
+        "packages/chain-solana/docs/spl-funding-source.md (new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "review blocker closed (exact source list, README note); merged",
+       "head": "bef2ad5e"
+      },
+      {
+       "stage": "10-S2",
+       "title": "Solana peer-negotiation interface contract and SPL browser funding contract, gate inventory and plans (preparation only)",
+       "tier": "A",
+       "items": [
+        "L10-2",
+        "L10-3"
+       ],
+       "lanes": [
+        "10"
+       ],
+       "own": [
+        "packages/chain-solana/docs/acceptance.md",
+        "packages/chain-solana/src/peer-port-contract.ts (new)",
+        "packages/chain-solana/docs/peer-negotiation-plan.md (new)",
+        "packages/chain-solana/test/peer-port-contract.test.mjs (new)",
+        "packages/chain-solana/src/spl-funding-contract.ts (new)",
+        "packages/chain-solana/docs/spl-browser-funding-plan.md (new)",
+        "apps/web/test/solana-spl-remains-disabled.test.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "not started; #334 delivers decision packets for Solana negotiation and SPL funding; remaining scope to be re-checked",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "22",
+     "branch": "lane/22-release-trust",
+     "base": "trunk",
+     "base_sha": "31e7ceb0",
+     "stages": [
+      {
+       "stage": "22-S1",
+       "title": "Fail closed on offline CSP and ReleaseEnabled for default, demo and testnet artifacts",
+       "tier": "C",
+       "items": [
+        "C11-22-1"
+       ],
+       "lanes": [
+        "22"
+       ],
+       "own": [
+        "apps/web/scripts/build.mjs",
+        "apps/web/scripts/scan-build.test.mjs",
+        "apps/web/scripts/artifact-policy.test.mjs",
+        "scripts/tests/verify-web-artifact.test.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "implemented; review cut off; reviewed as 22-R1",
+       "head": null
+      },
+      {
+       "stage": "22-S2",
+       "title": "Refuse public Solana cluster genesis hashes in the solana-localnet profile",
+       "tier": "C",
+       "items": [
+        "C11-22-2"
+       ],
+       "lanes": [
+        "22"
+       ],
+       "own": [
+        "apps/web/src/solana-localnet/config.ts",
+        "apps/web/test/solana-localnet-policy.test.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "not started in wave 1; done as 22-R2",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "16",
+     "branch": "lane/16-vault-runtime",
+     "base": "trunk",
+     "base_sha": "31e7ceb0",
+     "stages": [
+      {
+       "stage": "16-S1",
+       "title": "Carry REKEY_REQUIRED through the runtime so the user sees correct guidance",
+       "tier": "B",
+       "items": [
+        "W16-2"
+       ],
+       "lanes": [
+        "16"
+       ],
+       "own": [
+        "packages/schemas/src/runtime.ts",
+        "apps/web/src/runtime/worker-endpoint.ts",
+        "apps/web/src/ui/messages.ts",
+        "apps/web/test/worker-endpoint*.test.mjs (existing and new)"
+       ],
+       "hub_regions": [],
+       "registry": [
+        "`apps/web/src/ui/locale/en.ts`: only the message entries this item needs"
+       ],
+       "status": "implemented in part; review cut off; reviewed as 16-R1",
+       "head": null
+      },
+      {
+       "stage": "16-S2",
+       "title": "Process-kill qualification for vault commit, create and restore",
+       "tier": "A",
+       "items": [
+        "W16-1"
+       ],
+       "lanes": [
+        "16"
+       ],
+       "own": [
+        "scripts/test-vault-crash-browser.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [
+        "`package.json`: one script line `test:vault:crash:browser`"
+       ],
+       "status": "not started; queued",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "19",
+     "branch": "lane/19-diagnostics",
+     "base": "trunk",
+     "base_sha": "31e7ceb0",
+     "stages": [
+      {
+       "stage": "19-S1",
+       "title": "Feed typed failures into local redacted diagnostics",
+       "tier": "B",
+       "items": [
+        "C09-19-1"
+       ],
+       "lanes": [
+        "19"
+       ],
+       "own": [
+        "apps/web/src/diagnostics.ts",
+        "apps/web/src/OfflineRoot.tsx",
+        "apps/web/src/app-services.ts",
+        "apps/web/test/diagnostics-producers.test.mjs (new)",
+        "apps/web/test/diagnostics*.test.mjs (existing)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved; merged",
+       "head": "87020e48"
+      }
+     ]
+    },
+    {
+     "track": "15",
+     "branch": "lane/15-fiat-guidance",
+     "base": "trunk",
+     "base_sha": "31e7ceb0",
+     "stages": [
+      {
+       "stage": "15-S1",
+       "title": "After-payment and dispute guidance; draft editor dependent amounts",
+       "tier": "B",
+       "items": [
+        "C07-L15-2",
+        "HIST-S1"
+       ],
+       "lanes": [
+        "15",
+        "20"
+       ],
+       "own": [
+        "apps/web/src/ui/trade/TradeStatusCard.tsx",
+        "apps/web/src/ui/locale/runtime.ts",
+        "apps/web/test/trade-status-dispute-guidance.render.test.mjs (new)",
+        "apps/web/src/trade/draft-controller.ts",
+        "apps/web/test/draft-controller.test.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [
+        "`apps/web/src/ui/locale/en.ts`: only the message entries C07-L15-2 needs"
+       ],
+       "status": "approved; merged",
+       "head": "1fa33980"
+      },
+      {
+       "stage": "15-S2",
+       "title": "Portal checklist line for Solana separate payout; human-readable review field formatter (module only)",
+       "tier": "B",
+       "items": [
+        "C10-L21-W4",
+        "C10-L20-W2"
+       ],
+       "lanes": [
+        "20",
+        "21"
+       ],
+       "own": [
+        "apps/portal/index.html",
+        "scripts/test-scriptless-portal-browser.mjs",
+        "scripts/portal/build.test.mjs",
+        "apps/web/src/ui/trade/review-field-format.ts (new)",
+        "apps/web/test/review-field-format.test.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "cut off mid-stage; draft saved; deferred (the new trunk already shows exact amounts and plain deadlines on EVM)",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "23",
+     "branch": "lane/23-ci-hardening",
+     "base": "trunk",
+     "base_sha": "31e7ceb0",
+     "stages": [
+      {
+       "stage": "23-S1",
+       "title": "Stop the Solana job running out of runner disk; harden workflows and enforce the CI rules with a test",
+       "tier": "A",
+       "items": [
+        "C11-23-1",
+        "C11-23-2"
+       ],
+       "lanes": [
+        "23"
+       ],
+       "own": [
+        ".github/workflows/*.yml",
+        "scripts/tests/workflow-policy.test.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [
+        "`package.json`: one script line for the workflow policy test if no existing script would run it"
+       ],
+       "status": "implemented; never reported or reviewed; reviewed as 23-R1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "24",
+     "branch": "lane/24-interfaces",
+     "base": "main",
+     "base_sha": "f860818bb8f914f3c894ef84f737cf16c6dd5dc5",
+     "stages": [
+      {
+       "stage": "24-S1",
+       "title": "D4 refusal regression and chain read conformance; package layering in the import boundary check",
+       "tier": "A",
+       "items": [
+        "C12-2",
+        "C12-3"
+       ],
+       "lanes": [
+        "24"
+       ],
+       "own": [
+        "packages/domain/src/authority.ts",
+        "apps/web/test/localnet-core-capability.test.mjs (new)",
+        "packages/chain-evm/test/authority-conformance.test.mjs (new)",
+        "scripts/check-import-boundaries.mjs",
+        "scripts/tests/import-boundaries.test.mjs",
+        "scripts/lib/package-layers.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [
+        "`packages/domain/index.ts`: only the export line(s) C12-2 needs"
+       ],
+       "status": "implemented; review cut off; reviewed as 24-R1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "24b",
+     "branch": "lane/24b-declarations",
+     "base": "trunk",
+     "base_sha": "31e7ceb0",
+     "stages": [
+      {
+       "stage": "24b-S1",
+       "title": "Inert capability declaration and specification traceability map, each with a drift test",
+       "tier": "A",
+       "items": [
+        "C12-4",
+        "C12-6"
+       ],
+       "lanes": [
+        "24"
+       ],
+       "own": [
+        "docs/engineering/capability-declaration.json (new)",
+        "packages/governance/test/capability-declaration.test.mjs (new)",
+        "docs/engineering/spec-traceability.json (new)",
+        "packages/governance/test/spec-traceability.test.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "one review round fixed; re-review cut off; reviewed inside 24-R1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "04",
+     "branch": "lane/04-erc20-nonconforming",
+     "base": "trunk",
+     "base_sha": "31e7ceb0",
+     "stages": [
+      {
+       "stage": "04-S1",
+       "title": "Prove the client fails safely with nonconforming ERC-20 tokens (anvil harness)",
+       "tier": "A",
+       "items": [
+        "C02-04-1"
+       ],
+       "lanes": [
+        "04"
+       ],
+       "own": [
+        "scripts/test-localnet-erc20-nonconforming.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [
+        "`package.json`: one script line `test:localnet:erc20:nonconforming`"
+       ],
+       "status": "cut off mid-stage; finished as 04-R1",
+       "head": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "wave": "1R",
+   "tracks": [
+    {
+     "track": "01",
+     "branch": "lane/01-evm-reconcile",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "01-R1",
+       "title": "Moving-tip receipt and block-anchored nonce read on the new trunk",
+       "tier": "C",
+       "items": [
+        "L01-3",
+        "L01-2"
+       ],
+       "lanes": [
+        "01"
+       ],
+       "own": [
+        "packages/domain/src/tx-lifecycle.ts",
+        "packages/wallet/src/evm-submit.ts",
+        "packages/domain/test/tx-lifecycle*.test.mjs (existing and new)",
+        "packages/wallet/test/evm-submit*.test.mjs (existing and new)",
+        "scripts/test-evm-reconcile-local.mjs",
+        "ONLY if L01-2 strictly requires admitting the EIP-1898 object form: apps/web/src/localnet/wallet-bridge.ts, scripts/lib/localnet-fixture.mjs, apps/web/test/support/localnet-resumption-fixture.mjs (minimal change + test)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (five minor review findings queued as a follow-up stage; see the owner question on the lifecycle parent walk)",
+       "head": "16a1463167100162dceb9b3eed01a16648dc96ac"
+      }
+     ]
+    },
+    {
+     "track": "05",
+     "branch": "lane/05-exit-isolation",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "05-R1",
+       "title": "Per-trade refresh isolation and signed-statement review on the new trunk",
+       "tier": "C",
+       "items": [
+        "L05-1",
+        "L03-2"
+       ],
+       "lanes": [
+        "05",
+        "03"
+       ],
+       "own": [
+        "apps/web/test/localnet-refresh-isolation.test.mjs (new)",
+        "apps/web/src/localnet/review-requests.ts",
+        "apps/web/test/localnet-signed-statement-review.test.mjs (new)",
+        "apps/web/test/localnet-review-requests*.test.mjs (existing/new)"
+       ],
+       "hub_regions": [
+        "single owner of the EVM localnet hub files for wave 1R"
+       ],
+       "registry": [],
+       "status": "approved by independent review after one fix round (two major findings fixed); integration waits on the lane's remaining stages",
+       "head": null
+      },
+      {
+       "stage": "05-R2",
+       "title": "Review deadline enforced before the durable send marker",
+       "tier": "C",
+       "items": [
+        "L03-1"
+       ],
+       "lanes": [
+        "03"
+       ],
+       "own": [
+        "apps/web/test/localnet-send-deadline.test.mjs (new)"
+       ],
+       "hub_regions": [
+        "single owner of the EVM localnet hub files for wave 1R"
+       ],
+       "registry": [],
+       "status": "in progress",
+       "head": null
+      },
+      {
+       "stage": "05-R3",
+       "title": "Unsupported signer account classes refused before any signature request",
+       "tier": "C",
+       "items": [
+        "L03-3"
+       ],
+       "lanes": [
+        "03"
+       ],
+       "own": [
+        "packages/wallet/src/evm-peer-verifier.ts",
+        "packages/wallet/localnet.ts",
+        "packages/wallet/test/evm-peer-verifier*.test.mjs (existing and new)",
+        "apps/web/test/localnet-signer-account-class.test.mjs (new)"
+       ],
+       "hub_regions": [
+        "single owner of the EVM localnet hub files for wave 1R"
+       ],
+       "registry": [],
+       "status": "queued behind 05-R2",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "06",
+     "branch": "lane/06-settlement-evidence",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "06-R1",
+       "title": "Settlement and withdrawal receipt verification on the new trunk; deferred ERC-20 payout coverage",
+       "tier": "C",
+       "items": [
+        "C02-06-1",
+        "C02-06-3"
+       ],
+       "lanes": [
+        "06"
+       ],
+       "own": [
+        "packages/chain-evm/src/reader.ts",
+        "packages/chain-evm/localnet.ts",
+        "packages/chain-evm/test/reader*.test.mjs (existing and new)",
+        "scripts/recovery/evm-recovery.mjs",
+        "scripts/recovery/evm-cli.mjs",
+        "scripts/tests/evm-recovery*.test.mjs",
+        "scripts/test-evm-recovery-local.mjs",
+        "docs/recovery/CANONICAL-EVM.md"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (review follow-ups 06-R1-F1 and F3 closed by the coordinator (`ec9af15d`))",
+       "head": "ec9af15d5ef3933d36d72e920446d1e57fe9efd8"
+      }
+     ]
+    },
+    {
+     "track": "09",
+     "branch": "lane/09-sol-watch-only",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "09-R1",
+       "title": "Wallet-free watch-only mode and native payout readiness on the new trunk",
+       "tier": "C",
+       "items": [
+        "L09-1",
+        "L08-1",
+        "C12-1"
+       ],
+       "lanes": [
+        "09",
+        "08",
+        "24"
+       ],
+       "own": [
+        "apps/web/src/solana-localnet/client.ts",
+        "apps/web/src/solana-localnet/solana-localnet.worker.ts",
+        "apps/web/test/solana-localnet-watch-only.test.mjs (new)",
+        "apps/web/test/solana-funding-flow-ui-support.mjs",
+        "packages/chain-solana/src/compose.ts",
+        "packages/chain-solana/src/plan.ts",
+        "packages/chain-solana/localnet.ts",
+        "packages/chain-solana/README.md",
+        "packages/chain-solana/docs/lifecycle.md",
+        "docs/consolidation/SOLANA_BROWSER_RECOVERY.md",
+        "packages/chain-solana/test/recipient-readiness.test.mjs (new)",
+        "packages/chain-solana/test/recovery-facade.test.mjs (new)",
+        "apps/web/test/solana-localnet-recipient-readiness.test.mjs (new)",
+        "docs/consolidation/SOLANA_BROWSER_RECOVERY.md",
+        "scripts/test-solana-restore-browser.mjs"
+       ],
+       "hub_regions": [
+        "single owner of the Solana localnet hub files for wave 1R"
+       ],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (one major review finding fixed and reviewed again; minor findings queued as follow-up FU-09-1)",
+       "head": "b52719bceeb94b91139376ae3ae32cba2a5f3ae1"
+      },
+      {
+       "stage": "09-R2",
+       "title": "Read-only diagnostic for an uncertain Solana intent",
+       "tier": "C",
+       "items": [
+        "L07-1"
+       ],
+       "lanes": [
+        "07"
+       ],
+       "own": [
+        "packages/chain-solana/src/submit.ts",
+        "packages/chain-solana/src/compose.ts",
+        "packages/chain-solana/localnet.ts",
+        "packages/chain-solana/docs/lifecycle.md",
+        "docs/consolidation/SOLANA_BROWSER_RECOVERY.md",
+        "packages/chain-solana/test/unresolved-evidence.test.mjs (new)",
+        "apps/web/test/solana-localnet-unresolved-intent.test.mjs (new)"
+       ],
+       "hub_regions": [
+        "single owner of the Solana localnet hub files for wave 1R"
+       ],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (six minor review findings queued as follow-up FU-09-1; two of them concern what a user with a stuck trade is told)",
+       "head": "b52719bceeb94b91139376ae3ae32cba2a5f3ae1"
+      }
+     ]
+    },
+    {
+     "track": "11",
+     "branch": "lane/11-crosschain-journal",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "11-R1",
+       "title": "EVM recovery beside valid Solana journal records; Solana intents refused in the EVM journal",
+       "tier": "C",
+       "items": [
+        "L11-1",
+        "L11-2"
+       ],
+       "lanes": [
+        "11"
+       ],
+       "own": [
+        "packages/domain/src/intent-journal.ts",
+        "packages/domain/test/intent-journal*.test.mjs (existing and new)",
+        "packages/schemas/src/journal-record.ts (new)",
+        "packages/schemas/src/solana-recovery-reference.ts",
+        "packages/schemas/test/journal-record.test.mjs (new)",
+        "apps/web/test/localnet-mixed-chain-profile.test.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (open follow-up: `recover()` should skip a stored local Solana approve (11-R1-F1, pre-existing))",
+       "head": "3cbfe579563b0df122fbc2335782647cd6d8a9d8"
+      }
+     ]
+    },
+    {
+     "track": "22",
+     "branch": "lane/22-release-trust",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "22-R1",
+       "title": "Build fails closed on offline CSP and ReleaseEnabled for every offline artifact, pages-demo included",
+       "tier": "C",
+       "items": [
+        "C11-22-1"
+       ],
+       "lanes": [
+        "22"
+       ],
+       "own": [
+        "apps/web/scripts/build.mjs",
+        "apps/web/scripts/scan-build.test.mjs",
+        "apps/web/scripts/artifact-policy.test.mjs",
+        "scripts/tests/verify-web-artifact.test.mjs",
+        "apps/web/scripts/artifact-policy.mjs (pages-demo check only)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (five minor findings on the limits of the static scan queued as a follow-up stage)",
+       "head": "558887d64122d2295eaee78b64b8e332ab80809a"
+      },
+      {
+       "stage": "22-R2",
+       "title": "Public Solana cluster genesis hashes refused in the solana-localnet profile",
+       "tier": "C",
+       "items": [
+        "C11-22-2"
+       ],
+       "lanes": [
+        "22"
+       ],
+       "own": [
+        "apps/web/src/solana-localnet/config.ts",
+        "apps/web/test/solana-localnet-policy.test.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (no findings)",
+       "head": "558887d64122d2295eaee78b64b8e332ab80809a"
+      }
+     ]
+    },
+    {
+     "track": "11b",
+     "branch": "lane/11b-lifecycle-semantics",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "11b-R1",
+       "title": "Cross-chain lifecycle semantics table with the EVM expired fix",
+       "tier": "B",
+       "items": [
+        "L11-3"
+       ],
+       "lanes": [
+        "11"
+       ],
+       "own": [
+        "packages/schemas/src/lifecycle-semantics.ts (new)",
+        "packages/schemas/test/lifecycle-semantics.test.mjs (new)",
+        "packages/chain-solana/test/lifecycle-semantics-conformance.test.mjs (new)",
+        "packages/domain/test/lifecycle-semantics-conformance.test.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (one blocker found, fixed and re-reviewed; restart case of the hashless failed cell stays open)",
+       "head": "8b9807b26982972e5e41073cccfc0f724241573e"
+      }
+     ]
+    },
+    {
+     "track": "04",
+     "branch": "lane/04-erc20-nonconforming",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "04-R1",
+       "title": "Nonconforming ERC-20 anvil harness",
+       "tier": "A",
+       "items": [
+        "C02-04-1"
+       ],
+       "lanes": [
+        "04"
+       ],
+       "own": [
+        "scripts/test-localnet-erc20-nonconforming.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (one major review finding fixed and reviewed again; test harness only; the harness reports a defect that needs an owner decision (FU-04-1))",
+       "head": "fba92d604c4602a5e0a7e38dc15f8c360af27a76"
+      }
+     ]
+    },
+    {
+     "track": "16",
+     "branch": "lane/16-vault-runtime",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "16-R1",
+       "title": "REKEY_REQUIRED carried through the runtime to user guidance",
+       "tier": "B",
+       "items": [
+        "W16-2"
+       ],
+       "lanes": [
+        "16"
+       ],
+       "own": [
+        "packages/schemas/src/runtime.ts",
+        "apps/web/src/runtime/worker-endpoint.ts",
+        "apps/web/src/ui/messages.ts",
+        "apps/web/test/worker-endpoint*.test.mjs (existing and new)",
+        "apps/web/src/ui/trade/TradePages.tsx (one call site)",
+        "apps/web/src/ui/trade/TradeDraftPanel.tsx (one call site)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (review follow-up 16R1-2 closed by the coordinator (`b11be510`))",
+       "head": "b11be510b76870753923d1e8964e46aee644a7a7"
+      }
+     ]
+    },
+    {
+     "track": "23",
+     "branch": "lane/23-ci-hardening",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "23-R1",
+       "title": "CI hardening, checks-only Pages workflow proposal, measured speed-ups",
+       "tier": "A",
+       "items": [
+        "C11-23-1",
+        "C11-23-2"
+       ],
+       "lanes": [
+        "23"
+       ],
+       "own": [
+        ".github/workflows/*.yml",
+        "scripts/tests/workflow-policy.test.mjs (new)",
+        ".github/workflows/*.yml",
+        "README.md (one sentence)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (review follow-ups closed by the coordinator (`59dc2bac`); hosted proof of the runner Chrome path and the Solana disk step comes with the next hosted run)",
+       "head": "59dc2bac96a2219d09195dbc766bcfe75aeedcd5"
+      }
+     ]
+    },
+    {
+     "track": "13",
+     "branch": "lane/13-relay-core",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "13-R1",
+       "title": "Relay pool and ad book reconciled with #334",
+       "tier": "B",
+       "items": [
+        "C06-L13-W1",
+        "C06-L13-W4"
+       ],
+       "lanes": [
+        "13"
+       ],
+       "own": [
+        "packages/relay/src/pool.ts",
+        "packages/relay/src/ad.ts",
+        "packages/relay/test/pool*.test.mjs (existing and new)",
+        "packages/relay/test/ad*.test.mjs (existing and new)",
+        "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.4_order_discovery/module_1.4.3_relay_resilience/spec-relay-failover-and-abuse-limits.md"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (three minor review findings queued as follow-up FU-13-1; the reserved-author protection of the ad book is not wired into the localnet controller yet (FU-13-2))",
+       "head": "0eb0587b773cdeb3683549fb5fc91cf547c3964d"
+      }
+     ]
+    },
+    {
+     "track": "24",
+     "branch": "lane/24-interfaces",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "24-R1",
+       "title": "Interface regressions, package layering check, inert declarations",
+       "tier": "A",
+       "items": [
+        "C12-2",
+        "C12-3",
+        "C12-4",
+        "C12-6"
+       ],
+       "lanes": [
+        "24"
+       ],
+       "own": [
+        "packages/domain/src/authority.ts",
+        "apps/web/test/localnet-core-capability.test.mjs (new)",
+        "packages/chain-evm/test/authority-conformance.test.mjs (new)",
+        "scripts/check-import-boundaries.mjs",
+        "scripts/tests/import-boundaries.test.mjs",
+        "scripts/lib/package-layers.mjs (new)",
+        "docs/engineering/capability-declaration.json (new)",
+        "packages/governance/test/capability-declaration.test.mjs (new)",
+        "docs/engineering/spec-traceability.json (new)",
+        "packages/governance/test/spec-traceability.test.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "approved by independent review; merged into the trunk (review follow-ups closed or documented by the coordinator (`d1c015ac`); widening the layer scan stays open)",
+       "head": "d1c015acff8f172d0906a1ea5564d42a828404cd"
+      }
+     ]
+    },
+    {
+     "track": "14",
+     "branch": "lane/14-comms-exit-independence",
+     "base": "trunk",
+     "base_sha": "0fa4c2be5b00470365f20a903b271516d02e2808",
+     "stages": [
+      {
+       "stage": "14-R1",
+       "title": "Bounded chat proof checks; whether chat can still delay release or refund",
+       "tier": "B",
+       "items": [
+        "C07-L14-1"
+       ],
+       "lanes": [
+        "14"
+       ],
+       "own": [
+        "packages/messaging/src/durable-chat.ts",
+        "packages/messaging/test/durable-chat*.test.mjs (existing and new)",
+        "apps/web/test/localnet-chat-exit-independence.test.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "review findings being fixed: the package part is under a second review; the controller part is a patch proposal for the EVM hub that no reviewer has approved (see the first section)",
+       "head": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "wave": 2,
+   "tracks": [
+    {
+     "track": "01c",
+     "branch": "lane/01c-lifecycle-followups",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "01c-S1",
+       "title": "Lifecycle receipt follow-ups and a recover() that skips foreign-chain records",
+       "tier": "C",
+       "items": [
+        "FU-01-1",
+        "FU-01-2"
+       ],
+       "lanes": [
+        "01"
+       ],
+       "own": [
+        "packages/domain/src/tx-lifecycle.ts",
+        "packages/domain/test/tx-lifecycle*.test.mjs (existing and new)",
+        "packages/domain/test/redteam-d9.test.mjs",
+        "packages/domain/test/redteam-pass2-d9.test.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      },
+      {
+       "stage": "01c-S2",
+       "title": "Reproduce and settle the `reorged` label on terminal records whose nonce is used",
+       "tier": "C",
+       "items": [
+        "FU-01-3"
+       ],
+       "lanes": [
+        "01"
+       ],
+       "own": [
+        "packages/domain/src/tx-lifecycle.ts",
+        "packages/domain/test/tx-lifecycle*.test.mjs (existing and new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "queued behind 01c-S1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "11c",
+     "branch": "lane/11c-status-evidence",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "11c-S1",
+       "title": "Separate settlement decision from delivery in the shared status model; restart case for the hashless failed cell",
+       "tier": "B",
+       "items": [
+        "L11-5",
+        "FU-11-1"
+       ],
+       "lanes": [
+        "11"
+       ],
+       "own": [
+        "packages/domain/src/trade-status.ts",
+        "packages/domain/src/journey-view.ts",
+        "packages/domain/test/trade-status*.test.mjs",
+        "packages/domain/test/journey-view*.test.mjs",
+        "docs/ux/trade-status-model.json",
+        "apps/web/src/ui/trade/TradeStatusCard.tsx and its existing tests ONLY if a type change forces a mechanical update",
+        "packages/domain/test/lifecycle-semantics-conformance.test.mjs (the new restart case only)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      },
+      {
+       "stage": "11c-S2",
+       "title": "Show unresolved submission evidence in recovery references",
+       "tier": "C",
+       "items": [
+        "L11-4"
+       ],
+       "lanes": [
+        "11"
+       ],
+       "own": [
+        "packages/schemas/src/recovery-reference.ts",
+        "packages/schemas/src/solana-recovery-reference.ts",
+        "packages/schemas/test/recovery-reference*.test.mjs (existing and new)",
+        "packages/schemas/test/solana-recovery-reference*.test.mjs (existing and new)",
+        "apps/web/src/ui/RecoveryReferencesPanel.tsx",
+        "apps/web/test/recovery-references*.test.mjs (existing and new)"
+       ],
+       "hub_regions": [],
+       "registry": [
+        "`apps/web/src/ui/locale/en.ts`: only the entries this item needs"
+       ],
+       "status": "queued behind 11c-S1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "17",
+     "branch": "lane/17-backup-inspection",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "17-S1",
+       "title": "Read-only authenticated backup inspection",
+       "tier": "C",
+       "items": [
+        "W17-3"
+       ],
+       "lanes": [
+        "17"
+       ],
+       "own": [
+        "packages/storage/src/backup-service.ts",
+        "packages/storage/test/backup-inspection.test.mjs (new)",
+        "packages/storage/test/backup*.test.mjs (existing)",
+        "packages/schemas/src/backup-inspection.ts (new)",
+        "packages/schemas/src/runtime.ts",
+        "apps/web/src/runtime/worker-endpoint.ts",
+        "apps/web/src/runtime/app-runtime.ts",
+        "apps/web/src/runtime/pending-metadata.ts",
+        "apps/web/src/app-services.ts",
+        "apps/web/src/ui/Pages.tsx",
+        "apps/web/src/ui/BackupInspectionForm.tsx (new)",
+        "apps/web/test/backup-inspection-ui.test.mjs (new)",
+        "apps/web/test/worker-endpoint*.test.mjs",
+        "apps/web/test/app-services*.test.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [
+        "`packages/schemas/index.ts`: one export line",
+        "`apps/web/src/ui/locale/en.ts`: only the entries this item needs"
+       ],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "22b",
+     "branch": "lane/22b-scan-hardening",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "22b-S1",
+       "title": "Close the known gaps of the static build scan",
+       "tier": "C",
+       "items": [
+        "FU-22-1"
+       ],
+       "lanes": [
+        "22"
+       ],
+       "own": [
+        "apps/web/scripts/build.mjs",
+        "apps/web/scripts/scan-build.test.mjs",
+        "apps/web/scripts/artifact-policy.mjs",
+        "scripts/tests/verify-web-artifact.test.mjs",
+        "scripts/verify-web-artifact.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "16b",
+     "branch": "lane/16b-vault-crash",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "16b-S1",
+       "title": "Process-kill qualification for commit, send-marker commit, create and restore",
+       "tier": "A",
+       "items": [
+        "W16-1"
+       ],
+       "lanes": [
+        "16"
+       ],
+       "own": [
+        "scripts/test-vault-crash-browser.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [
+        "`package.json`: one script line `test:vault:crash:browser`"
+       ],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "13c",
+     "branch": "lane/13c-relay-followups",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "13c-S1",
+       "title": "Relay pool: reserved EOSE inspection, forfeiture test, documentation",
+       "tier": "B",
+       "items": [
+        "FU-13-1"
+       ],
+       "lanes": [
+        "13"
+       ],
+       "own": [
+        "packages/relay/src/pool.ts",
+        "packages/relay/test/pool*.test.mjs (existing and new)",
+        "packages/relay/README.md",
+        "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.4_order_discovery/module_1.4.2_discovery_policy/spec-orderbook-visibility-and-expiry.md (the Capacity paragraph only)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "24c",
+     "branch": "lane/24c-layer-scan",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "24c-S1",
+       "title": "Widen the package layer check to every package source",
+       "tier": "A",
+       "items": [
+        "FU-24-1"
+       ],
+       "lanes": [
+        "24"
+       ],
+       "own": [
+        "scripts/check-import-boundaries.mjs",
+        "scripts/lib/package-layers.mjs",
+        "scripts/tests/import-boundaries.test.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "23b",
+     "branch": "lane/23b-solana-ci-split",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "23b-S1",
+       "title": "Run the two Solana real-time gates as parallel jobs with one shared program build",
+       "tier": "A",
+       "items": [
+        "FU-23-1"
+       ],
+       "lanes": [
+        "23"
+       ],
+       "own": [
+        ".github/workflows/solana-escrow.yml",
+        "scripts/tests/workflow-policy.test.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      },
+      {
+       "stage": "23b-S2",
+       "title": "Run the nonconforming ERC-20 harness in the hosted EVM workflow",
+       "tier": "A",
+       "items": [
+        "FU-04-2"
+       ],
+       "lanes": [
+        "23"
+       ],
+       "own": [
+        ".github/workflows/evm-escrow.yml",
+        "scripts/tests/workflow-policy.test.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "queued behind 23b-S1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "06c",
+     "branch": "lane/06c-recovery-finality",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "06c-S1",
+       "title": "Standalone EVM recovery tool: finalized-height comparison pinned by tests; exact README statements",
+       "tier": "C",
+       "items": [
+        "FU-06-1"
+       ],
+       "lanes": [
+        "06"
+       ],
+       "own": [
+        "scripts/recovery/evm-recovery.mjs",
+        "scripts/tests/evm-recovery.test.mjs",
+        "packages/chain-evm/README.md (the section 'Receipts below the anchor (parent-hash walk)' only)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "18",
+     "branch": "lane/18-sol-recovery-cli",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "18-S1",
+       "title": "Standalone Solana recovery CLI (document-only, unsigned)",
+       "tier": "C",
+       "items": [
+        "C09-18-4"
+       ],
+       "lanes": [
+        "18"
+       ],
+       "own": [
+        "scripts/recovery/solana-recovery.mjs (new)",
+        "scripts/recovery/solana-cli.mjs (new)",
+        "scripts/tests/solana-recovery.test.mjs (new)",
+        "docs/recovery/CANONICAL-SOLANA.md (new)"
+       ],
+       "hub_regions": [],
+       "registry": [
+        "`package.json`: one script line `test:recovery:solana`"
+       ],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      },
+      {
+       "stage": "18-S2",
+       "title": "Offline developer integration examples using public facades",
+       "tier": "A",
+       "items": [
+        "C12-5"
+       ],
+       "lanes": [
+        "24"
+       ],
+       "own": [
+        "docs/examples/** (new)",
+        "packages/domain/test/developer-examples.test.mjs (new)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "queued behind 18-S1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "09c",
+     "branch": "lane/09c-sol-hub-followups",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "09c-S1",
+       "title": "Solana localnet: correct what a user with a stuck transaction is told; close the test gaps of the reviews",
+       "tier": "C",
+       "items": [
+        "FU-09-1"
+       ],
+       "lanes": [
+        "09"
+       ],
+       "own": [
+        "apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx (the functions `localBlock`, `diagnosticText`, `intentDiagnostic` and their call sites only)",
+        "apps/web/test/solana-localnet-unresolved-intent.test.mjs",
+        "apps/web/test/solana-localnet-watch-only.test.mjs",
+        "apps/web/test/solana-localnet-recipient-readiness.test.mjs",
+        "packages/chain-solana/test/unresolved-evidence.test.mjs",
+        "packages/chain-solana/test/recipient-readiness.test.mjs",
+        "packages/chain-solana/README.md (the sentence about the recipient read only)"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (started on 25 December 2026 at 01:58Z; single owner of the Solana localnet hub files in wave 2)",
+       "head": null
+      },
+      {
+       "stage": "09c-S2",
+       "title": "Solana: retain mismatched recovery trades read-only instead of blocking the profile",
+       "tier": "C",
+       "items": [
+        "W17-2"
+       ],
+       "lanes": [
+        "17"
+       ],
+       "own": [
+        "apps/web/test/solana-localnet-deployment-mismatch.test.mjs (new)"
+       ],
+       "hub_regions": [
+        "`apps/web/src/solana-localnet/controller.ts`: `#activate` record loading and the export path, following the existing `#retainedProposal` pattern",
+        "`apps/web/src/solana-localnet/protocol.ts` and `validation.ts`: new view state lines",
+        "`apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx`: read-only presentation"
+       ],
+       "registry": [],
+       "status": "queued behind 09c-S1",
+       "head": null
+      }
+     ]
+    },
+    {
+     "track": "21b",
+     "branch": "lane/21b-portal-checklist",
+     "base": "trunk",
+     "base_sha": "2467c041ae3754d7b190ebdbc7cd6b368e39eac8",
+     "stages": [
+      {
+       "stage": "21b-S1",
+       "title": "Portal checklist: Solana separate payout",
+       "tier": "A",
+       "items": [
+        "C10-L21-W4"
+       ],
+       "lanes": [
+        "21"
+       ],
+       "own": [
+        "apps/portal/index.html",
+        "scripts/test-scriptless-portal-browser.mjs",
+        "scripts/portal/build.test.mjs"
+       ],
+       "hub_regions": [],
+       "registry": [],
+       "status": "in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+       "head": null
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "hub_files": [
+  "apps/web/src/localnet/controller.ts",
+  "apps/web/src/localnet/LocalnetRoot.tsx",
+  "apps/web/src/localnet/protocol.ts",
+  "apps/web/src/localnet/validation.ts",
+  "apps/web/src/solana-localnet/controller.ts",
+  "apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx",
+  "apps/web/src/solana-localnet/protocol.ts",
+  "apps/web/src/solana-localnet/validation.ts"
+ ],
+ "registry_files": [
+  "package.json",
+  "apps/web/src/ui/locale/en.ts",
+  "packages/schemas/index.ts",
+  "packages/domain/index.ts"
+ ],
+ "items": [
+  {
+   "id": "C02-02-1",
+   "lane": "02",
+   "tier": "C",
+   "priority": 1,
+   "title": "Keep one unreconcilable intent from disabling other trades' exits",
+   "state": "same work as L05-1",
+   "files_modify": [
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/src/localnet/protocol.ts",
+    "apps/web/src/localnet/LocalnetRoot.tsx"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-refresh-isolation.test.mjs"
+   ]
+  },
+  {
+   "id": "C02-02-2",
+   "lane": "02",
+   "tier": "C",
+   "priority": 2,
+   "title": "Record a wallet speed-up as a verified journal successor",
+   "state": "same work as L01-1",
+   "files_modify": [
+    "packages/domain/src/tx-lifecycle.ts",
+    "packages/domain/src/intent-journal.ts",
+    "packages/domain/test/tx-lifecycle.test.mjs",
+    "packages/domain/test/intent-journal.test.mjs",
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/src/localnet/protocol.ts",
+    "apps/web/src/localnet/validation.ts",
+    "apps/web/src/localnet/LocalnetRoot.tsx"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-replacement-recovery.test.mjs"
+   ]
+  },
+  {
+   "id": "C02-04-1",
+   "lane": "04",
+   "tier": "A",
+   "priority": 3,
+   "title": "Prove the client fails safely with nonconforming tokens",
+   "state": "wave 1R, stage 04-R1: approved by independent review; merged into the trunk (one major review finding fixed and reviewed again; test harness only; the harness reports a defect that needs an owner decision (FU-04-1)) at `fba92d604c`",
+   "files_modify": [
+    "package.json"
+   ],
+   "files_create": [
+    "scripts/test-localnet-erc20-nonconforming.mjs"
+   ]
+  },
+  {
+   "id": "C02-06-1",
+   "lane": "06",
+   "tier": "C",
+   "priority": 1,
+   "title": "Verify settlement and withdrawal receipts in the recovery tool",
+   "state": "wave 1R, stage 06-R1: approved by independent review; merged into the trunk (review follow-ups 06-R1-F1 and F3 closed by the coordinator (`ec9af15d`)) at `ec9af15d5e`",
+   "files_modify": [
+    "packages/chain-evm/src/reader.ts",
+    "packages/chain-evm/localnet.ts",
+    "packages/chain-evm/test/reader.test.mjs",
+    "scripts/recovery/evm-recovery.mjs",
+    "scripts/recovery/evm-cli.mjs",
+    "scripts/tests/evm-recovery.test.mjs",
+    "scripts/test-evm-recovery-local.mjs",
+    "docs/recovery/CANONICAL-EVM.md"
+   ],
+   "files_create": []
+  },
+  {
+   "id": "C02-06-2",
+   "lane": "06",
+   "tier": "C",
+   "priority": 2,
+   "title": "Show an unsigned withdrawal plan and verified withdrawal in the app",
+   "state": "wave 2, after 06-S1. Prepare-only; an app-sent journaled withdrawal needs a new intent action, which is an owner decision",
+   "files_modify": [
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/src/localnet/protocol.ts",
+    "apps/web/src/localnet/validation.ts",
+    "apps/web/src/localnet/settlement.ts",
+    "apps/web/src/localnet/SettlementReceipt.tsx",
+    "apps/web/src/localnet/LocalnetRoot.tsx",
+    "apps/web/src/ui/trade/trade-messages.ts",
+    "apps/web/test/localnet-settlement.test.mjs"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-withdrawal-evidence.test.mjs"
+   ]
+  },
+  {
+   "id": "C02-06-3",
+   "lane": "06",
+   "tier": "A",
+   "priority": 3,
+   "title": "Cover deferred ERC-20 payouts in the portable recovery test",
+   "state": "wave 1R, stage 06-R1: approved by independent review; merged into the trunk (review follow-ups 06-R1-F1 and F3 closed by the coordinator (`ec9af15d`)) at `ec9af15d5e`",
+   "files_modify": [
+    "scripts/test-evm-recovery-local.mjs"
+   ],
+   "files_create": []
+  },
+  {
+   "id": "C06-L12-W1",
+   "lane": "12",
+   "tier": "B",
+   "priority": 1,
+   "title": "Keep and re-process inbound wraps refused for transient reasons",
+   "state": "wave 1, stage 14-S2: not started; #334 keeps refused and overflowed inbound wraps; remaining scope to be re-checked",
+   "files_modify": [
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/src/localnet/protocol.ts",
+    "apps/web/src/localnet/LocalnetRoot.tsx"
+   ],
+   "files_create": [
+    "apps/web/src/localnet/negotiation-inbox.ts",
+    "apps/web/test/localnet-negotiation-redelivery.test.mjs"
+   ]
+  },
+  {
+   "id": "C06-L12-W2",
+   "lane": "12",
+   "tier": "B",
+   "priority": 2,
+   "title": "Refuse buyer acceptance when the listing is withdrawn or conflicted",
+   "state": "open; queued for the EVM hub wave",
+   "files_modify": [
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/test/localnet-ad-deletion.test.mjs"
+   ],
+   "files_create": []
+  },
+  {
+   "id": "C06-L13-W1",
+   "lane": "13",
+   "tier": "B",
+   "priority": 1,
+   "title": "Do not drop stored relay history under the live-event rate limit",
+   "state": "wave 1R, stage 13-R1: approved by independent review; merged into the trunk (three minor review findings queued as follow-up FU-13-1; the reserved-author protection of the ad book is not wired into the localnet controller yet (FU-13-2)) at `0eb0587b77`",
+   "files_modify": [
+    "packages/relay/src/pool.ts",
+    "apps/web/src/localnet/controller.ts",
+    "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.4_order_discovery/module_1.4.3_relay_resilience/spec-relay-failover-and-abuse-limits.md"
+   ],
+   "files_create": [
+    "packages/relay/test/pool-stored-history.test.mjs"
+   ]
+  },
+  {
+   "id": "C06-L13-W2",
+   "lane": "13",
+   "tier": "B",
+   "priority": 2,
+   "title": "Explicit re-send of the identical signed event after unknown delivery",
+   "state": "re-checked on 25 December against the trunk (code reading, no new test): #334 gives an explicit `delivery.retry` that sends the identical signed message again for the running session, with a bounded number of attempts. Still open: the same for adverts and deletions, and keeping an offer or acceptance available after a relay acknowledgement. Surviving a restart is one of the decisions #334 leaves to the owner. Queued for the EVM hub wave",
+   "files_modify": [
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/src/localnet/protocol.ts",
+    "apps/web/src/localnet/validation.ts",
+    "apps/web/src/localnet/LocalnetRoot.tsx"
+   ],
+   "files_create": [
+    "apps/web/src/localnet/outbox.ts",
+    "apps/web/test/localnet-delivery-recovery.test.mjs"
+   ]
+  },
+  {
+   "id": "C06-L13-W3",
+   "lane": "13",
+   "tier": "B",
+   "priority": 3,
+   "title": "Explicit relay reconnect without locking the profile",
+   "state": "open: #334 re-opens closed subscriptions within limits; an explicit reconnect command that keeps the sessions is not there. Queued for the EVM hub wave with FU-13-2",
+   "files_modify": [
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/src/localnet/protocol.ts",
+    "apps/web/src/localnet/validation.ts",
+    "apps/web/src/localnet/LocalnetRoot.tsx"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-relay-recovery.test.mjs"
+   ]
+  },
+  {
+   "id": "C06-L13-W4",
+   "lane": "13",
+   "tier": "B",
+   "priority": 4,
+   "title": "Keep the user's own listing from being evicted by others",
+   "state": "wave 1R, stage 13-R1: approved by independent review; merged into the trunk (three minor review findings queued as follow-up FU-13-1; the reserved-author protection of the ad book is not wired into the localnet controller yet (FU-13-2)) at `0eb0587b77`",
+   "files_modify": [
+    "packages/relay/src/ad.ts",
+    "packages/relay/test/ad.test.mjs",
+    "apps/web/src/localnet/controller.ts"
+   ],
+   "files_create": []
+  },
+  {
+   "id": "C07-L14-1",
+   "lane": "14",
+   "tier": "B",
+   "priority": 1,
+   "title": "Stop chat re-authentication from holding up release and refund",
+   "state": "wave 1R, stage 14-R1: review findings being fixed: the package part is under a second review; the controller part is a patch proposal for the EVM hub that no reviewer has approved (see the first section)",
+   "files_modify": [
+    "apps/web/src/localnet/controller.ts",
+    "packages/messaging/src/durable-chat.ts"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-chat-exit-independence.test.mjs"
+   ]
+  },
+  {
+   "id": "C07-L14-2",
+   "lane": "14",
+   "tier": "B",
+   "priority": 2,
+   "title": "Remove silent loss of inbound trade messages",
+   "state": "re-checked on 25 December against the trunk (code reading, no new test): #334 keeps refused and overflowed inbound messages for a bounded number of replays and shows the relay as degraded when one is lost. Whether junk can still crowd out a real negotiation event within the relay limit was not re-tested. Queued for the EVM hub wave as a test-first check",
+   "files_modify": [
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/src/localnet/protocol.ts",
+    "apps/web/src/localnet/LocalnetRoot.tsx"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-chat-delivery.test.mjs"
+   ]
+  },
+  {
+   "id": "C07-L14-3",
+   "lane": "14",
+   "tier": "B",
+   "priority": 3,
+   "title": "Per-message relay state and explicit resend",
+   "state": "open; queued for the EVM hub wave",
+   "files_modify": [
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/src/localnet/protocol.ts",
+    "apps/web/src/localnet/validation.ts",
+    "apps/web/src/localnet/LocalnetRoot.tsx"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-chat-resend.test.mjs"
+   ]
+  },
+  {
+   "id": "C07-L14-4",
+   "lane": "14",
+   "tier": "B",
+   "priority": 4,
+   "title": "Safe, ordered chat transcript",
+   "state": "open; queued for the EVM hub wave",
+   "files_modify": [
+    "apps/web/src/localnet/LocalnetRoot.tsx"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-chat-transcript.render.test.mjs"
+   ]
+  },
+  {
+   "id": "C07-L15-1",
+   "lane": "15",
+   "tier": "B",
+   "priority": 1,
+   "title": "Show exact fiat amount and deadlines where money decisions are made",
+   "state": "wave 2",
+   "files_modify": [
+    "apps/web/src/localnet/LocalnetTradeStatus.tsx",
+    "apps/web/src/localnet/LocalnetRoot.tsx",
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/src/ui/locale/en.ts",
+    "apps/web/src/ui/locale/runtime.ts"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-payment-presentation.render.test.mjs"
+   ]
+  },
+  {
+   "id": "C07-L15-2",
+   "lane": "15",
+   "tier": "B",
+   "priority": 2,
+   "title": "After-payment and dispute guidance in the live journey",
+   "state": "wave 1, stage 15-S1: approved; merged at `1fa33980`",
+   "files_modify": [
+    "apps/web/src/ui/trade/TradeStatusCard.tsx",
+    "apps/web/src/ui/locale/en.ts",
+    "apps/web/src/ui/locale/runtime.ts"
+   ],
+   "files_create": [
+    "apps/web/test/trade-status-dispute-guidance.render.test.mjs"
+   ]
+  },
+  {
+   "id": "C09-18-1",
+   "lane": "18",
+   "tier": "C",
+   "priority": 1,
+   "title": "Isolate per-trade failures in EVM localnet refresh",
+   "state": "same work as L05-1",
+   "files_modify": [
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/src/localnet/protocol.ts",
+    "apps/web/src/localnet/LocalnetRoot.tsx"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-exit-isolation.test.mjs"
+   ]
+  },
+  {
+   "id": "C09-18-2",
+   "lane": "18",
+   "tier": "C",
+   "priority": 2,
+   "title": "Prepare deferred EVM payout withdrawal in the localnet app",
+   "state": "same work as C02-06-2",
+   "files_modify": [
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/src/localnet/protocol.ts",
+    "apps/web/src/localnet/SettlementReceipt.tsx",
+    "apps/web/src/ui/locale/en.ts"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-deferred-withdraw.test.mjs"
+   ]
+  },
+  {
+   "id": "C09-18-3",
+   "lane": "18",
+   "tier": "C",
+   "priority": 3,
+   "title": "Quarantine stored trades that no longer match their deployment",
+   "state": "same work as W17-1",
+   "files_modify": [
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/src/localnet/protocol.ts",
+    "apps/web/src/localnet/LocalnetRoot.tsx",
+    "apps/web/src/solana-localnet/controller.ts",
+    "apps/web/src/solana-localnet/protocol.ts",
+    "apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-deployment-binding.test.mjs"
+   ]
+  },
+  {
+   "id": "C09-18-4",
+   "lane": "18",
+   "tier": "C",
+   "priority": 4,
+   "title": "Standalone Solana recovery CLI",
+   "state": "wave 2, stage 18-S1: in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+   "files_modify": [
+    "contracts/solana/../../docs/recovery/CANONICAL-EVM.md"
+   ],
+   "files_create": [
+    "scripts/recovery/solana-recovery.mjs",
+    "scripts/recovery/solana-cli.mjs",
+    "scripts/recovery/solana-recovery.test.mjs"
+   ]
+  },
+  {
+   "id": "C09-18-5",
+   "lane": "18",
+   "tier": "B",
+   "priority": 5,
+   "title": "Allow watch-only refresh without a wallet in EVM localnet",
+   "state": "open; queued for the EVM hub wave",
+   "files_modify": [
+    "apps/web/src/localnet/LocalnetRoot.tsx"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-watch-only.test.mjs"
+   ]
+  },
+  {
+   "id": "C09-19-1",
+   "lane": "19",
+   "tier": "B",
+   "priority": 1,
+   "title": "Feed typed failures into local redacted diagnostics",
+   "state": "wave 1, stage 19-S1: approved; merged at `87020e48`",
+   "files_modify": [
+    "apps/web/src/diagnostics.ts",
+    "apps/web/src/OfflineRoot.tsx",
+    "apps/web/src/app-services.ts"
+   ],
+   "files_create": [
+    "apps/web/test/diagnostics-producers.test.mjs"
+   ]
+  },
+  {
+   "id": "C10-L20-W1",
+   "lane": "20",
+   "tier": "C",
+   "priority": 1,
+   "title": "Prepare-only deferred payout withdrawal in the EVM localnet receipt",
+   "state": "same work as C02-06-2",
+   "files_modify": [
+    "apps/web/src/localnet/settlement.ts",
+    "apps/web/src/localnet/protocol.ts",
+    "apps/web/src/localnet/SettlementReceipt.tsx",
+    "apps/web/src/ui/locale/en.ts",
+    "apps/web/test/localnet-settlement.test.mjs"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-deferred-withdrawal-ui.test.mjs"
+   ]
+  },
+  {
+   "id": "C10-L20-W2",
+   "lane": "20",
+   "tier": "B",
+   "priority": 2,
+   "title": "Human-readable amounts and deadlines on localnet and Solana review screens",
+   "state": "wave 1, stage 15-S2: cut off mid-stage; draft saved; deferred (the new trunk already shows exact amounts and plain deadlines on EVM)",
+   "files_modify": [
+    "apps/web/src/localnet/LocalnetRoot.tsx",
+    "apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx",
+    "apps/web/test/solana-funding-flow-ui-support.mjs"
+   ],
+   "files_create": [
+    "apps/web/src/ui/trade/review-field-format.ts",
+    "apps/web/test/localnet-review-format.test.mjs"
+   ]
+  },
+  {
+   "id": "C10-L21-W1",
+   "lane": "21",
+   "tier": "B",
+   "priority": 1,
+   "title": "Plain-language Solana trade and transaction status",
+   "state": "wave 1, stage 09-S2: cut off mid-stage; draft saved; deferred (the new trunk already explains disabled exits and errors in plain text)",
+   "files_modify": [
+    "apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx",
+    "apps/web/src/solana-localnet/controller.ts",
+    "apps/web/src/solana-localnet/protocol.ts",
+    "apps/web/test/solana-funding-flow-ui-support.mjs"
+   ],
+   "files_create": [
+    "apps/web/src/solana-localnet/trade-status.ts",
+    "apps/web/test/solana-localnet-trade-status.test.mjs"
+   ]
+  },
+  {
+   "id": "C10-L21-W2",
+   "lane": "21",
+   "tier": "B",
+   "priority": 2,
+   "title": "Visible pending state, review focus and origin note in both trading roots",
+   "state": "wave 3",
+   "files_modify": [
+    "apps/web/src/localnet/LocalnetRoot.tsx",
+    "apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx",
+    "apps/web/test/solana-funding-flow-ui-support.mjs"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-review-focus.test.mjs"
+   ]
+  },
+  {
+   "id": "C10-L21-W3",
+   "lane": "21",
+   "tier": "A",
+   "priority": 3,
+   "title": "Narrow-viewport browser gate for trading compositions",
+   "state": "wave 3",
+   "files_modify": [
+    "scripts/test-localnet-browser.mjs",
+    "scripts/test-localnet-erc20-browser.mjs",
+    "scripts/test-solana-localnet-browser.mjs",
+    "apps/web/src/localnet/localnet.css",
+    "apps/web/src/solana-localnet/solana-localnet.css"
+   ],
+   "files_create": []
+  },
+  {
+   "id": "C10-L21-W4",
+   "lane": "21",
+   "tier": "A",
+   "priority": 4,
+   "title": "Portal checklist: Solana separate payout",
+   "state": "wave 2, stage 21b-S1: in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+   "files_modify": [
+    "apps/portal/index.html",
+    "scripts/test-scriptless-portal-browser.mjs",
+    "scripts/portal/build.test.mjs"
+   ],
+   "files_create": []
+  },
+  {
+   "id": "C11-22-1",
+   "lane": "22",
+   "tier": "C",
+   "priority": 1,
+   "title": "Fail closed on offline CSP and ReleaseEnabled for default, demo and testnet artifacts",
+   "state": "wave 1R, stage 22-R1: approved by independent review; merged into the trunk (five minor findings on the limits of the static scan queued as a follow-up stage) at `558887d641`",
+   "files_modify": [
+    "apps/web/scripts/build.mjs",
+    "apps/web/scripts/scan-build.test.mjs",
+    "apps/web/scripts/artifact-policy.test.mjs",
+    "scripts/tests/verify-web-artifact.test.mjs"
+   ],
+   "files_create": []
+  },
+  {
+   "id": "C11-22-2",
+   "lane": "22",
+   "tier": "C",
+   "priority": 2,
+   "title": "Refuse public Solana cluster genesis hashes in the solana-localnet profile",
+   "state": "wave 1R, stage 22-R2: approved by independent review; merged into the trunk (no findings) at `558887d641`",
+   "files_modify": [
+    "apps/web/src/solana-localnet/config.ts",
+    "apps/web/test/solana-localnet-policy.test.mjs"
+   ],
+   "files_create": []
+  },
+  {
+   "id": "C11-23-1",
+   "lane": "23",
+   "tier": "A",
+   "priority": 1,
+   "title": "Stop the Solana job running out of runner disk before the browser refund gate",
+   "state": "wave 1R, stage 23-R1: approved by independent review; merged into the trunk (review follow-ups closed by the coordinator (`59dc2bac`); hosted proof of the runner Chrome path and the Solana disk step comes with the next hosted run) at `59dc2bac96`",
+   "files_modify": [
+    ".github/workflows/solana-escrow.yml"
+   ],
+   "files_create": []
+  },
+  {
+   "id": "C11-23-2",
+   "lane": "23",
+   "tier": "A",
+   "priority": 2,
+   "title": "Harden workflows and enforce the CI rules with a test",
+   "state": "wave 1R, stage 23-R1: approved by independent review; merged into the trunk (review follow-ups closed by the coordinator (`59dc2bac`); hosted proof of the runner Chrome path and the Solana disk step comes with the next hosted run) at `59dc2bac96`",
+   "files_modify": [
+    ".github/workflows/evm-escrow.yml",
+    ".github/workflows/vault-foundation.yml",
+    ".github/workflows/solana-escrow.yml",
+    ".github/workflows/optional-proof-jobs.yml",
+    ".github/workflows/specifications.yml",
+    ".github/workflows/nostr-relay.yml",
+    "package.json"
+   ],
+   "files_create": [
+    "scripts/tests/workflow-policy.test.mjs"
+   ]
+  },
+  {
+   "id": "C12-1",
+   "lane": "24",
+   "tier": "C",
+   "priority": 1,
+   "title": "Expose Solana document-only recovery through the public facade",
+   "state": "wave 1R, stage 09-R1: approved by independent review; merged into the trunk (one major review finding fixed and reviewed again; minor findings queued as follow-up FU-09-1) at `b52719bcee`",
+   "files_modify": [
+    "packages/chain-solana/localnet.ts",
+    "packages/chain-solana/README.md"
+   ],
+   "files_create": [
+    "packages/chain-solana/test/recovery-facade.test.mjs"
+   ]
+  },
+  {
+   "id": "C12-2",
+   "lane": "24",
+   "tier": "A",
+   "priority": 2,
+   "title": "Regression for EVM D4 refusal and chain read conformance",
+   "state": "wave 1R, stage 24-R1: approved by independent review; merged into the trunk (review follow-ups closed or documented by the coordinator (`d1c015ac`); widening the layer scan stays open) at `d1c015acff`",
+   "files_modify": [
+    "packages/domain/index.ts",
+    "packages/domain/src/authority.ts"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-core-capability.test.mjs",
+    "packages/chain-evm/test/authority-conformance.test.mjs"
+   ]
+  },
+  {
+   "id": "C12-3",
+   "lane": "24",
+   "tier": "A",
+   "priority": 3,
+   "title": "Enforce package layering in the import boundary check",
+   "state": "wave 1R, stage 24-R1: approved by independent review; merged into the trunk (review follow-ups closed or documented by the coordinator (`d1c015ac`); widening the layer scan stays open) at `d1c015acff`",
+   "files_modify": [
+    "scripts/check-import-boundaries.mjs",
+    "scripts/tests/import-boundaries.test.mjs"
+   ],
+   "files_create": [
+    "scripts/lib/package-layers.mjs"
+   ]
+  },
+  {
+   "id": "C12-4",
+   "lane": "24",
+   "tier": "A",
+   "priority": 4,
+   "title": "Inert machine-readable capability declaration with drift test",
+   "state": "wave 1R, stage 24-R1: approved by independent review; merged into the trunk (review follow-ups closed or documented by the coordinator (`d1c015ac`); widening the layer scan stays open) at `d1c015acff`",
+   "files_modify": [],
+   "files_create": [
+    "docs/engineering/capability-declaration.json",
+    "packages/governance/test/capability-declaration.test.mjs"
+   ]
+  },
+  {
+   "id": "C12-5",
+   "lane": "24",
+   "tier": "A",
+   "priority": 5,
+   "title": "Offline developer integration examples using public facades",
+   "state": "wave 2, stage 18-S2: queued behind 18-S1",
+   "files_modify": [],
+   "files_create": [
+    "docs/examples/README.md",
+    "docs/examples/review-terms.mjs",
+    "docs/examples/parse-recovery-artifacts.mjs",
+    "docs/examples/solana-document-exits.mjs",
+    "packages/domain/test/developer-examples.test.mjs"
+   ]
+  },
+  {
+   "id": "C12-6",
+   "lane": "24",
+   "tier": "A",
+   "priority": 6,
+   "title": "Checked specification traceability map",
+   "state": "wave 1R, stage 24-R1: approved by independent review; merged into the trunk (review follow-ups closed or documented by the coordinator (`d1c015ac`); widening the layer scan stays open) at `d1c015acff`",
+   "files_modify": [],
+   "files_create": [
+    "docs/engineering/spec-traceability.json",
+    "packages/governance/test/spec-traceability.test.mjs"
+   ]
+  },
+  {
+   "id": "L01-1",
+   "lane": "01",
+   "tier": "C",
+   "priority": 1,
+   "title": "Explicit adoption of a wallet replacement made outside the journal",
+   "state": "wave 2, after 01-S1 and 11-S1: journal adoption operation, then controller and UI. Storing a user-supplied, natively proven replacement hash as a journal successor needs owner confirmation",
+   "files_modify": [
+    "packages/domain/src/tx-lifecycle.ts",
+    "packages/domain/src/intent-journal.ts",
+    "packages/domain/test/tx-lifecycle.test.mjs",
+    "packages/domain/test/intent-journal.test.mjs",
+    "apps/web/src/localnet/protocol.ts",
+    "apps/web/src/localnet/validation.ts",
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/src/localnet/LocalnetRoot.tsx",
+    "scripts/test-evm-reconcile-local.mjs"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-replacement-recovery.test.mjs"
+   ]
+  },
+  {
+   "id": "L01-2",
+   "lane": "01",
+   "tier": "C",
+   "priority": 2,
+   "title": "Anchor the consumed-nonce read to the observed block",
+   "state": "wave 1R, stage 01-R1: approved by independent review; merged into the trunk (five minor review findings queued as a follow-up stage; see the owner question on the lifecycle parent walk) at `16a1463167`",
+   "files_modify": [
+    "packages/wallet/src/evm-submit.ts",
+    "packages/domain/src/tx-lifecycle.ts",
+    "packages/wallet/test/evm-submit.test.mjs",
+    "packages/domain/test/tx-lifecycle.test.mjs"
+   ],
+   "files_create": []
+  },
+  {
+   "id": "L01-3",
+   "lane": "01",
+   "tier": "C",
+   "priority": 3,
+   "title": "Treat a receipt newer than the observed head as a moving tip",
+   "state": "wave 1R, stage 01-R1: approved by independent review; merged into the trunk (five minor review findings queued as a follow-up stage; see the owner question on the lifecycle parent walk) at `16a1463167`",
+   "files_modify": [
+    "packages/domain/src/tx-lifecycle.ts",
+    "packages/domain/test/tx-lifecycle.test.mjs"
+   ],
+   "files_create": []
+  },
+  {
+   "id": "L03-1",
+   "lane": "03",
+   "tier": "C",
+   "priority": 1,
+   "title": "Enforce the review deadline before the durable send marker",
+   "state": "wave 1R, stage 05-R2: in progress",
+   "files_modify": [
+    "apps/web/src/localnet/controller.ts"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-send-deadline.test.mjs"
+   ]
+  },
+  {
+   "id": "L03-2",
+   "lane": "03",
+   "tier": "C",
+   "priority": 2,
+   "title": "Show every signed statement in the terms review",
+   "state": "wave 1R, stage 05-R1: approved by independent review after one fix round (two major findings fixed); integration waits on the lane's remaining stages",
+   "files_modify": [
+    "apps/web/src/localnet/review-requests.ts",
+    "apps/web/src/localnet/protocol.ts",
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/src/localnet/LocalnetRoot.tsx"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-signed-statement-review.test.mjs"
+   ]
+  },
+  {
+   "id": "L03-3",
+   "lane": "03",
+   "tier": "C",
+   "priority": 3,
+   "title": "Refuse unsupported signer accounts before any signature request",
+   "state": "wave 1R, stage 05-R3: queued behind 05-R2",
+   "files_modify": [
+    "packages/wallet/src/evm-peer-verifier.ts",
+    "packages/wallet/localnet.ts",
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/src/localnet/LocalnetRoot.tsx",
+    "packages/wallet/test/evm-peer-verifier.test.mjs"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-signer-account-class.test.mjs"
+   ]
+  },
+  {
+   "id": "L03-4",
+   "lane": "03",
+   "tier": "C",
+   "priority": 4,
+   "title": "Apply the acceptance deadline to the TradeTerms signature",
+   "state": "open; queued for the EVM hub wave (Tier C)",
+   "files_modify": [
+    "packages/wallet/src/evm-adapter.ts",
+    "apps/web/src/localnet/controller.ts",
+    "packages/wallet/test/evm-adapter.test.mjs",
+    "packages/wallet/test/evm-adapter-peer-acceptance.test.mjs",
+    "scripts/test-local-evm.mjs",
+    "scripts/fixtures/release-update-browser.ts"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-terms-deadline.test.mjs"
+   ]
+  },
+  {
+   "id": "L05-1",
+   "lane": "05",
+   "tier": "C",
+   "priority": 1,
+   "title": "Isolate per-trade reconciliation failures in the controller refresh",
+   "state": "wave 1R, stage 05-R1: approved by independent review after one fix round (two major findings fixed); integration waits on the lane's remaining stages",
+   "files_modify": [
+    "apps/web/src/localnet/controller.ts"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-refresh-isolation.test.mjs"
+   ]
+  },
+  {
+   "id": "L05-2",
+   "lane": "05",
+   "tier": "C",
+   "priority": 2,
+   "title": "Settle a hashless approval by proof that another transaction used its nonce",
+   "state": "open; queued behind the lifecycle follow-ups of wave 2 (same file) and the EVM hub wave (Tier C)",
+   "files_modify": [
+    "packages/domain/src/tx-lifecycle.ts",
+    "packages/domain/src/intent-journal.ts",
+    "packages/domain/test/tx-lifecycle.test.mjs",
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/src/localnet/LocalnetRoot.tsx",
+    "apps/web/test/localnet-approval-recovery-ui.test.mjs"
+   ],
+   "files_create": []
+  },
+  {
+   "id": "L05-3",
+   "lane": "05",
+   "tier": "A",
+   "priority": 3,
+   "title": "Controller-level two-tab regression test",
+   "state": "open; queued for the EVM hub wave",
+   "files_modify": [],
+   "files_create": [
+    "apps/web/test/localnet-multi-tab.test.mjs"
+   ]
+  },
+  {
+   "id": "L07-1",
+   "lane": "07",
+   "tier": "C",
+   "priority": 2,
+   "title": "Explain why an uncertain Solana intent cannot be resolved and point to independent recovery",
+   "state": "wave 1R, stage 09-R2: approved by independent review; merged into the trunk (six minor review findings queued as follow-up FU-09-1; two of them concern what a user with a stuck trade is told) at `b52719bcee`",
+   "files_modify": [
+    "packages/chain-solana/src/submit.ts",
+    "packages/chain-solana/src/compose.ts",
+    "packages/chain-solana/localnet.ts",
+    "packages/chain-solana/docs/lifecycle.md",
+    "apps/web/src/solana-localnet/controller.ts",
+    "apps/web/src/solana-localnet/protocol.ts",
+    "apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx",
+    "docs/consolidation/SOLANA_BROWSER_RECOVERY.md"
+   ],
+   "files_create": [
+    "packages/chain-solana/test/unresolved-evidence.test.mjs",
+    "apps/web/test/solana-localnet-unresolved-intent.test.mjs"
+   ]
+  },
+  {
+   "id": "L08-1",
+   "lane": "08",
+   "tier": "C",
+   "priority": 1,
+   "title": "Refuse a native payout that the recipient wallet cannot receive, before the wallet prompt",
+   "state": "wave 1R, stage 09-R1: approved by independent review; merged into the trunk (one major review finding fixed and reviewed again; minor findings queued as follow-up FU-09-1) at `b52719bcee`",
+   "files_modify": [
+    "packages/chain-solana/src/compose.ts",
+    "packages/chain-solana/src/plan.ts",
+    "packages/chain-solana/localnet.ts",
+    "packages/chain-solana/README.md",
+    "packages/chain-solana/docs/lifecycle.md",
+    "apps/web/src/solana-localnet/controller.ts",
+    "apps/web/src/solana-localnet/protocol.ts",
+    "apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx",
+    "docs/consolidation/SOLANA_BROWSER_RECOVERY.md"
+   ],
+   "files_create": [
+    "packages/chain-solana/test/recipient-readiness.test.mjs",
+    "apps/web/test/solana-localnet-recipient-readiness.test.mjs"
+   ]
+  },
+  {
+   "id": "L09-1",
+   "lane": "09",
+   "tier": "C",
+   "priority": 1,
+   "title": "Wallet-free watch-only mode for opening, restoring, importing and refreshing Solana trades",
+   "state": "wave 1R, stage 09-R1: approved by independent review; merged into the trunk (one major review finding fixed and reviewed again; minor findings queued as follow-up FU-09-1) at `b52719bcee`",
+   "files_modify": [
+    "apps/web/src/solana-localnet/client.ts",
+    "apps/web/src/solana-localnet/solana-localnet.worker.ts",
+    "apps/web/src/solana-localnet/controller.ts",
+    "apps/web/src/solana-localnet/protocol.ts",
+    "apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx",
+    "docs/consolidation/SOLANA_BROWSER_RECOVERY.md"
+   ],
+   "files_create": [
+    "apps/web/test/solana-localnet-watch-only.test.mjs"
+   ]
+  },
+  {
+   "id": "L10-1",
+   "lane": "10",
+   "tier": "C",
+   "priority": 1,
+   "title": "Unwired SPL funding-source assessor",
+   "state": "wave 1, stage 10-S1: review blocker closed (exact source list, README note); merged at `bef2ad5e`",
+   "files_modify": [
+    "packages/chain-solana/README.md"
+   ],
+   "files_create": [
+    "packages/chain-solana/src/spl-funding-source.ts",
+    "packages/chain-solana/test/spl-funding-source.test.mjs"
+   ]
+  },
+  {
+   "id": "L10-2",
+   "lane": "10",
+   "tier": "A",
+   "priority": 2,
+   "title": "Solana peer-negotiation interface contract and dependency inventory",
+   "state": "wave 1, stage 10-S2: not started; #334 delivers decision packets for Solana negotiation and SPL funding; remaining scope to be re-checked",
+   "files_modify": [
+    "packages/chain-solana/docs/acceptance.md"
+   ],
+   "files_create": [
+    "packages/chain-solana/src/peer-port-contract.ts",
+    "packages/chain-solana/docs/peer-negotiation-plan.md",
+    "packages/chain-solana/test/peer-port-contract.test.mjs"
+   ]
+  },
+  {
+   "id": "L10-3",
+   "lane": "10",
+   "tier": "A",
+   "priority": 3,
+   "title": "SPL browser funding contract, gate inventory and plan",
+   "state": "wave 1, stage 10-S2: not started; #334 delivers decision packets for Solana negotiation and SPL funding; remaining scope to be re-checked",
+   "files_modify": [],
+   "files_create": [
+    "packages/chain-solana/src/spl-funding-contract.ts",
+    "packages/chain-solana/docs/spl-browser-funding-plan.md",
+    "apps/web/test/solana-spl-remains-disabled.test.mjs"
+   ]
+  },
+  {
+   "id": "L11-1",
+   "lane": "11",
+   "tier": "C",
+   "priority": 1,
+   "title": "Keep EVM recovery available beside a valid Solana journal",
+   "state": "wave 1R, stage 11-R1: approved by independent review; merged into the trunk (open follow-up: `recover()` should skip a stored local Solana approve (11-R1-F1, pre-existing)) at `3cbfe57956`",
+   "files_modify": [
+    "packages/domain/src/intent-journal.ts",
+    "packages/schemas/src/solana-recovery-reference.ts",
+    "packages/schemas/index.ts",
+    "packages/domain/test/intent-journal.test.mjs"
+   ],
+   "files_create": [
+    "packages/schemas/src/journal-record.ts",
+    "packages/schemas/test/journal-record.test.mjs",
+    "apps/web/test/localnet-mixed-chain-profile.test.mjs"
+   ]
+  },
+  {
+   "id": "L11-2",
+   "lane": "11",
+   "tier": "C",
+   "priority": 2,
+   "title": "Refuse Solana intents in the shared EVM journal before any write",
+   "state": "wave 1R, stage 11-R1: approved by independent review; merged into the trunk (open follow-up: `recover()` should skip a stored local Solana approve (11-R1-F1, pre-existing)) at `3cbfe57956`",
+   "files_modify": [
+    "packages/domain/src/intent-journal.ts",
+    "packages/domain/test/intent-journal.test.mjs"
+   ],
+   "files_create": []
+  },
+  {
+   "id": "L11-3",
+   "lane": "11",
+   "tier": "B",
+   "priority": 3,
+   "title": "Typed cross-chain lifecycle semantics contract",
+   "state": "wave 1R, stage 11b-R1: approved by independent review; merged into the trunk (one blocker found, fixed and re-reviewed; restart case of the hashless failed cell stays open) at `8b9807b269`",
+   "files_modify": [
+    "packages/schemas/index.ts",
+    "packages/chain-solana/docs/lifecycle.md"
+   ],
+   "files_create": [
+    "packages/schemas/src/lifecycle-semantics.ts",
+    "packages/schemas/test/lifecycle-semantics.test.mjs",
+    "packages/chain-solana/test/lifecycle-semantics-conformance.test.mjs"
+   ]
+  },
+  {
+   "id": "L11-4",
+   "lane": "11",
+   "tier": "C",
+   "priority": 4,
+   "title": "Show unresolved submission evidence in recovery references",
+   "state": "wave 2, stage 11c-S2: queued behind 11c-S1",
+   "files_modify": [
+    "packages/schemas/src/recovery-reference.ts",
+    "packages/schemas/src/solana-recovery-reference.ts",
+    "packages/schemas/test/recovery-reference.test.mjs",
+    "apps/web/src/ui/RecoveryReferencesPanel.tsx",
+    "apps/web/src/ui/locale/en.ts"
+   ],
+   "files_create": []
+  },
+  {
+   "id": "L11-5",
+   "lane": "11",
+   "tier": "B",
+   "priority": 5,
+   "title": "Separate settlement decision from delivery in shared status",
+   "state": "wave 2, stage 11c-S1: in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+   "files_modify": [
+    "packages/domain/src/trade-status.ts",
+    "packages/domain/src/journey-view.ts",
+    "packages/domain/test/trade-status.test.mjs",
+    "packages/domain/test/journey-view.test.mjs",
+    "docs/ux/trade-status-model.json"
+   ],
+   "files_create": []
+  },
+  {
+   "id": "W16-1",
+   "lane": "16",
+   "tier": "A",
+   "priority": 1,
+   "title": "Process-kill qualification for commit, create and restore",
+   "state": "wave 2, stage 16b-S1: in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+   "files_modify": [
+    "package.json"
+   ],
+   "files_create": [
+    "scripts/test-vault-crash-browser.mjs"
+   ]
+  },
+  {
+   "id": "W16-2",
+   "lane": "16",
+   "tier": "B",
+   "priority": 2,
+   "title": "Show correct guidance when a fresh key is required",
+   "state": "wave 1R, stage 16-R1: approved by independent review; merged into the trunk (review follow-up 16R1-2 closed by the coordinator (`b11be510`)) at `b11be510b7`",
+   "files_modify": [
+    "packages/schemas/src/runtime.ts",
+    "apps/web/src/runtime/worker-endpoint.ts",
+    "apps/web/src/ui/messages.ts",
+    "apps/web/src/ui/locale/en.ts",
+    "apps/web/test/worker-endpoint.test.mjs"
+   ],
+   "files_create": []
+  },
+  {
+   "id": "W17-1",
+   "lane": "17",
+   "tier": "C",
+   "priority": 1,
+   "title": "EVM: bind stored trades to their original deployment and isolate mismatches",
+   "state": "owner decision on the record format; not started",
+   "files_modify": [
+    "apps/web/src/localnet/controller.ts",
+    "apps/web/src/localnet/protocol.ts",
+    "apps/web/src/localnet/validation.ts",
+    "apps/web/src/localnet/LocalnetRoot.tsx"
+   ],
+   "files_create": [
+    "apps/web/test/localnet-deployment-mismatch.test.mjs"
+   ]
+  },
+  {
+   "id": "W17-2",
+   "lane": "17",
+   "tier": "C",
+   "priority": 2,
+   "title": "Solana: retain mismatched recovery trades instead of blocking the profile",
+   "state": "wave 2, stage 09c-S2: queued behind 09c-S1",
+   "files_modify": [
+    "apps/web/src/solana-localnet/controller.ts",
+    "apps/web/src/solana-localnet/protocol.ts",
+    "apps/web/src/solana-localnet/validation.ts",
+    "apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx"
+   ],
+   "files_create": [
+    "apps/web/test/solana-localnet-deployment-mismatch.test.mjs"
+   ]
+  },
+  {
+   "id": "W17-3",
+   "lane": "17",
+   "tier": "C",
+   "priority": 3,
+   "title": "Read-only authenticated backup inspection",
+   "state": "wave 2, stage 17-S1: in progress (wave 2 started on 25 December 2026 at 01:51Z)",
+   "files_modify": [
+    "packages/storage/src/backup-service.ts",
+    "packages/schemas/src/runtime.ts",
+    "packages/schemas/index.ts",
+    "apps/web/src/runtime/worker-endpoint.ts",
+    "apps/web/src/runtime/app-runtime.ts",
+    "apps/web/src/runtime/pending-metadata.ts",
+    "apps/web/src/app-services.ts",
+    "apps/web/src/ui/Pages.tsx",
+    "apps/web/src/ui/locale/en.ts"
+   ],
+   "files_create": [
+    "packages/schemas/src/backup-inspection.ts",
+    "apps/web/src/ui/BackupInspectionForm.tsx",
+    "packages/storage/test/backup-inspection.test.mjs",
+    "apps/web/test/backup-inspection-ui.test.mjs"
+   ]
+  }
+ ],
+ "lanes": [
+  {
+   "lane": "01",
+   "name": "EVM transaction-state reconciliation",
+   "remaining_pct_at_intake": 15,
+   "donors": [
+    {
+     "ref": "pr/296",
+     "verdict": "superseded_by_main",
+     "evidence": "No test title in its lifecycle or evm-submit tests is missing from main; its successor helpers are replaced by successorPath and #otherInclusion."
+    },
+    {
+     "ref": "pr/322",
+     "verdict": "superseded_by_main",
+     "evidence": "F1 behaviour and tests are in main and extended to refund, drop and linked successors.",
+     "residual": "Docs only: the written F1 owner decision is not recorded in main."
+    },
+    {
+     "ref": "pr/311",
+     "verdict": "superseded_by_main",
+     "evidence": "Every harness scenario name has an equivalent in main, which has more; main's lifecycle spec is a newer revision."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "May a finalized escrow effect settle a fund whose receipt and body are permanently unavailable at the provider? Refund is CONFLICT meanwhile. F1(a) does not cover it.",
+     "kind": "owner_decision",
+     "source": "REPRO5 in c01-repro.test.mjs; F1 decision in pr/322 CORE_QUALIFICATION_20261216.md section 5"
+    },
+    {
+     "what": "Should an approval with a recorded hash and an omitted receipt stay replaced? F1 text says approve is unchanged; a successful approval was classified replaced in a scratch test.",
+     "kind": "owner_decision",
+     "source": "REPRO6; same F1 decision text"
+    },
+    {
+     "what": "All three items are Tier C and need written owner approval to merge. They can be implemented and prepared now.",
+     "kind": "owner_decision",
+     "source": "D8 tier rule in the task brief"
+    },
+    {
+     "what": "Open draft #326 edits the same controller.ts and LocalnetRoot.tsx as L01-1.",
+     "kind": "other_lane",
+     "source": "pr/326 diff"
+    }
+   ]
+  },
+  {
+   "lane": "02",
+   "name": "EVM escrow lifecycle",
+   "remaining_pct_at_intake": 12,
+   "donors": [
+    {
+     "ref": "pr/311",
+     "verdict": "superseded_by_main",
+     "evidence": "Two files. Reconcile harness cases 1-7 exist in main in a later form; its spec text is older and drops approval recovery and the F1 rules.",
+     "residual": "None. Do not port the spec text."
+    },
+    {
+     "ref": "pr/40",
+     "verdict": "superseded_by_main",
+     "evidence": "No added file outside docs, security/intake and tasks is missing from main; the shared EVM files I compared are older than main's."
+    },
+    {
+     "ref": "pr/43",
+     "verdict": "superseded_by_main",
+     "evidence": "apps/web/src/journey/** is absent from main, but its trade flow is replaced by apps/web/src/localnet/**.",
+     "residual": "A bounded 65-block scan for an unknown hash is not in main, which uses a user-supplied hash instead. Design idea only."
+    },
+    {
+     "ref": "pr/26",
+     "verdict": "superseded_by_main",
+     "evidence": "Same journey module as pr/43 with fewer tests; the shared EVM files I compared are older than main's."
+    },
+    {
+     "ref": "pr/28",
+     "verdict": "superseded_by_main",
+     "evidence": "Same journey module as pr/43; its extra reputation and governance files are outside this lane."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "Confirm that a user-supplied, natively proven replacement hash may be stored as a journal successor. The F1 decision requires such a successor but does not say how one is created for a transaction the wallet made itself.",
+     "kind": "owner_decision",
+     "source": "packages/domain/test/tx-lifecycle.test.mjs:487 (Owner decision F1, 2026-12-16, option a)"
+    },
+    {
+     "what": "Decide how to recover when the wallet uses a different nonce than the reviewed one. Probe: the escrow is funded but reconcile always returns INTEGRITY_FAILURE, so that trade has no in-app exit.",
+     "kind": "owner_decision",
+     "source": "packages/domain/src/tx-lifecycle.ts reconcile, known-hash branch; scout/probe/speedup.test.mjs"
+    },
+    {
+     "what": "PR #326 edits controller.ts and LocalnetRoot.tsx, so lane changes to those files should follow it.",
+     "kind": "other_lane",
+     "source": "git diff f860818b...pr/326"
+    }
+   ]
+  },
+  {
+   "lane": "03",
+   "name": "Wallet authorization and signing",
+   "remaining_pct_at_intake": 12,
+   "donors": [
+    {
+     "ref": "pr/320",
+     "verdict": "superseded_by_main",
+     "evidence": "All 4 files are in main. Main's bridge adds a monotonic deadline, protection from provider request mutation and extra authorization tests.",
+     "residual": "None"
+    },
+    {
+     "ref": "pr/246",
+     "verdict": "superseded_by_main",
+     "evidence": "Fixture, npm script, CI step and harness are in main. Main's harness checks exact native error codes, traces out-of-gas and covers both D1 digests.",
+     "residual": "Only the prose file EIP1271_NATIVE_ACCEPTANCE_RECOVERY_20261123.md is absent; no behaviour is missing."
+    },
+    {
+     "ref": "pr/249",
+     "verdict": "superseded_by_main",
+     "evidence": "Its 70-line negative-mode harness is covered by main's 554-line version, and the PR249 evidence document is in main.",
+     "residual": "None in behaviour"
+    },
+    {
+     "ref": "pr/250",
+     "verdict": "superseded_by_main",
+     "evidence": "Main has the transport-failure negative control; it passed in the local EIP-1271 run.",
+     "residual": "None in behaviour"
+    },
+    {
+     "ref": "pr/40",
+     "verdict": "superseded_by_main",
+     "evidence": "The donor evm-contract-acceptance.ts blob is in main history (f2950cf2) and main later pinned reads by block hash. Every file the donor changed exists in main.",
+     "residual": "No wallet residual found. Its storage, security, Sepolia and formal files were compared by presence and test titles only, so those lanes should judge their own content."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "All four work items change signing or review behaviour, so D8 Tier C requires written owner approval before merge. They can be implemented and prepared now.",
+     "kind": "owner_decision",
+     "source": "/home/user/p2p-offramp/docs/adr/ACCEPTED-DECISIONS-2026-11-04.md:12"
+    },
+    {
+     "what": "The wallet prompt for the second D1 statement is still listed as open for the owner. L03-2 only displays what is already signed and must not be treated as closing it.",
+     "kind": "owner_decision",
+     "source": "/home/user/p2p-offramp/docs/adr/ACCEPTED-DECISIONS-2026-11-04.md:34-37"
+    },
+    {
+     "what": "Letting a local contract-wallet user sign: the adapter accepts only 65-byte EOA signatures. The accepted record covers verifying a peer's contract signature and does not clearly approve this path.",
+     "kind": "owner_decision",
+     "source": "/home/user/p2p-offramp/docs/integration/D1-peer-acceptance.md:223-224"
+    },
+    {
+     "what": "Latest versus finalized block for funding rechecks, and withdrawal of an acceptance, remain open.",
+     "kind": "owner_decision",
+     "source": "/home/user/p2p-offramp/docs/adr/ACCEPTED-DECISIONS-2026-11-04.md:35-37"
+    },
+    {
+     "what": "PR #326 rewrites the controller journal wrapper and fixes the reconnect-after-account-change profile lock. Land or rebase on it first.",
+     "kind": "other_lane",
+     "source": "pr/326 apps/web/src/localnet/controller.ts; apps/web/test/localnet-journey-hardening.test.mjs"
+    },
+    {
+     "what": "From code reading, not a probe: the Worker drops a transaction hash that arrives after its 90 s send timeout. Native recovery exists by escrow effect or approval recovery; ownership belongs to the transaction-lifecycle lane.",
+     "kind": "other_lane",
+     "source": "/home/user/p2p-offramp/apps/web/src/localnet/localnet.worker.ts:26"
+    }
+   ]
+  },
+  {
+   "lane": "04",
+   "name": "ERC-20 funding and allowance recovery",
+   "remaining_pct_at_intake": 7,
+   "donors": [
+    {
+     "ref": "pr/311",
+     "verdict": "not_applicable",
+     "evidence": "Changes only the reconcile harness and lifecycle spec; its spec text lacks main's approval recovery section."
+    },
+    {
+     "ref": "pr/40",
+     "verdict": "superseded_by_main",
+     "evidence": "No ERC-20 source file is missing from main."
+    },
+    {
+     "ref": "pr/43",
+     "verdict": "superseded_by_main",
+     "evidence": "journey/private-trade.ts:162-167 reads allowance and balance; main's erc20-funding.ts also compares finalized with latest state and token code.",
+     "residual": "None required."
+    },
+    {
+     "ref": "pr/26",
+     "verdict": "superseded_by_main",
+     "evidence": "Carries the same journey module as pr/43."
+    },
+    {
+     "ref": "pr/28",
+     "verdict": "superseded_by_main",
+     "evidence": "Carries the same journey module as pr/43."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "Settling a hashless approval whose nonce was used by an unrelated transaction needs a lifecycle change in tx-lifecycle.ts. Keep it with C01's lifecycle engineer.",
+     "kind": "other_lane",
+     "source": "scratchpad/scout/C01.md G3"
+    },
+    {
+     "what": "Pinning a token's runtime hash would add a registry field and a trust rule for upgradeable tokens, so it needs an owner decision.",
+     "kind": "owner_decision",
+     "source": "packages/schemas/src/registry.ts:147-154"
+    }
+   ]
+  },
+  {
+   "lane": "05",
+   "name": "Transaction cancellation and durable intent lifecycle (D9)",
+   "remaining_pct_at_intake": 12,
+   "donors": [
+    {
+     "ref": "pr/35",
+     "verdict": "not_applicable",
+     "evidence": "Its changes over #28 are 9 journey-app files; apps/web/src/journey is absent from main by decision. It has no D9 marker.",
+     "residual": "Test intent only. Do not copy the F01 300 s release margin."
+    },
+    {
+     "ref": "pr/28",
+     "verdict": "superseded_by_main",
+     "evidence": "Its lifecycle predates D9 v2 provenance; main's is the later design. The branch was not compared file by file."
+    },
+    {
+     "ref": "pr/247",
+     "verdict": "fully_in_main",
+     "evidence": "Ancestor of f860818b."
+    },
+    {
+     "ref": "pr/248",
+     "verdict": "fully_in_main",
+     "evidence": "Ancestor of f860818b."
+    },
+    {
+     "ref": "chatgpt/zero-codex/d9-marker-failure-20261110",
+     "verdict": "fully_in_main",
+     "evidence": "Its BROADCAST_UNKNOWN on marker failure is present in main's evm-execution.ts."
+    },
+    {
+     "ref": "chatgpt/zero-codex/d9-restored-* and d9-restore-regression (9 residual branches)",
+     "verdict": "superseded_by_main",
+     "evidence": "All their D9 test names are in main except one pre-block-lease crash test, replaced by newer semantics. Compared by name with one sampled diff, not body by body."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "#326 is an open draft holding the wallet-revocation journal serialization fix and editing controller.ts; land it before L05-1 and the UI part of L05-2.",
+     "kind": "other_lane",
+     "source": "pr/326 (7f89d227)"
+    },
+    {
+     "what": "L05-1 and L05-2 are Tier C and need written owner approval to merge.",
+     "kind": "owner_decision",
+     "source": "D8 tier rule in the task brief"
+    },
+    {
+     "what": "No approved semantics exist for a user abandoning a marked attempt beyond the drop rule and chain proof. None is proposed here.",
+     "kind": "owner_decision",
+     "source": "docs/adr/proposed/D9-durable-send-marker.md; docs/adr/ACCEPTED-DECISIONS-2026-11-04.md"
+    },
+    {
+     "what": "Behaviour of physical wallets after rejection, speed-up and cancel was not tested; only fixtures and local anvil are available.",
+     "kind": "external_dependency",
+     "source": "Scratch runs use fake wallets"
+    }
+   ]
+  },
+  {
+   "lane": "06",
+   "name": "Settlement, deferred credits and payout recovery",
+   "remaining_pct_at_intake": 35,
+   "donors": [
+    {
+     "ref": "pr/311",
+     "verdict": "superseded_by_main",
+     "evidence": "Its deferred-payout case is in main at scripts/test-evm-reconcile-local.mjs:590-713, which also verifies settlement receipts through withdrawal and re-credit."
+    },
+    {
+     "ref": "pr/40",
+     "verdict": "superseded_by_main",
+     "evidence": "No settlement or withdrawal source file is missing from main."
+    },
+    {
+     "ref": "pr/43",
+     "verdict": "superseded_by_main",
+     "evidence": "My search of journey/private-trade.ts found no withdrawal or deferred-credit handling; main's settlement() and settlementView cover more."
+    },
+    {
+     "ref": "pr/26",
+     "verdict": "superseded_by_main",
+     "evidence": "Carries the same journey module as pr/43, and its reconcile harness is older than main's."
+    },
+    {
+     "ref": "pr/28",
+     "verdict": "superseded_by_main",
+     "evidence": "Carries the same journey module as pr/43, and its reconcile harness is older than main's."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "A withdrawal sent and journaled by the app needs a new Intent action. Older clients reject unknown journal content for the whole profile, so the record format needs an owner decision.",
+     "kind": "owner_decision",
+     "source": "packages/schemas/src/intent.ts action enum; docs/consolidation/2026-11-16-d9-migration.md:9"
+    },
+    {
+     "what": "A real recovery package needs an owner-pinned release key. With no pin the builder returns KEY_UNPINNED, so only fixture packages can be built and tested.",
+     "kind": "owner_decision",
+     "source": "docs/adr/ACCEPTED-DECISIONS-2026-11-04.md, D2"
+    }
+   ]
+  },
+  {
+   "lane": "07",
+   "name": "Solana transaction lifecycle",
+   "remaining_pct_at_intake": 8,
+   "donors": [
+    {
+     "ref": "pr/301",
+     "verdict": "superseded_by_main",
+     "evidence": "Only adapter.ts and its test. The donor exports signed as prepared (lossy); main refuses it (adapter.ts:51-82, adapter.test.mjs:86), which the lane rule requires.",
+     "residual": "None. Do not port the donor behaviour."
+    },
+    {
+     "ref": "pr/305",
+     "verdict": "superseded_by_main",
+     "evidence": "The read/send RPC port split is in main (rpc.ts, submit.ts isSolanaSendRpc). Remaining donor-only lines are older variants; no donor test name is missing from main.",
+     "residual": "None found."
+    },
+    {
+     "ref": "pr/300",
+     "verdict": "superseded_by_main",
+     "evidence": "Main has a stronger refresh (controller.ts:25-28,359-390). The donor test 'reverse slot-advance race' is replaced by a sweep over RPC boundaries (solana-payout-readiness-race.test.mjs:87).",
+     "residual": "None found."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "Closing an intent whose history no node can prove would need a new terminal evidence class. That changes the meaning of financially significant records.",
+     "kind": "owner_decision",
+     "source": "packages/chain-solana/src/submit.ts:459-461; docs/lifecycle.md; lifecycle.test.mjs:119-122"
+    },
+    {
+     "what": "Multi-provider RPC corroboration needs more than the single loopback endpoint the profile and CSP allow.",
+     "kind": "scope",
+     "source": "apps/web/src/solana-localnet/config.ts; packages/chain-solana/docs/lifecycle.md section 7"
+    },
+    {
+     "what": "Tier C work (signing, recovery) can be prepared but needs written owner approval to merge.",
+     "kind": "owner_decision",
+     "source": "docs/engineering/adr/proposed/D8-merge-policy-and-branch-protection.md"
+    },
+    {
+     "what": "Open PR #326 changes the same Solana controller, client, protocol and root files.",
+     "kind": "other_lane",
+     "source": "git diff origin/main...pr/326"
+    }
+   ]
+  },
+  {
+   "lane": "08",
+   "name": "Native SOL escrow",
+   "remaining_pct_at_intake": 12,
+   "donors": [
+    {
+     "ref": "pr/240",
+     "verdict": "superseded_by_main",
+     "evidence": "All code files exist in main with newer content; no donor test name is missing from main.",
+     "residual": "Only historical execution evidence logs are absent."
+    },
+    {
+     "ref": "pr/241",
+     "verdict": "superseded_by_main",
+     "evidence": "All code files exist in main with newer content; no donor test name is missing from main.",
+     "residual": "Only historical execution evidence logs are absent."
+    },
+    {
+     "ref": "pr/242",
+     "verdict": "superseded_by_main",
+     "evidence": "All code files exist in main with newer content; no donor test name is missing from main.",
+     "residual": "Only historical execution evidence logs are absent."
+    },
+    {
+     "ref": "pr/244",
+     "verdict": "superseded_by_main",
+     "evidence": "All code files exist in main with newer content; no donor test name is missing from main.",
+     "residual": "Only historical execution evidence logs are absent."
+    },
+    {
+     "ref": "pr/275",
+     "verdict": "fully_in_main",
+     "evidence": "packages/domain/src/trade-terms.ts is identical to main."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "Production deadline margin policy is still open (D5 question 4). Localnet uses explicit configured margins.",
+     "kind": "owner_decision",
+     "source": "D5 decision record; packages/chain-solana/docs/b1a-reader.md, Deadline margins"
+    },
+    {
+     "what": "Public networks, browser SPL funding and peer negotiation are outside the approved native SOL localnet scope.",
+     "kind": "scope",
+     "source": "docs/consolidation/SOLANA_BROWSER_RECOVERY.md, Local fixture boundary"
+    },
+    {
+     "what": "Tier C work needs written owner approval to merge.",
+     "kind": "owner_decision",
+     "source": "docs/engineering/adr/proposed/D8-merge-policy-and-branch-protection.md"
+    }
+   ]
+  },
+  {
+   "lane": "09",
+   "name": "Solana journal compatibility and recovery",
+   "remaining_pct_at_intake": 10,
+   "donors": [
+    {
+     "ref": "pr/281",
+     "verdict": "superseded_by_main",
+     "evidence": "The v2 journal and retention design are in main with later fixes (checkMigrationCapacity, revision limits, legacy signed cancellations). No donor test name is missing. Donor-only lines were sampled, not all read.",
+     "residual": "None found."
+    },
+    {
+     "ref": "pr/290",
+     "verdict": "superseded_by_main",
+     "evidence": "Funding and recovery UI are in main in newer form. One donor test name is absent, replaced by solana-payout-readiness-race.test.mjs:87. Donor-only lines were sampled, not all read.",
+     "residual": "Only docs/development/AUTONOMOUS_FEATURE_LEDGER_20261201.md, a historical status record, is absent."
+    },
+    {
+     "ref": "pr/294",
+     "verdict": "superseded_by_main",
+     "evidence": "Changes only packages/chain-solana/docs/lifecycle.md. Its extra lines describe signed records being cancelled, which main has corrected.",
+     "residual": "None. Do not port."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "Tier C work (recovery, journal) needs written owner approval to merge.",
+     "kind": "owner_decision",
+     "source": "docs/engineering/SOLANA_CANCELLATION_RETENTION_PROPOSAL_20261127.md; docs/engineering/adr/proposed/D8-merge-policy-and-branch-protection.md"
+    },
+    {
+     "what": "A trade full of protected records (signed, marked, restored or successor-linked, 32-record cap) refuses new intents. The accepted policy excludes this case, so changing it needs a new decision.",
+     "kind": "owner_decision",
+     "source": "docs/engineering/SOLANA_CANCELLATION_RETENTION_PROPOSAL_20261127.md, Owner decision and implementation limits; reservation.ts:7-9"
+    },
+    {
+     "what": "Open PR #326 changes the same web files and the restore lifecycle tests.",
+     "kind": "other_lane",
+     "source": "git diff origin/main...pr/326"
+    }
+   ]
+  },
+  {
+   "lane": "10",
+   "name": "Solana negotiation and SPL parity preparation",
+   "remaining_pct_at_intake": 80,
+   "donors": [
+    {
+     "ref": "pr/275",
+     "verdict": "fully_in_main",
+     "evidence": "Commit 1bacd0a2; packages/domain/src/trade-terms.ts:167-169 has the donor comment. Donor diff touches only that file."
+    },
+    {
+     "ref": "pr/324",
+     "verdict": "superseded_by_main",
+     "evidence": "chain-solana adapter, policy, reader and rpc are byte-identical; compose, submit and intent evolved further in main.",
+     "residual": "Outside this cluster: apps/web/test/trade-review-safety-disclosure.test.mjs is not in main. The UI lane should decide."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "Fresh Solana negotiation and SPL browser funding are outside the approved scope; only contracts and plans may be prepared.",
+     "kind": "scope",
+     "source": "docs/engineering/CORE_INTEGRATION_20261220.md, Remaining boundaries"
+    },
+    {
+     "what": "Owner must decide whether separate terms consent is still wanted, plus replay horizon and capacity values, and key rotation or restore policy.",
+     "kind": "owner_decision",
+     "source": "packages/chain-solana/docs/acceptance.md section 11"
+    },
+    {
+     "what": "Per-mint freeze-authority policy, client deadline margin and any public mint list remain undecided.",
+     "kind": "owner_decision",
+     "source": "contracts/solana/README.md:93-94"
+    },
+    {
+     "what": "Off-chain message signing is unverified on physical and browser wallets.",
+     "kind": "external_dependency",
+     "source": "packages/chain-solana/docs/acceptance.md section 10"
+    },
+    {
+     "what": "L10-1 sits on a Tier C path and needs written owner approval to merge.",
+     "kind": "owner_decision",
+     "source": "D8 tier rule in the task"
+    }
+   ]
+  },
+  {
+   "lane": "11",
+   "name": "Cross-chain state-machine consistency",
+   "remaining_pct_at_intake": 60,
+   "donors": [
+    {
+     "ref": "pr/301",
+     "verdict": "superseded_by_main",
+     "evidence": "packages/chain-solana/src/adapter.ts has the unmarked unsigned failed/expired symmetry (adapter.test.mjs:193) and also refuses signed export at :57."
+    },
+    {
+     "ref": "pr/324",
+     "verdict": "superseded_by_main",
+     "evidence": "adapter.ts is byte-identical; tx-lifecycle.ts and chain-solana intent.ts evolved further in main.",
+     "residual": "None for this lane."
+    },
+    {
+     "ref": "pr/275",
+     "verdict": "fully_in_main",
+     "evidence": "Commit 1bacd0a2; packages/domain/src/trade-terms.ts:167-169."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "L11-1, L11-2 and L11-4 change recovery or journal code and need written owner approval to merge.",
+     "kind": "owner_decision",
+     "source": "D8 tier rule in the task"
+    },
+    {
+     "what": "Open pr/326 edits localnet and solana-localnet controllers and SolanaLocalnetRoot.tsx, so adopting L11-3 there must wait for or be coordinated with it.",
+     "kind": "other_lane",
+     "source": "git diff of refs/remotes/pr/326 against its merge base"
+    },
+    {
+     "what": "The Solana controller decodes every trade record at a 16 KiB limit before checking format, so a larger foreign record could block unlock. Read from code, not reproduced; the Solana controller lane should verify it.",
+     "kind": "other_lane",
+     "source": "apps/web/src/solana-localnet/controller.ts:332"
+    }
+   ]
+  },
+  {
+   "lane": "12",
+   "name": "Bilateral negotiation (D1)",
+   "remaining_pct_at_intake": 10,
+   "donors": [
+    {
+     "ref": "pr/324",
+     "verdict": "not_applicable",
+     "evidence": "git diff main...pr/324 on exchange/relay/transport/nostr-crypto/localnet touches only localnet/wallet-bridge.ts",
+     "residual": "Nothing for this lane"
+    },
+    {
+     "ref": "pr/295",
+     "verdict": "not_applicable",
+     "evidence": "Pages offline demo and artifact policy only; no exchange or relay changes"
+    },
+    {
+     "ref": "pr/28",
+     "verdict": "superseded_by_main",
+     "evidence": "exchange.ts in main is far ahead (+880/-112 vs pr/28); exchange test differences are older versions"
+    }
+   ],
+   "blockers": [
+    {
+     "what": "D1 open items: withdrawing an acceptance, latest vs finalized funding recheck, second-statement wallet prompt, mixed v1/v2 sessions, inbox/relay-auth policy",
+     "kind": "owner_decision",
+     "source": "docs/adr/ACCEPTED-DECISIONS-2026-11-04.md D1 bullet"
+    },
+    {
+     "what": "Independent protocol and cryptography review of the D1 carrier; no interoperability claimed",
+     "kind": "external_dependency",
+     "source": "docs/integration/D1-peer-acceptance.md Status / Not covered"
+    },
+    {
+     "what": "D1-peer-acceptance.md still says the app graph does not use D1 and the adapter signs only TradeTerms, but localnet wires both (stale doc, not a code gap)",
+     "kind": "scope",
+     "source": "controller.ts:440, #confirm signPeerAcceptance"
+    }
+   ]
+  },
+  {
+   "lane": "13",
+   "name": "Discovery and relay",
+   "remaining_pct_at_intake": 18,
+   "donors": [
+    {
+     "ref": "pr/28",
+     "verdict": "superseded_by_main",
+     "evidence": "main pool.ts adds handler-prototype lookup and post-verify recheck over pr/28; nip01.ts and local-pool.ts identical; ad.ts hardened further",
+     "residual": "Only a HttpFetchPort type re-export in transport/index.ts; no relay behaviour"
+    },
+    {
+     "ref": "pr/324",
+     "verdict": "not_applicable",
+     "evidence": "No relay, transport or nostr-crypto changes"
+    },
+    {
+     "ref": "pr/295",
+     "verdict": "not_applicable",
+     "evidence": "Offline Pages demo; no discovery or relay code"
+    },
+    {
+     "ref": "#297",
+     "verdict": "fully_in_main",
+     "evidence": "head 4f5470da is an ancestor of f860818 (deletion subscription and withdrawal)"
+    },
+    {
+     "ref": "#304",
+     "verdict": "fully_in_main",
+     "evidence": "head ecf12bcb is an ancestor of main (deletion parsing, revision HWM, tombstone isolation)"
+    },
+    {
+     "ref": "#307",
+     "verdict": "fully_in_main",
+     "evidence": "head 16c5a2a2 is an ancestor of main (snapshot emit on book shrink)"
+    }
+   ],
+   "blockers": [
+    {
+     "what": "Recipient inbox discovery (kind 10050), NIP-42 AUTH policy and public-offer event profile",
+     "kind": "owner_decision",
+     "source": "ACCEPTED-DECISIONS D1 bullet; docs/research/2026-11-03/DECISION-QUEUE.md row 3"
+    },
+    {
+     "what": "Public or real-relay qualification and a verified-private route are outside localnet scope",
+     "kind": "scope",
+     "source": "G21 spec s6 known gaps; task rules (no public network activation)"
+    },
+    {
+     "what": "Hosted CI is not running, so the native-relay job can only be run locally with a pinned nak binary",
+     "kind": "platform",
+     "source": "task truth; NOSTR-RELAY-INTEROPERABILITY.md Reproduce"
+    },
+    {
+     "what": "PR #326 edits controller.ts and LocalnetRoot.tsx; all app items here should be serialized and rebased on it",
+     "kind": "other_lane",
+     "source": "git diff main...pr/326"
+    }
+   ]
+  },
+  {
+   "lane": "14",
+   "name": "Encrypted messaging",
+   "remaining_pct_at_intake": 25,
+   "donors": [
+    {
+     "ref": "pr/326",
+     "verdict": "unique_residual",
+     "evidence": "controller.ts CHAT_DELIVERY_UNKNOWN in #sendChat keeps the saved message visible; LocalnetRoot copy; apps/web/test/localnet-journey-hardening.test.mjs:38. None in main.",
+     "residual": "Chat publish-failure handling and its test; also journal serialization (other lane)"
+    },
+    {
+     "ref": "pr/324",
+     "verdict": "not_applicable",
+     "evidence": "diff stat shows no messaging, nostr-crypto, identity or chat changes"
+    },
+    {
+     "ref": "pr/43",
+     "verdict": "fully_in_main",
+     "evidence": "git diff f860818b pr/43 -- packages/messaging packages/identity is empty; apps/web/src/journey is superseded test intent (CORE_INTEGRATION)"
+    }
+   ],
+   "blockers": [
+    {
+     "what": "Message expiration needs a frozen expiry/sequence envelope profile; do not invent a wire field.",
+     "kind": "owner_decision",
+     "source": "packages/messaging/README.md; spec-nip17-trade-chat.md section 7; research item P-MESSAGE-BODY-PROFILE"
+    },
+    {
+     "what": "PR #326 (open draft) edits controller.ts and LocalnetRoot.tsx chat paths; land it or base on it before these items.",
+     "kind": "other_lane",
+     "source": "git diff f860818b...pr/326"
+    },
+    {
+     "what": "Chat for Solana and the default build is outside approved scope; independent cryptographic review of the messaging stack is still pending.",
+     "kind": "scope",
+     "source": "docs/engineering/CORE_INTEGRATION_20261220.md; spec-nip17-trade-chat.md"
+    }
+   ]
+  },
+  {
+   "lane": "15",
+   "name": "Manual fiat settlement",
+   "remaining_pct_at_intake": 15,
+   "donors": [
+    {
+     "ref": "pr/324",
+     "verdict": "superseded_by_main",
+     "evidence": "Its payment-safety checks exist in main as trade.paymentSafety* (locale/en.ts ~665-668, TradeTermsReview.tsx). Only its details/disclosure wrapper and local copy constant differ.",
+     "residual": "Cosmetic technical-details collapse in offline review"
+    },
+    {
+     "ref": "pr/326",
+     "verdict": "unique_residual",
+     "evidence": "Adds chain/amount/fee disclosure in Market, wallet-network notice and restore copy; no fiat amount formatting or payment-panel changes",
+     "residual": "Crypto amount display and disclosures; does not close the fiat gaps"
+    },
+    {
+     "ref": "pr/43",
+     "verdict": "superseded_by_main",
+     "evidence": "journey presentation (formatted amounts, deadlines, seller-withholding) absent from main; maintained path is localnet. Test intent only."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "Buyer cannot re-read the paid beneficiary after the guidance window, and G17 mentions post-payment communication/evidence export; showing instructions outside a fresh preflight or exporting them is undecided.",
+     "kind": "owner_decision",
+     "source": "spec-manual-settlement-risk-policy.md section 5; apps/web/src/localnet/protocol.ts LocalnetPayment comment"
+    },
+    {
+     "what": "Solana has no payment presentation and its recovery document holds only the private agreement hash, so no amount can be shown; fresh Solana negotiation is out of scope.",
+     "kind": "scope",
+     "source": "docs/engineering/CORE_INTEGRATION_20261220.md; SolanaLocalnetRoot.tsx:279"
+    }
+   ]
+  },
+  {
+   "lane": "16",
+   "name": "Encrypted vault",
+   "remaining_pct_at_intake": 8,
+   "donors": [
+    {
+     "ref": "pr/239",
+     "verdict": "superseded_by_main",
+     "evidence": "Remaining non-doc differences are startup/compatibility UI and tests; no vault or backup content."
+    },
+    {
+     "ref": "pr/42",
+     "verdict": "superseded_by_main",
+     "evidence": "Judged from file names, numstat and partial diffs, not line by line. Main's storage files are mostly larger, and the absent UI files have main equivalents by name."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "Whole-profile deletion has no approved contract; G02 forbids routine whole-vault deletion.",
+     "kind": "owner_decision",
+     "source": "docs/research/2026-11-03/07-optional-privacy-and-identity.md:22,109-111"
+    },
+    {
+     "what": "Hosted CI is not running and there is no physical-device qualification, so browser evidence must come from local runs.",
+     "kind": "external_dependency",
+     "source": "Task baseline"
+    }
+   ]
+  },
+  {
+   "lane": "17",
+   "name": "Backup and disaster recovery",
+   "remaining_pct_at_intake": 25,
+   "donors": [
+    {
+     "ref": "pr/326",
+     "verdict": "unique_residual",
+     "evidence": "apps/web/src/ui/local-restore-outcome.ts and the Solana restoredProfileId/restoreUncertain changes are not in main. Its controller diffs do not change the deployment checks.",
+     "residual": "Solana restore receipt, uncertain state, inventory recheck and tests; land through its own PR, do not reimplement."
+    },
+    {
+     "ref": "pr/243",
+     "verdict": "superseded_by_main",
+     "evidence": "Remaining differences are startup/compatibility UI, a sharing browser script, package.json and workflow; no backup or vault content."
+    },
+    {
+     "ref": "pr/42",
+     "verdict": "superseded_by_main",
+     "evidence": "No unique backup content found, from file names, numstat and partial diffs, not a line-by-line comparison."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "W17-1 needs an owner decision on the new trade-binding record and on how to treat existing v1 trades with no corroborating record. Read-only retention is the proposed safe default.",
+     "kind": "owner_decision",
+     "source": "apps/web/src/localnet/controller.ts:511-561"
+    },
+    {
+     "what": "Tier C items need written owner approval to merge, though they can be implemented and prepared.",
+     "kind": "owner_decision",
+     "source": "Task D8 tier rules"
+    },
+    {
+     "what": "PR #326 is an unmerged draft that edits the same controllers and roots and holds the Solana restore receipt fix.",
+     "kind": "other_lane",
+     "source": "pr/326 (7f89d227)"
+    }
+   ]
+  },
+  {
+   "lane": "18",
+   "name": "Independent financial exits",
+   "remaining_pct_at_intake": 20,
+   "donors": [
+    {
+     "ref": "pr/326",
+     "verdict": "unique_residual",
+     "evidence": "Not in main: localnet #walletRevocation and serialized journal; #sendChat still refreshes after publish failure; Solana restore holds. It does not fix refresh isolation or add withdraw.",
+     "residual": "Land or rebase first; keeps exits fresh after chat publish failure and wallet changes."
+    },
+    {
+     "ref": "pr/324",
+     "verdict": "superseded_by_main",
+     "evidence": "main tx-lifecycle, chain-solana and wallet-bridge are later, stricter versions. Unique Pages demo and CDL branding are carried by pr/326 and are outside this lane."
+    },
+    {
+     "ref": "pr/243",
+     "verdict": "unique_residual",
+     "evidence": "Startup/sharing source is superseded by newer main; only resolveLaunchOptions() browser discovery in scripts/test-sharing-startup-browser.mjs is absent.",
+     "residual": "Test tooling only; not a lane gap."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "Release-pinned (real) recovery packages need the D2 release key pin, still proposed and owner-only.",
+     "kind": "owner_decision",
+     "source": "docs/adr/ACCEPTED-DECISIONS-2026-11-04.md"
+    },
+    {
+     "what": "App-sent journaled withdraw would extend the persisted intent format.",
+     "kind": "owner_decision",
+     "source": "packages/schemas/src/intent.ts:8-9"
+    },
+    {
+     "what": "Whether a mined tx with a wallet-chosen nonce may settle its intent is a lifecycle integrity rule change.",
+     "kind": "owner_decision",
+     "source": "packages/domain/src/tx-lifecycle.ts around line 672"
+    },
+    {
+     "what": "Tier C items need written owner approval to merge (D8); implementation can proceed.",
+     "kind": "owner_decision",
+     "source": "D8"
+    },
+    {
+     "what": "Open draft pr/326 edits the same localnet and Solana controller and Root files.",
+     "kind": "other_lane",
+     "source": "pr/326"
+    }
+   ]
+  },
+  {
+   "lane": "19",
+   "name": "Privacy",
+   "remaining_pct_at_intake": 8,
+   "donors": [
+    {
+     "ref": "pr/326",
+     "verdict": "unique_residual",
+     "evidence": "Adds a localnet wallet-network disclosure, amount display and plain-language restore refusals not in main.",
+     "residual": "Disclosure and error wording arrive with pr/326; do not duplicate."
+    },
+    {
+     "ref": "pr/324",
+     "verdict": "superseded_by_main",
+     "evidence": "Nothing unique for privacy; portal differences are branding only."
+    },
+    {
+     "ref": "pr/243",
+     "verdict": "not_applicable",
+     "evidence": "Startup and sharing acceptance; no lane 19 behaviour beyond what main already has."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "Diagnostics can only be configured with a verified release, which depends on the owner's D2 key pin.",
+     "kind": "owner_decision",
+     "source": "docs/adr/ACCEPTED-DECISIONS-2026-11-04.md"
+    },
+    {
+     "what": "Deletion UI needs a composed native retention authority with chain access; recorded as separate unfinished scope, so no item proposed.",
+     "kind": "scope",
+     "source": "docs/engineering/FEATURE_MATRIX.md:54"
+    }
+   ]
+  },
+  {
+   "lane": "20",
+   "name": "Buyer and seller browser journeys",
+   "remaining_pct_at_intake": 9,
+   "donors": [
+    {
+     "ref": "pr/326",
+     "verdict": "unique_residual",
+     "evidence": "git merge-tree clean against f860818b (tree 0d6bc29c); 45 files, apps/web + scripts + docs; 525/526 focused tests on export.",
+     "residual": "All of it: disclosures, restore holds, serialized wallet revocation, funded exits on relay failure, Pages demo, CDL branding. Integrate first."
+    },
+    {
+     "ref": "pr/324",
+     "verdict": "superseded_by_main",
+     "evidence": "Against main+326: its Solana controller, wallet-bridge, domain and chain-solana versions are older and smaller. Pages demo parts are carried by pr/326, not main.",
+     "residual": "TradeTermsReview reorder plus its test moves network/contract into collapsed details; not recommended."
+    },
+    {
+     "ref": "pr/295",
+     "verdict": "unique_residual",
+     "evidence": "Pages demo and CDL branding are absent from main; ported into pr/326 by commit 6d3db6d6. Remaining diffs are older file variants.",
+     "residual": "Nothing beyond what pr/326 carries."
+    },
+    {
+     "ref": "pr/327",
+     "verdict": "unique_residual",
+     "evidence": "Against main+326 only package.json differs (older). Its manual-only Pages publish hold is in pr/326 (49596238).",
+     "residual": "Nothing beyond what pr/326 carries."
+    },
+    {
+     "ref": "pr/328",
+     "verdict": "unique_residual",
+     "evidence": "Beyond main+326: docs/consolidation/LEDGER.md +8, docs/handoffs/RESTART.md +2, one spec file +10/-1.",
+     "residual": "Docs reconciliation only; no product behaviour."
+    },
+    {
+     "ref": "pr/42",
+     "verdict": "superseded_by_main",
+     "evidence": "Its missing files (favorites, retention, draft editor UI) have counterparts in main: saved-review favorites, RetentionPreviewPanel, TradeDraftPanel/templates. Name and spot check, not line by line."
+    },
+    {
+     "ref": "pr/43",
+     "verdict": "superseded_by_main",
+     "evidence": "apps/web/src/journey/* is a LOCALPROOF composition outside the default app; the localnet journey covers it.",
+     "residual": "Its verified-backup precondition before a new trade is not in localnet; no spec text found requiring it."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "pr/326 (which this lane builds on) is an unmerged draft. Its restore-hold and wallet-revocation journal changes look D8 tier C, so merging needs written owner approval.",
+     "kind": "owner_decision",
+     "source": "ACCEPTED-DECISIONS-2026-11-04.md D8; pr/326"
+    },
+    {
+     "what": "Hosted GitHub Actions is not running (billing); only local evidence is available.",
+     "kind": "external_dependency",
+     "source": "task baseline"
+    },
+    {
+     "what": "Sending the withdrawal from inside the app would need a new journaled intent action (financial record format change). Not proposed.",
+     "kind": "owner_decision",
+     "source": "packages/schemas/src/intent.ts:8"
+    },
+    {
+     "what": "Fresh Solana peer negotiation, SPL browser funding and public network configuration are outside approved scope.",
+     "kind": "scope",
+     "source": "docs/ux/README.md Remaining boundaries"
+    }
+   ]
+  },
+  {
+   "lane": "21",
+   "name": "Mobile, wallet and offline",
+   "remaining_pct_at_intake": 15,
+   "donors": [
+    {
+     "ref": "pr/326",
+     "verdict": "unique_residual",
+     "evidence": "Adds Solana restore holds, refusal notices (ui/local-restore-outcome.ts), locked wallet switching, chain disclosures, portal styling; none in main.",
+     "residual": "Merge before lane 21 items to avoid conflicts in both roots."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "Invite signing-key profile is open, so no invite verifier or authenticated invite creation can be built.",
+     "kind": "owner_decision",
+     "source": "ACCEPTED-DECISIONS-2026-11-04.md D6 implementation note"
+    },
+    {
+     "what": "Physical mobile devices, injected or hardware wallets, mobile handoff, camera hardware and screen-reader acceptance cannot be qualified with local fixtures.",
+     "kind": "external_dependency",
+     "source": "docs/engineering/feature-matrix.json F10, F19"
+    },
+    {
+     "what": "Both trading roots lock the profile when the page is hidden, so a phone user switching to a bank app must unlock and reconnect. This is deliberate safety behaviour; changing it needs an owner call.",
+     "kind": "owner_decision",
+     "source": "LocalnetRoot.tsx:401-409; SolanaLocalnetRoot.tsx:94"
+    }
+   ]
+  },
+  {
+   "lane": "22",
+   "name": "Release trust",
+   "remaining_pct_at_intake": 6,
+   "donors": [
+    {
+     "ref": "pr/302",
+     "verdict": "superseded_by_main",
+     "evidence": "lib/record-deployment/trade identical; deploy.mjs and send.mjs on main are stricter (no injectable forgePath, re-check after nonce RPC, extra test)."
+    },
+    {
+     "ref": "pr/309",
+     "verdict": "fully_in_main",
+     "evidence": "Harness files identical; package.json/README differ only by later additions."
+    },
+    {
+     "ref": "pr/255",
+     "verdict": "superseded_by_main",
+     "evidence": "preflight/stage/manifest identical; validate.mjs on main is stricter with an extra test."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "D2: owner-controlled trust-root generation, pinning and signing. No testnet release, signed distribution or configured signed update until then.",
+     "kind": "owner_decision",
+     "source": "docs/adr/ACCEPTED-DECISIONS-2026-11-04.md"
+    },
+    {
+     "what": "Merging release-verification changes (both work items) needs written owner approval under D8 tier C.",
+     "kind": "owner_decision",
+     "source": "D8"
+    },
+    {
+     "what": "PR #326 changes build.mjs, scan-build.test.mjs, verify-web-artifact.mjs and vite.config.ts; C11-22-1 must be sequenced with it.",
+     "kind": "other_lane",
+     "source": "pr/326"
+    },
+    {
+     "what": "Independent build witnesses are external.",
+     "kind": "external_dependency",
+     "source": "scripts/distribution/manifest.mjs"
+    }
+   ]
+  },
+  {
+   "lane": "23",
+   "name": "Container and CI",
+   "remaining_pct_at_intake": 10,
+   "donors": [
+    {
+     "ref": "pr/317",
+     "verdict": "superseded_by_main",
+     "evidence": "Four workflows identical; main replaced the third-party foundry action with install-evm-tools.sh and has more jobs."
+    },
+    {
+     "ref": "pr/315",
+     "verdict": "fully_in_main",
+     "evidence": "escrow-evm package.json identical; lock has ws 8.23.2 and differs only by a newer semver on main."
+    },
+    {
+     "ref": "pr/316",
+     "verdict": "fully_in_main",
+     "evidence": "Root ws 8.23.2 override and lock entry present."
+    },
+    {
+     "ref": "pr/312",
+     "verdict": "superseded_by_main",
+     "evidence": "Notices, Codespaces doc and jsqr licence identical; assessment rewritten citing #312; ledger docs hold newer entries (not line-verified)."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "GitHub Actions jobs do not start (account payments/spending limit). No hosted qualification of main HEAD or of these changes.",
+     "kind": "external_dependency",
+     "source": "check-run annotations on f860818b"
+    },
+    {
+     "what": "main has no branch protection or ruleset, so no check (container build included) is required. Only the owner can change this.",
+     "kind": "owner_decision",
+     "source": "gh api branches/main/protection, rulesets"
+    },
+    {
+     "what": "No Docker daemon in this environment; the devcontainer image could not be built or qualified locally.",
+     "kind": "platform",
+     "source": "docker info"
+    },
+    {
+     "what": "The repo checkout is shallow: check:docs, check:docs:bindings, check:governance and stage.test.mjs fail there but pass in a full clone. Run integration qualification in a full clone.",
+     "kind": "platform",
+     "source": "local runs"
+    },
+    {
+     "what": "Closing issue #130 is an owner or coordinator action.",
+     "kind": "scope",
+     "source": "issue #130"
+    }
+   ]
+  },
+  {
+   "lane": "24",
+   "name": "Portable interfaces",
+   "remaining_pct_at_intake": 25,
+   "donors": [
+    {
+     "ref": "pr/324",
+     "verdict": "unique_residual",
+     "evidence": "Its localnet facade type exports are already in chain-solana/localnet.ts:12-14; main is far ahead on lifecycle files (main vs pr/324: +244/-1178 going back).",
+     "residual": "Pages demo, CDL branding, trade safety-disclosure test: UX/distribution lanes, nothing for lane 24. Lifecycle edits not line-verified here."
+    },
+    {
+     "ref": "pr/45",
+     "verdict": "superseded_by_main",
+     "evidence": "CORE_INTEGRATION_20261220.md:19 keeps historical journeys as test intent only; journey/native-contracts.ts is a LOCALPROOF IntentV1-era constructor contract, not a maintained adapter.",
+     "residual": "journey/retention/favorites files absent from main; do not restore for this lane."
+    },
+    {
+     "ref": "pr/46",
+     "verdict": "superseded_by_main",
+     "evidence": "Optional packages are in main in newer form (main has large additions over pr/46); facade export names present apart from a HttpFetchPort type re-export on transport/index.",
+     "residual": "None actionable."
+    }
+   ],
+   "blockers": [
+    {
+     "what": "Binding a capability manifest digest into signed terms (D4 Option B) and any G14 to G16 mapping are not approved; declarations must stay inert.",
+     "kind": "owner_decision",
+     "source": "docs/adr/ACCEPTED-DECISIONS-2026-11-04.md D4; packages/extensions/README.md"
+    },
+    {
+     "what": "packages/chain-solana/localnet.ts may also be edited by a recovery or Solana lane; assign one owner for C12-1.",
+     "kind": "other_lane",
+     "source": "file ownership"
+    },
+    {
+     "what": "No standalone SDK target, published package or backend; examples stay in-repo scripts.",
+     "kind": "scope",
+     "source": "lane rules"
+    },
+    {
+     "what": "Hosted CI is not running, so only local evidence is available; C12-1 (Tier C) also needs written owner approval to merge.",
+     "kind": "platform",
+     "source": "task truth; D8"
+    }
+   ]
+  }
+ ],
+ "historical_families": [
+  {
+   "group": "G01 aggregate compassionate-turing",
+   "branches": [
+    "claude/compassionate-turing-efv38b"
+   ],
+   "verdict": "superseded_by_main",
+   "evidence": "Aggregate merge of open PR heads; non-ancestor heads are #255 #275 #290 #294 #295 #296 #246/249/250, covered below. Residue: pages demo, CDL exception, 4 docs. 539 added test names, 18 missing: demo/CDL plus one superseded stealth test.",
+   "recoverable_slices": []
+  },
+  {
+   "group": "G02 PR#26 journey/retention stacks",
+   "branches": [
+    "autonomous/completion-20261102",
+    "claude/loving-einstein-xgzvdy",
+    "claude/loving-einstein-xgzvdy-journey",
+    "claude/loving-einstein-xgzvdy-m0-s06-web-runtime-ui",
+    "claude/loving-einstein-xgzvdy-m0-s07-native-journey",
+    "claude/loving-einstein-xgzvdy-m0-s08-portal-lab-docs",
+    "claude/loving-einstein-xgzvdy-m0-s09-intake",
+    "claude/loving-einstein-xgzvdy-m0-s10-optional-packages",
+    "claude/loving-einstein-xgzvdy-m0-s11-governance-ci",
+    "claude/loving-einstein-xgzvdy-m0-s12-evidence",
+    "claude/loving-einstein-xgzvdy-s06-web-runtime-ui",
+    "claude/loving-einstein-xgzvdy-s07-native-journey",
+    "claude/loving-einstein-xgzvdy-s08-portal-lab-docs",
+    "claude/loving-einstein-xgzvdy-s09-intake",
+    "claude/loving-einstein-xgzvdy-s10-optional-packages",
+    "claude/loving-einstein-xgzvdy-s11-governance-ci",
+    "claude/loving-einstein-xgzvdy-s12-evidence",
+    "claude/vibrant-cray-ny4gum"
+   ],
+   "verdict": "unique_residual",
+   "evidence": "Mostly superseded by the localnet journey (test intent only per CORE_INTEGRATION:19). Not in main: dependent-amount clearing in apps/web/src/trade/draft-controller.ts edit() (probe confirmed) and reviewed retention deletion UI/Worker ops.",
+   "recoverable_slices": [
+    {
+     "title": "S1 (lane 20): clear dependent amounts when network, deployment, asset, fiat currency or scale changes in the draft editor",
+     "source_ref": "origin/claude/loving-einstein-xgzvdy-m0-s07-native-journey",
+     "paths": [
+      "apps/web/src/trade/draft-controller.ts",
+      "apps/web/test/draft-controller.test.mjs"
+     ],
+     "why_unique": "Main edit() keeps amountBaseUnits and fiatMinorUnits across asset/scale changes, so raw units are reinterpreted. History (draft-controller.ts ~L135-138, test L41-46) cleared them. Main has no test for this.",
+     "tier": "B",
+     "risk": "Low. Port the rule only, not the old controller. Consent already resets and preview shows units (defence in depth). apply()/replace() must still set all fields; check template browser script entry order."
+    },
+    {
+     "title": "S2 (lane 19): reviewed, consented retention deletion UI and Worker operations (DATA01)",
+     "source_ref": "origin/claude/loving-einstein-xgzvdy-m0-s07-native-journey",
+     "paths": [
+      "apps/web/src/ui/RetentionPanel.tsx",
+      "apps/web/src/retention/native-retention.ts",
+      "apps/web/test/retention-worker.test.mjs",
+      "apps/web/test/retention-native.test.mjs",
+      "packages/schemas/test/retention-runtime.test.mjs"
+     ],
+     "why_unique": "Main has count-only RetentionPreviewPanel; FEATURE_MATRIX F20 calls the destructive workflow separate unfinished scope. Storage half exists in packages/storage/src/retention-service.ts.",
+     "tier": "C",
+     "risk": "High: deletes vault records. Old version removed immediate saved-review delete; 2026-11-18-phase3-quarry.md says owner should confirm. Escalate that, do not change it silently. Re-implement on current worker-endpoint."
+    }
+   ]
+  },
+  {
+   "group": "G03 early stack slices s01-s05",
+   "branches": [
+    "claude/loving-einstein-xgzvdy-m0-s01-tooling",
+    "claude/loving-einstein-xgzvdy-m0-s02-core-contracts-storage",
+    "claude/loving-einstein-xgzvdy-m0-s03-core-messaging",
+    "claude/loving-einstein-xgzvdy-m0-s04-wallet-release",
+    "claude/loving-einstein-xgzvdy-m0-s05-web-locale-leaf",
+    "claude/loving-einstein-xgzvdy-s01-tooling",
+    "claude/loving-einstein-xgzvdy-s02-core-contracts-storage",
+    "claude/loving-einstein-xgzvdy-s03-core-messaging",
+    "claude/loving-einstein-xgzvdy-s04-wallet-release",
+    "claude/loving-einstein-xgzvdy-s05-web-locale-leaf",
+    "parallel/localization-blank-warning-20261113"
+   ],
+   "verdict": "superseded_by_main",
+   "evidence": "Only 2-3 test names missing per slice, all evolved variants. The blank-warning test is in main with more invisible cases (apps/web/test/locale-catalog.test.mjs:78).",
+   "recoverable_slices": []
+  },
+  {
+   "group": "G04 x-recoveries (#311 #306 #309)",
+   "branches": [
+    "claude/loving-einstein-xgzvdy-x-reconcile",
+    "claude/loving-einstein-xgzvdy-x-restart",
+    "claude/loving-einstein-xgzvdy-x-update-browser"
+   ],
+   "verdict": "superseded_by_main",
+   "evidence": "Consolidated by #325. scripts/test-evm-reconcile-local.mjs on main has 17 pass sites including DATA01; residue is older wording.",
+   "recoverable_slices": []
+  },
+  {
+   "group": "G05 Nov 4-14 pr-merged chain",
+   "branches": [
+    "claude/recovery-consolidation",
+    "codex/core-continuation-20261104",
+    "codex/foundation-gates-20261104",
+    "codex/post-send-reconcile-20261109",
+    "codex/rq00-evidence-20261109",
+    "codex/setup-autonomous-agent-20261104",
+    "integration/m2a-safe-fixes-20261114",
+    "integration/pages-beta-qualification-20261112",
+    "integration/pages-offline-recovery-20261112",
+    "integration/privacy-endpoint-disclosures-20261109",
+    "parallel/accessibility-recovery-panels-20261113",
+    "parallel/browser-cold-nonce-20261113",
+    "parallel/browser-cold-recovery-20261113",
+    "parallel/browser-peer-offer-20261113",
+    "parallel/browser-runtime-engines-20261113",
+    "parallel/diagnostics-20261113",
+    "parallel/docs-web-profile-recovery-20261113",
+    "parallel/locale-20261113",
+    "parallel/portable-recovery-guide-20261113",
+    "parallel/recovery-builder-help-20261113",
+    "parallel/spec-tool-20261113",
+    "parallel/tooling-source-correspondence-20261113"
+   ],
+   "verdict": "superseded_by_main",
+   "evidence": "PRs merged into bases that reached main. Added test names are all present except one sepolia-hygiene name; that donor file passes 14/14 on main. Residue is later evolution.",
+   "recoverable_slices": []
+  },
+  {
+   "group": "G06 D9 restore tests",
+   "branches": [
+    "chatgpt/zero-codex/d9-marker-failure-20261110",
+    "chatgpt/zero-codex/d9-restore-regression-20261110",
+    "chatgpt/zero-codex/d9-restored-account-isolation-20261111",
+    "chatgpt/zero-codex/d9-restored-casefold-20261110",
+    "chatgpt/zero-codex/d9-restored-cross-network-nonce-20261111",
+    "chatgpt/zero-codex/d9-restored-hash-conflict-20261110",
+    "chatgpt/zero-codex/d9-restored-pending-20261110",
+    "chatgpt/zero-codex/d9-restored-prepared-20261110",
+    "chatgpt/zero-codex/d9-restored-race-20261111",
+    "chatgpt/zero-codex/d9-restored-terminal-20261110"
+   ],
+   "verdict": "fully_in_main",
+   "evidence": "183 added test names, 0 missing; restore/nonce cases are in packages/domain/test/intent-journal.test.mjs.",
+   "recoverable_slices": []
+  },
+  {
+   "group": "G07 exchange v2 D1 carrier (#159/#84)",
+   "branches": [
+    "claude/p2p-offramp-evm-escrow-vc7stk"
+   ],
+   "verdict": "conflicting",
+   "evidence": "Alternative D1 carrier; D1 Option B landed via #150 (LEDGER 'Overlap to resolve'). Do not import. Lane 12 may read exchange-v2.test.mjs for test intent (reorder, tombstone, ledger capacity); 31 v2-shaped names are absent.",
+   "recoverable_slices": []
+  },
+  {
+   "group": "G08 codex funding/startup continuations (#239-#244)",
+   "branches": [
+    "codex/browser-funding-continuation-g37-20261120",
+    "codex/browser-sharing-startup-acceptance-20261121",
+    "codex/native-funding-consolidation-g34-20261120",
+    "codex/pr242-payout-readiness-diagnostics-20261122",
+    "codex/solana-prepared-funding-continuation-g32-20261120",
+    "codex/startup-compatibility-continuation-g31-20261120"
+   ],
+   "verdict": "superseded_by_main",
+   "evidence": "Absent files are evidence .gz/docs. Code residue 9-80 lines; 119 added tests, 0 missing by name; main startup.ts requiredApiStatus is stricter.",
+   "recoverable_slices": []
+  },
+  {
+   "group": "G09 Solana lifecycle/funding/retention",
+   "branches": [
+    "codex/solana-payout-docs-20261109",
+    "docs/solana-cancellation-retention-proposal-20261127",
+    "docs/solana-localnet-lifecycle-status-20261130",
+    "fix/solana-adapter-lossy-intent-symmetry",
+    "fix/solana-b1b-signed-cancel-and-send-port",
+    "fix/solana-refund-payout-readiness-race",
+    "integration/local-solana-seller-funding-20261128"
+   ],
+   "verdict": "superseded_by_main",
+   "evidence": "One test name missing (reverse slot race), covered at solana-payout-readiness-race.test.mjs:161 plus controller needsPostReconcileRead. Some donor tests fail on main only where main is stricter (sendRpc, manual risk).",
+   "recoverable_slices": []
+  },
+  {
+   "group": "G10 EVM lifecycle/EIP-1271/bindings",
+   "branches": [
+    "audit/eip1271-execution-fault-negative-control-20261123",
+    "audit/eip1271-negative-oracle-20261123",
+    "codex/docs-binding-preflight-20261123",
+    "codex/eip1271-native-acceptance-recovery-20261123",
+    "codex/lifecycle-evidence-consistency-20261202",
+    "nodata/blissful-brahmagupta-yqnxbb",
+    "qualification/evm-browser-authorization"
+   ],
+   "verdict": "superseded_by_main",
+   "evidence": "scripts/test-eip1271-local.mjs has modes 0-6 and a transport negative control. #296 lifecycle tests 35/36 on main; the one failure is owner decision F1 (tx-lifecycle.test.mjs:487-491). F1 patch applied.",
+   "recoverable_slices": []
+  },
+  {
+   "group": "G11 optional packages",
+   "branches": [
+    "codex/optional-complete-evidence-g10-20261120",
+    "codex/optional-corrected-evidence-g9-20261120",
+    "codex/optional-current-core-evidence-g11-20261120",
+    "nodata/youthful-maxwell-uwy8hx-b2-arbitration",
+    "nodata/youthful-maxwell-uwy8hx-b2-courier",
+    "nodata/youthful-maxwell-uwy8hx-b2-liquidity",
+    "nodata/youthful-maxwell-uwy8hx-b2-meetup",
+    "nodata/youthful-maxwell-uwy8hx-b2-privacy-controls",
+    "nodata/youthful-maxwell-uwy8hx-b2-privacy-policy",
+    "nodata/youthful-maxwell-uwy8hx-b2-proof-inputs",
+    "nodata/youthful-maxwell-uwy8hx-b2-proof-jobs",
+    "nodata/youthful-maxwell-uwy8hx-b2-stealth",
+    "nodata/youthful-maxwell-uwy8hx-b4-governance"
+   ],
+   "verdict": "superseded_by_main",
+   "evidence": "Source is in packages/ via #224-#232 with later hardening (#331 and boundary fixes); locker.ts diff shows main is the hardened side. Activation stays off (D7).",
+   "recoverable_slices": []
+  },
+  {
+   "group": "G12 Semaphore research",
+   "branches": [
+    "archive/semaphore-v4-research-20261128",
+    "codex/semaphore-lock-regression-20261127"
+   ],
+   "verdict": "optional_deferred",
+   "evidence": "Archived by accepted decision (BRANCH_CONSOLIDATION_MASTER.md ~L162-176); isolation finding unfixed, do not restore.",
+   "recoverable_slices": []
+  },
+  {
+   "group": "G13 custodial ledger",
+   "branches": [
+    "feat/custodial-ledger-foundation"
+   ],
+   "verdict": "conflicting",
+   "evidence": "payments/db/*.sql custodial ledger and holds; violates the non-custodial / no custodial ledger rule. Never port.",
+   "recoverable_slices": []
+  },
+  {
+   "group": "G14 #324 safety fixes and UX",
+   "branches": [
+    "feat/spec-completion-pages-20261219"
+   ],
+   "verdict": "superseded_by_main",
+   "evidence": "Donor tests on main: tx-lifecycle 38/38 (incl. F1), evm-submit 10/10, b1b 7/7, chain lifecycle 19/19, prepared-actions 40/40. Safety copy is in locale/en.ts:660-668. Residue: demo/CDL (G15) and a disclosure layout choice.",
+   "recoverable_slices": []
+  },
+  {
+   "group": "G15 Pages demo (#295, #327)",
+   "branches": [
+    "claude/kind-johnson-oh1rnn",
+    "feat/github-pages-functional-demo"
+   ],
+   "verdict": "optional_deferred",
+   "evidence": "#325 excluded Pages publication. pr/326 carries the same demo and CDL external-link policy exception (deploy by workflow_dispatch only). kind-johnson differs from pr/326 only by docs/handoffs/CLAUDE_SWARM_20261222.md.",
+   "recoverable_slices": []
+  },
+  {
+   "group": "G16 #328 docs reconcile",
+   "branches": [
+    "claude/inspiring-heisenberg-p6xpaw"
+   ],
+   "verdict": "records_only",
+   "evidence": "3 docs edits not in main. Count fix is correct: harness has 17 pass() sites, spec-transaction-lifecycle-journal.md:151 says 16. Also restores uncovered-limits list and pins #306/#176/#142.",
+   "recoverable_slices": [
+    {
+     "title": "S3 (lane 01, docs): port #328 reconcile of harness count, uncovered limits and donor pins",
+     "source_ref": "origin/claude/inspiring-heisenberg-p6xpaw (git diff 532ddf93..b1e1c2a3)",
+     "paths": [
+      "01_P2P_SHIELDED_OFFRAMP_ENGINE/feature_1.7_transaction_recovery/module_1.7.1_transaction_journal/spec-transaction-lifecycle-journal.md",
+      "docs/consolidation/LEDGER.md",
+      "docs/handoffs/RESTART.md"
+     ],
+     "why_unique": "Based on #327, never reached main.",
+     "tier": "A",
+     "risk": "Low; recheck docs binding checks (npm run check:docs:bindings). Take only these 3 files, not the #327 base."
+    }
+   ]
+  },
+  {
+   "group": "G17 #326 journey completion (open PR)",
+   "branches": [
+    "codex/journey-completion-20261219"
+   ],
+   "verdict": "unique_residual",
+   "evidence": "Open draft, merges cleanly: wallet-revocation journal serialization, funded exits on relay failure, Solana restore holds, disclosures, 4 tests. Integrate the PR; do not re-implement. It also lands the G15 demo.",
+   "recoverable_slices": []
+  },
+  {
+   "group": "G18 records, docs and prompts",
+   "branches": [
+    "claude/gifted-faraday-73kydc",
+    "claude/loving-einstein-xgzvdy-decisions",
+    "docs/security-spec-expansion-20261021",
+    "docs/spec-readiness-and-foundations",
+    "chatgpt/zero-codex-continuation-spec-20261109",
+    "chatgpt/zero-codex/audit-evm-schema-20261110",
+    "chatgpt/zero-codex/docs-python-baseline-20261116",
+    "chatgpt/zero-codex/docs-wiki-status-20261119-108",
+    "chatgpt/zero-codex/qualify-pr61-20261110",
+    "claude/compassionate-gauss-uyhfih",
+    "claude/friendly-dijkstra-nsi310",
+    "claude/p2p-offramp-consolidation-k5h13u",
+    "claude/p2p-offramp-prompt-lqcgno",
+    "claude/quirky-knuth-3s6ysy",
+    "codex/consolidation-handoff-20261119",
+    "codex/successor-handoff-20261120",
+    "docs/codespaces-notices-and-ledgers-refresh",
+    "docs/consolidation-20261119",
+    "gpt/p2p-beta-spec-20261109"
+   ],
+   "verdict": "records_only",
+   "evidence": "Docs, handoffs, inventories, prompts and evidence (#176, #142 etc). #142 carries branch-deletion scripts: do not run. Dated spec text has been superseded on main.",
+   "recoverable_slices": []
+  },
+  {
+   "group": "G19 CI/tooling chores",
+   "branches": [
+    "chore/qualify-escrow-evm-ws-override",
+    "chore/qualify-root-ws-override",
+    "ci/harden-workflow-filters-and-gates",
+    "fix/sepolia-forge-sha256-pin",
+    "integration/browser-mvp-20261118",
+    "parallel/cli-argument-regression-20261113"
+   ],
+   "verdict": "superseded_by_main",
+   "evidence": "Main has persist-credentials:false, path filters, curl --proto and scripts/ci/install-evm-tools.sh instead of inline tool checks; ws and sha-pin tests/lines present; CLI argument case covered by a broader singleton-option test.",
+   "recoverable_slices": []
+  }
+ ],
+ "scout_file_claims": [
+  {
+   "file": "packages/domain/src/tx-lifecycle.ts",
+   "lanes": [
+    "01",
+    "05",
+    "02"
+   ]
+  },
+  {
+   "file": "packages/domain/src/intent-journal.ts",
+   "lanes": [
+    "01",
+    "05",
+    "02",
+    "11"
+   ]
+  },
+  {
+   "file": "packages/domain/test/tx-lifecycle.test.mjs",
+   "lanes": [
+    "01",
+    "05",
+    "02"
+   ]
+  },
+  {
+   "file": "packages/domain/test/intent-journal.test.mjs",
+   "lanes": [
+    "01",
+    "02",
+    "11"
+   ]
+  },
+  {
+   "file": "apps/web/src/localnet/protocol.ts",
+   "lanes": [
+    "01",
+    "02",
+    "06",
+    "12 Bilateral negotiation and acceptance (D1)",
+    "13 Decentralized discovery and relay transport",
+    "14 Encrypted messaging",
+    "17 Backup authentication and disaster recovery",
+    "18",
+    "20"
+   ]
+  },
+  {
+   "file": "apps/web/src/localnet/validation.ts",
+   "lanes": [
+    "01",
+    "02",
+    "06",
+    "13 Decentralized discovery and relay transport",
+    "14 Encrypted messaging",
+    "17 Backup authentication and disaster recovery"
+   ]
+  },
+  {
+   "file": "apps/web/src/localnet/controller.ts",
+   "lanes": [
+    "01",
+    "05",
+    "02",
+    "06",
+    "12 Bilateral negotiation and acceptance (D1)",
+    "13 Decentralized discovery and relay transport",
+    "14 Encrypted messaging",
+    "15 Manual fiat settlement workflow",
+    "17 Backup authentication and disaster recovery",
+    "18"
+   ]
+  },
+  {
+   "file": "apps/web/src/localnet/LocalnetRoot.tsx",
+   "lanes": [
+    "01",
+    "05",
+    "02",
+    "06",
+    "12 Bilateral negotiation and acceptance (D1)",
+    "13 Decentralized discovery and relay transport",
+    "14 Encrypted messaging",
+    "15 Manual fiat settlement workflow",
+    "17 Backup authentication and disaster recovery",
+    "18",
+    "20",
+    "21"
+   ]
+  },
+  {
+   "file": "apps/web/test/localnet-replacement-recovery.test.mjs",
+   "lanes": [
+    "01",
+    "02"
+   ]
+  },
+  {
+   "file": "apps/web/test/localnet-refresh-isolation.test.mjs",
+   "lanes": [
+    "05",
+    "02"
+   ]
+  },
+  {
+   "file": "package.json",
+   "lanes": [
+    "04",
+    "16 Encrypted vault and local persistence",
+    "23 Container, CI and build reliability"
+   ]
+  },
+  {
+   "file": "apps/web/src/localnet/settlement.ts",
+   "lanes": [
+    "06",
+    "20"
+   ]
+  },
+  {
+   "file": "apps/web/src/localnet/SettlementReceipt.tsx",
+   "lanes": [
+    "06",
+    "18",
+    "20"
+   ]
+  },
+  {
+   "file": "apps/web/test/localnet-settlement.test.mjs",
+   "lanes": [
+    "06",
+    "20"
+   ]
+  },
+  {
+   "file": "packages/chain-solana/src/compose.ts",
+   "lanes": [
+    "07",
+    "08"
+   ]
+  },
+  {
+   "file": "packages/chain-solana/localnet.ts",
+   "lanes": [
+    "07",
+    "08",
+    "24"
+   ]
+  },
+  {
+   "file": "packages/chain-solana/docs/lifecycle.md",
+   "lanes": [
+    "07",
+    "08",
+    "11"
+   ]
+  },
+  {
+   "file": "apps/web/src/solana-localnet/controller.ts",
+   "lanes": [
+    "07",
+    "08",
+    "09",
+    "17 Backup authentication and disaster recovery",
+    "18",
+    "21"
+   ]
+  },
+  {
+   "file": "apps/web/src/solana-localnet/protocol.ts",
+   "lanes": [
+    "07",
+    "08",
+    "09",
+    "17 Backup authentication and disaster recovery",
+    "18",
+    "21"
+   ]
+  },
+  {
+   "file": "apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx",
+   "lanes": [
+    "07",
+    "08",
+    "09",
+    "17 Backup authentication and disaster recovery",
+    "18",
+    "20",
+    "21"
+   ]
+  },
+  {
+   "file": "docs/consolidation/SOLANA_BROWSER_RECOVERY.md",
+   "lanes": [
+    "07",
+    "08",
+    "09"
+   ]
+  },
+  {
+   "file": "packages/chain-solana/README.md",
+   "lanes": [
+    "08",
+    "10",
+    "24"
+   ]
+  },
+  {
+   "file": "packages/schemas/index.ts",
+   "lanes": [
+    "11",
+    "17 Backup authentication and disaster recovery"
+   ]
+  },
+  {
+   "file": "apps/web/src/ui/locale/en.ts",
+   "lanes": [
+    "11",
+    "15 Manual fiat settlement workflow",
+    "16 Encrypted vault and local persistence",
+    "17 Backup authentication and disaster recovery",
+    "18",
+    "20"
+   ]
+  },
+  {
+   "file": "packages/schemas/src/runtime.ts",
+   "lanes": [
+    "16 Encrypted vault and local persistence",
+    "17 Backup authentication and disaster recovery"
+   ]
+  },
+  {
+   "file": "apps/web/src/runtime/worker-endpoint.ts",
+   "lanes": [
+    "16 Encrypted vault and local persistence",
+    "17 Backup authentication and disaster recovery"
+   ]
+  },
+  {
+   "file": "apps/web/src/app-services.ts",
+   "lanes": [
+    "17 Backup authentication and disaster recovery",
+    "19"
+   ]
+  },
+  {
+   "file": "apps/web/test/solana-funding-flow-ui-support.mjs",
+   "lanes": [
+    "20",
+    "21"
+   ]
+  }
+ ],
+ "truth": [
+  "[#325](https://github.com/djshellshoxxx/p2p-offramp/pull/325) merged on 22 December 2026 as `84323b56`. Its head `codex/core-completion-20261220` at `eb1258724` is frozen and was not modified. Main then advanced through [#329](https://github.com/djshellshoxxx/p2p-offramp/pull/329), [#330](https://github.com/djshellshoxxx/p2p-offramp/pull/330), [#331](https://github.com/djshellshoxxx/p2p-offramp/pull/331) and [#332](https://github.com/djshellshoxxx/p2p-offramp/pull/332).",
+  "Open at intake: [#326](https://github.com/djshellshoxxx/p2p-offramp/pull/326) (draft, merges cleanly to main), [#324](https://github.com/djshellshoxxx/p2p-offramp/pull/324) (conflicting, superseded), [#295](https://github.com/djshellshoxxx/p2p-offramp/pull/295), [#328](https://github.com/djshellshoxxx/p2p-offramp/pull/328) (draft, based on the branch of closed #327), [#176](https://github.com/djshellshoxxx/p2p-offramp/pull/176), [#142](https://github.com/djshellshoxxx/p2p-offramp/pull/142), and the historical journeys [#48](https://github.com/djshellshoxxx/p2p-offramp/pull/48), [#46](https://github.com/djshellshoxxx/p2p-offramp/pull/46), [#45](https://github.com/djshellshoxxx/p2p-offramp/pull/45), [#43](https://github.com/djshellshoxxx/p2p-offramp/pull/43), [#42](https://github.com/djshellshoxxx/p2p-offramp/pull/42), [#40](https://github.com/djshellshoxxx/p2p-offramp/pull/40), [#35](https://github.com/djshellshoxxx/p2p-offramp/pull/35), [#28](https://github.com/djshellshoxxx/p2p-offramp/pull/28), [#26](https://github.com/djshellshoxxx/p2p-offramp/pull/26).",
+  "The donor pull requests #296, #322, #320, #311, #246, #249, #250, #301, #305, #281, #290, #300, #244, #240, #241, #242, #294, #275, #239, #243, #309, #302, #317, #315, #316, #312 and #255 were closed unmerged on 22 December as superseded by #325. Each was still compared with main; see the consolidation ledger.",
+  "The one red check on [#326](https://github.com/djshellshoxxx/p2p-offramp/pull/326) (job `program`, step for the Worker encrypted Solana recovery and real-time refund) was the runner running out of disk during the real-time refund wait, after which the validator stopped. It was not a code defect. Lane 23 addresses the disk use.",
+  "Main has no branch protection.",
+  "The remote had 321 branches. Against main: 179 are ancestors, 8 have their content in main, 2 are patch-equivalent, 27 were merged and then diverged, and 105 are residual. The 132 non-trivial branches were triaged into 19 families.",
+  "No Docker daemon is available in the engineering environment. The devcontainer image was not built and no container check is claimed.",
+  "The engineering checkout was shallow at intake. Full history was fetched before the documentation and governance gates were run.",
+  "Hosted GitHub Actions started running again on 24 December 2026 (between 15:06Z and 15:41Z). Before that no job had started since 2026-12-22T00:58Z, so main at the base commit never had a real hosted run.",
+  "A concurrent engineering session opened [#334](https://github.com/djshellshoxxx/p2p-offramp/pull/334) (`nodata/stoic-dijkstra-onzcpk`, 100 commits, 119 files) on 24 December. It ports [#326](https://github.com/djshellshoxxx/p2p-offramp/pull/326)'s content (43 of its 45 files; it leaves out `.github/workflows/pages-demo.yml` and the README section) and adds a completion round, recorded in [`COMPLETION_ROUND_20261224.md`](COMPLETION_ROUND_20261224.md). Its files overlap lanes 01, 03, 05, 06, 08, 09, 11, 13, 22 and 23. To avoid two competing lines the trunk now includes #334's head `85f89bee` merged unchanged as `0fa4c2be5`. This effort therefore depends on #334: if #334 changes, the trunk must merge the new head.",
+  "The merge of #334 conflicted in 14 files (35 hunks), all because both branches carry #326's content. Every conflict was resolved to #334's version. The trunk tree at `0fa4c2be5` equals #334's tree plus #326's Pages workflow and README section plus this ledger.",
+  "The first real hosted run of the trunk (`36d08468`) had one red check, `Build and qualify foundation lab`. Cause: the devcontainer pins Node 24.19.0, and six wallet tests depend on `AbortSignal.any()` behaviour that differs before Node 24.22. `packages/wallet/src/evm-execution.ts` is identical on main, so main fails the same way inside the container. Reproduced locally under Node 24.19.0 (3917 pass, 6 fail). #334's commit `343cabd0` fixes it; with it the trunk passes 4201 of 4201 under Node 24.19.0 and 24.24.0, and the hosted check is green on `0fa4c2be5`.",
+  "Wave 1 was stopped by an account usage limit on 24 December at about 15:10Z, with 17 sub-agent sessions cut off. Six stages had an independent approval by then. Work that was implemented but not reviewed, or interrupted, was not counted as verified: wave 1R ports each lane onto the new trunk and reviews it again.",
+  "The owner's hold of 20 December on #326 (no integration that introduces automatic Pages publication until an approved non-deploying configuration or explicit deployment authority) still stands. #326's workflow uploads and deploys only on a manual dispatch on main. The trunk replaces it with lane 23's checks-only variant, which has no upload or deploy step and requests no Pages permission; the choice of configuration is still the owner's.",
+  "Issue [#130](https://github.com/djshellshoxxx/p2p-offramp/issues/130) (workflow runs queued indefinitely with zero jobs) was reviewed at intake on 24 December 2026 (lane 23 scout): all 15 orphaned runs report completed with conclusion cancelled. A cancelled run is not counted as verification anywhere in this ledger. The issue is still open; closing it is the owner's step.",
+  "Hosted CI on the trunk at `0fa4c2be5` finished on 25 December 2026 at 00:51Z: 17 checks succeeded, including `Build and qualify foundation lab` and the Solana `program` job (70 minutes); `deploy` was skipped (it could only run on a manual dispatch on main) and the merge-queue check was neutral.",
+  "Lanes 13, 04 and 09 were integrated on 25 December 2026 after independent approval, which makes fourteen lane branches in the trunk (01, 04, 06, 09, 10, 11, 11b, 13, 15, 16, 19, 22, 23, 24). Lane 05 (stage 05-R1 approved, 05-R2 and 05-R3 in work) and lane 14 are not in the trunk.",
+  "Chat can still block an exit on the trunk. Stage 14-R1 reproduced it, and its reviewer confirmed it: release and refund are refused with `BUSY` behind a queued or stuck chat proof check, `wallet.connect` waits on a stuck chat history, and a chat history over the limit fails the connect. This breaks the rule that a failed chat session must never prevent a valid release, refund or recovery action. The package part of the fix is under a second review. The controller part exists only as a patch proposal for the EVM hub: it changes behaviour (a chat error no longer fails refresh or connect) and no reviewer has approved it. It is the first stage planned on the EVM hub after lane 05.",
+  "An independent reviewer examined the nine commits the coordinator made during integration and asked for changes: one major and six minor findings. Commit `5c3efbfd` closes four of them. The container guard pinned only part of `devcontainer.yml`, and twelve ways to switch the qualification off stayed green; the whole workflow is now pinned by a SHA-256 over its parsed form, and all twenty of the reviewer's mutations fail the policy test. `docs/PUBLIC_DEMO.md` now quotes the owner's hold word for word and names exactly what the Pages policy test refuses. The cast between the runtime and diagnostics error lists is replaced by a typed list. Two findings on the standalone EVM recovery tool are queued as FU-06-1. The last finding cannot be closed without rewriting history, so it is recorded here: the message of `d1c015ac` says that 33 of 33 tests in three governance suites passed, but on that commit alone one governance test fails (28 of 29; it passes from `fbfff88b` on); and the message of `79e08fa4` cites `c19ff449` where the commit is `c19ff444`.",
+  "The first local gate run on `f6d732eb` reported four failures (`test:escrow`, `test:local-evm`, `test:sepolia:kit`, `test:sepolia:trade`). The cause was the integration worktree, not the source: the escrow sub-package was not installed, and forge had cloned the uninitialised Solidity submodules itself and written an untracked `contracts/evm/foundry.lock`, which the Sepolia kit correctly refused as a dirty source. With the worktree set up like the hosted jobs, all four pass on the same commit. The gate script now refuses to run on a worktree that is dirty or not set up.",
+  "Lane 23 pins every job to the runner label `ubuntu-26.04`. The hosted job logs of `0fa4c2be5` show that `ubuntu-latest` already resolved to the image `ubuntu-26.04` (version 20261214.36.1), so the pin changes no image today. The published software list of that image names Google Chrome 159 but gives no install path, so the step that uses the preinstalled Chrome at `/opt/google/chrome/chrome` is proven only by the first hosted run of the new files. The step fails closed if the file is missing."
+ ],
+ "owner_decisions": [
+  "D2 trust root and key pin remain owner-only. `ReleaseEnabled=0`.",
+  "Main has no branch protection. Whether to add it is the owner's call; no lane changes it.",
+  "D1 open items: withdrawing an acceptance; latest versus finalized funding recheck; the wallet prompt for the second statement; mixed v1 and v2 sessions; inbox and relay-auth policy.",
+  "D5 open items: production deadline margin; per-mint freeze policy. D6: invite signing-key profile.",
+  "F1 edge cases: a finalized effect whose receipt is permanently unavailable; an approval with an omitted receipt classified as replaced; a wallet-chosen different nonce.",
+  "Record formats: binding a stored trade to its deployment (W17-1) and the rule for version 1 records; a new intent action for an app-sent journaled withdrawal; storing a user-supplied, natively proven replacement hash as a journal successor (L01-1).",
+  "Reviewed retention deletion (DATA01, slice S2); the whole-profile deletion contract; a message expiry envelope; kind 10050 and NIP-42 policy; page-hidden auto-lock on mobile.",
+  "Every Tier C lane needs written owner approval and independent review before it may merge to main.",
+  "Pages demo workflow: the owner's hold of 20 December on #326 stands. Three configurations exist: #326's (upload and deploy only on a manual dispatch on main), #334's (no workflow) and lane 23's (checks only, no deploy job, no artifact upload and no Pages permission). The trunk now carries lane 23's checks-only workflow as a proposed non-deploying configuration. It is a proposal, not the owner's approval. A policy test refuses any workflow that requests `write-all`, the `pages` or the `id-token` write permission, or that uses one of the three Pages actions; it cannot recognise a deployment made by an ordinary command in a `run` step, so workflow changes still need review. The owner chooses, and publication stays unauthorized. `docs/PUBLIC_DEMO.md` still records the 1 December publication request, with the owner's 20 December hold now quoted above it: the owner should confirm which stands. #326's CDL link-policy exception also needs confirmation.",
+  "Documentation copy bindings: stages 15-S1 and 16-R1 change `apps/web/src/ui/locale/en.ts`. All six monitored strings still match, pull-request mode warns and passes, strict main fails until the bindings are refreshed from a reviewed main commit. The owner must agree to that two-step landing, as for #325.",
+  "The 16 decisions that #334 records in [`COMPLETION_ROUND_20261224.md`](COMPLETION_ROUND_20261224.md) (in-app EVM withdrawal, SOL-4, SOL-5, SOL-7, SOL-8, NIP-42, kind 10050, session durability before acceptance, durable negotiation redelivery, contract review W4, the idle-lock disclosure text, the CI disk budget for the Solana program job, the Node floor and devcontainer pin, archive tags, the localnet harness, the non-deploying Pages workflow). None is resolved here.",
+  "Whether a failed escrow observation for one trade should be isolated like an unreconcilable intent (stage 05-R1 implements only the ordered part).",
+  "Whether watch-only mode may allow backup verification, which needs no wallet but reads the vault (stage 09-R1 keeps it closed).",
+  "Whether contract-wallet users may act as local signers. Stage 05-R3 refuses them with a typed reason and adds no support.",
+  "Journaled EVM lifecycle and the parent-hash walk (found by stage 01-R1, present on the trunk before it): the lifecycle checks a receipt's block by height only, so a provider that serves a consistent receipt, body and header from a fork below finality can make reconcile record `finalized` or `failed` although the receipt reader's 256-block parent walk refuses the same receipt. Requiring the walk needs an owner rule for receipts deeper than 256 blocks. Not changed here; a probe is saved.",
+  "A latched intent whose stale receipt sits above a shrunken chain head (review 01-R1, finding R1-2): the trunk now writes nothing and returns a retryable `UNAVAILABLE`, where it recorded `reorged` before. Terminal authority is revoked in both. The owner may prefer the earlier label.",
+  "Provider requirement implied by stage 01-R1: `eth_getTransactionCount` must accept the EIP-1898 block object. This was checked on local anvil only; a provider that silently ignores the object cannot be detected.",
+  "Whether `REKEY_REQUIRED` joins the diagnostics closed error list (a specified schema). Today such a failure reaches the user with guidance but is not recorded in local diagnostics.",
+  "CI workflow edits in lane 23 (pinned runner image and Node release, job timeouts, the preinstalled runner Chrome in place of a third-party action, the Solana disk-release step). #334's record says the Solana disk edit needs the owner's confirmation. None of them removes a check; hosted proof comes with the first hosted run of the new files.",
+  "A wallet-refused send blocks other trades (FU-04-1). The journal keeps the nonce of a send that has no hash, also after the record expires, so a review for another trade on the same nonce is refused with `CONFLICT` and the controller locks the profile. That is fail-closed under D9, but one refused wallet prompt can stop release and refund of unrelated trades until the wallet uses that nonce outside the app. The owner must say when, if ever, such a nonce may be used for another trade. Nothing is changed here.",
+  "The controller part of the lane 14 fix changes behaviour: a chat error would no longer fail refresh or connect, and a loaded chat history would not be read again on refresh. It needs the owner's acceptance together with an independent review before it lands.",
+  "Relay limits found by review 13-R1: every reconnect re-arms the stored-history allowance, there is no byte budget beyond the frame cap, and a relay can get a fresh allowance on the same connection by closing a subscription (bounded by the resync limits). The reserved share of the ad book for the user's own adverts is proposed as 8 of 32. The owner accepts or changes these bounds.",
+  "Solana (reviews 09-R1 and 09-R2): a recipient whose own account does not fit the 2 MiB RPC reply is refused a payout in this app (fail-closed, documented). Whether the app may advise funding the same proposal again from a new profile when an expired funding shows no escrow and its history is gone. Closing an intent whose history no node can prove would need a new class of terminal evidence; none is added."
+ ],
+ "milestones": [
+  "24 December 2026: intake and baseline pins; 13 read-only scouts returned 66 evidence-backed work items and 28 shared-file claims, each resolved to one owner; wave 1 started with 19 tracks and 29 stages.",
+  "24 December 2026, about 15:10Z: wave 1 stopped by an account usage limit. Six stages approved by independent review (06-S1, 13-S1, 03-S1, 09-S1, 19-S1, 15-S1); seven implemented without a completed review; the rest interrupted.",
+  "24 December 2026, 23:29Z: trunk moved onto #334 (`0fa4c2be5`) and pushed. The red container check is green on that head. Wave 1R started: 13 tracks, 17 stages.",
+  "25 December 2026, 01:27Z: eleven lanes integrated on the local trunk `f6d732ebd` (01, 06, 10, 11, 11b, 15, 16, 19, 22, 23, 24). The full local gate run passes on that commit: `npm test` 4368 of 4368 under Node 24.19.0 and under Node 24.24.0, and every static check and named EVM script (four of them on a second run, after the worktree set-up was corrected).",
+  "25 December 2026, about 01:45Z: findings of the independent review of the coordinator commits closed (`5c3efbfd`); lanes 13, 04 and 09 integrated, fourteen lanes in all; trunk code head `2467c041a`. Wave 1R still has lane 05 (stages 05-R2 and 05-R3) and lane 14 (second review) in work.",
+  "25 December 2026, 01:51Z: wave 2 started from `2467c041a`: twelve tracks and seventeen stages. Eleven tracks touch neither localnet hub and run five at a time (lifecycle follow-ups, the finalized-height comparison of the EVM recovery tool, a standalone Solana recovery tool that only reads and prints, read-only backup inspection, status and recovery-reference evidence, build-scan hardening, relay follow-ups, a vault crash qualification, two CI changes, the layer scan, one portal checklist line). The twelfth is the new single owner of the Solana localnet hub files (review follow-ups, then read-only retention of recovery trades whose deployment does not match). The EVM localnet hub stays with lane 05 until its last stage is reviewed."
+ ]
+}

@@ -33,6 +33,47 @@ function useTradeReviewController(): TradeReviewController {
   return trade;
 }
 
+const DISPOSE_WAIT_TIMEOUT_MS = 2_500;
+let pendingDisposal: Promise<void> | null = null;
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return value !== null && (typeof value === 'object' || typeof value === 'function') && typeof (value as PromiseLike<unknown>).then === 'function';
+}
+
+function boundedSettle(promise: PromiseLike<unknown>, timeoutMs: number): Promise<void> {
+  return new Promise<void>(resolve => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined && typeof globalThis.clearTimeout === 'function') globalThis.clearTimeout(timer);
+      resolve();
+    };
+    Promise.resolve(promise).then(finish, finish);
+    if (typeof globalThis.setTimeout === 'function') {
+      timer = globalThis.setTimeout(finish, timeoutMs);
+    }
+  });
+}
+
+function trackDisposal(target: AppServices): Promise<void> | null {
+  // Start disposal synchronously on unmount/pagehide so synchronous cleanup guarantees hold,
+  // while chaining any async teardown onto pendingDisposal with a bounded timeout.
+  let raw: unknown;
+  try { raw = target.dispose(); }
+  catch { return null; }
+  if (!isPromiseLike(raw)) return null;
+  const settled = boundedSettle(raw, DISPOSE_WAIT_TIMEOUT_MS);
+  const prev = pendingDisposal;
+  const combined = prev ? Promise.allSettled([prev, settled]).then(() => undefined) : settled;
+  pendingDisposal = combined;
+  void combined.finally(() => {
+    if (pendingDisposal === combined) pendingDisposal = null;
+  });
+  return combined;
+}
+
 export function OfflineRoot({ entryModuleUrl }: { readonly entryModuleUrl: string }) {
   const appLink = deriveGenericAppLink(entryModuleUrl);
   const [startupCapabilities] = useState(() => probeStartupCapabilities());
@@ -52,22 +93,33 @@ export function OfflineRoot({ entryModuleUrl }: { readonly entryModuleUrl: strin
       ended = true;
       const target = owned;
       owned = null;
-      // Start disposal synchronously on pagehide and retire ownership exactly once.
-      try { void target?.dispose().catch(() => {}); } catch { /* No UI to publish to after retirement. */ }
+      if (target) void trackDisposal(target);
     };
     const pagehide = (event: PageTransitionEvent) => { if (!event.persisted) dispose(); };
     window.addEventListener('pagehide', pagehide);
     void (async () => {
       try {
-        const result = await startWithRequiredApis(startupCapabilities, () => startAppServices());
-        if (ended) { if (result.ok) await result.value.dispose(); return; }
+        // When an async prior disposal is still finishing (e.g. rapid SPA remount), wait for it first
+        // so two vault Workers never overlap; when idle, start synchronously without deferring.
+        while (pendingDisposal !== null) {
+          await pendingDisposal;
+          if (ended) return;
+        }
+        const result = await startWithRequiredApis(startupCapabilities, () => startAppServices({ diagnostics }));
+        if (ended) {
+          if (result.ok) {
+            const settling = trackDisposal(result.value);
+            if (settling) await settling;
+          }
+          return;
+        }
         if (result.ok) { owned = result.value; setServices(result.value); }
         else setStartupError(result.error.code);
       } catch { if (!ended) setStartupError('PROTOCOL_ERROR'); }
       finally { if (!ended) setStarting(false); }
     })();
     return () => { window.removeEventListener('pagehide', pagehide); dispose(); };
-  }, [startupCapabilities]);
+  }, [startupCapabilities, diagnostics]);
   return <App services={services} starting={starting} startupError={startupError} trade={trade} diagnostics={diagnostics} appLink={appLink} startupCapabilities={startupCapabilities} />;
 }
 

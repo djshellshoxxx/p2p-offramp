@@ -82,6 +82,16 @@ CAS against the trade's journal revision.
   `lastValidBlockHeight`, `isBlockhashValid` agrees it is invalid, the node's ledger reaches back to the blockhash
   slot (`getFirstAvailableBlock`), and `getSignatureStatuses([sig], { searchTransactionHistory: true })` is still
   empty when read after the height. Height == lastValid is still open. Otherwise the outcome stays open.
+- **unresolved, explained.** When expiry is proven but `getFirstAvailableBlock` is later than the blockhash slot, the
+  record stays open and keeps blocking new intents in this profile. `client.explainIntents(trade)` then returns
+  `expired-history-unavailable` with the first slot the node has, the slot it needs, and whether a finalized escrow
+  read made after the expiry shows the action's effect (`visible`, `absent`, or `unknown` without such a read). It also
+  returns `dropped-effect-visible` for a `dropped` record that has no signature while the escrow shows its effect and
+  no finalized record of the same action explains it. The explanation lives in memory and comes from the last
+  `reconcile` or `recover` of this client. It writes nothing, changes no state, drop proof, admission or replacement
+  rule, and a visible or absent effect is never proof of what this transaction did. Two ways forward exist: a node that
+  still has the history settles the record, and a new profile that imports the recovery document reaches the remaining
+  exits from chain state alone.
 - **finalized / failed.** A status with `confirmationStatus: 'finalized'` (and `confirmations: null`) at a slot after
   the blockhash slot and not above the response's context slot. `err` becomes a compact label
   (`InstructionError:1:Custom:6016`, `BlockhashNotFound`, or `Unrecognized`). A "finalized, no error" status is
@@ -112,7 +122,7 @@ CAS against the trade's journal revision.
 | fund | seller | escrow absent; funding window open at `t` and `t + submitMargin` | `fund_native` or `fund_spl` |
 | release | seller | `Funded`; `t + releaseMargin < deadline` | `release` |
 | refund | seller | `Funded`; `t >= deadline` | `refund` |
-| payout | seller or buyer | `Released`/`Refunded`, unpaid, native rent known, vault not frozen | `[CreateIdempotent]? [Transfer top-up]? payout_*` |
+| payout | seller or buyer | `Released`/`Refunded`, unpaid, native rent known, native recipient can be credited, vault not frozen | `[CreateIdempotent]? [Transfer top-up]? payout_*` |
 
 The SPL payout prepends `CreateIdempotent` for the recipient's canonical ATA (payer funds it). A native payout
 prepends a System transfer of exactly the reader-reported rent shortfall when one exists, only up to the caller's
@@ -120,6 +130,27 @@ prepends a System transfer of exactly the reader-reported rent shortfall when on
 even if the escrow has surplus lamports or the caller supplies a large top-up limit. No intent is prepared and no
 wallet signature or send is requested. Prepared reviews recheck the same condition before signing and before
 physical send. Release and refund remain state-only actions and do not depend on payout rent readiness.
+
+A native payout credits exactly the principal. If the stored recipient (buyer after release, seller after refund)
+would then hold less than its rent-exempt minimum, or is executable, the transaction would fail on chain. The client
+therefore reads that recipient and the Rent sysvar in a second finalized read, never at an earlier slot than the escrow
+snapshot it plans from. `prepare`, `payout`, the recheck before signing and the recheck after
+signing all refuse with `LIMIT_EXCEEDED`; `solanaPayoutBlock(result.error)` returns the typed reason:
+`recipient-rent-shortfall` (recipient, exact missing lamports, minimum) or `recipient-executable`. A refusal at
+preparation writes no intent. A refusal before signing cancels the unsigned intent. A refusal after signing keeps the
+`signed` record, without a marker or send, until expiry is proven. The second read goes through `readPayout` with probe
+terms that have no escrow, so an escrow rent shortfall does not hide the recipient. The counterparty is replaced by a
+derived, unused key: an oversized or malformed counterparty account cannot stop the other party's payout.
+
+- No recipient top-up instruction exists: message bytes and stored records are unchanged. Someone has to fund that
+  wallet first. An empty wallet needs a transfer of at least the whole minimum, because a smaller transfer would fail
+  the same rent rule. After that, a new explicit payout can succeed.
+- A failed recipient read refuses the payout only. Release and refund never read a recipient.
+- The check is a finalized observation, not a guarantee: the recipient can still change before the payout lands. It
+  also leaves out the network fee and any escrow top-up paid by the recipient's own wallet when that is the fee payer.
+- `client.payoutRecipients(trade)` answers for both parties at any time, including before funding. It reads both wallets
+  together, so it fails when either cannot be read. It is advice and gates nothing. `buildRecoveryMessage`
+  does not run this check; see the package README.
 
 `recoveryExits` reports `rent-shortfall` and `rent-unknown` as closed payout exits; a completed payout still reports
 `paid-out`. A known shortfall can be addressed by an explicit `buildRecoveryMessage` top-up within the caller's
@@ -144,6 +175,7 @@ const client = createSolanaEscrowClient({
 client.bind(binding, terms) -> BoundSolanaTrade
 client.connect(trade, 'seller' | 'buyer')       // explicit user-triggered standard:connect; account must be the role key
 client.read(trade)                              // finalized snapshot
+client.payoutRecipients(trade)                  // native: can each recipient be credited now? advice only
 client.prepare(trade, session, action, extra)   // prepare without signing (`prepared`)
 client.confirm(prepared, session)               // sign and broadcast once
 client.cancel(prepared)                         // local cancel while still unsigned (`prepared`)
@@ -151,6 +183,7 @@ client.fund | release | refund(trade, session, { rebuildOf? })
 client.payout(trade, session, { createAta?, maxRentTopUpLamports?, rebuildOf? })
 client.reconcile(trade)                         // observe open intents, journal terminal outcomes
 client.recover(trade)                           // startup: cancel own unsigned `prepared`, reconcile the rest
+client.explainIntents(trade)                    // display-only reasons for records reconciliation cannot settle
 client.intents(trade); client.dispose()
 ```
 

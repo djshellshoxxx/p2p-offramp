@@ -169,7 +169,8 @@ export async function runSolanaRestoreBrowser() {
     await page.getByLabel('Wallet Standard wallet', { exact: true }).selectOption({ label: 'Local restore-only wallet' });
     await page.getByRole('button', { name: 'Use selected wallet', exact: true }).click();
     await page.getByRole('heading', { name: 'Your encrypted recovery profile', exact: true }).waitFor(); await idle();
-    await page.getByLabel('Profile passphrase', { exact: true }).fill(PASS);
+    await page.getByLabel('Passphrase for the new profile', { exact: true }).fill(PASS);
+    await page.getByLabel('Confirm passphrase for the new profile', { exact: true }).fill(PASS);
     await page.getByRole('button', { name: 'Create recovery profile', exact: true }).click();
     await wait(async () => /^[0-9a-f]{32}$/.test(await profileId()), 'created encrypted profile'); await idle();
     const originalId = await profileId(), originalRow = await encryptedRow(page, originalId);
@@ -181,7 +182,7 @@ export async function runSolanaRestoreBrowser() {
     await page.getByRole('button', { name: 'Lock profile', exact: true }).click();
     await wait(async () => (await state()).heldLockResult, 'real Worker lock result held at the document boundary');
     assert.equal(await profileId(), ''); assert.equal(await main.getAttribute('aria-busy'), 'true');
-    for (const label of ['Encrypted backup', 'Backup passphrase', 'New profile passphrase', 'Profile passphrase']) assert.equal(await page.getByLabel(label, { exact: true }).isDisabled(), true);
+    for (const label of ['Encrypted backup', 'Backup passphrase', 'New profile passphrase', 'Profile passphrase', 'Passphrase for the new profile', 'Confirm passphrase for the new profile']) assert.equal(await page.getByLabel(label, { exact: true }).isDisabled(), true);
     assert.equal(await page.getByRole('button', { name: 'Restore with a fresh key', exact: true }).isDisabled(), true);
     const heldResponses = await page.evaluate(() => window.__solanaRestoreFixture.releaseLock()); assert.ok(heldResponses >= 2); await idle();
     const chooseBackup = () => page.getByLabel('Encrypted backup', { exact: true }).setInputFiles({ name: 'public-restore.backup', mimeType: 'application/octet-stream', buffer: backup });
@@ -194,7 +195,7 @@ export async function runSolanaRestoreBrowser() {
     assert.notEqual(restoredRow.snapshot.ciphertext, originalRow.snapshot.ciphertext); assert.deepEqual(await encryptedRow(page, originalId), originalRow);
     assert.equal((await state()).buffers[0].zero, true, 'submitted document buffer was disposed after native Worker cloning');
     await lock();
-    for (const label of ['Encrypted backup', 'Backup passphrase', 'New profile passphrase', 'Profile passphrase']) assert.equal(await page.getByLabel(label, { exact: true }).inputValue(), '');
+    for (const label of ['Encrypted backup', 'Backup passphrase', 'New profile passphrase', 'Profile passphrase', 'Passphrase for the new profile', 'Confirm passphrase for the new profile']) assert.equal(await page.getByLabel(label, { exact: true }).inputValue(), '');
     await page.evaluate(() => window.__solanaRestoreFixture.armFile()); await chooseBackup();
     await wait(async () => (await state()).heldFileRead, 'actual native File read held');
     await page.getByLabel('Profile', { exact: true }).selectOption(restoredId); await page.getByLabel('Profile passphrase', { exact: true }).fill(DEST);
@@ -286,9 +287,30 @@ export async function runSolanaRestoreBrowser() {
     await button('Return to wallet selection').click();
     await button('Use selected wallet').waitFor();
     assert.equal(received.length, 1); assert.equal(await profileId(), '');
+    // Same page and profiles, still no wallet: watch-only opens, exports and restores but offers no signing control.
+    await button('Open watch-only without a wallet').click();
+    await page.getByRole('heading', { name: 'Watch-only mode', exact: true }).waitFor(); await idle();
+    assert.equal(await main.getAttribute('data-watch-only'), 'true');
+    const noSigning = async () => assert.equal(await page.getByRole('button', { name: /^(Connect|Review|Confirm|Cancel|Acknowledge|Compose|Save seller|Verify this backup file)/ }).count(), 0);
+    await page.getByLabel('Profile', { exact: true }).selectOption(sourceId);
+    await page.getByLabel('Profile passphrase', { exact: true }).fill(DEST);
+    await button('Unlock recovery profile').click();
+    await wait(async () => await profileId() === sourceId, 'watch-only open'); await idle();
+    await page.locator('[data-journal-version="2"]').waitFor(); await noSigning();
+    const watchExport = page.waitForEvent('download'); await button('Export encrypted backup').click();
+    assert.deepEqual(await readFile(await (await watchExport).path()), exported); await idle();
+    assert.deepEqual(await encryptedRow(page, sourceId), upgraded.row, 'watch-only opening and export leave the encrypted row unchanged');
+    await lock(); const watchRestored = await restore(exported, DEST, PASS, 2); await noSigning();
+    assert.notEqual(await profileId(), sourceId); assert.deepEqual(watchRestored.journal, upgraded.journal);
+    assert.deepEqual(await encryptedRow(page, sourceId), upgraded.row);
+    await lock(); await button('Return to wallet selection').click(); await button('Use selected wallet').waitFor();
+    const watched = await state();
+    assert.deepEqual(watched.commands.slice(restricted.commands.length), ['status', 'profile.unlock', 'backup.export', 'profile.lock', 'backup.restore', 'profile.lock']);
+    assert.equal(watched.walletCalls, 0); assert.equal(watched.walletRequests, 0); assert.ok(watched.buffers.every(b => b.zero));
+    assert.equal(workers.length, 3); assert.equal(workers[2], workers[0]);
     assert.deepEqual(unexpected, []); assert.deepEqual(failures, []);
     console.log(JSON.stringify({ ok: true, kind: 'SOLANA_RESTORE_ACK_BROWSER_DIAGNOSTIC', browser: await browser.version(),
-      verifiedUpgradedBackup: true, lockedCiphertextWithoutWallet: true, actualEmittedApp: true, actualModuleWorker: true, encryptedIndexedDB: true, heldActualLockResponses: heldResponses,
+      verifiedUpgradedBackup: true, lockedCiphertextWithoutWallet: true, watchOnlyWithoutWallet: true, actualEmittedApp: true, actualModuleWorker: true, encryptedIndexedDB: true, heldActualLockResponses: heldResponses,
       manualRiskAcknowledged: true, freshConsentRequiredAfterRestore: true, explicitJournalUpgrade: true, populatedV2FreshKeyRestore: true, freshProfileAndKey: true, staleFileBufferDiscarded: true, submittedDocumentBufferDiscarded: true,
       walletPrompts: 0, rpcRequests: 0, financialTransactions: 0, nativeChainQualified: false, ReleaseEnabled: 0,
       artifactSha256: createHash('sha256').update(JSON.stringify(evidence.assets)).digest('hex') }));

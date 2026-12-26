@@ -19,3 +19,25 @@ export { createJourneyProjection } from './src/journey-view.ts';
 export type {
   JourneyStep, JourneyAuthority, JourneyBlocker, JourneyPaymentGuidanceObservation, JourneyPaymentGuidancePort, JourneyView, JourneyProjection, JourneyProjectionService,
 } from './src/journey-view.ts';
+export {
+  verifyExternalReplacement, adoptExternalReplacement, verifyHashlessApprovalNonceProof,
+} from './src/tx-replacement.ts';
+export type {
+  ReplacementClassification, ReplacementKind, ReplacementMatchBasis, ReplacementRejectionReason,
+  ReplacementFinalityProof, VerifiedReplacementSuccessorLink, VerifiedReplacementAdoption,
+  ReplacementVerificationResult, AuthoritativeChainEvidence, ExternalReplacementVerificationInput,
+  AdoptExternalReplacementOptions, HashlessApprovalProofOutcome, HashlessApprovalProofRejectionReason,
+  ApprovalAllowanceCheck, HashlessApprovalNonceProofInput, VerifiedHashlessApprovalNonceProof,
+  HashlessApprovalNonceProofResult,
+} from './src/tx-replacement.ts';
+export {
+  analyzeReconciliation, resolveCrossTabCasConflict, arbitrateConcurrentMarkSending, evaluatePostReloadReconciliation,
+} from './src/reorg-reconciliation.ts';
+export type {
+  BlockHeaderSnapshot, NonceOccupantEvidence, RpcObservationSnapshot, AnomalyCategory, AnomalyCode,
+  ReconciliationAnomaly, ReconciliationClassification, SafeUserRecoveryAction, ReconciliationAnalysisInput,
+  ReconciliationAnalysis, ReconciliationAnalysisResult, CrossTabWriteAttempt, CrossTabResolutionKind,
+  CrossTabCasConflictInput, CrossTabCasResolution, ConcurrentMarkSendingArbitration, PostReloadIntentRequirement,
+  PostReloadReconciliationPlan,
+} from './src/reorg-reconciliation.ts';
+

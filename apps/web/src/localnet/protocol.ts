@@ -24,10 +24,14 @@ export type LocalnetCommand =
   | { readonly type: 'ad.withdraw'; readonly adKey: string; readonly eventId: string }
   | { readonly type: 'session.select'; readonly sessionId: string }
   | { readonly type: 'session.cancel' | 'session.reject'; readonly sessionId: string; readonly endId: string; readonly tradeId: string | null }
+  /** Republishes the identical, already signed envelope of one unacknowledged message. Never signs, rebuilds or repeats itself. */
+  | { readonly type: 'delivery.retry'; readonly sessionId: string; readonly rumorId: string }
   | { readonly type: 'receipt.check'; readonly tradeId: string; readonly hash: string }
   | { readonly type: 'approval.recover'; readonly tradeId: string; readonly intentId: string; readonly hash: string }
   | { readonly type: 'trade.resume'; readonly tradeId: string }
   | { readonly type: 'payment.check'; readonly tradeId: string }
+  /** Permanently deletes this profile's record of one finished trade. The Worker re-checks chain state itself. */
+  | { readonly type: 'trade.archive'; readonly tradeId: string; readonly confirmed: true }
   | { readonly type: 'review.prepare'; readonly action: 'offer'; readonly sessionId: string; readonly fiatMinorUnits: string;
       readonly fiatScale: number; readonly paymentInstructions: string; readonly acceptForSeconds?: number; readonly escrowForSeconds?: number }
   | { readonly type: 'review.prepare'; readonly action: 'accept'; readonly sessionId: string }
@@ -54,6 +58,8 @@ export interface LocalnetAdView {
   /** Current signed revision of this profile's localnet offer. A replacement uses the same key. */
   readonly withdrawEventId: string | null;
 }
+/** Fixed codes only: why this profile's own checks refused an offer from the seller of this negotiation. */
+export type LocalnetOfferRefusal = 'REVIEW_FAILED' | 'AD_MISMATCH' | 'TERMS_MISMATCH' | 'EXPIRED';
 export interface LocalnetSessionView {
   readonly id: string; readonly role: 'seller' | 'buyer'; readonly state: string;
   /** Current single UI selection; canonical seller intake pinning remains private to the exchange. */
@@ -61,11 +67,21 @@ export interface LocalnetSessionView {
   /** Bound to one explicit selection. Repeated takes can reuse a session ID. */
   readonly endId: string | null;
   readonly buyerAddress: string; readonly tradeId: string | null;
+  /** Display only: the offer under negotiation, keyed as in `ads`. The rest is null once it is unlisted or no longer matches the terms. */
+  readonly adKey: string; readonly assetId: string | null; readonly amountBaseUnits: string | null; readonly currency: string | null;
+  /** Buyer only, while no acceptable offer arrived. Memory only, never sent to the peer. */
+  readonly refusedOffer: LocalnetOfferRefusal | null;
+  /** The latest message of this negotiation that no relay acknowledged. Memory only: a lock or reload clears it. */
+  readonly deliveryPending: { readonly rumorId: string; readonly retriesLeft: number } | null;
 }
 export interface LocalnetSettlement {
   readonly state: 'released' | 'refunded'; readonly recipient: string; readonly deferred: boolean;
   readonly hash: string; readonly payer: string; readonly feeWei: string; readonly block: string; readonly blockHash: string;
   readonly aggregateCredit: string; readonly observedBlock: string; readonly observedHash: string;
+}
+/** The escrow's `pendingWithdrawals` for this recipient and asset, across every trade of the deployment. Never one trade's payout. */
+export interface LocalnetRecipientCredit {
+  readonly recipient: string; readonly assetId: string; readonly amountBaseUnits: string; readonly observedBlock: string;
 }
 /** Returned only in the result of a successful buyer check. Never stored or replayed by status snapshots. */
 export interface LocalnetPayment {
@@ -74,6 +90,8 @@ export interface LocalnetPayment {
 }
 export interface LocalnetTradeView {
   readonly settlement: LocalnetSettlement | null;
+  /** Display only, for a finalized release or refund. `unavailable`: the read failed, so the credit is unknown and never zero. */
+  readonly recipientCredit: LocalnetRecipientCredit | 'unavailable' | null;
   readonly id: string; readonly sessionId: string | null; readonly role: 'seller' | 'buyer'; readonly restored: boolean;
   readonly seller: string; readonly buyer: string; readonly assetId: string; readonly amountBaseUnits: string;
   readonly fiatCurrency: string; readonly fiatMinorUnits: string; readonly fiatScale: number;
@@ -84,17 +102,34 @@ export interface LocalnetTradeView {
   readonly manualRiskAcknowledged: boolean;
   readonly resumption: 'not-required' | 'required' | 'ready' | 'unavailable' | 'blocked';
   readonly canResume: boolean;
+  /** Display hint only: `trade.archive` repeats every check against finalized and latest state. */
+  readonly canArchive: boolean;
   readonly chainState: 'absent' | 'funded' | 'released' | 'refunded' | null; readonly chainObservedAtMs: number | null;
   /** Display only: observation younger than the controller's 60 s action window, and the finalized anchor's timestamp. */
   readonly chainFresh: boolean; readonly chainTimeSeconds: string | null;
+  /** Display only: device clock minus the latest block's timestamp at the last refresh. Chain time alone decides release and refund. */
+  readonly chainLagSeconds: number | null;
   readonly intents: readonly { readonly id: string; readonly action: string; readonly state: string; readonly hash: string | null;
-    readonly canRecoverApproval?: boolean }[];
+    readonly canRecoverApproval?: boolean;
+    /** Display only, for a send without a hash: the block that ends its hold, and the latest block at the last refresh. */
+    readonly holdUntilBlock?: string; readonly latestBlock?: string | null }[];
   readonly chatUnavailable: boolean;
+  /** The saved history holds its maximum, so further messages in either direction are refused. */
+  readonly chatRefusal: 'CHAT_HISTORY_FULL' | null;
   readonly chat: readonly { readonly id: string; readonly direction: 'inbound' | 'outbound'; readonly text: string; readonly createdAt: number }[];
   readonly approval: { readonly token: string; readonly spender: string; readonly allowanceBaseUnits: string;
     readonly balanceBaseUnits: string; readonly settled: boolean; readonly nextAmountBaseUnits: string | null } | null;
   readonly tokenReadError: boolean;
   readonly canApprove: boolean; readonly canFund: boolean; readonly canRelease: boolean; readonly canRefund: boolean;
+}
+/** A saved trade this build cannot act on. Read-only: no command accepts it, and it holds no payment instructions. */
+export interface LocalnetQuarantinedTrade {
+  readonly key: string;
+  /** The escrow's trade ID. Null when no saved history or registered deployment establishes it; it is never guessed. */
+  readonly termsHash: string | null;
+  readonly reason: 'UNKNOWN_NETWORK' | 'UNKNOWN_DEPLOYMENT' | 'UNSUPPORTED_ASSET' | 'UNSUPPORTED_CAPABILITY' | 'DEPLOYMENT_CHANGED' | 'OVER_CAPACITY';
+  readonly role: 'seller' | 'buyer'; readonly networkId: string; readonly deploymentId: string; readonly seller: string; readonly buyer: string;
+  readonly assetKind: 'native' | 'erc20'; readonly asset: string; readonly amountBaseUnits: string; readonly escrowExpirySeconds: string;
 }
 export interface LocalnetSnapshot {
   readonly version: 1; readonly phase: 'locked' | 'ready' | 'working'; readonly profileIds: readonly string[];
@@ -104,6 +139,10 @@ export interface LocalnetSnapshot {
   readonly wallet: { readonly account: string; readonly chainId: '31337' } | null;
   readonly relay: string; readonly ads: readonly LocalnetAdView[]; readonly sessions: readonly LocalnetSessionView[];
   readonly trades: readonly LocalnetTradeView[]; readonly review: LocalnetReview | null;
+  /** Absent while locked and when every saved trade is supported. */
+  readonly quarantinedTrades?: readonly LocalnetQuarantinedTrade[];
+  /** Saved trades in the open profile, quarantined ones included. Absent while locked. */
+  readonly tradeCapacity?: { readonly used: number; readonly limit: number };
   readonly error: string | null;
 }
 export type LocalnetResult =

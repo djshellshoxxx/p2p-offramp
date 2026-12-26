@@ -107,10 +107,11 @@ export function createEip1193ChainReader(options: Eip1193ChainReaderOptions) {
       if (header !== null && header.number !== number) return corrupt();
       return header?.hash ?? null;
     }),
-    transactionCount: (account: string, tag: 'latest' | 'pending', signal: AbortSignal) =>
+    /** Pool nonce by the `pending` tag, or the consumed nonce at one canonical block (EIP-1898). A refused block hash never falls back to a tag. */
+    transactionCount: (account: string, at: 'pending' | { readonly blockHash: string }, signal: AbortSignal) =>
       read(signal, async () => {
-        if (tag !== 'latest' && tag !== 'pending') invalid();
-        return quantity(await call('eth_getTransactionCount', [inputAddress(account), tag]));
+        const block = at === 'pending' ? at : typeof at === 'object' && at !== null ? stateAt(inputHash(at.blockHash)) : invalid();
+        return quantity(await call('eth_getTransactionCount', [inputAddress(account), block]));
       }),
     transaction: (txHash: string, signal: AbortSignal) => read(signal, async () => {
       const wantedHash = inputHash(txHash);

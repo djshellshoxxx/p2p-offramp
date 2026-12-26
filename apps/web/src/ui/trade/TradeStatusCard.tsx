@@ -35,6 +35,11 @@ export function TradeStatusCard({ view, headingId, headingLevel = 3, contextLabe
   // Chain time, not the device clock, so this never invents urgency; static until the next chain read.
   const expiry = (view.status === 'in-escrow' || view.status === 'refund-available') && escrowExpirySeconds !== null && chainTimeSeconds !== null
     ? describeDeadline(escrowExpirySeconds, chainTimeSeconds) : null;
+  // A buyer may have sent money in any of these states and the app cannot know, so the wording stays conditional.
+  // Release is still possible while in escrow or while the chain read cannot be trusted.
+  const buyer = view.paymentGuidance !== 'not-applicable';
+  const releaseOpen = view.status === 'in-escrow' || view.reason?.startsWith('chain-') === true;
+  const paidGuidance = buyer && (releaseOpen || view.status === 'expired' || progress?.path === 'refund');
   return <section className="status-card" aria-labelledby={contextLabelId ? `${contextLabelId} ${headingId}` : headingId} data-trade-status={view.status}>
     <Title id={headingId} className="status-card-title">{s.title}{contextLabel ? <span className="visually-hidden"> {contextLabel}</span> : null}</Title>
     <div className="status-headline">
@@ -51,6 +56,16 @@ export function TradeStatusCard({ view, headingId, headingLevel = 3, contextLabe
         {payment ? <p className={view.paymentGuidance === 'do-not-pay' ? 'warning' : undefined}><strong>{payment}</strong></p> : null}
       </>}
     </div>
+    {paidGuidance ? <>
+      <Sub className="status-card-subtitle">{s.paidTitle}</Sub>
+      <ul>
+        <li>{s.paidRecords}</li>
+        <li>{s.paidContact}</li>
+        {releaseOpen ? <li>{s.paidWithholding}</li> : null}
+        <li>{s.paidLimits}</li>
+        <li><strong>{s.paidNoSecond}</strong></li>
+      </ul>
+    </> : null}
     {progress ? <ol className="trade-progress" aria-label={s.progressLabel}>
       {TRADE_PROGRESS_STEPS.map((step, index) => {
         // A terminal "done" step is complete, not pending: mark it done rather than current.
