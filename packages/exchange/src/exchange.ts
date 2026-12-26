@@ -80,19 +80,69 @@ import type {
   ExchangeEnvelopeV2, PeerAcceptanceBinding, PeerAcceptanceCode, PeerAcceptanceOptions, PeerAcceptanceRoleView, PeerAcceptanceState,
   PeerAcceptanceStatus, PeerAcceptanceWire, PeerReplayScope, PeerVerifiedEvidence,
 } from './peer-acceptance.ts';
-import { checkpointEnvelopeTags, checkpointMatchesRequest, EXCHANGE_CHECKPOINT_FORMAT, parseExchangeCheckpoint } from './checkpoint.ts';
+import { checkpointEnvelopeTags, checkpointMatchesRequest, EXCHANGE_CHECKPOINT_FORMAT, parseExchangeCheckpoint, parseExchangeCheckpointJson } from './checkpoint.ts';
 import type { ExchangeCheckpoint, ExchangeCheckpointMessage, ExchangeCheckpointSession } from './checkpoint.ts';
 
 export type ExchangeCode =
   | 'INVALID_INPUT' | 'LIMIT_EXCEEDED' | 'CLOSED' | 'WRAP_INVALID' | 'MALFORMED' | 'NOT_ADDRESSED' | 'EXPIRED' | 'AD_UNAVAILABLE' | 'AD_EXPIRED'
   | 'AD_MISMATCH' | 'DUPLICATE' | 'UNKNOWN_SESSION' | 'OUT_OF_ORDER' | 'NOT_SELLER' | 'NOT_COUNTERPARTY' | 'REVIEW_FAILED' | 'TERMS_MISMATCH'
   | 'HASH_MISMATCH' | 'REVISION_MISMATCH' | 'WRONG_SIGNER'
+  // Listing withdrawal & authoritative on-chain funding-observation veto (C06-L12-W2).
+  | 'FUNDED_VETO' | 'FUNDING_CHECK_UNAVAILABLE'
   // D1 mode only (peerAcceptance ports configured).
   | 'DOWNGRADE' | 'ACCEPTANCE_REQUIRED' | 'ACCEPTANCE_DISABLED' | 'ACCEPTANCE_REFUSED' | 'ACCEPTANCE_CONFLICT' | 'ACCEPTANCE_UNAVAILABLE'
   | 'UNSUPPORTED_ACCOUNT' | 'TOMBSTONED' | 'BUSY';
 export type ExchangeResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly code: ExchangeCode; readonly review?: TermsReviewRejection;
   /** D1 only: the port refusal behind the code, and its fixed-vocabulary reason word (for example `eip7702-delegated`). */
   readonly acceptance?: PeerAcceptanceCode; readonly reason?: string };
+
+/** Authoritative on-chain funding state observed for a canonical G16 termsHash (injected, chain-free port). */
+export type EscrowFundingState = 'absent' | 'funded' | 'released' | 'refunded' | 'unknown';
+export type FundingObservationFinality = 'latest' | 'finalized';
+export interface FundingObservationRequest {
+  readonly sessionId: string;
+  readonly ad: string;
+  readonly orderId: string;
+  readonly termsHash: string;
+  readonly reviewed: ReviewedEvmTerms;
+  readonly nowSeconds: number;
+}
+export interface FundingObservation {
+  readonly termsHash: string;
+  readonly state: EscrowFundingState;
+  readonly finality: FundingObservationFinality;
+  /** Non-negative canonical decimal uint64 block height of the observation anchor. */
+  readonly anchorHeight: string;
+  /** Canonical lowercase 0x-prefixed 32-byte block hash of the observation anchor. */
+  readonly anchorHash: string;
+  /** When explicitly false, the anchor was non-canonical / reorged and fails closed. */
+  readonly canonical?: boolean;
+}
+export type FundingObservationResult =
+  | { readonly ok: true; readonly value: FundingObservation }
+  | { readonly ok: false; readonly reason?: string };
+/** Injected chain-free funding observer used to veto unsafe cancellation or listing withdrawal of funded terms. */
+export interface FundingObservationPort {
+  observe(request: FundingObservationRequest, signal?: AbortSignal): Promise<FundingObservationResult>;
+}
+export interface RestoreCheckpointOptions {
+  readonly signal?: AbortSignal;
+  /** When provided, restoration fails closed (HASH_MISMATCH) unless offer, accept and reviewed terms all match this digest. */
+  readonly expectedTermsHash?: string;
+}
+export interface SettlementTermsBinding {
+  readonly sessionId: string;
+  readonly ad: string;
+  readonly orderId: string;
+  readonly termsHash: string;
+  readonly reviewed: ReviewedEvmTerms;
+  readonly sellerAccount: string;
+  readonly buyerAccount: string;
+  readonly sellerMessagingKey: string;
+  readonly buyerMessagingKey: string;
+  readonly mode: 'v1' | 'd1';
+  readonly economicPreparationAllowed: false;
+}
 
 export const EXCHANGE_LIMITS = Object.freeze({ maxSessions: 64, maxSessionsPerAd: 16, maxSeenMessages: 1024, maxSeenMessagesPerSession: 16, defaultMessageTtlSeconds: 900 });
 const RUMOR_LIMITS: EventLimits = Object.freeze({ maxContentBytes: MAX_ENVELOPE_BYTES, maxTags: 4, maxTagItems: 2, maxTagItemBytes: 256,
@@ -101,7 +151,7 @@ const RUMOR_LIMITS: EventLimits = Object.freeze({ maxContentBytes: MAX_ENVELOPE_
 export interface ExchangeOptions {
   readonly provider: NostrMessagingProvider;
   readonly selfPublicKey: string;
-  /** Advert source (the G19 order book satisfies it). Called at session start; sessions then carry the ad's expiry. */
+  /** Advert source (the G19 order book satisfies it). Called at session start and before progressing negotiation. */
   readonly ads: Pick<OrderBook, 'revalidate'>;
   /** Approved G11 registry view used for local terms review. */
   readonly registry: RegistryLookup;
@@ -130,6 +180,8 @@ export interface ExchangeOptions {
   readonly messageTtlSeconds?: number;
   /** D1 Option B ports, injected by composition (this package never imports a wallet). Absent: version 1 only. */
   readonly peerAcceptance?: PeerAcceptanceOptions;
+  /** Optional authoritative funding observer (latest/finalized) that vetoes unsafe cancel/reject/listing withdrawal. */
+  readonly fundingObserver?: FundingObservationPort;
 }
 export interface SessionView {
   readonly id: string; readonly role: Role; readonly ad: string; readonly orderId: string; readonly seller: string; readonly buyer: string;
@@ -191,7 +243,17 @@ export interface TermsExchange {
   /** Private encrypted recovery history, only after both D1 statements completed admission. Never a fresh acceptance claim. */
   checkpoint(sessionId: string): ExchangeResult<ExchangeCheckpoint>;
   /** Recheck complete previously admitted history without sending, signing, renewing deadlines or reopening negotiation. */
-  restoreCheckpoint(input: unknown, secret: Uint8Array, signal?: AbortSignal): Promise<ExchangeResult<SessionView>>;
+  restoreCheckpoint(input: unknown, secret: Uint8Array, signalOrOptions?: AbortSignal | RestoreCheckpointOptions): Promise<ExchangeResult<SessionView>>;
+  /**
+   * Record a local listing withdrawal tombstone preventing future/delayed takes, offers and acceptances on `adKeyOrAddress`.
+   * Vetoed (FUNDED_VETO / FUNDING_CHECK_UNAVAILABLE) if any offered terms on this listing are observed funded or cannot be verified.
+   * Preserves already-accepted sessions.
+   */
+  withdrawListing(adKeyOrAddress: string, signal?: AbortSignal): Promise<ExchangeResult<{ readonly ad: string; readonly withdrawnAtSeconds: number }>>;
+  /** Latch an authoritative on-chain funding observation for a session's reviewed terms; funded observations veto cancel/reject/withdrawal and consume the listing. */
+  recordFundingObservation(sessionId: string, observation: FundingObservation): ExchangeResult<FundingObservation>;
+  /** Verify an accepted session is strictly bound to `expectedTermsHash` (canonical recomputed hash + bilateral D1 evidence when enabled). */
+  assertTermsBinding(sessionId: string, expectedTermsHash: string): ExchangeResult<SettlementTermsBinding>;
   session(sessionId: string): SessionView | null;
   /** Sessions held, tombstones included. */
   readonly sessionCount: number;
@@ -210,7 +272,7 @@ interface Session {
   state: SessionState; terms: { hash: string; bytes: Uint8Array; reviewed: ReviewedEvmTerms } | null;
   /** Seller pinned it (`select`). */
   selected: boolean;
-  /** Local sends in flight for this session object; a pinned session is never evicted. */
+  /** Local sends and async funding/tombstone checks in flight for this session object; a pinned session is never evicted. */
   pins: number;
   /** D1 mode only. Verified statements kept in memory for rechecks; never persisted, exported or put in a view. */
   peer: { seller: PeerRecord | null; buyer: PeerRecord | null } | null;
@@ -220,6 +282,10 @@ interface Session {
   verifying?: boolean;
   /** D1: local cancel/reject tombstone writes in flight, and whether one was durably written for these terms. */
   withdrawing?: number; withdrawn?: boolean;
+  /** Buyer internal only: last authenticated seller terms-offer refused on this exact request so buyer cancel binds its termsHash. */
+  refusedOffer?: { readonly hash: string; readonly reviewed: ReviewedEvmTerms | null } | null;
+  /** Buyer internal only: offer currently undergoing async D1 verification so a racing cancel tombstones it. */
+  pendingOffer?: { readonly hash: string; readonly reviewed: ReviewedEvmTerms } | null;
 }
 interface PeerRecord { readonly wire: PeerAcceptanceWire; readonly evidence: PeerVerifiedEvidence }
 interface BuiltMessage {
@@ -227,6 +293,12 @@ interface BuiltMessage {
 }
 const bad = (code: ExchangeCode, review?: TermsReviewRejection): { ok: false; code: ExchangeCode; review?: TermsReviewRejection } =>
   review === undefined ? { ok: false, code } : { ok: false, code, review };
+const safeReason = (reason: unknown): string | undefined =>
+  typeof reason === 'string' && /^[a-z0-9-]{1,48}$/.test(reason) ? reason : undefined;
+const badReason = (code: ExchangeCode, reason?: unknown): { ok: false; code: ExchangeCode; reason?: string } => {
+  const clean = safeReason(reason);
+  return clean === undefined ? { ok: false, code } : { ok: false, code, reason: clean };
+};
 const PEER_CODES: readonly PeerAcceptanceCode[] = ['INVALID_INPUT', 'UNAUTHORIZED', 'EXPIRED', 'WRONG_CHAIN', 'UNSUPPORTED', 'TOMBSTONED',
   'CONFLICT', 'LIMIT_EXCEEDED', 'UNAVAILABLE', 'TIMEOUT', 'CANCELLED', 'LOCKED', 'INTEGRITY_FAILURE'];
 /** Map a port refusal. Only a fixed-vocabulary reason word is ever carried, never provider text. */
@@ -235,13 +307,93 @@ function peerBad(code: unknown, reason?: unknown): { ok: false; code: ExchangeCo
   const mapped: ExchangeCode = known === 'TOMBSTONED' ? 'TOMBSTONED' : known === 'CONFLICT' ? 'ACCEPTANCE_CONFLICT'
     : known === 'LIMIT_EXCEEDED' ? 'LIMIT_EXCEEDED' : known === 'EXPIRED' ? 'EXPIRED' : known === 'UNSUPPORTED' ? 'UNSUPPORTED_ACCOUNT'
       : known === 'UNAUTHORIZED' || known === 'INVALID_INPUT' || known === 'WRONG_CHAIN' ? 'ACCEPTANCE_REFUSED' : 'ACCEPTANCE_UNAVAILABLE';
-  return typeof reason === 'string' && /^[a-z0-9-]{1,48}$/.test(reason) ? { ok: false, code: mapped, acceptance: known, reason } : { ok: false, code: mapped, acceptance: known };
+  const clean = safeReason(reason);
+  return clean === undefined ? { ok: false, code: mapped, acceptance: known } : { ok: false, code: mapped, acceptance: known, reason: clean };
 }
 const UINT64_DECIMAL = /^[1-9][0-9]{0,19}$/;
+const UINT64_NONNEG = /^(?:0|[1-9][0-9]{0,19})$/;
+const U64_MAX = (1n << 64n) - 1n;
+const BYTES32_HEX = /^0x[0-9a-f]{64}$/;
+const FUNDING_STATES: readonly EscrowFundingState[] = ['absent', 'funded', 'released', 'refunded', 'unknown'];
+const FUNDING_KEYS = ['termsHash', 'state', 'finality', 'anchorHeight', 'anchorHash', 'canonical'] as const;
+const FUNDING_REQUIRED_KEYS = ['termsHash', 'state', 'finality', 'anchorHeight', 'anchorHash'] as const;
 const toHex = (bytes: Uint8Array): string => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.byteLength === b.byteLength && a.every((byte, index) => byte === b[index]);
 export const sessionIdFor = (ad: string, buyer: string, requestId?: string): string =>
   requestId === undefined ? `${ad}|${buyer}` : `${ad}|${buyer}|${requestId}`;
+
+function normalizeAdAddress(input: unknown): { readonly ad: string; readonly bookKey: string; readonly author: string; readonly orderId: string } | null {
+  if (typeof input !== 'string') return null;
+  const parsed = parseAdAddress(input);
+  if (parsed !== null) return { ad: input, bookKey: adBookKey(parsed.author, parsed.orderId), author: parsed.author, orderId: parsed.orderId };
+  const match = /^([0-9a-f]{64}):p2p-offramp:v1:([0-9a-f]{64})$/.exec(input);
+  if (match === null) return null;
+  const author = match[1] as string, orderId = match[2] as string;
+  return { ad: adAddress(author, orderId), bookKey: input, author, orderId };
+}
+
+function snapshotPlainObject(input: unknown, allowedKeys: readonly string[], requiredKeys: readonly string[]): Record<string, unknown> | null {
+  try {
+    if (typeof input !== 'object' || input === null || Array.isArray(input)) return null;
+    const prototype: unknown = Object.getPrototypeOf(input);
+    if (prototype !== Object.prototype && prototype !== null) return null;
+    const own = Reflect.ownKeys(input);
+    if (own.some(key => typeof key !== 'string' || !allowedKeys.includes(key))) return null;
+    const result: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    for (const key of own as string[]) {
+      const descriptor = Object.getOwnPropertyDescriptor(input, key);
+      if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) return null;
+      result[key] = descriptor.value;
+    }
+    for (const key of requiredKeys) if (!(key in result)) return null;
+    return result;
+  } catch { return null; }
+}
+
+function parseFundingObservation(input: unknown, expectedTermsHash: string):
+  { readonly ok: true; readonly value: FundingObservation } | { readonly ok: false; readonly code: 'INVALID_INPUT' | 'HASH_MISMATCH' } {
+  const raw = snapshotPlainObject(input, FUNDING_KEYS, FUNDING_REQUIRED_KEYS);
+  if (raw === null) return { ok: false, code: 'INVALID_INPUT' };
+  if (!isHex64(raw.termsHash) || !FUNDING_STATES.includes(raw.state as EscrowFundingState) ||
+      (raw.finality !== 'latest' && raw.finality !== 'finalized') ||
+      typeof raw.anchorHeight !== 'string' || !UINT64_NONNEG.test(raw.anchorHeight) || BigInt(raw.anchorHeight) > U64_MAX ||
+      typeof raw.anchorHash !== 'string' || !BYTES32_HEX.test(raw.anchorHash) ||
+      (raw.canonical !== undefined && typeof raw.canonical !== 'boolean')) {
+    return { ok: false, code: 'INVALID_INPUT' };
+  }
+  if (raw.termsHash !== expectedTermsHash) return { ok: false, code: 'HASH_MISMATCH' };
+  const base: FundingObservation = raw.canonical === undefined
+    ? { termsHash: raw.termsHash, state: raw.state as EscrowFundingState, finality: raw.finality, anchorHeight: raw.anchorHeight, anchorHash: raw.anchorHash }
+    : { termsHash: raw.termsHash, state: raw.state as EscrowFundingState, finality: raw.finality, anchorHeight: raw.anchorHeight, anchorHash: raw.anchorHash, canonical: raw.canonical };
+  return { ok: true, value: Object.freeze(base) };
+}
+
+function fundingReason(obs: FundingObservation): string {
+  if (obs.state === 'funded') return obs.finality === 'finalized' ? 'funded-finalized' : 'funded-latest';
+  if (obs.state === 'released') return 'released';
+  if (obs.state === 'refunded') return 'refunded';
+  return 'funding-unknown';
+}
+
+function parseRestoreOptions(input: unknown): RestoreCheckpointOptions | null {
+  if (input === undefined) return {};
+  if (input instanceof AbortSignal) return { signal: input };
+  const raw = snapshotPlainObject(input, ['signal', 'expectedTermsHash'], []);
+  if (raw === null) return null;
+  if (raw.signal !== undefined && !(raw.signal instanceof AbortSignal)) return null;
+  if (raw.expectedTermsHash !== undefined && !isHex64(raw.expectedTermsHash)) return null;
+  const out: { signal?: AbortSignal; expectedTermsHash?: string } = {};
+  if (raw.signal !== undefined) out.signal = raw.signal;
+  if (raw.expectedTermsHash !== undefined) out.expectedTermsHash = raw.expectedTermsHash;
+  return out;
+}
+
+function badRevalidate(reason: string): ExchangeResult<never> {
+  if (reason === 'expired') return bad('AD_EXPIRED');
+  if (reason === 'deleted') return badReason('AD_UNAVAILABLE', 'ad-withdrawn');
+  if (reason === 'conflict') return badReason('AD_UNAVAILABLE', 'ad-conflict');
+  return badReason('AD_UNAVAILABLE', 'ad-unavailable');
+}
 
 export function createTermsExchange(options: ExchangeOptions): TermsExchange {
   const { provider, selfPublicKey: self, registry } = options;
@@ -260,6 +412,8 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
   const d1 = options.peerAcceptance ?? null;
   if (d1 !== null && (typeof d1.verifier?.verify !== 'function' || typeof d1.replay?.admit !== 'function' ||
       typeof d1.replay.tombstone !== 'function' || typeof d1.replay.status !== 'function')) throw new TypeError('INVALID_OPTIONS');
+  const fundingObserver = options.fundingObserver ?? null;
+  if (fundingObserver !== null && typeof fundingObserver.observe !== 'function') throw new TypeError('INVALID_OPTIONS');
   // Insertion order is admission order: the first evictable intake session found is the least recently admitted.
   const sessions = new Map<string, Session>();
   /**
@@ -273,6 +427,11 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
   // session has since become terminal or been pruned. Tokens are bounded.
   const pendingTakes = new Map<string, symbol>();
   const pendingRestores = new Map<string, { readonly token: symbol; readonly ad: string; readonly opening: boolean }>();
+  // Local listing withdrawal tombstones, listing consumption by funded trade, and latched funding observations.
+  const withdrawnListings = new Map<string, number>();
+  const pendingWithdrawals = new Set<string>();
+  const consumedListings = new Map<string, string>();
+  const fundedTerms = new Map<string, FundingObservation>();
   // D1 only: rumor ids currently being processed by receive (copies of one wrap are DUPLICATE while in flight).
   const inflight = new Set<string>();
   let closed = false;
@@ -308,7 +467,7 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
   /** Drop finished sessions once their last replay id has expired; until then they stay as tombstones. */
   function purge(now: number): void {
     sweep(now);
-    for (const [id, s] of sessions) if (finished(s, now) && s.pins === 0 && !holdsReplay(s)) sessions.delete(id);
+    for (const [id, s] of sessions) if (finished(s, now) && s.pins === 0 && (s.withdrawing ?? 0) === 0 && !holdsReplay(s)) sessions.delete(id);
   }
   /** `opening`: the message would create a session; only then does the shared total apply. */
   function replayError(pairId: string, id: string | null, now: number, opening: boolean): ExchangeCode | null {
@@ -324,9 +483,81 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
   function canOpen(pairId: string, id: string | null, now: number): boolean {
     for (const s of sessions.values()) {
       if (s.pairId !== pairId) continue;
-      if (s.id === id || !finished(s, now) || (untrusted(s) && holdsReplay(s))) return false;
+      if (s.id === id || s.pins > 0 || (s.withdrawing ?? 0) > 0 || !finished(s, now) || (untrusted(s) && holdsReplay(s))) return false;
     }
     return true;
+  }
+  interface ExpectedAdSnapshot {
+    readonly adExpires: number; readonly adMin: bigint; readonly adMax: bigint;
+    readonly adNetwork: string; readonly adAsset: string; readonly adCurrency: string;
+  }
+  /** Verify the public listing is still live, unwithdrawn, unconflicted, and not consumed by another funded trade. */
+  function listingErrorForAd(ad: string, bookKey: string, seller: string, orderId: string, now: number,
+    sessionTermsHash: string | null, expected?: ExpectedAdSnapshot): ExchangeResult<void> {
+    // Check cached ad expiry BEFORE touching OrderBook.revalidate (which deletes expired entries on first lookup).
+    if (expected !== undefined && now >= expected.adExpires) return bad('AD_EXPIRED');
+    if (withdrawnListings.has(ad)) return badReason('AD_UNAVAILABLE', 'ad-withdrawn');
+    const consumedBy = consumedListings.get(ad);
+    if (consumedBy !== undefined && consumedBy !== sessionTermsHash) return badReason('AD_UNAVAILABLE', 'ad-consumed');
+    let found: ReturnType<OrderBook['revalidate']>;
+    try { found = options.ads.revalidate(bookKey); } catch { return badReason('AD_UNAVAILABLE', 'ad-unavailable'); }
+    if (!found.ok) return badRevalidate(found.reason);
+    const { ad: current, author } = found.ad;
+    if (author !== seller || current.maker !== seller || current.orderId !== orderId) return bad('NOT_SELLER');
+    const currentExpires = Number(current.expiresAtSeconds);
+    if (!Number.isSafeInteger(currentExpires) || now >= currentExpires) return bad('AD_EXPIRED');
+    if (expected !== undefined) {
+      if (current.networkId !== expected.adNetwork || current.assetId !== expected.adAsset || current.currency !== expected.adCurrency ||
+          BigInt(current.amountMin) !== expected.adMin || BigInt(current.amountMax) !== expected.adMax) {
+        return badReason('AD_UNAVAILABLE', 'ad-conflict');
+      }
+    }
+    return { ok: true, value: undefined };
+  }
+  /** Monotonic latch of an authoritative on-chain funding observation; funded observations also consume the listing. */
+  function latchFundingObservation(ad: string, hash: string, obs: FundingObservation): void {
+    const rank = (o: FundingObservation): number =>
+      (o.state === 'released' || o.state === 'refunded' ? 4 : 2) + (o.finality === 'finalized' ? 1 : 0);
+    const prev = fundedTerms.get(hash);
+    if (prev === undefined || rank(obs) >= rank(prev)) fundedTerms.set(hash, obs);
+    if (!consumedListings.has(ad)) consumedListings.set(ad, hash);
+  }
+  /** Authoritative latest-block or finalized funding observation vetoes unsafe cancellation, rejection or listing withdrawal. */
+  async function checkFundingVeto(s: Session, target: { readonly hash: string; readonly reviewed: ReviewedEvmTerms },
+    signal?: AbortSignal): Promise<ExchangeResult<void>> {
+    if (closed) return bad('CLOSED');
+    if (signal?.aborted) return peerBad('CANCELLED');
+    const latched = fundedTerms.get(target.hash);
+    if (latched !== undefined) return badReason('FUNDED_VETO', fundingReason(latched));
+    if (fundingObserver === null) return { ok: true, value: undefined };
+    const now = clock();
+    if (now === null) return bad('INVALID_INPUT');
+    let result: unknown;
+    try {
+      result = await fundingObserver.observe(Object.freeze({
+        sessionId: s.id, ad: s.ad, orderId: s.orderId, termsHash: target.hash, reviewed: target.reviewed, nowSeconds: now,
+      }), signal);
+    } catch {
+      if (closed) return bad('CLOSED');
+      if (signal?.aborted) return peerBad('CANCELLED');
+      return badReason('FUNDING_CHECK_UNAVAILABLE', 'observer-error');
+    }
+    if (closed) return bad('CLOSED');
+    if (signal?.aborted) return peerBad('CANCELLED');
+    const outcome = result as { ok?: unknown; value?: unknown; reason?: unknown } | null;
+    if (outcome === null || typeof outcome !== 'object' || outcome.ok !== true) {
+      return badReason('FUNDING_CHECK_UNAVAILABLE', safeReason(outcome?.reason) ?? 'observer-refused');
+    }
+    const parsed = parseFundingObservation(outcome.value, target.hash);
+    if (!parsed.ok) return badReason('FUNDING_CHECK_UNAVAILABLE', parsed.code === 'HASH_MISMATCH' ? 'terms-mismatch' : 'invalid-observation');
+    const obs = parsed.value;
+    if (obs.canonical === false) return badReason('FUNDING_CHECK_UNAVAILABLE', 'non-canonical');
+    if (obs.state === 'unknown') return badReason('FUNDING_CHECK_UNAVAILABLE', 'funding-unknown');
+    if (obs.state === 'funded' || obs.state === 'released' || obs.state === 'refunded') {
+      latchFundingObservation(s.ad, target.hash, obs);
+      return badReason('FUNDED_VETO', fundingReason(obs));
+    }
+    return { ok: true, value: undefined };
   }
   function readyToCommit(s: Session, expectedState: SessionState | null, id: string, expires: number, acceptBefore?: string): ExchangeResult<number> {
     if (closed) return bad('CLOSED');
@@ -464,6 +695,8 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
   /** acceptBefore may be at most MAX_PEER_ACCEPT_HORIZON_SECONDS ahead, so replay entries always retire. */
   const withinHorizon = (reviewed: ReviewedEvmTerms, now: number): boolean =>
     BigInt(reviewed.acceptBeforeSeconds) - BigInt(now) <= BigInt(MAX_PEER_ACCEPT_HORIZON_SECONDS);
+  const notAfterWithinHorizon = (notAfterSeconds: string, now: number): boolean =>
+    BigInt(notAfterSeconds) - BigInt(now) <= BigInt(MAX_PEER_ACCEPT_HORIZON_SECONDS);
   /** The binding names exactly this session's role, reviewed account, both session keys and termsHash. */
   const bindingMatches = (s: Session, role: Role, wire: PeerAcceptanceWire, reviewed: ReviewedEvmTerms, termsHash: string): boolean => {
     const binding = wire.binding;
@@ -508,21 +741,27 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
     const status = outcome.value?.status;
     return status === 'recorded' || status === 'duplicate' ? { ok: true, value: status } : peerBad('INTEGRITY_FAILURE');
   }
+  /** Durable tombstone for a specific reviewed termsHash on this session. */
+  async function tombstoneTarget(s: Session, target: { readonly hash: string; readonly reviewed: ReviewedEvmTerms }, now: number,
+    markSession = true): Promise<ExchangeResult<void>> {
+    if (d1 === null) return { ok: true, value: undefined };
+    let result: unknown;
+    if (markSession) s.withdrawing = (s.withdrawing ?? 0) + 1;
+    try { result = await d1.replay.tombstone(target.hash, replayScope(s, target.reviewed, now)); } catch { return peerBad('UNAVAILABLE'); }
+    finally { if (markSession) s.withdrawing = (s.withdrawing ?? 1) - 1; }
+    if (closed) return bad('CLOSED');
+    const outcome = result as { ok?: unknown; code?: unknown; reason?: unknown } | null;
+    if (outcome === null || typeof outcome !== 'object' || outcome.ok !== true) return peerBad(outcome?.code, outcome?.reason);
+    if (markSession) s.withdrawn = true;
+    return { ok: true, value: undefined };
+  }
   /**
    * Durable tombstone for a session's reviewed terms; a no-op outside D1 mode or before any terms exist. While it is in
    * flight, and once it succeeded, nothing in this session is labelled accepted (even if a racing acceptance commits).
    */
   async function tombstoneFor(s: Session, now: number): Promise<ExchangeResult<void>> {
     if (d1 === null || s.terms === null) return { ok: true, value: undefined };
-    let result: unknown;
-    s.withdrawing = (s.withdrawing ?? 0) + 1;
-    try { result = await d1.replay.tombstone(s.terms.hash, replayScope(s, s.terms.reviewed, now)); } catch { return peerBad('UNAVAILABLE'); }
-    finally { s.withdrawing = (s.withdrawing ?? 1) - 1; }
-    if (closed) return bad('CLOSED');
-    const outcome = result as { ok?: unknown; code?: unknown; reason?: unknown } | null;
-    if (outcome === null || typeof outcome !== 'object' || outcome.ok !== true) return peerBad(outcome?.code, outcome?.reason);
-    s.withdrawn = true;
-    return { ok: true, value: undefined };
+    return tombstoneTarget(s, s.terms, now, true);
   }
   /** Tombstone (or retired past the store's high-water mark) for this session's reviewed terms. */
   async function tombstoned(s: Session, terms: { hash: string; reviewed: ReviewedEvmTerms }, now: number): Promise<ExchangeResult<boolean>> {
@@ -539,6 +778,8 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
   async function receiveStatement(s: Session, role: Role, wire: PeerAcceptanceWire, reviewed: ReviewedEvmTerms, termsHash: string,
     envelopeExpires: number, now: number): Promise<ExchangeResult<PeerRecord>> {
     if (!withinHorizon(reviewed, now)) return peerBad('LIMIT_EXCEEDED', 'accept-horizon');
+    if (BigInt(wire.binding.notAfterSeconds) <= BigInt(now)) return peerBad('EXPIRED');
+    if (!notAfterWithinHorizon(wire.binding.notAfterSeconds, now)) return peerBad('LIMIT_EXCEEDED', 'accept-horizon');
     if (!bindingMatches(s, role, wire, reviewed, termsHash)) return peerBad('UNAUTHORIZED');
     // Cheap local refusal before any chain read: cancelled terms never reach the verifier.
     if (withdrawnLocally(s)) return peerBad('TOMBSTONED');
@@ -571,12 +812,14 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
     return outcome.value.sellerRecorded === true && outcome.value.buyerRecorded === true ? { ok: true, value: undefined } : bad('ACCEPTANCE_REQUIRED');
   }
 
-  async function restoreCheckpoint(input: unknown, secret: Uint8Array, signal?: AbortSignal): Promise<ExchangeResult<SessionView>> {
+  async function restoreCheckpoint(input: unknown, secret: Uint8Array, signalOrOptions?: AbortSignal | RestoreCheckpointOptions): Promise<ExchangeResult<SessionView>> {
     if (d1 === null) return bad('ACCEPTANCE_DISABLED');
     if (closed) return bad('CLOSED');
-    if (!(secret instanceof Uint8Array) || secret.byteLength !== 32 || (signal !== undefined && !(signal instanceof AbortSignal))) return bad('INVALID_INPUT');
+    const opts = parseRestoreOptions(signalOrOptions);
+    if (!(secret instanceof Uint8Array) || secret.byteLength !== 32 || opts === null) return bad('INVALID_INPUT');
+    const signal = opts.signal, expectedTermsHash = opts.expectedTermsHash;
     if (signal?.aborted) return peerBad('CANCELLED');
-    const captured = parseExchangeCheckpoint(input);
+    const captured = typeof input === 'string' ? parseExchangeCheckpointJson(input) : parseExchangeCheckpoint(input);
     if (captured === null) return bad('INVALID_INPUT');
     const saved = captured.session, localKey = saved.role === 'seller' ? saved.seller : saved.buyer;
     const pairId = sessionIdFor(saved.ad, saved.buyer);
@@ -585,7 +828,7 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       session.pairId === pairId && session.requestId !== null && session.id !== saved.id);
     const conflicts = (now: number): boolean => {
       const other = sibling();
-      return other !== undefined && (other.pins > 0 || other.verifying === true || (!finished(other, now) && !evictable(other)));
+      return other !== undefined && (other.pins > 0 || other.verifying === true || (other.withdrawing ?? 0) > 0 || (!finished(other, now) && !evictable(other)));
     };
     if (localKey !== self) return bad('WRONG_SIGNER');
     if (pendingRestores.has(saved.id)) return bad('BUSY');
@@ -599,7 +842,7 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       previous.peer.seller === null && previous.peer.buyer === null && !previous.history?.offer && !previous.history?.accept &&
       JSON.stringify({ ...checkpointContext(previous), selected: saved.selected }) === JSON.stringify(saved);
     if (previous !== undefined) {
-      if (previous.verifying || previous.pins > 0) return bad('BUSY');
+      if (previous.verifying || previous.pins > 0 || (previous.withdrawing ?? 0) > 0) return bad('BUSY');
       if (!replacePlaceholder) {
         const existing = checkpointFor(previous);
         if (!existing.ok || JSON.stringify(existing.value) !== JSON.stringify(captured)) return bad('OUT_OF_ORDER');
@@ -652,6 +895,7 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       }
       const offer = history[0]!, accept = history[1]!;
       if (offer.envelope.termsHash !== accept.envelope.termsHash || offer.rumorId === accept.rumorId) return bad('HASH_MISMATCH');
+      if (expectedTermsHash !== undefined && offer.envelope.termsHash !== expectedTermsHash) return bad('HASH_MISMATCH');
       const bytes = new TextEncoder().encode((offer.envelope.body as { readonly terms: string }).terms);
       const checked = await reviewForSession(s, bytes);
       ready = gate(); if (!ready.ok) return ready;
@@ -664,7 +908,10 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
         const role = item.envelope.type === 'terms-offer' ? 'seller' : 'buyer', wire = item.envelope.body.acceptance;
         if (!bindingMatches(s, role, wire, terms.reviewed, terms.hash)) return peerBad('UNAUTHORIZED');
         if (BigInt(item.admittedAt) >= BigInt(terms.reviewed.acceptBeforeSeconds) || BigInt(item.admittedAt) >= BigInt(wire.binding.notAfterSeconds) ||
-            BigInt(terms.reviewed.acceptBeforeSeconds) - BigInt(item.admittedAt) > BigInt(MAX_PEER_ACCEPT_HORIZON_SECONDS)) return bad('MALFORMED');
+            BigInt(terms.reviewed.acceptBeforeSeconds) - BigInt(item.admittedAt) > BigInt(MAX_PEER_ACCEPT_HORIZON_SECONDS) ||
+            BigInt(wire.binding.notAfterSeconds) - BigInt(item.admittedAt) > BigInt(MAX_PEER_ACCEPT_HORIZON_SECONDS)) return bad('MALFORMED');
+        if (BigInt(wire.binding.notAfterSeconds) <= BigInt(ready.value)) return peerBad('EXPIRED');
+        if (!notAfterWithinHorizon(wire.binding.notAfterSeconds, ready.value)) return peerBad('LIMIT_EXCEEDED', 'accept-horizon');
       }
       const prior = await completeHistory(s, terms, ready.value);
       ready = gate(); if (!ready.ok) return ready;
@@ -706,6 +953,107 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
     }
   }
 
+  async function withdrawListing(adKeyOrAddress: string, signal?: AbortSignal): Promise<ExchangeResult<{ readonly ad: string; readonly withdrawnAtSeconds: number }>> {
+    if (closed) return bad('CLOSED');
+    if (signal !== undefined && !(signal instanceof AbortSignal)) return bad('INVALID_INPUT');
+    if (signal?.aborted) return peerBad('CANCELLED');
+    const nowStart = clock(); if (nowStart === null) return bad('INVALID_INPUT');
+    const target = normalizeAdAddress(adKeyOrAddress);
+    if (target === null) return bad('INVALID_INPUT');
+    if (pendingWithdrawals.has(target.ad)) return bad('BUSY');
+    pendingWithdrawals.add(target.ad);
+    try {
+      // Check every offered / pending / refused-with-terms session on this listing until a fixed point is reached so no
+      // funded escrow on offered terms can be hidden or orphaned by listing withdrawal. Already-accepted sessions stay intact.
+      const checked = new Set<string>();
+      for (;;) {
+        let progressed = false;
+        for (const s of [...sessions.values()]) {
+          if (s.ad !== target.ad) continue;
+          const candidates: { readonly hash: string; readonly reviewed: ReviewedEvmTerms | null }[] = [];
+          if (s.state === 'offered' && s.terms !== null) candidates.push({ hash: s.terms.hash, reviewed: s.terms.reviewed });
+          if (s.state === 'taken' && s.pendingOffer != null) candidates.push(s.pendingOffer);
+          if (s.state === 'taken' && s.refusedOffer != null) candidates.push(s.refusedOffer);
+          for (const candidate of candidates) {
+            const key = `${s.id}:${candidate.hash}`;
+            if (checked.has(key)) continue;
+            checked.add(key);
+            progressed = true;
+            const latched = fundedTerms.get(candidate.hash);
+            if (latched !== undefined) return badReason('FUNDED_VETO', fundingReason(latched));
+            if (candidate.reviewed !== null) {
+              s.pins++;
+              try {
+                const veto = await checkFundingVeto(s, { hash: candidate.hash, reviewed: candidate.reviewed }, signal);
+                if (!veto.ok) return veto;
+              } finally { s.pins--; }
+            }
+          }
+        }
+        if (!progressed) break;
+      }
+      if (closed) return bad('CLOSED');
+      if (signal?.aborted) return peerBad('CANCELLED');
+      const now = clock(); if (now === null) return bad('INVALID_INPUT');
+      const withdrawnAtSeconds = withdrawnListings.get(target.ad) ?? now;
+      withdrawnListings.set(target.ad, withdrawnAtSeconds);
+      return { ok: true, value: Object.freeze({ ad: target.ad, withdrawnAtSeconds }) };
+    } finally {
+      pendingWithdrawals.delete(target.ad);
+    }
+  }
+
+  function recordFundingObservation(sessionId: string, observation: FundingObservation): ExchangeResult<FundingObservation> {
+    if (closed) return bad('CLOSED');
+    if (typeof sessionId !== 'string') return bad('INVALID_INPUT');
+    const s = sessions.get(sessionId);
+    if (s === undefined) return bad('UNKNOWN_SESSION');
+    if (s.terms === null) return bad('OUT_OF_ORDER');
+    const parsed = parseFundingObservation(observation, s.terms.hash);
+    if (!parsed.ok) return bad(parsed.code);
+    const obs = parsed.value;
+    if (obs.canonical === false) return badReason('INVALID_INPUT', 'non-canonical');
+    if (obs.state === 'funded' || obs.state === 'released' || obs.state === 'refunded') {
+      latchFundingObservation(s.ad, s.terms.hash, obs);
+    }
+    return { ok: true, value: obs };
+  }
+
+  function assertTermsBinding(sessionId: string, expectedTermsHash: string): ExchangeResult<SettlementTermsBinding> {
+    if (closed) return bad('CLOSED');
+    if (typeof sessionId !== 'string' || !isHex64(expectedTermsHash)) return bad('INVALID_INPUT');
+    const s = sessions.get(sessionId);
+    if (s === undefined) return bad('UNKNOWN_SESSION');
+    if (s.state !== 'accepted' || s.terms === null) return bad('OUT_OF_ORDER');
+    if (s.terms.hash !== expectedTermsHash) return bad('HASH_MISMATCH');
+    let recomputed: unknown;
+    try { recomputed = options.hashTerms(s.terms.reviewed); } catch { return bad('INVALID_INPUT'); }
+    if (!isHex64(recomputed) || recomputed !== expectedTermsHash) return bad('HASH_MISMATCH');
+    if (d1 !== null) {
+      if (withdrawnLocally(s)) return peerBad('TOMBSTONED');
+      if (s.peer === null || s.peer.seller === null || s.peer.buyer === null) return bad('ACCEPTANCE_REQUIRED');
+      const seller = s.peer.seller.evidence, buyer = s.peer.buyer.evidence;
+      if (seller.termsHash !== expectedTermsHash || buyer.termsHash !== expectedTermsHash ||
+          !bindingMatches(s, 'seller', s.peer.seller.wire, s.terms.reviewed, expectedTermsHash) ||
+          !bindingMatches(s, 'buyer', s.peer.buyer.wire, s.terms.reviewed, expectedTermsHash) ||
+          seller.binding.ownMessagingKey !== buyer.binding.counterpartyMessagingKey ||
+          buyer.binding.ownMessagingKey !== seller.binding.counterpartyMessagingKey ||
+          seller.economicPreparationAllowed !== false || buyer.economicPreparationAllowed !== false) {
+        return peerBad('INTEGRITY_FAILURE');
+      }
+    }
+    return {
+      ok: true,
+      value: Object.freeze({
+        sessionId: s.id, ad: s.ad, orderId: s.orderId, termsHash: s.terms.hash, reviewed: s.terms.reviewed,
+        sellerAccount: s.terms.reviewed.seller, buyerAccount: s.terms.reviewed.buyer,
+        sellerMessagingKey: s.seller, buyerMessagingKey: s.buyer,
+        mode: d1 === null ? 'v1' as const : 'd1' as const,
+        economicPreparationAllowed: false as const,
+      }),
+    };
+  }
+
   const exchange: TermsExchange = {
     get sessionCount() { return sessions.size; },
     get replayIdCount() { const now = clock(); if (now !== null) sweep(now); return seenEntries; },
@@ -716,12 +1064,20 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       const s = sessions.get(id); return s === undefined ? bad('UNKNOWN_SESSION') : checkpointFor(s);
     },
     restoreCheckpoint,
-    close() { closed = true; sessions.clear(); seen.clear(); seenEntries = 0; pendingTakes.clear(); pendingRestores.clear(); },
+    withdrawListing,
+    recordFundingObservation,
+    assertTermsBinding,
+    close() {
+      closed = true; sessions.clear(); seen.clear(); seenEntries = 0; pendingTakes.clear(); pendingRestores.clear();
+      withdrawnListings.clear(); pendingWithdrawals.clear(); consumedListings.clear(); fundedTerms.clear(); inflight.clear();
+    },
 
     select(sessionId) {
-      const live = liveSession(sessionId, 'seller', clock()); if (!live.ok) return live;
+      const now = clock(); const live = liveSession(sessionId, 'seller', now); if (!live.ok) return live;
       const s = live.value;
       if (s.state !== 'taken') return bad('OUT_OF_ORDER');
+      const listed = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, now!, s.terms?.hash ?? null, s);
+      if (!listed.ok) return listed;
       s.selected = true;
       return { ok: true, value: view(s) };
     },
@@ -731,10 +1087,12 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       if (closed) return bad('CLOSED');
       if (now === null || !isEvmAddress(buyerAddress) || typeof adKey !== 'string') return bad('INVALID_INPUT');
       const found = options.ads.revalidate(adKey);
-      if (!found.ok) return bad(found.reason === 'expired' ? 'AD_EXPIRED' : 'AD_UNAVAILABLE');
+      if (!found.ok) return badRevalidate(found.reason);
       const { ad, author } = found.ad;
       if (ad.maker !== author || author === self) return bad('NOT_SELLER');
       const address = adAddress(author, ad.orderId);
+      if (withdrawnListings.has(address)) return badReason('AD_UNAVAILABLE', 'ad-withdrawn');
+      if (consumedListings.has(address)) return badReason('AD_UNAVAILABLE', 'ad-consumed');
       const expiresAt = Number(ad.expiresAtSeconds);
       if (now >= expiresAt) return bad('AD_EXPIRED');
       const pairId = sessionIdFor(address, self);
@@ -755,6 +1113,8 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
         const s: Session = { ...draft, id: sessionIdFor(address, self, requestId), requestId };
         const ready = readyToCommit(s, null, built.value.rumorId, Number(built.value.envelope.expiresAtSeconds));
         if (!ready.ok) return ready;
+        const listed = listingErrorForAd(address, adKey, author, ad.orderId, ready.value, null, draft);
+        if (!listed.ok) return listed;
         if (!admit(s, ready.value)) return bad('LIMIT_EXCEEDED');
         return { ok: true, value: sent(s, 'take-request', built.value, built.value.envelope.expiresAtSeconds) };
       } finally {
@@ -769,6 +1129,8 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       const s = live.value;
       if (!(termsBytes instanceof Uint8Array)) return bad('INVALID_INPUT');
       if (transition(s.state, 'terms-offer', 'seller') === null) return bad('OUT_OF_ORDER');
+      const listed = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, now!, null, s);
+      if (!listed.ok) return listed;
       const replay = replayError(s.pairId, null, now!, false); if (replay !== null) return bad(replay);
       if (termsBytes.byteLength === 0 || termsBytes.byteLength > MAX_OFFER_TERMS_BYTES) return bad('LIMIT_EXCEEDED');
       const copy = new Uint8Array(termsBytes);
@@ -784,6 +1146,8 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
         if (!built.ok) return built;
         const ready = readyToCommit(s, 'taken', built.value.rumorId, Number(built.value.envelope.expiresAtSeconds), checked.value.reviewed.acceptBeforeSeconds);
         if (!ready.ok) return ready;
+        const stillListed = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, ready.value, checked.value.hash, s);
+        if (!stillListed.ok) return stillListed;
         s.state = 'offered'; s.terms = { hash: checked.value.hash, bytes: copy, reviewed: checked.value.reviewed };
         return { ok: true, value: sent(s, 'terms-offer', built.value, built.value.envelope.expiresAtSeconds) };
       } finally { s.pins--; }
@@ -799,13 +1163,17 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       // The acceptance covers exactly the bytes that passed local review; anything else is refused before signing.
       if (!sameBytes(s.terms.bytes, termsBytes)) return bad('TERMS_MISMATCH');
       if (BigInt(s.terms.reviewed.acceptBeforeSeconds) <= BigInt(now!)) return bad('EXPIRED');
-      const replay = replayError(s.pairId, null, now!, false); if (replay !== null) return bad(replay);
       const { hash, reviewed } = s.terms;
+      const listed = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, now!, hash, s);
+      if (!listed.ok) return listed;
+      const replay = replayError(s.pairId, null, now!, false); if (replay !== null) return bad(replay);
       const built = await build(s, 'terms-accept', { revision: reviewed.revision }, hash, secret);
       if (closed) return bad('CLOSED');
       if (!built.ok) return built;
       const ready = readyToCommit(s, 'offered', built.value.rumorId, Number(built.value.envelope.expiresAtSeconds), reviewed.acceptBeforeSeconds);
       if (!ready.ok) return ready;
+      const stillListed = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, ready.value, hash, s);
+      if (!stillListed.ok) return stillListed;
       s.state = 'accepted';
       return { ok: true, value: sent(s, 'terms-accept', built.value, built.value.envelope.expiresAtSeconds) };
     },
@@ -816,19 +1184,32 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       const s = live.value;
       if (transition(s.state, 'terms-reject', 'buyer') === null || s.terms === null) return bad('OUT_OF_ORDER');
       const replay = replayError(s.pairId, null, now!, false); if (replay !== null) return bad(replay);
-      const built = await build(s, 'terms-reject', { reason }, s.terms.hash, secret);
-      if (closed) return bad('CLOSED');
-      if (!built.ok) return built;
-      const ready = readyToCommit(s, 'offered', built.value.rumorId, Number(built.value.envelope.expiresAtSeconds));
-      if (!ready.ok) return ready;
-      if (d1 !== null) {
-        // D1: the durable tombstone lands before the reject is reported sent; a later statement for these terms is refused.
-        const recorded = await tombstoneFor(s, ready.value); if (!recorded.ok) return recorded;
-        const still = readyToCommit(s, 'offered', built.value.rumorId, Number(built.value.envelope.expiresAtSeconds));
-        if (!still.ok) return still;
-      }
-      s.state = 'rejected';
-      return { ok: true, value: sent(s, 'terms-reject', built.value, built.value.envelope.expiresAtSeconds) };
+      const terms = s.terms;
+      s.pins++;
+      try {
+        const veto = await checkFundingVeto(s, terms);
+        if (!veto.ok) return veto;
+        const built = await build(s, 'terms-reject', { reason }, terms.hash, secret);
+        if (closed) return bad('CLOSED');
+        if (!built.ok) return built;
+        const ready = readyToCommit(s, 'offered', built.value.rumorId, Number(built.value.envelope.expiresAtSeconds));
+        if (!ready.ok) return ready;
+        if (s.terms !== terms) return bad('OUT_OF_ORDER');
+        const latched = fundedTerms.get(terms.hash);
+        if (latched !== undefined) return badReason('FUNDED_VETO', fundingReason(latched));
+        if (d1 !== null) {
+          // D1: the durable tombstone lands before the reject is reported sent; a later statement for these terms is refused.
+          const recorded = await tombstoneFor(s, ready.value); if (!recorded.ok) return recorded;
+          const still = readyToCommit(s, 'offered', built.value.rumorId, Number(built.value.envelope.expiresAtSeconds));
+          if (!still.ok) return still;
+          if (s.terms !== terms) return bad('OUT_OF_ORDER');
+          const latchedAfter = fundedTerms.get(terms.hash);
+          if (latchedAfter !== undefined) return badReason('FUNDED_VETO', fundingReason(latchedAfter));
+        }
+        s.state = 'rejected';
+        s.refusedOffer = null;
+        return { ok: true, value: sent(s, 'terms-reject', built.value, built.value.envelope.expiresAtSeconds) };
+      } finally { s.pins--; }
     },
 
     async cancel(sessionId, reason, secret) {
@@ -841,19 +1222,53 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       if (transition(s.state, 'cancel', s.role) === null) return bad('OUT_OF_ORDER');
       const replay = replayError(s.pairId, null, now, false); if (replay !== null) return bad(replay);
       const expectedState = s.state;
+      const cancelTerms = s.terms;
+      const refused = cancelTerms === null ? (s.refusedOffer ?? null) : null;
+      const cancelTermsHash = cancelTerms?.hash ?? refused?.hash ?? null;
       s.pins++;
       try {
-        const built = await build(s, 'cancel', { reason }, s.terms?.hash ?? null, secret);
+        if (cancelTerms !== null) {
+          const veto = await checkFundingVeto(s, cancelTerms);
+          if (!veto.ok) return veto;
+        } else if (refused !== null) {
+          if (refused.reviewed !== null) {
+            const veto = await checkFundingVeto(s, { hash: refused.hash, reviewed: refused.reviewed });
+            if (!veto.ok) return veto;
+          } else {
+            const latched = fundedTerms.get(refused.hash);
+            if (latched !== undefined) return badReason('FUNDED_VETO', fundingReason(latched));
+          }
+        }
+        const built = await build(s, 'cancel', { reason }, cancelTermsHash, secret);
         if (closed) return bad('CLOSED');
         if (!built.ok) return built;
         const ready = readyToCommit(s, expectedState, built.value.rumorId, Number(built.value.envelope.expiresAtSeconds));
         if (!ready.ok) return ready;
-        if (d1 !== null && s.terms !== null) {
-          const recorded = await tombstoneFor(s, ready.value); if (!recorded.ok) return recorded;
-          const still = readyToCommit(s, expectedState, built.value.rumorId, Number(built.value.envelope.expiresAtSeconds));
-          if (!still.ok) return still;
+        if (s.terms !== cancelTerms || (cancelTerms === null && (s.refusedOffer?.hash ?? null) !== (refused?.hash ?? null))) return bad('OUT_OF_ORDER');
+        if (cancelTermsHash !== null) {
+          const latched = fundedTerms.get(cancelTermsHash);
+          if (latched !== undefined) return badReason('FUNDED_VETO', fundingReason(latched));
+        }
+        if (d1 !== null) {
+          if (cancelTerms !== null) {
+            const recorded = await tombstoneFor(s, ready.value); if (!recorded.ok) return recorded;
+          } else if (refused !== null && refused.reviewed !== null && withinHorizon(refused.reviewed, ready.value)) {
+            // Unadmitted refused offers did not reserve a ledger slot; tolerate only LIMIT_EXCEEDED so buyer can still terminate seller's dangling take.
+            const recorded = await tombstoneTarget(s, { hash: refused.hash, reviewed: refused.reviewed }, ready.value, true);
+            if (!recorded.ok && recorded.code !== 'LIMIT_EXCEEDED') return recorded;
+          }
+          if (cancelTerms !== null || (refused !== null && refused.reviewed !== null)) {
+            const still = readyToCommit(s, expectedState, built.value.rumorId, Number(built.value.envelope.expiresAtSeconds));
+            if (!still.ok) return still;
+            if (s.terms !== cancelTerms || (cancelTerms === null && (s.refusedOffer?.hash ?? null) !== (refused?.hash ?? null))) return bad('OUT_OF_ORDER');
+            if (cancelTermsHash !== null) {
+              const latchedAfter = fundedTerms.get(cancelTermsHash);
+              if (latchedAfter !== undefined) return badReason('FUNDED_VETO', fundingReason(latchedAfter));
+            }
+          }
         }
         s.state = 'cancelled';
+        s.refusedOffer = null;
         return { ok: true, value: sent(s, 'cancel', built.value, built.value.envelope.expiresAtSeconds) };
       } finally { s.pins--; }
     },
@@ -863,12 +1278,15 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       const now = clock(); if (closed) return bad('CLOSED'); if (now === null) return bad('INVALID_INPUT');
       const s = sessions.get(sessionId); if (s === undefined) return bad('UNKNOWN_SESSION');
       if (!(termsBytes instanceof Uint8Array) || typeof notAfterSeconds !== 'string' || !UINT64_DECIMAL.test(notAfterSeconds) ||
-          BigInt(notAfterSeconds) > (1n << 64n) - 1n) return bad('INVALID_INPUT');
+          BigInt(notAfterSeconds) > U64_MAX) return bad('INVALID_INPUT');
       if (BigInt(notAfterSeconds) <= BigInt(now)) return bad('EXPIRED');
+      if (!notAfterWithinHorizon(notAfterSeconds, now)) return peerBad('LIMIT_EXCEEDED', 'accept-horizon');
       if (now >= s.adExpires) return bad('AD_EXPIRED');
       let reviewed: ReviewedEvmTerms, termsHash: string;
       if (s.role === 'seller') {
         if (s.state !== 'taken') return bad('OUT_OF_ORDER');
+        const listed = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, now, null, s);
+        if (!listed.ok) return listed;
         if (termsBytes.byteLength === 0 || termsBytes.byteLength > MAX_OFFER_TERMS_BYTES) return bad('LIMIT_EXCEEDED');
         const checked = await reviewForSession(s, new Uint8Array(termsBytes)); if (closed) return bad('CLOSED');
         if (!checked.ok) return checked;
@@ -876,6 +1294,8 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       } else {
         if (s.state !== 'offered' || s.terms === null) return bad('OUT_OF_ORDER');
         if (!sameBytes(s.terms.bytes, termsBytes)) return bad('TERMS_MISMATCH');
+        const listed = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, now, s.terms.hash, s);
+        if (!listed.ok) return listed;
         reviewed = s.terms.reviewed; termsHash = s.terms.hash;
       }
       if (!withinHorizon(reviewed, now)) return peerBad('LIMIT_EXCEEDED', 'accept-horizon');
@@ -892,6 +1312,10 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       if (!(termsBytes instanceof Uint8Array)) return bad('INVALID_INPUT');
       const wire = parsePeerAcceptanceWire(acceptance); if (wire === null) return bad('INVALID_INPUT');
       if (transition(s.state, 'terms-offer', 'seller') === null) return bad('OUT_OF_ORDER');
+      if (BigInt(wire.binding.notAfterSeconds) <= BigInt(now!)) return peerBad('EXPIRED');
+      if (!notAfterWithinHorizon(wire.binding.notAfterSeconds, now!)) return peerBad('LIMIT_EXCEEDED', 'accept-horizon');
+      const listed = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, now!, null, s);
+      if (!listed.ok) return listed;
       const replay = replayError(s.pairId, null, now!, false); if (replay !== null) return bad(replay);
       if (termsBytes.byteLength === 0 || termsBytes.byteLength > MAX_OFFER_TERMS_BYTES) return bad('LIMIT_EXCEEDED');
       const copy = new Uint8Array(termsBytes);
@@ -914,12 +1338,16 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
           const expires = Number(built.value.envelope.expiresAtSeconds);
           const ready = readyToCommit(s, 'taken', built.value.rumorId, expires, reviewed.acceptBeforeSeconds);
           if (!ready.ok) return ready;
+          const listedBeforeVerify = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, ready.value, hash, s);
+          if (!listedBeforeVerify.ok) return listedBeforeVerify;
           // The seller's own statement passes the same verification the buyer will run (account class at a fresh block,
           // both signatures, registry domain, deadlines including this envelope) before it is durably recorded.
           const verified = await verifyStatement(s, 'seller', wire, reviewed, hash, expires, ready.value); if (!verified.ok) return verified;
           const admitted = await admitStatement(verified.value, replayScope(s, reviewed, ready.value)); if (!admitted.ok) return admitted;
           const still = readyToCommit(s, 'taken', built.value.rumorId, expires, reviewed.acceptBeforeSeconds);
           if (!still.ok) return still;
+          const stillListed = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, still.value, hash, s);
+          if (!stillListed.ok) return stillListed;
           s.state = 'offered'; s.terms = { hash, bytes: copy, reviewed }; s.peer!.seller = Object.freeze({ wire, evidence: verified.value });
           s.history = { offer: Object.freeze({ type: 'terms-offer', admittedAtSeconds: still.value, wrap: built.value.selfWrap }), accept: null };
           return { ok: true, value: sent(s, 'terms-offer', built.value, built.value.envelope.expiresAtSeconds) };
@@ -936,8 +1364,13 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       if (transition(s.state, 'terms-accept', 'buyer') === null || s.terms === null) return bad('OUT_OF_ORDER');
       if (!sameBytes(s.terms.bytes, termsBytes)) return bad('TERMS_MISMATCH');
       if (BigInt(s.terms.reviewed.acceptBeforeSeconds) <= BigInt(now!)) return bad('EXPIRED');
-      const replay = replayError(s.pairId, null, now!, false); if (replay !== null) return bad(replay);
       const terms = s.terms, { hash, reviewed } = terms;
+      if (!withinHorizon(reviewed, now!)) return peerBad('LIMIT_EXCEEDED', 'accept-horizon');
+      if (BigInt(wire.binding.notAfterSeconds) <= BigInt(now!)) return peerBad('EXPIRED');
+      if (!notAfterWithinHorizon(wire.binding.notAfterSeconds, now!)) return peerBad('LIMIT_EXCEEDED', 'accept-horizon');
+      const listed = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, now!, hash, s);
+      if (!listed.ok) return listed;
+      const replay = replayError(s.pairId, null, now!, false); if (replay !== null) return bad(replay);
       const seller = s.peer!.seller;
       if (seller === null) return bad('OUT_OF_ORDER');
       if (!bindingMatches(s, 'buyer', wire, reviewed, hash)) return peerBad('UNAUTHORIZED');
@@ -954,10 +1387,14 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
         const expires = Number(built.value.envelope.expiresAtSeconds);
         const ready = readyToCommit(s, 'offered', built.value.rumorId, expires, reviewed.acceptBeforeSeconds);
         if (!ready.ok) return ready;
+        const listedBeforeVerify = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, ready.value, hash, s);
+        if (!listedBeforeVerify.ok) return listedBeforeVerify;
         const verified = await verifyStatement(s, 'buyer', wire, reviewed, hash, expires, ready.value); if (!verified.ok) return verified;
         const admitted = await admitStatement(verified.value, replayScope(s, reviewed, ready.value)); if (!admitted.ok) return admitted;
         const still = readyToCommit(s, 'offered', built.value.rumorId, expires, reviewed.acceptBeforeSeconds);
         if (!still.ok) return still;
+        const stillListed = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, still.value, hash, s);
+        if (!stillListed.ok) return stillListed;
         if (withdrawnLocally(s)) return peerBad('TOMBSTONED');
         s.state = 'accepted'; s.peer!.buyer = Object.freeze({ wire, evidence: verified.value });
         if (s.history) s.history.accept = Object.freeze({ type: 'terms-accept', admittedAtSeconds: still.value, wrap: built.value.selfWrap });
@@ -1036,18 +1473,31 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       if (env.recipient !== self) return bad('NOT_ADDRESSED');
       const expected = envelopeTags(env);
       if (rumor.tags.length !== expected.length || rumor.tags.some((tag, i) => tag.length !== 2 || tag[0] !== expected[i]![0] || tag[1] !== expected[i]![1])) return bad('MALFORMED');
-      // No downgrade: in D1 mode an offer or accept without its two wallet signatures is never processed.
-      if (d1 !== null && env.v === 1 && (env.type === 'terms-offer' || env.type === 'terms-accept')) return bad('DOWNGRADE');
-      const body = env.body as Readonly<Record<string, unknown>>;
-      const expires = Number(env.expiresAtSeconds);
-      if (rumor.created_at > now + MAX_FUTURE_SKEW_SECONDS) return bad('MALFORMED');
-      if (expires <= now) return bad('EXPIRED');
-      if (expires > now + MAX_MESSAGE_LIFETIME_SECONDS) return bad('MALFORMED');
 
       const address = parseAdAddress(env.ad)!;
       const seller = address.author;
       const from = env.sender;
       const iAmSeller = self === seller;
+      /** Remember the hash of an authenticated seller offer refused on this exact live buyer take so buyer cancel cleanly terminates the seller's offer. */
+      const recordRefusedOffer = (targetSession?: Session, reviewed: ReviewedEvmTerms | null = null): void => {
+        if (env.type !== 'terms-offer' || iAmSeller || from !== seller || env.termsHash === null) return;
+        const target = targetSession ?? sessions.get(sessionIdFor(env.ad, self, env.nonce));
+        if (target !== undefined && sessions.get(target.id) === target && target.role === 'buyer' && target.state === 'taken' && target.terms === null) {
+          target.refusedOffer = Object.freeze({ hash: env.termsHash, reviewed });
+        }
+      };
+
+      // No downgrade: in D1 mode an offer or accept without its two wallet signatures is never processed.
+      if (d1 !== null && env.v === 1 && (env.type === 'terms-offer' || env.type === 'terms-accept')) {
+        recordRefusedOffer();
+        return bad('DOWNGRADE');
+      }
+      const body = env.body as Readonly<Record<string, unknown>>;
+      const expires = Number(env.expiresAtSeconds);
+      if (rumor.created_at > now + MAX_FUTURE_SKEW_SECONDS) return bad('MALFORMED');
+      if (expires <= now) { recordRefusedOffer(); return bad('EXPIRED'); }
+      if (expires > now + MAX_MESSAGE_LIFETIME_SECONDS) { recordRefusedOffer(); return bad('MALFORMED'); }
+
       // Only the ad's seller key may offer; nobody else may impersonate the seller to a buyer.
       if (env.type === 'terms-offer' && from !== seller) return bad('NOT_SELLER');
       if (!iAmSeller && from !== seller) return bad('NOT_SELLER');
@@ -1064,8 +1514,10 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       if (env.type === 'take-request') {
         if (!iAmSeller || from === seller) return bad('NOT_SELLER');
         if (!canOpen(pairId, id, now)) return bad('OUT_OF_ORDER');
+        if (withdrawnListings.has(env.ad)) return badReason('AD_UNAVAILABLE', 'ad-withdrawn');
+        if (consumedListings.has(env.ad)) return badReason('AD_UNAVAILABLE', 'ad-consumed');
         const found = options.ads.revalidate(adBookKey(seller, address.orderId));
-        if (!found.ok) return bad(found.reason === 'expired' ? 'AD_EXPIRED' : 'AD_UNAVAILABLE');
+        if (!found.ok) return badRevalidate(found.reason);
         const { ad, author } = found.ad;
         if (author !== self || ad.maker !== self) return bad('NOT_SELLER');
         const adExpires = Number(ad.expiresAtSeconds);
@@ -1095,57 +1547,143 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
         let reviewed: ReviewedEvmTerms | null = null;
         let statement: PeerRecord | null = null;
         if (env.type === 'terms-offer') {
+          const listed = listingErrorForAd(session.ad, adBookKey(session.seller, session.orderId), session.seller, session.orderId, now, env.termsHash, session);
+          if (!listed.ok) { recordRefusedOffer(session); return listed; }
           const text = body.terms as string;
           let bytes: Uint8Array;
-          try { bytes = new TextEncoder().encode(text); } catch { return bad('MALFORMED'); }
+          try { bytes = new TextEncoder().encode(text); } catch { recordRefusedOffer(session); return bad('MALFORMED'); }
           const checked = await reviewForSession(session, bytes);
           if (closed) return bad('CLOSED');
-          if (!checked.ok) return checked;
-          if (checked.value.hash !== env.termsHash) return bad('HASH_MISMATCH');
+          if (!checked.ok) { recordRefusedOffer(session); return checked; }
+          if (checked.value.hash !== env.termsHash) { recordRefusedOffer(session); return bad('HASH_MISMATCH'); }
           const ready = readyToCommit(session, 'taken', rumor.id, expires, checked.value.reviewed.acceptBeforeSeconds);
-          if (!ready.ok) return ready;
+          if (!ready.ok) { recordRefusedOffer(session, checked.value.reviewed); return ready; }
+          const listedAtReady = listingErrorForAd(session.ad, adBookKey(session.seller, session.orderId), session.seller, session.orderId, ready.value, checked.value.hash, session);
+          if (!listedAtReady.ok) { recordRefusedOffer(session, checked.value.reviewed); return listedAtReady; }
           if (env.v === 2) {
-            const received = await receiveStatement(session, 'seller', env.body.acceptance, checked.value.reviewed, checked.value.hash, expires, ready.value);
-            if (!received.ok) return received;
-            const still = readyToCommit(session, 'taken', rumor.id, expires, checked.value.reviewed.acceptBeforeSeconds);
-            if (!still.ok) return still;
-            // A local cancel/reject started meanwhile: its tombstone wins and nothing is recorded as offered.
-            if (withdrawnLocally(session)) return peerBad('TOMBSTONED');
-            statement = received.value; session.peer!.seller = statement;
-            session.history = { offer: Object.freeze({ type: 'terms-offer', admittedAtSeconds: still.value, wrap: receivedWrap }), accept: null };
+            session.pendingOffer = Object.freeze({ hash: checked.value.hash, reviewed: checked.value.reviewed });
+            try {
+              const received = await receiveStatement(session, 'seller', env.body.acceptance, checked.value.reviewed, checked.value.hash, expires, ready.value);
+              if (!received.ok) { recordRefusedOffer(session, checked.value.reviewed); return received; }
+              const still = readyToCommit(session, 'taken', rumor.id, expires, checked.value.reviewed.acceptBeforeSeconds);
+              if (!still.ok) { recordRefusedOffer(session, checked.value.reviewed); return still; }
+              // A local cancel/reject started meanwhile: its tombstone wins and nothing is recorded as offered.
+              if (withdrawnLocally(session)) { recordRefusedOffer(session, checked.value.reviewed); return peerBad('TOMBSTONED'); }
+              const stillListed = listingErrorForAd(session.ad, adBookKey(session.seller, session.orderId), session.seller, session.orderId, still.value, checked.value.hash, session);
+              if (!stillListed.ok) { recordRefusedOffer(session, checked.value.reviewed); return stillListed; }
+              statement = received.value; session.peer!.seller = statement;
+              session.history = { offer: Object.freeze({ type: 'terms-offer', admittedAtSeconds: still.value, wrap: receivedWrap }), accept: null };
+            } finally {
+              if (session.pendingOffer?.hash === checked.value.hash) session.pendingOffer = null;
+            }
           }
           session.terms = { hash: checked.value.hash, bytes, reviewed: checked.value.reviewed };
+          session.refusedOffer = null;
           reviewed = checked.value.reviewed;
-        } else if (env.type === 'terms-accept' || env.type === 'terms-reject') {
+        } else if (env.type === 'terms-accept') {
           if (session.terms === null || env.termsHash !== session.terms.hash) return bad('HASH_MISMATCH');
-          if (env.type === 'terms-accept' && body.revision !== session.terms.reviewed.revision) return bad('REVISION_MISMATCH');
-          const acceptBefore = env.type === 'terms-accept' ? session.terms.reviewed.acceptBeforeSeconds : undefined;
+          if (body.revision !== session.terms.reviewed.revision) return bad('REVISION_MISMATCH');
+          const terms = session.terms;
+          const acceptBefore = terms.reviewed.acceptBeforeSeconds;
           const ready = readyToCommit(session, expectedState, rumor.id, expires, acceptBefore);
           if (!ready.ok) return ready;
-          if (env.v === 2 || (d1 !== null && env.type === 'terms-reject')) {
-            const terms = session.terms;
-            const done = env.v === 2
-              ? await receiveStatement(session, 'buyer', env.body.acceptance, terms.reviewed, terms.hash, expires, ready.value)
-              : await tombstoneFor(session, ready.value);
+          const listed = listingErrorForAd(session.ad, adBookKey(session.seller, session.orderId), session.seller, session.orderId, ready.value, terms.hash, session);
+          if (!listed.ok) return listed;
+          if (env.v === 2) {
+            const done = await receiveStatement(session, 'buyer', env.body.acceptance, terms.reviewed, terms.hash, expires, ready.value);
             if (!done.ok) return done;
             const still = readyToCommit(session, expectedState, rumor.id, expires, acceptBefore);
             if (!still.ok) return still;
             // A local cancel started while this acceptance was verified: its tombstone wins and nothing is accepted.
-            if (env.v === 2 && withdrawnLocally(session)) return peerBad('TOMBSTONED');
-            if (env.v === 2) {
-              statement = done.value as PeerRecord; session.peer!.buyer = statement;
-              if (session.history) session.history.accept = Object.freeze({ type: 'terms-accept', admittedAtSeconds: still.value, wrap: receivedWrap });
+            if (withdrawnLocally(session)) return peerBad('TOMBSTONED');
+            const stillListed = listingErrorForAd(session.ad, adBookKey(session.seller, session.orderId), session.seller, session.orderId, still.value, terms.hash, session);
+            if (!stillListed.ok) return stillListed;
+            statement = done.value; session.peer!.buyer = statement;
+            if (session.history) session.history.accept = Object.freeze({ type: 'terms-accept', admittedAtSeconds: still.value, wrap: receivedWrap });
+          }
+        } else if (env.type === 'terms-reject') {
+          if (session.terms === null || env.termsHash !== session.terms.hash) return bad('HASH_MISMATCH');
+          const terms = session.terms;
+          session.pins++;
+          try {
+            const veto = await checkFundingVeto(session, terms);
+            if (!veto.ok) return veto;
+            const ready = readyToCommit(session, expectedState, rumor.id, expires);
+            if (!ready.ok) return ready;
+            if (session.terms !== terms) return bad('OUT_OF_ORDER');
+            const latched = fundedTerms.get(terms.hash);
+            if (latched !== undefined) return badReason('FUNDED_VETO', fundingReason(latched));
+            if (d1 !== null) {
+              const recorded = await tombstoneFor(session, ready.value);
+              if (!recorded.ok) return recorded;
+              const still = readyToCommit(session, expectedState, rumor.id, expires);
+              if (!still.ok) return still;
+              if (session.terms !== terms) return bad('OUT_OF_ORDER');
+              const latchedAfter = fundedTerms.get(terms.hash);
+              if (latchedAfter !== undefined) return badReason('FUNDED_VETO', fundingReason(latchedAfter));
             }
-          }
+          } finally { session.pins--; }
+          session.refusedOffer = null;
         } else {
-          // Even on this exact request, a pre-offer cancellation cannot tombstone reviewed terms.
-          if (env.termsHash !== (session.terms?.hash ?? null)) return bad('HASH_MISMATCH');
-          const ready = readyToCommit(session, expectedState, rumor.id, expires); if (!ready.ok) return ready;
-          if (d1 !== null && session.terms !== null) {
-            // An authenticated cancel of reviewed terms is durably tombstoned before the session changes.
-            const recorded = await tombstoneFor(session, ready.value); if (!recorded.ok) return recorded;
-            const still = readyToCommit(session, expectedState, rumor.id, expires); if (!still.ok) return still;
-          }
+          // Request-bound cancel:
+          // - When reviewed terms exist on this session, termsHash MUST match (a crossing pre-offer null cancel still fails HASH_MISMATCH;
+          //   a buyer cancel of a refused/stale offer carries the refused offer's termsHash and matches cleanly).
+          // - When no terms are admitted on this session (taken), a buyer cancel must carry null, while an authenticated seller cancel
+          //   bound to this exact request may also carry the termsHash of an unreceived/refused/in-flight offer.
+          session.pins++;
+          try {
+            if (session.terms !== null) {
+              if (env.termsHash !== session.terms.hash) return bad('HASH_MISMATCH');
+              const terms = session.terms;
+              const veto = await checkFundingVeto(session, terms);
+              if (!veto.ok) return veto;
+              const ready = readyToCommit(session, expectedState, rumor.id, expires); if (!ready.ok) return ready;
+              if (session.terms !== terms) return bad('OUT_OF_ORDER');
+              const latched = fundedTerms.get(terms.hash);
+              if (latched !== undefined) return badReason('FUNDED_VETO', fundingReason(latched));
+              if (d1 !== null) {
+                // An authenticated cancel of reviewed terms is durably tombstoned before the session changes.
+                const recorded = await tombstoneFor(session, ready.value); if (!recorded.ok) return recorded;
+                const still = readyToCommit(session, expectedState, rumor.id, expires); if (!still.ok) return still;
+                if (session.terms !== terms) return bad('OUT_OF_ORDER');
+                const latchedAfter = fundedTerms.get(terms.hash);
+                if (latchedAfter !== undefined) return badReason('FUNDED_VETO', fundingReason(latchedAfter));
+              }
+            } else if (senderRole === 'buyer') {
+              if (env.termsHash !== null) return bad('HASH_MISMATCH');
+              const ready = readyToCommit(session, expectedState, rumor.id, expires); if (!ready.ok) return ready;
+            } else {
+              // Authenticated seller cancelling this exact request while buyer has not admitted an offer (lost/delayed/refused/in-flight offer).
+              if (env.termsHash !== null) {
+                const pendingMatch = session.pendingOffer?.hash === env.termsHash ? session.pendingOffer : null;
+                const refusedMatch = pendingMatch === null && session.refusedOffer?.hash === env.termsHash && session.refusedOffer.reviewed !== null
+                  ? { hash: env.termsHash, reviewed: session.refusedOffer.reviewed } : null;
+                const target = pendingMatch ?? refusedMatch;
+                if (target !== null) {
+                  const veto = await checkFundingVeto(session, target);
+                  if (!veto.ok) return veto;
+                } else {
+                  const latched = fundedTerms.get(env.termsHash);
+                  if (latched !== undefined) return badReason('FUNDED_VETO', fundingReason(latched));
+                }
+                const ready = readyToCommit(session, expectedState, rumor.id, expires); if (!ready.ok) return ready;
+                if (session.terms !== null) return bad('OUT_OF_ORDER');
+                const latchedNow = fundedTerms.get(env.termsHash);
+                if (latchedNow !== undefined) return badReason('FUNDED_VETO', fundingReason(latchedNow));
+                if (d1 !== null && target !== null && withinHorizon(target.reviewed, ready.value)) {
+                  const recorded = await tombstoneTarget(session, target, ready.value, true);
+                  if (!recorded.ok && (pendingMatch !== null || recorded.code !== 'LIMIT_EXCEEDED')) return recorded;
+                  const still = readyToCommit(session, expectedState, rumor.id, expires); if (!still.ok) return still;
+                  if (session.terms !== null) return bad('OUT_OF_ORDER');
+                  const latchedAfter = fundedTerms.get(env.termsHash);
+                  if (latchedAfter !== undefined) return badReason('FUNDED_VETO', fundingReason(latchedAfter));
+                }
+              } else {
+                const ready = readyToCommit(session, expectedState, rumor.id, expires); if (!ready.ok) return ready;
+              }
+            }
+          } finally { session.pins--; }
+          session.refusedOffer = null;
         }
 
         session.state = transition(session.state, env.type, senderRole)!;
@@ -1164,3 +1702,4 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
   };
   return Object.freeze(exchange);
 }
+

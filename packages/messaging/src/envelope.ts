@@ -12,12 +12,51 @@ export interface TextMessageV1 {
   /** Sender claim, not receipt chronology or chain time. */
   readonly createdAt: number; readonly body: string;
 }
-export interface MessageExpectation { readonly binding: TradeBinding; readonly sender: string; readonly recipient: string; }
+export interface MessageExpectation {
+  readonly binding: TradeBinding; readonly sender: string; readonly recipient: string;
+  /** Optional reference time in the same integer unit as message.createdAt (Unix seconds for NIP-17). */
+  readonly now?: number;
+  /** Optional maximum age (now - message.createdAt <= maxAge); requires now. Exceeding returns EXPIRED. */
+  readonly maxAge?: number;
+  /** Optional maximum future clock skew (message.createdAt - now <= maxFutureSkew); requires now. */
+  readonly maxFutureSkew?: number;
+}
 const codes = new WeakMap<object, CoreErrorCode>();
 export function stop(code: CoreErrorCode): never { const error = new Error('Messaging operation unavailable.'); codes.set(error, code); throw error; }
 export function errorCode(error: unknown): CoreErrorCode { return typeof error === 'object' && error !== null ? codes.get(error) ?? 'INVALID_INPUT' : 'INVALID_INPUT'; }
 export function failure<T = never>(code: CoreErrorCode): CoreResult<T> { return Object.freeze({ ok: false, error: createCoreError(code, { operationId: createOperationId(), readOnly: false }) }); }
 const key = (value: unknown): string => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) ? value : stop('INVALID_INPUT');
+const nonNegativeInt = (value: unknown): number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : stop('INVALID_INPUT');
+const EXPECTATION_REQUIRED = ['binding', 'sender', 'recipient'] as const;
+const EXPECTATION_OPTIONAL = ['now', 'maxAge', 'maxFutureSkew'] as const;
+function parseExpectation(input: unknown): {
+  readonly binding: TradeBinding; readonly sender: string; readonly recipient: string;
+  readonly now: number | undefined; readonly maxAge: number | undefined; readonly maxFutureSkew: number | undefined;
+} {
+  let raw: Record<string, unknown>;
+  try {
+    if (typeof input !== 'object' || input === null || Array.isArray(input)) return stop('INVALID_INPUT');
+    const prototype: unknown = Object.getPrototypeOf(input);
+    if (prototype !== Object.prototype && prototype !== null) return stop('INVALID_INPUT');
+    const own = Reflect.ownKeys(input);
+    const allowed: readonly string[] = [...EXPECTATION_REQUIRED, ...EXPECTATION_OPTIONAL];
+    if (own.some(name => typeof name !== 'string' || !allowed.includes(name))) return stop('INVALID_INPUT');
+    raw = Object.create(null) as Record<string, unknown>;
+    for (const name of own as string[]) {
+      const descriptor = Object.getOwnPropertyDescriptor(input, name);
+      if (!descriptor || !('value' in descriptor)) return stop('INVALID_INPUT');
+      raw[name] = descriptor.value;
+    }
+  } catch { return stop('INVALID_INPUT'); }
+  for (const required of EXPECTATION_REQUIRED) if (!(required in raw)) return stop('INVALID_INPUT');
+  const binding = parseTradeBinding(raw.binding), sender = key(raw.sender), recipient = key(raw.recipient);
+  if (sender === recipient) return stop('INVALID_INPUT');
+  const now = raw.now === undefined ? undefined : nonNegativeInt(raw.now);
+  const maxAge = raw.maxAge === undefined ? undefined : nonNegativeInt(raw.maxAge);
+  const maxFutureSkew = raw.maxFutureSkew === undefined ? undefined : nonNegativeInt(raw.maxFutureSkew);
+  if ((maxAge !== undefined || maxFutureSkew !== undefined) && now === undefined) return stop('INVALID_INPUT');
+  return { binding, sender, recipient, now, maxAge, maxFutureSkew };
+}
 export function copyBytes(input: unknown, maximum: number, minimum = 1): Uint8Array<ArrayBuffer> {
   try {
     if (!(input instanceof Uint8Array)) return stop('INVALID_INPUT');
@@ -61,8 +100,12 @@ export function decodeMessage(input: unknown, expected?: MessageExpectation): Co
     const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     const message = parseTextMessage(parseEventJson(text, MAX_MESSAGE_BYTES, 3));
     if (expected !== undefined) {
-      const raw = intentData(expected, ['binding', 'sender', 'recipient']);
-      if (!sameBinding(message.binding, parseTradeBinding(raw.binding)) || message.sender !== key(raw.sender) || message.recipient !== key(raw.recipient)) return failure('UNAUTHORIZED');
+      const check = parseExpectation(expected);
+      if (!sameBinding(message.binding, check.binding) || message.sender !== check.sender || message.recipient !== check.recipient) return failure('UNAUTHORIZED');
+      if (check.now !== undefined) {
+        if (check.maxAge !== undefined && check.now - message.createdAt > check.maxAge) return failure('EXPIRED');
+        if (check.maxFutureSkew !== undefined && message.createdAt - check.now > check.maxFutureSkew) return failure('INVALID_INPUT');
+      }
     }
     return { ok: true, value: message };
   } catch (error) { return failure(errorCode(error)); } finally { bytes?.fill(0); }

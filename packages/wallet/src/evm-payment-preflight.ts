@@ -94,12 +94,150 @@ function block(raw: unknown): Readonly<Block> {
   if (BigInt(timestamp) > (1n << 64n) - 1n) return stop('INTEGRITY_FAILURE');
   return Object.freeze({ number: quantity(field(raw, 'number')), hash: hash(field(raw, 'hash')), timestamp });
 }
+const abortedGetter = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
+const addEventListenerIntrinsic = EventTarget.prototype.addEventListener;
+const removeEventListenerIntrinsic = EventTarget.prototype.removeEventListener;
+const U64_MAX = (1n << 64n) - 1n;
+const CANONICAL_U64 = /^(0|[1-9][0-9]{0,19})$/;
 const hex = (value: string): string => `0x${BigInt(value).toString(16)}`;
 const sameBlock = (left: Block, right: Block): boolean => left.number === right.number && left.hash === right.hash && left.timestamp === right.timestamp;
 function runtimeHash(input: unknown): string {
   if (typeof input !== 'string' || input.length <= 2 || input.length > 2 + 2 * NATIVE_PAYMENT_PREFLIGHT_LIMITS.maxRuntimeBytes || !/^0x(?:[0-9a-fA-F]{2})+$/.test(input)) return stop('INTEGRITY_FAILURE');
+  // Defense-in-depth: immutable BasicEscrow bytecode never starts with EIP-3541 / EIP-7702 reserved 0xef prefix.
+  if (input.slice(0, 4).toLowerCase() === '0xef') return stop('INTEGRITY_FAILURE');
   const code = Uint8Array.from(input.slice(2).match(/../g)!, pair => parseInt(pair, 16));
   return Array.from(keccak256(code), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export type PaymentPreflightWindowState =
+  | 'payment-eligible'
+  | 'post-payment-deadline-before-escrow-expiry'
+  | 'escrow-expired-refund-eligible'
+  | 'blocked-unfunded'
+  | 'blocked-mismatch'
+  | 'blocked-stale';
+
+export interface ClassifyPaymentPreflightOptions {
+  /** Optional device clock (canonical u64 seconds). Only tightens buyer payment cutoff; never relaxes or changes on-chain expiry. */
+  readonly deviceTimeSeconds?: string | null;
+  /** Optional safety buffer in seconds (>= NATIVE_PAYMENT_PREFLIGHT_LIMITS.paymentBufferSeconds). */
+  readonly paymentBufferSeconds?: number;
+}
+
+export interface PaymentPreflightWindowClassification {
+  readonly state: PaymentPreflightWindowState;
+  readonly binding: TradeBinding;
+  readonly termsHash: string;
+  readonly checkedChainTime: string;
+  readonly effectivePaymentClock: string;
+  readonly expiry: string;
+  readonly chainRemainingSeconds: string;
+  readonly buyerMayInitiatePayment: boolean;
+  readonly sellerMayReleaseBeforeExpiry: boolean;
+  readonly refundEligibleOnChain: boolean;
+  readonly establishesFiatReceipt: false;
+  readonly establishesIrreversibility: false;
+  readonly grantsArbitrationAuthority: false;
+  readonly economicPreparationAllowed: false;
+}
+
+/**
+ * Classifies a `NativePaymentPreflight` observation into manual-settlement deadline eligibility states.
+ * Never claims fiat receipt, irreversibility, arbitration authority, or wallet spending authorization.
+ */
+export function classifyPaymentPreflightWindow(
+  preflight: NativePaymentPreflight,
+  options?: ClassifyPaymentPreflightOptions,
+): CoreResult<Readonly<PaymentPreflightWindowClassification>> {
+  try {
+    if (field(preflight, 'evidence') !== 'native-rpc' || field(preflight, 'economicPreparationAllowed') !== false) {
+      return failed('INVALID_INPUT');
+    }
+    const binding = parseTradeBinding(field(preflight, 'binding'));
+    if (binding.chain !== 'evm') return failed('UNSUPPORTED_PROVIDER');
+    const termsHash = text(field(preflight, 'termsHash'), DIGEST);
+    if (termsHash !== binding.tradeId) return failed('INVALID_INPUT');
+    text(field(preflight, 'finalizedAnchor'), HASH);
+    text(field(preflight, 'chainTimeAnchor'), HASH);
+    const checkedChainTimeStr = text(field(preflight, 'checkedChainTime'), CANONICAL_U64);
+    const expiryStr = text(field(preflight, 'expiry'), CANONICAL_U64);
+    const checkedChainTime = BigInt(checkedChainTimeStr);
+    const expiry = BigInt(expiryStr);
+    if (checkedChainTime > U64_MAX || expiry > U64_MAX || expiry === 0n) return failed('INVALID_INPUT');
+    const remainingRaw = field(preflight, 'remainingSeconds');
+    if (typeof remainingRaw !== 'string' || !/^-?(0|[1-9][0-9]{0,20})$/.test(remainingRaw)) return failed('INVALID_INPUT');
+    const expectedRemaining = expiry - checkedChainTime;
+    if (BigInt(remainingRaw) !== expectedRemaining) return failed('INTEGRITY_FAILURE');
+
+    const decision = field(preflight, 'decision');
+    const reason = field(preflight, 'reason');
+    if ((decision !== 'allow-guidance' && decision !== 'block') ||
+        (reason !== 'ok' && reason !== 'unfunded' && reason !== 'stale' && reason !== 'mismatch' && reason !== 'near-expiry') ||
+        (decision === 'allow-guidance') !== (reason === 'ok')) {
+      return failed('INVALID_INPUT');
+    }
+
+    let deviceTime: bigint | null = null;
+    let bufferSeconds = BigInt(NATIVE_PAYMENT_PREFLIGHT_LIMITS.paymentBufferSeconds);
+    if (options !== undefined) {
+      if (typeof options !== 'object' || options === null || Array.isArray(options)) return failed('INVALID_INPUT');
+      const proto = Object.getPrototypeOf(options);
+      if (proto !== Object.prototype && proto !== null) return failed('INVALID_INPUT');
+      const keys = Reflect.ownKeys(options);
+      if (keys.some(key => key !== 'deviceTimeSeconds' && key !== 'paymentBufferSeconds')) return failed('INVALID_INPUT');
+      if (Object.hasOwn(options, 'deviceTimeSeconds')) {
+        const dt = field(options, 'deviceTimeSeconds');
+        if (dt !== null && dt !== undefined) {
+          const dtStr = text(dt, CANONICAL_U64);
+          const parsed = BigInt(dtStr);
+          if (parsed > U64_MAX) return failed('INVALID_INPUT');
+          deviceTime = parsed;
+        }
+      }
+      if (Object.hasOwn(options, 'paymentBufferSeconds')) {
+        const buf = field(options, 'paymentBufferSeconds');
+        if (buf !== undefined) {
+          if (typeof buf !== 'number' || !Number.isSafeInteger(buf) || buf < NATIVE_PAYMENT_PREFLIGHT_LIMITS.paymentBufferSeconds || buf > 604_800) {
+            return failed('INVALID_INPUT');
+          }
+          bufferSeconds = BigInt(buf);
+        }
+      }
+    }
+
+    const effectivePaymentClock = deviceTime !== null && deviceTime > checkedChainTime ? deviceTime : checkedChainTime;
+    const effectiveRemaining = expiry - effectivePaymentClock;
+
+    let state: PaymentPreflightWindowState;
+    if (reason === 'unfunded') state = 'blocked-unfunded';
+    else if (reason === 'mismatch') state = 'blocked-mismatch';
+    else if (reason === 'stale') state = 'blocked-stale';
+    else if (expectedRemaining <= 0n) state = 'escrow-expired-refund-eligible';
+    else if (reason === 'near-expiry' || effectiveRemaining <= bufferSeconds) state = 'post-payment-deadline-before-escrow-expiry';
+    else state = 'payment-eligible';
+
+    return Object.freeze({
+      ok: true,
+      value: Object.freeze({
+        state,
+        binding,
+        termsHash,
+        checkedChainTime: checkedChainTime.toString(),
+        effectivePaymentClock: effectivePaymentClock.toString(),
+        expiry: expiry.toString(),
+        chainRemainingSeconds: expectedRemaining.toString(),
+        buyerMayInitiatePayment: state === 'payment-eligible',
+        sellerMayReleaseBeforeExpiry: state === 'payment-eligible' || state === 'post-payment-deadline-before-escrow-expiry',
+        refundEligibleOnChain: state === 'escrow-expired-refund-eligible',
+        establishesFiatReceipt: false as const,
+        establishesIrreversibility: false as const,
+        grantsArbitrationAuthority: false as const,
+        economicPreparationAllowed: false as const,
+      }),
+    });
+  } catch (error) {
+    return failed(classify(error, 'INVALID_INPUT'));
+  }
 }
 
 export function createEvmPaymentPreflight(options: EvmPaymentPreflightOptions): CoreResult<EvmPaymentPreflight> {
@@ -107,7 +245,9 @@ export function createEvmPaymentPreflight(options: EvmPaymentPreflightOptions): 
     const binding = parseTradeBinding(options.binding), terms = snapshotEvmTerms(options.terms);
     if (binding.chain !== 'evm') return failed('UNSUPPORTED_PROVIDER');
     if (binding.networkId !== terms.networkId || binding.deploymentId !== terms.deploymentId) return failed('INVALID_INPUT');
-    const network = options.registry.network(binding.networkId), deployment = options.registry.deployment(binding.networkId, binding.deploymentId);
+    const registry = options.registry;
+    if (typeof registry?.network !== 'function' || typeof registry?.deployment !== 'function') return failed('INVALID_INPUT');
+    const network = registry.network(binding.networkId), deployment = registry.deployment(binding.networkId, binding.deploymentId);
     if (network === null || deployment === null) return failed('UNSUPPORTED_PROVIDER');
     if (field(network, 'id') !== binding.networkId || field(deployment, 'id') !== binding.deploymentId || field(network, 'chain') !== 'evm' ||
         field(field(network, 'finality'), 'kind') !== 'evm-finalized-tag' || field(deployment, 'protocolVersion') !== 1) return failed('UNSUPPORTED_PROVIDER');
@@ -136,16 +276,41 @@ export function createEvmPaymentPreflight(options: EvmPaymentPreflightOptions): 
     };
     const stale = (): boolean => { const now = clock(); return now < startedAt || now - startedAt >= NATIVE_PAYMENT_PREFLIGHT_LIMITS.freshnessMs; };
     const freezeStale = (value: Readonly<NativePaymentPreflight>): Readonly<NativePaymentPreflight> => Object.freeze({ ...value, decision: 'block', reason: 'stale' });
+    const verifyRegistryStillMatches = (): void => {
+      let currentNetwork: NetworkV1 | null, currentDeployment: DeploymentV1 | null;
+      try {
+        currentNetwork = registry.network(binding.networkId);
+        currentDeployment = registry.deployment(binding.networkId, binding.deploymentId);
+      } catch { return stop('CONFLICT'); }
+      if (currentNetwork === null || currentDeployment === null) return stop('CONFLICT');
+      try {
+        const curRuntime = field(currentDeployment, 'runtime');
+        if (field(currentNetwork, 'chainIdentity') !== chainId || field(currentNetwork, 'genesisHash') !== genesis ||
+            field(currentDeployment, 'address') !== escrow || field(curRuntime, 'upgradeable') !== false ||
+            field(curRuntime, 'keccak256') !== codeDigest) {
+          return stop('CONFLICT');
+        }
+      } catch { return stop('CONFLICT'); }
+    };
     const adapter: EvmPaymentPreflight = {
       async read(external) {
         if (disposed) return failed('LOCKED');
-        if (external?.aborted) return failed('CANCELLED');
+        let externalAborted = false;
+        if (external !== undefined) {
+          try { externalAborted = Boolean(abortedGetter.call(external)); } catch { return failed('INVALID_INPUT'); }
+        }
+        if (externalAborted) return failed('CANCELLED');
         if (active) return failed('CONFLICT');
-        const controller = new AbortController(), epoch = generation; active = controller; last = undefined;
+        const controller = new AbortController(), epoch = generation;
         let stopReason: CoreErrorCode = 'CANCELLED', readingStarted = false;
         const abort = (): void => controller.abort();
-        external?.addEventListener('abort', abort, { once: true });
-        if (external?.aborted) abort();
+        if (external !== undefined) {
+          try {
+            addEventListenerIntrinsic.call(external, 'abort', abort, { once: true });
+            if (abortedGetter.call(external)) abort();
+          } catch { return failed('INVALID_INPUT'); }
+        }
+        active = controller; last = undefined;
         const timer = setTimeout(() => { stopReason = 'TIMEOUT'; controller.abort(); }, timeout);
         const guard = (): void => {
           if (disposed) return stop('LOCKED');
@@ -188,6 +353,7 @@ export function createEvmPaymentPreflight(options: EvmPaymentPreflightOptions): 
             const finalGenesis = block(await call('eth_getBlockByNumber', ['0x0', false]));
             if (!sameBlock(initialGenesis, finalGenesis)) return stop('WRONG_CHAIN');
             if (!sameBlock(latest, block(await call('eth_getBlockByNumber', [hex(latest.number), false])))) return stop('INTEGRITY_FAILURE');
+            verifyRegistryStillMatches();
             const remaining = BigInt(terms.escrowExpirySeconds) - BigInt(latest.timestamp);
             const reason: NativePaymentPreflight['reason'] = trade.state !== 'funded' || latestTrade.state !== 'funded' ? 'unfunded' :
               !tradeMatchesTerms(trade, terms) || !tradeMatchesTerms(latestTrade, terms) ? 'mismatch' :
@@ -198,7 +364,11 @@ export function createEvmPaymentPreflight(options: EvmPaymentPreflightOptions): 
               remainingSeconds: remaining.toString(), decision: reason === 'ok' ? 'allow-guidance' : 'block', reason });
             return { ok: true, value: last };
           } catch (error) { return failed(classify(error, 'UNAVAILABLE')); }
-          finally { clearTimeout(timer); external?.removeEventListener('abort', abort); if (active === controller) active = undefined; }
+          finally {
+            clearTimeout(timer);
+            if (external !== undefined) { try { removeEventListenerIntrinsic.call(external, 'abort', abort); } catch { /* ignore */ } }
+            if (active === controller) active = undefined;
+          }
         };
         const stopped = new Promise<CoreResult<never>>(resolve => {
           const finish = (): void => resolve(failed(disposed ? 'LOCKED' : stopReason));
@@ -219,3 +389,4 @@ export function createEvmPaymentPreflight(options: EvmPaymentPreflightOptions): 
     return { ok: true, value: Object.freeze(adapter) };
   } catch (error) { return failed(classify(error, 'INVALID_INPUT')); }
 }
+
