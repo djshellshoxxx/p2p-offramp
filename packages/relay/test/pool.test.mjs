@@ -404,7 +404,7 @@ test('publish: missing OK over an owned loopback WebSocket settles unknown witho
 test('relay data is discovery-only: the package imports no authority, chain, wallet or escrow module and ad outputs are labelled', () => {
   const dir = new URL('../src/', import.meta.url);
   const facade = readFileSync(new URL('../index.ts', import.meta.url), 'utf8');
-  assert.deepEqual([...facade.matchAll(/from\s+['\"]\.\/src\/([^'\"]+)['\"]/g)].map(match => match[1]).sort(), ['ad.ts', 'nip01.ts', 'pool.ts'], 'only the canonical injected-crypto relay profile is public');
+  assert.deepEqual([...facade.matchAll(/from\s+['\"]\.\/src\/([^'\"]+)['\"]/g)].map(match => match[1]).sort(), ['ad.ts', 'multi-relay.ts', 'nip01.ts', 'pool.ts', 'retransmit.ts'], 'only the canonical injected-crypto relay profile is public');
   const localDependencies = {
     'advertisement.ts': new Set(['../../schemas/index.ts', '@noble/curves/secp256k1.js', '@noble/hashes/sha2.js']),
     'local-pool.ts': new Set(['../../schemas/index.ts']),

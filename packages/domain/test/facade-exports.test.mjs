@@ -146,81 +146,12 @@ test('packages/storage/index.ts re-exports recovery-slot single-flight coordinat
   assert.equal(storageIndex.isRecoverySlotHeld(), false);
 });
 
-test('packages/chain-solana/localnet.ts re-exports SPL funding, review, recovery, and peer-port preparation APIs', () => {
-  const expectedFunctions = [
-    // spl-funding-source.ts
-    'assessSplFundingSource',
-    // spl-funding-contract.ts
-    'hashSplFundingProposalBytes',
-    'deriveSplTradeAddresses',
-    'createSplFundingProposal',
-    'parseSplFundingProposal',
-    'parseSplFundingProposalBytes',
-    'encodeSplFundingProposal',
-    'verifySplFundingProposalForTrade',
-    'verifySplDerivations',
-    'checkSplBlockhashValidity',
-    'assertSplBlockhashValid',
-    'verifyPreparedSplTransaction',
-    // spl-funding-review.ts
-    'formatSplBaseUnits',
-    'decodeFundSplMessage',
-    'decodeUnsignedFundSplTransaction',
-    'splMintObservationFromRaw',
-    'splSourceObservationFromAccount',
-    'projectSplFundingReview',
-    // spl-recovery.ts
-    'createSplRecoveryDocument',
-    'parseSplRecoveryDocument',
-    'parseSplRecoveryDocumentBytes',
-    'encodeSplRecoveryDocument',
-    'splRecoveryRegistry',
-    'splRecoveryBinding',
-    'bindSplRecoveryTrade',
-    'toBaseRecoveryDocument',
-    'fromBaseRecoveryDocument',
-    'verifyOriginalRecipientAta',
-    'verifySplRecoveryPayoutMessage',
-    'classifySplRecoveryIntent',
-    'assessSplJournalCompatibility',
-    // peer-port-contract.ts
-    'isSolanaPeerVerifiedEvidence',
-    'parseSolanaPeerAcceptanceWire',
-    'parseSolanaPeerEnvelope',
-    'encodeSolanaPeerEnvelope',
-    'verifySolanaPeerEnvelope',
-    'createSolanaPeerAcceptancePorts',
-    'solanaPeerRoleLabel',
-    'summarizeSolanaPeerAcceptanceStatus',
-  ];
-  for (const name of expectedFunctions) {
-    assert.equal(typeof solanaLocalnet[name], 'function', `solanaLocalnet.${name}`);
-  }
-  const expectedConstants = [
-    'SOLANA_SPL_FUNDING_PROPOSAL_FORMAT',
-    'SOLANA_SPL_PROPOSAL_HASH_DOMAIN',
-    'SOLANA_SPL_PROPOSAL_VERSION',
-    'MAX_SOLANA_SPL_PROPOSAL_BYTES',
-    'SOLANA_SPL_RECOVERY_FORMAT',
-    'SOLANA_SPL_RECOVERY_VERSION',
-    'MAX_SPL_RECOVERY_DOCUMENT_BYTES',
-    'SOLANA_PEER_ENVELOPE_FORMAT',
-    'SOLANA_PEER_ENVELOPE_VERSION',
-    'SOLANA_PEER_SIGNATURE_BYTES',
-    'MAX_SOLANA_PEER_ENVELOPE_BYTES',
-    'MAX_SOLANA_OFFER_TERMS_BYTES',
-    'MAX_SOLANA_MESSAGE_LIFETIME_SECONDS',
-    'SOLANA_PEER_ACCEPT_HORIZON_SECONDS',
-    'SOLANA_BOTH_VERIFIED_LABEL',
-  ];
-  for (const name of expectedConstants) {
-    assert.notEqual(solanaLocalnet[name], undefined, `solanaLocalnet.${name}`);
-  }
-
-  // Functional facade smoke checks (read-only/pure)
-  assert.equal(solanaLocalnet.formatSplBaseUnits('1234567', 6), '1.234567');
-  assert.equal(solanaLocalnet.assessSplFundingSource(null, null).ok, false);
-  assert.equal(solanaLocalnet.parseSplFundingProposal(null).ok, false);
-  assert.equal(solanaLocalnet.parseSolanaPeerEnvelope('not-json').ok, false);
-  assert.equal(solanaLocalnet.isSolanaPeerVerifiedEvidence({}), false);
+test('packages/chain-solana/localnet.ts preserves pinned D5 native recovery facade surface (SPL stays unwired pending owner D5 gate)', () => {
+  assert.deepEqual(Object.keys(solanaLocalnet).sort(), [
+    'SOLANA_RECOVERY_FORMAT', 'SolanaChainReader', 'SolanaVaultJournal', 'bindRecoveryTrade', 'buildRecoveryMessage',
+    'createRecoveryDocument', 'createSolanaEscrowClient', 'decodeBase64', 'encodeBase64', 'isSolanaSendRpc',
+    'parseRecoveryDocument', 'projectNativeFundingReview', 'readTrustedSnapshot', 'recoveryBinding', 'recoveryExits',
+    'recoveryRegistry', 'solanaPayoutBlock', 'unsignedTransaction',
+  ]);
+  assert.ok(!('assessSplFundingSource' in solanaLocalnet), 'SPL funding assessor must remain unwired until owner D5 approval');
 });

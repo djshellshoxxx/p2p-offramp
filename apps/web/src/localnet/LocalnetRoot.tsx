@@ -22,6 +22,7 @@ import { SettlementReceipt } from './SettlementReceipt.tsx';
 import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
 import { LocalnetAssetsContext, LocalnetReviewReading, LocalnetTradeFacts } from './LocalnetTradeFacts.tsx';
 import { LocalnetWalletPicker } from './LocalnetWalletPicker.tsx';
+import { LocalnetEvidencePanel } from './LocalnetEvidencePanel.tsx';
 import {
   buildRepublishDraft,
   filterLocalnetAds,
@@ -502,7 +503,7 @@ function ReviewActions({ review, busy, expired, send }: { review: LocalnetReview
 
 // `status`, `facts` and `notes` come from the caller so this function stays free of module references (see localnet-resumption-ui.test.mjs).
 // `facts` and `notes` are render functions because the tests that execute TradeList do not define the components they render.
-function Trade({ trade, busy, send, status, facts, notes }: { trade: LocalnetTradeView; busy: boolean; send: Send; status?: ReactNode; facts?: () => ReactNode; notes?: () => ReactNode }) {
+function Trade({ trade, busy, send, status, facts, notes, evidence }: { trade: LocalnetTradeView; busy: boolean; send: Send; status?: ReactNode; facts?: () => ReactNode; notes?: () => ReactNode; evidence?: () => ReactNode }) {
   const [fiatReceived, setFiatReceived] = useState(false), [text, setText] = useState('');
   const [checkedApproval, setCheckedApproval] = useState<string | null>(null);
   const recovered = trade.intents.find(intent => intent.id === checkedApproval && intent.action === 'approve' && intent.hash);
@@ -608,6 +609,7 @@ function Trade({ trade, busy, send, status, facts, notes }: { trade: LocalnetTra
         <div className="actions"><button disabled={busy || !!trade.chatRefusal || !text.trim()} type="submit">Send encrypted message</button></div>
       </form>
     </>}
+    {evidence?.()}
     {trade.canArchive && <ArchiveTrade key={`archive:${trade.id}`} tradeId={trade.id} settled={trade.chainState !== 'absent'} busy={busy} send={send} />}
   </article>;
 }
@@ -890,7 +892,7 @@ function TradeList({ snapshot, busy, send, now }: { snapshot: LocalnetSnapshot; 
     {snapshot.trades.length > 0 && filtered.trades.length === 0 && <p className="notice" role="status" data-testid="trades-filter-empty">
       No trades match the current filter. Clear the search or select All ({filtered.total}) to see all saved trades.
     </p>}
-    {filtered.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} facts={() => <LocalnetTradeFacts trade={trade} />} notes={() => <TradeNotes trade={trade} />} status={
+    {filtered.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} facts={() => <LocalnetTradeFacts trade={trade} />} notes={() => <TradeNotes trade={trade} />} evidence={() => <LocalnetEvidencePanel trade={trade} />} status={
       <LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now}
         renderReceipt={() => <SettlementReceipt trade={trade} busy={busy}
           check={hash => { void send({ type: 'receipt.check', tradeId: trade.id, hash }); }} />} />
