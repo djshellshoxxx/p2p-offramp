@@ -55,7 +55,7 @@ Authoritative reference docs (only open when relevant to the task):
 | **D5** | Accepted Opt A | Immutable Anchor escrow; native SOL + original SPL only (Token-2022/wSOL refused); state-only release/refund + separate payout; "funded" at `finalized` only. |
 | **D6** | Accepted Opt B | `P2POFFRAMP:1:` + RFC 8785 canonical JSON + RFC 9285 base45; no secrets; unverified invites shown as unauthenticated. |
 | **D7** | Accepted | 9 optional reference packages isolated outside core builds unless explicitly gated. |
-| **D8** | Accepted Tiered | Tier A (CI/tests/docs) & Tier B (non-custody): green CI + independent review (0 High/Med). Tier C (custody/crypto/contracts/trust): written owner approval. |
+| **D8** | Accepted Tiered | Tier A (CI/tests/docs) & Tier B (non-custody): green CI + independent review (0 open High/Med). Tier B additionally requires one automated review pass (CodeRabbit or Qodo), with findings answered in the PR. Tier C (custody/crypto/contracts/trust): written owner approval. |
 | **D9** | Accepted Opt A | `sendMarkedAt` monotonic in `markSending` CAS; legacy records treated as possibly sent; never auto-resend. |
 
 ## 5. Verification Commands & Environment

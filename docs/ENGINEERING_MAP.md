@@ -93,7 +93,7 @@ Enforced by `scripts/lib/optional-packages.mjs` + `check-import-boundaries.mjs`:
 | **D5** | Accepted Opt A | Immutable Anchor program; native SOL + original SPL only (Token-2022/wSOL refused); state-only release/refund + separate payout; "funded" at `finalized`; localnet only. |
 | **D6** | Accepted Opt B | `P2POFFRAMP:1:` + RFC 8785 JSON + RFC 9285 base45; no secrets; unsigned/unverified invites labeled unauthenticated (signing profile open). |
 | **D7** | Accepted | 9 optional packages isolated via `optional-packages.mjs`; barred from core builds without gate. |
-| **D8** | Accepted Tiered | **Tier A** (CI/tests/docs) & **Tier B** (non-custody): green CI + review (0 High/Med). **Tier C** (contracts, signing/EIP-712, terms, vault crypto, recovery, registry trust, release verify): written owner approval. |
+| **D8** | Accepted Tiered | **Tier A** (CI/tests/docs) & **Tier B** (non-custody): green CI + independent review (0 open High/Med). Tier B additionally requires one automated review pass (CodeRabbit or Qodo), with findings answered in the PR. **Tier C** (contracts, signing/EIP-712, terms, vault crypto, recovery, registry trust, release verify): written owner approval. |
 | **D9** | Accepted Opt A | `sendMarkedAt` written in `markSending` CAS before send, never cleared; legacy records treated as possibly sent; never auto-resend. |
 
 ## 6. Module-to-Test Matrix
