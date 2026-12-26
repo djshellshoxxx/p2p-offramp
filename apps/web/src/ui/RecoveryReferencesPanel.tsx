@@ -3,7 +3,13 @@ import { MAX_RECOVERY_REFERENCE_EXPORT_BYTES, type RuntimeRecoveryReferences } f
 import type { AppServices, RuntimeErrorCode } from '../app-services.ts';
 import { errorMessage } from './routes.ts';
 import { recoveryReferenceMessages as m } from './recovery-reference-messages.ts';
+import { OfflineRecoveryVerifierPanel } from './OfflineRecoveryVerifierPanel.tsx';
 const noSubscribe = () => () => {}, noScope = () => 0, locked = Object.freeze({ state: 'locked' as const }), lockedSnapshot = () => locked;
+const copyMessages = Object.freeze({
+  button: 'Copy previewed JSON',
+  copied: 'Copied previewed recovery references to clipboard.',
+  manual: 'Clipboard access is unavailable. Select and copy the exact JSON text above.',
+});
 interface Preview { readonly bytes: Uint8Array; readonly text: string; readonly revision: number; readonly offset: number; }
 function download(bytes: Uint8Array) {
   const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'application/json' })), anchor = document.createElement('a');
@@ -16,8 +22,10 @@ export function RecoveryReferencesPanel({ services }: { readonly services: AppSe
   const [loaded, setLoaded] = useState<{ readonly scope: number; readonly value: RuntimeRecoveryReferences } | null>(null);
   const [selected, setSelected] = useState<readonly number[]>([]), [consent, setConsent] = useState(false), [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false), [error, setError] = useState<RuntimeErrorCode | null>(null), [notice, setNotice] = useState<'downloaded' | null>(null);
+  const [copyNotice, setCopyNotice] = useState<'copied' | 'manual' | null>(null);
   const request = useRef<AbortController | null>(null), sequence = useRef(0), retainedPreview = useRef<Preview | null>(null);
   const previewHeading = useRef<HTMLHeadingElement>(null);
+  const previewTextarea = useRef<HTMLTextAreaElement>(null);
   useLayoutEffect(() => {
     if (preview) previewHeading.current?.focus();
   }, [preview]);
@@ -31,7 +39,7 @@ export function RecoveryReferencesPanel({ services }: { readonly services: AppSe
     }
     pageTrigger.current = null;
   }, [page]);
-  function discardPreview() { retainedPreview.current?.bytes.fill(0); retainedPreview.current = null; setPreview(null); }
+  function discardPreview() { retainedPreview.current?.bytes.fill(0); retainedPreview.current = null; setPreview(null); setCopyNotice(null); }
   useLayoutEffect(() => {
     request.current?.abort(); sequence.current++; setLoaded(null); setSelected([]); setConsent(false); discardPreview(); setError(null); setNotice(null); setBusy(false);
   }, [scope, services]);
@@ -61,7 +69,7 @@ export function RecoveryReferencesPanel({ services }: { readonly services: AppSe
   async function savePreview() {
     if (!services || !page || !preview || busy || !consent) return;
     const captured = services.selectionScope(), token = ++sequence.current, controller = new AbortController(), saved = preview;
-    request.current = controller; setBusy(true); setNotice(null); setError(null);
+    request.current = controller; setBusy(true); setNotice(null); setCopyNotice(null); setError(null);
     try {
       // The same revision must still be durable just before download; never export a mixed-page/profile result.
       const fresh = await services.listRecoveryReferences(saved.offset, saved.revision, controller.signal);
@@ -73,7 +81,37 @@ export function RecoveryReferencesPanel({ services }: { readonly services: AppSe
     } catch { if (isCurrent(token, captured, controller)) { discardPreview(); setError('PROTOCOL_ERROR'); } }
     finally { if (isCurrent(token, captured, controller)) setBusy(false); if (request.current === controller) request.current = null; }
   }
-  return <section className="panel" aria-labelledby="recovery-references-title">
+  async function copyPreview() {
+    if (!services || !page || !preview || busy || !consent) return;
+    const captured = services.selectionScope(), token = ++sequence.current, controller = new AbortController(), saved = preview;
+    request.current = controller; setBusy(true); setNotice(null); setCopyNotice(null); setError(null);
+    try {
+      // Re-verify the durable revision before copying so retired profiles or stale previews can never be copied.
+      const fresh = await services.listRecoveryReferences(saved.offset, saved.revision, controller.signal);
+      if (!isCurrent(token, captured, controller) || retainedPreview.current !== saved) return;
+      if (!fresh.ok || JSON.stringify(fresh.value) !== JSON.stringify(page)) {
+        setLoaded(null); discardPreview(); setError(fresh.ok ? 'PROTOCOL_ERROR' : fresh.error.code); return;
+      }
+      let copied = false;
+      try {
+        const nav = typeof navigator !== 'undefined' ? navigator : undefined;
+        if (nav?.clipboard && typeof nav.clipboard.writeText === 'function') {
+          await nav.clipboard.writeText(saved.text);
+          copied = true;
+        }
+      } catch { /* Fixed manual fallback never exposes browser or private exception text. */ }
+      if (!isCurrent(token, captured, controller) || retainedPreview.current !== saved) return;
+      if (copied) {
+        setCopyNotice('copied');
+      } else {
+        previewTextarea.current?.focus();
+        previewTextarea.current?.select();
+        setCopyNotice('manual');
+      }
+    } catch { if (isCurrent(token, captured, controller)) { discardPreview(); setError('PROTOCOL_ERROR'); } }
+    finally { if (isCurrent(token, captured, controller)) setBusy(false); if (request.current === controller) request.current = null; }
+  }
+  return <><section className="panel" aria-labelledby="recovery-references-title">
     <h2 id="recovery-references-title">{m.title}</h2><p>{m.help}</p><p className="warning">{m.unverified}</p><p className="helper">{m.private}</p>
     {status.state !== 'unlocked' ? <p role="status">{m.locked}</p> : <div className="actions">
       <button type="button" disabled={busy} onClick={event => { void load(event.currentTarget); }}>{page ? m.refresh : m.load}</button>
@@ -102,9 +140,14 @@ export function RecoveryReferencesPanel({ services }: { readonly services: AppSe
       {preview ? <section className="plain-section" aria-labelledby="recovery-reference-preview-title">
         <h3 id="recovery-reference-preview-title" ref={previewHeading} tabIndex={-1} aria-describedby="recovery-reference-preview-help">{m.previewTitle}</h3>
         <p id="recovery-reference-preview-help">{m.previewHelp}</p>
-        <label htmlFor="recovery-reference-bytes">{m.exact}</label><textarea id="recovery-reference-bytes" className="recovery-export" rows={12} readOnly value={preview.text} />
-        <button type="button" disabled={busy} onClick={() => { void savePreview(); }}>{m.download}</button>
+        <label htmlFor="recovery-reference-bytes">{m.exact}</label><textarea id="recovery-reference-bytes" ref={previewTextarea} className="recovery-export" rows={12} readOnly value={preview.text} />
+        <div className="actions">
+          <button type="button" disabled={busy} onClick={() => { void savePreview(); }}>{m.download}</button>
+          <button type="button" disabled={busy} onClick={() => { void copyPreview(); }}>{copyMessages.button}</button>
+        </div>
+        {copyNotice ? <p className="helper" role="status">{copyMessages[copyNotice]}</p> : null}
       </section> : null}
     </> : null}
-  </section>;
+  </section>
+  {typeof OfflineRecoveryVerifierPanel === 'function' ? <OfflineRecoveryVerifierPanel defaultOpen={status.state === 'unlocked'} /> : null}</>;
 }
