@@ -73,22 +73,23 @@ export type {
   VenueDirectory,
   VenueDirectoryOptions,
 } from "./src/venue-directory.ts";
-export {
-  parseFencePlan,
-  createGeofence,
-  parseMeetupClaimEvent,
-  encodeMeetupClaimEvent,
-  createMeetupReplayProjection,
-} from "./src/geofence.ts";
+export { parseFencePlan, createGeofence } from "./src/geofence.ts";
 export type {
   FencePlan,
   FenceScope,
   FenceState,
   FenceObservation,
   FenceController,
+} from "./src/geofence.ts";
+export {
+  parseMeetupClaimEvent,
+  encodeMeetupClaimEvent,
+  createMeetupReplayProjection,
+} from "./src/claim-replay.ts";
+export type {
   MeetupClaimEvent,
   MeetupReplayProjection,
-} from "./src/geofence.ts";
+} from "./src/claim-replay.ts";
 export {
   MAP_LIMITS,
   parseMapManifest,
@@ -111,8 +112,8 @@ export type {
   PolicyScope as MeetupPolicyScope,
   PolicyResult as MeetupPolicyResult,
   PolicyCode as MeetupPolicyCode,
-  PolicyVaultOptions as MeetupPolicyVaultOptions,
 } from "./src/policy-data.ts";
+export type { PolicyVaultOptions as MeetupPolicyVaultOptions } from "./src/policy-vault.ts";
 
 export {createSignalDiagnosticModel} from './src/signaling-model.ts';
 export type {SignalDiagnosticOptions} from './src/signaling-model.ts';

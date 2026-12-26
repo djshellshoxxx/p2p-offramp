@@ -22,7 +22,7 @@ export type QrAppCode = typeof QR_APP_CODES[number];
 export type QrAppResult<T = undefined> = [T] extends [undefined]
   ? { readonly ok: true } | { readonly ok: false; readonly code: QrAppCode }
   : { readonly ok: true; readonly value: T } | { readonly ok: false; readonly code: QrAppCode };
-export class QrAppError extends Error {
+class QrAppError extends Error {
   readonly code: QrAppCode;
   constructor(code: QrAppCode) { super('Local QR operation refused.'); this.name = 'QrAppError'; this.code = code; }
 }

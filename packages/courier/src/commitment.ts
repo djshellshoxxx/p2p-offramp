@@ -23,7 +23,7 @@ export interface ContainerExpectation {
   readonly generation: number;
   readonly commitment: string;
 }
-export function parseOpening(input: unknown): ContainerOpening {
+function parseOpening(input: unknown): ContainerOpening {
   const r = data(input, ["shipmentId", "containerId", "generation", "secret"]);
   return Object.freeze({
     shipmentId: hex(r.shipmentId),

@@ -31,17 +31,10 @@ export type {
   ContainerSecretView,
 } from "./src/secrets.ts";
 export { createHandoffChallenge } from "./src/challenge.ts";
-export {
-  createCustodyModel,
-  createRecoveryModel,
-  authorizeRouteFields,
-} from "./src/custody.ts";
-export type {
-  CustodyModel,
-  CustodyView,
-  RecoveryModel,
-  RecoveryView,
-} from "./src/custody.ts";
+export { createCustodyModel } from "./src/custody.ts";
+export type { CustodyModel, CustodyView } from "./src/custody.ts";
+export { createRecoveryModel, authorizeRouteFields } from "./src/recovery.ts";
+export type { RecoveryModel, RecoveryView } from "./src/recovery.ts";
 export {
   createFeeModel,
   createStakeModel,

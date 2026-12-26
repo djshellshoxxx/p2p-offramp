@@ -1,5 +1,5 @@
 /** Conservative device/door claims. There is no adapter, unlock executor or approved hardware profile. */
-import { parseCourierRecord, type CourierProfile } from "./records.ts";
+import { parseCourierRecord } from "./records.ts";
 import {
   evidenceOf,
   assertVerifierCurrent,
