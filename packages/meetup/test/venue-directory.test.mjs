@@ -6,7 +6,8 @@ import {
   encodeVenueRecord,
   encodeVenueRevocation,
 } from "../src/venue-directory.ts";
-import { createPolicyOwner, createPolicyVault } from "../src/policy-data.ts";
+import { createPolicyOwner } from "../src/policy-data.ts";
+import { createPolicyVault } from "../src/policy-vault.ts";
 import {
   H,
   scope,

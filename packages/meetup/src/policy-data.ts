@@ -474,4 +474,3 @@ export function createPolicyOwner(
   });
 }
 export type PolicyOwner = ReturnType<typeof createPolicyOwner>;
-export { createPolicyVault, type PolicyVaultOptions } from "./policy-vault.ts";
