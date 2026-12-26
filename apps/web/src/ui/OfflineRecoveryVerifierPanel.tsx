@@ -89,7 +89,7 @@ export const offlineRecoveryVerifierMessages = Object.freeze({
     'Verify exported recovery references, signed deployment archives, offline recovery bundles, rollback continuity anchors, and EVM ABI or Solana IDL artifacts locally with zero network requests.',
   nonAuthoritySummary:
     'Offline checks never inspect live chain state, invent trust roots (D2), or grant signing, broadcast, or release authority.',
-  toggleSummary: 'Open offline recovery & ABI/IDL verifier',
+  toggleSummary: 'Offline recovery & ABI/IDL verifier',
   modeLabel: 'Artifact type',
   modeOptions: Object.freeze({
     auto: 'Auto-detect JSON format',

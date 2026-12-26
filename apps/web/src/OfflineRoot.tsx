@@ -33,6 +33,8 @@ function useTradeReviewController(): TradeReviewController {
   return trade;
 }
 
+let lastDisposal: Promise<void> = Promise.resolve();
+
 export function OfflineRoot({ entryModuleUrl }: { readonly entryModuleUrl: string }) {
   const appLink = deriveGenericAppLink(entryModuleUrl);
   const [startupCapabilities] = useState(() => probeStartupCapabilities());
@@ -52,15 +54,24 @@ export function OfflineRoot({ entryModuleUrl }: { readonly entryModuleUrl: strin
       ended = true;
       const target = owned;
       owned = null;
-      // Start disposal synchronously on pagehide and retire ownership exactly once.
-      try { void target?.dispose().catch(() => {}); } catch { /* No UI to publish to after retirement. */ }
+      // Start disposal synchronously on pagehide/unmount and retire ownership exactly once,
+      // chaining onto lastDisposal so rapid SPA remounts wait for prior Worker cleanup.
+      if (target) {
+        try { lastDisposal = Promise.resolve(target.dispose()).catch(() => {}); }
+        catch { lastDisposal = Promise.resolve(); }
+      }
     };
     const pagehide = (event: PageTransitionEvent) => { if (!event.persisted) dispose(); };
     window.addEventListener('pagehide', pagehide);
     void (async () => {
       try {
+        await lastDisposal;
+        if (ended) return;
         const result = await startWithRequiredApis(startupCapabilities, () => startAppServices({ diagnostics }));
-        if (ended) { if (result.ok) await result.value.dispose(); return; }
+        if (ended) {
+          if (result.ok) { lastDisposal = Promise.resolve(result.value.dispose()).catch(() => {}); await lastDisposal; }
+          return;
+        }
         if (result.ok) { owned = result.value; setServices(result.value); }
         else setStartupError(result.error.code);
       } catch { if (!ended) setStartupError('PROTOCOL_ERROR'); }
