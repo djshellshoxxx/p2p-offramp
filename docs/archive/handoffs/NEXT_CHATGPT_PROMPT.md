@@ -1,6 +1,6 @@
 # Next agent prompt (any assistant; paste as-is)
 
-**Historical checkpoint:** use the [current continuation contract](../execution/AUTONOMOUS-NEXT-PROMPT-2026-10-31.md) and [task ledger](../../tasks/todo.md) before executing unfinished-work instructions below. Merged `eaa1fe5` supersedes earlier source/absence claims; retain these original instructions and results as provenance.
+**Historical checkpoint:** use the [current continuation contract](../../execution/AUTONOMOUS-NEXT-PROMPT-2026-10-31.md) and [task ledger](../../../tasks/todo.md) before executing unfinished-work instructions below. Merged `eaa1fe5` supersedes earlier source/absence claims; retain these original instructions and results as provenance.
 
 ## Current pointer (2026-10-25 ~11:30 UTC) — read first
 
