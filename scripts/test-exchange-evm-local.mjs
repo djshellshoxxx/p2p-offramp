@@ -29,7 +29,7 @@ import { createDurableTradeChat, encodeMessage } from '../packages/messaging/ind
 import { EncryptedVaultService, EncryptedBackupService } from '../packages/storage/index.ts';
 import { VaultStorageError } from '../packages/storage/src/idb-vault-store.ts';
 import { decodeIntentPayload, sameBinding } from '../packages/schemas/index.ts';
-import { checkToolchain, forgeEnv, TOOLCHAIN } from './sepolia/lib.mjs';
+import { rpcClient, checkToolchain, forgeEnv, TOOLCHAIN } from './sepolia/lib.mjs';
 import { startFakeRelay } from '../packages/relay/test/support/fake-relay.mjs';
 import { makeBroker, FAST, until, loopbackRelayFixture } from '../packages/relay/test/support/harness.mjs';
 

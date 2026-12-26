@@ -22,7 +22,7 @@ import { VaultStorageError } from '../packages/storage/src/idb-vault-store.ts';
 import { evmTermsHash, keccak256 } from '../packages/wallet/src/evm-terms.ts';
 import { peerAcceptanceHash, resolvePeerDomain } from '../packages/wallet/src/evm-peer-acceptance.ts';
 import { createEvmPeerAcceptancePorts, evmTermsFromReviewed } from '../packages/wallet/src/evm-peer-port.ts';
-import { checkToolchain, forgeEnv, TOOLCHAIN } from './sepolia/lib.mjs';
+import { rpcClient, checkToolchain, forgeEnv, TOOLCHAIN } from './sepolia/lib.mjs';
 
 const EVM_DIR = fileURLToPath(new URL('../contracts/evm/', import.meta.url));
 const FOUNDRY = process.env.FOUNDRY_BIN ?? `${homedir()}/.foundry/bin`;
