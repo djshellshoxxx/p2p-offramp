@@ -5,8 +5,8 @@
  * workspace dependency graph, and D8 tier / minimal verification hints for diffs.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { basename, dirname, extname, posix as pathPosix, relative, resolve, sep } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { basename, dirname, extname, isAbsolute, posix as pathPosix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMain } from '../lib/is-main.mjs';
 import { OPTIONAL_PACKAGE_NAMES } from '../lib/optional-packages.mjs';
@@ -21,7 +21,10 @@ const SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.mts']);
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'dist-demo', 'dist-testnet', 'dist-localnet', 'dist-lab', 'target', 'out', 'cache', 'lib']);
 const SPEC_PILLAR_RE = /^0[0-5]_/;
 
-const STATIC_IMPORT_RE = /(?:^|[\s;{}()])(?:import|export)\s+(?:type\s+)?(?:[^;'"]*?\s+from\s+)?['"]([^'"\n]+)['"]|import\(\s*['"]([^'"\n]+)['"]\s*\)/g;
+// Linear-time non-overlapping import/export specifiers (zero nested/backtracking wildcards).
+const FROM_IMPORT_RE = /\bfrom[ \t]*['"]([^'"\n]+)['"]/g;
+const SIDE_EFFECT_IMPORT_RE = /(?:^|[;\n])[ \t]*(?:import|export)[ \t]*['"]([^'"\n]+)['"]/g;
+const DYNAMIC_IMPORT_RE = /\bimport[ \t]*\([ \t]*['"]([^'"\n]+)['"][ \t]*\)/g;
 const REF_PATTERN = /^[A-Za-z0-9_./~^@{}:-]+$/;
 
 const FEATURE_ALIASES = Object.freeze({
@@ -50,14 +53,19 @@ const FEATURE_ALIASES = Object.freeze({
   privacy: ['privacy', 'stealth', 'transport', 'proof-jobs', 'proof-inputs', 'privacy-policy', 'privacy-controls'],
 });
 
+// Aligned with docs/adr/proposed/D8-merge-policy-and-branch-protection.md:31.
 const TIER_C_PATTERNS = [
   { re: /^contracts\//, reason: 'smart contract / escrow code (contracts/**)' },
+  { re: /^packages\/escrow-evm\//, reason: 'EVM escrow package (packages/escrow-evm/**)' },
   { re: /^packages\/wallet\/(?:src\/|localnet\.ts$|contract-acceptance\.ts$)/, reason: 'wallet signing / EIP-712 / peer acceptance / execution (packages/wallet)' },
-  { re: /^packages\/(?:chain-evm|chain-solana|escrow-evm)\/(?:src\/|localnet\.ts$|contracts\/)/, reason: 'chain custody / settlement adapter' },
-  { re: /^packages\/storage\/src\/(?:vault-crypto|vault-service|backup-service|recovery-slot|migration-service|idb-vault-store)\.ts$/, reason: 'vault crypto / encrypted recovery storage' },
-  { re: /^packages\/domain\/src\/(?:trade-terms|terms-review|authority|registry|intent-journal|tx-lifecycle|payment-preflight)\.ts$/, reason: 'terms binding / registry / D9 tx-lifecycle authority' },
-  { re: /^packages\/security\/src\/(?:release-manifest|release-proof|release-update|release-update-http|release-update-store|release-locator|acceptance-gates|crypto-inventory)\.ts$/, reason: 'G15 release verification / registry trust' },
+  { re: /^packages\/(?:chain-evm|chain-solana)\/(?:src\/|localnet\.ts$)/, reason: 'chain custody / settlement adapter' },
   { re: /^packages\/nostr-crypto\/(?:src\/|index\.ts$)/, reason: 'Nostr NIP-44/NIP-59/NIP-17 cryptographic boundary' },
+  { re: /^packages\/identity\//, reason: 'messaging identity key lifecycle (packages/identity/**)' },
+  { re: /^packages\/security\/(?:src\/|index\.ts$|release-context\.ts$|update-view\.ts$)/, reason: 'G15 release verification / registry trust (packages/security)' },
+  { re: /^packages\/storage\/(?:index\.ts$|src\/(?:vault-crypto|vault-service|backup-service|recovery-slot|migration-service|idb-vault-store)\.ts$)/, reason: 'vault crypto / encrypted recovery storage' },
+  { re: /^packages\/domain\/(?:index\.ts$|localnet\.ts$|src\/(?:trade-terms|terms-review|authority|registry|intent-journal|tx-lifecycle|payment-preflight)\.ts$)/, reason: 'terms binding / registry / D9 tx-lifecycle authority' },
+  { re: /^packages\/exchange\/src\/(?:messages|peer-acceptance)\.ts$/, reason: 'exchange message / D1 peer-acceptance carrier' },
+  { re: /^docs\/governance\//, reason: 'governance decision packets (docs/governance/**)' },
   { re: /^scripts\/(?:recovery|sepolia)\//, reason: 'offline recovery / Sepolia release tooling' },
   { re: /^(?:security|registry)\//, reason: 'trust-root / signed registry metadata' },
   { re: /^apps\/web\/src\/(?:workers\/vault\.worker\.ts$|testnet\/|localnet\/|solana-localnet\/)/, reason: 'vault worker / testnet trust / localnet custody surface' },
@@ -65,6 +73,7 @@ const TIER_C_PATTERNS = [
   { re: /^docs\/wiki-source\/(?:claims-register|docs-manifest)\.json$/, reason: 'immutable claims/wiki binding manifest' },
 ];
 
+// Explicit allowlist for Tier A only; all non-allowlisted paths fail closed to Tier B.
 const TIER_A_PATTERNS = [
   /^docs\//,
   /^0[0-5]_/,
@@ -152,19 +161,56 @@ function packageKind(name) {
 }
 
 function stripComments(source) {
-  return source
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
+  let out = '';
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i];
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < n) {
+        const c = source[i];
+        out += c;
+        i++;
+        if (c === '\\' && i < n) {
+          out += source[i];
+          i++;
+          continue;
+        }
+        if (c === quote) break;
+      }
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '/') {
+      i += 2;
+      while (i < n && source[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      if (i < n) i += 2;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
 }
 
-function extractRelativeSpecifiers(source) {
+export function extractRelativeSpecifiers(source) {
   const cleaned = stripComments(source);
   const specs = [];
-  STATIC_IMPORT_RE.lastIndex = 0;
-  let match;
-  while ((match = STATIC_IMPORT_RE.exec(cleaned)) !== null) {
-    const spec = match[1] ?? match[2];
-    if (spec && spec.startsWith('.')) specs.push(spec);
+  for (const regex of [FROM_IMPORT_RE, SIDE_EFFECT_IMPORT_RE, DYNAMIC_IMPORT_RE]) {
+    regex.lastIndex = 0;
+    let match;
+    while ((match = regex.exec(cleaned)) !== null) {
+      const spec = match[1];
+      if (spec && spec.startsWith('.')) specs.push(spec);
+    }
   }
   return specs;
 }
@@ -509,13 +555,24 @@ function loadPackageScripts(root) {
   }
 }
 
+function isContainedPath(realRoot, candidate) {
+  const rel = relative(realRoot, candidate);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
 export function findTests(root = DEFAULT_ROOT, rawTarget) {
-  if (!rawTarget || !rawTarget.trim()) {
+  if (!rawTarget || typeof rawTarget !== 'string' || !rawTarget.trim()) {
     throw Object.assign(new Error('tests requires a file path or package name (e.g. packages/domain/src/tx-lifecycle.ts or domain)'), { exitCode: 2 });
   }
-  const normalized = toPosix(rawTarget.trim()).replace(/^\.\//, '').replace(/\/+$/, '');
-  const pkgs = new Set(listPackages(root));
-  const scripts = loadPackageScripts(root);
+  const trimmed = rawTarget.trim();
+  if (isAbsolute(trimmed) || trimmed.startsWith('/') || /^[A-Za-z]:[\\/]/.test(trimmed)) {
+    throw Object.assign(new Error(`Path must be relative to repository root: "${rawTarget}"`), { exitCode: 2 });
+  }
+
+  const realRoot = realpathSync(root);
+  const normalized = toPosix(trimmed).replace(/^\.\//, '').replace(/\/+$/, '');
+  const pkgs = new Set(listPackages(realRoot));
+  const scripts = loadPackageScripts(realRoot);
 
   let targetKind = 'path';
   let pkgName = null;
@@ -534,23 +591,31 @@ export function findTests(root = DEFAULT_ROOT, rawTarget) {
   } else if (normalized === 'solana' || normalized === 'contracts/solana') {
     targetKind = 'contract';
     pkgName = 'contracts/solana';
-  } else if (/^packages\/([^/]+)$/.test(normalized)) {
+  } else if (/^packages\/([^/]+)$/.test(normalized) && !normalized.includes('..')) {
     const m = /^packages\/([^/]+)$/.exec(normalized);
     if (!pkgs.has(m[1])) throw Object.assign(new Error(`Unknown package "${normalized}"`), { exitCode: 1 });
     targetKind = 'package';
     pkgName = m[1];
   } else {
-    const full = resolve(root, normalized);
-    if (!existsSync(full)) {
+    const candidate = resolve(realRoot, normalized);
+    if (!isContainedPath(realRoot, candidate)) {
+      throw Object.assign(new Error(`Path escapes repository root: "${rawTarget}"`), { exitCode: 2 });
+    }
+    if (!existsSync(candidate)) {
       throw Object.assign(new Error(`Path or package not found: "${rawTarget}"`), { exitCode: 1 });
     }
-    sourcePath = normalized;
-    stem = basename(normalized, extname(normalized));
-    const pkgMatch = /^packages\/([^/]+)\//.exec(normalized);
-    if (pkgMatch) pkgName = pkgMatch[1];
-    else if (normalized.startsWith('apps/web/')) pkgName = 'apps/web';
-    else if (normalized.startsWith('contracts/evm/')) pkgName = 'contracts/evm';
-    else if (normalized.startsWith('contracts/solana/')) pkgName = 'contracts/solana';
+    const realFull = realpathSync(candidate);
+    if (!isContainedPath(realRoot, realFull)) {
+      throw Object.assign(new Error(`Path escapes repository root via symlink: "${rawTarget}"`), { exitCode: 2 });
+    }
+    // Derive canonical repo-relative path BEFORE classifying package/app/script scope.
+    sourcePath = toPosix(relative(realRoot, realFull));
+    stem = basename(sourcePath, extname(sourcePath));
+    const pkgMatch = /^packages\/([^/]+)\//.exec(sourcePath);
+    if (pkgMatch && pkgs.has(pkgMatch[1])) pkgName = pkgMatch[1];
+    else if (sourcePath.startsWith('apps/web/')) pkgName = 'apps/web';
+    else if (sourcePath.startsWith('contracts/evm/')) pkgName = 'contracts/evm';
+    else if (sourcePath.startsWith('contracts/solana/')) pkgName = 'contracts/solana';
   }
 
   const directTests = new Set();
@@ -565,9 +630,9 @@ export function findTests(root = DEFAULT_ROOT, rawTarget) {
   }
 
   if (pkgName && pkgs.has(pkgName)) {
-    const testDir = resolve(root, 'packages', pkgName, 'test');
-    const tests = walkFiles(testDir, { maxDepth: 2, filter: (_p, n) => /\.test\.mjs$/.test(n) || /browser\.mjs$/.test(n) || /memory\.mjs$/.test(n) })
-      .map(f => toPosix(relative(root, f)))
+    const testDir = resolve(realRoot, 'packages', pkgName, 'test');
+    const tests = walkFiles(testDir, { maxDepth: 4, filter: (_p, n) => /\.test\.mjs$/.test(n) || /browser\.mjs$/.test(n) || /memory\.mjs$/.test(n) })
+      .map(f => toPosix(relative(realRoot, f)))
       .sort();
     for (const t of tests) {
       packageTests.add(t);
@@ -577,7 +642,7 @@ export function findTests(root = DEFAULT_ROOT, rawTarget) {
         if (tBase === sLow || tBase.startsWith(`${sLow}-`) || tBase.includes(sLow)) {
           directTests.add(t);
         } else {
-          const content = safeReadText(resolve(root, t));
+          const content = safeReadText(resolve(realRoot, t));
           if (content.includes(`/${stem}.`) || content.includes(`/${stem}'`) || content.includes(`/${stem}"`)) {
             directTests.add(t);
           }
@@ -585,11 +650,11 @@ export function findTests(root = DEFAULT_ROOT, rawTarget) {
       }
     }
   } else if (pkgName === 'apps/web') {
-    const testDir = resolve(root, 'apps/web/test');
-    const scriptTests = walkFiles(resolve(root, 'apps/web/scripts'), { maxDepth: 1, filter: (_p, n) => /\.test\.mjs$/.test(n) })
-      .map(f => toPosix(relative(root, f)));
+    const testDir = resolve(realRoot, 'apps/web/test');
+    const scriptTests = walkFiles(resolve(realRoot, 'apps/web/scripts'), { maxDepth: 1, filter: (_p, n) => /\.test\.mjs$/.test(n) })
+      .map(f => toPosix(relative(realRoot, f)));
     const allWebTests = [
-      ...walkFiles(testDir, { maxDepth: 2, filter: (_p, n) => /\.test\.mjs$/.test(n) }).map(f => toPosix(relative(root, f))),
+      ...walkFiles(testDir, { maxDepth: 3, filter: (_p, n) => /\.test\.mjs$/.test(n) }).map(f => toPosix(relative(realRoot, f))),
       ...scriptTests,
     ].sort();
     for (const t of allWebTests) {
@@ -600,30 +665,30 @@ export function findTests(root = DEFAULT_ROOT, rawTarget) {
         const tLow = basename(t).toLowerCase();
         if (tLow.includes(sLow) || tLow.includes(kebab)) {
           directTests.add(t);
-        } else if (sourcePath && safeReadText(resolve(root, t)).includes(stem)) {
+        } else if (sourcePath && safeReadText(resolve(realRoot, t)).includes(stem)) {
           directTests.add(t);
         }
       }
     }
   } else if (pkgName === 'contracts/evm') {
-    for (const f of walkFiles(resolve(root, 'contracts/evm/test'), { maxDepth: 2, filter: (_p, n) => n.endsWith('.sol') })) {
-      const rel = toPosix(relative(root, f));
+    for (const f of walkFiles(resolve(realRoot, 'contracts/evm/test'), { maxDepth: 3, filter: (_p, n) => n.endsWith('.sol') })) {
+      const rel = toPosix(relative(realRoot, f));
       packageTests.add(rel);
       if (stem && rel.toLowerCase().includes(stem.toLowerCase())) directTests.add(rel);
     }
   } else if (pkgName === 'contracts/solana') {
-    for (const f of walkFiles(resolve(root, 'contracts/solana/programs/basic-escrow/tests'), { maxDepth: 2, filter: (_p, n) => n.endsWith('.rs') })) {
-      packageTests.add(toPosix(relative(root, f)));
+    for (const f of walkFiles(resolve(realRoot, 'contracts/solana/programs/basic-escrow/tests'), { maxDepth: 3, filter: (_p, n) => n.endsWith('.rs') })) {
+      packageTests.add(toPosix(relative(realRoot, f)));
     }
     const vecTest = 'contracts/solana/vectors/derive.test.mjs';
-    if (existsSync(resolve(root, vecTest))) packageTests.add(vecTest);
+    if (existsSync(resolve(realRoot, vecTest))) packageTests.add(vecTest);
   } else if (sourcePath && sourcePath.startsWith('scripts/')) {
     const sibling = sourcePath.replace(/\.mjs$/, '.test.mjs');
-    if (existsSync(resolve(root, sibling))) directTests.add(sibling);
+    if (existsSync(resolve(realRoot, sibling))) directTests.add(sibling);
     const inTests = `scripts/tests/${stem}.test.mjs`;
-    if (existsSync(resolve(root, inTests))) directTests.add(inTests);
-    for (const f of walkFiles(resolve(root, 'scripts/tests'), { maxDepth: 1, filter: (_p, n) => /\.test\.mjs$/.test(n) })) {
-      const rel = toPosix(relative(root, f));
+    if (existsSync(resolve(realRoot, inTests))) directTests.add(inTests);
+    for (const f of walkFiles(resolve(realRoot, 'scripts/tests'), { maxDepth: 1, filter: (_p, n) => /\.test\.mjs$/.test(n) })) {
+      const rel = toPosix(relative(realRoot, f));
       if (basename(rel).toLowerCase().includes(stem.toLowerCase())) directTests.add(rel);
     }
   }
@@ -640,7 +705,7 @@ export function findTests(root = DEFAULT_ROOT, rawTarget) {
   if (pkgName === 'storage') keywords.add('vault');
   if (pkgName === 'personalization') { keywords.add('templates'); keywords.add('favorites'); }
 
-  for (const entry of safeReadDir(resolve(root, 'scripts'))) {
+  for (const entry of safeReadDir(resolve(realRoot, 'scripts'))) {
     if (!entry.isFile() || !/^test-.*\.mjs$/.test(entry.name)) continue;
     const low = entry.name.toLowerCase();
     for (const kw of keywords) {
@@ -675,7 +740,9 @@ export function findTests(root = DEFAULT_ROOT, rawTarget) {
   const recommendedCommands = [];
   const directList = [...directTests].sort();
   const nodeDirect = directList.filter(t => t.endsWith('.test.mjs'));
-  if (nodeDirect.length) {
+  if (pkgName === 'escrow-evm') {
+    recommendedCommands.push('npm run test:escrow');
+  } else if (nodeDirect.length) {
     const needsTsx = nodeDirect.some(t => !t.startsWith('scripts/dev/') && !t.startsWith('apps/web/scripts/'));
     recommendedCommands.push(
       needsTsx
@@ -690,7 +757,7 @@ export function findTests(root = DEFAULT_ROOT, rawTarget) {
   }
   if (pkgName === 'contracts/evm') recommendedCommands.push('npm run test:evm');
   if (pkgName === 'contracts/solana') recommendedCommands.push('npm run test:solana:browser');
-  if (pkgName && (pkgs.has(pkgName) || pkgName === 'apps/web')) {
+  if (pkgName && pkgName !== 'escrow-evm' && (pkgs.has(pkgName) || pkgName === 'apps/web')) {
     recommendedCommands.push('npm run typecheck');
     recommendedCommands.push('npm run check:boundaries');
   }
@@ -722,10 +789,11 @@ export function classifyPathTier(filePath) {
   if (/^(?:packages|apps)\//.test(p)) {
     return { tier: 'Tier B', reason: 'non-custody product code' };
   }
-  if (/^scripts\/(?:governance|docs|check-import-boundaries|verify-web-artifact|lib\/optional-packages)/.test(p)) {
-    return { tier: 'Tier B', reason: 'policy / governance / boundary enforcement script' };
+  if (/^scripts\/(?:governance|docs|check-import-boundaries|verify-web-artifact|distribution|portal|lab|lib\/optional-packages)/.test(p)) {
+    return { tier: 'Tier B', reason: 'policy / governance / build / boundary tooling script' };
   }
-  return { tier: 'Tier A', reason: 'repository metadata / support script' };
+  // Fail-closed default: any non-allowlisted path (e.g. package.json, lockfile, tsconfig, unknown top-level) requires Tier B review.
+  return { tier: 'Tier B', reason: 'default fail-closed classification (non-allowlisted path)' };
 }
 
 export function classifyChangesTier(files) {
@@ -767,18 +835,47 @@ export function classifyChangesTier(files) {
   };
 }
 
-function validateGitRef(ref) {
+function validateGitRefSyntax(ref) {
   if (typeof ref !== 'string' || !ref.length || ref.length > 128 || ref.startsWith('-') || !REF_PATTERN.test(ref)) {
     throw Object.assign(new Error(`Invalid git ref "${ref}"`), { exitCode: 2 });
   }
 }
 
+function verifyCommitRef(git, root, ref, originalInput) {
+  validateGitRefSyntax(ref);
+  try {
+    execFileSync(git, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch {
+    throw Object.assign(new Error(`Invalid git ref "${originalInput}"`), { exitCode: 2 });
+  }
+}
+
+function verifyGitDiffTarget(git, root, baseRef) {
+  validateGitRefSyntax(baseRef);
+  if (baseRef.includes('..')) {
+    const sepToken = baseRef.includes('...') ? '...' : '..';
+    const parts = baseRef.split(sepToken);
+    if (parts.length !== 2 || !parts[0] || !parts[1] || parts[0].includes('..') || parts[1].includes('..')) {
+      throw Object.assign(new Error(`Invalid git ref "${baseRef}"`), { exitCode: 2 });
+    }
+    verifyCommitRef(git, root, parts[0], baseRef);
+    verifyCommitRef(git, root, parts[1], baseRef);
+    return;
+  }
+  verifyCommitRef(git, root, baseRef, baseRef);
+}
+
 function getGitChangedFiles(root, baseRef) {
-  validateGitRef(baseRef);
   const git = resolveTool('git');
+  verifyGitDiffTarget(git, root, baseRef);
   const files = new Set();
   try {
-    const diffOut = execFileSync(git, ['diff', '--name-only', baseRef], {
+    // --no-renames preserves Tier C source paths on moves; -- prevents pathspec ambiguity; quotepath=false preserves raw UTF-8 paths.
+    const diffOut = execFileSync(git, ['-c', 'core.quotepath=false', 'diff', '--name-only', '--no-renames', baseRef, '--'], {
       cwd: root,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -791,10 +888,10 @@ function getGitChangedFiles(root, baseRef) {
     throw Object.assign(new Error(`git diff failed for ref "${baseRef}": ${err.stderr?.toString()?.trim() || err.message}`), { exitCode: 1 });
   }
 
-  // Also include untracked working-tree files when inspecting HEAD or uncommitted changes
-  if (baseRef === 'HEAD') {
+  // Include untracked working-tree files for any single-ref diff (HEAD, main, HEAD~1, etc.), but not committed A..B ranges.
+  if (!baseRef.includes('..')) {
     try {
-      const statusOut = execFileSync(git, ['status', '--porcelain=v1', '-uall'], {
+      const statusOut = execFileSync(git, ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-uall'], {
         cwd: root,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -850,7 +947,15 @@ export function analyzeChanged(root = DEFAULT_ROOT, baseRef = 'HEAD', options = 
       affectedAreas.add('docs');
     } else if (file.startsWith('scripts/dev/')) {
       affectedAreas.add('scripts/dev');
-    } else if (file.startsWith('scripts/docs/') || file.startsWith('scripts/governance/') || file.startsWith('scripts/lab/') || file.startsWith('scripts/portal/')) {
+    } else if (
+      file.startsWith('scripts/docs/') ||
+      file.startsWith('scripts/governance/') ||
+      file.startsWith('scripts/lab/') ||
+      file.startsWith('scripts/portal/') ||
+      file.startsWith('scripts/distribution/') ||
+      file.startsWith('scripts/tests/') ||
+      file.startsWith('scripts/lib/')
+    ) {
       affectedAreas.add('tooling');
     }
 
@@ -869,8 +974,15 @@ export function analyzeChanged(root = DEFAULT_ROOT, baseRef = 'HEAD', options = 
 
   // Recommend minimal targeted verification commands
   if (changedFiles.length > 0) {
+    const devDirectTests = [...directTests].filter(t => t.startsWith('scripts/dev/') && t.endsWith('.test.mjs')).sort();
+    const pkgWebDirectTests = [...directTests].filter(t => !t.startsWith('scripts/dev/') && t.endsWith('.test.mjs')).sort();
+
     if (affectedAreas.has('scripts/dev')) {
-      verificationCommands.add('node --test scripts/dev/repo-nav.test.mjs');
+      if (devDirectTests.length) {
+        verificationCommands.add(`node --test ${devDirectTests.join(' ')}`);
+      } else {
+        verificationCommands.add('node --test scripts/dev/repo-nav.test.mjs');
+      }
     }
     if (affectedAreas.has('docs') || affectedAreas.has('docs/wiki-source') || affectedAreas.has('specs') || affectedAreas.has('governance')) {
       verificationCommands.add('npm run check:specs');
@@ -884,11 +996,8 @@ export function analyzeChanged(root = DEFAULT_ROOT, baseRef = 'HEAD', options = 
     if (affectedPackages.size > 0 || affectedAreas.has('apps/web')) {
       verificationCommands.add('npm run typecheck');
       verificationCommands.add('npm run check:boundaries');
-      if (directTests.size > 0) {
-        const nodeDirect = [...directTests].filter(t => t.endsWith('.test.mjs')).sort();
-        if (nodeDirect.length) {
-          verificationCommands.add(`node --import ./scripts/test-support/register-tsx.mjs --test ${nodeDirect.join(' ')}`);
-        }
+      if (pkgWebDirectTests.length) {
+        verificationCommands.add(`node --import ./scripts/test-support/register-tsx.mjs --test ${pkgWebDirectTests.join(' ')}`);
       }
       if (affectedPackages.has('proof-inputs')) verificationCommands.add('npm run typecheck:proof-inputs');
       if (affectedPackages.has('proof-jobs')) verificationCommands.add('npm run typecheck:proof-jobs');

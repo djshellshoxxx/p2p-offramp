@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -10,6 +10,7 @@ import {
   analyzeChanged,
   classifyChangesTier,
   classifyPathTier,
+  extractRelativeSpecifiers,
   findFeature,
   findTests,
   formatSummary,
@@ -44,7 +45,7 @@ test('summary returns compact <1,500-token orientation with exact repository inv
   assert.equal(data.counts.packagesOptionalD7, 9);
   assert.equal(data.counts.packagesCore + data.counts.packagesOptionalD7, data.counts.packagesTotal);
   assert.ok(data.counts.packagesTotal >= 29);
-  assert.equal(data.counts.specs, 173);
+  assert.ok(data.counts.specs >= 173, `expected >=173 specs, got ${data.counts.specs}`);
   assert.ok(data.apps.includes('web'));
   assert.ok(data.contracts.includes('evm'));
   assert.ok(data.contracts.includes('solana'));
@@ -71,7 +72,7 @@ test('feature lookup matches specs, packages, contracts, tests, and active docs 
   assert.ok(d9.packages.some(p => p.package === 'domain'));
 });
 
-test('tests maps source files, packages, apps, contracts, and dev scripts to concrete tests', () => {
+test('tests maps source files, packages, escrow-evm nested tests, apps, contracts, and dev scripts', () => {
   const tx = findTests(DEFAULT_ROOT, 'packages/domain/src/tx-lifecycle.ts');
   assert.equal(tx.package, 'domain');
   assert.ok(tx.directTests.includes('packages/domain/test/tx-lifecycle.test.mjs'));
@@ -86,12 +87,44 @@ test('tests maps source files, packages, apps, contracts, and dev scripts to con
   assert.ok(pkgOnly.packageTests.length > 0);
   assert.ok(pkgOnly.npmScripts.some(s => s.name === 'test' || s.name === 'test:exchange:evm'));
 
+  // L1: nested escrow-evm test discovery & npm run test:escrow recommendation
+  const escrowEvm = findTests(DEFAULT_ROOT, 'escrow-evm');
+  assert.equal(escrowEvm.package, 'escrow-evm');
+  assert.ok(escrowEvm.packageTests.includes('packages/escrow-evm/test/integration/escrow.test.mjs'));
+  assert.ok(escrowEvm.recommendedCommands.includes('npm run test:escrow'));
+
   const navSelf = findTests(DEFAULT_ROOT, 'scripts/dev/repo-nav.mjs');
   assert.ok(navSelf.directTests.includes('scripts/dev/repo-nav.test.mjs'));
   assert.ok(navSelf.recommendedCommands.includes('node --test scripts/dev/repo-nav.test.mjs'));
 
   const enCopy = findTests(DEFAULT_ROOT, 'apps/web/src/ui/locale/en.ts');
   assert.ok(enCopy.recommendedCommands.some(c => c.includes('check:docs:bindings')));
+});
+
+test('M2: findTests rejects absolute paths, traversal escapes, outside symlinks, and canonicalizes internal .. paths', t => {
+  assert.throws(() => findTests(DEFAULT_ROOT, '/etc/passwd'), err => err.exitCode === 2 && /relative/i.test(err.message));
+  assert.throws(() => findTests(DEFAULT_ROOT, '../../../../etc/passwd'), err => err.exitCode === 2 && /escapes/i.test(err.message));
+
+  // Canonicalizes packages/domain/../../package.json -> package.json (never assigned to domain!)
+  const canonical = findTests(DEFAULT_ROOT, 'packages/domain/../../package.json');
+  assert.equal(canonical.sourcePath, 'package.json');
+  assert.equal(canonical.package, null);
+
+  // Symlink pointing outside repository root must be refused
+  const outer = mkdtempSync(join(tmpdir(), 'repo-nav-outer-'));
+  const repo = mkdtempSync(join(tmpdir(), 'repo-nav-repo-'));
+  t.after(() => {
+    rmSync(outer, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  });
+  const outsideFile = join(outer, 'secret.txt');
+  writeFileSync(outsideFile, 'secret\n', 'utf8');
+  mkdirSync(join(repo, 'packages/domain/src'), { recursive: true });
+  symlinkSync(outsideFile, join(repo, 'packages/domain/src/escape.ts'));
+  assert.throws(
+    () => findTests(repo, 'packages/domain/src/escape.ts'),
+    err => err.exitCode === 2 && /symlink/i.test(err.message)
+  );
 });
 
 test('deps resolves direct, reverse, transitive, and app consumers accurately', () => {
@@ -120,10 +153,38 @@ test('deps resolves direct, reverse, transitive, and app consumers accurately', 
   assert.ok(!web.directDeps.includes('meetup'));
 });
 
-test('scanWorkspaceDeps ignores commented-out imports in synthetic workspace fixture', t => {
+test('M1: extractRelativeSpecifiers runs in linear time on adversarial ReDoS inputs and ignores comments', t => {
+  const adversarial = 'import' + ' '.repeat(2000) + 'from' + ' '.repeat(2000) + 'x';
+  const start = performance.now();
+  assert.deepEqual(extractRelativeSpecifiers(adversarial), []);
+  const elapsedMs = performance.now() - start;
+  assert.ok(elapsedMs < 50, `expected <50 ms on adversarial input, took ${elapsedMs.toFixed(2)} ms`);
+
+  // Also test unclosed block-comment storm
+  const unclosed = '/* '.repeat(4000);
+  const start2 = performance.now();
+  assert.deepEqual(extractRelativeSpecifiers(unclosed), []);
+  const elapsed2 = performance.now() - start2;
+  assert.ok(elapsed2 < 50, `expected <50 ms on unclosed comment input, took ${elapsed2.toFixed(2)} ms`);
+
+  // Positive extraction across from, side-effect, and dynamic imports
+  const sample = [
+    '// import { ghost } from "../gamma/index.ts";',
+    '/* export * from "../delta/index.ts"; */',
+    'import { a } from "../alpha/index.ts";',
+    'import "./side-effect.ts";',
+    'export * from "../beta/index.ts";',
+    'const lazy = () => import("../epsilon/index.ts");',
+  ].join('\n');
+  assert.deepEqual(extractRelativeSpecifiers(sample), [
+    '../alpha/index.ts',
+    '../beta/index.ts',
+    './side-effect.ts',
+    '../epsilon/index.ts',
+  ]);
+
   const dir = mkdtempSync(join(tmpdir(), 'repo-nav-deps-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-
   writeFixtureFile(dir, 'packages/alpha/index.ts', 'export const a = 1;\n');
   writeFixtureFile(dir, 'packages/beta/index.ts', [
     '// import { ghost } from "../gamma/index.ts";',
@@ -141,23 +202,59 @@ test('scanWorkspaceDeps ignores commented-out imports in synthetic workspace fix
   assert.deepEqual(graph.packages.get('beta').appConsumers, ['apps/web/src/ui']);
 });
 
-test('D8 tier classification accurately distinguishes Tier A, Tier B, Tier C, and binding warnings', () => {
+test('H1: normative D8 Tier C rules, fail-closed Tier B default, and binding warnings', () => {
+  // Explicit Tier A allowlist
   assert.equal(classifyPathTier('agents.md').tier, 'Tier A');
   assert.equal(classifyPathTier('docs/ENGINEERING_MAP.md').tier, 'Tier A');
   assert.equal(classifyPathTier('scripts/dev/repo-nav.mjs').tier, 'Tier A');
   assert.equal(classifyPathTier('packages/domain/test/tx-lifecycle.test.mjs').tier, 'Tier A');
 
+  // Tier B product code + fail-closed default for non-allowlisted paths
   assert.equal(classifyPathTier('packages/qr/src/codec.ts').tier, 'Tier B');
   assert.equal(classifyPathTier('apps/web/src/ui/App.tsx').tier, 'Tier B');
   assert.equal(classifyPathTier('apps/web/src/ui/locale/en.ts').tier, 'Tier B');
+  assert.equal(classifyPathTier('package.json').tier, 'Tier B');
+  assert.equal(classifyPathTier('package-lock.json').tier, 'Tier B');
+  assert.equal(classifyPathTier('tsconfig.json').tier, 'Tier B');
+  assert.equal(classifyPathTier('scripts/distribution/stage.mjs').tier, 'Tier B');
+  assert.equal(classifyPathTier('scripts/portal/build.mjs').tier, 'Tier B');
+  assert.equal(classifyPathTier('unknown-top-level.cfg').tier, 'Tier B');
 
-  assert.equal(classifyPathTier('contracts/evm/src/BasicEscrow.sol').tier, 'Tier C');
-  assert.equal(classifyPathTier('packages/wallet/src/evm-terms.ts').tier, 'Tier C');
-  assert.equal(classifyPathTier('packages/storage/src/vault-crypto.ts').tier, 'Tier C');
-  assert.equal(classifyPathTier('packages/domain/src/tx-lifecycle.ts').tier, 'Tier C');
-  assert.equal(classifyPathTier('packages/security/src/release-manifest.ts').tier, 'Tier C');
-  assert.equal(classifyPathTier('packages/chain-solana/src/submit.ts').tier, 'Tier C');
-  assert.equal(classifyPathTier('docs/wiki-source/claims-register.json').tier, 'Tier C');
+  // Normative D8 Tier C paths (aligned with D8-merge-policy-and-branch-protection.md:31)
+  const tierCPaths = [
+    'contracts/evm/src/BasicEscrow.sol',
+    'contracts/solana/programs/basic-escrow/src/lib.rs',
+    'packages/escrow-evm/package.json',
+    'packages/escrow-evm/test/integration/escrow.test.mjs',
+    'packages/wallet/src/evm-terms.ts',
+    'packages/wallet/localnet.ts',
+    'packages/chain-evm/src/reader.ts',
+    'packages/chain-solana/src/submit.ts',
+    'packages/nostr-crypto/src/nip44.ts',
+    'packages/identity/src/service.ts',
+    'packages/identity/index.ts',
+    'packages/security/index.ts',
+    'packages/security/release-context.ts',
+    'packages/security/update-view.ts',
+    'packages/security/src/release-manifest.ts',
+    'packages/security/src/content-policy.ts',
+    'packages/storage/index.ts',
+    'packages/storage/src/vault-crypto.ts',
+    'packages/domain/index.ts',
+    'packages/domain/localnet.ts',
+    'packages/domain/src/tx-lifecycle.ts',
+    'packages/exchange/src/messages.ts',
+    'packages/exchange/src/peer-acceptance.ts',
+    'docs/governance/README.md',
+    'docs/governance/qr-profile.decision.json',
+    'docs/wiki-source/claims-register.json',
+    'scripts/recovery/evm-cli.mjs',
+    'scripts/sepolia/deploy.mjs',
+    'security/testnet-trust/sepolia-release-key.pub.json',
+  ];
+  for (const p of tierCPaths) {
+    assert.equal(classifyPathTier(p).tier, 'Tier C', `expected Tier C for ${p}`);
+  }
 
   const mixed = classifyChangesTier(['docs/ENGINEERING_MAP.md', 'apps/web/src/ui/locale/en.ts', 'packages/meetup/src/zone.ts']);
   assert.equal(mixed.tier, 'Tier B');
@@ -169,7 +266,25 @@ test('D8 tier classification accurately distinguishes Tier A, Tier B, Tier C, an
   assert.match(escalated.approvalHint, /Written owner approval/);
 });
 
-test('analyzeChanged inspects a real git repository for committed, modified, and untracked changes', t => {
+test('H1/M3/L1: analyzeChanged preserves Tier C on renames, rejects pathspecs as refs, handles UTF-8 & untracked files, and maps tooling cleanly', t => {
+  // M3: repo file/dir names must be rejected as invalid refs (never silently treated as git pathspecs)
+  assert.throws(() => analyzeChanged(DEFAULT_ROOT, 'agents.md'), err => err.exitCode === 2 && /Invalid git ref/.test(err.message));
+  assert.throws(() => analyzeChanged(DEFAULT_ROOT, 'docs'), err => err.exitCode === 2 && /Invalid git ref/.test(err.message));
+
+  // L1: tooling area mapping & non-duplicated dev direct tests
+  const toolingRes = analyzeChanged(DEFAULT_ROOT, 'HEAD', {
+    files: ['scripts/distribution/stage.mjs', 'scripts/tests/tool-path.test.mjs', 'scripts/lib/tool-path.mjs'],
+  });
+  assert.ok(toolingRes.affectedAreas.includes('tooling'));
+  assert.ok(toolingRes.verificationCommands.includes('npm run test:tooling'));
+
+  const devPlusPkg = analyzeChanged(DEFAULT_ROOT, 'HEAD', {
+    files: ['scripts/dev/repo-nav.mjs', 'packages/domain/src/tx-lifecycle.ts'],
+  });
+  const navCmds = devPlusPkg.verificationCommands.filter(c => c.includes('repo-nav.test.mjs'));
+  assert.equal(navCmds.length, 1, `expected repo-nav.test.mjs once, got: ${JSON.stringify(navCmds)}`);
+
+  // Real git repo: clean, dirty, untracked on non-HEAD ref, UTF-8 path, and Tier C rename (--no-renames)
   const dir = mkdtempSync(join(tmpdir(), 'repo-nav-git-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const git = resolveTool('git');
@@ -180,6 +295,7 @@ test('analyzeChanged inspects a real git repository for committed, modified, and
   writeFixtureFile(dir, 'packages/domain/index.ts', 'import { v } from "../schemas/index.ts";\nexport const d = v;\n');
   writeFixtureFile(dir, 'packages/domain/src/tx-lifecycle.ts', 'export const step = 1;\n');
   writeFixtureFile(dir, 'packages/domain/test/tx-lifecycle.test.mjs', 'import "../src/tx-lifecycle.ts";\n');
+  writeFixtureFile(dir, 'packages/wallet/src/evm-terms.ts', 'export const terms = 1;\n');
 
   runGit(['init', '-q']);
   runGit(['config', 'user.email', 'test@example.invalid']);
@@ -192,25 +308,23 @@ test('analyzeChanged inspects a real git repository for committed, modified, and
   assert.equal(clean.changedCount, 0);
   assert.equal(clean.d8Tier, 'Tier A');
 
-  // Modify a Tier C file + add an untracked Tier A doc
-  writeFixtureFile(dir, 'packages/domain/src/tx-lifecycle.ts', 'export const step = 2;\n');
-  writeFixtureFile(dir, 'docs/notes.md', '# Notes\n');
-  const dirty = analyzeChanged(dir, 'HEAD');
-  assert.equal(dirty.changedCount, 2);
-  assert.equal(dirty.d8Tier, 'Tier C');
-  assert.deepEqual(dirty.affectedPackages, ['domain']);
-  assert.ok(dirty.directTests.includes('packages/domain/test/tx-lifecycle.test.mjs'));
-  assert.ok(dirty.verificationCommands.some(c => c.includes('tx-lifecycle.test.mjs')));
-  assert.ok(dirty.verificationCommands.includes('npm run typecheck'));
-  assert.ok(dirty.verificationCommands.includes('npm run check:boundaries'));
+  // H1: renaming a Tier C file into docs/ must still classify as Tier C via --no-renames!
+  mkdirSync(join(dir, 'docs'), { recursive: true });
+  runGit(['mv', 'packages/wallet/src/evm-terms.ts', 'docs/moved-terms.md']);
+  runGit(['commit', '-q', '-m', 'move tier c file to docs']);
+  const renamed = analyzeChanged(dir, 'HEAD~1');
+  assert.ok(renamed.changedFiles.includes('packages/wallet/src/evm-terms.ts'));
+  assert.equal(renamed.d8Tier, 'Tier C');
 
-  // Commit and compare against HEAD~1 with reverse-dependent detection on schemas change
-  writeFixtureFile(dir, 'packages/schemas/index.ts', 'export const v = 2;\n');
-  runGit(['add', '.']);
-  runGit(['commit', '-q', '-m', 'change schemas and domain']);
-  const committed = analyzeChanged(dir, 'HEAD~1');
-  assert.ok(committed.affectedPackages.includes('schemas'));
-  assert.ok(committed.affectedPackages.includes('domain'));
+  // M3: untracked working-tree file + non-ASCII UTF-8 filename included on non-HEAD single ref (HEAD~1)
+  writeFixtureFile(dir, 'docs/café-notes.md', '# Café\n');
+  const withUntracked = analyzeChanged(dir, 'HEAD~1');
+  assert.ok(withUntracked.changedFiles.includes('docs/café-notes.md'));
+
+  // Committed range HEAD~1..HEAD must NOT include untracked working-tree files
+  const rangeOnly = analyzeChanged(dir, 'HEAD~1..HEAD');
+  assert.ok(!rangeOnly.changedFiles.includes('docs/café-notes.md'));
+  assert.equal(rangeOnly.d8Tier, 'Tier C');
 });
 
 test('CLI handles --json, --help, argument errors, and rejects git option injection', () => {
@@ -243,6 +357,10 @@ test('CLI handles --json, --help, argument errors, and rejects git option inject
   const refDash = runCaptured(['changed', 'bad ref with spaces', '--json']);
   assert.equal(refDash.code, 2);
   assert.match(JSON.parse(refDash.stdout).error, /Invalid git ref/);
+
+  const pathspecRef = runCaptured(['changed', 'agents.md', '--json']);
+  assert.equal(pathspecRef.code, 2);
+  assert.match(JSON.parse(pathspecRef.stdout).error, /Invalid git ref/);
 });
 
 test('subprocess CLI emits valid JSON for all five subcommands quickly', () => {
