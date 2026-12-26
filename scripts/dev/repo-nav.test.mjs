@@ -381,3 +381,45 @@ test('subprocess CLI emits valid JSON for all five subcommands quickly', () => {
     assert.ok(elapsedMs < 1000, `command "${args.join(' ')}" took ${elapsedMs.toFixed(1)} ms`);
   }
 });
+
+test('registry schema implementation requires Tier C written approval without broadening unrelated schemas', () => {
+  const path = 'packages/schemas/src/registry.ts';
+  assert.equal(classifyPathTier(path).tier, 'Tier C');
+  const result = classifyChangesTier([path]);
+  assert.equal(result.tier, 'Tier C');
+  assert.match(result.approvalHint, /Written owner approval/);
+  assert.equal(classifyPathTier('packages/schemas/src/unrelated.ts').tier, 'Tier B');
+  assert.equal(classifyPathTier('packages/schemas/test/registry.test.mjs').tier, 'Tier A');
+});
+
+test('analyzeChanged retains per-file behavioral fallbacks alongside direct tests without duplicate commands', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'repo-nav-fallback-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFixtureFile(dir, 'package.json', JSON.stringify({ name: 'fixture', scripts: { test: 'node --test' } }));
+  const utf8 = 'packages/qr/src/utf8.ts';
+  const bytes = 'packages/qr/src/bytes.ts';
+  const direct = 'packages/domain/src/tx-lifecycle.ts';
+  writeFixtureFile(dir, utf8, 'export const utf8 = 1;\n');
+  writeFixtureFile(dir, bytes, 'export const bytes = 1;\n');
+  writeFixtureFile(dir, 'packages/qr/src/codec.ts', 'export const codec = 1;\n');
+  writeFixtureFile(dir, 'packages/qr/test/codec.test.mjs', 'import "../src/codec.ts";\n');
+  writeFixtureFile(dir, direct, 'export const step = 1;\n');
+  writeFixtureFile(dir, 'packages/domain/test/tx-lifecycle.test.mjs', 'import "../src/tx-lifecycle.ts";\n');
+
+  const fallback = 'node --import ./scripts/test-support/register-tsx.mjs --test packages/qr/test/*.test.mjs';
+  const directCommand = 'node --import ./scripts/test-support/register-tsx.mjs --test packages/domain/test/tx-lifecycle.test.mjs';
+  for (const file of [utf8, bytes]) {
+    const mapped = findTests(dir, file);
+    assert.deepEqual(mapped.directTests, []);
+    assert.ok(mapped.recommendedCommands.includes(fallback));
+  }
+
+  const single = analyzeChanged(dir, 'HEAD', { files: [utf8] });
+  assert.ok(single.verificationCommands.includes(fallback));
+  const mixed = analyzeChanged(dir, 'HEAD', { files: [utf8, direct, bytes, utf8] });
+  assert.deepEqual(mixed.directTests, ['packages/domain/test/tx-lifecycle.test.mjs']);
+  assert.ok(mixed.verificationCommands.includes(directCommand));
+  assert.equal(mixed.verificationCommands.filter(command => command === fallback).length, 1);
+  assert.equal(mixed.verificationCommands.filter(command => command === 'npm run typecheck').length, 1);
+  assert.equal(mixed.verificationCommands.filter(command => command === 'npm run check:boundaries').length, 1);
+});
