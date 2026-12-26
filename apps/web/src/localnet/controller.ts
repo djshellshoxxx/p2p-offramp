@@ -7,7 +7,7 @@ import { BackupError, EncryptedVaultService, EncryptedBackupService, type VaultS
 import { decodeBase64url, encodeBase64url, decodeIdentityPayload, encodeIdentityPayload, IDENTITY_PROVIDER_ID, MAX_PAYLOAD_BYTES, MAX_VAULT_PROFILES,
   parseBackupVerificationReceipt, type BackupVerificationReceipt, type PrivateIdentityRecordV1, type VaultSession, type VaultSessionLease, type Intent, type CoreResult, type TradeBinding } from '../../../../packages/schemas/index.ts';
 import { createCoreError, createOperationId, reviewTermsBytes, TERMS_REVIEW_FORMAT, encodePrivateAgreement, encodeCapabilities,
-  checkFundingWindow, sha256Hex, TermsError, type ReviewedEvmTerms, type PrivateAgreementV1 } from '../../../../packages/domain/index.ts';
+  checkFundingWindow, sha256Hex, TermsError, type EvmTradeTermsV1, type ReviewedEvmTerms, type PrivateAgreementV1 } from '../../../../packages/domain/index.ts';
 import { createLifecycleJournal, createEvmTxLifecycle, evmFinalityPolicy, type EvmTxLifecycle, type LifecycleJournal, type PreparedEvmIntent } from '../../../../packages/domain/localnet.ts';
 import { EvmChainReader, type LiveAnchor } from '../../../../packages/chain-evm/localnet.ts';
 import { settlementView } from './settlement.ts';
@@ -17,16 +17,17 @@ import { buildPendingWithdrawals, buildRefund, buildRelease, EvmWalletAdapter, c
   createEvmPaymentPreflight, peerAcceptanceTypedData, type Eip1193Provider, type WalletSession, type EvmPeerPorts, type PeerAcceptanceV1 } from '../../../../packages/wallet/localnet.ts';
 import { createLocalNobleNostrProvider, createRelayEventCrypto, unwrapGiftWrap, KIND_PRIVATE_DIRECT_MESSAGE, MAX_RUMOR_JSON_BYTES } from '../../../../packages/nostr-crypto/index.ts';
 import { createRelayPool, createOrderBook, createAdEvent, createDeletionEvent, parseDeletion, AD_KIND, DELETION_KIND,
-  type RelayPool, type OrderBook, type NostrEvent, type RelayConnector, type VerifiedAd } from '../../../../packages/relay/index.ts';
-import { createTermsExchange, adBookKey, checkpointMatchesRequest, parseExchangeCheckpoint, parseEnvelopeV2, checkpointEnvelopeTags, MAX_ENVELOPE_BYTES,
+  type RelayPool, type OrderBook, type NostrEvent, type RelayConnector, type RelayFilter, type RelaySubscription, type VerifiedAd } from '../../../../packages/relay/index.ts';
+import { createTermsExchange, adAddress, adBookKey, checkpointMatchesRequest, parseExchangeCheckpoint, parseEnvelopeV2, checkpointEnvelopeTags, MAX_ENVELOPE_BYTES,
   type TermsExchange, type SentMessage, type SessionView } from '../../../../packages/exchange/index.ts';
-import { createDurableTradeChat, encodeMessage, type DurableTradeChat } from '../../../../packages/messaging/index.ts';
+import { createDurableTradeChat, encodeMessage, DEFAULT_HISTORY_MESSAGES, type DurableTradeChat } from '../../../../packages/messaging/index.ts';
 import type { LocalnetConfig } from './config.ts';
-import type { LocalnetCommand, LocalnetPayment, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView, ManualRiskAcknowledgement, ManualRiskDisclosure } from './protocol.ts';
+import type { LocalnetCommand, LocalnetOfferRefusal, LocalnetPayment, LocalnetQuarantinedTrade, LocalnetResult, LocalnetReview, LocalnetSessionView, LocalnetSnapshot, LocalnetTradeView, ManualRiskAcknowledgement, ManualRiskDisclosure } from './protocol.ts';
 import { createLocalnetRelayRoute, LOCALNET_RELAY_ENDPOINT } from './relay-route.ts';
 import { reviewedTermsRequest, reviewedTransactionRequest } from './review-requests.ts';
 import { readFeePreview, transactionFeeFields } from './fee-preview.ts';
 import { LocalnetFailure, clearVerificationInput, fail, fields, parseLocalnetCommand, parseManualRiskAcknowledgement } from './validation.ts';
+import { HOLD_BLOCKS, holdUntilBlock, latestHead, type LatestHead } from './hold-status.ts';
 import { erc20FundingReady, nextErc20Approval, readErc20FundingState, type Erc20FundingState } from './erc20-funding.ts';
 
 const TRADE_FORMAT = 'p2p-offramp/localnet-private-trade/v1';
@@ -38,7 +39,17 @@ interface ManualRiskConsent extends ManualRiskAcknowledgement {
 async function consentId(termsHash: string, role: ManualRiskDisclosure['role']): Promise<string> {
   return (await sha256Hex(new TextEncoder().encode(`${CONSENT_FORMAT}:${role}:${termsHash}`))).slice(0, 32);
 }
-const REVIEW_MS = 30_000, IDLE_MS = 5 * 60_000, MAX_TRADES = 8;
+/** Refused before anything was remembered or committed; the exchange documents that redelivery of the same wrap can succeed. */
+const RETRYABLE: readonly string[] = ['BUSY', 'ACCEPTANCE_UNAVAILABLE', 'LIMIT_EXCEEDED'];
+/** Can also be the consequence of an earlier message that is still waiting for redelivery. */
+const ORDER_DEPENDENT: readonly string[] = ['OUT_OF_ORDER', 'UNKNOWN_SESSION', 'HASH_MISMATCH'];
+/** An offer that failed this buyer's local review. The exchange drops it, so without a notice only the seller sees an open offer. */
+const OFFER_REFUSALS: readonly string[] = ['REVIEW_FAILED', 'AD_MISMATCH', 'TERMS_MISMATCH', 'EXPIRED'] satisfies readonly LocalnetOfferRefusal[];
+const MAX_INBOX = 64, MAX_KEPT = 32, MAX_HANDLED = 1024;
+const RESYNC = Object.freeze({ maxAttempts: 6, perMinute: 4, baseMs: 1000, ceilingMs: 30_000, windowMs: 60_000, busyPollMs: 250 });
+const REVIEW_MS = 30_000, IDLE_MS = 5 * 60_000, MAX_TRADES = 8, MAX_SESSIONS = 16;
+/** Envelope lifetime given to the exchange, and how often one unacknowledged envelope may be republished on request. */
+const MESSAGE_TTL_SECONDS = 900, MAX_DELIVERY_RETRIES = 5;
 const hex = (bytes: Uint8Array): string => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 const random = (length: number): string => hex(crypto.getRandomValues(new Uint8Array(length)));
 const ZERO = `0x${'0'.repeat(40)}`;
@@ -66,6 +77,9 @@ function insideFundingWindow(reviewed: ReviewedEvmTerms, chainTimeSeconds: strin
   catch (error) { if (error instanceof TermsError) return false; throw error; }
 }
 
+/** Valid saved terms that this build's registry does not list. Every other review refusal means a damaged record. */
+const UNLISTED_TERMS: readonly string[] = ['UNKNOWN_NETWORK', 'UNKNOWN_DEPLOYMENT', 'UNSUPPORTED_ASSET'] satisfies readonly LocalnetQuarantinedTrade['reason'][];
+
 interface Trade {
   readonly recordId: string; readonly bytes: Uint8Array; readonly reviewed: ReviewedEvmTerms; readonly role: 'seller' | 'buyer';
   readonly counterparty: string; readonly restored: boolean; sessionId: string | null; acceptance: string;
@@ -75,13 +89,21 @@ interface Trade {
   state: LocalnetTradeView['chainState']; observedAt: number | null; chainTimestamp: string | null; tokenState: Erc20FundingState | null;
   observedAnchor?: LiveAnchor;
   checkedReceipt?: { anchor: LiveAnchor; view: NonNullable<LocalnetTradeView['settlement']> };
-  settlement?: LocalnetTradeView['settlement']; tokenReadError: boolean; chat: DurableTradeChat;
+  settlement?: LocalnetTradeView['settlement']; recipientCredit?: LocalnetTradeView['recipientCredit']; tokenReadError: boolean; chat: DurableTradeChat;
   messages: LocalnetTradeView['chat'] | null;
 }
 interface Review {
   readonly public: LocalnetReview; readonly epoch: number; readonly wallet: WalletSession; readonly created: number;
   readonly bytes: Uint8Array | null; readonly sessionId: string | null; readonly tradeId: string;
   readonly peerBinding: PeerAcceptanceV1 | null; readonly prepared: PreparedEvmIntent | null;
+}
+/** The latest message of one negotiation that no relay acknowledged. Never persisted, re-signed or resent on its own. */
+interface Undelivered { readonly message: SentMessage; readonly expiresAtSeconds: number; retriesLeft: number }
+/** One relay subscription this owner keeps open. Reopening is a read-only REQ and never publishes, signs or sends. */
+interface Feed {
+  readonly filter: () => RelayFilter; readonly onEvent: (event: NostrEvent) => void;
+  sub: RelaySubscription | null; timer: ReturnType<typeof setTimeout> | undefined;
+  openedAt: number; reopened: number[]; attempts: number; degraded: boolean;
 }
 export interface LocalnetControllerOptions {
   /** Tests inject an encrypted store and loopback socket connector. Neither capability crosses the document protocol. */
@@ -101,6 +123,8 @@ export class LocalnetController {
   #journal: LifecycleJournal | null = null; #life: EvmTxLifecycle | null = null;
   #book: OrderBook | null = null; #pool: RelayPool | null = null; #eventCrypto: Awaited<ReturnType<typeof createRelayEventCrypto>> | null = null;
   #route: ReturnType<typeof createLocalnetRelayRoute> | null = null; #exchange: TermsExchange | null = null;
+  /** Saved trades this build cannot act on, by terms hash or record digest. Display and capacity only: no command looks here. */
+  #quarantined = new Map<string, LocalnetQuarantinedTrade>();
   #trades = new Map<string, Trade>(); #sessionIds = new Set<string>(); #selectedSessionId: string | null = null; #intents: readonly Intent[] = [];
   #selectedEndId: string | null = null;
   #review: Review | null = null; #epoch = 0; #sequence = 0; #busy = false; #closed = false; #dropping = false;
@@ -109,7 +133,19 @@ export class LocalnetController {
   #restoredProfileId: string | null = null; #restoreUncertain = false;
   #operation = new AbortController(); #idle: ReturnType<typeof setTimeout> | undefined; #deadline = 0; #lastTime = 0;
   #inbox: NostrEvent[] = []; #draining = false; #emittedBook = '';
+  #feeds: Feed[] = []; #wraps: Feed | null = null;
+  /** Wraps refused with a retryable code, how often each was tried, and ids that need no further processing. All bounded. */
+  #kept = new Map<string, { readonly event: NostrEvent; readonly code: string }>(); #tries = new Map<string, number>(); #handled = new Set<string>();
+  #receiving: string | null = null;
+  #undelivered = new Map<string, Undelivered>();
+  /** Latest refused offer per buyer session, as a fixed code. Bounded by the live sessions. */
+  #refusedOffers = new Map<string, LocalnetOfferRefusal>();
+  /** `missed`: a wrap was dropped at a bound and only relay replay can return it. `lost`: a kept wrap ran out of attempts. */
+  #missed = false; #lost = false;
   #paymentGeneration = 0;
+  /** Latest block of the last refresh. Display only: every gate and preflight reads the chain itself. */
+  #head: LatestHead | null = null;
+  #walletRevocation: Promise<void> = Promise.resolve();
   constructor(config: LocalnetConfig, provider: Eip1193Provider, options: LocalnetControllerOptions = {}) {
     if (config.ReleaseEnabled !== 0 || config.network.chainIdentity !== '31337' || config.network.deployments.length !== 1) fail('LOCALNET_CONFIG_INVALID');
     this.#config = config; this.#provider = provider; this.#options = options;
@@ -117,9 +153,15 @@ export class LocalnetController {
     this.#backup = new EncryptedBackupService(options.store);
     this.#adapter = new EvmWalletAdapter(provider, 'localnet-external-wallet', config.registry);
     this.#adapter.subscribe(() => {
-      this.#wallet = null; this.#clearReview(); this.#operation.abort(); this.#operation = new AbortController();
-      for (const trade of this.#trades.values()) trade.settlement = null;
-      void this.#life?.walletChanged(null); this.#emit();
+      this.#wallet = null; this.#head = null; this.#clearReview(); this.#operation.abort(); this.#operation = new AbortController();
+      for (const trade of this.#trades.values()) { trade.settlement = null; trade.recipientCredit = null; }
+      const life = this.#life;
+      if (life) {
+        // Synchronous invalidation happens inside walletChanged(null) before its first await; retain the tail so commands wait for durable cancellation.
+        const revoked = life.walletChanged(null).catch(() => undefined);
+        this.#walletRevocation = this.#walletRevocation.then(() => revoked, () => revoked);
+      }
+      this.#emit();
     });
   }
   #now = (): number => (this.#options.now ?? Date.now)();
@@ -142,13 +184,15 @@ export class LocalnetController {
   #drop(): void {
     if (this.#dropping) return;
     this.#dropping = true;
-    this.#epoch++; this.#operation.abort(); this.#operation = new AbortController();
+    this.#epoch++; this.#operation.abort(); this.#operation = new AbortController(); this.#walletRevocation = Promise.resolve();
     this.#clearReview(); this.#selectedEndId = null; this.#lease?.dispose(); this.#lease = null; this.#session = null;
     this.#pool?.close(); this.#pool = null; this.#route?.dispose(); this.#route = null;
     this.#exchange?.close(); this.#exchange = null; this.#ports?.dispose(); this.#ports = null;
     this.#life?.dispose(); this.#life = null; this.#journal?.dispose(); this.#journal = null; this.#native?.dispose(); this.#native = null; this.#reader = null;
     for (const trade of this.#trades.values()) { trade.bytes.fill(0); trade.chat.close(); }
-    this.#trades.clear(); this.#sessionIds.clear(); this.#selectedSessionId = null; this.#intents = []; this.#book = null; this.#emittedBook = ''; this.#eventCrypto?.dispose(); this.#eventCrypto = null; this.#inbox = [];
+    this.#trades.clear(); this.#quarantined.clear(); this.#sessionIds.clear(); this.#selectedSessionId = null; this.#intents = []; this.#book = null; this.#emittedBook = ''; this.#eventCrypto?.dispose(); this.#eventCrypto = null; this.#inbox = [];
+    for (const feed of this.#feeds) if (feed.timer !== undefined) clearTimeout(feed.timer);
+    this.#feeds = []; this.#wraps = null; this.#kept.clear(); this.#tries.clear(); this.#handled.clear(); this.#missed = false; this.#lost = false; this.#undelivered.clear(); this.#refusedOffers.clear(); this.#head = null;
     this.#secret?.fill(0); this.#secret = null; this.#publicKey = null; this.#wallet = null; this.#relay = 'closed';
     this.#adapter.disconnect(); this.#vault.lockAll();
     if (this.#idle !== undefined) clearTimeout(this.#idle); this.#idle = undefined; this.#dropping = false;
@@ -165,7 +209,11 @@ export class LocalnetController {
     return trade.role === 'buyer' && this.#wallet?.account === trade.reviewed.buyer && trade.manualRiskAcknowledged &&
       trade.acceptance !== 'invalid' && trade.acceptance !== 'withdrawn' &&
       !this.#review && !trade.paymentConflict && trade.state === 'funded' && !!trade.observedAnchor &&
-      this.#intents.every(intent => intent.binding.tradeId !== id || !pending(intent) && this.#journal!.isTerminalVerified(intent.intentId));
+      this.#intentsSettled(id);
+  }
+  /** No attempt can still change the chain: every intent is terminal and natively verified in this session. */
+  #intentsSettled(id: string): boolean {
+    return this.#intents.every(intent => intent.binding.tradeId !== id || !pending(intent) && this.#journal!.isTerminalVerified(intent.intentId));
   }
   #canRecoverApproval(id: string, trade: Trade, intent: Intent): boolean {
     const { seller, asset, network, deployment } = trade.reviewed;
@@ -174,6 +222,20 @@ export class LocalnetController {
       intent.binding.networkId === network.id && intent.binding.deploymentId === deployment.id &&
       intent.version === 2 && intent.sendMarkedAt !== null && intent.action === 'approve' && intent.state === 'broadcast-unknown' &&
       intent.submission.chain === 'evm' && intent.submission.hash === null && intent.submission.nonce !== null;
+  }
+  #chatFull(trade: Trade): boolean { return (trade.messages?.length ?? 0) >= DEFAULT_HISTORY_MESSAGES; }
+  /** What a negotiation is about, from the public listing. A relisted offer that differs from agreed terms is not shown as theirs. */
+  #offerContext(session: SessionView, listed: readonly VerifiedAd[]): Pick<LocalnetSessionView, 'adKey' | 'assetId' | 'amountBaseUnits' | 'currency'> {
+    const adKey = adBookKey(session.seller, session.orderId), ad = listed.find(entry => entry.key === adKey)?.ad, terms = session.terms?.reviewed;
+    return ad && (!terms || terms.asset.id === ad.assetId && terms.amountBaseUnits === ad.amountMin && terms.agreement.fiatCurrency === ad.currency)
+      ? { adKey, assetId: ad.assetId, amountBaseUnits: ad.amountMin, currency: ad.currency }
+      : { adKey, assetId: null, amountBaseUnits: null, currency: null };
+  }
+  /** When reconciliation may classify a marked send that left no hash. The marker itself stays untouched. */
+  #holdView(intent: Intent): Pick<LocalnetTradeView['intents'][number], 'holdUntilBlock' | 'latestBlock'> {
+    const until = intent.state === 'broadcast-unknown' && intent.submission.chain === 'evm' && intent.submission.hash === null
+      ? holdUntilBlock(intent.preparedRequest) : null;
+    return until === null ? {} : { holdUntilBlock: until, latestBlock: this.#head?.block ?? null };
   }
   #snapshot(payment?: LocalnetPayment): { readonly snapshot: LocalnetSnapshot; readonly bookKey: string } {
     const open = this.#current(), account = this.#wallet?.account;
@@ -198,11 +260,14 @@ export class LocalnetController {
         escrowExpirySeconds: r.escrowExpirySeconds, peerAcceptance: trade.acceptance, resumption: trade.resumption,
         manualRiskAcknowledged: trade.manualRiskAcknowledged,
         canResume: trade.restored && trade.sessionId === null && ownWallet && fresh && clear && fundingWindow && trade.state === 'absent',
-        settlement: trade.settlement ?? null, chainState: trade.state, chainObservedAtMs: trade.observedAt, chainFresh: fresh, chainTimeSeconds: trade.chainTimestamp,
+        canArchive: !this.#review && fresh && this.#intentsSettled(id) && (trade.state === 'released' || trade.state === 'refunded' ||
+          trade.state === 'absent' && BigInt(this.#seconds()) >= BigInt(r.acceptBeforeSeconds)),
+        settlement: trade.settlement ?? null, recipientCredit: trade.recipientCredit ?? null, chainState: trade.state, chainObservedAtMs: trade.observedAt, chainFresh: fresh, chainTimeSeconds: trade.chainTimestamp,
+        chainLagSeconds: this.#head?.lagSeconds ?? null,
         intents: intents.map(intent => ({ id: intent.intentId, action: intent.action, state: intent.state,
           hash: intent.submission.chain === 'evm' ? intent.submission.hash : null,
-          ...(this.#canRecoverApproval(id, trade, intent) ? { canRecoverApproval: true } : {}) })),
-        chat: trade.messages ?? [], chatUnavailable: trade.messages === null,
+          ...this.#holdView(intent), ...(this.#canRecoverApproval(id, trade, intent) ? { canRecoverApproval: true } : {}) })),
+        chat: trade.messages ?? [], chatUnavailable: trade.messages === null, chatRefusal: this.#chatFull(trade) ? 'CHAT_HISTORY_FULL' : null,
         approval, tokenReadError: trade.tokenReadError, canApprove: admission && approval !== null && approval.nextAmountBaseUnits !== null,
         canFund: admission && (r.asset.kind === 'native' || trade.tokenState !== null && erc20FundingReady(r.amountBaseUnits, trade.tokenState)),
         canRelease: seller && fresh && clear && trade.state === 'funded' && trade.chainTimestamp !== null && BigInt(trade.chainTimestamp) < BigInt(r.escrowExpirySeconds),
@@ -215,15 +280,20 @@ export class LocalnetController {
         ...(this.#restoredProfileId ? { restoredProfileId: this.#restoredProfileId } : {}),
         ...(this.#restoreUncertain ? { restoreUncertain: true } : {}),
         profileId: open ? this.#session!.profileId : null, publicKey: open ? this.#publicKey : null,
-        wallet: open && account ? { account, chainId: '31337' } : null, relay: this.#relay,
+        wallet: open && account ? { account, chainId: '31337' } : null, relay: this.#relayView(),
         ads: listed.map(entry => ({ key: entry.key, maker: entry.ad.maker, assetId: entry.ad.assetId, withdrawEventId: this.#withdrawEventId(entry),
           amountBaseUnits: entry.ad.amountMin, currency: entry.ad.currency, expiresAtSeconds: entry.ad.expiresAtSeconds, own: entry.ad.maker === this.#publicKey })),
         sessions: open ? [...this.#sessionIds].flatMap(id => { const session = this.#exchange?.session(id); return session ? [{ id, role: session.role,
           state: session.state, selected: id === this.#selectedSessionId, endId: this.#endIdFor(session),
-          buyerAddress: session.buyerAddress, tradeId: session.terms?.hash ?? null }] : []; }) : [],
-        trades, review: open ? this.#review?.public ?? null : null, error: this.#error },
+          buyerAddress: session.buyerAddress, tradeId: session.terms?.hash ?? null, ...this.#offerContext(session, listed),
+          refusedOffer: session.state === 'taken' ? this.#refusedOffers.get(id) ?? null : null, deliveryPending: this.#deliveryView(id) }] : []; }) : [],
+        trades, review: open ? this.#review?.public ?? null : null,
+        ...(open && this.#quarantined.size ? { quarantinedTrades: [...this.#quarantined.values()] } : {}),
+        ...(open ? { tradeCapacity: { used: this.#trades.size + this.#quarantined.size, limit: MAX_TRADES } } : {}), error: this.#error },
     };
   }
+  /** An open socket is not enough: say so when a subscription stayed closed or a message could not be recovered. Unlocking again replays. */
+  #relayView(): string { return this.#relay === 'open' && (this.#lost || this.#feeds.some(feed => feed.degraded)) ? 'degraded' : this.#relay; }
   snapshot(): LocalnetSnapshot { return this.#snapshot().snapshot; }
   async dispatch(input: unknown): Promise<LocalnetResult> {
     const generation = ++this.#paymentGeneration;
@@ -303,6 +373,8 @@ export class LocalnetController {
         this.#profileIds = value(await this.#vault.listProfiles(signal)).profileIds;
         openingCurrent(); this.#guard(epoch);
       } else {
+        let revocation: Promise<void>;
+        do { revocation = this.#walletRevocation; await revocation; } while (revocation !== this.#walletRevocation);
         this.#guard(); const epoch = this.#epoch;
         value(await this.#vault.assertFresh(this.#session!.sessionId, this.#operation.signal)); this.#guard(epoch);
         if (command.type !== 'refresh') this.#touch();
@@ -314,8 +386,9 @@ export class LocalnetController {
         else if (command.type === 'ad.withdraw') await this.#withdrawAd(command);
         else if (command.type === 'ad.take') {
           if (!this.#wallet) fail('WALLET_REQUIRED');
+          const startedAt = this.#seconds();
           const sent = value(await this.#exchange!.take(command.adKey, this.#wallet.account, this.#secret!)); this.#guard(epoch);
-          this.#syncSessions(sent.sessionId); await this.#publish(sent);
+          this.#syncSessions(sent.sessionId); await this.#publish(sent, startedAt);
         } else if (command.type === 'session.select') {
           const session = this.#exchange!.session(command.sessionId); if (!session) fail('SESSION_NOT_FOUND');
           // Exchange selection pins seller intake against eviction. The UI's single display selection also supports
@@ -324,12 +397,14 @@ export class LocalnetController {
           this.#sessionIds.add(command.sessionId); this.#selectedSessionId = command.sessionId; this.#selectedEndId = random(16);
         }
         else if (command.type === 'session.cancel' || command.type === 'session.reject') await this.#endSession(command);
+        else if (command.type === 'delivery.retry') await this.#retryDelivery(command);
         else if (command.type === 'review.prepare') await this.#prepare(command, this.#preparing!.signal);
         else if (command.type === 'review.confirm') await this.#confirm(command);
         else if (command.type === 'review.cancel') await this.#cancelReview();
         else if (command.type === 'refresh') await this.#refresh();
         else if (command.type === 'receipt.check') await this.#checkReceipt(command.tradeId, command.hash);
         else if (command.type === 'approval.recover') await this.#recoverApproval(command);
+        else if (command.type === 'trade.archive') await this.#archive(command.tradeId);
         else if (command.type === 'trade.resume') await this.#resume(command.tradeId);
         else if (command.type === 'payment.check') payment = await this.#checkPayment(command.tradeId, generation);
         else if (command.type === 'chat.send') await this.#sendChat(command.tradeId, command.text);
@@ -438,34 +513,46 @@ export class LocalnetController {
     this.#eventCrypto = await createRelayEventCrypto(this.#messaging, this.#secret!); this.#guard(epoch);
     this.#book = createOrderBook({ verifier: this.#eventCrypto, nowSeconds: this.#seconds, maxOrders: 32 });
     this.#exchange = createTermsExchange({ provider: this.#messaging, selfPublicKey: this.#publicKey!, ads: this.#book, registry: this.#config.registry,
-      hashTerms: idOf, now: this.#seconds, peerAcceptance: this.#ports, maxSessions: 16 });
-    const journal = createLifecycleJournal({ vault: this.#vault, session, validateCanonical: intent => this.#validateIntent(intent) });
+      hashTerms: idOf, now: this.#seconds, peerAcceptance: this.#ports, maxSessions: MAX_SESSIONS, messageTtlSeconds: MESSAGE_TTL_SECONDS });
+    const journal = createLifecycleJournal({ vault: this.#vault, session, validateCanonical: intent => this.#validateIntent(intent),
+      isSetAside: intent => this.#quarantined.has(intent.binding.tradeId) });
+    let journalTail: Promise<unknown> = Promise.resolve();
+    const serialJournal = <T>(work: () => Promise<T>): Promise<T> => {
+      const run = journalTail.then(work, work);
+      journalTail = run.then(() => undefined, () => undefined);
+      return run;
+    };
     // Encoding/native validation also runs for cancellation and reconciliation. Fresh communication and time gates
     // belong only to the two spending admission points; a lost/expired D1 session must never veto recovery or exits.
     this.#journal = Object.freeze({ ...journal,
-      reserve: async (intent: Intent, revision: number, signal?: AbortSignal) => {
+      authorizeTerminal: (id: string, transition: Parameters<typeof journal.authorizeTerminal>[1], sig?: AbortSignal) => serialJournal(() => journal.authorizeTerminal(id, transition, sig)),
+      reserve: (intent: Intent, revision: number, sig?: AbortSignal) => serialJournal(async () => {
         const admitted = await this.#spendingPreflight(intent); if (!admitted.ok) return admitted;
-        return journal.reserve(intent, revision, signal);
-      },
-      markSending: async (id: string, signal?: AbortSignal) => {
-        const listed = await journal.list(signal); if (!listed.ok) return listed;
+        return journal.reserve(intent, revision, sig);
+      }),
+      markSending: (id: string, sig?: AbortSignal) => serialJournal(async () => {
+        const listed = await journal.list(sig); if (!listed.ok) return listed;
         const intent = listed.value.find(candidate => candidate.intentId === id);
         if (!intent) return { ok: false as const, error: createCoreError('CONFLICT', { operationId: createOperationId(), readOnly: false }) };
         const admitted = await this.#spendingPreflight(intent); if (!admitted.ok) return admitted;
-        return journal.markSending(id, signal);
-      },
+        return journal.markSending(id, sig);
+      }),
+      recordBroadcast: (id: string, hash: string, sig?: AbortSignal) => serialJournal(() => journal.recordBroadcast(id, hash, sig)),
+      reconcileNative: (id: string, sig?: AbortSignal) => serialJournal(() => journal.reconcileNative(id, sig)),
+      unresolved: (binding: Parameters<typeof journal.unresolved>[0], account: string, sig?: AbortSignal) => serialJournal(() => journal.unresolved(binding, account, sig)),
+      observe: (id: string, transition: Parameters<typeof journal.observe>[1], sig?: AbortSignal) => serialJournal(() => journal.observe(id, transition, sig)),
+      list: (sig?: AbortSignal) => serialJournal(() => journal.list(sig)),
     });
     const deployment = this.#config.network.deployments[0]!;
     this.#reader = createEip1193ChainReader({ request, escrow: deployment.address, now: this.#now });
     this.#life = createEvmTxLifecycle({ journal: this.#journal, reader: this.#reader,
-      wallet: request, policy: evmFinalityPolicy(this.#config.network, 1, 12), now: this.#now });
+      wallet: request, policy: evmFinalityPolicy(this.#config.network, 1, HOLD_BLOCKS), now: this.#now });
     await this.#loadTrades(); this.#guard(epoch);
     // Canonical recovery keeps value-moving prepares until their block lease expires. Unknown/broadcast intents retain provenance.
     value(await this.#life.recover(this.#operation.signal)); this.#guard(epoch); this.#intents = value(await this.#journal.list(this.#operation.signal));
     this.#route = createLocalnetRelayRoute(this.#config.relayUrl, () => this.#current(epoch), this.#options.connectRelay);
     this.#pool = createRelayPool({ broker: this.#route.broker, relays: [LOCALNET_RELAY_ENDPOINT], connect: this.#route.connect,
       verifier: this.#eventCrypto, nowSeconds: this.#seconds, maxRelays: 2, onStatus: status => { if (this.#current(epoch)) { this.#relay = status[0]?.state ?? 'closed'; this.#emit(); } } });
-    const now = this.#seconds();
     const ingestBook = (event: NostrEvent): void => {
       if (!this.#current(epoch)) return;
       this.#book!.ingest(event);
@@ -473,11 +560,76 @@ export class LocalnetController {
       const bookKey = this.#book!.list().map(entry => entry.eventId).join(',');
       if (bookKey !== this.#emittedBook) this.#emit();
     };
-    value(this.#pool.subscribe([{ kinds: [AD_KIND], '#t': ['p2p-offramp-ad-v1'], since: Math.max(0, now - 3600), limit: 50 }], { onEvent: ingestBook }));
-    value(this.#pool.subscribe([{ kinds: [DELETION_KIND], '#k': [String(AD_KIND)], since: Math.max(0, now - 3600), limit: 100 }], { onEvent: ingestBook }));
-    value(this.#pool.subscribe([{ kinds: [1059], '#p': [this.#publicKey!], since: Math.max(0, now - 250_000), limit: 100 }], {
-      onEvent: event => { if (!this.#current(epoch) || this.#inbox.length >= 64) return; this.#inbox.push(event); void this.#drain(); },
-    }));
+    // `since` is recomputed on every open, so a reopened feed keeps the same bounded history window.
+    const since = (seconds: number): number => Math.max(0, this.#seconds() - seconds), self = this.#publicKey!;
+    this.#follow(() => ({ kinds: [AD_KIND], '#t': ['p2p-offramp-ad-v1'], since: since(3600), limit: 50 }), ingestBook);
+    this.#follow(() => ({ kinds: [DELETION_KIND], '#k': [String(AD_KIND)], since: since(3600), limit: 100 }), ingestBook);
+    this.#wraps = this.#follow(() => ({ kinds: [1059], '#p': [self], since: since(250_000), limit: 100 }), event => {
+      if (!this.#current(epoch) || this.#handled.has(event.id) || this.#kept.has(event.id) || this.#receiving === event.id || this.#inbox.some(queued => queued.id === event.id)) return;
+      if (this.#inbox.length >= MAX_INBOX) this.#missed = true; else this.#inbox.push(event);
+      void this.#drain();
+    });
+  }
+  #follow(filter: Feed['filter'], onEvent: Feed['onEvent']): Feed {
+    const feed: Feed = { filter, onEvent, sub: null, timer: undefined, openedAt: 0, reopened: [], attempts: 0, degraded: false };
+    value(this.#subscribe(feed)); this.#feeds.push(feed); return feed;
+  }
+  #subscribe(feed: Feed): ReturnType<RelayPool['subscribe']> {
+    const epoch = this.#epoch;
+    const opened = this.#pool!.subscribe([feed.filter()], { onEvent: feed.onEvent,
+      // A reconnect replays into the same subscription id, whose dedupe hides a missed wrap: only our own reopen clears that.
+      onEose: () => { if (feed.degraded && this.#current(epoch) && !(feed === this.#wraps && this.#missed)) { feed.degraded = false; this.#emit(); } },
+      onClosed: () => { if (this.#current(epoch)) this.#resync(feed); } });
+    feed.openedAt = this.#mono(); feed.sub = opened.ok ? opened.value : null;
+    return opened;
+  }
+  /**
+   * The one bounded recovery path for an ended subscription, a refused wrap and an overflowed inbox: after a backoff, reopen
+   * the feed under a new subscription id so the relay replays its history. At most `perMinute` reopens per feed. Consecutive
+   * attempts end in a visible degraded state, except while a kept wrap still has attempts of its own (so other traffic cannot
+   * spend them). A feed that stayed quiet for a window starts over.
+   */
+  #resync(feed: Feed): void {
+    if (feed.timer !== undefined) return;
+    const epoch = this.#epoch, now = this.#mono(), kept = feed === this.#wraps && this.#kept.size > 0;
+    if (now - feed.openedAt >= RESYNC.windowMs) feed.attempts = 0;
+    if (feed.attempts >= RESYNC.maxAttempts && !kept) { feed.degraded = true; this.#emit(); return; }
+    feed.reopened = feed.reopened.filter(at => now - at < RESYNC.windowMs);
+    const backoff = Math.min(RESYNC.ceilingMs, RESYNC.baseMs * 2 ** feed.attempts++);
+    const capped = feed.reopened.length >= RESYNC.perMinute ? feed.reopened[0]! + RESYNC.windowMs - now : 0;
+    const run = (): void => {
+      feed.timer = undefined;
+      if (!this.#current(epoch)) return;
+      if (feed === this.#wraps && (this.#busy || this.#draining || this.#inbox.length)) {
+        void this.#drain(); feed.timer = setTimeout(run, RESYNC.busyPollMs); return;
+      }
+      if (feed === this.#wraps) {
+        // Kept wraps go first, in arrival order: a later message can depend on them, and the relay may have dropped them.
+        this.#inbox = [...this.#kept.values()].map(entry => entry.event); this.#kept.clear(); this.#missed = false;
+      }
+      // CLOSE and REQ leave together. The other feeds keep the pool's socket in use meanwhile.
+      feed.sub?.close(); feed.reopened.push(this.#mono());
+      if (!this.#current(epoch)) return; // closing reports status, which can observe an expired deadline
+      if (!this.#subscribe(feed).ok) this.#resync(feed);
+      void this.#drain();
+    };
+    feed.timer = setTimeout(run, Math.max(backoff, capped));
+  }
+  #settle(id: string): void {
+    this.#tries.delete(id); this.#handled.add(id);
+    if (this.#handled.size > MAX_HANDLED) this.#handled.delete(this.#handled.values().next().value!);
+  }
+  /** Keep one refused wrap for redelivery. Anonymous intake can cause LIMIT_EXCEEDED at will, so it never displaces another refusal. */
+  #keep(event: NostrEvent, code: string): void {
+    const tries = (this.#tries.get(event.id) ?? 0) + 1;
+    if (tries >= RESYNC.maxAttempts) { this.#settle(event.id); this.#lost = true; return; }
+    if (this.#kept.size >= MAX_KEPT) {
+      this.#missed = true;
+      const displaced = code === 'LIMIT_EXCEEDED' ? undefined : [...this.#kept].find(([, entry]) => entry.code === 'LIMIT_EXCEEDED');
+      if (!displaced) { this.#tries.delete(event.id); return; }
+      this.#kept.delete(displaced[0]); this.#tries.delete(displaced[0]);
+    }
+    this.#tries.set(event.id, tries); this.#kept.set(event.id, { event, code });
   }
   /** Consent is local to this encrypted profile. Old or unreadable preferences never hide a funded trade. */
   async #hasConsent(termsHash: string, role: Trade['role']): Promise<boolean> {
@@ -523,12 +675,55 @@ export class LocalnetController {
           raw.counterpartyPublicKey === this.#publicKey || raw.role !== 'seller' && raw.role !== 'buyer') fail('INTEGRITY_FAILURE');
       const bytes = decodeBase64url(raw.terms, 1, 64 * 1024);
       try {
-        const reviewed = value(await reviewTermsBytes(this.#config.registry, bytes)); this.#guard(epoch);
-        if (!this.#supported(reviewed) || reviewed.unsupportedCapabilities.length || this.#trades.size >= MAX_TRADES || this.#trades.has(idOf(reviewed))) fail('INTEGRITY_FAILURE');
-        const id = idOf(reviewed), acknowledged = await this.#hasConsent(id, raw.role); this.#guard(epoch);
-        this.#trades.set(id, this.#newTrade(record.id, bytes, reviewed, raw.role, raw.counterpartyPublicKey, null, true, acknowledged));
+        const result = await reviewTermsBytes(this.#config.registry, bytes); this.#guard(epoch);
+        if (!result.ok && !UNLISTED_TERMS.includes(result.code)) return fail(result.code);
+        // An unlisted result comes after every shape and hash check of the terms, so the same bytes hold canonical terms.
+        const terms = result.ok ? evmTermsFromReviewed(result.value) : (JSON.parse(new TextDecoder().decode(bytes)) as { terms: EvmTradeTermsV1 }).terms;
+        const deployment = this.#config.registry.deployment(terms.networkId, terms.deploymentId);
+        const id = deployment && evmTermsHash({ chainId: this.#config.network.chainIdentity, verifyingContract: deployment.address }, terms);
+        const acknowledged = id !== null && await this.#hasConsent(id, raw.role); this.#guard(epoch);
+        // Terms name a deployment ID, not its address. Without consent at this hash, the signed history says which hash was agreed.
+        const agreed = acknowledged ? id : await this.#agreedHash(bytes, terms.orderId); this.#guard(epoch);
+        const termsHash = agreed ?? id, key = termsHash ?? await sha256Hex(Uint8Array.from(bytes)); this.#guard(epoch);
+        if (this.#trades.has(key) || this.#quarantined.has(key)) fail('INTEGRITY_FAILURE');
+        const reason = !result.ok ? result.code as LocalnetQuarantinedTrade['reason'] : result.value.unsupportedCapabilities.length ? 'UNSUPPORTED_CAPABILITY'
+          : !this.#supported(result.value) ? 'UNSUPPORTED_ASSET' : termsHash !== id ? 'DEPLOYMENT_CHANGED'
+          : this.#trades.size >= MAX_TRADES ? 'OVER_CAPACITY' : null;
+        if (reason === null && result.ok) {
+          this.#trades.set(key, this.#newTrade(record.id, bytes, result.value, raw.role, raw.counterpartyPublicKey, null, true, acknowledged));
+        } else this.#quarantined.set(key, Object.freeze({ key, termsHash, reason: reason!, role: raw.role, networkId: terms.networkId, deploymentId: terms.deploymentId,
+          seller: terms.seller, buyer: terms.buyer, assetKind: terms.assetKind, asset: terms.asset, amountBaseUnits: terms.amountBaseUnits,
+          escrowExpirySeconds: terms.escrowExpirySeconds }));
       } finally { bytes.fill(0); }
     }
+  }
+  /**
+   * The terms hash inside this profile's saved acceptance history whose signed offer carries exactly these terms, or null.
+   * Read-only: unreadable or unrelated history is skipped, as on every unlock, and grants nothing.
+   */
+  async #agreedHash(terms: Uint8Array, orderId: string): Promise<string | null> {
+    const epoch = this.#epoch, records = value(await this.#vault.list(this.#session!.sessionId, 'preference')); this.#guard(epoch);
+    for (const record of records) {
+      let raw: { format?: unknown; tradeId?: unknown; checkpoint?: unknown } | null;
+      try {
+        const bytes = decodeBase64url(record.payload, 1, MAX_PAYLOAD_BYTES);
+        try { raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); } finally { bytes.fill(0); }
+      } catch { continue; }
+      if (raw?.format !== HISTORY_FORMAT) continue;
+      const checkpoint = parseExchangeCheckpoint(raw.checkpoint), offer = checkpoint?.history[0];
+      if (!offer || checkpoint.session.orderId !== orderId) continue;
+      const opened = await unwrapGiftWrap(offer.wrap, this.#secret!, this.#messaging, { now: this.#seconds(),
+        rumorLimits: { maxContentBytes: MAX_ENVELOPE_BYTES, maxTags: 4, maxTagItems: 2, maxTagItemBytes: 256,
+          maxJsonBytes: MAX_RUMOR_JSON_BYTES, allowedKinds: [KIND_PRIVATE_DIRECT_MESSAGE] } }).catch(() => null);
+      this.#guard(epoch);
+      const env = opened && parseEnvelopeV2(opened.rumor.content);
+      if (!env || env.type !== 'terms-offer' || env.sender !== opened.rumor.pubkey || env.sender !== checkpoint.session.seller ||
+          !('terms' in env.body) || env.termsHash !== raw.tradeId || env.body.acceptance.binding.termsHash !== env.termsHash) continue;
+      const offered = new TextEncoder().encode(env.body.terms);
+      try { if (offered.length === terms.length && offered.every((byte, index) => byte === terms[index])) return env.termsHash; }
+      finally { offered.fill(0); }
+    }
+    return null;
   }
   #newTrade(recordId: string, bytes: Uint8Array, reviewed: ReviewedEvmTerms, role: 'seller' | 'buyer', counterparty: string, sessionId: string | null, restored: boolean, manualRiskAcknowledged: boolean): Trade {
     const chat = value(createDurableTradeChat({ vault: this.#vault, session: this.#session!, provider: this.#messaging,
@@ -541,6 +736,11 @@ export class LocalnetController {
     return asset !== undefined && asset.kind === reviewed.asset.kind && asset.address === reviewed.asset.address && asset.transferPolicy === 'exact-transfer' &&
       reviewed.network.id === this.#config.network.id && reviewed.deployment.id === this.#config.network.deployments[0]!.id &&
       reviewed.deployment.address === deployment.address && deployment.supportedAssetIds.includes(reviewed.asset.id);
+  }
+  /** True when these terms would need a new record and none is free. A saved trade never needs a second one, quarantined or not. */
+  #atCapacity(termsHash: string | null): boolean {
+    if (termsHash !== null && this.#quarantined.has(termsHash)) return true;
+    return this.#trades.size + this.#quarantined.size >= MAX_TRADES && (termsHash === null || !this.#trades.has(termsHash));
   }
   async #saveSession(sessionId: string): Promise<void> {
     const session = this.#exchange!.session(sessionId); if (!session?.terms) return;
@@ -556,7 +756,7 @@ export class LocalnetController {
         if (!existing.restored || existing.resumption === 'ready') existing.sessionId = sessionId;
         await this.#saveCheckpoint(existing, sessionId); return;
       }
-      if (this.#trades.size >= MAX_TRADES) fail('LIMIT_EXCEEDED');
+      if (this.#atCapacity(id)) fail('LIMIT_EXCEEDED');
       const counterparty = session.role === 'seller' ? session.buyer : session.seller, recordId = random(16);
       const plaintext = new TextEncoder().encode(JSON.stringify({ format: TRADE_FORMAT, terms: encodeBase64url(bytes), ownPublicKey: this.#publicKey, counterpartyPublicKey: counterparty, role: session.role }));
       try {
@@ -672,17 +872,98 @@ export class LocalnetController {
     if (parseDeletion(event)?.key !== entry.key || event.created_at !== createdAt || this.#book!.ingest(event) !== 'accepted') fail('AD_UNAVAILABLE');
     // Keep the local discovery tombstone even without a relay acknowledgement. Private agreements are independent.
     try { await this.#publishEvent(event); } catch { this.#guard(epoch); fail('AD_WITHDRAWAL_DELIVERY_UNKNOWN'); }
+    // Only after the relay confirmed the withdrawal: with an unconfirmed one, ending is final here and cannot be retried,
+    // so the seller keeps each take open to end by hand once the relay is back.
+    const failure = await this.#cancelUnansweredTakes(entry); if (failure) fail(failure);
+  }
+  /**
+   * Tell each buyer whose take of this withdrawn ad is still unanswered, using the existing term-less cancel. A take has no
+   * terms, so nothing is tombstoned and no wallet or chain work happens. Offered and accepted sessions keep their own end
+   * rules. Best effort: one failed delivery never stops the rest. The result is one code for all takes, or null: some ended here
+   * with an unconfirmed cancel, some are still open because their cancel could not be sent, or both.
+   */
+  async #cancelUnansweredTakes(ad: VerifiedAd): Promise<'NEGOTIATION_DELIVERY_UNKNOWN' | 'NEGOTIATION_STILL_OPEN' | 'NEGOTIATION_PARTLY_OPEN' | null> {
+    const epoch = this.#epoch, address = adAddress(ad.author, ad.ad.orderId);
+    const unanswered = (id: string): boolean => {
+      const session = this.#exchange!.session(id);
+      return session?.role === 'seller' && session.state === 'taken' && session.terms === null && session.ad === address;
+    };
+    let delivered = true, open = false;
+    for (const id of [...this.#sessionIds]) {
+      if (!unanswered(id)) continue;
+      // The previous publish holds its socket until the native close event. Ending is final here, so never end without a slot:
+      // the rest of the takes stay open for the seller to end by hand.
+      const free = await this.#pool!.publishSlot(this.#operation.signal); this.#guard(epoch);
+      if (!unanswered(id)) continue;
+      if (!free) { open = true; break; }
+      const sent = await this.#exchange!.cancel(id, 'withdrawn', this.#secret!); this.#guard(epoch);
+      // Answered or expired meanwhile: nothing left to end. Any other refusal ended nothing, so the take is still open.
+      if (!sent.ok) { if (sent.code !== 'OUT_OF_ORDER' && sent.code !== 'AD_EXPIRED') open = true; continue; }
+      try { await this.#publish(sent.value); } catch { this.#guard(epoch); delivered = false; }
+    }
+    if (open) return delivered ? 'NEGOTIATION_STILL_OPEN' : 'NEGOTIATION_PARTLY_OPEN';
+    return delivered ? null : 'NEGOTIATION_DELIVERY_UNKNOWN';
   }
   async #publishEvent(event: NostrEvent): Promise<void> {
     const epoch = this.#epoch, result = value(await this.#pool!.publish(event, this.#operation.signal)); this.#guard(epoch);
     if (!result.some(outcome => outcome.status === 'accepted')) fail('RELAY_ACK_UNKNOWN');
   }
-  async #publish(message: SentMessage): Promise<void> { await this.#publishEvent(message.recipientWrap); }
+  /**
+   * `startedAt`: device time before the exchange built the message, so the derived expiry is never later than the envelope's
+   * own. Without it (cancel, reject) an unacknowledged message is not kept: ending a negotiation is final here.
+   */
+  async #publish(message: SentMessage, startedAt?: number): Promise<void> {
+    const epoch = this.#epoch, { sessionId } = message;
+    this.#undelivered.delete(sessionId); // superseded by this message
+    try { await this.#publishEvent(message.recipientWrap); }
+    catch (error) {
+      const session = this.#current(epoch) && startedAt !== undefined ? this.#exchange!.session(sessionId) : null;
+      if (session) {
+        const acceptBefore = session.terms ? Number(session.terms.reviewed.acceptBeforeSeconds) : Infinity;
+        this.#undelivered.set(sessionId, { message, retriesLeft: MAX_DELIVERY_RETRIES,
+          expiresAtSeconds: Math.min(startedAt! + MESSAGE_TTL_SECONDS, session.adExpiresAtSeconds, acceptBefore) });
+        if (this.#undelivered.size > MAX_SESSIONS) this.#undelivered.delete(this.#undelivered.keys().next().value!);
+      }
+      throw error;
+    }
+  }
+  /** The held message, or null once anything made it obsolete. An obsolete message is forgotten and never comes back. */
+  #undeliveredFor(sessionId: string): Undelivered | null {
+    const held = this.#undelivered.get(sessionId); if (!held) return null;
+    const session = this.#exchange!.session(sessionId), trade = session?.terms ? this.#trades.get(session.terms.hash) : undefined;
+    // The state after sending is the message's own state: any later message, end or new request changes or removes it.
+    if (session?.state === held.message.state && this.#seconds() < held.expiresAtSeconds && (!session.terms ||
+        trade?.sessionId === sessionId && trade.acceptance !== 'withdrawn' && (trade.state === null || trade.state === 'absent'))) return held;
+    this.#undelivered.delete(sessionId); return null;
+  }
+  #deliveryView(sessionId: string): LocalnetSessionView['deliveryPending'] {
+    const held = this.#undeliveredFor(sessionId);
+    return held && { rumorId: held.message.rumorId, retriesLeft: held.retriesLeft };
+  }
+  /** One explicit republication of the identical signed envelope. Nothing is signed, rebuilt or sent to the wallet or chain. */
+  async #retryDelivery({ sessionId, rumorId }: Extract<LocalnetCommand, { type: 'delivery.retry' }>): Promise<void> {
+    if (this.#review) fail('REVIEW_PENDING');
+    const epoch = this.#epoch;
+    const current = (): Undelivered => {
+      this.#guard(epoch);
+      const held = this.#undeliveredFor(sessionId);
+      if (!held || held.message.rumorId !== rumorId || held.retriesLeft < 1) return fail('DELIVERY_RETRY_UNAVAILABLE');
+      return held;
+    };
+    const held = current(), termsHash = this.#exchange!.session(sessionId)!.terms?.hash;
+    if (termsHash) {
+      const status = value(await this.#ports!.replay.status(termsHash, this.#replayScope(this.#trades.get(termsHash)!)));
+      if (current() !== held || status.tombstoned) { this.#undelivered.delete(sessionId); fail('DELIVERY_RETRY_UNAVAILABLE'); }
+    }
+    held.retriesLeft--;
+    await this.#publishEvent(held.message.recipientWrap);
+    this.#undelivered.delete(sessionId);
+  }
   #syncSessions(sessionId?: string): void {
     // Bound the display index to the exchange's live slots, including after re-takes and intake eviction.
     for (const id of this.#sessionIds) {
       if (this.#exchange!.session(id)) continue;
-      this.#sessionIds.delete(id);
+      this.#sessionIds.delete(id); this.#refusedOffers.delete(id);
       if (id === this.#selectedSessionId) { this.#selectedSessionId = null; this.#selectedEndId = null; }
       if (this.#review?.sessionId === id) this.#clearReview();
       for (const trade of this.#trades.values()) if (trade.sessionId === id) {
@@ -706,24 +987,71 @@ export class LocalnetController {
     // Preserve the trade for recovery while retiring its negotiation authority.
     if (trade) { trade.acceptance = 'withdrawn'; trade.sessionId = null; }
   }
+  /** After #observe: the latest block that also shows no escrow, on the same chain as the finalized read, or null. */
+  async #latestAbsent(trade: Trade): Promise<{ readonly height: string; readonly hash: string } | null> {
+    const epoch = this.#epoch, finalized = trade.observedAnchor;
+    if (trade.state !== 'absent' || !finalized) return null;
+    // Funding can appear before finality. A pending read can veto withdrawal but never authorize an exit.
+    const latest = value(await this.#reader!.escrowObservation(bindingOf(trade.reviewed),
+      { generation: epoch, requestSequence: ++this.#sequence, signal: this.#operation.signal })); this.#guard(epoch);
+    if (latest.state !== 'absent' || BigInt(latest.anchor.height) < BigInt(finalized.height)) return null;
+    const canonical = latest.anchor.height === finalized.height ? latest.anchor.hash :
+      value(await this.#reader!.blockHashAt(finalized.height, this.#operation.signal));
+    this.#guard(epoch);
+    return canonical === finalized.hash ? latest.anchor : null;
+  }
+  #replayScope({ role, counterparty, reviewed }: Trade) {
+    return { ad: adAddress(role === 'seller' ? this.#publicKey! : counterparty, reviewed.orderId), peer: counterparty,
+      acceptBeforeSeconds: reviewed.acceptBeforeSeconds, nowSeconds: this.#seconds(), closesAtSeconds: Number(reviewed.acceptBeforeSeconds), priority: true };
+  }
+  /**
+   * Delete one finished trade's saved record to free its slot. Eligible only when no attempt is outstanding and the
+   * finalized escrow is released/refunded, or no escrow exists and the latest block is already past the acceptance
+   * deadline, after which the contract refuses funding. Journal, chat and replay records stay. No wallet request.
+   */
+  async #archive(id: string): Promise<void> {
+    if (this.#review) fail('REVIEW_PENDING');
+    const trade = this.#trades.get(id); if (!trade) return fail('TRADE_NOT_FOUND');
+    const epoch = this.#epoch, signal = this.#operation.signal, r = trade.reviewed;
+    const guard = (): void => { this.#guard(epoch); if (signal.aborted) fail('CANCELLED'); };
+    await this.#observe(trade); guard();
+    if (trade.state !== 'released' && trade.state !== 'refunded') {
+      const latest = await this.#latestAbsent(trade); guard();
+      if (!latest) return fail('TRADE_NOT_ARCHIVABLE');
+      // Read the time of the very block that showed no escrow, not of whichever block is latest now.
+      const head = await this.#provider.request({ method: 'eth_getBlockByNumber', params: [`0x${BigInt(latest.height).toString(16)}`, false] }) as
+        { hash?: unknown; timestamp?: unknown } | null; guard();
+      if (head?.hash !== latest.hash || typeof head.timestamp !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/.test(head.timestamp)) return fail('INTEGRITY_FAILURE');
+      if (BigInt(head.timestamp) < BigInt(r.acceptBeforeSeconds)) fail('TRADE_NOT_ARCHIVABLE');
+    }
+    this.#intents = value(await this.#journal!.list(signal)); guard();
+    if (!this.#intentsSettled(id)) fail('TRADE_NOT_ARCHIVABLE');
+    const recordIds = [trade.recordId, await this.#historyId(id), await consentId(id, trade.role)]; guard();
+    // Block the terms durably first: a redelivered or repeated offer must not bring the deleted trade back.
+    value(await this.#ports!.replay.tombstone(id, this.#replayScope(trade))); guard();
+    value(await this.#vault.commit(this.#session!.sessionId, this.#lease!.current()!.revision,
+      recordIds.map(recordId => ({ op: 'delete' as const, id: recordId })), signal, guard));
+    this.#guard(epoch);
+    this.#trades.delete(id); trade.bytes.fill(0); trade.chat.close();
+    for (const sessionId of this.#sessionIds) {
+      if (this.#exchange!.session(sessionId)?.terms?.hash !== id) continue;
+      this.#sessionIds.delete(sessionId);
+      if (sessionId === this.#selectedSessionId) { this.#selectedSessionId = null; this.#selectedEndId = null; }
+    }
+  }
   async #endSession(command: Extract<LocalnetCommand, { type: 'session.cancel' | 'session.reject' }>): Promise<void> {
     if (this.#review) fail('REVIEW_PENDING');
     const epoch = this.#epoch, session = this.#exchange!.session(command.sessionId);
     if (!session || command.endId !== this.#endIdFor(session) || command.tradeId !== (session.terms?.hash ?? null)) fail('SESSION_CHANGED');
     if (command.type === 'session.reject' && (session.role !== 'buyer' || session.state !== 'offered')) fail('UNAUTHORIZED');
     const trade = session.terms ? this.#trades.get(session.terms.hash) : undefined;
+    // Ending is final here, so never end without a free slot to send it (see #cancelUnansweredTakes). The chain reads below come
+    // after the wait, so funding that appears meanwhile still vetoes the end.
+    const free = await this.#pool!.publishSlot(this.#operation.signal); this.#guard(epoch);
+    if (!free) fail('NEGOTIATION_END_NOT_SENT');
     if (trade) {
       await this.#observe(trade); this.#guard(epoch);
-      const finalized = trade.observedAnchor;
-      if (trade.state !== 'absent' || !finalized) fail('SESSION_CHANGED');
-      // Funding can appear before finality. A pending read can veto withdrawal but never authorize an exit.
-      const latest = value(await this.#reader!.escrowObservation(bindingOf(trade.reviewed),
-        { generation: epoch, requestSequence: ++this.#sequence, signal: this.#operation.signal })); this.#guard(epoch);
-      if (latest.state !== 'absent' || BigInt(latest.anchor.height) < BigInt(finalized.height)) fail('SESSION_CHANGED');
-      const canonical = latest.anchor.height === finalized.height ? latest.anchor.hash :
-        value(await this.#reader!.blockHashAt(finalized.height, this.#operation.signal));
-      this.#guard(epoch);
-      if (canonical !== finalized.hash || this.#endIdFor(session) !== command.endId) fail('SESSION_CHANGED');
+      if (!await this.#latestAbsent(trade) || this.#endIdFor(session) !== command.endId) fail('SESSION_CHANGED');
     }
     const sent = value(await (command.type === 'session.reject'
       ? this.#exchange!.reject(session.id, 'declined', this.#secret!)
@@ -769,6 +1097,8 @@ export class LocalnetController {
     try {
       if (command.action === 'offer' || command.action === 'accept') {
         const session = this.#exchange!.session(command.sessionId); if (!session) fail('SESSION_NOT_FOUND'); sessionId = session.id;
+        // Refuse before any wallet prompt or exchange change. Offered terms are always new; #saveSession stays the backstop.
+        if (this.#atCapacity(command.action === 'offer' ? null : session.terms?.hash ?? null)) fail('LIMIT_EXCEEDED');
         if (command.action === 'offer') bytes = await this.#draft(session, command);
         else {
           if (session.role !== 'buyer' || !session.terms) fail('UNAUTHORIZED');
@@ -886,9 +1216,10 @@ export class LocalnetController {
         if (JSON.stringify(peer.binding) !== JSON.stringify(binding)) fail('INTEGRITY_FAILURE');
         assertOfferAdAvailable();
         const acceptance = { binding, termsSignature: `0x${hex(signature)}`, bindingSignature: `0x${hex(peer.bindingSignature)}` };
+        const startedAt = this.#seconds();
         const message = value(await (review.public.action === 'offer' ? this.#exchange!.offerWithAcceptance(review.sessionId!, review.bytes!, acceptance, this.#secret!)
           : this.#exchange!.acceptWithAcceptance(review.sessionId!, review.bytes!, acceptance, this.#secret!))); this.#guard(epoch);
-        await this.#saveSession(message.sessionId); this.#guard(epoch); await this.#publish(message);
+        await this.#saveSession(message.sessionId); this.#guard(epoch); await this.#publish(message, startedAt);
       }
       await this.#refresh();
     } catch (error) {
@@ -1098,8 +1429,23 @@ export class LocalnetController {
       return payment;
     } finally { gate.dispose(); }
   }
+  /**
+   * Display only, for a settled trade: what the escrow still records for the party this trade paid. Needs no transaction hash,
+   * so a buyer sees a deferred release too. The amount covers every trade of that recipient in this asset. Any failure, or a
+   * block older than the settled escrow read, leaves it unknown. It never reads as zero and never vetoes the observation.
+   */
+  async #recipientCredit({ reviewed }: Trade, state: 'released' | 'refunded', settled: LiveAnchor): Promise<LocalnetTradeView['recipientCredit']> {
+    const epoch = this.#epoch, signal = this.#operation.signal, { seller, buyer, asset } = expectedOf(reviewed);
+    const recipient = state === 'released' ? buyer : seller;
+    const read = await this.#native!.credit(bindingOf(reviewed), recipient, asset, signal); this.#guard(epoch);
+    if (!read.ok || signal.aborted) return 'unavailable';
+    const { anchor, assetId, aggregateCredit } = read.value;
+    if (assetId !== reviewed.asset.id || BigInt(anchor.height) < BigInt(settled.height) ||
+        anchor.height === settled.height && anchor.hash !== settled.hash) return 'unavailable';
+    return { recipient, assetId, amountBaseUnits: aggregateCredit, observedBlock: anchor.height };
+  }
   async #observe(trade: Trade): Promise<void> {
-    trade.settlement = null;
+    trade.settlement = null; trade.recipientCredit = null;
     delete trade.observedAnchor; trade.observedAt = null; trade.chainTimestamp = null; trade.tokenState = null; trade.tokenReadError = false;
     const epoch = this.#epoch, read = value(await this.#native!.read(bindingOf(trade.reviewed), { generation: epoch, requestSequence: ++this.#sequence,
       signal: this.#operation.signal }, expectedOf(trade.reviewed))); this.#guard(epoch);
@@ -1126,14 +1472,26 @@ export class LocalnetController {
       trade.paymentAnchor = read.anchor;
     }
     trade.observedAnchor = read.anchor; trade.state = read.escrow.state; trade.observedAt = read.observation.observedAt; trade.chainTimestamp = read.anchor.timestampSeconds;
+    if (read.escrow.state === 'released' || read.escrow.state === 'refunded') {
+      const credit = await this.#recipientCredit(trade, read.escrow.state, read.anchor); this.#guard(epoch);
+      if (trade.observedAnchor === read.anchor) trade.recipientCredit = credit;
+    }
   }
   async #displayAcceptance(trade: Trade): Promise<void> {
     const epoch = this.#epoch;
     const status = value(await this.#exchange!.acceptanceStatus(trade.sessionId!, 'display', this.#operation.signal)); this.#guard(epoch);
     trade.acceptance = status.termsHash === idOf(trade.reviewed) ? status.state : 'invalid';
   }
+  /** One latest-block read for the hold and chain-clock notes. A failure only leaves them out. */
+  async #readHead(): Promise<void> {
+    const epoch = this.#epoch, signal = this.#operation.signal;
+    let head: LatestHead | null = null;
+    try { head = latestHead(await this.#provider.request({ method: 'eth_getBlockByNumber', params: ['latest', false] }), this.#seconds()); }
+    catch { /* No note without a reading. */ }
+    this.#guard(epoch); this.#head = signal.aborted ? null : head;
+  }
   async #refresh(): Promise<void> {
-    for (const trade of this.#trades.values()) trade.settlement = null;
+    for (const trade of this.#trades.values()) { trade.settlement = null; trade.recipientCredit = null; }
     const epoch = this.#epoch; this.#guard(epoch);
     const intents = value(await this.#journal!.list(this.#operation.signal)); this.#guard(epoch);
     for (const intent of intents) {
@@ -1149,6 +1507,7 @@ export class LocalnetController {
     this.#syncSessions();
     // G20: finish all native observations before reading optional, locally stored chat proofs.
     for (const trade of this.#trades.values()) { await this.#observe(trade); this.#guard(epoch); }
+    if (this.#trades.size) await this.#readHead();
     for (const trade of this.#trades.values()) {
       if (trade.sessionId) { await this.#displayAcceptance(trade); this.#guard(epoch); }
     }
@@ -1169,8 +1528,30 @@ export class LocalnetController {
     const trade = this.#trades.get(tradeId); if (!trade) fail('TRADE_NOT_FOUND'); const epoch = this.#epoch;
     const bytes = value(encodeMessage({ format: 'p2p-offramp-message', version: 1, binding: bindingOf(trade.reviewed), termsHash: tradeId,
       messageId: random(16), sender: this.#publicKey!, recipient: trade.counterparty, kind: 'text', createdAt: this.#now(), body: text }));
-    try { const sent = value(await trade.chat.send(bytes, this.#secret!, this.#operation.signal)); this.#guard(epoch); await this.#publishEvent(sent.recipientWrap); await this.#refresh(); }
-    finally { bytes.fill(0); }
+    try {
+      const result = await trade.chat.send(bytes, this.#secret!, this.#operation.signal); this.#guard(epoch);
+      if (!result.ok && result.error.code === 'LIMIT_EXCEEDED' && this.#chatFull(trade)) fail('CHAT_HISTORY_FULL');
+      const sent = value(result);
+      let delivered = true;
+      try { await this.#publishEvent(sent.recipientWrap); } catch { this.#guard(epoch); delivered = false; }
+      await this.#refresh();
+      if (!delivered) fail('CHAT_DELIVERY_UNKNOWN');
+    } finally { bytes.fill(0); }
+  }
+  /** Attribute a refused offer to the negotiation it answers. Only its authenticated seller can cause a notice, and no peer text is kept. */
+  async #noteRefusedOffer(event: NostrEvent, code: LocalnetOfferRefusal): Promise<void> {
+    const epoch = this.#epoch;
+    const opened = await unwrapGiftWrap(event, this.#secret!, this.#messaging, { now: this.#seconds(),
+      rumorLimits: { maxContentBytes: MAX_ENVELOPE_BYTES, maxTags: 4, maxTagItems: 2, maxTagItemBytes: 256,
+        maxJsonBytes: MAX_RUMOR_JSON_BYTES, allowedKinds: [KIND_PRIVATE_DIRECT_MESSAGE] } }).catch(() => null);
+    this.#guard(epoch);
+    const env = opened && parseEnvelopeV2(opened.rumor.content);
+    if (!env || env.type !== 'terms-offer') return;
+    for (const id of this.#sessionIds) {
+      const session = this.#exchange!.session(id);
+      if (session?.role === 'buyer' && session.state === 'taken' && session.ad === env.ad && session.requestId === env.nonce &&
+          session.seller === opened.rumor.pubkey) this.#refusedOffers.set(id, code);
+    }
   }
   async #drain(): Promise<void> {
     if (this.#busy || this.#draining || !this.#inbox.length || !this.#current()) return;
@@ -1178,19 +1559,26 @@ export class LocalnetController {
     try {
       this.#emit();
       while (this.#inbox.length && this.#current(epoch)) {
-        const event = this.#inbox.shift()!;
+        const event = this.#inbox.shift()!; this.#receiving = event.id;
         const result = await this.#exchange!.receive(event, this.#secret!); this.#guard(epoch);
+        if (!result.ok && RETRYABLE.includes(result.code)) { this.#keep(event, result.code); this.#emit(); continue; }
+        // While an earlier message is outstanding, leave a dependent one to the replay instead of finishing it.
+        if (result.ok || !ORDER_DEPENDENT.includes(result.code) || !this.#kept.size && !this.#missed) this.#settle(event.id);
         if (result.ok && !('own' in result.value)) {
           const { sessionId, type } = result.value;
           if (type === 'take-request') this.#syncSessions(sessionId);
           else this.#sessionIds.add(sessionId);
           const ended = type === 'cancel' || type === 'terms-reject';
-          if (!ended) { await this.#saveSession(sessionId); this.#guard(epoch); }
-          const session = this.#exchange!.session(sessionId), trade = session?.terms ? this.#trades.get(session.terms.hash) : undefined;
+          const session = this.#exchange!.session(sessionId);
+          // At capacity the terms stay in this session's negotiation, so later messages still arrive and they can be accepted once a slot is free.
+          if (!ended && session?.terms && this.#atCapacity(session.terms.hash)) this.#error = 'LIMIT_EXCEEDED';
+          else if (!ended) { await this.#saveSession(sessionId); this.#guard(epoch); }
+          const trade = session?.terms ? this.#trades.get(session.terms.hash) : undefined;
           if (ended) this.#recordEnd(sessionId, trade);
           else if (trade?.sessionId === sessionId) { await this.#displayAcceptance(trade); this.#guard(epoch); }
           if (trade) await this.#observe(trade);
         } else if (!result.ok && result.code !== 'DUPLICATE') {
+          if (OFFER_REFUSALS.includes(result.code)) await this.#noteRefusedOffer(event, result.code as LocalnetOfferRefusal);
           for (const trade of this.#trades.values()) {
             const received = await trade.chat.receive(event, this.#secret!, this.#operation.signal); this.#guard(epoch);
             if (received.ok) {
@@ -1202,6 +1590,9 @@ export class LocalnetController {
         this.#emit();
       }
     } catch (error) { if (this.#current(epoch)) { this.#error = error instanceof LocalnetFailure ? error.code : 'UNAVAILABLE'; this.#emit(); } }
-    finally { this.#draining = false; this.#emit(); }
+    finally {
+      this.#draining = false; this.#receiving = null; this.#emit();
+      if (this.#wraps && this.#current(epoch) && (this.#kept.size || this.#missed)) this.#resync(this.#wraps);
+    }
   }
 }
