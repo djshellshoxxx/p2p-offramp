@@ -1,7 +1,7 @@
 {
   "about": "Open issues found by the nightly Duet scan. Fix one, then delete its object from issues. Keep the file valid JSON.",
   "repo": "djshellshoxxx/p2p-offramp",
-  "updated": "2026-12-26",
+  "updated": "2026-12-27",
   "scanned": {
     "main": "2165fbed771b60ebd79013d8be4d037df4b3a4eb",
     "prs": {
@@ -17,7 +17,7 @@
       "339": "6dea95d66f11354731e53b073c04d9af61e53bc7",
       "342": "4a7efb68509a948512f03a46f3a1b52a59d24a09"
     },
-    "notes": "Static read only; no build or tests run. Covered on main: EVM localnet controller, worker, UI and validation; Solana localnet controller and UI; relay pool and ads; exchange; most of the offline app, trade draft and review UI; BasicEscrow.sol; Solana escrow program; most of the EVM transaction lifecycle; most of the Sepolia trade script. PRs: full source diffs of #340, #338; source diffs of #328 and #326 without CSS and most tests; main app, wallet, domain, relay and Solana controller parts of #333 (contains all of #334); exchange and delivery modules of #335; localnet UI, exchange and storage parts of #336. Not covered: PR #339 (docs) and #324; most tests, docs and workflows; packages/chain-solana internals, vault and backup internals, EVM wallet submit and execution on main; recovery CLI, distribution and governance scripts; optional packages (courier, meetup, liquidity, arbitration, stealth, identity, privacy-*, proof-*) except through the #338 diff; Solana SPL, transcript, migration, multi-relay and evidence-pack internals in #335 and #336. SPL and Solana negotiation modules in #335 and #336 have no app caller but are documented as staged work, so they were not filed."
+    "notes": "Static read only; no build or tests run. Covered on main (earlier scans): EVM localnet controller, worker, UI and validation; Solana localnet controller and UI; relay pool and ads; exchange; most of the offline app, trade draft and review UI; BasicEscrow.sol; Solana escrow program; most of the EVM transaction lifecycle; most of the Sepolia trade script. Covered on main 2026-12-27: packages/storage vault service, vault crypto, IndexedDB store, backup and migration services, most of the retention service; EVM wallet evm-submit, evm-execution, evm-adapter and discovery; scripts/recovery (evm-cli, evm-recovery, build-evm); packages/chain-solana compose, submit, plan, recovery, payout, journal, most of vaultjournal, and parts of intent, reservation and reader. PRs (earlier scans): full source diffs of #340, #338; source diffs of #328 and #326 without CSS and most tests; main app, wallet, domain, relay and Solana controller parts of #333 (contains all of #334); exchange and delivery modules of #335; localnet UI, exchange and storage parts of #336. Checked and not filed: the main app never calls the Solana readPayout recipient check, but #333 and #336 wire it for native payouts; intents left open on a node with pruned history are explained by the same PRs; storage migration and reseal services have no app caller because the migration registry is empty by design; the 16 profile limit has no delete path by design. Not covered: chain-solana replay, acceptance, offchain, wallet, policy, funding-review, message, layout, address, bind, codec, auxiliary, instructions, settlement and window, plus the first half of reader; wallet peer envelope, peer replay, peer verifier, contract acceptance and payment preflight; the second half of the native retention authority; most of the chain-evm reader; PR #339 (docs) and #324; most tests, docs and workflows; distribution and governance scripts; optional packages (courier, meetup, liquidity, arbitration, stealth, identity, privacy-*, proof-*) except through the #338 diff; Solana SPL, transcript, migration, multi-relay and evidence-pack internals in #335 and #336. SPL and Solana negotiation modules in #335 and #336 have no app caller but are documented as staged work, so they were not filed."
   },
   "issues": [
     {
@@ -214,6 +214,32 @@
       "title": "Settlement receipt can never show that a deferred payout was withdrawn",
       "description": "The new payout reconciliation has the states 'withdrawn-provisional' and 'withdrawn-finalized', which need a verified Withdrawn receipt. SettlementReceipt takes withdrawalReceipt and priorCreditOf props, but LocalnetRoot, its only caller, passes neither and no code reads a Withdrawn event for the trade. After a real withdrawal the receipt falls back to 'Aggregate credit change unproven (withdrawal not established)'.",
       "suggested_fix": "Let the controller look up and verify the finalized Withdrawn event for the recipient and asset, or accept its transaction hash from the user. Pass the result through the trade view into SettlementReceipt."
+    },
+    {
+      "id": "duet-45d96b2acf",
+      "type": "bug",
+      "severity": "low",
+      "branch": "main",
+      "pr": null,
+      "date_found": "2026-12-27",
+      "file": "scripts/recovery/evm-cli.mjs",
+      "line": 34,
+      "title": "Recovery CLI reports UNAVAILABLE or WRONG_CHAIN for plain input mistakes",
+      "description": "recover.mjs turns every error that is not a RecoveryError into UNAVAILABLE (recoveryErrorCode in evm-recovery.mjs line 15). parseArgs in runRecoveryCli has no catch, so an unknown or mistyped option, a missing option value or --help throws a TypeError and prints UNAVAILABLE. A missing or damaged --reference file does the same, because lstat and parseRecoveryReferenceExportBytes throw their own error types. A missing sidecar file gives UNAVAILABLE instead of ASSET_MISMATCH. A trade ID typed with a 0x prefix passes parseTradeBinding, then fails the DIGEST check on line 84 of that file and prints WRONG_CHAIN, whose documented advice is to check the network. A user recovering funds is told that the endpoint or chain is wrong when only the command is wrong. PRs #333 and #336 change this file but keep the same behaviour.",
+      "suggested_fix": "Catch parseArgs, reference file and reference parse errors and refuse with INVALID_INPUT, as parseBuildOptions in build-evm.mjs already does. Return ASSET_MISMATCH for a missing sidecar and INVALID_INPUT for a malformed trade ID. Add a --help text and an INVALID_INPUT row to the refusal table in docs/recovery/CANONICAL-EVM.md. This path is Tier C, so the merge needs written owner approval."
+    },
+    {
+      "id": "duet-75491564b5",
+      "type": "bug",
+      "severity": "low",
+      "branch": "main",
+      "pr": null,
+      "date_found": "2026-12-27",
+      "file": "packages/wallet/src/discovery.ts",
+      "line": 196,
+      "title": "Wallet search fails with UNAVAILABLE when its timer fires slightly early",
+      "description": "discover() sets deadline = performance.now() + 3000 and then ends the round from a 3000 ms setTimeout. The timer callback calls round.finish('UNAVAILABLE') when the clock is still below the deadline, which clears every wallet that announced itself. Timers can fire a fraction of a millisecond before the matching performance.now() value: a small Node check with a 50 ms timer saw this in 2 of 60 runs. It was not reproduced in a browser. When it happens, LocalnetWalletPicker shows a failed search after the full three seconds although wallets were found, and the user must search again.",
+      "suggested_fix": "If the callback runs before the deadline, set the timer again for the remaining time (at least 1 ms) instead of failing. Keep UNAVAILABLE for a clock that goes backwards or throws. Add a test whose clock reads just under the deadline when the timer fires."
     }
   ]
 }
