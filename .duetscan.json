@@ -12,7 +12,10 @@
       "335": "c4682c26a0362ab1d348e0f4a16a228064a175ce",
       "336": "bbcfe291f361ae12222bde93373e93bdfed917a2",
       "338": "0f3a4e6f92802a2da03874cf50a55f86b68c4de0",
-      "340": "ffa555dd2b0cb1b94d6e0b8070684a79e24833f7"
+      "340": "ffa555dd2b0cb1b94d6e0b8070684a79e24833f7",
+      "142": "d8c56d7ddc44661f4fd86c8db6dff411d9e10d10",
+      "339": "6dea95d66f11354731e53b073c04d9af61e53bc7",
+      "342": "4a7efb68509a948512f03a46f3a1b52a59d24a09"
     },
     "notes": "Static read only; no build or tests run. Covered on main: EVM localnet controller, worker, UI and validation; Solana localnet controller and UI; relay pool and ads; exchange; most of the offline app, trade draft and review UI; BasicEscrow.sol; Solana escrow program; most of the EVM transaction lifecycle; most of the Sepolia trade script. PRs: full source diffs of #340, #338; source diffs of #328 and #326 without CSS and most tests; main app, wallet, domain, relay and Solana controller parts of #333 (contains all of #334); exchange and delivery modules of #335; localnet UI, exchange and storage parts of #336. Not covered: PR #339 (docs) and #324; most tests, docs and workflows; packages/chain-solana internals, vault and backup internals, EVM wallet submit and execution on main; recovery CLI, distribution and governance scripts; optional packages (courier, meetup, liquidity, arbitration, stealth, identity, privacy-*, proof-*) except through the #338 diff; Solana SPL, transcript, migration, multi-relay and evidence-pack internals in #335 and #336. SPL and Solana negotiation modules in #335 and #336 have no app caller but are documented as staged work, so they were not filed."
   },
