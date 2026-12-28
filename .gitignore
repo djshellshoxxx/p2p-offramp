@@ -7,6 +7,7 @@ dist/
 !.env.example
 .superpowers/
 dist-demo/
+dist-pages-demo/
 dist-testnet/
 .venv*/
 .formal-evidence/

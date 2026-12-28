@@ -33,7 +33,9 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
     // Only a validated prepare reply may establish a display. Unsolicited snapshots can only retire it.
     if (privateBlocked || !migration || next.migrationReview?.id !== migration.id ||
         next.review || !(Date.now() < migration.expiresAtMs)) migration = null;
-    snapshot = privateBlocked ? { ...blank(next.error), phase: next.phase === 'working' ? 'working' : 'locked', profileIds: next.profileIds } : { ...next,
+    snapshot = privateBlocked ? { ...blank(next.error), phase: next.phase === 'working' ? 'working' : 'locked', profileIds: next.profileIds,
+      // Locked restore facts are public inventory state: the committed destination ID and an unresolved add.
+      ...(next.restoredProfileId ? { restoredProfileId: next.restoredProfileId } : {}), ...(next.restoreUncertain ? { restoreUncertain: true as const } : {}) } : { ...next,
       migrationReview: migration, wallet: walletBlocked ? null : next.wallet, review: reviewBlocked ? null : next.review,
       proposals: walletBlocked ? next.proposals.map(p => ({ ...p, walletConnected: false })) : next.proposals,
       trades: walletBlocked ? next.trades.map(t => ({ ...t, canRelease: false, canRefund: false, canPayout: false,

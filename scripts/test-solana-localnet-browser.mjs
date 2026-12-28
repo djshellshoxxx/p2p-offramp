@@ -45,7 +45,8 @@ async function watchAsBuyer(originalProfile, tradeId, documentBytes) {
     await until(async () => await fixture.profileId() === '', 'redacted profile'); await idle();
   };
   await lock(); fixture.setPassphrase(passphrase);
-  await page.getByLabel('Profile passphrase', { exact: true }).fill(passphrase);
+  await page.getByLabel('Passphrase for the new profile', { exact: true }).fill(passphrase);
+  await page.getByLabel('Confirm passphrase for the new profile', { exact: true }).fill(passphrase);
   await page.getByRole('button', { name: 'Create recovery profile', exact: true }).click();
   await until(async () => /^[0-9a-f]{32}$/.test(await fixture.profileId()), 'independent buyer profile'); await idle();
   const buyer = await fixture.profileId(); assert.notEqual(buyer, originalProfile);
@@ -114,7 +115,8 @@ try {
   fixture = await startSolanaBrowserFixture();
   const { page, chain } = fixture, ids = Object.fromEntries(Object.entries(chain.documents).map(([name, document]) => [name, document.termsHash]));
   fixture.setPassphrase(PASS);
-  await page.getByLabel('Profile passphrase', { exact: true }).fill(PASS);
+  await page.getByLabel('Passphrase for the new profile', { exact: true }).fill(PASS);
+  await page.getByLabel('Confirm passphrase for the new profile', { exact: true }).fill(PASS);
   await page.getByRole('button', { name: 'Create recovery profile', exact: true }).click();
   await until(async () => /^[0-9a-f]{32}$/.test(await fixture.profileId()), 'encrypted profile created'); await idle();
   const originalProfile = await fixture.profileId();
