@@ -21,7 +21,7 @@ main and production release were not changed.
   boundaries; no signature retention, public exports, wallet prompts, networking,
   funding authority or default build integration.
 
-The [candidate contract](../integration/peer-acceptance-v1-candidate.md) defines
+The [candidate contract](../../integration/peer-acceptance-v1-candidate.md) defines
 precise interfaces, bounds, proposed protocol choices and limits. This is partial
 D1 implementation, not completion of all P2P-Offramp features.
 

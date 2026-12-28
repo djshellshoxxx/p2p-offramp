@@ -97,9 +97,9 @@ as observed, not hidden by rebinding old evidence.
 
 **Documentation finding:** the personalization extraction report cites original
 D7 Option 2 and describes the nine optional packages as parked. The canonical
-[accepted-decision index](../adr/ACCEPTED-DECISIONS-2026-11-04.md) explicitly
+[accepted-decision index](../../adr/ACCEPTED-DECISIONS-2026-11-04.md) explicitly
 records that this parking decision was superseded on 2026-11-18 by the owner's
-accepted [consolidation gameplan](../consolidation/2026-11-18-branch-consolidation-gameplan.md).
+accepted [consolidation gameplan](../../consolidation/2026-11-18-branch-consolidation-gameplan.md).
 Those packages are accepted for separate, one-package-per-PR extraction with an
 import-boundary check; default application wiring still requires its own gate.
 The coordinator and rediscovery successor were notified to correct the current
@@ -110,7 +110,7 @@ to bypass their tests, independent review or application-composition gates.
 
 The combined source contains genuine Tier C release-verification/recovery work,
 including `packages/security/**`; generation 1 likewise contains Tier C recovery
-and terms-boundary changes. The accepted [D8 packet](../adr/proposed/D8-merge-policy-and-branch-protection.md)
+and terms-boundary changes. The accepted [D8 packet](../../adr/proposed/D8-merge-policy-and-branch-protection.md)
 lists Tier C conditions as passing required checks and explicit owner approval.
 It does not state that Tier C inherits Tier B's named CodeRabbit/Qodo condition.
 The canonical index's 2026-11-18 Tier C approval records exact-head green CI and

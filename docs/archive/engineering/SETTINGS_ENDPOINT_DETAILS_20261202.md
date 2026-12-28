@@ -66,10 +66,10 @@ cryptography 50.0.0, cffi 2.1.1 and pycparser 3.0.
 - Emitted web: shell, trade review, encrypted saved reviews, testnet-build refusals and public QR fixtures all completed, each with zero unexpected requests.
 - Core browser: encrypted IndexedDB/two-tab boundaries, module Worker runtime, content policy, abrupt-process-kill resealing and two-tab lifecycle all completed. Actual SIGKILL at 0/200/600/1200/3000 milliseconds left the source byte-identical and unlockable, with no partial destination. Those process-kill results are scoped to Chromium/Linux.
 
-[Browser log index](../evidence/settings-endpoint-qualification-20261202/index.json) records exact raw and compressed hashes. The logs are retained as:
-[locale/Settings](../evidence/settings-endpoint-qualification-20261202/locale-browser-after-recovery.log.gz),
-[emitted web](../evidence/settings-endpoint-qualification-20261202/web-browser-after-recovery.log.gz), and
-[core browser](../evidence/settings-endpoint-qualification-20261202/core-browser-after-recovery.log.gz).
+[Browser log index](../../evidence/settings-endpoint-qualification-20261202/index.json) records exact raw and compressed hashes. The logs are retained as:
+[locale/Settings](../../evidence/settings-endpoint-qualification-20261202/locale-browser-after-recovery.log.gz),
+[emitted web](../../evidence/settings-endpoint-qualification-20261202/web-browser-after-recovery.log.gz), and
+[core browser](../../evidence/settings-endpoint-qualification-20261202/core-browser-after-recovery.log.gz).
 An independent evidence reviewer confirmed all result summaries, source identity and the available locale/web archives; the core raw-log hash independently matches the archived source.
 
 The system Chromium wrapper originally pointed to a missing binary. The pinned Playwright Chromium Headless Shell 156.0.8078.4 installer returned HTTP 403. A task-private `@sparticuz/chromium@158.0.0` installation, with install scripts disabled, supplied Chromium **158.0.8127.0**. Registry package integrity and the extracted binary were verified; plain repository Playwright launch used only its normal options plus the existing `--no-sandbox` argument.
