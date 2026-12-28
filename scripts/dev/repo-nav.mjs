@@ -55,6 +55,7 @@ const FEATURE_ALIASES = Object.freeze({
 
 // Aligned with docs/adr/proposed/D8-merge-policy-and-branch-protection.md:31.
 const TIER_C_PATTERNS = [
+  { re: /^packages\/schemas\/src\/registry\.ts$/, reason: 'registry trust / strict release-verification JSON parser' },
   { re: /^contracts\//, reason: 'smart contract / escrow code (contracts/**)' },
   { re: /^packages\/escrow-evm\//, reason: 'EVM escrow package (packages/escrow-evm/**)' },
   { re: /^packages\/wallet\/(?:src\/|localnet\.ts$|contract-acceptance\.ts$)/, reason: 'wallet signing / EIP-712 / peer acceptance / execution (packages/wallet)' },
@@ -402,7 +403,7 @@ export function getSummary(root = DEFAULT_ROOT) {
       'domain & schemas are pure (zero npm imports, Node builtins, or browser/wallet globals)',
       '9 D7 optional packages statically excluded from all core builds',
       'apps/web/src/ui/locale/en.ts has 6 monitored claim strings bound in docs/wiki-source/claims-register.json',
-      'D8 merge policy: Tier A/B = CI + review; Tier C (contracts/signing/terms/vault-crypto/recovery/trust) = written owner approval',
+      'D8 merge policy: Tier A = green CI + independent review (0 High/Med); Tier B = Tier A + CodeRabbit or Qodo review pass with findings answered in the PR; Tier C (contracts/signing/terms/vault-crypto/recovery/trust) = written owner approval',
       'D9 sendMarkedAt is monotonic in markSending CAS; never cleared or auto-resent',
     ],
     keyCommands: [
@@ -558,6 +559,19 @@ function loadPackageScripts(root) {
 function isContainedPath(realRoot, candidate) {
   const rel = relative(realRoot, candidate);
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function buildNodeTestSuiteCommand(dirPrefix, files, { needsTsx = true } = {}) {
+  const prefix = `${dirPrefix}/`;
+  const isTopLevel = file => file.startsWith(prefix) && !file.slice(prefix.length).includes('/') && file.endsWith('.test.mjs');
+  const topLevel = files.filter(isTopLevel);
+  const nested = files.filter(file => !isTopLevel(file));
+  const targets = [];
+  if (topLevel.length) targets.push(`${dirPrefix}/*.test.mjs`);
+  if (nested.length) targets.push(...nested);
+  if (!targets.length) return null;
+  const runner = needsTsx ? 'node --import ./scripts/test-support/register-tsx.mjs --test' : 'node --test';
+  return `${runner} ${targets.join(' ')}`;
 }
 
 export function findTests(root = DEFAULT_ROOT, rawTarget) {
@@ -754,6 +768,44 @@ export function findTests(root = DEFAULT_ROOT, rawTarget) {
     if (pkgNodeTests.length) {
       recommendedCommands.push(`node --import ./scripts/test-support/register-tsx.mjs --test packages/${pkgName}/test/*.test.mjs`);
     }
+  } else if (pkgName === 'apps/web') {
+    const hasScript = name => Object.hasOwn(scripts, name) && typeof scripts[name] === 'string' && scripts[name].trim().length > 0;
+    const webNodeTests = [...packageTests].filter(t => t.startsWith('apps/web/test/') && t.endsWith('.test.mjs'));
+    const webScriptTests = [...packageTests].filter(t => t.startsWith('apps/web/scripts/') && t.endsWith('.test.mjs'));
+
+    if (sourcePath?.startsWith('apps/web/scripts/')) {
+      const scriptCmd = buildNodeTestSuiteCommand('apps/web/scripts', webScriptTests, { needsTsx: false });
+      const fallbackWebCmd = scriptCmd ? null : buildNodeTestSuiteCommand('apps/web/test', webNodeTests, { needsTsx: true });
+      if (scriptCmd) recommendedCommands.push(scriptCmd);
+      else if (fallbackWebCmd) recommendedCommands.push(fallbackWebCmd);
+    } else {
+      const webCmd = buildNodeTestSuiteCommand('apps/web/test', webNodeTests, { needsTsx: true });
+      if (webCmd) recommendedCommands.push(webCmd);
+      if (webScriptTests.length && (!webCmd || (!sourcePath && !hasScript('test:build-policy')))) {
+        const scriptCmd = buildNodeTestSuiteCommand('apps/web/scripts', webScriptTests, { needsTsx: false });
+        if (scriptCmd) recommendedCommands.push(scriptCmd);
+      }
+    }
+
+    if (hasScript('test:build-policy')) {
+      recommendedCommands.push('npm run test:build-policy');
+    }
+    if (sourcePath?.startsWith('apps/web/src/localnet/') && hasScript('test:localnet:browser')) {
+      recommendedCommands.push('npm run test:localnet:browser');
+    } else if (sourcePath?.startsWith('apps/web/src/solana-localnet/') && hasScript('test:solana:browser')) {
+      recommendedCommands.push('npm run test:solana:browser');
+    } else if (sourcePath?.startsWith('apps/web/src/qr/') && hasScript('test:qr:browser')) {
+      recommendedCommands.push('npm run test:qr:browser');
+    } else if (sourcePath?.startsWith('apps/web/src/ui/') && hasScript('test:web:browser')) {
+      recommendedCommands.push('npm run test:web:browser');
+    } else if (
+      (sourcePath?.startsWith('apps/web/src/workers/') ||
+        sourcePath?.startsWith('apps/web/src/runtime/') ||
+        sourcePath?.startsWith('apps/web/src/content-policy/')) &&
+      hasScript('test:browser')
+    ) {
+      recommendedCommands.push('npm run test:browser');
+    }
   }
   if (pkgName === 'contracts/evm') recommendedCommands.push('npm run test:evm');
   if (pkgName === 'contracts/solana') recommendedCommands.push('npm run test:solana:browser');
@@ -828,7 +880,7 @@ export function classifyChangesTier(files) {
       highest === 'Tier C'
         ? 'Written owner approval + green CI + independent review required (D8 Tier C)'
         : highest === 'Tier B'
-          ? 'Green CI + independent review with 0 open High/Medium findings (D8 Tier B)'
+          ? 'Green CI + CodeRabbit or Qodo review pass, findings answered in the PR + independent review with 0 open High/Medium findings (D8 Tier B)'
           : 'Green CI + review (D8 Tier A: docs/tests/CI/dev-tooling)',
     reasons: [...reasonsByTier[highest]].slice(0, 12),
     warnings: [...warnings],
@@ -920,6 +972,7 @@ export function analyzeChanged(root = DEFAULT_ROOT, baseRef = 'HEAD', options = 
   const reverseDependentPackages = new Set();
   const affectedAreas = new Set();
   const verificationCommands = new Set();
+  const fallbackCommands = new Set();
   const directTests = new Set();
 
   for (const file of changedFiles) {
@@ -959,11 +1012,14 @@ export function analyzeChanged(root = DEFAULT_ROOT, baseRef = 'HEAD', options = 
       affectedAreas.add('tooling');
     }
 
-    // Collect direct unit tests if file exists
+    // Collect direct tests or the existing per-file fallback verification commands
     if (existsSync(resolve(root, file)) && (file.startsWith('packages/') || file.startsWith('apps/web/') || file.startsWith('scripts/dev/'))) {
       try {
         const res = findTests(root, file);
         for (const t of res.directTests) directTests.add(t);
+        if (res.directTests.length === 0) {
+          for (const command of res.recommendedCommands) fallbackCommands.add(command);
+        }
       } catch {
         // Ignore deleted or non-mappable files
       }
@@ -1019,6 +1075,8 @@ export function analyzeChanged(root = DEFAULT_ROOT, baseRef = 'HEAD', options = 
       verificationCommands.add('npm run check:docs && npm run check:docs:bindings');
     }
   }
+
+  for (const command of fallbackCommands) verificationCommands.add(command);
 
   const tierInfo = classifyChangesTier(changedFiles);
 
