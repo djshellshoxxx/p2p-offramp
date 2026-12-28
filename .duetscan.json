@@ -1,7 +1,7 @@
 {
   "about": "Open issues found by the nightly Duet scan. Fix one, then delete its object from issues. Keep the file valid JSON.",
   "repo": "djshellshoxxx/p2p-offramp",
-  "updated": "2026-12-27",
+  "updated": "2026-12-28",
   "scanned": {
     "main": "2165fbed771b60ebd79013d8be4d037df4b3a4eb",
     "prs": {
@@ -17,7 +17,7 @@
       "339": "6dea95d66f11354731e53b073c04d9af61e53bc7",
       "342": "4a7efb68509a948512f03a46f3a1b52a59d24a09"
     },
-    "notes": "Static read only; no build or tests run. Covered on main (earlier scans): EVM localnet controller, worker, UI and validation; Solana localnet controller and UI; relay pool and ads; exchange; most of the offline app, trade draft and review UI; BasicEscrow.sol; Solana escrow program; most of the EVM transaction lifecycle; most of the Sepolia trade script. Covered on main 2026-12-27: packages/storage vault service, vault crypto, IndexedDB store, backup and migration services, most of the retention service; EVM wallet evm-submit, evm-execution, evm-adapter and discovery; scripts/recovery (evm-cli, evm-recovery, build-evm); packages/chain-solana compose, submit, plan, recovery, payout, journal, most of vaultjournal, and parts of intent, reservation and reader. PRs (earlier scans): full source diffs of #340, #338; source diffs of #328 and #326 without CSS and most tests; main app, wallet, domain, relay and Solana controller parts of #333 (contains all of #334); exchange and delivery modules of #335; localnet UI, exchange and storage parts of #336. Checked and not filed: the main app never calls the Solana readPayout recipient check, but #333 and #336 wire it for native payouts; intents left open on a node with pruned history are explained by the same PRs; storage migration and reseal services have no app caller because the migration registry is empty by design; the 16 profile limit has no delete path by design. Not covered: chain-solana replay, acceptance, offchain, wallet, policy, funding-review, message, layout, address, bind, codec, auxiliary, instructions, settlement and window, plus the first half of reader; wallet peer envelope, peer replay, peer verifier, contract acceptance and payment preflight; the second half of the native retention authority; most of the chain-evm reader; PR #339 (docs) and #324; most tests, docs and workflows; distribution and governance scripts; optional packages (courier, meetup, liquidity, arbitration, stealth, identity, privacy-*, proof-*) except through the #338 diff; Solana SPL, transcript, migration, multi-relay and evidence-pack internals in #335 and #336. SPL and Solana negotiation modules in #335 and #336 have no app caller but are documented as staged work, so they were not filed."
+    "notes": "Static read only; no build or tests. Covered on main to 12-27: EVM and Solana localnet controllers and UI; relay pool, ads; exchange; most of offline app and trade UI; BasicEscrow.sol; Solana program; EVM transaction lifecycle; Sepolia trade script; storage; EVM wallet submit, execution, adapter, discovery; scripts/recovery; chain-solana compose, submit, plan, recovery, payout, journal, vaultjournal. 12-28: chain-evm reader; native and fixture payment preflight; peer envelope, port, acceptance, replay, verifier; chain-solana replay, acceptance, offchain, wallet, policy, funding-review, message, layout, address, bind, codec, auxiliary, instructions, settlement, window, first half of reader; Solana wallet bridge, discovery. PRs: #340, #338, #328, #326 source; parts of #333 (contains #334), #335, #336. Checked, not filed: preflight accepts an old latest block, but the app also bounds display by wall clock; hung RPC reads hold their slot by design; Solana ledger refusing cancels at 64 tombstones is documented; Solana peer ledger, acceptance and settlement planner have no app caller (staged); readPayout recipient check wired by #333, #336; migration registry empty and 16 profile limit by design; SPL and Solana negotiation in #335, #336 staged. Not covered: chain-solana intent and reservation remainder; EVM contract acceptance; second half of native retention authority; #339 (docs), #324; most tests, docs, workflows; distribution and governance scripts; optional packages (courier, meetup, liquidity, arbitration, stealth, identity, privacy-*, proof-*) except via #338; Solana SPL, transcript, migration, multi-relay, evidence-pack in #335, #336."
   },
   "issues": [
     {
@@ -240,6 +240,32 @@
       "title": "Wallet search fails with UNAVAILABLE when its timer fires slightly early",
       "description": "discover() sets deadline = performance.now() + 3000 and then ends the round from a 3000 ms setTimeout. The timer callback calls round.finish('UNAVAILABLE') when the clock is still below the deadline, which clears every wallet that announced itself. Timers can fire a fraction of a millisecond before the matching performance.now() value: a small Node check with a 50 ms timer saw this in 2 of 60 runs. It was not reproduced in a browser. When it happens, LocalnetWalletPicker shows a failed search after the full three seconds although wallets were found, and the user must search again.",
       "suggested_fix": "If the callback runs before the deadline, set the timer again for the remaining time (at least 1 ms) instead of failing. Keep UNAVAILABLE for a clock that goes backwards or throws. Add a test whose clock reads just under the deadline when the timer fires."
+    },
+    {
+      "id": "duet-86121b5bf0",
+      "type": "bug",
+      "severity": "medium",
+      "branch": "main",
+      "pr": null,
+      "date_found": "2026-12-28",
+      "file": "apps/web/src/solana-localnet/wallet-bridge.ts",
+      "line": 39,
+      "title": "Solana connect refuses wallets whose account objects use standard getters",
+      "description": "publicAccount reads address, publicKey, chains and features with own(), which accepts only own data properties and throws WALLET_UNAUTHORIZED for anything else. Wallet Standard accounts are often class instances: the ReadonlyWalletAccount helper in @wallet-standard/wallet keeps private fields and exposes these four through prototype getters. Such an account has no own 'address', so connect fails even after the user approves it in the wallet. The comment in method() already allows for prototype getters on the wallet object, but accounts do not get the same treatment. The test fixtures use plain objects, so tests do not show it. The library shape is from general knowledge of that package; it is not installed in this repo and no real wallet was run.",
+      "suggested_fix": "In publicAccount, read each of the four fields once through normal property access inside a try/catch, then keep the existing type, size and identity checks on the copied values. The Worker already gets plain copies, so packages/chain-solana/src/wallet.ts can stay strict. Add a bridge test whose account is a class with getters, for connect and sign."
+    },
+    {
+      "id": "duet-89d1755c1f",
+      "type": "missing_wiring",
+      "severity": "low",
+      "branch": "main",
+      "pr": null,
+      "date_found": "2026-12-28",
+      "file": "packages/wallet/src/evm-peer-port.ts",
+      "line": 54,
+      "title": "Localnet trade acceptance fails after 15 minutes without a block, and the block age limit cannot be set",
+      "description": "createPeerAcceptanceVerifier refuses with UNAVAILABLE and reason 'stale-block' when the latest block is more than 900 seconds older than the local clock. It has a maxAnchorAgeSeconds option for this, but EvmPeerPortOptions has no such field and createEvmPeerAcceptancePorts passes only timeoutMs, so the localnet controller always gets 900. The local fixture (scripts/lib/localnet-fixture.mjs line 59) starts Anvil without --block-time, so no block is made while nobody sends a transaction. After 15 idle minutes every new or rechecked peer acceptance is refused until someone mines a block. The localnet controller and screen never read the 'stale-block' reason, so the cause is not explained. The port code has no such option in any open PR checked.",
+      "suggested_fix": "Add an optional maxAnchorAgeSeconds to EvmPeerPortOptions, pass it to the verifier, and set a larger bound for the chain 31337 localnet profile only, or start the fixture with a block time. Show a clear 'local chain has no recent block' message for the stale-block reason. Keep 900 as the default for other networks. packages/wallet is a Tier C path, so the merge needs written owner approval."
     }
   ]
 }
