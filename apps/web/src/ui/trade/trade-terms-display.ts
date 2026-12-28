@@ -14,9 +14,9 @@ const CANONICAL_UNSIGNED = /^(0|[1-9][0-9]{0,39})$/;
 /** EVM amounts are uint256 (G16), which needs up to 78 decimal digits. */
 const CANONICAL_UNSIGNED_WIDE = /^(0|[1-9][0-9]{0,77})$/;
 const U256_MAX = (1n << 256n) - 1n;
-export const MAX_DISPLAY_DECIMALS = 38;
+const MAX_DISPLAY_DECIMALS = 38;
 /** Fiat scale is bounded to 0..6 by the G16 private agreement encoding. */
-export const MAX_FIAT_SCALE = 6;
+const MAX_FIAT_SCALE = 6;
 
 function decimalString(units: string, decimals: number): string {
   const digits = BigInt(units).toString().padStart(decimals + 1, '0');

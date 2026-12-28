@@ -2,7 +2,7 @@
 import type { ExtensionRegistry } from '../../extensions/index.ts';
 import type { SessionTransportPolicy } from '../../transport/index.ts';
 import { transportChannel, type TransportChannel, type RouteEvidence, type CoreResult } from '../../schemas/index.ts';
-import { POLICY_LIMITS, array, attempt, counter, identifier, invalid, name, record, reference, snapshotPolicy, strings, type CapabilityReference, type FeaturePolicy } from './policy.ts';
+import { POLICY_LIMITS, array, attempt, counter, identifier, invalid, record, reference, snapshotPolicy, strings, type CapabilityReference, type FeaturePolicy } from './policy.ts';
 export type UnbrokeredPath = 'static' | 'webrtc' | 'sdk';
 export interface CapabilityNode extends CapabilityReference {
   readonly moduleId: string; readonly profileId: string | null; readonly mandatory: boolean;

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDisclosureBudget } from '../src/disclosure-budget.ts';
-import { createPolicyOwner, createPolicyVault } from '../src/policy-data.ts';
+import { createPolicyOwner } from '../src/policy-data.ts';
+import { createPolicyVault } from '../src/policy-vault.ts';
 import { scope } from './support/policy-fixtures.mjs';
 
 const diagnosticCases = [

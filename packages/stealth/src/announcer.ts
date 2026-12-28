@@ -3,7 +3,7 @@ import { address, array, bareHex, bytesOf, data, diagnostic, hash, hexOf, result
 import { contextOf, profileOf, type LocalProfileId, type OfflineContext } from './profiles.ts';
 import { compressedPoint } from './math.ts';
 export const ANNOUNCEMENT_TOPIC0 = '0x5f0eab8057630ba7676c49b4f21a0231414e79474595be8e4c432fbf6bf0f4e7';
-export const MAX_ABI_DATA_BYTES = 448, MAX_METADATA_BYTES = 256;
+const MAX_ABI_DATA_BYTES = 448, MAX_METADATA_BYTES = 256;
 export interface RawAnnouncementLog { readonly address: string; readonly topics: readonly string[]; readonly data: string; }
 export interface Announcement extends DiagnosticOnly {
   readonly profileId: LocalProfileId; readonly context: OfflineContext; readonly schemeId: 1; readonly stealthAddress: string;

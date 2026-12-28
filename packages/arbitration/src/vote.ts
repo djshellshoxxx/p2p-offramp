@@ -9,7 +9,7 @@ export interface VoteInput { readonly chainId: bigint; readonly tribunal: string
   readonly round: 0 | 1; readonly jurorId: string; readonly evidenceRoot: string; readonly choice: 0 | 1 | 2; readonly salt: string; }
 export interface VoteVector extends DiagnosticOnly { readonly typeHash: string; readonly words: readonly string[]; readonly preimage: string; readonly digest: string; }
 function word(value: bigint): string { return `0x${uint(value).toString(16).padStart(64, '0')}`; }
-export function parseVote(input: unknown): VoteInput {
+function parseVote(input: unknown): VoteInput {
   const raw = data(input, ['chainId', 'tribunal', 'policyHash', 'caseId', 'round', 'jurorId', 'evidenceRoot', 'choice', 'salt']);
   const chainId = uint(raw.chainId); if (chainId === 0n) return stop();
   return Object.freeze({ chainId, tribunal: address(raw.tribunal), policyHash: hex32(raw.policyHash), caseId: hex32(raw.caseId),

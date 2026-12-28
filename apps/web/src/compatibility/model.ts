@@ -6,7 +6,7 @@
  */
 import { parseStrictJsonBytes } from '../../../../packages/schemas/index.ts';
 
-export const COMPATIBILITY_LIMITS = Object.freeze({ records: 64, evidenceBytes: 64 * 1024, capabilities: 16, limitations: 16 });
+const COMPATIBILITY_LIMITS = Object.freeze({ records: 64, evidenceBytes: 64 * 1024, capabilities: 16, limitations: 16 });
 export const REQUIRED_CAPABILITIES = Object.freeze(['secure-context', 'webcrypto', 'bounded-worker', 'indexeddb', 'file-import', 'file-export'] as const);
 export const OPTIONAL_CAPABILITIES = Object.freeze(['camera', 'share', 'clipboard'] as const);
 const connectorCapabilities = Object.freeze(['evm-injected', 'evm-discovery', 'mobile-session', 'mobile-deep-link', 'solana-wallet'] as const);

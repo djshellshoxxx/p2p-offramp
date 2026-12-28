@@ -8,7 +8,7 @@ import { createLocalnetWalletBridge } from '../apps/web/src/localnet/wallet-brid
 import { VaultStorageError } from '../packages/storage/src/idb-vault-store.ts';
 import { openEnvelope, disposeMaterial } from '../packages/storage/src/vault-crypto.ts';
 import { decodeIntentPayload, decodeBase64url } from '../packages/schemas/index.ts';
-import { buildErc20Approve, buildErc20BalanceOf, buildGetTrade, decodeTrade } from '../packages/wallet/localnet.ts';
+import { buildErc20Approve, buildErc20BalanceOf } from '../packages/wallet/localnet.ts';
 import { assertLocalnetSendMarked } from './lib/localnet-send-evidence.mjs';
 import { startLocalnetFixture } from './lib/localnet-fixture.mjs';
 

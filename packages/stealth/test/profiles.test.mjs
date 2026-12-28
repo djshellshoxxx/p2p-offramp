@@ -6,7 +6,7 @@ import { derivePublic, compressedPoint, scalarOf, publicOf, publicFromDigest, pa
 import { codeOf, bytesOf, hexOf, integer, data, array, signalAborted } from '../src/shared.ts';
 import { FIELD_PRIME, SCALAR_ORDER } from '../src/profiles.ts';
 import { decodeAnnouncement, parseMetadataHex, ANNOUNCEMENT_TOPIC0 } from '../index.ts';
-import { REF, SDK, CONTEXT, SPEND, ANNOUNCER, val, fail, logFor, word } from './fixtures/helpers.mjs';
+import { REF, CONTEXT, SPEND, ANNOUNCER, val, fail, logFor, word } from './fixtures/helpers.mjs';
 const vectorBytes = readFileSync(new URL('./fixtures/comparison-vectors.json', import.meta.url)), vectors = JSON.parse(vectorBytes);
 const rejects = (work, code) => assert.throws(work, error => codeOf(error, 'TIMEOUT') === code && codeOf(error, 'LOCKED') === code && error instanceof Error && error.message === 'Offline stealth comparison unavailable.');
 test('shared parsers reject -0, NaN, overflow, and Proxy reflection traps without leaking messages', () => {

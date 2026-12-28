@@ -3,7 +3,7 @@
  * No nesting, escapes, markup, arbitrary formatter, full ICU grammar or executable translations.
  * This module formats display text only. Canonical amounts, signed bytes and stored data never enter it for parsing.
  */
-export const LOCALE_TARGETS = Object.freeze(['en', 'fr', 'es', 'pt-BR', 'de', 'it', 'nl', 'ar', 'hi', 'zh-Hans', 'zh-Hant', 'ja', 'ko', 'id', 'tr', 'ru', 'uk', 'vi', 'th'] as const);
+const LOCALE_TARGETS = Object.freeze(['en', 'fr', 'es', 'pt-BR', 'de', 'it', 'nl', 'ar', 'hi', 'zh-Hans', 'zh-Hant', 'ja', 'ko', 'id', 'tr', 'ru', 'uk', 'vi', 'th'] as const);
 export type VariablePurpose = 'text' | 'identifier' | 'count' | 'date' | 'base-unit amount' | 'currency' | 'chain' | 'duration' | 'address';
 export type MessageVariables = Readonly<Record<string, VariablePurpose>>;
 export type MessageValues<V extends MessageVariables> = { readonly [K in keyof V]: V[K] extends 'count' | 'date' ? number : string };

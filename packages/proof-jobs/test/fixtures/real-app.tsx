@@ -1,6 +1,5 @@
 /// <reference types="vite/client" />
 /** Explicit local test composition; the default App has no proof/resource import. */
-import React from 'react';
 import {createRoot} from 'react-dom/client';
 import {App} from '../../../../apps/web/src/ui/App.tsx';
 import {startAppServices} from '../../../../apps/web/src/app-services.ts';

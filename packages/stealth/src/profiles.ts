@@ -1,5 +1,5 @@
 import { data, stop } from './shared.ts';
-export const LOCAL_PROFILE_IDS = Object.freeze(['local-erc5564-reference-xy64-v1', 'local-scopelift-ecdh33-comparison-v1'] as const);
+const LOCAL_PROFILE_IDS = Object.freeze(['local-erc5564-reference-xy64-v1', 'local-scopelift-ecdh33-comparison-v1'] as const);
 export type LocalProfileId = typeof LOCAL_PROFILE_IDS[number];
 export function profileOf(input: unknown): LocalProfileId { return typeof input === 'string' && LOCAL_PROFILE_IDS.includes(input as LocalProfileId) ? input as LocalProfileId : stop('UNSUPPORTED_PROFILE'); }
 export interface OfflineContext { readonly kind: 'offline-fixture'; readonly id: string; }

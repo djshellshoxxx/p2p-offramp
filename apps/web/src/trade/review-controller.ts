@@ -9,151 +9,67 @@
  * bypasses today's checks. Locking calls forgetSaved(): reviews loaded from the profile leave memory and any saved-review
  * result still in flight is discarded.
  */
-import { MAX_TERMS_REVIEW_BYTES, reviewTermsBytes, buildTradeDraftDocument, type RegistryLookup, type ReviewedEvmTerms, type TermsReviewRejection, type TermsReviewResult } from '../../../../packages/domain/index.ts';
-import type { AppServices } from '../app-services.ts';
-import { parseTradeDraftDefaults, type TradeDraftDefaultsV1 } from '../../../../packages/schemas/index.ts';
-import type { RuntimeErrorCode, RuntimeResult, RuntimeSavedReviewRef, RuntimeSavedReviews, RuntimeSavedReviewFavorites, RuntimeSavedReviewFavorite } from '../../../../packages/schemas/index.ts';
+import { MAX_TERMS_REVIEW_BYTES, reviewTermsBytes, buildTradeDraftDocument, type RegistryLookup, type TermsReviewResult } from '../../../../packages/domain/index.ts';
+import {
+  parseTradeDraftDefaults,
+  runtimeFailure,
+  type RuntimeResult,
+  type RuntimeSavedReviewRef,
+  type RuntimeSavedReviews,
+} from '../../../../packages/schemas/index.ts';
+import {
+  MAX_SESSION_REVIEWS,
+  IDLE_SAVED,
+  IDLE_FAVORITES,
+  bounded,
+  isRecordId,
+  localIdFrom,
+  sameReview,
+  type FileLike,
+  type ImportOutcome,
+  type ImportRejection,
+  type ImportState,
+  type RegistrySourceResult,
+  type ReviewPersistencePort,
+  type ReviewSource,
+  type SavedErrorCode,
+  type SavedReviewFavoriteStore,
+  type SavedReviewStore,
+  type StoredReview,
+  type TermsSample,
+  type TradeReviewController,
+  type TradeReviewOptions,
+  type TradeReviewSnapshot,
+  type UnreviewableSaved,
+} from './review-model.ts';
 
-export const MAX_SESSION_REVIEWS = 8;
-
-export interface TermsSample {
-  readonly id: string;
-  readonly label: string;
-  /** Produces document bytes; receives the device clock in unix seconds so samples can be relative to now. */
-  load(nowSeconds: bigint): Promise<Uint8Array>;
-}
-/** Which trusted composition supplied the registry: synthetic local demo data, or the owner-signed Sepolia registry. */
-export type RegistryLabel = 'synthetic-demo' | 'sepolia-testnet' | 'sepolia-local-proof';
-/** Public facts about a verified testnet registry, for display (manifest sequence, expiry in unix seconds). */
-export interface RegistryTrustSummary { readonly keyId: string; readonly sequence: number; readonly expiresAt: number; }
-export type RegistrySourceResult =
-  | { readonly kind: 'unavailable' }
-  | { readonly kind: 'failed' }
-  | { readonly kind: 'ready'; readonly label: RegistryLabel; readonly registry: RegistryLookup; readonly samples: readonly TermsSample[]; readonly trust?: RegistryTrustSummary };
-/** Trusted composition input. Only the demo and testnet builds supply a ready source; the default build has no approved registry. */
-export type RegistrySource = () => Promise<RegistrySourceResult>;
-export const noApprovedRegistry: RegistrySource = async () => ({ kind: 'unavailable' });
-
-export type RegistryState =
-  | { readonly kind: 'loading' } | { readonly kind: 'unavailable' } | { readonly kind: 'failed' }
-  | { readonly kind: 'ready'; readonly label: RegistryLabel; readonly samples: readonly Pick<TermsSample, 'id' | 'label'>[]; readonly trust: RegistryTrustSummary | null };
-export type ImportRejection = TermsReviewRejection | 'FILE_UNREADABLE' | 'REGISTRY_NOT_READY';
-export type ImportState =
-  | { readonly kind: 'idle' }
-  | { readonly kind: 'busy'; readonly step: 'reading' | 'checking' }
-  | { readonly kind: 'rejected'; readonly code: ImportRejection }
-  | { readonly kind: 'cancelled' }
-  | { readonly kind: 'accepted'; readonly localId: string };
-export type ReviewSource = 'file' | 'synthetic-sample' | 'local-draft';
-export interface StoredReview {
-  readonly localId: string; readonly review: ReviewedEvmTerms; readonly source: ReviewSource;
-  /** The exact reviewed bytes, kept so the review can be saved without re-reading the file. */
-  readonly bytes: Uint8Array;
-  /** Record id in the open profile, or null when only in this session. */
-  readonly savedId: string | null;
-  /** True when this review came from the profile (removed again on lock). */
-  readonly loaded: boolean;
-}
-/** Saved bytes that no longer pass review against the current registry (for example an expired deadline). */
-export interface UnreviewableSaved { readonly recordId: string; readonly code: ImportRejection; }
-export type SavedErrorCode = RuntimeErrorCode | 'REGISTRY_NOT_READY' | 'INVALID_SAVED_REVIEW' | 'REVIEW_MISSING' | 'UNKNOWN_OUTCOME';
-export type ReviewPersistencePort = Pick<AppServices, 'getSnapshot' | 'subscribe' | 'selectionScope' | 'saveTermsReview' | 'listTermsReviews' | 'deleteTermsReview' | 'listFavoriteReviews' | 'setReviewFavorite'>;
-export interface PersistenceState { readonly unlocked: boolean; readonly kind: 'idle' | 'busy' | 'saved' | 'loaded' | 'failed'; readonly code?: string; }
-export type SavedState =
-  | { readonly kind: 'idle' }
-  | { readonly kind: 'busy'; readonly action: 'save' | 'load' | 'delete' }
-  | { readonly kind: 'done'; readonly action: 'save' | 'load' | 'delete'; readonly skipped: number }
-  | { readonly kind: 'failed'; readonly action: 'save' | 'load' | 'delete'; readonly code: SavedErrorCode };
-export type FavoriteState =
-  | { readonly kind: 'idle' }
-  | { readonly kind: 'busy'; readonly action: 'load' | 'set' }
-  | ({ readonly kind: 'ready' } & RuntimeSavedReviewFavorites)
-  | { readonly kind: 'failed'; readonly code: SavedErrorCode };
-export interface TradeReviewSnapshot {
-  readonly registry: RegistryState;
-  readonly job: ImportState;
-  readonly reviews: readonly StoredReview[];
-  readonly saved: SavedState;
-  readonly unreviewable: readonly UnreviewableSaved[];
-  readonly persistence: PersistenceState;
-  readonly favorites: FavoriteState;
-}
-/** The open profile's saved-review commands (AppServices). Results are bound to that profile by the runtime. */
-export interface SavedReviewStore {
-  saveTermsReview(source: Exclude<ReviewSource, 'local-draft'>, bytes: Uint8Array, signal?: AbortSignal): Promise<RuntimeResult<RuntimeSavedReviewRef>>;
-  listTermsReviews(signal?: AbortSignal): Promise<RuntimeResult<RuntimeSavedReviews>>;
-  deleteTermsReview(recordId: string, signal?: AbortSignal): Promise<RuntimeResult<RuntimeSavedReviewRef>>;
-}
-export interface SavedReviewFavoriteStore extends SavedReviewStore {
-  listFavoriteReviews(signal?: AbortSignal): Promise<RuntimeResult<RuntimeSavedReviewFavorites>>;
-  setReviewFavorite(recordId: string, favorite: boolean, expectedRevision: number, signal?: AbortSignal): Promise<RuntimeResult<RuntimeSavedReviewFavorite>>;
-}
-/** `stale` means a newer import, cancel() or dispose() superseded this call; its result was discarded. */
-export type ImportOutcome = ImportState | { readonly kind: 'stale' };
-
-export interface TradeReviewOptions {
-  readonly source: RegistrySource;
-  readonly nowSeconds?: () => bigint;
-  readonly randomBytes?: (length: number) => Uint8Array;
-  readonly review?: (registry: RegistryLookup, bytes: Uint8Array) => Promise<TermsReviewResult>;
-}
-export interface FileLike { readonly size: number; arrayBuffer(): Promise<ArrayBuffer>; }
-
-export interface DraftRegistryIdentity {
-  readonly defaults: TradeDraftDefaultsV1; readonly chainId: string; readonly deploymentAddress: string;
-  readonly assetAddress: string | null; readonly assetDecimals: number;
-}
-export interface TradeReviewController {
-  getSnapshot(): TradeReviewSnapshot;
-  subscribe(listener: () => void): () => void;
-  /** Idempotent; later calls return the first load. */
-  loadRegistry(): Promise<void>;
-  importFile(file: FileLike): Promise<ImportOutcome>;
-  importSample(id: string): Promise<ImportOutcome>;
-  /** Re-resolves all registry identities now. This grants no signing, agreement or transaction authority. */
-  resolveDraftDefaults(input: unknown): DraftRegistryIdentity | null;
-  /** Fresh random identity and private agreement, then the same explicit local terms review. */
-  reviewDraft(input: unknown, isCurrent: () => boolean, signal?: AbortSignal): Promise<ImportOutcome>;
-  cancel(): void;
-  /** Removes from this session only; a saved copy stays in the profile. */
-  remove(localId: string): void;
-  find(localId: string): StoredReview | null;
-  saveToProfile(localId: string, store: SavedReviewStore): Promise<void>;
-  loadSaved(store?: SavedReviewStore): Promise<void>;
-  setPersistence(port: ReviewPersistencePort | null): void;
-  save(localId: string): Promise<void>;
-  deleteSaved(recordId: string, store: SavedReviewStore): Promise<void>;
-  loadFavorites(store?: SavedReviewFavoriteStore): Promise<void>;
-  setReviewFavorite(recordId: string, favorite: boolean, store: SavedReviewFavoriteStore): Promise<void>;
-  /** Reloads the profile's saved bytes through the current registry before returning a session route ID. */
-  openFavorite(recordId: string, store: SavedReviewFavoriteStore): Promise<string | null>;
-  /** Call when the profile locks or changes: drops loaded reviews and discards in-flight saved-review results. */
-  forgetSaved(): void;
-  nowSeconds(): string;
-  dispose(): void;
-}
-
-const BASE64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-/** 16 random bytes → 22 base64url characters, matching the `#/trade/<localId>` route. Never derived from terms. */
-function localIdFrom(bytes: Uint8Array): string {
-  if (bytes.byteLength !== 16) throw new Error('LOCAL_ID');
-  let bits = 0, value = 0, out = '';
-  for (const byte of bytes) {
-    value = (value << 8) | byte; bits += 8;
-    while (bits >= 6) { bits -= 6; out += BASE64URL[(value >> bits) & 63]; }
-  }
-  if (bits > 0) out += BASE64URL[(value << (6 - bits)) & 63];
-  return out;
-}
-function sameReview(a: ReviewedEvmTerms, b: ReviewedEvmTerms): boolean { return JSON.stringify(a) === JSON.stringify(b); }
-/** Saved reviews are never evicted from memory; unsaved ones keep the newest MAX_SESSION_REVIEWS. */
-function bounded(reviews: readonly StoredReview[]): readonly StoredReview[] {
-  const unsaved = reviews.filter(item => item.savedId === null);
-  const keep = new Set(unsaved.slice(-MAX_SESSION_REVIEWS));
-  return Object.freeze(reviews.filter(item => item.savedId !== null || keep.has(item)));
-}
-const IDLE_SAVED: SavedState = Object.freeze({ kind: 'idle' });
-const IDLE_FAVORITES: FavoriteState = Object.freeze({ kind: 'idle' });
+export { MAX_SESSION_REVIEWS, noApprovedRegistry } from './review-model.ts';
+export type {
+  TermsSample,
+  RegistryLabel,
+  RegistryTrustSummary,
+  RegistrySourceResult,
+  RegistrySource,
+  RegistryState,
+  ImportRejection,
+  ImportState,
+  ReviewSource,
+  StoredReview,
+  UnreviewableSaved,
+  SavedErrorCode,
+  ReviewPersistencePort,
+  PersistenceState,
+  SavedState,
+  FavoriteState,
+  TradeReviewSnapshot,
+  SavedReviewStore,
+  SavedReviewFavoriteStore,
+  ImportOutcome,
+  TradeReviewOptions,
+  FileLike,
+  DraftRegistryIdentity,
+  TradeReviewController,
+} from './review-model.ts';
 
 export function createTradeReviewController(options: TradeReviewOptions): TradeReviewController {
   const now = options.nowSeconds ?? (() => BigInt(Math.floor(Date.now() / 1000)));
@@ -319,12 +235,12 @@ export function createTradeReviewController(options: TradeReviewOptions): TradeR
       publish({ saved: Object.freeze({ kind: 'busy', action: 'save' }), favorites: IDLE_FAVORITES });
       let result: RuntimeResult<RuntimeSavedReviewRef>;
       const abort=new AbortController(); savedAbort=abort; const copy=item.bytes.slice(); transient.add(copy);
-      try { result = await store.saveTermsReview(item.source, copy, abort.signal); } catch { result = { ok: false, error: { code: 'PROTOCOL_ERROR', messageKey: 'runtime.error.protocol_error' } }; }
+      try { result = await store.saveTermsReview(item.source, copy, abort.signal); } catch { result = runtimeFailure('PROTOCOL_ERROR'); }
       finally { copy.fill(0); transient.delete(copy); if(savedAbort===abort)savedAbort=undefined; }
       if (mine !== savedGeneration || disposed) return;
       if (!result.ok) { publish({ saved: Object.freeze({ kind: 'failed', action: 'save', code: result.error.code }) }); return; }
       const recordId = result.value.recordId;
-      if(!/^[0-9a-f]{32}$/.test(recordId)){unavailable('save','PROTOCOL_ERROR');return;}
+      if (!isRecordId(recordId)) { unavailable('save', 'PROTOCOL_ERROR'); return; }
       const reviews = Object.freeze(snapshot.reviews.map(entry => entry.localId === localId ? Object.freeze({ ...entry, savedId: recordId }) : entry));
       publish({ reviews, saved: Object.freeze({ kind: 'done', action: 'save', skipped: 0 }) });
     },
@@ -342,7 +258,7 @@ export function createTradeReviewController(options: TradeReviewOptions): TradeR
       try {
       let listed: RuntimeResult<RuntimeSavedReviews>;
       try { listed = await store.listTermsReviews(abort.signal); }
-      catch { listed = { ok: false, error: { code: 'PROTOCOL_ERROR', messageKey: 'runtime.error.protocol_error' } }; }
+      catch { listed = runtimeFailure('PROTOCOL_ERROR'); }
       if (listed.ok) {
         // Runtime replies transfer fresh buffers to this controller. Own them before validation or awaits so
         // lock/dispose clears even an invalid list or an uncooperative review. A retained review is never borrowed.
@@ -355,7 +271,7 @@ export function createTradeReviewController(options: TradeReviewOptions): TradeR
       const checked: { readonly recordId: string; readonly source: ReviewSource; readonly bytes: Uint8Array; readonly result: TermsReviewResult }[] = [];
       if(listed.value.items.length>MAX_SESSION_REVIEWS || new Set(listed.value.items.map(item=>item.recordId)).size!==listed.value.items.length)throw Error();
       for (const item of listed.value.items) {
-        if(!/^[0-9a-f]{32}$/.test(item.recordId)||!(item.bytes instanceof Uint8Array)||item.bytes.length>MAX_TERMS_REVIEW_BYTES||!['file','synthetic-sample'].includes(item.source))throw Error();
+        if (!isRecordId(item.recordId) || !(item.bytes instanceof Uint8Array) || item.bytes.length > MAX_TERMS_REVIEW_BYTES || !['file', 'synthetic-sample'].includes(item.source)) throw Error();
         const original=item.bytes.slice(), copy=item.bytes.slice(); own(original); own(copy);
         let result: TermsReviewResult;
         try { result = await review(lookup, copy); } catch { result = { ok: false, code: 'UNAVAILABLE' }; }
@@ -405,7 +321,7 @@ export function createTradeReviewController(options: TradeReviewOptions): TradeR
       retireFavorites();
       publish({ saved: Object.freeze({ kind: 'busy', action: 'delete' }), favorites: IDLE_FAVORITES });
       let result: RuntimeResult<RuntimeSavedReviewRef>;
-      try { result = await store.deleteTermsReview(recordId); } catch { result = { ok: false, error: { code: 'PROTOCOL_ERROR', messageKey: 'runtime.error.protocol_error' } }; }
+      try { result = await store.deleteTermsReview(recordId); } catch { result = runtimeFailure('PROTOCOL_ERROR'); }
       if (mine !== savedGeneration || disposed) return;
       // NOT_FOUND means it is already gone from the profile: reflect that instead of keeping a stale saved mark.
       if (!result.ok && result.error.code !== 'NOT_FOUND') { publish({ saved: Object.freeze({ kind: 'failed', action: 'delete', code: result.error.code }) }); return; }
@@ -429,7 +345,7 @@ export function createTradeReviewController(options: TradeReviewOptions): TradeR
         if (!result.ok) { favoriteFailure(result.error.code); return; }
         const { revision, recordIds } = result.value;
         if (!Number.isSafeInteger(revision) || revision < 0 || !Array.isArray(recordIds) || recordIds.length > MAX_SESSION_REVIEWS ||
-            recordIds.some(id => typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id)) || new Set(recordIds).size !== recordIds.length) {
+            recordIds.some(id => !isRecordId(id)) || new Set(recordIds).size !== recordIds.length) {
           favoriteFailure('PROTOCOL_ERROR'); return;
         }
         publish({ favorites: Object.freeze({ kind: 'ready', revision, recordIds: Object.freeze([...recordIds]) }) });
@@ -441,7 +357,7 @@ export function createTradeReviewController(options: TradeReviewOptions): TradeR
       if (port && port.getSnapshot().state !== 'unlocked') { favoriteFailure('LOCKED'); return; }
       const observed = snapshot.favorites;
       if (observed.kind !== 'ready') { favoriteFailure('CONFLICT'); return; }
-      if (typeof favorite !== 'boolean' || !/^[0-9a-f]{32}$/.test(recordId) ||
+      if (typeof favorite !== 'boolean' || !isRecordId(recordId) ||
           (favorite ? !snapshot.reviews.some(item => item.savedId === recordId) : !observed.recordIds.includes(recordId))) {
         favoriteFailure('REVIEW_MISSING'); return;
       }
@@ -487,6 +403,6 @@ export function createTradeReviewController(options: TradeReviewOptions): TradeR
     },
     save(localId:string){ if(!port){unavailable('save','LOCKED');return Promise.resolve();}return this.saveToProfile(localId,port); },
     nowSeconds: () => now().toString(),
-    dispose() { listeners.clear(); clearSession(); unsubscribe?.();port=null;disposed = true; generation++; listeners.clear(); },
+    dispose() { listeners.clear(); clearSession(); unsubscribe?.(); port = null; disposed = true; generation++; },
   });
 }

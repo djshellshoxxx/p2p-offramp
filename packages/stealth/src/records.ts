@@ -17,7 +17,7 @@ export function bindingOf(input: unknown): ComparisonBinding {
   return Object.freeze({ profileId: profileOf(raw.profileId), context: contextOf(raw.context), viewingPublicKeyHex, spendingPublicKeyHex });
 }
 export const bindingText = (binding: ComparisonBinding): string => JSON.stringify(binding);
-export const digestText = (text: string): string => { const bytes = new TextEncoder().encode(text); try { return hexOf(keccak_256(bytes)); } finally { bytes.fill(0); } };
+const digestText = (text: string): string => { const bytes = new TextEncoder().encode(text); try { return hexOf(keccak_256(bytes)); } finally { bytes.fill(0); } };
 export const scopeHashOf = (binding: ComparisonBinding): string => digestText('offline-stealth-scope/v1\0' + bindingText(binding));
 export const cursorIdOf = (scopeHash: string): string => digestText(CURSOR_FORMAT + '\0' + scopeHash).slice(0, 32);
 export const candidateKey = (event: ObservedAnnouncement): string => `${event.blockHash}:${event.transactionHash}:${event.logIndex}`;
