@@ -403,7 +403,7 @@ export function getSummary(root = DEFAULT_ROOT) {
       'domain & schemas are pure (zero npm imports, Node builtins, or browser/wallet globals)',
       '9 D7 optional packages statically excluded from all core builds',
       'apps/web/src/ui/locale/en.ts has 6 monitored claim strings bound in docs/wiki-source/claims-register.json',
-      'D8 merge policy: Tier A/B = CI + review; Tier C (contracts/signing/terms/vault-crypto/recovery/trust) = written owner approval',
+      'D8 merge policy: Tier A = green CI + independent review (0 High/Med); Tier B = Tier A + CodeRabbit or Qodo review pass with findings answered in the PR; Tier C (contracts/signing/terms/vault-crypto/recovery/trust) = written owner approval',
       'D9 sendMarkedAt is monotonic in markSending CAS; never cleared or auto-resent',
     ],
     keyCommands: [
@@ -559,6 +559,19 @@ function loadPackageScripts(root) {
 function isContainedPath(realRoot, candidate) {
   const rel = relative(realRoot, candidate);
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function buildNodeTestSuiteCommand(dirPrefix, files, { needsTsx = true } = {}) {
+  const prefix = `${dirPrefix}/`;
+  const isTopLevel = file => file.startsWith(prefix) && !file.slice(prefix.length).includes('/') && file.endsWith('.test.mjs');
+  const topLevel = files.filter(isTopLevel);
+  const nested = files.filter(file => !isTopLevel(file));
+  const targets = [];
+  if (topLevel.length) targets.push(`${dirPrefix}/*.test.mjs`);
+  if (nested.length) targets.push(...nested);
+  if (!targets.length) return null;
+  const runner = needsTsx ? 'node --import ./scripts/test-support/register-tsx.mjs --test' : 'node --test';
+  return `${runner} ${targets.join(' ')}`;
 }
 
 export function findTests(root = DEFAULT_ROOT, rawTarget) {
@@ -754,6 +767,44 @@ export function findTests(root = DEFAULT_ROOT, rawTarget) {
     const pkgNodeTests = [...packageTests].filter(t => t.endsWith('.test.mjs'));
     if (pkgNodeTests.length) {
       recommendedCommands.push(`node --import ./scripts/test-support/register-tsx.mjs --test packages/${pkgName}/test/*.test.mjs`);
+    }
+  } else if (pkgName === 'apps/web') {
+    const hasScript = name => Object.hasOwn(scripts, name) && typeof scripts[name] === 'string' && scripts[name].trim().length > 0;
+    const webNodeTests = [...packageTests].filter(t => t.startsWith('apps/web/test/') && t.endsWith('.test.mjs'));
+    const webScriptTests = [...packageTests].filter(t => t.startsWith('apps/web/scripts/') && t.endsWith('.test.mjs'));
+
+    if (sourcePath?.startsWith('apps/web/scripts/')) {
+      const scriptCmd = buildNodeTestSuiteCommand('apps/web/scripts', webScriptTests, { needsTsx: false });
+      const fallbackWebCmd = scriptCmd ? null : buildNodeTestSuiteCommand('apps/web/test', webNodeTests, { needsTsx: true });
+      if (scriptCmd) recommendedCommands.push(scriptCmd);
+      else if (fallbackWebCmd) recommendedCommands.push(fallbackWebCmd);
+    } else {
+      const webCmd = buildNodeTestSuiteCommand('apps/web/test', webNodeTests, { needsTsx: true });
+      if (webCmd) recommendedCommands.push(webCmd);
+      if (webScriptTests.length && (!webCmd || (!sourcePath && !hasScript('test:build-policy')))) {
+        const scriptCmd = buildNodeTestSuiteCommand('apps/web/scripts', webScriptTests, { needsTsx: false });
+        if (scriptCmd) recommendedCommands.push(scriptCmd);
+      }
+    }
+
+    if (hasScript('test:build-policy')) {
+      recommendedCommands.push('npm run test:build-policy');
+    }
+    if (sourcePath?.startsWith('apps/web/src/localnet/') && hasScript('test:localnet:browser')) {
+      recommendedCommands.push('npm run test:localnet:browser');
+    } else if (sourcePath?.startsWith('apps/web/src/solana-localnet/') && hasScript('test:solana:browser')) {
+      recommendedCommands.push('npm run test:solana:browser');
+    } else if (sourcePath?.startsWith('apps/web/src/qr/') && hasScript('test:qr:browser')) {
+      recommendedCommands.push('npm run test:qr:browser');
+    } else if (sourcePath?.startsWith('apps/web/src/ui/') && hasScript('test:web:browser')) {
+      recommendedCommands.push('npm run test:web:browser');
+    } else if (
+      (sourcePath?.startsWith('apps/web/src/workers/') ||
+        sourcePath?.startsWith('apps/web/src/runtime/') ||
+        sourcePath?.startsWith('apps/web/src/content-policy/')) &&
+      hasScript('test:browser')
+    ) {
+      recommendedCommands.push('npm run test:browser');
     }
   }
   if (pkgName === 'contracts/evm') recommendedCommands.push('npm run test:evm');

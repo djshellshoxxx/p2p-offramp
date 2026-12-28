@@ -55,8 +55,20 @@ test('summary returns compact <1,500-token orientation with exact repository inv
   const text = formatSummary(data);
   const estTokens = Math.ceil(Buffer.byteLength(text, 'utf8') / 4);
   assert.ok(estTokens < 1500, `expected <1500 est tokens, got ${estTokens}`);
+  assert.ok(estTokens < 500, `expected <500 est tokens, got ${estTokens}`);
   assert.match(text, /ReleaseEnabled=0/);
   assert.match(text, /D8 merge policy/);
+
+  const d8Invariant = data.invariants.find(line => line.startsWith('D8 merge policy:'));
+  assert.ok(d8Invariant, 'expected D8 merge policy invariant in summary data');
+  assert.match(d8Invariant, /Tier A\b/);
+  assert.match(d8Invariant, /Tier B\b/);
+  assert.match(d8Invariant, /CodeRabbit or Qodo/);
+  assert.match(d8Invariant, /findings answered in the PR/);
+  assert.match(d8Invariant, /Tier C\b.*written owner approval/);
+  assert.doesNotMatch(d8Invariant, /Tier A\/B = CI \+ review/);
+  assert.match(text, /CodeRabbit or Qodo/);
+  assert.match(text, /findings answered in the PR/);
 });
 
 test('feature lookup matches specs, packages, contracts, tests, and active docs without archive noise', () => {
@@ -437,4 +449,169 @@ test('D8 Tier B guidance retains named automated review and answered findings', 
   assert.equal(escalated.tier, 'Tier C');
   assert.match(escalated.approvalHint, /Written owner approval/);
   assert.equal(classifyChangesTier(['agents.md']).tier, 'Tier A');
+});
+
+test('apps/web unmapped files recommend web behavioral fallbacks in findTests and analyzeChanged without duplicates', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'repo-nav-web-fallback-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  writeFixtureFile(
+    dir,
+    'package.json',
+    JSON.stringify({
+      name: 'fixture',
+      scripts: {
+        test: 'node --test',
+        'test:build-policy': 'node --test apps/web/scripts/artifact-policy.test.mjs',
+        'test:web:browser': 'node scripts/test-web-build-browser.mjs',
+        'test:localnet:browser': 'node scripts/test-localnet-browser.mjs',
+        'test:solana:browser': 'node scripts/test-solana-localnet-browser.mjs',
+        'test:qr:browser': 'node scripts/test-qr-browser.mjs',
+        'test:browser': 'node scripts/test-vault-browser.mjs',
+      },
+    })
+  );
+
+  const unmappedUi = 'apps/web/src/ui/UnmappedPanel.tsx';
+  const secondUnmappedUi = 'apps/web/src/ui/SecondUnmappedPanel.tsx';
+  const mappedUi = 'apps/web/src/ui/MappedPanel.tsx';
+  const unmappedLocalnet = 'apps/web/src/localnet/UnmappedReceipt.tsx';
+  const unmappedSolana = 'apps/web/src/solana-localnet/UnmappedSolana.ts';
+  const unmappedQr = 'apps/web/src/qr/UnmappedScanner.ts';
+  const unmappedWorker = 'apps/web/src/workers/unmapped.worker.ts';
+  const unmappedPkg = 'packages/qr/src/unmapped.ts';
+  const directPkg = 'packages/domain/src/tx-lifecycle.ts';
+
+  writeFixtureFile(dir, unmappedUi, 'export const UnmappedPanel = () => null;\n');
+  writeFixtureFile(dir, secondUnmappedUi, 'export const SecondUnmappedPanel = () => null;\n');
+  writeFixtureFile(dir, mappedUi, 'export const MappedPanel = () => null;\n');
+  writeFixtureFile(dir, unmappedLocalnet, 'export const UnmappedReceipt = () => null;\n');
+  writeFixtureFile(dir, unmappedSolana, 'export const solanaHelper = 1;\n');
+  writeFixtureFile(dir, unmappedQr, 'export const scanner = 1;\n');
+  writeFixtureFile(dir, unmappedWorker, 'export const worker = 1;\n');
+  writeFixtureFile(dir, 'apps/web/test/other.test.mjs', 'export const ok = true;\n');
+  writeFixtureFile(dir, 'apps/web/test/mapped-panel.test.mjs', 'import "../src/ui/MappedPanel.tsx";\n');
+  writeFixtureFile(dir, unmappedPkg, 'export const unmapped = 1;\n');
+  writeFixtureFile(dir, 'packages/qr/src/codec.ts', 'export const codec = 1;\n');
+  writeFixtureFile(dir, 'packages/qr/test/codec.test.mjs', 'import "../src/codec.ts";\n');
+  writeFixtureFile(dir, directPkg, 'export const step = 1;\n');
+  writeFixtureFile(dir, 'packages/domain/test/tx-lifecycle.test.mjs', 'import "../src/tx-lifecycle.ts";\n');
+
+  const webFallback = 'node --import ./scripts/test-support/register-tsx.mjs --test apps/web/test/*.test.mjs';
+  const qrFallback = 'node --import ./scripts/test-support/register-tsx.mjs --test packages/qr/test/*.test.mjs';
+  const directPkgCmd = 'node --import ./scripts/test-support/register-tsx.mjs --test packages/domain/test/tx-lifecycle.test.mjs';
+  const directWebCmd = 'node --import ./scripts/test-support/register-tsx.mjs --test apps/web/test/mapped-panel.test.mjs';
+
+  // Unmapped web UI file recommends web Node suite + build-policy + UI browser gate + typecheck/boundaries
+  const uiRes = findTests(dir, unmappedUi);
+  assert.deepEqual(uiRes.directTests, []);
+  assert.ok(uiRes.packageTests.includes('apps/web/test/other.test.mjs'));
+  assert.ok(uiRes.recommendedCommands.includes(webFallback));
+  assert.ok(uiRes.recommendedCommands.includes('npm run test:build-policy'));
+  assert.ok(uiRes.recommendedCommands.includes('npm run test:web:browser'));
+  assert.ok(uiRes.recommendedCommands.includes('npm run typecheck'));
+  assert.ok(uiRes.recommendedCommands.includes('npm run check:boundaries'));
+
+  // Area-specific browser gates for localnet, solana-localnet, qr, and workers
+  const localnetRes = findTests(dir, unmappedLocalnet);
+  assert.deepEqual(localnetRes.directTests, []);
+  assert.ok(localnetRes.recommendedCommands.includes(webFallback));
+  assert.ok(localnetRes.recommendedCommands.includes('npm run test:localnet:browser'));
+  assert.ok(!localnetRes.recommendedCommands.includes('npm run test:web:browser'));
+
+  const solanaRes = findTests(dir, unmappedSolana);
+  assert.deepEqual(solanaRes.directTests, []);
+  assert.ok(solanaRes.recommendedCommands.includes(webFallback));
+  assert.ok(solanaRes.recommendedCommands.includes('npm run test:solana:browser'));
+  assert.ok(!solanaRes.recommendedCommands.includes('npm run test:localnet:browser'));
+
+  const qrRes = findTests(dir, unmappedQr);
+  assert.deepEqual(qrRes.directTests, []);
+  assert.ok(qrRes.recommendedCommands.includes(webFallback));
+  assert.ok(qrRes.recommendedCommands.includes('npm run test:qr:browser'));
+
+  const workerRes = findTests(dir, unmappedWorker);
+  assert.deepEqual(workerRes.directTests, []);
+  assert.ok(workerRes.recommendedCommands.includes(webFallback));
+  assert.ok(workerRes.recommendedCommands.includes('npm run test:browser'));
+
+  // Direct-match minimality preserved when a direct web test exists
+  const mappedRes = findTests(dir, mappedUi);
+  assert.deepEqual(mappedRes.directTests, ['apps/web/test/mapped-panel.test.mjs']);
+  assert.ok(mappedRes.recommendedCommands.includes(directWebCmd));
+  assert.ok(!mappedRes.recommendedCommands.includes(webFallback));
+  assert.ok(!mappedRes.recommendedCommands.includes('npm run test:web:browser'));
+
+  // analyzeChanged with unmapped web alone
+  const webOnly = analyzeChanged(dir, 'HEAD', { files: [unmappedUi] });
+  assert.deepEqual(webOnly.directTests, []);
+  assert.equal(webOnly.verificationCommands.filter(c => c === webFallback).length, 1);
+  assert.equal(webOnly.verificationCommands.filter(c => c === 'npm run test:build-policy').length, 1);
+  assert.equal(webOnly.verificationCommands.filter(c => c === 'npm run test:web:browser').length, 1);
+  assert.equal(webOnly.verificationCommands.filter(c => c === 'npm run typecheck').length, 1);
+  assert.equal(webOnly.verificationCommands.filter(c => c === 'npm run check:boundaries').length, 1);
+
+  // analyzeChanged mixed: multiple unmapped web + direct package + unmapped package, deduplicated
+  const mixed = analyzeChanged(dir, 'HEAD', {
+    files: [unmappedUi, directPkg, secondUnmappedUi, unmappedPkg, unmappedUi],
+  });
+  assert.deepEqual(mixed.directTests, ['packages/domain/test/tx-lifecycle.test.mjs']);
+  assert.equal(mixed.verificationCommands.filter(c => c === directPkgCmd).length, 1);
+  assert.equal(mixed.verificationCommands.filter(c => c === qrFallback).length, 1);
+  assert.equal(mixed.verificationCommands.filter(c => c === webFallback).length, 1);
+  assert.equal(mixed.verificationCommands.filter(c => c === 'npm run test:build-policy').length, 1);
+  assert.equal(mixed.verificationCommands.filter(c => c === 'npm run test:web:browser').length, 1);
+  assert.equal(mixed.verificationCommands.filter(c => c === 'npm run typecheck').length, 1);
+  assert.equal(mixed.verificationCommands.filter(c => c === 'npm run check:boundaries').length, 1);
+
+  // Real repository app-level target covers discovered apps/web/test suite and build policy
+  const realWeb = findTests(DEFAULT_ROOT, 'apps/web');
+  assert.ok(realWeb.recommendedCommands.includes(webFallback));
+  assert.ok(realWeb.recommendedCommands.includes('npm run test:build-policy'));
+});
+
+test('apps/web fallback avoids nonexistent test globs when web suite is absent or nested-only', t => {
+  const absentDir = mkdtempSync(join(tmpdir(), 'repo-nav-web-absent-'));
+  const nestedDir = mkdtempSync(join(tmpdir(), 'repo-nav-web-nested-'));
+  t.after(() => {
+    rmSync(absentDir, { recursive: true, force: true });
+    rmSync(nestedDir, { recursive: true, force: true });
+  });
+
+  // Absent web test suite + minimal package.json
+  writeFixtureFile(absentDir, 'package.json', JSON.stringify({ name: 'fixture', scripts: { test: 'node --test' } }));
+  writeFixtureFile(absentDir, 'apps/web/src/ui/UnmappedPanel.tsx', 'export const x = 1;\n');
+
+  const absentRes = findTests(absentDir, 'apps/web/src/ui/UnmappedPanel.tsx');
+  assert.deepEqual(absentRes.directTests, []);
+  assert.deepEqual(absentRes.packageTests, []);
+  assert.deepEqual(absentRes.recommendedCommands, ['npm run typecheck', 'npm run check:boundaries']);
+
+  const absentChanged = analyzeChanged(absentDir, 'HEAD', { files: ['apps/web/src/ui/UnmappedPanel.tsx'] });
+  assert.ok(!absentChanged.verificationCommands.some(c => c.includes('apps/web/test/')));
+  assert.ok(!absentChanged.verificationCommands.includes('npm run test:web:browser'));
+  assert.ok(absentChanged.verificationCommands.includes('npm run typecheck'));
+  assert.ok(absentChanged.verificationCommands.includes('npm run check:boundaries'));
+  assert.ok(absentChanged.verificationCommands.includes('npm run test:build-policy'));
+
+  // Nested-only web test suite avoids unmatched top-level glob and targets discovered nested test
+  writeFixtureFile(nestedDir, 'package.json', JSON.stringify({ name: 'fixture', scripts: { test: 'node --test' } }));
+  writeFixtureFile(nestedDir, 'apps/web/src/ui/UnmappedPanel.tsx', 'export const x = 1;\n');
+  writeFixtureFile(nestedDir, 'apps/web/test/nested/panel.test.mjs', 'export const ok = true;\n');
+
+  const nestedRes = findTests(nestedDir, 'apps/web/src/ui/UnmappedPanel.tsx');
+  assert.deepEqual(nestedRes.directTests, []);
+  assert.ok(
+    nestedRes.recommendedCommands.includes(
+      'node --import ./scripts/test-support/register-tsx.mjs --test apps/web/test/nested/panel.test.mjs'
+    )
+  );
+  assert.ok(!nestedRes.recommendedCommands.some(c => c.includes('apps/web/test/*.test.mjs')));
+
+  // Unmapped apps/web/scripts/* file falls back to discovered apps/web/scripts/*.test.mjs
+  writeFixtureFile(nestedDir, 'apps/web/scripts/unmapped-helper.mjs', 'export const h = 1;\n');
+  writeFixtureFile(nestedDir, 'apps/web/scripts/artifact-policy.test.mjs', 'export const ok = true;\n');
+  const scriptRes = findTests(nestedDir, 'apps/web/scripts/unmapped-helper.mjs');
+  assert.deepEqual(scriptRes.directTests, []);
+  assert.ok(scriptRes.recommendedCommands.includes('node --test apps/web/scripts/*.test.mjs'));
 });
