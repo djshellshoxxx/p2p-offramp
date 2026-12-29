@@ -3,7 +3,7 @@
 ## Continuation decision
 
 This work resumes the unimplemented **Needs Lane A #6** item in the
-[merged Lane B handoff](../consolidation/LANE-B-PROGRESS.md). The baseline is
+[merged Lane B handoff](../../consolidation/LANE-B-PROGRESS.md). The baseline is
 [`main@fdf346ab8e6aacc60b501007ec10ec7ee840a701`](https://github.com/djshellshoxxx/p2p-offramp/commit/fdf346ab8e6aacc60b501007ec10ec7ee840a701).
 That main already contains #274, #276 and #277. The current
 [coordinator checkpoint](https://github.com/djshellshoxxx/p2p-offramp/blob/7501b1eeb5d4957787d2582362f195779919924b/docs/engineering/CONSOLIDATION_HANDOFF.md)
@@ -143,17 +143,17 @@ physical-wallet, public-cluster or release qualification is claimed locally.
 ## Integration gates and next work
 
 This is **D8 Tier B tooling**. The independent review above does not replace
-the accepted [CodeRabbit-or-Qodo review requirement](../adr/proposed/D8-merge-policy-and-branch-protection.md).
+the accepted [CodeRabbit-or-Qodo review requirement](../../adr/proposed/D8-merge-policy-and-branch-protection.md).
 The published source needs its own hosted checks and that named-service review
 before integration. Land this shared guard before the individual optional
 intakes; this patch does not qualify their implementations or resolve their
 separate findings.
 
-The [same current handoff](../consolidation/LANE-B-PROGRESS.md) identifies the
+The [same current handoff](../../consolidation/LANE-B-PROGRESS.md) identifies the
 next payment-safety issue: B1b F1, cancelled native Solana intents exhausting
 the per-trade journal. It requires a bounded-retention design preserving
 durable send evidence and successor relationships. #278 and #279 already own
 separate Solana regression work and remain subject to their current-target
 and Tier C approval gates. Freeze-authority metadata needs an explicit registry
 version or signed-sidecar decision. D3 is accepted; D2 owner trust material
-remains outstanding in the [accepted-decision index](../adr/ACCEPTED-DECISIONS-2026-11-04.md).
+remains outstanding in the [accepted-decision index](../../adr/ACCEPTED-DECISIONS-2026-11-04.md).

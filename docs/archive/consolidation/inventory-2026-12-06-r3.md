@@ -2,7 +2,7 @@
 
 **Supersedes revision 2 for graph facts. Revisions 1 and 2 are kept byte-identical as historical evidence; do not use their counts.**
 
-Status: graph/patch evidence only, not a disposition or closure ledger. Canonical: [`docs/consolidation/LEDGER.md`](LEDGER.md), `docs/engineering/CONSOLIDATION_HANDOFF.md`, and the newest #245 checkpoint ([continuation 135](https://github.com/djshellshoxxx/p2p-offramp/pull/245#issuecomment-7453729468) or newer). Existing historical dispositions (see #298 continuation 144 crosswalk) override these classes. ReleaseEnabled=0.
+Status: graph/patch evidence only, not a disposition or closure ledger. Canonical: [`docs/consolidation/LEDGER.md`](../../consolidation/LEDGER.md), `docs/engineering/CONSOLIDATION_HANDOFF.md`, and the newest #245 checkpoint ([continuation 135](https://github.com/djshellshoxxx/p2p-offramp/pull/245#issuecomment-7453729468) or newer). Existing historical dispositions (see #298 continuation 144 crosswalk) override these classes. ReleaseEnabled=0.
 
 ## Why R1/R2 were wrong (verified cause)
 R1 and R2 were generated in a **shallow clone** (`git rev-parse --is-shallow-repository` = `true`, 13 shallow boundaries; `git rev-list --count origin/main` = 630 instead of 1,221). Shallow history hides ancestry, so `git rev-list --left-right --count` and `git cherry` gave wrong ahead/behind and false non-ancestor rows. Example: `g25-public-endpoint-regression` behind 462 (R2) vs 914 (full). After `git fetch --unshallow`, counts match the coordinator's REST full-graph cross-check (162 ancestors = R2's 132 + the 30 rows flagged in continuation 141).
