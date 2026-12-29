@@ -19,7 +19,7 @@ export type LocalnetCommand =
   | { readonly type: 'backup.verify'; readonly profileId: string; readonly bytes: Uint8Array; readonly passphrase: string }
   | { readonly type: 'profile.adoptRestored'; readonly profileId: string; readonly sourceProfileId: string; readonly passphrase: string; readonly confirmed: true }
   | { readonly type: 'backup.restore'; readonly bytes: Uint8Array; readonly sourcePassphrase: string; readonly destinationPassphrase: string }
-  | { readonly type: 'ad.publish'; readonly assetId: string; readonly amountBaseUnits: string; readonly currency: string }
+  | { readonly type: 'ad.publish'; readonly assetId: string; readonly amountBaseUnits: string; readonly currency: string; readonly sourceAdKey?: string }
   | { readonly type: 'ad.take'; readonly adKey: string }
   | { readonly type: 'ad.withdraw'; readonly adKey: string; readonly eventId: string }
   | { readonly type: 'session.select'; readonly sessionId: string }
@@ -40,7 +40,12 @@ export type LocalnetCommand =
       /** Required only for release: the seller explicitly checked their bank account. Never inferred from chat. */
       readonly fiatReceiptConfirmed?: boolean }
   | { readonly type: 'review.confirm'; readonly reviewId: string; readonly manualRisk?: ManualRiskAcknowledgement }
-  | { readonly type: 'chat.send'; readonly tradeId: string; readonly text: string };
+  | { readonly type: 'chat.send'; readonly tradeId: string; readonly text: string }
+  /** Republishes the identical, already signed gift wrap of one unacknowledged outbound chat message. Never re-signs or auto-retries. */
+  | { readonly type: 'chat.retry'; readonly tradeId: string; readonly messageId: string }
+  /** Persists strictly PII-redacted, SHA-256-committed local evidence state in the encrypted profile vault. Never grants settlement authority. */
+  | { readonly type: 'evidence.save'; readonly tradeId: string; readonly stateJson: string }
+  | { readonly type: 'evidence.clear'; readonly tradeId: string };
 
 export interface LocalnetWalletRequest { readonly method: 'eth_signTypedData_v4' | 'eth_sendTransaction'; readonly params: readonly unknown[]; }
 export interface LocalnetReview {
@@ -104,6 +109,7 @@ export interface LocalnetTradeView {
   /** Earlier finalized aggregate `pendingWithdrawals` observation for this recipient/asset before a later change, if observed. */
   readonly priorCreditOf?: string | null;
   readonly id: string; readonly sessionId: string | null; readonly role: 'seller' | 'buyer'; readonly restored: boolean;
+  readonly escrowAddress?: string;
   readonly seller: string; readonly buyer: string; readonly assetId: string; readonly amountBaseUnits: string;
   readonly fiatCurrency: string; readonly fiatMinorUnits: string; readonly fiatScale: number;
   readonly canCheckPayment: boolean; readonly payment: LocalnetPayment | null;
@@ -127,7 +133,16 @@ export interface LocalnetTradeView {
   readonly chatUnavailable: boolean;
   /** The saved history holds its maximum, so further messages in either direction are refused. */
   readonly chatRefusal: 'CHAT_HISTORY_FULL' | null;
-  readonly chat: readonly { readonly id: string; readonly direction: 'inbound' | 'outbound'; readonly text: string; readonly createdAt: number }[];
+  readonly chat: readonly {
+    readonly id: string;
+    readonly direction: 'inbound' | 'outbound';
+    readonly text: string;
+    readonly createdAt: number;
+    readonly deliveryState?: 'pending' | 'unknown' | 'accepted' | 'rejected' | 'expired';
+    readonly retriesLeft?: number;
+  }[];
+  /** Strictly redacted, SHA-256-committed evidence JSON persisted inside the encrypted profile vault. Non-authoritative. */
+  readonly evidenceJson?: string | null;
   readonly approval: { readonly token: string; readonly spender: string; readonly allowanceBaseUnits: string;
     readonly balanceBaseUnits: string; readonly settled: boolean; readonly nextAmountBaseUnits: string | null } | null;
   readonly tokenReadError: boolean;

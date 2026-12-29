@@ -80,8 +80,14 @@
 .localnet-message-seq { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .78rem; padding: .1rem .35rem; border: 1px solid var(--line); border-radius: 3px; color: var(--muted); }
 .localnet-message-time { color: var(--muted); font-size: .8rem; }
 .localnet-delivery-badge { font-size: .76rem; padding: .12rem .45rem; border-radius: 3px; border: 1px solid var(--line); color: var(--muted); background: #edf1ef; }
-.localnet-delivery-peer-received { color: #19543f; background: #e6f4ee; border-color: #9bcab8; }
-.localnet-delivery-saved-local { color: #6c4a0d; background: #fbf4e4; border-color: #dfc389; }
+.localnet-delivery-peer-received,
+.localnet-delivery-relay-accepted { color: #19543f; background: #e6f4ee; border-color: #9bcab8; }
+.localnet-delivery-saved-local,
+.localnet-delivery-delivery-unknown { color: #6c4a0d; background: #fbf4e4; border-color: #dfc389; }
+.localnet-delivery-delivery-rejected,
+.localnet-delivery-delivery-expired { color: #7a1f1f; background: #fdecec; border-color: #e4a5a5; }
+.localnet-chat-retry-btn { min-height: 36px; padding: .2rem .6rem; font-size: .8rem; }
+.localnet-journey [hidden] { display: none !important; }
 
 .localnet-journey button:disabled { cursor: default; }
 

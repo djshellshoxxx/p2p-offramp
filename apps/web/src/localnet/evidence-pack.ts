@@ -288,8 +288,8 @@ export type VerifyEvidencePackResult =
 
 export interface EvidenceStorageLike {
   getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem(key: string): void;
+  setItem(key: string, value: string): void | Promise<void>;
+  removeItem(key: string): void | Promise<void>;
 }
 
 export interface PersistedTradeEvidenceState {
@@ -1920,7 +1920,7 @@ export async function saveTradeEvidenceState(
     }
 
     try {
-      storage.setItem(key, serialized);
+      await storage.setItem(key, serialized);
     } catch {
       return fail('STORAGE_UNAVAILABLE', 'Local storage refused the write (quota exceeded or restricted).');
     }

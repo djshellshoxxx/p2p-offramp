@@ -16,7 +16,13 @@ import {
 } from '../../../../packages/messaging/index.ts';
 import type { LocalnetTradeView } from './protocol.ts';
 
-export type LocalChatDeliveryIndicator = 'saved-local' | 'peer-received';
+export type LocalChatDeliveryIndicator =
+  | 'saved-local'
+  | 'relay-accepted'
+  | 'delivery-unknown'
+  | 'delivery-rejected'
+  | 'delivery-expired'
+  | 'peer-received';
 
 export interface TradeChatEntryView {
   readonly id: string;
@@ -31,11 +37,14 @@ export interface TradeChatEntryView {
   readonly createdAt: number;
   /** Formatted local timestamp, or 'Time unavailable' if createdAt is invalid/out-of-range. */
   readonly formattedTime: string;
-  /** Honest local delivery badge: outbound is 'saved-local' (delivery unconfirmed), inbound is 'peer-received'. */
+  /** Honest local delivery badge. */
   readonly deliveryIndicator: LocalChatDeliveryIndicator;
-  /** Underlying messaging delivery state: 'unknown' for local-only outbound, 'accepted' for peer-received. */
+  /** Underlying messaging delivery state from DeliveryStateTracker (or 'unknown' for restored local-only outbound). */
   readonly deliveryState: MessageDeliveryStatus;
   readonly deliveryLabel: string;
+  /** True only when an unconfirmed outbound message still has a bounded manual resend budget in this unlocked session. */
+  readonly canResend: boolean;
+  readonly retriesLeft: number;
   /** Display invariant: chat messages never prove fiat payment or escrow settlement. */
   readonly authoritative: false;
 }
@@ -107,6 +116,73 @@ interface SortableChatRecord {
   readonly createdAt: number;
   readonly rumorId: string;
   readonly senderRole: ParticipantRole;
+  readonly deliveryState?: MessageDeliveryStatus | undefined;
+  readonly retriesLeft?: number | undefined;
+}
+
+function outboundDeliveryMeta(
+  state: MessageDeliveryStatus | undefined,
+  retriesRaw: number | undefined,
+): {
+  readonly deliveryIndicator: LocalChatDeliveryIndicator;
+  readonly deliveryState: MessageDeliveryStatus;
+  readonly deliveryLabel: string;
+  readonly canResend: boolean;
+  readonly retriesLeft: number;
+} {
+  const retriesLeft = typeof retriesRaw === 'number' && Number.isSafeInteger(retriesRaw) && retriesRaw > 0 ? retriesRaw : 0;
+  if (state === 'accepted') {
+    return {
+      deliveryIndicator: 'relay-accepted',
+      deliveryState: 'accepted',
+      deliveryLabel: 'Relay accepted (not payment proof)',
+      canResend: false,
+      retriesLeft: 0,
+    };
+  }
+  if (state === 'unknown') {
+    return {
+      deliveryIndicator: 'delivery-unknown',
+      deliveryState: 'unknown',
+      deliveryLabel: 'Saved locally · relay unconfirmed',
+      canResend: retriesLeft > 0,
+      retriesLeft,
+    };
+  }
+  if (state === 'rejected') {
+    return {
+      deliveryIndicator: 'delivery-rejected',
+      deliveryState: 'rejected',
+      deliveryLabel: 'Saved locally · relay rejected',
+      canResend: retriesLeft > 0,
+      retriesLeft,
+    };
+  }
+  if (state === 'expired') {
+    return {
+      deliveryIndicator: 'delivery-expired',
+      deliveryState: 'expired',
+      deliveryLabel: 'Saved locally · resend window expired',
+      canResend: false,
+      retriesLeft: 0,
+    };
+  }
+  if (state === 'pending') {
+    return {
+      deliveryIndicator: 'saved-local',
+      deliveryState: 'pending',
+      deliveryLabel: 'Sending to relay…',
+      canResend: false,
+      retriesLeft: 0,
+    };
+  }
+  return {
+    deliveryIndicator: 'saved-local',
+    deliveryState: 'unknown',
+    deliveryLabel: 'Saved locally · delivery unconfirmed',
+    canResend: false,
+    retriesLeft: 0,
+  };
 }
 
 /**
@@ -151,6 +227,8 @@ export function projectTradeChat(
       createdAt,
       rumorId: item.id,
       senderRole: direction === 'outbound' ? 'maker' : 'taker',
+      deliveryState: item.deliveryState,
+      retriesLeft: item.retriesLeft,
     };
     const existing = byId.get(item.id);
     if (existing === undefined || compareTranscriptEntries(candidate, existing) < 0) {
@@ -165,9 +243,15 @@ export function projectTradeChat(
     const sanitized = sanitizeDisplayText(item.text);
     if (sanitized.sanitized) sanitizedCount++;
     const isOutbound = item.direction === 'outbound';
-    const deliveryIndicator: LocalChatDeliveryIndicator = isOutbound ? 'saved-local' : 'peer-received';
-    const deliveryState: MessageDeliveryStatus = isOutbound ? 'unknown' : 'accepted';
-    const deliveryLabel = isOutbound ? 'Saved locally · delivery unconfirmed' : 'Received from peer';
+    const delivery = isOutbound
+      ? outboundDeliveryMeta(item.deliveryState, item.retriesLeft)
+      : {
+          deliveryIndicator: 'peer-received' as const,
+          deliveryState: 'accepted' as const,
+          deliveryLabel: 'Received from peer',
+          canResend: false,
+          retriesLeft: 0,
+        };
 
     return Object.freeze({
       id: item.id,
@@ -179,9 +263,11 @@ export function projectTradeChat(
       controlFlags: sanitized.flags,
       createdAt: item.createdAt,
       formattedTime: formatChatTimestamp(item.createdAt, options),
-      deliveryIndicator,
-      deliveryState,
-      deliveryLabel,
+      deliveryIndicator: delivery.deliveryIndicator,
+      deliveryState: delivery.deliveryState,
+      deliveryLabel: delivery.deliveryLabel,
+      canResend: delivery.canResend,
+      retriesLeft: delivery.retriesLeft,
       authoritative: false,
     });
   });

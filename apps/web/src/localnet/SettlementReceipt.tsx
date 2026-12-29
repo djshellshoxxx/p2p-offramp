@@ -8,7 +8,7 @@ import {
 } from '../../../../packages/domain/index.ts';
 import { formatExactBaseUnits } from '../ui/trade/review-field-format.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
-import { LocalnetAssetsContext, LocalnetEscrowAddressContext } from './LocalnetTradeFacts.tsx';
+import { LocalnetAssetsContext } from './LocalnetTradeFacts.tsx';
 import type { LocalnetSettlement, LocalnetTradeView } from './protocol.ts';
 
 const EVM_ADDRESS = /^0x[0-9a-f]{40}$/;
@@ -49,7 +49,7 @@ export function reconcileLocalnetSettlement(
 
   const rawToken = (options.assetAddress ?? trade.approval?.token)?.toLowerCase();
   const asset = rawToken && EVM_ADDRESS.test(rawToken) ? rawToken : EVM_ZERO_ADDRESS;
-  const rawEscrow = (options.escrowAddress ?? trade.approval?.spender)?.toLowerCase();
+  const rawEscrow = (options.escrowAddress ?? trade.escrowAddress ?? trade.approval?.spender)?.toLowerCase();
   const escrowAddress = rawEscrow && EVM_ADDRESS.test(rawEscrow) && rawEscrow !== EVM_ZERO_ADDRESS
     ? rawEscrow
     : DISPLAY_ESCROW_PLACEHOLDER;
@@ -130,7 +130,6 @@ export function SettlementReceipt({ trade, busy, check, checkWithdrawal, assetAd
   const [entered, setEntered] = useState<string | null>(null);
   const [enteredWithdrawal, setEnteredWithdrawal] = useState<string | null>(null);
   const assets = useContext(LocalnetAssetsContext);
-  const contextEscrowAddress = useContext(LocalnetEscrowAddressContext);
   if (trade.chainState !== 'released' && trade.chainState !== 'refunded') return null;
   const action = trade.chainState === 'released' ? 'release' : 'refund';
   const known = trade.intents.find(intent => intent.action === action && intent.state === 'finalized' && intent.hash);
@@ -141,7 +140,7 @@ export function SettlementReceipt({ trade, busy, check, checkWithdrawal, assetAd
   const withdrawalHash = enteredWithdrawal ?? effectiveWithdrawal?.withdrawalTxHash ?? knownWithdraw?.hash ?? '';
   const receipt = trade.settlement?.hash === hash ? trade.settlement : null;
   const resolvedAssetAddress = assetAddress ?? assets?.find(candidate => candidate.id === trade.assetId)?.address ?? undefined;
-  const resolvedEscrowAddress = escrowAddress ?? contextEscrowAddress;
+  const resolvedEscrowAddress = escrowAddress ?? trade.escrowAddress;
   const reconciliation = receipt
     ? reconcileLocalnetSettlement(trade, receipt, {
         assetAddress: resolvedAssetAddress,

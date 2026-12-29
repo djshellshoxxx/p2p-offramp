@@ -382,23 +382,28 @@ test('TradeList UI renders category tabs with live counts and search input only 
   assert.equal(nodes(render([]), n => n.props?.id === 'localnet-trade-search').length, 0, 'no filter bar on empty trade list');
 
   let tree = render();
+  const visibleTrades = t => nodes(t, n => n.type === 'div' && n.props?.hidden === false).flatMap(w => nodes(w, n => n.type === TradeStub));
   assert.equal(nodes(tree, n => n.type === TradeStub).length, 2);
+  assert.equal(visibleTrades(tree).length, 2);
   const settledTab = nodes(tree, n => n.type === 'button' && words(n) === 'Settled (1)')[0];
   assert.ok(settledTab);
   settledTab.props.onClick();
   tree = render();
-  assert.equal(nodes(tree, n => n.type === TradeStub).length, 1);
-  assert.equal(nodes(tree, n => n.type === TradeStub)[0].props.trade.id, 'bb'.repeat(32));
+  assert.equal(nodes(tree, n => n.type === TradeStub).length, 2, 'non-matching trades stay mounted so drafts and evidence survive filtering');
+  assert.equal(visibleTrades(tree).length, 1);
+  assert.equal(visibleTrades(tree)[0].props.trade.id, 'bb'.repeat(32));
 
-  // Search query with no match in Settled shows empty-filtered notice.
+  // Search query with no match in Settled hides all trades while keeping them mounted and shows empty-filtered notice.
   nodes(tree, n => n.props?.id === 'localnet-trade-search')[0].props.onChange({ target: { value: 'EUR' } });
   tree = render();
-  assert.equal(nodes(tree, n => n.type === TradeStub).length, 0);
+  assert.equal(nodes(tree, n => n.type === TradeStub).length, 2);
+  assert.equal(visibleTrades(tree).length, 0);
   assert.match(words(nodes(tree, n => n.props?.['data-testid'] === 'trades-filter-empty')[0]), /No trades match/);
 
-  // Clear restores both trades.
+  // Clear restores visibility of both trades.
   nodes(tree, n => n.type === 'button' && words(n) === 'Clear filters')[0].props.onClick();
   tree = render();
   assert.equal(nodes(tree, n => n.type === TradeStub).length, 2);
+  assert.equal(visibleTrades(tree).length, 2);
 });
 

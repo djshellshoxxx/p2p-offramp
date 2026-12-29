@@ -20,9 +20,10 @@ import { LOCAL_RESTORE_UNCERTAIN, localRestoreRefusal } from '../ui/local-restor
 import { checkDisplayText } from '../ui/trade/display-text.ts';
 import { SettlementReceipt } from './SettlementReceipt.tsx';
 import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
-import { LocalnetAssetsContext, LocalnetEscrowAddressContext, LocalnetReviewReading, LocalnetTradeFacts } from './LocalnetTradeFacts.tsx';
+import { LocalnetAssetsContext, LocalnetReviewReading, LocalnetTradeFacts } from './LocalnetTradeFacts.tsx';
 import { LocalnetWalletPicker } from './LocalnetWalletPicker.tsx';
-import { LocalnetEvidencePanel } from './LocalnetEvidencePanel.tsx';
+import { createVaultEvidenceStorage, LocalnetEvidencePanel } from './LocalnetEvidencePanel.tsx';
+import { AD_PUBLISH_AMOUNT_MAX_DIGITS } from './validation.ts';
 import {
   buildRepublishDraft,
   filterLocalnetAds,
@@ -81,11 +82,7 @@ function TradeNotes({ trade }: { trade: LocalnetTradeView }) {
 // Hands the registry's asset decimals to every trade card below it. Its context is read inside the component, never in
 // the slices of this file that the tests execute.
 function FactsScope({ config, children }: { config: LocalnetConfig | null; children: ReactNode }) {
-  return <LocalnetAssetsContext.Provider value={config?.network.assets ?? null}>
-    <LocalnetEscrowAddressContext.Provider value={config?.network.deployments[0]?.address}>
-      {children}
-    </LocalnetEscrowAddressContext.Provider>
-  </LocalnetAssetsContext.Provider>;
+  return <LocalnetAssetsContext.Provider value={config?.network.assets ?? null}>{children}</LocalnetAssetsContext.Provider>;
 }
 
 function InterruptedRestore({ profileId, busy, send }: { profileId: string; busy: boolean; send: Send }) {
@@ -210,8 +207,8 @@ function BackupPanel({ unlocked, busy, send, uncertain }: { unlocked: boolean; b
   </section>;
 }
 
-// `exact`, `filterAds`, and `republishDraft` come from the caller so this function stays free of module references (see localnet-market-expiry.test.mjs).
-function Market({ config, snapshot, busy, send, exact, relayNote, walletNote: walletReason, filterAds, republishDraft }: { config: LocalnetConfig; snapshot: LocalnetSnapshot; busy: boolean; send: Send;
+// `exact`, `filterAds`, `republishDraft`, and `maxAmountDigits` come from the caller so this function stays free of module references (see localnet-market-expiry.test.mjs).
+function Market({ config, snapshot, busy, send, exact, relayNote, walletNote: walletReason, filterAds, republishDraft, maxAmountDigits }: { config: LocalnetConfig; snapshot: LocalnetSnapshot; busy: boolean; send: Send;
   /** Display only: the exact decimal amount, or null. The Worker and the wallet review stay the authority for what is signed. */
   exact: (baseUnits: string, assetId: string) => string | null;
   /** Display only. Set while the relay is not open, so an empty list is not read as an empty market. */
@@ -221,12 +218,22 @@ function Market({ config, snapshot, busy, send, exact, relayNote, walletNote: wa
   /** Display only. Pure ad filter/sort engine supplied by LocalnetRoot. */
   filterAds?: typeof filterLocalnetAds;
   /** Display only. Pure own-offer prefill draft builder supplied by LocalnetRoot. */
-  republishDraft?: typeof buildRepublishDraft }) {
+  republishDraft?: typeof buildRepublishDraft;
+  /** Shared parser digit bound for `ad.publish` base-unit amounts. */
+  maxAmountDigits?: number }) {
+  const publishAmountLimit = typeof maxAmountDigits === 'number' && Number.isSafeInteger(maxAmountDigits) && maxAmountDigits >= 1
+    ? maxAmountDigits
+    : typeof AD_PUBLISH_AMOUNT_MAX_DIGITS === 'number'
+      ? AD_PUBLISH_AMOUNT_MAX_DIGITS
+      : 38;
   const assets = config.network.assets.filter(asset => (asset.kind === 'native' || asset.kind === 'erc20') &&
     asset.transferPolicy === 'exact-transfer' && config.network.deployments[0]!.supportedAssetIds.includes(asset.id));
   const [assetId, setAssetId] = useState(assets[0]?.id ?? ''), [amount, setAmount] = useState('10000000000000000'), [currency, setCurrency] = useState('USD');
   const [withdrawnKey, setWithdrawnKey] = useState<string | null>(null);
-  const entered = /^[1-9][0-9]*$/.test(amount) ? exact(amount, assetId) : null;
+  const amountHasValidChars = /^[1-9][0-9]*$/.test(amount);
+  const amountTooLong = amountHasValidChars && amount.length > publishAmountLimit;
+  const amountValid = amountHasValidChars && amount.length <= publishAmountLimit;
+  const entered = amountValid ? exact(amount, assetId) : null;
   // Retire idle listings locally. The Worker still revalidates each action against its verified book.
   const [expiredThrough, setExpiredThrough] = useState(0);
   const [filterAsset, setFilterAsset] = useState('');
@@ -236,6 +243,7 @@ function Market({ config, snapshot, busy, send, exact, relayNote, walletNote: wa
   const [filterMin, setFilterMin] = useState('');
   const [filterMax, setFilterMax] = useState('');
   const [editingNote, setEditingNote] = useState<string | null>(null);
+  const [editingSourceAdKey, setEditingSourceAdKey] = useState<string | null>(null);
   const now = Math.max(expiredThrough, Date.now());
   const activeOffers = snapshot.ads.filter(ad => Number(ad.expiresAtSeconds) * 1000 > now);
   const nextExpiry = Math.min(...activeOffers.map(ad => Number(ad.expiresAtSeconds) * 1000));
@@ -247,6 +255,12 @@ function Market({ config, snapshot, busy, send, exact, relayNote, walletNote: wa
   useEffect(() => {
     if (withdrawnKey && (busy || snapshot.ads.some(ad => ad.key === withdrawnKey))) setWithdrawnKey(null);
   }, [busy, snapshot.ads, withdrawnKey]);
+  useEffect(() => {
+    if (editingSourceAdKey && !activeOffers.some(ad => ad.own && ad.key === editingSourceAdKey)) {
+      setEditingSourceAdKey(null);
+      setEditingNote(null);
+    }
+  }, [activeOffers, editingSourceAdKey]);
   const criteria: MarketFilterCriteria = {
     assetId: filterAsset || undefined,
     currency: filterCurrency || undefined,
@@ -289,29 +303,57 @@ function Market({ config, snapshot, busy, send, exact, relayNote, walletNote: wa
     if (assets.some(asset => asset.id === draft.assetId)) setAssetId(draft.assetId);
     setAmount(draft.amountBaseUnits);
     setCurrency(draft.currency);
+    setEditingSourceAdKey(draft.sourceAdKey);
     setEditingNote(draft.note);
   };
   const withdraw = async (adKey: string, eventId: string | null) => {
     if (busy || !eventId) return;
     const result = await send({ type: 'ad.withdraw', adKey, eventId });
-    if (result?.ok) setWithdrawnKey(adKey);
+    if (result?.ok) {
+      setWithdrawnKey(adKey);
+      if (editingSourceAdKey === adKey) { setEditingSourceAdKey(null); setEditingNote(null); }
+    }
+  };
+  const publish = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (busy || !snapshot.wallet || !assetId || !amountValid) return;
+    const sourceAdKey = editingSourceAdKey && activeOffers.some(ad => ad.own && ad.key === editingSourceAdKey)
+      ? editingSourceAdKey
+      : undefined;
+    const result = await send({
+      type: 'ad.publish',
+      assetId,
+      amountBaseUnits: amount,
+      currency,
+      ...(sourceAdKey ? { sourceAdKey } : {}),
+    });
+    if (!result || result.ok) {
+      setEditingNote(null);
+      setEditingSourceAdKey(null);
+    }
   };
   return <section className="panel" aria-labelledby="market-title">
     <h2 id="market-title">Local offers</h2>
     <p>Publish a public sell offer or request terms from another profile. Only the chosen trade's private messages carry payment instructions.</p>
     <p className="helper">Your public offer expires in one hour. Relays and observers may keep copies after expiry or withdrawal.</p>
     {relayNote && <p className="notice" role="status" data-testid="relay-note">{relayNote}</p>}
-    <form onSubmit={event => { event.preventDefault(); setEditingNote(null); void send({ type: 'ad.publish', assetId, amountBaseUnits: amount, currency }); }}>
-      {editingNote && <p className="notice" role="status" data-testid="republish-note">{editingNote}</p>}
+    <form onSubmit={event => { void publish(event); }}>
+      {editingNote && <div className="notice" role="status" data-testid="republish-note">
+        <span>{editingNote}</span>{' '}
+        <button type="button" disabled={busy} onClick={() => { setEditingNote(null); setEditingSourceAdKey(null); }}>Cancel edit</button>
+      </div>}
       <div className="localnet-columns">
         <div><label htmlFor="localnet-asset">Asset</label><select id="localnet-asset" value={assetId} onChange={event => setAssetId(event.target.value)}>{assets.map(asset => <option key={asset.id} value={asset.id}>{asset.id} · {asset.decimals} decimals</option>)}</select></div>
-        <div><label htmlFor="localnet-amount">Amount in base units</label><input id="localnet-amount" type="text" inputMode="numeric" pattern="[1-9][0-9]*" maxLength={78} required aria-describedby="localnet-amount-display" value={amount} onChange={event => setAmount(event.target.value)} />
-          <p className="helper" id="localnet-amount-display" aria-live="polite">{entered === null ? 'Enter a whole number of base units, without leading zeros.'
-            : `${entered}. The buyer receives exactly this amount on release. No protocol fee is deducted. Network fees are paid separately and shown in each wallet review.`}</p></div>
+        <div><label htmlFor="localnet-amount">Amount in base units</label><input id="localnet-amount" type="text" inputMode="numeric" pattern={`[1-9][0-9]{0,${publishAmountLimit - 1}}`} maxLength={78} required aria-invalid={amount.length > 0 && !amountValid} aria-describedby="localnet-amount-display" value={amount} onChange={event => setAmount(event.target.value)} />
+          <p className={amountTooLong ? 'notice error' : 'helper'} id="localnet-amount-display" role={amountTooLong ? 'alert' : undefined} aria-live="polite">{amountTooLong
+            ? `Amount is too large. Enter at most ${publishAmountLimit} digits (whole number of base units, without leading zeros).`
+            : entered === null
+              ? 'Enter a whole number of base units, without leading zeros.'
+              : `${entered}. The buyer receives exactly this amount on release. No protocol fee is deducted. Network fees are paid separately and shown in each wallet review.`}</p></div>
         <div><label htmlFor="localnet-currency">Fiat currency</label><input id="localnet-currency" type="text" pattern="[A-Z]{3}" maxLength={3} required value={currency} onChange={event => setCurrency(event.target.value.toUpperCase())} /></div>
       </div>
       {walletReason && <p className="helper" id="localnet-wallet-note" data-testid="wallet-note">{walletReason}</p>}
-      <div className="actions"><button disabled={busy || !snapshot.wallet || !assetId} aria-describedby={walletReason ? 'localnet-wallet-note' : undefined} type="submit">Publish sell offer</button></div>
+      <div className="actions"><button disabled={busy || !snapshot.wallet || !assetId || !amountValid} aria-describedby={walletReason ? 'localnet-wallet-note' : undefined} type="submit">Publish sell offer</button></div>
     </form>
     {withdrawnKey && <p role="status">The relay accepted the withdrawal request. Others may still see the offer until it expires.</p>}
     <div className="localnet-filter-bar" role="region" aria-label="Filter local offers">
@@ -510,12 +552,33 @@ function ReviewActions({ review, busy, expired, send }: { review: LocalnetReview
 function Trade({ trade, busy, send, status, facts, notes, evidence }: { trade: LocalnetTradeView; busy: boolean; send: Send; status?: ReactNode; facts?: () => ReactNode; notes?: () => ReactNode; evidence?: () => ReactNode }) {
   const [fiatReceived, setFiatReceived] = useState(false), [text, setText] = useState('');
   const [checkedApproval, setCheckedApproval] = useState<string | null>(null);
+  const mountedRef = typeof useRef === 'function' ? useRef(true) : { current: true };
+  const tradeIdRef = typeof useRef === 'function' ? useRef(trade.id) : { current: trade.id };
+  const textRef = typeof useRef === 'function' ? useRef(text) : { current: text };
+  tradeIdRef.current = trade.id;
+  textRef.current = text;
   const recovered = trade.intents.find(intent => intent.id === checkedApproval && intent.action === 'approve' && intent.hash);
   // Drop the bank check on wallet or chain invalidation without discarding the unsent message.
   useEffect(() => { if (!trade.canRelease) setFiatReceived(false); }, [trade.canRelease]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const prepare = (action: 'approve' | 'fund' | 'release' | 'refund' | 'withdraw') => {
     const confirmed = fiatReceived; setFiatReceived(false);
     void send({ type: 'review.prepare', action, tradeId: trade.id, ...(action === 'release' ? { fiatReceiptConfirmed: confirmed } : {}) });
+  };
+  const submitChat = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const body = textRef.current;
+    if (busy || !!trade.chatRefusal || !body.trim()) return;
+    const targetTradeId = trade.id;
+    const result = await send({ type: 'chat.send', tradeId: targetTradeId, text: body });
+    if (!mountedRef.current || tradeIdRef.current !== targetTradeId) return;
+    if (result?.ok && textRef.current === body) {
+      textRef.current = '';
+      setText('');
+    }
   };
   const chatView = typeof projectTradeChat === 'function'
     ? projectTradeChat({ chat: trade.chat, chatUnavailable: trade.chatUnavailable, chatRefusal: trade.chatRefusal })
@@ -533,6 +596,8 @@ function Trade({ trade, busy, send, status, facts, notes, evidence }: { trade: L
           deliveryIndicator: (message.direction === 'outbound' ? 'saved-local' : 'peer-received') as 'saved-local' | 'peer-received',
           deliveryState: (message.direction === 'outbound' ? 'unknown' : 'accepted') as 'unknown' | 'accepted',
           deliveryLabel: message.direction === 'outbound' ? 'Saved locally · delivery unconfirmed' : 'Received from peer',
+          canResend: false,
+          retriesLeft: 0,
           authoritative: false as const,
         })),
         unavailable: trade.chatUnavailable === true,
@@ -606,11 +671,14 @@ function Trade({ trade, busy, send, status, facts, notes, evidence }: { trade: L
           <strong>{entry.senderLabel}:</strong>
           {entry.formattedTime && <time className="localnet-message-time">{entry.formattedTime}</time>}
           <span className={`localnet-delivery-badge localnet-delivery-${entry.deliveryIndicator}`}>{entry.deliveryLabel}</span>
+          {entry.canResend && <button type="button" className="localnet-chat-retry-btn" disabled={busy} onClick={() => { void send({ type: 'chat.retry', tradeId: trade.id, messageId: entry.id }); }}>
+            Resend ({entry.retriesLeft} left)
+          </button>}
         </div>
         <span className="localnet-preserve">{entry.text}</span>
       </li>)}</ol>
-      <form onSubmit={event => { event.preventDefault(); const body = text; setText(''); void send({ type: 'chat.send', tradeId: trade.id, text: body }); }}>
-        <label htmlFor={`chat-${trade.id}`}>Message to peer</label><textarea id={`chat-${trade.id}`} rows={2} maxLength={4000} required value={text} onChange={event => setText(event.target.value)} />
+      <form onSubmit={event => submitChat(event)}>
+        <label htmlFor={`chat-${trade.id}`}>Message to peer</label><textarea id={`chat-${trade.id}`} rows={2} maxLength={4000} required value={text} onChange={event => { const next = event.target.value; textRef.current = next; setText(next); }} />
         <div className="actions"><button disabled={busy || !!trade.chatRefusal || !text.trim()} type="submit">Send encrypted message</button></div>
       </form>
     </>}
@@ -787,7 +855,7 @@ export function LocalnetRoot() {
         ? <p className="notice error" role="alert"><code>RELAY_ACK_UNKNOWN</code>. The relay did not confirm it received the last message, so it may already have been delivered. Messages waiting for confirmation are listed under Private negotiations, where Retry delivery sends the identical message again. Do not create or sign a new one.</p>
       : error === 'DELIVERY_RETRY_UNAVAILABLE' ? <p className="notice error" role="alert">This message can no longer be sent again, and nothing was sent. The negotiation moved on, the message expired, or its attempts are used up. Check Private negotiations. If it is stuck, cancel it where offered or wait for it to expire, then negotiate again from Local offers.</p>
       : error === 'AD_WITHDRAWAL_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The offer was withdrawn in this session. The relay did not confirm the request. The offer may reappear until it expires.</p>
-      : error === 'CHAT_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The message was saved locally, but the relay did not confirm delivery. Your peer may not see it. Funded escrow release, timeout refund, and receipt checks work directly on chain without chat.</p>
+      : error === 'CHAT_DELIVERY_UNKNOWN' ? <p className="notice error" role="alert">The message was saved locally, but the relay did not confirm delivery. Your peer may not see it. You can use Resend on the message while this session stays unlocked. Funded escrow release, timeout refund, and receipt checks work directly on chain without chat.</p>
       : error === 'CHAT_HISTORY_FULL' ? <p className="notice error" role="alert"><code>CHAT_HISTORY_FULL</code>. The message was not sent, because the saved chat of this trade is full. Release, refund and receipt checks work directly on chain without chat.</p>
       : error === 'AD_UNAVAILABLE' ? <p className="notice error" role="alert">This offer changed or is no longer available. Check the current listing before trying again.</p>
       : error === 'WRONG_CHAIN' ? <p className="notice error" role="alert"><code>WRONG_CHAIN</code>. Reconnect the original wallet on local chain 31337 and refresh. If a transaction is still marked prepared, wait for more blocks and refresh again before starting a new review.</p>
@@ -842,6 +910,7 @@ export function LocalnetRoot() {
           exact={(baseUnits, assetId) => exactAmount(baseUnits, assetId, config.network.assets)}
           filterAds={(ads, criteria, nowMs) => filterLocalnetAds(ads, criteria, nowMs)}
           republishDraft={(ad, allowedAssetIds) => buildRepublishDraft(ad, allowedAssetIds)}
+          maxAmountDigits={typeof AD_PUBLISH_AMOUNT_MAX_DIGITS === 'number' ? AD_PUBLISH_AMOUNT_MAX_DIGITS : 38}
           relayNote={snapshot.relay === 'open' ? undefined : <RelayNote state={snapshot.relay} offers />}
           walletNote={snapshot.wallet ? undefined : <WalletNote />} />
         <Sessions snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
@@ -866,6 +935,7 @@ function TradeList({ snapshot, busy, send, now }: { snapshot: LocalnetSnapshot; 
         counts: { all: snapshot.trades.length, active: 0, 'action-needed': 0, settled: 0, 'expired-or-unfunded': 0 },
         total: snapshot.trades.length,
       };
+  const visibleTradeIds = new Set(filtered.trades.map(trade => trade.id));
   const tabs: readonly { readonly id: TradeCategoryFilter; readonly label: string }[] = [
     { id: 'all', label: 'All' },
     { id: 'active', label: 'Active' },
@@ -897,14 +967,20 @@ function TradeList({ snapshot, busy, send, now }: { snapshot: LocalnetSnapshot; 
     {snapshot.trades.length > 0 && filtered.trades.length === 0 && <p className="notice" role="status" data-testid="trades-filter-empty">
       No trades match the current filter. Clear the search or select All ({filtered.total}) to see all saved trades.
     </p>}
-    {filtered.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} facts={() => <LocalnetTradeFacts trade={trade} />} notes={() => <TradeNotes trade={trade} />} evidence={() => <LocalnetEvidencePanel trade={trade} />} status={
-      <LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now}
-        renderReceipt={() => <SettlementReceipt trade={trade} busy={busy}
-          priorCreditOf={trade.priorCreditOf ?? undefined}
-          withdrawalReceipt={trade.withdrawalReceipt ?? null}
-          check={hash => { void send({ type: 'receipt.check', tradeId: trade.id, hash }); }}
-          checkWithdrawal={hash => { void send({ type: 'withdrawal.check', tradeId: trade.id, hash }); }} />} />
-    } />)}
+    {snapshot.trades.map(trade => {
+      const isHidden = !visibleTradeIds.has(trade.id);
+      return <div key={trade.id} hidden={isHidden} data-trade-filtered-out={isHidden ? 'true' : undefined}>
+        <Trade trade={trade} busy={busy} send={send} facts={() => <LocalnetTradeFacts trade={trade} />} notes={() => <TradeNotes trade={trade} />}
+          evidence={() => <LocalnetEvidencePanel trade={trade} storage={createVaultEvidenceStorage(trade, send)} />} status={
+            <LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now}
+              renderReceipt={() => <SettlementReceipt trade={trade} busy={busy}
+                priorCreditOf={trade.priorCreditOf ?? undefined}
+                withdrawalReceipt={trade.withdrawalReceipt ?? null}
+                check={hash => { void send({ type: 'receipt.check', tradeId: trade.id, hash }); }}
+                checkWithdrawal={hash => { void send({ type: 'withdrawal.check', tradeId: trade.id, hash }); }} />} />
+          } />
+      </div>;
+    })}
   </section>;
 }
 

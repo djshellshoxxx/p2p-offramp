@@ -17,6 +17,7 @@ import {
   EVIDENCE_PACK_LIMITS,
   evaluateDisputeEligibility,
   loadTradeEvidenceState,
+  localEvidenceStorageKey,
   LOCAL_EVIDENCE_KINDS,
   PAYMENT_EVIDENCE_NON_AUTHORITY,
   saveTradeEvidenceState,
@@ -112,6 +113,36 @@ export interface LocalnetEvidencePanelProps {
   readonly nowMs?: number;
   readonly storage?: EvidenceStorageLike | null;
   readonly sha256?: Sha256DigestFn;
+}
+
+export type VaultEvidenceCommand =
+  | { readonly type: 'evidence.save'; readonly tradeId: string; readonly stateJson: string }
+  | { readonly type: 'evidence.clear'; readonly tradeId: string };
+
+/**
+ * Profile-scoped encrypted storage adapter backed by the localnet Worker vault.
+ * Reads pre-decrypted redacted JSON from the unlocked trade snapshot and persists changes via
+ * `evidence.save` / `evidence.clear`. Never touches `window.localStorage`.
+ */
+export function createVaultEvidenceStorage(
+  trade: Pick<LocalnetTradeView, 'id' | 'evidenceJson'>,
+  send: (command: VaultEvidenceCommand) => Promise<{ readonly ok: boolean } | undefined>,
+): EvidenceStorageLike {
+  const expectedKey = localEvidenceStorageKey(trade.id);
+  return {
+    getItem(key: string): string | null {
+      return expectedKey !== null && key === expectedKey ? (trade.evidenceJson ?? null) : null;
+    },
+    async setItem(key: string, value: string): Promise<void> {
+      if (expectedKey === null || key !== expectedKey) throw new Error('INVALID_EVIDENCE_KEY');
+      const result = await send({ type: 'evidence.save', tradeId: trade.id, stateJson: value });
+      if (!result?.ok) throw new Error('EVIDENCE_SAVE_REFUSED');
+    },
+    async removeItem(key: string): Promise<void> {
+      if (expectedKey === null || key !== expectedKey) return;
+      await send({ type: 'evidence.clear', tradeId: trade.id }).catch(() => undefined);
+    },
+  };
 }
 
 function downloadJsonFile(text: string, filename: string): void {
@@ -250,8 +281,12 @@ export function LocalnetEvidencePanel({ trade, nowMs, storage, sha256 }: Localne
       },
       sha256,
     );
-    if (!saved.ok && saved.error.code !== 'STORAGE_UNAVAILABLE') {
-      setErrorNotice(`${saved.error.code}: ${saved.error.detail}`);
+    if (!saved.ok) {
+      setErrorNotice(
+        saved.error.code === 'STORAGE_UNAVAILABLE'
+          ? 'Could not save redacted evidence to your encrypted profile right now. It remains in this session only; retry after the current action finishes.'
+          : `${saved.error.code}: ${saved.error.detail}`,
+      );
     }
   }
 
