@@ -34,7 +34,11 @@ export interface EvmChainReader {
   chainId(signal: AbortSignal): Promise<CoreResult<string>>;
   head(tag: 'latest' | 'finalized', signal: AbortSignal): Promise<CoreResult<EvmBlockRef | null>>;
   blockHashAt(number: string, signal: AbortSignal): Promise<CoreResult<string | null>>;
-  transactionCount(account: string, tag: 'latest' | 'pending', signal: AbortSignal): Promise<CoreResult<string>>;
+  /**
+   * Pool nonce (`pending`), or the consumed nonce at exactly the given canonical block. A reader that cannot answer
+   * for that block must fail with UNAVAILABLE. It must never answer for another block or a tag instead.
+   */
+  transactionCount(account: string, at: 'pending' | { readonly blockHash: string }, signal: AbortSignal): Promise<CoreResult<string>>;
   transaction(hash: string, signal: AbortSignal): Promise<CoreResult<EvmTransactionView | null>>;
   receipt(hash: string, signal: AbortSignal): Promise<CoreResult<EvmReceiptView | null>>;
   /** Escrow trade state at a decimal block number. When supplied, bind to the already-observed canonical hash. */
@@ -399,7 +403,7 @@ class EvmLifecycle implements EvmTxLifecycle {
         const records = unwrap(await this.#serial(() => this.#journal.unresolved(binding, context.account, signal)));
         const original = records.find(record => record.intentId === supersedes);
         if (!original || original.submission.chain !== 'evm' || (original.state !== 'expired' && original.state !== 'replaced')) return stop('CONFLICT');
-        const latest = checked(await this.#read(signal, s => this.#reader.transactionCount(context.account, 'latest', s), current), isUint256Decimal);
+        const latest = checked(await this.#read(signal, s => this.#reader.transactionCount(context.account, { blockHash: head.hash }, s), current), isUint256Decimal);
         if (original.state === 'expired') {
           // Same-nonce successor: if the dropped transaction ever reappears, at most one of the two can be included.
           if (original.submission.nonce === null || BigInt(latest) !== BigInt(original.submission.nonce)) return stop('CONFLICT');
@@ -539,6 +543,12 @@ class EvmLifecycle implements EvmTxLifecycle {
       else if (hashes.has(number)) stop('INTEGRITY_FAILURE');
       return hash;
     };
+    /** The provider may not support the anchored read, or the block may have left the chain. Neither is nonce evidence. */
+    const consumedNonce = async (account: string, readOnly: boolean): Promise<bigint> => {
+      const count = await this.#retry(s => this.#reader.transactionCount(account, { blockHash: latest.hash }, s), { signal, operationId: createOperationId() });
+      if (!count.ok) throw new LifecycleFailure(count.error.code, readOnly);
+      return BigInt(checked(count.value, isUint256Decimal));
+    };
     if (observed.ok) {
       const { height, hash } = observed.value.anchor;
       if (latestNumber < BigInt(height)) return stop('INTEGRITY_FAILURE');
@@ -549,7 +559,7 @@ class EvmLifecycle implements EvmTxLifecycle {
       remember(finalizedHead.number, finalizedHead.hash);
       await canonicalAt(finalizedHead.number);
     }
-    return { authority, read, observed, conflict, escrowState, finalizedHead, latest, latestNumber, finalizedNumber, remember, canonicalAt };
+    return { authority, read, observed, conflict, escrowState, finalizedHead, latest, latestNumber, finalizedNumber, remember, canonicalAt, consumedNonce };
   }
   recoverApproval(intentId: string, hash: string, external?: AbortSignal): Promise<CoreResult<EvmReconciliation>> {
     return this.#guarded(async () => {
@@ -591,7 +601,7 @@ class EvmLifecycle implements EvmTxLifecycle {
              !sameCall(competing, request))) continue;
         return stop('INTEGRITY_FAILURE');
       }
-      const { authority, observed, finalizedHead, latest, latestNumber, finalizedNumber, read, canonicalAt } =
+      const { authority, observed, finalizedHead, latest, latestNumber, finalizedNumber, read, canonicalAt, consumedNonce } =
         await this.#readAnchors(intent, request, signal);
       if (!observed.ok) return stop(observed.error.code);
       if (!finalizedHead) return stop('UNAVAILABLE');
@@ -603,8 +613,7 @@ class EvmLifecycle implements EvmTxLifecycle {
       const block = BigInt(proof.receipt.blockNumber), reverted = proof.receipt.status === 'reverted';
       if (block <= BigInt(request.preparedAtBlock)) return stop('INTEGRITY_FAILURE');
       if (reverted && latestNumber - block + 1n < BigInt(this.#policy.confirmations)) return stop('UNAVAILABLE');
-      const consumed = checked(await read(s => this.#reader.transactionCount(request.from, 'latest', s)), isUint256Decimal);
-      if (BigInt(consumed) <= BigInt(request.nonce)) return stop('INTEGRITY_FAILURE');
+      if (await consumedNonce(request.from, true) <= BigInt(request.nonce)) return stop('INTEGRITY_FAILURE');
       for (const height of new Set([proof.receipt.blockNumber, finalizedHead.number, observed.value.anchor.height, latest.number])) {
         await canonicalAt(height);
       }
@@ -644,7 +653,7 @@ class EvmLifecycle implements EvmTxLifecycle {
       if (intent.submission.chain !== 'evm' || intent.submission.nonce === null || !isUint256Decimal(intent.submission.nonce)) return stop('UNSUPPORTED_PROVIDER');
       const request = parsePreparedRequest(intent.preparedRequest), nonce = BigInt(intent.submission.nonce), account = request.from;
       if (request.nonce !== intent.submission.nonce || account !== lower(intent.account)) return stop('INTEGRITY_FAILURE');
-      const { read, observed, conflict, escrowState, finalizedHead, latest, latestNumber, finalizedNumber, remember, canonicalAt } =
+      const { read, observed, conflict, escrowState, finalizedHead, latest, latestNumber, finalizedNumber, remember, canonicalAt, consumedNonce } =
         await this.#readAnchors(intent, request, signal);
       const effects = EFFECTS[intent.action];
       const latched = LATCHED.includes(intent.state);
@@ -668,8 +677,11 @@ class EvmLifecycle implements EvmTxLifecycle {
           const receiptBlock = parsedReceipt.blockNumber;
           // A receipt is only evidence while its block is still canonical at that height.
           const canonical = await canonicalAt(receiptBlock);
-          if (canonical !== parsedReceipt.blockHash) noncanonicalReceipt = true;
-          else {
+          if (canonical !== parsedReceipt.blockHash) {
+            // Above the observed head neither a missing nor a different header proves this receipt stale.
+            if (BigInt(receiptBlock) > latestNumber) return movingTip();
+            noncanonicalReceipt = true;
+          } else {
             const rawTx = await read(s => this.#reader.transaction(knownHash, s));
             const tx = rawTx === null ? null : readTransaction(rawTx);
             // The receipt and body must describe the same inclusion, not a pending or differently mined view.
@@ -685,7 +697,8 @@ class EvmLifecycle implements EvmTxLifecycle {
       }
       if (receipt !== null) {
         const block = BigInt(receipt.blockNumber);
-        if (block > latestNumber) return stop('INTEGRITY_FAILURE');
+        // Mined after the head was read. Only a new read of one stable tip can classify it.
+        if (block > latestNumber) return movingTip();
         const deep = latestNumber - block + 1n >= BigInt(this.#policy.confirmations);
         evidence = 'receipt';
         if (receipt.status === 'reverted') outcome = deep ? 'reverted' : 'pending';
@@ -705,8 +718,7 @@ class EvmLifecycle implements EvmTxLifecycle {
         successor = path?.last;
         const identicalHash = hash !== null && successor?.submission.chain === 'evm' && successor.submission.hash === hash;
         const visibleEffect = effects !== null && escrowState !== null && effects.includes(escrowState);
-        const latestCount = BigInt(checked(await read(s => this.#reader.transactionCount(account, 'latest', s)), isUint256Decimal));
-        if (latestCount > nonce) {
+        if (await consumedNonce(account, !abandoned) > nonce) {
           evidence = 'nonce';
           const proof = successor === undefined || identicalHash ? null :
             await this.#otherInclusion(successor, account, request.chainId, latestNumber, read, canonicalAt);
@@ -761,9 +773,8 @@ class EvmLifecycle implements EvmTxLifecycle {
               BigInt(inPool.nonce) !== nonce || lower(inPool.input) !== request.data || inPool.value !== request.value) {
               return stop('INTEGRITY_FAILURE');
             }
-            if (inPool.blockNumber !== null && BigInt(inPool.blockNumber) <= latestNumber) {
-              return stop('INTEGRITY_FAILURE');
-            }
+            // Mined at or below the observed block contradicts its nonce; mined above it means the tip moved.
+            if (inPool.blockNumber !== null) return BigInt(inPool.blockNumber) <= latestNumber ? stop('INTEGRITY_FAILURE') : movingTip();
           }
           const pendingCount = BigInt(checked(await read(s => this.#reader.transactionCount(account, 'pending', s)), isUint256Decimal));
           const expired = latestNumber >= BigInt(request.preparedAtBlock) + BigInt(this.#policy.dropAfterBlocks);
@@ -781,8 +792,8 @@ class EvmLifecycle implements EvmTxLifecycle {
       }
       if (conflict && (outcome === 'confirmed' || outcome === 'finalized' || latched)) { outcome = 'reorged'; evidence = 'authority-conflict'; }
       if (outcome === 'replaced' || outcome === 'dropped') {
-        // A nonce read at a newer head can already include the transaction whose receipt we just
-        // missed. Preserve the reservation until both observations come from one stable tip.
+        // The nonce is anchored to `latest`, but the receipt, pool and successor reads are not. Preserve
+        // the reservation until every observation comes from one stable tip.
         if (!observed.ok) return stop(observed.error.code);
         if (observed.value.anchor.height !== latest.number) return movingTip();
         const tip = readBlock(await read(s => this.#reader.head('latest', s))) ?? stop('UNAVAILABLE');

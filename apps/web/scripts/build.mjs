@@ -3,11 +3,12 @@ import { build } from 'vite';
 import { readdir, readFile, lstat, realpath, writeFile } from 'node:fs/promises';
 import { resolve, relative, sep, isAbsolute, dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
 import { inspectArtifactFiles, safeArtifactPath } from './artifact-policy.mjs';
 import { loadTestnetTrust, TESTNET_TRUST_FORMAT_PREFIX } from './testnet-trust.mjs';
 import { isMain } from '../../../scripts/lib/is-main.mjs';
-import { buildLocalnetContentPolicy, buildSolanaLocalnetContentPolicy } from '../../../packages/security/src/content-policy.ts';
+import { buildLocalnetContentPolicy, buildSolanaLocalnetContentPolicy, buildOfflineContentPolicy } from '../../../packages/security/src/content-policy.ts';
 import { LOCALNET_BANNER, LOCALNET_CONFIG_FORMAT, localnetConfigDocument, parseLocalnetConfig } from '../src/localnet/config.ts';
 import { completeQrWorkerLicense, inspectQrArtifact } from './qr-build-policy.mjs';
 import { SOLANA_LOCALNET_BANNER, SOLANA_LOCALNET_FORMAT, solanaLocalnetConfigDocument, parseSolanaLocalnetConfig } from '../src/solana-localnet/config.ts';
@@ -42,6 +43,8 @@ async function completeWorkerLicenses(directory) {
 }
 /** Strings that only the synthetic demo module contains (registry release ID and pinned registry digest). */
 export const SYNTHETIC_MARKERS = Object.freeze(['test-local-only', '14e7ecfb5aff74253affe0d2e8560728763f01db405bcc7efdca964ef103ca6a']);
+export const PUBLIC_DEMO_ENTRY = 'apps/web/src/demo/PagesDemoRoot.tsx';
+export const PUBLIC_DEMO_FORMAT = 'p2p-offramp/public-demo/v1';
 /** Strings only the localnet artifact carries (embedded config format and the visible test-funds banner). */
 export const LOCALNET_MARKERS = Object.freeze([LOCALNET_CONFIG_FORMAT, LOCALNET_BANNER]);
 /** Module paths only the localnet build may contain (mirrors static-build-plugin.mjs localnet admissions). */
@@ -94,11 +97,36 @@ function checkSolanaLocalnetArtifact(files, graphPaths, rpcOrigin) {
   }
   return { rpcOrigin, testFundsOnly: true, connectOrigins: [rpcOrigin] };
 }
+/** Only inert, attribute-restricted markup may precede the document CSP, so nothing can load before it, hide it or move it out of head. */
+const BEFORE_DOCUMENT_POLICY = /^<!doctype html>\s*(?:<html(?:\s+(?:lang|dir)="[A-Za-z-]*")*>\s*)?(?:<head>\s*)?(?:<meta charset="utf-8">\s*)?$/i;
+/** Any stated or assigned (also compound-assigned) ReleaseEnabled value, under a plain, quoted, escaped or computed key, other than the bare literal 0. */
+const RELEASE_ENABLED_NOT_ZERO = /\bReleaseEnabled(?:\\*["'`])?\s*\]?\s*(?::|(?:\*\*|&&|\|\||\?\?|<<|>>>?|[-+*/%&|^])?=(?!=))(?!\s*0\s*[,;})])/;
+/**
+ * Every non-localnet artifact: content-policy.json, _headers and each HTML document must carry exactly the offline policy
+ * that static-build-plugin.mjs emits, and no script may state another ReleaseEnabled value. Only the default profile has a
+ * header-delivery build; its document then carries no CSP meta. The public demo keeps its own policy error code.
+ */
+function checkOfflineArtifact(files, { metaOnly, code }) {
+  const offline = delivery => buildOfflineContentPolicy({ version: 1, releaseId: 'local-development', delivery });
+  let policy;
+  try { policy = JSON.parse(files['content-policy.json'] ?? 'null'); } catch { throw new Error(code); }
+  const delivery = !metaOnly && policy?.manifest?.delivery === 'header' ? 'header' : 'meta', expected = offline(delivery);
+  if (!isDeepStrictEqual(policy, JSON.parse(JSON.stringify({ ...expected, releaseAcceptance: false, ReleaseEnabled: 0 })))) throw new Error(code);
+  if (files._headers !== '/*\n' + Object.entries(offline('header').headers).map(([name, value]) => `  ${name}: ${value}\n`).join('')) throw new Error(code);
+  const documents = Object.keys(files).filter(path => /\.x?html?$/i.test(path)).map(path => files[path]);
+  if (files['index.html'] === undefined || !documents.every(text => {
+    if (delivery === 'header') return !/http-equiv/i.test(text);
+    const parts = text.split(`<meta http-equiv="Content-Security-Policy" content="${expected.csp}">`);
+    return parts.length === 2 && BEFORE_DOCUMENT_POLICY.test(parts[0]) && !/http-equiv/i.test(parts[1]);
+  })) throw new Error(code);
+  if (Object.entries(files).some(([path, text]) => /\.[cm]?js$/i.test(path) && RELEASE_ENABLED_NOT_ZERO.test(text))) throw new Error('OFFLINE_RELEASE_ENABLED');
+}
 /**
  * `localnet` ({ relayOrigin }) is passed only for the library-only localnet artifact. Every other scan refuses any localnet
  * marker, module, `ws://` string or localnet policy, so default/demo/testnet artifacts cannot carry localnet data.
  */
-export async function scanBuild(directory, { syntheticDemo = false, testnet = false, localnet = null, solanaLocalnet = null } = {}) {
+export async function scanBuild(directory, { syntheticDemo = false, publicDemo = false, testnet = false, localnet = null, solanaLocalnet = null } = {}) {
+  if (publicDemo && (!syntheticDemo || testnet || localnet || solanaLocalnet)) throw new Error('PUBLIC_DEMO_PROFILE_EXCLUSIVE');
   const files = Object.create(null), identities = Object.create(null);
   async function walk(path) {
     for (const item of await readdir(path, { withFileTypes: true })) {
@@ -132,12 +160,13 @@ export async function scanBuild(directory, { syntheticDemo = false, testnet = fa
   });
   if (graphPaths.some(path => /(?:^|\/)packages\/wallet\/src\/discovery/i.test(path) &&
       path !== 'packages/wallet/src/discovery.ts')) throw new Error('NON_CORE_MODULE');
-  const localnetPolicyDocument = (() => { try { return JSON.parse(files['content-policy.json'] ?? 'null')?.manifest?.profile === 'localnet'; } catch { return false; } })();
-  const containsLocalnet = localnetPolicyDocument || graphPaths.some(path => LOCALNET_GRAPH_MODULE.test(path) && !(solanaLocalnet && path.startsWith('node_modules/@noble/'))) ||
+  // A malformed document has no profile here; the profile's own policy check below refuses it.
+  const policyProfile = (() => { try { return JSON.parse(files['content-policy.json'] ?? 'null')?.manifest?.profile; } catch { return undefined; } })();
+  const containsLocalnet = policyProfile === 'localnet' || graphPaths.some(path => LOCALNET_GRAPH_MODULE.test(path) && !(solanaLocalnet && path.startsWith('node_modules/@noble/'))) ||
     Object.values(files).some(text => text.includes('ws://') || LOCALNET_MARKERS.some(marker => text.includes(marker)));
   if (containsLocalnet !== Boolean(localnet)) throw new Error(localnet ? 'LOCALNET_DATA_MISSING' : 'LOCALNET_DATA_IN_NON_LOCALNET_BUILD');
   const containsSolana = graphPaths.some(path => SOLANA_LOCALNET_GRAPH_MODULE.test(path)) ||
-    Object.values(files).some(value => SOLANA_LOCALNET_MARKERS.some(marker => value.includes(marker))) || JSON.parse(files['content-policy.json'] ?? 'null')?.manifest?.profile === 'solana-localnet';
+    Object.values(files).some(value => SOLANA_LOCALNET_MARKERS.some(marker => value.includes(marker))) || policyProfile === 'solana-localnet';
   if (containsSolana !== Boolean(solanaLocalnet)) throw new Error(solanaLocalnet ? 'SOLANA_LOCALNET_DATA_MISSING' : 'SOLANA_DATA_IN_NON_SOLANA_BUILD');
   if (!workers[0].path.startsWith(solanaLocalnet ? 'assets/solana-localnet.worker-' : localnet ? 'assets/localnet.worker-' : 'assets/vault.worker-')) throw new Error('WORKER_PROFILE_MISMATCH');
   const localnetEvidence = localnet ? checkLocalnetArtifact(files, graphPaths, localnet.relayOrigin) : null;
@@ -146,13 +175,23 @@ export async function scanBuild(directory, { syntheticDemo = false, testnet = fa
     .some(graph => JSON.parse(files[graph]).modules?.some(module => typeof module.path === 'string' && module.path.startsWith('apps/web/src/demo/')));
   const containsSynthetic = demoModules || Object.values(files).some(text => SYNTHETIC_MARKERS.some(marker => text.includes(marker)));
   if (containsSynthetic !== syntheticDemo) throw new Error(syntheticDemo ? 'SYNTHETIC_DEMO_DATA_MISSING' : 'SYNTHETIC_DATA_IN_DEFAULT_BUILD');
+  const publicPresentation = graphPaths.includes(PUBLIC_DEMO_ENTRY);
+  const publicManifest = files['public-demo.json'];
+  if ((publicPresentation || publicManifest !== undefined) !== publicDemo) throw new Error(publicDemo ? 'PUBLIC_DEMO_DATA_MISSING' : 'PUBLIC_DEMO_IN_OTHER_BUILD');
+  if (publicDemo) {
+    const manifest = JSON.parse(publicManifest ?? 'null');
+    if (!publicPresentation || manifest?.format !== PUBLIC_DEMO_FORMAT || manifest.profile !== 'pages-demo' ||
+        manifest.ReleaseEnabled !== 0 || manifest.simulatedFunds !== true || manifest.walletConnections !== false) throw new Error('PUBLIC_DEMO_POLICY_MISMATCH');
+  }
   // The testnet registry source and its embedded trust bundle belong to the testnet build only, and must be there.
   const testnetModules = ['core-graph-document.json', 'core-graph-worker.json']
     .some(graph => JSON.parse(files[graph]).modules?.some(module => typeof module.path === 'string' && module.path.startsWith('apps/web/src/testnet/')));
   // Any bundle version (the current one or a refused legacy one) counts as testnet trust data.
   const containsTestnet = testnetModules || Object.values(files).some(text => text.includes(TESTNET_TRUST_FORMAT_PREFIX));
   if (containsTestnet !== testnet) throw new Error(testnet ? 'TESTNET_TRUST_DATA_MISSING' : 'TESTNET_DATA_IN_NON_TESTNET_BUILD');
-  return { version: 1, ReleaseEnabled: 0, syntheticDemo, testnet, signedRelease: false, releaseAcceptance: false, framingAttestation: false, inspection, assets,
+  // Last, so a foreign-profile artifact keeps its specific refusal code.
+  if (!localnet && !solanaLocalnet) checkOfflineArtifact(files, { metaOnly: syntheticDemo || testnet, code: publicDemo ? 'PUBLIC_DEMO_POLICY_MISMATCH' : 'OFFLINE_POLICY_MISMATCH' });
+  return { version: 1, ReleaseEnabled: 0, syntheticDemo, publicDemo, testnet, signedRelease: false, releaseAcceptance: false, framingAttestation: false, inspection, assets,
     ...(localnetEvidence ? { localnet: localnetEvidence } : {}), ...(solanaEvidence ? { solanaLocalnet: solanaEvidence } : {}), ...(qr ? { qr } : {}) };
 }
 /**
@@ -163,12 +202,12 @@ export async function scanBuild(directory, { syntheticDemo = false, testnet = fa
  * its artifacts are labelled unapproved local proofs and keep every trading/network permission disabled.
  */
 export async function buildWeb({ delivery = 'meta', outDir, trustRoot, nowSeconds, testOnlyLocalProof, localnet, solanaLocalnet } = {}) {
-  if (!['meta', 'header', 'demo', 'testnet', 'localnet', 'solana-localnet'].includes(delivery)) throw new Error('UNSUPPORTED_BUILD_PROFILE');
+  if (!['meta', 'header', 'demo', 'pages-demo', 'testnet', 'localnet', 'solana-localnet'].includes(delivery)) throw new Error('UNSUPPORTED_BUILD_PROFILE');
   if (localnet !== undefined && delivery !== 'localnet') throw new Error('LOCALNET_PROFILE_ONLY');
   if (delivery === 'localnet' && localnet === undefined) throw new Error('LOCALNET_CONFIG_REQUIRED');
   if (solanaLocalnet !== undefined && delivery !== 'solana-localnet') throw new Error('SOLANA_LOCALNET_PROFILE_ONLY');
   if (delivery === 'solana-localnet' && solanaLocalnet === undefined) throw new Error('SOLANA_LOCALNET_CONFIG_REQUIRED');
-  const syntheticDemo = delivery === 'demo', testnet = delivery === 'testnet';
+  const publicDemo = delivery === 'pages-demo', syntheticDemo = delivery === 'demo' || publicDemo, testnet = delivery === 'testnet';
   // Test harnesses may supply an independent ephemeral pin. No CLI/environment input exposes this seam.
   // Requiring explicit paths keeps a fixture artifact separate from the ordinary output and repository trust files.
   if (testOnlyLocalProof !== undefined && (!testnet || !outDir || !trustRoot ||
@@ -177,12 +216,18 @@ export async function buildWeb({ delivery = 'meta', outDir, trustRoot, nowSecond
   if (delivery === 'solana-localnet') return buildSolanaLocalnet(outDir, solanaLocalnet);
   const trust = testnet ? await loadTestnetTrust(trustRoot ?? resolve(root, '../..'), {
     ...(nowSeconds ? { nowSeconds } : {}), ...(testOnlyLocalProof ? { pinnedKeyId: testOnlyLocalProof.pinnedKeyId } : {}) }) : null;
-  outDir ??= resolve(root, syntheticDemo ? 'dist-demo' : testnet ? 'dist-testnet' : 'dist');
+  outDir ??= resolve(root, publicDemo ? 'dist-pages-demo' : syntheticDemo ? 'dist-demo' : testnet ? 'dist-testnet' : 'dist');
   await build({ configFile: resolve(root, 'vite.config.ts'), mode: delivery, build: { outDir },
     ...(trust ? { define: { __P2P_TESTNET_TRUST__: JSON.stringify(trust.bundle),
       __P2P_TESTNET_LOCAL_PROOF_KEY_ID__: JSON.stringify(testOnlyLocalProof?.pinnedKeyId ?? null) } } : {}) });
   await completeWorkerLicenses(outDir);
-  const evidence = { ...await scanBuild(outDir, { syntheticDemo, testnet }), ...(trust ? { testnetTrust: { ...trust.summary, localProof: testOnlyLocalProof !== undefined, ownerApproved: testOnlyLocalProof === undefined } } : {}) };
+  if (publicDemo) {
+    await writeFile(resolve(outDir, 'public-demo.json'), JSON.stringify({ format: PUBLIC_DEMO_FORMAT, profile: 'pages-demo',
+      ReleaseEnabled: 0, simulatedFunds: true, walletConnections: false }, null, 2) + '\n');
+    const index = resolve(outDir, 'index.html');
+    await writeFile(index, (await readFile(index, 'utf8')).replace(/<title>[^<]*<\/title>/, '<title>P2P Off-ramp · Interactive Demo</title>'));
+  }
+  const evidence = { ...await scanBuild(outDir, { syntheticDemo, publicDemo, testnet }), ...(trust ? { testnetTrust: { ...trust.summary, localProof: testOnlyLocalProof !== undefined, ownerApproved: testOnlyLocalProof === undefined } } : {}) };
   await writeFile(resolve(outDir, 'local-build-evidence.json'), JSON.stringify(evidence, null, 2) + '\n');
   return evidence;
 }
@@ -222,7 +267,7 @@ async function localOutputDirectory(outDir) {
   if (outDir === undefined) throw new Error('LOCALNET_OUTPUT_DIR_REQUIRED');
   if (typeof outDir !== 'string' || outDir.length === 0) throw new Error('LOCALNET_OUTPUT_DIR');
   const realRoot = await realpath(root);
-  const ordinary = ['dist', 'dist-demo', 'dist-testnet'].flatMap(name => [resolve(root, name), resolve(realRoot, name)]);
+  const ordinary = ['dist', 'dist-demo', 'dist-pages-demo', 'dist-testnet'].flatMap(name => [resolve(root, name), resolve(realRoot, name)]);
   outDir = resolve(outDir);
   const candidates = [outDir, await resolveExistingAncestor(outDir)];
   // Same containment test as scripts/check-import-boundaries.mjs within(): '..name' is a child, '..' or '../x' is not.

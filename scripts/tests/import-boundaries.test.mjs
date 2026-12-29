@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -554,4 +554,69 @@ test('G07 blocks split new URL(..., import.meta.url), window.Worker, CSS @import
   assert.equal(backslashCrossDrive.escaped, true);
   const backslashOutside = importBoundaries.resolveLocalModule(winRoot, winImporter, '..\\..\\..\\..\\outside.ts', winBackslashSet, { pathSep: '\\' });
   assert.equal(backslashOutside.escaped, true);
+});
+
+async function layerFixture(files) {
+  const root = await mkdtemp(join(tmpdir(), 'p2p-import-layers-'));
+  await put(root, 'tsconfig.json', JSON.stringify({ compilerOptions: { target: 'ES2023', module: 'ESNext', moduleResolution: 'Bundler', noEmit: true, allowImportingTsExtensions: true }, include: ['packages/**/*', 'apps/web/src/**/*'] }));
+  await put(root, 'apps/web/src/main.ts', 'export const main = true;\n');
+  for (const [path, contents] of Object.entries(files)) await put(root, path, contents);
+  return root;
+}
+const facades = (...names) => Object.fromEntries(names.map(name => [`packages/${name}/index.ts`, 'export const value = 1; export type Value = number;\n']));
+const layerFindings = async root => (await inspectImportBoundaries(root)).findings.map(finding => `${finding.code} ${finding.detail}`);
+
+test('upward and undeclared cross-package edges are layer violations even through public facades', async () => {
+  for (const [from, to] of [['schemas', 'storage'], ['domain', 'relay'], ['chain-evm', 'wallet']]) {
+    const root = await layerFixture({ ...facades(to), [`packages/${from}/src/edge.ts`]: `import { value } from '../../${to}/index.ts'; export { value };\n` });
+    try { assert.deepEqual(await layerFindings(root), [`PACKAGE_LAYER_VIOLATION ${from} -> ${to}`]); }
+    finally { await rm(root, { recursive: true, force: true }); }
+  }
+});
+
+test('every import form, side entry and unlisted package is held to the layer table', async () => {
+  const root = await layerFixture({
+    ...facades('schemas', 'domain', 'storage', 'newpkg'),
+    'packages/schemas/src/type-only.ts': "import type { Value } from '../../domain/index.ts'; export type Alias = Value;\n",
+    'packages/schemas/src/type-query.ts': "export type Lazy = import('../../storage/index.ts').Value;\n",
+    'packages/domain/src/reexport.ts': "export * from '../../storage/index.ts';\n",
+    'packages/domain/src/dynamic.ts': "export const load = () => import('../../storage/index.ts');\n",
+    'packages/wallet/localnet.ts': "export * from '../storage/index.ts';\n",
+    'packages/newpkg/src/edge.ts': "export * from '../../schemas/index.ts';\n",
+    'packages/constructor/src/edge.ts': "export * from '../../schemas/index.ts';\n",
+    'packages/storage/src/edge.ts': "export * from '../../newpkg/index.ts';\n",
+  });
+  try {
+    const result = await inspectImportBoundaries(root);
+    assert.deepEqual(result.findings.map(finding => finding.code).filter(code => code !== 'PACKAGE_LAYER_VIOLATION'), []);
+    assert.deepEqual(result.findings.map(finding => finding.detail).sort(), ['constructor -> schemas', 'domain -> storage', 'domain -> storage',
+      'newpkg -> schemas', 'schemas -> domain', 'schemas -> storage', 'storage -> newpkg', 'wallet -> storage']);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('declared edges, same-package imports and the existing messaging identity cycle stay permitted', async () => {
+  const edge = (...targets) => targets.map((target, index) => `export { value as v${index} } from '../../${target}/index.ts';`).join('\n');
+  const root = await layerFixture({
+    ...facades('schemas', 'domain', 'identity', 'nostr-crypto', 'messaging'),
+    'packages/chain-evm/src/edge.ts': edge('domain', 'schemas'),
+    'packages/domain/src/edge.ts': edge('schemas'),
+    'packages/domain/src/local.ts': "export { value } from '../index.ts';\n",
+    'packages/identity/src/edge.ts': edge('messaging', 'nostr-crypto', 'schemas'),
+    'packages/nostr-crypto/src/edge.ts': edge('domain', 'identity', 'schemas'),
+    'packages/messaging/src/edge.ts': edge('domain', 'nostr-crypto', 'schemas'),
+  });
+  try { assert.deepEqual(await layerFindings(root), []); }
+  finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('the layer table has one row per package and keeps the lowest layers closed', async () => {
+  const { PACKAGE_LAYERS } = await import('../lib/package-layers.mjs');
+  const entries = await readdir(resolve(import.meta.dirname, '../../packages'), { withFileTypes: true });
+  assert.deepEqual(Object.keys(PACKAGE_LAYERS).sort(), entries.filter(entry => entry.isDirectory()).map(entry => entry.name).sort());
+  assert.deepEqual([PACKAGE_LAYERS.schemas, PACKAGE_LAYERS.domain, PACKAGE_LAYERS['chain-evm'], PACKAGE_LAYERS['chain-solana']],
+    [[], ['schemas'], ['domain', 'schemas'], ['domain', 'schemas']]);
+  for (const [name, allowed] of Object.entries(PACKAGE_LAYERS)) {
+    assert.ok(Object.isFrozen(allowed), name);
+    assert.ok(allowed.every(target => Object.hasOwn(PACKAGE_LAYERS, target) && target !== name), name);
+  }
 });

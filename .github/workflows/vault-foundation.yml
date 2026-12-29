@@ -11,14 +11,15 @@ permissions:
   contents: read
 jobs:
   local-evm:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: '24'
+          node-version: '24.19.0'
           cache: npm
           cache-dependency-path: |
             package-lock.json
@@ -28,14 +29,15 @@ jobs:
       - run: npm run test:escrow
       - run: npm run test:local-evm
   schemas-and-crypto:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, official ref checked 2026-10-24
         with:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4, official ref checked 2026-10-24
         with:
-          node-version: '24'
+          node-version: '24.19.0'
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
@@ -51,7 +53,8 @@ jobs:
       - run: npm run test:fuzz
       - run: npm run build
   browser:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, official ref checked 2026-10-24
         with:
@@ -59,14 +62,16 @@ jobs:
           fetch-depth: 0 # Unsigned distribution binds documentation to immutable source commits.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4, official ref checked 2026-10-24
         with:
-          node-version: '24'
+          node-version: '24.19.0'
           cache: npm
       - run: npm ci --ignore-scripts
-      - name: Install Chromium
+      - name: Use the preinstalled runner Chrome
         id: chrome
-        uses: browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce # v1.7.3, official annotated tag dereferenced
-        with:
-          chrome-version: stable
+        run: |
+          p=/opt/google/chrome/chrome
+          test -x "$p" || { echo "::error::Preinstalled Google Chrome is missing at $p"; exit 1; }
+          "$p" --version
+          echo "chrome-path=$p" >> "$GITHUB_OUTPUT"
       - name: Verify one actual browser POST for a withheld Solana acknowledgment
         run: npm run test:solana:ack:browser
         env:
@@ -138,7 +143,7 @@ jobs:
           P2P_CHROMIUM: ${{ steps.chrome.outputs.chrome-path }}
   backup-verification-engines:
     name: backup-verification-${{ matrix.browser }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -150,7 +155,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: '24'
+          node-version: '24.19.0'
           cache: npm
       - run: npm ci --ignore-scripts
       - name: Install the pinned Playwright engine and system dependencies
@@ -164,7 +169,8 @@ jobs:
         env:
           P2P_SHARING_BROWSER: ${{ matrix.browser }}
   docs-tooling:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, official ref checked 2026-10-24
         with:
@@ -172,16 +178,18 @@ jobs:
           fetch-depth: 0 # Immutable source/document evidence resolves historical commits.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4, official ref checked 2026-10-24
         with:
-          node-version: '24'
+          node-version: '24.19.0'
           cache: npm
       - run: npm ci --ignore-scripts
       - name: Check unsigned staging documentation bindings
         run: npm run check:docs:bindings -- ${{ github.event_name == 'pull_request' && '--pull-request' || '' }}
       - run: npm run test:tooling
+      - run: npm run test:workflow-policy
       - run: npm run check:docs
       - run: npm run check:governance
   specs:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, official ref checked 2026-10-24
         with:

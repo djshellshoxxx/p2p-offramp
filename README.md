@@ -1,5 +1,15 @@
 # P2P Off-ramp
 
+<a href="https://djshellshoxxx.github.io/circuitdriftlabs/"><img src="docs/assets/cdl-mark.svg" alt="Circuit Drift Labs" width="48" height="48"></a>
+
+[Explore Circuit Drift Labs](https://djshellshoxxx.github.io/circuitdriftlabs/) · [Project index](https://djshellshoxxx.github.io/circuitdriftlabs/#projects)
+
+**Interactive demo (not published)** — the demo build lets you try a simulated trade,
+including seller receipt confirmation and a timeout refund, then explore the real encrypted
+local workspace. No wallet or real funds are involved. Publication
+is not enabled and needs explicit owner authorization. See the [public demo guide](docs/PUBLIC_DEMO.md)
+for the explicit demo-only deployment profile, the intended address and verification steps.
+
 Start with the [User Guide](docs/wiki-source/User-Guide.md) or [Developer Guide](docs/wiki-source/Developer-Guide.md).
 For the current development candidate, see the [pinned inventory and completion plan](docs/engineering/CORE_INTEGRATION_20261220.md).
 The [November handoff](docs/engineering/CONSOLIDATION_HANDOFF.md), [reuse research](docs/research/reuse-2026-11-03/README.md)
@@ -75,6 +85,8 @@ npm run check:boundaries
 npm run test:build-policy
 npm run build
 npm run build:demo   # synthetic tests only
+npm run build:pages-demo # explicitly labelled public simulation for GitHub Pages
+npm run test:pages-demo:browser -- --artifact apps/web/dist-pages-demo
 npm run test:browser
 npm run test:web:browser
 ```

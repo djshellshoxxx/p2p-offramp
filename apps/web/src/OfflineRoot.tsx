@@ -59,7 +59,7 @@ export function OfflineRoot({ entryModuleUrl }: { readonly entryModuleUrl: strin
     window.addEventListener('pagehide', pagehide);
     void (async () => {
       try {
-        const result = await startWithRequiredApis(startupCapabilities, () => startAppServices());
+        const result = await startWithRequiredApis(startupCapabilities, () => startAppServices({ diagnostics }));
         if (ended) { if (result.ok) await result.value.dispose(); return; }
         if (result.ok) { owned = result.value; setServices(result.value); }
         else setStartupError(result.error.code);
@@ -67,7 +67,7 @@ export function OfflineRoot({ entryModuleUrl }: { readonly entryModuleUrl: strin
       finally { if (!ended) setStarting(false); }
     })();
     return () => { window.removeEventListener('pagehide', pagehide); dispose(); };
-  }, [startupCapabilities]);
+  }, [startupCapabilities, diagnostics]);
   return <App services={services} starting={starting} startupError={startupError} trade={trade} diagnostics={diagnostics} appLink={appLink} startupCapabilities={startupCapabilities} />;
 }
 

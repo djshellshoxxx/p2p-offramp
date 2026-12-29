@@ -21,3 +21,4 @@ export type { TradeStatus, TradeStatusView, TradeStatusInput, TradeStatusReason,
   PaymentGuidance, ReleaseRequirement, ReleaseRequirementId, NegotiationState, PeerAcceptance, ChainObservationInput, PendingAction } from './src/trade-status.ts';
 export { effectiveRate, MAX_RATE_DECIMALS, MAX_FIAT_SCALE_FOR_RATE } from './src/exchange-rate.ts';
 export type { RateInput, EffectiveRate, RateResult } from './src/exchange-rate.ts';
+export type { ChainObservationReader, ReconcileRequest } from './src/authority.ts';

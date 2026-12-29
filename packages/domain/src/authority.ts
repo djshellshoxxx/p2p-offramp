@@ -6,13 +6,16 @@ export const RELEASE_ENABLED = 0;
 export const DISPLAY_MAX_AGE_MS = 30_000;
 export const MAX_PENDING_RECONCILIATIONS = 4;
 export interface ReconcileRequest { readonly signal: AbortSignal; readonly generation: number; readonly requestSequence: number; }
+/** The read port of createTradeAuthority. A native reader that needs more context (such as the expected escrow terms)
+ * is closed over it by the composition; implementing this type certifies nothing about the reader. */
+export type ChainObservationReader = (binding: TradeBinding, request: ReconcileRequest) => Promise<CoreResult<ChainObservation>>;
 export interface TradeAuthorityOptions {
   readonly binding: TradeBinding;
   readonly generation: number;
   readonly walletGeneration: number;
   /** Trust boundary: bundled adapter verifies native chain/deployment identity before returning this result.
    * This injection does not implement or certify those missing adapters. No reader is enabled by default. */
-  readonly readValidated: (binding: TradeBinding, request: ReconcileRequest) => Promise<CoreResult<ChainObservation>>;
+  readonly readValidated: ChainObservationReader;
 }
 export interface TradeAuthority {
   readonly currentGeneration: number;

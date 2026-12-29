@@ -4,6 +4,7 @@ import type { TradeDraftController } from '../../trade/draft-controller.ts';
 import type { FavoriteState, ImportOutcome, SavedReviewFavoriteStore, StoredReview, TradeReviewController, TradeReviewSnapshot } from '../../trade/review-controller.ts';
 import { tradePageMessages as p, tradeMessages } from './trade-messages.ts';
 import { TradeTermsReview } from './TradeTermsReview.tsx';
+import { errorMessage } from '../routes.ts';
 
 const noSubscription = () => () => {};
 const missingSnapshot: TradeReviewSnapshot = Object.freeze({ registry: Object.freeze({ kind: 'unavailable' }), job: Object.freeze({ kind: 'idle' }), reviews: Object.freeze([]),
@@ -60,7 +61,7 @@ function FavoritesPanel({ trade, snapshot, store }: { readonly trade: TradeRevie
     <button type="button" disabled={busy} onClick={() => { void trade.loadFavorites(store); }}>{p.loadFavorites}</button>
     {favorites.kind === 'busy' ? <p className="notice" role="status">{p.favoritesBusy}{' '}
       <button type="button" onClick={() => trade.cancel()}>{p.cancelFavorites}</button></p> : null}
-    {favorites.kind === 'failed' ? <p className="notice error" role="alert">{p.favoritesFailed}</p> : null}
+    {favorites.kind === 'failed' ? <p className="notice error" role="alert">{favorites.code === 'REKEY_REQUIRED' ? errorMessage(favorites.code) : p.favoritesFailed}</p> : null}
     {favorites.kind === 'ready' ? favorites.recordIds.length === 0 ? <p role="status">{p.favoritesEmpty}</p> :
       <ul className="favorites-list">{favorites.recordIds.map(recordId => <li key={recordId}>
         <span>{p.favoriteItem(recordId)}</span>{' '}

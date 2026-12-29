@@ -1,0 +1,67 @@
+name: Public demo on GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/web/**'
+      - 'packages/**'
+      - 'scripts/**'
+      - 'docs/assets/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
+      - '.github/workflows/pages-demo.yml'
+  pull_request:
+    paths:
+      - 'apps/web/**'
+      - 'packages/**'
+      - 'scripts/**'
+      - 'docs/assets/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
+      - '.github/workflows/pages-demo.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-demo-${{ github.ref }}
+  cancel-in-progress: true
+
+# Checks only. This workflow builds and verifies the demo and cannot publish it: publication is held until the
+# owner gives explicit authorization (docs/PUBLIC_DEMO.md). scripts/tests/workflow-policy.test.mjs enforces this.
+jobs:
+  pages-demo-checks:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.19.0'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run check:boundaries
+      - run: npm run test:build-policy
+      - name: Build the public offline demo
+        run: npm run build:pages-demo
+      - name: Use the preinstalled runner Chrome
+        id: chrome
+        run: |
+          p=/opt/google/chrome/chrome
+          test -x "$p" || { echo "::error::Preinstalled Google Chrome is missing at $p"; exit 1; }
+          "$p" --version
+          echo "chrome-path=$p" >> "$GITHUB_OUTPUT"
+      - name: Exercise the exact Pages artifact
+        run: npm run test:pages-demo:browser -- --artifact apps/web/dist-pages-demo
+        env:
+          P2P_CHROMIUM: ${{ steps.chrome.outputs.chrome-path }}
+      - name: Verify the artifact against separately retained build evidence
+        run: |
+          cp apps/web/dist-pages-demo/local-build-evidence.json "$RUNNER_TEMP/pages-demo-evidence.json"
+          node scripts/verify-web-artifact.mjs --pages-demo apps/web/dist-pages-demo "$RUNNER_TEMP/pages-demo-evidence.json"

@@ -1,0 +1,378 @@
+// CI rules for .github/workflows, enforced without any dependency.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
+
+const root = new URL('../../', import.meta.url);
+const read = (path) => readFileSync(new URL(path, root), 'utf8');
+const workflow = (name) => parseYaml(read(`.github/workflows/${name}`));
+
+// The YAML subset the workflows use. Anything outside it throws, so no construct can hide from a rule.
+function parseYaml(source) {
+  const lines = source.split(/\r?\n/);
+  let at = 0;
+  const fail = (why) => { throw new Error(`UNSUPPORTED_YAML line ${at + 1}: ${why}`); };
+  const peek = () => {
+    while (at < lines.length && /^\s*(#.*)?$/.test(lines[at])) at++;
+    if (at >= lines.length) return null;
+    const [, space, text] = /^( *)(.*)$/.exec(lines[at]);
+    if (text.startsWith('\t')) fail('tab indentation');
+    return { indent: space.length, text };
+  };
+  const uncomment = (value) => {
+    const quoted = /^('(?:[^']|'')*'|"[^"]*")(\s+#.*)?\s*$/.exec(value);
+    return quoted ? quoted[1] : value.replace(/(^|\s)#.*$/, '').trim();
+  };
+  const scalar = (value) => {
+    if (value.startsWith("'")) return (/^'((?:[^']|'')*)'$/.exec(value) ?? fail('quoted scalar'))[1].replaceAll("''", "'");
+    if (value.startsWith('"')) return (/^"([^"\\]*)"$/.exec(value) ?? fail('quoted scalar'))[1];
+    if (value.startsWith('[')) {
+      const inner = (/^\[([^[\]{}]*)\]$/.exec(value) ?? fail('flow sequence'))[1];
+      return inner.split(',').map((item) => item.trim()).filter(Boolean).map(scalar);
+    }
+    if (/^[&*!{}<>|%@`?]/.test(value) || /: |:$/.test(value)) fail('unsupported syntax');
+    if (value === 'true' || value === 'false') return value === 'true';
+    return /^\d+$/.test(value) ? Number(value) : value;
+  };
+  const literal = (indent, chomp) => {
+    const body = [];
+    for (let inner = 0; at < lines.length; at++) {
+      const line = lines[at], width = line.length - line.trimStart().length;
+      if (line.trim() === '') { body.push(''); continue; }
+      if (width <= indent) break;
+      inner ||= width;
+      if (width < inner) fail('block scalar indentation');
+      body.push(line.slice(inner));
+    }
+    while (body.at(-1) === '') body.pop();
+    return body.join('\n') + (chomp === '|' ? '\n' : '');
+  };
+  const block = (indent) => {
+    const sequence = peek().text.startsWith('- ');
+    const out = sequence ? [] : {};
+    let line;
+    while ((line = peek()) && line.indent === indent) {
+      if (sequence) {
+        const rest = (/^- +(.*)$/.exec(line.text) ?? fail('sequence item'))[1];
+        if (/^[A-Za-z0-9_.-]+:( |$)/.test(rest)) {
+          const column = indent + line.text.length - rest.length;
+          lines[at] = ' '.repeat(column) + rest;
+          out.push(block(column));
+        } else { out.push(scalar(uncomment(rest))); at++; }
+        continue;
+      }
+      const [, key, rest = ''] = /^([A-Za-z0-9_.-]+):(?: +(.*))?$/.exec(line.text) ?? fail('mapping entry');
+      if (key === '__proto__') fail('reserved key');
+      if (Object.hasOwn(out, key)) fail(`duplicate key ${key}`);
+      const value = uncomment(rest);
+      at++;
+      if (value === '|' || value === '|-') out[key] = literal(indent, value);
+      else if (value !== '') out[key] = scalar(value);
+      else {
+        const next = peek();
+        out[key] = next && next.indent > indent ? block(next.indent) : null;
+      }
+    }
+    if (line && line.indent > indent) fail('indentation');
+    return out;
+  };
+  const document = block(0);
+  if (peek()) fail('trailing content');
+  return document;
+}
+
+const RUNNER = 'ubuntu-26.04';
+const NODE = '24.19.0';
+const TRIGGERS = ['push', 'pull_request', 'schedule', 'workflow_dispatch'];
+const FIRST_PARTY = /^actions\/[\w.-]+(\/[\w./-]+)?@[0-9a-f]{40}$/;
+const DOCS_CHECK = /check:(docs|governance|specs)|spec_audit\.py/;
+const MANUAL_MAIN = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'";
+// The only job allowed to hold write scopes. It may not be reachable from a push or a pull request.
+const WRITE_JOBS = { 'openai-agents.yml/publish': ['contents', 'pull-requests'] };
+// Owner directive: no workflow may be able to publish a site. No file or job is exempt.
+const PUBLICATION_SCOPES = ['pages', 'id-token'];
+const PUBLICATION_ACTION = /^actions\/(deploy-pages|upload-pages-artifact|configure-pages)[@/]/i;
+const requestsPublication = (permissions) => permissions === 'write-all' || PUBLICATION_SCOPES.some((scope) => permissions?.[scope] === 'write');
+// The one way a job may obtain a browser: the runner's own Chrome, failing the step when it is absent.
+const CHROME_STEP = `p=/opt/google/chrome/chrome
+test -x "$p" || { echo "::error::Preinstalled Google Chrome is missing at $p"; exit 1; }
+"$p" --version
+echo "chrome-path=$p" >> "$GITHUB_OUTPUT"
+`;
+
+function violations(file, doc) {
+  const found = [];
+  const report = (code, where = '') => found.push(where ? `${code} ${where}` : code);
+  const triggers = typeof doc.on === 'string' ? { [doc.on]: null } : Array.isArray(doc.on) ? Object.fromEntries(doc.on.map((name) => [name, null])) : doc.on ?? {};
+  const names = Object.keys(triggers);
+  const manualOnly = names.length === 1 && names[0] === 'workflow_dispatch';
+  for (const name of names) {
+    if (!TRIGGERS.includes(name)) report('UNREVIEWED_TRIGGER', name);
+    if (triggers[name]?.['paths-ignore']) report('PATHS_IGNORE', name);
+  }
+  if (JSON.stringify(doc.permissions) !== '{"contents":"read"}') report('TOP_PERMISSIONS');
+  if (requestsPublication(doc.permissions)) report('PUBLICATION');
+  let publishes = false;
+  for (const [id, job] of Object.entries(doc.jobs)) {
+    const timeout = job['timeout-minutes'];
+    if (!Number.isInteger(timeout) || timeout < 1 || timeout >= 360) report('TIMEOUT', id);
+    if (job['runs-on'] !== RUNNER) report('RUNNER', id);
+    if ('continue-on-error' in job) report('CONTINUE_ON_ERROR', id);
+    if ('uses' in job && !FIRST_PARTY.test(job.uses)) report('ACTION', id);
+    if (requestsPublication(job.permissions) || PUBLICATION_ACTION.test(job.uses ?? '')) report('PUBLICATION', id);
+    if ('permissions' in job) {
+      const scopes = typeof job.permissions === 'object' && job.permissions ? Object.entries(job.permissions) : [['*', job.permissions]];
+      const writes = scopes.filter(([, level]) => level !== 'read' && level !== 'none').map(([scope]) => scope);
+      if (writes.length) {
+        publishes = true;
+        const allowed = WRITE_JOBS[`${file}/${id}`] ?? [];
+        if (!writes.every((scope) => allowed.includes(scope))) report('WRITE_PERMISSION', id);
+        if (!manualOnly && job.if !== MANUAL_MAIN) report('WRITE_NOT_MANUAL', id);
+      }
+    }
+    const earlier = new Map();
+    for (const [index, step] of (job.steps ?? []).entries()) {
+      const where = `${id}/${index}`;
+      if ('continue-on-error' in step) report('CONTINUE_ON_ERROR', where);
+      const uses = step.uses ?? '';
+      if ('uses' in step && !FIRST_PARTY.test(uses)) report('ACTION', where);
+      if (PUBLICATION_ACTION.test(uses)) report('PUBLICATION', where);
+      if (uses.startsWith('actions/checkout@') && step.with?.['persist-credentials'] !== false) report('CHECKOUT_CREDENTIALS', where);
+      if (uses.startsWith('actions/setup-node@') && step.with?.['node-version'] !== NODE) report('NODE_PIN', where);
+      if (uses.startsWith('actions/cache') && /(^|\/)(target|node_modules|dist[\w-]*)(\/|$)/m.test(step.with?.path ?? '')) report('CACHED_BUILD_TREE', where);
+      for (const value of Object.values(step.env ?? {})) {
+        for (const [, source] of String(value).matchAll(/steps\.([\w-]+)\.outputs/g)) if (!earlier.has(source)) report('MISSING_STEP_OUTPUT', where);
+      }
+      const browser = step.env?.P2P_CHROMIUM;
+      if (browser !== undefined) {
+        const source = earlier.get(/^\$\{\{ steps\.([\w-]+)\.outputs\.chrome-path \}\}$/.exec(browser)?.[1]);
+        if (!source || 'if' in source || source.run !== CHROME_STEP) report('CHROME_NOT_CHECKED', where);
+      }
+      if (step.id) earlier.set(step.id, step);
+      if (DOCS_CHECK.test(step.run ?? '') && names.some((name) => triggers[name]?.paths)) report('FILTERED_DOCS_CHECK', where);
+    }
+  }
+  const concurrency = doc.concurrency;
+  // A publication is never cancelled half way; every other push or pull request run yields to a newer one.
+  if (publishes) { if (concurrency?.['cancel-in-progress'] !== false) report('PUBLISH_CANCELLABLE'); }
+  else if (names.includes('push') || names.includes('pull_request')) {
+    if (concurrency?.['cancel-in-progress'] !== true || !concurrency.group?.includes('${{ github.ref }}')) report('CANCEL_IN_PROGRESS');
+  }
+  return found;
+}
+
+const VALID = `name: Fixture
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: \${{ github.workflow }}-\${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  gate:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # pinned
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.19.0'
+          cache: npm
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/cache
+      - name: Use the preinstalled runner Chrome
+        id: chrome
+        run: |
+${CHROME_STEP.trimEnd().replace(/^/gm, '          ')}
+      - run: npm run test:browser
+        env:
+          P2P_CHROMIUM: \${{ steps.chrome.outputs.chrome-path }}
+      - run: npm run check:docs
+`;
+
+const changed = (from, to) => {
+  assert.ok(VALID.includes(from), `fixture lacks ${from}`);
+  return parseYaml(VALID.replace(from, () => to));
+};
+const codes = (doc, file = 'fixture.yml') => [...new Set(violations(file, doc).map((entry) => entry.split(' ')[0]))];
+
+test('the compliant fixture passes every rule', () => {
+  assert.deepEqual(violations('fixture.yml', parseYaml(VALID)), []);
+});
+
+test('each rule rejects a workflow that breaks only that rule', () => {
+  const cases = [
+    ['TIMEOUT', '    timeout-minutes: 10\n', ''],
+    ['TIMEOUT', 'timeout-minutes: 10', 'timeout-minutes: 360'],
+    ['RUNNER', 'runs-on: ubuntu-26.04', 'runs-on: ubuntu-latest'],
+    ['ACTION', 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262', 'actions/checkout@v4'],
+    ['ACTION', 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020', 'browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce'],
+    ['ACTION', 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262', './local-action'],
+    ['TOP_PERMISSIONS', 'permissions:\n  contents: read\n', ''],
+    ['TOP_PERMISSIONS', '  contents: read\n', '  contents: write\n'],
+    ['TOP_PERMISSIONS', '  contents: read\n', '  contents: read\n  packages: read\n'],
+    ['CHECKOUT_CREDENTIALS', 'persist-credentials: false', 'persist-credentials: true'],
+    ['CHECKOUT_CREDENTIALS', '        with:\n          persist-credentials: false\n', ''],
+    ['CHECKOUT_CREDENTIALS', 'persist-credentials: false', "persist-credentials: 'false'"],
+    ['CANCEL_IN_PROGRESS', 'cancel-in-progress: true', 'cancel-in-progress: false'],
+    ['CANCEL_IN_PROGRESS', '-${{ github.ref }}', ''],
+    ['CONTINUE_ON_ERROR', '    timeout-minutes: 10\n', '    timeout-minutes: 10\n    continue-on-error: true\n'],
+    ['CONTINUE_ON_ERROR', '      - run: npm run check:docs\n', '      - run: npm run check:docs\n        continue-on-error: false\n'],
+    ['NODE_PIN', "node-version: '24.19.0'", "node-version: '24'"],
+    ['CACHED_BUILD_TREE', '~/.cargo/registry/cache', 'contracts/solana/target'],
+    ['CHROME_NOT_CHECKED', 'test -x "$p" ||', 'true ||'],
+    ['CHROME_NOT_CHECKED', '        id: chrome\n', "        id: chrome\n        if: github.event_name == 'push'\n"],
+    ['MISSING_STEP_OUTPUT', '      - run: npm run check:docs\n', '      - run: npm run check:docs\n        env:\n          X: ${{ steps.absent.outputs.path }}\n'],
+    ['WRITE_PERMISSION', '    timeout-minutes: 10\n', '    timeout-minutes: 10\n    permissions:\n      contents: write\n'],
+    ['UNREVIEWED_TRIGGER', '  pull_request:\n', '  pull_request:\n  pull_request_target:\n'],
+    ['PATHS_IGNORE', '  pull_request:\n', "  pull_request:\n    paths-ignore:\n      - 'docs/**'\n"],
+    ['FILTERED_DOCS_CHECK', '  pull_request:\n', "  pull_request:\n    paths:\n      - 'apps/**'\n"],
+  ];
+  for (const [code, from, to] of cases) assert.ok(codes(changed(from, to)).includes(code), `${code} for ${JSON.stringify(to || from)}`);
+});
+
+test('write scopes stay limited to the named manual publication jobs', () => {
+  const job = (condition) => changed('    timeout-minutes: 10\n', `    timeout-minutes: 10\n${condition}    permissions:\n      contents: write\n`);
+  assert.deepEqual(codes(job(''), 'openai-agents.yml'), ['WRITE_PERMISSION', 'WRITE_NOT_MANUAL', 'PUBLISH_CANCELLABLE']);
+  const publish = (condition, cancel) => parseYaml(VALID.replace('  gate:\n', '  publish:\n').replace('cancel-in-progress: true', `cancel-in-progress: ${cancel}`)
+    .replace('    timeout-minutes: 10\n', () => `    timeout-minutes: 10\n${condition}    permissions:\n      contents: write\n`));
+  const manual = `    if: ${MANUAL_MAIN}\n`;
+  assert.deepEqual(violations('openai-agents.yml', publish(manual, false)), []);
+  assert.deepEqual(codes(publish(manual, true), 'openai-agents.yml'), ['PUBLISH_CANCELLABLE']);
+  assert.deepEqual(codes(publish('', false), 'openai-agents.yml'), ['WRITE_NOT_MANUAL']);
+  assert.deepEqual(codes(publish("    if: github.ref == 'refs/heads/main'\n", false), 'openai-agents.yml'), ['WRITE_NOT_MANUAL']);
+});
+
+test('no workflow may request a publication scope or use a Pages action, manual runs included', () => {
+  const permit = (scopes) => ['    timeout-minutes: 10\n', `    timeout-minutes: 10\n    if: ${MANUAL_MAIN}\n    permissions:${scopes}\n`];
+  const action = (name) => ['      - run: npm run check:docs\n', `      - run: npm run check:docs\n      - uses: ${name}@983d7736d9b0ae728b81ab479565c72886d7745b\n`];
+  const cases = [
+    permit('\n      pages: write'),
+    permit('\n      id-token: write'),
+    permit(' write-all'),
+    ['  contents: read\n', '  contents: read\n  pages: write\n'],
+    ['  contents: read\n', '  contents: read\n  id-token: write\n'],
+    ['permissions:\n  contents: read\n', 'permissions: write-all\n'],
+    action('actions/deploy-pages'),
+    action('actions/upload-pages-artifact'),
+    action('actions/configure-pages'),
+    action('Actions/Deploy-Pages'),
+    ['      - run: npm run check:docs\n', "      - run: npm run check:docs\n      - uses: 'actions/deploy-pages@v4'\n"],
+    ['  gate:\n', '  call:\n    uses: actions/deploy-pages/.github/workflows/x.yml@983d7736d9b0ae728b81ab479565c72886d7745b\n    runs-on: ubuntu-26.04\n    timeout-minutes: 10\n  gate:\n'],
+  ];
+  // Every file name is refused, the previous Pages workflow and the one write-capable workflow included.
+  for (const file of ['fixture.yml', 'pages-demo.yml', 'openai-agents.yml'])
+    for (const [from, to] of cases) assert.ok(codes(changed(from, to), file).includes('PUBLICATION'), `${file}: ${JSON.stringify(to)}`);
+  for (const [from, to] of [permit('\n      pages: read'), permit('\n      id-token: none'), permit(' read-all'), action('actions/upload-artifact')])
+    assert.ok(!codes(changed(from, to)).includes('PUBLICATION'), JSON.stringify(to));
+});
+
+test('the Pages workflow only checks, on pull requests and on demand', () => {
+  const doc = workflow('pages-demo.yml');
+  assert.ok('pull_request' in doc.on && 'workflow_dispatch' in doc.on);
+  assert.deepEqual(Object.keys(doc.jobs), ['pages-demo-checks']);
+  const job = doc.jobs['pages-demo-checks'];
+  assert.ok(!('if' in job) && !('needs' in job) && !('environment' in job) && !('permissions' in job));
+  assert.ok(job.steps.every((step) => !('if' in step)), 'no check may be conditional');
+  const commands = job.steps.map((step) => step.run ?? '').join('\n');
+  for (const command of [
+    'npm run check:boundaries',
+    'npm run test:build-policy',
+    'npm run build:pages-demo',
+    'npm run test:pages-demo:browser -- --artifact apps/web/dist-pages-demo',
+    'node scripts/verify-web-artifact.mjs --pages-demo apps/web/dist-pages-demo "$RUNNER_TEMP/pages-demo-evidence.json"',
+  ]) assert.ok(commands.split('\n').includes(command), command);
+});
+
+test('YAML outside the understood subset is refused rather than read loosely', () => {
+  for (const source of ['jobs: &shared\n  a: 1', 'jobs: { a: 1 }', 'a: 1\na: 2', 'a:\n\tb: 1', 'a: one\n  two', 'a: >\n  folded', '"a": 1', 'a:\n- b', '---\na: 1', 'a: "x\\n"', 'jobs:\n  __proto__:\n    a: 1'])
+    assert.throws(() => parseYaml(source), /UNSUPPORTED_YAML/, JSON.stringify(source));
+});
+
+const workflows = readdirSync(new URL('.github/workflows/', root)).filter((name) => /\.ya?ml$/.test(name));
+
+test('every committed workflow satisfies the CI rules', () => {
+  assert.ok(workflows.includes('vault-foundation.yml') && workflows.includes('devcontainer.yml'), 'workflows not found');
+  assert.deepEqual(workflows.flatMap((name) => violations(name, workflow(name)).map((entry) => `${name}: ${entry}`)), []);
+});
+
+test('the container build cannot be skipped and still report success', () => {
+  const doc = workflow('devcontainer.yml'), job = doc.jobs.devcontainer;
+  assert.deepEqual(doc.on.push, { branches: ['main'] });
+  assert.ok(!('if' in job) && !('needs' in job));
+  const build = job.steps.find((step) => /^docker build /.test(step.run ?? ''));
+  assert.ok(build && !('if' in build), 'the image build step must run unconditionally');
+  // A build that swallows its own failure, or a qualification step that is switched off, would still report success.
+  assert.equal(build.run, 'docker build --progress=plain -f .devcontainer/Dockerfile -t p2p-offramp-lab:ci .devcontainer');
+  assert.ok(doc.on.pull_request && 'workflow_dispatch' in doc.on, 'pull requests and manual runs must still build the container');
+  const conditional = job.steps.filter((step) => 'if' in step).map((step) => [step.name, step.if]);
+  assert.deepEqual(conditional, [
+    ['Emit bounded foundation lab failure summary', "failure() && steps.lab-run.outputs.work_dir != ''"],
+    ['Clean up isolated lab workspace', "always() && steps.lab-run.outputs.work_dir != ''"],
+  ], 'only the failure summary and the cleanup may be conditional');
+  assert.deepEqual(job.steps.map((step) => step.name), [
+    'Checkout repository', 'Build devcontainer image', 'Verify non-root container environment and pinned toolchain',
+    'Run foundation lab inside devcontainer', 'Verify generated foundation lab evidence',
+    'Emit bounded foundation lab failure summary', 'Clean up isolated lab workspace',
+  ]);
+});
+
+// The assertions above name the intent. They cannot list every way to switch a step off (a swallowed exit status, a
+// replaced body, another shell, a default, a narrowed trigger), so the whole parsed workflow is pinned as well: triggers
+// with their filters, defaults, permissions, concurrency and every key of every step. A reviewed change to
+// devcontainer.yml updates this digest in the same commit, which makes the change visible to the reviewer of this test.
+const canonical = (value) => Array.isArray(value) ? value.map(canonical)
+  : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonical(value[key])])) : value;
+const digest = (value) => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
+const QUALIFICATION_WORKFLOW_SHA256 = 'aec3b6d2499e964f45168b9a3e980f1444f2f3995409876be604560356cef132';
+
+test('the container qualification workflow is pinned as a whole', () => {
+  const doc = workflow('devcontainer.yml'), job = doc.jobs.devcontainer;
+  assert.deepEqual(Object.keys(doc).sort(), ['concurrency', 'jobs', 'name', 'on', 'permissions'], 'no workflow-level defaults or env');
+  assert.deepEqual(Object.keys(doc.jobs), ['devcontainer'], 'one job');
+  assert.deepEqual(Object.keys(doc.on.pull_request), ['paths'], 'pull requests are filtered by path only, never by branch or activity type');
+  assert.ok(!('defaults' in job) && !('continue-on-error' in job) && !('strategy' in job));
+  for (const step of job.steps) assert.ok(!('shell' in step) && !('continue-on-error' in step), `${step.name}: no shell override and no tolerated failure`);
+  assert.equal(digest(doc), QUALIFICATION_WORKFLOW_SHA256,
+    'devcontainer.yml changed: check that no trigger, default, shell or step body weakens the qualification, then update the pin');
+});
+
+test('the digest ignores key order and comments but not content', () => {
+  const base = parseYaml('a:\n  b: 1\n  c: [x, y]\nd: one');
+  assert.equal(digest(parseYaml('# note\nd: one\na:\n  c: [x, y]\n  b: 1')), digest(base));
+  for (const other of ['a:\n  b: 1\n  c: [y, x]\nd: one', 'a:\n  b: 2\n  c: [x, y]\nd: one', 'a:\n  b: 1\n  c: [x, y]\nd: one\ne: 1', 'a:\n  b: 1\n  c: [x, y]\nd: "one "'])
+    assert.notEqual(digest(parseYaml(other)), digest(base), JSON.stringify(other));
+});
+
+test('the pinned Node release is the devcontainer release', () => {
+  assert.ok(read('scripts/lab/recipe.mjs').includes(`export const NODE_VERSION = 'v${NODE}';`));
+});
+
+test('the documentation job runs this policy unconditionally', () => {
+  assert.equal(JSON.parse(read('package.json')).scripts['test:workflow-policy'], 'node --test scripts/tests/workflow-policy.test.mjs');
+  const job = workflow('vault-foundation.yml').jobs['docs-tooling'];
+  assert.ok(!('if' in job));
+  assert.ok(job.steps.some((step) => step.run === 'npm run test:workflow-policy' && !('if' in step)));
+});
+
+test('the Solana job releases finished gate output between the two real-time gates', () => {
+  const steps = workflow('solana-escrow.yml').jobs.program.steps;
+  const find = (pattern) => steps.findIndex((step) => pattern.test(step.run ?? ''));
+  const client = find(/client-run\.mjs/), release = find(/^rm -rf /m), browser = find(/npm run test:solana:browser/);
+  assert.ok(client >= 0 && release > client && browser > release, `client ${client}, release ${release}, browser ${browser}`);
+  assert.match(steps[client].env.SOLANA_LOCALNET_DIR, /\/contracts\/solana\/target\/client-localnet$/);
+  assert.deepEqual(steps[release].run.trim().split('\n'), [
+    'df -h "$GITHUB_WORKSPACE" /tmp',
+    'rm -rf contracts/solana/target/client-localnet contracts/solana/target/debug',
+    'df -h "$GITHUB_WORKSPACE" /tmp',
+  ]);
+  assert.deepEqual(Object.keys(steps[release]).sort(), ['name', 'run']);
+});

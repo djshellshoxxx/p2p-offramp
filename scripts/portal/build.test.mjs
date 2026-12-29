@@ -1,3 +1,4 @@
+import { CDL_HOME_LINK, CDL_HOME_URL } from '../../apps/web/scripts/cdl-brand-policy.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile, symlink } from 'node:fs/promises';
@@ -81,4 +82,32 @@ test('failed portal build still removes its own incomplete output',async t=>{
     await assert.rejects(buildPortal({outDir:directory}),/INJECTED_PORTAL_WRITE_FAILURE/);
     await assert.rejects(fsPromises.lstat(directory),{code:'ENOENT'});
   }finally{injected.mock.restore();syncBuiltinESMExports();}
+});
+
+test('portal keeps its closed resource policy while allowing the exact CDL footer', async t => {
+  const temp = await mkdtemp(join(tmpdir(), 'portal-cdl-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const built = await buildPortal({ outDir: join(temp, 'portal') });
+  const files = Object.fromEntries(await Promise.all(built.report.assets.map(async asset =>
+    [asset.path, await readFile(join(built.directory, asset.path))])));
+  const html = files['index.html'].toString('utf8');
+  assert.equal(html.split(CDL_HOME_LINK).length, 2);
+  assert.doesNotThrow(() => validatePortalFiles(files));
+  assert.match(PORTAL_HEADERS['Content-Security-Policy'], /img-src 'none'/);
+  assert.match(PORTAL_HEADERS['Content-Security-Policy'], /connect-src 'none'/);
+  for (const replacement of [
+    CDL_HOME_LINK + CDL_HOME_LINK,
+    CDL_HOME_LINK.replace(CDL_HOME_URL, CDL_HOME_URL + '?payload=test'),
+    CDL_HOME_LINK.replace(CDL_HOME_URL, CDL_HOME_URL.replace('github.io', 'github.io.example.invalid')),
+    CDL_HOME_LINK.replace(CDL_HOME_URL, CDL_HOME_URL.replace('https://', 'https://name:password@')),
+    CDL_HOME_LINK.replace('<svg ', '<svg onload="alert(1)" '),
+    CDL_HOME_LINK.replace('href="', 'href="./safe" href="'),
+    '<!-- ' + CDL_HOME_LINK + ' -->',
+    "<a class='" + CDL_HOME_LINK + "'></a>",
+    '<svg><foreignObject>' + CDL_HOME_LINK + '</foreignObject></svg>',
+    '<script>' + CDL_HOME_LINK + '</script>',
+  ]) {
+    assert.throws(() => validatePortalFiles({ ...files,
+      'index.html': Buffer.from(html.replace(CDL_HOME_LINK, replacement)) }), /PORTAL_/);
+  }
 });

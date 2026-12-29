@@ -179,6 +179,14 @@ export interface OrderBookOptions {
   /** Optional: re-verify id/signature on ingest (defence in depth; the pool already verifies). */
   readonly verifier?: Pick<EventCrypto, 'verifyEvent'>;
   readonly maxOrders?: number;
+  /**
+   * The local user's own author key. While that author holds at most `reservedOrders` entries, capacity eviction takes
+   * another author's entry instead, so a foreign flood cannot remove the user's listing. This is not extra capacity:
+   * verification, expiry, deletion and conflict rules are unchanged. Both options go together, need a `verifier`
+   * (an unverified author claim must not hold a slot) and leave at least one slot unreserved.
+   */
+  readonly reservedAuthor?: string;
+  readonly reservedOrders?: number;
 }
 interface Entry { current: VerifiedAd; conflicting: Set<string>; }
 interface Tombstone { readonly createdAt: number; minRevision: number; }
@@ -236,6 +244,11 @@ export function createOrderBook(options: OrderBookOptions): OrderBook {
   if (!Number.isSafeInteger(maxOrders) || maxOrders < 1 || maxOrders > MAX_RETAINED_ORDERS) {
     throw new RangeError('INVALID_ORDER_BOOK_CAPACITY');
   }
+  const reservedAuthor = options.reservedAuthor, reservedOrders = options.reservedOrders ?? 0;
+  if ((reservedAuthor !== undefined || options.reservedOrders !== undefined) &&
+      (!isHex64(reservedAuthor) || !options.verifier || !Number.isSafeInteger(reservedOrders) || reservedOrders < 1 || reservedOrders >= maxOrders)) {
+    throw new RangeError('INVALID_ORDER_BOOK_RESERVATION');
+  }
   const entries = new Map<string, Entry>();
   const tombstones = createBoundedAuthorMap<Tombstone>(MAX_TOMBSTONES);
   const retiredRevisions = createBoundedAuthorMap<number>(MAX_TOMBSTONES);
@@ -248,8 +261,11 @@ export function createOrderBook(options: OrderBookOptions): OrderBook {
   };
   const sweep = (t: number): void => { for (const [key, e] of entries) if (t >= Number(e.current.ad.expiresAtSeconds)) { retireEntry(key, e); entries.delete(key); } };
   const evict = (): void => {
-    let victim: string | undefined, soonest = Infinity;
-    for (const [key, e] of entries) { const x = Number(e.current.ad.expiresAtSeconds); if (x < soonest) { soonest = x; victim = key; } }
+    let victim: string | undefined, soonest = Infinity, own = 0;
+    if (reservedAuthor !== undefined) for (const e of entries.values()) if (e.current.author === reservedAuthor) own++;
+    // reservedOrders < maxOrders, so a full book always holds an entry this skip leaves evictable.
+    const protect = own <= reservedOrders;
+    for (const [key, e] of entries) { if (protect && e.current.author === reservedAuthor) continue; const x = Number(e.current.ad.expiresAtSeconds); if (x < soonest) { soonest = x; victim = key; } }
     if (victim !== undefined) { const e = entries.get(victim); if (e) retireEntry(victim, e); entries.delete(victim); }
   };
   function ingestDeletion(event: NostrEvent): IngestResult {

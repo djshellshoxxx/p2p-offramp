@@ -6,6 +6,7 @@ import type { Mutation, Result, VaultErrorCode, VaultService, VaultSession, Vaul
 import { createEnvelope, openEnvelope, encryptRevision, decryptRevision, disposeMaterial, VaultCryptoError,
   type CryptoProvider, type UnlockedMaterial } from './vault-crypto.ts';
 import { claimRecoverySlot } from './recovery-slot.ts';
+import { browserStorageManager, requestPersistentStorage, type StorageManagerPort, type StoragePersistence } from './persistence.ts';
 import { IndexedDbVaultStore, VaultStorageError, sameEnvelope, type ProfileInventory, type VaultStore, type StoreWriteOptions } from './idb-vault-store.ts';
 export { VaultStorageError } from './idb-vault-store.ts';
 export type { ProfileInventory, VaultStore } from './idb-vault-store.ts';
@@ -127,6 +128,8 @@ export interface VaultServiceOptions {
   now?: () => number;
   /** Injected stores are shared by default; true explicitly transfers connection ownership. */
   ownsStore?: boolean;
+  /** StorageManager asked for persistent storage after create/unlock. Defaults to `navigator.storage`; null disables. */
+  storage?: StorageManagerPort | null;
 }
 
 /** G02 authenticated cache and session authority. It never stores plaintext or imports writable DEKs. */
@@ -148,10 +151,14 @@ export class EncryptedVaultService implements VaultService {
   readonly #store: VaultStore;
   readonly #ownsStore: boolean;
   readonly #provider: CryptoProvider;
+  readonly #storage: StorageManagerPort | undefined;
+  #persistence: StoragePersistence = Object.freeze({ supported: false, persisted: false });
+  #persistenceRequested = false;
   constructor(store: VaultStore | undefined = undefined,
     provider: CryptoProvider = globalThis.crypto, options: VaultServiceOptions = {}) {
     this.#now = options.now ?? (() => performance.now());
     this.#store = store ?? new IndexedDbVaultStore(); this.#ownsStore = store === undefined || options.ownsStore === true; this.#provider = provider;
+    this.#storage = options.storage === undefined ? browserStorageManager() : options.storage ?? undefined;
     // Structural hosts keep this storage module usable under both DOM and dedicated-Worker libs.
     // Worker callers disable document lifecycle and own revocation through their message boundary.
     const host = globalThis as unknown as { window?: EventTarget; document?: EventTarget };
@@ -200,6 +207,17 @@ export class EncryptedVaultService implements VaultService {
       this.#lifecycleDocument!.removeEventListener('keydown', this.#activity, { capture: true });
       this.#lifecycleDocument!.removeEventListener('pointerdown', this.#activity, { capture: true });
     }
+  }
+  /** Last known persistent-storage state: unsupported until a request made after create/unlock settles. */
+  storagePersistence(): StoragePersistence { return this.#persistence; }
+  /** Best effort and never awaited: a prompt that stays open or a failing manager cannot affect a vault operation. */
+  #requestPersistence(): void {
+    try {
+      if (this.#persistenceRequested || this.#persistence.persisted) return;
+      this.#persistenceRequested = true;
+      void requestPersistentStorage(this.#storage).then(state => { if (!this.#disposed) this.#persistence = state; },
+        () => undefined).finally(() => { this.#persistenceRequested = false; });
+    } catch { this.#persistenceRequested = false; }
   }
   #ensureLive(): void { if (this.#disposed) throw new Failure('LOCKED'); }
   async #result<T>(operation: () => Promise<T>): Promise<Result<T>> {
@@ -273,7 +291,8 @@ export class EncryptedVaultService implements VaultService {
           await this.#store.add(sealed.envelope, { signal: controller.signal, assertCurrent: guard });
           // A completed write wins a concurrent lock/cancel. Never attach a revoked key handle.
           try { guard(); } catch { return { sessionId: token, profileId: snapshot.profileId, revision: 0 }; }
-          const session = this.#register(snapshot, sealed.envelope, material, token); material = undefined; return session;
+          const session = this.#register(snapshot, sealed.envelope, material, token); material = undefined;
+          this.#requestPersistence(); return session;
         } finally { if (material) disposeMaterial(material); }
       });
     });
@@ -298,7 +317,8 @@ export class EncryptedVaultService implements VaultService {
         let attached = false;
         try {
           guard(); const token = this.#randomToken(); guard();
-          const session = this.#register(opened.snapshot, parseVaultEnvelope(envelope), opened.material, token); attached = true; return session;
+          const session = this.#register(opened.snapshot, parseVaultEnvelope(envelope), opened.material, token); attached = true;
+          this.#requestPersistence(); return session;
         } finally { if (!attached) disposeMaterial(opened.material); }
       });
     });
