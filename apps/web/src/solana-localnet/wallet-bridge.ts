@@ -36,9 +36,19 @@ export function wireBytes(value: unknown): Uint8Array {
   return out;
 }
 function publicAccount(value: unknown) {
-  const address = own(value, 'address'), publicKey = bytes(own(value, 'publicKey'));
+  if (typeof value !== 'object' || value === null) return refuse();
+  // Wallet Standard ReadonlyWalletAccount exposes these fields via prototype getters; read each once, then validate the copies.
+  let address: unknown, rawKey: unknown, rawChains: unknown, rawFeatures: unknown;
+  try {
+    const account = value as Record<string, unknown>;
+    address = account.address;
+    rawKey = account.publicKey;
+    rawChains = account.chains;
+    rawFeatures = account.features;
+  } catch { return refuse(); }
+  const publicKey = bytes(rawKey);
   if (typeof address !== 'string' || address.length < 1 || address.length > 64 || publicKey.length !== 32) return refuse();
-  return { address, publicKey, chains: strings(own(value, 'chains'), 16), features: strings(own(value, 'features'), 64) };
+  return { address, publicKey, chains: strings(rawChains, 16), features: strings(rawFeatures, 64) };
 }
 function method(wallet: BrowserSolanaWallet, featureName: string, name: string): { call: (...args: unknown[]) => Promise<unknown>; feature: unknown } {
   // Wallet objects may have standard prototype getters. Calls are fenced again after resolving these external properties.

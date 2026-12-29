@@ -52,6 +52,7 @@ const EFFECTS: Readonly<Record<Intent['action'], readonly EscrowState[] | null>>
   release: Object.freeze(['released'] as const),
   refund: Object.freeze(['refunded'] as const),
   approve: null,
+  withdraw: null,
 });
 
 const ESCROW_STATES: readonly EscrowState[] = Object.freeze(['absent', 'funded', 'released', 'refunded'] as const);

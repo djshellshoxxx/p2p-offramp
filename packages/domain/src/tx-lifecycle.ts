@@ -81,7 +81,7 @@ export interface EvmPreparedRequest {
   readonly nonce: string; readonly preparedAtBlock: string;
 }
 export interface EvmPrepareInput {
-  readonly binding: TradeBinding; readonly action: Intent['action']; readonly expectedEscrowState: 'absent' | 'funded'; readonly call: EvmCall;
+  readonly binding: TradeBinding; readonly action: Intent['action']; readonly expectedEscrowState: 'absent' | 'funded' | 'released' | 'refunded'; readonly call: EvmCall;
   /** Explicit user action only: the dropped (expired) or replaced intent this one supersedes. A dropped intent is superseded at its own nonce. */
   readonly supersedes?: string;
 }
@@ -120,7 +120,7 @@ export interface EvmTxLifecycle {
 const HASH = /^0x[0-9a-f]{64}$/, ADDRESS = /^0x[0-9a-f]{40}$/, DECIMAL = /^(0|[1-9][0-9]{0,77})$/, DATA = /^0x(?:[0-9a-f]{2})*$/;
 const U256_LIMIT = 1n << 256n, MAX_DATA_HEX_LENGTH = 2 + 2 * 65_536;
 const EFFECTS: Readonly<Record<Intent['action'], readonly EscrowState[] | null>> = Object.freeze({
-  fund: Object.freeze(['funded', 'released', 'refunded'] as const), release: Object.freeze(['released'] as const), refund: Object.freeze(['refunded'] as const), approve: null,
+  fund: Object.freeze(['funded', 'released', 'refunded'] as const), release: Object.freeze(['released'] as const), refund: Object.freeze(['refunded'] as const), approve: null, withdraw: null,
 });
 const LATCHED: readonly Intent['state'][] = ['confirmed', 'finalized'];
 const TERMINAL: readonly Intent['state'][] = ['failed', 'expired', 'replaced'];
@@ -386,8 +386,9 @@ class EvmLifecycle implements EvmTxLifecycle {
       const callTo = ownData(callObj, 'to', 'INVALID_INPUT'), callData = ownData(callObj, 'data', 'INVALID_INPUT'), callValue = ownData(callObj, 'value', 'INVALID_INPUT');
       if (binding.chain !== 'evm' || typeof callTo !== 'string' || callTo.length !== 42 || !ADDRESS.test(lower(callTo)) ||
         typeof callData !== 'string' || callData.length > MAX_DATA_HEX_LENGTH || !DATA.test(lower(callData)) || !isUint256Decimal(callValue) ||
-        (action !== 'approve' && action !== 'fund' && action !== 'release' && action !== 'refund') ||
-        (expectedEscrowState !== 'absent' && expectedEscrowState !== 'funded')) return stop('INVALID_INPUT');
+        (action !== 'approve' && action !== 'fund' && action !== 'release' && action !== 'refund' && action !== 'withdraw') ||
+        (expectedEscrowState !== 'absent' && expectedEscrowState !== 'funded' && expectedEscrowState !== 'released' && expectedEscrowState !== 'refunded') ||
+        (action === 'withdraw' ? (expectedEscrowState !== 'released' && expectedEscrowState !== 'refunded') : (expectedEscrowState !== 'absent' && expectedEscrowState !== 'funded'))) return stop('INVALID_INPUT');
       // Fresh reconciliation of chain identity and escrow state before anything is reserved.
       const chainId = checked(await this.#read(signal, s => this.#reader.chainId(s), current), isUint256Decimal);
       if (chainId !== context.chainId) return stop('WRONG_CHAIN');

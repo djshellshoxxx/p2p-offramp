@@ -30,6 +30,8 @@ const refusedCommands = (tradeId = TRADE, proposalId = proposalView.id) => [
   { type: 'journal.migration.prepare', tradeId }, { type: 'journal.migration.confirm', reviewId: REVIEW },
   { type: 'journal.migration.cancel', reviewId: REVIEW },
   { type: 'manualRisk.acknowledge', acknowledgement: { ...RISK, termsHash: tradeId } },
+  { type: 'funding.proposal.archive', proposalId, confirmed: true },
+  { type: 'recovery.archive', tradeId, confirmed: true },
 ];
 const external = f => [f.env.walletFake.calls.connect, f.env.walletFake.calls.sign.length, f.env.cluster.sendCalls.length];
 const rows = f => structuredClone([...f.data.rows]);

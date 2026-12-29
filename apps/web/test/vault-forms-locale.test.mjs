@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm';
 import { setImmediate as turn } from 'node:timers/promises';
 import { build, transformWithOxc } from 'vite';
 import { MAX_BACKUP_BYTES, MAX_VAULT_PROFILES } from '../../../packages/schemas/index.ts';
+import { localPolicyCode, runBoundedImport } from '../src/content-policy/local-policy.ts';
 
 const source = await readFile(new URL('../src/ui/VaultForms.tsx', import.meta.url), 'utf8');
 const body = source.slice(source.indexOf('type Notice =')).replace(/^export /gm, '');
@@ -72,7 +73,7 @@ function mounted(t, name) {
     if (!previous || dependencies.some((value, index) => !Object.is(value, previous.dependencies[index])))
       effects[at] = { callback, dependencies, pending: true, stop: previous?.stop };
   }
-  const context = { ...copy, MAX_BACKUP_BYTES, MAX_VAULT_PROFILES, AbortController, Blob, Uint8Array, setTimeout,
+  const context = { ...copy, MAX_BACKUP_BYTES, MAX_VAULT_PROFILES, AbortController, Blob, Uint8Array, setTimeout, localPolicyCode, runBoundedImport,
     document: { body: { append() {} }, createElement(tag) { assert.equal(tag, 'a'); return {
       click() { downloads.push({ name: this.download, url: this.href }); }, remove() {},
     }; } },

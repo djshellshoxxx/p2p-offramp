@@ -121,6 +121,11 @@ export function parseSolanaCommand(input: unknown): SolanaCommand {
       fiatCurrency: text(raw.fiatCurrency, 3, /^[A-Z]{3}$/), fiatMinorUnits: text(raw.fiatMinorUnits, 39, /^[1-9][0-9]{0,38}$/),
       fiatScale: counter(raw.fiatScale, 0, 6), paymentInstructions: text(raw.paymentInstructions, 4096) };
   }
+  if (type === 'funding.proposal.archive') {
+    const raw = fields(input, ['type', 'proposalId', 'confirmed']);
+    if (raw.confirmed !== true) return fail();
+    return { type, proposalId: shortId(raw.proposalId), confirmed: true };
+  }
   if (type === 'funding.wallet.connect' || type === 'funding.prepare') {
     const raw = fields(input, ['type', 'proposalId'], type === 'funding.prepare' ? ['rebuildOf'] : []);
     return { type, proposalId: text(raw.proposalId, 32, /^[0-9a-f]{32}$/),
@@ -130,6 +135,11 @@ export function parseSolanaCommand(input: unknown): SolanaCommand {
     const raw = fields(input, ['type', 'text', 'role']);
     if (raw.role !== 'seller' && raw.role !== 'buyer') return fail();
     return { type, text: text(raw.text, 16384), role: raw.role };
+  }
+  if (type === 'recovery.archive') {
+    const raw = fields(input, ['type', 'tradeId', 'confirmed']);
+    if (raw.confirmed !== true) return fail();
+    return { type, tradeId: id(raw.tradeId), confirmed: true };
   }
   if (type === 'wallet.connect' || type === 'recovery.export') return { type, tradeId: id(fields(input, ['type', 'tradeId']).tradeId) };
   if (type === 'review.confirm' || type === 'funding.review.expire') return { type, reviewId: text(fields(input, ['type', 'reviewId']).reviewId, 32, /^[0-9a-f]{32}$/) };

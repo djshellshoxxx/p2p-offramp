@@ -77,3 +77,39 @@ test('diagnostic RNG fallback cannot mint a weak provider capability when all en
   assert.equal(s.discovery.isCurrent({id:'0'.repeat(32),generation:1,purpose:'wallet-discovery'}),false);
  }finally{crypto.getRandomValues=random;s.discovery.dispose();}
 });
+test('early timer wakeup just before deadline reschedules instead of failing UNAVAILABLE and preserves discovered wallets',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const target=new Target();
+ let clock=0;
+ const discovery=api.createWalletDiscovery({target,now:()=>clock});
+ const port=provider();
+ const pending=discovery.discover();
+ target.announce(port);
+ // Timer fires 0.5 ms before performance.now() reaches deadline (3000).
+ clock=2999.5;
+ t.mock.timers.tick(3000);
+ let settled=false;
+ void pending.then(()=>{settled=true;});
+ await Promise.resolve();
+ assert.equal(settled,false,'must reschedule remaining window rather than failing early');
+ clock=3000.5;
+ t.mock.timers.tick(1);
+ const choices=val(await pending);
+ assert.equal(choices.length,1);
+ assert.equal(discovery.isCurrent(choices[0].handle),true);
+ assert.equal(target.added,target.removed);
+ discovery.dispose();
+});
+test('stuck clock that never reaches deadline after bounded reschedules still fails UNAVAILABLE',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const target=new Target();
+ const clock=0;
+ const discovery=api.createWalletDiscovery({target,now:()=>clock});
+ const pending=discovery.discover();
+ target.announce(provider());
+ // Advance timers repeatedly while monotonic clock remains frozen at 0.
+ for(let i=0;i<10;i++) t.mock.timers.tick(3000);
+ err(await pending,'UNAVAILABLE');
+ assert.equal(target.added,target.removed);
+ discovery.dispose();
+});

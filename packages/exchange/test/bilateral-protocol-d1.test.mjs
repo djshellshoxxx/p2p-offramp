@@ -337,20 +337,27 @@ test('Obj 2: buyer cancel of refused offer never affects concurrent buyer B take
 
 // ---------- Objective 3 (C06-L12-W2): Listing withdrawal, conflict, consumption & funding-observation veto ----------
 
-test('C06-L12-W2: listing withdrawal via NIP-09 deletion or local tombstone refuses take, select, offer, and buyer/seller acceptance', async () => {
-  // Part 1: NIP-09 deletion in OrderBook refuses acceptance on both buyer and seller.
+test('C06-L12-W2: listing withdrawal via NIP-09 deletion or local tombstone refuses new takes, select, and initial offers while allowing already-offered private terms to finish acceptance', async () => {
+  // Part 1: NIP-09 deletion in OrderBook refuses new takes and initial offers, while already-offered private terms can still be accepted.
   {
     const w = await world();
     try {
       const { id, bytes } = await toOfferedD1(w);
+      const taken2 = await toTaken(w, w.buyer2);
       const del = await createDeletionEvent(w.seller.crypto, w.seller.pub, ORDER, NOW);
       assert.equal(w.buyer.book.ingest(del), 'accepted');
       assert.equal(w.seller.book.ingest(del), 'accepted');
-      fail(await w.buyer.ex.acceptanceStatement(id, bytes, String(NOW + 5000)), 'AD_UNAVAILABLE');
+      // New takes, select, and initial offers on the withdrawn listing are refused.
       fail(await w.buyer.ex.take(w.key, set.terms.buyer, w.buyer.secret), 'AD_UNAVAILABLE');
+      fail(w.seller.ex.select(taken2.id), 'AD_UNAVAILABLE');
+      fail(await w.seller.ex.acceptanceStatement(taken2.id, bytes, String(NOW + 5000)), 'AD_UNAVAILABLE');
+      // Already-offered session completes acceptance cleanly under its own deadlines.
+      const bst = ok(await w.buyer.ex.acceptanceStatement(id, bytes, String(NOW + 5000)));
+      const acc = ok(await w.buyer.ex.acceptWithAcceptance(id, bytes, wire(bst), w.buyer.secret));
+      assert.equal(ok(await w.seller.ex.receive(acc.recipientWrap, w.seller.secret)).state, 'accepted');
     } finally { w.close(); }
   }
-  // Part 2: Local withdrawListing tombstone blocks delayed offers, acceptances, takes, and select while preserving already-accepted trades.
+  // Part 2: Local withdrawListing tombstone blocks new takes, select, and initial offers while preserving already-offered and already-accepted sessions.
   {
     const w = await world();
     try {
@@ -367,9 +374,9 @@ test('C06-L12-W2: listing withdrawal via NIP-09 deletion or local tombstone refu
       assert.equal(withdrawn.ad, w.address);
       assert.equal(withdrawn.withdrawnAtSeconds, NOW);
 
-      // Delayed buyer2 acceptance is refused AD_UNAVAILABLE (ad-withdrawn).
-      fail(await w.seller.ex.receive(delayedAccept2.recipientWrap, w.seller.secret), 'AD_UNAVAILABLE', 'ad-withdrawn');
-      assert.equal(w.seller.ex.session(offered2.id).state, 'offered');
+      // Already-offered buyer2 acceptance still completes on seller after public listing withdrawal.
+      assert.equal(ok(await w.seller.ex.receive(delayedAccept2.recipientWrap, w.seller.secret)).state, 'accepted');
+      assert.equal(w.seller.ex.session(offered2.id).state, 'accepted');
 
       // New take-requests on the withdrawn listing are refused on seller.
       const buyer3 = await party();
@@ -380,7 +387,7 @@ test('C06-L12-W2: listing withdrawal via NIP-09 deletion or local tombstone refu
       fail(await w.seller.ex.receive(takeFrom3.recipientWrap, w.seller.secret), 'AD_UNAVAILABLE', 'ad-withdrawn');
       ex3.close(); buyer3.crypto.dispose();
 
-      // Local withdrawListing on buyer refuses buyer acceptWithAcceptance and delayed offers too.
+      // Local withdrawListing on buyer still refuses new takes and unreceived initial offers.
       const w3 = await world();
       try {
         const o3 = await toOfferedD1(w3, { deliver: false });
@@ -389,14 +396,15 @@ test('C06-L12-W2: listing withdrawal via NIP-09 deletion or local tombstone refu
         fail(await w3.buyer.ex.take(w3.key, set.terms.buyer, w3.buyer.secret), 'AD_UNAVAILABLE', 'ad-withdrawn');
       } finally { w3.close(); }
 
-      // Buyer who already received offer before withdrawListing cannot accept after withdrawListing.
+      // Buyer who already received an offer before withdrawListing can still accept under its own deadlines.
       const w4 = await world();
       try {
         const o4 = await toOfferedD1(w4);
         const bst4 = ok(await w4.buyer.ex.acceptanceStatement(o4.id, o4.bytes, String(NOW + 5000)));
         ok(await w4.buyer.ex.withdrawListing(w4.key));
-        fail(await w4.buyer.ex.acceptWithAcceptance(o4.id, o4.bytes, wire(bst4), w4.buyer.secret), 'AD_UNAVAILABLE', 'ad-withdrawn');
-        assert.equal(w4.buyer.ex.session(o4.id).state, 'offered');
+        const acc4 = ok(await w4.buyer.ex.acceptWithAcceptance(o4.id, o4.bytes, wire(bst4), w4.buyer.secret));
+        assert.equal(w4.buyer.ex.session(o4.id).state, 'accepted');
+        assert.equal(ok(await w4.seller.ex.receive(acc4.recipientWrap, w4.seller.secret)).state, 'accepted');
       } finally { w4.close(); }
 
       // Already-accepted session (Buyer 1) is preserved and remains fully usable for status, checkpoint, and binding checks.
@@ -404,34 +412,40 @@ test('C06-L12-W2: listing withdrawal via NIP-09 deletion or local tombstone refu
       assert.equal(ok(await w.seller.ex.acceptanceStatus(accepted.id, 'fund')).state, 'both-verified');
       assert.equal(ok(w.seller.ex.assertTermsBinding(accepted.id, accepted.st.termsHash)).termsHash, accepted.st.termsHash);
       ok(w.seller.ex.checkpoint(accepted.id));
-      // Non-accepted session (offered2) fails assertTermsBinding with OUT_OF_ORDER.
-      fail(w.seller.ex.assertTermsBinding(offered2.id, offered2.st.termsHash), 'OUT_OF_ORDER');
     } finally { w.close(); }
   }
 });
 
-test('C06-L12-W2: conflicting listing (same-revision equivocation or parameter mutation) refuses offer and acceptance', async () => {
-  // Same-revision equivocation in OrderBook -> conflict.
+test('C06-L12-W2: conflicting listing (same-revision equivocation or parameter mutation) refuses new offers while allowing already-offered sessions to accept', async () => {
+  // Same-revision equivocation in OrderBook -> conflict on initial offer, while already-offered session can finish acceptance.
   {
     const w = await world();
     try {
+      const taken = await toTaken(w, w.buyer2);
       const { id, bytes } = await toOfferedD1(w);
       const equivocating = await makeAd(w.seller, { revision: 1, amountMax: '1999999999999999999' }, NOW);
       assert.equal(w.buyer.book.ingest(equivocating), 'conflict');
       assert.equal(w.seller.book.ingest(equivocating), 'conflict');
-      fail(await w.buyer.ex.acceptanceStatement(id, bytes, String(NOW + 5000)), 'AD_UNAVAILABLE', 'ad-conflict');
+      fail(await w.seller.ex.acceptanceStatement(taken.id, bytes, String(NOW + 5000)), 'AD_UNAVAILABLE', 'ad-conflict');
+      const bst = ok(await w.buyer.ex.acceptanceStatement(id, bytes, String(NOW + 5000)));
+      const acc = ok(await w.buyer.ex.acceptWithAcceptance(id, bytes, wire(bst), w.buyer.secret));
+      assert.equal(ok(await w.seller.ex.receive(acc.recipientWrap, w.seller.secret)).state, 'accepted');
     } finally { w.close(); }
   }
-  // Higher revision mutating advert parameters while session is open -> ad-conflict.
+  // Higher revision mutating advert parameters -> refuses new initial offer on old take, while already-offered v1 session still accepts.
   {
     const w = await world({ d1: false });
     try {
+      const taken = await toTaken(w, w.buyer2);
       const { id } = await toTaken(w);
       const offer = ok(await w.seller.ex.offer(id, termsBytes(), w.seller.secret));
       ok(await w.buyer.ex.receive(offer.recipientWrap, w.buyer.secret));
       const mutated = await makeAd(w.seller, { revision: 2, currency: 'EUR' }, NOW + 1);
+      assert.equal(w.seller.book.ingest(mutated), 'replaced');
       assert.equal(w.buyer.book.ingest(mutated), 'replaced');
-      fail(await w.buyer.ex.accept(id, termsBytes(), w.buyer.secret), 'AD_UNAVAILABLE', 'ad-conflict');
+      fail(await w.seller.ex.offer(taken.id, termsBytes(), w.seller.secret), 'AD_UNAVAILABLE', 'ad-conflict');
+      const accepted = ok(await w.buyer.ex.accept(id, termsBytes(), w.buyer.secret));
+      assert.equal(ok(await w.seller.ex.receive(accepted.recipientWrap, w.seller.secret)).state, 'accepted');
     } finally { w.close(); }
   }
 });

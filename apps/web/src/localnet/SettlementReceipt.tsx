@@ -8,7 +8,7 @@ import {
 } from '../../../../packages/domain/index.ts';
 import { formatExactBaseUnits } from '../ui/trade/review-field-format.ts';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
-import { LocalnetAssetsContext } from './LocalnetTradeFacts.tsx';
+import { LocalnetAssetsContext, LocalnetEscrowAddressContext } from './LocalnetTradeFacts.tsx';
 import type { LocalnetSettlement, LocalnetTradeView } from './protocol.ts';
 
 const EVM_ADDRESS = /^0x[0-9a-f]{40}$/;
@@ -123,26 +123,39 @@ function aggregateCreditNote(reconciliation: Readonly<DeferredPayoutReconciliati
     : 'Verified finalized Withdrawn receipt covers this trade\'s deferred principal.';
 }
 
-export function SettlementReceipt({ trade, busy, check, assetAddress, escrowAddress, priorCreditOf, withdrawalReceipt }: {
-  trade: LocalnetTradeView; busy: boolean; check: (hash: string) => void;
-  assetAddress?: string | null; escrowAddress?: string; priorCreditOf?: string; withdrawalReceipt?: VerifiedWithdrawnReceipt | null;
+export function SettlementReceipt({ trade, busy, check, checkWithdrawal, assetAddress, escrowAddress, priorCreditOf, withdrawalReceipt }: {
+  trade: LocalnetTradeView; busy: boolean; check: (hash: string) => void; checkWithdrawal?: ((hash: string) => void) | undefined;
+  assetAddress?: string | null | undefined; escrowAddress?: string | undefined; priorCreditOf?: string | undefined; withdrawalReceipt?: VerifiedWithdrawnReceipt | null | undefined;
 }) {
   const [entered, setEntered] = useState<string | null>(null);
+  const [enteredWithdrawal, setEnteredWithdrawal] = useState<string | null>(null);
   const assets = useContext(LocalnetAssetsContext);
+  const contextEscrowAddress = useContext(LocalnetEscrowAddressContext);
   if (trade.chainState !== 'released' && trade.chainState !== 'refunded') return null;
   const action = trade.chainState === 'released' ? 'release' : 'refund';
   const known = trade.intents.find(intent => intent.action === action && intent.state === 'finalized' && intent.hash);
-  const hash = entered ?? known?.hash ?? '';
+  const hash = entered ?? known?.hash ?? trade.settlement?.hash ?? '';
+  const knownWithdraw = trade.intents.find(intent => intent.action === 'withdraw' && intent.state === 'finalized' && intent.hash);
+  const effectiveWithdrawal = withdrawalReceipt !== undefined ? withdrawalReceipt : (trade.withdrawalReceipt ?? null);
+  const effectivePriorCredit = priorCreditOf ?? trade.priorCreditOf ?? undefined;
+  const withdrawalHash = enteredWithdrawal ?? effectiveWithdrawal?.withdrawalTxHash ?? knownWithdraw?.hash ?? '';
   const receipt = trade.settlement?.hash === hash ? trade.settlement : null;
   const resolvedAssetAddress = assetAddress ?? assets?.find(candidate => candidate.id === trade.assetId)?.address ?? undefined;
+  const resolvedEscrowAddress = escrowAddress ?? contextEscrowAddress;
   const reconciliation = receipt
-    ? reconcileLocalnetSettlement(trade, receipt, { assetAddress: resolvedAssetAddress, escrowAddress, priorCreditOf, withdrawalReceipt })
+    ? reconcileLocalnetSettlement(trade, receipt, {
+        assetAddress: resolvedAssetAddress,
+        escrowAddress: resolvedEscrowAddress,
+        priorCreditOf: effectivePriorCredit,
+        withdrawalReceipt: effectiveWithdrawal,
+      })
     : null;
   // Read with the escrow state, without a transaction hash, so both roles see a payout that the escrow still holds.
   const credit = trade.recipientCredit ?? null, recorded = credit !== null && credit !== 'unavailable' ? credit : null;
   const settlementCallerRole = receipt
     ? (receipt.payer.toLowerCase() === receipt.recipient.toLowerCase() ? 'recipient' : 'third-party / non-recipient caller')
     : null;
+  const showWithdrawalCheck = checkWithdrawal && (receipt?.deferred || Boolean(recorded) || Boolean(effectiveWithdrawal) || Boolean(knownWithdraw));
   return <section aria-label={t.receiptTitle}>
     <h4>{t.receiptTitle}</h4>
     <p>{t.receiptScope}</p>
@@ -187,6 +200,19 @@ export function SettlementReceipt({ trade, busy, check, assetAddress, escrowAddr
         <p className="helper" data-testid="reconciliation-note">{aggregateCreditNote(reconciliation)}</p>
       </div> : null}
     </div> : <p className="helper">{t.receiptUnverified}</p>}
+    {showWithdrawalCheck ? <form onSubmit={event => { event.preventDefault(); checkWithdrawal(withdrawalHash); }}>
+      <label htmlFor={`withdrawal-${trade.id}`}>Withdrawal transaction hash</label>
+      <input id={`withdrawal-${trade.id}`} autoComplete="off" spellCheck={false} maxLength={66} value={withdrawalHash}
+        placeholder="0x…" onChange={event => setEnteredWithdrawal(event.target.value.trim().toLowerCase())} />
+      <button disabled={busy || !/^0x[0-9a-f]{64}$/.test(withdrawalHash)}>Check withdrawal receipt</button>
+    </form> : null}
+    {effectiveWithdrawal && !reconciliation ? <div role="status" data-testid="withdrawal-receipt">
+      <dl className="localnet-facts">
+        <dt>Verified withdrawal transaction</dt><dd><code>{effectiveWithdrawal.withdrawalTxHash}</code></dd>
+        <dt>Withdrawn bucket amount</dt><dd>{effectiveWithdrawal.withdrawnAmount} {t.receiptUnits} · {trade.assetId} at block {effectiveWithdrawal.withdrawalBlock}</dd>
+        <dt>Withdrawal caller &amp; gas</dt><dd>{formatFeeWei(effectiveWithdrawal.executionGasFeeWei)} paid by <code>{effectiveWithdrawal.caller}</code></dd>
+      </dl>
+    </div> : null}
     {credit === 'unavailable' ? <p className="notice" role="status" data-testid="recipient-credit-unavailable">
       The escrow's recorded credit for the recipient could not be read. It is unknown, not zero. Refresh to check again.
     </p> : null}
@@ -200,9 +226,13 @@ export function SettlementReceipt({ trade, busy, check, assetAddress, escrowAddr
     </div> : null}
     {receipt || recorded ? <p>{t.receiptCreditWarning}</p> : null}
     {receipt?.deferred || recorded && recorded.amountBaseUnits !== '0' ? <p>
-      This app cannot withdraw a deferred payout. The escrow's <code>withdraw(recipient, asset)</code> is callable by anyone,
-      but it pays only the recorded recipient. To claim it, use the offline canonical EVM recovery guide,{' '}
+      {trade.canWithdraw
+        ? 'Use Review withdrawal on this trade to claim waiting credit through your wallet, or use '
+        : 'When finalized credit is above zero, use Review withdrawal on this trade, or use '}
+      the offline canonical EVM recovery guide,{' '}
       <code>docs/recovery/CANONICAL-EVM.md</code>, and its <code>prepare-withdraw</code> command.
+      The escrow&apos;s <code>withdraw(recipient, asset)</code> is callable by anyone,
+      but it pays only the recorded recipient.
     </p> : null}
   </section>;
 }

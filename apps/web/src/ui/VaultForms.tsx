@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { MAX_BACKUP_BYTES, MAX_VAULT_PROFILES, type AppServices, type RuntimeErrorCode, type RuntimeInventory } from '../app-services.ts';
+import { localPolicyCode, runBoundedImport } from '../content-policy/local-policy.ts';
 import { ControlHelp } from './ControlHelp.tsx';
 import { messages as m } from './messages.ts';
 import { errorMessage, isProfileId } from './routes.ts';
@@ -287,11 +288,15 @@ export function RestoreForm({ services, onInventoryChanged, onOpenRestored }: { 
     if (secret !== repeat) { clear(); setNotice({ error: true, key: 'passphraseMismatch' }); return; }
     if (!consent.checked) { clear(); setNotice({ error: true, key: 'restoreConsentRequired' }); return; }
     const controller = new AbortController(); request.current = controller; setBusy(true); setNotice(null); setReconciled(null);
+    let dispatched = false;
     try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      if (controller.signal.aborted) return;
-      const result = await services.restore(bytes, source, secret, controller.signal);
-      clear(); bytes.fill(0);
+      const result = await runBoundedImport('restore-backup', file, controller.signal, async bytes => {
+        dispatched = true;
+        const outcome = await services.restore(bytes, source, secret, controller.signal);
+        clear();
+        return outcome;
+      });
+      clear();
       if (!controller.signal.aborted) {
         if (result.ok) {
           element.reset(); setConfirmedProfileId(result.value.newProfileId);
@@ -300,8 +305,14 @@ export function RestoreForm({ services, onInventoryChanged, onOpenRestored }: { 
         else if (UNCERTAIN_RESTORE.has(result.error.code)) { setUncertain(true); setNotice(null); }
         else setNotice({ error: true, code: result.error.code });
       }
-    } catch {
-      if (!controller.signal.aborted) setUncertain(true);
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        const code = localPolicyCode(error);
+        if (!dispatched && code === 'LOCAL_LIMIT_REACHED') setNotice({ error: true, code: 'BUSY' });
+        else if (!dispatched && (code === 'LIMIT_EXCEEDED' || code === 'INVALID_INPUT')) setNotice({ error: true, code });
+        else if (!dispatched && code === 'UNAVAILABLE') setNotice({ error: true, code: 'STORAGE_UNAVAILABLE' });
+        else setUncertain(true);
+      }
     } finally {
       clear();
       if (!controller.signal.aborted) setBusy(false);

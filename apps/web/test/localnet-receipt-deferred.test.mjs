@@ -12,9 +12,9 @@ const trade = (patch = {}) => ({ id: '11'.repeat(32), sessionId: 's1', role: 'se
   amountBaseUnits: '123', intents: [{ action: 'release', state: 'finalized', hash: `0x${hash}` }], settlement: receipt(), ...patch });
 const render = row => renderToStaticMarkup(createElement(SettlementReceipt, { trade: row, busy: false, check: () => {} }));
 const GUIDE = /Deferred credit recorded\. Check withdrawal history\./;
-const NOTE = /This app cannot withdraw a deferred payout/;
+const NOTE = /Review withdrawal on this trade/;
 
-test('a deferred receipt says how to claim the credit with the offline canonical EVM guide', () => {
+test('a deferred receipt says how to claim the credit in-app or with the offline canonical EVM guide', () => {
   const html = render(trade({ settlement: receipt({ deferred: true }) }));
   assert.match(html, GUIDE);
   assert.match(html, NOTE);

@@ -51,6 +51,7 @@ const TABLE = {
   MANUAL_RISK_REQUIRED: ['action', [/acknowledge the settlement risks/i]],
   UNFUNDABLE_WINDOW: ['action', [/cannot be funded/i, /7 days/]],
   UNSAFE_PAYMENT_TEXT: ['action', [/hidden or control characters/i, /plain text/i]],
+  TRADE_NOT_ARCHIVABLE: ['action', [/cannot be archived yet/i, /nothing was deleted/i, /refresh finalized state/i]],
 };
 
 test('every mapped code has one specific sentence with the tone and words a reader acts on', () => {

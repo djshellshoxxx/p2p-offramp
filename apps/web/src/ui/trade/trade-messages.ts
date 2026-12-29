@@ -12,6 +12,7 @@ export const tradePageMessages = mergeMessageViews(englishGroup('tradePage'), {
     key: keyId.slice(0, 16), sequence, expires: expiresAt * 1000,
   }),
   sessionItem: (orderId: string, revision: string) => english('tradePage', 'sessionItem', { orderId, revision }),
+  useReviewedDefaultsFor: (orderId: string, revision: string) => english('tradePage', 'useReviewedDefaultsFor', { orderId, revision }),
   savedSkipped: (count: number) => english('tradePage', 'savedSkipped', { count }),
   unreviewableItem: (recordId: string) => english('tradePage', 'unreviewableItem', { record: recordId.slice(0, 8) }),
   favoriteItem: (recordId: string) => english('tradePage', 'favoriteItem', { record: recordId.slice(0, 8) }),

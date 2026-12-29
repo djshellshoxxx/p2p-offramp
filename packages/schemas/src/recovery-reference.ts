@@ -9,7 +9,7 @@ export const RECOVERY_REFERENCE_PAGE_SIZE = 64;
 export const MAX_RECOVERY_REFERENCE_EXPORT_BYTES = 128 * 1024;
 export interface RuntimeRecoveryReference {
   readonly recordId: string; readonly intentId: string; readonly binding: TradeBinding; readonly account: string;
-  readonly action: 'approve' | 'fund' | 'release' | 'refund' | 'payout';
+  readonly action: 'approve' | 'fund' | 'release' | 'refund' | 'withdraw' | 'payout';
   readonly storedState: IntentState | SolanaRecoveryStoredState;
   /** Public chain transaction hash / Solana transaction-signature ID, never an acceptance signature or signed transaction. */
   readonly chainReference: string | null; readonly nonce: string | null;
@@ -33,7 +33,7 @@ function parseReference(value: unknown): RuntimeRecoveryReference {
   const binding = parseTradeBinding(raw.binding), account = parseIntentAccount(raw.account, binding.chain), intentId = parseIntentId(raw.intentId);
   const native = binding.chain === 'solana';
   if (raw.action !== 'approve' && raw.action !== 'fund' && raw.action !== 'release' && raw.action !== 'refund' &&
-      !(native && raw.action === 'payout')) return invalid();
+      !(!native && raw.action === 'withdraw') && !(native && raw.action === 'payout')) return invalid();
   if (!states.includes(raw.storedState as IntentState) &&
       !(native && SOLANA_RECOVERY_STATES.includes(raw.storedState as SolanaRecoveryStoredState))) return invalid();
   if (raw.action === 'payout' && !SOLANA_RECOVERY_STATES.includes(raw.storedState as SolanaRecoveryStoredState)) return invalid();

@@ -245,9 +245,9 @@ export interface TermsExchange {
   /** Recheck complete previously admitted history without sending, signing, renewing deadlines or reopening negotiation. */
   restoreCheckpoint(input: unknown, secret: Uint8Array, signalOrOptions?: AbortSignal | RestoreCheckpointOptions): Promise<ExchangeResult<SessionView>>;
   /**
-   * Record a local listing withdrawal tombstone preventing future/delayed takes, offers and acceptances on `adKeyOrAddress`.
+   * Record a local listing withdrawal tombstone preventing future takes, selection, and initial offers on `adKeyOrAddress`.
    * Vetoed (FUNDED_VETO / FUNDING_CHECK_UNAVAILABLE) if any offered terms on this listing are observed funded or cannot be verified.
-   * Preserves already-accepted sessions.
+   * Preserves already-offered and already-accepted sessions so private agreements finish under their own deadlines.
    */
   withdrawListing(adKeyOrAddress: string, signal?: AbortSignal): Promise<ExchangeResult<{ readonly ad: string; readonly withdrawnAtSeconds: number }>>;
   /** Latch an authoritative on-chain funding observation for a session's reviewed terms; funded observations veto cancel/reject/withdrawal and consume the listing. */
@@ -491,14 +491,20 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
     readonly adExpires: number; readonly adMin: bigint; readonly adMax: bigint;
     readonly adNetwork: string; readonly adAsset: string; readonly adCurrency: string;
   }
+  /** Check only whether another funded trade already consumed this listing (independent of public withdrawal/edit). */
+  function consumedListingError(ad: string, sessionTermsHash: string | null): ExchangeResult<void> {
+    const consumedBy = consumedListings.get(ad);
+    if (consumedBy !== undefined && consumedBy !== sessionTermsHash) return badReason('AD_UNAVAILABLE', 'ad-consumed');
+    return { ok: true, value: undefined };
+  }
   /** Verify the public listing is still live, unwithdrawn, unconflicted, and not consumed by another funded trade. */
   function listingErrorForAd(ad: string, bookKey: string, seller: string, orderId: string, now: number,
     sessionTermsHash: string | null, expected?: ExpectedAdSnapshot): ExchangeResult<void> {
     // Check cached ad expiry BEFORE touching OrderBook.revalidate (which deletes expired entries on first lookup).
     if (expected !== undefined && now >= expected.adExpires) return bad('AD_EXPIRED');
     if (withdrawnListings.has(ad)) return badReason('AD_UNAVAILABLE', 'ad-withdrawn');
-    const consumedBy = consumedListings.get(ad);
-    if (consumedBy !== undefined && consumedBy !== sessionTermsHash) return badReason('AD_UNAVAILABLE', 'ad-consumed');
+    const consumed = consumedListingError(ad, sessionTermsHash);
+    if (!consumed.ok) return consumed;
     let found: ReturnType<OrderBook['revalidate']>;
     try { found = options.ads.revalidate(bookKey); } catch { return badReason('AD_UNAVAILABLE', 'ad-unavailable'); }
     if (!found.ok) return badRevalidate(found.reason);
@@ -1164,16 +1170,16 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       if (!sameBytes(s.terms.bytes, termsBytes)) return bad('TERMS_MISMATCH');
       if (BigInt(s.terms.reviewed.acceptBeforeSeconds) <= BigInt(now!)) return bad('EXPIRED');
       const { hash, reviewed } = s.terms;
-      const listed = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, now!, hash, s);
-      if (!listed.ok) return listed;
+      const consumed = consumedListingError(s.ad, hash);
+      if (!consumed.ok) return consumed;
       const replay = replayError(s.pairId, null, now!, false); if (replay !== null) return bad(replay);
       const built = await build(s, 'terms-accept', { revision: reviewed.revision }, hash, secret);
       if (closed) return bad('CLOSED');
       if (!built.ok) return built;
       const ready = readyToCommit(s, 'offered', built.value.rumorId, Number(built.value.envelope.expiresAtSeconds), reviewed.acceptBeforeSeconds);
       if (!ready.ok) return ready;
-      const stillListed = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, ready.value, hash, s);
-      if (!stillListed.ok) return stillListed;
+      const stillConsumed = consumedListingError(s.ad, hash);
+      if (!stillConsumed.ok) return stillConsumed;
       s.state = 'accepted';
       return { ok: true, value: sent(s, 'terms-accept', built.value, built.value.envelope.expiresAtSeconds) };
     },
@@ -1294,8 +1300,8 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       } else {
         if (s.state !== 'offered' || s.terms === null) return bad('OUT_OF_ORDER');
         if (!sameBytes(s.terms.bytes, termsBytes)) return bad('TERMS_MISMATCH');
-        const listed = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, now, s.terms.hash, s);
-        if (!listed.ok) return listed;
+        const consumed = consumedListingError(s.ad, s.terms.hash);
+        if (!consumed.ok) return consumed;
         reviewed = s.terms.reviewed; termsHash = s.terms.hash;
       }
       if (!withinHorizon(reviewed, now)) return peerBad('LIMIT_EXCEEDED', 'accept-horizon');
@@ -1368,8 +1374,8 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
       if (!withinHorizon(reviewed, now!)) return peerBad('LIMIT_EXCEEDED', 'accept-horizon');
       if (BigInt(wire.binding.notAfterSeconds) <= BigInt(now!)) return peerBad('EXPIRED');
       if (!notAfterWithinHorizon(wire.binding.notAfterSeconds, now!)) return peerBad('LIMIT_EXCEEDED', 'accept-horizon');
-      const listed = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, now!, hash, s);
-      if (!listed.ok) return listed;
+      const consumed = consumedListingError(s.ad, hash);
+      if (!consumed.ok) return consumed;
       const replay = replayError(s.pairId, null, now!, false); if (replay !== null) return bad(replay);
       const seller = s.peer!.seller;
       if (seller === null) return bad('OUT_OF_ORDER');
@@ -1387,14 +1393,14 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
         const expires = Number(built.value.envelope.expiresAtSeconds);
         const ready = readyToCommit(s, 'offered', built.value.rumorId, expires, reviewed.acceptBeforeSeconds);
         if (!ready.ok) return ready;
-        const listedBeforeVerify = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, ready.value, hash, s);
-        if (!listedBeforeVerify.ok) return listedBeforeVerify;
+        const consumedBeforeVerify = consumedListingError(s.ad, hash);
+        if (!consumedBeforeVerify.ok) return consumedBeforeVerify;
         const verified = await verifyStatement(s, 'buyer', wire, reviewed, hash, expires, ready.value); if (!verified.ok) return verified;
         const admitted = await admitStatement(verified.value, replayScope(s, reviewed, ready.value)); if (!admitted.ok) return admitted;
         const still = readyToCommit(s, 'offered', built.value.rumorId, expires, reviewed.acceptBeforeSeconds);
         if (!still.ok) return still;
-        const stillListed = listingErrorForAd(s.ad, adBookKey(s.seller, s.orderId), s.seller, s.orderId, still.value, hash, s);
-        if (!stillListed.ok) return stillListed;
+        const stillConsumed = consumedListingError(s.ad, hash);
+        if (!stillConsumed.ok) return stillConsumed;
         if (withdrawnLocally(s)) return peerBad('TOMBSTONED');
         s.state = 'accepted'; s.peer!.buyer = Object.freeze({ wire, evidence: verified.value });
         if (s.history) s.history.accept = Object.freeze({ type: 'terms-accept', admittedAtSeconds: still.value, wrap: built.value.selfWrap });
@@ -1587,8 +1593,8 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
           const acceptBefore = terms.reviewed.acceptBeforeSeconds;
           const ready = readyToCommit(session, expectedState, rumor.id, expires, acceptBefore);
           if (!ready.ok) return ready;
-          const listed = listingErrorForAd(session.ad, adBookKey(session.seller, session.orderId), session.seller, session.orderId, ready.value, terms.hash, session);
-          if (!listed.ok) return listed;
+          const consumed = consumedListingError(session.ad, terms.hash);
+          if (!consumed.ok) return consumed;
           if (env.v === 2) {
             const done = await receiveStatement(session, 'buyer', env.body.acceptance, terms.reviewed, terms.hash, expires, ready.value);
             if (!done.ok) return done;
@@ -1596,8 +1602,8 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
             if (!still.ok) return still;
             // A local cancel started while this acceptance was verified: its tombstone wins and nothing is accepted.
             if (withdrawnLocally(session)) return peerBad('TOMBSTONED');
-            const stillListed = listingErrorForAd(session.ad, adBookKey(session.seller, session.orderId), session.seller, session.orderId, still.value, terms.hash, session);
-            if (!stillListed.ok) return stillListed;
+            const stillConsumed = consumedListingError(session.ad, terms.hash);
+            if (!stillConsumed.ok) return stillConsumed;
             statement = done.value; session.peer!.buyer = statement;
             if (session.history) session.history.accept = Object.freeze({ type: 'terms-accept', admittedAtSeconds: still.value, wrap: receivedWrap });
           }

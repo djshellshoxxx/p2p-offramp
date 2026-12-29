@@ -19,10 +19,10 @@ import { createLocalNobleNostrProvider, createRelayEventCrypto, unwrapGiftWrap, 
 import { createRelayPool, createOrderBook, createAdEvent, createDeletionEvent, parseDeletion, AD_KIND, DELETION_KIND,
   type RelayPool, type OrderBook, type NostrEvent, type RelayConnector, type RelayFilter, type RelaySubscription, type VerifiedAd } from '../../../../packages/relay/index.ts';
 import { createTermsExchange, adAddress, adBookKey, checkpointMatchesRequest, parseExchangeCheckpoint, parseEnvelopeV2, checkpointEnvelopeTags, MAX_ENVELOPE_BYTES,
-  type TermsExchange, type SentMessage, type SessionView } from '../../../../packages/exchange/index.ts';
+  type FundingObservationPort, type TermsExchange, type SentMessage, type SessionView } from '../../../../packages/exchange/index.ts';
 import { createDurableTradeChat, encodeMessage, DEFAULT_HISTORY_MESSAGES, type DurableTradeChat } from '../../../../packages/messaging/index.ts';
 import type { LocalnetConfig } from './config.ts';
-import type { LocalnetCommand, LocalnetOfferRefusal, LocalnetPayment, LocalnetQuarantinedTrade, LocalnetResult, LocalnetReview, LocalnetSessionView, LocalnetSnapshot, LocalnetTradeView, ManualRiskAcknowledgement, ManualRiskDisclosure } from './protocol.ts';
+import type { LocalnetCommand, LocalnetOfferRefusal, LocalnetPayment, LocalnetQuarantinedTrade, LocalnetResult, LocalnetReview, LocalnetSessionView, LocalnetSnapshot, LocalnetTradeView, LocalnetWithdrawalReceipt, ManualRiskAcknowledgement, ManualRiskDisclosure } from './protocol.ts';
 import { createLocalnetRelayRoute, LOCALNET_RELAY_ENDPOINT } from './relay-route.ts';
 import { reviewedTermsRequest, reviewedTransactionRequest } from './review-requests.ts';
 import { readFeePreview, transactionFeeFields } from './fee-preview.ts';
@@ -40,7 +40,7 @@ async function consentId(termsHash: string, role: ManualRiskDisclosure['role']):
   return (await sha256Hex(new TextEncoder().encode(`${CONSENT_FORMAT}:${role}:${termsHash}`))).slice(0, 32);
 }
 /** Refused before anything was remembered or committed; the exchange documents that redelivery of the same wrap can succeed. */
-const RETRYABLE: readonly string[] = ['BUSY', 'ACCEPTANCE_UNAVAILABLE', 'LIMIT_EXCEEDED'];
+const RETRYABLE: readonly string[] = ['BUSY', 'ACCEPTANCE_UNAVAILABLE', 'FUNDING_CHECK_UNAVAILABLE', 'LIMIT_EXCEEDED'];
 /** Can also be the consequence of an earlier message that is still waiting for redelivery. */
 const ORDER_DEPENDENT: readonly string[] = ['OUT_OF_ORDER', 'UNKNOWN_SESSION', 'HASH_MISMATCH'];
 /** An offer that failed this buyer's local review. The exchange drops it, so without a notice only the seller sees an open offer. */
@@ -53,8 +53,9 @@ const MESSAGE_TTL_SECONDS = 900, MAX_DELIVERY_RETRIES = 5;
 const hex = (bytes: Uint8Array): string => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 const random = (length: number): string => hex(crypto.getRandomValues(new Uint8Array(length)));
 const ZERO = `0x${'0'.repeat(40)}`;
-function value<T>(result: { readonly ok: true; readonly value: T } | { readonly ok: false; readonly code?: string; readonly error?: unknown }): T {
+function value<T>(result: { readonly ok: true; readonly value: T } | { readonly ok: false; readonly code?: string; readonly reason?: string; readonly error?: unknown }): T {
   if (result.ok) return result.value;
+  if (result.reason === 'stale-block') return fail('STALE_BLOCK');
   let code = result.code;
   if (!code && result.error && typeof result.error === 'object') code = Object.getOwnPropertyDescriptor(result.error, 'code')?.value as string | undefined;
   if (!code && typeof result.error === 'string') code = result.error;
@@ -89,7 +90,11 @@ interface Trade {
   state: LocalnetTradeView['chainState']; observedAt: number | null; chainTimestamp: string | null; tokenState: Erc20FundingState | null;
   observedAnchor?: LiveAnchor;
   checkedReceipt?: { anchor: LiveAnchor; view: NonNullable<LocalnetTradeView['settlement']> };
-  settlement?: LocalnetTradeView['settlement']; recipientCredit?: LocalnetTradeView['recipientCredit']; tokenReadError: boolean; chat: DurableTradeChat;
+  settlement?: LocalnetTradeView['settlement']; recipientCredit?: LocalnetTradeView['recipientCredit'];
+  withdrawalReceipt?: LocalnetWithdrawalReceipt | null;
+  lastCredit?: { readonly amountBaseUnits: string; readonly observedBlock: string } | null;
+  priorCreditOf?: string | null;
+  tokenReadError: boolean; chat: DurableTradeChat;
   messages: LocalnetTradeView['chat'] | null;
 }
 interface Review {
@@ -154,7 +159,7 @@ export class LocalnetController {
     this.#adapter = new EvmWalletAdapter(provider, 'localnet-external-wallet', config.registry);
     this.#adapter.subscribe(() => {
       this.#wallet = null; this.#head = null; this.#clearReview(); this.#operation.abort(); this.#operation = new AbortController();
-      for (const trade of this.#trades.values()) { trade.settlement = null; trade.recipientCredit = null; }
+      for (const trade of this.#trades.values()) { trade.settlement = null; trade.recipientCredit = null; trade.withdrawalReceipt = null; }
       const life = this.#life;
       if (life) {
         // Synchronous invalidation happens inside walletChanged(null) before its first await; retain the tail so commands wait for durable cancellation.
@@ -252,6 +257,8 @@ export class LocalnetController {
         (!trade.restored || trade.resumption === 'ready');
       const approval = r.asset.kind === 'erc20' && trade.tokenState ? { token: r.asset.address!, spender: r.deployment.address,
         ...trade.tokenState, nextAmountBaseUnits: nextErc20Approval(r.amountBaseUnits, trade.tokenState) } : null;
+      const creditPositive = trade.recipientCredit !== undefined && trade.recipientCredit !== null &&
+        trade.recipientCredit !== 'unavailable' && BigInt(trade.recipientCredit.amountBaseUnits) > 0n;
       return { id, sessionId: trade.sessionId, role: trade.role, restored: trade.restored, seller: r.seller, buyer: r.buyer,
         assetId: r.asset.id, amountBaseUnits: r.amountBaseUnits, fiatCurrency: r.agreement.fiatCurrency, fiatMinorUnits: r.agreement.fiatMinorUnits,
         fiatScale: r.agreement.fiatScale, acceptBeforeSeconds: r.acceptBeforeSeconds, canCheckPayment,
@@ -262,7 +269,9 @@ export class LocalnetController {
         canResume: trade.restored && trade.sessionId === null && ownWallet && fresh && clear && fundingWindow && trade.state === 'absent',
         canArchive: !this.#review && fresh && this.#intentsSettled(id) && (trade.state === 'released' || trade.state === 'refunded' ||
           trade.state === 'absent' && BigInt(this.#seconds()) >= BigInt(r.acceptBeforeSeconds)),
-        settlement: trade.settlement ?? null, recipientCredit: trade.recipientCredit ?? null, chainState: trade.state, chainObservedAtMs: trade.observedAt, chainFresh: fresh, chainTimeSeconds: trade.chainTimestamp,
+        settlement: trade.settlement ?? null, recipientCredit: trade.recipientCredit ?? null,
+        withdrawalReceipt: trade.withdrawalReceipt ?? null, priorCreditOf: trade.priorCreditOf ?? null,
+        chainState: trade.state, chainObservedAtMs: trade.observedAt, chainFresh: fresh, chainTimeSeconds: trade.chainTimestamp,
         chainLagSeconds: this.#head?.lagSeconds ?? null,
         intents: intents.map(intent => ({ id: intent.intentId, action: intent.action, state: intent.state,
           hash: intent.submission.chain === 'evm' ? intent.submission.hash : null,
@@ -272,6 +281,7 @@ export class LocalnetController {
         canFund: admission && (r.asset.kind === 'native' || trade.tokenState !== null && erc20FundingReady(r.amountBaseUnits, trade.tokenState)),
         canRelease: seller && fresh && clear && trade.state === 'funded' && trade.chainTimestamp !== null && BigInt(trade.chainTimestamp) < BigInt(r.escrowExpirySeconds),
         canRefund: seller && fresh && clear && trade.state === 'funded' && trade.chainTimestamp !== null && BigInt(trade.chainTimestamp) >= BigInt(r.escrowExpirySeconds),
+        canWithdraw: ownWallet && fresh && clear && (trade.state === 'released' || trade.state === 'refunded') && creditPositive,
       };
     }) : [];
     return {
@@ -408,6 +418,7 @@ export class LocalnetController {
         else if (command.type === 'review.cancel') await this.#cancelReview();
         else if (command.type === 'refresh') await this.#refresh();
         else if (command.type === 'receipt.check') await this.#checkReceipt(command.tradeId, command.hash);
+        else if (command.type === 'withdrawal.check') await this.#checkWithdrawal(command.tradeId, command.hash);
         else if (command.type === 'approval.recover') await this.#recoverApproval(command);
         else if (command.type === 'trade.archive') await this.#archive(command.tradeId);
         else if (command.type === 'trade.resume') await this.#resume(command.tradeId);
@@ -513,12 +524,64 @@ export class LocalnetController {
       const output = await this.#provider.request(args.params === undefined ? { method: args.method } : { method: args.method, params: args.params });
       this.#guard(epoch); return output;
     };
+    const deployment = this.#config.network.deployments[0]!;
     this.#native = new EvmChainReader({ rpc: { request }, registry: this.#config.registry, escrowLayouts: this.#config.escrowLayouts, now: this.#now });
-    this.#ports = createEvmPeerAcceptancePorts({ registry: this.#config.registry, request, vault: this.#vault, session });
+    this.#reader = createEip1193ChainReader({ request, escrow: deployment.address, now: this.#now });
+    // Chain 31337 Anvil fixtures mine on demand; allow up to 24h anchor age on localnet while non-local networks stay at 900s.
+    this.#ports = createEvmPeerAcceptancePorts({
+      registry: this.#config.registry,
+      request,
+      vault: this.#vault,
+      session,
+      ...(this.#config.network.chainIdentity === '31337' ? { maxAnchorAgeSeconds: 86_400 } : {}),
+    });
     this.#eventCrypto = await createRelayEventCrypto(this.#messaging, this.#secret!); this.#guard(epoch);
     this.#book = createOrderBook({ verifier: this.#eventCrypto, nowSeconds: this.#seconds, maxOrders: 32 });
+    const fundingObserver: FundingObservationPort = {
+      observe: async (req, sig) => {
+        if (!this.#current(epoch) || !this.#reader) return { ok: false, reason: 'closed' };
+        const obsSignal = sig ? AbortSignal.any([this.#operation.signal, sig]) : this.#operation.signal;
+        const obs = await this.#reader.escrowObservation(bindingOf(req.reviewed), {
+          generation: epoch,
+          requestSequence: ++this.#sequence,
+          signal: obsSignal,
+        });
+        if (!this.#current(epoch)) return { ok: false, reason: 'closed' };
+        if (!obs.ok) {
+          return {
+            ok: false,
+            reason: obs.error.code === 'TIMEOUT' ? 'timeout'
+              : obs.error.code === 'CANCELLED' ? 'cancelled'
+                : 'observer-refused',
+          };
+        }
+        const finalized = this.#trades.get(req.termsHash)?.observedAnchor;
+        let canonical = true;
+        if (finalized) {
+          if (BigInt(obs.value.anchor.height) < BigInt(finalized.height)) canonical = false;
+          else if (obs.value.anchor.height === finalized.height) canonical = obs.value.anchor.hash === finalized.hash;
+          else {
+            const atFinalized = await this.#reader.blockHashAt(finalized.height, obsSignal);
+            if (!this.#current(epoch)) return { ok: false, reason: 'closed' };
+            if (!atFinalized.ok) return { ok: false, reason: 'observer-refused' };
+            canonical = atFinalized.value === finalized.hash;
+          }
+        }
+        return {
+          ok: true,
+          value: {
+            termsHash: req.termsHash,
+            state: obs.value.state,
+            finality: 'latest',
+            anchorHeight: obs.value.anchor.height,
+            anchorHash: obs.value.anchor.hash,
+            canonical,
+          },
+        };
+      },
+    };
     this.#exchange = createTermsExchange({ provider: this.#messaging, selfPublicKey: this.#publicKey!, ads: this.#book, registry: this.#config.registry,
-      hashTerms: idOf, now: this.#seconds, peerAcceptance: this.#ports, maxSessions: MAX_SESSIONS, messageTtlSeconds: MESSAGE_TTL_SECONDS });
+      hashTerms: idOf, now: this.#seconds, peerAcceptance: this.#ports, fundingObserver, maxSessions: MAX_SESSIONS, messageTtlSeconds: MESSAGE_TTL_SECONDS });
     const journal = createLifecycleJournal({ vault: this.#vault, session, validateCanonical: intent => this.#validateIntent(intent),
       isSetAside: intent => this.#quarantined.has(intent.binding.tradeId) });
     let journalTail: Promise<unknown> = Promise.resolve();
@@ -548,8 +611,6 @@ export class LocalnetController {
       observe: (id: string, transition: Parameters<typeof journal.observe>[1], sig?: AbortSignal) => serialJournal(() => journal.observe(id, transition, sig)),
       list: (sig?: AbortSignal) => serialJournal(() => journal.list(sig)),
     });
-    const deployment = this.#config.network.deployments[0]!;
-    this.#reader = createEip1193ChainReader({ request, escrow: deployment.address, now: this.#now });
     this.#life = createEvmTxLifecycle({ journal: this.#journal, reader: this.#reader,
       wallet: request, policy: evmFinalityPolicy(this.#config.network, 1, HOLD_BLOCKS), now: this.#now });
     await this.#loadTrades(); this.#guard(epoch);
@@ -992,6 +1053,13 @@ export class LocalnetController {
     // Preserve the trade for recovery while retiring its negotiation authority.
     if (trade) { trade.acceptance = 'withdrawn'; trade.sessionId = null; }
   }
+  #recordFunding(trade: Trade, state: 'funded' | 'released' | 'refunded', finality: 'latest' | 'finalized', anchor: { readonly height: string; readonly hash: string }): void {
+    const termsHash = idOf(trade.reviewed);
+    const sid = trade.sessionId ?? [...this.#sessionIds].find(candidate => this.#exchange?.session(candidate)?.terms?.hash === termsHash) ?? null;
+    if (sid !== null) {
+      this.#exchange?.recordFundingObservation(sid, { termsHash, state, finality, anchorHeight: anchor.height, anchorHash: anchor.hash, canonical: true });
+    }
+  }
   /** After #observe: the latest block that also shows no escrow, on the same chain as the finalized read, or null. */
   async #latestAbsent(trade: Trade): Promise<{ readonly height: string; readonly hash: string } | null> {
     const epoch = this.#epoch, finalized = trade.observedAnchor;
@@ -999,7 +1067,16 @@ export class LocalnetController {
     // Funding can appear before finality. A pending read can veto withdrawal but never authorize an exit.
     const latest = value(await this.#reader!.escrowObservation(bindingOf(trade.reviewed),
       { generation: epoch, requestSequence: ++this.#sequence, signal: this.#operation.signal })); this.#guard(epoch);
-    if (latest.state !== 'absent' || BigInt(latest.anchor.height) < BigInt(finalized.height)) return null;
+    if (latest.state !== 'absent') {
+      if (BigInt(latest.anchor.height) >= BigInt(finalized.height) && (latest.state === 'funded' || latest.state === 'released' || latest.state === 'refunded')) {
+        const canonical = latest.anchor.height === finalized.height ? latest.anchor.hash :
+          value(await this.#reader!.blockHashAt(finalized.height, this.#operation.signal));
+        this.#guard(epoch);
+        if (canonical === finalized.hash) this.#recordFunding(trade, latest.state, 'latest', latest.anchor);
+      }
+      return null;
+    }
+    if (BigInt(latest.anchor.height) < BigInt(finalized.height)) return null;
     const canonical = latest.anchor.height === finalized.height ? latest.anchor.hash :
       value(await this.#reader!.blockHashAt(finalized.height, this.#operation.signal));
     this.#guard(epoch);
@@ -1098,8 +1175,9 @@ export class LocalnetController {
     if (cancellation.aborted) fail('CANCELLED');
     if (!wallet) fail('WALLET_REQUIRED');
     let reviewed: ReviewedEvmTerms, bytes: Uint8Array | null = null, sessionId: string | null = null, prepared: PreparedEvmIntent | null = null, peerBinding: PeerAcceptanceV1 | null = null;
-    let supersedes: string | null = null, approvalAmount: string | null = null;
-    try {
+      let supersedes: string | null = null, approvalAmount: string | null = null;
+      let withdrawalInfo: { readonly recipient: string; readonly creditBaseUnits: string } | null = null;
+      try {
       if (command.action === 'offer' || command.action === 'accept') {
         const session = this.#exchange!.session(command.sessionId); if (!session) fail('SESSION_NOT_FOUND'); sessionId = session.id;
         // Refuse before any wallet prompt or exchange change. Offered terms are always new; #saveSession stays the backstop.
@@ -1117,7 +1195,9 @@ export class LocalnetController {
         peerBinding = value(await this.#exchange!.acceptanceStatement(session.id, bytes, reviewed.acceptBeforeSeconds)).binding; this.#guard(epoch);
       } else {
         const trade = this.#trades.get(command.tradeId); if (!trade) fail('TRADE_NOT_FOUND'); reviewed = trade.reviewed;
-        if (trade.role !== 'seller' || wallet.account !== reviewed.seller) fail('UNAUTHORIZED');
+        if (command.action === 'withdraw') {
+          if (wallet.account !== reviewed[trade.role]) fail('UNAUTHORIZED');
+        } else if (trade.role !== 'seller' || wallet.account !== reviewed.seller) fail('UNAUTHORIZED');
         if (command.action === 'release' && command.fiatReceiptConfirmed !== true) fail('FIAT_RECEIPT_CONFIRMATION_REQUIRED');
         await this.#observe(trade); this.#guard(epoch);
         if (command.action === 'fund' || command.action === 'approve') {
@@ -1131,9 +1211,20 @@ export class LocalnetController {
           if (approvalAmount === null) fail('TOKEN_APPROVAL_UNAVAILABLE');
         } else if (command.action === 'fund' && reviewed.asset.kind === 'erc20' &&
             (trade.tokenState === null || !erc20FundingReady(reviewed.amountBaseUnits, trade.tokenState))) fail('TOKEN_ALLOWANCE_REQUIRED');
-        const canonical = escrowCallFor(command.action === 'approve' ? { action: 'approve', token: reviewed.asset.address!, spender: reviewed.deployment.address, amountBaseUnits: approvalAmount! }
-          : command.action === 'fund' ? { action: 'fund', domain: domainOf(reviewed), terms: evmTermsFromReviewed(reviewed) }
-          : { action: command.action, escrow: reviewed.deployment.address, tradeId: idOf(reviewed) });
+        let canonical: ReturnType<typeof escrowCallFor>;
+        if (command.action === 'withdraw') {
+          if (trade.state !== 'released' && trade.state !== 'refunded') fail('WITHDRAWAL_UNAVAILABLE');
+          const credit = trade.recipientCredit;
+          if (!credit || credit === 'unavailable' || BigInt(credit.amountBaseUnits) <= 0n) fail('WITHDRAWAL_UNAVAILABLE');
+          const fixedRecipient = trade.state === 'released' ? reviewed.buyer : reviewed.seller;
+          const fixedToken = reviewed.asset.address ?? ZERO;
+          withdrawalInfo = { recipient: fixedRecipient, creditBaseUnits: credit.amountBaseUnits };
+          canonical = escrowCallFor({ action: 'withdraw', escrow: reviewed.deployment.address, recipient: fixedRecipient, token: fixedToken, expectedEscrowState: trade.state });
+        } else {
+          canonical = escrowCallFor(command.action === 'approve' ? { action: 'approve', token: reviewed.asset.address!, spender: reviewed.deployment.address, amountBaseUnits: approvalAmount! }
+            : command.action === 'fund' ? { action: 'fund', domain: domainOf(reviewed), terms: evmTermsFromReviewed(reviewed) }
+            : { action: command.action, escrow: reviewed.deployment.address, tradeId: idOf(reviewed) });
+        }
         const replaced = new Set(this.#intents.map(intent => intent.replacementOf).filter(id => id !== null));
         const successors = this.#intents.filter(intent => intent.binding.tradeId === command.tradeId && ['expired', 'replaced'].includes(intent.state) && !replaced.has(intent.intentId));
         if (successors.length > 1) fail('CONFLICT');
@@ -1158,6 +1249,11 @@ export class LocalnetController {
       if (approvalAmount !== null) fields.push({ label: 'Allowance spender', value: reviewed.deployment.address },
         { label: 'New allowance in base units', value: approvalAmount }, { label: 'Allowance change', value: approvalAmount === '0' ? 'Reset existing allowance to zero.' : 'Approve only this trade\'s exact principal.' });
       if (command.action === 'release') fields.push({ label: 'Bank receipt', value: 'Seller explicitly confirmed receipt in their bank account.' });
+      if (withdrawalInfo !== null) fields.push(
+        { label: 'Withdrawal recipient', value: withdrawalInfo.recipient },
+        { label: 'Waiting aggregate credit (base units)', value: withdrawalInfo.creditBaseUnits },
+        { label: 'Withdrawal scope', value: 'withdraw(recipient, asset) drains the full pendingWithdrawals bucket for this recipient and asset and pays only the recorded recipient.' },
+      );
       if (supersedes !== null) fields.push({ label: 'Supersedes reconciled intent', value: supersedes });
       const tradeId = idOf(reviewed), created = this.#mono(), expiresAtMs = this.#now() + REVIEW_MS;
       if (prepared) {
@@ -1172,8 +1268,9 @@ export class LocalnetController {
         assertCurrent();
         fields.push(...transactionFeeFields(prepared.request, quote));
       }
-      const manualRisk: ManualRiskDisclosure | null = prepared && this.#trades.get(tradeId)?.manualRiskAcknowledged
-        ? null : { termsHash: tradeId, role: peerBinding?.role ?? 'seller', disclosureVersion: 'manual-v1' };
+      const existingTrade = this.#trades.get(tradeId);
+      const manualRisk: ManualRiskDisclosure | null = prepared && existingTrade?.manualRiskAcknowledged
+        ? null : { termsHash: tradeId, role: peerBinding?.role ?? existingTrade?.role ?? 'seller', disclosureVersion: 'manual-v1' };
       const publicReview: LocalnetReview = { id: random(16), action: command.action, manualRisk, expiresAtMs,
         monotonicExpiresAtMs: performance.timeOrigin + created + REVIEW_MS, fields,
         walletRequests: prepared ? [reviewedTransactionRequest(prepared.request)] : [reviewedTermsRequest(wallet.account, domainOf(reviewed), evmTermsFromReviewed(reviewed)),
@@ -1196,12 +1293,12 @@ export class LocalnetController {
     // Derive the requirement from private review state, never from the document's copy of the disclosure.
     const trade = this.#trades.get(review.tradeId);
     if (!review.prepared || !trade?.manualRiskAcknowledged) {
-      if (!manualRisk || manualRisk.termsHash !== review.tradeId || manualRisk.role !== (review.peerBinding?.role ?? 'seller')) fail('UNAUTHORIZED');
+      if (!manualRisk || manualRisk.termsHash !== review.tradeId || manualRisk.role !== (review.peerBinding?.role ?? trade?.role ?? 'seller')) fail('UNAUTHORIZED');
     } else if (manualRisk) fail('INVALID_INPUT');
     this.#review = null; const epoch = this.#epoch; // one-shot before any awaited work or physical prompt
     try {
       if (review.prepared) {
-        if (!trade || trade.role !== 'seller') fail('UNAUTHORIZED');
+        if (!trade || (review.public.action === 'withdraw' ? review.wallet.account !== trade.reviewed[trade.role] : trade.role !== 'seller')) fail('UNAUTHORIZED');
         if (manualRisk) { await this.#saveConsent(manualRisk, guard); guard(); trade.manualRiskAcknowledged = true; }
         value(await this.#life!.submit(review.prepared, this.#operation.signal)); this.#guard(epoch);
       } else {
@@ -1256,15 +1353,31 @@ export class LocalnetController {
   async #validateIntent(intent: Readonly<Intent>): Promise<CoreResult<void>> {
     try {
       this.#guard(); const epoch = this.#epoch, trade = this.#trades.get(intent.binding.tradeId);
-      if (!trade || intent.binding.chain !== 'evm' || intent.binding.networkId !== trade.reviewed.network.id || intent.binding.deploymentId !== trade.reviewed.deployment.id ||
-          intent.account !== trade.reviewed.seller) fail('INTEGRITY_FAILURE');
+      if (!trade || intent.binding.chain !== 'evm' || intent.binding.networkId !== trade.reviewed.network.id || intent.binding.deploymentId !== trade.reviewed.deployment.id) {
+        fail('INTEGRITY_FAILURE');
+      }
       const r = trade.reviewed;
+      const expectedAccount = intent.action === 'withdraw' ? r[trade.role] : r.seller;
+      if (intent.account !== expectedAccount) fail('INTEGRITY_FAILURE');
       const request = JSON.parse(intent.preparedRequest) as Record<string, unknown>;
-      const approvalAmount = intent.action === 'approve' ? this.#approvalAmount(r, request.data) : null;
-      const canonical = escrowCallFor(intent.action === 'approve' ? { action: 'approve', token: r.asset.address!, spender: r.deployment.address, amountBaseUnits: approvalAmount! }
-        : intent.action === 'fund' ? { action: 'fund', domain: domainOf(r), terms: evmTermsFromReviewed(r) }
-        : { action: intent.action, escrow: r.deployment.address, tradeId: idOf(r) });
-      if (request.chainId !== '31337' || request.from !== r.seller || intent.expectedEscrowState !== canonical.expectedEscrowState ||
+      let canonical: ReturnType<typeof escrowCallFor>;
+      if (intent.action === 'withdraw') {
+        if (intent.expectedEscrowState !== 'released' && intent.expectedEscrowState !== 'refunded') fail('INTEGRITY_FAILURE');
+        const fixedRecipient = intent.expectedEscrowState === 'released' ? r.buyer : r.seller;
+        canonical = escrowCallFor({
+          action: 'withdraw',
+          escrow: r.deployment.address,
+          recipient: fixedRecipient,
+          token: r.asset.address ?? ZERO,
+          expectedEscrowState: intent.expectedEscrowState,
+        });
+      } else {
+        const approvalAmount = intent.action === 'approve' ? this.#approvalAmount(r, request.data) : null;
+        canonical = escrowCallFor(intent.action === 'approve' ? { action: 'approve', token: r.asset.address!, spender: r.deployment.address, amountBaseUnits: approvalAmount! }
+          : intent.action === 'fund' ? { action: 'fund', domain: domainOf(r), terms: evmTermsFromReviewed(r) }
+          : { action: intent.action, escrow: r.deployment.address, tradeId: idOf(r) });
+      }
+      if (request.chainId !== '31337' || request.from !== expectedAccount || intent.expectedEscrowState !== canonical.expectedEscrowState ||
           request.to !== canonical.call.to || request.data !== canonical.call.data || request.value !== canonical.call.value) fail('INTEGRITY_FAILURE');
       value(await this.#native!.validateLive(r.network.id, r.deployment.id, this.#operation.signal)); this.#guard(epoch);
       return { ok: true, value: undefined };
@@ -1302,6 +1415,11 @@ export class LocalnetController {
           if (intent.action === 'fund' ? !erc20FundingReady(r.amountBaseUnits, state) :
               nextErc20Approval(r.amountBaseUnits, state) !== this.#approvalAmount(r, (JSON.parse(intent.preparedRequest) as Record<string, unknown>).data)) fail('UNAUTHORIZED');
         } else if (intent.action === 'approve') fail('UNAUTHORIZED');
+      } else if (intent.action === 'withdraw') {
+        if (intent.expectedEscrowState !== 'released' && intent.expectedEscrowState !== 'refunded') fail('UNAUTHORIZED');
+        const fixedRecipient = intent.expectedEscrowState === 'released' ? r.buyer : r.seller;
+        const credit = await this.#native!.credit(bindingOf(r), fixedRecipient, r.asset.address ?? ZERO, this.#operation.signal); this.#guard(epoch);
+        if (!credit.ok || BigInt(credit.value.aggregateCredit) <= 0n) fail('UNAUTHORIZED');
       } else if (intent.action === 'refund' && time < BigInt(r.escrowExpirySeconds) || intent.action === 'release' && time >= BigInt(r.escrowExpirySeconds)) fail('EXPIRED');
       return { ok: true, value: undefined };
     } catch (error) { return this.#preflightFailure(error); }
@@ -1343,6 +1461,44 @@ export class LocalnetController {
       trade.checkedReceipt = { anchor: proof.value.anchor, view };
       trade.settlement = view;
     } catch { fail('RECEIPT_UNVERIFIED'); }
+  }
+  async #verifyWithdrawal(trade: Trade, hash: string, state: 'released' | 'refunded'): Promise<LocalnetWithdrawalReceipt | null> {
+    const epoch = this.#epoch, reviewed = trade.reviewed, signal = this.#operation.signal;
+    const recipient = state === 'released' ? reviewed.buyer : reviewed.seller;
+    const token = reviewed.asset.address ?? ZERO;
+    const proof = await this.#native!.withdrawal({
+      networkId: reviewed.network.id,
+      deploymentId: reviewed.deployment.id,
+      hash,
+      recipient,
+      token,
+    }, signal);
+    this.#guard(epoch);
+    if (!proof.ok || signal.aborted) return null;
+    return Object.freeze({
+      recipient: proof.value.recipient,
+      caller: proof.value.caller,
+      asset: proof.value.token,
+      withdrawnAmount: proof.value.amount,
+      withdrawalBlock: proof.value.height,
+      withdrawalTxHash: proof.value.transactionHash,
+      executionGasFeeWei: proof.value.feeWei,
+      finality: 'finalized' as const,
+    });
+  }
+  async #checkWithdrawal(id: string, hash: string): Promise<void> {
+    const epoch = this.#epoch, trade = this.#trades.get(id);
+    if (!trade) return fail('TRADE_NOT_FOUND');
+    trade.withdrawalReceipt = null;
+    const state = trade.state, observed = trade.observedAnchor, signal = this.#operation.signal;
+    const now = this.#now();
+    const fresh = trade.observedAt !== null && now >= trade.observedAt && now - trade.observedAt < 60_000;
+    if (!observed || !fresh || !this.#intentsSettled(id)) return fail('RECEIPT_UNVERIFIED');
+    if (state !== 'released' && state !== 'refunded') return fail('INVALID_INPUT');
+    const verified = await this.#verifyWithdrawal(trade, hash, state);
+    this.#guard(epoch);
+    if (!verified || signal.aborted || observed !== trade.observedAnchor) return fail('RECEIPT_UNVERIFIED');
+    trade.withdrawalReceipt = verified;
   }
   /** The encrypted checkpoint is written only after both statements completed admission. Unlike unfunded
    * resumption, reading this history grants no signature authority and does not renew an acceptance deadline. */
@@ -1450,7 +1606,7 @@ export class LocalnetController {
     return { recipient, assetId, amountBaseUnits: aggregateCredit, observedBlock: anchor.height };
   }
   async #observe(trade: Trade): Promise<void> {
-    trade.settlement = null; trade.recipientCredit = null;
+    trade.settlement = null; trade.recipientCredit = null; trade.withdrawalReceipt = null;
     delete trade.observedAnchor; trade.observedAt = null; trade.chainTimestamp = null; trade.tokenState = null; trade.tokenReadError = false;
     const epoch = this.#epoch, read = value(await this.#native!.read(bindingOf(trade.reviewed), { generation: epoch, requestSequence: ++this.#sequence,
       signal: this.#operation.signal }, expectedOf(trade.reviewed))); this.#guard(epoch);
@@ -1477,9 +1633,32 @@ export class LocalnetController {
       trade.paymentAnchor = read.anchor;
     }
     trade.observedAnchor = read.anchor; trade.state = read.escrow.state; trade.observedAt = read.observation.observedAt; trade.chainTimestamp = read.anchor.timestampSeconds;
+    if (read.escrow.state === 'funded' || read.escrow.state === 'released' || read.escrow.state === 'refunded') {
+      this.#recordFunding(trade, read.escrow.state, 'finalized', read.anchor);
+    }
     if (read.escrow.state === 'released' || read.escrow.state === 'refunded') {
       const credit = await this.#recipientCredit(trade, read.escrow.state, read.anchor); this.#guard(epoch);
-      if (trade.observedAnchor === read.anchor) trade.recipientCredit = credit;
+      if (trade.observedAnchor === read.anchor) {
+        trade.recipientCredit = credit;
+        if (credit !== null && credit !== 'unavailable') {
+          const prev = trade.lastCredit;
+          if (prev && BigInt(credit.observedBlock) > BigInt(prev.observedBlock) && prev.amountBaseUnits !== credit.amountBaseUnits) {
+            trade.priorCreditOf = prev.amountBaseUnits;
+          }
+          if (!prev || BigInt(credit.observedBlock) >= BigInt(prev.observedBlock)) {
+            trade.lastCredit = { amountBaseUnits: credit.amountBaseUnits, observedBlock: credit.observedBlock };
+          }
+        }
+        const tradeId = idOf(trade.reviewed);
+        const finalizedWithdraw = [...this.#intents].reverse().find(
+          intent => intent.binding.tradeId === tradeId && intent.action === 'withdraw' && intent.state === 'finalized' &&
+            intent.submission.chain === 'evm' && intent.submission.hash !== null,
+        );
+        if (finalizedWithdraw && finalizedWithdraw.submission.chain === 'evm' && finalizedWithdraw.submission.hash !== null) {
+          const verified = await this.#verifyWithdrawal(trade, finalizedWithdraw.submission.hash, read.escrow.state); this.#guard(epoch);
+          if (trade.observedAnchor === read.anchor) trade.withdrawalReceipt = verified;
+        }
+      }
     }
   }
   async #displayAcceptance(trade: Trade): Promise<void> {
@@ -1496,7 +1675,7 @@ export class LocalnetController {
     this.#guard(epoch); this.#head = signal.aborted ? null : head;
   }
   async #refresh(): Promise<void> {
-    for (const trade of this.#trades.values()) { trade.settlement = null; trade.recipientCredit = null; }
+    for (const trade of this.#trades.values()) { trade.settlement = null; trade.recipientCredit = null; trade.withdrawalReceipt = null; }
     const epoch = this.#epoch; this.#guard(epoch);
     const intents = value(await this.#journal!.list(this.#operation.signal)); this.#guard(epoch);
     for (const intent of intents) {
@@ -1566,7 +1745,10 @@ export class LocalnetController {
       while (this.#inbox.length && this.#current(epoch)) {
         const event = this.#inbox.shift()!; this.#receiving = event.id;
         const result = await this.#exchange!.receive(event, this.#secret!); this.#guard(epoch);
-        if (!result.ok && RETRYABLE.includes(result.code)) { this.#keep(event, result.code); this.#emit(); continue; }
+        if (!result.ok && RETRYABLE.includes(result.code)) {
+          if (result.reason === 'stale-block') this.#error = 'STALE_BLOCK';
+          this.#keep(event, result.code); this.#emit(); continue;
+        }
         // While an earlier message is outstanding, leave a dependent one to the replay instead of finishing it.
         if (result.ok || !ORDER_DEPENDENT.includes(result.code) || !this.#kept.size && !this.#missed) this.#settle(event.id);
         if (result.ok && !('own' in result.value)) {

@@ -17,6 +17,8 @@ import type { LocalnetReview, LocalnetTradeView } from './protocol.ts';
 
 /** Asset decimals from the verified registry, supplied once by the screen so trade cards need no extra prop. */
 export const LocalnetAssetsContext = createContext<readonly AssetDecimals[] | null>(null);
+/** Verified escrow deployment address from the localnet config, supplied via FactsScope so TradeList needs no extra prop. */
+export const LocalnetEscrowAddressContext = createContext<string | undefined>(undefined);
 
 const U256_MAX = (1n << 256n) - 1n;
 const withRaw = (label: string | null, raw: string): string => label === null ? raw : `${label} (${raw})`;

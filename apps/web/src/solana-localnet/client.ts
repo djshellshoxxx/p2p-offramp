@@ -43,8 +43,11 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
       // Locked restore facts are public inventory state: the committed destination ID and an unresolved add.
       ...(next.restoredProfileId ? { restoredProfileId: next.restoredProfileId } : {}), ...(next.restoreUncertain ? { restoreUncertain: true as const } : {}) } : { ...next,
       migrationReview: migration, wallet: walletBlocked ? null : next.wallet, review: reviewBlocked ? null : next.review,
-      proposals: walletBlocked ? next.proposals.map(p => ({ ...p, walletConnected: false })) : next.proposals,
-      trades: walletBlocked ? next.trades.map(t => ({ ...t, canRelease: false, canRefund: false, canPayout: false,
+      proposals: !bridge ? next.proposals.map(p => ({ ...p, walletConnected: false, canArchive: false }))
+        : walletBlocked ? next.proposals.map(p => ({ ...p, walletConnected: false })) : next.proposals,
+      trades: !bridge ? next.trades.map(t => ({ ...t, canRelease: false, canRefund: false, canPayout: false, canArchive: false,
+        intents: t.intents.map(intent => ({ ...intent, canRebuild: false })) }))
+        : walletBlocked ? next.trades.map(t => ({ ...t, canRelease: false, canRefund: false, canPayout: false,
         intents: t.intents.map(intent => ({ ...intent, canRebuild: false })) })) : next.trades };
     for (const listener of [...listeners]) { try { listener(snapshot); } catch { /* Display only. */ } }
   }
@@ -172,6 +175,8 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
           const connect = command;
           const selected = connect.type === 'wallet.connect' ? snapshot?.trades.find(t => t.id === connect.tradeId)
             : snapshot?.proposals.find(p => p.id === connect.proposalId);
+          if (connect.type === 'wallet.connect' && selected?.bindingStatus === 'configuration-mismatch')
+            return Promise.resolve({ ok: false, code: 'WRONG_CHAIN', snapshot: snapshot ?? blank() });
           if (selected?.manualRiskAcknowledged !== true)
             return Promise.resolve({ ok: false, code: 'MANUAL_RISK_REQUIRED', snapshot: snapshot ?? blank() });
           if (!bridge) throw Error();

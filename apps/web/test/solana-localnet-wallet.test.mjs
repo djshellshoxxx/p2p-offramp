@@ -122,3 +122,116 @@ test('a shorter wall budget also bounds monotonic signing time', async t => {
   await assert.rejects(result, /WALLET_UNAUTHORIZED/);
   assert.equal(f.signs, 0);
 });
+
+class PrototypeWalletAccount {
+  #address; #publicKey; #chains; #features;
+  constructor({ address, publicKey, chains, features }) {
+    this.#address = address;
+    this.#publicKey = new Uint8Array(publicKey);
+    this.#chains = Object.freeze([...chains]);
+    this.#features = Object.freeze([...features]);
+  }
+  get address() { return this.#address; }
+  get publicKey() { return this.#publicKey; }
+  get chains() { return this.#chains; }
+  get features() { return this.#features; }
+}
+
+test('Wallet Standard accounts using private fields and prototype getters work for connect and signTransaction', async t => {
+  const protoAccount = new PrototypeWalletAccount(account);
+  assert.equal(Object.getOwnPropertyDescriptor(protoAccount, 'address'), undefined, 'fields live on the prototype');
+  let signedInput = null;
+  const f = fixture();
+  t.after(() => f.bridge.dispose());
+  f.wallet.accounts = [protoAccount];
+  const originalSign = f.wallet.features['solana:signTransaction'].signTransaction;
+  f.wallet.features['solana:signTransaction'].signTransaction = async input => {
+    signedInput = input;
+    return originalSign(input);
+  };
+  const connected = await connect(f);
+  assert.equal(connected.accounts.length, 1);
+  assert.equal(connected.accounts[0].address, account.address);
+  assert.deepEqual(connected.accounts[0].publicKey, account.publicKey);
+  assert.deepEqual(connected.accounts[0].chains, account.chains);
+  assert.deepEqual(connected.accounts[0].features, account.features);
+  // Output crossing to the Worker must still be plain own data properties.
+  for (const key of ['address', 'publicKey', 'chains', 'features']) {
+    assert.ok('value' in Object.getOwnPropertyDescriptor(connected.accounts[0], key), `copied ${key} is an own data property`);
+  }
+  f.bridge.beginReview(f.review);
+  const signing = f.bridge.request(f.request);
+  await Promise.resolve();
+  assert.equal(f.signs, 1);
+  assert.equal(signedInput.account, protoAccount, 'signTransaction receives the original ReadonlyWalletAccount instance');
+  f.settle();
+  const signed = await signing;
+  assert.equal(signed.signedTransaction, transaction);
+});
+
+test('throwing prototype getters on wallet accounts fail closed with WALLET_UNAUTHORIZED on connect and signTransaction', async t => {
+  for (const field of ['address', 'publicKey', 'chains', 'features']) {
+    class ThrowingAccount extends PrototypeWalletAccount {
+      get [field]() { throw Error(`getter boom: ${field}`); }
+    }
+    const f = fixture();
+    t.after(() => f.bridge.dispose());
+    f.wallet.accounts = [new ThrowingAccount(account)];
+    await assert.rejects(connect(f), /^Error: WALLET_UNAUTHORIZED$/, `connect throwing ${field}`);
+  }
+  // A getter that succeeds on connect and starts throwing before signTransaction must fail closed before prompting.
+  let explode = false;
+  class FlakyAccount extends PrototypeWalletAccount {
+    get features() {
+      if (explode) throw Error('late getter failure');
+      return super.features;
+    }
+  }
+  const g = fixture();
+  t.after(() => g.bridge.dispose());
+  g.wallet.accounts = [new FlakyAccount(account)];
+  await connect(g);
+  explode = true;
+  g.bridge.beginReview(g.review);
+  await assert.rejects(g.bridge.request(g.request), /^Error: WALLET_UNAUTHORIZED$/);
+  assert.equal(g.signs, 0);
+});
+
+test('prototype getters are read once per validation and invalid getter values still fail closed', async t => {
+  let addressReads = 0;
+  class SingleReadAccount extends PrototypeWalletAccount {
+    get address() { addressReads++; return super.address; }
+  }
+  const f = fixture();
+  t.after(() => f.bridge.dispose());
+  f.wallet.accounts = [new SingleReadAccount(account)];
+  await connect(f);
+  assert.ok(addressReads > 0);
+  // Mutating publicKey returned by prototype getter after connect is detected on signTransaction.
+  let currentKey = new Uint8Array(32).fill(4);
+  class MutatingAccount extends PrototypeWalletAccount {
+    get publicKey() { return currentKey; }
+  }
+  const g = fixture();
+  t.after(() => g.bridge.dispose());
+  g.wallet.accounts = [new MutatingAccount(account)];
+  await connect(g);
+  currentKey = new Uint8Array(32).fill(9);
+  g.bridge.beginReview(g.review);
+  await assert.rejects(g.bridge.request(g.request), /^Error: WALLET_UNAUTHORIZED$/);
+  assert.equal(g.signs, 0);
+  // Invalid values returned from prototype getters still fail validation.
+  for (const invalid of [
+    { ...account, address: '' },
+    { ...account, address: 'a'.repeat(65) },
+    { ...account, publicKey: new Uint8Array(31).fill(4) },
+    { ...account, chains: Array.from({ length: 17 }, () => 'solana:localnet') },
+    { ...account, features: [123] },
+  ]) {
+    const h = fixture();
+    t.after(() => h.bridge.dispose());
+    h.wallet.accounts = [new PrototypeWalletAccount(invalid)];
+    await assert.rejects(connect(h), /^Error: WALLET_UNAUTHORIZED$/);
+  }
+});
+

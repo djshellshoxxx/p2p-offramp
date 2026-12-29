@@ -29,10 +29,12 @@ export type SolanaCommand =
   | { readonly type: 'backup.restore'; readonly bytes: Uint8Array; readonly sourcePassphrase: string; readonly destinationPassphrase: string }
   | { readonly type: 'funding.proposal.import'; readonly text: string }
   | ({ readonly type: 'funding.proposal.compose' } & SolanaProposalInput)
+  | { readonly type: 'funding.proposal.archive'; readonly proposalId: string; readonly confirmed: true }
   | { readonly type: 'funding.wallet.connect'; readonly proposalId: string }
   | { readonly type: 'funding.prepare'; readonly proposalId: string; readonly rebuildOf?: SolanaRebuild }
   | { readonly type: 'recovery.import'; readonly text: string; readonly role: 'seller' | 'buyer' }
   | { readonly type: 'recovery.export'; readonly tradeId: string }
+  | { readonly type: 'recovery.archive'; readonly tradeId: string; readonly confirmed: true }
   | { readonly type: 'wallet.connect'; readonly tradeId: string }
   | { readonly type: 'review.prepare'; readonly tradeId: string; readonly action: RecoveryAction;
       readonly fiatReceiptConfirmed?: boolean; readonly maxRentTopUpLamports?: string; readonly rebuildOf?: SolanaRebuild }
@@ -85,6 +87,8 @@ export interface SolanaTradeView {
   readonly amountBaseUnits: string; readonly deadlineSeconds: string; readonly escrow: string;
   /** Display-only cluster identity from the verified recovery document, shown before any wallet prompt. */
   readonly networkId: string; readonly genesisHash: string; readonly walletChain: 'solana:localnet';
+  /** Binding availability is data compatibility, never signing eligibility. Mismatched recovery records stay read-only. */
+  readonly bindingStatus: 'available' | 'configuration-mismatch';
   readonly state: 'unverified' | 'funded' | 'released' | 'refunded'; readonly paidOut: boolean;
   readonly chainTimeSeconds: string | null; readonly restored: boolean;
   readonly manualRiskAcknowledged: boolean;
@@ -97,6 +101,8 @@ export interface SolanaTradeView {
   /** Why the last payout review or confirmation was refused; null again after a new review or finalized read. */
   readonly payoutRecipientBlock: SolanaPayoutRecipientBlock | null;
   readonly canRelease: boolean; readonly canRefund: boolean; readonly canPayout: boolean;
+  /** Display hint only: `recovery.archive` repeats every finalized chain and journal check. */
+  readonly canArchive: boolean;
   readonly exitReasons: SolanaExitReasons;
   /** Display-only: release stops this many finalized chain seconds before the deadline (u64 decimal). */
   readonly releaseMarginSeconds: string;
@@ -109,6 +115,8 @@ export interface SolanaFundingProposalView {
   /** Binding availability is data compatibility, never funding eligibility or acceptance. */
   readonly bindingStatus: 'available' | 'configuration-mismatch' | 'unsupported';
   readonly recoveryRetained: boolean; readonly escrowConflict: boolean;
+  /** Display hint only: `funding.proposal.archive` repeats every finalized chain and journal check. */
+  readonly canArchive: boolean;
   readonly state: 'unverified' | 'absent' | 'funded' | 'released' | 'refunded';
   readonly chainTimeSeconds: string | null; readonly walletConnected: boolean;
   readonly manualRiskAcknowledged: boolean;

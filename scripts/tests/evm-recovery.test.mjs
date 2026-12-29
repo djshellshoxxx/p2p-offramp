@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fsPromises, { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import fsPromises, { cp, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { registryFixture } from '../../packages/security/test/lib/release-registry-fixture.mjs';
 import { sha } from '../../packages/security/test/lib/release-fixture.mjs';
@@ -499,3 +500,239 @@ test('the CLI accepts a hash only for verification and never links a withdrawal 
     ['inspect', ...endpoint, ...trade, ...hash], ['prepare-withdraw', ...endpoint, ...trade, '--from', SELLER, '--recipient', PAYER], ['prepare-release', ...endpoint, ...trade, '--from', SELLER, ...hash],
   ]) await refuses(attempt(args), 'INVALID_INPUT', args.join(' '));
 });
+
+test('recovery CLI prints usage for --help and -h without trust context, sidecars, or networking', async () => {
+  const { runRecoveryCli } = await import('../recovery/evm-cli.mjs');
+  const f = await fixture();
+  const sourceCli = fileURLToPath(new URL('../recovery/evm-cli.mjs', import.meta.url));
+  const registerTsx = fileURLToPath(new URL('../test-support/register-tsx.mjs', import.meta.url));
+  const isolatedEnv = { PATH: process.env.PATH ?? '', TZ: 'UTC' };
+  const expectUsage = text => {
+    assert.match(text, /^Usage:/);
+    for (const token of ['inspect', 'prepare-release', 'prepare-refund', 'prepare-withdraw', 'verify-settlement', 'verify-withdrawal',
+      '--endpoint', '--trade-id', '--reference', '--item', '--from', '--hash', '--recipient', '--token', '--help']) {
+      assert.ok(text.includes(token), `usage should mention ${token}`);
+    }
+  };
+
+  for (const args of [['--help'], ['-h'], ['inspect', '--help']]) {
+    const value = await runRecoveryCli(args, null, temporary);
+    assert.equal(value.kind, 'help', args.join(' '));
+    expectUsage(value.usage);
+  }
+
+  for (const args of [['--help'], ['-h'], ['inspect', '--help']]) {
+    const builtRun = spawnSync(process.execPath, [f.executable, ...args], { encoding: 'utf8', timeout: 5000, env: isolatedEnv });
+    assert.ifError(builtRun.error);
+    assert.equal(builtRun.status, 0, `${args.join(' ')}: ${builtRun.stdout} ${builtRun.stderr}`);
+    assert.equal(builtRun.stderr, '');
+    expectUsage(builtRun.stdout);
+  }
+
+  for (const args of [['--help'], ['-h']]) {
+    const sourceRun = spawnSync(process.execPath, ['--import', registerTsx, sourceCli, ...args], { encoding: 'utf8', timeout: 5000, env: isolatedEnv });
+    assert.ifError(sourceRun.error);
+    assert.equal(sourceRun.status, 0, `source ${args.join(' ')}: ${sourceRun.stdout} ${sourceRun.stderr}`);
+    assert.equal(sourceRun.stderr, '');
+    expectUsage(sourceRun.stdout);
+  }
+
+  const noArgs = spawnSync(process.execPath, ['--import', registerTsx, sourceCli], { encoding: 'utf8', timeout: 5000, env: isolatedEnv });
+  assert.ifError(noArgs.error);
+  assert.equal(noArgs.status, 1);
+  assert.deepEqual(JSON.parse(noArgs.stdout), { ok: false, error: { code: 'TRUST_CONTEXT_REQUIRED' } });
+
+  const config = { expected: {}, profile: f.profile };
+  for (const bad of [
+    ['--help', '--help'], ['--help', '-h'], ['--help', '--endpoint', 'loopback-fixture'],
+    ['--help=1'], ['bogus', '--help'], ['inspect', 'extra', '--help'],
+  ]) await refuses(runRecoveryCli(bad, config, temporary), 'INVALID_INPUT', bad.join(' '));
+});
+
+test('recovery CLI classifies parseArgs syntax errors as INVALID_INPUT instead of UNAVAILABLE', async () => {
+  const { runRecoveryCli } = await import('../recovery/evm-cli.mjs');
+  const f = await fixture(), config = { expected: {}, profile: f.profile };
+  const badArgLists = [
+    ['inspect', '--unknown', 'value', '--endpoint', 'loopback-fixture', '--trade-id', TRADE],
+    ['inspect', '--tradeid', TRADE, '--endpoint', 'loopback-fixture'],
+    ['inspect', '-x'],
+    ['inspect', '--endpoint'],
+    ['inspect', '--endpoint', '--trade-id', TRADE],
+    ['--help=true'],
+  ];
+  for (const args of badArgLists) {
+    await refuses(runRecoveryCli(args, config, temporary), 'INVALID_INPUT', `direct: ${args.join(' ')}`);
+    const result = spawnSync(process.execPath, [f.executable, ...args], { encoding: 'utf8', timeout: 5000, env: { PATH: process.env.PATH ?? '', TZ: 'UTC' } });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, args.join(' '));
+    assert.equal(result.stderr, '');
+    assert.deepEqual(JSON.parse(result.stdout), { ok: false, error: { code: 'INVALID_INPUT' } }, `cli: ${args.join(' ')}`);
+  }
+});
+
+test('recovery CLI refuses missing, non-regular, or tampered sidecars as ASSET_MISMATCH while preserving LIMIT_EXCEEDED', async () => {
+  const { runRecoveryCli } = await import('../recovery/evm-cli.mjs');
+  const f = await fixture(), sidecarDir = resolve(temporary, 'sidecar-cases');
+  await mkdir(sidecarDir, { recursive: true });
+  const args = ['inspect', '--endpoint', 'unregistered', '--trade-id', TRADE];
+
+  // Missing sidecar -> ASSET_MISMATCH (not UNAVAILABLE from ENOENT)
+  await refuses(
+    runRecoveryCli(args, { expected: { 'missing.json': { bytes: 2, sha256: sha('{}') } }, profile: f.profile }, sidecarDir),
+    'ASSET_MISMATCH', 'missing sidecar'
+  );
+
+  // Directory or symlink sidecar -> ASSET_MISMATCH
+  const dirSidecar = resolve(sidecarDir, 'dir-sidecar');
+  await mkdir(dirSidecar, { recursive: true });
+  await refuses(
+    runRecoveryCli(args, { expected: { 'dir-sidecar': { bytes: 2, sha256: sha('{}') } }, profile: f.profile }, sidecarDir),
+    'ASSET_MISMATCH', 'directory sidecar'
+  );
+  const targetFile = resolve(sidecarDir, 'target.json'), linkSidecar = resolve(sidecarDir, 'link.json');
+  await writeFile(targetFile, '{}');
+  await symlink(targetFile, linkSidecar);
+  await refuses(
+    runRecoveryCli(args, { expected: { 'link.json': { bytes: 2, sha256: sha('{}') } }, profile: f.profile }, sidecarDir),
+    'ASSET_MISMATCH', 'symlink sidecar'
+  );
+
+  // Wrong digest -> ASSET_MISMATCH
+  await refuses(
+    runRecoveryCli(args, { expected: { 'target.json': { bytes: 2, sha256: '0'.repeat(64) } }, profile: f.profile }, sidecarDir),
+    'ASSET_MISMATCH', 'digest mismatch'
+  );
+
+  // Oversized sidecar (> 2 MiB) -> LIMIT_EXCEEDED preserved
+  const hugeSidecar = resolve(sidecarDir, 'huge.json');
+  await writeFile(hugeSidecar, Buffer.alloc(2 * 1024 * 1024 + 1, 0x20));
+  await refuses(
+    runRecoveryCli(args, { expected: { 'huge.json': { bytes: 2 * 1024 * 1024 + 1, sha256: '0'.repeat(64) } }, profile: f.profile }, sidecarDir),
+    'LIMIT_EXCEEDED', 'oversized sidecar'
+  );
+
+  // Built portable CLI with missing sidecar -> ASSET_MISMATCH
+  const brokenCopy = resolve(temporary, 'broken-package-copy');
+  await cp(f.directory, brokenCopy, { recursive: true });
+  await rm(resolve(brokenCopy, 'profile.json'));
+  const result = spawnSync(process.execPath, [resolve(brokenCopy, 'recover.mjs'), ...args],
+    { encoding: 'utf8', timeout: 5000, env: { PATH: process.env.PATH ?? '', TZ: 'UTC' } });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.deepEqual(JSON.parse(result.stdout), { ok: false, error: { code: 'ASSET_MISMATCH' } });
+});
+
+test('recovery CLI classifies missing, directory, and corrupt --reference files as INVALID_INPUT while preserving LIMIT_EXCEEDED', async () => {
+  const { runRecoveryCli } = await import('../recovery/evm-cli.mjs');
+  const f = await fixture(), config = { expected: {}, profile: f.profile }, refDir = resolve(temporary, 'ref-cases');
+  await mkdir(refDir, { recursive: true });
+  const runCase = async (refPath, expectedCode, label) => {
+    const args = ['inspect', '--endpoint', 'unregistered', '--reference', refPath, '--item', '0'];
+    await refuses(runRecoveryCli(args, config, temporary), expectedCode, `direct: ${label}`);
+    const result = spawnSync(process.execPath, [f.executable, ...args],
+      { encoding: 'utf8', timeout: 5000, env: { PATH: process.env.PATH ?? '', TZ: 'UTC' } });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, label);
+    assert.deepEqual(JSON.parse(result.stdout), { ok: false, error: { code: expectedCode } }, `cli: ${label}`);
+  };
+
+  await runCase(resolve(refDir, 'does-not-exist.json'), 'INVALID_INPUT', 'missing reference');
+  const asDir = resolve(refDir, 'a-directory');
+  await mkdir(asDir, { recursive: true });
+  await runCase(asDir, 'INVALID_INPUT', 'directory reference');
+
+  const corruptCases = [
+    ['truncated.json', '{'],
+    ['wrong-schema.json', JSON.stringify({ format: 'wrong', authority: 'unverified-offline-reference', localSnapshotRevision: 1, items: [] })],
+    ['empty-items.json', JSON.stringify({ format: 'p2p-offramp/offline-recovery-references/v1', authority: 'unverified-offline-reference', localSnapshotRevision: 1, items: [] })],
+    ['invalid-utf8.json', Buffer.from([0xff, 0xfe, 0xfd])],
+  ];
+  for (const [name, content] of corruptCases) {
+    const filePath = resolve(refDir, name);
+    await writeFile(filePath, content);
+    await runCase(filePath, 'INVALID_INPUT', name);
+  }
+
+  const oversized = resolve(refDir, 'oversized.json');
+  await writeFile(oversized, Buffer.alloc(128 * 1024 + 1, 0x20));
+  await runCase(oversized, 'LIMIT_EXCEEDED', 'oversized reference (>128 KiB)');
+});
+
+test('malformed trade IDs refuse as INVALID_INPUT while wrong chain, network, or deployment remain WRONG_CHAIN', async () => {
+  const { runRecoveryCli } = await import('../recovery/evm-cli.mjs');
+  const c = await history(), { common } = c;
+  const f = await fixture(), config = { expected: {}, profile: f.profile };
+
+  // Direct API: malformed trade ID syntax (including 0x-prefixed 64-hex) -> INVALID_INPUT
+  for (const badTradeId of ['0x' + TRADE, TRADE.toUpperCase(), 'abcd', 'zz'.repeat(32), '', 'bad trade id']) {
+    const binding = { chain: 'evm', networkId: 'local-evm', deploymentId: 'escrow-fixture', tradeId: badTradeId };
+    await refuses(api.inspectEvmRecovery({ ...common, binding }), 'INVALID_INPUT', `inspect ${badTradeId}`);
+    await refuses(api.prepareEvmRecovery({ ...common, binding, action: 'refund', from: SELLER }), 'INVALID_INPUT', `prepare ${badTradeId}`);
+    await refuses(api.verifyEvmSettlement({ ...common, binding, hash: RELEASE }), 'INVALID_INPUT', `verify ${badTradeId}`);
+  }
+  for (const badBinding of [null, undefined, 'not-an-object', {}, { chain: 'evm', networkId: 'local-evm', deploymentId: 'escrow-fixture' }]) {
+    await refuses(api.inspectEvmRecovery({ ...common, binding: badBinding }), 'INVALID_INPUT', `bad binding ${String(badBinding)}`);
+    await refuses(api.verifyEvmSettlement({ ...common, binding: badBinding, hash: RELEASE }), 'INVALID_INPUT', `verify bad binding ${String(badBinding)}`);
+  }
+
+  // Direct API: wrong network, deployment, or chain -> still WRONG_CHAIN
+  for (const [label, binding] of [
+    ['wrong networkId', { chain: 'evm', networkId: 'other-net', deploymentId: 'escrow-fixture', tradeId: TRADE }],
+    ['wrong deploymentId', { chain: 'evm', networkId: 'local-evm', deploymentId: 'other-deployment', tradeId: TRADE }],
+    ['wrong chain (solana)', { chain: 'solana', networkId: 'solana-devnet', deploymentId: 'escrow-sol', tradeId: 'So1anaTradeIdBase58' }],
+  ]) {
+    await refuses(api.inspectEvmRecovery({ ...common, binding }), 'WRONG_CHAIN', `inspect ${label}`);
+    await refuses(api.prepareEvmRecovery({ ...common, binding, action: 'refund', from: SELLER }), 'WRONG_CHAIN', `prepare ${label}`);
+    await refuses(api.verifyEvmSettlement({ ...common, binding, hash: RELEASE }), 'WRONG_CHAIN', `verify ${label}`);
+  }
+  assert.equal(c.calls.length, 0, 'invalid trade IDs and wrong-chain bindings must refuse before networking');
+
+  // CLI --trade-id: malformed trade ID refuses immediately as INVALID_INPUT
+  for (const badTradeId of ['0x' + TRADE, TRADE.toUpperCase(), 'abcd', 'zz'.repeat(32), '']) {
+    const args = ['inspect', '--endpoint', 'unregistered', '--trade-id', badTradeId];
+    await refuses(runRecoveryCli(args, config, temporary), 'INVALID_INPUT', `cli trade-id ${badTradeId}`);
+    const result = spawnSync(process.execPath, [f.executable, ...args],
+      { encoding: 'utf8', timeout: 5000, env: { PATH: process.env.PATH ?? '', TZ: 'UTC' } });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, `cli trade-id ${badTradeId}`);
+    assert.deepEqual(JSON.parse(result.stdout), { ok: false, error: { code: 'INVALID_INPUT' } }, `cli trade-id ${badTradeId}`);
+  }
+  await refuses(runRecoveryCli(['prepare-release', '--endpoint', 'unregistered', '--trade-id', '0x' + TRADE, '--from', SELLER], config, temporary), 'INVALID_INPUT', 'cli prepare-release 0x trade-id');
+  await refuses(runRecoveryCli(['verify-settlement', '--endpoint', 'unregistered', '--trade-id', '0x' + TRADE, '--hash', RELEASE], config, temporary), 'INVALID_INPUT', 'cli verify-settlement 0x trade-id');
+
+  // CLI --reference: 0x-prefixed EVM trade ID -> INVALID_INPUT; wrong deployment/network/solana -> WRONG_CHAIN
+  const refDir = resolve(temporary, 'ref-bindings');
+  await mkdir(refDir, { recursive: true });
+  const writeRef = async (name, item) => {
+    const path = resolve(refDir, name);
+    await writeFile(path, JSON.stringify({
+      format: 'p2p-offramp/offline-recovery-references/v1',
+      authority: 'unverified-offline-reference',
+      localSnapshotRevision: 1,
+      items: [{ recordId: 'aa'.repeat(16), intentId: Buffer.alloc(32, 7).toString('base64url'), ...item }],
+    }));
+    return path;
+  };
+  const ref0x = await writeRef('prefixed.json', {
+    binding: { chain: 'evm', networkId: 'local-evm', deploymentId: 'escrow-fixture', tradeId: '0x' + TRADE },
+    account: SELLER, action: 'refund', storedState: 'finalized', chainReference: RELEASE, nonce: '1',
+  });
+  const refWrongDep = await writeRef('wrong-dep.json', {
+    binding: { chain: 'evm', networkId: 'local-evm', deploymentId: 'other-deployment', tradeId: TRADE },
+    account: SELLER, action: 'refund', storedState: 'finalized', chainReference: RELEASE, nonce: '1',
+  });
+  const refWrongNet = await writeRef('wrong-net.json', {
+    binding: { chain: 'evm', networkId: 'other-net', deploymentId: 'escrow-fixture', tradeId: TRADE },
+    account: SELLER, action: 'refund', storedState: 'finalized', chainReference: RELEASE, nonce: '1',
+  });
+  const refSolana = await writeRef('solana.json', {
+    binding: { chain: 'solana', networkId: 'solana-devnet', deploymentId: 'escrow-sol', tradeId: 'So1anaTradeIdBase58' },
+    account: '11111111111111111111111111111111', action: 'refund', storedState: 'finalized', chainReference: null, nonce: null,
+  });
+  await refuses(runRecoveryCli(['inspect', '--endpoint', 'unregistered', '--reference', ref0x, '--item', '0'], config, temporary), 'INVALID_INPUT', 'reference 0x tradeId');
+  await refuses(runRecoveryCli(['inspect', '--endpoint', 'unregistered', '--reference', refWrongDep, '--item', '0'], config, temporary), 'WRONG_CHAIN', 'reference wrong deployment');
+  await refuses(runRecoveryCli(['inspect', '--endpoint', 'unregistered', '--reference', refWrongNet, '--item', '0'], config, temporary), 'WRONG_CHAIN', 'reference wrong network');
+  await refuses(runRecoveryCli(['inspect', '--endpoint', 'unregistered', '--reference', refSolana, '--item', '0'], config, temporary), 'WRONG_CHAIN', 'reference solana');
+  await refuses(runRecoveryCli(['inspect', '--endpoint', 'unregistered', '--trade-id', '', '--reference', refWrongDep, '--item', '0'], config, temporary), 'INVALID_INPUT', 'empty trade-id alongside reference');
+});
+

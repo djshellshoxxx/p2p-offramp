@@ -52,6 +52,8 @@ const COPY: ReadonlyMap<string, ResultCopy> = new Map([
     'Under Private negotiations, select each open one and use Cancel negotiation.')],
   ['NEGOTIATION_END_NOT_SENT', action('This negotiation is still open. The relay connection was not free, so nothing was sent and your peer has not been told. ' +
     'Wait a moment, then end it again under Private negotiations.')],
+  ['STALE_BLOCK', action('The local chain has no recent block. Mine a block on your local node, refresh, then try again.')],
+  ['WITHDRAWAL_UNAVAILABLE', action('No finalized deferred credit is waiting to be withdrawn for this trade right now. Refresh chain state before trying again.')],
 ]);
 
 const GENERIC: ResultCopy = Object.freeze({ tone: 'refused', lead: 'The operation was refused:',

@@ -12,8 +12,10 @@ export interface IntentV1 {
   readonly replacementOf: string | null; readonly createdAt: number; readonly updatedAt: number;
 }
 /** V2 adds write-once send provenance. Legacy V1 absence means unknown, never null. */
-export interface IntentV2 extends Omit<IntentV1, 'version'> {
+export interface IntentV2 extends Omit<IntentV1, 'version' | 'action' | 'expectedEscrowState'> {
   readonly version: 2;
+  readonly action: 'approve' | 'fund' | 'release' | 'refund' | 'withdraw';
+  readonly expectedEscrowState: 'absent' | 'funded' | 'released' | 'refunded';
   readonly sendMarkedAt: number | null;
   readonly originProfileId: string;
 }
@@ -74,17 +76,29 @@ export function parseIntent(input: unknown): Intent {
     const value = intentData(raw.submission, ['chain', 'signature', 'blockhash', 'lastValidBlockHeight']);
     submission = Object.freeze({ chain, signature: value.signature === null ? null : base58(value.signature, 64, 88), blockhash: base58(value.blockhash, 32, 44), lastValidBlockHeight: decimal(value.lastValidBlockHeight) });
   } else return fail();
-  const legacy: IntentV1 = Object.freeze({ version: 1, intentId: parseIntentId(raw.intentId), binding, account: parseIntentAccount(raw.account, binding.chain), action: choice(raw.action, ['approve', 'fund', 'release', 'refund']), state: choice(raw.state, ['prepared', 'broadcast-unknown', 'pending', 'confirmed', 'finalized', 'failed', 'reorged', 'expired', 'replaced']), walletGeneration: counter(raw.walletGeneration), expectedEscrowState: choice(raw.expectedEscrowState, ['absent', 'funded']), preparedRequest: preparedRequest(raw.preparedRequest), submission, replacementOf: raw.replacementOf === null ? null : parseIntentId(raw.replacementOf), createdAt: counter(raw.createdAt), updatedAt: counter(raw.updatedAt) });
-  if (version === 1) return legacy;
+  const intentId = parseIntentId(raw.intentId), account = parseIntentAccount(raw.account, binding.chain);
+  const state = choice(raw.state, ['prepared', 'broadcast-unknown', 'pending', 'confirmed', 'finalized', 'failed', 'reorged', 'expired', 'replaced']);
+  const walletGeneration = counter(raw.walletGeneration), prepared = preparedRequest(raw.preparedRequest);
+  const replacementOf = raw.replacementOf === null ? null : parseIntentId(raw.replacementOf);
+  const createdAt = counter(raw.createdAt), updatedAt = counter(raw.updatedAt);
+  if (version === 1) {
+    return Object.freeze({ version: 1, intentId, binding, account, action: choice(raw.action, ['approve', 'fund', 'release', 'refund']),
+      state, walletGeneration, expectedEscrowState: choice(raw.expectedEscrowState, ['absent', 'funded']),
+      preparedRequest: prepared, submission, replacementOf, createdAt, updatedAt });
+  }
+  const action = choice(raw.action, binding.chain === 'evm' ? ['approve', 'fund', 'release', 'refund', 'withdraw'] : ['approve', 'fund', 'release', 'refund']);
+  const expectedEscrowState = action === 'withdraw'
+    ? choice(raw.expectedEscrowState, ['released', 'refunded'])
+    : choice(raw.expectedEscrowState, ['absent', 'funded']);
   const sendMarkedAt = raw.sendMarkedAt === null ? null : counter(raw.sendMarkedAt);
-  if (typeof raw.originProfileId !== 'string' || !/^[0-9a-f]{32}$/.test(raw.originProfileId) || legacy.updatedAt < legacy.createdAt) return fail();
-  if (sendMarkedAt !== null && (sendMarkedAt < legacy.createdAt || sendMarkedAt > legacy.updatedAt || legacy.state === 'prepared')) return fail();
+  if (typeof raw.originProfileId !== 'string' || !/^[0-9a-f]{32}$/.test(raw.originProfileId) || updatedAt < createdAt) return fail();
+  if (sendMarkedAt !== null && (sendMarkedAt < createdAt || sendMarkedAt > updatedAt || state === 'prepared')) return fail();
   // Reconciliation may discover a transaction from a restored pre-send snapshot.
   // Observation must retain the original marker, never manufacture send history.
-  if (sendMarkedAt === null && legacy.state === 'broadcast-unknown') return fail();
-  if (legacy.state === 'prepared' && (submission.chain === 'evm' ? submission.hash !== null : submission.signature !== null)) return fail();
-  return Object.freeze({ ...legacy, version: 2, sendMarkedAt, originProfileId: raw.originProfileId });
-
+  if (sendMarkedAt === null && state === 'broadcast-unknown') return fail();
+  if (state === 'prepared' && (submission.chain === 'evm' ? submission.hash !== null : submission.signature !== null)) return fail();
+  return Object.freeze({ version: 2, intentId, binding, account, action, state, walletGeneration, expectedEscrowState,
+    preparedRequest: prepared, submission, replacementOf, createdAt, updatedAt, sendMarkedAt, originProfileId: raw.originProfileId });
 }
 export function encodeIntentPayload(input: Intent): string {
   const bytes = new TextEncoder().encode(JSON.stringify(parseIntent(input)));

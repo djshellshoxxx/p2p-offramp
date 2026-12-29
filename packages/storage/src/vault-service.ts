@@ -210,7 +210,11 @@ export class EncryptedVaultService implements VaultService {
   }
   /** Last known persistent-storage state: unsupported until a request made after create/unlock settles. */
   storagePersistence(): StoragePersistence { return this.#persistence; }
-  /** Best effort and never awaited: a prompt that stays open or a failing manager cannot affect a vault operation. */
+  /**
+   * Best effort and never awaited: a prompt that stays open or a failing manager cannot affect a vault operation.
+   * In a dedicated Worker where `StorageManager.persist()` does not exist, this safely checks `persisted()` only;
+   * the window document runtime issues the actual `navigator.storage.persist()` request.
+   */
   #requestPersistence(): void {
     try {
       if (this.#persistenceRequested || this.#persistence.persisted) return;

@@ -34,9 +34,20 @@ async function granted(call: (() => unknown) | undefined): Promise<boolean> {
   try { return (await call()) === true; } catch { return false; }
 }
 /**
- * Asks the manager to persist storage unless it already does. Always resolves, never rejects. The returned
- * promise can stay pending if the user agent keeps a permission prompt open, so callers must not await it
- * on a path that has to stay responsive.
+ * Read-only check of whether the browser already grants persistent storage, without calling `persist()`.
+ * `supported` is true only when `persist()` exists (window runtimes), while `persisted` still reflects
+ * `persisted()` even in dedicated Workers where `StorageManager.persist()` is absent. Always resolves, never rejects.
+ */
+export async function checkStoragePersistence(manager: StorageManagerPort | null | undefined): Promise<StoragePersistence> {
+  const persist = method(manager, 'persist'), already = method(manager, 'persisted');
+  if (persist === undefined && already === undefined) return UNSUPPORTED;
+  return Object.freeze({ supported: persist !== undefined, persisted: await granted(already) });
+}
+/**
+ * Asks the manager to persist storage unless it already does. Always resolves, never rejects. `StorageManager.persist()`
+ * is window-only (`[Exposed=Window]`), so Workers can only observe `persisted()` while the window document runtime must
+ * invoke this helper to request persistence. The returned promise can stay pending if the user agent keeps a permission
+ * prompt open, so callers must not await it on a path that has to stay responsive.
  */
 export async function requestPersistentStorage(manager: StorageManagerPort | null | undefined): Promise<StoragePersistence> {
   const persist = method(manager, 'persist'), already = method(manager, 'persisted');

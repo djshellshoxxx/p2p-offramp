@@ -20,7 +20,7 @@ import { LOCAL_RESTORE_UNCERTAIN, localRestoreRefusal } from '../ui/local-restor
 import { checkDisplayText } from '../ui/trade/display-text.ts';
 import { SettlementReceipt } from './SettlementReceipt.tsx';
 import { LocalnetTradeStatus } from './LocalnetTradeStatus.tsx';
-import { LocalnetAssetsContext, LocalnetReviewReading, LocalnetTradeFacts } from './LocalnetTradeFacts.tsx';
+import { LocalnetAssetsContext, LocalnetEscrowAddressContext, LocalnetReviewReading, LocalnetTradeFacts } from './LocalnetTradeFacts.tsx';
 import { LocalnetWalletPicker } from './LocalnetWalletPicker.tsx';
 import { LocalnetEvidencePanel } from './LocalnetEvidencePanel.tsx';
 import {
@@ -37,7 +37,7 @@ import { projectTradeChat } from './chat-view.ts';
 import './localnet.css';
 
 type Send = (command: LocalnetUiCommand) => Promise<LocalnetResult | undefined>;
-const labels = { offer: 'Offer these terms', accept: 'Accept these terms', approve: 'Submit this allowance change', fund: 'Fund escrow', release: 'Release to buyer', refund: 'Refund to seller' };
+const labels = { offer: 'Offer these terms', accept: 'Accept these terms', approve: 'Submit this allowance change', fund: 'Fund escrow', release: 'Release to buyer', refund: 'Refund to seller', withdraw: 'Withdraw deferred credit' };
 const safeCode = (code: string) => /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'OPERATION_REFUSED';
 
 /** Fallback notice for a controller code with no dedicated notice above it. The literal code stays in a code element. */
@@ -81,7 +81,11 @@ function TradeNotes({ trade }: { trade: LocalnetTradeView }) {
 // Hands the registry's asset decimals to every trade card below it. Its context is read inside the component, never in
 // the slices of this file that the tests execute.
 function FactsScope({ config, children }: { config: LocalnetConfig | null; children: ReactNode }) {
-  return <LocalnetAssetsContext.Provider value={config?.network.assets ?? null}>{children}</LocalnetAssetsContext.Provider>;
+  return <LocalnetAssetsContext.Provider value={config?.network.assets ?? null}>
+    <LocalnetEscrowAddressContext.Provider value={config?.network.deployments[0]?.address}>
+      {children}
+    </LocalnetEscrowAddressContext.Provider>
+  </LocalnetAssetsContext.Provider>;
 }
 
 function InterruptedRestore({ profileId, busy, send }: { profileId: string; busy: boolean; send: Send }) {
@@ -509,7 +513,7 @@ function Trade({ trade, busy, send, status, facts, notes, evidence }: { trade: L
   const recovered = trade.intents.find(intent => intent.id === checkedApproval && intent.action === 'approve' && intent.hash);
   // Drop the bank check on wallet or chain invalidation without discarding the unsent message.
   useEffect(() => { if (!trade.canRelease) setFiatReceived(false); }, [trade.canRelease]);
-  const prepare = (action: 'approve' | 'fund' | 'release' | 'refund') => {
+  const prepare = (action: 'approve' | 'fund' | 'release' | 'refund' | 'withdraw') => {
     const confirmed = fiatReceived; setFiatReceived(false);
     void send({ type: 'review.prepare', action, tradeId: trade.id, ...(action === 'release' ? { fiatReceiptConfirmed: confirmed } : {}) });
   };
@@ -583,6 +587,7 @@ function Trade({ trade, busy, send, status, facts, notes, evidence }: { trade: L
       <button disabled={busy || !trade.canFund} onClick={() => prepare('fund')}>Review funding</button>
       <button disabled={busy || !trade.canRelease || !fiatReceived} onClick={() => prepare('release')}>Review release</button>
       <button disabled={busy || !trade.canRefund} onClick={() => prepare('refund')}>Review refund</button>
+      {trade.canWithdraw && <button disabled={busy} onClick={() => prepare('withdraw')}>Review withdrawal</button>}
     </div>
     {trade.intents.length > 0 && <details><summary>Transaction recovery status</summary><ul>{trade.intents.map(intent => <li key={intent.id} className="localnet-copy-row">{intent.action} · {intent.state}{intent.hash && <> · <code>{intent.hash}</code>{' '}<CopyButton value={intent.hash} label="transaction hash" /></>}</li>)}</ul><p className="helper">An uncertain submission must be reconciled before another transaction can be prepared.</p></details>}
     {trade.intents.map(intent => intent.canRecoverApproval === true && intent.action === 'approve' &&
@@ -895,7 +900,10 @@ function TradeList({ snapshot, busy, send, now }: { snapshot: LocalnetSnapshot; 
     {filtered.trades.map(trade => <Trade key={trade.id} trade={trade} busy={busy} send={send} facts={() => <LocalnetTradeFacts trade={trade} />} notes={() => <TradeNotes trade={trade} />} evidence={() => <LocalnetEvidencePanel trade={trade} />} status={
       <LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now}
         renderReceipt={() => <SettlementReceipt trade={trade} busy={busy}
-          check={hash => { void send({ type: 'receipt.check', tradeId: trade.id, hash }); }} />} />
+          priorCreditOf={trade.priorCreditOf ?? undefined}
+          withdrawalReceipt={trade.withdrawalReceipt ?? null}
+          check={hash => { void send({ type: 'receipt.check', tradeId: trade.id, hash }); }}
+          checkWithdrawal={hash => { void send({ type: 'withdrawal.check', tradeId: trade.id, hash }); }} />} />
     } />)}
   </section>;
 }

@@ -446,6 +446,11 @@ const definitions = {
     "recoveryIntro": "Keep an encrypted copy before changing browser, device, or origin.",
     "originTitle": "Local storage belongs to this origin",
     "originHelp": "A new domain, gateway, or CID origin can have a different IndexedDB vault. An empty browser does not establish that your keys or funds are gone. A changed path on the same origin does not isolate storage.",
+    "storagePersistenceTitle": "Browser storage persistence",
+    "storagePersistencePersisted": "Browser persistent storage is granted for this origin. Clearing site data or resetting this browser can still remove local profiles; keep an encrypted backup.",
+    "storagePersistenceNotPersisted": "Browser persistent storage is not granted. This browser can evict local encrypted profiles under storage pressure or inactivity; keep an encrypted backup.",
+    "storagePersistenceUnsupported": "Browser persistent storage is unsupported or unavailable in this browser. Local encrypted profiles can be evicted; keep an encrypted backup.",
+    "storagePersistenceUnknown": "Checking browser persistent storage status… Local encrypted profiles may be evictable; keep an encrypted backup.",
     "retentionTitle": "Review local data retention",
     "retentionHelp": "This offline preview suggests archive review for local transaction history labeled finalized or failed and stored chat records that are at least 30 days old. Saved terms without a stored timestamp receive no age-based suggestion. Thirty days is a project review default, never an automatic deletion deadline.",
     "retentionLimits": "This preview leaves all stored records, backups and remote copies unchanged.",
@@ -798,6 +803,14 @@ const definitions = {
       "source": "Saved record {record}…",
       "variables": {
         "record": "identifier"
+      }
+    },
+    "useReviewedDefaults": "Use reviewed defaults",
+    "useReviewedDefaultsFor": {
+      "source": "Use reviewed defaults from order {orderId} revision {revision}",
+      "variables": {
+        "orderId": "identifier",
+        "revision": "identifier"
       }
     }
   },

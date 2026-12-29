@@ -193,7 +193,18 @@ class ExplicitWalletDiscovery implements WalletDiscovery {
       };
       this.#round = round;
       try {
-        timer = setTimeout(() => { try { round.finish(this.#time() >= deadline ? undefined : 'UNAVAILABLE'); } catch { round.finish('UNAVAILABLE'); } }, DISCOVERY_WINDOW_MS);
+        let earlyWakeups = 0;
+        const schedule = (delayMs: number): void => {
+          timer = setTimeout(() => {
+            if (!current()) return;
+            let now: number;
+            try { now = this.#time(); } catch { round.finish('UNAVAILABLE'); return; }
+            if (now >= deadline) { round.finish(); return; }
+            if (++earlyWakeups > 8) { round.finish('UNAVAILABLE'); return; }
+            try { schedule(Math.max(1, Math.ceil(deadline - now))); } catch { round.finish('UNAVAILABLE'); }
+          }, delayMs);
+        };
+        schedule(DISCOVERY_WINDOW_MS);
         signal?.addEventListener('abort', abort, { once: true }); if (signal?.aborted) { abort(); return; }
         listening = true; Reflect.apply(add, target, ['eip6963:announceProvider', receive]);
         if (current()) Reflect.apply(dispatch, target, [new Event('eip6963:requestProvider')]);

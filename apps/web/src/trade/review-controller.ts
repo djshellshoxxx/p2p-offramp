@@ -11,6 +11,7 @@
  */
 import { MAX_TERMS_REVIEW_BYTES, reviewTermsBytes, buildTradeDraftDocument, type RegistryLookup, type ReviewedEvmTerms, type TermsReviewRejection, type TermsReviewResult } from '../../../../packages/domain/index.ts';
 import type { AppServices } from '../app-services.ts';
+import { localPolicyCode, runBoundedImport } from '../content-policy/local-policy.ts';
 import { parseTradeDraftDefaults, type TradeDraftDefaultsV1 } from '../../../../packages/schemas/index.ts';
 import type { RuntimeErrorCode, RuntimeResult, RuntimeSavedReviewRef, RuntimeSavedReviews, RuntimeSavedReviewFavorites, RuntimeSavedReviewFavorite } from '../../../../packages/schemas/index.ts';
 
@@ -37,7 +38,7 @@ export const noApprovedRegistry: RegistrySource = async () => ({ kind: 'unavaila
 export type RegistryState =
   | { readonly kind: 'loading' } | { readonly kind: 'unavailable' } | { readonly kind: 'failed' }
   | { readonly kind: 'ready'; readonly label: RegistryLabel; readonly samples: readonly Pick<TermsSample, 'id' | 'label'>[]; readonly trust: RegistryTrustSummary | null };
-export type ImportRejection = TermsReviewRejection | 'FILE_UNREADABLE' | 'REGISTRY_NOT_READY';
+export type ImportRejection = TermsReviewRejection | 'FILE_UNREADABLE' | 'REGISTRY_NOT_READY' | 'LOCAL_LIMIT_REACHED';
 export type ImportState =
   | { readonly kind: 'idle' }
   | { readonly kind: 'busy'; readonly step: 'reading' | 'checking' }
@@ -173,6 +174,7 @@ export function createTradeReviewController(options: TradeReviewOptions): TradeR
   let loading: Promise<void> | undefined;
   let port: ReviewPersistencePort | null = null, unsubscribe: (() => void) | undefined;
   let identity: number | null = null, savedAbort: AbortController | undefined;
+  let jobAbort: AbortController | undefined;
   let favoriteGeneration = 0, favoriteAbort: AbortController | undefined;
   const transient = new Set<Uint8Array>();
 
@@ -189,31 +191,35 @@ export function createTradeReviewController(options: TradeReviewOptions): TradeR
   const favoriteCurrent = (mine: number, scope: number | null) => !disposed && mine === favoriteGeneration &&
     (!port || port.getSnapshot().state === 'unlocked' && port.selectionScope() === scope);
   const favoriteFailure = (code: SavedErrorCode) => publish({ favorites: Object.freeze({ kind: 'failed', code }) });
-  const clearSession = () => { generation++; savedGeneration++; completedSavedLoad = null; savedAbort?.abort(); savedAbort=undefined; retireFavorites(); wipe(snapshot.reviews); for(const bytes of transient) bytes.fill(0); transient.clear(); publish({reviews:Object.freeze([]),job:Object.freeze({kind:'idle'}),saved:IDLE_SAVED,unreviewable:Object.freeze([]),favorites:IDLE_FAVORITES}); };
+  const clearSession = () => { generation++; savedGeneration++; completedSavedLoad = null; jobAbort?.abort(); jobAbort = undefined; savedAbort?.abort(); savedAbort=undefined; retireFavorites(); wipe(snapshot.reviews); for(const bytes of transient) bytes.fill(0); transient.clear(); publish({reviews:Object.freeze([]),job:Object.freeze({kind:'idle'}),saved:IDLE_SAVED,unreviewable:Object.freeze([]),favorites:IDLE_FAVORITES}); };
   const unavailable = (action: 'save'|'load'|'delete', code: SavedErrorCode) => publish({saved:Object.freeze({kind:'failed',action,code})});
 
-  async function run(source: ReviewSource, read: () => Promise<Uint8Array | ImportRejection>, admitted: () => boolean = () => true): Promise<ImportOutcome> {
+  async function run(source: ReviewSource, read: (signal: AbortSignal) => Promise<Uint8Array | ImportRejection>, admitted: () => boolean = () => true): Promise<ImportOutcome> {
     if (disposed) return { kind: 'stale' };
     const mine = ++generation;
+    jobAbort?.abort();
+    const abort = new AbortController();
+    jobAbort = abort;
     const current = () => mine === generation && !disposed && admitted();
-    if (!registry) { const job = { kind: 'rejected', code: 'REGISTRY_NOT_READY' } as const; setJob(job); return job; }
+    if (!registry) { if (jobAbort === abort) jobAbort = undefined; const job = { kind: 'rejected', code: 'REGISTRY_NOT_READY' } as const; setJob(job); return job; }
     const lookup = registry;
-    if (!current()) return { kind: 'stale' };
+    if (!current()) { if (jobAbort === abort) jobAbort = undefined; return { kind: 'stale' }; }
     setJob({ kind: 'busy', step: 'reading' });
     let bytes: Uint8Array | ImportRejection;
-    try { bytes = await read(); } catch { bytes = 'FILE_UNREADABLE'; }
-    if (!current()) { if(bytes instanceof Uint8Array)bytes.fill(0); return { kind: 'stale' }; }
+    try { bytes = await read(abort.signal); } catch { bytes = 'FILE_UNREADABLE'; }
+    finally { if (jobAbort === abort) jobAbort = undefined; }
+    if (!current()) { if(bytes instanceof Uint8Array){ bytes.fill(0); transient.delete(bytes); } return { kind: 'stale' }; }
     if (typeof bytes === 'string') { const job = { kind: 'rejected', code: bytes } as const; setJob(job); return job; }
     // A FileLike can advertise a smaller size than its returned buffer; samples have no size
     // metadata. Bound the actual byte count before making additional plaintext copies.
     if (bytes.byteLength > MAX_TERMS_REVIEW_BYTES) {
-      bytes.fill(0);
+      bytes.fill(0); transient.delete(bytes);
       const job = { kind: 'rejected', code: 'TOO_LARGE' } as const;
       setJob(job);
       return job;
     }
     const readBytes = bytes; bytes = bytes.slice();
-    if (source === 'local-draft') readBytes.fill(0); // This builder output is owned here, unlike an imported caller buffer.
+    if (source === 'local-draft' || source === 'file') { readBytes.fill(0); transient.delete(readBytes); } // Owned builder/bounded-import buffer; clear immediately.
     const original=bytes.slice(); transient.add(bytes); transient.add(original);
     setJob({ kind: 'busy', step: 'checking' });
     let result: TermsReviewResult;
@@ -258,11 +264,19 @@ export function createTradeReviewController(options: TradeReviewOptions): TradeR
       return loading;
     },
     importFile(file: FileLike) {
-      return run('file', async () => {
-        // Size is checked before any bytes are read.
-        if (!Number.isSafeInteger(file.size) || file.size < 0) return 'FILE_UNREADABLE';
-        if (file.size > MAX_TERMS_REVIEW_BYTES) return 'TOO_LARGE';
-        return new Uint8Array(await file.arrayBuffer());
+      return run('file', async signal => {
+        try {
+          return await runBoundedImport('terms-review', file, signal, async bytes => {
+            const copy = bytes.slice();
+            transient.add(copy);
+            return copy;
+          });
+        } catch (error) {
+          const code = localPolicyCode(error);
+          if (code === 'LOCAL_LIMIT_REACHED') return 'LOCAL_LIMIT_REACHED';
+          if (code === 'LIMIT_EXCEEDED') return 'TOO_LARGE';
+          return 'FILE_UNREADABLE';
+        }
       });
     },
     importSample(id: string) {
@@ -294,6 +308,7 @@ export function createTradeReviewController(options: TradeReviewOptions): TradeR
       if (snapshot.favorites.kind === 'busy') { retireFavorites(); favoriteFailure('UNKNOWN_OUTCOME'); }
       if (snapshot.job.kind !== 'busy') return;
       generation++;
+      jobAbort?.abort(); jobAbort = undefined;
       setJob({ kind: 'cancelled' });
     },
     remove(localId: string) {

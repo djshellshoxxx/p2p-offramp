@@ -24,6 +24,8 @@ export interface EvmPeerPortOptions {
   readonly vault: Pick<VaultService, 'read' | 'commit'> & VaultSessionAuthority;
   readonly session: VaultSession;
   readonly timeoutMs?: number;
+  /** Bound on the recorded block's age against the local clock (defaults to 900s for all non-local networks). */
+  readonly maxAnchorAgeSeconds?: number;
 }
 export interface EvmPeerPorts {
   readonly verifier: PeerAcceptanceVerifierPort;
@@ -32,7 +34,7 @@ export interface EvmPeerPorts {
 }
 const ZERO = `0x${'0'.repeat(40)}`;
 const UINT64_POS = /^[1-9][0-9]{0,19}$/, U64 = (1n << 64n) - 1n;
-const MAX_ANCHOR_AGE_SECONDS = 900n, MAX_ANCHOR_FUTURE_SECONDS = 300n;
+const DEFAULT_MAX_ANCHOR_AGE_SECONDS = 900, MAX_ANCHOR_FUTURE_SECONDS = 300n;
 const hexBytes = (value: string): Uint8Array => Uint8Array.from(value.slice(2).match(/../g) ?? [], pair => parseInt(pair, 16));
 const mapCore = (code: CoreErrorCode): PeerPortResult<never> => {
   const known: PeerAcceptanceCode = code === 'CONFLICT' ? 'CONFLICT' : code === 'LIMIT_EXCEEDED' ? 'LIMIT_EXCEEDED'
@@ -53,7 +55,15 @@ export function evmTermsFromReviewed(reviewed: PeerVerificationRequest['reviewed
 
 export function createEvmPeerAcceptancePorts(options: EvmPeerPortOptions): EvmPeerPorts {
   const { registry } = options;
-  const verifier = createPeerAcceptanceVerifier({ registry, request: options.request, ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }) });
+  const maxAnchorAge = options.maxAnchorAgeSeconds ?? DEFAULT_MAX_ANCHOR_AGE_SECONDS;
+  const maxAnchorAgeBig = Number.isSafeInteger(maxAnchorAge) && maxAnchorAge >= 1 && maxAnchorAge <= 86_400 ? BigInt(maxAnchorAge) : null;
+  if (maxAnchorAgeBig === null) throw new TypeError('Invalid peer verifier configuration.');
+  const verifier = createPeerAcceptanceVerifier({
+    registry,
+    request: options.request,
+    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    ...(options.maxAnchorAgeSeconds === undefined ? {} : { maxAnchorAgeSeconds: options.maxAnchorAgeSeconds }),
+  });
   const ledger = new CandidatePeerReplayLedger(options.vault, options.session);
   // One ledger operation at a time per vault session; results are never retried automatically.
   let tail: Promise<unknown> = Promise.resolve();
@@ -119,7 +129,7 @@ export function createEvmPeerAcceptancePorts(options: EvmPeerPortOptions): EvmPe
       if (!result.ok) return Object.freeze(result.reason === undefined ? { ok: false as const, code: fromVerifier(result.code) }
         : { ok: false as const, code: fromVerifier(result.code), reason: result.reason });
       const anchorTs = BigInt(result.value.anchor.timestamp), effective = BigInt(result.value.effectiveNotAfterSeconds);
-      if (anchorTs + MAX_ANCHOR_AGE_SECONDS < now) return Object.freeze({ ok: false as const, code: 'UNAVAILABLE' as const, reason: 'stale-block' });
+      if (anchorTs + maxAnchorAgeBig < now) return Object.freeze({ ok: false as const, code: 'UNAVAILABLE' as const, reason: 'stale-block' });
       if (anchorTs > now + MAX_ANCHOR_FUTURE_SECONDS) return Object.freeze({ ok: false as const, code: 'UNAVAILABLE' as const, reason: 'future-block' });
       if (anchorTs >= effective || now >= effective) return Object.freeze({ ok: false as const, code: 'EXPIRED' as const });
       return Object.freeze({ ok: true as const, value: result.value });

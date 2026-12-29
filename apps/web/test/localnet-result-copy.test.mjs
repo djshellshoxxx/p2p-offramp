@@ -24,6 +24,8 @@ const TABLE = {
   NEGOTIATION_STILL_OPEN: ['action', [/offer was withdrawn/i, /still open/i, /have not been told/i, /Private negotiations/, /Cancel negotiation/]],
   NEGOTIATION_PARTLY_OPEN: ['action', [/offer was withdrawn/i, /ended here/i, /did not confirm/i, /still open/i, /Private negotiations/, /Cancel negotiation/]],
   NEGOTIATION_END_NOT_SENT: ['action', [/still open/i, /nothing was sent/i, /not been told/i, /Private negotiations/, /again/i]],
+  STALE_BLOCK: ['action', [/local chain has no recent block/i, /refresh/i]],
+  WITHDRAWAL_UNAVAILABLE: ['action', [/deferred credit/i, /refresh/i]],
 };
 
 test('every mapped code has one specific notice with the tone and words a reader acts on', () => {

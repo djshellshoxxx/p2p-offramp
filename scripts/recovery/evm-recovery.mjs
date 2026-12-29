@@ -7,7 +7,7 @@ import { rpcClient } from '../sepolia/lib.mjs';
 
 export const RECOVERY_FORMAT = 'p2p-offramp/canonical-evm-recovery/v1';
 const HASH = /^0x[0-9a-f]{64}$/, DIGEST = /^[0-9a-f]{64}$/, ADDRESS = /^0x[0-9a-f]{40}$/;
-const ZERO = '0x'+'0'.repeat(40), codes = new WeakMap();
+const ZERO = '0x'+'0'.repeat(40), codes = new WeakMap(), NO_BINDING = Symbol('no-binding');
 // Verification also reads one header per block between a receipt and the finalized head, within the reader's own bound.
 const MAX_READS = 20, MAX_VERIFY_READS = MAX_READS + MAX_ANCESTOR_WALK;
 export class RecoveryError extends Error {
@@ -70,7 +70,7 @@ export async function loadArchivedRecoveryProfile(input) {
 }
 
 /** One bounded read-only session: a registered endpoint, one deadline and at most `maxReads` reads. `input` is a trade binding,
- * or null when the command names no trade. The reader decodes only the canonical layout for the pinned runtime. */
+ * or NO_BINDING when the command names no trade. The reader decodes only the canonical layout for the pinned runtime. */
 async function recoverySession({ profile, endpointId, request, signal }, input, maxReads, work) {
   let live;
   try {
@@ -82,10 +82,18 @@ async function recoverySession({ profile, endpointId, request, signal }, input, 
       if (performance.now() >= deadline) refuseRecovery('TIMEOUT');
     };
     guard();
-    const binding = input === null ? null : parseTradeBinding(input);
+    let binding = null;
+    if (input !== NO_BINDING) {
+      try { binding = parseTradeBinding(input); }
+      catch { return refuseRecovery('INVALID_INPUT'); }
+    }
     const selected = await loadArchivedRecoveryProfile(profile); guard();
     const { registry, network, deployment } = selected;
-    if (binding && (binding.chain !== 'evm' || !DIGEST.test(binding.tradeId) || binding.networkId !== selected.profile.networkId || binding.deploymentId !== selected.profile.deploymentId)) return refuseRecovery('WRONG_CHAIN');
+    if (binding) {
+      if (binding.chain !== 'evm') return refuseRecovery('WRONG_CHAIN');
+      if (!DIGEST.test(binding.tradeId)) return refuseRecovery('INVALID_INPUT');
+      if (binding.networkId !== selected.profile.networkId || binding.deploymentId !== selected.profile.deploymentId) return refuseRecovery('WRONG_CHAIN');
+    }
     const endpoint = network.endpoints.find(item => item.id === endpointId);
     if (!endpoint) return refuseRecovery('UNSUPPORTED_PROVIDER');
     const rpc = request ?? (({method,params}) => transport(method,params));
@@ -227,7 +235,7 @@ export async function verifyEvmWithdrawal(options) {
   try {
     const hash = text(options.hash,HASH), recipient = text(options.recipient,ADDRESS), token = text(options.token,ADDRESS);
     if (recipient === ZERO) return refuseRecovery('INVALID_INPUT');
-    return await recoverySession(options, null, MAX_VERIFY_READS, async ({ network, deployment, live, guard, readSignal }) => {
+    return await recoverySession(options, NO_BINDING, MAX_VERIFY_READS, async ({ network, deployment, live, guard, readSignal }) => {
       const result = await live.withdrawal({ networkId:network.id, deploymentId:deployment.id, hash, recipient, token }, readSignal); guard();
       const proof = unwrap(result);
       return Object.freeze({ kind:'withdrawal', scope:proof.scope, networkId:network.id, deploymentId:deployment.id,

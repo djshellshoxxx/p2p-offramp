@@ -136,3 +136,43 @@ test('service: no default StorageManager in this runtime means unsupported, not 
   value(await vault.create(pass)); await flush();
   assert.deepEqual(vault.storagePersistence(), none);
 });
+
+test('checkStoragePersistence reads persisted() without ever requesting persist()', async () => {
+  assert.equal(typeof persistence.checkStoragePersistence, 'function');
+  const granted = manager({ persisted: true, persist: true });
+  assert.deepEqual(await persistence.checkStoragePersistence(granted), { supported: true, persisted: true });
+  assert.equal(granted.calls.persisted, 1);
+  assert.equal(granted.calls.persist, 0);
+
+  const denied = manager({ persisted: false, persist: true });
+  assert.deepEqual(await persistence.checkStoragePersistence(denied), { supported: true, persisted: false });
+  assert.equal(denied.calls.persisted, 1);
+  assert.equal(denied.calls.persist, 0);
+
+  const workerPersisted = { persisted: async () => true };
+  assert.deepEqual(await persistence.checkStoragePersistence(workerPersisted), { supported: false, persisted: true });
+  const workerNotPersisted = { persisted: async () => false };
+  assert.deepEqual(await persistence.checkStoragePersistence(workerNotPersisted), none);
+  const throwingPersisted = { persisted: async () => { throw new Error('boom'); }, persist: async () => true };
+  assert.deepEqual(await persistence.checkStoragePersistence(throwingPersisted), { supported: true, persisted: false });
+  const hostile = new Proxy({}, { get() { throw new Error('trap'); } });
+  assert.deepEqual(await persistence.checkStoragePersistence(hostile), none);
+  assert.equal(Object.isFrozen(await persistence.checkStoragePersistence(granted)), true);
+});
+
+test('service: Worker-like StorageManager (persisted() only, no persist()) never fails and reports persisted state honestly', async () => {
+  let originPersisted = false;
+  let persistedCalls = 0;
+  const workerStorage = { persisted: async () => { persistedCalls++; return originPersisted; } };
+  const { vault } = vaultWith(workerStorage);
+  const session = value(await vault.create(pass)); await flush();
+  assert.deepEqual(vault.storagePersistence(), { supported: false, persisted: false });
+  assert.equal(persistedCalls, 1);
+  // Window runtime subsequently grants persistent storage; next unlock reflects it without needing Worker persist().
+  originPersisted = true;
+  vault.lock(session.sessionId);
+  value(await vault.unlock(session.profileId, pass)); await flush();
+  assert.deepEqual(vault.storagePersistence(), { supported: false, persisted: true });
+  assert.equal(persistedCalls, 2);
+});
+

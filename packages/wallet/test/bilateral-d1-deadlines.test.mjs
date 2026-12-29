@@ -441,6 +441,33 @@ test('L03-4: evm-peer-port refuses expired, beyond-horizon, unfundable, and over
     // Matching acceptBeforeSeconds succeeds cleanly for the buyer role.
     const admittedBuyer = await ports.replay.admit(okBuyerRes.value, validScope);
     assert.equal(admittedBuyer.ok, true, JSON.stringify(admittedBuyer));
+
+    // 9) Optional maxAnchorAgeSeconds allows longer localnet anchor age while keeping 900s default and rejecting out-of-range values.
+    for (const invalidAge of [0, -1, 1.5, 86_401, Number.NaN]) {
+      assert.throws(() => createEvmPeerAcceptancePorts({ registry: portRegistry, request, vault, session, maxAnchorAgeSeconds: invalidAge }), TypeError);
+    }
+    const localnetPorts = createEvmPeerAcceptancePorts({ registry: portRegistry, request, vault, session, maxAnchorAgeSeconds: 3600 });
+    try {
+      blockTimestamp = NOW - 1800;
+      const idleLocalRes = await localnetPorts.verifier.verify({
+        reviewed: baseReviewed, termsHash: evmTermsHash(domain, baseTerms), role: 'seller',
+        signerMessagingKey: sellerMsgKey, counterpartyMessagingKey: buyerMsgKey,
+        nowSeconds: NOW, envelopeExpiresAtSeconds: NOW + 600, acceptance: wire1,
+      });
+      assert.equal(idleLocalRes.ok, true, JSON.stringify(idleLocalRes));
+
+      blockTimestamp = NOW - 3601;
+      const tooOldLocalRes = await localnetPorts.verifier.verify({
+        reviewed: baseReviewed, termsHash: evmTermsHash(domain, baseTerms), role: 'seller',
+        signerMessagingKey: sellerMsgKey, counterpartyMessagingKey: buyerMsgKey,
+        nowSeconds: NOW, envelopeExpiresAtSeconds: NOW + 600, acceptance: wire1,
+      });
+      assert.equal(tooOldLocalRes.ok, false);
+      assert.equal(tooOldLocalRes.code, 'UNAVAILABLE');
+      assert.equal(tooOldLocalRes.reason, 'stale-block');
+    } finally {
+      localnetPorts.dispose();
+    }
   } finally {
     ports.dispose();
     vault.dispose();

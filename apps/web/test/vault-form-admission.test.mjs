@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm';
 import { setImmediate as turn } from 'node:timers/promises';
 import { transformWithOxc } from 'vite';
 import { startAppServices, MAX_BACKUP_BYTES, MAX_VAULT_PROFILES } from '../src/app-services.ts';
+import { localPolicyCode, runBoundedImport } from '../src/content-policy/local-policy.ts';
 import { canonicalEnvelopeBytes, encodeBackup } from '../../../packages/schemas/index.ts';
 import { messages as m } from '../src/ui/messages.ts';
 import { errorMessage, isProfileId } from '../src/ui/routes.ts';
@@ -100,7 +101,7 @@ async function mounted(t, name, { holdReads = false } = {}) {
     attempts.push({ operation, signal: args.at(-1), promise });
     return promise;
   };
-  const context = { m, errorMessage, isProfileId, MAX_BACKUP_BYTES, MAX_VAULT_PROFILES, AbortController, Blob, Uint8Array, setTimeout,
+  const context = { m, errorMessage, isProfileId, MAX_BACKUP_BYTES, MAX_VAULT_PROFILES, AbortController, Blob, Uint8Array, setTimeout, localPolicyCode, runBoundedImport,
     document: { body: { append() {} }, createElement(tag) { assert.equal(tag, 'a'); return {
       click() { downloads.push({ name: this.download, url: this.href }); }, remove() {},
     }; } },

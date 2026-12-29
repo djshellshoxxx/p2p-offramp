@@ -96,7 +96,7 @@ export function parseLocalnetCommand(input: unknown): LocalnetCommand {
     const raw = fields(input, ['type', 'sessionId', 'rumorId']);
     return { type, sessionId: string(raw.sessionId, 300), rumorId: string(raw.rumorId, 64, /^[0-9a-f]{64}$/) };
   }
-  if (type === 'receipt.check') {
+  if (type === 'receipt.check' || type === 'withdrawal.check') {
     const raw = fields(input, ['type', 'tradeId', 'hash']);
     return { type, tradeId: string(raw.tradeId, 64, /^[0-9a-f]{64}$/), hash: string(raw.hash, 66, /^0x[0-9a-f]{64}$/) };
   }
@@ -131,6 +131,10 @@ export function parseLocalnetCommand(input: unknown): LocalnetCommand {
         ...(raw.escrowForSeconds === undefined ? {} : { escrowForSeconds: integer(raw.escrowForSeconds, 2100, 604800) }) };
     }
     if (action === 'accept') return { type, action, sessionId: string(fields(input, ['type', 'action', 'sessionId']).sessionId, 300) };
+    if (action === 'withdraw') {
+      const raw = fields(input, ['type', 'action', 'tradeId']);
+      return { type, action, tradeId: string(raw.tradeId, 64, /^[0-9a-f]{64}$/) };
+    }
     if (action === 'approve' || action === 'fund' || action === 'release' || action === 'refund') {
       const raw = fields(input, ['type', 'action', 'tradeId'], ['fiatReceiptConfirmed']);
       if (raw.fiatReceiptConfirmed !== undefined && typeof raw.fiatReceiptConfirmed !== 'boolean') return fail();

@@ -2,7 +2,7 @@
 import type { BackupVerificationReceipt } from '../../../../packages/schemas/index.ts';
 import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
 
-export type LocalnetAction = 'offer' | 'accept' | 'approve' | 'fund' | 'release' | 'refund';
+export type LocalnetAction = 'offer' | 'accept' | 'approve' | 'fund' | 'release' | 'refund' | 'withdraw';
 export interface ManualRiskDisclosure {
   readonly termsHash: string; readonly role: 'seller' | 'buyer'; readonly disclosureVersion: 'manual-v1';
 }
@@ -27,6 +27,7 @@ export type LocalnetCommand =
   /** Republishes the identical, already signed envelope of one unacknowledged message. Never signs, rebuilds or repeats itself. */
   | { readonly type: 'delivery.retry'; readonly sessionId: string; readonly rumorId: string }
   | { readonly type: 'receipt.check'; readonly tradeId: string; readonly hash: string }
+  | { readonly type: 'withdrawal.check'; readonly tradeId: string; readonly hash: string }
   | { readonly type: 'approval.recover'; readonly tradeId: string; readonly intentId: string; readonly hash: string }
   | { readonly type: 'trade.resume'; readonly tradeId: string }
   | { readonly type: 'payment.check'; readonly tradeId: string }
@@ -35,7 +36,7 @@ export type LocalnetCommand =
   | { readonly type: 'review.prepare'; readonly action: 'offer'; readonly sessionId: string; readonly fiatMinorUnits: string;
       readonly fiatScale: number; readonly paymentInstructions: string; readonly acceptForSeconds?: number; readonly escrowForSeconds?: number }
   | { readonly type: 'review.prepare'; readonly action: 'accept'; readonly sessionId: string }
-  | { readonly type: 'review.prepare'; readonly action: 'approve' | 'fund' | 'release' | 'refund'; readonly tradeId: string;
+  | { readonly type: 'review.prepare'; readonly action: 'approve' | 'fund' | 'release' | 'refund' | 'withdraw'; readonly tradeId: string;
       /** Required only for release: the seller explicitly checked their bank account. Never inferred from chat. */
       readonly fiatReceiptConfirmed?: boolean }
   | { readonly type: 'review.confirm'; readonly reviewId: string; readonly manualRisk?: ManualRiskAcknowledgement }
@@ -79,6 +80,12 @@ export interface LocalnetSettlement {
   readonly hash: string; readonly payer: string; readonly feeWei: string; readonly block: string; readonly blockHash: string;
   readonly aggregateCredit: string; readonly observedBlock: string; readonly observedHash: string;
 }
+/** Independently verified `Withdrawn(recipient, caller, token, amount)` receipt for a deferred payout bucket. */
+export interface LocalnetWithdrawalReceipt {
+  readonly recipient: string; readonly caller: string; readonly asset: string; readonly withdrawnAmount: string;
+  readonly withdrawalBlock: string; readonly withdrawalTxHash: string; readonly executionGasFeeWei: string;
+  readonly finality: 'pending' | 'confirmed' | 'finalized';
+}
 /** The escrow's `pendingWithdrawals` for this recipient and asset, across every trade of the deployment. Never one trade's payout. */
 export interface LocalnetRecipientCredit {
   readonly recipient: string; readonly assetId: string; readonly amountBaseUnits: string; readonly observedBlock: string;
@@ -92,6 +99,10 @@ export interface LocalnetTradeView {
   readonly settlement: LocalnetSettlement | null;
   /** Display only, for a finalized release or refund. `unavailable`: the read failed, so the credit is unknown and never zero. */
   readonly recipientCredit: LocalnetRecipientCredit | 'unavailable' | null;
+  /** Verified `Withdrawn` receipt for this trade's fixed recipient and asset, if verified from a finalized withdraw intent or explicit check. */
+  readonly withdrawalReceipt?: LocalnetWithdrawalReceipt | null;
+  /** Earlier finalized aggregate `pendingWithdrawals` observation for this recipient/asset before a later change, if observed. */
+  readonly priorCreditOf?: string | null;
   readonly id: string; readonly sessionId: string | null; readonly role: 'seller' | 'buyer'; readonly restored: boolean;
   readonly seller: string; readonly buyer: string; readonly assetId: string; readonly amountBaseUnits: string;
   readonly fiatCurrency: string; readonly fiatMinorUnits: string; readonly fiatScale: number;
@@ -121,6 +132,7 @@ export interface LocalnetTradeView {
     readonly balanceBaseUnits: string; readonly settled: boolean; readonly nextAmountBaseUnits: string | null } | null;
   readonly tokenReadError: boolean;
   readonly canApprove: boolean; readonly canFund: boolean; readonly canRelease: boolean; readonly canRefund: boolean;
+  readonly canWithdraw?: boolean;
 }
 /** A saved trade this build cannot act on. Read-only: no command accepts it, and it holds no payment instructions. */
 export interface LocalnetQuarantinedTrade {

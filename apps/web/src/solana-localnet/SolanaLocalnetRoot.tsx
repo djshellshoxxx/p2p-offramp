@@ -70,6 +70,7 @@ const FAILURES: Readonly<Record<string, FailureCopy>> = {
   MANUAL_RISK_REQUIRED: said('action', 'Acknowledge the settlement risks for these terms before connecting a wallet.'),
   UNFUNDABLE_WINDOW: said('action', 'These time limits cannot be funded. Allow more time to fund, and keep escrow expiry between 30 minutes plus the submit margin and 7 days.'),
   UNSAFE_PAYMENT_TEXT: said('action', 'The payment instructions contain hidden or control characters. Type them again as plain text.'),
+  TRADE_NOT_ARCHIVABLE: said('action', 'This record cannot be archived yet, and nothing was deleted. A trade must be released or refunded and paid out, or a proposal must stay unfunded past its acceptance deadline on chain, with no unsettled transaction. Refresh finalized state and check again.'),
 };
 /** Payout refusals from the recipient check. The app never sent the payout, before or after the wallet signed. */
 const PAYOUT_REFUSALS: Readonly<Record<string, FailureCopy>> = {
@@ -272,6 +273,9 @@ function solanaProposalFundState(proposal: SolanaFundingProposalView): SolanaFun
 }
 /** Display-only fund-state summary for a tracked escrow. Never grants, gates or changes any action. */
 function solanaTradeFundState(trade: SolanaTradeView): SolanaFundBadge {
+  if (trade.bindingStatus === 'configuration-mismatch') {
+    return { state: 'unresolved', label: 'Unresolved', note: 'Saved recovery document does not match the active local validator configuration. Chain actions are disabled; public recovery export remains available.' };
+  }
   if (trade.state === 'released' && trade.paidOut) {
     return { state: 'released', label: 'Released', note: 'Finalized state shows the escrow is released and paid out to the fixed recipient.' };
   }
@@ -322,6 +326,7 @@ export function SolanaLocalnetRoot() {
   const [draft, setDraft] = useState(EMPTY_DRAFT), [composed, setComposed] = useState<ComposedSolanaProposal | null>(null);
   const walletScope = useRef<string | null>(null);
   const [riskChecks, setRiskChecks] = useState<Record<string, boolean>>({});
+  const [archiveChecks, setArchiveChecks] = useState<Record<string, boolean>>({});
   const [received, setReceived] = useState<Record<string, boolean>>({}), [topUp, setTopUp] = useState<Record<string, string>>({});
   const [copyFeedback, setCopyFeedback] = useState<SolanaCopyFeedback | null>(null);
   const busy = pending || snapshot?.phase === 'working', open = !!snapshot?.profileId;
@@ -330,7 +335,7 @@ export function SolanaLocalnetRoot() {
   const clearPrivate = () => {
     inputEpoch.current++; backupBytes.current?.fill(0); backupBytes.current = null;
     if (backupInput.current) backupInput.current.value = '';
-    setPassphrase(''); setCreatePass(''); setCreateConfirm(''); setSourcePass(''); setNewPass(''); setRiskChecks({}); setReceived({}); setProposal(''); setDraft(EMPTY_DRAFT); setComposed(null); setRecovery(''); setRole('seller'); setBackup(null); setTopUp({}); setCopyFeedback(null);
+    setPassphrase(''); setCreatePass(''); setCreateConfirm(''); setSourcePass(''); setNewPass(''); setRiskChecks({}); setArchiveChecks({}); setReceived({}); setProposal(''); setDraft(EMPTY_DRAFT); setComposed(null); setRecovery(''); setRole('seller'); setBackup(null); setTopUp({}); setCopyFeedback(null);
   };
   async function copyWithFallback(scope: string, label: string, value: string) {
     const clip = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
@@ -536,6 +541,30 @@ export function SolanaLocalnetRoot() {
       </div>}
     </div>;
   }
+  function archiveControl(kind: 'proposal' | 'trade', targetId: string, capacity: SolanaSnapshot['tradeCapacity']) {
+    const key = kind + ':' + targetId;
+    const checked = archiveChecks[key] === true;
+    const disabled = blocked || !!snapshot?.review;
+    return <details data-testid={`archive-${kind}`} data-archive-target={targetId}>
+      <summary>{kind === 'proposal' ? 'Archive expired proposal' : 'Archive paid-out trade'}</summary>
+      <p>{`Archiving permanently removes this ${kind === 'proposal' ? 'unfunded proposal' : 'settled recovery record and any paired proposal'} from this profile and frees one slot (${capacity.used} of ${capacity.limit} used). It cannot be undone, opens no wallet prompt and moves no funds.`}</p>
+      <p>Export an encrypted backup first if you may need this record later. Encrypted transaction journal records stay in the profile.</p>
+      <label className="solana-check">
+        <input type="checkbox" autoComplete="off" checked={checked} disabled={disabled}
+          onChange={event => setArchiveChecks({ ...archiveChecks, [key]: event.target.checked })} />
+        I understand that this profile will permanently remove this {kind === 'proposal' ? 'proposal' : 'trade'} record.
+      </label>
+      <div className="solana-actions">
+        <button disabled={disabled || !checked} onClick={() => {
+          if (pendingRequest.current || !checked) return;
+          setArchiveChecks(prev => ({ ...prev, [key]: false }));
+          void request(kind === 'proposal'
+            ? { type: 'funding.proposal.archive', proposalId: targetId, confirmed: true }
+            : { type: 'recovery.archive', tradeId: targetId, confirmed: true });
+        }}>{kind === 'proposal' ? 'Archive proposal permanently' : 'Archive trade permanently'}</button>
+      </div>
+    </details>;
+  }
   return <main className="solana-recovery" aria-busy={busy} data-release-enabled="0" data-profile-id={snapshot?.profileId ?? ''}
     data-watch-only={watchOnly ? 'true' : undefined}
     data-phase={snapshot?.phase ?? 'locked'} data-wallet-account={snapshot?.wallet?.address ?? ''} data-wallet-trade={snapshot?.wallet?.tradeId ?? ''}>
@@ -686,6 +715,7 @@ export function SolanaLocalnetRoot() {
             onClick={() => void request({ type: 'funding.prepare', proposalId: proposal.id, rebuildOf: intent.identity ?? intent.id })}>Review new funding after this definitive drop</button>}
         {!proposal.recoveryRetained && intentDiagnostic(proposal.intentDiagnostics, intent, watchOnly)}
       </li>)}</ul>
+      {!watchOnly && proposal.canArchive === true && archiveControl('proposal', proposal.id, snapshot.tradeCapacity)}
     </section>; })}
     {open && <section><h2>Import the original recovery document</h2>
       <div className="solana-field"><label htmlFor="solana-recovery-json">Recovery JSON</label><textarea id="solana-recovery-json" rows={5} value={recovery} maxLength={16384} onChange={e => setRecovery(e.target.value)} /></div>
@@ -693,9 +723,10 @@ export function SolanaLocalnetRoot() {
       <button disabled={blocked || !recovery} onClick={() => void request({ type: 'recovery.import', text: recovery, role })}>Verify and save recovery document</button>
       <p>The document must name this local validator and the original immutable program. The escrow must already be funded.</p>
     </section>}
-    {snapshot?.trades.map(trade => { const fundBadge = solanaTradeFundState(trade), copyScope = `trade:${trade.id}`; return <section key={trade.id} data-trade-id={trade.id} data-chain-state={trade.state} data-paid-out={String(trade.paidOut)}>
+    {snapshot?.trades.map(trade => { const mismatch = trade.bindingStatus === 'configuration-mismatch', fundBadge = solanaTradeFundState(trade), copyScope = `trade:${trade.id}`; return <section key={trade.id} data-trade-id={trade.id} data-binding-status={trade.bindingStatus ?? 'available'} data-chain-state={trade.state} data-paid-out={String(trade.paidOut)}>
       <h2>Escrow settlement</h2>
       <p data-testid="solana-fund-status" data-fund-state={fundBadge.state}><strong>Fund status: {fundBadge.label}</strong>. {fundBadge.note}</p>
+      {mismatch && <p data-testid="trade-config-mismatch">Saved with a different local validator configuration (network, program or asset pin mismatch). Chain and wallet actions are disabled in this read-only view; you can still export the public recovery JSON below.</p>}
       <dl><dt>Local network</dt><dd>{trade.networkId}</dd><dt>Network genesis</dt><dd>{trade.genesisHash}</dd>
         <dt>Wallet chain</dt><dd>{trade.walletChain}</dd><dt>Escrow</dt><dd>{trade.escrow}</dd><dt>Terms SHA-256</dt><dd>{trade.id}</dd><dt>Principal</dt><dd>{trade.amountBaseUnits} lamports</dd>
         <dt>Seller</dt><dd>{trade.seller}</dd><dt>Buyer</dt><dd>{trade.buyer}</dd><dt>Finalized state</dt><dd>{trade.state}{trade.paidOut ? ' · paid out' : ''}</dd>
@@ -706,32 +737,33 @@ export function SolanaLocalnetRoot() {
       </div>
       {copyFeedback?.scope === copyScope && <p role="status" data-testid="solana-copy-status" data-copy-status={copyFeedback.status}>
         {copyFeedback.status === 'copied' ? `Copied ${copyFeedback.label}: ` : `Clipboard unavailable. Copy ${copyFeedback.label} manually: `}<code>{copyFeedback.value}</code></p>}
-      <ul data-testid="deadline-notes">{deadlineNotes(trade).map(note => <li key={note}>{note}</li>)}</ul>
+      {!mismatch && <ul data-testid="deadline-notes">{deadlineNotes(trade).map(note => <li key={note}>{note}</li>)}</ul>}
       {trade.restored && <p>Recovered into this fresh profile. Original transaction provenance is preserved.</p>}
       <button disabled={blocked} onClick={() => void request({ type: 'recovery.export', tradeId: trade.id })}>Export public recovery JSON</button>
       <p>Public file: original trade terms, wallet addresses and deployment identity. Keep an encrypted backup for your private profile and transaction journal.</p>
-      {manualRisk(trade.id, trade.role, trade.manualRiskAcknowledged)}
-      {watchOnly && <h3>Exits at the last finalized check</h3>}
-      {!watchOnly && <>
+      {!mismatch && manualRisk(trade.id, trade.role, trade.manualRiskAcknowledged)}
+      {!mismatch && watchOnly && <h3>Exits at the last finalized check</h3>}
+      {!mismatch && !watchOnly && <>
       <button disabled={blocked || !trade.manualRiskAcknowledged} onClick={() => void request({ type: 'wallet.connect', tradeId: trade.id })}>Connect {trade.role} wallet</button>
       {trade.role === 'seller' && <label className="solana-check"><input type="checkbox" disabled={blocked || !trade.manualRiskAcknowledged || snapshot.wallet?.tradeId !== trade.id} checked={received[trade.id] === true} onChange={e => setReceived({ ...received, [trade.id]: e.target.checked })} />I checked my bank account and received the agreed fiat payment.</label>}
       <div className="solana-actions"><button {...describedBy(trade, 'release')} disabled={blocked || !trade.manualRiskAcknowledged || !trade.canRelease || !received[trade.id]} onClick={() => void prepare(trade, 'release')}>Review release</button>
         <button {...describedBy(trade, 'refund')} disabled={blocked || !trade.manualRiskAcknowledged || !trade.canRefund} onClick={() => void prepare(trade, 'refund')}>Review refund</button>
         <button {...describedBy(trade, 'payout')} disabled={blocked || !trade.manualRiskAcknowledged || !trade.canPayout} onClick={() => void prepare(trade, 'payout')}>Review separate payout</button></div>
       </>}
-      {trade.exitReasons && <ul data-testid="exit-notes">{(['release', 'refund', 'payout'] as const).map(exit => <li key={exit} id={exitNoteId(trade, exit)} data-exit={exit} data-exit-reason={trade.exitReasons[exit]}>
+      {!mismatch && trade.exitReasons && <ul data-testid="exit-notes">{(['release', 'refund', 'payout'] as const).map(exit => <li key={exit} id={exitNoteId(trade, exit)} data-exit={exit} data-exit-reason={trade.exitReasons[exit]}>
         {watchOnly && watchExitState(exit, trade)}{(watchOnly ? watchExitNote : exitNote)(exit, trade.exitReasons[exit], trade)}{' '}{!watchOnly && localBlock(exit, trade, snapshot.wallet?.tradeId === trade.id, received[trade.id] === true)}</li>)}</ul>}
-      {!watchOnly && trade.rentTopUpLamports !== null && <label>Maximum rent top-up (lamports; required: {trade.rentTopUpLamports})<input value={topUp[trade.id] ?? '0'} inputMode="numeric" onChange={e => setTopUp({ ...topUp, [trade.id]: e.target.value })} /></label>}
-      {trade.payoutBlockedBy.length > 0 && <p>Payout condition: {trade.payoutBlockedBy.join(', ')}</p>}
-      {trade.payoutRecipientBlock && <p data-payout-recipient-block={trade.payoutRecipientBlock.reason}>No payout was sent. The SOL is still in escrow for the fixed recipient <code>{trade.payoutRecipientBlock.recipient}</code>. {trade.payoutRecipientBlock.reason === 'recipient-executable'
+      {!mismatch && !watchOnly && trade.rentTopUpLamports !== null && <label>Maximum rent top-up (lamports; required: {trade.rentTopUpLamports})<input value={topUp[trade.id] ?? '0'} inputMode="numeric" onChange={e => setTopUp({ ...topUp, [trade.id]: e.target.value })} /></label>}
+      {!mismatch && trade.payoutBlockedBy.length > 0 && <p>Payout condition: {trade.payoutBlockedBy.join(', ')}</p>}
+      {!mismatch && trade.payoutRecipientBlock && <p data-payout-recipient-block={trade.payoutRecipientBlock.reason}>No payout was sent. The SOL is still in escrow for the fixed recipient <code>{trade.payoutRecipientBlock.recipient}</code>. {trade.payoutRecipientBlock.reason === 'recipient-executable'
         ? 'That address is a program account, so this payout cannot be delivered to it.'
         : `With this principal that wallet would still be ${trade.payoutRecipientBlock.shortfallLamports} lamports below the ${trade.payoutRecipientBlock.rentExemptMinimum} lamports the network requires it to hold. Once its own balance is at least ${trade.payoutRecipientBlock.rentExemptMinimum} lamports, review the payout again.`}</p>}
-      {journal(trade.id, trade.journalVersion)}
-      <ul>{trade.intents.map(intent => <li key={intent.id}>{intent.action}: {intent.state} {intent.signature && <code>{intent.signature}</code>}
+      {!mismatch && journal(trade.id, trade.journalVersion)}
+      {!mismatch && <ul>{trade.intents.map(intent => <li key={intent.id}>{intent.action}: {intent.state} {intent.signature && <code>{intent.signature}</code>}
         {intent.signature && <button type="button" onClick={() => void copyWithFallback(copyScope, 'transaction signature', intent.signature!)}>Copy signature</button>}
         {intentDiagnostic(trade.intentDiagnostics, intent, watchOnly)}
         {!watchOnly && intent.canRebuild === true && intent.state === 'dropped' && ['release', 'refund', 'payout'].includes(intent.action) && <button disabled={blocked || !trade.manualRiskAcknowledged || (intent.action === 'release' && !received[trade.id])}
-          onClick={() => void prepare(trade, intent.action as RecoveryAction, intent.identity ?? intent.id)}>Review a new {intent.action} after this definitive drop</button>}</li>)}</ul>
+          onClick={() => void prepare(trade, intent.action as RecoveryAction, intent.identity ?? intent.id)}>Review a new {intent.action} after this definitive drop</button>}</li>)}</ul>}
+      {!watchOnly && !mismatch && trade.canArchive === true && archiveControl('trade', trade.id, snapshot.tradeCapacity)}
     </section>; })}
     {!watchOnly && snapshot?.review && <section aria-labelledby="solana-review-title" data-review-id={snapshot.review.id}><h2 id="solana-review-title">Review this exact transaction</h2>
       <dl>{snapshot.review.fields.map(field => <div key={field.label}><dt>{field.label}</dt><dd>{field.value}</dd></div>)}</dl>
