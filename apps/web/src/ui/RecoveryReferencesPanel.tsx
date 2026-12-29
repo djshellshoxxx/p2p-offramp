@@ -1,9 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentType } from 'react';
 import { MAX_RECOVERY_REFERENCE_EXPORT_BYTES, type RuntimeRecoveryReferences } from '../../../../packages/schemas/index.ts';
 import type { AppServices, RuntimeErrorCode } from '../app-services.ts';
 import { errorMessage } from './routes.ts';
 import { recoveryReferenceMessages as m } from './recovery-reference-messages.ts';
-import { OfflineRecoveryVerifierPanel } from './OfflineRecoveryVerifierPanel.tsx';
 const noSubscribe = () => () => {}, noScope = () => 0, locked = Object.freeze({ state: 'locked' as const }), lockedSnapshot = () => locked;
 const copyMessages = Object.freeze({
   button: 'Copy previewed JSON',
@@ -16,7 +15,10 @@ function download(bytes: Uint8Array) {
   try { anchor.href = url; anchor.download = 'p2p-private-recovery-references.json'; document.body.append(anchor); anchor.click(); }
   finally { anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
 }
-export function RecoveryReferencesPanel({ services }: { readonly services: AppServices | null }) {
+export function RecoveryReferencesPanel({ services, VerifierPanel = null }: {
+  readonly services: AppServices | null;
+  readonly VerifierPanel?: ComponentType<{ readonly defaultOpen?: boolean }> | null;
+}) {
   const status = useSyncExternalStore(services?.subscribe ?? noSubscribe, services?.getSnapshot ?? lockedSnapshot, lockedSnapshot);
   const scope = useSyncExternalStore(services?.subscribe ?? noSubscribe, services?.selectionScope ?? noScope, noScope);
   const [loaded, setLoaded] = useState<{ readonly scope: number; readonly value: RuntimeRecoveryReferences } | null>(null);
@@ -149,5 +151,5 @@ export function RecoveryReferencesPanel({ services }: { readonly services: AppSe
       </section> : null}
     </> : null}
   </section>
-  {typeof OfflineRecoveryVerifierPanel === 'function' ? <OfflineRecoveryVerifierPanel defaultOpen={status.state === 'unlocked'} /> : null}</>;
+  {typeof VerifierPanel === 'function' ? <VerifierPanel defaultOpen={status.state === 'unlocked'} /> : null}</>;
 }

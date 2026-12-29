@@ -34,13 +34,15 @@ export interface AppProps {
   readonly diagnostics?: Diagnostics | null;
   /** Optional trusted composition only; the default entry supplies no updater. */
   readonly updates?: AssetUpdateController | null;
+  /** Optional non-default composition only; the default offline build excludes release-manifest verifier modules. */
+  readonly recoveryVerifier?: import('react').ComponentType<{ readonly defaultOpen?: boolean }> | null;
   /** Display-only hosting address derived from the actual main entry, never the current route. */
   readonly appLink?: string | null;
   /** Local API presence only; actual runtime initialization remains authoritative. */
   readonly startupCapabilities?: StartupCapabilitySnapshot | null;
 }
 
-export function App({ services, starting = false, startupError, trade = null, diagnostics = null, privacyEndpoints = null, updates = null, appLink = null, startupCapabilities = null }: AppProps) {
+export function App({ services, starting = false, startupError, trade = null, diagnostics = null, privacyEndpoints = null, updates = null, recoveryVerifier = null, appLink = null, startupCapabilities = null }: AppProps) {
   const tradeSnapshot = useTradeReview(trade);
   const [drafts, setDrafts] = useState<TradeDraftController | null>(null);
   useEffect(() => {
@@ -136,7 +138,7 @@ export function App({ services, starting = false, startupError, trade = null, di
         {pending ? <p role="status">{pending === 'lock' ? m.locking : m.refreshing}</p> : null}
         {notice ? <p className="notice error" role="alert">{errorMessage(notice)}</p> : null}
         {route.page === 'home' ? <Home services={services} unlocked={current.state === 'unlocked'} restoredProfileId={restoredProfileId} onSelectionConsumed={() => setRestoredProfileId('')} /> :
-          route.page === 'recovery' ? <><Recovery services={services} onOpenRestored={id => {
+          route.page === 'recovery' ? <><Recovery services={services} recoveryVerifier={recoveryVerifier} onOpenRestored={id => {
             if (!isProfileId(id)) return;
             setRestoredProfileId(id); window.location.hash = '#/home';
           }} /><QrPanel services={services} trade={trade} scope={scope} /></> : route.page === 'settings' ? <Settings endpoints={privacyEndpoints} diagnostics={diagnostics} services={services} scope={scope} updates={updates} appLink={appLink} /> :

@@ -474,7 +474,12 @@ test('OfflineRecoveryVerifierPanel and RecoveryReferencesPanel render cleanly wi
     assert.ok(standaloneText.includes(v.payloadLabel));
     assert.doesNotMatch(standalone, /\sstyle=/);
 
-    const lockedCombined = renderToStaticMarkup(createElement(RecoveryReferencesPanel, { services: null }));
+    const defaultLocked = renderToStaticMarkup(createElement(RecoveryReferencesPanel, { services: null }));
+    const defaultLockedText = decode(defaultLocked);
+    assert.equal(defaultLockedText.includes(v.title), false, 'default RecoveryReferencesPanel excludes release-manifest verifier unless composed');
+    assert.doesNotMatch(defaultLocked, /<button|<input|<textarea/);
+
+    const lockedCombined = renderToStaticMarkup(createElement(RecoveryReferencesPanel, { services: null, VerifierPanel: OfflineRecoveryVerifierPanel }));
     const lockedText = decode(lockedCombined);
     assert.ok(lockedText.includes(v.title));
     assert.ok(lockedText.includes(v.toggleSummary));
@@ -488,8 +493,8 @@ test('OfflineRecoveryVerifierPanel and RecoveryReferencesPanel render cleanly wi
       listRecoveryReferences: async () => ({ ok: false, error: { code: 'UNAVAILABLE', messageKey: 'runtime.error.unavailable' } }),
     };
     // RecoveryReferencesPanel passes lockedSnapshot as useSyncExternalStore's server snapshot,
-    // so SSR keeps private controls hidden while exposing the offline verifier disclosure summary.
-    const ssrCombined = renderToStaticMarkup(createElement(RecoveryReferencesPanel, { services: unlockedServices }));
+    // so SSR keeps private controls hidden while exposing the composed offline verifier disclosure summary.
+    const ssrCombined = renderToStaticMarkup(createElement(RecoveryReferencesPanel, { services: unlockedServices, VerifierPanel: OfflineRecoveryVerifierPanel }));
     const ssrText = decode(ssrCombined);
     assert.ok(ssrText.includes(v.title));
     assert.ok(ssrText.includes(v.toggleSummary));

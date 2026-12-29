@@ -68,7 +68,11 @@ export function Home({ services, unlocked, restoredProfileId, onSelectionConsume
   </>;
 }
 
-export function Recovery({ services, onOpenRestored }: { readonly services: AppServices | null; readonly onOpenRestored: (profileId: string) => void }) {
+export function Recovery({ services, onOpenRestored, recoveryVerifier = null }: {
+  readonly services: AppServices | null;
+  readonly onOpenRestored: (profileId: string) => void;
+  readonly recoveryVerifier?: import('react').ComponentType<{ readonly defaultOpen?: boolean }> | null;
+}) {
   const [inventoryVersion, setInventoryVersion] = useState(0);
   return <>
     <p className="lead">{m.recoveryIntro}</p>
@@ -86,7 +90,7 @@ export function Recovery({ services, onOpenRestored }: { readonly services: AppS
       <h2 id="restore-title">{m.restoreTitle}</h2><p>{m.restoreHelp}</p><p>{m.recoveryRisk}</p>
       {services ? <RestoreForm services={services} onOpenRestored={onOpenRestored} onInventoryChanged={() => setInventoryVersion(v => v + 1)} /> : <p>{m.unavailable}</p>}
     </section>
-    <RecoveryReferencesPanel services={services} />
+    <RecoveryReferencesPanel services={services} VerifierPanel={recoveryVerifier} />
   </>;
 }
 

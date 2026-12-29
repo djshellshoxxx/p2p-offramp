@@ -210,9 +210,80 @@ try {
   await release.evaluate(button => { button.click(); button.click(); });
   await stage(page, 'Demo trade complete');
   assert.equal(await page.getByRole('button', { name: /^Simulate (?:release|refund|timeout|escrow funding)$/ }).count(), 0);
-  await assertReceipt(page, 'completed');
+  const completedReceipt = await assertReceipt(page, 'completed');
+  const expectedCompletedJson = JSON.stringify(completedReceipt, null, 2) + '\n';
+  await page.evaluate(() => {
+    window.__clipboardWrites = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { async writeText(text) { window.__clipboardWrites.push(text); } },
+    });
+  });
+  await page.getByRole('button', { name: 'Copy fictional receipt JSON', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: 'Fictional demo receipt JSON copied to clipboard. It contains simulated data only.' }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.__clipboardWrites), [expectedCompletedJson]);
+  assert.equal(await page.locator('#demo-receipt-json').count(), 0);
+
+  // Rejected clipboard falls back to focused, selected read-only textarea without leaking browser error text.
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { async writeText() { throw new Error('SECRET_CLIPBOARD_PERMISSION_DENIED'); } },
+    });
+  });
+  await page.getByRole('button', { name: 'Copy fictional receipt JSON', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: 'Clipboard unavailable — select and copy the fictional receipt JSON manually.' }).waitFor();
+  const fallbackField = page.locator('#demo-receipt-json');
+  await fallbackField.waitFor();
+  assert.equal(await fallbackField.inputValue(), expectedCompletedJson);
+  assert.equal(await fallbackField.evaluate(node => node.readOnly && node === document.activeElement && node.selectionStart === 0 && node.selectionEnd === node.value.length), true, 'rejected clipboard fallback focuses and selects the read-only JSON textarea');
+  assert.equal((await page.locator('main').innerText()).includes('SECRET_CLIPBOARD_PERMISSION_DENIED'), false);
+
+  // Delayed async clipboard resolution and rejection from a prior trade must not resurrect stale notices or old receipt JSON on a new trade after reset.
+  for (const settleKind of ['resolve', 'reject']) {
+    if (settleKind === 'reject') {
+      await reset(page);
+      await page.getByRole('button', { name: 'Choose Maple', exact: true }).click();
+      await page.getByRole('textbox', { name: 'You sell (demo USDC)', exact: true }).fill('250.00');
+      await page.getByRole('button', { name: 'Review demo trade', exact: true }).click();
+      await page.getByRole('button', { name: 'Simulate escrow funding', exact: true }).click();
+      await page.getByRole('button', { name: 'Simulate buyer payment', exact: true }).click();
+      await page.getByRole('checkbox', { name: 'I confirm the simulated payment was received', exact: true }).check();
+      await page.getByRole('button', { name: 'Simulate release', exact: true }).click();
+      await stage(page, 'Demo trade complete');
+    }
+    await page.evaluate(() => {
+      let resolve, reject;
+      window.__pendingClipboard = {
+        promise: new Promise((res, rej) => { resolve = res; reject = rej; }),
+        resolve: () => resolve(),
+        reject: () => reject(new Error('LATE_CLIPBOARD_ERROR')),
+      };
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText() { return window.__pendingClipboard.promise; } },
+      });
+    });
+    await page.getByRole('button', { name: 'Copy fictional receipt JSON', exact: true }).click();
+    // Reset and complete a distinct second trade (Cedar / refunded) before the first clipboard write settles.
+    await reset(page);
+    await page.getByRole('button', { name: 'Choose Cedar', exact: true }).click();
+    await page.getByRole('textbox', { name: 'You sell (demo USDC)', exact: true }).fill('50.00');
+    await page.getByRole('button', { name: 'Review demo trade', exact: true }).click();
+    await page.getByRole('button', { name: 'Simulate escrow funding', exact: true }).click();
+    await page.getByRole('button', { name: 'Simulate timeout', exact: true }).click();
+    await page.getByRole('button', { name: 'Simulate refund', exact: true }).click();
+    await stage(page, 'Demo funds refunded');
+    await page.evaluate(kind => {
+      if (kind === 'resolve') window.__pendingClipboard.resolve();
+      else window.__pendingClipboard.reject();
+    }, settleKind);
+    await page.evaluate(() => new Promise(done => setTimeout(done, 40)));
+    assert.equal(await page.locator('#demo-receipt-json').count(), 0, `second trade must not display prior trade fallback JSON after stale ${settleKind}`);
+    assert.equal(await page.getByRole('status').filter({ hasText: /copied to clipboard|Clipboard unavailable/i }).count(), 0, `second trade must not display prior trade copy notice after stale ${settleKind}`);
+  }
   await assertBoundary(page, { simulation: true });
-  checks.push('Keyboard happy path, receipt acknowledgement, duplicate activation, labelled receipt');
+  checks.push('Keyboard happy path, receipt acknowledgement, duplicate activation, labelled receipt, clipboard copy/fallback and reset race guard');
 
   // Both an unpaid and a payment-marked trade can exercise the explicit timeout path.
   for (const afterPayment of [false, true]) {
@@ -230,10 +301,21 @@ try {
     assert.equal(await page.getByRole('button', { name: 'Simulate release', exact: true }).count(), 0);
     await page.getByRole('button', { name: 'Simulate refund', exact: true }).click();
     await stage(page, 'Demo funds refunded');
-    await assertReceipt(page, 'refunded');
+    const refundedReceipt = await assertReceipt(page, 'refunded');
+    if (afterPayment) {
+      // Unavailable clipboard API (undefined) falls back cleanly to focused, selected read-only textarea and clears on reset.
+      const expectedRefundJson = JSON.stringify(refundedReceipt, null, 2) + '\n';
+      await page.evaluate(() => { Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined }); });
+      await page.getByRole('button', { name: 'Copy fictional receipt JSON', exact: true }).click();
+      await page.getByRole('status').filter({ hasText: 'Clipboard unavailable — select and copy the fictional receipt JSON manually.' }).waitFor();
+      const refundField = page.locator('#demo-receipt-json');
+      await refundField.waitFor();
+      assert.equal(await refundField.inputValue(), expectedRefundJson);
+      assert.equal(await refundField.evaluate(node => node.readOnly && node === document.activeElement && node.selectionStart === 0 && node.selectionEnd === node.value.length), true, 'unavailable clipboard fallback focuses and selects the read-only JSON textarea');
+    }
   }
   await assertBoundary(page, { simulation: true });
-  checks.push('Unpaid and payment-marked timeout/refund paths');
+  checks.push('Unpaid and payment-marked timeout/refund paths and unavailable clipboard fallback');
   await page.reload();
   await amount.waitFor();
   assert.equal(await amount.inputValue(), '250.00');

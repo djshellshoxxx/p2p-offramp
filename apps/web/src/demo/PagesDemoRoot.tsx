@@ -53,6 +53,7 @@ function GuidedDemo({ state, dispatch }: { readonly state: DemoState; readonly d
   const stageTitle = useRef<HTMLHeadingElement>(null);
   const main = useRef<HTMLElement>(null);
   const initialStage = useRef(true);
+  const copyToken = useRef(0);
   const manualReceiptField = useRef<HTMLTextAreaElement>(null);
   const [downloadNotice, setDownloadNotice] = useState('');
   const [copyNotice, setCopyNotice] = useState('');
@@ -62,6 +63,7 @@ function GuidedDemo({ state, dispatch }: { readonly state: DemoState; readonly d
   const offer = DEMO_OFFERS.find(item => item.id === state.offerId) ?? DEMO_OFFERS[0]!;
   const finished = state.stage === 'completed' || state.stage === 'refunded';
   useEffect(() => {
+    copyToken.current++;
     setDownloadNotice('');
     setCopyNotice('');
     setManualReceiptJson(null);
@@ -69,6 +71,7 @@ function GuidedDemo({ state, dispatch }: { readonly state: DemoState; readonly d
     if (state.stage === 'choose') amountInput.current?.focus();
     else stageTitle.current?.focus();
   }, [state.stage]);
+  useEffect(() => () => { copyToken.current++; }, []);
   useEffect(() => {
     if (!manualReceiptJson) return;
     manualReceiptField.current?.focus();
@@ -92,17 +95,23 @@ function GuidedDemo({ state, dispatch }: { readonly state: DemoState; readonly d
   async function copyReceiptJson() {
     const receipt = demoReceipt(state);
     if (!receipt) return;
+    const token = ++copyToken.current;
     const payload = JSON.stringify(receipt, null, 2) + '\n';
     const writer = typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function'
       ? navigator.clipboard : null;
     if (writer) {
       try {
         await writer.writeText(payload);
+        if (copyToken.current !== token) return;
         setManualReceiptJson(null);
         setCopyNotice('Fictional demo receipt JSON copied to clipboard. It contains simulated data only.');
         return;
-      } catch { /* Fall back to manual selection below. */ }
+      } catch {
+        if (copyToken.current !== token) return;
+        /* Fall back to manual selection below. */
+      }
     }
+    if (copyToken.current !== token) return;
     setManualReceiptJson(payload);
     setCopyNotice('Clipboard unavailable — select and copy the fictional receipt JSON manually.');
   }

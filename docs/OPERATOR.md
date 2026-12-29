@@ -1,10 +1,10 @@
 # Developer and operator guide
 
-Status: development builds and an explicitly simulated public demo. No signed release or real-funds readiness is claimed.
+Status: development builds and a local simulated demo build (`pages-demo`, not published). No signed release, public deployment, or real-funds readiness is claimed.
 `ReleaseEnabled` is `0` and `connectOrigins` is empty in every build mode.
 
-The owner-requested [public Pages demo](PUBLIC_DEMO.md) uses a separate `pages-demo` profile.
-Its publication does not change the live trading, trust, or production release gates below.
+The owner-requested [interactive Pages demo](PUBLIC_DEMO.md) uses a separate `pages-demo` profile for local simulated builds and verification checks only.
+It is not published: publication is on hold pending separate owner authorization, and any future publication does not change the live trading, trust, or production release gates below.
 
 Current implementation work and remaining gates are tracked in the
 [source-derived inventory](execution/INCOMPLETE-WORK-2026-10-31.md) and
@@ -71,7 +71,7 @@ Even a passing consistency report grants no promotion or runtime authority.
 |---|---|---|---|
 | default | `npm run build` | none (G11/G15 trust root pending) | Shown as unavailable |
 | demo | `npm run build:demo` | synthetic `test-local-only` registry, chain 31337, digest-pinned | Works on files and built-in samples |
-| pages-demo | `npm run build:pages-demo` | same synthetic registry; public simulation wrapper | Works in the linked offline workspace; settlement is simulated |
+| pages-demo | `npm run build:pages-demo` | same synthetic registry; local simulated demo wrapper (not published; publication on hold) | Works in the linked offline workspace; settlement is simulated |
 | testnet | `npm run build:testnet` | owner-signed Sepolia registry (G15 manifest, owner's testnet-only P-256 key), chain 11155111 | Works on files; no samples |
 
 - The demo flag is the compile-time constant `__P2P_SYNTHETIC_DEMO__` (`apps/web/vite.config.ts`). The synthetic

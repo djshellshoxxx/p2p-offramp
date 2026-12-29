@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ComponentType } from 'react';
 import { startAppServices, type AppServices } from './app-services.ts';
 import { App } from './ui/App.tsx';
 import { createTradeReviewController, noApprovedRegistry, type RegistrySource, type TradeReviewController } from './trade/review-controller.ts';
@@ -17,6 +17,12 @@ const registrySource: RegistrySource = __P2P_SYNTHETIC_DEMO__
   : __P2P_TESTNET__
     ? async () => (await import('./testnet/sepolia-source.ts')).sepoliaRegistrySource(__P2P_TESTNET_TRUST__, undefined, __P2P_TESTNET_LOCAL_PROOF_KEY_ID__ ?? undefined, __P2P_TESTNET_LOCAL_PROOF_KEY_ID__ !== null)()
     : noApprovedRegistry;
+
+type RecoveryVerifierComponent = ComponentType<{ readonly defaultOpen?: boolean }>;
+
+const loadTestnetRecoveryVerifier: (() => Promise<RecoveryVerifierComponent>) | null = __P2P_TESTNET__
+  ? async () => (await import('./ui/OfflineRecoveryVerifierPanel.tsx')).OfflineRecoveryVerifierPanel
+  : null;
 
 /**
  * One controller for the page lifetime. It is not disposed in an effect cleanup (that would break under StrictMode's
@@ -82,6 +88,13 @@ export function OfflineRoot({ entryModuleUrl }: { readonly entryModuleUrl: strin
   const [services, setServices] = useState<AppServices | null>(null);
   const [starting, setStarting] = useState(true);
   const [startupError, setStartupError] = useState<string>();
+  const [recoveryVerifier, setRecoveryVerifier] = useState<RecoveryVerifierComponent | null>(null);
+  useEffect(() => {
+    if (!loadTestnetRecoveryVerifier) return;
+    let active = true;
+    void loadTestnetRecoveryVerifier().then(Panel => { if (active) setRecoveryVerifier(() => Panel); }, () => {});
+    return () => { active = false; };
+  }, []);
   useEffect(() => {
     trade.setPersistence(services);
     return () => trade.setPersistence(null);
@@ -120,6 +133,6 @@ export function OfflineRoot({ entryModuleUrl }: { readonly entryModuleUrl: strin
     })();
     return () => { window.removeEventListener('pagehide', pagehide); dispose(); };
   }, [startupCapabilities, diagnostics]);
-  return <App services={services} starting={starting} startupError={startupError} trade={trade} diagnostics={diagnostics} appLink={appLink} startupCapabilities={startupCapabilities} />;
+  return <App services={services} starting={starting} startupError={startupError} trade={trade} diagnostics={diagnostics} recoveryVerifier={recoveryVerifier} appLink={appLink} startupCapabilities={startupCapabilities} />;
 }
 
