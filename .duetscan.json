@@ -1,23 +1,20 @@
 {
   "about": "Open issues found by the nightly Duet scan. Fix one, then delete its object from issues. Keep the file valid JSON.",
   "repo": "djshellshoxxx/p2p-offramp",
-  "updated": "2026-12-28",
+  "updated": "2026-12-29",
   "scanned": {
-    "main": "2165fbed771b60ebd79013d8be4d037df4b3a4eb",
+    "main": "61d86c00bc634e8a07db4435f5df19290ac568c3",
     "prs": {
       "326": "7f89d227e1c493ed0ba192067db1ec4ea66f5854",
       "328": "b1e1c2a3580b5c4c7afe372111b7fb413f3e7453",
       "333": "b04327830fbacff6c002d13c726961d9dd9f6280",
       "334": "85f89bee14ea86e873dd173b75cff4a7048fcbbc",
       "335": "c4682c26a0362ab1d348e0f4a16a228064a175ce",
-      "336": "bbcfe291f361ae12222bde93373e93bdfed917a2",
+      "336": "c4f600ec05b913fb1e8fe40eb5f508bb18d1e167",
       "338": "0f3a4e6f92802a2da03874cf50a55f86b68c4de0",
-      "340": "ffa555dd2b0cb1b94d6e0b8070684a79e24833f7",
-      "142": "d8c56d7ddc44661f4fd86c8db6dff411d9e10d10",
-      "339": "6dea95d66f11354731e53b073c04d9af61e53bc7",
-      "342": "4a7efb68509a948512f03a46f3a1b52a59d24a09"
+      "142": "d8c56d7ddc44661f4fd86c8db6dff411d9e10d10"
     },
-    "notes": "Static read only; no build or tests. Covered on main to 12-27: EVM and Solana localnet controllers and UI; relay pool, ads; exchange; most of offline app and trade UI; BasicEscrow.sol; Solana program; EVM transaction lifecycle; Sepolia trade script; storage; EVM wallet submit, execution, adapter, discovery; scripts/recovery; chain-solana compose, submit, plan, recovery, payout, journal, vaultjournal. 12-28: chain-evm reader; native and fixture payment preflight; peer envelope, port, acceptance, replay, verifier; chain-solana replay, acceptance, offchain, wallet, policy, funding-review, message, layout, address, bind, codec, auxiliary, instructions, settlement, window, first half of reader; Solana wallet bridge, discovery. PRs: #340, #338, #328, #326 source; parts of #333 (contains #334), #335, #336. Checked, not filed: preflight accepts an old latest block, but the app also bounds display by wall clock; hung RPC reads hold their slot by design; Solana ledger refusing cancels at 64 tombstones is documented; Solana peer ledger, acceptance and settlement planner have no app caller (staged); readPayout recipient check wired by #333, #336; migration registry empty and 16 profile limit by design; SPL and Solana negotiation in #335, #336 staged. Not covered: chain-solana intent and reservation remainder; EVM contract acceptance; second half of native retention authority; #339 (docs), #324; most tests, docs, workflows; distribution and governance scripts; optional packages (courier, meetup, liquidity, arbitration, stealth, identity, privacy-*, proof-*) except via #338; Solana SPL, transcript, migration, multi-relay, evidence-pack in #335, #336."
+    "notes": "Static read only; no build or tests. Main covered to 12-28: EVM and Solana localnet controllers and UI; relay pool, ads; exchange; most of offline app and trade UI; BasicEscrow.sol; Solana program; EVM transaction lifecycle; Sepolia trade script; storage; EVM wallet submit, execution, adapter, discovery, peer envelope, port, acceptance, replay, verifier; scripts/recovery; chain-evm reader; payment preflight; most of chain-solana; Solana wallet bridge. 12-29: main moved by docs and repo-nav only (glance). PR #336 delta bbcfe291..c4f600ec: exchange, EVM localnet controller and UI, Solana archive, wallet, storage, intents, recovery CLI, review import; courier, meetup, qr splits compared by line only, looked like pure moves. Other PRs: #340, #338, #328, #326 source; parts of #333 (contains #334), #335. Checked, not filed: preflight accepts an old latest block but display is bounded by wall clock; hung RPC reads hold their slot by design; Solana ledger limit of 64 tombstones documented; Solana peer ledger, acceptance, settlement planner staged; migration registry empty by design; SPL and Solana negotiation staged; #336 delivery tracker never prunes its 256 entries (hard to reach). Not covered: chain-solana intent and reservation remainder; EVM contract acceptance; second half of native retention authority; #339 (docs), #324; #336 demo root, Pages, review-model, new tests; most tests, docs, workflows; distribution and governance scripts; optional packages except via #338; Solana SPL, transcript, migration, multi-relay in #335, #336."
   },
   "issues": [
     {
@@ -266,6 +263,71 @@
       "title": "Localnet trade acceptance fails after 15 minutes without a block, and the block age limit cannot be set",
       "description": "createPeerAcceptanceVerifier refuses with UNAVAILABLE and reason 'stale-block' when the latest block is more than 900 seconds older than the local clock. It has a maxAnchorAgeSeconds option for this, but EvmPeerPortOptions has no such field and createEvmPeerAcceptancePorts passes only timeoutMs, so the localnet controller always gets 900. The local fixture (scripts/lib/localnet-fixture.mjs line 59) starts Anvil without --block-time, so no block is made while nobody sends a transaction. After 15 idle minutes every new or rechecked peer acceptance is refused until someone mines a block. The localnet controller and screen never read the 'stale-block' reason, so the cause is not explained. The port code has no such option in any open PR checked.",
       "suggested_fix": "Add an optional maxAnchorAgeSeconds to EvmPeerPortOptions, pass it to the verifier, and set a larger bound for the chain 31337 localnet profile only, or start the fixture with a block time. Show a clear 'local chain has no recent block' message for the stale-block reason. Keep 900 as the default for other networks. packages/wallet is a Tier C path, so the merge needs written owner approval."
+    },
+    {
+      "id": "duet-0ad63e68ed",
+      "type": "bug",
+      "severity": "medium",
+      "branch": "integration/ag-unified-20261225",
+      "pr": 336,
+      "date_found": "2026-12-29",
+      "file": "apps/web/src/localnet/controller.ts",
+      "line": 1020,
+      "title": "A listing already used by a funded trade stays on offer, and editing it cannot make it usable again",
+      "description": "The controller now calls recordFundingObservation, so the seller's exchange marks a listing as consumed once a trade from it is funded. After that, receive() in packages/exchange/src/exchange.ts refuses every new take-request on that listing with AD_UNAVAILABLE (reason ad-consumed), and the controller drops the message without telling either side. The public listing is not withdrawn or marked, and the snapshot has no field that shows it is used up. 'Edit in form' makes it worse: #advertise keeps the same orderId with the next revision, so the edited listing gets another hour on the market but is still consumed. Buyers can keep requesting terms and never get an answer. Found by reading the code, not by running it.",
+      "suggested_fix": "Expose the consumed state for the seller's own listings, show them as used, and offer withdrawal. In #advertise, refuse sourceAdKey for a consumed listing or publish it under a new orderId. Add a controller test that funds a trade, edits its listing and then takes it from a second profile."
+    },
+    {
+      "id": "duet-cdf60dc1cd",
+      "type": "bug",
+      "severity": "low",
+      "branch": "integration/ag-unified-20261225",
+      "pr": 336,
+      "date_found": "2026-12-29",
+      "file": "apps/web/src/localnet/controller.ts",
+      "line": 1025,
+      "title": "Editing a listing leaves open requests for the old version that can no longer be answered",
+      "description": "An edited listing now replaces the old one under the same orderId. A buyer who already requested terms has a session tied to the old asset, amount and currency, and listingErrorForAd in packages/exchange/src/exchange.ts refuses any offer on it with AD_UNAVAILABLE (ad-conflict) once one of those values changed. #withdrawAd ends such requests through #cancelUnansweredTakes, but #advertise does nothing for an edit. The seller only sees a generic 'offer changed' error, and the buyer keeps waiting. #offerContext even shows the new amount on the old request, because the session has no terms yet.",
+      "suggested_fix": "When an edit changes asset, amount or currency, cancel the unanswered takes as #withdrawAd does, or warn the seller and let them choose. Show such a session as based on an older version of the listing. Add a test for take, edit, then offer."
+    },
+    {
+      "id": "duet-5dcf386e00",
+      "type": "incomplete_feature",
+      "severity": "low",
+      "branch": "integration/ag-unified-20261225",
+      "pr": 336,
+      "date_found": "2026-12-29",
+      "file": "apps/web/src/localnet/controller.ts",
+      "line": 297,
+      "title": "A trade can be archived while its deferred payout is still waiting to be withdrawn",
+      "description": "This PR adds a 'Review withdrawal' action to the trade card, which is the only way to claim a deferred payout in the app. canArchive and #archive check the escrow state and open intents, but not recipientCredit. A released or refunded trade with waiting credit can therefore be archived for good, and the withdraw button goes with it. The archive text only tells the user to check the receipt and note the escrow address. The credit stays in the contract and can still be claimed with the recovery tool, so funds are not lost, but the user has to leave the app to get them.",
+      "suggested_fix": "In #archive, read the finalized credit when the connected account is its recipient, and refuse while it is above zero or could not be read, with a message that points to Review withdrawal. Or require a separate confirmation that shows the amount, escrow, recipient and asset."
+    },
+    {
+      "id": "duet-20c2343560",
+      "type": "missing_wiring",
+      "severity": "low",
+      "branch": "integration/ag-unified-20261225",
+      "pr": 336,
+      "date_found": "2026-12-29",
+      "file": "apps/web/src/localnet/client.ts",
+      "line": 48,
+      "title": "Localnet and Solana pages still never ask the browser to keep their stored profile",
+      "description": "The new request for persistent storage lives in startAppServices (apps/web/src/app-services.ts), which only OfflineRoot uses. The localnet and Solana pages start their own Workers, each with its own EncryptedVaultService. Inside a Worker that service can only read persisted(), because StorageManager.persist() exists only on the page. No code under apps/web/src/localnet or apps/web/src/solana-localnet calls it from the page, although the updated comment in packages/storage/src/vault-service.ts says that the window does. Profiles made there can still be evicted, with no status shown. This is the part of the earlier storage fix that is still missing.",
+      "suggested_fix": "Move the page-side request into a small shared helper and call it from the localnet and Solana clients after a successful create or unlock. Show the same storage status there. Add a client test with a fake storage manager."
+    },
+    {
+      "id": "duet-a76c0b3731",
+      "type": "incomplete_feature",
+      "severity": "low",
+      "branch": "integration/ag-unified-20261225",
+      "pr": 336,
+      "date_found": "2026-12-29",
+      "file": "apps/web/src/solana-localnet/controller.ts",
+      "line": 368,
+      "title": "Solana records from an older local validator cannot be removed and keep using the 8 slots",
+      "description": "Records whose genesis hash, program or artifact no longer match are now kept as read-only 'configuration-mismatch' entries, so the profile unlocks. They still count in #inventory toward MAX_TRADES = 8, and both archive commands refuse them: canArchive needs a bound record, and #archiveTrade and #archiveProposal fail with WRONG_CHAIN. Resetting the local validator changes its genesis hash, so every record saved before the reset holds its slot for good. After enough resets, imports fail with LIMIT_EXCEEDED and the only way on is a new profile. The new archive action covers matching records only.",
+      "suggested_fix": "Leave mismatched records out of the slot count, with a separate bound on them, or allow removing one after the public recovery JSON was exported and the user confirms that its chain state cannot be checked. Keep the journal records. Add a test with 8 mismatched records and one new import."
     }
   ]
 }
