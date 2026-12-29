@@ -337,6 +337,7 @@
         "packages/courier/src/custody.ts": "",
         "packages/courier/src/locker.ts": "",
         "packages/courier/src/records.ts": "",
+        "packages/courier/src/recovery.ts": "",
         "packages/courier/src/secrets.ts": "",
         "packages/courier/src/shared.ts": "",
         "packages/courier/src/verification.ts": ""
@@ -908,6 +909,7 @@
         "packages/meetup/index.ts": "",
         "packages/meetup/src/blur.ts": "",
         "packages/meetup/src/budget-record.ts": "",
+        "packages/meetup/src/claim-replay.ts": "",
         "packages/meetup/src/consent.ts": "",
         "packages/meetup/src/disclosure-budget.ts": "",
         "packages/meetup/src/geofence.ts": "",
@@ -915,6 +917,7 @@
         "packages/meetup/src/location-claim.ts": "",
         "packages/meetup/src/map-manifest.ts": "",
         "packages/meetup/src/policy-data.ts": "",
+        "packages/meetup/src/policy-vault.ts": "",
         "packages/meetup/src/rtc-policy.ts": "",
         "packages/meetup/src/shared.ts": "",
         "packages/meetup/src/signaling-model.ts": "",
@@ -1419,6 +1422,7 @@
         "packages/qr/src/jcs.ts": "default demo testnet localnet solana-localnet",
         "packages/qr/src/qr-matrix.ts": "default demo testnet localnet solana-localnet",
         "packages/qr/src/review.ts": "default demo testnet localnet solana-localnet",
+        "packages/qr/src/secret-guard.ts": "default demo testnet localnet solana-localnet",
         "packages/qr/src/text-codec.ts": "default demo testnet localnet solana-localnet",
         "packages/qr/src/utf8.ts": "default demo testnet localnet solana-localnet"
       }
