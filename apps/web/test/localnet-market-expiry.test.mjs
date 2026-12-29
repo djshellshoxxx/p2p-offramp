@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import { transformWithOxc } from 'vite';
+import { formatUnits } from '../src/ui/trade/trade-terms-display.ts';
 
 test('idle Market retires offers at each signed cutoff without requesting a new snapshot', async () => {
   const source = await readFile(new URL('../src/localnet/LocalnetRoot.tsx', import.meta.url), 'utf8');
@@ -12,6 +13,7 @@ test('idle Market retires offers at each signed cutoff without requesting a new 
   let now = 9_999, index = 0, updated = false;
   const context = {
     Date: class extends Date { static now() { return now; } }, React: { Fragment: 'fragment' },
+    formatUnits,
     jsx(type, props) { if (type === 'article') visible.push(props['data-ad-key']); },
     useState(initial) {
       const slot = index++;

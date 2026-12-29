@@ -48,6 +48,8 @@ export type SolanaReview = (SolanaReviewBase & { readonly action: RecoveryAction
 export interface SolanaTradeView {
   readonly id: string; readonly role: 'seller' | 'buyer'; readonly seller: string; readonly buyer: string;
   readonly amountBaseUnits: string; readonly deadlineSeconds: string; readonly escrow: string;
+  /** Display-only cluster identity from the verified recovery document, shown before any wallet prompt. */
+  readonly networkId: string; readonly genesisHash: string; readonly walletChain: 'solana:localnet';
   readonly state: 'unverified' | 'funded' | 'released' | 'refunded'; readonly paidOut: boolean;
   readonly chainTimeSeconds: string | null; readonly restored: boolean;
   readonly manualRiskAcknowledged: boolean;
@@ -72,6 +74,10 @@ export interface SolanaFundingProposalView {
 }
 export interface SolanaSnapshot {
   readonly version: 1; readonly phase: 'locked' | 'ready' | 'working'; readonly profileIds: readonly string[];
+  /** A committed restore destination, reported even when opening it failed. Display only; never an unlock grant. */
+  readonly restoredProfileId?: string;
+  /** A restore add may have committed without acknowledgement. Another restore waits for a complete inventory check. */
+  readonly restoreUncertain?: true;
   readonly profileId: string | null; readonly wallet: { readonly address: string; readonly tradeId: string } | null;
   readonly proposals: readonly SolanaFundingProposalView[]; readonly tradeCapacity: { readonly used: number; readonly limit: 8 };
   readonly migrationReview: SolanaMigrationReview | null;

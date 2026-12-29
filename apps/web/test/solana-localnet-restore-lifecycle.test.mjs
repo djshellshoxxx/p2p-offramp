@@ -10,6 +10,7 @@ import { parseSolanaLocalnetConfig, solanaLocalnetConfigDocument } from '../src/
 import { configOption } from './solana-localnet-support.mjs';
 import { MAX_BACKUP_BYTES } from '../../../packages/schemas/index.ts';
 import { VaultStorageError } from '../../../packages/storage/src/idb-vault-store.ts';
+import { LOCAL_RESTORE_UNCERTAIN, localRestoreRefusal } from '../src/ui/local-restore-outcome.ts';
 
 const PASS = 'public synthetic Solana restore source passphrase';
 const DEST = 'public synthetic Solana restore destination passphrase';
@@ -82,6 +83,7 @@ async function mounted(t) {
     parseSolanaLocalnetConfig, createSolanaRecoveryClient(...args) { client = createSolanaRecoveryClient(...args); createdClient.resolve(); return client; },
     discoverSolanaWallets(onChange) { onChange([{ id: 1, name: wallet.name, wallet }]); return () => {}; },
     useCallback: fn => fn, LocalBackupVerification: 'verify-backup', LockedBackup: 'locked-backup', React: { Fragment: 'fragment' }, jsx: (type, props, ...children) => ({ type, props: { ...props, children } }),
+    LOCAL_RESTORE_UNCERTAIN, localRestoreRefusal,
   };
   runInNewContext(`${emitted}\nglobalThis.Root = SolanaLocalnetRoot;`, context);
   const find = (node, predicate) => {
@@ -112,7 +114,10 @@ async function mounted(t) {
   await createdClient.promise; await flush();
   select('solana-profile-choice', originalId); fill('Profile passphrase', PASS); button('Unlock recovery profile').props.onClick();
   success(await flush()); assert.equal(client.snapshot().profileId, originalId);
-  return { render, input, button, fill, select, chooseFile, flush, unmount, worker, controller, data, client, backup, originalId,
+  const text = () => words(render());
+  const alert = () => find(render(), n => n.props?.role === 'alert');
+  const options = id => find(render(), n => n.type === 'select' && n.props.id === id).props.children.flat(Infinity).filter(n => n?.type === 'option').map(n => n.props.value);
+  return { render, input, button, fill, select, chooseFile, flush, unmount, worker, controller, data, client, backup, originalId, text, alert, words, options,
     hide() { document.hidden = true; document.dispatchEvent(new Event('visibilitychange')); },
     async lock() { button('Lock profile').props.onClick(); return success(await flush()); },
   };
@@ -173,4 +178,75 @@ for (const interruption of ['visibility lock', 'unmount', 'profile opening']) te
   assert.equal(raw.every(byte => byte === 0), true, 'a private file continuation cannot retain bytes across a revoked input scope');
   assert.equal(ui.worker.posted.some(item => item.command?.type === 'backup.restore'), false);
   assert.equal(ui.data.rows.size, 1);
+});
+
+async function prepareRestore(ui, bytes = ui.backup, source = PASS) {
+  const selected = bytes.slice();
+  await ui.chooseFile({ size: selected.length, arrayBuffer: async () => selected.buffer });
+  ui.fill('Backup passphrase', source); ui.fill('New profile passphrase', DEST);
+}
+
+test('a committed restore whose opening is interrupted reports the saved locked profile instead of a bare failure', async t => {
+  const ui = await mounted(t); await ui.lock();
+  const add = ui.data.add.bind(ui.data);
+  ui.data.add = async (row, options) => { await add(row, options); void ui.controller.dispatch({ type: 'profile.lock' }); };
+  await prepareRestore(ui);
+  ui.button('Restore with a fresh key').props.onClick();
+  const result = await ui.flush();
+  const saved = [...ui.data.rows.keys()].find(id => id !== ui.originalId);
+  assert.equal(ui.data.rows.size, 2);
+  assert.equal(result.ok, true, JSON.stringify(result)); assert.equal(result.restoredProfileId, saved);
+  assert.equal(ui.client.snapshot().profileId, null);
+  assert.equal(ui.client.snapshot().restoredProfileId, saved, 'the document keeps the committed destination ID while locked');
+  assert.equal(ui.client.snapshot().restoreUncertain, undefined, 'a known commit is not an uncertain add');
+  assert.match(ui.text(), new RegExp(`Backup saved as profile ${saved}`));
+  assert.match(ui.text(), /It is locked\. Choose this profile and unlock it/);
+  assert.ok(ui.options('solana-profile-choice').includes(saved), 'the saved destination can be chosen and unlocked');
+});
+
+for (const [name, change, code] of [
+  ['wrong backup passphrase', bytes => ({ bytes, source: 'different public synthetic passphrase' }), 'AUTHENTICATION_FAILED'],
+  ['changed backup file', bytes => {
+    const document = JSON.parse(new TextDecoder().decode(bytes));
+    document.checksum = (document.checksum[0] === '0' ? '1' : '0') + document.checksum.slice(1);
+    return { bytes: new TextEncoder().encode(JSON.stringify(document)), source: PASS };
+  }, 'CHECKSUM_MISMATCH'],
+]) test(`a ${name} restore is refused with an honest notice and no saved profile`, async t => {
+  const ui = await mounted(t); await ui.lock();
+  const rows = structuredClone(ui.data.rows), { bytes, source } = change(ui.backup);
+  await prepareRestore(ui, bytes, source);
+  ui.button('Restore with a fresh key').props.onClick();
+  const result = await ui.flush();
+  assert.equal(result.ok, false); assert.equal(result.code, code);
+  assert.deepEqual(ui.data.rows, rows, 'nothing is partially adopted');
+  assert.equal(ui.client.snapshot().restoredProfileId, undefined); assert.equal(ui.client.snapshot().restoreUncertain, undefined);
+  assert.equal(ui.words(ui.alert()), localRestoreRefusal(code)); assert.match(ui.words(ui.alert()), /No profile was saved/);
+  await prepareRestore(ui);
+  assert.equal(ui.button('Restore with a fresh key').props.disabled, false, 'a definitive refusal does not hold a corrected retry');
+});
+
+test('an unacknowledged restore add holds another import until a complete inventory recheck', async t => {
+  const ui = await mounted(t); await ui.lock();
+  const add = ui.data.add.bind(ui.data);
+  ui.data.add = async (row, options) => { await add(row, options); throw new VaultStorageError('STORAGE_UNAVAILABLE'); };
+  await prepareRestore(ui);
+  ui.button('Restore with a fresh key').props.onClick();
+  const failed = await ui.flush();
+  ui.data.add = add;
+  assert.equal(failed.ok, false); assert.equal(failed.code, 'STORAGE_UNAVAILABLE');
+  assert.equal(ui.data.rows.size, 2, 'fixture: the add committed without acknowledgement');
+  assert.equal(ui.client.snapshot().restoreUncertain, true);
+  assert.doesNotMatch(ui.text(), /No profile was saved/, 'an uncertain add is never described as nothing saved');
+  assert.match(ui.text(), new RegExp(LOCAL_RESTORE_UNCERTAIN.slice(0, 40)));
+  await prepareRestore(ui);
+  assert.equal(ui.button('Restore with a fresh key').props.disabled, true, 'retry stays held while the add is unresolved');
+  const direct = await ui.controller.dispatch({ type: 'backup.restore', bytes: ui.backup.slice(), sourcePassphrase: PASS, destinationPassphrase: DEST });
+  assert.equal(direct.code, 'RESTORE_INVENTORY_REQUIRED'); assert.equal(ui.data.rows.size, 2, 'the Worker also refuses a direct retry');
+  ui.button('Recheck stored profiles').props.onClick();
+  const checked = await ui.flush();
+  assert.equal(checked.ok, true); assert.equal(checked.snapshot.restoreUncertain, undefined);
+  assert.equal(checked.snapshot.restoredProfileId, undefined, 'a listed ID is not attributed to the interrupted restore');
+  assert.deepEqual([...ui.options('solana-profile-choice')].filter(Boolean).sort(), [...ui.data.rows.keys()].sort());
+  await prepareRestore(ui);
+  assert.equal(ui.button('Restore with a fresh key').props.disabled, false);
 });

@@ -20,12 +20,12 @@ const words = node => Array.isArray(node) ? node.map(words).join('') : typeof no
 // This does not claim native browser, Worker, chain or download-manager execution.
 async function mounted(t, initialProposal = {}) {
   const states = [], refs = [], effects = [], calls = [], downloads = [], blobs = [];
-  let stateAt = 0, refAt = 0, effectAt = 0, live = true, listener, held;
+  let stateAt = 0, refAt = 0, effectAt = 0, live = true, listener, held, disposals = 0;
   let snapshot = { version: 1, phase: 'ready', profileIds: [PROFILE], profileId: PROFILE, wallet: null, review: null, error: null, proposals: [{ ...proposalView, bindingStatus: 'available', recoveryRetained: false, escrowConflict: false, state: 'absent', walletConnected: true, ...initialProposal }], tradeCapacity: { used: 1, limit: 8 },
     trades: [{ id: TRADE, manualRiskAcknowledged: true, role: 'seller', seller: 'public-seller', buyer: 'public-buyer', amountBaseUnits: '100',
       deadlineSeconds: '2000', escrow: 'public-escrow', state: 'funded', paidOut: false, chainTimeSeconds: '1000',
       restored: false, intents: [], payoutBlockedBy: [], rentTopUpLamports: null, canRelease: false, canRefund: false, canPayout: false }] };
-  const client = { snapshot: () => snapshot, subscribe(fn) { listener = fn; fn(snapshot); return () => {}; }, dispose() {},
+  const client = { snapshot: () => snapshot, subscribe(fn) { listener = fn; fn(snapshot); return () => {}; }, dispose() { disposals++; },
     async request(command) {
       calls.push(command);
       if (['funding.proposal.import', 'funding.prepare', 'funding.wallet.connect'].includes(command.type) && held) return held.promise;
@@ -62,6 +62,8 @@ async function mounted(t, initialProposal = {}) {
   const input = () => { const node = nodes(render(), n => n.type === 'textarea' && n.props.id === 'solana-funding-proposal-json')[0]; assert.ok(node); return node; };
   const fill = () => input().props.onChange({ target: { value: proposalText } });
   return { render, button, input, fill, calls, downloads, unmount,
+    disposals: () => disposals,
+    changeTrade(fields) { snapshot = { ...snapshot, trades: [{ ...snapshot.trades[0], ...fields }] }; listener(snapshot); },
     changeProposal(fields) { snapshot = { ...snapshot, proposals: [{ ...snapshot.proposals[0], ...fields }] }; listener(snapshot); },
     hold() { held = deferred(); return { finish() { held.resolve({ ok: true, snapshot }); }, fail() { held.resolve({ ok: false, snapshot, code: 'RETIRED_FUNDING_RESULT' }); } }; },
     start() { held = deferred(); const original = snapshot; fill(); const handler = button('Save seller funding proposal').props.onClick; handler();

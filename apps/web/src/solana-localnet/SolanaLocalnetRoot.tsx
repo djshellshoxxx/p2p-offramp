@@ -3,6 +3,7 @@ import { MAX_BACKUP_BYTES } from '../../../../packages/schemas/index.ts';
 import { SOLANA_LOCALNET_BANNER, parseSolanaLocalnetConfig } from './config.ts';
 import { LockedBackup } from '../ui/LockedBackup.tsx';
 import { LocalBackupVerification, type Verify } from '../ui/LocalBackupVerification.tsx';
+import { LOCAL_RESTORE_UNCERTAIN, localRestoreRefusal } from '../ui/local-restore-outcome.ts';
 import { createSolanaRecoveryClient } from './client.ts';
 import { discoverSolanaWallets, type DiscoveredSolanaWallet } from './discovery.ts';
 import type { RecoveryAction, SolanaBrowserClient, SolanaCommand, SolanaRebuild, SolanaSnapshot, SolanaTradeView } from './protocol.ts';
@@ -49,7 +50,8 @@ export function SolanaLocalnetRoot() {
       if (!active.current || generation !== commandEpoch.current || client.current !== owned) return null;
       if (command.type === 'funding.proposal.import' && (!profileId || result.snapshot.profileId !== profileId || owned.snapshot()?.profileId !== profileId)) return null;
       if (!result.ok) {
-        if (command.type !== 'backup.verify' || !result.snapshot.profileId) setError(result.code);
+        if (command.type !== 'backup.verify' || !result.snapshot.profileId)
+          setError(command.type === 'backup.restore' ? localRestoreRefusal(result.code) ?? result.code : result.code);
       } else if (command.type === 'backup.export' && result.backupBytes) download(result.backupBytes);
       else if (command.type === 'recovery.export' && result.recoveryJson && profileId &&
         result.snapshot.profileId === profileId && owned.snapshot()?.profileId === profileId) {
@@ -185,6 +187,7 @@ export function SolanaLocalnetRoot() {
       <p>Save fixed seller proposals, explicitly review native SOL funding, or import the original recovery document for finalized escrow settlement.</p></header>
     {!client.current && <section><h2>Choose your wallet</h2><div className="solana-field"><label htmlFor="solana-wallet-choice">Wallet Standard wallet</label><select id="solana-wallet-choice" value={choice} onChange={e => setChoice(e.target.value)}>
       <option value="">Select wallet</option>{wallets.map(w => <option key={w.id} value={String(w.id)}>{w.name}</option>)}</select></div>
+      <p>Wallet names are unverified. Choosing a wallet does not connect it or request an account. Each connection asks separately after you review the local cluster.</p>
       <button type="button" onClick={() => void selectWallet()}>Use selected wallet</button>
       {!wallets.length && <p>No compatible wallet has registered with this page.</p>}
       <button type="button" onClick={() => void selectWallet(true)}>Export a locked backup without a wallet</button></section>}
@@ -204,18 +207,29 @@ export function SolanaLocalnetRoot() {
         {snapshot?.profileIds.map(id => <option key={id} value={id}>{id}</option>)}</select></div>
         <label>Profile passphrase<input type="password" disabled={busy} value={passphrase} autoComplete="off" onChange={e => setPassphrase(e.target.value)} /></label>
         <div className="solana-actions"><button disabled={busy || !passphrase} onClick={() => { const p = passphrase; clearPrivate(); void request({ type: 'profile.create', passphrase: p }); }}>Create recovery profile</button>
-          <button disabled={busy || !profile || !passphrase} onClick={() => { const p = passphrase; clearPrivate(); void request({ type: 'profile.unlock', profileId: profile, passphrase: p }); }}>Unlock recovery profile</button></div></>
+          <button disabled={busy || !profile || !passphrase} onClick={() => { const p = passphrase; clearPrivate(); void request({ type: 'profile.unlock', profileId: profile, passphrase: p }); }}>Unlock recovery profile</button>
+          <button disabled={busy} onClick={() => {
+            // Selection is not connection: a locked document may retire this binding before any account request.
+            const previous = client.current;
+            if (pendingRequest.current || !previous || previous.exportOnly || previous.snapshot()?.profileId !== null) return;
+            commandEpoch.current++; client.current = null; previous.dispose(); walletScope.current = null; observedProfile.current = null;
+            setSnapshot(null); setError(null); setChoice(''); clearPrivate();
+          }}>Choose a different wallet</button></div></>
         : <><p>Profile: <code>{snapshot?.profileId}</code></p>{snapshot?.wallet && <p>Connected wallet: <code>{snapshot.wallet.address}</code></p>}<div className="solana-actions"><button onClick={() => { clearPrivate(); void request({ type: 'profile.lock' }); }}>Lock profile</button>
           <button disabled={busy} onClick={() => void request({ type: 'backup.export' })}>Export encrypted backup</button>
           <button disabled={blocked} onClick={() => void request({ type: 'refresh' })}>Refresh finalized state</button></div></>}
     </section>}
     {privateControls && verificationProfile && <LocalBackupVerification key={verificationProfile}
       profileId={verificationProfile} busy={blocked || !!snapshot?.review} verify={verifyBackup} />}
+    {privateControls && !open && snapshot?.restoredProfileId && <p role="status">Backup saved as profile <code>{snapshot.restoredProfileId}</code>.
+      It is locked. Choose this profile and unlock it with the new passphrase before importing the file again.</p>}
+    {privateControls && !open && snapshot?.restoreUncertain && <div role="alert"><p>{LOCAL_RESTORE_UNCERTAIN}</p>
+      <button disabled={busy} onClick={() => void request({ type: 'status' })}>Recheck stored profiles</button></div>}
     {privateControls && !open && <section><h2>Restore an encrypted backup</h2>
       <label>Encrypted backup<input ref={backupInput} type="file" disabled={busy} onChange={e => readBackup(e.target.files?.[0])} /></label>
       <label>Backup passphrase<input type="password" disabled={busy} value={sourcePass} autoComplete="off" onChange={e => setSourcePass(e.target.value)} /></label>
       <label>New profile passphrase<input type="password" disabled={busy} value={newPass} autoComplete="off" onChange={e => setNewPass(e.target.value)} /></label>
-      <button disabled={busy || !backup || !sourcePass || !newPass} onClick={() => { if (!backup || pendingRequest.current) return; const bytes = backup, s = sourcePass, d = newPass; backupBytes.current = null; clearPrivate(); void request({ type: 'backup.restore', bytes, sourcePassphrase: s, destinationPassphrase: d }); }}>Restore with a fresh key</button>
+      <button disabled={busy || !backup || !sourcePass || !newPass || !!snapshot?.restoreUncertain} onClick={() => { if (!backup || pendingRequest.current) return; const bytes = backup, s = sourcePass, d = newPass; backupBytes.current = null; clearPrivate(); void request({ type: 'backup.restore', bytes, sourcePassphrase: s, destinationPassphrase: d }); }}>Restore with a fresh key</button>
       <p>Restored transactions are reconciled with finalized chain state. They are never resent automatically.</p>
     </section>}
     {open && <section><h2>Save a seller funding proposal</h2>
@@ -236,7 +250,7 @@ export function SolanaLocalnetRoot() {
       <dl><dt>Terms SHA-256</dt><dd>{proposal.binding.tradeId}</dd><dt>Local network</dt><dd>{proposal.binding.networkId}</dd>
         <dt>Deployment</dt><dd>{proposal.binding.deploymentId}</dd><dt>Escrow</dt><dd>{proposal.escrow ?? 'Unavailable under this configuration'}</dd>
         {[
-          ['Network genesis', proposal.terms.genesisHash], ['Immutable program', proposal.terms.programId], ['Order ID', proposal.terms.orderId],
+          ['Network genesis', proposal.terms.genesisHash], ['Wallet chain', 'solana:localnet'], ['Immutable program', proposal.terms.programId], ['Order ID', proposal.terms.orderId],
           ['Seller', proposal.terms.seller], ['Buyer', proposal.terms.buyer], ['Asset', 'Native SOL'], ['Mint', 'None'], ['Token program', 'None'],
           ['Private agreement SHA-256', proposal.terms.privateAgreementHash], ['Capabilities SHA-256', proposal.terms.capabilitiesHash],
           ['Seller nonce', proposal.terms.sellerNonce], ['Revision', proposal.terms.revision], ['Principal (lamports)', proposal.terms.amountBaseUnits],
@@ -268,7 +282,8 @@ export function SolanaLocalnetRoot() {
       <p>The document must name this local validator and the original immutable program. The escrow must already be funded.</p>
     </section>}
     {snapshot?.trades.map(trade => <section key={trade.id} data-trade-id={trade.id} data-chain-state={trade.state} data-paid-out={String(trade.paidOut)}>
-      <h2>Escrow settlement</h2><dl><dt>Escrow</dt><dd>{trade.escrow}</dd><dt>Terms SHA-256</dt><dd>{trade.id}</dd><dt>Principal</dt><dd>{trade.amountBaseUnits} lamports</dd>
+      <h2>Escrow settlement</h2><dl><dt>Local network</dt><dd>{trade.networkId}</dd><dt>Network genesis</dt><dd>{trade.genesisHash}</dd>
+        <dt>Wallet chain</dt><dd>{trade.walletChain}</dd><dt>Escrow</dt><dd>{trade.escrow}</dd><dt>Terms SHA-256</dt><dd>{trade.id}</dd><dt>Principal</dt><dd>{trade.amountBaseUnits} lamports</dd>
         <dt>Seller</dt><dd>{trade.seller}</dd><dt>Buyer</dt><dd>{trade.buyer}</dd><dt>Finalized state</dt><dd>{trade.state}{trade.paidOut ? ' · paid out' : ''}</dd>
         <dt>Finalized chain time</dt><dd>{trade.chainTimeSeconds ?? 'Unavailable'}</dd><dt>Deadline</dt><dd>{trade.deadlineSeconds}</dd></dl>
       {trade.restored && <p>Recovered into this fresh profile. Original transaction provenance is preserved.</p>}

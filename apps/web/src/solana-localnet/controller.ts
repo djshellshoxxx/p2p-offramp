@@ -1,6 +1,6 @@
 /** One local trade owner per Worker. Canonical receipts and all native intents remain in the encrypted vault. */
 import { TermsError } from '../../../../packages/domain/index.ts';
-import { EncryptedVaultService, EncryptedBackupService, type VaultStore } from '../../../../packages/storage/index.ts';
+import { BackupError, EncryptedVaultService, EncryptedBackupService, type VaultStore } from '../../../../packages/storage/index.ts';
 import { decodeBase64url, encodeBase64url, parseStrictJsonBytes, parseBackupVerificationReceipt, ValidationError, type BackupVerificationReceipt, type PrivateRecordV1, type TradeBinding, type VaultSession, type VaultSessionLease } from '../../../../packages/schemas/index.ts';
 import { createSolanaEscrowClient, isSolanaSendRpc, SolanaVaultJournal, createRecoveryDocument, projectNativeFundingReview, parseRecoveryDocument, recoveryBinding, recoveryExits, decodeBase64,
   encodeBase64, unsignedTransaction, type SolanaEscrowClient, type PreparedSolanaAction, type SolanaRecoveryDocument,
@@ -67,7 +67,7 @@ type Review = (ReviewBase & { readonly kind: 'recovery'; readonly prepared: Prep
   | (ReviewBase & { readonly kind: 'funding'; readonly prepared: PreparedSolanaFunding; readonly owner: FundingWalletOwner });
 function fundingFields(view: ReturnType<typeof projectNativeFundingReview>): SolanaReview['fields'] {
   return [
-    ['Action', 'fund'], ['Network', view.network.id], ['Network genesis', view.network.genesisHash],
+    ['Action', 'fund'], ['Network', view.network.id], ['Network genesis', view.network.genesisHash], ['Wallet chain', 'solana:localnet'],
     ['Deployment', view.deployment.id], ['Immutable program', view.deployment.programId],
     ['ProgramData address', view.deployment.programDataAddress], ['ProgramData SHA-256', view.deployment.programDataSha256],
     ['Artifact SHA-256', view.deployment.artifactSha256], ['Deployment pin evidence', 'Supplied bound trade'],
@@ -100,6 +100,8 @@ export class SolanaRecoveryController {
   #migration: Migration | null = null;
   #trades = new Map<string, Trade>(); #proposals = new Map<string, Proposal>(); #profiles: readonly string[] = []; #epoch = 0; #busy = false; #closed = false;
   #dropping = false; #error: string | null = null; #abort = new AbortController(); #deadline = 0; #lastMono = 0;
+  /** G03: a committed restore destination stays reported; an unacknowledged add holds retries until a complete inventory. */
+  #restoredProfileId: string | null = null; #restoreUncertain = false;
   #idle: ReturnType<typeof setTimeout> | undefined; #reviewTimer: ReturnType<typeof setTimeout> | undefined;
   constructor(
     config: SolanaLocalnetConfig, wallet: SolanaWalletPort, rpc: SolanaReadRpc, sendRpc: SolanaSendRpc,
@@ -277,6 +279,7 @@ export class SolanaRecoveryController {
         exits.value.exits.some(e => e.exit === name && e.roles.includes(trade.role) &&
           (e.open || name === 'payout' && e.reason === 'rent-shortfall' && topUp !== null));
       return { id: d.termsHash, role: trade.role, seller: d.roles.seller, buyer: d.roles.buyer, amountBaseUnits: d.terms.amountBaseUnits,
+        networkId: d.network.networkId, genesisHash: d.network.genesisHash, walletChain: 'solana:localnet',
         deadlineSeconds: d.terms.escrowExpirySeconds, escrow: d.escrow.address, state: fresh && s?.escrow ? s.escrow.state : 'unverified',
         paidOut: fresh && s?.escrow?.paidOut === true, chainTimeSeconds: fresh ? s!.live.timestampSeconds : null, restored: trade.restored,
         manualRiskAcknowledged, journalVersion: this.#journals.get(bindingId(trade.bound.binding))?.version ?? null,
@@ -305,6 +308,8 @@ export class SolanaRecoveryController {
         escrowConflict: reservations(data.proposal.terms, escrow).some(key => (groups.get(key)?.size ?? 0) > 1) };
     }) : [];
     return { version: 1, phase: this.#busy ? 'working' : !open ? 'locked' : 'ready', profileIds: this.#profiles,
+      ...(this.#restoredProfileId ? { restoredProfileId: this.#restoredProfileId } : {}),
+      ...(this.#restoreUncertain ? { restoreUncertain: true as const } : {}),
       profileId: open ? this.#session!.profileId : null, wallet: open && wallet ? { address: wallet.address, tradeId: wallet.tradeId } : null,
       migrationReview: open ? this.#currentMigration()?.public ?? null : null,
       trades, proposals, tradeCapacity: { used: new Set(inventory.map(item => item.identity)).size, limit: MAX_TRADES }, review: open ? this.#review?.public ?? null : null, error: this.#error };
@@ -630,12 +635,16 @@ export class SolanaRecoveryController {
       throw error;
     }
     const fields = [
-      ['Action', command.action], ['Network genesis', trade.document.network.genesisHash], ['Immutable program', prepared.programId],
+      ['Action', command.action], ['Network', trade.document.network.networkId], ['Network genesis', trade.document.network.genesisHash],
+      ['Wallet chain', 'solana:localnet'], ['Signing wallet', wallet.address],
+      ['Deployment', trade.document.network.deploymentId], ['Immutable program', prepared.programId],
       ['ProgramData SHA-256', trade.document.network.programDataSha256], ['Escrow', prepared.escrow], ['Terms SHA-256', trade.document.termsHash],
       ['Seller', trade.document.roles.seller], ['Buyer', trade.document.roles.buyer], ['Principal (lamports)', trade.document.terms.amountBaseUnits],
       ['Deadline (chain seconds)', trade.document.terms.escrowExpirySeconds], ['Fee payer', prepared.feePayer], ['Recent blockhash', prepared.blockhash],
       ['Last valid block height', prepared.lastValidBlockHeight], ['Message (base64)', prepared.message],
       ['Rent top-up (lamports)', prepared.shape.action === 'payout' ? prepared.shape.rentTopUpLamports ?? '0' : '0'],
+      // No fee quote is fetched here; the wallet shows its own fee. Never present an estimate as known.
+      ['Network fee (lamports)', 'Unknown'], ['Total debit (lamports)', 'Unknown'],
       ['Settlement', command.action === 'payout' ? 'Separate payout to the original recipient' : 'State change only; payout requires another review'],
     ].map(([label, value]) => ({ label: label!, value: value! }));
     const publicReview: SolanaReview = { id: randomId(), action: command.action, ...this.#reviewDeadlines(), fields,
@@ -716,12 +725,21 @@ export class SolanaRecoveryController {
       return { ok: false, code: 'WALLET_REQUIRED', snapshot: this.snapshot() };
     if (command.type === 'profile.lock') { this.#drop(); this.#emit(); return { ok: true, snapshot: this.snapshot() }; }
     if (command.type === 'status') {
-      try { this.#profiles = value(await this.#vault.listProfiles()).profileIds; } catch { this.#error = 'STORAGE_UNAVAILABLE'; }
+      const epoch = this.#epoch, checkingRestore = this.#restoreUncertain && !this.#busy;
+      try {
+        const inventory = value(await this.#vault.listProfiles());
+        if (epoch === this.#epoch && !this.#busy) {
+          this.#profiles = inventory.profileIds;
+          // Neither an old read nor an incomplete list can resolve an unacknowledged add.
+          if (checkingRestore && !inventory.truncated) { this.#restoreUncertain = false; this.#error = null; }
+        }
+      } catch { this.#error = 'STORAGE_UNAVAILABLE'; }
       return { ok: true, snapshot: this.snapshot() };
     }
     if (command.type === 'review.cancel' && this.#busy) { this.walletChanged(); return { ok: true, snapshot: this.snapshot() }; }
     if (this.#busy) return { ok: false, code: 'BUSY', snapshot: this.snapshot() };
     this.#busy = true; this.#error = null; this.#emit();
+    let savedId: string | undefined;
     try {
       if (command.type === 'backup.exportLocked') {
         // G03 allows only an explicit, unchecked copy of one known committed envelope.
@@ -738,8 +756,13 @@ export class SolanaRecoveryController {
         const opening = () => { if (this.#closed || epoch !== this.#epoch) fail('LOCKED'); };
         let session: VaultSession;
         if (command.type === 'backup.restore') {
+          if (this.#restoreUncertain) fail('RESTORE_INVENTORY_REQUIRED');
+          this.#restoredProfileId = null;
           const receipt = await this.#backup.restore(command.bytes, command.sourcePassphrase, command.destinationPassphrase, this.#abort.signal, opening);
-          opening(); extra.restoredProfileId = receipt.newProfileId;
+          // G03 committed its byte-preserving add. Lock, cancellation or a later opening failure cannot undo it.
+          savedId = this.#restoredProfileId = receipt.newProfileId;
+          this.#profiles = [savedId, ...this.#profiles.filter(id => id !== savedId)];
+          this.#emit(); opening(); extra.restoredProfileId = receipt.newProfileId;
           session = value(await this.#vault.unlock(receipt.newProfileId, command.destinationPassphrase, this.#abort.signal));
         } else session = value(await (command.type === 'profile.create' ? this.#vault.create(command.passphrase, this.#abort.signal, opening)
           : this.#vault.unlock(command.profileId, command.passphrase, this.#abort.signal)));
@@ -788,10 +811,14 @@ export class SolanaRecoveryController {
       }
       this.#busy = false; return { ok: true, ...extra, snapshot: this.snapshot() };
     } catch (error) {
-      const code = error instanceof SolanaUiFailure ? error.code : 'UNAVAILABLE';
+      const code = error instanceof SolanaUiFailure || error instanceof BackupError ? error.code : 'UNAVAILABLE';
       if (['LOCKED', 'CONFLICT', 'STORAGE_UNAVAILABLE'].includes(code) || ['profile.create', 'profile.unlock', 'backup.restore'].includes(command.type)) this.#drop();
       // Do not replay a dismissed form's verification error through unsolicited snapshots.
       if (command.type !== 'backup.verify' || !this.#session) this.#error = code;
+      if (command.type === 'backup.restore') {
+        if (savedId) { this.#busy = false; return { ok: true, restoredProfileId: savedId, snapshot: this.snapshot() }; }
+        if (['CANCELLED', 'LOCKED', 'STORAGE_UNAVAILABLE', 'UNAVAILABLE'].includes(code)) this.#restoreUncertain = true;
+      }
       this.#busy = false; return { ok: false, code, snapshot: this.snapshot() };
     } finally { this.#busy = false; if (command.type === 'backup.restore') command.bytes.fill(0); this.#emit(); }
   }
