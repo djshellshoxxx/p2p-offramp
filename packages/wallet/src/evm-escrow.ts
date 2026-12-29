@@ -16,16 +16,30 @@ import type { CoreErrorCode } from '../../domain/index.ts';
 import { parseChainObservation, type ChainObservation, type TradeBinding } from '../../schemas/index.ts';
 import { addressWord, bytes32Word, evmTermsHash, keccak256, snapshotEvmDomain, snapshotEvmTerms, tradeTermsStructHash, uintWord, type EvmDomainInput, type EvmTermsInput } from './evm-terms.ts';
 
+export type EscrowAccountingErrorReason =
+  | 'unlimited-approval-refused'
+  | 'negative-balance-delta'
+  | 'zero-deposit'
+  | 'short-deposit-or-fee-on-transfer'
+  | 'excess-deposit-or-rebasing'
+  | 'funded-event-amount-mismatch'
+  | 'undercollateralized-or-rebasing';
+
 export class EvmEscrowError extends Error {
   readonly code: Extract<CoreErrorCode, 'INVALID_INPUT' | 'INTEGRITY_FAILURE'>;
-  constructor(code: 'INVALID_INPUT' | 'INTEGRITY_FAILURE' = 'INVALID_INPUT') {
-    super(code === 'INVALID_INPUT' ? 'Invalid escrow call input.' : 'Invalid escrow chain data.'); this.name = 'EvmEscrowError'; this.code = code;
+  readonly reason?: EscrowAccountingErrorReason;
+  constructor(code: 'INVALID_INPUT' | 'INTEGRITY_FAILURE' = 'INVALID_INPUT', reason?: EscrowAccountingErrorReason) {
+    super(code === 'INVALID_INPUT' ? 'Invalid escrow call input.' : 'Invalid escrow chain data.');
+    this.name = 'EvmEscrowError';
+    this.code = code;
+    if (reason !== undefined) this.reason = reason;
   }
 }
-const bad = (): never => { throw new EvmEscrowError('INVALID_INPUT'); };
-const corrupt = (): never => { throw new EvmEscrowError('INTEGRITY_FAILURE'); };
+const bad = (reason?: EscrowAccountingErrorReason): never => { throw new EvmEscrowError('INVALID_INPUT', reason); };
+const corrupt = (reason?: EscrowAccountingErrorReason): never => { throw new EvmEscrowError('INTEGRITY_FAILURE', reason); };
 
 const U8 = 255n, U64 = (1n << 64n) - 1n, U256 = (1n << 256n) - 1n;
+export const MAX_UINT256_BASE_UNITS = U256.toString();
 const utf8 = new TextEncoder();
 const hexOf = (bytes: Uint8Array): string => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 const bytesOf = (hex: string): Uint8Array => Uint8Array.from(hex.match(/../g) ?? [], pair => parseInt(pair, 16));
@@ -45,7 +59,7 @@ const TUPLE = '(bytes32,uint64,string,string,address,address,uint8,address,uint2
 export const FUNCTION_SIGNATURES = Object.freeze({
   fundNative: `fundNative(${TUPLE})`, fundToken: `fundToken(${TUPLE})`, release: 'release(bytes32)', refund: 'refund(bytes32)',
   withdraw: 'withdraw(address,address)', tradeIdOf: `tradeIdOf(${TUPLE})`, getTrade: 'getTrade(bytes32)',
-  approve: 'approve(address,uint256)', balanceOf: 'balanceOf(address)', pendingWithdrawals: 'pendingWithdrawals(address,address)',
+  approve: 'approve(address,uint256)', allowance: 'allowance(address,address)', balanceOf: 'balanceOf(address)', pendingWithdrawals: 'pendingWithdrawals(address,address)',
 } as const);
 /** Test-only mock receiver (contracts/evm/test/mocks/Mocks.sol `RevertingReceiver`); not part of BasicEscrow's ABI. */
 export const RECEIVER_FUNCTION_SIGNATURES = Object.freeze({ setAccept: 'setAccept(bool)' } as const);
@@ -321,3 +335,266 @@ export function decodeEscrowRevert(revertData: string): EscrowRevert {
   });
   return Object.freeze({ name, args: Object.freeze(args) });
 }
+
+// ---------- ERC-20 allowance planning & exact-transfer accounting ----------
+const CANONICAL_U256 = /^(0|[1-9][0-9]{0,77})$/;
+function ownRecord(input: unknown, required: readonly string[], optional: readonly string[] = []): Readonly<Record<string, unknown>> {
+  try {
+    if (typeof input !== 'object' || input === null || Array.isArray(input)) return bad();
+    const proto = Object.getPrototypeOf(input);
+    if (proto !== Object.prototype && proto !== null) return bad();
+    const allowed = new Set([...required, ...optional]);
+    const keys = Reflect.ownKeys(input);
+    if (keys.some(key => typeof key !== 'string' || !allowed.has(key))) return bad();
+    const out = Object.create(null) as Record<string, unknown>;
+    for (const key of keys as string[]) {
+      const descriptor = Object.getOwnPropertyDescriptor(input, key);
+      if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) return bad();
+      out[key] = descriptor.value;
+    }
+    for (const key of required) if (!Object.hasOwn(out, key)) return bad();
+    return Object.freeze(out);
+  } catch { return bad(); }
+}
+function canonicalUint256(input: unknown, positive = false): bigint {
+  if (typeof input !== 'string' || !CANONICAL_U256.test(input)) return bad();
+  const value = BigInt(input);
+  if (value > U256 || (positive && value === 0n)) return bad();
+  return value;
+}
+
+/** ERC-20 `allowance(owner, spender)` view call. */
+export function buildErc20Allowance(token: string, owner: string, spender: string): EscrowCall {
+  address(token);
+  return Object.freeze({ to: token, data: `0x${selectorOf(FUNCTION_SIGNATURES.allowance)}${hexOf(concat([address(owner), address(spender)]))}`, value: '0' });
+}
+/** Decodes a single 32-byte ABI uint256 return value (`allowance`, `balanceOf`, `pendingWithdrawals`). */
+export function decodeUint256Return(returnData: string): string {
+  const [word] = words(strictHex(returnData), 1);
+  return wordUint(word ?? corrupt(), U256).toString();
+}
+
+export type Erc20AllowanceStatus = 'zero' | 'insufficient-nonzero' | 'exact' | 'excess';
+export interface Erc20AllowanceStep {
+  readonly action: 'reset-to-zero' | 'approve-exact';
+  readonly amountBaseUnits: string;
+  readonly call: EscrowCall;
+}
+export interface Erc20AllowancePlanInput {
+  readonly terms: EvmTermsInput;
+  readonly spender: string;
+  readonly currentAllowanceBaseUnits: string;
+  /** Default true: USDT-style tokens revert non-zero -> non-zero approve unless reset to 0 first. */
+  readonly requireResetFromNonZero?: boolean;
+  /** Default false: when true and allowance exceeds principal, include exact tighten steps in `steps`. */
+  readonly tightenExcess?: boolean;
+}
+export interface Erc20AllowancePlan {
+  readonly token: string;
+  readonly spender: string;
+  readonly currentAllowanceBaseUnits: string;
+  readonly requiredAllowanceBaseUnits: string;
+  readonly status: Erc20AllowanceStatus;
+  readonly needsApproval: boolean;
+  readonly requiresResetToZero: boolean;
+  readonly excessAllowanceWarning: boolean;
+  readonly excessBaseUnits: string;
+  readonly isUnlimitedCurrentAllowance: boolean;
+  readonly unlimitedApprovalProposed: false;
+  readonly steps: readonly Erc20AllowanceStep[];
+  readonly optionalTightenSteps: readonly Erc20AllowanceStep[];
+  readonly revokeCall: EscrowCall;
+}
+
+/**
+ * Plans exact ERC-20 allowance steps for `fundToken`.
+ * - Detects zero, insufficient non-zero (emitting a USDT-safe reset-to-zero step first by default), exact, and excess allowances.
+ * - Flags excess and unlimited (`MaxUint256`) existing allowances with warnings and exact tighten/revoke calldata.
+ * - Refuses to propose unlimited `MaxUint256` approval under all circumstances.
+ */
+export function planErc20Allowance(input: Erc20AllowancePlanInput): Readonly<Erc20AllowancePlan> {
+  const raw = ownRecord(input, ['terms', 'spender', 'currentAllowanceBaseUnits'], ['requireResetFromNonZero', 'tightenExcess']);
+  let stableTerms: Readonly<EvmTermsInput>;
+  try {
+    stableTerms = snapshotEvmTerms(raw.terms as EvmTermsInput);
+    tradeTermsStructHash(stableTerms);
+  } catch { return bad(); }
+  if (stableTerms.assetKind !== 'erc20') return bad();
+  if (typeof raw.spender !== 'string') return bad();
+  address(raw.spender);
+  const spender = raw.spender;
+  if (spender === stableTerms.asset || spender === stableTerms.seller || spender === stableTerms.buyer) return bad();
+  const required = canonicalUint256(approveAmountFor(stableTerms), true);
+  if (required === U256) return bad('unlimited-approval-refused');
+  const current = canonicalUint256(raw.currentAllowanceBaseUnits, false);
+  const requireReset = raw.requireResetFromNonZero === undefined ? true
+    : typeof raw.requireResetFromNonZero === 'boolean' ? raw.requireResetFromNonZero : bad();
+  const tightenExcess = raw.tightenExcess === undefined ? false
+    : typeof raw.tightenExcess === 'boolean' ? raw.tightenExcess : bad();
+
+  const token = stableTerms.asset;
+  const requiredStr = required.toString();
+  const resetStep: Erc20AllowanceStep = Object.freeze({ action: 'reset-to-zero', amountBaseUnits: '0', call: buildErc20Approve(token, spender, '0') });
+  const exactStep: Erc20AllowanceStep = Object.freeze({ action: 'approve-exact', amountBaseUnits: requiredStr, call: buildErc20Approve(token, spender, requiredStr) });
+  const twoStep = Object.freeze(requireReset ? [resetStep, exactStep] : [exactStep]);
+
+  let status: Erc20AllowanceStatus;
+  let needsApproval: boolean;
+  let requiresResetToZero: boolean;
+  let excessAllowanceWarning = false;
+  let excessBaseUnits = '0';
+  let steps: readonly Erc20AllowanceStep[];
+  let optionalTightenSteps: readonly Erc20AllowanceStep[] = Object.freeze([]);
+
+  if (current === 0n) {
+    status = 'zero';
+    needsApproval = true;
+    requiresResetToZero = false;
+    steps = Object.freeze([exactStep]);
+  } else if (current < required) {
+    status = 'insufficient-nonzero';
+    needsApproval = true;
+    requiresResetToZero = requireReset;
+    steps = twoStep;
+  } else if (current === required) {
+    status = 'exact';
+    needsApproval = false;
+    requiresResetToZero = false;
+    steps = Object.freeze([]);
+  } else {
+    status = 'excess';
+    excessAllowanceWarning = true;
+    excessBaseUnits = (current - required).toString();
+    optionalTightenSteps = twoStep;
+    needsApproval = tightenExcess;
+    requiresResetToZero = tightenExcess && requireReset;
+    steps = tightenExcess ? twoStep : Object.freeze([]);
+  }
+
+  return Object.freeze({
+    token,
+    spender,
+    currentAllowanceBaseUnits: current.toString(),
+    requiredAllowanceBaseUnits: requiredStr,
+    status,
+    needsApproval,
+    requiresResetToZero,
+    excessAllowanceWarning,
+    excessBaseUnits,
+    isUnlimitedCurrentAllowance: current === U256,
+    unlimitedApprovalProposed: false as const,
+    steps,
+    optionalTightenSteps,
+    revokeCall: resetStep.call,
+  });
+}
+
+export interface ExactDepositVerificationInput {
+  readonly assetKind: 'native' | 'erc20';
+  readonly asset: string;
+  readonly expectedPrincipalBaseUnits: string;
+  readonly escrowBalanceBeforeBaseUnits: string;
+  readonly escrowBalanceAfterBaseUnits: string;
+  readonly observedFundedEventAmountBaseUnits?: string;
+}
+export interface ExactDepositVerification {
+  readonly exact: true;
+  readonly assetKind: 'native' | 'erc20';
+  readonly asset: string;
+  readonly expectedPrincipalBaseUnits: string;
+  readonly escrowBalanceBeforeBaseUnits: string;
+  readonly escrowBalanceAfterBaseUnits: string;
+  readonly actualDeltaBaseUnits: string;
+}
+
+/**
+ * Verifies exact-transfer deposit accounting between requested principal and actual escrow balance delta.
+ * Detects negative deltas, zero deposits, fee-on-transfer / short deposits, positive rebasing / surplus mismatches,
+ * and Funded event amount contradictions, failing closed with EvmEscrowError('INTEGRITY_FAILURE', reason).
+ */
+export function verifyExactDepositDelta(input: ExactDepositVerificationInput): Readonly<ExactDepositVerification> {
+  const raw = ownRecord(
+    input,
+    ['assetKind', 'asset', 'expectedPrincipalBaseUnits', 'escrowBalanceBeforeBaseUnits', 'escrowBalanceAfterBaseUnits'],
+    ['observedFundedEventAmountBaseUnits'],
+  );
+  if (raw.assetKind !== 'native' && raw.assetKind !== 'erc20') return bad();
+  if (typeof raw.asset !== 'string') return bad();
+  if (raw.assetKind === 'native') {
+    if (raw.asset !== ZERO_ADDRESS) return bad();
+  } else {
+    address(raw.asset);
+  }
+  const expected = canonicalUint256(raw.expectedPrincipalBaseUnits, true);
+  const before = canonicalUint256(raw.escrowBalanceBeforeBaseUnits, false);
+  const after = canonicalUint256(raw.escrowBalanceAfterBaseUnits, false);
+  const observedEvent = raw.observedFundedEventAmountBaseUnits === undefined
+    ? undefined
+    : canonicalUint256(raw.observedFundedEventAmountBaseUnits, false);
+
+  if (after < before) return corrupt('negative-balance-delta');
+  const delta = after - before;
+  if (delta === 0n) return corrupt('zero-deposit');
+  if (delta < expected) return corrupt('short-deposit-or-fee-on-transfer');
+  if (delta > expected) return corrupt('excess-deposit-or-rebasing');
+  if (observedEvent !== undefined && observedEvent !== expected) return corrupt('funded-event-amount-mismatch');
+
+  return Object.freeze({
+    exact: true as const,
+    assetKind: raw.assetKind,
+    asset: raw.asset,
+    expectedPrincipalBaseUnits: expected.toString(),
+    escrowBalanceBeforeBaseUnits: before.toString(),
+    escrowBalanceAfterBaseUnits: after.toString(),
+    actualDeltaBaseUnits: delta.toString(),
+  });
+}
+
+export interface EscrowAssetBackingInput {
+  readonly assetKind: 'native' | 'erc20';
+  readonly asset: string;
+  readonly escrowBalanceBaseUnits: string;
+  readonly totalFundedPrincipalBaseUnits: string;
+  readonly totalPendingWithdrawalsBaseUnits: string;
+}
+export interface EscrowAssetBackingVerification {
+  readonly solvent: true;
+  readonly assetKind: 'native' | 'erc20';
+  readonly asset: string;
+  readonly escrowBalanceBaseUnits: string;
+  readonly totalLiabilitiesBaseUnits: string;
+  readonly unownedSurplusBaseUnits: string;
+  readonly hasUnownedSurplus: boolean;
+}
+
+/**
+ * Verifies post-funding escrow conservation: `escrowBalance >= totalFundedPrincipal + totalPendingWithdrawals`.
+ * Any shortfall indicates a rebasing contraction or corrupted accounting and fails closed with INTEGRITY_FAILURE.
+ * Forced ETH or direct token transfers appear separately as unowned surplus, never withdrawable liabilities.
+ */
+export function verifyEscrowAssetBacking(input: EscrowAssetBackingInput): Readonly<EscrowAssetBackingVerification> {
+  const raw = ownRecord(input, ['assetKind', 'asset', 'escrowBalanceBaseUnits', 'totalFundedPrincipalBaseUnits', 'totalPendingWithdrawalsBaseUnits']);
+  if (raw.assetKind !== 'native' && raw.assetKind !== 'erc20') return bad();
+  if (typeof raw.asset !== 'string') return bad();
+  if (raw.assetKind === 'native') {
+    if (raw.asset !== ZERO_ADDRESS) return bad();
+  } else {
+    address(raw.asset);
+  }
+  const balance = canonicalUint256(raw.escrowBalanceBaseUnits, false);
+  const funded = canonicalUint256(raw.totalFundedPrincipalBaseUnits, false);
+  const pending = canonicalUint256(raw.totalPendingWithdrawalsBaseUnits, false);
+  const liabilities = funded + pending;
+  if (balance < liabilities) return corrupt('undercollateralized-or-rebasing');
+  const surplus = balance - liabilities;
+  return Object.freeze({
+    solvent: true as const,
+    assetKind: raw.assetKind,
+    asset: raw.asset,
+    escrowBalanceBaseUnits: balance.toString(),
+    totalLiabilitiesBaseUnits: liabilities.toString(),
+    unownedSurplusBaseUnits: surplus.toString(),
+    hasUnownedSurplus: surplus > 0n,
+  });
+}
+

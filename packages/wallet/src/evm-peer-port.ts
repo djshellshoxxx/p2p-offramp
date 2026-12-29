@@ -8,10 +8,10 @@
  * session (the ledger refuses overlapping calls); another tab's commit still surfaces as CONFLICT and locks this vault
  * session, as for every vault consumer. Nothing here signs, sends, prompts a wallet or prepares a transaction.
  */
-import type { PeerAcceptanceCode, PeerAcceptanceVerifierPort, PeerPortResult, PeerReplayScope as ExchangeReplayScope, PeerReplayStorePort,
-  PeerVerificationRequest, PeerVerifiedEvidence } from '../../exchange/index.ts';
+import { MAX_MESSAGE_LIFETIME_SECONDS, MAX_PEER_ACCEPT_HORIZON_SECONDS, type PeerAcceptanceCode, type PeerAcceptanceVerifierPort, type PeerPortResult,
+  type PeerReplayScope as ExchangeReplayScope, type PeerReplayStorePort, type PeerVerificationRequest, type PeerVerifiedEvidence } from '../../exchange/index.ts';
 import type { CoreErrorCode, CoreResult, VaultService, VaultSession, VaultSessionAuthority } from '../../schemas/index.ts';
-import { evmTermsHash, type EvmTermsInput } from './evm-terms.ts';
+import { evmTermsHash, validateTradeTermsDeadline, type EvmTermsInput } from './evm-terms.ts';
 import { resolvePeerDomain, type PeerRegistryView } from './evm-peer-acceptance.ts';
 import { createPeerAcceptanceVerifier, isPeerAcceptanceEvidence, type PeerAcceptanceEvidence, type PeerVerifyCode } from './evm-peer-verifier.ts';
 import { CandidatePeerReplayLedger, type PeerReplayScope as LedgerScope } from './evm-peer-replay.ts';
@@ -31,6 +31,8 @@ export interface EvmPeerPorts {
   dispose(): void;
 }
 const ZERO = `0x${'0'.repeat(40)}`;
+const UINT64_POS = /^[1-9][0-9]{0,19}$/, U64 = (1n << 64n) - 1n;
+const MAX_ANCHOR_AGE_SECONDS = 900n, MAX_ANCHOR_FUTURE_SECONDS = 300n;
 const hexBytes = (value: string): Uint8Array => Uint8Array.from(value.slice(2).match(/../g) ?? [], pair => parseInt(pair, 16));
 const mapCore = (code: CoreErrorCode): PeerPortResult<never> => {
   const known: PeerAcceptanceCode = code === 'CONFLICT' ? 'CONFLICT' : code === 'LIMIT_EXCEEDED' ? 'LIMIT_EXCEEDED'
@@ -71,14 +73,43 @@ export function createEvmPeerAcceptancePorts(options: EvmPeerPortOptions): EvmPe
   const verifierPort: PeerAcceptanceVerifierPort = Object.freeze({
     async verify(request: PeerVerificationRequest, signal?: AbortSignal): Promise<PeerPortResult<PeerVerifiedEvidence>> {
       let terms: EvmTermsInput;
+      let now: bigint;
+      let notAfter: bigint;
+      let envelopeExpiry: bigint | null;
       try {
+        if (!Number.isSafeInteger(request.nowSeconds) || request.nowSeconds < 0)
+          return Object.freeze({ ok: false as const, code: 'INVALID_INPUT' as const });
+        if (request.envelopeExpiresAtSeconds !== null && (!Number.isSafeInteger(request.envelopeExpiresAtSeconds) || request.envelopeExpiresAtSeconds < 1))
+          return Object.freeze({ ok: false as const, code: 'INVALID_INPUT' as const });
         terms = evmTermsFromReviewed(request.reviewed);
         const domain = resolvePeerDomain(registry, terms);
         // The exchange reviewed against a registry; it must be this one, with the same escrow and termsHash.
         if (domain === null || request.reviewed.network.chainId !== domain.chainId || request.reviewed.deployment.address !== domain.verifyingContract)
           return Object.freeze({ ok: false as const, code: 'WRONG_CHAIN' as const });
         if (evmTermsHash(domain, terms) !== request.termsHash) return Object.freeze({ ok: false as const, code: 'INTEGRITY_FAILURE' as const });
+        const rawNotAfter = request.acceptance?.binding?.notAfterSeconds;
+        if (typeof rawNotAfter !== 'string' || !UINT64_POS.test(rawNotAfter) || BigInt(rawNotAfter) > U64)
+          return Object.freeze({ ok: false as const, code: 'INVALID_INPUT' as const });
+        now = BigInt(request.nowSeconds);
+        notAfter = BigInt(rawNotAfter);
+        envelopeExpiry = request.envelopeExpiresAtSeconds === null ? null : BigInt(request.envelopeExpiresAtSeconds);
       } catch { return Object.freeze({ ok: false as const, code: 'INVALID_INPUT' as const }); }
+      // L03-4: enforce acceptance deadline, D1 acceptance horizon, envelope lifetime and G16 funding window before RPC reads.
+      const termsDeadline = validateTradeTermsDeadline(terms, { nowSeconds: request.nowSeconds, maxAcceptHorizonSeconds: MAX_PEER_ACCEPT_HORIZON_SECONDS });
+      if (!termsDeadline.ok) {
+        if (termsDeadline.code === 'EXPIRED') return Object.freeze({ ok: false as const, code: 'EXPIRED' as const });
+        if (termsDeadline.code === 'HORIZON_EXCEEDED') return Object.freeze({ ok: false as const, code: 'LIMIT_EXCEEDED' as const, reason: 'accept-horizon' });
+        if (termsDeadline.code === 'UNFUNDABLE_WINDOW') return Object.freeze({ ok: false as const, code: 'EXPIRED' as const, reason: 'unfundable-window' });
+        return Object.freeze({ ok: false as const, code: 'INVALID_INPUT' as const });
+      }
+      if (now >= notAfter) return Object.freeze({ ok: false as const, code: 'EXPIRED' as const });
+      if (notAfter - now > BigInt(MAX_PEER_ACCEPT_HORIZON_SECONDS))
+        return Object.freeze({ ok: false as const, code: 'LIMIT_EXCEEDED' as const, reason: 'accept-horizon' });
+      if (envelopeExpiry !== null) {
+        if (now >= envelopeExpiry) return Object.freeze({ ok: false as const, code: 'EXPIRED' as const });
+        if (envelopeExpiry - now > BigInt(MAX_MESSAGE_LIFETIME_SECONDS))
+          return Object.freeze({ ok: false as const, code: 'LIMIT_EXCEEDED' as const, reason: 'envelope-lifetime' });
+      }
       const wire = request.acceptance;
       const result = await verifier.verify({
         terms, role: request.role, signerMessagingKey: request.signerMessagingKey, counterpartyMessagingKey: request.counterpartyMessagingKey,
@@ -87,6 +118,10 @@ export function createEvmPeerAcceptancePorts(options: EvmPeerPortOptions): EvmPe
       }, signal);
       if (!result.ok) return Object.freeze(result.reason === undefined ? { ok: false as const, code: fromVerifier(result.code) }
         : { ok: false as const, code: fromVerifier(result.code), reason: result.reason });
+      const anchorTs = BigInt(result.value.anchor.timestamp), effective = BigInt(result.value.effectiveNotAfterSeconds);
+      if (anchorTs + MAX_ANCHOR_AGE_SECONDS < now) return Object.freeze({ ok: false as const, code: 'UNAVAILABLE' as const, reason: 'stale-block' });
+      if (anchorTs > now + MAX_ANCHOR_FUTURE_SECONDS) return Object.freeze({ ok: false as const, code: 'UNAVAILABLE' as const, reason: 'future-block' });
+      if (anchorTs >= effective || now >= effective) return Object.freeze({ ok: false as const, code: 'EXPIRED' as const });
       return Object.freeze({ ok: true as const, value: result.value });
     },
   });
@@ -94,6 +129,12 @@ export function createEvmPeerAcceptancePorts(options: EvmPeerPortOptions): EvmPe
     admit(evidence: PeerVerifiedEvidence, input: ExchangeReplayScope) {
       const stable = scope(input);
       if (stable === null || !isPeerAcceptanceEvidence(evidence)) return Promise.resolve(Object.freeze({ ok: false as const, code: 'INVALID_INPUT' as const }));
+      if (typeof stable.acceptBeforeSeconds === 'string' && UINT64_POS.test(stable.acceptBeforeSeconds) && BigInt(stable.acceptBeforeSeconds) <= U64) {
+        const acceptBefore = BigInt(stable.acceptBeforeSeconds), now = BigInt(stable.nowSeconds);
+        if (acceptBefore > now && acceptBefore - now > BigInt(MAX_PEER_ACCEPT_HORIZON_SECONDS)) {
+          return Promise.resolve(Object.freeze({ ok: false as const, code: 'LIMIT_EXCEEDED' as const, reason: 'accept-horizon' }));
+        }
+      }
       return serial(async () => {
         const result = await ledger.admitVerified(evidence as PeerAcceptanceEvidence, stable);
         if (result.ok) return Object.freeze({ ok: true as const, value: Object.freeze({ status: result.value.status }) });

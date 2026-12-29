@@ -15,11 +15,25 @@ export const TRADE_TERMS_TYPE = 'TradeTerms(uint8 v,bytes32 orderId,uint64 revis
 export const DOMAIN_TYPE = 'EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)';
 const U64 = (1n << 64n) - 1n, U256 = (1n << 256n) - 1n;
 
+/** D1 acceptance horizon: acceptBeforeSeconds may be at most 7 days ahead at signing or admission. */
+export const MAX_ACCEPT_HORIZON_SECONDS = 604_800;
+/** G16 minimum escrow duration from chain/signing time to escrowExpirySeconds (30 minutes). */
+export const MIN_ESCROW_WINDOW_SECONDS = 1_800;
+/** G16 maximum escrow duration from chain/signing time to escrowExpirySeconds (7 days). */
+export const MAX_ESCROW_WINDOW_SECONDS = 604_800;
+/** D1 funding safety / clock-skew margin (120 seconds). */
+export const MAX_ACCEPT_CLOCK_SKEW_SECONDS = 120;
+
+export type EvmTermsErrorCode = 'INVALID_INPUT' | 'EXPIRED' | 'LIMIT_EXCEEDED';
 export class EvmTermsError extends Error {
-  readonly code = 'INVALID_INPUT' as const;
-  constructor() { super('Invalid EVM trade terms.'); this.name = 'EvmTermsError'; }
+  readonly code: EvmTermsErrorCode;
+  constructor(code: EvmTermsErrorCode = 'INVALID_INPUT', message = 'Invalid EVM trade terms.') {
+    super(message);
+    this.name = 'EvmTermsError';
+    this.code = code;
+  }
 }
-const fail = (): never => { throw new EvmTermsError(); };
+const fail = (code: EvmTermsErrorCode = 'INVALID_INPUT', message?: string): never => { throw new EvmTermsError(code, message); };
 const utf8 = new TextEncoder();
 
 /** Copy exact enumerable data fields without invoking caller accessors. EIP-712 inputs are plain JSON-shaped data. */
@@ -152,12 +166,183 @@ export function verifyEoaSignature(digestHex: string, signature: Uint8Array, exp
   } catch { return false; }
   return recovered === expected;
 }
+export type TradeTermsDeadlineCode = 'INVALID_INPUT' | 'EXPIRED' | 'HORIZON_EXCEEDED' | 'UNFUNDABLE_WINDOW';
+export interface TradeTermsDeadlineOptions {
+  /** Trusted unix seconds (canonical decimal uint64 string or safe non-negative integer). */
+  readonly nowSeconds: string | number;
+  /** Maximum seconds ahead acceptBeforeSeconds may sit from nowSeconds (default MAX_ACCEPT_HORIZON_SECONDS). */
+  readonly maxAcceptHorizonSeconds?: number;
+  /** Optional safety/skew margin: requires nowSeconds + minMarginSeconds < acceptBeforeSeconds (default 0). */
+  readonly minMarginSeconds?: number;
+  /** Require a feasible G16 funding window at or after nowSeconds and before acceptBeforeSeconds (default true). */
+  readonly requireFundableWindow?: boolean;
+}
+export type TradeTermsDeadlineResult =
+  | { readonly ok: true; readonly acceptBeforeSeconds: string; readonly escrowExpirySeconds: string; readonly remainingSeconds: string }
+  | { readonly ok: false; readonly code: TradeTermsDeadlineCode };
+export interface BilateralEoaSignatures {
+  readonly seller: Uint8Array;
+  readonly buyer: Uint8Array;
+}
+export interface BilateralEoaAcceptanceResult {
+  readonly termsHash: string;
+  readonly seller: string;
+  readonly buyer: string;
+  readonly acceptBeforeSeconds: string;
+  readonly escrowExpirySeconds: string;
+  readonly remainingSeconds: string;
+  readonly economicPreparationAllowed: false;
+}
+
+const DEADLINE_OPTION_KEYS = ['nowSeconds', 'maxAcceptHorizonSeconds', 'minMarginSeconds', 'requireFundableWindow'] as const;
+const TRADE_TERMS_TYPED_FIELDS = [['v', 'uint8'], ['orderId', 'bytes32'], ['revision', 'uint64'], ['networkId', 'string'],
+  ['deploymentId', 'string'], ['seller', 'address'], ['buyer', 'address'], ['assetKind', 'uint8'], ['asset', 'address'],
+  ['amountBaseUnits', 'uint256'], ['privateAgreementHash', 'bytes32'], ['capabilitiesHash', 'bytes32'], ['sellerNonce', 'bytes32'],
+  ['acceptBeforeSeconds', 'uint64'], ['escrowExpirySeconds', 'uint64'], ['mode', 'uint8']] as const;
+
+function parseDeadlineOptions(input: unknown): { now: bigint; maxHorizon: bigint; minMargin: bigint; requireFundableWindow: boolean } {
+  try {
+    if (typeof input !== 'object' || input === null || Array.isArray(input)) return fail();
+    const prototype = Object.getPrototypeOf(input);
+    if (prototype !== Object.prototype && prototype !== null) return fail();
+    const ownKeys = Reflect.ownKeys(input);
+    if (ownKeys.length === 0 || ownKeys.some(key => typeof key !== 'string' || !(DEADLINE_OPTION_KEYS as readonly string[]).includes(key))) return fail();
+    const read = (field: string): unknown => {
+      if (!Object.prototype.hasOwnProperty.call(input, field)) return undefined;
+      const descriptor = Object.getOwnPropertyDescriptor(input, field);
+      if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) return fail();
+      return descriptor.value;
+    };
+    const rawNow = read('nowSeconds');
+    let now: bigint;
+    if (typeof rawNow === 'number') {
+      if (!Number.isSafeInteger(rawNow) || rawNow < 0) return fail();
+      now = BigInt(rawNow);
+    } else {
+      now = unsigned(rawNow, U64, 0n);
+    }
+    const rawHorizon = read('maxAcceptHorizonSeconds');
+    let maxHorizon = BigInt(MAX_ACCEPT_HORIZON_SECONDS);
+    if (rawHorizon !== undefined) {
+      if (typeof rawHorizon !== 'number' || !Number.isSafeInteger(rawHorizon) || rawHorizon < 1 || rawHorizon > MAX_ACCEPT_HORIZON_SECONDS) return fail();
+      maxHorizon = BigInt(rawHorizon);
+    }
+    const rawMargin = read('minMarginSeconds');
+    let minMargin = 0n;
+    if (rawMargin !== undefined) {
+      if (typeof rawMargin !== 'number' || !Number.isSafeInteger(rawMargin) || rawMargin < 0 || rawMargin > MAX_ACCEPT_HORIZON_SECONDS) return fail();
+      minMargin = BigInt(rawMargin);
+    }
+    const rawWindow = read('requireFundableWindow');
+    let requireFundableWindow = true;
+    if (rawWindow !== undefined) {
+      if (typeof rawWindow !== 'boolean') return fail();
+      requireFundableWindow = rawWindow;
+    }
+    return { now, maxHorizon, minMargin, requireFundableWindow };
+  } catch { return fail(); }
+}
+
+/**
+ * L03-4: validate TradeTerms acceptance deadline, D1 acceptance horizon and G16 funding-window feasibility against
+ * a trusted unix clock reading. Fails closed on expired, beyond-horizon, unfundable or malformed inputs.
+ */
+export function validateTradeTermsDeadline(terms: EvmTermsInput, options: TradeTermsDeadlineOptions): TradeTermsDeadlineResult {
+  let stableTerms: Readonly<EvmTermsInput>;
+  let parsed: { now: bigint; maxHorizon: bigint; minMargin: bigint; requireFundableWindow: boolean };
+  try {
+    stableTerms = snapshotEvmTerms(terms);
+    tradeTermsStructHash(stableTerms);
+    parsed = parseDeadlineOptions(options);
+  } catch { return Object.freeze({ ok: false as const, code: 'INVALID_INPUT' as const }); }
+  const acceptBefore = BigInt(stableTerms.acceptBeforeSeconds), escrowExpiry = BigInt(stableTerms.escrowExpirySeconds);
+  const { now, maxHorizon, minMargin, requireFundableWindow } = parsed;
+  if (acceptBefore === 0n || now + minMargin >= acceptBefore) return Object.freeze({ ok: false as const, code: 'EXPIRED' as const });
+  if (acceptBefore - now > maxHorizon) return Object.freeze({ ok: false as const, code: 'HORIZON_EXCEEDED' as const });
+  if (requireFundableWindow) {
+    const minEscrow = BigInt(MIN_ESCROW_WINDOW_SECONDS), maxEscrow = BigInt(MAX_ESCROW_WINDOW_SECONDS);
+    if (escrowExpiry < minEscrow) return Object.freeze({ ok: false as const, code: 'UNFUNDABLE_WINDOW' as const });
+    const earliestByWindow = escrowExpiry > maxEscrow ? escrowExpiry - maxEscrow : 0n;
+    const earliest = now > earliestByWindow ? now : earliestByWindow;
+    const latest = acceptBefore - 1n < escrowExpiry - minEscrow ? acceptBefore - 1n : escrowExpiry - minEscrow;
+    if (earliest > latest) return Object.freeze({ ok: false as const, code: 'UNFUNDABLE_WINDOW' as const });
+  }
+  return Object.freeze({ ok: true as const, acceptBeforeSeconds: stableTerms.acceptBeforeSeconds,
+    escrowExpirySeconds: stableTerms.escrowExpirySeconds, remainingSeconds: (acceptBefore - now).toString() });
+}
+
+/**
+ * L03-4: exact eth_signTypedData_v4 JSON for TradeTerms whose EIP-712 digest is evmTermsHash(domain, terms).
+ * Enforces acceptance deadline, D1 horizon and G16 funding-window bounds before any wallet signing prompt.
+ */
+export function tradeTermsTypedData(domain: EvmDomainInput, terms: EvmTermsInput, options: TradeTermsDeadlineOptions): string {
+  const stableDomain = snapshotEvmDomain(domain), stableTerms = snapshotEvmTerms(terms);
+  evmTermsHash(stableDomain, stableTerms);
+  parseDeadlineOptions(options);
+  const checked = validateTradeTermsDeadline(stableTerms, options);
+  if (!checked.ok) {
+    if (checked.code === 'EXPIRED') return fail('EXPIRED', 'EVM trade terms acceptance deadline expired.');
+    if (checked.code === 'HORIZON_EXCEEDED') return fail('LIMIT_EXCEEDED', 'EVM trade terms acceptance horizon exceeded.');
+    return fail('INVALID_INPUT');
+  }
+  return JSON.stringify({
+    types: {
+      EIP712Domain: [['name', 'string'], ['version', 'string'], ['chainId', 'uint256'], ['verifyingContract', 'address']].map(([name, type]) => ({ name, type })),
+      TradeTerms: TRADE_TERMS_TYPED_FIELDS.map(([name, type]) => ({ name, type })),
+    },
+    primaryType: 'TradeTerms',
+    domain: { name: 'P2POfframp', version: '1', chainId: stableDomain.chainId, verifyingContract: stableDomain.verifyingContract },
+    message: {
+      v: 1, orderId: `0x${stableTerms.orderId}`, revision: stableTerms.revision, networkId: stableTerms.networkId,
+      deploymentId: stableTerms.deploymentId, seller: stableTerms.seller, buyer: stableTerms.buyer,
+      assetKind: stableTerms.assetKind === 'native' ? 0 : 1, asset: stableTerms.asset, amountBaseUnits: stableTerms.amountBaseUnits,
+      privateAgreementHash: `0x${stableTerms.privateAgreementHash}`, capabilitiesHash: `0x${stableTerms.capabilitiesHash}`,
+      sellerNonce: `0x${stableTerms.sellerNonce}`, acceptBeforeSeconds: stableTerms.acceptBeforeSeconds,
+      escrowExpirySeconds: stableTerms.escrowExpirySeconds, mode: 0,
+    },
+  });
+}
+
 /**
  * G16 acceptance check: the role selects the stored seller or buyer account; the signed digest never encodes
- * the role. Both acceptances must cover the identical termsHash.
+ * the role. Both acceptances must cover the identical termsHash. When `deadlineOptions` is supplied (L03-4),
+ * expired, beyond-horizon or unfundable terms fail closed.
  */
-export function verifyEoaAcceptance(domain: EvmDomainInput, terms: EvmTermsInput, role: 'seller' | 'buyer', signature: Uint8Array): boolean {
+export function verifyEoaAcceptance(domain: EvmDomainInput, terms: EvmTermsInput, role: 'seller' | 'buyer', signature: Uint8Array,
+  deadlineOptions?: TradeTermsDeadlineOptions): boolean {
   if (role !== 'seller' && role !== 'buyer') return fail();
   const stableDomain = snapshotEvmDomain(domain), stableTerms = snapshotEvmTerms(terms);
-  return verifyEoaSignature(evmTermsHash(stableDomain, stableTerms), signature, role === 'seller' ? stableTerms.seller : stableTerms.buyer);
+  const digest = evmTermsHash(stableDomain, stableTerms);
+  if (deadlineOptions !== undefined) {
+    parseDeadlineOptions(deadlineOptions);
+    const sigValid = verifyEoaSignature(digest, signature, role === 'seller' ? stableTerms.seller : stableTerms.buyer);
+    const deadline = validateTradeTermsDeadline(stableTerms, deadlineOptions);
+    return sigValid && deadline.ok;
+  }
+  return verifyEoaSignature(digest, signature, role === 'seller' ? stableTerms.seller : stableTerms.buyer);
+}
+
+/**
+ * L03-4 bilateral EOA acceptance verification: requires both seller and buyer signatures over the identical
+ * canonical termsHash AND valid acceptance deadline/horizon/window at `deadlineOptions.nowSeconds`.
+ */
+export function verifyBilateralEoaAcceptance(domain: EvmDomainInput, terms: EvmTermsInput, signatures: BilateralEoaSignatures,
+  deadlineOptions: TradeTermsDeadlineOptions): Readonly<BilateralEoaAcceptanceResult> | null {
+  const stableDomain = snapshotEvmDomain(domain), stableTerms = snapshotEvmTerms(terms);
+  const stableSigs = exactDataObject<BilateralEoaSignatures>(signatures, ['seller', 'buyer']);
+  parseDeadlineOptions(deadlineOptions);
+  const digest = evmTermsHash(stableDomain, stableTerms);
+  const sellerOk = verifyEoaSignature(digest, stableSigs.seller, stableTerms.seller);
+  const buyerOk = verifyEoaSignature(digest, stableSigs.buyer, stableTerms.buyer);
+  const deadline = validateTradeTermsDeadline(stableTerms, deadlineOptions);
+  if (!sellerOk || !buyerOk || !deadline.ok) return null;
+  return Object.freeze({
+    termsHash: digest,
+    seller: stableTerms.seller,
+    buyer: stableTerms.buyer,
+    acceptBeforeSeconds: deadline.acceptBeforeSeconds,
+    escrowExpirySeconds: deadline.escrowExpirySeconds,
+    remainingSeconds: deadline.remainingSeconds,
+    economicPreparationAllowed: false as const,
+  });
 }

@@ -212,6 +212,7 @@ function record(state: State, binding: Readonly<PeerAcceptanceV1>, acceptBefore:
       closesAtSeconds: scope?.closesAt ?? null, tombstoned: false, seller: null, buyer: null };
     state.entries.push(entry);
   }
+  if (entry && entry.acceptBeforeSeconds !== null && entry.acceptBeforeSeconds !== acceptBefore) return fail('CONFLICT');
   const other = entry[binding.role === 'seller' ? 'buyer' : 'seller'];
   if (other && (other.account === binding.account || other.ownMessagingKey !== binding.counterpartyMessagingKey ||
       other.counterpartyMessagingKey !== binding.ownMessagingKey)) return fail('CONFLICT');
