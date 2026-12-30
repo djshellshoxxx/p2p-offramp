@@ -104,18 +104,24 @@ const QUOTE = '\\\\*["\'`]';
 /**
  * The only ways a script may mention ReleaseEnabled: stated or assigned the bare literal 0, compared or tested, or named
  * in a list of strings. Every other mention (shorthand, method, getter, update or compound assignment, a key passed to a
- * setter or an entry list) is refused. A name assembled at run time is beyond a static scan.
+ * setter or an entry list) is refused. A name assembled at run time, a pair held in
+ * a variable, or a destructuring default of 0 is beyond a static scan.
  */
 const RELEASE_ENABLED_ZERO_OR_READ = new RegExp(`^(?:${QUOTE})?\\s*\\]?\\s*(?:(?::|=(?!=))\\s*0\\s*[,;})]|[!=]==?|[<>]=|[<>](?![<>])|(?:&&|\\|\\||\\?\\?)(?!=))`);
 const RELEASE_ENABLED_FIRST_ENTRY = new RegExp(`(?<!(?:\\[|\\]\\s*,)\\s*)\\[\\s*${QUOTE}$`);
 const RELEASE_ENABLED_LATER_ENTRY = new RegExp(`["'\`]\\s*,\\s*${QUOTE}$`);
+/** Followed by another string, or by the end of a list that is not itself a computed key, a call target or a loop source. */
+const RELEASE_ENABLED_ENTRY_END = new RegExp(`^${QUOTE}\\s*(?:,\\s*["'\`]|\\]\\s*(?:[,;)}\\]]|$))`);
+/** A list of mixed values is accepted only as the whole value of a variable, never as an argument, spread or inner entry. */
+const RELEASE_ENABLED_NAMED_LIST = new RegExp(`[\\w$]\\s*=\\s*\\[\\s*${QUOTE}$`), RELEASE_ENABLED_MIXED_LIST = new RegExp(`^${QUOTE}\\s*,`);
 function statesOnlyReleaseDisabled(source) {
   const text = source.replace(/\\+(?:u\{0*([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2}))/g,
-    (escape, braced, unicode, hex) => { const code = parseInt(braced ?? unicode ?? hex, 16); return code < 128 ? String.fromCharCode(code) : escape; });
+    (escape, braced, unicode, hex) => { const code = parseInt(braced ?? unicode ?? hex, 16); return code < 128 ? String.fromCharCode(code) : escape; })
+    .replace(/\\(?=[RelasEd])/g, ''); // An escape of an ordinary letter is that letter.
   for (const { index } of text.matchAll(/ReleaseEnabled/g)) {
     const before = text.slice(Math.max(0, index - 64), index), after = text.slice(index + 'ReleaseEnabled'.length, index + 'ReleaseEnabled'.length + 64);
-    const listed = RELEASE_ENABLED_FIRST_ENTRY.test(before) && new RegExp(`^${QUOTE}\\s*(?:,|\\]\\s*(?:[,;)}\\]]|$))`).test(after) ||
-      RELEASE_ENABLED_LATER_ENTRY.test(before) && new RegExp(`^${QUOTE}\\s*(?:\\]|,\\s*["'\`])`).test(after);
+    const listed = (RELEASE_ENABLED_FIRST_ENTRY.test(before) || RELEASE_ENABLED_LATER_ENTRY.test(before)) && RELEASE_ENABLED_ENTRY_END.test(after) ||
+      RELEASE_ENABLED_NAMED_LIST.test(before) && RELEASE_ENABLED_MIXED_LIST.test(after);
     if (/(?:\+\+|--)\s*[\w$.]*(?:\[\s*["'`])?$/.test(before) || !(listed || RELEASE_ENABLED_ZERO_OR_READ.test(after))) return false;
   }
   return true;

@@ -236,7 +236,8 @@ test('FU-22-1: ReleaseEnabled may appear only as a literal 0, a comparison or a 
     assert.equal((await scanBuild(await offlineArtifact(t, profile, { js: accepted }), profile.options)).ReleaseEnabled, 0, profile.name);
     for (const js of ['(ReleaseEnabled)=>({ReleaseEnabled})', '({v:1,ReleaseEnabled,w:2})', '({ReleaseEnabled(){return 1}})', '({get ReleaseEnabled(){return 1}})',
       '(y.ReleaseEnabled++)', '(++y.ReleaseEnabled)', '(y["ReleaseEnabled"]++)', 'Object.defineProperty(y,"ReleaseEnabled",{value:1})', 'Reflect.set(y,"ReleaseEnabled",1)',
-      'm.set("ReleaseEnabled",1)', 'Object.fromEntries([["ReleaseEnabled",1]])', 'Object.fromEntries([["a",0],["ReleaseEnabled",1]])', '({Release\\u0045nabled:1})', '({"Release\\x45nabled":1})', '([y.ReleaseEnabled]=[1])'])
+      'm.set("ReleaseEnabled",1)', 'Object.fromEntries([["ReleaseEnabled",1]])', 'Object.fromEntries([["a",0],["ReleaseEnabled",1]])', 'Object.fromEntries([...Object.entries(y),["ReleaseEnabled",1]])', 'Object.fromEntries([y,["ReleaseEnabled",1]])', 'm.set(...["ReleaseEnabled",1])',
+      '(y["a","ReleaseEnabled"]=1)', '(y["a","ReleaseEnabled"]++)', '["a","ReleaseEnabled"].forEach(k=>{y[k]=1})', '(y["Release\\Enabled"]=1)', '({Release\\u0045nabled:1})', '({"Release\\x45nabled":1})', '([y.ReleaseEnabled]=[1])'])
       await assert.rejects(scanBuild(await offlineArtifact(t, profile, { js: `export const bad = ${js};\n` }), profile.options), { message: profile.release }, `${profile.name}: ${js}`);
   }
 });
