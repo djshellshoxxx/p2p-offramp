@@ -436,3 +436,23 @@ test('D9 a rolled-back local row shows an unmarked local release that was in fac
   err(await env.life.prepare(settle('release', { binding: trade2 })), 'CONFLICT');
   assert.equal(env.wallet.sends, 1);
 }));
+
+// ---------- Review: a refined label must stay readable beside its successor ----------
+test('review: a lost fund superseded by an approval at its nonce never blocks the exit once a later fund is visible', t => withEnv(t, async env => {
+  const lost = await lostSend(env, fund());
+  env.chain.mine(policy.dropAfterBlocks);
+  assert.equal((await outcome(env, lost.intentId)).intent.state, 'expired');
+  const approval = val(await env.life.prepare(approve({ supersedes: lost.intentId })));
+  assert.equal(approval.request.nonce, lost.request.nonce);
+  val(await env.life.submit(approval)); env.chain.mine(2); env.chain.finalized = env.chain.latest().number;
+  assert.equal((await outcome(env, approval.intentId)).outcome, 'finalized');
+  const funding = val(await env.life.prepare(fund()));
+  val(await env.life.submit(funding)); env.chain.mine(2); env.chain.finalized = env.chain.latest().number;
+  assert.equal((await outcome(env, funding.intentId)).outcome, 'finalized');
+  for (let i = 0; i < 3; i++) {
+    const result = await outcome(env, lost.intentId);
+    assert.deepEqual([result.outcome, result.intent.state], ['dropped', 'expired']);
+    assert.equal(env.journal.isTerminalVerified(lost.intentId), true);
+  }
+  val(await env.life.prepare(settle('release')));
+}));

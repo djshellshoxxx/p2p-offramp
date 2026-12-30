@@ -771,7 +771,8 @@ class EvmLifecycle implements EvmTxLifecycle {
               // Never infer replacement from a missing receipt and an unexplained escrow effect.
               // An approval or withdrawal has no escrow effect to see, so a body served as mined holds it as well.
               outcome = visibleEffect && !explained || effects === null && await this.#servedAsMined(hash, latestNumber, read, movingTip) ? 'pending' : 'replaced';
-            } else if (nonceTakenElsewhere) outcome = 'replaced';
+            // A successor at the same nonce only follows a drop. `replaced` beside it would make the journal path unreadable for good.
+            } else if (nonceTakenElsewhere) outcome = path?.reusesNonce ? 'dropped' : 'replaced';
             // An approval without that proof or a recorded hash has no escrow effect to observe.
             else if (effects === null) outcome = 'pending';
             else if (escrowState !== null && effects.includes(escrowState)) {
