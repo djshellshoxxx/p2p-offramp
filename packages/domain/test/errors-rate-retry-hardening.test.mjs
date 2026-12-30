@@ -508,21 +508,31 @@ test('read-retry.ts defends against Object.prototype.{signal,then,value,enumerab
     assert.equal(getterHits, 0);
   }
 
-  // 4. Genuine AbortSignal with hostile own addEventListener/removeEventListener/aborted getters ignores them (0 getter hits); composite AbortSignal.any works under Array @@iterator & Object.prototype.{next,done,value} tampering
+  // 4. Genuine AbortSignal with hostile own addEventListener/removeEventListener getters ignores them (0 hits);
+  //    own aborted/reason overrides fail closed (INVALID_INPUT, 0 hits) across all Node 24.x versions;
+  //    composite AbortSignal.any works under Array @@iterator & Object.prototype.{next,return,done,value} tampering
   {
     const { runtime } = makeClock(0.5);
     const retry = createReadRetrier(runtime);
-    const controller = new AbortController();
+    const listenerCtl = new AbortController();
     let ownHits = 0;
-    Object.defineProperties(controller.signal, {
+    Object.defineProperties(listenerCtl.signal, {
       addEventListener: { configurable: true, get() { ownHits++; throw new Error('SECRET add'); } },
       removeEventListener: { configurable: true, get() { ownHits++; throw new Error('SECRET remove'); } },
+    });
+    const listenerRes = await retry(async () => ({ ok: true, value: 42 }), { signal: listenerCtl.signal, operationId: id });
+    assert.equal(listenerRes.ok, true);
+    assert.equal(listenerRes.value, 42);
+    assert.equal(ownHits, 0);
+
+    const abortedOverrideCtl = new AbortController();
+    Object.defineProperties(abortedOverrideCtl.signal, {
       aborted: { configurable: true, get() { ownHits++; throw new Error('SECRET aborted'); } },
       reason: { configurable: true, get() { ownHits++; throw new Error('SECRET reason'); } },
     });
-    const res = await retry(async () => ({ ok: true, value: 42 }), { signal: controller.signal, operationId: id });
-    assert.equal(res.ok, true);
-    assert.equal(res.value, 42);
+    const abortedOverrideRes = await retry(async () => ({ ok: true, value: 99 }), { signal: abortedOverrideCtl.signal, operationId: id });
+    assert.equal(abortedOverrideRes.ok, false);
+    assert.equal(abortedOverrideRes.error.code, 'INVALID_INPUT');
     assert.equal(ownHits, 0);
 
     const compositeBase = new AbortController();
@@ -715,7 +725,7 @@ test('read-retry.ts defends against Object.prototype.{signal,then,value,enumerab
         [RegExp.prototype, 'test', { configurable: true, writable: true, value: boom }],
         [AbortController.prototype, 'abort', { configurable: true, writable: true, value: boom }],
         [AbortController.prototype, 'signal', { configurable: true, get: boom }],
-        [AbortSignal.prototype, 'aborted', { configurable: true, get: boom }],
+        [AbortSignal.prototype, 'aborted', { configurable: true, get: () => true }],
         [Object, 'freeze', { configurable: true, writable: true, value: () => ({ ok: true, forged: true }) }],
         [Object, 'hasOwn', { configurable: true, writable: true, value: () => false }],
         [String.prototype, 'toLowerCase', { configurable: true, writable: true, value: () => 'spoofed' }],
@@ -775,5 +785,15 @@ test('read-retry.ts defends against Object.prototype.{signal,then,value,enumerab
 
     assert.equal(results.defaultRes.ok, true);
     assert.equal(results.defaultRes.value, 'default-runtime-ok');
+
+    // 7d. Spoofing AbortSignal.prototype.aborted -> false must NEVER suppress cancellation on an aborted signal
+    const abortedCtl = new AbortController();
+    abortedCtl.abort();
+    const cancelledRes = await withPatchesAsync(
+      [[AbortSignal.prototype, 'aborted', { configurable: true, get: () => false }]],
+      () => retry(async () => ({ ok: true, value: 'should-not-run' }), { signal: abortedCtl.signal, operationId: id }),
+    );
+    assert.equal(cancelledRes.ok, false);
+    assert.equal(cancelledRes.error.code, 'CANCELLED');
   }
 });

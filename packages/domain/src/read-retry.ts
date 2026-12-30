@@ -20,22 +20,25 @@ type ReadOperation<T> = (signal: AbortSignal) => Promise<CoreResult<T>>;
 type Retrier = <T>(operation: ReadOperation<T>, options: ReadRetryOptions) => Promise<CoreResult<T>>;
 
 const nativeGlobal = globalThis;
-const NativeAbortController = AbortController;
+const NativeAbortController = typeof AbortController === 'function' ? AbortController : undefined;
+const NativeAbortSignal = typeof AbortSignal === 'function' ? AbortSignal : undefined;
+const NativeEventTarget = typeof EventTarget === 'function' ? EventTarget : undefined;
 const NativePromise = Promise;
 const NativeUint32Array = Uint32Array;
 const NativeArrayBuffer = ArrayBuffer;
 const NativeDataView = DataView;
 const NativeSet = Set;
-const nativeSetTimeout = setTimeout;
-const nativeClearTimeout = clearTimeout;
-const nativeQueueMicrotask = queueMicrotask;
-const nativePerformance = performance;
-const nativePerformanceNow = performance.now;
+const nativeSetTimeout = typeof nativeGlobal.setTimeout === 'function' ? nativeGlobal.setTimeout : undefined;
+const nativeClearTimeout = typeof nativeGlobal.clearTimeout === 'function' ? nativeGlobal.clearTimeout : undefined;
+const nativeQueueMicrotask = typeof nativeGlobal.queueMicrotask === 'function' ? nativeGlobal.queueMicrotask : undefined;
+const nativePerformance = nativeGlobal.performance;
+const nativePerformanceNow = nativePerformance && typeof nativePerformance.now === 'function' ? nativePerformance.now : undefined;
 const numberIsFinite = Number.isFinite;
 const mathFloor = Math.floor;
 const mathMax = Math.max;
 const mathMin = Math.min;
 const objectCreate = Object.create;
+const objectDefineProperty = Object.defineProperty;
 const objectFreeze = Object.freeze;
 const objectGetPrototypeOf = Object.getPrototypeOf;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -49,23 +52,32 @@ const symbolIterator = Symbol.iterator;
 const setAdd = NativeSet.prototype.add;
 const setHas = NativeSet.prototype.has;
 
-const nativeSignalPrototype = AbortSignal.prototype;
-const nativeEventTargetPrototype = EventTarget.prototype;
-const nativeAddListener = nativeEventTargetPrototype.addEventListener;
-const nativeRemoveListener = nativeEventTargetPrototype.removeEventListener;
-const abortControllerAbort = NativeAbortController.prototype.abort;
-const abortControllerSignalGet = objectGetOwnPropertyDescriptor(NativeAbortController.prototype, 'signal')!.get!;
-const abortSignalAbortedGet = objectGetOwnPropertyDescriptor(nativeSignalPrototype, 'aborted')!.get!;
-const nativeSignalAny = typeof (AbortSignal as unknown as { any?: (signals: Iterable<AbortSignal>) => AbortSignal }).any === 'function'
-  ? (AbortSignal as unknown as { any: (signals: Iterable<AbortSignal>) => AbortSignal }).any.bind(AbortSignal)
+const nativeSignalPrototype = NativeAbortSignal ? NativeAbortSignal.prototype : undefined;
+const nativeEventTargetPrototype = NativeEventTarget ? NativeEventTarget.prototype : undefined;
+const nativeAddListener = nativeEventTargetPrototype ? nativeEventTargetPrototype.addEventListener : undefined;
+const nativeRemoveListener = nativeEventTargetPrototype ? nativeEventTargetPrototype.removeEventListener : undefined;
+const abortControllerAbort = NativeAbortController ? NativeAbortController.prototype.abort : undefined;
+const abortControllerSignalGet = NativeAbortController
+  ? objectGetOwnPropertyDescriptor(NativeAbortController.prototype, 'signal')?.get
   : undefined;
+const abortSignalAbortedGet = nativeSignalPrototype
+  ? objectGetOwnPropertyDescriptor(nativeSignalPrototype, 'aborted')?.get
+  : undefined;
+const nativeSignalAny: ((signals: Iterable<AbortSignal>) => AbortSignal) | undefined =
+  NativeAbortSignal && typeof (NativeAbortSignal as unknown as { any?: unknown }).any === 'function'
+    ? (NativeAbortSignal as unknown as { any: (signals: Iterable<AbortSignal>) => AbortSignal }).any.bind(NativeAbortSignal)
+    : undefined;
 
 // Capture internal hook symbols defined on AbortSignal.prototype / EventTarget.prototype (e.g. Node 24
 // kNewListener / kRemoveListener) so a tampered genuine AbortSignal cannot intercept listener attachment.
 const PROTOTYPE_HOOK_SYMBOLS = (() => {
   const syms = new NativeSet<symbol>();
-  for (const proto of [nativeSignalPrototype, nativeEventTargetPrototype]) {
-    const own = objectGetOwnPropertySymbols(proto);
+  if (nativeSignalPrototype) {
+    const own = objectGetOwnPropertySymbols(nativeSignalPrototype);
+    for (let i = 0; i < own.length; i++) reflectApply(setAdd, syms, [own[i]!]);
+  }
+  if (nativeEventTargetPrototype) {
+    const own = objectGetOwnPropertySymbols(nativeEventTargetPrototype);
     for (let i = 0; i < own.length; i++) reflectApply(setAdd, syms, [own[i]!]);
   }
   return syms;
@@ -105,8 +117,8 @@ const nativeIsProxy: ((value: unknown) => boolean) | undefined = (() => {
 
 const BRAND_OK_SENTINEL = objectFreeze(objectCreate(null));
 
-function hasAbortSignalBrand(input: unknown): boolean {
-  if (!nativeSignalAny) return true;
+function probeSentinelBrand(input: unknown): boolean {
+  if (!nativeSignalAny) return false;
   let yielded = false;
   let brandPassed = false;
   const iterable = objectCreate(null) as Record<symbol, () => Iterator<AbortSignal>>;
@@ -120,9 +132,6 @@ function hasAbortSignalBrand(input: unknown): boolean {
         step.value = input as AbortSignal;
         return step as IteratorResult<AbortSignal>;
       }
-      // WebIDL sequence<AbortSignal> validates signals[0] before calling next() again.
-      // Throwing a private sentinel exits AbortSignal.any() before its loop (which in Node <= 24.15
-      // reads signal.aborted via ordinary property lookup) and avoids allocating a composite signal.
       brandPassed = true;
       throw BRAND_OK_SENTINEL;
     };
@@ -133,6 +142,58 @@ function hasAbortSignalBrand(input: unknown): boolean {
     return false;
   } catch (err) {
     return brandPassed && err === BRAND_OK_SENTINEL;
+  }
+}
+
+function makeSingleSignalIterable(input: unknown): Iterable<AbortSignal> {
+  let yielded = false;
+  const iterable = objectCreate(null) as Record<symbol, () => Iterator<AbortSignal>>;
+  iterable[symbolIterator] = () => {
+    const iter = objectCreate(null) as { next(): IteratorResult<AbortSignal> };
+    iter.next = () => {
+      const step = objectCreate(null) as { done: boolean; value: AbortSignal | undefined };
+      if (!yielded) {
+        yielded = true;
+        step.done = false;
+        step.value = input as AbortSignal;
+      } else {
+        step.done = true;
+        step.value = undefined;
+      }
+      return step as IteratorResult<AbortSignal>;
+    };
+    return iter;
+  };
+  return iterable as unknown as Iterable<AbortSignal>;
+}
+
+// Verify at module load whether AbortSignal.any validates signals[0]'s internal brand before calling next()
+// a second time (true on Chromium/Firefox/WebKit and Node >= 24.16; false on Node <= 24.15 which collects
+// the iterable before running validateAbortSignal).
+const sentinelBrandCheckSupported: boolean = (() => {
+  if (!nativeSignalAny || !nativeSignalPrototype || !NativeAbortController) return false;
+  try {
+    const real = new NativeAbortController().signal;
+    const forged = objectCreate(nativeSignalPrototype);
+    const syms = objectGetOwnPropertySymbols(real);
+    for (let i = 0; i < syms.length; i++) {
+      const d = objectGetOwnPropertyDescriptor(real, syms[i]!);
+      if (d) objectDefineProperty(forged, syms[i]!, d);
+    }
+    return !probeSentinelBrand(forged) && probeSentinelBrand(real);
+  } catch {
+    return false;
+  }
+})();
+
+function hasAbortSignalBrand(input: unknown): boolean {
+  if (!nativeSignalAny) return true;
+  if (sentinelBrandCheckSupported) return probeSentinelBrand(input);
+  try {
+    nativeSignalAny(makeSingleSignalIterable(input));
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -147,6 +208,7 @@ function isHex32(input: unknown): input is string {
 
 function isValidAbortSignal(input: unknown): input is AbortSignal {
   if (typeof input !== 'object' || input === null) return false;
+  if (!nativeSignalPrototype || !nativeEventTargetPrototype || !abortSignalAbortedGet) return false;
   try {
     if (nativeIsProxy) {
       let cur: object | null = input;
@@ -163,6 +225,12 @@ function isValidAbortSignal(input: unknown): input is AbortSignal {
     if (objectGetPrototypeOf(input) !== nativeSignalPrototype) return false;
     if (objectGetPrototypeOf(nativeSignalPrototype) !== nativeEventTargetPrototype) return false;
     if (objectGetPrototypeOf(nativeEventTargetPrototype) !== objectPrototype) return false;
+    // Reject any own property shadowing AbortSignal's state accessors ('aborted' / 'reason') so
+    // tampered signals fail closed across all runtimes and Node <= 24.15 AbortSignal.any never
+    // invokes an attacker's own getter. (Own addEventListener/removeEventListener properties are
+    // already bypassed because we invoke captured EventTarget.prototype methods directly.)
+    if (objectGetOwnPropertyDescriptor(input, 'aborted') !== undefined) return false;
+    if (objectGetOwnPropertyDescriptor(input, 'reason') !== undefined) return false;
     // Reject tampered own internal symbols (accessor replacements or shadowed prototype hook symbols).
     const ownSymbols = objectGetOwnPropertySymbols(input);
     for (let i = 0; i < ownSymbols.length; i++) {
@@ -171,9 +239,8 @@ function isValidAbortSignal(input: unknown): input is AbortSignal {
       const d = objectGetOwnPropertyDescriptor(input, sym);
       if (!d || !objectHasOwn(d, 'value')) return false;
     }
-    // On Node (where nativeIsProxy ran first), enforce internal WebIDL brand check AFTER own-symbol
-    // sanitization so forged Object.create(AbortSignal.prototype) with copied own symbols is rejected
-    // without ever reading signal.aborted or allocating a composite AbortSignal.
+    // On Node (where nativeIsProxy ran first), enforce internal WebIDL brand check AFTER own-name and
+    // own-symbol sanitization so forged Object.create(AbortSignal.prototype) with copied own symbols is rejected.
     if (nativeIsProxy && !hasAbortSignalBrand(input)) return false;
     const aborted = reflectApply(abortSignalAbortedGet, input, []);
     return typeof aborted === 'boolean';
@@ -183,19 +250,25 @@ function isValidAbortSignal(input: unknown): input is AbortSignal {
 }
 
 function signalAborted(sig: AbortSignal): boolean {
+  if (!abortSignalAbortedGet) return true;
   return reflectApply(abortSignalAbortedGet, sig, []) === true;
 }
 
 function signalOf(controller: AbortController): AbortSignal {
+  if (!abortControllerSignalGet) throw RUNTIME_FAULT;
   return reflectApply(abortControllerSignalGet, controller, []) as AbortSignal;
 }
 
 function abortController(controller: AbortController): void {
+  if (!abortControllerAbort) return;
   try { reflectApply(abortControllerAbort, controller, []); } catch { /* Already aborted. */ }
 }
 
 const runtime: ReadRetryRuntime = {
-  now: () => reflectApply(nativePerformanceNow, nativePerformance, []) as number,
+  now: () => {
+    if (!nativePerformance || !nativePerformanceNow) throw RUNTIME_FAULT;
+    return reflectApply(nativePerformanceNow, nativePerformance, []) as number;
+  },
   random: () => {
     const buf = new NativeUint32Array(1);
     try {
@@ -215,6 +288,7 @@ const runtime: ReadRetryRuntime = {
     }
   },
   schedule(callback, delayMs) {
+    if (!nativeSetTimeout || !nativeClearTimeout) throw RUNTIME_FAULT;
     const timer = reflectApply(nativeSetTimeout, nativeGlobal, [callback, delayMs]) as ReturnType<typeof setTimeout>;
     return () => { reflectApply(nativeClearTimeout, nativeGlobal, [timer]); };
   },
@@ -255,6 +329,11 @@ export function createReadRetrier(time: ReadRetryRuntime): Retrier {
 
     if (typeof operation !== 'function' || !isValidAbortSignal(rawSignal)) return error('INVALID_INPUT');
     if (rawIsCurrent !== undefined && typeof rawIsCurrent !== 'function') return error('INVALID_INPUT');
+    if (!NativeAbortController || !nativeAddListener || !nativeRemoveListener || !nativeQueueMicrotask) return error('UNAVAILABLE');
+    const AbortCtl = NativeAbortController;
+    const addListener = nativeAddListener;
+    const removeListener = nativeRemoveListener;
+    const queueMicro = nativeQueueMicrotask;
     const externalSignal = rawSignal;
     const isCurrentFn = rawIsCurrent as (() => boolean) | undefined;
 
@@ -288,7 +367,7 @@ export function createReadRetrier(time: ReadRetryRuntime): Retrier {
     };
     const attempt = (budget: number): Promise<{ readonly result: CoreResult<T>; readonly operationSettled: boolean }> =>
       new NativePromise(resolve => {
-        const controller = new NativeAbortController();
+        const controller = new AbortCtl();
         const attemptSignal = signalOf(controller);
         let finished = false, settled = false, timedOut = false;
         let clearTimer: () => void = () => undefined;
@@ -296,7 +375,7 @@ export function createReadRetrier(time: ReadRetryRuntime): Retrier {
           if (finished) return;
           finished = true;
           cancelTimer(clearTimer);
-          try { reflectApply(nativeRemoveListener, externalSignal, ['abort', onAbort]); } catch { /* Cleanup cannot throw. */ }
+          try { reflectApply(removeListener, externalSignal, ['abort', onAbort]); } catch { /* Cleanup cannot throw. */ }
           // Use a null-prototype box so Promise resolution never consults Object.prototype.then.
           const outcome = objectCreate(null) as { result: CoreResult<T>; operationSettled: boolean };
           outcome.result = runtimeFailed ? error('UNAVAILABLE') : result;
@@ -305,7 +384,7 @@ export function createReadRetrier(time: ReadRetryRuntime): Retrier {
         };
         const onAbort = (): void => { abortController(controller); finish(error('CANCELLED')); };
         try {
-          reflectApply(nativeAddListener, externalSignal, ['abort', onAbort, ONCE_LISTENER_OPTIONS]);
+          reflectApply(addListener, externalSignal, ['abort', onAbort, ONCE_LISTENER_OPTIONS]);
         } catch {
           runtimeFailed = true; abortController(controller); finish(error('UNAVAILABLE')); return;
         }
@@ -314,7 +393,7 @@ export function createReadRetrier(time: ReadRetryRuntime): Retrier {
             timedOut = true;
             abortController(controller);
             // Retry only after an abort-aware adapter's actual promise has settled.
-            reflectApply(nativeQueueMicrotask, nativeGlobal, [() => finish(current() ? error('TIMEOUT') : error('CANCELLED'))]);
+            reflectApply(queueMicro, nativeGlobal, [() => finish(current() ? error('TIMEOUT') : error('CANCELLED'))]);
           }, mathMin(READ_ATTEMPT_TIMEOUT_MS, budget));
           if (typeof cancel !== 'function') throw RUNTIME_FAULT;
           clearTimer = cancel;
@@ -360,12 +439,12 @@ export function createReadRetrier(time: ReadRetryRuntime): Retrier {
       let clearTimer: () => void = () => undefined;
       const finish = (valid: boolean): void => {
         if (done) return; done = true; cancelTimer(clearTimer);
-        try { reflectApply(nativeRemoveListener, externalSignal, ['abort', onAbort]); } catch { /* Cleanup cannot throw. */ }
+        try { reflectApply(removeListener, externalSignal, ['abort', onAbort]); } catch { /* Cleanup cannot throw. */ }
         resolve(valid && !runtimeFailed);
       };
       const onAbort = (): void => finish(false);
       try {
-        reflectApply(nativeAddListener, externalSignal, ['abort', onAbort, ONCE_LISTENER_OPTIONS]);
+        reflectApply(addListener, externalSignal, ['abort', onAbort, ONCE_LISTENER_OPTIONS]);
       } catch {
         runtimeFailed = true; finish(false); return;
       }
