@@ -340,4 +340,50 @@ test('generator scrubs hostile GIT_* and NODE_OPTIONS env vars and ignores git r
   }
 });
 
+test('generator refuses world-writable node by default and permits owned RUNNER_TOOL_CACHE only under GITHUB_ACTIONS=true', async t => {
+  const { chmod } = await import('node:fs/promises');
+  const { root, main } = await fixture(t);
+  const fakeCache = await realpath(await mkdtemp(join(tmpdir(), 'p2p-docs-toolcache-')));
+  t.after(() => rm(fakeCache, { recursive: true, force: true }));
+  const binDir = join(fakeCache, 'node', '24', 'bin');
+  await mkdir(binDir, { recursive: true });
+  const nodeShim = join(binDir, 'node');
+  await writeFile(nodeShim, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} "$@"\n`);
+  await chmod(nodeShim, 0o777);
+  await chmod(binDir, 0o777);
+  const gitOnlyDir = await realpath(await mkdtemp(join(tmpdir(), 'p2p-docs-gitonly-')));
+  t.after(() => rm(gitOnlyDir, { recursive: true, force: true }));
+  await chmod(gitOnlyDir, 0o755);
+  await symlink(resolveTool('git'), join(gitOnlyDir, 'git'));
+  const cacheOnlyPath = `${binDir}:${gitOnlyDir}`;
+
+  const realPython = execFileSync(resolveTool('python'), ['-c', 'import sys; print(sys.executable)'], {
+    cwd: root, env: isolated, encoding: 'utf8', timeout: 30_000,
+  }).trim();
+
+  // 1. Without GITHUB_ACTIONS=true, a 0o777 node dir/binary must be refused.
+  const envNoCi = { ...isolated, PATH: cacheOnlyPath };
+  delete envNoCi.GITHUB_ACTIONS;
+  delete envNoCi.RUNNER_TOOL_CACHE;
+  const refusedNoCi = spawnSync(realPython, ['scripts/docs/generate.py', main], {
+    cwd: root, env: envNoCi, encoding: 'utf8', timeout: 60_000,
+  });
+  assert.notEqual(refusedNoCi.status, 0);
+  assert.match(refusedNoCi.stderr, /TOOL_UNAVAILABLE/);
+
+  // 2. With GITHUB_ACTIONS=true and RUNNER_TOOL_CACHE=/tmp (forbidden root), 0o777 node must still be refused.
+  const refusedTmpCache = spawnSync(realPython, ['scripts/docs/generate.py', main], {
+    cwd: root, env: { ...envNoCi, GITHUB_ACTIONS: 'true', RUNNER_TOOL_CACHE: tmpdir() }, encoding: 'utf8', timeout: 60_000,
+  });
+  assert.notEqual(refusedTmpCache.status, 0);
+  assert.match(refusedTmpCache.stderr, /TOOL_UNAVAILABLE/);
+
+  // 3. With GITHUB_ACTIONS=true and owned RUNNER_TOOL_CACHE containing binDir, generation succeeds.
+  const allowedCi = spawnSync(realPython, ['scripts/docs/generate.py', main], {
+    cwd: root, env: { ...envNoCi, GITHUB_ACTIONS: 'true', RUNNER_TOOL_CACHE: fakeCache }, encoding: 'utf8', timeout: 60_000,
+  });
+  assert.equal(allowedCi.status, 0, allowedCi.stderr);
+});
+
+
 

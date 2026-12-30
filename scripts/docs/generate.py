@@ -1,6 +1,6 @@
 from pathlib import Path
 from urllib.parse import urlsplit
-import argparse, hashlib, ipaddress, json, os, posixpath, re, secrets, stat, subprocess, sys, time
+import argparse, hashlib, ipaddress, json, os, posixpath, re, secrets, stat, subprocess, sys, tempfile, time
 
 root = Path(__file__).resolve().parents[2]
 sha = lambda b: hashlib.sha256(b).hexdigest()
@@ -61,7 +61,35 @@ def safe_node_env():
     return base_env()
 
 
-def _is_unsafe_path(path, expect_dir):
+def _is_within_root(path, root_dir):
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        return False
+    return real == root_dir or real.startswith(root_dir + os.sep)
+
+
+def _trusted_ci_toolcache_root():
+    # GitHub Actions hosted runners pre-chmod $RUNNER_TOOL_CACHE (/opt/hostedtoolcache) to 0777.
+    if os.name == 'nt' or os.environ.get('GITHUB_ACTIONS') != 'true':
+        return None
+    raw = os.environ.get('RUNNER_TOOL_CACHE', '')
+    if not isinstance(raw, str) or not raw or '\0' in raw or not os.path.isabs(raw):
+        return None
+    try:
+        real = os.path.realpath(raw)
+        forbidden = {'/', '/tmp', '/var/tmp', os.path.realpath(tempfile.gettempdir())}
+        if real in forbidden:
+            return None
+        info = os.stat(real)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid()):
+        return None
+    return real
+
+
+def _is_unsafe_path(path, expect_dir, ci_cache_root=None):
     try:
         info = os.stat(path)
     except OSError:
@@ -73,7 +101,10 @@ def _is_unsafe_path(path, expect_dir):
         if not stat.S_ISREG(info.st_mode):
             return True
     if os.name != 'nt' and (info.st_mode & 0o002) != 0:
-        return True
+        if ci_cache_root is None:
+            return True
+        if info.st_uid not in (0, os.getuid()) or not _is_within_root(path, ci_cache_root):
+            return True
     return False
 
 
@@ -85,8 +116,10 @@ def resolve_tool(name, env):
     if os.name == 'nt':
         pathext = [ext for ext in env.get('PATHEXT', '.EXE;.CMD;.BAT').split(';') if ext]
         suffixes = [''] + pathext
-    for directory in search_path.split(os.pathsep):
-        if not directory or not os.path.isabs(directory) or _is_unsafe_path(directory, True):
+    directories = [d for d in search_path.split(os.pathsep) if d and '\0' not in d and os.path.isabs(d)]
+    # Pass 1: strictly require non-world-writable directories and executables.
+    for directory in directories:
+        if _is_unsafe_path(directory, True):
             continue
         for suffix in suffixes:
             candidate = os.path.join(directory, name + suffix)
@@ -94,6 +127,18 @@ def resolve_tool(name, env):
                 continue
             if os.access(candidate, os.X_OK):
                 return candidate
+    # Pass 2: on GitHub Actions only, permit owned executables inside $RUNNER_TOOL_CACHE.
+    ci_cache_root = _trusted_ci_toolcache_root()
+    if ci_cache_root is not None:
+        for directory in directories:
+            if not _is_within_root(directory, ci_cache_root) or _is_unsafe_path(directory, True, ci_cache_root):
+                continue
+            for suffix in suffixes:
+                candidate = os.path.join(directory, name + suffix)
+                if _is_unsafe_path(candidate, False, ci_cache_root):
+                    continue
+                if os.access(candidate, os.X_OK):
+                    return candidate
     refuse('TOOL_UNAVAILABLE', f'could not locate safe executable {name}')
 
 
