@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { settlementEvidenceFromDeferredPayout, settlementViewOf } from '../src/trade-status.ts';
 import { deriveTradeStatus, recommendedFundingDeadline, BUYER_PAYMENT_CUTOFF_SECONDS, BUYER_MIN_PAYMENT_WINDOW_SECONDS, SELLER_FUNDING_CUTOFF_SECONDS, FUNDING_SUBMISSION_MARGIN_SECONDS, TRADE_STATUSES, TRADE_STATUS_MODEL, TRADE_PROGRESS_STEPS } from '../index.ts';
 
 const ACCEPT = '1000', EXPIRY = '5000';
@@ -380,6 +381,9 @@ test('property: every valid combination yields one frozen, non-authorizing view;
           assert.ok(chainTimeSeconds !== null && BigInt(EXPIRY) - BigInt(chainTimeSeconds) >= BigInt(BUYER_PAYMENT_CUTOFF_SECONDS));
           assert.ok(deviceTimeSeconds === null || BigInt(EXPIRY) - BigInt(deviceTimeSeconds) >= BigInt(BUYER_PAYMENT_CUTOFF_SECONDS), JSON.stringify(input));
         }
+        // Without settlement evidence no status, label or combination claims a credit or a delivery.
+        assert.equal(view.settlement !== null, view.status === 'completed' || view.status === 'refunded');
+        if (view.settlement) assert.deepEqual([view.settlement.credit, view.settlement.delivery], ['unknown', 'unknown']);
         if (role === 'seller') assert.equal(view.paymentGuidance, 'not-applicable');
         if (view.status === 'refund-available' || view.terminal) assert.deepEqual(view.releaseRequirements, []);
         if (!healthy && chainOption !== null) assert.equal(view.status, 'indeterminate');
@@ -393,4 +397,83 @@ test('docs/ux/trade-status-model.json is the exact published copy of TRADE_STATU
   const published = JSON.parse(await readFile(new URL('../../../docs/ux/trade-status-model.json', import.meta.url), 'utf8'));
   assert.deepEqual(published, JSON.parse(JSON.stringify(TRADE_STATUS_MODEL)));
   assert.deepEqual(Object.keys(published.statuses).sort(), [...TRADE_STATUSES].sort());
+});
+
+const EVM_EVIDENCE = [
+  // payout, withdrawal, credit, delivery
+  ['unknown', 'none', 'unknown', 'unknown'], ['pushed', 'none', 'not-created', 'received'], ['deferred', 'none', 'created', 'awaiting-withdrawal'],
+  ['deferred', 'unproven', 'created', 'withdrawal-unproven'], ['deferred', 'provisional', 'created', 'provisional'], ['deferred', 'finalized', 'created', 'received'],
+];
+const SOLANA_EVIDENCE = [['unknown', 'unknown'], ['not-observed', 'awaiting-payout'], ['provisional', 'provisional'], ['finalized', 'received']];
+
+test('L11-5 decision, credit and delivery are three facts, and each chain keeps its own payout model', () => {
+  for (const [state, recipient, status] of [['released', 'buyer', 'completed'], ['refunded', 'seller', 'refunded']]) {
+    const settled = settlement => deriveTradeStatus(base({ role: 'buyer', chain: fresh(state), ...(settlement === undefined ? {} : { settlement }) }));
+    for (const none of [undefined, null]) {
+      assert.deepEqual(settled(none).settlement, { chain: null, decision: state, recipient, credit: 'unknown', delivery: 'unknown' });
+    }
+    for (const [payout, withdrawal, credit, delivery] of EVM_EVIDENCE) {
+      const view = settled({ chain: 'evm', payout, withdrawal });
+      assert.equal(view.status, status);
+      assert.deepEqual(view.settlement, { chain: 'evm', decision: state, recipient, credit, delivery });
+      assert.ok(Object.isFrozen(view.settlement));
+    }
+    for (const [payout, delivery] of SOLANA_EVIDENCE) {
+      assert.deepEqual(settled({ chain: 'solana', payout }).settlement, { chain: 'solana', decision: state, recipient, credit: 'not-used', delivery });
+    }
+  }
+  // The buyer is sent to look at their wallet until this trade's own delivery is final.
+  const next = settlement => deriveTradeStatus(base({ role: 'buyer', chain: fresh('released'), settlement })).nextAction;
+  assert.equal(next(null), 'check-wallet-keep-receipt');
+  assert.equal(next({ chain: 'evm', payout: 'deferred', withdrawal: 'unproven' }), 'check-wallet-keep-receipt');
+  assert.equal(next({ chain: 'solana', payout: 'not-observed' }), 'check-wallet-keep-receipt');
+  assert.equal(next({ chain: 'evm', payout: 'pushed', withdrawal: 'none' }), 'keep-receipt');
+});
+
+test('L11-5 a credit balance, a mixed-chain shape or an impossible withdrawal is refused, never read as delivery', () => {
+  let reads = 0;
+  const trap = { chain: 'evm', withdrawal: 'none' }; Object.defineProperty(trap, 'payout', { enumerable: true, get() { reads++; return 'pushed'; } });
+  for (const [index, settlement] of [
+    { chain: 'evm', payout: 'deferred', withdrawal: 'none', creditOf: '0' }, { chain: 'evm', creditOf: '0' }, { chain: 'evm', payout: 'deferred' },
+    { chain: 'solana', payout: 'deferred' }, { chain: 'solana', payout: 'finalized', withdrawal: 'none' }, { chain: 'evm', payout: 'finalized', withdrawal: 'none' },
+    { chain: 'evm', payout: 'pushed', withdrawal: 'finalized' }, { chain: 'evm', payout: 'unknown', withdrawal: 'provisional' },
+    { payout: 'pushed', withdrawal: 'none' }, { chain: 'other', payout: 'pushed', withdrawal: 'none' }, 'paid', true, [], trap,
+  ].entries()) {
+    const view = deriveTradeStatus(base({ chain: fresh('released'), settlement }));
+    assert.deepEqual([view.status, view.reason, view.settlement], ['indeterminate', 'invalid-input', null], `case ${index}`);
+  }
+  assert.equal(reads, 0);
+});
+
+test('L11-5 settlement evidence never settles, unblocks or outruns the escrow read', () => {
+  const pushed = { chain: 'evm', payout: 'pushed', withdrawal: 'none' }, paid = { chain: 'solana', payout: 'finalized' };
+  for (const settlement of [pushed, paid]) {
+    for (const freshness of ['loading', 'stale', 'unavailable', 'reorged']) {
+      const view = deriveTradeStatus(base({ chain: { ...fresh('released'), freshness }, settlement }));
+      assert.deepEqual([view.status, view.settlement], ['indeterminate', null]);
+    }
+    assert.equal(deriveTradeStatus(base({ chain: fresh('released', 'provisional'), settlement })).status, 'awaiting-confirmation');
+    assert.equal(deriveTradeStatus(base({ chain: fresh('released'), pendingActions: ['other'], settlement })).settlement, null);
+    // A finalized escrow that is still open contradicts a finalized settlement: nobody is told to pay, fund or release.
+    for (const state of ['absent', 'funded']) for (const role of ['seller', 'buyer']) {
+      const view = deriveTradeStatus(base({ role, chain: fresh(state), settlement }));
+      assert.deepEqual([view.status, view.reason, view.nextAction, view.settlement], ['indeterminate', 'conflicting-records', 'refresh', null]);
+    }
+  }
+  // Evidence that claims nothing changes nothing.
+  for (const settlement of [null, { chain: 'evm', payout: 'unknown', withdrawal: 'none' }, { chain: 'solana', payout: 'not-observed' }]) {
+    assert.deepEqual(deriveTradeStatus(base({ chain: fresh('funded'), settlement })), deriveTradeStatus(base({ chain: fresh('funded') })));
+  }
+});
+
+test('L11-5 every deferred-payout status keeps its own meaning, and only finalized trade evidence is received', () => {
+  const statuses = ['push-settled', 'deferred-pending', 'credit-change-unproven', 'withdrawn-provisional', 'withdrawn-finalized'];
+  const views = statuses.map(status => settlementViewOf('released', settlementEvidenceFromDeferredPayout(status)));
+  assert.deepEqual(views.map(view => view.delivery), ['received', 'awaiting-withdrawal', 'withdrawal-unproven', 'provisional', 'received']);
+  assert.equal(new Set(views.map(view => `${view.credit}/${view.delivery}`)).size, statuses.length);
+  for (const unknown of ['paid', 'toString', undefined, null]) assert.equal(settlementEvidenceFromDeferredPayout(unknown), null);
+  const model = TRADE_STATUS_MODEL.settlement;
+  assert.deepEqual(Object.keys(model.credit).sort(), [...new Set([...EVM_EVIDENCE.map(row => row[2]), 'not-used'])].sort());
+  assert.deepEqual(Object.keys(model.delivery).sort(), [...new Set([...EVM_EVIDENCE.map(row => row[3]), ...SOLANA_EVIDENCE.map(row => row[1])])].sort());
+  assert.deepEqual([...model.appliesTo], ['completed', 'refunded']);
 });

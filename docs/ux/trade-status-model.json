@@ -29,12 +29,12 @@
     "completed": {
       "terminal": true,
       "minimumEvidence": "chain-finalized",
-      "meaning": "Finalized release to the buyer observed."
+      "meaning": "Finalized decision to release to the buyer observed. This does not say that the buyer received the crypto; see settlement."
     },
     "refunded": {
       "terminal": true,
       "minimumEvidence": "chain-finalized",
-      "meaning": "Finalized refund to the seller observed."
+      "meaning": "Finalized decision to refund the seller observed. This does not say that the seller received the crypto; see settlement."
     },
     "expired": {
       "terminal": true,
@@ -50,6 +50,30 @@
       "terminal": false,
       "minimumEvidence": "none",
       "meaning": "The available records cannot establish a status; refresh or recover before acting."
+    }
+  },
+  "settlement": {
+    "appliesTo": [
+      "completed",
+      "refunded"
+    ],
+    "chains": {
+      "evm": "The decision transaction pushes the principal to the recipient or creates a credit. A credit needs a separate withdrawal.",
+      "solana": "The decision transaction moves no principal. A separate payout transaction always follows, and there is no credit."
+    },
+    "credit": {
+      "unknown": "No finalized settlement receipt for this trade was checked.",
+      "created": "EVM: the push failed and the escrow holds the principal as a credit for the recipient.",
+      "not-created": "EVM: the decision transaction pushed the principal.",
+      "not-used": "Solana: the program has no credit."
+    },
+    "delivery": {
+      "unknown": "Nothing establishes whether the recipient received the crypto.",
+      "awaiting-withdrawal": "EVM: the credit was created and no withdrawal of it is verified.",
+      "withdrawal-unproven": "EVM: the recipient credit changed, but no verified withdrawal covers this trade. This is not proof of delivery.",
+      "awaiting-payout": "Solana: a finalized read shows no payout yet.",
+      "provisional": "A withdrawal or payout was observed but is not finalized.",
+      "received": "Finalized evidence for this trade shows the principal reached the recipient."
     }
   },
   "notRepresented": {
