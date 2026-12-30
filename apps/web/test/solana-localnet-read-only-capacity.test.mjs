@@ -8,7 +8,8 @@ import { bindSolanaTrade } from '../../../packages/chain-solana/src/bind.ts';
 import { encodeSolanaTerms } from '../../../packages/domain/index.ts';
 import { createRecoveryDocument, parseRecoveryDocument } from '../../../packages/chain-solana/src/recovery.ts';
 import { shaHex } from '../../../packages/chain-solana/test/support.mjs';
-import { fixture, success, value } from './solana-funding-flow-support.mjs';
+import { SolanaRecoveryController } from '../src/solana-localnet/controller.ts';
+import { fixture, PASS, success, value } from './solana-funding-flow-support.mjs';
 import { mounted, nodes, helpers } from './solana-funding-flow-ui-support.mjs';
 
 const RECORD_FORMAT = 'p2p-offramp/solana-local-recovery/v1', ACTIVE = 8, READ_ONLY = 32;
@@ -83,6 +84,31 @@ test('a binding with one record for the active configuration takes an active slo
   const { snapshot } = success(await f.importRecovery());
   assert.equal(snapshot.proposals[0].bindingStatus, 'configuration-mismatch'); assert.equal(snapshot.trades[0].bindingStatus, 'available');
   assert.equal(snapshot.tradeCapacity.used, 1); assert.equal(snapshot.readOnlyRecords, undefined);
+});
+
+test('a possibly sent record is untouched under another configuration and blocks again after switching back', async t => {
+  const f = await fixture(t); f.env.cluster.setEscrow(); success(await f.importRecovery());
+  const tradeId = f.recovery.termsHash;
+  success(await acknowledgeAndConnect(f.controller, { tradeId }));
+  const { review } = success(await f.controller.dispatch({ type: 'review.prepare', tradeId, action: 'release', fiatReceiptConfirmed: true })).snapshot;
+  success(await f.controller.dispatch({ type: 'review.confirm', reviewId: review.id }));
+  const [open] = f.controller.snapshot().trades[0].intents; assert.equal(open.state, 'sent');
+  f.controller.dispose();
+  const row = JSON.stringify([...f.data.rows]), calls = f.env.cluster.calls.length;
+  const start = async config => {
+    const controller = new SolanaRecoveryController(config, f.env.walletFake.wallet, f.env.cluster.rpc, f.env.cluster.sendRpc, { store: f.data });
+    t.after(() => controller.dispose());
+    return { controller, view: success(await controller.dispatch({ type: 'profile.unlock', profileId: f.id, passphrase: PASS })).snapshot };
+  };
+  const other = await start(older(f)), [mismatched] = other.view.trades;
+  assert.equal(mismatched.bindingStatus, 'configuration-mismatch'); assert.deepEqual(mismatched.intents, []);
+  for (const command of [{ type: 'refresh' }, { type: 'recovery.export', tradeId }]) success(await other.controller.dispatch(command));
+  other.controller.dispose();
+  assert.equal(JSON.stringify([...f.data.rows]), row, 'no write'); assert.equal(f.env.cluster.calls.length, calls, 'no read');
+  const { view: { trades: [back], readOnlyRecords } } = await start(f.config);
+  assert.equal(back.bindingStatus, 'available'); assert.equal(back.state, 'funded'); assert.equal(readOnlyRecords, undefined);
+  assert.deepEqual([back.intents[0].id, back.intents[0].state, back.intents[0].signature], [open.id, 'sent', open.signature]);
+  assert.equal(back.canRelease || back.canRefund || back.canPayout, false); assert.equal(f.env.cluster.sendCalls.length, 1);
 });
 
 test('the page counts slots without read-only records and names the bound that refused an import', async t => {
