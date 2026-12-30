@@ -705,6 +705,8 @@ class EvmLifecycle implements EvmTxLifecycle {
             noncanonicalReceipt = true;
           } else {
             const rawTx = await read(s => this.#reader.transaction(knownHash, s));
+            // Lagging transaction index: the block is newer than the observed head, so the missing body proves nothing yet.
+            if (rawTx === null && BigInt(receiptBlock) > latestNumber) return movingTip();
             const tx = rawTx === null ? null : readTransaction(rawTx);
             // The receipt and body must describe the same inclusion, not a pending or differently mined view.
             if (tx === null || tx.blockNumber !== receiptBlock || tx.hash !== knownHash || lower(tx.from) !== account ||

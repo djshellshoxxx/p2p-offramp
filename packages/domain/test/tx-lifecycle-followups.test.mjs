@@ -261,3 +261,29 @@ test('FU-01-2 a damaged EVM record still fails recovery closed beside a Solana r
   err(await env.life.recover(), 'INTEGRITY_FAILURE');
   assert.equal((await stored(env, evm.intentId)).state, 'prepared');
 }));
+
+// ---------- FU-01-1 ----------
+test('FU-01-1 a missing body is retryable above the observed head and an integrity failure at or below it', async t => {
+  for (const above of [true, false]) await t.test(above ? 'above' : 'at the head', t => withEnv(t, async env => {
+    const prepared = val(await env.life.prepare(fund())); val(await env.life.submit(prepared));
+    if (!above) env.chain.mine();
+    const native = env.chain.reader();
+    await withReader(env, { ...native, transaction: async () => ok(null),
+      receipt: async hash => { if (env.chain.blocks.length === 1) env.chain.mine(); return native.receipt(hash); } });
+    const before = await stored(env, prepared.intentId), writes = env.store.writes;
+    const error = err(await env.life.reconcile(prepared.intentId), above ? 'UNAVAILABLE' : 'INTEGRITY_FAILURE');
+    assert.equal(error.retryable, above);
+    assert.deepEqual(await stored(env, prepared.intentId), before); assert.equal(env.store.writes, writes);
+    assert.equal(env.journal.isTerminalVerified(prepared.intentId), false);
+  }));
+});
+test('FU-01-1 a refused anchored nonce read is retryable only when the same call wrote nothing', t => withEnv(t, async env => {
+  const prepared = val(await env.life.prepare(fund())); await start(env);
+  env.chain.mine(policy.dropAfterBlocks);
+  const native = env.chain.reader(), writes = env.store.writes;
+  await withReader(env, { ...native, transactionCount: async (account, at) => typeof at === 'object' ? { ok: false, error: { code: 'UNAVAILABLE' } } : native.transactionCount(account, at) });
+  assert.equal(err(await env.life.reconcile(prepared.intentId), 'UNAVAILABLE').retryable, false, 'this call cancelled the preparation');
+  assert.equal((await stored(env, prepared.intentId)).state, 'failed'); assert.equal(env.store.writes, writes + 1);
+  assert.equal(err(await env.life.reconcile(prepared.intentId), 'UNAVAILABLE').retryable, true, 'this call only read');
+  assert.equal(env.store.writes, writes + 1);
+}));
