@@ -109,11 +109,11 @@
     },
     {
       "path": "packages/governance/src/assurance.ts",
-      "sha256": "c862f07ab195abc3714246257a3aa662eb4103d2b4d4d81214ea667bad65be3a"
+      "sha256": "76ac113436abab794aac896954fca1cd687f2707b095b4eefefee20965d9987b"
     },
     {
       "path": "packages/governance/test/assurance.test.mjs",
-      "sha256": "5ac0c9383a9ced5f0762b7308435253ae25c18f2b80ac003f3d84de860a638a6"
+      "sha256": "d5426aa4eb8425ac4b78576933ea522757dfa045cf846cf366ec70f0a50df420"
     },
     {
       "path": "packages/messaging/src/durable-chat.ts",
