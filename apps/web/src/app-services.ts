@@ -1,6 +1,6 @@
 /** Offline document composition boundary. UI receives state and commands, never a vault handle or record. */
 import { runtimeFailure, type RuntimeErrorCode, type RuntimeResult, type RuntimeExport, type RuntimeInventory, type RuntimeRestore,
-  type BackupVerificationReceipt, type RuntimeBackupVerification, type RuntimeRetentionPreview,
+  type BackupInspection, type BackupVerificationReceipt, type RuntimeBackupVerification, type RuntimeRetentionPreview,
   type RuntimeTradeTemplates, type RuntimeTradeTemplatePreview, type RuntimeTradeTemplateReceipt, type RuntimeTradeTemplateCancelled, type RuntimeTradeTemplateConsent, type TradeDraftChangeV1,
   type RuntimeSavedReviewRef, type RuntimeSavedReviews, type SavedReviewSource, type RuntimeRecoveryReferences, type RuntimeSavedReviewFavorites, type RuntimeSavedReviewFavorite } from '../../../packages/schemas/index.ts';
 import { AppRuntime, type AppRuntimeOptions, type RuntimeBackupSelection } from './runtime/app-runtime.ts';
@@ -46,6 +46,8 @@ export interface AppServices {
   exportEncrypted(profileId: string, signal?: AbortSignal): Promise<AppResult<RuntimeExport>>;
   /** Read-only authentication of the complete selected-profile file; no supplied receipt establishes authority. */
   verifyBackup(bytes: Uint8Array, passphrase: string, signal?: AbortSignal): Promise<AppResult<BackupVerificationReceipt>>;
+  /** W17-3 counts of one supplied backup file, locked or unlocked. It restores, stores, opens and verifies nothing here. */
+  inspectBackup(bytes: Uint8Array, passphrase: string, signal?: AbortSignal): Promise<AppResult<BackupInspection>>;
   /** Fresh Worker/storage recheck of the current selected-profile verification, without caller-supplied facts. */
   checkBackupVerification(signal?: AbortSignal): Promise<AppResult<RuntimeBackupVerification>>;
   /** DATA01 explicit offline counts; no record IDs, native review or deletion authority. */
@@ -234,6 +236,9 @@ export async function startAppServices(options: AppServicesOptions = {}): Promis
     },
     verifyBackup: async (bytes: Uint8Array, passphrase: string, signal?: AbortSignal): Promise<AppResult<BackupVerificationReceipt>> => {
       try { return await runtime.verifyBackup(bytes, passphrase, signal); } catch { return runtimeFailure('PROTOCOL_ERROR'); }
+    },
+    inspectBackup: async (bytes: Uint8Array, passphrase: string, signal?: AbortSignal): Promise<AppResult<BackupInspection>> => {
+      try { return await runtime.inspectBackup(bytes, passphrase, signal); } catch { return runtimeFailure('PROTOCOL_ERROR'); }
     },
     checkBackupVerification: async (signal?: AbortSignal): Promise<AppResult<RuntimeBackupVerification>> => {
       try { return await runtime.checkBackupVerification(signal); } catch { return runtimeFailure('PROTOCOL_ERROR'); }
