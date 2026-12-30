@@ -12,11 +12,13 @@ const recoverable: Readonly<Record<BackupInspection['recoverability'], string>> 
   unchecked: 'No record failed, but this check could not validate the content of some of them. They are listed as not checked and are not proven recoverable.',
   incomplete: 'Some records are not recoverable by this version. A restore would copy them unchanged, but this version cannot use them. Keep the original file.',
 });
+/** The same key does not prove one history: a copied or rolled-back browser profile continues with its own revisions. */
+const diverged = 'If browser data was ever copied or rolled back, each copy can hold records that the other lacks. Keep both.';
 const stored: Readonly<Record<BackupInspection['storedCopy'], string>> = Object.freeze({
   absent: 'This browser does not store this profile, so there is nothing to compare. A newer copy may exist elsewhere.',
   same: 'This file matches the copy stored in this browser now. A newer copy may still exist elsewhere.',
-  'file-older': 'This is an older backup. This browser stores a newer revision of this profile, and later trades or transactions are missing from this file.',
-  'file-newer': 'This browser stores an older revision of this profile than this file. Do not assume that either copy is the latest.',
+  'file-older': `This is probably an older backup. Its revision number is lower than the one stored in this browser, so later trades or transactions can be missing from it. ${diverged}`,
+  'file-newer': `The copy stored in this browser is probably older, because its revision number is lower than the one in this file. Do not assume that either copy is the latest. ${diverged}`,
   different: 'This browser stores a different version of this profile that this file cannot be ordered against. Do not assume that this file is the latest.',
   unknown: 'The copy stored in this browser could not be read, so this file could not be compared with it.',
 });
@@ -50,6 +52,7 @@ export const backupInspectionCopy = Object.freeze({
     `Original deployments referenced: ${row.deployments}`,
   ],
   chainsHelp: 'A trade can appear both as a saved trade and with transaction records, so do not add these counts together. Records that could not be read are not included. Saved EVM trades are not checked for a deployment reference.',
+  limits: 'These counts describe this file only, not the blockchain. Transactions sent after the export and records that could not be read are not counted. A zero here does not prove that nothing was sent or that funds are safe.',
   unresolved: 'Some transactions are unresolved. A missing send marker does not prove that a transaction was not sent. Check the chain before you act, and do not send again from a restored copy.',
   noReferences: 'No original deployment reference was found in the records that could be read.',
 });

@@ -95,6 +95,7 @@ function InspectionResult({ value }: { readonly value: BackupInspection }) {
     {journal.unsupportedVersion + journal.damaged > 0 ? <p>{c.journalBlocked}</p> : null}
     {chains.map(({ name, counts }) => <div key={name}><h4>{c.chainTitle(name)}</h4>
       <ul>{c.chainRows(counts).map(row => <li key={row}>{row}</li>)}</ul></div>)}
+    <p><strong>{c.limits}</strong></p>
     <p className="helper">{c.chainsHelp}</p>
     {chains.some(({ counts }) => counts.unresolved > 0) ? <p>{c.unresolved}</p> : null}
     {chains.every(({ counts }) => counts.deployments === 0) ? <p>{c.noReferences}</p> : null}

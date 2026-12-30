@@ -59,6 +59,21 @@ test('a result states the three facts, the older copy and the missing wallet key
   assert.equal(nodes(ui.render(), n => n.props.role === 'status').length, 1);
 });
 
+test('a revision number alone never states which copy is older or complete', () => {
+  // A rolled-back or copied browser profile keeps its key and continues with its own revisions, so both copies can hold unique records.
+  for (const storedCopy of ['file-older', 'file-newer']) {
+    const text = c.stored(inspection({ storedCopy }));
+    assert.match(text, /revision number/); assert.match(text, /probably/); assert.match(text, /each copy can hold records that the other lacks/); assert.doesNotMatch(text, /are missing from this file/);
+  }
+});
+
+test('zero unresolved transactions still states what the counts cannot show', async t => {
+  const ui = mounted(t), settled = { savedTrades: 1, journalTrades: 0, transactions: 0, unresolved: 0, unresolvedMarked: 0, deployments: 0, chainReferences: 0 };
+  ui.reply(ok(inspection({ recoverability: 'unchecked', recordCount: 1, records: { identity: none, preference: none, trade: { ...none, total: 1, unchecked: 1 }, chat: none, journal: none }, chains: { evm: settled, solana: noChain } })));
+  ui.select(); ui.submit(); await turn(); const text = ui.text(); assert.ok(shown(ui));
+  assert.match(text, /sent after the export/); assert.match(text, /does not prove that nothing was sent/); assert.equal(text.includes(c.unresolved), false);
+});
+
 test('unsupported or damaged records are never presented as recoverable', async t => {
   const ui = mounted(t), value = inspection({ recoverability: 'incomplete', records: { identity: none, preference: none, trade: none, chat: none, journal: { total: 3, readable: 2, unchecked: 0, unsupportedVersion: 1, damaged: 0 } } });
   ui.reply(ok(value)); ui.select(); ui.submit(); await turn(); const text = ui.text();
