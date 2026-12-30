@@ -816,6 +816,9 @@ class EvmLifecycle implements EvmTxLifecycle {
           }
           // Check the pool evidence first. An apparently unused nonce cannot explain a visible effect.
           if (hash !== null && visibleEffect) outcome = 'pending';
+          // A successor at a later nonce only follows a replacement. If that replacement rolled back, `expired` beside it would make
+          // the journal path unreadable for good. It stays unresolved until something uses the nonce again.
+          if (path !== undefined && !path.reusesNonce) outcome = 'pending';
         }
       }
       if (conflict && (outcome === 'confirmed' || outcome === 'finalized' || latched)) { outcome = 'reorged'; evidence = 'authority-conflict'; }

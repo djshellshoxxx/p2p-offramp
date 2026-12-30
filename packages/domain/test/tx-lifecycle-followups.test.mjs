@@ -456,3 +456,25 @@ test('review: a lost fund superseded by an approval at its nonce never blocks th
   }
   val(await env.life.prepare(settle('release')));
 }));
+test('review: a replaced send whose nonce rolled back never reads expired beside a successor at a later nonce', t => withEnv(t, async env => {
+  const lost = await lostSend(env, fund());
+  spendElsewhere(env, lost.request.nonce);
+  assert.equal((await outcome(env, lost.intentId)).intent.state, 'replaced');
+  const next = val(await env.life.prepare(fund({ supersedes: lost.intentId }))), sent = val(await env.life.submit(next));
+  env.chain.reorg(2);
+  for (const hash of [...env.chain.pool]) if (hash !== sent.hash) env.chain.drop(hash); // the other transaction left the chain and the pool
+  env.chain.mine(policy.dropAfterBlocks + 1);
+  for (let i = 0; i < 3; i++) {
+    const result = await outcome(env, lost.intentId);
+    assert.equal(result.intent.state, 'reorged');
+    assert.equal(env.journal.isTerminalVerified(lost.intentId), false);
+  }
+  err(await env.life.prepare(fund()), 'CONFLICT');
+  spendElsewhere(env, lost.request.nonce); env.chain.mine(2); env.chain.finalized = env.chain.latest().number;
+  assert.equal(env.chain.escrow.at(-1), 'funded');
+  assert.equal((await outcome(env, next.intentId)).outcome, 'finalized');
+  await outcome(env, lost.intentId);
+  assert.equal((await outcome(env, lost.intentId)).intent.state, 'replaced');
+  val(await env.life.prepare(settle('release')));
+  assert.equal(env.wallet.sends, 2);
+}));
