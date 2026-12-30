@@ -33,6 +33,14 @@ const COPY: ReadonlyMap<string, ResultCopy> = new Map([
   ['BUSY', action('Another action is still running. Wait for it to finish, then try again.')],
   ['CHAT_UNAVAILABLE', action('Chat for this trade is not responding, so nothing was saved or sent. Try the message again later. ' +
     'Release, refund, withdrawal and receipt checks work directly on chain without chat.')],
+  ['SIGNER_DELEGATED', action('This wallet account is delegated to a contract (EIP-7702), which new trade terms do not support. Nothing was signed. ' +
+    'Remove the delegation in your wallet or use another account. Release and refund of an existing escrow are not affected.')],
+  ['SIGNER_CONTRACT', action('This wallet account is a contract, which new trade terms do not support. Nothing was signed. ' +
+    'Use an ordinary account. Release and refund of an existing escrow are not affected.')],
+  ['SIGNER_CHECK_UNAVAILABLE', action('The type of this wallet account could not be read from the chain, so nothing was signed. ' +
+    'Check your local node, then prepare a new review. Release and refund of an existing escrow are not affected.')],
+  ['RECOVERY_SELECTION_REQUIRED', action('An earlier transaction of this trade is still unresolved, so no new one was prepared. ' +
+    'Refresh, then read Transaction recovery status and your wallet history. Do not send the earlier transaction again.')],
   ['WALLET_REQUIRED', action('Connect your wallet first. Use the wallet listed for your role, then try again.')],
   ['PEER_REACCEPTANCE_REQUIRED', action('Funding needs your peer\'s wallet acceptance of these exact terms to be rechecked first. ' +
     'Use Recheck and resume saved trade if it is offered, otherwise start a new negotiation from Local offers.')],

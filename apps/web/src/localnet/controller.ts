@@ -8,7 +8,7 @@ import { decodeBase64url, encodeBase64url, decodeIdentityPayload, encodeIdentity
   parseBackupVerificationReceipt, type BackupVerificationReceipt, type PrivateIdentityRecordV1, type VaultSession, type VaultSessionLease, type Intent, type CoreResult, type TradeBinding } from '../../../../packages/schemas/index.ts';
 import { createCoreError, createOperationId, reviewTermsBytes, TERMS_REVIEW_FORMAT, encodePrivateAgreement, encodeCapabilities,
   checkFundingWindow, sha256Hex, TermsError, type EvmTradeTermsV1, type ReviewedEvmTerms, type PrivateAgreementV1 } from '../../../../packages/domain/index.ts';
-import { createLifecycleJournal, createEvmTxLifecycle, evmFinalityPolicy, type EvmTxLifecycle, type LifecycleJournal, type PreparedEvmIntent } from '../../../../packages/domain/localnet.ts';
+import { createLifecycleJournal, createEvmTxLifecycle, evmFinalityPolicy, type EvmReconciliation, type EvmTxLifecycle, type LifecycleJournal, type PreparedEvmIntent } from '../../../../packages/domain/localnet.ts';
 import { EvmChainReader, type LiveAnchor } from '../../../../packages/chain-evm/localnet.ts';
 import { settlementView } from './settlement.ts';
 import { paymentLifetimeMs, paymentRemainingMs } from './payment.ts';
@@ -1490,6 +1490,19 @@ export class LocalnetController {
         amountBaseUnits: ad.amountMin, privateAgreementHash, capabilitiesHash, sellerNonce: random(32), acceptBeforeSeconds, escrowExpirySeconds }, privateAgreement: agreement }));
     } finally { agreementBytes.fill(0); capabilityBytes.fill(0); }
   }
+  /**
+   * D1 accepts plain accounts only. A delegated (EIP-7702) or contract account is refused before it signs anything, because the
+   * peer would refuse its statement anyway. An unreadable account signs nothing new. Exits never come here.
+   */
+  async #requirePlainSigner(wallet: WalletSession): Promise<void> {
+    const epoch = this.#epoch;
+    const code = await this.#within(this.#provider.request({ method: 'eth_getCode', params: [wallet.account, 'latest'] })
+      .then(found => typeof found === 'string' ? found.toLowerCase() : '', () => ''), CHAT.exitWaitMs);
+    this.#guard(epoch); if (this.#wallet !== wallet) fail('LOCKED');
+    if (code === '0x') return;
+    if (code === null || !/^0x(?:[0-9a-f]{2})+$/.test(code)) fail('SIGNER_CHECK_UNAVAILABLE');
+    fail(/^0xef0100[0-9a-f]{40}$/.test(code) ? 'SIGNER_DELEGATED' : 'SIGNER_CONTRACT');
+  }
   async #cancelReview(): Promise<void> {
     this.#clearReview();
     if (this.#life) {
@@ -1521,6 +1534,7 @@ export class LocalnetController {
         reviewed = value(await reviewTermsBytes(this.#config.registry, bytes)); this.#guard(epoch);
         if (!this.#supported(reviewed) || reviewed.unsupportedCapabilities.length || wallet.account !== reviewed[session.role]) fail('UNAUTHORIZED');
         if (!checkDisplayText(reviewed.agreement.paymentInstructions).ok) fail('UNSAFE_PAYMENT_TEXT');
+        await this.#requirePlainSigner(wallet);
         peerBinding = value(await this.#exchange!.acceptanceStatement(session.id, bytes, reviewed.acceptBeforeSeconds)).binding; this.#guard(epoch);
       } else {
         const trade = this.#trades.get(command.tradeId); if (!trade) fail('TRADE_NOT_FOUND'); reviewed = trade.reviewed;
@@ -1652,6 +1666,7 @@ export class LocalnetController {
         if (binding.termsHash !== review.tradeId || idOf(reviewed) !== review.tradeId) fail('INTEGRITY_FAILURE');
         assertOfferAdAvailable();
         await this.#saveConsent(manualRisk!, guard); guard(); assertOfferAdAvailable();
+        await this.#requirePlainSigner(review.wallet); guard(); assertOfferAdAvailable();
         this.#signable = approved;
         const signature = settled(await this.#adapter.signTerms(review.wallet, domainOf(reviewed), terms, binding.role, this.#operation.signal)); guard();
         const peer = settled(await this.#adapter.signPeerAcceptance(review.wallet, terms, { role: binding.role, ownMessagingKey: binding.ownMessagingKey,
@@ -2021,11 +2036,11 @@ export class LocalnetController {
     const intents = value(await this.#journal!.list(this.#operation.signal)); this.#guard(epoch);
     const signal = this.#operation.signal;
     /** Null when this one record cannot be classified. Whatever ends the session, the wallet or the chain still ends the refresh. */
-    const reconcile = async (intentId: string) => {
+    const reconcile = async (intentId: string): Promise<EvmReconciliation | null> => {
       const result = await this.#life!.reconcile(intentId, signal); this.#guard(epoch);
       if (result.ok) { this.#unresolved.delete(intentId); return result.value; }
       if (signal.aborted) fail('CANCELLED');
-      if (['LOCKED', 'CANCELLED', 'WRONG_CHAIN'].includes(result.error.code)) return value(result);
+      if (['LOCKED', 'CANCELLED', 'WRONG_CHAIN'].includes(result.error.code)) fail(result.error.code);
       this.#unresolved.add(intentId); return null;
     };
     for (const intent of intents) {
