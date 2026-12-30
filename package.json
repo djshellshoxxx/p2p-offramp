@@ -36,6 +36,7 @@
     "typecheck": "tsc --noEmit && tsc -p apps/web/tsconfig.runtime.json --noEmit && tsc -p apps/web/tsconfig.worker.json --noEmit && tsc -p apps/web/tsconfig.ui.json --noEmit",
     "typecheck:proof-inputs": "tsc --noEmit -p packages/proof-inputs/tsconfig.json",
     "test:browser": "node scripts/test-vault-browser.mjs && node scripts/test-runtime-browser.mjs && node scripts/test-content-policy-browser.mjs && node scripts/test-reseal-crash-browser.mjs && node scripts/test-lifecycle-tabs-browser.mjs",
+    "test:vault:crash:browser": "node scripts/test-vault-crash-browser.mjs",
     "build": "npm run typecheck && node apps/web/scripts/build.mjs",
     "build:demo": "npm run typecheck && node apps/web/scripts/build.mjs demo",
     "build:pages-demo": "npm run typecheck && node apps/web/scripts/build.mjs pages-demo",
