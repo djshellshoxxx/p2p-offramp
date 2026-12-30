@@ -43,7 +43,7 @@ try {
   const page=await context.newPage(), response=await page.goto(origin+'/portal/index.html');
   assert.equal(response.headers()['content-security-policy'],PORTAL_HEADERS['Content-Security-Policy']);
   await page.getByRole('heading',{name:'Security and recovery references',exact:true}).waitFor();
-  for(const text of ['Trading disabled','No approved deployment','No approved release key','A deferred payout','uncertain broadcast','cannot sign or send'])assert.ok((await page.locator('body').innerText()).includes(text));
+  for(const text of ['Trading disabled','No approved deployment','No approved release key','A deferred payout','separate payout transaction','uncertain broadcast','cannot sign or send'])assert.ok((await page.locator('body').innerText()).includes(text));
   assert.equal(await page.locator('script,iframe,form,input,button').count(),0);
   await page.getByRole('link',{name:'Skip to recovery information'}).click();
   assert.ok(page.url().endsWith('#content'));
