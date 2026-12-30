@@ -31,12 +31,12 @@ export type SolanaCommand =
   | { readonly type: 'backup.restore'; readonly bytes: Uint8Array; readonly sourcePassphrase: string; readonly destinationPassphrase: string }
   | { readonly type: 'funding.proposal.import'; readonly text: string }
   | ({ readonly type: 'funding.proposal.compose' } & SolanaProposalInput)
-  | { readonly type: 'funding.proposal.archive'; readonly proposalId: string; readonly confirmed: true }
+  | { readonly type: 'funding.proposal.archive'; readonly proposalId: string; readonly confirmed: true; readonly unverifiedMismatchAcknowledged?: true }
   | { readonly type: 'funding.wallet.connect'; readonly proposalId: string }
   | { readonly type: 'funding.prepare'; readonly proposalId: string; readonly rebuildOf?: SolanaRebuild }
   | { readonly type: 'recovery.import'; readonly text: string; readonly role: 'seller' | 'buyer' }
   | { readonly type: 'recovery.export'; readonly tradeId: string }
-  | { readonly type: 'recovery.archive'; readonly tradeId: string; readonly confirmed: true }
+  | { readonly type: 'recovery.archive'; readonly tradeId: string; readonly confirmed: true; readonly unverifiedMismatchAcknowledged?: true }
   | { readonly type: 'wallet.connect'; readonly tradeId: string }
   | { readonly type: 'review.prepare'; readonly tradeId: string; readonly action: RecoveryAction;
       readonly fiatReceiptConfirmed?: boolean; readonly maxRentTopUpLamports?: string; readonly rebuildOf?: SolanaRebuild }
@@ -105,6 +105,10 @@ export interface SolanaTradeView {
   readonly canRelease: boolean; readonly canRefund: boolean; readonly canPayout: boolean;
   /** Display hint only: `recovery.archive` repeats every finalized chain and journal check. */
   readonly canArchive: boolean;
+  /** Display hint only: explicit unverified removal is offered only for configuration-mismatch records after recovery export. */
+  readonly canRemoveMismatched?: boolean;
+  /** True once `recovery.export` succeeded for this trade in the current unlocked session. */
+  readonly recoveryExported?: boolean;
   readonly exitReasons: SolanaExitReasons;
   /** Display-only: release stops this many finalized chain seconds before the deadline (u64 decimal). */
   readonly releaseMarginSeconds: string;
@@ -119,6 +123,8 @@ export interface SolanaFundingProposalView {
   readonly recoveryRetained: boolean; readonly escrowConflict: boolean;
   /** Display hint only: `funding.proposal.archive` repeats every finalized chain and journal check. */
   readonly canArchive: boolean;
+  /** Display hint only: explicit unverified removal is offered only for configuration-mismatch proposals. */
+  readonly canRemoveMismatched?: boolean;
   readonly state: 'unverified' | 'absent' | 'funded' | 'released' | 'refunded';
   readonly chainTimeSeconds: string | null; readonly walletConnected: boolean;
   readonly manualRiskAcknowledged: boolean;

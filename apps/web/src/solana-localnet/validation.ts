@@ -122,9 +122,11 @@ export function parseSolanaCommand(input: unknown): SolanaCommand {
       fiatScale: counter(raw.fiatScale, 0, 6), paymentInstructions: text(raw.paymentInstructions, 4096) };
   }
   if (type === 'funding.proposal.archive') {
-    const raw = fields(input, ['type', 'proposalId', 'confirmed']);
+    const raw = fields(input, ['type', 'proposalId', 'confirmed'], ['unverifiedMismatchAcknowledged']);
     if (raw.confirmed !== true) return fail();
-    return { type, proposalId: shortId(raw.proposalId), confirmed: true };
+    if (raw.unverifiedMismatchAcknowledged !== undefined && raw.unverifiedMismatchAcknowledged !== true) return fail();
+    return { type, proposalId: shortId(raw.proposalId), confirmed: true,
+      ...(raw.unverifiedMismatchAcknowledged === true ? { unverifiedMismatchAcknowledged: true as const } : {}) };
   }
   if (type === 'funding.wallet.connect' || type === 'funding.prepare') {
     const raw = fields(input, ['type', 'proposalId'], type === 'funding.prepare' ? ['rebuildOf'] : []);
@@ -137,9 +139,11 @@ export function parseSolanaCommand(input: unknown): SolanaCommand {
     return { type, text: text(raw.text, 16384), role: raw.role };
   }
   if (type === 'recovery.archive') {
-    const raw = fields(input, ['type', 'tradeId', 'confirmed']);
+    const raw = fields(input, ['type', 'tradeId', 'confirmed'], ['unverifiedMismatchAcknowledged']);
     if (raw.confirmed !== true) return fail();
-    return { type, tradeId: id(raw.tradeId), confirmed: true };
+    if (raw.unverifiedMismatchAcknowledged !== undefined && raw.unverifiedMismatchAcknowledged !== true) return fail();
+    return { type, tradeId: id(raw.tradeId), confirmed: true,
+      ...(raw.unverifiedMismatchAcknowledged === true ? { unverifiedMismatchAcknowledged: true as const } : {}) };
   }
   if (type === 'wallet.connect' || type === 'recovery.export') return { type, tradeId: id(fields(input, ['type', 'tradeId']).tradeId) };
   if (type === 'review.confirm' || type === 'funding.review.expire') return { type, reviewId: text(fields(input, ['type', 'reviewId']).reviewId, 32, /^[0-9a-f]{32}$/) };

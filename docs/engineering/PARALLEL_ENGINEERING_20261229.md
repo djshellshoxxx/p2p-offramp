@@ -1,6 +1,6 @@
 # Parallel engineering on 29 December 2026
 
-Successor round to [the 24 December ledger](PARALLEL_ENGINEERING_20261224.md). It is stacked on [#336](https://github.com/djshellshoxxx/p2p-offramp/pull/336), whose head at intake was `c4f600ec` and which already contains #333, #334, #335 and #326. The concurrent #336 updates up to `13975f66` are merged. This is a development candidate: `ReleaseEnabled=0`, no contract changed, nothing deployed or published. Most of the change is D8 Tier C and needs written owner approval before any merge to main.
+Successor round to [the 24 December ledger](PARALLEL_ENGINEERING_20261224.md). It is stacked on [#336](https://github.com/djshellshoxxx/p2p-offramp/pull/336), whose head at intake was `c4f600ec` and which already contains #333, #334, #335 and #326. The concurrent #336 updates up to `66fe6234` are merged; its export-first removal of mismatched Solana records is kept, and its 32-record display cap is not, so that no saved trade is hidden. This is a development candidate: `ReleaseEnabled=0`, no contract changed, nothing deployed or published. Most of the change is D8 Tier C and needs written owner approval before any merge to main.
 
 Lanes 05 and 14 and the wave 2 stages of the 24 December ledger were never pushed. Their items were implemented again here from the trunk source.
 
@@ -33,7 +33,6 @@ The decisions of the 24 December ledger stay open. This round adds or sharpens:
 - FU-04-1: a send that the wallet refused keeps its nonce reserved.
 - F1 control: a fund, release or refund with a consumed nonce, a missing receipt, no visible effect and a body served as mined still reads `replaced`; an existing test pins it.
 - Whether to add a durable "wallet prompted" marker before a Solana signature request.
-- Whether read-only Solana records may be removed once 32 are stored.
 - Whether QR fingerprints accept recovery references v2. They are refused today.
 - Whether one trade's failed escrow observation is isolated; the rule for receipts deeper than 256 blocks; ERC-1271 local signers.
 

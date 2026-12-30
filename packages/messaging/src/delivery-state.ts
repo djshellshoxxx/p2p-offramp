@@ -184,6 +184,7 @@ export interface DeliveryStateTracker {
   beginUserResend(input: unknown): CoreResult<ResendAuthorization>;
   evaluateExpirations(nowMs: number): CoreResult<number>;
   pruneExpired(nowMs: number): CoreResult<number>;
+  remove(messageId: string): boolean;
   getMessage(messageId: string, nowMs: number): CoreResult<MessageDeliverySnapshot>;
   listMessages(nowMs: number): CoreResult<readonly MessageDeliverySnapshot[]>;
   commsHealth(nowMs: number): CoreResult<CommsHealthSummary>;
@@ -666,6 +667,11 @@ export function createDeliveryStateTracker(options: DeliveryPolicyOptions = {}):
           }
         }
         return { ok: true, value: removed };
+      },
+
+      remove(messageId) {
+        if (typeof messageId !== 'string' || !MESSAGE_KEY.test(messageId)) return false;
+        return records.delete(messageId);
       },
 
       getMessage(messageId, nowMs) {

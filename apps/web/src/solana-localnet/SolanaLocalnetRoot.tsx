@@ -77,6 +77,7 @@ const FAILURES: Readonly<Record<string, FailureCopy>> = {
   UNFUNDABLE_WINDOW: said('action', 'These time limits cannot be funded. Allow more time to fund, and keep escrow expiry between 30 minutes plus the submit margin and 7 days.'),
   UNSAFE_PAYMENT_TEXT: said('action', 'The payment instructions contain hidden or control characters. Type them again as plain text.'),
   TRADE_NOT_ARCHIVABLE: said('action', 'This record cannot be archived yet, and nothing was deleted. A trade must be released or refunded and paid out, or a proposal must stay unfunded past its acceptance deadline on chain, with no unsettled transaction. Refresh finalized state and check again.'),
+  RECOVERY_EXPORT_REQUIRED: said('action', 'Export the public recovery JSON for this mismatched trade first, and nothing was deleted. This app cannot verify its old chain state, so keep a copy before removing the record from this profile.'),
 };
 /** Payout refusals from the recipient check. The app never sent the payout, before or after the wallet signed. */
 const PAYOUT_REFUSALS: Readonly<Record<string, FailureCopy>> = {
@@ -104,7 +105,7 @@ function limitCopy(failed: FailedCommand, snapshot: SolanaSnapshot | null): Fail
     return said('action', `This profile already keeps ${snapshot.tradeCapacity.limit} trades and proposals, the most this app admits, so this one was not saved. Existing ones stay fully usable. Use a different profile for a new trade.`);
   if (importing && snapshot?.readOnlyRecords && snapshot.readOnlyRecords.used >= snapshot.readOnlyRecords.limit)
     return said('action', `This profile already keeps ${snapshot.readOnlyRecords.used} read-only records this local configuration cannot use, at or above the limit of ${snapshot.readOnlyRecords.limit}, so this one was not saved. ` +
-      'Nothing was deleted, and every saved record can still be opened. Use a different profile for a new trade.');
+      'Nothing was deleted, and every saved record can still be opened. Export and remove an old read-only record, or use a different profile for a new trade.');
   if (failed?.type === 'recovery.export')
     return said('action', 'The public recovery file would be larger than its 16 KiB limit, so nothing was exported. Export an encrypted backup instead.');
   return said('action', 'This request is over a fixed limit (saved trades, journal records or file size). Nothing was changed. Refresh and check the trade\'s record counts before trying again.');
@@ -596,6 +597,30 @@ export function SolanaLocalnetRoot() {
       </div>
     </details>;
   }
+  function removeMismatchedControl(kind: 'proposal' | 'trade', targetId: string, exported: boolean) {
+    const key = 'mismatch:' + kind + ':' + targetId;
+    const checked = archiveChecks[key] === true;
+    const disabled = blocked || !!snapshot?.review || (kind === 'trade' && !exported);
+    return <details data-testid={`remove-mismatched-${kind}`} data-remove-target={targetId}>
+      <summary>{kind === 'proposal' ? 'Remove mismatched proposal' : 'Remove mismatched recovery record'}</summary>
+      <p>This record belongs to an older local validator configuration that this page cannot verify on chain. Removing it deletes only this {kind === 'proposal' ? 'proposal' : 'recovery'} record from the profile; encrypted transaction journal records stay intact.</p>
+      {kind === 'trade' && !exported && <p data-testid="mismatch-export-required">Export the public recovery JSON above before removing this mismatched recovery record.</p>}
+      <label className="solana-check">
+        <input type="checkbox" autoComplete="off" checked={checked} disabled={disabled}
+          onChange={event => setArchiveChecks({ ...archiveChecks, [key]: event.target.checked })} />
+        I understand that this record is unverified under the current validator and want to remove it from this profile.
+      </label>
+      <div className="solana-actions">
+        <button disabled={disabled || !checked} onClick={() => {
+          if (pendingRequest.current || !checked) return;
+          setArchiveChecks(prev => ({ ...prev, [key]: false }));
+          void request(kind === 'proposal'
+            ? { type: 'funding.proposal.archive', proposalId: targetId, confirmed: true, unverifiedMismatchAcknowledged: true }
+            : { type: 'recovery.archive', tradeId: targetId, confirmed: true, unverifiedMismatchAcknowledged: true });
+        }}>{kind === 'proposal' ? 'Remove mismatched proposal permanently' : 'Remove mismatched record permanently'}</button>
+      </div>
+    </details>;
+  }
   return <main className="solana-recovery" aria-busy={busy} data-release-enabled="0" data-profile-id={snapshot?.profileId ?? ''}
     data-watch-only={watchOnly ? 'true' : undefined}
     data-phase={snapshot?.phase ?? 'locked'} data-wallet-account={snapshot?.wallet?.address ?? ''} data-wallet-trade={snapshot?.wallet?.tradeId ?? ''}>
@@ -751,6 +776,7 @@ export function SolanaLocalnetRoot() {
         {!proposal.recoveryRetained && intentDiagnostic(proposal.intentDiagnostics, intent, watchOnly)}
       </li>)}</ul>
       {!watchOnly && proposal.canArchive === true && archiveControl('proposal', proposal.id, snapshot.tradeCapacity)}
+      {!watchOnly && proposal.canRemoveMismatched === true && removeMismatchedControl('proposal', proposal.id, true)}
     </section>; })}
     {open && <section><h2>Import the original recovery document</h2>
       <div className="solana-field"><label htmlFor="solana-recovery-json">Recovery JSON</label><textarea id="solana-recovery-json" rows={5} value={recovery} maxLength={16384} onChange={e => setRecovery(e.target.value)} /></div>
@@ -799,6 +825,7 @@ export function SolanaLocalnetRoot() {
         {!watchOnly && intent.canRebuild === true && intent.state === 'dropped' && ['release', 'refund', 'payout'].includes(intent.action) && <button disabled={blocked || !trade.manualRiskAcknowledged || (intent.action === 'release' && !received[trade.id])}
           onClick={() => void prepare(trade, intent.action as RecoveryAction, intent.identity ?? intent.id)}>Review a new {intent.action} after this definitive drop</button>}</li>)}</ul>}
       {!watchOnly && !mismatch && trade.canArchive === true && archiveControl('trade', trade.id, snapshot.tradeCapacity)}
+      {!watchOnly && mismatch && trade.canRemoveMismatched === true && removeMismatchedControl('trade', trade.id, trade.recoveryExported === true)}
     </section>; })}
     {!watchOnly && snapshot?.review && <section aria-labelledby="solana-review-title" data-review-id={snapshot.review.id}><h2 id="solana-review-title">Review this exact transaction</h2>
       <dl>{snapshot.review.fields.map(field => <div key={field.label}><dt>{field.label}</dt><dd>{field.value}</dd></div>)}</dl>

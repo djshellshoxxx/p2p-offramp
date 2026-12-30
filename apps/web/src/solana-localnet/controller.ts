@@ -174,6 +174,7 @@ export class SolanaRecoveryController {
   #client: SolanaEscrowClient | null = null; #wallet: SolanaWalletSession | null = null; #review: Review | null = null;
   #fundingWallet: FundingWalletOwner | null = null;
   readonly #acknowledged = new Set<string>();
+  readonly #exportedRecoveryIds = new Set<string>();
   readonly #journals = new Map<string, SolanaJournalState>();
   #migration: Migration | null = null;
   #trades = new Map<string, Trade>(); #proposals = new Map<string, Proposal>(); #profiles: readonly string[] = []; #epoch = 0; #busy = false; #closed = false;
@@ -221,7 +222,7 @@ export class SolanaRecoveryController {
     this.#epoch++; this.#abort.abort(); this.#abort = new AbortController(); clearTimeout(this.#idle); this.#clearReview();
     this.#client?.dispose(); this.#client = null; this.#journal?.dispose(); this.#journal = null;
     this.#wallet = null; this.#fundingWallet = null; this.#lease?.dispose(); this.#lease = null; this.#session = null;
-    this.#vault.lockAll(); this.#acknowledged.clear(); this.#journals.clear(); this.#trades.clear(); this.#proposals.clear(); this.#dropping = false;
+    this.#vault.lockAll(); this.#acknowledged.clear(); this.#exportedRecoveryIds.clear(); this.#journals.clear(); this.#trades.clear(); this.#proposals.clear(); this.#dropping = false;
   }
   /** Called synchronously by the Worker event handler. No existing prepared handle survives a wallet change. */
   walletChanged(): void {
@@ -385,6 +386,7 @@ export class SolanaRecoveryController {
       const canArchive = allowArchive && trade.bound !== null && trade.bindingStatus === 'available' && fresh &&
         (s?.escrow?.state === 'released' || s?.escrow?.state === 'refunded') && s.escrow.paidOut === true &&
         !trade.intents.some(pending);
+      const canRemoveMismatched = allowArchive && trade.bindingStatus === 'configuration-mismatch';
       return { id: d.termsHash, role: trade.role, seller: d.roles.seller, buyer: d.roles.buyer, amountBaseUnits: d.terms.amountBaseUnits,
         networkId: d.network.networkId, genesisHash: d.network.genesisHash, walletChain: 'solana:localnet',
         bindingStatus: trade.bindingStatus,
@@ -396,7 +398,8 @@ export class SolanaRecoveryController {
         intentDiagnostics: trade.diagnostics ?? [],
         payoutRecipientBlock: fresh && trade.payoutRefusal?.snapshot === s ? trade.payoutRefusal.block : null,
         payoutBlockedBy: blockers, rentTopUpLamports: topUp, canRelease: eligible('release'), canRefund: eligible('refund'),
-        canPayout: eligible('payout'), canArchive, releaseMarginSeconds: this.#config.margins.releaseMarginSeconds,
+        canPayout: eligible('payout'), canArchive, canRemoveMismatched, recoveryExported: this.#exportedRecoveryIds.has(d.termsHash),
+        releaseMarginSeconds: this.#config.margins.releaseMarginSeconds,
         exitReasons: { release: reasonFor('release'), refund: reasonFor('refund'), payout: reasonFor('payout') },
         ...(this.#options.watchOnly ? { exits: exits?.ok ? exits.value.exits : [] } : {}) };
     }) : [];
@@ -418,9 +421,10 @@ export class SolanaRecoveryController {
         !recoveryRetained && !tradeSharesEscrow && fresh && read.escrow === null &&
         BigInt(read.live.timestampSeconds) >= BigInt(data.proposal.terms.acceptBeforeSeconds) &&
         !observation.intents.some(pending);
+      const canRemoveMismatched = allowArchive && proposal.bindingStatus === 'configuration-mismatch';
       return { id: proposal.record.id, binding: data.binding, terms: data.proposal.terms, escrow,
         restored: data.originProfileId !== this.#session!.profileId, bindingStatus: proposal.bindingStatus,
-        recoveryRetained, canArchive,
+        recoveryRetained, canArchive, canRemoveMismatched,
         state: fresh ? read.escrow?.state ?? 'absent' : 'unverified', chainTimeSeconds: fresh ? read.live.timestampSeconds : null,
         walletConnected: this.#fundingWallet?.proposal === proposal && this.#fundingReferences(this.#fundingWallet),
         manualRiskAcknowledged: this.#acknowledged.has(riskKey(data.binding.tradeId, 'seller')),
@@ -473,8 +477,7 @@ export class SolanaRecoveryController {
       const data = fields(raw, ['format', 'document', 'role', 'originProfileId']);
       if (record.schemaVersion !== 1 || !['seller', 'buyer'].includes(data.role as string) || typeof data.originProfileId !== 'string' || !/^[0-9a-f]{32}$/.test(data.originProfileId)) fail('INTEGRITY_FAILURE');
       const document = parseRecoveryDocument(data.document);
-      if (record.id !== await this.#recordId(document.termsHash) || seenTradeHashes.has(document.termsHash)) fail('INTEGRITY_FAILURE');
-      seenTradeHashes.add(document.termsHash);
+      if (record.id !== await this.#recordId(document.termsHash) || trades.has(document.termsHash)) fail('INTEGRITY_FAILURE');
       this.#guard(epoch);
       const binding = recoveryBinding(document);
       const boundResult = this.#compatibleDocument(document) ? this.#native().bind(binding, document.terms) : null;
@@ -872,14 +875,27 @@ export class SolanaRecoveryController {
     await this.#refresh();
     if (review.kind === 'funding') await this.#observeProposal(review.owner.proposal);
   }
-  async #archiveProposal(proposalId: string): Promise<void> {
+  async #archiveProposal(proposalId: string, unverifiedMismatchAcknowledged?: true): Promise<void> {
     if (this.#review || this.#currentMigration()) fail('REVIEW_ACTIVE');
     const proposal = this.#proposals.get(proposalId); if (!proposal) fail('PROPOSAL_NOT_FOUND');
+    const epoch = this.#epoch;
+    if (unverifiedMismatchAcknowledged === true) {
+      if (proposal.bindingStatus !== 'configuration-mismatch') fail('INVALID_INPUT');
+      const session = this.#session!, revision = this.#lease!.current()!.revision;
+      // Delete ONLY the mismatched proposal record; preserve all encrypted SolanaVaultJournal records intact.
+      value(await this.#vault.commit(session.sessionId, revision, [{ op: 'delete', id: proposal.record.id }],
+        this.#abort.signal, () => this.#guard(epoch)));
+      this.#guard(epoch);
+      this.#proposals.delete(proposalId);
+      if (!this.#paired(proposal)) this.#journals.delete(bindingId(proposal.value.binding));
+      if (this.#fundingWallet?.proposal === proposal) { this.#fundingWallet = null; this.#wallet = null; }
+      return;
+    }
     if (!proposal.bound || proposal.bindingStatus !== 'available') fail('WRONG_CHAIN');
     if (this.#paired(proposal)) fail('TRADE_NOT_ARCHIVABLE');
     if ([...this.#trades.values()].some(trade => trade.document.terms.genesisHash === proposal.bound!.terms.genesisHash &&
         (trade.bound?.escrow.address ?? trade.document.escrow.address) === proposal.bound!.escrow.address)) fail('TRADE_NOT_ARCHIVABLE');
-    const epoch = this.#epoch, bound = proposal.bound, client = this.#native();
+    const bound = proposal.bound, client = this.#native();
     const reconciled = value(await client.reconcile(bound)); this.#guard(epoch);
     proposal.observation.intents = reconciled;
     if (reconciled.some(pending)) fail('TRADE_NOT_ARCHIVABLE');
@@ -899,11 +915,36 @@ export class SolanaRecoveryController {
     this.#journals.delete(bindingId(proposal.value.binding));
     if (this.#fundingWallet?.proposal === proposal) { this.#fundingWallet = null; this.#wallet = null; }
   }
-  async #archiveTrade(tradeId: string): Promise<void> {
+  async #archiveTrade(tradeId: string, unverifiedMismatchAcknowledged?: true): Promise<void> {
     if (this.#review || this.#currentMigration()) fail('REVIEW_ACTIVE');
     const trade = this.#trades.get(tradeId); if (!trade) fail('TRADE_NOT_FOUND');
+    const epoch = this.#epoch;
+    if (unverifiedMismatchAcknowledged === true) {
+      if (trade.bindingStatus !== 'configuration-mismatch') fail('INVALID_INPUT');
+      if (!this.#exportedRecoveryIds.has(tradeId)) fail('RECOVERY_EXPORT_REQUIRED');
+      const targetBinding = bindingId(trade.binding);
+      const pairedProposals = [...this.#proposals.values()].filter(p => bindingId(p.value.binding) === targetBinding);
+      const recordId = await this.#recordId(trade.document.termsHash); this.#guard(epoch);
+      const session = this.#session!, revision = this.#lease!.current()!.revision;
+      // Delete ONLY the mismatched recovery trade record (and any paired proposal); preserve ALL encrypted SolanaVaultJournal records intact.
+      const mutations = [
+        { op: 'delete' as const, id: recordId },
+        ...pairedProposals.map(p => ({ op: 'delete' as const, id: p.record.id })),
+      ];
+      value(await this.#vault.commit(session.sessionId, revision, mutations, this.#abort.signal, () => this.#guard(epoch)));
+      this.#guard(epoch);
+      this.#trades.delete(tradeId);
+      this.#exportedRecoveryIds.delete(tradeId);
+      for (const p of pairedProposals) {
+        this.#proposals.delete(p.record.id);
+        if (this.#fundingWallet?.proposal === p) { this.#fundingWallet = null; this.#wallet = null; }
+      }
+      if (this.#wallet?.tradeId === tradeId) this.#wallet = null;
+      this.#journals.delete(targetBinding);
+      return;
+    }
     if (!trade.bound || trade.bindingStatus !== 'available') fail('WRONG_CHAIN');
-    const epoch = this.#epoch, bound = trade.bound, client = this.#native();
+    const bound = trade.bound, client = this.#native();
     const reconciled = value(await client.reconcile(bound)); this.#guard(epoch);
     trade.intents = reconciled;
     if (reconciled.some(pending)) fail('TRADE_NOT_ARCHIVABLE');
@@ -927,6 +968,7 @@ export class SolanaRecoveryController {
     value(await this.#vault.commit(session.sessionId, revision, mutations, this.#abort.signal, () => this.#guard(epoch)));
     this.#guard(epoch);
     this.#trades.delete(tradeId);
+    this.#exportedRecoveryIds.delete(tradeId);
     for (const p of pairedProposals) {
       this.#proposals.delete(p.record.id);
       if (this.#fundingWallet?.proposal === p) { this.#fundingWallet = null; this.#wallet = null; }
@@ -1038,16 +1080,17 @@ export class SolanaRecoveryController {
         else if (command.type === 'manualRisk.acknowledge') await this.#acknowledge(command.acknowledgement);
         else if (command.type === 'funding.proposal.import') await this.#importProposal(command.text);
         else if (command.type === 'funding.proposal.compose') extra.composedProposal = await this.#composeProposal(command);
-        else if (command.type === 'funding.proposal.archive') await this.#archiveProposal(command.proposalId);
+        else if (command.type === 'funding.proposal.archive') await this.#archiveProposal(command.proposalId, command.unverifiedMismatchAcknowledged);
         else if (command.type === 'funding.wallet.connect') await this.#connectFunding(command.proposalId);
         else if (command.type === 'funding.prepare') await this.#prepareFunding(command);
         else if (command.type === 'recovery.import') await this.#import(command.text, command.role);
-        else if (command.type === 'recovery.archive') await this.#archiveTrade(command.tradeId);
+        else if (command.type === 'recovery.archive') await this.#archiveTrade(command.tradeId, command.unverifiedMismatchAcknowledged);
         else if (command.type === 'recovery.export') {
           const trade = this.#trades.get(command.tradeId); if (!trade) fail('TRADE_NOT_FOUND');
           // The retained document passed the canonical parser on import/unlock. Export no profile or journal wrapper.
           const json = JSON.stringify(trade.document, null, 2) + '\n';
           if (new TextEncoder().encode(json).byteLength > 16384) fail('LIMIT_EXCEEDED');
+          this.#exportedRecoveryIds.add(command.tradeId);
           extra.recoveryJson = json;
         }
         else if (command.type === 'wallet.connect') {

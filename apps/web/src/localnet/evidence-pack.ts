@@ -569,6 +569,16 @@ export function redactSensitiveEvidenceText(text: string): string {
     });
 }
 
+function sliceCodePointsWithinUtf16Limit(text: string, maxUtf16Length: number): string {
+  if (maxUtf16Length <= 0) return '';
+  let out = '';
+  for (const cp of text) {
+    if (out.length + cp.length > maxUtf16Length) break;
+    out += cp;
+  }
+  return out;
+}
+
 /**
  * Produces a strictly redacted preview of a payment reference so raw reference strings,
  * bank account numbers, IBANs, or emails are never exposed in redacted exports or stored summaries.
@@ -579,18 +589,27 @@ export function redactPaymentReferencePreview(reference: string): string {
   if (/\[REDACTED_(?:EMAIL|IBAN|HANDLE|NUMBER|SECRET)\]/.test(cleaned)) {
     return '[REDACTED_REF]';
   }
-  if (cleaned.length <= 4) return '[REDACTED_REF]';
-  const tail = cleaned.slice(-4);
+  const codePoints = Array.from(cleaned);
+  if (codePoints.length <= 4) return '[REDACTED_REF]';
+  const tail = codePoints.slice(-4).join('');
   return `***${tail}`;
 }
 
 function buildRedactedNotePreview(note: string | null): string | null {
   if (note === null) return null;
-  const sanitized = redactSensitiveEvidenceText(note).replace(/\s+/g, ' ').trim();
-  if (sanitized.length === 0) return null;
-  return sanitized.length > EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars
-    ? `${sanitized.slice(0, EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars)}...`
-    : sanitized;
+  let current = redactSensitiveEvidenceText(note).replace(/\s+/g, ' ').trim();
+  if (current.length === 0) return null;
+  for (let pass = 0; pass < 3; pass++) {
+    const truncated = current.length <= EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars
+      ? current
+      : `${sliceCodePointsWithinUtf16Limit(current, EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars - 3)}...`;
+    const rechecked = redactSensitiveEvidenceText(truncated).replace(/\s+/g, ' ').trim();
+    if (rechecked === truncated && rechecked.length <= EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars) return rechecked;
+    current = rechecked;
+  }
+  return current.length <= EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars
+    ? current
+    : `${sliceCodePointsWithinUtf16Limit(current, EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars - 3)}...`;
 }
 
 /** Formats a non-negative integer second countdown into compact, readable duration text. */
@@ -1093,7 +1112,7 @@ export async function verifyPersistedEvidenceRecord(
             raw.redactedReferencePreview.length <= EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars + 3 &&
             detectForbiddenSecretPatterns(raw.redactedReferencePreview) === null &&
             redactSensitiveEvidenceText(raw.redactedReferencePreview) === raw.redactedReferencePreview &&
-            /^(?:\[REDACTED_REF\]|\*\*\*.{1,4})$/.test(raw.redactedReferencePreview)
+            /^(?:\[REDACTED_REF\]|\*\*\*.{1,4})$/u.test(raw.redactedReferencePreview)
           ? raw.redactedReferencePreview
           : fail('INVALID_INPUT', 'Invalid redacted reference preview.');
     const redactedNotePreview =
