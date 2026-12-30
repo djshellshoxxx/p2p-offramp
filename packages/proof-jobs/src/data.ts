@@ -12,17 +12,19 @@ export const succeeded=<T>(value:T):CoreResult<T>=>Object.freeze({ok:true,value}
 export function checked<T>(work:()=>T):CoreResult<T>{try{return succeeded(work());}catch(error){return failed(errorCode(error));}}
 export function value<T>(result:CoreResult<T>):T{if(!result.ok)return stop(result.error.code);return result.value;}
 
+const nativeHasOwn=Object.hasOwn,nativeGetPrototypeOf=Object.getPrototypeOf;
+const nativeGetOwnPropertyDescriptor=Object.getOwnPropertyDescriptor,nativeOwnKeys=Reflect.ownKeys;
 export function record(input:unknown,required:readonly string[],optional:readonly string[]=[]):Record<string,unknown>{
-  if(typeof input!=='object'||input===null||![Object.prototype,null].includes(Object.getPrototypeOf(input)))return stop();
-  const keys=Reflect.ownKeys(input),allowed=[...required,...optional];
+  if(typeof input!=='object'||input===null||Array.isArray(input)||![Object.prototype,null].includes(nativeGetPrototypeOf(input)))return stop();
+  const keys=nativeOwnKeys(input),allowed=[...required,...optional];
   if(keys.length>allowed.length||keys.some(key=>typeof key!=='string'||!allowed.includes(key)))return stop();
   const out:Record<string,unknown>=Object.create(null);
-  for(const key of allowed){const d=Object.getOwnPropertyDescriptor(input,key);if(!d){if(required.includes(key))return stop();continue;}if(!d.enumerable||!('value'in d))return stop();out[key]=d.value;}
+  for(const key of allowed){const d=nativeGetOwnPropertyDescriptor(input,key);if(!d){if(required.includes(key))return stop();continue;}if(!d.enumerable||!nativeHasOwn(d,'value'))return stop();out[key]=d.value;}
   return out;
 }
 export function ownField(input:unknown,key:string):unknown{
-  if(typeof input!=='object'||input===null)return stop();const d=Object.getOwnPropertyDescriptor(input,key);
-  return d&&d.enumerable&&'value'in d?d.value:stop();
+  if(typeof input!=='object'||input===null)return stop();const d=nativeGetOwnPropertyDescriptor(input,key);
+  return d&&d.enumerable&&nativeHasOwn(d,'value')?d.value:stop();
 }
 export function counter(input:unknown,max=Number.MAX_SAFE_INTEGER):number{
   return typeof input==='number'&&Number.isSafeInteger(input)&&!Object.is(input,-0)&&input>=0&&typeof max==='number'&&!Object.is(max,-0)&&input<=max?input:stop();

@@ -63,12 +63,50 @@ const nativeAborted=Object.getOwnPropertyDescriptor(AbortSignal.prototype,'abort
 const nativeAdd=EventTarget.prototype.addEventListener,nativeRemove=EventTarget.prototype.removeEventListener;
 const nativeThen=Promise.prototype.then;
 const nativeCreate=Object.create,nativeFreeze=Object.freeze;
+const nativeHasOwn=Object.hasOwn;
 const nativeGetPrototypeOf=Object.getPrototypeOf,nativeIsExtensible=Object.isExtensible;
 const nativeOwnKeys=Reflect.ownKeys,nativeGetOwnPropertyDescriptor=Object.getOwnPropertyDescriptor;
 const nativeIterator=Symbol.iterator;
 const ONCE_OPTION:AddEventListenerOptions=nativeFreeze(
   Object.assign(nativeCreate(null),{once:true,capture:false,passive:false,signal:undefined}),
 );
+// On Node 24.19.0 (pinned in .devcontainer/Dockerfile), AbortSignal.any checks internal Symbols
+// instead of a private brand, so Proxy(AbortSignal) would invoke Proxy traps and pass validation.
+// In browsers (no globalThis.process), WebIDL brand checks reject Proxy(AbortSignal) with zero traps.
+const nativeIsProxy:((value:unknown)=>boolean)|undefined=(()=>{
+  try{
+    const ownData=(target:unknown,key:string):unknown=>{
+      if(typeof target!=='object'||target===null)return undefined;
+      const desc=nativeGetOwnPropertyDescriptor(target,key);
+      return desc&&nativeHasOwn(desc,'value')?desc.value:undefined;
+    };
+    const proc=(globalThis as {process?:unknown}).process;
+    const getBuiltin=ownData(proc,'getBuiltinModule');
+    if(typeof getBuiltin!=='function')return undefined;
+    const mod=Reflect.apply(getBuiltin,proc,['node:util']);
+    const types=ownData(mod,'types');
+    const isProxy=ownData(types,'isProxy');
+    return typeof isProxy==='function'?(isProxy as (value:unknown)=>boolean).bind(types):undefined;
+  }catch{return undefined;}
+})();
+function hasProxyPrototype(target:object,maxHops=8):boolean{
+  if(!nativeIsProxy)return false;
+  let current:object|null=target,hops=0;
+  while(current!==null){
+    if(hops++>maxHops||nativeIsProxy(current))return true;
+    current=nativeGetPrototypeOf(current);
+  }
+  return false;
+}
+function checkOwnSignalDescriptors(signal:object):void{
+  if(nativeGetPrototypeOf(signal)!==NativeAbortSignal.prototype||!nativeIsExtensible(signal))return stop('INVALID_INPUT');
+  for(const key of nativeOwnKeys(signal)){
+    const desc=nativeGetOwnPropertyDescriptor(signal,key);
+    if(!desc||!nativeHasOwn(desc,'value'))return stop('INVALID_INPUT');
+    const val:unknown=desc.value;
+    if((typeof val==='object'&&val!==null||typeof val==='function')&&hasProxyPrototype(val))return stop('INVALID_INPUT');
+  }
+}
 
 function linkExternalSignal(signal:unknown):AbortSignal{
   if(typeof signal!=='object'||signal===null)return stop('INVALID_INPUT');
@@ -85,11 +123,13 @@ function linkExternalSignal(signal:unknown):AbortSignal{
   };
   let linked:AbortSignal;
   try{
-    linked=Reflect.apply(nativeAny,NativeAbortSignal,[single as unknown as Iterable<AbortSignal>]);
-    if(nativeGetPrototypeOf(signal)!==NativeAbortSignal.prototype||!nativeIsExtensible(signal))return stop('INVALID_INPUT');
-    for(const key of nativeOwnKeys(signal)){
-      const desc=nativeGetOwnPropertyDescriptor(signal,key);
-      if(!desc||!('value'in desc))return stop('INVALID_INPUT');
+    if(nativeIsProxy){
+      if(hasProxyPrototype(signal))return stop('INVALID_INPUT');
+      checkOwnSignalDescriptors(signal);
+      linked=Reflect.apply(nativeAny,NativeAbortSignal,[single as unknown as Iterable<AbortSignal>]);
+    }else{
+      linked=Reflect.apply(nativeAny,NativeAbortSignal,[single as unknown as Iterable<AbortSignal>]);
+      checkOwnSignalDescriptors(signal);
     }
     Reflect.apply(nativeAborted,linked,[]);
   }catch{return stop('INVALID_INPUT');}
@@ -233,8 +273,8 @@ export function createPublicResourceRunner(options:ResourceOptions):CoreResult<R
       }catch(error){cancel(job,errorCode(error,'UNAVAILABLE'));}
       finally{
         if(parsed?.kind==='result'&&!handedOff)wipe(parsed.result);
-        try{const field=typeof input==='object'&&input!==null?Object.getOwnPropertyDescriptor(input,'result'):undefined;
-          if(field&&'value'in field)discard(field.value,budget.maxProofBytes);}catch{/* Late foreign payloads confer no authority. */}
+        try{const field=typeof input==='object'&&input!==null?nativeGetOwnPropertyDescriptor(input,'result'):undefined;
+          if(field&&nativeHasOwn(field,'value'))discard(field.value,budget.maxProofBytes);}catch{/* Late foreign payloads confer no authority. */}
       }
     };
     const execute=async(job:Job,collect:(signal:AbortSignal)=>Promise<Uint8Array>,external:AbortSignal|undefined):Promise<void>=>{

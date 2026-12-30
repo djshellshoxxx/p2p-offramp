@@ -306,10 +306,11 @@ test('C1 & H1: synchronous re-entrancy via AbortSignal prototype Proxy/own-symbo
 
     // H1b: Object.prototype.{signal,capture} pollution must NOT disarm external abort listener attachment/removal.
     const proto=Object.prototype;
+    const held=deferred();
     try{
       Object.defineProperty(proto,'signal',{configurable:true,writable:true,value:AbortSignal.abort()});
       Object.defineProperty(proto,'capture',{configurable:true,writable:true,value:true});
-      const held=deferred(),ext=new AbortController();
+      const ext=new AbortController();
       const pending=s.runner.run(s.consent(),()=>held.promise,ext.signal);
       await turn();
       ext.abort();
@@ -337,11 +338,25 @@ test('C1 & H1: synchronous re-entrancy via AbortSignal prototype Proxy/own-symbo
         }
       }
     }finally{
+      held.resolve(new Uint8Array([1]));
       delete proto.signal;
       delete proto.capture;
     }
 
-    // C1d: Re-entrant dispose() inside prototype Proxy must close runner and spawn zero workers.
+    // H1c: Object.prototype.value pollution must not bypass accessor rejection in record() or linkExternalSignal().
+    const symGetterSig=new AbortController().signal;
+    Object.defineProperty(symGetterSig,Symbol('hostile'),{get(){return 1;}});
+    const getterScope={...scope()};
+    Object.defineProperty(getterScope,'generation',{enumerable:true,get(){return 1;}});
+    try{
+      Object.defineProperty(proto,'value',{configurable:true,writable:true,value:1});
+      assert.equal(s.runner.consent(getterScope).ok,false);
+      await code(s.runner.run(s.consent(),async()=>new Uint8Array([1]),symGetterSig),'INVALID_INPUT');
+    }finally{
+      delete proto.value;
+    }
+
+    // C1d: Prototype Proxy attempting re-entrant dispose() must reject with zero spawned workers (0 traps on Node 24).
     const workersBeforeDispose=workersSpawned;
     const tokenDispose=s.consent();
     const acDispose=new AbortController();
@@ -352,7 +367,9 @@ test('C1 & H1: synchronous re-entrancy via AbortSignal prototype Proxy/own-symbo
         return Reflect.get(target,prop,receiver);
       },
     }));
-    await code(s.runner.run(tokenDispose,async()=>new Uint8Array([1]),acDispose.signal),'LOCKED');
+    const disposeOutcome=await s.runner.run(tokenDispose,async()=>new Uint8Array([1]),acDispose.signal);
+    assert.equal(disposeOutcome.ok,false);
+    assert.ok(['INVALID_INPUT','LOCKED'].includes(disposeOutcome.error.code));
     await turn();
     assert.equal(workersSpawned,workersBeforeDispose);
   }finally{await s.runner.dispose();}
