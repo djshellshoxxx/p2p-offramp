@@ -6,10 +6,11 @@ import { bindingOf, bindingText, candidateIdOf, cursorIdOf, decodeStoredObserved
 import { bareHex, codeOf, data, failure, hash, hasProxyPrototype, integer, stop, success, uint, type StealthResult } from './shared.ts';
 type Vault = Pick<VaultService, 'commit' | 'list'> & VaultSessionAuthority;
 const STORE_VAULT_METHODS = ['captureSession', 'commit', 'list'] as const;
+const nativeBind = Function.prototype.bind;
 function requireStoreVault(input: unknown): { captureSession: Vault['captureSession']; commit: Vault['commit']; list: Vault['list'] } {
   try {
     if (typeof input !== 'object' || input === null || Array.isArray(input) || hasProxyPrototype(input)) return stop();
-    const fns: Record<string, (...args: never[]) => unknown> = Object.create(null) as Record<string, (...args: never[]) => unknown>;
+    const raw: Record<string, (...args: never[]) => unknown> = Object.create(null) as Record<string, (...args: never[]) => unknown>;
     for (const key of STORE_VAULT_METHODS) {
       let current: object | null = input, hops = 0, found: PropertyDescriptor | undefined;
       while (current !== null) {
@@ -18,13 +19,13 @@ function requireStoreVault(input: unknown): { captureSession: Vault['captureSess
         if (found) break;
         current = Object.getPrototypeOf(current);
       }
-      if (!found || !('value' in found) || typeof found.value !== 'function') return stop();
-      fns[key] = (found.value as (...args: never[]) => unknown).bind(input);
+      if (!found || !('value' in found) || typeof found.value !== 'function' || hasProxyPrototype(found.value)) return stop();
+      raw[key] = found.value as (...args: never[]) => unknown;
     }
     return {
-      captureSession: fns.captureSession as Vault['captureSession'],
-      commit: fns.commit as Vault['commit'],
-      list: fns.list as Vault['list'],
+      captureSession: Reflect.apply(nativeBind, raw.captureSession!, [input]) as Vault['captureSession'],
+      commit: Reflect.apply(nativeBind, raw.commit!, [input]) as Vault['commit'],
+      list: Reflect.apply(nativeBind, raw.list!, [input]) as Vault['list'],
     };
   } catch { return stop(); }
 }

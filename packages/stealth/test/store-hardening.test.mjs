@@ -60,7 +60,48 @@ test('createEncryptedComparisonStore rejects malformed, accessor-trapped, Proxy,
     list: s.vault.list.bind(s.vault),
   });
 
-  for (const badVault of [null, undefined, 42, arrayVault, getterVault, flipVault, revokedVault, proxyVault, protoProxyVault]) {
+  let bindReads = 0;
+  const poisonedCapture = Object.defineProperty(
+    (...args) => s.vault.captureSession(...args),
+    'bind',
+    {
+      get() {
+        bindReads++;
+        throw new Error('secret bind trap');
+      },
+    },
+  );
+  const bindAccessorVault = {
+    captureSession: poisonedCapture,
+    commit: null,
+    list: s.vault.list.bind(s.vault),
+  };
+
+  let proxyApplyHits = 0;
+  const proxyMethodVault = {
+    captureSession: new Proxy(s.vault.captureSession.bind(s.vault), {
+      apply(target, thisArg, argArray) {
+        proxyApplyHits++;
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    }),
+    commit: s.vault.commit.bind(s.vault),
+    list: s.vault.list.bind(s.vault),
+  };
+
+  for (const badVault of [
+    null,
+    undefined,
+    42,
+    arrayVault,
+    getterVault,
+    flipVault,
+    revokedVault,
+    proxyVault,
+    protoProxyVault,
+    bindAccessorVault,
+    proxyMethodVault,
+  ]) {
     const res = createEncryptedComparisonStore({
       ...binding(s),
       vault: badVault,
@@ -68,11 +109,13 @@ test('createEncryptedComparisonStore rejects malformed, accessor-trapped, Proxy,
       isCurrent: () => true,
     });
     fail(res, 'INVALID_INPUT');
-    assert.doesNotMatch(JSON.stringify(res), /secret error|private\.invalid/);
+    assert.doesNotMatch(JSON.stringify(res), /secret error|secret bind trap|private\.invalid/);
   }
 
   assert.equal(accessorReads, 0, 'accessor getters on vault must not execute');
   assert.equal(flipReads, 0, 'flaky getters on vault must not execute');
+  assert.equal(bindReads, 0, 'own bind accessors on vault methods must not execute');
+  assert.equal(proxyApplyHits, 0, 'Proxy-wrapped vault methods must be rejected before invocation');
 
   // Genuine EncryptedVaultService instance (prototype methods) and own-data overrides remain accepted.
   const store = val(
