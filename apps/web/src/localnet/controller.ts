@@ -787,7 +787,7 @@ export class LocalnetController {
       if (!key) return null;
       const loaded = await loadTradeEvidenceState({ getItem: k => k === key ? stateJson : null, setItem() {}, removeItem() {} }, tradeId, tradeId);
       this.#guard(epoch);
-      return loaded.found && loaded.state !== null && !loaded.recoveredFromCorruption ? stateJson : null;
+      return loaded.found && loaded.state !== null && !loaded.recoveredFromCorruption ? JSON.stringify(loaded.state) : null;
     } catch { return null; }
   }
   async #saveEvidence(tradeId: string, stateJson: string): Promise<void> {
@@ -799,11 +799,12 @@ export class LocalnetController {
     if (!loaded.found || loaded.state === null || loaded.recoveredFromCorruption || loaded.state.tradeId !== tradeId || loaded.state.termsHash !== tradeId) {
       fail('INVALID_INPUT');
     }
+    const canonicalJson = JSON.stringify(loaded.state);
     const id = await evidenceId(tradeId); this.#guard(epoch);
     const sessionId = this.#session!.sessionId;
     const previous = value(await this.#vault.read(sessionId, id)); this.#guard(epoch);
     if (previous !== null && (previous.kind !== 'preference' || previous.schemaVersion !== 1)) fail('INTEGRITY_FAILURE');
-    const bytes = new TextEncoder().encode(JSON.stringify({ format: EVIDENCE_FORMAT, tradeId, stateJson }));
+    const bytes = new TextEncoder().encode(JSON.stringify({ format: EVIDENCE_FORMAT, tradeId, stateJson: canonicalJson }));
     try {
       if (bytes.length > MAX_PAYLOAD_BYTES) fail('LIMIT_EXCEEDED');
       const payload = encodeBase64url(bytes);
@@ -812,7 +813,7 @@ export class LocalnetController {
           [{ op: 'put', record: { id, kind: 'preference', schemaVersion: 1, payload } }], this.#operation.signal, () => this.#guard(epoch)));
         this.#guard(epoch);
       }
-      trade.evidenceJson = stateJson;
+      trade.evidenceJson = canonicalJson;
     } finally { bytes.fill(0); }
   }
   async #clearEvidence(tradeId: string): Promise<void> {
@@ -1138,6 +1139,8 @@ export class LocalnetController {
       if (expiresAtMs > nowMs) {
         const ttlMs = Math.min(RETRANSMIT_LIMITS.maxTtlMs, Math.max(1, expiresAtMs - nowMs));
         const category = message.state === 'accepted' ? 'negotiation-accept' : 'negotiation-offer';
+        this.#deliveryTracker!.pruneExpired(nowMs);
+        this.#retransmit!.pruneExpired(nowMs);
         const registered = this.#retransmit!.register({
           event: message.recipientWrap,
           category,
@@ -1147,7 +1150,7 @@ export class LocalnetController {
           initialOutcomes: outcomes,
         });
         if (registered.ok) {
-          this.#deliveryTracker!.registerMessage({
+          const tracked = this.#deliveryTracker!.registerMessage({
             messageId: message.rumorId,
             signedEventId: message.recipientWrap.id,
             relayIds: [LOCALNET_RELAY_ENDPOINT.endpointId],
@@ -1155,16 +1158,20 @@ export class LocalnetController {
             expiresAtMs,
             initialStatus: 'pending',
           });
-          this.#deliveryTracker!.recordBatchOutcomes(
-            message.rumorId,
-            message.recipientWrap.id,
-            this.#toTrackerOutcomes(outcomes),
-            nowMs,
-          );
-          this.#sessionDelivery.set(sessionId, { message, eventId: message.recipientWrap.id, expiresAtSeconds });
-          if (this.#sessionDelivery.size > MAX_SESSIONS) {
-            const oldestKey = this.#sessionDelivery.keys().next().value!;
-            this.#dropSessionDelivery(oldestKey);
+          if (tracked.ok) {
+            this.#deliveryTracker!.recordBatchOutcomes(
+              message.rumorId,
+              message.recipientWrap.id,
+              this.#toTrackerOutcomes(outcomes),
+              nowMs,
+            );
+            this.#sessionDelivery.set(sessionId, { message, eventId: message.recipientWrap.id, expiresAtSeconds });
+            if (this.#sessionDelivery.size > MAX_SESSIONS) {
+              const oldestKey = this.#sessionDelivery.keys().next().value!;
+              this.#dropSessionDelivery(oldestKey);
+            }
+          } else {
+            this.#retransmit!.remove(message.recipientWrap.id);
           }
         }
       }
@@ -1219,17 +1226,24 @@ export class LocalnetController {
       publish: async (immutableEvent: NostrEvent) => this.#publishWithOutcomes(immutableEvent),
     });
     this.#guard(epoch);
+    const observedAtMs = Math.max(nowMs, this.#now());
     if (!retried.ok) {
+      this.#deliveryTracker!.recordBatchOutcomes(
+        held.message.rumorId,
+        held.eventId,
+        [{ relayId: LOCALNET_RELAY_ENDPOINT.endpointId, status: 'unknown', unknownReason: 'transport-aborted' }],
+        observedAtMs,
+      );
       if (retried.error === 'EXPIRED' || retried.error === 'ALREADY_ACCEPTED' || retried.error === 'NOT_FOUND') {
         this.#dropSessionDelivery(sessionId);
       }
-      fail('DELIVERY_RETRY_UNAVAILABLE');
+      fail(retried.error === 'PUBLISH_FAILED' ? 'RELAY_ACK_UNKNOWN' : 'DELIVERY_RETRY_UNAVAILABLE');
     }
     this.#deliveryTracker!.recordBatchOutcomes(
       held.message.rumorId,
       held.eventId,
       this.#toTrackerOutcomes(retried.value.outcomes),
-      this.#now(),
+      observedAtMs,
     );
     if (!retried.value.outcomes.some(outcome => outcome.status === 'accepted')) fail('RELAY_ACK_UNKNOWN');
     this.#dropSessionDelivery(sessionId);
@@ -1891,6 +1905,15 @@ export class LocalnetController {
   async #refresh(): Promise<void> {
     for (const trade of this.#trades.values()) { trade.settlement = null; trade.recipientCredit = null; trade.withdrawalReceipt = null; }
     const epoch = this.#epoch; this.#guard(epoch);
+    const pruneNowMs = this.#now();
+    this.#deliveryTracker?.pruneExpired(pruneNowMs);
+    this.#retransmit?.pruneExpired(pruneNowMs);
+    const pruneNowSeconds = Math.floor(pruneNowMs / 1000);
+    for (const [id, entry] of this.#chatDelivery) {
+      if (pruneNowSeconds >= entry.expiresAtSeconds && !this.#deliveryTracker?.getMessage(id, pruneNowMs).ok) {
+        this.#chatDelivery.delete(id);
+      }
+    }
     const intents = value(await this.#journal!.list(this.#operation.signal)); this.#guard(epoch);
     for (const intent of intents) {
       if (!this.#trades.has(intent.binding.tradeId)) continue;
@@ -1942,7 +1965,9 @@ export class LocalnetController {
       const nowMs = this.#now();
       const ttlMs = MESSAGE_TTL_SECONDS * 1000;
       const expiresAtMs = nowMs + ttlMs;
-      this.#deliveryTracker!.registerMessage({
+      this.#deliveryTracker!.pruneExpired(nowMs);
+      this.#retransmit!.pruneExpired(nowMs);
+      const tracked = this.#deliveryTracker!.registerMessage({
         messageId,
         signedEventId: sent.recipientWrap.id,
         relayIds: [LOCALNET_RELAY_ENDPOINT.endpointId],
@@ -1950,28 +1975,30 @@ export class LocalnetController {
         expiresAtMs,
         initialStatus: 'pending',
       });
-      this.#deliveryTracker!.recordBatchOutcomes(
-        messageId,
-        sent.recipientWrap.id,
-        this.#toTrackerOutcomes(outcomes),
-        nowMs,
-      );
-      if (!delivered) {
-        this.#retransmit!.register({
-          event: sent.recipientWrap,
-          category: 'chat-wrap',
-          relayIds: [LOCALNET_RELAY_ENDPOINT.endpointId],
-          registeredAtMs: nowMs,
-          ttlMs,
-          initialOutcomes: outcomes,
-        });
-      }
-      this.#chatDelivery.set(messageId, { tradeId, messageId, eventId: sent.recipientWrap.id, expiresAtSeconds: Math.floor(expiresAtMs / 1000) });
-      if (this.#chatDelivery.size > 256) {
-        const oldestKey = this.#chatDelivery.keys().next().value!;
-        const oldest = this.#chatDelivery.get(oldestKey);
-        this.#chatDelivery.delete(oldestKey);
-        if (oldest) this.#retransmit?.remove(oldest.eventId);
+      if (tracked.ok) {
+        this.#deliveryTracker!.recordBatchOutcomes(
+          messageId,
+          sent.recipientWrap.id,
+          this.#toTrackerOutcomes(outcomes),
+          nowMs,
+        );
+        if (!delivered) {
+          this.#retransmit!.register({
+            event: sent.recipientWrap,
+            category: 'chat-wrap',
+            relayIds: [LOCALNET_RELAY_ENDPOINT.endpointId],
+            registeredAtMs: nowMs,
+            ttlMs,
+            initialOutcomes: outcomes,
+          });
+        }
+        this.#chatDelivery.set(messageId, { tradeId, messageId, eventId: sent.recipientWrap.id, expiresAtSeconds: Math.floor(expiresAtMs / 1000) });
+        if (this.#chatDelivery.size > 256) {
+          const oldestKey = this.#chatDelivery.keys().next().value!;
+          const oldest = this.#chatDelivery.get(oldestKey);
+          this.#chatDelivery.delete(oldestKey);
+          if (oldest) this.#retransmit?.remove(oldest.eventId);
+        }
       }
       await this.#refresh();
       if (!delivered) fail('CHAT_DELIVERY_UNKNOWN');
@@ -2006,17 +2033,24 @@ export class LocalnetController {
       publish: async (immutableEvent: NostrEvent) => this.#publishWithOutcomes(immutableEvent),
     });
     this.#guard(epoch);
+    const observedAtMs = Math.max(nowMs, this.#now());
     if (!retried.ok) {
+      this.#deliveryTracker!.recordBatchOutcomes(
+        tracked.messageId,
+        tracked.eventId,
+        [{ relayId: LOCALNET_RELAY_ENDPOINT.endpointId, status: 'unknown', unknownReason: 'transport-aborted' }],
+        observedAtMs,
+      );
       if (retried.error === 'EXPIRED' || retried.error === 'ALREADY_ACCEPTED' || retried.error === 'NOT_FOUND') {
         this.#retransmit!.remove(tracked.eventId);
       }
-      fail('DELIVERY_RETRY_UNAVAILABLE');
+      fail(retried.error === 'PUBLISH_FAILED' ? 'CHAT_DELIVERY_UNKNOWN' : 'DELIVERY_RETRY_UNAVAILABLE');
     }
     this.#deliveryTracker!.recordBatchOutcomes(
       tracked.messageId,
       tracked.eventId,
       this.#toTrackerOutcomes(retried.value.outcomes),
-      this.#now(),
+      observedAtMs,
     );
     if (!retried.value.outcomes.some(outcome => outcome.status === 'accepted')) fail('CHAT_DELIVERY_UNKNOWN');
     this.#retransmit!.remove(tracked.eventId);

@@ -575,7 +575,7 @@ function Trade({ trade, busy, send, status, facts, notes, evidence }: { trade: L
     const targetTradeId = trade.id;
     const result = await send({ type: 'chat.send', tradeId: targetTradeId, text: body });
     if (!mountedRef.current || tradeIdRef.current !== targetTradeId) return;
-    if (result?.ok && textRef.current === body) {
+    if ((result?.ok || result?.code === 'CHAT_DELIVERY_UNKNOWN') && textRef.current === body) {
       textRef.current = '';
       setText('');
     }
