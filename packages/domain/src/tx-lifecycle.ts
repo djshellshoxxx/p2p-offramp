@@ -932,7 +932,12 @@ class EvmLifecycle implements EvmTxLifecycle {
       if (other.intentId === intent.intentId || other.binding.chain !== 'evm' || other.binding.networkId !== intent.binding.networkId ||
         other.submission.chain !== 'evm' || other.submission.hash === null || other.submission.nonce === null ||
         !isUint256Decimal(other.submission.nonce) || BigInt(other.submission.nonce) !== nonce) continue;
-      if (await this.#otherInclusion(other, account, chainId, finalizedNumber, read, canonicalAt)) return true;
+      const proof = await this.#otherInclusion(other, account, chainId, finalizedNumber, read, canonicalAt);
+      if (!proof) continue;
+      // The same call at the same nonce may be this intent's own transaction under another record. Only a preparation without
+      // a send marker is still ruled out: the journal admits a second record at its nonce only after cancelling it.
+      if (sameCall(proof.request, parsePreparedRequest(intent.preparedRequest)) && !(intent.version === 2 && intent.sendMarkedAt === null)) continue;
+      return true;
     }
     return false;
   }

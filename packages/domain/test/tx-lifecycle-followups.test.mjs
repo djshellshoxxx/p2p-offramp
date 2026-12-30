@@ -368,3 +368,37 @@ test('FU-01-3 canonical contradictions still read reorged: a visible effect, a r
     assert.equal((await outcome(env, prepared.intentId)).intent.state, 'reorged');
   }));
 });
+
+// ---------- L05-2 ----------
+/** Rewrites one stored record the way another profile or an older build could have left it, then restarts. */
+async function rewriteStored(env, intentId, change) {
+  for (const row of val(await env.vault.list(env.session.sessionId, 'journal'))) {
+    const intent = decodeIntentPayload(row.payload);
+    if (intent.intentId === intentId) val(await env.vault.commit(env.session.sessionId, env.journal.currentRevision(), [{ op: 'put', record: { ...row, payload: encodeIntentPayload(change(intent)) } }]));
+  }
+  await start(env);
+}
+test('L05-2 a finalized transaction with the same call and nonce never proves a marked or legacy hashless approval was not included', async t => {
+  for (const [label, data, change, settled] of [
+    ['marked, same call', '0x01', item => ({ ...item, state: 'broadcast-unknown', sendMarkedAt: item.updatedAt }), false],
+    ['legacy, same call', '0x01', ({ sendMarkedAt, originProfileId, ...item }) => ({ ...item, version: 1 }), false],
+    ['restored without a marker, same call', '0x01', item => ({ ...item, originProfileId: 'ab'.repeat(16) }), true],
+    ['marked, other call', '0x02', item => ({ ...item, state: 'broadcast-unknown', sendMarkedAt: item.updatedAt }), true],
+  ]) await t.test(label, t => withEnv(t, async env => {
+    const ours = val(await env.life.prepare(approve()));
+    await start(env); val(await env.life.recover());
+    const other = val(await env.life.prepare(approve({ binding: trade2, call: { to: OTHER, data, value: '0' } })));
+    assert.equal(other.request.nonce, ours.request.nonce);
+    val(await env.life.submit(other)); env.chain.mine(2);
+    await rewriteStored(env, ours.intentId, change);
+    const before = await stored(env, ours.intentId);
+    assert.equal((await outcome(env, ours.intentId)).outcome === 'replaced', false, 'not settled before finality');
+    env.chain.finalized = env.chain.latest().number;
+    for (let i = 0; i < 2; i++) await outcome(env, ours.intentId);
+    const record = await stored(env, ours.intentId);
+    assert.equal(record.state === 'failed' && env.journal.isTerminalVerified(ours.intentId), settled);
+    assert.deepEqual([record.submission.hash, record.sendMarkedAt], [null, before.sendMarkedAt]);
+    const next = await env.life.prepare(approve());
+    if (settled) val(next); else err(next, 'CONFLICT');
+  }));
+});
