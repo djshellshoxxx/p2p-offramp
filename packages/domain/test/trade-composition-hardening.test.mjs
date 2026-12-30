@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import vm from 'node:vm';
 import fs from 'node:fs';
 import { createTradeAuthority } from '../src/authority.ts';
@@ -200,6 +201,7 @@ test('trade-composition validates AbortSignal cross-version with 0 traps, blocks
   const journal = {
     async unresolved(_b, _a, sig) {
       unresolvedCalls++;
+      if (unresolvedCalls > 1) return { ok: true, value: [] };
       entered.resolve();
       await gate.promise;
       activeSignalAborted = sig.aborted;
@@ -335,10 +337,12 @@ test('trade-composition validates AbortSignal cross-version with 0 traps, blocks
     ownSymbolFixtures.push(sigPlainMax);
   }
 
-  // 4h & 4i (M-R2-2): Plain non-Proxy object on kSourceSignals AND poisoned SafeSet element with deref()
+  // 4h, 4i & 4j: Plain non-Proxy object on kSourceSignals, poisoned SafeSet element, and SafeWeakRef(hostileProxy) smuggling
   if (typeof AbortSignal.any === 'function') {
     const compTampered = AbortSignal.any([new AbortController().signal]);
     const kSourceSym = findSym(compTampered, 'kSourceSignals');
+    const kResultRefSym = findSym(compTampered, 'kResultSignalWeakRef');
+    const kFollowingSym = findSym(compTampered, 'kFollowing');
     if (kSourceSym) {
       compTampered[kSourceSym] = {
         get size() { symHijackHits++; return 1; },
@@ -346,15 +350,33 @@ test('trade-composition validates AbortSignal cross-version with 0 traps, blocks
       ownSymbolFixtures.push(compTampered);
 
       const compPoisonedEl = AbortSignal.any([new AbortController().signal]);
-      const kFollowingSym = findSym(compPoisonedEl, 'kFollowing');
       if (kFollowingSym) compPoisonedEl[kFollowingSym] = false;
       compPoisonedEl[kSourceSym].add({ deref() { symHijackHits++; return undefined; } });
       ownSymbolFixtures.push(compPoisonedEl);
     }
+    if (kSourceSym && kResultRefSym && compTampered[kResultRefSym]) {
+      const SafeWeakRefCtor = compTampered[kResultRefSym].constructor;
+      const hostileTargetProxy = new Proxy(new AbortController().signal, {
+        get(target, prop, receiver) { symHijackHits++; return Reflect.get(target, prop, receiver); },
+        getPrototypeOf(target) { symHijackHits++; return Reflect.getPrototypeOf(target); },
+        getOwnPropertyDescriptor(target, prop) { symHijackHits++; return Reflect.getOwnPropertyDescriptor(target, prop); },
+        ownKeys(target) { symHijackHits++; return Reflect.ownKeys(target); },
+      });
+      const compSmuggledSrc = AbortSignal.any([new AbortController().signal]);
+      if (kFollowingSym) compSmuggledSrc[kFollowingSym] = false;
+      compSmuggledSrc[kSourceSym].add(new SafeWeakRefCtor(hostileTargetProxy));
+      ownSymbolFixtures.push(compSmuggledSrc);
+
+      const compSmuggledResult = AbortSignal.any([new AbortController().signal]);
+      compSmuggledResult[kResultRefSym] = new SafeWeakRefCtor(hostileTargetProxy);
+      ownSymbolFixtures.push(compSmuggledResult);
+    }
   }
 
-  // 5. Frozen unaborted & frozen aborted signals
-  const frozenUnaborted = Object.freeze(new AbortController().signal);
+  // 5. Frozen unaborted & frozen aborted signals (clear kEventsSym before freeze so Node 24.15 eager kEvents also exercises non-attachable path)
+  const frozenRaw = new AbortController().signal;
+  if (kEventsSym) frozenRaw[kEventsSym] = undefined;
+  const frozenUnaborted = Object.freeze(frozenRaw);
   const frozenAborted = Object.freeze(AbortSignal.abort());
 
   for (const invalidSig of [
@@ -389,24 +411,29 @@ test('trade-composition validates AbortSignal cross-version with 0 traps, blocks
   assert.equal(validRes.ok, true);
   assert.deepEqual(validRes.value.pendingIntentIds, [intentId]);
 
-  // Genuine composite AbortSignal.any + signal with existing abort listener still accepted!
+  // Genuine composite AbortSignal.any, existing abort listener, and standard WebIDL .onabort handler all accepted!
+  const cleanSvc = createTradeComposition({
+    binding,
+    account,
+    authority,
+    journal: { async unresolved() { return { ok: true, value: [{ intentId }] }; } },
+    now: () => 1000,
+  });
+  t.after(() => cleanSvc.dispose());
   if (typeof AbortSignal.any === 'function') {
     const srcCtrl = new AbortController();
     const compValid = AbortSignal.any([srcCtrl.signal]);
-    const cleanSvc = createTradeComposition({
-      binding,
-      account,
-      authority,
-      journal: { async unresolved() { return { ok: true, value: [{ intentId }] }; } },
-      now: () => 1000,
-    });
-    t.after(() => cleanSvc.dispose());
     assert.equal((await cleanSvc.read(compValid)).ok, true);
     assert.equal((await cleanSvc.read(srcCtrl.signal)).ok, true);
     const existingListenerCtrl = new AbortController();
     existingListenerCtrl.signal.addEventListener('abort', () => {});
     assert.equal((await cleanSvc.read(existingListenerCtrl.signal)).ok, true);
   }
+  const onabortCtrl = new AbortController();
+  onabortCtrl.signal.onabort = () => {};
+  assert.equal((await cleanSvc.read(onabortCtrl.signal)).ok, true);
+  onabortCtrl.signal.onabort = null;
+  assert.equal((await cleanSvc.read(onabortCtrl.signal)).ok, true);
 
   // 6. Object.prototype.signal = aborted must NOT suppress { once: true } abort listener attachment
   const aborted = AbortSignal.abort();
@@ -636,29 +663,198 @@ test('trade-composition rejects NaN/-0 generations, Object.prototype binding/ok/
   });
   assert.equal(intentHits, 0);
 
-  // 7. Intrinsic tampering (Array.prototype.{map,'0'}, Object.freeze, Object.is)
-  const boom = () => { throw new Error('tampered intrinsic'); };
-  const fakeAuthClean = makeFakeAuthority({ generation: 0, walletGeneration: 0, extraView: { economicPreparationAllowed: true } });
-  const svcClean = createTradeComposition({
-    binding,
-    account,
-    authority: fakeAuthClean,
-    journal: { async unresolved() { return { ok: true, value: [{ intentId }] }; } },
-    now: () => 1000,
-  });
-  t.after(() => svcClean.dispose());
+  // 7. Intrinsic tampering (Array.prototype.{map,'0'}, Object.freeze, Object.is) isolated from the node:test runner realm
+  const tamperScript = `
+    const assert = await import('node:assert/strict');
+    const { createTradeComposition } = await import('./packages/domain/src/trade-composition.ts');
+    const origFreeze = Object.freeze;
+    const binding = origFreeze({
+      chain: 'evm',
+      networkId: 'local-evm',
+      deploymentId: 'escrow-v1',
+      tradeId: 'fixture-trade-hardening-01',
+    });
+    const account = '0x' + '33'.repeat(20);
+    const intentId = Buffer.alloc(32, 7).toString('base64url');
+    const boom = () => { throw new Error('tampered intrinsic'); };
+    const svcClean = createTradeComposition({
+      binding,
+      account,
+      authority: {
+        get currentGeneration() { return 0; },
+        readView() {
+          return origFreeze({
+            binding,
+            walletGeneration: 0,
+            chain: origFreeze({
+              binding,
+              generation: 0,
+              requestSequence: 1,
+              anchor: origFreeze({ height: '100', hash: '0x' + '34'.repeat(32) }),
+              state: 'absent',
+              finality: 'finalized',
+              observedAt: 0,
+            }),
+            chainHealth: 'fresh',
+            fiatClaim: 'none',
+            pendingIntentIds: origFreeze([]),
+            economicPreparationAllowed: true,
+          });
+        },
+      },
+      journal: { async unresolved() { return { ok: true, value: [{ intentId }] }; } },
+      now: () => 1000,
+    });
+    const descMap = Object.getOwnPropertyDescriptor(Array.prototype, 'map');
+    const descZero = Object.getOwnPropertyDescriptor(Array.prototype, '0');
+    const descFreeze = Object.getOwnPropertyDescriptor(Object, 'freeze');
+    const descIs = Object.getOwnPropertyDescriptor(Object, 'is');
+    try {
+      Object.defineProperty(Array.prototype, 'map', { value: boom, configurable: true, writable: true });
+      Object.defineProperty(Array.prototype, '0', { set: boom, get: () => 'polluted', configurable: true });
+      Object.defineProperty(Object, 'freeze', { value: boom, configurable: true, writable: true });
+      Object.defineProperty(Object, 'is', { value: boom, configurable: true, writable: true });
+      const tamperedOut = await svcClean.read();
+      if (descMap) Object.defineProperty(Array.prototype, 'map', descMap);
+      if (descZero) Object.defineProperty(Array.prototype, '0', descZero); else delete Array.prototype['0'];
+      if (descFreeze) Object.defineProperty(Object, 'freeze', descFreeze);
+      if (descIs) Object.defineProperty(Object, 'is', descIs);
+      assert.equal(tamperedOut.ok, true);
+      assert.equal(Object.isFrozen(tamperedOut.value), true);
+      assert.equal(Object.isFrozen(tamperedOut.value.pendingIntentIds), true);
+      assert.deepEqual(tamperedOut.value.pendingIntentIds, [intentId]);
+      assert.equal(tamperedOut.value.economicPreparationAllowed, false);
+    } finally {
+      if (descMap) Object.defineProperty(Array.prototype, 'map', descMap);
+      if (descZero) Object.defineProperty(Array.prototype, '0', descZero); else delete Array.prototype['0'];
+      if (descFreeze) Object.defineProperty(Object, 'freeze', descFreeze);
+      if (descIs) Object.defineProperty(Object, 'is', descIs);
+      svcClean.dispose();
+    }
+  `;
+  execFileSync(
+    process.execPath,
+    ['--import', './scripts/test-support/register-tsx.mjs', '--input-type=module', '-e', tamperScript],
+    { cwd: process.cwd(), stdio: 'pipe' },
+  );
+});
 
-  const tamperedOut = await withPatchesAsync([
-    [Array.prototype, 'map', { value: boom, configurable: true, writable: true }],
-    [Array.prototype, '0', { set: boom, get: () => 'polluted', configurable: true }],
-    [Object, 'freeze', { value: boom, configurable: true, writable: true }],
-    [Object, 'is', { value: boom, configurable: true, writable: true }],
-  ], async () => svcClean.read());
-  assert.equal(tamperedOut.ok, true);
-  assert.equal(Object.isFrozen(tamperedOut.value), true);
-  assert.equal(Object.isFrozen(tamperedOut.value.pendingIntentIds), true);
-  assert.deepEqual(tamperedOut.value.pendingIntentIds, [intentId]);
-  assert.equal(tamperedOut.value.economicPreparationAllowed, false);
+test('SIGNAL_SYMBOL_SCHEMA discovers eagerly initialized AbortSignal kEvents/kHandlers SafeMaps (Node 24.15 compatibility)', () => {
+  const probeScript = `
+    const assert = await import('node:assert/strict');
+    const probeAc = new AbortController();
+    const probeSig = probeAc.signal;
+    const noop = () => {};
+    probeSig.addEventListener('abort', noop, { once: true });
+    probeSig.onabort = noop;
+    const findSym = (obj, name) => Object.getOwnPropertySymbols(obj).find(s => String(s).includes(name));
+    const kEvents = findSym(probeSig, 'kEvents');
+    const kHandlers = findSym(probeSig, 'kHandlers');
+    const SafeMapCtor = kEvents ? probeSig[kEvents].constructor : null;
+    probeSig.removeEventListener('abort', noop);
+    probeSig.onabort = null;
+
+    if (kEvents && kHandlers && SafeMapCtor) {
+      const OrigAC = globalThis.AbortController;
+      function EagerAbortController() {
+        const ac = new OrigAC();
+        const s = ac.signal;
+        if (s[kEvents] === undefined) s[kEvents] = new SafeMapCtor();
+        if (s[kHandlers] === undefined) s[kHandlers] = new SafeMapCtor();
+        return ac;
+      }
+      EagerAbortController.prototype = OrigAC.prototype;
+      globalThis.AbortController = EagerAbortController;
+    }
+
+    const { createTradeComposition } = await import('./packages/domain/src/trade-composition.ts');
+    const binding = Object.freeze({
+      chain: 'evm',
+      networkId: 'local-evm',
+      deploymentId: 'escrow-v1',
+      tradeId: 'fixture-trade-hardening-01',
+    });
+    const account = '0x' + '33'.repeat(20);
+    const svc = createTradeComposition({
+      binding,
+      account,
+      authority: {
+        get currentGeneration() { return 0; },
+        readView() {
+          return Object.freeze({
+            binding,
+            walletGeneration: 0,
+            chain: Object.freeze({
+              binding,
+              generation: 0,
+              requestSequence: 1,
+              anchor: Object.freeze({ height: '100', hash: '0x' + '34'.repeat(32) }),
+              state: 'absent',
+              finality: 'finalized',
+              observedAt: 0,
+            }),
+            chainHealth: 'fresh',
+            fiatClaim: 'none',
+            pendingIntentIds: Object.freeze([]),
+          });
+        },
+      },
+      journal: { async unresolved() { return { ok: true, value: [] }; } },
+      now: () => 1000,
+    });
+    try {
+      const fresh = new AbortController();
+      const rFresh = await svc.read(fresh.signal);
+      assert.equal(rFresh.ok, true, 'fresh eager-SafeMap signal must be accepted: ' + JSON.stringify(rFresh));
+
+      const aborted = new AbortController();
+      aborted.abort();
+      const rAborted = await svc.read(aborted.signal);
+      assert.equal(rAborted.ok, false);
+      assert.equal(rAborted.error.code, 'CANCELLED');
+
+      const withOnabort = new AbortController();
+      withOnabort.signal.onabort = () => {};
+      assert.equal((await svc.read(withOnabort.signal)).ok, true);
+      withOnabort.signal.onabort = null;
+      assert.equal((await svc.read(withOnabort.signal)).ok, true);
+
+      if (kEvents) {
+        let hits = 0;
+        const badPlain = new AbortController().signal;
+        badPlain[kEvents] = { get() { hits++; return undefined; }, set() { hits++; } };
+        const rBad = await svc.read(badPlain);
+        assert.equal(rBad.ok, false);
+        assert.equal(rBad.error.code, 'INVALID_INPUT');
+        assert.equal(hits, 0);
+
+        const badResist = new AbortController().signal;
+        badResist.addEventListener('abort', () => {}, { once: true });
+        const origRoot = badResist[kEvents].get('abort');
+        const fakeRoot = Object.create(Object.getPrototypeOf(origRoot));
+        fakeRoot.size = 0;
+        fakeRoot.next = undefined;
+        Object.defineProperty(fakeRoot, 'resistStopPropagation', {
+          enumerable: true,
+          configurable: true,
+          get() { hits++; return false; },
+          set() { hits++; },
+        });
+        badResist[kEvents].set('abort', fakeRoot);
+        const rResist = await svc.read(badResist);
+        assert.equal(rResist.ok, false);
+        assert.equal(rResist.error.code, 'INVALID_INPUT');
+        assert.equal(hits, 0);
+      }
+    } finally {
+      svc.dispose();
+    }
+  `;
+  execFileSync(
+    process.execPath,
+    ['--import', './scripts/test-support/register-tsx.mjs', '--input-type=module', '-e', probeScript],
+    { cwd: process.cwd(), stdio: 'pipe' },
+  );
 });
 
 test('trade-composition loads cleanly in bare and partial AbortController node:vm contexts without throwing', async () => {
