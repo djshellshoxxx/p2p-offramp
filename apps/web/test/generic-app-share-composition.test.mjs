@@ -28,7 +28,7 @@ const replacements = new Map([
   [localPath('../src/trade/draft-controller.ts'), 'export const createTradeDraftController = () => globalThis.ports.unexpected("draft");'],
   [localPath('../src/ui/trade/TradePages.tsx'), inert(['OffersPage', 'TradePage']) + '\nexport const useTradeReview = () => ({ registry: { kind: "unavailable" } });'],
   [localPath('../src/ui/VaultForms.tsx'), inert(['CreateForm', 'ExportForm', 'RestoreForm', 'UnlockForm'])],
-  ...['DiagnosticsPanel', 'RecoveryReferencesPanel', 'BackupVerificationForm', 'RetentionPreviewPanel', 'PrivacyStatusPanel', 'SignedUpdatePanel', 'QrPanel']
+  ...['DiagnosticsPanel', 'RecoveryReferencesPanel', 'BackupVerificationForm', 'BackupInspectionForm', 'RetentionPreviewPanel', 'PrivacyStatusPanel', 'SignedUpdatePanel', 'QrPanel']
     .map(name => [localPath(`../src/ui/${name}.tsx`), inert([name])]),
   [localPath('../src/localnet/LocalnetRoot.tsx'), 'export const LocalnetRoot = props => ({ type: "localnet-fixture", props });'],
   [localPath('../src/solana-localnet/SolanaLocalnetRoot.tsx'), 'export const SolanaLocalnetRoot = props => ({ type: "solana-localnet-fixture", props });'],

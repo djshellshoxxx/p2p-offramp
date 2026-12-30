@@ -155,7 +155,7 @@ test('audit-H1: ReviewActions allows buyer (and seller) to acknowledge manualRis
   assert.equal(nodes(tree, n => n.props?.['data-testid'] === 'review-confirm')[0].props.disabled, true, 'fund action still refuses buyer role');
 });
 
-test('audit-M1: Solana mismatched records >32 prioritize recovery trades, keep ALL recovery.export & PDA reservations intact, report omittedMismatchedCount, and support export-gated removal', async t => {
+test('audit-M1: Solana mismatched records >32 all stay visible, keep ALL recovery.export & PDA reservations intact, and support export-gated removal', async t => {
   const f = await solanaFixture(t);
   // Seed 33 unfunded mismatched proposals (including one with same genesis/programId but different rpcUrl) + 2 mismatched funded recovery trades!
   const rpcMismatchConfig = { ...f.config, rpcUrl: 'http://127.0.0.1:19999/' };
@@ -177,10 +177,11 @@ test('audit-M1: Solana mismatched records >32 prioritize recovery trades, keep A
   assert.equal(opened.snapshot.phase, 'ready');
   assert.deepEqual(opened.snapshot.tradeCapacity, { used: 0, limit: 8 });
 
-  // 1) Funded mismatched recovery trades MUST be prioritized ahead of unfunded proposals in the 32-record display cap!
+  // 1) Funded mismatched recovery trades and every mismatched proposal MUST stay visible beyond the 32-record admission bound!
   assert.equal(opened.snapshot.trades.some(tr => tr.id === mismatchedTradeA.doc.termsHash), true, 'funded mismatched trade A must not be displaced by proposals');
   assert.equal(opened.snapshot.trades.some(tr => tr.id === mismatchedTradeB.doc.termsHash), true, 'funded mismatched trade B must not be displaced by proposals');
-  assert.equal(opened.snapshot.omittedMismatchedCount, 4, 'reports exact count of omitted mismatched identities (36 total - 32 shown = 4)');
+  assert.equal(opened.snapshot.trades.length, 2); assert.equal(opened.snapshot.proposals.length, 34, 'no mismatched record is hidden');
+  assert.deepEqual(opened.snapshot.readOnlyRecords, { used: 36, limit: 32 });
 
   // 2) Re-importing the rpcUrl-mismatched proposal MUST NOT fail with profile-locking CONFLICT!
   const reimport = await f.save(rpcMismatchProposal);
@@ -205,7 +206,7 @@ test('audit-M1: Solana mismatched records >32 prioritize recovery trades, keep A
     type: 'recovery.archive', tradeId: mismatchedTradeA.doc.termsHash, confirmed: true, unverifiedMismatchAcknowledged: true,
   }));
   assert.equal(removedTrade.snapshot.trades.some(tr => tr.id === mismatchedTradeA.doc.termsHash), false);
-  assert.equal(removedTrade.snapshot.omittedMismatchedCount, 3, 'removing one mismatched record updates omittedMismatchedCount accurately');
+  assert.deepEqual(removedTrade.snapshot.readOnlyRecords, { used: 35, limit: 32 }, 'removing one mismatched record updates the count');
 
   // Validate parseSolanaCommand rejects falsy/extra unverifiedMismatchAcknowledged.
   assert.deepEqual(
@@ -478,7 +479,7 @@ test('audit-L3: non-BMP emoji at preview slice boundaries never splits UTF-16 su
   assert.equal(savedHandle.ok, true, `overlong-handle save failed: ${JSON.stringify(savedHandle)}`);
 });
 
-test('audit-M1-polish: removing an rpcUrl-mismatched proposal paired with an active trade preserves active trade journalVersion, watchOnly refuses, available records refuse INVALID_INPUT, and >32nd omitted trade remains exportable', async t => {
+test('audit-M1-polish: removing an rpcUrl-mismatched proposal paired with an active trade preserves active trade journalVersion, watchOnly refuses, available records refuse INVALID_INPUT, and every trade beyond the 32nd stays visible and exportable', async t => {
   const f = await solanaFixture(t);
   f.env.cluster.setEscrow();
   solanaSuccess(await f.importRecovery());
@@ -495,13 +496,13 @@ test('audit-M1-polish: removing an rpcUrl-mismatched proposal paired with an act
   for (let i = 10; i < 43; i++) extraTrades.push(await makeMismatchedSolanaTrade(f, i));
   const reopened = solanaSuccess(await f.seed([pairedRecord, ...extraTrades.map(x => x.record)]));
 
-  // One of the 33 mismatched trades is omitted from snapshot.trades (>32 cap), yet recovery.export MUST still succeed on ALL 33!
+  // All 33 mismatched trades stay visible beyond the 32-record admission bound, and each one can be exported.
   const shownIds = new Set(reopened.snapshot.trades.map(tr => tr.id));
-  const omittedTrade = extraTrades.find(x => !shownIds.has(x.doc.termsHash));
-  assert.ok(omittedTrade, 'at least one mismatched trade is omitted beyond 32-record display cap');
-  assert.equal(reopened.snapshot.omittedMismatchedCount, 2, '33 mismatched trades + 1 mismatched proposal = 34 mismatched -> 2 omitted');
-  const exportedOmitted = solanaSuccess(await f.controller.dispatch({ type: 'recovery.export', tradeId: omittedTrade.doc.termsHash }));
-  assert.deepEqual(JSON.parse(exportedOmitted.recoveryJson), omittedTrade.doc);
+  assert.ok(extraTrades.every(x => shownIds.has(x.doc.termsHash)), 'no mismatched trade is hidden');
+  for (const { doc } of extraTrades) {
+    const exported = solanaSuccess(await f.controller.dispatch({ type: 'recovery.export', tradeId: doc.termsHash }));
+    assert.deepEqual(JSON.parse(exported.recoveryJson), doc);
+  }
 
   // Available trade refuses unverifiedMismatchAcknowledged with INVALID_INPUT.
   assert.equal(

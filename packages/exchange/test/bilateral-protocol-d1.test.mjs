@@ -756,3 +756,135 @@ test('Obj 5: delayed/reordered offers, acceptances, rejections, and cancels from
     assert.equal(w.buyer.ports.tombstones.has(second.st.termsHash), false);
   } finally { w.close(); }
 });
+
+// ---------- Read-only listing facts (duet-0ad63e68ed, duet-cdf60dc1cd) and request identity under reordering ----------
+
+test('listingStatus reports only the observed consumed and withdrawn facts, for either key form, and changes nothing', async () => {
+  const w = await world();
+  try {
+    const status = (peer, key = w.key) => ok(peer.ex.listingStatus(key));
+    assert.deepEqual(status(w.seller), { consumed: false, withdrawn: false });
+    const a = await toOfferedD1(w), b = await toTaken(w, w.buyer2);
+    // An offer, an unfunded observation and somebody else's take do not consume a listing.
+    ok(w.seller.ex.recordFundingObservation(a.id, { termsHash: a.st.termsHash, state: 'absent', finality: 'finalized', anchorHeight: '50', anchorHash: ANCHOR_HASH }));
+    assert.deepEqual(status(w.seller), { consumed: false, withdrawn: false });
+    ok(w.seller.ex.recordFundingObservation(a.id, { termsHash: a.st.termsHash, state: 'funded', finality: 'latest', anchorHeight: '51', anchorHash: ANCHOR_HASH }));
+    const before = [w.seller.ex.session(a.id), w.seller.ex.session(b.id), w.seller.ex.sessionCount, w.seller.ex.replayIdCount];
+    for (const key of [w.key, w.address]) {
+      const value = status(w.seller, key);
+      assert.deepEqual(value, { consumed: true, withdrawn: false }); assert.equal(Object.isFrozen(value), true);
+    }
+    assert.deepEqual([w.seller.ex.session(a.id), w.seller.ex.session(b.id), w.seller.ex.sessionCount, w.seller.ex.replayIdCount], before);
+    // A consumed listing stays consumed after its advert is edited or deleted; another listing is unaffected.
+    assert.equal(w.seller.book.ingest(await makeAd(w.seller, { revision: 2 }, NOW + 1)), 'replaced');
+    assert.equal(status(w.seller).consumed, true);
+    assert.deepEqual(status(w.seller, adBookKey(w.seller.pub, 'ee'.repeat(32))), { consumed: false, withdrawn: false });
+    // The fact is local: another party has not observed it, and withdrawal is a separate flag.
+    assert.deepEqual(status(w.buyer2), { consumed: false, withdrawn: false });
+    ok(await w.buyer2.ex.withdrawListing(w.key));
+    assert.deepEqual(status(w.buyer2, w.address), { consumed: false, withdrawn: true });
+    for (const bad of ['', 'x', null, 7, {}, `${w.key} `]) fail(w.seller.ex.listingStatus(bad), 'INVALID_INPUT');
+    w.seller.ex.close(); fail(w.seller.ex.listingStatus(w.key), 'CLOSED');
+  } finally { w.close(); }
+});
+
+test('staleTakes names exactly the unanswered takes whose listing changed its asset, amount, currency or network', async () => {
+  for (const change of [{ currency: 'EUR' }, { amountMin: '1000000000000000001' }, { amountMax: '1999999999999999999' }, { assetId: 'usdc' }, { networkId: 'eip155:1' }]) {
+    const w = await world({ d1: false });
+    try {
+      const stale = peer => ok(peer.ex.staleTakes(w.key));
+      const open = await toTaken(w, w.buyer2), answered = await toTaken(w);
+      ok(await w.seller.ex.offer(answered.id, termsBytes(), w.seller.secret));
+      assert.deepEqual(stale(w.seller), []);
+      // A revision that only moves the expiry binds the old request to the same economics.
+      assert.equal(w.seller.book.ingest(await makeAd(w.seller, { revision: 2 }, NOW + 1)), 'replaced');
+      assert.deepEqual(stale(w.seller), []);
+      const changed = await makeAd(w.seller, { revision: 3, ...change }, NOW + 2);
+      for (const peer of [w.seller, w.buyer2]) assert.equal(peer.book.ingest(changed), 'replaced');
+      const list = stale(w.seller);
+      assert.deepEqual(list, [open.id], JSON.stringify(change)); assert.equal(Object.isFrozen(list), true);
+      assert.deepEqual(ok(w.seller.ex.staleTakes(w.address)), list);
+      assert.deepEqual(stale(w.buyer2), [open.id], 'the buyer can see that its own request is stale');
+      // It is the same rule that refuses the offer, and asking neither selects nor ends the request.
+      fail(await w.seller.ex.offer(open.id, termsBytes(), w.seller.secret), 'AD_UNAVAILABLE', 'ad-conflict');
+      assert.equal(w.seller.ex.session(open.id).state, 'taken'); assert.equal(w.seller.ex.session(open.id).selected, false);
+      ok(await w.seller.ex.cancel(open.id, 'withdrawn', w.seller.secret));
+      assert.deepEqual(stale(w.seller), [], 'a finished request is no longer unanswered');
+    } finally { w.close(); }
+  }
+});
+
+test('staleTakes refuses instead of answering "none" when the current advert cannot be read', async () => {
+  const w = await world({ d1: false });
+  try {
+    await toTaken(w);
+    for (const bad of ['', null, `${w.key}x`]) fail(w.seller.ex.staleTakes(bad), 'INVALID_INPUT');
+    assert.equal(ok(w.seller.ex.staleTakes(w.key)).length, 0);
+    assert.equal(w.seller.ex.staleTakes(adBookKey(w.seller.pub, 'ee'.repeat(32))).ok, false);
+    w.seller.book.ingest(await createDeletionEvent(w.seller.crypto, w.seller.pub, ORDER, NOW + 1));
+    assert.equal(w.seller.ex.staleTakes(w.key).ok, false);
+    w.seller.ex.close(); fail(w.seller.ex.staleTakes(w.key), 'CLOSED');
+  } finally { w.close(); }
+});
+
+test('no delivery order of an old request\'s cancels and offer can end or answer the same buyer\'s newer request', async () => {
+  const permutations = list => list.length < 2 ? [list] : list.flatMap((item, i) => permutations([...list.slice(0, i), ...list.slice(i + 1)]).map(rest => [item, ...rest]));
+  for (const order of permutations(['cancel', 'cancel-copy', 'cancel-null', 'take'])) {
+    const w = await world({ d1: false });
+    try {
+      const first = await toTaken(w);
+      const offer = ok(await w.seller.ex.offer(first.id, termsBytes(), w.seller.secret));
+      ok(await w.buyer.ex.receive(offer.recipientWrap, w.buyer.secret));
+      const cancel = ok(await w.buyer.ex.cancel(first.id, 'withdrawn', w.buyer.secret));
+      // The same buyer crafts a second, hash-free cancel for the old request (a delayed pre-offer cancel).
+      const env = { v: 1, type: 'cancel', ad: w.address, orderId: ORDER, sender: w.buyer.pub, recipient: w.seller.pub,
+        nonce: first.take.rumorId, expiresAtSeconds: String(NOW + 600), termsHash: null, body: { reason: 'withdrawn' } };
+      const second = ok(await w.buyer.ex.take(w.key, set.terms.buyer, w.buyer.secret));
+      const wraps = { cancel: cancel.recipientWrap, 'cancel-copy': cancel.recipientWrap, take: second.recipientWrap,
+        'cancel-null': await craft(w.buyer, w.seller, encodeEnvelope(env), envelopeTags(env)) };
+      let live = false;
+      for (const item of order) {
+        const got = await w.seller.ex.receive(wraps[item], w.seller.secret);
+        if (item === 'take') live = got.ok;
+        // Until the old request ends the seller refuses the new one; once admitted nothing old may touch it.
+        if (live) assert.equal(w.seller.ex.session(second.sessionId).state, 'taken', order.join());
+      }
+      if (!live) ok(await w.seller.ex.receive(wraps.take, w.seller.secret)); // relay redelivery
+      for (const item of ['cancel', 'cancel-copy', 'cancel-null']) assert.equal((await w.seller.ex.receive(wraps[item], w.seller.secret)).ok, false);
+      assert.equal(w.seller.ex.session(second.sessionId).state, 'taken', order.join());
+      // The old offer, delivered again to the buyer, does not answer the new request.
+      assert.equal((await w.buyer.ex.receive(offer.recipientWrap, w.buyer.secret)).ok, false);
+      assert.equal(w.buyer.ex.session(second.sessionId).state, 'taken'); assert.equal(w.buyer.ex.session(second.sessionId).terms, null);
+    } finally { w.close(); }
+  }
+});
+
+test('two concurrent buyers cannot end or accept each other\'s request, and one buyer cannot hold two', async () => {
+  const w = await world({ d1: false });
+  try {
+    const a = await toTaken(w), b = await toTaken(w, w.buyer2);
+    const offerB = ok(await w.seller.ex.offer(b.id, termsBytes(), w.seller.secret));
+    const envelope = (type, nonce, termsHash, body) => ({ v: 1, type, ad: w.address, orderId: ORDER, sender: w.buyer.pub, recipient: w.seller.pub,
+      nonce, expiresAtSeconds: String(NOW + 600), termsHash, body });
+    const hash = w.seller.ex.session(b.id).terms.hash;
+    // Buyer A signs messages that name buyer B's request, with and without B's real terms hash.
+    for (const env of [envelope('cancel', b.take.rumorId, null, { reason: 'withdrawn' }), envelope('cancel', b.take.rumorId, hash, { reason: 'withdrawn' }),
+      envelope('terms-reject', b.take.rumorId, hash, { reason: 'declined' }), envelope('terms-accept', b.take.rumorId, hash, { revision: '1' })])
+      fail(await w.seller.ex.receive(await craft(w.buyer, w.seller, encodeEnvelope(env), envelopeTags(env)), w.seller.secret), 'UNKNOWN_SESSION');
+    fail(await w.buyer.ex.receive(offerB.recipientWrap, w.buyer.secret), 'WRAP_INVALID');
+    // The same buyer asking twice: refused locally, and a crafted second take is refused by the seller.
+    fail(await w.buyer.ex.take(w.key, set.terms.buyer, w.buyer.secret), 'OUT_OF_ORDER');
+    const again = envelope('take-request', 'ab'.repeat(32), null, { buyerAddress: set.terms.buyer, buyerMessagingKey: w.buyer.pub });
+    fail(await w.seller.ex.receive(await craft(w.buyer, w.seller, encodeEnvelope(again), envelopeTags(again)), w.seller.secret), 'OUT_OF_ORDER');
+    fail(await w.seller.ex.receive(a.take.recipientWrap, w.seller.secret), 'DUPLICATE');
+    // An accept that overtakes its offer is refused, and works once the buyer has the offer.
+    const early = envelope('terms-accept', a.take.rumorId, hash, { revision: '1' });
+    assert.equal((await w.seller.ex.receive(await craft(w.buyer, w.seller, encodeEnvelope(early), envelopeTags(early)), w.seller.secret)).ok, false);
+    assert.equal(w.seller.ex.session(a.id).state, 'taken'); assert.equal(w.seller.ex.session(b.id).state, 'offered');
+    ok(await w.buyer2.ex.receive(offerB.recipientWrap, w.buyer2.secret));
+    const accept = ok(await w.buyer2.ex.accept(b.id, termsBytes(), w.buyer2.secret));
+    assert.equal(ok(await w.seller.ex.receive(accept.recipientWrap, w.seller.secret)).state, 'accepted');
+    fail(await w.seller.ex.receive(accept.recipientWrap, w.seller.secret), 'DUPLICATE');
+    assert.equal(w.seller.ex.session(a.id).state, 'taken');
+  } finally { w.close(); }
+});

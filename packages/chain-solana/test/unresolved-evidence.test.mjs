@@ -105,6 +105,68 @@ test('a failed or older escrow read is reported as unknown, never as absent', as
   }
 });
 
+test('a valid escrow read older than the expiry evidence shows the effect but never its absence', async () => {
+  for (const landed of [false, true]) {
+    const env = await sent('release'), record = structuredClone(only(env));
+    if (landed) env.cluster.setEscrow({ state: 1 });
+    expire(env, record);
+    prune(env, record);
+    ok(await env.client.reconcile(env.trade));
+    // A lagging node: clock, block and accounts agree with each other, one slot before the proven expiry.
+    env.cluster.advance(-1);
+    ok(await env.client.read(env.trade));
+    const [found] = await explain(env);
+    assert.deepEqual([found.effect, found.observedSlot],
+      landed ? ['visible', String(env.cluster.slot)] : ['unknown', null]);
+    env.cluster.advance(1);
+    assert.equal((await explain(env))[0].effect, landed ? 'visible' : 'absent');
+  }
+});
+
+test('an escrow read that contradicts the journal is unknown, never an absent effect', async () => {
+  const env = await sent('release'), release = only(env).signature;
+  env.cluster.advance(2);
+  env.cluster.land(release);
+  env.cluster.setEscrow({ state: 1 });
+  env.cluster.advance(1);
+  assert.equal(ok(await env.client.reconcile(env.trade))[0].state, 'finalized');
+  ok(await env.client.payout(env.trade, await connected(env, 'seller')));
+  const all = env.journalFake.records(env.binding);
+  const payout = structuredClone(all.find(record => record.action === 'payout'));
+  expire(env, payout);
+  prune(env, payout);
+  ok(await env.client.reconcile(env.trade));
+  assert.equal((await explain(env))[0].effect, 'absent');
+  env.cluster.setEscrow({ state: 0 });
+  const [found] = await explain(env);
+  assert.deepEqual([found.intentId, found.effect, found.observedSlot], [payout.intentId, 'unknown', null]);
+});
+
+test('a record another tab settled after the evidence was collected is no longer explained as open', async () => {
+  const env = await sent('release'), record = structuredClone(only(env));
+  expire(env, record);
+  prune(env, record);
+  ok(await env.client.reconcile(env.trade));
+  assert.equal(Object.isFrozen(await explain(env)), true);
+  const other = setupClient('native', {
+    terms: env.terms, cluster: env.cluster, journalFake: env.journalFake, seed: 'tab',
+  });
+  env.cluster.firstAvailableBlock = 0;
+  assert.equal(ok(await other.client.reconcile(other.trade))[0].state, 'dropped');
+  assert.deepEqual(await explain(env), []);
+});
+
+test('a dropped record with a signature is settled by the full history and gets no doubt of its own', async () => {
+  const env = await sent('release'), record = structuredClone(only(env));
+  // Another device of the seller released the escrow. The complete history shows that this signature never landed.
+  env.cluster.setEscrow({ state: 1 });
+  expire(env, record);
+  const [dropped] = ok(await env.client.reconcile(env.trade));
+  assert.equal(dropped.state, 'dropped');
+  assert.equal(dropped.signature, record.signature);
+  assert.deepEqual(await explain(env), []);
+});
+
 test('a later reconciliation that cannot be trusted retires the earlier evidence', async () => {
   const env = await sent('release'), record = structuredClone(only(env));
   expire(env, record);
@@ -164,6 +226,29 @@ test('a dropped record is not annotated without a visible effect, a readable esc
   assert.deepEqual(await explain(absent.env), []);
 });
 
+test('only a finalized record of the same action explains a visible effect of an unsigned dropped record', async () => {
+  const { env, record } = await restoredUnsigned();
+  expire(env, record);
+  ok(await env.client.reconcile(env.trade));
+  const settle = async (signature, err = null) => {
+    env.cluster.advance(2);
+    env.cluster.land(signature, { err });
+    env.cluster.setEscrow({ state: 1, ...(err === null ? { paid: 1 } : {}) });
+    env.cluster.advance(1);
+    ok(await env.client.reconcile(env.trade));
+  };
+  const annotated = async () => (await explain(env)).map(found => [found.intentId, found.reason]);
+  // This profile's replacement failed on chain, because another device had released the escrow already.
+  const seller = await connected(env, 'seller');
+  const rebuilt = ok(await env.client.release(env.trade, seller, { rebuildOf: record.intentId }));
+  await settle(rebuilt.signature, 'AccountNotFound');
+  const doubted = [[record.intentId, 'dropped-effect-visible']];
+  assert.deepEqual(await annotated(), doubted, 'a failed release released nothing');
+  await settle(ok(await env.client.payout(env.trade, seller)).signature);
+  assert.deepEqual(env.journalFake.records(env.binding).map(r => r.state).sort(), ['dropped', 'failed', 'finalized']);
+  assert.deepEqual(await annotated(), doubted, 'a payout does not explain the release');
+});
+
 test('a restored unsigned record whose history is gone stays open with the same reason', async () => {
   const { env, record } = await restoredUnsigned();
   env.cluster.setEscrow({ state: 1 });
@@ -186,4 +271,8 @@ test('a profile without a doubtful record reads nothing, and a disposed or forei
   stuck.cluster.handle = input => { if (input.method === 'getMultipleAccounts') stuck.client.dispose(); };
   error(await stuck.client.explainIntents(stuck.trade), 'CANCELLED');
   error(await stuck.client.explainIntents(stuck.trade), 'CANCELLED');
+  // Also when the revocation happens in the journal read and nothing is left to explain.
+  const closing = setupClient('native'), { journal } = closing.journalFake, read = journal.read;
+  journal.read = async (...args) => { closing.client.dispose(); return read(...args); };
+  error(await closing.client.explainIntents(closing.trade), 'CANCELLED');
 });

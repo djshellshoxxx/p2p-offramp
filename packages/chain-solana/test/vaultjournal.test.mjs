@@ -121,6 +121,24 @@ test('pre-marker signature and original profile survive backup and reconcile aft
   assert.deepEqual(settled.outcome, { slot: String(env.cluster.slot - 1), err: null });
 });
 
+test('v1 refuses to sign or mark a restored record, like v2, and still records its observed outcome', async t => {
+  const s = await setup(t), { binding, rows } = await templates();
+  const [prepared, signed, marked] = rows.map(record => forProfile(record, s));
+  assert.deepEqual([prepared.state, signed.state, marked.state], ['prepared', 'signed', 'sendMarked']);
+  ok(await s.journal.write(binding, 0, prepared));
+  const unsigned = await restore(t, s);
+  // The first device may already have signed this preparation. A second signature here would hide that one.
+  error(await unsigned.journal.write(binding, 1, signed), 'CONFLICT');
+  assert.deepEqual(ok(await unsigned.journal.read(binding)), { revision: 1, records: [prepared] });
+  s.session = ok(await s.vault.unlock(s.session.profileId, PASS));
+  s.journal = s.open(s.session);
+  ok(await s.journal.write(binding, 1, signed));
+  const restored = await restore(t, s);
+  error(await restored.journal.write(binding, 2, marked), 'CONFLICT');
+  assert.deepEqual(ok(await restored.journal.read(binding)).records, [signed]);
+  ok(await restored.journal.write(binding, 2, { ...signed, state: 'dropped', updatedAt: signed.updatedAt + 1 }));
+});
+
 test('uncertain send remains blocked across restore until finalized expiry and an explicit rebuild', async t => {
   const s = await setup(t), env = client(t, s, {
     clusterOptions: { sendBehavior: () => { throw Error('synthetic unknown transport'); } },

@@ -27,6 +27,7 @@
         <li>Read fresh on-chain seller, buyer, asset, exact base-unit amount, state and deadline. Local labels, imported JSON and saved journal states are unverified references, not native chain evidence or proof of fiat receipt.</li>
         <li>The bound seller can release strictly before expiry. At or after expiry, anyone can trigger a refund to the bound seller. A fiat transfer does not force a seller release, and a proof does not guarantee irreversible payment.</li>
         <li>A deferred payout can require a withdrawal to its immutable beneficiary. There is no alternate recipient or automatic sweep. A rejecting recipient can still prevent delivery.</li>
+        <li>On Solana, release and refund only record the outcome. The funds move in a separate payout transaction, so an escrow marked released or refunded is not yet paid. Prepare, sign and verify the payout as its own step, to the fixed recipient.</li>
         <li>If you use an external wallet, independently check network, sender, destination, calldata, zero value and fixed beneficiary; obtain current nonce, fees and adequate gas and perform a fresh simulation. Unsigned preparation does not authorize or guarantee inclusion.</li>
         <li>After a manual submission, retain its hash and verify the receipt, canonical inclusion, finalized policy and original escrow state. An uncertain broadcast is not proof of failure. Do not replay or automatically resubmit a stored request.</li>
       </ol>

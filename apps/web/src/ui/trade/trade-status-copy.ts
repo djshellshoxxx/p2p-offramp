@@ -11,7 +11,8 @@ const STATUS: Readonly<Record<TradeStatus, { readonly text: Copy; readonly tone:
   'awaiting-confirmation': { text: () => s.statusAwaitingConfirmation, tone: 'neutral' },
   'in-escrow': { text: () => s.statusInEscrow, tone: 'info' },
   'refund-available': { text: () => s.statusRefundAvailable, tone: 'warning' },
-  completed: { text: () => s.statusCompleted, tone: 'success' },
+  // The escrow decision only. It proves neither the arrival of the crypto nor a payment; the card adds success on delivery.
+  completed: { text: () => 'Escrow released to the buyer', tone: 'info' },
   refunded: { text: () => s.statusRefunded, tone: 'neutral' },
   expired: { text: () => s.statusExpired, tone: 'neutral' },
   cancelled: { text: () => s.statusCancelled, tone: 'neutral' },

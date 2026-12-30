@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentType } from 'react';
-import { MAX_RECOVERY_REFERENCE_EXPORT_BYTES, type RuntimeRecoveryReferences } from '../../../../packages/schemas/index.ts';
+import { MAX_RECOVERY_REFERENCE_EXPORT_BYTES, type RuntimeRecoveryReferences, type UnresolvedSubmission } from '../../../../packages/schemas/index.ts';
 import type { AppServices, RuntimeErrorCode } from '../app-services.ts';
 import { errorMessage } from './routes.ts';
 import { recoveryReferenceMessages as m } from './recovery-reference-messages.ts';
@@ -9,6 +9,20 @@ const copyMessages = Object.freeze({
   copied: 'Copied previewed recovery references to clipboard.',
   manual: 'Clipboard access is unavailable. Select and copy the exact JSON text above.',
 });
+const submissionMessages = Object.freeze({
+  title: 'Unresolved submission',
+  recorded: 'This transaction may have been sent, and this journal holds no final result. Do not send it again.',
+  notRecorded: 'This journal holds no send marker and no final result. That does not prove the transaction was never sent. Do not send it again.',
+  known: 'Look up this transaction on the original network first:',
+  unknown: 'No transaction hash or signature is recorded. Check the wallet history and the escrow on the original network first.',
+  missing: 'Unresolved submissions are not recorded in this view. That does not mean that nothing is pending.',
+  scope: 'The file lists unresolved submissions for the selected references only.',
+});
+function SubmissionWarning({ entry }: { readonly entry: UnresolvedSubmission }) {
+  return <p className="warning" data-unresolved-submission={entry.sendMarker}><strong>{submissionMessages.title}: {entry.action} · {entry.chain}.</strong>{' '}
+    {entry.sendMarker === 'recorded' ? submissionMessages.recorded : submissionMessages.notRecorded}{' '}
+    {entry.chainReference === null ? submissionMessages.unknown : <>{submissionMessages.known} <code><bdi dir="ltr">{entry.chainReference}</bdi></code></>}</p>;
+}
 interface Preview { readonly bytes: Uint8Array; readonly text: string; readonly revision: number; readonly offset: number; }
 function download(bytes: Uint8Array) {
   const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'application/json' })), anchor = document.createElement('a');
@@ -63,8 +77,12 @@ export function RecoveryReferencesPanel({ services, VerifierPanel = null }: {
   function showPreview() {
     discardPreview(); setError(null); setNotice(null);
     if (!page || !consent || selected.length === 0 || services?.selectionScope() !== scope) return;
-    const text = JSON.stringify({ format: 'p2p-offramp/offline-recovery-references/v1', authority: page.authority, localSnapshotRevision: page.revision,
-      items: selected.map(index => page.items[index]) }, null, 2), bytes = new TextEncoder().encode(text);
+    const items = selected.map(index => page.items[index]!), evidence = page.unresolvedSubmissions;
+    const common = { authority: page.authority, localSnapshotRevision: page.revision, items };
+    // Without evidence the file stays v1, which says "not recorded"; an empty v2 list would claim more than is known.
+    const text = JSON.stringify(evidence === undefined ? { format: 'p2p-offramp/offline-recovery-references/v1', ...common }
+      : { format: 'p2p-offramp/offline-recovery-references/v2', ...common, evidenceScope: 'listed-items-only',
+        unresolvedSubmissions: evidence.filter(entry => items.some(item => item.recordId === entry.recordId)) }, null, 2), bytes = new TextEncoder().encode(text);
     if (bytes.length > MAX_RECOVERY_REFERENCE_EXPORT_BYTES) { bytes.fill(0); setError('LIMIT_EXCEEDED'); return; }
     const value = Object.freeze({ bytes, text, revision: page.revision, offset: page.offset }); retainedPreview.current = value; setPreview(value);
   }
@@ -135,8 +153,10 @@ export function RecoveryReferencesPanel({ services, VerifierPanel = null }: {
             <dt>{m.intentId}</dt><dd><code><bdi dir="ltr">{item.intentId}</bdi></code></dd><dt>{m.transaction}</dt><dd><code><bdi dir="ltr">{item.chainReference ?? m.unknown}</bdi></code></dd>
             {item.nonce !== null ? <><dt>{m.nonce}</dt><dd><code><bdi dir="ltr">{item.nonce}</bdi></code></dd></> : null}
           </dl>
+          {page.unresolvedSubmissions?.filter(entry => entry.recordId === item.recordId).map(entry => <SubmissionWarning key={entry.intentId} entry={entry} />)}
         </div>)}
       </fieldset>}
+      {page.unresolvedSubmissions === undefined ? <p className="notice">{submissionMessages.missing}</p> : <p className="helper">{submissionMessages.scope}</p>}
       {page.items.length > 0 ? <><label className="checkbox-label"><input type="checkbox" disabled={busy} checked={consent} onChange={event => { discardPreview(); setConsent(event.currentTarget.checked); }} /><span>{m.consent}</span></label>
         <button type="button" disabled={busy || !consent || selected.length === 0} onClick={showPreview}>{m.preview}</button></> : null}
       {preview ? <section className="plain-section" aria-labelledby="recovery-reference-preview-title">

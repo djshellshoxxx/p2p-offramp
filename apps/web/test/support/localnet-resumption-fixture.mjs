@@ -75,7 +75,7 @@ export async function world(t) {
   const chain = { now: 1_800_000_000, lag: 0, finalizedLag: 0, chainId: '0x7a69', code, codes: new Map(), escrows: new Map(), credits: new Map(), tokens: new Map(),
     counts: { signatures: 0, sends: 0, connects: 0 }, hold: null };
   const accounts = KEYS.map(privateKeyToAccount), addresses = accounts.map(account => account.address.toLowerCase()), hub = relay(), parties = [];
-  async function party(index, store = memoryStore()) {
+  async function party(index, store = memoryStore(), options = {}) {
     const listeners = new Map(), state = { account: addresses[index] }, calls = [];
     const external = { state, calls,
       on(event, listener) { const group = listeners.get(event) ?? new Set(); group.add(listener); listeners.set(event, group); },
@@ -118,7 +118,7 @@ export async function world(t) {
     };
     const bridge = createLocalnetWalletBridge(external, () => chain.now * 1000);
     const controller = new LocalnetController(config, { request: request => bridge.request(request), on: external.on, removeListener: external.removeListener },
-      { store, now: () => chain.now * 1000, connectRelay: hub.connect });
+      { store, now: () => chain.now * 1000, connectRelay: hub.connect, ...options });
     const result = { controller, external, store, get snapshot() { return controller.snapshot(); },
       async command(command, expected = true) {
         await until(() => controller.snapshot().phase !== 'working');

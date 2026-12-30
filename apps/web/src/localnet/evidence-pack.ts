@@ -769,7 +769,7 @@ export function evaluateDisputeEligibility(
     });
   }
 
-  const hasPendingIntent = trade.intents.some(intent => !RESOLVED_INTENT_STATES.has(intent.state));
+  const hasPendingIntent = trade.intents.some(intent => !RESOLVED_INTENT_STATES.has(intent.state) || intent.unsettled === true);
   const deadlines = computeEvidenceDeadlines(trade, nowMs);
   const fresh =
     trade.chainFresh &&

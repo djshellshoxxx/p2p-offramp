@@ -8,7 +8,7 @@ import { decodeBase64url, encodeBase64url, decodeIdentityPayload, encodeIdentity
   parseBackupVerificationReceipt, type BackupVerificationReceipt, type PrivateIdentityRecordV1, type VaultSession, type VaultSessionLease, type Intent, type CoreResult, type TradeBinding } from '../../../../packages/schemas/index.ts';
 import { createCoreError, createOperationId, reviewTermsBytes, TERMS_REVIEW_FORMAT, encodePrivateAgreement, encodeCapabilities,
   checkFundingWindow, sha256Hex, TermsError, type EvmTradeTermsV1, type ReviewedEvmTerms, type PrivateAgreementV1 } from '../../../../packages/domain/index.ts';
-import { createLifecycleJournal, createEvmTxLifecycle, evmFinalityPolicy, type EvmTxLifecycle, type LifecycleJournal, type PreparedEvmIntent } from '../../../../packages/domain/localnet.ts';
+import { createLifecycleJournal, createEvmTxLifecycle, evmFinalityPolicy, type EvmReconciliation, type EvmTxLifecycle, type LifecycleJournal, type PreparedEvmIntent } from '../../../../packages/domain/localnet.ts';
 import { EvmChainReader, type LiveAnchor } from '../../../../packages/chain-evm/localnet.ts';
 import { settlementView } from './settlement.ts';
 import { paymentLifetimeMs, paymentRemainingMs } from './payment.ts';
@@ -20,8 +20,8 @@ import { createRelayPool, createOrderBook, createAdEvent, createDeletionEvent, p
   type RelayPool, type OrderBook, type NostrEvent, type RelayConnector, type RelayFilter, type RelaySubscription, type VerifiedAd, type PublishResult, type RetransmitStore } from '../../../../packages/relay/index.ts';
 import { createTermsExchange, adAddress, adBookKey, checkpointMatchesRequest, parseExchangeCheckpoint, parseEnvelopeV2, checkpointEnvelopeTags, MAX_ENVELOPE_BYTES,
   type FundingObservationPort, type TermsExchange, type SentMessage, type SessionView } from '../../../../packages/exchange/index.ts';
-import { createDurableTradeChat, createDeliveryStateTracker, encodeMessage, DEFAULT_HISTORY_MESSAGES,
-  type DurableTradeChat, type DeliveryStateTracker, type BatchRelayOutcomeItem } from '../../../../packages/messaging/index.ts';
+import { createDurableTradeChat, createDeliveryStateTracker, encodeMessage, DEFAULT_HISTORY_MESSAGES, MAX_MESSAGE_BYTES,
+  type DurableTradeChat, type HistoryView, type DeliveryStateTracker, type BatchRelayOutcomeItem } from '../../../../packages/messaging/index.ts';
 import type { LocalnetConfig } from './config.ts';
 import type { LocalnetCommand, LocalnetOfferRefusal, LocalnetPayment, LocalnetQuarantinedTrade, LocalnetResult, LocalnetReview, LocalnetSessionView, LocalnetSnapshot, LocalnetTradeView, LocalnetWithdrawalReceipt, ManualRiskAcknowledgement, ManualRiskDisclosure } from './protocol.ts';
 import { createLocalnetRelayRoute, LOCALNET_RELAY_ENDPOINT } from './relay-route.ts';
@@ -53,6 +53,11 @@ const ORDER_DEPENDENT: readonly string[] = ['OUT_OF_ORDER', 'UNKNOWN_SESSION', '
 const OFFER_REFUSALS: readonly string[] = ['REVIEW_FAILED', 'AD_MISMATCH', 'TERMS_MISMATCH', 'EXPIRED'] satisfies readonly LocalnetOfferRefusal[];
 const MAX_INBOX = 64, MAX_KEPT = 32, MAX_HANDLED = 1024;
 const RESYNC = Object.freeze({ maxAttempts: 6, perMinute: 4, baseMs: 1000, ceilingMs: 30_000, windowMs: 60_000, busyPollMs: 250 });
+/**
+ * Chat runs beside commands, never inside them. `exitWaitMs` bounds what a command waits for one chat append or one protocol
+ * message already in progress. `showMs` lets a finished command answer with the history it just asked for, when that is quick.
+ */
+const CHAT = Object.freeze({ stallMs: 10_000, sendMs: 10_000, showMs: 1000, exitWaitMs: 5000, maxQueued: 32 });
 const REVIEW_MS = 30_000, IDLE_MS = 5 * 60_000, MAX_TRADES = 8, MAX_SESSIONS = 16;
 /** Envelope lifetime given to the exchange, and how often one unacknowledged envelope may be republished on request. */
 const MESSAGE_TTL_SECONDS = 900, MAX_DELIVERY_RETRIES = 5;
@@ -87,6 +92,16 @@ function insideFundingWindow(reviewed: ReviewedEvmTerms, chainTimeSeconds: strin
 /** Valid saved terms that this build's registry does not list. Every other review refusal means a damaged record. */
 const UNLISTED_TERMS: readonly string[] = ['UNKNOWN_NETWORK', 'UNKNOWN_DEPLOYMENT', 'UNSUPPORTED_ASSET'] satisfies readonly LocalnetQuarantinedTrade['reason'][];
 
+/** The chat work of one trade: strictly one operation at a time, in arrival order. Nothing outside chat waits for it unbounded. */
+interface ChatLane {
+  /** Authenticated wraps of this trade in relay order. The head stays until its receive settled. */
+  readonly queue: NostrEvent[];
+  /** Settles when the operation started last has settled. */
+  tail: Promise<void>;
+  /** The operation in progress. `abandoned`: its sender was already told that nothing was saved, so it must not append. */
+  current: { abandoned: boolean; appending: boolean; waiting: boolean } | null;
+  pump: Promise<void> | null; reload: boolean; stalled: boolean; timer: ReturnType<typeof setTimeout> | undefined;
+}
 interface Trade {
   readonly recordId: string; readonly bytes: Uint8Array; readonly reviewed: ReviewedEvmTerms; readonly role: 'seller' | 'buyer';
   readonly counterparty: string; readonly restored: boolean; sessionId: string | null; acceptance: string;
@@ -100,7 +115,7 @@ interface Trade {
   withdrawalReceipt?: LocalnetWithdrawalReceipt | null;
   lastCredit?: { readonly amountBaseUnits: string; readonly observedBlock: string } | null;
   priorCreditOf?: string | null;
-  tokenReadError: boolean; chat: DurableTradeChat;
+  tokenReadError: boolean; chat: DurableTradeChat; readonly lane: ChatLane;
   messages: LocalnetTradeView['chat'] | null;
   evidenceJson: string | null;
 }
@@ -126,6 +141,8 @@ export interface LocalnetControllerOptions {
   readonly now?: () => number;
   readonly monotonicNow?: () => number;
   readonly onSnapshot?: (snapshot: LocalnetSnapshot) => void;
+  /** Tests only: a chat service that stalls or fails. It gets the same vault session and grants nothing else. */
+  readonly createChat?: typeof createDurableTradeChat;
 }
 export class LocalnetController {
   readonly #config: LocalnetConfig; readonly #provider: Eip1193Provider; readonly #options: LocalnetControllerOptions;
@@ -142,12 +159,25 @@ export class LocalnetController {
   #quarantined = new Map<string, LocalnetQuarantinedTrade>();
   #trades = new Map<string, Trade>(); #sessionIds = new Set<string>(); #selectedSessionId: string | null = null; #intents: readonly Intent[] = [];
   #selectedEndId: string | null = null;
+  /** Journal records whose last reconciliation failed for their own reason. They hold their trade closed, not the others. */
+  #unresolved = new Set<string>();
   #review: Review | null = null; #epoch = 0; #sequence = 0; #busy = false; #closed = false; #dropping = false;
   #preparing: AbortController | null = null;
+  /** Set only while a confirmed terms review signs: true while that exact review may still open a wallet prompt. */
+  #signable: (() => boolean) | null = null;
   #profileIds: readonly string[] = []; #error: string | null = null; #relay = 'closed';
   #restoredProfileId: string | null = null; #restoreUncertain = false;
   #operation = new AbortController(); #idle: ReturnType<typeof setTimeout> | undefined; #deadline = 0; #lastTime = 0;
   #inbox: NostrEvent[] = []; #draining = false; #emittedBook = '';
+  /**
+   * Every vault write names the revision it expects and a stale one locks the profile, so writers of this session never overlap.
+   * Commands and the protocol drain exclude each other; journal writes can also follow a wallet event at any time. Those wait for
+   * the drain's current message and for a chat append in progress, which both start only while no journal work runs. The drain never
+   * uses the journal, so neither can wait for the other.
+   */
+  #journalOps = 0; #journalWaiting = 0; #appending = false; #waiters: (() => void)[] = [];
+  /** Wraps held by a chat lane, so a relay replay does not queue them twice. `#chatMissed`: a full lane dropped one. */
+  #chatQueued = new Set<string>(); #chatMissed = false; #chatCommand: symbol | null = null; #chatPublishing: Promise<unknown> | null = null;
   #feeds: Feed[] = []; #wraps: Feed | null = null;
   /** Wraps refused with a retryable code, how often each was tried, and ids that need no further processing. All bounded. */
   #kept = new Map<string, { readonly event: NostrEvent; readonly code: string }>(); #tries = new Map<string, number>(); #handled = new Set<string>();
@@ -167,7 +197,13 @@ export class LocalnetController {
     this.#config = config; this.#provider = provider; this.#options = options;
     this.#vault = new EncryptedVaultService(options.store, crypto, { lifecycle: false });
     this.#backup = new EncryptedBackupService(options.store);
-    this.#adapter = new EvmWalletAdapter(provider, 'localnet-external-wallet', config.registry);
+    // The adapter awaits its own account and chain checks before a prompt. The review deadline is checked once more at the prompt itself.
+    this.#adapter = new EvmWalletAdapter({
+      request: args => args.method === 'eth_signTypedData_v4' && this.#signable?.() !== true
+        ? Promise.reject(Object.assign(new Error('Wallet request refused.'), { code: 4100 })) : provider.request(args),
+      ...(provider.on ? { on: (event, listener) => { provider.on!(event, listener); } } : {}),
+      ...(provider.removeListener ? { removeListener: (event, listener) => { provider.removeListener!(event, listener); } } : {}),
+    }, 'localnet-external-wallet', config.registry);
     this.#adapter.subscribe(() => {
       this.#wallet = null; this.#head = null; this.#clearReview(); this.#operation.abort(); this.#operation = new AbortController();
       for (const trade of this.#trades.values()) { trade.settlement = null; trade.recipientCredit = null; trade.withdrawalReceipt = null; }
@@ -205,14 +241,15 @@ export class LocalnetController {
     this.#pool?.close(); this.#pool = null; this.#route?.dispose(); this.#route = null;
     this.#exchange?.close(); this.#exchange = null; this.#ports?.dispose(); this.#ports = null;
     this.#life?.dispose(); this.#life = null; this.#journal?.dispose(); this.#journal = null; this.#native?.dispose(); this.#native = null; this.#reader = null;
-    for (const trade of this.#trades.values()) { trade.bytes.fill(0); trade.chat.close(); }
-    this.#trades.clear(); this.#quarantined.clear(); this.#sessionIds.clear(); this.#selectedSessionId = null; this.#intents = []; this.#book = null; this.#emittedBook = ''; this.#eventCrypto?.dispose(); this.#eventCrypto = null; this.#inbox = [];
+    for (const trade of this.#trades.values()) { trade.bytes.fill(0); trade.chat.close(); if (trade.lane.timer !== undefined) clearTimeout(trade.lane.timer); }
+    this.#chatQueued.clear(); this.#chatMissed = false; this.#chatCommand = null;
+    this.#trades.clear(); this.#quarantined.clear(); this.#sessionIds.clear(); this.#selectedSessionId = null; this.#intents = []; this.#unresolved.clear(); this.#book = null; this.#emittedBook = ''; this.#eventCrypto?.dispose(); this.#eventCrypto = null; this.#inbox = [];
     for (const feed of this.#feeds) if (feed.timer !== undefined) clearTimeout(feed.timer);
     this.#feeds = []; this.#wraps = null; this.#kept.clear(); this.#tries.clear(); this.#handled.clear(); this.#missed = false; this.#lost = false;
     this.#deliveryTracker = null; this.#retransmit = null; this.#sessionDelivery.clear(); this.#chatDelivery.clear(); this.#refusedOffers.clear(); this.#head = null;
     this.#secret?.fill(0); this.#secret = null; this.#publicKey = null; this.#wallet = null; this.#relay = 'closed';
     this.#adapter.disconnect(); this.#vault.lockAll();
-    if (this.#idle !== undefined) clearTimeout(this.#idle); this.#idle = undefined; this.#dropping = false;
+    if (this.#idle !== undefined) clearTimeout(this.#idle); this.#idle = undefined; this.#dropping = false; this.#wake();
   }
   dispose(): void { if (this.#closed) return; this.#drop(); this.#closed = true; this.#adapter.dispose(); this.#vault.dispose(); this.#backup.dispose(); }
   #emit(): void {
@@ -222,6 +259,25 @@ export class LocalnetController {
       this.#options.onSnapshot?.(snapshot);
     } catch { /* Observation cannot grant authority. */ }
   }
+  #wake(): void { const waiting = this.#waiters; this.#waiters = []; for (const wake of waiting) wake(); }
+  /**
+   * Resolves true once `claim` returned true, or false after `ms`. A claim that takes something must take it itself: other work
+   * can run between its success and the caller's next statement.
+   */
+  async #when(claim: () => boolean, ms?: number): Promise<boolean> {
+    let late = false;
+    const timer = ms === undefined ? undefined : setTimeout(() => { late = true; this.#wake(); }, ms);
+    try {
+      while (!claim()) { if (late) return false; await new Promise<void>(resolve => { this.#waiters.push(resolve); }); }
+      return true;
+    } finally { clearTimeout(timer); }
+  }
+  /** Resolves with the result, or null after `ms`. The work itself is neither cancelled nor repeated. */
+  async #within<T>(work: Promise<T>, ms: number): Promise<T | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try { return await Promise.race([work, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), ms); })]); }
+    finally { clearTimeout(timer); }
+  }
   #canCheckPayment(id: string, trade: Trade): boolean {
     return trade.role === 'buyer' && this.#wallet?.account === trade.reviewed.buyer && trade.manualRiskAcknowledged &&
       trade.acceptance !== 'invalid' && trade.acceptance !== 'withdrawn' &&
@@ -230,8 +286,10 @@ export class LocalnetController {
   }
   /** No attempt can still change the chain: every intent is terminal and natively verified in this session. */
   #intentsSettled(id: string): boolean {
-    return this.#intents.every(intent => intent.binding.tradeId !== id || !pending(intent) && this.#journal!.isTerminalVerified(intent.intentId));
+    return this.#intents.every(intent => intent.binding.tradeId !== id || !pending(intent) && !this.#unverified(intent));
   }
+  /** A saved terminal label is a claim until this session proved it. Unverified, it still holds its nonce and its trade. */
+  #unverified(intent: Intent): boolean { return this.#unresolved.has(intent.intentId) || !this.#journal!.isTerminalVerified(intent.intentId); }
   #canRecoverApproval(id: string, trade: Trade, intent: Intent): boolean {
     const { seller, asset, network, deployment } = trade.reviewed;
     return !this.#review && trade.role === 'seller' && this.#wallet?.account === seller && asset.kind === 'erc20' &&
@@ -275,9 +333,13 @@ export class LocalnetController {
       ? { adKey, assetId: null, amountBaseUnits: null, currency: null, adOutdated: true }
       : { adKey, assetId: null, amountBaseUnits: null, currency: null };
   }
-  /** When reconciliation may classify a marked send that left no hash. The marker itself stays untouched. */
+  /**
+   * When reconciliation may classify a marked send that left no hash. The marker itself stays untouched. A cancelled preparation
+   * whose proof ended with its session waits for the same block, and is only shown once this session read the chain.
+   */
   #holdView(intent: Intent): Pick<LocalnetTradeView['intents'][number], 'holdUntilBlock' | 'latestBlock'> {
-    const until = intent.state === 'broadcast-unknown' && intent.submission.chain === 'evm' && intent.submission.hash === null
+    const cancelled = intent.state === 'failed' && intent.version === 2 && intent.sendMarkedAt === null && this.#head !== null && this.#unverified(intent);
+    const until = (intent.state === 'broadcast-unknown' || cancelled) && intent.submission.chain === 'evm' && intent.submission.hash === null
       ? holdUntilBlock(intent.preparedRequest) : null;
     return until === null ? {} : { holdUntilBlock: until, latestBlock: this.#head?.block ?? null };
   }
@@ -291,7 +353,8 @@ export class LocalnetController {
       const seller = trade.role === 'seller' && account === r.seller;
       const ownWallet = account === r[trade.role];
       const canCheckPayment = this.#canCheckPayment(id, trade);
-      const clear = !intents.some(pending);
+      // A terminal label alone proves nothing: an ambiguous record keeps its label without authority and still holds its nonce.
+      const clear = this.#intentsSettled(id);
       const fundingWindow = trade.chainTimestamp !== null && insideFundingWindow(r, trade.chainTimestamp);
       const admission = seller && fresh && clear && fundingWindow && trade.state === 'absent' && trade.acceptance === 'both-verified' && trade.sessionId !== null &&
         (!trade.restored || trade.resumption === 'ready');
@@ -330,7 +393,9 @@ export class LocalnetController {
         chainLagSeconds: this.#head?.lagSeconds ?? null,
         intents: intents.map(intent => ({ id: intent.intentId, action: intent.action, state: intent.state,
           hash: intent.submission.chain === 'evm' ? intent.submission.hash : null,
-          ...this.#holdView(intent), ...(this.#canRecoverApproval(id, trade, intent) ? { canRecoverApproval: true } : {}) })),
+          ...this.#holdView(intent), ...(this.#canRecoverApproval(id, trade, intent) ? { canRecoverApproval: true } : {}),
+          ...(!pending(intent) && this.#unverified(intent) ? { unsettled: true as const } : {}) })),
+        ...(intents.some(intent => this.#unresolved.has(intent.intentId)) ? { recoveryUnresolved: true as const } : {}),
         chat, chatUnavailable: trade.messages === null, chatRefusal: this.#chatFull(trade) ? 'CHAT_HISTORY_FULL' : null,
         evidenceJson: trade.evidenceJson,
         approval, tokenReadError: trade.tokenReadError, canApprove: admission && approval !== null && approval.nextAmountBaseUnits !== null,
@@ -343,6 +408,7 @@ export class LocalnetController {
     return {
       bookKey: listed.map(entry => entry.eventId).join(','),
       snapshot: { version: 1, phase: !open ? 'locked' : this.#busy || this.#draining ? 'working' : 'ready', profileIds: this.#profileIds,
+        ...(open && this.#draining && !this.#busy ? { receiving: true as const } : {}),
         ...(this.#restoredProfileId ? { restoredProfileId: this.#restoredProfileId } : {}),
         ...(this.#restoreUncertain ? { restoreUncertain: true } : {}),
         profileId: open ? this.#session!.profileId : null, publicKey: open ? this.#publicKey : null,
@@ -389,12 +455,22 @@ export class LocalnetController {
       } catch { this.#error = 'STORAGE_UNAVAILABLE'; }
       this.#emit(); return { ok: true, snapshot: this.snapshot() };
     }
-    if (this.#busy || this.#draining) {
+    if (command.type === 'chat.send' || command.type === 'chat.retry') return this.#dispatchChat(command);
+    if (this.#busy || this.#draining && !this.#yieldsTo(command)) {
       if (command.type === 'backup.verify') command.bytes.fill(0);
       return { ok: false, code: 'BUSY', snapshot: this.snapshot() };
     }
     this.#preparing = command.type === 'review.prepare' ? new AbortController() : null;
     this.#busy = true; this.#error = null; this.#emit();
+    if (this.#draining || this.#appending) {
+      // `#busy` already stops the drain after its current message and every new chat append, so at most one of each is waited for.
+      const epoch = this.#epoch, free = await this.#when(() => !this.#draining && !this.#appending, CHAT.exitWaitMs);
+      if (!free || epoch !== this.#epoch) {
+        if (command.type === 'backup.restore' || command.type === 'backup.verify') command.bytes.fill(0);
+        this.#preparing = null; this.#busy = false; this.#wake(); this.#emit(); void this.#drain();
+        return { ok: false, code: free ? 'LOCKED' : 'BUSY', snapshot: this.snapshot() };
+      }
+    }
     let savedId: string | undefined;
     try {
       if (command.type === 'backup.verify') {
@@ -480,8 +556,6 @@ export class LocalnetController {
         else if (command.type === 'trade.archive') await this.#archive(command.tradeId);
         else if (command.type === 'trade.resume') await this.#resume(command.tradeId);
         else if (command.type === 'payment.check') payment = await this.#checkPayment(command.tradeId, generation);
-        else if (command.type === 'chat.send') await this.#sendChat(command.tradeId, command.text);
-        else if (command.type === 'chat.retry') await this.#retryChat(command);
         else if (command.type === 'evidence.save') await this.#saveEvidence(command.tradeId, command.stateJson);
         else if (command.type === 'evidence.clear') await this.#clearEvidence(command.tradeId);
         else if (command.type === 'backup.export') {
@@ -505,8 +579,34 @@ export class LocalnetController {
       this.#busy = false; return { ok: false, code, snapshot: this.snapshot() };
     } finally {
       if (command.type === 'backup.restore' || command.type === 'backup.verify') command.bytes.fill(0);
-      this.#preparing = null; this.#busy = false; this.#emit(); void this.#drain();
+      this.#preparing = null; this.#busy = false; this.#emit(); void this.#drain(); this.#wake();
     }
+  }
+  /**
+   * Commands that leave a trade or read the chain never wait for a queue of peer messages: the drain pauses after its current one.
+   * Every other command, above all one that commits new funds, still runs only after all received messages were applied.
+   */
+  #yieldsTo(command: LocalnetCommand): boolean {
+    if (command.type === 'review.prepare') return command.action === 'release' || command.action === 'refund' || command.action === 'withdraw';
+    if (command.type === 'review.confirm') return ['release', 'refund', 'withdraw'].includes(this.#review?.public.action ?? '');
+    return ['wallet.connect', 'refresh', 'review.cancel', 'approval.recover', 'receipt.check', 'withdrawal.check'].includes(command.type);
+  }
+  /** Chat holds no command slot and changes no trade state. One chat command at a time; its duration is bounded. */
+  async #dispatchChat(command: Extract<LocalnetCommand, { type: 'chat.send' | 'chat.retry' }>): Promise<LocalnetResult> {
+    if (!this.#current()) return { ok: false, code: 'LOCKED', snapshot: this.snapshot() };
+    if (this.#busy || this.#chatCommand) return { ok: false, code: 'BUSY', snapshot: this.snapshot() };
+    const epoch = this.#epoch, own = this.#chatCommand = Symbol('chat command');
+    this.#touch(); this.#error = null; this.#emit();
+    try {
+      if (command.type === 'chat.send') await this.#sendChat(command.tradeId, command.text); else await this.#retryChat(command);
+      this.#guard(epoch);
+      return { ok: true, snapshot: this.snapshot() };
+    } catch (error) {
+      const code = !this.#current(epoch) ? 'LOCKED' : error instanceof LocalnetFailure ? error.code : 'UNAVAILABLE';
+      // A command that started meanwhile owns the shown error.
+      if (this.#current(epoch) && !this.#busy) this.#error = code;
+      return { ok: false, code, snapshot: this.snapshot() };
+    } finally { if (this.#chatCommand === own) this.#chatCommand = null; this.#emit(); }
   }
   /** Point-in-time evidence only. No restored profile, cached verification state or grant to spend. */
   async #verifyBackup(command: Extract<LocalnetCommand, { type: 'backup.verify' }>): Promise<BackupVerificationReceipt> {
@@ -658,8 +758,16 @@ export class LocalnetController {
     const journal = createLifecycleJournal({ vault: this.#vault, session, validateCanonical: intent => this.#validateIntent(intent),
       isSetAside: intent => this.#quarantined.has(intent.binding.tradeId) });
     let journalTail: Promise<unknown> = Promise.resolve();
+    const exclusive = async <T>(work: () => Promise<T>): Promise<T> => {
+      if (this.#appending || this.#draining) {
+        this.#journalWaiting++;
+        try { await this.#when(() => { if (this.#appending || this.#draining) return false; this.#journalOps++; return true; }); }
+        finally { this.#journalWaiting--; }
+      } else this.#journalOps++;
+      try { return await work(); } finally { this.#journalOps--; this.#wake(); void this.#drain(); }
+    };
     const serialJournal = <T>(work: () => Promise<T>): Promise<T> => {
-      const run = journalTail.then(work, work);
+      const run = journalTail.then(() => exclusive(work));
       journalTail = run.then(() => undefined, () => undefined);
       return run;
     };
@@ -704,7 +812,7 @@ export class LocalnetController {
     this.#follow(() => ({ kinds: [AD_KIND], '#t': ['p2p-offramp-ad-v1'], since: since(3600), limit: 50 }), ingestBook);
     this.#follow(() => ({ kinds: [DELETION_KIND], '#k': [String(AD_KIND)], since: since(3600), limit: 100 }), ingestBook);
     this.#wraps = this.#follow(() => ({ kinds: [1059], '#p': [self], since: since(250_000), limit: 100 }), event => {
-      if (!this.#current(epoch) || this.#handled.has(event.id) || this.#kept.has(event.id) || this.#receiving === event.id || this.#inbox.some(queued => queued.id === event.id)) return;
+      if (!this.#current(epoch) || this.#handled.has(event.id) || this.#kept.has(event.id) || this.#chatQueued.has(event.id) || this.#receiving === event.id || this.#inbox.some(queued => queued.id === event.id)) return;
       if (this.#inbox.length >= MAX_INBOX) this.#missed = true; else this.#inbox.push(event);
       void this.#drain();
     });
@@ -717,7 +825,7 @@ export class LocalnetController {
     const epoch = this.#epoch;
     const opened = this.#pool!.subscribe([feed.filter()], { onEvent: feed.onEvent,
       // A reconnect replays into the same subscription id, whose dedupe hides a missed wrap: only our own reopen clears that.
-      onEose: () => { if (feed.degraded && this.#current(epoch) && !(feed === this.#wraps && this.#missed)) { feed.degraded = false; this.#emit(); } },
+      onEose: () => { if (feed.degraded && this.#current(epoch) && !(feed === this.#wraps && (this.#missed || this.#chatMissed))) { feed.degraded = false; this.#emit(); } },
       onClosed: () => { if (this.#current(epoch)) this.#resync(feed); } });
     feed.openedAt = this.#mono(); feed.sub = opened.ok ? opened.value : null;
     return opened;
@@ -742,9 +850,14 @@ export class LocalnetController {
       if (feed === this.#wraps && (this.#busy || this.#draining || this.#inbox.length)) {
         void this.#drain(); feed.timer = setTimeout(run, RESYNC.busyPollMs); return;
       }
+      // A replay that only chat needs waits for room in the lanes. A stalled lane makes none, and protocol wraps never wait for chat.
+      if (feed === this.#wraps && this.#chatMissed && !this.#missed && !this.#kept.size &&
+          [...this.#trades.values()].some(trade => trade.lane.queue.length && !trade.lane.stalled)) {
+        feed.timer = setTimeout(run, RESYNC.busyPollMs); return;
+      }
       if (feed === this.#wraps) {
         // Kept wraps go first, in arrival order: a later message can depend on them, and the relay may have dropped them.
-        this.#inbox = [...this.#kept.values()].map(entry => entry.event); this.#kept.clear(); this.#missed = false;
+        this.#inbox = [...this.#kept.values()].map(entry => entry.event); this.#kept.clear(); this.#missed = false; this.#chatMissed = false;
       }
       // CLOSE and REQ leave together. The other feeds keep the pool's socket in use meanwhile.
       feed.sub?.close(); feed.reopened.push(this.#mono());
@@ -925,10 +1038,13 @@ export class LocalnetController {
     return null;
   }
   #newTrade(recordId: string, bytes: Uint8Array, reviewed: ReviewedEvmTerms, role: 'seller' | 'buyer', counterparty: string, sessionId: string | null, restored: boolean, manualRiskAcknowledged: boolean, evidenceJson: string | null = null): Trade {
-    const chat = value(createDurableTradeChat({ vault: this.#vault, session: this.#session!, provider: this.#messaging,
-      binding: bindingOf(reviewed), participants: [this.#publicKey!, counterparty], selfPublicKey: this.#publicKey!, now: this.#seconds, nowMs: this.#now }));
+    const lane: ChatLane = { queue: [], tail: Promise.resolve(), current: null, pump: null, reload: false, stalled: false, timer: undefined };
+    const chat = value((this.#options.createChat ?? createDurableTradeChat)({ vault: this.#vault, session: this.#session!, provider: this.#messaging,
+      binding: bindingOf(reviewed), participants: [this.#publicKey!, counterparty], selfPublicKey: this.#publicKey!, now: this.#seconds, nowMs: this.#now,
+      shared: { append: write => this.#append(lane, write), assertFresh: (id, signal) => this.#vault.assertFresh(id, signal),
+        yieldTurn: () => new Promise<void>(resolve => { setTimeout(resolve, 0); }) } }));
     return { recordId, bytes: Uint8Array.from(bytes), reviewed, role, counterparty, sessionId, restored, manualRiskAcknowledged, acceptance: restored ? 'recheck-required' : 'none',
-      resumption: restored ? 'required' : 'not-required', state: null, observedAt: null, chainTimestamp: null, tokenState: null, tokenReadError: false, chat, messages: [], evidenceJson };
+      resumption: restored ? 'required' : 'not-required', state: null, observedAt: null, chainTimestamp: null, tokenState: null, tokenReadError: false, chat, lane, messages: [], evidenceJson };
   }
   #supported(reviewed: ReviewedEvmTerms): boolean {
     const asset = this.#config.network.assets.find(candidate => candidate.id === reviewed.asset.id), deployment = this.#config.network.deployments[0]!;
@@ -1004,7 +1120,7 @@ export class LocalnetController {
       await this.#refresh(); this.#guard(epoch);
       if (this.#wallet !== wallet) fail('LOCKED');
       if (trade.state !== 'absent') fail('RESUMPTION_NOT_UNFUNDED');
-      if (this.#intents.some(intent => intent.binding.tradeId === tradeId && pending(intent))) fail('RECOVERY_SELECTION_REQUIRED');
+      if (!this.#intentsSettled(tradeId)) fail('RECOVERY_SELECTION_REQUIRED');
       if (trade.chainTimestamp === null) fail('INTEGRITY_FAILURE');
       checkFundingWindow(trade.reviewed.acceptBeforeSeconds, trade.reviewed.escrowExpirySeconds, trade.chainTimestamp);
       if (trade.sessionId !== null && trade.resumption === 'ready') {
@@ -1139,7 +1255,8 @@ export class LocalnetController {
     return delivered ? null : 'NEGOTIATION_DELIVERY_UNKNOWN';
   }
   async #publishEvent(event: NostrEvent): Promise<void> {
-    const epoch = this.#epoch, result = value(await this.#pool!.publish(event, this.#operation.signal)); this.#guard(epoch);
+    const epoch = this.#epoch; await this.#afterChatPublish(); this.#guard(epoch);
+    const result = value(await this.#pool!.publish(event, this.#operation.signal)); this.#guard(epoch);
     if (!result.some(outcome => outcome.status === 'accepted')) fail('RELAY_ACK_UNKNOWN');
   }
   async #publishWithOutcomes(event: NostrEvent): Promise<readonly PublishResult[]> {
@@ -1150,6 +1267,12 @@ export class LocalnetController {
       return [Object.freeze({ eventId: event.id, relayId: LOCALNET_RELAY_ENDPOINT.endpointId, status: 'unknown' as const })];
     }
     return published.value;
+  }
+  /** The pool has one publish slot, and chat no longer waits for commands. Give a chat message already on its way time to free it. */
+  async #afterChatPublish(): Promise<void> {
+    if (!this.#chatPublishing) return;
+    await this.#within(this.#chatPublishing, CHAT.exitWaitMs);
+    await this.#pool?.publishSlot(this.#operation.signal);
   }
   #toTrackerOutcomes(outcomes: readonly PublishResult[]): readonly BatchRelayOutcomeItem[] {
     return outcomes.map(outcome => (
@@ -1194,6 +1317,7 @@ export class LocalnetController {
     this.#dropSessionDelivery(sessionId); // superseded by this message
     let outcomes: readonly PublishResult[];
     try {
+      await this.#afterChatPublish(); this.#guard(epoch);
       outcomes = await this.#publishWithOutcomes(message.recipientWrap);
     } catch (error) {
       if (!this.#current(epoch)) throw error;
@@ -1297,7 +1421,10 @@ export class LocalnetController {
       nowMs,
       expectedEventId: held.eventId,
       signal: this.#operation.signal,
-      publish: async (immutableEvent: NostrEvent) => this.#publishWithOutcomes(immutableEvent),
+      publish: async (immutableEvent: NostrEvent) => {
+        await this.#afterChatPublish(); this.#guard(epoch);
+        return this.#publishWithOutcomes(immutableEvent);
+      },
     });
     this.#guard(epoch);
     const observedAtMs = Math.max(nowMs, this.#now());
@@ -1342,7 +1469,7 @@ export class LocalnetController {
     if (session.state !== 'offered' || !session.terms) return null;
     const id = session.terms.hash, trade = this.#trades.get(id);
     if (!trade || trade.state !== null && trade.state !== 'absent' || trade.acceptance === 'both-verified' || trade.acceptance === 'withdrawn' ||
-        this.#intents.some(intent => intent.binding.tradeId === id && pending(intent))) return null;
+        !this.#intentsSettled(id)) return null;
     return this.#selectedEndId;
   }
   #recordEnd(sessionId: string, trade: Trade | undefined): void {
@@ -1415,7 +1542,8 @@ export class LocalnetController {
     value(await this.#vault.commit(this.#session!.sessionId, this.#lease!.current()!.revision,
       recordIds.map(recordId => ({ op: 'delete' as const, id: recordId })), signal, guard));
     this.#guard(epoch);
-    this.#trades.delete(id); trade.bytes.fill(0); trade.chat.close();
+    this.#trades.delete(id); trade.bytes.fill(0); trade.chat.close(); clearTimeout(trade.lane.timer);
+    for (const event of trade.lane.queue.splice(0)) { this.#chatQueued.delete(event.id); this.#settle(event.id); }
     for (const [messageId, tracked] of this.#chatDelivery) {
       if (tracked.tradeId !== id) continue;
       this.#chatDelivery.delete(messageId);
@@ -1468,6 +1596,19 @@ export class LocalnetController {
         amountBaseUnits: ad.amountMin, privateAgreementHash, capabilitiesHash, sellerNonce: random(32), acceptBeforeSeconds, escrowExpirySeconds }, privateAgreement: agreement }));
     } finally { agreementBytes.fill(0); capabilityBytes.fill(0); }
   }
+  /**
+   * D1 accepts plain accounts only. A delegated (EIP-7702) or contract account is refused before it signs anything, because the
+   * peer would refuse its statement anyway. An unreadable account signs nothing new. Exits never come here.
+   */
+  async #requirePlainSigner(wallet: WalletSession): Promise<void> {
+    const epoch = this.#epoch;
+    const code = await this.#within(this.#provider.request({ method: 'eth_getCode', params: [wallet.account, 'latest'] })
+      .then(found => typeof found === 'string' ? found.toLowerCase() : '', () => ''), CHAT.exitWaitMs);
+    this.#guard(epoch); if (this.#wallet !== wallet) fail('LOCKED');
+    if (code === '0x') return;
+    if (code === null || !/^0x(?:[0-9a-f]{2})+$/.test(code)) fail('SIGNER_CHECK_UNAVAILABLE');
+    fail(/^0xef0100[0-9a-f]{40}$/.test(code) ? 'SIGNER_DELEGATED' : 'SIGNER_CONTRACT');
+  }
   async #cancelReview(): Promise<void> {
     this.#clearReview();
     if (this.#life) {
@@ -1475,6 +1616,21 @@ export class LocalnetController {
       if (this.#wallet) await this.#life.walletChanged({ account: this.#wallet.account, chainId: '31337', generation: this.#wallet.generation });
       this.#intents = value(await this.#journal!.list(this.#operation.signal));
     }
+  }
+  /**
+   * A refused reservation wrote no record. When this session's vault row is still current and a saved attempt of this account can
+   * still hold a nonce, that is all the conflict means: say so without locking away every other trade. Any other conflict returns
+   * to the caller, which locks. The hold itself is untouched.
+   */
+  async #refuseHeldNonce(wallet: WalletSession): Promise<void> {
+    const epoch = this.#epoch, signal = this.#operation.signal;
+    value(await this.#vault.assertFresh(this.#session!.sessionId, signal)); this.#guard(epoch);
+    const intents = value(await this.#journal!.list(signal)); this.#guard(epoch);
+    if (this.#wallet !== wallet) fail('LOCKED');
+    const followed = new Set(intents.map(intent => intent.replacementOf));
+    if (!intents.some(intent => intent.account === wallet.account && (pending(intent) || this.#unverified(intent) ||
+        ['expired', 'replaced'].includes(intent.state) && !followed.has(intent.intentId)))) return;
+    this.#intents = intents; fail('NONCE_HELD');
   }
   async #prepare(command: Extract<LocalnetCommand, { type: 'review.prepare' }>, cancellation: AbortSignal): Promise<void> {
     if (!this.#wallet) fail('WALLET_REQUIRED');
@@ -1499,6 +1655,7 @@ export class LocalnetController {
         reviewed = value(await reviewTermsBytes(this.#config.registry, bytes)); this.#guard(epoch);
         if (!this.#supported(reviewed) || reviewed.unsupportedCapabilities.length || wallet.account !== reviewed[session.role]) fail('UNAUTHORIZED');
         if (!checkDisplayText(reviewed.agreement.paymentInstructions).ok) fail('UNSAFE_PAYMENT_TEXT');
+        await this.#requirePlainSigner(wallet);
         peerBinding = value(await this.#exchange!.acceptanceStatement(session.id, bytes, reviewed.acceptBeforeSeconds)).binding; this.#guard(epoch);
       } else {
         const trade = this.#trades.get(command.tradeId); if (!trade) fail('TRADE_NOT_FOUND'); reviewed = trade.reviewed;
@@ -1506,6 +1663,8 @@ export class LocalnetController {
           if (wallet.account !== reviewed[trade.role]) fail('UNAUTHORIZED');
         } else if (trade.role !== 'seller' || wallet.account !== reviewed.seller) fail('UNAUTHORIZED');
         if (command.action === 'release' && command.fiatReceiptConfirmed !== true) fail('FIAT_RECEIPT_CONFIRMATION_REQUIRED');
+        // The journal would refuse as well, but as a CONFLICT, which locks the profile and with it every other trade.
+        if (this.#intents.some(intent => intent.binding.tradeId === command.tradeId && this.#unresolved.has(intent.intentId))) fail('RECOVERY_SELECTION_REQUIRED');
         await this.#observe(trade); this.#guard(epoch);
         if (command.action === 'fund' || command.action === 'approve') {
           if (!trade.sessionId || trade.restored && trade.resumption !== 'ready') fail('PEER_REACCEPTANCE_REQUIRED');
@@ -1537,8 +1696,10 @@ export class LocalnetController {
         if (successors.length > 1) fail('CONFLICT');
         supersedes = successors[0]?.intentId ?? null;
         if (cancellation.aborted) fail('CANCELLED');
-        prepared = value(await this.#life!.prepare({ binding: bindingOf(reviewed), action: command.action, ...canonical,
-          ...(supersedes === null ? {} : { supersedes }) }, this.#operation.signal)); this.#guard(epoch);
+        const reserved = await this.#life!.prepare({ binding: bindingOf(reviewed), action: command.action, ...canonical,
+          ...(supersedes === null ? {} : { supersedes }) }, this.#operation.signal); this.#guard(epoch);
+        if (!reserved.ok && reserved.error.code === 'CONFLICT') await this.#refuseHeldNonce(wallet);
+        prepared = value(reserved);
         this.#intents = value(await this.#journal!.list(this.#operation.signal));
       }
       if (cancellation.aborted) fail('CANCELLED');
@@ -1592,9 +1753,18 @@ export class LocalnetController {
   async #confirm({ reviewId, manualRisk }: Extract<LocalnetCommand, { type: 'review.confirm' }>): Promise<void> {
     const review = this.#review;
     if (!review || review.public.id !== reviewId) fail('REVIEW_EXPIRED');
+    const expired = (): boolean => this.#now() >= review.public.expiresAtMs || this.#mono() - review.created >= REVIEW_MS;
     const guard = (): void => {
       this.#guard(review.epoch);
-      if (this.#wallet !== review.wallet || this.#now() >= review.public.expiresAtMs || this.#mono() - review.created >= REVIEW_MS) fail('REVIEW_EXPIRED');
+      if (this.#wallet !== review.wallet || expired()) fail('REVIEW_EXPIRED');
+    };
+    /** Synchronous last check at the wallet boundary: this review, this wallet and this session are all still current. */
+    const approved = (): boolean => this.#current(review.epoch) && this.#wallet === review.wallet && this.#adapter.inspect() === review.wallet && !expired();
+    /** A refusal at the boundary reads as what it is. Never relabels an outcome in which a send marker may exist. */
+    const settled = <T>(result: CoreResult<T>): T => {
+      this.#guard(review.epoch);
+      if (!result.ok && ['CANCELLED', 'UNAUTHORIZED'].includes(result.error.code) && expired()) fail('REVIEW_EXPIRED');
+      return value(result);
     };
     guard();
     // Derive the requirement from private review state, never from the document's copy of the disclosure.
@@ -1607,7 +1777,7 @@ export class LocalnetController {
       if (review.prepared) {
         if (!trade || (review.public.action === 'withdraw' ? review.wallet.account !== trade.reviewed[trade.role] : trade.role !== 'seller')) fail('UNAUTHORIZED');
         if (manualRisk) { await this.#saveConsent(manualRisk, guard); guard(); trade.manualRiskAcknowledged = true; }
-        value(await this.#life!.submit(review.prepared, this.#operation.signal)); this.#guard(epoch);
+        settled(await this.#life!.submit(review.prepared, this.#operation.signal, approved));
       } else {
         const assertOfferAdAvailable = (): void => {
           if (review.public.action !== 'offer') return;
@@ -1628,9 +1798,11 @@ export class LocalnetController {
         if (binding.termsHash !== review.tradeId || idOf(reviewed) !== review.tradeId) fail('INTEGRITY_FAILURE');
         assertOfferAdAvailable();
         await this.#saveConsent(manualRisk!, guard); guard(); assertOfferAdAvailable();
-        const signature = value(await this.#adapter.signTerms(review.wallet, domainOf(reviewed), terms, binding.role, this.#operation.signal)); this.#guard(epoch);
-        const peer = value(await this.#adapter.signPeerAcceptance(review.wallet, terms, { role: binding.role, ownMessagingKey: binding.ownMessagingKey,
-          counterpartyMessagingKey: binding.counterpartyMessagingKey, notAfterSeconds: binding.notAfterSeconds, nowSeconds: String(this.#seconds()) }, this.#operation.signal)); this.#guard(epoch);
+        await this.#requirePlainSigner(review.wallet); guard(); assertOfferAdAvailable();
+        this.#signable = approved;
+        const signature = settled(await this.#adapter.signTerms(review.wallet, domainOf(reviewed), terms, binding.role, this.#operation.signal)); guard();
+        const peer = settled(await this.#adapter.signPeerAcceptance(review.wallet, terms, { role: binding.role, ownMessagingKey: binding.ownMessagingKey,
+          counterpartyMessagingKey: binding.counterpartyMessagingKey, notAfterSeconds: binding.notAfterSeconds, nowSeconds: String(this.#seconds()) }, this.#operation.signal)); this.#signable = null;
         if (JSON.stringify(peer.binding) !== JSON.stringify(binding)) fail('INTEGRITY_FAILURE');
         assertOfferAdAvailable();
         const acceptance = { binding, termsSignature: `0x${hex(signature)}`, bindingSignature: `0x${hex(peer.bindingSignature)}` };
@@ -1643,7 +1815,7 @@ export class LocalnetController {
     } catch (error) {
       if (this.#current(epoch)) this.#intents = value(await this.#journal!.list(this.#operation.signal));
       throw error;
-    } finally { review.bytes?.fill(0); }
+    } finally { this.#signable = null; review.bytes?.fill(0); }
   }
   /** A wallet-history hash can locate evidence. The encrypted request remains the only source of the call. */
   async #recoverApproval({ tradeId, intentId, hash }: Extract<LocalnetCommand, { type: 'approval.recover' }>): Promise<void> {
@@ -1662,7 +1834,7 @@ export class LocalnetController {
     if (signal.aborted) fail('CANCELLED');
     // The journal write has committed. Keep that fact even if a later read is unavailable.
     // #observe clears the old allowance synchronously. A receipt cannot replace that check or grant consent.
-    this.#intents = this.#intents.map(item => item.intentId === intentId ? result.value.intent : item);
+    this.#intents = this.#intents.map(item => item.intentId === intentId ? result.value.intent : item); this.#unresolved.delete(intentId);
     await this.#observe(trade); this.#guard(epoch);
     if (signal.aborted) fail('CANCELLED');
   }
@@ -2003,14 +2175,21 @@ export class LocalnetController {
       }
     }
     const intents = value(await this.#journal!.list(this.#operation.signal)); this.#guard(epoch);
+    const signal = this.#operation.signal;
+    /** Null when this one record cannot be classified. Whatever ends the session, the wallet or the chain still ends the refresh. */
+    const reconcile = async (intentId: string): Promise<EvmReconciliation | null> => {
+      const result = await this.#life!.reconcile(intentId, signal); this.#guard(epoch);
+      if (result.ok) { this.#unresolved.delete(intentId); return result.value; }
+      if (signal.aborted) fail('CANCELLED');
+      if (['LOCKED', 'CANCELLED', 'WRONG_CHAIN'].includes(result.error.code)) fail(result.error.code);
+      this.#unresolved.add(intentId); return null;
+    };
     for (const intent of intents) {
       if (!this.#trades.has(intent.binding.tradeId)) continue;
-      const reconciled = value(await this.#life!.reconcile(intent.intentId, this.#operation.signal)); this.#guard(epoch);
+      const reconciled = await reconcile(intent.intentId);
       // An abandoned preparation first loses its imported label, then receives the native nonce classification.
       // Bound this catch-up to one additional read; neither pass can resend or waive the canonical block lease.
-      if (intent.state === 'prepared' && reconciled.intent.state === 'reorged') {
-        value(await this.#life!.reconcile(intent.intentId, this.#operation.signal)); this.#guard(epoch);
-      }
+      if (intent.state === 'prepared' && reconciled?.intent.state === 'reorged') await reconcile(intent.intentId);
     }
     this.#intents = value(await this.#journal!.list(this.#operation.signal));
     this.#syncSessions();
@@ -2020,82 +2199,185 @@ export class LocalnetController {
     for (const trade of this.#trades.values()) {
       if (trade.sessionId) { await this.#displayAcceptance(trade); this.#guard(epoch); }
     }
-    for (const trade of this.#trades.values()) {
-      const history = await trade.chat.list(this.#secret!, this.#operation.signal); this.#guard(epoch);
-      if (!history.ok) {
-        const code = history.error.code;
-        if (!['UNSUPPORTED_VERSION', 'UNSUPPORTED_PROVIDER', 'INTEGRITY_FAILURE', 'UNAUTHORIZED', 'INVALID_INPUT'].includes(code)) fail(code);
-        // A damaged persisted wrap and a malformed storage response can both report INVALID_INPUT.
-        if (code === 'INVALID_INPUT') { value(await this.#vault.assertFresh(this.#session!.sessionId, this.#operation.signal)); this.#guard(epoch); }
-        trade.messages = null;
-        continue;
-      }
-      trade.messages = history.value.messages.map(item => ({ id: item.message.messageId, direction: item.direction, text: item.message.body, createdAt: item.message.createdAt }));
-    }
+    // Chat loads run in their own lanes. Only a lane that was idle is given a moment, so a stalled one is waited for at most once.
+    const loads = [...this.#trades.values()].flatMap(trade => {
+      trade.lane.reload = true;
+      return trade.lane.pump || trade.lane.current ? [] : [this.#pumpChat(trade)];
+    });
+    if (loads.length) { await this.#within(Promise.all(loads), CHAT.showMs); this.#guard(epoch); }
   }
+  #chatLive(trade: Trade, epoch: number): boolean { return this.#current(epoch) && this.#trades.get(idOf(trade.reviewed)) === trade; }
+  /** One append of a chat lane, while no command, protocol message or journal write is in progress. */
+  async #append<T>(lane: ChatLane, write: () => Promise<T>): Promise<T> {
+    const operation = lane.current; if (!operation) return fail('CANCELLED');
+    operation.waiting = true;
+    try {
+      await this.#when(() => {
+        if (operation.abandoned) return true;
+        if (this.#busy || this.#draining || this.#journalOps > 0 || this.#appending) return false;
+        this.#appending = true; operation.appending = true; return true;
+      });
+    } finally { operation.waiting = false; }
+    if (!operation.appending) return fail('CANCELLED');
+    try { return await write(); }
+    finally { this.#appending = false; this.#wake(); void this.#drain(); }
+  }
+  /**
+   * Run one chat operation after the previous one of this trade settled. An operation that outlasts `stallMs` keeps its place, so
+   * nothing is reordered or lost, but its trade shows chat as unavailable until it settles. Callers bound their own wait.
+   */
+  #chatOperation<T>(trade: Trade, epoch: number, own: NonNullable<ChatLane['current']>, work: () => Promise<CoreResult<T>>): Promise<CoreResult<T> | null> {
+    const { lane } = trade;
+    const run = lane.tail.then(async (): Promise<CoreResult<T> | null> => {
+      if (own.abandoned || !this.#chatLive(trade, epoch)) return null;
+      lane.current = own;
+      const watch = (): void => {
+        lane.timer = setTimeout(() => {
+          if (lane.current !== own || !this.#chatLive(trade, epoch)) return;
+          if (own.waiting) { watch(); return; } // a long command holds the append back; the chat service itself is fine
+          lane.stalled = true; trade.messages = null; this.#emit();
+        }, CHAT.stallMs);
+      };
+      watch();
+      try { return await work(); }
+      catch { return { ok: false, error: createCoreError('UNAVAILABLE', { operationId: createOperationId(), readOnly: false }) }; }
+      finally {
+        lane.current = null; clearTimeout(lane.timer); lane.timer = undefined;
+        if (lane.stalled) { lane.stalled = false; lane.reload = true; }
+      }
+    });
+    lane.tail = run.then(() => undefined);
+    return run.then(result => {
+      // The lease is gone although no revocation arrived here: fail closed like every other vault user.
+      if (result && !result.ok && result.error.code === 'LOCKED' && this.#chatLive(trade, epoch)) { this.#drop(); this.#emit(); }
+      return result;
+    });
+  }
+  /** Apply the queued wraps of one trade in order, then show its history. Single-flight. Never rejects and never sets an error. */
+  #pumpChat(trade: Trade): Promise<void> {
+    const { lane } = trade, epoch = this.#epoch;
+    const operation = () => ({ abandoned: false, appending: false, waiting: false });
+    return lane.pump ??= (async () => {
+      await Promise.resolve();
+      while (this.#chatLive(trade, epoch) && (lane.queue.length || lane.reload)) {
+        const event = lane.queue[0];
+        if (event) {
+          const received = await this.#chatOperation(trade, epoch, operation(), () => trade.chat.receive(event, this.#secret!));
+          if (!received || !this.#chatLive(trade, epoch)) return; // not settled: after the next unlock the relay replays it
+          lane.queue.shift(); this.#chatQueued.delete(event.id); this.#settle(event.id);
+          if (received.ok) lane.reload = true;
+          else if (received.error.code === 'UNAVAILABLE' || received.error.code === 'CANCELLED') this.#lost = true;
+          continue;
+        }
+        lane.reload = false;
+        const history = await this.#chatOperation(trade, epoch, operation(), () => trade.chat.list(this.#secret!));
+        if (!history || !this.#chatLive(trade, epoch)) return;
+        this.#showChat(trade, history); this.#emit();
+      }
+    })().catch(() => { trade.messages = null; }).finally(() => { lane.pump = null; });
+  }
+  /** Null means unavailable: damaged, unsupported and failed histories read the same, and none of them is an error of the trade. */
+  #showChat(trade: Trade, history: CoreResult<HistoryView>): void {
+    trade.messages = !history.ok ? null
+      : history.value.messages.map(item => ({ id: item.message.messageId, direction: item.direction, text: item.message.body, createdAt: item.message.createdAt }));
+  }
+  /**
+   * Hand a wrap that is no protocol message to the lane of the trade it names. The tags only choose the lane: the trade's chat
+   * service authenticates the whole wrap again. True when a lane now owns it, or was full and leaves it to a relay replay.
+   */
+  async #routeChat(event: NostrEvent): Promise<boolean> {
+    const epoch = this.#epoch;
+    const opened = await unwrapGiftWrap(event, this.#secret!, this.#messaging, { now: this.#seconds(),
+      rumorLimits: { maxContentBytes: MAX_MESSAGE_BYTES, maxTags: 3, maxTagItems: 2, maxTagItemBytes: 64,
+        maxJsonBytes: MAX_RUMOR_JSON_BYTES, allowedKinds: [KIND_PRIVATE_DIRECT_MESSAGE] } }).catch(() => null);
+    this.#guard(epoch);
+    const id = opened?.rumor.tags.find(tag => tag[0] === 'trade')?.[1], trade = id === undefined ? undefined : this.#trades.get(id);
+    if (!opened || !trade || opened.rumor.pubkey !== trade.counterparty) return false;
+    if (trade.lane.queue.length >= CHAT.maxQueued) { this.#chatMissed = true; return true; }
+    trade.lane.queue.push(event); this.#chatQueued.add(event.id); void this.#pumpChat(trade);
+    return true;
+  }
+  /** Save one message in its lane, publish it once, and show it. The wait is bounded; nothing is published after it ended. */
   async #sendChat(tradeId: string, text: string): Promise<void> {
     const trade = this.#trades.get(tradeId); if (!trade) fail('TRADE_NOT_FOUND'); const epoch = this.#epoch;
-    const messageId = random(16);
+    if (trade.lane.stalled) fail('CHAT_UNAVAILABLE');
+    const messageId = random(16), deadline = performance.now() + CHAT.sendMs, own = { abandoned: false, appending: false, waiting: false };
     const bytes = value(encodeMessage({ format: 'p2p-offramp-message', version: 1, binding: bindingOf(trade.reviewed), termsHash: tradeId,
       messageId, sender: this.#publicKey!, recipient: trade.counterparty, kind: 'text', createdAt: this.#now(), body: text }));
-    try {
-      const result = await trade.chat.send(bytes, this.#secret!, this.#operation.signal); this.#guard(epoch);
-      if (!result.ok && result.error.code === 'LIMIT_EXCEEDED' && this.#chatFull(trade)) fail('CHAT_HISTORY_FULL');
-      const sent = value(result);
-      let outcomes: readonly PublishResult[];
-      try {
-        outcomes = await this.#publishWithOutcomes(sent.recipientWrap);
-      } catch (error) {
-        if (!this.#current(epoch)) throw error;
-        outcomes = [Object.freeze({ eventId: sent.recipientWrap.id, relayId: LOCALNET_RELAY_ENDPOINT.endpointId, status: 'unknown' as const })];
-      }
-      const delivered = outcomes.some(outcome => outcome.status === 'accepted');
-      const nowMs = this.#now();
-      const ttlMs = MESSAGE_TTL_SECONDS * 1000;
-      const expiresAtMs = nowMs + ttlMs;
-      this.#deliveryTracker!.pruneExpired(nowMs);
-      this.#retransmit!.pruneExpired(nowMs);
-      const registerInput = {
-        messageId,
-        signedEventId: sent.recipientWrap.id,
+    const saving = this.#chatOperation(trade, epoch, own, () => trade.chat.send(bytes, this.#secret!)).finally(() => { bytes.fill(0); });
+    const result = await this.#within(saving, CHAT.sendMs); this.#guard(epoch);
+    if (!result) {
+      // Before its append starts the message can still be withdrawn for certain. Afterwards it may be saved: say so, publish nothing.
+      if (!own.appending) { own.abandoned = true; this.#wake(); fail('CHAT_UNAVAILABLE'); }
+      void saving.then(late => {
+        if (!late?.ok || !this.#chatLive(trade, epoch)) return;
+        this.#trackChat(tradeId, messageId, late.value.recipientWrap, this.#unknownOutcome(late.value.recipientWrap));
+        trade.lane.reload = true; void this.#pumpChat(trade);
+      });
+      fail('CHAT_DELIVERY_UNKNOWN');
+    }
+    if (!result.ok && result.error.code === 'LIMIT_EXCEEDED' && this.#chatFull(trade)) fail('CHAT_HISTORY_FULL');
+    const { recipientWrap } = value(result);
+    // A command that is running may need the only publish slot. Without one in time the message stays saved, for an explicit resend.
+    const free = await this.#when(() => !this.#busy || !this.#current(epoch), Math.max(1, deadline - performance.now())); this.#guard(epoch);
+    let outcomes = this.#unknownOutcome(recipientWrap);
+    if (free) {
+      const publishing = this.#publishChat(recipientWrap);
+      try { outcomes = await publishing; } catch (error) { if (!this.#current(epoch)) throw error; }
+    }
+    this.#trackChat(tradeId, messageId, recipientWrap, outcomes);
+    if (this.#trades.get(tradeId) === trade) { trade.lane.reload = true; await this.#within(this.#pumpChat(trade), CHAT.showMs); this.#guard(epoch); }
+    if (!outcomes.some(outcome => outcome.status === 'accepted')) fail('CHAT_DELIVERY_UNKNOWN');
+  }
+  #unknownOutcome(event: NostrEvent): readonly PublishResult[] {
+    return [Object.freeze({ eventId: event.id, relayId: LOCALNET_RELAY_ENDPOINT.endpointId, status: 'unknown' as const })];
+  }
+  /** Chat publishes on the session, not on `#operation`: a wallet change does not concern a chat message. Locking closes the pool. */
+  async #publishChat(event: NostrEvent): Promise<readonly PublishResult[]> {
+    const epoch = this.#epoch, pool = this.#pool!;
+    const run = (async () => {
+      await pool.publishSlot(); this.#guard(epoch);
+      const published = await pool.publish(event); this.#guard(epoch);
+      return published.ok ? published.value : this.#unknownOutcome(event);
+    })();
+    const done = run.then(() => undefined, () => undefined);
+    this.#chatPublishing = done;
+    try { return await run; } finally { if (this.#chatPublishing === done) this.#chatPublishing = null; }
+  }
+  #trackChat(tradeId: string, messageId: string, recipientWrap: NostrEvent, outcomes: readonly PublishResult[]): void {
+    const nowMs = this.#now(), ttlMs = MESSAGE_TTL_SECONDS * 1000, expiresAtMs = nowMs + ttlMs;
+    this.#deliveryTracker!.pruneExpired(nowMs);
+    this.#retransmit!.pruneExpired(nowMs);
+    const input = {
+      messageId,
+      signedEventId: recipientWrap.id,
+      relayIds: [LOCALNET_RELAY_ENDPOINT.endpointId],
+      createdAtMs: nowMs,
+      expiresAtMs,
+      initialStatus: 'pending' as const,
+    };
+    let tracked = this.#deliveryTracker!.registerMessage(input);
+    if (!tracked.ok && this.#evictAcceptedChatSlot(nowMs)) tracked = this.#deliveryTracker!.registerMessage(input);
+    if (!tracked.ok) return;
+    this.#deliveryTracker!.recordBatchOutcomes(messageId, recipientWrap.id, this.#toTrackerOutcomes(outcomes), nowMs);
+    if (!outcomes.some(outcome => outcome.status === 'accepted')) {
+      this.#retransmit!.register({
+        event: recipientWrap,
+        category: 'chat-wrap',
         relayIds: [LOCALNET_RELAY_ENDPOINT.endpointId],
-        createdAtMs: nowMs,
-        expiresAtMs,
-        initialStatus: 'pending' as const,
-      };
-      let tracked = this.#deliveryTracker!.registerMessage(registerInput);
-      if (!tracked.ok && this.#evictAcceptedChatSlot(nowMs)) {
-        tracked = this.#deliveryTracker!.registerMessage(registerInput);
-      }
-      if (tracked.ok) {
-        this.#deliveryTracker!.recordBatchOutcomes(
-          messageId,
-          sent.recipientWrap.id,
-          this.#toTrackerOutcomes(outcomes),
-          nowMs,
-        );
-        if (!delivered) {
-          this.#retransmit!.register({
-            event: sent.recipientWrap,
-            category: 'chat-wrap',
-            relayIds: [LOCALNET_RELAY_ENDPOINT.endpointId],
-            registeredAtMs: nowMs,
-            ttlMs,
-            initialOutcomes: outcomes,
-          });
-        }
-        this.#chatDelivery.set(messageId, { tradeId, messageId, eventId: sent.recipientWrap.id, expiresAtSeconds: Math.floor(expiresAtMs / 1000) });
-        if (this.#chatDelivery.size > 256) {
-          const oldestKey = this.#chatDelivery.keys().next().value!;
-          const oldest = this.#chatDelivery.get(oldestKey);
-          this.#chatDelivery.delete(oldestKey);
-          if (oldest) this.#retransmit?.remove(oldest.eventId);
-          this.#deliveryTracker?.remove(oldestKey);
-        }
-      }
-      await this.#refresh();
-      if (!delivered) fail('CHAT_DELIVERY_UNKNOWN');
-    } finally { bytes.fill(0); }
+        registeredAtMs: nowMs,
+        ttlMs,
+        initialOutcomes: outcomes,
+      });
+    }
+    this.#chatDelivery.set(messageId, { tradeId, messageId, eventId: recipientWrap.id, expiresAtSeconds: Math.floor(expiresAtMs / 1000) });
+    if (this.#chatDelivery.size > 256) {
+      const oldestKey = this.#chatDelivery.keys().next().value!;
+      const oldest = this.#chatDelivery.get(oldestKey);
+      this.#chatDelivery.delete(oldestKey);
+      if (oldest) this.#retransmit?.remove(oldest.eventId);
+      this.#deliveryTracker?.remove(oldestKey);
+    }
   }
   async #retryChat({ tradeId, messageId }: Extract<LocalnetCommand, { type: 'chat.retry' }>): Promise<void> {
     if (this.#review) fail('REVIEW_PENDING');
@@ -2122,8 +2404,7 @@ export class LocalnetController {
       manualTrigger: true,
       nowMs,
       expectedEventId: tracked.eventId,
-      signal: this.#operation.signal,
-      publish: async (immutableEvent: NostrEvent) => this.#publishWithOutcomes(immutableEvent),
+      publish: async (immutableEvent: NostrEvent) => this.#publishChat(immutableEvent),
     });
     this.#guard(epoch);
     const observedAtMs = Math.max(nowMs, this.#now());
@@ -2164,17 +2445,19 @@ export class LocalnetController {
     }
   }
   async #drain(): Promise<void> {
-    if (this.#busy || this.#draining || !this.#inbox.length || !this.#current()) return;
+    if (this.#busy || this.#draining || this.#appending || this.#journalOps || this.#journalWaiting || !this.#inbox.length || !this.#current()) return;
     this.#draining = true; const epoch = this.#epoch;
     try {
       this.#emit();
-      while (this.#inbox.length && this.#current(epoch)) {
+      while (this.#inbox.length && this.#current(epoch) && !this.#busy && !this.#journalWaiting) {
         const event = this.#inbox.shift()!; this.#receiving = event.id;
         const result = await this.#exchange!.receive(event, this.#secret!); this.#guard(epoch);
         if (!result.ok && RETRYABLE.includes(result.code)) {
           if (result.reason === 'stale-block') this.#error = 'STALE_BLOCK';
           this.#keep(event, result.code); this.#emit(); continue;
         }
+        // Chat leaves the protocol queue here: its lane settles the wrap, however long that takes.
+        if (!result.ok && result.code !== 'DUPLICATE' && !OFFER_REFUSALS.includes(result.code) && await this.#routeChat(event)) continue;
         // While an earlier message is outstanding, leave a dependent one to the replay instead of finishing it.
         if (result.ok || !ORDER_DEPENDENT.includes(result.code) || !this.#kept.size && !this.#missed) this.#settle(event.id);
         if (result.ok && !('own' in result.value)) {
@@ -2192,20 +2475,13 @@ export class LocalnetController {
           if (trade) await this.#observe(trade);
         } else if (!result.ok && result.code !== 'DUPLICATE') {
           if (OFFER_REFUSALS.includes(result.code)) await this.#noteRefusedOffer(event, result.code as LocalnetOfferRefusal);
-          for (const trade of this.#trades.values()) {
-            const received = await trade.chat.receive(event, this.#secret!, this.#operation.signal); this.#guard(epoch);
-            if (received.ok) {
-              const history = value(await trade.chat.list(this.#secret!, this.#operation.signal)); this.#guard(epoch);
-              trade.messages = history.messages.map(item => ({ id: item.message.messageId, direction: item.direction, text: item.message.body, createdAt: item.message.createdAt })); break;
-            }
-          }
         }
         this.#emit();
       }
     } catch (error) { if (this.#current(epoch)) { this.#error = error instanceof LocalnetFailure ? error.code : 'UNAVAILABLE'; this.#emit(); } }
     finally {
-      this.#draining = false; this.#receiving = null; this.#emit();
-      if (this.#wraps && this.#current(epoch) && (this.#kept.size || this.#missed)) this.#resync(this.#wraps);
+      this.#draining = false; this.#receiving = null; this.#emit(); this.#wake();
+      if (this.#wraps && this.#current(epoch) && (this.#kept.size || this.#missed || this.#chatMissed)) this.#resync(this.#wraps);
     }
   }
 }

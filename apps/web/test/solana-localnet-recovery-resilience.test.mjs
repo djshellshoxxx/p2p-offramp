@@ -346,7 +346,7 @@ test('8 mismatched recovery records and 8 mismatched proposals from prior valida
   assert.deepEqual(refused.snapshot.tradeCapacity, { used: 8, limit: 8 });
 });
 
-test('mismatched records above MAX_MISMATCHED_RECORDS (32) are bounded cleanly on unlock while active records still load', async t => {
+test('mismatched records above MAX_MISMATCHED_RECORDS (32) stay visible and exportable on unlock while active records still load', async t => {
   const env = setupClient();
   const data = store();
   const option = configOption(network => {
@@ -378,6 +378,10 @@ test('mismatched records above MAX_MISMATCHED_RECORDS (32) are bounded cleanly o
   assert.equal(active.bindingStatus, 'available');
   assert.equal(active.state, 'funded');
   const mismatched = unlocked.snapshot.trades.filter(tr => tr.bindingStatus === 'configuration-mismatch');
-  assert.equal(mismatched.length, 32, 'mismatched retained entries are capped at MAX_MISMATCHED_RECORDS (32)');
+  // The bound refuses new records. It must not hide saved ones, whose public recovery file could then not be exported.
+  assert.equal(mismatched.length, 34); assert.deepEqual(unlocked.snapshot.readOnlyRecords, { used: 34, limit: 32 });
+  for (const { id } of mismatched) success(await controller.dispatch({ type: 'recovery.export', tradeId: id }));
+  const another = { format: PROPOSAL_FORMAT, terms: { ...env.terms, sellerNonce: shaHex(utf8.encode('one-more')) } };
+  assert.equal((await controller.dispatch({ type: 'funding.proposal.import', text: JSON.stringify(another) })).code, 'LIMIT_EXCEEDED');
 });
 

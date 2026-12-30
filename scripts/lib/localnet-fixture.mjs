@@ -32,6 +32,14 @@ function typedData(data) {
   return { ...data, domain: { ...data.domain, chainId: BigInt(data.domain.chainId) }, message };
 }
 
+/** `forge create --json` can print provider log lines around its one flat result object. Accept exactly one such object. */
+function deployedAddress(stdout) {
+  const results = stdout.match(/\{[^{}]*"deployedTo"[^{}]*\}/g) ?? [];
+  assert.equal(results.length, 1, 'forge create prints one deployment result');
+  const address = JSON.parse(results[0]).deployedTo;
+  assert.match(address, /^0x[0-9a-fA-F]{40}$/);
+  return address.toLowerCase();
+}
 export async function startLocalnetFixture({ erc20 = false } = {}) {
   assert.equal(typeof erc20, 'boolean');
   const foundry = process.env.FOUNDRY_BIN ?? `${homedir()}/.foundry/bin`;
@@ -67,13 +75,13 @@ export async function startLocalnetFixture({ erc20 = false } = {}) {
     if (erc20) {
       const deployedToken = await run('forge', ['create', 'test/mocks/Mocks.sol:MockERC20', '--rpc-url', url, '--private-key', KEYS[0], '--broadcast', '--json', '--constructor-args', 'Local Test Token', 'LTT'],
         { cwd: contracts, env: forgeEnv(env, { FOUNDRY_OFFLINE: 'true' }), timeout: 30_000, maxBuffer: 1 << 20 });
-      token = JSON.parse(deployedToken.stdout.slice(deployedToken.stdout.indexOf('{'))).deployedTo.toLowerCase();
+      token = deployedAddress(deployedToken.stdout);
       await run('cast', ['send', '--rpc-url', url, '--private-key', KEYS[0], token, 'mint(address,uint256)', accounts[0], '1000000000000000000000000'],
         { env: forgeEnv(env), timeout: 30_000, maxBuffer: 1 << 20 });
     }
     const deployed = await run('forge', ['create', 'src/BasicEscrow.sol:BasicEscrow', '--rpc-url', url, '--private-key', KEYS[0], '--broadcast', '--json', '--constructor-args', token === null ? '[]' : `[${token}]`],
       { cwd: contracts, env: forgeEnv(env, { FOUNDRY_OFFLINE: 'true' }), timeout: 30_000, maxBuffer: 1 << 20 });
-    const escrow = JSON.parse(deployed.stdout.slice(deployed.stdout.indexOf('{'))).deployedTo.toLowerCase();
+    const escrow = deployedAddress(deployed.stdout);
     const mine = async (count = 6) => { await rpc('anvil_mine', [`0x${count.toString(16)}`]); return Number(BigInt((await rpc('eth_getBlockByNumber', ['latest', false])).timestamp)); };
     await mine();
     const registry = JSON.parse(await readFile(new URL('../../packages/domain/test/fixtures/local-evm-scenario/registry.json', import.meta.url)));

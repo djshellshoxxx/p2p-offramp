@@ -61,3 +61,35 @@ test('publishSlot is false when the only relay is banned, because a publish woul
     assert.equal(await s.pool.publishSlot(), false);
   } finally { s.done(); }
 });
+
+test('awaitPublishSlot names why no slot is free, and publishSlot stays its boolean', async () => {
+  const banned = setup();
+  try {
+    assert.deepEqual(await banned.pool.awaitPublishSlot(), { free: true });
+    await published(banned); banned.sockets[1].onclose({}); await setImmediate();
+    banned.sockets[0].onmessage({ data: 'x'.repeat(300_000) });
+    const refused = await banned.pool.awaitPublishSlot();
+    assert.deepEqual(refused, { free: false, reason: 'RELAY_BANNED' }); assert.equal(Object.isFrozen(refused), true);
+    assert.equal(await banned.pool.publishSlot(), false); assert.equal(banned.sockets.length, 2, 'asking opens nothing');
+    assert.deepEqual(await banned.pool.awaitPublishSlot(AbortSignal.abort()), { free: false, reason: 'CANCELLED' });
+  } finally { banned.done(); }
+  assert.deepEqual(await banned.pool.awaitPublishSlot(), { free: false, reason: 'CLOSED' });
+
+  const busy = setup({ ...FAST, publishTimeoutMs: 40 });
+  try {
+    await published(busy);
+    assert.deepEqual(await busy.pool.awaitPublishSlot(), { free: false, reason: 'TIMEOUT' });
+    const controller = new AbortController(), waiting = busy.pool.awaitPublishSlot(controller.signal);
+    controller.abort(); assert.deepEqual(await waiting, { free: false, reason: 'CANCELLED' });
+    // The relay is banned while the caller waits and no socket reports its close: the ban is the reason, not the clock.
+    const pending = busy.pool.awaitPublishSlot(); busy.sockets[0].onmessage({ data: 'x'.repeat(300_000) });
+    assert.deepEqual(await pending, { free: false, reason: 'RELAY_BANNED' });
+  } finally { busy.done(); }
+});
+
+test('awaitPublishSlot tells an empty relay list from a banned relay', async () => {
+  const { broker } = makeBroker();
+  const pool = createRelayPool({ broker, relays: [], verifier: sellerCrypto, nowSeconds: () => NOW, timing: FAST });
+  try { assert.deepEqual(await pool.awaitPublishSlot(), { free: false, reason: 'NO_RELAY' }); assert.equal(await pool.publishSlot(), false); }
+  finally { pool.close(); broker.dispose(); }
+});

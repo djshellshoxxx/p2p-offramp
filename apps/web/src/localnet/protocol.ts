@@ -133,8 +133,12 @@ export interface LocalnetTradeView {
   readonly chainLagSeconds: number | null;
   readonly intents: readonly { readonly id: string; readonly action: string; readonly state: string; readonly hash: string | null;
     readonly canRecoverApproval?: boolean;
-    /** Display only, for a send without a hash: the block that ends its hold, and the latest block at the last refresh. */
+    /** `state` reads as final but was not verified natively in this session. Never display or count it as settled. */
+    readonly unsettled?: true;
+    /** Display only, for a send without a hash or an unverified cancellation: the block that ends its hold, and the latest block at the last refresh. */
     readonly holdUntilBlock?: string; readonly latestBlock?: string | null }[];
+  /** A transaction record of this trade could not be checked at the last refresh. Its actions stay closed; other trades are unaffected. */
+  readonly recoveryUnresolved?: true;
   readonly chatUnavailable: boolean;
   /** The saved history holds its maximum, so further messages in either direction are refused. */
   readonly chatRefusal: 'CHAT_HISTORY_FULL' | null;
@@ -167,6 +171,8 @@ export interface LocalnetSnapshot {
   readonly version: 1; readonly phase: 'locked' | 'ready' | 'working'; readonly profileIds: readonly string[];
   /** Public inventory information survives a lock even if the opening request was cancelled. */
   readonly restoredProfileId?: string; readonly restoreUncertain?: boolean;
+  /** Only received peer messages are being applied. Commands that leave a trade or read the chain are still accepted. */
+  readonly receiving?: true;
   readonly profileId: string | null; readonly publicKey: string | null;
   readonly wallet: { readonly account: string; readonly chainId: '31337' } | null;
   readonly relay: string; readonly ads: readonly LocalnetAdView[]; readonly sessions: readonly LocalnetSessionView[];

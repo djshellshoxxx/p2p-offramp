@@ -15,6 +15,7 @@ const TABLE = {
   REVIEW_EXPIRED: ['action', [/expired/i, /prepare a new review/i]],
   TIMEOUT: ['action', [/timed out/i, /refresh/i]],
   BUSY: ['action', [/still running/i, /try again/i]],
+  NONCE_HELD: ['action', [/no new one was prepared/i, /profile stays open/i, /hold note/i, /blocks/i, /refresh/i]],
   WALLET_REQUIRED: ['action', [/connect your wallet/i]],
   PEER_REACCEPTANCE_REQUIRED: ['action', [/peer/i, /Recheck and resume saved trade/, /new negotiation/i]],
   TOKEN_ALLOWANCE_REQUIRED: ['action', [/allowance/i, /finalize/i, /review funding/i]],

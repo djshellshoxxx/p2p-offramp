@@ -116,6 +116,17 @@ test('watch-only never cancels the profile\'s own unsigned intent; only the wall
   assert.deepEqual(states(reopened.snapshot.trades[0].intents), ['payout:cancelled', 'release:finalized']);
 });
 
+test('watch-only never offers or performs an archive, and only it lists the open exits', async t => {
+  const f = await fixture(t); f.env.cluster.setEscrow({ state: 1, paid: 1 });
+  const command = { type: 'recovery.archive', tradeId: f.recovery.termsHash, confirmed: true };
+  const [wallet] = success(await f.importRecovery()).snapshot.trades;
+  assert.equal(wallet.canArchive, true); assert.equal(wallet.exits, undefined);
+  f.controller.dispose(); const row = rows(f), w = watch(t, f);
+  const [seen] = success(await w.send({ type: 'profile.unlock', profileId: f.id, passphrase: PASS })).snapshot.trades;
+  assert.equal(seen.paidOut, true); assert.equal(seen.canArchive, false); assert.equal(seen.exits.length, 3);
+  assert.equal((await w.send(command)).code, 'WALLET_REQUIRED'); assert.deepEqual(rows(f), row);
+});
+
 test('after expiry a restored unsigned intent is recorded as dropped while this profile\'s own stays prepared', async t => {
   const f = await history(t, 'prepared'), bytes = success(await f.controller.dispatch({ type: 'backup.export' })).backupBytes;
   f.controller.dispose(); const before = external(f), w = watch(t, f);
@@ -238,12 +249,13 @@ test('the watch-only document posts only allowed commands and redacts authority 
   const opening = client.request({ type: 'profile.unlock', profileId: PROFILE, passphrase: 'controlled' });
   const exits = [{ exit: 'release', roles: ['seller'], open: true, reason: 'open' }];
   const snapshot = { version: 1, phase: 'ready', profileIds: [PROFILE], profileId: PROFILE, wallet: hostile, review: { id: REVIEW },
-    migrationReview: { id: REVIEW }, proposals: [{ ...proposalView, walletConnected: true }], tradeCapacity: { used: 1, limit: 8 }, error: null,
-    trades: [{ id: TRADE, manualRiskAcknowledged: true, exits, canRelease: true, canRefund: true, canPayout: true, intents: [{ id: 'x', canRebuild: true }] }] };
+    migrationReview: { id: REVIEW }, proposals: [{ ...proposalView, walletConnected: true, canArchive: true }], tradeCapacity: { used: 1, limit: 8 }, error: null,
+    trades: [{ id: TRADE, manualRiskAcknowledged: true, exits, canRelease: true, canRefund: true, canPayout: true, canArchive: true, intents: [{ id: 'x', canRebuild: true }] }] };
   worker.emit({ kind: 'result', id: worker.posted.at(-1).id, result: { ok: true, snapshot } });
   const view = success(await opening).snapshot;
   assert.equal(view.wallet, null); assert.equal(view.review, null); assert.equal(view.migrationReview, null);
   assert.equal(view.proposals[0].walletConnected, false); assert.deepEqual(view.trades[0].exits, exits);
+  assert.equal(view.proposals[0].canArchive || view.trades[0].canArchive, false);
   assert.equal(view.trades[0].canRelease || view.trades[0].canRefund || view.trades[0].canPayout || view.trades[0].intents[0].canRebuild, false);
   const posted = worker.posted.length;
   for (const command of refusedCommands()) assert.equal((await client.request(command)).code, 'WALLET_REQUIRED', command.type);
@@ -398,6 +410,12 @@ test('watch-only ignores a review, balance check or journal upgrade claimed by a
   assert.doesNotMatch(words(root), /Seller balance check|Review this exact transaction|Upgrade this journal|seconds left/);
   assert.deepEqual(nodes(root, n => n.type === 'button').map(words).filter(label => SIGNING_LABELS.test(label)), []);
   assert.equal(ui.button('Refresh finalized state').props.disabled, false, 'a claimed upgrade cannot block reading');
+});
+test('watch-only shows no archive control even when a snapshot claims one', async t => {
+  const claimed = [{ canArchive: true }, { trade: { ...FUNDED, state: 'released', paidOut: true, canArchive: true } }];
+  const archives = ui => [...byTestId(ui, 'archive-proposal'), ...byTestId(ui, 'archive-trade')].length;
+  assert.equal(archives(await mounted(t, claimed[0], claimed[1])), 2, 'the wallet view has both');
+  assert.equal(archives(await mounted(t, claimed[0], { ...claimed[1], watchOnly: true })), 0);
 });
 test('watch-only session notes describe the lock without telling the person to reconnect a wallet', async t => {
   const ui = await mounted(t, {}, { watchOnly: true });

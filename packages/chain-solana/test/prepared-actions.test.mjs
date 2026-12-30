@@ -257,6 +257,34 @@ test('cancellation during a physical prompt retains the serial slot until that p
   assert.equal(sends(env), 0);
 });
 
+// A sign-only wallet must not broadcast. One that does anyway after a local cancel cannot cause a second effect here.
+for (const [action, state, before] of [['release', 1], ['refund', 2], ['payout', 1, 1], ['fund', 0]]) {
+  test(`a ${action} broadcast by the wallet itself after a cancellation is never repeated`, async t => {
+    const entered = deferred(), held = deferred();
+    const env = setupClient('native', { clusterOptions: { absent: action === 'fund' }, wallet: {
+      output: async wire => { entered.resolve(); await held.promise; return [{ signedTransaction: wire }]; },
+    } });
+    t.after(() => env.client.dispose());
+    if (before) env.cluster.setEscrow({ state: before });
+    if (action === 'refund') env.cluster.advance(1, Number(env.terms.escrowExpirySeconds) - env.cluster.time);
+    const session = await connected(env, 'seller');
+    const prepare = () => action === 'fund' ? env.client.prepareFunding(env.trade, session)
+      : env.client.prepare(env.trade, session, action);
+    const handle = ok(await prepare()), confirmed = env.client.confirm(handle, session);
+    await entered.promise;
+    const cancelled = env.client.cancel(handle);
+    held.resolve();
+    error(await confirmed, 'CANCELLED'); ok(await cancelled);
+    assert.deepEqual([recordOf(env).state, recordOf(env).signature, sends(env)], ['cancelled', null, 0]);
+    env.cluster.advance(2);
+    env.cluster.setEscrow({ state, paid: action === 'payout' ? 1 : 0 });
+    ok(await env.client.recover(env.trade));
+    assert.equal((await prepare()).ok, false, 'the finalized effect closes the action');
+    assert.equal(env.journalFake.records(env.binding).length, 1);
+    assert.deepEqual([env.walletFake.calls.sign.length, sends(env)], [1, 0]);
+  });
+}
+
 test('a late wallet approval is rechecked for expiry, finalized state, and profile before marking', async t => {
   for (const [name, mutate, code] of [
     ['blockhash expiry', env => env.cluster.advance(151), 'EXPIRED'],

@@ -18,6 +18,8 @@ export interface SolanaJournalRecoveryHint {
 }
 interface Inspected {
   readonly hint: SolanaJournalRecoveryHint; readonly updatedAt: number; readonly open: boolean;
+  /** The write-once marker itself, or null. It stays inside this package's projections. */
+  readonly sendMarkedAt: number | null;
   readonly originProfileId: string; readonly replacementOf: string | null;
 }
 interface ReservationRef { readonly generation: number; readonly originProfileId: string; readonly intentId: string }
@@ -151,7 +153,7 @@ function inspect(input: unknown, binding: TradeBinding): Inspected {
   if (!valid) return invalid();
   checkMessage(raw.message, account, blockhash);
   return { hint: Object.freeze({ intentId, binding, account, action, storedState: state,
-    chainReference: signature, nonce: null }), updatedAt, originProfileId: raw.originProfileId, replacementOf,
+    chainReference: signature, nonce: null }), updatedAt, originProfileId: raw.originProfileId, replacementOf, sendMarkedAt: marker,
   open: !['finalized', 'failed', 'dropped', 'cancelled'].includes(state) };
 }
 

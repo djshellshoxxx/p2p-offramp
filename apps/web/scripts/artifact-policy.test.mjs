@@ -18,7 +18,7 @@ async function syntheticBuild(t, payload, payloadPath = 'assets/payload.bin') {
   await mkdir(join(directory, 'assets'));
   const [policy, header] = ['meta', 'header'].map(delivery => buildOfflineContentPolicy({ version: 1, releaseId: 'local-development', delivery }));
   const files = {
-    'index.html': `<!doctype html><meta http-equiv="Content-Security-Policy" content="${policy.csp}"><script type="module" src="./assets/main.js"></script>`,
+    'index.html': `<!doctype html><meta http-equiv="Content-Security-Policy" content="${policy.csp}"><meta name="referrer" content="no-referrer"><script type="module" src="./assets/main.js"></script>`,
     'content-policy.json': JSON.stringify({ ...policy, releaseAcceptance: false, ReleaseEnabled: 0 }),
     '_headers': '/*\n' + Object.entries(header.headers).map(([name, value]) => `  ${name}: ${value}\n`).join(''),
     'assets/main.js': 'export const fixture = true;\n',

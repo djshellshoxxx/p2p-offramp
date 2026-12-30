@@ -19,6 +19,10 @@ import { WATCH_ONLY_COMMANDS } from './protocol.ts';
 
 const RECORD_FORMAT = 'p2p-offramp/solana-local-recovery/v1';
 const MAX_TRADES = 8, REVIEW_MS = 30000, IDLE_MS = 300000;
+/**
+ * Records this configuration cannot use are read-only and cannot be archived, so they take none of the MAX_TRADES slots.
+ * At this bound new records are refused. Saved ones are never hidden or dropped, and unlock never fails for it.
+ */
 const MAX_MISMATCHED_RECORDS = 32;
 const hex = (bytes: Uint8Array): string => Array.from(bytes, x => x.toString(16).padStart(2, '0')).join('');
 const randomId = () => hex(crypto.getRandomValues(new Uint8Array(16)));
@@ -332,9 +336,15 @@ export class SolanaRecoveryController {
       reservations: reservations(proposal.value.proposal.terms, proposal.bound?.escrow.address ?? null),
     }))];
   }
+  /** One binding counts once. It is read-only only while no record of it is usable with the active configuration. */
+  #usage(inventory = this.#inventory()): { readonly active: ReadonlySet<string>; readonly readOnly: ReadonlySet<string> } {
+    const active = new Set(inventory.filter(item => item.active).map(item => item.identity));
+    return { active, readOnly: new Set(inventory.map(item => item.identity).filter(identity => !active.has(identity))) };
+  }
   #capacity(binding: TradeBinding): void {
-    const identities = new Set(this.#inventory().filter(item => item.active).map(item => item.identity));
-    if (!identities.has(bindingId(binding)) && identities.size >= MAX_TRADES) fail('LIMIT_EXCEEDED');
+    const { active, readOnly } = this.#usage(), identity = bindingId(binding);
+    if (active.has(identity)) return;
+    if (active.size >= MAX_TRADES || !readOnly.has(identity) && readOnly.size >= MAX_MISMATCHED_RECORDS) fail('LIMIT_EXCEEDED');
   }
   #retainedProposal(record: PrivateRecordV1, data: SolanaFundingProposalRecord): Proposal {
     const config = this.#config, network = config.network, deployment = network.deployments[0]!, pins = data.configuration;
@@ -353,26 +363,7 @@ export class SolanaRecoveryController {
   snapshot(): SolanaSnapshot {
     const open = this.#current(), wallet = this.#wallet, migration = open ? this.#currentMigration() : null;
     const allowArchive = !this.#options.watchOnly && !this.#review && !migration;
-    const shownMismatched = new Set<string>(), totalMismatched = new Set<string>();
-    if (open) {
-      // Prioritize funded recovery trades ahead of unfunded proposals within the 32-record display projection cap.
-      for (const trade of this.#trades.values()) {
-        if (trade.bound !== null && trade.bindingStatus === 'available') continue;
-        const identity = bindingId(trade.binding);
-        totalMismatched.add(identity);
-        if (shownMismatched.size < MAX_MISMATCHED_RECORDS) shownMismatched.add(identity);
-      }
-      for (const proposal of this.#proposals.values()) {
-        if (proposal.bound !== null && proposal.bindingStatus === 'available') continue;
-        const identity = bindingId(proposal.value.binding);
-        totalMismatched.add(identity);
-        if (!shownMismatched.has(identity) && shownMismatched.size < MAX_MISMATCHED_RECORDS) shownMismatched.add(identity);
-      }
-    }
-    const omittedMismatchedCount = totalMismatched.size - shownMismatched.size;
-    const trades: SolanaTradeView[] = open ? [...this.#trades.values()]
-      .filter(trade => (trade.bound !== null && trade.bindingStatus === 'available') || shownMismatched.has(bindingId(trade.binding)))
-      .map(trade => {
+    const trades: SolanaTradeView[] = open ? [...this.#trades.values()].map(trade => {
       const d = trade.document, s = trade.bound ? trade.snapshot : null;
       const fresh = trade.bound !== null && s !== null && this.#now() >= trade.observedAt && this.#now() - trade.observedAt < 60000;
       const exits = fresh && trade.bound ? recoveryExits(d, trade.bound, s!, this.#config.margins) : null;
@@ -416,10 +407,9 @@ export class SolanaRecoveryController {
     for (const item of inventory) for (const key of item.reservations) {
       const identities = groups.get(key) ?? new Set<string>(); identities.add(item.identity); groups.set(key, identities);
     }
+    const usage = this.#usage(inventory);
     const recovered = new Set(open ? [...this.#trades.values()].map(trade => bindingId(trade.binding)) : []);
-    const proposals: SolanaFundingProposalView[] = open ? [...this.#proposals.values()]
-      .filter(proposal => (proposal.bound !== null && proposal.bindingStatus === 'available') || shownMismatched.has(bindingId(proposal.value.binding)))
-      .map(proposal => {
+    const proposals: SolanaFundingProposalView[] = open ? [...this.#proposals.values()].map(proposal => {
       const data = proposal.value, escrow = proposal.bound?.escrow.address ?? null;
       const observation = this.#paired(proposal) ?? proposal.observation, read = observation.snapshot;
       const fresh = read !== null && this.#now() >= observation.observedAt && this.#now() - observation.observedAt < 60000;
@@ -446,10 +436,10 @@ export class SolanaRecoveryController {
     return { version: 1, phase: this.#busy ? 'working' : !open ? 'locked' : 'ready', profileIds: this.#profiles,
       ...(this.#restoredProfileId ? { restoredProfileId: this.#restoredProfileId } : {}),
       ...(this.#restoreUncertain ? { restoreUncertain: true as const } : {}),
-      ...(omittedMismatchedCount > 0 ? { omittedMismatchedCount } : {}),
       profileId: open ? this.#session!.profileId : null, wallet: open && wallet ? { address: wallet.address, tradeId: wallet.tradeId } : null,
       migrationReview: migration?.public ?? null,
-      trades, proposals, tradeCapacity: { used: new Set(inventory.filter(item => item.active).map(item => item.identity)).size, limit: MAX_TRADES }, review: open ? this.#review?.public ?? null : null, error: this.#error };
+      trades, proposals, tradeCapacity: { used: usage.active.size, limit: MAX_TRADES },
+      ...(usage.readOnly.size ? { readOnlyRecords: { used: usage.readOnly.size, limit: MAX_MISMATCHED_RECORDS } } : {}), review: open ? this.#review?.public ?? null : null, error: this.#error };
   }
   #compatibleDocument(document: SolanaRecoveryDocument): boolean {
     const network = this.#config.network, deployment = network.deployments[0]!;
@@ -473,14 +463,14 @@ export class SolanaRecoveryController {
     this.#journal = new SolanaVaultJournal(this.#vault, session);
     const records = value(await this.#vault.list(session.sessionId, 'trade')); this.#guard(epoch);
     const trades = new Map<string, Trade>(), proposals = new Map<string, Proposal>();
-    const proposalBindings = new Set<string>();
+    const proposalBindings = new Set<string>(), seenProposalIds = new Set<string>(), seenTradeHashes = new Set<string>();
     for (const record of records) {
       const raw = parseStrictJsonBytes(decodeBase64url(record.payload, 1, 16384), 16384) as Record<string, unknown>;
       if (raw?.format === SOLANA_FUNDING_PROPOSAL_RECORD_FORMAT) {
         const data = await decodeSolanaFundingProposalRecord(record); this.#guard(epoch);
         const identity = bindingId(data.binding);
-        if (proposalBindings.has(identity) || proposals.has(record.id)) fail('INTEGRITY_FAILURE');
-        proposalBindings.add(identity);
+        if (proposalBindings.has(identity) || seenProposalIds.has(record.id)) fail('INTEGRITY_FAILURE');
+        proposalBindings.add(identity); seenProposalIds.add(record.id);
         proposals.set(record.id, this.#retainedProposal(record, data)); continue;
       }
       if (!raw || raw.format !== RECORD_FORMAT) continue;

@@ -52,6 +52,7 @@ const reviewRegion = owner => owner.page.getByRole('region', { name: 'Wallet act
 
 async function createProfile(owner) {
   await owner.page.getByLabel('New profile passphrase', { exact: true }).fill(owner.passphrase);
+  await owner.page.getByLabel('Confirm new passphrase', { exact: true }).fill(owner.passphrase);
   await owner.page.getByRole('button', { name: 'Create profile', exact: true }).click();
   await owner.page.locator('[data-private="localnet-profile"]').waitFor();
   await idle(owner);
@@ -180,8 +181,10 @@ try {
   await chain.mine();
   await refresh(seller);
   await waitState(seller, t2, 'funded');
-  const refundDeadline = await trade(seller, t2).locator('dt').filter({ hasText: 'Refund deadline' })
-    .evaluate(el => el.nextElementSibling.textContent.split(' ')[0]);
+  const deadlineTerm = trade(seller, t2).locator('dt').filter({ hasText: /^Refund deadline$/ });
+  assert.equal(await deadlineTerm.count(), 1, 'the canonical refund deadline appears once in the trade');
+  const refundDeadline = /^([1-9][0-9]*)\s+Unix seconds$/.exec(await deadlineTerm.evaluate(el => el.nextElementSibling?.textContent?.trim() ?? ''))?.[1];
+  assert.ok(refundDeadline && Number.isSafeInteger(Number(refundDeadline)), 'the refund deadline is canonical Unix seconds');
 
   // Journey 3: Prepare third trade BEFORE advancing clock, simulate lost wallet response (BROADCAST_UNKNOWN),
   // export encrypted backup, HARD-STOP THE RELAY, restore into clean profile, and release with ZERO comms!

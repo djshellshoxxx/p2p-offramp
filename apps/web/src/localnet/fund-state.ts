@@ -194,7 +194,7 @@ export function classifyLocalnetFundState(
     );
   }
 
-  const unresolvedIntents = trade.intents.filter(intent => !RESOLVED_INTENTS.has(intent.state));
+  const unresolvedIntents = trade.intents.filter(intent => !RESOLVED_INTENTS.has(intent.state) || intent.unsettled === true);
   const uncertainIntents = unresolvedIntents.filter(
     intent => !IN_FLIGHT_INTENTS.has(intent.state) || Boolean(intent.holdUntilBlock),
   );
@@ -206,7 +206,7 @@ export function classifyLocalnetFundState(
   if (uncertainIntents.length > 0) {
     const hasReorg = uncertainIntents.some(intent => intent.state === 'reorged');
     const hasUnknownBroadcast = uncertainIntents.some(
-      intent => intent.state === 'broadcast-unknown' || Boolean(intent.holdUntilBlock),
+      intent => intent.state === 'broadcast-unknown' || Boolean(intent.holdUntilBlock) && intent.unsettled !== true,
     );
     const actions = [...new Set(uncertainIntents.map(intent => intent.action))].join(', ');
     if (hasReorg) {
@@ -223,6 +223,14 @@ export function classifyLocalnetFundState(
         'warning',
         `An earlier ${actions} transaction may have been broadcast with an unknown outcome, so fund movement cannot be ruled out.`,
         'Do not resubmit. Refresh finalized state and inspect your wallet transaction history before acting.',
+      );
+    }
+    if (uncertainIntents.every(intent => intent.unsettled === true)) {
+      return makeView(
+        'unresolved',
+        'warning',
+        `The saved result of an earlier ${actions} transaction is not verified in this session, so fund custody cannot be confirmed from it.`,
+        'Do not start a duplicate transaction. Refresh finalized state. If this stays, wait for more blocks and refresh again.',
       );
     }
     return makeView(

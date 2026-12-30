@@ -5,6 +5,7 @@
  */
 import { parseTradeBinding, parseChainObservation, sameBinding, type TradeBinding, type ChainObservation, type CoreResult } from '../../schemas/index.ts';
 import type { TradeComposition, TradeDiagnosticView } from './trade-composition.ts';
+import { settlementViewOf, type SettlementView } from './trade-status.ts';
 import { createCoreError, createOperationId, normalizeError } from './errors.ts';
 
 export type JourneyStep = 'setup' | 'backup' | 'wallet' | 'discover' | 'terms' | 'funding' |
@@ -36,7 +37,12 @@ interface Common {
    * not a claim that a configured exporter/reader or spending capability exists. */
   readonly recoveryAvailable: true;
 }
-export interface JourneyView extends Common { readonly step: JourneyStep; readonly blockingReason: null; }
+export interface JourneyView extends Common {
+  readonly step: JourneyStep; readonly blockingReason: null;
+  /** Set for `receipt` only: the escrow decision. This composition reads no payout evidence, so delivery is always
+   * `unknown` here. A receipt step never says that the recipient was paid. */
+  readonly settlement: SettlementView | null;
+}
 export type JourneyProjection = Readonly<{ readonly kind: 'resolved'; readonly view: Readonly<JourneyView> }> |
   Readonly<Common & { readonly kind: 'blocked'; readonly step: null; readonly blockingReason: JourneyBlocker }>;
 export interface JourneyProjectionService {
@@ -88,7 +94,8 @@ function project(source: TradeDiagnosticView): JourneyProjection {
   if (!chain) return blocked('journey-prerequisites-unavailable');
   if (chain.finality !== 'finalized') return blocked('finality-required');
   if (chain.state === 'released' || chain.state === 'refunded') {
-    return Object.freeze({ kind: 'resolved', view: Object.freeze({ ...common, step: 'receipt', blockingReason: null }) });
+    return Object.freeze({ kind: 'resolved', view: Object.freeze({ ...common, step: 'receipt', blockingReason: null, settlement: settlementViewOf(chain.state, binding.chain === 'solana'
+        ? { chain: 'solana', payout: 'unknown' } : { chain: 'evm', payout: 'unknown', withdrawal: 'none' }) }) });
   }
   // Finalized funding alone cannot establish matching signed terms, safety
   // buffer, fiat receipt or an allowed release/refund action.
@@ -158,7 +165,7 @@ export function createJourneyProjection({ composition, paymentGuidance }: { read
               else if (gateRead.decision !== 'allow-guidance' || live.decision !== 'allow-guidance') output = blocked(finalProjection, 'payment-guidance-blocked');
               else {
                 const { kind: _kind, step: _step, blockingReason: _reason, ...common } = finalProjection;
-                output = Object.freeze({ kind: 'resolved', view: Object.freeze({ ...common, step: 'payment-coordination', blockingReason: null }) });
+                output = Object.freeze({ kind: 'resolved', view: Object.freeze({ ...common, step: 'payment-coordination', blockingReason: null, settlement: null }) });
               }
             }
           } catch { output = blocked(finalProjection, 'payment-guidance-mismatch'); }

@@ -13,7 +13,7 @@ const MIT = 'Permission is hereby granted, free of charge';
 function offlineFiles(delivery = 'meta') {
   const policy = buildOfflineContentPolicy({ version: 1, releaseId: 'local-development', delivery });
   const header = buildOfflineContentPolicy({ version: 1, releaseId: 'local-development', delivery: 'header' });
-  const meta = delivery === 'meta' ? `<meta http-equiv="Content-Security-Policy" content="${policy.csp}">` : '';
+  const meta = delivery === 'meta' ? `<meta http-equiv="Content-Security-Policy" content="${policy.csp}"><meta name="referrer" content="no-referrer">` : '';
   return {
     'index.html': `<!doctype html><html><head>${meta}<script type="module" src="./assets/index-a.js"></script></head><body></body></html>`,
     'content-policy.json': JSON.stringify({ ...policy, releaseAcceptance: false, ReleaseEnabled: 0 }, null, 2) + '\n',
@@ -227,6 +227,63 @@ test('buildWeb(pages-demo): the emitted public artifact is refused once its offl
     ['index.html', text => text.replace(CDL_HOME_URL, 'https://example.invalid/'), 'ARTIFACT_POLICY: index.html'],
     ['index.html', text => text.replace(CDL_HOME_LINK, () => CDL_HOME_LINK + CDL_HOME_LINK), 'ARTIFACT_POLICY: index.html'],
   ]) await assert.rejects(scanBuild(await weakened(path, rewrite), flags), { message }, `${path} ${message}`);
+});
+
+// FU-22-1: limits of the static scan.
+test('FU-22-1: ReleaseEnabled may appear only as a literal 0, a comparison or a string list entry', async t => {
+  for (const profile of OFFLINE_PROFILES) {
+    const accepted = 'export const a = (t,x) => j(t,[`version`,`ReleaseEnabled`,`connectOrigins`]) || t.ReleaseEnabled!==0 || x["ReleaseEnabled"]===0 || Object.freeze({version:1,ReleaseEnabled:0});\n';
+    assert.equal((await scanBuild(await offlineArtifact(t, profile, { js: accepted }), profile.options)).ReleaseEnabled, 0, profile.name);
+    for (const js of ['(ReleaseEnabled)=>({ReleaseEnabled})', '({v:1,ReleaseEnabled,w:2})', '({ReleaseEnabled(){return 1}})', '({get ReleaseEnabled(){return 1}})',
+      '(y.ReleaseEnabled++)', '(++y.ReleaseEnabled)', '(y["ReleaseEnabled"]++)', 'Object.defineProperty(y,"ReleaseEnabled",{value:1})', 'Reflect.set(y,"ReleaseEnabled",1)',
+      'm.set("ReleaseEnabled",1)', 'Object.fromEntries([["ReleaseEnabled",1]])', 'Object.fromEntries([["a",0],["ReleaseEnabled",1]])', 'Object.fromEntries([...Object.entries(y),["ReleaseEnabled",1]])', 'Object.fromEntries([y,["ReleaseEnabled",1]])', 'm.set(...["ReleaseEnabled",1])',
+      '(y["a","ReleaseEnabled"]=1)', '(y["a","ReleaseEnabled"]++)', '["a","ReleaseEnabled"].forEach(k=>{y[k]=1})', '(y["Release\\Enabled"]=1)', '({Release\\u0045nabled:1})', '({"Release\\x45nabled":1})', '([y.ReleaseEnabled]=[1])'])
+      await assert.rejects(scanBuild(await offlineArtifact(t, profile, { js: `export const bad = ${js};\n` }), profile.options), { message: profile.release }, `${profile.name}: ${js}`);
+  }
+});
+
+test('FU-22-1: nothing in an offline document may override the no-referrer policy', async t => {
+  const meta = '<meta name="referrer" content="no-referrer">';
+  const html = mutate => files => ({ 'index.html': mutate(files['index.html']) });
+  const cases = {
+    'missing referrer meta': html(text => text.replace(meta, '')),
+    'referrer meta inside a comment': html(text => text.replace(meta, `<!-- ${meta} -->`)),
+    'unsafe referrer meta': html(text => text.replace(meta, '<meta name="referrer" content="unsafe-url">')),
+    'second referrer meta': html(text => text.replace('</head>', '<meta name="referrer" content="unsafe-url"></head>')),
+    'referrer meta in other quoting': html(text => text.replace('</head>', "<META NAME=referrer CONTENT='unsafe-url'></head>")),
+    'referrer meta with an encoded name': html(text => text.replace('</head>', '<meta name="referr&#101;r" content="unsafe-url"></head>')),
+    'element referrer override': html(text => text.replace('</body>', '<a href="#/x" referrerpolicy="unsafe-url">x</a></body>')),
+  };
+  for (const profile of OFFLINE_PROFILES) for (const [name, change] of Object.entries(cases))
+    await assert.rejects(scanBuild(await offlineArtifact(t, profile, { change }), profile.options), { message: profile.code }, `${profile.name}: ${name}`);
+  const headerMeta = await offlineArtifact(t, OFFLINE_PROFILES[0], { delivery: 'header', change: files => ({ 'index.html': files['index.html'].replace('<head>', '<head><meta name="referrer" content="unsafe-url">') }) });
+  await assert.rejects(scanBuild(headerMeta), { message: 'OFFLINE_POLICY_MISMATCH' });
+});
+
+test('FU-22-1: active documents, unscanned scripts and host routing files are refused', async t => {
+  for (const profile of OFFLINE_PROFILES) for (const path of ['assets/x.svg', 'x.SVG', 'x.svgz', 'x.xhtml', 'x.xml', 'x.xsl', 'x.htm', 'x.HTML', 'x.mht', 'x.mjs', 'x.cjs', 'x.pdf', '_HEADERS.bak/_headers', '_worker.js',
+    '_redirects', 'assets/_headers', '_routes.json', 'vercel.json', 'netlify.toml', 'staticwebapp.config.json', 'web.config', '.htaccess']) {
+    const dir = await offlineArtifact(t, profile);
+    await mkdir(join(dir, path, '..'), { recursive: true });
+    await writeFile(join(dir, path), '{}');
+    await assert.rejects(scanBuild(dir, profile.options), /ARTIFACT_UNEXPECTED_FILE|OFFLINE_POLICY_MISMATCH|PUBLIC_DEMO_POLICY_MISMATCH|ARTIFACT_POLICY/, `${profile.name}: ${path}`);
+  }
+});
+
+test('FU-22-1: duplicate JSON keys in release statements are refused', async t => {
+  for (const profile of OFFLINE_PROFILES) {
+    const names = ['content-policy.json', ...(profile.options.publicDemo ? ['public-demo.json'] : [])];
+    for (const name of names) for (const first of ['"ReleaseEnabled":1', '"Release\\u0045nabled":1']) {
+      const dir = await offlineArtifact(t, profile);
+      const text = JSON.stringify(JSON.parse(await readFile(join(dir, name), 'utf8')));
+      await writeFile(join(dir, name), `{${first},${text.slice(1)}`);
+      await assert.rejects(scanBuild(dir, profile.options), { message: `ARTIFACT_DUPLICATE_KEY: ${name}` }, `${profile.name}: ${name} ${first}`);
+    }
+    const nested = await offlineArtifact(t, profile);
+    const text = await readFile(join(nested, 'content-policy.json'), 'utf8');
+    await writeFile(join(nested, 'content-policy.json'), text.replace('"manifest": {', '"manifest": {"releaseId":"v1",'));
+    await assert.rejects(scanBuild(nested, profile.options), { message: 'ARTIFACT_DUPLICATE_KEY: content-policy.json' }, profile.name);
+  }
 });
 
 test('scanBuild records portable paths and refuses unsupported filesystem entries', async t => {

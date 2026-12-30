@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import test from 'node:test';
 import * as importBoundaries from '../check-import-boundaries.mjs';
 const { inspectImportBoundaries } = importBoundaries;
@@ -619,4 +620,75 @@ test('the layer table has one row per package and keeps the lowest layers closed
     assert.ok(Object.isFrozen(allowed), name);
     assert.ok(allowed.every(target => Object.hasOwn(PACKAGE_LAYERS, target) && target !== name), name);
   }
+});
+
+test('FU-24-1: every non-test source under packages/<name>/ is held to the layer table', async () => {
+  const edge = "export * from '../../storage/index.ts';\n", deep = "export * from '../../../storage/index.ts';\n";
+  const root = await layerFixture({
+    ...facades('schemas', 'storage'),
+    'packages/schemas/extra.ts': "export * from '../storage/index.ts';\n",
+    'packages/schemas/worker/job.worker.ts': edge,
+    'packages/schemas/scripts/tool.mjs': edge,
+    'packages/schemas/lib/deep/util.cjs': "require('../../../storage/index.ts');\n",
+    'packages/schemas/worker/test/inner.ts': deep,
+    'packages/schemas/worker/core.ts': 'export const leak = window.name;\n',
+    // Tests and installed dependencies are not production sources.
+    'packages/schemas/test/a.test.mjs': edge,
+    'packages/schemas/tests/b.mjs': edge,
+    'packages/schemas/c.test.ts': "export * from '../storage/index.ts';\n",
+    'packages/schemas/node_modules/dep/index.js': "require('../../../storage/index.ts');\n",
+  });
+  await mkdir(join(root, 'packages/schemas/node_modules/.bin'), { recursive: true });
+  await symlink(join(root, 'packages/schemas/node_modules/dep/index.js'), join(root, 'packages/schemas/node_modules/.bin/dep'));
+  try {
+    const result = await inspectImportBoundaries(root);
+    assert.deepEqual(result.findings.map(finding => `${relative(root, finding.file).split(sep).join('/')} ${finding.code}`).sort(), [
+      'packages/schemas/extra.ts PACKAGE_LAYER_VIOLATION',
+      'packages/schemas/lib/deep/util.cjs PACKAGE_LAYER_VIOLATION',
+      'packages/schemas/scripts/tool.mjs PACKAGE_LAYER_VIOLATION',
+      'packages/schemas/worker/core.ts CORE_BROWSER_GLOBAL',
+      'packages/schemas/worker/job.worker.ts PACKAGE_LAYER_VIOLATION',
+      'packages/schemas/worker/test/inner.ts PACKAGE_LAYER_VIOLATION',
+    ]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('FU-24-1: a script may name its own package directory by URL, and no other directory', async () => {
+  const url = target => `export const at = new URL('${target}', import.meta.url);\n`;
+  const root = await layerFixture({
+    ...facades('schemas', 'storage'),
+    'packages/schemas/scripts/own.mjs': url('../'),
+    'packages/schemas/scripts/other.mjs': url('../../storage/'),
+    'packages/schemas/scripts/repo.mjs': url('../../../'),
+    'packages/schemas/scripts/all.mjs': url('../../'),
+  });
+  try {
+    const result = await inspectImportBoundaries(root);
+    assert.deepEqual([...new Set(result.findings.map(finding => relative(root, finding.file).split(sep).join('/')))].sort(),
+      ['packages/schemas/scripts/all.mjs', 'packages/schemas/scripts/other.mjs', 'packages/schemas/scripts/repo.mjs']);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('FU-24-1: the node_modules skip covers only a real install directory that package sources never reach by path', async () => {
+  const root = await layerFixture({
+    ...facades('schemas', 'storage'),
+    'packages/storage/lib/loader.mjs': "export * from '../node_modules/hidden/index.js';\n",
+    'packages/storage/node_modules/hidden/index.js': "export * from '../../../schemas/src/private.ts';\n",
+  });
+  try {
+    const reached = await inspectImportBoundaries(root);
+    assert.deepEqual(reached.findings.map(finding => `${relative(root, finding.file).split(sep).join('/')} ${finding.code}`),
+      ['packages/storage/lib/loader.mjs PACKAGE_IMPORT_OUTSIDE_BOUNDARY']);
+    // The ignore rule `node_modules/` matches directories only, so a link of that name can be tracked.
+    await symlink(join(root, 'packages/storage'), join(root, 'packages/schemas/node_modules'), 'dir');
+    const linked = await inspectImportBoundaries(root);
+    assert.deepEqual(linked.findings.map(finding => `${relative(root, finding.file).split(sep).join('/')} ${finding.code}`),
+      ['packages/schemas/node_modules SOURCE_ENUMERATION_FAILED']);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('FU-24-1: no tracked path is under a node_modules directory, where the boundary check does not look', () => {
+  const tracked = execFileSync('git', ['ls-files', '-z'], { cwd: resolve(import.meta.dirname, '../..'), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\0').filter(Boolean);
+  assert.ok(tracked.includes('scripts/check-import-boundaries.mjs'));
+  assert.deepEqual(tracked.filter(path => path.split('/').includes('node_modules')), []);
 });

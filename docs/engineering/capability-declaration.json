@@ -493,6 +493,7 @@
             "reviewTermsDocument",
             "sameCanonicalAsset",
             "sameCanonicalChain",
+            "settlementEvidenceFromDeferredPayout",
             "settlementModelForChain",
             "sha256Hex",
             "verifyLocalPaymentEvidenceRecord",
@@ -1539,6 +1540,7 @@
       "entrypoints": {
         "packages/schemas/index.ts": {
           "exports": [
+            "BACKUP_RECORD_KINDS",
             "CoreSchemaError",
             "IDENTITY_PROVIDER_ID",
             "IdentityError",
@@ -1567,6 +1569,7 @@
             "MAX_TRADE_DRAFT_LIBRARY_BYTES",
             "MAX_TRADE_TEMPLATES",
             "MAX_TRANSPORT_SELECTION_GENERATION",
+            "MAX_UNRESOLVED_SUBMISSIONS",
             "MAX_VAULT_PROFILES",
             "RECOVERY_REFERENCE_PAGE_SIZE",
             "RUNTIME_DISPOSE_TIMEOUT_MS",
@@ -1606,6 +1609,7 @@
             "nativeSolanaJournalRecordId",
             "parseBackup",
             "parseBackupBytes",
+            "parseBackupInspection",
             "parseBackupVerificationReceipt",
             "parseChainObservation",
             "parseIdentityHandle",
@@ -1644,6 +1648,7 @@
             "parseTransportGrant",
             "parseTransportRequest",
             "parseVaultEnvelope",
+            "projectBackupInspection",
             "projectRecoveryReferences",
             "runtimeFailure",
             "sameBinding",
@@ -1670,6 +1675,7 @@
       },
       "sourceAdmittedBy": {
         "packages/schemas/index.ts": "default demo testnet localnet solana-localnet",
+        "packages/schemas/src/backup-inspection.ts": "default demo testnet localnet solana-localnet",
         "packages/schemas/src/backup-verification.ts": "default demo testnet localnet solana-localnet",
         "packages/schemas/src/backup.ts": "default demo testnet localnet solana-localnet",
         "packages/schemas/src/core.ts": "default demo testnet localnet solana-localnet",

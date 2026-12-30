@@ -84,3 +84,16 @@ test('fresh-key recovery preserves unknown-broadcast references without cross-pr
   assert.doesNotMatch(JSON.stringify(recovered),/PRIVATE_CALLDATA_BANK_SECRET|preparedRequest|walletGeneration|replacementOf/);
   assert.equal(s.writes(),writesBeforeReads,'projection and profile isolation must be read-only');
 });
+
+test('the open profile reaches the projection: its own unsent record is not a warning, a restored copy of it is',async()=>{
+  const s=await setup(0),profileId=s.session.profileId,own={...intent(1),version:2,state:'prepared',sendMarkedAt:null,originProfileId:profileId};
+  const writer=new EncryptedVaultService(s.store,crypto,{lifecycle:false});live.push(writer);const opened=good(await writer.unlock(profileId,pass));
+  good(await writer.commit(opened.sessionId,opened.revision,[{op:'put',record:{id:'1'.padStart(32,'0'),kind:'journal',schemaVersion:1,payload:encodeIntentPayload(own)}}]));writer.lockAll();
+  await s.send('unlock',{profileId,passphrase:pass});await s.send('listRecoveryReferences',{profileId,offset:0,expectedRevision:null});
+  const page=good(s.last().result);assert.equal(page.items.length,1);assert.deepEqual(page.unresolvedSubmissions,[]);
+  const exported=await s.backup.exportWithStatus(profileId),{newProfileId}=await s.backup.restore(exported.bytes,pass,pass);
+  await s.send('lock',{},1);await s.send('unlock',{profileId:newProfileId,passphrase:pass},1);
+  await s.send('listRecoveryReferences',{profileId:newProfileId,offset:0,expectedRevision:null},1);const copy=good(s.last().result);
+  assert.deepEqual(copy.unresolvedSubmissions.map(entry=>entry.sendMarker),['not-recorded']);
+  assert.ok(!JSON.stringify([page,copy]).includes(profileId));
+});

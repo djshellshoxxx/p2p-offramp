@@ -1,7 +1,8 @@
 /** Maps a localnet snapshot trade to the portable display-only status input. Never grants or gates an action. */
-import { deriveTradeStatus, type NegotiationState, type PeerAcceptance, type PendingAction, type TradeStatusInput, type TradeStatusView } from '../../../../packages/domain/index.ts';
+import { deriveTradeStatus, settlementEvidenceFromDeferredPayout, type NegotiationState, type PeerAcceptance, type PendingAction, type SettlementEvidenceInput, type TradeStatusInput, type TradeStatusView } from '../../../../packages/domain/index.ts';
 import type { LocalnetSessionView, LocalnetTradeView } from './protocol.ts';
 import { paymentRemainingMs } from './payment.ts';
+import { reconcileLocalnetSettlement } from './SettlementReceipt.tsx';
 
 const NEGOTIATION: ReadonlySet<string> = new Set(['taken', 'offered', 'accepted', 'rejected', 'cancelled']);
 const ACTIONS: ReadonlySet<string> = new Set(['approve', 'fund', 'release', 'refund']);
@@ -16,6 +17,19 @@ function acceptance(value: string): PeerAcceptance {
   // withdrawn accompanies a rejected or cancelled session; expired is judged on chain time by the domain.
   if (value === 'none' || value === 'seller-verified' || value === 'expired' || value === 'withdrawn') return 'absent';
   return 'unknown'; // recheck-required and any unrecognised value: never treated as verified.
+}
+
+/**
+ * Facts about this trade's payout, from its verified settlement receipt. Without that receipt nothing is known: neither
+ * `recipientCredit` nor a withdrawal receipt is read alone, because both cover every trade of the recipient and asset.
+ */
+function settlementEvidence(trade: LocalnetTradeView): SettlementEvidenceInput | null {
+  const receipt = trade.settlement ?? null, state = trade.chainState;
+  if (receipt === null || (state === 'released' || state === 'refunded') && receipt.state !== state) return null;
+  const withdrawalReceipt = trade.withdrawalReceipt ?? null;
+  // The controller verified the withdrawal for this trade's own recipient and asset. A known token must still agree.
+  const reconciled = reconcileLocalnetSettlement(trade, receipt, { assetAddress: trade.approval?.token ?? withdrawalReceipt?.asset, withdrawalReceipt });
+  return reconciled === null ? null : settlementEvidenceFromDeferredPayout(reconciled.status);
 }
 
 /**
@@ -34,7 +48,7 @@ export function localnetStatusInput(trade: LocalnetTradeView, sessions: readonly
     : peerAcceptance === 'verified' || restoredPending ? 'accepted' : 'none';
   const observed = trade.chainObservedAtMs;
   const fresh = trade.chainFresh && observed !== null && Number.isFinite(nowMs) && nowMs >= observed && nowMs - observed < LOCALNET_FRESHNESS_MS;
-  const pendingActions: PendingAction[] = trade.intents.filter(intent => !RESOLVED_INTENT.has(intent.state))
+  const pendingActions: PendingAction[] = trade.intents.filter(intent => !RESOLVED_INTENT.has(intent.state) || intent.unsettled === true)
     .map(intent => ACTIONS.has(intent.action) ? intent.action as PendingAction : 'other');
   return {
     role: trade.role, negotiation, peerAcceptance,
@@ -44,6 +58,7 @@ export function localnetStatusInput(trade: LocalnetTradeView, sessions: readonly
     // The exchange checks its funding margin against this clock; advice uses the later of it and chain time.
     deviceTimeSeconds: Number.isSafeInteger(Math.floor(nowMs)) && nowMs >= 0 ? String(Math.floor(nowMs / 1000)) : null,
     acceptBeforeSeconds: trade.acceptBeforeSeconds, escrowExpirySeconds: trade.escrowExpirySeconds,
+    settlement: settlementEvidence(trade),
   };
 }
 

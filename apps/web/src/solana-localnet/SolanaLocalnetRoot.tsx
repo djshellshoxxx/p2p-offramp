@@ -100,8 +100,12 @@ function limitCopy(failed: FailedCommand, snapshot: SolanaSnapshot | null): Fail
   const trade = snapshot?.trades.find(t => t.id === failed?.target);
   if (failed?.type === 'review.prepare' && failed.action === 'payout' && trade?.rentTopUpLamports)
     return said('action', `The maximum rent top-up allowed for this payout is below the ${trade.rentTopUpLamports} lamports it needs. Raise the maximum to at least that amount, then review separate payout again. Nothing was sent.`);
-  if ((failed?.type === 'funding.proposal.import' || failed?.type === 'recovery.import') && snapshot && snapshot.tradeCapacity.used >= snapshot.tradeCapacity.limit)
+  const importing = failed?.type === 'funding.proposal.import' || failed?.type === 'recovery.import';
+  if (importing && snapshot && snapshot.tradeCapacity.used >= snapshot.tradeCapacity.limit)
     return said('action', `This profile already keeps ${snapshot.tradeCapacity.limit} trades and proposals, the most this app admits, so this one was not saved. Existing ones stay fully usable. Use a different profile for a new trade.`);
+  if (importing && snapshot?.readOnlyRecords && snapshot.readOnlyRecords.used >= snapshot.readOnlyRecords.limit)
+    return said('action', `This profile already keeps ${snapshot.readOnlyRecords.used} read-only records this local configuration cannot use, at or above the limit of ${snapshot.readOnlyRecords.limit}, so this one was not saved. ` +
+      'Nothing was deleted, and every saved record can still be opened. Export and remove an old read-only record, or use a different profile for a new trade.');
   if (failed?.type === 'recovery.export')
     return said('action', 'The public recovery file would be larger than its 16 KiB limit, so nothing was exported. Export an encrypted backup instead.');
   return said('action', 'This request is over a fixed limit (saved trades, journal records or file size). Nothing was changed. Refresh and check the trade\'s record counts before trying again.');
@@ -213,10 +217,15 @@ const exitNoteId = (trade: SolanaTradeView, exit: Exit) => `solana-exit-${exit}-
 /** Ties a disabled button to the sentence that says why, for assistive technology. */
 const describedBy = (trade: SolanaTradeView, exit: Exit) => trade.exitReasons ? { 'aria-describedby': exitNoteId(trade, exit) } : {};
 const UNSETTLED = ['finalized', 'failed', 'dropped', 'cancelled'];
+/** True while an open record can only settle against a fuller history, so a refresh of this validator changes nothing. */
+const historyBlocked = (item: Pick<SolanaTradeView | SolanaFundingProposalView, 'intents' | 'intentDiagnostics'>): boolean =>
+  item.intentDiagnostics?.some(d => d.reason === 'expired-history-unavailable' && item.intents.some(i => i.id === d.intentId && !UNSETTLED.includes(i.state))) ?? false;
 /** When the finalized exit is open but its button is still off, name the local step that is missing. Null when nothing local blocks it. */
 function localBlock(exit: Exit, trade: SolanaTradeView, walletReady: boolean, received: boolean): string | null {
   const reason = trade.exitReasons?.[exit], flag = exit === 'release' ? trade.canRelease : exit === 'refund' ? trade.canRefund : trade.canPayout;
   if (!reason || (reason !== 'open' && !(exit === 'payout' && reason === 'rent-shortfall' && trade.rentTopUpLamports))) return null;
+  // Before the other steps: neither an acknowledgement nor a wallet would open this exit here.
+  if (historyBlocked(trade)) return 'This local validator cannot settle an earlier transaction for this trade. Do not start another one. Refreshing will not change that. The transaction list below says why and what still works.';
   if (!trade.manualRiskAcknowledged) return 'Acknowledge the settlement risks above first.';
   if (!walletReady) return `Connect the ${trade.role} wallet for this trade first.`;
   if (trade.intents.some(i => !UNSETTLED.includes(i.state))) return 'A transaction for this trade has not settled yet. Do not start another one. Refresh finalized state until it shows finalized, failed or dropped.';
@@ -230,7 +239,7 @@ type IntentDiagnostic = NonNullable<SolanaTradeView['intentDiagnostics']>[number
 const effectText = (action: string, visible: boolean): string => action === 'fund' ? visible ? 'the escrow existed' : 'no escrow existed'
   : `the escrow was ${visible ? '' : 'not '}${action === 'release' ? 'released' : action === 'refund' ? 'refunded' : 'paid out'}`;
 /** Why this record cannot be settled here and which independent route still works. Explains only; it offers no action. */
-function diagnosticText(why: IntentDiagnostic, action: string, watchOnly: boolean): readonly string[] {
+function diagnosticText(why: IntentDiagnostic, action: string, watchOnly: boolean, paidOut: boolean): readonly string[] {
   const visible = why.effect === 'visible', seen = `At finalized slot ${why.observedSlot} ${effectText(action, visible)}.`;
   if (why.reason === 'dropped-effect-visible') return [
     `${seen} This restored record is still marked dropped: the backup held no signature for it, so this app cannot tell which transaction did it.`,
@@ -243,24 +252,26 @@ function diagnosticText(why: IntentDiagnostic, action: string, watchOnly: boolea
         : `${seen} The record stays open, because this app settles a record only from the transaction history.`,
     'Nothing is sent again. Refreshing against the same history will not settle it, and this profile starts no other transaction for the trade while it is open.'];
   if (action === 'fund' && !visible) return [...reason, ...(why.effect === 'absent' ? ['Without an escrow there is nothing to recover.'] : []), history];
-  if (action === 'payout' && visible) return [...reason, 'Nothing is left to pay out.', history];
+  // Nothing is left behind a paid-out escrow, whichever record is open, so no new profile is needed.
+  if (paidOut || action === 'payout' && visible) return [...reason, 'Nothing is left to pay out.', history];
   return [...reason, 'To use the exits the escrow still allows, choose "Export public recovery JSON" on this trade, lock this profile, create a new profile and import that file with the same role. ' +
     `This profile and its record stay as they are.${watchOnly ? ' Watch-only mode cannot sign, so open the new profile with a wallet selected.' : ''}`, history];
 }
-function intentDiagnostic(list: readonly IntentDiagnostic[] | undefined, intent: { readonly id: string; readonly action: string }, watchOnly: boolean) {
+function intentDiagnostic(list: readonly IntentDiagnostic[] | undefined, intent: { readonly id: string; readonly action: string }, watchOnly: boolean, paidOut = false) {
   const why = list?.find(d => d.intentId === intent.id);
-  return why ? <div data-intent-diagnostic={why.reason} data-effect={why.effect}>{diagnosticText(why, intent.action, watchOnly).map(text => <p key={text}>{text}</p>)}</div> : null;
+  return why ? <div data-intent-diagnostic={why.reason} data-effect={why.effect}>{diagnosticText(why, intent.action, watchOnly, paidOut).map(text => <p key={text}>{text}</p>)}</div> : null;
 }
 type SolanaFundStateId = 'uncommitted' | 'awaiting-funding' | 'locked' | 'awaiting-confirmation' | 'released' | 'refunded' | 'unresolved';
 interface SolanaFundBadge { readonly state: SolanaFundStateId; readonly label: string; readonly note: string }
 interface SolanaCopyFeedback { readonly scope: string; readonly label: string; readonly value: string; readonly status: 'copied' | 'fallback' }
+const HISTORY_NOTE = 'This local validator\'s history cannot show whether an expired transaction landed. Do not repeat it. The transaction list says why and what still works.';
 /** Display-only fund-state summary for a saved proposal. Never grants, gates or changes any action. */
 function solanaProposalFundState(proposal: SolanaFundingProposalView): SolanaFundBadge {
   if (proposal.bindingStatus !== 'available' || proposal.escrowConflict) {
     return { state: 'unresolved', label: 'Unresolved', note: 'Saved proposal does not match the active local configuration or conflicts with another retained escrow.' };
   }
-  const hasUnknown = proposal.intents.some(i => i.state === 'unknown' || i.state === 'broadcast-unknown') ||
-    (proposal.intentDiagnostics?.some(d => d.reason === 'expired-history-unavailable') ?? false);
+  if (historyBlocked(proposal)) return { state: 'unresolved', label: 'Unresolved', note: HISTORY_NOTE };
+  const hasUnknown = proposal.intents.some(i => i.state === 'unknown' || i.state === 'broadcast-unknown');
   if (hasUnknown) {
     return { state: 'unresolved', label: 'Unresolved', note: 'A funding transaction outcome is unconfirmed. Do not repeat it; refresh finalized state and read the transaction list.' };
   }
@@ -289,8 +300,8 @@ function solanaTradeFundState(trade: SolanaTradeView): SolanaFundBadge {
   if (trade.state === 'refunded' && trade.paidOut) {
     return { state: 'refunded', label: 'Refunded', note: 'Finalized state shows the escrow is refunded and paid out to the original seller.' };
   }
-  const hasUnknown = trade.intents.some(i => i.state === 'unknown' || i.state === 'broadcast-unknown') ||
-    (trade.intentDiagnostics?.some(d => d.reason === 'expired-history-unavailable') ?? false);
+  if (historyBlocked(trade)) return { state: 'unresolved', label: 'Unresolved', note: HISTORY_NOTE };
+  const hasUnknown = trade.intents.some(i => i.state === 'unknown' || i.state === 'broadcast-unknown');
   if (hasUnknown) {
     return { state: 'unresolved', label: 'Unresolved', note: 'A transaction outcome could not be confirmed from validator history. Do not repeat it; refresh finalized state and read the transaction list.' };
   }
@@ -673,10 +684,7 @@ export function SolanaLocalnetRoot() {
         : <><p>Profile: <code>{snapshot?.profileId}</code></p>{snapshot?.wallet && <p>Connected wallet: <code>{snapshot.wallet.address}</code></p>}<div className="solana-actions"><button onClick={() => { lockWatch.current.userLock = true; clearPrivate(); void request({ type: 'profile.lock' }); }}>Lock profile</button>
           <button disabled={busy} onClick={() => void request({ type: 'backup.export' })}>Export encrypted backup</button>
           <button disabled={blocked} onClick={() => void request({ type: 'refresh' })}>Refresh finalized state</button></div>
-          <p data-testid="session-lock-note">{watchOnly ? WATCH_LOCK_NOTE : SESSION_LOCK_NOTE}</p>
-          {snapshot?.omittedMismatchedCount && snapshot.omittedMismatchedCount > 0 && <p role="status" data-testid="solana-omitted-mismatched">
-            {`${snapshot.omittedMismatchedCount} older mismatched ${snapshot.omittedMismatchedCount === 1 ? 'record is' : 'records are'} retained in this profile beyond the 32-record display limit. Export an encrypted backup or remove obsolete mismatched records to view the remaining entries.`}
-          </p>}</>}
+          <p data-testid="session-lock-note">{watchOnly ? WATCH_LOCK_NOTE : SESSION_LOCK_NOTE}</p></>}
     </section>}
     {!open && autoLocked && <div role="status" data-testid="auto-lock-notice"><strong>Locked automatically</strong> {watchOnly ? WATCH_AUTO_LOCK_NOTICE : AUTO_LOCK_NOTICE}</div>}
     {reviewExpired && !snapshot?.review && !migration && <p role="status" data-testid="review-expired-notice">{REVIEW_EXPIRED_NOTICE}</p>}
@@ -721,6 +729,7 @@ export function SolanaLocalnetRoot() {
       <div className="solana-field"><label htmlFor="solana-funding-proposal-json">Funding proposal JSON</label><textarea id="solana-funding-proposal-json" rows={5} value={proposal} maxLength={4096} disabled={blocked} onChange={e => setProposal(e.target.value)} /></div>
       <button disabled={blocked || !proposal} onClick={() => { if (pendingRequest.current) return; const text = proposal; setProposal(''); void request({ type: 'funding.proposal.import', text }); }}>Save seller funding proposal</button>
       <p>Retained trade bindings: {snapshot?.tradeCapacity.used} of {snapshot?.tradeCapacity.limit}. Existing recovery remains available when a restored profile exceeds this admission limit.</p>
+      {snapshot?.readOnlyRecords && <p data-testid="solana-read-only-records">Read-only records this local configuration cannot use: {snapshot.readOnlyRecords.used} of {snapshot.readOnlyRecords.limit}. They take none of the slots above and stay in your encrypted profile.</p>}
     </section>}
     {snapshot?.proposals.map(proposal => { const fundBadge = solanaProposalFundState(proposal), proposalCopyable = proposal.bindingStatus === 'available' && !proposal.recoveryRetained && !proposal.escrowConflict, copyScope = `proposal:${proposal.id}`; return <section key={proposal.id} data-proposal-id={proposal.id} data-binding-status={proposal.bindingStatus}
       data-proposal-state={proposal.state} data-wallet-connected={String(proposal.walletConnected)}>
@@ -812,7 +821,7 @@ export function SolanaLocalnetRoot() {
       {!mismatch && journal(trade.id, trade.journalVersion)}
       {!mismatch && <ul>{trade.intents.map(intent => <li key={intent.id}>{intent.action}: {intent.state} {intent.signature && <code>{intent.signature}</code>}
         {intent.signature && <button type="button" onClick={() => void copyWithFallback(copyScope, 'transaction signature', intent.signature!)}>Copy signature</button>}
-        {intentDiagnostic(trade.intentDiagnostics, intent, watchOnly)}
+        {intentDiagnostic(trade.intentDiagnostics, intent, watchOnly, trade.paidOut)}
         {!watchOnly && intent.canRebuild === true && intent.state === 'dropped' && ['release', 'refund', 'payout'].includes(intent.action) && <button disabled={blocked || !trade.manualRiskAcknowledged || (intent.action === 'release' && !received[trade.id])}
           onClick={() => void prepare(trade, intent.action as RecoveryAction, intent.identity ?? intent.id)}>Review a new {intent.action} after this definitive drop</button>}</li>)}</ul>}
       {!watchOnly && !mismatch && trade.canArchive === true && archiveControl('trade', trade.id, snapshot.tradeCapacity)}

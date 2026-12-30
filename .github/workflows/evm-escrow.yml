@@ -33,7 +33,7 @@ jobs:
           git diff --exit-code -- abi/BasicEscrow.json
   local-trade:
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -75,6 +75,7 @@ jobs:
       - run: npm run test:sepolia:trade
       - run: npm run test:localnet:controller
       - run: npm run test:localnet:erc20
+      - run: npm run test:localnet:erc20:nonconforming
       - name: Use the preinstalled runner Chrome
         id: localnet-chrome
         run: |
@@ -84,6 +85,10 @@ jobs:
           echo "chrome-path=$p" >> "$GITHUB_OUTPUT"
       - name: Qualify separate buyer and seller browser profiles
         run: npm run test:localnet:browser
+        env:
+          P2P_CHROMIUM: ${{ steps.localnet-chrome.outputs.chrome-path }}
+      - name: Qualify the two-party, two-tab and narrow-viewport trade journeys
+        run: npm run test:localnet:journeys:browser
         env:
           P2P_CHROMIUM: ${{ steps.localnet-chrome.outputs.chrome-path }}
       - name: Qualify reviewed token allowances and ERC-20 browser exits

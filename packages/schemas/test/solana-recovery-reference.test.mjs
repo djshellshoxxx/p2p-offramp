@@ -140,3 +140,27 @@ test('Solana-only labels cannot widen EVM recovery authority or the scalar respo
     assert.throws(() => parseRecoveryReferences({ ...page, ...patch }));
   }
 });
+
+test('L11-4 every native intent that may have been sent is listed, also when the item shows another one', () => {
+  const at = state => release.find(record => record.state === state);
+  const evidence = (records, localProfile = null) => projectRecoveryReferences([journal(records)], 0, 7, localProfile);
+  for (const state of ['sendMarked', 'sent', 'unknown', 'signed']) {
+    const base = at(state) ?? { ...at('sendMarked'), state }, page = evidence([base, terminal(release.at(-1), 2)]);
+    assert.equal(page.unsupported, 0, state);
+    // The signed bytes can still land, although this client recorded no send of them.
+    assert.deepEqual(page.unresolvedSubmissions, [{ recordId: page.items[0].recordId, intentId: base.intentId, chain: 'solana', action: 'release',
+      storedState: state, chainReference: base.signature, sendMarker: state === 'signed' ? 'not-recorded' : 'recorded', mayHaveBeenSent: true, resend: 'never' }], state);
+    assert.throws(() => parseRecoveryReferences({ ...page, unresolvedSubmissions: [] }), 'a dropped warning is refused');
+  }
+  // Two legacy cancellations kept their signature: the item shows one hint, the evidence names both.
+  const cancelled = [21, 22].map(n => ({ ...structuredClone(at('signed')), intentId: intentId(n), state: 'cancelled' }));
+  const both = evidence(cancelled);
+  assert.equal(both.items.length, 1);
+  assert.deepEqual(both.unresolvedSubmissions.map(entry => entry.intentId).sort(), cancelled.map(record => record.intentId).sort());
+  assert.deepEqual(parseRecoveryReferences(structuredClone(both)), both);
+  // Settled native records, and an unsigned local preparation, are not submissions.
+  assert.deepEqual(evidence([terminal(release.at(-1), 2)]).unresolvedSubmissions, []);
+  const prepared = at('prepared');
+  assert.deepEqual(evidence([prepared], prepared.originProfileId).unresolvedSubmissions, []);
+  assert.deepEqual(evidence([prepared]).unresolvedSubmissions.map(entry => [entry.sendMarker, entry.chainReference]), [['not-recorded', null]]);
+});

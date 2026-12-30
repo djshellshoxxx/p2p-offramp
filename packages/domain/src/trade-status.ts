@@ -9,7 +9,10 @@
  * - The result never authorizes anything (`authorizes: false`). Wallet admission stays in the controllers.
  * - Chain observation is the only authority for funding and settlement. A stale, loading, unavailable or reorged
  *   read vetoes every label, including terminal ones; provisional results or unresolved submissions are only
- *   "awaiting confirmation". Success (`completed`) requires a fresh, finalized release with nothing pending.
+ *   "awaiting confirmation". `completed` requires a fresh, finalized release with nothing pending.
+ * - `completed` and `refunded` record the escrow DECISION only. Whether a credit was created and whether the recipient
+ *   received the crypto are separate facts in `settlement`; without evidence they read `unknown`, never "paid". An
+ *   aggregate credit balance is not an input, so a change in it can never look like a delivery.
  * - Status labels, evidence and deadlines are judged on chain time. The device clock is used only to make advice more
  *   cautious (the payment cutoff and the funding thresholds use the later of the two clocks); it never changes a label.
  *   Unknown chain time never opens the release window, never closes it, and never tells a buyer to pay.
@@ -21,6 +24,7 @@
  *
  * Original work for p2p-offramp; no third-party code. Dependencies: the G16 escrow duration bounds only.
  */
+import type { DeferredPayoutStatus } from './deferred-payout.ts';
 import { MAX_ESCROW_SECONDS, MIN_ESCROW_SECONDS } from './trade-terms.ts';
 
 /**
@@ -89,6 +93,34 @@ export interface ReleaseRequirement { readonly id: ReleaseRequirementId; readonl
 export interface ChainObservationInput {
   readonly state: ChainSettlementState; readonly finality: 'finalized' | 'provisional'; readonly freshness: ChainFreshness;
 }
+/**
+ * What was verified about the crypto leaving escrow after the decision. The chains differ, so neither shape stands in for
+ * the other. EVM: the release or refund pushes the principal, or creates a credit that needs a separate withdrawal.
+ * Solana: the decision moves nothing; there is always a separate payout transaction and never a credit.
+ */
+export type SettlementEvidenceInput = {
+  readonly chain: 'evm';
+  /** From this trade's finalized settlement receipt; 'unknown' without one. Never from a credit balance. */
+  readonly payout: 'unknown' | 'pushed' | 'deferred';
+  /** From a verified `Withdrawn` receipt covering this trade. 'unproven': the credit changed without one. */
+  readonly withdrawal: 'none' | 'unproven' | 'provisional' | 'finalized';
+} | {
+  readonly chain: 'solana';
+  /** The separate payout transaction. 'not-observed' is a finalized read that shows none; 'unknown' is no such read. */
+  readonly payout: 'unknown' | 'not-observed' | 'provisional' | 'finalized';
+};
+/** 'not-used': Solana has no credit. 'not-created': the EVM decision pushed the principal itself. */
+export type SettlementCredit = 'unknown' | 'created' | 'not-created' | 'not-used';
+export type SettlementDelivery = 'unknown' | 'awaiting-withdrawal' | 'withdrawal-unproven' | 'awaiting-payout' | 'provisional' | 'received';
+/** Three separate facts. Only `delivery: 'received'` says that the recipient got the crypto. Display only. */
+export interface SettlementView {
+  /** null: no settlement evidence was supplied, so the chain's payout model is not known here. */
+  readonly chain: SettlementEvidenceInput['chain'] | null;
+  readonly decision: 'released' | 'refunded';
+  readonly recipient: TradeRole;
+  readonly credit: SettlementCredit;
+  readonly delivery: SettlementDelivery;
+}
 export interface TradeStatusInput {
   readonly role: TradeRole;
   readonly negotiation: NegotiationState;
@@ -108,6 +140,8 @@ export interface TradeStatusInput {
   /** Immutable terms deadlines, or null when no terms exist yet (for example a request before an offer). */
   readonly acceptBeforeSeconds: string | null;
   readonly escrowExpirySeconds: string | null;
+  /** Omitted or null: nothing is known about credit or delivery. It never means that nothing is outstanding. */
+  readonly settlement?: SettlementEvidenceInput | null;
 }
 export interface TradeProgress { readonly current: TradeProgressStep; readonly path: 'release' | 'refund'; }
 export interface TradeStatusView {
@@ -119,6 +153,9 @@ export interface TradeStatusView {
   readonly progress: TradeProgress | null;
   /** Conditions before a seller release; empty for terminal statuses. Display only. */
   readonly releaseRequirements: readonly ReleaseRequirement[];
+  /** Set exactly for `completed` and `refunded`. */
+  readonly settlement: SettlementView | null;
+  /** The status cannot advance any more. For a settled escrow this concerns the decision, not the delivery. */
   readonly terminal: boolean;
   readonly authorizes: false;
 }
@@ -133,12 +170,33 @@ export const TRADE_STATUS_MODEL = deepFreeze({
     'awaiting-confirmation': { terminal: false, minimumEvidence: 'none', meaning: 'A transaction is unresolved or the chain result is not finalized.' },
     'in-escrow': { terminal: false, minimumEvidence: 'chain-finalized', meaning: 'Finalized funding observed and chain time is before the refund deadline, or chain time is unknown.' },
     'refund-available': { terminal: false, minimumEvidence: 'chain-finalized', meaning: 'Finalized funding observed at or after the refund deadline; refund to the seller is possible.' },
-    completed: { terminal: true, minimumEvidence: 'chain-finalized', meaning: 'Finalized release to the buyer observed.' },
-    refunded: { terminal: true, minimumEvidence: 'chain-finalized', meaning: 'Finalized refund to the seller observed.' },
+    completed: { terminal: true, minimumEvidence: 'chain-finalized', meaning: 'Finalized decision to release to the buyer observed. This does not say that the buyer received the crypto; see settlement.' },
+    refunded: { terminal: true, minimumEvidence: 'chain-finalized', meaning: 'Finalized decision to refund the seller observed. This does not say that the seller received the crypto; see settlement.' },
     expired: { terminal: true, minimumEvidence: 'chain-provisional', meaning: 'Chain time closed the G16 funding window (acceptance deadline passed, or less than the minimum escrow duration remains) before any funding was observed.' },
     cancelled: { terminal: true, minimumEvidence: 'local', meaning: 'The negotiation was rejected or cancelled before funding.' },
     indeterminate: { terminal: false, minimumEvidence: 'none', meaning: 'The available records cannot establish a status; refresh or recover before acting.' },
   } satisfies Record<TradeStatus, ModelEntry>,
+  settlement: {
+    appliesTo: ['completed', 'refunded'],
+    chains: {
+      evm: 'The decision transaction pushes the principal to the recipient or creates a credit. A credit needs a separate withdrawal.',
+      solana: 'The decision transaction moves no principal. A separate payout transaction always follows, and there is no credit.',
+    },
+    credit: {
+      unknown: 'No finalized settlement receipt for this trade was checked.',
+      created: 'EVM: the push failed and the escrow holds the principal as a credit for the recipient.',
+      'not-created': 'EVM: the decision transaction pushed the principal.',
+      'not-used': 'Solana: the program has no credit.',
+    } satisfies Record<SettlementCredit, string>,
+    delivery: {
+      unknown: 'Nothing establishes whether the recipient received the crypto.',
+      'awaiting-withdrawal': 'EVM: the credit was created and no withdrawal of it is verified.',
+      'withdrawal-unproven': 'EVM: the recipient credit changed, but no verified withdrawal covers this trade. This is not proof of delivery.',
+      'awaiting-payout': 'Solana: a finalized read shows no payout yet.',
+      provisional: 'A withdrawal or payout was observed but is not finalized.',
+      received: 'Finalized evidence for this trade shows the principal reached the recipient.',
+    } satisfies Record<SettlementDelivery, string>,
+  },
   notRepresented: {
     'payment-reported': 'A payment claim is a counterparty assertion carried by chat; it is never an input to status.',
     'payment-verified': 'The application cannot verify fiat receipt or irreversibility; only the seller checks their own account.',
@@ -159,12 +217,15 @@ const MAX_PENDING = 64;
 const U64_MAX = (1n << 64n) - 1n;
 const INPUT_KEYS = ['role', 'negotiation', 'peerAcceptance', 'chain', 'pendingActions', 'chainTimeSeconds', 'deviceTimeSeconds', 'acceptBeforeSeconds', 'escrowExpirySeconds'] as const;
 const CHAIN_KEYS = ['state', 'finality', 'freshness'] as const;
+const EVM_PAYOUTS = ['unknown', 'pushed', 'deferred'] as const, EVM_WITHDRAWALS = ['none', 'unproven', 'provisional', 'finalized'] as const;
+const SOLANA_PAYOUTS = ['unknown', 'not-observed', 'provisional', 'finalized'] as const;
 
 interface Parsed {
   role: TradeRole; negotiation: NegotiationState; peerAcceptance: PeerAcceptance; chain: ChainObservationInput | null;
   pending: readonly PendingAction[]; time: bigint | null; acceptBefore: bigint | null; expiry: bigint | null;
   /** Chain time, or the device clock when it is later; null when chain time is unknown. Advice thresholds only. */
   adviceTime: bigint | null;
+  settlement: SettlementEvidenceInput | null;
 }
 
 class InvalidInput extends Error {}
@@ -206,8 +267,22 @@ function pendingList(value: unknown): readonly PendingAction[] {
   if (Reflect.ownKeys(value).length !== value.length + 1) return invalid(); // only indices and `length`
   return out;
 }
+/** The two chains have different fields, so evidence shaped for one is refused for the other. */
+function settlementEvidence(value: unknown): SettlementEvidenceInput | null {
+  if (value === null || value === undefined) return null;
+  const tag = typeof value === 'object' ? Object.getOwnPropertyDescriptor(value, 'chain') : undefined;
+  if (tag?.value === 'solana') {
+    const raw = record(value, ['chain', 'payout']);
+    return { chain: 'solana', payout: member(raw.payout, SOLANA_PAYOUTS) };
+  }
+  const raw = record(value, ['chain', 'payout', 'withdrawal']);
+  const evidence = { chain: member(raw.chain, ['evm']), payout: member(raw.payout, EVM_PAYOUTS), withdrawal: member(raw.withdrawal, EVM_WITHDRAWALS) };
+  // Only a created credit can be withdrawn.
+  return evidence.withdrawal !== 'none' && evidence.payout !== 'deferred' ? invalid() : evidence;
+}
 function parse(input: unknown): Parsed {
-  const fields = record(input, INPUT_KEYS);
+  const extended = typeof input === 'object' && input !== null && Object.hasOwn(input, 'settlement');
+  const fields = record(input, extended ? [...INPUT_KEYS, 'settlement'] : INPUT_KEYS);
   let chain: ChainObservationInput | null = null;
   if (fields.chain !== null) {
     const c = record(fields.chain, CHAIN_KEYS);
@@ -220,12 +295,42 @@ function parse(input: unknown): Parsed {
     role: member(fields.role, ROLES), negotiation: member(fields.negotiation, NEGOTIATIONS),
     peerAcceptance: member(fields.peerAcceptance, ACCEPTANCES), chain, pending: pendingList(fields.pendingActions),
     time, acceptBefore, expiry, adviceTime: time === null ? null : device !== null && device > time ? device : time,
+    settlement: settlementEvidence(fields.settlement),
   };
 }
 
+/** Keeps the decision, the credit and the delivery apart. The decision never fills in the other two. */
+export function settlementViewOf(decision: SettlementView['decision'], evidence: SettlementEvidenceInput | null): SettlementView {
+  const common = { chain: evidence?.chain ?? null, decision, recipient: decision === 'released' ? 'buyer' as const : 'seller' as const };
+  if (evidence === null) return Object.freeze({ ...common, credit: 'unknown', delivery: 'unknown' });
+  if (evidence.chain === 'solana') {
+    const delivery = ({ unknown: 'unknown', 'not-observed': 'awaiting-payout', provisional: 'provisional', finalized: 'received' } as const)[evidence.payout];
+    return Object.freeze({ ...common, credit: 'not-used', delivery });
+  }
+  if (evidence.payout === 'unknown') return Object.freeze({ ...common, credit: 'unknown', delivery: 'unknown' });
+  if (evidence.payout === 'pushed') return Object.freeze({ ...common, credit: 'not-created', delivery: 'received' });
+  const delivery = ({ none: 'awaiting-withdrawal', unproven: 'withdrawal-unproven', provisional: 'provisional', finalized: 'received' } as const)[evidence.withdrawal];
+  return Object.freeze({ ...common, credit: 'created', delivery });
+}
+/** One value per `reconcileDeferredPayout` status, so no distinction it makes is lost. */
+const DEFERRED_EVIDENCE: Readonly<Record<DeferredPayoutStatus, SettlementEvidenceInput>> = deepFreeze({
+  'push-settled': { chain: 'evm', payout: 'pushed', withdrawal: 'none' },
+  'deferred-pending': { chain: 'evm', payout: 'deferred', withdrawal: 'none' },
+  'credit-change-unproven': { chain: 'evm', payout: 'deferred', withdrawal: 'unproven' },
+  'withdrawn-provisional': { chain: 'evm', payout: 'deferred', withdrawal: 'provisional' },
+  'withdrawn-finalized': { chain: 'evm', payout: 'deferred', withdrawal: 'finalized' },
+});
+/** null for a value `reconcileDeferredPayout` cannot return, which reads as unknown. */
+export function settlementEvidenceFromDeferredPayout(status: DeferredPayoutStatus): SettlementEvidenceInput | null {
+  return typeof status === 'string' && Object.hasOwn(DEFERRED_EVIDENCE, status) ? DEFERRED_EVIDENCE[status] : null;
+}
+/** A finalized decision or payout is claimed; a finalized escrow that is still open contradicts it. */
+const claimsSettlement = (evidence: SettlementEvidenceInput | null): boolean => evidence !== null &&
+  (evidence.chain === 'evm' ? evidence.payout !== 'unknown' : evidence.payout === 'finalized');
+
 interface Draft {
   status: TradeStatus; reason?: TradeStatusReason; evidence: TradeEvidence; nextAction: TradeNextAction;
-  progress?: TradeProgress | null; buyerMayPay?: boolean;
+  progress?: TradeProgress | null; buyerMayPay?: boolean; settlement?: SettlementView;
 }
 function view(parsed: Parsed | null, draft: Draft): TradeStatusView {
   const terminal = TRADE_STATUS_MODEL.statuses[draft.status].terminal;
@@ -235,7 +340,7 @@ function view(parsed: Parsed | null, draft: Draft): TradeStatusView {
     progress: draft.progress ? Object.freeze({ ...draft.progress }) : null,
     // Release is impossible once the escrow expired, so its checklist would only mislead.
     releaseRequirements: Object.freeze(terminal || parsed === null || !releasePossible(parsed, draft) ? [] : requirements(parsed)),
-    terminal, authorizes: false as const,
+    settlement: draft.settlement ?? null, terminal, authorizes: false as const,
   });
 }
 /**
@@ -279,9 +384,15 @@ function derive(p: Parsed): Draft {
     return { status: 'awaiting-confirmation', evidence: 'chain-provisional', nextAction: 'wait-for-confirmation', progress };
   }
   // 4. Finalized chain settlement is authoritative over negotiation labels.
-  if (chain?.state === 'released') return { status: 'completed', evidence: 'chain-finalized', nextAction: role === 'buyer' ? 'check-wallet-keep-receipt' : 'keep-receipt', progress: { current: 'done', path: 'release' } };
+  if (chain?.state === 'released') {
+    const settlement = settlementViewOf('released', p.settlement);
+    return { status: 'completed', evidence: 'chain-finalized', settlement, progress: { current: 'done', path: 'release' },
+      nextAction: role === 'buyer' && settlement.delivery !== 'received' ? 'check-wallet-keep-receipt' : 'keep-receipt' };
+  }
   // refund() is callable by anyone after expiry, so the seller may hold both the crypto and a buyer's payment.
-  if (chain?.state === 'refunded') return { status: 'refunded', evidence: 'chain-finalized', nextAction: role === 'buyer' ? 'if-paid-contact-seller' : 'check-refund-return-payment', progress: { current: 'done', path: 'refund' } };
+  if (chain?.state === 'refunded') return { status: 'refunded', evidence: 'chain-finalized', settlement: settlementViewOf('refunded', p.settlement),
+    nextAction: role === 'buyer' ? 'if-paid-contact-seller' : 'check-refund-return-payment', progress: { current: 'done', path: 'refund' } };
+  if (chain !== null && claimsSettlement(p.settlement)) return { status: 'indeterminate', reason: 'conflicting-records', evidence: 'none', nextAction: 'refresh' };
   if (chain?.state === 'funded') {
     if (p.time === null || p.expiry === null) return { status: 'in-escrow', evidence: 'chain-finalized', nextAction: 'refresh', progress: { current: 'pay', path: 'release' } };
     if (p.time >= p.expiry) return { status: 'refund-available', evidence: 'chain-finalized', nextAction: role === 'seller' ? 'refund-escrow' : 'do-not-pay-contact-seller', progress: { current: 'release', path: 'refund' } };

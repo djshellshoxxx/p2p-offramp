@@ -33,6 +33,9 @@ export interface ReceiptObservation {
   readonly anchor: { readonly height: string; readonly hash: string } | null;
   readonly succeeded: boolean | null;
   readonly nonce: string | null;
+  /** The finalized head this one call used to tell `finalized`, `pending` and `reorged` apart. Compare the receipt's height
+   * with this height only: a head from an earlier call may be lower, higher or on another backend. */
+  readonly classifiedAgainst: { readonly height: string; readonly hash: string };
 }
 export interface SettlementRequest {
   readonly state: 'released' | 'refunded'; readonly hash: string; readonly observed: LiveAnchor; readonly previous: LiveAnchor;
@@ -329,9 +332,10 @@ export class EvmChainReader {
       if (to !== live.deployment.address) return fail('WRONG_CHAIN');
       const inclusion = await this.#inclusion(context,live,transactionHash,from,to,expectedData,expectedValue,nonceExpected,false);
       await this.#recheck(live,context);
-      if (!inclusion) return Object.freeze({kind:'unknown' as const,transactionHash,anchor:null,succeeded:null,nonce:null});
+      const classifiedAgainst = Object.freeze({height:live.anchor.height,hash:live.anchor.hash});
+      if (!inclusion) return Object.freeze({kind:'unknown' as const,transactionHash,anchor:null,succeeded:null,nonce:null,classifiedAgainst});
       const { blockHash, height, status, nonce, canonical } = inclusion;
-      return Object.freeze({kind:canonical.hash !== blockHash ? 'reorged' as const : height <= BigInt(live.anchor.height) ? 'finalized' as const : 'pending' as const,transactionHash,anchor:Object.freeze({height:height.toString(),hash:blockHash}),succeeded:canonical.hash === blockHash ? status === 1n : null,nonce});
+      return Object.freeze({kind:canonical.hash !== blockHash ? 'reorged' as const : height <= BigInt(live.anchor.height) ? 'finalized' as const : 'pending' as const,transactionHash,anchor:Object.freeze({height:height.toString(),hash:blockHash}),succeeded:canonical.hash === blockHash ? status === 1n : null,nonce,classifiedAgainst});
     });
   }
   /** Canonical layout only (localnet app and portable recovery tool). No journal mutation. The caller checks decoded events against the same terms. */

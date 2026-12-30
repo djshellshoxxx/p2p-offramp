@@ -145,16 +145,63 @@ export function LocalnetTradeFacts({ trade }: { readonly trade: LocalnetTradeVie
 }
 
 /** The same reading for an open wallet review, derived from its fields by label. It never replaces a field. */
-export function LocalnetReviewReading({ fields, assets, nowSeconds = null }: {
+export function LocalnetReviewReading({ fields, assets, requests = [], nowSeconds = null }: {
   readonly fields: LocalnetReview['fields'];
   readonly assets: readonly AssetDecimals[] | null;
+  /** The exact prompts that follow. Every statement to be signed is shown from the same payload the wallet receives. */
+  readonly requests?: LocalnetReview['walletRequests'];
   readonly nowSeconds?: string | null;
 }) {
   const rows = formatReviewFactRows(fields, assets, nowSeconds);
-  return rows.length === 0 ? null : <section aria-label="Plain reading of these terms" data-testid="review-plain-reading">
+  const statements = requests.filter(request => request.method === 'eth_signTypedData_v4');
+  const reading = rows.length === 0 ? null : <section aria-label="Plain reading of these terms" data-testid="review-plain-reading">
     <h3>Plain reading</h3>
     <Rows rows={rows} />
     <p className="helper">The fields above are what the wallet is asked to approve. This reading restates them with exact integer arithmetic and UTC timestamps.</p>
+  </section>;
+  return statements.length === 0 ? reading : <>{reading}<SignedStatements statements={statements} /></>;
+}
+
+const STATEMENTS: Readonly<Record<string, string>> = {
+  TradeTerms: 'Trade terms: the full agreement between seller and buyer.',
+  PeerAcceptance: 'Peer acceptance: links your wallet, your role and both messaging keys to these exact terms, until its deadline.',
+};
+const STATEMENT_LABELS: Readonly<Record<string, string>> = {
+  termsHash: 'Trade ID these terms hash to', role: 'Your role', account: 'Wallet account', ownMessagingKey: 'Your messaging key',
+  counterpartyMessagingKey: 'Peer messaging key', notAfterSeconds: 'Valid until', acceptBeforeSeconds: 'Accept before', escrowExpirySeconds: 'Refund after',
+  networkId: 'Network', deploymentId: 'Escrow deployment', seller: 'Seller', buyer: 'Buyer', asset: 'Asset contract', assetKind: 'Asset kind',
+  amountBaseUnits: 'Amount in base units', orderId: 'Order ID', revision: 'Revision', privateAgreementHash: 'Private agreement hash',
+  capabilitiesHash: 'Capabilities hash', sellerNonce: 'Seller nonce', mode: 'Mode', v: 'Format version',
+};
+/** Values that are a bare number in the signed payload. The number stays visible beside its meaning. */
+const STATEMENT_NUMBERS: Readonly<Record<string, readonly string[]>> = { role: ['seller', 'buyer'], assetKind: ['native', 'ERC-20 token'] };
+const statementValue = (name: string, value: unknown): string => {
+  const meaning = typeof value === 'number' ? STATEMENT_NUMBERS[name]?.[value] : undefined;
+  if (meaning !== undefined) return `${meaning} (${String(value)})`;
+  const text = String(value), seconds = name.endsWith('Seconds') ? Number(text) * 1000 : NaN;
+  return Math.abs(seconds) <= 8.64e15 ? `${text} (${new Date(seconds).toISOString()})` : text;
+};
+/** One block per signature prompt, in prompt order. An unreadable payload is shown as it is, never left out. */
+function SignedStatements({ statements }: { readonly statements: LocalnetReview['walletRequests'] }) {
+  return <section aria-label="Statements your wallet will sign" data-testid="review-signed-statements">
+    <h3>Statements your wallet will sign</h3>
+    {statements.map((request, index) => {
+      const raw = String(request.params[1]);
+      let type = '', rows: readonly FactRow[] = [{ label: 'Raw statement', lines: [raw] }];
+      try {
+        const typed = JSON.parse(raw) as { primaryType: string; types: Record<string, readonly { name: string }[]>; domain: Record<string, unknown>; message: Record<string, unknown> };
+        const members = typed.types[typed.primaryType]!;
+        rows = [...members.map(({ name }) => ({ label: STATEMENT_LABELS[name] ?? name, lines: [statementValue(name, typed.message[name])] })),
+          { label: 'Signing domain', lines: [`${String(typed.domain.name)} version ${String(typed.domain.version)}, chain ${String(typed.domain.chainId)}`] },
+          { label: 'Escrow contract', lines: [String(typed.domain.verifyingContract)] }];
+        type = typed.primaryType;
+      } catch { /* The raw statement stays visible. */ }
+      return <div key={index} data-statement={type || 'unreadable'}>
+        <h4>Signature {index + 1} of {statements.length}{type && <> · <code>{type}</code></>}</h4>
+        <p>{STATEMENTS[type] ?? 'This statement has no plain description. Cancel unless you know what it is.'}</p>
+        <Rows rows={rows} />
+      </div>;
+    })}
   </section>;
 }
 

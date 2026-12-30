@@ -20,3 +20,4 @@ export * from './src/trade-drafts.ts';
 export * from './src/transport-selection.ts';
 export * from './src/journal-record.ts';
 export * from './src/lifecycle-semantics.ts';
+export * from './src/backup-inspection.ts';

@@ -6,6 +6,7 @@
 import { decodeBase64url, encodePassphrase, MAX_RECORDS, MAX_VAULT_PROFILES, ValidationError } from './vault.ts';
 import { MAX_BACKUP_BYTES, parseBackupBytes } from './backup.ts';
 import { parseBackupVerificationReceipt, type BackupVerificationReceipt, type RuntimeBackupVerification } from './backup-verification.ts';
+import { parseBackupInspection, type BackupInspection } from './backup-inspection.ts';
 import { isSavedReviewSource, MAX_SAVED_REVIEW_BYTES, MAX_SAVED_REVIEWS, type SavedReviewSource } from './saved-review.ts';
 import { parseRecoveryReferences, parseRecoveryOffset, parseRecoveryRevision, type RuntimeRecoveryReferences } from './recovery-reference.ts';
 import { parseTradeDraftLibrary, parseTradeDraftChange, type TradeDraftLibraryV1, type TradeDraftChangeV1, MAX_TRADE_TEMPLATES } from './trade-drafts.ts';
@@ -61,11 +62,11 @@ export interface RuntimeRetentionPreview {
   readonly reviewedDeleteCount: 0; readonly protectedCount: number;
   readonly logicalOnly: true; readonly backupAndRemoteCopiesUnaffected: true;
 }
-export type RuntimeValue = RuntimeStatus | RuntimeExport | RuntimeInventory | RuntimeRestore | RuntimeSavedReviewRef | RuntimeSavedReviews | RuntimeRecoveryReferences | RuntimeSavedReviewFavorites | RuntimeSavedReviewFavorite | RuntimeTradeTemplates | RuntimeTradeTemplatePreview | RuntimeTradeTemplateReceipt | RuntimeTradeTemplateCancelled | BackupVerificationReceipt | RuntimeBackupVerification | RuntimeRetentionPreview;
+export type RuntimeValue = RuntimeStatus | RuntimeExport | RuntimeInventory | RuntimeRestore | RuntimeSavedReviewRef | RuntimeSavedReviews | RuntimeRecoveryReferences | RuntimeSavedReviewFavorites | RuntimeSavedReviewFavorite | RuntimeTradeTemplates | RuntimeTradeTemplatePreview | RuntimeTradeTemplateReceipt | RuntimeTradeTemplateCancelled | BackupVerificationReceipt | RuntimeBackupVerification | RuntimeRetentionPreview | BackupInspection;
 export type RuntimeOperation = 'init' | 'status' | 'unlock' | 'create' | 'restore' | 'listProfiles' | 'lock' | 'exportEncrypted' | 'dispose' | 'activity' |
-  'saveTermsReview' | 'listTermsReviews' | 'deleteTermsReview' | 'listRecoveryReferences' | 'listFavoriteReviews' | 'setReviewFavorite' | 'loadTradeTemplates' | 'previewTradeTemplateChange' | 'commitTradeTemplateChange' | 'cancelTradeTemplateChange' | 'verifyBackup' | 'checkBackupVerification' | 'planRetention';
+  'saveTermsReview' | 'listTermsReviews' | 'deleteTermsReview' | 'listRecoveryReferences' | 'listFavoriteReviews' | 'setReviewFavorite' | 'loadTradeTemplates' | 'previewTradeTemplateChange' | 'commitTradeTemplateChange' | 'cancelTradeTemplateChange' | 'verifyBackup' | 'checkBackupVerification' | 'planRetention' | 'inspectBackup';
 const OPERATIONS: readonly RuntimeOperation[] = ['init', 'status', 'unlock', 'create', 'restore', 'listProfiles', 'lock', 'exportEncrypted', 'dispose', 'activity',
-  'saveTermsReview', 'listTermsReviews', 'deleteTermsReview', 'listRecoveryReferences', 'listFavoriteReviews', 'setReviewFavorite', 'loadTradeTemplates', 'previewTradeTemplateChange', 'commitTradeTemplateChange', 'cancelTradeTemplateChange', 'verifyBackup', 'checkBackupVerification', 'planRetention'];
+  'saveTermsReview', 'listTermsReviews', 'deleteTermsReview', 'listRecoveryReferences', 'listFavoriteReviews', 'setReviewFavorite', 'loadTradeTemplates', 'previewTradeTemplateChange', 'commitTradeTemplateChange', 'cancelTradeTemplateChange', 'verifyBackup', 'checkBackupVerification', 'planRetention', 'inspectBackup'];
 interface Header { readonly version: 1; readonly requestId: number; readonly generation: number; }
 export type RuntimeCommand = Header & (
   { readonly operation: 'init'; readonly config: RuntimeConfig } |
@@ -74,6 +75,7 @@ export type RuntimeCommand = Header & (
   { readonly operation: 'restore'; readonly bytes: Uint8Array; readonly sourcePassphrase: string; readonly destinationPassphrase: string } |
   { readonly operation: 'verifyBackup'; readonly profileId: string; readonly bytes: Uint8Array; readonly passphrase: string } |
   { readonly operation: 'checkBackupVerification'; readonly profileId: string } |
+  { readonly operation: 'inspectBackup'; readonly bytes: Uint8Array; readonly passphrase: string } |
   { readonly operation: 'planRetention'; readonly profileId: string; readonly nowMs: number } |
   { readonly operation: 'exportEncrypted'; readonly profileId: string } |
   { readonly operation: 'saveTermsReview'; readonly profileId: string; readonly source: SavedReviewSource; readonly bytes: Uint8Array } |
@@ -95,6 +97,7 @@ export type RuntimeResponse = Header & { readonly kind: 'response'; readonly ope
   { readonly operation: 'verifyBackup'; readonly result: { readonly ok: true; readonly value: BackupVerificationReceipt } } |
   { readonly operation: 'checkBackupVerification'; readonly result: { readonly ok: true; readonly value: RuntimeBackupVerification } } |
   { readonly operation: 'planRetention'; readonly result: { readonly ok: true; readonly value: RuntimeRetentionPreview } } |
+  { readonly operation: 'inspectBackup'; readonly result: { readonly ok: true; readonly value: BackupInspection } } |
   { readonly operation: 'saveTermsReview'; readonly result: { readonly ok: true; readonly value: RuntimeSavedReviewRef } } |
   { readonly operation: 'deleteTermsReview'; readonly result: { readonly ok: true; readonly value: RuntimeSavedReviewRef } } |
   { readonly operation: 'listTermsReviews'; readonly result: { readonly ok: true; readonly value: RuntimeSavedReviews } } |
@@ -105,7 +108,7 @@ export type RuntimeResponse = Header & { readonly kind: 'response'; readonly ope
   { readonly operation: 'previewTradeTemplateChange'; readonly result: { readonly ok: true; readonly value: RuntimeTradeTemplatePreview } } |
   { readonly operation: 'commitTradeTemplateChange'; readonly result: { readonly ok: true; readonly value: RuntimeTradeTemplateReceipt } } |
   { readonly operation: 'cancelTradeTemplateChange'; readonly result: { readonly ok: true; readonly value: RuntimeTradeTemplateCancelled } } |
-  { readonly operation: Exclude<RuntimeOperation, 'exportEncrypted' | 'listProfiles' | 'restore' | 'saveTermsReview' | 'deleteTermsReview' | 'listTermsReviews' | 'listRecoveryReferences' | 'listFavoriteReviews' | 'setReviewFavorite' | 'loadTradeTemplates' | 'previewTradeTemplateChange' | 'commitTradeTemplateChange' | 'cancelTradeTemplateChange' | 'verifyBackup' | 'checkBackupVerification' | 'planRetention'>; readonly result: { readonly ok: true; readonly value: RuntimeStatus } });
+  { readonly operation: Exclude<RuntimeOperation, 'exportEncrypted' | 'listProfiles' | 'restore' | 'saveTermsReview' | 'deleteTermsReview' | 'listTermsReviews' | 'listRecoveryReferences' | 'listFavoriteReviews' | 'setReviewFavorite' | 'loadTradeTemplates' | 'previewTradeTemplateChange' | 'commitTradeTemplateChange' | 'cancelTradeTemplateChange' | 'verifyBackup' | 'checkBackupVerification' | 'planRetention' | 'inspectBackup'>; readonly result: { readonly ok: true; readonly value: RuntimeStatus } });
 export type RuntimeMessage = RuntimeResponse | { readonly version: 1; readonly kind: 'locked'; readonly generation: number } |
   { readonly version: 1; readonly kind: 'closed'; readonly generation: number; readonly code: RuntimeErrorCode };
 
@@ -174,7 +177,7 @@ export function parseRuntimeConfig(input: unknown): RuntimeConfig {
 export function parseRuntimeCommand(input: unknown): RuntimeCommand {
   const op = operation(own(input, 'operation'));
   const extra = op === 'init' ? ['config'] : op === 'unlock' ? ['profileId', 'passphrase'] : op === 'create' ? ['passphrase'] :
-    op === 'restore' ? ['bytes', 'sourcePassphrase', 'destinationPassphrase'] : op === 'verifyBackup' ? ['profileId', 'bytes', 'passphrase'] : op === 'exportEncrypted' || op === 'listTermsReviews' || op === 'listFavoriteReviews' || op === 'loadTradeTemplates' || op === 'cancelTradeTemplateChange' || op === 'checkBackupVerification' ? ['profileId'] :
+    op === 'restore' ? ['bytes', 'sourcePassphrase', 'destinationPassphrase'] : op === 'verifyBackup' ? ['profileId', 'bytes', 'passphrase'] : op === 'inspectBackup' ? ['bytes', 'passphrase'] : op === 'exportEncrypted' || op === 'listTermsReviews' || op === 'listFavoriteReviews' || op === 'loadTradeTemplates' || op === 'cancelTradeTemplateChange' || op === 'checkBackupVerification' ? ['profileId'] :
     op === 'saveTermsReview' ? ['profileId', 'source', 'bytes'] : op === 'deleteTermsReview' ? ['profileId', 'recordId'] : op === 'listRecoveryReferences' ? ['profileId', 'offset', 'expectedRevision'] :
     op === 'setReviewFavorite' ? ['profileId', 'recordId', 'favorite', 'expectedRevision'] :
     op === 'planRetention' ? ['profileId', 'nowMs'] :
@@ -193,6 +196,10 @@ export function parseRuntimeCommand(input: unknown): RuntimeCommand {
     // Validate scalars before retaining the bounded owned file copy.
     const profileId = profile(raw.profileId), password = passphrase(raw.passphrase);
     return Object.freeze({ ...base, operation: op, profileId, passphrase: password, bytes: boundedBytes(raw.bytes, MAX_BACKUP_BYTES) });
+  }
+  if (op === 'inspectBackup') {
+    const password = passphrase(raw.passphrase);
+    return Object.freeze({ ...base, operation: op, passphrase: password, bytes: boundedBytes(raw.bytes, MAX_BACKUP_BYTES) });
   }
   if (op === 'planRetention') {
     const nowMs = raw.nowMs;
@@ -358,6 +365,9 @@ export function parseRuntimeMessage(input: unknown): RuntimeMessage {
   if (base.operation === 'checkBackupVerification') {
     const value = exact(result.value, ['verification']);
     try { return Object.freeze({ ...base, operation: base.operation, result: Object.freeze({ ok: true, value: Object.freeze({ verification: value.verification === null ? null : parseBackupVerificationReceipt(value.verification) }) }) }); } catch { return fail(); }
+  }
+  if (base.operation === 'inspectBackup') {
+    try { return Object.freeze({ ...base, operation: base.operation, result: Object.freeze({ ok: true, value: parseBackupInspection(result.value) }) }); } catch { return fail(); }
   }
   if (base.operation === 'planRetention') return Object.freeze({ ...base, operation: base.operation, result: Object.freeze({ ok: true, value: parseRuntimeRetentionPreview(result.value) }) });
   if (base.operation === 'exportEncrypted') return Object.freeze({ ...base, operation: base.operation, result: Object.freeze({ ok: true, value: encryptedExport(result.value) }) });

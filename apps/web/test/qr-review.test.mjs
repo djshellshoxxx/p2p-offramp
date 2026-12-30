@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import { parseRecoveryReferenceExportBytes } from '../../../packages/schemas/index.ts';
 import { createQrReviewController } from '../src/qr/review-controller.ts';
 import { CandidateAttemptAdmission } from '../src/content-policy/local-policy.ts';
 import { createQrEnvelope, createReplayLedger, encodeQrText, MAX_QR_TEXT_LENGTH } from '../../../packages/qr/index.ts';
@@ -144,4 +145,23 @@ test('owned camera pixels are wiped even when admission refuses before decoder w
     assert.equal((await busy.reviewPixels(pixels)).code, 'BUSY');
     assert.ok(pixels.pixels.every(byte => byte === 0), 'busy admission');
   } finally { busy.dispose(); hashing.resolve(new Uint8Array(32)); await pending; }
+});
+
+test('a recovery reference file is fingerprinted only under the format it declares; v2 has no fingerprint format', async () => {
+  const text = version => new TextEncoder().encode(JSON.stringify({ format: `p2p-offramp/offline-recovery-references/v${version}`,
+    authority: 'unverified-offline-reference', localSnapshotRevision: 1, items: [{ recordId: 'f'.repeat(32), intentId: Buffer.alloc(32, 1).toString('base64url'),
+      binding: { chain: 'evm', networkId: 'evm:1', deploymentId: 'escrow-v1', tradeId: 'trade-1' }, account: `0x${'12'.repeat(20)}`,
+      action: 'release', storedState: 'finalized', chainReference: `0x${'cd'.repeat(32)}`, nonce: null }],
+    ...(version === 2 ? { evidenceScope: 'listed-items-only', unresolvedSubmissions: [] } : {}) }));
+  const V1 = 'p2p-offramp/offline-recovery-references/v1';
+  parseRecoveryReferenceExportBytes(text(2)); // a valid v2 file, so only its format can be the reason
+  const { controller } = fixture();
+  for (const format of [V1, 'p2p-offramp/offline-recovery-references/v2']) {
+    assert.deepEqual(await controller.createFingerprint(file(text(2)), format), { ok: false, code: 'FILE_FORMAT' });
+    assert.equal(controller.getSnapshot().review, null);
+  }
+  assert.equal((await controller.createFingerprint(file(text(1)), V1)).ok, true);
+  assert.equal((await controller.confirm()).ok, true);
+  assert.equal((await controller.compareFingerprint(file(text(2)))).code, 'FILE_FORMAT');
+  controller.dispose();
 });
