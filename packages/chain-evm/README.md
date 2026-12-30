@@ -63,8 +63,10 @@ What it does not establish:
 
 - At height `N` the header must equal `H`, otherwise the read fails with `INTEGRITY_FAILURE`.
 - Below `N` the reader starts from the `parentHash` in the finalized header response that named `H`, and reads one header per height with `eth_getBlockByNumber`, down to the receipt's height. Each header must have the hash its child names. A null, malformed, mislabelled or mismatched header fails with `INTEGRITY_FAILURE`; a refused request fails with `UNAVAILABLE`. A backend on a short fork can no longer make its own receipt, transaction and header at an older height look final.
-- If the walk completes and the receipt names a different block at that height, the result is `reorged` with unknown success.
-- Above `N` the header is matched by height only. Such a receipt is never more than `pending`, but a forked backend can still affect whether it reads `pending` or `reorged`.
+- If the walk completes and the receipt names a different block at that height, `receipt()` returns `reorged` with unknown success. `settlement()` and `withdrawal()` return no evidence and fail with `INTEGRITY_FAILURE`.
+- Above `N` the header is matched by height only. For `receipt()` such a receipt is never more than `pending`, but a forked backend can still affect whether it reads `pending` or `reorged`. `settlement()` and `withdrawal()` report neither: they fail with `UNAVAILABLE` for a well-formed inclusion above `N`.
+
+Each `receipt()` result names the head it used as `classifiedAgainst` (`N` and `H` of that call). Judge the receipt's height against that value, not against the head of an earlier call: heads can advance, and behind a load balancer they can also go back.
 
 The walk covers at most `MAX_ANCESTOR_WALK` (256) blocks. A receipt further below `H` fails with `UNAVAILABLE` before any ancestor header is read. The reads are sequential, use one job slot and share the job's deadline, so a slow RPC can reach `TIMEOUT` earlier. Neither result says anything about the transaction, and neither makes it safe to resend. Nothing falls back to a height-only match or to `latest`. Older receipts would need a state or receipt proof, which is not implemented; `read()` still reports the escrow state at `H`.
 

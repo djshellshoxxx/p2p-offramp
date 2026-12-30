@@ -167,6 +167,50 @@ test('CLOSED and an app close forfeit the allowance of that subscription only', 
   } finally { pool.close(); }
 });
 
+test('a forfeited allowance is gone at once: over-bucket frames of an ended subscription are not even parsed', async () => {
+  for (const end of ['relay-closed', 'app-close', 'eose']) {
+    const { net, pool, subscribe, open } = setup();
+    try {
+      const ended = subscribe(adFilter(100)), other = subscribe(wrapFilter(100)); await open();
+      const s = net.sockets[0];
+      if (end === 'app-close') ended.close();
+      else s.deliver(JSON.stringify(end === 'eose' ? ['EOSE', ended.id] : ['CLOSED', ended.id, 'x']));
+      for (let i = 0; i < POOL_LIMITS.burst; i++) s.deliver('["NOTICE","x"]'); // spends the bucket, so only an allowance can admit more
+      const late = JSON.stringify(['EVENT', ended.id, fake()]), lateEose = JSON.stringify(['EOSE', ended.id]);
+      const cost = parseCost(() => { for (let i = 0; i < 50; i++) { s.deliver(late); s.deliver(lateEose); } });
+      assert.equal(cost.frames, 0, `${end}: no inspection is left`);
+      flood(s, other.id, 100, WRAP_KIND); assert.equal(other.events, 100, `${end}: the other allowance is whole`);
+    } finally { pool.close(); }
+  }
+});
+
+test('a spent inspection budget still admits exactly one EOSE inspection for that subscription', async () => {
+  const { net, pool, subscribe, open } = setup();
+  try {
+    const ads = subscribe(adFilter(50)), wraps = subscribe(wrapFilter(100)); await open();
+    const s = net.sockets[0], same = fake();
+    for (let i = 0; i < 500; i++) event(s, ads.id, same); // duplicates spend the whole budget
+    assert.equal(ads.events, 1);
+    const cost = parseCost(() => { for (let i = 0; i < 50; i++) eose(s, ads.id); event(s, ads.id, fake()); });
+    assert.equal(ads.eose, 1, 'the end of stored history is not lost'); assert.equal(ads.events, 1);
+    assert.equal(cost.frames, 1, 'one inspection, then the subscription is live and shed unparsed');
+    assert.equal(wraps.eose, 0); flood(s, wraps.id, 100, WRAP_KIND); eose(s, wraps.id);
+    assert.deepEqual([wraps.events, wraps.eose], [100, 1]); assert.equal(statusOf(pool).penalty, 0);
+  } finally { pool.close(); }
+});
+
+test('the reserved EOSE inspection cannot be renewed: malformed EOSE frames spend it once', async () => {
+  const { net, pool, subscribe, open, time } = setup();
+  try {
+    const ads = subscribe(adFilter(50)); await open();
+    const s = net.sockets[0], same = fake(); for (let i = 0; i < 500; i++) event(s, ads.id, same);
+    const cost = parseCost(() => { for (let i = 0; i < 200; i++) s.deliver(`["EOSE","${ads.id}",{`); });
+    assert.equal(cost.frames, 1); assert.equal(ads.eose, 0); assert.equal(statusOf(pool).penalty, 0);
+    eose(s, ads.id); assert.equal(ads.eose, 0);
+    time.ms += 500; eose(s, ads.id); assert.equal(ads.eose, 1, 'the ordinary bucket still ends the replay once a token is back');
+  } finally { pool.close(); }
+});
+
 test('the allowance is per relay: one relay spending its own leaves the other relay untouched', async () => {
   const { net, pool, subscribe, open } = setup({ ids: ['relay-a', 'relay-b'] });
   try {

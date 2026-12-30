@@ -11,12 +11,16 @@
  *   via the injected verifier immediately before every retry attempt.
  * - Enforces strict per-event retry cap, minimum retry cooldown, total entry count cap, total
  *   UTF-8 byte memory cap, TTL expiration, and a per-relay attempt ledger.
+ * - An advert is never sent again at or after its own NIP-40 expiry, nor once a same-author deletion for its order with an
+ *   equal or later `created_at` was registered here. Register every deletion when it is first published, whatever its outcome:
+ *   the store cannot know about one it never saw. Nor is it sent once a newer advert of the same author and order (higher
+ *   revision or later `created_at`) was registered here: register every published revision. Adverts need Unix milliseconds for every time argument.
  * - ZERO automatic background resubmission: every retry requires explicit caller invocation with
  *   `manualTrigger: true`.
  * - Relay publication outcomes are discovery/delivery metadata only (`authority: 'relay-discovery-only'`)
  *   and never block independent on-chain escrow recovery (`independentEscrowRecoveryAvailable: true`).
  */
-import { AD_KIND, DELETION_KIND, parseAdContent, parseDeletion } from './ad.ts';
+import { adKey, DELETION_KIND, MAX_AD_LIFETIME_SECONDS, parseDeletion, validateAdEvent } from './ad.ts';
 import { encodeEvent, FRAME_LIMITS, isHex64, parseEvent, type EventCrypto, type NostrEvent } from './nip01.ts';
 import type { PublishResult } from './pool.ts';
 import { indexedValues } from './snapshot.ts';
@@ -36,6 +40,10 @@ export const RETRANSMIT_LIMITS = Object.freeze({
   defaultTtlMs: 300_000,
   maxTtlMs: 3_600_000,
   maxRelaysPerEvent: 16,
+  /** Orders whose deletion is remembered, each until no advert it covers can still be alive. */
+  maxWithdrawnOrders: 512,
+  /** Orders whose newest advert is remembered, each until no advert created up to then can still be alive. */
+  maxAdvertisedOrders: 512,
 });
 
 export type RetransmitEventCategory =
@@ -55,6 +63,8 @@ export type RetransmitError =
   | 'CONFLICT'
   | 'NOT_FOUND'
   | 'EXPIRED'
+  | 'WITHDRAWN'
+  | 'SUPERSEDED'
   | 'LIMIT_EXCEEDED'
   | 'RETRY_CAP_REACHED'
   | 'COOLDOWN_ACTIVE'
@@ -98,7 +108,7 @@ export interface RelayAttemptRecord {
 export interface RetransmitEligibility {
   readonly eligible: boolean;
   readonly eventId: string;
-  readonly reason: 'eligible' | 'expired' | 'in-flight' | 'retry-cap-reached' | 'cooldown-active' | 'already-accepted' | 'no-eligible-relays';
+  readonly reason: 'eligible' | 'withdrawn' | 'superseded' | 'expired' | 'in-flight' | 'retry-cap-reached' | 'cooldown-active' | 'already-accepted' | 'no-eligible-relays';
   readonly eligibleRelayIds: readonly string[];
   readonly retriesUsed: number;
   readonly retriesRemaining: number;
@@ -233,9 +243,8 @@ function validateCategoryEvent(event: NostrEvent, category: RetransmitEventCateg
   if (event.kind === NIP04_FORBIDDEN_KIND) return false;
   switch (category) {
     case 'advert': {
-      if (event.kind !== AD_KIND || event.tags.length !== 3) return false;
-      const ad = parseAdContent(event.content);
-      return ad !== null && ad.maker === event.pubkey;
+      // Judged at its own creation time: kind, tags, content, maker and lifetime. Expiry against the clock is checked separately.
+      return validateAdEvent(event, event.created_at).ok;
     }
     case 'deletion': {
       if (event.kind !== DELETION_KIND) return false;
@@ -250,6 +259,14 @@ function validateCategoryEvent(event: NostrEvent, category: RetransmitEventCateg
       return pTags.length === 1 && pTags[0]!.length === 2 && isHex64(pTags[0]![1]) && event.content.length > 0;
     }
   }
+}
+
+/** Order key and expiry of an advert that passed `validateCategoryEvent`. */
+function advertTerms(event: NostrEvent): { readonly orderKey: string; readonly createdAt: number; readonly revision: number; readonly expiresAtMs: number } | null {
+  const checked = validateAdEvent(event, event.created_at);
+  if (!checked.ok) return null;
+  const { author, createdAt, ad } = checked.value;
+  return { orderKey: adKey(author, ad.orderId), createdAt, revision: ad.revision, expiresAtMs: Number(ad.expiresAtSeconds) * 1000 };
 }
 
 function cloneFrozenEvent(event: NostrEvent): NostrEvent {
@@ -300,6 +317,11 @@ interface StoredEventEntry {
   readonly byteLength: number;
   readonly registeredAtMs: number;
   readonly expiresAtMs: number;
+  /** Adverts only: the order this event lists. */
+  readonly orderKey: string | null;
+  readonly revision: number;
+  /** Adverts only: why this event must never be sent again. */
+  retired: 'withdrawn' | 'superseded' | null;
   inFlight: boolean;
   retriesUsed: number;
   lastRetryAtMs: number | null;
@@ -331,7 +353,9 @@ function computeEligibility(entry: StoredEventEntry, nowMs: number, cfg: StoreCo
 
   let reason: RetransmitEligibility['reason'] = 'eligible';
   let nextRetryAtMs: number | null = null;
-  if (allAccepted) {
+  if (entry.retired !== null) {
+    reason = entry.retired;
+  } else if (allAccepted) {
     reason = 'already-accepted';
   } else if (expired) {
     reason = 'expired';
@@ -411,6 +435,10 @@ export function createRetransmitStore(options: RetransmitStoreOptions): Retransm
   const cfg: StoreConfig = Object.freeze({ verifier, maxEntries, maxTotalBytes, maxRetriesPerEvent, minRetryIntervalMs, defaultTtlMs });
   const entries = new Map<string, StoredEventEntry>();
   let totalBytes = 0;
+  /** Order key -> newest registered deletion time (seconds). Survives removal of both the deletion and the advert. */
+  const withdrawals = new Map<string, number>();
+  /** Order key -> newest registered advert. Survives removal of that advert. */
+  const newest = new Map<string, { readonly createdAt: number; readonly revision: number }>();
 
   const verifySafe = (event: NostrEvent): boolean => {
     try { return cfg.verifier.verifyEvent(event) === true; } catch { return false; }
@@ -426,6 +454,9 @@ export function createRetransmitStore(options: RetransmitStoreOptions): Retransm
   };
 
   const purgeExpired = (nowMs: number): { removedCount: number; reclaimedBytes: number } => {
+    // An advert a deletion covers was created no later than it, so it expires within one advert lifetime of the deletion.
+    for (const [key, deletedAt] of withdrawals) if (nowMs >= (deletedAt + MAX_AD_LIFETIME_SECONDS) * 1000) withdrawals.delete(key);
+    for (const [key, { createdAt }] of newest) if (nowMs >= (createdAt + MAX_AD_LIFETIME_SECONDS) * 1000) newest.delete(key);
     let removedCount = 0;
     let reclaimedBytes = 0;
     for (const [id, entry] of entries) {
@@ -437,6 +468,26 @@ export function createRetransmitStore(options: RetransmitStoreOptions): Retransm
       }
     }
     return { removedCount, reclaimedBytes };
+  };
+
+  /** Applies a verified deletion. Stored adverts are withdrawn first, so a full record never leaves one sendable. */
+  const withdraw = (key: string, deletedAt: number): boolean => {
+    for (const entry of entries.values()) if (entry.orderKey === key && entry.event.created_at <= deletedAt) entry.retired = 'withdrawn';
+    const prior = withdrawals.get(key);
+    if (prior === undefined && withdrawals.size >= RETRANSMIT_LIMITS.maxWithdrawnOrders) return false;
+    withdrawals.set(key, Math.max(prior ?? 0, deletedAt));
+    return true;
+  };
+  /** Records a verified advert that is not older than the newest known one, and retires the stored older ones first. */
+  const supersede = (advert: NonNullable<ReturnType<typeof advertTerms>>): RetransmitError | null => {
+    const { orderKey, createdAt, revision } = advert, prior = newest.get(orderKey);
+    if (prior !== undefined && (createdAt < prior.createdAt || revision < prior.revision)) return 'SUPERSEDED';
+    for (const entry of entries.values()) {
+      if (entry.orderKey === orderKey && entry.retired === null && (entry.event.created_at < createdAt || entry.revision < revision)) entry.retired = 'superseded';
+    }
+    if (prior === undefined && newest.size >= RETRANSMIT_LIMITS.maxAdvertisedOrders) return 'LIMIT_EXCEEDED';
+    newest.set(orderKey, { createdAt, revision });
+    return null;
   };
 
   const store: RetransmitStore = {
@@ -460,6 +511,20 @@ export function createRetransmitStore(options: RetransmitStoreOptions): Retransm
       if (parsed === null || !validateCategoryEvent(parsed, typedCategory)) return err('INVALID_EVENT');
       if (!verifySafe(parsed)) return err('INTEGRITY_FAILURE');
 
+      // Reclaim expired non-in-flight entries before enforcing capacity caps, but never the one being registered again.
+      const known = entries.has(parsed.id);
+      if (!known) purgeExpired(registeredAtMs);
+      const deleted = typedCategory === 'deletion' ? parseDeletion(parsed) : null;
+      if (deleted !== null && !withdraw(deleted.key, deleted.createdAt)) return err('LIMIT_EXCEEDED');
+      const advert = typedCategory === 'advert' ? advertTerms(parsed) : null;
+      if (advert !== null && !known) {
+        if (advert.createdAt <= (withdrawals.get(advert.orderKey) ?? -1)) return err('WITHDRAWN');
+        // Before the expiry check: an expired newer advert still replaced the older one.
+        const refusal = supersede(advert);
+        if (refusal !== null) return err(refusal);
+        if (registeredAtMs >= advert.expiresAtMs) return err('EXPIRED');
+      }
+
       const canonicalFrame = encodeEvent(parsed);
       const byteLength = encoder.encode(canonicalFrame).byteLength;
       if (byteLength > FRAME_LIMITS.maxFrameBytes) return err('LIMIT_EXCEEDED');
@@ -470,8 +535,6 @@ export function createRetransmitStore(options: RetransmitStoreOptions): Retransm
         return { ok: true, value: Object.freeze({ entry: snapshotEntry(existing, registeredAtMs, cfg), duplicate: true }) };
       }
 
-      // Reclaim expired non-in-flight entries before enforcing capacity caps.
-      purgeExpired(registeredAtMs);
       if (entries.size >= cfg.maxEntries || totalBytes + byteLength > cfg.maxTotalBytes) return err('LIMIT_EXCEEDED');
 
       const relays = new Map<string, MutableRelayAttempt>();
@@ -494,7 +557,10 @@ export function createRetransmitStore(options: RetransmitStoreOptions): Retransm
         canonicalFrame,
         byteLength,
         registeredAtMs,
-        expiresAtMs: registeredAtMs + ttlMs,
+        expiresAtMs: Math.min(registeredAtMs + ttlMs, advert?.expiresAtMs ?? Infinity),
+        orderKey: advert?.orderKey ?? null,
+        revision: advert?.revision ?? 0,
+        retired: null,
         inFlight: false,
         retriesUsed: 0,
         lastRetryAtMs: null,
@@ -545,6 +611,8 @@ export function createRetransmitStore(options: RetransmitStoreOptions): Retransm
 
       const eligibility = computeEligibility(entry, raw.nowMs, cfg);
       if (!eligibility.eligible) {
+        if (eligibility.reason === 'withdrawn') return err('WITHDRAWN');
+        if (eligibility.reason === 'superseded') return err('SUPERSEDED');
         if (eligibility.reason === 'expired') return err('EXPIRED');
         if (eligibility.reason === 'in-flight') return err('IN_FLIGHT');
         if (eligibility.reason === 'retry-cap-reached') return err('RETRY_CAP_REACHED');

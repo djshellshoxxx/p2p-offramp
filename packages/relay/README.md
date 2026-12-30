@@ -17,18 +17,20 @@ and remote evidence remain at their original specification/handoff paths.
 
 ## Canonical pool: stored history and subscription end
 
-Both rules live in `createRelayPool` (`src/pool.ts`) and are covered by `pool-history-replay.test.mjs` and
-`pool-subscription-closed.test.mjs`.
+Both rules live in `createRelayPool` (`src/pool.ts`) and are covered by `pool-history-replay.test.mjs`,
+`pool-stored-history.test.mjs` and `pool-subscription-closed.test.mjs`.
 
 **Stored-history allowance.** A relay replays stored events right after `REQ`, faster than the per-relay token bucket
 (burst 20, 120 per minute), so the bucket alone delivered only about 20 of a 50-event replay. Each subscription now has a
 pre-EOSE allowance on each relay: the sum of its normalized filter limits, at most `POOL_LIMITS.maxFilterLimit` (100).
-Frames that arrive over the bucket are inspected only while a subscription is still before EOSE, and are delivered while
-that subscription has allowance left, so the pre-EOSE total is bounded by the sum of the live subscriptions' limits.
+A frame that arrives over the bucket is inspected only if its opening names a subscription that is still before EOSE, is
+charged to that subscription alone, and is delivered while that subscription has allowance left, so the pre-EOSE total is bounded by the sum of the live subscriptions' limits.
 
 - Duplicates (same subscription and event id) never consume the allowance and still do no signature work.
 - A bounded inspection budget (twice the allowance per subscription) caps how many over-bucket frames are parsed, so a
-  flood cannot turn the allowance into unbounded parse work.
+  flood cannot turn the allowance into unbounded parse work. When it is spent, one more inspection stays reserved for that
+  subscription's `EOSE`, so the end of its stored history is not lost behind duplicates. It is used once and never renewed
+  on that connection.
 - After EOSE, beyond the subscription limit, or for any frame that is not stored history of a live subscription, the
   existing bucket, overload ban (three consecutive overloaded 10 s windows) and penalties apply unchanged. Shed frames
   are not penalized and over-bucket frames still count toward the overload windows.
@@ -46,13 +48,44 @@ silent, so ad discovery or the gift-wrap inbox could just stop. `SubscriptionHan
 - The relay stays `open`, nothing is penalized and the pool never resubscribes by itself. The owner decides whether to
   subscribe again, for example with a new `since`. A later reconnect still re-sends the original `REQ`.
 
+## Canonical pool: explicit reconnect
+
+`reconnect()` is for a user who asks for a new connection. It drops the current connections and opens new ones for the same
+subscriptions, with the same ids and dedupe, so the owner keeps its sessions and does not subscribe again.
+
+- At most once per `POOL_LIMITS.minManualReconnectIntervalMs` (10 s). A refused call returns `COOLDOWN_ACTIVE` with
+  `retryAfterMs` and changes nothing. The other refusals are `CLOSED`, `NO_SUBSCRIPTION`, `NO_RELAY` and `RELAY_BANNED`.
+- `ok: true` means that the connections were dropped and may be opened again, not that a relay is connected. Read `status()`.
+- A publish in flight settles as `unknown`: the relay may already have the event. Nothing is published again.
+- A `failed` or `blocked` relay is tried again with a new reconnect budget. A `banned` relay stays banned, penalties are kept,
+  and every new socket needs a new permit from the transport policy. Sockets that are still closing keep their slot.
+- The pool never calls it. It is covered by `pool-reconnect.test.mjs`.
+
+## Explicit re-send of an identical signed event
+
+`createRetransmitStore` (`src/retransmit.ts`) keeps a signed event whose delivery is unknown and sends exactly that event again
+when the user asks (`manualTrigger: true`), within a retry cap, a cooldown and a lifetime. It signs nothing and has no timer.
+For public adverts and their deletions:
+
+- An advert is refused with `EXPIRED` from its own expiry on, even if the store lifetime is longer. Pass Unix milliseconds.
+- Register each deletion when it is first published, whatever its outcome. From then on every advert of that order created at or
+  before the deletion is refused with `WITHDRAWN`, also after both entries were removed. A later republish is not affected.
+- Register each published revision too. An advert is refused with `SUPERSEDED` once one of the same author and order with a higher
+  revision or a later creation time was registered, also after that one was removed, expired or did not fit.
+- The deletion itself can be sent again until a relay accepts it. Neither proves that a relay removed the advert.
+- The record is in memory. After a restart the store knows no earlier deletion or revision, so do not rebuild it from old adverts.
+
+Covered by `retransmit.test.mjs` and `retransmit-adverts.test.mjs`.
+
 ## Canonical pool: publish slots
 
 Read and publish sockets share the `maxRelays` budget. A publish settles on the relay's answer, but its
 socket keeps the slot until the native close event, which arrives in a later task. A publish started before that is refused
 with `LIMIT_EXCEEDED` and opens nothing. `publishSlot(signal)` waits for the slots, for at most `publishTimeoutMs`, and
 returns whether they are free. It sends and reserves nothing. Call it before a step that cannot be undone and must be
-followed by a publish. It is covered by `pool-publish-slot.test.mjs`.
+followed by a publish. `awaitPublishSlot(signal)` is the same wait and returns `{ free: true }` or `{ free: false, reason }`
+with the reason `RELAY_BANNED`, `NO_RELAY`, `TIMEOUT`, `CANCELLED` or `CLOSED`. Only `TIMEOUT` can be cured by asking again. A
+ban lasts for the life of the pool, so tell the user that instead of asking them to wait. Both are covered by `pool-publish-slot.test.mjs`.
 
 ## Restricted local advertisement and relay boundary
 
