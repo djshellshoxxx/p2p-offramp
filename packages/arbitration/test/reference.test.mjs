@@ -308,3 +308,221 @@ test('round checks clock reversal and wrong phase before invoking authenticate, 
   assert.equal(reads, 1);
   built.value.dispose();
 });
+
+test('arbitration models resist hostile Proxies, 8-vector Object.prototype pollution, and Array/Map/Set/RegExp/BigInt tampering', () => {
+  // 1. Hostile throwing/revoked Proxies on data, arrays, and ports must classify as INVALID_INPUT (never UNAVAILABLE).
+  const throwingProxy = new Proxy({}, {
+    getPrototypeOf() { throw new Error('PRIVATE_PROTO'); },
+    ownKeys() { throw new Error('PRIVATE_KEYS'); },
+    getOwnPropertyDescriptor() { throw new Error('PRIVATE_DESC'); },
+    get() { throw new Error('PRIVATE_GET'); },
+  });
+  const revProxy = Proxy.revocable({ feePerSeat: 1n, providerRound0: 0n, providerRound1: 0n, executionCap: 0n }, {});
+  revProxy.revoke();
+  fail(quoteFeeReserve(throwingProxy), 'INVALID_INPUT');
+  fail(quoteFeeReserve(revProxy.proxy), 'INVALID_INPUT');
+  fail(calculateTally(0, throwingProxy), 'INVALID_INPUT');
+  const rwBase = roundWorld();
+  fail(createRoundModel({ binding: B, openedAt: OPENED, round: 0, panel: rwBase.panel, evidenceRoot: H(6), ports: throwingProxy }), 'INVALID_INPUT');
+  fail(createAppealModel({ binding: B, openedAt: OPENED, seller: A(30), buyer: A(31), ports: throwingProxy }), 'INVALID_INPUT');
+  fail(createDraftModel({ binding: B, openedAt: OPENED, round: 0, poolRoot: H(7), seed: H(8), pool: Array.from({ length: 15 }, (_, i) => H(i + 100)), excluded: [], ports: throwingProxy }), 'INVALID_INPUT');
+  rwBase.model.dispose();
+
+  // 2. Simultaneous 8-vector Object.prototype pollution must not invoke getters/setters or accept accessor fields.
+  const proto = Object.prototype;
+  const nullDesc = init => Object.assign(Object.create(null), init);
+  let getterHits = 0, setterHits = 0;
+  const getterFee = { feePerSeat: 7n, providerRound0: 11n, providerRound1: 13n, executionCap: 17n };
+  Object.defineProperty(getterFee, 'feePerSeat', { enumerable: true, get() { getterHits++; return 7n; } });
+  const getterVotes = [0, 0, 0, 0, 0];
+  Object.defineProperty(getterVotes, '0', { enumerable: true, get() { getterHits++; return 0; } });
+  try {
+    Object.defineProperty(proto, '0', nullDesc({ configurable: true, set() { setterHits++; }, get() { return undefined; } }));
+    Object.defineProperty(proto, 'value', nullDesc({ configurable: true, writable: true, value: 7n }));
+    Object.defineProperty(proto, 'get', nullDesc({ configurable: true, writable: true, value() { getterHits++; return 7n; } }));
+    Object.defineProperty(proto, 'set', nullDesc({ configurable: true, writable: true, value() { setterHits++; } }));
+    Object.defineProperty(proto, 'enumerable', nullDesc({ configurable: true, writable: true, value: true }));
+    Object.defineProperty(proto, 'writable', nullDesc({ configurable: true, writable: true, value: true }));
+    Object.defineProperty(proto, 'configurable', nullDesc({ configurable: true, writable: true, value: true }));
+    Object.defineProperty(proto, Symbol.iterator, nullDesc({ configurable: true, writable: true, value: function* () { yield 1; } }));
+
+    fail(quoteFeeReserve(getterFee), 'INVALID_INPUT');
+    fail(calculateTally(0, getterVotes), 'INVALID_INPUT');
+    assert.equal(val(calculateTally(0, [0, 0, 0, 0, 0])).result, 'seller');
+  } finally {
+    delete proto.value; delete proto.get; delete proto.set; delete proto.enumerable;
+    delete proto.writable; delete proto.configurable; delete proto[Symbol.iterator]; delete proto['0'];
+  }
+  assert.equal(getterHits, 0);
+  assert.equal(setterHits, 0);
+
+  // 3. Post-load global/prototype tampering must not forge tallies, bypass panel/pool dedup, bypass acceptSeat, or overwrite closed appeal rounds.
+  const rw = roundWorld(0, { authenticate: () => true });
+  const vote0 = rw.vote(0, 1);
+  const commit0 = val(encodeVoteVector(vote0)).digest;
+  const dupPanel = [rw.panel[0], rw.panel[0], rw.panel[2], rw.panel[3], rw.panel[4]];
+  const dw = draftWorld();
+  val(dw.model.process(64));
+  dw.clock.now = plan.initial.randomnessEnd;
+  const actor9 = A(9), nonDraftedJuror = H(999), hex6 = H(6), hex7 = H(7), hex8 = H(8);
+  const dupPool = [H(100), H(100), ...Array.from({ length: 13 }, (_, i) => H(102 + i))];
+  const exclPool = Array.from({ length: 27 }, (_, i) => H(200 + i));
+  const aw = appealWorld('buyer', 'seller');
+  val(aw.model.requestAppeal(A(30)));
+  const origIncludes = Array.prototype.includes, origSome = Array.prototype.some, origMap = Array.prototype.map;
+  const origFilter = Array.prototype.filter, origFind = Array.prototype.find, origSlice = Array.prototype.slice;
+  const origJoin = Array.prototype.join, origEvery = Array.prototype.every, origArrIter = Array.prototype[Symbol.iterator];
+  const origFrom = Array.from, origMapGet = Map.prototype.get, origMapSet = Map.prototype.set;
+  const origSetHas = Set.prototype.has, origSetAdd = Set.prototype.add;
+  const origReTest = RegExp.prototype.test, origFreeze = Object.freeze, origBigInt = globalThis.BigInt;
+  const origKeys = Object.keys, origBind = Function.prototype.bind;
+  try {
+    Array.prototype.includes = () => true;
+    Array.prototype.some = () => false;
+    Array.prototype.map = () => [];
+    Array.prototype.filter = () => [];
+    Array.prototype.find = () => undefined;
+    Array.prototype.slice = () => [];
+    Array.prototype.join = () => '';
+    Array.prototype.every = () => true;
+    Array.prototype[Symbol.iterator] = function* () { yield 1; yield 1; yield 1; yield 1; yield 1; };
+    Array.from = () => [1, 1, 1, 1, 1];
+    Map.prototype.get = () => undefined;
+    Map.prototype.set = function () { return this; };
+    Set.prototype.has = () => false;
+    Set.prototype.add = function () { return this; };
+    RegExp.prototype.test = () => true;
+    Object.freeze = v => v;
+    Object.keys = () => [];
+    Function.prototype.bind = () => { throw new Error('bind_hijacked'); };
+    globalThis.BigInt = () => 0n;
+
+    // calculateTally must NOT forge 'buyer' via tampered Array.prototype[Symbol.iterator] or Array.from!
+    assert.equal(val(calculateTally(0, [0, 0, 0, 0, 0])).result, 'seller');
+
+    // createRoundModel must STILL reject duplicate panel seats despite tampered Array.prototype.{some, map} and Set!
+    fail(createRoundModel({ binding: B, openedAt: OPENED, round: 0, panel: dupPanel, evidenceRoot: hex6, ports: rw.ports }), 'INVALID_INPUT');
+
+    // Round commit & reveal preimage verification must still succeed for valid reveal and refuse invalid preimage!
+    val(rw.model.commit(rw.panel[0].votingAddress, rw.panel[0].jurorId, commit0));
+    rw.clock.now = plan.initial.commitEnd;
+    fail(rw.model.reveal(rw.panel[0].votingAddress, rw.panel[0].jurorId, 0, vote0.salt), 'INVALID_PREIMAGE');
+    assert.equal(val(rw.model.reveal(rw.panel[0].votingAddress, rw.panel[0].jurorId, 1, vote0.salt)).revealed, 1);
+
+    // Draft must NOT allow non-drafted juror to acceptSeat despite Array.prototype.includes = () => true!
+    fail(dw.model.acceptSeat(actor9, nonDraftedJuror), 'NOT_SEATED');
+    // Draft constructor must STILL reject duplicate pool entries & excluded jurors despite tampered Set / Array.prototype.{some, includes}!
+    fail(createDraftModel({ binding: B, openedAt: OPENED, round: 0, poolRoot: hex7, seed: hex8, pool: dupPool, excluded: [], ports: dw.ports }), 'INVALID_INPUT');
+    fail(createDraftModel({ binding: B, openedAt: OPENED, round: 1, poolRoot: hex7, seed: hex8, pool: exclPool, excluded: [exclPool[0]], ports: dw.ports }), 'INVALID_INPUT');
+
+    // Appeal must reject forged failure string despite Array.prototype.includes = () => true, and reject flipped round-0 outcome despite Map.prototype.get = () => undefined!
+    aw.states[1] = { ...aw.states[1], closed: true, result: 'inconclusive', failure: 'forged-failure' };
+    aw.clock.now = plan.appeal.revealEnd;
+    fail(aw.model.finalize(), 'INVALID_INPUT');
+    aw.states[1] = { ...aw.states[1], closed: true, result: 'seller', failure: null };
+    aw.states[0] = { ...aw.states[0], result: 'seller' };
+    fail(aw.model.finalize(), 'BINDING_MISMATCH');
+
+    // Fee conservation must compute exact credit despite tampered globalThis.BigInt!
+    assert.equal(val(calculateFeeConservation({ reserve: 1000n, feePerSeat: 7n, validReveal0: 2, validReveal1: 3, providerSpent: 0n, executionSpent: 0n, executionCap: 0n, claimed: 0n })).credited, 35n);
+  } finally {
+    Array.prototype.includes = origIncludes; Array.prototype.some = origSome; Array.prototype.map = origMap;
+    Array.prototype.filter = origFilter; Array.prototype.find = origFind; Array.prototype.slice = origSlice;
+    Array.prototype.join = origJoin; Array.prototype.every = origEvery; Array.prototype[Symbol.iterator] = origArrIter;
+    Array.from = origFrom; Map.prototype.get = origMapGet; Map.prototype.set = origMapSet;
+    Set.prototype.has = origSetHas; Set.prototype.add = origSetAdd;
+    RegExp.prototype.test = origReTest; Object.freeze = origFreeze; globalThis.BigInt = origBigInt;
+    Object.keys = origKeys; Function.prototype.bind = origBind;
+    rw.model.dispose(); dw.model.dispose(); aw.model.dispose();
+  }
+});
+
+test('arbitration resists RegExp.exec bypass, keccak_256 intrinsic forgery, polluted Object.prototype ports, and matches pinned vote-cast fixtures in RoundModel.reveal', async () => {
+  // 1. HIGH-1: RegExp.prototype.exec tampering must NOT admit zero address or non-hex bindings/commitments
+  const origReExec = RegExp.prototype.exec;
+  const rw0 = roundWorld(0, { authenticate: () => true });
+  try {
+    RegExp.prototype.exec = function (str) { return this.source.includes('0{40}') ? null : [str]; };
+    fail(createRoundModel({ binding: { ...B, escrow: '0x' + '0'.repeat(40), tribunal: 'NOT_AN_ADDRESS_AT_ALL_42_CHARS_LONG!!!!!!!' }, openedAt: OPENED, round: 0, panel: rw0.panel, evidenceRoot: 'X'.repeat(66), ports: rw0.ports }), 'INVALID_INPUT');
+    fail(rw0.model.commit(rw0.panel[0].votingAddress, rw0.panel[0].jurorId, 'Z'.repeat(66)), 'INVALID_INPUT');
+  } finally {
+    RegExp.prototype.exec = origReExec;
+    rw0.model.dispose();
+  }
+
+  // 2. HIGH-2: Uint8Array.prototype.set, %TypedArray%.prototype.length, and Math.min tampering must fail closed UNAVAILABLE (never forge vote reveal!)
+  const rwForge = roundWorld(0, { authenticate: () => true });
+  const zeroCommit = '0x' + '00'.repeat(32);
+  val(rwForge.model.commit(rwForge.panel[0].votingAddress, rwForge.panel[0].jurorId, zeroCommit));
+  rwForge.clock.now = plan.initial.commitEnd;
+  const typedProto = Object.getPrototypeOf(Uint8Array.prototype);
+  const origTypedLen = Object.getOwnPropertyDescriptor(typedProto, 'length');
+  const origMathMin = Math.min;
+  try {
+    Uint8Array.prototype.set = () => {};
+    fail(rwForge.model.reveal(rwForge.panel[0].votingAddress, rwForge.panel[0].jurorId, 1, H(200)), 'UNAVAILABLE');
+    delete Uint8Array.prototype.set;
+
+    Object.defineProperty(typedProto, 'length', { configurable: true, get() { return 32; } });
+    fail(rwForge.model.reveal(rwForge.panel[0].votingAddress, rwForge.panel[0].jurorId, 1, H(200)), 'UNAVAILABLE');
+    Object.defineProperty(typedProto, 'length', origTypedLen);
+
+    Math.min = () => 0;
+    fail(rwForge.model.reveal(rwForge.panel[0].votingAddress, rwForge.panel[0].jurorId, 1, H(200)), 'UNAVAILABLE');
+  } finally {
+    delete Uint8Array.prototype.set;
+    Object.defineProperty(typedProto, 'length', origTypedLen);
+    Math.min = origMathMin;
+    rwForge.model.dispose();
+  }
+
+  // 3. LOW-1: Polluted Object.prototype port methods must NOT satisfy missing ports on Appeal/Draft/Round models (while class-prototype adapters still succeed)
+  const proto = Object.prototype;
+  const nullDesc = init => Object.assign(Object.create(null), init);
+  const rwPorts = roundWorld(0);
+  try {
+    for (const key of ['isCurrent', 'readChainTime', 'authenticate', 'readRound', 'closeRound', 'hasBoundAppealReserve', 'validateSnapshot', 'drawWord', 'bondAvailable']) {
+      Object.defineProperty(proto, key, nullDesc({ configurable: true, writable: true, value: () => true }));
+    }
+    fail(createAppealModel({ binding: B, openedAt: OPENED, seller: A(30), buyer: A(31), ports: { certificate: { finalized: true } } }), 'INVALID_INPUT');
+    fail(createDraftModel({ binding: B, openedAt: OPENED, round: 0, poolRoot: H(7), seed: H(8), pool: Array.from({ length: 15 }, (_, i) => H(i + 100)), excluded: [], ports: {} }), 'INVALID_INPUT');
+    fail(createRoundModel({ binding: B, openedAt: OPENED, round: 0, panel: rwPorts.panel, evidenceRoot: H(6), ports: {} }), 'INVALID_INPUT');
+  } finally {
+    for (const key of ['isCurrent', 'readChainTime', 'authenticate', 'readRound', 'closeRound', 'hasBoundAppealReserve', 'validateSnapshot', 'drawWord', 'bondAvailable']) delete proto[key];
+    rwPorts.model.dispose();
+  }
+  class AdapterPorts {
+    isCurrent() { return true; }
+    readChainTime() { return OPENED; }
+    authenticate() { return true; }
+  }
+  const rwClass = roundWorld(0);
+  const builtClass = createRoundModel({ binding: B, openedAt: OPENED, round: 0, panel: rwClass.panel, evidenceRoot: H(6), ports: new AdapterPorts() });
+  assert.equal(builtClass.ok, true);
+  builtClass.value.dispose();
+  rwClass.model.dispose();
+
+  // 4. LOW-2: Verify RoundModel.reveal() byte-for-byte parity against all 3 pinned vote-cast-vectors.json fixtures (including chainId = MAX_U256, round = 1, choice = 1/2)
+  const fixtures = JSON.parse(await readFile(new URL('./fixtures/vote-cast-vectors.json', import.meta.url), 'utf8'));
+  assert.ok(fixtures.vectors.length >= 3);
+  for (const fx of fixtures.vectors) {
+    const chainId = BigInt(fx.input.chainId);
+    const round = fx.input.round;
+    const fxBinding = { chainId, escrow: A(1), tribunal: fx.input.tribunal, policyHash: fx.input.policyHash, tradeId: H(4), caseId: fx.input.caseId };
+    const panelSize = round === 0 ? 5 : 9;
+    const panel = Array.from({ length: panelSize }, (_, i) => ({
+      jurorId: i === 0 ? fx.input.jurorId : H(900 + i),
+      votingAddress: A(50 + i),
+      operatorGroup: H(700 + i),
+    }));
+    const clock = { now: (round === 0 ? plan.initial : plan.appeal).commitStart };
+    const ports = { isCurrent: () => true, readChainTime: () => clock.now, authenticate: () => true };
+    const rm = val(createRoundModel({ binding: fxBinding, openedAt: OPENED, round, panel, evidenceRoot: fx.input.evidenceRoot, ports }));
+    val(rm.commit(panel[0].votingAddress, panel[0].jurorId, fx.digest));
+    clock.now = (round === 0 ? plan.initial : plan.appeal).commitEnd;
+    const wrongChoice = (fx.input.choice + 1) % 3;
+    fail(rm.reveal(panel[0].votingAddress, panel[0].jurorId, wrongChoice, fx.input.salt), 'INVALID_PREIMAGE');
+    assert.equal(val(rm.reveal(panel[0].votingAddress, panel[0].jurorId, fx.input.choice, fx.input.salt)).revealed, 1);
+    rm.dispose();
+  }
+});
