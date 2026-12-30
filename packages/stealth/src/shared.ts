@@ -74,17 +74,22 @@ export const MAX_U256 = (1n << 256n) - 1n;
 export const uint = (input: unknown): bigint => typeof input === 'bigint' && input >= 0n && input <= MAX_U256 ? input : stop();
 export const integer = (input: unknown): number => typeof input === 'number' && Number.isSafeInteger(input) && !Object.is(input, -0) && input >= 0 ? input : stop();
 export const bool = (input: unknown): boolean => typeof input === 'boolean' ? input : stop();
+export function hasProxyPrototype(target: object, maxHops = 8): boolean {
+  if (!nativeIsProxy) return false;
+  let current: object | null = target;
+  let hops = 0;
+  while (current !== null) {
+    if (hops++ > maxHops || nativeIsProxy(current)) return true;
+    current = nativeGetPrototypeOf(current);
+  }
+  return false;
+}
 export function signalAborted(signal?: AbortSignal): boolean {
   if (signal === undefined) return false;
   if (typeof signal !== 'object' || signal === null) return stop();
   try {
     if (nativeIsProxy) {
-      let current: object | null = signal;
-      let hops = 0;
-      while (current !== null) {
-        if (hops++ > 8 || nativeIsProxy(current)) return stop();
-        current = nativeGetPrototypeOf(current);
-      }
+      if (hasProxyPrototype(signal)) return stop();
     } else {
       nativeSignalAny?.([signal]);
     }

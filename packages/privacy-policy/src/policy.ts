@@ -28,7 +28,7 @@ export function record(input: unknown, keys: readonly string[]): Record<string, 
 export function array(input: unknown, maximum: number): unknown[] {
   if (!reflect(() => Array.isArray(input)) || reflect(() => Object.getPrototypeOf(input)) !== Array.prototype) invalid();
   const length = reflect(() => Object.getOwnPropertyDescriptor(input, 'length'))?.value as unknown;
-  if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0) invalid();
+  if (typeof length !== 'number' || !Number.isSafeInteger(length) || Object.is(length, -0) || length < 0) invalid();
   if (length > maximum) invalid('LIMIT_EXCEEDED');
   if (reflect(() => Reflect.ownKeys(input as object)).length !== length + 1) invalid();
   const out: unknown[] = [];
@@ -37,7 +37,7 @@ export function array(input: unknown, maximum: number): unknown[] {
 }
 export function name(input: unknown): string { return typeof input === 'string' && /^[a-z0-9][a-z0-9._:-]{0,63}$/.test(input) ? input : invalid(); }
 export function identifier(input: unknown): string { return typeof input === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(input) ? input : invalid(); }
-export function counter(input: unknown): number { return typeof input === 'number' && Number.isSafeInteger(input) && input >= 0 ? input : invalid(); }
+export function counter(input: unknown): number { return typeof input === 'number' && Number.isSafeInteger(input) && !Object.is(input, -0) && input >= 0 ? input : invalid(); }
 export function strings(input: unknown, maximum: number, parse: (input: unknown) => string = name): readonly string[] {
   const values = array(input, maximum).map(parse); if (new Set(values).size !== values.length) invalid('CONFLICT'); values.sort(compareCodeUnits); return Object.freeze(values);
 }

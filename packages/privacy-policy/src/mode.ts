@@ -3,7 +3,7 @@ import { createExtensionRegistry, EXTENSION_LIMITS, type ExtensionRegistry, type
 import type { SessionTransportPolicy } from '../../transport/index.ts';
 import type { CoreResult, CoreErrorCode } from '../../schemas/index.ts';
 import { createPolicyRuntime, evaluatePolicy, runtimeState, type CapabilityNode, type PolicyEvaluation, type UnbrokeredPath } from './plan.ts';
-import { attempt, errorCode, failure, invalid, snapshotPolicy, type FeaturePolicy } from './policy.ts';
+import { attempt, errorCode, failure, invalid, record, snapshotPolicy, type FeaturePolicy } from './policy.ts';
 export type ModePhase = 'inactive' | 'validating' | 'active' | 'degraded' | 'blocked' | 'leaving';
 export interface ModeSnapshot {
   readonly state: ModePhase; readonly policyGeneration: number; readonly requestedMode: FeaturePolicy['mode'] | null;
@@ -89,7 +89,15 @@ export function createModeController(options: ModeControllerOptions): ModeContro
       try {
       const parsed = attempt(() => snapshotPolicy(input)); if (!parsed.ok) return parsed;
       let ordinaryConsent = false;
-      try { const descriptor = consent === undefined ? undefined : Object.getOwnPropertyDescriptor(consent, 'ordinaryConsent'); ordinaryConsent = descriptor !== undefined && 'value' in descriptor && descriptor.value === true; } catch { return failure('INVALID_INPUT'); }
+      if (consent !== undefined) {
+        const parsedConsent = attempt(() => {
+          const raw = record(consent, ['ordinaryConsent']);
+          if (typeof raw.ordinaryConsent !== 'boolean') invalid();
+          return raw.ordinaryConsent;
+        });
+        if (!parsedConsent.ok) return parsedConsent;
+        ordinaryConsent = parsedConsent.value;
+      }
       if (closed || generation !== admissionGeneration) return failure('CANCELLED');
       if (broker.mode === 'strict' && parsed.value.mode === 'ordinary' && !ordinaryConsent) return failure('UNAUTHORIZED');
       if (!nextGeneration()) return failure('LIMIT_EXCEEDED');
