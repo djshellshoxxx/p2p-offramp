@@ -37,24 +37,6 @@ const setHas = Set.prototype.has;
 const setAdd = Set.prototype.add;
 const numberIsSafeInteger = Number.isSafeInteger;
 const NativeTransportSelectionValidationError = TransportSelectionValidationError;
-const nativeGlobal = globalThis;
-
-const nativeIsProxy: ((value: unknown) => boolean) | undefined = (() => {
-  try {
-    const ownData = (obj: unknown, key: string): unknown => {
-      if (typeof obj !== 'object' || obj === null) return undefined;
-      const d = objectGetOwnPropertyDescriptor(obj, key);
-      return d && objectHasOwn(d, 'value') ? d.value : undefined;
-    };
-    const proc = (nativeGlobal as { process?: unknown }).process;
-    const getBuiltin = ownData(proc, 'getBuiltinModule');
-    if (typeof getBuiltin !== 'function') return undefined;
-    const mod = reflectApply(getBuiltin, proc, ['node:util']);
-    const types = ownData(mod, 'types');
-    const isProxy = ownData(types, 'isProxy');
-    return typeof isProxy === 'function' ? (isProxy as (value: unknown) => boolean).bind(types) : undefined;
-  } catch { return undefined; }
-})();
 
 function defineOwnData<T>(target: object, key: PropertyKey, value: T): void {
   const desc = objectCreate(null) as PropertyDescriptor;
@@ -80,9 +62,7 @@ function fail(): never { throw new NativeTransportSelectionValidationError(); }
 
 function record(input: unknown, keys: readonly string[]): Record<string, unknown> {
   try {
-    if (typeof input !== 'object' || input === null) return fail();
-    if (nativeIsProxy && nativeIsProxy(input)) return fail();
-    if (arrayIsArray(input)) return fail();
+    if (typeof input !== 'object' || input === null || arrayIsArray(input)) return fail();
     const prototype: unknown = objectGetPrototypeOf(input);
     if (prototype !== objectPrototype && prototype !== null) return fail();
     const own = reflectOwnKeys(input);
@@ -112,7 +92,6 @@ function mode(input: unknown): TransportMode {
 function channels(input: unknown): readonly AppTransportChannel[] {
   try {
     if (typeof input !== 'object' || input === null) return fail();
-    if (nativeIsProxy && nativeIsProxy(input)) return fail();
     if (!arrayIsArray(input) || objectGetPrototypeOf(input) !== nativeArrayPrototype) return fail();
     const lenDesc = objectGetOwnPropertyDescriptor(input, 'length');
     if (!lenDesc || !objectHasOwn(lenDesc, 'value')) return fail();

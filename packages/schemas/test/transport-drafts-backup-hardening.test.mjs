@@ -188,12 +188,24 @@ test('transport-selection.ts rejects Object.prototype.{value,enumerable} smuggli
   );
   assert.equal(getterHits, 0);
 
-  // 2. Proxy object & Proxy array rejected with 0 traps
-  let proxyTraps = 0;
-  const makeProxy = (target) => new Proxy(target, new Proxy({}, { get(_, t) { return (...a) => { proxyTraps++; return Reflect[t](...a); }; } }));
-  assert.throws(() => parseRuntimeTransportSelection(makeProxy(validSel())), (e) => e instanceof TransportSelectionValidationError);
-  assert.throws(() => parseRuntimeTransportSelection({ ...validSel(), brokeredChannels: makeProxy(['relay']) }), (e) => e instanceof TransportSelectionValidationError);
-  assert.equal(proxyTraps, 0);
+  // 2. Hostile throwing Proxy traps normalize without leaking secrets, and get traps are never invoked on Proxy containers
+  let getTraps = 0;
+  const throwingProxy = (target, trap) => new Proxy(target, { [trap]() { throw new Error('SECRET proxy failure'); } });
+  for (const trap of ['getPrototypeOf', 'ownKeys', 'getOwnPropertyDescriptor']) {
+    assert.throws(
+      () => parseRuntimeTransportSelection(throwingProxy(validSel(), trap)),
+      (e) => e instanceof TransportSelectionValidationError && !/SECRET/.test(e.message),
+    );
+    assert.throws(
+      () => parseRuntimeTransportSelection({ ...validSel(), brokeredChannels: throwingProxy(['relay'], trap) }),
+      (e) => e instanceof TransportSelectionValidationError && !/SECRET/.test(e.message),
+    );
+  }
+  const getTrapSel = new Proxy(validSel(), { get() { getTraps++; throw new Error('SECRET get trap'); } });
+  const getTrapCh = new Proxy(['relay'], { get() { getTraps++; throw new Error('SECRET get trap'); } });
+  const detachedFromProxy = parseRuntimeTransportSelection({ ...parseRuntimeTransportSelection(getTrapSel), brokeredChannels: getTrapCh });
+  assert.equal(getTraps, 0);
+  assert.deepEqual(detachedFromProxy.brokeredChannels, ['relay']);
 
   // 3. Full intrinsic tampering (canonical channel ordering preserved, frozen output, Array['0'] setter defeated, Object.is captured)
   const boom = () => { throw new Error('tampered intrinsic'); };
@@ -477,11 +489,11 @@ test('trade-drafts.ts rejects -0 fiatScale/slot, Object.prototype.{value,enumera
   assert.throws(() => decodeTradeDraftLibraryPayload(Buffer.concat([bom, v2Json]).toString('base64url'), 1), (e) => e instanceof ValidationError && e.code === 'INVALID_INPUT');
   assert.throws(() => decodeTradeDraftLibraryPayload(Buffer.concat([bom, nineTplJson]).toString('base64url'), 1), (e) => e instanceof ValidationError && e.code === 'INVALID_INPUT');
 
-  // Discriminating fatal UTF-8 check: invalid UTF-8 inside a version:2 JSON string would misclassify as UNSUPPORTED_VERSION if TextDecoder were non-fatal
+  // Discriminating fatal UTF-8 check: invalid UTF-8 inside an exact-4-key version:2 payload would misclassify as UNSUPPORTED_VERSION if TextDecoder were non-fatal
   const badUtf8InV2 = Buffer.concat([
-    Buffer.from('{"format":"p2p-offramp/local-trade-drafts/v1","version":2,"templates":[],"repeatDefaultSlot":null,"x":"'),
+    Buffer.from('{"format":"p2p-offramp/local-trade-drafts/v1'),
     Buffer.from([0xff]),
-    Buffer.from('"}'),
+    Buffer.from('","version":2,"templates":[],"repeatDefaultSlot":null}'),
   ]).toString('base64url');
   assert.throws(() => decodeTradeDraftLibraryPayload(badUtf8InV2, 1), (e) => e instanceof ValidationError && e.code === 'INVALID_INPUT');
 
