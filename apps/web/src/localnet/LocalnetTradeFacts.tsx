@@ -173,7 +173,11 @@ const STATEMENT_LABELS: Readonly<Record<string, string>> = {
   amountBaseUnits: 'Amount in base units', orderId: 'Order ID', revision: 'Revision', privateAgreementHash: 'Private agreement hash',
   capabilitiesHash: 'Capabilities hash', sellerNonce: 'Seller nonce', mode: 'Mode', v: 'Format version',
 };
+/** Values that are a bare number in the signed payload. The number stays visible beside its meaning. */
+const STATEMENT_NUMBERS: Readonly<Record<string, readonly string[]>> = { role: ['seller', 'buyer'], assetKind: ['native', 'ERC-20 token'] };
 const statementValue = (name: string, value: unknown): string => {
+  const meaning = typeof value === 'number' ? STATEMENT_NUMBERS[name]?.[value] : undefined;
+  if (meaning !== undefined) return `${meaning} (${String(value)})`;
   const text = String(value), seconds = name.endsWith('Seconds') ? Number(text) * 1000 : NaN;
   return Math.abs(seconds) <= 8.64e15 ? `${text} (${new Date(seconds).toISOString()})` : text;
 };

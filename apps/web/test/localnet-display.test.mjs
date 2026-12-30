@@ -324,6 +324,6 @@ test('the screen supplies the registry decimals once, around everything the trad
   const root = source.slice(source.indexOf('export function LocalnetRoot'), source.indexOf('function TradeList('));
   assert.ok(root.includes('return <FactsScope config={config}><main '), 'wraps the whole screen');
   assert.ok(root.includes('</main></FactsScope>;'), 'and closes after it');
-  assert.ok(root.includes('<LocalnetReviewReading fields={review.fields} assets={config.network.assets} />'), 'the review reading takes the registry assets');
+  assert.ok(root.includes('<LocalnetReviewReading fields={review.fields} assets={config.network.assets} requests={review.walletRequests} />'), 'the review reading takes the registry assets and the exact prompts');
   assert.ok(source.includes('facts={() => <LocalnetTradeFacts trade={trade} />}'));
 });

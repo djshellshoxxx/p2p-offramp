@@ -16,7 +16,7 @@ test('an accept review shows both statements in full, exactly as the wallet is t
   assert.equal(review.walletRequests.length, 2);
   assert.match(html, /Signature 1 of 2[\s\S]*TradeTerms[\s\S]*Signature 2 of 2[\s\S]*PeerAcceptance/);
   const second = html.slice(html.indexOf('data-statement="PeerAcceptance"'));
-  for (const text of ['Your role', 'buyer', 'Your messaging key', buyer.snapshot.publicKey, 'Peer messaging key', seller.snapshot.publicKey,
+  for (const text of ['Your role', 'buyer (1)', 'Your messaging key', buyer.snapshot.publicKey, 'Peer messaging key', seller.snapshot.publicKey,
     'Valid until', new Date(Number(buyer.snapshot.trades[0].acceptBeforeSeconds) * 1000).toISOString(), buyer.snapshot.trades[0].id, w.addresses[1]]) assert.ok(second.includes(text), text);
   for (const request of review.walletRequests) for (const member of Object.values(JSON.parse(request.params[1]).message)) assert.ok(html.includes(String(member)), String(member));
   await buyer.command(confirmManualRisk(review, 'buyer'));
