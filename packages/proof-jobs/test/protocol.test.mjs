@@ -58,3 +58,12 @@ test('resource ceilings only tighten and malformed budget records fail closed',(
   const tight=good(parseBudget({wallTimeMs:100,heartbeatMs:20,maxMessages:4,maxWitnessBytes:8,maxProofBytes:12}));assert.equal(tight.maxProofBytes,12);assert.ok(Object.isFrozen(tight));
   for(const patch of [{maxWitnessBytes:1048577},{maxProofBytes:2097153},{wallTimeMs:120001},{heartbeatMs:15001},{maxMessages:257},{maxMessages:0},{maxQueuedJobs:1},{maxProofBytes:Infinity},{wallTimeMs:null},{maxProofBytes:undefined},{heartbeatMs:'20'}])bad(parseBudget(patch));
 });
+
+test('negative zero (-0) is rejected by counter across budgets, commands, replies, and byte limits',()=>{
+  bad(parseBudget({maxWitnessBytes:-0}),'INVALID_INPUT');
+  bad(parseBudget({maxProofBytes:-0}),'INVALID_INPUT');
+  bad(parseWorkerCommand({...identity,generation:-0,kind:'cancel'}),'INVALID_INPUT');
+  bad(parseWorkerReply({...identity,generation:-0,kind:'ready'}),'INVALID_INPUT');
+  bad(parseWorkerReply({...identity,progress:-0,kind:'progress'}),'INVALID_INPUT');
+  bad(copyJobBytes(new Uint8Array(0),-0),'INVALID_INPUT');
+});
