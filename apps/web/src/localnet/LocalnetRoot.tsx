@@ -655,6 +655,8 @@ function Trade({ trade, busy, exitBusy = busy, chatBusy = false, send, status, f
       <button disabled={exitBusy || !trade.canRefund} onClick={() => prepare('refund')}>Review refund</button>
       {trade.canWithdraw && <button disabled={exitBusy} onClick={() => prepare('withdraw')}>Review withdrawal</button>}
     </div>
+    {trade.recoveryUnresolved && <p className="notice" role="status" data-testid="recovery-unresolved">Unresolved: an earlier transaction of this trade could not be checked, so this trade offers no new transaction.
+      The escrow state above and the exits of your other trades are checked separately. Do not send the transaction again. Refresh, and compare with your wallet history.</p>}
     {trade.intents.length > 0 && <details><summary>Transaction recovery status</summary><ul>{trade.intents.map(intent => <li key={intent.id} className="localnet-copy-row">{intent.action} · {intent.state}{intent.hash && <> · <code>{intent.hash}</code>{' '}<CopyButton value={intent.hash} label="transaction hash" /></>}</li>)}</ul><p className="helper">An uncertain submission must be reconciled before another transaction can be prepared.</p></details>}
     {trade.intents.map(intent => intent.canRecoverApproval === true && intent.action === 'approve' &&
       intent.state === 'broadcast-unknown' && intent.hash === null

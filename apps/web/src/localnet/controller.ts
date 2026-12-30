@@ -159,6 +159,8 @@ export class LocalnetController {
   #quarantined = new Map<string, LocalnetQuarantinedTrade>();
   #trades = new Map<string, Trade>(); #sessionIds = new Set<string>(); #selectedSessionId: string | null = null; #intents: readonly Intent[] = [];
   #selectedEndId: string | null = null;
+  /** Journal records whose last reconciliation failed for their own reason. They hold their trade closed, not the others. */
+  #unresolved = new Set<string>();
   #review: Review | null = null; #epoch = 0; #sequence = 0; #busy = false; #closed = false; #dropping = false;
   #preparing: AbortController | null = null;
   #profileIds: readonly string[] = []; #error: string | null = null; #relay = 'closed';
@@ -232,7 +234,7 @@ export class LocalnetController {
     this.#life?.dispose(); this.#life = null; this.#journal?.dispose(); this.#journal = null; this.#native?.dispose(); this.#native = null; this.#reader = null;
     for (const trade of this.#trades.values()) { trade.bytes.fill(0); trade.chat.close(); if (trade.lane.timer !== undefined) clearTimeout(trade.lane.timer); }
     this.#chatQueued.clear(); this.#chatMissed = false; this.#chatCommand = null;
-    this.#trades.clear(); this.#quarantined.clear(); this.#sessionIds.clear(); this.#selectedSessionId = null; this.#intents = []; this.#book = null; this.#emittedBook = ''; this.#eventCrypto?.dispose(); this.#eventCrypto = null; this.#inbox = [];
+    this.#trades.clear(); this.#quarantined.clear(); this.#sessionIds.clear(); this.#selectedSessionId = null; this.#intents = []; this.#unresolved.clear(); this.#book = null; this.#emittedBook = ''; this.#eventCrypto?.dispose(); this.#eventCrypto = null; this.#inbox = [];
     for (const feed of this.#feeds) if (feed.timer !== undefined) clearTimeout(feed.timer);
     this.#feeds = []; this.#wraps = null; this.#kept.clear(); this.#tries.clear(); this.#handled.clear(); this.#missed = false; this.#lost = false;
     this.#deliveryTracker = null; this.#retransmit = null; this.#sessionDelivery.clear(); this.#chatDelivery.clear(); this.#refusedOffers.clear(); this.#head = null;
@@ -275,7 +277,8 @@ export class LocalnetController {
   }
   /** No attempt can still change the chain: every intent is terminal and natively verified in this session. */
   #intentsSettled(id: string): boolean {
-    return this.#intents.every(intent => intent.binding.tradeId !== id || !pending(intent) && this.#journal!.isTerminalVerified(intent.intentId));
+    return this.#intents.every(intent => intent.binding.tradeId !== id || !pending(intent) && !this.#unresolved.has(intent.intentId) &&
+      this.#journal!.isTerminalVerified(intent.intentId));
   }
   #canRecoverApproval(id: string, trade: Trade, intent: Intent): boolean {
     const { seller, asset, network, deployment } = trade.reviewed;
@@ -309,7 +312,8 @@ export class LocalnetController {
       const seller = trade.role === 'seller' && account === r.seller;
       const ownWallet = account === r[trade.role];
       const canCheckPayment = this.#canCheckPayment(id, trade);
-      const clear = !intents.some(pending);
+      // A terminal label alone proves nothing: an ambiguous record keeps its label without authority and still holds its nonce.
+      const clear = this.#intentsSettled(id);
       const fundingWindow = trade.chainTimestamp !== null && insideFundingWindow(r, trade.chainTimestamp);
       const admission = seller && fresh && clear && fundingWindow && trade.state === 'absent' && trade.acceptance === 'both-verified' && trade.sessionId !== null &&
         (!trade.restored || trade.resumption === 'ready');
@@ -348,6 +352,7 @@ export class LocalnetController {
         intents: intents.map(intent => ({ id: intent.intentId, action: intent.action, state: intent.state,
           hash: intent.submission.chain === 'evm' ? intent.submission.hash : null,
           ...this.#holdView(intent), ...(this.#canRecoverApproval(id, trade, intent) ? { canRecoverApproval: true } : {}) })),
+        ...(intents.some(intent => this.#unresolved.has(intent.intentId)) ? { recoveryUnresolved: true as const } : {}),
         chat, chatUnavailable: trade.messages === null, chatRefusal: this.#chatFull(trade) ? 'CHAT_HISTORY_FULL' : null,
         evidenceJson: trade.evidenceJson,
         approval, tokenReadError: trade.tokenReadError, canApprove: admission && approval !== null && approval.nextAmountBaseUnits !== null,
@@ -1067,7 +1072,7 @@ export class LocalnetController {
       await this.#refresh(); this.#guard(epoch);
       if (this.#wallet !== wallet) fail('LOCKED');
       if (trade.state !== 'absent') fail('RESUMPTION_NOT_UNFUNDED');
-      if (this.#intents.some(intent => intent.binding.tradeId === tradeId && pending(intent))) fail('RECOVERY_SELECTION_REQUIRED');
+      if (!this.#intentsSettled(tradeId)) fail('RECOVERY_SELECTION_REQUIRED');
       if (trade.chainTimestamp === null) fail('INTEGRITY_FAILURE');
       checkFundingWindow(trade.reviewed.acceptBeforeSeconds, trade.reviewed.escrowExpirySeconds, trade.chainTimestamp);
       if (trade.sessionId !== null && trade.resumption === 'ready') {
@@ -1355,7 +1360,7 @@ export class LocalnetController {
     if (session.state !== 'offered' || !session.terms) return null;
     const id = session.terms.hash, trade = this.#trades.get(id);
     if (!trade || trade.state !== null && trade.state !== 'absent' || trade.acceptance === 'both-verified' || trade.acceptance === 'withdrawn' ||
-        this.#intents.some(intent => intent.binding.tradeId === id && pending(intent))) return null;
+        !this.#intentsSettled(id)) return null;
     return this.#selectedEndId;
   }
   #recordEnd(sessionId: string, trade: Trade | undefined): void {
@@ -1515,6 +1520,8 @@ export class LocalnetController {
           if (wallet.account !== reviewed[trade.role]) fail('UNAUTHORIZED');
         } else if (trade.role !== 'seller' || wallet.account !== reviewed.seller) fail('UNAUTHORIZED');
         if (command.action === 'release' && command.fiatReceiptConfirmed !== true) fail('FIAT_RECEIPT_CONFIRMATION_REQUIRED');
+        // The journal would refuse as well, but as a CONFLICT, which locks the profile and with it every other trade.
+        if (this.#intents.some(intent => intent.binding.tradeId === command.tradeId && this.#unresolved.has(intent.intentId))) fail('RECOVERY_SELECTION_REQUIRED');
         await this.#observe(trade); this.#guard(epoch);
         if (command.action === 'fund' || command.action === 'approve') {
           if (!trade.sessionId || trade.restored && trade.resumption !== 'ready') fail('PEER_REACCEPTANCE_REQUIRED');
@@ -1662,7 +1669,7 @@ export class LocalnetController {
     if (signal.aborted) fail('CANCELLED');
     // The journal write has committed. Keep that fact even if a later read is unavailable.
     // #observe clears the old allowance synchronously. A receipt cannot replace that check or grant consent.
-    this.#intents = this.#intents.map(item => item.intentId === intentId ? result.value.intent : item);
+    this.#intents = this.#intents.map(item => item.intentId === intentId ? result.value.intent : item); this.#unresolved.delete(intentId);
     await this.#observe(trade); this.#guard(epoch);
     if (signal.aborted) fail('CANCELLED');
   }
@@ -1994,14 +2001,21 @@ export class LocalnetController {
     for (const trade of this.#trades.values()) { trade.settlement = null; trade.recipientCredit = null; trade.withdrawalReceipt = null; }
     const epoch = this.#epoch; this.#guard(epoch);
     const intents = value(await this.#journal!.list(this.#operation.signal)); this.#guard(epoch);
+    const signal = this.#operation.signal;
+    /** Null when this one record cannot be classified. Whatever ends the session, the wallet or the chain still ends the refresh. */
+    const reconcile = async (intentId: string) => {
+      const result = await this.#life!.reconcile(intentId, signal); this.#guard(epoch);
+      if (result.ok) { this.#unresolved.delete(intentId); return result.value; }
+      if (signal.aborted) fail('CANCELLED');
+      if (['LOCKED', 'CANCELLED', 'WRONG_CHAIN'].includes(result.error.code)) return value(result);
+      this.#unresolved.add(intentId); return null;
+    };
     for (const intent of intents) {
       if (!this.#trades.has(intent.binding.tradeId)) continue;
-      const reconciled = value(await this.#life!.reconcile(intent.intentId, this.#operation.signal)); this.#guard(epoch);
+      const reconciled = await reconcile(intent.intentId);
       // An abandoned preparation first loses its imported label, then receives the native nonce classification.
       // Bound this catch-up to one additional read; neither pass can resend or waive the canonical block lease.
-      if (intent.state === 'prepared' && reconciled.intent.state === 'reorged') {
-        value(await this.#life!.reconcile(intent.intentId, this.#operation.signal)); this.#guard(epoch);
-      }
+      if (intent.state === 'prepared' && reconciled?.intent.state === 'reorged') await reconcile(intent.intentId);
     }
     this.#intents = value(await this.#journal!.list(this.#operation.signal));
     this.#syncSessions();

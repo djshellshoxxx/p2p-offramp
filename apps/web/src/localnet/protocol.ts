@@ -130,6 +130,8 @@ export interface LocalnetTradeView {
     readonly canRecoverApproval?: boolean;
     /** Display only, for a send without a hash: the block that ends its hold, and the latest block at the last refresh. */
     readonly holdUntilBlock?: string; readonly latestBlock?: string | null }[];
+  /** A transaction record of this trade could not be checked at the last refresh. Its actions stay closed; other trades are unaffected. */
+  readonly recoveryUnresolved?: true;
   readonly chatUnavailable: boolean;
   /** The saved history holds its maximum, so further messages in either direction are refused. */
   readonly chatRefusal: 'CHAT_HISTORY_FULL' | null;
