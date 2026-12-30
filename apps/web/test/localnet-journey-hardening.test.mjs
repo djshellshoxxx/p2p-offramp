@@ -71,7 +71,7 @@ test('failed relay chat delivery reports CHAT_DELIVERY_UNKNOWN, retains local ou
   const pairWorld = { ...w, seller: { command: runSeller, get snapshot() { return customSeller.snapshot(); } } };
   const tradeId = await negotiate(pairWorld);
 
-  // Fund escrow on chain BEFORE chat.send fails on relay publish so we also verify #sendChat refreshes independent exits.
+  // Fund escrow on chain BEFORE chat.send fails on relay publish so we also verify that a failed message leaves the exits open.
   const trade = customSeller.snapshot().trades.find(entry => entry.id === tradeId);
   assert.equal(trade.seller, addresses[0]);
   chain.escrows.set(tradeId, encodeFunded(trade));
@@ -80,7 +80,9 @@ test('failed relay chat delivery reports CHAT_DELIVERY_UNKNOWN, retains local ou
   const failedChat = await runSeller({ type: 'chat.send', tradeId, text: 'Relay dropped during funded trade' }, false);
   assert.equal(failedChat.code, 'CHAT_DELIVERY_UNKNOWN');
   assert.equal(failedChat.snapshot.phase, 'ready');
-  const updated = failedChat.snapshot.trades.find(entry => entry.id === tradeId);
+  // Chat reads no chain state of its own: the next refresh (automatic every 30 s in the document) shows the funded exit.
+  const refreshed = await runSeller({ type: 'refresh' });
+  const updated = refreshed.snapshot.trades.find(entry => entry.id === tradeId);
   assert.equal(updated.chainState, 'funded');
   assert.equal(updated.canRelease, true, 'seller release exit stays open when chat relay fails');
   assert.deepEqual(updated.chat.map(item => item.text), ['Relay dropped during funded trade']);
@@ -113,7 +115,7 @@ test('failed relay chat delivery reports CHAT_DELIVERY_UNKNOWN, retains local ou
   chain.now = Number(trade.escrowExpirySeconds);
   const secondFailedChat = await runSeller({ type: 'chat.send', tradeId, text: 'Still offline past expiry' }, false);
   assert.equal(secondFailedChat.code, 'CHAT_DELIVERY_UNKNOWN');
-  const expiredTrade = secondFailedChat.snapshot.trades.find(entry => entry.id === tradeId);
+  const expiredTrade = (await runSeller({ type: 'refresh' })).snapshot.trades.find(entry => entry.id === tradeId);
   assert.equal(expiredTrade.canRefund, true, 'seller timeout refund exit opens directly from chain time when chat fails');
   await runSeller({ type: 'review.prepare', action: 'refund', tradeId });
   assert.equal(customSeller.snapshot().review?.action, 'refund');

@@ -17,11 +17,25 @@ const nativeAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'ab
 const addSignalListener = EventTarget.prototype.addEventListener, removeSignalListener = EventTarget.prototype.removeEventListener;
 const signalAborted = (signal: AbortSignal | undefined): boolean => signal !== undefined && Reflect.apply(nativeAborted, signal, []) as boolean;
 type HistoryVault = Pick<VaultService, 'list' | 'read' | 'commit'> & VaultSessionAuthority;
+/**
+ * For a composition whose other writers share this vault session. Every vault write names the revision it expects, and a stale one
+ * locks the profile. So `append` runs the one short write of an operation while no other writer holds a revision, and the rest of
+ * the operation tolerates revisions written meanwhile. One service must stay the only writer of its conversation in the session.
+ */
+export interface SharedHistoryVault {
+  append<T>(write: () => Promise<T>): Promise<T>;
+  /** Read-only: the stored row is still exactly this session's row. Names no revision, so it can overlap other writers. */
+  assertFresh(sessionId: string, signal?: AbortSignal): Promise<Result<number>>;
+  /** Awaited between the proofs of a long history, so that other work of the host gets its turn. */
+  yieldTurn?(): Promise<void>;
+}
 export interface DurableTradeChatOptions extends Omit<Parameters<typeof createTradeChat>[0], 'maxSeenMessages'> {
   readonly vault: HistoryVault; readonly session: VaultSession;
   readonly maxMessages?: number; readonly maxHistoryBytes?: number;
   /** Local receipt clock in milliseconds. Never interpreted as native chain time. */
   readonly nowMs?: () => number;
+  /** Absent: this service is the session's only writer while it works, and any other revision ends the operation as CONFLICT. */
+  readonly shared?: SharedHistoryVault;
 }
 export interface HistoryReceipt { readonly recordId: string; readonly receivedSequence: number; readonly duplicate: boolean; }
 export interface HistoryMessage extends HistoryReceipt {
@@ -73,7 +87,7 @@ export function createDurableTradeChat(options: DurableTradeChatOptions): CoreRe
     const provider = options.provider;
     const native = take(createTradeChat({ binding, participants, selfPublicKey: self, provider,
       ...(options.now === undefined ? {} : { now: options.now }) })); chat = native;
-    const vault = options.vault, nowMs = options.nowMs ?? Date.now;
+    const vault = options.vault, shared = options.shared, nowMs = options.nowMs ?? Date.now;
     let closed = false, active: Job | undefined;
     const wipe = (job: Job): void => { for (const buffer of job.buffers) buffer.fill(0); };
     const close = (): void => { if (closed) return; closed = true; active?.controller.abort(); if (active) wipe(active); native.close(); lease?.dispose(); };
@@ -83,7 +97,7 @@ export function createDurableTradeChat(options: DurableTradeChatOptions): CoreRe
       const session = currentLease.current();
       if (closed || !session) return stop('LOCKED');
       if (signalAborted(job.controller.signal)) return stop('CANCELLED');
-      if (session.revision !== job.revision) return stop('CONFLICT');
+      if (shared === undefined && session.revision !== job.revision) return stop('CONFLICT');
       return session;
     };
     async function run<T>(secret: unknown, external: AbortSignal | undefined, operation: (job: Job, key: Uint8Array) => Promise<T>): Promise<CoreResult<T>> {
@@ -123,8 +137,11 @@ export function createDurableTradeChat(options: DurableTradeChatOptions): CoreRe
     }
     async function scan(job: Job): Promise<{ records: StoredHistory[]; skippedRecords: number }> {
       const session = guard(job);
-      const revision = vaultValue(await vault.commit(session.sessionId, job.revision, [], job.controller.signal, () => { guard(job); }));
-      guard(job); if (revision !== job.revision) return stop('CONFLICT');
+      if (shared !== undefined) { vaultValue(await shared.assertFresh(session.sessionId, job.controller.signal)); guard(job); }
+      else {
+        const revision = vaultValue(await vault.commit(session.sessionId, job.revision, [], job.controller.signal, () => { guard(job); }));
+        guard(job); if (revision !== job.revision) return stop('CONFLICT');
+      }
       const records = vaultValue(await vault.list(session.sessionId, 'chat')); guard(job);
       const found: StoredHistory[] = []; let skippedRecords = 0, totalBytes = 0;
       for (const record of records) {
@@ -164,7 +181,8 @@ export function createDurableTradeChat(options: DurableTradeChatOptions): CoreRe
     }
     async function history(job: Job, key: Uint8Array): Promise<{ messages: HistoryMessage[]; records: StoredHistory[]; skippedRecords: number }> {
       const stored = await scan(job), messages: HistoryMessage[] = [], ids = new Set<string>();
-      for (const record of stored.records) {
+      for (const [index, record] of stored.records.entries()) {
+        if (shared?.yieldTurn !== undefined && index % 8 === 7) { await shared.yieldTurn(); guard(job); }
         const authenticated = await authenticate(job, record.wrap, key); guard(job);
         const id = `${authenticated.message.sender}:${authenticated.message.messageId}`;
         if (ids.has(id)) return stop('INTEGRITY_FAILURE'); ids.add(id);
@@ -194,9 +212,14 @@ export function createDurableTradeChat(options: DurableTradeChatOptions): CoreRe
         const session = guard(job);
         if (vaultValue(await vault.read(session.sessionId, recordId)) !== null) return stop('CONFLICT'); guard(job);
         const payload = encodeBase64url(encoded);
-        const revision = vaultValue(await vault.commit(session.sessionId, job.revision, [{ op: 'put', record: { id: recordId, kind: 'chat', schemaVersion: 1, payload } }],
-          job.controller.signal, () => { guard(job); }));
-        job.revision = revision; guard(job);
+        const write = async (): Promise<void> => {
+          // Inside `append` the revision read here stays current until the write below settles.
+          const expected = guard(job).revision;
+          job.revision = vaultValue(await vault.commit(session.sessionId, expected, [{ op: 'put', record: { id: recordId, kind: 'chat', schemaVersion: 1, payload } }],
+            job.controller.signal, () => { guard(job); }));
+        };
+        await (shared === undefined ? write() : shared.append(write));
+        guard(job);
         return Object.freeze({ recordId, receivedSequence, duplicate: false });
       } finally { encoded.fill(0); job.buffers.delete(encoded); }
     }

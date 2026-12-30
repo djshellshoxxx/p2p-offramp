@@ -81,15 +81,18 @@ test('a full chat history is reported when it drops an inbound message, refuses 
   await seedHistory(seller, profileId, tradeId, buyer.snapshot.publicKey, DEFAULT_HISTORY_MESSAGES - 1);
   await seller.command({ type: 'profile.unlock', profileId, passphrase: PASS });
   await seller.command({ type: 'wallet.connect' });
-  assert.equal(own().chat.length, DEFAULT_HISTORY_MESSAGES - 1); assert.equal(own().chatRefusal, null);
+  await until(() => own().chat.length === DEFAULT_HISTORY_MESSAGES - 1, 'history loaded beside the command'); assert.equal(own().chatRefusal, null);
 
   await buyer.command({ type: 'chat.send', tradeId, text: 'last one that fits' });
   await until(() => own().chatRefusal !== null && seller.snapshot.phase === 'ready', 'full history');
   assert.equal(own().chatRefusal, 'CHAT_HISTORY_FULL'); assert.equal(own().chat.at(-1).text, 'last one that fits');
   const calls = hub.events.length;
+  const get = seller.store.get.bind(seller.store); let reads = 0;
+  seller.store.get = async (...args) => { reads++; return get(...args); };
   await buyer.command({ type: 'chat.send', tradeId, text: 'dropped by the seller' });
   assert.equal(hub.events.length, calls + 1);
-  await until(() => seller.snapshot.phase === 'working', 'the dropped message'); await until(() => seller.snapshot.phase === 'ready');
+  await until(() => reads === 1, 'the dropped message'); await new Promise(resolve => setTimeout(resolve, 1500));
+  assert.equal(seller.snapshot.phase, 'ready');
   assert.equal(own().chat.length, DEFAULT_HISTORY_MESSAGES); assert.equal(own().chatRefusal, 'CHAT_HISTORY_FULL');
   assert.doesNotMatch(JSON.stringify(seller.snapshot), /dropped by the seller/);
   assert.equal(buyer.snapshot.trades[0].chatRefusal, null, 'the notice describes this profile only');

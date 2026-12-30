@@ -4,7 +4,7 @@ import { MAX_BACKUP_BYTES } from '../../../../packages/schemas/index.ts';
 import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
 import { createLocalnetClient } from './client.ts';
 import { LOCALNET_BANNER, loadInjectedLocalnetConfig, type LocalnetConfig } from './config.ts';
-import type { LocalnetClient, LocalnetQuarantinedTrade, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView } from './protocol.ts';
+import type { LocalnetClient, LocalnetCommand, LocalnetQuarantinedTrade, LocalnetResult, LocalnetReview, LocalnetSnapshot, LocalnetTradeView } from './protocol.ts';
 import { AUTO_LOCK_NOTICE, AUTO_LOCK_TITLE, SESSION_LOCK_NOTE, observeLock, reviewCountdown, type LockEvent, type LockWatch } from './lock-notice.ts';
 import { resultCopy } from './result-copy.ts';
 import { exactAmount } from './display.ts';
@@ -549,7 +549,8 @@ function ReviewActions({ review, busy, expired, send }: { review: LocalnetReview
 
 // `status`, `facts` and `notes` come from the caller so this function stays free of module references (see localnet-resumption-ui.test.mjs).
 // `facts` and `notes` are render functions because the tests that execute TradeList do not define the components they render.
-function Trade({ trade, busy, send, status, facts, notes, evidence }: { trade: LocalnetTradeView; busy: boolean; send: Send; status?: ReactNode; facts?: () => ReactNode; notes?: () => ReactNode; evidence?: () => ReactNode }) {
+/** `exitBusy` ignores peer messages still being applied, and `chatBusy` covers chat alone: neither may hold back a release, refund or withdrawal. */
+function Trade({ trade, busy, exitBusy = busy, chatBusy = false, send, status, facts, notes, evidence }: { trade: LocalnetTradeView; busy: boolean; exitBusy?: boolean; chatBusy?: boolean; send: Send; status?: ReactNode; facts?: () => ReactNode; notes?: () => ReactNode; evidence?: () => ReactNode }) {
   const [fiatReceived, setFiatReceived] = useState(false), [text, setText] = useState('');
   const [checkedApproval, setCheckedApproval] = useState<string | null>(null);
   const mountedRef = typeof useRef === 'function' ? useRef(true) : { current: true };
@@ -571,7 +572,7 @@ function Trade({ trade, busy, send, status, facts, notes, evidence }: { trade: L
   const submitChat = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const body = textRef.current;
-    if (busy || !!trade.chatRefusal || !body.trim()) return;
+    if (busy || chatBusy || !!trade.chatRefusal || !body.trim()) return;
     const targetTradeId = trade.id;
     const result = await send({ type: 'chat.send', tradeId: targetTradeId, text: body });
     if (!mountedRef.current || tradeIdRef.current !== targetTradeId) return;
@@ -650,9 +651,9 @@ function Trade({ trade, busy, send, status, facts, notes, evidence }: { trade: L
     <div className="actions">
       {trade.approval && <button disabled={busy || !trade.canApprove} onClick={() => prepare('approve')}>{trade.approval.nextAmountBaseUnits === '0' ? 'Review allowance reset' : 'Review exact token allowance'}</button>}
       <button disabled={busy || !trade.canFund} onClick={() => prepare('fund')}>Review funding</button>
-      <button disabled={busy || !trade.canRelease || !fiatReceived} onClick={() => prepare('release')}>Review release</button>
-      <button disabled={busy || !trade.canRefund} onClick={() => prepare('refund')}>Review refund</button>
-      {trade.canWithdraw && <button disabled={busy} onClick={() => prepare('withdraw')}>Review withdrawal</button>}
+      <button disabled={exitBusy || !trade.canRelease || !fiatReceived} onClick={() => prepare('release')}>Review release</button>
+      <button disabled={exitBusy || !trade.canRefund} onClick={() => prepare('refund')}>Review refund</button>
+      {trade.canWithdraw && <button disabled={exitBusy} onClick={() => prepare('withdraw')}>Review withdrawal</button>}
     </div>
     {trade.intents.length > 0 && <details><summary>Transaction recovery status</summary><ul>{trade.intents.map(intent => <li key={intent.id} className="localnet-copy-row">{intent.action} · {intent.state}{intent.hash && <> · <code>{intent.hash}</code>{' '}<CopyButton value={intent.hash} label="transaction hash" /></>}</li>)}</ul><p className="helper">An uncertain submission must be reconciled before another transaction can be prepared.</p></details>}
     {trade.intents.map(intent => intent.canRecoverApproval === true && intent.action === 'approve' &&
@@ -671,7 +672,7 @@ function Trade({ trade, busy, send, status, facts, notes, evidence }: { trade: L
           <strong>{entry.senderLabel}:</strong>
           {entry.formattedTime && <time className="localnet-message-time">{entry.formattedTime}</time>}
           <span className={`localnet-delivery-badge localnet-delivery-${entry.deliveryIndicator}`}>{entry.deliveryLabel}</span>
-          {entry.canResend && <button type="button" className="localnet-chat-retry-btn" disabled={busy} onClick={() => { void send({ type: 'chat.retry', tradeId: trade.id, messageId: entry.id }); }}>
+          {entry.canResend && <button type="button" className="localnet-chat-retry-btn" disabled={busy || chatBusy} onClick={() => { void send({ type: 'chat.retry', tradeId: trade.id, messageId: entry.id }); }}>
             Resend ({entry.retriesLeft} left)
           </button>}
         </div>
@@ -679,7 +680,7 @@ function Trade({ trade, busy, send, status, facts, notes, evidence }: { trade: L
       </li>)}</ol>
       <form onSubmit={event => submitChat(event)}>
         <label htmlFor={`chat-${trade.id}`}>Message to peer</label><textarea id={`chat-${trade.id}`} rows={2} maxLength={4000} required value={text} onChange={event => { const next = event.target.value; textRef.current = next; setText(next); }} />
-        <div className="actions"><button disabled={busy || !!trade.chatRefusal || !text.trim()} type="submit">Send encrypted message</button></div>
+        <div className="actions"><button disabled={busy || chatBusy || !!trade.chatRefusal || !text.trim()} type="submit">Send encrypted message</button></div>
       </form>
     </>}
     {evidence?.()}
@@ -757,6 +758,7 @@ export function LocalnetRoot() {
   const [walletAvailable, setWalletAvailable] = useState(false);
   const [choosingWallet, setChoosingWallet] = useState(false), [walletName, setWalletName] = useState<string | null>(null);
   const [pending, setPending] = useState(false), [clock, setClock] = useState(Date.now());
+  const [chatPending, setChatPending] = useState(false), chatRef = useRef(0);
   const [autoLocked, setAutoLocked] = useState(false);
   const client = useRef<LocalnetClient | null>(null), pendingRef = useRef(false), epoch = useRef(0), lockWatch = useRef<LockWatch | null>(null);
   useEffect(() => {
@@ -788,7 +790,24 @@ export function LocalnetRoot() {
   const watchLock = (event: LockEvent) => { const next = observeLock(lockWatch.current, event); lockWatch.current = next; setAutoLocked(next.notice); };
   useEffect(() => { watchLock({ type: 'snapshot', snapshot }); }, [snapshot]);
   useEffect(() => { if (!snapshot?.review) return; const timer = setInterval(() => setClock(Date.now()), 500); return () => clearInterval(timer); }, [snapshot?.review]);
+  /** Chat has its own pending state, so a slow message never disables an exit. Its result is dropped once the profile changed. */
+  const sendChat = async (command: Extract<LocalnetCommand, { type: 'chat.send' | 'chat.retry' }>): Promise<LocalnetResult | undefined> => {
+    const owned = client.current, profileId = owned?.snapshot()?.profileId;
+    if (!owned || !profileId || pendingRef.current || chatRef.current) return undefined;
+    const own = chatRef.current = ++epoch.current;
+    const current = () => chatRef.current === own && client.current === owned && owned.snapshot()?.profileId === profileId;
+    setChatPending(true); setError(null);
+    try {
+      const result = await owned.request(command);
+      if (!current()) return undefined;
+      setSnapshot(owned.snapshot());
+      if (!result.ok && !pendingRef.current) setError(safeCode(result.code));
+      return result;
+    } catch { if (current() && !pendingRef.current) setError('SERVICE_UNAVAILABLE'); return undefined; }
+    finally { if (chatRef.current === own) { chatRef.current = 0; setChatPending(false); } }
+  };
   const send: Send = async command => {
+    if (typeof command !== 'function' && (command.type === 'chat.send' || command.type === 'chat.retry')) return sendChat(command);
     const owned = client.current;
     const interrupts = typeof command !== 'function' && (command.type === 'profile.lock' || command.type === 'review.cancel');
     if (!owned || (pendingRef.current && !interrupts)) return undefined;
@@ -834,6 +853,7 @@ export function LocalnetRoot() {
     });
   }, [watchChain]);
   const busy = pending || snapshot?.phase === 'working', review = snapshot?.review;
+  const exitBusy = pending || snapshot?.phase === 'working' && snapshot.receiving !== true;
   const selectWallet = (provider: Eip1193Provider, name: string): boolean => {
     const owner = client.current;
     if (!owner || pendingRef.current || owner.snapshot()?.phase !== 'locked') return false;
@@ -876,7 +896,7 @@ export function LocalnetRoot() {
           <p className="helper localnet-copy-row" data-testid="wallet-network">Wallet prompts here use local EVM chain <code>{config.network.chainIdentity}</code> and
             {' '}escrow <code>{config.network.deployments[0]?.address}</code>{config.network.deployments[0]?.address && <>{' '}<CopyButton value={config.network.deployments[0].address} label="escrow address" /></>}. Check that your wallet shows this chain before approving.
             Connecting asks your wallet to share an account. It moves no funds.</p>
-          <div className="actions"><button disabled={busy} onClick={() => { void send({ type: 'wallet.connect' }); }}>Connect wallet</button><button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'refresh' }); }}>Refresh chain and messages</button><button onClick={() => { watchLock({ type: 'user-lock' }); void send({ type: 'profile.lock' }); }}>Lock profile</button></div>
+          <div className="actions"><button disabled={exitBusy} onClick={() => { void send({ type: 'wallet.connect' }); }}>Connect wallet</button><button disabled={exitBusy || !snapshot.wallet} onClick={() => { void send({ type: 'refresh' }); }}>Refresh chain and messages</button><button onClick={() => { watchLock({ type: 'user-lock' }); void send({ type: 'profile.lock' }); }}>Lock profile</button></div>
           {error && <AutoRefreshPausedNote snapshot={snapshot} />}</>}
       </section>
       {!unlocked && autoLocked && <AutoLockNotice />}
@@ -904,7 +924,7 @@ export function LocalnetRoot() {
           <p>{review.walletRequests.length} wallet {review.walletRequests.length === 1 ? 'prompt' : 'prompts'} will follow your confirmation. Check each wallet request against these terms.</p>
           <ReviewCountdown expiresAtMs={review.expiresAtMs} now={clock} />
           {clock >= review.expiresAtMs && <p role="alert">This review expired. Cancel it and prepare a fresh review.</p>}
-          <ReviewActions key={`${review.action}:${review.id}`} review={review} busy={busy} expired={clock >= review.expiresAtMs} send={send} />
+          <ReviewActions key={`${review.action}:${review.id}`} review={review} busy={review.action === 'release' || review.action === 'refund' || review.action === 'withdraw' ? exitBusy : busy} expired={clock >= review.expiresAtMs} send={send} />
         </section>}
         <Market config={config} snapshot={snapshot} busy={busy || Boolean(review)} send={send}
           exact={(baseUnits, assetId) => exactAmount(baseUnits, assetId, config.network.assets)}
@@ -914,7 +934,7 @@ export function LocalnetRoot() {
           relayNote={snapshot.relay === 'open' ? undefined : <RelayNote state={snapshot.relay} offers />}
           walletNote={snapshot.wallet ? undefined : <WalletNote />} />
         <Sessions snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
-        <TradeList snapshot={snapshot} busy={busy || Boolean(review)} send={send} />
+        <TradeList snapshot={snapshot} busy={busy || Boolean(review)} exitBusy={exitBusy || Boolean(review)} chatBusy={chatPending} send={send} />
       </div>}
       {walletAvailable && <BackupPanel key={`backup:${snapshot.profileId ?? 'locked'}`} unlocked={unlocked} busy={busy || choosingWallet} send={send} uncertain={!!snapshot.restoreUncertain} />}
       {unlocked && snapshot.profileId && <LocalBackupVerification key={snapshot.profileId}
@@ -924,7 +944,7 @@ export function LocalnetRoot() {
 }
 
 /** Every trade gets its own display-only status card, derived from the session list and the clock at render time. */
-function TradeList({ snapshot, busy, send, now }: { snapshot: LocalnetSnapshot; busy: boolean; send: Send; now?: () => number }) {
+function TradeList({ snapshot, busy, exitBusy = busy, chatBusy = false, send, now }: { snapshot: LocalnetSnapshot; busy: boolean; exitBusy?: boolean; chatBusy?: boolean; send: Send; now?: () => number }) {
   const [category, setCategory] = typeof useState === 'function' ? useState<TradeCategoryFilter>('all') : (['all', () => {}] as const);
   const [query, setQuery] = typeof useState === 'function' ? useState('') : (['', () => {}] as const);
   const capacity = snapshot.tradeCapacity;
@@ -970,7 +990,7 @@ function TradeList({ snapshot, busy, send, now }: { snapshot: LocalnetSnapshot; 
     {snapshot.trades.map(trade => {
       const isHidden = !visibleTradeIds.has(trade.id);
       return <div key={trade.id} hidden={isHidden} data-trade-filtered-out={isHidden ? 'true' : undefined}>
-        <Trade trade={trade} busy={busy} send={send} facts={() => <LocalnetTradeFacts trade={trade} />} notes={() => <TradeNotes trade={trade} />}
+        <Trade trade={trade} busy={busy} exitBusy={exitBusy} chatBusy={chatBusy} send={send} facts={() => <LocalnetTradeFacts trade={trade} />} notes={() => <TradeNotes trade={trade} />}
           evidence={() => <LocalnetEvidencePanel trade={trade} storage={createVaultEvidenceStorage(trade, send)} />} status={
             <LocalnetTradeStatus trade={trade} sessions={snapshot.sessions} now={now}
               renderReceipt={() => <SettlementReceipt trade={trade} busy={busy}

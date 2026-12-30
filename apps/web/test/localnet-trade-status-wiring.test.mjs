@@ -34,11 +34,11 @@ const copy = key => sourceCatalog[key].source;
 test('the localnet trades list gives every trade its own status card wired to the sessions and the clock', async () => {
   const { source, code } = await emit('../src/localnet/LocalnetRoot.tsx', 'function TradeList(');
   const root = source.slice(source.indexOf('export function LocalnetRoot'), source.indexOf('function TradeList('));
-  // Pin the whole call site and its place inside the unlocked profile: busy must include an open wallet review, and the
+  // Pin the whole call site and its place inside the unlocked profile: busy and exitBusy must include an open wallet review, and the
   // production clock (no `now` prop) must be used.
   assert.ok(root.includes([
     '        <Sessions snapshot={snapshot} busy={busy || Boolean(review)} send={send} />',
-    '        <TradeList snapshot={snapshot} busy={busy || Boolean(review)} send={send} />',
+    '        <TradeList snapshot={snapshot} busy={busy || Boolean(review)} exitBusy={exitBusy || Boolean(review)} chatBusy={chatPending} send={send} />',
     '      </div>}',
   ].join('\n')), 'LocalnetRoot renders the trades list once, unconditionally, inside the unlocked profile');
   assert.equal(root.split('<TradeList ').length, 2, 'exactly one trades list');

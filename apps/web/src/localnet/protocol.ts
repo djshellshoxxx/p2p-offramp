@@ -162,6 +162,8 @@ export interface LocalnetSnapshot {
   readonly version: 1; readonly phase: 'locked' | 'ready' | 'working'; readonly profileIds: readonly string[];
   /** Public inventory information survives a lock even if the opening request was cancelled. */
   readonly restoredProfileId?: string; readonly restoreUncertain?: boolean;
+  /** Only received peer messages are being applied. Commands that leave a trade or read the chain are still accepted. */
+  readonly receiving?: true;
   readonly profileId: string | null; readonly publicKey: string | null;
   readonly wallet: { readonly account: string; readonly chainId: '31337' } | null;
   readonly relay: string; readonly ads: readonly LocalnetAdView[]; readonly sessions: readonly LocalnetSessionView[];

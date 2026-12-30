@@ -31,6 +31,8 @@ const COPY: ReadonlyMap<string, ResultCopy> = new Map([
   ['REVIEW_EXPIRED', action('This wallet review expired. Reviews last 30 seconds. Cancel it if it is still open, prepare a new review, and confirm before the countdown ends.')],
   ['TIMEOUT', action('A step timed out waiting for the wallet or the network. Refresh, check your wallet for an open request and the trade\'s Transaction recovery status, then try again.')],
   ['BUSY', action('Another action is still running. Wait for it to finish, then try again.')],
+  ['CHAT_UNAVAILABLE', action('Chat for this trade is not responding, so nothing was saved or sent. Try the message again later. ' +
+    'Release, refund, withdrawal and receipt checks work directly on chain without chat.')],
   ['WALLET_REQUIRED', action('Connect your wallet first. Use the wallet listed for your role, then try again.')],
   ['PEER_REACCEPTANCE_REQUIRED', action('Funding needs your peer\'s wallet acceptance of these exact terms to be rechecked first. ' +
     'Use Recheck and resume saved trade if it is offered, otherwise start a new negotiation from Local offers.')],
