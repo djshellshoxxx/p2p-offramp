@@ -118,7 +118,7 @@ test('L11-3 an EVM label is settled exactly when the journal can release a recor
 });
 
 // Scope: a cancellation in the same journal session. After a restart the journal still holds a locally cancelled,
-// value-moving record until native reconciliation; that hold is not asserted here (open follow-up, review 11b-R1-RR1-F1).
+// value-moving record until native reconciliation: see the restart case below (FU-11-1).
 test('L11-3 a hashless failed label cancelled in the same session is settled exactly when the journal admits another intent beside it', async () => {
   const store = memoryStore(), vault = new EncryptedVaultService(store, crypto, { lifecycle: false });
   const session = value(await vault.create(passphrase));
@@ -182,4 +182,69 @@ test('L11-3 a hashless failed label cancelled in the same session is settled exa
     journal.dispose();
     vault.dispose();
   }
+});
+
+// FU-11-1. The contract classifies the record (closed: nothing was sent). The journal is stricter after a restart: the
+// in-memory never-sent proof is gone, so a cancelled fund, release or refund keeps its trade until it is reconciled.
+test('FU-11-1 a hashless failed label cancelled before a restart is closed, yet the journal holds a value-moving record until reconciliation', async () => {
+  const store = memoryStore(), first = new EncryptedVaultService(store, crypto, { lifecycle: false });
+  const { profileId } = value(await first.create(passphrase));
+  first.dispose();
+  /** A new vault service, unlock and journal over the same stored profile: nothing in memory survives. */
+  const start = async () => {
+    const vault = new EncryptedVaultService(store, crypto, { lifecycle: false });
+    const session = value(await vault.unlock(profileId, passphrase));
+    assert.equal(session.profileId, profileId, 'the same profile, not a restored copy');
+    const journal = createLifecycleJournal({ vault, session, validateCanonical: accept });
+    return { journal, stop() { journal.dispose(); vault.dispose(); } };
+  };
+  const trade = name => ({ chain: 'evm', networkId: 'evm:1', deploymentId: 'escrow-v1', tradeId: name });
+  const rows = [['fund', 'absent'], ['release', 'funded'], ['refund', 'funded'], ['approve', 'absent']].map(([action, expectedEscrowState], index) => ({
+    action, intent: { ...fixtureIntent(trade(action), index + 1, String(index), profileId), action, expectedEscrowState } }));
+  const successor = (row, seed) => fixtureIntent(row.intent.binding, seed, String(40 + seed), profileId);
+  const reserve = (journal, intent) => journal.reserve(intent, journal.currentRevision());
+
+  const before = await start();
+  for (const { intent } of rows) {
+    value(await reserve(before.journal, intent));
+    value(await before.journal.observe(intent.intentId, { state: 'failed', hash: null, from: 'prepared' }));
+    assert.equal(before.journal.isTerminalVerified(intent.intentId), true, 'released in the session that cancelled it');
+  }
+  before.stop();
+
+  const after = await start();
+  try {
+    for (const [index, row] of rows.entries()) {
+      const { action, intent } = row;
+      const stored = value(await after.journal.list()).find(record => record.intentId === intent.intentId);
+      assert.deepEqual([stored.state, stored.submission.hash, stored.sendMarkedAt, stored.originProfileId], ['failed', null, null, profileId]);
+      assert.deepEqual(classify(stored, profileId), { open: false, mayHaveBroadcast: false, reversible: true }, action);
+      // The one exception: an approval moves no principal, so its durable missing marker is proof enough.
+      const held = action !== 'approve';
+      assert.equal(after.journal.isTerminalVerified(intent.intentId), !held, action);
+      const next = await reserve(after.journal, successor(row, 10 + index));
+      assert.equal(next.ok, !held, action);
+      if (!held) continue;
+      assert.equal(next.error.code, 'CONFLICT');
+      assert.deepEqual(value(await after.journal.unresolved(intent.binding, account)).map(record => record.intentId), [intent.intentId]);
+      // The hold cannot be lifted by relabelling, by sending the cancelled preparation or by naming a successor.
+      for (const state of ['finalized', 'expired', 'replaced', 'failed']) assert.equal((await after.journal.observe(intent.intentId, { state, hash: null })).ok, false);
+      assert.equal((await after.journal.markSending(intent.intentId)).ok, false);
+      assert.equal((await reserve(after.journal, { ...successor(row, 20 + index), replacementOf: intent.intentId })).ok, false);
+    }
+  } finally { after.stop(); }
+
+  // Only the coordinator's reconciliation releases it, again for that session only: a further restart holds it again.
+  const reconciled = await start();
+  try {
+    const [row] = rows, id = row.intent.intentId;
+    assert.equal((await reserve(reconciled.journal, successor(row, 30))).ok, false, 'a second restart alone releases nothing');
+    value(await reconciled.journal.authorizeTerminal(id, { state: 'failed', hash: null }));
+    assert.equal(reconciled.journal.isTerminalVerified(id), true);
+    assert.equal(reconciled.journal.isTerminalVerified(rows[1].intent.intentId), false, 'another trade stays held');
+  } finally { reconciled.stop(); }
+  const again = await start();
+  try {
+    assert.equal((await reserve(again.journal, successor(rows[0], 31))).ok, false);
+  } finally { again.stop(); }
 });

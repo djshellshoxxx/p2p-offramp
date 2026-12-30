@@ -112,7 +112,7 @@ test('unknown chain freshness never shows a settled or successful label', () => 
   for (const freshness of ['loading', 'stale', 'unavailable', 'reorged']) {
     const body = text(card(deriveTradeStatus({ ...base, chain: { ...funded, state: 'released', freshness } })));
     assert.ok(body.includes(source('tradeStatus.statusIndeterminate')));
-    assert.ok(!body.includes(source('tradeStatus.statusCompleted')));
+    assert.ok(!body.includes(statusCopy('completed').text));
   }
 });
 

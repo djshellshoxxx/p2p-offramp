@@ -176,3 +176,11 @@ test('actual G08/G12 composition is reread after G18 and blocks a newly unresolv
   value(await authority.refresh(fundedBinding));
   const output = value(await service.read()); assert.equal(output.blockingReason, 'reconcile-required'); assert.doesNotMatch(JSON.stringify(output), /PRIVATE_NEW_ID/);
 });
+
+test('L11-5 a receipt step reports the decision with the chain\'s own payout model and leaves delivery unknown',async()=>{
+  for(const [family,credit] of [['evm','unknown'],['solana','not-used']])for(const [state,recipient] of [['released','buyer'],['refunded','seller']]) {
+    const own={...binding,chain:family},output=value(await fixture(snapshot({binding:own,chain:chain({binding:own,state})})).read());
+    assert.deepEqual(output.view.settlement,{chain:family,decision:state,recipient,credit,delivery:'unknown'});
+    assert.ok(Object.isFrozen(output.view.settlement));
+  }
+});

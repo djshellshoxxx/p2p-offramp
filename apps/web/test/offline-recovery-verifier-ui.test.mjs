@@ -768,3 +768,28 @@ test('RecoveryReferencesPanel Copy JSON button verifies revision, copies to clip
   assert.equal(staleCopy.alerts.length, 1);
   assert.equal(nodes(staleCopy.root, node => node.type === 'textarea').length, 0);
 });
+
+test('recovery references v2 are detected, name their unresolved submissions, and are refused when a warning was removed', async () => {
+  const { recoveryReferencesText } = makeSignedSolanaFixture(), v1 = JSON.parse(recoveryReferencesText);
+  const item = { ...v1.items[0], storedState: 'sent' };
+  const entry = { recordId: item.recordId, intentId: item.intentId, chain: 'solana', action: item.action, storedState: 'sent',
+    chainReference: item.chainReference, sendMarker: 'recorded', mayHaveBeenSent: true, resend: 'never' };
+  const v2 = (items, unresolvedSubmissions) => JSON.stringify({ ...v1, format: 'p2p-offramp/offline-recovery-references/v2', items,
+    evidenceScope: 'listed-items-only', unresolvedSubmissions });
+  const verify = payloadText => verifyOfflineRecoveryInput({ payloadText });
+  const fact = outcome => outcome.facts.find(row => row.label === 'Unresolved submissions')?.value;
+
+  const pending = await verify(v2([item], [entry]));
+  assert.deepEqual([pending.kind, pending.status, pending.code], ['recovery-references', 'unverified-reference', 'UNVERIFIED_OFFLINE_REFERENCE']);
+  assert.equal(fact(pending), '1 (listed items only)');
+  assert.ok(pending.warnings.some(text => /may have been sent/.test(text) && /Do not send/.test(text)));
+  const none = await verify(v2(v1.items, []));
+  assert.equal(none.status, 'unverified-reference'); assert.equal(fact(none), '0 (listed items only)');
+  // Neither an empty list nor an old file says that nothing is pending.
+  const old = await verify(recoveryReferencesText);
+  assert.equal(fact(old), 'Not recorded in this file');
+  for (const outcome of [none, old]) assert.ok(outcome.warnings.some(text => /does not mean that nothing is pending/.test(text)));
+
+  assert.equal((await verify(v2([item], []))).code, 'INVALID_RECOVERY_REFERENCES');
+  assert.equal((await verify(recoveryReferencesText.replace('references/v1', 'references/v3'))).code, 'UNRECOGNIZED_FORMAT');
+});

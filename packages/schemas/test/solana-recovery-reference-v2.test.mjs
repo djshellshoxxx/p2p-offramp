@@ -231,7 +231,7 @@ test('an explicitly migrated empty journal has no invented hint and retains comp
   const s = await setup(t); ok(await s.journal.migrate(binding, 0));
   const record = await privateRecord(s), writes = s.store.writes, page = project(record);
   assert.deepEqual(page, { authority: 'unverified-offline-reference', revision: 7, offset: 0, nextOffset: null,
-    totalJournalRecords: 1, unsupported: 1, items: [] });
+    totalJournalRecords: 1, unsupported: 1, items: [], unresolvedSubmissions: [] });
   assert.deepEqual(await privateRecord(s), record); assert.equal(s.store.writes, writes);
 });
 

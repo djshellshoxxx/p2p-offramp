@@ -95,7 +95,7 @@ export const offlineRecoveryVerifierMessages = Object.freeze({
     auto: 'Auto-detect JSON format',
     'recovery-bundle': 'Offline recovery bundle (v1)',
     'deployment-archive': 'Deployment archive (v1)',
-    'recovery-references': 'Recovery references (v1)',
+    'recovery-references': 'Recovery references (v1 or v2)',
     'evm-abi': 'EVM BasicEscrow ABI',
     'solana-idl': 'Solana basic_escrow IDL',
   } as Readonly<Record<OfflineVerifierMode, string>>),
@@ -342,7 +342,7 @@ function detectMode(parsed: unknown): Exclude<OfflineVerifierMode, 'auto'> | 'un
   if (!isPlainRecord(parsed)) return 'unknown';
   if (parsed.format === OFFLINE_RECOVERY_BUNDLE_FORMAT || isPlainRecord(parsed.bundle)) return 'recovery-bundle';
   if (parsed.format === DEPLOYMENT_ARCHIVE_FORMAT || isPlainRecord(parsed.archive)) return 'deployment-archive';
-  if (parsed.format === 'p2p-offramp/offline-recovery-references/v1') return 'recovery-references';
+  if (parsed.format === 'p2p-offramp/offline-recovery-references/v1' || parsed.format === 'p2p-offramp/offline-recovery-references/v2') return 'recovery-references';
   if (typeof parsed.address === 'string' && isPlainRecord(parsed.metadata) && Array.isArray(parsed.instructions)) {
     return 'solana-idl';
   }
@@ -455,7 +455,7 @@ export async function verifyOfflineRecoveryInput(
       status: 'refused',
       code: 'UNRECOGNIZED_FORMAT',
       summary: 'JSON format was not recognized as a recovery bundle, deployment archive, recovery references export, EVM ABI, or Solana IDL.',
-      checks: [{ id: 'format-detect', status: 'fail', code: 'UNRECOGNIZED_FORMAT', detail: 'Select a specific artifact type or supply a supported v1 JSON document.' }],
+      checks: [{ id: 'format-detect', status: 'fail', code: 'UNRECOGNIZED_FORMAT', detail: 'Select a specific artifact type or supply a supported JSON document.' }],
       facts: [],
       warnings: [],
       bundleReport: null,
@@ -514,6 +514,7 @@ export async function verifyOfflineRecoveryInput(
     }
     try {
       const refs = parseRecoveryReferenceExportBytes(rawBytes);
+      const unresolved = refs.unresolvedSubmissions;
       const chains = [...new Set(refs.items.map(item => item.binding.chain))].join(', ') || 'none';
       const networks = [...new Set(refs.items.map(item => `${item.binding.networkId}/${item.binding.deploymentId}`))].join(', ') || 'none';
       return buildOutcome({
@@ -530,10 +531,14 @@ export async function verifyOfflineRecoveryInput(
           { label: 'Authority', value: refs.authority },
           { label: 'Local snapshot revision', value: String(refs.localSnapshotRevision) },
           { label: 'Reference items', value: String(refs.items.length) },
+          { label: 'Unresolved submissions', value: unresolved === undefined ? 'Not recorded in this file' : `${unresolved.length} (listed items only)` },
           { label: 'Chains', value: chains },
           { label: 'Networks / deployments', value: networks },
         ],
         warnings: [
+          unresolved === undefined ? 'This file does not record unresolved submissions. That does not mean that nothing is pending.'
+            : unresolved.length === 0 ? 'No unresolved submission is listed for the items in this file. That does not mean that nothing is pending.'
+              : `${unresolved.length} listed transaction(s) may have been sent and have no final result. Do not send them again; check the original network first.`,
           'Exported recovery references are private local discovery hints only, never on-chain state authority.',
           'Confirm the deployment archive, ABI/IDL identity, and live finalized chain state independently before signing any exit transaction.',
         ],

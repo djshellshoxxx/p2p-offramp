@@ -250,6 +250,18 @@ export interface TermsExchange {
    * Preserves already-offered and already-accepted sessions so private agreements finish under their own deadlines.
    */
   withdrawListing(adKeyOrAddress: string, signal?: AbortSignal): Promise<ExchangeResult<{ readonly ad: string; readonly withdrawnAtSeconds: number }>>;
+  /**
+   * Local, in-memory facts about one listing (ad key or address). `consumed`: a funded, released or refunded escrow was
+   * observed for terms on this listing. `withdrawn`: `withdrawListing` recorded it here. Neither survives a restart, so
+   * `false` means "not observed in this exchange", never proof that the listing is unused. Changes nothing.
+   */
+  listingStatus(adKeyOrAddress: string): ExchangeResult<{ readonly consumed: boolean; readonly withdrawn: boolean }>;
+  /**
+   * Session ids of unanswered takes (`taken`, no terms) whose request is bound to other listing economics (network, asset,
+   * fiat currency, amount range) than the advert the order book holds now. They cannot be offered on while the advert reads so. A revision that
+   * changed none of these does not appear. Refused, not empty, when the current advert cannot be read. Changes no session.
+   */
+  staleTakes(adKeyOrAddress: string): ExchangeResult<readonly string[]>;
   /** Latch an authoritative on-chain funding observation for a session's reviewed terms; funded observations veto cancel/reject/withdrawal and consume the listing. */
   recordFundingObservation(sessionId: string, observation: FundingObservation): ExchangeResult<FundingObservation>;
   /** Verify an accepted session is strictly bound to `expectedTermsHash` (canonical recomputed hash + bilateral D1 evidence when enabled). */
@@ -491,6 +503,10 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
     readonly adExpires: number; readonly adMin: bigint; readonly adMax: bigint;
     readonly adNetwork: string; readonly adAsset: string; readonly adCurrency: string;
   }
+  /** The advert still names exactly the network, asset, currency and amount range the request was made against. */
+  const sameEconomics = (current: { readonly networkId: string; readonly assetId: string; readonly currency: string; readonly amountMin: string; readonly amountMax: string },
+    expected: ExpectedAdSnapshot): boolean => current.networkId === expected.adNetwork && current.assetId === expected.adAsset &&
+    current.currency === expected.adCurrency && BigInt(current.amountMin) === expected.adMin && BigInt(current.amountMax) === expected.adMax;
   /** Check only whether another funded trade already consumed this listing (independent of public withdrawal/edit). */
   function consumedListingError(ad: string, sessionTermsHash: string | null): ExchangeResult<void> {
     const consumedBy = consumedListings.get(ad);
@@ -512,12 +528,7 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
     if (author !== seller || current.maker !== seller || current.orderId !== orderId) return bad('NOT_SELLER');
     const currentExpires = Number(current.expiresAtSeconds);
     if (!Number.isSafeInteger(currentExpires) || now >= currentExpires) return bad('AD_EXPIRED');
-    if (expected !== undefined) {
-      if (current.networkId !== expected.adNetwork || current.assetId !== expected.adAsset || current.currency !== expected.adCurrency ||
-          BigInt(current.amountMin) !== expected.adMin || BigInt(current.amountMax) !== expected.adMax) {
-        return badReason('AD_UNAVAILABLE', 'ad-conflict');
-      }
-    }
+    if (expected !== undefined && !sameEconomics(current, expected)) return badReason('AD_UNAVAILABLE', 'ad-conflict');
     return { ok: true, value: undefined };
   }
   /** Monotonic latch of an authoritative on-chain funding observation; funded observations also consume the listing. */
@@ -1009,6 +1020,30 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
     }
   }
 
+  function listingStatus(adKeyOrAddress: string): ExchangeResult<{ readonly consumed: boolean; readonly withdrawn: boolean }> {
+    if (closed) return bad('CLOSED');
+    const target = normalizeAdAddress(adKeyOrAddress);
+    if (target === null) return bad('INVALID_INPUT');
+    return { ok: true, value: Object.freeze({ consumed: consumedListings.has(target.ad), withdrawn: withdrawnListings.has(target.ad) }) };
+  }
+
+  function staleTakes(adKeyOrAddress: string): ExchangeResult<readonly string[]> {
+    if (closed) return bad('CLOSED');
+    const target = normalizeAdAddress(adKeyOrAddress);
+    if (target === null) return bad('INVALID_INPUT');
+    const now = clock(); if (now === null) return bad('INVALID_INPUT');
+    let found: ReturnType<OrderBook['revalidate']>;
+    try { found = options.ads.revalidate(target.bookKey); } catch { return badReason('AD_UNAVAILABLE', 'ad-unavailable'); }
+    if (!found.ok) return badRevalidate(found.reason);
+    const { ad: current, author } = found.ad;
+    if (author !== target.author || current.maker !== target.author || current.orderId !== target.orderId) return bad('NOT_SELLER');
+    const stale: string[] = [];
+    for (const s of sessions.values()) {
+      if (s.ad === target.ad && s.state === 'taken' && s.terms === null && now < s.adExpires && !sameEconomics(current, s)) stale.push(s.id);
+    }
+    return { ok: true, value: Object.freeze(stale) };
+  }
+
   function recordFundingObservation(sessionId: string, observation: FundingObservation): ExchangeResult<FundingObservation> {
     if (closed) return bad('CLOSED');
     if (typeof sessionId !== 'string') return bad('INVALID_INPUT');
@@ -1071,6 +1106,8 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
     },
     restoreCheckpoint,
     withdrawListing,
+    listingStatus,
+    staleTakes,
     recordFundingObservation,
     assertTermsBinding,
     close() {

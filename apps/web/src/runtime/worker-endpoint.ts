@@ -317,7 +317,7 @@ class VaultWorkerEndpoint {
           if (command.expectedRevision !== null && command.expectedRevision !== session.revision) throw new RuntimeBoundaryError('CONFLICT');
           const records = vaultValue(await vault.list(session.sessionId, 'journal')); this.#guard(job);
           let value;
-          try { value = projectRecoveryReferences(records, command.offset, session.revision); } catch { throw new RuntimeBoundaryError('INVALID_INPUT'); }
+          try { value = projectRecoveryReferences(records, command.offset, session.revision, session.profileId); } catch { throw new RuntimeBoundaryError('INVALID_INPUT'); }
           vaultValue(await vault.assertFresh(session.sessionId, job.controller.signal)); this.#guard(job);
           const current = this.#selected(command.profileId);
           if (current.sessionId !== session.sessionId || current.revision !== session.revision) throw new RuntimeBoundaryError('CONFLICT');
