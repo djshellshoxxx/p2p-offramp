@@ -7,19 +7,32 @@ export const ok = <T>(value: T): CoreResult<T> => Object.freeze({ ok: true, valu
 export const failed = <T = never>(code: CoreErrorCode): CoreResult<T> => Object.freeze({ ok: false, error: createCoreError(code, { operationId: '', readOnly: false }) });
 export function stop(code: CoreErrorCode = 'INVALID_INPUT'): never { throw Object.freeze({ code }); }
 export function codeOf(input: unknown): CoreErrorCode { return normalizeError(input, { operationId: '', phase: 'prepare' }).code; }
+const nativeHasOwn = Object.hasOwn;
+const nativeDefineProperty = Object.defineProperty;
+const nativeGetPrototypeOf = Object.getPrototypeOf;
+const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const nativeGetOwnPropertySymbols = Object.getOwnPropertySymbols;
+const nativeSignalPrototype = AbortSignal.prototype;
+const nativeEventTargetPrototype = EventTarget.prototype;
+const nativeObjectPrototype = Object.prototype;
+const nativeSignalAborted = nativeGetOwnPropertyDescriptor(nativeSignalPrototype, 'aborted')!.get!;
+const nativeSignalAny = typeof (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any === 'function'
+  ? (AbortSignal as unknown as { any: (signals: AbortSignal[]) => AbortSignal }).any.bind(AbortSignal)
+  : undefined;
+
 export function unwrap<T>(result: Result<T>): T {
   let c: unknown;
   try {
     if (typeof result === 'object' && result !== null) {
-      const okDesc = Object.getOwnPropertyDescriptor(result, 'ok');
-      if (okDesc && 'value' in okDesc && okDesc.value === true) {
-        const valDesc = Object.getOwnPropertyDescriptor(result, 'value');
-        if (valDesc && 'value' in valDesc) return valDesc.value as T;
+      const okDesc = nativeGetOwnPropertyDescriptor(result, 'ok');
+      if (okDesc && nativeHasOwn(okDesc, 'value') && okDesc.value === true) {
+        const valDesc = nativeGetOwnPropertyDescriptor(result, 'value');
+        if (valDesc && nativeHasOwn(valDesc, 'value')) return valDesc.value as T;
       } else {
-        const wrapper = Object.getOwnPropertyDescriptor(result, 'error');
-        const error = wrapper && 'value' in wrapper ? wrapper.value : undefined;
-        const descriptor = typeof error === 'object' && error !== null ? Object.getOwnPropertyDescriptor(error, 'code') : undefined;
-        if (descriptor && 'value' in descriptor) c = descriptor.value;
+        const wrapper = nativeGetOwnPropertyDescriptor(result, 'error');
+        const error = wrapper && nativeHasOwn(wrapper, 'value') ? wrapper.value : undefined;
+        const descriptor = typeof error === 'object' && error !== null ? nativeGetOwnPropertyDescriptor(error, 'code') : undefined;
+        if (descriptor && nativeHasOwn(descriptor, 'value')) c = descriptor.value;
       }
     }
   } catch { /* Adapter diagnostics cannot execute accessors or escape the fixed fallback. */ }
@@ -28,22 +41,30 @@ export function unwrap<T>(result: Result<T>): T {
 export function data(input: unknown, keys: readonly string[]): Record<string, unknown> {
   try {
     if (typeof input !== 'object' || input === null || Array.isArray(input)) return stop();
-    const proto = Object.getPrototypeOf(input);
-    if (proto !== Object.prototype && proto !== null) return stop();
+    const proto = nativeGetPrototypeOf(input);
+    if (proto !== nativeObjectPrototype && proto !== null) return stop();
     const own = Reflect.ownKeys(input);
     if (own.length !== keys.length || own.some(k => typeof k !== 'string' || !keys.includes(k))) return stop();
     const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-    for (const key of keys) { const d = Object.getOwnPropertyDescriptor(input, key); if (!d || !('value' in d)) return stop(); out[key] = d.value; }
+    for (const key of keys) { const d = nativeGetOwnPropertyDescriptor(input, key); if (!d || !d.enumerable || !nativeHasOwn(d, 'value')) return stop(); out[key] = d.value; }
     return out;
   } catch { return stop(); }
 }
 export function list(input: unknown, max: number): readonly unknown[] {
   try {
-    if (!Array.isArray(input) || Object.getPrototypeOf(input) !== Array.prototype) return stop();
-    const d = Object.getOwnPropertyDescriptor(input, 'length'); if (!d || !('value' in d)) return stop();
+    if (!Array.isArray(input) || nativeGetPrototypeOf(input) !== Array.prototype) return stop();
+    const d = nativeGetOwnPropertyDescriptor(input, 'length'); if (!d || !nativeHasOwn(d, 'value')) return stop();
     const length = integer(d.value, 0, max), keys = Reflect.ownKeys(input);
     if (keys.length !== length + 1) return stop();
-    return Object.freeze(Array.from({ length }, (_, i) => { const item = Object.getOwnPropertyDescriptor(input, String(i)); if (!item || !('value' in item)) return stop(); return item.value as unknown; }));
+    const out: unknown[] = new Array<unknown>(length);
+    for (let i = 0; i < length; i++) {
+      const item = nativeGetOwnPropertyDescriptor(input, String(i));
+      if (!item || !item.enumerable || !nativeHasOwn(item, 'value')) return stop();
+      const desc = Object.create(null) as PropertyDescriptor;
+      desc.value = item.value; desc.enumerable = true; desc.writable = true; desc.configurable = true;
+      nativeDefineProperty(out, i, desc);
+    }
+    return Object.freeze(out);
   } catch { return stop(); }
 }
 export function integer(input: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): number {
@@ -67,16 +88,6 @@ export function passphrase(input: unknown): string {
   catch { return stop(); }
   finally { bytes?.fill(0); }
 }
-const nativeGetPrototypeOf = Object.getPrototypeOf;
-const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
-const nativeGetOwnPropertySymbols = Object.getOwnPropertySymbols;
-const nativeSignalPrototype = AbortSignal.prototype;
-const nativeEventTargetPrototype = EventTarget.prototype;
-const nativeObjectPrototype = Object.prototype;
-const nativeSignalAborted = nativeGetOwnPropertyDescriptor(nativeSignalPrototype, 'aborted')!.get!;
-const nativeSignalAny = typeof (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any === 'function'
-  ? (AbortSignal as unknown as { any: (signals: AbortSignal[]) => AbortSignal }).any.bind(AbortSignal)
-  : undefined;
 // On Node 24.19.0 (pinned in .devcontainer/Dockerfile), AbortSignal stores state via internal Symbols
 // so AbortSignal.any([proxy]) and the aborted getter invoke Proxy traps instead of failing brand checks.
 // In browsers (where globalThis.process is absent) and Node >= 24.22, WebIDL/internal-slot brand checks
@@ -86,7 +97,7 @@ const nativeIsProxy: ((value: unknown) => boolean) | undefined = (() => {
     const ownData = (target: unknown, key: string): unknown => {
       if (typeof target !== 'object' || target === null) return undefined;
       const desc = nativeGetOwnPropertyDescriptor(target, key);
-      return desc && 'value' in desc ? desc.value : undefined;
+      return desc && nativeHasOwn(desc, 'value') ? desc.value : undefined;
     };
     const proc = (globalThis as { process?: unknown }).process;
     const getBuiltin = ownData(proc, 'getBuiltinModule');
@@ -108,6 +119,9 @@ export function hasProxyPrototype(target: object, maxHops = 8): boolean {
   return false;
 }
 const add = nativeEventTargetPrototype.addEventListener, remove = nativeEventTargetPrototype.removeEventListener;
+const ONCE_OPTION: AddEventListenerOptions = Object.freeze(
+  Object.assign(Object.create(null), { once: true, capture: false, passive: false, signal: undefined }),
+);
 export function aborted(signal: AbortSignal | undefined): boolean {
   if (signal === undefined) return false;
   if (typeof signal !== 'object' || signal === null) return stop();
@@ -125,7 +139,7 @@ export function aborted(signal: AbortSignal | undefined): boolean {
         nativeGetOwnPropertyDescriptor(signal, 'constructor') !== undefined) return stop();
     for (const sym of nativeGetOwnPropertySymbols(signal)) {
       const desc = nativeGetOwnPropertyDescriptor(signal, sym);
-      if (!desc || !('value' in desc)) return stop();
+      if (!desc || !nativeHasOwn(desc, 'value')) return stop();
       const val: unknown = desc.value;
       if ((typeof val === 'object' && val !== null || typeof val === 'function') && hasProxyPrototype(val)) return stop();
     }
@@ -133,7 +147,13 @@ export function aborted(signal: AbortSignal | undefined): boolean {
     return typeof state === 'boolean' ? state : stop();
   } catch { return stop(); }
 }
-export interface LocalJob { readonly signal: AbortSignal; guard(): void; durable(): void; setRevisionGuard(check: (() => void) | null): void; }
+export interface LocalJob {
+  readonly signal: AbortSignal;
+  guard(): void;
+  durable(): void;
+  setRevisionGuard(check: (() => void) | null): void;
+  onFinalize(callback: ((committed: boolean) => void) | null): void;
+}
 /** One physical operation, no queue. Cancellation never admits replacement work before drain. */
 export class LocalGate {
   private closed = false; private epoch = 0; private active: AbortController | undefined;
@@ -145,7 +165,15 @@ export class LocalGate {
   async run<T>(work: (job: LocalJob) => Promise<T>, signal?: AbortSignal): Promise<CoreResult<T>> {
     if (this.active) return failed('CONFLICT'); if (this.closed) return failed('LOCKED');
     try { if (aborted(signal)) return failed('CANCELLED'); } catch (error) { return failed(codeOf(error)); }
-    const controller = new AbortController(), epoch = this.epoch; this.active = controller; let durable = false, listening = false, revisionGuard: (() => void) | null = null;
+    const controller = new AbortController(), epoch = this.epoch; this.active = controller;
+    let durable = false, listening = false, revisionGuard: (() => void) | null = null;
+    let finalizer: ((committed: boolean) => void) | null = null;
+    const finalize = (committed: boolean): void => {
+      const fn = finalizer; finalizer = null;
+      if (!fn) return;
+      if (committed) { fn(true); return; }
+      try { fn(false); } catch { /* Retire independently. */ }
+    };
     const cancel = (): void => { controller.abort(); };
     const guard = (): void => {
       if (this.closed || this.active !== controller) return stop('LOCKED');
@@ -158,14 +186,29 @@ export class LocalGate {
     };
     try {
       if (signal) {
-        try { Reflect.apply(add, signal, ['abort', cancel, { once: true }]); listening = true; }
+        try { Reflect.apply(add, signal, ['abort', cancel, ONCE_OPTION]); listening = true; }
         catch { return stop(); }
         if (aborted(signal)) return failed('CANCELLED');
       }
-      guard(); const value = await work(Object.freeze({ signal: controller.signal, guard, durable() { durable = true; }, setRevisionGuard(check: (() => void) | null) { revisionGuard = check; } }));
+      guard();
+      const value = await work(Object.freeze({
+        signal: controller.signal,
+        guard,
+        durable() { durable = true; },
+        setRevisionGuard(check: (() => void) | null) { revisionGuard = check; },
+        onFinalize(callback: ((committed: boolean) => void) | null) { finalizer = callback; },
+      }));
       // Only a completed native CAS may set durable. Its consumer returns scalar receipts.
-      if (!durable) guard(); return ok(value);
-    } catch (error) { return failed(codeOf(error)); }
-    finally { if (signal && listening) { try { Reflect.apply(remove, signal, ['abort', cancel]); } catch { /* Retire independently. */ } } if (this.active === controller) this.active = undefined; }
+      if (!durable) guard();
+      finalize(true);
+      return ok(value);
+    } catch (error) {
+      finalize(false);
+      return failed(codeOf(error));
+    } finally {
+      finalize(false);
+      if (signal && listening) { try { Reflect.apply(remove, signal, ['abort', cancel, ONCE_OPTION]); } catch { /* Retire independently. */ } }
+      if (this.active === controller) this.active = undefined;
+    }
   }
 }

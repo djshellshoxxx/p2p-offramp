@@ -65,6 +65,7 @@ export function createSweepReminders(input: SweepReminderOptions): CoreResult<Sw
     if (typeof o.isCurrent !== 'function' || typeof clock.wall !== 'function' || typeof clock.monotonic !== 'function') return failed('INVALID_INPUT');
     const wall = clock.wall as () => number, mono = clock.monotonic as () => number, current = o.isCurrent as () => boolean;
     const gate = new LocalGate(() => current() === true && prefs !== undefined && prefs.current() !== null, () => prefs?.dispose()), handles = new WeakMap<object, { hash: string; generation: number }>();
+    let anchorWall: number | undefined, anchorMono: number | undefined, minDrift = 0, maxDrift = 0;
     let previousWall: number | undefined, previousMono: number | undefined, clockUncertain = false;
     const dispose = (): void => { gate.close(); prefs?.dispose(); };
     prefs = new Preferences(vault, session, dispose); const store = prefs;
@@ -72,7 +73,14 @@ export function createSweepReminders(input: SweepReminderOptions): CoreResult<Sw
     function now(job: LocalJob): number {
       job.guard(); const w = integer(wall()), m = mono(); job.guard();
       if (typeof m !== 'number' || !Number.isFinite(m) || m < 0 || Object.is(m, -0)) return stop('UNAVAILABLE');
-      if (previousWall !== undefined && previousMono !== undefined && (w < previousWall || m < previousMono || Math.abs((w - previousWall) - (m - previousMono)) > 1000)) clockUncertain = true;
+      if (anchorWall === undefined || anchorMono === undefined) {
+        anchorWall = w; anchorMono = m; minDrift = 0; maxDrift = 0;
+      } else {
+        const drift = (w - anchorWall) - (m - anchorMono);
+        if (drift < minDrift) minDrift = drift;
+        if (drift > maxDrift) maxDrift = drift;
+        if (w < previousWall! || m < previousMono! || maxDrift - minDrift > 1000) clockUncertain = true;
+      }
       previousWall = w; previousMono = m; return w;
     }
     const sameScope = (plan: LocalSweepPlan): void => { if (plan.chain !== scope.chain || plan.networkId !== scope.networkId || plan.account !== scope.account || plan.accountGeneration !== scope.accountGeneration || plan.policyRevision !== scope.policyRevision) return stop('CONFLICT'); };
@@ -100,7 +108,7 @@ export function createSweepReminders(input: SweepReminderOptions): CoreResult<Sw
       return Object.freeze({ state, generation: record.generation, notBefore: record.notBefore, expiry: record.expiry, requiresFreshReview: true, clockUncertain, executionSupported: false });
     }
     function beforeExpiry(job: LocalJob, expiry: number): LocalJob {
-      return Object.freeze({ signal: job.signal, durable: job.durable, setRevisionGuard: job.setRevisionGuard, guard() { job.guard(); const at = now(job); job.guard(); if (clockUncertain || at >= expiry) return stop('EXPIRED'); } });
+      return Object.freeze({ signal: job.signal, durable: job.durable, setRevisionGuard: job.setRevisionGuard, onFinalize: job.onFinalize, guard() { job.guard(); const at = now(job); job.guard(); if (clockUncertain || at >= expiry) return stop('EXPIRED'); } });
     }
     return ok(Object.freeze({
       createPlan(policy, consent, signal) {
