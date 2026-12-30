@@ -21,6 +21,7 @@ test('unsigned scriptless build binds genuine source bytes and reports missing t
   for(const asset of built.report.assets)assert.deepEqual(await readFile(join(repeated.directory,asset.path)),await readFile(join(directory,asset.path)));
   const html=await readFile(join(directory,'index.html'),'utf8');
   assert.match(html,/Trading disabled/);assert.match(html,/No approved deployment/);assert.match(html,/No approved release key/);
+  assert.match(html,/<li>On Solana, release and refund only record the outcome\. The funds move in a separate payout transaction/);
   for(const item of PORTAL_DOWNLOADS){
     const copied=await readFile(join(directory,item.path)),source=await readPortalSource(item.source);
     assert.deepEqual(copied,source);assert.ok(html.includes(sha256(source)));

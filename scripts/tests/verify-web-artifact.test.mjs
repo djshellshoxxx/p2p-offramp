@@ -27,7 +27,7 @@ async function artifact(t, contentMode, claim = contentMode) {
   const files = {
     'content-policy.json': JSON.stringify({ ...policy, ReleaseEnabled: 0, releaseAcceptance: false }),
     '_headers': '/*\n' + Object.entries(header.headers).map(([name, value]) => `  ${name}: ${value}\n`).join(''),
-    'index.html': `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${policy.csp}"><script type="module" src="./assets/index-a.js"></script></head><body></body></html>`,
+    'index.html': `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${policy.csp}"><meta name="referrer" content="no-referrer"><script type="module" src="./assets/index-a.js"></script></head><body></body></html>`,
     'assets/index-a.js': js,
     'assets/vault.worker-a.js': 'export {};\n',
     'third-party-licenses.json': JSON.stringify(['react', 'react-dom', 'scheduler'].map(name => ({ name, identifier: 'MIT', text: MIT }))),
@@ -146,4 +146,18 @@ test('CLI takes the mode from flags; verification failures exit 1 and usage erro
   assert.equal(usage.status, 2);
   assert.match(usage.stderr, /Usage:/);
   assert.doesNotThrow(() => execFileSync(process.execPath, [cli, '--demo', demo.directory, demo.reference], { stdio: 'pipe' }));
+});
+
+test('an active document or routing file added with a matching retained reference is still refused', async t => {
+  for (const path of ['assets/x.svg', '_redirects']) {
+    const { directory, reference } = await artifact(t, 'default');
+    const bytes = Buffer.from('owned synthetic');
+    await writeFile(join(directory, path), bytes);
+    const evidence = JSON.parse(await readFile(reference, 'utf8'));
+    evidence.assets = [...evidence.assets, { path, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }].sort((a, b) => a.path < b.path ? -1 : 1);
+    const text = JSON.stringify(evidence, null, 2) + '\n';
+    await writeFile(join(directory, 'local-build-evidence.json'), text);
+    await writeFile(reference, text);
+    await assert.rejects(verifyWebArtifact(directory, reference), { message: `ARTIFACT_UNEXPECTED_FILE: ${path}` });
+  }
 });

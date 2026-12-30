@@ -99,12 +99,64 @@ function checkSolanaLocalnetArtifact(files, graphPaths, rpcOrigin) {
 }
 /** Only inert, attribute-restricted markup may precede the document CSP, so nothing can load before it, hide it or move it out of head. */
 const BEFORE_DOCUMENT_POLICY = /^<!doctype html>\s*(?:<html(?:\s+(?:lang|dir)="[A-Za-z-]*")*>\s*)?(?:<head>\s*)?(?:<meta charset="utf-8">\s*)?$/i;
-/** Any stated or assigned (also compound-assigned) ReleaseEnabled value, under a plain, quoted, escaped or computed key, other than the bare literal 0. */
-const RELEASE_ENABLED_NOT_ZERO = /\bReleaseEnabled(?:\\*["'`])?\s*\]?\s*(?::|(?:\*\*|&&|\|\||\?\?|<<|>>>?|[-+*/%&|^])?=(?!=))(?!\s*0\s*[,;})])/;
+/** A string delimiter, possibly escaped inside another string. */
+const QUOTE = '\\\\*["\'`]';
+/**
+ * The only ways a script may mention ReleaseEnabled: stated or assigned the bare literal 0, compared or tested, or named
+ * in a list of strings. Every other mention (shorthand, method, getter, update or compound assignment, a key passed to a
+ * setter or an entry list) is refused. A name assembled at run time, a pair held in
+ * a variable, or a destructuring default of 0 is beyond a static scan.
+ */
+const RELEASE_ENABLED_ZERO_OR_READ = new RegExp(`^(?:${QUOTE})?\\s*\\]?\\s*(?:(?::|=(?!=))\\s*0\\s*[,;})]|[!=]==?|[<>]=|[<>](?![<>])|(?:&&|\\|\\||\\?\\?)(?!=))`);
+const RELEASE_ENABLED_FIRST_ENTRY = new RegExp(`(?<!(?:\\[|\\]\\s*,)\\s*)\\[\\s*${QUOTE}$`);
+const RELEASE_ENABLED_LATER_ENTRY = new RegExp(`["'\`]\\s*,\\s*${QUOTE}$`);
+/** Followed by another string, or by the end of a list that is not itself a computed key, a call target or a loop source. */
+const RELEASE_ENABLED_ENTRY_END = new RegExp(`^${QUOTE}\\s*(?:,\\s*["'\`]|\\]\\s*(?:[,;)}\\]]|$))`);
+/** A list of mixed values is accepted only as the whole value of a variable, never as an argument, spread or inner entry. */
+const RELEASE_ENABLED_NAMED_LIST = new RegExp(`[\\w$]\\s*=\\s*\\[\\s*${QUOTE}$`), RELEASE_ENABLED_MIXED_LIST = new RegExp(`^${QUOTE}\\s*,`);
+function statesOnlyReleaseDisabled(source) {
+  const text = source.replace(/\\+(?:u\{0*([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2}))/g,
+    (escape, braced, unicode, hex) => { const code = parseInt(braced ?? unicode ?? hex, 16); return code < 128 ? String.fromCharCode(code) : escape; })
+    .replace(/\\(?=[RelasEd])/g, ''); // An escape of an ordinary letter is that letter.
+  for (const { index } of text.matchAll(/ReleaseEnabled/g)) {
+    const before = text.slice(Math.max(0, index - 64), index), after = text.slice(index + 'ReleaseEnabled'.length, index + 'ReleaseEnabled'.length + 64);
+    const listed = (RELEASE_ENABLED_FIRST_ENTRY.test(before) || RELEASE_ENABLED_LATER_ENTRY.test(before)) && RELEASE_ENABLED_ENTRY_END.test(after) ||
+      RELEASE_ENABLED_NAMED_LIST.test(before) && RELEASE_ENABLED_MIXED_LIST.test(after);
+    if (/(?:\+\+|--)\s*[\w$.]*(?:\[\s*["'`])?$/.test(before) || !(listed || RELEASE_ENABLED_ZERO_OR_READ.test(after))) return false;
+  }
+  return true;
+}
+/** The exact referrer meta the build emits, and the only other metas it emits besides the document CSP. */
+const REFERRER_META = '<meta name="referrer" content="no-referrer">';
+const INERT_META = /<meta charset="utf-8">|<meta name="viewport" content="width=device-width, initial-scale=1">/gi;
+/** No second referrer (or other) meta, and no element may loosen the document's referrer policy. */
+const keepsNoReferrer = text => !/<meta\b/i.test(text.replace(INERT_META, '')) &&
+  [...text.matchAll(/referrerpolicy\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi)].every(match => match[1].replace(/^["']|["']$/g, '') === 'no-referrer');
+/** Documents a host would serve as active content, and script types that none of the script checks above read. */
+const ACTIVE_FILE = /\.(?:svgz?|xhtml|xht|htm|shtml|mhtml|mht|xml|xslt?|swf|pdf|mjs|cjs)$/i;
+/** Files that static hosts read as routing or policy configuration. The one policy file is the root `_headers`. */
+const HOST_CONFIG_FILE = /(?:^|\/)(?:_headers|_redirects|_routes\.json|_worker\.js|_config\.yml|vercel\.json|now\.json|netlify\.toml|staticwebapp\.config\.json|firebase\.json|serve\.json|web\.config|\.htaccess)(?:\/|$)/i;
+/** `.html` documents are checked by the profile policy; another letter case would slip past those checks. */
+const unexpectedFile = path => path !== '_headers' && (ACTIVE_FILE.test(path) || HOST_CONFIG_FILE.test(path) || /\.html$/i.test(path) && !path.endsWith('.html'));
+/** JSON.parse keeps the last of two equal keys, so a reader and this scan could disagree about what a document states. */
+function hasDuplicateKey(text) {
+  try { JSON.parse(text); } catch { return false; } // Malformed JSON is refused by the profile's own policy check.
+  const scopes = [];
+  for (const [token, string, colon] of text.matchAll(/("(?:[^"\\]|\\.)*")(\s*:)?|[{}[\]]/g)) {
+    if (token === '{' || token === '[') scopes.push(new Set());
+    else if (token === '}' || token === ']') scopes.pop();
+    else if (colon) {
+      const keys = scopes.at(-1), key = JSON.parse(string);
+      if (keys.has(key)) return true;
+      keys.add(key);
+    }
+  }
+  return false;
+}
 /**
  * Every non-localnet artifact: content-policy.json, _headers and each HTML document must carry exactly the offline policy
  * that static-build-plugin.mjs emits, and no script may state another ReleaseEnabled value. Only the default profile has a
- * header-delivery build; its document then carries no CSP meta. The public demo keeps its own policy error code.
+ * header-delivery build; its document then carries no CSP or referrer meta. The public demo keeps its own policy error code.
  */
 function checkOfflineArtifact(files, { metaOnly, code }) {
   const offline = delivery => buildOfflineContentPolicy({ version: 1, releaseId: 'local-development', delivery });
@@ -115,11 +167,15 @@ function checkOfflineArtifact(files, { metaOnly, code }) {
   if (files._headers !== '/*\n' + Object.entries(offline('header').headers).map(([name, value]) => `  ${name}: ${value}\n`).join('')) throw new Error(code);
   const documents = Object.keys(files).filter(path => /\.x?html?$/i.test(path)).map(path => files[path]);
   if (files['index.html'] === undefined || !documents.every(text => {
+    const documentPolicy = `<meta http-equiv="Content-Security-Policy" content="${expected.csp}">`;
+    // Header delivery has no policy meta of its own; otherwise only the one CSP meta and one referrer meta may remain.
+    if (!keepsNoReferrer(delivery === 'header' ? text : text.replace(documentPolicy, '').replace(REFERRER_META, ''))) return false;
     if (delivery === 'header') return !/http-equiv/i.test(text);
-    const parts = text.split(`<meta http-equiv="Content-Security-Policy" content="${expected.csp}">`);
-    return parts.length === 2 && BEFORE_DOCUMENT_POLICY.test(parts[0]) && !/http-equiv/i.test(parts[1]);
+    const parts = text.split(documentPolicy);
+    return parts.length === 2 && BEFORE_DOCUMENT_POLICY.test(parts[0]) && !/http-equiv/i.test(parts[1]) &&
+      parts[1].trimStart().startsWith(REFERRER_META);
   })) throw new Error(code);
-  if (Object.entries(files).some(([path, text]) => /\.[cm]?js$/i.test(path) && RELEASE_ENABLED_NOT_ZERO.test(text))) throw new Error('OFFLINE_RELEASE_ENABLED');
+  if (Object.entries(files).some(([path, text]) => /\.[cm]?js$/i.test(path) && !statesOnlyReleaseDisabled(text))) throw new Error('OFFLINE_RELEASE_ENABLED');
 }
 /**
  * `localnet` ({ relayOrigin }) is passed only for the library-only localnet artifact. Every other scan refuses any localnet
@@ -191,6 +247,9 @@ export async function scanBuild(directory, { syntheticDemo = false, publicDemo =
   if (containsTestnet !== testnet) throw new Error(testnet ? 'TESTNET_TRUST_DATA_MISSING' : 'TESTNET_DATA_IN_NON_TESTNET_BUILD');
   // Last, so a foreign-profile artifact keeps its specific refusal code.
   if (!localnet && !solanaLocalnet) checkOfflineArtifact(files, { metaOnly: syntheticDemo || testnet, code: publicDemo ? 'PUBLIC_DEMO_POLICY_MISMATCH' : 'OFFLINE_POLICY_MISMATCH' });
+  for (const name of ['content-policy.json', 'public-demo.json']) if (files[name] !== undefined && hasDuplicateKey(files[name])) throw new Error(`ARTIFACT_DUPLICATE_KEY: ${name}`);
+  const unexpected = Object.keys(files).find(unexpectedFile);
+  if (unexpected !== undefined) throw new Error(`ARTIFACT_UNEXPECTED_FILE: ${unexpected}`);
   return { version: 1, ReleaseEnabled: 0, syntheticDemo, publicDemo, testnet, signedRelease: false, releaseAcceptance: false, framingAttestation: false, inspection, assets,
     ...(localnetEvidence ? { localnet: localnetEvidence } : {}), ...(solanaEvidence ? { solanaLocalnet: solanaEvidence } : {}), ...(qr ? { qr } : {}) };
 }
