@@ -396,12 +396,97 @@ test('the documentation job runs this policy unconditionally', () => {
   assert.ok(job.steps.some((step) => step.run === 'npm run test:workflow-policy' && !('if' in step)));
 });
 
-test('the Solana job releases finished gate output between the two real-time gates', () => {
-  const steps = workflow('solana-escrow.yml').jobs.program.steps;
+// The Solana gate is three jobs around one program build, plus a `program` job that reports for all of them.
+const SOLANA_PARTS = ['program-build', 'program-client', 'program-browser'];
+// Every gate, the job that owns it and a pattern for its command. Each must run exactly once in the whole workflow.
+const SOLANA_GATES = [
+  ['program-build', /node contracts\/solana\/vectors\/derive\.mjs --check\nnode --test contracts\/solana\/vectors\/derive\.test\.mjs/],
+  ['program-build', /^cargo fmt --check$/],
+  ['program-build', /^cargo build-sbf --manifest-path programs\/basic-escrow\/Cargo\.toml --features localnet --arch v3 -- --locked$/],
+  ['program-client', /^node --import \.\/scripts\/test-support\/register-tsx\.mjs contracts\/solana\/localnet\/client-run\.mjs$/],
+  ['program-browser', /^cargo clippy --locked --features localnet --all-targets -- -D warnings$/],
+  ['program-browser', /^cargo test --locked --features localnet$/],
+  ['program-browser', /anchor idl build [^\n]*\ndiff -u idl\/basic_escrow\.json/],
+  ['program-browser', /^npm run test:solana:browser$/],
+];
+const PROGRAM_SO = 'contracts/solana/target/deploy/basic_escrow.so';
+
+function checkSolanaWorkflow(doc) {
+  assert.deepEqual(Object.keys(doc.jobs).sort(), [...SOLANA_PARTS, 'program'].sort());
+  assert.ok(!('defaults' in doc));
+  const steps = (id) => doc.jobs[id].steps;
+  const index = (id, pattern) => steps(id).findIndex((step) => pattern.test((step.run ?? '').trim()));
+  for (const [owner, pattern] of SOLANA_GATES) {
+    const hits = SOLANA_PARTS.flatMap((id) => steps(id).filter((step) => pattern.test((step.run ?? '').trim())).map((step) => [id, step]));
+    assert.deepEqual(hits.map(([id]) => id), [owner], `gate ${pattern} runs exactly once, in ${owner}`);
+    assert.ok(!('if' in hits[0][1]) && !('shell' in hits[0][1]), `gate ${pattern} cannot be switched off`);
+  }
+  for (const id of SOLANA_PARTS) {
+    const job = doc.jobs[id];
+    assert.ok(!('if' in job) && !('defaults' in job) && !('strategy' in job) && !('permissions' in job) && !('name' in job), id);
+    assert.deepEqual(job.needs ?? [], id === 'program-build' ? [] : ['program-build'], `${id} needs`);
+    const conditional = job.steps.filter((step) => 'if' in step).map((step) => step.name);
+    assert.deepEqual(conditional, id === 'program-browser' ? ['Save dependency cache (push to main only)'] : [], `${id} conditional steps`);
+  }
+  // One build: its hash is taken in the build job, and each consumer checks the download before using it.
+  const build = doc.jobs['program-build'];
+  const hash = index('program-build', /sha256sum contracts\/solana\/target\/deploy\/basic_escrow\.so/);
+  assert.ok(hash > index('program-build', /^cargo build-sbf/) && steps('program-build')[hash].id === 'program-hash');
+  assert.deepEqual(build.outputs, { sha256: '${{ steps.program-hash.outputs.sha256 }}' });
+  const upload = steps('program-build').findIndex((step) => /^actions\/upload-artifact@/.test(step.uses ?? ''));
+  assert.ok(upload > hash);
+  assert.deepEqual(steps('program-build')[upload].with, { name: 'basic-escrow-program', path: PROGRAM_SO, 'if-no-files-found': 'error', overwrite: true, 'retention-days': 1 });
+  for (const [id, firstUse] of [['program-client', /client-run\.mjs/], ['program-browser', /^cargo clippy/]]) {
+    const download = steps(id).findIndex((step) => /^actions\/download-artifact@/.test(step.uses ?? ''));
+    const verify = index(id, /basic_escrow\.so" \| sha256sum -c$/);
+    assert.ok(download >= 0 && verify === download + 1 && index(id, firstUse) > verify, `${id}: download ${download}, verify ${verify}`);
+    assert.deepEqual(steps(id)[download].with, { name: 'basic-escrow-program', path: 'contracts/solana/target/deploy' });
+    assert.deepEqual(steps(id)[verify].env, { PROGRAM_SHA256: '${{ needs.program-build.outputs.sha256 }}' });
+    assert.equal(steps(id)[verify].run, `echo "$PROGRAM_SHA256  ${PROGRAM_SO}" | sha256sum -c`);
+    assert.equal(index(id, /cargo build-sbf/), -1, `${id} does not rebuild the shared program`);
+  }
+  // Every part installs the same pinned tools.
+  const install = SOLANA_PARTS.map((id) => steps(id).find((step) => step.name === 'Install pinned Agave and Anchor CLI'));
+  assert.ok(install[0].run.includes('sha256sum -c'));
+  for (const step of install) assert.deepEqual(step, install[0]);
+  // The required check keeps its name, always runs, and succeeds only when every part did.
+  const report = doc.jobs.program;
+  assert.deepEqual(Object.keys(report).sort(), ['if', 'needs', 'runs-on', 'steps', 'timeout-minutes']);
+  assert.equal(report.if, '${{ always() }}');
+  assert.deepEqual(report.needs, SOLANA_PARTS);
+  assert.equal(report.steps.length, 1);
+  assert.deepEqual(Object.keys(report.steps[0]).sort(), ['env', 'name', 'run']);
+  const names = report.needs.map((id) => `${id.toUpperCase().replaceAll('-', '_')}_RESULT`);
+  assert.deepEqual(report.steps[0].env, Object.fromEntries(report.needs.map((id, at) => [names[at], `\${{ needs.${id}.result }}`])));
+  assert.deepEqual(report.steps[0].run.trim().split('\n'), names.map((name) => `test "$${name}" = success`));
+}
+
+test('the Solana gate shares one verified program build and `program` fails unless every part succeeded', () => {
+  checkSolanaWorkflow(workflow('solana-escrow.yml'));
+  const mutations = [
+    (jobs) => { delete jobs.program.if; },
+    (jobs) => { jobs.program.needs.pop(); },
+    (jobs) => { jobs.program.steps[0].run = 'true\n'; },
+    (jobs) => { jobs['program-client'].if = "github.event_name == 'push'"; },
+    (jobs) => { jobs['program-browser'].steps.at(-2).if = "github.event_name == 'push'"; },
+    (jobs) => { jobs['program-client'].steps.pop(); },
+    (jobs) => { jobs['program-build'].steps.push(structuredClone(jobs['program-client'].steps.at(-1))); },
+    (jobs) => { jobs['program-client'].steps = jobs['program-client'].steps.filter((step) => !/sha256sum -c"?$/.test(step.run ?? '')); },
+  ];
+  for (const [at, mutate] of mutations.entries()) {
+    const doc = workflow('solana-escrow.yml');
+    mutate(doc.jobs);
+    assert.throws(() => checkSolanaWorkflow(doc), assert.AssertionError, `mutation ${at}`);
+  }
+});
+
+test('the Solana browser job releases finished gate output before the real-time browser gate', () => {
+  const steps = workflow('solana-escrow.yml').jobs['program-browser'].steps;
   const find = (pattern) => steps.findIndex((step) => pattern.test(step.run ?? ''));
-  const client = find(/client-run\.mjs/), release = find(/^rm -rf /m), browser = find(/npm run test:solana:browser/);
-  assert.ok(client >= 0 && release > client && browser > release, `client ${client}, release ${release}, browser ${browser}`);
-  assert.match(steps[client].env.SOLANA_LOCALNET_DIR, /\/contracts\/solana\/target\/client-localnet$/);
+  const tests = find(/cargo test/), release = find(/^rm -rf /m), browser = find(/npm run test:solana:browser/);
+  assert.ok(tests >= 0 && release > tests && browser > release, `tests ${tests}, release ${release}, browser ${browser}`);
+  const client = workflow('solana-escrow.yml').jobs['program-client'].steps.find((step) => /client-run\.mjs/.test(step.run ?? ''));
+  assert.match(client.env.SOLANA_LOCALNET_DIR, /\/contracts\/solana\/target\/client-localnet$/);
   assert.deepEqual(steps[release].run.trim().split('\n'), [
     'df -h "$GITHUB_WORKSPACE" /tmp',
     'rm -rf contracts/solana/target/client-localnet contracts/solana/target/debug',
