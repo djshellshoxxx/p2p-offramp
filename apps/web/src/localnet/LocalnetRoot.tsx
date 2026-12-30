@@ -789,9 +789,9 @@ export function LocalnetRoot() {
   const [walletAvailable, setWalletAvailable] = useState(false);
   const [choosingWallet, setChoosingWallet] = useState(false), [walletName, setWalletName] = useState<string | null>(null);
   const [pending, setPending] = useState(false), [clock, setClock] = useState(Date.now());
-  const [chatPending, setChatPending] = useState(false), chatRef = useRef(0);
   const [autoLocked, setAutoLocked] = useState(false);
   const client = useRef<LocalnetClient | null>(null), pendingRef = useRef(false), epoch = useRef(0), lockWatch = useRef<LockWatch | null>(null);
+  const [chatPending, setChatPending] = useState(false), chatRef = useRef(0);
   useEffect(() => {
     let ended = false, owned: LocalnetClient | null = null, unsubscribe = () => {};
     void (async () => {
