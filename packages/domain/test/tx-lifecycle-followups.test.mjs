@@ -417,3 +417,22 @@ test('F1 an approval whose body is served as mined is never replaced because its
     if (mined) assert.equal((await outcome(env, prepared.intentId)).outcome, 'finalized');
   }));
 });
+
+// ---------- D9: why an unmarked value-moving preparation keeps its nonce hold ----------
+test('D9 a rolled-back local row shows an unmarked local release that was in fact sent, so its nonce stays held', t => withEnv(t, async env => {
+  env.chain.escrow = ['funded'];
+  const prepared = val(await env.life.prepare(settle('release')));
+  const rows = structuredClone([...env.store.rows]);
+  env.wallet.onSend = () => h('accepted by the wallet, not visible to this node');
+  val(await env.life.submit(prepared)); env.wallet.onSend = undefined;
+  // The same profile row comes back from before the marker (a browser-profile or disk snapshot). The profile ID is unchanged.
+  env.life.dispose(); env.journal.dispose(); env.vault.dispose();
+  env.store.rows = new Map(rows);
+  env.vault = new EncryptedVaultService(env.store, crypto, { lifecycle: false });
+  env.session = val(await env.vault.unlock(env.session.profileId, pass)); await start(env);
+  val(await env.life.recover());
+  const record = await stored(env, prepared.intentId);
+  assert.deepEqual([record.state, record.sendMarkedAt, env.journal.hasLocalPreparation(record)], ['prepared', null, true], 'the record alone looks never sent');
+  err(await env.life.prepare(settle('release', { binding: trade2 })), 'CONFLICT');
+  assert.equal(env.wallet.sends, 1);
+}));
