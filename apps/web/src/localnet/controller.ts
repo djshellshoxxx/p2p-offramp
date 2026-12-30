@@ -163,6 +163,8 @@ export class LocalnetController {
   #unresolved = new Set<string>();
   #review: Review | null = null; #epoch = 0; #sequence = 0; #busy = false; #closed = false; #dropping = false;
   #preparing: AbortController | null = null;
+  /** Set only while a confirmed terms review signs: true while that exact review may still open a wallet prompt. */
+  #signable: (() => boolean) | null = null;
   #profileIds: readonly string[] = []; #error: string | null = null; #relay = 'closed';
   #restoredProfileId: string | null = null; #restoreUncertain = false;
   #operation = new AbortController(); #idle: ReturnType<typeof setTimeout> | undefined; #deadline = 0; #lastTime = 0;
@@ -194,7 +196,13 @@ export class LocalnetController {
     this.#config = config; this.#provider = provider; this.#options = options;
     this.#vault = new EncryptedVaultService(options.store, crypto, { lifecycle: false });
     this.#backup = new EncryptedBackupService(options.store);
-    this.#adapter = new EvmWalletAdapter(provider, 'localnet-external-wallet', config.registry);
+    // The adapter awaits its own account and chain checks before a prompt. The review deadline is checked once more at the prompt itself.
+    this.#adapter = new EvmWalletAdapter({
+      request: args => args.method === 'eth_signTypedData_v4' && this.#signable?.() !== true
+        ? Promise.reject(Object.assign(new Error('Wallet request refused.'), { code: 4100 })) : provider.request(args),
+      ...(provider.on ? { on: (event, listener) => { provider.on!(event, listener); } } : {}),
+      ...(provider.removeListener ? { removeListener: (event, listener) => { provider.removeListener!(event, listener); } } : {}),
+    }, 'localnet-external-wallet', config.registry);
     this.#adapter.subscribe(() => {
       this.#wallet = null; this.#head = null; this.#clearReview(); this.#operation.abort(); this.#operation = new AbortController();
       for (const trade of this.#trades.values()) { trade.settlement = null; trade.recipientCredit = null; trade.withdrawalReceipt = null; }
@@ -1608,9 +1616,18 @@ export class LocalnetController {
   async #confirm({ reviewId, manualRisk }: Extract<LocalnetCommand, { type: 'review.confirm' }>): Promise<void> {
     const review = this.#review;
     if (!review || review.public.id !== reviewId) fail('REVIEW_EXPIRED');
+    const expired = (): boolean => this.#now() >= review.public.expiresAtMs || this.#mono() - review.created >= REVIEW_MS;
     const guard = (): void => {
       this.#guard(review.epoch);
-      if (this.#wallet !== review.wallet || this.#now() >= review.public.expiresAtMs || this.#mono() - review.created >= REVIEW_MS) fail('REVIEW_EXPIRED');
+      if (this.#wallet !== review.wallet || expired()) fail('REVIEW_EXPIRED');
+    };
+    /** Synchronous last check at the wallet boundary: this review, this wallet and this session are all still current. */
+    const approved = (): boolean => this.#current(review.epoch) && this.#wallet === review.wallet && this.#adapter.inspect() === review.wallet && !expired();
+    /** A refusal at the boundary reads as what it is. Never relabels an outcome in which a send marker may exist. */
+    const settled = <T>(result: CoreResult<T>): T => {
+      this.#guard(review.epoch);
+      if (!result.ok && ['CANCELLED', 'UNAUTHORIZED'].includes(result.error.code) && expired()) fail('REVIEW_EXPIRED');
+      return value(result);
     };
     guard();
     // Derive the requirement from private review state, never from the document's copy of the disclosure.
@@ -1623,7 +1640,7 @@ export class LocalnetController {
       if (review.prepared) {
         if (!trade || (review.public.action === 'withdraw' ? review.wallet.account !== trade.reviewed[trade.role] : trade.role !== 'seller')) fail('UNAUTHORIZED');
         if (manualRisk) { await this.#saveConsent(manualRisk, guard); guard(); trade.manualRiskAcknowledged = true; }
-        value(await this.#life!.submit(review.prepared, this.#operation.signal)); this.#guard(epoch);
+        settled(await this.#life!.submit(review.prepared, this.#operation.signal, approved));
       } else {
         const assertOfferAdAvailable = (): void => {
           if (review.public.action !== 'offer') return;
@@ -1635,9 +1652,10 @@ export class LocalnetController {
         if (binding.termsHash !== review.tradeId || idOf(reviewed) !== review.tradeId) fail('INTEGRITY_FAILURE');
         assertOfferAdAvailable();
         await this.#saveConsent(manualRisk!, guard); guard(); assertOfferAdAvailable();
-        const signature = value(await this.#adapter.signTerms(review.wallet, domainOf(reviewed), terms, binding.role, this.#operation.signal)); this.#guard(epoch);
-        const peer = value(await this.#adapter.signPeerAcceptance(review.wallet, terms, { role: binding.role, ownMessagingKey: binding.ownMessagingKey,
-          counterpartyMessagingKey: binding.counterpartyMessagingKey, notAfterSeconds: binding.notAfterSeconds, nowSeconds: String(this.#seconds()) }, this.#operation.signal)); this.#guard(epoch);
+        this.#signable = approved;
+        const signature = settled(await this.#adapter.signTerms(review.wallet, domainOf(reviewed), terms, binding.role, this.#operation.signal)); guard();
+        const peer = settled(await this.#adapter.signPeerAcceptance(review.wallet, terms, { role: binding.role, ownMessagingKey: binding.ownMessagingKey,
+          counterpartyMessagingKey: binding.counterpartyMessagingKey, notAfterSeconds: binding.notAfterSeconds, nowSeconds: String(this.#seconds()) }, this.#operation.signal)); this.#signable = null;
         if (JSON.stringify(peer.binding) !== JSON.stringify(binding)) fail('INTEGRITY_FAILURE');
         assertOfferAdAvailable();
         const acceptance = { binding, termsSignature: `0x${hex(signature)}`, bindingSignature: `0x${hex(peer.bindingSignature)}` };
@@ -1650,7 +1668,7 @@ export class LocalnetController {
     } catch (error) {
       if (this.#current(epoch)) this.#intents = value(await this.#journal!.list(this.#operation.signal));
       throw error;
-    } finally { review.bytes?.fill(0); }
+    } finally { this.#signable = null; review.bytes?.fill(0); }
   }
   /** A wallet-history hash can locate evidence. The encrypted request remains the only source of the call. */
   async #recoverApproval({ tradeId, intentId, hash }: Extract<LocalnetCommand, { type: 'approval.recover' }>): Promise<void> {
