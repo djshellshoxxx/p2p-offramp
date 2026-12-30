@@ -1,7 +1,7 @@
 {
   "about": "Open issues found by the nightly Duet scan. Fix one, then delete its object from issues. Keep the file valid JSON.",
   "repo": "djshellshoxxx/p2p-offramp",
-  "updated": "2026-12-29",
+  "updated": "2026-12-30",
   "scanned": {
     "main": "61d86c00bc634e8a07db4435f5df19290ac568c3",
     "prs": {
@@ -10,11 +10,17 @@
       "333": "b04327830fbacff6c002d13c726961d9dd9f6280",
       "334": "85f89bee14ea86e873dd173b75cff4a7048fcbbc",
       "335": "c4682c26a0362ab1d348e0f4a16a228064a175ce",
-      "336": "c4f600ec05b913fb1e8fe40eb5f508bb18d1e167",
+      "336": "66fe6234133f2078fb5235329f4f80b61f02687a",
       "338": "0f3a4e6f92802a2da03874cf50a55f86b68c4de0",
-      "142": "d8c56d7ddc44661f4fd86c8db6dff411d9e10d10"
+      "142": "d8c56d7ddc44661f4fd86c8db6dff411d9e10d10",
+      "343": "4c91b4047f7ea1c3c3901e29ef73204e0751a49f",
+      "344": "90d72ae2cbedc1cbcee3b2392a18f3a4424b6cd9",
+      "345": "a789d054affea2d2867370ad84ab40d7480b8ef2",
+      "346": "44863be70a2f3576c7fa13284ec3f63542c0dc8d",
+      "347": "5a67db18a9cfc699e527704187c2299123f71348",
+      "348": "f1f6c91f98494812e33bb4e0e3da42203d119a55"
     },
-    "notes": "Static read only; no build or tests. Main covered to 12-28: EVM and Solana localnet controllers and UI; relay pool, ads; exchange; most of offline app and trade UI; BasicEscrow.sol; Solana program; EVM transaction lifecycle; Sepolia trade script; storage; EVM wallet submit, execution, adapter, discovery, peer envelope, port, acceptance, replay, verifier; scripts/recovery; chain-evm reader; payment preflight; most of chain-solana; Solana wallet bridge. 12-29: main moved by docs and repo-nav only (glance). PR #336 delta bbcfe291..c4f600ec: exchange, EVM localnet controller and UI, Solana archive, wallet, storage, intents, recovery CLI, review import; courier, meetup, qr splits compared by line only, looked like pure moves. Other PRs: #340, #338, #328, #326 source; parts of #333 (contains #334), #335. Checked, not filed: preflight accepts an old latest block but display is bounded by wall clock; hung RPC reads hold their slot by design; Solana ledger limit of 64 tombstones documented; Solana peer ledger, acceptance, settlement planner staged; migration registry empty by design; SPL and Solana negotiation staged; #336 delivery tracker never prunes its 256 entries (hard to reach). Not covered: chain-solana intent and reservation remainder; EVM contract acceptance; second half of native retention authority; #339 (docs), #324; #336 demo root, Pages, review-model, new tests; most tests, docs, workflows; distribution and governance scripts; optional packages except via #338; Solana SPL, transcript, migration, multi-relay in #335, #336."
+    "notes": "Static read only; no build or tests. Main covered to 12-28: EVM and Solana localnet controllers and UI; relay pool, ads; exchange; most of offline app and trade UI; BasicEscrow.sol; Solana program; EVM transaction lifecycle; Sepolia trade script; storage; EVM wallet submit, execution, adapter, discovery, peer envelope, port, acceptance, replay, verifier; scripts/recovery; chain-evm reader; payment preflight; most of chain-solana; Solana wallet bridge. 12-29: main moved by docs and repo-nav only (glance). PR #336 delta bbcfe291..c4f600ec: exchange, EVM localnet controller and UI, Solana archive, wallet, storage, intents, recovery CLI, review import; courier, meetup, qr splits compared by line only, looked like pure moves. Other PRs: #340, #338, #328, #326 source; parts of #333 (contains #334), #335. Checked, not filed: preflight accepts an old latest block but display is bounded by wall clock; hung RPC reads hold their slot by design; Solana ledger limit of 64 tombstones documented; Solana peer ledger, acceptance, settlement planner staged; migration registry empty by design; SPL and Solana negotiation staged; #336 delivery tracker never prunes its 256 entries (hard to reach). 12-30: main unchanged. Source of #344 to #348 read (distribution staging, governance evidence, proof-jobs, privacy-controls, privacy-policy, stealth store): nothing filed. #336 delta c4f600ec..66fe6234: EVM and Solana localnet, storage persistence, exchange, delivery tracker, recovery CLI. #343 against #336: EVM localnet controller, exchange, durable chat, relay pool, Solana controller delta, Solana recovery tool, trade status, backup inspection read; most of retransmit and tx-lifecycle read. Checked, not filed: sweep reminder clock drift is now cumulative, looks intended; editing a used listing leaves the old one public with a note to withdraw it. Not covered: chain-solana intent and reservation remainder; EVM contract acceptance; second half of native retention authority; #339 (docs), #324; #336 demo root, Pages, review-model, new tests; most tests, docs, workflows; distribution and governance scripts on main outside #345 and #348; optional packages except via #338, #344, #346, #347; Solana SPL, transcript, migration, multi-relay in #335, #336; #343 recovery-reference and runtime schemas, backup-inspection projection, end of tx-lifecycle and retransmit, web build script, workflows, import-boundary scripts, UI copy, tests."
   },
   "issues": [
     {
@@ -328,6 +334,45 @@
       "title": "Solana records from an older local validator cannot be removed and keep using the 8 slots",
       "description": "Records whose genesis hash, program or artifact no longer match are now kept as read-only 'configuration-mismatch' entries, so the profile unlocks. They still count in #inventory toward MAX_TRADES = 8, and both archive commands refuse them: canArchive needs a bound record, and #archiveTrade and #archiveProposal fail with WRONG_CHAIN. Resetting the local validator changes its genesis hash, so every record saved before the reset holds its slot for good. After enough resets, imports fail with LIMIT_EXCEEDED and the only way on is a new profile. The new archive action covers matching records only.",
       "suggested_fix": "Leave mismatched records out of the slot count, with a separate bound on them, or allow removing one after the public recovery JSON was exported and the user confirms that its chain state cannot be checked. Keep the journal records. Add a test with 8 mismatched records and one new import."
+    },
+    {
+      "id": "duet-0f2a72f7dd",
+      "type": "bug",
+      "severity": "medium",
+      "branch": "main",
+      "pr": null,
+      "date_found": "2026-12-30",
+      "file": "apps/web/src/localnet/controller.ts",
+      "line": 41,
+      "title": "Offer and accept need two wallet signatures inside the same 30 seconds used to read the review",
+      "description": "REVIEW_MS is 30 seconds and the clock starts when the review opens. An offer or accept review then asks for two wallet signatures, one for the terms and one for the peer acceptance. The document bridge (apps/web/src/localnet/wallet-bridge.ts) refuses to open a prompt after that deadline and also rejects a signature that comes back late. So reading the terms, ticking the consent box and approving both prompts must all fit in 30 seconds. A user who confirms in time but approves a prompt late loses the signature and has to start again. The countdown and the text about the prompts do not say this. PRs #336 and #343 keep the same limit, and their expired message only says to confirm before the countdown ends. Found by reading the code, not by running a wallet.",
+      "suggested_fix": "Keep the 30 second limit for sending transactions, but give offer and accept reviews a longer limit, or start a separate bounded signing window at confirmation. Pass the same deadline to the bridge. Until then, say on the review that both signatures must be finished before the countdown ends. This is signing code, so check the owner approval rules in agents.md before merging."
+    },
+    {
+      "id": "duet-36197ba882",
+      "type": "missing_wiring",
+      "severity": "low",
+      "branch": "main",
+      "pr": null,
+      "date_found": "2026-12-30",
+      "file": "packages/relay/src/pool.ts",
+      "line": 470,
+      "title": "A failed relay connection cannot be retried from the localnet page",
+      "description": "After more than 6 failed reconnects the pool sets a relay to 'failed' and stops trying. RelayPool.retry(endpointId) exists for an explicit user retry, but nothing under apps/web/src calls it, and the localnet protocol has no command for it. If the local relay is down for a few minutes, chat, offers and negotiation stay dead for the session even after it is back. The user must reload or lock the page and unlock the profile again. In PR #336 the note tells the user to reload. PR #343 adds a second method, reconnect(), with a cooldown and its own refusal codes, and that has no caller either.",
+      "suggested_fix": "Add a 'Reconnect relay' button and a Worker command that is offered while the relay is failed or blocked. Call retry() on main, or reconnect() once #343 lands, and show its refusal reason and waiting time. Add a controller test that takes the relay down until it fails and then brings it back."
+    },
+    {
+      "id": "duet-f77317e3e4",
+      "type": "missing_wiring",
+      "severity": "low",
+      "branch": "integration/successor-20261229",
+      "pr": 343,
+      "date_found": "2026-12-30",
+      "file": "packages/exchange/src/exchange.ts",
+      "line": 1028,
+      "title": "New listingStatus and staleTakes methods are not used by the app and repeat checks it already has",
+      "description": "This PR adds listingStatus() and staleTakes() to the terms exchange. Neither has a caller outside packages/exchange and its tests. The localnet controller still uses isListingConsumed() and sessionAdSnapshot() from PR #336, and compares asset, amount and currency itself in #offerContext, #advertise and assertOfferAdAvailable. The same rule for an outdated request now exists in several places, and the copies already differ: staleTakes also compares the network and skips expired requests, while the controller copies do not.",
+      "suggested_fix": "Use staleTakes() in #advertise and for the adOutdated flag, and listingStatus() in #isOwnAdConsumed, then remove the older methods if nothing else needs them. Otherwise drop the two new methods from this PR."
     }
   ]
 }
