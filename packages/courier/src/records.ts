@@ -15,6 +15,35 @@ import {
   stop,
   type CourierResult,
 } from "./shared.ts";
+
+const ObjectCreate = Object.create;
+const ObjectDefineProperty = Object.defineProperty;
+const ObjectFreeze = Object.freeze;
+const ObjectHasOwn = Object.hasOwn;
+const ReflectApply = Reflect.apply;
+const regexpExecFn = RegExp.prototype.exec;
+const regexpExec = (re: RegExp, value: string): RegExpExecArray | null =>
+  ReflectApply(regexpExecFn, re, [value]);
+const regexpTest = (re: RegExp, value: string): boolean =>
+  regexpExec(re, value) !== null;
+
+const SEAL_ID_RE = /^[\x20-\x7e]{1,128}$/;
+const CURRENCY_RE = /^[A-Z]{3}$/;
+const PROFILE_FIELDS = ObjectFreeze(["id", "parseKey", "parseSignature"]);
+
+function dataDescriptor(value: unknown): PropertyDescriptor {
+  const desc = ObjectCreate(null) as PropertyDescriptor;
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  return desc;
+}
+
+function defineElement<T>(arr: T[], index: number, value: T): void {
+  ObjectDefineProperty(arr, index, dataDescriptor(value));
+}
+
 /** Key and signature encodings belong to the selected reviewed terms profile, not to this package. */
 export interface CourierProfile {
   readonly id: string;
@@ -44,405 +73,515 @@ export type RecordKind =
   | "recovery"
   | "fee-schedule"
   | "fee-allocation";
-type Parser = (value: unknown) => unknown;
+type FieldParser = (value: unknown, p: CourierProfile) => unknown;
+type SchemaDef = Readonly<{
+  fields: readonly string[];
+  parsers: readonly FieldParser[];
+}>;
 export type CourierRecord = Readonly<Record<string, unknown>>;
+
 export function profileOf(input: CourierProfile): CourierProfile {
-  const raw = data(input, ["id", "parseKey", "parseSignature"]);
+  const raw = data(input, PROFILE_FIELDS);
   if (
     typeof raw.parseKey !== "function" ||
     typeof raw.parseSignature !== "function"
-  )
+  ) {
     return stop("UNSUPPORTED_PROFILE");
-  return Object.freeze({
+  }
+  return ObjectFreeze({
     id: text(raw.id, 64),
     parseKey: raw.parseKey as CourierProfile["parseKey"],
     parseSignature: raw.parseSignature as CourierProfile["parseSignature"],
   });
 }
+
+const keyField: FieldParser = (v, p) =>
+  text(ReflectApply(p.parseKey, undefined, [v]), 512);
+const signatureField: FieldParser = (v, p) =>
+  text(ReflectApply(p.parseSignature, undefined, [v]), 2048);
+const hexField: FieldParser = (v) => hex(v);
+const integerField: FieldParser = (v) => integer(v);
+const boolField: FieldParser = (v) => bool(v);
+const textField: FieldParser = (v) => text(v);
+const unitsField: FieldParser = (v) => units(v);
+const optionalHexField: FieldParser = optional(hex);
+const optionalTextField: FieldParser = optional(text);
+const optionalUnitsField: FieldParser = optional(units);
+const optionalKeyField: FieldParser = (v, p) =>
+  v === null ? null : keyField(v, p);
+const versionOneField: FieldParser = (v) =>
+  v === 1 ? 1 : stop("UNSUPPORTED_PROFILE");
+const sealIdField: FieldParser = (v) => {
+  const s = text(v);
+  return regexpTest(SEAL_ID_RE, s) ? s : stop();
+};
+const currencyField: FieldParser = optional((v) => {
+  const s = text(v, 3);
+  return regexpTest(CURRENCY_RE, s) ? s : stop();
+});
+const maxClockErrorField: FieldParser = (v) => integer(v, 30);
+const maxUsesOneField: FieldParser = (v) => (v === 1 ? 1 : stop());
+const offlineFalseField: FieldParser = (v) =>
+  v === false ? false : stop("UNSUPPORTED_PROFILE");
+
+function parseUniqueList<T>(
+  v: unknown,
+  max: number,
+  itemParser: (item: unknown) => T,
+): readonly T[] {
+  const items = list(v, max);
+  const mapped: T[] = [];
+  for (let i = 0; i < items.length; i++) {
+    defineElement(mapped, i, itemParser(items[i]));
+  }
+  return unique(mapped);
+}
+
+const keysField =
+  (max: number): FieldParser =>
+  (v, p) =>
+    parseUniqueList(v, max, (item) => keyField(item, p) as string);
+const hashesField =
+  (max: number): FieldParser =>
+  (v) =>
+    parseUniqueList(v, max, hex);
+const namesField = <T extends string>(allowed: readonly T[]): FieldParser => {
+  const frozen = ObjectFreeze([...allowed]);
+  return (v) => choice(v, frozen);
+};
+const arrayNamesField = <T extends string>(
+  allowed: readonly T[],
+  max: number,
+): FieldParser => {
+  const frozen = ObjectFreeze([...allowed]);
+  return (v) => parseUniqueList(v, max, (item) => choice(item, frozen));
+};
+
+function defineSchema(
+  entries: readonly (readonly [string, FieldParser])[],
+): SchemaDef {
+  const fields: string[] = [];
+  const parsers: FieldParser[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const pair = entries[i]!;
+    defineElement(fields, i, pair[0]);
+    defineElement(parsers, i, pair[1]);
+  }
+  return ObjectFreeze({
+    fields: ObjectFreeze(fields),
+    parsers: ObjectFreeze(parsers),
+  });
+}
+
+const SCHEMAS = ObjectCreate(null) as Record<RecordKind, SchemaDef>;
+
+function registerSchema(
+  kind: RecordKind,
+  entries: readonly (readonly [string, FieldParser])[],
+): void {
+  ObjectDefineProperty(SCHEMAS, kind, dataDescriptor(defineSchema(entries)));
+}
+
+registerSchema("capability", [
+  ["shipmentId", hexField],
+  ["termsHash", hexField],
+  ["subject", keyField],
+  ["role", namesField(["seller", "buyer", "courier", "handoffPeer"])],
+  [
+    "actions",
+    arrayNamesField(["accept", "pickup", "handoff", "receive", "recover"], 5),
+  ],
+  ["legId", optionalHexField],
+  ["generation", integerField],
+  ["notBefore", integerField],
+  ["expiresAt", integerField],
+  ["issuer", keyField],
+]);
+registerSchema("handshake", [
+  ["shipmentId", hexField],
+  ["termsHash", hexField],
+  ["revision", integerField],
+  ["seller", keyField],
+  ["buyer", keyField],
+  ["courier", keyField],
+  [
+    "state",
+    namesField([
+      "proposed",
+      "accepted",
+      "pickupPending",
+      "inCustody",
+      "deliveredClaimed",
+      "closed",
+      "cancelled",
+      "ambiguous",
+    ]),
+  ],
+  ["pickupBy", integerField],
+  ["deliveryBy", integerField],
+  ["resolveBy", integerField],
+  ["receiptHead", optionalHexField],
+]);
+registerSchema("assignment", [
+  ["shipmentAlias", hexField],
+  ["legId", hexField],
+  ["revision", integerField],
+  ["courier", keyField],
+  ["pickupPeer", keyField],
+  ["dropoffPeer", keyField],
+  ["containerCommitment", hexField],
+  ["pickupContactRef", hexField],
+  ["dropoffContactRef", hexField],
+  ["acceptBy", integerField],
+  ["pickupBy", integerField],
+  ["deliveryBy", integerField],
+  ["predecessorReceipt", optionalHexField],
+]);
+registerSchema("disclosure", [
+  ["grantId", hexField],
+  ["shipmentAlias", hexField],
+  ["legId", hexField],
+  ["recipient", keyField],
+  [
+    "fields",
+    arrayNamesField(["pickup", "dropoff", "peerContact", "recoveryContact"], 4),
+  ],
+  ["purpose", namesField(["assignment", "recovery"])],
+  ["expiresAt", integerField],
+  ["consentRevision", integerField],
+]);
+registerSchema("leg", [
+  ["legId", hexField],
+  ["revision", integerField],
+  [
+    "state",
+    namesField([
+      "offered",
+      "accepted",
+      "arrived",
+      "transferring",
+      "custodyClaimed",
+      "completed",
+      "expired",
+      "ambiguous",
+    ]),
+  ],
+  ["priorReceipt", optionalHexField],
+  ["outgoingReceipt", optionalHexField],
+  ["activeCustodian", optionalKeyField],
+]);
+registerSchema("commitment", [
+  ["version", versionOneField],
+  ["shipmentId", hexField],
+  ["containerId", hexField],
+  ["generation", integerField],
+  ["commitment", hexField],
+  ["creator", keyField],
+  ["publishedAt", integerField],
+]);
+registerSchema("opening", [
+  ["shipmentId", hexField],
+  ["containerId", hexField],
+  ["generation", integerField],
+  ["secret", hexField],
+]);
+registerSchema("secret-record", [
+  ["shipmentId", hexField],
+  ["containerId", hexField],
+  ["generation", integerField],
+  ["commitment", hexField],
+  [
+    "state",
+    namesField([
+      "provisioned",
+      "sealedClaimed",
+      "disclosed",
+      "compromised",
+      "retired",
+    ]),
+  ],
+  ["secretVaultRef", optionalHexField],
+  ["authorizedReaders", keysField(4)],
+  ["expiresAt", integerField],
+]);
+registerSchema("inspection", [
+  ["shipmentId", hexField],
+  ["containerId", hexField],
+  ["legId", hexField],
+  ["observer", keyField],
+  ["sealId", sealIdField],
+  ["condition", namesField(["intactClaimed", "damaged", "missing", "unknown"])],
+  ["observedAt", integerField],
+  ["priorInspection", optionalHexField],
+  ["evidenceHashes", hashesField(8)],
+  ["source", namesField(["human", "reviewedDevice"])],
+  ["deviceProfile", optionalTextField],
+]);
+registerSchema("locker-command", [
+  ["commandId", hexField],
+  ["shipmentId", hexField],
+  ["lockerId", textField],
+  ["profileId", textField],
+  ["operation", namesField(["reserve", "unlock", "status", "releaseReservation"])],
+  ["reservationId", optionalTextField],
+  ["expectedCounter", integerField],
+  ["capabilityHash", hexField],
+  ["expiresAt", integerField],
+]);
+registerSchema("locker-observation", [
+  ["commandId", hexField],
+  ["counter", integerField],
+  ["status", namesField(["locked", "unlocked", "jammed", "unknown"])],
+  ["authenticated", boolField],
+]);
+registerSchema("window", [
+  ["reservationId", textField],
+  ["credentialId", hexField],
+  ["subject", keyField],
+  ["notBefore", integerField],
+  ["expiresAt", integerField],
+  ["maxClockError", maxClockErrorField],
+  ["maxUses", maxUsesOneField],
+  ["issuer", keyField],
+  ["revocationEpoch", integerField],
+  ["offlineAllowed", offlineFalseField],
+]);
+registerSchema("locker-incident", [
+  ["incidentId", hexField],
+  ["reservationId", textField],
+  ["shipmentId", hexField],
+  [
+    "fault",
+    namesField([
+      "power",
+      "network",
+      "jam",
+      "sensorConflict",
+      "identity",
+      "unknownOutcome",
+    ]),
+  ],
+  ["lastCommand", optionalHexField],
+  ["reportedCustodian", optionalKeyField],
+  ["openedAt", integerField],
+  ["recoverBy", integerField],
+  [
+    "state",
+    namesField([
+      "paused",
+      "reconciling",
+      "manualRecovery",
+      "returnedClaimed",
+      "unresolved",
+    ]),
+  ],
+]);
+registerSchema("stake", [
+  ["vaultId", textField],
+  ["courier", keyField],
+  ["assetId", textField],
+  ["deposited", unitsField],
+  ["reserved", unitsField],
+  ["unbonding", unitsField],
+  ["withdrawable", unitsField],
+]);
+registerSchema("reservation", [
+  ["reservationId", hexField],
+  ["shipmentId", hexField],
+  ["amount", unitsField],
+  ["policyHash", hexField],
+  ["resolveBy", integerField],
+  ["state", namesField(["active", "released", "deducted"])],
+]);
+registerSchema("deduction", [
+  ["decisionId", hexField],
+  ["reservationId", hexField],
+  ["policyHash", hexField],
+  ["amount", unitsField],
+  ["beneficiary", textField],
+  ["basis", namesField(["cooperative", "optInTribunal"])],
+  ["evidenceRoot", hexField],
+  ["issuedAt", integerField],
+  ["appealUntil", integerField],
+  ["finalAfter", integerField],
+]);
+registerSchema("challenge", [
+  ["challengeId", hexField],
+  ["shipmentId", hexField],
+  ["legId", hexField],
+  ["giver", keyField],
+  ["taker", keyField],
+  ["receiptHead", optionalHexField],
+  ["nonce", hexField],
+  ["issuedAt", integerField],
+  ["expiresAt", integerField],
+]);
+registerSchema("receipt", [
+  ["version", versionOneField],
+  ["shipmentId", hexField],
+  ["legId", hexField],
+  ["challengeHash", hexField],
+  ["predecessor", optionalHexField],
+  ["giver", keyField],
+  ["taker", keyField],
+  ["containerCommitment", hexField],
+  ["inspectionHashes", hashesField(8)],
+  ["observedAt", integerField],
+  ["claim", namesField(["containerTransferred", "returnTransferred"])],
+  ["contents", namesField(["notInspected", "countClaimed"])],
+  ["declaredCurrency", currencyField],
+  ["declaredMinorUnits", optionalUnitsField],
+]);
+registerSchema("signed-receipt", [
+  ["body", (v, p) => parse("receipt", v, p)],
+  ["giverSignature", signatureField],
+  ["takerSignature", signatureField],
+]);
+registerSchema("recovery", [
+  ["caseId", hexField],
+  ["shipmentId", hexField],
+  ["termsHash", hexField],
+  [
+    "cause",
+    namesField([
+      "noShow",
+      "late",
+      "missingAck",
+      "conflictingCustody",
+      "lockerFailure",
+      "secretExposure",
+    ]),
+  ],
+  ["openedAt", integerField],
+  ["responseBy", integerField],
+  ["resolveBy", integerField],
+  ["receiptHeads", hashesField(16)],
+  [
+    "outcome",
+    namesField([
+      "open",
+      "cooperativeReturn",
+      "cooperativeDelivery",
+      "financialTimeout",
+      "unresolvedPhysical",
+    ]),
+  ],
+]);
+registerSchema("fee-schedule", [
+  ["shipmentId", hexField],
+  ["assetId", textField],
+  ["payer", keyField],
+  ["total", unitsField],
+  ["pickupFee", unitsField],
+  ["deliveryFee", unitsField],
+  ["cancellationFee", unitsField],
+  ["refundTo", textField],
+  ["payTo", textField],
+  ["policyHash", hexField],
+]);
+registerSchema("fee-allocation", [
+  ["allocationId", hexField],
+  ["earned", unitsField],
+  ["refunded", unitsField],
+  ["pending", unitsField],
+  ["basis", namesField(["cooperative", "timeoutRefund"])],
+]);
+ObjectFreeze(SCHEMAS);
+
 function parse(
   kind: RecordKind,
   input: unknown,
   p: CourierProfile,
 ): CourierRecord {
-  const key: Parser = (v) => text(p.parseKey(v), 512),
-    signature: Parser = (v) => text(p.parseSignature(v), 2048);
-  const keys =
-    (max: number): Parser =>
-    (v) =>
-      unique(list(v, max).map(key) as string[]);
-  const hashes =
-    (max: number): Parser =>
-    (v) =>
-      unique(list(v, max).map(hex));
-  const names =
-    <T extends string>(allowed: readonly T[]): Parser =>
-    (v) =>
-      choice(v, allowed);
-  const arrayNames =
-    <T extends string>(allowed: readonly T[], max: number): Parser =>
-    (v) =>
-      unique(list(v, max).map((x) => choice(x, allowed)));
-  const schemas: Record<RecordKind, Record<string, Parser>> = {
-    capability: {
-      shipmentId: hex,
-      termsHash: hex,
-      subject: key,
-      role: names(["seller", "buyer", "courier", "handoffPeer"]),
-      actions: arrayNames(
-        ["accept", "pickup", "handoff", "receive", "recover"],
-        5,
-      ),
-      legId: optional(hex),
-      generation: integer,
-      notBefore: integer,
-      expiresAt: integer,
-      issuer: key,
-    },
-    handshake: {
-      shipmentId: hex,
-      termsHash: hex,
-      revision: integer,
-      seller: key,
-      buyer: key,
-      courier: key,
-      state: names([
-        "proposed",
-        "accepted",
-        "pickupPending",
-        "inCustody",
-        "deliveredClaimed",
-        "closed",
-        "cancelled",
-        "ambiguous",
-      ]),
-      pickupBy: integer,
-      deliveryBy: integer,
-      resolveBy: integer,
-      receiptHead: optional(hex),
-    },
-    assignment: {
-      shipmentAlias: hex,
-      legId: hex,
-      revision: integer,
-      courier: key,
-      pickupPeer: key,
-      dropoffPeer: key,
-      containerCommitment: hex,
-      pickupContactRef: hex,
-      dropoffContactRef: hex,
-      acceptBy: integer,
-      pickupBy: integer,
-      deliveryBy: integer,
-      predecessorReceipt: optional(hex),
-    },
-    disclosure: {
-      grantId: hex,
-      shipmentAlias: hex,
-      legId: hex,
-      recipient: key,
-      fields: arrayNames(
-        ["pickup", "dropoff", "peerContact", "recoveryContact"],
-        4,
-      ),
-      purpose: names(["assignment", "recovery"]),
-      expiresAt: integer,
-      consentRevision: integer,
-    },
-    leg: {
-      legId: hex,
-      revision: integer,
-      state: names([
-        "offered",
-        "accepted",
-        "arrived",
-        "transferring",
-        "custodyClaimed",
-        "completed",
-        "expired",
-        "ambiguous",
-      ]),
-      priorReceipt: optional(hex),
-      outgoingReceipt: optional(hex),
-      activeCustodian: optional(key),
-    },
-    commitment: {
-      version: (v) => (v === 1 ? 1 : stop("UNSUPPORTED_PROFILE")),
-      shipmentId: hex,
-      containerId: hex,
-      generation: integer,
-      commitment: hex,
-      creator: key,
-      publishedAt: integer,
-    },
-    opening: {
-      shipmentId: hex,
-      containerId: hex,
-      generation: integer,
-      secret: hex,
-    },
-    "secret-record": {
-      shipmentId: hex,
-      containerId: hex,
-      generation: integer,
-      commitment: hex,
-      state: names([
-        "provisioned",
-        "sealedClaimed",
-        "disclosed",
-        "compromised",
-        "retired",
-      ]),
-      secretVaultRef: optional(hex),
-      authorizedReaders: keys(4),
-      expiresAt: integer,
-    },
-    inspection: {
-      shipmentId: hex,
-      containerId: hex,
-      legId: hex,
-      observer: key,
-      sealId: (v) => {
-        const s = text(v);
-        return /^[\x20-\x7e]{1,128}$/.test(s) ? s : stop();
-      },
-      condition: names(["intactClaimed", "damaged", "missing", "unknown"]),
-      observedAt: integer,
-      priorInspection: optional(hex),
-      evidenceHashes: hashes(8),
-      source: names(["human", "reviewedDevice"]),
-      deviceProfile: optional(text),
-    },
-    "locker-command": {
-      commandId: hex,
-      shipmentId: hex,
-      lockerId: text,
-      profileId: text,
-      operation: names(["reserve", "unlock", "status", "releaseReservation"]),
-      reservationId: optional(text),
-      expectedCounter: integer,
-      capabilityHash: hex,
-      expiresAt: integer,
-    },
-    "locker-observation": {
-      commandId: hex,
-      counter: integer,
-      status: names(["locked", "unlocked", "jammed", "unknown"]),
-      authenticated: bool,
-    },
-    window: {
-      reservationId: text,
-      credentialId: hex,
-      subject: key,
-      notBefore: integer,
-      expiresAt: integer,
-      maxClockError: (v) => integer(v, 30),
-      maxUses: (v) => (v === 1 ? 1 : stop()),
-      issuer: key,
-      revocationEpoch: integer,
-      offlineAllowed: (v) =>
-        v === false ? false : stop("UNSUPPORTED_PROFILE"),
-    },
-    "locker-incident": {
-      incidentId: hex,
-      reservationId: text,
-      shipmentId: hex,
-      fault: names([
-        "power",
-        "network",
-        "jam",
-        "sensorConflict",
-        "identity",
-        "unknownOutcome",
-      ]),
-      lastCommand: optional(hex),
-      reportedCustodian: optional(key),
-      openedAt: integer,
-      recoverBy: integer,
-      state: names([
-        "paused",
-        "reconciling",
-        "manualRecovery",
-        "returnedClaimed",
-        "unresolved",
-      ]),
-    },
-    stake: {
-      vaultId: text,
-      courier: key,
-      assetId: text,
-      deposited: units,
-      reserved: units,
-      unbonding: units,
-      withdrawable: units,
-    },
-    reservation: {
-      reservationId: hex,
-      shipmentId: hex,
-      amount: units,
-      policyHash: hex,
-      resolveBy: integer,
-      state: names(["active", "released", "deducted"]),
-    },
-    deduction: {
-      decisionId: hex,
-      reservationId: hex,
-      policyHash: hex,
-      amount: units,
-      beneficiary: text,
-      basis: names(["cooperative", "optInTribunal"]),
-      evidenceRoot: hex,
-      issuedAt: integer,
-      appealUntil: integer,
-      finalAfter: integer,
-    },
-    challenge: {
-      challengeId: hex,
-      shipmentId: hex,
-      legId: hex,
-      giver: key,
-      taker: key,
-      receiptHead: optional(hex),
-      nonce: hex,
-      issuedAt: integer,
-      expiresAt: integer,
-    },
-    receipt: {
-      version: (v) => (v === 1 ? 1 : stop("UNSUPPORTED_PROFILE")),
-      shipmentId: hex,
-      legId: hex,
-      challengeHash: hex,
-      predecessor: optional(hex),
-      giver: key,
-      taker: key,
-      containerCommitment: hex,
-      inspectionHashes: hashes(8),
-      observedAt: integer,
-      claim: names(["containerTransferred", "returnTransferred"]),
-      contents: names(["notInspected", "countClaimed"]),
-      declaredCurrency: optional((v) => {
-        const s = text(v, 3);
-        return /^[A-Z]{3}$/.test(s) ? s : stop();
-      }),
-      declaredMinorUnits: optional(units),
-    },
-    "signed-receipt": {
-      body: (v) => parse("receipt", v, p),
-      giverSignature: signature,
-      takerSignature: signature,
-    },
-    recovery: {
-      caseId: hex,
-      shipmentId: hex,
-      termsHash: hex,
-      cause: names([
-        "noShow",
-        "late",
-        "missingAck",
-        "conflictingCustody",
-        "lockerFailure",
-        "secretExposure",
-      ]),
-      openedAt: integer,
-      responseBy: integer,
-      resolveBy: integer,
-      receiptHeads: hashes(16),
-      outcome: names([
-        "open",
-        "cooperativeReturn",
-        "cooperativeDelivery",
-        "financialTimeout",
-        "unresolvedPhysical",
-      ]),
-    },
-    "fee-schedule": {
-      shipmentId: hex,
-      assetId: text,
-      payer: key,
-      total: units,
-      pickupFee: units,
-      deliveryFee: units,
-      cancellationFee: units,
-      refundTo: text,
-      payTo: text,
-      policyHash: hex,
-    },
-    "fee-allocation": {
-      allocationId: hex,
-      earned: units,
-      refunded: units,
-      pending: units,
-      basis: names(["cooperative", "timeoutRefund"]),
-    },
-  };
-  if (typeof kind !== "string" || !Object.hasOwn(schemas, kind))
+  if (typeof kind !== "string" || !ObjectHasOwn(SCHEMAS, kind)) {
     return stop("UNSUPPORTED_PROFILE");
-  const schema = schemas[kind];
-  const raw = data(input, Object.keys(schema)),
-    out: Record<string, unknown> = Object.create(null);
-  for (const [field, read] of Object.entries(schema))
-    out[field] = read(raw[field]);
-  if ("notBefore" in out && Number(out.expiresAt) <= Number(out.notBefore))
+  }
+  const schema = SCHEMAS[kind];
+  const raw = data(input, schema.fields);
+  const out = ObjectCreate(null) as Record<string, unknown>;
+  for (let i = 0; i < schema.fields.length; i++) {
+    const field = schema.fields[i]!;
+    const read = schema.parsers[i]!;
+    ObjectDefineProperty(out, field, dataDescriptor(read(raw[field], p)));
+  }
+  if (
+    ObjectHasOwn(out, "notBefore") &&
+    (out.expiresAt as number) <= (out.notBefore as number)
+  ) {
     return stop();
-  if (kind === "window" && Number(out.expiresAt) - Number(out.notBefore) > 3600)
+  }
+  if (
+    kind === "window" &&
+    (out.expiresAt as number) - (out.notBefore as number) > 3600
+  ) {
     return stop();
+  }
   if (
     kind === "assignment" &&
     !(
-      Number(out.acceptBy) < Number(out.pickupBy) &&
-      Number(out.pickupBy) < Number(out.deliveryBy)
+      (out.acceptBy as number) < (out.pickupBy as number) &&
+      (out.pickupBy as number) < (out.deliveryBy as number)
     )
-  )
+  ) {
     return stop();
+  }
   if (
     kind === "handshake" &&
     (out.seller === out.buyer ||
       out.seller === out.courier ||
       out.buyer === out.courier ||
       !(
-        Number(out.pickupBy) < Number(out.deliveryBy) &&
-        Number(out.deliveryBy) < Number(out.resolveBy)
+        (out.pickupBy as number) < (out.deliveryBy as number) &&
+        (out.deliveryBy as number) < (out.resolveBy as number)
       ))
-  )
+  ) {
     return stop();
+  }
   if (
     kind === "locker-incident" &&
-    Number(out.recoverBy) <= Number(out.openedAt)
-  )
+    (out.recoverBy as number) <= (out.openedAt as number)
+  ) {
     return stop();
+  }
   if (
     kind === "deduction" &&
-    (Number(out.issuedAt) > Number(out.appealUntil) ||
-      Number(out.appealUntil) > Number(out.finalAfter))
-  )
+    ((out.issuedAt as number) > (out.appealUntil as number) ||
+      (out.appealUntil as number) > (out.finalAfter as number))
+  ) {
     return stop();
+  }
   if (
     kind === "recovery" &&
-    (Number(out.responseBy) <= Number(out.openedAt) ||
-      Number(out.resolveBy) <= Number(out.responseBy))
-  )
+    ((out.responseBy as number) <= (out.openedAt as number) ||
+      (out.resolveBy as number) <= (out.responseBy as number))
+  ) {
     return stop();
+  }
   if (
     kind === "challenge" &&
     (out.giver === out.taker ||
-      Number(out.expiresAt) <= Number(out.issuedAt) ||
-      Number(out.expiresAt) - Number(out.issuedAt) > 120)
-  )
+      (out.expiresAt as number) <= (out.issuedAt as number) ||
+      (out.expiresAt as number) - (out.issuedAt as number) > 120)
+  ) {
     return stop();
+  }
   if (
     kind === "receipt" &&
     (out.giver === out.taker ||
       (out.contents === "notInspected" &&
         (out.declaredCurrency !== null || out.declaredMinorUnits !== null)) ||
       (out.declaredCurrency === null) !== (out.declaredMinorUnits === null))
-  )
+  ) {
     return stop();
+  }
   if (
     kind === "inspection" &&
     (out.source === "human") !== (out.deviceProfile === null)
-  )
+  ) {
     return stop("UNSUPPORTED_PROFILE");
+  }
   bytesOf(out);
-  return Object.freeze(out);
+  return ObjectFreeze(out);
 }
 export function parseCourierRecord(
   kind: RecordKind,
@@ -465,3 +604,4 @@ export function encodeCourierRecord(
 ): CourierResult<Uint8Array<ArrayBuffer>> {
   return result(() => bytesOf(parse(kind, input, profileOf(profile))));
 }
+
