@@ -198,3 +198,213 @@ test('discard wipes owned ArrayBuffer payloads without mutating SharedArrayBuffe
     assert.deepEqual([...owned],[0,0,0,0]);
   }finally{await s.runner.dispose();}
 });
+
+test('invalid, proxied, and frozen AbortSignals fail closed as INVALID_INPUT with zero Proxy traps and without burning consent or tabLease',async()=>{
+  const s=setup();
+  let collections=0,traps=0;
+  try{
+    const token=s.consent();
+    const real=new AbortController();
+    const proxied=new Proxy(real.signal,new Proxy({},{get(_target,trap){return(...args)=>{traps++;return Reflect[trap](...args);};}}));
+    const frozenOpen=Object.freeze(new AbortController().signal);
+    const abortedCtrl=new AbortController();abortedCtrl.abort();
+    const frozenAborted=Object.freeze(abortedCtrl.signal);
+    const prelinkedCtrl=new AbortController();AbortSignal.any([prelinkedCtrl.signal]);
+    const frozenPrelinked=Object.freeze(prelinkedCtrl.signal);
+    const fake=Object.create(AbortSignal.prototype);
+    for(const badSignal of [null,123,{},fake,proxied,frozenOpen,frozenAborted,frozenPrelinked]){
+      await code(s.runner.run(token,async()=>{collections++;return new Uint8Array([1]);},badSignal),'INVALID_INPUT');
+    }
+    assert.equal(traps,0,'Proxy(AbortSignal) must be rejected with zero traps');
+    assert.equal(collections,0,'invalid signal must never invoke collector');
+    assert.equal(s.port.sent.length,0,'invalid signal must never spawn worker');
+
+    // Original consent token MUST still be usable after invalid-signal refusals (neither burned nor wedged tabLease).
+    const validAbort=new AbortController();
+    const pending=s.runner.run(token,async()=>new Uint8Array([4,5]),validAbort.signal);
+    await turn();
+    s.port.reply('ready');
+    s.port.reply('result',{result:new Uint8Array([9])});
+    assert.deepEqual([...good(await pending).bytes],[9]);
+
+    // Already-aborted valid signal still cancels cleanly without invoking collector or worker.
+    const aborted=new AbortController();
+    aborted.abort();
+    await code(s.runner.run(s.consent(),async()=>{collections++;return new Uint8Array([1]);},aborted.signal),'CANCELLED');
+    assert.equal(collections,0);
+  }finally{await s.runner.dispose();}
+});
+
+test('C1 & H1: synchronous re-entrancy via AbortSignal prototype Proxy/own-symbol getter and global Object.assign/Object.prototype tampering fail closed',async()=>{
+  // C1a: Prototype Proxy trying to re-enter runner.run(token) must NOT spawn orphaned workers or clear tabLease.
+  let workersSpawned=0;
+  const ports=[];
+  const s=setup({createWorker:()=>{workersSpawned++;const p=new WorkerPort();ports.push(p);return p;}});
+  try{
+    const token=s.consent();
+    const ac=new AbortController();
+    let nestedResult;
+    let reentered=false;
+    Object.setPrototypeOf(ac.signal,new Proxy(AbortSignal.prototype,{
+      get(target,prop,receiver){
+        if(!reentered){reentered=true;nestedResult=s.runner.run(token,async()=>new Uint8Array([1]));}
+        return Reflect.get(target,prop,receiver);
+      },
+    }));
+    await code(s.runner.run(token,async()=>new Uint8Array([99]),ac.signal),'INVALID_INPUT');
+    if(nestedResult)await code(nestedResult,'LIMIT_EXCEEDED');
+    await turn();
+    assert.equal(workersSpawned,0,'re-entrant prototype Proxy must spawn zero workers');
+
+    // C1b: Prototype Proxy trying confused-deputy consent(scopeB) or dispose() must never execute scopeB or spawn after dispose.
+    const ac2=new AbortController();
+    let swapped=false;
+    const scopeB={...scope(),generation:99};
+    Object.setPrototypeOf(ac2.signal,new Proxy(AbortSignal.prototype,{
+      get(target,prop,receiver){
+        if(!swapped){swapped=true;s.runner.consent(scopeB);}
+        return Reflect.get(target,prop,receiver);
+      },
+    }));
+    const outer=await s.runner.run(token,async()=>new Uint8Array([1]),ac2.signal);
+    assert.equal(outer.ok,false);
+    assert.ok(['INVALID_INPUT','CANCELLED'].includes(outer.error.code));
+    await turn();
+    assert.equal(workersSpawned,0,'confused-deputy consent swap must spawn zero workers');
+
+    // C1c: Configurable own-symbol getter on a real AbortSignal (Node 24) must fail closed as INVALID_INPUT with zero workers.
+    const token3=s.consent();
+    const ac3=new AbortController();
+    const sym=Reflect.ownKeys(ac3.signal).find(k=>typeof k==='symbol'&&String(k).includes('kAborted'));
+    if(sym){
+      let getterRan=false;
+      let nested3;
+      Object.defineProperty(ac3.signal,sym,{
+        configurable:true,
+        enumerable:true,
+        get(){
+          if(!getterRan){getterRan=true;nested3=s.runner.run(token3,async()=>new Uint8Array([2]));}
+          return false;
+        },
+      });
+      await code(s.runner.run(token3,async()=>new Uint8Array([3]),ac3.signal),'INVALID_INPUT');
+      if(nested3)await code(nested3,'LIMIT_EXCEEDED');
+      await turn();
+      assert.equal(workersSpawned,0,'own-symbol getter re-entrancy must spawn zero workers');
+    }
+
+    // H1a: Mutating Object.assign must NOT bypass linkExternalSignal validation or abort propagation.
+    const origAssign=Object.assign;
+    let collected=0;
+    try{
+      Object.assign=(()=>[]);
+      const t=s.consent();
+      await code(s.runner.run(t,async()=>{collected++;return new Uint8Array([1]);},{}),'INVALID_INPUT');
+      await code(s.runner.run(t,async()=>{collected++;return new Uint8Array([1]);},AbortSignal.abort()),'CANCELLED');
+      assert.equal(collected,0);
+    }finally{Object.assign=origAssign;}
+
+    // H1b: Object.prototype.{signal,capture} pollution must NOT disarm external abort listener attachment/removal.
+    const proto=Object.prototype;
+    try{
+      Object.defineProperty(proto,'signal',{configurable:true,writable:true,value:AbortSignal.abort()});
+      Object.defineProperty(proto,'capture',{configurable:true,writable:true,value:true});
+      const held=deferred(),ext=new AbortController();
+      const pending=s.runner.run(s.consent(),()=>held.promise,ext.signal);
+      await turn();
+      ext.abort();
+      await code(pending,'CANCELLED');
+      held.resolve(new Uint8Array([1]));
+      await turn();
+
+      // Normal completion (without external abort) must still remove its abort listener under Object.prototype.capture = true.
+      const normalExt=new AbortController();
+      const normalRun=s.runner.run(s.consent(),async()=>new Uint8Array([2]),normalExt.signal);
+      await turn();
+      const activePort=ports.at(-1);
+      activePort.reply('ready');
+      activePort.reply('result',{result:new Uint8Array([7])});
+      assert.deepEqual([...good(await normalRun).bytes],[7]);
+      const depSym=Reflect.ownKeys(normalExt.signal).find(k=>typeof k==='symbol'&&String(k).includes('kDependantSignals'));
+      if(depSym){
+        const deps=normalExt.signal[depSym];
+        for(const ref of deps){
+          const linked=ref.deref?.();
+          if(!linked)continue;
+          const evSym=Reflect.ownKeys(linked).find(k=>typeof k==='symbol'&&String(k).includes('kEvents'));
+          const events=evSym?linked[evSym]:undefined;
+          assert.equal(events?.get?.('abort')?.size??0,0,'normal completion must remove linked abort listener');
+        }
+      }
+    }finally{
+      delete proto.signal;
+      delete proto.capture;
+    }
+
+    // C1d: Re-entrant dispose() inside prototype Proxy must close runner and spawn zero workers.
+    const workersBeforeDispose=workersSpawned;
+    const tokenDispose=s.consent();
+    const acDispose=new AbortController();
+    let disposedInTrap=false;
+    Object.setPrototypeOf(acDispose.signal,new Proxy(AbortSignal.prototype,{
+      get(target,prop,receiver){
+        if(!disposedInTrap){disposedInTrap=true;void s.runner.dispose();}
+        return Reflect.get(target,prop,receiver);
+      },
+    }));
+    await code(s.runner.run(tokenDispose,async()=>new Uint8Array([1]),acDispose.signal),'LOCKED');
+    await turn();
+    assert.equal(workersSpawned,workersBeforeDispose);
+  }finally{await s.runner.dispose();}
+});
+
+test('stuck, swapped-cross-collision, undersized, or oversized RNG and negative-zero scope/clock fail closed',async()=>{
+  // Stuck constant RNG: jobId === challenge on very first consent call must fail UNAVAILABLE.
+  const stuck=setup({entropy:length=>new Uint8Array(length).fill(7)});
+  try{
+    const first=stuck.runner.consent(scope());
+    assert.equal(first.ok,false);
+    assert.equal(first.error.code,'UNAVAILABLE');
+  }finally{await stuck.runner.dispose();}
+
+  // True swapped cross-collision: [1,2] -> [2,3] (jobId===previousChallenge) & [3,1] (challenge===previousId) fail,
+  // and previousId/previousChallenge remain uncorrupted so [3,4] succeeds afterwards.
+  const seq=[1,2, 2,3, 3,1, 3,4];
+  let idx=0;
+  const swapped=setup({entropy:length=>new Uint8Array(length).fill(seq[idx++])});
+  try{
+    good(swapped.runner.consent(scope()));
+    const hitJobPrevChallenge=swapped.runner.consent(scope());
+    assert.equal(hitJobPrevChallenge.ok,false);
+    assert.equal(hitJobPrevChallenge.error.code,'UNAVAILABLE');
+    const hitChallengePrevJob=swapped.runner.consent(scope());
+    assert.equal(hitChallengePrevJob.ok,false);
+    assert.equal(hitChallengePrevJob.error.code,'UNAVAILABLE');
+    good(swapped.runner.consent(scope()));
+  }finally{await swapped.runner.dispose();}
+
+  // Undersized entropy fails UNAVAILABLE and wipes generated buffer; oversized fails UNAVAILABLE; -0 generation fails INVALID_INPUT.
+  const shortBuf=new Uint8Array(16).fill(9);
+  const shortRng=setup({entropy:()=>shortBuf});
+  try{
+    const r=shortRng.runner.consent(scope());
+    assert.equal(r.ok,false);assert.equal(r.error.code,'UNAVAILABLE');
+    assert.ok(shortBuf.every(b=>b===0),'undersized generated entropy must be wiped');
+  }finally{await shortRng.runner.dispose();}
+
+  const oversized=setup({entropy:length=>new Uint8Array(length+1).fill(3)});
+  try{
+    const badEntropy=oversized.runner.consent(scope());
+    assert.equal(badEntropy.ok,false);
+    assert.equal(badEntropy.error.code,'UNAVAILABLE');
+    const negZero=oversized.runner.consent({...scope(),generation:-0});
+    assert.equal(negZero.ok,false);
+    assert.equal(negZero.error.code,'INVALID_INPUT');
+  }finally{await oversized.runner.dispose();}
+
+  // M2: clock returning -0 cancels cleanly.
+  const negClock=setup({clock:()=>-0});
+  try{
+    await code(negClock.runner.run(negClock.consent(),async()=>new Uint8Array([1])),'CANCELLED');
+  }finally{await negClock.runner.dispose();}
+});

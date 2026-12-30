@@ -51,14 +51,50 @@ interface Job {
 }
 // The package is optional and document-local. Separate facades cannot create another active job.
 let tabLease:Job|undefined;
+let tabStarting=false;
 const nativeFill=Uint8Array.prototype.fill;
 const typed=Object.getPrototypeOf(Uint8Array.prototype) as object;
 const nativeLength=Object.getOwnPropertyDescriptor(typed,'byteLength')!.get!;
 const nativeBuffer=Object.getOwnPropertyDescriptor(typed,'buffer')!.get!;
 const nativeBufferLength=Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,'byteLength')!.get!;
+const NativeAbortController=AbortController;
+const NativeAbortSignal=AbortSignal,nativeAny=AbortSignal.any;
 const nativeAborted=Object.getOwnPropertyDescriptor(AbortSignal.prototype,'aborted')!.get!;
 const nativeAdd=EventTarget.prototype.addEventListener,nativeRemove=EventTarget.prototype.removeEventListener;
 const nativeThen=Promise.prototype.then;
+const nativeCreate=Object.create,nativeFreeze=Object.freeze;
+const nativeGetPrototypeOf=Object.getPrototypeOf,nativeIsExtensible=Object.isExtensible;
+const nativeOwnKeys=Reflect.ownKeys,nativeGetOwnPropertyDescriptor=Object.getOwnPropertyDescriptor;
+const nativeIterator=Symbol.iterator;
+const ONCE_OPTION:AddEventListenerOptions=nativeFreeze(
+  Object.assign(nativeCreate(null),{once:true,capture:false,passive:false,signal:undefined}),
+);
+
+function linkExternalSignal(signal:unknown):AbortSignal{
+  if(typeof signal!=='object'||signal===null)return stop('INVALID_INPUT');
+  const single=nativeCreate(null) as Record<symbol,unknown>;
+  single[nativeIterator]=()=>{
+    let done=false;
+    const iter=nativeCreate(null) as {next:()=>IteratorResult<AbortSignal>};
+    iter.next=()=>{
+      const step=nativeCreate(null) as {value:AbortSignal|undefined;done:boolean};
+      if(done){step.value=undefined;step.done=true;return step as IteratorResult<AbortSignal>;}
+      done=true;step.value=signal as AbortSignal;step.done=false;return step as IteratorResult<AbortSignal>;
+    };
+    return iter;
+  };
+  let linked:AbortSignal;
+  try{
+    linked=Reflect.apply(nativeAny,NativeAbortSignal,[single as unknown as Iterable<AbortSignal>]);
+    if(nativeGetPrototypeOf(signal)!==NativeAbortSignal.prototype||!nativeIsExtensible(signal))return stop('INVALID_INPUT');
+    for(const key of nativeOwnKeys(signal)){
+      const desc=nativeGetOwnPropertyDescriptor(signal,key);
+      if(!desc||!('value'in desc))return stop('INVALID_INPUT');
+    }
+    Reflect.apply(nativeAborted,linked,[]);
+  }catch{return stop('INVALID_INPUT');}
+  return linked;
+}
 
 function wipe(bytes:Uint8Array|undefined):void{try{if(bytes)Reflect.apply(nativeFill,bytes,[0]);}catch{/* A transferred buffer is already detached. */}}
 /** Only bounded accepted collector/event buffers backed by owned ArrayBuffers are cleared by this runner. */
@@ -104,8 +140,14 @@ export function createPublicResourceRunner(options:ResourceOptions):CoreResult<R
 
     const ownerCurrent=(scope:Readonly<ResourceScope>):boolean=>{try{return !closed&&owner.current(scope)===true;}catch{return false;}};
     const randomId=():string=>{
-      const generated=entropy(32),copy=value(copyJobBytes(generated,32));
-      try{if(copy.length!==32)return stop('UNAVAILABLE');return encodeBase64url(copy);}finally{wipe(copy);discard(generated,32);}
+      const generated=entropy(32);let copy:Uint8Array<ArrayBuffer>|undefined;
+      try{
+        const copied=copyJobBytes(generated,32);
+        if(!copied.ok)return stop('UNAVAILABLE');
+        copy=copied.value;
+        if(copy.length!==32)return stop('UNAVAILABLE');
+        return encodeBase64url(copy);
+      }finally{wipe(copy);discard(generated,32);}
     };
     const release=(job:Job):void=>{
       if(job.drained||!job.retired||!job.executionDone||!job.terminationDone)return;
@@ -143,7 +185,7 @@ export function createPublicResourceRunner(options:ResourceOptions):CoreResult<R
     const now=(job:Job):number=>{
       if(job.retired)return stop('CANCELLED');
       let time:unknown;try{time=clock();}catch{return stop('CANCELLED');}
-      if(job.retired||typeof time!=='number'||!Number.isFinite(time)||time<0||time>Number.MAX_SAFE_INTEGER||job.lastTime!==undefined&&time<job.lastTime)return stop('CANCELLED');
+      if(job.retired||typeof time!=='number'||!Number.isFinite(time)||Object.is(time,-0)||time<0||time>Number.MAX_SAFE_INTEGER||job.lastTime!==undefined&&time<job.lastTime)return stop('CANCELLED');
       job.lastTime=time;return time;
     };
     const guard=(job:Job):number=>{
@@ -197,10 +239,10 @@ export function createPublicResourceRunner(options:ResourceOptions):CoreResult<R
     };
     const execute=async(job:Job,collect:(signal:AbortSignal)=>Promise<Uint8Array>,external:AbortSignal|undefined):Promise<void>=>{
       try{
-        if(external!==undefined){let aborted:unknown;try{aborted=Reflect.apply(nativeAborted,external,[]);}catch{return cancel(job,'INVALID_INPUT');}
-          if(aborted===true)return cancel(job);
-          const abort=():void=>cancel(job);Reflect.apply(nativeAdd,external,['abort',abort,{once:true}]);
-          job.offExternal=()=>{Reflect.apply(nativeRemove,external,['abort',abort]);};
+        if(external!==undefined){
+          if(Reflect.apply(nativeAborted,external,[])===true)return cancel(job);
+          const abort=():void=>cancel(job);Reflect.apply(nativeAdd,external,['abort',abort,ONCE_OPTION]);
+          job.offExternal=()=>{Reflect.apply(nativeRemove,external,['abort',abort,ONCE_OPTION]);};
           if(Reflect.apply(nativeAborted,external,[])===true)return cancel(job);
         }
         const off=owner.subscribeRevocation(()=>cancel(job,'LOCKED'));if(typeof off!=='function')return stop('UNAVAILABLE');
@@ -229,20 +271,35 @@ export function createPublicResourceRunner(options:ResourceOptions):CoreResult<R
           const firstOwner=ownerCurrent(scope);currentAttempt();if(!firstOwner)return failed('LOCKED');
           const jobId=randomId();currentAttempt();const challenge=randomId();currentAttempt();
           const lastOwner=ownerCurrent(scope);currentAttempt();if(!lastOwner)return failed('LOCKED');
-          if(jobId===previousId||challenge===previousChallenge)return failed('UNAVAILABLE');
+          if(jobId===challenge||jobId===previousId||jobId===previousChallenge||challenge===previousChallenge||challenge===previousId)return failed('UNAVAILABLE');
           const token=Object.freeze({});consent={token,scope,jobId,challenge};previousId=jobId;previousChallenge=challenge;return succeeded(token);
         }catch(error){return failed(closed?'LOCKED':consentAttempt!==attempt?'CANCELLED':errorCode(error,'UNAVAILABLE'));}
         finally{if(consentAttempt===attempt)consentAttempt=undefined;consenting=false;}
       },
       run(token:unknown,collect:(signal:AbortSignal)=>Promise<Uint8Array>,signal?:AbortSignal):Promise<CoreResult<ResourceOutput>>{
-        if(closed)return Promise.resolve(failed('LOCKED'));if(tabLease)return Promise.resolve(failed('LIMIT_EXCEEDED'));
+        if(closed)return Promise.resolve(failed('LOCKED'));if(tabLease||tabStarting)return Promise.resolve(failed('LIMIT_EXCEEDED'));
         if(!consent||token!==consent.token||typeof collect!=='function')return Promise.resolve(failed('INVALID_INPUT'));
+        const expectedConsent=consent;
+        let linkedExternal:AbortSignal|undefined;
+        if(signal!==undefined){
+          tabStarting=true;
+          try{linkedExternal=linkExternalSignal(signal);}
+          catch(error){
+            if(closed)return Promise.resolve(failed('LOCKED'));
+            if(tabLease)return Promise.resolve(failed('LIMIT_EXCEEDED'));
+            if(consent!==expectedConsent)return Promise.resolve(failed('CANCELLED'));
+            return Promise.resolve(failed(errorCode(error,'INVALID_INPUT')));
+          }finally{tabStarting=false;}
+          if(closed)return Promise.resolve(failed('LOCKED'));
+          if(tabLease)return Promise.resolve(failed('LIMIT_EXCEEDED'));
+          if(consent!==expectedConsent)return Promise.resolve(failed('CANCELLED'));
+        }
         const accepted=consent;consent=undefined;let resolve:(result:CoreResult<ResourceOutput>)=>void=()=>{},finishDrain:()=>void=()=>{};
         const result=new Promise<CoreResult<ResourceOutput>>(done=>resolve=done),drain=new Promise<void>(done=>finishDrain=done);
-        const job:Job={consent:accepted,controller:new AbortController(),result,resolve,drain,finishDrain,retired:false,resolved:false,executionDone:false,
+        const job:Job={consent:accepted,controller:new NativeAbortController(),result,resolve,drain,finishDrain,retired:false,resolved:false,executionDone:false,
           terminationStarted:false,terminationDone:true,drained:false,worker:undefined,input:undefined,phase:'collecting',started:undefined,lastTime:undefined,
           heartbeat:undefined,messages:0,wallTimer:undefined,heartbeatTimer:undefined,offOwner:undefined,offWorker:undefined,offExternal:undefined};
-        tabLease=active=job;lastDrain=drain;void execute(job,collect,signal);return result;
+        tabLease=active=job;lastDrain=drain;void execute(job,collect,linkedExternal);return result;
       },
       cancel(){consentAttempt=undefined;consent=undefined;if(active)cancel(active);},
       resume(){consentAttempt=undefined;consent=undefined;if(active)cancel(active);},

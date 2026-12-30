@@ -25,7 +25,7 @@ export function ownField(input:unknown,key:string):unknown{
   return d&&d.enumerable&&'value'in d?d.value:stop();
 }
 export function counter(input:unknown,max=Number.MAX_SAFE_INTEGER):number{
-  return typeof input==='number'&&Number.isSafeInteger(input)&&input>=0&&input<=max?input:stop();
+  return typeof input==='number'&&Number.isSafeInteger(input)&&!Object.is(input,-0)&&input>=0&&typeof max==='number'&&!Object.is(max,-0)&&input<=max?input:stop();
 }
 export function opaqueId(input:unknown):string{
   if(typeof input!=='string'||input.length!==43)return stop();
