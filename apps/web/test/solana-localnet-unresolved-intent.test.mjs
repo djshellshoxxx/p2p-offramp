@@ -182,6 +182,68 @@ test('each effect and action reads truthfully', async t => {
   assert.match(paid.text, /the escrow was paid out\./); assert.match(paid.text, /Nothing is left to pay out/); assert.doesNotMatch(paid.text, /create a new profile/);
 });
 
+const byTestId = (ui, id) => words(nodes(ui.render(), n => n.props['data-testid'] === id)[0]);
+const REFRESH_SETTLES = /refresh finalized state (?:until|and wait|and read)/i;
+
+test('once the escrow has paid out, no panel sends the person to a new profile', async t => {
+  for (const [state, action, effect, sentence] of [['released', 'release', 'visible', /the escrow was released\./], ['refunded', 'refund', 'visible', /the escrow was refunded\./],
+    ['released', 'payout', 'visible', /the escrow was paid out\./], ['refunded', 'release', 'absent', /the escrow was not released\./], ['released', 'fund', 'visible', /the escrow existed\./]]) {
+    for (const watchOnly of [false, true]) {
+      const ui = await mounted(t, {}, { watchOnly, trade: { state, paidOut: true, exitReasons: { release: 'not-funded', refund: 'not-funded', payout: 'paid-out' },
+        intents: [intent({ action })], intentDiagnostics: [why({ effect })] } });
+      const text = words(panels(ui)[0]);
+      assert.match(text, sentence); assert.match(text, /Nothing is left to pay out/); assert.match(text, /full history/);
+      assert.doesNotMatch(text, /create a new profile|exits the escrow still allows|wallet selected/, `${action} ${state}`); assert.doesNotMatch(text, OVERCLAIM);
+      assert.match(byTestId(ui, 'exit-notes'), /already paid out/);
+    }
+  }
+  // Until the finalized read shows the payout, the independent route stays.
+  const { ui, text } = await rendered(t, why()); assert.match(text, /create a new profile/); assert.doesNotMatch(text, /Nothing is left/);
+  assert.doesNotMatch(text, /Watch-only mode/, 'the wallet view names no watch-only limit');
+  ui.changeTrade({ paidOut: true }); assert.doesNotMatch(words(panels(ui)[0]), /create a new profile/);
+});
+
+test('the exit note, the fund status and the panel agree that refreshing does not settle the record', async t => {
+  const trade = { state: 'released', exitReasons: { release: 'not-funded', refund: 'not-funded', payout: 'open' }, intents: [intent()], intentDiagnostics: [why()] };
+  const ui = await mounted(t, {}, { trade }), note = () => byTestId(ui, 'exit-notes');
+  assert.match(words(panels(ui)[0]), /Refreshing against the same history will not settle it/);
+  for (const fields of [{}, { manualRiskAcknowledged: false }]) {
+    ui.changeTrade(fields);
+    assert.match(note(), /cannot settle an earlier transaction.*Do not start another one.*Refreshing will not change that.*transaction list below/);
+    assert.doesNotMatch(note(), REFRESH_SETTLES); assert.doesNotMatch(note(), /Connect the|Acknowledge the/, 'neither step would open this exit');
+  }
+  const status = nodes(ui.render(), n => n.props['data-fund-state'] !== undefined).at(-1);
+  assert.equal(status.props['data-fund-state'], 'unresolved'); assert.match(words(status), /Do not repeat it/); assert.doesNotMatch(words(status), REFRESH_SETTLES);
+  // Without that proof a refresh is still the right step.
+  ui.changeTrade({ manualRiskAcknowledged: true, intentDiagnostics: [] }); ui.emit({ wallet: { address: 'seller-wallet', tradeId: TRADE } });
+  assert.match(note(), /has not settled yet.*Refresh finalized state until it shows finalized, failed or dropped/);
+  const settledOnly = [{ ...intent(), state: 'dropped', signature: null }];
+  ui.changeTrade({ intents: settledOnly, intentDiagnostics: [why({ reason: 'dropped-effect-visible', historyFromSlot: null })] });
+  assert.doesNotMatch(note(), /cannot settle an earlier transaction/, 'a settled record blocks nothing');
+});
+
+test('a proposal whose funding outcome this history cannot show is unresolved, and says nothing about a missing escrow it did not see', async t => {
+  const fund = [{ ...intent({ action: 'fund' }), replacementOf: null }];
+  const ui = await mounted(t, { intents: fund, intentDiagnostics: [why({ effect: 'unknown', observedSlot: null })] });
+  const [status] = nodes(ui.render(), n => n.props['data-fund-state'] !== undefined), text = words(panels(ui)[0]);
+  assert.equal(status.props['data-fund-state'], 'unresolved'); assert.match(words(status), /Do not repeat it/); assert.doesNotMatch(words(status), REFRESH_SETTLES);
+  assert.match(text, /could not be checked after the expiry/); assert.doesNotMatch(text, /nothing to recover|no escrow existed|create a new profile/);
+  ui.changeProposal({ intentDiagnostics: [] });
+  assert.equal(nodes(ui.render(), n => n.props['data-fund-state'] !== undefined)[0].props['data-fund-state'], 'awaiting-confirmation');
+});
+
+test('a proposal keeps no explanation after a refresh that could not read the chain', async t => {
+  const f = await fixture(t), [{ id: proposalId }] = success(await f.save({ ...f.proposal(), terms: f.env.terms })).snapshot.proposals;
+  success(await acknowledgeAndConnect(f.controller, { proposalId }));
+  const { review } = success(await f.controller.dispatch({ type: 'funding.prepare', proposalId })).snapshot;
+  success(await f.controller.dispatch({ type: 'review.confirm', reviewId: review.id }));
+  const [record] = await records(f); loseHistory(f, record);
+  assert.equal((await refresh(f.controller)).proposals[0].intentDiagnostics.length, 1);
+  f.env.cluster.handle = () => { throw Error('SECRET offline'); };
+  const offline = await refresh(f.controller);
+  assert.deepEqual(offline.proposals[0].intentDiagnostics, []); assert.equal(offline.proposals[0].state, 'unverified'); assert.ok(offline.error);
+});
+
 test('a dropped record with a visible effect is annotated without a claim about the sender', async t => {
   const { text } = await rendered(t, why({ reason: 'dropped-effect-visible', historyFromSlot: null }), { state: 'dropped', signature: null });
   assert.match(text, /At finalized slot 900 the escrow was released/); assert.match(text, /no signature/); assert.match(text, /cannot tell which transaction did it/);
