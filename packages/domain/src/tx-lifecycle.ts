@@ -108,7 +108,12 @@ export interface EvmTxLifecycle {
   /** Adapter wallet event: a changed or lost account/chain invalidates every prepare result and cancels un-sent intents. */
   walletChanged(next: EvmWalletContext | null): Promise<void>;
   prepare(input: EvmPrepareInput, signal?: AbortSignal): Promise<CoreResult<PreparedEvmIntent>>;
-  submit(prepared: PreparedEvmIntent, signal?: AbortSignal): Promise<CoreResult<EvmSubmission>>;
+  /**
+   * `assertSendable` is the caller's synchronous last check. It runs immediately before the send marker, after any wait in
+   * the journal queue, and again immediately before eth_sendTransaction. Anything but `true` refuses: without a marker the
+   * preparation is cancelled (CANCELLED); after the marker nothing is sent and the marker stays (BROADCAST_UNKNOWN).
+   */
+  submit(prepared: PreparedEvmIntent, signal?: AbortSignal, assertSendable?: () => boolean): Promise<CoreResult<EvmSubmission>>;
   reconcile(intentId: string, signal?: AbortSignal): Promise<CoreResult<EvmReconciliation>>;
   /** Resolve a marked approval without a wallet reply. The candidate hash is only a lookup key. */
   recoverApproval(intentId: string, hash: string, signal?: AbortSignal): Promise<CoreResult<EvmReconciliation>>;
@@ -332,6 +337,8 @@ class EvmLifecycle implements EvmTxLifecycle {
       this.#prepared.delete(intentId);
       // Durable cancel before any send-capable call; a conflict means another step already moved it.
       await this.#serial(() => this.#journal.observe(intentId, { state: 'failed', hash: null, from: 'prepared' }));
+      // No caller sends after this. If the cancel was not stored, recover() and the block lease must be able to retry it.
+      this.#sending.delete(intentId);
     }
   }
   /** Synchronous invalidation first (no prepare result survives it), then durable cancellation of un-sent intents. */
@@ -448,8 +455,13 @@ class EvmLifecycle implements EvmTxLifecycle {
       return Object.freeze({ intentId, request, generation });
     }, 'UNAVAILABLE');
   }
-  submit(prepared: PreparedEvmIntent, external?: AbortSignal): Promise<CoreResult<EvmSubmission>> {
+  submit(prepared: PreparedEvmIntent, external?: AbortSignal, assertSendable?: () => boolean): Promise<CoreResult<EvmSubmission>> {
     let sendStarted = false;
+    // Strictly `true`: a throw, a non-function or a promise from an untyped caller refuses.
+    const sendable = (): boolean => {
+      if (assertSendable === undefined) return true;
+      try { return assertSendable() === true; } catch { return false; }
+    };
     return this.#guarded(async () => {
       let intentId: unknown, preparedGen: unknown;
       try {
@@ -477,7 +489,14 @@ class EvmLifecycle implements EvmTxLifecycle {
       }
       if (external?.aborted) { await this.#cancelPrepared([intentId]); return stop('CANCELLED'); }
       // Durable send-started marker (prepared -> broadcast-unknown CAS). Its failure means the wallet is never called.
-      const marked = await this.#serial(() => this.#journal.markSending(intentId));
+      // The caller's check runs inside the queue, so time spent waiting behind other journal work counts.
+      let refused = false;
+      const marked = await this.#serial(() => {
+        if (sendable()) return this.#journal.markSending(intentId);
+        refused = true;
+        return Promise.resolve(this.#fail('CANCELLED'));
+      });
+      if (refused) { await this.#cancelPrepared([intentId]); return stop('CANCELLED'); }
       if (!marked.ok) {
         // Nothing was sent. Release the in-memory send slot so the record is not wedged in this instance. Any code but
         // BROADCAST_UNKNOWN means no marker was written: the preparation is still this instance's and may be submitted
@@ -491,7 +510,9 @@ class EvmLifecycle implements EvmTxLifecycle {
         return stop(marked.error.code);
       }
       // The marker is conservative: cancellation or a changed wallet during its durable write must
-      // stop before the send-capable call and leave reconciliation to classify the recorded marker.
+      // stop before the send-capable call and leave reconciliation to classify the recorded marker. The caller's check goes
+      // first: it may itself abort, dispose or move the wallet. Nothing is awaited between here and the send.
+      if (!sendable()) return stop('BROADCAST_UNKNOWN');
       if (external?.aborted || this.#generation !== generation || this.#disposed) return stop('BROADCAST_UNKNOWN');
       sendStarted = true;
       let result: unknown;
@@ -661,6 +682,7 @@ class EvmLifecycle implements EvmTxLifecycle {
       let outcome: EvmOutcome, evidence: EvmReconciliation['evidence'];
       let nonceTakenElsewhere = false;
       let noncanonicalReceipt = false;
+      let nonceConsumed = false;
       let successor: Intent | undefined;
       const hash = intent.submission.hash;
 
@@ -684,6 +706,8 @@ class EvmLifecycle implements EvmTxLifecycle {
             noncanonicalReceipt = true;
           } else {
             const rawTx = await read(s => this.#reader.transaction(knownHash, s));
+            // Lagging transaction index: the block is newer than the observed head, so the missing body proves nothing yet.
+            if (rawTx === null && BigInt(receiptBlock) > latestNumber) return movingTip();
             const tx = rawTx === null ? null : readTransaction(rawTx);
             // The receipt and body must describe the same inclusion, not a pending or differently mined view.
             if (tx === null || tx.blockNumber !== receiptBlock || tx.hash !== knownHash || lower(tx.from) !== account ||
@@ -719,7 +743,8 @@ class EvmLifecycle implements EvmTxLifecycle {
         successor = path?.last;
         const identicalHash = hash !== null && successor?.submission.chain === 'evm' && successor.submission.hash === hash;
         const visibleEffect = effects !== null && escrowState !== null && effects.includes(escrowState);
-        if (await consumedNonce(account, !abandoned) > nonce) {
+        nonceConsumed = await consumedNonce(account, !abandoned) > nonce;
+        if (nonceConsumed) {
           evidence = 'nonce';
           const proof = successor === undefined || identicalHash ? null :
             await this.#otherInclusion(successor, account, request.chainId, latestNumber, read, canonicalAt);
@@ -744,8 +769,10 @@ class EvmLifecycle implements EvmTxLifecycle {
             nonceTakenElsewhere = hash === null && await this.#nonceFinalizedElsewhere(records, intent, account, nonce, request.chainId, finalizedNumber, read, canonicalAt);
             if (hash !== null) {
               // Never infer replacement from a missing receipt and an unexplained escrow effect.
-              outcome = visibleEffect && !explained ? 'pending' : 'replaced';
-            } else if (nonceTakenElsewhere) outcome = 'replaced';
+              // An approval or withdrawal has no escrow effect to see, so a body served as mined holds it as well.
+              outcome = visibleEffect && !explained || effects === null && await this.#servedAsMined(hash, latestNumber, read, movingTip) ? 'pending' : 'replaced';
+            // A successor at the same nonce only follows a drop. `replaced` beside it would make the journal path unreadable for good.
+            } else if (nonceTakenElsewhere) outcome = path?.reusesNonce ? 'dropped' : 'replaced';
             // An approval without that proof or a recorded hash has no escrow effect to observe.
             else if (effects === null) outcome = 'pending';
             else if (escrowState !== null && effects.includes(escrowState)) {
@@ -789,6 +816,9 @@ class EvmLifecycle implements EvmTxLifecycle {
           }
           // Check the pool evidence first. An apparently unused nonce cannot explain a visible effect.
           if (hash !== null && visibleEffect) outcome = 'pending';
+          // A successor at a later nonce only follows a replacement. If that replacement rolled back, `expired` beside it would make
+          // the journal path unreadable for good. It stays unresolved until something uses the nonce again.
+          if (path !== undefined && !path.reusesNonce) outcome = 'pending';
         }
       }
       if (conflict && (outcome === 'confirmed' || outcome === 'finalized' || latched)) { outcome = 'reorged'; evidence = 'authority-conflict'; }
@@ -808,7 +838,16 @@ class EvmLifecycle implements EvmTxLifecycle {
       // Proven never included and never able to be: a settled, released state rather than a successor-awaiting one.
       if (nonceTakenElsewhere && !conflict && !(successor !== undefined && (intent.state === 'expired' || intent.state === 'replaced'))) target = 'failed';
       // The recorded terminal label is not proof after restoration (or a later native contradiction).
-      if (TERMINAL.includes(intent.state) && target !== intent.state) { target = 'reorged'; outcome = 'reorged'; }
+      // Only a contradiction makes it `reorged`. Without a recorded hash, no reading of the bare nonce is a reorganization.
+      const relabel = TERMINAL.includes(intent.state) && target !== intent.state;
+      const refined = relabel && evidence === 'nonce' && !conflict && target !== null && this.#refinesTerminal(intent, target);
+      if (relabel && !refined) {
+        // Ambiguous: keep the label but grant no authority (it was revoked above), so every reservation stays held.
+        // Something pending at an expired send's unused nonce may be that send: it must not keep a label that reads settled.
+        if (target === null && evidence === 'nonce' && !conflict && ((intent.state === 'expired' || intent.state === 'replaced') && nonceConsumed ||
+            intent.state === 'failed' && this.#journal.hasLocalPreparation(intent))) return done(outcome, intent, escrowState, evidence);
+        target = 'reorged'; outcome = 'reorged';
+      }
       const authorize = async (value: Intent): Promise<void> => {
         const finalizedReceipt = receipt !== null && BigInt(receipt.blockNumber) <= finalizedNumber;
         if (outcome === 'finalized' || outcome === 'reverted' && finalizedReceipt || outcome === 'replaced' || outcome === 'dropped')
@@ -817,6 +856,10 @@ class EvmLifecycle implements EvmTxLifecycle {
       if (target === null || target === intent.state || (target === 'reorged' && !['pending', 'confirmed', 'finalized', ...TERMINAL].includes(intent.state))) {
         await authorize(intent); return done(outcome, intent, escrowState, evidence);
       }
+      if (refined) {
+        // The journal leaves a terminal label only through `reorged`. A stop between the two writes leaves that unresolved state.
+        intent = unwrap(await this.#serial(() => this.#journal.observe(intentId, { state: 'reorged', hash, from: intent.state })));
+      }
       // An observation that would move a latched label backwards is itself a contradiction: unlatch instead.
       let next = target;
       if (!LIFECYCLE_TRANSITIONS[intent.state].includes(next)) {
@@ -824,8 +867,23 @@ class EvmLifecycle implements EvmTxLifecycle {
         next = 'reorged'; outcome = 'reorged';
       }
       const written = unwrap(await this.#serial(() => this.#journal.observe(intentId, { state: next, hash, from: intent.state })));
-      await authorize(written); return done(outcome, written, escrowState, evidence);
+      // A refined label earns no authority from the pass that replaced a possibly proven one: the next explicit read must
+      // reach it again. A preparation that this same call cancelled had no earlier proof to lose.
+      if (!refined || abandoned) await authorize(written);
+      return done(outcome, written, escrowState, evidence);
     }, 'UNAVAILABLE');
+  }
+  /**
+   * True when both labels say "never included" and the nonce reading only made the reason more precise: a dropped transaction
+   * whose nonce something else then used, or a cancelled preparation classified natively. A label that already relied on a
+   * consumed nonce never returns to `expired`: an unused nonce contradicts it.
+   */
+  #refinesTerminal(intent: Intent, target: Intent['state']): boolean {
+    if (intent.submission.chain !== 'evm') return false;
+    if (intent.state === 'expired') return target === 'replaced' || target === 'failed';
+    if (intent.submission.hash !== null) return false;
+    if (intent.state === 'replaced') return target === 'failed';
+    return intent.state === 'failed' && (target === 'replaced' || target === 'expired' && intent.version === 2 && intent.sendMarkedAt === null);
   }
   /** Proof used for successor and restored-record checks. A journal link alone is not native evidence. */
   async #otherInclusion(other: Intent, account: string, chainId: string, maxHeight: bigint,
@@ -851,6 +909,15 @@ class EvmLifecycle implements EvmTxLifecycle {
         (tx.transactionIndex !== undefined && (tx.transactionIndex === null ||
           (receipt.transactionIndex !== undefined && tx.transactionIndex !== receipt.transactionIndex)))) return null;
     return { request, receipt, transaction: tx };
+  }
+  /** The provider has no receipt but still reports the transaction inside a block. That is never evidence of replacement. */
+  async #servedAsMined(hash: string, latestNumber: bigint, read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>,
+    movingTip: () => never): Promise<boolean> {
+    const rawTx = await read(s => this.#reader.transaction(hash, s));
+    if (rawTx === null) return false;
+    const tx = readTransaction(rawTx);
+    if (tx.hash !== hash) return stop('INTEGRITY_FAILURE');
+    return tx.blockNumber !== null && (BigInt(tx.blockNumber) <= latestNumber || movingTip());
   }
   async #pendingSuccessorInPool(successor: Intent, account: string, nonce: bigint, latestNumber: bigint,
     read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>, movingTip: () => never): Promise<boolean> {
@@ -880,7 +947,12 @@ class EvmLifecycle implements EvmTxLifecycle {
       if (other.intentId === intent.intentId || other.binding.chain !== 'evm' || other.binding.networkId !== intent.binding.networkId ||
         other.submission.chain !== 'evm' || other.submission.hash === null || other.submission.nonce === null ||
         !isUint256Decimal(other.submission.nonce) || BigInt(other.submission.nonce) !== nonce) continue;
-      if (await this.#otherInclusion(other, account, chainId, finalizedNumber, read, canonicalAt)) return true;
+      const proof = await this.#otherInclusion(other, account, chainId, finalizedNumber, read, canonicalAt);
+      if (!proof) continue;
+      // The same call at the same nonce may be this intent's own transaction under another record. Only a preparation without
+      // a send marker is still ruled out: the journal admits a second record at its nonce only after cancelling it.
+      if (sameCall(proof.request, parsePreparedRequest(intent.preparedRequest)) && !(intent.version === 2 && intent.sendMarkedAt === null)) continue;
+      return true;
     }
     return false;
   }
@@ -914,6 +986,8 @@ class EvmLifecycle implements EvmTxLifecycle {
       // Cancels are a CAS from 'prepared': a send marker written by another tab after this list() wins (CONFLICT).
       let current: readonly Intent[] = records, stale = false;
       for (const record of records) {
+        // Another chain's record is never moved here. It stays listed and unresolved, and must not fail the whole unlock.
+        if (record.binding.chain !== 'evm' || record.submission.chain !== 'evm') continue;
         if (!this.#abandonedCandidate(record) || record.action !== 'approve' || !this.#journal.hasLocalPreparation(record)) continue;
         const cancelled = await this.#serial(() => this.#journal.observe(record.intentId, { state: 'failed', hash: null, from: 'prepared' }));
         if (!cancelled.ok && cancelled.error.code !== 'CONFLICT') return stop(cancelled.error.code);

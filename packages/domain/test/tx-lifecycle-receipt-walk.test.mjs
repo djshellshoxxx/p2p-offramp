@@ -210,3 +210,19 @@ test('a parent walk that fails closed stays without terminal authority when the 
     assert.deepEqual(env.authorized, [[sent.intentId, 'finalized']]); assert.equal(env.sends, 1);
   });
 });
+
+// Characterization: the two readers prove inclusion differently. The lifecycle asks for the canonical header at the receipt
+// height and at the finalized head; it does not walk the links between them, so a broken link there does not hold a served receipt.
+test('a served receipt whose parent walk fails is still settled by its own canonical header and the finalized head', async t => {
+  const env = await setup(t), { node } = env, sent = await env.fund(FIRST);
+  node.mine(5); node.finalized = 4;
+  node.answer = ({ method, params }) => method === 'eth_getBlockByNumber' && params[0] === '0x2' ? null : undefined;
+  node.calls.length = 0;
+  err(await env.walk(sent), 'INTEGRITY_FAILURE');
+  const result = val(await env.life.reconcile(sent.intentId));
+  assert.deepEqual([result.outcome, result.evidence, result.intent.submission.hash], ['finalized', 'receipt', sent.hash]);
+  const headers = node.asked('lifecycle', 'eth_getBlockByNumber').map(([tag]) => tag);
+  assert.ok(headers.includes('0x1') && headers.includes('0x4'), 'receipt height and finalized head are both read back');
+  assert.equal(headers.includes('0x2'), false, 'the missing link was never consulted');
+  assert.deepEqual(env.authorized, [[sent.intentId, 'finalized']]); assert.equal(env.sends, 1);
+});
