@@ -76,7 +76,13 @@ function sourceKind(path) {
     return { kind: 'package', name: parts[packageIndex + 1], facade: true };
   }
   if (parts.includes('apps') && parts.includes('web') && parts.includes('src')) return { kind: 'app' };
+  // Every other source of a package (root modules, worker/, scripts/) is production code of that package too.
+  if (packageIndex === 0 && parts.length > 2 && !isPackageTestSource(parts)) return { kind: 'package', name: parts[1], facade: false };
   return undefined;
+}
+/** `parts` is packages/<name>/...: the package's own test directory and test files by name are not production sources. */
+function isPackageTestSource(parts) {
+  return parts[2] === 'test' || parts[2] === 'tests' || /\.(?:test|spec)\.[^.]+$/.test(parts.at(-1));
 }
 async function collectSources(root) {
   const output = [], cssPaths = [], findings = [];
@@ -86,6 +92,8 @@ async function collectSources(root) {
     try { entries = await readdir(dir, { withFileTypes: true }); } catch { unavailable(dir); return; }
     for (const entry of entries) {
       const path = resolve(dir, entry.name);
+      // Installed dependencies (packages/<name>/node_modules, with its .bin links) are not this repository's sources.
+      if (entry.name === 'node_modules' && /^packages\/[^/]+\/node_modules$/.test(posix(relative(root, path)))) continue;
       if (entry.isSymbolicLink()) {
         unavailable(path);
       } else if (entry.isDirectory()) await walk(path);
@@ -480,6 +488,8 @@ export async function inspectImportBoundaries(rootDir = process.cwd()) {
             addFinding(findings, parsed, imported.node, 'APP_IMPORT_OUTSIDE_BOUNDARY', imported.value);
           }
         } else if (kind?.kind === 'package') {
+          // `new URL('../', import.meta.url)` in a package script names the package's own directory, not a module elsewhere.
+          if (imported.dynamic === true && targetRel.replace(/\/$/, '') === `packages/${kind.name}`) continue;
           // Independent of the facade rule below: a public facade does not make an edge allowed.
           if (targetPackage && targetPackage !== kind.name && !isAllowedPackageEdge(kind.name, targetPackage)) {
             addFinding(findings, parsed, imported.node, 'PACKAGE_LAYER_VIOLATION', `${kind.name} -> ${targetPackage}`);

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import test from 'node:test';
 import * as importBoundaries from '../check-import-boundaries.mjs';
 const { inspectImportBoundaries } = importBoundaries;
@@ -619,4 +619,51 @@ test('the layer table has one row per package and keeps the lowest layers closed
     assert.ok(Object.isFrozen(allowed), name);
     assert.ok(allowed.every(target => Object.hasOwn(PACKAGE_LAYERS, target) && target !== name), name);
   }
+});
+
+test('FU-24-1: every non-test source under packages/<name>/ is held to the layer table', async () => {
+  const edge = "export * from '../../storage/index.ts';\n", deep = "export * from '../../../storage/index.ts';\n";
+  const root = await layerFixture({
+    ...facades('schemas', 'storage'),
+    'packages/schemas/extra.ts': "export * from '../storage/index.ts';\n",
+    'packages/schemas/worker/job.worker.ts': edge,
+    'packages/schemas/scripts/tool.mjs': edge,
+    'packages/schemas/lib/deep/util.cjs': "require('../../../storage/index.ts');\n",
+    'packages/schemas/worker/test/inner.ts': deep,
+    'packages/schemas/worker/core.ts': 'export const leak = window.name;\n',
+    // Tests and installed dependencies are not production sources.
+    'packages/schemas/test/a.test.mjs': edge,
+    'packages/schemas/tests/b.mjs': edge,
+    'packages/schemas/c.test.ts': "export * from '../storage/index.ts';\n",
+    'packages/schemas/node_modules/dep/index.js': "require('../../../storage/index.ts');\n",
+  });
+  await mkdir(join(root, 'packages/schemas/node_modules/.bin'), { recursive: true });
+  await symlink(join(root, 'packages/schemas/node_modules/dep/index.js'), join(root, 'packages/schemas/node_modules/.bin/dep'));
+  try {
+    const result = await inspectImportBoundaries(root);
+    assert.deepEqual(result.findings.map(finding => `${relative(root, finding.file).split(sep).join('/')} ${finding.code}`).sort(), [
+      'packages/schemas/extra.ts PACKAGE_LAYER_VIOLATION',
+      'packages/schemas/lib/deep/util.cjs PACKAGE_LAYER_VIOLATION',
+      'packages/schemas/scripts/tool.mjs PACKAGE_LAYER_VIOLATION',
+      'packages/schemas/worker/core.ts CORE_BROWSER_GLOBAL',
+      'packages/schemas/worker/job.worker.ts PACKAGE_LAYER_VIOLATION',
+      'packages/schemas/worker/test/inner.ts PACKAGE_LAYER_VIOLATION',
+    ]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('FU-24-1: a script may name its own package directory by URL, and no other directory', async () => {
+  const url = target => `export const at = new URL('${target}', import.meta.url);\n`;
+  const root = await layerFixture({
+    ...facades('schemas', 'storage'),
+    'packages/schemas/scripts/own.mjs': url('../'),
+    'packages/schemas/scripts/other.mjs': url('../../storage/'),
+    'packages/schemas/scripts/repo.mjs': url('../../../'),
+    'packages/schemas/scripts/all.mjs': url('../../'),
+  });
+  try {
+    const result = await inspectImportBoundaries(root);
+    assert.deepEqual([...new Set(result.findings.map(finding => relative(root, finding.file).split(sep).join('/')))].sort(),
+      ['packages/schemas/scripts/all.mjs', 'packages/schemas/scripts/other.mjs', 'packages/schemas/scripts/repo.mjs']);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
