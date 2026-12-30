@@ -42,6 +42,10 @@ function buildSafeGitEnv() {
   env.GIT_TERMINAL_PROMPT = '0';
   env.GIT_NO_REPLACE_OBJECTS = '1';
   env.GIT_NO_LAZY_FETCH = '1';
+  env.GIT_ALLOW_PROTOCOL = '';
+  env.GIT_SSH_COMMAND = 'false';
+  env.GIT_ASKPASS = '';
+  env.SSH_ASKPASS = '';
   env.GIT_OPTIONAL_LOCKS = '0';
   return env;
 }
@@ -106,7 +110,6 @@ function git(cwd, args) {
     return execFileSync(gitBin, [
       '--no-pager',
       '--no-replace-objects',
-      '--no-lazy-fetch',
       '--no-optional-locks',
       '-c', 'core.fsmonitor=false',
       '-c', `core.hooksPath=${devNull}`,
@@ -218,6 +221,28 @@ function isRegularFileMode(mode) {
   return mode === '100644' || mode === '100755';
 }
 
+function assertNoPromisorConfig(realCwd) {
+  // Runs before any object-accessing git command so even Git < 2.45 (e.g. Ubuntu 24.04 Git 2.43.0,
+  // which ignores GIT_NO_LAZY_FETCH and lacks --no-lazy-fetch) never spawns a lazy-fetch child.
+  const configRaw = git(realCwd, ['config', '--list', '--null', '--includes']);
+  if (configRaw.length > 0 && configRaw[configRaw.length - 1] !== 0) refuse();
+  let start = 0;
+  while (start < configRaw.length) {
+    const end = configRaw.indexOf(0, start);
+    if (end === -1) refuse();
+    let keyEnd = configRaw.indexOf(0x0a, start);
+    if (keyEnd === -1 || keyEnd > end) keyEnd = end;
+    const key = configRaw.subarray(start, keyEnd).toString('utf8').toLowerCase();
+    if (
+      key === 'extensions.partialclone' ||
+      (key.startsWith('remote.') && (key.endsWith('.promisor') || key.endsWith('.partialclonefilter')))
+    ) {
+      refuse();
+    }
+    start = end + 1;
+  }
+}
+
 /** Inspect index objects, not working-tree files; never follow output symlinks. */
 export function checkIndex(cwd, knownSecrets = []) {
   const secrets = parseKnownSecrets(knownSecrets);
@@ -240,6 +265,7 @@ export function checkIndex(cwd, knownSecrets = []) {
     refuse();
   }
   if (repoTop !== realCwd) refuse();
+  assertNoPromisorConfig(realCwd);
 
   const commonDiffFlags = [
     '--cached',
@@ -248,7 +274,8 @@ export function checkIndex(cwd, knownSecrets = []) {
     '--no-ext-diff',
     '--no-textconv',
     '--no-relative',
-    '--default-prefix',
+    '--src-prefix=a/',
+    '--dst-prefix=b/',
     '--ignore-submodules=none',
     '--submodule=short',
     `-O${devNull}`,

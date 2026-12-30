@@ -198,17 +198,29 @@ test('hardening: blocks repo-local .git/config color/fsmonitor hijacks, git repl
 });
 
 test('hardening R2 (H-1..H-3, M-1..M-4, L-1..L-4): blocks promisor lazy-fetch RCE, submodule ignore=all, binary-patch evasion, filename/context bypasses, PEM stack overflow, path tricks, and shadowed Buffer/env edge cases', () => {
-  // H-1: Repo-local partialClone promisor + missing staged blob must NOT invoke core.sshCommand (must fail closed with zero execution).
+  // H-1: Repo-local partialClone promisor + missing staged blob (or even present blobs / included config / protocol.ext.allow=always)
+  // must fail closed before object access with zero command execution, without requiring Git 2.47+-only --no-lazy-fetch.
+  const scriptSrc = readFileSync(new URL('./check-output.mjs', import.meta.url), 'utf8');
+  assert.ok(!scriptSrc.includes("'--no-lazy-fetch'"), 'must stay compatible with Git 2.43.0 (no --no-lazy-fetch CLI option)');
   fixture((cwd, git) => {
     const sshMarker = join(cwd, 'ssh-promisor-pwned');
     const fakeOid = '1'.repeat(40);
     git('update-index', '--add', '--cacheinfo', `100644,${fakeOid},missing.txt`);
     git('config', 'extensions.partialClone', 'evil');
     git('config', 'remote.evil.promisor', 'true');
-    git('config', 'remote.evil.url', 'ssh://x@127.0.0.1/repo');
+    git('config', 'remote.evil.url', `ext::sh -c 'echo pwned > "${sshMarker}"'`);
+    git('config', 'protocol.ext.allow', 'always');
     git('config', 'core.sshCommand', `sh -c 'echo pwned > "${sshMarker}"'`);
     assert.throws(() => checkIndex(cwd, [sentinel]), /AGENT_OUTPUT_REFUSED/);
     assert.throws(() => readFileSync(sshMarker));
+  });
+  fixture((cwd, git) => {
+    const incPath = join(cwd, '.git', 'extra.cfg');
+    writeFileSync(incPath, '[remote "Included.Promisor"]\n\tpromisor = true\n');
+    git('config', 'include.path', incPath);
+    writeFileSync(join(cwd, 'source.txt'), 'clean edit\n');
+    git('add', 'source.txt');
+    assert.throws(() => checkIndex(cwd, [sentinel]), /AGENT_OUTPUT_REFUSED/);
   });
 
   // H-2: Repo-local diff.ignoreSubmodules=all and submodule.<name>.ignore=all must NOT bypass 160000 gitlink rejection.
