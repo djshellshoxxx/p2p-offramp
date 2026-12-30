@@ -632,9 +632,10 @@ test('idle expiry, revision drift, or throwing lease check during onFinalize(tru
     if (oldDocument) Object.defineProperty(globalThis, 'document', oldDocument); else delete globalThis.document;
   }
 
-  // Part 2: Throwing lease.current() and revision bump on the onFinalize(true) check fail closed and lock the decoy.
-  for (const mode of ['throw', 'revision-bump']) {
+  // Part 2: Throwing lease.current(), revision bump, and synchronous AbortSignal abort on the onFinalize(true) check fail closed and lock the decoy.
+  for (const mode of ['throw', 'revision-bump', 'abort']) {
     const s = await setup(t), d = await decoy(s);
+    const ac = new AbortController();
     let decoySid = null, commitDone = false, currentAfterCommit = 0, disposedDecoy = false;
     const origUnlock = s.vault.unlock.bind(s.vault);
     s.vault.unlock = async (...args) => {
@@ -665,6 +666,7 @@ test('idle expiry, revision drift, or throwing lease check during onFinalize(tru
               // by detecting post-guard invocation via a marker set in isCurrent.
               if (triggerInFinalize) {
                 if (mode === 'throw') throw Error('LEASE_CURRENT_BOOM');
+                if (mode === 'abort') { ac.abort(); return cur; }
                 return Object.freeze({ ...cur, revision: cur.revision + 1 });
               }
             }
@@ -705,9 +707,9 @@ test('idle expiry, revision drift, or throwing lease check during onFinalize(tru
       };
     };
     val(await c.enrollDuress(d, consent));
-    const outcome = await c.enterCredential({ purpose: 'decoy', passphrase: DECOY_PASS }, 1);
+    const outcome = await c.enterCredential({ purpose: 'decoy', passphrase: DECOY_PASS }, 1, ac.signal);
     assert.equal(triggerInFinalize, true, `mode=${mode} must fire inside onFinalize(true)`);
-    fail(outcome, mode === 'throw' ? 'LOCKED' : 'CONFLICT');
+    fail(outcome, mode === 'throw' ? 'LOCKED' : mode === 'abort' ? 'CANCELLED' : 'CONFLICT');
     assert.equal(c.inspect().phase, 'locked-error');
     assert.equal(disposedDecoy, true);
     assert.ok(decoySid);

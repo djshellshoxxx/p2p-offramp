@@ -1,7 +1,7 @@
 /** Explicit LOCAL decoy routing, not a hidden credential detector or spending credential. */
 import { decodeBase64url, parseStrictJsonBytes, MAX_VAULT_PROFILES, type CoreErrorCode, type CoreResult, type VaultSession } from '../../schemas/index.ts';
 import { Preferences, consentOf, requireVault, type LocalVault, type LocalWrite } from './preferences.ts';
-import { codeOf, data, failed, integer, list, LocalGate, ok, passphrase, profileId, sessionData, stop, unwrap } from './shared.ts';
+import { aborted, codeOf, data, failed, integer, list, LocalGate, ok, passphrase, profileId, sessionData, stop, unwrap } from './shared.ts';
 
 const DECOY_ID = '59d00000000000000000000000000001', POLICY_ID = '59d00000000000000000000000000002';
 const DECOY_FORMAT = 'p2p-offramp-local-decoy', POLICY_FORMAT = 'p2p-offramp-local-duress';
@@ -157,13 +157,18 @@ export function createDuressController(input: DuressControllerOptions): CoreResu
               const finalDecoy = decoy, finalSession = opened;
               opened = undefined;
               job.onFinalize(committedOk => {
+                const isCancelled = (): boolean => {
+                  try { return aborted(job.signal); } catch { return true; }
+                };
+                const cancelledBefore = isCancelled();
                 let live: VaultSession | null = null;
-                if (committedOk && !gate.isClosed && phase === 'switching'
+                if (committedOk && !gate.isClosed && !cancelledBefore && phase === 'switching'
                   && openingPrefs === finalDecoy && openingSession === finalSession) {
                   try { live = finalDecoy.current(); } catch { /* Roll back below. */ }
                 }
+                const cancelledAfter = cancelledBefore || isCancelled();
                 if (committedOk && live !== null && live.revision === finalSession.revision
-                  && !gate.isClosed && phase === 'switching'
+                  && !gate.isClosed && !cancelledAfter && phase === 'switching'
                   && openingPrefs === finalDecoy && openingSession === finalSession) {
                   prefs = finalDecoy; decoySession = finalSession;
                   openingPrefs = undefined; openingSession = undefined;
@@ -176,7 +181,14 @@ export function createDuressController(input: DuressControllerOptions): CoreResu
                 try { vault.lock(finalSession.sessionId); } catch { /* Owned handle is never published. */ }
                 if (!gate.isClosed) { phase = 'locked-error'; hidden = true; }
                 if (committedOk) {
-                  return stop(gate.isClosed || live === null ? 'LOCKED' : live.revision !== finalSession.revision ? 'CONFLICT' : 'CANCELLED');
+                  return stop(
+                    gate.isClosed ? 'LOCKED'
+                      : cancelledBefore ? 'CANCELLED'
+                      : live === null ? 'LOCKED'
+                      : cancelledAfter ? 'CANCELLED'
+                      : live.revision !== finalSession.revision ? 'CONFLICT'
+                      : 'CANCELLED',
+                  );
                 }
               });
               return Object.freeze({ mode: 'decoy-session', profileId: decoyId, readOnly: true, demo: true, walletAuthority: false, notificationsHidden: true });
