@@ -65,6 +65,10 @@ const nativePromiseProto = Promise.prototype;
 const promiseThen = Promise.prototype.then;
 const NativeAbortController = AbortController;
 const NativeAbortSignal = AbortSignal;
+const nativeAbortSignalProto = AbortSignal.prototype;
+const nativeEventTargetProto = EventTarget.prototype;
+const nativeObjectProto = Object.prototype;
+const nativeGetOwnPropertySymbols = Object.getOwnPropertySymbols;
 const abortControllerAbort = AbortController.prototype.abort;
 const abortControllerSignal = nativeGetOwnPropertyDescriptor(AbortController.prototype, 'signal')!.get!;
 const abortSignalAborted = nativeGetOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
@@ -76,6 +80,62 @@ const eventTargetRemoveEventListener = EventTarget.prototype.removeEventListener
 const nativeSort = Array.prototype.sort;
 const nativeBigIntToString = BigInt.prototype.toString;
 const nativePadStart = String.prototype.padStart;
+
+// On Node 24.15–24.19, AbortSignal stores state via internal Symbols so AbortSignal.any([proxy])
+// and the aborted getter accept Proxy(AbortSignal). Using getBuiltinModule avoids any static node:*
+// import (preserving browser/AST boundary rules) while giving exact V8 isProxy/isPromise brand checks.
+const nodeUtilTypes: Readonly<{
+  readonly isProxy: ((value: unknown) => boolean) | undefined;
+  readonly isPromise: ((value: unknown) => boolean) | undefined;
+}> | undefined = (() => {
+  try {
+    const ownData = (target: unknown, key: string): unknown => {
+      if (typeof target !== 'object' || target === null) return undefined;
+      const desc = nativeGetOwnPropertyDescriptor(target, key);
+      return desc && nativeHasOwn(desc, 'value') ? desc.value : undefined;
+    };
+    const proc = (globalThis as { process?: unknown }).process;
+    const getBuiltin = ownData(proc, 'getBuiltinModule');
+    if (typeof getBuiltin !== 'function') return undefined;
+    const mod = nativeApply(getBuiltin, proc, ['node:util']);
+    const types = ownData(mod, 'types');
+    const isProxy = ownData(types, 'isProxy');
+    const isPromise = ownData(types, 'isPromise');
+    return nativeFreeze({
+      isProxy: typeof isProxy === 'function'
+        ? (v: unknown) => nativeApply(isProxy as (x: unknown) => boolean, types, [v]) === true
+        : undefined,
+      isPromise: typeof isPromise === 'function'
+        ? (v: unknown) => nativeApply(isPromise as (x: unknown) => boolean, types, [v]) === true
+        : undefined,
+    });
+  } catch {
+    return undefined;
+  }
+})();
+const nativeIsProxy = nodeUtilTypes?.isProxy;
+const nativeIsPromise = nodeUtilTypes?.isPromise;
+
+function hasProxyPrototype(target: object, maxHops = 8): boolean {
+  if (!nativeIsProxy) return false;
+  let current: object | null = target;
+  let hops = 0;
+  while (current !== null) {
+    if (hops++ > maxHops || nativeIsProxy(current)) return true;
+    current = nativeGetPrototypeOf(current);
+  }
+  return false;
+}
+
+function inheritsFromPromiseProto(target: object, maxHops = 8): boolean {
+  let current: object | null = nativeGetPrototypeOf(target);
+  let hops = 0;
+  while (current !== null && hops++ < maxHops) {
+    if (current === nativePromiseProto) return true;
+    current = nativeGetPrototypeOf(current);
+  }
+  return false;
+}
 
 const ownedSafePromises = new NativeWeakSet<object>();
 
@@ -187,20 +247,35 @@ function adoptPromise(raw: unknown): SafePromise<BoxedValue> {
   }
   return new SafePromise<BoxedValue>((resolve, reject) => {
     try {
-      if (
-        raw !== null &&
-        (typeof raw === 'object' || typeof raw === 'function') &&
-        nativeGetPrototypeOf(raw) === nativePromiseProto &&
-        nativeGetOwnPropertyDescriptor(raw, 'then') === undefined
-      ) {
-        void (async () => {
-          try {
-            resolve(boxValue(await raw));
-          } catch (error) {
-            reject(error);
-          }
-        })();
-        return;
+      if (raw !== null && (typeof raw === 'object' || typeof raw === 'function')) {
+        if (hasProxyPrototype(raw)) {
+          resolve(boxValue(raw));
+          return;
+        }
+        const proto = nativeGetPrototypeOf(raw);
+        const isPlainNativePromise =
+          proto === nativePromiseProto &&
+          nativeGetOwnPropertyDescriptor(raw, 'then') === undefined &&
+          nativeGetOwnPropertyDescriptor(raw, 'constructor') === undefined &&
+          (nativeIsPromise === undefined || nativeIsPromise(raw));
+        if (isPlainNativePromise) {
+          void (async () => {
+            try {
+              resolve(boxValue(await raw));
+            } catch (error) {
+              reject(error);
+            }
+          })();
+          return;
+        }
+        const isPromiseSubclass =
+          nativeIsPromise !== undefined
+            ? nativeIsPromise(raw)
+            : inheritsFromPromiseProto(raw);
+        if (isPromiseSubclass) {
+          nativeApply(promiseThen, raw, [(value: unknown) => resolve(boxValue(value)), reject]);
+          return;
+        }
       }
       resolve(boxValue(raw));
     } catch (error) {
@@ -236,6 +311,25 @@ function raceTwo<T>(first: SafePromise<T>, second: SafePromise<T>): SafePromise<
 
 function isGenuineAbortSignal(signal: unknown): boolean {
   if (typeof signal !== 'object' || signal === null) return false;
+  try {
+    if (nativeIsProxy) {
+      if (hasProxyPrototype(signal)) return false;
+    }
+    if (nativeGetPrototypeOf(signal) !== nativeAbortSignalProto) return false;
+    if (nativeGetPrototypeOf(nativeAbortSignalProto) !== nativeEventTargetProto) return false;
+    if (nativeGetPrototypeOf(nativeEventTargetProto) !== nativeObjectProto) return false;
+    if (nativeIsProxy) {
+      const symbols = nativeGetOwnPropertySymbols(signal);
+      for (let i = 0; i < symbols.length; i++) {
+        const desc = nativeGetOwnPropertyDescriptor(signal, symbols[i]!);
+        if (!desc || !nativeHasOwn(desc, 'value')) return false;
+        const val: unknown = desc.value;
+        if ((typeof val === 'object' && val !== null || typeof val === 'function') && hasProxyPrototype(val)) return false;
+      }
+    }
+  } catch {
+    return false;
+  }
   if (abortSignalAny !== undefined) {
     const iterable = nativeCreate(null) as Record<PropertyKey, unknown>;
     iterable[nativeSymbolIterator] = () => {

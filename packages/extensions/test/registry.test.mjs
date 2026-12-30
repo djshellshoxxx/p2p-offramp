@@ -791,6 +791,82 @@ test('R2-H1/R2-M1/R2-M2: forged SafePromise, Symbol.hasInstance hijack, unfrozen
   assert.equal(unhandled.length, 0, `unexpected unhandled rejections: ${unhandled.map(String).join(', ')}`);
 });
 
+test('PR #354 P2: genuine Promise subclasses are awaited during dispose() and initialize(), and proxied AbortSignal fails with zero Proxy traps', async () => {
+  class DeferredPromise extends Promise {}
+  class ChildDeferredPromise extends DeferredPromise {}
 
+  // 1. Deferred Promise subclass returned by dispose() MUST hold disposeAll() until cleanup completes.
+  let releaseDispose;
+  let cleanupFinished = false;
+  const fDispose = fixture({
+    instance: {
+      dispose() {
+        return new ChildDeferredPromise(resolve => {
+          releaseDispose = () => { cleanupFinished = true; resolve(); };
+        });
+      },
+    },
+  });
+  val(await fDispose.managed.initialize(fDispose.context, signal()));
+  let drained = false;
+  const drainPromise = fDispose.registry.disposeAll().then(() => { drained = true; });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(drained, false, 'disposeAll must await genuine Promise subclass cleanup');
+  assert.equal(cleanupFinished, false);
+  releaseDispose();
+  await drainPromise;
+  assert.equal(drained, true);
+  assert.equal(cleanupFinished, true);
 
+  // 2. Rejected Promise subclass from dispose() emits zero unhandledRejection and still drains.
+  const unhandled = [];
+  const onUnhandled = reason => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  const fRejSub = fixture({
+    instance: {
+      dispose() {
+        return new DeferredPromise((_res, rej) => queueMicrotask(() => rej(new Error('SUBCLASS_DISPOSE_FAIL'))));
+      },
+    },
+  });
+  val(await fRejSub.managed.initialize(fRejSub.context, signal()));
+  await fRejSub.registry.disposeAll();
+  await new Promise(r => setTimeout(r, 15));
+  process.off('unhandledRejection', onUnhandled);
+  assert.equal(unhandled.length, 0);
 
+  // 3. Genuine Promise subclass returned by initialize() is awaited and succeeds; fake Object.create(DeferredPromise.prototype) never invokes .then().
+  const fInitSub = fixture({
+    instance: {
+      initialize() {
+        return new DeferredPromise(resolve => queueMicrotask(() => resolve(ok(undefined))));
+      },
+    },
+  });
+  val(await fInitSub.managed.initialize(fInitSub.context, signal()));
+  await fInitSub.registry.disposeAll();
+
+  let fakeSubThenCalls = 0;
+  const fakeSub = Object.assign(Object.create(DeferredPromise.prototype), {
+    then(res) { fakeSubThenCalls++; res(ok(undefined)); },
+  });
+  const fFakeSub = fixture({ instance: { initialize() { return fakeSub; } } });
+  bad(await fFakeSub.managed.initialize(fFakeSub.context, signal()), 'UNAVAILABLE');
+  assert.equal(fakeSubThenCalls, 0);
+  await fFakeSub.registry.disposeAll();
+
+  // 4. Proxy(AbortSignal) with trap counters must be rejected with INVALID_INPUT and zero Proxy traps across Node 24.x.
+  const fSig = fixture();
+  const realAc = new AbortController();
+  let proxyTrapHits = 0;
+  const trappedProxySignal = new Proxy(realAc.signal, {
+    get(target, prop, receiver) { proxyTrapHits++; return Reflect.get(target, prop, receiver); },
+    getOwnPropertyDescriptor(target, prop) { proxyTrapHits++; return Reflect.getOwnPropertyDescriptor(target, prop); },
+    getPrototypeOf(target) { proxyTrapHits++; return Reflect.getPrototypeOf(target); },
+    ownKeys(target) { proxyTrapHits++; return Reflect.ownKeys(target); },
+  });
+  bad(await fSig.managed.initialize(fSig.context, trappedProxySignal), 'INVALID_INPUT');
+  assert.equal(proxyTrapHits, 0, 'proxied AbortSignal must be rejected without invoking any Proxy trap');
+  await fSig.registry.disposeAll();
+});
