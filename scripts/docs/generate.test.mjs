@@ -385,5 +385,13 @@ test('generator refuses world-writable node by default and permits owned RUNNER_
   assert.equal(allowedCi.status, 0, allowedCi.stderr);
 });
 
-
-
+test('generator enables SUPPORTS_DIR_FD on POSIX systems supporting open/lstat/rename/unlink dir_fd (PR #353 P2)', () => {
+  if (process.platform === 'win32') return;
+  const probe = spawnSync(resolveTool('python'), [
+    '-c',
+    "import os, sys; sys.path.insert(0, 'scripts/docs'); import generate; " +
+    "expected = (hasattr(os, 'O_DIRECTORY') and hasattr(os, 'O_NOFOLLOW') and {os.open, os.lstat, os.rename, os.unlink}.issubset(os.supports_dir_fd)); " +
+    "assert generate.SUPPORTS_DIR_FD == expected, f'SUPPORTS_DIR_FD={generate.SUPPORTS_DIR_FD} expected={expected}'",
+  ], { cwd: repo, env: isolated, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(probe.status, 0, probe.stderr || probe.stdout);
+});

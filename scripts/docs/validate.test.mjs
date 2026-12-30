@@ -773,4 +773,30 @@ test('inspectDocs rejects symlinked roots, hostile GIT_* env vars, git replace s
   assert.equal(JSON.parse(extraArg.stdout).code, 'DOCS_STALE');
 });
 
-
+test('copy-source distinguishes statement blocks from object literals when rescanning regex literals (PR #353 P2)', async () => {
+  const realCopy = await readFile(resolve(root, 'apps/web/src/ui/locale/en.ts'), 'utf8');
+  const expected = claimCopyTextsFromSource(Buffer.from(realCopy));
+  const acceptedPostambles = [
+    '\nif (true) {} /\'/.test("text");\n',
+    '\nwhile (false) {} /\'/.test("text");\n',
+    '\ntry {} catch (e) {} /"/.test(\'text\');\n',
+    '\nswitch (0) { case 0: {} /\'/.test("text"); break; }\n',
+    '\nfunction helper() {} /\'/.test("text");\n',
+    '\n{ const x = 1; } /\'/.test("text");\n',
+    '\nconst f = () => {}\n/\'/.test("text");\n',
+    '\nconst ratio = { a: 1 } / 2;\n',
+    '\nconst grouped = ({ a: 1 } / 2);\n',
+  ];
+  for (const suffix of acceptedPostambles) {
+    assert.deepEqual(claimCopyTextsFromSource(Buffer.from(realCopy + suffix)), expected, `failed for suffix: ${suffix.trim()}`);
+  }
+  const rejectedPostambles = [
+    '\nif (true) {} /\'/.test("text"); const definitions = {};\n',
+    '\nfunction helper() {} const definitions = {};\n',
+    '\nconst f = () => {}, definitions = {};\n',
+    '\nconst ratio = { a: 1 } / 2; let definitions = {};\n',
+  ];
+  for (const suffix of rejectedPostambles) {
+    assert.throws(() => claimCopyTextsFromSource(Buffer.from(realCopy + suffix)), { message: 'DOCS_STALE' }, `should reject: ${suffix.trim()}`);
+  }
+});

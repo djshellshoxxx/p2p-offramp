@@ -77,6 +77,72 @@ function tokenEndsExpression(kind) {
   );
 }
 
+function isExprBracePrefix(prevToken, top, hasPrecedingLineBreak) {
+  switch (prevToken) {
+    case K.OpenParenToken:
+      return top === 'paren';
+    case K.OpenBracketToken:
+    case K.TemplateHead:
+    case K.TemplateMiddle:
+    case K.EqualsToken:
+    case K.PlusEqualsToken:
+    case K.MinusEqualsToken:
+    case K.AsteriskEqualsToken:
+    case K.AsteriskAsteriskEqualsToken:
+    case K.SlashEqualsToken:
+    case K.PercentEqualsToken:
+    case K.LessThanLessThanEqualsToken:
+    case K.GreaterThanGreaterThanEqualsToken:
+    case K.GreaterThanGreaterThanGreaterThanEqualsToken:
+    case K.AmpersandEqualsToken:
+    case K.BarEqualsToken:
+    case K.CaretEqualsToken:
+    case K.BarBarEqualsToken:
+    case K.AmpersandAmpersandEqualsToken:
+    case K.QuestionQuestionEqualsToken:
+    case K.QuestionToken:
+    case K.AwaitKeyword:
+    case K.DotDotDotToken:
+    case K.PlusToken:
+    case K.MinusToken:
+    case K.AsteriskToken:
+    case K.SlashToken:
+    case K.PercentToken:
+    case K.AsteriskAsteriskToken:
+    case K.AmpersandAmpersandToken:
+    case K.BarBarToken:
+    case K.QuestionQuestionToken:
+    case K.EqualsEqualsToken:
+    case K.ExclamationEqualsToken:
+    case K.EqualsEqualsEqualsToken:
+    case K.ExclamationEqualsEqualsToken:
+    case K.LessThanToken:
+    case K.LessThanEqualsToken:
+    case K.GreaterThanToken:
+    case K.GreaterThanEqualsToken:
+    case K.AmpersandToken:
+    case K.BarToken:
+    case K.CaretToken:
+    case K.TildeToken:
+    case K.ExclamationToken:
+    case K.TypeOfKeyword:
+    case K.VoidKeyword:
+    case K.DeleteKeyword:
+    case K.InKeyword:
+    case K.InstanceOfKeyword:
+      return true;
+    case K.ReturnKeyword:
+    case K.ThrowKeyword:
+    case K.YieldKeyword:
+      return !hasPrecedingLineBreak;
+    case K.CommaToken:
+    case K.ColonToken:
+      return top === 'expr-brace' || top === 'paren' || top === 'bracket' || top === 'tmpl';
+    default:
+      return false;
+  }
+}
+
 export function claimCopyTextsFromSource(bytes) {
   const owned = copySourceBytes(bytes);
   let source;
@@ -249,7 +315,8 @@ export function claimCopyTextsFromSource(bytes) {
         expectBinding = false;
         stack.push('decl-brace');
       } else {
-        stack.push('brace');
+        const top = stack.length > 0 ? stack[stack.length - 1] : undefined;
+        stack.push(isExprBracePrefix(prevToken, top, scanner.hasPrecedingLineBreak()) ? 'expr-brace' : 'block');
       }
       prevToken = token;
       prevCanEndExpr = false;
@@ -268,7 +335,7 @@ export function claimCopyTextsFromSource(bytes) {
     }
     if (token === K.OpenParenToken) {
       if (stack.length === 0) expectBinding = false;
-      const isStmtHeader = prevToken === K.IfKeyword || prevToken === K.WhileKeyword || prevToken === K.ForKeyword || prevToken === K.WithKeyword;
+      const isStmtHeader = prevToken === K.IfKeyword || prevToken === K.WhileKeyword || prevToken === K.ForKeyword || prevToken === K.WithKeyword || prevToken === K.SwitchKeyword || prevToken === K.CatchKeyword;
       stack.push(isStmtHeader ? 'stmt-paren' : 'paren');
       prevToken = token;
       prevCanEndExpr = false;
@@ -292,8 +359,10 @@ export function claimCopyTextsFromSource(bytes) {
         } else {
           prevCanEndExpr = true;
         }
-      } else if (top === 'brace' || top === 'decl-brace') {
+      } else if (top === 'expr-brace' || top === 'decl-brace') {
         prevCanEndExpr = true;
+      } else if (top === 'block') {
+        prevCanEndExpr = false;
       } else {
         return refuse();
       }

@@ -22,9 +22,10 @@ FORBIDDEN_HOST_CHARS_RE = re.compile(r'[\x00-\x20\x7f-\x9f #%/:<>?@\[\\\]^|`{}]'
 SUPPORTS_DIR_FD = (
     os.name != 'nt'
     and hasattr(os, 'O_DIRECTORY')
+    and hasattr(os, 'O_NOFOLLOW')
     and os.open in os.supports_dir_fd
     and os.lstat in os.supports_dir_fd
-    and os.replace in os.supports_dir_fd
+    and (os.replace in os.supports_dir_fd or os.rename in os.supports_dir_fd)
     and os.unlink in os.supports_dir_fd
 )
 
@@ -640,146 +641,150 @@ def write_atomic_records(records):
                 pass
 
 
-# Records bind immutable source bytes; the validator reports later working-tree drift as stale.
-parser = argparse.ArgumentParser(description='Generate unapproved documentation records bound to a main commit.', allow_abbrev=False)
-parser.add_argument('--allow-local', action='store_true', help='skip main ancestry checks for local fixtures only')
-parser.add_argument('commit', nargs='?', default='HEAD', help='source revision (default: HEAD)')
-args = parser.parse_args()
+def main():
+    global GIT_ENV, NODE_ENV, GIT_BIN, NODE_BIN, ROOT_IDENTITY
+    # Records bind immutable source bytes; the validator reports later working-tree drift as stale.
+    parser = argparse.ArgumentParser(description='Generate unapproved documentation records bound to a main commit.', allow_abbrev=False)
+    parser.add_argument('--allow-local', action='store_true', help='skip main ancestry checks for local fixtures only')
+    parser.add_argument('commit', nargs='?', default='HEAD', help='source revision (default: HEAD)')
+    args = parser.parse_args()
 
-try:
-    _root_st = os.lstat(root)
-except OSError:
-    refuse('MAIN_ANCESTRY_UNAVAILABLE', 'repository root unavailable')
-if stat.S_ISLNK(_root_st.st_mode) or not stat.S_ISDIR(_root_st.st_mode):
-    refuse('MAIN_ANCESTRY_UNAVAILABLE', 'repository root is not a real directory')
-ROOT_IDENTITY = (_root_st.st_dev, _root_st.st_ino)
-
-GIT_ENV = safe_git_env()
-NODE_ENV = safe_node_env()
-GIT_BIN = resolve_tool('git', GIT_ENV)
-NODE_BIN = resolve_tool('node', NODE_ENV)
-
-require_repo_toplevel()
-baseline = git_output('INVALID_COMMIT', 'rev-parse', '--verify', '--end-of-options', f'{args.commit}^{{commit}}')
-if not re.fullmatch(r'[0-9a-f]{40}', baseline):
-    refuse('INVALID_COMMIT', 'source revision must resolve to one commit')
-if args.allow_local:
-    print(f'warning: --allow-local skips the {MAIN_REF} ancestry check; use it only for fixtures', file=sys.stderr)
-else:
-    require_main_ancestor(baseline)
-
-data = [
-    ('vault-at-rest', 'vault', 'Selected local records use authenticated encryption at rest.', 'packages/storage/src/vault-crypto.ts', 'packages/storage/test/vault-crypto.test.mjs', ['Unlocked origin, weak passphrases, backups and OS compromise remain risks.']),
-    ('message-content', 'messaging', 'Local test messaging encrypts selected message content.', 'packages/nostr-crypto/src/nip44.ts', 'packages/nostr-crypto/test/nip44.test.mjs', ['Relay metadata and recipient copies remain visible; no forward secrecy claim.']),
-    ('selected-route', 'routing', 'Only explicitly verified selected channels may show private routing.', 'packages/transport/src/policy.ts', 'packages/transport/test/policy.test.mjs', ['Wallet routing, DNS, OS, extensions and timing correlation remain separate.']),
-]
-claims = []
-evidence = []
-for cid, cap, copy, src, test, ex in data:
-    claims.append(dict(version=1, id=cid, capability=cap, exactCopy=copy, preconditions=['Matching current configuration and maintained scope review required.'], exclusions=ex, evidencePaths=[src, test], status='proposed', reviewedAt=None))
-    for path in [src, test]:
-        committed = git_bytes('INVALID_COMMIT', 'cat-file', 'blob', f'{baseline}:{path}')
-        evidence.append(dict(path=path, sha256=sha(committed)))
-for cid, cap, copy, ex in [
-    ('stealth-local', 'stealth', 'Local stealth reduces casual discovery only.', 'No protection against OS, origin or forensic inspection.'),
-    ('location-scope', 'location', 'Location privacy is unsupported without a separately reviewed route.', 'DNS, wallet, OS and timing correlation remain outside this scope.'),
-    ('logical-removal', 'deletion', 'Selected local records can be logically removed.', 'Backups, other profiles, browser remnants and physical erasure remain outside scope.'),
-]:
-    claims.append(dict(version=1, id=cid, capability=cap, exactCopy=copy, preconditions=['No approved runtime claim.'], exclusions=[ex], evidencePaths=[], status='unsupported', reviewedAt=None))
-
-copy_path = 'apps/web/src/ui/locale/en.ts'
-# Derive strings from the same immutable bytes as copySource, without executing historical source.
-copy_bytes = git_bytes('INVALID_COMMIT', 'cat-file', 'blob', f'{baseline}:{copy_path}')
-try:
-    copy_proc = subprocess.run(
-        [
-            NODE_BIN,
-            '--import', './scripts/test-support/register-tsx.mjs',
-            '--input-type=module',
-            '-e',
-            "import{readFileSync}from'node:fs';import{claimCopyTextsFromSource}from'./scripts/docs/copy-source.mjs';import{CLAIM_COPY_BINDINGS}from'./packages/claims/index.ts';const texts=claimCopyTextsFromSource(readFileSync(0));console.log(JSON.stringify(Object.entries(CLAIM_COPY_BINDINGS).map(([key,claimId])=>({key,claimId,text:texts[key]}))))",
-        ],
-        cwd=root,
-        env=NODE_ENV,
-        input=copy_bytes,
-        capture_output=True,
-        timeout=30,
-    )
-except (OSError, subprocess.TimeoutExpired):
-    refuse('COPY_EXTRACT_FAILED', 'could not run node copy extractor')
-if copy_proc.returncode != 0:
-    refuse('COPY_EXTRACT_FAILED', 'copy extractor refused committed catalog bytes')
-try:
-    copy_rows = json.loads(copy_proc.stdout.decode('utf-8'))
-except (UnicodeDecodeError, json.JSONDecodeError):
-    refuse('COPY_EXTRACT_FAILED', 'invalid copy extractor output')
-
-reg = dict(
-    version=1,
-    sourceCommit=baseline,
-    reviewers=[],
-    approvedRelease=None,
-    claims=claims,
-    evidence=evidence,
-    copySource=dict(path=copy_path, sha256=sha(copy_bytes)),
-    copyKeys=[dict(key=row['key'], claimId=row['claimId'], sourceTextSha256=sha(row['text'].encode('utf-8'))) for row in copy_rows],
-)
-
-# Pages are maintained by hand; the generator binds their current bytes and never rewrites them.
-page_names = ['Home', 'Getting-Started', 'Privacy-and-Recovery', 'Wallet-and-QR-Safety', 'Architecture-and-Development', 'Codespaces-Test-Lab', 'Security-and-Release']
-docs = []
-reports = []
-for name in page_names:
-    path = f'docs/wiki-source/{name}.md'
-    page_bytes = read_regular_file(path, MAX_PAGE_BYTES, 'INVALID_DOCUMENT')
     try:
-        text = page_bytes.decode('utf-8')
-    except UnicodeDecodeError:
-        refuse('INVALID_DOCUMENT', f'invalid UTF-8 in {path}')
-    normalized = normalize_newlines(text)
-    if has_disallowed_markdown(normalized) or FORBIDDEN_CLAIM_RE.search(normalized):
-        refuse('INVALID_DOCUMENT', f'disallowed markdown or claim syntax in {path}')
-    docs.append(dict(
-        locale='en',
-        topic=name,
-        sourcePath=path,
-        sha256=sha(page_bytes),
-        implementedCapabilities={'Getting-Started': ['vault'], 'Privacy-and-Recovery': ['vault', 'messaging', 'routing'], 'Architecture-and-Development': ['vault', 'messaging', 'routing']}.get(name, []),
-        lastVerifiedRelease=None,
-    ))
-    for target in doc_link_targets(text):
-        if len(reports) >= MAX_LINKS_TOTAL:
-            refuse('INVALID_LINK', 'global link bound exceeded')
-        if target.startswith('https://'):
-            validate_https_target(target)
-            reports.append(dict(source=path, target=target, status='remote-unverified'))
-            continue
-        target_rel, anchor = resolve_local_target(path, target)
-        target_bytes = read_regular_file(target_rel, MAX_FILE_BYTES, 'INVALID_LINK')
+        _root_st = os.lstat(root)
+    except OSError:
+        refuse('MAIN_ANCESTRY_UNAVAILABLE', 'repository root unavailable')
+    if stat.S_ISLNK(_root_st.st_mode) or not stat.S_ISDIR(_root_st.st_mode):
+        refuse('MAIN_ANCESTRY_UNAVAILABLE', 'repository root is not a real directory')
+    ROOT_IDENTITY = (_root_st.st_dev, _root_st.st_ino)
+
+    GIT_ENV = safe_git_env()
+    NODE_ENV = safe_node_env()
+    GIT_BIN = resolve_tool('git', GIT_ENV)
+    NODE_BIN = resolve_tool('node', NODE_ENV)
+
+    require_repo_toplevel()
+    baseline = git_output('INVALID_COMMIT', 'rev-parse', '--verify', '--end-of-options', f'{args.commit}^{{commit}}')
+    if not re.fullmatch(r'[0-9a-f]{40}', baseline):
+        refuse('INVALID_COMMIT', 'source revision must resolve to one commit')
+    if args.allow_local:
+        print(f'warning: --allow-local skips the {MAIN_REF} ancestry check; use it only for fixtures', file=sys.stderr)
+    else:
+        require_main_ancestor(baseline)
+
+    data = [
+        ('vault-at-rest', 'vault', 'Selected local records use authenticated encryption at rest.', 'packages/storage/src/vault-crypto.ts', 'packages/storage/test/vault-crypto.test.mjs', ['Unlocked origin, weak passphrases, backups and OS compromise remain risks.']),
+        ('message-content', 'messaging', 'Local test messaging encrypts selected message content.', 'packages/nostr-crypto/src/nip44.ts', 'packages/nostr-crypto/test/nip44.test.mjs', ['Relay metadata and recipient copies remain visible; no forward secrecy claim.']),
+        ('selected-route', 'routing', 'Only explicitly verified selected channels may show private routing.', 'packages/transport/src/policy.ts', 'packages/transport/test/policy.test.mjs', ['Wallet routing, DNS, OS, extensions and timing correlation remain separate.']),
+    ]
+    claims = []
+    evidence = []
+    for cid, cap, copy, src, test, ex in data:
+        claims.append(dict(version=1, id=cid, capability=cap, exactCopy=copy, preconditions=['Matching current configuration and maintained scope review required.'], exclusions=ex, evidencePaths=[src, test], status='proposed', reviewedAt=None))
+        for path in [src, test]:
+            committed = git_bytes('INVALID_COMMIT', 'cat-file', 'blob', f'{baseline}:{path}')
+            evidence.append(dict(path=path, sha256=sha(committed)))
+    for cid, cap, copy, ex in [
+        ('stealth-local', 'stealth', 'Local stealth reduces casual discovery only.', 'No protection against OS, origin or forensic inspection.'),
+        ('location-scope', 'location', 'Location privacy is unsupported without a separately reviewed route.', 'DNS, wallet, OS and timing correlation remain outside this scope.'),
+        ('logical-removal', 'deletion', 'Selected local records can be logically removed.', 'Backups, other profiles, browser remnants and physical erasure remain outside scope.'),
+    ]:
+        claims.append(dict(version=1, id=cid, capability=cap, exactCopy=copy, preconditions=['No approved runtime claim.'], exclusions=[ex], evidencePaths=[], status='unsupported', reviewedAt=None))
+
+    copy_path = 'apps/web/src/ui/locale/en.ts'
+    # Derive strings from the same immutable bytes as copySource, without executing historical source.
+    copy_bytes = git_bytes('INVALID_COMMIT', 'cat-file', 'blob', f'{baseline}:{copy_path}')
+    try:
+        copy_proc = subprocess.run(
+            [
+                NODE_BIN,
+                '--import', './scripts/test-support/register-tsx.mjs',
+                '--input-type=module',
+                '-e',
+                "import{readFileSync}from'node:fs';import{claimCopyTextsFromSource}from'./scripts/docs/copy-source.mjs';import{CLAIM_COPY_BINDINGS}from'./packages/claims/index.ts';const texts=claimCopyTextsFromSource(readFileSync(0));console.log(JSON.stringify(Object.entries(CLAIM_COPY_BINDINGS).map(([key,claimId])=>({key,claimId,text:texts[key]}))))",
+            ],
+            cwd=root,
+            env=NODE_ENV,
+            input=copy_bytes,
+            capture_output=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        refuse('COPY_EXTRACT_FAILED', 'could not run node copy extractor')
+    if copy_proc.returncode != 0:
+        refuse('COPY_EXTRACT_FAILED', 'copy extractor refused committed catalog bytes')
+    try:
+        copy_rows = json.loads(copy_proc.stdout.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        refuse('COPY_EXTRACT_FAILED', 'invalid copy extractor output')
+
+    reg = dict(
+        version=1,
+        sourceCommit=baseline,
+        reviewers=[],
+        approvedRelease=None,
+        claims=claims,
+        evidence=evidence,
+        copySource=dict(path=copy_path, sha256=sha(copy_bytes)),
+        copyKeys=[dict(key=row['key'], claimId=row['claimId'], sourceTextSha256=sha(row['text'].encode('utf-8'))) for row in copy_rows],
+    )
+
+    # Pages are maintained by hand; the generator binds their current bytes and never rewrites them.
+    page_names = ['Home', 'Getting-Started', 'Privacy-and-Recovery', 'Wallet-and-QR-Safety', 'Architecture-and-Development', 'Codespaces-Test-Lab', 'Security-and-Release']
+    docs = []
+    reports = []
+    for name in page_names:
+        path = f'docs/wiki-source/{name}.md'
+        page_bytes = read_regular_file(path, MAX_PAGE_BYTES, 'INVALID_DOCUMENT')
         try:
-            target_text = target_bytes.decode('utf-8')
+            text = page_bytes.decode('utf-8')
         except UnicodeDecodeError:
-            refuse('INVALID_LINK', f'invalid UTF-8 in link target {target_rel}')
-        if anchor and not any(HEADING_RE.match(line) and heading_slug(line) == anchor for line in normalize_newlines(target_text).split('\n')):
-            refuse('INVALID_LINK', f'missing heading anchor #{anchor} in {target_rel}')
-        reports.append(dict(source=path, target=target, status='local-valid', sha256=sha(target_bytes)))
+            refuse('INVALID_DOCUMENT', f'invalid UTF-8 in {path}')
+        normalized = normalize_newlines(text)
+        if has_disallowed_markdown(normalized) or FORBIDDEN_CLAIM_RE.search(normalized):
+            refuse('INVALID_DOCUMENT', f'disallowed markdown or claim syntax in {path}')
+        docs.append(dict(
+            locale='en',
+            topic=name,
+            sourcePath=path,
+            sha256=sha(page_bytes),
+            implementedCapabilities={'Getting-Started': ['vault'], 'Privacy-and-Recovery': ['vault', 'messaging', 'routing'], 'Architecture-and-Development': ['vault', 'messaging', 'routing']}.get(name, []),
+            lastVerifiedRelease=None,
+        ))
+        for target in doc_link_targets(text):
+            if len(reports) >= MAX_LINKS_TOTAL:
+                refuse('INVALID_LINK', 'global link bound exceeded')
+            if target.startswith('https://'):
+                validate_https_target(target)
+                reports.append(dict(source=path, target=target, status='remote-unverified'))
+                continue
+            target_rel, anchor = resolve_local_target(path, target)
+            target_bytes = read_regular_file(target_rel, MAX_FILE_BYTES, 'INVALID_LINK')
+            try:
+                target_text = target_bytes.decode('utf-8')
+            except UnicodeDecodeError:
+                refuse('INVALID_LINK', f'invalid UTF-8 in link target {target_rel}')
+            if anchor and not any(HEADING_RE.match(line) and heading_slug(line) == anchor for line in normalize_newlines(target_text).split('\n')):
+                refuse('INVALID_LINK', f'missing heading anchor #{anchor} in {target_rel}')
+            reports.append(dict(source=path, target=target, status='local-valid', sha256=sha(target_bytes)))
 
-# Deterministic comparator matching JS JSON.stringify byte-for-byte.
-reports.sort(key=lambda x: json.dumps(x, separators=(',', ':'), ensure_ascii=False))
-manifest = dict(
-    version=1,
-    releaseId='local-unapproved-draft',
-    sourceCommit=baseline,
-    dirtyDraft=True,
-    reviewers=[],
-    approvedRelease=None,
-    documents=docs,
-    linkReportDigest=sha(json.dumps(reports, separators=(',', ':'), ensure_ascii=False).encode('utf-8')),
-)
+    # Deterministic comparator matching JS JSON.stringify byte-for-byte.
+    reports.sort(key=lambda x: json.dumps(x, separators=(',', ':'), ensure_ascii=False))
+    manifest = dict(
+        version=1,
+        releaseId='local-unapproved-draft',
+        sourceCommit=baseline,
+        dirtyDraft=True,
+        reviewers=[],
+        approvedRelease=None,
+        documents=docs,
+        linkReportDigest=sha(json.dumps(reports, separators=(',', ':'), ensure_ascii=False).encode('utf-8')),
+    )
 
-write_atomic_records([
-    ('claims-register.json', json.dumps(reg, indent=2, ensure_ascii=False) + '\n'),
-    ('docs-manifest.json', json.dumps(manifest, indent=2, ensure_ascii=False) + '\n'),
-])
+    write_atomic_records([
+        ('claims-register.json', json.dumps(reg, indent=2, ensure_ascii=False) + '\n'),
+        ('docs-manifest.json', json.dumps(manifest, indent=2, ensure_ascii=False) + '\n'),
+    ])
 
 
+if __name__ == '__main__':
+    main()
