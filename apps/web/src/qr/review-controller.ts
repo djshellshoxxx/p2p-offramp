@@ -31,7 +31,8 @@ function fingerprintFormat(value: unknown): RecoveryFingerprintFormat {
 function checkFingerprintFile(bytes: Uint8Array<ArrayBuffer>, format: RecoveryFingerprintFormat): void {
   try {
     if (format === 'p2p-offramp-backup/v1') parseBackupBytes(bytes);
-    else parseRecoveryReferenceExportBytes(bytes);
+    // A valid file of another version must not be fingerprinted under this format's name.
+    else if (parseRecoveryReferenceExportBytes(bytes).format !== format) refuse('FILE_FORMAT');
   } catch { refuse('FILE_FORMAT'); }
 }
 export function createQrReviewController(options: QrReviewOptions) {
