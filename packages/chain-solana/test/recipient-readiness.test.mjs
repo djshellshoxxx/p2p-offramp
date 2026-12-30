@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { solanaPayoutBlock } from '../src/compose.ts';
 import { decodeBase64 } from '../src/codec.ts';
-import { planPayout, readTrustedSnapshot, compilePlan, verifyPlanMessage } from '../src/plan.ts';
+import { planPayout, readNativeRecipient, readTrustedSnapshot, compilePlan, verifyPlanMessage } from '../src/plan.ts';
 import { SolanaChainReader } from '../src/reader.ts';
 import { BUYER, connected, SELLER, setupClient } from './lifecycle-support.mjs';
-import { account, ata, error, makeRegistry, MINT, ok, request, RENT_MIN, SYSTEM } from './support.mjs';
+import {
+  account, ata, error, makeRegistry, MINT, ok, RENT, rentBytes, request, RENT_MIN, SYSTEM, SYSVAR,
+} from './support.mjs';
 
 // Rent for a data-less wallet under the fixture's Rent sysvar (6960 lamports per byte, threshold 1.0).
 const WALLET_RENT = 128 * 6960;
@@ -239,6 +241,31 @@ test('recipient advice is available before funding, gates nothing and touches ne
   const spl = setupClient('spl');
   t.after(() => spl.client.dispose());
   error(await spl.client.payoutRecipients(spl.trade), 'INVALID_INPUT');
+});
+
+test('recipient advice looks past an escrow rent shortfall, and unknown rent is never a clear answer', async t => {
+  for (const [state] of outcomes) {
+    const env = fixture(t, { state });
+    env.cluster.setEscrow({ state }, SMALL + RENT_MIN - 1000);
+    env.wallet(SELLER, WALLET_RENT);
+    assert.deepEqual(ok(await env.client.payoutRecipients(env.trade)),
+      { buyer: shortfall(BUYER, WALLET_RENT - SMALL), seller: null });
+    env.wallet(BUYER, WALLET_RENT, { executable: true });
+    assert.deepEqual(ok(await env.client.payoutRecipients(env.trade)),
+      { buyer: { reason: 'recipient-executable', recipient: BUYER.address }, seller: null });
+    env.cluster.world.accounts.set(RENT, account(rentBytes(6960, '000000000000f83f'), SYSVAR));
+    error(await env.client.payoutRecipients(env.trade), 'CONFLICT');
+    env.untouched();
+  }
+});
+
+test('the single recipient read refuses a token trade before any request', async t => {
+  const env = setupClient('spl', { clusterOptions: { world: { escrow: { state: 1 } } } });
+  t.after(() => env.client.dispose());
+  const reader = new SolanaChainReader({ rpc: env.cluster.rpc, registry: makeRegistry(), now: () => 1 });
+  const snapshot = ok(await readTrustedSnapshot(reader, env.trade, request())), reads = env.cluster.calls.length;
+  await assert.rejects(readNativeRecipient(reader, env.trade, snapshot, 'buyer', request()), { code: 'INVALID_INPUT' });
+  assert.equal(env.cluster.calls.length, reads);
 });
 
 test('SPL payouts keep the ordinary snapshot read', async t => {

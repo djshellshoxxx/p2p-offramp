@@ -134,7 +134,10 @@ export interface SolanaSnapshot {
   /** A restore add may have committed without acknowledgement. Another restore waits for a complete inventory check. */
   readonly restoreUncertain?: true;
   readonly profileId: string | null; readonly wallet: { readonly address: string; readonly tradeId: string } | null;
+  /** Bindings usable with the active configuration. Others are counted in `readOnlyRecords` and take no slot here. */
   readonly proposals: readonly SolanaFundingProposalView[]; readonly tradeCapacity: { readonly used: number; readonly limit: 8 };
+  /** Bindings this configuration cannot use (another local configuration, or unsupported terms), with their own bound. Absent when there are none. */
+  readonly readOnlyRecords?: { readonly used: number; readonly limit: number };
   readonly migrationReview: SolanaMigrationReview | null;
   readonly trades: readonly SolanaTradeView[]; readonly review: SolanaReview | null; readonly error: string | null;
 }

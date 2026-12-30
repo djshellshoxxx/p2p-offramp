@@ -19,6 +19,10 @@ import { WATCH_ONLY_COMMANDS } from './protocol.ts';
 
 const RECORD_FORMAT = 'p2p-offramp/solana-local-recovery/v1';
 const MAX_TRADES = 8, REVIEW_MS = 30000, IDLE_MS = 300000;
+/**
+ * Records this configuration cannot use are read-only and cannot be archived, so they take none of the MAX_TRADES slots.
+ * At this bound new records are refused. Saved ones are never hidden or dropped, and unlock never fails for it.
+ */
 const MAX_MISMATCHED_RECORDS = 32;
 const hex = (bytes: Uint8Array): string => Array.from(bytes, x => x.toString(16).padStart(2, '0')).join('');
 const randomId = () => hex(crypto.getRandomValues(new Uint8Array(16)));
@@ -331,9 +335,15 @@ export class SolanaRecoveryController {
       reservations: reservations(proposal.value.proposal.terms, proposal.bound?.escrow.address ?? null),
     }))];
   }
+  /** One binding counts once. It is read-only only while no record of it is usable with the active configuration. */
+  #usage(inventory = this.#inventory()): { readonly active: ReadonlySet<string>; readonly readOnly: ReadonlySet<string> } {
+    const active = new Set(inventory.filter(item => item.active).map(item => item.identity));
+    return { active, readOnly: new Set(inventory.map(item => item.identity).filter(identity => !active.has(identity))) };
+  }
   #capacity(binding: TradeBinding): void {
-    const identities = new Set(this.#inventory().filter(item => item.active).map(item => item.identity));
-    if (!identities.has(bindingId(binding)) && identities.size >= MAX_TRADES) fail('LIMIT_EXCEEDED');
+    const { active, readOnly } = this.#usage(), identity = bindingId(binding);
+    if (active.has(identity)) return;
+    if (active.size >= MAX_TRADES || !readOnly.has(identity) && readOnly.size >= MAX_MISMATCHED_RECORDS) fail('LIMIT_EXCEEDED');
   }
   #retainedProposal(record: PrivateRecordV1, data: SolanaFundingProposalRecord): Proposal {
     const config = this.#config, network = config.network, deployment = network.deployments[0]!, pins = data.configuration;
@@ -394,6 +404,7 @@ export class SolanaRecoveryController {
     for (const item of inventory) for (const key of item.reservations) {
       const identities = groups.get(key) ?? new Set<string>(); identities.add(item.identity); groups.set(key, identities);
     }
+    const usage = this.#usage(inventory);
     const recovered = new Set(open ? [...this.#trades.values()].map(trade => bindingId(trade.binding)) : []);
     const proposals: SolanaFundingProposalView[] = open ? [...this.#proposals.values()].map(proposal => {
       const data = proposal.value, escrow = proposal.bound?.escrow.address ?? null;
@@ -423,7 +434,8 @@ export class SolanaRecoveryController {
       ...(this.#restoreUncertain ? { restoreUncertain: true as const } : {}),
       profileId: open ? this.#session!.profileId : null, wallet: open && wallet ? { address: wallet.address, tradeId: wallet.tradeId } : null,
       migrationReview: migration?.public ?? null,
-      trades, proposals, tradeCapacity: { used: new Set(inventory.filter(item => item.active).map(item => item.identity)).size, limit: MAX_TRADES }, review: open ? this.#review?.public ?? null : null, error: this.#error };
+      trades, proposals, tradeCapacity: { used: usage.active.size, limit: MAX_TRADES },
+      ...(usage.readOnly.size ? { readOnlyRecords: { used: usage.readOnly.size, limit: MAX_MISMATCHED_RECORDS } } : {}), review: open ? this.#review?.public ?? null : null, error: this.#error };
   }
   #compatibleDocument(document: SolanaRecoveryDocument): boolean {
     const network = this.#config.network, deployment = network.deployments[0]!;
@@ -448,7 +460,6 @@ export class SolanaRecoveryController {
     const records = value(await this.#vault.list(session.sessionId, 'trade')); this.#guard(epoch);
     const trades = new Map<string, Trade>(), proposals = new Map<string, Proposal>();
     const proposalBindings = new Set<string>(), seenProposalIds = new Set<string>(), seenTradeHashes = new Set<string>();
-    const mismatchedBindings = new Set<string>();
     for (const record of records) {
       const raw = parseStrictJsonBytes(decodeBase64url(record.payload, 1, 16384), 16384) as Record<string, unknown>;
       if (raw?.format === SOLANA_FUNDING_PROPOSAL_RECORD_FORMAT) {
@@ -456,14 +467,7 @@ export class SolanaRecoveryController {
         const identity = bindingId(data.binding);
         if (proposalBindings.has(identity) || seenProposalIds.has(record.id)) fail('INTEGRITY_FAILURE');
         proposalBindings.add(identity); seenProposalIds.add(record.id);
-        const retained = this.#retainedProposal(record, data);
-        if (!retained.bound) {
-          if (!mismatchedBindings.has(identity)) {
-            if (mismatchedBindings.size >= MAX_MISMATCHED_RECORDS) continue;
-            mismatchedBindings.add(identity);
-          }
-        }
-        proposals.set(record.id, retained); continue;
+        proposals.set(record.id, this.#retainedProposal(record, data)); continue;
       }
       if (!raw || raw.format !== RECORD_FORMAT) continue;
       const data = fields(raw, ['format', 'document', 'role', 'originProfileId']);
@@ -472,15 +476,9 @@ export class SolanaRecoveryController {
       if (record.id !== await this.#recordId(document.termsHash) || seenTradeHashes.has(document.termsHash)) fail('INTEGRITY_FAILURE');
       seenTradeHashes.add(document.termsHash);
       this.#guard(epoch);
-      const binding = recoveryBinding(document), identity = bindingId(binding);
+      const binding = recoveryBinding(document);
       const boundResult = this.#compatibleDocument(document) ? this.#native().bind(binding, document.terms) : null;
       const bound = boundResult?.ok ? boundResult.value : null;
-      if (!bound) {
-        if (!mismatchedBindings.has(identity)) {
-          if (mismatchedBindings.size >= MAX_MISMATCHED_RECORDS) continue;
-          mismatchedBindings.add(identity);
-        }
-      }
       trades.set(document.termsHash, { document, binding, bound, bindingStatus: bound ? 'available' : 'configuration-mismatch',
         role: data.role as 'seller' | 'buyer', restored: data.originProfileId !== session.profileId,
         snapshot: null, observedAt: 0, intents: [] });

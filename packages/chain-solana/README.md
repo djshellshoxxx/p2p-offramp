@@ -271,8 +271,9 @@ paid with an exact top-up bounded by the caller's explicit limit; the limit defa
 close funded release or refund. See the [C-L2 rules](docs/lifecycle.md#3-c-l2-releaserefund-never-bundled-with-payout)
 for the distinction between a blocked exit and an explicitly bounded recovery review.
 
-The client also reads the stored native recipient in the same finalized read before a payout intent, signature or
-send. A recipient that would end below its rent-exempt minimum, or that is executable, gives `LIMIT_EXCEEDED`, and
+Before a payout intent, signature or send, the client also reads the stored native recipient in a second finalized
+read, never at an earlier slot than the escrow snapshot it plans from.
+A recipient that would end below its rent-exempt minimum, or that is executable, gives `LIMIT_EXCEEDED`, and
 `solanaPayoutBlock(result.error)` names the exact missing lamports. Release and refund never depend on it. SPL payout
 destinations are still checked only by the program.
 

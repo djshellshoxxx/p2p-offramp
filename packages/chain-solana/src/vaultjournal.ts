@@ -130,7 +130,9 @@ function upsert(state: StateV1, next: SolanaIntentRecord, profileId: string): St
 }
 
 function checkTransition(previous: SolanaIntentRecord, next: SolanaIntentRecord, profileId: string): void {
-  if (next.state === 'cancelled' && previous.originProfileId !== profileId) return fail('CONFLICT');
+  // Only the profile that prepared a record may cancel, sign or mark it. Elsewhere it is a possibly signed copy.
+  if ((next.state === 'cancelled' || next.state === 'signed' || next.state === 'sendMarked') &&
+      previous.originProfileId !== profileId) return fail('CONFLICT');
   const changes = previous.state === 'prepared' && next.state === 'signed' ? { signature: next.signature! }
     : next.outcome === null ? {} : { outcome: next.outcome };
   const expected = transitionIntent(previous, next.state, next.updatedAt, changes);
@@ -299,8 +301,6 @@ export class SolanaVaultJournal implements SolanaJournalPort {
       if (state.revision === Number.MAX_SAFE_INTEGER) return fail('LIMIT_EXCEEDED');
       const previous = state.entries.find(entry => sameReservationRef(identityFromEntry(entry), captured));
       if (!previous) return fail('CONFLICT');
-      if ((copy.state === 'signed' || copy.state === 'sendMarked') && copy.originProfileId !== profileId)
-        return fail('CONFLICT');
       checkTransition(previous.intent, copy, profileId);
       const current = state.revision + 1;
       const entries = state.entries.map(entry => entry === previous ? { ...entry, intent: copy } : entry);
