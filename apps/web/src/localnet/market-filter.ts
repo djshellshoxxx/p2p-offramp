@@ -261,7 +261,7 @@ export function filterLocalnetAds(
 export function classifyLocalnetTrade(trade: LocalnetTradeView): TradeClassification {
   const settled = trade.chainState === 'released' || trade.chainState === 'refunded';
   const intents = Array.isArray(trade.intents) ? trade.intents : [];
-  const hasUnresolvedIntent = intents.some(intent => UNRESOLVED_INTENT_STATES.has(intent.state));
+  const hasUnresolvedIntent = intents.some(intent => UNRESOLVED_INTENT_STATES.has(intent.state) || intent.unsettled === true);
   const hasApprovalRecovery = intents.some(intent => intent.canRecoverApproval === true);
 
   const acceptBefore = parseCanonicalUint(trade.acceptBeforeSeconds);

@@ -285,9 +285,10 @@ export class LocalnetController {
   }
   /** No attempt can still change the chain: every intent is terminal and natively verified in this session. */
   #intentsSettled(id: string): boolean {
-    return this.#intents.every(intent => intent.binding.tradeId !== id || !pending(intent) && !this.#unresolved.has(intent.intentId) &&
-      this.#journal!.isTerminalVerified(intent.intentId));
+    return this.#intents.every(intent => intent.binding.tradeId !== id || !pending(intent) && !this.#unverified(intent));
   }
+  /** A saved terminal label is a claim until this session proved it. Unverified, it still holds its nonce and its trade. */
+  #unverified(intent: Intent): boolean { return this.#unresolved.has(intent.intentId) || !this.#journal!.isTerminalVerified(intent.intentId); }
   #canRecoverApproval(id: string, trade: Trade, intent: Intent): boolean {
     const { seller, asset, network, deployment } = trade.reviewed;
     return !this.#review && trade.role === 'seller' && this.#wallet?.account === seller && asset.kind === 'erc20' &&
@@ -387,7 +388,8 @@ export class LocalnetController {
         chainLagSeconds: this.#head?.lagSeconds ?? null,
         intents: intents.map(intent => ({ id: intent.intentId, action: intent.action, state: intent.state,
           hash: intent.submission.chain === 'evm' ? intent.submission.hash : null,
-          ...this.#holdView(intent), ...(this.#canRecoverApproval(id, trade, intent) ? { canRecoverApproval: true } : {}) })),
+          ...this.#holdView(intent), ...(this.#canRecoverApproval(id, trade, intent) ? { canRecoverApproval: true } : {}),
+          ...(!pending(intent) && this.#unverified(intent) ? { unsettled: true as const } : {}) })),
         ...(intents.some(intent => this.#unresolved.has(intent.intentId)) ? { recoveryUnresolved: true as const } : {}),
         chat, chatUnavailable: trade.messages === null, chatRefusal: this.#chatFull(trade) ? 'CHAT_HISTORY_FULL' : null,
         evidenceJson: trade.evidenceJson,

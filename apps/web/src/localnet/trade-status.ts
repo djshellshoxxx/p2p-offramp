@@ -48,7 +48,7 @@ export function localnetStatusInput(trade: LocalnetTradeView, sessions: readonly
     : peerAcceptance === 'verified' || restoredPending ? 'accepted' : 'none';
   const observed = trade.chainObservedAtMs;
   const fresh = trade.chainFresh && observed !== null && Number.isFinite(nowMs) && nowMs >= observed && nowMs - observed < LOCALNET_FRESHNESS_MS;
-  const pendingActions: PendingAction[] = trade.intents.filter(intent => !RESOLVED_INTENT.has(intent.state))
+  const pendingActions: PendingAction[] = trade.intents.filter(intent => !RESOLVED_INTENT.has(intent.state) || intent.unsettled === true)
     .map(intent => ACTIONS.has(intent.action) ? intent.action as PendingAction : 'other');
   return {
     role: trade.role, negotiation, peerAcceptance,
