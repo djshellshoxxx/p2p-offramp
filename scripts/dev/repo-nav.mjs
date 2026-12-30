@@ -5,8 +5,9 @@
  * workspace dependency graph, and D8 tier / minimal verification hints for diffs.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, posix as pathPosix, relative, resolve, sep } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { isMain } from '../lib/is-main.mjs';
 import { OPTIONAL_PACKAGE_NAMES } from '../lib/optional-packages.mjs';
@@ -15,6 +16,7 @@ import { resolveTool } from '../lib/tool-path.mjs';
 export const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
 const OPTIONAL_SET = new Set(OPTIONAL_PACKAGE_NAMES);
+const OPTIONAL_SET_LOWER = new Set(OPTIONAL_PACKAGE_NAMES.map(name => name.toLowerCase()));
 const CHAIN_PACKAGES = new Set(['wallet', 'chain-evm', 'chain-solana', 'escrow-evm']);
 const PURE_CORE_PACKAGES = new Set(['schemas', 'domain']);
 const SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.mts']);
@@ -26,8 +28,10 @@ const FROM_IMPORT_RE = /\bfrom[ \t]*['"]([^'"\n]+)['"]/g;
 const SIDE_EFFECT_IMPORT_RE = /(?:^|[;\n])[ \t]*(?:import|export)[ \t]*['"]([^'"\n]+)['"]/g;
 const DYNAMIC_IMPORT_RE = /\bimport[ \t]*\([ \t]*['"]([^'"\n]+)['"][ \t]*\)/g;
 const REF_PATTERN = /^[A-Za-z0-9_./~^@{}:-]+$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const COMMIT_HEX_RE = /^[0-9a-f]{40,64}$/;
 
-const FEATURE_ALIASES = Object.freeze({
+const FEATURE_ALIASES = Object.freeze(Object.assign(Object.create(null), {
   escrow: ['escrow', 'basicescrow', 'chain-evm', 'chain-solana', 'escrow-evm', 'wallet', 'settlement'],
   vault: ['vault', 'storage', 'idb', 'backup', 'reseal', 'recovery-slot'],
   backup: ['backup', 'vault', 'storage', 'restore'],
@@ -51,27 +55,28 @@ const FEATURE_ALIASES = Object.freeze({
   locale: ['locale', 'en.ts', 'i18n', 'claims', 'source-locale'],
   governance: ['governance', 'assurance', 'evidence-manifest', 'decision'],
   privacy: ['privacy', 'stealth', 'transport', 'proof-jobs', 'proof-inputs', 'privacy-policy', 'privacy-controls'],
-});
+}));
 
 // Aligned with docs/adr/proposed/D8-merge-policy-and-branch-protection.md:31.
+// Matched case-insensitively with directory boundaries so uppercase or directory-dot variants cannot downgrade Tier C.
 const TIER_C_PATTERNS = [
-  { re: /^packages\/schemas\/src\/registry\.ts$/, reason: 'registry trust / strict release-verification JSON parser' },
-  { re: /^contracts\//, reason: 'smart contract / escrow code (contracts/**)' },
-  { re: /^packages\/escrow-evm\//, reason: 'EVM escrow package (packages/escrow-evm/**)' },
-  { re: /^packages\/wallet\/(?:src\/|localnet\.ts$|contract-acceptance\.ts$)/, reason: 'wallet signing / EIP-712 / peer acceptance / execution (packages/wallet)' },
-  { re: /^packages\/(?:chain-evm|chain-solana)\/(?:src\/|localnet\.ts$)/, reason: 'chain custody / settlement adapter' },
-  { re: /^packages\/nostr-crypto\/(?:src\/|index\.ts$)/, reason: 'Nostr NIP-44/NIP-59/NIP-17 cryptographic boundary' },
-  { re: /^packages\/identity\//, reason: 'messaging identity key lifecycle (packages/identity/**)' },
-  { re: /^packages\/security\/(?:src\/|index\.ts$|release-context\.ts$|update-view\.ts$)/, reason: 'G15 release verification / registry trust (packages/security)' },
-  { re: /^packages\/storage\/(?:index\.ts$|src\/(?:vault-crypto|vault-service|backup-service|recovery-slot|migration-service|idb-vault-store)\.ts$)/, reason: 'vault crypto / encrypted recovery storage' },
-  { re: /^packages\/domain\/(?:index\.ts$|localnet\.ts$|src\/(?:trade-terms|terms-review|authority|registry|intent-journal|tx-lifecycle|payment-preflight)\.ts$)/, reason: 'terms binding / registry / D9 tx-lifecycle authority' },
-  { re: /^packages\/exchange\/src\/(?:messages|peer-acceptance)\.ts$/, reason: 'exchange message / D1 peer-acceptance carrier' },
-  { re: /^docs\/governance\//, reason: 'governance decision packets (docs/governance/**)' },
-  { re: /^scripts\/(?:recovery|sepolia)\//, reason: 'offline recovery / Sepolia release tooling' },
-  { re: /^(?:security|registry)\//, reason: 'trust-root / signed registry metadata' },
-  { re: /^apps\/web\/src\/(?:workers\/vault\.worker\.ts$|testnet\/|localnet\/|solana-localnet\/)/, reason: 'vault worker / testnet trust / localnet custody surface' },
-  { re: /^apps\/web\/scripts\/testnet-trust\.mjs$/, reason: 'testnet G15 bundle verifier' },
-  { re: /^docs\/wiki-source\/(?:claims-register|docs-manifest)\.json$/, reason: 'immutable claims/wiki binding manifest' },
+  { re: /^packages\/schemas\/src\/registry\.ts$/i, reason: 'registry trust / strict release-verification JSON parser' },
+  { re: /^contracts(?:\/|$)/i, reason: 'smart contract / escrow code (contracts/**)' },
+  { re: /^packages\/escrow-evm(?:\/|$)/i, reason: 'EVM escrow package (packages/escrow-evm/**)' },
+  { re: /^packages\/wallet\/(?:src(?:\/|$)|localnet\.ts$|contract-acceptance\.ts$)/i, reason: 'wallet signing / EIP-712 / peer acceptance / execution (packages/wallet)' },
+  { re: /^packages\/(?:chain-evm|chain-solana)\/(?:src(?:\/|$)|localnet\.ts$)/i, reason: 'chain custody / settlement adapter' },
+  { re: /^packages\/nostr-crypto\/(?:src(?:\/|$)|index\.ts$)/i, reason: 'Nostr NIP-44/NIP-59/NIP-17 cryptographic boundary' },
+  { re: /^packages\/identity(?:\/|$)/i, reason: 'messaging identity key lifecycle (packages/identity/**)' },
+  { re: /^packages\/security\/(?:src(?:\/|$)|index\.ts$|release-context\.ts$|update-view\.ts$)/i, reason: 'G15 release verification / registry trust (packages/security)' },
+  { re: /^packages\/storage\/(?:index\.ts$|src\/(?:vault-crypto|vault-service|backup-service|recovery-slot|migration-service|idb-vault-store)\.ts$)/i, reason: 'vault crypto / encrypted recovery storage' },
+  { re: /^packages\/domain\/(?:index\.ts$|localnet\.ts$|src\/(?:trade-terms|terms-review|authority|registry|intent-journal|tx-lifecycle|payment-preflight)\.ts$)/i, reason: 'terms binding / registry / D9 tx-lifecycle authority' },
+  { re: /^packages\/exchange\/src\/(?:messages|peer-acceptance)\.ts$/i, reason: 'exchange message / D1 peer-acceptance carrier' },
+  { re: /^docs\/governance(?:\/|$)/i, reason: 'governance decision packets (docs/governance/**)' },
+  { re: /^scripts\/(?:recovery|sepolia)(?:\/|$)/i, reason: 'offline recovery / Sepolia release tooling' },
+  { re: /^(?:security|registry)(?:\/|$)/i, reason: 'trust-root / signed registry metadata' },
+  { re: /^apps\/web\/src\/(?:workers\/vault\.worker\.ts$|testnet(?:\/|$)|localnet(?:\/|$)|solana-localnet(?:\/|$))/i, reason: 'vault worker / testnet trust / localnet custody surface' },
+  { re: /^apps\/web\/scripts\/testnet-trust\.mjs$/i, reason: 'testnet G15 bundle verifier' },
+  { re: /^docs\/wiki-source\/(?:claims-register|docs-manifest)\.json$/i, reason: 'immutable claims/wiki binding manifest' },
 ];
 
 // Explicit allowlist for Tier A only; all non-allowlisted paths fail closed to Tier B.
@@ -103,7 +108,37 @@ const TIER_A_PATTERNS = [
 ];
 
 function toPosix(p) {
-  return p.split(sep).join('/');
+  return p.split(sep).join('/').replace(/\\/g, '/');
+}
+
+function safePathLabel(value) {
+  return typeof value === 'string' ? value : '<non-string>';
+}
+
+function normalizeStrippedPosixPath(posixPath) {
+  const normalized = pathPosix.normalize(posixPath).replace(/^\.\//, '').replace(/\/+$/, '');
+  if (normalized === '' || normalized === '.' || normalized === '..' || normalized.startsWith('../')) {
+    return null;
+  }
+  return normalized;
+}
+
+function canonicalizeRepoPath(filePath) {
+  if (typeof filePath !== 'string' || filePath.length === 0 || CONTROL_CHAR_RE.test(filePath)) return null;
+  if (filePath.startsWith('\\\\') || filePath.startsWith('//') || /^[A-Za-z]:/.test(filePath)) return null;
+  const posix = toPosix(filePath);
+  if (posix.startsWith('/')) return null;
+  return normalizeStrippedPosixPath(posix);
+}
+
+function extractLeadingSlashTierCCandidate(filePath) {
+  if (typeof filePath !== 'string' || filePath.length === 0 || CONTROL_CHAR_RE.test(filePath)) return null;
+  if (filePath.startsWith('\\\\') || filePath.startsWith('//') || /^[A-Za-z]:/.test(filePath)) return null;
+  const posix = toPosix(filePath);
+  if (!posix.startsWith('/')) return null;
+  const stripped = posix.replace(/^\/+/, '');
+  if (stripped.length === 0) return null;
+  return normalizeStrippedPosixPath(stripped);
 }
 
 function safeReadDir(dir) {
@@ -123,11 +158,25 @@ function safeReadText(filePath) {
 }
 
 function safeReadHead(filePath, maxBytes = 512) {
+  let fd;
   try {
-    const content = readFileSync(filePath, 'utf8');
-    return content.slice(0, maxBytes);
+    const st = lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink()) return '';
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    const decoder = new StringDecoder('utf8');
+    return decoder.write(buf.subarray(0, bytesRead));
   } catch {
     return '';
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors
+      }
+    }
   }
 }
 
@@ -176,11 +225,19 @@ function stripComments(source) {
         out += c;
         i++;
         if (c === '\\' && i < n) {
-          out += source[i];
-          i++;
+          if (source[i] === '\r' && source[i + 1] === '\n') {
+            out += '\r\n';
+            i += 2;
+          } else {
+            out += source[i];
+            i++;
+          }
           continue;
         }
         if (c === quote) break;
+        // Single- and double-quoted JS strings cannot cross unescaped line breaks;
+        // breaking prevents unmatched quotes inside regex literals (e.g. /'/) from swallowing later lines.
+        if (quote !== '`' && (c === '\n' || c === '\r')) break;
       }
       continue;
     }
@@ -353,6 +410,31 @@ export function getDeps(root = DEFAULT_ROOT, rawTarget) {
   };
 }
 
+function sanitizeStringMap(value) {
+  const out = Object.create(null);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return out;
+  for (const [k, v] of Object.entries(value)) {
+    if (typeof v === 'string') out[k] = v;
+  }
+  return out;
+}
+
+function loadPackageJson(root) {
+  try {
+    const parsed = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { name: 'p2p-offramp', engines: Object.create(null), scripts: Object.create(null) };
+    }
+    return {
+      name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name : 'p2p-offramp',
+      engines: sanitizeStringMap(parsed.engines),
+      scripts: sanitizeStringMap(parsed.scripts),
+    };
+  } catch {
+    return { name: 'p2p-offramp', engines: Object.create(null), scripts: Object.create(null) };
+  }
+}
+
 export function getSummary(root = DEFAULT_ROOT) {
   const pkgs = listPackages(root);
   const corePkgs = pkgs.filter(p => !OPTIONAL_SET.has(p));
@@ -366,16 +448,11 @@ export function getSummary(root = DEFAULT_ROOT) {
     specCount += walkFiles(resolve(root, d), { filter: (_p, n) => /^spec-.*\.md$/.test(n) }).length;
   }
 
-  let pkgJson = { name: 'p2p-offramp', engines: {}, scripts: {} };
-  try {
-    pkgJson = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
-  } catch {
-    // Minimal fixture without package.json
-  }
+  const pkgJson = loadPackageJson(root);
 
   return {
-    repo: pkgJson.name ?? 'p2p-offramp',
-    nodeEngine: pkgJson.engines?.node ?? '>=24',
+    repo: pkgJson.name,
+    nodeEngine: typeof pkgJson.engines.node === 'string' && pkgJson.engines.node ? pkgJson.engines.node : '>=24',
     counts: {
       packagesTotal: pkgs.length,
       packagesCore: corePkgs.length,
@@ -384,7 +461,7 @@ export function getSummary(root = DEFAULT_ROOT) {
       contracts: contracts.length,
       specPillars: specDirs.length,
       specs: specCount,
-      npmScripts: Object.keys(pkgJson.scripts ?? {}).length,
+      npmScripts: Object.keys(pkgJson.scripts).length,
     },
     packages: { core: corePkgs, optionalD7: optionalPkgs },
     apps,
@@ -423,8 +500,9 @@ function tokenizeQuery(query) {
   const base = query.toLowerCase().split(/[^a-z0-9-]+/).filter(Boolean);
   const expanded = new Set(base);
   for (const tok of base) {
-    const aliases = FEATURE_ALIASES[tok];
-    if (aliases) for (const a of aliases) expanded.add(a);
+    if (Object.hasOwn(FEATURE_ALIASES, tok)) {
+      for (const a of FEATURE_ALIASES[tok]) expanded.add(a);
+    }
   }
   return { raw: base, expanded: [...expanded] };
 }
@@ -441,9 +519,15 @@ function scoreText(text, tokens) {
   return score;
 }
 
-export function findFeature(root = DEFAULT_ROOT, query, { limit = 15 } = {}) {
-  if (!query || !query.trim()) {
+export function findFeature(root = DEFAULT_ROOT, query, options = {}) {
+  if (typeof query !== 'string' || !query.trim()) {
     throw Object.assign(new Error('feature requires a search query (e.g. escrow, vault, solana, d1)'), { exitCode: 2 });
+  }
+  const safeOptions = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+  const limit = safeOptions.limit === undefined ? 15 : safeOptions.limit;
+  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+    const label = typeof limit === 'number' || typeof limit === 'string' ? String(limit) : typeof limit;
+    throw Object.assign(new Error(`feature limit must be an integer between 1 and 500 (got ${label})`), { exitCode: 2 });
   }
   const tokens = tokenizeQuery(query);
 
@@ -548,12 +632,7 @@ export function findFeature(root = DEFAULT_ROOT, query, { limit = 15 } = {}) {
 }
 
 function loadPackageScripts(root) {
-  try {
-    const raw = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
-    return raw.scripts ?? {};
-  } catch {
-    return {};
-  }
+  return loadPackageJson(root).scripts;
 }
 
 function isContainedPath(realRoot, candidate) {
@@ -578,13 +657,21 @@ export function findTests(root = DEFAULT_ROOT, rawTarget) {
   if (!rawTarget || typeof rawTarget !== 'string' || !rawTarget.trim()) {
     throw Object.assign(new Error('tests requires a file path or package name (e.g. packages/domain/src/tx-lifecycle.ts or domain)'), { exitCode: 2 });
   }
+  if (CONTROL_CHAR_RE.test(rawTarget)) {
+    throw Object.assign(new Error(`Invalid path containing control character: "${rawTarget}"`), { exitCode: 2 });
+  }
   const trimmed = rawTarget.trim();
-  if (isAbsolute(trimmed) || trimmed.startsWith('/') || /^[A-Za-z]:[\\/]/.test(trimmed)) {
+  if (isAbsolute(trimmed) || trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[A-Za-z]:/.test(trimmed)) {
     throw Object.assign(new Error(`Path must be relative to repository root: "${rawTarget}"`), { exitCode: 2 });
   }
 
-  const realRoot = realpathSync(root);
-  const normalized = toPosix(trimmed).replace(/^\.\//, '').replace(/\/+$/, '');
+  let realRoot;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    throw Object.assign(new Error(`Repository root not found: "${safePathLabel(root)}"`), { exitCode: 2 });
+  }
+  const normalized = pathPosix.normalize(toPosix(trimmed)).replace(/^\.\//, '').replace(/\/+$/, '');
   const pkgs = new Set(listPackages(realRoot));
   const scripts = loadPackageScripts(realRoot);
 
@@ -615,10 +702,21 @@ export function findTests(root = DEFAULT_ROOT, rawTarget) {
     if (!isContainedPath(realRoot, candidate)) {
       throw Object.assign(new Error(`Path escapes repository root: "${rawTarget}"`), { exitCode: 2 });
     }
-    if (!existsSync(candidate)) {
+    let st;
+    try {
+      st = lstatSync(candidate);
+    } catch {
       throw Object.assign(new Error(`Path or package not found: "${rawTarget}"`), { exitCode: 1 });
     }
-    const realFull = realpathSync(candidate);
+    let realFull;
+    try {
+      realFull = realpathSync(candidate);
+    } catch {
+      if (st.isSymbolicLink()) {
+        throw Object.assign(new Error(`Path escapes repository root via dangling symlink: "${rawTarget}"`), { exitCode: 2 });
+      }
+      throw Object.assign(new Error(`Path or package not found: "${rawTarget}"`), { exitCode: 1 });
+    }
     if (!isContainedPath(realRoot, realFull)) {
       throw Object.assign(new Error(`Path escapes repository root via symlink: "${rawTarget}"`), { exitCode: 2 });
     }
@@ -831,7 +929,17 @@ export function findTests(root = DEFAULT_ROOT, rawTarget) {
 }
 
 export function classifyPathTier(filePath) {
-  const p = toPosix(filePath).replace(/^\.\//, '');
+  const p = canonicalizeRepoPath(filePath);
+  if (p === null) {
+    // Escalate leading-slash Tier C paths (e.g. /contracts/...) to Tier C, while failing closed to Tier B for all other non-canonical/absolute/UNC/control paths.
+    const slashCandidate = extractLeadingSlashTierCCandidate(filePath);
+    if (slashCandidate !== null) {
+      for (const rule of TIER_C_PATTERNS) {
+        if (rule.re.test(slashCandidate)) return { tier: 'Tier C', reason: rule.reason };
+      }
+    }
+    return { tier: 'Tier B', reason: 'invalid or non-canonical path (fail-closed)' };
+  }
   for (const rule of TIER_C_PATTERNS) {
     if (rule.re.test(p)) return { tier: 'Tier C', reason: rule.reason };
   }
@@ -849,27 +957,43 @@ export function classifyPathTier(filePath) {
 }
 
 export function classifyChangesTier(files) {
-  const rank = { 'Tier A': 1, 'Tier B': 2, 'Tier C': 3 };
+  const rank = Object.assign(Object.create(null), { 'Tier A': 1, 'Tier B': 2, 'Tier C': 3 });
   let highest = 'Tier A';
-  const reasonsByTier = { 'Tier A': new Set(), 'Tier B': new Set(), 'Tier C': new Set() };
+  const reasonsByTier = Object.assign(Object.create(null), {
+    'Tier A': new Set(),
+    'Tier B': new Set(),
+    'Tier C': new Set(),
+  });
   const warnings = new Set();
 
+  if (!Array.isArray(files)) {
+    return {
+      tier: 'Tier B',
+      approvalHint: 'Green CI + CodeRabbit or Qodo review pass, findings answered in the PR + independent review with 0 open High/Medium findings (D8 Tier B)',
+      reasons: ['<invalid files list>: invalid or non-canonical path (fail-closed)'],
+      warnings: [],
+    };
+  }
+
   for (const raw of files) {
-    const p = toPosix(raw).replace(/^\.\//, '');
-    const { tier, reason } = classifyPathTier(p);
+    const canonical = canonicalizeRepoPath(raw);
+    const label = canonical ?? safePathLabel(raw);
+    const { tier, reason } = classifyPathTier(raw);
     if (rank[tier] > rank[highest]) highest = tier;
-    reasonsByTier[tier].add(`${p}: ${reason}`);
-    if (p === 'apps/web/src/ui/locale/en.ts') {
+    reasonsByTier[tier].add(`${label}: ${reason}`);
+    if (canonical === null) continue;
+    const lower = canonical.toLowerCase();
+    if (lower === 'apps/web/src/ui/locale/en.ts') {
       warnings.add('apps/web/src/ui/locale/en.ts is bound to docs/wiki-source/claims-register.json; run check:docs:bindings (regenerating bindings requires reviewed origin/main).');
     }
-    if (p.startsWith('docs/wiki-source/')) {
+    if (lower === 'docs/wiki-source' || lower.startsWith('docs/wiki-source/')) {
       warnings.add('docs/wiki-source/** is hash-bound in docs-manifest.json and claims-register.json.');
     }
-    if (p.startsWith('docs/execution/assurance/')) {
+    if (lower === 'docs/execution/assurance' || lower.startsWith('docs/execution/assurance/')) {
       warnings.add('docs/execution/assurance/** is checked by npm run check:governance.');
     }
-    const optMatch = /^packages\/([^/]+)\//.exec(p);
-    if (optMatch && OPTIONAL_SET.has(optMatch[1])) {
+    const optMatch = /^packages\/([^/]+)(?:\/|$)/.exec(lower);
+    if (optMatch && OPTIONAL_SET_LOWER.has(optMatch[1])) {
       warnings.add(`packages/${optMatch[1]} is a D7 optional package; keep excluded from core build graphs.`);
     }
   }
@@ -888,21 +1012,31 @@ export function classifyChangesTier(files) {
 }
 
 function validateGitRefSyntax(ref) {
-  if (typeof ref !== 'string' || !ref.length || ref.length > 128 || ref.startsWith('-') || !REF_PATTERN.test(ref)) {
-    throw Object.assign(new Error(`Invalid git ref "${ref}"`), { exitCode: 2 });
+  if (
+    typeof ref !== 'string' ||
+    !ref.length ||
+    ref.length > 128 ||
+    ref.startsWith('-') ||
+    ref.startsWith('^') ||
+    !REF_PATTERN.test(ref)
+  ) {
+    throw Object.assign(new Error(`Invalid git ref "${safePathLabel(ref)}"`), { exitCode: 2 });
   }
 }
 
 function verifyCommitRef(git, root, ref, originalInput) {
   validateGitRefSyntax(ref);
   try {
-    execFileSync(git, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], {
+    const resolved = execFileSync(git, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], {
       cwd: root,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    }).trim();
+    if (!COMMIT_HEX_RE.test(resolved)) {
+      throw new Error('non-commit rev-parse output');
+    }
   } catch {
-    throw Object.assign(new Error(`Invalid git ref "${originalInput}"`), { exitCode: 2 });
+    throw Object.assign(new Error(`Invalid git ref "${safePathLabel(originalInput)}"`), { exitCode: 2 });
   }
 }
 
@@ -922,19 +1056,24 @@ function verifyGitDiffTarget(git, root, baseRef) {
 }
 
 function getGitChangedFiles(root, baseRef) {
+  let realRoot;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    throw Object.assign(new Error(`Repository root not found: "${safePathLabel(root)}"`), { exitCode: 2 });
+  }
   const git = resolveTool('git');
-  verifyGitDiffTarget(git, root, baseRef);
+  verifyGitDiffTarget(git, realRoot, baseRef);
   const files = new Set();
   try {
-    // --no-renames preserves Tier C source paths on moves; -- prevents pathspec ambiguity; quotepath=false preserves raw UTF-8 paths.
-    const diffOut = execFileSync(git, ['-c', 'core.quotepath=false', 'diff', '--name-only', '--no-renames', baseRef, '--'], {
-      cwd: root,
+    // --no-renames preserves Tier C source paths on moves; --end-of-options and -- prevent option/pathspec ambiguity; -z preserves exact UTF-8 and spaced paths losslessly.
+    const diffOut = execFileSync(git, ['-c', 'core.quotepath=false', 'diff', '-z', '--name-only', '--no-renames', '--end-of-options', baseRef, '--'], {
+      cwd: realRoot,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    for (const line of diffOut.split('\n')) {
-      const trimmed = line.trim();
-      if (trimmed) files.add(trimmed);
+    for (const entry of diffOut.split('\0')) {
+      if (entry.length > 0) files.add(entry);
     }
   } catch (err) {
     throw Object.assign(new Error(`git diff failed for ref "${baseRef}": ${err.stderr?.toString()?.trim() || err.message}`), { exitCode: 1 });
@@ -943,30 +1082,58 @@ function getGitChangedFiles(root, baseRef) {
   // Include untracked working-tree files for any single-ref diff (HEAD, main, HEAD~1, etc.), but not committed A..B ranges.
   if (!baseRef.includes('..')) {
     try {
-      const statusOut = execFileSync(git, ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-uall'], {
-        cwd: root,
+      const statusOut = execFileSync(git, ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall'], {
+        cwd: realRoot,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
       });
-      for (const line of statusOut.split('\n')) {
-        if (line.startsWith('?? ')) {
-          const p = line.slice(3).trim();
-          if (p) files.add(p);
+      const tokens = statusOut.split('\0');
+      for (let i = 0; i < tokens.length; i++) {
+        const token = tokens[i];
+        if (token.length < 4 || token[2] !== ' ') continue;
+        const xy = token.slice(0, 2);
+        const pathPart = token.slice(3);
+        if (xy === '??' && pathPart.length > 0) {
+          files.add(pathPart);
+        }
+        // In porcelain v1 -z mode, renames and copies emit an extra NUL-terminated orig_path token.
+        if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
+          i++;
         }
       }
     } catch {
-      // Non-fatal if status unavailable
+      // Non-fatal if status unavailable (e.g. bare repository)
     }
   }
   return [...files].sort();
 }
 
 export function analyzeChanged(root = DEFAULT_ROOT, baseRef = 'HEAD', options = {}) {
-  const changedFiles = Array.isArray(options.files)
-    ? [...new Set(options.files.map(f => toPosix(f).replace(/^\.\//, '')))].sort()
+  const safeOpts = options && typeof options === 'object' ? options : {};
+  const rawEntries = Array.isArray(safeOpts.files)
+    ? safeOpts.files
     : getGitChangedFiles(root, baseRef);
 
-  const hasPackageChanges = changedFiles.some(f => f.startsWith('packages/'));
+  const canonicalEntries = [];
+  const canonicalSet = new Set();
+  const changedFileLabels = new Set();
+  const tierInputs = [...rawEntries];
+
+  for (const raw of rawEntries) {
+    const canonical = canonicalizeRepoPath(raw);
+    if (canonical !== null) {
+      changedFileLabels.add(canonical);
+      if (!canonicalSet.has(canonical)) {
+        canonicalSet.add(canonical);
+        canonicalEntries.push(canonical);
+      }
+    } else {
+      changedFileLabels.add(safePathLabel(raw));
+    }
+  }
+  const changedFiles = [...changedFileLabels].sort();
+
+  const hasPackageChanges = canonicalEntries.some(f => f.startsWith('packages/'));
   const graph = hasPackageChanges ? scanWorkspaceDeps(root) : null;
   const affectedPackages = new Set();
   const reverseDependentPackages = new Set();
@@ -974,8 +1141,15 @@ export function analyzeChanged(root = DEFAULT_ROOT, baseRef = 'HEAD', options = 
   const verificationCommands = new Set();
   const fallbackCommands = new Set();
   const directTests = new Set();
+  let realRoot = null;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    realRoot = null;
+  }
 
-  for (const file of changedFiles) {
+  for (const file of canonicalEntries) {
+    const lower = file.toLowerCase();
     const pkgMatch = /^packages\/([^/]+)\//.exec(file);
     if (pkgMatch && graph?.packages.has(pkgMatch[1])) {
       affectedPackages.add(pkgMatch[1]);
@@ -992,9 +1166,14 @@ export function analyzeChanged(root = DEFAULT_ROOT, baseRef = 'HEAD', options = 
       affectedAreas.add('contracts/solana');
     } else if (SPEC_PILLAR_RE.test(file)) {
       affectedAreas.add('specs');
-    } else if (file.startsWith('docs/wiki-source/')) {
+    } else if (lower === 'docs/wiki-source' || lower.startsWith('docs/wiki-source/')) {
       affectedAreas.add('docs/wiki-source');
-    } else if (file.startsWith('docs/governance/') || file.startsWith('docs/execution/assurance/')) {
+    } else if (
+      lower === 'docs/governance' ||
+      lower.startsWith('docs/governance/') ||
+      lower === 'docs/execution/assurance' ||
+      lower.startsWith('docs/execution/assurance/')
+    ) {
       affectedAreas.add('governance');
     } else if (file.startsWith('docs/') || file === 'agents.md' || file === 'README.md') {
       affectedAreas.add('docs');
@@ -1012,16 +1191,44 @@ export function analyzeChanged(root = DEFAULT_ROOT, baseRef = 'HEAD', options = 
       affectedAreas.add('tooling');
     }
 
-    // Collect direct tests or the existing per-file fallback verification commands
-    if (existsSync(resolve(root, file)) && (file.startsWith('packages/') || file.startsWith('apps/web/') || file.startsWith('scripts/dev/'))) {
-      try {
-        const res = findTests(root, file);
-        for (const t of res.directTests) directTests.add(t);
-        if (res.directTests.length === 0) {
-          for (const command of res.recommendedCommands) fallbackCommands.add(command);
+    // Collect direct tests or per-file fallback verification commands using symlink-safe containment.
+    if (realRoot !== null) {
+      const candidate = resolve(realRoot, file);
+      if (isContainedPath(realRoot, candidate)) {
+        let st = null;
+        try {
+          st = lstatSync(candidate);
+        } catch {
+          st = null;
         }
-      } catch {
-        // Ignore deleted or non-mappable files
+        if (st !== null) {
+          let realTarget = null;
+          try {
+            realTarget = realpathSync(candidate);
+          } catch {
+            realTarget = null;
+          }
+          if (realTarget !== null && isContainedPath(realRoot, realTarget)) {
+            const realRel = toPosix(relative(realRoot, realTarget));
+            if (realRel !== file) {
+              tierInputs.push(realRel);
+            }
+            if (file.startsWith('packages/') || file.startsWith('apps/web/') || file.startsWith('scripts/dev/')) {
+              try {
+                const res = findTests(realRoot, file);
+                for (const t of res.directTests) directTests.add(t);
+                if (res.directTests.length === 0) {
+                  for (const command of res.recommendedCommands) fallbackCommands.add(command);
+                }
+              } catch {
+                // Ignore deleted or non-mappable files
+              }
+            }
+          } else {
+            // Symlink (leaf or ancestor directory) escapes repository root or is dangling: fail closed (never Tier A).
+            tierInputs.push(null);
+          }
+        }
       }
     }
   }
@@ -1029,7 +1236,7 @@ export function analyzeChanged(root = DEFAULT_ROOT, baseRef = 'HEAD', options = 
   for (const pkg of affectedPackages) reverseDependentPackages.delete(pkg);
 
   // Recommend minimal targeted verification commands
-  if (changedFiles.length > 0) {
+  if (canonicalEntries.length > 0) {
     const devDirectTests = [...directTests].filter(t => t.startsWith('scripts/dev/') && t.endsWith('.test.mjs')).sort();
     const pkgWebDirectTests = [...directTests].filter(t => !t.startsWith('scripts/dev/') && t.endsWith('.test.mjs')).sort();
 
@@ -1059,7 +1266,7 @@ export function analyzeChanged(root = DEFAULT_ROOT, baseRef = 'HEAD', options = 
       if (affectedPackages.has('proof-jobs')) verificationCommands.add('npm run typecheck:proof-jobs');
       if (affectedPackages.has('escrow-evm')) verificationCommands.add('npm run test:escrow');
     }
-    if (affectedAreas.has('apps/web') || changedFiles.some(f => f.startsWith('apps/web/scripts/'))) {
+    if (affectedAreas.has('apps/web') || canonicalEntries.some(f => f.startsWith('apps/web/scripts/'))) {
       verificationCommands.add('npm run test:build-policy');
     }
     if (affectedAreas.has('apps/portal')) {
@@ -1071,14 +1278,14 @@ export function analyzeChanged(root = DEFAULT_ROOT, baseRef = 'HEAD', options = 
     if (affectedAreas.has('contracts/solana')) {
       verificationCommands.add('npm run test:solana:browser');
     }
-    if (changedFiles.includes('apps/web/src/ui/locale/en.ts')) {
+    if (canonicalEntries.some(f => f.toLowerCase() === 'apps/web/src/ui/locale/en.ts')) {
       verificationCommands.add('npm run check:docs && npm run check:docs:bindings');
     }
   }
 
   for (const command of fallbackCommands) verificationCommands.add(command);
 
-  const tierInfo = classifyChangesTier(changedFiles);
+  const tierInfo = classifyChangesTier(tierInputs);
 
   return {
     baseRef,
@@ -1224,6 +1431,9 @@ export function usageText() {
 }
 
 export function parseCliArgs(argv) {
+  if (!Array.isArray(argv)) {
+    throw Object.assign(new Error('argv must be an array of strings'), { exitCode: 2 });
+  }
   let json = false;
   let help = false;
   let root = DEFAULT_ROOT;
@@ -1231,15 +1441,22 @@ export function parseCliArgs(argv) {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (typeof arg !== 'string') {
+      throw Object.assign(new Error('CLI arguments must be strings'), { exitCode: 2 });
+    }
     if (arg === '--json') json = true;
     else if (arg === '-h' || arg === '--help') help = true;
     else if (arg === '--root') {
       const next = argv[++i];
-      if (!next) throw Object.assign(new Error('--root requires a directory path'), { exitCode: 2 });
+      if (typeof next !== 'string' || !next || next.includes('\0') || next.startsWith('-')) {
+        throw Object.assign(new Error('--root requires a directory path'), { exitCode: 2 });
+      }
       root = resolve(next);
     } else if (arg.startsWith('--root=')) {
       const val = arg.slice('--root='.length);
-      if (!val) throw Object.assign(new Error('--root requires a directory path'), { exitCode: 2 });
+      if (!val || val.includes('\0')) {
+        throw Object.assign(new Error('--root requires a directory path'), { exitCode: 2 });
+      }
       root = resolve(val);
     } else if (arg.startsWith('-')) {
       throw Object.assign(new Error(`Unknown option: ${arg}`), { exitCode: 2 });
@@ -1252,15 +1469,25 @@ export function parseCliArgs(argv) {
 }
 
 export function runCli(argv, io = { stdout: s => process.stdout.write(`${s}\n`), stderr: s => process.stderr.write(`${s}\n`) }) {
+  const wantsJson = Array.isArray(argv) && argv.includes('--json');
   let parsed;
   try {
     parsed = parseCliArgs(argv);
   } catch (err) {
-    io.stderr(err.message);
-    return err.exitCode ?? 2;
+    const code = err.exitCode ?? 2;
+    if (wantsJson) {
+      io.stdout(JSON.stringify({ ok: false, error: err.message, exitCode: code }, null, 2));
+    } else {
+      io.stderr(err.message);
+    }
+    return code;
   }
 
   if (parsed.help || !parsed.command) {
+    if (!parsed.help && parsed.json) {
+      io.stdout(JSON.stringify({ ok: false, error: 'Missing command. Run with --help for usage.', exitCode: 2 }, null, 2));
+      return 2;
+    }
     io.stdout(usageText());
     return parsed.help ? 0 : 2;
   }
