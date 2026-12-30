@@ -215,32 +215,10 @@ function probeSentinelBrand(input: unknown): boolean {
   }
 }
 
-function makeSingleSignalIterable(input: unknown): Iterable<AbortSignal> {
-  let yielded = false;
-  const iterable = objectCreate(null) as Record<symbol, () => Iterator<AbortSignal>>;
-  iterable[symbolIterator] = () => {
-    const iter = objectCreate(null) as { next(): IteratorResult<AbortSignal> };
-    iter.next = () => {
-      const step = objectCreate(null) as { done: boolean; value: AbortSignal | undefined };
-      if (!yielded) {
-        yielded = true;
-        step.done = false;
-        step.value = input as AbortSignal;
-      } else {
-        step.done = true;
-        step.value = undefined;
-      }
-      return step as IteratorResult<AbortSignal>;
-    };
-    return iter;
-  };
-  return iterable as unknown as Iterable<AbortSignal>;
-}
-
 const sentinelBrandCheckSupported: boolean = (() => {
-  if (!nativeSignalAny || !nativeSignalPrototype || !NativeAbortController) return false;
+  if (!nativeSignalAny || !nativeSignalPrototype || !NativeAbortController || !abortControllerSignalGet) return false;
   try {
-    const real = reflectApply(abortControllerSignalGet!, new NativeAbortController(), []) as AbortSignal;
+    const real = reflectApply(abortControllerSignalGet, new NativeAbortController(), []) as AbortSignal;
     const forged = objectCreate(nativeSignalPrototype);
     const syms = objectGetOwnPropertySymbols(real);
     for (let i = 0; i < syms.length; i++) {
@@ -254,14 +232,7 @@ const sentinelBrandCheckSupported: boolean = (() => {
 })();
 
 function hasAbortSignalBrand(input: unknown): boolean {
-  if (!nativeSignalAny) return true;
-  if (sentinelBrandCheckSupported) return probeSentinelBrand(input);
-  try {
-    nativeSignalAny(makeSingleSignalIterable(input));
-    return true;
-  } catch {
-    return false;
-  }
+  return sentinelBrandCheckSupported ? probeSentinelBrand(input) : true;
 }
 
 function hasProxyChain(value: unknown): boolean {
