@@ -935,6 +935,8 @@ class EvmLifecycle implements EvmTxLifecycle {
       // Cancels are a CAS from 'prepared': a send marker written by another tab after this list() wins (CONFLICT).
       let current: readonly Intent[] = records, stale = false;
       for (const record of records) {
+        // Another chain's record is never moved here. It stays listed and unresolved, and must not fail the whole unlock.
+        if (record.binding.chain !== 'evm' || record.submission.chain !== 'evm') continue;
         if (!this.#abandonedCandidate(record) || record.action !== 'approve' || !this.#journal.hasLocalPreparation(record)) continue;
         const cancelled = await this.#serial(() => this.#journal.observe(record.intentId, { state: 'failed', hash: null, from: 'prepared' }));
         if (!cancelled.ok && cancelled.error.code !== 'CONFLICT') return stop(cancelled.error.code);

@@ -232,3 +232,32 @@ test('a cancel that could not be stored does not wedge the preparation in this i
   assert.equal((await stored(env, prepared.intentId)).state, 'failed');
   err(await env.life.submit(prepared), 'CONFLICT'); assert.equal(env.wallet.sends, 0);
 }));
+
+// ---------- FU-01-2 ----------
+async function putIntent(env, intent) {
+  const id = createHash('sha256').update(intent.intentId).digest('hex').slice(0, 32);
+  val(await env.vault.commit(env.session.sessionId, env.journal.currentRevision(), [{ op: 'put', record: { id, kind: 'journal', schemaVersion: 1, payload: encodeIntentPayload(intent) } }]));
+}
+const solana = (env, action, seed) => ({ version: 2, intentId: Buffer.alloc(32, seed).toString('base64url'), account: '1'.repeat(32), action, state: 'prepared',
+  binding: { chain: 'solana', networkId: 'local-sol', deploymentId: 'escrow-v1', tradeId: 'c'.repeat(64) }, walletGeneration: 0, expectedEscrowState: 'absent', preparedRequest: '{"x":1}',
+  submission: { chain: 'solana', signature: null, blockhash: '1'.repeat(32), lastValidBlockHeight: '5' }, replacementOf: null, createdAt: 1, updatedAt: 1, sendMarkedAt: null, originProfileId: env.session.profileId });
+test('FU-01-2 recover leaves stored Solana preparations listed and untouched and still cancels an unsent EVM approval', t => withEnv(t, async env => {
+  const evm = val(await env.life.prepare(approve()));
+  const foreign = [solana(env, 'approve', 1), solana(env, 'fund', 2)];
+  for (const intent of foreign) await putIntent(env, intent);
+  await start(env);
+  assert.deepEqual(val(await env.life.recover()).map(intent => intent.intentId).sort(), foreign.map(intent => intent.intentId).sort());
+  for (const intent of foreign) assert.deepEqual(await stored(env, intent.intentId), intent);
+  assert.equal((await stored(env, evm.intentId)).state, 'failed');
+  val(await env.life.prepare(fund()));
+}));
+test('FU-01-2 a damaged EVM record still fails recovery closed beside a Solana record', t => withEnv(t, async env => {
+  const evm = val(await env.life.prepare(approve()));
+  await putIntent(env, solana(env, 'approve', 1));
+  env.life.dispose(); env.journal.dispose();
+  env.journal = createLifecycleJournal({ vault: env.vault, session: env.session, validateCanonical: () => ({ ok: false, error: { code: 'INTEGRITY_FAILURE' } }) });
+  env.life = createEvmTxLifecycle({ journal: env.journal, reader: env.chain.reader(), wallet: env.wallet.request, policy, retry });
+  await env.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: 1 });
+  err(await env.life.recover(), 'INTEGRITY_FAILURE');
+  assert.equal((await stored(env, evm.intentId)).state, 'prepared');
+}));
