@@ -140,3 +140,210 @@ test('historical bound client with current tooling stages twice exactly; current
  console.log(JSON.stringify({fixture:'historical-bound-client-current-tooling',sourceCommit:fixture.sourceCommit,sourceTree:fixture.sourceTree,
   toolingHashes:fixture.toolingHashes,currentSourceDistributionQualified:false,semanticApproval:false,published:false}));
 });
+
+test('manifest and reviewPacket reject -0, non-plain/stale docs, and Object.prototype pollution without invoking accessors or setters',()=>{
+ const negZero=specimen();negZero.build.independentWitnesses=-0;
+ assert.throws(()=>validateManifest(negZero),/DISTRIBUTION_MANIFEST_INVALID/);
+
+ const validDocs={engineeringConsistency:true,semanticApproval:false,published:false,approvedRelease:null,sourceCommit:'a'.repeat(40),linkReportDigest:sha256('links')};
+ const arrayDocs=Object.assign([],validDocs);
+ const protoDocs=Object.assign(Object.create({inherited:true}),validDocs);
+ const revocableDocs=Proxy.revocable(validDocs,{});revocableDocs.revoke();
+ for(const badDocs of [
+  arrayDocs,protoDocs,new Date(),revocableDocs.proxy,
+  {...validDocs,stale:['apps/web/src/ui/locale/en.ts']},{...validDocs,stale:'not-an-array'},
+  {...validDocs,stale:[],staleClaims:['C1']},{...validDocs,stale:[],staleClaims:'not-an-array'},
+  {...validDocs,stale:[],staleClaims:[],bindingDrift:{changedCopyKeys:['k']}},
+  {...validDocs,stale:[],staleClaims:[],bindingDrift:null},
+ ]){
+  assert.throws(()=>reviewPacket(badDocs),/DISTRIBUTION_MANIFEST_INVALID/);
+ }
+ assert.equal(reviewPacket({...validDocs,stale:[],staleClaims:[]}).documentation.sourceCommit,'a'.repeat(40));
+
+ // Prototype pollution immunity: Object.prototype.{value, [Symbol.iterator], path/0 setters, enumerable} must not bypass validation or fire setters.
+ const proto=Object.prototype;
+ let getterHits=0,setterHits=0;
+ const accessorManifest=specimen();
+ Object.defineProperty(accessorManifest.build,'profile',{enumerable:true,get(){getterHits++;return 'default-meta-client+scriptless-source-portal+unpublished-wiki';}});
+ const accessorListManifest=specimen();
+ Object.defineProperty(accessorListManifest.assets,'0',{enumerable:true,get(){getterHits++;return {path:'client/index.html',bytes:1,sha256:sha256('x')};}});
+ const accessorDocs={...validDocs};
+ Object.defineProperty(accessorDocs,'sourceCommit',{enumerable:true,get(){getterHits++;return 'a'.repeat(40);}});
+ try{
+  Object.defineProperty(proto,'path',{configurable:true,set(){setterHits++;},get(){return undefined;}});
+  Object.defineProperty(proto,'0',{configurable:true,set(){setterHits++;},get(){return undefined;}});
+  Object.defineProperty(proto,'value',{configurable:true,writable:true,value:'polluted'});
+  Object.defineProperty(proto,'enumerable',{configurable:true,writable:true,value:true});
+  Object.defineProperty(proto,Symbol.iterator,{configurable:true,writable:true,value:function*(){yield 0;}});
+  assert.throws(()=>validateManifest(accessorManifest),/DISTRIBUTION_MANIFEST_INVALID/);
+  assert.throws(()=>validateManifest(accessorListManifest),/DISTRIBUTION_MANIFEST_INVALID/);
+  assert.throws(()=>reviewPacket(accessorDocs),/DISTRIBUTION_MANIFEST_INVALID/);
+  const clean=validateManifest(specimen());
+  assert.equal(clean.assets.length>0,true);
+  assert.equal(reviewPacket(validDocs).documentation.sourceCommit,'a'.repeat(40));
+ }finally{
+  delete proto.value;
+  delete proto.enumerable;
+  delete proto[Symbol.iterator];
+  delete proto.path;
+  delete proto['0'];
+ }
+ assert.equal(getterHits,0);
+ assert.equal(setterHits,0);
+});
+
+test('stage CLI and stageUnsignedDistribution refuse duplicate/unknown flags, polluted/hostile options, and symlinked-ROOT escapes',async t=>{
+ const parent=await mkdtemp(join(tmpdir(),'p2p-stage-cli-'));t.after(()=>rm(parent,{recursive:true,force:true}));
+ const outA=join(parent,'out-a'),outB=join(parent,'out-b');
+ for(const args of [['--out',outA,'--out',outB],['--out',''],[],['--unknown',outA],['--out',outA,'extra']]){
+  const result=spawnSync(process.execPath,['scripts/distribution/stage.mjs',...args],{encoding:'utf8',timeout:15000});
+  assert.equal(result.status,1,result.stderr);
+  assert.equal(result.stderr,'');
+  assert.deepEqual(JSON.parse(result.stdout),{ok:false,error:{code:'DISTRIBUTION_STAGE_REFUSED'},releaseEnabled:false,published:false});
+ }
+ await assert.rejects(lstat(outA),{code:'ENOENT'});
+ await assert.rejects(lstat(outB),{code:'ENOENT'});
+
+ // M1: stageUnsignedDistribution options must reject Object.prototype.outDir, getters, extra keys, and revoked Proxies as DISTRIBUTION_OUTPUT.
+ const proto=Object.prototype;
+ let optGetterHit=0;
+ const getterOpts={};
+ Object.defineProperty(getterOpts,'outDir',{enumerable:true,get(){optGetterHit++;return outA;}});
+ const revOpts=Proxy.revocable({outDir:outA},{});revOpts.revoke();
+ try{
+  Object.defineProperty(proto,'outDir',{configurable:true,writable:true,value:join(parent,'nonexistent','polluted')});
+  await assert.rejects(stageUnsignedDistribution(),{message:'DISTRIBUTION_OUTPUT'});
+  await assert.rejects(stageUnsignedDistribution({}),{message:'DISTRIBUTION_OUTPUT'});
+  await assert.rejects(stageUnsignedDistribution(getterOpts),{message:'DISTRIBUTION_OUTPUT'});
+  await assert.rejects(stageUnsignedDistribution(revOpts.proxy),{message:'DISTRIBUTION_OUTPUT'});
+  await assert.rejects(stageUnsignedDistribution({outDir:outA,extra:1}),{message:'DISTRIBUTION_OUTPUT'});
+ }finally{
+  delete proto.outDir;
+ }
+ assert.equal(optGetterHit,0);
+
+ // M4: invoking stage.mjs via a symlinked repo path must still enforce source-tree containment against realpath(ROOT).
+ const repoLink=join(parent,'repo-link');
+ await symlink(process.cwd(),repoLink);
+ const escapedTarget=resolve('scripts/distribution/should-not-create');
+ const symlinkRun=spawnSync(process.execPath,['--preserve-symlinks','-e',`import {stageUnsignedDistribution} from ${JSON.stringify(join(repoLink,'scripts/distribution/stage.mjs'))}; try { await stageUnsignedDistribution({outDir:${JSON.stringify(escapedTarget)}}); console.log('UNEXPECTED_OK'); } catch (e) { console.log(e.message); }`],{encoding:'utf8',timeout:15000});
+ assert.equal(symlinkRun.status,0,symlinkRun.stderr);
+ assert.equal(symlinkRun.stdout.trim(),'DISTRIBUTION_OUTPUT');
+ await assert.rejects(lstat(escapedTarget),{code:'ENOENT'});
+});
+
+test('verifyDistribution enforces linear-time non-public content scanning, prototype-safe readRegular, cross-artifact bindings, and build evidence',async t=>{
+ const parent=await mkdtemp(join(tmpdir(),'p2p-verify-hardening-'));t.after(()=>rm(parent,{recursive:true,force:true}));
+ const fixture=await createBoundDistributionFixture();t.after(()=>fixture.dispose());
+ const staged=await fixture.stage(join(parent,'staged'));
+
+ for(const badDir of [null,undefined,'','/tmp/a\0b',`${parent}/staged/../staged`]){
+  await assert.rejects(verifyDistribution(badDir,staged.manifest),/DISTRIBUTION_DIRECTORY/);
+ }
+
+ // Helper that re-binds a single asset + manifest on disk so only semantic/policy checks can catch tampering.
+ const rebindAsset=async(assetPath,nextBytes)=>{
+  const nextManifest=clone(staged.manifest);
+  const row=nextManifest.assets.find(a=>a.path===assetPath);
+  row.bytes=nextBytes.length;row.sha256=sha256(nextBytes);
+  const copyPair=PUBLIC_COPIES.find(([,target])=>target===assetPath);
+  if(copyPair){
+   const srcRow=nextManifest.source.inputs.find(i=>i.path===copyPair[0]);
+   if(srcRow){srcRow.bytes=nextBytes.length;srcRow.sha256=sha256(nextBytes);}
+  }
+  nextManifest.assetSetSha256=sha256(JSON.stringify(nextManifest.assets));
+  const diskManifest=manifestBytes(nextManifest);
+  await writeFile(resolve(staged.directory,assetPath),nextBytes);
+  await writeFile(resolve(staged.directory,'distribution-manifest.json'),diskManifest);
+  return nextManifest;
+ };
+ const savedManifestBytes=await readFile(resolve(staged.directory,'distribution-manifest.json'));
+ const restoreFile=async(assetPath,originalBytes)=>{
+  await writeFile(resolve(staged.directory,assetPath),originalBytes);
+  await writeFile(resolve(staged.directory,'distribution-manifest.json'),savedManifestBytes);
+ };
+
+ // 1. Non-public content (private keys, NUL byte, credential URLs) must fail DISTRIBUTION_NON_PUBLIC_CONTENT (never swallowed as NON_TEXT),
+ // while invalid UTF-8 fails DISTRIBUTION_NON_TEXT and 80KB adversarial ReDoS text completes in linear time (< 1000ms).
+ const mdPath='public/CANONICAL-EVM.md',savedMd=await readFile(resolve(staged.directory,mdPath));
+ try{
+  for(const forbidden of [
+   Buffer.from('-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n'),
+   Buffer.from('-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\n'),
+   Buffer.from('hello\0world'),
+   Buffer.from('see https://alice:secret@example.com/path\n'),
+   Buffer.from('see https://@@example.com/path\n'),
+  ]){
+   const m=await rebindAsset(mdPath,forbidden);
+   await assert.rejects(verifyDistribution(staged.directory,m),{message:'DISTRIBUTION_NON_PUBLIC_CONTENT'});
+  }
+  const invalidUtf8=Buffer.from([0xff,0xfe,0x00,0x41]);
+  const mUtf8=await rebindAsset(mdPath,invalidUtf8);
+  await assert.rejects(verifyDistribution(staged.directory,mUtf8),{message:'DISTRIBUTION_NON_TEXT'});
+
+  // H1: 80KB long ASCII run with :// and no @ (catastrophic O(N^2) backtracking under old regex) must verify quickly.
+  const redosProbe=Buffer.from('a'.repeat(40_000)+'://'+'b'.repeat(40_000)+'\nhttps://@example.com/\n-----BEGIN RSAPRIVATE KEY-----\n');
+  const mLinear=await rebindAsset(mdPath,redosProbe);
+  const t0=Date.now();
+  assert.equal(await verifyDistribution(staged.directory,mLinear),true);
+  assert.ok(Date.now()-t0<1500,`linear text scan expected < 1500ms, took ${Date.now()-t0}ms`);
+
+  // 2. sourceMappingURL in public/ must be caught by inspectArtifactFiles during verifyDistribution.
+  const mMap=await rebindAsset(mdPath,Buffer.from('# doc\n//# sourceMappingURL=leak.map\n'));
+  await assert.rejects(verifyDistribution(staged.directory,mMap),/ARTIFACT_POLICY/);
+ }finally{await restoreFile(mdPath,savedMd);}
+
+ // M1: Object.prototype.{executable, max} pollution must not let 0o755 executable files pass or break max bounds.
+ const proto=Object.prototype;
+ try{
+  Object.defineProperty(proto,'executable',{configurable:true,writable:true,value:true});
+  Object.defineProperty(proto,'max',{configurable:true,writable:true,value:0});
+  assert.equal(await verifyDistribution(staged.directory,staged.manifest),true);
+  await chmod(resolve(staged.directory,mdPath),0o755);
+  await assert.rejects(verifyDistribution(staged.directory,staged.manifest),{message:'DISTRIBUTION_FILE'});
+ }finally{
+  await chmod(resolve(staged.directory,mdPath),0o644);
+  delete proto.executable;
+  delete proto.max;
+ }
+
+ // 3. Mismatched portal sourceStatusSha256 vs manifest.source.statusSha256 must fail verifyDistribution.
+ const mismatchManifest=clone(staged.manifest);
+ mismatchManifest.source.statusSha256=sha256('tampered-status');
+ await writeFile(resolve(staged.directory,'distribution-manifest.json'),manifestBytes(mismatchManifest));
+ try{
+  await assert.rejects(verifyDistribution(staged.directory,mismatchManifest),/DISTRIBUTION_SOURCE_CHANGED/);
+ }finally{
+  await writeFile(resolve(staged.directory,'distribution-manifest.json'),savedManifestBytes);
+ }
+
+ // 4 (M2): Tampered wiki/docs-consistency.json with non-empty stale, omitted stale, non-empty staleClaims, or bindingDrift must fail.
+ const docsPath='wiki/docs-consistency.json',savedDocs=await readFile(resolve(staged.directory,docsPath));
+ try{
+  const baseDocs=JSON.parse(savedDocs.toString('utf8'));
+  const omittedStale=clone(baseDocs);delete omittedStale.stale;
+  const omittedClaims=clone(baseDocs);delete omittedClaims.staleClaims;
+  for(const tamperedDocs of [
+   {...baseDocs,stale:['apps/web/src/ui/locale/en.ts']},
+   omittedStale,
+   omittedClaims,
+   {...baseDocs,stale:[],staleClaims:['C1']},
+   {...baseDocs,stale:[],staleClaims:[],bindingDrift:{changedCopyKeys:['k'],unreadable:[]}},
+  ]){
+   const mStale=await rebindAsset(docsPath,Buffer.from(JSON.stringify(tamperedDocs,null,2)+'\n'));
+   await assert.rejects(verifyDistribution(staged.directory,mStale),/DISTRIBUTION_REVIEW_PACKET|DISTRIBUTION_MANIFEST_INVALID/);
+  }
+ }finally{await restoreFile(docsPath,savedDocs);}
+
+ // 5 (L1): Tampered client/local-build-evidence.json claiming ReleaseEnabled: 1 or signedRelease: true must fail verifyDistribution.
+ const evPath='client/local-build-evidence.json',savedEv=await readFile(resolve(staged.directory,evPath));
+ try{
+  const badEv=JSON.parse(savedEv.toString('utf8'));
+  badEv.ReleaseEnabled=1;badEv.signedRelease=true;
+  const mEv=await rebindAsset(evPath,Buffer.from(JSON.stringify(badEv,null,2)+'\n'));
+  await assert.rejects(verifyDistribution(staged.directory,mEv),/DISTRIBUTION_BUILD_PROOF/);
+ }finally{await restoreFile(evPath,savedEv);}
+
+ // Restored directory still verifies cleanly.
+ assert.equal(await verifyDistribution(staged.directory,staged.manifest),true);
+});

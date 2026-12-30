@@ -9,17 +9,34 @@ export const MAX_FILES=256, MAX_FILE_BYTES=8*1024*1024, MAX_TOTAL_BYTES=64*1024*
 export const sha256=bytes=>createHash('sha256').update(bytes).digest('hex');
 export const compare=(a,b)=>a<b?-1:a>b?1:0;
 const refuse=()=>{throw Error('DISTRIBUTION_MANIFEST_INVALID');};
+const nativeHasOwn=Object.hasOwn,nativeDefineProperty=Object.defineProperty,nativeGetPrototypeOf=Object.getPrototypeOf;
+const nativeGetOwnPropertyDescriptor=Object.getOwnPropertyDescriptor,nativeOwnKeys=Reflect.ownKeys;
 const hash=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
-const integer=value=>Number.isSafeInteger(value)&&value>=0;
+const integer=value=>typeof value==='number'&&Number.isSafeInteger(value)&&!Object.is(value,-0)&&value>=0;
 function exact(value,keys){
- if(!value||typeof value!=='object'||![Object.prototype,null].includes(Object.getPrototypeOf(value)))return refuse();
- const names=Reflect.ownKeys(value);if(names.length!==keys.length||names.some(key=>typeof key!=='string'||!keys.includes(key)))return refuse();
- const copy={};for(const key of keys){const d=Object.getOwnPropertyDescriptor(value,key);if(!d||!d.enumerable||!('value'in d))return refuse();copy[key]=d.value;}return copy;
+ if(!value||typeof value!=='object'||Array.isArray(value))return refuse();
+ const proto=nativeGetPrototypeOf(value);if(proto!==Object.prototype&&proto!==null)return refuse();
+ const names=nativeOwnKeys(value);if(names.length!==keys.length||names.some(key=>typeof key!=='string'||!keys.includes(key)))return refuse();
+ const copy={};
+ for(const key of keys){
+  const d=nativeGetOwnPropertyDescriptor(value,key);if(!d||!d.enumerable||!nativeHasOwn(d,'value'))return refuse();
+  const desc=Object.create(null);desc.value=d.value;desc.enumerable=true;desc.writable=true;desc.configurable=true;
+  nativeDefineProperty(copy,key,desc);
+ }
+ return copy;
 }
 function list(value,max=MAX_FILES){
- if(!Array.isArray(value)||Object.getPrototypeOf(value)!==Array.prototype)return refuse();
- const size=Object.getOwnPropertyDescriptor(value,'length')?.value;if(!integer(size)||size>max||Reflect.ownKeys(value).length!==size+1)return refuse();
- return Array.from({length:size},(_,i)=>{const d=Object.getOwnPropertyDescriptor(value,String(i));if(!d||!d.enumerable||!('value'in d))return refuse();return d.value;});
+ if(!Array.isArray(value)||nativeGetPrototypeOf(value)!==Array.prototype)return refuse();
+ const lenDesc=nativeGetOwnPropertyDescriptor(value,'length');
+ const size=lenDesc&&nativeHasOwn(lenDesc,'value')?lenDesc.value:undefined;
+ if(!integer(size)||size>max||nativeOwnKeys(value).length!==size+1)return refuse();
+ const out=new Array(size);
+ for(let i=0;i<size;i++){
+  const d=nativeGetOwnPropertyDescriptor(value,String(i));if(!d||!d.enumerable||!nativeHasOwn(d,'value'))return refuse();
+  const desc=Object.create(null);desc.value=d.value;desc.enumerable=true;desc.writable=true;desc.configurable=true;
+  nativeDefineProperty(out,i,desc);
+ }
+ return out;
 }
 export const WIKI_NAMES=Object.freeze(['Home','Getting-Started','Privacy-and-Recovery','Wallet-and-QR-Safety','Architecture-and-Development','Codespaces-Test-Lab','Security-and-Release']);
 export const PUBLIC_COPIES=Object.freeze([
@@ -80,11 +97,12 @@ export function validateManifest(input){
   const inputs=new Map(source.inputs.map(record=>[record.path,record]));
   if([...RECIPE_INPUTS,...PUBLIC_COPIES.map(([path])=>path)].some(path=>!inputs.has(path)))return refuse();
   const build=exact(m.build,['profile','node','npm','vite','typescript','react','reactDom','platform','arch','nodeExecutableSha256','passes','localBytesEqual','independentWitnesses']);
-  if(build.profile!=='default-meta-client+scriptless-source-portal+unpublished-wiki'||build.passes!==2||build.localBytesEqual!==true||build.independentWitnesses!==0||!hash(build.nodeExecutableSha256))return refuse();
+  if(build.profile!=='default-meta-client+scriptless-source-portal+unpublished-wiki'||build.passes!==2||build.localBytesEqual!==true||!Object.is(build.independentWitnesses,0)||!hash(build.nodeExecutableSha256))return refuse();
   for(const key of ['node','npm','vite','typescript','react','reactDom'])if(typeof build[key]!=='string'||!/^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$/.test(build[key]))return refuse();
   if(!['linux','darwin','win32'].includes(build.platform)||!['x64','arm64'].includes(build.arch))return refuse();
-  const approval=exact(m.approval,['signedRelease','releaseEnabled','approvedDeployment','hostHeadersVerified','independentReproducibility','published']);
-  if(Object.values(approval).some(value=>value!==false))return refuse();
+  const approvalKeys=['signedRelease','releaseEnabled','approvedDeployment','hostHeadersVerified','independentReproducibility','published'];
+  const approval=exact(m.approval,approvalKeys);
+  if(approvalKeys.some(key=>approval[key]!==false))return refuse();
   const assets=records(m.assets,true);if(!hash(m.assetSetSha256)||m.assetSetSha256!==sha256(JSON.stringify(assets)))return refuse();
   for(const[sourcePath,assetPath]of PUBLIC_COPIES){
    const source=inputs.get(sourcePath),asset=assets.find(record=>record.path===assetPath);
@@ -99,20 +117,32 @@ export const APPROVAL=Object.freeze({signedRelease:false,releaseEnabled:false,ap
 
 /** No imported review status can promote this unsigned inventory. Missing inputs remain explicit. */
 export function reviewPacket(docs){
- const values={};
- if(!docs||typeof docs!=='object')return refuse();
- for(const key of ['engineeringConsistency','semanticApproval','published','approvedRelease','sourceCommit','linkReportDigest']){
-  const d=Object.getOwnPropertyDescriptor(docs,key);if(!d||!d.enumerable||!('value'in d))return refuse();values[key]=d.value;
- }
- if(values.engineeringConsistency!==true||values.semanticApproval!==false||values.published!==false||values.approvedRelease!==null||
-    typeof values.sourceCommit!=='string'||!/^[a-f0-9]{40}$/.test(values.sourceCommit)||!hash(values.linkReportDigest))return refuse();
- return Object.freeze({format:'p2p-offramp/unsigned-distribution-review/v1',purpose:'local-unapproved-asset-inventory',approval:APPROVAL,
-  maintainedTrustKey:null,approvedRelease:null,approvedDeployment:null,signingEnvelope:null,publicationOrigin:null,ipfsRoot:null,
-  recovery:Object.freeze({executableIncluded:false,reason:'KEY_UNPINNED',authority:'existing-canonical-G25-builder-only',
-   preservedSourceReferences:Object.freeze(['public/BasicEscrow.json','public/BasicEscrow.sol','public/CANONICAL-EVM.md'])}),
-  documentation:Object.freeze({engineeringConsistency:true,semanticApproval:false,published:false,sourceCommit:values.sourceCommit,linkReportDigest:values.linkReportDigest}),
-  requiredExternalEvidence:Object.freeze(['authenticated-maintainer-trust-policy','qualified-original-deployment-profile','independent-builder-witness',
-   'fresh-locked-dependency-install-and-clean-source-witness','professional-security-and-cryptographic-review','physical-device-and-accessibility-qualification','actual-host-header-and-distribution-witness']),
-  excludedProtocols:Object.freeze(['archive-extraction','trust-rotation','nonempty-G15-deployment-wire','funding-authorization']),
-  signingHandoff:'Do not sign this inventory as G15. Use the maintained G15/G25 tools only after the actual policy/profile is approved; existing funded exits remain bound to their original authenticated ABI and deployment.'});
+ try{
+  if(!docs||typeof docs!=='object'||Array.isArray(docs))return refuse();
+  const proto=nativeGetPrototypeOf(docs);if(proto!==Object.prototype&&proto!==null)return refuse();
+  const values=Object.create(null);
+  for(const key of ['engineeringConsistency','semanticApproval','published','approvedRelease','sourceCommit','linkReportDigest']){
+   const d=nativeGetOwnPropertyDescriptor(docs,key);if(!d||!d.enumerable||!nativeHasOwn(d,'value'))return refuse();values[key]=d.value;
+  }
+  const staleDesc=nativeGetOwnPropertyDescriptor(docs,'stale');
+  if(staleDesc!==undefined){
+   if(!staleDesc.enumerable||!nativeHasOwn(staleDesc,'value')||list(staleDesc.value,0).length!==0)return refuse();
+  }
+  const claimsDesc=nativeGetOwnPropertyDescriptor(docs,'staleClaims');
+  if(claimsDesc!==undefined){
+   if(!claimsDesc.enumerable||!nativeHasOwn(claimsDesc,'value')||list(claimsDesc.value,0).length!==0)return refuse();
+  }
+  if(nativeGetOwnPropertyDescriptor(docs,'bindingDrift')!==undefined)return refuse();
+  if(values.engineeringConsistency!==true||values.semanticApproval!==false||values.published!==false||values.approvedRelease!==null||
+     typeof values.sourceCommit!=='string'||!/^[a-f0-9]{40}$/.test(values.sourceCommit)||!hash(values.linkReportDigest))return refuse();
+  return Object.freeze({format:'p2p-offramp/unsigned-distribution-review/v1',purpose:'local-unapproved-asset-inventory',approval:APPROVAL,
+   maintainedTrustKey:null,approvedRelease:null,approvedDeployment:null,signingEnvelope:null,publicationOrigin:null,ipfsRoot:null,
+   recovery:Object.freeze({executableIncluded:false,reason:'KEY_UNPINNED',authority:'existing-canonical-G25-builder-only',
+    preservedSourceReferences:Object.freeze(['public/BasicEscrow.json','public/BasicEscrow.sol','public/CANONICAL-EVM.md'])}),
+   documentation:Object.freeze({engineeringConsistency:true,semanticApproval:false,published:false,sourceCommit:values.sourceCommit,linkReportDigest:values.linkReportDigest}),
+   requiredExternalEvidence:Object.freeze(['authenticated-maintainer-trust-policy','qualified-original-deployment-profile','independent-builder-witness',
+    'fresh-locked-dependency-install-and-clean-source-witness','professional-security-and-cryptographic-review','physical-device-and-accessibility-qualification','actual-host-header-and-distribution-witness']),
+   excludedProtocols:Object.freeze(['archive-extraction','trust-rotation','nonempty-G15-deployment-wire','funding-authorization']),
+   signingHandoff:'Do not sign this inventory as G15. Use the maintained G15/G25 tools only after the actual policy/profile is approved; existing funded exits remain bound to their original authenticated ABI and deployment.'});
+ }catch{return refuse();}
 }
