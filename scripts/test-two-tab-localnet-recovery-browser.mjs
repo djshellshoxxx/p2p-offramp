@@ -120,6 +120,7 @@ try {
 
   // Create profiles and negotiate one accepted trade in Seller Tab A + Buyer
   await sellerTabA.getByLabel('New profile passphrase', { exact: true }).fill(PASS);
+  await sellerTabA.getByLabel('Confirm new passphrase', { exact: true }).fill(PASS);
   await sellerTabA.getByRole('button', { name: 'Create profile', exact: true }).click();
   await sellerTabA.locator('[data-private="localnet-profile"]').waitFor();
   await idle({ page: sellerTabA });
@@ -127,6 +128,8 @@ try {
   assert.ok(sellerProfileId);
 
   await buyerPage.getByLabel('New profile passphrase', { exact: true }).fill(PASS);
+
+  await buyerPage.getByLabel('Confirm new passphrase', { exact: true }).fill(PASS);
   await buyerPage.getByRole('button', { name: 'Create profile', exact: true }).click();
   await buyerPage.locator('[data-private="localnet-profile"]').waitFor();
   await idle({ page: buyerPage });

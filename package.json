@@ -66,6 +66,7 @@
     "test:peer:browser": "node scripts/test-peer-replay-browser.mjs",
     "test:relay:native": "node --import ./scripts/test-support/register-tsx.mjs --test --test-concurrency=1 scripts/tests/nostr-relay-native.test.mjs",
     "test:localnet:controller": "node --import ./scripts/test-support/register-tsx.mjs scripts/test-localnet-controller.mjs",
+    "test:localnet:journeys:browser": "node scripts/test-two-party-complete-journey-browser.mjs && node scripts/test-two-tab-localnet-recovery-browser.mjs && node scripts/test-trading-narrow-viewport-browser.mjs",
     "test:localnet:browser": "node --import ./scripts/test-support/register-tsx.mjs scripts/test-localnet-browser.mjs",
     "test:localnet:erc20": "node --import ./scripts/test-support/register-tsx.mjs scripts/test-localnet-erc20.mjs && node --import ./scripts/test-support/register-tsx.mjs scripts/test-localnet-erc20-independent.mjs",
     "test:localnet:erc20:browser": "node --import ./scripts/test-support/register-tsx.mjs scripts/test-localnet-erc20-browser.mjs",

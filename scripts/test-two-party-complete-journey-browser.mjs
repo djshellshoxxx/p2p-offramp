@@ -52,6 +52,7 @@ const reviewRegion = owner => owner.page.getByRole('region', { name: 'Wallet act
 
 async function createProfile(owner) {
   await owner.page.getByLabel('New profile passphrase', { exact: true }).fill(owner.passphrase);
+  await owner.page.getByLabel('Confirm new passphrase', { exact: true }).fill(owner.passphrase);
   await owner.page.getByRole('button', { name: 'Create profile', exact: true }).click();
   await owner.page.locator('[data-private="localnet-profile"]').waitFor();
   await idle(owner);

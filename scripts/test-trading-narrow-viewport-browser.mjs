@@ -188,12 +188,15 @@ try {
     try {
       await assertViewportGeometry(seller.page, `localnet-locked:${vp.name}`);
       await seller.page.getByLabel('New profile passphrase', { exact: true }).fill(PASS);
+      await seller.page.getByLabel('Confirm new passphrase', { exact: true }).fill(PASS);
       await seller.page.getByRole('button', { name: 'Create profile', exact: true }).click();
       await seller.page.locator('[data-private="localnet-profile"]').waitFor();
       await idle(seller);
       await assertViewportGeometry(seller.page, `localnet-unlocked:${vp.name}`);
 
       await buyer.page.getByLabel('New profile passphrase', { exact: true }).fill(PASS);
+
+      await buyer.page.getByLabel('Confirm new passphrase', { exact: true }).fill(PASS);
       await buyer.page.getByRole('button', { name: 'Create profile', exact: true }).click();
       await buyer.page.locator('[data-private="localnet-profile"]').waitFor();
       await idle(buyer);
