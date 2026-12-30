@@ -83,6 +83,13 @@ test('content that this module cannot validate is unchecked, never readable', as
   assert.equal(value.chains.solana.savedTrades, 1); assert.equal(value.chains.solana.deployments, 1);
 });
 
+test('one trade ID under two Solana deployments is two saved trades and never refuses the whole file', async () => {
+  const proposal = (n, deploymentId) => ({ id: id(n), kind: 'trade', schemaVersion: 1, payload: encode({ format: 'p2p-offramp/solana-local-funding-proposal-record/v1',
+    proposal: {}, binding: { chain: 'solana', networkId: 'solana-local', deploymentId, tradeId: '3'.repeat(64) }, role: 'seller', originProfileId: PROFILE, configuration: {} }) });
+  const value = await project(snapshot([proposal(1, 'escrow-a'), proposal(2, 'escrow-b'), proposal(3, 'escrow-b')]), 'absent');
+  assert.equal(value.chains.solana.savedTrades, 2); assert.equal(value.chains.solana.deployments, 2);
+});
+
 test('no private value of any record reaches the projection', async () => {
   const secret = token(9);
   const identity = { format: 'p2p-offramp-messaging-identity', version: 1, profileId: PROFILE, identityRecordId: id(1), purpose: 'messaging',

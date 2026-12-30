@@ -40,7 +40,11 @@ export interface BackupChainCounts {
 }
 /** 'incomplete': at least one record is not recoverable by this version. 'unchecked': none failed, some were not validated. */
 export type BackupRecoverability = 'empty' | 'readable' | 'unchecked' | 'incomplete';
-/** Comparison with the row stored in this browser only. Even 'same' is no proof that a newer copy does not exist. */
+/**
+ * Comparison with the row stored in this browser only. Even 'same' is no proof that a newer copy does not exist.
+ * 'file-older' and 'file-newer' order revision numbers under one key only. A copied or rolled-back browser profile keeps
+ * its key and counts on independently, so neither label proves that one side contains the records of the other.
+ */
 export type BackupStoredCopy = 'absent' | 'same' | 'file-older' | 'file-newer' | 'different' | 'unknown';
 export interface BackupInspection {
   readonly scope: 'backup-file-inspection-v1';
@@ -113,12 +117,12 @@ function trade(record: PrivateRecordV1, found: Tally): Verdict {
       const document = intentData(raw, ['format', 'document', 'role', 'originProfileId']).document as Record<string, unknown>;
       const network = document.network as Record<string, unknown>;
       const deployment = key(reference(network.networkId), reference(network.deploymentId)), id = reference(document.termsHash);
-      found.solana.saved.add(id); found.solana.deployments.add(deployment); return 'unchecked';
+      found.solana.saved.add(key(deployment, id)); found.solana.deployments.add(deployment); return 'unchecked';
     }
     case SOLANA_PROPOSAL: {
       const binding = intentData(raw, ['format', 'proposal', 'binding', 'role', 'originProfileId', 'configuration']).binding as Record<string, unknown>;
       const deployment = key(reference(binding.networkId), reference(binding.deploymentId)), id = reference(binding.tradeId);
-      found.solana.saved.add(id); found.solana.deployments.add(deployment); return 'unchecked';
+      found.solana.saved.add(key(deployment, id)); found.solana.deployments.add(deployment); return 'unchecked';
     }
     default: return 'unchecked';
   }
