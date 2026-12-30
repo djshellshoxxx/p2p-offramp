@@ -117,12 +117,13 @@ export async function sha256File(filePath) {
 }
 
 async function resolveForgePath(searchPath) {
-  let candidate;
+  let candidate = null;
   try { candidate = resolveTool('forge', searchPath ?? ''); }
-  catch { throw new KitError('TOOLCHAIN_MISSING'); }
+  catch { candidate = null; }
   for (const directory of String(searchPath ?? '').split(delimiter)) {
+    if (!directory) continue;
     const entry = join(directory, 'forge');
-    if (entry === candidate) break;
+    if (candidate !== null && entry === candidate) break;
     try {
       if (statSync(entry).isFile()) {
         accessSync(entry, constants.X_OK);
@@ -132,6 +133,7 @@ async function resolveForgePath(searchPath) {
       if (error instanceof KitError) throw error;
     }
   }
+  if (candidate === null) throw new KitError('TOOLCHAIN_MISSING');
   let resolved;
   try { resolved = await fsPromises.realpath(candidate); }
   catch (error) { throw new KitError(error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? 'TOOLCHAIN_MISSING' : 'TOOLCHAIN_MISMATCH'); }
