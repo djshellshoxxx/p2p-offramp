@@ -897,7 +897,7 @@ export class SolanaRecoveryController {
         this.#abort.signal, () => this.#guard(epoch)));
       this.#guard(epoch);
       this.#proposals.delete(proposalId);
-      this.#journals.delete(bindingId(proposal.value.binding));
+      if (!this.#paired(proposal)) this.#journals.delete(bindingId(proposal.value.binding));
       if (this.#fundingWallet?.proposal === proposal) { this.#fundingWallet = null; this.#wallet = null; }
       return;
     }

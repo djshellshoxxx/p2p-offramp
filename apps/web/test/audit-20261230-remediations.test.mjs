@@ -455,4 +455,75 @@ test('audit-L3: non-BMP emoji at preview slice boundaries never splits UTF-16 su
   assert.equal(loaded.found, true);
   assert.equal(loaded.recoveredFromCorruption, false);
   assert.equal(loaded.state.entries.length, 1);
+
+  // Overlong >32-char @handle truncated across preview limit must remain strictly idempotent with verifyPersistedEvidenceRecord.
+  const overlongHandleNote = `${'x'.repeat(113)} @${'b'.repeat(40)}`;
+  const handleEntry = await createEvidenceEntry({
+    tradeId,
+    termsHash: tradeId,
+    role: 'buyer',
+    kind: 'payment-reference',
+    createdAtSeconds: '1700000300',
+    note: overlongHandleNote,
+  });
+  assert.equal(handleEntry.ok, true);
+  const savedHandle = await saveTradeEvidenceState(storage, {
+    termsHash: tradeId,
+    tradeId,
+    disputeOpenedAtSeconds: null,
+    disputeSummaryNote: null,
+    entries: [handleEntry.value.record],
+    updatedAtSeconds: '1700000400',
+  });
+  assert.equal(savedHandle.ok, true, `overlong-handle save failed: ${JSON.stringify(savedHandle)}`);
+});
+
+test('audit-M1-polish: removing an rpcUrl-mismatched proposal paired with an active trade preserves active trade journalVersion, watchOnly refuses, available records refuse INVALID_INPUT, and >32nd omitted trade remains exportable', async t => {
+  const f = await solanaFixture(t);
+  f.env.cluster.setEscrow();
+  solanaSuccess(await f.importRecovery());
+  const activeTradeId = f.recovery.termsHash;
+  const activeBefore = f.controller.snapshot().trades.find(tr => tr.id === activeTradeId);
+  assert.equal(activeBefore.bindingStatus, 'available');
+  assert.ok(activeBefore.journalVersion !== null, 'active trade has journalVersion populated');
+
+  // Seed an rpcUrl-mismatched proposal paired with the SAME binding as the active trade + 33 other mismatched recovery trades.
+  const rpcMismatchConfig = { ...f.config, rpcUrl: 'http://127.0.0.1:19999/' };
+  const pairedProposal = { format: SOLANA_FUNDING_PROPOSAL_FORMAT, terms: f.env.terms };
+  const pairedRecord = (await createSolanaFundingProposalRecord(jsonBytes(pairedProposal), rpcMismatchConfig, f.id)).record;
+  const extraTrades = [];
+  for (let i = 10; i < 43; i++) extraTrades.push(await makeMismatchedSolanaTrade(f, i));
+  const reopened = solanaSuccess(await f.seed([pairedRecord, ...extraTrades.map(x => x.record)]));
+
+  // One of the 33 mismatched trades is omitted from snapshot.trades (>32 cap), yet recovery.export MUST still succeed on ALL 33!
+  const shownIds = new Set(reopened.snapshot.trades.map(tr => tr.id));
+  const omittedTrade = extraTrades.find(x => !shownIds.has(x.doc.termsHash));
+  assert.ok(omittedTrade, 'at least one mismatched trade is omitted beyond 32-record display cap');
+  assert.equal(reopened.snapshot.omittedMismatchedCount, 2, '33 mismatched trades + 1 mismatched proposal = 34 mismatched -> 2 omitted');
+  const exportedOmitted = solanaSuccess(await f.controller.dispatch({ type: 'recovery.export', tradeId: omittedTrade.doc.termsHash }));
+  assert.deepEqual(JSON.parse(exportedOmitted.recoveryJson), omittedTrade.doc);
+
+  // Available trade refuses unverifiedMismatchAcknowledged with INVALID_INPUT.
+  assert.equal(
+    (await f.controller.dispatch({ type: 'recovery.archive', tradeId: activeTradeId, confirmed: true, unverifiedMismatchAcknowledged: true })).code,
+    'INVALID_INPUT',
+  );
+
+  // Removing the rpcUrl-mismatched paired proposal preserves the active trade's in-memory journalVersion!
+  const afterRemove = solanaSuccess(await f.controller.dispatch({
+    type: 'funding.proposal.archive', proposalId: pairedRecord.id, confirmed: true, unverifiedMismatchAcknowledged: true,
+  }));
+  const activeAfter = afterRemove.snapshot.trades.find(tr => tr.id === activeTradeId);
+  assert.equal(activeAfter.journalVersion, activeBefore.journalVersion, 'paired active trade retains journalVersion after mismatched proposal removal');
+
+  // Watch-only refuses mismatched removal and hides canRemoveMismatched.
+  const watch = new SolanaRecoveryController(f.config, null, f.env.cluster.rpc, null, { store: f.data, watchOnly: true });
+  t.after(() => watch.dispose());
+  solanaSuccess(await f.controller.dispatch({ type: 'profile.lock' }));
+  const watchOpen = solanaSuccess(await watch.dispatch({ type: 'profile.unlock', profileId: f.id, passphrase: SOL_PASS }));
+  assert.ok(watchOpen.snapshot.trades.every(tr => tr.canRemoveMismatched === false));
+  assert.equal(
+    (await watch.dispatch({ type: 'recovery.archive', tradeId: extraTrades[0].doc.termsHash, confirmed: true, unverifiedMismatchAcknowledged: true })).code,
+    'WALLET_REQUIRED',
+  );
 });

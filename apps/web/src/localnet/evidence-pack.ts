@@ -597,10 +597,19 @@ export function redactPaymentReferencePreview(reference: string): string {
 
 function buildRedactedNotePreview(note: string | null): string | null {
   if (note === null) return null;
-  const sanitized = redactSensitiveEvidenceText(note).replace(/\s+/g, ' ').trim();
-  if (sanitized.length === 0) return null;
-  if (sanitized.length <= EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars) return sanitized;
-  return `${sliceCodePointsWithinUtf16Limit(sanitized, EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars - 3)}...`;
+  let current = redactSensitiveEvidenceText(note).replace(/\s+/g, ' ').trim();
+  if (current.length === 0) return null;
+  for (let pass = 0; pass < 3; pass++) {
+    const truncated = current.length <= EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars
+      ? current
+      : `${sliceCodePointsWithinUtf16Limit(current, EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars - 3)}...`;
+    const rechecked = redactSensitiveEvidenceText(truncated).replace(/\s+/g, ' ').trim();
+    if (rechecked === truncated && rechecked.length <= EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars) return rechecked;
+    current = rechecked;
+  }
+  return current.length <= EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars
+    ? current
+    : `${sliceCodePointsWithinUtf16Limit(current, EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars - 3)}...`;
 }
 
 /** Formats a non-negative integer second countdown into compact, readable duration text. */

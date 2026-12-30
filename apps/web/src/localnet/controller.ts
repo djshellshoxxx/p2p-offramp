@@ -1172,11 +1172,15 @@ export class LocalnetController {
     if (!this.#deliveryTracker) return false;
     for (const [id, entry] of this.#chatDelivery) {
       const snap = this.#deliveryTracker.getMessage(id, nowMs);
-      if (!snap.ok || snap.value.status === 'accepted') {
+      if (!snap.ok) {
         this.#chatDelivery.delete(id);
         this.#retransmit?.remove(entry.eventId);
-        this.#deliveryTracker.remove(id);
-        return true;
+        continue;
+      }
+      if (snap.value.status === 'accepted') {
+        this.#chatDelivery.delete(id);
+        this.#retransmit?.remove(entry.eventId);
+        if (this.#deliveryTracker.remove(id)) return true;
       }
     }
     return false;
@@ -1609,7 +1613,9 @@ export class LocalnetController {
           if (review.public.action !== 'offer') return;
           const session = this.#exchange!.session(review.sessionId!);
           if (!session || session.state !== 'taken') fail('OUT_OF_ORDER');
-          const found = this.#book!.revalidate(adBookKey(session.seller, session.orderId));
+          const key = adBookKey(session.seller, session.orderId);
+          if (this.#exchange!.isListingConsumed(key)) fail('AD_UNAVAILABLE');
+          const found = this.#book!.revalidate(key);
           if (!found.ok) fail('AD_UNAVAILABLE');
           const snap = this.#exchange!.sessionAdSnapshot(session.id);
           if (snap && (found.ad.ad.assetId !== snap.assetId || found.ad.ad.amountMin !== snap.amountMin ||
