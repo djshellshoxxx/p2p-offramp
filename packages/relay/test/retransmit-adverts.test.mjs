@@ -108,3 +108,43 @@ test('the record of deleted orders is bounded; a deletion beyond it is refused b
   assert.equal(ok(store.canRetry(ad.id, MS + 10_000)).reason, 'withdrawn');
   ok(register(store, 'deletion', fakeDeletion(9999), MS + 3_600_000)); // the earlier records are released by time
 });
+
+test('an older revision is never sent again once a newer advert of the same order was registered', async () => {
+  const store = makeStore(), sent = [], old = await signedAd(), next = await signedAd({ revision: 2, amountMin: '2' }, NOW + 5), other = await signedAd({ orderId: 'b'.repeat(64) });
+  ok(register(store, 'advert', old)); ok(register(store, 'advert', other)); ok(register(store, 'advert', next, MS + 5000));
+  const eligibility = ok(store.canRetry(old.id, MS + 10_000));
+  assert.deepEqual([eligibility.eligible, eligibility.reason, eligibility.nextRetryAtMs, eligibility.eligibleRelayIds.length], [false, 'superseded', null, 0]);
+  err(await retry(store, old, MS + 10_000, sent), 'SUPERSEDED'); assert.deepEqual(sent, []);
+  ok(await retry(store, next, MS + 10_000, sent)); ok(await retry(store, other, MS + 10_000, sent)); assert.deepEqual(sent, [encodeEvent(next), encodeEvent(other)]);
+  // Forgetting both entries does not make the older one sendable again; a deletion is the stronger reason.
+  ok(store.remove(old.id)); ok(store.remove(next.id));
+  err(register(store, 'advert', old, MS + 11_000), 'SUPERSEDED', 'registered again');
+  ok(register(store, 'deletion', await deletion(NOW + 11), MS + 11_000)); err(register(store, 'advert', old, MS + 12_000), 'WITHDRAWN');
+});
+
+test('superseding goes by revision and creation time of the same author and order, and a refused advert supersedes nothing', async () => {
+  const sameSecond = makeStore(), one = await signedAd(), two = await signedAd({ revision: 2 });
+  ok(register(sameSecond, 'advert', one)); ok(register(sameSecond, 'advert', two)); err(await retry(sameSecond, one, MS + 1000, []), 'SUPERSEDED', 'same second, higher revision');
+  const store = makeStore(), current = await signedAd({ revision: 5 }, NOW + 5); ok(register(store, 'advert', current, MS + 5000));
+  err(register(store, 'advert', await signedAd({ revision: 4 }, NOW + 9), MS + 9000), 'SUPERSEDED', 'a lower revision signed later');
+  err(register(store, 'advert', await signedAd({ revision: 6 }, NOW + 4), MS + 9000), 'SUPERSEDED', 'a higher revision signed earlier');
+  const stranger = makeKey('stranger'), foreign = adFor({ maker: stranger.pubkey, revision: 9 });
+  const strange = signWith(stranger, { kind: AD_KIND, created_at: NOW + 6, tags: adTags(foreign), content: serializeAd(foreign) });
+  const shared = makeStore({ verifier: { verifyEvent: () => true } }); ok(register(shared, 'advert', current, MS + 5000)); ok(register(shared, 'advert', strange, MS + 6000));
+  const sent = []; ok(await retry(shared, current, MS + 10_000, sent)); ok(await retry(store, current, MS + 10_000, sent)); assert.equal(sent.length, 2);
+});
+
+test('a newer advert supersedes the stored one even when the store cannot keep it or it already expired', async () => {
+  const old = await signedAd({ expiresAtSeconds: String(NOW + 3000) });
+  const full = makeStore({ maxEntries: 1 }); ok(register(full, 'advert', old));
+  err(register(full, 'advert', await signedAd({ revision: 2 }, NOW + 5), MS + 5000), 'LIMIT_EXCEEDED'); err(await retry(full, old, MS + 10_000, []), 'SUPERSEDED');
+  const late = makeStore(); ok(register(late, 'advert', old));
+  err(register(late, 'advert', await signedAd({ revision: 2, expiresAtSeconds: String(NOW + 60) }, NOW + 5), MS + 60_000), 'EXPIRED'); err(await retry(late, old, MS + 61_000, []), 'SUPERSEDED');
+});
+
+test('the record of advertised orders is bounded and released by time', async () => {
+  const store = ok(createRetransmitStore({ verifier: { verifyEvent: () => true }, maxEntries: 2, defaultTtlMs: 1 })), id = n => n.toString(16).padStart(64, '0');
+  for (let n = 1; n <= RETRANSMIT_LIMITS.maxAdvertisedOrders; n++) ok(register(store, 'advert', await signedAd({ orderId: id(n) }), MS + n));
+  const extra = await signedAd({ orderId: id(9999) }); err(register(store, 'advert', extra, MS + 1000), 'LIMIT_EXCEEDED');
+  const later = await signedAd({ orderId: id(9999), expiresAtSeconds: String(NOW + 7000) }, NOW + 3600); ok(register(store, 'advert', later, MS + 3_600_000));
+});

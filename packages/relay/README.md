@@ -70,8 +70,10 @@ For public adverts and their deletions:
 - An advert is refused with `EXPIRED` from its own expiry on, even if the store lifetime is longer. Pass Unix milliseconds.
 - Register each deletion when it is first published, whatever its outcome. From then on every advert of that order created at or
   before the deletion is refused with `WITHDRAWN`, also after both entries were removed. A later republish is not affected.
+- Register each published revision too. An advert is refused with `SUPERSEDED` once one of the same author and order with a higher
+  revision or a later creation time was registered, also after that one was removed, expired or did not fit.
 - The deletion itself can be sent again until a relay accepts it. Neither proves that a relay removed the advert.
-- The record is in memory. After a restart the store knows no earlier deletion, so do not rebuild it from old adverts.
+- The record is in memory. After a restart the store knows no earlier deletion or revision, so do not rebuild it from old adverts.
 
 Covered by `retransmit.test.mjs` and `retransmit-adverts.test.mjs`.
 

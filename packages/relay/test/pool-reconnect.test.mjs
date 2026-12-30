@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { createRelayPool, POOL_LIMITS } from '../src/pool.ts';
-import { AD_KIND, FAST, makeBroker, memoryNetwork, NOW, sellerCrypto, signedAd, until } from './support/harness.mjs';
+import { AD_KIND, FAST, makeBroker, memoryNetwork, NOW, sellerCrypto, signedAd, until, wait } from './support/harness.mjs';
 
 // `reconnect()` is one explicit user action: new read connections for the same subscriptions. It never sends an EVENT.
 const filter = { kinds: [AD_KIND], '#t': ['p2p-offramp-ad-v1'], since: NOW - 3600, limit: 50 };
@@ -40,13 +40,14 @@ test('reconnect opens a new connection for the same subscriptions, without a sec
 });
 
 test('an in-flight publish settles as unknown, never rejected, and is not sent again', async () => {
-  const s = setup({ maxRelays: 2 });
+  // The publish bound is far away, so only the reconnect itself can settle it.
+  const s = setup({ maxRelays: 2, timing: { ...FAST, stableMs: 60_000, publishTimeoutMs: 60_000 } });
   try {
     s.subscribe(); await s.open();
     const ad = await signedAd(), pending = s.pool.publish(ad);
     await until(() => eventsSent(s.net).length === 1);
     assert.equal(s.pool.reconnect().ok, true);
-    assert.deepEqual(await pending, { ok: true, value: [{ eventId: ad.id, relayId: 'relay-a', status: 'unknown' }] });
+    assert.deepEqual(await Promise.race([pending, wait(500)]), { ok: true, value: [{ eventId: ad.id, relayId: 'relay-a', status: 'unknown' }] });
     await until(() => s.state().state === 'open'); await setImmediate();
     assert.equal(eventsSent(s.net).length, 1, 'no automatic republish');
   } finally { s.pool.close(); }
