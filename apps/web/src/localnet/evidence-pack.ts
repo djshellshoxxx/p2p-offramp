@@ -1089,13 +1089,20 @@ export async function verifyPersistedEvidenceRecord(
     const redactedReferencePreview =
       raw.redactedReferencePreview === null
         ? null
-        : typeof raw.redactedReferencePreview === 'string' && raw.redactedReferencePreview.length <= EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars + 3
+        : typeof raw.redactedReferencePreview === 'string' &&
+            raw.redactedReferencePreview.length <= EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars + 3 &&
+            detectForbiddenSecretPatterns(raw.redactedReferencePreview) === null &&
+            redactSensitiveEvidenceText(raw.redactedReferencePreview) === raw.redactedReferencePreview &&
+            /^(?:\[REDACTED_REF\]|\*\*\*.{1,4})$/.test(raw.redactedReferencePreview)
           ? raw.redactedReferencePreview
           : fail('INVALID_INPUT', 'Invalid redacted reference preview.');
     const redactedNotePreview =
       raw.redactedNotePreview === null
         ? null
-        : typeof raw.redactedNotePreview === 'string' && raw.redactedNotePreview.length <= EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars + 3
+        : typeof raw.redactedNotePreview === 'string' &&
+            raw.redactedNotePreview.length <= EVIDENCE_PACK_LIMITS.maxRedactedPreviewChars + 3 &&
+            detectForbiddenSecretPatterns(raw.redactedNotePreview) === null &&
+            buildRedactedNotePreview(raw.redactedNotePreview) === raw.redactedNotePreview
           ? raw.redactedNotePreview
           : fail('INVALID_INPUT', 'Invalid redacted note preview.');
     const bindingDigest = parseStrictLowerHex32(raw.bindingDigest, 'bindingDigest');
@@ -1985,10 +1992,16 @@ export async function loadTradeEvidenceState(
     const disputeOpenedAtSeconds =
       raw.disputeOpenedAtSeconds === null ? null : parseU64(raw.disputeOpenedAtSeconds, true, 'disputeOpenedAtSeconds').toString();
     const updatedAtSeconds = parseU64(raw.updatedAtSeconds, true, 'updatedAtSeconds').toString();
+    const summaryCorrupted =
+      raw.disputeSummaryRedacted !== null &&
+      (typeof raw.disputeSummaryRedacted !== 'string' ||
+        detectForbiddenSecretPatterns(raw.disputeSummaryRedacted) !== null ||
+        buildRedactedNotePreview(raw.disputeSummaryRedacted) !== raw.disputeSummaryRedacted);
     const disputeSummaryRedacted =
       raw.disputeSummaryRedacted === null
         ? null
-        : typeof raw.disputeSummaryRedacted === 'string'
+        : typeof raw.disputeSummaryRedacted === 'string' &&
+            detectForbiddenSecretPatterns(raw.disputeSummaryRedacted) === null
           ? buildRedactedNotePreview(raw.disputeSummaryRedacted)
           : null;
     const claimedStoreDigest = parseStrictLowerHex32(raw.storeDigestSha256, 'storeDigestSha256');
@@ -2019,7 +2032,7 @@ export async function loadTradeEvidenceState(
       nonAuthority: PAYMENT_EVIDENCE_NON_AUTHORITY,
     };
     const recomputedDigest = await digestSha256Hex(sha256, utf8.encode(canonicalizeJson(unsigned)));
-    const recoveredFromCorruption = ignoredInvalidEntryCount > 0 || recomputedDigest !== claimedStoreDigest;
+    const recoveredFromCorruption = summaryCorrupted || ignoredInvalidEntryCount > 0 || recomputedDigest !== claimedStoreDigest;
 
     return Object.freeze({
       found: true,
@@ -2035,12 +2048,24 @@ export async function loadTradeEvidenceState(
   }
 }
 
-/** Removes any persisted local evidence state for one trade ID. */
+/** Removes any persisted local evidence state for one trade ID (sync helper). */
 export function clearTradeEvidenceState(storage: EvidenceStorageLike | null, tradeId: string): boolean {
   const key = localEvidenceStorageKey(tradeId);
   if (!storage || !key) return false;
   try {
     storage.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Removes persisted local evidence state for one trade ID and awaits async storage backends (such as the encrypted Worker vault). */
+export async function clearTradeEvidenceStateAsync(storage: EvidenceStorageLike | null, tradeId: string): Promise<boolean> {
+  const key = localEvidenceStorageKey(tradeId);
+  if (!storage || !key) return false;
+  try {
+    await storage.removeItem(key);
     return true;
   } catch {
     return false;

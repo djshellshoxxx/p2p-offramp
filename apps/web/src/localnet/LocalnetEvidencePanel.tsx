@@ -11,7 +11,7 @@ import { useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent } 
 import type { LocalnetTradeView } from './protocol.ts';
 import {
   buildEvidencePack,
-  clearTradeEvidenceState,
+  clearTradeEvidenceStateAsync,
   computeEvidenceDeadlines,
   createEvidenceEntry,
   EVIDENCE_PACK_LIMITS,
@@ -139,8 +139,9 @@ export function createVaultEvidenceStorage(
       if (!result?.ok) throw new Error('EVIDENCE_SAVE_REFUSED');
     },
     async removeItem(key: string): Promise<void> {
-      if (expectedKey === null || key !== expectedKey) return;
-      await send({ type: 'evidence.clear', tradeId: trade.id }).catch(() => undefined);
+      if (expectedKey === null || key !== expectedKey) throw new Error('INVALID_EVIDENCE_KEY');
+      const result = await send({ type: 'evidence.clear', tradeId: trade.id });
+      if (!result?.ok) throw new Error('EVIDENCE_CLEAR_REFUSED');
     },
   };
 }
@@ -356,9 +357,14 @@ export function LocalnetEvidencePanel({ trade, nowMs, storage, sha256 }: Localne
     await persistState(openedAtSeconds, summaryNote, nextEntries);
   }
 
-  function handleClearRecord(): void {
-    if (eligibility.normalizedTermsHash) {
-      clearTradeEvidenceState(resolveStorage(), eligibility.normalizedTermsHash);
+  async function handleClearRecord(): Promise<void> {
+    const store = resolveStorage();
+    if (store && eligibility.normalizedTermsHash) {
+      const cleared = await clearTradeEvidenceStateAsync(store, eligibility.normalizedTermsHash);
+      if (!cleared) {
+        setErrorNotice('Could not clear saved evidence from your encrypted profile right now. Retry after the current action finishes.');
+        return;
+      }
     }
     setRecordOpen(false);
     setOpenedAtSeconds(null);
@@ -640,7 +646,7 @@ export function LocalnetEvidencePanel({ trade, nowMs, storage, sha256 }: Localne
               >
                 {adding ? m.addingButton : m.addButton}
               </button>
-              <button type="button" disabled={adding} onClick={handleClearRecord}>
+              <button type="button" disabled={adding} onClick={() => { void handleClearRecord(); }}>
                 {m.clearRecordButton}
               </button>
             </div>

@@ -5,6 +5,8 @@ import type { SolanaIntentDiagnostic } from '../../../../packages/chain-solana/l
 import type { BackupVerificationReceipt, TradeBinding } from '../../../../packages/schemas/index.ts';
 import type { NativeSolanaFundingTerms, SolanaFundingProposalRecord } from './funding-proposal.ts';
 import type { ComposedSolanaProposal, SolanaProposalInput } from './proposal-composer.ts';
+import type { StoragePersistenceSnapshot } from '../runtime/storage-persistence.ts';
+export type { StoragePersistenceSnapshot };
 export type RecoveryAction = 'release' | 'refund' | 'payout';
 export type SolanaRebuild = NonNullable<RebuildOption['rebuildOf']>;
 export interface SolanaMigrationReview {
@@ -148,6 +150,10 @@ export interface SolanaBrowserClient {
   request(command: SolanaCommand): Promise<SolanaResult>;
   subscribe(listener: (snapshot: SolanaSnapshot) => void): () => void;
   snapshot(): SolanaSnapshot | null;
+  /** Last known browser storage-persistence status from the window runtime. */
+  storagePersistence?(): StoragePersistenceSnapshot;
+  /** Subscribes to storage-persistence status updates independently of Worker snapshots. */
+  subscribeStoragePersistence?(listener: () => void): () => void;
   dispose(): void;
 }
 export type SolanaWorkerInput = { readonly kind: 'command'; readonly id: number; readonly command: SolanaCommand }

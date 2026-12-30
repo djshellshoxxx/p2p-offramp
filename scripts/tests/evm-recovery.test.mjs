@@ -618,7 +618,7 @@ test('recovery CLI classifies parseArgs syntax errors as INVALID_INPUT instead o
   }
 });
 
-test('recovery CLI refuses missing, non-regular, or tampered sidecars as ASSET_MISMATCH while preserving LIMIT_EXCEEDED', async () => {
+test('recovery CLI refuses missing, non-regular, or tampered sidecars (including >2 MiB) as ASSET_MISMATCH', async () => {
   const { runRecoveryCli } = await import('../recovery/evm-cli.mjs');
   const f = await fixture(), sidecarDir = resolve(temporary, 'sidecar-cases');
   await mkdir(sidecarDir, { recursive: true });
@@ -651,12 +651,16 @@ test('recovery CLI refuses missing, non-regular, or tampered sidecars as ASSET_M
     'ASSET_MISMATCH', 'digest mismatch'
   );
 
-  // Oversized sidecar (> 2 MiB) -> LIMIT_EXCEEDED preserved
+  // Oversized tampered sidecar (> 2 MiB) -> ASSET_MISMATCH before any >2 MiB allocation
   const hugeSidecar = resolve(sidecarDir, 'huge.json');
   await writeFile(hugeSidecar, Buffer.alloc(2 * 1024 * 1024 + 1, 0x20));
   await refuses(
+    runRecoveryCli(args, { expected: { 'huge.json': { bytes: 2, sha256: sha('{}') } }, profile: f.profile }, sidecarDir),
+    'ASSET_MISMATCH', 'oversized tampered sidecar'
+  );
+  await refuses(
     runRecoveryCli(args, { expected: { 'huge.json': { bytes: 2 * 1024 * 1024 + 1, sha256: '0'.repeat(64) } }, profile: f.profile }, sidecarDir),
-    'LIMIT_EXCEEDED', 'oversized sidecar'
+    'ASSET_MISMATCH', 'oversized sidecar exceeds read bound'
   );
 
   // Built portable CLI with missing sidecar -> ASSET_MISMATCH

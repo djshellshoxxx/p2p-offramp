@@ -206,7 +206,14 @@ test('prototype getters are read once per validation and invalid getter values s
   t.after(() => f.bridge.dispose());
   f.wallet.accounts = [new SingleReadAccount(account)];
   await connect(f);
-  assert.ok(addressReads > 0);
+  assert.equal(addressReads, 2, 'connect reads account getters once on connect result and once during live-list validation');
+  f.bridge.beginReview(f.review);
+  const pendingSign = f.bridge.request(f.request);
+  await Promise.resolve();
+  assert.equal(addressReads, 3, 'signTransaction reads account getters once pre-prompt without redundant rereads');
+  f.settle();
+  await pendingSign;
+  assert.equal(addressReads, 4, 'signTransaction reads account getters once post-prompt without redundant rereads');
   // Mutating publicKey returned by prototype getter after connect is detected on signTransaction.
   let currentKey = new Uint8Array(32).fill(4);
   class MutatingAccount extends PrototypeWalletAccount {
