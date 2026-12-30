@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { setImmediate as turn } from 'node:timers/promises';
 import { SolanaRecoveryController } from '../src/solana-localnet/controller.ts';
 import { parseSolanaLocalnetConfig, solanaLocalnetConfigDocument } from '../src/solana-localnet/config.ts';
+import { createSolanaFundingProposalRecord, SOLANA_FUNDING_PROPOSAL_FORMAT as PROPOSAL_FORMAT } from '../src/solana-localnet/funding-proposal.ts';
 import { EncryptedVaultService } from '../../../packages/storage/index.ts';
 import { encodeBase64url } from '../../../packages/schemas/index.ts';
 import { VaultStorageError } from '../../../packages/storage/src/idb-vault-store.ts';
@@ -46,10 +47,10 @@ function store() {
   };
 }
 
-async function makeMismatchedRecovery(env, variant) {
+async function makeMismatchedRecovery(env, variant, index = 0) {
   const baseTerms = {
     ...env.terms,
-    sellerNonce: shaHex(utf8.encode(`mismatched-recovery:${variant}`)),
+    sellerNonce: shaHex(utf8.encode(`mismatched-recovery:${variant}:${index}`)),
   };
   let networkId = 'solana-localnet';
   let deploymentId = 'local-escrow-v1';
@@ -86,16 +87,24 @@ async function makeMismatchedRecovery(env, variant) {
   return parseRecoveryDocument(value(createRecoveryDocument(bound)));
 }
 
-async function seedRecoveryRecord(data, profileId, document, role = 'seller', originProfileId = profileId) {
-  const id = await recordId(document.termsHash);
-  const payload = encodeBase64url(utf8.encode(JSON.stringify({ format: RECORD_FORMAT, document, role, originProfileId })));
+async function seedVaultRecords(data, profileId, records) {
   const vault = new EncryptedVaultService(data, crypto, { lifecycle: false });
   try {
     const s = value(await vault.unlock(profileId, PASS));
-    value(await vault.commit(s.sessionId, s.revision, [{ op: 'put', record: { id, kind: 'trade', schemaVersion: 1, payload } }]));
+    value(await vault.commit(s.sessionId, s.revision, records.map(record => ({ op: 'put', record }))));
   } finally {
     vault.dispose();
   }
+}
+
+async function makeRecoveryVaultRecord(document, role = 'seller', originProfileId) {
+  const id = await recordId(document.termsHash);
+  const payload = encodeBase64url(utf8.encode(JSON.stringify({ format: RECORD_FORMAT, document, role, originProfileId })));
+  return { id, kind: 'trade', schemaVersion: 1, payload };
+}
+
+async function seedRecoveryRecord(data, profileId, document, role = 'seller', originProfileId = profileId) {
+  await seedVaultRecords(data, profileId, [await makeRecoveryVaultRecord(document, role, originProfileId)]);
 }
 
 async function fixture(t, mismatchVariant = 'genesisHash') {
@@ -130,7 +139,7 @@ for (const variant of ['genesisHash', 'programId', 'networkId', 'deploymentId', 
     assert.equal(unlocked.snapshot.profileId, f.profileId);
     assert.equal(unlocked.snapshot.error, null);
     assert.equal(unlocked.snapshot.trades.length, 2);
-    assert.deepEqual(unlocked.snapshot.tradeCapacity, { used: 2, limit: 8 });
+    assert.deepEqual(unlocked.snapshot.tradeCapacity, { used: 1, limit: 8 });
 
     const matching = unlocked.snapshot.trades.find(tr => tr.id === f.matchingDoc.termsHash);
     const mismatched = unlocked.snapshot.trades.find(tr => tr.id === f.mismatchedDoc.termsHash);
@@ -260,3 +269,119 @@ test('SolanaLocalnetRoot renders a clear read-only notice for configuration-mism
   await turn();
   assert.deepEqual(JSON.parse(JSON.stringify(ui.calls.at(-1))), { type: 'recovery.export', tradeId: TRADE });
 });
+
+test('8 mismatched recovery records and 8 mismatched proposals from prior validator resets do not consume active MAX_TRADES slots', async t => {
+  const env = setupClient();
+  const data = store();
+  const option = configOption(network => {
+    network.genesisHash = network.chainIdentity = env.terms.genesisHash;
+    network.deployments[0].artifactSha256 = env.trade.deployment.artifactSha256;
+    network.deployments[0].runtime.programDataSha256 = env.trade.deployment.runtime.programDataSha256;
+  });
+  const config = await parseSolanaLocalnetConfig(solanaLocalnetConfigDocument(option));
+  const controller = new SolanaRecoveryController(config, env.walletFake.wallet, env.cluster.rpc, env.cluster.sendRpc, { store: data });
+  t.after(() => { controller.dispose(); env.client.dispose(); });
+
+  const profileId = success(await controller.dispatch({ type: 'profile.create', passphrase: PASS })).snapshot.profileId;
+  success(await controller.dispatch({ type: 'profile.lock' }));
+
+  // Seed 8 mismatched recovery records (prior genesisHash) AND 8 mismatched proposals (prior genesisHash).
+  const oldGenesis = key('prior-validator-genesis');
+  const priorConfig = {
+    ...config,
+    network: { ...config.network, genesisHash: oldGenesis, chainIdentity: oldGenesis },
+  };
+  const mismatchedDocs = [];
+  const seeded = [];
+  for (let i = 0; i < 8; i++) {
+    const doc = await makeMismatchedRecovery(env, 'genesisHash', i + 10);
+    mismatchedDocs.push(doc);
+    seeded.push(await makeRecoveryVaultRecord(doc, 'seller', profileId));
+    const propDoc = {
+      format: PROPOSAL_FORMAT,
+      terms: { ...env.terms, genesisHash: oldGenesis, sellerNonce: shaHex(utf8.encode(`mismatched-proposal:${i}`)) },
+    };
+    const propRec = await createSolanaFundingProposalRecord(utf8.encode(JSON.stringify(propDoc)), priorConfig, profileId);
+    seeded.push(propRec.record);
+  }
+  await seedVaultRecords(data, profileId, seeded);
+
+  // Unlock under the new validator config: 0 active slots used, all 8 mismatched recovery records & 8 mismatched proposals retained read-only.
+  const unlocked = success(await controller.dispatch({ type: 'profile.unlock', profileId, passphrase: PASS }));
+  assert.deepEqual(unlocked.snapshot.tradeCapacity, { used: 0, limit: 8 });
+  assert.equal(unlocked.snapshot.trades.length, 8);
+  assert.equal(unlocked.snapshot.proposals.length, 8);
+  assert.ok(unlocked.snapshot.trades.every(tr => tr.bindingStatus === 'configuration-mismatch'));
+  assert.ok(unlocked.snapshot.proposals.every(p => p.bindingStatus === 'configuration-mismatch'));
+
+  // All 8 mismatched recovery records remain exportable.
+  for (const doc of mismatchedDocs) {
+    const exported = success(await controller.dispatch({ type: 'recovery.export', tradeId: doc.termsHash }));
+    assert.deepEqual(JSON.parse(exported.recoveryJson), doc);
+  }
+
+  // Importing 1 new active recovery record succeeds without LIMIT_EXCEEDED and uses 1 active slot!
+  const activeDoc = value(createRecoveryDocument(env.trade));
+  const imported = success(await controller.dispatch({ type: 'recovery.import', text: JSON.stringify(activeDoc), role: 'seller' }));
+  assert.deepEqual(imported.snapshot.tradeCapacity, { used: 1, limit: 8 });
+  assert.equal(imported.snapshot.trades.length, 9);
+  assert.equal(imported.snapshot.trades.find(tr => tr.id === activeDoc.termsHash).bindingStatus, 'available');
+
+  // Importing 7 more active proposals fills the remaining 7 active slots (total used === 8), and only the 9th active binding hits LIMIT_EXCEEDED!
+  for (let i = 1; i <= 7; i++) {
+    const propDoc = {
+      format: PROPOSAL_FORMAT,
+      terms: { ...env.terms, sellerNonce: shaHex(utf8.encode(`new-active-proposal:${i}`)) },
+    };
+    const res = success(await controller.dispatch({ type: 'funding.proposal.import', text: JSON.stringify(propDoc) }));
+    assert.deepEqual(res.snapshot.tradeCapacity, { used: 1 + i, limit: 8 });
+  }
+  const ninthActive = {
+    format: PROPOSAL_FORMAT,
+    terms: { ...env.terms, sellerNonce: shaHex(utf8.encode('new-active-proposal:8')) },
+  };
+  const refused = await controller.dispatch({ type: 'funding.proposal.import', text: JSON.stringify(ninthActive) });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, 'LIMIT_EXCEEDED');
+  assert.deepEqual(refused.snapshot.tradeCapacity, { used: 8, limit: 8 });
+});
+
+test('mismatched records above MAX_MISMATCHED_RECORDS (32) stay visible and exportable on unlock while active records still load', async t => {
+  const env = setupClient();
+  const data = store();
+  const option = configOption(network => {
+    network.genesisHash = network.chainIdentity = env.terms.genesisHash;
+    network.deployments[0].artifactSha256 = env.trade.deployment.artifactSha256;
+    network.deployments[0].runtime.programDataSha256 = env.trade.deployment.runtime.programDataSha256;
+  });
+  const config = await parseSolanaLocalnetConfig(solanaLocalnetConfigDocument(option));
+  const controller = new SolanaRecoveryController(config, env.walletFake.wallet, env.cluster.rpc, env.cluster.sendRpc, { store: data });
+  t.after(() => { controller.dispose(); env.client.dispose(); });
+
+  const profileId = success(await controller.dispatch({ type: 'profile.create', passphrase: PASS })).snapshot.profileId;
+  const activeDoc = value(createRecoveryDocument(env.trade));
+  success(await controller.dispatch({ type: 'recovery.import', text: JSON.stringify(activeDoc), role: 'seller' }));
+  success(await controller.dispatch({ type: 'profile.lock' }));
+
+  const seeded = [];
+  for (let i = 0; i < 34; i++) {
+    const doc = await makeMismatchedRecovery(env, 'genesisHash', 100 + i);
+    seeded.push(await makeRecoveryVaultRecord(doc, 'seller', profileId));
+  }
+  await seedVaultRecords(data, profileId, seeded);
+
+  const unlocked = success(await controller.dispatch({ type: 'profile.unlock', profileId, passphrase: PASS }));
+  assert.equal(unlocked.snapshot.phase, 'ready');
+  assert.deepEqual(unlocked.snapshot.tradeCapacity, { used: 1, limit: 8 });
+  const active = unlocked.snapshot.trades.find(tr => tr.id === activeDoc.termsHash);
+  assert.ok(active);
+  assert.equal(active.bindingStatus, 'available');
+  assert.equal(active.state, 'funded');
+  const mismatched = unlocked.snapshot.trades.filter(tr => tr.bindingStatus === 'configuration-mismatch');
+  // The bound refuses new records. It must not hide saved ones, whose public recovery file could then not be exported.
+  assert.equal(mismatched.length, 34); assert.deepEqual(unlocked.snapshot.readOnlyRecords, { used: 34, limit: 32 });
+  for (const { id } of mismatched) success(await controller.dispatch({ type: 'recovery.export', tradeId: id }));
+  const another = { format: PROPOSAL_FORMAT, terms: { ...env.terms, sellerNonce: shaHex(utf8.encode('one-more')) } };
+  assert.equal((await controller.dispatch({ type: 'funding.proposal.import', text: JSON.stringify(another) })).code, 'LIMIT_EXCEEDED');
+});
+

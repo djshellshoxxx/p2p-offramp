@@ -4,23 +4,13 @@ import { runtimeFailure, type RuntimeErrorCode, type RuntimeResult, type Runtime
   type RuntimeTradeTemplates, type RuntimeTradeTemplatePreview, type RuntimeTradeTemplateReceipt, type RuntimeTradeTemplateCancelled, type RuntimeTradeTemplateConsent, type TradeDraftChangeV1,
   type RuntimeSavedReviewRef, type RuntimeSavedReviews, type SavedReviewSource, type RuntimeRecoveryReferences, type RuntimeSavedReviewFavorites, type RuntimeSavedReviewFavorite } from '../../../packages/schemas/index.ts';
 import { AppRuntime, type AppRuntimeOptions, type RuntimeBackupSelection } from './runtime/app-runtime.ts';
+import { createWindowStoragePersistence, type StorageManagerPort, type StoragePersistenceSnapshot, type StoragePersistenceState } from './runtime/storage-persistence.ts';
 import type { DiagnosticInput, Diagnostics } from '../../../packages/diagnostics/index.ts';
 
 export type AppResult<T> = RuntimeResult<T>;
 export type AppBackupSelection = RuntimeBackupSelection;
 export interface PublicStatus { readonly state: 'locked' | 'unlocked'; }
-/** Structural subset of the window DOM `StorageManager`, kept partial for absent or test managers. */
-export interface StorageManagerPort {
-  persist?: () => Promise<boolean>;
-  persisted?: () => Promise<boolean>;
-}
-export type StoragePersistenceState = 'unknown' | 'persisted' | 'not-persisted' | 'unsupported';
-/** Honest window-runtime observation of browser persistent storage; never claims absolute durability. */
-export interface StoragePersistenceSnapshot {
-  readonly status: StoragePersistenceState;
-  readonly supported: boolean;
-  readonly persisted: boolean;
-}
+export type { StorageManagerPort, StoragePersistenceSnapshot, StoragePersistenceState };
 /** The new opaque profile ID is public metadata the user needs to unlock later; nothing private is returned. */
 export interface CreatedProfile { readonly state: 'unlocked'; readonly profileId: string; }
 export interface AppServices {
@@ -72,33 +62,6 @@ export type { RuntimeErrorCode, RuntimeInventory, RuntimeRestore, RuntimeSavedRe
 export { MAX_BACKUP_BYTES, MAX_VAULT_PROFILES } from '../../../packages/schemas/index.ts';
 const LOCKED: PublicStatus = Object.freeze({ state: 'locked' });
 const UNLOCKED: PublicStatus = Object.freeze({ state: 'unlocked' });
-const PERSISTENCE_UNKNOWN: StoragePersistenceSnapshot = Object.freeze({ status: 'unknown', supported: false, persisted: false });
-const PERSISTENCE_UNSUPPORTED: StoragePersistenceSnapshot = Object.freeze({ status: 'unsupported', supported: false, persisted: false });
-const PERSISTENCE_NOT_GRANTED: StoragePersistenceSnapshot = Object.freeze({ status: 'not-persisted', supported: true, persisted: false });
-const PERSISTENCE_GRANTED: StoragePersistenceSnapshot = Object.freeze({ status: 'persisted', supported: true, persisted: true });
-const PERSISTENCE_GRANTED_READONLY: StoragePersistenceSnapshot = Object.freeze({ status: 'persisted', supported: false, persisted: true });
-
-function browserWindowStorageManager(): StorageManagerPort | undefined {
-  try {
-    const storage = (globalThis as unknown as { navigator?: { storage?: unknown } }).navigator?.storage;
-    return typeof storage === 'object' && storage !== null ? storage as StorageManagerPort : undefined;
-  } catch { return undefined; }
-}
-function storageMethod(manager: unknown, name: keyof StorageManagerPort): (() => unknown) | undefined {
-  try {
-    if (typeof manager !== 'object' || manager === null) return undefined;
-    const fn: unknown = (manager as Record<string, unknown>)[name];
-    return typeof fn === 'function' ? () => Reflect.apply(fn, manager, []) : undefined;
-  } catch { return undefined; }
-}
-async function storageGranted(call: (() => unknown) | undefined): Promise<boolean> {
-  if (call === undefined) return false;
-  try { return (await call()) === true; } catch { return false; }
-}
-function persistenceState(supported: boolean, persisted: boolean): StoragePersistenceSnapshot {
-  if (persisted) return supported ? PERSISTENCE_GRANTED : PERSISTENCE_GRANTED_READONLY;
-  return supported ? PERSISTENCE_NOT_GRANTED : PERSISTENCE_UNSUPPORTED;
-}
 
 /**
  * Runtime failure codes that the closed diagnostics error list (a specified schema) does not name. They are skipped,
@@ -135,50 +98,7 @@ export async function startAppServices(options: AppServicesOptions = {}): Promis
   });
   if (!opened.ok) return report('runtime', 'init', opened);
   const runtime = opened.value;
-  const storageManager = storageOption === undefined ? browserWindowStorageManager() : storageOption ?? undefined;
-  let disposed = false;
-  let persistenceSnapshot: StoragePersistenceSnapshot = storageManager ? PERSISTENCE_UNKNOWN : PERSISTENCE_UNSUPPORTED;
-  let persistenceEpoch = 0;
-  let persistenceRequesting = false;
-  const persistenceListeners = new Set<() => void>();
-  const publishPersistence = (next: StoragePersistenceSnapshot) => {
-    if (disposed || Object.is(persistenceSnapshot, next)) return;
-    persistenceSnapshot = next;
-    for (const listener of [...persistenceListeners]) {
-      if (!persistenceListeners.has(listener)) continue;
-      try { listener(); } catch { /* A UI observer cannot break persistence tracking. */ }
-    }
-  };
-  /** Read-only check of `persisted()` in the window runtime; never triggers a browser prompt. */
-  const checkWindowPersistence = (): void => {
-    try {
-      if (disposed || persistenceRequesting || !storageManager) return;
-      const persist = storageMethod(storageManager, 'persist'), already = storageMethod(storageManager, 'persisted');
-      if (persist === undefined && already === undefined) { publishPersistence(PERSISTENCE_UNSUPPORTED); return; }
-      const supported = persist !== undefined, mine = ++persistenceEpoch;
-      void storageGranted(already).then(granted => {
-        if (!disposed && !persistenceRequesting && mine === persistenceEpoch) publishPersistence(persistenceState(supported, granted));
-      }, () => undefined);
-    } catch { publishPersistence(PERSISTENCE_UNSUPPORTED); }
-  };
-  /** Best-effort window-side `navigator.storage.persist()` after create/unlock. Never blocks or throws. */
-  const requestWindowPersistence = (): void => {
-    try {
-      if (disposed || persistenceRequesting || persistenceSnapshot.persisted || !storageManager) return;
-      const persist = storageMethod(storageManager, 'persist'), already = storageMethod(storageManager, 'persisted');
-      if (persist === undefined && already === undefined) { publishPersistence(PERSISTENCE_UNSUPPORTED); return; }
-      const supported = persist !== undefined, mine = ++persistenceEpoch;
-      persistenceRequesting = true;
-      void (async () => {
-        if (await storageGranted(already)) return persistenceState(supported, true);
-        if (!supported) return PERSISTENCE_UNSUPPORTED;
-        return persistenceState(true, await storageGranted(persist));
-      })().then(next => {
-        if (!disposed && mine === persistenceEpoch) publishPersistence(next);
-      }, () => undefined).finally(() => { persistenceRequesting = false; });
-    } catch { persistenceRequesting = false; }
-  };
-  checkWindowPersistence();
+  const persistence = createWindowStoragePersistence(storageOption);
   const snapshot = (): PublicStatus => runtime.current.state === 'unlocked' ? UNLOCKED : LOCKED;
   let scopeHandle: object | null = null, scope = 0;
   const selectionScope = (): number => {
@@ -196,22 +116,18 @@ export async function startAppServices(options: AppServicesOptions = {}): Promis
     get profileId() { const status = runtime.current; return status.state === 'unlocked' ? status.handle.profileId : null; },
     get current() { return snapshot(); }, getSnapshot: snapshot, selectionScope,
     subscribe: (listener: () => void) => runtime.subscribe(listener),
-    storagePersistence: () => persistenceSnapshot,
-    subscribeStoragePersistence: (listener: () => void) => {
-      if (typeof listener !== 'function') return () => undefined;
-      persistenceListeners.add(listener);
-      return () => { persistenceListeners.delete(listener); };
-    },
+    storagePersistence: () => persistence.snapshot(),
+    subscribeStoragePersistence: (listener: () => void) => persistence.subscribe(listener),
     unlock: async (profileId: string, passphrase: string, signal?: AbortSignal) => {
       const result = await stateCommand('vault', 'unlock', () => runtime.unlock(profileId, passphrase, signal));
-      if (result.ok) requestWindowPersistence();
+      if (result.ok) persistence.request();
       return result;
     },
     create: async (passphrase: string, signal?: AbortSignal): Promise<AppResult<CreatedProfile>> => {
       try {
         const result = await runtime.create(passphrase, signal);
         if (result.ok) {
-          requestWindowPersistence();
+          persistence.request();
           return Object.freeze({ ok: true, value: Object.freeze({ state: 'unlocked' as const, profileId: result.value.profileId }) });
         }
         return report('vault', 'create', result);
@@ -225,7 +141,7 @@ export async function startAppServices(options: AppServicesOptions = {}): Promis
     },
     status: async () => {
       const result = await stateCommand('runtime', 'status', () => runtime.status());
-      if (result.ok) checkWindowPersistence();
+      if (result.ok) persistence.check();
       return result;
     },
     lock: () => stateCommand('vault', 'lock', () => runtime.lock()),
@@ -272,7 +188,7 @@ export async function startAppServices(options: AppServicesOptions = {}): Promis
     listRecoveryReferences: async (offset = 0, expectedRevision: number | null = null, signal?: AbortSignal): Promise<AppResult<RuntimeRecoveryReferences>> => {
       try { return report('vault', 'listRecoveryReferences', await runtime.listRecoveryReferences(offset, expectedRevision, signal)); } catch { return report('vault', 'listRecoveryReferences', runtimeFailure('PROTOCOL_ERROR')); }
     },
-    dispose: () => { disposed = true; persistenceListeners.clear(); return runtime.dispose(); },
+    dispose: () => { persistence.dispose(); return runtime.dispose(); },
   });
   return Object.freeze({ ok: true, value: services });
 }

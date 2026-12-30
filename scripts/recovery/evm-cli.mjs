@@ -35,10 +35,11 @@ const RECOVERY_CLI_USAGE = [
 
 async function readBounded(path, max, invalidCode = 'INVALID_INPUT') {
   // Referenced files and the bundled sidecars must stay the same regular file from path check through read.
+  const limitCode = invalidCode === 'ASSET_MISMATCH' ? 'ASSET_MISMATCH' : 'LIMIT_EXCEEDED';
   try {
     const initial = await lstat(path, { bigint: true });
     if (!initial.isFile() || initial.isSymbolicLink()) return refuseRecovery(invalidCode);
-    if (initial.size > BigInt(max)) return refuseRecovery('LIMIT_EXCEEDED');
+    if (initial.size > BigInt(max)) return refuseRecovery(limitCode);
     const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | constants.O_NONBLOCK);
     try {
       const sameFile = stat => stat.isFile() && stat.dev === initial.dev && stat.ino === initial.ino && stat.size === initial.size;
@@ -48,14 +49,14 @@ async function readBounded(path, max, invalidCode = 'INVALID_INPUT') {
         const { bytesRead } = await file.read(bytes, size, bytes.length - size, null);
         if (!bytesRead) break;
         size += bytesRead;
-        if (size > max) return refuseRecovery('LIMIT_EXCEEDED');
+        if (size > max) return refuseRecovery(limitCode);
       }
       if (!sameFile(await file.stat({ bigint: true })) || BigInt(size) !== initial.size) return refuseRecovery(invalidCode);
       return bytes.subarray(0, size);
     } finally { await file.close(); }
   } catch (error) {
     const code = recoveryErrorCode(error);
-    if (code === 'LIMIT_EXCEEDED' || code === invalidCode) throw error;
+    if (code === limitCode || code === invalidCode) throw error;
     return refuseRecovery(invalidCode);
   }
 }

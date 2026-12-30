@@ -5,6 +5,8 @@ import type { SolanaIntentDiagnostic } from '../../../../packages/chain-solana/l
 import type { BackupVerificationReceipt, TradeBinding } from '../../../../packages/schemas/index.ts';
 import type { NativeSolanaFundingTerms, SolanaFundingProposalRecord } from './funding-proposal.ts';
 import type { ComposedSolanaProposal, SolanaProposalInput } from './proposal-composer.ts';
+import type { StoragePersistenceSnapshot } from '../runtime/storage-persistence.ts';
+export type { StoragePersistenceSnapshot };
 export type RecoveryAction = 'release' | 'refund' | 'payout';
 export type SolanaRebuild = NonNullable<RebuildOption['rebuildOf']>;
 export interface SolanaMigrationReview {
@@ -132,9 +134,9 @@ export interface SolanaSnapshot {
   /** A restore add may have committed without acknowledgement. Another restore waits for a complete inventory check. */
   readonly restoreUncertain?: true;
   readonly profileId: string | null; readonly wallet: { readonly address: string; readonly tradeId: string } | null;
-  /** `used` counts every retained binding. Only those outside `readOnlyRecords` take one of the `limit` slots. */
+  /** Bindings usable with the active configuration. Others are counted in `readOnlyRecords` and take no slot here. */
   readonly proposals: readonly SolanaFundingProposalView[]; readonly tradeCapacity: { readonly used: number; readonly limit: 8 };
-  /** Bindings saved only under another local configuration, with their own bound. Absent when there are none. */
+  /** Bindings this configuration cannot use (another local configuration, or unsupported terms), with their own bound. Absent when there are none. */
   readonly readOnlyRecords?: { readonly used: number; readonly limit: number };
   readonly migrationReview: SolanaMigrationReview | null;
   readonly trades: readonly SolanaTradeView[]; readonly review: SolanaReview | null; readonly error: string | null;
@@ -151,6 +153,10 @@ export interface SolanaBrowserClient {
   request(command: SolanaCommand): Promise<SolanaResult>;
   subscribe(listener: (snapshot: SolanaSnapshot) => void): () => void;
   snapshot(): SolanaSnapshot | null;
+  /** Last known browser storage-persistence status from the window runtime. */
+  storagePersistence?(): StoragePersistenceSnapshot;
+  /** Subscribes to storage-persistence status updates independently of Worker snapshots. */
+  subscribeStoragePersistence?(listener: () => void): () => void;
   dispose(): void;
 }
 export type SolanaWorkerInput = { readonly kind: 'command'; readonly id: number; readonly command: SolanaCommand }

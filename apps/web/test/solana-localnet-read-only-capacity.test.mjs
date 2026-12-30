@@ -33,7 +33,7 @@ test('eight records of an older validator leave every active slot free, stay unt
   const f = await fixture(t), recoveries = await Promise.all(range(100, 4).map(n => oldRecovery(f, n)));
   const old = [...recoveries.map(entry => entry.record), ...await Promise.all(range(200, 4).map(n => oldProposal(f, n)))];
   const opened = success(await f.seed(old)).snapshot;
-  assert.equal(opened.tradeCapacity.used, 8); assert.deepEqual(opened.readOnlyRecords, { used: 8, limit: READ_ONLY });
+  assert.equal(opened.tradeCapacity.used, 0); assert.deepEqual(opened.readOnlyRecords, { used: 8, limit: READ_ONLY });
   f.env.cluster.setEscrow();
   const imported = success(await f.importRecovery());
   assert.equal(imported.snapshot.trades.find(trade => trade.id === f.recovery.termsHash).state, 'funded');
@@ -71,6 +71,7 @@ test('read-only records have their own bound: a new record is refused there, whi
   const beyond = success(await f.seed(await Promise.all(range(600, 3).map(n => oldProposal(f, n))))).snapshot;
   assert.equal(beyond.phase, 'ready'); assert.deepEqual(beyond.readOnlyRecords, { used: READ_ONLY + 3, limit: READ_ONLY });
   assert.equal(beyond.proposals.length + beyond.trades.length, READ_ONLY + 5);
+  for (const trade of beyond.trades) success(await f.controller.dispatch({ type: 'recovery.export', tradeId: trade.id }));
   assert.equal(success(await f.reopen()).snapshot.proposals.length, beyond.proposals.length);
 });
 
@@ -85,14 +86,14 @@ test('a binding with one record for the active configuration takes an active slo
 });
 
 test('the page counts slots without read-only records and names the bound that refused an import', async t => {
-  const readOnlyRecords = { used: 9, limit: READ_ONLY }, tradeCapacity = { used: 11, limit: ACTIVE };
+  const readOnlyRecords = { used: 9, limit: READ_ONLY }, tradeCapacity = { used: 2, limit: ACTIVE };
   const ui = await mounted(t, { canArchive: true }, { snapshot: { readOnlyRecords, tradeCapacity } }), text = plain(ui.render());
   assert.match(text, /Retained trade bindings: 2 of 8/); assert.match(text, /frees one slot \(2 of 8 used\)/);
   const [line] = nodes(ui.render(), n => n.props['data-testid'] === 'solana-read-only-records');
-  assert.match(plain(line), /another local configuration: 9 of 32\. They take none of the slots above/);
+  assert.match(plain(line), /this local configuration cannot use: 9 of 32\. They take none of the slots above/);
   assert.equal(nodes((await mounted(t)).render(), n => n.props['data-testid'] === 'solana-read-only-records').length, 0);
   const said = changes => helpers.describeFailure('LIMIT_EXCEEDED', { type: 'recovery.import' }, { trades: [], proposals: [], tradeCapacity, ...changes }).text;
-  assert.match(said({ readOnlyRecords: { used: 3, limit: READ_ONLY } }), /already keeps 8 trades and proposals/);
-  const full = said({ tradeCapacity: { used: 33, limit: ACTIVE }, readOnlyRecords: { used: 32, limit: READ_ONLY } });
+  assert.match(said({ tradeCapacity: { used: 8, limit: ACTIVE }, readOnlyRecords: { used: 3, limit: READ_ONLY } }), /already keeps 8 trades and proposals/);
+  const full = said({ tradeCapacity: { used: 1, limit: ACTIVE }, readOnlyRecords: { used: 32, limit: READ_ONLY } });
   assert.match(full, /32 read-only records/); assert.match(full, /Nothing was deleted/); assert.match(full, /different profile/); assert.doesNotMatch(full, /8 trades/);
 });
