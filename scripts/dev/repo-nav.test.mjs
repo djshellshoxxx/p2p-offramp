@@ -615,3 +615,238 @@ test('apps/web fallback avoids nonexistent test globs when web suite is absent o
   assert.deepEqual(scriptRes.directTests, []);
   assert.ok(scriptRes.recommendedCommands.includes('node --test apps/web/scripts/*.test.mjs'));
 });
+
+test('hardening: H1/H2/M1-M6/L1-L5 prototype-key queries, Tier C canonicalization & case-insensitivity, options.files isolation, control/UNC/drive paths, sanitized scripts, negated refs, NUL-safe git paths, and CLI guards', t => {
+  // 1. Prototype property names in findFeature must not crash on Object.prototype lookup; null options tolerated.
+  for (const protoQuery of ['constructor', 'toString', 'valueOf', '__proto__', 'hasOwnProperty']) {
+    const res = findFeature(DEFAULT_ROOT, protoQuery, null);
+    assert.equal(res.query, protoQuery);
+    assert.ok(Array.isArray(res.packages));
+  }
+
+  // 2. Invalid/negative limit must never behave like Array.prototype.slice(0, -1).
+  assert.throws(() => findFeature(DEFAULT_ROOT, 'escrow', { limit: -1 }), err => err.exitCode === 2);
+  assert.throws(() => findFeature(DEFAULT_ROOT, 'escrow', { limit: 0 }), err => err.exitCode === 2);
+  assert.throws(() => findFeature(DEFAULT_ROOT, 'escrow', { limit: Number.NaN }), err => err.exitCode === 2);
+
+  // 3. H1 & H2: Tier C classification cannot be bypassed via .., backslashes, duplicate/leading/trailing slashes, directory-dot, or mixed case.
+  const bypassesToTierC = [
+    'docs/../contracts/evm/src/BasicEscrow.sol',
+    'contracts\\evm\\src\\BasicEscrow.sol',
+    'contracts//evm/src/BasicEscrow.sol',
+    '././contracts/evm/src/BasicEscrow.sol',
+    '/contracts/evm/src/BasicEscrow.sol',
+    'docs/archive/../../packages/wallet/src/evm-terms.ts',
+    'packages/domain/test/../src/tx-lifecycle.ts',
+    // H1 trailing slashes & directory-dot
+    'docs/wiki-source/claims-register.json/',
+    'docs/wiki-source/docs-manifest.json/',
+    'docs/governance/.',
+    'docs/governance',
+    'packages/domain/src/tx-lifecycle.ts/',
+    'packages/schemas/src/registry.ts/',
+    'packages/storage/src/vault-crypto.ts/',
+    'packages/exchange/src/messages.ts/',
+    'apps/web/src/workers/vault.worker.ts/',
+    'apps/web/scripts/testnet-trust.mjs/',
+    // H2 uppercase / mixed-case variants
+    'docs/wiki-source/Claims-Register.json',
+    'docs/Governance/qr-profile.decision.json',
+    'packages/ESCROW-EVM/test/integration/escrow.test.mjs',
+    'packages/Identity/test/foo.test.mjs',
+    'Contracts/evm/test/foo.test.mjs',
+    'scripts/Recovery/cli.test.mjs',
+    'Contracts/evm/src/BasicEscrow.sol',
+    'packages/Wallet/src/evm-terms.ts',
+    'packages/Domain/src/tx-lifecycle.ts',
+  ];
+  for (const p of bypassesToTierC) {
+    assert.equal(classifyPathTier(p).tier, 'Tier C', `expected Tier C for "${p}"`);
+  }
+
+  // M1 & M2: Traversal, empty, control chars, UNC, drive-relative, external absolute .test.mjs, null-proto, and non-strings fail closed to Tier B (never Tier A).
+  const nullProtoObj = Object.create(null);
+  const failClosedInputs = [
+    'docs/../../etc/passwd',
+    '',
+    'docs/file\0.md',
+    'docs/wiki-source/claims-register.json\n',
+    'docs/wiki-source/claims-register.json\r',
+    '\\\\server\\share\\foo.test.mjs',
+    '//server/share/foo.test.mjs',
+    'C:foo.test.mjs',
+    '/etc/evil.test.mjs',
+    null,
+    123,
+    ['agents.md'],
+    nullProtoObj,
+  ];
+  for (const badPath of failClosedInputs) {
+    assert.equal(classifyPathTier(badPath).tier, 'Tier B', `expected fail-closed Tier B for ${typeof badPath === 'string' ? JSON.stringify(badPath) : typeof badPath}`);
+  }
+  assert.equal(classifyChangesTier([nullProtoObj]).tier, 'Tier B');
+  assert.equal(classifyChangesTier('not-an-array').tier, 'Tier B');
+
+  // H1 & H2 warnings on trailing-slash and mixed-case paths.
+  for (const enPath of ['docs/../apps/web/src/ui/locale/en.ts', 'apps/web/src/ui/locale/en.ts/', 'apps/web/src/ui/locale/EN.ts']) {
+    const res = classifyChangesTier([enPath]);
+    assert.equal(res.tier, 'Tier B');
+    assert.ok(res.warnings.some(w => w.includes('claims-register.json')), `expected claims warning for ${enPath}`);
+  }
+  assert.ok(classifyChangesTier(['packages/Meetup/src/zone.ts']).warnings.some(w => w.includes('D7 optional package')));
+  assert.ok(classifyChangesTier(['docs/Wiki-Source/foo.md']).warnings.some(w => w.includes('docs-manifest.json')));
+  assert.ok(classifyChangesTier(['docs/Execution/assurance/foo.md']).warnings.some(w => w.includes('check:governance')));
+
+  // M1: analyzeChanged must not coerce non-strings to Tier A, crash on null-proto, or leak traversal paths into affected packages/areas.
+  assert.equal(analyzeChanged(DEFAULT_ROOT, 'HEAD', { files: [['agents.md']] }).d8Tier, 'Tier B');
+  assert.equal(analyzeChanged(DEFAULT_ROOT, 'HEAD', { files: [nullProtoObj] }).d8Tier, 'Tier B');
+  const travDomain = analyzeChanged(DEFAULT_ROOT, 'HEAD', { files: ['packages/domain/../../../etc/passwd'] });
+  assert.equal(travDomain.d8Tier, 'Tier B');
+  assert.deepEqual(travDomain.affectedPackages, []);
+  assert.deepEqual(travDomain.reverseDependentPackages, []);
+  const travDocs = analyzeChanged(DEFAULT_ROOT, 'HEAD', { files: ['docs/../../etc/passwd'] });
+  assert.equal(travDocs.d8Tier, 'Tier B');
+  assert.deepEqual(travDocs.affectedAreas, []);
+  const enChanged = analyzeChanged(DEFAULT_ROOT, 'HEAD', { files: ['apps/web/src/ui/locale/EN.ts/'] });
+  assert.ok(enChanged.verificationCommands.includes('npm run check:docs && npm run check:docs:bindings'));
+
+  // 4. M2, M4, M5, L3, L4: findTests rejects backslash/control/drive/leading-backslash/dangling-symlink paths, normalizes directory variants, and analyzeChanged rejects negated refs & missing root.
+  assert.throws(() => findTests(DEFAULT_ROOT, '..\\..\\etc\\passwd'), err => err.exitCode === 2);
+  assert.throws(() => findTests(DEFAULT_ROOT, 'agents.md\0'), err => err.exitCode === 2);
+  assert.throws(() => findTests(DEFAULT_ROOT, 'agents.md\n'), err => err.exitCode === 2);
+  assert.throws(() => findTests(DEFAULT_ROOT, 'C:agents.md'), err => err.exitCode === 2);
+  assert.throws(() => findTests(DEFAULT_ROOT, '\\' + DEFAULT_ROOT.slice(1) + '/agents.md'), err => err.exitCode === 2);
+  assert.throws(() => findTests(join(tmpdir(), 'repo-nav-definitely-missing-root-xyz'), 'agents.md'), err => err.exitCode === 2);
+
+  // M5: normalized directory targets map to package/app/contract instead of returning empty.
+  assert.equal(findTests(DEFAULT_ROOT, 'packages/domain/.').package, 'domain');
+  assert.ok(findTests(DEFAULT_ROOT, 'packages//domain').packageTests.length >= 10);
+  assert.equal(findTests(DEFAULT_ROOT, 'apps/web/.').package, 'apps/web');
+  assert.equal(findTests(DEFAULT_ROOT, 'contracts/evm/.').package, 'contracts/evm');
+
+  // M4 & L3: negated refs rejected with exitCode 2; missing root reports root not found (exitCode 2).
+  assert.throws(() => analyzeChanged(DEFAULT_ROOT, '^HEAD'), err => err.exitCode === 2 && /Invalid git ref/.test(err.message));
+  assert.throws(() => analyzeChanged(DEFAULT_ROOT, '^HEAD..HEAD'), err => err.exitCode === 2 && /Invalid git ref/.test(err.message));
+  assert.throws(() => analyzeChanged(DEFAULT_ROOT, 'HEAD..^HEAD'), err => err.exitCode === 2 && /Invalid git ref/.test(err.message));
+  assert.throws(
+    () => analyzeChanged(join(tmpdir(), 'repo-nav-definitely-missing-root-xyz'), 'HEAD'),
+    err => err.exitCode === 2 && /Repository root not found/.test(err.message)
+  );
+
+  // 5. M3: Non-object package.json (null/array) and non-string script values must not crash getSummary or findTests.
+  const nullPkgDir = mkdtempSync(join(tmpdir(), 'repo-nav-nullpkg-'));
+  t.after(() => rmSync(nullPkgDir, { recursive: true, force: true }));
+  writeFixtureFile(nullPkgDir, 'package.json', 'null\n');
+  writeFixtureFile(nullPkgDir, 'apps/web/src/ui/App.tsx', 'export const App = () => null;\n');
+  const nullSummary = getSummary(nullPkgDir);
+  assert.equal(nullSummary.repo, 'p2p-offramp');
+  assert.equal(nullSummary.counts.npmScripts, 0);
+  assert.ok(Array.isArray(findTests(nullPkgDir, 'apps/web/src/ui/App.tsx').recommendedCommands));
+
+  writeFixtureFile(nullPkgDir, 'package.json', JSON.stringify({ name: 'bad-scripts', scripts: { test: null, check: 123, ok: 'echo hi' } }));
+  assert.equal(getSummary(nullPkgDir).counts.npmScripts, 1);
+  assert.ok(Array.isArray(findTests(nullPkgDir, 'apps/web/src/ui/App.tsx').recommendedCommands));
+
+  // L4: dangling symlink rejected cleanly with exitCode 2.
+  symlinkSync(join(nullPkgDir, 'nonexistent-target.ts'), join(nullPkgDir, 'apps/web/src/ui/dangling.ts'));
+  assert.throws(() => findTests(nullPkgDir, 'apps/web/src/ui/dangling.ts'), err => err.exitCode === 2 && /symlink/i.test(err.message));
+
+  // 6. L1: Unmatched quotes in regex literals AND CRLF string line-continuations handled cleanly by stripComments.
+  const withRegexQuote = [
+    "const quoteRe = /'/;",
+    "import { alpha } from '../alpha/index.ts';",
+    'const dblRe = /"/;',
+    'export * from "../beta/index.ts";',
+  ].join('\n');
+  assert.deepEqual(extractRelativeSpecifiers(withRegexQuote), ['../alpha/index.ts', '../beta/index.ts']);
+  const crlfContinuation = 'const s = "a\\\r\n"; // import x from "../ghost/index.ts"\nimport y from "../real/index.ts";';
+  assert.deepEqual(extractRelativeSpecifiers(crlfContinuation), ['../real/index.ts']);
+
+  // 7. M6: Discriminating NUL-delimited git diff/status tests: true leading-space, trailing-space, and staged rename orig_path starting with "?? ".
+  const gitDir = mkdtempSync(join(tmpdir(), 'repo-nav-git-nul-'));
+  t.after(() => rmSync(gitDir, { recursive: true, force: true }));
+  const git = resolveTool('git');
+  const runGit = args => execFileSync(git, args, { cwd: gitDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  writeFixtureFile(gitDir, 'package.json', JSON.stringify({ name: 'fixture', scripts: {} }));
+  writeFixtureFile(gitDir, '?? spoof-old.md', '# old\n');
+  runGit(['init', '-q']);
+  runGit(['config', 'user.email', 'test@example.invalid']);
+  runGit(['config', 'user.name', 'Test']);
+  runGit(['add', '.']);
+  runGit(['commit', '-q', '-m', 'init']);
+
+  // Staged rename from "?? spoof-old.md" -> "docs/renamed.md" + truly leading/trailing-spaced untracked files.
+  mkdirSync(join(gitDir, 'docs'), { recursive: true });
+  runGit(['mv', '?? spoof-old.md', 'docs/renamed.md']);
+  writeFixtureFile(gitDir, ' leading-space.md', '# lead\n');
+  writeFixtureFile(gitDir, 'docs/trailing-space.md ', '# trail\n');
+  const nulRes = analyzeChanged(gitDir, 'HEAD');
+  assert.ok(nulRes.changedFiles.includes(' leading-space.md'), `expected leading-space filename, got: ${JSON.stringify(nulRes.changedFiles)}`);
+  assert.ok(nulRes.changedFiles.includes('docs/trailing-space.md '), `expected trailing-space filename, got: ${JSON.stringify(nulRes.changedFiles)}`);
+  assert.ok(nulRes.changedFiles.includes('docs/renamed.md'));
+  // Ensure the orig_path token from git status -z rename did NOT get misparsed as a bogus untracked "spoof-old.md" entry!
+  assert.ok(!nulRes.changedFiles.includes('spoof-old.md'), `rename orig_path leaked into untracked files: ${JSON.stringify(nulRes.changedFiles)}`);
+
+  const traversalTierC = analyzeChanged(gitDir, 'HEAD', {
+    files: ['docs/../contracts/evm/src/BasicEscrow.sol'],
+  });
+  assert.equal(traversalTierC.d8Tier, 'Tier C');
+  assert.ok(traversalTierC.changedFiles.includes('contracts/evm/src/BasicEscrow.sol'));
+
+  // 8. L3 & L5: parseCliArgs guards and runCli --json parse-error consistency.
+  assert.throws(() => parseCliArgs('not-array'), err => err.exitCode === 2);
+  assert.throws(() => parseCliArgs([123]), err => err.exitCode === 2);
+  assert.throws(() => parseCliArgs(['summary', '--root', '--json']), err => err.exitCode === 2);
+  assert.throws(() => parseCliArgs(['summary', '--root=foo\0bar']), err => err.exitCode === 2);
+  const badFlagJson = runCaptured(['changed', '--exec=evil', '--json']);
+  assert.equal(badFlagJson.code, 2);
+  assert.equal(JSON.parse(badFlagJson.stdout).ok, false);
+
+  // 9. R2-M1, R2-M2, R2-L1, R2-L2: capitalized Packages/ D7 warning, leaf/parent-dir/escaping/dangling symlink tier checks, null-proto error safety, and multi-byte UTF-8/symlinked README head reads.
+  for (const d7Case of ['Packages/meetup/src/zone.ts', 'PACKAGES/MEETUP/src/zone.ts']) {
+    assert.ok(
+      classifyChangesTier([d7Case]).warnings.some(w => w.includes('packages/meetup is a D7 optional package')),
+      `expected D7 warning for ${d7Case}`
+    );
+  }
+  assert.throws(() => findFeature(DEFAULT_ROOT, 'escrow', { limit: nullProtoObj }), err => err.exitCode === 2);
+  assert.throws(() => findTests(nullProtoObj, 'agents.md'), err => err.exitCode === 2);
+
+  const symRepo = mkdtempSync(join(tmpdir(), 'repo-nav-sym-tier-'));
+  const symOuter = mkdtempSync(join(tmpdir(), 'repo-nav-sym-outer-'));
+  t.after(() => {
+    rmSync(symRepo, { recursive: true, force: true });
+    rmSync(symOuter, { recursive: true, force: true });
+  });
+  writeFixtureFile(symOuter, 'outside.md', '# secret-keyword-outside\n');
+  writeFixtureFile(symRepo, 'contracts/evm/src/BasicEscrow.sol', '// escrow\n');
+  writeFixtureFile(symRepo, 'packages/domain/src/tx-lifecycle.ts', 'export const tx = 1;\n');
+  mkdirSync(join(symRepo, 'docs'), { recursive: true });
+  mkdirSync(join(symRepo, 'packages/domain/test'), { recursive: true });
+  // Internal leaf symlink under Tier A -> Tier C target
+  symlinkSync(join(symRepo, 'packages/domain/src/tx-lifecycle.ts'), join(symRepo, 'packages/domain/test/link.ts'));
+  // Ancestor directory symlink under Tier A -> Tier C directory
+  symlinkSync(join(symRepo, 'contracts/evm/src'), join(symRepo, 'docs/linkdir'));
+  // Escaping symlink & dangling symlink under Tier A
+  symlinkSync(join(symOuter, 'outside.md'), join(symRepo, 'docs/escape.md'));
+  symlinkSync(join(symRepo, 'does-not-exist.md'), join(symRepo, 'docs/dangling.md'));
+
+  assert.equal(analyzeChanged(symRepo, 'HEAD', { files: ['packages/domain/test/link.ts'] }).d8Tier, 'Tier C');
+  assert.equal(analyzeChanged(symRepo, 'HEAD', { files: ['docs/linkdir/BasicEscrow.sol'] }).d8Tier, 'Tier C');
+  assert.equal(analyzeChanged(symRepo, 'HEAD', { files: ['docs/escape.md'] }).d8Tier, 'Tier B');
+  assert.equal(analyzeChanged(symRepo, 'HEAD', { files: ['docs/dangling.md'] }).d8Tier, 'Tier B');
+
+  // R2-L2: safeReadHead skips symlinked package README.md and cleanly decodes multi-byte UTF-8 straddling byte boundary (no \uFFFD).
+  mkdirSync(join(symRepo, 'packages/alpha'), { recursive: true });
+  symlinkSync(join(symOuter, 'outside.md'), join(symRepo, 'packages/alpha/README.md'));
+  const symFeature = findFeature(symRepo, 'secret-keyword-outside');
+  assert.deepEqual(symFeature.packages, [], 'symlinked package README.md must not be read by safeReadHead');
+
+  // Spec heading with 4-byte emoji straddling the 200-byte safeReadHead window must not emit replacement char U+FFFD.
+  const multiByteHeading = '# ' + 'a'.repeat(196) + '😀😀😀\n';
+  writeFixtureFile(symRepo, '01_specs/spec-utf8-head.md', multiByteHeading);
+  const utf8Feature = findFeature(symRepo, 'utf8-head');
+  assert.equal(utf8Feature.specs.length, 1);
+  assert.ok(!utf8Feature.specs[0].title.includes('\uFFFD'), `unexpected U+FFFD in truncated heading: ${JSON.stringify(utf8Feature.specs[0].title)}`);
+});
+
