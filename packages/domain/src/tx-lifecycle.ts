@@ -769,7 +769,8 @@ class EvmLifecycle implements EvmTxLifecycle {
             nonceTakenElsewhere = hash === null && await this.#nonceFinalizedElsewhere(records, intent, account, nonce, request.chainId, finalizedNumber, read, canonicalAt);
             if (hash !== null) {
               // Never infer replacement from a missing receipt and an unexplained escrow effect.
-              outcome = visibleEffect && !explained ? 'pending' : 'replaced';
+              // An approval or withdrawal has no escrow effect to see, so a body served as mined holds it as well.
+              outcome = visibleEffect && !explained || effects === null && await this.#servedAsMined(hash, latestNumber, read, movingTip) ? 'pending' : 'replaced';
             } else if (nonceTakenElsewhere) outcome = 'replaced';
             // An approval without that proof or a recorded hash has no escrow effect to observe.
             else if (effects === null) outcome = 'pending';
@@ -903,6 +904,15 @@ class EvmLifecycle implements EvmTxLifecycle {
         (tx.transactionIndex !== undefined && (tx.transactionIndex === null ||
           (receipt.transactionIndex !== undefined && tx.transactionIndex !== receipt.transactionIndex)))) return null;
     return { request, receipt, transaction: tx };
+  }
+  /** The provider has no receipt but still reports the transaction inside a block. That is never evidence of replacement. */
+  async #servedAsMined(hash: string, latestNumber: bigint, read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>,
+    movingTip: () => never): Promise<boolean> {
+    const rawTx = await read(s => this.#reader.transaction(hash, s));
+    if (rawTx === null) return false;
+    const tx = readTransaction(rawTx);
+    if (tx.hash !== hash) return stop('INTEGRITY_FAILURE');
+    return tx.blockNumber !== null && (BigInt(tx.blockNumber) <= latestNumber || movingTip());
   }
   async #pendingSuccessorInPool(successor: Intent, account: string, nonce: bigint, latestNumber: bigint,
     read: <T>(work: (signal: AbortSignal) => Promise<CoreResult<T>>) => Promise<T>, movingTip: () => never): Promise<boolean> {

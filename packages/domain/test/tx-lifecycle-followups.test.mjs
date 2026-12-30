@@ -402,3 +402,18 @@ test('L05-2 a finalized transaction with the same call and nonce never proves a 
     if (settled) val(next); else err(next, 'CONFLICT');
   }));
 });
+
+// ---------- F1 for calls without an escrow effect ----------
+test('F1 an approval whose body is served as mined is never replaced because its receipt is missing', async t => {
+  for (const mined of [true, false]) await t.test(mined ? 'body served as mined' : 'no body', t => withEnv(t, async env => {
+    const prepared = val(await env.life.prepare(approve())), sent = val(await env.life.submit(prepared));
+    env.chain.mine(2); env.chain.finalized = env.chain.latest().number;
+    const native = env.chain.reader();
+    await withReader(env, { ...native, receipt: async () => ok(null), transaction: async hash => mined ? native.transaction(hash) : ok(null) });
+    const result = await outcome(env, prepared.intentId);
+    assert.deepEqual([result.outcome, result.intent.submission.hash], [mined ? 'pending' : 'replaced', sent.hash]);
+    assert.equal(env.journal.isTerminalVerified(prepared.intentId), !mined);
+    await start(env);
+    if (mined) assert.equal((await outcome(env, prepared.intentId)).outcome, 'finalized');
+  }));
+});
