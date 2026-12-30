@@ -15,7 +15,7 @@ export function capturePendingMetadata(command: RuntimeCommand): PendingMetadata
     case 'unlock': return Object.freeze({ operation: 'unlock', generation: command.generation, profileId: command.profileId });
     case 'exportEncrypted': case 'saveTermsReview': case 'listTermsReviews': case 'deleteTermsReview': case 'listRecoveryReferences': case 'listFavoriteReviews': case 'setReviewFavorite': case 'loadTradeTemplates': case 'previewTradeTemplateChange': case 'commitTradeTemplateChange': case 'cancelTradeTemplateChange': case 'verifyBackup': case 'checkBackupVerification': case 'planRetention':
       return Object.freeze({ operation: command.operation, generation: command.generation, profileId: command.profileId });
-    case 'init': case 'create': case 'restore': case 'status': case 'listProfiles': case 'lock': case 'dispose': case 'activity':
+    case 'init': case 'create': case 'restore': case 'inspectBackup': case 'status': case 'listProfiles': case 'lock': case 'dispose': case 'activity':
       return Object.freeze({ operation: command.operation, generation: command.generation });
     default: { const unhandled: never = command; return unhandled; }
   }
