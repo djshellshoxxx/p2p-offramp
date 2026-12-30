@@ -1,12 +1,30 @@
-import { parseArgs } from 'node:util';
+import { parseArgs, types } from 'node:util';
 import { inspectDocs } from './validate.mjs';
 import { isMain } from '../lib/is-main.mjs';
 
+const nativeGetPrototypeOf = Object.getPrototypeOf;
+const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const nativeHasOwn = Object.hasOwn;
+const nativeOwnKeys = Reflect.ownKeys;
+
+function parsePullRequestOption(options) {
+  if (options === undefined) return false;
+  if (options === null || typeof options !== 'object' || types.isProxy(options)) throw Error('DOCS_STALE');
+  const proto = nativeGetPrototypeOf(options);
+  if (proto !== Object.prototype && proto !== null) throw Error('DOCS_STALE');
+  const keys = nativeOwnKeys(options);
+  if (keys.length === 0) return false;
+  if (keys.length !== 1 || keys[0] !== 'pullRequest') throw Error('DOCS_STALE');
+  const descriptor = nativeGetOwnPropertyDescriptor(options, 'pullRequest');
+  if (!descriptor || !nativeHasOwn(descriptor, 'value') || !nativeHasOwn(descriptor, 'enumerable') || descriptor.enumerable !== true || typeof descriptor.value !== 'boolean') {
+    throw Error('DOCS_STALE');
+  }
+  return descriptor.value;
+}
+
 /** Inspect only. Draft regeneration and semantic review are separate actions. */
-export async function preflight(root, options = {}) {
-  if (options === null || typeof options !== 'object' || Array.isArray(options)) throw Error('DOCS_STALE');
-  const {pullRequest = false} = options;
-  if (typeof pullRequest !== 'boolean') throw Error('DOCS_STALE');
+export async function preflight(root, options = undefined) {
+  const pullRequest = parsePullRequestOption(options);
   const report = await inspectDocs(root);
   if (!report.stale.length) {
     return {exitCode: 0, message: `Unsigned staging documentation bindings match ${report.sourceCommit}.`};
@@ -39,8 +57,16 @@ export async function preflight(root, options = {}) {
 
 if (isMain(import.meta.url)) {
   try {
-    const {values} = parseArgs({options: {'pull-request': {type: 'boolean'}}});
-    const result = await preflight(undefined, {pullRequest: values['pull-request']});
+    const parseOptions = Object.assign(Object.create(null), {
+      args: process.argv.slice(2),
+      options: Object.assign(Object.create(null), {
+        'pull-request': Object.assign(Object.create(null), { type: 'boolean', default: false }),
+      }),
+      strict: true,
+      allowPositionals: false,
+    });
+    const { values } = parseArgs(parseOptions);
+    const result = await preflight(undefined, { pullRequest: values['pull-request'] === true });
     console.log(result.message);
     process.exitCode = result.exitCode;
   } catch {
@@ -48,3 +74,4 @@ if (isMain(import.meta.url)) {
     process.exitCode = 1;
   }
 }
+

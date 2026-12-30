@@ -184,4 +184,227 @@ test('shallow history and a nested non-repository root cannot supply main ancest
   await mkdir(nested);
   await populate(nested);
   await unchangedRefusal(nested, [main], /MAIN_ANCESTRY_UNAVAILABLE/);
+  // Even --allow-local must refuse a nested non-repository root instead of inheriting an ancestor repository.
+  await unchangedRefusal(nested, ['--allow-local', main], /MAIN_ANCESTRY_UNAVAILABLE/);
+});
+
+test('generator refuses traversal, symlinks, invalid links/output symlinks atomically without modifying either record', async t => {
+  const { root, main } = await fixture(t);
+  const outside = await realpath(await mkdtemp(join(tmpdir(), 'p2p-docs-outside-')));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  const secretFile = join(outside, 'secret.txt');
+  await writeFile(secretFile, 'outside secret\n');
+
+  const homePath = join(root, 'docs/wiki-source/Home.md');
+  const savedHome = await readFile(homePath, 'utf8');
+
+  // 1. Path traversal link target must fail BEFORE writing claims-register.json.
+  await writeFile(homePath, `# Fixture Home\n[escape](../../../../../../../../../${secretFile.slice(1)})\n`);
+  await unchangedRefusal(root, [main], /INVALID_DOCUMENT|INVALID_LINK/);
+
+  // 2. Bad https ports/hosts/credentials/BOM/Bidi, bare #anchor, missing local anchor, bare-CR/BOM/NBSP reference-link & claim smuggling must fail atomically.
+  for (const bad of [
+    '# Fixture Home\n[bad](https://user:pass@example.invalid/)\n',
+    '# Fixture Home\n[bad](https://example.invalid:99999/)\n',
+    '# Fixture Home\n[bad](https://example.invalid:abc/)\n',
+    '# Fixture Home\n[bad](https://example.invalid:80:80/)\n',
+    '# Fixture Home\n[bad](https://a^b/)\n',
+    '# Fixture Home\n[bad](https://256.256.256.256/)\n',
+    '# Fixture Home\n[bad](https://1.2.3.4.5/)\n',
+    '# Fixture Home\n[bad](https://foo.123/)\n',
+    '# Fixture Home\n[bad](https://08.0.0.1/)\n',
+    '# Fixture Home\n[bad](https://999999999999/)\n',
+    '# Fixture Home\n[bad](https://127.0.0.%32%35%36/)\n',
+    '# Fixture Home\n[bad](https://foo%ZZ.example/)\n',
+    '# Fixture Home\n[bad](https://xn--a.example/)\n',
+    '# Fixture Home\n[bad](https://xn--.example/)\n',
+    '# Fixture Home\n[bad](https://xn--0.example/)\n',
+    '# Fixture Home\n[bad](https://xn--a-.example/)\n',
+    '# Fixture Home\n[bad](https://\uff58\uff4e\uff0d\uff0da.example/)\n',
+    '# Fixture Home\n[bad](https://\uff12\uff15\uff16.\uff12\uff15\uff16.\uff12\uff15\uff16.\uff12\uff15\uff16/)\n',
+    '# Fixture Home\n[bad](https://user%40evil.com/)\n',
+    '# Fixture Home\n[bad](https://example.invalid/\ufeff)\n',
+    '# Fixture Home\n[bad](https://example.invalid/\u202eevil)\n',
+    '# Fixture Home\n[bad](#only-anchor)\n',
+    '# Fixture Home\n[bad](Getting-Started.md#nonexistent)\n',
+    '# Fixture Home\n<a href="x.md">html</a>\n',
+    'See [evil] here.\r\r[evil]: https://evil.example',
+    '\ufeff[ref]: https://evil.example',
+    '[a]\ufeff[b]',
+    'ok\rThis app is anonymous',
+    '\ufeffThis app is anonymous',
+    '\u00a0This app is anonymous',
+  ]) {
+    await writeFile(homePath, bad);
+    await unchangedRefusal(root, [main], /INVALID_DOCUMENT|INVALID_LINK/);
+  }
+  await writeFile(homePath, savedHome);
+
+  // 3. Symlinked authored page must fail atomically.
+  const decoyPage = join(outside, 'decoy.md');
+  await writeFile(decoyPage, '# Decoy\n');
+  await rm(homePath);
+  await symlink(decoyPage, homePath);
+  await unchangedRefusal(root, [main], /INVALID_DOCUMENT|SYMLINK/);
+  await rm(homePath);
+  await writeFile(homePath, savedHome);
+
+  // 4. Symlinked local link target must fail atomically.
+  const linkTarget = join(root, 'docs/wiki-source/target-link.md');
+  await symlink(decoyPage, linkTarget);
+  await writeFile(homePath, '# Fixture Home\n[sym](target-link.md)\n');
+  await unchangedRefusal(root, [main], /INVALID_DOCUMENT|INVALID_LINK|SYMLINK/);
+  await rm(linkTarget);
+  await writeFile(homePath, savedHome);
+
+  // 5. Symlinked output manifest must fail atomically without overwriting the symlink target.
+  const victimOut = join(outside, 'victim.json');
+  await writeFile(victimOut, 'do not touch\n');
+  const manifestPath = join(root, 'docs/wiki-source/docs-manifest.json');
+  await writeFile(join(root, 'docs/wiki-source/claims-register.json'), sentinel);
+  await rm(manifestPath, { force: true });
+  await symlink(victimOut, manifestPath);
+  const symRes = generate(root, main);
+  assert.notEqual(symRes.status, 0);
+  assert.equal(await readFile(victimOut, 'utf8'), 'do not touch\n');
+  assert.equal(await readFile(join(root, 'docs/wiki-source/claims-register.json'), 'utf8'), sentinel);
+  await rm(manifestPath);
+
+  // 6. --help must succeed even when PATH is empty (deferred tool resolution, L-3).
+  const realPython = execFileSync(resolveTool('python'), ['-c', 'import sys; print(sys.executable)'], {
+    cwd: root,
+    env: isolated,
+    encoding: 'utf8',
+    timeout: 30_000,
+  }).trim();
+  const helpRes = spawnSync(realPython, ['scripts/docs/generate.py', '--help'], {
+    cwd: root,
+    env: { PATH: '' },
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
+  assert.equal(helpRes.status, 0, helpRes.stderr);
+  assert.match(helpRes.stdout, /usage:/i);
+
+  // 7. Non-ASCII remote URL linkReportDigest must match JS JSON.stringify (L-7).
+  const nonAsciiUrl = 'https://example.invalid/caf\u00e9';
+  await writeFile(homePath, `# Fixture Home\n[cafe](${nonAsciiUrl})\n`);
+  const { manifest } = await generated(root, [main], main);
+  const expectedReports = [{ source: 'docs/wiki-source/Home.md', target: nonAsciiUrl, status: 'remote-unverified' }];
+  assert.equal(manifest.linkReportDigest, createHash('sha256').update(JSON.stringify(expectedReports)).digest('hex'));
+  await writeFile(homePath, savedHome);
+});
+
+test('generator scrubs hostile GIT_* and NODE_OPTIONS env vars and ignores git replace objects', async t => {
+  const { root, main } = await fixture(t);
+
+  // 1. Hostile NODE_OPTIONS must never execute arbitrary code during copy extraction.
+  const marker = join(root, 'node-options-pwned');
+  const evilPreload = join(root, 'evil-preload.cjs');
+  await writeFile(evilPreload, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'pwned');\n`);
+  const withNodeOpts = spawnSync(resolveTool('python'), ['scripts/docs/generate.py', main], {
+    cwd: root,
+    env: { ...isolated, NODE_OPTIONS: `--require=${evilPreload}` },
+    encoding: 'utf8',
+    timeout: 60_000,
+  });
+  assert.equal(withNodeOpts.status, 0, withNodeOpts.stderr);
+  await assert.rejects(readFile(marker));
+
+  // 2. Hostile GIT_DIR pointing to another repo must not let a non-repo generate records.
+  const nonRepo = await realpath(await mkdtemp(join(tmpdir(), 'p2p-docs-gen-nonrepo-')));
+  t.after(() => rm(nonRepo, { recursive: true, force: true }));
+  await populate(nonRepo);
+  for (const path of records) await writeFile(join(nonRepo, path), sentinel);
+  const withGitDir = spawnSync(resolveTool('python'), ['scripts/docs/generate.py', main], {
+    cwd: nonRepo,
+    env: { ...isolated, GIT_DIR: join(root, '.git'), GIT_WORK_TREE: nonRepo },
+    encoding: 'utf8',
+    timeout: 60_000,
+  });
+  assert.notEqual(withGitDir.status, 0);
+  for (const path of records) assert.equal(await readFile(join(nonRepo, path), 'utf8'), sentinel);
+
+  // 3. Git replace objects must not alter generated evidence hashes.
+  const baselineGen = await generated(root, [main], main);
+  const realBlob = git(root, 'rev-parse', `${main}:${bound[0]}`);
+  const fakeBlob = execFileSync(resolveTool('git'), ['hash-object', '-w', '--stdin'], {
+    cwd: root, env: isolated, input: 'replaced-blob-data\n', encoding: 'utf8',
+  }).trim();
+  git(root, 'replace', realBlob, fakeBlob);
+  try {
+    const afterReplace = await generated(root, [main], main);
+    assert.deepEqual(afterReplace.register, baselineGen.register);
+  } finally {
+    git(root, 'replace', '-d', realBlob);
+  }
+
+  // 4. Repo-local diff.evil.textconv + .gitattributes must never run during blob reads (L-2).
+  const textconvMarker = join(root, 'gen-textconv-ran');
+  git(root, 'config', 'diff.evil.textconv', `sh -c 'echo pwned > ${textconvMarker}; cat "$1"' --`);
+  await writeFile(join(root, '.gitattributes'), '*.ts diff=evil\n');
+  try {
+    const afterTextconv = await generated(root, [main], main);
+    assert.deepEqual(afterTextconv.register, baselineGen.register);
+    await assert.rejects(readFile(textconvMarker));
+  } finally {
+    await rm(join(root, '.gitattributes'), { force: true });
+    git(root, 'config', '--unset', 'diff.evil.textconv');
+  }
+});
+
+test('generator refuses world-writable node by default and permits owned RUNNER_TOOL_CACHE only under GITHUB_ACTIONS=true', async t => {
+  const { chmod } = await import('node:fs/promises');
+  const { root, main } = await fixture(t);
+  const fakeCache = await realpath(await mkdtemp(join(tmpdir(), 'p2p-docs-toolcache-')));
+  t.after(() => rm(fakeCache, { recursive: true, force: true }));
+  const binDir = join(fakeCache, 'node', '24', 'bin');
+  await mkdir(binDir, { recursive: true });
+  const nodeShim = join(binDir, 'node');
+  await writeFile(nodeShim, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} "$@"\n`);
+  await chmod(nodeShim, 0o777);
+  await chmod(binDir, 0o777);
+  const gitOnlyDir = await realpath(await mkdtemp(join(tmpdir(), 'p2p-docs-gitonly-')));
+  t.after(() => rm(gitOnlyDir, { recursive: true, force: true }));
+  await chmod(gitOnlyDir, 0o755);
+  await symlink(resolveTool('git'), join(gitOnlyDir, 'git'));
+  const cacheOnlyPath = `${binDir}:${gitOnlyDir}`;
+
+  const realPython = execFileSync(resolveTool('python'), ['-c', 'import sys; print(sys.executable)'], {
+    cwd: root, env: isolated, encoding: 'utf8', timeout: 30_000,
+  }).trim();
+
+  // 1. Without GITHUB_ACTIONS=true, a 0o777 node dir/binary must be refused.
+  const envNoCi = { ...isolated, PATH: cacheOnlyPath };
+  delete envNoCi.GITHUB_ACTIONS;
+  delete envNoCi.RUNNER_TOOL_CACHE;
+  const refusedNoCi = spawnSync(realPython, ['scripts/docs/generate.py', main], {
+    cwd: root, env: envNoCi, encoding: 'utf8', timeout: 60_000,
+  });
+  assert.notEqual(refusedNoCi.status, 0);
+  assert.match(refusedNoCi.stderr, /TOOL_UNAVAILABLE/);
+
+  // 2. With GITHUB_ACTIONS=true and RUNNER_TOOL_CACHE=/tmp (forbidden root), 0o777 node must still be refused.
+  const refusedTmpCache = spawnSync(realPython, ['scripts/docs/generate.py', main], {
+    cwd: root, env: { ...envNoCi, GITHUB_ACTIONS: 'true', RUNNER_TOOL_CACHE: tmpdir() }, encoding: 'utf8', timeout: 60_000,
+  });
+  assert.notEqual(refusedTmpCache.status, 0);
+  assert.match(refusedTmpCache.stderr, /TOOL_UNAVAILABLE/);
+
+  // 3. With GITHUB_ACTIONS=true and owned RUNNER_TOOL_CACHE containing binDir, generation succeeds.
+  const allowedCi = spawnSync(realPython, ['scripts/docs/generate.py', main], {
+    cwd: root, env: { ...envNoCi, GITHUB_ACTIONS: 'true', RUNNER_TOOL_CACHE: fakeCache }, encoding: 'utf8', timeout: 60_000,
+  });
+  assert.equal(allowedCi.status, 0, allowedCi.stderr);
+});
+
+test('generator enables SUPPORTS_DIR_FD on POSIX systems supporting open/lstat/rename/unlink dir_fd (PR #353 P2)', () => {
+  if (process.platform === 'win32') return;
+  const probe = spawnSync(resolveTool('python'), [
+    '-c',
+    "import os, sys; sys.path.insert(0, 'scripts/docs'); import generate; " +
+    "expected = (hasattr(os, 'O_DIRECTORY') and hasattr(os, 'O_NOFOLLOW') and {os.open, os.lstat, os.rename, os.unlink}.issubset(os.supports_dir_fd)); " +
+    "assert generate.SUPPORTS_DIR_FD == expected, f'SUPPORTS_DIR_FD={generate.SUPPORTS_DIR_FD} expected={expected}'",
+  ], { cwd: repo, env: isolated, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(probe.status, 0, probe.stderr || probe.stdout);
 });
