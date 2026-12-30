@@ -332,9 +332,13 @@ export class LocalnetController {
       ? { adKey, assetId: null, amountBaseUnits: null, currency: null, adOutdated: true }
       : { adKey, assetId: null, amountBaseUnits: null, currency: null };
   }
-  /** When reconciliation may classify a marked send that left no hash. The marker itself stays untouched. */
+  /**
+   * When reconciliation may classify a marked send that left no hash. The marker itself stays untouched. A cancelled preparation
+   * whose proof ended with its session waits for the same block, and is only shown once this session read the chain.
+   */
   #holdView(intent: Intent): Pick<LocalnetTradeView['intents'][number], 'holdUntilBlock' | 'latestBlock'> {
-    const until = intent.state === 'broadcast-unknown' && intent.submission.chain === 'evm' && intent.submission.hash === null
+    const cancelled = intent.state === 'failed' && intent.version === 2 && intent.sendMarkedAt === null && this.#head !== null && this.#unverified(intent);
+    const until = (intent.state === 'broadcast-unknown' || cancelled) && intent.submission.chain === 'evm' && intent.submission.hash === null
       ? holdUntilBlock(intent.preparedRequest) : null;
     return until === null ? {} : { holdUntilBlock: until, latestBlock: this.#head?.block ?? null };
   }
@@ -1571,6 +1575,21 @@ export class LocalnetController {
       this.#intents = value(await this.#journal!.list(this.#operation.signal));
     }
   }
+  /**
+   * A refused reservation wrote no record. When this session's vault row is still current and a saved attempt of this account can
+   * still hold a nonce, that is all the conflict means: say so without locking away every other trade. Any other conflict returns
+   * to the caller, which locks. The hold itself is untouched.
+   */
+  async #refuseHeldNonce(wallet: WalletSession): Promise<void> {
+    const epoch = this.#epoch, signal = this.#operation.signal;
+    value(await this.#vault.assertFresh(this.#session!.sessionId, signal)); this.#guard(epoch);
+    const intents = value(await this.#journal!.list(signal)); this.#guard(epoch);
+    if (this.#wallet !== wallet) fail('LOCKED');
+    const followed = new Set(intents.map(intent => intent.replacementOf));
+    if (!intents.some(intent => intent.account === wallet.account && (pending(intent) || this.#unverified(intent) ||
+        ['expired', 'replaced'].includes(intent.state) && !followed.has(intent.intentId)))) return;
+    this.#intents = intents; fail('NONCE_HELD');
+  }
   async #prepare(command: Extract<LocalnetCommand, { type: 'review.prepare' }>, cancellation: AbortSignal): Promise<void> {
     if (!this.#wallet) fail('WALLET_REQUIRED');
     await this.#cancelReview(); const epoch = this.#epoch, wallet = this.#wallet!; this.#guard(epoch);
@@ -1635,8 +1654,10 @@ export class LocalnetController {
         if (successors.length > 1) fail('CONFLICT');
         supersedes = successors[0]?.intentId ?? null;
         if (cancellation.aborted) fail('CANCELLED');
-        prepared = value(await this.#life!.prepare({ binding: bindingOf(reviewed), action: command.action, ...canonical,
-          ...(supersedes === null ? {} : { supersedes }) }, this.#operation.signal)); this.#guard(epoch);
+        const reserved = await this.#life!.prepare({ binding: bindingOf(reviewed), action: command.action, ...canonical,
+          ...(supersedes === null ? {} : { supersedes }) }, this.#operation.signal); this.#guard(epoch);
+        if (!reserved.ok && reserved.error.code === 'CONFLICT') await this.#refuseHeldNonce(wallet);
+        prepared = value(reserved);
         this.#intents = value(await this.#journal!.list(this.#operation.signal));
       }
       if (cancellation.aborted) fail('CANCELLED');

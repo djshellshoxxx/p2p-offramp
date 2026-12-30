@@ -135,7 +135,7 @@ export interface LocalnetTradeView {
     readonly canRecoverApproval?: boolean;
     /** `state` reads as final but was not verified natively in this session. Never display or count it as settled. */
     readonly unsettled?: true;
-    /** Display only, for a send without a hash: the block that ends its hold, and the latest block at the last refresh. */
+    /** Display only, for a send without a hash or an unverified cancellation: the block that ends its hold, and the latest block at the last refresh. */
     readonly holdUntilBlock?: string; readonly latestBlock?: string | null }[];
   /** A transaction record of this trade could not be checked at the last refresh. Its actions stay closed; other trades are unaffected. */
   readonly recoveryUnresolved?: true;

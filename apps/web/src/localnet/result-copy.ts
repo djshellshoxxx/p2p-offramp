@@ -41,6 +41,8 @@ const COPY: ReadonlyMap<string, ResultCopy> = new Map([
     'Check your local node, then prepare a new review. Release and refund of an existing escrow are not affected.')],
   ['RECOVERY_SELECTION_REQUIRED', action('An earlier transaction of this trade is still unresolved, so no new one was prepared. ' +
     'Refresh, then read Transaction recovery status and your wallet history. Do not send the earlier transaction again.')],
+  ['NONCE_HELD', action('An earlier transaction of this wallet account still holds its place in the order of transactions, so no new one was prepared. ' +
+    'The profile stays open. Read Transaction recovery status and any hold note on each of your trades, refresh after more blocks were mined, then try again.')],
   ['WALLET_REQUIRED', action('Connect your wallet first. Use the wallet listed for your role, then try again.')],
   ['PEER_REACCEPTANCE_REQUIRED', action('Funding needs your peer\'s wallet acceptance of these exact terms to be rechecked first. ' +
     'Use Recheck and resume saved trade if it is offered, otherwise start a new negotiation from Local offers.')],

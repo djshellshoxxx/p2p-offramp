@@ -206,7 +206,7 @@ export function classifyLocalnetFundState(
   if (uncertainIntents.length > 0) {
     const hasReorg = uncertainIntents.some(intent => intent.state === 'reorged');
     const hasUnknownBroadcast = uncertainIntents.some(
-      intent => intent.state === 'broadcast-unknown' || Boolean(intent.holdUntilBlock),
+      intent => intent.state === 'broadcast-unknown' || Boolean(intent.holdUntilBlock) && intent.unsettled !== true,
     );
     const actions = [...new Set(uncertainIntents.map(intent => intent.action))].join(', ');
     if (hasReorg) {
