@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { webcrypto } from 'node:crypto';
 import { EncryptedVaultService } from '../src/vault-service.ts';
 import { VaultStorageError } from '../src/idb-vault-store.ts';
@@ -580,11 +581,29 @@ test('AbortSignal validation rejects forged signals, Proxies with 0 traps, and o
   if (typeof AbortSignal.any === 'function') {
     const compPoisoned = AbortSignal.any([new AbortController().signal]);
     const kSourceSym = findSym(compPoisoned, 'kSourceSignals');
+    const kResultRefSym = findSym(compPoisoned, 'kResultSignalWeakRef');
+    const kFollowingSym = findSym(compPoisoned, 'kFollowing');
     if (kSourceSym) {
-      const kFollowingSym = findSym(compPoisoned, 'kFollowing');
       if (kFollowingSym) compPoisoned[kFollowingSym] = false;
       compPoisoned[kSourceSym].add({ deref() { symHijackHits++; return undefined; } });
       ownSymbolFixtures.push(compPoisoned);
+    }
+    if (kSourceSym && kResultRefSym && compPoisoned[kResultRefSym]) {
+      const SafeWeakRefCtor = compPoisoned[kResultRefSym].constructor;
+      const hostileTargetProxy = new Proxy(new AbortController().signal, {
+        get(target, prop, receiver) { symHijackHits++; return Reflect.get(target, prop, receiver); },
+        getPrototypeOf(target) { symHijackHits++; return Reflect.getPrototypeOf(target); },
+        getOwnPropertyDescriptor(target, prop) { symHijackHits++; return Reflect.getOwnPropertyDescriptor(target, prop); },
+        ownKeys(target) { symHijackHits++; return Reflect.ownKeys(target); },
+      });
+      const compSmuggledSrc = AbortSignal.any([new AbortController().signal]);
+      if (kFollowingSym) compSmuggledSrc[kFollowingSym] = false;
+      compSmuggledSrc[kSourceSym].add(new SafeWeakRefCtor(hostileTargetProxy));
+      ownSymbolFixtures.push(compSmuggledSrc);
+
+      const compSmuggledResult = AbortSignal.any([new AbortController().signal]);
+      compSmuggledResult[kResultRefSym] = new SafeWeakRefCtor(hostileTargetProxy);
+      ownSymbolFixtures.push(compSmuggledResult);
     }
   }
   for (const symSig of ownSymbolFixtures) {
@@ -592,7 +611,7 @@ test('AbortSignal validation rejects forged signals, Proxies with 0 traps, and o
   }
   assert.equal(symHijackHits, 0);
 
-  // Genuine composite AbortSignal.any and signal with existing 'abort' listener still succeed
+  // Genuine composite AbortSignal.any, existing 'abort' listener, and standard WebIDL .onabort handler all succeed (M1)
   if (typeof AbortSignal.any === 'function') {
     const srcCtrl = new AbortController();
     good(await service.planRetention(AGE, AbortSignal.any([srcCtrl.signal])));
@@ -601,9 +620,16 @@ test('AbortSignal validation rejects forged signals, Proxies with 0 traps, and o
     existingListenerCtrl.signal.addEventListener('abort', () => {});
     good(await service.planRetention(AGE, existingListenerCtrl.signal));
   }
+  const onabortCtrl = new AbortController();
+  onabortCtrl.signal.onabort = () => {};
+  good(await service.planRetention(AGE, onabortCtrl.signal));
+  onabortCtrl.signal.onabort = null;
+  good(await service.planRetention(AGE, onabortCtrl.signal));
 
-  // Non-attachable frozen unaborted AbortSignal fails closed with INVALID_INPUT (not UNAVAILABLE)
-  const frozenUnaborted = Object.freeze(new AbortController().signal);
+  // Non-attachable frozen unaborted AbortSignal fails closed with INVALID_INPUT on both Node 24.15 (eager kEvents) and 24.24 (lazy kEvents)
+  const frozenRaw = new AbortController().signal;
+  if (kEventsSym) frozenRaw[kEventsSym] = undefined;
+  const frozenUnaborted = Object.freeze(frozenRaw);
   bad(await service.planRetention(AGE, frozenUnaborted), 'INVALID_INPUT');
   const frozenAborted = Object.freeze(AbortSignal.abort());
   bad(await service.planRetention(AGE, frozenAborted), 'CANCELLED');
@@ -870,3 +896,100 @@ test('retention-service resists TypedArray.fill, container/math/WeakMap/Performa
     assert.equal(skippedChat.value.protectedCount, 1);
   });
 });
+
+test('SIGNAL_SYMBOL_SCHEMA discovers eagerly initialized AbortSignal kEvents/kHandlers SafeMaps (Node 24.15 compatibility)', () => {
+  const probeScript = `
+    const assert = await import('node:assert/strict');
+    const probeAc = new AbortController();
+    const probeSig = probeAc.signal;
+    const noop = () => {};
+    probeSig.addEventListener('abort', noop, { once: true });
+    probeSig.onabort = noop;
+    const findSym = (obj, name) => Object.getOwnPropertySymbols(obj).find(s => String(s).includes(name));
+    const kEvents = findSym(probeSig, 'kEvents');
+    const kHandlers = findSym(probeSig, 'kHandlers');
+    const SafeMapCtor = kEvents ? probeSig[kEvents].constructor : null;
+    probeSig.removeEventListener('abort', noop);
+    probeSig.onabort = null;
+
+    if (kEvents && kHandlers && SafeMapCtor) {
+      const OrigAC = globalThis.AbortController;
+      function EagerAbortController() {
+        const ac = new OrigAC();
+        const s = ac.signal;
+        if (s[kEvents] === undefined) s[kEvents] = new SafeMapCtor();
+        if (s[kHandlers] === undefined) s[kHandlers] = new SafeMapCtor();
+        return ac;
+      }
+      EagerAbortController.prototype = OrigAC.prototype;
+      globalThis.AbortController = EagerAbortController;
+    }
+
+    const { RetentionService, RETENTION_REVIEW_AGE_MS } = await import('./packages/storage/src/retention-service.ts');
+    const session = Object.freeze({
+      sessionId: 'a'.repeat(32),
+      profileId: 'b'.repeat(32),
+      keyId: 'c'.repeat(32),
+      revision: 0,
+    });
+    const vault = {
+      list: async () => ({ ok: true, value: [] }),
+      commit: async () => ({ ok: true, value: 1 }),
+      assertFresh: async () => ({ ok: true, value: 0 }),
+      captureSession: () => ({ ok: true, value: { current: () => session, dispose() {} } }),
+    };
+    const svc = new RetentionService(vault, session);
+    try {
+      const fresh = new AbortController();
+      const rFresh = await svc.planRetention(RETENTION_REVIEW_AGE_MS, fresh.signal);
+      assert.equal(rFresh.ok, true, 'fresh eager-SafeMap signal must be accepted: ' + JSON.stringify(rFresh));
+
+      const aborted = new AbortController();
+      aborted.abort();
+      const rAborted = await svc.planRetention(RETENTION_REVIEW_AGE_MS, aborted.signal);
+      assert.equal(rAborted.ok, false);
+      assert.equal(rAborted.error.code, 'CANCELLED');
+
+      const withOnabort = new AbortController();
+      withOnabort.signal.onabort = () => {};
+      const rOnabort = await svc.planRetention(RETENTION_REVIEW_AGE_MS, withOnabort.signal);
+      assert.equal(rOnabort.ok, true, 'eager-SafeMap signal with onabort must be accepted');
+
+      if (kEvents) {
+        let hits = 0;
+        const badPlain = new AbortController().signal;
+        badPlain[kEvents] = { get() { hits++; return undefined; }, set() { hits++; } };
+        const rBad = await svc.planRetention(RETENTION_REVIEW_AGE_MS, badPlain);
+        assert.equal(rBad.ok, false);
+        assert.equal(rBad.error.code, 'INVALID_INPUT');
+        assert.equal(hits, 0);
+
+        const badResist = new AbortController().signal;
+        badResist.addEventListener('abort', () => {}, { once: true });
+        const origRoot = badResist[kEvents].get('abort');
+        const fakeRoot = Object.create(Object.getPrototypeOf(origRoot));
+        fakeRoot.size = 0;
+        fakeRoot.next = undefined;
+        Object.defineProperty(fakeRoot, 'resistStopPropagation', {
+          enumerable: true,
+          configurable: true,
+          get() { hits++; return false; },
+          set() { hits++; },
+        });
+        badResist[kEvents].set('abort', fakeRoot);
+        const rResist = await svc.planRetention(RETENTION_REVIEW_AGE_MS, badResist);
+        assert.equal(rResist.ok, false);
+        assert.equal(rResist.error.code, 'INVALID_INPUT');
+        assert.equal(hits, 0);
+      }
+    } finally {
+      svc.dispose();
+    }
+  `;
+  execFileSync(
+    process.execPath,
+    ['--import', './scripts/test-support/register-tsx.mjs', '--input-type=module', '-e', probeScript],
+    { cwd: process.cwd(), stdio: 'pipe' },
+  );
+});
+

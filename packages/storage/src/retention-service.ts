@@ -117,6 +117,9 @@ const abortControllerSignalGet = NativeAbortController
 const abortSignalAbortedGet = nativeSignalPrototype
   ? objectGetOwnPropertyDescriptor(nativeSignalPrototype, 'aborted')?.get
   : undefined;
+const abortSignalOnabortSet = nativeSignalPrototype
+  ? objectGetOwnPropertyDescriptor(nativeSignalPrototype, 'onabort')?.set
+  : undefined;
 const nativeSignalAny: ((signals: Iterable<AbortSignal>) => AbortSignal) | undefined =
   NativeAbortSignal && typeof (NativeAbortSignal as unknown as { any?: unknown }).any === 'function'
     ? (NativeAbortSignal as unknown as { any: (signals: Iterable<AbortSignal>) => AbortSignal }).any.bind(NativeAbortSignal)
@@ -301,6 +304,35 @@ const SIGNAL_SYMBOL_SCHEMA = (() => {
       !nativeAddListener || !nativeRemoveListener) {
     return { primitiveTypes, objectSpecs, kEventsSym, kReasonSym, rootProto, listenerProto, listenerWeakGet, safeWeakRefProto };
   }
+  const registerSymbolValue = (sym: symbol, v: unknown): void => {
+    if (typeof v === 'boolean' || typeof v === 'number') {
+      if (!reflectApply(mapHas, primitiveTypes, [sym])) {
+        reflectApply(mapSet, primitiveTypes, [sym, typeof v]);
+      }
+      return;
+    }
+    if (typeof v !== 'object' || v === null) return;
+    const proto = objectGetPrototypeOf(v) as object | null;
+    if (proto === null) return;
+    if (reflectApply(mapHas, objectSpecs, [sym])) return;
+    try {
+      reflectApply(mapHas, v, ['abort']);
+      reflectApply(mapSet, objectSpecs, [sym, { proto, slot: 'map' }]);
+      return;
+    } catch { /* not a Map */ }
+    try {
+      reflectApply(setHas, v, [undefined]);
+      reflectApply(mapSet, objectSpecs, [sym, { proto, slot: 'set' }]);
+      return;
+    } catch { /* not a Set */ }
+    if (weakRefDeref) {
+      try {
+        reflectApply(weakRefDeref, v, []);
+        safeWeakRefProto = proto;
+        reflectApply(mapSet, objectSpecs, [sym, { proto, slot: 'weakref' }]);
+      } catch { /* not a WeakRef */ }
+    }
+  };
   try {
     const ac1 = new NativeAbortController();
     const sig1 = reflectApply(abortControllerSignalGet, ac1, []) as AbortSignal;
@@ -312,8 +344,8 @@ const SIGNAL_SYMBOL_SCHEMA = (() => {
       if (!d || !objectHasOwn(d, 'value')) continue;
       if (d.value === undefined) {
         reflectApply(setAdd, initiallyUndefined, [sym]);
-      } else if (typeof d.value === 'boolean' || typeof d.value === 'number') {
-        reflectApply(mapSet, primitiveTypes, [sym, typeof d.value]);
+      } else {
+        registerSymbolValue(sym, d.value);
       }
     }
 
@@ -325,18 +357,18 @@ const SIGNAL_SYMBOL_SCHEMA = (() => {
       const d = objectGetOwnPropertyDescriptor(sig1, sym);
       if (!d || !objectHasOwn(d, 'value')) continue;
       const v: unknown = d.value;
-      if (v !== null && typeof v === 'object' && reflectApply(setHas, initiallyUndefined, [sym])) {
+      if (v !== null && typeof v === 'object') {
+        registerSymbolValue(sym, v);
         try {
-          reflectApply(mapHas, v, ['abort']);
-          const proto = objectGetPrototypeOf(v) as object | null;
-          if (proto !== null) {
-            kEventsSym = sym;
-            reflectApply(mapSet, objectSpecs, [sym, { proto, slot: 'map' }]);
+          if (reflectApply(mapHas, v, ['abort']) === true) {
             const root: unknown = reflectApply(mapGet, v, ['abort']);
             if (typeof root === 'object' && root !== null) {
-              rootProto = objectGetPrototypeOf(root) as object | null;
+              const sizeDesc = objectGetOwnPropertyDescriptor(root, 'size');
               const nextDesc = objectGetOwnPropertyDescriptor(root, 'next');
-              if (nextDesc && objectHasOwn(nextDesc, 'value') && typeof nextDesc.value === 'object' && nextDesc.value !== null) {
+              if (sizeDesc && objectHasOwn(sizeDesc, 'value') && sizeDesc.value === 1 &&
+                  nextDesc && objectHasOwn(nextDesc, 'value') && typeof nextDesc.value === 'object' && nextDesc.value !== null) {
+                kEventsSym = sym;
+                rootProto = objectGetPrototypeOf(root) as object | null;
                 const lProto = objectGetPrototypeOf(nextDesc.value) as object | null;
                 if (lProto !== null) {
                   listenerProto = lProto;
@@ -353,13 +385,29 @@ const SIGNAL_SYMBOL_SCHEMA = (() => {
     }
     reflectApply(nativeRemoveListener, sig1, ['abort', noop]);
 
+    if (abortSignalOnabortSet) {
+      try {
+        reflectApply(abortSignalOnabortSet, sig1, [noop]);
+        const afterOnabortSyms = objectGetOwnPropertySymbols(sig1);
+        for (let i = 0; i < afterOnabortSyms.length; i++) {
+          const sym = afterOnabortSyms[i]!;
+          if (sym === kEventsSym) continue;
+          const d = objectGetOwnPropertyDescriptor(sig1, sym);
+          if (!d || !objectHasOwn(d, 'value')) continue;
+          registerSymbolValue(sym, d.value);
+        }
+      } finally {
+        try { reflectApply(abortSignalOnabortSet, sig1, [null]); } catch { /* ignore cleanup error */ }
+      }
+    }
+
     const acAbort = new NativeAbortController();
     const sigAbort = reflectApply(abortControllerSignalGet, acAbort, []) as AbortSignal;
     reflectApply(abortControllerAbort, acAbort, []);
     const abortedSyms = objectGetOwnPropertySymbols(sigAbort);
     for (let i = 0; i < abortedSyms.length; i++) {
       const sym = abortedSyms[i]!;
-      if (sym === kEventsSym) continue;
+      if (sym === kEventsSym || reflectApply(mapHas, objectSpecs, [sym]) || reflectApply(mapHas, primitiveTypes, [sym])) continue;
       if (!reflectApply(setHas, initiallyUndefined, [sym])) continue;
       const d = objectGetOwnPropertyDescriptor(sigAbort, sym);
       if (d && objectHasOwn(d, 'value') && d.value !== undefined) {
@@ -379,31 +427,10 @@ const SIGNAL_SYMBOL_SCHEMA = (() => {
         const syms = objectGetOwnPropertySymbols(target);
         for (let i = 0; i < syms.length; i++) {
           const sym = syms[i]!;
-          if (sym === kEventsSym || sym === kReasonSym || reflectApply(mapHas, objectSpecs, [sym])) continue;
+          if (sym === kEventsSym || sym === kReasonSym) continue;
           const d = objectGetOwnPropertyDescriptor(target, sym);
           if (!d || !objectHasOwn(d, 'value')) continue;
-          const v: unknown = d.value;
-          if (typeof v === 'boolean' || typeof v === 'number') {
-            if (!reflectApply(mapHas, primitiveTypes, [sym])) {
-              reflectApply(mapSet, primitiveTypes, [sym, typeof v]);
-            }
-          } else if (typeof v === 'object' && v !== null) {
-            const proto = objectGetPrototypeOf(v) as object | null;
-            if (proto === null) continue;
-            let matched = false;
-            try {
-              reflectApply(setHas, v, [undefined]);
-              reflectApply(mapSet, objectSpecs, [sym, { proto, slot: 'set' }]);
-              matched = true;
-            } catch { /* not a Set */ }
-            if (!matched && weakRefDeref) {
-              try {
-                reflectApply(weakRefDeref, v, []);
-                safeWeakRefProto = proto;
-                reflectApply(mapSet, objectSpecs, [sym, { proto, slot: 'weakref' }]);
-              } catch { /* not a WeakRef */ }
-            }
-          }
+          registerSymbolValue(sym, d.value);
         }
       }
       reflectApply(nativeRemoveListener, comp, ['abort', noop]);
@@ -413,16 +440,21 @@ const SIGNAL_SYMBOL_SCHEMA = (() => {
   return { primitiveTypes, objectSpecs, kEventsSym, kReasonSym, rootProto, listenerProto, listenerWeakGet, safeWeakRefProto };
 })();
 
-function isGenuineWeakRef(value: unknown, expectedProto?: object): boolean {
-  if (!weakRefDeref || typeof value !== 'object' || value === null || hasProxyChain(value)) return false;
+function readGenuineWeakRef(value: unknown, expectedProto?: object): { readonly ok: boolean; readonly target: unknown } {
+  if (!weakRefDeref || typeof value !== 'object' || value === null || hasProxyChain(value)) {
+    return { ok: false, target: undefined };
+  }
   const proto = expectedProto ?? SIGNAL_SYMBOL_SCHEMA.safeWeakRefProto;
-  if (proto !== undefined && objectGetPrototypeOf(value) !== proto) return false;
-  if (reflectOwnKeys(value).length !== 0) return false;
+  if (proto !== undefined && objectGetPrototypeOf(value) !== proto) {
+    return { ok: false, target: undefined };
+  }
+  if (reflectOwnKeys(value).length !== 0) {
+    return { ok: false, target: undefined };
+  }
   try {
-    reflectApply(weakRefDeref, value, []);
-    return true;
+    return { ok: true, target: reflectApply(weakRefDeref, value, []) };
   } catch {
-    return false;
+    return { ok: false, target: undefined };
   }
 }
 
@@ -484,23 +516,25 @@ function isValidEventMap(value: object): boolean {
         ? reflectApply(SIGNAL_SYMBOL_SCHEMA.listenerWeakGet, node, []) === true
         : (flagsVal & 16) !== 0);
     if (isWeak) {
-      if (!isGenuineWeakRef(listenerVal)) return false;
+      const listenerRef = readGenuineWeakRef(listenerVal);
+      if (!listenerRef.ok || hasProxyChain(listenerRef.target)) return false;
       const callbackVal = readOwnData(node, 'callback');
-      if (callbackVal !== ABSENT && callbackVal !== undefined &&
-          typeof callbackVal !== 'function' && !isGenuineWeakRef(callbackVal)) {
-        return false;
+      if (callbackVal !== ABSENT && callbackVal !== undefined && typeof callbackVal !== 'function') {
+        const cbRef = readGenuineWeakRef(callbackVal);
+        if (!cbRef.ok || hasProxyChain(cbRef.target)) return false;
       }
-      if (weakKeyRefVal !== ABSENT && weakKeyRefVal !== undefined && !isGenuineWeakRef(weakKeyRefVal)) {
-        return false;
+      if (weakKeyRefVal !== ABSENT && weakKeyRefVal !== undefined) {
+        const keyRef = readGenuineWeakRef(weakKeyRefVal);
+        if (!keyRef.ok || hasProxyChain(keyRef.target)) return false;
       }
     }
     prevNode = node;
     node = readOwnData(node, 'next');
   }
-  return (node === undefined || node === null) && steps === sizeVal;
+  return (node === undefined || node === null) && (steps === sizeVal || steps === sizeVal + 1);
 }
 
-function isValidOwnSymbolValue(sym: symbol, val: unknown): boolean {
+function isValidOwnSymbolValue(owner: object, sym: symbol, val: unknown, visited: Set<object>, depth: number): boolean {
   if (hasProxyChain(val)) return false;
   if (sym === SIGNAL_SYMBOL_SCHEMA.kReasonSym) return true;
   const expectedPrim = reflectApply(mapGet, SIGNAL_SYMBOL_SCHEMA.primitiveTypes, [sym]) as 'boolean' | 'number' | undefined;
@@ -527,25 +561,32 @@ function isValidOwnSymbolValue(sym: symbol, val: unknown): boolean {
         const step = reflectApply(setIterNext, iter, []) as IteratorResult<unknown>;
         if (typeof step !== 'object' || step === null) return false;
         if (readOwnData(step, 'done') === true) break;
-        if (!isGenuineWeakRef(readOwnData(step, 'value'))) return false;
+        const ref = readGenuineWeakRef(readOwnData(step, 'value'));
+        if (!ref.ok) return false;
+        if (ref.target !== undefined && !isValidAbortSignalInternal(ref.target, visited, depth + 1)) {
+          return false;
+        }
       }
       return true;
     }
     if (objSpec.slot === 'weakref') {
-      return isGenuineWeakRef(val, objSpec.proto);
+      const ref = readGenuineWeakRef(val, objSpec.proto);
+      return ref.ok && (ref.target === undefined || ref.target === owner);
     }
     return false;
   }
   return val === undefined || typeof val === 'boolean' || typeof val === 'number' || typeof val === 'string';
 }
 
-function isValidAbortSignal(input: unknown): input is AbortSignal {
+function isValidAbortSignalInternal(input: unknown, visited: Set<object>, depth: number): input is AbortSignal {
   if (typeof input !== 'object' || input === null) return false;
   if (!nativeSignalPrototype || !nativeEventTargetPrototype || !abortSignalAbortedGet ||
       !nativeAddListener || !nativeRemoveListener) {
     return false;
   }
   try {
+    if (reflectApply(setHas, visited, [input])) return true;
+    if (depth > 8 || (reflectApply(setSizeGet, visited, []) as number) >= 64) return false;
     if (nativeIsProxy) {
       if (hasProxyChain(input)) return false;
     } else if (!hasAbortSignalBrand(input)) {
@@ -557,13 +598,14 @@ function isValidAbortSignal(input: unknown): input is AbortSignal {
     if (objectGetOwnPropertyDescriptor(input, 'aborted') !== undefined) return false;
     if (objectGetOwnPropertyDescriptor(input, 'reason') !== undefined) return false;
     if (objectGetOwnPropertyDescriptor(input, 'constructor') !== undefined) return false;
+    reflectApply(setAdd, visited, [input]);
     const ownSymbols = objectGetOwnPropertySymbols(input);
     for (let i = 0; i < ownSymbols.length; i++) {
       const sym = ownSymbols[i]!;
       if (reflectApply(setHas, PROTOTYPE_HOOK_SYMBOLS, [sym])) return false;
       const d = objectGetOwnPropertyDescriptor(input, sym);
       if (!d || !objectHasOwn(d, 'value')) return false;
-      if (!isValidOwnSymbolValue(sym, d.value)) return false;
+      if (!isValidOwnSymbolValue(input, sym, d.value, visited, depth)) return false;
     }
     if (nativeIsProxy && !hasAbortSignalBrand(input)) return false;
     const aborted = reflectApply(abortSignalAbortedGet, input, []);
@@ -571,6 +613,10 @@ function isValidAbortSignal(input: unknown): input is AbortSignal {
   } catch {
     return false;
   }
+}
+
+function isValidAbortSignal(input: unknown): input is AbortSignal {
+  return isValidAbortSignalInternal(input, new NativeSet<object>(), 0);
 }
 
 const isAborted = (signal: AbortSignal): boolean =>
