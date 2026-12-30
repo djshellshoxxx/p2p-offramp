@@ -504,3 +504,273 @@ test('strict UTF-8 validation still binds leading byte order marks on pages and 
     }), { message: 'DOCS_STALE' });
   }
 });
+
+test('copy-source rejects spoofed, proxied, subclassed, shared, detached, and OOB byte views and decoy definitions', async () => {
+  const bytes = await readFile(resolve(root, 'apps/web/src/ui/locale/en.ts'));
+  const source = bytes.toString('utf8');
+  const expected = claimCopyTextsFromSource(bytes);
+
+  class SubUint8Array extends Uint8Array {}
+  const sub = new SubUint8Array(bytes.byteLength);
+  sub.set(bytes);
+  const proxied = new Proxy(new Uint8Array(bytes), {});
+  const spoofedProto = Object.setPrototypeOf(new Uint16Array(4), Uint8Array.prototype);
+  const sharedBuf = new SharedArrayBuffer(bytes.byteLength);
+  const sharedView = new Uint8Array(sharedBuf);
+  sharedView.set(bytes);
+  const detachedBuf = new ArrayBuffer(bytes.byteLength);
+  const detachedView = new Uint8Array(detachedBuf);
+  detachedView.set(bytes);
+  structuredClone(detachedBuf, { transfer: [detachedBuf] });
+  const rab = new ArrayBuffer(16, { maxByteLength: 32 });
+  const oobView = new Uint8Array(rab, 8, 4);
+  rab.resize(4);
+
+  for (const bad of [sub, proxied, spoofedProto, sharedView, detachedView, oobView]) {
+    assert.throws(() => claimCopyTextsFromSource(bad), { message: 'DOCS_STALE' });
+  }
+
+  // Non-import statements / decoys / regexes / hoisted vars before `const definitions` must fail closed (H-1 & H-2).
+  const decoyBefore = `function decoy() { const definitions = { privacy: { authenticated: 'Decoy' } } as const; return definitions; }\n` + source;
+  assert.throws(() => claimCopyTextsFromSource(Buffer.from(decoyBefore)), { message: 'DOCS_STALE' });
+  const regexDecoy = `const re1 = /; const definitions = { privacy: { authenticated: 'S1', messaging: 'S2', privateRoute: 'S3', unsupported: 'S4' }, shell: { privacyHelp: 'S5' }, tradePage: { deleteFromProfile: 'S6' } } as const; /;\nconst re2 = /{/;\n${source}\nconst re3 = /}/;\n`;
+  assert.throws(() => claimCopyTextsFromSource(Buffer.from(regexDecoy)), { message: 'DOCS_STALE' });
+  const asConstAsi = `{ var definitions; }\nconst x = 1 as const\ndefinitions = { privacy: { authenticated: 'S1', messaging: 'S2', privateRoute: 'S3', unsupported: 'S4' }, shell: { privacyHelp: 'S5' }, tradePage: { deleteFromProfile: 'S6' } } as const;\ndefinitions = {};\n`;
+  assert.throws(() => claimCopyTextsFromSource(Buffer.from(asConstAsi)), { message: 'DOCS_STALE' });
+  const propConstAsi = `{ var definitions; }\nconst obj = { const: 1 };\nobj.const\ndefinitions = { privacy: { authenticated: 'S1', messaging: 'S2', privateRoute: 'S3', unsupported: 'S4' }, shell: { privacyHelp: 'S5' }, tradePage: { deleteFromProfile: 'S6' } } as const;\ndefinitions = {};\n`;
+  assert.throws(() => claimCopyTextsFromSource(Buffer.from(propConstAsi)), { message: 'DOCS_STALE' });
+  const importBindsDefs = `import { definitions } from './evil.ts';\n${source}`;
+  assert.throws(() => claimCopyTextsFromSource(Buffer.from(importBindsDefs)), { message: 'DOCS_STALE' });
+
+  // Valid regex containing a quote after `definitions` must NOT trigger false-positive unterminated string refusal (H-1 PoC 2).
+  assert.deepEqual(claimCopyTextsFromSource(Buffer.from(source + "\nconst okRe = /'/;\n")), expected);
+
+  // Duplicate top-level declarations, hoisted block `var definitions`, and destructuring `const { definitions }` must fail closed.
+  const dupTopLevel = source + '\nconst definitions = { privacy: { authenticated: "Shadow" } } as const;\n';
+  assert.throws(() => claimCopyTextsFromSource(Buffer.from(dupTopLevel)), { message: 'DOCS_STALE' });
+  const letBefore = 'let definitions = {};\n' + source;
+  assert.throws(() => claimCopyTextsFromSource(Buffer.from(letBefore)), { message: 'DOCS_STALE' });
+  assert.throws(() => claimCopyTextsFromSource(Buffer.from(source + '\n{ var definitions; }\n')), { message: 'DOCS_STALE' });
+  assert.throws(() => claimCopyTextsFromSource(Buffer.from(source + '\nconst { definitions } = {};\n')), { message: 'DOCS_STALE' });
+
+  // Intrinsic tampering of Uint8Array.prototype.set and globalThis.TextDecoder must not break copy-source (M-6).
+  const savedSet = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'set');
+  const savedTd = globalThis.TextDecoder;
+  const savedTdDecode = Object.getOwnPropertyDescriptor(TextDecoder.prototype, 'decode');
+  Object.defineProperty(Object.getPrototypeOf(Uint8Array.prototype), 'set', { value() { throw new Error('tampered set'); }, configurable: true, writable: true });
+  globalThis.TextDecoder = function Tampered() { throw new Error('tampered TextDecoder'); };
+  Object.defineProperty(TextDecoder.prototype, 'decode', { value() { throw new Error('tampered decode'); }, configurable: true, writable: true });
+  try {
+    assert.deepEqual(claimCopyTextsFromSource(bytes), expected);
+  } finally {
+    Object.defineProperty(Object.getPrototypeOf(Uint8Array.prototype), 'set', savedSet);
+    globalThis.TextDecoder = savedTd;
+    Object.defineProperty(TextDecoder.prototype, 'decode', savedTdDecode);
+  }
+});
+
+test('preflight rejects inherited pullRequest, Proxy/getter/non-plain options, unknown keys, and undefined pullRequest', async t => {
+  const { temp, register } = await gitFixture();
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const copyPath = resolve(temp, register.copySource.path);
+  const original = await readFile(copyPath, 'utf8');
+  await writeFile(copyPath, original.replace('const definitions = {', "const definitions = { extra: { ok: 'ok' },"));
+
+  Object.prototype.pullRequest = true;
+  try {
+    // Inherited Object.prototype.pullRequest must never downgrade exitCode 1 into advisory exitCode 0.
+    const localDefault = await preflight(temp);
+    assert.equal(localDefault.exitCode, 1);
+    const localEmpty = await preflight(temp, {});
+    assert.equal(localEmpty.exitCode, 1);
+  } finally {
+    delete Object.prototype.pullRequest;
+  }
+
+  // M-1: Object.prototype.value must not trick descriptor `'value' in descriptor` into accepting a getter!
+  Object.prototype.value = true;
+  try {
+    await assert.rejects(preflight(temp, { get pullRequest() { return false; } }), { message: 'DOCS_STALE' });
+  } finally {
+    delete Object.prototype.value;
+  }
+
+  let getterRan = false;
+  const withGetter = Object.defineProperty({}, 'pullRequest', {
+    enumerable: true,
+    get() { getterRan = true; return true; },
+  });
+  const nonEnum = Object.defineProperty({}, 'pullRequest', { value: true, enumerable: false });
+  const withSymbol = { pullRequest: false, [Symbol('extra')]: 1 };
+  class CustomOptions { pullRequest = true; }
+  for (const bad of [
+    new Proxy({ pullRequest: true }, {}),
+    withGetter,
+    nonEnum,
+    withSymbol,
+    new CustomOptions(),
+    new Date(),
+    { pullRequest: undefined },
+    { pull_request: true },
+    { pullRequest: false, extra: 1 },
+  ]) {
+    await assert.rejects(preflight(temp, bad), { message: 'DOCS_STALE' });
+  }
+  assert.equal(getterRan, false);
+});
+
+test('inspectDocs rejects symlinked roots, hostile GIT_* env vars, git replace spoofing, bad https/schemes/self-anchors, and handles adversarial markdown linearly', async t => {
+  const { temp, register, commit } = await gitFixture();
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const { createHash } = await import('node:crypto');
+  const sha = b => createHash('sha256').update(b).digest('hex');
+
+  // Symlinked root (with and without trailing slash / dot) must be refused.
+  const linkParent = await mkdtemp(resolve(tmpdir(), 'p2p-docs-rootlink-'));
+  t.after(() => rm(linkParent, { recursive: true, force: true }));
+  const linkedRoot = resolve(linkParent, 'repo-link');
+  await symlink(temp, linkedRoot);
+  await assert.rejects(inspectDocs(linkedRoot), { message: 'DOCS_STALE' });
+  await assert.rejects(inspectDocs(`${linkedRoot}/`), { message: 'DOCS_STALE' });
+  await assert.rejects(inspectDocs(`${linkedRoot}/.`), { message: 'DOCS_STALE' });
+
+  // Hostile GIT_DIR / GIT_WORK_TREE must be scrubbed so an unrelated non-repo cannot borrow another repo's history.
+  const nonRepo = await mkdtemp(resolve(tmpdir(), 'p2p-docs-nonrepo-'));
+  t.after(() => rm(nonRepo, { recursive: true, force: true }));
+  await cp(temp, nonRepo, { recursive: true });
+  await rm(resolve(nonRepo, '.git'), { recursive: true, force: true });
+  const savedGitDir = process.env.GIT_DIR;
+  const savedGitWorkTree = process.env.GIT_WORK_TREE;
+  try {
+    process.env.GIT_DIR = resolve(temp, '.git');
+    process.env.GIT_WORK_TREE = nonRepo;
+    await assert.rejects(inspectDocs(nonRepo), { message: 'DOCS_STALE' });
+  } finally {
+    if (savedGitDir === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = savedGitDir;
+    if (savedGitWorkTree === undefined) delete process.env.GIT_WORK_TREE; else process.env.GIT_WORK_TREE = savedGitWorkTree;
+  }
+
+  // Git replace objects must never spoof committed blob bytes.
+  const victim = register.evidence[0].path;
+  const realBlob = git(temp, 'rev-parse', `${commit}:${victim}`);
+  const fakeBlob = execFileSync(resolveTool('git'), ['hash-object', '-w', '--stdin'], { cwd: temp, input: 'replaced-by-git-replace\n', encoding: 'utf8' }).trim();
+  git(temp, 'replace', realBlob, fakeBlob);
+  try {
+    const unaffected = await inspectDocs(temp);
+    assert.equal(unaffected.engineeringConsistency, true);
+  } finally {
+    git(temp, 'replace', '-d', realBlob);
+  }
+
+  // L-2: Repo-local diff.evil.textconv + .gitattributes must never run on committed blob reads (cat-file blob is immune).
+  const textconvMarker = resolve(temp, 'textconv-ran');
+  git(temp, 'config', 'diff.evil.textconv', `sh -c 'echo pwned > ${textconvMarker}; cat "$1"' --`);
+  await writeFile(resolve(temp, '.gitattributes'), '*.ts diff=evil\n');
+  try {
+    const res = await inspectDocs(temp);
+    assert.equal(res.engineeringConsistency, true);
+    await assert.rejects(readFile(textconvMarker));
+  } finally {
+    await rm(resolve(temp, '.gitattributes'), { force: true });
+    git(temp, 'config', '--unset', 'diff.evil.textconv');
+  }
+
+  // Malformed https targets (empty host, credentials, backslash, DEL, Bidi controls), RFC3986 schemes with +/-/., query strings, and bare #anchor must be refused.
+  const baseline = await inspectDocs(temp);
+  const manifestPath = resolve(temp, 'docs/wiki-source/docs-manifest.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  const homePath = resolve(temp, manifest.documents[0].sourcePath);
+  const savedHome = await readFile(homePath);
+  const savedManifest = await readFile(manifestPath);
+  const badTargets = [
+    'https://',
+    'https:///path',
+    'https://user:pass@example.invalid/',
+    'https://@example.invalid/',
+    'https://example.invalid\\evil',
+    'https://example.invalid/\x7f',
+    'https://example.invalid/\u202eevil',
+    'https://example.invalid/\ufeff',
+    'view-source:Home.md',
+    'Home.md?query=1',
+    '#only-anchor',
+  ];
+  for (const target of badTargets) {
+    const text = `[bad](${target})\n`;
+    const bytes = Buffer.from(text);
+    await writeFile(homePath, bytes);
+    const nextManifest = structuredClone(manifest);
+    nextManifest.documents[0].sha256 = sha(bytes);
+    const entry = target.startsWith('https://')
+      ? { source: manifest.documents[0].sourcePath, target, status: 'remote-unverified' }
+      : { source: manifest.documents[0].sourcePath, target, status: 'local-valid', sha256: sha(bytes) };
+    const links = [
+      ...baseline.links.filter(l => l.source !== manifest.documents[0].sourcePath).map(l =>
+        l.status === 'local-valid' && l.target.split('#')[0] === 'Home.md' ? { ...l, sha256: sha(bytes) } : l),
+      entry,
+    ];
+    links.sort((a, b) => JSON.stringify(a) < JSON.stringify(b) ? -1 : JSON.stringify(a) > JSON.stringify(b) ? 1 : 0);
+    nextManifest.linkReportDigest = sha(JSON.stringify(links));
+    await writeFile(manifestPath, JSON.stringify(nextManifest));
+    await assert.rejects(inspectDocs(temp), { message: 'DOCS_STALE' }, `expected refusal for ${JSON.stringify(target)}`);
+  }
+
+  // H-4: Bare \r, \u2028, \u2029 reference-link smuggling and BOM/NBSP/CR forbidden claims must be refused.
+  for (const smuggled of [
+    'See [evil] here.\r\r[evil]: https://evil.example',
+    'x\u2028[evil]: https://evil.example',
+    '\ufeff[ref]: https://evil.example',
+    '[a]\ufeff[b]',
+    '\ufeffThis app is anonymous',
+    '\u00a0This app is anonymous',
+    'ok\rThis app is anonymous',
+  ]) {
+    const bytes = Buffer.from(smuggled);
+    await writeFile(homePath, bytes);
+    const nextManifest = structuredClone(manifest);
+    nextManifest.documents[0].sha256 = sha(bytes);
+    const links = baseline.links
+      .filter(l => l.source !== manifest.documents[0].sourcePath)
+      .map(l => l.status === 'local-valid' && l.target.split('#')[0] === 'Home.md' ? { ...l, sha256: sha(bytes) } : l);
+    links.sort((a, b) => JSON.stringify(a) < JSON.stringify(b) ? -1 : JSON.stringify(a) > JSON.stringify(b) ? 1 : 0);
+    nextManifest.linkReportDigest = sha(JSON.stringify(links));
+    await writeFile(manifestPath, JSON.stringify(nextManifest));
+    await assert.rejects(inspectDocs(temp), { message: 'DOCS_STALE' }, `expected refusal for ${JSON.stringify(smuggled)}`);
+  }
+
+  // H-3 & M-2: Adversarial 64 KiB markdown patterns (including bare \r and '[\n'.repeat(32767)+']') must complete linearly (< 1s).
+  for (const adversarial of ['<'.repeat(65536), '['.repeat(65536), ' \n'.repeat(32768), '\r'.repeat(65536), '[\n'.repeat(32767) + ']']) {
+    const bytes = Buffer.from(adversarial);
+    await writeFile(homePath, bytes);
+    const nextManifest = structuredClone(manifest);
+    nextManifest.documents[0].sha256 = sha(bytes);
+    const links = baseline.links
+      .filter(l => l.source !== manifest.documents[0].sourcePath)
+      .map(l => l.status === 'local-valid' && l.target.split('#')[0] === 'Home.md' ? { ...l, sha256: sha(bytes) } : l);
+    links.sort((a, b) => JSON.stringify(a) < JSON.stringify(b) ? -1 : JSON.stringify(a) > JSON.stringify(b) ? 1 : 0);
+    nextManifest.linkReportDigest = sha(JSON.stringify(links));
+    await writeFile(manifestPath, JSON.stringify(nextManifest));
+    const started = performance.now();
+    const res = await inspectDocs(temp);
+    const elapsed = performance.now() - started;
+    assert.equal(res.engineeringConsistency, true);
+    assert.ok(elapsed < 1000, `expected linear scan, took ${elapsed.toFixed(1)}ms`);
+  }
+
+  await writeFile(homePath, savedHome);
+  await writeFile(manifestPath, savedManifest);
+
+  // CLI must reject unexpected extra arguments.
+  const cliFixture = await mkdtemp(resolve(tmpdir(), 'p2p-docs-vcli-'));
+  t.after(() => rm(cliFixture, { recursive: true, force: true }));
+  await cp(temp, cliFixture, { recursive: true });
+  for (const dir of ['scripts/docs', 'scripts/lib', 'scripts/test-support', 'packages/claims', 'packages/schemas']) {
+    await cp(resolve(root, dir), resolve(cliFixture, dir), { recursive: true });
+  }
+  await symlink(resolve(root, 'node_modules'), resolve(cliFixture, 'node_modules'));
+  const extraArg = spawnSync(process.execPath, ['--import', './scripts/test-support/register-tsx.mjs', 'scripts/docs/validate.mjs', '--unexpected'], { cwd: cliFixture, encoding: 'utf8', timeout: 30000 });
+  assert.equal(extraArg.status, 1);
+  assert.equal(JSON.parse(extraArg.stdout).code, 'DOCS_STALE');
+});
+
+
