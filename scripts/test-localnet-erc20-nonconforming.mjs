@@ -273,21 +273,17 @@ async function walletRevoke(seller, buyer, { id, assetId, sellerBalance }) {
   assert.equal(attempts.length, sends, 'settling the uncertain record sends nothing');
 }
 /** Product behaviour reported by this harness: the uncertain send still reserves its nonce, so another trade's review is
- * refused and the profile locks until that nonce is used. Printed, not required, so that a fix does not break it. Only
- * success or exactly that refusal is accepted; either way nothing is sent or signed. */
-async function reviewWhileHeld(seller, profileId, held, action, tradeId) {
+ * refused by name until that nonce is used, and the profile stays open. The hold itself is an owner decision (FU-04-1), so it
+ * is printed, not required. Only success or exactly that refusal is accepted; either way nothing is sent or signed. */
+async function reviewWhileHeld(seller, held, action, tradeId) {
   await until(() => seller.snapshot.phase !== 'working', 'seller idle');
   const sends = attempts.length, signatures = counts.signatures, [{ state }] = heldFunding(seller, held);
   const result = await seller.controller.dispatch({ type: 'review.prepare', action, tradeId });
   const outcome = `${result.ok ? 'ok' : result.code}, profile ${result.snapshot.phase}`;
   console.log(`# REPORTED: ${action} review of another trade while a hashless send is ${state} -> ${outcome}`);
-  assert.ok(result.ok || result.code === 'CONFLICT' && result.snapshot.phase === 'locked', `${action} review while held: ${outcome}`);
+  assert.ok(result.ok || result.code === 'NONCE_HELD' && result.snapshot.phase === 'ready', `${action} review while held: ${outcome}`);
   assert.equal(attempts.length, sends, 'preparation never sends'); assert.equal(counts.signatures, signatures, 'preparation never signs');
   if (result.ok) await seller.command({ type: 'review.cancel' });
-  else {
-    await seller.command({ type: 'profile.unlock', profileId, passphrase: PASS });
-    await seller.command({ type: 'wallet.connect' });
-  }
 }
 
 try {
@@ -300,7 +296,6 @@ try {
   const seller = await createParty(0), buyer = await createParty(1);
   await seller.command({ type: 'profile.create', passphrase: PASS }); await buyer.command({ type: 'profile.create', passphrase: PASS });
   await seller.command({ type: 'wallet.connect' }); await buyer.command({ type: 'wallet.connect' });
-  const sellerProfile = seller.snapshot.profileId;
 
   // ---- missing return value (USDT style): the supported path works with exact amounts --------------------------------
   const released = await acceptTrade(seller, buyer, 'no-return-token', '2500');
@@ -375,7 +370,7 @@ try {
 
   // ---- other trades while that record is still held ------------------------------------------------------------------
   const pending = await acceptTrade(seller, buyer, 'test-token', '300');
-  await reviewWhileHeld(seller, sellerProfile, blocked.id, 'approve', pending);
+  await reviewWhileHeld(seller, blocked.id, 'approve', pending);
   // The lock dropped the negotiation, so the held trade is not offered funding again. Only the record's expiry is checked.
   const sendsBeforeExpiry = attempts.length;
   await refreshBoth(seller, buyer, 12);
@@ -385,13 +380,13 @@ try {
   // Both profiles hold their 8 trades, so the user-commanded archive of the finished release frees one slot.
   for (const party of [seller, buyer]) await party.command({ type: 'trade.archive', tradeId: released, confirmed: true });
   const later = await acceptTrade(seller, buyer, 'test-token', '400');
-  await reviewWhileHeld(seller, sellerProfile, blocked.id, 'approve', later);
+  await reviewWhileHeld(seller, blocked.id, 'approve', later);
 
   // ---- the unrelated no-return escrow: its refund exit returns once the held record is settled -----------------------
   await rpc('evm_increaseTime', [Number(findTrade(seller, refundable).escrowExpirySeconds) - clock + 1]);
   await refreshBoth(seller, buyer, 12);
   assert.equal(findTrade(seller, refundable).chainState, 'funded');
-  await reviewWhileHeld(seller, sellerProfile, blocked.id, 'refund', refundable);
+  await reviewWhileHeld(seller, blocked.id, 'refund', refundable);
   await walletRevoke(seller, buyer, blocked);
   assert.equal(findTrade(seller, refundable).canRefund, true);
   await confirm(seller, await prepare(seller, 'refund', refundable)); await refreshBoth(seller, buyer);
