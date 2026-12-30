@@ -474,6 +474,57 @@ def doc_link_targets(text):
     return targets
 
 
+def _parse_whatwg_ipv4_number(part):
+    if not part:
+        return None
+    if len(part) >= 2 and part[:2] in ('0x', '0X'):
+        digits = part[2:]
+        if not digits:
+            return 0
+        if not all(ch in '0123456789abcdefABCDEF' for ch in digits):
+            return None
+        return int(digits, 16)
+    if len(part) >= 2 and part[0] == '0':
+        digits = part[1:]
+        if not all(ch in '01234567' for ch in digits):
+            return None
+        return int(digits, 8)
+    if not all(ch in '0123456789' for ch in part):
+        return None
+    return int(part, 10)
+
+
+def _ends_in_number(host):
+    parts = host.split('.')
+    if parts and parts[-1] == '':
+        if len(parts) == 1:
+            return False
+        parts.pop()
+    last = parts[-1]
+    if last and last.isascii() and last.isdigit():
+        return True
+    return _parse_whatwg_ipv4_number(last) is not None
+
+
+def _validate_whatwg_ipv4(host):
+    parts = host.split('.')
+    if parts and parts[-1] == '':
+        parts.pop()
+    if not parts or len(parts) > 4:
+        return False
+    numbers = []
+    for part in parts:
+        value = _parse_whatwg_ipv4_number(part)
+        if value is None:
+            return False
+        numbers.append(value)
+    if any(n > 255 for n in numbers[:-1]):
+        return False
+    if numbers[-1] >= 256 ** (5 - len(numbers)):
+        return False
+    return True
+
+
 def validate_https_target(target):
     if not target.startswith('https://') or DISALLOWED_URL_CHARS_RE.search(target) or '\\' in target:
         refuse('INVALID_LINK', 'malformed https target')
@@ -503,6 +554,8 @@ def validate_https_target(target):
         host_part = authority.split(':', 1)[0]
         if not host_part or FORBIDDEN_HOST_CHARS_RE.search(host_part):
             refuse('INVALID_LINK', 'invalid host characters in https URL')
+        if _ends_in_number(host_part) and not _validate_whatwg_ipv4(host_part):
+            refuse('INVALID_LINK', 'invalid numeric IPv4 host in https URL')
 
 
 def resolve_local_target(doc_source_path, target):
