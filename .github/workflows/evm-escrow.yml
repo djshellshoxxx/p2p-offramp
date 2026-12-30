@@ -87,6 +87,10 @@ jobs:
         run: npm run test:localnet:browser
         env:
           P2P_CHROMIUM: ${{ steps.localnet-chrome.outputs.chrome-path }}
+      - name: Qualify the two-party, two-tab and narrow-viewport trade journeys
+        run: npm run test:localnet:journeys:browser
+        env:
+          P2P_CHROMIUM: ${{ steps.localnet-chrome.outputs.chrome-path }}
       - name: Qualify reviewed token allowances and ERC-20 browser exits
         run: npm run test:localnet:erc20:browser
         env:

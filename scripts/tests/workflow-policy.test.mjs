@@ -495,6 +495,17 @@ test('the Solana browser job releases finished gate output before the real-time 
   assert.deepEqual(Object.keys(steps[release]).sort(), ['name', 'run']);
 });
 
+test('the local trade job runs the two-party, two-tab and narrow-viewport journeys unconditionally, once', () => {
+  const job = workflow('evm-escrow.yml').jobs['local-trade'];
+  const runs = job.steps.filter((step) => step.run === 'npm run test:localnet:journeys:browser');
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].if, undefined);
+  assert.equal(runs[0]['continue-on-error'], undefined);
+  const script = JSON.parse(read('package.json')).scripts['test:localnet:journeys:browser'];
+  assert.deepEqual(script.split(' && '), ['two-party-complete-journey', 'two-tab-localnet-recovery', 'trading-narrow-viewport']
+    .map((name) => `node scripts/test-${name}-browser.mjs`));
+});
+
 test('the local trade job runs the nonconforming-token harness unconditionally, once', () => {
   const job = workflow('evm-escrow.yml').jobs['local-trade'];
   const runs = job.steps.filter((step) => step.run === 'npm run test:localnet:erc20:nonconforming');
