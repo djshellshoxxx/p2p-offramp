@@ -61,6 +61,20 @@ subscriptions, with the same ids and dedupe, so the owner keeps its sessions and
   and every new socket needs a new permit from the transport policy. Sockets that are still closing keep their slot.
 - The pool never calls it. It is covered by `pool-reconnect.test.mjs`.
 
+## Explicit re-send of an identical signed event
+
+`createRetransmitStore` (`src/retransmit.ts`) keeps a signed event whose delivery is unknown and sends exactly that event again
+when the user asks (`manualTrigger: true`), within a retry cap, a cooldown and a lifetime. It signs nothing and has no timer.
+For public adverts and their deletions:
+
+- An advert is refused with `EXPIRED` from its own expiry on, even if the store lifetime is longer. Pass Unix milliseconds.
+- Register each deletion when it is first published, whatever its outcome. From then on every advert of that order created at or
+  before the deletion is refused with `WITHDRAWN`, also after both entries were removed. A later republish is not affected.
+- The deletion itself can be sent again until a relay accepts it. Neither proves that a relay removed the advert.
+- The record is in memory. After a restart the store knows no earlier deletion, so do not rebuild it from old adverts.
+
+Covered by `retransmit.test.mjs` and `retransmit-adverts.test.mjs`.
+
 ## Canonical pool: publish slots
 
 Read and publish sockets share the `maxRelays` budget. A publish settles on the relay's answer, but its
