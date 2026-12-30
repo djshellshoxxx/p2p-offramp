@@ -922,7 +922,7 @@ export function LocalnetRoot() {
               {checked && !checked.ok ? t.instructionsHidden : field.value}
             </dd></div>;
           })}</dl>
-          <LocalnetReviewReading fields={review.fields} assets={config.network.assets} />
+          <LocalnetReviewReading fields={review.fields} assets={config.network.assets} requests={review.walletRequests} />
           <p>{review.walletRequests.length} wallet {review.walletRequests.length === 1 ? 'prompt' : 'prompts'} will follow your confirmation. Check each wallet request against these terms.</p>
           <ReviewCountdown expiresAtMs={review.expiresAtMs} now={clock} />
           {clock >= review.expiresAtMs && <p role="alert">This review expired. Cancel it and prepare a fresh review.</p>}
