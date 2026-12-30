@@ -48,6 +48,19 @@ silent, so ad discovery or the gift-wrap inbox could just stop. `SubscriptionHan
 - The relay stays `open`, nothing is penalized and the pool never resubscribes by itself. The owner decides whether to
   subscribe again, for example with a new `since`. A later reconnect still re-sends the original `REQ`.
 
+## Canonical pool: explicit reconnect
+
+`reconnect()` is for a user who asks for a new connection. It drops the current connections and opens new ones for the same
+subscriptions, with the same ids and dedupe, so the owner keeps its sessions and does not subscribe again.
+
+- At most once per `POOL_LIMITS.minManualReconnectIntervalMs` (10 s). A refused call returns `COOLDOWN_ACTIVE` with
+  `retryAfterMs` and changes nothing. The other refusals are `CLOSED`, `NO_SUBSCRIPTION`, `NO_RELAY` and `RELAY_BANNED`.
+- `ok: true` means that the connections were dropped and may be opened again, not that a relay is connected. Read `status()`.
+- A publish in flight settles as `unknown`: the relay may already have the event. Nothing is published again.
+- A `failed` or `blocked` relay is tried again with a new reconnect budget. A `banned` relay stays banned, penalties are kept,
+  and every new socket needs a new permit from the transport policy. Sockets that are still closing keep their slot.
+- The pool never calls it. It is covered by `pool-reconnect.test.mjs`.
+
 ## Canonical pool: publish slots
 
 Read and publish sockets share the `maxRelays` budget. A publish settles on the relay's answer, but its

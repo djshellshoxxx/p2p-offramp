@@ -53,6 +53,8 @@ export const POOL_LIMITS = Object.freeze({
   maxGiftWrapHistorySeconds: 259_200,
   eventsPerMinute: 120, burst: 20, overloadWindowMs: 10_000, overloadWindowsToDisconnect: 3, maxEventsPerSubscription: 1000,
   maxDedupIds: 4096, maxPublishInFlight: 32, banPenalty: 10, maxReconnects: 6,
+  /** Shortest time between two accepted `reconnect()` calls. Each one lets a relay replay its stored history again. */
+  minManualReconnectIntervalMs: 10_000,
 });
 export interface PoolTiming {
   readonly backoffCeilingsMs: readonly number[]; readonly stableMs: number; readonly connectTimeoutMs: number; readonly publishTimeoutMs: number;
@@ -87,6 +89,11 @@ export interface SubscriptionHandlers {
    */
   readonly onClosed?: (relayId: string, reason: SubscriptionClosedReason) => void;
 }
+/** `RELAY_BANNED`: every configured relay is banned for the life of this pool. `COOLDOWN_ACTIVE` is the only one that waiting clears. */
+export type ReconnectRefusal = 'CLOSED' | 'NO_SUBSCRIPTION' | 'NO_RELAY' | 'RELAY_BANNED' | 'COOLDOWN_ACTIVE';
+export type ReconnectResult =
+  | { readonly ok: true; /** Relays whose connection was dropped and may be opened again. Not proof that one is connected: see `status()`. */ readonly relayIds: readonly string[] }
+  | { readonly ok: false; readonly error: ReconnectRefusal; /** Set for `COOLDOWN_ACTIVE` only. */ readonly retryAfterMs: number | null };
 export interface RelaySubscription { readonly id: string; close(): void; }
 export interface RelayPool {
   subscribe(filters: readonly RelayFilter[], handlers: SubscriptionHandlers): PoolResult<RelaySubscription>;
@@ -100,6 +107,13 @@ export interface RelayPool {
   publishSlot(signal?: AbortSignal): Promise<boolean>;
   /** Explicit user retry after a relay reached `failed` or `blocked`. Does not clear `banned`. */
   retry(endpointId: string): void;
+  /**
+   * Explicit user reconnect: drops every connection and opens new ones for the same subscriptions (same ids, same dedupe),
+   * at most once per `minManualReconnectIntervalMs`. Never call it from a timer or a status handler. A publish still in flight
+   * settles as `unknown`, because the relay may already have the event; nothing is published again. Banned relays stay banned,
+   * penalties are kept, and the transport policy is asked again for every new socket.
+   */
+  reconnect(): ReconnectResult;
   status(): readonly RelayStatus[];
   close(): void;
 }
@@ -152,7 +166,7 @@ export function createRelayPool(options: PoolOptions): RelayPool {
     recs.push({ cfg: Object.freeze({ ...cfg }), state: 'idle', reason: null, failures: 0, penalty: 0, socket: null, scope: null, timer: undefined, openedAt: 0,
       tokens: POOL_LIMITS.burst, refilledAt: clock(), windowIndex: 0, windowDropped: 0, overloadedWindows: 0, counts: new Map(), closedSubs: new Set(), history: new Map(), generation: 0, connecting: null });
   }
-  let closed = false, subCounter = 0, inFlight = 0;
+  let closed = false, subCounter = 0, inFlight = 0, reconnectedAt: number | null = null;
 
   const emitStatus = (): void => { try { options.onStatus?.(status()); } catch { /* observer faults never affect the pool */ } };
   const status = (): readonly RelayStatus[] => recs.map(r => Object.freeze({ endpointId: r.cfg.endpointId, state: r.state, reason: r.reason, failures: r.failures, penalty: r.penalty }));
@@ -551,6 +565,23 @@ export function createRelayPool(options: PoolOptions): RelayPool {
       const r = recs.find(x => x.cfg.endpointId === endpointId);
       if (!r || closed || (r.state !== 'failed' && r.state !== 'blocked')) return;
       r.failures = 0; setState(r, 'idle'); emitStatus(); fill();
+    },
+    reconnect() {
+      const refused = (error: ReconnectRefusal, retryAfterMs: number | null = null): ReconnectResult => Object.freeze({ ok: false, error, retryAfterMs });
+      if (closed) return refused('CLOSED');
+      if (subs.size === 0) return refused('NO_SUBSCRIPTION');
+      if (recs.length === 0) return refused('NO_RELAY');
+      const targets = recs.filter(r => r.state !== 'banned');
+      if (targets.length === 0) return refused('RELAY_BANNED');
+      const now = clock(), waited = reconnectedAt === null ? Infinity : Math.max(0, now - reconnectedAt);
+      if (!(waited >= POOL_LIMITS.minManualReconnectIntervalMs)) return refused('COOLDOWN_ACTIVE', Math.ceil(POOL_LIMITS.minManualReconnectIntervalMs - waited));
+      reconnectedAt = now;
+      const relayIds = Object.freeze(targets.map(r => r.cfg.endpointId));
+      for (const controller of publications) controller.abort(); // each settles as `unknown`
+      for (const r of targets) { teardown(r); r.failures = 0; setState(r, 'idle', 'reconnect'); }
+      emitStatus();
+      fill(); // sockets still closing keep their slot; their native close event calls fill again
+      return Object.freeze({ ok: true, relayIds });
     },
     status: status_,
     close() {
