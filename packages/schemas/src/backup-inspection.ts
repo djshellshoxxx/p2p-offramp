@@ -114,9 +114,9 @@ function trade(record: PrivateRecordV1, found: Tally): Verdict {
       found.evm.saved.add(value.terms as string); return 'unchecked';
     }
     case SOLANA_TRADE: {
-      const document = intentData(raw, ['format', 'document', 'role', 'originProfileId']).document as Record<string, unknown>;
-      const network = document.network as Record<string, unknown>;
-      const deployment = key(reference(network.networkId), reference(network.deploymentId)), id = reference(document.termsHash);
+      const saved = intentData(raw, ['format', 'document', 'role', 'originProfileId']).document as Record<string, unknown>;
+      const network = saved.network as Record<string, unknown>;
+      const deployment = key(reference(network.networkId), reference(network.deploymentId)), id = reference(saved.termsHash);
       found.solana.saved.add(key(deployment, id)); found.solana.deployments.add(deployment); return 'unchecked';
     }
     case SOLANA_PROPOSAL: {
