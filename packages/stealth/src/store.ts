@@ -1,10 +1,40 @@
 /** Actual G02 preference consumer. One atomic commit adds matched LOCAL claims and the completed cursor together. */
-import { decodeBase64url, encodeBase64url, MAX_PAYLOAD_BYTES, type PrivateRecordV1, type Result, type VaultService,
+import { decodeBase64url, encodeBase64url, MAX_PAYLOAD_BYTES, MAX_REVISION, type PrivateRecordV1, type Result, type VaultService,
   type VaultSession, type VaultSessionAuthority, type VaultSessionLease } from '../../schemas/index.ts';
 import { bindingOf, bindingText, candidateIdOf, cursorIdOf, decodeStoredObserved, storedObserved, scopeHashOf, CURSOR_FORMAT, CANDIDATE_FORMAT, MAX_CANDIDATES,
   type ComparisonBinding, type ObservedAnnouncement, type ClaimedCursor } from './records.ts';
-import { codeOf, data, failure, hash, integer, stop, success, uint, type StealthResult } from './shared.ts';
+import { bareHex, codeOf, data, failure, hash, hasProxyPrototype, integer, stop, success, uint, type StealthResult } from './shared.ts';
 type Vault = Pick<VaultService, 'commit' | 'list'> & VaultSessionAuthority;
+const STORE_VAULT_METHODS = ['captureSession', 'commit', 'list'] as const;
+function requireStoreVault(input: unknown): { captureSession: Vault['captureSession']; commit: Vault['commit']; list: Vault['list'] } {
+  try {
+    if (typeof input !== 'object' || input === null || Array.isArray(input) || hasProxyPrototype(input)) return stop();
+    const fns: Record<string, (...args: never[]) => unknown> = Object.create(null) as Record<string, (...args: never[]) => unknown>;
+    for (const key of STORE_VAULT_METHODS) {
+      let current: object | null = input, hops = 0, found: PropertyDescriptor | undefined;
+      while (current !== null) {
+        if (hops++ > 8) return stop();
+        found = Object.getOwnPropertyDescriptor(current, key);
+        if (found) break;
+        current = Object.getPrototypeOf(current);
+      }
+      if (!found || !('value' in found) || typeof found.value !== 'function') return stop();
+      fns[key] = (found.value as (...args: never[]) => unknown).bind(input);
+    }
+    return {
+      captureSession: fns.captureSession as Vault['captureSession'],
+      commit: fns.commit as Vault['commit'],
+      list: fns.list as Vault['list'],
+    };
+  } catch { return stop(); }
+}
+function sessionOf(input: unknown): VaultSession {
+  const s = data(input, ['sessionId', 'profileId', 'revision']);
+  let bytes: Uint8Array | undefined;
+  try { bytes = decodeBase64url(s.sessionId, 32, 32); } catch { return stop(); } finally { bytes?.fill(0); }
+  const revision = integer(s.revision); if (revision > MAX_REVISION) return stop();
+  return Object.freeze({ sessionId: s.sessionId as string, profileId: bareHex(s.profileId, 16, 16), revision });
+}
 export interface EncryptedComparisonStore { readonly kind: 'offline-encrypted-stealth-store'; close(): void; }
 export interface ComparisonStoreOptions extends ComparisonBinding { readonly vault: Vault; readonly session: VaultSession; readonly isCurrent: () => boolean; }
 export interface ComparisonSnapshot { readonly revision: number; readonly cursor: ClaimedCursor | null; readonly candidates: readonly ObservedAnnouncement[]; readonly existingIds: ReadonlySet<string>; }
@@ -49,14 +79,15 @@ export function createEncryptedComparisonStore(input: ComparisonStoreOptions): S
   try {
     const raw = data(input, ['profileId', 'context', 'viewingPublicKeyHex', 'spendingPublicKeyHex', 'vault', 'session', 'isCurrent']);
     const binding = bindingOf({ profileId: raw.profileId, context: raw.context, viewingPublicKeyHex: raw.viewingPublicKeyHex, spendingPublicKeyHex: raw.spendingPublicKeyHex });
-    const vault = raw.vault as Vault;
+    const { captureSession, commit, list } = requireStoreVault(raw.vault);
+    const session = sessionOf(raw.session);
     const current = raw.isCurrent as (() => boolean);
-    if (!vault || typeof vault.captureSession !== 'function' || typeof vault.commit !== 'function' || typeof vault.list !== 'function' || typeof current !== 'function') return failure('INVALID_INPUT');
-    const commit = vault.commit.bind(vault), list = vault.list.bind(vault), scopeHash = scopeHashOf(binding), cursorId = cursorIdOf(scopeHash);
+    if (typeof current !== 'function') return failure('INVALID_INPUT');
+    const scopeHash = scopeHashOf(binding), cursorId = cursorIdOf(scopeHash);
     const lifetime = new AbortController();
     let closed = false, active: { readonly revoked: () => void; readonly controller: AbortController } | undefined;
     const close = (): void => { if (closed) return; closed = true; lifetime.abort(); active?.controller.abort(); try { active?.revoked(); } catch { /* Already revoked. */ } lease?.dispose(); };
-    lease = unwrap(vault.captureSession(raw.session as VaultSession, close)); const captured = lease;
+    lease = unwrap(captureSession(session, close)); const captured = lease;
     if (closed) { lease.dispose(); return failure('LOCKED'); }
     const facade = Object.freeze({ kind: 'offline-encrypted-stealth-store' as const, close });
     stores.set(facade, { binding, begin(onRevoked) {
