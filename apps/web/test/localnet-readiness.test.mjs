@@ -10,7 +10,7 @@ import { world, negotiate, memoryStore, PASS, RESTORED_PASS, until } from './sup
 
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 
-test('restored relay work publishes working before its first held read and respects a reentrant lock', { timeout: 30_000 }, async t => {
+test('a held chat read leaves the session ready and the wallet untouched, and relay work respects a reentrant lock', { timeout: 30_000 }, async t => {
   const w = await world(t), tradeId = await negotiate(w);
   const backup = (await w.seller.command({ type: 'backup.export' })).backupBytes;
   w.seller.close();
@@ -47,18 +47,18 @@ test('restored relay work publishes working before its first held read and respe
   holdRead = true;
   const sent = w.buyer.command({ type: 'chat.send', tradeId, text: 'held relay readiness fixture' });
   await entered.promise;
+  const end = bridge.beginConnect(); let connecting;
   try {
-    assert.equal(controller.snapshot().phase, 'working');
-    assert.equal(snapshots.at(-1).phase, 'working', 'the document must not offer Connect while the relay owner is busy');
-    const refused = await controller.dispatch({ type: 'wallet.connect' });
-    assert.equal(refused.ok, false); assert.equal(refused.code, 'BUSY');
-    assert.deepEqual(w.chain.counts, beforeRestore, 'busy refusal never reaches the wallet');
+    assert.ok(snapshots.some(snapshot => snapshot.phase === 'working' && snapshot.receiving === true), 'applying the wrap was announced');
+    assert.equal(controller.snapshot().phase, 'ready', 'chat holds no command slot');
+    assert.equal(snapshots.at(-1).phase, 'ready');
+    connecting = controller.dispatch({ type: 'wallet.connect' });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.deepEqual(w.chain.counts, beforeRestore, 'no wallet request before the profile itself was confirmed as current');
   } finally { release.resolve(); await sent; }
+  try { assert.equal((await connecting).ok, true); } finally { end(); }
   await until(() => controller.snapshot().phase === 'ready' && controller.snapshot().trades[0]?.chat.length === 1);
   assert.equal(snapshots.at(-1).phase, 'ready');
-  const end = bridge.beginConnect();
-  try { assert.equal((await controller.dispatch({ type: 'wallet.connect' })).ok, true); }
-  finally { end(); }
   assert.deepEqual(w.chain.counts, { ...beforeRestore, connects: beforeRestore.connects + 1 }, 'only the later explicit connection opens the wallet');
 
   lockOnWorking = true;
