@@ -5,7 +5,9 @@ import { decodeBase64 } from '../src/codec.ts';
 import { planPayout, readNativeRecipient, readTrustedSnapshot, compilePlan, verifyPlanMessage } from '../src/plan.ts';
 import { SolanaChainReader } from '../src/reader.ts';
 import { BUYER, connected, SELLER, setupClient } from './lifecycle-support.mjs';
-import { account, ata, error, makeRegistry, MINT, ok, RENT, rentBytes, request, RENT_MIN, SYSTEM, SYSVAR } from './support.mjs';
+import {
+  account, ata, error, makeRegistry, MINT, ok, RENT, rentBytes, request, RENT_MIN, SYSTEM, SYSVAR,
+} from './support.mjs';
 
 // Rent for a data-less wallet under the fixture's Rent sysvar (6960 lamports per byte, threshold 1.0).
 const WALLET_RENT = 128 * 6960;
@@ -241,7 +243,7 @@ test('recipient advice is available before funding, gates nothing and touches ne
   error(await spl.client.payoutRecipients(spl.trade), 'INVALID_INPUT');
 });
 
-test('recipient advice looks past an escrow rent shortfall, and unknown rent is a failure, never a clear answer', async t => {
+test('recipient advice looks past an escrow rent shortfall, and unknown rent is never a clear answer', async t => {
   for (const [state] of outcomes) {
     const env = fixture(t, { state });
     env.cluster.setEscrow({ state }, SMALL + RENT_MIN - 1000);

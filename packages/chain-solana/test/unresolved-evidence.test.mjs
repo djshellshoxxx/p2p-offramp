@@ -116,7 +116,8 @@ test('a valid escrow read older than the expiry evidence shows the effect but ne
     env.cluster.advance(-1);
     ok(await env.client.read(env.trade));
     const [found] = await explain(env);
-    assert.deepEqual([found.effect, found.observedSlot], landed ? ['visible', String(env.cluster.slot)] : ['unknown', null]);
+    assert.deepEqual([found.effect, found.observedSlot],
+      landed ? ['visible', String(env.cluster.slot)] : ['unknown', null]);
     env.cluster.advance(1);
     assert.equal((await explain(env))[0].effect, landed ? 'visible' : 'absent');
   }
@@ -130,7 +131,8 @@ test('an escrow read that contradicts the journal is unknown, never an absent ef
   env.cluster.advance(1);
   assert.equal(ok(await env.client.reconcile(env.trade))[0].state, 'finalized');
   ok(await env.client.payout(env.trade, await connected(env, 'seller')));
-  const payout = structuredClone(env.journalFake.records(env.binding).find(record => record.action === 'payout'));
+  const all = env.journalFake.records(env.binding);
+  const payout = structuredClone(all.find(record => record.action === 'payout'));
   expire(env, payout);
   prune(env, payout);
   ok(await env.client.reconcile(env.trade));
@@ -146,7 +148,9 @@ test('a record another tab settled after the evidence was collected is no longer
   prune(env, record);
   ok(await env.client.reconcile(env.trade));
   assert.equal(Object.isFrozen(await explain(env)), true);
-  const other = setupClient('native', { terms: env.terms, cluster: env.cluster, journalFake: env.journalFake, seed: 'tab' });
+  const other = setupClient('native', {
+    terms: env.terms, cluster: env.cluster, journalFake: env.journalFake, seed: 'tab',
+  });
   env.cluster.firstAvailableBlock = 0;
   assert.equal(ok(await other.client.reconcile(other.trade))[0].state, 'dropped');
   assert.deepEqual(await explain(env), []);
@@ -236,11 +240,13 @@ test('only a finalized record of the same action explains a visible effect of an
   const annotated = async () => (await explain(env)).map(found => [found.intentId, found.reason]);
   // This profile's replacement failed on chain, because another device had released the escrow already.
   const seller = await connected(env, 'seller');
-  await settle(ok(await env.client.release(env.trade, seller, { rebuildOf: record.intentId })).signature, 'AccountNotFound');
-  assert.deepEqual(await annotated(), [[record.intentId, 'dropped-effect-visible']], 'a failed release released nothing');
+  const rebuilt = ok(await env.client.release(env.trade, seller, { rebuildOf: record.intentId }));
+  await settle(rebuilt.signature, 'AccountNotFound');
+  const doubted = [[record.intentId, 'dropped-effect-visible']];
+  assert.deepEqual(await annotated(), doubted, 'a failed release released nothing');
   await settle(ok(await env.client.payout(env.trade, seller)).signature);
   assert.deepEqual(env.journalFake.records(env.binding).map(r => r.state).sort(), ['dropped', 'failed', 'finalized']);
-  assert.deepEqual(await annotated(), [[record.intentId, 'dropped-effect-visible']], 'a payout does not explain the release');
+  assert.deepEqual(await annotated(), doubted, 'a payout does not explain the release');
 });
 
 test('a restored unsigned record whose history is gone stays open with the same reason', async () => {
