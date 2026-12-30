@@ -108,7 +108,12 @@ export interface EvmTxLifecycle {
   /** Adapter wallet event: a changed or lost account/chain invalidates every prepare result and cancels un-sent intents. */
   walletChanged(next: EvmWalletContext | null): Promise<void>;
   prepare(input: EvmPrepareInput, signal?: AbortSignal): Promise<CoreResult<PreparedEvmIntent>>;
-  submit(prepared: PreparedEvmIntent, signal?: AbortSignal): Promise<CoreResult<EvmSubmission>>;
+  /**
+   * `assertSendable` is the caller's synchronous last check. It runs immediately before the send marker, after any wait in
+   * the journal queue, and again immediately before eth_sendTransaction. Anything but `true` refuses: without a marker the
+   * preparation is cancelled (CANCELLED); after the marker nothing is sent and the marker stays (BROADCAST_UNKNOWN).
+   */
+  submit(prepared: PreparedEvmIntent, signal?: AbortSignal, assertSendable?: () => boolean): Promise<CoreResult<EvmSubmission>>;
   reconcile(intentId: string, signal?: AbortSignal): Promise<CoreResult<EvmReconciliation>>;
   /** Resolve a marked approval without a wallet reply. The candidate hash is only a lookup key. */
   recoverApproval(intentId: string, hash: string, signal?: AbortSignal): Promise<CoreResult<EvmReconciliation>>;
@@ -332,6 +337,8 @@ class EvmLifecycle implements EvmTxLifecycle {
       this.#prepared.delete(intentId);
       // Durable cancel before any send-capable call; a conflict means another step already moved it.
       await this.#serial(() => this.#journal.observe(intentId, { state: 'failed', hash: null, from: 'prepared' }));
+      // No caller sends after this. If the cancel was not stored, recover() and the block lease must be able to retry it.
+      this.#sending.delete(intentId);
     }
   }
   /** Synchronous invalidation first (no prepare result survives it), then durable cancellation of un-sent intents. */
@@ -448,8 +455,13 @@ class EvmLifecycle implements EvmTxLifecycle {
       return Object.freeze({ intentId, request, generation });
     }, 'UNAVAILABLE');
   }
-  submit(prepared: PreparedEvmIntent, external?: AbortSignal): Promise<CoreResult<EvmSubmission>> {
+  submit(prepared: PreparedEvmIntent, external?: AbortSignal, assertSendable?: () => boolean): Promise<CoreResult<EvmSubmission>> {
     let sendStarted = false;
+    // Strictly `true`: a throw, a non-function or a promise from an untyped caller refuses.
+    const sendable = (): boolean => {
+      if (assertSendable === undefined) return true;
+      try { return assertSendable() === true; } catch { return false; }
+    };
     return this.#guarded(async () => {
       let intentId: unknown, preparedGen: unknown;
       try {
@@ -477,7 +489,14 @@ class EvmLifecycle implements EvmTxLifecycle {
       }
       if (external?.aborted) { await this.#cancelPrepared([intentId]); return stop('CANCELLED'); }
       // Durable send-started marker (prepared -> broadcast-unknown CAS). Its failure means the wallet is never called.
-      const marked = await this.#serial(() => this.#journal.markSending(intentId));
+      // The caller's check runs inside the queue, so time spent waiting behind other journal work counts.
+      let refused = false;
+      const marked = await this.#serial(() => {
+        if (sendable()) return this.#journal.markSending(intentId);
+        refused = true;
+        return Promise.resolve(this.#fail('CANCELLED'));
+      });
+      if (refused) { await this.#cancelPrepared([intentId]); return stop('CANCELLED'); }
       if (!marked.ok) {
         // Nothing was sent. Release the in-memory send slot so the record is not wedged in this instance. Any code but
         // BROADCAST_UNKNOWN means no marker was written: the preparation is still this instance's and may be submitted
@@ -491,7 +510,9 @@ class EvmLifecycle implements EvmTxLifecycle {
         return stop(marked.error.code);
       }
       // The marker is conservative: cancellation or a changed wallet during its durable write must
-      // stop before the send-capable call and leave reconciliation to classify the recorded marker.
+      // stop before the send-capable call and leave reconciliation to classify the recorded marker. The caller's check goes
+      // first: it may itself abort, dispose or move the wallet. Nothing is awaited between here and the send.
+      if (!sendable()) return stop('BROADCAST_UNKNOWN');
       if (external?.aborted || this.#generation !== generation || this.#disposed) return stop('BROADCAST_UNKNOWN');
       sendStarted = true;
       let result: unknown;

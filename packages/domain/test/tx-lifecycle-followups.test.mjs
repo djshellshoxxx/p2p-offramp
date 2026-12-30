@@ -1,0 +1,234 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { EncryptedVaultService } from '../../storage/src/vault-service.ts';
+import { createLifecycleJournal } from '../src/intent-journal.ts';
+import { encodeIntentPayload } from '../../schemas/index.ts';
+import { decodeIntentPayload } from '../../schemas/src/intent.ts';
+import { createReadRetrier } from '../src/read-retry.ts';
+import { createEvmTxLifecycle, evmFinalityPolicy } from '../src/tx-lifecycle.ts';
+
+// ---------- simulated durable store (same shape as the G02 IndexedDB adapter) ----------
+const clone = value => structuredClone(value), pass = 'lifecycle fixture passphrase';
+class Store {
+  rows = new Map(); listeners = new Set(); writes = 0; failure;
+  async get(id) { return clone(this.rows.get(id)); }
+  async add(row) { this.rows.set(row.profileId, clone(row)); this.writes++; }
+  async compareAndSwap(expected, next, options) {
+    options?.assertCurrent?.();
+    if (JSON.stringify(this.rows.get(expected.profileId)) !== JSON.stringify(expected)) { const { VaultStorageError } = await import('../../storage/src/idb-vault-store.ts'); throw new VaultStorageError('CONFLICT'); }
+    if (this.failure) { const { VaultStorageError } = await import('../../storage/src/idb-vault-store.ts'); throw new VaultStorageError(this.failure); }
+    this.rows.set(next.profileId, clone(next)); this.writes++;
+  }
+  subscribeInvalidation(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
+}
+
+// ---------- fake chain ----------
+const h = label => `0x${createHash('sha256').update(String(label)).digest('hex')}`;
+const ESCROW = `0x${'ee'.repeat(20)}`, ACCOUNT = `0x${'a1'.repeat(20)}`, OTHER = `0x${'b2'.repeat(20)}`;
+const FUND = '0xf00d', REVERTS = '0xdead', NOOP = '0x00';
+const binding = { chain: 'evm', networkId: 'local-evm', deploymentId: 'escrow-local-v1', tradeId: 'ab'.repeat(32) };
+const ok = value => ({ ok: true, value });
+class FakeChain {
+  chainId = '31337'; blocks = [{ number: 0, hash: h('b0') }]; escrow = ['absent']; finalized = 0; nonces = new Map(); txs = new Map(); pool = []; fork = 0; seq = 0; fail = new Map(); reads = 0;
+  latest() { return this.blocks.at(-1); }
+  nonce(account) { return this.nonces.get(account) ?? 0; }
+  broadcast(tx) { const hash = h(`tx-${++this.seq}`); this.txs.set(hash, { gas: 1, ...tx, hash, block: null, status: null }); this.pool.push(hash); return hash; }
+  mine(count = 1) {
+    for (let i = 0; i < count; i++) {
+      const number = this.blocks.length; let state = this.escrow.at(-1);
+      const ordered = this.pool.map(hash => this.txs.get(hash)).sort((a, b) => a.nonce - b.nonce || b.gas - a.gas);
+      for (const tx of ordered) {
+        if (tx.block !== null || tx.nonce !== this.nonce(tx.from)) continue;
+        tx.block = number; this.nonces.set(tx.from, tx.nonce + 1);
+        if (tx.input === REVERTS || (tx.input === FUND && state !== 'absent')) tx.status = 'reverted';
+        else { tx.status = 'success'; if (tx.input === FUND && tx.to === ESCROW) state = 'funded'; }
+      }
+      for (const hash of [...this.pool]) {
+        const tx = this.txs.get(hash);
+        if (tx.block !== null) this.pool.splice(this.pool.indexOf(hash), 1);
+        else if (tx.nonce < this.nonce(tx.from)) { this.pool.splice(this.pool.indexOf(hash), 1); this.txs.delete(hash); } // same-nonce loser is gone
+      }
+      this.blocks.push({ number, hash: h(`b${number}-${this.fork}`) }); this.escrow.push(state);
+    }
+  }
+  /** Removes the last `depth` blocks; their transactions return to the pool and the nonces roll back. */
+  reorg(depth) {
+    this.fork++;
+    const cut = this.blocks.length - depth;
+    for (const tx of this.txs.values()) if (tx.block !== null && tx.block >= cut) { tx.block = null; tx.status = null; this.pool.push(tx.hash); this.nonces.set(tx.from, Math.min(this.nonce(tx.from), tx.nonce)); }
+    this.blocks.length = cut; this.escrow.length = cut; this.finalized = Math.min(this.finalized, cut - 1);
+  }
+  drop(hash) { this.pool = this.pool.filter(entry => entry !== hash); this.txs.delete(hash); }
+  #call(method, value) {
+    this.reads++;
+    const remaining = this.fail.get(method) ?? 0;
+    if (remaining > 0) { this.fail.set(method, remaining - 1); return { ok: false, error: { code: 'UNAVAILABLE' } }; }
+    return ok(value());
+  }
+  reader() {
+    const view = tx => tx && Object.freeze({ hash: tx.hash, from: tx.from, to: tx.to, nonce: String(tx.nonce), input: tx.input, value: tx.value, blockNumber: tx.block === null ? null : String(tx.block) });
+    return {
+      chainId: async () => this.#call('chainId', () => this.chainId),
+      head: async tag => this.#call('head', () => { const block = tag === 'latest' ? this.latest() : this.blocks[this.finalized]; return block ? { number: String(block.number), hash: block.hash } : null; }),
+      blockHashAt: async number => this.#call('blockHashAt', () => this.blocks[Number(number)]?.hash ?? null),
+      transactionCount: async (account, at) => this.#call('transactionCount', () => {
+        let count = this.nonce(account);
+        if (typeof at === 'object') {
+          const block = this.blocks.find(entry => entry.hash === at.blockHash);
+          assert.ok(block, 'the anchored block is canonical');
+          return String(count - [...this.txs.values()].filter(tx => tx.from === account && tx.block !== null && tx.block > block.number).length);
+        }
+        if (at === 'pending') while ([...this.txs.values()].some(tx => tx.block === null && tx.from === account && tx.nonce === count)) count++;
+        return String(count);
+      }),
+      transaction: async hash => this.#call('transaction', () => view(this.txs.get(hash)) ?? null),
+      receipt: async hash => this.#call('receipt', () => { const tx = this.txs.get(hash); return tx?.block == null ? null : { transactionHash: hash, blockNumber: String(tx.block), blockHash: this.staleReceiptHash ?? this.blocks[tx.block].hash, status: tx.status }; }),
+      escrowState: async (_binding, number) => this.#call('escrowState', () => this.escrow[Number(number)]),
+      escrowObservation: async (target, request) => this.#call('escrowObservation', () => ({ binding: target, generation: request.generation, requestSequence: request.requestSequence,
+        anchor: { height: String(this.latest().number), hash: this.latest().hash }, state: this.escrow.at(-1), finality: 'pending', observedAt: 1000 })),
+    };
+  }
+}
+/** EIP-1193 fake wallet that broadcasts into the fake chain. `onSend` overrides the send behavior per test. */
+function fakeWallet(chain) {
+  const wallet = {
+    account: ACCOUNT, chainHex: '0x7a69', sends: 0, params: [], onSend: undefined,
+    request: async ({ method, params }) => {
+      if (method === 'eth_accounts') return [wallet.account];
+      if (method === 'eth_chainId') return wallet.chainHex;
+      if (method === 'eth_sendTransaction') {
+        wallet.sends++; wallet.params.push(params[0]);
+        const p = params[0], tx = { from: p.from, to: p.to, input: p.data, value: BigInt(p.value).toString(), nonce: Number(BigInt(p.nonce)) };
+        return wallet.onSend ? wallet.onSend(tx) : chain.broadcast(tx);
+      }
+      throw Object.assign(new Error('unsupported'), { code: 4200 });
+    },
+  };
+  return wallet;
+}
+
+const retry = createReadRetrier({ now: () => performance.now(), random: () => 0, schedule(callback, delay) { const timer = setTimeout(callback, delay); return () => clearTimeout(timer); } });
+const policy = evmFinalityPolicy({ chain: 'evm', finality: { kind: 'evm-finalized-tag' } }, 2, 5);
+const val = result => { assert.equal(result.ok, true, JSON.stringify(result)); return result.value; };
+const err = (result, code) => { assert.equal(result.ok, false, JSON.stringify(result)); assert.equal(result.error.code, code); return result.error; };
+const fund = (over = {}) => ({ binding, action: 'fund', expectedEscrowState: 'absent', call: { to: ESCROW, data: FUND, value: '1000' }, ...over });
+
+async function setup() {
+  const store = new Store(), vault = new EncryptedVaultService(store, crypto, { lifecycle: false }), session = val(await vault.create(pass));
+  const chain = new FakeChain(), wallet = fakeWallet(chain), env = { store, vault, session, chain, wallet };
+  await start(env);
+  return env;
+}
+/** A fresh process: new journal and lifecycle over the same durable store; nothing in memory survives. */
+async function start(env) {
+  env.life?.dispose(); env.journal?.dispose();
+  env.journal = createLifecycleJournal({ vault: env.vault, session: env.session, validateCanonical: () => ({ ok: true, value: undefined }) });
+  env.life = createEvmTxLifecycle({ journal: env.journal, reader: env.chain.reader(), wallet: env.wallet.request, policy, retry });
+  await env.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: 1 });
+}
+const stored = async (env, intentId) => val(await env.journal.list()).find(intent => intent.intentId === intentId);
+const outcome = async (env, intentId) => val(await env.life.reconcile(intentId));
+const close = env => { env.life.dispose(); env.journal.dispose(); env.vault.dispose(); };
+const never = () => new Promise(() => {});
+
+void never; void REVERTS;
+// Follow-ups of the lifecycle reviews. The harness above is copied verbatim from tx-lifecycle.test.mjs.
+const approve = (over = {}) => fund({ action: 'approve', call: { to: OTHER, data: '0x01', value: '0' }, ...over });
+const settle = (action, over = {}) => ({ binding, action, expectedEscrowState: 'funded', call: { to: ESCROW, data: NOOP, value: '0' }, ...over });
+const trade2 = { ...binding, tradeId: 'cd'.repeat(32) };
+/** Same journal, another reader. */
+async function withReader(env, reader) {
+  env.life.dispose();
+  env.life = createEvmTxLifecycle({ journal: env.journal, reader, wallet: env.wallet.request, policy, retry });
+  await env.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: 1 });
+}
+async function withEnv(t, work) { const env = await setup(); t.after(() => close(env)); return work(env); }
+/** A send whose reply was lost before the wallet broadcast anything. */
+async function lostSend(env, input) {
+  const prepared = val(await env.life.prepare(input));
+  env.wallet.onSend = () => { throw Error('lost reply'); };
+  err(await env.life.submit(prepared), 'BROADCAST_UNKNOWN');
+  env.wallet.onSend = undefined;
+  return prepared;
+}
+/** Another transaction of the same account, unknown to the journal. */
+const spendElsewhere = (env, nonce) => { env.chain.broadcast({ from: ACCOUNT, to: OTHER, input: NOOP, value: '0', nonce: Number(nonce) }); env.chain.mine(2); };
+
+// ---------- L03-1: the caller's last synchronous check ----------
+test('L03-1 a refusal before the marker cancels the preparation without a marker or a send', async t => {
+  for (const [label, guard] of [['false', () => false], ['throw', () => { throw Error('expired'); }], ['a promise', async () => true], ['not a function', null]]) {
+    await t.test(label, t => withEnv(t, async env => {
+      const prepared = val(await env.life.prepare(fund()));
+      err(await env.life.submit(prepared, undefined, guard), 'CANCELLED');
+      const record = await stored(env, prepared.intentId);
+      assert.deepEqual([record.state, record.sendMarkedAt, record.submission.hash], ['failed', null, null]);
+      assert.equal(env.wallet.sends, 0);
+      err(await env.life.submit(prepared, undefined, () => true), 'CONFLICT');
+      val(await env.life.prepare(fund())); // a fresh explicit review is free to go
+    }));
+  }
+});
+test('L03-1 a refusal after the marker sends nothing and never clears the marker', async t => {
+  for (const [label, refuse] of [['false', () => false], ['throw', () => { throw Error('expired'); }]]) await t.test(label, t => withEnv(t, async env => {
+    const prepared = val(await env.life.prepare(fund()));
+    let calls = 0;
+    err(await env.life.submit(prepared, undefined, () => ++calls === 1 || refuse()), 'BROADCAST_UNKNOWN');
+    assert.equal(calls, 2); assert.equal(env.wallet.sends, 0);
+    const record = await stored(env, prepared.intentId);
+    assert.equal(record.state, 'broadcast-unknown'); assert.equal(typeof record.sendMarkedAt, 'number');
+    err(await env.life.submit(prepared, undefined, () => true), 'CONFLICT');
+    assert.equal(env.wallet.sends, 0);
+  }));
+});
+test('L03-1 the check runs after the wallet preflight and the queue wait, then right before the send', t => withEnv(t, async env => {
+  const events = []; let hold = null, current = true;
+  const journal = { ...env.journal,
+    list: async signal => { const gate = hold; if (gate) { events.push('held'); await gate; } return env.journal.list(signal); },
+    markSending: (...args) => { events.push('mark'); return env.journal.markSending(...args); } };
+  env.life.dispose();
+  env.life = createEvmTxLifecycle({ journal, reader: env.chain.reader(), policy, retry,
+    wallet: async args => { events.push(args.method); return env.wallet.request(args); } });
+  await env.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: 1 });
+  const check = () => { events.push('check'); return current; };
+  const waiting = val(await env.life.prepare(fund()));
+  let release; hold = new Promise(resolve => { release = resolve; });
+  const recovering = env.life.recover();
+  const submitting = env.life.submit(waiting, undefined, check);
+  while (!events.includes('eth_chainId')) await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(events.includes('check'), false, 'not evaluated before the queue wait is over');
+  current = false; hold = null; release(); // the review expires while the send waits its turn
+  err(await submitting, 'CANCELLED'); val(await recovering);
+  assert.deepEqual([events.includes('mark'), env.wallet.sends, (await stored(env, waiting.intentId)).sendMarkedAt], [false, 0, null]);
+  current = true;
+  const live = val(await env.life.prepare(fund()));
+  events.length = 0;
+  val(await env.life.submit(live, undefined, check));
+  assert.deepEqual(events, ['eth_accounts', 'eth_chainId', 'check', 'mark', 'check', 'eth_sendTransaction']);
+}));
+test('L03-1 a check that itself moves the wallet, aborts or disposes after the marker still prevents the send', async t => {
+  for (const how of ['wallet', 'abort', 'dispose']) await t.test(how, t => withEnv(t, async env => {
+    const prepared = val(await env.life.prepare(fund())), controller = new AbortController(); let calls = 0;
+    err(await env.life.submit(prepared, controller.signal, () => {
+      if (++calls === 2) { if (how === 'wallet') void env.life.walletChanged(null); else if (how === 'abort') controller.abort(); else env.life.dispose(); }
+      return true;
+    }), 'BROADCAST_UNKNOWN');
+    assert.equal(env.wallet.sends, 0);
+    assert.equal(typeof (await stored(env, prepared.intentId)).sendMarkedAt, 'number');
+  }));
+});
+test('a cancel that could not be stored does not wedge the preparation in this instance', t => withEnv(t, async env => {
+  let refuse = true;
+  const observe = async (...args) => refuse ? { ok: false, error: { code: 'CONFLICT' } } : env.journal.observe(...args); // another tab moved the vault revision
+  env.life.dispose();
+  env.life = createEvmTxLifecycle({ journal: { ...env.journal, observe }, reader: env.chain.reader(), wallet: env.wallet.request, policy, retry });
+  await env.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: 1 });
+  const prepared = val(await env.life.prepare(approve()));
+  env.wallet.chainHex = '0x1'; err(await env.life.submit(prepared), 'WRONG_CHAIN'); env.wallet.chainHex = '0x7a69';
+  refuse = false;
+  assert.equal((await stored(env, prepared.intentId)).state, 'prepared');
+  assert.deepEqual(val(await env.life.recover()), []);
+  assert.equal((await stored(env, prepared.intentId)).state, 'failed');
+  err(await env.life.submit(prepared), 'CONFLICT'); assert.equal(env.wallet.sends, 0);
+}));
