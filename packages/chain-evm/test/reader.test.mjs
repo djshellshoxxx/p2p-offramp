@@ -97,7 +97,7 @@ test('receipts bind hash/from/to/nonce/calldata/value and canonical finalized bl
 });
 
 test('unknown, pending and reorged receipts do not become false finality',async()=>{
- const unknown=setup();try{assert.deepEqual(ok(await unknown.reader.receipt(binding,expectedTx)),{kind:'unknown',transactionHash:txhash,anchor:null,succeeded:null,nonce:null});}finally{unknown.reader.dispose();}
+ const unknown=setup();try{assert.deepEqual(ok(await unknown.reader.receipt(binding,expectedTx)),{kind:'unknown',transactionHash:txhash,anchor:null,succeeded:null,nonce:null,classifiedAgainst:{height:'10',hash:finalized.hash}});}finally{unknown.reader.dispose();}
  const pending=receiptSetup({receipt:{blockNumber:'0xb',blockHash:hx('c')},tx:{blockNumber:'0xb',blockHash:hx('c')}});try{assert.equal(ok(await pending.reader.receipt(binding,expectedTx)).kind,'pending');}finally{pending.reader.dispose();}
  const reorg=receiptSetup({receipt:{blockHash:hx('c')},tx:{blockHash:hx('c')}});try{const result=ok(await reorg.reader.receipt(binding,expectedTx));assert.equal(result.kind,'reorged');assert.equal(result.succeeded,null);}finally{reorg.reader.dispose();}
 });
@@ -604,6 +604,18 @@ test('S2: missing, malformed or mislabelled links and a failed header read never
  // The anchor is replaced during the walk: the recheck still refuses the result.
  const moved=walkSetup({top:20,height:16,header:n=>n==='0x14'?linkedChain(20,'fork',20)(n):undefined});
  try{error(await moved.reader.receipt(binding,expectedTx),'INTEGRITY_FAILURE');}finally{moved.reader.dispose();}
+});
+
+test('a receipt names the finalized head it was classified against, at and one above that head',async()=>{
+ for(const [height,fork,kind] of [[19,'','finalized'],[20,'','finalized'],[21,'','pending'],[21,'fork','reorged'],[19,'fork','reorged']]){
+  const chain=linkedChain(21),block={hash:chainHash(height,fork)};
+  const s=walkSetup({top:20,height,chain,block});
+  try{
+   const result=ok(await s.reader.receipt(binding,expectedTx));
+   assert.deepEqual([result.kind,result.anchor.height],[kind,String(height)]);
+   assert.deepEqual(result.classifiedAgainst,{height:'20',hash:chainHash(20)});assert.equal(Object.isFrozen(result.classifiedAgainst),true);
+  }finally{s.reader.dispose();}
+ }
 });
 
 test('S2: the walk is bounded; a deeper receipt is unavailable before any ancestor read and has no fallback',async()=>{
