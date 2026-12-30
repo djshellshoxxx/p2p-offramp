@@ -252,6 +252,8 @@ export interface TermsExchange {
   withdrawListing(adKeyOrAddress: string, signal?: AbortSignal): Promise<ExchangeResult<{ readonly ad: string; readonly withdrawnAtSeconds: number }>>;
   /** Latch an authoritative on-chain funding observation for a session's reviewed terms; funded observations veto cancel/reject/withdrawal and consume the listing. */
   recordFundingObservation(sessionId: string, observation: FundingObservation): ExchangeResult<FundingObservation>;
+  /** Latch an authoritative finalized funding/settlement observation for `adKeyOrAddress` even when no in-memory session exists (e.g. after profile reload). */
+  markListingConsumed(adKeyOrAddress: string, termsHash: string): ExchangeResult<void>;
   /** True once a funded observation has consumed `adKeyOrAddress` against further takes or initial offers. */
   isListingConsumed(adKeyOrAddress: string): boolean;
   /** Original signed advert asset, amount bounds, and currency captured when `sessionId` opened, or null if unknown. */
@@ -1076,6 +1078,14 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
     restoreCheckpoint,
     withdrawListing,
     recordFundingObservation,
+    markListingConsumed(adKeyOrAddress, termsHash) {
+      if (closed) return bad('CLOSED');
+      if (!isHex64(termsHash)) return bad('INVALID_INPUT');
+      const normalized = normalizeAdAddress(adKeyOrAddress);
+      if (normalized === null) return bad('INVALID_INPUT');
+      if (!consumedListings.has(normalized.ad)) consumedListings.set(normalized.ad, termsHash);
+      return { ok: true, value: undefined };
+    },
     isListingConsumed(adKeyOrAddress) {
       if (closed) return false;
       const normalized = normalizeAdAddress(adKeyOrAddress);

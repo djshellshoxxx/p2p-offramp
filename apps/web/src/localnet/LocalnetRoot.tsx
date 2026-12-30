@@ -520,9 +520,11 @@ function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: 
     </section>)}
     {selected && <div data-session-id={selected.id}>
       <p>Buyer wallet <code>{selected.buyerAddress}</code></p>
-      {selected.adOutdated && selected.state === 'taken' && !selected.tradeId && <p className="notice" role="status" data-testid="session-ad-outdated">This request was sent for an older version of the public offer whose asset, amount, or currency changed. Request terms again from the updated listing under Local offers, or cancel this request.</p>}
-      {selected.role === 'seller' && selected.state === 'taken' && !selected.tradeId && <OfferForm
-        key={`${selected.id}:${selected.buyerAddress}:${snapshot.wallet?.account}`} sessionId={selected.id} offer={offerOf(selected)} outdated={Boolean(selected.adOutdated)} busy={busy || !snapshot.wallet} send={send} />}
+      {selected.adOutdated && selected.state === 'taken' && !selected.tradeId && <p className="notice" role="status" data-testid="session-ad-outdated">{selected.role === 'seller'
+        ? 'This buyer request was sent for an older version of your public offer whose asset, amount, or currency changed. End this negotiation; the buyer can request terms again from your updated listing.'
+        : 'This request was sent for an older version of the public offer whose asset, amount, or currency changed. Request terms again from the updated listing under Local offers, or cancel this request.'}</p>}
+      {selected.role === 'seller' && selected.state === 'taken' && !selected.tradeId && !selected.adOutdated && <OfferForm
+        key={`${selected.id}:${selected.buyerAddress}:${snapshot.wallet?.account}`} sessionId={selected.id} offer={offerOf(selected)} outdated={false} busy={busy || !snapshot.wallet} send={send} />}
       {selected.tradeId && <p>Trade <code>{selected.tradeId}</code></p>}
       {selected.role === 'buyer' && selected.state === 'offered' && selected.tradeId && <button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'review.prepare', action: 'accept', sessionId: selected.id }); }}>Review terms to accept</button>}
       {endId && <details key={endId + selected.tradeId}>
@@ -548,8 +550,10 @@ function ReviewActions({ review, busy, expired, send }: { review: LocalnetReview
   const [acknowledged, setAcknowledged] = useState(false);
   const disclosure = review.manualRisk;
   const required = review.action === 'offer' || review.action === 'accept' || disclosure !== null;
-  const blocked = busy || expired || (required && (!acknowledged || disclosure?.disclosureVersion !== 'manual-v1' ||
-    disclosure.role !== (review.action === 'accept' ? 'buyer' : 'seller')));
+  const roleValid = disclosure !== null && (review.action === 'withdraw'
+    ? disclosure.role === 'buyer' || disclosure.role === 'seller'
+    : disclosure.role === (review.action === 'accept' ? 'buyer' : 'seller'));
+  const blocked = busy || expired || (required && (!acknowledged || disclosure?.disclosureVersion !== 'manual-v1' || !roleValid));
   const confirm = () => {
     if (blocked || Date.now() >= review.expiresAtMs) return;
     setAcknowledged(false);

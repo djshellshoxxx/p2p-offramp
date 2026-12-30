@@ -1042,6 +1042,7 @@ export class LocalnetController {
     }
   }
   async #advertise(command: Extract<LocalnetCommand, { type: 'ad.publish' }>): Promise<void> {
+    if (this.#review) fail('REVIEW_PENDING');
     const asset = this.#config.network.assets.find(entry => entry.id === command.assetId);
     if (!asset || !['native', 'erc20'].includes(asset.kind) || asset.transferPolicy !== 'exact-transfer' || !this.#config.network.deployments[0]!.supportedAssetIds.includes(asset.id)) fail('UNSUPPORTED_ASSET');
     if (!this.#wallet) fail('WALLET_REQUIRED');
@@ -1068,9 +1069,14 @@ export class LocalnetController {
     const ingested = this.#book!.ingest(event);
     if (ingested !== 'accepted' && ingested !== 'replaced') fail('AD_UNAVAILABLE');
     await this.#publishEvent(event);
-    if (editedPrior && (asset.id !== editedPrior.ad.assetId || command.amountBaseUnits !== editedPrior.ad.amountMin ||
-        command.amountBaseUnits !== editedPrior.ad.amountMax || command.currency !== editedPrior.ad.currency)) {
-      const failure = await this.#cancelUnansweredTakes(editedPrior);
+    if (editedPrior) {
+      // Compare each open take's own captured snapshot against the newly published terms so retries after RELAY_ACK_UNKNOWN
+      // still cancel earlier mismatched takes while pure expiry refreshes leave matching takes untouched.
+      const failure = await this.#cancelUnansweredTakes(editedPrior, id => {
+        const snap = this.#exchange!.sessionAdSnapshot(id);
+        return snap !== null && (snap.assetId !== asset.id || snap.amountMin !== command.amountBaseUnits ||
+          snap.amountMax !== command.amountBaseUnits || snap.currency !== command.currency);
+      });
       if (failure) {
         fail(failure === 'NEGOTIATION_STILL_OPEN' ? 'AD_EDIT_STILL_OPEN'
           : failure === 'NEGOTIATION_PARTLY_OPEN' ? 'AD_EDIT_PARTLY_OPEN'
@@ -1108,11 +1114,12 @@ export class LocalnetController {
    * rules. Best effort: one failed delivery never stops the rest. The result is one code for all takes, or null: some ended here
    * with an unconfirmed cancel, some are still open because their cancel could not be sent, or both.
    */
-  async #cancelUnansweredTakes(ad: VerifiedAd): Promise<'NEGOTIATION_DELIVERY_UNKNOWN' | 'NEGOTIATION_STILL_OPEN' | 'NEGOTIATION_PARTLY_OPEN' | null> {
+  async #cancelUnansweredTakes(ad: VerifiedAd, predicate?: (sessionId: string) => boolean): Promise<'NEGOTIATION_DELIVERY_UNKNOWN' | 'NEGOTIATION_STILL_OPEN' | 'NEGOTIATION_PARTLY_OPEN' | null> {
     const epoch = this.#epoch, address = adAddress(ad.author, ad.ad.orderId);
     const unanswered = (id: string): boolean => {
       const session = this.#exchange!.session(id);
-      return session?.role === 'seller' && session.state === 'taken' && session.terms === null && session.ad === address;
+      return session?.role === 'seller' && session.state === 'taken' && session.terms === null && session.ad === address &&
+        (!predicate || predicate(id));
     };
     let delivered = true, open = false;
     for (const id of [...this.#sessionIds]) {
@@ -1125,6 +1132,7 @@ export class LocalnetController {
       const sent = await this.#exchange!.cancel(id, 'withdrawn', this.#secret!); this.#guard(epoch);
       // Answered or expired meanwhile: nothing left to end. Any other refusal ended nothing, so the take is still open.
       if (!sent.ok) { if (sent.code !== 'OUT_OF_ORDER' && sent.code !== 'AD_EXPIRED') open = true; continue; }
+      if (this.#review?.sessionId === id && !this.#review.prepared) this.#clearReview();
       try { await this.#publish(sent.value); } catch { this.#guard(epoch); delivered = false; }
     }
     if (open) return delivered ? 'NEGOTIATION_STILL_OPEN' : 'NEGOTIATION_PARTLY_OPEN';
@@ -1157,6 +1165,21 @@ export class LocalnetController {
     if (!prior) return;
     this.#sessionDelivery.delete(sessionId);
     this.#retransmit?.remove(prior.eventId);
+    this.#deliveryTracker?.remove(prior.message.rumorId);
+  }
+  /** Free one oldest already-accepted chat slot so high chat volume cannot starve negotiation retry tracking. */
+  #evictAcceptedChatSlot(nowMs: number): boolean {
+    if (!this.#deliveryTracker) return false;
+    for (const [id, entry] of this.#chatDelivery) {
+      const snap = this.#deliveryTracker.getMessage(id, nowMs);
+      if (!snap.ok || snap.value.status === 'accepted') {
+        this.#chatDelivery.delete(id);
+        this.#retransmit?.remove(entry.eventId);
+        this.#deliveryTracker.remove(id);
+        return true;
+      }
+    }
+    return false;
   }
   /**
    * `startedAt`: device time before the exchange built the message, so the derived expiry is never later than the envelope's
@@ -1193,14 +1216,18 @@ export class LocalnetController {
           initialOutcomes: outcomes,
         });
         if (registered.ok) {
-          const tracked = this.#deliveryTracker!.registerMessage({
+          const registerInput = {
             messageId: message.rumorId,
             signedEventId: message.recipientWrap.id,
             relayIds: [LOCALNET_RELAY_ENDPOINT.endpointId],
             createdAtMs: nowMs,
             expiresAtMs,
-            initialStatus: 'pending',
-          });
+            initialStatus: 'pending' as const,
+          };
+          let tracked = this.#deliveryTracker!.registerMessage(registerInput);
+          if (!tracked.ok && this.#evictAcceptedChatSlot(nowMs)) {
+            tracked = this.#deliveryTracker!.registerMessage(registerInput);
+          }
           if (tracked.ok) {
             this.#deliveryTracker!.recordBatchOutcomes(
               message.rumorId,
@@ -1321,6 +1348,9 @@ export class LocalnetController {
   }
   #recordFunding(trade: Trade, state: 'funded' | 'released' | 'refunded', finality: 'latest' | 'finalized', anchor: { readonly height: string; readonly hash: string }): void {
     const termsHash = idOf(trade.reviewed);
+    if (trade.role === 'seller' && this.#publicKey) {
+      this.#exchange?.markListingConsumed(adBookKey(this.#publicKey, trade.reviewed.orderId), termsHash);
+    }
     const sid = trade.sessionId ?? [...this.#sessionIds].find(candidate => this.#exchange?.session(candidate)?.terms?.hash === termsHash) ?? null;
     if (sid !== null) {
       this.#exchange?.recordFundingObservation(sid, { termsHash, state, finality, anchorHeight: anchor.height, anchorHash: anchor.hash, canonical: true });
@@ -1386,6 +1416,7 @@ export class LocalnetController {
       if (tracked.tradeId !== id) continue;
       this.#chatDelivery.delete(messageId);
       this.#retransmit?.remove(tracked.eventId);
+      this.#deliveryTracker?.remove(messageId);
     }
     for (const sessionId of this.#sessionIds) {
       if (this.#exchange!.session(sessionId)?.terms?.hash !== id) continue;
@@ -1577,7 +1608,14 @@ export class LocalnetController {
         const assertOfferAdAvailable = (): void => {
           if (review.public.action !== 'offer') return;
           const session = this.#exchange!.session(review.sessionId!);
-          if (!session || !this.#book!.revalidate(adBookKey(session.seller, session.orderId)).ok) fail('AD_UNAVAILABLE');
+          if (!session || session.state !== 'taken') fail('OUT_OF_ORDER');
+          const found = this.#book!.revalidate(adBookKey(session.seller, session.orderId));
+          if (!found.ok) fail('AD_UNAVAILABLE');
+          const snap = this.#exchange!.sessionAdSnapshot(session.id);
+          if (snap && (found.ad.ad.assetId !== snap.assetId || found.ad.ad.amountMin !== snap.amountMin ||
+              found.ad.ad.amountMax !== snap.amountMax || found.ad.ad.currency !== snap.currency)) {
+            fail('AD_UNAVAILABLE');
+          }
         };
         const reviewed = value(await reviewTermsBytes(this.#config.registry, review.bytes!)); guard();
         const terms = evmTermsFromReviewed(reviewed), binding = review.peerBinding!;
@@ -2011,14 +2049,18 @@ export class LocalnetController {
       const expiresAtMs = nowMs + ttlMs;
       this.#deliveryTracker!.pruneExpired(nowMs);
       this.#retransmit!.pruneExpired(nowMs);
-      const tracked = this.#deliveryTracker!.registerMessage({
+      const registerInput = {
         messageId,
         signedEventId: sent.recipientWrap.id,
         relayIds: [LOCALNET_RELAY_ENDPOINT.endpointId],
         createdAtMs: nowMs,
         expiresAtMs,
-        initialStatus: 'pending',
-      });
+        initialStatus: 'pending' as const,
+      };
+      let tracked = this.#deliveryTracker!.registerMessage(registerInput);
+      if (!tracked.ok && this.#evictAcceptedChatSlot(nowMs)) {
+        tracked = this.#deliveryTracker!.registerMessage(registerInput);
+      }
       if (tracked.ok) {
         this.#deliveryTracker!.recordBatchOutcomes(
           messageId,
@@ -2042,6 +2084,7 @@ export class LocalnetController {
           const oldest = this.#chatDelivery.get(oldestKey);
           this.#chatDelivery.delete(oldestKey);
           if (oldest) this.#retransmit?.remove(oldest.eventId);
+          this.#deliveryTracker?.remove(oldestKey);
         }
       }
       await this.#refresh();
