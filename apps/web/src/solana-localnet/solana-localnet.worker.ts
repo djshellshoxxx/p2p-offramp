@@ -34,12 +34,14 @@ const wallet: SolanaWalletPort = { features: {
 let active: SolanaRecoveryController | null = null;
 let rpc: ReturnType<typeof createSolanaLocalRpc> | null = null;
 let sendRpc: ReturnType<typeof createSolanaLocalSendRpc> | null = null;
+/** Named by the document before any profile opens. An unknown name keeps the narrower export-only mode. */
+const watchOnly = host.name === 'solana-watch-only';
 const controller = parseSolanaLocalnetConfig(__P2P_SOLANA_LOCALNET_CONFIG__).then(config => {
   if (closed) throw Error('LOCKED');
   rpc = createSolanaLocalRpc(config.rpcUrl);
-  sendRpc = createSolanaLocalSendRpc(config.rpcUrl);
-  active = new SolanaRecoveryController(config, wallet, rpc, sendRpc, {
-    exportOnly: host.name !== 'solana-localnet', onSnapshot: snapshot => post({ kind: 'snapshot', snapshot }),
+  sendRpc = watchOnly ? null : createSolanaLocalSendRpc(config.rpcUrl);
+  active = new SolanaRecoveryController(config, watchOnly ? null : wallet, rpc, sendRpc, {
+    watchOnly, exportOnly: !watchOnly && host.name !== 'solana-localnet', onSnapshot: snapshot => post({ kind: 'snapshot', snapshot }),
   });
   return active;
 });

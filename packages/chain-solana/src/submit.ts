@@ -72,8 +72,18 @@ export interface SolanaReadContext {
 export interface SolanaSubmitContext extends SolanaReadContext {
   readonly sendRpc: SolanaSendRpc;
 }
+/**
+ * Why an expired intent stays open: this node keeps no block at or before the blockhash slot, so an absent status
+ * proves nothing. It explains the open outcome and is never evidence for a terminal state.
+ */
+export interface SolanaMissingHistory {
+  /** Finalized slot that proved the expiry. */
+  readonly expiredAtSlot: string;
+  /** First slot this node still has, and the slot its history would have to reach back to. */
+  readonly firstAvailableSlot: string; readonly requiredSlot: string;
+}
 export type SolanaObservation =
-  | { readonly kind: 'open' }
+  | { readonly kind: 'open'; readonly missingHistory?: SolanaMissingHistory }
   | { readonly kind: 'landed'; readonly slot: string; readonly err: string | null }
   | { readonly kind: 'dropped' };
 export interface Stored {
@@ -458,7 +468,10 @@ async function observeEvidence(
   if (valid !== false) return fail();
   // A node whose ledger starts after the blockhash slot cannot show the history: the outcome stays open.
   const first = safeInt((await call(context, 'getFirstAvailableBlock', [], signal)).value);
-  if (first > Number(record.blockhashSlot)) return observed({ kind: 'open' });
+  if (first > Number(record.blockhashSlot)) {
+    return observed({ kind: 'open', missingHistory: { expiredAtSlot: String(finalizedSlot),
+      firstAvailableSlot: String(first), requiredSlot: record.blockhashSlot } });
+  }
   if (record.signature !== null) {
     // Absence must cover the finalized expiry block even if successive requests hit different RPC caches.
     const status = await signatureStatus(context, record, signal, finalizedSlot);

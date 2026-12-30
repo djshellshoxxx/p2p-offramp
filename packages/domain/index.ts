@@ -21,3 +21,47 @@ export type { TradeStatus, TradeStatusView, TradeStatusInput, TradeStatusReason,
   PaymentGuidance, ReleaseRequirement, ReleaseRequirementId, NegotiationState, PeerAcceptance, ChainObservationInput, PendingAction } from './src/trade-status.ts';
 export { effectiveRate, MAX_RATE_DECIMALS, MAX_FIAT_SCALE_FOR_RATE } from './src/exchange-rate.ts';
 export type { RateInput, EffectiveRate, RateResult } from './src/exchange-rate.ts';
+export type { ChainObservationReader, ReconcileRequest } from './src/authority.ts';
+export {
+  PAYMENT_EVIDENCE_LIMITS, PAYMENT_EVIDENCE_NON_AUTHORITY, redactSensitivePii, evaluatePaymentDeadlineEligibility,
+  createPaymentRiskAcknowledgment, verifyPaymentRiskAcknowledgment, createLocalPaymentEvidenceRecord,
+  verifyLocalPaymentEvidenceRecord, buildPublicEvidenceSummary, evaluateOptionalPaymentProof,
+  recoverManualSettlementState,
+} from './src/payment-evidence.ts';
+export type {
+  Sha256DigestFn, PaymentEvidenceNonAuthority, ManualSettlementRole, PaymentDeadlineState,
+  PaymentDeadlineEligibilityInput, PaymentDeadlineEligibility, PaymentRiskChecklist,
+  CreatePaymentRiskAcknowledgmentInput, PaymentRiskAcknowledgment, LocalEvidenceKind,
+  CreateLocalPaymentEvidenceInput, LocalPaymentEvidenceRecord, PublicPaymentEvidenceSummary,
+  OptionalPaymentProofRequest, RawPaymentProofProviderOutput, OptionalPaymentProofProvider,
+  AdvisoryProofVerdict, AdvisoryPaymentProofAssessment, AuthoritativeEscrowChainSnapshot,
+  ManualSettlementPhase, SellerConfirmationChecklist, RecoverManualSettlementInput, RecoveredManualSettlementState,
+} from './src/payment-evidence.ts';
+export {
+  WITHDRAW_FUNCTION_SELECTOR, expectedWithdrawCalldata, reconcileDeferredPayout, verifyUnsignedWithdrawalPlan,
+} from './src/deferred-payout.ts';
+export type {
+  PayoutFinality, SettlementDisposition, DeferredSettlementEvent, AggregateCreditSnapshot, VerifiedWithdrawnReceipt,
+  ReconcileDeferredPayoutInput, DeferredPayoutStatus, DeferredPayoutReason, DeferredPayoutReconciliation,
+  UnsignedWithdrawalPlan, VerifyUnsignedWithdrawalPlanInput, VerifiedUnsignedWithdrawalPlan,
+} from './src/deferred-payout.ts';
+export {
+  EVM_ZERO_ADDRESS, SOLANA_SYSTEM_PROGRAM_ID, SOLANA_SPL_TOKEN_PROGRAM_ID, SOLANA_TOKEN_2022_PROGRAM_ID,
+  SOLANA_WRAPPED_SOL_MINTS, CROSS_CHAIN_TX_RECORD_VERSION, SOLANA_MIN_LANDING_MARGIN_SECONDS,
+  SOLANA_DEFAULT_FINALIZED_LAG_SLOTS, SOLANA_DEFAULT_BLOCKHASH_VALIDITY_BLOCKS, SOLANA_DEFAULT_RELEASE_MARGIN_SECONDS,
+  parseCanonicalChainIdentity, chainIdentityFromNetwork, sameCanonicalChain, parseCanonicalAssetIdentity,
+  assetIdentityFromNetwork, canonicalAssetKey, sameCanonicalAsset, normalizeEvmTradeTerms, normalizeSolanaTradeTerms,
+  compareCanonicalTradeTerms, settlementModelForChain, createEvmFinalityModel, createSolanaFinalityModel,
+  evaluateEvmBlockFinality, evaluateSolanaSlotFinality, normalizeCrossChainTransactionRecord, mapChainErrorSemantics,
+} from './src/cross-chain-model.ts';
+export type {
+  EvmChainIdentity, SolanaChainIdentity, CanonicalChainIdentity, EvmNativeAssetIdentity, EvmErc20AssetIdentity,
+  SolanaNativeAssetIdentity, SolanaSplAssetIdentity, CanonicalEvmAssetIdentity, CanonicalSolanaAssetIdentity,
+  CanonicalAssetIdentity, CanonicalEvmTradeTerms, CanonicalSolanaTradeTerms, CanonicalTradeTerms, TradeTermsDiffField,
+  TradeTermsComparison, EvmFinalityModel, SolanaFinalityModel, ChainFinalityModel, EvmSettlementModel,
+  SolanaSettlementModel, ChainSettlementModel, EvmBlockHeaderRef, EvmBlockFinalityInput, EvmFinalityEvaluation,
+  SolanaSlotFinalityInput, SolanaFinalityEvaluation, SolanaTxStoredStatus, CrossChainTxPhase, EvmTransactionRecordV1,
+  SolanaTransactionRecordV1, CrossChainTransactionRecordV1, ErrorRetryability, ErrorSafetyClass, ErrorUserActionability,
+  ChainCauseFamily, ChainErrorInput, CrossChainErrorSemantics,
+} from './src/cross-chain-model.ts';
+

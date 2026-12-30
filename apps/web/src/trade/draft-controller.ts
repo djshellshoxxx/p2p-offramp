@@ -16,6 +16,11 @@ export const DRAFT_FIELD_NAMES = Object.freeze(['networkId', 'deploymentId', 'as
   'fiatScale', 'seller', 'buyer', 'paymentInstructions', 'acceptBeforeSeconds', 'escrowExpirySeconds'] as const);
 export const DEFAULT_FIELD_NAMES = Object.freeze(DRAFT_FIELD_NAMES.slice(0, 7) as readonly (keyof TradeDraftDefaultsV1)[]);
 const blank = (): DraftFields => Object.freeze(Object.fromEntries(DRAFT_FIELD_NAMES.map(key => [key, ''])) as Record<keyof TradeDraftInputV1, string>);
+/** Choices and integer amounts that are only meaningful in the unit selected by the key field. */
+const UNIT_DEPENDENTS: Readonly<Partial<Record<keyof TradeDraftInputV1, readonly (keyof TradeDraftInputV1)[]>>> = Object.freeze({
+  networkId: ['deploymentId', 'assetId', 'amountBaseUnits'], deploymentId: ['assetId', 'amountBaseUnits'], assetId: ['amountBaseUnits'],
+  fiatCurrency: ['fiatMinorUnits'], fiatScale: ['fiatMinorUnits'],
+});
 export interface TradeDraftSnapshot {
   readonly unlocked: boolean; readonly generation: number; readonly fields: DraftFields;
   readonly library: RuntimeTradeTemplates | null; readonly preview: RuntimeTradeTemplatePreview | null;
@@ -122,7 +127,10 @@ export function createTradeDraftController(port: TemplatePort, trade: TradeRevie
     edit(field: keyof TradeDraftInputV1, value: string) {
       if (!ready() || !DRAFT_FIELD_NAMES.includes(field) || typeof value !== 'string' || value.length > (field === 'paymentInstructions' ? 4096 : 128)) return;
       dropReview(); generation++;
-      publish({ generation, fields: Object.freeze({ ...snapshot.fields, [field]: value }), status: 'idle', code: null });
+      const previous = snapshot.fields[field], fields: Record<keyof TradeDraftInputV1, string> = { ...snapshot.fields, [field]: value };
+      // A first entry reinterprets nothing, and the form lists the fiat amount before its decimal places.
+      if (previous !== '' && previous !== value) for (const dependent of UNIT_DEPENDENTS[field] ?? []) fields[dependent] = '';
+      publish({ generation, fields: Object.freeze(fields), status: 'idle', code: null });
     },
     apply,
     applyRepeatDefault() { const slot = snapshot.library?.library.repeatDefaultSlot; if (slot !== null && slot !== undefined) apply(slot); },

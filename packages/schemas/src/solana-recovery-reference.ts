@@ -167,8 +167,8 @@ function reservationRef(input: unknown, revision: number): ReservationRef {
 }
 /** Structural identity/graph consistency only. These values never leave the scalar discovery projection. */
 function inspectEntries(input: unknown, binding: TradeBinding, revision: number): Inspected[] {
-  // An empty migrated aggregate is valid storage, but has no recovery hint to project.
-  if (!Array.isArray(input) || input.length < 1 || input.length > 32 || revision < 1) return invalid();
+  // An empty migrated aggregate is valid storage only as the untouched revision-1 high-water mark.
+  if (!Array.isArray(input) || input.length > 32 || revision < 1 || input.length === 0 && revision !== 1) return invalid();
   const generations = new Set<number>();
   const entries: InspectedEntry[] = input.map(item => {
     const raw = intentData(item, ['generation', 'intent', 'replaces']);
@@ -199,8 +199,10 @@ function inspectEntries(input: unknown, binding: TradeBinding, revision: number)
   return entries.map(entry => entry.intent);
 }
 
-/** Prefer open intents, then unresolved legacy signatures, then the most recently updated terminal record. */
-export function decodeSolanaJournalRecoveryHint(payload: unknown, schemaVersion: number = 1): SolanaJournalRecoveryHint {
+/** One complete native aggregate, including an empty migrated one. Structure only; the record ID is not checked here. */
+export function parseSolanaJournalAggregate(payload: unknown, schemaVersion: number = 1): {
+  readonly binding: TradeBinding; readonly records: readonly Inspected[];
+} {
   let bytes: Uint8Array | undefined;
   try {
     if (schemaVersion !== 1 && schemaVersion !== 2) return invalid();
@@ -219,12 +221,20 @@ export function decodeSolanaJournalRecoveryHint(payload: unknown, schemaVersion:
     if (records.some((record, index) => index > 0 && records[index - 1]!.hint.intentId >= record.hint.intentId)) {
       return invalid();
     }
-    const open = records.filter(record => record.open);
-    if (open.length > 1) return invalid();
-    if (open.length === 1) return open[0]!.hint;
-    const pending = records.filter(record => record.hint.storedState === 'cancelled' && record.hint.chainReference !== null);
-    return (pending.length ? pending : records).reduce((latest, current) => current.updatedAt > latest.updatedAt ||
-      current.updatedAt === latest.updatedAt && current.hint.intentId > latest.hint.intentId ? current : latest).hint;
+    if (records.filter(record => record.open).length > 1) return invalid();
+    return { binding, records };
   } catch { return invalid(); }
   finally { bytes?.fill(0); }
+}
+
+/** Prefer open intents, then unresolved legacy signatures, then the most recently updated terminal record. */
+export function decodeSolanaJournalRecoveryHint(payload: unknown, schemaVersion: number = 1): SolanaJournalRecoveryHint {
+  const { records } = parseSolanaJournalAggregate(payload, schemaVersion);
+  // An empty migrated aggregate is valid storage, but has no recovery hint to project.
+  if (records.length === 0) return invalid();
+  const open = records.find(record => record.open);
+  if (open) return open.hint;
+  const pending = records.filter(record => record.hint.storedState === 'cancelled' && record.hint.chainReference !== null);
+  return (pending.length ? pending : records).reduce((latest, current) => current.updatedAt > latest.updatedAt ||
+    current.updatedAt === latest.updatedAt && current.hint.intentId > latest.hint.intentId ? current : latest).hint;
 }

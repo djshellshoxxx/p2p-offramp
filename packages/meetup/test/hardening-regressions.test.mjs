@@ -26,11 +26,11 @@ import {
 import { blurMarker } from '../src/blur.ts';
 import {
   createPolicyOwner,
-  createPolicyVault,
   policyCanonical,
   policyCopy,
   policyJson,
 } from '../src/policy-data.ts';
+import { createPolicyVault } from '../src/policy-vault.ts';
 import { checkSignal, listenSignal } from '../src/shared.ts';
 import { EncryptedVaultService } from '../../storage/index.ts';
 import { encodeBase64url } from '../../schemas/index.ts';

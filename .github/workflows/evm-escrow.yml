@@ -11,7 +11,8 @@ permissions:
   contents: read
 jobs:
   forge:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: contracts/evm
@@ -31,7 +32,7 @@ jobs:
           bash script/export-abi.sh
           git diff --exit-code -- abi/BasicEscrow.json
   local-trade:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -40,7 +41,7 @@ jobs:
           submodules: true
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: '24'
+          node-version: '24.19.0'
           cache: npm
       - name: Verify pinned Foundry archive and solc before use
         run: bash "$GITHUB_WORKSPACE/scripts/ci/install-evm-tools.sh"
@@ -74,11 +75,13 @@ jobs:
       - run: npm run test:sepolia:trade
       - run: npm run test:localnet:controller
       - run: npm run test:localnet:erc20
-      - name: Install Chromium for the built localnet journey
+      - name: Use the preinstalled runner Chrome
         id: localnet-chrome
-        uses: browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce
-        with:
-          chrome-version: stable
+        run: |
+          p=/opt/google/chrome/chrome
+          test -x "$p" || { echo "::error::Preinstalled Google Chrome is missing at $p"; exit 1; }
+          "$p" --version
+          echo "chrome-path=$p" >> "$GITHUB_OUTPUT"
       - name: Qualify separate buyer and seller browser profiles
         run: npm run test:localnet:browser
         env:

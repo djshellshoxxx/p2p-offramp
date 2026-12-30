@@ -13,7 +13,7 @@
  */
 import { createCoreError, createOperationId, normalizeError, type CoreErrorCode, type CoreResult } from '../../domain/index.ts';
 import type { ChainObservation, TradeBinding } from '../../schemas/index.ts';
-import { buildChainObservation, buildErc20Approve, buildFundNative, buildFundToken, buildGetTrade, buildRefund, buildRelease, decodeTrade, type EscrowCall, type EscrowState } from './evm-escrow.ts';
+import { buildChainObservation, buildErc20Approve, buildFundNative, buildFundToken, buildGetTrade, buildRefund, buildRelease, buildWithdraw, decodeTrade, type EscrowCall, type EscrowState } from './evm-escrow.ts';
 import type { EvmDomainInput, EvmTermsInput } from './evm-terms.ts';
 
 export type Eip1193Request = (args: { readonly method: string; readonly params?: readonly unknown[] }) => Promise<unknown>;
@@ -107,10 +107,11 @@ export function createEip1193ChainReader(options: Eip1193ChainReaderOptions) {
       if (header !== null && header.number !== number) return corrupt();
       return header?.hash ?? null;
     }),
-    transactionCount: (account: string, tag: 'latest' | 'pending', signal: AbortSignal) =>
+    /** Pool nonce by the `pending` tag, or the consumed nonce at one canonical block (EIP-1898). A refused block hash never falls back to a tag. */
+    transactionCount: (account: string, at: 'pending' | { readonly blockHash: string }, signal: AbortSignal) =>
       read(signal, async () => {
-        if (tag !== 'latest' && tag !== 'pending') invalid();
-        return quantity(await call('eth_getTransactionCount', [inputAddress(account), tag]));
+        const block = at === 'pending' ? at : typeof at === 'object' && at !== null ? stateAt(inputHash(at.blockHash)) : invalid();
+        return quantity(await call('eth_getTransactionCount', [inputAddress(account), block]));
       }),
     transaction: (txHash: string, signal: AbortSignal) => read(signal, async () => {
       const wantedHash = inputHash(txHash);
@@ -179,9 +180,10 @@ export function createEip1193ChainReader(options: Eip1193ChainReaderOptions) {
 export type EscrowAction =
   | { readonly action: 'fund'; readonly domain: EvmDomainInput; readonly terms: EvmTermsInput }
   | { readonly action: 'release' | 'refund'; readonly escrow: string; readonly tradeId: string }
-  | { readonly action: 'approve'; readonly token: string; readonly spender: string; readonly amountBaseUnits: string };
+  | { readonly action: 'approve'; readonly token: string; readonly spender: string; readonly amountBaseUnits: string }
+  | { readonly action: 'withdraw'; readonly escrow: string; readonly recipient: string; readonly token: string; readonly expectedEscrowState: 'released' | 'refunded' };
 /** Calldata for one lifecycle action, all from evm-escrow.ts, plus the escrow state required before preparing it. */
-export function escrowCallFor(input: EscrowAction): { readonly call: EscrowCall; readonly expectedEscrowState: 'absent' | 'funded' } {
+export function escrowCallFor(input: EscrowAction): { readonly call: EscrowCall; readonly expectedEscrowState: 'absent' | 'funded' | 'released' | 'refunded' } {
   try {
     if (typeof input !== 'object' || input === null || Array.isArray(input)) return invalid();
     const proto: unknown = Object.getPrototypeOf(input);
@@ -197,6 +199,10 @@ export function escrowCallFor(input: EscrowAction): { readonly call: EscrowCall;
     case 'release': return Object.freeze({ call: buildRelease(input.escrow, input.tradeId), expectedEscrowState: 'funded' });
     case 'refund': return Object.freeze({ call: buildRefund(input.escrow, input.tradeId), expectedEscrowState: 'funded' });
     case 'approve': return Object.freeze({ call: buildErc20Approve(input.token, input.spender, input.amountBaseUnits), expectedEscrowState: 'absent' });
+    case 'withdraw': {
+      if (input.expectedEscrowState !== 'released' && input.expectedEscrowState !== 'refunded') return invalid();
+      return Object.freeze({ call: buildWithdraw(input.escrow, input.recipient, input.token), expectedEscrowState: input.expectedEscrowState });
+    }
     default: return invalid();
   }
 }

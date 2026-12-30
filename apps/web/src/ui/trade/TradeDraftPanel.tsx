@@ -4,6 +4,7 @@ import { DEFAULT_FIELD_NAMES, DRAFT_FIELD_NAMES, type TradeDraftController, type
 import { message, messageGroup } from '../locale/runtime.ts';
 import { describeDeadline, formatFiatMinor, formatUnits } from './trade-terms-display.ts';
 import { tradeMessages as tradeText } from './trade-messages.ts';
+import { errorMessage } from '../routes.ts';
 const text = messageGroup('drafts'), labels = messageGroup('draftFields');
 const name = (slot: number) => message('drafts', 'templateName', { slot: slot + 1 });
 const U128_MAX = (1n << 128n) - 1n;
@@ -144,7 +145,7 @@ export function TradeDraftPanel({ drafts }: { readonly drafts: TradeDraftControl
   const plan = (change: TradeDraftChangeV1) => { void drafts.preview(change); };
   return <section className="panel trade-draft-panel" aria-labelledby="draft-title">
     <h2 id="draft-title">{text.title}</h2><p>{text.help}</p>
-    {snapshot.status === 'failed' ? <p role="alert">{text.operationFailed}</p> : null}
+    {snapshot.status === 'failed' ? <p role="alert">{snapshot.code === 'REKEY_REQUIRED' ? errorMessage(snapshot.code) : text.operationFailed}</p> : null}
     {!snapshot.unlocked ? <p>{text.locked}</p> : <>
       <section aria-label={text.templatesTitle}><h3>{text.templatesTitle}</h3><p>{text.backupLimits}</p>
         <div className="actions"><button type="button" disabled={disabled} onClick={() => { void drafts.load(); }}>{text.loadTemplates}</button>

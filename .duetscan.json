@@ -1,0 +1,20 @@
+{
+  "about": "Open issues found by the nightly Duet scan. Fix one, then delete its object from issues. Keep the file valid JSON.",
+  "repo": "djshellshoxxx/p2p-offramp",
+  "updated": "2026-12-29",
+  "scanned": {
+    "main": "61d86c00bc634e8a07db4435f5df19290ac568c3",
+    "prs": {
+      "326": "7f89d227e1c493ed0ba192067db1ec4ea66f5854",
+      "328": "b1e1c2a3580b5c4c7afe372111b7fb413f3e7453",
+      "333": "b04327830fbacff6c002d13c726961d9dd9f6280",
+      "334": "85f89bee14ea86e873dd173b75cff4a7048fcbbc",
+      "335": "c4682c26a0362ab1d348e0f4a16a228064a175ce",
+      "336": "c4f600ec05b913fb1e8fe40eb5f508bb18d1e167",
+      "338": "0f3a4e6f92802a2da03874cf50a55f86b68c4de0",
+      "142": "d8c56d7ddc44661f4fd86c8db6dff411d9e10d10"
+    },
+    "notes": "Static read only; no build or tests. Main covered to 12-28: EVM and Solana localnet controllers and UI; relay pool, ads; exchange; most of offline app and trade UI; BasicEscrow.sol; Solana program; EVM transaction lifecycle; Sepolia trade script; storage; EVM wallet submit, execution, adapter, discovery, peer envelope, port, acceptance, replay, verifier; scripts/recovery; chain-evm reader; payment preflight; most of chain-solana; Solana wallet bridge. 12-29: main moved by docs and repo-nav only (glance). PR #336 delta bbcfe291..c4f600ec: exchange, EVM localnet controller and UI, Solana archive, wallet, storage, intents, recovery CLI, review import; courier, meetup, qr splits compared by line only, looked like pure moves. Other PRs: #340, #338, #328, #326 source; parts of #333 (contains #334), #335. Checked, not filed: preflight accepts an old latest block but display is bounded by wall clock; hung RPC reads hold their slot by design; Solana ledger limit of 64 tombstones documented; Solana peer ledger, acceptance, settlement planner staged; migration registry empty by design; SPL and Solana negotiation staged; #336 delivery tracker never prunes its 256 entries (hard to reach). Not covered: chain-solana intent and reservation remainder; EVM contract acceptance; second half of native retention authority; #339 (docs), #324; #336 demo root, Pages, review-model, new tests; most tests, docs, workflows; distribution and governance scripts; optional packages except via #338; Solana SPL, transcript, migration, multi-relay in #335, #336."
+  },
+  "issues": []
+}

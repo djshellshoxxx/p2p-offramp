@@ -101,7 +101,7 @@ test('escrowCallFor builds each action from evm-escrow with its required prior e
 test('every reader operation normalizes hostile thrown prototypes without escaping private diagnostics', async () => {
   const operations = [
     reader => reader.chainId(signal), reader => reader.head('latest',signal), reader => reader.blockHashAt('1',signal),
-    reader => reader.transactionCount('0x'+'31'.repeat(20),'latest',signal), reader => reader.transaction(H,signal), reader => reader.receipt(H,signal),
+    reader => reader.transactionCount('0x'+'31'.repeat(20),{blockHash:H},signal), reader => reader.transaction(H,signal), reader => reader.receipt(H,signal),
     reader => reader.escrowState(binding,'1',signal), reader => reader.escrowObservation(binding,{signal,generation:0,requestSequence:1}),
   ];
   for (const operation of operations) {
@@ -132,6 +132,32 @@ test('lifecycle state reads cannot pair a majority header with a forked backend 
     assert.equal(result.ok,false,`${operation} must not accept state from the other fork`);
     assert.equal(result.error.code,'UNAVAILABLE');assert.doesNotMatch(JSON.stringify(result),/PRIVATE/);
     assert.equal(stateReads,1,'no number fallback or retry');
+  }
+});
+
+test('the consumed nonce is read at one canonical block hash and never by the latest tag', async () => {
+  const params = [], unsupported = Object.assign(new Error('SECRET invalid argument 1: cannot unmarshal object'), { code: -32602 });
+  const p = provider({ eth_getTransactionCount: value => { params.push(value); return '0x5'; } });
+  const reader = createEip1193ChainReader({ request: p.request, escrow: ESCROW });
+  assert.deepEqual(await reader.transactionCount(A, { blockHash: H }, signal), { ok: true, value: '5' });
+  assert.deepEqual(await reader.transactionCount(A, 'pending', signal), { ok: true, value: '5' });
+  assert.deepEqual(params, [[A, { blockHash: H, requireCanonical: true }], [A, 'pending']]);
+  for (const at of ['latest', H, null, undefined, {}, [], { blockHash: 'latest' }, { blockHash: '0x10' }, { blockNumber: '0x10' }]) {
+    assert.equal((await reader.transactionCount(A, at, signal)).error.code, 'INVALID_INPUT', JSON.stringify(at));
+  }
+  assert.equal(params.length, 2, 'an invalid anchor never reaches the provider');
+  // Unsupported object form, a block that left the canonical chain, and an unknown block all stay unavailable.
+  for (const failure of [unsupported, { code: -32000, message: 'hash is not currently canonical' }, { code: -32001 }, { code: 4200 }]) {
+    const refused = provider({ eth_getTransactionCount: () => { throw failure; } });
+    const result = await createEip1193ChainReader({ request: refused.request, escrow: ESCROW }).transactionCount(A, { blockHash: H }, signal);
+    assert.equal(result.ok, false); assert.deepEqual([result.error.code, result.error.retryable], ['UNAVAILABLE', true]);
+    assert.doesNotMatch(JSON.stringify(result), /SECRET/);
+    assert.deepEqual(refused.calls, ['eth_getTransactionCount'], 'one read, no fallback');
+  }
+  for (const malformed of [null, {}, '5', '0x05']) {
+    const p = provider({ eth_getTransactionCount: () => malformed });
+    const result = await createEip1193ChainReader({ request: p.request, escrow: ESCROW }).transactionCount(A, { blockHash: H }, signal);
+    assert.equal(result.error.code, 'INTEGRITY_FAILURE');
   }
 });
 

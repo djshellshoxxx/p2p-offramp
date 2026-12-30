@@ -36,9 +36,19 @@ export function wireBytes(value: unknown): Uint8Array {
   return out;
 }
 function publicAccount(value: unknown) {
-  const address = own(value, 'address'), publicKey = bytes(own(value, 'publicKey'));
+  if (typeof value !== 'object' || value === null) return refuse();
+  // Wallet Standard ReadonlyWalletAccount exposes these fields via prototype getters; read each once, then validate the copies.
+  let address: unknown, rawKey: unknown, rawChains: unknown, rawFeatures: unknown;
+  try {
+    const account = value as Record<string, unknown>;
+    address = account.address;
+    rawKey = account.publicKey;
+    rawChains = account.chains;
+    rawFeatures = account.features;
+  } catch { return refuse(); }
+  const publicKey = bytes(rawKey);
   if (typeof address !== 'string' || address.length < 1 || address.length > 64 || publicKey.length !== 32) return refuse();
-  return { address, publicKey, chains: strings(own(value, 'chains'), 16), features: strings(own(value, 'features'), 64) };
+  return { address, publicKey, chains: strings(rawChains, 16), features: strings(rawFeatures, 64) };
 }
 function method(wallet: BrowserSolanaWallet, featureName: string, name: string): { call: (...args: unknown[]) => Promise<unknown>; feature: unknown } {
   // Wallet objects may have standard prototype getters. Calls are fenced again after resolving these external properties.
@@ -48,7 +58,8 @@ function method(wallet: BrowserSolanaWallet, featureName: string, name: string):
   if (typeof fn !== 'function') return refuse();
   return { feature, call: (...args) => Promise.resolve(Reflect.apply(fn, feature, args)) };
 }
-const identity = (value: ReturnType<typeof publicAccount>) => JSON.stringify({ ...value, publicKey: Array.from(value.publicKey) });
+type SolanaPublicAccount = ReturnType<typeof publicAccount>;
+const identity = (value: SolanaPublicAccount) => JSON.stringify({ ...value, publicKey: Array.from(value.publicKey) });
 export function createSolanaWalletBridge(wallet: BrowserSolanaWallet, onChange: () => void,
   now: () => number = Date.now, monotonicNow = () => performance.timeOrigin + performance.now()) {
   let generation = 0, disposed = false, connectAllowed = false, physical: 'connect' | 'sign' | null = null;
@@ -67,11 +78,21 @@ export function createSolanaWalletBridge(wallet: BrowserSolanaWallet, onChange: 
   }]);
   if (typeof off !== 'function') return refuse();
   const active = (epoch: number) => { if (disposed || epoch !== generation) return refuse(); };
-  function currentAccount(address: string): unknown {
+  function currentAccount(address: string): { readonly original: unknown; readonly account: SolanaPublicAccount } {
     const stored = accounts.get(address); if (!stored) return refuse();
-    const current = array(wallet.accounts, 16).find(value => publicAccount(value).address === address);
-    if (!current || identity(publicAccount(current)) !== stored.identity || identity(publicAccount(stored.original)) !== stored.identity) return refuse();
-    return stored.original;
+    let matchedOriginal: unknown;
+    let matchedAccount: SolanaPublicAccount | null = null;
+    for (const value of array(wallet.accounts, 16)) {
+      const candidate = publicAccount(value);
+      if (candidate.address === address) {
+        matchedOriginal = value;
+        matchedAccount = candidate;
+        break;
+      }
+    }
+    if (!matchedAccount || identity(matchedAccount) !== stored.identity) return refuse();
+    if (matchedOriginal !== stored.original && identity(publicAccount(stored.original)) !== stored.identity) return refuse();
+    return { original: stored.original, account: matchedAccount };
   }
   return {
     beginConnect() {
@@ -121,7 +142,7 @@ export function createSolanaWalletBridge(wallet: BrowserSolanaWallet, onChange: 
       };
       approval = null; physical = 'sign';
       try {
-        const original = currentAccount(request.account), input = publicAccount(original);
+        const { original, account: input } = currentAccount(request.account);
         if (!input.chains.includes('solana:localnet') || !input.features.includes('solana:signTransaction')) return refuse();
         const { call, feature } = method(wallet, 'solana:signTransaction', 'signTransaction');
         if (!array(own(feature, 'supportedTransactionVersions'), 4).includes('legacy')) return refuse();

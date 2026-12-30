@@ -262,3 +262,65 @@ test('unknown rent is refused by payout review even with a connected wallet and 
   assert.deepEqual((await f.read()).intents, []);
   assert.equal(f.env.walletFake.calls.sign.length, 0); assert.equal(f.env.cluster.sent.length, 0);
 });
+test('exitReasons name why each exit is closed or open, and never change what the can* flags allow', async t => {
+  const f = await composed(t), margin = Number(f.config.margins.releaseMarginSeconds);
+  const view = () => f.controller.snapshot().trades[0], deadline = Number(f.document.terms.escrowExpirySeconds);
+  const refresh = async () => success(await f.controller.dispatch({ type: 'refresh' }));
+  const reasons = () => ({ ...view().exitReasons });
+  await f.importTrade();
+  assert.equal(view().releaseMarginSeconds, String(margin));
+  assert.deepEqual(reasons(), { release: 'open', refund: 'before-deadline', payout: 'not-terminal' });
+  assert.equal(view().canRelease, false, 'no wallet yet: the reason says open, the flag still says no');
+  await f.connect();
+  assert.equal(view().canRelease, true); assert.equal(view().canRefund, false);
+  // The gap window: release has closed, refund has not opened. Neither exit is open.
+  f.env.cluster.advance(1, deadline - margin - f.env.cluster.time + 1); await refresh();
+  assert.deepEqual(reasons(), { release: 'deadline-margin', refund: 'before-deadline', payout: 'not-terminal' });
+  assert.deepEqual([view().canRelease, view().canRefund, view().canPayout], [false, false, false]);
+  f.env.cluster.advance(1, deadline - f.env.cluster.time); await refresh();
+  assert.deepEqual(reasons(), { release: 'deadline-margin', refund: 'open', payout: 'not-terminal' });
+  assert.equal(view().canRefund, true);
+});
+test('exitReasons cover terminal escrow, paid-out, rent shortfall, a buyer wallet and a stale read', async t => {
+  const settled = await composed(t);
+  settled.env.cluster.setEscrow({ state: 1 }); await settled.importTrade();
+  assert.deepEqual({ ...settled.controller.snapshot().trades[0].exitReasons }, { release: 'not-funded', refund: 'not-funded', payout: 'open' });
+  settled.env.cluster.setEscrow({ state: 1, paid: 1 });
+  success(await settled.controller.dispatch({ type: 'refresh' }));
+  assert.equal(settled.controller.snapshot().trades[0].exitReasons.payout, 'paid-out');
+  const short = await composed(t);
+  short.env.cluster.setEscrow({ state: 1 }, Number(short.env.terms.amountBaseUnits) + RENT_MIN - 1000); await short.importTrade();
+  assert.equal(short.controller.snapshot().trades[0].exitReasons.payout, 'rent-shortfall');
+  const unknown = await composed(t);
+  unknown.env.cluster.setEscrow({ state: 2 });
+  unknown.env.cluster.world.accounts.set(RENT, account(rentBytes(6960, '000000000000f83f'), SYSVAR));
+  await unknown.importTrade();
+  assert.equal(unknown.controller.snapshot().trades[0].exitReasons.payout, 'rent-unknown');
+  const buyer = await composed(t, { role: 'buyer' }); await buyer.importTrade();
+  assert.deepEqual({ ...buyer.controller.snapshot().trades[0].exitReasons }, { release: 'seller-only', refund: 'seller-only', payout: 'not-terminal' });
+  // A read older than a minute states nothing: every exit is unverified until the next finalized read.
+  let now = Date.now();
+  const aged = await composed(t, { controller: { now: () => now } }); await aged.importTrade();
+  assert.equal(aged.controller.snapshot().trades[0].exitReasons.release, 'open');
+  now += 60000;
+  assert.deepEqual({ ...aged.controller.snapshot().trades[0].exitReasons }, { release: 'unverified', refund: 'unverified', payout: 'unverified' });
+});
+test('settlement and payout reviews name the cluster, wallet chain, signer and unknown costs before any wallet prompt', async t => {
+  const f = await composed(t); await f.importTrade();
+  const before = success(await f.controller.dispatch({ type: 'status' })).snapshot.trades[0];
+  assert.equal(before.networkId, f.document.network.networkId, 'the trade names its cluster before the connect prompt');
+  assert.equal(before.genesisHash, f.document.network.genesisHash);
+  assert.equal(before.walletChain, 'solana:localnet');
+  await f.connect();
+  const review = (await f.prepare()).snapshot.review, fields = Object.fromEntries(review.fields.map(field => [field.label, field.value]));
+  assert.equal(review.fields.length, Object.keys(fields).length, 'labels stay unique');
+  assert.equal(fields.Network, f.document.network.networkId);
+  assert.equal(fields.Deployment, f.document.network.deploymentId);
+  assert.equal(fields['Network genesis'], f.document.network.genesisHash);
+  assert.equal(fields['Wallet chain'], review.walletRequest.chain);
+  assert.equal(fields['Signing wallet'], review.walletRequest.account);
+  for (const label of ['Network fee (lamports)', 'Total debit (lamports)']) assert.equal(fields[label], 'Unknown');
+  const labels = review.fields.map(field => field.label);
+  assert.ok(labels.indexOf('Network') < labels.indexOf('Message (base64)'), 'the cluster precedes the opaque message');
+  assert.equal(f.env.walletFake.calls.sign.length, 0); assert.equal(f.env.cluster.sent.length, 0);
+});

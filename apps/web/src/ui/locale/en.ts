@@ -446,6 +446,11 @@ const definitions = {
     "recoveryIntro": "Keep an encrypted copy before changing browser, device, or origin.",
     "originTitle": "Local storage belongs to this origin",
     "originHelp": "A new domain, gateway, or CID origin can have a different IndexedDB vault. An empty browser does not establish that your keys or funds are gone. A changed path on the same origin does not isolate storage.",
+    "storagePersistenceTitle": "Browser storage persistence",
+    "storagePersistencePersisted": "Browser persistent storage is granted for this origin. Clearing site data or resetting this browser can still remove local profiles; keep an encrypted backup.",
+    "storagePersistenceNotPersisted": "Browser persistent storage is not granted. This browser can evict local encrypted profiles under storage pressure or inactivity; keep an encrypted backup.",
+    "storagePersistenceUnsupported": "Browser persistent storage is unsupported or unavailable in this browser. Local encrypted profiles can be evicted; keep an encrypted backup.",
+    "storagePersistenceUnknown": "Checking browser persistent storage status… Local encrypted profiles may be evictable; keep an encrypted backup.",
     "retentionTitle": "Review local data retention",
     "retentionHelp": "This offline preview suggests archive review for local transaction history labeled finalized or failed and stored chat records that are at least 30 days old. Saved terms without a stored timestamp receive no age-based suggestion. Thirty days is a project review default, never an automatic deletion deadline.",
     "retentionLimits": "This preview leaves all stored records, backups and remote copies unchanged.",
@@ -602,6 +607,7 @@ const definitions = {
     "LOCKED": "The local session is locked. Unlock the existing profile again if needed.",
     "CONFLICT": "Local data changed. Keep the original data and check its status before trying again.",
     "LIMIT_EXCEEDED": "A local safety limit was reached. Keep the original data and use recovery guidance.",
+    "REKEY_REQUIRED": "This profile needs a fresh encryption key before it can save again. Nothing was changed. Lock and unlock the profile, then make the change again yourself: that clears the per-unlock encryption limit. Locking clears reviews you imported but did not save and anything typed into a draft, so import or enter them again. If this message returns, the profile is at its revision limit: export an encrypted backup and restore it, which creates a new profile with a fresh key. Keep the original profile and backup.",
     "QUOTA_EXCEEDED": "Browser storage for this origin is full. Nothing was saved. Free space or export a backup, then try again; existing profiles are kept.",
     "STORAGE_UNAVAILABLE": "Local storage is unavailable. Check browser storage permissions and keep your original data.",
     "CANCELLED": "The local operation was cancelled. No success is confirmed.",
@@ -798,6 +804,14 @@ const definitions = {
       "variables": {
         "record": "identifier"
       }
+    },
+    "useReviewedDefaults": "Use reviewed defaults",
+    "useReviewedDefaultsFor": {
+      "source": "Use reviewed defaults from order {orderId} revision {revision}",
+      "variables": {
+        "orderId": "identifier",
+        "revision": "identifier"
+      }
     }
   },
   "tradePageSavedBusy": {
@@ -815,6 +829,7 @@ const definitions = {
     "LIMIT_EXCEEDED": "The profile already holds 8 saved reviews. Load saved reviews and use Delete from profile for a copy you choose to remove, then retry saving. Saved reviews are never evicted automatically. If deletion is interrupted, unlock and load saved reviews to check before retrying.",
     "NOT_FOUND": "That saved review is no longer in the profile.",
     "CONFLICT": "The profile changed in another tab. Unlock again and retry.",
+    "REKEY_REQUIRED": "This profile needs a fresh encryption key before it can save again. Nothing was changed. Lock and unlock the profile, then make the change again yourself: that clears the per-unlock encryption limit. Locking clears reviews you imported but did not save and anything typed into a draft, so import or enter them again. If this message returns, the profile is at its revision limit: export an encrypted backup and restore it, which creates a new profile with a fresh key. Keep the original profile and backup.",
     "QUOTA_EXCEEDED": "Browser storage is full. Nothing was saved.",
     "REGISTRY_NOT_READY": "Saved reviews cannot be checked because no registry is loaded.",
     "INVALID_SAVED_REVIEW": "Some saved reviews could not be checked against the current registry. Valid reviews may have loaded; encrypted data was retained.",
@@ -1049,6 +1064,12 @@ const definitions = {
     "requirementUnmet": "Not yet",
     "requirementUnknown": "Unknown",
     "requirementManual": "Seller checks",
+    "paidTitle": "If you already sent money",
+    "paidRecords": "Keep your bank or payment reference, the trade ID and any transaction hashes for this trade.",
+    "paidContact": "Contact the seller, and your bank or payment provider.",
+    "paidWithholding": "The seller can withhold release. If they do not release before the escrow expires, the crypto can be refunded only to the seller, even if you paid.",
+    "paidLimits": "Getting your money back is not guaranteed. There is no arbitration, and this app cannot verify, reverse or recover a bank payment.",
+    "paidNoSecond": "Never send a second payment for this trade.",
     "notAuthority": "This status is a summary for reading only. Funds move only through your wallet and the escrow contract, never because of this label."
   },
   "labels": {
@@ -1112,6 +1133,7 @@ for (const key of ['trade.receiptScope', 'trade.receiptCreditWarning', 'trade.re
 for (const key of ['trade.paymentSafetyReview', 'trade.paymentSafetyPayee', 'trade.paymentSafetyReceipt', 'trade.paymentSafetyReversal']) critical.add(key);
 for (const key of ['updates.consent', 'updates.recoveryRequired', 'updates.freshOrigin', 'updates.disabled', 'updates.acceptFailed']) critical.add(key);
 for (const key of ['guide.escrowLimits', 'guide.buyerRisk', 'guide.safetyReceipt', 'tradeSummary.priceRounded', 'tradeSummary.feesText', 'tradeStatus.paymentDoNotPay', 'tradeStatus.requirementBankReceipt', 'tradeStatus.nextCheckBankThenRelease', 'tradeStatus.nextDoNotPayContactSeller', 'tradeStatus.notAuthority', 'tradeStatus.nextTooLateToPay', 'tradeStatus.nextTooLateToFund', 'tradeStatus.nextCheckRefundReturnPayment', 'tradeStatus.stepStateNotChecked', 'tradeSummary.releaseUntilHelp']) critical.add(key);
+for (const key of ['tradeStatus.paidTitle', 'tradeStatus.paidRecords', 'tradeStatus.paidContact', 'tradeStatus.paidWithholding', 'tradeStatus.paidLimits', 'tradeStatus.paidNoSecond']) critical.add(key);
 for (const key of ['qr.intro', 'qr.chainScope', 'qr.fingerprintHelp', 'qr.unauthenticated', 'qr.inviteOpen', 'qr.confirmed', 'qr.compareHelp', 'qr.match']) critical.add(key);
 const groups: Record<string, Record<string, MessageEntry>> = Object.create(null), catalog: Record<string, MessageEntry> = Object.create(null);
 for (const group of Object.keys(definitions) as Group[]) {

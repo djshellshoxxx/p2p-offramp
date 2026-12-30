@@ -49,7 +49,7 @@ export function createLocalnetWalletBridge(provider: Eip1193Provider, now: () =>
           if (requests.length < 1 || requests.length > 2) return rejected();
           for (const request of requests) if (request?.method !== 'eth_signTypedData_v4') return rejected();
           break;
-        case 'approve': case 'fund': case 'release': case 'refund':
+        case 'approve': case 'fund': case 'release': case 'refund': case 'withdraw':
           if (requests.length !== 1 || requests[0]?.method !== 'eth_sendTransaction') return rejected();
           break;
         default: return rejected();

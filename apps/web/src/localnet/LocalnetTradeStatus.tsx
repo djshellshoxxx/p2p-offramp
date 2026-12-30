@@ -1,6 +1,8 @@
 import { useEffect, useState, type ReactNode } from 'react';
+import { StatusBadge } from '../ui/design/StatusBadge.tsx';
 import { TradeStatusCard } from '../ui/trade/TradeStatusCard.tsx';
 import { tradeMessages as t } from '../ui/trade/trade-messages.ts';
+import { classifyLocalnetFundState, type FundStateView } from './fund-state.ts';
 import type { LocalnetSessionView, LocalnetTradeView } from './protocol.ts';
 import { localnetTradeStatus } from './trade-status.ts';
 
@@ -17,7 +19,22 @@ export function LocalnetTradeStatus({ trade, sessions, renderReceipt, now = Date
 }) {
   const [, setTick] = useState(0);
   useEffect(() => { const timer = setInterval(() => setTick(tick => tick + 1), STATUS_TICK_MS); return () => clearInterval(timer); }, []);
-  const view = localnetTradeStatus(trade, sessions, now());
+  const currentNow = now();
+  const view = localnetTradeStatus(trade, sessions, currentNow);
+  // Guarded so stripped-VM wiring tests that evaluate only the component body without imports remain isolated.
+  const fundState: FundStateView | null = typeof classifyLocalnetFundState === 'function'
+    ? classifyLocalnetFundState(trade, sessions, currentNow) : null;
+  const fundStatus = fundState ? <div className="localnet-fund-status" data-testid="fund-status"
+    data-fund-state={fundState.state} data-fund-tone={fundState.tone}
+    data-fund-terminal={String(fundState.terminal)}
+    data-fund-deferred={String(fundState.deferredPayoutPending)}
+    data-fund-expired-refund-eligible={String(fundState.expiredRefundEligible)}>
+    <span className="helper">Fund status: </span>
+    {typeof StatusBadge === 'function'
+      ? <StatusBadge tone={fundState.tone} label={fundState.label} />
+      : <span className={`status-badge tone-${fundState.tone}`}>{fundState.label}</span>}
+    <p className="helper" data-testid="fund-status-summary">{fundState.summary} {fundState.nextStep}</p>
+  </div> : null;
   const card = <TradeStatusCard view={view} headingId={`trade-status-${trade.id}`} headingLevel={4}
     simulatedPayment={view.paymentGuidance === 'follow-agreed-instructions' && trade.payment ? <>
       <p className="warning"><strong>{t.simulatedPayment}</strong></p>
@@ -27,5 +44,8 @@ export function LocalnetTradeStatus({ trade, sessions, renderReceipt, now = Date
     </> : null}
     contextLabelId={`trade-title-${trade.id}`} contextLabel={trade.id.slice(0, 8)}
     escrowExpirySeconds={trade.escrowExpirySeconds} chainTimeSeconds={trade.chainTimeSeconds} />;
-  return renderReceipt && (view.status === 'completed' || view.status === 'refunded') ? <>{card}{renderReceipt()}</> : card;
+  const receipt = renderReceipt && (view.status === 'completed' || view.status === 'refunded') ? renderReceipt() : null;
+  if (!fundStatus && !receipt) return card;
+  return <div className="localnet-status-stack">{fundStatus}{card}{receipt}</div>;
 }
+

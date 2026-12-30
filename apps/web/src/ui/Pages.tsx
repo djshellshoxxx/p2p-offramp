@@ -68,11 +68,30 @@ export function Home({ services, unlocked, restoredProfileId, onSelectionConsume
   </>;
 }
 
-export function Recovery({ services, onOpenRestored }: { readonly services: AppServices | null; readonly onOpenRestored: (profileId: string) => void }) {
+const noPersistenceSubscription = () => () => {};
+const missingPersistence = () => null;
+
+function StoragePersistenceStatus({ services }: { readonly services: AppServices | null }) {
+  const read = services?.storagePersistence ?? missingPersistence;
+  const subscribe = services?.subscribeStoragePersistence ?? noPersistenceSubscription;
+  const persistence = useSyncExternalStore(subscribe, read, read);
+  if (!persistence) return null;
+  const copy = persistence.status === 'persisted' ? m.storagePersistencePersisted
+    : persistence.status === 'not-persisted' ? m.storagePersistenceNotPersisted
+    : persistence.status === 'unsupported' ? m.storagePersistenceUnsupported
+    : m.storagePersistenceUnknown;
+  return <p role="status">{copy}</p>;
+}
+
+export function Recovery({ services, onOpenRestored, recoveryVerifier = null }: {
+  readonly services: AppServices | null;
+  readonly onOpenRestored: (profileId: string) => void;
+  readonly recoveryVerifier?: import('react').ComponentType<{ readonly defaultOpen?: boolean }> | null;
+}) {
   const [inventoryVersion, setInventoryVersion] = useState(0);
   return <>
     <p className="lead">{m.recoveryIntro}</p>
-    <section className="plain-section" aria-labelledby="origin-title"><h2 id="origin-title">{m.originTitle}</h2><p>{m.originHelp}</p></section>
+    <section className="plain-section" aria-labelledby="origin-title"><h2 id="origin-title">{m.originTitle}</h2><p>{m.originHelp}</p><StoragePersistenceStatus services={services} /></section>
     <section className="panel" aria-labelledby="backup-title">
       <h2 id="backup-title">{m.backupTitle}</h2><p>{m.backupHelp}</p>
       <div className="warning"><strong>{m.unchecked}</strong><p>{m.uncheckedHelp}</p></div>
@@ -86,7 +105,7 @@ export function Recovery({ services, onOpenRestored }: { readonly services: AppS
       <h2 id="restore-title">{m.restoreTitle}</h2><p>{m.restoreHelp}</p><p>{m.recoveryRisk}</p>
       {services ? <RestoreForm services={services} onOpenRestored={onOpenRestored} onInventoryChanged={() => setInventoryVersion(v => v + 1)} /> : <p>{m.unavailable}</p>}
     </section>
-    <RecoveryReferencesPanel services={services} />
+    <RecoveryReferencesPanel services={services} VerifierPanel={recoveryVerifier} />
   </>;
 }
 
@@ -99,6 +118,7 @@ export function Settings({ endpoints = null, diagnostics = null, services = null
     <section className="plain-section" aria-labelledby="privacy-title"><h2 id="privacy-title">{m.privacyTitle}</h2><p>{m.privacyHelp}</p></section>
     <PrivacyStatusPanel endpoints={endpoints} services={services} {...(scope === undefined ? {} : { scope })} />
     <RetentionPreviewPanel services={services} />
+    {services?.storagePersistence ? <section className="plain-section" aria-labelledby="storage-persistence-title"><h2 id="storage-persistence-title">{m.storagePersistenceTitle}</h2><StoragePersistenceStatus services={services} /></section> : null}
     <section className="plain-section" aria-labelledby="trust-title"><h2 id="trust-title">{m.trustTitle}</h2><p>{m.trustHelp}</p></section>
     <SignedUpdatePanel controller={updates} />
     <section className="warning" aria-labelledby="framing-title"><h2 id="framing-title">{m.framingTitle}</h2><p>{m.framingHelp}</p></section>

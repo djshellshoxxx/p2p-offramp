@@ -92,7 +92,9 @@ async function party(index, passphrase = PASS, discoverAs = null) {
     });
     const icon = 'https://icons.invalid/untrusted-wallet.svg';
     document.addEventListener('securitypolicyviolation', event => {
-      if (event.blockedURI.startsWith('https://icons.invalid')) stats.blockedIcons++;
+      try {
+        if (new URL(event.blockedURI).origin === 'https://icons.invalid') stats.blockedIcons++;
+      } catch { /* Ignore non-URL CSP blockedURI directives such as inline or eval. */ }
     });
     window.addEventListener('eip6963:requestProvider', () => {
       stats.discoveries++;
@@ -145,6 +147,7 @@ async function selectTestWallet({ page, provider }, role) {
 }
 async function createProfile(owner) {
   await owner.page.getByLabel('New profile passphrase', { exact: true }).fill(owner.passphrase);
+  await owner.page.getByLabel('Confirm new passphrase', { exact: true }).fill(owner.passphrase);
   await owner.page.getByRole('button', { name: 'Create profile', exact: true }).click();
   await owner.page.locator('[data-private="localnet-profile"]').waitFor();
 }
@@ -421,8 +424,14 @@ try {
   await fixture.mine(); await refresh(restored); await state(restored.page, resumedTrade, 'released');
   assert.equal(decodeTrade(await fixture.rpc('eth_call', [{ to: fixture.escrow, data: buildGetTrade(fixture.escrow, resumedTrade).data }, 'latest'])).state, 'released');
   pass('actual Worker restores complete unchanged bilateral authorization only after explicit resume; fresh funding review and confirmation preserve the same trade ID');
-  const deadline = await trade(restored.page, second).locator('dt').filter({ hasText: 'Refund deadline' }).evaluate(element => element.nextElementSibling.textContent.split(' ')[0]);
-  await fixture.rpc('evm_setNextBlockTimestamp', [Number(deadline) + 1]); await fixture.mine(); await refresh(restored);
+  const deadlineTerm = trade(restored.page, second).locator('dt').filter({ hasText: /^Refund deadline$/ });
+  assert.equal(await deadlineTerm.count(), 1, 'canonical Refund deadline term must match exactly once inside the trade article');
+  const deadlineText = await deadlineTerm.evaluate(element => element.nextElementSibling?.textContent?.trim() ?? '');
+  const deadlineMatch = /^([1-9][0-9]*)\s+Unix seconds$/.exec(deadlineText);
+  assert.ok(deadlineMatch, `expected canonical Unix seconds deadline, got: ${JSON.stringify(deadlineText)}`);
+  const deadline = Number(deadlineMatch[1]);
+  assert.ok(Number.isSafeInteger(deadline), `expected safe integer Unix seconds deadline, got: ${deadlineMatch[1]}`);
+  await fixture.rpc('evm_setNextBlockTimestamp', [deadline + 1]); await fixture.mine(); await refresh(restored);
   await prepare(restored, second, 'refund'); await confirm(restored); await fixture.mine(); await refresh(restored); await state(restored.page, second, 'refunded');
   assert.equal(decodeTrade(await fixture.rpc('eth_call', [{ to: fixture.escrow, data: buildGetTrade(fixture.escrow, second).data }, 'latest'])).state, 'refunded');
   assert.equal(fixture.counts.sends, beforeRestore + 3); assert.equal(markers, fixture.counts.sends);

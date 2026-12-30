@@ -299,9 +299,106 @@ test('session UI sends only selected negotiation commands and removes actions fr
   button(render(), 'Reject these terms').props.onClick();
   button(render({ tradeId: null, state: 'taken' }), 'Cancel negotiation').props.onClick();
   assert.deepEqual(calls, [end(session, 'session.reject'), end({ ...session, tradeId: null })]);
+  assert.equal(button(render(), 'Retry delivery'), undefined);
+  calls.length = 0;
+  const rumorId = 'cc'.repeat(32), waiting = { state: 'accepted', endId: null, selected: false, deliveryPending: { rumorId, retriesLeft: 2 } };
+  assert.equal(button(render(waiting, true), 'Retry delivery').props.disabled, true);
+  assert.equal(button(render({ ...waiting, deliveryPending: { rumorId, retriesLeft: 0 } }), 'Retry delivery').props.disabled, true);
+  const shown = render(waiting);
+  assert.match(JSON.stringify(shown), /After a lock or reload it is unavailable: cancel the negotiation if that is still offered/);
+  assert.match(JSON.stringify(shown), /signs nothing and moves no funds/);
+  assert.deepEqual(calls, [], 'rendering never retries');
+  button(shown, 'Retry delivery').props.onClick();
+  assert.deepEqual(calls, [{ type: 'delivery.retry', sessionId: 'active', rumorId }]);
   for (const state of ['cancelled', 'rejected', 'accepted']) {
     const tree = render({ state, endId: null });
     for (const label of ['Reject these terms', 'Cancel negotiation', 'Review terms to accept']) assert.equal(button(tree, label), undefined);
     assert.equal(button(render({ state, role: 'seller', tradeId: null, endId: null }), 'Review terms to offer'), undefined);
   }
+});
+
+test('duet-2c25328b7d: fundingObserver vetoes incoming remote reject/cancel when funded at latest block and refresh latches funding observation', async t => {
+  // Case 1: latest-block funding (unfinalized) vetoes an in-flight remote buyer reject before seller refreshes.
+  {
+    const w = await world(t), { seller, buyer, chain, hub } = w, id = await negotiate(w, { complete: false });
+    const trade = seller.snapshot.trades[0];
+    const buyerSession = await select(buyer);
+    hub.delayNext();
+    await buyer.command(end(buyerSession, 'session.reject'));
+    assert.equal(buyer.snapshot.sessions[0].state, 'rejected');
+
+    // Escrow is now funded only at the latest block (not yet finalized).
+    chain.finalizedLag = 1;
+    const previous = seller.external.request;
+    let latestChecks = 0;
+    const word = value => BigInt(value).toString(16).padStart(64, '0');
+    const fundedReturn = '0x' + [trade.seller, trade.escrowExpirySeconds, 1, trade.buyer, 0, trade.amountBaseUnits].map(word).join('');
+    seller.external.request = async request => {
+      if (request.method === 'eth_call' && request.params[1]?.blockHash === `0x${'13'.repeat(32)}` && request.params[0].data.slice(10) === id) {
+        latestChecks++;
+        return fundedReturn;
+      }
+      return previous(request);
+    };
+
+    hub.deliverDelayed();
+    // Wait until seller finishes draining the delivered wrap.
+    await until(() => latestChecks > 0 && seller.snapshot.phase === 'ready');
+    assert.equal(seller.snapshot.sessions[0].state, 'offered', 'funded latest-block observation must veto remote reject');
+    assert.equal(seller.snapshot.trades[0].peerAcceptance, 'seller-verified', 'funded trade must not be marked withdrawn');
+
+    // Confirm no D1 tombstone was written on seller.
+    const profileId = seller.snapshot.profileId;
+    await seller.command({ type: 'profile.lock' });
+    const vault = new EncryptedVaultService(seller.store, crypto, { lifecycle: false });
+    try {
+      const opened = await vault.unlock(profileId, PASS);
+      assert.ok(opened.ok);
+      const ledger = new CandidatePeerReplayLedger(vault, opened.value);
+      try {
+        const status = await ledger.status(id, String(chain.now), trade.acceptBeforeSeconds);
+        assert.ok(status.ok && status.value.tombstoned === false, 'vetoed remote reject must never tombstone funded terms');
+      } finally { ledger.dispose(); }
+    } finally { vault.dispose(); }
+  }
+
+  // Case 2: refresh on finalized funded escrow calls recordFundingObservation so the latch vetoes later remote reject even if latest RPC later reads absent.
+  {
+    const w = await world(t), { seller, buyer, chain, hub } = w, id = await negotiate(w, { complete: false });
+    const trade = seller.snapshot.trades[0];
+    const buyerSession = await select(buyer);
+    hub.delayNext();
+    await buyer.command(end(buyerSession, 'session.reject'));
+
+    const word = value => BigInt(value).toString(16).padStart(64, '0');
+    chain.escrows.set(id, '0x' + [trade.seller, trade.escrowExpirySeconds, 1, trade.buyer, 0, trade.amountBaseUnits].map(word).join(''));
+    await seller.command({ type: 'refresh' });
+    assert.equal(seller.snapshot.trades[0].chainState, 'funded');
+
+    // Clear mock escrow so only the latched recordFundingObservation can veto the delayed remote reject.
+    chain.escrows.delete(id);
+    hub.deliverDelayed();
+    // Send a barrier message (buyer re-take) or wait a tick for drain to finish cleanly.
+    await new Promise(resolve => setTimeout(resolve, 60));
+    await until(() => seller.snapshot.phase === 'ready');
+    assert.equal(seller.snapshot.sessions[0].state, 'offered', 'latched funding observation must veto remote reject');
+    assert.equal(seller.snapshot.trades[0].peerAcceptance, 'seller-verified');
+  }
+});
+
+test('duet-89d1755c1f: chain-31337 localnet allows idle blocks up to 24h and maps stale-block beyond that to STALE_BLOCK', async t => {
+  const w = await world(t), { seller, chain } = w;
+  // 30 minutes without a block (> 900s non-local default, < 86400s localnet bound) still completes negotiation.
+  chain.lag = 1800;
+  const tradeId = await negotiate(w, { complete: true });
+  assert.ok(tradeId);
+
+  // Over 24 hours without a block fails closed with explicit STALE_BLOCK code.
+  const w2 = await world(t);
+  await taken(w2);
+  const sellerSession = await select(w2.seller);
+  await w2.seller.command({ type: 'review.prepare', action: 'offer', sessionId: sellerSession.id, fiatMinorUnits: '1000', fiatScale: 2, paymentInstructions: 'Synthetic' });
+  w2.chain.lag = 86_401;
+  const stale = await w2.seller.command(confirmManualRisk(w2.seller.snapshot.review, 'seller'), false);
+  assert.equal(stale.code, 'STALE_BLOCK');
 });

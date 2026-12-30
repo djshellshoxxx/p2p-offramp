@@ -749,6 +749,10 @@ async function main() {
       const fundedAtFinalized = await tradeAt('finalized');
       assert.equal(fundedAtFinalized.state, 'funded'); assert.equal(tradeMatchesTerms(fundedAtFinalized, terms), true);
       assert.equal(BigInt(await rpc('eth_getTransactionCount', [seller, 'latest'])), nonceBefore + 1n);
+      // The consumed nonce belongs to the named block, whatever the node's latest block is.
+      const consumedAt = block => createEip1193ChainReader({ request, escrow }).transactionCount(seller, { blockHash: block.hash }, new AbortController().signal);
+      assert.equal(val(await consumedAt(beforeHead), 'nonce before the fund'), nonceBefore.toString());
+      assert.equal(val(await consumedAt(fundedHead), 'nonce after the fund'), (nonceBefore + 1n).toString());
       assert.equal(BigInt(await rpc('eth_getBalance', [escrow, 'latest'])), escrowBalanceBefore + BigInt(terms.amountBaseUnits));
       assert.equal(client.journal.isTerminalVerified(prepared.intentId), true);
       const intentIds = sortedIds(val(await client.journal.list(), 'rollback original journal'));
@@ -775,6 +779,8 @@ async function main() {
       assert.equal(await rpc('eth_getTransactionByHash', [sent.hash]), null);
       assert.equal((await tradeAt('latest')).state, 'absent'); assert.equal((await tradeAt('finalized')).state, 'absent');
       assert.equal(BigInt(await rpc('eth_getTransactionCount', [seller, 'latest'])), nonceBefore, 'the canonical account nonce rolled back');
+      const orphaned = await consumedAt(fundedHead);
+      assert.deepEqual([orphaned.ok, orphaned.error?.code], [false, 'UNAVAILABLE'], 'a block that left the chain gives no nonce evidence and no tag fallback');
       assert.equal(BigInt(await rpc('eth_getTransactionCount', [seller, 'pending'])), nonceBefore, 'no wallet resend waits in the pool');
       assert.equal(BigInt(await rpc('eth_getBalance', [escrow, 'latest'])), escrowBalanceBefore);
       assert.equal(await rpc('eth_getCode', [escrow, 'latest']), runtimeBefore, 'the BasicEscrow deployment survives the funding rollback');

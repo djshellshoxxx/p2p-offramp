@@ -1,6 +1,10 @@
 import { encodePassphrase, MAX_BACKUP_BYTES, parseIntentId } from '../../../../packages/schemas/index.ts';
 import type { LocalnetCommand, ManualRiskAcknowledgement } from './protocol.ts';
 
+export const AD_PUBLISH_AMOUNT_MAX_DIGITS = 38;
+const AD_KEY_PATTERN = /^[0-9a-f]{64}:p2p-offramp:v1:[0-9a-f]{64}$/;
+const MAX_EVIDENCE_JSON_CHARS = 65_536;
+
 export class LocalnetFailure extends Error {
   readonly code: string;
   constructor(code: string) { super(code); this.name = 'LocalnetFailure'; this.code = code; }
@@ -77,13 +81,19 @@ export function parseLocalnetCommand(input: unknown): LocalnetCommand {
     return { type, bytes: Uint8Array.from(raw.bytes), sourcePassphrase: string(raw.sourcePassphrase, 1024), destinationPassphrase: string(raw.destinationPassphrase, 1024) };
   }
   if (type === 'ad.publish') {
-    const raw = fields(input, ['type', 'assetId', 'amountBaseUnits', 'currency']);
-    return { type, assetId: string(raw.assetId, 128), amountBaseUnits: string(raw.amountBaseUnits, 38, /^[1-9][0-9]*$/), currency: string(raw.currency, 3, /^[A-Z]{3}$/) };
+    const raw = fields(input, ['type', 'assetId', 'amountBaseUnits', 'currency'], ['sourceAdKey']);
+    return {
+      type,
+      assetId: string(raw.assetId, 128),
+      amountBaseUnits: string(raw.amountBaseUnits, AD_PUBLISH_AMOUNT_MAX_DIGITS, /^[1-9][0-9]*$/),
+      currency: string(raw.currency, 3, /^[A-Z]{3}$/),
+      ...(raw.sourceAdKey === undefined ? {} : { sourceAdKey: string(raw.sourceAdKey, 180, AD_KEY_PATTERN) }),
+    };
   }
   if (type === 'ad.take') return { type, adKey: string(fields(input, ['type', 'adKey']).adKey, 180) };
   if (type === 'ad.withdraw') {
     const raw = fields(input, ['type', 'adKey', 'eventId']);
-    return { type, adKey: string(raw.adKey, 180, /^[0-9a-f]{64}:p2p-offramp:v1:[0-9a-f]{64}$/),
+    return { type, adKey: string(raw.adKey, 180, AD_KEY_PATTERN),
       eventId: string(raw.eventId, 64, /^[0-9a-f]{64}$/) };
   }
   if (type === 'session.select') return { type, sessionId: string(fields(input, ['type', 'sessionId']).sessionId, 300) };
@@ -92,7 +102,11 @@ export function parseLocalnetCommand(input: unknown): LocalnetCommand {
     return { type, sessionId: string(raw.sessionId, 300), endId: string(raw.endId, 32, /^[0-9a-f]{32}$/),
       tradeId: type === 'session.cancel' && raw.tradeId === null ? null : string(raw.tradeId, 64, /^[0-9a-f]{64}$/) };
   }
-  if (type === 'receipt.check') {
+  if (type === 'delivery.retry') {
+    const raw = fields(input, ['type', 'sessionId', 'rumorId']);
+    return { type, sessionId: string(raw.sessionId, 300), rumorId: string(raw.rumorId, 64, /^[0-9a-f]{64}$/) };
+  }
+  if (type === 'receipt.check' || type === 'withdrawal.check') {
     const raw = fields(input, ['type', 'tradeId', 'hash']);
     return { type, tradeId: string(raw.tradeId, 64, /^[0-9a-f]{64}$/), hash: string(raw.hash, 66, /^0x[0-9a-f]{64}$/) };
   }
@@ -103,6 +117,11 @@ export function parseLocalnetCommand(input: unknown): LocalnetCommand {
     return { type, intentId, tradeId: string(raw.tradeId, 64, /^[0-9a-f]{64}$/), hash: string(raw.hash, 66, /^0x[0-9a-f]{64}$/) };
   }
   if (type === 'trade.resume' || type === 'payment.check') return { type, tradeId: string(fields(input, ['type', 'tradeId']).tradeId, 64, /^[0-9a-f]{64}$/) };
+  if (type === 'trade.archive') {
+    const raw = fields(input, ['type', 'tradeId', 'confirmed']);
+    if (raw.confirmed !== true) return fail();
+    return { type, tradeId: string(raw.tradeId, 64, /^[0-9a-f]{64}$/), confirmed: true };
+  }
   if (type === 'review.confirm') {
     const raw = fields(input, ['type', 'reviewId'], ['manualRisk']);
     return { type, reviewId: string(raw.reviewId, 32, /^[0-9a-f]{32}$/),
@@ -111,6 +130,18 @@ export function parseLocalnetCommand(input: unknown): LocalnetCommand {
   if (type === 'chat.send') {
     const raw = fields(input, ['type', 'tradeId', 'text']);
     return { type, tradeId: string(raw.tradeId, 64, /^[0-9a-f]{64}$/), text: string(raw.text, 4096) };
+  }
+  if (type === 'chat.retry') {
+    const raw = fields(input, ['type', 'tradeId', 'messageId']);
+    return { type, tradeId: string(raw.tradeId, 64, /^[0-9a-f]{64}$/), messageId: string(raw.messageId, 32, /^[0-9a-f]{32}$/) };
+  }
+  if (type === 'evidence.save') {
+    const raw = fields(input, ['type', 'tradeId', 'stateJson']);
+    return { type, tradeId: string(raw.tradeId, 64, /^[0-9a-f]{64}$/), stateJson: string(raw.stateJson, MAX_EVIDENCE_JSON_CHARS) };
+  }
+  if (type === 'evidence.clear') {
+    const raw = fields(input, ['type', 'tradeId']);
+    return { type, tradeId: string(raw.tradeId, 64, /^[0-9a-f]{64}$/) };
   }
   if (type === 'review.prepare') {
     const action = Object.getOwnPropertyDescriptor(input, 'action')?.value as unknown;
@@ -122,6 +153,10 @@ export function parseLocalnetCommand(input: unknown): LocalnetCommand {
         ...(raw.escrowForSeconds === undefined ? {} : { escrowForSeconds: integer(raw.escrowForSeconds, 2100, 604800) }) };
     }
     if (action === 'accept') return { type, action, sessionId: string(fields(input, ['type', 'action', 'sessionId']).sessionId, 300) };
+    if (action === 'withdraw') {
+      const raw = fields(input, ['type', 'action', 'tradeId']);
+      return { type, action, tradeId: string(raw.tradeId, 64, /^[0-9a-f]{64}$/) };
+    }
     if (action === 'approve' || action === 'fund' || action === 'release' || action === 'refund') {
       const raw = fields(input, ['type', 'action', 'tradeId'], ['fiatReceiptConfirmed']);
       if (raw.fiatReceiptConfirmed !== undefined && typeof raw.fiatReceiptConfirmed !== 'boolean') return fail();
