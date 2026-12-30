@@ -191,3 +191,205 @@ test('a file swapped for a symlink after metadata inspection is never hashed', a
     await assert.rejects(digestFiles(root, ['file'])); assert.equal(calls, 2);
   } finally { fsPromises.lstat = original; syncBuiltinESMExports(); }
 });
+
+test('validatePortPolicy and cleanLabEnvironment reject malformed shapes, prototype inheritance, getters, NUL bytes, and extra ports', () => {
+  for (const bad of [null, undefined, [], 'str', 42, {}]) {
+    assert.throws(() => validatePortPolicy(bad), err => err.code === 'PORT_EXPOSURE');
+  }
+  const base = { forwardPorts: [3000], portsAttributes: { '3000': { label: 'preview' } }, otherPortsAttributes: { onAutoForward: 'ignore' } };
+  assert.doesNotThrow(() => validatePortPolicy(base));
+  assert.throws(() => validatePortPolicy({ ...base, portsAttributes: { '3000': {}, '8545': { visibility: 'public' } } }), err => err.code === 'PORT_EXPOSURE');
+  const spoofForward = Object.assign([8545], { toJSON() { return [3000]; } });
+  assert.throws(() => validatePortPolicy({ ...base, forwardPorts: spoofForward }), err => err.code === 'PORT_EXPOSURE');
+  const inheritedVis = Object.create({ visibility: 'public' });
+  assert.throws(() => validatePortPolicy({ ...base, portsAttributes: { '3000': inheritedVis } }), err => err.code === 'PORT_EXPOSURE');
+
+  const proto = Object.prototype;
+  let getterHits = 0;
+  try {
+    Object.defineProperty(proto, 'FOUNDRY_BIN', { configurable: true, writable: true, value: '/evil/bin' });
+    Object.defineProperty(proto, '3000', { configurable: true, writable: true, value: {} });
+    Object.defineProperty(proto, 'otherPortsAttributes', { configurable: true, writable: true, value: { onAutoForward: 'ignore' } });
+
+    assert.throws(() => validatePortPolicy({ forwardPorts: [3000], portsAttributes: {} }), err => err.code === 'PORT_EXPOSURE');
+    const getterEnv = { PATH: '/bin', HOME: '/tmp/home\0evil', FOUNDRY_SOLC: '' };
+    Object.defineProperty(getterEnv, 'TMPDIR', { enumerable: true, get() { getterHits++; return '/tmp/getter'; } });
+    const cleaned = cleanLabEnvironment(getterEnv);
+    assert.deepEqual(cleaned, { PATH: '/bin', FOUNDRY_OFFLINE: 'true' });
+    assert.equal(getterHits, 0);
+  } finally {
+    delete proto.FOUNDRY_BIN;
+    delete proto['3000'];
+    delete proto.otherPortsAttributes;
+  }
+});
+
+test('digestFiles rejects dot segments, duplicate paths, symlink roots, and non-array path lists', async t => {
+  const temp = await mkdtemp(join(tmpdir(), 'p2p-lab-paths-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const root = join(temp, 'root');
+  await mkdir(join(root, 'a'), { recursive: true });
+  await writeFile(join(root, 'a/file'), 'ok');
+  const symRoot = join(temp, 'sym-root');
+  await symlink(root, symRoot);
+
+  await assert.rejects(digestFiles(root, ['./a/file']), err => err.code === 'LAB_PATH_INVALID');
+  await assert.rejects(digestFiles(root, ['a/./file']), err => err.code === 'LAB_PATH_INVALID');
+  await assert.rejects(digestFiles(root, ['a/file', 'a/file']), err => err.code === 'LAB_PATH_INVALID');
+  await assert.rejects(digestFiles(symRoot, ['a/file']), err => err.code === 'LAB_PATH_INVALID');
+  await assert.rejects(digestFiles(root, 'a/file'), err => err.code === 'LAB_PATH_INVALID');
+});
+
+test('runLabCommand validates bounds, command/args/NUL bytes, Proxy signals, and detaches args', async () => {
+  const opts = { root: process.cwd(), env: cleanLabEnvironment(process.env) };
+  for (const bad of [{ maxBytes: NaN }, { maxBytes: 0 }, { maxBytes: -1 }, { timeoutMs: NaN }, { timeoutMs: 0 }, { timeoutMs: -5 }]) {
+    await assert.rejects(runLabCommand(process.execPath, ['-e', ''], { ...opts, ...bad }), /LAB_COMMAND_FAILED/);
+  }
+  await assert.rejects(runLabCommand('', [], opts), /LAB_COMMAND_FAILED/);
+  await assert.rejects(runLabCommand(process.execPath, ['ok\0bad'], opts), /LAB_COMMAND_FAILED/);
+  const realController = new AbortController();
+  const proxySignal = new Proxy(realController.signal, {});
+  await assert.rejects(runLabCommand(process.execPath, ['-e', ''], { ...opts, signal: proxySignal }), /LAB_COMMAND_FAILED/);
+
+  const args = ['-e', 'process.stdout.write("hi")'];
+  const pending = runLabCommand(process.execPath, args, opts);
+  args.push('--mutated-after-call');
+  const res = await pending;
+  assert.deepEqual(res.command, [process.execPath, '-e', 'process.stdout.write("hi")']);
+  assert.equal(Object.isFrozen(res), true);
+});
+
+test('runLab deeply freezes LAB_COMMANDS, rejects symlink output escapes, and CLI rejects trailing args', async t => {
+  for (const list of Object.values(LAB_COMMANDS)) {
+    assert.equal(Object.isFrozen(list), true);
+    for (const [cmd, args] of list) {
+      assert.equal(typeof cmd, 'string');
+      assert.equal(Object.isFrozen(args), true);
+    }
+    for (const tuple of list) assert.equal(Object.isFrozen(tuple), true);
+  }
+
+  const temp = await mkdtemp(join(tmpdir(), 'p2p-lab-out-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const root = join(temp, 'root');
+  const outside = join(temp, 'outside');
+  await mkdir(root);
+  await mkdir(outside);
+  const symOut = join(root, 'dist-lab');
+  await symlink(outside, symOut);
+  await assert.rejects(
+    runLab({ root, mode: 'foundation', output: symOut, env: {}, createRecipe: async () => STUB_RECIPE, runCommand: stubCommand() }),
+    err => err.code === 'LAB_PATH_INVALID',
+  );
+  await assert.rejects(
+    runLab({ root, mode: 'foundation', output: join(symOut, 'nested'), env: {}, createRecipe: async () => STUB_RECIPE, runCommand: stubCommand() }),
+    err => err.code === 'LAB_PATH_INVALID',
+  );
+  assert.deepEqual(await readdir(outside), []);
+
+  const cli = await runLabCommand(process.execPath, [join(process.cwd(), 'scripts/lab/run.mjs'), 'foundation', '--extra'], { root: process.cwd(), env: cleanLabEnvironment(process.env) });
+  assert.equal(cli.exitCode, 1);
+  assert.match(cli.log.toString('utf8'), /LAB_UNSUPPORTED/);
+});
+
+test('lab hardening blocks H1-H7 and M1-M3 symlink escapes, TOCTOU swaps, Proxy/getter/env leaks, and forged AbortSignals', async t => {
+  // H5, M3, L3, L5: otherPortsAttributes extra visibility, Proxy objects, non-enumerable own keys, Object.prototype setter
+  const basePolicy = { forwardPorts: [3000], portsAttributes: { '3000': { label: 'preview' } }, otherPortsAttributes: { onAutoForward: 'ignore' } };
+  assert.throws(() => validatePortPolicy({ ...basePolicy, otherPortsAttributes: { onAutoForward: 'ignore', visibility: 'public' } }), err => err.code === 'PORT_EXPOSURE');
+  assert.throws(() => validatePortPolicy(new Proxy(basePolicy, {})), err => err.code === 'PORT_EXPOSURE');
+  assert.throws(() => validatePortPolicy({ ...basePolicy, forwardPorts: new Proxy([3000], {}) }), err => err.code === 'PORT_EXPOSURE');
+  const nonEnumPorts = {};
+  Object.defineProperty(nonEnumPorts, '3000', { enumerable: false, value: {} });
+  assert.throws(() => validatePortPolicy({ ...basePolicy, portsAttributes: nonEnumPorts }), err => err.code === 'PORT_EXPOSURE');
+  assert.deepEqual(cleanLabEnvironment(new Proxy({ PATH: '/evil' }, {})), { FOUNDRY_OFFLINE: 'true' });
+
+  // H3, L1, L4: trailing slash/dot symlink root rejected; valid '..foo' filename accepted; Proxy/getter paths rejected
+  const temp = await mkdtemp(join(tmpdir(), 'p2p-lab-audit-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const root = join(temp, 'root');
+  const outside = join(temp, 'outside');
+  await mkdir(root);
+  await mkdir(join(outside, 'nested'), { recursive: true });
+  await writeFile(join(root, '..ok'), 'dotdot-file');
+  const symRoot = join(temp, 'sym-root');
+  await symlink(root, symRoot);
+  assert.match(await digestFiles(root, ['..ok']), /^[0-9a-f]{64}$/);
+  await assert.rejects(digestFiles(`${symRoot}/`, ['..ok']), err => err.code === 'LAB_PATH_INVALID');
+  await assert.rejects(digestFiles(`${symRoot}/.`, ['..ok']), err => err.code === 'LAB_PATH_INVALID');
+  await assert.rejects(digestFiles(root, new Proxy(['..ok'], {})), err => err.code === 'LAB_PATH_INVALID');
+
+  // H1: '..sym' inside-root symlink escape & outside-root ancestor symlink escape rejected; multi-segment new outside dir allowed
+  await symlink(outside, join(root, '..sym'));
+  await assert.rejects(
+    runLab({ root, mode: 'foundation', output: join(root, '..sym/nested'), env: {}, createRecipe: async () => STUB_RECIPE, runCommand: stubCommand() }),
+    err => err.code === 'LAB_PATH_INVALID',
+  );
+  const outSym = join(temp, 'out-sym');
+  await symlink(outside, outSym);
+  await assert.rejects(
+    runLab({ root, mode: 'foundation', output: join(outSym, 'nested'), env: {}, createRecipe: async () => STUB_RECIPE, runCommand: stubCommand() }),
+    err => err.code === 'LAB_PATH_INVALID',
+  );
+  await assert.rejects(
+    runLab({ root, mode: 'foundation', output: join(outSym, 'nested/newchild'), env: {}, createRecipe: async () => STUB_RECIPE, runCommand: stubCommand() }),
+    err => err.code === 'LAB_PATH_INVALID',
+  );
+  assert.deepEqual(await readdir(join(outside, 'nested')), []);
+  const multiOut = join(temp, 'newA/newB');
+  const multiRes = await runLab({ root, mode: 'foundation', output: multiOut, env: {}, createRecipe: async () => STUB_RECIPE, runCommand: stubCommand() });
+  assert.equal(multiRes.passed, 5);
+
+  // H2: TOCTOU output swap during createRecipe must fail LAB_PATH_INVALID without writing into outside
+  const swapOut = join(root, 'swap-out');
+  await assert.rejects(
+    runLab({
+      root, mode: 'foundation', output: swapOut, env: {},
+      createRecipe: async () => {
+        await rm(swapOut, { recursive: true, force: true });
+        await symlink(outside, swapOut);
+        return STUB_RECIPE;
+      },
+      runCommand: stubCommand(),
+    }),
+    err => err.code === 'LAB_PATH_INVALID',
+  );
+  assert.deepEqual((await readdir(outside)).filter(name => name.startsWith('foundation-')), []);
+
+  // H6 & M2: runLabCommand rejects omitted/bad env, blocks Object.prototype env leak, rejects forged AbortSignal and getter options
+  await assert.rejects(runLabCommand(process.execPath, ['-e', ''], { root: process.cwd() }), err => err.code === 'LAB_COMMAND_FAILED');
+  await assert.rejects(runLabCommand(process.execPath, ['-e', ''], { root: process.cwd(), env: { A: 'x\0y' } }), err => err.code === 'LAB_COMMAND_FAILED');
+  await assert.rejects(runLabCommand(process.execPath, ['-e', ''], { root: process.cwd(), env: {}, signal: Object.create(AbortSignal.prototype) }), err => err.code === 'LAB_COMMAND_FAILED');
+  const fakeSig = Object.create(AbortSignal.prototype, {
+    aborted: { value: false, enumerable: true },
+    addEventListener: { value() {}, enumerable: true },
+    removeEventListener: { value() {}, enumerable: true },
+  });
+  await assert.rejects(runLabCommand(process.execPath, ['-e', ''], { root: process.cwd(), env: {}, signal: fakeSig }), err => err.code === 'LAB_COMMAND_FAILED');
+  const getterOpts = { env: {} };
+  Object.defineProperty(getterOpts, 'root', { enumerable: true, get() { throw new Error('raw_boom'); } });
+  await assert.rejects(runLabCommand(process.execPath, ['-e', ''], getterOpts), err => err.code === 'LAB_COMMAND_FAILED');
+
+  const proto = Object.prototype;
+  try {
+    Object.defineProperty(proto, 'LAB_PROTO_LEAK', { configurable: true, enumerable: true, writable: true, value: 'LEAKED' });
+    const envCheck = await runLabCommand(process.execPath, ['-e', 'process.stdout.write(process.env.LAB_PROTO_LEAK ?? "CLEAN")'], { root: process.cwd(), env: { PATH: process.env.PATH ?? '' } });
+    assert.equal(envCheck.log.toString('utf8'), 'CLEAN');
+
+    // H7: polluted Object.prototype.runCommand / createRecipe must NOT hijack runLab
+    Object.defineProperty(proto, 'runCommand', { configurable: true, enumerable: true, writable: true, value: () => { throw new Error('HIJACKED'); } });
+    Object.defineProperty(proto, 'createRecipe', { configurable: true, enumerable: true, writable: true, value: () => { throw new Error('HIJACKED'); } });
+    const cancelled = new AbortController();
+    cancelled.abort();
+    await assert.rejects(
+      runLab({ root, mode: 'foundation', output: join(temp, 'clean-out'), env: {}, signal: cancelled.signal, createRecipe: async () => STUB_RECIPE }),
+      err => err.code === 'LAB_CANCELLED',
+    );
+    const getterRunOpts = { root, mode: 'foundation' };
+    Object.defineProperty(getterRunOpts, 'output', { enumerable: true, get() { throw new Error('raw_getter'); } });
+    await assert.rejects(runLab(getterRunOpts), err => err.code === 'LAB_UNSUPPORTED');
+  } finally {
+    delete proto.LAB_PROTO_LEAK;
+    delete proto.runCommand;
+    delete proto.createRecipe;
+  }
+});
