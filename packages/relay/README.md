@@ -17,18 +17,20 @@ and remote evidence remain at their original specification/handoff paths.
 
 ## Canonical pool: stored history and subscription end
 
-Both rules live in `createRelayPool` (`src/pool.ts`) and are covered by `pool-history-replay.test.mjs` and
-`pool-subscription-closed.test.mjs`.
+Both rules live in `createRelayPool` (`src/pool.ts`) and are covered by `pool-history-replay.test.mjs`,
+`pool-stored-history.test.mjs` and `pool-subscription-closed.test.mjs`.
 
 **Stored-history allowance.** A relay replays stored events right after `REQ`, faster than the per-relay token bucket
 (burst 20, 120 per minute), so the bucket alone delivered only about 20 of a 50-event replay. Each subscription now has a
 pre-EOSE allowance on each relay: the sum of its normalized filter limits, at most `POOL_LIMITS.maxFilterLimit` (100).
-Frames that arrive over the bucket are inspected only while a subscription is still before EOSE, and are delivered while
-that subscription has allowance left, so the pre-EOSE total is bounded by the sum of the live subscriptions' limits.
+A frame that arrives over the bucket is inspected only if its opening names a subscription that is still before EOSE, is
+charged to that subscription alone, and is delivered while that subscription has allowance left, so the pre-EOSE total is bounded by the sum of the live subscriptions' limits.
 
 - Duplicates (same subscription and event id) never consume the allowance and still do no signature work.
 - A bounded inspection budget (twice the allowance per subscription) caps how many over-bucket frames are parsed, so a
-  flood cannot turn the allowance into unbounded parse work.
+  flood cannot turn the allowance into unbounded parse work. When it is spent, one more inspection stays reserved for that
+  subscription's `EOSE`, so the end of its stored history is not lost behind duplicates. It is used once and never renewed
+  on that connection.
 - After EOSE, beyond the subscription limit, or for any frame that is not stored history of a live subscription, the
   existing bucket, overload ban (three consecutive overloaded 10 s windows) and penalties apply unchanged. Shed frames
   are not penalized and over-bucket frames still count toward the overload windows.

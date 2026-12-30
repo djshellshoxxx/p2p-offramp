@@ -14,7 +14,8 @@
  *
  * Stored history: a relay replays stored events right after REQ, faster than the steady per-relay bucket. Each
  * subscription therefore has a pre-EOSE allowance (its normalized filter limits, at most maxFilterLimit) that admits
- * over-bucket frames until EOSE. Duplicates never consume it, a bounded inspection budget caps the parse work, and after
+ * over-bucket frames until EOSE. Duplicates never consume it, a bounded inspection budget (plus one look reserved for the
+ * EOSE itself) caps the parse work, and after
  * EOSE or beyond the limit the bucket, overload ban and penalties apply unchanged.
  * A subscription the pool (event cap) or the relay (CLOSED) ends is reported once through the optional `onClosed`
  * handler with a fixed reason; the pool never resubscribes by itself and never forwards relay-supplied text.
@@ -104,12 +105,12 @@ export interface RelayPool {
 }
 
 interface Sub { readonly id: string; readonly filters: readonly RelayFilter[]; readonly handlers: SubscriptionHandlers; readonly history: number; }
-/** Remaining pre-EOSE stored-history budget of one subscription on one relay. */
-interface History { events: number; frames: number; }
+/** Remaining pre-EOSE stored-history budget of one subscription on one relay. `eose` is one inspection kept for its EOSE alone. */
+interface History { events: number; frames: number; eose: boolean; }
 /** Over-bucket frames inspected per allowed history event, so duplicates cannot hide an unbounded parse load. */
 const HISTORY_FRAME_FACTOR = 2;
 /** The subscription an EVENT or EOSE frame names, read from its opening bytes so an over-bucket frame is attributed without parsing it. */
-const HISTORY_FRAME_HEAD = /^[ \t\r\n]*\[[ \t\r\n]*"(?:EVENT|EOSE)"[ \t\r\n]*,[ \t\r\n]*"([^"\\]{1,64})"/;
+const HISTORY_FRAME_HEAD = /^[ \t\r\n]*\[[ \t\r\n]*"(EVENT|EOSE)"[ \t\r\n]*,[ \t\r\n]*"([^"\\]{1,64})"/;
 interface RelayRec {
   readonly cfg: RelayConfig; state: RelayState; reason: string | null; failures: number; penalty: number;
   socket: RelaySocketLike | null; scope: TransportScope | null; timer: ReturnType<typeof setTimeout> | undefined; openedAt: number;
@@ -211,14 +212,17 @@ export function createRelayPool(options: PoolOptions): RelayPool {
   }
   /** Spends one over-bucket inspection slot of the pending subscription this frame names; one subscription never spends another's. */
   function chargeHistory(r: RelayRec, data: string): boolean {
-    const history = r.history.get(HISTORY_FRAME_HEAD.exec(data)?.[1] ?? '');
-    if (history === undefined || history.frames <= 0) return false;
-    history.frames--; return true;
+    const head = HISTORY_FRAME_HEAD.exec(data), history = r.history.get(head?.[2] ?? '');
+    if (history === undefined) return false;
+    if (history.frames > 0) { history.frames--; return true; }
+    // Events may spend the whole budget. The end of the replay still gets one look, or the owner would wait for it forever.
+    if (head?.[1] !== 'EOSE' || !history.eose) return false;
+    history.eose = false; return true;
   }
   /** Registers a subscription's REQ on this relay: event counter, closed-state and the pre-EOSE history budget. */
   function armSub(r: RelayRec, sub: Sub): void {
     r.counts.set(sub.id, 0);
-    r.history.set(sub.id, { events: sub.history, frames: sub.history * HISTORY_FRAME_FACTOR });
+    r.history.set(sub.id, { events: sub.history, frames: sub.history * HISTORY_FRAME_FACTOR, eose: true });
   }
   /** The pool or the relay ended one subscription on this relay: it stays ended until the owner decides; the owner is told once. */
   function endSub(r: RelayRec, sub: Sub, reason: SubscriptionClosedReason): void {
