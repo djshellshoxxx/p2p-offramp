@@ -19,6 +19,11 @@ import { WATCH_ONLY_COMMANDS } from './protocol.ts';
 
 const RECORD_FORMAT = 'p2p-offramp/solana-local-recovery/v1';
 const MAX_TRADES = 8, REVIEW_MS = 30000, IDLE_MS = 300000;
+/**
+ * Records saved under another local configuration are read-only and cannot be archived, so they never take one of the
+ * MAX_TRADES slots. This bound keeps the store finite: once reached, new records are refused, but unlock never is.
+ */
+const MAX_READ_ONLY_RECORDS = 32;
 const hex = (bytes: Uint8Array): string => Array.from(bytes, x => x.toString(16).padStart(2, '0')).join('');
 const randomId = () => hex(crypto.getRandomValues(new Uint8Array(16)));
 // Older clients persisted signed cancellations. Their signatures can still land and require reconciliation.
@@ -318,15 +323,22 @@ export class SolanaRecoveryController {
       this.#drop(); throw error;
     }
   }
-  #inventory(): readonly { readonly identity: string; readonly reservations: readonly string[] }[] {
-    return [...[...this.#trades.values()].map(trade => ({ identity: bindingId(trade.binding),
+  #inventory(): readonly { readonly identity: string; readonly readOnly: boolean; readonly reservations: readonly string[] }[] {
+    return [...[...this.#trades.values()].map(trade => ({ identity: bindingId(trade.binding), readOnly: trade.bindingStatus === 'configuration-mismatch',
       reservations: reservations(trade.document.terms, trade.bound?.escrow.address ?? trade.document.escrow.address) })),
-    ...[...this.#proposals.values()].map(proposal => ({ identity: bindingId(proposal.value.binding),
+    ...[...this.#proposals.values()].map(proposal => ({ identity: bindingId(proposal.value.binding), readOnly: proposal.bindingStatus === 'configuration-mismatch',
       reservations: reservations(proposal.value.proposal.terms, proposal.bound?.escrow.address ?? null) }))];
   }
+  /** One binding counts once. It is read-only only while no record of it matches the active configuration. */
+  #usage(inventory = this.#inventory()): { readonly identities: ReadonlySet<string>; readonly active: number; readonly readOnly: number } {
+    const identities = new Set(inventory.map(item => item.identity));
+    const active = new Set(inventory.filter(item => !item.readOnly).map(item => item.identity)).size;
+    return { identities, active, readOnly: identities.size - active };
+  }
   #capacity(binding: TradeBinding): void {
-    const identities = new Set(this.#inventory().map(item => item.identity));
-    if (!identities.has(bindingId(binding)) && identities.size >= MAX_TRADES) fail('LIMIT_EXCEEDED');
+    const usage = this.#usage();
+    if (!usage.identities.has(bindingId(binding)) &&
+        (usage.active >= MAX_TRADES || usage.readOnly >= MAX_READ_ONLY_RECORDS)) fail('LIMIT_EXCEEDED');
   }
   #retainedProposal(record: PrivateRecordV1, data: SolanaFundingProposalRecord): Proposal {
     const config = this.#config, network = config.network, deployment = network.deployments[0]!, pins = data.configuration;
@@ -387,6 +399,7 @@ export class SolanaRecoveryController {
     for (const item of inventory) for (const key of item.reservations) {
       const identities = groups.get(key) ?? new Set<string>(); identities.add(item.identity); groups.set(key, identities);
     }
+    const usage = this.#usage(inventory);
     const recovered = new Set(open ? [...this.#trades.values()].map(trade => bindingId(trade.binding)) : []);
     const proposals: SolanaFundingProposalView[] = open ? [...this.#proposals.values()].map(proposal => {
       const data = proposal.value, escrow = proposal.bound?.escrow.address ?? null;
@@ -416,7 +429,8 @@ export class SolanaRecoveryController {
       ...(this.#restoreUncertain ? { restoreUncertain: true as const } : {}),
       profileId: open ? this.#session!.profileId : null, wallet: open && wallet ? { address: wallet.address, tradeId: wallet.tradeId } : null,
       migrationReview: migration?.public ?? null,
-      trades, proposals, tradeCapacity: { used: new Set(inventory.map(item => item.identity)).size, limit: MAX_TRADES }, review: open ? this.#review?.public ?? null : null, error: this.#error };
+      trades, proposals, tradeCapacity: { used: usage.identities.size, limit: MAX_TRADES },
+      ...(usage.readOnly ? { readOnlyRecords: { used: usage.readOnly, limit: MAX_READ_ONLY_RECORDS } } : {}), review: open ? this.#review?.public ?? null : null, error: this.#error };
   }
   #compatibleDocument(document: SolanaRecoveryDocument): boolean {
     const network = this.#config.network, deployment = network.deployments[0]!;

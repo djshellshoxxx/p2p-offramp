@@ -86,6 +86,9 @@ const JOURNAL_FULL_V1 = `This trade's transaction journal holds the v1 maximum o
   'record that has no stored signature to make room, but only if one qualifies. Details: packages/chain-solana/docs/retention.md.';
 const JOURNAL_FULL_V2 = `This trade's transaction journal holds the maximum of ${JOURNAL_RECORD_LIMIT} records and none of them can be retired, so no new transaction can be prepared for it. ` +
   'Nothing was sent. Keep your encrypted backup and public recovery file, and read packages/chain-solana/docs/retention.md.';
+/** Slots taken by trades and proposals this configuration can use. Read-only records are counted on their own. */
+const slotsUsed = (snapshot: Pick<SolanaSnapshot, 'tradeCapacity' | 'readOnlyRecords'>): number =>
+  snapshot.tradeCapacity.used - (snapshot.readOnlyRecords?.used ?? 0);
 function limitCopy(failed: FailedCommand, snapshot: SolanaSnapshot | null): FailureCopy {
   const subject = failed?.target === undefined ? undefined : snapshot?.trades.find(t => t.id === failed.target) ?? snapshot?.proposals.find(p => p.id === failed.target);
   if ((failed?.type === 'review.prepare' || failed?.type === 'funding.prepare') && subject?.journalVersion && subject.intents.length >= JOURNAL_RECORD_LIMIT)
@@ -93,8 +96,12 @@ function limitCopy(failed: FailedCommand, snapshot: SolanaSnapshot | null): Fail
   const trade = snapshot?.trades.find(t => t.id === failed?.target);
   if (failed?.type === 'review.prepare' && failed.action === 'payout' && trade?.rentTopUpLamports)
     return said('action', `The maximum rent top-up allowed for this payout is below the ${trade.rentTopUpLamports} lamports it needs. Raise the maximum to at least that amount, then review separate payout again. Nothing was sent.`);
-  if ((failed?.type === 'funding.proposal.import' || failed?.type === 'recovery.import') && snapshot && snapshot.tradeCapacity.used >= snapshot.tradeCapacity.limit)
+  const importing = failed?.type === 'funding.proposal.import' || failed?.type === 'recovery.import';
+  if (importing && snapshot && slotsUsed(snapshot) >= snapshot.tradeCapacity.limit)
     return said('action', `This profile already keeps ${snapshot.tradeCapacity.limit} trades and proposals, the most this app admits, so this one was not saved. Existing ones stay fully usable. Use a different profile for a new trade.`);
+  if (importing && snapshot?.readOnlyRecords && snapshot.readOnlyRecords.used >= snapshot.readOnlyRecords.limit)
+    return said('action', `This profile already keeps ${snapshot.readOnlyRecords.used} read-only records from other local configurations, at or above the limit of ${snapshot.readOnlyRecords.limit}, so this one was not saved. ` +
+      'Nothing was deleted, and every saved record can still be opened. Use a different profile for a new trade.');
   if (failed?.type === 'recovery.export')
     return said('action', 'The public recovery file would be larger than its 16 KiB limit, so nothing was exported. Export an encrypted backup instead.');
   return said('action', 'This request is over a fixed limit (saved trades, journal records or file size). Nothing was changed. Refresh and check the trade\'s record counts before trying again.');
@@ -541,13 +548,13 @@ export function SolanaLocalnetRoot() {
       </div>}
     </div>;
   }
-  function archiveControl(kind: 'proposal' | 'trade', targetId: string, capacity: SolanaSnapshot['tradeCapacity']) {
+  function archiveControl(kind: 'proposal' | 'trade', targetId: string, capacity: SolanaSnapshot) {
     const key = kind + ':' + targetId;
     const checked = archiveChecks[key] === true;
     const disabled = blocked || !!snapshot?.review;
     return <details data-testid={`archive-${kind}`} data-archive-target={targetId}>
       <summary>{kind === 'proposal' ? 'Archive expired proposal' : 'Archive paid-out trade'}</summary>
-      <p>{`Archiving permanently removes this ${kind === 'proposal' ? 'unfunded proposal' : 'settled recovery record and any paired proposal'} from this profile and frees one slot (${capacity.used} of ${capacity.limit} used). It cannot be undone, opens no wallet prompt and moves no funds.`}</p>
+      <p>{`Archiving permanently removes this ${kind === 'proposal' ? 'unfunded proposal' : 'settled recovery record and any paired proposal'} from this profile and frees one slot (${slotsUsed(capacity)} of ${capacity.tradeCapacity.limit} used). It cannot be undone, opens no wallet prompt and moves no funds.`}</p>
       <p>Export an encrypted backup first if you may need this record later. Encrypted transaction journal records stay in the profile.</p>
       <label className="solana-check">
         <input type="checkbox" autoComplete="off" checked={checked} disabled={disabled}
@@ -669,7 +676,8 @@ export function SolanaLocalnetRoot() {
       <p>Paste the complete proposal JSON for this local validator. Saving retains the fixed terms in your encrypted profile. Peer acceptance has not been established, and saving does not prepare or send a transaction.</p>
       <div className="solana-field"><label htmlFor="solana-funding-proposal-json">Funding proposal JSON</label><textarea id="solana-funding-proposal-json" rows={5} value={proposal} maxLength={4096} disabled={blocked} onChange={e => setProposal(e.target.value)} /></div>
       <button disabled={blocked || !proposal} onClick={() => { if (pendingRequest.current) return; const text = proposal; setProposal(''); void request({ type: 'funding.proposal.import', text }); }}>Save seller funding proposal</button>
-      <p>Retained trade bindings: {snapshot?.tradeCapacity.used} of {snapshot?.tradeCapacity.limit}. Existing recovery remains available when a restored profile exceeds this admission limit.</p>
+      <p>Retained trade bindings: {snapshot && slotsUsed(snapshot)} of {snapshot?.tradeCapacity.limit}. Existing recovery remains available when a restored profile exceeds this admission limit.</p>
+      {snapshot?.readOnlyRecords && <p data-testid="solana-read-only-records">Read-only records from another local configuration: {snapshot.readOnlyRecords.used} of {snapshot.readOnlyRecords.limit}. They take none of the slots above and stay in your encrypted profile.</p>}
     </section>}
     {snapshot?.proposals.map(proposal => { const fundBadge = solanaProposalFundState(proposal), proposalCopyable = proposal.bindingStatus === 'available' && !proposal.recoveryRetained && !proposal.escrowConflict, copyScope = `proposal:${proposal.id}`; return <section key={proposal.id} data-proposal-id={proposal.id} data-binding-status={proposal.bindingStatus}
       data-proposal-state={proposal.state} data-wallet-connected={String(proposal.walletConnected)}>
@@ -715,7 +723,7 @@ export function SolanaLocalnetRoot() {
             onClick={() => void request({ type: 'funding.prepare', proposalId: proposal.id, rebuildOf: intent.identity ?? intent.id })}>Review new funding after this definitive drop</button>}
         {!proposal.recoveryRetained && intentDiagnostic(proposal.intentDiagnostics, intent, watchOnly)}
       </li>)}</ul>
-      {!watchOnly && proposal.canArchive === true && archiveControl('proposal', proposal.id, snapshot.tradeCapacity)}
+      {!watchOnly && proposal.canArchive === true && archiveControl('proposal', proposal.id, snapshot)}
     </section>; })}
     {open && <section><h2>Import the original recovery document</h2>
       <div className="solana-field"><label htmlFor="solana-recovery-json">Recovery JSON</label><textarea id="solana-recovery-json" rows={5} value={recovery} maxLength={16384} onChange={e => setRecovery(e.target.value)} /></div>
@@ -763,7 +771,7 @@ export function SolanaLocalnetRoot() {
         {intentDiagnostic(trade.intentDiagnostics, intent, watchOnly)}
         {!watchOnly && intent.canRebuild === true && intent.state === 'dropped' && ['release', 'refund', 'payout'].includes(intent.action) && <button disabled={blocked || !trade.manualRiskAcknowledged || (intent.action === 'release' && !received[trade.id])}
           onClick={() => void prepare(trade, intent.action as RecoveryAction, intent.identity ?? intent.id)}>Review a new {intent.action} after this definitive drop</button>}</li>)}</ul>}
-      {!watchOnly && !mismatch && trade.canArchive === true && archiveControl('trade', trade.id, snapshot.tradeCapacity)}
+      {!watchOnly && !mismatch && trade.canArchive === true && archiveControl('trade', trade.id, snapshot)}
     </section>; })}
     {!watchOnly && snapshot?.review && <section aria-labelledby="solana-review-title" data-review-id={snapshot.review.id}><h2 id="solana-review-title">Review this exact transaction</h2>
       <dl>{snapshot.review.fields.map(field => <div key={field.label}><dt>{field.label}</dt><dd>{field.value}</dd></div>)}</dl>
