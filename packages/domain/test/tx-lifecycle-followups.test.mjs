@@ -478,3 +478,16 @@ test('review: a replaced send whose nonce rolled back never reads expired beside
   val(await env.life.prepare(settle('release')));
   assert.equal(env.wallet.sends, 2);
 }));
+test('review: an expired hashless fund does not keep its settled label while something is pending at its nonce', t => withEnv(t, async env => {
+  const lost = await lostSend(env, fund());
+  env.chain.mine(policy.dropAfterBlocks);
+  assert.equal((await outcome(env, lost.intentId)).intent.state, 'expired');
+  // The lost send was broadcast after all. State-only readers must not treat it as settled: it can still fund the escrow.
+  env.chain.broadcast({ from: ACCOUNT, to: ESCROW, input: FUND, value: '1000', nonce: Number(lost.request.nonce) });
+  assert.equal((await outcome(env, lost.intentId)).intent.state, 'reorged');
+  assert.equal(env.journal.isTerminalVerified(lost.intentId), false);
+  env.chain.mine(2); env.chain.finalized = env.chain.latest().number;
+  assert.equal((await outcome(env, lost.intentId)).intent.state, 'finalized');
+  val(await env.life.prepare(settle('release')));
+  assert.equal(env.wallet.sends, 1);
+}));

@@ -92,7 +92,10 @@ async function party(index, passphrase = PASS, discoverAs = null) {
     });
     const icon = 'https://icons.invalid/untrusted-wallet.svg';
     document.addEventListener('securitypolicyviolation', event => {
-      if (event.blockedURI.startsWith('https://icons.invalid')) stats.blockedIcons++;
+      // Exact parsed origin: an unparsable value (such as `inline`) is not a match.
+      let blockedOrigin = null;
+      try { blockedOrigin = new URL(event.blockedURI).origin; } catch { /* not a URL */ }
+      if (blockedOrigin === new URL(icon).origin) stats.blockedIcons++;
     });
     window.addEventListener('eip6963:requestProvider', () => {
       stats.discoveries++;

@@ -19,6 +19,7 @@ import { WATCH_ONLY_COMMANDS } from './protocol.ts';
 
 const RECORD_FORMAT = 'p2p-offramp/solana-local-recovery/v1';
 const MAX_TRADES = 8, REVIEW_MS = 30000, IDLE_MS = 300000;
+const MAX_MISMATCHED_RECORDS = 32;
 const hex = (bytes: Uint8Array): string => Array.from(bytes, x => x.toString(16).padStart(2, '0')).join('');
 const randomId = () => hex(crypto.getRandomValues(new Uint8Array(16)));
 // Older clients persisted signed cancellations. Their signatures can still land and require reconciliation.
@@ -318,14 +319,20 @@ export class SolanaRecoveryController {
       this.#drop(); throw error;
     }
   }
-  #inventory(): readonly { readonly identity: string; readonly reservations: readonly string[] }[] {
-    return [...[...this.#trades.values()].map(trade => ({ identity: bindingId(trade.binding),
-      reservations: reservations(trade.document.terms, trade.bound?.escrow.address ?? trade.document.escrow.address) })),
-    ...[...this.#proposals.values()].map(proposal => ({ identity: bindingId(proposal.value.binding),
-      reservations: reservations(proposal.value.proposal.terms, proposal.bound?.escrow.address ?? null) }))];
+  #inventory(): readonly { readonly identity: string; readonly active: boolean; readonly reservations: readonly string[] }[] {
+    return [...[...this.#trades.values()].map(trade => ({
+      identity: bindingId(trade.binding),
+      active: trade.bound !== null && trade.bindingStatus === 'available',
+      reservations: reservations(trade.document.terms, trade.bound?.escrow.address ?? trade.document.escrow.address),
+    })),
+    ...[...this.#proposals.values()].map(proposal => ({
+      identity: bindingId(proposal.value.binding),
+      active: proposal.bound !== null && proposal.bindingStatus === 'available',
+      reservations: reservations(proposal.value.proposal.terms, proposal.bound?.escrow.address ?? null),
+    }))];
   }
   #capacity(binding: TradeBinding): void {
-    const identities = new Set(this.#inventory().map(item => item.identity));
+    const identities = new Set(this.#inventory().filter(item => item.active).map(item => item.identity));
     if (!identities.has(bindingId(binding)) && identities.size >= MAX_TRADES) fail('LIMIT_EXCEEDED');
   }
   #retainedProposal(record: PrivateRecordV1, data: SolanaFundingProposalRecord): Proposal {
@@ -416,7 +423,7 @@ export class SolanaRecoveryController {
       ...(this.#restoreUncertain ? { restoreUncertain: true as const } : {}),
       profileId: open ? this.#session!.profileId : null, wallet: open && wallet ? { address: wallet.address, tradeId: wallet.tradeId } : null,
       migrationReview: migration?.public ?? null,
-      trades, proposals, tradeCapacity: { used: new Set(inventory.map(item => item.identity)).size, limit: MAX_TRADES }, review: open ? this.#review?.public ?? null : null, error: this.#error };
+      trades, proposals, tradeCapacity: { used: new Set(inventory.filter(item => item.active).map(item => item.identity)).size, limit: MAX_TRADES }, review: open ? this.#review?.public ?? null : null, error: this.#error };
   }
   #compatibleDocument(document: SolanaRecoveryDocument): boolean {
     const network = this.#config.network, deployment = network.deployments[0]!;
@@ -439,24 +446,41 @@ export class SolanaRecoveryController {
     this.#lease = value(this.#vault.captureSession(session, () => { this.#drop(); this.#emit(); }));
     this.#journal = new SolanaVaultJournal(this.#vault, session);
     const records = value(await this.#vault.list(session.sessionId, 'trade')); this.#guard(epoch);
-    const trades = new Map<string, Trade>(), proposals = new Map<string, Proposal>(), proposalBindings = new Set<string>();
+    const trades = new Map<string, Trade>(), proposals = new Map<string, Proposal>();
+    const proposalBindings = new Set<string>(), seenProposalIds = new Set<string>(), seenTradeHashes = new Set<string>();
+    const mismatchedBindings = new Set<string>();
     for (const record of records) {
       const raw = parseStrictJsonBytes(decodeBase64url(record.payload, 1, 16384), 16384) as Record<string, unknown>;
       if (raw?.format === SOLANA_FUNDING_PROPOSAL_RECORD_FORMAT) {
         const data = await decodeSolanaFundingProposalRecord(record); this.#guard(epoch);
         const identity = bindingId(data.binding);
-        if (proposalBindings.has(identity) || proposals.has(record.id)) fail('INTEGRITY_FAILURE');
-        proposalBindings.add(identity); proposals.set(record.id, this.#retainedProposal(record, data)); continue;
+        if (proposalBindings.has(identity) || seenProposalIds.has(record.id)) fail('INTEGRITY_FAILURE');
+        proposalBindings.add(identity); seenProposalIds.add(record.id);
+        const retained = this.#retainedProposal(record, data);
+        if (!retained.bound) {
+          if (!mismatchedBindings.has(identity)) {
+            if (mismatchedBindings.size >= MAX_MISMATCHED_RECORDS) continue;
+            mismatchedBindings.add(identity);
+          }
+        }
+        proposals.set(record.id, retained); continue;
       }
       if (!raw || raw.format !== RECORD_FORMAT) continue;
       const data = fields(raw, ['format', 'document', 'role', 'originProfileId']);
       if (record.schemaVersion !== 1 || !['seller', 'buyer'].includes(data.role as string) || typeof data.originProfileId !== 'string' || !/^[0-9a-f]{32}$/.test(data.originProfileId)) fail('INTEGRITY_FAILURE');
       const document = parseRecoveryDocument(data.document);
-      if (record.id !== await this.#recordId(document.termsHash) || trades.has(document.termsHash)) fail('INTEGRITY_FAILURE');
+      if (record.id !== await this.#recordId(document.termsHash) || seenTradeHashes.has(document.termsHash)) fail('INTEGRITY_FAILURE');
+      seenTradeHashes.add(document.termsHash);
       this.#guard(epoch);
-      const binding = recoveryBinding(document);
+      const binding = recoveryBinding(document), identity = bindingId(binding);
       const boundResult = this.#compatibleDocument(document) ? this.#native().bind(binding, document.terms) : null;
       const bound = boundResult?.ok ? boundResult.value : null;
+      if (!bound) {
+        if (!mismatchedBindings.has(identity)) {
+          if (mismatchedBindings.size >= MAX_MISMATCHED_RECORDS) continue;
+          mismatchedBindings.add(identity);
+        }
+      }
       trades.set(document.termsHash, { document, binding, bound, bindingStatus: bound ? 'available' : 'configuration-mismatch',
         role: data.role as 'seller' | 'buyer', restored: data.originProfileId !== session.profileId,
         snapshot: null, observedAt: 0, intents: [] });

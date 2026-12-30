@@ -1,13 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import { transformWithOxc } from 'vite';
 import { parseLocalnetCommand, AD_PUBLISH_AMOUNT_MAX_DIGITS } from '../src/localnet/validation.ts';
 import { buildRepublishDraft, filterLocalnetAds, filterLocalnetTrades } from '../src/localnet/market-filter.ts';
 import {
+  clearTradeEvidenceStateAsync,
   createEvidenceEntry,
   loadTradeEvidenceState,
+  localEvidenceStorageKey,
   PAYMENT_EVIDENCE_NON_AUTHORITY,
   saveTradeEvidenceState,
 } from '../src/localnet/evidence-pack.ts';
@@ -263,14 +266,39 @@ test('duet-1631e7bac4: Trade chat keeps draft on refusal, clears only unchanged 
   tree = m1.render();
   assert.equal(textarea().props.value, 'Important bank transfer note', 'draft retained after BUSY refusal');
 
-  // 2. Success clears unchanged draft.
+  // 2. CHAT_HISTORY_FULL and INVALID_INPUT refusals also retain draft.
+  const pendingFull = form().props.onSubmit({ preventDefault() {} });
+  resolveSend({ ok: false, code: 'CHAT_HISTORY_FULL' });
+  await pendingFull;
+  tree = m1.render();
+  assert.equal(textarea().props.value, 'Important bank transfer note', 'draft retained after CHAT_HISTORY_FULL refusal');
+
+  // 3. CHAT_DELIVERY_UNKNOWN means the message was saved locally (manual Resend is shown), so clear unchanged draft to prevent double-send.
+  const pendingUnknown = form().props.onSubmit({ preventDefault() {} });
+  resolveSend({ ok: false, code: 'CHAT_DELIVERY_UNKNOWN' });
+  await pendingUnknown;
+  tree = m1.render();
+  assert.equal(textarea().props.value, '', 'unchanged draft cleared after CHAT_DELIVERY_UNKNOWN');
+
+  // 4. Newer edits typed while CHAT_DELIVERY_UNKNOWN is in flight are preserved.
+  textarea().props.onChange({ target: { value: 'Saved locally msg' } });
+  tree = m1.render();
+  const pendingUnknownRace = form().props.onSubmit({ preventDefault() {} });
+  textarea().props.onChange({ target: { value: 'Follow-up message while first in flight' } });
+  tree = m1.render();
+  resolveSend({ ok: false, code: 'CHAT_DELIVERY_UNKNOWN' });
+  await pendingUnknownRace;
+  tree = m1.render();
+  assert.equal(textarea().props.value, 'Follow-up message while first in flight', 'newer edits preserved across CHAT_DELIVERY_UNKNOWN');
+
+  // 5. Success clears unchanged draft.
   const pendingOk = form().props.onSubmit({ preventDefault() {} });
   resolveSend({ ok: true });
   await pendingOk;
   tree = m1.render();
   assert.equal(textarea().props.value, '', 'unchanged draft cleared after ok');
 
-  // 3. Newer edits typed while send is in flight are preserved when send resolves ok.
+  // 6. Newer edits typed while send is in flight are preserved when send resolves ok.
   textarea().props.onChange({ target: { value: 'First message' } });
   tree = m1.render();
   const pendingRace = form().props.onSubmit({ preventDefault() {} });
@@ -281,7 +309,7 @@ test('duet-1631e7bac4: Trade chat keeps draft on refusal, clears only unchanged 
   tree = m1.render();
   assert.equal(textarea().props.value, 'First message — actually second draft', 'newer edits preserved');
 
-  // 4. Unmount (lock / profile switch) while in flight never mutates state or leaks to a fresh mount.
+  // 7. Unmount (lock / profile switch) while in flight never mutates state or leaks to a fresh mount.
   const pendingUnmount = form().props.onSubmit({ preventDefault() {} });
   m1.unmount();
   resolveSend({ ok: true });
@@ -610,3 +638,232 @@ test('duet-ced2066331: chat delivery tracking and manual byte-identical resend w
   resendButtons[0].props.onClick();
   assert.deepEqual(retryCalls, [{ type: 'chat.retry', tradeId: 'cd'.repeat(32), messageId: '11'.repeat(16) }]);
 });
+
+function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
+}
+
+function withStoreDigest(state) {
+  const { storeDigestSha256: _ignored, ...unsigned } = state;
+  const digest = createHash('sha256').update(canonicalJson(unsigned)).digest('hex');
+  return { ...unsigned, storeDigestSha256: digest };
+}
+
+test('audit-M1: delivery.retry and chat.retry settle deliveryTracker cleanly across backward wall-clock step instead of wedging pending', async t => {
+  const w = await world(t);
+  const { seller, buyer, hub, chain } = w;
+
+  // 1. Session delivery.retry under backward wall-clock step during retry.
+  await seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '1000', currency: 'USD' });
+  await until(() => buyer.snapshot.ads.length === 1);
+  const adKey = buyer.snapshot.ads[0].key;
+
+  const origPush = hub.events.push.bind(hub.events);
+  let mode = 'fail';
+  let stepClockBackOnce = false;
+  hub.events.push = event => {
+    if (stepClockBackOnce) {
+      stepClockBackOnce = false;
+      chain.now -= 5;
+    }
+    if (mode === 'fail') throw new Error('Synthetic relay outage');
+    return origPush(event);
+  };
+
+  const takeFailed = await buyer.command({ type: 'ad.take', adKey }, false);
+  assert.equal(takeFailed.code, 'RELAY_ACK_UNKNOWN');
+  const pendingSession = buyer.snapshot.sessions[0];
+  assert.ok(pendingSession?.deliveryPending, 'session retains pending delivery for manual retry');
+
+  // Step wall clock backward mid-retry; tracker must settle out of pending instead of wedging forever.
+  stepClockBackOnce = true;
+  const retry1 = await buyer.command(
+    { type: 'delivery.retry', sessionId: pendingSession.id, rumorId: pendingSession.deliveryPending.rumorId },
+    false,
+  );
+  assert.equal(retry1.code, 'RELAY_ACK_UNKNOWN');
+
+  // Advance clock and restore relay -> second manual retry succeeds instead of failing with DELIVERY_RETRY_UNAVAILABLE.
+  chain.now += 10;
+  mode = 'ok';
+  await buyer.command({ type: 'delivery.retry', sessionId: pendingSession.id, rumorId: pendingSession.deliveryPending.rumorId });
+  await until(() => seller.snapshot.sessions.length === 1);
+  assert.equal(buyer.snapshot.sessions[0].deliveryPending, null);
+
+  // Complete negotiation so we can test chat.retry under the exact same backward wall-clock step.
+  const sessionId = seller.snapshot.sessions[0].id;
+  await seller.command({ type: 'session.select', sessionId });
+  await seller.command({
+    type: 'review.prepare',
+    action: 'offer',
+    sessionId,
+    fiatMinorUnits: '1000',
+    fiatScale: 2,
+    paymentInstructions: 'Synthetic payment instructions',
+  });
+  const { confirmManualRisk } = await import('../../../scripts/lib/localnet-manual-risk.mjs');
+  await seller.command(confirmManualRisk(seller.snapshot.review, 'seller'));
+  await until(() => buyer.snapshot.trades[0]?.peerAcceptance === 'seller-verified');
+  await buyer.command({ type: 'review.prepare', action: 'accept', sessionId });
+  await buyer.command(confirmManualRisk(buyer.snapshot.review, 'buyer'));
+  await until(() => seller.snapshot.trades[0]?.peerAcceptance === 'both-verified');
+
+  const tradeId = seller.snapshot.trades[0].id;
+  mode = 'fail';
+  const chatFailed = await seller.command({ type: 'chat.send', tradeId, text: 'Retry clock check' }, false);
+  assert.equal(chatFailed.code, 'CHAT_DELIVERY_UNKNOWN');
+  const msg = seller.snapshot.trades[0].chat.find(item => item.text === 'Retry clock check');
+  assert.ok(msg);
+  assert.equal(msg.deliveryState, 'unknown');
+
+  stepClockBackOnce = true;
+  const chatRetry1 = await seller.command({ type: 'chat.retry', tradeId, messageId: msg.id }, false);
+  assert.equal(chatRetry1.code, 'CHAT_DELIVERY_UNKNOWN');
+  assert.equal(
+    seller.snapshot.trades[0].chat.find(item => item.id === msg.id)?.deliveryState,
+    'unknown',
+    'chat delivery settles to unknown rather than wedging pending after backward clock step',
+  );
+
+  chain.now += 10;
+  mode = 'ok';
+  await seller.command({ type: 'chat.retry', tradeId, messageId: msg.id });
+  assert.equal(seller.snapshot.trades[0].chat.find(item => item.id === msg.id)?.deliveryState, 'accepted');
+  await until(() => buyer.snapshot.trades[0].chat.some(item => item.id === msg.id));
+});
+
+test('audit-M2: createVaultEvidenceStorage.removeItem and clearTradeEvidenceStateAsync propagate failed deletes', async () => {
+  const { createVaultEvidenceStorage } = await import('../src/localnet/LocalnetEvidencePanel.tsx');
+  const trade = makeTrade({ id: 'ab'.repeat(32) });
+  const key = localEvidenceStorageKey(trade.id);
+  assert.ok(key);
+
+  const lockedStorage = createVaultEvidenceStorage(trade, async () => ({ ok: false, code: 'LOCKED' }));
+  await assert.rejects(() => lockedStorage.removeItem(key), /EVIDENCE_CLEAR_REFUSED/);
+  assert.equal(await clearTradeEvidenceStateAsync(lockedStorage, trade.id), false);
+
+  const undefinedStorage = createVaultEvidenceStorage(trade, async () => undefined);
+  await assert.rejects(() => undefinedStorage.removeItem(key), /EVIDENCE_CLEAR_REFUSED/);
+  assert.equal(await clearTradeEvidenceStateAsync(undefinedStorage, trade.id), false);
+
+  const okStorage = createVaultEvidenceStorage(trade, async () => ({ ok: true }));
+  await assert.rejects(() => okStorage.removeItem('p2p-offramp:wrong-key'), /INVALID_EVIDENCE_KEY/);
+  assert.equal(await clearTradeEvidenceStateAsync(okStorage, trade.id), true);
+});
+
+test('audit-M3: evidence.save refuses forged-digest secret/PII previews and persists canonical compact JSON', async t => {
+  const w = await world(t);
+  await negotiate(w);
+  const { seller, chain } = w;
+  const trade = seller.snapshot.trades[0];
+
+  const entryResult = await createEvidenceEntry({
+    termsHash: trade.id,
+    tradeId: trade.id,
+    role: 'seller',
+    kind: 'payment-reference',
+    createdAtSeconds: String(chain.now),
+    paymentReference: 'SEPA-REF-99887766',
+    note: 'Checked settlement statement',
+    counterpartyRailHint: 'SEPA',
+  });
+  assert.equal(entryResult.ok, true);
+
+  let serialized = null;
+  const memStorage = {
+    getItem: () => serialized,
+    setItem: (_k, v) => { serialized = v; },
+    removeItem: () => { serialized = null; },
+  };
+  const baseSaved = await saveTradeEvidenceState(memStorage, {
+    termsHash: trade.id,
+    tradeId: trade.id,
+    disputeOpenedAtSeconds: String(chain.now),
+    disputeSummaryNote: 'Awaiting transfer reconciliation',
+    entries: [entryResult.value.record],
+    updatedAtSeconds: String(chain.now),
+  });
+  assert.equal(baseSaved.ok, true);
+  const baseState = JSON.parse(serialized);
+
+  // 1. Forged entry redactedNotePreview with raw Nostr secret (even with recomputed storeDigestSha256) -> refused.
+  const secretNoteState = withStoreDigest({
+    ...baseState,
+    entries: [{ ...baseState.entries[0], redactedNotePreview: 'nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq2v5k9x' }],
+  });
+  assert.equal(
+    (await seller.command({ type: 'evidence.save', tradeId: trade.id, stateJson: JSON.stringify(secretNoteState) }, false)).code,
+    'INVALID_INPUT',
+  );
+
+  // 2. Forged entry redactedNotePreview with unredacted email & long number (valid storeDigestSha256) -> refused.
+  const piiNoteState = withStoreDigest({
+    ...baseState,
+    entries: [{ ...baseState.entries[0], redactedNotePreview: 'email alice@example.com acct 12345678' }],
+  });
+  assert.equal(
+    (await seller.command({ type: 'evidence.save', tradeId: trade.id, stateJson: JSON.stringify(piiNoteState) }, false)).code,
+    'INVALID_INPUT',
+  );
+
+  // 3. Forged entry redactedReferencePreview with raw IBAN (valid storeDigestSha256) -> refused.
+  const rawRefState = withStoreDigest({
+    ...baseState,
+    entries: [{ ...baseState.entries[0], redactedReferencePreview: 'DE89370400440532013000' }],
+  });
+  assert.equal(
+    (await seller.command({ type: 'evidence.save', tradeId: trade.id, stateJson: JSON.stringify(rawRefState) }, false)).code,
+    'INVALID_INPUT',
+  );
+
+  // 4. Forged disputeSummaryRedacted with raw secret AND pre-computed digest matching redacted form -> refused.
+  const redactedSummary = { ...baseState, disputeSummaryRedacted: '[REDACTED_SECRET]' };
+  const forgedSummaryDigest = withStoreDigest(redactedSummary).storeDigestSha256;
+  const secretSummaryState = {
+    ...baseState,
+    disputeSummaryRedacted: 'nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq2v5k9x',
+    storeDigestSha256: forgedSummaryDigest,
+  };
+  assert.equal(
+    (await seller.command({ type: 'evidence.save', tradeId: trade.id, stateJson: JSON.stringify(secretSummaryState) }, false)).code,
+    'INVALID_INPUT',
+  );
+
+  // 5. Pretty-printed valid payload is persisted as canonical compact JSON (not raw caller whitespace).
+  const prettyJson = JSON.stringify(baseState, null, 2);
+  assert.notEqual(prettyJson, serialized);
+  await seller.command({ type: 'evidence.save', tradeId: trade.id, stateJson: prettyJson });
+  assert.equal(seller.snapshot.trades[0].evidenceJson, serialized, 'persisted evidenceJson is canonical compact JSON');
+});
+
+test('audit-L1: expired delivery tracker entries are pruned on refresh and before new sends', async t => {
+  const w = await world(t);
+  await negotiate(w);
+  const { seller, hub, chain } = w;
+  const tradeId = seller.snapshot.trades[0].id;
+  flaky(hub);
+
+  const firstFail = await seller.command({ type: 'chat.send', tradeId, text: 'Will expire' }, false);
+  assert.equal(firstFail.code, 'CHAT_DELIVERY_UNKNOWN');
+  const firstMsg = seller.snapshot.trades[0].chat.find(item => item.text === 'Will expire');
+  assert.equal(firstMsg.deliveryState, 'unknown');
+  assert.equal(firstMsg.retriesLeft, 5);
+
+  // Advance clock past 900s MESSAGE_TTL_SECONDS and refresh -> expired tracker/retransmit/chatDelivery entries are pruned.
+  chain.now += 901;
+  await seller.command({ type: 'refresh' });
+  const afterPrune = seller.snapshot.trades[0].chat.find(item => item.id === firstMsg.id);
+  assert.equal(afterPrune.deliveryState, undefined, 'expired delivery record pruned on refresh');
+  assert.equal((await seller.command({ type: 'chat.retry', tradeId, messageId: firstMsg.id }, false)).code, 'DELIVERY_RETRY_UNAVAILABLE');
+
+  // Sending a fresh message after expiry registers cleanly with fresh retry quota.
+  const secondFail = await seller.command({ type: 'chat.send', tradeId, text: 'Post-expiry message' }, false);
+  assert.equal(secondFail.code, 'CHAT_DELIVERY_UNKNOWN');
+  const secondMsg = seller.snapshot.trades[0].chat.find(item => item.text === 'Post-expiry message');
+  assert.equal(secondMsg.deliveryState, 'unknown');
+  assert.equal(secondMsg.retriesLeft, 5);
+});
+

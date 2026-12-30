@@ -58,7 +58,8 @@ function method(wallet: BrowserSolanaWallet, featureName: string, name: string):
   if (typeof fn !== 'function') return refuse();
   return { feature, call: (...args) => Promise.resolve(Reflect.apply(fn, feature, args)) };
 }
-const identity = (value: ReturnType<typeof publicAccount>) => JSON.stringify({ ...value, publicKey: Array.from(value.publicKey) });
+type SolanaPublicAccount = ReturnType<typeof publicAccount>;
+const identity = (value: SolanaPublicAccount) => JSON.stringify({ ...value, publicKey: Array.from(value.publicKey) });
 export function createSolanaWalletBridge(wallet: BrowserSolanaWallet, onChange: () => void,
   now: () => number = Date.now, monotonicNow = () => performance.timeOrigin + performance.now()) {
   let generation = 0, disposed = false, connectAllowed = false, physical: 'connect' | 'sign' | null = null;
@@ -77,11 +78,21 @@ export function createSolanaWalletBridge(wallet: BrowserSolanaWallet, onChange: 
   }]);
   if (typeof off !== 'function') return refuse();
   const active = (epoch: number) => { if (disposed || epoch !== generation) return refuse(); };
-  function currentAccount(address: string): unknown {
+  function currentAccount(address: string): { readonly original: unknown; readonly account: SolanaPublicAccount } {
     const stored = accounts.get(address); if (!stored) return refuse();
-    const current = array(wallet.accounts, 16).find(value => publicAccount(value).address === address);
-    if (!current || identity(publicAccount(current)) !== stored.identity || identity(publicAccount(stored.original)) !== stored.identity) return refuse();
-    return stored.original;
+    let matchedOriginal: unknown;
+    let matchedAccount: SolanaPublicAccount | null = null;
+    for (const value of array(wallet.accounts, 16)) {
+      const candidate = publicAccount(value);
+      if (candidate.address === address) {
+        matchedOriginal = value;
+        matchedAccount = candidate;
+        break;
+      }
+    }
+    if (!matchedAccount || identity(matchedAccount) !== stored.identity) return refuse();
+    if (matchedOriginal !== stored.original && identity(publicAccount(stored.original)) !== stored.identity) return refuse();
+    return { original: stored.original, account: matchedAccount };
   }
   return {
     beginConnect() {
@@ -131,7 +142,7 @@ export function createSolanaWalletBridge(wallet: BrowserSolanaWallet, onChange: 
       };
       approval = null; physical = 'sign';
       try {
-        const original = currentAccount(request.account), input = publicAccount(original);
+        const { original, account: input } = currentAccount(request.account);
         if (!input.chains.includes('solana:localnet') || !input.features.includes('solana:signTransaction')) return refuse();
         const { call, feature } = method(wallet, 'solana:signTransaction', 'signTransaction');
         if (!array(own(feature, 'supportedTransactionVersions'), 4).includes('legacy')) return refuse();

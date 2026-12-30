@@ -411,6 +411,54 @@ test('a finalized reverted exit of a still-funded trade is a conflict, never an 
   await refuses((await funded(chain => { Object.assign(chain.txs[RELEASE], { status: '0x0', logs: [], blockHash: B3 }); })).settlement(RELEASE), 'INTEGRITY_FAILURE', 'reorged');
   await refuses((await funded(chain => { Object.assign(chain.txs[RELEASE], { status: '0x0', logs: [] }); chain.blocks['0x2'].parentHash = L; })).settlement(RELEASE), 'INTEGRITY_FAILURE', 'not an ancestor of the finalized head');
 });
+/** A still-funded trade whose exit reverted at `block`. The finalized head is `first` for the trade read and `second` for the receipt read. */
+async function movingHead({ first, second, block, blockHash, replaced = false }) {
+  const c = await history({ top: 0x13, edit: chain => {
+    chain.trades[TRADE][0] = 1; chain.finalized = first;
+    Object.assign(chain.txs[RELEASE], { block, status: '0x0', logs: [], ...(blockHash ? { blockHash } : {}) });
+  } });
+  let moved = 0;
+  const request = async call => {
+    const answer = await c.common.request(call);
+    // The tool's own lookup of the transaction is the last read before the receipt job takes its own finalized head.
+    if (call.method === 'eth_getTransactionByHash' && !moved++) {
+      c.chain.finalized = second;
+      if (replaced) c.chain.blocks[second] = { ...c.chain.blocks[second], hash: L };
+    }
+    return answer;
+  };
+  const result = api.verifyEvmSettlement({ ...c.common, request, hash: RELEASE, binding: { chain: 'evm', networkId: 'local-evm', deploymentId: 'escrow-fixture', tradeId: TRADE } });
+  return { result, moved: () => moved };
+}
+test('an exit of a still-funded trade is judged against the finalized head that classified its receipt', async () => {
+  const other = '0x'+'fa'.repeat(32);
+  const cases = [
+    // label, first head, head of the receipt read, receipt height, receipt block hash (default: canonical), expected code
+    ['revert exactly at an unmoved head', '0x10', '0x10', '0x10', undefined, 'CONFLICT'],
+    ['revert one above an unmoved head', '0x10', '0x10', '0x11', undefined, 'UNAVAILABLE'],
+    ['another block exactly at an unmoved head', '0x10', '0x10', '0x10', other, 'INTEGRITY_FAILURE'],
+    ['another block one above an unmoved head', '0x10', '0x10', '0x11', other, 'UNAVAILABLE'],
+    // The head advanced: heights up to the new head are final for this receipt although the first head was lower.
+    ['revert exactly at an advanced head', '0x10', '0x12', '0x12', undefined, 'CONFLICT'],
+    ['another block exactly at an advanced head', '0x10', '0x12', '0x12', other, 'INTEGRITY_FAILURE'],
+    ['another block between the two heads', '0x10', '0x12', '0x11', other, 'INTEGRITY_FAILURE'],
+    ['another block one above an advanced head', '0x10', '0x12', '0x13', other, 'UNAVAILABLE'],
+    // A lagging backend answered: what lies above its own head is uncertain, never a contradiction.
+    ['another block exactly at a regressed head', '0x12', '0x10', '0x10', other, 'INTEGRITY_FAILURE'],
+    ['another block one above a regressed head', '0x12', '0x10', '0x11', other, 'UNAVAILABLE'],
+    ['revert one above a regressed head', '0x12', '0x10', '0x11', undefined, 'UNAVAILABLE'],
+  ];
+  for (const [label, first, second, block, blockHash, code] of cases) {
+    const run = await movingHead({ first, second, block, blockHash });
+    await refuses(run.result, code, label); assert.ok(run.moved() >= 1, `${label}: reached the receipt read`);
+  }
+});
+test('two finalized blocks at one height contradict each other, whatever the receipt says', async () => {
+  for (const [label, block] of [['at the replaced head', '0x10'], ['below it', '0x3'], ['above it', '0x11']]) {
+    const run = await movingHead({ first: '0x10', second: '0x10', block, replaced: true });
+    await refuses(run.result, 'INTEGRITY_FAILURE', label); assert.ok(run.moved() >= 1);
+  }
+});
 test('one withdrawal of a bucket shared by two trades names neither trade, before and after a new credit', async () => {
   for (const token of [ZERO, TOKEN]) for (const credit of [0n, 1000n]) {
     const c = await history({ token, credit });
@@ -570,7 +618,7 @@ test('recovery CLI classifies parseArgs syntax errors as INVALID_INPUT instead o
   }
 });
 
-test('recovery CLI refuses missing, non-regular, or tampered sidecars as ASSET_MISMATCH while preserving LIMIT_EXCEEDED', async () => {
+test('recovery CLI refuses missing, non-regular, or tampered sidecars (including >2 MiB) as ASSET_MISMATCH', async () => {
   const { runRecoveryCli } = await import('../recovery/evm-cli.mjs');
   const f = await fixture(), sidecarDir = resolve(temporary, 'sidecar-cases');
   await mkdir(sidecarDir, { recursive: true });
@@ -603,12 +651,16 @@ test('recovery CLI refuses missing, non-regular, or tampered sidecars as ASSET_M
     'ASSET_MISMATCH', 'digest mismatch'
   );
 
-  // Oversized sidecar (> 2 MiB) -> LIMIT_EXCEEDED preserved
+  // Oversized tampered sidecar (> 2 MiB) -> ASSET_MISMATCH before any >2 MiB allocation
   const hugeSidecar = resolve(sidecarDir, 'huge.json');
   await writeFile(hugeSidecar, Buffer.alloc(2 * 1024 * 1024 + 1, 0x20));
   await refuses(
+    runRecoveryCli(args, { expected: { 'huge.json': { bytes: 2, sha256: sha('{}') } }, profile: f.profile }, sidecarDir),
+    'ASSET_MISMATCH', 'oversized tampered sidecar'
+  );
+  await refuses(
     runRecoveryCli(args, { expected: { 'huge.json': { bytes: 2 * 1024 * 1024 + 1, sha256: '0'.repeat(64) } }, profile: f.profile }, sidecarDir),
-    'LIMIT_EXCEEDED', 'oversized sidecar'
+    'ASSET_MISMATCH', 'oversized sidecar exceeds read bound'
   );
 
   // Built portable CLI with missing sidecar -> ASSET_MISMATCH

@@ -843,7 +843,8 @@ class EvmLifecycle implements EvmTxLifecycle {
       const refined = relabel && evidence === 'nonce' && !conflict && target !== null && this.#refinesTerminal(intent, target);
       if (relabel && !refined) {
         // Ambiguous: keep the label but grant no authority (it was revoked above), so every reservation stays held.
-        if (target === null && evidence === 'nonce' && !conflict && (intent.state === 'expired' || intent.state === 'replaced' && nonceConsumed ||
+        // Something pending at an expired send's unused nonce may be that send: it must not keep a label that reads settled.
+        if (target === null && evidence === 'nonce' && !conflict && ((intent.state === 'expired' || intent.state === 'replaced') && nonceConsumed ||
             intent.state === 'failed' && this.#journal.hasLocalPreparation(intent))) return done(outcome, intent, escrowState, evidence);
         target = 'reorged'; outcome = 'reorged';
       }

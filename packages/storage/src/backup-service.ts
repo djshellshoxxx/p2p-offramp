@@ -1,6 +1,6 @@
 /** G03 fresh-key recovery. No wallet material, transform hook, writable imported session, or authority promotion. */
-import { canonicalEnvelopeBytes, encodeBackup, parseBackupBytes, type RestoreReceipt } from '../../schemas/index.ts';
-import { encodePassphrase, parsePrivateSnapshot, parseVaultEnvelope, ValidationError, type PrivateSnapshotV1 } from '../../schemas/index.ts';
+import { canonicalEnvelopeBytes, encodeBackup, parseBackupBytes, projectBackupInspection, type BackupInspection, type BackupStoredCopy, type RestoreReceipt } from '../../schemas/index.ts';
+import { encodePassphrase, parsePrivateSnapshot, parseVaultEnvelope, ValidationError, type PrivateSnapshotV1, type VaultEnvelopeV1 } from '../../schemas/index.ts';
 import type { VaultErrorCode } from '../../schemas/index.ts';
 import { createEnvelope, openEnvelope, disposeMaterial, VaultCryptoError, type CryptoProvider } from './vault-crypto.ts';
 import { IndexedDbVaultStore, VaultStorageError, type VaultStore } from './idb-vault-store.ts';
@@ -120,6 +120,44 @@ export class EncryptedBackupService {
       const checksum = await this.#checksum(canonicalEnvelopeBytes(envelope)); guard();
       const bytes = encodeBackup({ format: 'p2p-offramp-backup', version: 1, envelope, checksum }); guard();
       return Object.freeze({ bytes, authentication: 'not-checked' as const });
+    });
+  }
+  /** How the file relates to the row stored here. A label only: neither side proves that no newer copy exists elsewhere. */
+  async #storedCopy(envelope: VaultEnvelopeV1, guard: () => void): Promise<BackupStoredCopy> {
+    let stored: VaultEnvelopeV1 | undefined;
+    try {
+      const row = await this.#store.get(envelope.profileId); guard();
+      if (row === undefined) return 'absent';
+      stored = parseVaultEnvelope(row);
+    } catch { guard(); return 'unknown'; } // Unavailable local storage must not hide what the file itself contains.
+    if (stored.profileId !== envelope.profileId) return 'unknown';
+    if (JSON.stringify(stored) === JSON.stringify(envelope)) return 'same';
+    if (stored.keyId !== envelope.keyId || stored.revision === envelope.revision ||
+        JSON.stringify(stored.wrappedKey) !== JSON.stringify(envelope.wrappedKey)) return 'different';
+    return envelope.revision < stored.revision ? 'file-older' : 'file-newer';
+  }
+  /**
+   * W17-3 read-only inspection. Decrypts the file in memory and returns counts only: no store write, session, encryption
+   * or imported key survives. Success means encrypted under this passphrase and intact, never origin or freshness.
+   */
+  inspect(bytes: Uint8Array, passphrase: string, signal?: AbortSignal, assertCurrent?: () => void): Promise<BackupInspection> {
+    return this.#job(signal, async sessionGuard => {
+      if (assertCurrent !== undefined && typeof assertCurrent !== 'function') throw new BackupError('INVALID_INPUT');
+      const guard = (): void => {
+        sessionGuard();
+        try { assertCurrent?.(); } catch { throw new BackupError('CANCELLED'); }
+        sessionGuard();
+      };
+      guard();
+      const { envelope, checksum } = parseBackupBytes(bytes);
+      const encoded = encodePassphrase(passphrase); encoded.fill(0);
+      const actual = await this.#checksum(canonicalEnvelopeBytes(envelope)); guard();
+      if (actual !== checksum) throw new BackupError('CHECKSUM_MISMATCH');
+      const opened = await openEnvelope(envelope, passphrase, this.#provider);
+      // The unwrapped key is not needed after decryption; no caller can encrypt or open a session with it.
+      disposeMaterial(opened.material); guard();
+      const result = await projectBackupInspection(opened.snapshot, await this.#storedCopy(envelope, guard), guard); guard();
+      return result;
     });
   }
   /** Optional authority guard is supplied by trusted composition, never by the backup document. */

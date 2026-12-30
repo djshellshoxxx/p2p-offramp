@@ -297,11 +297,38 @@ export class LocalnetController {
       intent.submission.chain === 'evm' && intent.submission.hash === null && intent.submission.nonce !== null;
   }
   #chatFull(trade: Trade): boolean { return (trade.messages?.length ?? 0) >= DEFAULT_HISTORY_MESSAGES; }
-  /** What a negotiation is about, from the public listing. A relisted offer that differs from agreed terms is not shown as theirs. */
-  #offerContext(session: SessionView, listed: readonly VerifiedAd[]): Pick<LocalnetSessionView, 'adKey' | 'assetId' | 'amountBaseUnits' | 'currency'> {
+  #isOwnAdConsumed(entry: VerifiedAd): boolean {
+    if (entry.author !== this.#publicKey || entry.ad.maker !== this.#publicKey || entry.ad.networkId !== this.#config.network.id) return false;
+    if (this.#exchange?.isListingConsumed(entry.key)) return true;
+    for (const trade of this.#trades.values()) {
+      if (trade.role === 'seller' && trade.reviewed.orderId === entry.ad.orderId &&
+          (trade.state === 'funded' || trade.state === 'released' || trade.state === 'refunded')) {
+        return true;
+      }
+    }
+    return false;
+  }
+  #recipientCreditBlocksArchive(trade: Trade): boolean {
+    if (trade.state !== 'released' && trade.state !== 'refunded') return false;
+    const recipient = trade.state === 'released' ? trade.reviewed.buyer : trade.reviewed.seller;
+    const isRecipient = this.#wallet?.account === recipient || trade.reviewed[trade.role] === recipient;
+    if (!isRecipient) return false;
+    return trade.recipientCredit === null || trade.recipientCredit === undefined ||
+      trade.recipientCredit === 'unavailable' || BigInt(trade.recipientCredit.amountBaseUnits) > 0n;
+  }
+  /** What a negotiation is about, from the public listing. A relisted offer that differs from the requested or agreed terms is not shown as theirs. */
+  #offerContext(session: SessionView, listed: readonly VerifiedAd[]): Pick<LocalnetSessionView, 'adKey' | 'assetId' | 'amountBaseUnits' | 'currency' | 'adOutdated'> {
     const adKey = adBookKey(session.seller, session.orderId), ad = listed.find(entry => entry.key === adKey)?.ad, terms = session.terms?.reviewed;
-    return ad && (!terms || terms.asset.id === ad.assetId && terms.amountBaseUnits === ad.amountMin && terms.agreement.fiatCurrency === ad.currency)
-      ? { adKey, assetId: ad.assetId, amountBaseUnits: ad.amountMin, currency: ad.currency }
+    const snap = this.#exchange?.sessionAdSnapshot(session.id) ?? null;
+    const matchesSnap = !snap || (ad !== undefined && ad.assetId === snap.assetId && ad.amountMin === snap.amountMin &&
+      ad.amountMax === snap.amountMax && ad.currency === snap.currency);
+    const matchesTerms = !terms || (ad !== undefined && terms.asset.id === ad.assetId &&
+      terms.amountBaseUnits === ad.amountMin && terms.agreement.fiatCurrency === ad.currency);
+    if (ad && matchesSnap && matchesTerms) {
+      return { adKey, assetId: ad.assetId, amountBaseUnits: ad.amountMin, currency: ad.currency };
+    }
+    return ad && !terms && !matchesSnap
+      ? { adKey, assetId: null, amountBaseUnits: null, currency: null, adOutdated: true }
       : { adKey, assetId: null, amountBaseUnits: null, currency: null };
   }
   /** When reconciliation may classify a marked send that left no hash. The marker itself stays untouched. */
@@ -351,8 +378,9 @@ export class LocalnetController {
         escrowExpirySeconds: r.escrowExpirySeconds, peerAcceptance: trade.acceptance, resumption: trade.resumption,
         manualRiskAcknowledged: trade.manualRiskAcknowledged,
         canResume: trade.restored && trade.sessionId === null && ownWallet && fresh && clear && fundingWindow && trade.state === 'absent',
-        canArchive: !this.#review && fresh && this.#intentsSettled(id) && (trade.state === 'released' || trade.state === 'refunded' ||
-          trade.state === 'absent' && BigInt(this.#seconds()) >= BigInt(r.acceptBeforeSeconds)),
+        canArchive: !this.#review && fresh && this.#intentsSettled(id) && !this.#recipientCreditBlocksArchive(trade) &&
+          (trade.state === 'released' || trade.state === 'refunded' ||
+            trade.state === 'absent' && BigInt(this.#seconds()) >= BigInt(r.acceptBeforeSeconds)),
         settlement: trade.settlement ?? null, recipientCredit: trade.recipientCredit ?? null,
         withdrawalReceipt: trade.withdrawalReceipt ?? null, priorCreditOf: trade.priorCreditOf ?? null,
         chainState: trade.state, chainObservedAtMs: trade.observedAt, chainFresh: fresh, chainTimeSeconds: trade.chainTimestamp,
@@ -379,7 +407,8 @@ export class LocalnetController {
         profileId: open ? this.#session!.profileId : null, publicKey: open ? this.#publicKey : null,
         wallet: open && account ? { account, chainId: '31337' } : null, relay: this.#relayView(),
         ads: listed.map(entry => ({ key: entry.key, maker: entry.ad.maker, assetId: entry.ad.assetId, withdrawEventId: this.#withdrawEventId(entry),
-          amountBaseUnits: entry.ad.amountMin, currency: entry.ad.currency, expiresAtSeconds: entry.ad.expiresAtSeconds, own: entry.ad.maker === this.#publicKey })),
+          amountBaseUnits: entry.ad.amountMin, currency: entry.ad.currency, expiresAtSeconds: entry.ad.expiresAtSeconds, own: entry.ad.maker === this.#publicKey,
+          ...(this.#isOwnAdConsumed(entry) ? { consumed: true } : {}) })),
         sessions: open ? [...this.#sessionIds].flatMap(id => { const session = this.#exchange?.session(id); return session ? [{ id, role: session.role,
           state: session.state, selected: id === this.#selectedSessionId, endId: this.#endIdFor(session),
           buyerAddress: session.buyerAddress, tradeId: session.terms?.hash ?? null, ...this.#offerContext(session, listed),
@@ -890,7 +919,7 @@ export class LocalnetController {
       if (!key) return null;
       const loaded = await loadTradeEvidenceState({ getItem: k => k === key ? stateJson : null, setItem() {}, removeItem() {} }, tradeId, tradeId);
       this.#guard(epoch);
-      return loaded.found && loaded.state !== null && !loaded.recoveredFromCorruption ? stateJson : null;
+      return loaded.found && loaded.state !== null && !loaded.recoveredFromCorruption ? JSON.stringify(loaded.state) : null;
     } catch { return null; }
   }
   async #saveEvidence(tradeId: string, stateJson: string): Promise<void> {
@@ -902,11 +931,12 @@ export class LocalnetController {
     if (!loaded.found || loaded.state === null || loaded.recoveredFromCorruption || loaded.state.tradeId !== tradeId || loaded.state.termsHash !== tradeId) {
       fail('INVALID_INPUT');
     }
+    const canonicalJson = JSON.stringify(loaded.state);
     const id = await evidenceId(tradeId); this.#guard(epoch);
     const sessionId = this.#session!.sessionId;
     const previous = value(await this.#vault.read(sessionId, id)); this.#guard(epoch);
     if (previous !== null && (previous.kind !== 'preference' || previous.schemaVersion !== 1)) fail('INTEGRITY_FAILURE');
-    const bytes = new TextEncoder().encode(JSON.stringify({ format: EVIDENCE_FORMAT, tradeId, stateJson }));
+    const bytes = new TextEncoder().encode(JSON.stringify({ format: EVIDENCE_FORMAT, tradeId, stateJson: canonicalJson }));
     try {
       if (bytes.length > MAX_PAYLOAD_BYTES) fail('LIMIT_EXCEEDED');
       const payload = encodeBase64url(bytes);
@@ -915,7 +945,7 @@ export class LocalnetController {
           [{ op: 'put', record: { id, kind: 'preference', schemaVersion: 1, payload } }], this.#operation.signal, () => this.#guard(epoch)));
         this.#guard(epoch);
       }
-      trade.evidenceJson = stateJson;
+      trade.evidenceJson = canonicalJson;
     } finally { bytes.fill(0); }
   }
   async #clearEvidence(tradeId: string): Promise<void> {
@@ -1123,14 +1153,19 @@ export class LocalnetController {
     if (!this.#wallet) fail('WALLET_REQUIRED');
     const epoch = this.#epoch, now = this.#seconds();
     let orderId = random(32), revision = 1, createdAt = now;
+    let editedPrior: VerifiedAd | null = null;
     if (command.sourceAdKey !== undefined) {
       const found = this.#book!.revalidate(command.sourceAdKey);
       if (!found.ok) fail('AD_UNAVAILABLE');
       if (found.ad.author !== this.#publicKey || found.ad.ad.maker !== this.#publicKey || found.ad.ad.networkId !== this.#config.network.id) fail('UNAUTHORIZED');
-      if (found.ad.ad.revision >= MAX_REVISION) fail('LIMIT_EXCEEDED');
-      orderId = found.ad.ad.orderId;
-      revision = found.ad.ad.revision + 1;
-      createdAt = Math.max(now, found.ad.createdAt);
+      // Consumed listings refuse new takes under their original orderId, so editing one publishes a fresh orderId.
+      if (!this.#isOwnAdConsumed(found.ad)) {
+        if (found.ad.ad.revision >= MAX_REVISION) fail('LIMIT_EXCEEDED');
+        orderId = found.ad.ad.orderId;
+        revision = found.ad.ad.revision + 1;
+        createdAt = Math.max(now, found.ad.createdAt);
+        editedPrior = found.ad;
+      }
     }
     const event = await createAdEvent(this.#eventCrypto!, { app: 'p2p-offramp', v: 1, orderId, revision, networkId: this.#config.network.id,
       assetId: asset.id, amountMin: command.amountBaseUnits, amountMax: command.amountBaseUnits, currency: command.currency, railClass: 'bank-transfer',
@@ -1139,6 +1174,15 @@ export class LocalnetController {
     const ingested = this.#book!.ingest(event);
     if (ingested !== 'accepted' && ingested !== 'replaced') fail('AD_UNAVAILABLE');
     await this.#publishEvent(event);
+    if (editedPrior && (asset.id !== editedPrior.ad.assetId || command.amountBaseUnits !== editedPrior.ad.amountMin ||
+        command.amountBaseUnits !== editedPrior.ad.amountMax || command.currency !== editedPrior.ad.currency)) {
+      const failure = await this.#cancelUnansweredTakes(editedPrior);
+      if (failure) {
+        fail(failure === 'NEGOTIATION_STILL_OPEN' ? 'AD_EDIT_STILL_OPEN'
+          : failure === 'NEGOTIATION_PARTLY_OPEN' ? 'AD_EDIT_PARTLY_OPEN'
+          : failure);
+      }
+    }
   }
   #withdrawEventId(entry: VerifiedAd): string | null {
     return entry.author === this.#publicKey && entry.ad.networkId === this.#config.network.id ? entry.eventId : null;
@@ -1252,6 +1296,8 @@ export class LocalnetController {
       if (expiresAtMs > nowMs) {
         const ttlMs = Math.min(RETRANSMIT_LIMITS.maxTtlMs, Math.max(1, expiresAtMs - nowMs));
         const category = message.state === 'accepted' ? 'negotiation-accept' : 'negotiation-offer';
+        this.#deliveryTracker!.pruneExpired(nowMs);
+        this.#retransmit!.pruneExpired(nowMs);
         const registered = this.#retransmit!.register({
           event: message.recipientWrap,
           category,
@@ -1261,7 +1307,7 @@ export class LocalnetController {
           initialOutcomes: outcomes,
         });
         if (registered.ok) {
-          this.#deliveryTracker!.registerMessage({
+          const tracked = this.#deliveryTracker!.registerMessage({
             messageId: message.rumorId,
             signedEventId: message.recipientWrap.id,
             relayIds: [LOCALNET_RELAY_ENDPOINT.endpointId],
@@ -1269,16 +1315,20 @@ export class LocalnetController {
             expiresAtMs,
             initialStatus: 'pending',
           });
-          this.#deliveryTracker!.recordBatchOutcomes(
-            message.rumorId,
-            message.recipientWrap.id,
-            this.#toTrackerOutcomes(outcomes),
-            nowMs,
-          );
-          this.#sessionDelivery.set(sessionId, { message, eventId: message.recipientWrap.id, expiresAtSeconds });
-          if (this.#sessionDelivery.size > MAX_SESSIONS) {
-            const oldestKey = this.#sessionDelivery.keys().next().value!;
-            this.#dropSessionDelivery(oldestKey);
+          if (tracked.ok) {
+            this.#deliveryTracker!.recordBatchOutcomes(
+              message.rumorId,
+              message.recipientWrap.id,
+              this.#toTrackerOutcomes(outcomes),
+              nowMs,
+            );
+            this.#sessionDelivery.set(sessionId, { message, eventId: message.recipientWrap.id, expiresAtSeconds });
+            if (this.#sessionDelivery.size > MAX_SESSIONS) {
+              const oldestKey = this.#sessionDelivery.keys().next().value!;
+              this.#dropSessionDelivery(oldestKey);
+            }
+          } else {
+            this.#retransmit!.remove(message.recipientWrap.id);
           }
         }
       }
@@ -1333,17 +1383,24 @@ export class LocalnetController {
       publish: async (immutableEvent: NostrEvent) => this.#publishWithOutcomes(immutableEvent),
     });
     this.#guard(epoch);
+    const observedAtMs = Math.max(nowMs, this.#now());
     if (!retried.ok) {
+      this.#deliveryTracker!.recordBatchOutcomes(
+        held.message.rumorId,
+        held.eventId,
+        [{ relayId: LOCALNET_RELAY_ENDPOINT.endpointId, status: 'unknown', unknownReason: 'transport-aborted' }],
+        observedAtMs,
+      );
       if (retried.error === 'EXPIRED' || retried.error === 'ALREADY_ACCEPTED' || retried.error === 'NOT_FOUND') {
         this.#dropSessionDelivery(sessionId);
       }
-      fail('DELIVERY_RETRY_UNAVAILABLE');
+      fail(retried.error === 'PUBLISH_FAILED' ? 'RELAY_ACK_UNKNOWN' : 'DELIVERY_RETRY_UNAVAILABLE');
     }
     this.#deliveryTracker!.recordBatchOutcomes(
       held.message.rumorId,
       held.eventId,
       this.#toTrackerOutcomes(retried.value.outcomes),
-      this.#now(),
+      observedAtMs,
     );
     if (!retried.value.outcomes.some(outcome => outcome.status === 'accepted')) fail('RELAY_ACK_UNKNOWN');
     this.#dropSessionDelivery(sessionId);
@@ -1431,6 +1488,7 @@ export class LocalnetController {
     }
     this.#intents = value(await this.#journal!.list(signal)); guard();
     if (!this.#intentsSettled(id)) fail('TRADE_NOT_ARCHIVABLE');
+    if (this.#recipientCreditBlocksArchive(trade)) fail('DEFERRED_CREDIT_PENDING');
     const recordIds = [trade.recordId, await this.#historyId(id), await consentId(id, trade.role), await evidenceId(id)]; guard();
     // Block the terms durably first: a redelivered or repeated offer must not bring the deleted trade back.
     value(await this.#ports!.replay.tombstone(id, this.#replayScope(trade))); guard();
@@ -2033,6 +2091,15 @@ export class LocalnetController {
   async #refresh(): Promise<void> {
     for (const trade of this.#trades.values()) { trade.settlement = null; trade.recipientCredit = null; trade.withdrawalReceipt = null; }
     const epoch = this.#epoch; this.#guard(epoch);
+    const pruneNowMs = this.#now();
+    this.#deliveryTracker?.pruneExpired(pruneNowMs);
+    this.#retransmit?.pruneExpired(pruneNowMs);
+    const pruneNowSeconds = Math.floor(pruneNowMs / 1000);
+    for (const [id, entry] of this.#chatDelivery) {
+      if (pruneNowSeconds >= entry.expiresAtSeconds && !this.#deliveryTracker?.getMessage(id, pruneNowMs).ok) {
+        this.#chatDelivery.delete(id);
+      }
+    }
     const intents = value(await this.#journal!.list(this.#operation.signal)); this.#guard(epoch);
     const signal = this.#operation.signal;
     /** Null when this one record cannot be classified. Whatever ends the session, the wallet or the chain still ends the refresh. */
@@ -2205,7 +2272,9 @@ export class LocalnetController {
   }
   #trackChat(tradeId: string, messageId: string, recipientWrap: NostrEvent, outcomes: readonly PublishResult[]): void {
     const nowMs = this.#now(), ttlMs = MESSAGE_TTL_SECONDS * 1000, expiresAtMs = nowMs + ttlMs;
-    this.#deliveryTracker!.registerMessage({
+    this.#deliveryTracker!.pruneExpired(nowMs);
+    this.#retransmit!.pruneExpired(nowMs);
+    const tracked = this.#deliveryTracker!.registerMessage({
       messageId,
       signedEventId: recipientWrap.id,
       relayIds: [LOCALNET_RELAY_ENDPOINT.endpointId],
@@ -2213,6 +2282,7 @@ export class LocalnetController {
       expiresAtMs,
       initialStatus: 'pending',
     });
+    if (!tracked.ok) return;
     this.#deliveryTracker!.recordBatchOutcomes(messageId, recipientWrap.id, this.#toTrackerOutcomes(outcomes), nowMs);
     if (!outcomes.some(outcome => outcome.status === 'accepted')) {
       this.#retransmit!.register({
@@ -2260,17 +2330,24 @@ export class LocalnetController {
       publish: async (immutableEvent: NostrEvent) => this.#publishChat(immutableEvent),
     });
     this.#guard(epoch);
+    const observedAtMs = Math.max(nowMs, this.#now());
     if (!retried.ok) {
+      this.#deliveryTracker!.recordBatchOutcomes(
+        tracked.messageId,
+        tracked.eventId,
+        [{ relayId: LOCALNET_RELAY_ENDPOINT.endpointId, status: 'unknown', unknownReason: 'transport-aborted' }],
+        observedAtMs,
+      );
       if (retried.error === 'EXPIRED' || retried.error === 'ALREADY_ACCEPTED' || retried.error === 'NOT_FOUND') {
         this.#retransmit!.remove(tracked.eventId);
       }
-      fail('DELIVERY_RETRY_UNAVAILABLE');
+      fail(retried.error === 'PUBLISH_FAILED' ? 'CHAT_DELIVERY_UNKNOWN' : 'DELIVERY_RETRY_UNAVAILABLE');
     }
     this.#deliveryTracker!.recordBatchOutcomes(
       tracked.messageId,
       tracked.eventId,
       this.#toTrackerOutcomes(retried.value.outcomes),
-      this.#now(),
+      observedAtMs,
     );
     if (!retried.value.outcomes.some(outcome => outcome.status === 'accepted')) fail('CHAT_DELIVERY_UNKNOWN');
     this.#retransmit!.remove(tracked.eventId);

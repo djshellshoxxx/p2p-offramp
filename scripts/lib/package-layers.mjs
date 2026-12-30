@@ -4,10 +4,8 @@
  * architecture change and belongs in review. identity, nostr-crypto and messaging form an existing cycle; it is
  * recorded here, not endorsed, and must not grow.
  *
- * Known limit: scripts/check-import-boundaries.mjs applies these rows to packages/<name>/src, to the package index
- * files and to its listed side entries only. A source file elsewhere under packages/<name>/ (a root file that is not an
- * index, or a directory such as worker/) is not scanned for layer edges by that check. The package declaration drift
- * test under packages/governance/test is the backstop for those files.
+ * scripts/check-import-boundaries.mjs applies these rows to every non-test source under packages/<name>/. Left out: the
+ * package's own test/ and tests/ directories, *.test.* and *.spec.* files outside src/, and installed node_modules.
  */
 const layers = {
   arbitration: [],

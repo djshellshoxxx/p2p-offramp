@@ -71,7 +71,8 @@ export async function world(t) {
     registrySha256: createHash('sha256').update(registryJson).digest('hex'), escrowLayouts: { [runtime]: 'canonical-get-trade-v1' }, relayUrl: 'ws://127.0.0.1:18501/' }));
   // `now` is the device clock; `lag` is how many seconds the latest block's timestamp trails it (a quiet node mines no new block);
   // `finalizedLag` is how many seconds the finalized block trails the latest one. `tokens` maps a token address to its reads.
-  const chain = { now: 1_800_000_000, lag: 0, finalizedLag: 0, chainId: '0x7a69', code, codes: new Map(), escrows: new Map(), tokens: new Map(),
+  const creditSelector = keccak256(new TextEncoder().encode('pendingWithdrawals(address,address)')).slice(0, 10);
+  const chain = { now: 1_800_000_000, lag: 0, finalizedLag: 0, chainId: '0x7a69', code, codes: new Map(), escrows: new Map(), credits: new Map(), tokens: new Map(),
     counts: { signatures: 0, sends: 0, connects: 0 }, hold: null };
   const accounts = KEYS.map(privateKeyToAccount), addresses = accounts.map(account => account.address.toLowerCase()), hub = relay(), parties = [];
   async function party(index, store = memoryStore(), options = {}) {
@@ -96,6 +97,7 @@ export async function world(t) {
         if (method === 'eth_call') {
           const token = chain.tokens.get(params[0].to.toLowerCase());
           if (token) return `0x${BigInt(params[0].data.startsWith('0xdd62ed3e') ? token.allowance : token.balance).toString(16).padStart(64, '0')}`;
+          if (params[0].data.startsWith(creditSelector)) return chain.credits.get(params[0].data.slice(10)) ?? `0x${'0'.repeat(64)}`;
           return chain.escrows.get(params[0].data.slice(10)) ?? `0x${'0'.repeat(384)}`;
         }
         if (method === 'eth_blockNumber') return chain.finalizedLag > 0 ? '0x11' : '0x10';

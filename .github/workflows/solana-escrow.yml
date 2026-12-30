@@ -44,18 +44,20 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+env:
+  AGAVE_VERSION: v4.1.2
+  # SHA-256 of solana-release-x86_64-unknown-linux-gnu.tar.bz2 recorded at first download (2026-11-04).
+  AGAVE_SHA256: 5991d027a686eb419a709a479178b33eb83501e8a2bfbf599a81a286bfcbf770
+  ANCHOR_VERSION: 1.2.2
+  ANCHOR_SHA256: e2c35a973bcfe476f3a89b120e99820f917229faf33d3e71f6625bd94199e741
+  CARGO_TERM_COLOR: never
 jobs:
-  program:
+  # One program build, shared by the two gate jobs below through an artifact whose SHA-256 is checked on arrival.
+  program-build:
     runs-on: ubuntu-26.04
-    # Both independent validator gates wait through the contract's 1800-second refund minimum.
-    timeout-minutes: 150
-    env:
-      AGAVE_VERSION: v4.1.2
-      # SHA-256 of solana-release-x86_64-unknown-linux-gnu.tar.bz2 recorded at first download (2026-11-04).
-      AGAVE_SHA256: 5991d027a686eb419a709a479178b33eb83501e8a2bfbf599a81a286bfcbf770
-      ANCHOR_VERSION: 1.2.2
-      ANCHOR_SHA256: e2c35a973bcfe476f3a89b120e99820f917229faf33d3e71f6625bd94199e741
-      CARGO_TERM_COLOR: never
+    timeout-minutes: 30
+    outputs:
+      sha256: ${{ steps.program-hash.outputs.sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, official ref checked 2026-10-24
         with:
@@ -101,6 +103,108 @@ jobs:
       - name: Build program (SBPF v3, platform-tools v1.54)
         working-directory: contracts/solana
         run: cargo build-sbf --manifest-path programs/basic-escrow/Cargo.toml --features localnet --arch v3 -- --locked
+      - name: Record the program digest
+        id: program-hash
+        run: |
+          set -euo pipefail
+          digest="$(sha256sum contracts/solana/target/deploy/basic_escrow.so)"
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2, official tag checked 2026-11-07
+        with:
+          name: basic-escrow-program
+          path: contracts/solana/target/deploy/basic_escrow.so
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+  program-client:
+    needs: [program-build]
+    runs-on: ubuntu-26.04
+    # The validator gate waits through the contract's 1800-second refund minimum.
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, official ref checked 2026-10-24
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4, official ref checked 2026-10-24
+        with:
+          node-version: '24.19.0'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Install pinned Agave and Anchor CLI
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSfL -o "$RUNNER_TEMP/agave.tar.bz2" \
+            "https://github.com/anza-xyz/agave/releases/download/$AGAVE_VERSION/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+          echo "$AGAVE_SHA256  $RUNNER_TEMP/agave.tar.bz2" | sha256sum -c
+          tar -xjf "$RUNNER_TEMP/agave.tar.bz2" -C "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 -sSfL -o "$RUNNER_TEMP/anchor" \
+            "https://github.com/solana-foundation/anchor/releases/download/v$ANCHOR_VERSION/anchor-$ANCHOR_VERSION-x86_64-unknown-linux-gnu"
+          echo "$ANCHOR_SHA256  $RUNNER_TEMP/anchor" | sha256sum -c
+          chmod 755 "$RUNNER_TEMP/anchor"
+          echo "$RUNNER_TEMP/solana-release/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0, official tag checked 2026-11-07
+        with:
+          name: basic-escrow-program
+          path: contracts/solana/target/deploy
+      - name: Verify the downloaded program is the one program-build produced
+        env:
+          PROGRAM_SHA256: ${{ needs.program-build.outputs.sha256 }}
+        run: echo "$PROGRAM_SHA256  contracts/solana/target/deploy/basic_escrow.so" | sha256sum -c
+      - name: Real validator client acceptance including refund and recovery
+        timeout-minutes: 50
+        env:
+          SOLANA_LOCALNET_DIR: ${{ github.workspace }}/contracts/solana/target/client-localnet
+        run: node --import ./scripts/test-support/register-tsx.mjs contracts/solana/localnet/client-run.mjs
+  # Both independent validator gates wait through the contract's 1800-second refund minimum.
+  # The browser gate compiles its own browser-localnet fixture program for the genesis it starts.
+  program-browser:
+    needs: [program-build]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, official ref checked 2026-10-24
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4, official ref checked 2026-10-24
+        with:
+          node-version: '24.19.0'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      # Restore on every run; save (last step) only on a push to main, so a pull_request run can never seed the
+      # cache that main restores. restore/ and save/ exist at this v4.3.0 commit (checked 2026-11-18).
+      - id: solana-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, tag resolved 2026-11-04
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cache/solana
+          key: solana-deps-${{ runner.os }}-agave-v4.1.2-${{ hashFiles('contracts/solana/Cargo.lock') }}
+      - name: Install pinned Agave and Anchor CLI
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSfL -o "$RUNNER_TEMP/agave.tar.bz2" \
+            "https://github.com/anza-xyz/agave/releases/download/$AGAVE_VERSION/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+          echo "$AGAVE_SHA256  $RUNNER_TEMP/agave.tar.bz2" | sha256sum -c
+          tar -xjf "$RUNNER_TEMP/agave.tar.bz2" -C "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 -sSfL -o "$RUNNER_TEMP/anchor" \
+            "https://github.com/solana-foundation/anchor/releases/download/v$ANCHOR_VERSION/anchor-$ANCHOR_VERSION-x86_64-unknown-linux-gnu"
+          echo "$ANCHOR_SHA256  $RUNNER_TEMP/anchor" | sha256sum -c
+          chmod 755 "$RUNNER_TEMP/anchor"
+          echo "$RUNNER_TEMP/solana-release/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Rust toolchain from rust-toolchain.toml
+        working-directory: contracts/solana
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0, official tag checked 2026-11-07
+        with:
+          name: basic-escrow-program
+          path: contracts/solana/target/deploy
+      - name: Verify the downloaded program is the one program-build produced
+        env:
+          PROGRAM_SHA256: ${{ needs.program-build.outputs.sha256 }}
+        run: echo "$PROGRAM_SHA256  contracts/solana/target/deploy/basic_escrow.so" | sha256sum -c
       # The LiteSVM tests embed target/deploy/basic_escrow.so, so lint of all targets runs after the build.
       - name: Lint
         working-directory: contracts/solana
@@ -113,13 +217,8 @@ jobs:
         run: |
           anchor idl build -p basic_escrow -o "$RUNNER_TEMP/basic_escrow.json" -- --features localnet --locked
           diff -u idl/basic_escrow.json "$RUNNER_TEMP/basic_escrow.json"
-      - name: Real validator client acceptance including refund and recovery
-        timeout-minutes: 50
-        env:
-          SOLANA_LOCALNET_DIR: ${{ github.workspace }}/contracts/solana/target/client-localnet
-        run: node --import ./scripts/test-support/register-tsx.mjs contracts/solana/localnet/client-run.mjs
-      # A validator ledger grows by gigabytes over a real-time refund wait, and the browser gate starts a second
-      # one on the same disk. Drop the finished gate's ledger and the host build output; target/deploy stays.
+      # A validator ledger grows by gigabytes over a real-time refund wait. The client gate runs on its own runner;
+      # here the host build output of the lint and test gates is dropped before the browser gate's ledger. target/deploy stays.
       - name: Release disk held by finished gates
         run: |
           df -h "$GITHUB_WORKSPACE" /tmp
@@ -146,3 +245,19 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cache/solana
           key: ${{ steps.solana-cache.outputs.cache-primary-key }}
+  # The required check. It runs even when a part fails or is skipped, and succeeds only when all three did.
+  program:
+    needs: [program-build, program-client, program-browser]
+    if: ${{ always() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every part of the Solana gate to succeed
+        env:
+          PROGRAM_BUILD_RESULT: ${{ needs.program-build.result }}
+          PROGRAM_CLIENT_RESULT: ${{ needs.program-client.result }}
+          PROGRAM_BROWSER_RESULT: ${{ needs.program-browser.result }}
+        run: |
+          test "$PROGRAM_BUILD_RESULT" = success
+          test "$PROGRAM_CLIENT_RESULT" = success
+          test "$PROGRAM_BROWSER_RESULT" = success
