@@ -64,6 +64,7 @@ const NativeError = Error;
 const NativeSet = Set;
 const NativeMap = Map;
 const NativeWeakMap = WeakMap;
+const NativeWeakRef = typeof WeakRef === 'function' ? WeakRef : undefined;
 const NativeUint8Array = Uint8Array;
 const NativeString = String;
 const NativeAbortController = typeof AbortController === 'function' ? AbortController : undefined;
@@ -93,12 +94,16 @@ const stringCharCodeAt = String.prototype.charCodeAt;
 const symbolIterator = Symbol.iterator;
 const setAdd = NativeSet.prototype.add;
 const setHas = NativeSet.prototype.has;
+const setValues = NativeSet.prototype.values;
 const setSizeGet = objectGetOwnPropertyDescriptor(NativeSet.prototype, 'size')!.get!;
+const setIterNext = (objectGetPrototypeOf(new NativeSet().values()) as { next(): IteratorResult<unknown> }).next;
 const mapGet = NativeMap.prototype.get;
+const mapHas = NativeMap.prototype.has;
 const mapSet = NativeMap.prototype.set;
 const weakMapGet = NativeWeakMap.prototype.get;
 const weakMapSet = NativeWeakMap.prototype.set;
 const weakMapDelete = NativeWeakMap.prototype.delete;
+const weakRefDeref = NativeWeakRef ? NativeWeakRef.prototype.deref : undefined;
 const typedArrayFill = (objectGetPrototypeOf(NativeUint8Array.prototype) as { fill: (value: number, start?: number, end?: number) => Uint8Array }).fill;
 
 const nativeSignalPrototype = NativeAbortSignal ? NativeAbortSignal.prototype : undefined;
@@ -276,9 +281,270 @@ function isLowerHex(value: unknown, expectedLength: number): value is string {
   return true;
 }
 
+type ObjectSlotKind = 'map' | 'set' | 'weakref';
+interface SymbolObjectSpec {
+  readonly proto: object;
+  readonly slot: ObjectSlotKind;
+}
+
+const SIGNAL_SYMBOL_SCHEMA = (() => {
+  const primitiveTypes = new NativeMap<symbol, 'boolean' | 'number'>();
+  const objectSpecs = new NativeMap<symbol, SymbolObjectSpec>();
+  let kEventsSym: symbol | undefined;
+  let kReasonSym: symbol | undefined;
+  let rootProto: object | null | undefined;
+  let listenerProto: object | undefined;
+  let listenerWeakGet: ((this: unknown) => unknown) | undefined;
+  let safeWeakRefProto: object | undefined;
+
+  if (!NativeAbortController || !abortControllerSignalGet || !abortControllerAbort ||
+      !nativeAddListener || !nativeRemoveListener) {
+    return { primitiveTypes, objectSpecs, kEventsSym, kReasonSym, rootProto, listenerProto, listenerWeakGet, safeWeakRefProto };
+  }
+  try {
+    const ac1 = new NativeAbortController();
+    const sig1 = reflectApply(abortControllerSignalGet, ac1, []) as AbortSignal;
+    const freshSyms = objectGetOwnPropertySymbols(sig1);
+    const initiallyUndefined = new NativeSet<symbol>();
+    for (let i = 0; i < freshSyms.length; i++) {
+      const sym = freshSyms[i]!;
+      const d = objectGetOwnPropertyDescriptor(sig1, sym);
+      if (!d || !objectHasOwn(d, 'value')) continue;
+      if (d.value === undefined) {
+        reflectApply(setAdd, initiallyUndefined, [sym]);
+      } else if (typeof d.value === 'boolean' || typeof d.value === 'number') {
+        reflectApply(mapSet, primitiveTypes, [sym, typeof d.value]);
+      }
+    }
+
+    const noop = (): void => {};
+    reflectApply(nativeAddListener, sig1, ['abort', noop, ONCE_LISTENER_OPTIONS]);
+    const afterListenSyms = objectGetOwnPropertySymbols(sig1);
+    for (let i = 0; i < afterListenSyms.length; i++) {
+      const sym = afterListenSyms[i]!;
+      const d = objectGetOwnPropertyDescriptor(sig1, sym);
+      if (!d || !objectHasOwn(d, 'value')) continue;
+      const v: unknown = d.value;
+      if (v !== null && typeof v === 'object' && reflectApply(setHas, initiallyUndefined, [sym])) {
+        try {
+          reflectApply(mapHas, v, ['abort']);
+          const proto = objectGetPrototypeOf(v) as object | null;
+          if (proto !== null) {
+            kEventsSym = sym;
+            reflectApply(mapSet, objectSpecs, [sym, { proto, slot: 'map' }]);
+            const root: unknown = reflectApply(mapGet, v, ['abort']);
+            if (typeof root === 'object' && root !== null) {
+              rootProto = objectGetPrototypeOf(root) as object | null;
+              const nextDesc = objectGetOwnPropertyDescriptor(root, 'next');
+              if (nextDesc && objectHasOwn(nextDesc, 'value') && typeof nextDesc.value === 'object' && nextDesc.value !== null) {
+                const lProto = objectGetPrototypeOf(nextDesc.value) as object | null;
+                if (lProto !== null) {
+                  listenerProto = lProto;
+                  const weakDesc = objectGetOwnPropertyDescriptor(lProto, 'weak');
+                  if (weakDesc && typeof weakDesc.get === 'function') {
+                    listenerWeakGet = weakDesc.get as (this: unknown) => unknown;
+                  }
+                }
+              }
+            }
+          }
+        } catch { /* not a Map */ }
+      }
+    }
+    reflectApply(nativeRemoveListener, sig1, ['abort', noop]);
+
+    const acAbort = new NativeAbortController();
+    const sigAbort = reflectApply(abortControllerSignalGet, acAbort, []) as AbortSignal;
+    reflectApply(abortControllerAbort, acAbort, []);
+    const abortedSyms = objectGetOwnPropertySymbols(sigAbort);
+    for (let i = 0; i < abortedSyms.length; i++) {
+      const sym = abortedSyms[i]!;
+      if (sym === kEventsSym) continue;
+      if (!reflectApply(setHas, initiallyUndefined, [sym])) continue;
+      const d = objectGetOwnPropertyDescriptor(sigAbort, sym);
+      if (d && objectHasOwn(d, 'value') && d.value !== undefined) {
+        kReasonSym = sym;
+        break;
+      }
+    }
+
+    if (nativeSignalAny) {
+      const acSrc = new NativeAbortController();
+      const sigSrc = reflectApply(abortControllerSignalGet, acSrc, []) as AbortSignal;
+      const comp = nativeSignalAny([sigSrc]);
+      reflectApply(nativeAddListener, comp, ['abort', noop, ONCE_LISTENER_OPTIONS]);
+      const probeObjects = [comp, sigSrc];
+      for (let p = 0; p < probeObjects.length; p++) {
+        const target = probeObjects[p]!;
+        const syms = objectGetOwnPropertySymbols(target);
+        for (let i = 0; i < syms.length; i++) {
+          const sym = syms[i]!;
+          if (sym === kEventsSym || sym === kReasonSym || reflectApply(mapHas, objectSpecs, [sym])) continue;
+          const d = objectGetOwnPropertyDescriptor(target, sym);
+          if (!d || !objectHasOwn(d, 'value')) continue;
+          const v: unknown = d.value;
+          if (typeof v === 'boolean' || typeof v === 'number') {
+            if (!reflectApply(mapHas, primitiveTypes, [sym])) {
+              reflectApply(mapSet, primitiveTypes, [sym, typeof v]);
+            }
+          } else if (typeof v === 'object' && v !== null) {
+            const proto = objectGetPrototypeOf(v) as object | null;
+            if (proto === null) continue;
+            let matched = false;
+            try {
+              reflectApply(setHas, v, [undefined]);
+              reflectApply(mapSet, objectSpecs, [sym, { proto, slot: 'set' }]);
+              matched = true;
+            } catch { /* not a Set */ }
+            if (!matched && weakRefDeref) {
+              try {
+                reflectApply(weakRefDeref, v, []);
+                safeWeakRefProto = proto;
+                reflectApply(mapSet, objectSpecs, [sym, { proto, slot: 'weakref' }]);
+              } catch { /* not a WeakRef */ }
+            }
+          }
+        }
+      }
+      reflectApply(nativeRemoveListener, comp, ['abort', noop]);
+    }
+  } catch { /* best-effort schema discovery; fails closed on unknown object symbols */ }
+
+  return { primitiveTypes, objectSpecs, kEventsSym, kReasonSym, rootProto, listenerProto, listenerWeakGet, safeWeakRefProto };
+})();
+
+function isGenuineWeakRef(value: unknown, expectedProto?: object): boolean {
+  if (!weakRefDeref || typeof value !== 'object' || value === null || hasProxyChain(value)) return false;
+  const proto = expectedProto ?? SIGNAL_SYMBOL_SCHEMA.safeWeakRefProto;
+  if (proto !== undefined && objectGetPrototypeOf(value) !== proto) return false;
+  if (reflectOwnKeys(value).length !== 0) return false;
+  try {
+    reflectApply(weakRefDeref, value, []);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedRootKey(key: PropertyKey): boolean {
+  return key === 'size' || key === 'next' || key === 'resistStopPropagation';
+}
+
+function isAllowedListenerKey(key: PropertyKey): boolean {
+  return key === 'next' || key === 'previous' || key === 'listener' ||
+    key === 'flags' || key === 'callback' || key === 'weakKeyRef';
+}
+
+function isValidEventMap(value: object): boolean {
+  if (!reflectApply(mapHas, value, ['abort'])) return true;
+  const root: unknown = reflectApply(mapGet, value, ['abort']);
+  if (root === undefined) return true;
+  if (typeof root !== 'object' || root === null || hasProxyChain(root)) return false;
+  if (SIGNAL_SYMBOL_SCHEMA.rootProto !== undefined &&
+      objectGetPrototypeOf(root) !== SIGNAL_SYMBOL_SCHEMA.rootProto) {
+    return false;
+  }
+  const rootKeys = reflectOwnKeys(root);
+  if (rootKeys.length > 3) return false;
+  for (let i = 0; i < rootKeys.length; i++) {
+    const key = rootKeys[i]!;
+    if (!isAllowedRootKey(key)) return false;
+    const d = objectGetOwnPropertyDescriptor(root, key);
+    if (!d || !objectHasOwn(d, 'value') || d.writable !== true) return false;
+  }
+  const sizeVal = readOwnData(root, 'size');
+  if (!integer(sizeVal) || sizeVal > 1024) return false;
+  const resistVal = readOwnData(root, 'resistStopPropagation');
+  if (resistVal !== ABSENT && typeof resistVal !== 'boolean') return false;
+  let prevNode: object = root;
+  let node = readOwnData(root, 'next');
+  let steps = 0;
+  while (node !== undefined && node !== null && node !== ABSENT) {
+    if (++steps > 1024) return false;
+    if (typeof node !== 'object' || hasProxyChain(node)) return false;
+    if (SIGNAL_SYMBOL_SCHEMA.listenerProto !== undefined &&
+        objectGetPrototypeOf(node) !== SIGNAL_SYMBOL_SCHEMA.listenerProto) {
+      return false;
+    }
+    const nodeKeys = reflectOwnKeys(node);
+    if (nodeKeys.length > 6) return false;
+    for (let i = 0; i < nodeKeys.length; i++) {
+      const key = nodeKeys[i]!;
+      if (!isAllowedListenerKey(key)) return false;
+      const d = objectGetOwnPropertyDescriptor(node, key);
+      if (!d || !objectHasOwn(d, 'value')) return false;
+    }
+    if (readOwnData(node, 'previous') !== prevNode) return false;
+    const flagsVal = readOwnData(node, 'flags');
+    if (typeof flagsVal !== 'number' || !numberIsSafeInteger(flagsVal)) return false;
+    const listenerVal = readOwnData(node, 'listener');
+    const weakKeyRefVal = readOwnData(node, 'weakKeyRef');
+    const isWeak = weakKeyRefVal !== ABSENT ||
+      (SIGNAL_SYMBOL_SCHEMA.listenerWeakGet !== undefined
+        ? reflectApply(SIGNAL_SYMBOL_SCHEMA.listenerWeakGet, node, []) === true
+        : (flagsVal & 16) !== 0);
+    if (isWeak) {
+      if (!isGenuineWeakRef(listenerVal)) return false;
+      const callbackVal = readOwnData(node, 'callback');
+      if (callbackVal !== ABSENT && callbackVal !== undefined &&
+          typeof callbackVal !== 'function' && !isGenuineWeakRef(callbackVal)) {
+        return false;
+      }
+      if (weakKeyRefVal !== ABSENT && weakKeyRefVal !== undefined && !isGenuineWeakRef(weakKeyRefVal)) {
+        return false;
+      }
+    }
+    prevNode = node;
+    node = readOwnData(node, 'next');
+  }
+  return (node === undefined || node === null) && steps === sizeVal;
+}
+
+function isValidOwnSymbolValue(sym: symbol, val: unknown): boolean {
+  if (hasProxyChain(val)) return false;
+  if (sym === SIGNAL_SYMBOL_SCHEMA.kReasonSym) return true;
+  const expectedPrim = reflectApply(mapGet, SIGNAL_SYMBOL_SCHEMA.primitiveTypes, [sym]) as 'boolean' | 'number' | undefined;
+  if (expectedPrim !== undefined) {
+    return typeof val === expectedPrim;
+  }
+  const objSpec = reflectApply(mapGet, SIGNAL_SYMBOL_SCHEMA.objectSpecs, [sym]) as SymbolObjectSpec | undefined;
+  if (objSpec !== undefined) {
+    if (val === undefined) return true;
+    if (typeof val !== 'object' || val === null) return false;
+    if (objectGetPrototypeOf(val) !== objSpec.proto) return false;
+    if (reflectOwnKeys(val).length !== 0) return false;
+    if (objSpec.slot === 'map') {
+      reflectApply(mapHas, val, ['abort']);
+      if (sym === SIGNAL_SYMBOL_SCHEMA.kEventsSym && !isValidEventMap(val)) return false;
+      return true;
+    }
+    if (objSpec.slot === 'set') {
+      reflectApply(setHas, val, [undefined]);
+      const setSize = reflectApply(setSizeGet, val, []) as number;
+      if (!integer(setSize) || setSize > 1024) return false;
+      const iter = reflectApply(setValues, val, []) as Iterator<unknown>;
+      for (let i = 0; i < setSize; i++) {
+        const step = reflectApply(setIterNext, iter, []) as IteratorResult<unknown>;
+        if (typeof step !== 'object' || step === null) return false;
+        if (readOwnData(step, 'done') === true) break;
+        if (!isGenuineWeakRef(readOwnData(step, 'value'))) return false;
+      }
+      return true;
+    }
+    if (objSpec.slot === 'weakref') {
+      return isGenuineWeakRef(val, objSpec.proto);
+    }
+    return false;
+  }
+  return val === undefined || typeof val === 'boolean' || typeof val === 'number' || typeof val === 'string';
+}
+
 function isValidAbortSignal(input: unknown): input is AbortSignal {
   if (typeof input !== 'object' || input === null) return false;
-  if (!nativeSignalPrototype || !nativeEventTargetPrototype || !abortSignalAbortedGet) return false;
+  if (!nativeSignalPrototype || !nativeEventTargetPrototype || !abortSignalAbortedGet ||
+      !nativeAddListener || !nativeRemoveListener) {
+    return false;
+  }
   try {
     if (nativeIsProxy) {
       if (hasProxyChain(input)) return false;
@@ -297,7 +563,7 @@ function isValidAbortSignal(input: unknown): input is AbortSignal {
       if (reflectApply(setHas, PROTOTYPE_HOOK_SYMBOLS, [sym])) return false;
       const d = objectGetOwnPropertyDescriptor(input, sym);
       if (!d || !objectHasOwn(d, 'value')) return false;
-      if (hasProxyChain(d.value)) return false;
+      if (!isValidOwnSymbolValue(sym, d.value)) return false;
     }
     if (nativeIsProxy && !hasAbortSignalBrand(input)) return false;
     const aborted = reflectApply(abortSignalAbortedGet, input, []);
@@ -309,6 +575,14 @@ function isValidAbortSignal(input: unknown): input is AbortSignal {
 
 const isAborted = (signal: AbortSignal): boolean =>
   reflectApply(abortSignalAbortedGet!, signal, []) as boolean;
+function tryIsAborted(signal: AbortSignal): boolean | null {
+  try {
+    const val: unknown = reflectApply(abortSignalAbortedGet!, signal, []);
+    return typeof val === 'boolean' ? val : null;
+  } catch {
+    return null;
+  }
+}
 const listen = (signal: AbortSignal, callback: () => void): void => {
   reflectApply(nativeAddListener!, signal, ['abort', callback, ONCE_LISTENER_OPTIONS]);
 };
@@ -623,9 +897,15 @@ export class RetentionService {
   }
   async #run<T>(signal: AbortSignal | undefined, operation: (job: Job) => Promise<T>): Promise<RetentionResult<T>> {
     if (signal !== undefined && !isValidAbortSignal(signal)) return error('INVALID_INPUT');
-    if (signal && isAborted(signal)) return error('CANCELLED');
+    if (signal) {
+      const preAborted = tryIsAborted(signal);
+      if (preAborted === null) return error('INVALID_INPUT');
+      if (preAborted) return error('CANCELLED');
+    }
     if (this.#active) return error('CONFLICT');
-    if (!NativeAbortController) return error('UNAVAILABLE');
+    if (!NativeAbortController || !abortControllerAbort || !abortControllerSignalGet || !abortSignalAbortedGet) {
+      return error('UNAVAILABLE');
+    }
     let job: Job | undefined;
     let listenerAttached = false;
     const abort = (): void => { if (job) abortController(job.controller); };
@@ -643,7 +923,9 @@ export class RetentionService {
         } catch {
           return error('INVALID_INPUT');
         }
-        if (isAborted(signal)) abort();
+        const postAborted = tryIsAborted(signal);
+        if (postAborted === null) return error('INVALID_INPUT');
+        if (postAborted) abort();
       }
       return { ok: true, value: await operation(job) };
     } catch (thrown) {
@@ -954,8 +1236,12 @@ export class JournalNativeRetentionAuthority implements NativeRetentionAuthority
   }
   async reviewNative(scope: RetentionScope, external: AbortSignal): Promise<NativeRetentionLease> {
     if (!isValidAbortSignal(external)) return fail('INVALID_INPUT');
-    if (isAborted(external)) return fail('NATIVE_PROOF_REQUIRED');
-    if (!NativeAbortController) return fail('UNAVAILABLE');
+    const preAborted = tryIsAborted(external);
+    if (preAborted === null) return fail('INVALID_INPUT');
+    if (preAborted) return fail('NATIVE_PROOF_REQUIRED');
+    if (!NativeAbortController || !abortControllerAbort || !abortControllerSignalGet || !abortSignalAbortedGet) {
+      return fail('UNAVAILABLE');
+    }
     const controller = new NativeAbortController();
     const signal = controllerSignal(controller);
     const abort = (): void => abortController(controller);
@@ -966,7 +1252,12 @@ export class JournalNativeRetentionAuthority implements NativeRetentionAuthority
     } catch {
       return fail('INVALID_INPUT');
     }
-    if (isAborted(external)) {
+    const postAborted = tryIsAborted(external);
+    if (postAborted === null) {
+      try { unlisten(external, abort); } catch {/* invalid foreign signal has no authority */}
+      return fail('INVALID_INPUT');
+    }
+    if (postAborted) {
       try { unlisten(external, abort); } catch {/* invalid foreign signal has no authority */}
       return fail('NATIVE_PROOF_REQUIRED');
     }
@@ -980,7 +1271,8 @@ export class JournalNativeRetentionAuthority implements NativeRetentionAuthority
     let last = numberNaN;
     let started = numberNaN;
     // No injected callback may run after this final owned lifecycle predicate.
-    const ownedCurrent = (): boolean => !this.#disposed && !proofDisposed && this.#epoch === epoch && !isAborted(signal);
+    const ownedCurrent = (): boolean =>
+      !this.#disposed && !proofDisposed && this.#epoch === epoch && !isAborted(signal) && tryIsAborted(external) === false;
     const dispose = (): void => {
       if (proofDisposed) return;
       proofDisposed = true;

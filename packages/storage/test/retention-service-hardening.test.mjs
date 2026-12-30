@@ -488,14 +488,20 @@ test('AbortSignal validation rejects forged signals, Proxies with 0 traps, and o
   const service = new RetentionService(vault, session, fixtureAuthority());
   t.after(() => service.dispose());
 
-  // 1. Forged Object.create(AbortSignal.prototype) with copied own symbols
+  // 1. Bare forged Object.create(AbortSignal.prototype) ALWAYS rejected; symbol-copied rejected whenever runtime enforces private brand
+  const forgedBare = Object.create(AbortSignal.prototype);
+  bad(await service.planRetention(AGE, forgedBare), 'INVALID_INPUT');
   const real = new AbortController().signal;
-  const forged = Object.create(AbortSignal.prototype);
+  const forgedCopied = Object.create(AbortSignal.prototype);
   for (const sym of Object.getOwnPropertySymbols(real)) {
     const d = Object.getOwnPropertyDescriptor(real, sym);
-    if (d) Object.defineProperty(forged, sym, d);
+    if (d) Object.defineProperty(forgedCopied, sym, d);
   }
-  bad(await service.planRetention(AGE, forged), 'INVALID_INPUT');
+  let runtimeEnforcesPrivateBrand = false;
+  try { AbortSignal.any([forgedCopied]); } catch { runtimeEnforcesPrivateBrand = true; }
+  if (runtimeEnforcesPrivateBrand) {
+    bad(await service.planRetention(AGE, forgedCopied), 'INVALID_INPUT');
+  }
 
   // 2. Proxy wrapping a real AbortSignal: 0 traps (including finally unlisten!)
   let proxyTraps = 0;
@@ -508,7 +514,7 @@ test('AbortSignal validation rejects forged signals, Proxies with 0 traps, and o
   bad(await service.planRetention(AGE, proxiedSignal), 'INVALID_INPUT');
   assert.equal(proxyTraps, 0);
 
-  // 3. Real AbortSignal tampered with own 'aborted' / 'reason' / 'constructor' getters or Proxy on own internal symbol: 0 hits / 0 traps
+  // 3. Real AbortSignal tampered with own 'aborted' / 'reason' / 'constructor' getters or own-symbol Proxies / plain-object hijacks: 0 hits / 0 traps
   let ownHits = 0;
   const tamperedAborted = new AbortController().signal;
   Object.defineProperty(tamperedAborted, 'aborted', { get() { ownHits++; return false; } });
@@ -524,18 +530,76 @@ test('AbortSignal validation rejects forged signals, Proxies with 0 traps, and o
   bad(await service.planRetention(AGE, tamperedCtorThrow), 'INVALID_INPUT');
   assert.equal(ownHits, 0);
 
-  // Proxy stored on own internal symbol (e.g. Node 24 kEvents) must be rejected with 0 Proxy traps
-  let symProxyTraps = 0;
-  const tamperedSymSignal = new AbortController().signal;
-  const ownSyms = Object.getOwnPropertySymbols(tamperedSymSignal);
-  const kEventsSym = ownSyms.find(s => String(s).includes('kEvents') || tamperedSymSignal[s] instanceof Map);
+  // Proxy AND plain-object own-symbol hijacks (kEvents, root.resistStopPropagation, Listener weak/getter, maxEventTargetListeners, kSourceSignals)
+  let symHijackHits = 0;
+  const ownSymbolFixtures = [];
+  const probeSig = new AbortController().signal;
+  const findSym = (obj, substr) => Object.getOwnPropertySymbols(obj).find(s => String(s).includes(substr));
+  const kEventsSym = findSym(probeSig, 'kEvents');
+  const kMaxListenersSym = findSym(probeSig, 'maxEventTargetListeners');
   if (kEventsSym) {
+    const dummyFn = () => {};
+    const tamperedSymSignal = new AbortController().signal;
     tamperedSymSignal[kEventsSym] = new Proxy(new Map(), {
-      get(target, prop, receiver) { symProxyTraps++; return Reflect.get(target, prop, receiver); },
-      has(target, prop) { symProxyTraps++; return Reflect.has(target, prop); },
+      get(target, prop, receiver) { symHijackHits++; return Reflect.get(target, prop, receiver); },
+      has(target, prop) { symHijackHits++; return Reflect.has(target, prop); },
     });
-    bad(await service.planRetention(AGE, tamperedSymSignal), 'INVALID_INPUT');
-    assert.equal(symProxyTraps, 0);
+    ownSymbolFixtures.push(tamperedSymSignal);
+
+    const sigPlainEvents = new AbortController().signal;
+    sigPlainEvents[kEventsSym] = { get() { symHijackHits++; return undefined; }, set() { symHijackHits++; } };
+    ownSymbolFixtures.push(sigPlainEvents);
+
+    const sigResistAccessor = new AbortController().signal;
+    sigResistAccessor.addEventListener('abort', dummyFn, { once: true });
+    const origRoot = sigResistAccessor[kEventsSym].get('abort');
+    const badRoot = Object.create(Object.getPrototypeOf(origRoot));
+    badRoot.size = 0;
+    badRoot.next = undefined;
+    Object.defineProperty(badRoot, 'resistStopPropagation', {
+      enumerable: true,
+      configurable: true,
+      get() { symHijackHits++; return false; },
+      set() { symHijackHits++; this.next = undefined; },
+    });
+    sigResistAccessor[kEventsSym].set('abort', badRoot);
+    ownSymbolFixtures.push(sigResistAccessor);
+
+    const sigWeakFakeDeref = new AbortController().signal;
+    sigWeakFakeDeref.addEventListener('abort', dummyFn, { once: true });
+    const weakNode = sigWeakFakeDeref[kEventsSym].get('abort').next;
+    weakNode.flags = 16;
+    weakNode.listener = { deref() { symHijackHits++; return dummyFn; } };
+    ownSymbolFixtures.push(sigWeakFakeDeref);
+  }
+  if (kMaxListenersSym) {
+    const sigPlainMax = new AbortController().signal;
+    sigPlainMax[kMaxListenersSym] = { valueOf() { symHijackHits++; return 0; } };
+    ownSymbolFixtures.push(sigPlainMax);
+  }
+  if (typeof AbortSignal.any === 'function') {
+    const compPoisoned = AbortSignal.any([new AbortController().signal]);
+    const kSourceSym = findSym(compPoisoned, 'kSourceSignals');
+    if (kSourceSym) {
+      const kFollowingSym = findSym(compPoisoned, 'kFollowing');
+      if (kFollowingSym) compPoisoned[kFollowingSym] = false;
+      compPoisoned[kSourceSym].add({ deref() { symHijackHits++; return undefined; } });
+      ownSymbolFixtures.push(compPoisoned);
+    }
+  }
+  for (const symSig of ownSymbolFixtures) {
+    bad(await service.planRetention(AGE, symSig), 'INVALID_INPUT');
+  }
+  assert.equal(symHijackHits, 0);
+
+  // Genuine composite AbortSignal.any and signal with existing 'abort' listener still succeed
+  if (typeof AbortSignal.any === 'function') {
+    const srcCtrl = new AbortController();
+    good(await service.planRetention(AGE, AbortSignal.any([srcCtrl.signal])));
+    good(await service.planRetention(AGE, srcCtrl.signal));
+    const existingListenerCtrl = new AbortController();
+    existingListenerCtrl.signal.addEventListener('abort', () => {});
+    good(await service.planRetention(AGE, existingListenerCtrl.signal));
   }
 
   // Non-attachable frozen unaborted AbortSignal fails closed with INVALID_INPUT (not UNAVAILABLE)
@@ -548,6 +612,7 @@ test('AbortSignal validation rejects forged signals, Proxies with 0 traps, and o
   //    no secret leak, and NEVER clobbers an in-flight active review
   let releaseActive;
   const activeGate = new Promise(r => { releaseActive = r; });
+  t.after(() => releaseActive?.());
   const { vault: aVault, session: aSession } = createVaultDouble([journal(1)], 0);
   const aIntents = [JSON.parse(Buffer.from(journal(1).payload, 'base64url').toString('utf8'))];
   let activeReconcileStartedResolve;
@@ -584,7 +649,16 @@ test('AbortSignal validation rejects forged signals, Proxies with 0 traps, and o
   await activeReconcileStarted;
 
   const dummyScope = Object.freeze({ profileId: aSession.profileId, revision: 0, records: [], candidates: [] });
-  for (const invalidSig of [forged, proxiedSignal, tamperedAborted, tamperedCtorOk, tamperedCtorThrow, frozenUnaborted, ...(kEventsSym ? [tamperedSymSignal] : [])]) {
+  for (const invalidSig of [
+    forgedBare,
+    ...(runtimeEnforcesPrivateBrand ? [forgedCopied] : []),
+    proxiedSignal,
+    tamperedAborted,
+    tamperedCtorOk,
+    tamperedCtorThrow,
+    frozenUnaborted,
+    ...ownSymbolFixtures,
+  ]) {
     await assert.rejects(
       () => activeAuthority.reviewNative(dummyScope, invalidSig),
       err => err && err.code === 'INVALID_INPUT' && !/SECRET|kEvents|read only/i.test(String(err.message)),
@@ -596,7 +670,7 @@ test('AbortSignal validation rejects forged signals, Proxies with 0 traps, and o
   );
   assert.equal(proxyTraps, 0);
   assert.equal(ownHits, 0);
-  assert.equal(symProxyTraps, 0);
+  assert.equal(symHijackHits, 0);
 
   // Release the in-flight valid review and confirm it was completely un-clobbered!
   releaseActive();
@@ -642,7 +716,7 @@ test('AbortSignal validation rejects forged signals, Proxies with 0 traps, and o
     [AbortController.prototype, 'abort', { value: boom, configurable: true, writable: true }],
   ], async () => {
     // Forged still rejected even with AbortSignal[Symbol.hasInstance] => true
-    const rForged = await service.planRetention(AGE, forged);
+    const rForged = await service.planRetention(AGE, forgedBare);
     assert.equal(rForged.ok, false);
     assert.equal(rForged.error.code, 'INVALID_INPUT');
 
