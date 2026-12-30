@@ -1,7 +1,7 @@
 /** Deterministic local unsigned staging only. No signer, archive, deployment or publication action exists. */
 import {constants} from 'node:fs';
 import {lstat,open,opendir,realpath,mkdir,mkdtemp,writeFile,rm} from 'node:fs/promises';
-import {resolve,dirname,relative,sep,join} from 'node:path';
+import {resolve,dirname,relative,sep,join,isAbsolute} from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {execFile} from 'node:child_process';
@@ -18,14 +18,32 @@ import {FORMAT,APPROVAL,MAX_FILES,MAX_FILE_BYTES,MAX_TOTAL_BYTES,PUBLIC_COPIES,R
 
 const ROOT=fileURLToPath(new URL('../../',import.meta.url)),run=promisify(execFile);
 const fail=code=>{throw Error(code);};
+const nativeHasOwn=Object.hasOwn,nativeGetPrototypeOf=Object.getPrototypeOf,nativeOwnKeys=Reflect.ownKeys,nativeGetOwnPropertyDescriptor=Object.getOwnPropertyDescriptor;
+const isPlainObject=v=>{if(!v||typeof v!=='object'||Array.isArray(v))return false;const p=nativeGetPrototypeOf(v);return p===Object.prototype||p===null;};
 const cleanEnv=work=>Object.fromEntries(Object.entries({PATH:process.env.PATH,SystemRoot:process.env.SystemRoot,
  NODE_ENV:'production',TZ:'UTC',LANG:'C.UTF-8',LC_ALL:'C.UTF-8',TMPDIR:work,
  GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',NPM_CONFIG_USERCONFIG:'/dev/null',NPM_CONFIG_GLOBALCONFIG:resolve(work,'npm-global.conf'),NPM_CONFIG_IGNORE_SCRIPTS:'true',NPM_CONFIG_OFFLINE:'true'}).filter(([,value])=>typeof value==='string'));
 const git=async(args,env)=> (await run('git',args,{cwd:ROOT,env,maxBuffer:1024*1024})).stdout.trim();
-const same=(a,b)=>a.dev===b.dev&&a.ino===b.ino&&a.size===b.size&&a.mtimeNs===b.mtimeNs&&a.ctimeNs===b.ctimeNs;
-async function realDirectory(path){if(await realpath(path)!==path||(await lstat(path)).isSymbolicLink()||!(await lstat(path)).isDirectory())fail('DISTRIBUTION_DIRECTORY');}
+const same=(a,b)=>a.dev===b.dev&&a.ino===b.ino&&a.mode===b.mode&&a.size===b.size&&a.mtimeNs===b.mtimeNs&&a.ctimeNs===b.ctimeNs;
+async function realDirectory(path){
+ if(typeof path!=='string'||!path||path.length>4096||path.includes('\0'))fail('DISTRIBUTION_DIRECTORY');
+ let real,stat;
+ try{real=await realpath(path);stat=await lstat(path);}catch{fail('DISTRIBUTION_DIRECTORY');}
+ if(real!==path||stat.isSymbolicLink()||!stat.isDirectory())fail('DISTRIBUTION_DIRECTORY');
+}
+async function writeExclusiveNoFollow(target,bytes){
+ const handle=await open(target,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o644);
+ try{
+  let offset=0;
+  while(offset<bytes.length){
+   const{bytesWritten}=await handle.write(bytes,offset,bytes.length-offset,offset);
+   if(!bytesWritten)fail('DISTRIBUTION_WRITE_FAILED');
+   offset+=bytesWritten;
+  }
+ }finally{await handle.close();}
+}
 /** Nonblocking/no-follow bounded native read; never open an unlisted input to discover its contents. */
-async function readRegular(path,{executable=false,max=MAX_FILE_BYTES}={}){
+async function readRegular(path,executable=false,max=MAX_FILE_BYTES){
  const before=await lstat(path,{bigint:true});
  if(!before.isFile()||before.isSymbolicLink()||before.size<1n||before.size>BigInt(max)||!executable&&(before.mode&0o111n)!==0n)fail('DISTRIBUTION_FILE');
  const handle=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);let buffer;
@@ -40,9 +58,47 @@ async function readRegular(path,{executable=false,max=MAX_FILE_BYTES}={}){
 async function publicSource(path){
  if(!allowedSourceInputPath(path))fail('DISTRIBUTION_SOURCE_PATH');let target=ROOT;
  for(const part of path.split('/')){target=resolve(target,part);if((await lstat(target)).isSymbolicLink())fail('DISTRIBUTION_SOURCE_SYMLINK');}
- return readRegular(target,{executable:true});
+ return readRegular(target,true);
 }
-function text(bytes){try{const value=new TextDecoder('utf-8',{fatal:true}).decode(bytes);if(value.includes('\0')||/-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|[a-z][a-z0-9+.-]*:\/\/[^\s/"'<>]+@/i.test(value))fail('DISTRIBUTION_NON_PUBLIC_CONTENT');return value;}catch{fail('DISTRIBUTION_NON_TEXT');}}
+function hasPrivateKeyHeader(value){
+ const marker='PRIVATE KEY-----',prefix='-----BEGIN ';
+ let pos=0;
+ while((pos=value.indexOf(marker,pos))!==-1){
+  let i=pos-1;
+  while(i>=0){const c=value.charCodeAt(i);if((c>=65&&c<=90)||c===32)i--;else break;}
+  const start=i+1-5;
+  if(start>=0&&value.startsWith(prefix,start)&&(start+prefix.length===pos||(pos-1>start+prefix.length&&value.charCodeAt(pos-1)===32)))return true;
+  pos+=marker.length;
+ }
+ return false;
+}
+function isSchemeChar(c){return(c>=65&&c<=90)||(c>=97&&c<=122)||(c>=48&&c<=57)||c===43||c===45||c===46;}
+function isAsciiAlpha(c){return(c>=65&&c<=90)||(c>=97&&c<=122);}
+function isCredStop(value,j){
+ const c=value.charCodeAt(j);
+ if(c===47||c===34||c===39||c===60||c===62||c===32||(c>=9&&c<=13))return true;
+ return c>127&&/\s/.test(value[j]);
+}
+function hasCredentialUrl(value){
+ let pos=0;
+ while((pos=value.indexOf('://',pos))!==-1){
+  let i=pos-1,hasAlpha=false;
+  while(i>=0&&isSchemeChar(value.charCodeAt(i))){if(isAsciiAlpha(value.charCodeAt(i)))hasAlpha=true;i--;}
+  if(hasAlpha){
+   let j=pos+3,lastAt=-1;
+   while(j<value.length&&!isCredStop(value,j)){if(value.charCodeAt(j)===64)lastAt=j;j++;}
+   if(lastAt>pos+3)return true;
+  }
+  pos+=3;
+ }
+ return false;
+}
+function text(bytes){
+ let value;
+ try{value=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);}catch{fail('DISTRIBUTION_NON_TEXT');}
+ if(value.includes('\0')||hasPrivateKeyHeader(value)||hasCredentialUrl(value))fail('DISTRIBUTION_NON_PUBLIC_CONTENT');
+ return value;
+}
 function identity(path,bytes){return{path,bytes:bytes.length,sha256:sha256(bytes)};}
 async function inventory(directory,prefix='',allowed=()=>true){
  await realDirectory(directory);const files=new Map();let total=0;
@@ -86,14 +142,15 @@ async function buildPass(path,env){
  try{await run(process.execPath,['--input-type=module','--eval',CHILD,path],{cwd:ROOT,env,maxBuffer:8*1024*1024,timeout:120000});}
  catch{
   let code='BUILD_OR_DOCS_REFUSED';
-  try{const result=parseStrictJsonBytes(new Uint8Array(await readRegular(resolve(path,'builder-error.json'),{max:1024})),1024);
-   if(Object.keys(result).length===1&&['DOCS_STALE','SOURCE_CHANGED','CLIENT_BUILD_REFUSED','PORTAL_BUILD_REFUSED','TOOLS_UNAVAILABLE','BUILD_RESULT_INVALID'].includes(result.code))code=result.code;
+  try{const result=parseStrictJsonBytes(new Uint8Array(await readRegular(resolve(path,'builder-error.json'),false,1024)),1024);
+   if(isPlainObject(result)&&nativeOwnKeys(result).length===1&&nativeHasOwn(result,'code')&&['DOCS_STALE','SOURCE_CHANGED','CLIENT_BUILD_REFUSED','PORTAL_BUILD_REFUSED','TOOLS_UNAVAILABLE','BUILD_RESULT_INVALID'].includes(result.code))code=result.code;
   }catch{/* Never surface child stderr, environment, credentials or raw provider details. */}
   fail('DISTRIBUTION_'+code);
  }
  const evidence=parseStrictJsonBytes(new Uint8Array(await readRegular(resolve(path,'builder.json'))),MAX_FILE_BYTES);
- if(evidence.client?.ReleaseEnabled!==0||evidence.client.syntheticDemo!==false||evidence.client.testnet!==false||evidence.client.signedRelease!==false||
-    evidence.docs?.engineeringConsistency!==true||evidence.docs.semanticApproval!==false||evidence.docs.published!==false)fail('DISTRIBUTION_BUILD_PROOF');
+ if(!isPlainObject(evidence)||!isPlainObject(evidence.client)||!isPlainObject(evidence.docs)||!isPlainObject(evidence.portal)||
+    !nativeHasOwn(evidence.client,'ReleaseEnabled')||evidence.client.ReleaseEnabled!==0||evidence.client.syntheticDemo!==false||evidence.client.testnet!==false||evidence.client.signedRelease!==false||
+    evidence.docs.engineeringConsistency!==true||evidence.docs.semanticApproval!==false||evidence.docs.published!==false)fail('DISTRIBUTION_BUILD_PROOF');
  const files=await inventory(resolve(path,'client'),'client/',path=>allowedAssetPath('client/'+path));
  for(const[assetPath,bytes]of await inventory(resolve(path,'portal'),'portal/',path=>allowedAssetPath('portal/'+path)))files.set(assetPath,bytes);
  await verifyPortalDirectory(resolve(path,'portal'),evidence.portal);await scanBuild(resolve(path,'client'));
@@ -103,29 +160,52 @@ async function outputPath(outDir){
  if(typeof outDir!=='string'||!outDir||outDir.length>4096||outDir.includes('\0')||outDir.split(/[\\/]/).includes('..'))fail('DISTRIBUTION_OUTPUT');
  const directory=resolve(outDir);await realDirectory(dirname(directory));
  try{await lstat(directory);fail('DISTRIBUTION_OUTPUT_EXISTS');}catch(error){if(error.code!=='ENOENT')throw error;}
- const path=relative(ROOT,directory);
- if(!path.startsWith('..'+sep)&&path!=='..'&&!path.startsWith(sep)){
-  if(!path.startsWith('artifacts'+sep))fail('DISTRIBUTION_OUTPUT');
-  try{await run('git',['check-ignore','--quiet','--',path],{cwd:ROOT,env:cleanEnv(tmpdir())});}catch{fail('DISTRIBUTION_OUTPUT_NOT_IGNORED');}
+ const realRoot=await realpath(ROOT);
+ const roots=realRoot===ROOT?[ROOT]:[ROOT,realRoot];
+ for(const root of roots){
+  const path=relative(root,directory);
+  if(!isAbsolute(path)&&path!=='..'&&!path.startsWith('..'+sep)){
+   if(!path.startsWith('artifacts'+sep))fail('DISTRIBUTION_OUTPUT');
+   try{await run('git',['check-ignore','--quiet','--',path],{cwd:realRoot,env:cleanEnv(tmpdir())});}catch{fail('DISTRIBUTION_OUTPUT_NOT_IGNORED');}
+  }
  }
  return directory;
 }
-async function ownedRemove(path,owned){try{const current=await lstat(path,{bigint:true});if(!current.isSymbolicLink()&&current.dev===owned.dev&&current.ino===owned.ino)await rm(path,{recursive:true,force:true});}catch(error){if(error.code!=='ENOENT')throw error;}}
+async function ownedRemove(path,owned){try{const current=await lstat(path,{bigint:true});if(!current.isSymbolicLink()&&current.isDirectory()&&current.dev===owned.dev&&current.ino===owned.ino)await rm(path,{recursive:true,force:true});}catch(error){if(error.code!=='ENOENT')throw error;}}
 
 /** Exact local consistency against retained bytes; never signature/bootstrap or distribution authentication. */
 export async function verifyDistribution(directory,retained){
- const manifest=validateManifest(retained),files=await inventory(resolve(directory),'',path=>path==='distribution-manifest.json'||allowedAssetPath(path));
+ if(typeof directory!=='string'||!directory||directory.length>4096||directory.includes('\0')||directory.split(/[\\/]/).includes('..'))fail('DISTRIBUTION_DIRECTORY');
+ const resolvedDir=resolve(directory);
+ const manifest=validateManifest(retained),files=await inventory(resolvedDir,'',path=>path==='distribution-manifest.json'||allowedAssetPath(path));
  const actualManifest=files.get('distribution-manifest.json');files.delete('distribution-manifest.json');
  if(!actualManifest||!actualManifest.equals(manifestBytes(manifest))||files.size!==manifest.assets.length)fail('DISTRIBUTION_MANIFEST_MISMATCH');
  for(const asset of manifest.assets){const bytes=files.get(asset.path);if(!bytes||bytes.length!==asset.bytes||sha256(bytes)!==asset.sha256)fail('DISTRIBUTION_ASSET_MISMATCH');}
- await scanBuild(resolve(directory,'client'));
- const portal=parseStrictJsonBytes(new Uint8Array(files.get('portal/portal-build.json')),MAX_FILE_BYTES);await verifyPortalDirectory(resolve(directory,'portal'),portal);
+ await scanBuild(resolve(resolvedDir,'client'));
+ const clientEvidence=parseStrictJsonBytes(new Uint8Array(files.get('client/local-build-evidence.json')),MAX_FILE_BYTES);
+ if(!isPlainObject(clientEvidence)||!nativeHasOwn(clientEvidence,'ReleaseEnabled')||clientEvidence.ReleaseEnabled!==0||
+    clientEvidence.syntheticDemo!==false||clientEvidence.testnet!==false||clientEvidence.signedRelease!==false)fail('DISTRIBUTION_BUILD_PROOF');
+ const portal=parseStrictJsonBytes(new Uint8Array(files.get('portal/portal-build.json')),MAX_FILE_BYTES);
+ if(!isPlainObject(portal))fail('DISTRIBUTION_BUILD_PROOF');
+ await verifyPortalDirectory(resolve(resolvedDir,'portal'),portal);
+ if(portal.sourceCommit!==manifest.source.commit||portal.sourceDirty!==manifest.source.dirty||portal.sourceStatusSha256!==manifest.source.statusSha256)fail('DISTRIBUTION_SOURCE_CHANGED');
  const docs=parseStrictJsonBytes(new Uint8Array(files.get('wiki/docs-consistency.json')),MAX_FILE_BYTES);
+ if(!isPlainObject(docs)||!nativeHasOwn(docs,'stale')||!nativeHasOwn(docs,'staleClaims'))fail('DISTRIBUTION_REVIEW_PACKET');
  if(!files.get('review-packet.json').equals(Buffer.from(JSON.stringify(reviewPacket(docs),null,2)+'\n')))fail('DISTRIBUTION_REVIEW_PACKET');
+ inspectArtifactFiles(Object.fromEntries([...files].filter(([path])=>path.startsWith('public/')||path.startsWith('wiki/')).map(([path,bytes])=>[path,text(bytes)])));
  return true;
 }
 
-export async function stageUnsignedDistribution({outDir}={}){
+export async function stageUnsignedDistribution(options){
+ let outDir;
+ try{
+  if(options===undefined||!isPlainObject(options))fail('DISTRIBUTION_OUTPUT');
+  const keys=nativeOwnKeys(options);
+  if(keys.length!==1||keys[0]!=='outDir')fail('DISTRIBUTION_OUTPUT');
+  const desc=nativeGetOwnPropertyDescriptor(options,'outDir');
+  if(!desc||!desc.enumerable||!nativeHasOwn(desc,'value'))fail('DISTRIBUTION_OUTPUT');
+  outDir=desc.value;
+ }catch{fail('DISTRIBUTION_OUTPUT');}
  const directory=await outputPath(outDir);
  if(SEPOLIA_RELEASE_KEY_ID!==null)fail('DISTRIBUTION_PROFILE_CHANGED');
  for(const name of ['.env','.env.local','.env.meta','.env.meta.local']){
@@ -141,7 +221,7 @@ export async function stageUnsignedDistribution({outDir}={}){
   const bindInput=record=>{const previous=sourceInputs.get(record.path);if(previous&&(previous.bytes!==record.bytes||previous.sha256!==record.sha256))fail('DISTRIBUTION_SOURCE_CHANGED');sourceInputs.set(record.path,record);};
   for(const path of new Set([...RECIPE_INPUTS,...PUBLIC_COPIES.map(([path])=>path)]))bindInput(identity(path,await publicSource(path)));
   const binary=await nodeDigest(),first=await buildPass(resolve(work,'first'),env),second=await buildPass(resolve(work,'second'),env);
-  if(first.evidence.portal.sourceCommit!==commit||first.evidence.portal.sourceStatusSha256!==sha256(status))fail('DISTRIBUTION_SOURCE_CHANGED');
+  if(first.evidence.portal.sourceCommit!==commit||first.evidence.portal.sourceDirty!==(status!=='')||first.evidence.portal.sourceStatusSha256!==sha256(status))fail('DISTRIBUTION_SOURCE_CHANGED');
   if(JSON.stringify(first.evidence)!==JSON.stringify(second.evidence)||first.files.size!==second.files.size||
     [...first.files].some(([path,bytes])=>!bytes.equals(second.files.get(path)??Buffer.alloc(0))))fail('DISTRIBUTION_BUILDS_DIFFER');
   const files=first.files;
@@ -151,8 +231,9 @@ export async function stageUnsignedDistribution({outDir}={}){
   files.set('review-packet.json',Buffer.from(JSON.stringify(reviewPacket(docs),null,2)+'\n'));
   for(const name of ['client/core-graph-document.json','client/core-graph-worker.json',`client/${QR_DECODER_GRAPH}`]){
    const graph=parseStrictJsonBytes(new Uint8Array(files.get(name)),MAX_FILE_BYTES);
-   if(!Array.isArray(graph.modules)||graph.modules.length>MAX_FILES)fail('DISTRIBUTION_SOURCE_GRAPH');
+   if(!isPlainObject(graph)||!Array.isArray(graph.modules)||graph.modules.length>MAX_FILES)fail('DISTRIBUTION_SOURCE_GRAPH');
    for(const module of graph.modules){
+    if(!isPlainObject(module)||!nativeHasOwn(module,'path')||!nativeHasOwn(module,'sha256')||typeof module.sha256!=='string')fail('DISTRIBUTION_SOURCE_GRAPH');
     safeArtifactPath(module.path);
     const allowed=name===`client/${QR_DECODER_GRAPH}`?QR_DECODER_MODULES.includes(module.path):
      /^(?:apps\/web\/|packages\/|node_modules\/(?:react|react-dom|scheduler)\/)/.test(module.path);
@@ -173,17 +254,27 @@ export async function stageUnsignedDistribution({outDir}={}){
   for(const[path,bytes]of files){if(!allowedAssetPath(path))fail('DISTRIBUTION_ASSET_SET');text(bytes);}
   inspectArtifactFiles(Object.fromEntries([...files].filter(([path])=>path.startsWith('public/')||path.startsWith('wiki/')).map(([path,bytes])=>[path,text(bytes)])));
   await mkdir(directory,{mode:0o700});created=await lstat(directory,{bigint:true});
-  for(const[path,bytes]of [...files,['distribution-manifest.json',manifestBytes(manifest)]]){await mkdir(dirname(resolve(directory,path)),{recursive:true,mode:0o700});await writeFile(resolve(directory,path),bytes,{flag:'wx',mode:0o644});}
+  for(const[path,bytes]of [...files,['distribution-manifest.json',manifestBytes(manifest)]]){
+   const currentDir=await lstat(directory,{bigint:true});if(currentDir.isSymbolicLink()||!currentDir.isDirectory()||currentDir.dev!==created.dev||currentDir.ino!==created.ino)fail('DISTRIBUTION_CHANGED');
+   let parentWalk=directory;
+   for(const part of path.split('/').slice(0,-1)){
+    parentWalk=resolve(parentWalk,part);
+    try{await mkdir(parentWalk,{mode:0o700});}catch(error){if(error?.code!=='EEXIST')throw error;}
+    const st=await lstat(parentWalk);if(st.isSymbolicLink()||!st.isDirectory())fail('DISTRIBUTION_ARTIFACT_SYMLINK');
+   }
+   await writeExclusiveNoFollow(resolve(directory,path),bytes);
+  }
   await verifyDistribution(directory,manifest);
   return Object.freeze({directory,manifest});
  }catch(error){if(created)await ownedRemove(directory,created);throw error;}
  finally{await ownedRemove(work,workOwned);}
 }
 if(isMain(import.meta.url)){
- try{const{values,positionals}=parseArgs({options:{out:{type:'string'}},strict:true,allowPositionals:true});if(positionals.length||!values.out)fail('DISTRIBUTION_ARGUMENTS');
-  const result=await stageUnsignedDistribution({outDir:values.out});console.log(JSON.stringify({ok:true,sourceCommit:result.manifest.source.commit,sourceDirty:result.manifest.source.dirty,assets:result.manifest.assets.length,releaseEnabled:false,signedRelease:false,published:false}));
+ try{const{values,positionals}=parseArgs({options:{out:{type:'string',multiple:true}},strict:true,allowPositionals:true});
+  if(positionals.length||!Array.isArray(values.out)||values.out.length!==1||!values.out[0])fail('DISTRIBUTION_ARGUMENTS');
+  const result=await stageUnsignedDistribution({outDir:values.out[0]});console.log(JSON.stringify({ok:true,sourceCommit:result.manifest.source.commit,sourceDirty:result.manifest.source.dirty,assets:result.manifest.assets.length,releaseEnabled:false,signedRelease:false,published:false}));
  }catch(error){
-  const check=['DISTRIBUTION_SOURCE_CHANGED','DISTRIBUTION_DOCS_STALE'].includes(error.message)?{diagnostic:'npm run check:docs:bindings'}:{};
+  const check=['DISTRIBUTION_SOURCE_CHANGED','DISTRIBUTION_DOCS_STALE'].includes(error?.message)?{diagnostic:'npm run check:docs:bindings'}:{};
   console.log(JSON.stringify({ok:false,error:{code:'DISTRIBUTION_STAGE_REFUSED',...check},releaseEnabled:false,published:false}));process.exitCode=1;
  }
 }
