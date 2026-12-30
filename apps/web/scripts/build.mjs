@@ -172,7 +172,8 @@ function checkOfflineArtifact(files, { metaOnly, code }) {
     if (!keepsNoReferrer(delivery === 'header' ? text : text.replace(documentPolicy, '').replace(REFERRER_META, ''))) return false;
     if (delivery === 'header') return !/http-equiv/i.test(text);
     const parts = text.split(documentPolicy);
-    return parts.length === 2 && BEFORE_DOCUMENT_POLICY.test(parts[0]) && !/http-equiv/i.test(parts[1]);
+    return parts.length === 2 && BEFORE_DOCUMENT_POLICY.test(parts[0]) && !/http-equiv/i.test(parts[1]) &&
+      parts[1].trimStart().startsWith(REFERRER_META);
   })) throw new Error(code);
   if (Object.entries(files).some(([path, text]) => /\.[cm]?js$/i.test(path) && !statesOnlyReleaseDisabled(text))) throw new Error('OFFLINE_RELEASE_ENABLED');
 }

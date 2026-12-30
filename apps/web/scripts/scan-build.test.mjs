@@ -246,6 +246,8 @@ test('FU-22-1: nothing in an offline document may override the no-referrer polic
   const meta = '<meta name="referrer" content="no-referrer">';
   const html = mutate => files => ({ 'index.html': mutate(files['index.html']) });
   const cases = {
+    'missing referrer meta': html(text => text.replace(meta, '')),
+    'referrer meta inside a comment': html(text => text.replace(meta, `<!-- ${meta} -->`)),
     'unsafe referrer meta': html(text => text.replace(meta, '<meta name="referrer" content="unsafe-url">')),
     'second referrer meta': html(text => text.replace('</head>', '<meta name="referrer" content="unsafe-url"></head>')),
     'referrer meta in other quoting': html(text => text.replace('</head>', "<META NAME=referrer CONTENT='unsafe-url'></head>")),
