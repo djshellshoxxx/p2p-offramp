@@ -54,6 +54,7 @@ const COPY: ReadonlyMap<string, ResultCopy> = new Map([
     'Wait a moment, then end it again under Private negotiations.')],
   ['STALE_BLOCK', action('The local chain has no recent block. Mine a block on your local node, refresh, then try again.')],
   ['WITHDRAWAL_UNAVAILABLE', action('No finalized deferred credit is waiting to be withdrawn for this trade right now. Refresh chain state before trying again.')],
+  ['DEFERRED_CREDIT_PENDING', action('This settled trade cannot be archived while deferred payout credit is waiting in the escrow or could not be read, and nothing was deleted. Connect the recipient wallet, refresh, and use Review withdrawal on the trade card first.')],
 ]);
 
 const GENERIC: ResultCopy = Object.freeze({ tone: 'refused', lead: 'The operation was refused:',

@@ -6,10 +6,13 @@ import type { LocalnetConfig } from './config.ts';
 import type { LocalnetClient, LocalnetCommand, LocalnetResult, LocalnetSnapshot, LocalnetWorkerInput, LocalnetWorkerOutput } from './protocol.ts';
 import { createLocalnetWalletBridge } from './wallet-bridge.ts';
 import { paymentRemainingMs } from './payment.ts';
+import { createWindowStoragePersistence, type StorageManagerPort } from '../runtime/storage-persistence.ts';
 
 export interface LocalnetClientOptions {
   readonly createWorker?: () => Pick<Worker, 'postMessage' | 'addEventListener' | 'removeEventListener' | 'terminate'>;
   readonly lifecycle?: boolean;
+  /** Window StorageManager asked for persistence after create/unlock/restore. Defaults to `navigator.storage`; null disables. */
+  readonly storage?: StorageManagerPort | null;
 }
 /** A provider without all invalidation subscriptions cannot authorize any operation. */
 function attachWallet(provider: Eip1193Provider | null, post: (message: LocalnetWorkerInput) => void, invalidate: () => void) {
@@ -46,12 +49,13 @@ function attachWallet(provider: Eip1193Provider | null, post: (message: Localnet
 export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Provider | null, options: LocalnetClientOptions = {}): LocalnetClient {
   if (config.ReleaseEnabled !== 0 || config.network.chainIdentity !== '31337') throw new Error('LOCALNET_CONFIG_INVALID');
   const worker = options.createWorker?.() ?? new Worker(new URL('./localnet.worker.ts', import.meta.url), { type: 'module' });
+  const persistence = createWindowStoragePersistence(options.storage);
   const listeners = new Set<(snapshot: LocalnetSnapshot) => void>();
   let snapshot: LocalnetSnapshot | null = null, sequence = 0, closed = false, profileEpoch = 0, privateBlocked = true;
   let paymentRequest: { id: number; tradeId: string } | null = null;
   let paymentTimer: ReturnType<typeof setTimeout> | undefined;
   const pending = new Map<number, { readonly resolve: (result: LocalnetResult) => void; readonly end: () => void;
-    readonly timer: ReturnType<typeof setTimeout>; readonly epoch: number; readonly opensProfile: boolean; readonly verifyProfile: string | null }>();
+    readonly timer: ReturnType<typeof setTimeout>; readonly epoch: number; readonly opensProfile: boolean; readonly checksStatus: boolean; readonly verifyProfile: string | null }>();
   // A lock resolves the document promises immediately. The same Worker may still be finishing those commands.
   let retired: Set<number> | null = new Set();
   let workerLocked = false, selecting = false, selectionInterrupted = false;
@@ -114,6 +118,7 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
   const dispose = (): void => {
     if (closed) return;
     closed = true; profileEpoch++; privateBlocked = true; wallet?.dispose(); wallet = null;
+    persistence.dispose();
     worker.removeEventListener('message', onMessage); worker.removeEventListener('messageerror', dispose);
     worker.terminate(); retired?.clear();
     if (options.lifecycle !== false) {
@@ -147,7 +152,12 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
         } catch { item.resolve({ ok: false, code: 'CANCELLED', snapshot: snapshot ?? blank() }); }
         return;
       }
-      if (item.opensProfile && message.result.ok && message.result.snapshot.profileId !== null) privateBlocked = false;
+      if (item.opensProfile && message.result.ok && message.result.snapshot.profileId !== null) {
+        privateBlocked = false;
+        persistence.request();
+      } else if (item.checksStatus && message.result.ok) {
+        persistence.check();
+      }
       if (connectId === message.id && !message.result.snapshot.wallet) connectId = null;
       const checked = paymentRequest?.id === message.id ? paymentRequest : null;
       if (checked) paymentRequest = null;
@@ -214,6 +224,7 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
       if (!bridge && !lockedCommand) return refuse('WALLET_REQUIRED');
       forgetPayment();
       const opensProfile = command.type === 'profile.unlock' || command.type === 'profile.create' || command.type === 'backup.restore' || command.type === 'profile.adoptRestored';
+      const checksStatus = command.type === 'status';
       const changesProfile = opensProfile || command.type === 'profile.lock';
       if (privateBlocked && !changesProfile && !lockedCommand) return refuse('LOCKED');
       if (command.type === 'backup.verify') {
@@ -242,7 +253,7 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
       return new Promise(resolve => {
         const timer = setTimeout(() => { dispose(); }, 120_000);
         const verifyProfile = command.type === 'backup.verify' ? command.profileId : null;
-        pending.set(id, { resolve, end, timer, epoch, opensProfile, verifyProfile });
+        pending.set(id, { resolve, end, timer, epoch, opensProfile, checksStatus, verifyProfile });
         try { post({ kind: 'command', id, command }); }
         catch (error) {
           if (command.type !== 'backup.verify') throw error;
@@ -257,6 +268,8 @@ export function createLocalnetClient(config: LocalnetConfig, provider: Eip1193Pr
       if (snapshot?.trades.some(trade => trade.payment && !paymentRemainingMs(trade.payment))) forgetPayment();
       return snapshot;
     },
+    storagePersistence: () => persistence.snapshot(),
+    subscribeStoragePersistence: listener => persistence.subscribe(listener),
     dispose,
   };
 }

@@ -241,11 +241,38 @@ export class LocalnetController {
       intent.submission.chain === 'evm' && intent.submission.hash === null && intent.submission.nonce !== null;
   }
   #chatFull(trade: Trade): boolean { return (trade.messages?.length ?? 0) >= DEFAULT_HISTORY_MESSAGES; }
-  /** What a negotiation is about, from the public listing. A relisted offer that differs from agreed terms is not shown as theirs. */
-  #offerContext(session: SessionView, listed: readonly VerifiedAd[]): Pick<LocalnetSessionView, 'adKey' | 'assetId' | 'amountBaseUnits' | 'currency'> {
+  #isOwnAdConsumed(entry: VerifiedAd): boolean {
+    if (entry.author !== this.#publicKey || entry.ad.maker !== this.#publicKey || entry.ad.networkId !== this.#config.network.id) return false;
+    if (this.#exchange?.isListingConsumed(entry.key)) return true;
+    for (const trade of this.#trades.values()) {
+      if (trade.role === 'seller' && trade.reviewed.orderId === entry.ad.orderId &&
+          (trade.state === 'funded' || trade.state === 'released' || trade.state === 'refunded')) {
+        return true;
+      }
+    }
+    return false;
+  }
+  #recipientCreditBlocksArchive(trade: Trade): boolean {
+    if (trade.state !== 'released' && trade.state !== 'refunded') return false;
+    const recipient = trade.state === 'released' ? trade.reviewed.buyer : trade.reviewed.seller;
+    const isRecipient = this.#wallet?.account === recipient || trade.reviewed[trade.role] === recipient;
+    if (!isRecipient) return false;
+    return trade.recipientCredit === null || trade.recipientCredit === undefined ||
+      trade.recipientCredit === 'unavailable' || BigInt(trade.recipientCredit.amountBaseUnits) > 0n;
+  }
+  /** What a negotiation is about, from the public listing. A relisted offer that differs from the requested or agreed terms is not shown as theirs. */
+  #offerContext(session: SessionView, listed: readonly VerifiedAd[]): Pick<LocalnetSessionView, 'adKey' | 'assetId' | 'amountBaseUnits' | 'currency' | 'adOutdated'> {
     const adKey = adBookKey(session.seller, session.orderId), ad = listed.find(entry => entry.key === adKey)?.ad, terms = session.terms?.reviewed;
-    return ad && (!terms || terms.asset.id === ad.assetId && terms.amountBaseUnits === ad.amountMin && terms.agreement.fiatCurrency === ad.currency)
-      ? { adKey, assetId: ad.assetId, amountBaseUnits: ad.amountMin, currency: ad.currency }
+    const snap = this.#exchange?.sessionAdSnapshot(session.id) ?? null;
+    const matchesSnap = !snap || (ad !== undefined && ad.assetId === snap.assetId && ad.amountMin === snap.amountMin &&
+      ad.amountMax === snap.amountMax && ad.currency === snap.currency);
+    const matchesTerms = !terms || (ad !== undefined && terms.asset.id === ad.assetId &&
+      terms.amountBaseUnits === ad.amountMin && terms.agreement.fiatCurrency === ad.currency);
+    if (ad && matchesSnap && matchesTerms) {
+      return { adKey, assetId: ad.assetId, amountBaseUnits: ad.amountMin, currency: ad.currency };
+    }
+    return ad && !terms && !matchesSnap
+      ? { adKey, assetId: null, amountBaseUnits: null, currency: null, adOutdated: true }
       : { adKey, assetId: null, amountBaseUnits: null, currency: null };
   }
   /** When reconciliation may classify a marked send that left no hash. The marker itself stays untouched. */
@@ -294,8 +321,9 @@ export class LocalnetController {
         escrowExpirySeconds: r.escrowExpirySeconds, peerAcceptance: trade.acceptance, resumption: trade.resumption,
         manualRiskAcknowledged: trade.manualRiskAcknowledged,
         canResume: trade.restored && trade.sessionId === null && ownWallet && fresh && clear && fundingWindow && trade.state === 'absent',
-        canArchive: !this.#review && fresh && this.#intentsSettled(id) && (trade.state === 'released' || trade.state === 'refunded' ||
-          trade.state === 'absent' && BigInt(this.#seconds()) >= BigInt(r.acceptBeforeSeconds)),
+        canArchive: !this.#review && fresh && this.#intentsSettled(id) && !this.#recipientCreditBlocksArchive(trade) &&
+          (trade.state === 'released' || trade.state === 'refunded' ||
+            trade.state === 'absent' && BigInt(this.#seconds()) >= BigInt(r.acceptBeforeSeconds)),
         settlement: trade.settlement ?? null, recipientCredit: trade.recipientCredit ?? null,
         withdrawalReceipt: trade.withdrawalReceipt ?? null, priorCreditOf: trade.priorCreditOf ?? null,
         chainState: trade.state, chainObservedAtMs: trade.observedAt, chainFresh: fresh, chainTimeSeconds: trade.chainTimestamp,
@@ -320,7 +348,8 @@ export class LocalnetController {
         profileId: open ? this.#session!.profileId : null, publicKey: open ? this.#publicKey : null,
         wallet: open && account ? { account, chainId: '31337' } : null, relay: this.#relayView(),
         ads: listed.map(entry => ({ key: entry.key, maker: entry.ad.maker, assetId: entry.ad.assetId, withdrawEventId: this.#withdrawEventId(entry),
-          amountBaseUnits: entry.ad.amountMin, currency: entry.ad.currency, expiresAtSeconds: entry.ad.expiresAtSeconds, own: entry.ad.maker === this.#publicKey })),
+          amountBaseUnits: entry.ad.amountMin, currency: entry.ad.currency, expiresAtSeconds: entry.ad.expiresAtSeconds, own: entry.ad.maker === this.#publicKey,
+          ...(this.#isOwnAdConsumed(entry) ? { consumed: true } : {}) })),
         sessions: open ? [...this.#sessionIds].flatMap(id => { const session = this.#exchange?.session(id); return session ? [{ id, role: session.role,
           state: session.state, selected: id === this.#selectedSessionId, endId: this.#endIdFor(session),
           buyerAddress: session.buyerAddress, tradeId: session.terms?.hash ?? null, ...this.#offerContext(session, listed),
@@ -1018,14 +1047,19 @@ export class LocalnetController {
     if (!this.#wallet) fail('WALLET_REQUIRED');
     const epoch = this.#epoch, now = this.#seconds();
     let orderId = random(32), revision = 1, createdAt = now;
+    let editedPrior: VerifiedAd | null = null;
     if (command.sourceAdKey !== undefined) {
       const found = this.#book!.revalidate(command.sourceAdKey);
       if (!found.ok) fail('AD_UNAVAILABLE');
       if (found.ad.author !== this.#publicKey || found.ad.ad.maker !== this.#publicKey || found.ad.ad.networkId !== this.#config.network.id) fail('UNAUTHORIZED');
-      if (found.ad.ad.revision >= MAX_REVISION) fail('LIMIT_EXCEEDED');
-      orderId = found.ad.ad.orderId;
-      revision = found.ad.ad.revision + 1;
-      createdAt = Math.max(now, found.ad.createdAt);
+      // Consumed listings refuse new takes under their original orderId, so editing one publishes a fresh orderId.
+      if (!this.#isOwnAdConsumed(found.ad)) {
+        if (found.ad.ad.revision >= MAX_REVISION) fail('LIMIT_EXCEEDED');
+        orderId = found.ad.ad.orderId;
+        revision = found.ad.ad.revision + 1;
+        createdAt = Math.max(now, found.ad.createdAt);
+        editedPrior = found.ad;
+      }
     }
     const event = await createAdEvent(this.#eventCrypto!, { app: 'p2p-offramp', v: 1, orderId, revision, networkId: this.#config.network.id,
       assetId: asset.id, amountMin: command.amountBaseUnits, amountMax: command.amountBaseUnits, currency: command.currency, railClass: 'bank-transfer',
@@ -1034,6 +1068,11 @@ export class LocalnetController {
     const ingested = this.#book!.ingest(event);
     if (ingested !== 'accepted' && ingested !== 'replaced') fail('AD_UNAVAILABLE');
     await this.#publishEvent(event);
+    if (editedPrior && (asset.id !== editedPrior.ad.assetId || command.amountBaseUnits !== editedPrior.ad.amountMin ||
+        command.amountBaseUnits !== editedPrior.ad.amountMax || command.currency !== editedPrior.ad.currency)) {
+      const failure = await this.#cancelUnansweredTakes(editedPrior);
+      if (failure) fail(failure);
+    }
   }
   #withdrawEventId(entry: VerifiedAd): string | null {
     return entry.author === this.#publicKey && entry.ad.networkId === this.#config.network.id ? entry.eventId : null;
@@ -1331,6 +1370,7 @@ export class LocalnetController {
     }
     this.#intents = value(await this.#journal!.list(signal)); guard();
     if (!this.#intentsSettled(id)) fail('TRADE_NOT_ARCHIVABLE');
+    if (this.#recipientCreditBlocksArchive(trade)) fail('DEFERRED_CREDIT_PENDING');
     const recordIds = [trade.recordId, await this.#historyId(id), await consentId(id, trade.role), await evidenceId(id)]; guard();
     // Block the terms durably first: a redelivered or repeated offer must not bring the deleted trade back.
     value(await this.#ports!.replay.tombstone(id, this.#replayScope(trade))); guard();

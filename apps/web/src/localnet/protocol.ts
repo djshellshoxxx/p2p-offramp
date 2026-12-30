@@ -1,6 +1,7 @@
 /** Purpose-bound localnet Worker messages. No raw vault read, secret export or generic wallet command exists. */
 import type { BackupVerificationReceipt } from '../../../../packages/schemas/index.ts';
 import type { Eip1193Provider } from '../../../../packages/wallet/localnet.ts';
+import type { StoragePersistenceSnapshot } from '../runtime/storage-persistence.ts';
 
 export type LocalnetAction = 'offer' | 'accept' | 'approve' | 'fund' | 'release' | 'refund' | 'withdraw';
 export interface ManualRiskDisclosure {
@@ -63,6 +64,8 @@ export interface LocalnetAdView {
   readonly currency: string; readonly expiresAtSeconds: string; readonly own: boolean;
   /** Current signed revision of this profile's localnet offer. A replacement uses the same key. */
   readonly withdrawEventId: string | null;
+  /** Own listing only: true once a funded trade has consumed this listing so new take requests are refused. */
+  readonly consumed?: boolean;
 }
 /** Fixed codes only: why this profile's own checks refused an offer from the seller of this negotiation. */
 export type LocalnetOfferRefusal = 'REVIEW_FAILED' | 'AD_MISMATCH' | 'TERMS_MISMATCH' | 'EXPIRED';
@@ -75,6 +78,8 @@ export interface LocalnetSessionView {
   readonly buyerAddress: string; readonly tradeId: string | null;
   /** Display only: the offer under negotiation, keyed as in `ads`. The rest is null once it is unlisted or no longer matches the terms. */
   readonly adKey: string; readonly assetId: string | null; readonly amountBaseUnits: string | null; readonly currency: string | null;
+  /** True when the public listing moved to a newer version whose asset, amount, or currency no longer matches this unanswered request. */
+  readonly adOutdated?: boolean;
   /** Buyer only, while no acceptable offer arrived. Memory only, never sent to the peer. */
   readonly refusedOffer: LocalnetOfferRefusal | null;
   /** The latest message of this negotiation that no relay acknowledged. Memory only: a lock or reload clears it. */
@@ -184,6 +189,8 @@ export interface LocalnetClient {
   request(command: LocalnetCommand): Promise<LocalnetResult>;
   subscribe(listener: (snapshot: LocalnetSnapshot) => void): () => void;
   snapshot(): LocalnetSnapshot | null;
+  storagePersistence?(): StoragePersistenceSnapshot;
+  subscribeStoragePersistence?(listener: () => void): () => void;
   dispose(): void;
 }
 

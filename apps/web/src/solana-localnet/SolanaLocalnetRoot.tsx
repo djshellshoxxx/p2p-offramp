@@ -7,7 +7,7 @@ import { LOCAL_RESTORE_UNCERTAIN, localRestoreRefusal } from '../ui/local-restor
 import { createSolanaRecoveryClient } from './client.ts';
 import { discoverSolanaWallets, type DiscoveredSolanaWallet } from './discovery.ts';
 import type { ComposedSolanaProposal } from './proposal-composer.ts';
-import type { RecoveryAction, SolanaBrowserClient, SolanaCommand, SolanaExitReason, SolanaFundingProposalView, SolanaRebuild, SolanaSnapshot, SolanaTradeView } from './protocol.ts';
+import type { RecoveryAction, SolanaBrowserClient, SolanaCommand, SolanaExitReason, SolanaFundingProposalView, SolanaRebuild, SolanaSnapshot, SolanaTradeView, StoragePersistenceSnapshot } from './protocol.ts';
 import './solana-localnet.css';
 
 function download(bytes: Uint8Array, name = 'solana-recovery-encrypted.backup', type = 'application/octet-stream'): void {
@@ -22,6 +22,12 @@ function download(bytes: Uint8Array, name = 'solana-recovery-encrypted.backup', 
  */
 // Copy mirrors of controller.ts REVIEW_MS / IDLE_MS and chain-solana MAX_INTENTS_PER_TRADE. solana-ui-copy.test.mjs fails on drift.
 const REVIEW_SECONDS = 30, IDLE_MINUTES = 5, JOURNAL_RECORD_LIMIT = 32;
+const STORAGE_PERSISTENCE_COPY: Readonly<Record<StoragePersistenceSnapshot['status'], string>> = {
+  persisted: 'Browser persistent storage is granted for this origin. Clearing site data or resetting this browser can still remove local profiles; keep an encrypted backup.',
+  'not-persisted': 'Browser persistent storage is not granted. This browser can evict local encrypted profiles under storage pressure or inactivity; keep an encrypted backup.',
+  unsupported: 'Browser persistent storage is unsupported or unavailable in this browser. Local encrypted profiles can be evicted; keep an encrypted backup.',
+  unknown: 'Checking browser persistent storage status... Local encrypted profiles may be evictable; keep an encrypted backup.',
+};
 type FailureTone = 'unknown-outcome' | 'action' | 'refused';
 interface FailureCopy { readonly tone: FailureTone; readonly text: string }
 interface Failure { readonly text: string; readonly code: string | null; readonly tone: FailureTone | null }
@@ -329,6 +335,8 @@ export function SolanaLocalnetRoot() {
   const [archiveChecks, setArchiveChecks] = useState<Record<string, boolean>>({});
   const [received, setReceived] = useState<Record<string, boolean>>({}), [topUp, setTopUp] = useState<Record<string, string>>({});
   const [copyFeedback, setCopyFeedback] = useState<SolanaCopyFeedback | null>(null);
+  const [storagePersistence, setStoragePersistence] = useState<StoragePersistenceSnapshot | null>(null);
+  const stopPersistence = useRef<(() => void) | null>(null);
   const busy = pending || snapshot?.phase === 'working', open = !!snapshot?.profileId;
   const exportOnly = client.current?.exportOnly === true, privateControls = !!client.current && !exportOnly;
   const watchOnly = client.current?.watchOnly === true;
@@ -422,7 +430,7 @@ export function SolanaLocalnetRoot() {
     const stop = discoverSolanaWallets(setWallets);
     const hide = () => { if (document.hidden) { clearPrivate(); void request({ type: 'profile.lock' }); } };
     document.addEventListener('visibilitychange', hide);
-    return () => { active.current = false; commandEpoch.current++; clearPrivate(); stop(); document.removeEventListener('visibilitychange', hide); client.current?.dispose(); client.current = null; };
+    return () => { active.current = false; commandEpoch.current++; clearPrivate(); stop(); stopPersistence.current?.(); stopPersistence.current = null; document.removeEventListener('visibilitychange', hide); client.current?.dispose(); client.current = null; };
   }, []);
   /** A locked snapshot after an open one, with no Lock profile press, is an automatic lock. A review that vanishes unanswered at its deadline expired. */
   function watchSession(next: SolanaSnapshot) {
@@ -446,6 +454,18 @@ export function SolanaLocalnetRoot() {
       if (!active.current || client.current) return;
       const created = watch ? createSolanaRecoveryClient(config, null, 'watch-only')
         : createSolanaRecoveryClient(config, lockedOnly ? null : selected!.wallet); client.current = created;
+      stopPersistence.current?.(); stopPersistence.current = null;
+      if (typeof created.storagePersistence === 'function') {
+        const syncPersistence = () => {
+          if (active.current && client.current === created) setStoragePersistence(created.storagePersistence!());
+        };
+        syncPersistence();
+        if (typeof created.subscribeStoragePersistence === 'function') {
+          stopPersistence.current = created.subscribeStoragePersistence(syncPersistence);
+        }
+      } else {
+        setStoragePersistence(null);
+      }
       created.subscribe(next => { if (active.current && client.current === created) {
         if (next.profileId === null || next.profileId !== observedProfile.current) clearPrivate();
         const scope = next.wallet ? next.wallet.tradeId + ':' + next.wallet.address : null;
@@ -590,13 +610,16 @@ export function SolanaLocalnetRoot() {
       {!busy && !snapshot?.profileIds.length && !message && <p>No local profiles found.</p>}
       <button disabled={busy} onClick={() => {
         if (pendingRequest.current || !client.current?.exportOnly) return;
-        const previous = client.current; client.current = null; previous.dispose();
-        setSnapshot(null); setError(null); clearPrivate();
+        const previous = client.current; client.current = null; stopPersistence.current?.(); stopPersistence.current = null; previous.dispose();
+        setStoragePersistence(null); setSnapshot(null); setError(null); clearPrivate();
       }}>Return to wallet selection</button>
     </section>}
     {!open && !!snapshot?.profileIds.length && <LockedBackup profiles={snapshot.profileIds} busy={busy}
       send={async command => (await request(command)) ?? undefined} />}
     {privateControls && <section><h2>Your encrypted recovery profile</h2>
+      {storagePersistence && <p role="status" data-testid="solana-storage-persistence" data-storage-persistence={storagePersistence.status}>
+        <strong>Browser storage persistence:</strong> {STORAGE_PERSISTENCE_COPY[storagePersistence.status]}
+      </p>}
       {!open ? <><div className="solana-field"><label htmlFor="solana-profile-choice">Profile</label><select id="solana-profile-choice" disabled={busy} value={profile} onChange={e => setProfile(e.target.value)}><option value="">Choose an existing profile</option>
         {snapshot?.profileIds.map(id => <option key={id} value={id}>{id}</option>)}</select></div>
         <label>Profile passphrase<input type="password" disabled={busy} value={passphrase} autoComplete="off" onChange={e => setPassphrase(e.target.value)} /></label>
@@ -607,8 +630,8 @@ export function SolanaLocalnetRoot() {
             const previous = client.current;
             // Disposing the Worker drops its in-memory restore hold, so an unresolved add keeps this binding.
             if (pendingRequest.current || !previous || previous.exportOnly || previous.snapshot()?.profileId !== null || previous.snapshot()?.restoreUncertain) return;
-            commandEpoch.current++; client.current = null; previous.dispose(); walletScope.current = null; observedProfile.current = null;
-            setSnapshot(null); setError(null); setChoice(''); clearPrivate();
+            commandEpoch.current++; client.current = null; stopPersistence.current?.(); stopPersistence.current = null; previous.dispose(); walletScope.current = null; observedProfile.current = null;
+            setStoragePersistence(null); setSnapshot(null); setError(null); setChoice(''); clearPrivate();
           }}>{watchOnly ? 'Return to wallet selection' : 'Choose a different wallet'}</button></div>
         <h3>Create a new profile</h3>
         <label>Passphrase for the new profile<input type="password" disabled={busy} value={createPass} minLength={12} maxLength={1024} autoComplete="new-password"

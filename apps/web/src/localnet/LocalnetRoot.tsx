@@ -51,6 +51,31 @@ function ResultNotice({ code }: { code: string }) {
 function SessionLockNote() {
   return <p className="helper" data-testid="session-lock-note">{SESSION_LOCK_NOTE}</p>;
 }
+function StoragePersistenceNote({ client }: { client: LocalnetClient | null }) {
+  const [persistence, setPersistence] = useState(() =>
+    typeof client?.storagePersistence === 'function' ? client.storagePersistence() : null,
+  );
+  useEffect(() => {
+    if (typeof client?.storagePersistence !== 'function') {
+      setPersistence(null);
+      return;
+    }
+    setPersistence(client.storagePersistence());
+    if (typeof client.subscribeStoragePersistence !== 'function') return;
+    return client.subscribeStoragePersistence(() => {
+      if (typeof client.storagePersistence === 'function') setPersistence(client.storagePersistence());
+    });
+  }, [client]);
+  if (!persistence) return null;
+  const text = persistence.status === 'persisted'
+    ? 'Browser persistent storage is granted for this origin. Clearing site data or resetting this browser can still remove local profiles; keep an encrypted backup.'
+    : persistence.status === 'not-persisted'
+      ? 'Browser persistent storage is not granted. This browser can evict local encrypted profiles under storage pressure or inactivity; keep an encrypted backup.'
+      : persistence.status === 'unsupported'
+        ? 'Browser persistent storage is unsupported or unavailable in this browser. Local encrypted profiles can be evicted; keep an encrypted backup.'
+        : 'Checking browser persistent storage status… Local encrypted profiles may be evictable; keep an encrypted backup.';
+  return <p className="helper" role="status" data-testid="storage-persistence-note" data-persistence-status={persistence.status}>{text}</p>;
+}
 function AutoLockNotice() {
   return <div className="notice" role="status" data-testid="auto-lock-notice"><strong>{AUTO_LOCK_TITLE}</strong> {AUTO_LOCK_NOTICE}</div>;
 }
@@ -415,7 +440,8 @@ function Market({ config, snapshot, busy, send, exact, relayNote, walletNote: wa
         <p className="helper">Maker <code>{ad.maker}</code></p>
         <p className="helper">Expires {new Date(Number(ad.expiresAtSeconds) * 1000).toLocaleString()}</p>
         {ad.own ? <div className="localnet-item-actions">
-          <p>Your offer</p>
+          <p>{ad.consumed ? 'Your offer · used by a funded trade' : 'Your offer'}</p>
+          {ad.consumed && <p className="notice" role="status" data-testid="ad-consumed-note">Used by a funded trade. New requests on this listing are refused; withdraw it or edit in form to publish a fresh offer.</p>}
           <div className="actions">
             <button type="button" disabled={busy} onClick={() => startEdit(ad)}>Edit in form</button>
             {ad.withdrawEventId && <button type="button" disabled={busy} onClick={() => { void withdraw(ad.key, ad.withdrawEventId); }}>Withdraw offer</button>}
@@ -428,9 +454,9 @@ function Market({ config, snapshot, busy, send, exact, relayNote, walletNote: wa
 }
 
 /** Remount when the negotiation or wallet changes so private drafts cannot cross counterparties. */
-function OfferForm({ sessionId, offer, busy, send }: { sessionId: string;
+function OfferForm({ sessionId, offer, outdated, busy, send }: { sessionId: string;
   /** Display only. The Worker reads the listing again when it drafts the terms. */
-  offer?: string | null; busy: boolean; send: Send }) {
+  offer?: string | null; outdated?: boolean; busy: boolean; send: Send }) {
   const [fiatMinorUnits, setFiat] = useState('1000'), [paymentInstructions, setPayment] = useState('');
   const [acceptMinutes, setAcceptMinutes] = useState(String(ACCEPT_MINUTES.default)), [escrowHours, setEscrowHours] = useState(String(ESCROW_HOURS.default));
   // Display and pre-check only. The Worker counts the deadlines from its own clock when the review opens, and both reviews show them.
@@ -440,7 +466,7 @@ function OfferForm({ sessionId, offer, busy, send }: { sessionId: string;
     if (!busy && timing.ok) void send({ type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits, fiatScale: 2, paymentInstructions,
       acceptForSeconds: timing.timing.acceptForSeconds, escrowForSeconds: timing.timing.escrowForSeconds });
   }}>
-    <h3>{offer ? `Terms for your offer: ${offer}` : 'Terms for an offer that is no longer listed'}</h3>
+    <h3>{offer ? `Terms for your offer: ${offer}` : outdated ? 'Terms for an older version of your offer' : 'Terms for an offer that is no longer listed'}</h3>
     <label htmlFor="localnet-fiat">Fiat amount in minor units</label>
     <input id="localnet-fiat" type="text" inputMode="numeric" pattern="[1-9][0-9]*" maxLength={30} required disabled={busy} value={fiatMinorUnits} onChange={event => setFiat(event.target.value)} />
     <p className="helper">Scale 2: 1000 minor units means 10.00 in the offer's currency.</p>
@@ -473,11 +499,12 @@ function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: 
   const refusals = { REVIEW_FAILED: 'Its terms did not pass the review on this device.', AD_MISMATCH: 'Its terms differ from the public offer.',
     TERMS_MISMATCH: 'Its terms name another order or buyer wallet.', EXPIRED: 'It arrived after its deadline.' };
   const offerOf = (session: LocalnetSnapshot['sessions'][number]) => session.amountBaseUnits ? `${session.amountBaseUnits} base units · ${session.assetId} / ${session.currency}` : null;
+  const missingOfferLabel = (session: LocalnetSnapshot['sessions'][number]) => session.adOutdated ? 'offer updated (older version)' : 'offer no longer listed';
   return <section className="panel" aria-labelledby="sessions-title">
     <h2 id="sessions-title">Private negotiations</h2>
     {snapshot.sessions.length === 0 && <p className="helper">A request for terms starts a private negotiation.</p>}
     <ul className="localnet-session-list">{snapshot.sessions.map(session => <li key={session.id}>
-      <button data-session-key={session.id} disabled={busy} aria-pressed={session.selected} onClick={() => { void send({ type: 'session.select', sessionId: session.id }); }}>{session.role} · {session.state} · {offerOf(session) ?? 'offer no longer listed'} · {session.id.slice(-12)}</button>
+      <button data-session-key={session.id} disabled={busy} aria-pressed={session.selected} onClick={() => { void send({ type: 'session.select', sessionId: session.id }); }}>{session.role} · {session.state} · {offerOf(session) ?? missingOfferLabel(session)} · {session.id.slice(-12)}</button>
     </li>)}</ul>
     {snapshot.sessions.map(({ id, role, state, deliveryPending }) => deliveryPending && <section className="notice" key={'delivery:' + deliveryPending.rumorId} aria-label="Unconfirmed message" data-delivery-session={id}>
       <p id={'delivery-' + deliveryPending.rumorId}>The relay did not confirm your last message in {role} · {state} · {id.slice(-12)}. Your peer may not have it.</p>
@@ -492,8 +519,9 @@ function Sessions({ snapshot, busy, send }: { snapshot: LocalnetSnapshot; busy: 
     </section>)}
     {selected && <div data-session-id={selected.id}>
       <p>Buyer wallet <code>{selected.buyerAddress}</code></p>
+      {selected.adOutdated && selected.state === 'taken' && !selected.tradeId && <p className="notice" role="status" data-testid="session-ad-outdated">This request was sent for an older version of the public offer whose asset, amount, or currency changed. Request terms again from the updated listing under Local offers, or cancel this request.</p>}
       {selected.role === 'seller' && selected.state === 'taken' && !selected.tradeId && <OfferForm
-        key={`${selected.id}:${selected.buyerAddress}:${snapshot.wallet?.account}`} sessionId={selected.id} offer={offerOf(selected)} busy={busy || !snapshot.wallet} send={send} />}
+        key={`${selected.id}:${selected.buyerAddress}:${snapshot.wallet?.account}`} sessionId={selected.id} offer={offerOf(selected)} outdated={Boolean(selected.adOutdated)} busy={busy || !snapshot.wallet} send={send} />}
       {selected.tradeId && <p>Trade <code>{selected.tradeId}</code></p>}
       {selected.role === 'buyer' && selected.state === 'offered' && selected.tradeId && <button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'review.prepare', action: 'accept', sessionId: selected.id }); }}>Review terms to accept</button>}
       {endId && <details key={endId + selected.tradeId}>
@@ -877,6 +905,7 @@ export function LocalnetRoot() {
             {' '}escrow <code>{config.network.deployments[0]?.address}</code>{config.network.deployments[0]?.address && <>{' '}<CopyButton value={config.network.deployments[0].address} label="escrow address" /></>}. Check that your wallet shows this chain before approving.
             Connecting asks your wallet to share an account. It moves no funds.</p>
           <div className="actions"><button disabled={busy} onClick={() => { void send({ type: 'wallet.connect' }); }}>Connect wallet</button><button disabled={busy || !snapshot.wallet} onClick={() => { void send({ type: 'refresh' }); }}>Refresh chain and messages</button><button onClick={() => { watchLock({ type: 'user-lock' }); void send({ type: 'profile.lock' }); }}>Lock profile</button></div>
+          <StoragePersistenceNote client={client.current} />
           {error && <AutoRefreshPausedNote snapshot={snapshot} />}</>}
       </section>
       {!unlocked && autoLocked && <AutoLockNotice />}

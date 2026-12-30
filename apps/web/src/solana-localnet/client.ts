@@ -1,10 +1,17 @@
 /** Document owns only the external wallet and one-shot review grants. Secret profile operations live in the Worker. */
 import { parseBackupVerificationReceipt } from '../../../../packages/schemas/index.ts';
+import { createWindowStoragePersistence, type StorageManagerPort, type StoragePersistenceSnapshot } from '../runtime/storage-persistence.ts';
 import { clearVerificationInput, isLockedCommand, parseMigrationReview, parseSolanaCommand } from './validation.ts';
 import type { SolanaLocalnetConfig } from './config.ts';
 import { createSolanaWalletBridge, type BrowserSolanaWallet } from './wallet-bridge.ts';
 import { WATCH_ONLY_COMMANDS } from './protocol.ts';
 import type { SolanaBrowserClient, SolanaCommand, SolanaResult, SolanaSnapshot, SolanaWorkerInput, SolanaWorkerOutput } from './protocol.ts';
+
+export type { StorageManagerPort, StoragePersistenceSnapshot };
+export interface SolanaRecoveryClientOptions {
+  readonly storage?: StorageManagerPort | null;
+  readonly createWorker?: () => Pick<Worker, 'postMessage' | 'addEventListener' | 'removeEventListener' | 'terminate'>;
+}
 
 function isWalletRefusal(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
@@ -15,11 +22,13 @@ function isWalletRefusal(error: unknown): boolean {
 }
 
 export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet: BrowserSolanaWallet | null,
-  withoutWallet: 'locked-export' | 'watch-only' = 'locked-export'): SolanaBrowserClient {
+  withoutWallet: 'locked-export' | 'watch-only' = 'locked-export', options: SolanaRecoveryClientOptions = {}): SolanaBrowserClient {
   if (config.ReleaseEnabled !== 0) throw Error('LOCAL_PROFILE_REQUIRED');
   const watchOnly = withoutWallet === 'watch-only';
   if (watchOnly && wallet !== null) throw Error('INVALID_INPUT');
-  const worker = watchOnly
+  const worker = options.createWorker
+    ? options.createWorker()
+    : watchOnly
     ? new Worker(new URL('./solana-localnet.worker.ts', import.meta.url), { type: 'module', name: 'solana-watch-only' })
     : wallet === null
     ? new Worker(new URL('./solana-localnet.worker.ts', import.meta.url), { type: 'module', name: 'solana-locked-export' })
@@ -62,9 +71,10 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
     cancelJobs();
     post({ kind: 'wallet.changed' });
   }); } catch (error) { worker.terminate(); throw error; }
+  const persistence = createWindowStoragePersistence(options.storage);
   function dispose(): void {
-    if (closed) return; closed = true; epoch++; privateBlocked = true; bridge?.dispose();
-    worker.removeEventListener('message', onMessage); worker.terminate(); globalThis.removeEventListener('pagehide', dispose);
+    if (closed) return; closed = true; epoch++; privateBlocked = true; bridge?.dispose(); persistence.dispose();
+    worker.removeEventListener('message', onMessage); worker.terminate(); globalThis.removeEventListener?.('pagehide', dispose);
     notify(blank('UNAVAILABLE')); cancelJobs(); listeners.clear();
   }
   function onMessage(event: MessageEvent<SolanaWorkerOutput>): void {
@@ -98,6 +108,7 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
     if (message.result.ok) {
       if (['profile.create', 'profile.unlock', 'backup.restore'].includes(job.type) && message.result.snapshot.profileId !== null) {
         profile = message.result.snapshot.profileId; privateBlocked = false;
+        persistence.request();
       }
       if (job.type === 'journal.migration.prepare') {
         try {
@@ -141,7 +152,7 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
     finally { clearVerificationInput(input); }
   }
   worker.addEventListener('message', onMessage); worker.addEventListener('messageerror', dispose); worker.addEventListener('error', dispose);
-  globalThis.addEventListener('pagehide', dispose);
+  globalThis.addEventListener?.('pagehide', dispose);
   return {
     exportOnly: !bridge && !watchOnly, watchOnly,
     request(command) {
@@ -201,6 +212,9 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
       return enqueue(command, end);
     },
     subscribe(listener) { listeners.add(listener); if (snapshot) listener(snapshot); return () => { listeners.delete(listener); }; },
-    snapshot: () => snapshot, dispose,
+    snapshot: () => snapshot,
+    storagePersistence: () => persistence.snapshot(),
+    subscribeStoragePersistence: listener => persistence.subscribe(listener),
+    dispose,
   };
 }

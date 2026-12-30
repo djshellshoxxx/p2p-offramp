@@ -252,6 +252,10 @@ export interface TermsExchange {
   withdrawListing(adKeyOrAddress: string, signal?: AbortSignal): Promise<ExchangeResult<{ readonly ad: string; readonly withdrawnAtSeconds: number }>>;
   /** Latch an authoritative on-chain funding observation for a session's reviewed terms; funded observations veto cancel/reject/withdrawal and consume the listing. */
   recordFundingObservation(sessionId: string, observation: FundingObservation): ExchangeResult<FundingObservation>;
+  /** True once a funded observation has consumed `adKeyOrAddress` against further takes or initial offers. */
+  isListingConsumed(adKeyOrAddress: string): boolean;
+  /** Original signed advert asset, amount bounds, and currency captured when `sessionId` opened, or null if unknown. */
+  sessionAdSnapshot(sessionId: string): { readonly assetId: string; readonly amountMin: string; readonly amountMax: string; readonly currency: string } | null;
   /** Verify an accepted session is strictly bound to `expectedTermsHash` (canonical recomputed hash + bilateral D1 evidence when enabled). */
   assertTermsBinding(sessionId: string, expectedTermsHash: string): ExchangeResult<SettlementTermsBinding>;
   session(sessionId: string): SessionView | null;
@@ -1072,6 +1076,18 @@ export function createTermsExchange(options: ExchangeOptions): TermsExchange {
     restoreCheckpoint,
     withdrawListing,
     recordFundingObservation,
+    isListingConsumed(adKeyOrAddress) {
+      if (closed) return false;
+      const normalized = normalizeAdAddress(adKeyOrAddress);
+      return normalized !== null && consumedListings.has(normalized.ad);
+    },
+    sessionAdSnapshot(id) {
+      if (closed || typeof id !== 'string') return null;
+      const s = sessions.get(id);
+      return s === undefined
+        ? null
+        : Object.freeze({ assetId: s.adAsset, amountMin: String(s.adMin), amountMax: String(s.adMax), currency: s.adCurrency });
+    },
     assertTermsBinding,
     close() {
       closed = true; sessions.clear(); seen.clear(); seenEntries = 0; pendingTakes.clear(); pendingRestores.clear();
