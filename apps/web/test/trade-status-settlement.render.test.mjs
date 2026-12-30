@@ -4,6 +4,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { deriveTradeStatus } from '../../../packages/domain/index.ts';
 import { TradeStatusCard } from '../src/ui/trade/TradeStatusCard.tsx';
+import { statusCopy } from '../src/ui/trade/trade-status-copy.ts';
 
 // L11-5: static renders of synthetic inputs. The escrow decision and the arrival of the crypto are shown apart.
 const base = { role: 'buyer', negotiation: 'accepted', peerAcceptance: 'verified', pendingActions: [], chainTimeSeconds: '1700000000',
@@ -35,4 +36,13 @@ test('only final delivery evidence for this trade reads as received or carries t
 test('an unsettled, provisional or stale escrow shows no decision and no payout line', () => {
   for (const [state, patch] of [['absent'], ['funded'], ['released', { finality: 'provisional' }], ['released', { freshness: 'stale' }]])
     assert.doesNotMatch(card(state, null, patch), /data-settlement|Payout:/);
+});
+
+test('the completed label names the escrow release, never a finished trade or payment, and is not a success by itself', () => {
+  const { text, tone } = statusCopy('completed');
+  assert.equal(text, 'Escrow released to the buyer'); assert.doesNotMatch(text, /complet|paid|payment|received|done/i);
+  assert.equal(tone, 'info');
+  assert.match(card('released', null), /data-trade-status="completed"/); // the status id is unchanged
+  assert.match(card('released', null), /tone-info"><span[^>]*>[^<]*<\/span>Escrow released to the buyer</);
+  assert.match(card('released', { chain: 'evm', payout: 'pushed', withdrawal: 'none' }), /tone-success"><span[^>]*>[^<]*<\/span>Escrow released to the buyer</);
 });

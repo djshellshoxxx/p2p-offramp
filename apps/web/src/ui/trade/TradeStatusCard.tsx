@@ -47,7 +47,7 @@ export function TradeStatusCard({ view, headingId, headingLevel = 3, contextLabe
   const status = statusCopy(view.status), payment = paymentCopy(view.paymentGuidance), progress = view.progress;
   const settlement = view.settlement;
   // Success is the arrival of the crypto, not the decision to send it.
-  const tone = status.tone === 'success' && settlement?.delivery !== 'received' ? 'info' : status.tone;
+  const tone = view.status === 'completed' && settlement?.delivery === 'received' ? 'success' : status.tone;
   const currentIndex = progress ? TRADE_PROGRESS_STEPS.indexOf(progress.current) : -1;
   // Chain time, not the device clock, so this never invents urgency; static until the next chain read.
   const expiry = (view.status === 'in-escrow' || view.status === 'refund-available') && escrowExpirySeconds !== null && chainTimeSeconds !== null
