@@ -1,7 +1,7 @@
 /**
  * Worker-private composition root. The narrow protocol cannot read, mutate or return private records, except the
- * purpose-bound saved terms reviews and their bounded favorites/templates (G07), unverified scalar recovery references (G12) and retention counts (DATA01),
- * in the selected profile only.
+ * purpose-bound saved terms reviews and their bounded favorites/templates (G07), unverified scalar recovery references (G12), retention counts (DATA01) and counts of one supplied backup file (W17-3),
+ * in the selected profile only (a backup file is never selected or stored by its inspection).
  */
 import { EncryptedVaultService, EncryptedBackupService, BackupError, RetentionService } from '../../../../packages/storage/index.ts';
 import { createTradeDraftStore, type TradeDraftStore } from '../../../../packages/personalization/templates.ts';
@@ -16,7 +16,7 @@ import {
 
 export interface WorkerPrivateServices {
   readonly vault: Pick<EncryptedVaultService, 'unlock' | 'create' | 'listProfiles' | 'lock' | 'lockAll' | 'captureSession' | 'dispose' | 'list' | 'commit' | 'assertFresh' | 'verifyBackup'>;
-  readonly backup: Pick<EncryptedBackupService, 'exportWithStatus' | 'restore' | 'dispose'>;
+  readonly backup: Pick<EncryptedBackupService, 'exportWithStatus' | 'restore' | 'inspect' | 'dispose'>;
 }
 export interface WorkerEndpointOptions {
   readonly createServices?: () => WorkerPrivateServices;
@@ -164,7 +164,7 @@ class VaultWorkerEndpoint {
     let command: RuntimeCommand;
     try { command = parseRuntimeCommand(input); } catch { this.#protocol(); return; }
     try { await this.#dispatch(command); }
-    finally { if (command.operation === 'verifyBackup') command.bytes.fill(0); }
+    finally { if (command.operation === 'verifyBackup' || command.operation === 'inspectBackup') command.bytes.fill(0); }
   }
   async #dispatch(command: RuntimeCommand): Promise<void> {
     if (command.requestId <= this.#lastRequest) { this.#protocol(); return; }
@@ -274,6 +274,11 @@ class VaultWorkerEndpoint {
           // A committed restore is durable even if this job is now stale; only the reply is suppressed.
           this.#guard(job);
           this.#reply(command, { ok: true, value: Object.freeze({ newProfileId: receipt.newProfileId, records: receipt.records }) });
+        } else if (command.operation === 'inspectBackup') {
+          // Independent of the selection: an open session, its verification fact and its idle deadline stay untouched.
+          const value = await this.#services.backup.inspect(command.bytes, command.passphrase, job.controller.signal, () => this.#guard(job));
+          this.#guard(job);
+          this.#reply(command, { ok: true, value });
         } else if (command.operation === 'exportEncrypted') {
           const value = await this.#services.backup.exportWithStatus(command.profileId, job.controller.signal); this.#guard(job);
           this.#reply(command, { ok: true, value });

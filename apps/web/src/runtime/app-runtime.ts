@@ -4,7 +4,7 @@ import {
   parseRuntimeCommand, parseRuntimeConfig, parseTradeDraftChange, parseRuntimeMessage, parseBackupBytes, runtimeFailure, RuntimeBoundaryError,
   type RuntimeCommand, type RuntimeErrorCode, type RuntimeExport, type RuntimeHandle, type RuntimeInventory, type RuntimeMessage,
   type RuntimeOperation, type RuntimeRestore, type RuntimeResult, type RuntimeStatus, type RuntimeValue,
-  type BackupVerificationReceipt, type RuntimeBackupVerification, type RuntimeRetentionPreview,
+  type BackupInspection, type BackupVerificationReceipt, type RuntimeBackupVerification, type RuntimeRetentionPreview,
   type RuntimeTradeTemplates, type RuntimeTradeTemplatePreview, type RuntimeTradeTemplateReceipt, type RuntimeTradeTemplateCancelled, type RuntimeTradeTemplateConsent, type TradeDraftChangeV1,
   type RuntimeSavedReviewRef, type RuntimeSavedReviews, type SavedReviewSource, type RuntimeRecoveryReferences, type RuntimeSavedReviewFavorites, type RuntimeSavedReviewFavorite,
 } from '../../../../packages/schemas/index.ts';
@@ -185,7 +185,7 @@ export class AppRuntime {
         message.operation !== 'saveTermsReview' && message.operation !== 'listTermsReviews' && message.operation !== 'deleteTermsReview' && message.operation !== 'listRecoveryReferences' &&
         message.operation !== 'listFavoriteReviews' && message.operation !== 'setReviewFavorite' && message.operation !== 'loadTradeTemplates' && message.operation !== 'previewTradeTemplateChange' &&
         message.operation !== 'commitTradeTemplateChange' && message.operation !== 'cancelTradeTemplateChange' &&
-        message.operation !== 'verifyBackup' && message.operation !== 'checkBackupVerification' && message.operation !== 'planRetention') {
+        message.operation !== 'verifyBackup' && message.operation !== 'checkBackupVerification' && message.operation !== 'planRetention' && message.operation !== 'inspectBackup') {
       if (!this.#acceptStatus(message, message.result.value, pending)) { this.#close('PROTOCOL_ERROR'); return; }
       this.#settle(message.requestId, Object.freeze({ ok: true, value: this.#current }));
     } else {
@@ -226,15 +226,19 @@ export class AppRuntime {
     this.#sequence++;
     if (operation === 'unlock' || operation === 'create') { this.#selectionEpoch = {}; this.#resetStatus(); }
     return new Promise(resolve => {
-      const abort = (): void => { if (!this.#closed && !this.#disposing && this.#invalidate('CANCELLED')) void this.#request('lock', {}, undefined, true); };
+      const abort = operation === 'inspectBackup' ? (): void => {
+        // Cancelling a read-only file inspection must not lock an open session. The pending entry stays until the Worker
+        // answers, so its running crypto still counts as the one public request; that late answer reaches nobody.
+        this.#pending.get(command.requestId)?.removeAbort(); resolve(runtimeFailure('CANCELLED'));
+      } : (): void => { if (!this.#closed && !this.#disposing && this.#invalidate('CANCELLED')) void this.#request('lock', {}, undefined, true); };
       const timer = setTimeout(() => this.#close('TIMEOUT'), operation === 'dispose' ? RUNTIME_DISPOSE_TIMEOUT_MS : RUNTIME_REQUEST_TIMEOUT_MS);
       const pending: Pending = { metadata: capturePendingMetadata(command), resolve, timer, removeAbort: () => signal?.removeEventListener('abort', abort) };
       this.#pending.set(command.requestId, pending); signal?.addEventListener('abort', abort, { once: true });
       try {
-        if (signal?.aborted) { abort(); return; }
+        if (signal?.aborted) { abort(); if (operation === 'inspectBackup') this.#settle(command.requestId, runtimeFailure('CANCELLED')); return; }
         this.#worker.postMessage(command);
       } catch { this.#close('STORAGE_UNAVAILABLE'); }
-      finally { if (command.operation === 'verifyBackup') command.bytes.fill(0); }
+      finally { if (command.operation === 'verifyBackup' || command.operation === 'inspectBackup') command.bytes.fill(0); }
     });
   }
   get current(): RuntimeStatus { this.#checkIdle(); return this.#current; }
@@ -329,6 +333,16 @@ export class AppRuntime {
     this.#checkIdle();
     if (result.ok && (this.#closed || this.#disposing || this.#generation !== generation)) return runtimeFailure('LOCKED');
     return !result.ok ? result : 'newProfileId' in result.value ? Object.freeze({ ok: true, value: result.value }) : runtimeFailure('PROTOCOL_ERROR');
+  }
+  /** Counts of one supplied backup file. Opens, stores and selects nothing; works with or without an open profile. */
+  async inspectBackup(bytes: Uint8Array, passphrase: string, signal?: AbortSignal): Promise<RuntimeResult<BackupInspection>> {
+    const generation = this.#generation;
+    const result = await this.#request('inspectBackup', { bytes, passphrase }, signal);
+    this.#checkIdle();
+    if (result.ok && signal?.aborted) return runtimeFailure('CANCELLED');
+    if (result.ok && (this.#closed || this.#disposing || this.#generation !== generation)) return runtimeFailure('LOCKED');
+    return !result.ok ? result : 'scope' in result.value && result.value.scope === 'backup-file-inspection-v1' ?
+      Object.freeze({ ok: true, value: result.value }) : runtimeFailure('PROTOCOL_ERROR');
   }
   async status(): Promise<RuntimeResult<RuntimeStatus>> {
     const generation = this.#generation;

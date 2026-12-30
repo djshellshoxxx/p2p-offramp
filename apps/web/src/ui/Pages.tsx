@@ -7,6 +7,8 @@ import type { Diagnostics } from '../../../../packages/diagnostics/index.ts';
 import { DiagnosticsPanel } from './DiagnosticsPanel.tsx';
 import { RecoveryReferencesPanel } from './RecoveryReferencesPanel.tsx';
 import { BackupVerificationForm } from './BackupVerificationForm.tsx';
+import { BackupInspectionForm, type BackupInspectionServices } from './BackupInspectionForm.tsx';
+import { backupInspectionCopy } from './backup-inspection-copy.ts';
 import { RetentionPreviewPanel } from './RetentionPreviewPanel.tsx';
 import { PrivacyStatusPanel, type SettingsEndpointSource } from './PrivacyStatusPanel.tsx';
 import { SignedUpdatePanel } from './SignedUpdatePanel.tsx';
@@ -89,6 +91,7 @@ export function Recovery({ services, onOpenRestored, recoveryVerifier = null }: 
   readonly recoveryVerifier?: import('react').ComponentType<{ readonly defaultOpen?: boolean }> | null;
 }) {
   const [inventoryVersion, setInventoryVersion] = useState(0);
+  const inspectable: BackupInspectionServices | null = services;
   return <>
     <p className="lead">{m.recoveryIntro}</p>
     <section className="plain-section" aria-labelledby="origin-title"><h2 id="origin-title">{m.originTitle}</h2><p>{m.originHelp}</p><StoragePersistenceStatus services={services} /></section>
@@ -101,6 +104,10 @@ export function Recovery({ services, onOpenRestored, recoveryVerifier = null }: 
       <h2 id="verification-title">{m.backupVerifyTitle}</h2><p>{m.backupVerifyHelp}</p><p className="helper">{m.backupVerifyScope}</p>
       {services ? <BackupVerificationForm services={services} /> : <p>{m.unavailable}</p>}
     </section>
+    {typeof inspectable?.inspectBackup === 'function' ? <section className="panel" aria-labelledby="inspection-title">
+      <h2 id="inspection-title">{backupInspectionCopy.title}</h2><p>{backupInspectionCopy.help}</p>
+      <BackupInspectionForm services={inspectable} />
+    </section> : null}
     <section className="panel" aria-labelledby="restore-title">
       <h2 id="restore-title">{m.restoreTitle}</h2><p>{m.restoreHelp}</p><p>{m.recoveryRisk}</p>
       {services ? <RestoreForm services={services} onOpenRestored={onOpenRestored} onInventoryChanged={() => setInventoryVersion(v => v + 1)} /> : <p>{m.unavailable}</p>}
