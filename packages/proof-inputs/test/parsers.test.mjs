@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import {CoreSchemaError} from '../../schemas/index.ts';
 import {createProofInputParsers,LOCAL_DEFAULT_BOUNDS} from '../index.ts';
+import {view} from '../src/boundary.ts';
 const enc=new TextEncoder();
 const good=r=>{assert.equal(r.ok,true,JSON.stringify(r));return r.value;};
 const bad=(r,code)=>{assert.equal(r.ok,false);if(code)assert.equal(r.error.code,code);assert.doesNotMatch(JSON.stringify(r),/PRIVATE|SECRET|stack|bank-response/);};
@@ -184,4 +187,189 @@ test('hostile mutated-prototype arrays, Buffers, subclasses, prototype pollution
  bad(p.parseStatement(statement(),null));
  bad(p.parseStatement(statement(),request(),null));
  bad(p.parseStatement(statement(),trapProxy));
+});
+
+test('TypedArray prototype spoofs, Proxy(Uint8Array) zero-trap rejection, Object.prototype pollution, and global tampering fail closed',()=>{
+ const p=parsers();
+
+ // 1. Non-Uint8Array TypedArrays and DataView with spoofed Uint8Array.prototype must be rejected via internal [[TypedArrayName]] slot.
+ const spoof16=new Uint16Array(16).fill(0x4141);
+ Object.setPrototypeOf(spoof16,Uint8Array.prototype);
+ const spoof8=new Int8Array(16).fill(65);
+ Object.setPrototypeOf(spoof8,Uint8Array.prototype);
+ const spoofF64=new Float64Array(4);
+ Object.setPrototypeOf(spoofF64,Uint8Array.prototype);
+ const spoofDv=new DataView(new ArrayBuffer(16));
+ Object.setPrototypeOf(spoofDv,Uint8Array.prototype);
+ for(const spoofed of [spoof16,spoof8,spoofF64,spoofDv]){
+  bad(p.parseJson('request',spoofed),'INVALID_INPUT');
+  bad(p.parseWitness({...witness(),authenticatedResponse:spoofed}),'INVALID_INPUT');
+  bad(p.parseWitness({...witness(),beneficiarySalt:spoofed}),'INVALID_INPUT');
+  bad(p.parseWitness({...witness(),referenceSalt:spoofed}),'INVALID_INPUT');
+ }
+
+ // L-2: ArrayBuffer subclass and cross-realm ArrayBuffer backing a local Uint8Array must be rejected by view().
+ class SubArrayBuffer extends ArrayBuffer {}
+ const subAbView=new Uint8Array(new SubArrayBuffer(16));
+ const crossRealmAb=vm.runInNewContext('new ArrayBuffer(16)');
+ const crossRealmView=new Uint8Array(crossRealmAb);
+ for(const foreignBacking of [subAbView,crossRealmView]){
+  assert.throws(()=>view(foreignBacking,100));
+  bad(p.parseWitness({...witness(),beneficiarySalt:foreignBacking}),'INVALID_INPUT');
+ }
+
+ // M-1: All 4 out-of-bounds resizable ArrayBuffer view geometries must be rejected by view() (never treated as valid 0-byte views).
+ const oobRab=new ArrayBuffer(32,{maxByteLength:64});
+ const fixedOob=new Uint8Array(oobRab,8,16);
+ const trackOob=new Uint8Array(oobRab,16);
+ const zeroOob=new Uint8Array(oobRab,16,0);
+ const offset0Oob=new Uint8Array(oobRab,0,16);
+ oobRab.resize(8);
+ for(const oob of [fixedOob,trackOob,zeroOob,offset0Oob]){
+  assert.throws(()=>view(oob,100));
+  bad(p.parseJson('request',oob),'INVALID_INPUT');
+  bad(p.parseWitness({...witness(),authenticatedResponse:oob}),'INVALID_INPUT');
+ }
+ // Valid 0-byte view on a non-OOB resizable ArrayBuffer still works in view().
+ const validRab=new ArrayBuffer(16,{maxByteLength:32});
+ assert.equal(view(new Uint8Array(validRab,8,0),100).byteLength,0);
+
+ // 2. Active and revoked Proxy(Uint8Array) must be rejected with ZERO Proxy trap invocations (including getPrototypeOf).
+ let proxyTraps=0;
+ const countingHandler=new Proxy({},{get(_t,trap){return(...args)=>{proxyTraps++;return Reflect[trap](...args);};}});
+ const proxiedBytes=new Proxy(new Uint8Array(16).fill(65),countingHandler);
+ const revBytes=Proxy.revocable(new Uint8Array(16).fill(65),countingHandler);revBytes.revoke();
+ for(const badProxy of [proxiedBytes,revBytes.proxy]){
+  bad(p.parseJson('request',badProxy),'INVALID_INPUT');
+  bad(p.parseWitness({...witness(),authenticatedResponse:badProxy}),'INVALID_INPUT');
+  bad(p.parseWitness({...witness(),beneficiarySalt:badProxy}),'INVALID_INPUT');
+  bad(p.parseWitness({...witness(),referenceSalt:badProxy}),'INVALID_INPUT');
+ }
+ assert.equal(proxyTraps,0,'Proxy(Uint8Array) must fail brand check with zero trap invocations');
+
+ // 3. Detached 0-byte ArrayBuffer view fails closed cleanly.
+ const ab0=new ArrayBuffer(16);
+ const detachedZero=new Uint8Array(ab0,0,0);
+ structuredClone(ab0,{transfer:[ab0]});
+ assert.throws(()=>view(detachedZero,100));
+ bad(p.parseJson('request',detachedZero),'INVALID_INPUT');
+ bad(p.parseWitness({...witness(),authenticatedResponse:detachedZero}),'INVALID_INPUT');
+
+ // H-1: Hostile Proxy throwing nested throwing-Proxy or forged CoreSchemaError must never leak uncaught exceptions or forge error codes.
+ const nestedThrowProxy=new Proxy({},{getPrototypeOf(){throw new Proxy({},{getPrototypeOf(){throw new Error('PRIVATE_SECRET_LEAKED_FROM_CHECKED');}});}});
+ const getterCodeErr=Object.create(CoreSchemaError.prototype);
+ Object.defineProperty(getterCodeErr,'code',{get(){throw new Error('PRIVATE_SECRET_FROM_CODE_GETTER');}});
+ const getterThrowProxy=new Proxy({},{getPrototypeOf(){throw getterCodeErr;}});
+ const forgedTimeoutErr=Object.assign(Object.create(CoreSchemaError.prototype),{code:'TIMEOUT'});
+ const forgedThrowProxy=new Proxy({},{getPrototypeOf(){throw forgedTimeoutErr;}});
+ for(const hostile of [nestedThrowProxy,getterThrowProxy,forgedThrowProxy]){
+  bad(p.parseRequest(hostile),'INVALID_INPUT');
+  bad(p.parseStatement(hostile),'INVALID_INPUT');
+  bad(p.parseRequest({...request(),binding:hostile}),'INVALID_INPUT');
+  bad(p.parseStatement({...statement(),binding:hostile}),'INVALID_INPUT');
+ }
+
+ // 4. Simultaneous 8-vector Object.prototype pollution must not bypass accessor rejection or trigger setters across inputs or expected args.
+ const proto=Object.prototype;
+ let getterHits=0,setterHits=0;
+ const getterReq=request();
+ Object.defineProperty(getterReq,'termsHash',{enumerable:true,get(){getterHits++;return 'opaque-terms';}});
+ const getterBindingReq=request();
+ Object.defineProperty(getterBindingReq.binding,'tradeId',{enumerable:true,get(){getterHits++;return '1'.repeat(64);}});
+ const getterAdv=advisory();
+ Object.defineProperty(getterAdv.sourcePolicyIds,'0',{enumerable:true,get(){getterHits++;return 'source-v1';}});
+ const getterWitness=witness();
+ Object.defineProperty(getterWitness.fieldSpans,'a',{enumerable:true,get(){getterHits++;return {start:0,end:2};}});
+ const getterOpts={};
+ Object.defineProperty(getterOpts,'maxIdBytes',{enumerable:true,get(){getterHits++;return 64;}});
+ const getterPolicy=policy();
+ Object.defineProperty(getterPolicy,'id',{enumerable:true,get(){getterHits++;return 'source-v1';}});
+ const getterStmt=statement();
+ Object.defineProperty(getterStmt,'currency',{enumerable:true,get(){getterHits++;return 'USD';}});
+ const prebuiltMethods=methods.map(([name,make])=>[name,make()]);
+ try{
+  const nullDesc=(init)=>Object.assign(Object.create(null),init);
+  Object.defineProperty(proto,'0',nullDesc({configurable:true,set(){setterHits++;},get(){return undefined;}}));
+  Object.defineProperty(proto,'value',nullDesc({configurable:true,writable:true,value:'polluted'}));
+  Object.defineProperty(proto,'get',nullDesc({configurable:true,writable:true,value(){getterHits++;return 'polluted';}}));
+  Object.defineProperty(proto,'set',nullDesc({configurable:true,writable:true,value(){setterHits++;}}));
+  Object.defineProperty(proto,'enumerable',nullDesc({configurable:true,writable:true,value:true}));
+  Object.defineProperty(proto,'writable',nullDesc({configurable:true,writable:true,value:true}));
+  Object.defineProperty(proto,'configurable',nullDesc({configurable:true,writable:true,value:true}));
+  Object.defineProperty(proto,Symbol.iterator,nullDesc({configurable:true,writable:true,value:function*(){yield 0;}}));
+  bad(p.parseRequest(getterReq),'INVALID_INPUT');
+  bad(p.parseRequest(request(),getterReq),'INVALID_INPUT');
+  bad(p.parseRequest(getterBindingReq),'INVALID_INPUT');
+  bad(p.parseSourceRecord(source(),getterPolicy),'INVALID_INPUT');
+  bad(p.parseStatement(statement(),getterReq),'INVALID_INPUT');
+  bad(p.parseStatement(statement(),request(),getterStmt),'INVALID_INPUT');
+  bad(p.parseAdvisoryPolicy(getterAdv),'INVALID_INPUT');
+  bad(p.parseWitness(getterWitness),'INVALID_INPUT');
+  bad(createProofInputParsers(getterOpts),'INVALID_INPUT');
+  // Legitimate inputs must still succeed with 0 setter hits.
+  good(createProofInputParsers({maxIdBytes:64}));
+  for(const [name,val] of prebuiltMethods)flags(good(p[name](val)));
+ }finally{
+  delete proto.value;
+  delete proto.get;
+  delete proto.set;
+  delete proto.enumerable;
+  delete proto.writable;
+  delete proto.configurable;
+  delete proto[Symbol.iterator];
+  delete proto['0'];
+ }
+ assert.equal(getterHits,0);
+ assert.equal(setterHits,0);
+
+ // 5 (M-2 & M-3). Post-load global and Array.prototype tampering must not bypass validation, intercept witness bytes, or crash checked() error paths.
+ // (Note: parseJson delegates JSON decoding to core packages/schemas, which is Tier C and outside this optional package's boundary.)
+ const origU8=globalThis.Uint8Array,origURL=globalThis.URL,origReflectApply=Reflect.apply;
+ const origObjIs=Object.is,origIsSafe=Number.isSafeInteger;
+ const origSort=Array.prototype.sort,origReduce=Array.prototype.reduce,origMap=Array.prototype.map,origIncludes=Array.prototype.includes;
+ const prebuiltWitness=witness();
+ const tightParsers=good(createProofInputParsers({maxOwnedWitnessBytes:50}));
+ let intercepted=false;
+ try{
+  globalThis.Uint8Array=class HijackedU8 {};
+  globalThis.URL=class HijackedURL {};
+  Reflect.apply=(...args)=>{intercepted=true;return origReflectApply(...args);};
+  Object.is=()=>false;
+  Number.isSafeInteger=()=>true;
+  Array.prototype.sort=()=>[];
+  Array.prototype.reduce=()=>-1e7;
+  Array.prototype.map=()=>['bypass'];
+  flags(good(p.parseSourcePolicy(policy())));
+  flags(good(p.parseSourceRecord(source(),policy())));
+  flags(good(p.parseWitness(prebuiltWitness)));
+  // Error paths under hijacked Uint8Array must still return clean CoreResult (no uncaught TypeError).
+  bad(p.parseRequest(null),'INVALID_INPUT');
+  // Tampered Object.is / Number.isSafeInteger must not allow -0 or floats (tested without includes tampering so parseTradeBinding succeeds).
+  flags(good(p.parseStatement(statement())));
+  bad(p.parseStatement({...statement(),currencyScale:-0}),'INVALID_INPUT');
+  bad(p.parseStatement({...statement(),currencyScale:0.5}),'INVALID_INPUT');
+  // Tampered Array.prototype.{sort, reduce, map} must not bypass spans, budget, or advisory IDs.
+  bad(p.parseWitness({...prebuiltWitness,fieldSpans:{a:{start:0,end:1},b:{start:0,end:999999}}}),'INVALID_INPUT');
+  bad(tightParsers.parseWitness(prebuiltWitness),'LIMIT_EXCEEDED');
+  bad(p.parseAdvisoryPolicy({...advisory(),sourcePolicyIds:[12345]}),'INVALID_INPUT');
+  // Isolated Array.prototype.includes tampering must not bypass reserved ID rejection in sourcePolicy (which does not use parseTradeBinding).
+  Array.prototype.includes=()=>false;
+  flags(good(p.parseSourcePolicy(policy())));
+  bad(p.parseSourcePolicy({...policy(),id:'constructor'}),'INVALID_INPUT');
+ }finally{
+  globalThis.Uint8Array=origU8;
+  globalThis.URL=origURL;
+  Reflect.apply=origReflectApply;
+  Object.is=origObjIs;
+  Number.isSafeInteger=origIsSafe;
+  Array.prototype.sort=origSort;
+  Array.prototype.reduce=origReduce;
+  Array.prototype.map=origMap;
+  Array.prototype.includes=origIncludes;
+ }
+ assert.equal(intercepted,false,'cached Reflect.apply must not allow post-load interception of witness bytes');
+
+ // 6. CoreSchemaError LIMIT_EXCEEDED from TradeBinding propagates cleanly through tradeBinding() without weakening checked().
+ bad(p.parseRequest({...request(),binding:{...binding(),networkId:'a'.repeat(257)}}),'LIMIT_EXCEEDED');
+ bad(p.parseStatement({...statement(),binding:{...binding(),networkId:'a'.repeat(257)}}),'LIMIT_EXCEEDED');
 });
