@@ -171,10 +171,11 @@ export class LocalnetController {
   #inbox: NostrEvent[] = []; #draining = false; #emittedBook = '';
   /**
    * Every vault write names the revision it expects and a stale one locks the profile, so writers of this session never overlap.
-   * Commands and the protocol drain exclude each other; journal writes can also follow a wallet event at any time. A chat append
-   * starts only while none of them runs, and they wait for an append in progress.
+   * Commands and the protocol drain exclude each other; journal writes can also follow a wallet event at any time. Those wait for
+   * the drain's current message and for a chat append in progress, which both start only while no journal work runs. The drain never
+   * uses the journal, so neither can wait for the other.
    */
-  #journalOps = 0; #appending = false; #waiters: (() => void)[] = [];
+  #journalOps = 0; #journalWaiting = 0; #appending = false; #waiters: (() => void)[] = [];
   /** Wraps held by a chat lane, so a relay replay does not queue them twice. `#chatMissed`: a full lane dropped one. */
   #chatQueued = new Set<string>(); #chatMissed = false; #chatCommand: symbol | null = null; #chatPublishing: Promise<unknown> | null = null;
   #feeds: Feed[] = []; #wraps: Feed | null = null;
@@ -758,9 +759,12 @@ export class LocalnetController {
       isSetAside: intent => this.#quarantined.has(intent.binding.tradeId) });
     let journalTail: Promise<unknown> = Promise.resolve();
     const exclusive = async <T>(work: () => Promise<T>): Promise<T> => {
-      if (this.#appending) await this.#when(() => { if (this.#appending) return false; this.#journalOps++; return true; });
-      else this.#journalOps++;
-      try { return await work(); } finally { this.#journalOps--; this.#wake(); }
+      if (this.#appending || this.#draining) {
+        this.#journalWaiting++;
+        try { await this.#when(() => { if (this.#appending || this.#draining) return false; this.#journalOps++; return true; }); }
+        finally { this.#journalWaiting--; }
+      } else this.#journalOps++;
+      try { return await work(); } finally { this.#journalOps--; this.#wake(); void this.#drain(); }
     };
     const serialJournal = <T>(work: () => Promise<T>): Promise<T> => {
       const run = journalTail.then(() => exclusive(work));
@@ -1386,7 +1390,10 @@ export class LocalnetController {
       nowMs,
       expectedEventId: held.eventId,
       signal: this.#operation.signal,
-      publish: async (immutableEvent: NostrEvent) => this.#publishWithOutcomes(immutableEvent),
+      publish: async (immutableEvent: NostrEvent) => {
+        await this.#afterChatPublish(); this.#guard(epoch);
+        return this.#publishWithOutcomes(immutableEvent);
+      },
     });
     this.#guard(epoch);
     const observedAtMs = Math.max(nowMs, this.#now());
@@ -2391,11 +2398,11 @@ export class LocalnetController {
     }
   }
   async #drain(): Promise<void> {
-    if (this.#busy || this.#draining || this.#appending || !this.#inbox.length || !this.#current()) return;
+    if (this.#busy || this.#draining || this.#appending || this.#journalOps || this.#journalWaiting || !this.#inbox.length || !this.#current()) return;
     this.#draining = true; const epoch = this.#epoch;
     try {
       this.#emit();
-      while (this.#inbox.length && this.#current(epoch) && !this.#busy) {
+      while (this.#inbox.length && this.#current(epoch) && !this.#busy && !this.#journalWaiting) {
         const event = this.#inbox.shift()!; this.#receiving = event.id;
         const result = await this.#exchange!.receive(event, this.#secret!); this.#guard(epoch);
         if (!result.ok && RETRYABLE.includes(result.code)) {

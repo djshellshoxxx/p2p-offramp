@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { classifyLocalnetFundState } from '../src/localnet/fund-state.ts';
-import { PASS, negotiate, world } from './support/localnet-resumption-fixture.mjs';
+import { confirmManualRisk } from '../../../scripts/lib/localnet-manual-risk.mjs';
+import { PASS, negotiate, until, world } from './support/localnet-resumption-fixture.mjs';
 
 const word = value => BigInt(value).toString(16).padStart(64, '0');
 /** Real encrypted controllers over the fixture RPC, with a chain head that can move. */
@@ -75,4 +76,31 @@ test('a vault that changed underneath a held prepare still locks the profile', a
   seller.store.get = async id => { const row = await get(id); return armed && row ? { ...row, revision: row.revision + 1 } : row; };
   const result = await seller.command(release, false);
   assert.ok(['CONFLICT', 'LOCKED'].includes(result.code), result.code); assert.equal(seller.snapshot.profileId, null);
+});
+
+/** Two trades of the same seller. */
+async function two(w) {
+  const { seller, buyer } = w, first = await negotiate(w), priorAd = buyer.snapshot.ads[0].key;
+  await seller.command({ type: 'ad.publish', assetId: 'native', amountBaseUnits: '2000', currency: 'USD' });
+  await until(() => buyer.snapshot.ads.length === 2);
+  await buyer.command({ type: 'ad.take', adKey: buyer.snapshot.ads.find(ad => ad.key !== priorAd).key });
+  await until(() => seller.snapshot.sessions.length === 2);
+  const sessionId = seller.snapshot.sessions.find(s => s.state === 'taken').id;
+  await seller.command({ type: 'session.select', sessionId });
+  await seller.command({ type: 'review.prepare', action: 'offer', sessionId, fiatMinorUnits: '2000', fiatScale: 2, paymentInstructions: 'Synthetic' });
+  await seller.command(confirmManualRisk(seller.snapshot.review, 'seller'));
+  return { first, second: seller.snapshot.trades.find(trade => trade.id !== first).id };
+}
+
+test('a nonce held by one trade refuses the exit of another without locking either away', async t => {
+  const w = await world(t), { seller, chain } = w, { first, second } = await two(w), { profileId } = seller.snapshot;
+  for (const trade of seller.snapshot.trades) chain.escrows.set(trade.id,
+    '0x' + [trade.seller, trade.escrowExpirySeconds, 1, trade.buyer, 0, trade.amountBaseUnits].map(word).join(''));
+  await seller.command({ type: 'refresh' });
+  const release = tradeId => ({ type: 'review.prepare', action: 'release', tradeId, fiatReceiptConfirmed: true });
+  await seller.command(release(first)); await seller.command({ type: 'review.cancel' });
+  await seller.command({ type: 'profile.lock' }); await seller.command({ type: 'profile.unlock', profileId, passphrase: PASS });
+  await seller.command({ type: 'wallet.connect' });
+  assert.equal((await seller.command(release(second), false)).code, 'NONCE_HELD');
+  assert.equal(seller.snapshot.profileId, profileId); assert.equal(seller.snapshot.trades.length, 2); assert.equal(chain.counts.sends, 0);
 });
