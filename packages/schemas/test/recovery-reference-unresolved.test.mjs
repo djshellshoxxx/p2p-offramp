@@ -82,3 +82,30 @@ test('v2 round-trips, and a dropped, foreign, softened or contradictory entry is
   const trap = [entry]; Object.defineProperty(trap, '0', { enumerable: true, get() { reads++; return entry; } });
   assert.throws(() => parseRecoveryReferences({ ...page, unresolvedSubmissions: trap })); assert.equal(reads, 0);
 });
+
+test('no structurally valid intent can hide the page it is on, and each one that is not settled keeps its entry', () => {
+  const solana = { chain: 'solana', networkId: 'solana-devnet', deploymentId: 'escrow-v1', tradeId: 'trade-1' };
+  const states = ['prepared', 'broadcast-unknown', 'pending', 'confirmed', 'finalized', 'failed', 'reorged', 'expired', 'replaced'];
+  let checked = 0;
+  for (const chain of ['evm', 'solana']) for (const legacy of [false, true]) for (const state of states) for (const known of [false, true])
+    for (const sendMarkedAt of legacy ? [5] : [null, 5]) for (const profile of [LOCAL, OTHER, null]) {
+      const native = chain === 'evm' ? hashed(known ? HASH : null) : { binding: solana, account: '1'.repeat(32),
+        submission: { chain, signature: known ? '2'.repeat(80) : null, blockhash: '1'.repeat(32), lastValidBlockHeight: '9' } };
+      const value = intent(1, { state, sendMarkedAt, ...native }), stored = legacy ? v1(value) : value;
+      try { encodeIntentPayload(stored); } catch { continue; } // the journal schema refuses this combination
+      const label = JSON.stringify({ chain, legacy, state, known, sendMarkedAt, profile });
+      let page;
+      assert.doesNotThrow(() => { page = project([stored, intent(2)], profile); }, label);
+      assert.equal(page.items.length, 2, label); assert.equal(page.unsupported, 0, label);
+      const own = page.unresolvedSubmissions.filter(entry => entry.intentId === intentId(1));
+      // A settled Solana label without its signature names no transaction, so nothing shows that it is settled.
+      if (chain === 'solana' && !known) {
+        assert.equal(own.length, 1, label);
+        if (['finalized', 'failed', 'replaced'].includes(state)) assert.throws(() => parseRecoveryReferences({ ...page,
+          unresolvedSubmissions: page.unresolvedSubmissions.filter(entry => entry !== own[0]) }), undefined, label);
+      }
+      assert.deepEqual(parseRecoveryReferenceExportBytes(bytes(exported(page))), exported(page), label);
+      checked++;
+    }
+  assert.ok(checked > 100);
+});

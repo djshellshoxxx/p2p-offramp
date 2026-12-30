@@ -77,10 +77,14 @@ function parseReference(value: unknown): RuntimeRecoveryReference {
 }
 /** States whose transaction always stays open, whatever marker the record has. */
 const UNSETTLED: readonly string[] = ['broadcast-unknown', 'pending', 'confirmed', 'reorged', 'expired', 'signed', 'sendMarked', 'sent', 'unknown'];
+/** Only a shared-schema Solana intent can store a settled label without a signature. Nothing then shows that it is settled. */
+const unprovenSolana = (chain: TradeBinding['chain'], state: string, reference: string | null): boolean => chain === 'solana' &&
+  reference === null && ['finalized', 'failed', 'replaced'].includes(state);
 const needsEvidence = (item: RuntimeRecoveryReference): boolean => UNSETTLED.includes(item.storedState) ||
-  item.storedState === 'cancelled' && item.chainReference !== null;
-/** A settled label is never listed. Without a reference, `failed` can be a cancellation that proves nothing was sent. */
-const canBeUnresolved = (state: string, reference: string | null, marker: string): boolean => UNSETTLED.includes(state) ||
+  item.storedState === 'cancelled' && item.chainReference !== null || unprovenSolana(item.binding.chain, item.storedState, item.chainReference);
+/** Any other settled label is never listed. Without a reference, `failed` can be a cancellation that proves nothing was sent. */
+const canBeUnresolved = (chain: TradeBinding['chain'], state: string, reference: string | null, marker: string): boolean =>
+  UNSETTLED.includes(state) || unprovenSolana(chain, state, reference) ||
   marker === 'not-recorded' && (state === 'prepared' || state === 'failed' && reference === null || state === 'cancelled' && reference !== null);
 const hasOwnField = (value: unknown, key: string): boolean => {
   try { return typeof value === 'object' && value !== null && Object.getOwnPropertyDescriptor(value, key) !== undefined; } catch { return false; }
@@ -110,7 +114,7 @@ function parseUnresolved(value: unknown, items: readonly RuntimeRecoveryReferenc
     // The item's own rules check the identifier, action, state and reference for this chain.
     const checked = parseReference({ ...item, intentId: raw.intentId, action: raw.action, storedState: raw.storedState,
       chainReference: raw.chainReference, nonce: null });
-    if (!canBeUnresolved(checked.storedState, checked.chainReference, raw.sendMarker)) return invalid();
+    if (!canBeUnresolved(item.binding.chain, checked.storedState, checked.chainReference, raw.sendMarker)) return invalid();
     const own = checked.intentId === item.intentId;
     // Only a native Solana aggregate holds more intents than the one its item shows.
     if (own ? checked.action !== item.action || checked.storedState !== item.storedState || checked.chainReference !== item.chainReference

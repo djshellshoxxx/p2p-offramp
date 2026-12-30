@@ -258,7 +258,7 @@ export interface TermsExchange {
   listingStatus(adKeyOrAddress: string): ExchangeResult<{ readonly consumed: boolean; readonly withdrawn: boolean }>;
   /**
    * Session ids of unanswered takes (`taken`, no terms) whose request is bound to other listing economics (network, asset,
-   * fiat currency, amount range) than the advert the order book holds now. They can never be offered on. A revision that
+   * fiat currency, amount range) than the advert the order book holds now. They cannot be offered on while the advert reads so. A revision that
    * changed none of these does not appear. Refused, not empty, when the current advert cannot be read. Changes no session.
    */
   staleTakes(adKeyOrAddress: string): ExchangeResult<readonly string[]>;
