@@ -422,3 +422,80 @@ test('requireVault rejects malformed, accessor-trapped and revoked-Proxy vaults 
   }
   assert.equal(getterHits, 0);
 });
+
+test('incremental, negative, and peak-to-peak wall-clock drift trigger clockUncertain; non-enumerable and prototype-polluted inputs fail closed', async t => {
+  const s = await setup(t);
+  let wallMs = 1000, monoMs = 0;
+  const { manager } = reminders(t, s, { clock: { wall: () => wallMs, monotonic: () => monoMs } });
+  const made = val(await manager.createPlan(policy({ expiresAt: 100_000 }), consent));
+  const scheduled = val(await manager.schedule(made.handle, 4000, 100_000));
+
+  // Positive incremental drift (+900ms/call with 0ms monotonic progress).
+  for (let i = 0; i < 4; i++) {
+    wallMs += 900;
+    const view = val(await manager.inspect(scheduled.handle));
+    if (i >= 1) assert.equal(view.clockUncertain, true, `cumulative drift ${(i + 1) * 900}ms must mark clockUncertain`);
+    assert.notEqual(view.state, 'ready', 'drifted wall clock must never promote reminder to ready');
+  }
+  fail(await manager.prepareReady(scheduled.handle), 'EXPIRED');
+
+  // MEDIUM-1: Peak-to-peak [-1000, +1000] swing (2000ms span) with 0ms monotonic progress across schedule -> ready must trigger clockUncertain.
+  const sPeak = await setup(t);
+  let pw = 1000, pm = 0;
+  const peak = reminders(t, sPeak, { clock: { wall: () => pw, monotonic: () => pm } });
+  const pMade = val(await peak.manager.createPlan(policy({ expiresAt: 100_000 }), consent));
+  pm = 1000; // d = -1000
+  const pSched = val(await peak.manager.schedule(pMade.handle, 2999, 100_000));
+  pw = 2000; // d = 0 (span = 1000)
+  val(await peak.manager.inspect(pSched.handle));
+  pw = 3000; // d = +1000 (span = 2000 > 1000!)
+  const peakView = val(await peak.manager.inspect(pSched.handle));
+  assert.equal(peakView.clockUncertain, true, '2000ms peak-to-peak drift swing must set clockUncertain');
+  assert.notEqual(peakView.state, 'ready');
+  fail(await peak.manager.prepareReady(pSched.handle), 'EXPIRED');
+
+  // Negative drift (wall flat, mono advances +900ms per call) & first-call error cleanliness.
+  const sNeg = await setup(t);
+  let nw = 1000, nm = 0, failFirstMono = true;
+  const neg = reminders(t, sNeg, { clock: { wall: () => nw, monotonic: () => { if (failFirstMono) { failFirstMono = false; return -1; } return nm; } } });
+  fail(await neg.manager.createPlan(policy({ expiresAt: 100_000 }), consent), 'UNAVAILABLE');
+  const nMade = val(await neg.manager.createPlan(policy({ expiresAt: 100_000 }), consent));
+  const nSched = val(await neg.manager.schedule(nMade.handle, 2000, 100_000));
+  nm += 900;
+  assert.equal(val(await neg.manager.inspect(nSched.handle)).clockUncertain, false);
+  nm += 900;
+  assert.equal(val(await neg.manager.inspect(nSched.handle)).clockUncertain, true, 'negative cumulative drift -1800ms must set clockUncertain');
+
+  // Non-enumerable property in sweep plan or asset list must be rejected.
+  const hiddenPlan = fullPlan();
+  Object.defineProperty(hiddenPlan, 'feeCap', { value: '10', enumerable: false });
+  fail(validateLocalSweepPlan(hiddenPlan), 'INVALID_INPUT');
+  const hiddenAssets = [];
+  Object.defineProperty(hiddenAssets, '0', { value: { id: 'eth', amountCap: '100' }, enumerable: false });
+  hiddenAssets.length = 1;
+  fail(validateLocalSweepPlan(fullPlan({ assets: hiddenAssets })), 'INVALID_INPUT');
+
+  // MEDIUM-2: Object.prototype.value and Object.prototype[Symbol.iterator] pollution must not bypass list()/data().
+  const proto = Object.prototype;
+  const getterPlan = fullPlan();
+  Object.defineProperty(getterPlan, 'feeCap', { enumerable: true, get() { return '10'; } });
+  const getterAssets = [];
+  Object.defineProperty(getterAssets, '0', { enumerable: true, get() { return { id: 'eth', amountCap: '100' }; } });
+  getterAssets.length = 1;
+  try {
+    Object.defineProperty(proto, 'value', { configurable: true, writable: true, value: '10' });
+    fail(validateLocalSweepPlan(getterPlan), 'INVALID_INPUT');
+    fail(validateLocalSweepPlan(fullPlan({ assets: getterAssets })), 'INVALID_INPUT');
+  } finally {
+    delete proto.value;
+  }
+  try {
+    Object.defineProperty(proto, Symbol.iterator, { configurable: true, writable: true, value: function* () { yield 0; } });
+    const truncatedAssets = [{ id: 'eth', amountCap: '100' }];
+    Object.defineProperty(truncatedAssets, '1', { enumerable: false, get() { throw Error('BOOM'); } });
+    truncatedAssets.length = 2;
+    fail(validateLocalSweepPlan(fullPlan({ assets: truncatedAssets })), 'INVALID_INPUT');
+  } finally {
+    delete proto[Symbol.iterator];
+  }
+});

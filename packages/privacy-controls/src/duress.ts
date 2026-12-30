@@ -135,10 +135,10 @@ export function createDuressController(input: DuressControllerOptions): CoreResu
           // Detach only the expected normal-session subscription before our own lock.
           // A subsequent external native lock changes G02's epoch and retires unlock.
           policy = null; generation++; phase = 'switching'; hidden = true; prefs = undefined; job.setRevisionGuard(null);
-          normal.dispose();
-          vault.lockAll(); job.guard();
           let opened: VaultSession | undefined;
           try {
+            normal.dispose();
+            vault.lockAll(); job.guard();
             const at = clock(); job.guard(); while (profileAttempts.length && at - profileAttempts[0]! >= 60_000) profileAttempts.shift();
             if (profileAttempts.length >= 5) return stop('LIMIT_EXCEEDED'); profileAttempts.push(at);
             opened = unwrap(await vault.unlock(decoyId, password, job.signal)); openingSession = opened; job.guard();
@@ -152,8 +152,33 @@ export function createDuressController(input: DuressControllerOptions): CoreResu
                 if (value.format !== DECOY_FORMAT || value.version !== 1 || value.profileId !== decoyId || value.demo !== true || value.liveBindings !== false) return stop('INTEGRITY_FAILURE');
               } finally { bytes.fill(0); }
               await decoy.refresh(opened.revision, job); job.guard(); if (!decoy.current()) return stop('LOCKED');
-              // Retain the native lease for the complete idle decoy lifetime.
-              prefs = decoy; decoySession = opened; openingPrefs = undefined; openingSession = undefined; opened = undefined; phase = 'decoy-session';
+              // Commit or roll back synchronously inside LocalGate.run right after its post-work guard
+              // and before this.active is released — zero microtask gap, zero extra isCurrent() calls.
+              const finalDecoy = decoy, finalSession = opened;
+              opened = undefined;
+              job.onFinalize(committedOk => {
+                let live: VaultSession | null = null;
+                if (committedOk && !gate.isClosed && phase === 'switching'
+                  && openingPrefs === finalDecoy && openingSession === finalSession) {
+                  try { live = finalDecoy.current(); } catch { /* Roll back below. */ }
+                }
+                if (committedOk && live !== null && live.revision === finalSession.revision
+                  && !gate.isClosed && phase === 'switching'
+                  && openingPrefs === finalDecoy && openingSession === finalSession) {
+                  prefs = finalDecoy; decoySession = finalSession;
+                  openingPrefs = undefined; openingSession = undefined;
+                  phase = 'decoy-session';
+                  return;
+                }
+                if (openingPrefs === finalDecoy) openingPrefs = undefined;
+                if (openingSession === finalSession) openingSession = undefined;
+                try { finalDecoy.dispose(); } catch { /* Owned handle is never published. */ }
+                try { vault.lock(finalSession.sessionId); } catch { /* Owned handle is never published. */ }
+                if (!gate.isClosed) { phase = 'locked-error'; hidden = true; }
+                if (committedOk) {
+                  return stop(gate.isClosed || live === null ? 'LOCKED' : live.revision !== finalSession.revision ? 'CONFLICT' : 'CANCELLED');
+                }
+              });
               return Object.freeze({ mode: 'decoy-session', profileId: decoyId, readOnly: true, demo: true, walletAuthority: false, notificationsHidden: true });
             } finally { if (opened) { if (openingPrefs === decoy) openingPrefs = undefined; decoy.dispose(); } }
           } catch (error) { if (!gate.isClosed) { phase = 'locked-error'; hidden = true; } return stop(codeOf(error)); }
