@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve, sep } from 'node:path';
@@ -666,4 +667,28 @@ test('FU-24-1: a script may name its own package directory by URL, and no other 
     assert.deepEqual([...new Set(result.findings.map(finding => relative(root, finding.file).split(sep).join('/')))].sort(),
       ['packages/schemas/scripts/all.mjs', 'packages/schemas/scripts/other.mjs', 'packages/schemas/scripts/repo.mjs']);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('FU-24-1: the node_modules skip covers only a real install directory that package sources never reach by path', async () => {
+  const root = await layerFixture({
+    ...facades('schemas', 'storage'),
+    'packages/storage/lib/loader.mjs': "export * from '../node_modules/hidden/index.js';\n",
+    'packages/storage/node_modules/hidden/index.js': "export * from '../../../schemas/src/private.ts';\n",
+  });
+  try {
+    const reached = await inspectImportBoundaries(root);
+    assert.deepEqual(reached.findings.map(finding => `${relative(root, finding.file).split(sep).join('/')} ${finding.code}`),
+      ['packages/storage/lib/loader.mjs PACKAGE_IMPORT_OUTSIDE_BOUNDARY']);
+    // The ignore rule `node_modules/` matches directories only, so a link of that name can be tracked.
+    await symlink(join(root, 'packages/storage'), join(root, 'packages/schemas/node_modules'), 'dir');
+    const linked = await inspectImportBoundaries(root);
+    assert.deepEqual(linked.findings.map(finding => `${relative(root, finding.file).split(sep).join('/')} ${finding.code}`),
+      ['packages/schemas/node_modules SOURCE_ENUMERATION_FAILED']);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('FU-24-1: no tracked path is under a node_modules directory, where the boundary check does not look', () => {
+  const tracked = execFileSync('git', ['ls-files', '-z'], { cwd: resolve(import.meta.dirname, '../..'), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\0').filter(Boolean);
+  assert.ok(tracked.includes('scripts/check-import-boundaries.mjs'));
+  assert.deepEqual(tracked.filter(path => path.split('/').includes('node_modules')), []);
 });

@@ -92,8 +92,9 @@ async function collectSources(root) {
     try { entries = await readdir(dir, { withFileTypes: true }); } catch { unavailable(dir); return; }
     for (const entry of entries) {
       const path = resolve(dir, entry.name);
-      // Installed dependencies (packages/<name>/node_modules, with its .bin links) are not this repository's sources.
-      if (entry.name === 'node_modules' && /^packages\/[^/]+\/node_modules$/.test(posix(relative(root, path)))) continue;
+      // Installed dependencies (packages/<name>/node_modules, with its .bin links) are not this repository's sources. A link
+      // of that name is refused below, because the ignore rule covers only a directory.
+      if (entry.isDirectory() && entry.name === 'node_modules' && /^packages\/[^/]+\/node_modules$/.test(posix(relative(root, path)))) continue;
       if (entry.isSymbolicLink()) {
         unavailable(path);
       } else if (entry.isDirectory()) await walk(path);
@@ -201,7 +202,7 @@ function moduleSpecifiers(sourceFile) {
       imports.push({ node, value: undefined });
     } else if (isImportMetaUrlNewExpression(node)) {
       const urlText = stringLiteralText(node.arguments?.[0]);
-      if (urlText !== undefined) imports.push({ node: node.arguments[0], value: urlText, dynamic: true });
+      if (urlText !== undefined) imports.push({ node: node.arguments[0], value: urlText, dynamic: true, url: true });
       else imports.push({ node, value: undefined });
     } else if (isNewExpression(node) && (isContainerMember(node.expression, 'Worker') || isContainerMember(node.expression, 'SharedWorker'))) {
       const arg0 = node.arguments?.[0];
@@ -490,6 +491,12 @@ export async function inspectImportBoundaries(rootDir = process.cwd()) {
         } else if (kind?.kind === 'package') {
           // `new URL('../', import.meta.url)` in a package script names the package's own directory, not a module elsewhere.
           if (imported.dynamic === true && targetRel.replace(/\/$/, '') === `packages/${kind.name}`) continue;
+          // The walk above does not read packages/<name>/node_modules, so no source may load a module from it by path.
+          // A URL may still name an installed file that is not a module, such as the pinned anvil binary.
+          if (targetRel.split('/').includes('node_modules') && !(imported.url === true && !SOURCE_EXTENSIONS.includes(extname(targetRel)))) {
+            addFinding(findings, parsed, imported.node, 'PACKAGE_IMPORT_OUTSIDE_BOUNDARY', imported.value);
+            continue;
+          }
           // Independent of the facade rule below: a public facade does not make an edge allowed.
           if (targetPackage && targetPackage !== kind.name && !isAllowedPackageEdge(kind.name, targetPackage)) {
             addFinding(findings, parsed, imported.node, 'PACKAGE_LAYER_VIOLATION', `${kind.name} -> ${targetPackage}`);
