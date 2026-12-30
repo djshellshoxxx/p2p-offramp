@@ -205,6 +205,10 @@ const nodeEventInternals: Readonly<{
   kSourceSignals?: symbol | undefined;
   kResultSignalWeakRef?: symbol | undefined;
   kTimeout?: symbol | undefined;
+  compositeResultWeakRefRequired?: boolean | undefined;
+  compositeResultWeakRefAllowed?: boolean | undefined;
+  compositeFollowingRequired?: boolean | undefined;
+  compositeFollowingAllowed?: boolean | undefined;
   safeMapProto?: object | undefined;
   safeSetProto?: object | undefined;
   safeWeakRefProto?: object | undefined;
@@ -258,25 +262,67 @@ const nodeEventInternals: Readonly<{
         if (typeof sym === 'symbol' && sym !== Symbol.toStringTag) setAdd(protectedProto, sym);
       }
     };
+    const ownSymbolValue = (target: object, sym: symbol | undefined): unknown => {
+      if (sym === undefined) return undefined;
+      const d = ObjectGetOwnPropertyDescriptor(target, sym);
+      return d && ObjectHasOwn(d, 'value') ? d.value : undefined;
+    };
     collectProtoSymbols(nativeSignalPrototype);
     collectProtoSymbols(nativeEventTargetPrototype);
     collectSymbols(probe);
     let safeSetProto: object | undefined;
     let safeWeakRefProto: object | undefined;
+    let compositeResultWeakRefRequired = false;
+    let compositeResultWeakRefAllowed = false;
+    let compositeFollowingRequired = false;
+    let compositeFollowingAllowed = false;
+    const extractWeakRefProtoFromSet = (setVal: unknown): object | undefined => {
+      if (!setVal || typeof setVal !== 'object' || weakRefDeref === undefined) return undefined;
+      let found: object | undefined;
+      try {
+        setForEach(setVal as Set<unknown>, (entry) => {
+          if (found !== undefined || !entry || typeof entry !== 'object') return;
+          try {
+            weakRefDeref(entry as WeakRef<object>);
+            found = ObjectGetPrototypeOf(entry) as object | undefined;
+          } catch { /* Not a genuine WeakRef. */ }
+        });
+      } catch { /* Not a genuine Set. */ }
+      return found;
+    };
     if (nativeSignalAny) {
       const compositeProbe = nativeSignalAny(singleElementIterable(probe));
       collectSymbols(compositeProbe);
       collectSymbols(probe);
-      if (kSourceSignals !== undefined) {
-        const srcDesc = ObjectGetOwnPropertyDescriptor(compositeProbe, kSourceSignals);
-        const srcVal = srcDesc && ObjectHasOwn(srcDesc, 'value') ? srcDesc.value : undefined;
+      const preResultWeakRef = ownSymbolValue(compositeProbe, kResultSignalWeakRef) !== undefined;
+      const preFollowing = ownSymbolValue(compositeProbe, kFollowing) !== undefined;
+      const probeNoop = () => {};
+      ReflectApply(eventTargetAddListener, compositeProbe, ['abort', probeNoop, ONCE_LISTENER_OPTIONS]);
+      let postResultWeakRef = preResultWeakRef;
+      let postFollowing = preFollowing;
+      try {
+        collectSymbols(compositeProbe);
+        collectSymbols(probe);
+        postResultWeakRef = ownSymbolValue(compositeProbe, kResultSignalWeakRef) !== undefined;
+        postFollowing = ownSymbolValue(compositeProbe, kFollowing) !== undefined;
+        const srcVal = ownSymbolValue(compositeProbe, kSourceSignals);
         if (srcVal && typeof srcVal === 'object') safeSetProto = ObjectGetPrototypeOf(srcVal) as object | undefined;
-      }
-      if (kResultSignalWeakRef !== undefined) {
-        const resDesc = ObjectGetOwnPropertyDescriptor(compositeProbe, kResultSignalWeakRef);
-        const resVal = resDesc && ObjectHasOwn(resDesc, 'value') ? resDesc.value : undefined;
+        const depVal = ownSymbolValue(probe, kDependantSignals);
+        if (safeSetProto === undefined && depVal && typeof depVal === 'object') {
+          safeSetProto = ObjectGetPrototypeOf(depVal) as object | undefined;
+        }
+        const resVal = ownSymbolValue(compositeProbe, kResultSignalWeakRef);
         if (resVal && typeof resVal === 'object') safeWeakRefProto = ObjectGetPrototypeOf(resVal) as object | undefined;
+        if (safeWeakRefProto === undefined) {
+          safeWeakRefProto = extractWeakRefProtoFromSet(srcVal) ?? extractWeakRefProtoFromSet(depVal);
+        }
+      } finally {
+        ReflectApply(eventTargetRemoveListener, compositeProbe, ['abort', probeNoop]);
       }
+      compositeResultWeakRefRequired = preResultWeakRef && postResultWeakRef;
+      compositeResultWeakRefAllowed = preResultWeakRef || postResultWeakRef;
+      compositeFollowingRequired = preFollowing && postFollowing;
+      compositeFollowingAllowed = preFollowing || postFollowing;
     }
     if (nativeSignalTimeout) {
       const timeoutProbe = nativeSignalTimeout(0);
@@ -323,6 +369,8 @@ const nodeEventInternals: Readonly<{
       protectedProtoSymbols: hasNodeSymbols ? protectedProto : undefined,
       kEvents, kHandlers, kMaxListeners, kMaxListenersWarned, kAborted, kReason, kComposite, kFollowing,
       kDependantSignals, kSourceSignals, kResultSignalWeakRef, kTimeout,
+      compositeResultWeakRefRequired, compositeResultWeakRefAllowed,
+      compositeFollowingRequired, compositeFollowingAllowed,
       safeMapProto, safeSetProto, safeWeakRefProto, headProto, hasHeadProto, listenerProto, listenerProtoSnapshot, listenerWeakGet,
     });
   } catch { return ObjectFreeze({ hasNodeSymbols: false }); }
@@ -360,14 +408,14 @@ function validateSafeWeakRefSet(
   depth: number,
   inStack: Set<object>,
   validated: Set<object>,
-): boolean {
-  if (value === undefined) return true;
-  if (typeof value !== 'object' || value === null) return false;
-  if (nativeIsProxy && nativeIsProxy(value)) return false;
-  if (nodeEventInternals.safeSetProto === undefined || ObjectGetPrototypeOf(value) !== nodeEventInternals.safeSetProto) return false;
-  if (ReflectOwnKeys(value).length !== 0) return false;
+): { ok: boolean; count: number } {
+  if (value === undefined) return { ok: true, count: 0 };
+  if (typeof value !== 'object' || value === null) return { ok: false, count: 0 };
+  if (nativeIsProxy && nativeIsProxy(value)) return { ok: false, count: 0 };
+  if (nodeEventInternals.safeSetProto === undefined || ObjectGetPrototypeOf(value) !== nodeEventInternals.safeSetProto) return { ok: false, count: 0 };
+  if (ReflectOwnKeys(value).length !== 0) return { ok: false, count: 0 };
   const count = ReflectApply(setSizeGet, value, []) as number;
-  if (typeof count !== 'number' || !NumberIsSafeInteger(count) || count < 0 || count > 64) return false;
+  if (typeof count !== 'number' || !NumberIsSafeInteger(count) || count < 0 || count > 64) return { ok: false, count: 0 };
   let valid = true;
   setForEach(value as Set<unknown>, (entry) => {
     if (!valid) return;
@@ -378,7 +426,7 @@ function validateSafeWeakRefSet(
       if (!sub.ok) valid = false;
     }
   });
-  return valid;
+  return { ok: valid, count: valid ? count : 0 };
 }
 
 function validateNodeEventMap(value: unknown, checkAbortList: boolean): { ok: boolean; abortCount: number } {
@@ -485,6 +533,7 @@ function inspectSignalInternal(
     let hasReason = false;
     let hasComposite = false;
     let hasSourceSignals = false;
+    let sourceSignalCount = 0;
     let hasResultWeakRef = false;
     let hasFollowing = false;
     for (let i = 0; i < keys.length; i++) {
@@ -528,11 +577,13 @@ function inspectSignalInternal(
       } else if (key === nodeEventInternals.kTimeout) {
         if (typeof desc.value !== 'boolean') return { ok: false };
       } else if (key === nodeEventInternals.kDependantSignals) {
-        if (!validateSafeWeakRefSet(desc.value, false, depth, inStack, validated)) return { ok: false };
+        if (!validateSafeWeakRefSet(desc.value, false, depth, inStack, validated).ok) return { ok: false };
       } else if (key === nodeEventInternals.kSourceSignals) {
         if (desc.value !== undefined) {
-          if (!validateSafeWeakRefSet(desc.value, true, depth, inStack, validated)) return { ok: false };
+          const srcCheck = validateSafeWeakRefSet(desc.value, true, depth, inStack, validated);
+          if (!srcCheck.ok) return { ok: false };
           hasSourceSignals = true;
+          sourceSignalCount = srcCheck.count;
         }
       } else if (key === nodeEventInternals.kResultSignalWeakRef) {
         if (desc.value !== undefined) {
@@ -553,15 +604,21 @@ function inspectSignalInternal(
         return { ok: false };
       }
       if (isComposite === true) {
+        const resultWeakRefOk = hasResultWeakRef
+          ? nodeEventInternals.compositeResultWeakRefAllowed === true
+          : nodeEventInternals.compositeResultWeakRefRequired !== true;
+        const followingOk = hasFollowing
+          ? nodeEventInternals.compositeFollowingAllowed === true
+          : nodeEventInternals.compositeFollowingRequired !== true;
+        const matchesLiveNonEmpty = sourceSignalCount > 0 && resultWeakRefOk && followingOk;
+        const matchesEmpty = sourceSignalCount === 0 && !hasResultWeakRef && !hasFollowing;
         if (aborted) {
           const validAbortedComposite =
-            (hasSourceSignals && hasResultWeakRef && hasFollowing) ||
+            matchesLiveNonEmpty ||
             (!hasResultWeakRef && !hasFollowing);
           if (!validAbortedComposite) return { ok: false };
         } else {
-          const validLiveComposite =
-            (hasSourceSignals && hasResultWeakRef && hasFollowing) ||
-            (!hasSourceSignals && !hasResultWeakRef && !hasFollowing);
+          const validLiveComposite = matchesLiveNonEmpty || matchesEmpty;
           if (!validLiveComposite) return { ok: false };
         }
       } else if (hasSourceSignals || hasResultWeakRef || hasFollowing) {

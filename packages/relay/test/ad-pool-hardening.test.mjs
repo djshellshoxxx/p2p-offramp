@@ -745,3 +745,147 @@ test('local-pool.ts hardening: Object.prototype.value in subscribe, -0 since, im
   assert.equal(strictBook.ingest(validAdEvent), 'invalid');
   assert.equal(verifierGetterHits, 0);
 });
+
+test('local-pool.ts hardening: supports earlier Node 24 composite AbortSignal layouts without kResultSignalWeakRef', async () => {
+  const signedBytes = enc(makeAdvEvent());
+
+  const origAny = AbortSignal.any;
+  const probeAny = origAny([new AbortController().signal]);
+  const probeSyms = Object.getOwnPropertySymbols(probeAny);
+  const kResultWeakRef = probeSyms.find((s) => s.description === 'kResultSignalWeakRef');
+  const kFollowing = probeSyms.find((s) => s.description === 'kFollowing');
+  const kSourceSignals = probeSyms.find((s) => s.description === 'kSourceSignals');
+  assert.ok(kSourceSignals, 'expected Node AbortSignal kSourceSignals symbol');
+
+  // Verify default v24.24.0 RelayPool still accepts nested empty AbortSignal.any([AbortSignal.any([])])
+  // AND still rejects live composites missing kResultSignalWeakRef or kFollowing.
+  const defaultSent = [];
+  const defaultPool = new RelayPool({
+    relayIds: ['one'],
+    connector: {
+      connect: async () => ({
+        send(frame) { defaultSent.push(frame); },
+        close() {},
+      }),
+    },
+    nowSeconds: () => 1000n,
+    ackTimeoutMs: 50,
+  });
+  assert.equal(defaultPool.subscribe({ since: 1000, limit: 1 }, () => {}).ok, true);
+  await flush();
+  const nestedEmptyBefore = defaultSent.filter((f) => f.startsWith('["EVENT"')).length;
+  const nestedEmptyRes = await defaultPool.publish(signedBytes, AbortSignal.any([AbortSignal.any([])]));
+  assert.equal(nestedEmptyRes.ok, true, 'AbortSignal.any([AbortSignal.any([])]) must be accepted');
+  assert.equal(defaultSent.filter((f) => f.startsWith('["EVENT"')).length, nestedEmptyBefore + 1);
+  if (kResultWeakRef) {
+    const missingWeakRef = AbortSignal.any([new AbortController().signal]);
+    delete missingWeakRef[kResultWeakRef];
+    assert.deepEqual(await defaultPool.publish(signedBytes, missingWeakRef), { ok: false, code: 'INVALID_INPUT' });
+  }
+  if (kFollowing) {
+    const missingFollowing = AbortSignal.any([new AbortController().signal]);
+    delete missingFollowing[kFollowing];
+    assert.deepEqual(await defaultPool.publish(signedBytes, missingFollowing), { ok: false, code: 'INVALID_INPUT' });
+  }
+  await defaultPool.dispose();
+
+  for (const stripFollowing of [true, false]) {
+    const stripNewerCompositeSyms = (sig) => {
+      if (kResultWeakRef && Object.hasOwn(sig, kResultWeakRef)) delete sig[kResultWeakRef];
+      if (stripFollowing && kFollowing && Object.hasOwn(sig, kFollowing)) delete sig[kFollowing];
+      return sig;
+    };
+
+    let CompatRelayPool;
+    AbortSignal.any = function compatAny(signals) {
+      return stripNewerCompositeSyms(Reflect.apply(origAny, AbortSignal, [signals]));
+    };
+    try {
+      ({ RelayPool: CompatRelayPool } = await import(
+        `../src/local-pool.ts?compat=node24_15_${stripFollowing ? 'no_follow' : 'with_follow'}`
+      ));
+    } finally {
+      AbortSignal.any = origAny;
+    }
+
+    const compatSent = [];
+    const countEventFrames = () => compatSent.filter((f) => f.startsWith('["EVENT"')).length;
+    const pool = new CompatRelayPool({
+      relayIds: ['one'],
+      connector: {
+        connect: async () => ({
+          send(frame) { compatSent.push(frame); },
+          close() {},
+        }),
+      },
+      nowSeconds: () => 1000n,
+      ackTimeoutMs: 50,
+    });
+    assert.equal(pool.subscribe({ since: 1000, limit: 1 }, () => {}).ok, true);
+    await flush();
+
+    // 1. Source controller signal with dependants (kDependantSignals populated) must transmit EVENT frame.
+    const src1 = new AbortController();
+    const comp1 = stripNewerCompositeSyms(AbortSignal.any([src1.signal]));
+    const beforeSrc = countEventFrames();
+    const srcPublish = pool.publish(signedBytes, src1.signal);
+    await flush();
+    assert.equal(countEventFrames(), beforeSrc + 1, 'source controller signal must transmit EVENT frame before abort');
+    src1.abort();
+    const srcRes = await srcPublish;
+    assert.equal(srcRes.ok, true, 'source controller signal with dependants must not fail INVALID_INPUT');
+    assert.equal(srcRes.value[0].status, 'unknown');
+    void comp1;
+
+    // 2. Live composite signal without kResultSignalWeakRef (including lazy-follow when stripFollowing=true)
+    //    must pass both pre-attach and post-attach inspectSignal and transmit EVENT frame before abort.
+    const src2 = new AbortController();
+    const comp2 = stripNewerCompositeSyms(AbortSignal.any([src2.signal]));
+    const beforeComp = countEventFrames();
+    const compPublish = pool.publish(signedBytes, comp2);
+    await flush();
+    assert.equal(countEventFrames(), beforeComp + 1, 'composite signal must transmit EVENT frame before abort');
+    src2.abort();
+    const compRes = await compPublish;
+    assert.equal(compRes.ok, true, 'earlier Node 24 composite AbortSignal must not fail INVALID_INPUT');
+    assert.equal(compRes.value[0].status, 'unknown');
+
+    // 3. Empty, nested empty, and pre-aborted composite signals behave identically.
+    assert.deepEqual(
+      await pool.publish(signedBytes, stripNewerCompositeSyms(AbortSignal.any([AbortSignal.abort()]))),
+      { ok: false, code: 'CANCELLED' },
+    );
+    const beforeEmpty = countEventFrames();
+    const emptyRes = await pool.publish(signedBytes, stripNewerCompositeSyms(AbortSignal.any([])));
+    assert.equal(emptyRes.ok, true);
+    assert.equal(countEventFrames(), beforeEmpty + 1);
+    const nestedCompatRes = await pool.publish(
+      signedBytes,
+      stripNewerCompositeSyms(AbortSignal.any([stripNewerCompositeSyms(AbortSignal.any([]))])),
+    );
+    assert.equal(nestedCompatRes.ok, true);
+    assert.equal(countEventFrames(), beforeEmpty + 2);
+
+    // 4. Forgery checks: plain Set, genuine SafeSet with fake WeakRef object, and genuine SafeSet with
+    //    global WeakRef (not SafeWeakRef) all fail closed with INVALID_INPUT and zero deref() calls.
+    const src3 = new AbortController();
+    const forgedPlainSet = stripNewerCompositeSyms(AbortSignal.any([src3.signal]));
+    forgedPlainSet[kSourceSignals] = new Set([{ deref: () => src3.signal }]);
+    assert.deepEqual(await pool.publish(signedBytes, forgedPlainSet), { ok: false, code: 'INVALID_INPUT' });
+
+    let fakeDerefHits = 0;
+    const forgedFakeRef = stripNewerCompositeSyms(AbortSignal.any([src3.signal]));
+    Set.prototype.add.call(forgedFakeRef[kSourceSignals], {
+      deref() { fakeDerefHits++; return src3.signal; },
+    });
+    assert.deepEqual(await pool.publish(signedBytes, forgedFakeRef), { ok: false, code: 'INVALID_INPUT' });
+    assert.equal(fakeDerefHits, 0);
+
+    const forgedGlobalWeakRef = stripNewerCompositeSyms(AbortSignal.any([src3.signal]));
+    Set.prototype.add.call(forgedGlobalWeakRef[kSourceSignals], new WeakRef(src3.signal));
+    assert.deepEqual(await pool.publish(signedBytes, forgedGlobalWeakRef), { ok: false, code: 'INVALID_INPUT' });
+
+    await pool.dispose();
+  }
+});
+
