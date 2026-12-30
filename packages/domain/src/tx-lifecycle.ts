@@ -682,6 +682,7 @@ class EvmLifecycle implements EvmTxLifecycle {
       let outcome: EvmOutcome, evidence: EvmReconciliation['evidence'];
       let nonceTakenElsewhere = false;
       let noncanonicalReceipt = false;
+      let nonceConsumed = false;
       let successor: Intent | undefined;
       const hash = intent.submission.hash;
 
@@ -742,7 +743,8 @@ class EvmLifecycle implements EvmTxLifecycle {
         successor = path?.last;
         const identicalHash = hash !== null && successor?.submission.chain === 'evm' && successor.submission.hash === hash;
         const visibleEffect = effects !== null && escrowState !== null && effects.includes(escrowState);
-        if (await consumedNonce(account, !abandoned) > nonce) {
+        nonceConsumed = await consumedNonce(account, !abandoned) > nonce;
+        if (nonceConsumed) {
           evidence = 'nonce';
           const proof = successor === undefined || identicalHash ? null :
             await this.#otherInclusion(successor, account, request.chainId, latestNumber, read, canonicalAt);
@@ -831,7 +833,15 @@ class EvmLifecycle implements EvmTxLifecycle {
       // Proven never included and never able to be: a settled, released state rather than a successor-awaiting one.
       if (nonceTakenElsewhere && !conflict && !(successor !== undefined && (intent.state === 'expired' || intent.state === 'replaced'))) target = 'failed';
       // The recorded terminal label is not proof after restoration (or a later native contradiction).
-      if (TERMINAL.includes(intent.state) && target !== intent.state) { target = 'reorged'; outcome = 'reorged'; }
+      // Only a contradiction makes it `reorged`. Without a recorded hash, no reading of the bare nonce is a reorganization.
+      const relabel = TERMINAL.includes(intent.state) && target !== intent.state;
+      const refined = relabel && evidence === 'nonce' && !conflict && target !== null && this.#refinesTerminal(intent, target);
+      if (relabel && !refined) {
+        // Ambiguous: keep the label but grant no authority (it was revoked above), so every reservation stays held.
+        if (target === null && evidence === 'nonce' && !conflict && (intent.state === 'expired' || intent.state === 'replaced' && nonceConsumed ||
+            intent.state === 'failed' && this.#journal.hasLocalPreparation(intent))) return done(outcome, intent, escrowState, evidence);
+        target = 'reorged'; outcome = 'reorged';
+      }
       const authorize = async (value: Intent): Promise<void> => {
         const finalizedReceipt = receipt !== null && BigInt(receipt.blockNumber) <= finalizedNumber;
         if (outcome === 'finalized' || outcome === 'reverted' && finalizedReceipt || outcome === 'replaced' || outcome === 'dropped')
@@ -840,6 +850,10 @@ class EvmLifecycle implements EvmTxLifecycle {
       if (target === null || target === intent.state || (target === 'reorged' && !['pending', 'confirmed', 'finalized', ...TERMINAL].includes(intent.state))) {
         await authorize(intent); return done(outcome, intent, escrowState, evidence);
       }
+      if (refined) {
+        // The journal leaves a terminal label only through `reorged`. A stop between the two writes leaves that unresolved state.
+        intent = unwrap(await this.#serial(() => this.#journal.observe(intentId, { state: 'reorged', hash, from: intent.state })));
+      }
       // An observation that would move a latched label backwards is itself a contradiction: unlatch instead.
       let next = target;
       if (!LIFECYCLE_TRANSITIONS[intent.state].includes(next)) {
@@ -847,8 +861,23 @@ class EvmLifecycle implements EvmTxLifecycle {
         next = 'reorged'; outcome = 'reorged';
       }
       const written = unwrap(await this.#serial(() => this.#journal.observe(intentId, { state: next, hash, from: intent.state })));
-      await authorize(written); return done(outcome, written, escrowState, evidence);
+      // A refined label earns no authority from the pass that replaced a possibly proven one: the next explicit read must
+      // reach it again. A preparation that this same call cancelled had no earlier proof to lose.
+      if (!refined || abandoned) await authorize(written);
+      return done(outcome, written, escrowState, evidence);
     }, 'UNAVAILABLE');
+  }
+  /**
+   * True when both labels say "never included" and the nonce reading only made the reason more precise: a dropped transaction
+   * whose nonce something else then used, or a cancelled preparation classified natively. A label that already relied on a
+   * consumed nonce never returns to `expired`: an unused nonce contradicts it.
+   */
+  #refinesTerminal(intent: Intent, target: Intent['state']): boolean {
+    if (intent.submission.chain !== 'evm') return false;
+    if (intent.state === 'expired') return target === 'replaced' || target === 'failed';
+    if (intent.submission.hash !== null) return false;
+    if (intent.state === 'replaced') return target === 'failed';
+    return intent.state === 'failed' && (target === 'replaced' || target === 'expired' && intent.version === 2 && intent.sendMarkedAt === null);
   }
   /** Proof used for successor and restored-record checks. A journal link alone is not native evidence. */
   async #otherInclusion(other: Intent, account: string, chainId: string, maxHeight: bigint,

@@ -287,3 +287,84 @@ test('FU-01-1 a refused anchored nonce read is retryable only when the same call
   assert.equal(err(await env.life.reconcile(prepared.intentId), 'UNAVAILABLE').retryable, true, 'this call only read');
   assert.equal(env.store.writes, writes + 1);
 }));
+
+// ---------- FU-01-3 ----------
+/** Every state the journal durably wrote for one intent. */
+function recordStates(env, intentId) {
+  const states = [], journal = { ...env.journal, observe: async (id, next, signal) => { const result = await env.journal.observe(id, next, signal); if (result.ok && id === intentId) states.push(result.value.state); return result; } };
+  env.life.dispose();
+  env.life = createEvmTxLifecycle({ journal, reader: env.chain.reader(), wallet: env.wallet.request, policy, retry });
+  return states;
+}
+test('FU-01-3 an expired send whose nonce something else used reads replaced, not reorged', async t => {
+  for (const known of [false, true]) await t.test(known ? 'recorded hash' : 'no hash', t => withEnv(t, async env => {
+    let prepared;
+    if (known) { prepared = val(await env.life.prepare(fund())); env.chain.drop(val(await env.life.submit(prepared)).hash); }
+    else prepared = await lostSend(env, fund());
+    env.chain.mine(policy.dropAfterBlocks);
+    assert.equal((await outcome(env, prepared.intentId)).intent.state, 'expired');
+    const marker = (await stored(env, prepared.intentId)).sendMarkedAt;
+    spendElsewhere(env, prepared.request.nonce);
+    const states = recordStates(env, prepared.intentId);
+    await env.life.walletChanged({ account: ACCOUNT, chainId: '31337', generation: 1 });
+    const result = await outcome(env, prepared.intentId);
+    assert.deepEqual([result.outcome, result.intent.state, result.intent.sendMarkedAt], ['replaced', 'replaced', marker]);
+    assert.deepEqual(states, ['reorged', 'replaced'], 'the reviewed transition table is not widened');
+    assert.equal(env.journal.isTerminalVerified(prepared.intentId), false, 'no authority from the pass that changed the label');
+    err(await env.life.prepare(fund()), 'CONFLICT'); // still only an explicit successor
+    val(await env.life.prepare(fund({ supersedes: prepared.intentId })));
+    assert.equal(env.wallet.sends, 1);
+  }));
+});
+test('FU-01-3 an expired hashless approval keeps its label but no authority when an unknown transaction used its nonce', t => withEnv(t, async env => {
+  const prepared = await lostSend(env, approve());
+  env.chain.mine(policy.dropAfterBlocks);
+  assert.equal((await outcome(env, prepared.intentId)).intent.state, 'expired');
+  assert.equal(env.journal.isTerminalVerified(prepared.intentId), true);
+  spendElsewhere(env, prepared.request.nonce); // could be this approval: its allowance effect is not observable here
+  const before = await stored(env, prepared.intentId), result = await outcome(env, prepared.intentId);
+  assert.deepEqual([result.outcome, result.intent.state], ['pending', 'expired']);
+  assert.deepEqual(await stored(env, prepared.intentId), before);
+  assert.equal(env.journal.isTerminalVerified(prepared.intentId), false);
+  err(await env.life.prepare(approve()), 'CONFLICT');
+  err(await env.life.prepare(approve({ supersedes: prepared.intentId })), 'CONFLICT');
+}));
+test('FU-01-3 a cancelled value-moving preparation is classified after a restart without reading reorged', async t => {
+  for (const used of [false, true]) await t.test(used ? 'nonce used elsewhere' : 'nonce unused', t => withEnv(t, async env => {
+    const prepared = val(await env.life.prepare(fund()));
+    await env.life.walletChanged(null); await start(env);
+    if (used) spendElsewhere(env, prepared.request.nonce);
+    else {
+      const early = await outcome(env, prepared.intentId);
+      assert.deepEqual([early.outcome, early.intent.state], ['pending', 'failed']);
+      assert.equal(env.journal.isTerminalVerified(prepared.intentId), false, 'never-sent metadata grants a value-moving action nothing');
+      err(await env.life.prepare(fund()), 'CONFLICT');
+      env.chain.mine(policy.dropAfterBlocks);
+    }
+    const result = await outcome(env, prepared.intentId);
+    assert.deepEqual([result.outcome, result.intent.state], used ? ['replaced', 'replaced'] : ['dropped', 'expired']);
+  }));
+});
+test('FU-01-3 canonical contradictions still read reorged: a visible effect, a receipt and a nonce that rolled back', async t => {
+  await t.test('visible effect', t => withEnv(t, async env => {
+    const prepared = await lostSend(env, fund());
+    env.chain.mine(policy.dropAfterBlocks); await outcome(env, prepared.intentId);
+    spendElsewhere(env, prepared.request.nonce); env.chain.escrow.fill('funded', -2);
+    assert.equal((await outcome(env, prepared.intentId)).intent.state, 'reorged');
+    assert.equal(env.journal.isTerminalVerified(prepared.intentId), false);
+  }));
+  await t.test('receipt of the dropped transaction', t => withEnv(t, async env => {
+    const prepared = val(await env.life.prepare(fund())), sent = val(await env.life.submit(prepared)), tx = { ...env.chain.txs.get(sent.hash) };
+    env.chain.drop(sent.hash); env.chain.mine(policy.dropAfterBlocks); await outcome(env, prepared.intentId);
+    env.chain.txs.set(sent.hash, tx); env.chain.pool.push(sent.hash); env.chain.mine(2);
+    assert.equal((await outcome(env, prepared.intentId)).intent.state, 'reorged');
+    assert.equal((await outcome(env, prepared.intentId)).intent.state, 'confirmed');
+  }));
+  await t.test('nonce rolled back', t => withEnv(t, async env => {
+    const prepared = await lostSend(env, fund());
+    env.chain.mine(policy.dropAfterBlocks); spendElsewhere(env, prepared.request.nonce);
+    assert.equal((await outcome(env, prepared.intentId)).intent.state, 'replaced');
+    env.chain.reorg(2); env.chain.pool.length = 0; env.chain.txs.clear(); env.chain.mine(3);
+    assert.equal((await outcome(env, prepared.intentId)).intent.state, 'reorged');
+  }));
+});
