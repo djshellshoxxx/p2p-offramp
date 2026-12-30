@@ -103,26 +103,37 @@ const nativeIsProxy: ((value: unknown) => boolean) | undefined = (() => {
   } catch { return undefined; }
 })();
 
-function makeSingleSignalIterable(signal: AbortSignal): Iterable<AbortSignal> {
+const BRAND_OK_SENTINEL = objectFreeze(objectCreate(null));
+
+function hasAbortSignalBrand(input: unknown): boolean {
+  if (!nativeSignalAny) return true;
+  let yielded = false;
+  let brandPassed = false;
   const iterable = objectCreate(null) as Record<symbol, () => Iterator<AbortSignal>>;
   iterable[symbolIterator] = () => {
-    let yielded = false;
     const iter = objectCreate(null) as { next(): IteratorResult<AbortSignal> };
     iter.next = () => {
-      const step = objectCreate(null) as { done: boolean; value: AbortSignal | undefined };
       if (!yielded) {
         yielded = true;
+        const step = objectCreate(null) as { done: boolean; value: AbortSignal };
         step.done = false;
-        step.value = signal;
-      } else {
-        step.done = true;
-        step.value = undefined;
+        step.value = input as AbortSignal;
+        return step as IteratorResult<AbortSignal>;
       }
-      return step as IteratorResult<AbortSignal>;
+      // WebIDL sequence<AbortSignal> validates signals[0] before calling next() again.
+      // Throwing a private sentinel exits AbortSignal.any() before its loop (which in Node <= 24.15
+      // reads signal.aborted via ordinary property lookup) and avoids allocating a composite signal.
+      brandPassed = true;
+      throw BRAND_OK_SENTINEL;
     };
     return iter;
   };
-  return iterable as unknown as Iterable<AbortSignal>;
+  try {
+    nativeSignalAny(iterable as unknown as Iterable<AbortSignal>);
+    return false;
+  } catch (err) {
+    return brandPassed && err === BRAND_OK_SENTINEL;
+  }
 }
 
 function isHex32(input: unknown): input is string {
@@ -144,10 +155,10 @@ function isValidAbortSignal(input: unknown): input is AbortSignal {
         if (hops++ > 8 || nativeIsProxy(cur)) return false;
         cur = objectGetPrototypeOf(cur);
       }
-    } else if (nativeSignalAny) {
+    } else if (!hasAbortSignalBrand(input)) {
       // In browser/WebIDL environments without util.types.isProxy, run the native WebIDL brand check
       // BEFORE any prototype/symbol inspection so Proxy(AbortSignal) triggers zero traps.
-      nativeSignalAny(makeSingleSignalIterable(input as AbortSignal));
+      return false;
     }
     if (objectGetPrototypeOf(input) !== nativeSignalPrototype) return false;
     if (objectGetPrototypeOf(nativeSignalPrototype) !== nativeEventTargetPrototype) return false;
@@ -160,9 +171,10 @@ function isValidAbortSignal(input: unknown): input is AbortSignal {
       const d = objectGetOwnPropertyDescriptor(input, sym);
       if (!d || !objectHasOwn(d, 'value')) return false;
     }
-    // On Node (where nativeIsProxy ran first), enforce internal brand check via AbortSignal.any AFTER
-    // own-symbol sanitization so forged Object.create(AbortSignal.prototype) with copied own symbols is rejected.
-    if (nativeIsProxy && nativeSignalAny) nativeSignalAny(makeSingleSignalIterable(input as AbortSignal));
+    // On Node (where nativeIsProxy ran first), enforce internal WebIDL brand check AFTER own-symbol
+    // sanitization so forged Object.create(AbortSignal.prototype) with copied own symbols is rejected
+    // without ever reading signal.aborted or allocating a composite AbortSignal.
+    if (nativeIsProxy && !hasAbortSignalBrand(input)) return false;
     const aborted = reflectApply(abortSignalAbortedGet, input, []);
     return typeof aborted === 'boolean';
   } catch {

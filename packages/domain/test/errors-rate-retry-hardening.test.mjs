@@ -518,6 +518,7 @@ test('read-retry.ts defends against Object.prototype.{signal,then,value,enumerab
       addEventListener: { configurable: true, get() { ownHits++; throw new Error('SECRET add'); } },
       removeEventListener: { configurable: true, get() { ownHits++; throw new Error('SECRET remove'); } },
       aborted: { configurable: true, get() { ownHits++; throw new Error('SECRET aborted'); } },
+      reason: { configurable: true, get() { ownHits++; throw new Error('SECRET reason'); } },
     });
     const res = await retry(async () => ({ ok: true, value: 42 }), { signal: controller.signal, operationId: id });
     assert.equal(res.ok, true);
@@ -531,6 +532,7 @@ test('read-retry.ts defends against Object.prototype.{signal,then,value,enumerab
       [
         [Array.prototype, Symbol.iterator, { configurable: true, writable: true, value: boom }],
         [Object.prototype, 'next', { configurable: true, writable: true, value: boom }],
+        [Object.prototype, 'return', { configurable: true, writable: true, value: boom }],
         [Object.prototype, 'done', { configurable: true, writable: true, value: true }],
         [Object.prototype, 'value', { configurable: true, writable: true, value: 'polluted' }],
       ],
@@ -597,10 +599,12 @@ test('read-retry.ts defends against Object.prototype.{signal,then,value,enumerab
       operationId: { enumerable: false, configurable: true, value: id },
     });
 
+    let returnHits = 0;
     await withPatchesAsync(
       [
         [Object.prototype, 'enumerable', { configurable: true, writable: true, value: true }],
         [Object.prototype, 'isCurrent', { configurable: true, writable: true, value: () => false }],
+        [Object.prototype, 'return', { configurable: true, writable: true, value: () => { returnHits++; throw new Error('IteratorClose polluted'); } }],
       ],
       async () => {
         for (const badOpts of [
@@ -633,6 +637,7 @@ test('read-retry.ts defends against Object.prototype.{signal,then,value,enumerab
     assert.equal(proxyTrapHits, 0);
     assert.equal(hookHits, 0);
     assert.equal(symGetterHits, 0);
+    assert.equal(returnHits, 0);
   }
 
   // 6. -0 rejected in time.now() and time.random(); non-number later now() fails UNAVAILABLE; sync schedule timeout does not invoke operation
