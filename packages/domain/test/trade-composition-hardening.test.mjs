@@ -734,12 +734,12 @@ test('trade-composition rejects NaN/-0 generations, Object.prototype binding/ok/
   `;
   execFileSync(
     process.execPath,
-    ['--import', './scripts/test-support/register-tsx.mjs', '--input-type=module', '-e', tamperScript],
+    ['--input-type=module', '-e', tamperScript],
     { cwd: process.cwd(), stdio: 'pipe' },
   );
 });
 
-test('SIGNAL_SYMBOL_SCHEMA discovers eagerly initialized AbortSignal kEvents/kHandlers SafeMaps (Node 24.15 compatibility)', () => {
+test('SIGNAL_SYMBOL_SCHEMA discovers eagerly initialized AbortSignal kEvents/kHandlers SafeMaps and stays non-mutating (Node 24.15 compatibility)', () => {
   const probeScript = `
     const assert = await import('node:assert/strict');
     const probeAc = new AbortController();
@@ -765,6 +765,21 @@ test('SIGNAL_SYMBOL_SCHEMA discovers eagerly initialized AbortSignal kEvents/kHa
       }
       EagerAbortController.prototype = OrigAC.prototype;
       globalThis.AbortController = EagerAbortController;
+
+      // Simulate Node 24.15 AbortSignal.any: accepts symbol-copied forged signals (so sentinelBrandCheckSupported === false)
+      // and consults live AbortSignal.prototype.aborted while mutating source signals with dependent composites.
+      const origAny = AbortSignal.any.bind(AbortSignal);
+      AbortSignal.any = function node2415CompatAny(signals) {
+        const list = [];
+        for (const s of signals) {
+          if (typeof s !== 'object' || s === null || !Object.getOwnPropertySymbols(s).length) {
+            throw new TypeError('invalid signal');
+          }
+          void s.aborted;
+          list.push(s);
+        }
+        return origAny(list);
+      };
     }
 
     const { createTradeComposition } = await import('./packages/domain/src/trade-composition.ts');
@@ -803,9 +818,32 @@ test('SIGNAL_SYMBOL_SCHEMA discovers eagerly initialized AbortSignal kEvents/kHa
       now: () => 1000,
     });
     try {
+      // 15 sequential calls with one reused controller.signal must never grow kDependantSignals or hit visited limit
       const fresh = new AbortController();
-      const rFresh = await svc.read(fresh.signal);
-      assert.equal(rFresh.ok, true, 'fresh eager-SafeMap signal must be accepted: ' + JSON.stringify(rFresh));
+      const symsBefore = Object.getOwnPropertySymbols(fresh.signal).length;
+      for (let i = 0; i < 15; i++) {
+        const rFresh = await svc.read(fresh.signal);
+        assert.equal(rFresh.ok, true, 'call #' + i + ' on reused eager-SafeMap signal must succeed: ' + JSON.stringify(rFresh));
+      }
+      assert.equal(Object.getOwnPropertySymbols(fresh.signal).length, symsBefore);
+
+      // Bare Object.create(AbortSignal.prototype) still fails closed with INVALID_INPUT
+      const rBare = await svc.read(Object.create(AbortSignal.prototype));
+      assert.equal(rBare.ok, false);
+      assert.equal(rBare.error.code, 'INVALID_INPUT');
+
+      // Genuine signal still succeeds when AbortSignal.prototype.aborted is tampered to throw
+      const origAbortedDesc = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted');
+      try {
+        Object.defineProperty(AbortSignal.prototype, 'aborted', {
+          get() { throw new Error('tampered aborted getter'); },
+          configurable: true,
+        });
+        const rTampered = await svc.read(fresh.signal);
+        assert.equal(rTampered.ok, true, 'tampered AbortSignal.prototype.aborted must not reject genuine signal');
+      } finally {
+        if (origAbortedDesc) Object.defineProperty(AbortSignal.prototype, 'aborted', origAbortedDesc);
+      }
 
       const aborted = new AbortController();
       aborted.abort();
@@ -852,7 +890,7 @@ test('SIGNAL_SYMBOL_SCHEMA discovers eagerly initialized AbortSignal kEvents/kHa
   `;
   execFileSync(
     process.execPath,
-    ['--import', './scripts/test-support/register-tsx.mjs', '--input-type=module', '-e', probeScript],
+    ['--input-type=module', '-e', probeScript],
     { cwd: process.cwd(), stdio: 'pipe' },
   );
 });
