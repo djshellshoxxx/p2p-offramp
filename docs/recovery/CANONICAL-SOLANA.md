@@ -39,8 +39,8 @@ and process list. The tool never prints the URL.
 The file names the escrow program. The tool checks that the file agrees with
 itself and that the chain agrees with the file. Neither check proves that the
 file is honest. A forged file can name a harmful program, and **signing a
-message for a harmful program can empty your wallet**. If the file came from
-anyone else, compare the program ID with a source you trust and pass it:
+message for a harmful program can empty your wallet**. Get the program ID from
+a source you trust, never from the file itself or from whoever sent it:
 
 ```sh
 rpc='https://your-endpoint.example/'
@@ -48,7 +48,9 @@ program='program-id-from-a-trusted-source'
 node solana-cli.mjs inspect --document ./recovery.json --rpc "$rpc" --expect-program "$program"
 ```
 
-Without that option, results carry the warning `program-pinned-by-document-only`.
+`plan` refuses to run without `--expect-program`. `inspect` runs without it, but
+then carries the warning `program-pinned-by-document-only`: nothing outside the
+file vouches for that program.
 
 ## Inspect
 
@@ -92,9 +94,9 @@ possible. `earlier-transaction-unresolved` is explained under references.
 ## Plan
 
 ```sh
-node solana-cli.mjs plan release --document ./recovery.json --rpc "$rpc" --role seller
-node solana-cli.mjs plan refund --document ./recovery.json --rpc "$rpc" --role seller
-node solana-cli.mjs plan payout --document ./recovery.json --rpc "$rpc" --role buyer
+node solana-cli.mjs plan release --document ./recovery.json --rpc "$rpc" --expect-program "$program" --role seller
+node solana-cli.mjs plan refund --document ./recovery.json --rpc "$rpc" --expect-program "$program" --role seller
+node solana-cli.mjs plan payout --document ./recovery.json --rpc "$rpc" --expect-program "$program" --role buyer
 ```
 
 `--role` says whose wallet signs and pays the network fee. Release and refund
@@ -140,7 +142,7 @@ and exits with status 1. It never includes a message to sign.
 
 | Code | What to check |
 |---|---|
-| `INVALID_INPUT` | The command, options or files. Run `--help`. With reason `rpc-url`, the endpoint URL is not allowed. |
+| `INVALID_INPUT` | The command, options or files. Run `--help`. With reason `rpc-url`, the endpoint URL is not allowed. With reason `expect-program-required`, `plan` needs `--expect-program`. |
 | `LIMIT_EXCEEDED` | The file is too large (16 KiB for the recovery JSON). With reason `escrow-rent-top-up-needed`, the top-up limit is too low. |
 | `UNSUPPORTED_VERSION` | The file is another format. |
 | `UNSUPPORTED_PROVIDER` | Token-2022, wrapped SOL or mainnet (reason `mainnet`). |

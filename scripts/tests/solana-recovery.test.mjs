@@ -40,7 +40,7 @@ async function refused(work, code, reason) {
   assert.doesNotMatch(JSON.stringify(failure), /SECRET|Base64|instructions/);
   return failure;
 }
-const plan = (env, action, role = 'seller', more = {}) => planSolanaRecovery({ ...env.options, action, role, ...more });
+const plan = (env, action, role = 'seller', more = {}) => planSolanaRecovery({ ...env.options, expectProgram: PROGRAM, action, role, ...more });
 
 test('inspect reports state, amount, expiry and why each exit is open or closed, from finalized chain time', async () => {
   const env = world();
@@ -227,6 +227,23 @@ test('a document that disagrees with itself, its pins or its bounds is refused b
   assert.deepEqual((await plan(env, 'release', 'seller', { expectProgram: PROGRAM })).warnings, []);
 });
 
+test('a plan needs a program ID from outside the document, even when the document and the chain agree', async t => {
+  // The chain confirms everything this document says, which is also what a forged document for a harmful program looks like.
+  const env = world();
+  for (const [action, role] of [['release', 'seller'], ['refund', 'seller'], ['payout', 'buyer']]) {
+    await refused(plan(env, action, role, { expectProgram: undefined }), 'INVALID_INPUT', 'expect-program-required');
+  }
+  await refused(plan(env, 'release', 'seller', { expectProgram: null }), 'INVALID_INPUT');
+  await refused(plan(env, 'release', 'seller', { expectProgram: 'not-a-key' }), 'INVALID_INPUT');
+  assert.equal(env.cluster.calls.length, 0, 'refused before any read');
+  const base = ['--document', await save(env.document), '--rpc', await rpcServer(t, env)];
+  await refused(runSolanaRecoveryCli(['plan', 'release', ...base, '--role', 'seller']), 'INVALID_INPUT', 'expect-program-required');
+  await refused(runSolanaRecoveryCli(['plan', 'release', ...base, '--role', 'seller', '--expect-program', key('trusted')]), 'ASSET_MISMATCH', 'program-not-expected');
+  assert.equal(env.cluster.calls.length, 0);
+  const seen = await runSolanaRecoveryCli(['inspect', ...base]);
+  assert.deepEqual(seen.warnings, ['program-pinned-by-document-only'], 'inspect stays available and says that nothing pinned the program');
+});
+
 test('a hostile or wrong endpoint never yields a plan', async () => {
   const escrow = env => env.cluster.escrow.address, set = (env, address, value) => env.cluster.world.accounts.set(address, value);
   const lamports = 502_436_000, cases = {
@@ -322,11 +339,11 @@ function run(executable, args) {
 }
 
 test('the command runs without the app or a loader and exits nonzero on refusal', async t => {
-  const env = world(), rpc = await rpcServer(t, env), document = await save(env.document);
-  const good = await run(CLI, ['plan', 'release', '--document', document, '--rpc', rpc, '--role', 'seller']);
+  const env = world(), rpc = await rpcServer(t, env), document = await save(env.document), pin = ['--expect-program', PROGRAM];
+  const good = await run(CLI, ['plan', 'release', '--document', document, '--rpc', rpc, '--role', 'seller', ...pin]);
   assert.equal(good.status, 0, good.out + good.err);
   assert.equal(JSON.parse(good.out).value.effect.decision, 'released');
-  const bad = await run(CLI, ['plan', 'refund', '--document', document, '--rpc', rpc, '--role', 'seller']);
+  const bad = await run(CLI, ['plan', 'refund', '--document', document, '--rpc', rpc, '--role', 'seller', ...pin]);
   assert.equal(bad.status, 1);
   assert.deepEqual(JSON.parse(bad.out), { ok: false, error: { code: 'CONFLICT', reason: 'before-deadline' } });
   const help = await run(CLI, ['--help']);
@@ -349,11 +366,11 @@ test('endpoint policy: no default, no insecure remote, no credentials, no redire
 });
 
 test('command arguments and files are strict', async t => {
-  const env = world(), document = await save(env.document), rpc = await rpcServer(t, env), base = ['--document', document, '--rpc', rpc];
-  for (const args of [[], ['inspect'], ['send', ...base], ['inspect', ...base, '--role', 'seller'], ['plan', ...base, '--role', 'seller'],
-    ['plan', 'release', ...base], ['plan', 'release', 'refund', ...base, '--role', 'seller'], ['inspect', ...base, '--rpc', rpc],
-    ['plan', 'payout', ...base, '--role', 'seller', '--recipient', key('thief')], ['inspect', ...base, '--item', '0'],
-    ['inspect', ...base, '--expect-program='], ['plan', 'release', ...base, '--role', 'seller', '--max-rent-top-up-lamports', '1'],
+  const env = world(), document = await save(env.document), rpc = await rpcServer(t, env), base = ['--document', document, '--rpc', rpc], pin = ['--expect-program', PROGRAM];
+  for (const args of [[], ['inspect'], ['send', ...base], ['inspect', ...base, '--role', 'seller'], ['plan', ...base, ...pin, '--role', 'seller'],
+    ['plan', 'release', ...base, ...pin], ['plan', 'release', 'refund', ...base, ...pin, '--role', 'seller'], ['inspect', ...base, '--rpc', rpc],
+    ['plan', 'payout', ...base, ...pin, '--role', 'seller', '--recipient', key('thief')], ['inspect', ...base, '--item', '0'],
+    ['inspect', ...base, '--expect-program='], ['plan', 'release', ...base, ...pin, '--role', 'seller', '--max-rent-top-up-lamports', '1'],
     ['inspect', ...base, '--help'], ['inspect', '--document', join(temporary, 'missing'), '--rpc', rpc], ['inspect', '--document', temporary, '--rpc', rpc]]) {
     await refused(runSolanaRecoveryCli(args), 'INVALID_INPUT');
   }

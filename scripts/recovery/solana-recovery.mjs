@@ -225,9 +225,11 @@ function decodeMessage(document, action, bytes) {
 
 /** One unsigned message for the user's own wallet. The recipient comes from the finalized escrow state and is never an input. */
 export async function planSolanaRecovery(options) {
-  const { action, role, maxRentTopUpLamports = '0' } = options;
+  const { action, role, expectProgram, maxRentTopUpLamports = '0' } = options;
   if (!SOLANA_EXITS.includes(action) || role !== 'seller' && role !== 'buyer') return refuse('INVALID_INPUT');
   if (action !== 'payout' && role !== 'seller') return refuse('UNAUTHORIZED', 'seller-only');
+  // A forged document can agree with itself and with a chain that runs its harmful program, so only the caller can pin it.
+  if (expectProgram === undefined) return refuse('INVALID_INPUT', 'expect-program-required');
   input(() => decimalU64(maxRentTopUpLamports));
   return recoverySession(options, async session => {
     const { document, trade, rpc, signal } = session, seen = await observe(session), { snapshot, latest, blocked } = seen;
