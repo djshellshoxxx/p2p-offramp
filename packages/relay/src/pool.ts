@@ -94,6 +94,10 @@ export type ReconnectRefusal = 'CLOSED' | 'NO_SUBSCRIPTION' | 'NO_RELAY' | 'RELA
 export type ReconnectResult =
   | { readonly ok: true; /** Relays whose connection was dropped and may be opened again. Not proof that one is connected: see `status()`. */ readonly relayIds: readonly string[] }
   | { readonly ok: false; readonly error: ReconnectRefusal; /** Set for `COOLDOWN_ACTIVE` only. */ readonly retryAfterMs: number | null };
+/** `RELAY_BANNED`: every configured relay is banned, which lasts for the life of this pool; waiting or `reconnect()` does not help.
+ * `TIMEOUT`: the slots stayed busy for `publishTimeoutMs`; the caller may ask again. */
+export type PublishSlotRefusal = 'CLOSED' | 'CANCELLED' | 'NO_RELAY' | 'RELAY_BANNED' | 'TIMEOUT';
+export type PublishSlot = { readonly free: true } | { readonly free: false; readonly reason: PublishSlotRefusal };
 export interface RelaySubscription { readonly id: string; close(): void; }
 export interface RelayPool {
   subscribe(filters: readonly RelayFilter[], handlers: SubscriptionHandlers): PoolResult<RelaySubscription>;
@@ -105,6 +109,8 @@ export interface RelayPool {
    * caller aborted, or the pool closed. It opens nothing, sends nothing and reserves nothing.
    */
   publishSlot(signal?: AbortSignal): Promise<boolean>;
+  /** The same wait as `publishSlot`, with a fixed reason when no slot is free. A refusal of either kind means: do not publish. */
+  awaitPublishSlot(signal?: AbortSignal): Promise<PublishSlot>;
   /** Explicit user retry after a relay reached `failed` or `blocked`. Does not clear `banned`. */
   retry(endpointId: string): void;
   /**
@@ -506,6 +512,24 @@ export function createRelayPool(options: PoolOptions): RelayPool {
   }
   const publishTargets = (): readonly RelayRec[] => recs.filter(r => r.state !== 'banned').slice(0, maxActive);
   const publishFits = (count: number): boolean => inFlight + count <= POOL_LIMITS.maxPublishInFlight && sockets.size + count <= maxActive;
+  /** Why waiting is pointless now, or null while a slot can still become free. */
+  const slotRefusal = (signal: AbortSignal | undefined): PublishSlotRefusal | null => closed ? 'CLOSED' : signal?.aborted ? 'CANCELLED'
+    : recs.length === 0 ? 'NO_RELAY' : publishTargets().length === 0 ? 'RELAY_BANNED' : null;
+  function awaitPublishSlot(signal?: AbortSignal): Promise<PublishSlot> {
+    return new Promise<PublishSlot>(resolve => {
+      const finish = (reason: PublishSlotRefusal | null): void => {
+        clearTimeout(timer); slotWaiters.delete(check); signal?.removeEventListener('abort', check);
+        resolve(Object.freeze(reason === null ? { free: true } : { free: false, reason }));
+      };
+      const check = (): void => {
+        const reason = slotRefusal(signal);
+        if (reason !== null || publishFits(publishTargets().length)) finish(reason);
+      };
+      const timer = setTimeout(() => finish(slotRefusal(signal) ?? 'TIMEOUT'), timing.publishTimeoutMs);
+      slotWaiters.add(check); signal?.addEventListener('abort', check, { once: true });
+      check();
+    });
+  }
   function status_(): readonly RelayStatus[] { return status(); }
   const pool: RelayPool = {
     subscribe(filters, handlers) {
@@ -546,21 +570,8 @@ export function createRelayPool(options: PoolOptions): RelayPool {
       try { return { ok: true as const, value: Object.freeze(await Promise.all(targets.map(r => publishOne(r, checked, signal)))) }; }
       finally { inFlight -= targets.length; }
     },
-    publishSlot(signal) {
-      return new Promise<boolean>(resolve => {
-        const finish = (free: boolean): void => {
-          clearTimeout(timer); slotWaiters.delete(check); signal?.removeEventListener('abort', check); resolve(free);
-        };
-        const check = (): void => {
-          const count = publishTargets().length;
-          if (closed || signal?.aborted || count === 0) finish(false);
-          else if (publishFits(count)) finish(true);
-        };
-        const timer = setTimeout(() => finish(false), timing.publishTimeoutMs);
-        slotWaiters.add(check); signal?.addEventListener('abort', check, { once: true });
-        check();
-      });
-    },
+    async publishSlot(signal) { return (await awaitPublishSlot(signal)).free; },
+    awaitPublishSlot,
     retry(endpointId) {
       const r = recs.find(x => x.cfg.endpointId === endpointId);
       if (!r || closed || (r.state !== 'failed' && r.state !== 'blocked')) return;

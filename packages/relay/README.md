@@ -67,7 +67,9 @@ Read and publish sockets share the `maxRelays` budget. A publish settles on the 
 socket keeps the slot until the native close event, which arrives in a later task. A publish started before that is refused
 with `LIMIT_EXCEEDED` and opens nothing. `publishSlot(signal)` waits for the slots, for at most `publishTimeoutMs`, and
 returns whether they are free. It sends and reserves nothing. Call it before a step that cannot be undone and must be
-followed by a publish. It is covered by `pool-publish-slot.test.mjs`.
+followed by a publish. `awaitPublishSlot(signal)` is the same wait and returns `{ free: true }` or `{ free: false, reason }`
+with the reason `RELAY_BANNED`, `NO_RELAY`, `TIMEOUT`, `CANCELLED` or `CLOSED`. Only `TIMEOUT` can be cured by asking again. A
+ban lasts for the life of the pool, so tell the user that instead of asking them to wait. Both are covered by `pool-publish-slot.test.mjs`.
 
 ## Restricted local advertisement and relay boundary
 
