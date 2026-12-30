@@ -1,6 +1,6 @@
 from pathlib import Path
-from urllib.parse import urlsplit
-import argparse, hashlib, ipaddress, json, os, posixpath, re, secrets, stat, subprocess, sys, tempfile, time
+from urllib.parse import unquote_to_bytes, urlsplit
+import argparse, hashlib, ipaddress, json, os, posixpath, re, secrets, stat, subprocess, sys, tempfile, time, unicodedata
 
 root = Path(__file__).resolve().parents[2]
 sha = lambda b: hashlib.sha256(b).hexdigest()
@@ -19,6 +19,7 @@ FORBIDDEN_CLAIM_RE = re.compile(
 HEADING_RE = re.compile(r'^#+ ')
 DISALLOWED_URL_CHARS_RE = re.compile(r'[\s\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]')
 FORBIDDEN_HOST_CHARS_RE = re.compile(r'[\x00-\x20\x7f-\x9f #%/:<>?@\[\\\]^|`{}]')
+DISALLOWED_IDNA_CATEGORIES = frozenset(('Cc', 'Cf', 'Cs', 'Co', 'Cn', 'Zl', 'Zp', 'Zs'))
 SUPPORTS_DIR_FD = (
     os.name != 'nt'
     and hasattr(os, 'O_DIRECTORY')
@@ -525,6 +526,70 @@ def _validate_whatwg_ipv4(host):
     return True
 
 
+def _normalize_whatwg_domain(host_part):
+    try:
+        decoded = unquote_to_bytes(host_part).decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+    if not decoded or FORBIDDEN_HOST_CHARS_RE.search(decoded):
+        return None
+    # Normalize UTS #46 ideographic / fullwidth label separators to ASCII '.'.
+    decoded = decoded.replace('\u3002', '.').replace('\uff0e', '.').replace('\uff61', '.')
+    trailing_dot = decoded.endswith('.')
+    body = decoded[:-1] if trailing_dot else decoded
+    if not body:
+        return None
+    ascii_labels = []
+    for label in body.split('.'):
+        if not label:
+            return None
+        if label.isascii():
+            lowered = label.lower()
+        else:
+            if any(unicodedata.category(ch) in DISALLOWED_IDNA_CATEGORIES for ch in label):
+                return None
+            try:
+                lowered = label.replace('\u00df', 'ss').replace('\u03c2', '\u03c3').encode('idna').decode('ascii').lower()
+            except UnicodeError:
+                return None
+            if not lowered or '.' in lowered or FORBIDDEN_HOST_CHARS_RE.search(lowered):
+                return None
+        if lowered.startswith('xn--'):
+            ace = lowered[4:]
+            if not ace:
+                return None
+            try:
+                uni = ace.encode('ascii').decode('punycode')
+            except UnicodeError:
+                return None
+            if (
+                not uni
+                or uni.isascii()
+                or uni.lower() != uni
+                or unicodedata.normalize('NFC', uni) != uni
+                or uni.startswith('-')
+                or uni.endswith('-')
+                or uni[2:4] == '--'
+                or unicodedata.category(uni[0]) in ('Mn', 'Mc', 'Me')
+                or any(unicodedata.category(ch) in DISALLOWED_IDNA_CATEGORIES for ch in uni)
+                or FORBIDDEN_HOST_CHARS_RE.search(uni)
+                or any(ch in '.\u3002\uff0e\uff61' for ch in uni)
+            ):
+                return None
+            try:
+                if uni.encode('punycode').decode('ascii').lower() != ace:
+                    return None
+                # Validate Unicode code points under IDNA while allowing IDNA2008 ß and final sigma ς.
+                uni.replace('\u00df', 'ss').replace('\u03c2', '\u03c3').encode('idna')
+            except UnicodeError:
+                return None
+        ascii_labels.append(lowered)
+    normalized = '.'.join(ascii_labels) + ('.' if trailing_dot else '')
+    if not normalized or FORBIDDEN_HOST_CHARS_RE.search(normalized):
+        return None
+    return normalized
+
+
 def validate_https_target(target):
     if not target.startswith('https://') or DISALLOWED_URL_CHARS_RE.search(target) or '\\' in target:
         refuse('INVALID_LINK', 'malformed https target')
@@ -552,9 +617,10 @@ def validate_https_target(target):
             refuse('INVALID_LINK', 'invalid IPv6 host')
     else:
         host_part = authority.split(':', 1)[0]
-        if not host_part or FORBIDDEN_HOST_CHARS_RE.search(host_part):
-            refuse('INVALID_LINK', 'invalid host characters in https URL')
-        if _ends_in_number(host_part) and not _validate_whatwg_ipv4(host_part):
+        normalized_host = _normalize_whatwg_domain(host_part)
+        if not normalized_host:
+            refuse('INVALID_LINK', 'invalid host or IDNA domain in https URL')
+        if _ends_in_number(normalized_host) and not _validate_whatwg_ipv4(normalized_host):
             refuse('INVALID_LINK', 'invalid numeric IPv4 host in https URL')
 
 
