@@ -1,5 +1,5 @@
 /** G34 maximum-duration baseline reference. These calculations never extend or authenticate a native deadline. */
-import { add, diagnostic, result, roundOf, uint, type DiagnosticOnly, type ReferenceResult } from './shared.ts';
+import { add, diagnostic, nativeFreeze, result, roundOf, uint, type DiagnosticOnly, type ReferenceResult } from './shared.ts';
 export const HOUR = 3600n, DAY = 24n * HOUR, HARD_STOP_SECONDS = 14n * DAY, ACCOUNTING_GRACE_SECONDS = DAY;
 export interface RoundClock { readonly round: 0 | 1; readonly startsAt: bigint; readonly randomnessEnd: bigint; readonly acceptanceEnd: bigint;
   readonly evidenceEnd: bigint; readonly commitStart: bigint; readonly commitEnd: bigint; readonly revealEnd: bigint; readonly appealEnd: bigint | null; }
@@ -8,7 +8,7 @@ export interface CaseSchedule extends DiagnosticOnly { readonly openedAt: bigint
 function clock(round: 0 | 1, start: bigint): RoundClock {
   const randomnessEnd = add(start, 12n * HOUR), acceptanceEnd = add(randomnessEnd, DAY), evidenceEnd = add(acceptanceEnd, DAY);
   const commitEnd = add(evidenceEnd, DAY), revealEnd = add(commitEnd, DAY);
-  return Object.freeze({ round, startsAt: start, randomnessEnd, acceptanceEnd, evidenceEnd, commitStart: evidenceEnd, commitEnd, revealEnd,
+  return nativeFreeze({ round, startsAt: start, randomnessEnd, acceptanceEnd, evidenceEnd, commitStart: evidenceEnd, commitEnd, revealEnd,
     appealEnd: round === 0 ? add(revealEnd, DAY) : null });
 }
 export function scheduleOf(openedAt: unknown): CaseSchedule {

@@ -1,5 +1,5 @@
 /** Checked uint256 projections. Claimed balances/charges remain claims; these functions move or credit no funds. */
-import { add, data, diagnostic, integer, multiply, result, stop, uint } from './shared.ts';
+import { add, data, diagnostic, integer, multiply, NativeBigInt, result, stop, uint } from './shared.ts';
 export function quoteFeeReserve(input: unknown) {
   return result(() => {
     const raw = data(input, ['feePerSeat', 'providerRound0', 'providerRound1', 'executionCap']);
@@ -13,7 +13,7 @@ export function calculateFeeConservation(input: unknown) {
     const reserve = uint(raw.reserve), perSeat = uint(raw.feePerSeat), r0 = integer(raw.validReveal0, 5), r1 = integer(raw.validReveal1, 9);
     const providerSpent = uint(raw.providerSpent), executionSpent = uint(raw.executionSpent), executionCap = uint(raw.executionCap), claimed = uint(raw.claimed);
     if (executionSpent > executionCap) return stop('RESERVATION_INCONSISTENT');
-    const credited = multiply(perSeat, BigInt(r0 + r1)), used = add(add(providerSpent, executionSpent), credited);
+    const credited = multiply(perSeat, NativeBigInt(r0 + r1)), used = add(add(providerSpent, executionSpent), credited);
     if (used > reserve) return stop('INSUFFICIENT_RESERVE'); if (claimed > credited) return stop('RESERVATION_INCONSISTENT');
     return diagnostic({ reserve, providerSpent, executionSpent, credited, claimed, unclaimedCredit: credited - claimed, refunded: reserve - used, principalContribution: 0n });
   });
