@@ -16,7 +16,7 @@ export async function checkGovernanceRecord(root, file){
   const inside=target=>{const rel=relative(base,target);if(isAbsolute(rel)||rel==='..'||rel.startsWith('..'+sep)||!rel)throw Error();};
   async function readBounded(name,maximum,document=false){
     governancePath(name);
-    const original=resolve(base,name),target=await fs.realpath(original);inside(target);
+    const original=resolve(base,name),target=await fs.realpath(original);inside(target);if(target!==original)throw Error();
     // Nonblocking open cannot hang on a substituted FIFO; no-follow refuses a final symlink swap.
     const handle=await fs.open(target,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
     try{

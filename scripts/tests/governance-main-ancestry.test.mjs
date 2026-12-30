@@ -9,11 +9,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { checkMaintainedGovernance } from '../governance/check-all.mjs';
 import { MANIFEST_PATH, checkEvidenceBinding } from '../governance/evidence.mjs';
 import { refreshEvidenceManifest } from '../governance/refresh-evidence-manifest.mjs';
 import { resolveTool } from '../lib/tool-path.mjs';
@@ -226,4 +227,43 @@ test('a root that is not the top level of its own repository is refused', async 
     await assert.rejects(checkEvidenceBinding({ root: nested }), { code: 'MAIN_ANCESTRY_UNAVAILABLE' });
     await assert.rejects(refreshEvidenceManifest({ root: nested, check: true }), { code: 'MAIN_ANCESTRY_UNAVAILABLE' });
   } finally { await cleanup(); }
+});
+
+test('checkMaintainedGovernance refuses symlinked docs/governance (external or in-repo), symlinked decision entries, and missing root', async () => {
+  const { root, cleanup } = await fixture();
+  const outside = await realpath(await mkdtemp(join(tmpdir(), 'p2p-gov-symlink-target-')));
+  try {
+    // Missing root must fail with GOVERNANCE_PACKET_INVALID rather than raw ENOENT.
+    await assert.rejects(() => checkMaintainedGovernance(join(root, 'missing-root')), /GOVERNANCE_PACKET_INVALID/);
+
+    // Copy populated valid docs/governance outside and inside the repo to ensure symlink refusal isn't just empty-dir failure.
+    const validRecords = (await readdir(join(root, 'docs/governance'))).filter(n => n.endsWith('.json'));
+    assert.ok(validRecords.length > 0);
+    await cp(join(root, 'docs/governance'), join(outside, 'governance'), { recursive: true });
+    await cp(join(root, 'docs/governance'), join(root, 'docs/gov-copy'), { recursive: true });
+
+    // Symlinked .decision.json entry inside docs/governance must be refused.
+    const firstRecord = validRecords[0];
+    await rm(join(root, 'docs/governance', firstRecord));
+    await symlink(join(root, 'docs/gov-copy', firstRecord), join(root, 'docs/governance', firstRecord));
+    await assert.rejects(() => checkMaintainedGovernance(root), /GOVERNANCE_PACKET_INVALID/);
+
+    // In-repo symlinked docs/governance pointing to populated valid records must be refused.
+    await rm(join(root, 'docs/governance'), { recursive: true, force: true });
+    await symlink(join(root, 'docs/gov-copy'), join(root, 'docs/governance'));
+    await assert.rejects(() => checkMaintainedGovernance(root), /GOVERNANCE_PACKET_INVALID/);
+
+    // External symlinked docs/governance pointing to populated valid records must be refused.
+    await rm(join(root, 'docs/governance'), { force: true });
+    await symlink(join(outside, 'governance'), join(root, 'docs/governance'));
+    await assert.rejects(() => checkMaintainedGovernance(root), /GOVERNANCE_PACKET_INVALID/);
+
+    // Symlinked docs directory itself must be refused.
+    await rm(join(root, 'docs'), { recursive: true, force: true });
+    await symlink(outside, join(root, 'docs'));
+    await assert.rejects(() => checkMaintainedGovernance(root), /GOVERNANCE_PACKET_INVALID/);
+  } finally {
+    await cleanup();
+    await rm(outside, { recursive: true, force: true });
+  }
 });
