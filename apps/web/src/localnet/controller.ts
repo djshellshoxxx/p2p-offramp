@@ -1071,7 +1071,11 @@ export class LocalnetController {
     if (editedPrior && (asset.id !== editedPrior.ad.assetId || command.amountBaseUnits !== editedPrior.ad.amountMin ||
         command.amountBaseUnits !== editedPrior.ad.amountMax || command.currency !== editedPrior.ad.currency)) {
       const failure = await this.#cancelUnansweredTakes(editedPrior);
-      if (failure) fail(failure);
+      if (failure) {
+        fail(failure === 'NEGOTIATION_STILL_OPEN' ? 'AD_EDIT_STILL_OPEN'
+          : failure === 'NEGOTIATION_PARTLY_OPEN' ? 'AD_EDIT_PARTLY_OPEN'
+          : failure);
+      }
     }
   }
   #withdrawEventId(entry: VerifiedAd): string | null {

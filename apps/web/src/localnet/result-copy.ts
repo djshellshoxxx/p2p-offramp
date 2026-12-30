@@ -50,6 +50,11 @@ const COPY: ReadonlyMap<string, ResultCopy> = new Map([
   ['NEGOTIATION_PARTLY_OPEN', action('The offer was withdrawn. At least one negotiation ended here, but the relay did not confirm delivery, ' +
     'so that buyer may still see it as open. Others are still open because the app could not send their cancel. ' +
     'Under Private negotiations, select each open one and use Cancel negotiation.')],
+  ['AD_EDIT_STILL_OPEN', action('The updated offer was published. Some requests for the older version are still open because the app could not send their cancel, ' +
+    'so those buyers have not been told. Under Private negotiations, select each open one and use Cancel negotiation.')],
+  ['AD_EDIT_PARTLY_OPEN', action('The updated offer was published. At least one request for the older version ended here, but the relay did not confirm delivery, ' +
+    'so that buyer may still see it as open. Others are still open because the app could not send their cancel. ' +
+    'Under Private negotiations, select each open one and use Cancel negotiation.')],
   ['NEGOTIATION_END_NOT_SENT', action('This negotiation is still open. The relay connection was not free, so nothing was sent and your peer has not been told. ' +
     'Wait a moment, then end it again under Private negotiations.')],
   ['STALE_BLOCK', action('The local chain has no recent block. Mine a block on your local node, refresh, then try again.')],

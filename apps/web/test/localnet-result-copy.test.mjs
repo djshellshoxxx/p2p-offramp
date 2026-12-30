@@ -23,6 +23,8 @@ const TABLE = {
   LOCKED: ['action', [/locked/i, /unlock/i, /reconnect your wallet/i, /refresh/i]],
   NEGOTIATION_STILL_OPEN: ['action', [/offer was withdrawn/i, /still open/i, /have not been told/i, /Private negotiations/, /Cancel negotiation/]],
   NEGOTIATION_PARTLY_OPEN: ['action', [/offer was withdrawn/i, /ended here/i, /did not confirm/i, /still open/i, /Private negotiations/, /Cancel negotiation/]],
+  AD_EDIT_STILL_OPEN: ['action', [/updated offer was published/i, /still open/i, /have not been told/i, /Private negotiations/, /Cancel negotiation/]],
+  AD_EDIT_PARTLY_OPEN: ['action', [/updated offer was published/i, /ended here/i, /did not confirm/i, /still open/i, /Private negotiations/, /Cancel negotiation/]],
   NEGOTIATION_END_NOT_SENT: ['action', [/still open/i, /nothing was sent/i, /not been told/i, /Private negotiations/, /again/i]],
   STALE_BLOCK: ['action', [/local chain has no recent block/i, /refresh/i]],
   WITHDRAWAL_UNAVAILABLE: ['action', [/deferred credit/i, /refresh/i]],

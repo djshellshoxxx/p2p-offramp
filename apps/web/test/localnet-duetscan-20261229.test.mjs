@@ -330,4 +330,146 @@ test('duet-20c2343560: createLocalnetClient requests window persistent storage a
   assert.equal(persistCalls, 1);
   assert.ok(notifications >= 1);
   assert.deepEqual(client.storagePersistence(), { status: 'persisted', supported: true, persisted: true });
+
+  // Render StoragePersistenceNote across all 4 states, legacy client without storagePersistence, and verify subscription cleanup.
+  const source = await readFile(new URL('../src/localnet/LocalnetRoot.tsx', import.meta.url), 'utf8');
+  const noteBody = source.slice(source.indexOf('function StoragePersistenceNote('), source.indexOf('function AutoLockNotice('));
+  const { code: noteCode } = await transformWithOxc(noteBody, 'LocalnetRoot.tsx', {
+    lang: 'tsx',
+    jsx: { runtime: 'classic', pragma: 'jsx' },
+  });
+  function mountNote(mockClient) {
+    const slots = [];
+    const cleanups = [];
+    let idx = 0;
+    const ctx = {
+      React: { Fragment: 'fragment' },
+      jsx,
+      useState(initial) {
+        const s = idx++;
+        if (!(s in slots)) slots[s] = typeof initial === 'function' ? initial() : initial;
+        return [slots[s], v => { slots[s] = v; }];
+      },
+      useEffect(fn) {
+        const cleanup = fn();
+        if (typeof cleanup === 'function') cleanups.push(cleanup);
+      },
+    };
+    runInNewContext(`${noteCode}\nglobalThis.StoragePersistenceNote = StoragePersistenceNote;`, ctx);
+    return {
+      render: () => { idx = 0; return ctx.StoragePersistenceNote({ client: mockClient }); },
+      unmount: () => { for (const fn of cleanups.splice(0)) fn(); },
+    };
+  }
+
+  // Legacy mock client without storagePersistence renders null cleanly.
+  assert.equal(mountNote({ snapshot: () => null }).render(), null);
+  assert.equal(mountNote(null).render(), null);
+
+  let currentSnap = { status: 'unknown', supported: false, persisted: false };
+  let activeSubs = 0;
+  let listener = null;
+  const subClient = {
+    storagePersistence: () => currentSnap,
+    subscribeStoragePersistence(fn) {
+      activeSubs++;
+      listener = fn;
+      return () => { activeSubs--; listener = null; };
+    },
+  };
+  const mounted = mountNote(subClient);
+  let tree = mounted.render();
+  assert.equal(activeSubs, 1);
+  assert.equal(tree.props['data-persistence-status'], 'unknown');
+  assert.match(words(tree), /Checking browser persistent storage status/);
+
+  for (const [nextStatus, pattern] of [
+    [{ status: 'not-persisted', supported: true, persisted: false }, /not granted.*evict/i],
+    [{ status: 'persisted', supported: true, persisted: true }, /granted for this origin.*encrypted backup/i],
+    [{ status: 'unsupported', supported: false, persisted: false }, /unsupported or unavailable.*encrypted backup/i],
+  ]) {
+    currentSnap = nextStatus;
+    listener();
+    tree = mounted.render();
+    assert.equal(tree.props['data-persistence-status'], nextStatus.status);
+    assert.match(words(tree), pattern);
+  }
+  mounted.unmount();
+  assert.equal(activeSubs, 0, 'StoragePersistenceNote unsubscribes on unmount');
 });
+
+test('audit-L2: Market edit clears republish banner when AD_EDIT_STILL_OPEN / AD_EDIT_PARTLY_OPEN confirms revision published', async () => {
+  const source = await readFile(new URL('../src/localnet/LocalnetRoot.tsx', import.meta.url), 'utf8');
+  const marketBody = source.slice(source.indexOf('function Market('), source.indexOf('function OfferForm('));
+  const { code } = await transformWithOxc(marketBody, 'LocalnetRoot.tsx', {
+    lang: 'tsx',
+    jsx: { runtime: 'classic', pragma: 'jsx' },
+  });
+  const slots = [];
+  let idx = 0;
+  let nextResult = { ok: false, code: 'AD_EDIT_STILL_OPEN' };
+  const ctx = {
+    Date: class extends Date { static now() { return 1_760_000_000_000; } },
+    React: { Fragment: 'fragment' },
+    jsx,
+    AD_PUBLISH_AMOUNT_MAX_DIGITS,
+    setTimeout: () => 0,
+    clearTimeout() {},
+    useState(initial) {
+      const s = idx++;
+      if (!(s in slots)) slots[s] = initial;
+      return [slots[s], v => { slots[s] = v; }];
+    },
+    useEffect() {},
+  };
+  runInNewContext(`${code}\nglobalThis.Market = Market;`, ctx);
+  const config = {
+    network: {
+      chainIdentity: '31337',
+      assets: [{ id: 'native', kind: 'native', decimals: 18, transferPolicy: 'exact-transfer' }],
+      deployments: [{ address: `0x${'aa'.repeat(20)}`, supportedAssetIds: ['native'] }],
+    },
+  };
+  const ownAd = {
+    key: `${'11'.repeat(32)}:p2p-offramp:v1:${'22'.repeat(32)}`,
+    maker: '11'.repeat(32),
+    assetId: 'native',
+    amountBaseUnits: '1000',
+    currency: 'USD',
+    expiresAtSeconds: String(1_760_000_000 + 3600),
+    own: true,
+    withdrawEventId: '33'.repeat(32),
+  };
+  const render = () => {
+    idx = 0;
+    return ctx.Market({
+      config,
+      snapshot: { ads: [ownAd], wallet: { account: '0x1', chainId: '31337' } },
+      busy: false,
+      send: async () => nextResult,
+      exact: () => null,
+      filterAds: filterLocalnetAds,
+      republishDraft: buildRepublishDraft,
+    });
+  };
+
+  let tree = render();
+  nodes(tree, n => n.type === 'button' && words(n) === 'Edit in form')[0].props.onClick();
+  tree = render();
+  assert.equal(nodes(tree, n => n.props?.['data-testid'] === 'republish-note').length, 1);
+
+  // Pre-publish failure (e.g. AD_UNAVAILABLE) retains edit banner.
+  nextResult = { ok: false, code: 'AD_UNAVAILABLE' };
+  nodes(tree, n => n.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  tree = render();
+  assert.equal(nodes(tree, n => n.props?.['data-testid'] === 'republish-note').length, 1);
+
+  // Post-publish take-cancel warning (AD_EDIT_STILL_OPEN) clears edit banner because the new revision published.
+  nextResult = { ok: false, code: 'AD_EDIT_STILL_OPEN' };
+  nodes(tree, n => n.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  tree = render();
+  assert.equal(nodes(tree, n => n.props?.['data-testid'] === 'republish-note').length, 0, 'edit banner clears after AD_EDIT_STILL_OPEN');
+});
+

@@ -109,6 +109,8 @@ export function createSolanaRecoveryClient(config: SolanaLocalnetConfig, wallet:
       if (['profile.create', 'profile.unlock', 'backup.restore'].includes(job.type) && message.result.snapshot.profileId !== null) {
         profile = message.result.snapshot.profileId; privateBlocked = false;
         persistence.request();
+      } else if (job.type === 'status') {
+        persistence.check();
       }
       if (job.type === 'journal.migration.prepare') {
         try {

@@ -352,7 +352,8 @@ function Market({ config, snapshot, busy, send, exact, relayNote, walletNote: wa
       currency,
       ...(sourceAdKey ? { sourceAdKey } : {}),
     });
-    if (!result || result.ok) {
+    if (!result || result.ok || result.code === 'AD_EDIT_STILL_OPEN' || result.code === 'AD_EDIT_PARTLY_OPEN' ||
+        result.code === 'NEGOTIATION_DELIVERY_UNKNOWN') {
       setEditingNote(null);
       setEditingSourceAdKey(null);
     }

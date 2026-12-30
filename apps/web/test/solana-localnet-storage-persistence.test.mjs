@@ -106,6 +106,15 @@ test('createSolanaRecoveryClient checks persisted() on startup without calling p
   await turn();
   assert.equal(fake.persistCalls, 0, 'restore that does not unlock must not call persist()');
 
+  // status command rechecks persisted() without calling persist()
+  const beforeChecks = fake.persistedCalls;
+  const statusReq = client.request({ type: 'status' });
+  worker.emit({ kind: 'result', id: worker.posted.at(-1).id, result: { ok: true, snapshot: readySnapshot(null) } });
+  await statusReq;
+  await turn();
+  assert.equal(fake.persistedCalls, beforeChecks + 1, 'status command rechecks persisted()');
+  assert.equal(fake.persistCalls, 0);
+
   // Successful profile.create triggers persist() and updates snapshot + subscribers
   const created = client.request({ type: 'profile.create', passphrase: 'a valid passphrase' });
   worker.emit({ kind: 'result', id: worker.posted.at(-1).id, result: { ok: true, snapshot: readySnapshot(PROFILE) } });
