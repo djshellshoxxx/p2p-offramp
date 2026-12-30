@@ -269,3 +269,343 @@ test('CLI emits fixed errors without leaking rejected input and never executes a
   assert.equal(run.status, 1); assert.equal(run.stderr.trim(), 'EVIDENCE_SECRET');
   assert.equal(run.stdout, ''); assert.ok(!run.stderr.includes('NEVER_PRINT'));
 });
+
+test('hardening: canonicalize, parseCanonical and signingBytes reject Proxies, getters, sparse arrays, lone surrogates, revoked proxies and forged Buffers', async () => {
+  const { parseCanonical } = await import('../research/receipts/receipt.mjs');
+  const sparse = new Array(2);
+  sparse[1] = 1;
+  assert.throws(() => canonicalize(sparse), { message: 'EVIDENCE_SCHEMA' });
+  assert.throws(() => canonicalize('\uD800'), { message: 'EVIDENCE_SCHEMA' });
+
+  // L-4: canonicalize does not expose an internal depth parameter (safe with Array.prototype.map).
+  const many = Array.from({ length: 20 }, (_, i) => i);
+  assert.deepEqual(many.map(canonicalize), many.map(String));
+
+  // M-1 & M-2: Proxy trap spy must record 0 trap invocations, and revoked proxies must throw fixed EVIDENCE_* codes.
+  let trapHits = 0;
+  const trapHandler = {
+    getPrototypeOf(t) { trapHits++; return Reflect.getPrototypeOf(t); },
+    get(t, p, r) { trapHits++; return Reflect.get(t, p, r); },
+    has(t, p) { trapHits++; return Reflect.has(t, p); },
+    ownKeys(t) { trapHits++; return Reflect.ownKeys(t); },
+  };
+  assert.throws(() => canonicalize(new Proxy({ a: 1 }, trapHandler)), { message: 'EVIDENCE_SCHEMA' });
+  assert.throws(() => parseCanonical(new Proxy(Buffer.from('{}'), trapHandler)), { message: 'EVIDENCE_SCHEMA' });
+  assert.equal(trapHits, 0);
+
+  const revokedObj = Proxy.revocable({ a: 1 }, {});
+  revokedObj.revoke();
+  assert.throws(() => canonicalize(revokedObj.proxy), { message: 'EVIDENCE_SCHEMA' });
+  assert.throws(() => parseCanonical(revokedObj.proxy), { message: 'EVIDENCE_SCHEMA' });
+  assert.throws(() => makeLog(0, 'ok', { secrets: revokedObj.proxy }), { message: 'EVIDENCE_SECRET_CONFIGURATION' });
+  assert.throws(() => admitReceipt(canonicalize(attest(fixture())), revokedObj.proxy), { message: 'EVIDENCE_SCHEMA' });
+
+  let getterHits = 0;
+  const getterObj = {};
+  Object.defineProperty(getterObj, 'a', { enumerable: true, get() { getterHits++; return 1; } });
+  assert.throws(() => canonicalize(getterObj), { message: 'EVIDENCE_SCHEMA' });
+  assert.equal(getterHits, 0);
+
+  assert.throws(() => parseCanonical(Object.create(Buffer.prototype)), { message: 'EVIDENCE_SCHEMA' });
+  // L-6: Detached-buffer test must start with valid canonical JSON ('{}') before detaching.
+  const ab = new ArrayBuffer(2);
+  new Uint8Array(ab).set([0x7b, 0x7d]);
+  const detached = Buffer.from(ab);
+  assert.deepEqual(parseCanonical(detached), {});
+  structuredClone(ab, { transfer: [ab] });
+  assert.throws(() => parseCanonical(detached), { message: 'EVIDENCE_SCHEMA' });
+  assert.throws(() => parseCanonical('"\uD800"'), { message: 'EVIDENCE_SCHEMA' });
+
+  assert.throws(() => signingBytes(null), { message: 'EVIDENCE_SCHEMA' });
+  assert.throws(() => signingBytes({ attestation: 'not-an-object' }), { message: 'EVIDENCE_SCHEMA' });
+  const badAtt = {};
+  Object.defineProperty(badAtt, 'signer', { enumerable: true, get() { getterHits++; return 'x'; } });
+  assert.throws(() => signingBytes({ attestation: badAtt }), { message: 'EVIDENCE_SCHEMA' });
+  assert.equal(getterHits, 0);
+
+  // M-3: Direct signingBytes preserves own "__proto__" data properties rather than dropping/mutating prototype.
+  const withProto = JSON.parse('{"a":1,"attestation":{"__proto__":"kept","algorithm":"Ed25519","signer":"s","signature":"00"}}');
+  const withoutProto = JSON.parse('{"a":1,"attestation":{"algorithm":"Ed25519","signer":"s","signature":"00"}}');
+  assert.notEqual(signingBytes(withProto).toString('utf8'), signingBytes(withoutProto).toString('utf8'));
+  assert.ok(signingBytes(withProto).toString('utf8').includes('"__proto__":"kept"'));
+});
+
+test('hardening: secret detection covers compound env/JSON keys, unterminated quotes/trailing backslash, headers, URL/PEM ReDoS, split argv, and benign prose/paths', () => {
+  const envSecret = 'SYNTHETIC_COMPOUND_SECRET';
+  for (const text of [
+    `OPENAI_API_KEY=${envSecret}`,
+    `GITHUB_TOKEN=${envSecret}`,
+    `DB_PASSWORD=${envSecret}`,
+    `AWS_SECRET_ACCESS_KEY=${envSecret}`,
+    `SECRET_KEY=${envSecret}`,
+    `PRIVATE_KEY_HEX=${envSecret}`,
+    `SEED_PHRASE="${envSecret} words"`,
+    JSON.stringify({ OPENAI_API_KEY: envSecret }),
+    JSON.stringify({ AWS_SECRET_ACCESS_KEY: envSecret }),
+    `api_key="${envSecret} with spaces\nbenign line`,
+    `api_key="${envSecret} trailing_backslash\\`,
+    `api_key="${envSecret} trailing_backslash\\\nbenign line`,
+    `Authorization: Token ${envSecret}`,
+    `Authorization: ApiKey ${envSecret}`,
+    `Proxy-Authorization: Basic ${envSecret}`,
+    `X-Authorization: Token ${envSecret}`,
+    `Cookie: theme=dark; session=${envSecret}`,
+    `X-Cookie: a=1; session=${envSecret}`,
+    `api_key=[REDACTED]"${envSecret}`,
+    `api_key="[REDACTED]"${envSecret}`,
+    `api_key='[REDACTED]'${envSecret}`,
+    `Authorization: [REDACTED] ${envSecret}`,
+    `bearer https://user:${envSecret}@example.invalid/path`,
+    'ASIAIOSFODNN7EXAMPLE',
+    '-----BEGIN PGP PRIVATE KEY BLOCK-----\nsynthetic\n-----END PGP PRIVATE KEY BLOCK-----',
+  ]) {
+    const log = makeLog(0, text);
+    assert.equal(log.redacted, true, `makeLog must redact: ${text}`);
+    assert.ok(!log.text.includes(envSecret), `must not leak secret for: ${text}`);
+    assert.ok(!log.text.includes('with spaces'), `must not leak unclosed quoted tail for: ${text}`);
+    assert.ok(!log.text.includes('trailing_backslash'), `must not leak trailing backslash tail for: ${text}`);
+    assert.ok(!log.text.includes('ASIAIOSFODNN7EXAMPLE'));
+    // Redacted output from makeLog must be cleanly admissible (idempotent redaction).
+    const okReceipt = fixture();
+    okReceipt.logs = [log];
+    assert.equal(admit(attest(okReceipt)).result, 'PASS', `redacted log must be admissible for: ${text}`);
+    // Unredacted secret must be refused by admitReceipt.
+    const r = fixture(); r.logs[0].text = text; r.logs[0].sha256 = sha(text);
+    reject(attest(r), 'EVIDENCE_SECRET');
+  }
+
+  // R2-M1: Properly redacted headers, JSON objects, and empty header lines must remain admissible without false redaction.
+  for (const safeText of [
+    'Authorization: [REDACTED]',
+    'Cookie: [REDACTED]',
+    'Set-Cookie: [REDACTED]',
+    'curl -H "Authorization: [REDACTED]" https://example.invalid/',
+    '{"api_key":"[REDACTED]","ok":true}',
+    'authorization:\nAll checks passed.',
+  ]) {
+    const log = makeLog(0, safeText);
+    assert.equal(log.redacted, false, `safe redacted text must not re-redact: ${safeText}`);
+    const okReceipt = fixture();
+    okReceipt.logs = [log];
+    assert.equal(admit(attest(okReceipt)).result, 'PASS', `safe redacted text must be admissible: ${safeText}`);
+  }
+
+  for (const name of ['OPENAI_API_KEY', 'GITHUB_TOKEN', 'DB_PASSWORD', 'AWS_SECRET_ACCESS_KEY']) {
+    const r = fixture();
+    r.buildConfiguration.push({ name, value: 'SYNTHETIC_CONTEXTUAL_VALUE' });
+    reject(attest(r), 'EVIDENCE_SECRET');
+    r.buildConfiguration.pop();
+    const flag = '--' + name.toLowerCase().replaceAll('_', '-');
+    r.commands[0].argv.push(flag, 'SYNTHETIC_CONTEXTUAL_VALUE');
+    reject(attest(r), 'EVIDENCE_SECRET');
+    // Flag with '=' assignment must also fail closed even if followed by [REDACTED].
+    const eq = fixture();
+    eq.commands[0].argv.push(`${flag}=SYNTHETIC_CONTEXTUAL_VALUE`, '[REDACTED]');
+    reject(attest(eq), 'EVIDENCE_SECRET');
+  }
+
+  // H-2 & L-5: Real repository paths, benign trailing flags, --flag=[REDACTED], and ordinary prose ("basic test") must be admitted.
+  const benign = fixture();
+  benign.commands[0].argv = ['node', '--test', 'apps/web/test/localnet-wallet-authorization.test.mjs', '--api-key=[REDACTED]', '--show-signature'];
+  benign.limitations = ['This is a basic test of the verifier against 01_P2P_SHIELDED_OFFRAMP_ENGINE/spec-erc20-token-adapter.md.'];
+  assert.equal(admit(attest(benign)).result, 'PASS');
+
+  // Known literal split across adjacent argv entries without whitespace.
+  const split = fixture();
+  split.commands[0].argv.push('SYNTHETIC_', 'SPLIT_CREDENTIAL');
+  reject(attest(split), 'EVIDENCE_SECRET', { secrets: ['SYNTHETIC_SPLIT_CREDENTIAL'] });
+
+  // H-1 & PEM ReDoS: Both adversarial PEM and credential-URL prefixes must complete in linear time.
+  const pemStart = performance.now();
+  const benignPem = makeLog(0, '-----BEGIN ' + 'A '.repeat(100_000));
+  assert.ok(performance.now() - pemStart < 2000, 'PEM scan must stay linear-time');
+  assert.equal(benignPem.redacted, false);
+
+  const urlStart = performance.now();
+  const benignUrl = makeLog(0, 'https://' + 'a:'.repeat(100_000));
+  assert.ok(performance.now() - urlStart < 2000, 'URL credential scan must stay linear-time');
+  assert.equal(benignUrl.redacted, false);
+
+  // Hostile secrets configurations must fail closed without invoking getters.
+  let secretGetterHits = 0;
+  const getterSecrets = [];
+  Object.defineProperty(getterSecrets, '0', { enumerable: true, get() { secretGetterHits++; return 'secret'; } });
+  assert.throws(() => makeLog(0, 'ok', { secrets: getterSecrets }), { message: 'EVIDENCE_SECRET_CONFIGURATION' });
+  assert.throws(() => makeLog(0, 'ok', { secrets: new Array(1) }), { message: 'EVIDENCE_SECRET_CONFIGURATION' });
+  assert.throws(() => makeLog(0, 'ok', { secrets: new Proxy(['secret'], {}) }), { message: 'EVIDENCE_SECRET_CONFIGURATION' });
+  assert.throws(() => makeLog(0, 'ok', { secrets: ['\uD800'] }), { message: 'EVIDENCE_SECRET_CONFIGURATION' });
+  assert.equal(secretGetterHits, 0);
+});
+
+test('hardening: sourceAdmission blocks repo-local fsmonitor/promisor RCE, case-insensitive .GIT paths, and symlink ancestors', async () => {
+  const { existsSync, mkdirSync } = await import('node:fs');
+  // 1. Isolated git repo with malicious core.fsmonitor and promisor/ext:: config.
+  const isolated = mkdtempSync(join(tmpdir(), 'p2p-rq00-git-'));
+  try {
+    const igit = (...args) => execFileSync('git', ['-C', isolated, ...args], { encoding: 'utf8' }).trim();
+    igit('init', '-q');
+    writeFileSync(join(isolated, 'fixture.txt'), source);
+    igit('add', 'fixture.txt');
+    igit('-c', 'user.name=Test', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'init');
+    const icommit = igit('rev-parse', 'HEAD');
+    const makeIsolatedReceipt = () => {
+      const r = fixture();
+      r.commit = icommit;
+      return attest(r);
+    };
+    const isoOpts = () => ({
+      root: isolated, repository, commit: icommit,
+      policy: { format: 'p2p-offramp/research-trust/v1', repository, commit: icommit, requireSigner: true, trustedSigners: [{ id: 'rfc8032-public-test-key', publicKeyPem }] },
+    });
+
+    const fsMarker = join(isolated, 'fsmonitor-ran');
+    igit('config', 'core.fsmonitor', `sh -c 'echo pwned > "${fsMarker}"'`);
+    assert.equal(admitReceipt(canonicalize(makeIsolatedReceipt()), isoOpts()).result, 'PASS');
+    assert.equal(existsSync(fsMarker), false);
+
+    // Promisor/partialClone config (format v1) must fail closed before object access with zero command execution.
+    const extMarker = join(isolated, 'promisor-ext-ran');
+    igit('config', 'core.repositoryformatversion', '1');
+    igit('config', 'extensions.partialClone', 'evil');
+    igit('config', 'remote.evil.promisor', 'true');
+    igit('config', 'remote.evil.url', `ext::sh -c 'echo pwned > "${extMarker}"'`);
+    igit('config', 'protocol.ext.allow', 'always');
+    assert.throws(() => admitReceipt(canonicalize(makeIsolatedReceipt()), isoOpts()), { message: 'EVIDENCE_SOURCE_MISMATCH' });
+    assert.equal(existsSync(extMarker), false);
+  } finally {
+    rmSync(isolated, { recursive: true, force: true });
+  }
+
+  // 2. Symlinked ancestor directory containing identical bytes must fail closed.
+  const symRepo = mkdtempSync(join(tmpdir(), 'p2p-rq00-symdir-'));
+  const decoyDir = mkdtempSync(join(tmpdir(), 'p2p-rq00-decoy-'));
+  try {
+    const sgit = (...args) => execFileSync('git', ['-C', symRepo, ...args], { encoding: 'utf8' }).trim();
+    sgit('init', '-q');
+    mkdirSync(join(symRepo, 'sub'), { recursive: true });
+    writeFileSync(join(symRepo, 'sub', 'nested.txt'), source);
+    writeFileSync(join(decoyDir, 'nested.txt'), source);
+    sgit('add', 'sub/nested.txt');
+    sgit('-c', 'user.name=Test', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'nested');
+    const scommit = sgit('rev-parse', 'HEAD');
+    const r = fixture();
+    r.commit = scommit;
+    r.sources = [{ path: 'sub/nested.txt', sha256: sha(source) }];
+    r.fixtures = [];
+    const attested = attest(r);
+    const sopts = {
+      root: symRepo, repository, commit: scommit,
+      policy: { format: 'p2p-offramp/research-trust/v1', repository, commit: scommit, requireSigner: true, trustedSigners: [{ id: 'rfc8032-public-test-key', publicKeyPem }] },
+    };
+    assert.equal(admitReceipt(canonicalize(attested), sopts).result, 'PASS');
+    rmSync(join(symRepo, 'sub'), { recursive: true, force: true });
+    symlinkSync(decoyDir, join(symRepo, 'sub'));
+    assert.throws(() => admitReceipt(canonicalize(attested), sopts), { message: 'EVIDENCE_SOURCE_MISMATCH' });
+  } finally {
+    rmSync(symRepo, { recursive: true, force: true });
+    rmSync(decoyDir, { recursive: true, force: true });
+  }
+
+  // 3. Case-insensitive .GIT and trailing-dot source paths must be rejected at schema/semantics layer.
+  for (const badPath of ['.GIT/config', 'sub/.Git/HEAD', 'fixture.txt.']) {
+    const r = fixture();
+    r.sources[0].path = badPath;
+    r.fixtures = [];
+    reject(attest(r), 'EVIDENCE_SCHEMA');
+  }
+});
+
+test('hardening: policy rejects Proxy/getters and non-canonical Ed25519 SPKI PEM; CLI rejects symlinked files, non-canonical policy, revoked/malformed argv and duplicate secret-env', async () => {
+  const { main } = await import('../research/receipts/cli.mjs');
+
+  // Policy Proxy/getter/non-canonical base64 checks.
+  const basePolicy = options().policy;
+  reject(attest(fixture()), 'EVIDENCE_POLICY', { policy: new Proxy(basePolicy, {}) });
+  let policyGetterHits = 0;
+  const getterSigner = { id: 'rfc8032-public-test-key' };
+  Object.defineProperty(getterSigner, 'publicKeyPem', { enumerable: true, get() { policyGetterHits++; return publicKeyPem; } });
+  reject(attest(fixture()), 'EVIDENCE_POLICY', { policy: { ...basePolicy, trustedSigners: [getterSigner] } });
+  assert.equal(policyGetterHits, 0);
+
+  // Non-canonical base64 padding (last base64 char of 44-byte SPKI has non-zero unused bits: 'o=' -> 'p=').
+  const nonCanonicalPem = publicKeyPem.replace('URo=', 'URp=');
+  reject(attest(fixture()), 'EVIDENCE_POLICY', {
+    policy: { ...basePolicy, trustedSigners: [{ id: 'rfc8032-public-test-key', publicKeyPem: nonCanonicalPem }] },
+  });
+
+  // CLI symlink rejection for --receipt and --policy, non-canonical --policy error code, plus duplicate --secret-env and revoked/malformed argv.
+  const cli = fileURLToPath(new URL('../research/receipts/cli.mjs', import.meta.url));
+  const realReceipt = join(root, 'real-receipt.json');
+  const symReceipt = join(root, 'sym-receipt.json');
+  const realPolicy = join(root, 'real-policy.json');
+  const symPolicy = join(root, 'sym-policy.json');
+  const prettyPolicy = join(root, 'pretty-policy.json');
+  const signed = attest(fixture());
+  writeFileSync(realReceipt, canonicalize(signed));
+  writeFileSync(realPolicy, canonicalize(basePolicy));
+  writeFileSync(prettyPolicy, JSON.stringify(basePolicy, null, 2));
+  symlinkSync(realReceipt, symReceipt);
+  symlinkSync(realPolicy, symPolicy);
+  try {
+    // Valid signed verification via CLI with --policy and --secret-env passes.
+    const okRun = spawnSync(process.execPath, [cli, 'verify', '--receipt', realReceipt, '--policy', realPolicy,
+      '--root', root, '--repository', repository, '--commit', commit, '--secret-env', 'TEST_SYNTHETIC_SECRET'], {
+      env: { ...process.env, TEST_SYNTHETIC_SECRET: 'SYNTHETIC_ENV_ONLY_VALUE' },
+      encoding: 'utf8',
+    });
+    assert.equal(okRun.status, 0, okRun.stderr);
+    assert.equal(JSON.parse(okRun.stdout).admission, 'TRUSTED_ATTESTATION');
+
+    // Symlinked receipt fails closed with exact EVIDENCE_SCHEMA.
+    const symReceiptRun = spawnSync(process.execPath, [cli, 'verify', '--receipt', symReceipt, '--policy', realPolicy,
+      '--root', root, '--repository', repository, '--commit', commit], { encoding: 'utf8' });
+    assert.equal(symReceiptRun.status, 1);
+    assert.equal(symReceiptRun.stdout, '');
+    assert.equal(symReceiptRun.stderr.trim(), 'EVIDENCE_SCHEMA');
+
+    // Symlinked policy fails closed with exact EVIDENCE_POLICY.
+    const symPolicyRun = spawnSync(process.execPath, [cli, 'verify', '--receipt', realReceipt, '--policy', symPolicy,
+      '--root', root, '--repository', repository, '--commit', commit], { encoding: 'utf8' });
+    assert.equal(symPolicyRun.status, 1);
+    assert.equal(symPolicyRun.stdout, '');
+    assert.equal(symPolicyRun.stderr.trim(), 'EVIDENCE_POLICY');
+
+    // L-2: Non-canonical --policy fails closed with exact EVIDENCE_POLICY (not EVIDENCE_SCHEMA).
+    const prettyPolicyRun = spawnSync(process.execPath, [cli, 'verify', '--receipt', realReceipt, '--policy', prettyPolicy,
+      '--root', root, '--repository', repository, '--commit', commit], { encoding: 'utf8' });
+    assert.equal(prettyPolicyRun.status, 1);
+    assert.equal(prettyPolicyRun.stdout, '');
+    assert.equal(prettyPolicyRun.stderr.trim(), 'EVIDENCE_POLICY');
+
+    // Duplicate --secret-env fails closed with EVIDENCE_SECRET_CONFIGURATION.
+    const dupEnvRun = spawnSync(process.execPath, [cli, 'verify', '--receipt', realReceipt, '--policy', realPolicy,
+      '--root', root, '--repository', repository, '--commit', commit, '--secret-env', 'TEST_SYNTHETIC_SECRET,TEST_SYNTHETIC_SECRET'], {
+      env: { ...process.env, TEST_SYNTHETIC_SECRET: 'SYNTHETIC_ENV_ONLY_VALUE' },
+      encoding: 'utf8',
+    });
+    assert.equal(dupEnvRun.status, 1);
+    assert.equal(dupEnvRun.stderr.trim(), 'EVIDENCE_SECRET_CONFIGURATION');
+  } finally {
+    rmSync(symReceipt, { force: true });
+    rmSync(symPolicy, { force: true });
+    rmSync(realReceipt, { force: true });
+    rmSync(realPolicy, { force: true });
+    rmSync(prettyPolicy, { force: true });
+  }
+
+  // Programmatic non-array, non-string, and revoked-proxy argv emit exact EVIDENCE_ARGUMENTS without crashing.
+  const captured = [];
+  const origWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = chunk => { captured.push(String(chunk)); return true; };
+  try {
+    const revokedArgv = Proxy.revocable(['verify'], {});
+    revokedArgv.revoke();
+    assert.equal(main(null), 1);
+    assert.equal(main(['verify', '--receipt', 123]), 1);
+    assert.equal(main(revokedArgv.proxy), 1);
+  } finally {
+    process.stderr.write = origWrite;
+  }
+  assert.deepEqual(captured, ['EVIDENCE_ARGUMENTS\n', 'EVIDENCE_ARGUMENTS\n', 'EVIDENCE_ARGUMENTS\n']);
+});
+
