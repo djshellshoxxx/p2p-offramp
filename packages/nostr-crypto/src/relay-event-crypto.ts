@@ -75,7 +75,7 @@ function isStrictLowerHex64(input: unknown): input is string {
   return true;
 }
 
-function copyStrictBytes32(input: unknown): Uint8Array<ArrayBuffer> {
+function copyStrictBytes(input: unknown, expectedLength: number): Uint8Array<ArrayBuffer> {
   if (!arrayBufferIsView(input)) return fail();
   try {
     if (reflectApply(typedArrayTagGet, input, []) !== 'Uint8Array') return fail();
@@ -87,9 +87,9 @@ function copyStrictBytes32(input: unknown): Uint8Array<ArrayBuffer> {
     reflectApply(typedArrayAt, typed, [0]);
     const byteOffset = reflectApply(typedArrayByteOffsetGet, typed, []);
     const byteLength = reflectApply(typedArrayByteLengthGet, typed, []);
-    if (byteLength !== 32) return fail();
-    const view = new NativeUint8Array(buffer as ArrayBuffer, byteOffset, 32);
-    const copy = new NativeUint8Array(32);
+    if (byteLength !== expectedLength) return fail();
+    const view = new NativeUint8Array(buffer as ArrayBuffer, byteOffset, expectedLength);
+    const copy = new NativeUint8Array(expectedLength);
     reflectApply(typedArraySet, copy, [view, 0]);
     return copy;
   } catch {
@@ -155,15 +155,28 @@ function snapshotEventLimits(input: unknown): Readonly<EventLimits> {
       }
     }
 
-    return allowedKinds === undefined
-      ? objectFreeze({ maxContentBytes, maxTags, maxTagItems, maxTagItemBytes, maxJsonBytes })
-      : objectFreeze({ maxContentBytes, maxTags, maxTagItems, maxTagItemBytes, maxJsonBytes, allowedKinds });
-  } catch (error) {
-    return fail(nostrCryptoErrorCode(error) ?? 'INVALID_INPUT');
+    // Frozen null-prototype object satisfies exactOptionalPropertyTypes and blocks Object.prototype.allowedKinds pollution.
+    const out = objectCreate(null) as {
+      maxContentBytes: number;
+      maxTags: number;
+      maxTagItems: number;
+      maxTagItemBytes: number;
+      maxJsonBytes: number;
+      allowedKinds?: readonly number[];
+    };
+    out.maxContentBytes = maxContentBytes;
+    out.maxTags = maxTags;
+    out.maxTagItems = maxTagItems;
+    out.maxTagItemBytes = maxTagItemBytes;
+    out.maxJsonBytes = maxJsonBytes;
+    if (allowedKinds !== undefined) out.allowedKinds = allowedKinds;
+    return objectFreeze(out);
+  } catch {
+    return fail();
   }
 }
 
-function snapshotProvider(provider: unknown): NostrMessagingProvider {
+function snapshotProvider(provider: unknown, isDisposed: () => boolean): NostrMessagingProvider {
   let publicKeyFn: unknown;
   let signSchnorrFn: unknown;
   let verifySchnorrFn: unknown;
@@ -186,17 +199,31 @@ function snapshotProvider(provider: unknown): NostrMessagingProvider {
     id: 'local-noble-secp256k1' as NostrMessagingProvider['id'],
     async generate() { return fail('UNSUPPORTED_PROVIDER'); },
     async publicKey(secretKey: Uint8Array): Promise<string> {
-      const copy = copyStrictBytes32(secretKey);
-      try { return await reflectApply(boundPublicKey, target, [copy]); }
-      finally { safeZero(copy); }
+      if (isDisposed()) return fail('UNAUTHORIZED');
+      const copy = copyStrictBytes(secretKey, 32);
+      try {
+        const pub = await reflectApply(boundPublicKey, target, [copy]);
+        if (isDisposed()) return fail('UNAUTHORIZED');
+        return pub;
+      } finally { safeZero(copy); }
     },
     async signSchnorr(message: Uint8Array, secretKey: Uint8Array): Promise<Uint8Array> {
-      const copy = copyStrictBytes32(secretKey);
-      try { return await reflectApply(boundSignSchnorr, target, [message, copy]); }
-      finally { safeZero(copy); }
+      if (isDisposed()) return fail('UNAUTHORIZED');
+      const msgCopy = copyStrictBytes(message, 32);
+      const copy = copyStrictBytes(secretKey, 32);
+      let rawSig: unknown;
+      try { rawSig = await reflectApply(boundSignSchnorr, target, [msgCopy, copy]); }
+      finally { safeZero(copy); safeZero(msgCopy); }
+      if (isDisposed()) return fail('UNAUTHORIZED');
+      return copyStrictBytes(rawSig, 64);
     },
     async verifySchnorr(signature: Uint8Array, message: Uint8Array, publicKey: Uint8Array): Promise<boolean> {
-      return await reflectApply(boundVerifySchnorr, target, [signature, message, publicKey]);
+      if (isDisposed()) return fail('UNAUTHORIZED');
+      try {
+        return (await reflectApply(boundVerifySchnorr, target, [signature, message, publicKey])) === true;
+      } catch {
+        return false;
+      }
     },
     async conversationKey() { return fail('UNSUPPORTED_PROVIDER'); },
   });
@@ -212,9 +239,10 @@ export interface RelayEventCrypto {
 }
 
 export async function createRelayEventCrypto(provider: NostrMessagingProvider, secretKey: Uint8Array, limits: EventLimits = DEFAULT_EVENT_LIMITS): Promise<RelayEventCrypto> {
-  const boundProvider = snapshotProvider(provider);
+  let disposed = false;
+  const boundProvider = snapshotProvider(provider, () => disposed);
   const frozenLimits = snapshotEventLimits(limits);
-  const key = copyStrictBytes32(secretKey);
+  const key = copyStrictBytes(secretKey, 32);
   if (reflectApply(secpIsValidSecretKey, secpUtils, [key]) !== true) {
     safeZero(key);
     return fail();
@@ -230,7 +258,6 @@ export async function createRelayEventCrypto(provider: NostrMessagingProvider, s
     safeZero(key);
     return fail('INTEGRITY_FAILURE');
   }
-  let disposed = false;
   return objectFreeze({
     pubkey,
     verifyEvent(event: unknown): boolean {

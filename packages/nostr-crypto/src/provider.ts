@@ -74,12 +74,16 @@ function isStrictLowerHex64(input: unknown): input is string {
 
 function randomBytes32(): Uint8Array<ArrayBuffer> {
   if (!nativeCrypto || !cryptoGetRandomValues) return fail('UNSUPPORTED_PROVIDER');
+  const buf = new NativeUint8Array(32);
   try {
-    const buf = new NativeUint8Array(32);
     const filled = reflectApply(cryptoGetRandomValues, nativeCrypto, [buf]);
-    if (filled !== buf) return fail('UNSUPPORTED_PROVIDER');
+    if (filled !== buf) {
+      safeZero(buf);
+      return fail('UNSUPPORTED_PROVIDER');
+    }
     return buf;
   } catch {
+    safeZero(buf);
     return fail('UNSUPPORTED_PROVIDER');
   }
 }

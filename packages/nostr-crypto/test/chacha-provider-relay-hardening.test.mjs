@@ -85,6 +85,8 @@ test('chacha20 rejects SharedArrayBuffer, detached, OOB resizable buffers, lying
 
   assert.throws(() => chacha20(new LyingUint8Array(0, 32), nonce, data), code('INVALID_INPUT'));
   assert.throws(() => chacha20(key, new LyingUint8Array(0, 12), data), code('INVALID_INPUT'));
+  // Lying subclass under-reporting data.byteLength (actual 65B, reported 1B) must still trigger LIMIT_EXCEEDED at 0xfffffffe
+  assert.throws(() => chacha20(key, nonce, new LyingUint8Array(65, 1), 0xffff_fffe), code('LIMIT_EXCEEDED'));
   assert.throws(() => chacha20(new Int8Array(32), nonce, data), code('INVALID_INPUT'));
   assert.throws(() => chacha20(new DataView(new ArrayBuffer(32)), nonce, data), code('INVALID_INPUT'));
 
@@ -151,8 +153,26 @@ test('provider rejects SharedArrayBuffer, detached, OOB resizable buffers, lying
   const sig = await provider.signSchnorr(msg, secret);
   assert.equal(await provider.verifySchnorr(sig, msg, pubBytes), true);
 
+  // Populate SAB views with genuine valid bytes (non-tautological: base provider would accept all of these!)
+  const makeSabCopy = bytes => {
+    const view = new Uint8Array(new SharedArrayBuffer(bytes.byteLength));
+    view.set(bytes);
+    return view;
+  };
+  const sabSecret = makeSabCopy(secret);
+  const sabMsg = makeSabCopy(msg);
+  const sabPub = makeSabCopy(pubBytes);
+  const sabSig = makeSabCopy(sig);
+
+  await assert.rejects(provider.publicKey(sabSecret), e => e?.name === 'IdentityError' && e.code === 'INVALID_IDENTITY');
+  await assert.rejects(provider.signSchnorr(sabMsg, secret), code('INVALID_INPUT'));
+  await assert.rejects(provider.signSchnorr(msg, sabSecret), code('INVALID_INPUT'));
+  await assert.rejects(provider.conversationKey(sabSecret, pubHex), code('INVALID_INPUT'));
+  assert.equal(await provider.verifySchnorr(sabSig, msg, pubBytes), false);
+  assert.equal(await provider.verifySchnorr(sig, sabMsg, pubBytes), false);
+  assert.equal(await provider.verifySchnorr(sig, msg, sabPub), false);
+
   const bad32 = [
-    new Uint8Array(new SharedArrayBuffer(32)),
     makeDetached(32),
     makeOobResizable(32),
     new LyingUint8Array(0, 32),
@@ -160,7 +180,6 @@ test('provider rejects SharedArrayBuffer, detached, OOB resizable buffers, lying
     new DataView(new ArrayBuffer(32)),
   ];
   const bad64 = [
-    new Uint8Array(new SharedArrayBuffer(64)),
     makeDetached(64),
     makeOobResizable(64),
     new LyingUint8Array(0, 64),
@@ -209,22 +228,28 @@ test('provider resists Object.freeze, ArrayBuffer.isView, String.prototype.charC
     const origFreeze = Object.freeze;
     const origIsView = ArrayBuffer.isView;
     const origCharCodeAt = String.prototype.charCodeAt;
+    const origRegExpTest = RegExp.prototype.test;
     const origCrypto = globalThis.crypto;
     const origGrv = origCrypto.getRandomValues;
     const cryptoDesc = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
     const grvDesc = Object.getOwnPropertyDescriptor(origCrypto, 'getRandomValues');
 
-    // Sabotage origCrypto.getRandomValues while providing a working globalThis.crypto wrapper for @noble/curves mulCTBlinded:
-    // proves provider.ts uses its captured cryptoGetRandomValues function directly on nativeCrypto.
+    // Sabotage origCrypto.getRandomValues AND reject 32-byte requests on globalThis.crypto (only allowing 16B @noble/curves mulCTBlinded):
+    // non-tautologically proves provider.ts's 32B aux randomness uses its captured cryptoGetRandomValues directly.
     Object.freeze = x => x;
-    ArrayBuffer.isView = () => true;
+    ArrayBuffer.isView = () => { throw new Error('tampered ArrayBuffer.isView'); };
     Object.defineProperty(origCrypto, 'getRandomValues', {
       value() { throw new Error('tampered origCrypto.getRandomValues'); },
       writable: true,
       configurable: true,
     });
     Object.defineProperty(globalThis, 'crypto', {
-      value: { getRandomValues(buf) { return origGrv.call(origCrypto, buf); } },
+      value: {
+        getRandomValues(buf) {
+          if (buf.byteLength === 32) throw new Error('32-byte aux must not hit globalThis.crypto');
+          return origGrv.call(origCrypto, buf);
+        },
+      },
       writable: true,
       configurable: true,
     });
@@ -236,18 +261,20 @@ test('provider resists Object.freeze, ArrayBuffer.isView, String.prototype.charC
       const sig = await provider.signSchnorr(msg, secret);
       assert.equal(sig.byteLength, 64);
       assert.equal(await provider.verifySchnorr(sig, msg, new Uint8Array(Buffer.from(pubHex, 'hex'))), true);
-      // Non-view objects must STILL be rejected despite ArrayBuffer.isView = () => true
+      // Non-view objects must STILL be rejected without crashing despite ArrayBuffer.isView throwing
       assert.equal(await provider.verifySchnorr({}, msg, new Uint8Array(Buffer.from(pubHex, 'hex'))), false);
       await assert.rejects(provider.signSchnorr({}, secret), e => e?.name === 'NostrCryptoError' && e.code === 'INVALID_INPUT');
       const ck = await provider.conversationKey(secret, pubHex);
       assert.equal(ck.byteLength, 32);
-      // Uppercase hex must STILL be refused even when String.prototype.charCodeAt is tampered to always return 'a'
+      // Uppercase hex must STILL be refused even when BOTH String.prototype.charCodeAt AND RegExp.prototype.test are tampered
       String.prototype.charCodeAt = () => 97;
+      RegExp.prototype.test = () => true;
       await assert.rejects(provider.conversationKey(secret, pubHex.toUpperCase()), e => e?.name === 'NostrCryptoError' && e.code === 'INVALID_INPUT');
     } finally {
       Object.freeze = origFreeze;
       ArrayBuffer.isView = origIsView;
       String.prototype.charCodeAt = origCharCodeAt;
+      RegExp.prototype.test = origRegExpTest;
       if (grvDesc) Object.defineProperty(origCrypto, 'getRandomValues', grvDesc);
       else delete origCrypto.getRandomValues;
       if (cryptoDesc) Object.defineProperty(globalThis, 'crypto', cryptoDesc);
@@ -288,14 +315,16 @@ test('createRelayEventCrypto validates provider/secretKey/pubkey/limits, blocks 
     await assert.rejects(createRelayEventCrypto(badProvider, secret), code('UNSUPPORTED_PROVIDER'));
   }
 
-  // 2. Hostile or invalid secretKey (SAB, detached, OOB, lying subclass, all-zero, >= n) rejected BEFORE calling provider.publicKey
+  // 2. Hostile or invalid secretKey (valid-bytes SAB, detached, OOB, lying subclass, all-zero, >= n) rejected BEFORE calling provider.publicKey
   let pkCalls = 0;
   const spyProvider = Object.freeze({
     ...base,
     async publicKey(k) { pkCalls++; return base.publicKey(k); },
   });
+  const sabValidSecret = new Uint8Array(new SharedArrayBuffer(32));
+  sabValidSecret.set(secret);
   for (const badKey of [
-    new Uint8Array(new SharedArrayBuffer(32)),
+    sabValidSecret,
     makeDetached(32),
     makeOobResizable(32),
     new LyingUint8Array(0, 32),
@@ -378,12 +407,15 @@ test('createRelayEventCrypto validates provider/secretKey/pubkey/limits, blocks 
   await assert.rejects(snapCrypto.signEvent({ ...template, kind: 1, content: 'hi' }), code('INVALID_INPUT'));
   snapCrypto.dispose();
 
-  // 7. In-flight signEvent whose provider rejects or detaches buffer AFTER dispose() still fails UNAUTHORIZED cleanly
+  // 7. In-flight signEvent whose provider rejects and detaches buffer AFTER signSchnorr starts and dispose() runs still fails UNAUTHORIZED cleanly
   let rejectSign;
+  let markSignStarted;
+  const signStarted = new Promise(resolve => { markSignStarted = resolve; });
   const gate = new Promise((_, reject) => { rejectSign = reject; });
   const slowRejecting = Object.freeze({
     ...base,
     async signSchnorr(_msg, k) {
+      markSignStarted();
       structuredClone(k.buffer, { transfer: [k.buffer] });
       await gate;
       return new Uint8Array(64);
@@ -391,6 +423,7 @@ test('createRelayEventCrypto validates provider/secretKey/pubkey/limits, blocks 
   });
   const slowCrypto = await createRelayEventCrypto(slowRejecting, secret);
   const inflight = slowCrypto.signEvent(template);
+  await signStarted;
   slowCrypto.dispose();
   rejectSign(new Error('provider exploded'));
   await assert.rejects(inflight, code('UNAUTHORIZED'));
@@ -456,5 +489,127 @@ test('createRelayEventCrypto resists Uint8Array.prototype.{slice,fill}, Number.p
 
     assert.equal(crypto.verifyEvent(ev), true);
     await assert.rejects(crypto.signEvent(template), e => e?.name === 'NostrCryptoError' && e.code === 'UNAUTHORIZED');
+  `);
+});
+
+test('audit remediation (HIGH-1, MEDIUM-1..4): relay-event-crypto enforces strict boolean verifySchnorr, halts post-dispose dispatch, blocks Proxy error-code forgery, isolates allowedKinds, and snapshots 64B signatures', async () => {
+  const { NostrCryptoError } = await import('../src/bytes.ts');
+  const base = createLocalNobleNostrProvider();
+  const secret = hexBytes(SECRET_HEX);
+  const otherSecret = hexBytes(OTHER_HEX);
+
+  // HIGH-1: truthy non-boolean verifySchnorr return values must NEVER pass self-verification
+  for (const truthy of ['false', 1, { ok: false }, []]) {
+    const badVerify = Object.freeze({
+      ...base,
+      async signSchnorr(msg) { return base.signSchnorr(msg, otherSecret); },
+      async verifySchnorr() { return truthy; },
+    });
+    const c = await createRelayEventCrypto(badVerify, secret);
+    await assert.rejects(c.signEvent(template), code('INTEGRITY_FAILURE'));
+    c.dispose();
+  }
+
+  // MEDIUM-1: synchronous dispose() before publicKey resolves must prevent signSchnorr from ever being invoked
+  let signCalledAfterDispose = false;
+  let disposedFlag = false;
+  const spy = Object.freeze({
+    ...base,
+    async signSchnorr(msg, k) {
+      if (disposedFlag) signCalledAfterDispose = true;
+      return base.signSchnorr(msg, k);
+    },
+  });
+  const c1 = await createRelayEventCrypto(spy, secret);
+  const pending = c1.signEvent(template);
+  c1.dispose();
+  disposedFlag = true;
+  await assert.rejects(pending, code('UNAUTHORIZED'));
+  assert.equal(signCalledAfterDispose, false, 'provider.signSchnorr must not be called after dispose()');
+
+  // MEDIUM-2: hostile Proxy limits / allowedKinds cannot forge NostrCryptoError codes
+  const hostileLimits = new Proxy({}, { ownKeys() { throw new NostrCryptoError('UNAUTHORIZED'); } });
+  await assert.rejects(createRelayEventCrypto(base, secret, hostileLimits), code('INVALID_INPUT'));
+  const hostileKinds = new Proxy([], { ownKeys() { throw new NostrCryptoError('INTEGRITY_FAILURE'); } });
+  await assert.rejects(createRelayEventCrypto(base, secret, { ...DEFAULT_EVENT_LIMITS, allowedKinds: hostileKinds }), code('INVALID_INPUT'));
+
+  // MEDIUM-3: Object.prototype.allowedKinds pollution must not affect default-limits RelayEventCrypto instances
+  const c3 = await createRelayEventCrypto(base, secret);
+  const ev3 = await c3.signEvent(template);
+  assert.equal(c3.verifyEvent(ev3), true);
+  Object.defineProperty(Object.prototype, 'allowedKinds', { value: [1], writable: true, configurable: true });
+  try {
+    assert.equal(c3.verifyEvent(ev3), true);
+    const ev3b = await c3.signEvent(template);
+    assert.equal(c3.verifyEvent(ev3b), true);
+  } finally {
+    delete Object.prototype.allowedKinds;
+    c3.dispose();
+  }
+
+  // MEDIUM-4: provider.signSchnorr returning SAB-backed Uint8Array or plain Array must be rejected
+  const sabSigProvider = Object.freeze({
+    ...base,
+    async signSchnorr(msg, k) {
+      const s = new Uint8Array(new SharedArrayBuffer(64));
+      s.set(await base.signSchnorr(msg, k));
+      return s;
+    },
+  });
+  const c4a = await createRelayEventCrypto(sabSigProvider, secret);
+  await assert.rejects(c4a.signEvent(template), code('INVALID_INPUT'));
+  c4a.dispose();
+
+  const arraySigProvider = Object.freeze({
+    ...base,
+    async signSchnorr(msg, k) {
+      return Array.from(await base.signSchnorr(msg, k));
+    },
+  });
+  const c4b = await createRelayEventCrypto(arraySigProvider, secret);
+  await assert.rejects(c4b.signEvent(template), code('INVALID_INPUT'));
+  c4b.dispose();
+});
+
+test('audit remediation (LOW-1): provider.ts zeroes aux buffer if crypto.getRandomValues writes partial bytes and throws or returns another object', () => {
+  runSubprocess(`
+    import assert from 'node:assert/strict';
+    const origCrypto = globalThis.crypto;
+    const origGrv = origCrypto.getRandomValues;
+    const cryptoDesc = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+    let mode = 'throw';
+    let capturedBuf;
+    Object.defineProperty(globalThis, 'crypto', {
+      value: {
+        getRandomValues(buf) {
+          if (buf.byteLength !== 32) return origGrv.call(origCrypto, buf);
+          buf.fill(0xab);
+          capturedBuf = buf;
+          if (mode === 'throw') throw new Error('rng fail');
+          return new Uint8Array(32);
+        },
+      },
+      writable: true,
+      configurable: true,
+    });
+    try {
+      const { createLocalNobleNostrProvider } = await import(${JSON.stringify(PROVIDER_URL)});
+      const provider = createLocalNobleNostrProvider();
+      const secret = new Uint8Array(Buffer.from(${JSON.stringify(SECRET_HEX)}, 'hex'));
+      const msg = new Uint8Array(32).fill(0x77);
+
+      mode = 'throw';
+      await assert.rejects(provider.signSchnorr(msg, secret), e => e?.name === 'NostrCryptoError' && e.code === 'UNSUPPORTED_PROVIDER');
+      assert.ok(capturedBuf instanceof Uint8Array);
+      assert.equal(capturedBuf.every(b => b === 0), true, 'aux buffer must be wiped when getRandomValues throws');
+
+      mode = 'wrong-return';
+      capturedBuf = undefined;
+      await assert.rejects(provider.signSchnorr(msg, secret), e => e?.name === 'NostrCryptoError' && e.code === 'UNSUPPORTED_PROVIDER');
+      assert.ok(capturedBuf instanceof Uint8Array);
+      assert.equal(capturedBuf.every(b => b === 0), true, 'aux buffer must be wiped when getRandomValues returns a different object');
+    } finally {
+      if (cryptoDesc) Object.defineProperty(globalThis, 'crypto', cryptoDesc);
+    }
   `);
 });
