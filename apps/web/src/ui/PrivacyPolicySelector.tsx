@@ -5,6 +5,7 @@ import type { AppTransportChannel } from '../../../../packages/schemas/index.ts'
 const arrayIsArray = Array.isArray;
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
+const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const objectHasOwn = Object.hasOwn;
 
 function makePlainDesc(value: unknown): PropertyDescriptor {
@@ -14,6 +15,15 @@ function makePlainDesc(value: unknown): PropertyDescriptor {
   desc.enumerable = true;
   desc.configurable = true;
   return desc as PropertyDescriptor;
+}
+
+function readOwnData(target: object, key: PropertyKey): unknown {
+  try {
+    const desc = objectGetOwnPropertyDescriptor(target, key);
+    return desc && objectHasOwn(desc, 'value') ? desc.value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** The caller supplies its ordinary locale catalog. No user content becomes markup or transport authority. */
@@ -53,17 +63,17 @@ export function PrivacyPolicySelector({ services, scope, messages: m }: {
     state.error === 'CONFLICT' || state.error === 'CANCELLED' ? m.policyChanged : m.policyUnavailable;
 
   const channelItems: ReactElement[] = [];
-  if (selected && arrayIsArray(selected.brokeredChannels)) {
+  const labelMap = m.channelLabels;
+  if (selected && labelMap && typeof labelMap === 'object' && arrayIsArray(selected.brokeredChannels)) {
     const channels = selected.brokeredChannels;
     let outIdx = 0;
     for (let i = 0; i < channels.length; i++) {
-      if (!objectHasOwn(channels, i)) continue;
-      const channel: unknown = channels[i];
-      if (typeof channel !== 'string' || !objectHasOwn(m.channelLabels, channel)) continue;
+      const channel = readOwnData(channels, i);
+      if (typeof channel !== 'string' || !objectHasOwn(labelMap, channel)) continue;
       objectDefineProperty(
         channelItems,
         outIdx++,
-        makePlainDesc(<li key={channel}>{m.channelLabels[channel as AppTransportChannel]}</li>),
+        makePlainDesc(<li key={channel}>{labelMap[channel as AppTransportChannel]}</li>),
       );
     }
   }

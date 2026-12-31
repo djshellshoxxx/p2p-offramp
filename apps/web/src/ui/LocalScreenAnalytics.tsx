@@ -16,11 +16,13 @@ const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const objectGetPrototypeOf = Object.getPrototypeOf;
 const objectHasOwn = Object.hasOwn;
 const objectPrototype = Object.prototype;
+const symbolIterator = Symbol.iterator;
 const MAX_PROTO_DEPTH = 32;
 
 const NativeDocument = typeof document === 'object' && document !== null ? document : null;
 const hasBrowserWindow = typeof Window === 'function';
 const documentProto = typeof Document === 'function' ? Document.prototype : null;
+const nativeDocProto = NativeDocument ? objectGetPrototypeOf(NativeDocument) : documentProto;
 const elementProto = typeof Element === 'function' ? Element.prototype : null;
 const htmlElementProto = typeof HTMLElement === 'function' ? HTMLElement.prototype : null;
 const htmlAnchorProto = typeof HTMLAnchorElement === 'function' ? HTMLAnchorElement.prototype : null;
@@ -34,6 +36,20 @@ function captureGetterOnChain(start: object | null, prop: string): ((this: objec
     if (desc !== undefined) {
       return objectHasOwn(desc, 'get') && typeof desc.get === 'function'
         ? (desc.get as (this: object) => unknown)
+        : null;
+    }
+    cursor = objectGetPrototypeOf(cursor);
+  }
+  return null;
+}
+
+function captureSetterOnChain(start: object | null, prop: string): ((this: object, value: unknown) => void) | null {
+  let cursor = start;
+  for (let depth = 0; depth < MAX_PROTO_DEPTH && cursor !== null && cursor !== objectPrototype; depth++) {
+    const desc = objectGetOwnPropertyDescriptor(cursor, prop);
+    if (desc !== undefined) {
+      return objectHasOwn(desc, 'set') && typeof desc.set === 'function'
+        ? (desc.set as (this: object, value: unknown) => void)
         : null;
     }
     cursor = objectGetPrototypeOf(cursor);
@@ -67,11 +83,14 @@ function isOnProtoChain(target: object, proto: object | null): boolean {
 
 const nativeCreateObjectURL = captureMethodOnChain(urlOwner, 'createObjectURL') as ((this: object, obj: Blob) => string) | null;
 const nativeRevokeObjectURL = captureMethodOnChain(urlOwner, 'revokeObjectURL') as ((this: object, url: string) => void) | null;
-const docCreateElement = captureMethodOnChain(documentProto, 'createElement');
-const docBodyGet = captureGetterOnChain(documentProto, 'body');
+const docCreateElement = captureMethodOnChain(nativeDocProto, 'createElement') ?? captureMethodOnChain(documentProto, 'createElement');
+const docBodyGet = captureGetterOnChain(nativeDocProto, 'body') ?? captureGetterOnChain(documentProto, 'body');
 const elementAppend = captureMethodOnChain(elementProto, 'append');
 const anchorClick = captureMethodOnChain(htmlElementProto, 'click') ?? captureMethodOnChain(htmlAnchorProto, 'click');
 const anchorRemove = captureMethodOnChain(elementProto, 'remove') ?? captureMethodOnChain(htmlAnchorProto, 'remove');
+const anchorHrefSet = captureSetterOnChain(htmlAnchorProto, 'href');
+const anchorDownloadSet = captureSetterOnChain(htmlAnchorProto, 'download');
+const anchorRelSet = captureSetterOnChain(htmlAnchorProto, 'rel');
 
 function makePlainDesc(value: unknown): PropertyDescriptor {
   const desc = objectCreate(null) as { value: unknown; writable: boolean; enumerable: boolean; configurable: boolean };
@@ -80,6 +99,40 @@ function makePlainDesc(value: unknown): PropertyDescriptor {
   desc.enumerable = true;
   desc.configurable = true;
   return desc as PropertyDescriptor;
+}
+
+function makeSingleBlobParts(part: BlobPart): BlobPart[] {
+  const parts = objectCreate(null) as Record<PropertyKey, unknown>;
+  parts[0] = part;
+  parts.length = 1;
+  parts[symbolIterator] = function () {
+    let yielded = false;
+    const iter = objectCreate(null) as { next: () => { value: unknown; done: boolean } };
+    iter.next = function () {
+      const res = objectCreate(null) as { value: unknown; done: boolean };
+      if (!yielded) {
+        yielded = true;
+        res.value = part;
+        res.done = false;
+      } else {
+        res.value = undefined;
+        res.done = true;
+      }
+      return res;
+    };
+    return iter;
+  };
+  return parts as unknown as BlobPart[];
+}
+
+function readOwnData(target: unknown, key: string): unknown {
+  if (!target || typeof target !== 'object') return undefined;
+  try {
+    const desc = objectGetOwnPropertyDescriptor(target, key);
+    return desc && objectHasOwn(desc, 'value') ? desc.value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function readChainProp(target: object, prop: string): unknown {
@@ -109,7 +162,7 @@ function readAmbientDocument(): object | null {
 }
 
 function createAnchor(doc: object): HTMLAnchorElement {
-  if (docCreateElement && (hasBrowserWindow || isOnProtoChain(doc, documentProto))) {
+  if (docCreateElement && (hasBrowserWindow || isOnProtoChain(doc, documentProto) || isOnProtoChain(doc, nativeDocProto))) {
     return fnCall(docCreateElement, doc, 'a') as HTMLAnchorElement;
   }
   if (hasBrowserWindow) throw new NativeError('FILE_EXPORT_UNAVAILABLE');
@@ -118,8 +171,22 @@ function createAnchor(doc: object): HTMLAnchorElement {
   return fnCall(fn as (this: object, tag: string) => unknown, doc, 'a') as HTMLAnchorElement;
 }
 
+function setAnchorProp(
+  anchor: HTMLAnchorElement,
+  prop: 'href' | 'download' | 'rel',
+  setter: ((this: object, value: unknown) => void) | null,
+  value: string,
+): void {
+  if (setter && (hasBrowserWindow || isOnProtoChain(anchor, htmlAnchorProto))) {
+    fnCall(setter, anchor, value);
+    return;
+  }
+  if (hasBrowserWindow) throw new NativeError('FILE_EXPORT_UNAVAILABLE');
+  objectDefineProperty(anchor, prop, makePlainDesc(value));
+}
+
 function appendToBodyIfPresent(doc: object, anchor: HTMLAnchorElement): void {
-  const body = docBodyGet && (hasBrowserWindow || isOnProtoChain(doc, documentProto))
+  const body = docBodyGet && (hasBrowserWindow || isOnProtoChain(doc, documentProto) || isOnProtoChain(doc, nativeDocProto))
     ? fnCall(docBodyGet, doc)
     : (!hasBrowserWindow ? readChainProp(doc, 'body') : null);
   if (!body || typeof body !== 'object') return;
@@ -172,27 +239,22 @@ const absent: ScreenCountSnapshot = objectFreeze({ enabled: false, retired: true
 const noSnapshot = () => absent, noSubscription = () => () => {};
 
 function safeCount(counts: unknown, category: ScreenCategory): number {
-  if (!counts || typeof counts !== 'object') return 0;
-  try {
-    const desc = objectGetOwnPropertyDescriptor(counts, category);
-    if (!desc || !objectHasOwn(desc, 'value')) return 0;
-    const value = desc.value;
-    return typeof value === 'number' && numberIsSafeInteger(value) && value >= 0 ? (value === 0 ? 0 : value) : 0;
-  } catch {
-    return 0;
-  }
+  const value = readOwnData(counts, category);
+  return typeof value === 'number' && numberIsSafeInteger(value) && value >= 0 ? (value === 0 ? 0 : value) : 0;
 }
 
 /** Settings receives user controls and fixed counters, never the App's committed-view observer. */
 export function LocalScreenAnalytics({ controller, messages: m }: { readonly controller: ScreenCountsController | null; readonly messages: LocalScreenAnalyticsMessages }) {
   const snapshot = useSyncExternalStore(controller?.subscribe ?? noSubscription, controller?.getSnapshot ?? noSnapshot, controller?.getSnapshot ?? noSnapshot);
+  const currentPreview = snapshot.preview;
   const [failedOwner, setFailedOwner] = useState<ScreenCountsController | null>(null);
   // Error feedback retains no export text or stale preview object after erasure.
-  useLayoutEffect(() => { setFailedOwner(null); }, [controller, snapshot.preview]);
+  useLayoutEffect(() => { setFailedOwner(null); }, [controller, currentPreview]);
   function download() {
-    if (!controller || !snapshot.preview) return;
-    const selected = snapshot.preview, text = controller.confirmExport(selected);
-    if (text === null) { setFailedOwner(controller); return; }
+    const selected = currentPreview;
+    if (!controller || !selected) return;
+    const text = controller.confirmExport(selected);
+    if (typeof text !== 'string') { setFailedOwner(controller); return; }
     let url: string | undefined, anchor: HTMLAnchorElement | undefined;
     try {
       if (!NativeBlob || !urlOwner || !nativeCreateObjectURL || !nativeRevokeObjectURL) {
@@ -202,11 +264,11 @@ export function LocalScreenAnalytics({ controller, messages: m }: { readonly con
       if (!doc) throw new NativeError('FILE_EXPORT_UNAVAILABLE');
       const blobOpts = objectCreate(null) as { type: string };
       blobOpts.type = 'application/json';
-      url = fnCall(nativeCreateObjectURL, urlOwner, new NativeBlob([text], blobOpts));
+      url = fnCall(nativeCreateObjectURL, urlOwner, new NativeBlob(makeSingleBlobParts(text), blobOpts));
       anchor = createAnchor(doc);
-      anchor.href = url;
-      anchor.download = 'p2p-offramp-screen-counts.json';
-      anchor.rel = 'noopener noreferrer';
+      setAnchorProp(anchor, 'href', anchorHrefSet, url);
+      setAnchorProp(anchor, 'download', anchorDownloadSet, 'p2p-offramp-screen-counts.json');
+      setAnchorProp(anchor, 'rel', anchorRelSet, 'noopener noreferrer');
       // Native file helpers can fail or synchronously trigger lifecycle changes.
       // Recheck the exact preview after them, immediately before the explicit download.
       if (controller.confirmExport(selected) !== text) { setFailedOwner(controller); return; }
@@ -226,13 +288,17 @@ export function LocalScreenAnalytics({ controller, messages: m }: { readonly con
   const rows: ReactElement[] = [];
   for (let i = 0; i < CAPTURED_CATEGORIES.length; i++) {
     const category = CAPTURED_CATEGORIES[i]!;
-    const label = objectHasOwn(m.categoryLabels, category) ? m.categoryLabels[category] : category;
+    const label = m.categoryLabels && typeof m.categoryLabels === 'object' && objectHasOwn(m.categoryLabels, category)
+      ? m.categoryLabels[category]
+      : category;
     objectDefineProperty(
       rows,
       i,
       makePlainDesc(<tr key={category}><th scope="row">{label}</th><td>{safeCount(snapshot.counts, category)}</td></tr>),
     );
   }
+  const previewTextRaw = readOwnData(currentPreview, 'text');
+  const previewText = typeof previewTextRaw === 'string' ? previewTextRaw : '';
   return <section className="plain-section" aria-labelledby="local-screen-counts-title">
     <h2 id="local-screen-counts-title">{m.title}</h2><p>{m.help}</p>
     <p role="status">{snapshot.retired ? m.unavailable : snapshot.enabled ? m.on : m.off}</p>
@@ -245,9 +311,9 @@ export function LocalScreenAnalytics({ controller, messages: m }: { readonly con
         <button id="local-screen-counts-clear" type="button" onClick={() => controller?.clear()}>{m.clear}</button>
         <button id="local-screen-counts-review" type="button" onClick={() => controller?.reviewExport()}>{m.reviewExport}</button>
       </> : <button id="local-screen-counts-opt-in" type="button" onClick={() => controller?.optIn()}>{m.optIn}</button>}</div>
-      {snapshot.preview ? <>
+      {currentPreview ? <>
         <label htmlFor="local-screen-counts-export">{m.previewTitle}</label>
-        <textarea id="local-screen-counts-export" className="diagnostics-export" dir="ltr" rows={10} readOnly value={snapshot.preview.text} spellCheck={false} />
+        <textarea id="local-screen-counts-export" className="diagnostics-export" dir="ltr" rows={10} readOnly value={previewText} spellCheck={false} />
         <button id="local-screen-counts-download" type="button" onClick={download}>{m.download}</button>
         {failedOwner === controller ? <p role="alert">{m.exportUnavailable}</p> : null}
       </> : null}
