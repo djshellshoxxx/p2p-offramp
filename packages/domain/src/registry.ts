@@ -76,8 +76,9 @@ export class RegistryService {
     } catch { return failure('INVALID_INPUT'); }
     let actual: string;
     try {
-      if (typeof this.#sha256 !== 'function') return failure('UNAVAILABLE');
-      const digestBuf = await this.#sha256(copy);
+      const sha256 = this.#sha256;
+      if (typeof sha256 !== 'function') return failure('UNAVAILABLE');
+      const digestBuf = await reflectApply(sha256, undefined, [copy]);
       const digestLen = reflectApply(arrayBufferByteLengthGet, digestBuf, []) as number;
       if (digestLen !== 32) return failure('UNAVAILABLE');
       const digestBytes = new NativeUint8Array(digestBuf, 0, 32);
@@ -105,7 +106,7 @@ export class RegistryService {
     this.#registry = registry; this.#digest = actual;
     return objectFreeze({ ok: true, value: registry });
   }
-  network(id: string): NetworkV1 | null {
+  #network(id: string): NetworkV1 | null {
     if (typeof id !== 'string' || !this.#registry) return null;
     const nets = this.#registry.networks;
     for (let i = 0; i < nets.length; i++) {
@@ -114,9 +115,12 @@ export class RegistryService {
     }
     return null;
   }
+  network(id: string): NetworkV1 | null {
+    return this.#network(id);
+  }
   deployment(networkId: string, deploymentId: string): DeploymentV1 | null {
     if (typeof deploymentId !== 'string') return null;
-    const net = this.network(networkId);
+    const net = this.#network(networkId);
     if (!net) return null;
     const deps = net.deployments;
     for (let i = 0; i < deps.length; i++) {

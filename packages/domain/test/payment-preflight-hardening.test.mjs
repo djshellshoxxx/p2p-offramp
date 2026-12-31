@@ -123,3 +123,46 @@ test('payment-preflight.ts defeats Array.some mismatch bypass, -0 timing clocks,
   assert.equal(validRes.value.remainingSeconds, '901');
   assert.equal(Object.isFrozen(validRes.value), true);
 });
+
+test('payment-preflight.ts defeats Object.prototype.value accessor smuggling, non-enumerable fields, and Array iterator tampering', () => {
+  // 1. Accessor smuggling via Object.prototype.value MUST be rejected without invoking getter
+  let getterHits = 0;
+  const smuggled = makeFixture();
+  Object.defineProperty(smuggled.observation.trade, 'seller', {
+    enumerable: true,
+    configurable: true,
+    get() { getterHits++; return '0x' + 'ff'.repeat(20); },
+  });
+  let smuggledRes = null;
+  withPatches([
+    [Object.prototype, 'value', { value: native.terms.seller, configurable: true, writable: true }],
+  ], () => {
+    smuggledRes = evaluatePaymentPreflightFixture(smuggled);
+  });
+  assert.equal(smuggledRes.ok, false);
+  assert.equal(smuggledRes.error.code, 'INVALID_INPUT');
+  assert.equal(getterHits, 0);
+
+  // 2. Non-enumerable expected field MUST be rejected
+  const nonEnum = makeFixture();
+  Object.defineProperty(nonEnum.expected, 'seller', {
+    value: native.terms.seller,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  const nonEnumRes = evaluatePaymentPreflightFixture(nonEnum);
+  assert.equal(nonEnumRes.ok, false);
+  assert.equal(nonEnumRes.error.code, 'INVALID_INPUT');
+
+  // 3. Array.prototype[Symbol.iterator] tampering MUST NOT break valid preflight evaluation
+  let iterRes = null;
+  withPatches([
+    [Array.prototype, Symbol.iterator, { value() { throw new Error('tampered iterator'); }, configurable: true, writable: true }],
+  ], () => {
+    iterRes = evaluatePaymentPreflightFixture(makeFixture());
+  });
+  assert.equal(iterRes.ok, true);
+  assert.equal(iterRes.value.decision, 'allow-guidance');
+});
+

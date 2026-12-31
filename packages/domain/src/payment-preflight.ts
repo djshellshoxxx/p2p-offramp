@@ -3,25 +3,35 @@
  * Expected hash/term consistency and acceptance signatures require separate verification.
  * No RPC/ABI decoder, registry approval, app export, wallet or submission capability exists here.
  */
-import { CoreSchemaError, intentData, parseTradeBinding, sameBinding, type TradeBinding, type CoreResult, type CoreErrorCode } from '../../schemas/index.ts';
+import { CoreSchemaError, type TradeBinding, type CoreResult, type CoreErrorCode } from '../../schemas/index.ts';
 import { DISPLAY_MAX_AGE_MS } from './authority.ts';
 import { createCoreError, createOperationId, normalizeError } from './errors.ts';
 
 export const PAYMENT_GUIDANCE_BUFFER_SECONDS = 900n;
 const NativeBigInt = BigInt;
 const bigIntToString = NativeBigInt.prototype.toString;
+const objectCreate = Object.create;
+const objectDefineProperty = Object.defineProperty;
 const objectFreeze = Object.freeze;
+const objectGetPrototypeOf = Object.getPrototypeOf;
+const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const objectHasOwn = Object.hasOwn;
 const objectIs = Object.is;
+const objectPrototype = Object.prototype;
+const arrayIsArray = Array.isArray;
 const numberIsFinite = Number.isFinite;
 const numberIsSafeInteger = Number.isSafeInteger;
 const numberMaxSafeInteger = Number.MAX_SAFE_INTEGER;
 const reflectApply = Reflect.apply;
+const reflectOwnKeys = Reflect.ownKeys;
 const stringCharCodeAt = String.prototype.charCodeAt;
 const stringFromCharCode = String.fromCharCode;
 
 const U64 = (1n << 64n) - 1n, U256 = (1n << 256n) - 1n;
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 const ROOT_FIELDS = objectFreeze(['expected', 'observation', 'timing'] as const);
+const BINDING_FIELDS = objectFreeze(['chain', 'networkId', 'deploymentId', 'tradeId'] as const);
+const CHAIN_CHOICES = objectFreeze(['evm', 'solana'] as const);
 const TRADE_FIELDS = objectFreeze(['termsHash', 'seller', 'buyer', 'asset', 'amountBaseUnits', 'expiry'] as const);
 const EXPECTED_FIELDS = objectFreeze(['binding', 'chainId', 'verifyingContract', 'termsHash', 'seller', 'buyer', 'asset', 'amountBaseUnits', 'expiry'] as const);
 const TIMING_FIELDS = objectFreeze(['readStartedMonotonicMs', 'nowMonotonicMs', 'readGeneration', 'currentGeneration'] as const);
@@ -41,6 +51,67 @@ export interface FixturePaymentPreflight {
   readonly reason: 'ok' | 'unfunded' | 'stale' | 'mismatch' | 'near-expiry' | 'unknown';
 }
 const invalid = (): never => { throw new CoreSchemaError(); };
+
+function hasField(fields: readonly string[], candidate: string): boolean {
+  for (let i = 0; i < fields.length; i++) {
+    if (fields[i] === candidate) return true;
+  }
+  return false;
+}
+
+function exactDataObject(input: unknown, fields: readonly string[]): Record<string, unknown> {
+  try {
+    if (typeof input !== 'object' || input === null || arrayIsArray(input)) return invalid();
+    const proto: unknown = objectGetPrototypeOf(input);
+    if (proto !== objectPrototype && proto !== null) return invalid();
+    const ownKeys = reflectOwnKeys(input);
+    if (ownKeys.length !== fields.length) return invalid();
+    for (let i = 0; i < ownKeys.length; i++) {
+      const key = ownKeys[i];
+      if (typeof key !== 'string' || !hasField(fields, key)) return invalid();
+    }
+    const out = objectCreate(null) as Record<string, unknown>;
+    for (let i = 0; i < fields.length; i++) {
+      const field = fields[i]!;
+      const descriptor = objectGetOwnPropertyDescriptor(input, field);
+      if (!descriptor || descriptor.enumerable !== true || !objectHasOwn(descriptor, 'value')) return invalid();
+      const desc = objectCreate(null) as PropertyDescriptor;
+      desc.value = descriptor.value;
+      desc.writable = true;
+      desc.enumerable = true;
+      desc.configurable = true;
+      objectDefineProperty(out, field, desc);
+    }
+    return out;
+  } catch { return invalid(); }
+}
+
+function bindingText(input: unknown): string {
+  if (typeof input !== 'string') return invalid();
+  if (input.length > 256) throw new CoreSchemaError('LIMIT_EXCEEDED');
+  if (input.length === 0) return invalid();
+  for (let i = 0; i < input.length; i++) {
+    const c = reflectApply(stringCharCodeAt, input, [i]) as number;
+    const ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+      c === 45 || c === 46 || c === 58 || c === 95 || c === 126; // . _ : ~ -
+    if (!ok) return invalid();
+  }
+  return input;
+}
+
+function parseBinding(input: unknown): TradeBinding {
+  const raw = exactDataObject(input, BINDING_FIELDS);
+  return objectFreeze({
+    chain: choice(raw.chain, CHAIN_CHOICES),
+    networkId: bindingText(raw.networkId),
+    deploymentId: bindingText(raw.deploymentId),
+    tradeId: bindingText(raw.tradeId),
+  });
+}
+
+function sameTradeBinding(a: TradeBinding, b: TradeBinding): boolean {
+  return a.chain === b.chain && a.networkId === b.networkId && a.deploymentId === b.deploymentId && a.tradeId === b.tradeId;
+}
 
 function unsigned(input: unknown, maximum: bigint, positive = false): string {
   if (typeof input !== 'string') return invalid();
@@ -120,28 +191,28 @@ export function evaluatePaymentPreflightFixture(input: unknown): CoreResult<Read
   const operationId = createOperationId();
   const failure = (code: CoreErrorCode): CoreResult<never> => ({ ok: false, error: createCoreError(code, { operationId, readOnly: true }) });
   try {
-    const raw = intentData(input, ROOT_FIELDS);
-    const expected = intentData(raw.expected, EXPECTED_FIELDS);
-    const binding = parseTradeBinding(expected.binding), chainId = unsigned(expected.chainId, U256, true);
+    const raw = exactDataObject(input, ROOT_FIELDS);
+    const expected = exactDataObject(raw.expected, EXPECTED_FIELDS);
+    const binding = parseBinding(expected.binding), chainId = unsigned(expected.chainId, U256, true);
     const contract = hex(expected.verifyingContract, 20), wanted = terms(expected);
     if (binding.chain !== 'evm') return failure('UNSUPPORTED_PROVIDER');
     if (contract === ZERO_ADDRESS || wanted.seller === ZERO_ADDRESS || wanted.buyer === ZERO_ADDRESS || wanted.seller === wanted.buyer || wanted.amountBaseUnits === '0' || wanted.expiry === '0') return invalid();
-    const timing = intentData(raw.timing, TIMING_FIELDS);
+    const timing = exactDataObject(raw.timing, TIMING_FIELDS);
     const started = clock(timing.readStartedMonotonicMs), now = clock(timing.nowMonotonicMs);
     const readGeneration = clock(timing.readGeneration, true), currentGeneration = clock(timing.currentGeneration, true);
     if (raw.observation === null) return failure('UNAVAILABLE');
-    const observed = intentData(raw.observation, OBSERVATION_FIELDS);
-    const observedBinding = parseTradeBinding(observed.binding), observedChainId = unsigned(observed.chainId, U256, true);
+    const observed = exactDataObject(raw.observation, OBSERVATION_FIELDS);
+    const observedBinding = parseBinding(observed.binding), observedChainId = unsigned(observed.chainId, U256, true);
     const observedContract = hex(observed.verifyingContract, 20);
-    const anchor = intentData(observed.anchor, ANCHOR_FIELDS);
+    const anchor = exactDataObject(observed.anchor, ANCHOR_FIELDS);
     const anchorHash = hex(anchor.hash, 32), anchorHeight = unsigned(anchor.height, U256);
     const finality = choice(observed.finality, FINALITY_CHOICES);
     const health = choice(observed.chainHealth, HEALTH_CHOICES);
     const state = choice(observed.state, STATE_CHOICES);
-    const stored = observed.trade === null ? null : terms(intentData(observed.trade, TRADE_FIELDS));
+    const stored = observed.trade === null ? null : terms(exactDataObject(observed.trade, TRADE_FIELDS));
     if (health === 'reorged') return failure('INTEGRITY_FAILURE');
     if (health === 'loading' || health === 'unavailable' || finality !== 'finalized' || observed.chainTime === null) return failure('UNAVAILABLE');
-    const time = intentData(observed.chainTime, CHAIN_TIME_FIELDS);
+    const time = exactDataObject(observed.chainTime, CHAIN_TIME_FIELDS);
     const timeHash = hex(time.anchorHash, 32), timeHeight = unsigned(time.anchorHeight, U256), seconds = unsigned(time.seconds, U64);
     if (timeHash !== anchorHash || timeHeight !== anchorHeight) return failure('INTEGRITY_FAILURE');
     if (state === 'funded' && stored === null) return failure('UNAVAILABLE');
@@ -151,7 +222,7 @@ export function evaluatePaymentPreflightFixture(input: unknown): CoreResult<Read
       evidence: 'fixture-only', economicPreparationAllowed: false, binding, termsHash: wanted.termsHash,
       finalizedAnchor: anchorHash, checkedChainTime: seconds, expiry: wanted.expiry, remainingSeconds,
       decision: reason === 'ok' ? 'allow-guidance' : 'block', reason }) });
-    if (!sameBinding(binding, observedBinding) || chainId !== observedChainId || contract !== observedContract || (stored !== null && termsMismatch(wanted, stored))) return finish('mismatch');
+    if (!sameTradeBinding(binding, observedBinding) || chainId !== observedChainId || contract !== observedContract || (stored !== null && termsMismatch(wanted, stored))) return finish('mismatch');
     if (state !== 'funded') return finish('unfunded');
     if (health === 'stale' || readGeneration !== currentGeneration || now < started || now - started >= DISPLAY_MAX_AGE_MS) return finish('stale');
     return finish(remaining <= PAYMENT_GUIDANCE_BUFFER_SECONDS ? 'near-expiry' : 'ok');

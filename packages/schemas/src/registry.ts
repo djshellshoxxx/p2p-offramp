@@ -6,6 +6,7 @@
 import { ValidationError } from './vault.ts';
 
 const NativeBigInt = BigInt;
+const NativeNumber = Number;
 const NativeUint8Array = Uint8Array;
 const NativeInt8Array = Int8Array;
 const NativeSet = Set;
@@ -21,7 +22,7 @@ const objectHasOwn = Object.hasOwn;
 const objectIs = Object.is;
 const arrayIsArray = Array.isArray;
 const arrayBufferIsView = ArrayBuffer.isView;
-const numberIsSafeInteger = Number.isSafeInteger;
+const numberIsSafeInteger = NativeNumber.isSafeInteger;
 const reflectApply = Reflect.apply;
 const reflectOwnKeys = Reflect.ownKeys;
 const stringCharCodeAt = String.prototype.charCodeAt;
@@ -35,6 +36,10 @@ const setSizeGet = objectGetOwnPropertyDescriptor(NativeSet.prototype, 'size')!.
 const typedArrayPrototype = objectGetPrototypeOf(NativeUint8Array.prototype) as object;
 const typedArrayTagGet = objectGetOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
 const viewByteLength = objectGetOwnPropertyDescriptor(typedArrayPrototype, 'byteLength')!.get!;
+const viewBuffer = objectGetOwnPropertyDescriptor(typedArrayPrototype, 'buffer')!.get!;
+const typedArraySet = (typedArrayPrototype as { set: (array: ArrayLike<number>, offset?: number) => void }).set;
+const typedArrayFill = (typedArrayPrototype as { fill: (value: number, start?: number, end?: number) => unknown }).fill;
+const arrayBufferByteLengthGet = objectGetOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')!.get!;
 const urlPrototype = NativeURL.prototype;
 const urlHrefGet = objectGetOwnPropertyDescriptor(urlPrototype, 'href')!.get!;
 const urlProtocolGet = objectGetOwnPropertyDescriptor(urlPrototype, 'protocol')!.get!;
@@ -114,6 +119,20 @@ function isLowerHexChar(c: number): boolean {
   return (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
 }
 
+function hasLoneSurrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const c = reflectApply(stringCharCodeAt, value, [i]) as number;
+    if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 >= value.length) return true;
+      const next = reflectApply(stringCharCodeAt, value, [++i]) as number;
+      if (next < 0xdc00 || next > 0xdfff) return true;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Bounded JSON subset parser: objects, arrays, strings, non-negative safe integers, true/false/null. Duplicate keys reject. */
 class RegistryJsonParser {
   #index = 0;
@@ -138,7 +157,7 @@ class RegistryJsonParser {
       } else if (c === 34) { // '"'
         try {
           const decoded: unknown = jsonParse(reflectApply(stringSlice, this.#source, [start, this.#index]) as string);
-          if (typeof decoded !== 'string') return fail();
+          if (typeof decoded !== 'string' || hasLoneSurrogate(decoded)) return fail();
           return decoded;
         } catch { return fail(); }
       }
@@ -195,7 +214,7 @@ class RegistryJsonParser {
     const digitLen = this.#index - start;
     if (digitLen < 1 || digitLen > 16) return fail();
     if (digitLen > 1 && this.#charCode(start) === 48) return fail();
-    const parsed = Number(reflectApply(stringSlice, this.#source, [start, this.#index]) as string);
+    const parsed = NativeNumber(reflectApply(stringSlice, this.#source, [start, this.#index]) as string);
     if (!numberIsSafeInteger(parsed)) return fail();
     return parsed;
   }
@@ -325,7 +344,7 @@ function unique(values: readonly string[]): void {
 function containsForbiddenUrlChar(input: string): boolean {
   for (let i = 0; i < input.length; i++) {
     const c = reflectApply(stringCharCodeAt, input, [i]) as number;
-    if (c === 35 || c === 63 || c === 64) return true; // '#', '?', '@'
+    if (c === 35 || c === 63) return true; // '#', '?'
   }
   return false;
 }
@@ -474,6 +493,8 @@ function network(input: unknown): NetworkV1 {
  * The size bound uses the genuine view length, never a caller-owned byteLength accessor; proxies fail closed.
  * Structure is unchecked: callers validate exact keys and types afterwards.
  */
+const arrayBufferDetachedGet = objectGetOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get;
+
 export function parseStrictJsonBytes(bytes: Uint8Array, maxBytes: number): unknown {
   if (typeof maxBytes !== 'number' || !numberIsSafeInteger(maxBytes) || maxBytes < 0 || objectIs(maxBytes, -0)) return fail();
   let length: number;
@@ -481,11 +502,20 @@ export function parseStrictJsonBytes(bytes: Uint8Array, maxBytes: number): unkno
     if (typeof bytes !== 'object' || bytes === null || !arrayBufferIsView(bytes) ||
         objectGetPrototypeOf(bytes) !== NativeUint8Array.prototype ||
         reflectApply(typedArrayTagGet, bytes, []) !== 'Uint8Array') return fail();
+    const backing = reflectApply(viewBuffer, bytes, []) as ArrayBufferLike;
+    reflectApply(arrayBufferByteLengthGet, backing, []);
+    if (arrayBufferDetachedGet && reflectApply(arrayBufferDetachedGet, backing, []) === true) return fail();
     length = reflectApply(viewByteLength, bytes, []) as number;
   } catch { return fail(); }
   if (length > maxBytes) return fail('LIMIT_EXCEEDED');
+  let copy: Uint8Array<ArrayBuffer>;
+  try {
+    copy = new NativeUint8Array(length);
+    reflectApply(typedArraySet, copy, [bytes]);
+  } catch { return fail(); }
   let text: string;
-  try { text = reflectApply(textDecoderDecode, strictUtf8Decoder, [bytes]) as string; } catch { return fail(); }
+  try { text = reflectApply(textDecoderDecode, strictUtf8Decoder, [copy]) as string; } catch { return fail(); }
+  finally { reflectApply(typedArrayFill, copy, [0]); }
   if (text.length > 0 && (reflectApply(stringCharCodeAt, text, [0]) as number) === 0xfeff) return fail();
   return new RegistryJsonParser(text).parse();
 }

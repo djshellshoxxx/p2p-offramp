@@ -9,6 +9,7 @@
  */
 const NativeError = Error;
 const NativeBigInt = BigInt;
+const NativeNumber = Number;
 const NativeUint8Array = Uint8Array;
 const NativeInt8Array = Int8Array;
 const NativeTextEncoder = TextEncoder;
@@ -23,8 +24,8 @@ const objectPrototype = Object.prototype;
 const arrayPrototype = Array.prototype;
 const arrayIsArray = Array.isArray;
 const arrayBufferIsView = ArrayBuffer.isView;
-const numberIsInteger = Number.isInteger;
-const numberIsSafeInteger = Number.isSafeInteger;
+const numberIsInteger = NativeNumber.isInteger;
+const numberIsSafeInteger = NativeNumber.isSafeInteger;
 const reflectApply = Reflect.apply;
 const reflectOwnKeys = Reflect.ownKeys;
 const stringCharCodeAt = String.prototype.charCodeAt;
@@ -32,8 +33,11 @@ const bigIntToString = NativeBigInt.prototype.toString;
 const typedArrayPrototype = objectGetPrototypeOf(NativeUint8Array.prototype) as object;
 const typedArrayTagGet = objectGetOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
 const typedArrayByteLengthGet = objectGetOwnPropertyDescriptor(typedArrayPrototype, 'byteLength')!.get!;
+const typedArrayBufferGet = objectGetOwnPropertyDescriptor(typedArrayPrototype, 'buffer')!.get!;
 const typedArraySet = (typedArrayPrototype as { set: (array: ArrayLike<number>, offset?: number) => void }).set;
+const typedArrayFill = (typedArrayPrototype as { fill: (value: number, start?: number, end?: number) => unknown }).fill;
 const arrayBufferByteLengthGet = objectGetOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')!.get!;
+const TOO_LARGE = objectFreeze(objectCreate(null));
 
 const PRIVATE_PREFIX = 'p2p-offramp/private-agreement/v1';
 const SOLANA_PREFIX = 'p2p-offramp/solana/basic/v1';
@@ -132,13 +136,12 @@ function exactDataObject(input: unknown, fields: readonly string[]): Readonly<Re
 
 /** Copy dense arrays with no custom properties or accessor elements. */
 function exactDataArray(input: unknown, maximum: number): readonly unknown[] {
-  const tooLarge = Symbol('too-large');
   try {
     if (!arrayIsArray(input) || objectGetPrototypeOf(input) !== arrayPrototype) return fail();
     const lengthDescriptor = objectGetOwnPropertyDescriptor(input, 'length');
     if (!lengthDescriptor || !objectHasOwn(lengthDescriptor, 'value') || typeof lengthDescriptor.value !== 'number' ||
         !numberIsSafeInteger(lengthDescriptor.value) || lengthDescriptor.value < 0 || objectIs(lengthDescriptor.value, -0)) return fail();
-    if (lengthDescriptor.value > maximum) throw tooLarge;
+    if (lengthDescriptor.value > maximum) throw TOO_LARGE;
     const length = lengthDescriptor.value;
     const ownKeys = reflectOwnKeys(input);
     if (ownKeys.length !== length + 1) return fail();
@@ -156,7 +159,7 @@ function exactDataArray(input: unknown, maximum: number): readonly unknown[] {
       defineDataElement(copy, index, descriptor.value);
     }
     return objectFreeze(copy);
-  } catch (error) { return error === tooLarge ? fail('LIMIT_EXCEEDED') : fail(); }
+  } catch (error) { return error === TOO_LARGE ? fail('LIMIT_EXCEEDED') : fail(); }
 }
 
 export interface CapabilityV1 { readonly id: string; readonly version: string; readonly policyHash: string; }
@@ -260,13 +263,13 @@ function text(input: unknown, minimum: number, maximum: number, ascii = false): 
 
 function beFixed(value: bigint, bytes: number): Uint8Array {
   const out = new NativeUint8Array(bytes);
-  for (let index = bytes - 1, rest = value; index >= 0; index--, rest >>= 8n) out[index] = Number(rest & 0xffn);
+  for (let index = bytes - 1, rest = value; index >= 0; index--, rest >>= 8n) out[index] = NativeNumber(rest & 0xffn);
   return out;
 }
 
 function leU64(value: bigint): Uint8Array {
   const out = new NativeUint8Array(8);
-  for (let index = 0, rest = value; index < 8; index++, rest >>= 8n) out[index] = Number(rest & 0xffn);
+  for (let index = 0, rest = value; index < 8; index++, rest >>= 8n) out[index] = NativeNumber(rest & 0xffn);
   return out;
 }
 
@@ -428,18 +431,39 @@ export function checkFundingWindow(acceptBeforeSeconds: string, escrowExpirySeco
   if (expiry < now + NativeBigInt(MIN_ESCROW_SECONDS) || expiry - now > NativeBigInt(MAX_ESCROW_SECONDS)) fail();
 }
 
+const arrayBufferDetachedGet = objectGetOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get;
+
 export async function sha256Hex(bytes: Uint8Array<ArrayBuffer>, digest = (data: Uint8Array<ArrayBuffer>) => globalThis.crypto.subtle.digest('SHA-256', data)): Promise<string> {
-  if (typeof bytes !== 'object' || bytes === null || !arrayBufferIsView(bytes) ||
-      reflectApply(typedArrayTagGet, bytes, []) !== 'Uint8Array' || typeof digest !== 'function') {
+  let copy: Uint8Array<ArrayBuffer>;
+  try {
+    if (typeof bytes !== 'object' || bytes === null || !arrayBufferIsView(bytes) ||
+        objectGetPrototypeOf(bytes) !== NativeUint8Array.prototype ||
+        reflectApply(typedArrayTagGet, bytes, []) !== 'Uint8Array' || typeof digest !== 'function') {
+      return fail();
+    }
+    const backing = reflectApply(typedArrayBufferGet, bytes, []) as ArrayBufferLike;
+    reflectApply(arrayBufferByteLengthGet, backing, []);
+    if (arrayBufferDetachedGet && reflectApply(arrayBufferDetachedGet, backing, []) === true) return fail();
+    const length = reflectApply(typedArrayByteLengthGet, bytes, []) as number;
+    copy = new NativeUint8Array(length);
+    reflectApply(typedArraySet, copy, [bytes]);
+  } catch {
     return fail();
   }
-  const buffer = await digest(bytes);
-  let digestLen: number;
-  try { digestLen = reflectApply(arrayBufferByteLengthGet, buffer, []) as number; }
-  catch { return fail(); }
-  const view = new NativeUint8Array(buffer, 0, digestLen);
+  let view: Uint8Array<ArrayBuffer>;
+  try {
+    const buffer = await reflectApply(digest, undefined, [copy]);
+    const digestLen = reflectApply(arrayBufferByteLengthGet, buffer, []) as number;
+    if (arrayBufferDetachedGet && reflectApply(arrayBufferDetachedGet, buffer, []) === true) return fail();
+    if (digestLen !== 32) return fail();
+    view = new NativeUint8Array(buffer, 0, 32);
+  } catch {
+    return fail();
+  } finally {
+    try { reflectApply(typedArrayFill, copy, [0]); } catch { /* copy buffer detached by custom digest */ }
+  }
   let out = '';
-  for (let i = 0; i < digestLen; i++) {
+  for (let i = 0; i < 32; i++) {
     const byte = view[i]!;
     out += HEX_CHARS[byte >> 4]! + HEX_CHARS[byte & 0x0f]!;
   }

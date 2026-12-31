@@ -337,3 +337,140 @@ test('domain/src/registry.ts defeats RegExp/Array/Function.call/Number/String ta
   assert.equal(res.foundDepId, 'escrow-v1');
 });
 
+test('Round 2 hardening: sha256Hex digest/view bounds, globalThis.Number/Symbol tampering, SAB/detached/surrogate parseStrictJsonBytes, and RegistryService receiver hygiene', async () => {
+  // HIGH-1: sha256Hex rejects wrong digest length, detached digest buffer, detached/SAB/subclass input
+  const shaRes = runIsolatedSubprocess(`
+    import { TermsError, sha256Hex } from ${JSON.stringify(TRADE_TERMS_URL)};
+    const checks = {};
+    async function expectTermsInvalid(name, fn) {
+      try { await fn(); checks[name] = 'NO_THROW'; }
+      catch (e) { checks[name] = TermsError.isTermsError(e) ? e.code : 'FOREIGN:' + (e && e.name); }
+    }
+    await expectTermsInvalid('emptyDigest', () => sha256Hex(new Uint8Array([1, 2, 3]), async () => new ArrayBuffer(0)));
+    await expectTermsInvalid('shortDigest', () => sha256Hex(new Uint8Array([1, 2, 3]), async () => new ArrayBuffer(16)));
+    await expectTermsInvalid('longDigest', () => sha256Hex(new Uint8Array([1, 2, 3]), async () => new ArrayBuffer(64)));
+    await expectTermsInvalid('detachedDigest', () => sha256Hex(new Uint8Array([1, 2, 3]), async () => {
+      const ab = new ArrayBuffer(32); ab.transfer(); return ab;
+    }));
+    await expectTermsInvalid('detachedInput', () => {
+      const ab = new ArrayBuffer(4); const u8 = new Uint8Array(ab); ab.transfer();
+      return sha256Hex(u8);
+    });
+    await expectTermsInvalid('sabInput', () => sha256Hex(new Uint8Array(new SharedArrayBuffer(4))));
+    class SubU8 extends Uint8Array {}
+    await expectTermsInvalid('subInput', () => sha256Hex(new SubU8([1, 2, 3])));
+    // Caller mutation across await must not change hashed snapshot
+    const mutable = new Uint8Array([1, 2, 3, 4]);
+    const expectedHash = await sha256Hex(new Uint8Array([1, 2, 3, 4]));
+    const mutHash = await sha256Hex(mutable, async (copy) => {
+      mutable.fill(9);
+      return globalThis.crypto.subtle.digest('SHA-256', copy);
+    });
+    checks.snapshotStable = mutHash === expectedHash;
+    process.stdout.write(JSON.stringify(checks));
+  `);
+  assert.deepEqual(shaRes, {
+    emptyDigest: 'INVALID_INPUT',
+    shortDigest: 'INVALID_INPUT',
+    longDigest: 'INVALID_INPUT',
+    detachedDigest: 'INVALID_INPUT',
+    detachedInput: 'INVALID_INPUT',
+    sabInput: 'INVALID_INPUT',
+    subInput: 'INVALID_INPUT',
+    snapshotStable: true,
+  });
+
+  // HIGH-2 & MEDIUM-2: globalThis.Number and globalThis.Symbol tampering in trade-terms.ts
+  const ttGlobalRes = runIsolatedSubprocess(`
+    import { readFileSync } from 'node:fs';
+    import { TermsError, encodeCapabilities, encodePrivateAgreement, encodeSolanaTerms } from ${JSON.stringify(TRADE_TERMS_URL)};
+    const vectors = JSON.parse(readFileSync(${JSON.stringify(VECTORS_PATH)}, 'utf8'));
+    const origNum = globalThis.Number;
+    const origSym = globalThis.Symbol;
+    globalThis.Number = () => 0;
+    globalThis.Symbol = () => { throw new Error('FOREIGN_SYMBOL'); };
+    let privHex, solHex, tooManyCode;
+    try {
+      privHex = Buffer.from(encodePrivateAgreement(vectors.privateAgreements[1].input)).toString('hex');
+      solHex = Buffer.from(encodeSolanaTerms(vectors.solanaTerms[0].input)).toString('hex');
+      try {
+        encodeCapabilities(Array.from({ length: 9 }, (_, i) => ({ id: 'c' + i, version: '1', policyHash: 'a'.repeat(64) })));
+      } catch (e) {
+        tooManyCode = TermsError.isTermsError(e) ? e.code : 'FOREIGN:' + String(e);
+      }
+    } finally {
+      globalThis.Number = origNum;
+      globalThis.Symbol = origSym;
+    }
+    process.stdout.write(JSON.stringify({ privHex, solHex, tooManyCode }));
+  `);
+  assert.equal(ttGlobalRes.privHex, vectors.privateAgreements[1].bytesHex);
+  assert.equal(ttGlobalRes.solHex, vectors.solanaTerms[0].bytesHex);
+  assert.equal(ttGlobalRes.tooManyCode, 'LIMIT_EXCEEDED');
+
+  // HIGH-3, MEDIUM-1, LOW-1: globalThis.Number tamper, SAB/detached views, lone surrogate escapes in schemas/src/registry.ts
+  const REG_SCHEMA_URL = new URL('../../schemas/src/registry.ts', import.meta.url).href;
+  const schemaGlobalRes = runIsolatedSubprocess(`
+    import { parseRegistryBytes, parseStrictJsonBytes } from ${JSON.stringify(REG_SCHEMA_URL)};
+    const enc = s => new TextEncoder().encode(s);
+    const out = {};
+    // HIGH-3: globalThis.Number = () => 1 must not bypass version !== 1
+    const origNum = globalThis.Number;
+    globalThis.Number = () => 1;
+    try {
+      parseRegistryBytes(enc('{"version":2,"releaseId":"r1","networks":[]}'));
+      out.versionTamper = 'BYPASSED';
+    } catch (e) {
+      out.versionTamper = e && e.code;
+    } finally {
+      globalThis.Number = origNum;
+    }
+    // MEDIUM-1: SAB-backed Uint8Array (both under and over maxBytes) must fail with INVALID_INPUT
+    const sabSmall = new Uint8Array(new SharedArrayBuffer(2));
+    sabSmall.set([123, 125]);
+    try { parseStrictJsonBytes(sabSmall, 100); out.sabSmall = 'BYPASSED'; } catch (e) { out.sabSmall = e && e.code; }
+    const sabLarge = new Uint8Array(new SharedArrayBuffer(200));
+    try { parseStrictJsonBytes(sabLarge, 100); out.sabLarge = 'BYPASSED'; } catch (e) { out.sabLarge = e && e.code; }
+    // Detached ArrayBuffer must fail with INVALID_INPUT
+    const detAb = new ArrayBuffer(2);
+    const detU8 = new Uint8Array(detAb);
+    detU8.set([123, 125]);
+    detAb.transfer();
+    try { parseStrictJsonBytes(detU8, 100); out.detached = 'BYPASSED'; } catch (e) { out.detached = e && e.code; }
+    // LOW-1: ASCII-escaped lone surrogates rejected; valid surrogate pairs preserved
+    try { parseStrictJsonBytes(enc('"\\\\uD800"'), 100); out.loneHigh = 'BYPASSED'; } catch (e) { out.loneHigh = e && e.code; }
+    try { parseStrictJsonBytes(enc('"\\\\uDC00"'), 100); out.loneLow = 'BYPASSED'; } catch (e) { out.loneLow = e && e.code; }
+    out.validPair = parseStrictJsonBytes(enc('"\\\\uD83D\\\\uDE00"'), 100) === '\\u{1F600}';
+    process.stdout.write(JSON.stringify(out));
+  `);
+  assert.deepEqual(schemaGlobalRes, {
+    versionTamper: 'UNSUPPORTED_VERSION',
+    sabSmall: 'INVALID_INPUT',
+    sabLarge: 'INVALID_INPUT',
+    detached: 'INVALID_INPUT',
+    loneHigh: 'INVALID_INPUT',
+    loneLow: 'INVALID_INPUT',
+    validPair: true,
+  });
+
+  // LOW-2: RegistryService does not leak `this` to sha256 callback, and deployment() ignores prototype network() override
+  const bytes = encodeJson(sampleRegistry());
+  const expected = sha256(bytes);
+  let seenThis = 'unset';
+  const svc = new RegistryService(async function (buf) {
+    seenThis = this;
+    return globalThis.crypto.subtle.digest('SHA-256', buf);
+  });
+  const loaded = await svc.load(bytes, expected);
+  assert.equal(loaded.ok, true);
+  assert.equal(seenThis, undefined);
+  let dep = null;
+  withPatches([
+    [RegistryService.prototype, 'network', { value: () => null, configurable: true, writable: true }],
+  ], () => {
+    dep = svc.deployment('local-sol', 'escrow-v1');
+  });
+  assert.equal(dep?.id, 'escrow-v1');
+});
+
+
