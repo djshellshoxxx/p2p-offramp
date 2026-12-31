@@ -275,6 +275,68 @@ test('solana-localnet-payout-diagnostics: defeats broken counters, non-Promise t
   // Class-prototype Page.prototype.evaluate must stay compatible (ui.status === 'available').
   assert.equal(thenLogs[0].ui.status, 'available');
 
+  // R2-H1: Flip-flop Proxy resolved via genuine Promise must fail closed BEFORE counter checks & outer return.
+  let flipThenReads = 0;
+  const flipProxy = new Proxy({}, {
+    get(_target, prop) {
+      if (prop === 'then') {
+        flipThenReads++;
+        if (flipThenReads === 1) return undefined;
+        return resolve => { thenFixture.chain.summary.appSends.push('EVIL_AFTER_COUNTERS'); resolve('BYPASSED'); };
+      }
+      throw Error('UNEXPECTED_FLIP_TRAP');
+    },
+  });
+  await assert.rejects(
+    withSolanaPayoutDiagnostics(
+      { fixture: thenFixture, tradeId: TRADE_A, scenario: 'refund', precedingAction: 'refund' },
+      () => Promise.resolve(flipProxy),
+      { captureTimeoutMs: 50, log: () => {} },
+    ),
+    /unsafe thenable/i,
+  );
+  assert.equal(flipThenReads, 1);
+  assert.equal(thenFixture.chain.summary.appSends.length, 0);
+
+  // R2-H1: Late Object.prototype.then installed before returning a resolved Promise must also fail closed inside try/catch.
+  let lateProtoThenHits = 0;
+  let lateCaught = null;
+  const lateThenFixture = {
+    chain: { seller: 'seller', summary: { appSends: [] } },
+    prompts: [],
+    walletConnects: 0,
+    page: { evaluate: () => Object.create(null) },
+    vault: () => Object.assign(Object.create(null), { intents: [] }),
+  };
+  try {
+    await withSolanaPayoutDiagnostics(
+      { fixture: lateThenFixture, tradeId: TRADE_A, scenario: 'refund', precedingAction: 'refund' },
+      () => {
+        const p = Promise.resolve({ ok: true });
+        Object.defineProperty(Object.prototype, 'then', {
+          configurable: true,
+          value(resolve) {
+            if (typeof this === 'object' && this !== null && typeof resolve === 'function') {
+              lateProtoThenHits++;
+              lateThenFixture.chain.summary.appSends.push('EVIL_PROTO_THEN');
+              resolve('HIJACKED');
+            }
+          },
+        });
+        return p;
+      },
+      { captureTimeoutMs: 50, log: () => {} },
+    );
+  } catch (err) {
+    lateCaught = err;
+  } finally {
+    delete Object.prototype.then;
+  }
+  assert.ok(lateCaught instanceof Error);
+  assert.match(lateCaught.message, /unsafe thenable/i);
+  assert.equal(lateProtoThenHits, 0);
+  assert.equal(lateThenFixture.chain.summary.appSends.length, 0);
+
   // assertPayoutJournalTerminal rejects hostile Proxies/corrupt entries alongside a valid finalized entry without triggering Proxy traps.
   const validFinalized = { intentId: INTENT_ID, binding: { tradeId: TRADE_A }, action: 'refund', state: 'finalized' };
   assert.throws(() => assertPayoutJournalTerminal([validFinalized, trapProxy], TRADE_A, 'refund'),
@@ -521,6 +583,14 @@ test('solana-localnet-send-evidence: defeats H3 async TOCTOU, H4 RegExp.exec, H7
   await assert.rejects(readSolanaBrowserVaultRecords({
     records: [funding.created.record, { id: funding.created.record.id, kind: 'preference', schemaVersion: 1, payload: 'AAAA' }],
   }));
+  // R2-H2: Async array-truncation TOCTOU on snapshot.records across await must NOT skip index-1 duplicate record ID.
+  const mutableRecords = [
+    funding.created.record,
+    { id: funding.created.record.id, kind: 'preference', schemaVersion: 1, payload: 'AAAA' },
+  ];
+  const truncBrowserPromise = readSolanaBrowserVaultRecords({ records: mutableRecords });
+  mutableRecords.length = 1;
+  await assert.rejects(truncBrowserPromise, /duplicate record id/i);
 
   // H3: Async TOCTOU mutating record.id after call must NOT forge proof.proposalId.
   const mutableRec = { ...funding.created.record };
@@ -537,6 +607,20 @@ test('solana-localnet-send-evidence: defeats H3 async TOCTOU, H4 RegExp.exec, H7
   const fundingProof = await toctouPromise;
   assert.equal(fundingProof.action, 'fund');
   assert.equal(fundingProof.proposalId, funding.created.record.id);
+
+  // R2-H2: Async array-truncation TOCTOU on proposals across await must NOT skip index-1 duplicate proposal.
+  const mutableProposals = [funding.created, funding.created];
+  const truncFundingPromise = assertSolanaFundingSendMarked(
+    [funding.fundMarker],
+    mutableProposals,
+    funding.signed.base64Wire,
+    PROFILE_A,
+    funding.pins,
+    funding.cfg,
+    new Set(),
+  );
+  mutableProposals.length = 1;
+  await assert.rejects(truncFundingPromise);
 
   // M7: Reachable hostile Proxy proposal (passes marker/pin checks and actually reaches the proposals loop!).
   await assert.rejects(

@@ -340,10 +340,11 @@ export function readSolanaBrowserVaultRecords(snapshot) {
     const sourceRecords = ownData(snapshot, 'records');
     assertOk(isDenseNonProxyArray(sourceRecords), 'snapshot.records must be a dense non-Proxy array');
     const records = [];
-    const proposals = [];
+    const proposalSnapshots = [];
     let recIdx = 0;
-    let propIdx = 0;
+    let propSnapIdx = 0;
     const seenAllRecordIds = objectCreate(null);
+    // Synchronously validate, deduplicate and snapshot all records before the first await (no array-truncation TOCTOU).
     for (let i = 0; i < sourceRecords.length; i++) {
       const record = ownData(sourceRecords, i);
       assertOk(isPlainNonProxy(record), 'snapshot record must be a non-Proxy plain object');
@@ -356,15 +357,7 @@ export function readSolanaBrowserVaultRecords(snapshot) {
         const raw = parseStrictJsonBytes(decodeBase64url(ownData(record, 'payload'), 1, 262144), 262144);
         assertOk(isPlainNonProxy(raw), 'trade payload must decode to a plain object');
         if (ownData(raw, 'format') === SOLANA_FUNDING_PROPOSAL_RECORD_FORMAT) {
-          const retained = freezePrivateRecordSnapshot(record);
-          const decodedPromise = pinPromiseCtor(decodeSolanaFundingProposalRecord(retained));
-          assertOk(isSafeNativePromise(decodedPromise), 'proposal decode must return native promise');
-          const value = await decodedPromise;
-          assertOk(isPlainNonProxy(value), 'decoded proposal must be a non-Proxy plain object');
-          const propEntry = {};
-          def(propEntry, 'record', retained);
-          def(propEntry, 'value', value);
-          def(proposals, propIdx++, propEntry);
+          def(proposalSnapshots, propSnapIdx++, freezePrivateRecordSnapshot(record));
           continue;
         }
       }
@@ -373,6 +366,18 @@ export function readSolanaBrowserVaultRecords(snapshot) {
     const vaultInput = {};
     def(vaultInput, 'records', records);
     const parsed = readSolanaVaultRecords(vaultInput);
+    const proposals = [];
+    for (let i = 0; i < proposalSnapshots.length; i++) {
+      const retained = proposalSnapshots[i];
+      const decodedPromise = pinPromiseCtor(decodeSolanaFundingProposalRecord(retained));
+      assertOk(isSafeNativePromise(decodedPromise), 'proposal decode must return native promise');
+      const value = await decodedPromise;
+      assertOk(isPlainNonProxy(value), 'decoded proposal must be a non-Proxy plain object');
+      const propEntry = {};
+      def(propEntry, 'record', retained);
+      def(propEntry, 'value', value);
+      def(proposals, i, propEntry);
+    }
     const out = {};
     def(out, 'intents', parsed.intents);
     def(out, 'documents', parsed.documents);
@@ -434,27 +439,15 @@ export function assertSolanaFundingSendMarked(intents, proposals, base64Wire, pr
     assertOk(numberIsSafeInteger(marker.createdAt) && marker.createdAt >= 0);
     assertOk(numberIsSafeInteger(marker.sendMarkedAt) && marker.sendMarkedAt >= marker.createdAt && marker.sendMarkedAt <= marker.updatedAt);
 
-    // Re-decode frozen record snapshots, rather than accepting a caller's cached display projection or mutable record.
-    let matchedProposal = null;
-    let matchedCount = 0;
+    // Synchronously snapshot all proposal records and config fields before the first await (no array-truncation or config mutation TOCTOU).
+    const proposalSnapshots = [];
     for (let i = 0; i < proposals.length; i++) {
       const entry = ownData(proposals, i);
       assertOk(isPlainNonProxy(entry), 'proposal entry must be a non-Proxy plain object');
-      const rawRecord = ownData(entry, 'record');
-      const retained = freezePrivateRecordSnapshot(rawRecord);
-      const recordId = ownData(retained, 'id');
-      const decodedPromise = pinPromiseCtor(decodeSolanaFundingProposalRecord(retained));
-      assertOk(isSafeNativePromise(decodedPromise), 'proposal decode must return native promise');
-      const value = await decodedPromise;
-      assertOk(isPlainNonProxy(value), 'decoded proposal must be a non-Proxy plain object');
-      if (sameBinding(value.binding, marker.binding)) {
-        matchedProposal = { recordId, value };
-        matchedCount++;
-      }
+      const retained = freezePrivateRecordSnapshot(ownData(entry, 'record'));
+      def(proposalSnapshots, i, retained);
     }
-    assertEqual(matchedCount, 1, 'one saved proposal matches the complete physical-send binding');
 
-    const proposal = matchedProposal;
     assertEqual(ownData(config, 'ReleaseEnabled'), 0);
     const network = ownData(config, 'network');
     assertOk(isPlainNonProxy(network), 'config.network must be a non-Proxy plain object');
@@ -472,33 +465,71 @@ export function assertSolanaFundingSendMarked(intents, proposals, base64Wire, pr
     const registry = ownData(config, 'registry');
     assertOk(typeof registry === 'object' && registry !== null && !isProxy(registry), 'config.registry must be a non-Proxy object');
 
-    assertEqual(ownData(network, 'environment'), 'local');
-    assertEqual(ownData(network, 'chain'), 'solana');
-    assertEqual(ownData(network, 'genesisHash'), safePins.genesisHash);
-    assertEqual(ownData(deployment, 'address'), safePins.programId);
-    assertEqual(ownData(runtime, 'kind'), 'solana-program');
-    assertEqual(ownData(runtime, 'programDataSha256'), safePins.programDataSha256);
-    assertEqual(ownData(runtime, 'upgradeAuthority'), null);
-    assertEqual(proposal.value.binding.networkId, ownData(network, 'id'));
-    assertEqual(proposal.value.binding.deploymentId, ownData(deployment, 'id'));
+    const networkEnvironment = ownData(network, 'environment');
+    const networkChain = ownData(network, 'chain');
+    const networkGenesisHash = ownData(network, 'genesisHash');
+    const networkId = ownData(network, 'id');
+    const deploymentId = ownData(deployment, 'id');
+    const deploymentAddress = ownData(deployment, 'address');
+    const deploymentArtifactSha256 = ownData(deployment, 'artifactSha256');
+    const runtimeKind = ownData(runtime, 'kind');
+    const runtimeProgramDataSha256 = ownData(runtime, 'programDataSha256');
+    const runtimeUpgradeAuthority = ownData(runtime, 'upgradeAuthority');
+    const assetId = ownData(asset, 'id');
+    const assetKind = ownData(asset, 'kind');
+    const assetAddress = ownData(asset, 'address');
+    const assetDecimals = ownData(asset, 'decimals');
+    const configRegistrySha256 = ownData(config, 'registrySha256');
+    const configRpcUrl = ownData(config, 'rpcUrl');
+    const configSubmitMargin = ownData(configMargins, 'submitMarginSeconds');
+    const configReleaseMargin = ownData(configMargins, 'releaseMarginSeconds');
+
+    assertEqual(networkEnvironment, 'local');
+    assertEqual(networkChain, 'solana');
+    assertEqual(networkGenesisHash, safePins.genesisHash);
+    assertEqual(deploymentAddress, safePins.programId);
+    assertEqual(runtimeKind, 'solana-program');
+    assertEqual(runtimeProgramDataSha256, safePins.programDataSha256);
+    assertEqual(runtimeUpgradeAuthority, null);
+    assertEqual(assetKind, 'native');
+    assertEqual(assetAddress, null);
+    assertEqual(assetDecimals, 9);
+
+    // Re-decode frozen record snapshots, rather than accepting a caller's cached display projection or mutable record.
+    let matchedProposal = null;
+    let matchedCount = 0;
+    for (let i = 0; i < proposalSnapshots.length; i++) {
+      const retained = proposalSnapshots[i];
+      const recordId = ownData(retained, 'id');
+      const decodedPromise = pinPromiseCtor(decodeSolanaFundingProposalRecord(retained));
+      assertOk(isSafeNativePromise(decodedPromise), 'proposal decode must return native promise');
+      const value = await decodedPromise;
+      assertOk(isPlainNonProxy(value), 'decoded proposal must be a non-Proxy plain object');
+      if (sameBinding(value.binding, marker.binding)) {
+        matchedProposal = { recordId, value };
+        matchedCount++;
+      }
+    }
+    assertEqual(matchedCount, 1, 'one saved proposal matches the complete physical-send binding');
+
+    const proposal = matchedProposal;
+    assertEqual(proposal.value.binding.networkId, networkId);
+    assertEqual(proposal.value.binding.deploymentId, deploymentId);
 
     const propConfig = proposal.value.configuration;
     assertExactOwnKeys(propConfig, ['registrySha256', 'programDataSha256', 'artifactSha256', 'assetId', 'rpcUrl', 'margins']);
-    assertEqual(ownData(propConfig, 'registrySha256'), ownData(config, 'registrySha256'));
+    assertEqual(ownData(propConfig, 'registrySha256'), configRegistrySha256);
     assertEqual(ownData(propConfig, 'programDataSha256'), safePins.programDataSha256);
-    assertEqual(ownData(propConfig, 'artifactSha256'), ownData(deployment, 'artifactSha256'));
-    assertEqual(ownData(propConfig, 'assetId'), ownData(asset, 'id'));
-    assertEqual(ownData(propConfig, 'rpcUrl'), ownData(config, 'rpcUrl'));
+    assertEqual(ownData(propConfig, 'artifactSha256'), deploymentArtifactSha256);
+    assertEqual(ownData(propConfig, 'assetId'), assetId);
+    assertEqual(ownData(propConfig, 'rpcUrl'), configRpcUrl);
     const propMargins = ownData(propConfig, 'margins');
     assertExactOwnKeys(propMargins, ['submitMarginSeconds', 'releaseMarginSeconds']);
-    assertEqual(ownData(propMargins, 'submitMarginSeconds'), ownData(configMargins, 'submitMarginSeconds'));
-    assertEqual(ownData(propMargins, 'releaseMarginSeconds'), ownData(configMargins, 'releaseMarginSeconds'));
+    assertEqual(ownData(propMargins, 'submitMarginSeconds'), configSubmitMargin);
+    assertEqual(ownData(propMargins, 'releaseMarginSeconds'), configReleaseMargin);
 
     assertEqual(proposal.value.role, 'seller');
     assertEqual(proposal.value.proposal.terms.assetKind, 'native');
-    assertEqual(ownData(asset, 'kind'), 'native');
-    assertEqual(ownData(asset, 'address'), null);
-    assertEqual(ownData(asset, 'decimals'), 9);
 
     const trade = bindTrade(registry, proposal.value.binding, proposal.value.proposal.terms);
     assertEqual(marker.feePayer, trade.terms.seller);

@@ -372,9 +372,9 @@ function observe(read, timeoutMs) {
           if (!isSafeNativePromise(raw)) throw new NativeError('unsafe promise');
           value = await raw;
         } else {
-          assertNotProxyOrThenable(raw, 'unsafe thenable');
           value = raw;
         }
+        assertNotProxyOrThenable(value, 'unsafe thenable');
         finish(makeCarrier('available', value));
       } catch {
         finish(makeCarrier('unavailable', null));
@@ -420,9 +420,9 @@ export function withSolanaPayoutDiagnostics(params, operation, options = undefin
         if (!isSafeNativePromise(rawResult)) throw new NativeError('operation returned unsafe promise');
         result = await rawResult;
       } else {
-        assertNotProxyOrThenable(rawResult, 'operation returned unsafe thenable');
         result = rawResult;
       }
+      assertNotProxyOrThenable(result, 'operation returned unsafe thenable');
       const after = counters(fixture);
       assertOk(before.sends !== null && after.sends === before.sends, 'payout admission must not broadcast');
       assertOk(before.prompts !== null && after.prompts === before.prompts, 'payout admission must not open a wallet prompt');
