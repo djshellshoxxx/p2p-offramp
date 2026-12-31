@@ -308,7 +308,75 @@ test('H-2, M-1, M-2: EvmWalletAdapter resists sparse asset arrays, missing asset
     assert.equal(r6.ok, false);
     assert.equal(r6.error.code, 'WRONG_CHAIN', 'post-await mutation of network.chainIdentity must not match switched wallet chain 0x1');
     a6.dispose();
+
+    // R2 L-1: connect() must refuse when registry.network(networkId) returns an entry whose id !== networkId
+    const mismatchIdReg = { network: () => ({ id: 'other-evm', chain: 'evm', chainIdentity: '31337', assets: [] }) };
+    const w7 = new FakeWallet();
+    const r7 = await new EvmWalletAdapter(w7, 'fake', mismatchIdReg).connect('local-evm');
+    assert.equal(r7.ok, false);
+    assert.equal(r7.error.code, 'UNSUPPORTED_PROVIDER', 'R2 L-1: connect() must reject mismatched network.id');
+    assert.deepEqual(w7.calls, []);
   }
+
+  // R2 H-1: %ArrayIteratorPrototype%.next + Object.prototype.{done,value} poisoning must NOT bypass pre-abort, mid-flight cancel, or Object.create(AbortSignal.prototype)
+  runSubprocess(`
+    import assert from 'node:assert/strict';
+    import { EvmWalletAdapter } from ${JSON.stringify(ADAPTER_URL)};
+
+    const seller = '0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266';
+    const reg = { network: () => ({ id: 'local-evm', chain: 'evm', chainIdentity: '31337', assets: [] }) };
+    const arrIterProto = Object.getPrototypeOf([][Symbol.iterator]());
+    const origNext = arrIterProto.next;
+    const origArrIter = Array.prototype[Symbol.iterator];
+
+    arrIterProto.next = () => ({ value: undefined, done: true });
+    Array.prototype[Symbol.iterator] = () => { throw new Error('POISON Array.iter'); };
+    Object.defineProperty(Object.prototype, 'done', { value: true, configurable: true, writable: true });
+    Object.defineProperty(Object.prototype, 'value', { value: undefined, configurable: true, writable: true });
+    try {
+      const wallet = {
+        on() {}, removeListener() {},
+        async request({ method }) { return method === 'eth_chainId' ? '0x7a69' : [seller]; },
+      };
+      const a = new EvmWalletAdapter(wallet, 'fake', reg);
+
+      // 1. Pre-aborted signal MUST fail with CANCELLED
+      const ab = new AbortController();
+      ab.abort();
+      const rAb = await a.connect('local-evm', ab.signal);
+      assert.equal(rAb.ok, false);
+      assert.equal(rAb.error.code, 'CANCELLED', 'R2 H-1: pre-aborted signal must not be bypassed');
+
+      // 2. Object.create(AbortSignal.prototype) spoof MUST fail with INVALID_INPUT
+      const rSpoof = await a.connect('local-evm', Object.create(AbortSignal.prototype));
+      assert.equal(rSpoof.ok, false);
+      assert.equal(rSpoof.error.code, 'INVALID_INPUT', 'R2 H-1: Object.create(AbortSignal.prototype) must be rejected');
+
+      // 3. Mid-flight abort MUST fail with CANCELLED
+      const live = new AbortController();
+      const w2 = {
+        on() {}, removeListener() {},
+        async request({ method }) {
+          if (method === 'eth_requestAccounts') live.abort();
+          return method === 'eth_chainId' ? '0x7a69' : [seller];
+        },
+      };
+      const rMid = await new EvmWalletAdapter(w2, 'fake', reg).connect('local-evm', live.signal);
+      assert.equal(rMid.ok, false);
+      assert.equal(rMid.error.code, 'CANCELLED', 'R2 H-1: mid-flight abort must not be bypassed');
+
+      // 4. Live valid signal MUST still connect cleanly
+      const liveOk = new AbortController();
+      const rOk = await a.connect('local-evm', liveOk.signal);
+      assert.equal(rOk.ok, true);
+      a.dispose();
+    } finally {
+      arrIterProto.next = origNext;
+      Array.prototype[Symbol.iterator] = origArrIter;
+      delete Object.prototype.done;
+      delete Object.prototype.value;
+    }
+  `);
 });
 
 test('EvmWalletAdapter resists Object.prototype pollution (value, toJSON, params, chain, protocolVersion, upgradeable, address) & Array.prototype[0] sparse asset injection', () => {

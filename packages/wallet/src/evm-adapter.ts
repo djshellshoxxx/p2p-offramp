@@ -40,7 +40,6 @@ const bigIntToString = NativeBigInt.prototype.toString;
 const stringCharCodeAt = String.prototype.charCodeAt;
 const stringFromCharCode = String.fromCharCode;
 const arrayIteratorSymbol: typeof Symbol.iterator = Symbol.iterator;
-const nativeArrayIterator = NativeArray.prototype[arrayIteratorSymbol];
 const MAX_SAFE_INTEGER = Number.MAX_SAFE_INTEGER;
 
 const setAdd = NativeSet.prototype.add;
@@ -117,9 +116,9 @@ type IsolatedSignalResult =
   | { readonly ok: false; readonly result: CoreResult<never> };
 
 /**
- * Validates and isolates an optional caller AbortSignal via captured AbortSignal.any([signal]) with
- * an own Array iterator and prototype check. Rejects Proxies (preventing Node kAborted symbol capture
- * and trap execution) while preserving shadowed native AbortSignals.
+ * Validates and isolates an optional caller AbortSignal via captured AbortSignal.any(iterable) using a
+ * null-prototype single-element iterable (immune to %ArrayIteratorPrototype%.next, Array.prototype[Symbol.iterator],
+ * and Object.prototype.{done,value}). Rejects Proxies and spoofed prototypes while preserving shadowed native signals.
  */
 function isolateSignal(signal: unknown): IsolatedSignalResult {
   if (signal === undefined) return { ok: true, signal: undefined };
@@ -127,17 +126,28 @@ function isolateSignal(signal: unknown): IsolatedSignalResult {
     return { ok: false, result: failure('INVALID_INPUT') };
   }
   try {
-    const list: AbortSignal[] = new NativeArray(1);
-    setIndex(list, 0, signal as AbortSignal);
-    const iterDesc = objectCreate(null) as PropertyDescriptor;
-    iterDesc.value = nativeArrayIterator;
-    iterDesc.configurable = true;
-    objectDefineProperty(list, arrayIteratorSymbol, iterDesc);
-    const wrapped = reflectApply(abortSignalAny, NativeAbortSignal, [list]);
-    if (objectGetPrototypeOf(signal) !== abortSignalPrototype || objectGetPrototypeOf(wrapped) !== abortSignalPrototype) {
+    let consumed = false;
+    let done = false;
+    const stepYield = objectCreate(null) as IteratorYieldResult<AbortSignal>;
+    stepYield.done = false;
+    stepYield.value = signal as AbortSignal;
+    const stepDone = objectCreate(null) as IteratorReturnResult<undefined>;
+    stepDone.done = true;
+    stepDone.value = undefined;
+    const iterator = objectCreate(null) as Iterator<AbortSignal>;
+    iterator.next = (): IteratorResult<AbortSignal> => {
+      if (done) return stepDone;
+      done = true;
+      consumed = true;
+      return stepYield;
+    };
+    const iterable = objectCreate(null) as Iterable<AbortSignal>;
+    iterable[arrayIteratorSymbol] = () => iterator;
+    const wrapped = reflectApply(abortSignalAny, NativeAbortSignal, [iterable]);
+    if (!consumed || objectGetPrototypeOf(signal) !== abortSignalPrototype || objectGetPrototypeOf(wrapped) !== abortSignalPrototype) {
       return { ok: false, result: failure('INVALID_INPUT') };
     }
-    if (reflectApply(abortSignalAbortedGet, wrapped, []) === true) {
+    if (reflectApply(abortSignalAbortedGet, wrapped, []) === true || reflectApply(abortSignalAbortedGet, signal as AbortSignal, []) === true) {
       return { ok: false, result: failure('CANCELLED') };
     }
     return { ok: true, signal: wrapped };
@@ -501,7 +511,7 @@ export class EvmWalletAdapter {
       return failure('UNSUPPORTED_PROVIDER');
     }
     const network = snapshotNetwork(this.#registry, networkId);
-    if (!network) return failure('UNSUPPORTED_PROVIDER');
+    if (!network || network.id !== networkId) return failure('UNSUPPORTED_PROVIDER');
     if (this.#generation >= MAX_SAFE_INTEGER - 1) return failure('LIMIT_EXCEEDED');
     const generation = ++this.#generation; this.#session = null;
     const guard = (): CoreResult<never> | null =>
