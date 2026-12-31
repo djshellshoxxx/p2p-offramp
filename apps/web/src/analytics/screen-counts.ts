@@ -25,56 +25,104 @@ export interface ScreenCountsObserver {
   /** Owner/lock/pagehide retirement is permanent; replacement sessions start off. */
   retire(): void;
 }
-const ZERO: ScreenCounts = Object.freeze({ home: 0, offers: 0, trade: 0, recovery: 0, settings: 0 });
+const NativeSet = Set;
+const objectCreate = Object.create;
+const objectFreeze = Object.freeze;
+const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const reflectApply = Reflect.apply;
+const numberToString = Number.prototype.toString;
+const setAdd = NativeSet.prototype.add;
+const setDelete = NativeSet.prototype.delete;
+const setHas = NativeSet.prototype.has;
+const setClear = NativeSet.prototype.clear;
+const setForEach = NativeSet.prototype.forEach;
+const setSizeGet = objectGetOwnPropertyDescriptor(NativeSet.prototype, 'size')!.get!;
+
+const ZERO: ScreenCounts = objectFreeze({ home: 0, offers: 0, trade: 0, recovery: 0, settings: 0 });
 const MAX_COUNT = 65535, MAX_EXPORT_UNITS = 1024, MAX_SUBSCRIBERS = 16;
+
+function isScreenCategory(value: unknown): value is ScreenCategory {
+  return value === 'home' || value === 'offers' || value === 'trade' || value === 'recovery' || value === 'settings';
+}
+
+function formatCount(value: number): string {
+  return reflectApply(numberToString, value, [10]) as string;
+}
+
+function formatExportJson(counts: ScreenCounts): string {
+  return '{\n' +
+    '  "format": "p2p-offramp/local-screen-counts/v1",\n' +
+    '  "counts": {\n' +
+    `    "home": ${formatCount(counts.home)},\n` +
+    `    "offers": ${formatCount(counts.offers)},\n` +
+    `    "trade": ${formatCount(counts.trade)},\n` +
+    `    "recovery": ${formatCount(counts.recovery)},\n` +
+    `    "settings": ${formatCount(counts.settings)}\n` +
+    '  }\n' +
+    '}\n';
+}
+
+function incrementCounts(counts: ScreenCounts, entry: ScreenCategory): ScreenCounts {
+  return objectFreeze({
+    home: entry === 'home' ? counts.home + 1 : counts.home,
+    offers: entry === 'offers' ? counts.offers + 1 : counts.offers,
+    trade: entry === 'trade' ? counts.trade + 1 : counts.trade,
+    recovery: entry === 'recovery' ? counts.recovery + 1 : counts.recovery,
+    settings: entry === 'settings' ? counts.settings + 1 : counts.settings,
+  });
+}
 
 export function createScreenCounts(): Readonly<{ controller: ScreenCountsController; observer: ScreenCountsObserver }> {
   let enabled = false, retired = false, foreground = false;
-  let category: ScreenCategory | null = null, counts = ZERO, preview: ScreenCountPreview | null = null;
-  let snapshot: ScreenCountSnapshot = Object.freeze({ enabled, retired, counts, preview });
-  const listeners = new Set<() => void>();
+  let category: ScreenCategory | null = null, counts = ZERO, preview: ScreenCountPreview | null = null, previewText: string | null = null;
+  let snapshot: ScreenCountSnapshot = objectFreeze({ enabled, retired, counts, preview });
+  const listeners = new NativeSet<() => void>();
   let notifying = false, dirty = false, activeListener: (() => void) | undefined;
-  const mutators = new Set<() => void>();
+  const mutators = new NativeSet<() => void>();
   const publish = () => {
-    snapshot = Object.freeze({ enabled, retired, counts, preview });
+    snapshot = objectFreeze({ enabled, retired, counts, preview });
     if (notifying) {
       dirty = true;
-      if (activeListener) mutators.add(activeListener);
+      if (activeListener) reflectApply(setAdd, mutators, [activeListener]);
       return;
     }
     notifying = true;
-    // A fixed cohort of at most16 listeners excludes each mutator after its first change.
+    // A fixed cohort of at most 16 listeners excludes each mutator after its first change.
     // Stable readers catch up synchronously; subscribing cannot enlarge this publication.
-    const cohort = [...listeners]; mutators.clear();
+    const cohort = objectCreate(null) as Record<number, () => void>;
+    let cohortLen = 0;
+    reflectApply(setForEach, listeners, [(fn: () => void) => { cohort[cohortLen++] = fn; }]);
+    reflectApply(setClear, mutators, []);
     try {
       do {
         dirty = false;
-        for (const listener of cohort) {
-          if (!listeners.has(listener) || mutators.has(listener)) continue;
+        for (let i = 0; i < cohortLen; i++) {
+          const listener = cohort[i]!;
+          if (!(reflectApply(setHas, listeners, [listener]) as boolean) || (reflectApply(setHas, mutators, [listener]) as boolean)) continue;
           activeListener = listener;
           try { listener(); } catch { /* UI observers cannot interrupt erasure. */ }
           finally { activeListener = undefined; }
         }
       } while (dirty);
     } finally {
-      notifying = false; activeListener = undefined; mutators.clear();
+      notifying = false; activeListener = undefined; reflectApply(setClear, mutators, []);
       // Reentrant retirement must reach stable readers before subscriptions are released.
-      if (retired) listeners.clear();
+      if (retired) reflectApply(setClear, listeners, []);
     }
   };
   const count = (entry: ScreenCategory) => {
-    if (counts[entry] < MAX_COUNT) counts = Object.freeze({ ...counts, [entry]: counts[entry] + 1 });
-    preview = null; publish();
+    if (counts[entry] < MAX_COUNT) counts = incrementCounts(counts, entry);
+    preview = null; previewText = null; publish();
   };
   const erase = () => {
     if (retired) return;
-    enabled = false; counts = ZERO; preview = null; publish();
+    enabled = false; counts = ZERO; preview = null; previewText = null; publish();
   };
-  const controller: ScreenCountsController = Object.freeze({
+  const controller: ScreenCountsController = objectFreeze({
     subscribe(listener: () => void) {
-      if (retired || typeof listener !== 'function' || listeners.size >= MAX_SUBSCRIBERS) return () => {};
-      listeners.add(listener);
-      return () => { listeners.delete(listener); };
+      if (retired || typeof listener !== 'function' || (reflectApply(setSizeGet, listeners, []) as number) >= MAX_SUBSCRIBERS) return () => {};
+      reflectApply(setAdd, listeners, [listener]);
+      return () => { reflectApply(setDelete, listeners, [listener]); };
     },
     getSnapshot: () => snapshot,
     optIn() {
@@ -87,29 +135,29 @@ export function createScreenCounts(): Readonly<{ controller: ScreenCountsControl
     reviewExport() {
       if (retired || !enabled || !foreground) return null;
       // Literal ASCII keys/format and bounded integers make this also the UTF-8 byte bound.
-      const text = JSON.stringify({ format: 'p2p-offramp/local-screen-counts/v1', counts }, null, 2) + '\n';
+      const text = formatExportJson(counts);
       if (text.length > MAX_EXPORT_UNITS) return null;
-      const issued = Object.freeze({ text }); preview = issued; publish();
+      const issued = objectFreeze({ text }); preview = issued; previewText = text; publish();
       return preview === issued && !retired && enabled && foreground ? issued : null;
     },
     confirmExport(input: unknown) {
       // Identity comparison reads no foreign fields/getters. Every count/consent/lifetime change revokes it.
-      return !retired && enabled && foreground && preview !== null && input === preview ? preview.text : null;
+      return !retired && enabled && foreground && preview !== null && input === preview ? previewText : null;
     },
   });
-  const observer: ScreenCountsObserver = Object.freeze({
+  const observer: ScreenCountsObserver = objectFreeze({
     commit(next: ScreenCategory | null, visible: boolean) {
-      if (retired || typeof visible !== 'boolean' || next !== null && !SCREEN_CATEGORIES.includes(next)) return;
+      if (retired || typeof visible !== 'boolean' || (next !== null && !isScreenCategory(next))) return;
       const entry = visible && (!foreground || next !== category);
       category = next; foreground = visible;
       if (enabled && entry && next !== null) count(next);
-      else if (!visible && preview !== null) { preview = null; publish(); }
+      else if (!visible && preview !== null) { preview = null; previewText = null; publish(); }
     },
     retire() {
       if (retired) return;
-      retired = true; enabled = false; foreground = false; category = null; counts = ZERO; preview = null;
+      retired = true; enabled = false; foreground = false; category = null; counts = ZERO; preview = null; previewText = null;
       publish();
     },
   });
-  return Object.freeze({ controller, observer });
+  return objectFreeze({ controller, observer });
 }
