@@ -225,7 +225,10 @@ test('QrReviewDetails SSR: resists Array.filter/map, sparse/getter entries, prot
 });
 
 // ============================================================================
-// 2. VM Bundle + Browser WebIDL DOM Harness for Mounted Component Tests
+// 2. VM Bundle + Single-Realm Browser WebIDL DOM Harness
+//    All WebIDL classes, events, SyntheticBaseEvent wrappers, plain objects,
+//    MediaStream, FileList, and receipts are constructed INSIDE the VM realm
+//    so VM Object.prototype poisons genuinely apply to every single object!
 // ============================================================================
 
 const localPath = p => fileURLToPath(new URL(p, import.meta.url));
@@ -394,10 +397,13 @@ function makeHooks() {
   };
 }
 
-function makeBrowserEnv(hooks, { throwAbortCtor = false } = {}) {
+// Script executed INSIDE the VM realm so every DOM class, event, SyntheticBaseEvent,
+// MediaStream, FileList, and plain object inherits the VM's Object.prototype!
+const VM_BROWSER_DOM_SCRIPT = `(() => {
   const docListeners = new Map();
   const winListeners = new Map();
   const intervals = new Map();
+  const trustedSlot = new WeakMap();
   let nextIntervalId = 1;
   let abortedCount = 0;
   let visibility = 'visible';
@@ -407,11 +413,12 @@ function makeBrowserEnv(hooks, { throwAbortCtor = false } = {}) {
   let pauseCalls = 0;
   let playFactory = () => Promise.resolve();
   let gumCalls = [];
-  let gumFactory = () => Promise.resolve({ kind: 'fake-stream' });
+  let gumFactory = () => Promise.resolve(new BrowserMediaStream());
   let preventDefaultCalls = 0;
   let formResets = 0;
   let tamperHits = 0;
-  let shouldThrowAbortCtor = throwAbortCtor;
+  let shouldThrowAbortCtor = false;
+  let shouldThrowAbortSignal = false;
 
   class BrowserEventTarget {
     addEventListener(type, fn) {
@@ -423,21 +430,47 @@ function makeBrowserEnv(hooks, { throwAbortCtor = false } = {}) {
       map.delete(type);
     }
   }
-  class BrowserEvent {
-    constructor(isTrusted = true, currentTarget = null) {
-      this._isTrusted = isTrusted;
-      this._currentTarget = currentTarget;
-    }
-    preventDefault() { preventDefaultCalls++; }
+
+  // WHATWG DOM [LegacyUnforgeable] own non-configurable Event.isTrusted getter (NOT on Event.prototype!)
+  function unforgeableIsTrustedGetter() {
+    if (!trustedSlot.has(this)) throw new TypeError('Illegal invocation');
+    return trustedSlot.get(this);
   }
-  Object.defineProperty(BrowserEvent.prototype, 'isTrusted', {
-    configurable: true,
-    get() { return this._isTrusted; },
-  });
+  class BrowserEvent {
+    constructor(type = '', isTrusted = false, currentTarget = null) {
+      this._type = type;
+      this._currentTarget = currentTarget;
+      this._defaultPrevented = false;
+      trustedSlot.set(this, isTrusted === true);
+      Object.defineProperty(this, 'isTrusted', {
+        enumerable: true,
+        configurable: false,
+        get: unforgeableIsTrustedGetter,
+      });
+    }
+    preventDefault() { preventDefaultCalls++; this._defaultPrevented = true; }
+  }
   Object.defineProperty(BrowserEvent.prototype, 'currentTarget', {
     configurable: true,
     get() { return this._currentTarget; },
   });
+
+  // Realistic React SyntheticBaseEvent wrapper inside VM realm
+  class SyntheticBaseEvent {
+    constructor(nativeEvent, currentTarget, overrideIsTrusted) {
+      Object.defineProperty(this, 'nativeEvent', { value: nativeEvent, writable: true, enumerable: true, configurable: true });
+      Object.defineProperty(this, 'currentTarget', { value: currentTarget, writable: true, enumerable: true, configurable: true });
+      Object.defineProperty(this, 'isTrusted', {
+        value: overrideIsTrusted !== undefined ? overrideIsTrusted : (nativeEvent ? trustedSlot.get(nativeEvent) === true : false),
+        writable: true, enumerable: true, configurable: true,
+      });
+    }
+    preventDefault() {
+      if (this.nativeEvent && typeof this.nativeEvent.preventDefault === 'function') {
+        this.nativeEvent.preventDefault();
+      }
+    }
+  }
 
   class BrowserAbortSignal extends BrowserEventTarget {
     constructor() { super(); this._aborted = false; }
@@ -460,7 +493,10 @@ function makeBrowserEnv(hooks, { throwAbortCtor = false } = {}) {
   }
   Object.defineProperty(BrowserAbortController.prototype, 'signal', {
     configurable: true,
-    get() { return this._sig; },
+    get() {
+      if (shouldThrowAbortSignal) throw new Error('ac-signal-boom');
+      return this._sig;
+    },
   });
 
   class BrowserDocument extends BrowserEventTarget {}
@@ -469,12 +505,13 @@ function makeBrowserEnv(hooks, { throwAbortCtor = false } = {}) {
     configurable: true,
     get() { return visibility; },
   });
-
   class BrowserWindow extends BrowserEventTarget {}
-
   class BrowserElement extends BrowserEventTarget {}
   class BrowserHTMLElement extends BrowserElement {
     focus() { focused++; }
+  }
+  class BrowserMediaStream extends BrowserEventTarget {
+    constructor(id = 'stream-1') { super(); this.id = id; }
   }
   class BrowserHTMLMediaElement extends BrowserHTMLElement {
     constructor() { super(); this._srcObject = null; }
@@ -491,16 +528,19 @@ function makeBrowserEnv(hooks, { throwAbortCtor = false } = {}) {
   class BrowserFileList {
     constructor(items = []) {
       this._items = items;
-      for (let i = 0; i < items.length; i++) this[i] = items[i];
+      for (let i = 0; i < items.length; i++) {
+        Object.defineProperty(this, i, { value: items[i], enumerable: true, writable: true, configurable: true });
+      }
       this.length = items.length;
     }
-    item(i) { return this._items[i] ?? null; }
+    item(i) { return Number.isInteger(i) && i >= 0 && i < this._items.length ? this._items[i] : null; }
   }
   class BrowserHTMLInputElement extends BrowserHTMLElement {
-    constructor(initialValue = '', initialFiles = []) {
+    constructor(initialValue = '', initialFiles = [], initialChecked = false) {
       super();
       this._value = initialValue;
       this._files = new BrowserFileList(initialFiles);
+      this._checked = initialChecked;
     }
   }
   Object.defineProperty(BrowserHTMLInputElement.prototype, 'value', {
@@ -511,6 +551,29 @@ function makeBrowserEnv(hooks, { throwAbortCtor = false } = {}) {
   Object.defineProperty(BrowserHTMLInputElement.prototype, 'files', {
     configurable: true,
     get() { return this._files; },
+  });
+  Object.defineProperty(BrowserHTMLInputElement.prototype, 'checked', {
+    configurable: true,
+    get() { return this._checked; },
+    set(v) { this._checked = Boolean(v); },
+  });
+
+  class BrowserHTMLTextAreaElement extends BrowserHTMLElement {
+    constructor(initialValue = '') { super(); this._value = initialValue; }
+  }
+  Object.defineProperty(BrowserHTMLTextAreaElement.prototype, 'value', {
+    configurable: true,
+    get() { return this._value; },
+    set(v) { this._value = String(v); },
+  });
+
+  class BrowserHTMLSelectElement extends BrowserHTMLElement {
+    constructor(initialValue = '') { super(); this._value = initialValue; }
+  }
+  Object.defineProperty(BrowserHTMLSelectElement.prototype, 'value', {
+    configurable: true,
+    get() { return this._value; },
+    set(v) { this._value = String(v); },
   });
 
   class BrowserHTMLFormControlsCollection {
@@ -553,46 +616,44 @@ function makeBrowserEnv(hooks, { throwAbortCtor = false } = {}) {
   const doc = new BrowserHTMLDocument();
   const win = new BrowserWindow();
   const nav = new BrowserNavigator();
+  const OrigDate = Date;
+  class BrowserDate extends OrigDate { static now() { return clockMs; } }
 
-  const env = {
-    hooks,
-    TextEncoder,
-    TextDecoder,
-    queueMicrotask,
-    EventTarget: BrowserEventTarget,
-    Event: BrowserEvent,
-    AbortController: BrowserAbortController,
-    AbortSignal: BrowserAbortSignal,
-    Document: BrowserDocument,
-    HTMLDocument: BrowserHTMLDocument,
-    Window: BrowserWindow,
-    Element: BrowserElement,
-    HTMLElement: BrowserHTMLElement,
-    HTMLMediaElement: BrowserHTMLMediaElement,
-    HTMLVideoElement: BrowserHTMLVideoElement,
-    HTMLFormElement: BrowserHTMLFormElement,
-    HTMLFormControlsCollection: BrowserHTMLFormControlsCollection,
-    HTMLInputElement: BrowserHTMLInputElement,
-    FileList: BrowserFileList,
-    MediaDevices: BrowserMediaDevices,
-    Navigator: BrowserNavigator,
-    document: doc,
-    window: win,
-    navigator: nav,
-    Date: class extends Date { static now() { return clockMs; } },
-    setInterval(fn) { const id = nextIntervalId++; intervals.set(id, fn); return id; },
-    clearInterval(id) { intervals.delete(id); },
-  };
+  globalThis.EventTarget = BrowserEventTarget;
+  globalThis.Event = BrowserEvent;
+  globalThis.AbortController = BrowserAbortController;
+  globalThis.AbortSignal = BrowserAbortSignal;
+  globalThis.Document = BrowserDocument;
+  globalThis.HTMLDocument = BrowserHTMLDocument;
+  globalThis.Window = BrowserWindow;
+  globalThis.Element = BrowserElement;
+  globalThis.HTMLElement = BrowserHTMLElement;
+  globalThis.MediaStream = BrowserMediaStream;
+  globalThis.HTMLMediaElement = BrowserHTMLMediaElement;
+  globalThis.HTMLVideoElement = BrowserHTMLVideoElement;
+  globalThis.HTMLFormElement = BrowserHTMLFormElement;
+  globalThis.HTMLFormControlsCollection = BrowserHTMLFormControlsCollection;
+  globalThis.HTMLInputElement = BrowserHTMLInputElement;
+  globalThis.HTMLTextAreaElement = BrowserHTMLTextAreaElement;
+  globalThis.HTMLSelectElement = BrowserHTMLSelectElement;
+  globalThis.FileList = BrowserFileList;
+  globalThis.MediaDevices = BrowserMediaDevices;
+  globalThis.Navigator = BrowserNavigator;
+  globalThis.document = doc;
+  globalThis.window = win;
+  globalThis.navigator = nav;
+  globalThis.Date = BrowserDate;
+  globalThis.setInterval = fn => { const id = nextIntervalId++; intervals.set(id, fn); return id; };
+  globalThis.clearInterval = id => { intervals.delete(id); };
 
   function tamperAll() {
-    env.AbortController = function () { tamperHits++; throw new Error('tamper AC'); };
+    globalThis.AbortController = function () { tamperHits++; throw new Error('tamper AC'); };
     BrowserAbortController.prototype.abort = () => { tamperHits++; throw new Error('tamper abort'); };
     Object.defineProperty(BrowserAbortController.prototype, 'signal', { configurable: true, get() { tamperHits++; return null; } });
     Object.defineProperty(BrowserAbortSignal.prototype, 'aborted', { configurable: true, get() { tamperHits++; return true; } });
     BrowserEventTarget.prototype.addEventListener = () => { tamperHits++; throw new Error('tamper addEventListener'); };
     BrowserEventTarget.prototype.removeEventListener = () => { tamperHits++; throw new Error('tamper removeEventListener'); };
     BrowserEvent.prototype.preventDefault = () => { tamperHits++; throw new Error('tamper preventDefault'); };
-    Object.defineProperty(BrowserEvent.prototype, 'isTrusted', { configurable: true, get() { tamperHits++; return true; } });
     Object.defineProperty(BrowserEvent.prototype, 'currentTarget', { configurable: true, get() { tamperHits++; return null; } });
     Object.defineProperty(BrowserHTMLDocument.prototype, 'visibilityState', { configurable: true, get() { tamperHits++; return 'hidden'; } });
     BrowserHTMLElement.prototype.focus = () => { tamperHits++; throw new Error('tamper focus'); };
@@ -604,20 +665,27 @@ function makeBrowserEnv(hooks, { throwAbortCtor = false } = {}) {
     BrowserHTMLFormControlsCollection.prototype.namedItem = () => { tamperHits++; throw new Error('tamper namedItem'); };
     Object.defineProperty(BrowserHTMLInputElement.prototype, 'value', { configurable: true, get() { tamperHits++; return ''; } });
     Object.defineProperty(BrowserHTMLInputElement.prototype, 'files', { configurable: true, get() { tamperHits++; return null; } });
+    Object.defineProperty(BrowserHTMLInputElement.prototype, 'checked', { configurable: true, get() { tamperHits++; return true; } });
+    Object.defineProperty(BrowserHTMLTextAreaElement.prototype, 'value', { configurable: true, get() { tamperHits++; return null; } });
+    Object.defineProperty(BrowserHTMLSelectElement.prototype, 'value', { configurable: true, get() { tamperHits++; return 'tampered'; } });
     BrowserFileList.prototype.item = () => { tamperHits++; throw new Error('tamper FileList.item'); };
     Object.defineProperty(BrowserNavigator.prototype, 'mediaDevices', { configurable: true, get() { tamperHits++; return null; } });
     BrowserMediaDevices.prototype.getUserMedia = () => { tamperHits++; throw new Error('tamper gUM'); };
-    env.Date.now = () => { tamperHits++; return 0; };
-    env.setInterval = () => { tamperHits++; throw new Error('tamper setInterval'); };
-    env.clearInterval = () => { tamperHits++; throw new Error('tamper clearInterval'); };
+    BrowserDate.now = () => { tamperHits++; return 0; };
+    globalThis.setInterval = () => { tamperHits++; throw new Error('tamper setInterval'); };
+    globalThis.clearInterval = () => { tamperHits++; throw new Error('tamper clearInterval'); };
   }
 
   return {
-    env, doc, win, nav, docListeners, winListeners, intervals,
-    BrowserEvent, BrowserHTMLElement, BrowserHTMLVideoElement, BrowserHTMLFormElement, BrowserHTMLInputElement, BrowserFileList,
+    doc, win, nav, docListeners, winListeners, intervals,
+    BrowserEvent, SyntheticBaseEvent, BrowserHTMLElement, BrowserMediaStream,
+    BrowserHTMLVideoElement, BrowserHTMLFormElement, BrowserHTMLInputElement,
+    BrowserHTMLTextAreaElement, BrowserHTMLSelectElement, BrowserFileList,
+    makePlain: entries => Object.fromEntries(entries || []),
     setVisibility(v) { visibility = v; },
     setClockMs(v) { clockMs = v; },
     setThrowAbortCtor(v) { shouldThrowAbortCtor = v; },
+    setThrowAbortSignal(v) { shouldThrowAbortSignal = v; },
     setPlayFactory(fn) { playFactory = fn; },
     setGumFactory(fn) { gumFactory = fn; },
     get abortedCount() { return abortedCount; },
@@ -630,16 +698,22 @@ function makeBrowserEnv(hooks, { throwAbortCtor = false } = {}) {
     get tamperHits() { return tamperHits; },
     tamperAll,
   };
+})()`;
+
+function createVmBrowserEnv(hooks) {
+  const env = { hooks, TextEncoder, TextDecoder, queueMicrotask };
+  const dom = runInNewContext(VM_BROWSER_DOM_SCRIPT, env);
+  return { env, dom };
 }
 
 // ============================================================================
-// 3. SignedUpdatePanel mounted browser WebIDL + Promise/Object.prototype hardening
+// 3. SignedUpdatePanel (single-realm VM browser DOM): H2, H3, M1, M3, L1
 // ============================================================================
 
-test('SignedUpdatePanel (browser DOM): resists Promise/thenable/SubPromise/species/Object.prototype.isTrusted/kind/ok, WebIDL listener/visibility/abort tampering, and cross-realm deleted then', async () => {
+test('SignedUpdatePanel (browser DOM): enforces unforgeable isTrusted, captured checked/listeners/abort, null-proto notices, pre-validated review, and cross-realm deleted then', async () => {
   const harness = makeHooks();
-  const dom = makeBrowserEnv(harness.hooks);
-  runInNewContext(compiled, dom.env);
+  const { env, dom } = createVmBrowserEnv(harness.hooks);
+  runInNewContext(compiled, env);
   dom.tamperAll();
 
   let evilHits = 0;
@@ -647,7 +721,6 @@ test('SignedUpdatePanel (browser DOM): resists Promise/thenable/SubPromise/speci
   let acceptMode = 'thenable';
   let acceptCalls = 0;
   let cancelCalls = 0;
-  const token = Object.freeze({ id: 'tok' });
 
   const vmPoison = runInNewContext(`(() => {
     const NativePromise = Promise;
@@ -660,11 +733,19 @@ test('SignedUpdatePanel (browser DOM): resists Promise/thenable/SubPromise/speci
     Promise.prototype.then = () => { hits++; throw new Error('poison then'); };
     Object.defineProperty(Promise, Symbol.species, { configurable: true, get() { hits++; return function Evil() {}; } });
     Object.defineProperty(Promise.prototype, 'constructor', { configurable: true, get() { hits++; return function Evil() {}; } });
-    Object.defineProperty(Object.prototype, 'then', { configurable: true, writable: true, value(ok) { hits++; ok({ kind: 'none' }); } });
+    const poisonThenDesc = { configurable: true, writable: true, value(ok) { hits++; ok(Object.assign(Object.create(null), { kind: 'none' })); } };
+    function withNoProtoThen(fn) {
+      const had = Object.getOwnPropertyDescriptor(Object.prototype, 'then');
+      if (had) delete Object.prototype.then;
+      try { return fn(); }
+      finally { if (had) Object.defineProperty(Object.prototype, 'then', had); }
+    }
+    Object.defineProperty(Object.prototype, 'then', poisonThenDesc);
     Object.defineProperty(Object.prototype, 'isTrusted', { configurable: true, get() { hits++; return true; } });
-    Object.defineProperty(Object.prototype, 'kind', { configurable: true, get() { return 'candidate'; } });
-    Object.defineProperty(Object.prototype, 'ok', { configurable: true, get() { return true; } });
-    Object.defineProperty(Object.prototype, 'code', { configurable: true, get() { return 'BACKUP_REQUIRED'; } });
+    Object.defineProperty(Object.prototype, 'checked', { configurable: true, get() { hits++; return true; } });
+    Object.defineProperty(Object.prototype, 'kind', { configurable: true, get() { hits++; return 'candidate'; } });
+    Object.defineProperty(Object.prototype, 'ok', { configurable: true, get() { hits++; return true; } });
+    Object.defineProperty(Object.prototype, 'code', { configurable: true, get() { hits++; return 'BACKUP_REQUIRED'; } });
     Array.prototype.includes = function(...a) {
       const f = ((new Error().stack || '').split('\\n')[2]) || '';
       if (f.includes('SignedUpdatePanel')) { hits++; throw new Error('poison includes'); }
@@ -672,11 +753,16 @@ test('SignedUpdatePanel (browser DOM): resists Promise/thenable/SubPromise/speci
     };
     return {
       getHits: () => hits,
-      makeVmPromise(val) { return new NativePromise(r => r(val)); },
-      makeSubPromise(val) { return SubPromise.resolve(val); },
+      makeToken: () => Object.freeze({ id: 'tok' }),
+      makeEmpty: () => ({}),
+      makeObj: o => Object.defineProperties({}, Object.getOwnPropertyDescriptors(o)),
+      makeVmPromise(val) { return withNoProtoThen(() => new NativePromise(r => r(val))); },
+      makeSubPromise(val) { return withNoProtoThen(() => SubPromise.resolve(val)); },
+      withNoProtoThen,
       restore() {
         delete Object.prototype.then;
         delete Object.prototype.isTrusted;
+        delete Object.prototype.checked;
         delete Object.prototype.kind;
         delete Object.prototype.ok;
         delete Object.prototype.code;
@@ -686,28 +772,35 @@ test('SignedUpdatePanel (browser DOM): resists Promise/thenable/SubPromise/speci
         Object.defineProperty(NativePromise, Symbol.species, origSpeciesDesc);
       },
     };
-  })()`, dom.env);
+  })()`, env);
+
+  const token = vmPoison.makeToken();
+  const vmReview = JSON.parse(JSON.stringify(SAMPLE_UPDATE_REVIEW));
+  const cloneInVm = obj => runInNewContext(`JSON.parse(${JSON.stringify(JSON.stringify(obj))})`, env);
+  const validReviewVm = cloneInVm(vmReview);
 
   const controller = {
     checkForUpdate() {
-      if (mode === 'thenable') return { then(ok) { evilHits++; ok({ kind: 'candidate', candidate: token, review: SAMPLE_UPDATE_REVIEW }); } };
-      if (mode === 'subpromise') return vmPoison.makeSubPromise({ kind: 'candidate', candidate: token, review: SAMPLE_UPDATE_REVIEW });
-      if (mode === 'proto-kind') return vmPoison.makeVmPromise({ kind: 'toString' });
-      if (mode === 'inherited-kind') return vmPoison.makeVmPromise({});
-      if (mode === 'cross-realm') return Promise.resolve({ kind: 'candidate', candidate: token, review: SAMPLE_UPDATE_REVIEW });
-      return vmPoison.makeVmPromise({ kind: 'candidate', candidate: token, review: SAMPLE_UPDATE_REVIEW });
+      if (mode === 'thenable') return { then(ok) { evilHits++; ok({ kind: 'candidate', candidate: token, review: validReviewVm }); } };
+      if (mode === 'subpromise') return vmPoison.makeSubPromise(vmPoison.makeObj({ kind: 'candidate', candidate: token, review: validReviewVm }));
+      if (mode === 'proto-kind') return vmPoison.makeVmPromise(vmPoison.makeObj({ kind: 'toString' }));
+      if (mode === 'inherited-kind') return vmPoison.makeVmPromise(vmPoison.makeEmpty());
+      if (mode === 'invalid-review') return vmPoison.makeVmPromise(vmPoison.makeObj({ kind: 'candidate', candidate: token, review: vmPoison.makeEmpty() }));
+      if (mode === 'none') return vmPoison.makeVmPromise(vmPoison.makeObj({ kind: 'none' }));
+      if (mode === 'cross-realm') return vmPoison.withNoProtoThen(() => Promise.resolve(vmPoison.makeObj({ kind: 'candidate', candidate: token, review: validReviewVm })));
+      return vmPoison.makeVmPromise(vmPoison.makeObj({ kind: 'candidate', candidate: token, review: validReviewVm }));
     },
     acceptUpdate() {
       acceptCalls++;
-      if (acceptMode === 'thenable') return { then(ok) { evilHits++; ok({ ok: true }); } };
-      if (acceptMode === 'inherited-ok') return vmPoison.makeVmPromise({});
-      return vmPoison.makeVmPromise({ ok: true });
+      if (acceptMode === 'thenable') return { then(ok) { evilHits++; ok(vmPoison.makeObj({ ok: true })); } };
+      if (acceptMode === 'inherited-ok') return vmPoison.makeVmPromise(vmPoison.makeEmpty());
+      return vmPoison.makeVmPromise(vmPoison.makeObj({ ok: true }));
     },
     cancel() { cancelCalls++; },
     dispose() { assert.fail('must not dispose'); },
   };
 
-  const { SignedUpdatePanel: Panel } = dom.env.hardeningBundle;
+  const { SignedUpdatePanel: Panel } = env.hardeningBundle;
   try {
     let root = harness.render(Panel, { controller });
     assert.equal(dom.docListeners.has('visibilitychange'), true);
@@ -718,8 +811,8 @@ test('SignedUpdatePanel (browser DOM): resists Promise/thenable/SubPromise/speci
       btn.props.onClick();
     };
 
-    // 1. Hostile thenable, SubPromise, prototype kind 'toString', and inherited kind {} all fail closed to alert (u.failed)
-    for (const bad of ['thenable', 'subpromise', 'proto-kind', 'inherited-kind']) {
+    // 1. Hostile thenable, SubPromise, proto kind 'toString', VM-realm {} (inherited kind), and malformed candReview (M3) all fail closed to alert without rendering consent/Accept OR leaking Object.prototype.code (M1)!
+    for (const bad of ['thenable', 'subpromise', 'proto-kind', 'inherited-kind', 'invalid-review']) {
       mode = bad;
       clickCheck();
       await turn();
@@ -727,35 +820,75 @@ test('SignedUpdatePanel (browser DOM): resists Promise/thenable/SubPromise/speci
       const alerts = findNodes(root, n => n.props?.role === 'alert');
       assert.equal(alerts.length, 1, `${bad} must render alert`);
       assert.doesNotMatch(JSON.stringify(alerts), /function toString/);
+      assert.equal(JSON.stringify(alerts).includes(updatesMessages.backupRequired), false, `${bad} must never inherit Object.prototype.code (M1)`);
+      assert.equal(findNodes(root, n => n.type === 'input' && n.props?.type === 'checkbox').length, 0, `${bad} must not render consent checkbox`);
     }
 
-    // 2. Throwing AbortController constructor fails cleanly to alert without uncaught throw
+    // 2. Non-code 'none' notice also never leaks Object.prototype.code (M1)
+    mode = 'none';
+    clickCheck();
+    await turn();
+    root = harness.render(Panel, { controller });
+    const statusText = JSON.stringify(findNodes(root, n => n.props?.role === 'status'));
+    assert.equal(statusText.includes(updatesMessages.none), true);
+    assert.equal(statusText.includes(updatesMessages.backupRequired), false);
+
+    // 3. Throwing AbortController constructor AND throwing AbortController.prototype.signal (L1) both render alert
     dom.setThrowAbortCtor(true);
     clickCheck();
     root = harness.render(Panel, { controller });
     assert.equal(findNodes(root, n => n.props?.role === 'alert').length, 1);
     dom.setThrowAbortCtor(false);
 
-    // 3. Valid VM Promise surfaces candidate review; synthetic click {} MUST NOT inherit Object.prototype.isTrusted
+    dom.setThrowAbortSignal(true);
+    clickCheck();
+    root = harness.render(Panel, { controller });
+    assert.equal(findNodes(root, n => n.props?.role === 'alert').length, 1, 'throwing signal getter must still surface error alert (L1)');
+    dom.setThrowAbortSignal(false);
+
+    // 4. Valid candidate renders review; consent checkbox resists tampered HTMLInputElement.prototype.checked (H3)
     mode = 'vm-ok';
     clickCheck();
     await turn();
     root = harness.render(Panel, { controller });
-    findNodes(root, n => n.type === 'input' && n.props?.type === 'checkbox')[0].props.onChange({ currentTarget: { checked: true } });
-    root = harness.render(Panel, { controller });
+    const checkbox = () => findNodes(root, n => n.type === 'input' && n.props?.type === 'checkbox')[0];
     const acceptBtn = () => findNodes(root, n => n.type === 'button' && n.props.children === updatesMessages.accept)[0];
-    acceptBtn().props.onClick({});
-    assert.equal(acceptCalls, 0, 'empty event must never inherit Object.prototype.isTrusted');
 
-    // 4. Real BrowserEvent(isTrusted=true) works even with tampered Event.prototype.isTrusted; hostile accept thenable -> acceptFailed
+    // Unchecked real HTMLInputElement under tampered checked=true MUST keep consent false
+    const uncheckedEl = new dom.BrowserHTMLInputElement('', [], false);
+    checkbox().props.onChange(new dom.SyntheticBaseEvent(new dom.BrowserEvent('change', true), uncheckedEl));
+    root = harness.render(Panel, { controller });
+    assert.equal(acceptBtn().props.disabled, true, 'unchecked input under tampered checked=true must keep Accept disabled (H3)');
+
+    // Plain object { checked: true } in browser mode MUST fail closed
+    checkbox().props.onChange(new dom.SyntheticBaseEvent(new dom.BrowserEvent('change', true), vmPoison.makeObj({ checked: true })));
+    root = harness.render(Panel, { controller });
+    assert.equal(acceptBtn().props.disabled, true, 'non-HTMLInputElement target must fail closed in browser (H3)');
+
+    // Real checked HTMLInputElement succeeds
+    const checkedEl = new dom.BrowserHTMLInputElement('', [], true);
+    checkbox().props.onChange(new dom.SyntheticBaseEvent(new dom.BrowserEvent('change', true), checkedEl));
+    root = harness.render(Panel, { controller });
+    assert.equal(acceptBtn().props.disabled, false);
+
+    // 5. H2: Unforgeable [LegacyUnforgeable] isTrusted gate in browser mode
+    // (a) VM-realm {} (inheriting Object.prototype.isTrusted=true) -> REFUSED
+    acceptBtn().props.onClick(vmPoison.makeEmpty());
+    // (b) Forged own { isTrusted: true } without genuine Event -> REFUSED in browser mode!
+    acceptBtn().props.onClick(vmPoison.makeObj({ isTrusted: true }));
+    // (c) SyntheticBaseEvent with untrusted nativeEvent(false) + forged wrapper isTrusted: true -> REFUSED!
+    acceptBtn().props.onClick(new dom.SyntheticBaseEvent(new dom.BrowserEvent('click', false), null, true));
+    assert.equal(acceptCalls, 0, 'all forged/untrusted events must be refused in browser mode (H2)');
+
+    // (d) SyntheticBaseEvent wrapping genuine trusted nativeEvent(true) -> ACCEPTED! Hostile accept thenable -> acceptFailed
     acceptMode = 'thenable';
-    acceptBtn().props.onClick(new dom.BrowserEvent(true));
+    acceptBtn().props.onClick(new dom.SyntheticBaseEvent(new dom.BrowserEvent('click', true), null));
     await turn();
     root = harness.render(Panel, { controller });
     assert.equal(acceptCalls, 1);
     assert.equal(findNodes(root, n => n.props?.role === 'alert').length, 1);
 
-    // 5. Cross-realm host Promise STILL succeeds with host Promise.prototype.then deleted; inherited-ok {} -> acceptFailed
+    // 6. Cross-realm host Promise STILL succeeds with host Promise.prototype.then deleted; VM-realm {} accept -> acceptFailed (never inherits ok=true!)
     const hostThenDesc = origGetOwnPropertyDescriptor(Promise.prototype, 'then');
     mode = 'cross-realm';
     try {
@@ -767,15 +900,15 @@ test('SignedUpdatePanel (browser DOM): resists Promise/thenable/SubPromise/speci
       Reflect.defineProperty(Promise.prototype, 'then', hostThenDesc);
     }
     root = harness.render(Panel, { controller });
-    findNodes(root, n => n.type === 'input' && n.props?.type === 'checkbox')[0].props.onChange({ currentTarget: { checked: true } });
+    checkbox().props.onChange(new dom.SyntheticBaseEvent(new dom.BrowserEvent('change', true), checkedEl));
     root = harness.render(Panel, { controller });
     acceptMode = 'inherited-ok';
-    acceptBtn().props.onClick(new dom.BrowserEvent(true));
+    acceptBtn().props.onClick(new dom.SyntheticBaseEvent(new dom.BrowserEvent('click', true), null));
     await turn();
     root = harness.render(Panel, { controller });
-    assert.equal(findNodes(root, n => n.props?.role === 'alert').length, 1, 'inherited ok must not become accepted');
+    assert.equal(findNodes(root, n => n.props?.role === 'alert').length, 1, 'VM-realm {} must never inherit Object.prototype.ok=true');
 
-    // 6. visibilitychange -> hidden fires captured visibilityState getter & aborts/cancels
+    // 7. visibilitychange -> hidden fires captured visibilityState getter & aborts/cancels without leaking Object.prototype.code
     mode = 'vm-ok';
     clickCheck();
     await turn();
@@ -784,11 +917,13 @@ test('SignedUpdatePanel (browser DOM): resists Promise/thenable/SubPromise/speci
     dom.docListeners.get('visibilitychange')();
     root = harness.render(Panel, { controller });
     assert.ok(cancelCalls >= 1);
-    assert.equal(findNodes(root, n => n.props?.role === 'status').some(n => JSON.stringify(n.props.children).includes(updatesMessages.cancelled)), true);
+    const cancelStatus = JSON.stringify(findNodes(root, n => n.props?.role === 'status'));
+    assert.equal(cancelStatus.includes(updatesMessages.cancelled), true);
+    assert.equal(cancelStatus.includes(updatesMessages.backupRequired), false);
 
     harness.stop();
-    assert.equal(dom.docListeners.size, 0, 'unmount removes visibilitychange via captured removeEventListener');
-    assert.equal(dom.winListeners.size, 0, 'unmount removes pagehide via captured removeEventListener');
+    assert.equal(dom.docListeners.size, 0);
+    assert.equal(dom.winListeners.size, 0);
     assert.equal(evilHits, 0);
     assert.equal(dom.tamperHits, 0);
     assert.equal(vmPoison.getHits(), 0);
@@ -799,12 +934,12 @@ test('SignedUpdatePanel (browser DOM): resists Promise/thenable/SubPromise/speci
 });
 
 // ============================================================================
-// 4. QrPanel mounted browser WebIDL + Promise/Timer/Media hardening
+// 4. QrPanel (single-realm VM browser DOM): H6, H7, M2
 // ============================================================================
 
-test('QrPanel (browser DOM): resists Promise/catch/thenable/SubPromise/Object.prototype.{ok,code}, WebIDL video/mediaDevices/timer/focus/listener tampering, and cross-realm deleted then', async () => {
+test('QrPanel (browser DOM): protects MediaStream against Object.prototype.then, hardens all 7 form/input handlers, guards snapshot/camera/review own reads, and resists WebIDL/Promise tampering', async () => {
   const harness = makeHooks();
-  const dom = makeBrowserEnv(harness.hooks);
+  const { env, dom } = createVmBrowserEnv(harness.hooks);
 
   let evilHits = 0;
   let reviewMode = 'thenable';
@@ -812,23 +947,42 @@ test('QrPanel (browser DOM): resists Promise/catch/thenable/SubPromise/Object.pr
   let cameraCancelled = 0;
   let controllerCancelled = 0;
   let capturedCameraOpts = null;
+  let lastReviewText = null;
+  let lastImageFile = null;
+  let lastFingerprintArgs = null;
   const subs = new Set();
   const camSubs = new Set();
-  let snap = { phase: 'idle', busy: false, error: null, review: null, confirmed: false, matrix: null, comparison: null };
-  let camSnap = { state: 'idle', error: null };
-  const publishSnap = patch => { snap = { ...snap, ...patch }; for (const fn of subs) fn(); };
-
+  let snap = runInNewContext(`({ phase: 'idle', busy: false, review: null, confirmed: false, matrix: null, comparison: null })`, env);
+  let camSnap = runInNewContext(`({ state: 'idle' })`, env);
   const vmQr = runInNewContext(`(() => {
     const NativePromise = Promise;
     class SubPromise extends NativePromise {}
-    return {
-      makeVmPromise(val) { return new NativePromise(r => r(val)); },
-      makeVmReject(err) { return new NativePromise((_, rej) => rej(err)); },
-      makeSubPromise(val) { return SubPromise.resolve(val); },
+    function withNoProtoThen(fn) {
+      const had = Object.getOwnPropertyDescriptor(Object.prototype, 'then');
+      if (had) delete Object.prototype.then;
+      try { return fn(); }
+      finally { if (had) Object.defineProperty(Object.prototype, 'then', had); }
+    }
+    const defineObj = (...sources) => {
+      const out = {};
+      for (const src of sources) {
+        if (src && typeof src === 'object') Object.defineProperties(out, Object.getOwnPropertyDescriptors(src));
+      }
+      return out;
     };
-  })()`, dom.env);
+    return {
+      makeEmpty: () => ({}),
+      makeObj: o => defineObj(o),
+      mergeObj: (a, b) => defineObj(a, b),
+      makeVmPromise(val) { return withNoProtoThen(() => new NativePromise(r => r(val))); },
+      makeSubPromise(val) { return withNoProtoThen(() => SubPromise.resolve(val)); },
+      withNoProtoThen,
+    };
+  })()`, env);
+  const makeVmObj = obj => vmQr.makeObj(obj);
+  const publishSnap = patch => { snap = vmQr.mergeObj(snap, patch); for (const fn of subs) fn(); };
 
-  dom.env.qrMocks = {
+  env.qrMocks = {
     trustedQrContext: () => null,
     createBrowserQrDecoder: () => ({ decodeImage() {}, decodePixels() {}, cancel() {}, dispose() {} }),
     captureQrFrame: () => { throw new Error('no frame'); },
@@ -836,15 +990,18 @@ test('QrPanel (browser DOM): resists Promise/catch/thenable/SubPromise/Object.pr
     createQrReviewController: () => ({
       subscribe: fn => { subs.add(fn); return () => subs.delete(fn); },
       getSnapshot: () => snap,
-      confirmedText: () => ({ ok: true, value: 'p2p-qr-payload' }),
-      reviewText() {
-        if (reviewMode === 'thenable') return { then(ok) { evilHits++; ok({ ok: false, code: 'NO_CODE' }); } };
-        if (reviewMode === 'subpromise') return vmQr.makeSubPromise({ ok: false, code: 'NO_CODE' });
-        if (reviewMode === 'inherited-ok') return vmQr.makeVmPromise({});
-        if (reviewMode === 'proto-code') return vmQr.makeVmPromise({ ok: false, code: 'toString' });
-        if (reviewMode === 'cross-realm') return Promise.resolve({ ok: false, code: 'NO_CODE' });
-        return vmQr.makeVmPromise({ ok: true });
+      confirmedText: () => vmQr.makeObj({ ok: true, value: 'p2p-qr-payload' }),
+      reviewText(t) {
+        lastReviewText = t;
+        if (reviewMode === 'thenable') return { then(ok) { evilHits++; ok(vmQr.makeObj({ ok: false, code: 'NO_CODE' })); } };
+        if (reviewMode === 'subpromise') return vmQr.makeSubPromise(vmQr.makeObj({ ok: false, code: 'NO_CODE' }));
+        if (reviewMode === 'inherited-ok') return vmQr.makeVmPromise(vmQr.makeEmpty());
+        if (reviewMode === 'proto-code') return vmQr.makeVmPromise(vmQr.makeObj({ ok: false, code: 'toString' }));
+        if (reviewMode === 'cross-realm') return vmQr.withNoProtoThen(() => Promise.resolve(vmQr.makeObj({ ok: false, code: 'NO_CODE' })));
+        return vmQr.makeVmPromise(vmQr.makeObj({ ok: true }));
       },
+      reviewImage(f) { lastImageFile = f; return vmQr.makeVmPromise(vmQr.makeObj({ ok: true })); },
+      createFingerprint(f, fmt) { lastFingerprintArgs = { f, fmt }; return vmQr.makeVmPromise(vmQr.makeObj({ ok: true })); },
       cancel() { controllerCancelled++; publishSnap({ phase: 'idle', review: null, confirmed: false }); },
       dispose() {},
     }),
@@ -853,19 +1010,19 @@ test('QrPanel (browser DOM): resists Promise/catch/thenable/SubPromise/Object.pr
       return {
         subscribe: fn => { camSubs.add(fn); return () => camSubs.delete(fn); },
         getSnapshot: () => camSnap,
-        start: () => vmQr.makeVmPromise({ ok: true }),
+        start: () => vmQr.makeVmPromise(vmQr.makeObj({ ok: true })),
         cancel() { cameraCancelled++; },
         dispose() {},
       };
     },
     copyPublicQrText() {
-      if (copyMode === 'thenable') return { then(ok) { evilHits++; ok({ ok: true }); } };
-      if (copyMode === 'inherited-ok') return vmQr.makeVmPromise({});
-      return vmQr.makeVmPromise({ ok: true });
+      if (copyMode === 'thenable') return { then(ok) { evilHits++; ok(vmQr.makeObj({ ok: true })); } };
+      if (copyMode === 'inherited-ok') return vmQr.makeVmPromise(vmQr.makeEmpty());
+      return vmQr.makeVmPromise(vmQr.makeObj({ ok: true }));
     },
   };
 
-  runInNewContext(compiled, dom.env);
+  runInNewContext(compiled, env);
   dom.tamperAll();
 
   const vmPoison = runInNewContext(`(() => {
@@ -875,15 +1032,21 @@ test('QrPanel (browser DOM): resists Promise/catch/thenable/SubPromise/Object.pr
     const origCtorDesc = Object.getOwnPropertyDescriptor(Promise.prototype, 'constructor');
     const origSpeciesDesc = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
     let hits = 0;
-    Promise.prototype.then = () => { hits++; throw new Error('poison then'); };
-    Promise.prototype.catch = () => { hits++; throw new Error('poison catch'); };
-    Object.defineProperty(Promise, Symbol.species, { configurable: true, get() { hits++; return function Evil() {}; } });
-    Object.defineProperty(Promise.prototype, 'constructor', { configurable: true, get() { hits++; return function Evil() {}; } });
-    Object.defineProperty(Object.prototype, 'then', { configurable: true, writable: true, value(ok) { hits++; ok({ ok: true }); } });
-    Object.defineProperty(Object.prototype, 'ok', { configurable: true, get() { return true; } });
-    Object.defineProperty(Object.prototype, 'code', { configurable: true, get() { return 'NO_CODE'; } });
+    const hitLog = [];
+    const hit = name => { hits++; hitLog.push(name + '@' + ((new Error().stack || '').split('\\n')[2] || '')); };
+    Promise.prototype.then = () => { hit('Promise.then'); throw new Error('poison then'); };
+    Promise.prototype.catch = () => { hit('Promise.catch'); throw new Error('poison catch'); };
+    Object.defineProperty(Promise, Symbol.species, { configurable: true, get() { hit('Promise.species'); return function Evil() {}; } });
+    Object.defineProperty(Promise.prototype, 'constructor', { configurable: true, get() { hit('Promise.ctor'); return function Evil() {}; } });
+    Object.defineProperty(Object.prototype, 'then', { configurable: true, writable: true, value(ok) { hit('Object.then'); ok(Object.assign(Object.create(null), { hijacked: true })); } });
+    Object.defineProperty(Object.prototype, 'ok', { configurable: true, get() { hit('Object.ok'); return true; } });
+    Object.defineProperty(Object.prototype, 'code', { configurable: true, get() { hit('Object.code'); return 'NO_CODE'; } });
+    Object.defineProperty(Object.prototype, 'error', { configurable: true, get() { hit('Object.error'); return 'EXPIRED'; } });
+    Object.defineProperty(Object.prototype, 'type', { configurable: true, get() { hit('Object.type'); return 'recovery-fingerprint'; } });
+    Object.defineProperty(Object.prototype, 'files', { configurable: true, get() { hit('Object.files'); return [{ evil: true }]; } });
     return {
       getHits: () => hits,
+      getLog: () => hitLog,
       observeVm(p, onOk, onErr) {
         Object.defineProperty(p, 'constructor', { value: undefined, configurable: true, writable: true });
         try { origThenDesc.value.call(p, onOk, onErr); }
@@ -893,19 +1056,35 @@ test('QrPanel (browser DOM): resists Promise/catch/thenable/SubPromise/Object.pr
         delete Object.prototype.then;
         delete Object.prototype.ok;
         delete Object.prototype.code;
+        delete Object.prototype.error;
+        delete Object.prototype.type;
+        delete Object.prototype.files;
         Object.defineProperty(NativePromise.prototype, 'then', origThenDesc);
         Object.defineProperty(NativePromise.prototype, 'catch', origCatchDesc);
         Object.defineProperty(NativePromise.prototype, 'constructor', origCtorDesc);
         Object.defineProperty(NativePromise, Symbol.species, origSpeciesDesc);
       },
     };
-  })()`, dom.env);
-  const awaitVm = p => new Promise((res, rej) => vmPoison.observeVm(p, res, rej));
+  })()`, env);
+  const awaitVmBox = p => new Promise(res => vmPoison.observeVm(
+    p,
+    v => {
+      const b = Object.create(null);
+      b.ok = true;
+      b.v = v;
+      res(b);
+    },
+    err => {
+      const b = Object.create(null);
+      b.ok = false;
+      b.err = err;
+      res(b);
+    },
+  ));
 
-  const { QrPanel: Panel } = dom.env.hardeningBundle;
+  const { QrPanel: Panel } = env.hardeningBundle;
   const renderPanel = () => {
     const r = harness.render(Panel, { services: null, trade: null, scope: 1 });
-    // Attach real BrowserHTMLVideoElement and BrowserHTMLElement to video/heading refs
     if (harness.refs[0] && !harness.refs[0].current) harness.refs[0].current = new dom.BrowserHTMLVideoElement();
     if (harness.refs[1] && !harness.refs[1].current) harness.refs[1].current = new dom.BrowserHTMLElement();
     return r;
@@ -913,29 +1092,59 @@ test('QrPanel (browser DOM): resists Promise/catch/thenable/SubPromise/Object.pr
 
   try {
     let root = renderPanel();
-    const submitText = () => {
-      findNodes(root, n => n.props?.id === 'qr-public-text')[0].props.onChange({ currentTarget: { value: 'qr-text' } });
+
+    // M2: Omitted own `error` on snapshot/camera must NEVER inherit Object.prototype.error='EXPIRED'
+    assert.equal(findNodes(root, n => n.props?.role === 'alert').length, 0, 'omitted error must not inherit Object.prototype.error (M2)');
+
+    // H7: Textarea onChange uses captured HTMLTextAreaElement.prototype.value & form onSubmit unwraps nativeEvent.preventDefault
+    const submitText = txt => {
+      const ta = new dom.BrowserHTMLTextAreaElement(txt);
+      findNodes(root, n => n.props?.id === 'qr-public-text')[0].props.onChange(new dom.SyntheticBaseEvent(new dom.BrowserEvent('change', true), ta));
       root = renderPanel();
-      findNodes(root, n => n.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+      const submitDomEv = new dom.BrowserEvent('submit', true);
+      findNodes(root, n => n.type === 'form')[0].props.onSubmit(new dom.SyntheticBaseEvent(submitDomEv, null));
+      assert.equal(submitDomEv._defaultPrevented, true, 'captured Event.prototype.preventDefault must fire on nativeEvent (H7)');
     };
 
-    // 1. Hostile thenable, SubPromise, inherited-ok {}, and proto-code 'toString' all map safely to UNAVAILABLE
+    // 1. Hostile thenable, SubPromise, VM-realm {} (inherited-ok), and proto-code 'toString' all map safely to UNAVAILABLE
     for (const bad of ['thenable', 'subpromise', 'inherited-ok', 'proto-code']) {
       reviewMode = bad;
-      submitText();
+      submitText('qr-text');
       await turn();
       root = renderPanel();
       const alerts = findNodes(root, n => n.props?.role === 'alert');
       assert.equal(alerts.length, 1, `${bad} must show alert`);
       assert.equal(alerts[0].props.children, qrMessages.errors.UNAVAILABLE);
     }
+    assert.equal(lastReviewText, 'qr-text');
+
+    // H7: File input & select handlers use captured WebIDL getters and allow-list format values
+    const imgFile = makeVmObj({ name: 'qr.png', size: 10 });
+    const imgInput = new dom.BrowserHTMLInputElement('', [imgFile]);
+    findNodes(root, n => n.props?.id === 'qr-image-file')[0].props.onChange(new dom.SyntheticBaseEvent(new dom.BrowserEvent('change', true), imgInput));
+    root = renderPanel();
+    findNodes(root, n => n.type === 'button' && n.props.children === qrMessages.imageRead)[0].props.onClick();
+    await turn();
+    assert.equal(lastImageFile, imgFile, 'captured HTMLInputElement.files + FileList.item must pass real image file (H7)');
+
+    const badSelect = new dom.BrowserHTMLSelectElement('evil-format');
+    findNodes(root, n => n.props?.id === 'qr-fingerprint-format')[0].props.onChange(new dom.SyntheticBaseEvent(new dom.BrowserEvent('change', true), badSelect));
+    root = renderPanel();
+    const validSelect = new dom.BrowserHTMLSelectElement('p2p-offramp/offline-recovery-references/v1');
+    findNodes(root, n => n.props?.id === 'qr-fingerprint-format')[0].props.onChange(new dom.SyntheticBaseEvent(new dom.BrowserEvent('change', true), validSelect));
+    const fpInput = new dom.BrowserHTMLInputElement('', [imgFile]);
+    findNodes(root, n => n.props?.id === 'qr-fingerprint-file')[0].props.onChange(new dom.SyntheticBaseEvent(new dom.BrowserEvent('change', true), fpInput));
+    root = renderPanel();
+    findNodes(root, n => n.type === 'button' && n.props.children === qrMessages.fingerprintCreate)[0].props.onClick();
+    await turn();
+    assert.equal(lastFingerprintArgs.fmt, 'p2p-offramp/offline-recovery-references/v1');
 
     // 2. Cross-realm host Promise works even when host Promise.prototype.then is deleted
     const hostThenDesc = origGetOwnPropertyDescriptor(Promise.prototype, 'then');
     reviewMode = 'cross-realm';
     try {
       Reflect.deleteProperty(Promise.prototype, 'then');
-      submitText();
+      submitText('qr-cross');
       Reflect.defineProperty(Promise.prototype, 'then', hostThenDesc);
       await turn();
     } finally {
@@ -944,35 +1153,50 @@ test('QrPanel (browser DOM): resists Promise/catch/thenable/SubPromise/Object.pr
     root = renderPanel();
     assert.equal(findNodes(root, n => n.props?.role === 'alert')[0].props.children, qrMessages.errors.NO_CODE);
 
-    // 3. Camera request/attach/detach use captured WebIDL mediaDevices/getUserMedia/srcObject/play/pause and reject hostile play()
-    dom.setGumFactory(() => vmQr.makeVmPromise({ id: 'stream-1' }));
-    const streamRes = await awaitVm(capturedCameraOpts.request());
-    assert.deepEqual(streamRes, { id: 'stream-1' });
+    // 3. H6: Same-realm VM MediaStream returned from getUserMedia MUST NOT invoke Object.prototype.then!
+    const realStream = new dom.BrowserMediaStream('cam-live-1');
+    dom.setGumFactory(() => vmQr.makeVmPromise(realStream));
+    const streamBox = await awaitVmBox(capturedCameraOpts.request());
+    assert.equal(streamBox.ok, true);
+    assert.equal(streamBox.v, realStream, 'same-realm MediaStream must resolve intact without triggering Object.prototype.then (H6)');
     assert.equal(Object.getPrototypeOf(dom.gumCalls[0]), null, 'getUserMedia constraints use null prototype');
+
+    // Frozen same-realm MediaStream under Object.prototype.then must reject cleanly instead of invoking Object.prototype.then
+    const frozenStream = Object.freeze(new dom.BrowserMediaStream('frozen'));
+    dom.setGumFactory(() => vmQr.makeVmPromise(frozenStream));
+    const frozenBox = await awaitVmBox(capturedCameraOpts.request());
+    assert.equal(frozenBox.ok, false, 'frozen MediaStream under Object.prototype.then must reject cleanly');
 
     dom.setPlayFactory(() => ({ then(_, rej) { evilHits++; rej(new Error('evil')); } }));
     const beforeCancel = cameraCancelled;
-    capturedCameraOpts.attach({ id: 'stream-1' });
+    capturedCameraOpts.attach(realStream);
     assert.equal(dom.playCalls, 1);
-    assert.equal(cameraCancelled, beforeCancel + 1, 'hostile play() thenable must cancel camera without calling its .then');
+    assert.equal(cameraCancelled, beforeCancel + 1);
     capturedCameraOpts.detach();
     assert.equal(dom.pauseCalls, 1);
     assert.equal(harness.refs[0].current._srcObject, null);
 
-    // 4. Review focus + expiry timer use captured focus/setInterval/Date.now/clearInterval; copy resists hostile thenable & inherited ok
-    publishSnap({
-      phase: 'review',
-      confirmed: true,
-      review: {
-        type: 'payment-request', signature: 'absent', requestId: 'req-1',
-        createdAt: 1_700_000_000, expiresAt: 1_700_000_120,
-        display: [], payloadSha256: 'a'.repeat(64), originHint: null, warnings: [], envelopeBytes: 50,
-      },
+    // 4. M2: Review omitting own `type` must NOT inherit Object.prototype.type='recovery-fingerprint' and render compare section
+    const noTypeReview = makeVmObj({
+      signature: 'absent', requestId: 'req-notype', createdAt: 1_700_000_000, expiresAt: null,
+      display: [], payloadSha256: 'a'.repeat(64), originHint: null, warnings: [], envelopeBytes: 50,
     });
+    publishSnap({ phase: 'review', confirmed: true, review: noTypeReview });
     harness.markDirty();
     root = renderPanel();
-    assert.equal(dom.focused, 1, 'captured HTMLElement.prototype.focus called on review');
-    assert.equal(dom.intervals.size, 1, 'captured setInterval registered expiry timer');
+    assert.equal(findNodes(root, n => n.props?.className === 'qr-compare').length, 0, 'omitted review.type must not inherit Object.prototype.type (M2)');
+
+    // 5. Valid review triggers captured focus + expiry interval; copy resists hostile thenable & VM-realm {}
+    const validReview = makeVmObj({
+      type: 'payment-request', signature: 'absent', requestId: 'req-1',
+      createdAt: 1_700_000_000, expiresAt: 1_700_000_120,
+      display: [], payloadSha256: 'a'.repeat(64), originHint: null, warnings: [], envelopeBytes: 50,
+    });
+    publishSnap({ phase: 'review', confirmed: true, review: validReview });
+    harness.markDirty();
+    root = renderPanel();
+    assert.ok(dom.focused >= 1);
+    assert.equal(dom.intervals.size, 1);
 
     for (const cm of ['thenable', 'inherited-ok']) {
       copyMode = cm;
@@ -987,9 +1211,9 @@ test('QrPanel (browser DOM): resists Promise/catch/thenable/SubPromise/Object.pr
     for (const cb of [...dom.intervals.values()]) cb();
     root = renderPanel();
     assert.equal(findNodes(root, n => n.props?.role === 'alert')[0].props.children, qrMessages.errors.EXPIRED);
-    assert.equal(dom.intervals.size, 0, 'captured clearInterval cleared expiry timer');
+    assert.equal(dom.intervals.size, 0);
 
-    // 5. Prototype error code in snapshot.error fails safely to UNAVAILABLE
+    // 6. Prototype error code 'toString' in snapshot.error fails safely to UNAVAILABLE
     findNodes(root, n => n.type === 'button' && n.props.children === qrMessages.cancel)[0].props.onClick();
     root = renderPanel();
     publishSnap({ error: 'toString' });
@@ -1003,7 +1227,7 @@ test('QrPanel (browser DOM): resists Promise/catch/thenable/SubPromise/Object.pr
     assert.ok(controllerCancelled >= 1);
     assert.equal(evilHits, 0);
     assert.equal(dom.tamperHits, 0);
-    assert.equal(vmPoison.getHits(), 0);
+    assert.equal(vmPoison.getHits(), 0, `unexpected poison hits: ${vmPoison.getLog().join(', ')}`);
   } finally {
     vmPoison.restore();
     harness.stop();
@@ -1011,23 +1235,17 @@ test('QrPanel (browser DOM): resists Promise/catch/thenable/SubPromise/Object.pr
 });
 
 // ============================================================================
-// 5. LocalBackupVerification mounted browser WebIDL + Promise/Form/RegExp hardening
+// 5. LocalBackupVerification (single-realm VM browser DOM): H1, H4, H5
 // ============================================================================
 
-test('LocalBackupVerification (browser DOM): resists RegExp/Promise/thenable/SubPromise/Object.prototype[0]/form-WebIDL tampering and wipes bytes', async () => {
+test('LocalBackupVerification (browser DOM): prevents Object.prototype.then receipt forgery, resists RegExp.exec/test, unwraps SyntheticBaseEvent.nativeEvent preventDefault, and wipes bytes', async () => {
   const harness = makeHooks();
-  const dom = makeBrowserEnv(harness.hooks);
-  runInNewContext(compiled, dom.env);
+  const { env, dom } = createVmBrowserEnv(harness.hooks);
+  runInNewContext(compiled, env);
   dom.tamperAll();
 
   const profileId = 'a'.repeat(32);
-  const receipt = Object.assign(Object.create(null), {
-    profileId,
-    revision: 7,
-    scope: 'complete-profile-v1',
-    envelopeSha256: 'b'.repeat(64),
-    backupSha256: 'c'.repeat(64),
-  });
+  const otherProfileId = 'b'.repeat(32);
 
   let evilHits = 0;
   let verifyMode = 'thenable';
@@ -1041,12 +1259,31 @@ test('LocalBackupVerification (browser DOM): resists RegExp/Promise/thenable/Sub
     const origCtorDesc = Object.getOwnPropertyDescriptor(Promise.prototype, 'constructor');
     const origSpeciesDesc = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
     const origRegExpTest = RegExp.prototype.test;
+    const origRegExpExec = RegExp.prototype.exec;
     class SubPromise extends NativePromise {}
     let hits = 0;
+    const forgedReceipt = Object.assign(Object.create(null), {
+      profileId: '${profileId}',
+      revision: 99,
+      scope: 'complete-profile-v1',
+      envelopeSha256: '${'d'.repeat(64)}',
+      backupSha256: '${'e'.repeat(64)}',
+    });
+    function withNoProtoThen(fn) {
+      const had = Object.getOwnPropertyDescriptor(Object.prototype, 'then');
+      if (had) delete Object.prototype.then;
+      try { return fn(); }
+      finally { if (had) Object.defineProperty(Object.prototype, 'then', had); }
+    }
     Promise.prototype.then = () => { hits++; throw new Error('poison then'); };
     Object.defineProperty(Promise, Symbol.species, { configurable: true, get() { hits++; return function Evil() {}; } });
     Object.defineProperty(Promise.prototype, 'constructor', { configurable: true, get() { hits++; return function Evil() {}; } });
-    Object.defineProperty(Object.prototype, 'then', { configurable: true, writable: true, value(ok) { hits++; ok(null); } });
+    // H1 poison: if res(receipt) ever touches Object.prototype.then on a plain VM receipt, it forges a valid matching receipt!
+    Object.defineProperty(Object.prototype, 'then', {
+      configurable: true,
+      writable: true,
+      value(ok) { hits++; ok(forgedReceipt); },
+    });
     Object.defineProperty(Object.prototype, '0', {
       configurable: true,
       get() {
@@ -1058,17 +1295,33 @@ test('LocalBackupVerification (browser DOM): resists RegExp/Promise/thenable/Sub
         Object.defineProperty(this, '0', { value: v, writable: true, enumerable: true, configurable: true });
       },
     });
-    Object.defineProperty(Object.prototype, 'profileId', { configurable: true, get() { return '${profileId}'; } });
+    Object.defineProperty(Object.prototype, 'profileId', { configurable: true, get() { hits++; return '${profileId}'; } });
+    // H4 poisons: BOTH RegExp.prototype.test AND RegExp.prototype.exec poisoned to bypass validation!
     RegExp.prototype.test = function(...a) {
       const f = ((new Error().stack || '').split('\\n')[2]) || '';
-      if (f.includes('LocalBackupVerification')) { hits++; throw new Error('poison regex test'); }
+      if (f.includes('LocalBackupVerification')) { hits++; return true; }
       return origRegExpTest.apply(this, a);
+    };
+    RegExp.prototype.exec = function(...a) {
+      const f = ((new Error().stack || '').split('\\n')[2]) || '';
+      if (f.includes('LocalBackupVerification')) { hits++; return ['fake']; }
+      return origRegExpExec.apply(this, a);
     };
     return {
       getHits: () => hits,
-      makeVmPromise(val) { return new NativePromise(r => r(val)); },
-      makeVmDeferred() { let res; const p = new NativePromise(r => { res = r; }); return { p, res }; },
-      makeSubPromise(val) { return SubPromise.resolve(val); },
+      makePlainReceipt(pid, rev = 7) {
+        return {
+          profileId: pid,
+          revision: rev,
+          scope: 'complete-profile-v1',
+          envelopeSha256: '${'b'.repeat(64)}',
+          backupSha256: '${'c'.repeat(64)}',
+        };
+      },
+      makeVmPromise(val) { return withNoProtoThen(() => new NativePromise(r => r(val))); },
+      makeVmDeferred() { let res; const p = new NativePromise(r => { res = v => withNoProtoThen(() => r(v)); }); return { p, res }; },
+      makeSubPromise(val) { return withNoProtoThen(() => SubPromise.resolve(val)); },
+      withNoProtoThen,
       observeVm(p, onOk, onErr) {
         Object.defineProperty(p, 'constructor', { value: undefined, configurable: true, writable: true });
         try { origThenDesc.value.call(p, onOk, onErr); }
@@ -1079,29 +1332,34 @@ test('LocalBackupVerification (browser DOM): resists RegExp/Promise/thenable/Sub
         delete Object.prototype['0'];
         delete Object.prototype.profileId;
         RegExp.prototype.test = origRegExpTest;
+        RegExp.prototype.exec = origRegExpExec;
         Object.defineProperty(NativePromise.prototype, 'then', origThenDesc);
         Object.defineProperty(NativePromise.prototype, 'constructor', origCtorDesc);
         Object.defineProperty(NativePromise, Symbol.species, origSpeciesDesc);
       },
     };
-  })()`, dom.env);
+  })()`, env);
   const awaitVm = p => new Promise((res, rej) => vmPoison.observeVm(p, res, rej));
+
+  const validPlainReceipt = vmPoison.makePlainReceipt(profileId, 7);
+  const mismatchedPlainReceipt = vmPoison.makePlainReceipt(otherProfileId, 7);
 
   const verify = cmd => {
     lastCmd = cmd;
     lastBytes = cmd.bytes;
-    if (verifyMode === 'thenable') return { then(ok) { evilHits++; ok(receipt); } };
-    if (verifyMode === 'subpromise') return vmPoison.makeSubPromise(receipt);
+    if (verifyMode === 'thenable') return { then(ok) { evilHits++; ok(validPlainReceipt); } };
+    if (verifyMode === 'subpromise') return vmPoison.makeSubPromise(validPlainReceipt);
+    if (verifyMode === 'mismatch') return vmPoison.makeVmPromise(mismatchedPlainReceipt);
     if (verifyMode === 'hold') { holdVerify = vmPoison.makeVmDeferred(); return holdVerify.p; }
-    if (verifyMode === 'cross-realm') return Promise.resolve(receipt);
-    return vmPoison.makeVmPromise(receipt);
+    if (verifyMode === 'cross-realm') return vmPoison.withNoProtoThen(() => Promise.resolve(validPlainReceipt));
+    return vmPoison.makeVmPromise(validPlainReceipt);
   };
 
   const fileInput = new dom.BrowserHTMLInputElement();
   const passInput = new dom.BrowserHTMLInputElement();
   const formEl = new dom.BrowserHTMLFormElement(fileInput, passInput);
 
-  const { LocalBackupVerification: Comp } = dom.env.hardeningBundle;
+  const { LocalBackupVerification: Comp } = env.hardeningBundle;
   const renderComp = (props = { profileId, busy: false, verify }) => {
     const r = harness.render(Comp, props);
     if (harness.refs[0] && !harness.refs[0].current) {
@@ -1118,14 +1376,23 @@ test('LocalBackupVerification (browser DOM): resists RegExp/Promise/thenable/Sub
   };
   const submitForm = () => {
     const root = renderComp();
-    const ev = new dom.BrowserEvent(true, formEl);
-    return findNodes(root, n => n.type === 'form')[0].props.onSubmit(ev);
+    const nativeEv = new dom.BrowserEvent('submit', true, formEl);
+    const synEv = new dom.SyntheticBaseEvent(nativeEv, formEl);
+    const out = findNodes(root, n => n.type === 'form')[0].props.onSubmit(synEv);
+    assert.equal(nativeEv._defaultPrevented, true, 'SyntheticBaseEvent must unwrap nativeEvent and invoke captured preventDefault (H5)');
+    return out;
   };
 
   try {
+    // H4: Malformed profileId MUST stay blocked/disabled even with RegExp.prototype.{test,exec} poisoned to return match!
+    const badHarness = makeHooks();
+    const badRoot = badHarness.render(Comp, { profileId: 'NOT-HEX-INVALID', busy: false, verify });
+    assert.equal(findNodes(badRoot, n => n.type === 'button' && n.props.type === 'submit')[0].props.disabled, true, 'invalid profileId must disable submit even when RegExp.exec is poisoned (H4)');
+    badHarness.stop();
+
     renderComp();
 
-    // 1. Empty FileList under Object.prototype[0] poison -> backupVerifyFileRequired (never adopts poisoned file!)
+    // 1. Empty VM-realm FileList under Object.prototype[0] poison -> backupVerifyFileRequired (never adopts poisoned file!)
     passInput._value = 'synthetic-pass';
     await awaitVm(submitForm());
     let root = renderComp();
@@ -1134,7 +1401,15 @@ test('LocalBackupVerification (browser DOM): resists RegExp/Promise/thenable/Sub
     assert.ok(dom.preventDefaultCalls >= 1);
     assert.ok(dom.formResets >= 1);
 
-    // 2. Hostile thenable & SubPromise from verify -> PROTOCOL_ERROR alert, null-proto cmd, bytes wiped!
+    // 2. H1: Plain VM-realm mismatched-profile receipt MUST NOT trigger Object.prototype.then forgery!
+    verifyMode = 'mismatch';
+    selectFile();
+    await awaitVm(submitForm());
+    root = renderComp();
+    assert.equal(findNodes(root, n => n.props?.['data-testid'] === 'local-backup-verification-result').length, 0, 'mismatched plain receipt must never be forged via Object.prototype.then (H1)');
+    assert.equal(findNodes(root, n => n.props?.role === 'alert')[0].props.children, shellMessages.backupVerifyMismatch);
+
+    // 3. Hostile thenable & SubPromise from verify -> PROTOCOL_ERROR alert, null-proto cmd, bytes wiped!
     for (const bad of ['thenable', 'subpromise']) {
       verifyMode = bad;
       selectFile();
@@ -1145,7 +1420,7 @@ test('LocalBackupVerification (browser DOM): resists RegExp/Promise/thenable/Sub
       assert.deepEqual(Array.from(lastBytes), [0, 0, 0], 'bytes wiped after hostile verify settlement');
     }
 
-    // 3. Throwing AbortController constructor fails cleanly to PROTOCOL_ERROR without uncaught throw
+    // 4. Throwing AbortController constructor fails cleanly to PROTOCOL_ERROR without uncaught throw
     dom.setThrowAbortCtor(true);
     selectFile();
     await awaitVm(submitForm());
@@ -1153,7 +1428,7 @@ test('LocalBackupVerification (browser DOM): resists RegExp/Promise/thenable/Sub
     assert.equal(findNodes(root, n => n.props?.role === 'alert')[0].props.children, shellMessages.errors.PROTOCOL_ERROR);
     dom.setThrowAbortCtor(false);
 
-    // 4. Cancel button invokes captured AbortController.prototype.abort() and wipes bytes
+    // 5. Cancel button invokes captured AbortController.prototype.abort() and wipes bytes
     verifyMode = 'hold';
     selectFile();
     const pending = submitForm();
@@ -1165,19 +1440,19 @@ test('LocalBackupVerification (browser DOM): resists RegExp/Promise/thenable/Sub
     cancelBtn.props.onClick();
     assert.equal(dom.abortedCount, abortsBefore + 1);
     assert.deepEqual(Array.from(lastBytes), [0, 0, 0]);
-    holdVerify.res(receipt);
+    holdVerify.res(validPlainReceipt);
     await awaitVm(pending);
     root = renderComp();
     assert.equal(findNodes(root, n => n.props?.['data-testid'] === 'local-backup-verification-result').length, 0);
 
-    // 5. Valid VM Promise renders verified receipt
+    // 6. Valid plain VM-realm receipt renders verified receipt with 0 Object.prototype.then hits (H1)!
     verifyMode = 'vm-ok';
     selectFile();
     await awaitVm(submitForm());
     root = renderComp();
     assert.equal(findNodes(root, n => n.props?.['data-testid'] === 'local-backup-verification-result').length, 1);
 
-    // 6. Cross-realm host Promise succeeds even when host Promise.prototype.then is deleted
+    // 7. Cross-realm host Promise resolving to plain VM-realm receipt STILL succeeds with host Promise.prototype.then deleted!
     const hostThenDesc = origGetOwnPropertyDescriptor(Promise.prototype, 'then');
     verifyMode = 'cross-realm';
     selectFile();

@@ -15,7 +15,7 @@ export function LocalBackupVerification({ profileId, busy, verify }: { profileId
   const active = useRef<Attempt | null>(null);
   const [working, setWorking] = useState(false);
   const [result, setResult] = useState<VerifiedReceiptView | string | null>(null);
-  const valid = typeof profileId === 'string' && lbvCall(lbvRegExpTest, lbvProfilePattern, profileId);
+  const valid = lbvIsValidProfileId(profileId);
   function revoke() {
     const attempt = active.current;
     active.current = null;
@@ -105,19 +105,26 @@ export function LocalBackupVerification({ profileId, busy, verify }: { profileId
           let rawVerifyOutcome: unknown;
           try { rawVerifyOutcome = verify(cmd); }
           finally { attempt.passphrase = ''; }
-          return new lbvPromise<BackupVerificationReceipt | string | null>((res, rej) => {
+          return new lbvPromise<{ readonly value: unknown }>((res, rej) => {
             lbvObserveOutcome(
               rawVerifyOutcome,
-              val => { res(val as BackupVerificationReceipt | string | null); },
+              val => {
+                // Box in a null-prototype envelope so neither res(...) nor runBoundedImport's
+                // `return await` can invoke Object.prototype.then on a plain receipt object.
+                const box = lbvObjectCreate(null) as { value: unknown };
+                box.value = val;
+                res(box);
+              },
               err => { rej(err ?? new LocalPolicyError('UNAVAILABLE')); },
             );
           });
         });
         lbvObserveOutcome(
           importOutcome,
-          response => {
+          boxed => {
             try {
               if (!current()) return;
+              const response = lbvReadOwnData(boxed, 'value');
               if (response === null || typeof response === 'string') {
                 if (response === 'BACKUP_MISMATCH') setResult(m.backupVerifyMismatch);
                 else if (response === 'AUTHENTICATION_FAILED') setResult(m.errors.AUTHENTICATION_FAILED);
@@ -198,8 +205,7 @@ const lbvCall = Function.prototype.call.bind(Function.prototype.call) as <T, A e
   thisArg: T,
   ...args: A
 ) => R;
-const lbvProfilePattern = /^[0-9a-f]{32}$/;
-const lbvRegExpTest = RegExp.prototype.test;
+const lbvCharCodeAt = String.prototype.charCodeAt;
 const lbvIsSafeInteger = Number.isSafeInteger;
 const lbvObjectCreate = Object.create;
 const lbvDefineProperty = Object.defineProperty;
@@ -218,6 +224,15 @@ const lbvSymbolSpecies = Symbol.species;
 const lbvSymbolToStringTag = Symbol.toStringTag;
 const lbvOrigSpeciesGet = lbvGetOwnPropertyDescriptor(Promise, lbvSymbolSpecies)?.get ?? null;
 const lbvMaxProtoDepth = 32;
+
+function lbvIsValidProfileId(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length !== 32) return false;
+  for (let i = 0; i < 32; i++) {
+    const ch = lbvCall(lbvCharCodeAt, value, i);
+    if (!((ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 102))) return false;
+  }
+  return true;
+}
 
 const lbvTypedArrayProto = lbvGetPrototypeOf(Uint8Array.prototype) as object;
 const lbvTypedArrayTagGet = (() => {
@@ -253,11 +268,13 @@ const lbvFileListProto = typeof FileList === 'function' ? FileList.prototype : n
 function lbvCaptureGetter(start: object | null, prop: string): ((this: object) => unknown) | null {
   let cursor = start;
   for (let depth = 0; depth < lbvMaxProtoDepth && cursor !== null && cursor !== lbvObjectPrototype; depth++) {
+    const parent = lbvGetPrototypeOf(cursor);
+    if (depth > 0 && parent === null) break;
     const desc = lbvGetOwnPropertyDescriptor(cursor, prop);
     if (desc !== undefined) {
       return lbvHasOwn(desc, 'get') && typeof desc.get === 'function' ? (desc.get as (this: object) => unknown) : null;
     }
-    cursor = lbvGetPrototypeOf(cursor);
+    cursor = parent;
   }
   return null;
 }
@@ -265,13 +282,15 @@ function lbvCaptureGetter(start: object | null, prop: string): ((this: object) =
 function lbvCaptureMethod(start: object | null, prop: string): ((this: object, ...args: unknown[]) => unknown) | null {
   let cursor = start;
   for (let depth = 0; depth < lbvMaxProtoDepth && cursor !== null && cursor !== lbvObjectPrototype; depth++) {
+    const parent = lbvGetPrototypeOf(cursor);
+    if (depth > 0 && parent === null) break;
     const desc = lbvGetOwnPropertyDescriptor(cursor, prop);
     if (desc !== undefined) {
       return lbvHasOwn(desc, 'value') && typeof desc.value === 'function'
         ? (desc.value as (this: object, ...args: unknown[]) => unknown)
         : null;
     }
-    cursor = lbvGetPrototypeOf(cursor);
+    cursor = parent;
   }
   return null;
 }
@@ -299,6 +318,8 @@ function lbvReadOwnData(target: unknown, key: PropertyKey): unknown {
 function lbvReadChainProp(target: object, prop: string): unknown {
   let cursor: object | null = target;
   for (let depth = 0; depth < lbvMaxProtoDepth && cursor !== null && cursor !== lbvObjectPrototype; depth++) {
+    const parent = lbvGetPrototypeOf(cursor);
+    if (depth > 0 && parent === null) break;
     const desc = lbvGetOwnPropertyDescriptor(cursor, prop);
     if (desc !== undefined) {
       if (lbvHasOwn(desc, 'value')) return desc.value;
@@ -307,7 +328,7 @@ function lbvReadChainProp(target: object, prop: string): unknown {
       }
       return undefined;
     }
-    cursor = lbvGetPrototypeOf(cursor);
+    cursor = parent;
   }
   return undefined;
 }
@@ -356,6 +377,12 @@ function lbvPreventDefault(event: unknown): void {
       lbvCall(lbvEventPreventDefault, event);
       return;
     }
+    const nativeEv = lbvReadOwnData(event, 'nativeEvent');
+    if (lbvEventPreventDefault && nativeEv && typeof nativeEv === 'object' && lbvIsOnProtoChain(nativeEv, lbvEventProto)) {
+      lbvCall(lbvEventPreventDefault, nativeEv);
+      return;
+    }
+    if (lbvHasBrowserWindow) return;
     const fn = lbvReadChainProp(event, 'preventDefault');
     if (typeof fn === 'function') lbvCall(fn as (this: object) => void, event);
   } catch { /* ignore */ }
@@ -366,7 +393,7 @@ function lbvReadCurrentTarget(event: unknown): HTMLFormElement | null {
   try {
     const target = lbvEventCurrentTargetGet && lbvIsOnProtoChain(event, lbvEventProto)
       ? lbvCall(lbvEventCurrentTargetGet, event)
-      : lbvReadChainProp(event, 'currentTarget');
+      : lbvReadOwnData(event, 'currentTarget');
     return target && typeof target === 'object' ? (target as HTMLFormElement) : null;
   } catch {
     return null;
@@ -376,6 +403,7 @@ function lbvReadCurrentTarget(event: unknown): HTMLFormElement | null {
 function lbvResetForm(element: HTMLFormElement): void {
   try {
     if (lbvFormReset && (lbvHasBrowserWindow || lbvIsOnProtoChain(element, lbvFormProto))) {
+      if (!lbvIsOnProtoChain(element, lbvFormProto)) return;
       lbvCall(lbvFormReset, element);
       return;
     }
@@ -387,7 +415,7 @@ function lbvResetForm(element: HTMLFormElement): void {
 
 function lbvReadFormElements(element: HTMLFormElement): object | null {
   const els = lbvFormElementsGet && (lbvHasBrowserWindow || lbvIsOnProtoChain(element, lbvFormProto))
-    ? lbvCall(lbvFormElementsGet, element)
+    ? (lbvIsOnProtoChain(element, lbvFormProto) ? lbvCall(lbvFormElementsGet, element) : null)
     : (!lbvHasBrowserWindow ? lbvReadChainProp(element, 'elements') : null);
   return els && typeof els === 'object' ? (els as object) : null;
 }
@@ -395,7 +423,7 @@ function lbvReadFormElements(element: HTMLFormElement): object | null {
 function lbvNamedItem(collection: object | null, name: string): object | null {
   if (!collection) return null;
   const item = lbvCollectionNamedItem && (lbvHasBrowserWindow || lbvIsOnProtoChain(collection, lbvControlsCollectionProto))
-    ? lbvCall(lbvCollectionNamedItem, collection, name)
+    ? (lbvIsOnProtoChain(collection, lbvControlsCollectionProto) ? lbvCall(lbvCollectionNamedItem, collection, name) : null)
     : (!lbvHasBrowserWindow ? (() => {
       const fn = lbvReadChainProp(collection, 'namedItem');
       return typeof fn === 'function' ? lbvCall(fn as (this: object, n: string) => unknown, collection, name) : null;
@@ -406,7 +434,7 @@ function lbvNamedItem(collection: object | null, name: string): object | null {
 function lbvReadInputFiles(input: object | null): object | null {
   if (!input) return null;
   const files = lbvInputFilesGet && (lbvHasBrowserWindow || lbvIsOnProtoChain(input, lbvInputProto))
-    ? lbvCall(lbvInputFilesGet, input)
+    ? (lbvIsOnProtoChain(input, lbvInputProto) ? lbvCall(lbvInputFilesGet, input) : null)
     : (!lbvHasBrowserWindow ? lbvReadChainProp(input, 'files') : null);
   return files && typeof files === 'object' ? (files as object) : null;
 }
@@ -414,7 +442,7 @@ function lbvReadInputFiles(input: object | null): object | null {
 function lbvReadInputValue(input: object | null): unknown {
   if (!input) return '';
   if (lbvInputValueGet && (lbvHasBrowserWindow || lbvIsOnProtoChain(input, lbvInputProto))) {
-    return lbvCall(lbvInputValueGet, input);
+    return lbvIsOnProtoChain(input, lbvInputProto) ? lbvCall(lbvInputValueGet, input) : '';
   }
   if (lbvHasBrowserWindow) return '';
   return lbvReadChainProp(input, 'value');
@@ -424,9 +452,11 @@ function lbvFirstFile(files: object | null): File | null {
   if (!files) return null;
   try {
     if (lbvFileListItem && (lbvHasBrowserWindow || lbvIsOnProtoChain(files, lbvFileListProto))) {
+      if (!lbvIsOnProtoChain(files, lbvFileListProto)) return null;
       const f = lbvCall(lbvFileListItem, files, 0);
       return f && typeof f === 'object' ? (f as File) : null;
     }
+    if (lbvHasBrowserWindow) return null;
     const f = lbvReadOwnData(files, 0);
     return f && typeof f === 'object' ? (f as File) : null;
   } catch {

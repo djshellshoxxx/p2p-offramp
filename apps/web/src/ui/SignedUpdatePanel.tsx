@@ -25,70 +25,38 @@ function reason(code: UpdateError): string {
 
 /** Display-only projection. Destinations and asset paths are text, never navigation links. */
 export function SignedUpdateReview({ review }: { readonly review: UpdateReview }) {
-  const current = suReadOwnData(review, 'current');
-  const candidate = suReadOwnData(review, 'candidate');
-  const minSchema = suNormalizeNonNegSafeInt(suReadOwnData(review, 'minStorageSchema'));
-  const maxSchema = suNormalizeNonNegSafeInt(suReadOwnData(review, 'maxStorageSchema'));
-  const destination = suReadOwnData(review, 'destination');
-  const freshOrigin = suReadOwnData(review, 'freshOriginAcceptedState');
-  const rawAssets = suReadOwnData(review, 'assets');
-
-  const curSeq = suNormalizeNonNegSafeInt(suReadOwnData(current, 'sequence'));
-  const curDigest = suReadOwnData(current, 'manifestSha256');
-  const curKey = suReadOwnData(current, 'keyId');
-
-  const candRelease = suReadOwnData(candidate, 'releaseId');
-  const candSeq = suNormalizeNonNegSafeInt(suReadOwnData(candidate, 'sequence'));
-  const candDigest = suReadOwnData(candidate, 'manifestSha256');
-  const candKey = suReadOwnData(candidate, 'keyId');
-  const candCommit = suReadOwnData(candidate, 'sourceCommit');
-  const candPred = suReadOwnData(candidate, 'predecessorDigest');
-
-  if (
-    curSeq === null || typeof curDigest !== 'string' || typeof curKey !== 'string' ||
-    typeof candRelease !== 'string' || candSeq === null || typeof candDigest !== 'string' ||
-    typeof candKey !== 'string' || typeof candCommit !== 'string' ||
-    (candPred !== null && candPred !== undefined && typeof candPred !== 'string') ||
-    minSchema === null || maxSchema === null || typeof destination !== 'string' ||
-    !suArrayIsArray(rawAssets)
-  ) {
-    return null;
-  }
+  const parsed = suParseReview(review);
+  if (!parsed) return null;
 
   const field = (label: string, value: string | number) => <><dt>{label}</dt><dd><code className="exact"><bdi dir="ltr">{value}</bdi></code></dd></>;
   const assetNodes: ReactElement[] = [];
-  let assetCount = 0;
-  for (let i = 0; i < rawAssets.length; i++) {
-    const asset = suReadOwnData(rawAssets, i);
-    const assetPath = suReadOwnData(asset, 'path');
-    const assetBytes = suNormalizeNonNegSafeInt(suReadOwnData(asset, 'bytes'));
-    const assetDigest = suReadOwnData(asset, 'sha256');
-    if (typeof assetPath !== 'string' || assetBytes === null || typeof assetDigest !== 'string') continue;
+  for (let i = 0; i < parsed.assets.length; i++) {
+    const asset = parsed.assets[i]!;
     suDefineProperty(
       assetNodes,
-      assetCount++,
+      i,
       suMakePlainDesc(
-        <li key={`${assetCount}-${assetPath}`}><dl className="terms">
-          {field(u.assetPath, assetPath)}{field(u.assetBytes, assetBytes)}{field(u.assetDigest, assetDigest)}
+        <li key={`${i}-${asset.path}`}><dl className="terms">
+          {field(u.assetPath, asset.path)}{field(u.assetBytes, asset.bytes)}{field(u.assetDigest, asset.sha256)}
         </dl></li>,
       ),
     );
   }
   const countVars = suObjectCreate(null) as { count: number };
-  countVars.count = assetCount;
+  countVars.count = parsed.assets.length;
   return <div className="update-review">
     <h3>{u.reviewTitle}</h3>
     <h4>{u.currentTitle}</h4><dl className="terms">
-      {field(u.sequence, curSeq)}{field(u.manifestDigest, curDigest)}{field(u.keyFingerprint, curKey)}
+      {field(u.sequence, parsed.curSeq)}{field(u.manifestDigest, parsed.curDigest)}{field(u.keyFingerprint, parsed.curKey)}
     </dl>
     <h4>{u.candidateTitle}</h4><dl className="terms">
-      {field(u.releaseId, candRelease)}{field(u.sequence, candSeq)}
-      {field(u.manifestDigest, candDigest)}{field(u.keyFingerprint, candKey)}
-      {field(u.sourceCommit, candCommit)}{field(u.predecessor, candPred ?? u.noPredecessor)}
-      {field(u.minSchema, minSchema)}{field(u.maxSchema, maxSchema)}{field(u.destination, destination)}
+      {field(u.releaseId, parsed.candRelease)}{field(u.sequence, parsed.candSeq)}
+      {field(u.manifestDigest, parsed.candDigest)}{field(u.keyFingerprint, parsed.candKey)}
+      {field(u.sourceCommit, parsed.candCommit)}{field(u.predecessor, parsed.candPred ?? u.noPredecessor)}
+      {field(u.minSchema, parsed.minSchema)}{field(u.maxSchema, parsed.maxSchema)}{field(u.destination, parsed.destination)}
     </dl>
     <p>{u.changesAbsent}</p>
-    {freshOrigin === true ? <p className="warning">{u.freshOrigin}</p> : null}
+    {parsed.freshOrigin ? <p className="warning">{u.freshOrigin}</p> : null}
     <details><summary>{message('updates', 'assetsSummary', countVars)}</summary>
       <ul>{assetNodes}</ul>
     </details>
@@ -121,9 +89,9 @@ export function SignedUpdatePanel({ controller = null }: { readonly controller?:
   useLayoutEffect(() => {
     mounted.current = true; setReview(null); setBusy(null); setConsent(false); setNotice(null);
     const hide = () => {
-      if (suDocumentVisibility() === 'hidden') { retire(); setNotice({ kind: 'cancelled' }); }
+      if (suDocumentVisibility() === 'hidden') { retire(); setNotice(suMakeNotice('cancelled')); }
     };
-    const leave = () => { retire(); setNotice({ kind: 'cancelled' }); };
+    const leave = () => { retire(); setNotice(suMakeNotice('cancelled')); };
     // The inert default has no request or candidate to retire. Do not claim a
     // Settings visibility listener until an actual controller is injected.
     const doc = suReadAmbientDocument();
@@ -162,16 +130,18 @@ export function SignedUpdatePanel({ controller = null }: { readonly controller?:
     const failCurrent = () => {
       if (abort === null) {
         if (mounted.current && owner.current === controller && captured === epoch.current && suDocumentVisibility() !== 'hidden') {
-          setNotice({ kind: kind === 'accept' ? 'acceptFailed' : 'failed' });
+          setNotice(suMakeNotice(kind === 'accept' ? 'acceptFailed' : 'failed'));
         }
       } else if (current()) {
-        setNotice({ kind: kind === 'accept' ? 'acceptFailed' : 'failed' });
+        setNotice(suMakeNotice(kind === 'accept' ? 'acceptFailed' : 'failed'));
       }
     };
     try {
       if (!suAbortController) throw new suTypeError('AbortController is unavailable.');
-      abort = new suAbortController();
-      signal = suReadControllerSignal(abort);
+      const nextAbort = new suAbortController();
+      const nextSignal = suReadControllerSignal(nextAbort);
+      abort = nextAbort;
+      signal = nextSignal;
       request.current = abort; candidate.current = null; setReview(null); setConsent(false); setNotice(null); setBusy(kind);
       if (kind === 'check') {
         const outcome = controller.checkForUpdate(signal);
@@ -185,25 +155,25 @@ export function SignedUpdatePanel({ controller = null }: { readonly controller?:
                 const candToken = suReadOwnData(result, 'candidate');
                 const candReview = suReadOwnData(result, 'review');
                 if (candToken !== null && (typeof candToken === 'object' || typeof candToken === 'function') &&
-                    candReview !== null && typeof candReview === 'object') {
+                    suParseReview(candReview) !== null) {
                   const next: Candidate = { owner: controller, epoch: captured, token: candToken as object, review: candReview as UpdateReview };
                   candidate.current = next; setReview(next);
                   return;
                 }
-                setNotice({ kind: 'failed' });
+                setNotice(suMakeNotice('failed'));
                 return;
               }
               if (rKind === 'none') {
-                setNotice({ kind: 'none' });
+                setNotice(suMakeNotice('none'));
                 return;
               }
               const validatedKind = suValidateCheckNoticeKind(rKind);
               if (validatedKind !== null) {
                 const rawReason = suReadOwnData(result, 'reason');
-                setNotice(typeof rawReason === 'string' ? { kind: validatedKind, code: rawReason as UpdateError } : { kind: validatedKind });
+                setNotice(suMakeNotice(validatedKind, typeof rawReason === 'string' ? (rawReason as UpdateError) : undefined));
                 return;
               }
-              setNotice({ kind: 'failed' });
+              setNotice(suMakeNotice('failed'));
             } finally {
               clearRequest();
             }
@@ -224,12 +194,12 @@ export function SignedUpdatePanel({ controller = null }: { readonly controller?:
               if (!current()) return;
               const ok = suReadOwnData(result, 'ok');
               if (ok === true) {
-                setNotice({ kind: 'accepted' });
+                setNotice(suMakeNotice('accepted'));
                 return;
               }
               const errObj = suReadOwnData(result, 'error');
               const errCode = suReadOwnData(errObj, 'code');
-              setNotice(typeof errCode === 'string' ? { kind: 'acceptFailed', code: errCode as UpdateError } : { kind: 'acceptFailed' });
+              setNotice(suMakeNotice('acceptFailed', typeof errCode === 'string' ? (errCode as UpdateError) : undefined));
             } finally {
               clearRequest();
             }
@@ -247,22 +217,24 @@ export function SignedUpdatePanel({ controller = null }: { readonly controller?:
   }
 
   const visible = review?.owner === controller && review.epoch === epoch.current && candidate.current === review ? review.review : null;
-  const error = notice !== null && suIsErrorNoticeKind(notice.kind);
+  const noticeKind = notice !== null ? suReadOwnData(notice, 'kind') as NonNullable<Notice>['kind'] : null;
+  const noticeCode = notice !== null ? suReadOwnData(notice, 'code') : undefined;
+  const error = noticeKind !== null && suIsErrorNoticeKind(noticeKind);
   return <section className="plain-section" aria-labelledby="signed-update-title" aria-busy={busy !== null}>
     <h2 id="signed-update-title">{u.title}</h2><p>{u.intro}</p>
     {!controller ? <p role="status">{u.unconfigured}</p> : <p>{u.configuredScope}</p>}
     <div className="actions">
       <button type="button" disabled={!controller || busy !== null} onClick={() => { run('check'); }}>{u.check}</button>
-      {busy || visible ? <button type="button" onClick={() => { retire(); setNotice({ kind: 'cancelled' }); }}>{u.cancel}</button> : null}
+      {busy || visible ? <button type="button" onClick={() => { retire(); setNotice(suMakeNotice('cancelled')); }}>{u.cancel}</button> : null}
       <a href="#/recovery">{u.backupAction}</a>
     </div>
     {busy ? <p role="status">{busy === 'check' ? u.checking : u.accepting}</p> : null}
-    {notice ? <div className={error ? 'notice error' : 'notice'} role={error ? 'alert' : 'status'}>
-      <p>{suNoticeCopy(notice.kind)}</p>{notice.code ? <p>{reason(notice.code)}</p> : null}
+    {noticeKind !== null ? <div className={error ? 'notice error' : 'notice'} role={error ? 'alert' : 'status'}>
+      <p>{suNoticeCopy(noticeKind)}</p>{typeof noticeCode === 'string' ? <p>{reason(noticeCode as UpdateError)}</p> : null}
     </div> : null}
     {visible ? <>
       <SignedUpdateReview review={visible} />
-      <label><input type="checkbox" checked={consent} onChange={event => setConsent(event.currentTarget.checked)} />{u.consent}</label>
+      <label><input type="checkbox" checked={consent} onChange={event => setConsent(suReadCheckedChange(event))} />{u.consent}</label>
       <div className="actions"><button type="button" className="primary" disabled={!consent || busy !== null}
         onClick={event => { if (suIsTrustedClick(event)) run('accept'); }}>{u.accept}</button></div>
     </> : null}
@@ -280,6 +252,7 @@ const suArrayIsArray = Array.isArray;
 const suIsSafeInteger = Number.isSafeInteger;
 const suObjectCreate = Object.create;
 const suDefineProperty = Object.defineProperty;
+const suObjectFreeze = Object.freeze;
 const suGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const suGetPrototypeOf = Object.getPrototypeOf;
 const suHasOwn = Object.hasOwn;
@@ -301,17 +274,44 @@ const suNativeWindow = typeof window === 'object' && window !== null ? (window a
 const suDocumentProto = typeof Document === 'function' ? Document.prototype : null;
 const suNativeDocProto = suNativeDocument ? suGetPrototypeOf(suNativeDocument) : suDocumentProto;
 const suEventTargetProto = typeof EventTarget === 'function' ? EventTarget.prototype : null;
-const suEventProto = typeof Event === 'function' ? Event.prototype : null;
+const suNativeEventCtor = typeof Event === 'function' ? Event : null;
+const suEventProto = suNativeEventCtor ? suNativeEventCtor.prototype : null;
+const suInputProto = typeof HTMLInputElement === 'function' ? HTMLInputElement.prototype : null;
 const suAbortController = typeof AbortController === 'function' ? AbortController : null;
+
+interface ParsedUpdateAsset {
+  readonly path: string;
+  readonly bytes: number;
+  readonly sha256: string;
+}
+
+interface ParsedUpdateReview {
+  readonly curSeq: number;
+  readonly curDigest: string;
+  readonly curKey: string;
+  readonly candRelease: string;
+  readonly candSeq: number;
+  readonly candDigest: string;
+  readonly candKey: string;
+  readonly candCommit: string;
+  readonly candPred: string | null;
+  readonly minSchema: number;
+  readonly maxSchema: number;
+  readonly destination: string;
+  readonly freshOrigin: boolean;
+  readonly assets: readonly ParsedUpdateAsset[];
+}
 
 function suCaptureGetter(start: object | null, prop: string): ((this: object) => unknown) | null {
   let cursor = start;
   for (let depth = 0; depth < suMaxProtoDepth && cursor !== null && cursor !== suObjectPrototype; depth++) {
+    const parent = suGetPrototypeOf(cursor);
+    if (depth > 0 && parent === null) break;
     const desc = suGetOwnPropertyDescriptor(cursor, prop);
     if (desc !== undefined) {
       return suHasOwn(desc, 'get') && typeof desc.get === 'function' ? (desc.get as (this: object) => unknown) : null;
     }
-    cursor = suGetPrototypeOf(cursor);
+    cursor = parent;
   }
   return null;
 }
@@ -319,13 +319,15 @@ function suCaptureGetter(start: object | null, prop: string): ((this: object) =>
 function suCaptureMethod(start: object | null, prop: string): ((this: object, ...args: unknown[]) => unknown) | null {
   let cursor = start;
   for (let depth = 0; depth < suMaxProtoDepth && cursor !== null && cursor !== suObjectPrototype; depth++) {
+    const parent = suGetPrototypeOf(cursor);
+    if (depth > 0 && parent === null) break;
     const desc = suGetOwnPropertyDescriptor(cursor, prop);
     if (desc !== undefined) {
       return suHasOwn(desc, 'value') && typeof desc.value === 'function'
         ? (desc.value as (this: object, ...args: unknown[]) => unknown)
         : null;
     }
-    cursor = suGetPrototypeOf(cursor);
+    cursor = parent;
   }
   return null;
 }
@@ -353,6 +355,8 @@ function suReadOwnData(target: unknown, key: PropertyKey): unknown {
 function suReadChainProp(target: object, prop: string): unknown {
   let cursor: object | null = target;
   for (let depth = 0; depth < suMaxProtoDepth && cursor !== null && cursor !== suObjectPrototype; depth++) {
+    const parent = suGetPrototypeOf(cursor);
+    if (depth > 0 && parent === null) break;
     const desc = suGetOwnPropertyDescriptor(cursor, prop);
     if (desc !== undefined) {
       if (suHasOwn(desc, 'value')) return desc.value;
@@ -361,7 +365,7 @@ function suReadChainProp(target: object, prop: string): unknown {
       }
       return undefined;
     }
-    cursor = suGetPrototypeOf(cursor);
+    cursor = parent;
   }
   return undefined;
 }
@@ -384,10 +388,101 @@ function suNormalizeNonNegSafeInt(v: unknown): number | null {
   return v === 0 ? 0 : v;
 }
 
+function suMakeNotice(kind: NonNullable<Notice>['kind'], code?: UpdateError): NonNullable<Notice> {
+  const out = suObjectCreate(null) as { kind: NonNullable<Notice>['kind']; code?: UpdateError };
+  out.kind = kind;
+  if (code !== undefined) out.code = code;
+  return suObjectFreeze(out);
+}
+
+function suParseReview(review: unknown): ParsedUpdateReview | null {
+  const current = suReadOwnData(review, 'current');
+  const candidate = suReadOwnData(review, 'candidate');
+  const minSchema = suNormalizeNonNegSafeInt(suReadOwnData(review, 'minStorageSchema'));
+  const maxSchema = suNormalizeNonNegSafeInt(suReadOwnData(review, 'maxStorageSchema'));
+  const destination = suReadOwnData(review, 'destination');
+  const freshOrigin = suReadOwnData(review, 'freshOriginAcceptedState');
+  const rawAssets = suReadOwnData(review, 'assets');
+
+  const curSeq = suNormalizeNonNegSafeInt(suReadOwnData(current, 'sequence'));
+  const curDigest = suReadOwnData(current, 'manifestSha256');
+  const curKey = suReadOwnData(current, 'keyId');
+
+  const candRelease = suReadOwnData(candidate, 'releaseId');
+  const candSeq = suNormalizeNonNegSafeInt(suReadOwnData(candidate, 'sequence'));
+  const candDigest = suReadOwnData(candidate, 'manifestSha256');
+  const candKey = suReadOwnData(candidate, 'keyId');
+  const candCommit = suReadOwnData(candidate, 'sourceCommit');
+  const candPred = suReadOwnData(candidate, 'predecessorDigest');
+
+  if (
+    curSeq === null || typeof curDigest !== 'string' || typeof curKey !== 'string' ||
+    typeof candRelease !== 'string' || candSeq === null || typeof candDigest !== 'string' ||
+    typeof candKey !== 'string' || typeof candCommit !== 'string' ||
+    (candPred !== null && candPred !== undefined && typeof candPred !== 'string') ||
+    minSchema === null || maxSchema === null || typeof destination !== 'string' ||
+    !suArrayIsArray(rawAssets)
+  ) {
+    return null;
+  }
+
+  const assets: ParsedUpdateAsset[] = [];
+  let assetCount = 0;
+  for (let i = 0; i < rawAssets.length; i++) {
+    const asset = suReadOwnData(rawAssets, i);
+    const assetPath = suReadOwnData(asset, 'path');
+    const assetBytes = suNormalizeNonNegSafeInt(suReadOwnData(asset, 'bytes'));
+    const assetDigest = suReadOwnData(asset, 'sha256');
+    if (typeof assetPath !== 'string' || assetBytes === null || typeof assetDigest !== 'string') continue;
+    const item = suObjectCreate(null) as { path: string; bytes: number; sha256: string };
+    item.path = assetPath;
+    item.bytes = assetBytes;
+    item.sha256 = assetDigest;
+    suDefineProperty(assets, assetCount++, suMakePlainDesc(suObjectFreeze(item)));
+  }
+
+  const parsed = suObjectCreate(null) as {
+    curSeq: number; curDigest: string; curKey: string;
+    candRelease: string; candSeq: number; candDigest: string; candKey: string;
+    candCommit: string; candPred: string | null; minSchema: number; maxSchema: number;
+    destination: string; freshOrigin: boolean; assets: readonly ParsedUpdateAsset[];
+  };
+  parsed.curSeq = curSeq;
+  parsed.curDigest = curDigest;
+  parsed.curKey = curKey;
+  parsed.candRelease = candRelease;
+  parsed.candSeq = candSeq;
+  parsed.candDigest = candDigest;
+  parsed.candKey = candKey;
+  parsed.candCommit = candCommit;
+  parsed.candPred = typeof candPred === 'string' ? candPred : null;
+  parsed.minSchema = minSchema;
+  parsed.maxSchema = maxSchema;
+  parsed.destination = destination;
+  parsed.freshOrigin = freshOrigin === true;
+  parsed.assets = suObjectFreeze(assets);
+  return suObjectFreeze(parsed);
+}
+
 const suDocVisibilityGet = suCaptureGetter(suNativeDocProto, 'visibilityState') ?? suCaptureGetter(suDocumentProto, 'visibilityState');
 const suEventTargetAdd = suCaptureMethod(suEventTargetProto, 'addEventListener');
 const suEventTargetRemove = suCaptureMethod(suEventTargetProto, 'removeEventListener');
-const suEventIsTrustedGet = suCaptureGetter(suEventProto, 'isTrusted');
+const suEventCurrentTargetGet = suCaptureGetter(suEventProto, 'currentTarget');
+const suInputCheckedGet = suCaptureGetter(suInputProto, 'checked');
+// Capture WHATWG DOM [LegacyUnforgeable] own non-configurable Event.isTrusted getter (or prototype getter when present).
+const suEventIsTrustedGet: ((this: object) => unknown) | null = (() => {
+  const fromProto = suCaptureGetter(suEventProto, 'isTrusted');
+  if (fromProto) return fromProto;
+  if (!suNativeEventCtor) return null;
+  try {
+    const probe = new suNativeEventCtor('probe');
+    const desc = suGetOwnPropertyDescriptor(probe, 'isTrusted');
+    if (desc && desc.configurable === false && suHasOwn(desc, 'get') && typeof desc.get === 'function') {
+      return desc.get as (this: object) => unknown;
+    }
+  } catch { /* ignore */ }
+  return null;
+})();
 const suAbortControllerAbort = suAbortController ? suCaptureMethod(suAbortController.prototype, 'abort') : null;
 const suAbortControllerSignalGet = suAbortController ? suCaptureGetter(suAbortController.prototype, 'signal') : null;
 const suAbortSignalProto: object | null = (() => {
@@ -428,7 +523,11 @@ function suDocumentVisibility(): unknown {
   if (!doc) return undefined;
   try {
     if (suDocVisibilityGet && (suHasBrowserWindow || suIsOnProtoChain(doc, suDocumentProto) || suIsOnProtoChain(doc, suNativeDocProto))) {
-      return suCall(suDocVisibilityGet, doc);
+      const nativeVal = suCall(suDocVisibilityGet, doc);
+      if (nativeVal !== 'visible') return nativeVal;
+      const ownVal = suReadOwnData(doc, 'visibilityState');
+      if (typeof ownVal === 'string' && ownVal !== 'visible') return ownVal;
+      return nativeVal;
     }
     if (suHasBrowserWindow) return 'hidden';
     return suReadChainProp(doc, 'visibilityState');
@@ -461,17 +560,50 @@ function suRemoveListener(target: object, type: string, listener: () => void): v
   } catch { /* ignore */ }
 }
 
+function suReadTrustedFromDomEvent(domEv: object): boolean {
+  if (!suIsOnProtoChain(domEv, suEventProto)) return false;
+  if (suEventIsTrustedGet) {
+    try { return suCall(suEventIsTrustedGet, domEv) === true; }
+    catch { return false; }
+  }
+  const ownDesc = suGetOwnPropertyDescriptor(domEv, 'isTrusted');
+  if (ownDesc && ownDesc.configurable === false && suHasOwn(ownDesc, 'get') && typeof ownDesc.get === 'function') {
+    try { return suCall(ownDesc.get as (this: object) => unknown, domEv) === true; }
+    catch { return false; }
+  }
+  return false;
+}
+
 function suIsTrustedClick(event: unknown): boolean {
   if (!event || typeof event !== 'object') return false;
   try {
-    if (suEventIsTrustedGet && suIsOnProtoChain(event, suEventProto)) {
-      return suCall(suEventIsTrustedGet, event) === true;
+    if (suIsOnProtoChain(event, suEventProto)) {
+      return suReadTrustedFromDomEvent(event);
     }
     const nativeEv = suReadOwnData(event, 'nativeEvent');
-    if (nativeEv && typeof nativeEv === 'object' && suEventIsTrustedGet && suIsOnProtoChain(nativeEv, suEventProto)) {
-      return suCall(suEventIsTrustedGet, nativeEv) === true;
+    if (nativeEv && typeof nativeEv === 'object' && suIsOnProtoChain(nativeEv, suEventProto)) {
+      return suReadTrustedFromDomEvent(nativeEv);
     }
-    return suReadChainProp(event, 'isTrusted') === true;
+    if (suHasBrowserWindow) return false;
+    return suReadOwnData(event, 'isTrusted') === true;
+  } catch {
+    return false;
+  }
+}
+
+function suReadCheckedChange(event: unknown): boolean {
+  if (!event || typeof event !== 'object') return false;
+  try {
+    const target = suEventCurrentTargetGet && suIsOnProtoChain(event, suEventProto)
+      ? suCall(suEventCurrentTargetGet, event)
+      : suReadOwnData(event, 'currentTarget');
+    if (!target || typeof target !== 'object') return false;
+    if (suInputCheckedGet && (suHasBrowserWindow || suIsOnProtoChain(target, suInputProto))) {
+      if (!suIsOnProtoChain(target, suInputProto)) return false;
+      return suCall(suInputCheckedGet, target) === true;
+    }
+    if (suHasBrowserWindow) return false;
+    return suReadOwnData(target, 'checked') === true;
   } catch {
     return false;
   }

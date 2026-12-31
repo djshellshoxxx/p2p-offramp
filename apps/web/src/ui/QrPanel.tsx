@@ -137,6 +137,19 @@ export function QrPanel({ services, trade, scope }: { readonly services: AppServ
     generation.current++; bundle.camera.cancel(); bundle.controller.cancel(); bundle.decoder.cancel();
     clearInputs(); setShowSymbol(false); setNotice(null);
   };
+  const snapPhase = qpReadOwnData(snapshot, 'phase');
+  const snapConfirmed = qpReadOwnData(snapshot, 'confirmed') === true;
+  const snapBusy = qpReadOwnData(snapshot, 'busy') === true;
+  const snapError = qpReadOwnData(snapshot, 'error');
+  const snapReview = qpReadOwnData(snapshot, 'review') as QrImportReview | null | undefined;
+  const snapMatrix = qpReadOwnData(snapshot, 'matrix') as typeof snapshot.matrix;
+  const snapComparison = qpReadOwnData(snapshot, 'comparison');
+  const camState = qpReadOwnData(camera, 'state');
+  const camError = qpReadOwnData(camera, 'error');
+  const reviewRequestId = qpReadOwnData(snapReview, 'requestId');
+  const reviewType = qpReadOwnData(snapReview, 'type');
+  const reviewEnvelopeBytes = qpNormalizeNonNegSafeInt(qpReadOwnData(snapReview, 'envelopeBytes'));
+
   useLayoutEffect(() => {
     if (bundle.retired) { setBundle(createBundle()); return; }
     const hidden = () => { if (qpDocumentVisibility() !== 'visible') discard(); };
@@ -153,15 +166,15 @@ export function QrPanel({ services, trade, scope }: { readonly services: AppServ
   }, [bundle]);
   useLayoutEffect(() => { discard(); }, [bundle, services, scope]);
   useLayoutEffect(() => {
-    if (snapshot.phase === 'review' && reviewHeading.current) qpFocusElement(reviewHeading.current);
-    const expiry = qpNormalizeNonNegSafeInt(qpReadOwnData(snapshot.review, 'expiresAt'));
+    if (snapPhase === 'review' && reviewHeading.current) qpFocusElement(reviewHeading.current);
+    const expiry = qpNormalizeNonNegSafeInt(qpReadOwnData(snapReview, 'expiresAt'));
     if (expiry === null) return;
     const timer = qpScheduleInterval(() => {
       const nowSec = qpNowSeconds();
-      if (nowSec === null || nowSec + 60 >= expiry) { discard(); setNotice({ code: 'EXPIRED' }); }
+      if (nowSec === null || nowSec + 60 >= expiry) { discard(); setNotice(qpMakeCodeNotice('EXPIRED')); }
     }, 1000);
     return () => { if (timer !== null) qpStopInterval(timer); };
-  }, [bundle, snapshot.review?.requestId, snapshot.phase]);
+  }, [bundle, reviewRequestId, snapPhase]);
 
   function run(action: () => Promise<QrAppResult>) {
     const current = ++generation.current;
@@ -173,17 +186,17 @@ export function QrPanel({ services, trade, scope }: { readonly services: AppServ
         result => {
           if (current !== generation.current || bundle.retired) return;
           if (qpReadOwnData(result, 'ok') === true) return;
-          setNotice({ code: qpSafeErrorCode(qpReadOwnData(result, 'code')) });
+          setNotice(qpMakeCodeNotice(qpSafeErrorCode(qpReadOwnData(result, 'code'))));
         },
         err => {
           if (current === generation.current && !bundle.retired) {
-            setNotice({ code: qpSafeErrorCode(qpReadOwnData(fixedFailure(err), 'code')) });
+            setNotice(qpMakeCodeNotice(qpSafeErrorCode(qpReadOwnData(fixedFailure(err), 'code'))));
           }
         },
       );
     } catch (error) {
       if (current === generation.current && !bundle.retired) {
-        setNotice({ code: qpSafeErrorCode(qpReadOwnData(fixedFailure(error), 'code')) });
+        setNotice(qpMakeCodeNotice(qpSafeErrorCode(qpReadOwnData(fixedFailure(error), 'code'))));
       }
     }
   }
@@ -196,14 +209,14 @@ export function QrPanel({ services, trade, scope }: { readonly services: AppServ
         result => {
           if (current !== generation.current || bundle.retired) return;
           if (qpReadOwnData(result, 'ok') === true) return;
-          setNotice({ code: qpSafeErrorCode(qpReadOwnData(result, 'code')) });
+          setNotice(qpMakeCodeNotice(qpSafeErrorCode(qpReadOwnData(result, 'code'))));
         },
         () => {
-          if (current === generation.current && !bundle.retired) setNotice({ code: 'UNAVAILABLE' });
+          if (current === generation.current && !bundle.retired) setNotice(qpMakeCodeNotice('UNAVAILABLE'));
         },
       );
     } catch {
-      if (current === generation.current && !bundle.retired) setNotice({ code: 'UNAVAILABLE' });
+      if (current === generation.current && !bundle.retired) setNotice(qpMakeCodeNotice('UNAVAILABLE'));
     }
   }
   function capture() {
@@ -213,18 +226,18 @@ export function QrPanel({ services, trade, scope }: { readonly services: AppServ
       run(() => bundle.controller.reviewPixels(pixels));
     } catch (error) {
       bundle.camera.cancel();
-      setNotice({ code: qpSafeErrorCode(qpReadOwnData(fixedFailure(error), 'code')) });
+      setNotice(qpMakeCodeNotice(qpSafeErrorCode(qpReadOwnData(fixedFailure(error), 'code'))));
     }
   }
   function copy() {
     const ready = bundle.controller.confirmedText();
     if (qpReadOwnData(ready, 'ok') !== true) {
-      setNotice({ code: qpSafeErrorCode(qpReadOwnData(ready, 'code')) });
+      setNotice(qpMakeCodeNotice(qpSafeErrorCode(qpReadOwnData(ready, 'code'))));
       return;
     }
     const textValue = qpReadOwnData(ready, 'value');
     if (typeof textValue !== 'string') {
-      setNotice({ code: 'UNAVAILABLE' });
+      setNotice(qpMakeCodeNotice('UNAVAILABLE'));
       return;
     }
     const current = generation.current;
@@ -234,80 +247,80 @@ export function QrPanel({ services, trade, scope }: { readonly services: AppServ
         outcome,
         result => {
           if (current === generation.current && !bundle.retired) {
-            setNotice({ key: qpReadOwnData(result, 'ok') === true ? 'copied' : 'copyUnavailable' });
+            setNotice(qpMakeKeyNotice(qpReadOwnData(result, 'ok') === true ? 'copied' : 'copyUnavailable'));
           }
         },
         () => {
-          if (current === generation.current && !bundle.retired) setNotice({ key: 'copyUnavailable' });
+          if (current === generation.current && !bundle.retired) setNotice(qpMakeKeyNotice('copyUnavailable'));
         },
       );
     } catch {
-      if (current === generation.current && !bundle.retired) setNotice({ key: 'copyUnavailable' });
+      if (current === generation.current && !bundle.retired) setNotice(qpMakeKeyNotice('copyUnavailable'));
     }
   }
   function download() {
     const ready = bundle.controller.confirmedText();
     if (qpReadOwnData(ready, 'ok') !== true) {
-      setNotice({ code: qpSafeErrorCode(qpReadOwnData(ready, 'code')) });
+      setNotice(qpMakeCodeNotice(qpSafeErrorCode(qpReadOwnData(ready, 'code'))));
       return;
     }
     const textValue = qpReadOwnData(ready, 'value');
     if (typeof textValue !== 'string') {
-      setNotice({ code: 'UNAVAILABLE' });
+      setNotice(qpMakeCodeNotice('UNAVAILABLE'));
       return;
     }
     try { downloadPublicQrText(textValue); } catch (error) {
-      setNotice({ code: qpSafeErrorCode(qpReadOwnData(fixedFailure(error), 'code')) });
+      setNotice(qpMakeCodeNotice(qpSafeErrorCode(qpReadOwnData(fixedFailure(error), 'code'))));
     }
   }
   const noticeText = qpResolveNoticeText(notice);
-  const fallbackError = snapshot.error ?? camera.error;
-  const alertText = noticeText || (fallbackError ? qpErrorCopy(fallbackError) : null);
-  return <section className="panel qr-panel" aria-labelledby="qr-title" data-qr-phase={snapshot.phase} data-qr-confirmed={snapshot.confirmed ? 'true' : 'false'}>
+  const fallbackError = snapError ?? camError;
+  const alertText = noticeText || (fallbackError !== null && fallbackError !== undefined ? qpErrorCopy(fallbackError) : null);
+  return <section className="panel qr-panel" aria-labelledby="qr-title" data-qr-phase={typeof snapPhase === 'string' ? snapPhase : 'idle'} data-qr-confirmed={snapConfirmed ? 'true' : 'false'}>
     <h2 id="qr-title">{q.title}</h2><p>{q.intro}</p><p>{q.physical}</p><p>{q.chainScope}</p>
     <h3>{q.captureTitle}</h3><p id="qr-camera-help">{q.cameraHelp}</p>
-    <video ref={video} className="qr-camera" muted playsInline aria-label={q.cameraPreview} hidden={camera.state !== 'live'} />
+    <video ref={video} className="qr-camera" muted playsInline aria-label={q.cameraPreview} hidden={camState !== 'live'} />
     <div className="actions">
-      <button type="button" aria-describedby="qr-camera-help" disabled={snapshot.busy || camera.state === 'requesting' || camera.state === 'live'} onClick={() => cameraStart()}>{q.cameraStart}</button>
-      <button type="button" disabled={snapshot.busy || camera.state !== 'live'} onClick={capture}>{q.cameraCapture}</button>
-      <button type="button" disabled={camera.state === 'idle'} onClick={() => bundle.camera.cancel()}>{q.cameraStop}</button>
+      <button type="button" aria-describedby="qr-camera-help" disabled={snapBusy || camState === 'requesting' || camState === 'live'} onClick={() => cameraStart()}>{q.cameraStart}</button>
+      <button type="button" disabled={snapBusy || camState !== 'live'} onClick={capture}>{q.cameraCapture}</button>
+      <button type="button" disabled={camState === 'idle'} onClick={() => bundle.camera.cancel()}>{q.cameraStop}</button>
     </div>
-    {camera.state === 'requesting' ? <p role="status">{q.cameraPending}</p> : null}
+    {camState === 'requesting' ? <p role="status">{q.cameraPending}</p> : null}
     <div className="qr-input-grid" key={fileEpoch}>
-      <div><label htmlFor="qr-image-file">{q.imageFile}</label><input id="qr-image-file" aria-describedby="qr-image-limits" type="file" accept="image/png,image/jpeg" disabled={snapshot.busy} onChange={event => setImageFile(qpFirstFile(event.currentTarget.files))} />
-        <p id="qr-image-limits">{q.imageLimits}</p><button type="button" disabled={snapshot.busy || !imageFile} onClick={() => { const selected = imageFile; if (selected) run(() => bundle.controller.reviewImage(selected)); }}>{q.imageRead}</button></div>
-      <div><label htmlFor="qr-public-file">{q.publicFile}</label><input id="qr-public-file" aria-describedby="qr-public-file-limits" type="file" accept="text/plain,.txt" disabled={snapshot.busy} onChange={event => setPublicFile(qpFirstFile(event.currentTarget.files))} />
-        <p id="qr-public-file-limits">{q.fileLimits}</p><button type="button" disabled={snapshot.busy || !publicFile} onClick={() => { const selected = publicFile; if (selected) run(() => bundle.controller.readEnvelopeFile(selected)); }}>{q.publicFileRead}</button></div>
+      <div><label htmlFor="qr-image-file">{q.imageFile}</label><input id="qr-image-file" aria-describedby="qr-image-limits" type="file" accept="image/png,image/jpeg" disabled={snapBusy} onChange={event => setImageFile(qpReadFileInputChange(event))} />
+        <p id="qr-image-limits">{q.imageLimits}</p><button type="button" disabled={snapBusy || !imageFile} onClick={() => { const selected = imageFile; if (selected) run(() => bundle.controller.reviewImage(selected)); }}>{q.imageRead}</button></div>
+      <div><label htmlFor="qr-public-file">{q.publicFile}</label><input id="qr-public-file" aria-describedby="qr-public-file-limits" type="file" accept="text/plain,.txt" disabled={snapBusy} onChange={event => setPublicFile(qpReadFileInputChange(event))} />
+        <p id="qr-public-file-limits">{q.fileLimits}</p><button type="button" disabled={snapBusy || !publicFile} onClick={() => { const selected = publicFile; if (selected) run(() => bundle.controller.readEnvelopeFile(selected)); }}>{q.publicFileRead}</button></div>
     </div>
-    <form onSubmit={event => { event.preventDefault(); const entered = text; run(() => bundle.controller.reviewText(entered)); }}>
-      <label htmlFor="qr-public-text">{q.text}</label><textarea id="qr-public-text" aria-describedby="qr-public-text-help" value={text} maxLength={MAX_QR_TEXT_LENGTH + 1} spellCheck={false} autoComplete="off" disabled={snapshot.busy} onChange={event => setText(event.currentTarget.value)} />
-      <p id="qr-public-text-help">{q.textHelp}</p><button type="submit" disabled={snapshot.busy || text.length === 0}>{q.textRead}</button>
+    <form onSubmit={event => { qpPreventDefault(event); const entered = text; run(() => bundle.controller.reviewText(entered)); }}>
+      <label htmlFor="qr-public-text">{q.text}</label><textarea id="qr-public-text" aria-describedby="qr-public-text-help" value={text} maxLength={MAX_QR_TEXT_LENGTH + 1} spellCheck={false} autoComplete="off" disabled={snapBusy} onChange={event => setText(qpReadTextAreaChange(event))} />
+      <p id="qr-public-text-help">{q.textHelp}</p><button type="submit" disabled={snapBusy || text.length === 0}>{q.textRead}</button>
     </form>
     <h3>{q.fingerprintTitle}</h3><p id="qr-fingerprint-help">{q.fingerprintHelp}</p>
-    <label htmlFor="qr-fingerprint-format">{q.fingerprintFormat}</label><select id="qr-fingerprint-format" aria-describedby="qr-fingerprint-help" value={format} disabled={snapshot.busy} onChange={event => setFormat(event.currentTarget.value as RecoveryFingerprintFormat)}>
+    <label htmlFor="qr-fingerprint-format">{q.fingerprintFormat}</label><select id="qr-fingerprint-format" aria-describedby="qr-fingerprint-help" value={format} disabled={snapBusy} onChange={event => { const next = qpReadFormatChange(event); if (next !== null) setFormat(next); }}>
       <option value="p2p-offramp-backup/v1">{q.formatBackup}</option><option value="p2p-offramp/offline-recovery-references/v1">{q.formatReferences}</option>
     </select>
-    <label htmlFor="qr-fingerprint-file">{q.fingerprintFile}</label><input id="qr-fingerprint-file" aria-describedby="qr-fingerprint-help" key={`fingerprint-${fileEpoch}`} type="file" disabled={snapshot.busy} onChange={event => setFingerprintFile(qpFirstFile(event.currentTarget.files))} />
-    <button type="button" disabled={snapshot.busy || !fingerprintFile} onClick={() => { const selected = fingerprintFile, selectedFormat = format; if (selected) run(() => bundle.controller.createFingerprint(selected, selectedFormat)); }}>{q.fingerprintCreate}</button>
+    <label htmlFor="qr-fingerprint-file">{q.fingerprintFile}</label><input id="qr-fingerprint-file" aria-describedby="qr-fingerprint-help" key={`fingerprint-${fileEpoch}`} type="file" disabled={snapBusy} onChange={event => setFingerprintFile(qpReadFileInputChange(event))} />
+    <button type="button" disabled={snapBusy || !fingerprintFile} onClick={() => { const selected = fingerprintFile, selectedFormat = format; if (selected) run(() => bundle.controller.createFingerprint(selected, selectedFormat)); }}>{q.fingerprintCreate}</button>
     <div className="actions"><button type="button" onClick={discard}>{q.cancel}</button></div>
-    {snapshot.busy ? <p role="status">{q.busy}</p> : null}
+    {snapBusy ? <p role="status">{q.busy}</p> : null}
     {alertText ? <p className="notice" role="alert">{alertText}</p> : null}
-    {snapshot.review ? <section className="qr-review" aria-labelledby="qr-review-title">
-      <h3 id="qr-review-title" ref={reviewHeading} tabIndex={-1}>{q.reviewTitle}</h3><QrReviewDetails review={snapshot.review} />
-      {!snapshot.confirmed ? <button type="button" disabled={snapshot.busy} onClick={() => run(() => bundle.controller.confirm())}>{q.confirm}</button> : <>
+    {snapReview ? <section className="qr-review" aria-labelledby="qr-review-title">
+      <h3 id="qr-review-title" ref={reviewHeading} tabIndex={-1}>{q.reviewTitle}</h3><QrReviewDetails review={snapReview} />
+      {!snapConfirmed ? <button type="button" disabled={snapBusy} onClick={() => run(() => bundle.controller.confirm())}>{q.confirm}</button> : <>
         <p role="status">{q.confirmed}</p>
-        <div className="actions"><button type="button" disabled={snapshot.busy} onClick={() => {
+        <div className="actions"><button type="button" disabled={snapBusy} onClick={() => {
           const result = bundle.controller.confirmedText();
           if (qpReadOwnData(result, 'ok') === true) setShowSymbol(true);
-          else setNotice({ code: qpSafeErrorCode(qpReadOwnData(result, 'code')) });
+          else setNotice(qpMakeCodeNotice(qpSafeErrorCode(qpReadOwnData(result, 'code'))));
         }}>{q.display}</button>
-          <button type="button" disabled={snapshot.busy} onClick={() => copy()}>{q.copy}</button><button type="button" disabled={snapshot.busy} onClick={download}>{q.download}</button></div>
-        {showSymbol && snapshot.matrix ? <><QrSymbol matrix={snapshot.matrix} label={q.symbolLabel} />
-          {snapshot.review.envelopeBytes > GENERATION_TARGET_BYTES ? <p>{q.generationTarget}</p> : null}</> : null}
-        {snapshot.review.type === 'recovery-fingerprint' ? <div className="qr-compare"><h4>{q.compareTitle}</h4><p id="qr-compare-help">{q.compareHelp}</p>
-          <label htmlFor="qr-compare-file">{q.compareFile}</label><input id="qr-compare-file" aria-describedby="qr-compare-help" key={`compare-${fileEpoch}`} type="file" disabled={snapshot.busy} onChange={event => setCompareFile(qpFirstFile(event.currentTarget.files))} />
-          <button type="button" disabled={snapshot.busy || !compareFile} onClick={() => { const selected = compareFile; if (selected) run(() => bundle.controller.compareFingerprint(selected)); }}>{q.compare}</button>
-          {snapshot.comparison ? <p role="status" data-qr-comparison={snapshot.comparison}>{snapshot.comparison === 'match' ? q.match : q.different}</p> : null}
+          <button type="button" disabled={snapBusy} onClick={() => copy()}>{q.copy}</button><button type="button" disabled={snapBusy} onClick={download}>{q.download}</button></div>
+        {showSymbol && snapMatrix ? <><QrSymbol matrix={snapMatrix} label={q.symbolLabel} />
+          {reviewEnvelopeBytes !== null && reviewEnvelopeBytes > GENERATION_TARGET_BYTES ? <p>{q.generationTarget}</p> : null}</> : null}
+        {reviewType === 'recovery-fingerprint' ? <div className="qr-compare"><h4>{q.compareTitle}</h4><p id="qr-compare-help">{q.compareHelp}</p>
+          <label htmlFor="qr-compare-file">{q.compareFile}</label><input id="qr-compare-file" aria-describedby="qr-compare-help" key={`compare-${fileEpoch}`} type="file" disabled={snapBusy} onChange={event => setCompareFile(qpReadFileInputChange(event))} />
+          <button type="button" disabled={snapBusy || !compareFile} onClick={() => { const selected = compareFile; if (selected) run(() => bundle.controller.compareFingerprint(selected)); }}>{q.compare}</button>
+          {typeof snapComparison === 'string' && snapComparison.length > 0 ? <p role="status" data-qr-comparison={snapComparison}>{snapComparison === 'match' ? q.match : q.different}</p> : null}
         </div> : null}
       </>}
     </section> : null}
@@ -329,6 +342,7 @@ const qpError = Error;
 const qpTypeError = TypeError;
 const qpObjectCreate = Object.create;
 const qpDefineProperty = Object.defineProperty;
+const qpObjectFreeze = Object.freeze;
 const qpGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const qpGetPrototypeOf = Object.getPrototypeOf;
 const qpHasOwn = Object.hasOwn;
@@ -350,8 +364,12 @@ const qpNativeNavigator = typeof navigator === 'object' && navigator !== null ? 
 const qpDocumentProto = typeof Document === 'function' ? Document.prototype : null;
 const qpNativeDocProto = qpNativeDocument ? qpGetPrototypeOf(qpNativeDocument) : qpDocumentProto;
 const qpEventTargetProto = typeof EventTarget === 'function' ? EventTarget.prototype : null;
+const qpEventProto = typeof Event === 'function' ? Event.prototype : null;
 const qpHtmlElementProto = typeof HTMLElement === 'function' ? HTMLElement.prototype : null;
 const qpHtmlMediaProto = typeof HTMLMediaElement === 'function' ? HTMLMediaElement.prototype : null;
+const qpHtmlInputProto = typeof HTMLInputElement === 'function' ? HTMLInputElement.prototype : null;
+const qpHtmlTextAreaProto = typeof HTMLTextAreaElement === 'function' ? HTMLTextAreaElement.prototype : null;
+const qpHtmlSelectProto = typeof HTMLSelectElement === 'function' ? HTMLSelectElement.prototype : null;
 const qpNavigatorProto = typeof Navigator === 'function' ? Navigator.prototype : null;
 const qpMediaDevicesProto = typeof MediaDevices === 'function' ? MediaDevices.prototype : null;
 const qpFileListProto = typeof FileList === 'function' ? FileList.prototype : null;
@@ -363,11 +381,13 @@ const qpNativeClearInterval = typeof clearInterval === 'function' ? clearInterva
 function qpCaptureGetter(start: object | null, prop: string): ((this: object) => unknown) | null {
   let cursor = start;
   for (let depth = 0; depth < qpMaxProtoDepth && cursor !== null && cursor !== qpObjectPrototype; depth++) {
+    const parent = qpGetPrototypeOf(cursor);
+    if (depth > 0 && parent === null) break;
     const desc = qpGetOwnPropertyDescriptor(cursor, prop);
     if (desc !== undefined) {
       return qpHasOwn(desc, 'get') && typeof desc.get === 'function' ? (desc.get as (this: object) => unknown) : null;
     }
-    cursor = qpGetPrototypeOf(cursor);
+    cursor = parent;
   }
   return null;
 }
@@ -375,13 +395,15 @@ function qpCaptureGetter(start: object | null, prop: string): ((this: object) =>
 function qpCaptureSetter(start: object | null, prop: string): ((this: object, value: unknown) => void) | null {
   let cursor = start;
   for (let depth = 0; depth < qpMaxProtoDepth && cursor !== null && cursor !== qpObjectPrototype; depth++) {
+    const parent = qpGetPrototypeOf(cursor);
+    if (depth > 0 && parent === null) break;
     const desc = qpGetOwnPropertyDescriptor(cursor, prop);
     if (desc !== undefined) {
       return qpHasOwn(desc, 'set') && typeof desc.set === 'function'
         ? (desc.set as (this: object, value: unknown) => void)
         : null;
     }
-    cursor = qpGetPrototypeOf(cursor);
+    cursor = parent;
   }
   return null;
 }
@@ -389,13 +411,15 @@ function qpCaptureSetter(start: object | null, prop: string): ((this: object, va
 function qpCaptureMethod(start: object | null, prop: string): ((this: object, ...args: unknown[]) => unknown) | null {
   let cursor = start;
   for (let depth = 0; depth < qpMaxProtoDepth && cursor !== null && cursor !== qpObjectPrototype; depth++) {
+    const parent = qpGetPrototypeOf(cursor);
+    if (depth > 0 && parent === null) break;
     const desc = qpGetOwnPropertyDescriptor(cursor, prop);
     if (desc !== undefined) {
       return qpHasOwn(desc, 'value') && typeof desc.value === 'function'
         ? (desc.value as (this: object, ...args: unknown[]) => unknown)
         : null;
     }
-    cursor = qpGetPrototypeOf(cursor);
+    cursor = parent;
   }
   return null;
 }
@@ -423,6 +447,8 @@ function qpReadOwnData(target: unknown, key: PropertyKey): unknown {
 function qpReadChainProp(target: object, prop: string): unknown {
   let cursor: object | null = target;
   for (let depth = 0; depth < qpMaxProtoDepth && cursor !== null && cursor !== qpObjectPrototype; depth++) {
+    const parent = qpGetPrototypeOf(cursor);
+    if (depth > 0 && parent === null) break;
     const desc = qpGetOwnPropertyDescriptor(cursor, prop);
     if (desc !== undefined) {
       if (qpHasOwn(desc, 'value')) return desc.value;
@@ -431,9 +457,22 @@ function qpReadChainProp(target: object, prop: string): unknown {
       }
       return undefined;
     }
-    cursor = qpGetPrototypeOf(cursor);
+    cursor = parent;
   }
   return undefined;
+}
+
+function qpHasAnyThenOnChain(target: object): boolean {
+  let cursor: object | null = target;
+  for (let depth = 0; depth < qpMaxProtoDepth && cursor !== null; depth++) {
+    try {
+      if (qpGetOwnPropertyDescriptor(cursor, 'then') !== undefined) return true;
+      cursor = qpGetPrototypeOf(cursor);
+    } catch {
+      return true;
+    }
+  }
+  return cursor !== null;
 }
 
 function qpMakeDesc(value: unknown, writable: boolean, enumerable: boolean, configurable: boolean): PropertyDescriptor {
@@ -454,16 +493,49 @@ function qpNormalizeNonNegSafeInt(v: unknown): number | null {
   return v === 0 ? 0 : v;
 }
 
+function qpMakeCodeNotice(code: QrAppCode): NonNullable<Notice> {
+  const out = qpObjectCreate(null) as { code: QrAppCode };
+  out.code = code;
+  return qpObjectFreeze(out);
+}
+
+function qpMakeKeyNotice(key: 'copied' | 'copyUnavailable'): NonNullable<Notice> {
+  const out = qpObjectCreate(null) as { key: 'copied' | 'copyUnavailable' };
+  out.key = key;
+  return qpObjectFreeze(out);
+}
+
 const qpDateNow = qpCaptureMethod(qpDateOwner, 'now') as ((this: object) => number) | null;
 const qpDocVisibilityGet = qpCaptureGetter(qpNativeDocProto, 'visibilityState') ?? qpCaptureGetter(qpDocumentProto, 'visibilityState');
 const qpEventTargetAdd = qpCaptureMethod(qpEventTargetProto, 'addEventListener');
 const qpEventTargetRemove = qpCaptureMethod(qpEventTargetProto, 'removeEventListener');
+const qpEventPreventDefault = qpCaptureMethod(qpEventProto, 'preventDefault');
+const qpEventCurrentTargetGet = qpCaptureGetter(qpEventProto, 'currentTarget');
 const qpHtmlFocus = qpCaptureMethod(qpHtmlElementProto, 'focus');
 const qpMediaPlay = qpCaptureMethod(qpHtmlMediaProto, 'play');
 const qpMediaPause = qpCaptureMethod(qpHtmlMediaProto, 'pause');
 const qpMediaSrcObjectSet = qpCaptureSetter(qpHtmlMediaProto, 'srcObject');
+const qpInputFilesGet = qpCaptureGetter(qpHtmlInputProto, 'files');
+const qpTextAreaValueGet = qpCaptureGetter(qpHtmlTextAreaProto, 'value');
+const qpSelectValueGet = qpCaptureGetter(qpHtmlSelectProto, 'value');
 const qpNavMediaDevicesGet = qpCaptureGetter(qpNavigatorProto, 'mediaDevices');
 const qpGetUserMedia = qpCaptureMethod(qpMediaDevicesProto, 'getUserMedia');
+const qpInitialMediaDevices: object | null = (() => {
+  if (!qpNativeNavigator) return null;
+  try {
+    const devices = qpNavMediaDevicesGet && (qpHasBrowserWindow || qpIsOnProtoChain(qpNativeNavigator, qpNavigatorProto))
+      ? qpCall(qpNavMediaDevicesGet, qpNativeNavigator)
+      : (!qpHasBrowserWindow ? qpReadChainProp(qpNativeNavigator, 'mediaDevices') : null);
+    return devices && typeof devices === 'object' ? (devices as object) : null;
+  } catch {
+    return null;
+  }
+})();
+const qpInitialOwnGetUserMedia: ((this: object, constraints: unknown) => unknown) | null = (() => {
+  if (!qpInitialMediaDevices) return null;
+  const own = qpReadOwnData(qpInitialMediaDevices, 'getUserMedia');
+  return typeof own === 'function' ? (own as (this: object, constraints: unknown) => unknown) : null;
+})();
 const qpFileListItem = qpCaptureMethod(qpFileListProto, 'item');
 
 function qpReadAmbientDocument(): object | null {
@@ -491,7 +563,11 @@ function qpDocumentVisibility(): unknown {
   if (!doc) return undefined;
   try {
     if (qpDocVisibilityGet && (qpHasBrowserWindow || qpIsOnProtoChain(doc, qpDocumentProto) || qpIsOnProtoChain(doc, qpNativeDocProto))) {
-      return qpCall(qpDocVisibilityGet, doc);
+      const nativeVal = qpCall(qpDocVisibilityGet, doc);
+      if (nativeVal !== 'visible') return nativeVal;
+      const ownVal = qpReadOwnData(doc, 'visibilityState');
+      if (typeof ownVal === 'string' && ownVal !== 'visible') return ownVal;
+      return nativeVal;
     }
     if (qpHasBrowserWindow) return 'hidden';
     return qpReadChainProp(doc, 'visibilityState');
@@ -522,6 +598,94 @@ function qpRemoveListener(target: object, type: string, listener: () => void): v
     const fn = qpReadChainProp(target, 'removeEventListener');
     if (typeof fn === 'function') qpCall(fn as (this: object, t: string, cb: () => void) => void, target, type, listener);
   } catch { /* ignore */ }
+}
+
+function qpPreventDefault(event: unknown): void {
+  if (!event || typeof event !== 'object') return;
+  try {
+    if (qpEventPreventDefault && qpIsOnProtoChain(event, qpEventProto)) {
+      qpCall(qpEventPreventDefault, event);
+      return;
+    }
+    const nativeEv = qpReadOwnData(event, 'nativeEvent');
+    if (qpEventPreventDefault && nativeEv && typeof nativeEv === 'object' && qpIsOnProtoChain(nativeEv, qpEventProto)) {
+      qpCall(qpEventPreventDefault, nativeEv);
+      return;
+    }
+    if (qpHasBrowserWindow) return;
+    const fn = qpReadChainProp(event, 'preventDefault');
+    if (typeof fn === 'function') qpCall(fn as (this: object) => void, event);
+  } catch { /* ignore */ }
+}
+
+function qpReadEventCurrentTarget(event: unknown): object | null {
+  if (!event || typeof event !== 'object') return null;
+  try {
+    const target = qpEventCurrentTargetGet && qpIsOnProtoChain(event, qpEventProto)
+      ? qpCall(qpEventCurrentTargetGet, event)
+      : qpReadOwnData(event, 'currentTarget');
+    return target && typeof target === 'object' ? (target as object) : null;
+  } catch {
+    return null;
+  }
+}
+
+function qpReadFileInputChange(event: unknown): File | null {
+  const target = qpReadEventCurrentTarget(event);
+  if (!target) return null;
+  try {
+    let files: unknown;
+    if (qpInputFilesGet && (qpHasBrowserWindow || qpIsOnProtoChain(target, qpHtmlInputProto))) {
+      if (!qpIsOnProtoChain(target, qpHtmlInputProto)) return null;
+      files = qpCall(qpInputFilesGet, target);
+    } else if (!qpHasBrowserWindow) {
+      files = qpReadOwnData(target, 'files');
+    } else {
+      return null;
+    }
+    return qpFirstFile(files as FileList | null | undefined);
+  } catch {
+    return null;
+  }
+}
+
+function qpReadTextAreaChange(event: unknown): string {
+  const target = qpReadEventCurrentTarget(event);
+  if (!target) return '';
+  try {
+    let val: unknown;
+    if (qpTextAreaValueGet && (qpHasBrowserWindow || qpIsOnProtoChain(target, qpHtmlTextAreaProto))) {
+      if (!qpIsOnProtoChain(target, qpHtmlTextAreaProto)) return '';
+      val = qpCall(qpTextAreaValueGet, target);
+    } else if (!qpHasBrowserWindow) {
+      val = qpReadOwnData(target, 'value');
+    } else {
+      return '';
+    }
+    return typeof val === 'string' ? val : '';
+  } catch {
+    return '';
+  }
+}
+
+function qpReadFormatChange(event: unknown): RecoveryFingerprintFormat | null {
+  const target = qpReadEventCurrentTarget(event);
+  if (!target) return null;
+  try {
+    let val: unknown;
+    if (qpSelectValueGet && (qpHasBrowserWindow || qpIsOnProtoChain(target, qpHtmlSelectProto))) {
+      if (!qpIsOnProtoChain(target, qpHtmlSelectProto)) return null;
+      val = qpCall(qpSelectValueGet, target);
+    } else if (!qpHasBrowserWindow) {
+      val = qpReadOwnData(target, 'value');
+    } else {
+      return null;
+    }
+    if (val === 'p2p-offramp-backup/v1' || val === 'p2p-offramp/offline-recovery-references/v1') return val;
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 function qpFocusElement(el: HTMLElement): void {
@@ -591,7 +755,9 @@ function qpRequestCameraStream(): Promise<MediaStream> {
       constraints.video = videoOpts;
 
       let outcome: unknown;
-      if (qpGetUserMedia && (qpHasBrowserWindow || qpIsOnProtoChain(devices, qpMediaDevicesProto))) {
+      if (devices === qpInitialMediaDevices && qpInitialOwnGetUserMedia) {
+        outcome = qpCall(qpInitialOwnGetUserMedia, devices, constraints);
+      } else if (qpGetUserMedia && (qpHasBrowserWindow || qpIsOnProtoChain(devices, qpMediaDevicesProto))) {
         outcome = qpCall(qpGetUserMedia, devices, constraints);
       } else if (!qpHasBrowserWindow) {
         const fn = qpReadChainProp(devices, 'getUserMedia');
@@ -603,7 +769,40 @@ function qpRequestCameraStream(): Promise<MediaStream> {
       }
       qpObserveOutcome(
         outcome,
-        stream => { resolve(stream as MediaStream); },
+        stream => {
+          if (!stream || typeof stream !== 'object') {
+            reject(new qpError('Camera unavailable.'));
+            return;
+          }
+          // Shadow own `then: undefined` synchronously across resolve(stream) so
+          // ECMA-262 Promise Resolve Functions never invoke Object.prototype.then.
+          let ownThenDesc: PropertyDescriptor | undefined;
+          try { ownThenDesc = qpGetOwnPropertyDescriptor(stream, 'then'); } catch {
+            reject(new qpError('Camera unavailable.'));
+            return;
+          }
+          if (ownThenDesc !== undefined) {
+            reject(new qpError('Camera unavailable.'));
+            return;
+          }
+          let extensible = false;
+          try { extensible = qpIsExtensible(stream); } catch { extensible = false; }
+          if (extensible) {
+            try {
+              qpDefineProperty(stream, 'then', qpMakeDesc(undefined, true, false, true));
+              try { resolve(stream as MediaStream); }
+              finally { qpReflectDeleteProperty(stream, 'then'); }
+            } catch {
+              reject(new qpError('Camera unavailable.'));
+            }
+            return;
+          }
+          if (qpHasAnyThenOnChain(stream)) {
+            reject(new qpError('Camera unavailable.'));
+            return;
+          }
+          resolve(stream as MediaStream);
+        },
         err => { reject(err ?? new qpError('Camera unavailable.')); },
       );
     } catch (err) {
@@ -643,9 +842,11 @@ function qpFirstFile(files: FileList | null | undefined): File | null {
   if (!files || typeof files !== 'object') return null;
   try {
     if (qpFileListItem && (qpHasBrowserWindow || qpIsOnProtoChain(files, qpFileListProto))) {
+      if (!qpIsOnProtoChain(files, qpFileListProto)) return null;
       const f = qpCall(qpFileListItem, files, 0);
       return f && typeof f === 'object' ? (f as File) : null;
     }
+    if (qpHasBrowserWindow) return null;
     const f = qpReadOwnData(files, 0);
     return f && typeof f === 'object' ? (f as File) : null;
   } catch {
