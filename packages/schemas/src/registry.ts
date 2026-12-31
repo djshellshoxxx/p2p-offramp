@@ -10,8 +10,8 @@ const NativeNumber = Number;
 const NativeUint8Array = Uint8Array;
 const NativeInt8Array = Int8Array;
 const NativeSet = Set;
-const NativeURL = URL;
-const NativeTextDecoder = TextDecoder;
+const NativeURL = typeof URL === 'function' ? URL : undefined;
+const NativeTextDecoder = typeof TextDecoder === 'function' ? TextDecoder : undefined;
 const jsonParse = JSON.parse;
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
@@ -40,22 +40,23 @@ const viewBuffer = objectGetOwnPropertyDescriptor(typedArrayPrototype, 'buffer')
 const typedArraySet = (typedArrayPrototype as { set: (array: ArrayLike<number>, offset?: number) => void }).set;
 const typedArrayFill = (typedArrayPrototype as { fill: (value: number, start?: number, end?: number) => unknown }).fill;
 const arrayBufferByteLengthGet = objectGetOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')!.get!;
-const urlPrototype = (() => {
-  let proto: object | null = NativeURL.prototype;
-  while (proto !== null && !objectGetOwnPropertyDescriptor(proto, 'href')) {
-    proto = objectGetPrototypeOf(proto) as object | null;
+const urlPrototype: object | undefined = (() => {
+  let proto: unknown = NativeURL?.prototype;
+  while (typeof proto === 'object' && proto !== null && !objectGetOwnPropertyDescriptor(proto, 'href')) {
+    proto = objectGetPrototypeOf(proto);
   }
-  return proto ?? NativeURL.prototype;
+  return typeof proto === 'object' && proto !== null ? proto : (typeof NativeURL?.prototype === 'object' && NativeURL.prototype !== null ? NativeURL.prototype : undefined);
 })();
-const urlHrefGet = objectGetOwnPropertyDescriptor(urlPrototype, 'href')!.get!;
-const urlProtocolGet = objectGetOwnPropertyDescriptor(urlPrototype, 'protocol')!.get!;
-const urlHostnameGet = objectGetOwnPropertyDescriptor(urlPrototype, 'hostname')!.get!;
-const urlUsernameGet = objectGetOwnPropertyDescriptor(urlPrototype, 'username')!.get!;
-const urlPasswordGet = objectGetOwnPropertyDescriptor(urlPrototype, 'password')!.get!;
-const urlSearchGet = objectGetOwnPropertyDescriptor(urlPrototype, 'search')!.get!;
-const urlHashGet = objectGetOwnPropertyDescriptor(urlPrototype, 'hash')!.get!;
-const textDecoderDecode = NativeTextDecoder.prototype.decode;
+const urlHrefGet = urlPrototype ? objectGetOwnPropertyDescriptor(urlPrototype, 'href')?.get : undefined;
+const urlProtocolGet = urlPrototype ? objectGetOwnPropertyDescriptor(urlPrototype, 'protocol')?.get : undefined;
+const urlHostnameGet = urlPrototype ? objectGetOwnPropertyDescriptor(urlPrototype, 'hostname')?.get : undefined;
+const urlUsernameGet = urlPrototype ? objectGetOwnPropertyDescriptor(urlPrototype, 'username')?.get : undefined;
+const urlPasswordGet = urlPrototype ? objectGetOwnPropertyDescriptor(urlPrototype, 'password')?.get : undefined;
+const urlSearchGet = urlPrototype ? objectGetOwnPropertyDescriptor(urlPrototype, 'search')?.get : undefined;
+const urlHashGet = urlPrototype ? objectGetOwnPropertyDescriptor(urlPrototype, 'hash')?.get : undefined;
+const textDecoderDecode = NativeTextDecoder?.prototype?.decode;
 const strictUtf8Decoder = (() => {
+  if (!NativeTextDecoder) return undefined;
   const opts = objectCreate(null) as { fatal: boolean; ignoreBOM: boolean };
   opts.fatal = true;
   opts.ignoreBOM = true;
@@ -362,6 +363,7 @@ function containsForbiddenUrlChar(input: string): boolean {
  */
 function endpointUrl(input: unknown, environment: NetworkV1['environment']): string {
   if (typeof input !== 'string' || input.length > 2048 || containsForbiddenUrlChar(input)) return fail();
+  if (!NativeURL || !urlHrefGet || !urlProtocolGet || !urlHostnameGet || !urlUsernameGet || !urlPasswordGet || !urlSearchGet || !urlHashGet) return fail();
   let url: URL;
   try { url = new NativeURL(input); } catch { return fail(); }
   const href = reflectApply(urlHrefGet, url, []) as string;
@@ -514,6 +516,7 @@ export function parseStrictJsonBytes(bytes: Uint8Array, maxBytes: number): unkno
     length = reflectApply(viewByteLength, bytes, []) as number;
   } catch { return fail(); }
   if (length > maxBytes) return fail('LIMIT_EXCEEDED');
+  if (!strictUtf8Decoder || typeof textDecoderDecode !== 'function') return fail();
   let copy: Uint8Array<ArrayBuffer>;
   try {
     copy = new NativeUint8Array(length);

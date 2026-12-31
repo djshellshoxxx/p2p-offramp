@@ -12,7 +12,7 @@ const NativeBigInt = BigInt;
 const NativeNumber = Number;
 const NativeUint8Array = Uint8Array;
 const NativeInt8Array = Int8Array;
-const NativeTextEncoder = TextEncoder;
+const NativeTextEncoder = typeof TextEncoder === 'function' ? TextEncoder : undefined;
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
 const objectFreeze = Object.freeze;
@@ -211,8 +211,8 @@ function unsigned(input: unknown, max: bigint, minimum = 0n): bigint {
   return value;
 }
 
-const utf8 = new NativeTextEncoder();
-const utf8Encode = NativeTextEncoder.prototype.encode;
+const utf8 = NativeTextEncoder ? new NativeTextEncoder() : undefined;
+const utf8Encode = NativeTextEncoder?.prototype?.encode;
 
 function hasLoneSurrogate(input: string): boolean {
   const len = input.length;
@@ -254,6 +254,7 @@ function text(input: unknown, minimum: number, maximum: number, ascii = false): 
   if (input.length > maximum) return fail('LIMIT_EXCEEDED');
   if (hasLoneSurrogate(input)) return fail();
   if (ascii && !isPrintableAscii(input)) return fail();
+  if (!utf8 || typeof utf8Encode !== 'function') return fail();
   const bytes = reflectApply(utf8Encode, utf8, [input]) as Uint8Array;
   const byteLength = reflectApply(typedArrayByteLengthGet, bytes, []) as number;
   if (byteLength < minimum) return fail();
@@ -300,6 +301,7 @@ function concat(parts: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
 }
 
 function prefix(label: string): Uint8Array {
+  if (!utf8 || typeof utf8Encode !== 'function') return fail();
   const encoded = reflectApply(utf8Encode, utf8, [label]) as Uint8Array;
   const parts: Uint8Array[] = [];
   defineDataElement(parts, 0, encoded);
