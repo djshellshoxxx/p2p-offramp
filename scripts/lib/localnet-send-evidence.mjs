@@ -223,11 +223,14 @@ export function assertLocalnetSendMarked(intents, transaction, profileId) {
     const desc = objectGetOwnPropertyDescriptor(intents, i);
     assert.ok(isOwnEnumData(desc), 'intent slot must be an own enumerable data property');
     const intent = desc.value;
-    if (!isPlainNonProxy(intent)) continue;
+    assert.ok(isPlainNonProxy(intent), 'intent must be a non-Proxy plain object');
     if (ownData(intent, 'state') !== 'broadcast-unknown') continue;
     const binding = ownData(intent, 'binding');
     const submission = ownData(intent, 'submission');
-    if (!isPlainNonProxy(binding) || !isPlainNonProxy(submission)) continue;
+    assert.ok(
+      isPlainNonProxy(binding) && isPlainNonProxy(submission),
+      'intent binding and submission must be non-Proxy plain objects',
+    );
     if (ownData(binding, 'chain') !== 'evm' || ownData(submission, 'chain') !== 'evm') continue;
     if (sameTx(walletTransaction(intent), expectedTx)) {
       matchedCount++;

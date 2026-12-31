@@ -239,6 +239,11 @@ test('localnet-send-evidence: defeats duplicate JSON keys, hiding/stateful Proxi
   assert.throws(() => assertLocalnetSendMarked(new Proxy([intent], {}), tx, profileId), 'Proxy intents array must throw');
   assert.throws(() => assertLocalnetSendMarked([{ ...intent, binding: new Proxy(intent.binding, {}) }], tx, profileId), 'Proxy binding must throw');
   assert.throws(() => assertLocalnetSendMarked([{ ...intent, submission: new Proxy(intent.submission, {}) }], tx, profileId), 'Proxy submission must throw');
+  // R2-1: hostile Proxy duplicates or corrupt entries alongside a valid marker MUST fail closed (never silently skipped)!
+  assert.throws(() => assertLocalnetSendMarked([intent, new Proxy(intent, {})], tx, profileId), 'Proxy duplicate marker alongside valid marker must throw');
+  assert.throws(() => assertLocalnetSendMarked([intent, { ...intent, submission: new Proxy(intent.submission, {}) }], tx, profileId), 'Proxy submission alongside valid marker must throw');
+  assert.throws(() => assertLocalnetSendMarked([intent, { ...intent, binding: new Proxy(intent.binding, {}) }], tx, profileId), 'Proxy binding alongside valid marker must throw');
+  assert.throws(() => assertLocalnetSendMarked([intent, null], tx, profileId), 'null intent entry alongside valid marker must throw');
 
   // Finding #7 & #13: undefined/empty profileId and negative createdAt MUST fail!
   const noProfileIntent = { ...intent };
