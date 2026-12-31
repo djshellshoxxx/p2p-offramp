@@ -21,28 +21,77 @@ export interface StartupCapabilitySnapshot {
   readonly storageAccess: StorageAccessObservation; readonly compatibilityStatus: 'untested';
   readonly limitations: readonly StartupLimitation[]; readonly certified: false; readonly economicActionsAllowed: false;
 }
-const keys: readonly (RequiredStartupApi | OptionalStartupApi)[] = [...REQUIRED_CAPABILITIES, ...OPTIONAL_CAPABILITIES];
+const objectCreate = Object.create;
+const objectDefineProperty = Object.defineProperty;
+const objectFreeze = Object.freeze;
+const objectGetPrototypeOf = Object.getPrototypeOf;
+const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const objectHasOwn = Object.hasOwn;
+const objectPrototype = Object.prototype;
+const functionPrototype = Function.prototype;
+const arrayIsArray = Array.isArray;
+const reflectOwnKeys = Reflect.ownKeys;
+
+const REQUIRED_LIST: readonly RequiredStartupApi[] = (() => {
+  const out: RequiredStartupApi[] = [];
+  for (let i = 0; i < REQUIRED_CAPABILITIES.length; i++) defineDataElement(out, i, REQUIRED_CAPABILITIES[i]!);
+  return objectFreeze(out);
+})();
+const OPTIONAL_LIST: readonly OptionalStartupApi[] = (() => {
+  const out: OptionalStartupApi[] = [];
+  for (let i = 0; i < OPTIONAL_CAPABILITIES.length; i++) defineDataElement(out, i, OPTIONAL_CAPABILITIES[i]!);
+  return objectFreeze(out);
+})();
+const ALL_KEYS: readonly (RequiredStartupApi | OptionalStartupApi)[] = (() => {
+  const out: (RequiredStartupApi | OptionalStartupApi)[] = [];
+  let idx = 0;
+  for (let i = 0; i < REQUIRED_LIST.length; i++) defineDataElement(out, idx++, REQUIRED_LIST[i]!);
+  for (let i = 0; i < OPTIONAL_LIST.length; i++) defineDataElement(out, idx++, OPTIONAL_LIST[i]!);
+  return objectFreeze(out);
+})();
+const SUBTLE_METHODS = objectFreeze(['digest', 'importKey', 'deriveKey', 'encrypt', 'decrypt'] as const);
 const MAX_PROTO_DEPTH = 32;
+
+function defineDataElement(target: unknown[], index: number, value: unknown): void {
+  const desc = objectCreate(null) as PropertyDescriptor;
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  objectDefineProperty(target, index, desc);
+}
+
+function isKnownPortKey(candidate: unknown): candidate is RequiredStartupApi | OptionalStartupApi {
+  if (typeof candidate !== 'string') return false;
+  for (let i = 0; i < ALL_KEYS.length; i++) {
+    if (ALL_KEYS[i] === candidate) return true;
+  }
+  return false;
+}
+
 function hasProtoProp(target: unknown, prop: string): boolean {
   if (target === null || (typeof target !== 'object' && typeof target !== 'function')) return false;
   let cur: object | null = target;
-  for (let depth = 0; cur !== null && cur !== Object.prototype && cur !== Function.prototype; depth++) {
+  for (let depth = 0; cur !== null && cur !== objectPrototype && cur !== functionPrototype; depth++) {
     if (depth >= MAX_PROTO_DEPTH) throw new CompatibilityError('UNAVAILABLE');
-    if (Object.hasOwn(cur, prop)) return true;
-    cur = Object.getPrototypeOf(cur);
+    if (objectHasOwn(cur, prop)) return true;
+    cur = objectGetPrototypeOf(cur) as object | null;
   }
   return false;
 }
 function readProp(target: unknown, prop: string): unknown {
   return hasProtoProp(target, prop) ? (target as Record<string, unknown>)[prop] : undefined;
 }
-const browserPorts: StartupProbePorts = Object.freeze({
+const browserPorts: StartupProbePorts = objectFreeze({
   'secure-context': () => readProp(globalThis, 'isSecureContext') === true,
   webcrypto: () => {
     const crypto = readProp(globalThis, 'crypto');
     if (typeof readProp(crypto, 'getRandomValues') !== 'function') return false;
     const subtle = readProp(crypto, 'subtle');
-    return ['digest', 'importKey', 'deriveKey', 'encrypt', 'decrypt'].every(name => typeof readProp(subtle, name) === 'function');
+    for (let i = 0; i < SUBTLE_METHODS.length; i++) {
+      if (typeof readProp(subtle, SUBTLE_METHODS[i]!) !== 'function') return false;
+    }
+    return true;
   },
   // Presence of postMessage/terminate permits the existing runtime to bound an owned local worker.
   // Its actual construction/execution remains untested here and is never represented as device support.
@@ -71,13 +120,21 @@ const browserPorts: StartupProbePorts = Object.freeze({
 });
 function ports(input: unknown): StartupProbePorts {
   try {
-    if (!input || typeof input !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) throw new CompatibilityError('INVALID_INPUT');
-    const own = Reflect.ownKeys(input);
-    if (own.length !== keys.length || own.some(key => typeof key !== 'string' || !keys.includes(key as RequiredStartupApi | OptionalStartupApi))) throw new CompatibilityError('INVALID_INPUT');
-    const copy = Object.create(null) as Record<RequiredStartupApi | OptionalStartupApi, () => unknown>;
-    for (const key of keys) {
-      const descriptor = Object.getOwnPropertyDescriptor(input, key);
-      if (!descriptor || !descriptor.enumerable || !('value' in descriptor) || typeof descriptor.value !== 'function') throw new CompatibilityError('INVALID_INPUT');
+    if (!input || typeof input !== 'object' || arrayIsArray(input)) throw new CompatibilityError('INVALID_INPUT');
+    const proto: unknown = objectGetPrototypeOf(input);
+    if (proto !== objectPrototype && proto !== null) throw new CompatibilityError('INVALID_INPUT');
+    const own = reflectOwnKeys(input);
+    if (own.length !== ALL_KEYS.length) throw new CompatibilityError('INVALID_INPUT');
+    for (let i = 0; i < own.length; i++) {
+      if (!isKnownPortKey(own[i])) throw new CompatibilityError('INVALID_INPUT');
+    }
+    const copy = objectCreate(null) as Record<RequiredStartupApi | OptionalStartupApi, () => unknown>;
+    for (let i = 0; i < ALL_KEYS.length; i++) {
+      const key = ALL_KEYS[i]!;
+      const descriptor = objectGetOwnPropertyDescriptor(input, key);
+      if (!descriptor || descriptor.enumerable !== true || !objectHasOwn(descriptor, 'value') || typeof descriptor.value !== 'function') {
+        throw new CompatibilityError('INVALID_INPUT');
+      }
       copy[key] = descriptor.value as () => unknown;
     }
     return copy;
@@ -92,17 +149,43 @@ function inspect(read: () => unknown): StartupApiState {
  * A runtime-candidate result permits no action: initialization and all application release gates remain.
  */
 export function probeStartupCapabilities(input: StartupProbePorts = browserPorts, storageAccess: StorageAccessObservation = 'unverified'): StartupCapabilitySnapshot {
-  if (!['unverified', 'available', 'unavailable'].includes(storageAccess)) throw new CompatibilityError('INVALID_INPUT');
+  if (storageAccess !== 'unverified' && storageAccess !== 'available' && storageAccess !== 'unavailable') {
+    throw new CompatibilityError('INVALID_INPUT');
+  }
   const observations = ports(input);
-  const required = Object.create(null) as Record<RequiredStartupApi, StartupApiState>;
-  const optional = Object.create(null) as Record<OptionalStartupApi, StartupApiState>;
-  for (const key of REQUIRED_CAPABILITIES) required[key] = inspect(observations[key]);
-  for (const key of OPTIONAL_CAPABILITIES) optional[key] = inspect(observations[key]);
+  const required = objectCreate(null) as Record<RequiredStartupApi, StartupApiState>;
+  const optional = objectCreate(null) as Record<OptionalStartupApi, StartupApiState>;
+  for (let i = 0; i < REQUIRED_LIST.length; i++) {
+    const key = REQUIRED_LIST[i]!;
+    required[key] = inspect(observations[key]);
+  }
+  for (let i = 0; i < OPTIONAL_LIST.length; i++) {
+    const key = OPTIONAL_LIST[i]!;
+    optional[key] = inspect(observations[key]);
+  }
   if (storageAccess === 'unavailable') required.indexeddb = 'unavailable';
-  const limitations: StartupLimitation[] = ['api-presence-is-not-device-qualification', 'worker-execution-not-tested', 'file-import-export-not-tested'];
-  if (storageAccess === 'unverified') limitations.push('storage-access-not-tested');
-  limitations.push('storage-may-be-evicted', 'private-browsing-may-limit-storage', 'optional-permissions-not-requested');
-  return Object.freeze({ mode: REQUIRED_CAPABILITIES.every(key => required[key] === 'present') ? 'runtime-candidate' : 'read-only',
-    evidence: 'local-api-presence', required: Object.freeze(required), optional: Object.freeze(optional), storageAccess,
-    compatibilityStatus: 'untested', limitations: Object.freeze(limitations), certified: false, economicActionsAllowed: false });
+  const limitations: StartupLimitation[] = [];
+  let limIdx = 0;
+  defineDataElement(limitations, limIdx++, 'api-presence-is-not-device-qualification');
+  defineDataElement(limitations, limIdx++, 'worker-execution-not-tested');
+  defineDataElement(limitations, limIdx++, 'file-import-export-not-tested');
+  if (storageAccess === 'unverified') defineDataElement(limitations, limIdx++, 'storage-access-not-tested');
+  defineDataElement(limitations, limIdx++, 'storage-may-be-evicted');
+  defineDataElement(limitations, limIdx++, 'private-browsing-may-limit-storage');
+  defineDataElement(limitations, limIdx++, 'optional-permissions-not-requested');
+  let allRequiredPresent = true;
+  for (let i = 0; i < REQUIRED_LIST.length; i++) {
+    if (required[REQUIRED_LIST[i]!] !== 'present') { allRequiredPresent = false; break; }
+  }
+  return objectFreeze({
+    mode: allRequiredPresent ? 'runtime-candidate' : 'read-only',
+    evidence: 'local-api-presence',
+    required: objectFreeze(required),
+    optional: objectFreeze(optional),
+    storageAccess,
+    compatibilityStatus: 'untested',
+    limitations: objectFreeze(limitations),
+    certified: false,
+    economicActionsAllowed: false,
+  });
 }
