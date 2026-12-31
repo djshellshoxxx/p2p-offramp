@@ -22,11 +22,13 @@ const jsonParse = JSON.parse;
 const stringStartsWith = Function.prototype.call.bind(String.prototype.startsWith);
 const regExpExec = Function.prototype.call.bind(RegExp.prototype.exec);
 const bufferAlloc = Buffer.alloc.bind(Buffer);
-const bufferSubarray = Function.prototype.call.bind(Buffer.prototype.subarray);
+const typedArrayProto = objectGetPrototypeOf(Uint8Array.prototype);
+const typedArrayByteLengthGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(typedArrayProto, 'byteLength').get);
 const utf8Encoder = new TextEncoder();
 const utf8Encode = utf8Encoder.encode.bind(utf8Encoder);
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 const utf8Decode = utf8Decoder.decode.bind(utf8Decoder);
+const realpathNative = realpathSync.native;
 const FS_O_RDONLY = fsConstants.O_RDONLY;
 const FS_O_WRONLY = fsConstants.O_WRONLY;
 const FS_O_CREAT = fsConstants.O_CREAT;
@@ -50,6 +52,16 @@ function def(target, key, value) {
   desc.enumerable = true;
   desc.configurable = true;
   objectDefineProperty(target, key, desc);
+}
+
+function pinByteLength(view, length) {
+  const desc = objectCreate(null);
+  desc.value = length;
+  desc.writable = false;
+  desc.enumerable = false;
+  desc.configurable = true;
+  objectDefineProperty(view, 'byteLength', desc);
+  return view;
 }
 
 function isDataDesc(desc) {
@@ -148,32 +160,36 @@ function readUtf8NoFollow(filePath) {
     const size = ownData(st, 'size');
     if (!numberIsSafeInteger(mode) || (mode & FS_S_IFMT) !== FS_S_IFREG) throw new NativeError('TOKEN_FILE_INVALID');
     if (!numberIsSafeInteger(size) || size < 0 || size > 4_194_304) throw new NativeError('TOKEN_FILE_INVALID');
-    const buf = bufferAlloc(size);
+    const buf = pinByteLength(bufferAlloc(size), size);
     let offset = 0;
     while (offset < size) {
       const n = readSync(fd, buf, offset, size - offset, null);
-      if (!numberIsSafeInteger(n) || n < 0 || n > size - offset) throw new NativeError('TOKEN_FILE_INVALID');
-      if (n === 0) break;
+      if (!numberIsSafeInteger(n) || n <= 0 || n > size - offset) throw new NativeError('TOKEN_FILE_INVALID');
       offset += n;
     }
-    return utf8Decode(offset === size ? buf : bufferSubarray(buf, 0, offset));
+    const eofProbe = pinByteLength(bufferAlloc(1), 1);
+    if (readSync(fd, eofProbe, 0, 1, null) !== 0) throw new NativeError('TOKEN_FILE_INVALID');
+    return utf8Decode(buf);
   } finally {
     closeSync(fd);
   }
 }
 
 function writeUtf8NoFollow(filePath, text) {
+  if (typeof text !== 'string') throw new NativeError('TOKEN_FILE_INVALID');
+  const bytes = utf8Encode(text);
+  const totalBytes = typedArrayByteLengthGet(bytes);
+  pinByteLength(bytes, totalBytes);
   const fd = openSync(filePath, FS_O_WRONLY | FS_O_CREAT | FS_O_NOFOLLOW | FS_O_NONBLOCK, 0o644);
   try {
     const st = fstatSync(fd);
     const mode = ownData(st, 'mode');
     if (!numberIsSafeInteger(mode) || (mode & FS_S_IFMT) !== FS_S_IFREG) throw new NativeError('TOKEN_FILE_INVALID');
     ftruncateSync(fd, 0);
-    const bytes = utf8Encode(text);
     let offset = 0;
-    while (offset < bytes.byteLength) {
-      const n = writeSync(fd, bytes, offset, bytes.byteLength - offset, null);
-      if (!numberIsSafeInteger(n) || n <= 0 || n > bytes.byteLength - offset) throw new NativeError('TOKEN_FILE_INVALID');
+    while (offset < totalBytes) {
+      const n = writeSync(fd, bytes, offset, totalBytes - offset, null);
+      if (!numberIsSafeInteger(n) || n <= 0 || n > totalBytes - offset) throw new NativeError('TOKEN_FILE_INVALID');
       offset += n;
     }
   } finally {
@@ -185,7 +201,7 @@ function isMainEntry() {
   const arg1 = process.argv[1];
   if (typeof arg1 !== 'string' || arg1.length === 0) return false;
   try {
-    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(arg1);
+    return realpathNative(fileURLToPath(import.meta.url)) === realpathNative(arg1);
   } catch {
     return fileURLToPath(import.meta.url) === arg1;
   }

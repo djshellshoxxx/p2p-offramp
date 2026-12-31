@@ -1,6 +1,6 @@
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
-import { isAbsolute, posix, resolve, sep } from 'node:path';
-import { createHash } from 'node:crypto';
+import { isAbsolute, resolve, sep } from 'node:path';
+import { hash as cryptoHash } from 'node:crypto';
 import { types } from 'node:util';
 import { isOptionalPackagePath } from '../../../scripts/lib/optional-packages.mjs';
 import { buildLocalnetContentPolicy, buildSolanaLocalnetContentPolicy, buildOfflineContentPolicy } from '../../../packages/security/src/content-policy.ts';
@@ -21,6 +21,7 @@ const objectGetPrototypeOf = Object.getPrototypeOf;
 const objectHasOwn = Object.hasOwn;
 const objectIsExtensible = Object.isExtensible;
 const objectPrototype = Object.prototype;
+const reflectGet = Reflect.get;
 const reflectOwnKeys = Reflect.ownKeys;
 const arrayIsArray = Array.isArray;
 const numberIsSafeInteger = Number.isSafeInteger;
@@ -28,24 +29,25 @@ const jsonStringify = JSON.stringify;
 const stringIncludes = Function.prototype.call.bind(String.prototype.includes);
 const stringIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
 const stringSlice = Function.prototype.call.bind(String.prototype.slice);
-const stringSplit = Function.prototype.call.bind(String.prototype.split);
 const stringStartsWith = Function.prototype.call.bind(String.prototype.startsWith);
 const stringEndsWith = Function.prototype.call.bind(String.prototype.endsWith);
-const stringReplaceAll = Function.prototype.call.bind(String.prototype.replaceAll);
 const stringToUpperCase = Function.prototype.call.bind(String.prototype.toUpperCase);
 const stringLocaleCompare = Function.prototype.call.bind(String.prototype.localeCompare);
 const regExpExec = Function.prototype.call.bind(RegExp.prototype.exec);
-const bufferFrom = Buffer.from.bind(Buffer);
+const arrayIteratorProto = objectGetPrototypeOf([].values());
+const arrayIteratorNext = arrayIteratorProto.next;
+const setIteratorProto = objectGetPrototypeOf(new Set().values());
+const setIteratorNext = setIteratorProto.next;
+const mapIteratorProto = objectGetPrototypeOf(new Map().values());
+const mapIteratorNext = mapIteratorProto.next;
 const bufferAlloc = Buffer.alloc.bind(Buffer);
-const bufferSubarray = Function.prototype.call.bind(Buffer.prototype.subarray);
-const bufferToString = Function.prototype.call.bind(Buffer.prototype.toString);
-const hashProto = objectGetPrototypeOf(createHash('sha256'));
-const hashUpdate = Function.prototype.call.bind(hashProto.update);
-const hashDigest = Function.prototype.call.bind(hashProto.digest);
 const utf8Encoder = new TextEncoder();
 const utf8Encode = utf8Encoder.encode.bind(utf8Encoder);
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 const utf8Decode = utf8Decoder.decode.bind(utf8Decoder);
+const utf8LossyDecoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
+const utf8LossyDecode = utf8LossyDecoder.decode.bind(utf8LossyDecoder);
+const realpathNative = realpathSync.native;
 const FS_O_RDONLY = fsConstants.O_RDONLY;
 const FS_O_NOFOLLOW = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
 const FS_O_NONBLOCK = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
@@ -53,6 +55,8 @@ const FS_S_IFMT_BIG = NativeBigInt(fsConstants.S_IFMT);
 const FS_S_IFREG_BIG = NativeBigInt(fsConstants.S_IFREG);
 const FS_S_IFLNK_BIG = NativeBigInt(fsConstants.S_IFLNK);
 const MAX_SOURCE_BYTES = 16_777_216n;
+const MAX_PROTO_HOPS = 32;
+const MAX_MODULE_IDS = 100_000;
 const isProxy = types.isProxy;
 const isPromise = types.isPromise;
 const isUint8Array = types.isUint8Array;
@@ -105,6 +109,16 @@ function def(target, key, value) {
   objectDefineProperty(target, key, desc);
 }
 
+function pinByteLength(view, length) {
+  const desc = objectCreate(null);
+  desc.value = length;
+  desc.writable = false;
+  desc.enumerable = false;
+  desc.configurable = true;
+  objectDefineProperty(view, 'byteLength', desc);
+  return view;
+}
+
 function isDataDesc(desc) {
   return !!(desc && objectHasOwn(desc, 'value') && !objectHasOwn(desc, 'get') && !objectHasOwn(desc, 'set'));
 }
@@ -121,8 +135,11 @@ function ownData(obj, key) {
 }
 
 function getTrustedMethod(obj, key) {
+  if ((typeof obj !== 'object' && typeof obj !== 'function') || obj === null) return undefined;
   let cur = obj;
+  let hops = 0;
   while (cur !== null && cur !== objectPrototype) {
+    if (++hops > MAX_PROTO_HOPS) throw new NativeError('NON_CORE_MODULE');
     if (isProxy(cur)) return undefined;
     const desc = objectGetOwnPropertyDescriptor(cur, key);
     if (desc) return isDataDesc(desc) && typeof desc.value === 'function' && !isProxy(desc.value) ? desc.value : undefined;
@@ -132,10 +149,14 @@ function getTrustedMethod(obj, key) {
 }
 
 function readHostProp(obj, key) {
+  if ((typeof obj !== 'object' && typeof obj !== 'function') || obj === null) return undefined;
   let cur = obj;
+  let hops = 0;
   while (cur !== null && cur !== objectPrototype) {
+    if (++hops > MAX_PROTO_HOPS) throw new NativeError('NON_CORE_MODULE');
     const desc = objectGetOwnPropertyDescriptor(cur, key);
     if (desc) {
+      if (isProxy(obj)) return reflectGet(obj, key, obj);
       if (objectHasOwn(desc, 'get')) return typeof desc.get === 'function' ? fnCall(desc.get, obj) : undefined;
       if (objectHasOwn(desc, 'value')) return desc.value;
       return undefined;
@@ -143,6 +164,83 @@ function readHostProp(obj, key) {
     cur = objectGetPrototypeOf(cur);
   }
   return undefined;
+}
+
+function replaceLiteralAll(input, search, replacement) {
+  let pos = stringIndexOf(input, search);
+  if (pos === -1) return input;
+  let out = '';
+  let last = 0;
+  const step = search.length;
+  while (pos !== -1) {
+    out += stringSlice(input, last, pos) + replacement;
+    last = pos + step;
+    pos = stringIndexOf(input, search, last);
+  }
+  return out + stringSlice(input, last);
+}
+
+function splitLiteral(input, delimiter) {
+  const out = [];
+  let idx = 0;
+  let last = 0;
+  const step = delimiter.length;
+  let pos = stringIndexOf(input, delimiter);
+  while (pos !== -1) {
+    def(out, idx++, stringSlice(input, last, pos));
+    last = pos + step;
+    pos = stringIndexOf(input, delimiter, last);
+  }
+  def(out, idx, stringSlice(input, last));
+  return out;
+}
+
+function posixNormalize(p) {
+  if (p.length === 0) return '.';
+  const isAbs = stringStartsWith(p, '/');
+  const trailingSlash = stringEndsWith(p, '/');
+  const segs = splitLiteral(p, '/');
+  const stack = [];
+  let len = 0;
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    if (s === '' || s === '.') continue;
+    if (s === '..') {
+      if (len > 0 && stack[len - 1] !== '..') len--;
+      else if (!isAbs) def(stack, len++, '..');
+    } else {
+      def(stack, len++, s);
+    }
+  }
+  let res = '';
+  for (let i = 0; i < len; i++) res += (i > 0 ? '/' : '') + stack[i];
+  if (res.length === 0) return isAbs ? '/' : (trailingSlash ? './' : '.');
+  if (trailingSlash) res += '/';
+  return isAbs ? '/' + res : res;
+}
+
+function stripTrailingSlash(p) {
+  return p.length > 1 && stringEndsWith(p, '/') ? stringSlice(p, 0, p.length - 1) : p;
+}
+
+function posixResolve(base, rel) {
+  const combined = stringStartsWith(rel, '/') ? rel : (stringEndsWith(base, '/') ? base + rel : base + '/' + rel);
+  return stripTrailingSlash(posixNormalize(combined));
+}
+
+function posixRelative(from, to) {
+  const a = stripTrailingSlash(posixNormalize(from));
+  const b = stripTrailingSlash(posixNormalize(to));
+  if (a === b) return '';
+  const aSegs = a === '/' ? [] : splitLiteral(stringSlice(a, 1), '/');
+  const bSegs = b === '/' ? [] : splitLiteral(stringSlice(b, 1), '/');
+  const minLen = aSegs.length < bSegs.length ? aSegs.length : bSegs.length;
+  let k = 0;
+  while (k < minLen && aSegs[k] === bSegs[k]) k++;
+  let out = '';
+  for (let i = k; i < aSegs.length; i++) out += (out.length > 0 ? '/' : '') + '..';
+  for (let i = k; i < bSegs.length; i++) out += (out.length > 0 ? '/' : '') + bSegs[i];
+  return out;
 }
 
 function pinPromiseCtor(p) {
@@ -200,16 +298,14 @@ function stringifySafe(value, space = undefined) {
 }
 
 function sha256Text(text) {
-  const h = createHash('sha256');
-  hashUpdate(h, utf8Encode(text));
-  return hashDigest(h, 'hex');
+  return cryptoHash('sha256', utf8Encode(text), 'hex');
 }
 
 function escapeAttribute(value) {
-  let out = stringReplaceAll(value, '&', '&amp;');
-  out = stringReplaceAll(out, '"', '&quot;');
-  out = stringReplaceAll(out, '<', '&lt;');
-  out = stringReplaceAll(out, '>', '&gt;');
+  let out = replaceLiteralAll(value, '&', '&amp;');
+  out = replaceLiteralAll(out, '"', '&quot;');
+  out = replaceLiteralAll(out, '<', '&lt;');
+  out = replaceLiteralAll(out, '>', '&gt;');
   return out;
 }
 
@@ -231,20 +327,20 @@ function splitDrivePrefix(posixPath) {
 }
 
 function toSplitPosix(value) {
-  const slash = stringReplaceAll(value, '\\', '/');
+  const slash = replaceLiteralAll(value, '\\', '/');
   if (regExpExec(DRIVE_BARE_RE, slash) !== null) throw new NativeError('NON_CORE_MODULE');
   const split = splitDrivePrefix(slash);
   if (split.drive) {
     const out = objectCreate(null);
     out.drive = split.drive;
-    out.path = posix.normalize(split.path);
+    out.path = posixNormalize(split.path);
     return out;
   }
-  const resolvedSlash = stringReplaceAll(resolve(value), '\\', '/');
+  const resolvedSlash = replaceLiteralAll(resolve(value), '\\', '/');
   const resolvedSplit = splitDrivePrefix(resolvedSlash);
   const out = objectCreate(null);
   out.drive = resolvedSplit.drive;
-  out.path = posix.normalize(resolvedSplit.path);
+  out.path = posixNormalize(resolvedSplit.path);
   return out;
 }
 
@@ -327,7 +423,7 @@ export function assertModuleAdmitted(path, localnet = false, solanaLocalnet = fa
       stringEndsWith(path, '/') || stringIncludes(path, '//') || regExpExec(DRIVE_START_RE, path) !== null) {
     throw new NativeError('NON_CORE_MODULE');
   }
-  const normalized = posix.normalize(path);
+  const normalized = posixNormalize(path);
   assertNotQrDecoderModule(normalized);
   if (normalized !== path || normalized === '.' || normalized === '..' || stringStartsWith(normalized, '../')) {
     throw new NativeError('NON_CORE_MODULE');
@@ -428,6 +524,7 @@ function collectModuleIds(ctx) {
   const out = [];
   let idx = 0;
   if (arrayIsArray(raw) && !isProxy(raw)) {
+    if (raw.length > MAX_MODULE_IDS) throw new NativeError('NON_CORE_MODULE');
     for (let i = 0; i < raw.length; i++) {
       const desc = objectGetOwnPropertyDescriptor(raw, i);
       if (!isDataDesc(desc)) throw new NativeError('NON_CORE_MODULE');
@@ -436,12 +533,21 @@ function collectModuleIds(ctx) {
     return out;
   }
   if (typeof raw !== 'object' || raw === null || isProxy(raw)) throw new NativeError('NON_CORE_MODULE');
-  const nextFn = getTrustedMethod(raw, 'next');
+  const proto = objectGetPrototypeOf(raw);
+  const ownNext = objectGetOwnPropertyDescriptor(raw, 'next');
+  let nextFn;
+  if (!ownNext && proto === arrayIteratorProto) nextFn = arrayIteratorNext;
+  else if (!ownNext && proto === setIteratorProto) nextFn = setIteratorNext;
+  else if (!ownNext && proto === mapIteratorProto) nextFn = mapIteratorNext;
+  else nextFn = getTrustedMethod(raw, 'next');
   if (typeof nextFn !== 'function') throw new NativeError('NON_CORE_MODULE');
   for (;;) {
     const step = fnCall(nextFn, raw);
     if (typeof step !== 'object' || step === null || isProxy(step)) throw new NativeError('NON_CORE_MODULE');
-    if (ownData(step, 'done') === true) break;
+    const done = ownData(step, 'done');
+    if (done === true) break;
+    if (done !== false) throw new NativeError('NON_CORE_MODULE');
+    if (idx >= MAX_MODULE_IDS) throw new NativeError('NON_CORE_MODULE');
     def(out, idx++, ownData(step, 'value'));
   }
   return out;
@@ -476,17 +582,20 @@ function readRegularUtf8Strict(cleanPath, leafStat, qrDecoder, path) {
       throw new NativeError(qrDecoder ? `QR_DECODER_MODULE: ${path}` : 'NON_CORE_MODULE');
     }
     const numSize = NativeNumber(size);
-    const buf = bufferAlloc(numSize);
+    const buf = pinByteLength(bufferAlloc(numSize), numSize);
     let offset = 0;
     while (offset < numSize) {
       const n = readSync(fd, buf, offset, numSize - offset, null);
-      if (!numberIsSafeInteger(n) || n < 0 || n > numSize - offset) {
+      if (!numberIsSafeInteger(n) || n <= 0 || n > numSize - offset) {
         throw new NativeError(qrDecoder ? `QR_DECODER_MODULE: ${path}` : 'NON_CORE_MODULE');
       }
-      if (n === 0) break;
       offset += n;
     }
-    return utf8Decode(offset === numSize ? buf : bufferSubarray(buf, 0, offset));
+    const eofProbe = pinByteLength(bufferAlloc(1), 1);
+    if (readSync(fd, eofProbe, 0, 1, null) !== 0) {
+      throw new NativeError(qrDecoder ? `QR_DECODER_MODULE: ${path}` : 'NON_CORE_MODULE');
+    }
+    return utf8Decode(buf);
   } finally {
     closeSync(fd);
   }
@@ -559,10 +668,10 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
       } else {
         viteRootSplit = objectCreate(null);
         viteRootSplit.drive = rootSplit.drive;
-        viteRootSplit.path = posix.resolve(rootSplit.path, 'apps/web');
+        viteRootSplit.path = posixResolve(rootSplit.path, 'apps/web');
       }
       if (viteRootSplit.drive !== rootSplit.drive) throw new NativeError('NON_CORE_MODULE');
-      const htmlEntryRel = posix.relative(rootSplit.path, posix.resolve(viteRootSplit.path, 'index.html'));
+      const htmlEntryRel = posixRelative(rootSplit.path, posixResolve(viteRootSplit.path, 'index.html'));
       const stripQuery = id => {
         const queryIndex = stringIndexOf(id, '?');
         return queryIndex >= 0 ? stringSlice(id, 0, queryIndex) : id;
@@ -581,13 +690,13 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
         if (hasUnsafePathSyntax(clean) || (sep === '/' && stringIncludes(clean, '\\')) || !cleanIsAbs) {
           throw new NativeError('NON_CORE_MODULE');
         }
-        const cleanSlash = stringReplaceAll(clean, '\\', '/');
+        const cleanSlash = replaceLiteralAll(clean, '\\', '/');
         if (regExpExec(DRIVE_BARE_RE, cleanSlash) !== null) throw new NativeError('NON_CORE_MODULE');
         const cleanSplit = splitDrivePrefix(cleanSlash);
         if (cleanSplit.drive !== rootSplit.drive) throw new NativeError('NON_CORE_MODULE');
-        const cleanPosix = posix.normalize(cleanSplit.path);
+        const cleanPosix = posixNormalize(cleanSplit.path);
         if (cleanSplit.path !== cleanPosix) throw new NativeError('NON_CORE_MODULE');
-        const path = posix.relative(rootSplit.path, cleanPosix);
+        const path = posixRelative(rootSplit.path, cleanPosix);
         if (isOptionalPackagePath(path)) throw new NativeError('NON_CORE_MODULE');
         const res = objectCreate(null);
         res.virtual = false;
@@ -626,7 +735,7 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
         if (typeof id === 'string' && isOptionalPackagePath(id)) throw new NativeError('NON_CORE_MODULE');
         if (typeof getModuleInfo !== 'function') throw new NativeError('EXTERNAL_MODULE');
         const info = fnCall(getModuleInfo, ctx, id);
-        if (typeof info !== 'object' || info === null || readHostProp(info, 'isExternal') === true) {
+        if (typeof info !== 'object' || info === null || !!readHostProp(info, 'isExternal')) {
           throw new NativeError('EXTERNAL_MODULE');
         }
         const resolved = resolveModuleId(id);
@@ -637,7 +746,7 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
         else assertModuleAdmitted(path, profile !== null, solanaProfile !== null, worker);
         if (regExpExec(ADMITTED_EXT_RE, clean) === null) throw new NativeError('UNREVIEWED_MODULE_TYPE');
 
-        const parts = stringSplit(path, '/');
+        const parts = splitLiteral(path, '/');
         let current = rootResolved;
         let leafStat = null;
         for (let i = 0; i < parts.length; i++) {
@@ -653,12 +762,12 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
         if (typeof leafMode !== 'bigint' || (leafMode & FS_S_IFMT_BIG) !== FS_S_IFREG_BIG) {
           throw new NativeError(qrDecoder ? `QR_DECODER_MODULE: ${path}` : 'NON_CORE_MODULE');
         }
-        if (realRootSplit === null) realRootSplit = toSplitPosix(realpathSync(rootResolved));
-        const realTargetSplit = toSplitPosix(realpathSync(clean));
+        if (realRootSplit === null) realRootSplit = toSplitPosix(realpathNative(rootResolved));
+        const realTargetSplit = toSplitPosix(realpathNative(clean));
         if (realTargetSplit.drive !== realRootSplit.drive) {
           throw new NativeError(qrDecoder ? `QR_DECODER_MODULE: ${path}` : 'NON_CORE_MODULE');
         }
-        const realRel = posix.relative(realRootSplit.path, realTargetSplit.path);
+        const realRel = posixRelative(realRootSplit.path, realTargetSplit.path);
         if (realRel !== path) throw new NativeError(qrDecoder ? `QR_DECODER_MODULE: ${path}` : 'NON_CORE_MODULE');
         if (qrDecoder) assertQrDecoderModule(realRel);
         else assertModuleAdmitted(realRel, profile !== null, solanaProfile !== null, worker);
@@ -680,6 +789,7 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
         def(modules, moduleCount++, modRec);
       }
 
+      const bundleIsProxy = isProxy(bundle);
       const bundleKeys = reflectOwnKeys(bundle);
       const artifactFiles = {};
       for (let bIdx = 0; bIdx < bundleKeys.length; bIdx++) {
@@ -687,8 +797,10 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
         if (typeof bKey !== 'string') continue;
         const bDesc = objectGetOwnPropertyDescriptor(bundle, bKey);
         if (!bDesc || !bDesc.enumerable) continue;
-        const asset = objectHasOwn(bDesc, 'get') ? (typeof bDesc.get === 'function' ? fnCall(bDesc.get, bundle) : undefined) : bDesc.value;
-        if (typeof asset !== 'object' || asset === null) continue;
+        const asset = bundleIsProxy
+          ? reflectGet(bundle, bKey, bundle)
+          : objectHasOwn(bDesc, 'get') ? (typeof bDesc.get === 'function' ? fnCall(bDesc.get, bundle) : undefined) : bDesc.value;
+        if (typeof asset !== 'object' || asset === null) throw new NativeError('NON_CORE_MODULE');
         const assetType = readHostProp(asset, 'type');
         if (assetType === 'asset') {
           const rawOriginals = readHostProp(asset, 'originalFileNames');
@@ -702,19 +814,19 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
             if (typeof rawOriginal !== 'string' || rawOriginal.length === 0) throw new NativeError('NON_CORE_MODULE');
             if (isOptionalPackagePath(rawOriginal)) throw new NativeError('NON_CORE_MODULE');
             if (hasUnsafePathSyntax(rawOriginal) || (sep === '/' && stringIncludes(rawOriginal, '\\'))) throw new NativeError('NON_CORE_MODULE');
-            const originalSlash = stringReplaceAll(rawOriginal, '\\', '/');
+            const originalSlash = replaceLiteralAll(rawOriginal, '\\', '/');
             if (regExpExec(DRIVE_BARE_RE, originalSlash) !== null) throw new NativeError('NON_CORE_MODULE');
             const originalSplit = splitDrivePrefix(originalSlash);
             const originalIsAbs = isAbsolute(rawOriginal) || originalSplit.drive !== '' || stringStartsWith(originalSlash, '/');
             let resolvedPosix;
             if (originalIsAbs) {
               if (originalSplit.drive !== rootSplit.drive) throw new NativeError('NON_CORE_MODULE');
-              resolvedPosix = posix.normalize(originalSplit.path);
+              resolvedPosix = posixNormalize(originalSplit.path);
               if (originalSplit.path !== resolvedPosix) throw new NativeError('NON_CORE_MODULE');
             } else {
-              resolvedPosix = posix.resolve(viteRootSplit.path, originalSlash);
+              resolvedPosix = posixResolve(viteRootSplit.path, originalSlash);
             }
-            const rel = posix.relative(rootSplit.path, resolvedPosix);
+            const rel = posixRelative(rootSplit.path, resolvedPosix);
             if (isOptionalPackagePath(rel)) throw new NativeError('NON_CORE_MODULE');
             if (qrDecoder) assertQrDecoderModule(rel);
             else assertModuleAdmitted(rel, profile !== null, solanaProfile !== null, worker);
@@ -739,7 +851,7 @@ export function staticBuildPlugin(repositoryRoot, delivery = 'meta', worker = fa
           if (typeof src === 'string') {
             def(artifactFiles, safeName, src);
           } else if (isUint8Array(src) && !isProxy(src)) {
-            def(artifactFiles, safeName, bufferToString(bufferFrom(src), 'utf8'));
+            def(artifactFiles, safeName, utf8LossyDecode(src));
           } else {
             throw new NativeError('NON_CORE_MODULE');
           }

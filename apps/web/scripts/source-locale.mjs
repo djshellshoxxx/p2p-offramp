@@ -11,7 +11,6 @@ const objectHasOwn = Object.hasOwn;
 const objectPrototype = Object.prototype;
 const stringIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
 const stringSlice = Function.prototype.call.bind(String.prototype.slice);
-const stringReplaceAll = Function.prototype.call.bind(String.prototype.replaceAll);
 const isProxy = types.isProxy;
 
 const PLACEHOLDER_ENTRIES = [
@@ -47,12 +46,26 @@ function ownData(obj, key) {
   return isDataDesc(desc) ? desc.value : undefined;
 }
 
+function replaceLiteralAll(input, search, replacement) {
+  let pos = stringIndexOf(input, search);
+  if (pos === -1) return input;
+  let out = '';
+  let last = 0;
+  const step = search.length;
+  while (pos !== -1) {
+    out += stringSlice(input, last, pos) + replacement;
+    last = pos + step;
+    pos = stringIndexOf(input, search, last);
+  }
+  return out + stringSlice(input, last);
+}
+
 function escapeHtml(value) {
-  let out = stringReplaceAll(value, '&', '&amp;');
-  out = stringReplaceAll(out, '<', '&lt;');
-  out = stringReplaceAll(out, '>', '&gt;');
-  out = stringReplaceAll(out, '"', '&quot;');
-  out = stringReplaceAll(out, "'", '&#39;');
+  let out = replaceLiteralAll(value, '&', '&amp;');
+  out = replaceLiteralAll(out, '<', '&lt;');
+  out = replaceLiteralAll(out, '>', '&gt;');
+  out = replaceLiteralAll(out, '"', '&quot;');
+  out = replaceLiteralAll(out, "'", '&#39;');
   return out;
 }
 

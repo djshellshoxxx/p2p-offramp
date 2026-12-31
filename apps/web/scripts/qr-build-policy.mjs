@@ -1,5 +1,5 @@
 /** The public image decoder is a separate, exact module/asset role; it is never a private runtime Worker. */
-import { createHash } from 'node:crypto';
+import { hash as cryptoHash } from 'node:crypto';
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import { types } from 'node:util';
@@ -16,6 +16,7 @@ const objectGetPrototypeOf = Object.getPrototypeOf;
 const objectHasOwn = Object.hasOwn;
 const objectIsExtensible = Object.isExtensible;
 const objectPrototype = Object.prototype;
+const reflectGet = Reflect.get;
 const reflectOwnKeys = Reflect.ownKeys;
 const arrayIsArray = Array.isArray;
 const numberIsSafeInteger = Number.isSafeInteger;
@@ -26,14 +27,11 @@ const stringIncludes = Function.prototype.call.bind(String.prototype.includes);
 const stringIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
 const regExpExec = Function.prototype.call.bind(RegExp.prototype.exec);
 const bufferAlloc = Buffer.alloc.bind(Buffer);
-const bufferSubarray = Function.prototype.call.bind(Buffer.prototype.subarray);
-const hashProto = objectGetPrototypeOf(createHash('sha256'));
-const hashUpdate = Function.prototype.call.bind(hashProto.update);
-const hashDigest = Function.prototype.call.bind(hashProto.digest);
 const utf8Encoder = new TextEncoder();
 const utf8Encode = utf8Encoder.encode.bind(utf8Encoder);
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 const utf8Decode = utf8Decoder.decode.bind(utf8Decoder);
+const realpathNative = realpathSync.native;
 const FS_O_RDONLY = fsConstants.O_RDONLY;
 const FS_O_NOFOLLOW = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
 const FS_O_NONBLOCK = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
@@ -43,6 +41,7 @@ const FS_S_IFDIR = fsConstants.S_IFDIR;
 const isProxy = types.isProxy;
 const isPromise = types.isPromise;
 const isUint8Array = types.isUint8Array;
+const MAX_PROTO_HOPS = 32;
 
 export const QR_DECODER_ENTRY = 'apps/web/src/qr/decode.worker.ts';
 export const QR_DECODER_GRAPH = 'qr-graph-worker.json';
@@ -72,6 +71,16 @@ function def(target, key, value) {
   desc.enumerable = true;
   desc.configurable = true;
   objectDefineProperty(target, key, desc);
+}
+
+function pinByteLength(view, length) {
+  const desc = objectCreate(null);
+  desc.value = length;
+  desc.writable = false;
+  desc.enumerable = false;
+  desc.configurable = true;
+  objectDefineProperty(view, 'byteLength', desc);
+  return view;
 }
 
 function isDataDesc(desc) {
@@ -105,11 +114,9 @@ function pinPromiseCtor(p) {
 }
 
 function digest(value) {
-  const h = createHash('sha256');
-  if (typeof value === 'string') hashUpdate(h, utf8Encode(value));
-  else if (isUint8Array(value) && !isProxy(value)) hashUpdate(h, value);
-  else throw new NativeError('QR_DECODER_ASSET');
-  return hashDigest(h, 'hex');
+  if (typeof value === 'string') return cryptoHash('sha256', utf8Encode(value), 'hex');
+  if (isUint8Array(value) && !isProxy(value)) return cryptoHash('sha256', value, 'hex');
+  throw new NativeError('QR_DECODER_ASSET');
 }
 
 function readRegularFileNoFollow(filePath) {
@@ -120,15 +127,16 @@ function readRegularFileNoFollow(filePath) {
     const size = ownData(st, 'size');
     if (!numberIsSafeInteger(mode) || (mode & FS_S_IFMT) !== FS_S_IFREG) throw new NativeError('QR_DECODER_GRAPH');
     if (!numberIsSafeInteger(size) || size < 0 || size > 16_777_216) throw new NativeError('QR_DECODER_GRAPH');
-    const buf = bufferAlloc(size);
+    const buf = pinByteLength(bufferAlloc(size), size);
     let offset = 0;
     while (offset < size) {
       const n = readSync(fd, buf, offset, size - offset, null);
-      if (!numberIsSafeInteger(n) || n < 0 || n > size - offset) throw new NativeError('QR_DECODER_GRAPH');
-      if (n === 0) break;
+      if (!numberIsSafeInteger(n) || n <= 0 || n > size - offset) throw new NativeError('QR_DECODER_GRAPH');
       offset += n;
     }
-    return offset === size ? buf : bufferSubarray(buf, 0, offset);
+    const eofProbe = pinByteLength(bufferAlloc(1), 1);
+    if (readSync(fd, eofProbe, 0, 1, null) !== 0) throw new NativeError('QR_DECODER_GRAPH');
+    return buf;
   } finally {
     closeSync(fd);
   }
@@ -178,10 +186,14 @@ function checkedModules(modules) {
 }
 
 function readHostProp(obj, key) {
+  if ((typeof obj !== 'object' && typeof obj !== 'function') || obj === null) return undefined;
   let cur = obj;
+  let hops = 0;
   while (cur !== null && cur !== objectPrototype) {
+    if (++hops > MAX_PROTO_HOPS) throw new NativeError('QR_DECODER_ASSET');
     const desc = objectGetOwnPropertyDescriptor(cur, key);
     if (desc) {
+      if (isProxy(obj)) return reflectGet(obj, key, obj);
       if (objectHasOwn(desc, 'get')) return typeof desc.get === 'function' ? fnCall(desc.get, obj) : undefined;
       if (objectHasOwn(desc, 'value')) return desc.value;
       return undefined;
@@ -196,6 +208,7 @@ export function qrDecoderGraph(modules, bundle, repositoryPath) {
   if (typeof bundle !== 'object' || bundle === null || typeof repositoryPath !== 'function' || isProxy(repositoryPath)) {
     throw new NativeError('QR_DECODER_ASSET');
   }
+  const bundleIsProxy = isProxy(bundle);
   const keys = reflectOwnKeys(bundle);
   const entries = [];
   let entryCount = 0;
@@ -204,8 +217,11 @@ export function qrDecoderGraph(modules, bundle, repositoryPath) {
     if (typeof k !== 'string') continue;
     const desc = objectGetOwnPropertyDescriptor(bundle, k);
     if (!desc || !desc.enumerable) continue;
-    const file = objectHasOwn(desc, 'get') ? (typeof desc.get === 'function' ? fnCall(desc.get, bundle) : undefined) : desc.value;
-    if (typeof file === 'object' && file !== null && readHostProp(file, 'type') === 'chunk' && readHostProp(file, 'isEntry') === true) {
+    const file = bundleIsProxy
+      ? reflectGet(bundle, k, bundle)
+      : objectHasOwn(desc, 'get') ? (typeof desc.get === 'function' ? fnCall(desc.get, bundle) : undefined) : desc.value;
+    if (typeof file !== 'object' || file === null) throw new NativeError('QR_DECODER_ASSET');
+    if (readHostProp(file, 'type') === 'chunk' && readHostProp(file, 'isEntry') === true) {
       def(entries, entryCount++, file);
     }
   }
@@ -277,11 +293,13 @@ export function inspectQrArtifact(files, documentModules, nativeModules) {
     const k = fileKeys[i];
     if (typeof k !== 'string') continue;
     const desc = objectGetOwnPropertyDescriptor(files, k);
-    if (!desc || !desc.enumerable || !isDataDesc(desc)) continue;
+    if (!desc) continue;
+    if (!isDataDesc(desc)) throw new NativeError('CORE_GRAPH_INVALID');
     if (regExpExec(ASSET_PATTERN, k) !== null) def(assets, assetCount++, k);
   }
   const graphDesc = objectGetOwnPropertyDescriptor(files, QR_DECODER_GRAPH);
-  const graphPresent = !!(graphDesc && graphDesc.enumerable && isDataDesc(graphDesc));
+  if (graphDesc !== undefined && !isDataDesc(graphDesc)) throw new NativeError('CORE_GRAPH_INVALID');
+  const graphPresent = graphDesc !== undefined;
   if (!expected) {
     if (assetCount > 0 || graphPresent) throw new NativeError('QR_DECODER_UNREACHABLE');
     return null;
@@ -345,7 +363,7 @@ export function completeQrWorkerLicense(directory, inventory, dependencyRoot) {
       throw new NativeError('QR_DECODER_PIN');
     }
 
-    const realDir = realpathSync(directory);
+    const realDir = realpathNative(directory);
     const dirPrefix = stringEndsWith(realDir, sep) ? realDir : realDir + sep;
     const graphPath = resolve(realDir, QR_DECODER_GRAPH);
     if (!stringStartsWith(graphPath, dirPrefix)) throw new NativeError('QR_DECODER_GRAPH');
@@ -358,7 +376,7 @@ export function completeQrWorkerLicense(directory, inventory, dependencyRoot) {
     }
     parseGraph(text);
 
-    const realDepRoot = realpathSync(dependencyRoot);
+    const realDepRoot = realpathNative(dependencyRoot);
     const depPrefix = stringEndsWith(realDepRoot, sep) ? realDepRoot : realDepRoot + sep;
     const jsqrRoot = resolve(realDepRoot, 'jsqr');
     const jsqrDist = resolve(jsqrRoot, 'dist');
@@ -369,7 +387,7 @@ export function completeQrWorkerLicense(directory, inventory, dependencyRoot) {
     const jsqrDistMode = ownData(jsqrDistStat, 'mode');
     if (!numberIsSafeInteger(jsqrRootMode) || (jsqrRootMode & FS_S_IFMT) !== FS_S_IFDIR ||
         !numberIsSafeInteger(jsqrDistMode) || (jsqrDistMode & FS_S_IFMT) !== FS_S_IFDIR ||
-        realpathSync(jsqrRoot) !== jsqrRoot || realpathSync(jsqrDist) !== jsqrDist) {
+        realpathNative(jsqrRoot) !== jsqrRoot || realpathNative(jsqrDist) !== jsqrDist) {
       throw new NativeError('QR_DECODER_PIN');
     }
     const pkgPath = resolve(jsqrRoot, 'package.json');
