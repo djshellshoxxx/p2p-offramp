@@ -38,12 +38,46 @@ function stripControlAndNormalizeSlashes(value) {
   return out;
 }
 
+function trimAsciiSpaces(value) {
+  let start = 0;
+  let end = value.length;
+  while (start < end && reflectApply(stringCharCodeAt, value, [start]) === 32) start++;
+  while (end > start && reflectApply(stringCharCodeAt, value, [end - 1]) === 32) end--;
+  return start === 0 && end === value.length ? value : reflectApply(stringSlice, value, [start, end]);
+}
+
 function stripQueryAndHash(value) {
   for (let i = 0; i < value.length; i++) {
     const c = reflectApply(stringCharCodeAt, value, [i]);
     if (c === 63 || c === 35) return reflectApply(stringSlice, value, [0, i]);
   }
   return value;
+}
+
+// Collapse arbitrary %(?:25)+ chains followed by two hex digits in O(N) so 17..10000+ layer percent encodings cannot outrun the decode loop.
+function collapseNestedPercent25(value) {
+  let out = '';
+  const len = value.length;
+  for (let i = 0; i < len; i++) {
+    const c = reflectApply(stringCharCodeAt, value, [i]);
+    if (c === 37 && i + 2 < len) {
+      let j = i + 1;
+      while (j + 1 < len &&
+             reflectApply(stringCharCodeAt, value, [j]) === 50 &&
+             reflectApply(stringCharCodeAt, value, [j + 1]) === 53) {
+        j += 2;
+      }
+      if (j > i + 1 && j + 1 < len &&
+          hexNibble(reflectApply(stringCharCodeAt, value, [j])) >= 0 &&
+          hexNibble(reflectApply(stringCharCodeAt, value, [j + 1])) >= 0) {
+        out += '%';
+        i = j - 1;
+        continue;
+      }
+    }
+    out += stringFromCharCode(c);
+  }
+  return out;
 }
 
 function decodePercentFallback(value) {
@@ -65,10 +99,11 @@ function decodePercentFallback(value) {
 }
 
 function decodePercentOnce(value) {
+  const collapsed = collapseNestedPercent25(value);
   try {
-    return nativeDecodeURIComponent(value);
+    return nativeDecodeURIComponent(collapsed);
   } catch {
-    return decodePercentFallback(value);
+    return decodePercentFallback(collapsed);
   }
 }
 
@@ -79,6 +114,16 @@ function toAsciiLower(value) {
     out += (c >= 65 && c <= 90) ? stringFromCharCode(c + 32) : stringFromCharCode(c);
   }
   return out;
+}
+
+function stripNtfsTrailingDotsSpaces(segment) {
+  let end = segment.length;
+  while (end > 0) {
+    const c = reflectApply(stringCharCodeAt, segment, [end - 1]);
+    if (c !== 32 && c !== 46) break;
+    end--;
+  }
+  return end === segment.length ? segment : reflectApply(stringSlice, segment, [0, end]);
 }
 
 function isOptionalName(segment) {
@@ -96,7 +141,7 @@ function matchesOptionalSegment(value) {
   let segStart = 0;
   for (let i = 0; i <= len; i++) {
     if (i === len || reflectApply(stringCharCodeAt, lower, [i]) === 47) {
-      const seg = reflectApply(stringSlice, lower, [segStart, i]);
+      const seg = stripNtfsTrailingDotsSpaces(reflectApply(stringSlice, lower, [segStart, i]));
       if (prevWasPackages && isOptionalName(seg)) return true;
       prevWasPackages = seg === 'packages';
       segStart = i + 1;
@@ -105,14 +150,33 @@ function matchesOptionalSegment(value) {
   return false;
 }
 
-function checkCandidateForms(cleaned) {
-  if (matchesOptionalSegment(cleaned)) return true;
-  if (matchesOptionalSegment(posixNormalize(cleaned))) return true;
-  const base = stripQueryAndHash(cleaned);
-  if (base !== cleaned) {
-    if (matchesOptionalSegment(base)) return true;
-    if (matchesOptionalSegment(posixNormalize(base))) return true;
+function stripWindowsDriveRelativePrefix(value) {
+  if (value.length >= 2 && reflectApply(stringCharCodeAt, value, [1]) === 58) {
+    const c0 = reflectApply(stringCharCodeAt, value, [0]);
+    if ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) {
+      return reflectApply(stringSlice, value, [2]);
+    }
   }
+  return value;
+}
+
+function checkDirectAndNormalized(candidate) {
+  const trimmed = trimAsciiSpaces(candidate);
+  if (matchesOptionalSegment(trimmed)) return true;
+  if (matchesOptionalSegment(posixNormalize(trimmed))) return true;
+  const withoutDrive = stripWindowsDriveRelativePrefix(trimmed);
+  if (withoutDrive !== trimmed) {
+    const driveTrimmed = trimAsciiSpaces(withoutDrive);
+    if (matchesOptionalSegment(driveTrimmed)) return true;
+    if (matchesOptionalSegment(posixNormalize(driveTrimmed))) return true;
+  }
+  return false;
+}
+
+function checkCandidateForms(cleaned) {
+  if (checkDirectAndNormalized(cleaned)) return true;
+  const base = stripQueryAndHash(cleaned);
+  if (base !== cleaned && checkDirectAndNormalized(base)) return true;
   return false;
 }
 
@@ -122,9 +186,10 @@ export function isOptionalPackagePath(path) {
   if (checkCandidateForms(current)) return true;
   for (let i = 0; i < MAX_PERCENT_DECODE_ITERATIONS; i++) {
     const next = stripControlAndNormalizeSlashes(decodePercentOnce(current));
-    if (next === current) break;
+    if (next === current) return false;
     current = next;
     if (checkCandidateForms(current)) return true;
   }
-  return false;
+  // Fail closed if a path still mutates after 16 nested percent-decode passes.
+  return stripControlAndNormalizeSlashes(decodePercentOnce(current)) !== current;
 }

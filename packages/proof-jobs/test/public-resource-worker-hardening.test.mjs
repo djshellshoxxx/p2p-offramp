@@ -96,3 +96,92 @@ test('public-resource.worker.ts defeats Object.prototype.value smuggling, Symbol
     stdio: 'pipe',
   });
 });
+
+test('public-resource.worker.ts Round 1 MEDIUM-3 & LOW-1: SharedArrayBuffer is never mutated and cancel suppresses late/duplicate failures and clears intervals', () => {
+  const workerUrl = JSON.stringify(new URL('../worker/public-resource.worker.ts', import.meta.url).href);
+  const regUrl = new URL('../../../scripts/test-support/register-tsx.mjs', import.meta.url).href;
+  const script = `
+    const listeners = new Map();
+    const posted = [];
+    let closedCount = 0;
+    globalThis.self = {
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      postMessage(msg, transfer) { posted.push({ msg, transfer }); },
+      close() { closedCount++; },
+    };
+    await import(${workerUrl});
+    const onMessage = listeners.get('message');
+    const validJobId = 'ERERERERERERERERERERERERERERERERERERERERERE';
+
+    // MEDIUM-3: Rejected SharedArrayBuffer-backed Uint8Array view MUST NOT be zeroed
+    const sab = new SharedArrayBuffer(16);
+    const sabView = new Uint8Array(sab);
+    sabView.set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    onMessage({ data: { v: 1, kind: 'prove', jobId: validJobId, generation: 0, input: sabView } });
+    if (sabView[0] !== 1 || sabView[1] !== 2 || sabView[15] !== 16) {
+      throw new Error('SharedArrayBuffer was mutated: ' + Array.from(sabView.slice(0, 4)));
+    }
+  `;
+  execFileSync(process.execPath, ['--import', regUrl, '--input-type=module', '-e', script], {
+    stdio: 'pipe',
+  });
+
+  // LOW-1: cancel during pending mode 7 suppresses late failure and duplicate invalid messages after close emit nothing
+  const script2 = `
+    const listeners = new Map();
+    const posted = [];
+    let closedCount = 0;
+    let resolveWasm;
+    WebAssembly.instantiate = () => new Promise(r => { resolveWasm = r; });
+    globalThis.self = {
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      postMessage(msg, transfer) { posted.push({ msg, transfer }); },
+      close() { closedCount++; },
+    };
+    await import(${workerUrl});
+    const onMessage = listeners.get('message');
+    const validJobId = 'ERERERERERERERERERERERERERERERERERERERERERE';
+
+    onMessage({ data: { v: 1, kind: 'init', jobId: validJobId, generation: 0, profileId: 'local-public-resource-v1' } });
+    if (posted.length !== 1 || posted[0].msg.kind !== 'ready') throw new Error('expected ready');
+
+    // Start mode 7 (pending WebAssembly.instantiate), then cancel before settlement
+    onMessage({ data: { v: 1, kind: 'prove', jobId: validJobId, generation: 0, input: new Uint8Array([7]) } });
+    onMessage({ data: { v: 1, kind: 'cancel', jobId: validJobId, generation: 0 } });
+    if (closedCount !== 1) throw new Error('expected close on cancel');
+    resolveWasm({});
+    await new Promise(r => setTimeout(r, 20));
+    // Sending another invalid message after close must not emit duplicate failures
+    onMessage({ data: { invalid: true } });
+    if (posted.length !== 1) throw new Error('unexpected post-cancel messages: ' + JSON.stringify(posted));
+  `;
+  execFileSync(process.execPath, ['--import', regUrl, '--input-type=module', '-e', script2], {
+    stdio: 'pipe',
+  });
+
+  // LOW-1b: cancel clears mode 9 interval cleanly so process exits without lingering timer posts
+  const script3 = `
+    const listeners = new Map();
+    const posted = [];
+    globalThis.self = {
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      postMessage(msg, transfer) { posted.push({ msg, transfer }); },
+      close() {},
+    };
+    await import(${workerUrl});
+    const onMessage = listeners.get('message');
+    const validJobId = 'ERERERERERERERERERERERERERERERERERERERERERE';
+
+    onMessage({ data: { v: 1, kind: 'init', jobId: validJobId, generation: 0, profileId: 'local-public-resource-v1' } });
+    onMessage({ data: { v: 1, kind: 'prove', jobId: validJobId, generation: 0, input: new Uint8Array([9]) } });
+    await new Promise(r => setTimeout(r, 20));
+    onMessage({ data: { v: 1, kind: 'cancel', jobId: validJobId, generation: 0 } });
+    const countAtCancel = posted.length;
+    await new Promise(r => setTimeout(r, 30));
+    if (posted.length !== countAtCancel) throw new Error('mode 9 interval kept firing after cancel');
+  `;
+  execFileSync(process.execPath, ['--import', regUrl, '--input-type=module', '-e', script3], {
+    stdio: 'pipe',
+  });
+});
+

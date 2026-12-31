@@ -63,3 +63,36 @@ test('optional-packages.mjs defeats RegExp/String/Number/decodeURIComponent tamp
     }
   }
 });
+
+test('optional-packages.mjs Round 1 MEDIUM-1, MEDIUM-2 & LOW-2: arbitrary %25 depth, ASCII spaces, NTFS trailing dots/spaces, and Windows drive-relative paths', () => {
+  // MEDIUM-1: 17-layer, 25-layer, and 100-layer nested %25 percent-encodings must still be caught (and never fail open)
+  for (const depth of [16, 17, 24, 25, 100]) {
+    const encoded = 'packages%' + '25'.repeat(depth) + '2Farbitration/index.ts';
+    assert.equal(isOptionalPackagePath(encoded), true, `${depth + 1}-layer %25 bypass`);
+  }
+  // Legitimate path with single literal %25 stays false (no false positive)
+  assert.equal(isOptionalPackagePath('packages/domain/src/100%25.ts'), false);
+
+  // MEDIUM-2: Leading/trailing ASCII spaces (raw or %20) and NTFS trailing dots/spaces cannot bypass
+  for (const variant of [
+    ' packages/arbitration/index.ts',
+    'packages/arbitration ',
+    ' ../../../packages/arbitration ',
+    'packages/arbitration ?raw',
+    '%20packages/arbitration/index.ts',
+    'packages/arbitration./index.ts',
+    'packages/arbitration../index.ts',
+    'packages/arbitration /index.ts',
+    'packages./proof-jobs/index.ts',
+  ]) {
+    assert.equal(isOptionalPackagePath(variant), true, `space/NTFS bypass on ${JSON.stringify(variant)}`);
+  }
+
+  // LOW-2: Windows drive-relative path C:packages\arbitration\index.ts is caught without false positives on core
+  assert.equal(isOptionalPackagePath('C:packages\\arbitration\\index.ts'), true);
+  assert.equal(isOptionalPackagePath('c:packages/proof-jobs/index.ts'), true);
+  assert.equal(isOptionalPackagePath('C:packages\\domain\\index.ts'), false);
+  assert.equal(isOptionalPackagePath('packages/domain/src/proof-inputs.ts'), false);
+  assert.equal(isOptionalPackagePath('packages/arbitration-extra/index.ts'), false);
+});
+
