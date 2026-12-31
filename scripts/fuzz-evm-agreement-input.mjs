@@ -1,7 +1,15 @@
 // P2P-PARSER-SEEDED-FUZZ-08 helper. Test glue only; NONSECURITY deterministic test-input generation.
 // Uses node:crypto SHA-256 counter mode over a fixed seed/index layout. No randomBytes/Math.random/time in generation.
 import { createHash } from 'node:crypto';
-import { existsSync, statSync, writeFileSync, realpathSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  lstatSync,
+  openSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMain } from './lib/is-main.mjs';
@@ -16,11 +24,61 @@ export const realParser = parserModule.parseEvmAgreementInput;
 const CORE_URL = new URL('../packages/schemas/src/core.ts', import.meta.url).href;
 const CoreSchemaError = (await import(CORE_URL)).CoreSchemaError;
 
-export const FAMILIES = ['instruction-text', 'text-mutation', 'decimal', 'hex-address', 'capabilities', 'signature-views', 'shape', 'resource'];
+export const FAMILIES = Object.freeze(['instruction-text', 'text-mutation', 'decimal', 'hex-address', 'capabilities', 'signature-views', 'shape', 'resource']);
 const MAX_METRICS_BYTES = 1048576;
 const MAX_COUNTEREXAMPLE_BYTES = 4096;
 
+// Captured intrinsics for snapshot & parameter verification (immune to post-load tampering).
+const OBJ_PROTO = Object.prototype;
+const objCreate = Object.create;
+const objDefineProperty = Object.defineProperty;
+const objDefineProperties = Object.defineProperties;
+const objGetOwnPropDesc = Object.getOwnPropertyDescriptor;
+const objGetOwnPropDescs = Object.getOwnPropertyDescriptors;
+const objGetProto = Object.getPrototypeOf;
+const objHasOwn = Object.prototype.hasOwnProperty;
+const objIsFrozen = Object.isFrozen;
+const reflectOwnKeys = Reflect.ownKeys;
+const arrayIsArray = Array.isArray;
+const typedProto = Object.getPrototypeOf(Uint8Array.prototype);
+const typedTagGet = Object.getOwnPropertyDescriptor(typedProto, Symbol.toStringTag).get;
+const typedLenGet = Object.getOwnPropertyDescriptor(typedProto, 'length').get;
+const typedOffGet = Object.getOwnPropertyDescriptor(typedProto, 'byteOffset').get;
+const typedBufGet = Object.getOwnPropertyDescriptor(typedProto, 'buffer').get;
+const abByteLenGet = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
+const bufByteLength = Buffer.byteLength;
+const jsonStringify = JSON.stringify;
+
 class HarnessFault extends Error {}
+
+function readOwnData(obj, key) {
+  if (typeof obj !== 'object' || obj === null) return { present: false, ok: false, value: undefined };
+  try {
+    const desc = objGetOwnPropDesc(obj, key);
+    if (!desc) return { present: false, ok: true, value: undefined };
+    if (!objHasOwn.call(desc, 'value')) return { present: true, ok: false, value: undefined };
+    return { present: true, ok: true, value: desc.value };
+  } catch {
+    return { present: true, ok: false, value: undefined };
+  }
+}
+
+function readParamFields(params) {
+  if (params === undefined) return { seed: undefined, cases: 256, caseIndex: undefined };
+  if (typeof params !== 'object' || params === null || arrayIsArray(params)) throw new RangeError('params');
+  let proto;
+  try { proto = objGetProto(params); } catch { throw new RangeError('params'); }
+  if (proto !== OBJ_PROTO && proto !== null) throw new RangeError('params');
+  const seedSlot = readOwnData(params, 'seed');
+  const casesSlot = readOwnData(params, 'cases');
+  const idxSlot = readOwnData(params, 'caseIndex');
+  if (!seedSlot.ok || !casesSlot.ok || !idxSlot.ok) throw new RangeError('params');
+  return {
+    seed: seedSlot.value,
+    cases: casesSlot.present && casesSlot.value !== undefined ? casesSlot.value : 256,
+    caseIndex: idxSlot.present ? idxSlot.value : undefined,
+  };
+}
 
 // ---------- deterministic byte stream ----------
 class Stream {
@@ -137,10 +195,10 @@ function fam0(s) { // valid instruction text
     txt = raw;
   } else { txt = ''; }
   if (s.below(2) === 0) txt = jsonRoundtrip(txt);
-  if (Buffer.byteLength(txt, 'utf8') > 4096 || txt.length > 4096) txt = 'ok';
+  if (bufByteLength(txt, 'utf8') > 4096 || txt.length > 4096) txt = 'ok';
   input.privateAgreement.paymentInstructions = txt;
   return { input, expected: { accepted: true }, mutation: 'valid-text-' + mode, boundary: mode === 1,
-    meta: { textUnits: txt.length, textBytes: Buffer.byteLength(txt, 'utf8'), textDigest: sha(txt).slice(0, 16) } };
+    meta: { textUnits: txt.length, textBytes: bufByteLength(txt, 'utf8'), textDigest: sha(txt).slice(0, 16) } };
 }
 function fam1(s) { // text mutation
   const input = makeBase();
@@ -264,7 +322,7 @@ function fam7(s) { // resource refusal
 const GENS = [fam0, fam1, fam2, fam3, fam4, fam5, fam6, fam7];
 
 function sha(str) { return createHash('sha256').update(str).digest('hex'); }
-function assertInt(n, lo, hi, name) { if (!Number.isInteger(n) || n < lo || n > hi) throw new RangeError('invalid ' + name); }
+function assertInt(n, lo, hi, name) { if (typeof n !== 'number' || !Number.isInteger(n) || n < lo || n > hi) throw new RangeError('invalid ' + name); }
 
 export function generateCase(seed, index) {
   assertInt(seed, 0, 4294967295, 'seed'); assertInt(index, 0, 4095, 'index');
@@ -277,42 +335,118 @@ export function generateCase(seed, index) {
     version: MAPPING_VERSION, index, family: FAMILIES[family], familyIndex: family, mutation: g.mutation,
     expected: g.expected.accepted ? 'accept' : g.expected.code, boundaryControl: g.boundary === true, material
   };
-  descriptor.digest = sha(JSON.stringify(descriptor) + ':' + seed);
+  descriptor.digest = sha(jsonStringify(descriptor) + ':' + seed);
   return { descriptor, input: g.input, expected: g.expected, extra: { instr: g.instr || null, getterCalled: g.getterCalled || null } };
 }
 
 // ---------- evaluation ----------
 function safeCode(error) { try { const c = error && error.code; return typeof c === 'string' && c.length <= 32 ? c : 'unknown'; } catch { return 'unknown'; } }
-function bounded(obj) { let t = JSON.stringify(obj); if (t.length > MAX_COUNTEREXAMPLE_BYTES) obj = { truncated: true, kind: obj.kind, observed: obj.observed }; return obj; }
+export function boundedCounterexample(obj) {
+  const t = jsonStringify(obj);
+  if (bufByteLength(t, 'utf8') <= MAX_COUNTEREXAMPLE_BYTES) return obj;
+  const trimmed = {
+    truncated: true,
+    kind: typeof obj.kind === 'string' ? obj.kind.slice(0, 64) : 'unknown',
+    observed: typeof obj.observed === 'string' ? obj.observed.slice(0, 64) : 'unknown',
+  };
+  if (bufByteLength(jsonStringify(trimmed), 'utf8') <= MAX_COUNTEREXAMPLE_BYTES) return trimmed;
+  return { truncated: true, kind: 'unknown', observed: 'unknown' };
+}
+const bounded = boundedCounterexample;
+
+function isIntrinsicUint8Array(v) {
+  if (typeof v !== 'object' || v === null) return false;
+  try {
+    return typedTagGet.call(v) === 'Uint8Array';
+  } catch {
+    return false;
+  }
+}
 
 function deepFrozen(v, seen = new Set()) {
   if (v === null || typeof v !== 'object') return true;
-  if (v instanceof Uint8Array) return true;
-  if (seen.has(v)) return true; seen.add(v);
-  if (!Object.isFrozen(v)) return false;
-  return Object.values(v).every(x => deepFrozen(x, seen));
+  if (isIntrinsicUint8Array(v)) return true;
+  if (seen.has(v)) return true;
+  seen.add(v);
+  try {
+    if (!objIsFrozen(v)) return false;
+    const keys = reflectOwnKeys(v);
+    for (let i = 0; i < keys.length; i++) {
+      const desc = objGetOwnPropDesc(v, keys[i]);
+      if (!desc || !objHasOwn.call(desc, 'value')) return false;
+      if (!deepFrozen(desc.value, seen)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function restoreProperty(target, key, hadOwn, origDesc, fallbackValue) {
+  try {
+    if (!hadOwn) {
+      delete target[key];
+    } else if (origDesc) {
+      objDefineProperty(target, key, origDesc);
+    } else {
+      target[key] = fallbackValue;
+    }
+  } catch {
+    try { target[key] = fallbackValue; } catch { /* ignore */ }
+  }
 }
 
 export function evaluateCase(caseData, parser = realParser) {
   const { descriptor, input, expected, extra } = caseData;
   const info = { index: descriptor.index, family: descriptor.family, mutation: descriptor.mutation, expected: expected.accepted ? 'accept' : expected.code };
   const instr = extra && extra.instr;
-  const origEncode = TextEncoder.prototype.encode, origBigInt = globalThis.BigInt, origSet = Uint8Array.prototype.set;
+  const origEncode = TextEncoder.prototype.encode;
+  const hadOwnEncode = objHasOwn.call(TextEncoder.prototype, 'encode');
+  const origEncodeDesc = hadOwnEncode ? objGetOwnPropDesc(TextEncoder.prototype, 'encode') : undefined;
+  const origBigInt = globalThis.BigInt;
+  const hadOwnBigInt = objHasOwn.call(globalThis, 'BigInt');
+  const origBigIntDesc = hadOwnBigInt ? objGetOwnPropDesc(globalThis, 'BigInt') : undefined;
+  const origSet = Uint8Array.prototype.set;
+  const hadOwnSet = objHasOwn.call(Uint8Array.prototype, 'set');
+  const origSetDesc = hadOwnSet ? objGetOwnPropDesc(Uint8Array.prototype, 'set') : undefined;
   const calls = { encodeMax: 0, bigintMaxLen: 0, bigintCalls: 0, sigSet: 0 };
   let snapshot, thrown, didThrow = false;
   let wrapperFault = false;
   const sentinel = new HarnessFault('wrapper');
   try {
     try {
-    if (instr) {
-      TextEncoder.prototype.encode = function (...a) { try { const v = a[0]; if (typeof v === 'string' && v.length > calls.encodeMax) calls.encodeMax = v.length; } catch { wrapperFault = true; throw sentinel; } return origEncode.apply(this, a); };
-      const Wrapped = function (...a) { try { calls.bigintCalls++; const v = a[0]; if (typeof v === 'string' && v.length > calls.bigintMaxLen) calls.bigintMaxLen = v.length; } catch { wrapperFault = true; throw sentinel; } return origBigInt(...a); };
-      try { Object.defineProperties(Wrapped, Object.getOwnPropertyDescriptors(origBigInt)); } catch { /* ignore */ }
-      globalThis.BigInt = Wrapped;
-    }
-    try { snapshot = parser(input); } catch (e) { didThrow = true; thrown = e; }
+      if (instr) {
+        TextEncoder.prototype.encode = function (...a) {
+          try {
+            const v = a[0];
+            if (typeof v === 'string' && v.length > calls.encodeMax) calls.encodeMax = v.length;
+          } catch { wrapperFault = true; throw sentinel; }
+          return origEncode.apply(this, a);
+        };
+        const Wrapped = function (...a) {
+          try {
+            calls.bigintCalls++;
+            const v = a[0];
+            if (typeof v === 'string' && v.length > calls.bigintMaxLen) calls.bigintMaxLen = v.length;
+          } catch { wrapperFault = true; throw sentinel; }
+          return origBigInt(...a);
+        };
+        try { objDefineProperties(Wrapped, objGetOwnPropDescs(origBigInt)); } catch { /* ignore */ }
+        globalThis.BigInt = Wrapped;
+        if (instr.noSigCopy) {
+          Uint8Array.prototype.set = function (...a) {
+            try { calls.sigSet++; } catch { wrapperFault = true; throw sentinel; }
+            return origSet.apply(this, a);
+          };
+        }
+      }
+      try { snapshot = parser(input); } catch (e) { didThrow = true; thrown = e; }
     } finally {
-      TextEncoder.prototype.encode = origEncode; globalThis.BigInt = origBigInt; Uint8Array.prototype.set = origSet;
+      restoreProperty(TextEncoder.prototype, 'encode', hadOwnEncode, origEncodeDesc, origEncode);
+      restoreProperty(globalThis, 'BigInt', hadOwnBigInt, origBigIntDesc, origBigInt);
+      if (instr && instr.noSigCopy) {
+        restoreProperty(Uint8Array.prototype, 'set', hadOwnSet, origSetDesc, origSet);
+      }
     }
     if (wrapperFault || thrown === sentinel) return { status: 'harness-error', ...info, observed: 'wrapper-fault' };
     const fail = (observed, why) => ({ status: 'counterexample', ...info, observed, why });
@@ -325,24 +459,27 @@ export function evaluateCase(caseData, parser = realParser) {
     let isCore = false;
     try { isCore = thrown instanceof CoreSchemaError; } catch { isCore = false; }
     if (!isCore) return fail('foreign', 'foreign-error');
-    const msg = thrown.message;
+    let msg, code;
+    try { msg = thrown.message; code = thrown.code; } catch { return fail('unknown', 'unsanitized-message'); }
     if (msg !== 'Invalid core data.') return fail(safeCode(thrown), 'unsanitized-message');
-    if (thrown.code !== expected.code) return fail(thrown.code, 'wrong-code');
-    if (extra && extra.getterCalled && extra.getterCalled.n !== 0) return fail(thrown.code, 'getter-invoked');
-    if (instr && instr.noEncodeLen && calls.encodeMax >= instr.noEncodeLen) return fail(thrown.code, 'oversized-text-encoded');
-    if (instr && instr.noBigIntLen && calls.bigintMaxLen >= instr.noBigIntLen) return fail(thrown.code, 'overlength-decimal-bigint');
-    return { status: 'pass', ...info, observed: thrown.code };
+    if (code !== expected.code) return fail(typeof code === 'string' ? code : 'unknown', 'wrong-code');
+    if (extra && extra.getterCalled && extra.getterCalled.n !== 0) return fail(code, 'getter-invoked');
+    if (instr && instr.noEncodeLen && calls.encodeMax >= instr.noEncodeLen) return fail(code, 'oversized-text-encoded');
+    if (instr && instr.noBigIntLen && calls.bigintMaxLen >= instr.noBigIntLen) return fail(code, 'overlength-decimal-bigint');
+    if (instr && instr.noSigCopy && calls.sigSet > 0) return fail(code, 'oversized-signature-copied');
+    return { status: 'pass', ...info, observed: code };
   } catch {
     return { status: 'harness-error', ...info, observed: 'evaluator-error' };
   } finally {
     try { if (snapshot && snapshot.acceptances) for (const a of snapshot.acceptances) { try { a.signature.fill(0); } catch { /* ignore */ } } } catch { /* ignore */ }
   }
 }
+
 function checkAccept(snap, input, info, fail) {
   if (!snap || typeof snap !== 'object') return fail('none', 'no-snapshot');
   if (!snap.privateAgreement || typeof snap.privateAgreement !== 'object' ||
       !snap.domain || typeof snap.domain !== 'object' || !snap.terms || typeof snap.terms !== 'object' ||
-      !Array.isArray(snap.privateAgreement.capabilities) || !Array.isArray(snap.acceptances)) return fail('accepted', 'snapshot-shape');
+      !arrayIsArray(snap.privateAgreement.capabilities) || !arrayIsArray(snap.acceptances)) return fail('accepted', 'snapshot-shape');
   if (!deepFrozen(snap)) return fail('accepted', 'snapshot-not-frozen');
   const pa = input.privateAgreement;
   if (snap.privateAgreement.paymentInstructions !== pa.paymentInstructions) return fail('accepted', 'text-changed');
@@ -356,8 +493,22 @@ function checkAccept(snap, input, info, fail) {
     const out = snap.acceptances[i], src = input.acceptances[i];
     if (out.termsHash !== src.termsHash || out.role !== src.role || out.walletAccount !== src.walletAccount) return fail('accepted', 'acceptance-fields');
     const sig = out.signature;
-    if (!(sig instanceof Uint8Array) || sig.length !== 65 || sig.byteOffset !== 0 || sig.buffer.byteLength !== 65) return fail('accepted', 'signature-not-compact');
-    if (sig.buffer === src.signature.buffer) return fail('accepted', 'signature-aliased');
+    if (!isIntrinsicUint8Array(sig)) return fail('accepted', 'signature-not-compact');
+    let sigLen, sigOff, sigBuf, sigBufLen;
+    try {
+      sigLen = typedLenGet.call(sig);
+      sigOff = typedOffGet.call(sig);
+      sigBuf = typedBufGet.call(sig);
+      sigBufLen = abByteLenGet.call(sigBuf);
+    } catch {
+      return fail('accepted', 'signature-not-compact');
+    }
+    if (sigLen !== 65 || sigOff !== 0 || sigBufLen !== 65 || objGetProto(sigBuf) !== ArrayBuffer.prototype) return fail('accepted', 'signature-not-compact');
+    // Also reject own shadowing descriptors on signature metadata properties.
+    if (objGetOwnPropDesc(sig, 'length') || objGetOwnPropDesc(sig, 'byteLength') || objGetOwnPropDesc(sig, 'byteOffset') || objGetOwnPropDesc(sig, 'buffer')) {
+      return fail('accepted', 'signature-not-compact');
+    }
+    if (sigBuf === typedBufGet.call(src.signature)) return fail('accepted', 'signature-aliased');
     for (let j = 0; j < 65; j++) if (sig[j] !== src.signature[j]) return fail('accepted', 'signature-bytes');
   }
   // source-mutation isolation: mutate source after parse, snapshot must not change
@@ -369,13 +520,14 @@ function checkAccept(snap, input, info, fail) {
 }
 
 // ---------- campaign ----------
-export function validateParams({ seed, cases = 256, caseIndex } = {}) {
+export function validateParams(params) {
+  const { seed, cases, caseIndex } = readParamFields(params);
   assertInt(seed, 0, 4294967295, 'seed'); assertInt(cases, 8, 4096, 'cases');
   if (caseIndex !== undefined) assertInt(caseIndex, 0, cases - 1, 'caseIndex');
 }
 export function runCampaign(params, parser = realParser) {
-  const { seed, cases = 256, caseIndex } = params;
-  validateParams({ seed, cases, caseIndex });
+  const { seed, cases, caseIndex } = readParamFields(params);
+  validateParams(params);
   const started = process.hrtime.bigint();
   const indices = caseIndex !== undefined ? [caseIndex] : Array.from({ length: cases }, (_, i) => i);
   const perFamily = Object.fromEntries(FAMILIES.map(f => [f, { executed: 0, accepted: 0, refused: 0, boundaryControls: 0 }]));
@@ -412,13 +564,28 @@ export function runCampaign(params, parser = realParser) {
 }
 
 // ---------- CLI ----------
+function assertMissingPath(targetPath) {
+  let errCode = null;
+  try {
+    lstatSync(targetPath);
+    throw new RangeError('output-exists');
+  } catch (error) {
+    if (error instanceof RangeError) throw error;
+    errCode = error && typeof error === 'object' ? error.code : null;
+  }
+  if (errCode !== 'ENOENT') throw new RangeError('output-exists');
+}
+
 function parseArgs(argv) {
   const known = new Set(['--seed', '--cases', '--output', '--case-index']);
   const got = new Map();
-  if (!Array.isArray(argv) || argv.length > 8) throw new RangeError('args');
+  if (!arrayIsArray(argv) || argv.length === 0 || argv.length > 8 || (argv.length & 1) !== 0) throw new RangeError('args');
   for (let i = 0; i < argv.length; i += 2) {
-    const k = argv[i], v = argv[i + 1];
-    if (!known.has(k) || got.has(k) || typeof v !== 'string' || v.startsWith('--') || v.length > 4096) throw new RangeError('args');
+    const kSlot = readOwnData(argv, String(i));
+    const vSlot = readOwnData(argv, String(i + 1));
+    if (!kSlot.present || !kSlot.ok || !vSlot.present || !vSlot.ok) throw new RangeError('args');
+    const k = kSlot.value, v = vSlot.value;
+    if (typeof k !== 'string' || !known.has(k) || got.has(k) || typeof v !== 'string' || v.startsWith('--') || v.length > 4096) throw new RangeError('args');
     got.set(k, v);
   }
   if (!got.has('--seed') || !got.has('--output')) throw new RangeError('args');
@@ -428,27 +595,50 @@ function parseArgs(argv) {
   const caseIndex = got.has('--case-index') ? dec(got.get('--case-index'), 'case-index') : undefined;
   validateParams({ seed, cases, caseIndex });
   const out = got.get('--output');
-  if (!path.isAbsolute(out) || out.includes('\0')) throw new RangeError('output');
+  if (!path.isAbsolute(out) || out.includes('\0') || out.endsWith('/') || out.endsWith(path.sep)) throw new RangeError('output');
   const resolved = path.resolve(out);
-  if (existsSync(resolved)) throw new RangeError('output-exists');
+  const base = path.basename(resolved);
+  if (!base || base === '.' || base === '..') throw new RangeError('output');
+  assertMissingPath(resolved);
   const parent = path.dirname(resolved);
   let st, realParent, realRoot;
   try { st = statSync(parent); realParent = realpathSync(parent); realRoot = realpathSync(ROOT); } catch { throw new RangeError('output-parent'); }
   if (!st.isDirectory()) throw new RangeError('output-parent');
-  const rel = path.relative(realRoot, path.join(realParent, path.basename(resolved)));
+  const realTarget = path.join(realParent, base);
+  assertMissingPath(realTarget);
+  const rel = path.relative(realRoot, realTarget);
   const outside = rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel);
   if (!outside) throw new RangeError('output-in-source');
-  return { seed, cases, caseIndex, output: path.join(realParent, path.basename(resolved)) };
+  return { seed, cases, caseIndex, output: realTarget };
 }
+
+function writeExclusiveNoFollow(filePath, content) {
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
+  const fd = openSync(filePath, flags, 0o600);
+  try {
+    writeFileSync(fd, content, { encoding: 'utf8' });
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function main(argv) {
   let p;
   try { p = parseArgs(argv); } catch (e) { process.stderr.write('fuzz-evm-agreement-input: invalid arguments (' + (e && e.message ? String(e.message).slice(0, 32) : 'error') + ')\n'); return 2; }
   let metrics;
   try { metrics = runCampaign({ seed: p.seed, cases: p.cases, caseIndex: p.caseIndex }); }
   catch { process.stderr.write('fuzz-evm-agreement-input: harness error\n'); return 3; }
-  let text = JSON.stringify(metrics, null, 1);
-  if (Buffer.byteLength(text) > MAX_METRICS_BYTES) { metrics.firstFailure = metrics.firstFailure && { kind: metrics.firstFailure.kind, truncated: true }; metrics.perFamily = undefined; text = JSON.stringify(metrics); }
-  try { writeFileSync(p.output, text + '\n', { flag: 'wx', mode: 0o600 }); }
+  let text = jsonStringify(metrics, null, 1);
+  if (bufByteLength(text, 'utf8') > MAX_METRICS_BYTES) {
+    metrics.firstFailure = metrics.firstFailure && { kind: typeof metrics.firstFailure.kind === 'string' ? metrics.firstFailure.kind.slice(0, 64) : 'unknown', truncated: true };
+    metrics.perFamily = undefined;
+    text = jsonStringify(metrics);
+    if (bufByteLength(text, 'utf8') > MAX_METRICS_BYTES) {
+      process.stderr.write('fuzz-evm-agreement-input: metrics limit exceeded\n');
+      return 3;
+    }
+  }
+  try { writeExclusiveNoFollow(p.output, text + '\n'); }
   catch { process.stderr.write('fuzz-evm-agreement-input: cannot write output\n'); return 3; }
   if (metrics.status === 'pass') return 0;
   return metrics.status === 'counterexample' ? 1 : 3;
