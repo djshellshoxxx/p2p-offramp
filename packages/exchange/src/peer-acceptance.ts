@@ -554,39 +554,52 @@ export function parseEnvelopeV2(text: unknown): Readonly<ExchangeEnvelopeV2> | n
 /** Canonical field order, matching the v1 envelope order. */
 export function encodeEnvelopeV2(envelope: ExchangeEnvelopeV2): string {
   const raw = exact(envelope, ENVELOPE_KEYS);
-  if (raw === null || raw.v !== 2 || (raw.type !== 'terms-offer' && raw.type !== 'terms-accept') ||
-      typeof raw.ad !== 'string' || typeof raw.orderId !== 'string' || typeof raw.sender !== 'string' ||
-      typeof raw.recipient !== 'string' || typeof raw.nonce !== 'string' ||
-      typeof raw.expiresAtSeconds !== 'string' || typeof raw.termsHash !== 'string') {
+  if (raw === null || raw.v !== 2 || (raw.type !== 'terms-offer' && raw.type !== 'terms-accept')) {
     throw new NativeTypeError('INVALID_ENVELOPE');
   }
   const type = raw.type;
-  const body = exact(raw.body, type === 'terms-offer' ? OFFER_BODY_KEYS : ACCEPT_BODY_KEYS);
-  if (body === null) throw new NativeTypeError('INVALID_ENVELOPE');
-  const firstKey = type === 'terms-offer' ? 'terms' : 'revision';
-  const firstVal = body[firstKey];
-  if (typeof firstVal !== 'string') throw new NativeTypeError('INVALID_ENVELOPE');
-  const acc = exact(body.acceptance, WIRE_KEYS);
-  if (acc === null || typeof acc.termsSignature !== 'string' || typeof acc.bindingSignature !== 'string') {
+  const address = parseAdAddress(raw.ad);
+  if (address === null || raw.orderId !== address.orderId || !isHex64(raw.sender) || !isHex64(raw.recipient) ||
+      raw.sender === raw.recipient || !isHex64(raw.nonce) || !isHex64(raw.termsHash) ||
+      !isCanonicalPositiveDigits(raw.expiresAtSeconds, 12)) {
     throw new NativeTypeError('INVALID_ENVELOPE');
   }
-  const b = exact(acc.binding, BINDING_KEYS);
-  if (b === null || b.v !== PEER_ACCEPTANCE_BINDING_VERSION || (b.role !== 'seller' && b.role !== 'buyer') ||
-      typeof b.termsHash !== 'string' || typeof b.account !== 'string' ||
-      typeof b.ownMessagingKey !== 'string' || typeof b.counterpartyMessagingKey !== 'string' ||
-      typeof b.notAfterSeconds !== 'string') {
+  const sender = raw.sender;
+  const recipient = raw.recipient;
+  const termsHash = raw.termsHash;
+  if (address.author !== (type === 'terms-offer' ? sender : recipient)) {
     throw new NativeTypeError('INVALID_ENVELOPE');
+  }
+  const body = exact(raw.body, type === 'terms-offer' ? OFFER_BODY_KEYS : ACCEPT_BODY_KEYS);
+  if (body === null) throw new NativeTypeError('INVALID_ENVELOPE');
+  const acceptance = parsePeerAcceptanceWire(body.acceptance);
+  if (acceptance === null) throw new NativeTypeError('INVALID_ENVELOPE');
+  const b = acceptance.binding;
+  if (b.role !== (type === 'terms-offer' ? 'seller' : 'buyer') || b.termsHash !== termsHash ||
+      b.ownMessagingKey !== sender || b.counterpartyMessagingKey !== recipient) {
+    throw new NativeTypeError('INVALID_ENVELOPE');
+  }
+  let firstKey: 'terms' | 'revision';
+  let firstVal: string;
+  if (type === 'terms-offer') {
+    if (typeof body.terms !== 'string' || body.terms.length === 0) throw new NativeTypeError('INVALID_ENVELOPE');
+    firstKey = 'terms';
+    firstVal = body.terms;
+  } else {
+    if (!uint64(body.revision)) throw new NativeTypeError('INVALID_ENVELOPE');
+    firstKey = 'revision';
+    firstVal = body.revision;
   }
   const bindingJson =
     `{"v":1,"termsHash":${jsonQuote(b.termsHash)},"role":${jsonQuote(b.role)},"account":${jsonQuote(b.account)},` +
     `"ownMessagingKey":${jsonQuote(b.ownMessagingKey)},"counterpartyMessagingKey":${jsonQuote(b.counterpartyMessagingKey)},` +
     `"notAfterSeconds":${jsonQuote(b.notAfterSeconds)}}`;
   const acceptanceJson =
-    `{"binding":${bindingJson},"termsSignature":${jsonQuote(acc.termsSignature)},"bindingSignature":${jsonQuote(acc.bindingSignature)}}`;
+    `{"binding":${bindingJson},"termsSignature":${jsonQuote(acceptance.termsSignature)},"bindingSignature":${jsonQuote(acceptance.bindingSignature)}}`;
   const bodyJson = `{"${firstKey}":${jsonQuote(firstVal)},"acceptance":${acceptanceJson}}`;
-  return `{"v":2,"type":${jsonQuote(type)},"ad":${jsonQuote(raw.ad)},"orderId":${jsonQuote(raw.orderId)},` +
-    `"sender":${jsonQuote(raw.sender)},"recipient":${jsonQuote(raw.recipient)},"nonce":${jsonQuote(raw.nonce)},` +
-    `"expiresAtSeconds":${jsonQuote(raw.expiresAtSeconds)},"termsHash":${jsonQuote(raw.termsHash)},"body":${bodyJson}}`;
+  return `{"v":2,"type":${jsonQuote(type)},"ad":${jsonQuote(raw.ad as string)},"orderId":${jsonQuote(raw.orderId as string)},` +
+    `"sender":${jsonQuote(sender)},"recipient":${jsonQuote(recipient)},"nonce":${jsonQuote(raw.nonce)},` +
+    `"expiresAtSeconds":${jsonQuote(raw.expiresAtSeconds)},"termsHash":${jsonQuote(termsHash)},"body":${bodyJson}}`;
 }
 
 /** Per-role acceptance view. Never contains signature bytes. */

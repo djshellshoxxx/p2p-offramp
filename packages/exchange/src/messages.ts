@@ -487,6 +487,9 @@ export function envelopeTags(envelope: Pick<ExchangeEnvelopeV1, 'recipient' | 'a
   } catch {
     throw new NativeTypeError('INVALID_ENVELOPE');
   }
+  if (!isHex64(recipient) || parseAdAddress(ad) === null || (termsHash !== null && !isHex64(termsHash))) {
+    throw new NativeTypeError('INVALID_ENVELOPE');
+  }
   const tags: string[][] = new NativeArray(termsHash !== null ? 4 : 3);
   setIndex(tags, 0, makeTagPair('p', recipient));
   setIndex(tags, 1, makeTagPair('a', ad));
@@ -514,10 +517,12 @@ export function encodeEnvelope(envelope: ExchangeEnvelopeV1): string {
   const expiresAtSeconds = raw.expiresAtSeconds;
   const termsHash = raw.termsHash;
   const body = raw.body;
-  if (typeof v !== 'number' || !numberIsFinite(v) || typeof type !== 'string' || typeof ad !== 'string' ||
-      typeof orderId !== 'string' || typeof sender !== 'string' || typeof recipient !== 'string' ||
-      typeof nonce !== 'string' || typeof expiresAtSeconds !== 'string' ||
-      (termsHash !== null && typeof termsHash !== 'string')) {
+  if (v !== 1 || !isMessageType(type)) throw new NativeTypeError('INVALID_ENVELOPE');
+  const address = parseAdAddress(ad);
+  if (address === null || orderId !== address.orderId || !isHex64(sender) || !isHex64(recipient) ||
+      sender === recipient || !isHex64(nonce) || !isCanonicalPositiveDigits(expiresAtSeconds, 12) ||
+      (termsHash !== null && !isHex64(termsHash)) ||
+      (type === 'take-request' ? termsHash !== null : type !== 'cancel' && termsHash === null)) {
     throw new NativeTypeError('INVALID_ENVELOPE');
   }
   let bodyText: string;
@@ -529,9 +534,8 @@ export function encodeEnvelope(envelope: ExchangeEnvelopeV1): string {
   } catch {
     throw new NativeTypeError('INVALID_ENVELOPE');
   }
-  const vText = v === 0 ? '0' : reflectApply(numberToString, v, []);
   const termsHashText = termsHash === null ? 'null' : jsonQuote(termsHash);
-  return `{"v":${vText},"type":${jsonQuote(type)},"ad":${jsonQuote(ad)},"orderId":${jsonQuote(orderId)},"sender":${jsonQuote(sender)},"recipient":${jsonQuote(recipient)},"nonce":${jsonQuote(nonce)},"expiresAtSeconds":${jsonQuote(expiresAtSeconds)},"termsHash":${termsHashText},"body":${bodyText}}`;
+  return `{"v":1,"type":${jsonQuote(type)},"ad":${jsonQuote(ad as string)},"orderId":${jsonQuote(orderId as string)},"sender":${jsonQuote(sender)},"recipient":${jsonQuote(recipient)},"nonce":${jsonQuote(nonce)},"expiresAtSeconds":${jsonQuote(expiresAtSeconds)},"termsHash":${termsHashText},"body":${bodyText}}`;
 }
 
 /** Strict parse of decrypted rumor content. Returns null for any deviation. */

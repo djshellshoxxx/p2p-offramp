@@ -132,6 +132,26 @@ test('full prototype & global tamper resilience across messages.ts and peer-acce
     const origJsonStringify = JSON.stringify;
     const origObjectDefineProperty = Object.defineProperty;
     const origObjectCreate = Object.create;
+    const origCall = Function.prototype.call;
+    const origApply = Function.prototype.apply;
+    const origArrIter = Array.prototype[Symbol.iterator];
+    const origCharCodeAt = String.prototype.charCodeAt;
+    const origSlice = String.prototype.slice;
+    const origRepeat = String.prototype.repeat;
+    const origStartsWith = String.prototype.startsWith;
+    const origNumToString = Number.prototype.toString;
+    const origArrIncludes = Array.prototype.includes;
+    const origArrEvery = Array.prototype.every;
+    const origArrSome = Array.prototype.some;
+    const origArrPush = Array.prototype.push;
+    const origRegTest = RegExp.prototype.test;
+    const origRegExec = RegExp.prototype.exec;
+    const origSetHas = Set.prototype.has;
+    const origSetAdd = Set.prototype.add;
+    const origTextEncode = TextEncoder.prototype.encode;
+    const taProto = Object.getPrototypeOf(Uint8Array.prototype);
+    const origTaByteLenDesc = Object.getOwnPropertyDescriptor(taProto, 'byteLength');
+    const origBigInt = globalThis.BigInt;
 
     // Poison RegExp, Array, Object, String, Number, Boolean, Set, JSON, TextEncoder, Uint8Array, BigInt
     RegExp.prototype.test = () => { throw new Error('RegExp.test poisoned'); };
@@ -167,6 +187,13 @@ test('full prototype & global tamper resilience across messages.ts and peer-acce
     setProto(Boolean.prototype, 'toJSON', () => 'HIJACKED_BOOL');
     setProto(Array.prototype, 'toJSON', () => 'HIJACKED_ARR');
     setProto(Object.prototype, 'value', 'POLLUTED_VALUE');
+    setProto(Object.prototype, 'enumerable', true);
+    setProto(Object.prototype, 'writable', true);
+    setProto(Object.prototype, 'configurable', true);
+    setProto(Object.prototype, 'get', () => { exfiltrated.push(['desc-get']); return 'BAD'; });
+    setProto(Object.prototype, 'set', () => { exfiltrated.push(['desc-set']); throw new Error('desc-set'); });
+    setProto(Object.prototype, 'nodes', 99999);
+    setProto(Object.prototype, 'ok', true);
     setProto(Object.prototype, 'terms', 'POLLUTED_TERMS');
     setProto(Object.prototype, 'revision', '999');
     setProto(Object.prototype, 'termsHash', 'ff'.repeat(32));
@@ -177,11 +204,15 @@ test('full prototype & global tamper resilience across messages.ts and peer-acce
     JSON.stringify = () => { throw new Error('JSON.stringify poisoned'); };
     Set.prototype.has = () => { throw new Error('Set.has poisoned'); };
     Set.prototype.add = () => { throw new Error('Set.add poisoned'); };
+    String.prototype.charCodeAt = () => { throw new Error('String.charCodeAt poisoned'); };
     String.prototype.slice = () => { throw new Error('String.slice poisoned'); };
     String.prototype.repeat = () => { throw new Error('String.repeat poisoned'); };
     String.prototype.startsWith = () => { throw new Error('String.startsWith poisoned'); };
+    Number.prototype.toString = () => { throw new Error('Number.toString poisoned'); };
+    Function.prototype.call = () => { throw new Error('Function.call poisoned'); };
+    Function.prototype.apply = () => { throw new Error('Function.apply poisoned'); };
+    Array.prototype[Symbol.iterator] = () => { throw new Error('Array.iterator poisoned'); };
     TextEncoder.prototype.encode = () => { throw new Error('TextEncoder.encode poisoned'); };
-    const taProto = Object.getPrototypeOf(Uint8Array.prototype);
     {
       const d = origObjectCreate(null);
       d.configurable = true;
@@ -192,10 +223,11 @@ test('full prototype & global tamper resilience across messages.ts and peer-acce
 
     const plain = (entries) => {
       const o = {};
-      for (const [k, v] of entries) {
+      for (let i = 0; i < entries.length; i++) {
+        const pair = entries[i];
         const d = origObjectCreate(null);
-        d.value = v; d.writable = true; d.enumerable = true; d.configurable = true;
-        origObjectDefineProperty(o, k, d);
+        d.value = pair[1]; d.writable = true; d.enumerable = true; d.configurable = true;
+        origObjectDefineProperty(o, pair[0], d);
       }
       return o;
     };
@@ -229,7 +261,8 @@ test('full prototype & global tamper resilience across messages.ts and peer-acce
       plain([['v', 1], ['type', 'cancel'], ['ad', ad], ['orderId', ORDER], ['sender', BUYER], ['recipient', SELLER], ['nonce', NONCE], ['expiresAtSeconds', '1700000600'], ['termsHash', null], ['body', plain([['reason', 'withdrawn']])]]),
     ];
     let v1RoundTripOk = true;
-    for (const env of v1Samples) {
+    for (let i = 0; i < v1Samples.length; i++) {
+      const env = v1Samples[i];
       const encoded = msg.encodeEnvelope(env);
       const parsed = msg.parseEnvelope(encoded);
       if (parsed === null || !Object.isFrozen(parsed) || !Object.isFrozen(parsed.body)) { v1RoundTripOk = false; break; }
@@ -281,13 +314,40 @@ test('full prototype & global tamper resilience across messages.ts and peer-acce
     delete Boolean.prototype.toJSON;
     delete Array.prototype.toJSON;
     delete Object.prototype.value;
+    delete Object.prototype.enumerable;
+    delete Object.prototype.writable;
+    delete Object.prototype.configurable;
+    delete Object.prototype.get;
+    delete Object.prototype.set;
+    delete Object.prototype.nodes;
+    delete Object.prototype.ok;
     delete Object.prototype.terms;
     delete Object.prototype.revision;
     delete Object.prototype.termsHash;
-    for (const k of ['v', 'author', 'orderId', 'body', 'binding', 'acceptance', 'scheme', 'anchor', 'role', 'account']) {
-      delete Object.prototype[k];
+    const trapKeys = ['v', 'author', 'orderId', 'body', 'binding', 'acceptance', 'scheme', 'anchor', 'role', 'account'];
+    for (let i = 0; i < trapKeys.length; i++) {
+      delete Object.prototype[trapKeys[i]];
     }
     for (let i = 0; i < 4; i++) delete Array.prototype[i];
+    Function.prototype.call = origCall;
+    Function.prototype.apply = origApply;
+    Array.prototype[Symbol.iterator] = origArrIter;
+    Array.prototype.includes = origArrIncludes;
+    Array.prototype.every = origArrEvery;
+    Array.prototype.some = origArrSome;
+    Array.prototype.push = origArrPush;
+    RegExp.prototype.test = origRegTest;
+    RegExp.prototype.exec = origRegExec;
+    Set.prototype.has = origSetHas;
+    Set.prototype.add = origSetAdd;
+    String.prototype.charCodeAt = origCharCodeAt;
+    String.prototype.slice = origSlice;
+    String.prototype.repeat = origRepeat;
+    String.prototype.startsWith = origStartsWith;
+    Number.prototype.toString = origNumToString;
+    TextEncoder.prototype.encode = origTextEncode;
+    origObjectDefineProperty(taProto, 'byteLength', origTaByteLenDesc);
+    globalThis.BigInt = origBigInt;
     process.stdout.write(origJsonStringify(checks));
   `);
 
@@ -307,29 +367,37 @@ test('full prototype & global tamper resilience across messages.ts and peer-acce
   });
 });
 
-test('parseEnvelope and parseEnvelopeV2 reject malformed JSON, duplicate keys, __proto__, depth overflow, UTF-8 byte overflows, and invalid revisions', () => {
+test('parseEnvelope and parseEnvelopeV2 reject malformed JSON, duplicate/escaped keys, __proto__, depth/node overflow, UTF-8 byte overflows, and invalid revisions', () => {
   const validOffer = sampleV1('terms-offer', { terms: '{"a":1}' });
   const offerJson = encodeEnvelope(validOffer);
   assert.deepEqual(parseEnvelope(offerJson), validOffer);
 
-  // Duplicate keys & __proto__
+  // Duplicate keys (literal and \uXXXX-escaped) & __proto__ (literal and escaped)
   assert.equal(parseEnvelope(offerJson.replace('"v":1', '"v":1,"v":1')), null);
+  assert.equal(parseEnvelope(offerJson.replace('"v":1', '"\\u0076":1,"v":1')), null);
   assert.equal(parseEnvelope(offerJson.replace('"terms":"{\\"a\\":1}"', '"terms":"a","terms":"b"')), null);
   assert.equal(parseEnvelope(offerJson.replace('"v":1', '"__proto__":{},"v":1')), null);
+  assert.equal(parseEnvelope(offerJson.replace('"v":1', '"\\u005f_proto__":{},"v":1')), null);
 
-  // Trailing garbage, unescaped control chars, bad escapes, non-strings
+  const validV2Json = encodeEnvelopeV2(sampleV2Offer('{"a":1}'));
+  assert.equal(parseEnvelopeV2(validV2Json.replace('"v":2', '"\\u0076":2,"v":2')), null);
+  assert.equal(parseEnvelopeV2(validV2Json.replace('"v":2', '"\\u005f_proto__":{},"v":2')), null);
+
+  // Trailing garbage, unescaped control chars, bad escapes inside body.terms (verified non-tautological via valid control replacement)
   assert.equal(parseEnvelope(`${offerJson} {}`), null);
-  assert.equal(parseEnvelope(offerJson.replace('a', '\u0001')), null);
-  assert.equal(parseEnvelope(offerJson.replace('a', '\\x41')), null);
-  assert.equal(parseEnvelope(offerJson.replace('a', '\\u123g')), null);
+  assert.ok(parseEnvelope(offerJson.replace('{\\"a\\":1}', '{\\"b\\":1}')));
+  assert.equal(parseEnvelope(offerJson.replace('{\\"a\\":1}', '{\\"\u0001\\":1}')), null);
+  assert.equal(parseEnvelope(offerJson.replace('{\\"a\\":1}', '{\\"\\x41\\":1}')), null);
+  assert.equal(parseEnvelope(offerJson.replace('{\\"a\\":1}', '{\\"\\u123g\\":1}')), null);
   assert.equal(parseEnvelope(/** @type {any} */ (null)), null);
   assert.equal(parseEnvelope(/** @type {any} */ (undefined)), null);
   let toStringCalled = 0;
   assert.equal(parseEnvelope(/** @type {any} */ ({ toString() { toStringCalled++; return offerJson; } })), null);
   assert.equal(toStringCalled, 0);
 
-  // Depth limit (v1 maxDepth=3, v2 maxDepth=4)
+  // Depth limit (v1 maxDepth=3) and MAX_JSON_NODES (>4096)
   assert.equal(parseEnvelope(JSON.stringify({ v: 1, type: 'cancel', ad: AD, orderId: ORDER, sender: BUYER, recipient: SELLER, nonce: NONCE, expiresAtSeconds: '1700000600', termsHash: null, body: { reason: { nested: { deep: 1 } } } })), null);
+  assert.equal(parseEnvelope(`[${'0,'.repeat(4100)}0]`), null);
 
   // v1 terms-accept uint64 boundary
   assert.ok(parseEnvelope(encodeEnvelope(sampleV1('terms-accept', { revision: '18446744073709551615' }))));
@@ -337,19 +405,31 @@ test('parseEnvelope and parseEnvelopeV2 reject malformed JSON, duplicate keys, _
     assert.equal(parseEnvelope(encodeEnvelope(sampleV1('terms-accept', { revision: badRev }))), null, badRev);
   }
 
-  // v2 multi-byte UTF-8 MAX_OFFER_TERMS_BYTES boundary (char count <= 16384 but UTF-8 bytes > 16384)
+  // v2 multi-byte UTF-8 MAX_OFFER_TERMS_BYTES boundary (char count <= 16384, encoded JSON <= MAX_ENVELOPE_BYTES, UTF-8 bytes > 16384)
   const twoByteOver = 'é'.repeat(MAX_OFFER_TERMS_BYTES / 2 + 1); // 8193 chars, 16386 UTF-8 bytes
   assert.ok(twoByteOver.length <= MAX_OFFER_TERMS_BYTES);
-  assert.equal(parseEnvelopeV2(encodeEnvelopeV2(sampleV2Offer(twoByteOver))), null);
+  const twoByteOverJson = encodeEnvelopeV2(sampleV2Offer(twoByteOver));
+  assert.ok(Buffer.byteLength(twoByteOverJson, 'utf8') <= MAX_ENVELOPE_BYTES);
+  assert.equal(parseEnvelopeV2(twoByteOverJson), null);
 
   const twoByteExact = 'é'.repeat(MAX_OFFER_TERMS_BYTES / 2); // 8192 chars, 16384 UTF-8 bytes
   assert.ok(parseEnvelopeV2(encodeEnvelopeV2(sampleV2Offer(twoByteExact))));
 
   const fourByteOver = '😀'.repeat(MAX_OFFER_TERMS_BYTES / 4 + 1); // 8194 UTF-16 code units, 16388 UTF-8 bytes
-  assert.equal(parseEnvelopeV2(encodeEnvelopeV2(sampleV2Offer(fourByteOver))), null);
+  const fourByteOverJson = encodeEnvelopeV2(sampleV2Offer(fourByteOver));
+  assert.ok(Buffer.byteLength(fourByteOverJson, 'utf8') <= MAX_ENVELOPE_BYTES);
+  assert.equal(parseEnvelopeV2(fourByteOverJson), null);
 
-  const loneSurrogateOver = '\uD800'.repeat(Math.floor(MAX_OFFER_TERMS_BYTES / 3) + 1); // 5462 chars, 16386 UTF-8 bytes (3 each via U+FFFD)
-  assert.equal(parseEnvelopeV2(encodeEnvelopeV2(sampleV2Offer(loneSurrogateOver))), null);
+  // Non-tautological lone-surrogate UTF-8 accounting (3 bytes each via U+FFFD) while total JSON stays <= MAX_ENVELOPE_BYTES
+  const loneSurrogateExact = '\uD800'.repeat(100) + 'a'.repeat(MAX_OFFER_TERMS_BYTES - 300); // 100*3 + 16084 = 16384 UTF-8 bytes
+  const loneExactJson = encodeEnvelopeV2(sampleV2Offer(loneSurrogateExact));
+  assert.ok(Buffer.byteLength(loneExactJson, 'utf8') <= MAX_ENVELOPE_BYTES);
+  assert.ok(parseEnvelopeV2(loneExactJson));
+
+  const loneSurrogateOver = `${loneSurrogateExact}a`; // 16385 UTF-8 bytes, JSON still <= 24576
+  const loneOverJson = encodeEnvelopeV2(sampleV2Offer(loneSurrogateOver));
+  assert.ok(Buffer.byteLength(loneOverJson, 'utf8') <= MAX_ENVELOPE_BYTES);
+  assert.equal(parseEnvelopeV2(loneOverJson), null);
 
   // Whole-envelope multi-byte UTF-8 MAX_ENVELOPE_BYTES cap (char length <= 24576, UTF-8 bytes > 24576)
   const bigV1Terms = 'é'.repeat(12_300); // 12300 chars, 24600 UTF-8 bytes > 24576
@@ -358,7 +438,7 @@ test('parseEnvelope and parseEnvelopeV2 reject malformed JSON, duplicate keys, _
   assert.equal(parseEnvelope(bigV1Json), null);
 });
 
-test('encodeEnvelope and encodeEnvelopeV2 match JSON.stringify escaping and reject polluted, getter-backed, or mismatched inputs', () => {
+test('encodeEnvelope and encodeEnvelopeV2 match JSON.stringify escaping and enforce strict v1/v2 invariants', () => {
   // Exact escaping parity with JSON.stringify for control chars, quotes, backslashes, valid & lone surrogates
   const tricky = 'a"b\\c\b\f\n\r\t\u0000\u0007\u001f😀\uD800\uDC00\uD800x\uDC00y';
   const v1 = sampleV1('terms-offer', { terms: tricky });
@@ -372,6 +452,20 @@ test('encodeEnvelope and encodeEnvelopeV2 match JSON.stringify escaping and reje
   // v1 encodeEnvelope still allows extra plain body properties used by negative crafting tests
   const withExtra = sampleV1('take-request', { buyerAddress: BUYER_ADDR, buyerMessagingKey: BUYER, extra: 1 });
   assert.equal(encodeEnvelope(withExtra), JSON.stringify(withExtra));
+
+  // F2: encodeEnvelope enforces v === 1, valid MessageType, and canonical header invariants
+  assert.throws(() => encodeEnvelope(/** @type {any} */ ({ ...sampleV1('cancel', { reason: 'withdrawn' }), v: 2 })), TypeError);
+  assert.throws(() => encodeEnvelope(/** @type {any} */ ({ ...sampleV1('cancel', { reason: 'withdrawn' }), v: -0 })), TypeError);
+  assert.throws(() => encodeEnvelope(/** @type {any} */ ({ ...sampleV1('cancel', { reason: 'withdrawn' }), type: 'evil-type' })), TypeError);
+  assert.throws(() => encodeEnvelope({ ...sampleV1('cancel', { reason: 'withdrawn' }), ad: 'not-an-ad' }), TypeError);
+  assert.throws(() => encodeEnvelope({ ...sampleV1('cancel', { reason: 'withdrawn' }), orderId: 'ff'.repeat(32) }), TypeError);
+  assert.throws(() => encodeEnvelope({ ...sampleV1('cancel', { reason: 'withdrawn' }), sender: 'not-hex' }), TypeError);
+  assert.throws(() => encodeEnvelope({ ...sampleV1('cancel', { reason: 'withdrawn' }), recipient: BUYER }), TypeError);
+  assert.throws(() => encodeEnvelope({ ...sampleV1('cancel', { reason: 'withdrawn' }), nonce: 'bad' }), TypeError);
+  assert.throws(() => encodeEnvelope({ ...sampleV1('cancel', { reason: 'withdrawn' }), expiresAtSeconds: '0' }), TypeError);
+  assert.throws(() => encodeEnvelope({ ...sampleV1('take-request', { buyerAddress: BUYER_ADDR, buyerMessagingKey: BUYER }), termsHash: TERMS_HASH }), TypeError);
+  assert.throws(() => encodeEnvelope({ ...sampleV1('terms-offer', { terms: '{}' }), termsHash: null }), TypeError);
+  assert.throws(() => encodeEnvelope({ ...sampleV1('cancel', { reason: 'withdrawn' }), termsHash: 'not-hex' }), TypeError);
 
   // encodeEnvelope rejects getters without invoking them, prototype-inherited fields, and non-JSON values
   let touched = 0;
@@ -391,13 +485,35 @@ test('encodeEnvelope and encodeEnvelopeV2 match JSON.stringify escaping and reje
   assert.throws(() => encodeEnvelope(sampleV1('cancel', { reason: /** @type {any} */ (1n) })), TypeError);
   assert.throws(() => encodeEnvelope(sampleV1('cancel', { reason: undefined })), TypeError);
 
-  // encodeEnvelopeV2 rejects mismatched body/type, extra keys, getters, and prototype-inherited properties
+  // F1: encodeEnvelopeV2 enforces full D1 semantic & cross-field binding invariants
   const badAcceptWithTerms = { ...sampleV2Accept(), body: { terms: 'oops', acceptance: sampleWire({ role: 'buyer', account: BUYER_ADDR, ownMessagingKey: BUYER, counterpartyMessagingKey: SELLER }) } };
   assert.throws(() => encodeEnvelopeV2(/** @type {any} */ (badAcceptWithTerms)), TypeError);
   const badOfferWithRevision = { ...sampleV2Offer(), body: { revision: '1', acceptance: sampleWire() } };
   assert.throws(() => encodeEnvelopeV2(/** @type {any} */ (badOfferWithRevision)), TypeError);
   const badV2Extra = { ...sampleV2Accept(), extra: 1 };
   assert.throws(() => encodeEnvelopeV2(/** @type {any} */ (badV2Extra)), TypeError);
+  // Role/binding/header mismatches and malformed fields in encodeEnvelopeV2
+  const v2BadCases = [
+    { ...sampleV2Offer(), ad: 'not-an-ad' },
+    { ...sampleV2Offer(), orderId: 'ff'.repeat(32) },
+    { ...sampleV2Offer(), sender: BUYER, recipient: SELLER }, // offer sender !== ad author
+    { ...sampleV2Offer(), sender: SELLER, recipient: SELLER }, // sender === recipient
+    { ...sampleV2Offer(), nonce: 'bad' },
+    { ...sampleV2Offer(), expiresAtSeconds: '0' },
+    { ...sampleV2Offer(), termsHash: 'ff'.repeat(32) }, // envelope termsHash !== binding.termsHash
+    { ...sampleV2Offer(), body: { terms: '', acceptance: sampleWire() } }, // empty terms
+    { ...sampleV2Offer(), body: { terms: '{}', acceptance: sampleWire({ role: 'buyer' }) } }, // offer with buyer role
+    { ...sampleV2Offer(), body: { terms: '{}', acceptance: sampleWire({ ownMessagingKey: BUYER, counterpartyMessagingKey: SELLER }) } }, // sender !== ownMessagingKey
+    { ...sampleV2Offer(), body: { terms: '{}', acceptance: sampleWire({ account: ZERO_ADDRESS }) } },
+    { ...sampleV2Offer(), body: { terms: '{}', acceptance: sampleWire({ notAfterSeconds: '0' }) } },
+    { ...sampleV2Offer(), body: { terms: '{}', acceptance: sampleWire({}, { termsSignature: 'not-hex' }) } },
+    { ...sampleV2Offer(), body: { terms: '{}', acceptance: sampleWire({}, { bindingSignature: `0x${'ab'.repeat(MAX_PEER_SIGNATURE_BYTES + 1)}` }) } },
+    sampleV2Accept('0'),
+    sampleV2Accept('18446744073709551616'),
+  ];
+  for (const bad of v2BadCases) {
+    assert.throws(() => encodeEnvelopeV2(/** @type {any} */ (bad)), TypeError);
+  }
 
   const getterV2 = sampleV2Accept();
   Object.defineProperty(getterV2.body, 'revision', { enumerable: true, get() { touched++; return '1'; } });
@@ -412,8 +528,12 @@ test('adAddress, adBookKey, envelopeTags, and peerRoleLabel enforce strict input
   assert.throws(() => adBookKey(SELLER, 'not-hex64'), TypeError);
   assert.throws(() => adBookKey(/** @type {any} */ (null), ORDER), TypeError);
 
-  // envelopeTags rejects invalid topic, getter fields, and prototype-inherited properties
+  // F3: envelopeTags validates recipient, ad, termsHash formats, topic, own data, and plain prototype
   assert.throws(() => envelopeTags({ recipient: SELLER, ad: AD, termsHash: null }, /** @type {any} */ ('evil-topic')), TypeError);
+  assert.throws(() => envelopeTags({ recipient: 'bad\ninject', ad: AD, termsHash: null }), TypeError);
+  assert.throws(() => envelopeTags({ recipient: SELLER.toUpperCase(), ad: AD, termsHash: null }), TypeError);
+  assert.throws(() => envelopeTags({ recipient: SELLER, ad: 'not-an-ad', termsHash: null }), TypeError);
+  assert.throws(() => envelopeTags({ recipient: SELLER, ad: AD, termsHash: 'not-hex64' }), TypeError);
   let touched = 0;
   const getterTagEnv = { recipient: SELLER, ad: AD };
   Object.defineProperty(getterTagEnv, 'termsHash', { enumerable: true, get() { touched++; return null; } });
