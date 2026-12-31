@@ -81,40 +81,119 @@ export type TermsReviewResult =
   | { readonly ok: true; readonly value: ReviewedEvmTerms }
   | { readonly ok: false; readonly code: TermsReviewRejection };
 
-const reject = (code: TermsReviewRejection): TermsReviewResult => Object.freeze({ ok: false, code });
-const defaultSha256: Sha256 = bytes => globalThis.crypto.subtle.digest('SHA-256', bytes);
-const viewByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength')!.get!;
-const copyBytes = Uint8Array.prototype.set;
+const NativeBigInt = BigInt;
+const NativeUint8Array = Uint8Array;
+const objectCreate = Object.create;
+const objectDefineProperty = Object.defineProperty;
+const objectFreeze = Object.freeze;
+const objectGetPrototypeOf = Object.getPrototypeOf;
+const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const objectHasOwn = Object.hasOwn;
+const objectIs = Object.is;
+const objectKeys = Object.keys;
+const arrayIsArray = Array.isArray;
+const arrayBufferIsView = ArrayBuffer.isView;
+const numberIsSafeInteger = Number.isSafeInteger;
+const reflectApply = Reflect.apply;
+const stringCharCodeAt = String.prototype.charCodeAt;
+const typedArrayPrototype = objectGetPrototypeOf(NativeUint8Array.prototype) as object;
+const typedArrayTagGet = objectGetOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
+const viewByteLength = objectGetOwnPropertyDescriptor(typedArrayPrototype, 'byteLength')!.get!;
+const viewBuffer = objectGetOwnPropertyDescriptor(typedArrayPrototype, 'buffer')!.get!;
+const copyBytes = (typedArrayPrototype as { set: (array: ArrayLike<number>, offset?: number) => void }).set;
+const typedArrayFill = (typedArrayPrototype as { fill: (value: number, start?: number, end?: number) => unknown }).fill;
+const arrayBufferByteLengthGet = objectGetOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')!.get!;
+const arrayBufferDetachedGet = objectGetOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get;
+const validationErrorPrototype = ValidationError.prototype;
+const termsErrorPrototype = TermsError.prototype;
+const HEX_CHARS = '0123456789abcdef';
 
-const CONTAINER_KEYS = ['format', 'terms', 'privateAgreement'] as const;
-const TERMS_KEYS = ['orderId', 'revision', 'networkId', 'deploymentId', 'seller', 'buyer', 'assetKind', 'asset', 'amountBaseUnits',
-  'privateAgreementHash', 'capabilitiesHash', 'sellerNonce', 'acceptBeforeSeconds', 'escrowExpirySeconds'] as const;
+const reject = (code: TermsReviewRejection): TermsReviewResult => objectFreeze({ ok: false, code });
+const defaultSha256: Sha256 = bytes => globalThis.crypto.subtle.digest('SHA-256', bytes);
+
+const CONTAINER_KEYS = objectFreeze(['format', 'terms', 'privateAgreement'] as const);
+const TERMS_KEYS = objectFreeze(['orderId', 'revision', 'networkId', 'deploymentId', 'seller', 'buyer', 'assetKind', 'asset', 'amountBaseUnits',
+  'privateAgreementHash', 'capabilitiesHash', 'sellerNonce', 'acceptBeforeSeconds', 'escrowExpirySeconds'] as const);
 /** G16 capability-count limit, enforced by encodeCapabilities; the copy below only needs to preserve "more than this". */
 const MAX_CAPABILITIES = 8;
 // Same canonical rules as packages/wallet tradeTermsStructHash and the G11 registry parser (not importable from core).
-const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const HEX32 = /^[0-9a-f]{64}$/;
-const ADDRESS = /^0x[0-9a-f]{40}$/;
 const ZERO_ADDRESS = `0x${'0'.repeat(40)}`;
 const U64 = (1n << 64n) - 1n, U256 = (1n << 256n) - 1n;
+const U64_MAX_LEN = 20, U256_MAX_LEN = 78;
+
+function defineOwnData(target: object, key: PropertyKey, value: unknown): void {
+  const desc = objectCreate(null) as PropertyDescriptor;
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  objectDefineProperty(target, key, desc);
+}
+
+function hasKey(list: readonly string[], candidate: string): boolean {
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] === candidate) return true;
+  }
+  return false;
+}
+
+function isLowerHexChar(c: number): boolean {
+  return (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+}
+
+function isHex32(value: string): boolean {
+  if (value.length !== 64) return false;
+  for (let i = 0; i < 64; i++) {
+    if (!isLowerHexChar(reflectApply(stringCharCodeAt, value, [i]) as number)) return false;
+  }
+  return true;
+}
+
+function isValidationErrorCode(error: unknown): unknown {
+  if (typeof error !== 'object' || error === null) return undefined;
+  try {
+    if (objectGetPrototypeOf(error) !== validationErrorPrototype) return undefined;
+    const desc = objectGetOwnPropertyDescriptor(error, 'code');
+    return desc && objectHasOwn(desc, 'value') ? desc.value : undefined;
+  } catch { return undefined; }
+}
+
+function isTermsErrorCode(error: unknown): unknown {
+  if (typeof error !== 'object' || error === null) return undefined;
+  try {
+    if (objectGetPrototypeOf(error) !== termsErrorPrototype) return undefined;
+    const desc = objectGetOwnPropertyDescriptor(error, 'code');
+    return desc && objectHasOwn(desc, 'value') ? desc.value : undefined;
+  } catch { return undefined; }
+}
 
 /**
  * Exact own-enumerable key set, each value read exactly once into a null-prototype record, so a getter or proxy
  * cannot show one value to validation and another to the result. Null when not a non-array object; may throw for hostile input.
  */
 function exactFields<K extends string>(input: unknown, keys: readonly K[]): Record<K, unknown> | null {
-  if (typeof input !== 'object' || input === null || Array.isArray(input)) return null;
-  const actual = Object.keys(input);
-  if (actual.length !== keys.length || !keys.every(key => actual.includes(key))) return null;
-  const out = Object.create(null) as Record<K, unknown>;
-  for (const key of keys) out[key] = (input as Record<K, unknown>)[key];
+  if (typeof input !== 'object' || input === null || arrayIsArray(input)) return null;
+  const actual = objectKeys(input);
+  if (actual.length !== keys.length) return null;
+  for (let i = 0; i < keys.length; i++) {
+    if (!hasKey(actual, keys[i]!)) return null;
+  }
+  const out = objectCreate(null) as Record<K, unknown>;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    defineOwnData(out, key, (input as Record<K, unknown>)[key]);
+  }
   return out;
 }
 /** Shallow own-enumerable copy (null-prototype); null for non-objects and arrays. May throw for hostile input. */
 function copyRecord(input: unknown): Record<string, unknown> | null {
-  if (typeof input !== 'object' || input === null || Array.isArray(input)) return null;
-  const out = Object.create(null) as Record<string, unknown>;
-  for (const key of Object.keys(input)) out[key] = (input as Record<string, unknown>)[key];
+  if (typeof input !== 'object' || input === null || arrayIsArray(input)) return null;
+  const out = objectCreate(null) as Record<string, unknown>;
+  const actual = objectKeys(input);
+  for (let i = 0; i < actual.length; i++) {
+    const key = actual[i]!;
+    defineOwnData(out, key, (input as Record<string, unknown>)[key]);
+  }
   return out;
 }
 /**
@@ -125,32 +204,84 @@ function copyRecord(input: unknown): Record<string, unknown> | null {
 function copyAgreement(input: unknown): Record<string, unknown> | null {
   const agreement = copyRecord(input);
   if (agreement === null) return null;
+  if (!objectHasOwn(agreement, 'capabilities')) return agreement;
   const capabilities = agreement.capabilities;
-  if (!Array.isArray(capabilities)) { agreement.capabilities = null; return agreement; }
+  if (!arrayIsArray(capabilities)) { defineOwnData(agreement, 'capabilities', null); return agreement; }
   const length: unknown = capabilities.length;
-  if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0) agreement.capabilities = null;
-  else if (length > MAX_CAPABILITIES) agreement.capabilities = new Array<null>(MAX_CAPABILITIES + 1).fill(null);
-  else agreement.capabilities = Array.from({ length }, (_, index) => copyRecord(capabilities[index]));
+  if (typeof length !== 'number' || !numberIsSafeInteger(length) || objectIs(length, -0) || length < 0) {
+    defineOwnData(agreement, 'capabilities', null);
+  } else if (length > MAX_CAPABILITIES) {
+    const sentinel: null[] = [];
+    for (let i = 0; i < MAX_CAPABILITIES + 1; i++) defineOwnData(sentinel, i, null);
+    defineOwnData(agreement, 'capabilities', sentinel);
+  } else {
+    const copiedCaps: (Record<string, unknown> | null)[] = [];
+    for (let i = 0; i < length; i++) {
+      defineOwnData(copiedCaps, i, objectHasOwn(capabilities, i) ? copyRecord(capabilities[i]) : null);
+    }
+    defineOwnData(agreement, 'capabilities', copiedCaps);
+  }
   return agreement;
 }
 
 /** Canonical unsigned decimal (no sign, leading zero, exponent or fraction) in [minimum, max]; length-bounded before BigInt. */
-function canonicalUnsigned(value: string, max: bigint, minimum: bigint): boolean {
-  if (value.length > max.toString().length || !/^(0|[1-9][0-9]*)$/.test(value)) return false;
-  const parsed = BigInt(value);
+function canonicalUnsigned(value: string, max: bigint, maxLen: number, minimum: bigint): boolean {
+  if (value.length === 0 || value.length > maxLen) return false;
+  const first = reflectApply(stringCharCodeAt, value, [0]) as number;
+  if (value.length === 1) {
+    if (first < 48 || first > 57) return false;
+  } else {
+    if (first < 49 || first > 57) return false;
+    for (let i = 1; i < value.length; i++) {
+      const c = reflectApply(stringCharCodeAt, value, [i]) as number;
+      if (c < 48 || c > 57) return false;
+    }
+  }
+  const parsed = NativeBigInt(value);
   return parsed >= minimum && parsed <= max;
 }
-const identifier = (value: string): boolean => ID.test(value) && !value.includes('..');
-const account = (value: string): boolean => ADDRESS.test(value) && value !== ZERO_ADDRESS;
+function identifier(value: string): boolean {
+  if (value.length < 1 || value.length > 64) return false;
+  const isAlnum = (c: number) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+  if (!isAlnum(reflectApply(stringCharCodeAt, value, [0]) as number)) return false;
+  let prevDot = false;
+  for (let i = 1; i < value.length; i++) {
+    const c = reflectApply(stringCharCodeAt, value, [i]) as number;
+    if (c === 46) {
+      if (prevDot) return false;
+      prevDot = true;
+    } else if (isAlnum(c) || c === 95 || c === 45) {
+      prevDot = false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+function account(value: string): boolean {
+  if (value.length !== 42 ||
+      (reflectApply(stringCharCodeAt, value, [0]) as number) !== 48 ||
+      (reflectApply(stringCharCodeAt, value, [1]) as number) !== 120) return false;
+  let allZero = true;
+  for (let i = 2; i < 42; i++) {
+    const c = reflectApply(stringCharCodeAt, value, [i]) as number;
+    if (!isLowerHexChar(c)) return false;
+    if (c !== 48) allZero = false;
+  }
+  return !allZero;
+}
 
 function canonicalTerms(fields: Record<(typeof TERMS_KEYS)[number], unknown>): EvmTradeTermsV1 | null {
-  if (!TERMS_KEYS.every(key => typeof fields[key] === 'string')) return null;
+  for (let i = 0; i < TERMS_KEYS.length; i++) {
+    if (typeof fields[TERMS_KEYS[i]!] !== 'string') return null;
+  }
   const terms = fields as EvmTradeTermsV1;
   const valid = identifier(terms.networkId) && identifier(terms.deploymentId)
-    && [terms.orderId, terms.sellerNonce, terms.privateAgreementHash, terms.capabilitiesHash].every(value => HEX32.test(value))
+    && isHex32(terms.orderId) && isHex32(terms.sellerNonce)
+    && isHex32(terms.privateAgreementHash) && isHex32(terms.capabilitiesHash)
     && account(terms.seller) && account(terms.buyer) && terms.seller !== terms.buyer
-    && canonicalUnsigned(terms.revision, U64, 1n) && canonicalUnsigned(terms.amountBaseUnits, U256, 1n)
-    && canonicalUnsigned(terms.acceptBeforeSeconds, U64, 0n) && canonicalUnsigned(terms.escrowExpirySeconds, U64, 0n)
+    && canonicalUnsigned(terms.revision, U64, U64_MAX_LEN, 1n) && canonicalUnsigned(terms.amountBaseUnits, U256, U256_MAX_LEN, 1n)
+    && canonicalUnsigned(terms.acceptBeforeSeconds, U64, U64_MAX_LEN, 0n) && canonicalUnsigned(terms.escrowExpirySeconds, U64, U64_MAX_LEN, 0n)
     && (terms.assetKind === 'native' ? terms.asset === ZERO_ADDRESS : terms.assetKind === 'erc20' && account(terms.asset));
   return valid ? terms : null;
 }
@@ -161,8 +292,8 @@ function canonicalTerms(fields: Record<(typeof TERMS_KEYS)[number], unknown>): E
  * expiry < 1800. Inputs are already canonical u64 strings.
  */
 function fundable(acceptBeforeSeconds: string, escrowExpirySeconds: string): boolean {
-  const accept = BigInt(acceptBeforeSeconds), expiry = BigInt(escrowExpirySeconds);
-  const minimum = BigInt(MIN_ESCROW_SECONDS), maximum = BigInt(MAX_ESCROW_SECONDS);
+  const accept = NativeBigInt(acceptBeforeSeconds), expiry = NativeBigInt(escrowExpirySeconds);
+  const minimum = NativeBigInt(MIN_ESCROW_SECONDS), maximum = NativeBigInt(MAX_ESCROW_SECONDS);
   const earliest = expiry > maximum ? expiry - maximum : 0n;
   const latest = accept - 1n < expiry - minimum ? accept - 1n : expiry - minimum;
   return earliest <= latest;
@@ -170,28 +301,53 @@ function fundable(acceptBeforeSeconds: string, escrowExpirySeconds: string): boo
 
 /** Lowercase hex SHA-256 of a fresh copy, or null if the provider throws, rejects or returns anything but a 32-byte ArrayBuffer. */
 async function digestHex(sha256: Sha256, bytes: Uint8Array): Promise<string | null> {
+  if (typeof sha256 !== 'function') return null;
+  let copy: Uint8Array<ArrayBuffer>;
   try {
-    const copy = new Uint8Array(bytes.byteLength); copy.set(bytes);
-    const digest: unknown = await sha256(copy);
-    if (!(digest instanceof ArrayBuffer) || digest.byteLength !== 32) return null;
-    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+    const len = reflectApply(viewByteLength, bytes, []) as number;
+    copy = new NativeUint8Array(len);
+    reflectApply(copyBytes, copy, [bytes]);
   } catch { return null; }
+  const copyBuffer = reflectApply(viewBuffer, copy, []) as ArrayBufferLike;
+  try {
+    const digest: unknown = await reflectApply(sha256, undefined, [copy]);
+    if (digest === copyBuffer) return null;
+    const digestLen = reflectApply(arrayBufferByteLengthGet, digest, []) as number;
+    if (arrayBufferDetachedGet && reflectApply(arrayBufferDetachedGet, digest, []) === true) return null;
+    if (digestLen !== 32) return null;
+    const view = new NativeUint8Array(digest as ArrayBuffer, 0, 32);
+    let out = '';
+    for (let i = 0; i < 32; i++) {
+      const byte = view[i]!;
+      out += HEX_CHARS[byte >> 4]! + HEX_CHARS[byte & 0x0f]!;
+    }
+    return out;
+  } catch { return null; }
+  finally {
+    try { reflectApply(typedArrayFill, copy, [0]); } catch { /* custom sha256 detached copy */ }
+  }
 }
 
 /** Bytes → frozen result. Never throws for any input; size is checked before decoding. */
 export async function reviewTermsBytes(registry: RegistryLookup, bytes: Uint8Array, sha256?: Sha256): Promise<TermsReviewResult> {
-  let copy: Uint8Array;
+  let copy: Uint8Array<ArrayBuffer>;
   try {
-    if (!(bytes instanceof Uint8Array)) return reject('MALFORMED');
-    const length = viewByteLength.call(bytes) as number;
+    if (typeof bytes !== 'object' || bytes === null || !arrayBufferIsView(bytes) ||
+        reflectApply(typedArrayTagGet, bytes, []) !== 'Uint8Array') return reject('MALFORMED');
+    const backing = reflectApply(viewBuffer, bytes, []) as ArrayBufferLike;
+    reflectApply(arrayBufferByteLengthGet, backing, []);
+    if (arrayBufferDetachedGet && reflectApply(arrayBufferDetachedGet, backing, []) === true) return reject('MALFORMED');
+    const length = reflectApply(viewByteLength, bytes, []) as number;
     if (length > MAX_TERMS_REVIEW_BYTES) return reject('TOO_LARGE');
     // Bound the intrinsic view before allocating; copy only its actual offset/range.
-    copy = new Uint8Array(length); copyBytes.call(copy, bytes);
+    copy = new NativeUint8Array(length);
+    reflectApply(copyBytes, copy, [bytes]);
   } catch { return reject('MALFORMED'); }
   let parsed: unknown;
   try { parsed = parseStrictJsonBytes(copy, MAX_TERMS_REVIEW_BYTES); }
-  catch (error) { return reject(error instanceof ValidationError && error.code === 'LIMIT_EXCEEDED' ? 'TOO_LARGE' : 'MALFORMED'); }
-  return reviewTermsDocument(registry, parsed, sha256);
+  catch (error) { return reject(isValidationErrorCode(error) === 'LIMIT_EXCEEDED' ? 'TOO_LARGE' : 'MALFORMED'); }
+  finally { reflectApply(typedArrayFill, copy, [0]); }
+  return await reviewTermsDocument(registry, parsed, sha256);
 }
 
 /** Already-parsed document → frozen result. Never throws for any input. */
@@ -205,26 +361,37 @@ export async function reviewTermsDocument(registry: RegistryLookup, input: unkno
   try { const fields = exactFields(container.terms, TERMS_KEYS); terms = fields && canonicalTerms(fields); } catch { return reject('INVALID_TERMS'); }
   if (terms === null) return reject('INVALID_TERMS');
 
-  let agreement: PrivateAgreementV1, agreementBytes: Uint8Array<ArrayBuffer>, capabilityBytes: Uint8Array<ArrayBuffer>;
+  let agreement: PrivateAgreementV1;
   try {
     const copied = copyAgreement(container.privateAgreement);
     if (copied === null) return reject('INVALID_AGREEMENT');
     agreement = copied as unknown as PrivateAgreementV1;
   } catch { return reject('INVALID_AGREEMENT'); }
-  try { agreementBytes = encodePrivateAgreement(agreement); capabilityBytes = encodeCapabilities(agreement.capabilities); }
-  catch (error) {
-    // The encoders only ever see the plain-data copy, so anything thrown is a TermsError from this repository.
-    const code = error instanceof TermsError ? error.code : undefined;
-    return reject(code === 'UNSUPPORTED_VERSION' ? 'UNSUPPORTED_FORMAT' : code === 'LIMIT_EXCEEDED' ? 'TOO_LARGE' : 'INVALID_AGREEMENT');
-  }
-  if (agreement.orderId !== terms.orderId || agreement.revision !== terms.revision) return reject('AGREEMENT_MISMATCH');
+  let agreementBytes: Uint8Array<ArrayBuffer> | undefined;
+  let capabilityBytes: Uint8Array<ArrayBuffer> | undefined;
+  let privateAgreementSha256: string | null;
+  let capabilitiesSha256: string | null;
+  try {
+    try { agreementBytes = encodePrivateAgreement(agreement); capabilityBytes = encodeCapabilities(agreement.capabilities); }
+    catch (error) {
+      // The encoders only ever see the plain-data copy, so anything thrown is a TermsError from this repository.
+      const code = isTermsErrorCode(error);
+      return reject(code === 'UNSUPPORTED_VERSION' ? 'UNSUPPORTED_FORMAT' : code === 'LIMIT_EXCEEDED' ? 'TOO_LARGE' : 'INVALID_AGREEMENT');
+    }
+    if (agreement.orderId !== terms.orderId || agreement.revision !== terms.revision) return reject('AGREEMENT_MISMATCH');
 
-  const privateAgreementSha256 = await digestHex(sha256, agreementBytes);
-  if (privateAgreementSha256 === null) return reject('UNAVAILABLE');
-  if (privateAgreementSha256 !== terms.privateAgreementHash) return reject('AGREEMENT_HASH_MISMATCH');
-  const capabilitiesSha256 = await digestHex(sha256, capabilityBytes);
-  if (capabilitiesSha256 === null) return reject('UNAVAILABLE');
-  if (capabilitiesSha256 !== terms.capabilitiesHash) return reject('CAPABILITIES_HASH_MISMATCH');
+    privateAgreementSha256 = await digestHex(sha256, agreementBytes);
+    try { reflectApply(typedArrayFill, agreementBytes, [0]); } catch { /* ignore */ }
+    agreementBytes = undefined;
+    if (privateAgreementSha256 === null) return reject('UNAVAILABLE');
+    if (privateAgreementSha256 !== terms.privateAgreementHash) return reject('AGREEMENT_HASH_MISMATCH');
+    capabilitiesSha256 = await digestHex(sha256, capabilityBytes);
+    if (capabilitiesSha256 === null) return reject('UNAVAILABLE');
+    if (capabilitiesSha256 !== terms.capabilitiesHash) return reject('CAPABILITIES_HASH_MISMATCH');
+  } finally {
+    if (agreementBytes) { try { reflectApply(typedArrayFill, agreementBytes, [0]); } catch { /* ignore */ } }
+    if (capabilityBytes) { try { reflectApply(typedArrayFill, capabilityBytes, [0]); } catch { /* ignore */ } }
+  }
 
   // Registry entries are read once into primitives; a lookup that throws or answers for another ID fails at its own step.
   let network: NetworkV1 | null, chainId: string, environment: NetworkV1['environment'];
@@ -245,28 +412,49 @@ export async function reviewTermsDocument(registry: RegistryLookup, input: unkno
   let asset: ReviewedEvmTerms['asset'];
   try {
     const kind = terms.assetKind, address = terms.asset;
-    const entry = kind === 'native' ? network.assets.find(value => value.kind === 'native')
-      : network.assets.find(value => value.kind === 'erc20' && value.address === address);
+    const assets = network.assets;
+    if (!arrayIsArray(assets)) return reject('UNSUPPORTED_ASSET');
+    let entry: NetworkV1['assets'][number] | undefined;
+    for (let i = 0; i < assets.length; i++) {
+      const candidate = assets[i]!;
+      if (kind === 'native' ? candidate.kind === 'native' : candidate.kind === 'erc20' && candidate.address === address) {
+        entry = candidate;
+        break;
+      }
+    }
     if (entry === undefined) return reject('UNSUPPORTED_ASSET');
     const id = entry.id, decimals = entry.decimals;
-    if (!deployment.supportedAssetIds.includes(id)) return reject('UNSUPPORTED_ASSET');
-    asset = Object.freeze({ id, kind, address: kind === 'native' ? null : address, decimals });
+    const supportedIds = deployment.supportedAssetIds;
+    if (!arrayIsArray(supportedIds)) return reject('UNSUPPORTED_ASSET');
+    let supported = false;
+    for (let i = 0; i < supportedIds.length; i++) {
+      if (supportedIds[i] === id) { supported = true; break; }
+    }
+    if (!supported) return reject('UNSUPPORTED_ASSET');
+    asset = objectFreeze({ id, kind, address: kind === 'native' ? null : address, decimals });
   } catch { return reject('UNSUPPORTED_ASSET'); }
 
   if (!fundable(terms.acceptBeforeSeconds, terms.escrowExpirySeconds)) return reject('UNFUNDABLE_WINDOW');
 
-  const capabilities = Object.freeze(agreement.capabilities.map(({ id, version, policyHash }) => Object.freeze({ id, version, policyHash })));
-  const value: ReviewedEvmTerms = Object.freeze({
-    network: Object.freeze({ id: terms.networkId, chainId, environment }),
-    deployment: Object.freeze({ id: terms.deploymentId, address: deploymentAddress, protocolVersion }),
+  const capabilitiesList: CapabilityV1[] = [];
+  const unsupportedList: string[] = [];
+  for (let i = 0; i < agreement.capabilities.length; i++) {
+    const cap = agreement.capabilities[i]!;
+    defineOwnData(capabilitiesList, i, objectFreeze({ id: cap.id, version: cap.version, policyHash: cap.policyHash }));
+    defineOwnData(unsupportedList, i, cap.id);
+  }
+  const capabilities = objectFreeze(capabilitiesList);
+  const value: ReviewedEvmTerms = objectFreeze({
+    network: objectFreeze({ id: terms.networkId, chainId, environment }),
+    deployment: objectFreeze({ id: terms.deploymentId, address: deploymentAddress, protocolVersion }),
     asset,
     orderId: terms.orderId, revision: terms.revision, sellerNonce: terms.sellerNonce,
     seller: terms.seller, buyer: terms.buyer, amountBaseUnits: terms.amountBaseUnits,
     acceptBeforeSeconds: terms.acceptBeforeSeconds, escrowExpirySeconds: terms.escrowExpirySeconds,
-    agreement: Object.freeze({ fiatCurrency: agreement.fiatCurrency, fiatMinorUnits: agreement.fiatMinorUnits, fiatScale: agreement.fiatScale,
+    agreement: objectFreeze({ fiatCurrency: agreement.fiatCurrency, fiatMinorUnits: agreement.fiatMinorUnits, fiatScale: agreement.fiatScale,
       paymentInstructions: agreement.paymentInstructions, capabilities }),
     privateAgreementSha256, capabilitiesSha256,
-    unsupportedCapabilities: Object.freeze(capabilities.map(capability => capability.id)),
+    unsupportedCapabilities: objectFreeze(unsupportedList),
   });
-  return Object.freeze({ ok: true, value });
+  return objectFreeze({ ok: true, value });
 }
