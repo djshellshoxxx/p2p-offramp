@@ -5,7 +5,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, resolve, dirname, join, isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { resolveTool } from '../lib/tool-path.mjs';
@@ -171,6 +171,136 @@ export function createFixtureDisposalCoordinator({ removeWorktree, removeParent,
   });
 }
 
+/**
+ * Runs a staging child process in its own process group (POSIX detached) so abort/timeout/overflow
+ * terminates the entire child + grandchild process tree and awaits the child's `close` event
+ * before settling — ensuring disposal never deletes the fixture while staging processes still run.
+ */
+export function runStageProcess(
+  command,
+  args,
+  { cwd, maxBuffer = 8 * 1024 * 1024, timeout = 120000, signal, killGraceMs = 5000 } = {},
+) {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('STAGE_ABORTED'));
+  }
+  return new Promise((resolvePromise, rejectPromise) => {
+    const useProcessGroup = process.platform !== 'win32';
+    const child = spawn(command, args, {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: useProcessGroup,
+    });
+
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let terminating = false;
+    let terminationError = null;
+    let timeoutTimer = null;
+    let killTimer = null;
+
+    const killTree = (sig) => {
+      if (useProcessGroup && typeof child.pid === 'number' && child.pid > 0) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch (error) {
+          if (error && typeof error === 'object' && error.code === 'ESRCH') return;
+        }
+      }
+      try { child.kill(sig); } catch { /* Best-effort kill. */ }
+    };
+
+    const cleanupListeners = () => {
+      if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
+      if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+      if (signal) { signal.removeEventListener('abort', onAbort); }
+    };
+
+    const initiateTermination = (reasonError) => {
+      if (terminating || settled) return;
+      terminating = true;
+      terminationError = reasonError;
+      killTree('SIGTERM');
+      killTimer = setTimeout(() => { killTree('SIGKILL'); }, killGraceMs);
+      killTimer.unref?.();
+    };
+
+    const onAbort = () => { initiateTermination(new Error('STAGE_ABORTED')); };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+
+    if (typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0) {
+      timeoutTimer = setTimeout(() => { initiateTermination(new Error('STAGE_TIMEOUT')); }, timeout);
+      timeoutTimer.unref?.();
+    }
+
+    child.stdout?.on('data', (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      stdoutBytes += buf.length;
+      if (stdoutBytes > maxBuffer) {
+        initiateTermination(new Error('STAGE_MAX_BUFFER'));
+        return;
+      }
+      stdoutChunks.push(buf);
+    });
+
+    child.stderr?.on('data', (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      stderrBytes += buf.length;
+      if (stderrBytes > maxBuffer) {
+        initiateTermination(new Error('STAGE_MAX_BUFFER'));
+        return;
+      }
+      stderrChunks.push(buf);
+    });
+
+    child.on('error', (error) => {
+      if (settled) return;
+      if (typeof child.pid !== 'number') {
+        settled = true;
+        cleanupListeners();
+        rejectPromise(error);
+        return;
+      }
+      initiateTermination(error);
+    });
+
+    child.on('close', (code, exitSignal) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      // If termination was requested, send a final SIGKILL to the process group to reap any
+      // grandchild that closed stdio before exiting.
+      if (terminating && useProcessGroup && typeof child.pid === 'number' && child.pid > 0) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* Process group already exited. */ }
+      }
+      if (terminationError) {
+        rejectPromise(terminationError);
+        return;
+      }
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (code !== 0 || exitSignal !== null) {
+        const failure = new Error(`STAGE_FAILED: exit=${String(code)} signal=${String(exitSignal)}`);
+        failure.stdout = stdout;
+        failure.stderr = stderr;
+        rejectPromise(failure);
+        return;
+      }
+      resolvePromise({ stdout, stderr });
+    });
+  });
+}
+
 export async function createBoundDistributionFixture() {
   const parent = await mkdtemp(join(await realpath(tmpdir()), 'p2p-bound-stage-'));
   const root = resolve(parent, 'source');
@@ -221,7 +351,7 @@ export async function createBoundDistributionFixture() {
     const stage = (outDir) => coordinator.runTracked(async (signal) => {
       const safeOutDir = validateFixtureStageOutDir(outDir, realFixtureRoot);
       const script = "import{stageUnsignedDistribution}from'./scripts/distribution/stage.mjs';console.log(JSON.stringify(await stageUnsignedDistribution({outDir:process.argv[1]})))";
-      const result = await run(
+      const result = await runStageProcess(
         process.execPath,
         ['--disable-warning=ExperimentalWarning', '--import', './scripts/test-support/register-tsx.mjs', '--input-type=module', '-e', script, safeOutDir],
         { cwd: realFixtureRoot, maxBuffer: 8 * 1024 * 1024, timeout: 120000, signal },

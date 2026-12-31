@@ -19,10 +19,7 @@ const LABEL = 'p2p-parser-fuzz-08/nonsecurity-test-input';
 const HERE = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(HERE), '..');
 const PARSER_URL = new URL('../packages/schemas/src/evm-agreement-input.ts', import.meta.url).href;
-const parserModule = await import(PARSER_URL);
-export const realParser = parserModule.parseEvmAgreementInput;
 const CORE_URL = new URL('../packages/schemas/src/core.ts', import.meta.url).href;
-const CoreSchemaError = (await import(CORE_URL)).CoreSchemaError;
 
 export const FAMILIES = Object.freeze(['instruction-text', 'text-mutation', 'decimal', 'hex-address', 'capabilities', 'signature-views', 'shape', 'resource']);
 const MAX_METRICS_BYTES = 1048576;
@@ -52,6 +49,43 @@ const abByteLenGet = Object.getOwnPropertyDescriptor(AB_PROTO, 'byteLength').get
 const abResizableGet = Object.getOwnPropertyDescriptor(AB_PROTO, 'resizable')?.get;
 const bufByteLength = Buffer.byteLength;
 const jsonStringify = JSON.stringify;
+
+function restoreProperty(target, key, hadOwn, origDesc, fallbackValue) {
+  try {
+    if (!hadOwn) {
+      delete target[key];
+    } else if (origDesc) {
+      objDefineProperty(target, key, origDesc);
+    } else {
+      target[key] = fallbackValue;
+    }
+  } catch {
+    try { target[key] = fallbackValue; } catch { /* ignore */ }
+  }
+}
+
+// Install a dormant hook before importing an isolated parser instance so evm-agreement-input.ts's
+// load-time cached `u8Set = Uint8Array.prototype.set` is observable during `noSigCopy` cases,
+// while leaving global Uint8Array.prototype.set restored immediately after import.
+const nativeU8Set = Uint8Array.prototype.set;
+let activeSigSetHook = null;
+function instrumentedU8Set(...args) {
+  if (activeSigSetHook) activeSigSetHook();
+  return reflectApply(nativeU8Set, this, args);
+}
+
+const parserModule = await (async () => {
+  const hadOwnSet = objHasOwn(Uint8Array.prototype, 'set');
+  const origSetDesc = hadOwnSet ? objGetOwnPropDesc(Uint8Array.prototype, 'set') : undefined;
+  Uint8Array.prototype.set = instrumentedU8Set;
+  try {
+    return await import(`${PARSER_URL}?fuzz-instrumented=1`);
+  } finally {
+    restoreProperty(Uint8Array.prototype, 'set', hadOwnSet, origSetDesc, nativeU8Set);
+  }
+})();
+export const realParser = parserModule.parseEvmAgreementInput;
+const CoreSchemaError = (await import(CORE_URL)).CoreSchemaError;
 
 const SAFE_ARG_ERROR_CODES = objFreeze(new Set([
   'args', 'params', 'seed', 'cases', 'case-index', 'invalid seed', 'invalid cases', 'invalid caseIndex',
@@ -399,20 +433,6 @@ function deepFrozen(v, seen = new Set()) {
   }
 }
 
-function restoreProperty(target, key, hadOwn, origDesc, fallbackValue) {
-  try {
-    if (!hadOwn) {
-      delete target[key];
-    } else if (origDesc) {
-      objDefineProperty(target, key, origDesc);
-    } else {
-      target[key] = fallbackValue;
-    }
-  } catch {
-    try { target[key] = fallbackValue; } catch { /* ignore */ }
-  }
-}
-
 export function evaluateCase(caseData, parser = realParser) {
   const { descriptor, input, expected, extra } = caseData;
   const info = { index: descriptor.index, family: descriptor.family, mutation: descriptor.mutation, expected: expected.accepted ? 'accept' : expected.code };
@@ -429,6 +449,7 @@ export function evaluateCase(caseData, parser = realParser) {
   const origSet = Uint8Array.prototype.set;
   const hadOwnSet = objHasOwn(Uint8Array.prototype, 'set');
   const origSetDesc = hadOwnSet ? objGetOwnPropDesc(Uint8Array.prototype, 'set') : undefined;
+  const prevSigSetHook = activeSigSetHook;
   const calls = { encodeMax: 0, bigintMaxLen: 0, bigintCalls: 0, sigSet: 0 };
   let snapshot, thrown, didThrow = false;
   let wrapperFault = false;
@@ -458,9 +479,14 @@ export function evaluateCase(caseData, parser = realParser) {
         globalThis.BigInt = Wrapped;
         if (shouldPatchSet) {
           patchedSet = true;
-          Uint8Array.prototype.set = function (...a) {
+          const recordSigSet = () => {
             try { calls.sigSet++; } catch { wrapperFault = true; throw sentinel; }
-            return reflectApply(origSet, this, a);
+          };
+          activeSigSetHook = recordSigSet;
+          const baseSet = origSet === instrumentedU8Set ? nativeU8Set : origSet;
+          Uint8Array.prototype.set = function (...a) {
+            recordSigSet();
+            return reflectApply(baseSet, this, a);
           };
         }
       }
@@ -471,6 +497,7 @@ export function evaluateCase(caseData, parser = realParser) {
         restoreProperty(globalThis, 'BigInt', hadOwnBigInt, origBigIntDesc, origBigInt);
       }
       if (patchedSet) {
+        activeSigSetHook = prevSigSetHook;
         restoreProperty(Uint8Array.prototype, 'set', hadOwnSet, origSetDesc, origSet);
       }
     }

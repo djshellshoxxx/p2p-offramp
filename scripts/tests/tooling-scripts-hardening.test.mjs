@@ -109,6 +109,44 @@ test('fuzz-evm-agreement-input: resource noSigCopy oracle catches parser copying
   fuzz.evaluateCase(flippingInstrCase);
   assert.equal(Object.hasOwn(Uint8Array.prototype, 'set'), hadOwnSetBefore);
   assert.equal(Uint8Array.prototype.set, origSet);
+
+  // Codex 5113248014 regression: parser copying 66-byte signature through its load-time cached u8Set intrinsic MUST be caught
+  withTemp(dir => {
+    const root = path.join(dir, 'fixture-cached-u8set');
+    const files = [
+      'package.json',
+      'scripts/fuzz-evm-agreement-input.mjs',
+      'scripts/lib/is-main.mjs',
+      'packages/schemas/src/evm-agreement-input.ts',
+      'packages/schemas/src/core.ts',
+      'packages/schemas/src/vault.ts',
+    ];
+    for (const rel of files) {
+      const dst = path.join(root, rel);
+      mkdirSync(path.dirname(dst), { recursive: true });
+      writeFileSync(dst, readFileSync(path.join(ROOT, rel)));
+    }
+    const parserCopyPath = path.join(root, 'packages/schemas/src/evm-agreement-input.ts');
+    const origParserSrc = readFileSync(parserCopyPath, 'utf8');
+    const targetLine = 'if (lenGet.call(value) !== 65) return fail();';
+    assert.ok(origParserSrc.includes(targetLine), 'expected signature length guard in evm-agreement-input.ts');
+    const mutatedParserSrc = origParserSrc.replace(
+      targetLine,
+      'const sigLen = lenGet.call(value); if (sigLen === 66) { u8Set.call(new NativeU8(66), value as Uint8Array); } if (sigLen !== 65) return fail();',
+    );
+    writeFileSync(parserCopyPath, mutatedParserSrc);
+    const outFile = path.join(dir, 'metrics.json');
+    const sub = spawnSync(
+      process.execPath,
+      [path.join(root, 'scripts/fuzz-evm-agreement-input.mjs'), '--seed', '1', '--cases', '64', '--output', outFile],
+      { encoding: 'utf8', timeout: 60000, cwd: dir },
+    );
+    assert.equal(sub.status, 1, `expected counterexample exit 1, got ${sub.status}; stderr=${sub.stderr}`);
+    const metrics = JSON.parse(readFileSync(outFile, 'utf8'));
+    assert.equal(metrics.status, 'counterexample');
+    assert.equal(metrics.firstFailure?.mutation, 'signature-66');
+    assert.equal(metrics.firstFailure?.why, 'oversized-signature-copied');
+  });
 });
 
 test('fuzz-evm-agreement-input: boundedCounterexample truncates by UTF-8 bytes, ignores Object.prototype pollution, and handles undefined', async () => {
@@ -727,4 +765,119 @@ test('distribution/test-fixture: validateFixtureStageOutDir blocks dangling syml
     }
     await assert.rejects(() => fixture.stage(path.join(tmpdir(), 'p2p-after-dispose')), /FIXTURE_DISPOSED/);
   }
+});
+
+test('distribution/test-fixture: runStageProcess kills child process tree (including grandchildren) and awaits child close before disposal removes worktree', async () => {
+  const mod = await import(pathToFileURL(path.resolve(ROOT, 'scripts/distribution/test-fixture.mjs')).href);
+  assert.equal(typeof mod.runStageProcess, 'function');
+
+  const isPidAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return error && error.code !== 'ESRCH';
+    }
+  };
+
+  await withTempAsync(async (dir) => {
+    const pidFile = path.join(dir, 'pids.json');
+    const exitFile = path.join(dir, 'child-exited.txt');
+    const childScript = `
+      const { spawn } = require('node:child_process');
+      const { writeFileSync } = require('node:fs');
+      const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' });
+      writeFileSync(process.argv[1], JSON.stringify({ parentPid: process.pid, grandchildPid: gc.pid }));
+      process.on('SIGTERM', () => {
+        setTimeout(() => {
+          writeFileSync(process.argv[2], 'CHILD_CLOSED');
+          process.exit(0);
+        }, 120);
+      });
+      setInterval(() => {}, 1000);
+    `;
+
+    const order = [];
+    let parentPid = 0;
+    let grandchildPid = 0;
+    let childExitedBeforeRemoval = false;
+    let parentDeadBeforeRemoval = false;
+    let grandchildDeadBeforeRemoval = false;
+
+    const coord = mod.createFixtureDisposalCoordinator({
+      async removeWorktree() {
+        order.push('removeWorktree');
+        childExitedBeforeRemoval = existsSync(exitFile);
+        parentDeadBeforeRemoval = !isPidAlive(parentPid);
+        grandchildDeadBeforeRemoval = !isPidAlive(grandchildPid);
+      },
+      async removeParent() { order.push('removeParent'); },
+      async pruneWorktrees() { order.push('pruneWorktrees'); },
+    });
+    coord.markWorktreeTouched();
+
+    const stagePromise = coord.runTracked((signal) =>
+      mod.runStageProcess(process.execPath, ['-e', childScript, pidFile, exitFile], {
+        cwd: dir,
+        signal,
+        timeout: 15000,
+        killGraceMs: 2000,
+      }),
+    );
+
+    // Wait for child + grandchild to boot and write PIDs
+    for (let i = 0; i < 100 && !existsSync(pidFile); i++) {
+      await new Promise(r => setTimeout(r, 20));
+    }
+    assert.ok(existsSync(pidFile), 'expected child to write pids.json');
+    ({ parentPid, grandchildPid } = JSON.parse(readFileSync(pidFile, 'utf8')));
+    assert.ok(parentPid > 0 && grandchildPid > 0);
+    assert.equal(isPidAlive(parentPid), true);
+    assert.equal(isPidAlive(grandchildPid), true);
+
+    const [disposeRes, stageRes] = await Promise.allSettled([coord.dispose(), stagePromise]);
+    assert.equal(disposeRes.status, 'fulfilled');
+    assert.equal(stageRes.status, 'rejected');
+    assert.match(stageRes.reason.message, /FIXTURE_DISPOSED/);
+    assert.equal(childExitedBeforeRemoval, true, 'dispose must wait for child shutdown before removing worktree');
+    assert.equal(parentDeadBeforeRemoval, true, 'child process must be dead before worktree removal');
+    assert.equal(grandchildDeadBeforeRemoval, true, 'grandchild process must be dead before worktree removal');
+    assert.deepEqual(order, ['removeWorktree', 'removeParent', 'pruneWorktrees']);
+  });
+
+  // Escalation test: a child that ignores SIGTERM is forcibly SIGKILLed within killGraceMs before dispose proceeds
+  await withTempAsync(async (dir) => {
+    const pidFile = path.join(dir, 'stubborn.json');
+    const stubbornScript = `
+      const { writeFileSync } = require('node:fs');
+      process.on('SIGTERM', () => {});
+      writeFileSync(process.argv[1], JSON.stringify({ pid: process.pid }));
+      setInterval(() => {}, 1000);
+    `;
+    let stubbornPid = 0;
+    let deadBeforeRemove = false;
+    const coord = mod.createFixtureDisposalCoordinator({
+      async removeWorktree() { deadBeforeRemove = !isPidAlive(stubbornPid); },
+      async removeParent() {},
+      async pruneWorktrees() {},
+    });
+    coord.markWorktreeTouched();
+    const p = coord.runTracked((signal) =>
+      mod.runStageProcess(process.execPath, ['-e', stubbornScript, pidFile], {
+        cwd: dir,
+        signal,
+        timeout: 15000,
+        killGraceMs: 150,
+      }),
+    );
+    for (let i = 0; i < 100 && !existsSync(pidFile); i++) {
+      await new Promise(r => setTimeout(r, 20));
+    }
+    ({ pid: stubbornPid } = JSON.parse(readFileSync(pidFile, 'utf8')));
+    assert.equal(isPidAlive(stubbornPid), true);
+    const [dRes, sRes] = await Promise.allSettled([coord.dispose(), p]);
+    assert.equal(dRes.status, 'fulfilled');
+    assert.equal(sRes.status, 'rejected');
+    assert.equal(deadBeforeRemove, true, 'SIGTERM-ignoring child must be SIGKILLed before worktree removal');
+  });
 });
