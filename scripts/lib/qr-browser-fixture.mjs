@@ -1,7 +1,6 @@
 /** External browser fixture only. The emitted app and both of its module Workers are always real. */
-import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,23 +9,32 @@ import { fileURLToPath } from 'node:url';
 import { types } from 'node:util';
 import { chromium } from 'playwright-core';
 import { resolveChromiumPath } from './chromium-path.mjs';
+import {
+  assertEqual,
+  assertNotProxyOrThenable,
+  assertOk,
+  def,
+  getTrustedMethod,
+  isDataDesc,
+  isPlainNonProxy,
+  ownData,
+  pinPromiseCtor,
+  prepareSafeAwait,
+  readRegularFileNoFollow,
+  shieldNonThenable,
+} from './browser-fixture-primitives.mjs';
 import { buildWeb } from '../../apps/web/scripts/build.mjs';
 
-const NativeAssertionError = assert.AssertionError;
 const NativePromise = Promise;
 const NativeURL = URL;
 const NativeUint8Array = Uint8Array;
 const NativeInt8Array = Int8Array;
-const promiseProto = Promise.prototype;
 const fnCall = Function.prototype.call.bind(Function.prototype.call);
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const objectGetPrototypeOf = Object.getPrototypeOf;
 const objectHasOwn = Object.hasOwn;
-const objectIs = Object.is;
-const objectIsExtensible = Object.isExtensible;
-const objectPrototype = Object.prototype;
 const reflectOwnKeys = Reflect.ownKeys;
 const arrayIsArray = Array.isArray;
 const numberIsSafeInteger = Number.isSafeInteger;
@@ -43,7 +51,6 @@ const typedArrayBufferGet = Function.prototype.call.bind(objectGetOwnPropertyDes
 const typedArrayByteLengthGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(typedArrayProto, 'byteLength').get);
 const bufferFrom = Buffer.from.bind(Buffer);
 const bufferAlloc = Buffer.alloc.bind(Buffer);
-const bufferSubarray = Function.prototype.call.bind(Buffer.prototype.subarray);
 const urlOriginGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(NativeURL.prototype, 'origin').get);
 const urlProtocolGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(NativeURL.prototype, 'protocol').get);
 const urlHostnameGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(NativeURL.prototype, 'hostname').get);
@@ -57,11 +64,6 @@ const utf8Encoder = new TextEncoder();
 const utf8Encode = utf8Encoder.encode.bind(utf8Encoder);
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const utf8Decode = utf8Decoder.decode.bind(utf8Decoder);
-const FS_O_RDONLY = fsConstants.O_RDONLY;
-const FS_O_NOFOLLOW = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
-const FS_O_NONBLOCK = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
-const FS_S_IFMT = fsConstants.S_IFMT;
-const FS_S_IFREG = fsConstants.S_IFREG;
 const isProxy = types.isProxy;
 const isPromise = types.isPromise;
 const isUint8Array = types.isUint8Array;
@@ -94,141 +96,6 @@ const UNLOCK_LOCK_OPS = ['unlock', 'lock'];
 const ONE_BYTE_32_B64U = bufferAlloc(32, 1).toString('base64url');
 const RECORD_ID_01 = '01'.repeat(16);
 const ACCOUNT_12 = `0x${'12'.repeat(20)}`;
-
-function assertOk(cond, message) {
-  if (!cond) {
-    const opts = objectCreate(null);
-    opts.message = message ?? 'assertion failed';
-    opts.actual = false;
-    opts.expected = true;
-    opts.operator = '==';
-    throw new NativeAssertionError(opts);
-  }
-}
-
-function assertEqual(actual, expected, message) {
-  if (!objectIs(actual, expected)) {
-    const opts = objectCreate(null);
-    opts.message = message ?? 'assertion failed';
-    opts.actual = actual;
-    opts.expected = expected;
-    opts.operator = 'strictEqual';
-    throw new NativeAssertionError(opts);
-  }
-}
-
-function def(target, key, value) {
-  const desc = objectCreate(null);
-  desc.value = value;
-  desc.writable = true;
-  desc.enumerable = true;
-  desc.configurable = true;
-  objectDefineProperty(target, key, desc);
-}
-
-function isDataDesc(desc) {
-  return !!(desc && objectHasOwn(desc, 'value') && !objectHasOwn(desc, 'get') && !objectHasOwn(desc, 'set'));
-}
-
-function isPlainNonProxy(value) {
-  if (typeof value !== 'object' || value === null || isProxy(value)) return false;
-  const proto = objectGetPrototypeOf(value);
-  return proto === objectPrototype || proto === null;
-}
-
-function ownData(obj, key) {
-  const desc = objectGetOwnPropertyDescriptor(obj, key);
-  return isDataDesc(desc) ? desc.value : undefined;
-}
-
-function hasThenableProperty(value) {
-  let cur = value;
-  while (cur !== null) {
-    if (isProxy(cur)) return true;
-    const desc = objectGetOwnPropertyDescriptor(cur, 'then');
-    if (desc) {
-      if (objectHasOwn(desc, 'get') || objectHasOwn(desc, 'set')) return true;
-      return typeof desc.value === 'function';
-    }
-    cur = objectGetPrototypeOf(cur);
-  }
-  return false;
-}
-
-function shieldNonThenable(obj) {
-  const existing = objectGetOwnPropertyDescriptor(obj, 'then');
-  if (existing && isDataDesc(existing) && typeof existing.value !== 'function') return obj;
-  if (!objectIsExtensible(obj)) {
-    if (!hasThenableProperty(obj)) return obj;
-    const clone = {};
-    const keys = reflectOwnKeys(obj);
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i];
-      const desc = objectGetOwnPropertyDescriptor(obj, k);
-      if (desc && isDataDesc(desc) && desc.enumerable) def(clone, k, desc.value);
-    }
-    return shieldNonThenable(clone);
-  }
-  const desc = objectCreate(null);
-  desc.value = undefined;
-  desc.writable = true;
-  desc.enumerable = false;
-  desc.configurable = true;
-  objectDefineProperty(obj, 'then', desc);
-  return obj;
-}
-
-function getTrustedMethod(obj, key) {
-  let cur = obj;
-  while (cur !== null && cur !== objectPrototype) {
-    if (isProxy(cur)) return undefined;
-    const desc = objectGetOwnPropertyDescriptor(cur, key);
-    if (desc) return isDataDesc(desc) && typeof desc.value === 'function' && !isProxy(desc.value) ? desc.value : undefined;
-    cur = objectGetPrototypeOf(cur);
-  }
-  return undefined;
-}
-
-function pinPromiseCtor(p) {
-  if (isPromise(p) && !isProxy(p) && objectGetPrototypeOf(p) === promiseProto && !objectGetOwnPropertyDescriptor(p, 'then')) {
-    const ownCtor = objectGetOwnPropertyDescriptor(p, 'constructor');
-    if (!ownCtor && objectIsExtensible(p)) {
-      const desc = objectCreate(null);
-      desc.value = NativePromise;
-      desc.writable = false;
-      desc.enumerable = false;
-      desc.configurable = false;
-      objectDefineProperty(p, 'constructor', desc);
-    }
-  }
-  return p;
-}
-
-function isSafeNativePromise(value) {
-  if (!isPromise(value) || isProxy(value) || objectGetPrototypeOf(value) !== promiseProto) return false;
-  if (objectGetOwnPropertyDescriptor(value, 'then')) return false;
-  pinPromiseCtor(value);
-  const ownCtor = objectGetOwnPropertyDescriptor(value, 'constructor');
-  if (ownCtor) return isDataDesc(ownCtor) && ownCtor.value === NativePromise;
-  const protoCtor = objectGetOwnPropertyDescriptor(promiseProto, 'constructor');
-  return isDataDesc(protoCtor) && protoCtor.value === NativePromise;
-}
-
-function assertNotProxyOrThenable(value) {
-  if ((typeof value === 'object' && value !== null) || typeof value === 'function') {
-    assertOk(!isProxy(value), 'unexpected Proxy value');
-    assertOk(!hasThenableProperty(value), 'unexpected non-Promise thenable');
-  }
-}
-
-function prepareSafeAwait(value) {
-  if (isPromise(value)) {
-    assertOk(isSafeNativePromise(value), 'expected a safe native promise');
-    return value;
-  }
-  assertNotProxyOrThenable(value);
-  return value;
-}
 
 function sortStringsInPlace(arr, len) {
   for (let i = 1; i < len; i++) {
@@ -304,28 +171,6 @@ function copyUint8Array(bytes) {
   const copy = new NativeUint8Array(len);
   for (let i = 0; i < len; i++) copy[i] = bytes[i];
   return copy;
-}
-
-function readRegularFileNoFollow(filePath) {
-  const fd = openSync(filePath, FS_O_RDONLY | FS_O_NOFOLLOW | FS_O_NONBLOCK);
-  try {
-    const st = fstatSync(fd);
-    const mode = ownData(st, 'mode');
-    const size = ownData(st, 'size');
-    assertOk(numberIsSafeInteger(mode) && (mode & FS_S_IFMT) === FS_S_IFREG, 'target must be a regular file');
-    assertOk(numberIsSafeInteger(size) && size >= 0 && size <= 16_777_216, 'file size out of bounds');
-    const buf = bufferAlloc(size);
-    let offset = 0;
-    while (offset < size) {
-      const n = readSync(fd, buf, offset, size - offset, null);
-      assertOk(numberIsSafeInteger(n) && n >= 0 && n <= size - offset, 'invalid read count');
-      if (n === 0) break;
-      offset += n;
-    }
-    return offset === size ? buf : bufferSubarray(buf, 0, offset);
-  } finally {
-    closeSync(fd);
-  }
 }
 
 export function sha256(bytes) {
