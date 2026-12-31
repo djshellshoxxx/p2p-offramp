@@ -1,5 +1,4 @@
 /** G02 wire format. Validation grants no claim that ciphertext is authentic. */
-import { markValidationError } from './internal-errors.ts';
 
 export const MAX_REVISION = 1_048_575;
 export const MAX_RECORDS = 10_000;
@@ -93,22 +92,25 @@ const SNAPSHOT_HEADER_FIXED_LEN =
   '{"format":"p2p-offramp-private-records","version":1,"profileId":"","keyId":"","revision":,"records":[]}'.length;
 const RECORD_FIXED_LEN = '{"id":"","kind":"","schemaVersion":,"payload":""}'.length;
 
-function defineErrorName(target: object, name: string): void {
+function defineOwnData(target: object, key: string, value: unknown, enumerable: boolean): void {
   const desc = objectCreate(null) as PropertyDescriptor;
-  desc.value = name;
+  desc.value = value;
   desc.writable = true;
-  desc.enumerable = false;
+  desc.enumerable = enumerable;
   desc.configurable = true;
-  objectDefineProperty(target, 'name', desc);
+  objectDefineProperty(target, key, desc);
 }
 
 export class ValidationError extends NativeError {
-  readonly code: ValidationCode;
+  declare readonly code: ValidationCode;
+  readonly #brand = true;
   constructor(code: ValidationCode = 'INVALID_INPUT') {
     super('Invalid vault data.');
-    defineErrorName(this, 'ValidationError');
-    this.code = code;
-    markValidationError(this);
+    defineOwnData(this, 'name', 'ValidationError', false);
+    defineOwnData(this, 'code', code, true);
+  }
+  static isValidationError(value: unknown): value is ValidationError {
+    return typeof value === 'object' && value !== null && #brand in value;
   }
 }
 function fail(code: ValidationCode = 'INVALID_INPUT'): never { throw new ValidationError(code); }

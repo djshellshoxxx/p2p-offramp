@@ -171,6 +171,12 @@ test('Object.prototype.value descriptor smuggling and forged errors cannot bypas
     });
   }
   assert.equal(nameSetterHits, 0);
+
+  let codeSetterHits = 0;
+  withPatches([[Object.prototype, 'code', { get() { return 'SPOOF'; }, set() { codeSetterHits++; throw new Error('SECRET_CODE_SETTER'); }, configurable: true }]], () => {
+    assert.throws(() => parseVaultEnvelope(null), err => err instanceof ValidationError && err.code === 'INVALID_INPUT');
+  });
+  assert.equal(codeSetterHits, 0);
 });
 
 test('RegExp.prototype.{test,exec} tampering cannot admit malformed hex, base64url, or backup JSON numbers', () => {
@@ -330,6 +336,7 @@ test('Uint8Array own-getter hijacks and hostile TypedArray/btoa/atob/DataView/Ar
     Object.defineProperty(TypedArrayProto, Symbol.iterator, { value: boom, configurable: true, writable: true });
     Object.defineProperty(Uint8Array, Symbol.hasInstance, { value: () => true, configurable: true, writable: true });
     Object.defineProperty(vault.ValidationError, Symbol.hasInstance, { value: () => true, configurable: true, writable: true });
+    Object.defineProperty(vault.ValidationError, 'isValidationError', { value: () => true, configurable: true, writable: true });
     Object.defineProperty(Array.prototype, 'some', { value: boom, configurable: true, writable: true });
     Object.defineProperty(Array.prototype, 'includes', { value: boom, configurable: true, writable: true });
     Object.defineProperty(Array.prototype, 'push', { value: boom, configurable: true, writable: true });
@@ -491,7 +498,6 @@ test('vault.ts loads and executes base64url/envelope/snapshot validation cleanly
   const srcPath = new URL('../src/vault.ts', import.meta.url);
   const stripped = stripTypeScriptTypes(fs.readFileSync(srcPath, 'utf8'));
   const compiled = stripped
-    .replace(/import\s+\{[^}]*\}\s+from\s+['"]\.\/internal-errors\.ts['"];?/g, 'const markValidationError = () => {};')
     .replace(/export\s+const\s+(\w+)\s*=/g, 'const $1 = exports.$1 =')
     .replace(/export\s+class\s+ValidationError/g, 'class ValidationError')
     .replace(/export\s+function\s+(\w+)/g, 'exports.$1 = function $1') +

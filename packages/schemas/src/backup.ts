@@ -1,5 +1,4 @@
 /** G03 portable encrypted backup. A checksum detects transport corruption, never authenticity or freshness. */
-import { isBrandedValidationError } from './internal-errors.ts';
 import { parseVaultEnvelope, ValidationError, type VaultEnvelopeV1 } from './vault.ts';
 export const MAX_BACKUP_BYTES = 12 * 1024 * 1024;
 export interface BackupV1 { format: 'p2p-offramp-backup'; version: 1; envelope: VaultEnvelopeV1; checksum: string; }
@@ -7,6 +6,7 @@ export interface RestoreReceipt { sourceProfileId: string; newProfileId: string;
 
 const NativeUint8Array = Uint8Array;
 const NativeNumber = Number;
+const isValidationError = ValidationError.isValidationError;
 const NativeTextEncoder = typeof TextEncoder === 'function' ? TextEncoder : undefined;
 const NativeTextDecoder = typeof TextDecoder === 'function' ? TextDecoder : undefined;
 
@@ -213,7 +213,7 @@ export function parseBackupBytes(input: Uint8Array): BackupV1 {
   } catch (error) {
     let code: ValidationError['code'] = 'INVALID_INPUT';
     try {
-      if (isBrandedValidationError(error)) {
+      if (isValidationError(error)) {
         const descriptor = objectGetOwnPropertyDescriptor(error, 'code');
         if (descriptor && objectHasOwn(descriptor, 'value') &&
             (descriptor.value === 'INVALID_INPUT' || descriptor.value === 'UNSUPPORTED_VERSION' || descriptor.value === 'LIMIT_EXCEEDED')) {
