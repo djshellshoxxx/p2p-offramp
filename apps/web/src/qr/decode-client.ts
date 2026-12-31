@@ -1,4 +1,4 @@
-import { DECODE_TIMEOUT_MS, MAX_CANDIDATE_TEXT_CHARS, MAX_DECODE_EDGE, MAX_DECODE_PIXELS, QR_APP_CODES, QrAppError,
+import { DECODE_TIMEOUT_MS, MAX_CANDIDATE_TEXT_CHARS, MAX_DECODE_EDGE, MAX_DECODE_PIXELS, QR_APP_CODES, refuse,
   type QrAppCode, type QrAppResult, type QrDecodeRequest, type QrPixels } from './protocol.ts';
 export interface DecodeWorkerPort {
   postMessage(message: QrDecodeRequest, transfer: Transferable[]): void;
@@ -15,7 +15,6 @@ export interface QrDecodeClientOptions {
 const NativePromise = Promise;
 const NativeUint8ClampedArray = Uint8ClampedArray;
 const uint8ClampedArrayPrototype = NativeUint8ClampedArray.prototype;
-const qrAppErrorPrototype = QrAppError.prototype;
 const objectCreate = Object.create;
 const objectFreeze = Object.freeze;
 const objectGetPrototypeOf = Object.getPrototypeOf;
@@ -36,6 +35,12 @@ const nativeSetTimeout = setTimeout;
 const nativeClearTimeout = clearTimeout;
 
 const MAX_PROTO_DEPTH = 32;
+
+const qrAppErrorPrototype: object | null = (() => {
+  try { refuse('UNAVAILABLE'); } catch (error) {
+    return typeof error === 'object' && error !== null ? objectGetPrototypeOf(error) as object | null : null;
+  }
+})();
 
 const FIXED_FAILURES: Record<QrAppCode, { readonly ok: false; readonly code: QrAppCode }> = (() => {
   const table = objectCreate(null) as Record<QrAppCode, { readonly ok: false; readonly code: QrAppCode }>;
@@ -67,7 +72,8 @@ function hasPrototypeInChain(value: object, targetProto: object): boolean {
 
 function safeFailure(error: unknown): { readonly ok: false; readonly code: QrAppCode } {
   try {
-    if (typeof error === 'object' && error !== null && hasPrototypeInChain(error, qrAppErrorPrototype)) {
+    if (qrAppErrorPrototype !== null && typeof error === 'object' && error !== null &&
+        hasPrototypeInChain(error, qrAppErrorPrototype)) {
       const field = objectGetOwnPropertyDescriptor(error, 'code');
       if (field && objectHasOwn(field, 'value') && typeof field.value === 'string') {
         const mapped = FIXED_FAILURES[field.value as QrAppCode];
@@ -228,9 +234,9 @@ export function createQrDecodeClient(options: QrDecodeClientOptions) {
           callbackActive = true;
           let copied: { readonly ok: true; readonly value: QrPixels } | { readonly ok: false; readonly code: QrAppCode };
           try { copied = copyPixelsChecked(frame); } finally { callbackActive = false; }
+          if (copied.ok) owned = copied.value;
           if (!current()) return;
           if (!copied.ok) { finish(failure(copied.code)); return; }
-          owned = copied.value;
           callbackActive = true;
           try {
             const created = reflectApply(makeWorkerFn, options, []);
@@ -244,6 +250,7 @@ export function createQrDecodeClient(options: QrDecodeClientOptions) {
           } finally { callbackActive = false; }
           if (worker === null) { finish(RESULT_UNAVAILABLE); return; }
           if (!current()) return;
+          if (terminateWorker === null) { finish(RESULT_UNAVAILABLE); return; }
           let addEventListener: DecodeWorkerPort['addEventListener'];
           let postMessage: DecodeWorkerPort['postMessage'];
           callbackActive = true;

@@ -169,7 +169,9 @@ test('createQrDecodeClient defeats reply accessor/hidden-key/Symbol/prototype-ta
 
   // 3. Reply/frame/error guards must hold when Array.prototype, TypedArray.prototype, Number.isSafeInteger,
   //    Uint8ClampedArray[Symbol.hasInstance], Object.freeze, and Error.prototype.name are tampered (H1, M3, L3)
-  const { QrAppError } = await import('../src/qr/protocol.ts');
+  const { refuse } = await import('../src/qr/protocol.ts');
+  let qrAppErrorProto;
+  try { refuse('UNAVAILABLE'); } catch (e) { qrAppErrorProto = Object.getPrototypeOf(e); }
   const TypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
   const badU32 = new Uint32Array([0x12345678]);
   const h1Pixels = new Uint8ClampedArray([1, 2, 3, 4]);
@@ -207,7 +209,7 @@ test('createQrDecodeClient defeats reply accessor/hidden-key/Symbol/prototype-ta
       const r5 = await client.decode({ width: 2000, height: 2000, pixels: new Uint8ClampedArray(4) });
       // H1: throwing postMessage under tampered Object.freeze & Array.includes must still clean up worker/timer/pixels & reject smuggled codes
       let h1Term = 0, h1Clear = 0;
-      const forgedErr = Object.assign(Object.create(QrAppError.prototype), { code: 'SMUGGLED_ARBITRARY_CODE' });
+      const forgedErr = Object.assign(Object.create(qrAppErrorProto), { code: 'SMUGGLED_ARBITRARY_CODE' });
       const h1Client = createQrDecodeClient({
         makeWorker: () => ({
           addEventListener() {},
@@ -306,6 +308,58 @@ test('createQrDecodeClient defeats reply accessor/hidden-key/Symbol/prototype-ta
   assert.equal(getTermCount, 1);
   assert.equal(termInvoked, 1);
   termGetterClient.dispose();
+
+  // 8. R2-L1 & R2-L2 (isolated realm): frame-getter cancellation still zeroes copied pixels, and
+  //    a worker missing a callable terminate() never gets listeners, timer, or pixels posted
+  const decodeClientUrl = JSON.stringify(new URL('../src/qr/decode-client.ts', import.meta.url).href);
+  const regUrl = new URL('../../../scripts/test-support/register-tsx.mjs', import.meta.url).href;
+  const r2Script = `
+    // Intercept Uint8ClampedArray before module load to observe the copied buffer created inside copyPixelsChecked
+    const OrigU8C = Uint8ClampedArray;
+    const copies = [];
+    globalThis.Uint8ClampedArray = function TrackedU8C(...args) {
+      const inst = new OrigU8C(...args);
+      copies.push(inst);
+      return inst;
+    };
+    globalThis.Uint8ClampedArray.prototype = OrigU8C.prototype;
+    const { createQrDecodeClient } = await import(${decodeClientUrl});
+
+    // R2-L1: frame getter cancels after returning valid non-zero pixels -> copied buffer must be wiped to 0
+    let c1;
+    c1 = createQrDecodeClient({ makeWorker() { throw new Error('must not build worker'); } });
+    const srcPixels = new OrigU8C([9, 8, 7, 6]);
+    const frame = { get width() { c1.cancel(); return 1; }, height: 1, pixels: srcPixels };
+    const r1 = await c1.decode(frame);
+    if (r1.code !== 'CANCELLED') throw new Error('expected CANCELLED: ' + r1.code);
+    if (copies.length !== 1) throw new Error('expected 1 copy, got ' + copies.length);
+    if (copies[0][0] !== 0 || copies[0][1] !== 0 || copies[0][2] !== 0 || copies[0][3] !== 0) {
+      throw new Error('copied pixels not zeroed on frame-getter cancel');
+    }
+    c1.dispose();
+
+    // R2-L2: worker with non-callable terminate must refuse UNAVAILABLE before addEventListener/schedule/postMessage
+    let added = 0, scheduled = 0, posted = 0;
+    const c2 = createQrDecodeClient({
+      makeWorker: () => ({
+        terminate: null,
+        addEventListener() { added++; },
+        removeEventListener() {},
+        postMessage() { posted++; },
+      }),
+      schedule() { scheduled++; return 1; },
+      clear() {},
+    });
+    const r2 = await c2.decode({ width: 1, height: 1, pixels: new OrigU8C([1, 2, 3, 4]) });
+    if (r2.code !== 'UNAVAILABLE') throw new Error('expected UNAVAILABLE: ' + r2.code);
+    if (added !== 0 || scheduled !== 0 || posted !== 0) {
+      throw new Error('unterminatable worker received work: ' + [added, scheduled, posted].join(','));
+    }
+    c2.dispose();
+  `;
+  execFileSync(process.execPath, ['--import', regUrl, '--input-type=module', '-e', r2Script], {
+    stdio: 'pipe',
+  });
 
   const healthyClient = createQrDecodeClient({ makeWorker: () => worker, schedule: () => 1, clear() {} });
   const healthy = healthyClient.decode({ width: 1, height: 1, pixels: new Uint8ClampedArray(4) });
