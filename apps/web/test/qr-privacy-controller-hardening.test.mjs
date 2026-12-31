@@ -113,6 +113,13 @@ test('inspectQrImage defeats own-getter hijacks, forged Uint8Array, RegExp/Array
   const detached = new Uint8Array(ab);
   structuredClone(ab, { transfer: [ab] });
   assert.throws(() => inspectQrImage(detached), err => err.code === 'IMAGE_FORMAT');
+
+  // M1: Cyclic Proxy prototype chains must fail closed immediately without infinite loop
+  const cyclicProxy = new Proxy({}, { getPrototypeOf() { return cyclicProxy; } });
+  assert.throws(() => inspectQrImage(Object.create(cyclicProxy)), err => err.code === 'IMAGE_FORMAT');
+  const cyclicU8 = new Uint8Array(16);
+  Object.setPrototypeOf(cyclicU8, cyclicProxy);
+  assert.throws(() => inspectQrImage(cyclicU8), err => err.code === 'IMAGE_FORMAT');
 });
 
 test('createQrDecodeClient defeats reply accessor/hidden-key/Symbol/prototype-tampering attacks and releases lock on bad worker', async () => {
@@ -160,8 +167,12 @@ test('createQrDecodeClient defeats reply accessor/hidden-key/Symbol/prototype-ta
   listeners.get('message')({ data: replyWithSymbol });
   assert.equal((await p).code, 'DECODER_PROTOCOL');
 
-  // 3. Reply with unknown error code must still be refused when Array.prototype.includes/sort/join/iterator are tampered
+  // 3. Reply/frame/error guards must hold when Array.prototype, TypedArray.prototype, Number.isSafeInteger,
+  //    Uint8ClampedArray[Symbol.hasInstance], Object.freeze, and Error.prototype.name are tampered (H1, M3, L3)
+  const { QrAppError } = await import('../src/qr/protocol.ts');
   const TypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+  const badU32 = new Uint32Array([0x12345678]);
+  const h1Pixels = new Uint8ClampedArray([1, 2, 3, 4]);
   const res = await (async () => {
     const saved = [];
     const patches = [
@@ -170,6 +181,11 @@ test('createQrDecodeClient defeats reply accessor/hidden-key/Symbol/prototype-ta
       [Array.prototype, 'join', { value: () => 'code,id,ok', configurable: true, writable: true }],
       [Array.prototype, Symbol.iterator, { value: () => { throw new Error('tampered array iter'); }, configurable: true, writable: true }],
       [TypedArrayProto, 'fill', { value: () => { throw new Error('tampered fill'); }, configurable: true, writable: true }],
+      [TypedArrayProto, 'set', { value: () => { throw new Error('tampered set'); }, configurable: true, writable: true }],
+      [Number, 'isSafeInteger', { value: () => true, configurable: true, writable: true }],
+      [Uint8ClampedArray, Symbol.hasInstance, { value: () => true, configurable: true, writable: true }],
+      [Object, 'freeze', { value: () => { throw new Error('tampered freeze'); }, configurable: true, writable: true }],
+      [Error.prototype, 'name', { value: 'Error', writable: false, configurable: true }],
     ];
     for (let i = 0; i < patches.length; i++) {
       const entry = patches[i];
@@ -184,7 +200,31 @@ test('createQrDecodeClient defeats reply accessor/hidden-key/Symbol/prototype-ta
       const pending2 = client.decode({ width: 1, height: 1, pixels: new Uint8ClampedArray(4) });
       listeners.get('message')({ data: { id: 5, ok: true, text: 'hello' } });
       const r2 = await pending2;
-      return { r1, r2 };
+      // M3: non-integer width & non-Uint8ClampedArray views must be refused even under tampered Number.isSafeInteger / Symbol.hasInstance
+      const r3 = await client.decode({ width: 1.5, height: 2, pixels: new Uint8ClampedArray(12) });
+      const r4 = await client.decode({ width: 1, height: 1, pixels: badU32 });
+      // L3: oversized frame still reports IMAGE_TOO_LARGE even with readonly Error.prototype.name
+      const r5 = await client.decode({ width: 2000, height: 2000, pixels: new Uint8ClampedArray(4) });
+      // H1: throwing postMessage under tampered Object.freeze & Array.includes must still clean up worker/timer/pixels & reject smuggled codes
+      let h1Term = 0, h1Clear = 0;
+      const forgedErr = Object.assign(Object.create(QrAppError.prototype), { code: 'SMUGGLED_ARBITRARY_CODE' });
+      const h1Client = createQrDecodeClient({
+        makeWorker: () => ({
+          addEventListener() {},
+          removeEventListener() {},
+          postMessage() { throw forgedErr; },
+          terminate() { h1Term++; },
+        }),
+        schedule: () => 99,
+        clear() { h1Clear++; },
+      });
+      const r6 = await h1Client.decode({ width: 1, height: 1, pixels: h1Pixels });
+      h1Client.dispose();
+      // Subsequent decode must NOT be wedged as BUSY (counter advanced across r3/r4/r5 -> id 9)
+      const pending3 = client.decode({ width: 1, height: 1, pixels: new Uint8ClampedArray(4) });
+      listeners.get('message')({ data: { id: 9, ok: true, text: 'recovered' } });
+      const r7 = await pending3;
+      return { r1, r2, r3, r4, r5, r6, r7, h1Term, h1Clear };
     } finally {
       for (let i = saved.length - 1; i >= 0; i--) {
         const entry = saved[i];
@@ -198,7 +238,15 @@ test('createQrDecodeClient defeats reply accessor/hidden-key/Symbol/prototype-ta
   assert.equal(res.r1.code, 'DECODER_PROTOCOL');
   assert.equal(res.r2.ok, true);
   assert.equal(res.r2.value, 'hello');
-  assert.ok(terminated >= 5);
+  assert.equal(res.r3.code, 'INVALID_INPUT');
+  assert.equal(res.r4.code, 'INVALID_INPUT');
+  assert.equal(res.r5.code, 'IMAGE_TOO_LARGE');
+  assert.equal(res.r6.code, 'UNAVAILABLE');
+  assert.equal(res.h1Term, 1);
+  assert.equal(res.h1Clear, 1);
+  assert.equal(res.r7.ok, true);
+  assert.equal(res.r7.value, 'recovered');
+  assert.ok(terminated >= 6);
   client.dispose();
 
   // 4. Non-object return from makeWorker and non-function schedule must fail cleanly as UNAVAILABLE without wedging admission
@@ -212,7 +260,21 @@ test('createQrDecodeClient defeats reply accessor/hidden-key/Symbol/prototype-ta
   assert.equal(badSchedWorkerCalls, 0);
   badSched.dispose();
 
-  // 5. Cancellation triggered inside worker.addEventListener getter must terminate worker without registering or posting
+  // 5. M2: options.schedule and options.clear must be invoked with this === undefined (matching native browser setTimeout/clearTimeout)
+  let scheduleThis = 'unset', clearThis = 'unset';
+  const thisCheckClient = createQrDecodeClient({
+    makeWorker: () => worker,
+    schedule(cb, ms) { scheduleThis = this; return setTimeout(cb, ms); },
+    clear(id) { clearThis = this; clearTimeout(id); },
+  });
+  const thisPending = thisCheckClient.decode({ width: 1, height: 1, pixels: new Uint8ClampedArray(4) });
+  listeners.get('message')({ data: { id: 1, ok: true, text: 'unbound-ok' } });
+  assert.equal((await thisPending).value, 'unbound-ok');
+  assert.equal(scheduleThis, undefined);
+  assert.equal(clearThis, undefined);
+  thisCheckClient.dispose();
+
+  // 6. Cancellation triggered inside worker.addEventListener getter must terminate worker without registering or posting
   let addedAfterCancel = 0, postedAfterCancel = 0, termOnCancel = 0;
   let cancelClient;
   cancelClient = createQrDecodeClient({
@@ -229,6 +291,22 @@ test('createQrDecodeClient defeats reply accessor/hidden-key/Symbol/prototype-ta
   assert.equal(termOnCancel, 1);
   cancelClient.dispose();
 
+  // 7. L1: Cancellation triggered inside worker.terminate getter must read the getter only once and still terminate once
+  let getTermCount = 0, termInvoked = 0;
+  let termGetterClient;
+  termGetterClient = createQrDecodeClient({
+    makeWorker: () => ({
+      get terminate() { getTermCount++; termGetterClient.cancel(); return () => { termInvoked++; }; },
+      addEventListener() {},
+      removeEventListener() {},
+      postMessage() {},
+    }),
+  });
+  assert.equal((await termGetterClient.decode({ width: 1, height: 1, pixels: new Uint8ClampedArray(4) })).code, 'CANCELLED');
+  assert.equal(getTermCount, 1);
+  assert.equal(termInvoked, 1);
+  termGetterClient.dispose();
+
   const healthyClient = createQrDecodeClient({ makeWorker: () => worker, schedule: () => 1, clear() {} });
   const healthy = healthyClient.decode({ width: 1, height: 1, pixels: new Uint8ClampedArray(4) });
   listeners.get('message')({ data: { id: 1, ok: true, text: null } });
@@ -244,9 +322,10 @@ test('createPrivacyPolicyController defeats Object.prototype.value smuggling, -0
     let mode = 'ordinary';
     let gen = 0;
     let nextReply = null;
+    let subscribeCalls = 0, scopeCalls = 0;
     const port = {
-      selectionScope: () => scopeVal,
-      subscribe(cb) { listeners.add(cb); return () => listeners.delete(cb); },
+      selectionScope: () => { scopeCalls++; return scopeVal; },
+      subscribe(cb) { subscribeCalls++; listeners.add(cb); return () => listeners.delete(cb); },
       async getTransportSelection() {
         if (nextReply) { const r = nextReply; nextReply = null; return r; }
         return { ok: true, value: { version: 1, mode, brokerGeneration: gen, brokeredChannels: [] } };
@@ -257,43 +336,68 @@ test('createPrivacyPolicyController defeats Object.prototype.value smuggling, -0
         return { ok: true, value: { version: 1, mode, brokerGeneration: gen, brokeredChannels: [] } };
       },
     };
-    return { port, setNextReply: r => { nextReply = r; }, setScope: s => { scopeVal = s; } };
+    return {
+      port,
+      setNextReply: r => { nextReply = r; },
+      setScope: s => { scopeVal = s; },
+      get subscribeCalls() { return subscribeCalls; },
+      get scopeCalls() { return scopeCalls; },
+    };
   };
 
-  // 1. expectedScope = -0 must NEVER match observed scope 0
-  const negZero = makePort(0);
-  const negZeroCtrl = createPrivacyPolicyController(negZero.port, -0);
-  const offNeg = negZeroCtrl.activate();
-  await tick();
-  assert.equal(negZeroCtrl.getSnapshot().phase, 'unavailable');
-  assert.equal(negZeroCtrl.getSnapshot().error, 'LOCKED');
-  offNeg();
+  // 1. L2: Invalid expectedScope (-0, NaN, -1) must short-circuit with LOCKED without subscribing or reading selectionScope
+  for (const badScope of [-0, Number.NaN, -1, 1.5]) {
+    const negZero = makePort(0);
+    const negZeroCtrl = createPrivacyPolicyController(negZero.port, badScope);
+    const offNeg = negZeroCtrl.activate();
+    await tick();
+    assert.equal(negZeroCtrl.getSnapshot().phase, 'unavailable');
+    assert.equal(negZeroCtrl.getSnapshot().error, 'LOCKED');
+    assert.equal(negZero.subscribeCalls, 0);
+    assert.equal(negZero.scopeCalls, 0);
+    offNeg();
+  }
 
-  // 2. Object.prototype.value smuggling must NOT accept accessor descriptors on reply.ok / reply.value / reply.error.code
+  // 2. H2: Object.prototype.value smuggling must NOT accept accessors on outer reply OR inner selection.mode/brokeredChannels
   let getterHits = 0;
-  const smuggle = makePort(1);
+  const smuggleOuter = makePort(1);
   const accessorReply = { ok: true };
   Object.defineProperty(accessorReply, 'value', {
     enumerable: true,
     configurable: true,
     get() { getterHits++; return { version: 1, mode: 'strict', brokerGeneration: 0, brokeredChannels: [] }; },
   });
-  smuggle.setNextReply(accessorReply);
-  const smuggleCtrl = createPrivacyPolicyController(smuggle.port, 1);
+  smuggleOuter.setNextReply(accessorReply);
+
+  const smuggleInner = makePort(1);
+  const innerModeAccessor = { version: 1, brokerGeneration: 0, brokeredChannels: [] };
+  Object.defineProperty(innerModeAccessor, 'mode', {
+    enumerable: true,
+    configurable: true,
+    get() { getterHits++; return 'strict'; },
+  });
+  smuggleInner.setNextReply({ ok: true, value: innerModeAccessor });
+
+  const outerCtrl = createPrivacyPolicyController(smuggleOuter.port, 1);
+  const innerCtrl = createPrivacyPolicyController(smuggleInner.port, 1);
   const savedVal = Object.getOwnPropertyDescriptor(Object.prototype, 'value');
-  Object.defineProperty(Object.prototype, 'value', { value: { version: 1, mode: 'ordinary', brokerGeneration: 0, brokeredChannels: [] }, configurable: true, writable: true });
-  let offSmuggle;
+  Object.defineProperty(Object.prototype, 'value', { value: 'ordinary', configurable: true, writable: true });
+  let offOuter, offInner;
   try {
-    offSmuggle = smuggleCtrl.activate();
+    offOuter = outerCtrl.activate();
+    offInner = innerCtrl.activate();
     await tick();
   } finally {
     if (savedVal) Object.defineProperty(Object.prototype, 'value', savedVal);
     else delete Object.prototype.value;
   }
-  assert.equal(smuggleCtrl.getSnapshot().phase, 'error');
-  assert.equal(smuggleCtrl.getSnapshot().error, 'PROTOCOL_ERROR');
+  assert.equal(outerCtrl.getSnapshot().phase, 'error');
+  assert.equal(outerCtrl.getSnapshot().error, 'PROTOCOL_ERROR');
+  assert.equal(innerCtrl.getSnapshot().phase, 'error');
+  assert.equal(innerCtrl.getSnapshot().error, 'PROTOCOL_ERROR');
   assert.equal(getterHits, 0);
-  offSmuggle();
+  offOuter();
+  offInner();
 
   // 3. Extra unknown keys, Symbol keys, or non-string error.messageKey on transport reply must be refused as PROTOCOL_ERROR
   const extraKey = makePort(1);
@@ -320,8 +424,7 @@ test('createPrivacyPolicyController defeats Object.prototype.value smuggling, -0
   assert.equal(badPortCtrl.getSnapshot().error, 'LOCKED');
   offBadPort();
 
-  // 4. Post-construction port method swapping cannot hijack an active controller,
-  //    and tampered Set/Array/Object.freeze/queueMicrotask/String.toLowerCase/Promise.resolve cannot break controller operations
+  // 4. H2: Full simultaneous intrinsic poisoning across activate(), refresh(), channel validation, choose(), apply(), and observer catch-up
   const ctrlUrl = JSON.stringify(new URL('../src/privacy/policy-controller.ts', import.meta.url).href);
   const script = `
     const { createPrivacyPolicyController } = await import(${ctrlUrl});
@@ -330,10 +433,15 @@ test('createPrivacyPolicyController defeats Object.prototype.value smuggling, -0
     const listeners = new Set();
     let mode = 'strict';
     let gen = 0;
+    let evilNext = false;
     const port = {
       selectionScope: () => 1,
       subscribe(cb) { origSetAdd.call(listeners, cb); return () => origSetDelete.call(listeners, cb); },
       async getTransportSelection() {
+        if (evilNext) {
+          evilNext = false;
+          return { ok: true, value: { version: 1, mode, brokerGeneration: gen, brokeredChannels: ['evil_channel'] } };
+        }
         return { ok: true, value: { version: 1, mode, brokerGeneration: gen, brokeredChannels: ['relay', 'rpc'] } };
       },
       async selectTransportMode(input) {
@@ -351,12 +459,20 @@ test('createPrivacyPolicyController defeats Object.prototype.value smuggling, -0
 
     let hits = 0;
     const boom = () => { hits++; throw new Error('tampered'); };
-    // First poison intrinsics NOT used by origin/main's unmerged transport-selection.ts during activation
     Object.defineProperty(Set.prototype, Symbol.iterator, { value: boom, configurable: true, writable: true });
+    Object.defineProperty(Set.prototype, 'add', { value: boom, configurable: true, writable: true });
+    Object.defineProperty(Set.prototype, 'has', { value: boom, configurable: true, writable: true });
     Object.defineProperty(Set.prototype, 'delete', { value: boom, configurable: true, writable: true });
     Object.defineProperty(Set.prototype, 'clear', { value: boom, configurable: true, writable: true });
     Object.defineProperty(Set.prototype, 'forEach', { value: boom, configurable: true, writable: true });
+    Object.defineProperty(Array.prototype, Symbol.iterator, { value: boom, configurable: true, writable: true });
+    Object.defineProperty(Array.prototype, 'some', { value: boom, configurable: true, writable: true });
+    Object.defineProperty(Array.prototype, 'includes', { value: () => true, configurable: true, writable: true });
+    Object.defineProperty(Array.prototype, 'filter', { value: function () { return this; }, configurable: true, writable: true });
     Object.defineProperty(Array.prototype, 'join', { value: boom, configurable: true, writable: true });
+    Object.defineProperty(Object, 'freeze', { value: boom, configurable: true, writable: true });
+    Object.defineProperty(Number, 'isSafeInteger', { value: () => false, configurable: true, writable: true });
+    Object.defineProperty(Object, 'is', { value: () => false, configurable: true, writable: true });
     Object.defineProperty(globalThis, 'queueMicrotask', { value: boom, configurable: true, writable: true });
     Object.defineProperty(String.prototype, 'toLowerCase', { value: boom, configurable: true, writable: true });
     Object.defineProperty(Promise, 'resolve', { value: boom, configurable: true, writable: true });
@@ -366,24 +482,30 @@ test('createPrivacyPolicyController defeats Object.prototype.value smuggling, -0
     const stop = ctrl.activate();
     await new Promise(r => setImmediate(r));
     if (ctrl.getSnapshot().phase !== 'ready') throw new Error('not ready: ' + ctrl.getSnapshot().phase);
-    if (ctrl.getSnapshot().selection.brokeredChannels.length !== 2) throw new Error('channels missing');
+    const chans = ctrl.getSnapshot().selection.brokeredChannels;
+    if (chans.length !== 2 || chans[0] !== 'rpc' || chans[1] !== 'relay') throw new Error('channels wrong order');
 
-    // Now also poison Set.{add,has}, Array[Symbol.iterator], and Object.freeze for controller-only operations
-    Object.defineProperty(Set.prototype, 'add', { value: boom, configurable: true, writable: true });
-    Object.defineProperty(Set.prototype, 'has', { value: boom, configurable: true, writable: true });
-    Object.defineProperty(Array.prototype, Symbol.iterator, { value: boom, configurable: true, writable: true });
-    Object.defineProperty(Object, 'freeze', { value: boom, configurable: true, writable: true });
-
-    let mutatorRan = 0;
-    const unsub2 = ctrl.subscribe(() => {
-      if (mutatorRan++ === 0) ctrl.acknowledgeOrdinary(false);
-    });
+    // Unacknowledged strict -> ordinary relaxation fails closed with pre-frozen INVALID_INPUT
     ctrl.choose('ordinary');
-    // Unacknowledged strict -> ordinary relaxation must fail closed with pre-frozen INVALID_INPUT via captured Promise.resolve
     const refused = await ctrl.apply();
     if (refused.ok !== false || refused.error.code !== 'INVALID_INPUT') throw new Error('expected INVALID_INPUT');
+
+    // Acknowledged strict -> ordinary relaxation with observer catch-up succeeds end-to-end under simultaneous poisoning
+    let mutatorRan = 0;
+    const unsub2 = ctrl.subscribe(() => {
+      if (mutatorRan++ === 0) ctrl.acknowledgeOrdinary(true);
+    });
+    ctrl.choose('ordinary');
     await new Promise(r => setImmediate(r));
-    if (observedCount < 2 || mutatorRan !== 1) throw new Error('observer catch-up failed: ' + observedCount + ',' + mutatorRan);
+    if (observedCount < 2 || mutatorRan !== 1) throw new Error('observer catch-up failed');
+    const applied = await ctrl.apply();
+    if (!applied.ok || applied.value.mode !== 'ordinary' || applied.value.brokerGeneration !== 1) throw new Error('apply failed');
+
+    // Evil channel must still be refused even when Array.prototype.{includes,filter} are poisoned
+    evilNext = true;
+    const evilRes = await ctrl.refresh();
+    if (evilRes.ok !== false || evilRes.error.code !== 'PROTOCOL_ERROR') throw new Error('evil channel admitted');
+
     unsub1();
     unsub2();
     stop();

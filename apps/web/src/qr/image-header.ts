@@ -28,9 +28,11 @@ const TAG_acTL = (97 << 24) | (99 << 16) | (84 << 8) | 76;
 const TAG_fcTL = (102 << 24) | (99 << 16) | (84 << 8) | 76;
 const TAG_fdAT = (102 << 24) | (100 << 16) | (65 << 8) | 84;
 
+const MAX_PROTO_DEPTH = 32;
+
 function hasPrototypeInChain(value: object, targetProto: object): boolean {
   let cursor: object | null = objectGetPrototypeOf(value) as object | null;
-  while (cursor !== null) {
+  for (let depth = 0; cursor !== null && depth < MAX_PROTO_DEPTH; depth++) {
     if (cursor === targetProto) return true;
     cursor = objectGetPrototypeOf(cursor) as object | null;
   }
@@ -62,8 +64,9 @@ export function boundedDecodeDimensions(width: number, height: number): { readon
 export function inspectQrImage(bytes: Uint8Array): QrImageHeader {
   let length: number;
   try {
-    if (typeof bytes !== 'object' || bytes === null || !hasPrototypeInChain(bytes, uint8ArrayPrototype) ||
-        !arrayBufferIsView(bytes) || reflectApply(typedArrayTagGet, bytes, []) !== 'Uint8Array') {
+    if (typeof bytes !== 'object' || bytes === null || !arrayBufferIsView(bytes) ||
+        reflectApply(typedArrayTagGet, bytes, []) !== 'Uint8Array' ||
+        !hasPrototypeInChain(bytes, uint8ArrayPrototype)) {
       refuse('IMAGE_FORMAT');
     }
     length = reflectApply(typedArrayByteLengthGet, bytes, []) as number;

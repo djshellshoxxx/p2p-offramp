@@ -1,7 +1,7 @@
 /** Document-side selection lifecycle. The only authority is the same Worker's purpose-specific scalar commands. */
 import {
-  MAX_TRANSPORT_SELECTION_GENERATION, parseRuntimeTransportSelection, parseRuntimeSelectTransportMode, runtimeFailure,
-  type RuntimeTransportSelection, type RuntimeSelectTransportMode, type RuntimeResult, type RuntimeErrorCode, type TransportMode,
+  MAX_TRANSPORT_SELECTION_GENERATION, runtimeFailure,
+  type AppTransportChannel, type RuntimeTransportSelection, type RuntimeSelectTransportMode, type RuntimeResult, type RuntimeErrorCode, type TransportMode,
 } from '../../../../packages/schemas/index.ts';
 
 export interface TransportPolicyPort {
@@ -34,6 +34,7 @@ const NativeRangeError = RangeError;
 const NativePromise = Promise;
 const NativeSet = Set;
 const objectCreate = Object.create;
+const objectDefineProperty = Object.defineProperty;
 const objectFreeze = Object.freeze;
 const objectGetPrototypeOf = Object.getPrototypeOf;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -41,6 +42,7 @@ const objectHasOwn = Object.hasOwn;
 const objectIs = Object.is;
 const objectPrototype = Object.prototype;
 const arrayIsArray = Array.isArray;
+const arrayPrototype = Array.prototype;
 const reflectApply = Reflect.apply;
 const reflectOwnKeys = Reflect.ownKeys;
 const numberIsSafeInteger = Number.isSafeInteger;
@@ -52,6 +54,9 @@ const setClear = NativeSet.prototype.clear;
 const setForEach = NativeSet.prototype.forEach;
 const setSizeGet = objectGetOwnPropertyDescriptor(NativeSet.prototype, 'size')!.get!;
 const nativeQueueMicrotask = queueMicrotask;
+
+const CANONICAL_CHANNELS: readonly AppTransportChannel[] = objectFreeze(['rpc', 'relay', 'map', 'proof', 'update'] as const);
+const CHANNEL_INDEX_KEYS: readonly string[] = objectFreeze(['0', '1', '2', '3', '4'] as const);
 
 const FIXED_FAILURES: Record<RuntimeErrorCode, RuntimeResult<RuntimeTransportSelection>> = (() => {
   const table = objectCreate(null) as Record<RuntimeErrorCode, RuntimeResult<RuntimeTransportSelection>>;
@@ -81,11 +86,84 @@ function isPlainRecord(input: unknown): input is Record<string, unknown> {
   return proto === objectPrototype || proto === null;
 }
 
+function defineDataElement(target: unknown[], index: number, value: unknown): void {
+  const desc = objectCreate(null) as PropertyDescriptor;
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  objectDefineProperty(target, index, desc);
+}
+
 function data(input: unknown, key: string): unknown {
   if (typeof input !== 'object' || input === null) throw new NativeError();
   const descriptor = objectGetOwnPropertyDescriptor(input, key);
   if (!descriptor || !objectHasOwn(descriptor, 'value')) throw new NativeError();
   return descriptor.value;
+}
+
+function isValidGeneration(input: unknown): input is number {
+  return typeof input === 'number' && numberIsSafeInteger(input) && !objectIs(input, -0) &&
+    input >= 0 && input <= MAX_TRANSPORT_SELECTION_GENERATION;
+}
+
+function isValidMode(input: unknown): input is TransportMode {
+  return input === 'ordinary' || input === 'strict';
+}
+
+function isAllowedChannel(input: unknown): input is AppTransportChannel {
+  return input === 'rpc' || input === 'relay' || input === 'map' || input === 'proof' || input === 'update';
+}
+
+function parseBrokeredChannels(input: unknown): readonly AppTransportChannel[] {
+  if (!arrayIsArray(input) || objectGetPrototypeOf(input) !== arrayPrototype) throw new NativeError();
+  const lenDesc = objectGetOwnPropertyDescriptor(input, 'length');
+  if (!lenDesc || !objectHasOwn(lenDesc, 'value')) throw new NativeError();
+  const length: unknown = lenDesc.value;
+  if (typeof length !== 'number' || !numberIsSafeInteger(length) || objectIs(length, -0) ||
+      length < 0 || length > CANONICAL_CHANNELS.length) {
+    throw new NativeError();
+  }
+  if (reflectOwnKeys(input).length !== length + 1) throw new NativeError();
+  const seen = objectCreate(null) as Record<string, boolean>;
+  for (let i = 0; i < length; i++) {
+    const desc = objectGetOwnPropertyDescriptor(input, CHANNEL_INDEX_KEYS[i]!);
+    if (!desc || !objectHasOwn(desc, 'value')) throw new NativeError();
+    const channel: unknown = desc.value;
+    if (!isAllowedChannel(channel) || seen[channel] === true) throw new NativeError();
+    seen[channel] = true;
+  }
+  const ordered: AppTransportChannel[] = [];
+  let outLen = 0;
+  for (let i = 0; i < CANONICAL_CHANNELS.length; i++) {
+    const candidate = CANONICAL_CHANNELS[i]!;
+    if (seen[candidate] === true) defineDataElement(ordered, outLen++, candidate);
+  }
+  return objectFreeze(ordered);
+}
+
+function parseSelection(input: unknown): RuntimeTransportSelection {
+  if (!isPlainRecord(input)) throw new NativeError();
+  const keys = reflectOwnKeys(input);
+  if (keys.length !== 4) throw new NativeError();
+  const version = data(input, 'version');
+  const mode = data(input, 'mode');
+  const brokerGeneration = data(input, 'brokerGeneration');
+  const brokeredChannels = data(input, 'brokeredChannels');
+  if (version !== 1 || !isValidMode(mode) || !isValidGeneration(brokerGeneration)) throw new NativeError();
+  return objectFreeze({
+    version: 1,
+    mode,
+    brokerGeneration,
+    brokeredChannels: parseBrokeredChannels(brokeredChannels),
+  });
+}
+
+function buildSelectTransportMode(mode: unknown, expectedBrokerGeneration: unknown, ordinaryConsent: unknown): RuntimeSelectTransportMode {
+  if (!isValidMode(mode) || !isValidGeneration(expectedBrokerGeneration) || typeof ordinaryConsent !== 'boolean') {
+    throw new NativeError();
+  }
+  return objectFreeze({ mode, expectedBrokerGeneration, ordinaryConsent });
 }
 
 function joinChannels(channels: readonly string[]): string {
@@ -102,7 +180,7 @@ function result(input: unknown): RuntimeResult<RuntimeTransportSelection> {
   const keys = reflectOwnKeys(input);
   if (keys.length !== 2) throw new NativeError();
   const ok = data(input, 'ok');
-  if (ok === true) return objectFreeze({ ok: true, value: parseRuntimeTransportSelection(data(input, 'value')) });
+  if (ok === true) return objectFreeze({ ok: true, value: parseSelection(data(input, 'value')) });
   if (ok !== false) throw new NativeError();
   const errObj = data(input, 'error');
   if (!isPlainRecord(errObj)) throw new NativeError();
@@ -148,9 +226,7 @@ function bindPort(port: TransportPolicyPort | null): { readonly bound: BoundPoli
 
 export function createPrivacyPolicyController(port: TransportPolicyPort | null, expectedScope?: number): PrivacyPolicyController {
   const { bound: boundPort, invalid: portInvalid } = bindPort(port);
-  const validExpectedScope = expectedScope === undefined ||
-    (typeof expectedScope === 'number' && numberIsSafeInteger(expectedScope) && !objectIs(expectedScope, -0) &&
-      expectedScope >= 0 && expectedScope <= MAX_TRANSPORT_SELECTION_GENERATION);
+  const validExpectedScope = expectedScope === undefined || isValidGeneration(expectedScope);
   let state = initial(), active = false, ready = false, lease = 0, revision = 0, scope: number | undefined;
   let checking = false, queued = false, notifying = false, wanted = false, readQueued = false;
   let notificationDirty = false, activeObserver: (() => void) | undefined;
@@ -205,6 +281,7 @@ export function createPrivacyPolicyController(port: TransportPolicyPort | null, 
   };
   const currentScope = (): boolean => {
     if (!active || !ready || !boundPort || checking) return false;
+    if (!validExpectedScope) { unavailable('LOCKED'); return false; }
     const mine = lease, version = revision;
     checking = true;
     let observed: number;
@@ -212,8 +289,8 @@ export function createPrivacyPolicyController(port: TransportPolicyPort | null, 
     catch { unavailable('PROTOCOL_ERROR'); return false; }
     finally { checking = false; }
     if (!active || !ready || lease !== mine || revision !== version) return false;
-    if (typeof observed !== 'number' || !numberIsSafeInteger(observed) || objectIs(observed, -0) || observed < 0 || observed > MAX_TRANSPORT_SELECTION_GENERATION) { unavailable('PROTOCOL_ERROR'); return false; }
-    if (!validExpectedScope || (expectedScope !== undefined && observed !== expectedScope)) { unavailable('LOCKED'); return false; }
+    if (!isValidGeneration(observed)) { unavailable('PROTOCOL_ERROR'); return false; }
+    if (expectedScope !== undefined && observed !== expectedScope) { unavailable('LOCKED'); return false; }
     if (scope !== undefined && scope !== observed) { scope = observed; changed(); return false; }
     scope = observed; return true;
   };
@@ -269,7 +346,7 @@ export function createPrivacyPolicyController(port: TransportPolicyPort | null, 
         const close = off; off = undefined; publish('unavailable');
         try { close?.(); } catch { /* A released owner cannot publish again. */ }
       };
-      if (portInvalid) {
+      if (portInvalid || (boundPort !== null && !validExpectedScope)) {
         unavailable('LOCKED');
       } else if (boundPort) {
         try {
@@ -297,7 +374,7 @@ export function createPrivacyPolicyController(port: TransportPolicyPort | null, 
       if (state.selection.mode === 'strict' && state.proposedMode === 'ordinary' && !state.ordinaryConsent) return resolvedFailure('INVALID_INPUT');
       let input: RuntimeSelectTransportMode;
       try {
-        input = parseRuntimeSelectTransportMode({ mode: state.proposedMode, expectedBrokerGeneration: state.selection.brokerGeneration, ordinaryConsent: state.ordinaryConsent });
+        input = buildSelectTransportMode(state.proposedMode, state.selection.brokerGeneration, state.ordinaryConsent);
       } catch {
         return resolvedFailure('PROTOCOL_ERROR');
       }
