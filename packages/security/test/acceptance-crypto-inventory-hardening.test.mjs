@@ -201,7 +201,8 @@ test('acceptance-gates: defeats sparse+extra, hidingProxy O(N) DoS, Object.proto
   const origSpecies = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
   const origThen = Promise.prototype.then;
   const origCtor = Promise.prototype.constructor;
-  for (const mode of ['species', 'then', 'constructor', 'species+then']) {
+  for (const mode of ['species', 'then', 'constructor', 'species+then', 'constructor+then', 'constructor-getter']) {
+    let ctorGetterHits = 0;
     try {
       if (mode === 'species' || mode === 'species+then') {
         Object.defineProperty(Promise, Symbol.species, {
@@ -209,13 +210,19 @@ test('acceptance-gates: defeats sparse+extra, hidingProxy O(N) DoS, Object.proto
           get: () => class ForgedPromise { constructor() { return NativePromise.resolve(true); } },
         });
       }
-      if (mode === 'then' || mode === 'species+then') {
+      if (mode === 'then' || mode === 'species+then' || mode === 'constructor+then') {
         Promise.prototype.then = function (onFulfilled) {
           return NativePromise.resolve(typeof onFulfilled === 'function' ? onFulfilled(true) : true);
         };
       }
-      if (mode === 'constructor') {
+      if (mode === 'constructor' || mode === 'constructor+then') {
         Promise.prototype.constructor = function () {};
+      }
+      if (mode === 'constructor-getter') {
+        Object.defineProperty(Promise.prototype, 'constructor', {
+          configurable: true,
+          get() { ctorGetterHits++; return NativePromise; },
+        });
       }
       const ac = new AbortController();
       const syncNoSig = await evaluateGate([r], c, { nowSeconds: () => 200, verifyReview: () => false });
@@ -226,11 +233,16 @@ test('acceptance-gates: defeats sparse+extra, hidingProxy O(N) DoS, Object.proto
         assert.equal(res.ok, true, `${mode}/${label}: ok`);
         assert.equal(res.value.decision, 'pending', `${mode}/${label}: verifyReview=false must NEVER forge passed`);
       }
+      if (mode === 'constructor-getter') {
+        assert.equal(ctorGetterHits, 0, 'Promise.prototype.constructor getter must not be invoked');
+      }
     } finally {
       if (origSpecies) Object.defineProperty(Promise, Symbol.species, origSpecies);
       else delete Promise[Symbol.species];
       Promise.prototype.then = origThen;
-      Promise.prototype.constructor = origCtor;
+      Object.defineProperty(Promise.prototype, 'constructor', {
+        value: origCtor, writable: true, enumerable: false, configurable: true,
+      });
     }
   }
 
@@ -485,6 +497,53 @@ test('crypto-inventory: defeats bytes Proxy/Int8Array/detached/OOB RAB/SAB, spar
   const res1024 = await verifyCryptoInventory(f1024.inventory, f1024.lock, f1024.enabled, f1024.files);
   assert.equal(res1024.releaseEligible, true, 'valid lockfile with package named "1024" must remain accepted');
   assert.deepEqual(res1024.findings, []);
+
+  // Round 2 Finding #2: Combined Promise.prototype.constructor + Promise.prototype.then pollution MUST NOT
+  // forge SHA-256 verification on a tampered vector file to produce releaseEligible: true, and a
+  // getter-only Promise.prototype.constructor must produce 0 getter hits!
+  const tamperedFix = makeInventoryFixture('release-enabled');
+  const expectedDigestBuf = createHash('sha256').update(tamperedFix.files[0].bytes).digest();
+  const forgedArrayBuffer = expectedDigestBuf.buffer.slice(
+    expectedDigestBuf.byteOffset, expectedDigestBuf.byteOffset + expectedDigestBuf.byteLength,
+  );
+  tamperedFix.files[0].bytes = enc('TAMPERED VECTOR CONTENT!!\n');
+  const NativePromise = Promise;
+  const origThen = Promise.prototype.then;
+  const origCtor = Promise.prototype.constructor;
+  try {
+    let thenCalls = 0;
+    Promise.prototype.constructor = function () {};
+    Promise.prototype.then = function (onFulfilled, onRejected) {
+      if (thenCalls++ === 0) {
+        return NativePromise.resolve(typeof onFulfilled === 'function' ? onFulfilled(forgedArrayBuffer) : forgedArrayBuffer);
+      }
+      return origThen.call(this, onFulfilled, onRejected);
+    };
+    const forgeRes = await verifyCryptoInventory(
+      tamperedFix.inventory, tamperedFix.lock, tamperedFix.enabled, tamperedFix.files,
+    );
+    assert.equal(forgeRes.releaseEligible, false, 'constructor+then poison MUST NOT forge SHA-256 on tampered vector');
+    assert.equal(forgeRes.findings[0].code, 'UNSUPPORTED_RUNTIME');
+    assert.equal(thenCalls, 0, 'verifyCryptoInventory must not invoke Promise.prototype.then under constructor tamper');
+
+    Promise.prototype.then = origThen;
+    let ctorHits = 0;
+    Object.defineProperty(Promise.prototype, 'constructor', {
+      configurable: true,
+      get() { ctorHits++; return NativePromise; },
+    });
+    const getterRes = await verifyCryptoInventory(
+      tamperedFix.inventory, tamperedFix.lock, tamperedFix.enabled, tamperedFix.files,
+    );
+    assert.equal(getterRes.releaseEligible, false);
+    assert.equal(getterRes.findings[0].code, 'UNSUPPORTED_RUNTIME');
+    assert.equal(ctorHits, 0, 'verifyCryptoInventory must not invoke Promise.prototype.constructor getter');
+  } finally {
+    Promise.prototype.then = origThen;
+    Object.defineProperty(Promise.prototype, 'constructor', {
+      value: origCtor, writable: true, enumerable: false, configurable: true,
+    });
+  }
 
   assert.ok(Object.isFrozen(INVENTORY_LIMITS));
 });

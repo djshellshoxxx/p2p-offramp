@@ -2,11 +2,13 @@
  * The explicitly supplied implementation graph cannot discover all crypto imports.
  */
 const NativeArray = Array;
+const NativePromise = Promise;
 const NativeUint8Array = Uint8Array;
 const NativeURL = URL;
 const NativeWeakMap = WeakMap;
 const arrayIsArray = Array.isArray;
 const arrayProto = Array.prototype;
+const promiseProto = NativePromise.prototype;
 const u8Proto = NativeUint8Array.prototype;
 const arrayBufferByteLengthGet = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')!.get!;
 const jsonParse = JSON.parse;
@@ -539,19 +541,48 @@ function bytesToHex(rawBytes: Uint8Array): string {
   return out;
 }
 
-async function sha256(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
-  try {
-    const subtle = globalThis.crypto?.subtle;
-    if (!subtle || typeof subtle.digest !== 'function') return reject('UNSUPPORTED_RUNTIME');
-    const len = reflectApply(typedArrayByteLengthGet, bytes, []) as number;
-    const copy = new NativeUint8Array(len);
-    reflectApply(typedArraySet, copy, [bytes]);
-    const digest: unknown = await subtle.digest('SHA-256', copy);
-    if (!isGenuineArrayBuffer(digest)) return reject('UNSUPPORTED_RUNTIME');
-    const dLen = reflectApply(arrayBufferByteLengthGet, digest, []) as number;
-    if (dLen !== 32) return reject('UNSUPPORTED_RUNTIME');
-    return bytesToHex(new NativeUint8Array(digest));
-  } catch { return reject('UNSUPPORTED_RUNTIME'); }
+function pinPromiseCtor<T>(p: Promise<T>): Promise<T> {
+  const d = objectCreate(null) as PropertyDescriptor;
+  d.value = NativePromise;
+  d.writable = false;
+  d.enumerable = false;
+  d.configurable = false;
+  try { objectDefineProperty(p, 'constructor', d); } catch { /* ignore */ }
+  return p;
+}
+
+function isSafeNativePromise(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || objectGetPrototypeOf(value) !== promiseProto) return false;
+  if (objectGetOwnPropertyDescriptor(value, 'then') !== undefined) return false;
+  const ownCtor = objectGetOwnPropertyDescriptor(value, 'constructor');
+  if (ownCtor !== undefined) {
+    return objectHasOwn(ownCtor, 'value') && ownCtor.value === NativePromise;
+  }
+  const protoCtor = objectGetOwnPropertyDescriptor(promiseProto, 'constructor');
+  return protoCtor !== undefined && objectHasOwn(protoCtor, 'value') && protoCtor.value === NativePromise;
+}
+
+function sha256(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  return pinPromiseCtor((async (): Promise<string> => {
+    try {
+      const protoCtor = objectGetOwnPropertyDescriptor(promiseProto, 'constructor');
+      if (protoCtor === undefined || !objectHasOwn(protoCtor, 'value') || protoCtor.value !== NativePromise) {
+        return reject('UNSUPPORTED_RUNTIME');
+      }
+      const subtle = globalThis.crypto?.subtle;
+      if (!subtle || typeof subtle.digest !== 'function') return reject('UNSUPPORTED_RUNTIME');
+      const len = reflectApply(typedArrayByteLengthGet, bytes, []) as number;
+      const copy = new NativeUint8Array(len);
+      reflectApply(typedArraySet, copy, [bytes]);
+      const digestPromise: unknown = subtle.digest('SHA-256', copy);
+      if (!isSafeNativePromise(digestPromise)) return reject('UNSUPPORTED_RUNTIME');
+      const digest: unknown = await digestPromise;
+      if (!isGenuineArrayBuffer(digest)) return reject('UNSUPPORTED_RUNTIME');
+      const dLen = reflectApply(arrayBufferByteLengthGet, digest, []) as number;
+      if (dLen !== 32) return reject('UNSUPPORTED_RUNTIME');
+      return bytesToHex(new NativeUint8Array(digest));
+    } catch { return reject('UNSUPPORTED_RUNTIME'); }
+  })());
 }
 
 /** Snapshot every own-data input, including bytes, before the first asynchronous digest. */
@@ -731,7 +762,16 @@ function cmpFinding(a: CryptoFinding, b: CryptoFinding): number {
   return 0;
 }
 
-export async function verifyCryptoInventory(
+export function verifyCryptoInventory(
+  inventory: unknown,
+  lockfile: unknown,
+  enabledCapabilities: unknown,
+  fixtureFiles: unknown,
+): Promise<CryptoInventoryReport> {
+  return pinPromiseCtor(verifyCryptoInventoryInner(inventory, lockfile, enabledCapabilities, fixtureFiles));
+}
+
+async function verifyCryptoInventoryInner(
   inventory: unknown,
   lockfile: unknown,
   enabledCapabilities: unknown,

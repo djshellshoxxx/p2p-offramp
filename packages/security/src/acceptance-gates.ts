@@ -7,6 +7,7 @@ const NativePromise = Promise;
 const NativeWeakMap = WeakMap;
 const arrayIsArray = Array.isArray;
 const arrayProto = Array.prototype;
+const promiseProto = NativePromise.prototype;
 const abortSignalAbortedGet = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
 const addListener = EventTarget.prototype.addEventListener;
 const removeListener = EventTarget.prototype.removeEventListener;
@@ -619,6 +620,17 @@ function pinPromiseCtor<T>(p: Promise<T>): Promise<T> {
   return p;
 }
 
+function isSafeNativePromise(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || objectGetPrototypeOf(value) !== promiseProto) return false;
+  if (objectGetOwnPropertyDescriptor(value, 'then') !== undefined) return false;
+  const ownCtor = objectGetOwnPropertyDescriptor(value, 'constructor');
+  if (ownCtor !== undefined) {
+    return objectHasOwn(ownCtor, 'value') && ownCtor.value === NativePromise;
+  }
+  const protoCtor = objectGetOwnPropertyDescriptor(promiseProto, 'constructor');
+  return protoCtor !== undefined && objectHasOwn(protoCtor, 'value') && protoCtor.value === NativePromise;
+}
+
 function runVerify(
   verify: NonNullable<AcceptanceOptions['verifyReview']>,
   r: GateRecord,
@@ -627,9 +639,8 @@ function runVerify(
   return pinPromiseCtor((async (): Promise<boolean> => {
     try {
       const raw: unknown = verify(r, c);
-      if ((typeof raw !== 'object' && typeof raw !== 'function') || raw === null) {
-        return raw === true;
-      }
+      if (typeof raw === 'boolean') return raw;
+      if (!isSafeNativePromise(raw)) return false;
       const resolved: unknown = await raw;
       return resolved === true;
     } catch {
@@ -720,10 +731,18 @@ function findingDedupKey(f: AcceptanceFinding): string {
 }
 
 /** Every input is detached before review callbacks run; foreign getters, toJSON and thrown values are never read. */
-export async function evaluateGate(
+export function evaluateGate(
   records: unknown,
   releaseCandidate: unknown,
   options: AcceptanceOptions = EMPTY_OPTIONS,
+): Promise<AcceptanceResult> {
+  return pinPromiseCtor(evaluateGateInner(records, releaseCandidate, options));
+}
+
+async function evaluateGateInner(
+  records: unknown,
+  releaseCandidate: unknown,
+  options: AcceptanceOptions,
 ): Promise<AcceptanceResult> {
   try {
     const budget = objectCreate(null) as Budget;
