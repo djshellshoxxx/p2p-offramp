@@ -13,9 +13,11 @@ import { fileURLToPath } from 'node:url';
 import { types } from 'node:util';
 import { createReleaseRegistry, verifyRelease } from '../../../packages/security/index.ts';
 import { parseRegistryBytes } from '../../../packages/schemas/index.ts';
-import { isPinnedReleaseKey, isSepoliaOnly, SEPOLIA_NETWORK, SEPOLIA_RELEASE_ASSETS, SEPOLIA_RELEASE_CHANNEL, SEPOLIA_RELEASE_KEY_ID } from '../src/testnet/sepolia-network.ts';
+import { SEPOLIA_NETWORK, SEPOLIA_RELEASE_ASSETS, SEPOLIA_RELEASE_CHANNEL, SEPOLIA_RELEASE_KEY_ID } from '../src/testnet/sepolia-network.ts';
 
+const NativeBigInt = BigInt;
 const NativeError = Error;
+const NativeNumber = Number;
 const NativePromise = Promise;
 const NativeUint8Array = Uint8Array;
 const promiseProto = Promise.prototype;
@@ -37,26 +39,46 @@ const stringStartsWith = Function.prototype.call.bind(String.prototype.startsWit
 const stringEndsWith = Function.prototype.call.bind(String.prototype.endsWith);
 const stringIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
 const stringSlice = Function.prototype.call.bind(String.prototype.slice);
+const stringCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
 const regExpExec = Function.prototype.call.bind(RegExp.prototype.exec);
 const bufferAlloc = Buffer.alloc.bind(Buffer);
 const bufferToString = Function.prototype.call.bind(Buffer.prototype.toString);
-const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const utf8Decode = utf8Decoder.decode.bind(utf8Decoder);
+const hashSync = cryptoHash;
+const fsCloseSync = closeSync;
+const fsFstatSync = fstatSync;
+const fsLstatSync = lstatSync;
+const fsOpenSync = openSync;
+const fsReadSync = readSync;
 const realpathNative = realpathSync.native;
+const pathResolve = resolve;
+const pathSep = sep;
 const FS_O_RDONLY = fsConstants.O_RDONLY;
 const FS_O_NOFOLLOW = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
 const FS_O_NONBLOCK = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
-const FS_S_IFMT = fsConstants.S_IFMT;
-const FS_S_IFREG = fsConstants.S_IFREG;
-const FS_S_IFDIR = fsConstants.S_IFDIR;
-const FS_S_IFLNK = fsConstants.S_IFLNK;
+const FS_S_IFMT_BIG = NativeBigInt(fsConstants.S_IFMT);
+const FS_S_IFREG_BIG = NativeBigInt(fsConstants.S_IFREG);
+const FS_S_IFDIR_BIG = NativeBigInt(fsConstants.S_IFDIR);
+const FS_S_IFLNK_BIG = NativeBigInt(fsConstants.S_IFLNK);
 const isProxy = types.isProxy;
 const isPromise = types.isPromise;
+const isUint8Array = types.isUint8Array;
+
+const BIGINT_STAT_OPTS = objectCreate(null);
+BIGINT_STAT_OPTS.bigint = true;
+BIGINT_STAT_OPTS.throwIfNoEntry = true;
+
+const BIGINT_STAT_OPT_OPTS = objectCreate(null);
+BIGINT_STAT_OPT_OPTS.bigint = true;
+BIGINT_STAT_OPT_OPTS.throwIfNoEntry = false;
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const HEX64_0X_RE = /^0x[0-9a-f]{64}$/;
-const MAX_TRUST_FILE_BYTES = 4_194_304;
-const CANONICAL_ABI_PATH = fileURLToPath(new URL('../../../contracts/evm/abi/BasicEscrow.json', import.meta.url));
+const CANONICAL_INT_RE = /^(?:0|[1-9][0-9]{0,15})$/;
+const MAX_TRUST_FILE_BYTES = 4_194_304n;
+const MAX_ACCEPTED_FILE_BYTES = 8_192n;
+const CANONICAL_REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 const SEPOLIA_ID = SEPOLIA_NETWORK.id;
 const SEPOLIA_CHAIN = SEPOLIA_NETWORK.chain;
 const SEPOLIA_CHAIN_ID = SEPOLIA_NETWORK.chainIdentity;
@@ -98,6 +120,10 @@ function ownData(obj, key) {
   return isDataDesc(desc) ? desc.value : undefined;
 }
 
+function hasObjectProtoThen() {
+  return objectGetOwnPropertyDescriptor(objectPrototype, 'then') !== undefined;
+}
+
 function shieldNonThenable(obj) {
   if (typeof obj !== 'object' || obj === null || isProxy(obj) || !objectIsExtensible(obj)) return obj;
   if (!objectGetOwnPropertyDescriptor(obj, 'then')) {
@@ -124,6 +150,39 @@ function pinPromiseCtor(p) {
     }
   }
   return p;
+}
+
+function isSafeNativePromise(value) {
+  if (!isPromise(value) || isProxy(value) || objectGetPrototypeOf(value) !== promiseProto) return false;
+  if (objectGetOwnPropertyDescriptor(value, 'then')) return false;
+  pinPromiseCtor(value);
+  const ownCtor = objectGetOwnPropertyDescriptor(value, 'constructor');
+  if (ownCtor) return isDataDesc(ownCtor) && ownCtor.value === NativePromise;
+  const protoCtor = objectGetOwnPropertyDescriptor(promiseProto, 'constructor');
+  return isDataDesc(protoCtor) && protoCtor.value === NativePromise;
+}
+
+function awaitTrustedNativePromise(invokeFn) {
+  return pinPromiseCtor((async () => {
+    if (hasObjectProtoThen()) return null;
+    let promise;
+    try {
+      promise = invokeFn();
+    } catch {
+      return null;
+    }
+    if (!isSafeNativePromise(promise)) return null;
+    let resolved;
+    try {
+      resolved = await promise;
+    } catch {
+      return null;
+    }
+    if (hasObjectProtoThen()) return null;
+    const out = objectCreate(null);
+    out.value = resolved;
+    return out;
+  })());
 }
 
 function splitLiteral(input, delimiter) {
@@ -156,59 +215,82 @@ function bytesEqual(a, lenA, b, lenB) {
 }
 
 function sha(bytes) {
-  return cryptoHash('sha256', bytes, 'hex');
+  return hashSync('sha256', bytes, 'hex');
 }
 
-function readFdExact(fd) {
-  const st = fstatSync(fd);
+function sameRegularStat(st, expectedDev, expectedIno, expectedSize) {
   const mode = ownData(st, 'mode');
+  const dev = ownData(st, 'dev');
+  const ino = ownData(st, 'ino');
   const size = ownData(st, 'size');
-  if (!numberIsSafeInteger(mode) || (mode & FS_S_IFMT) !== FS_S_IFREG) throw new NativeError('NOT_REGULAR_FILE');
-  if (!numberIsSafeInteger(size) || size < 0 || size > MAX_TRUST_FILE_BYTES) throw new NativeError('FILE_SIZE_INVALID');
-  const buf = pinByteLength(bufferAlloc(size), size);
-  let offset = 0;
-  while (offset < size) {
-    const n = readSync(fd, buf, offset, size - offset, null);
-    if (!numberIsSafeInteger(n) || n <= 0 || n > size - offset) throw new NativeError('SHORT_READ');
-    offset += n;
-  }
-  const eofProbe = pinByteLength(bufferAlloc(1), 1);
-  if (readSync(fd, eofProbe, 0, 1, null) !== 0) throw new NativeError('FILE_GREW');
-  const out = objectCreate(null);
-  out.buf = buf;
-  out.size = size;
-  return out;
+  return typeof mode === 'bigint' && (mode & FS_S_IFMT_BIG) === FS_S_IFREG_BIG &&
+    dev === expectedDev && ino === expectedIno && size === expectedSize;
 }
 
-function readTrustFileUnderRoot(realRoot, rootPrefix, relPath) {
+function readTrustFileUnderRoot(realRoot, rootPrefix, relPath, maxBytesBig, optional = false) {
   const parts = splitLiteral(relPath, '/');
   let cur = realRoot;
+  let leafStat = null;
   for (let i = 0; i < parts.length; i++) {
     const seg = parts[i];
     if (seg.length === 0 || seg === '.' || seg === '..') throw new NativeError('PATH_INVALID');
-    cur = resolve(cur, seg);
+    cur = pathResolve(cur, seg);
     if (!stringStartsWith(cur, rootPrefix)) throw new NativeError('PATH_ESCAPE');
-    const st = lstatSync(cur);
+    const isOptionalLeaf = optional && i === parts.length - 1;
+    let st;
+    try {
+      st = fsLstatSync(cur, isOptionalLeaf ? BIGINT_STAT_OPT_OPTS : BIGINT_STAT_OPTS);
+    } catch {
+      throw new NativeError('FILE_UNREADABLE');
+    }
+    if (isOptionalLeaf && st === undefined) return null;
     const mode = ownData(st, 'mode');
-    if (!numberIsSafeInteger(mode) || (mode & FS_S_IFMT) === FS_S_IFLNK) throw new NativeError('SYMLINK_REFUSED');
-    if (i < parts.length - 1 && (mode & FS_S_IFMT) !== FS_S_IFDIR) throw new NativeError('NOT_DIRECTORY');
+    if (typeof mode !== 'bigint' || (mode & FS_S_IFMT_BIG) === FS_S_IFLNK_BIG) throw new NativeError('SYMLINK_REFUSED');
+    if (i < parts.length - 1) {
+      if ((mode & FS_S_IFMT_BIG) !== FS_S_IFDIR_BIG) throw new NativeError('NOT_DIRECTORY');
+    } else {
+      if ((mode & FS_S_IFMT_BIG) !== FS_S_IFREG_BIG) throw new NativeError('NOT_REGULAR_FILE');
+      leafStat = st;
+    }
+  }
+  const leafDev = ownData(leafStat, 'dev');
+  const leafIno = ownData(leafStat, 'ino');
+  const leafSize = ownData(leafStat, 'size');
+  if (typeof leafDev !== 'bigint' || typeof leafIno !== 'bigint' ||
+      typeof leafSize !== 'bigint' || leafSize < 0n || leafSize > maxBytesBig) {
+    throw new NativeError('FILE_SIZE_INVALID');
   }
   if (realpathNative(cur) !== cur) throw new NativeError('SYMLINK_REFUSED');
-  const fd = openSync(cur, FS_O_RDONLY | FS_O_NOFOLLOW | FS_O_NONBLOCK);
+  const fd = fsOpenSync(cur, FS_O_RDONLY | FS_O_NOFOLLOW | FS_O_NONBLOCK);
   try {
-    return readFdExact(fd);
+    const preStat = fsFstatSync(fd, BIGINT_STAT_OPTS);
+    if (!sameRegularStat(preStat, leafDev, leafIno, leafSize)) throw new NativeError('FILE_CHANGED');
+    if (realpathNative(cur) !== cur) throw new NativeError('SYMLINK_REFUSED');
+    const numSize = NativeNumber(leafSize);
+    const buf = pinByteLength(bufferAlloc(numSize), numSize);
+    let offset = 0;
+    while (offset < numSize) {
+      const n = fsReadSync(fd, buf, offset, numSize - offset, null);
+      if (!numberIsSafeInteger(n) || n <= 0 || n > numSize - offset) throw new NativeError('SHORT_READ');
+      offset += n;
+    }
+    const eofProbe = pinByteLength(bufferAlloc(1), 1);
+    if (fsReadSync(fd, eofProbe, 0, 1, null) !== 0) throw new NativeError('FILE_GREW');
+    const postStat = fsFstatSync(fd, BIGINT_STAT_OPTS);
+    if (!sameRegularStat(postStat, leafDev, leafIno, leafSize)) throw new NativeError('FILE_CHANGED');
+    const out = objectCreate(null);
+    out.buf = buf;
+    out.size = numSize;
+    return out;
   } finally {
-    closeSync(fd);
+    fsCloseSync(fd);
   }
 }
 
 function readCanonicalAbi() {
-  const fd = openSync(CANONICAL_ABI_PATH, FS_O_RDONLY | FS_O_NOFOLLOW | FS_O_NONBLOCK);
-  try {
-    return readFdExact(fd);
-  } finally {
-    closeSync(fd);
-  }
+  const realRepo = realpathNative(CANONICAL_REPO_ROOT);
+  const repoPrefix = stringEndsWith(realRepo, pathSep) ? realRepo : realRepo + pathSep;
+  return readTrustFileUnderRoot(realRepo, repoPrefix, TRUST_FILE_ABI, MAX_TRUST_FILE_BYTES, false);
 }
 
 /**
@@ -261,45 +343,111 @@ function parseOptionsObject(options, allowedKeys) {
   return parsed;
 }
 
-/** The recorded accepted release, null when none was recorded yet; throws on a malformed or symlinked record. */
+/**
+ * Strict flat-object JSON parser for `sepolia.accepted.json` (matching build-evm.mjs strictness):
+ * rejects UTF-8 BOM, duplicate keys, `__proto__`/`constructor`/`prototype`, non-canonical integers (e.g. `1.0`, `1e0`),
+ * extra/missing keys, and any nested structures.
+ */
+function parseStrictAcceptedJson(source) {
+  let pos = 0;
+  const len = source.length;
+  const skipWs = () => {
+    while (pos < len) {
+      const c = stringCharCodeAt(source, pos);
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) pos++;
+      else break;
+    }
+  };
+  const readString = () => {
+    if (pos >= len || stringCharCodeAt(source, pos) !== 0x22) throw new NativeError('ACCEPTED_INVALID');
+    const start = pos++;
+    while (pos < len) {
+      const c = stringCharCodeAt(source, pos++);
+      if (c === 0x5c) {
+        if (pos >= len) throw new NativeError('ACCEPTED_INVALID');
+        pos++;
+      } else if (c === 0x22) {
+        let parsed;
+        try {
+          parsed = jsonParse(stringSlice(source, start, pos));
+        } catch {
+          throw new NativeError('ACCEPTED_INVALID');
+        }
+        if (typeof parsed !== 'string') throw new NativeError('ACCEPTED_INVALID');
+        return parsed;
+      } else if (c < 0x20) {
+        throw new NativeError('ACCEPTED_INVALID');
+      }
+    }
+    throw new NativeError('ACCEPTED_INVALID');
+  };
+  const readCanonicalInt = () => {
+    const start = pos;
+    while (pos < len) {
+      const c = stringCharCodeAt(source, pos);
+      if (c >= 0x30 && c <= 0x39) pos++;
+      else break;
+    }
+    const raw = stringSlice(source, start, pos);
+    if (regExpExec(CANONICAL_INT_RE, raw) === null) throw new NativeError('ACCEPTED_INVALID');
+    const num = NativeNumber(raw);
+    if (!numberIsSafeInteger(num)) throw new NativeError('ACCEPTED_INVALID');
+    return num;
+  };
+  skipWs();
+  if (pos >= len || stringCharCodeAt(source, pos) !== 0x7b) throw new NativeError('ACCEPTED_INVALID');
+  pos++;
+  skipWs();
+  if (pos < len && stringCharCodeAt(source, pos) === 0x7d) throw new NativeError('ACCEPTED_INVALID');
+  const out = objectCreate(null);
+  let count = 0;
+  for (;;) {
+    skipWs();
+    const key = readString();
+    if (++count > 2 || objectHasOwn(out, key) || (key !== 'sequence' && key !== 'manifestSha256')) {
+      throw new NativeError('ACCEPTED_INVALID');
+    }
+    skipWs();
+    if (pos >= len || stringCharCodeAt(source, pos++) !== 0x3a) throw new NativeError('ACCEPTED_INVALID');
+    skipWs();
+    if (key === 'sequence') {
+      const seq = readCanonicalInt();
+      if (seq < 1) throw new NativeError('ACCEPTED_INVALID');
+      out.sequence = seq;
+    } else {
+      const shaHex = readString();
+      if (regExpExec(HEX64_RE, shaHex) === null) throw new NativeError('ACCEPTED_INVALID');
+      out.manifestSha256 = shaHex;
+    }
+    skipWs();
+    if (pos >= len) throw new NativeError('ACCEPTED_INVALID');
+    const sepChar = stringCharCodeAt(source, pos++);
+    if (sepChar === 0x7d) break;
+    if (sepChar !== 0x2c) throw new NativeError('ACCEPTED_INVALID');
+  }
+  skipWs();
+  if (pos !== len || count !== 2 || !objectHasOwn(out, 'sequence') || !objectHasOwn(out, 'manifestSha256')) {
+    throw new NativeError('ACCEPTED_INVALID');
+  }
+  return out;
+}
+
+/** The recorded accepted release, null when genuinely absent (leaf ENOENT); throws on any malformed or symlinked record. */
 function acceptedRelease(realRoot, rootPrefix) {
   let read;
   try {
-    read = readTrustFileUnderRoot(realRoot, rootPrefix, TESTNET_ACCEPTED_FILE);
-  } catch (error) {
-    if (error && typeof error === 'object' && ownData(error, 'code') === 'ENOENT') return null;
-    throw new NativeError('ACCEPTED_INVALID');
-  }
-  let value;
-  try {
-    value = jsonParse(utf8Decode(read.buf));
+    read = readTrustFileUnderRoot(realRoot, rootPrefix, TESTNET_ACCEPTED_FILE, MAX_ACCEPTED_FILE_BYTES, true);
   } catch {
     throw new NativeError('ACCEPTED_INVALID');
   }
-  if (!isPlainNonProxy(value)) throw new NativeError('ACCEPTED_INVALID');
-  const keys = reflectOwnKeys(value);
-  if (keys.length !== 2) throw new NativeError('ACCEPTED_INVALID');
-  let sawSeq = false;
-  let sawSha = false;
-  for (let i = 0; i < 2; i++) {
-    const k = keys[i];
-    if (typeof k !== 'string') throw new NativeError('ACCEPTED_INVALID');
-    const desc = objectGetOwnPropertyDescriptor(value, k);
-    if (!desc || !desc.enumerable || !isDataDesc(desc)) throw new NativeError('ACCEPTED_INVALID');
-    if (k === 'sequence') sawSeq = true;
-    else if (k === 'manifestSha256') sawSha = true;
-    else throw new NativeError('ACCEPTED_INVALID');
-  }
-  if (!sawSeq || !sawSha) throw new NativeError('ACCEPTED_INVALID');
-  const sequence = ownData(value, 'sequence');
-  const manifestSha256 = ownData(value, 'manifestSha256');
-  if (!numberIsSafeInteger(sequence) || sequence < 1 || typeof manifestSha256 !== 'string' || regExpExec(HEX64_RE, manifestSha256) === null) {
+  if (read === null) return null;
+  let text;
+  try {
+    text = utf8Decode(read.buf);
+  } catch {
     throw new NativeError('ACCEPTED_INVALID');
   }
-  const out = objectCreate(null);
-  out.sequence = sequence;
-  out.manifestSha256 = manifestSha256;
-  return out;
+  return parseStrictAcceptedJson(text);
 }
 
 function isSepoliaOnlyPrimordial(parsed, expectedGenesis) {
@@ -319,6 +467,7 @@ function isSepoliaOnlyPrimordial(parsed, expectedGenesis) {
 function failedResult(code) {
   const errorObj = {};
   def(errorObj, 'code', code);
+  shieldNonThenable(errorObj);
   const res = {};
   def(res, 'ok', false);
   def(res, 'error', errorObj);
@@ -340,9 +489,13 @@ export function verifyTestnetTrust(root, options = undefined) {
 
     const pinnedKeyId = opts.pinnedKeyId !== undefined ? opts.pinnedKeyId : SEPOLIA_RELEASE_KEY_ID;
     if (pinnedKeyId === null) return failedResult('KEY_UNPINNED');
-    if (typeof pinnedKeyId !== 'string' || regExpExec(HEX64_RE, pinnedKeyId) === null || !isPinnedReleaseKey(pinnedKeyId, pinnedKeyId)) {
+    if (typeof pinnedKeyId !== 'string' || regExpExec(HEX64_RE, pinnedKeyId) === null) {
       return failedResult('KEY_ID');
     }
+
+    // Fail closed if Object.prototype.then is poisoned in this realm: async helpers in packages/security return
+    // frozen plain objects that PromiseResolve would pass through a poisoned Object.prototype.then.
+    if (hasObjectProtoThen()) return failedResult('INVALID_INPUT');
 
     const nowSeconds = opts.nowSeconds !== undefined ? opts.nowSeconds : () => mathFloor(dateNow() / 1000);
     if (typeof nowSeconds !== 'function' || isProxy(nowSeconds)) return failedResult('INVALID_INPUT');
@@ -362,12 +515,12 @@ export function verifyTestnetTrust(root, options = undefined) {
     let realRoot, rootPrefix, keyRead, registryRead, abiRead, manifestRead, envelopeRead;
     try {
       realRoot = realpathNative(root);
-      rootPrefix = stringEndsWith(realRoot, sep) ? realRoot : realRoot + sep;
-      keyRead = readTrustFileUnderRoot(realRoot, rootPrefix, TRUST_FILE_KEY);
-      registryRead = readTrustFileUnderRoot(realRoot, rootPrefix, TRUST_FILE_REGISTRY);
-      abiRead = readTrustFileUnderRoot(realRoot, rootPrefix, TRUST_FILE_ABI);
-      manifestRead = readTrustFileUnderRoot(realRoot, rootPrefix, TRUST_FILE_MANIFEST);
-      envelopeRead = readTrustFileUnderRoot(realRoot, rootPrefix, TRUST_FILE_ENVELOPE);
+      rootPrefix = stringEndsWith(realRoot, pathSep) ? realRoot : realRoot + pathSep;
+      keyRead = readTrustFileUnderRoot(realRoot, rootPrefix, TRUST_FILE_KEY, MAX_TRUST_FILE_BYTES, false);
+      registryRead = readTrustFileUnderRoot(realRoot, rootPrefix, TRUST_FILE_REGISTRY, MAX_TRUST_FILE_BYTES, false);
+      abiRead = readTrustFileUnderRoot(realRoot, rootPrefix, TRUST_FILE_ABI, MAX_TRUST_FILE_BYTES, false);
+      manifestRead = readTrustFileUnderRoot(realRoot, rootPrefix, TRUST_FILE_MANIFEST, MAX_TRUST_FILE_BYTES, false);
+      envelopeRead = readTrustFileUnderRoot(realRoot, rootPrefix, TRUST_FILE_ENVELOPE, MAX_TRUST_FILE_BYTES, false);
     } catch {
       return failedResult('MISSING');
     }
@@ -412,19 +565,31 @@ export function verifyTestnetTrust(root, options = undefined) {
       def(verifyOpts, 'installedManifestSha256', accepted.manifestSha256);
     }
 
-    const verified = await pinPromiseCtor(verifyRelease(
+    const verifiedWrap = await awaitTrustedNativePromise(() => verifyRelease(
       toFreshUint8Array(manifestRead.buf, manifestRead.size),
       signature,
       trustedKeys,
       highest,
       verifyOpts,
     ));
+    if (verifiedWrap === null) return failedResult('INVALID_INPUT');
+    const verified = verifiedWrap.value;
     if (!isPlainNonProxy(verified) || ownData(verified, 'ok') !== true) {
       const errCode = ownData(ownData(verified, 'error'), 'code');
       return failedResult(typeof errCode === 'string' ? errCode : 'INVALID_INPUT');
     }
     const verifiedVal = ownData(verified, 'value');
     if (!isPlainNonProxy(verifiedVal)) return failedResult('INVALID_INPUT');
+    const verifiedManifest = ownData(verifiedVal, 'manifest');
+    const verifiedManifestSha = ownData(verifiedVal, 'manifestSha256');
+    const verifiedSeq = ownData(verifiedManifest, 'sequence');
+    const verifiedExp = ownData(verifiedManifest, 'expiresAt');
+    if (!isPlainNonProxy(verifiedManifest) ||
+        !numberIsSafeInteger(verifiedSeq) || verifiedSeq < 1 ||
+        !numberIsSafeInteger(verifiedExp) || verifiedExp < 0 ||
+        typeof verifiedManifestSha !== 'string' || regExpExec(HEX64_RE, verifiedManifestSha) === null) {
+      return failedResult('INVALID_INPUT');
+    }
 
     // The announced keyId and the public key must name the same key: neither half of the file can be swapped alone.
     const trustedKeyId = ownData(trusted, 'keyId');
@@ -432,7 +597,7 @@ export function verifyTestnetTrust(root, options = undefined) {
     if (typeof trustedKeyId !== 'string' || regExpExec(HEX64_RE, trustedKeyId) === null || verifiedKeyId !== trustedKeyId) {
       return failedResult('KEY_ID');
     }
-    if (verifiedKeyId !== pinnedKeyId || !isPinnedReleaseKey(verifiedKeyId, pinnedKeyId)) {
+    if (verifiedKeyId !== pinnedKeyId) {
       return failedResult('KEY_ID');
     }
 
@@ -448,14 +613,20 @@ export function verifyTestnetTrust(root, options = undefined) {
       return failedResult('ASSET_MISMATCH');
     }
 
-    const bound = await pinPromiseCtor(createReleaseRegistry(
+    const boundWrap = await awaitTrustedNativePromise(() => createReleaseRegistry(
       verifiedVal,
       TRUST_FILE_REGISTRY,
       toFreshUint8Array(registryRead.buf, registryRead.size),
     ));
+    if (boundWrap === null) return failedResult('INVALID_INPUT');
+    const bound = boundWrap.value;
     if (!isPlainNonProxy(bound) || ownData(bound, 'ok') !== true) {
       const boundCode = ownData(ownData(bound, 'error'), 'code');
       return failedResult(typeof boundCode === 'string' ? boundCode : 'INVALID_INPUT');
+    }
+    const boundRegistry = ownData(bound, 'value');
+    if (typeof boundRegistry !== 'object' || boundRegistry === null || isProxy(boundRegistry)) {
+      return failedResult('INVALID_INPUT');
     }
 
     // The bytes matched the signed manifest; the registry must name exactly Sepolia (chain id and genesis), whatever its labels say.
@@ -466,7 +637,7 @@ export function verifyTestnetTrust(root, options = undefined) {
       return failedResult('NETWORK');
     }
     const expectedGenesis = genesisHash !== undefined ? genesisHash : SEPOLIA_GENESIS;
-    if (!isSepoliaOnlyPrimordial(parsed, expectedGenesis) || !isSepoliaOnly(parsed, genesisHash)) {
+    if (!isSepoliaOnlyPrimordial(parsed, expectedGenesis)) {
       return failedResult('NETWORK');
     }
 
@@ -478,7 +649,8 @@ export function verifyTestnetTrust(root, options = undefined) {
     def(valueObj, 'abiBytes', abiRead.buf);
     def(valueObj, 'manifestBytes', manifestRead.buf);
     def(valueObj, 'verified', verifiedVal);
-    def(valueObj, 'registry', ownData(bound, 'value'));
+    def(valueObj, 'registry', boundRegistry);
+    shieldNonThenable(valueObj);
 
     const okObj = {};
     def(okObj, 'ok', true);
@@ -503,6 +675,7 @@ export function loadTestnetTrust(root, options = undefined) {
     }
 
     const val = ownData(checked, 'value');
+    if (!isPlainNonProxy(val)) throw new NativeError('TESTNET_TRUST_INVALID: INVALID_INPUT');
     const keyPinned = ownData(val, 'keyPinned');
     const trusted = ownData(val, 'trusted');
     const signature = ownData(val, 'signature');
@@ -513,11 +686,31 @@ export function loadTestnetTrust(root, options = undefined) {
     const signed = ownData(verified, 'manifest');
     const manifestSha256 = ownData(verified, 'manifestSha256');
     const keyId = ownData(trusted, 'keyId');
+    const publicKey = ownData(trusted, 'publicKey');
+    const sequence = ownData(signed, 'sequence');
+    const expiresAt = ownData(signed, 'expiresAt');
 
+    if (typeof keyPinned !== 'boolean' ||
+        !isPlainNonProxy(trusted) ||
+        !isPlainNonProxy(publicKey) ||
+        !isPlainNonProxy(signature) ||
+        !isPlainNonProxy(verified) ||
+        !isPlainNonProxy(signed) ||
+        typeof keyId !== 'string' || regExpExec(HEX64_RE, keyId) === null ||
+        typeof manifestSha256 !== 'string' || regExpExec(HEX64_RE, manifestSha256) === null ||
+        !numberIsSafeInteger(sequence) || sequence < 1 ||
+        !numberIsSafeInteger(expiresAt) || expiresAt < 0 ||
+        !isUint8Array(registry) || isProxy(registry) ||
+        !isUint8Array(abi) || isProxy(abi) ||
+        !isUint8Array(manifest) || isProxy(manifest)) {
+      throw new NativeError('TESTNET_TRUST_INVALID: INVALID_INPUT');
+    }
+
+    // `bundle` keeps exact 7 own keys without extra non-enumerable properties (required by sepolia-source.ts).
     const bundle = {};
     def(bundle, 'format', TESTNET_TRUST_FORMAT);
     def(bundle, 'keyId', keyId);
-    def(bundle, 'publicKey', ownData(trusted, 'publicKey'));
+    def(bundle, 'publicKey', publicKey);
     def(bundle, 'registry', bufferToString(registry, 'base64url'));
     def(bundle, 'abi', bufferToString(abi, 'base64url'));
     def(bundle, 'manifest', bufferToString(manifest, 'base64url'));
@@ -526,11 +719,12 @@ export function loadTestnetTrust(root, options = undefined) {
     const summary = {};
     def(summary, 'keyId', keyId);
     def(summary, 'keyPinned', keyPinned);
-    def(summary, 'sequence', ownData(signed, 'sequence'));
-    def(summary, 'expiresAt', ownData(signed, 'expiresAt'));
+    def(summary, 'sequence', sequence);
+    def(summary, 'expiresAt', expiresAt);
     def(summary, 'registrySha256', sha(registry));
     def(summary, 'abiSha256', sha(abi));
     def(summary, 'manifestSha256', manifestSha256);
+    shieldNonThenable(summary);
 
     const out = {};
     def(out, 'bundle', bundle);
