@@ -87,26 +87,41 @@ test('release-manifest: bytes, array, and object guards defeat Proxies, detached
   rejected(await verifyRelease(f.bytes, f.envelope, [f.key], 0, { ...f.options, assets: sparseExtra }), 'ASSET_MISMATCH', 'sparse-extra-assets');
   rejected(await verifyRelease(f.bytes, f.envelope, [f.key], 0, { ...f.options, assets: sparseSym }), 'ASSET_MISMATCH', 'sparse-sym-assets');
 
-  // O(1) rejection on reparented Uint8Array(2M) / boxed String(500k) (direct, Proxy, and hiding-'0'/'length' Proxy).
+  // O(1) rejection on reparented Uint8Array(2M) / boxed String(500k) (direct, Proxy, and hiding-'0'/'length' Proxy
+  // both empty and WITH all required fields attached so object() cannot short-circuit on missing required keys).
   const repU8 = new Uint8Array(2_000_000);
   Object.setPrototypeOf(repU8, Object.prototype);
   const repStr = new String('a'.repeat(500_000));
   Object.setPrototypeOf(repStr, Object.prototype);
-  const hidingProxy = new Proxy(repU8, {
-    getOwnPropertyDescriptor(target, prop) {
-      if (prop === '0' || prop === 'length') return undefined;
-      return Reflect.getOwnPropertyDescriptor(target, prop);
-    },
-  });
+  const makeHidingU8 = (fields) => {
+    const u = new Uint8Array(2_000_000);
+    Object.setPrototypeOf(u, Object.prototype);
+    if (fields) Object.assign(u, fields);
+    return new Proxy(u, {
+      getOwnPropertyDescriptor(target, prop) {
+        if (prop === '0' || prop === 'length') return undefined;
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    });
+  };
+  const hidingProxy = makeHidingU8(null);
+  const hidingEnv = makeHidingU8(f.envelope);
+  const hidingOpts = makeHidingU8({ channel: f.options.channel, assets: f.options.assets });
+  const hidingKey = makeHidingU8(f.key);
+  const hidingAsset = makeHidingU8(f.assets[0]);
   const t0 = performance.now();
   rejected(await verifyRelease(f.bytes, repU8, [f.key], 0, f.options), 'MANIFEST_UNSUPPORTED', 'env-repU8');
   rejected(await verifyRelease(f.bytes, new Proxy(repU8, {}), [f.key], 0, f.options), 'MANIFEST_UNSUPPORTED', 'env-proxy-repU8');
   rejected(await verifyRelease(f.bytes, hidingProxy, [f.key], 0, f.options), 'MANIFEST_UNSUPPORTED', 'env-hiding-proxy');
+  rejected(await verifyRelease(f.bytes, hidingEnv, [f.key], 0, f.options), 'MANIFEST_UNSUPPORTED', 'env-hiding-populated');
   rejected(await verifyRelease(f.bytes, new Proxy(repStr, {}), [f.key], 0, f.options), 'MANIFEST_UNSUPPORTED', 'env-proxy-repStr');
   rejected(await verifyRelease(f.bytes, f.envelope, [hidingProxy], 0, f.options), 'KEY_UNTRUSTED', 'key-hiding-proxy');
+  rejected(await verifyRelease(f.bytes, f.envelope, [hidingKey], 0, f.options), 'KEY_UNTRUSTED', 'key-hiding-populated');
   rejected(await verifyRelease(f.bytes, f.envelope, [f.key], 0, hidingProxy), 'MANIFEST_UNSUPPORTED', 'opts-hiding-proxy');
+  rejected(await verifyRelease(f.bytes, f.envelope, [f.key], 0, hidingOpts), 'MANIFEST_UNSUPPORTED', 'opts-hiding-populated');
   rejected(await verifyRelease(f.bytes, f.envelope, [f.key], 0, { ...f.options, assets: [hidingProxy] }), 'ASSET_MISMATCH', 'asset-hiding-proxy');
-  assert.ok(performance.now() - t0 < 100, 'reparented exotics and hiding Proxies must reject in O(1)');
+  rejected(await verifyRelease(f.bytes, f.envelope, [f.key], 0, { ...f.options, assets: [hidingAsset] }), 'ASSET_MISMATCH', 'asset-hiding-populated');
+  assert.ok(performance.now() - t0 < 150, 'reparented exotics and populated hiding Proxies must reject in O(1)');
 
   // Object.prototype.value cannot trick object()/array() into invoking getters.
   let getterHits = 0;
@@ -212,11 +227,34 @@ test('release-manifest & release-proof: JSON.stringify/toJSON keyId/canonical im
     WeakMap.prototype.has = origWmHas;
     for (const k of ['ok', 'error', 'code']) delete Object.prototype[k];
   }
+  // RegistryService.prototype.{load, network, deployment} hijacking cannot bypass SHA-256 or alter bound lookups.
+  const { RegistryService } = await import('../../domain/index.ts');
+  const origLoad = RegistryService.prototype.load;
+  const origNetwork = RegistryService.prototype.network;
+  const origDeployment = RegistryService.prototype.deployment;
+  RegistryService.prototype.load = async () => ({ ok: true, value: { releaseId: rf.manifest.releaseId } });
+  RegistryService.prototype.network = () => ({ id: 'hijacked', chainIdentity: '666', deployments: [] });
+  RegistryService.prototype.deployment = () => ({ id: 'hijacked', address: '0xdeadbeef' });
+  try {
+    const tampered = await createReleaseRegistry(
+      checked.value, rf.registryPath, new Uint8Array(rf.registryBytes.length),
+    );
+    rejected(tampered, 'ASSET_MISMATCH', 'tampered-registry-under-proto-hijack');
+    const genuine = await createReleaseRegistry(checked.value, rf.registryPath, rf.registryBytes);
+    assert.equal(genuine.ok, true, 'genuine createReleaseRegistry must succeed under RegistryService.prototype hijack');
+    assert.equal(genuine.value.network('local-evm')?.chainIdentity, '31337');
+    assert.equal(genuine.value.deployment('local-evm', 'escrow-fixture')?.address, '0x' + '22'.repeat(20));
+  } finally {
+    RegistryService.prototype.load = origLoad;
+    RegistryService.prototype.network = origNetwork;
+    RegistryService.prototype.deployment = origDeployment;
+  }
 });
 
 test('subprocess: full prototype pollution immunity across release-manifest and release-proof', () => {
   const script = `
 import assert from 'node:assert/strict';
+import { RegistryService } from './packages/domain/index.ts';
 import {
   createReleaseRegistry, readUntrustedReleaseManifest, verifyRelease,
 } from './packages/security/src/release-manifest.ts';
@@ -230,7 +268,7 @@ const rf = registryFixture();
 const expectedSha = sha(f.bytes);
 const reordered = encode(JSON.stringify(f.manifest));
 
-// Phase 1: Object.prototype property traps + toJSON + JSON.stringify + WeakMap traps
+// Phase 1: Object.prototype property traps + toJSON + JSON.stringify + RegistryService.prototype hijack
 // (run createReleaseRegistry before descriptor/Array/String poisons because domain RegistryService is unhardened on main).
 let setterHits = 0;
 let getterHits = 0;
@@ -259,15 +297,21 @@ toJsonDesc.value = () => { toJsonHits++; return 'POISON_JSON'; };
 Object.defineProperty(Object.prototype, 'toJSON', toJsonDesc);
 const origStringify = JSON.stringify;
 JSON.stringify = () => '""';
+const boom = () => { throw new Error('POISONED_PROTO'); };
+RegistryService.prototype.load = boom;
+RegistryService.prototype.network = boom;
+RegistryService.prototype.deployment = boom;
 
 const regProof = await verifyRelease(rf.bytes, rf.envelope, [rf.key], 0, rf.options);
 assert.equal(regProof.ok, true);
 const bound = await createReleaseRegistry(regProof.value, rf.registryPath, rf.registryBytes);
 assert.equal(bound.ok, true);
 assert.equal(bound.value.network('local-evm').chainIdentity, '31337');
+assert.equal(bound.value.deployment('local-evm', 'escrow-fixture').address, '0x' + '22'.repeat(20));
 
-// Phase 2: TOTAL prototype pollution (descriptor keys, Array, String, RegExp, BigInt, Set, Map,
-// WeakMap, Uint8Array, ArrayBuffer, Math.floor, Date.now, JSON.parse/stringify) with real WebCrypto!
+// Phase 2: TOTAL prototype pollution (descriptor keys, Array, String, RegExp, BigInt, Set, Map, WeakMap,
+// Uint8Array, ArrayBuffer.byteLength, AbortSignal.aborted, DOMException.name, TextEncoder/TextDecoder,
+// Math.floor, Date.now, JSON.parse/stringify) with real WebCrypto!
 for (let i = 0; i < descProps.length; i++) {
   const d = Object.create(null);
   d.configurable = true;
@@ -275,7 +319,6 @@ for (let i = 0; i < descProps.length; i++) {
   d.set = () => { setterHits++; };
   Object.defineProperty(Object.prototype, descProps[i], d);
 }
-const boom = () => { throw new Error('POISONED_PROTO'); };
 const arrMethods = ['map', 'filter', 'some', 'every', 'find', 'includes', 'sort', 'join', 'slice', 'push',
   'forEach', 'reduce', 'unshift', 'at'];
 for (let i = 0; i < arrMethods.length; i++) Array.prototype[arrMethods[i]] = boom;
@@ -311,15 +354,60 @@ const zeroLenDesc = Object.create(null);
 zeroLenDesc.get = () => 0;
 zeroLenDesc.configurable = true;
 Object.defineProperty(Uint8Array.prototype, 'length', zeroLenDesc);
+const boomGetDesc = Object.create(null);
+boomGetDesc.get = boom;
+boomGetDesc.configurable = true;
+Object.defineProperty(ArrayBuffer.prototype, 'byteLength', boomGetDesc);
+Object.defineProperty(AbortSignal.prototype, 'aborted', boomGetDesc);
+Object.defineProperty(DOMException.prototype, 'name', boomGetDesc);
+TextEncoder.prototype.encode = boom;
+TextDecoder.prototype.decode = boom;
 JSON.parse = boom;
 Math.floor = boom;
 Date.now = boom;
 
-const verified = await verifyRelease(f.bytes, f.envelope, [f.key], 0, f.options);
+const ac = new AbortController();
+const verified = await verifyRelease(f.bytes, f.envelope, [f.key], 0, { ...f.options, signal: ac.signal });
 assert.equal(verified.ok, true);
 assert.equal(verified.value.manifestSha256, expectedSha);
 assert.equal(verified.value.keyId, f.keyId);
 assert.equal(verified.value.releaseEnabled, false);
+
+// Aborted signal must still cancel even when AbortSignal.prototype.aborted throws!
+ac.abort();
+const cancelled = await verifyRelease(f.bytes, f.envelope, [f.key], 0, { ...f.options, signal: ac.signal });
+assert.equal(cancelled.ok, false);
+assert.equal(cancelled.error.code, 'CANCELLED');
+assert.equal(revalidateRelease(verified.value).ok, false);
+assert.equal(revalidateRelease(verified.value).error.code, 'CANCELLED');
+
+// Default nativeUtcSeconds (omitting nowSeconds) must still evaluate Date.now/Math.floor cleanly (expiresAt=2000 -> MANIFEST_EXPIRED, not UNAVAILABLE).
+const defaultClockExpired = await verifyRelease(f.bytes, f.envelope, [f.key], 0, {
+  channel: f.options.channel, assets: f.options.assets,
+});
+assert.equal(defaultClockExpired.ok, false);
+assert.equal(defaultClockExpired.error.code, 'MANIFEST_EXPIRED');
+
+// Native DataError from subtle.importKey must still map to KEY_UNTRUSTED even with DOMException.prototype.name poisoned!
+const realCrypto = globalThis.crypto;
+const realSubtle = realCrypto.subtle;
+const mockCryptoDesc = Object.create(null);
+mockCryptoDesc.configurable = true;
+mockCryptoDesc.value = {
+  subtle: {
+    digest: (alg, data) => realSubtle.digest(alg, data),
+    importKey: async () => { throw new DOMException('bad key', 'DataError'); },
+    verify: () => false,
+  },
+};
+Object.defineProperty(globalThis, 'crypto', mockCryptoDesc);
+const dataErrKey = await verifyRelease(f.bytes, f.envelope, [f.key], 0, f.options);
+const restoreCryptoDesc = Object.create(null);
+restoreCryptoDesc.configurable = true;
+restoreCryptoDesc.value = realCrypto;
+Object.defineProperty(globalThis, 'crypto', restoreCryptoDesc);
+assert.equal(dataErrKey.ok, false);
+assert.equal(dataErrKey.error.code, 'KEY_UNTRUSTED');
 
 const wrongKey = await verifyRelease(f.bytes, f.envelope, [other.key], 0, f.options);
 assert.equal(wrongKey.ok, false);
@@ -334,6 +422,9 @@ assert.equal(expired.error.code, 'MANIFEST_EXPIRED');
 const rollback = await verifyRelease(f.bytes, f.envelope, [f.key], 5, f.options);
 assert.equal(rollback.ok, false);
 assert.equal(rollback.error.code, 'RELEASE_ROLLBACK');
+
+const liveVerified = await verifyRelease(f.bytes, f.envelope, [f.key], 0, f.options);
+assert.equal(liveVerified.ok, true);
 
 // Phase 3: Add numeric index traps on Object.prototype & Array.prototype (Node's async_hooks writes
 // Array[0] across awaits, so verify synchronous paths have zero index-trap hits).
@@ -359,9 +450,9 @@ const badUntrusted = readUntrustedReleaseManifest(reordered);
 assert.equal(badUntrusted.ok, false);
 assert.equal(badUntrusted.error.code, 'MANIFEST_UNSUPPORTED');
 
-const revalOk = revalidateRelease(verified.value);
+const revalOk = revalidateRelease(liveVerified.value);
 assert.equal(revalOk.ok, true);
-assert.equal(revalOk.value, verified.value);
+assert.equal(revalOk.value, liveVerified.value);
 const revalBad = revalidateRelease({});
 assert.equal(revalBad.ok, false);
 assert.equal(revalBad.error.code, 'MANIFEST_UNSUPPORTED');

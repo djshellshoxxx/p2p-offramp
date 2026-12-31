@@ -32,7 +32,11 @@ const objectGetPrototypeOf = Object.getPrototypeOf;
 const objectHasOwn = Object.hasOwn;
 const objectProto = Object.prototype;
 const reflectApply = Reflect.apply;
+const reflectHas = Reflect.has;
 const reflectOwnKeys = Reflect.ownKeys;
+const registryLoad = RegistryService.prototype.load;
+const registryNetwork = RegistryService.prototype.network;
+const registryDeployment = RegistryService.prototype.deployment;
 const stringCharCodeAt = String.prototype.charCodeAt;
 const stringFromCharCode = String.fromCharCode;
 const stringValueOf = String.prototype.valueOf;
@@ -288,7 +292,13 @@ function object(
   const expected = objectCreate(null) as Record<string, true>;
   for (let i = 0; i < required.length; i++) expected[required[i]!] = true;
   for (let i = 0; i < optional.length; i++) expected[optional[i]!] = true;
-  if (expected['0'] !== true && objectHasOwn(value, '0')) return fail(code);
+  if (
+    expected['0'] !== true &&
+    (objectHasOwn(value, '0') ||
+      ((proto === null || !objectHasOwn(objectProto, '0')) && reflectHas(value, '0')))
+  ) {
+    return fail(code);
+  }
   if (expected['length'] !== true && objectHasOwn(value, 'length')) return fail(code);
   const result: Data = objectCreate(null) as Data;
   for (let i = 0; i < required.length; i++) {
@@ -880,6 +890,7 @@ export async function verifyRelease(
 
 /** Wrap in a separate scope: retain parsed public registry data and the small lease, never raw assets. */
 function guardedRegistry(service: RegistryService, proof: ReleaseProof, registryPath: string): ReleaseBoundRegistry {
+  def(service, 'network', registryNetwork);
   const out = objectCreate(objectProto) as Record<string, unknown>;
   def(out, 'releaseId', proof.manifest.releaseId);
   def(out, 'manifestSha256', proof.manifestSha256);
@@ -887,12 +898,17 @@ function guardedRegistry(service: RegistryService, proof: ReleaseProof, registry
   def(out, 'liveValidated', false);
   def(out, 'releaseEnabled', false);
   def(out, 'network', (id: string): NetworkV1 | null => {
-    try { checkProof(proof); const val = service.network(id); checkProof(proof); return val; } catch { return null; }
+    try {
+      checkProof(proof);
+      const val = reflectApply(registryNetwork, service, [id]);
+      checkProof(proof);
+      return val;
+    } catch { return null; }
   });
   def(out, 'deployment', (networkId: string, deploymentId: string): DeploymentV1 | null => {
     try {
       checkProof(proof);
-      const val = service.deployment(networkId, deploymentId);
+      const val = reflectApply(registryDeployment, service, [networkId, deploymentId]);
       checkProof(proof);
       return val;
     } catch { return null; }
@@ -927,7 +943,7 @@ export async function createReleaseRegistry(
     const rawLen = reflectApply(typedArrayByteLengthGet, raw, []) as number;
     if (rawLen !== expected.bytes) return fail('ASSET_MISMATCH');
     const service = new RegistryService();
-    const loaded = await service.load(raw, expected.sha256);
+    const loaded = await reflectApply(registryLoad, service, [raw, expected.sha256]);
     checkProof(proof);
     if (!loaded.ok) {
       return fail(
