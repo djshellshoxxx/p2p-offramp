@@ -107,7 +107,6 @@ function def(target: object, key: PropertyKey, value: unknown): void {
 }
 
 function ownProp(target: object, key: PropertyKey): unknown {
-  if (!objectHasOwn(target, key)) return undefined;
   const desc = objectGetOwnPropertyDescriptor(target, key);
   return desc !== undefined && objectHasOwn(desc, 'value') ? desc.value : undefined;
 }
@@ -229,18 +228,18 @@ function exactDataLocal(input: unknown, fields: readonly string[], code: CoreErr
     for (let i = 0; i < fields.length; i++) expected[fields[i]!] = true;
     if (expected['0'] !== true && objectHasOwn(input, '0')) return failLocal(code);
     if (expected['length'] !== true && objectHasOwn(input, 'length')) return failLocal(code);
-    const keys = reflectOwnKeys(input);
-    if (keys.length !== fields.length) return failLocal(code);
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i]!;
-      if (typeof k !== 'string' || expected[k] !== true) return failLocal(code);
-    }
     const copy = objectCreate(null) as Record<string, unknown>;
     for (let i = 0; i < fields.length; i++) {
       const f = fields[i]!;
       const desc = objectGetOwnPropertyDescriptor(input, f);
       if (!isOwnEnumData(desc)) return failLocal(code);
       def(copy, f, desc.value);
+    }
+    const keys = reflectOwnKeys(input);
+    if (keys.length !== fields.length) return failLocal(code);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      if (typeof k !== 'string' || expected[k] !== true) return failLocal(code);
     }
     return copy;
   } catch { return failLocal(code); }
@@ -261,7 +260,18 @@ function snapshotIntentRaw(input: unknown, code: CoreErrorCode): Record<string, 
 
 function parseIntentClean(input: unknown, code: CoreErrorCode): SolanaIntentRecord {
   const clean = snapshotIntentRaw(input, code);
-  try { return parseSolanaIntent(clean); } catch { return failLocal(code); }
+  try {
+    return parseSolanaIntent(clean);
+  } catch (error) {
+    if (
+      typeof error === 'object' && error !== null &&
+      objectGetPrototypeOf(error) === solanaFailureProto &&
+      ownProp(error, 'code') === 'INTEGRITY_FAILURE'
+    ) {
+      return failLocal('INTEGRITY_FAILURE');
+    }
+    return failLocal(code);
+  }
 }
 
 function supportsV2Writes(journal: SolanaJournalPort): boolean {
@@ -298,16 +308,6 @@ function revisionOf(input: unknown): number {
   return input;
 }
 
-function optionalOwn(input: unknown, key: string): unknown {
-  try {
-    if (typeof input !== 'object' || input === null) return failLocal('INTEGRITY_FAILURE');
-    const field = objectGetOwnPropertyDescriptor(input, key);
-    if (!field) return undefined;
-    if (!objectHasOwn(field, 'value')) return failLocal('INTEGRITY_FAILURE');
-    return field.value;
-  } catch { return failLocal('INTEGRITY_FAILURE'); }
-}
-
 export function checkedProfileId(journal: SolanaJournalPort): string {
   let id: unknown;
   try {
@@ -331,15 +331,35 @@ export async function loadIntents(
 }
 
 function loadedSnapshot(raw: unknown, trade: BoundSolanaTrade): LoadedIntents {
-  if (typeof raw !== 'object' || raw === null || arrayIsArray(raw) || isTypedArray(raw) || isBoxedString(raw)) {
-    return failLocal('INTEGRITY_FAILURE');
-  }
-  const version = optionalOwn(raw, 'version');
-  if (version !== undefined && version !== 2) return failLocal('UNSUPPORTED_VERSION');
-  if (version === 2) {
-    const snapshot = exactDataLocal(raw, SNAPSHOT_V2_FIELDS, 'INTEGRITY_FAILURE');
-    const revision = revisionOf(snapshot.revision);
-    const reservations = parseReservationEntries(snapshot.entries, trade.binding, revision);
+  let verDesc: PropertyDescriptor | undefined;
+  try {
+    if (typeof raw !== 'object' || raw === null || arrayIsArray(raw) || isTypedArray(raw) || isBoxedString(raw)) {
+      return failLocal('INTEGRITY_FAILURE');
+    }
+    const proto: unknown = objectGetPrototypeOf(raw);
+    if (proto !== objectProto && proto !== null) return failLocal('INTEGRITY_FAILURE');
+    if (objectHasOwn(raw, '0') || objectHasOwn(raw, 'length')) return failLocal('INTEGRITY_FAILURE');
+    verDesc = objectGetOwnPropertyDescriptor(raw, 'version');
+  } catch { return failLocal('INTEGRITY_FAILURE'); }
+  if (verDesc !== undefined) {
+    if (!isOwnEnumData(verDesc)) return failLocal('INTEGRITY_FAILURE');
+    if (verDesc.value !== 2) return failLocal('UNSUPPORTED_VERSION');
+    let revDesc: PropertyDescriptor | undefined;
+    let entDesc: PropertyDescriptor | undefined;
+    let keys: (string | symbol)[];
+    try {
+      revDesc = objectGetOwnPropertyDescriptor(raw, 'revision');
+      entDesc = objectGetOwnPropertyDescriptor(raw, 'entries');
+      if (!isOwnEnumData(revDesc) || !isOwnEnumData(entDesc)) return failLocal('INTEGRITY_FAILURE');
+      keys = reflectOwnKeys(raw);
+    } catch { return failLocal('INTEGRITY_FAILURE'); }
+    if (keys.length !== SNAPSHOT_V2_FIELDS.length) return failLocal('INTEGRITY_FAILURE');
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      if (k !== 'version' && k !== 'revision' && k !== 'entries') return failLocal('INTEGRITY_FAILURE');
+    }
+    const revision = revisionOf(revDesc.value);
+    const reservations = parseReservationEntries(entDesc.value, trade.binding, revision);
     const count = reservations.length;
     const records = new NativeArray<SolanaIntentRecord>(count);
     for (let i = 0; i < count; i++) {
@@ -354,9 +374,22 @@ function loadedSnapshot(raw: unknown, trade: BoundSolanaTrade): LoadedIntents {
     def(out, 'reservations', reservations);
     return objectFreeze(out) as unknown as LoadedIntents;
   }
-  const snapshot = exactDataLocal(raw, SNAPSHOT_V1_FIELDS, 'INTEGRITY_FAILURE');
-  const revision = revisionOf(snapshot.revision);
-  const list = snapshot.records;
+  let revDesc: PropertyDescriptor | undefined;
+  let recDesc: PropertyDescriptor | undefined;
+  let keys: (string | symbol)[];
+  try {
+    revDesc = objectGetOwnPropertyDescriptor(raw, 'revision');
+    recDesc = objectGetOwnPropertyDescriptor(raw, 'records');
+    if (!isOwnEnumData(revDesc) || !isOwnEnumData(recDesc)) return failLocal('INTEGRITY_FAILURE');
+    keys = reflectOwnKeys(raw);
+  } catch { return failLocal('INTEGRITY_FAILURE'); }
+  if (keys.length !== SNAPSHOT_V1_FIELDS.length) return failLocal('INTEGRITY_FAILURE');
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!;
+    if (k !== 'revision' && k !== 'records') return failLocal('INTEGRITY_FAILURE');
+  }
+  const revision = revisionOf(revDesc.value);
+  const list = recDesc.value;
   const length = arrayLength(list, MAX_INTENTS_PER_TRADE);
   const records = new NativeArray<SolanaIntentRecord>(length);
   const ids = objectCreate(null) as Record<string, true>;
@@ -383,32 +416,42 @@ function loadedSnapshot(raw: unknown, trade: BoundSolanaTrade): LoadedIntents {
 
 /** Only a record from this validated snapshot can yield its identity; never upgrade a cached old handle. */
 export function identityForRecord(loaded: LoadedIntents, record: SolanaIntentRecord): SolanaReservationIdentity | null {
-  if (typeof loaded !== 'object' || loaded === null) return failLocal('INTEGRITY_FAILURE');
-  const records = ownProp(loaded, 'records');
-  if (!arrayIsArray(records)) return failLocal('INTEGRITY_FAILURE');
-  let found = false;
-  for (let i = 0; i < records.length; i++) {
-    if (objectHasOwn(records, i) && records[i] === record) { found = true; break; }
-  }
-  if (!found) return failLocal('INTEGRITY_FAILURE');
-  if (ownProp(loaded, 'version') === 1) return null;
-  const reservations = ownProp(loaded, 'reservations');
-  if (!arrayIsArray(reservations)) return failLocal('INTEGRITY_FAILURE');
-  for (let i = 0; i < reservations.length; i++) {
-    const candidate = objectHasOwn(reservations, i) ? reservations[i] : undefined;
-    if (typeof candidate === 'object' && candidate !== null && ownProp(candidate, 'intent') === record) {
-      return identityFromEntry(candidate as SolanaReservationEntry);
+  try {
+    if (typeof loaded !== 'object' || loaded === null) return failLocal('INTEGRITY_FAILURE');
+    const ver = ownProp(loaded, 'version');
+    if (ver !== 1 && ver !== 2) return failLocal('INTEGRITY_FAILURE');
+    const records = ownProp(loaded, 'records');
+    const recLen = arrayLength(records, MAX_INTENTS_PER_TRADE);
+    let found = false;
+    for (let i = 0; i < recLen; i++) {
+      const desc = objectGetOwnPropertyDescriptor(records as object, i);
+      if (!isOwnEnumData(desc)) return failLocal('INTEGRITY_FAILURE');
+      if (desc.value === record) { found = true; break; }
     }
-  }
-  return failLocal('INTEGRITY_FAILURE');
+    if (!found) return failLocal('INTEGRITY_FAILURE');
+    if (ver === 1) return null;
+    const reservations = ownProp(loaded, 'reservations');
+    const resLen = arrayLength(reservations, MAX_INTENTS_PER_TRADE);
+    for (let i = 0; i < resLen; i++) {
+      const desc = objectGetOwnPropertyDescriptor(reservations as object, i);
+      if (!isOwnEnumData(desc)) return failLocal('INTEGRITY_FAILURE');
+      const candidate = desc.value;
+      if (typeof candidate === 'object' && candidate !== null && ownProp(candidate, 'intent') === record) {
+        return identityFromEntry(candidate as SolanaReservationEntry);
+      }
+    }
+    return failLocal('INTEGRITY_FAILURE');
+  } catch { return failLocal('INTEGRITY_FAILURE'); }
 }
 
 export function chooseRetirementCandidate(loaded: LoadedIntents, profileId: string): SolanaReservationRef | null {
-  if (typeof loaded !== 'object' || loaded === null || ownProp(loaded, 'version') !== 2) return null;
-  const reservations = ownProp(loaded, 'reservations');
-  return arrayIsArray(reservations)
-    ? selectRetirementCandidate(reservations as readonly SolanaReservationEntry[], profileId)
-    : null;
+  try {
+    if (typeof loaded !== 'object' || loaded === null || ownProp(loaded, 'version') !== 2) return null;
+    const reservations = ownProp(loaded, 'reservations');
+    return arrayIsArray(reservations)
+      ? selectRetirementCandidate(reservations as readonly SolanaReservationEntry[], profileId)
+      : null;
+  } catch { return null; }
 }
 
 /** One CAS write. CONFLICT means another writer won; an `UncertainWrite` means the outcome is unknown. */
@@ -416,8 +459,9 @@ export async function storeIntent(
   journal: SolanaJournalPort, trade: BoundSolanaTrade, expectedRevision: number, record: SolanaIntentRecord,
   signal?: AbortSignal,
 ): Promise<number> {
+  const expected = revisionOf(expectedRevision);
   let raw: unknown;
-  try { raw = await journal.write(trade.binding, expectedRevision, record, signal); } catch {
+  try { raw = await journal.write(trade.binding, expected, record, signal); } catch {
     throw makeUncertainWrite();
   }
   let next: number;
@@ -426,7 +470,7 @@ export async function storeIntent(
     if (hasCode(UNCERTAIN, code)) throw makeUncertainWrite();
     throw error;
   }
-  if (next <= expectedRevision) return failLocal('INTEGRITY_FAILURE');
+  if (next <= expected) return failLocal('INTEGRITY_FAILURE');
   return next;
 }
 
@@ -515,11 +559,15 @@ export function checkMigrationCapacity(revision: number, records: readonly Solan
   const rev = revisionOf(revision);
   const len = arrayLength(records, MAX_INTENTS_PER_TRADE);
   let unresolved = 0;
-  for (let i = 0; i < len; i++) {
-    const rec = ownProp(records, i) as SolanaIntentRecord | undefined;
-    if (typeof rec !== 'object' || rec === null) return failLocal('INTEGRITY_FAILURE');
-    if (!isTerminalLocal(rec)) unresolved++;
-  }
+  try {
+    for (let i = 0; i < len; i++) {
+      const desc = objectGetOwnPropertyDescriptor(records as object, i);
+      if (!isOwnEnumData(desc) || typeof desc.value !== 'object' || desc.value === null) {
+        return failLocal('INTEGRITY_FAILURE');
+      }
+      if (!isTerminalLocal(desc.value as SolanaIntentRecord)) unresolved++;
+    }
+  } catch { return failLocal('INTEGRITY_FAILURE'); }
   if (rev > MAX_SAFE - (len + 1 + unresolved)) return failLocal('LIMIT_EXCEEDED');
 }
 
@@ -558,49 +606,85 @@ export async function migrateIntents(
  * name the dropped intent of the same action (`replacementOf`), and each dropped intent has at most one successor.
  */
 export function admitIntent(records: readonly SolanaIntentRecord[], next: SolanaIntentRecord): void {
-  if (!arrayIsArray(records)) return failLocal('INTEGRITY_FAILURE');
-  if (records.length >= MAX_INTENTS_PER_TRADE) return failLocal('LIMIT_EXCEEDED');
+  const len = arrayLength(records, MAX_INTENTS_PER_TRADE);
+  if (len >= MAX_INTENTS_PER_TRADE) return failLocal('LIMIT_EXCEEDED');
   admitIntentWithoutCapacity(records, next);
 }
 
 /** Check complete pre-retirement history, without changing the ordinary v1 capacity rule. */
 export function admitIntentWithoutCapacity(records: readonly SolanaIntentRecord[], next: SolanaIntentRecord): void {
   const len = arrayLength(records, MAX_INTENTS_PER_TRADE);
-  if (typeof next !== 'object' || next === null) return failLocal('INVALID_INPUT');
-  const nextId = ownProp(next, 'intentId');
-  const nextAction = ownProp(next, 'action');
-  const nextRepl = ownProp(next, 'replacementOf');
+  const snap = new NativeArray<SolanaIntentRecord>(len);
+  try {
+    for (let i = 0; i < len; i++) {
+      const desc = objectGetOwnPropertyDescriptor(records as object, i);
+      if (!isOwnEnumData(desc) || typeof desc.value !== 'object' || desc.value === null) {
+        return failLocal('INTEGRITY_FAILURE');
+      }
+      def(snap, i, desc.value);
+    }
+  } catch { return failLocal('INTEGRITY_FAILURE'); }
+  let nextId: unknown;
+  let nextAction: unknown;
+  let nextRepl: unknown;
+  try {
+    if (typeof next !== 'object' || next === null) return failLocal('INVALID_INPUT');
+    nextId = ownProp(next, 'intentId');
+    nextAction = ownProp(next, 'action');
+    nextRepl = ownProp(next, 'replacementOf');
+  } catch { return failLocal('INVALID_INPUT'); }
   const successors = objectCreate(null) as Record<string, true>;
-  let latest: SolanaIntentRecord | null = null;
-  let original: SolanaIntentRecord | null = null;
+  let latestState: unknown = null;
+  let latestId: unknown = null;
+  let latestCreatedAt = -1;
+  let hasLatest = false;
+  let originalState: unknown = null;
+  let originalAction: unknown = null;
+  let originalId: unknown = null;
+  let hasOriginal = false;
   for (let i = 0; i < len; i++) {
-    const rec = ownProp(records, i) as SolanaIntentRecord | undefined;
-    if (typeof rec !== 'object' || rec === null) return failLocal('INTEGRITY_FAILURE');
-    const recId = ownProp(rec, 'intentId');
-    if (!isTerminalLocal(rec) || recId === nextId) return failLocal('CONFLICT');
-    const repl = ownProp(rec, 'replacementOf');
-    if (typeof repl === 'string') successors[repl] = true;
-    if (nextRepl !== null && recId === nextRepl) original = rec;
-    if (ownProp(rec, 'action') === nextAction) {
-      if (latest === null || (ownProp(rec, 'createdAt') as number) >= (ownProp(latest, 'createdAt') as number)) {
-        latest = rec;
+    let recId: unknown;
+    let recTerminal: boolean;
+    let recRepl: unknown;
+    let recAction: unknown;
+    let recCreatedAt: unknown;
+    let recState: unknown;
+    try {
+      const rec = snap[i]!;
+      recId = ownProp(rec, 'intentId');
+      recTerminal = isTerminalLocal(rec);
+      recRepl = ownProp(rec, 'replacementOf');
+      recAction = ownProp(rec, 'action');
+      recCreatedAt = ownProp(rec, 'createdAt');
+      recState = ownProp(rec, 'state');
+    } catch { return failLocal('INTEGRITY_FAILURE'); }
+    if (!recTerminal || recId === nextId) return failLocal('CONFLICT');
+    if (typeof recRepl === 'string') successors[recRepl] = true;
+    if (nextRepl !== null && recId === nextRepl) {
+      hasOriginal = true;
+      originalState = recState;
+      originalAction = recAction;
+      originalId = recId;
+    }
+    if (recAction === nextAction) {
+      if (!hasLatest || (recCreatedAt as number) >= latestCreatedAt) {
+        hasLatest = true;
+        latestCreatedAt = recCreatedAt as number;
+        latestState = recState;
+        latestId = recId;
       }
     }
   }
   if (nextRepl !== null) {
     if (
-      original === null ||
-      ownProp(original, 'state') !== 'dropped' ||
-      ownProp(original, 'action') !== nextAction ||
-      successors[ownProp(original, 'intentId') as string] === true
+      !hasOriginal ||
+      originalState !== 'dropped' ||
+      originalAction !== nextAction ||
+      successors[originalId as string] === true
     ) {
       return failLocal('CONFLICT');
     }
-  } else if (
-    latest !== null &&
-    ownProp(latest, 'state') === 'dropped' &&
-    successors[ownProp(latest, 'intentId') as string] !== true
-  ) {
+  } else if (hasLatest && latestState === 'dropped' && successors[latestId as string] !== true) {
     return failLocal('CONFLICT');
   }
 }

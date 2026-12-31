@@ -67,7 +67,6 @@ function def(target: object, key: PropertyKey, value: unknown): void {
 }
 
 function ownProp(target: object, key: PropertyKey): unknown {
-  if (!objectHasOwn(target, key)) return undefined;
   const desc = objectGetOwnPropertyDescriptor(target, key);
   return desc !== undefined && objectHasOwn(desc, 'value') ? desc.value : undefined;
 }
@@ -137,18 +136,18 @@ function exactDataLocal(input: unknown, fields: readonly string[], code: CoreErr
     for (let i = 0; i < fields.length; i++) expected[fields[i]!] = true;
     if (expected['0'] !== true && objectHasOwn(input, '0')) return failLocal(code);
     if (expected['length'] !== true && objectHasOwn(input, 'length')) return failLocal(code);
-    const keys = reflectOwnKeys(input);
-    if (keys.length !== fields.length) return failLocal(code);
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i]!;
-      if (typeof k !== 'string' || expected[k] !== true) return failLocal(code);
-    }
     const copy = objectCreate(null) as Record<string, unknown>;
     for (let i = 0; i < fields.length; i++) {
       const f = fields[i]!;
       const desc = objectGetOwnPropertyDescriptor(input, f);
       if (!isOwnEnumData(desc)) return failLocal(code);
       def(copy, f, desc.value);
+    }
+    const keys = reflectOwnKeys(input);
+    if (keys.length !== fields.length) return failLocal(code);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      if (typeof k !== 'string' || expected[k] !== true) return failLocal(code);
     }
     return copy;
   } catch { return failLocal(code); }
@@ -245,33 +244,40 @@ export function reservationRef(identity: SolanaReservationIdentity): SolanaReser
 }
 
 export function identityFromEntry(entry: SolanaReservationEntry): SolanaReservationIdentity {
-  if (typeof entry !== 'object' || entry === null) return failLocal('INVALID_INPUT');
-  const intent = ownProp(entry, 'intent');
-  if (typeof intent !== 'object' || intent === null) return failLocal('INVALID_INPUT');
-  const out = objectCreate(objectProto) as Record<string, unknown>;
-  def(out, 'binding', ownProp(intent, 'binding'));
-  def(out, 'originProfileId', ownProp(intent, 'originProfileId'));
-  def(out, 'intentId', ownProp(intent, 'intentId'));
-  def(out, 'generation', ownProp(entry, 'generation'));
-  return objectFreeze(out) as unknown as SolanaReservationIdentity;
+  try {
+    if (typeof entry !== 'object' || entry === null) return failLocal('INVALID_INPUT');
+    const intent = ownProp(entry, 'intent');
+    if (typeof intent !== 'object' || intent === null) return failLocal('INVALID_INPUT');
+    const out = objectCreate(objectProto) as Record<string, unknown>;
+    def(out, 'binding', ownProp(intent, 'binding'));
+    def(out, 'originProfileId', ownProp(intent, 'originProfileId'));
+    def(out, 'intentId', ownProp(intent, 'intentId'));
+    def(out, 'generation', ownProp(entry, 'generation'));
+    return objectFreeze(out) as unknown as SolanaReservationIdentity;
+  } catch { return failLocal('INVALID_INPUT'); }
 }
 
 export const sameReservationRef = (a: SolanaReservationRef, b: SolanaReservationRef): boolean => {
-  if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) return false;
-  const ag = ownProp(a, 'generation');
-  const ai = ownProp(a, 'intentId');
-  const ap = ownProp(a, 'originProfileId');
-  return typeof ag === 'number' && ag === ownProp(b, 'generation') &&
-    typeof ai === 'string' && ai === ownProp(b, 'intentId') &&
-    typeof ap === 'string' && ap === ownProp(b, 'originProfileId');
+  try {
+    if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) return false;
+    const ag = ownProp(a, 'generation');
+    const ai = ownProp(a, 'intentId');
+    const ap = ownProp(a, 'originProfileId');
+    return typeof ag === 'number' && ag === ownProp(b, 'generation') &&
+      typeof ai === 'string' && ai === ownProp(b, 'intentId') &&
+      typeof ap === 'string' && ap === ownProp(b, 'originProfileId');
+  } catch { return false; }
 };
 
 export const sameReservationIdentity = (
   a: SolanaReservationIdentity | null | undefined, b: SolanaReservationIdentity | null | undefined,
-): boolean => a == null || b == null
-  ? a == null && b == null
-  : typeof a === 'object' && typeof b === 'object' &&
-    sameBindingLocal(ownProp(a, 'binding'), ownProp(b, 'binding')) && sameReservationRef(a, b);
+): boolean => {
+  try {
+    if (a == null || b == null) return a == null && b == null;
+    if (typeof a !== 'object' || typeof b !== 'object') return false;
+    return sameBindingLocal(ownProp(a, 'binding'), ownProp(b, 'binding')) && sameReservationRef(a, b);
+  } catch { return false; }
+};
 
 export const intentOrder = (a: SolanaIntentRecord, b: SolanaIntentRecord): number => {
   const ai = ownProp(a, 'intentId') as string;
@@ -410,74 +416,94 @@ export function parseReservationEntries(
   return objectFreeze(entries);
 }
 
+function snapshotEntries(entries: unknown): readonly SolanaReservationEntry[] | null {
+  try {
+    const len = arrayLength(entries, MAX_INTENTS_PER_TRADE);
+    const snap = new NativeArray<SolanaReservationEntry>(len);
+    for (let i = 0; i < len; i++) {
+      const desc = objectGetOwnPropertyDescriptor(entries as object, i);
+      if (!isOwnEnumData(desc) || typeof desc.value !== 'object' || desc.value === null) return null;
+      def(snap, i, desc.value);
+    }
+    return snap;
+  } catch { return null; }
+}
+
+function isEligibleInSnapshot(
+  snap: readonly SolanaReservationEntry[], entry: SolanaReservationEntry, profileId: string,
+): boolean {
+  try {
+    if (typeof entry !== 'object' || entry === null) return false;
+    if (!isHexLower(profileId, 32) || profileId === UNKNOWN_ORIGIN) return false;
+    let member = false;
+    for (let i = 0; i < snap.length; i++) {
+      if (snap[i] === entry) { member = true; break; }
+    }
+    if (!member) return false;
+    const record = ownProp(entry, 'intent');
+    if (typeof record !== 'object' || record === null) return false;
+    if (
+      ownProp(record, 'originProfileId') !== profileId ||
+      ownProp(record, 'state') !== 'cancelled' ||
+      ownProp(record, 'signature') !== null ||
+      ownProp(record, 'sendMarkedAt') !== null ||
+      ownProp(record, 'outcome') !== null ||
+      ownProp(record, 'replacementOf') !== null ||
+      ownProp(entry, 'replaces') !== null
+    ) {
+      return false;
+    }
+    const targetId = ownProp(record, 'intentId');
+    const targetAction = ownProp(record, 'action');
+    let latest: SolanaIntentRecord | null = null;
+    for (let i = 0; i < snap.length; i++) {
+      const candidate = snap[i]!;
+      const candIntent = ownProp(candidate, 'intent') as SolanaIntentRecord | undefined;
+      if (typeof candIntent !== 'object' || candIntent === null) return false;
+      const candReplaces = ownProp(candidate, 'replaces');
+      if (
+        ownProp(candIntent, 'replacementOf') === targetId ||
+        (typeof candReplaces === 'object' && candReplaces !== null && ownProp(candReplaces, 'intentId') === targetId)
+      ) {
+        return false;
+      }
+      if (ownProp(candIntent, 'action') === targetAction) {
+        if (latest === null || actionOrder(candIntent, latest) > 0) latest = candIntent;
+      }
+    }
+    return latest !== record;
+  } catch { return false; }
+}
+
 /** Preserve all four action heads as well as every signed, uncertain, foreign or linked record. */
 export function eligibleForRetirement(
   entries: readonly SolanaReservationEntry[], entry: SolanaReservationEntry, profileId: string,
 ): boolean {
-  if (!arrayIsArray(entries) || typeof entry !== 'object' || entry === null) return false;
-  if (!isHexLower(profileId, 32) || profileId === UNKNOWN_ORIGIN) return false;
-  let len = 0;
-  try { len = arrayLength(entries, MAX_INTENTS_PER_TRADE); } catch { return false; }
-  let member = false;
-  for (let i = 0; i < len; i++) {
-    if (ownProp(entries, i) === entry) { member = true; break; }
-  }
-  if (!member) return false;
-  const record = ownProp(entry, 'intent');
-  if (typeof record !== 'object' || record === null) return false;
-  if (
-    ownProp(record, 'originProfileId') !== profileId ||
-    ownProp(record, 'state') !== 'cancelled' ||
-    ownProp(record, 'signature') !== null ||
-    ownProp(record, 'sendMarkedAt') !== null ||
-    ownProp(record, 'outcome') !== null ||
-    ownProp(record, 'replacementOf') !== null ||
-    ownProp(entry, 'replaces') !== null
-  ) {
-    return false;
-  }
-  const targetId = ownProp(record, 'intentId');
-  const targetAction = ownProp(record, 'action');
-  let latest: SolanaIntentRecord | null = null;
-  for (let i = 0; i < len; i++) {
-    const candidate = ownProp(entries, i);
-    if (typeof candidate !== 'object' || candidate === null) return false;
-    const candIntent = ownProp(candidate, 'intent') as SolanaIntentRecord | undefined;
-    if (typeof candIntent !== 'object' || candIntent === null) return false;
-    const candReplaces = ownProp(candidate, 'replaces');
-    if (
-      ownProp(candIntent, 'replacementOf') === targetId ||
-      (typeof candReplaces === 'object' && candReplaces !== null && ownProp(candReplaces, 'intentId') === targetId)
-    ) {
-      return false;
-    }
-    if (ownProp(candIntent, 'action') === targetAction) {
-      if (latest === null || actionOrder(candIntent, latest) > 0) latest = candIntent;
-    }
-  }
-  return latest !== record;
+  const snap = snapshotEntries(entries);
+  if (snap === null) return false;
+  return isEligibleInSnapshot(snap, entry, profileId);
 }
 
 export function selectRetirementCandidate(
   entries: readonly SolanaReservationEntry[], profileId: string,
 ): SolanaReservationRef | null {
-  if (!arrayIsArray(entries)) return null;
-  let len = 0;
-  try { len = arrayLength(entries, MAX_INTENTS_PER_TRADE); } catch { return null; }
-  if (len !== MAX_INTENTS_PER_TRADE) return null;
-  let chosen: SolanaReservationEntry | null = null;
-  for (let i = 0; i < len; i++) {
-    const entry = ownProp(entries, i) as SolanaReservationEntry | undefined;
-    if (!entry || !eligibleForRetirement(entries, entry, profileId)) continue;
-    if (
-      chosen === null ||
-      actionOrder(
-        ownProp(entry, 'intent') as SolanaIntentRecord,
-        ownProp(chosen, 'intent') as SolanaIntentRecord,
-      ) < 0
-    ) {
-      chosen = entry;
+  const snap = snapshotEntries(entries);
+  if (snap === null || snap.length !== MAX_INTENTS_PER_TRADE) return null;
+  try {
+    let chosen: SolanaReservationEntry | null = null;
+    for (let i = 0; i < snap.length; i++) {
+      const entry = snap[i]!;
+      if (!isEligibleInSnapshot(snap, entry, profileId)) continue;
+      if (
+        chosen === null ||
+        actionOrder(
+          ownProp(entry, 'intent') as SolanaIntentRecord,
+          ownProp(chosen, 'intent') as SolanaIntentRecord,
+        ) < 0
+      ) {
+        chosen = entry;
+      }
     }
-  }
-  return chosen ? reservationRef(identityFromEntry(chosen)) : null;
+    return chosen ? reservationRef(identityFromEntry(chosen)) : null;
+  } catch { return null; }
 }

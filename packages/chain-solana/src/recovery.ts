@@ -127,7 +127,6 @@ function def(target: object, key: PropertyKey, value: unknown): void {
 }
 
 function ownProp(target: object, key: PropertyKey): unknown {
-  if (!objectHasOwn(target, key)) return undefined;
   const desc = objectGetOwnPropertyDescriptor(target, key);
   return desc !== undefined && objectHasOwn(desc, 'value') ? desc.value : undefined;
 }
@@ -264,18 +263,18 @@ function exactDataLocal(input: unknown, fields: readonly string[], code: CoreErr
     for (let i = 0; i < fields.length; i++) expected[fields[i]!] = true;
     if (expected['0'] !== true && objectHasOwn(input, '0')) return failLocal(code);
     if (expected['length'] !== true && objectHasOwn(input, 'length')) return failLocal(code);
-    const keys = reflectOwnKeys(input);
-    if (keys.length !== fields.length) return failLocal(code);
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i]!;
-      if (typeof k !== 'string' || expected[k] !== true) return failLocal(code);
-    }
     const copy = objectCreate(null) as Record<string, unknown>;
     for (let i = 0; i < fields.length; i++) {
       const f = fields[i]!;
       const desc = objectGetOwnPropertyDescriptor(input, f);
       if (!isOwnEnumData(desc)) return failLocal(code);
       def(copy, f, desc.value);
+    }
+    const keys = reflectOwnKeys(input);
+    if (keys.length !== fields.length) return failLocal(code);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      if (typeof k !== 'string' || expected[k] !== true) return failLocal(code);
     }
     return copy;
   } catch { return failLocal(code); }
@@ -352,7 +351,8 @@ function canonicalKeyLocal(input: unknown, code: CoreErrorCode): string {
 }
 
 function decodeBase64Local(input: unknown, maxBytes: number): Uint8Array {
-  const maxChars = Math.ceil(maxBytes / 3) * 4;
+  const rem = maxBytes % 3;
+  const maxChars = ((maxBytes - rem) / 3 + (rem === 0 ? 0 : 1)) * 4;
   if (typeof input !== 'string' || input.length === 0 || input.length > maxChars || (input.length & 3) !== 0) {
     return failLocal('INVALID_INPUT');
   }
@@ -761,7 +761,7 @@ export function recoveryExits(
     const terminal = escrow !== null && !funded;
     const custody = ownProp(snapshot, 'custody') as SolanaEscrowSnapshot['custody'];
     const blockedBy = custody !== null && typeof custody === 'object' ? ownProp(custody, 'payoutBlockedBy') : undefined;
-    const payoutBlocker = arrayIsArray(blockedBy) && objectHasOwn(blockedBy, '0')
+    const payoutBlocker = arrayIsArray(blockedBy)
       ? ownProp(blockedBy, '0') as 'vault-frozen' | 'rent-shortfall' | 'rent-unknown' | undefined
       : undefined;
     const paidOut = escrow !== null && ownProp(escrow, 'paidOut') === true;
@@ -782,25 +782,79 @@ export function recoveryExits(
   });
 }
 
+function parsePayoutOptionsLocal(input: unknown): PayoutOptions {
+  let createAta = true;
+  let maxRentTopUpLamports = '0';
+  if (input !== undefined) {
+    try {
+      if (typeof input !== 'object' || input === null || arrayIsArray(input)) return failLocal('INVALID_INPUT');
+      if (isTypedArray(input) || isBoxedString(input)) return failLocal('INVALID_INPUT');
+      const proto: unknown = objectGetPrototypeOf(input);
+      if (proto !== objectProto && proto !== null) return failLocal('INVALID_INPUT');
+      if (objectHasOwn(input, '0') || objectHasOwn(input, 'length')) return failLocal('INVALID_INPUT');
+      const ataDesc = objectGetOwnPropertyDescriptor(input, 'createAta');
+      if (ataDesc !== undefined) {
+        if (!isOwnEnumData(ataDesc) || typeof ataDesc.value !== 'boolean') return failLocal('INVALID_INPUT');
+        createAta = ataDesc.value;
+      }
+      const maxDesc = objectGetOwnPropertyDescriptor(input, 'maxRentTopUpLamports');
+      if (maxDesc !== undefined) {
+        if (!isOwnEnumData(maxDesc)) return failLocal('INVALID_INPUT');
+        decimalU64Local(maxDesc.value);
+        maxRentTopUpLamports = maxDesc.value as string;
+      }
+      const keys = reflectOwnKeys(input);
+      if (keys.length > 2) return failLocal('INVALID_INPUT');
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i]!;
+        if (k !== 'createAta' && k !== 'maxRentTopUpLamports') return failLocal('INVALID_INPUT');
+      }
+    } catch { return failLocal('INVALID_INPUT'); }
+  }
+  const out = objectCreate(objectProto) as Record<string, unknown>;
+  def(out, 'createAta', createAta);
+  def(out, 'maxRentTopUpLamports', maxRentTopUpLamports);
+  return objectFreeze(out) as unknown as PayoutOptions;
+}
+
 /** Unsigned message for one exit, planned with the client's C-L2 rules against a trusted finalized snapshot. */
 export function buildRecoveryMessage(
   document: SolanaRecoveryDocument, trade: BoundSolanaTrade, snapshot: SolanaEscrowSnapshot, exit: RecoveryExit,
-  role: SolanaRole, margins: SolanaMargins, recentBlockhash: string, options: PayoutOptions = {},
+  role: SolanaRole, margins: SolanaMargins, recentBlockhash: string, options?: PayoutOptions,
 ): CoreResult<{
   readonly plan: SolanaMessagePlan; readonly message: Uint8Array; readonly unsignedTransaction: Uint8Array;
 }> {
   return result(() => {
-    sameTrade(parseRecoveryDocument(document), trade);
+    const doc = parseRecoveryDocument(document);
+    sameTrade(doc, trade);
+    if (exit !== 'release' && exit !== 'refund' && exit !== 'payout') return failLocal('INVALID_INPUT');
+    if (role !== 'seller' && role !== 'buyer') return failLocal('INVALID_INPUT');
+    const docEscrow = ownProp(doc, 'escrow') as { readonly address: string };
+    if (!isTrustedSnapshot(snapshot) || ownProp(snapshot, 'escrowAddress') !== ownProp(docEscrow, 'address')) {
+      return failLocal('INVALID_INPUT');
+    }
+    const obs = ownProp(snapshot, 'observation') as SolanaEscrowSnapshot['observation'];
+    const binding = ownProp(obs, 'binding') as TradeBinding;
+    const tradeBinding = ownProp(trade, 'binding') as TradeBinding;
+    if (
+      ownProp(obs, 'finality') !== 'finalized' ||
+      ownProp(binding, 'chain') !== ownProp(tradeBinding, 'chain') ||
+      ownProp(binding, 'tradeId') !== ownProp(tradeBinding, 'tradeId') ||
+      ownProp(binding, 'networkId') !== ownProp(tradeBinding, 'networkId') ||
+      ownProp(binding, 'deploymentId') !== ownProp(tradeBinding, 'deploymentId')
+    ) {
+      return failLocal('INVALID_INPUT');
+    }
     const blockhash = canonicalKeyLocal(recentBlockhash, 'INVALID_INPUT');
     const cleanMargins = exit === 'release' || exit === 'refund' ? parseMarginsLocal(margins) : margins;
+    if ((exit === 'release' || exit === 'refund') && role !== 'seller') return failLocal('UNAUTHORIZED');
+    const cleanOptions = exit === 'payout' ? parsePayoutOptionsLocal(options) : undefined;
     const plan = value(
       exit === 'release'
         ? planRelease(trade, snapshot, role, cleanMargins)
         : exit === 'refund'
           ? planRefund(trade, snapshot, role, cleanMargins)
-          : exit === 'payout'
-            ? planPayout(trade, snapshot, role, options)
-            : failLocal('INVALID_INPUT'),
+          : planPayout(trade, snapshot, role, cleanOptions),
     );
     const message = compilePlan(plan, blockhash);
     const out = objectCreate(objectProto) as Record<string, unknown>;

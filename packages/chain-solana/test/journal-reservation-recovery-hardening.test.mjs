@@ -22,7 +22,7 @@ import {
   sameReservationRef, selectRetirementCandidate,
 } from '../src/reservation.ts';
 import { BUYER, connected, makeCluster, MARGINS, SELLER, setupClient } from './lifecycle-support.mjs';
-import { bindingOf, error as expectErr, key, makeRegistry, makeTerms, ok, request } from './support.mjs';
+import { bindingOf, error as expectErr, key, makeRegistry, makeTerms, ok, RENT_MIN, request } from './support.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 const PROFILE_A = 'a'.repeat(32);
@@ -191,6 +191,64 @@ test('reservation: arrayLength sparse+extra bug, O(1) exotic/Proxy DoS, getter/v
   }
   assert.equal(reservationGeneration(1), 1);
   throwsCode(() => reservationGeneration(1.5), 'INVALID_INPUT', 'gen-float');
+
+  // Finding 4: Proxy wrapping reparented Uint8Array(2M) hiding '0'/'length' must STILL reject in O(1)!
+  const hidingProxy = new Proxy(repU8, {
+    getOwnPropertyDescriptor(target, prop) {
+      if (prop === '0' || prop === 'length') return undefined;
+      return Reflect.getOwnPropertyDescriptor(target, prop);
+    },
+  });
+  const tHide = performance.now();
+  throwsCode(() => parseReservationRef(hidingProxy), 'INVALID_INPUT', 'hiding-proxy-ref');
+  throwsCode(() => parseReservationIdentity({
+    binding: hidingProxy, originProfileId: PROFILE_A, intentId: validId, generation: 1,
+  }), 'INVALID_INPUT', 'hiding-proxy-binding');
+  throwsCode(() => parseReservationEntries([{
+    generation: 1, intent: { ...makeRec(base, 1), binding: hidingProxy }, replaces: null,
+  }], binding, 2), 'INTEGRITY_FAILURE', 'hiding-nested-binding');
+  throwsCode(() => parseReservationEntries([{
+    generation: 1, intent: { ...makeRec(base, 1), outcome: hidingProxy }, replaces: null,
+  }], binding, 2), 'INTEGRITY_FAILURE', 'hiding-nested-outcome');
+  throwsCode(() => parseReservationEntries([{
+    generation: 1, intent: makeRec(base, 1), replaces: hidingProxy,
+  }], binding, 2), 'INTEGRITY_FAILURE', 'hiding-nested-replaces');
+  assert.ok(performance.now() - tHide < 100, 'hiding-0/length Proxy reparented Uint8Array must reject in O(1)');
+
+  // Non-canonical numeric keys, binding colon & >256 length, and DAG cycles in parseReservationEntries.
+  for (const badKey of ['01', '-1', '4294967295']) {
+    const weirdArr = new Array(1);
+    weirdArr[badKey] = 1;
+    throwsCode(() => arrayLength(weirdArr, 32), 'INTEGRITY_FAILURE', `noncanon-key-${badKey}`);
+  }
+  throwsCode(() => parseReservationIdentity({
+    binding: { ...binding, networkId: 'sol:bad' }, originProfileId: PROFILE_A, intentId: validId, generation: 1,
+  }), 'INVALID_INPUT', 'colon-networkId');
+  throwsCode(() => parseReservationIdentity({
+    binding: { ...binding, deploymentId: 'a'.repeat(257) },
+    originProfileId: PROFILE_A, intentId: validId, generation: 1,
+  }), 'INVALID_INPUT', 'long-deploymentId');
+  const ids2 = [idOf(10), idOf(11)].sort();
+  const cycA = { ...makeRec(base, 10), intentId: ids2[0], state: 'dropped', replacementOf: ids2[1] };
+  const cycB = { ...makeRec(base, 11), intentId: ids2[1], state: 'dropped', replacementOf: ids2[0] };
+  throwsCode(() => parseReservationEntries([
+    { generation: 1, intent: cycA, replaces: { originProfileId: PROFILE_A, intentId: ids2[1], generation: 2 } },
+    { generation: 2, intent: cycB, replaces: { originProfileId: PROFILE_A, intentId: ids2[0], generation: 1 } },
+  ], binding, 3), 'INTEGRITY_FAILURE', 'dag-cycle');
+
+  // Finding 6: Hostile Proxy throwing forged SolanaFailure('EXPIRED') on getOwnPropertyDescriptor must never leak.
+  const expTrap = { getOwnPropertyDescriptor() { throw Object.freeze(new SolanaFailure('EXPIRED')); } };
+  assert.equal(sameReservationRef(refA, new Proxy({}, expTrap)), false);
+  assert.equal(sameReservationIdentity(idA, new Proxy({}, expTrap)), false);
+  throwsCode(() => identityFromEntry(new Proxy({}, expTrap)), 'INVALID_INPUT', 'identityFromEntry-proxy');
+  const proxyEntries = new Proxy([...entries], {
+    getOwnPropertyDescriptor(t, k) {
+      if (k === '0') throw Object.freeze(new SolanaFailure('EXPIRED'));
+      return Reflect.getOwnPropertyDescriptor(t, k);
+    },
+  });
+  assert.equal(eligibleForRetirement(proxyEntries, entries[0], PROFILE_A), false);
+  assert.equal(selectRetirementCandidate(proxyEntries, PROFILE_A), null);
 });
 
 test('journal: Object.prototype.value, JSON.stringify/toJSON bypass, UncertainWrite D9 & forged errors', async () => {
@@ -372,6 +430,92 @@ test('journal: Object.prototype.value, JSON.stringify/toJSON bypass, UncertainWr
     Array.prototype.filter = origFilter;
     Array.prototype.includes = origIncludes;
   }
+
+  // Finding 2: loadedSnapshot must read `version` strictly once (no Proxy double-read TOCTOU).
+  let vReads = 0;
+  const toctouSnap = new Proxy({ version: 2, revision: 1, entries: [] }, {
+    getOwnPropertyDescriptor(target, prop) {
+      if (prop === 'version') {
+        vReads++;
+        if (vReads > 1) return { value: 999, enumerable: true, writable: true, configurable: true };
+      }
+      return Reflect.getOwnPropertyDescriptor(target, prop);
+    },
+  });
+  const loadedToctou = await loadIntents({
+    profileId: () => PROFILE_A, read: async () => ({ ok: true, value: toctouSnap }),
+    write: async () => ({ ok: true, value: 2 }),
+  }, trade);
+  assert.equal(loadedToctou.version, 2);
+  assert.equal(vReads, 1, 'loadedSnapshot must read version at most once');
+
+  // Finding 5: identityForRecord must not invoke getters, leak Proxy length errors, or accept invalid version.
+  let idfGetterHits = 0;
+  const getterRecs = [];
+  Object.defineProperty(getterRecs, 0, { enumerable: true, get() { idfGetterHits++; return cancelled1; } });
+  throwsCode(() => identityForRecord({ version: 1, records: getterRecs, reservations: [] }, cancelled1),
+    'INTEGRITY_FAILURE', 'idf-getter-elem');
+  assert.equal(idfGetterHits, 0);
+  let lenGets = 0;
+  const lenGetTrap = new Proxy([cancelled1], {
+    get(t, k, r) {
+      if (k === 'length') { lenGets++; throw Object.freeze(new SolanaFailure('EXPIRED')); }
+      return Reflect.get(t, k, r);
+    },
+  });
+  assert.equal(identityForRecord({ version: 1, records: lenGetTrap, reservations: [] }, cancelled1), null);
+  admitIntent(lenGetTrap, makeRec(base, 2));
+  assert.equal(lenGets, 0, 'identityForRecord and admitIntent must not invoke get(length)');
+  const lenDescTrap = new Proxy([cancelled1], {
+    getOwnPropertyDescriptor(t, k) {
+      if (k === 'length') throw Object.freeze(new SolanaFailure('EXPIRED'));
+      return Reflect.getOwnPropertyDescriptor(t, k);
+    },
+  });
+  throwsCode(() => identityForRecord({ version: 1, records: lenDescTrap, reservations: [] }, cancelled1),
+    'INTEGRITY_FAILURE', 'idf-len-desc-trap');
+  const fakeEntry = { generation: 1, intent: cancelled1, replaces: null };
+  throwsCode(() => identityForRecord({ version: 99, records: [cancelled1], reservations: [fakeEntry] }, cancelled1),
+    'INTEGRITY_FAILURE', 'idf-bad-version');
+
+  // Finding 6: admitIntent rejects sparse-32 and Proxy length/element traps with INTEGRITY_FAILURE (never EXPIRED).
+  throwsCode(() => admitIntent(new Array(32), makeRec(base, 2)), 'INTEGRITY_FAILURE', 'admit-sparse-32');
+  throwsCode(() => admitIntent(lenDescTrap, makeRec(base, 2)), 'INTEGRITY_FAILURE', 'admit-len-desc-trap');
+  const elemTrapArr = new Proxy([cancelled1], {
+    getOwnPropertyDescriptor(t, k) {
+      if (k === '0') throw Object.freeze(new SolanaFailure('EXPIRED'));
+      return Reflect.getOwnPropertyDescriptor(t, k);
+    },
+  });
+  throwsCode(() => admitIntentWithoutCapacity(elemTrapArr, makeRec(base, 2)),
+    'INTEGRITY_FAILURE', 'admit-elem-trap');
+  throwsCode(() => checkMigrationCapacity(1, elemTrapArr), 'INTEGRITY_FAILURE', 'cap-elem-trap');
+  assert.equal(chooseRetirementCandidate(new Proxy({}, {
+    getOwnPropertyDescriptor() { throw Object.freeze(new SolanaFailure('EXPIRED')); },
+  }), PROFILE_A), null);
+
+  // Finding 7: storeIntent rejects NaN/invalid expectedRevision; reserveIntentV2/storeIntentV2 preserve
+  // INTEGRITY_FAILURE on bad Ed25519 signature verification.
+  await rejectsCode(() => storeIntent({
+    profileId: () => PROFILE_A, read: async () => ({ ok: true, value: { revision: 0, records: [] } }),
+    write: async () => ({ ok: true, value: 1 }),
+  }, trade, Number.NaN, prepared), 'INTEGRITY_FAILURE', 'store-nan-expected');
+  const { signed } = await sampleIntentFixture();
+  const lastCh = signed.signature[signed.signature.length - 1];
+  const badSig = signed.signature.slice(0, -1) + (lastCh === '1' ? '2' : '1');
+  const badSigned = { ...structuredClone(signed), intentId: idOf(77), originProfileId: PROFILE_A, signature: badSig };
+  const sigIdent = { binding, originProfileId: PROFILE_A, intentId: badSigned.intentId, generation: 1 };
+  const v2Port = {
+    profileId: () => PROFILE_A,
+    read: async () => ({ ok: true, value: { revision: 0, records: [] } }),
+    write: async () => ({ ok: true, value: 1 }),
+    reserve: async () => ({ ok: true, value: { identity: sigIdent, record: badSigned, revision: 2 } }),
+    update: async () => ({ ok: true, value: 2 }),
+  };
+  await rejectsCode(() => reserveIntentV2(v2Port, trade, 1, badSigned, null, null),
+    'INTEGRITY_FAILURE', 'reserve-bad-ed25519-sig');
+  await rejectsCode(() => storeIntentV2(v2Port, trade, 1, sigIdent, badSigned),
+    'INTEGRITY_FAILURE', 'storev2-bad-ed25519-sig');
 });
 
 test('recovery: Object.prototype[0] blocker forgery, recoveryBinding validation, O(1) exotics & pad bits', async () => {
@@ -490,6 +634,90 @@ test('recovery: Object.prototype[0] blocker forgery, recoveryBinding validation,
   expectErr(buildRecoveryMessage(
     fundedEnv.document, fundedEnv.trade, fundedSnap, 'release', 'buyer', MARGINS, BLOCKHASH,
   ), 'UNAUTHORIZED');
+
+  // Finding 1: Object.prototype.{maxRentTopUpLamports,createAta} must NEVER authorize rent top-up spend or drop ATA,
+  // hostile options getters must never smuggle forged SolanaFailure, and Array.prototype.includes must not bypass role!
+  const shortEnv = recoveryWorld('native');
+  shortEnv.cluster.setEscrow({ state: 1 }, Number(shortEnv.terms.amountBaseUnits) + RENT_MIN - 1000);
+  const shortSnap = await shortEnv.read();
+  const splEnv = recoveryWorld('spl');
+  splEnv.cluster.setEscrow({ state: 1 });
+  const splSnap = await splEnv.read();
+  Object.defineProperty(Object.prototype, 'maxRentTopUpLamports', {
+    value: '100000000', configurable: true, writable: true,
+  });
+  Object.defineProperty(Object.prototype, 'createAta', { value: false, configurable: true, writable: true });
+  try {
+    expectErr(buildRecoveryMessage(
+      shortEnv.document, shortEnv.trade, shortSnap, 'payout', 'buyer', MARGINS, BLOCKHASH,
+    ), 'LIMIT_EXCEEDED');
+    expectErr(buildRecoveryMessage(
+      shortEnv.document, shortEnv.trade, shortSnap, 'payout', 'buyer', MARGINS, BLOCKHASH, {},
+    ), 'LIMIT_EXCEEDED');
+    const splMsg = ok(buildRecoveryMessage(
+      splEnv.document, splEnv.trade, splSnap, 'payout', 'buyer', MARGINS, BLOCKHASH,
+    ));
+    assert.equal(splMsg.plan.shape.createAta, true, 'Object.prototype.createAta=false must not suppress ATA');
+  } finally {
+    delete Object.prototype.maxRentTopUpLamports;
+    delete Object.prototype.createAta;
+  }
+
+  let optHits = 0;
+  const smuggleOpts = {};
+  Object.defineProperty(smuggleOpts, 'createAta', {
+    enumerable: true, get() { optHits++; throw Object.freeze(new SolanaFailure('EXPIRED')); },
+  });
+  expectErr(buildRecoveryMessage(
+    splEnv.document, splEnv.trade, splSnap, 'payout', 'buyer', MARGINS, BLOCKHASH, smuggleOpts,
+  ), 'INVALID_INPUT');
+  expectErr(buildRecoveryMessage(
+    splEnv.document, splEnv.trade, splSnap, 'payout', 'buyer', MARGINS, BLOCKHASH, { extra: true },
+  ), 'INVALID_INPUT');
+  expectErr(buildRecoveryMessage(
+    splEnv.document, splEnv.trade, splSnap, 'payout', 'buyer', MARGINS, BLOCKHASH, { createAta: 'yes' },
+  ), 'INVALID_INPUT');
+  expectErr(buildRecoveryMessage(
+    splEnv.document, splEnv.trade, splSnap, 'payout', 'buyer', MARGINS, BLOCKHASH, { maxRentTopUpLamports: 'bad' },
+  ), 'INVALID_INPUT');
+  assert.equal(optHits, 0, 'hostile options getter must not be invoked');
+
+  const origInc = Array.prototype.includes;
+  Array.prototype.includes = () => true;
+  try {
+    expectErr(buildRecoveryMessage(
+      fundedEnv.document, fundedEnv.trade, fundedSnap, 'release', 'buyer', MARGINS, BLOCKHASH,
+    ), 'UNAUTHORIZED');
+    expectErr(buildRecoveryMessage(
+      fundedEnv.document, fundedEnv.trade, fundedSnap, 'refund', 'buyer', MARGINS, BLOCKHASH,
+    ), 'UNAUTHORIZED');
+    expectErr(buildRecoveryMessage(
+      fundedEnv.document, fundedEnv.trade, fundedSnap, 'payout', 'attacker', MARGINS, BLOCKHASH,
+    ), 'INVALID_INPUT');
+  } finally {
+    Array.prototype.includes = origInc;
+  }
+
+  // Finding 3: Math.ceil poisoning must neither break nor throw raw foreign errors out of parseRecoveryDocument.
+  const origCeil = Math.ceil;
+  Math.ceil = () => { throw new Error('CEIL_POISON'); };
+  try {
+    assert.equal(parseRecoveryDocument(env.document).termsHash, env.document.termsHash);
+  } finally {
+    Math.ceil = origCeil;
+  }
+
+  // Finding 4: hiding-0/length Proxy over reparented Uint8Array(2M) must reject in O(1) in recovery.ts too.
+  const hidingDoc = new Proxy(repU8, {
+    getOwnPropertyDescriptor(target, prop) {
+      if (prop === '0' || prop === 'length') return undefined;
+      return Reflect.getOwnPropertyDescriptor(target, prop);
+    },
+  });
+  const tHideRec = performance.now();
+  throwsCode(() => parseRecoveryDocument(hidingDoc), 'INVALID_INPUT', 'hiding-doc');
+  expectErr(recoveryExits(env.document, env.trade, terminalSnap, hidingDoc), 'INVALID_INPUT');
+  assert.ok(performance.now() - tHideRec < 100, 'hiding Proxy must reject in O(1) in recovery.ts');
 });
 
 test('subprocess: full prototype pollution immunity across reservation, journal, and recovery', () => {
@@ -563,6 +791,7 @@ const trapProps = [
   'programDataAddress', 'programDataSha256', 'artifactSha256', 'state', 'paidOut', 'chainTimeSeconds',
   'deadlineSeconds', 'exits', 'exit', 'open', 'reason', 'plan', 'message', 'unsignedTransaction', 'retryable',
   'action', 'correlationId', 'messageKey', 'chain', 'tradeId', 'submitMarginSeconds', 'releaseMarginSeconds',
+  'createAta', 'maxRentTopUpLamports',
 ];
 const descProps = ['get', 'set', 'enumerable', 'writable', 'configurable'];
 for (let i = 0; i < trapProps.length; i++) {
@@ -625,7 +854,7 @@ assert.equal(badExits.ok, false);
 assert.equal(badExits.error.code, 'INVALID_INPUT');
 
 // Phase 2: TOTAL prototype pollution (numeric indices, descriptor keys, Array, String, RegExp, BigInt, Set, Map,
-// Uint8Array, JSON) for all self-contained hardened paths!
+// Uint8Array, Math.ceil, JSON) for all self-contained hardened paths!
 const idxProps = ['0', '1'];
 for (let i = 0; i < idxProps.length; i++) {
   const d = Object.create(null);
@@ -675,6 +904,7 @@ const zeroLenDesc = Object.create(null);
 zeroLenDesc.get = () => 0;
 zeroLenDesc.configurable = true;
 Object.defineProperty(Uint8Array.prototype, 'length', zeroLenDesc);
+Math.ceil = boom;
 JSON.parse = boom;
 
 // Phase 2 self-contained calls across all 3 modules!
