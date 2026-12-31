@@ -24,6 +24,9 @@ const typedArrayProto = objectGetPrototypeOf(NativeUint8Array.prototype);
 const typedArrayBufferGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(typedArrayProto, 'buffer').get);
 const typedArrayByteLengthGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(typedArrayProto, 'byteLength').get);
 const bufferFrom = Buffer.from.bind(Buffer);
+const hashProto = objectGetPrototypeOf(createHash('sha256'));
+const hashUpdate = Function.prototype.call.bind(hashProto.update);
+const hashDigest = Function.prototype.call.bind(hashProto.digest);
 const isProxy = types.isProxy;
 const isPromise = types.isPromise;
 const isUint8Array = types.isUint8Array;
@@ -82,7 +85,7 @@ function getTrustedMethod(obj, key) {
   while (cur !== null && cur !== objectPrototype) {
     if (isProxy(cur)) return undefined;
     const desc = objectGetOwnPropertyDescriptor(cur, key);
-    if (desc) return isDataDesc(desc) && typeof desc.value === 'function' ? desc.value : undefined;
+    if (desc) return isDataDesc(desc) && typeof desc.value === 'function' && !isProxy(desc.value) ? desc.value : undefined;
     cur = objectGetPrototypeOf(cur);
   }
   return undefined;
@@ -101,7 +104,7 @@ function pinPromiseCtor(p) {
       desc.value = NativePromise;
       desc.writable = false;
       desc.enumerable = false;
-      desc.configurable = true;
+      desc.configurable = false;
       objectDefineProperty(p, 'constructor', desc);
     }
   }
@@ -171,9 +174,11 @@ export function verifyLocalBackup(page, row, backup, passphrase) {
     const backupBytes = new NativeUint8Array(byteLen);
     for (let i = 0; i < byteLen; i++) backupBytes[i] = backup[i];
     const backupBuffer = bufferFrom(typedArrayBufferGet(backupBytes), 0, byteLen);
-    const expectedSha256 = createHash('sha256').update(backupBytes).digest('hex');
+    const digest = createHash('sha256');
+    hashUpdate(digest, backupBytes);
+    const expectedSha256 = hashDigest(digest, 'hex');
 
-    const formOpts = {};
+    const formOpts = objectCreate(null);
     def(formOpts, 'name', 'Authenticate a backup file against this profile');
     def(formOpts, 'exact', true);
     const form = assertLocator(fnCall(pageGetByRole, page, 'form', formOpts), 'form locator');
@@ -181,7 +186,7 @@ export function verifyLocalBackup(page, row, backup, passphrase) {
     const formGetByRole = getTrustedMethod(form, 'getByRole');
     assertOk(typeof formGetByLabel === 'function' && typeof formGetByRole === 'function', 'form must provide getByLabel and getByRole');
 
-    const exactOpts = {};
+    const exactOpts = objectCreate(null);
     def(exactOpts, 'exact', true);
     const file = assertLocator(fnCall(formGetByLabel, form, 'Backup file to authenticate', exactOpts), 'file locator');
     const fileSetInputFiles = getTrustedMethod(file, 'setInputFiles');
@@ -193,7 +198,7 @@ export function verifyLocalBackup(page, row, backup, passphrase) {
     const passwordInputValue = getTrustedMethod(password, 'inputValue');
     assertOk(typeof passwordFill === 'function' && typeof passwordInputValue === 'function', 'password locator must provide fill and inputValue');
 
-    const uploadPayload = {};
+    const uploadPayload = objectCreate(null);
     def(uploadPayload, 'name', 'local-check.backup');
     def(uploadPayload, 'mimeType', 'application/octet-stream');
     def(uploadPayload, 'buffer', backupBuffer);
@@ -203,7 +208,7 @@ export function verifyLocalBackup(page, row, backup, passphrase) {
     const rawFill = fnCall(passwordFill, password, passphrase);
     if (isPromise(rawFill)) assertNotProxyOrThenable(await prepareSafeAwait(rawFill)); else prepareSafeAwait(rawFill);
 
-    const btnOpts = {};
+    const btnOpts = objectCreate(null);
     def(btnOpts, 'name', 'Verify this backup file');
     def(btnOpts, 'exact', true);
     const btn = assertLocator(fnCall(formGetByRole, form, 'button', btnOpts), 'verify button');

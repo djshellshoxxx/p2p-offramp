@@ -1,11 +1,11 @@
 /** Development-only upstream relay process. No download, public listener, identity or app wiring. */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { spawn, execFile } from 'node:child_process';
+import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
-import { isAbsolute } from 'node:path';
+import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { types } from 'node:util';
 import { setTimeout as pause } from 'node:timers/promises';
 
@@ -26,20 +26,33 @@ const objectIsExtensible = Object.isExtensible;
 const objectPrototype = Object.prototype;
 const reflectOwnKeys = Reflect.ownKeys;
 const arrayIsArray = Array.isArray;
-const arrayPrototype = Array.prototype;
 const numberIsSafeInteger = Number.isSafeInteger;
 const dateNow = Date.now.bind(Date);
 const jsonParse = JSON.parse;
 const stringIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
+const stringEndsWith = Function.prototype.call.bind(String.prototype.endsWith);
 const stringToLowerCase = Function.prototype.call.bind(String.prototype.toLowerCase);
 const stringTrim = Function.prototype.call.bind(String.prototype.trim);
 const regExpExec = Function.prototype.call.bind(RegExp.prototype.exec);
-const typedArrayBufferGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(objectGetPrototypeOf(NativeUint8Array.prototype), 'buffer').get);
-const nativeFetch = globalThis.fetch;
-const AbortSignalTimeout = AbortSignal.timeout.bind(AbortSignal);
+const typedArrayProto = objectGetPrototypeOf(NativeUint8Array.prototype);
+const typedArrayBufferGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(typedArrayProto, 'buffer').get);
+const typedArrayByteLengthGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(typedArrayProto, 'byteLength').get);
+const bufferFrom = Buffer.from.bind(Buffer);
+const hashProto = objectGetPrototypeOf(createHash('sha256'));
+const hashUpdate = Function.prototype.call.bind(hashProto.update);
+const hashDigest = Function.prototype.call.bind(hashProto.digest);
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+const utf8Decode = utf8Decoder.decode.bind(utf8Decoder);
+const FS_O_RDONLY = fsConstants.O_RDONLY;
+const FS_O_NOFOLLOW = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+const FS_O_NONBLOCK = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
+const FS_S_IFMT = fsConstants.S_IFMT;
+const FS_S_IFREG = fsConstants.S_IFREG;
 const isProxy = types.isProxy;
 const isPromise = types.isPromise;
+const isUint8Array = types.isUint8Array;
 const HEX64_RE = /^[0-9a-f]{64}$/;
+const MAX_NIP11_BYTES = 65536;
 const START_OPTIONS_ALLOWED = objectCreate(null);
 START_OPTIONS_ALLOWED.auth = true;
 START_OPTIONS_ALLOWED.eagerAuth = true;
@@ -120,7 +133,7 @@ function pinPromiseCtor(p) {
       desc.value = NativePromise;
       desc.writable = false;
       desc.enumerable = false;
-      desc.configurable = true;
+      desc.configurable = false;
       objectDefineProperty(p, 'constructor', desc);
     }
   }
@@ -137,28 +150,7 @@ function isSafeNativePromise(value) {
   return isDataDesc(protoCtor) && protoCtor.value === NativePromise;
 }
 
-function hasThenableProperty(value) {
-  let cur = value;
-  while (cur !== null) {
-    if (isProxy(cur)) return true;
-    const desc = objectGetOwnPropertyDescriptor(cur, 'then');
-    if (desc) {
-      if (objectHasOwn(desc, 'get') || objectHasOwn(desc, 'set')) return true;
-      return typeof desc.value === 'function';
-    }
-    cur = objectGetPrototypeOf(cur);
-  }
-  return false;
-}
-
-function assertNotProxyOrThenable(value) {
-  if ((typeof value === 'object' && value !== null) || typeof value === 'function') {
-    assertOk(!isProxy(value), 'unexpected Proxy value');
-    assertOk(!hasThenableProperty(value), 'unexpected non-Promise thenable');
-  }
-}
-
-const rawPin = jsonParse(await readFile(new URL('../fixtures/nostr-relay/nak.json', import.meta.url), 'utf8'));
+const rawPin = jsonParse(readFileSync(new URL('../fixtures/nostr-relay/nak.json', import.meta.url), 'utf8'));
 assertOk(isPlainNonProxy(rawPin), 'nak pin must be a plain object');
 const rawBinaryPin = ownData(rawPin, 'binary');
 assertOk(isPlainNonProxy(rawBinaryPin), 'nak binary pin must be a plain object');
@@ -193,7 +185,7 @@ function buildSanitizedEnv() {
 }
 
 function runVersionCheck(binary, env) {
-  return pinPromiseCtor(new NativePromise((resolve, reject) => {
+  return pinPromiseCtor(new NativePromise((resolvePromise, reject) => {
     const opts = objectCreate(null);
     opts.env = env;
     opts.timeout = 5_000;
@@ -203,8 +195,72 @@ function runVersionCheck(binary, env) {
     def(args, 0, '--version');
     execFile(binary, args, opts, (error, stdout) => {
       if (error) reject(error);
-      else resolve(typeof stdout === 'string' ? stdout : '');
+      else resolvePromise(typeof stdout === 'string' ? stdout : '');
     });
+  }));
+}
+
+function probeNip11(port) {
+  return pinPromiseCtor(new NativePromise((resolvePromise, reject) => {
+    let settled = false;
+    const finish = (err, text) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolvePromise(text);
+    };
+    const headers = objectCreate(null);
+    headers.Accept = 'application/nostr+json';
+    const reqOpts = objectCreate(null);
+    reqOpts.hostname = '127.0.0.1';
+    reqOpts.port = port;
+    reqOpts.path = '/';
+    reqOpts.method = 'GET';
+    reqOpts.headers = headers;
+    reqOpts.timeout = 300;
+    const req = httpRequest(reqOpts, res => {
+      // Explicit HTTP 200 check refuses 3xx redirects without following them to any other host/port.
+      if (res.statusCode !== 200) {
+        res.resume();
+        finish(new NativeError('Relay NIP-11 probe returned non-200 status'));
+        return;
+      }
+      const chunks = [];
+      let total = 0;
+      let chunkIdx = 0;
+      res.on('data', chunk => {
+        const bytes = isUint8Array(chunk) ? chunk : bufferFrom(chunk);
+        const len = typedArrayByteLengthGet(bytes);
+        total += len;
+        if (total > MAX_NIP11_BYTES) {
+          req.destroy();
+          finish(new NativeError('Relay NIP-11 response exceeded size limit'));
+          return;
+        }
+        def(chunks, chunkIdx++, bytes);
+      });
+      res.on('end', () => {
+        try {
+          const combined = new NativeUint8Array(total);
+          let offset = 0;
+          for (let i = 0; i < chunkIdx; i++) {
+            const c = chunks[i];
+            const len = typedArrayByteLengthGet(c);
+            for (let j = 0; j < len; j++) combined[offset + j] = c[j];
+            offset += len;
+          }
+          finish(null, utf8Decode(combined));
+        } catch (err) {
+          finish(err);
+        }
+      });
+      res.on('error', err => finish(err));
+    });
+    req.on('timeout', () => {
+      req.destroy(new NativeError('Relay NIP-11 probe timed out'));
+    });
+    req.on('error', err => finish(err));
+    req.end();
   }));
 }
 
@@ -217,15 +273,21 @@ export function verifyNak(binary = undefined) {
       const env = process.env;
       candidate = typeof env === 'object' && env !== null && !isProxy(env) ? ownData(env, 'P2P_NAK') : undefined;
     }
-    assertOk(typeof candidate === 'string' && candidate.length > 0 && stringIndexOf(candidate, '\0') === -1 && isAbsolute(candidate),
+    assertOk(typeof candidate === 'string' && candidate.length > 0 && stringIndexOf(candidate, '\0') === -1 && isAbsolute(candidate) &&
+      !stringEndsWith(candidate, '/') && !stringEndsWith(candidate, '\\'),
       'Set P2P_NAK to the absolute path of the pinned nak binary');
 
-    const openFlags = fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0);
-    const fd = openSync(candidate, openFlags);
+    // Canonicalize the parent directory so parent symlinks are resolved before opening the final component with O_NOFOLLOW.
+    // Note: Node child_process lacks fexecve, so execFile/spawn still execute by canonical path after fd verification.
+    const realParent = realpathSync(dirname(candidate));
+    const canonicalPath = resolve(realParent, basename(candidate));
+    const openFlags = FS_O_RDONLY | FS_O_NOFOLLOW | FS_O_NONBLOCK;
+    const fd = openSync(canonicalPath, openFlags);
     try {
       const info = fstatSync(fd);
-      assertOk(info.isFile(), 'P2P_NAK must name a regular file');
-      assertOk((info.mode & 0o002) === 0, 'P2P_NAK must not be world-writable');
+      const mode = ownData(info, 'mode');
+      assertOk(numberIsSafeInteger(mode) && (mode & FS_S_IFMT) === FS_S_IFREG, 'P2P_NAK must name a regular file');
+      assertOk((mode & 0o002) === 0, 'P2P_NAK must not be world-writable');
       const digest = createHash('sha256');
       const chunk = new NativeUint8Array(65536);
       for (;;) {
@@ -233,21 +295,21 @@ export function verifyNak(binary = undefined) {
         assertOk(numberIsSafeInteger(bytesRead) && bytesRead >= 0 && bytesRead <= 65536, 'invalid read count');
         if (bytesRead === 0) break;
         const slice = bytesRead === 65536 ? chunk : new NativeUint8Array(typedArrayBufferGet(chunk), 0, bytesRead);
-        digest.update(slice);
+        hashUpdate(digest, slice);
       }
-      assertEqual(digest.digest('hex'), PIN_SHA256, 'Native relay binary does not match the release digest');
+      assertEqual(hashDigest(digest, 'hex'), PIN_SHA256, 'Native relay binary does not match the release digest');
     } finally {
       closeSync(fd);
     }
 
-    const versionStdout = await runVersionCheck(candidate, buildSanitizedEnv());
+    const versionStdout = await runVersionCheck(canonicalPath, buildSanitizedEnv());
     assertEqual(stringTrim(versionStdout), `nak version ${PIN_VERSION}`);
-    return candidate;
+    return canonicalPath;
   })());
 }
 
 function vacantPort() {
-  return pinPromiseCtor(new NativePromise((resolve, reject) => {
+  return pinPromiseCtor(new NativePromise((resolvePromise, reject) => {
     const server = createServer();
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
@@ -256,7 +318,7 @@ function vacantPort() {
       server.close(error => {
         if (error) reject(error);
         else if (!numberIsSafeInteger(port) || port <= 0 || port > 65535) reject(new NativeError('Invalid loopback port'));
-        else resolve(port);
+        else resolvePromise(port);
       });
     });
   }));
@@ -266,15 +328,15 @@ function exited(child) {
   return child.exitCode !== null || child.signalCode !== null;
 }
 
-function waitForExit(child, timeoutMs) {
+function waitForExit(child, hasSpawnError, timeoutMs) {
   return pinPromiseCtor((async () => {
     const deadline = dateNow() + timeoutMs;
-    while (!exited(child) && dateNow() < deadline) {
+    while (!hasSpawnError() && !exited(child) && dateNow() < deadline) {
       const p = pinPromiseCtor(pause(20));
       assertOk(isSafeNativePromise(p), 'pause must return native promise');
       await p;
     }
-    return exited(child);
+    return hasSpawnError() || exited(child);
   })());
 }
 
@@ -339,6 +401,7 @@ export function startNak(options = undefined) {
     spawnOpts.stdio = stdio;
     const child = spawn(executable, args, spawnOpts);
     let spawnError = false;
+    const hasSpawnError = () => spawnError;
     child.once('error', () => { spawnError = true; });
     // Drain upstream diagnostic output without retaining event bodies or secret material.
     child.stdout.resume();
@@ -350,33 +413,21 @@ export function startNak(options = undefined) {
         closing = pinPromiseCtor((async () => {
           if (spawnError || exited(child)) return;
           child.kill('SIGTERM');
-          if (!(await waitForExit(child, 2_000))) {
+          if (!(await waitForExit(child, hasSpawnError, 2_000))) {
             child.kill('SIGKILL');
-            assertOk(await waitForExit(child, 2_000), 'Owned native relay did not exit');
+            assertOk(await waitForExit(child, hasSpawnError, 2_000), 'Owned native relay did not exit');
           }
         })());
       }
       return closing;
     };
 
-    const httpUrl = `http://127.0.0.1:${port}/`;
     try {
       const deadline = dateNow() + 8_000;
       while (dateNow() < deadline) {
         assertOk(!spawnError && !exited(child), 'Owned native relay exited during startup');
         try {
-          const headers = objectCreate(null);
-          headers.Accept = 'application/nostr+json';
-          const fetchOpts = objectCreate(null);
-          fetchOpts.headers = headers;
-          fetchOpts.signal = AbortSignalTimeout(300);
-          const fetchPromise = pinPromiseCtor(nativeFetch(httpUrl, fetchOpts));
-          assertOk(isSafeNativePromise(fetchPromise), 'fetch must return native promise');
-          const response = await fetchPromise;
-          assertOk(response && response.ok === true, 'relay NIP-11 probe failed');
-          const textPromise = pinPromiseCtor(response.text());
-          assertOk(isSafeNativePromise(textPromise), 'response.text must return native promise');
-          const rawText = await textPromise;
+          const rawText = await probeNip11(port);
           const info = jsonParse(rawText);
           assertOk(isPlainNonProxy(info), 'relay NIP-11 info must be a plain object');
           assertEqual(ownData(info, 'name'), 'nak serve');
