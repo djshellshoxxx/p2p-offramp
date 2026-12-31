@@ -99,11 +99,15 @@ export function settlementView(trade: TerminalTrade, evidence: SettlementEvidenc
   }
   if (logCount !== 1 && logCount !== 2) return fail('INTEGRITY_FAILURE');
 
-  const firstRaw = ownData(rawLogs, '0') as SettlementEvidence['logs'][number];
-  const secondRaw = logCount === 2 ? (ownData(rawLogs, '1') as SettlementEvidence['logs'][number]) : undefined;
-
-  const exit = decodeEscrowLog(tradeEscrow, firstRaw);
-  const credit = secondRaw !== undefined ? decodeEscrowLog(tradeEscrow, secondRaw) : undefined;
+  const firstRaw = ownData(rawLogs, '0');
+  assertNonArrayObject(firstRaw);
+  const exit = decodeEscrowLog(tradeEscrow, firstRaw as SettlementEvidence['logs'][number]);
+  let credit: ReturnType<typeof decodeEscrowLog> | undefined;
+  if (logCount === 2) {
+    const secondRaw = ownData(rawLogs, '1');
+    assertNonArrayObject(secondRaw);
+    credit = decodeEscrowLog(tradeEscrow, secondRaw as SettlementEvidence['logs'][number]);
+  }
 
   const exitKind = ownString(exit, 'kind');
   const exitTradeId = ownString(exit, 'tradeId');

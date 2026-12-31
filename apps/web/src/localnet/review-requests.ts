@@ -248,7 +248,11 @@ export function reviewedTermsRequest(
 }
 
 export function reviewedTransactionRequest(request: EvmPreparedRequest): LocalnetWalletRequest {
-  if (typeof request !== 'object' || request === null || arrayIsArray(request)) invalidInput();
+  try {
+    if (typeof request !== 'object' || request === null || arrayIsArray(request)) invalidInput();
+  } catch {
+    invalidInput();
+  }
   const from = requireString(ownData(request, 'from'), false);
   const to = requireString(ownData(request, 'to'), false);
   const data = requireString(ownData(request, 'data'), false);

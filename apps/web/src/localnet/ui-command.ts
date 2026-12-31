@@ -77,7 +77,7 @@ function pinPromise<T>(executor: (resolve: (value: T) => void, reject: (reason?:
 function isCrossRealmPromiseProto(proto: object): boolean {
   try {
     const parent = objectGetPrototypeOf(proto);
-    if (parent === null || parent === promiseProto || objectGetPrototypeOf(parent) !== null) return false;
+    if (parent === null || parent === objectPrototype || parent === promiseProto || objectGetPrototypeOf(parent) !== null) return false;
     const tagDesc = objectGetOwnPropertyDescriptor(proto, symbolToStringTag);
     const thenDesc = objectGetOwnPropertyDescriptor(proto, 'then');
     return !!tagDesc && objectHasOwn(tagDesc, 'value') && tagDesc.value === 'Promise' &&
@@ -149,7 +149,7 @@ function observeOutcome(value: unknown, onOk: (resolved: unknown) => void, onErr
       safeErr(new NativeTypeError('Invalid promise outcome.'));
       return;
     }
-    if (ownCtorDesc === undefined && isPromiseProtoCtorIntact() && isSpeciesIntact()) {
+    if (proto === promiseProto && ownCtorDesc === undefined && isPromiseProtoCtorIntact() && isSpeciesIntact()) {
       try {
         fnCall(promiseThen, value as Promise<unknown>, safeOk, safeErr);
         return;

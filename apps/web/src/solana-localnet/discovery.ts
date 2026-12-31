@@ -102,9 +102,31 @@ function readEventDetail(event: Event): unknown {
   }
 }
 
+const objectGetPrototypeOf = Object.getPrototypeOf;
+const objectPrototype = Object.prototype;
+const MAX_PROTO_DEPTH = 32;
+
+function readWalletName(wallet: object): unknown {
+  let cursor: object | null = wallet;
+  for (let depth = 0; depth < MAX_PROTO_DEPTH; depth++) {
+    if (cursor === null || cursor === objectPrototype) return undefined;
+    const desc = objectGetOwnPropertyDescriptor(cursor, 'name');
+    if (desc !== undefined) {
+      if (objectHasOwn(desc, 'value')) return desc.value;
+      if (objectHasOwn(desc, 'get') && typeof desc.get === 'function') {
+        return fnCall(desc.get as (this: object) => unknown, wallet);
+      }
+      return undefined;
+    }
+    cursor = objectGetPrototypeOf(cursor);
+  }
+  return undefined;
+}
+
 export function discoverSolanaWallets(onChange: (wallets: readonly DiscoveredSolanaWallet[]) => void): () => void {
   if (typeof onChange !== 'function') throw new NativeTypeError('onChange must be a function.');
-  const target = NativeWindow ?? (typeof globalThis.window === 'object' && globalThis.window !== null ? globalThis.window : null);
+  const candidate: unknown = NativeWindow !== null ? NativeWindow : globalThis.window;
+  const target = typeof candidate === 'object' && candidate !== null ? (candidate as object) : null;
   if (!target) throw new NativeTypeError('Window event target is unavailable.');
 
   const entries: DiscoveredSolanaWallet[] = [];
@@ -155,7 +177,7 @@ export function discoverSolanaWallets(onChange: (wallets: readonly DiscoveredSol
           const wallet = inputs[i];
           if (closed || entryCount >= MAX_WALLETS || !wallet || typeof wallet !== 'object' || hasWallet(wallet)) continue;
           try {
-            const name = (wallet as { readonly name?: unknown }).name;
+            const name = readWalletName(wallet);
             // Re-check invariants after getter execution to defend against reentrant register()/stop() TOCTOU.
             if (closed || entryCount >= MAX_WALLETS || hasWallet(wallet)) continue;
             if (typeof name !== 'string' || name.length === 0 || name.length > 80) continue;
@@ -188,6 +210,7 @@ export function discoverSolanaWallets(onChange: (wallets: readonly DiscoveredSol
   objectFreeze(api);
 
   const register = (event: Event) => {
+    if (closed) return;
     try {
       const callback = readEventDetail(event);
       if (typeof callback === 'function') callback(api);
@@ -197,6 +220,20 @@ export function discoverSolanaWallets(onChange: (wallets: readonly DiscoveredSol
   };
 
   let usedNativeTarget = false;
+  let capturedRemoveFn: ((...args: unknown[]) => unknown) | null = null;
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (usedNativeTarget) {
+      try { fnCall(nativeRemoveEventListener!, target as EventTarget, 'wallet-standard:register-wallet', register); } catch { /* ignore */ }
+    } else if (capturedRemoveFn) {
+      try { fnCall(capturedRemoveFn, target, 'wallet-standard:register-wallet', register); } catch { /* ignore */ }
+    }
+    entryCount = 0;
+    entries.length = 0;
+  };
+
   if (nativeAddEventListener && nativeRemoveEventListener && nativeDispatchEvent) {
     try {
       fnCall(nativeAddEventListener, target as EventTarget, 'wallet-standard:register-wallet', register);
@@ -209,8 +246,9 @@ export function discoverSolanaWallets(onChange: (wallets: readonly DiscoveredSol
   if (usedNativeTarget) {
     try {
       fnCall(nativeDispatchEvent!, target as EventTarget, makeReadyEvent(api));
+      emit();
     } catch (err) {
-      try { fnCall(nativeRemoveEventListener!, target as EventTarget, 'wallet-standard:register-wallet', register); } catch { /* ignore */ }
+      cleanup();
       throw err;
     }
   } else {
@@ -218,29 +256,16 @@ export function discoverSolanaWallets(onChange: (wallets: readonly DiscoveredSol
     const dispatchFn = ownFunction(target, 'dispatchEvent');
     const removeFn = ownFunction(target, 'removeEventListener');
     if (!addFn || !dispatchFn || !removeFn) throw new NativeTypeError('Invalid window EventTarget.');
+    capturedRemoveFn = removeFn;
     fnCall(addFn, target, 'wallet-standard:register-wallet', register);
     try {
       fnCall(dispatchFn, target, makeReadyEvent(api));
+      emit();
     } catch (err) {
-      try { fnCall(removeFn, target, 'wallet-standard:register-wallet', register); } catch { /* ignore */ }
+      cleanup();
       throw err;
     }
   }
 
-  emit();
-
-  return () => {
-    if (closed) return;
-    closed = true;
-    if (usedNativeTarget) {
-      try { fnCall(nativeRemoveEventListener!, target as EventTarget, 'wallet-standard:register-wallet', register); } catch { /* ignore */ }
-    } else {
-      const removeFn = ownFunction(target, 'removeEventListener');
-      if (removeFn) {
-        try { fnCall(removeFn, target, 'wallet-standard:register-wallet', register); } catch { /* ignore */ }
-      }
-    }
-    entryCount = 0;
-    entries.length = 0;
-  };
+  return cleanup;
 }

@@ -351,20 +351,20 @@ test('review-requests: rejects non-canonical transaction fields, getters, inheri
   for (const field of ['from', 'to', 'data', 'value', 'nonce', 'chainId']) {
     const withGetter = { ...samplePrepared };
     Object.defineProperty(withGetter, field, { enumerable: true, get() { getterHits++; return samplePrepared[field]; } });
-    assert.throws(() => reviewedTransactionRequest(withGetter));
+    assert.throws(() => reviewedTransactionRequest(withGetter), { code: 'INVALID_INPUT' });
   }
   assert.equal(getterHits, 0);
-  assert.throws(() => reviewedTransactionRequest(Object.create(samplePrepared)));
+  assert.throws(() => reviewedTransactionRequest(Object.create(samplePrepared)), { code: 'INVALID_INPUT' });
   for (const field of ['value', 'nonce', 'chainId']) {
     for (const bad of ['0x10', '+1', '-1', '01', ' 1', '1 ', '', 'abc', '9'.repeat(79), 1, null]) {
-      assert.throws(() => reviewedTransactionRequest({ ...samplePrepared, [field]: bad }), `${field}=${String(bad)}`);
+      assert.throws(() => reviewedTransactionRequest({ ...samplePrepared, [field]: bad }), { code: 'INVALID_INPUT' }, `${field}=${String(bad)}`);
     }
   }
-  assert.throws(() => reviewedTermsRequest(null, sampleDomain, sampleTerms));
-  assert.throws(() => reviewedTermsRequest('', sampleDomain, sampleTerms));
+  assert.throws(() => reviewedTermsRequest(null, sampleDomain, sampleTerms), { code: 'INVALID_INPUT' });
+  assert.throws(() => reviewedTermsRequest('', sampleDomain, sampleTerms), { code: 'INVALID_INPUT' });
   const { proxy, revoke } = Proxy.revocable(samplePrepared, {});
   revoke();
-  assert.throws(() => reviewedTransactionRequest(proxy));
+  assert.throws(() => reviewedTransactionRequest(proxy), { code: 'INVALID_INPUT' });
 });
 
 // ============================================================================
@@ -457,6 +457,15 @@ test('settlement: rejects getters, inherited fields, sparse/getter/oversized log
   const { proxy, revoke } = Proxy.revocable(sProof, {});
   revoke();
   assert.throws(() => settlementView(sTrade, proxy), { code: 'INTEGRITY_FAILURE' });
+
+  // H2 regression: corrupt 2-element logs [exitLog, undefined] or non-object log entries must fail closed
+  assert.throws(() => settlementView(sTrade, { ...sProof, logs: [sRelease, undefined] }), { code: 'INTEGRITY_FAILURE' });
+  assert.throws(() => settlementView(sTrade, { ...sProof, logs: [undefined] }), { code: 'INTEGRITY_FAILURE' });
+  assert.throws(() => settlementView(sTrade, { ...sProof, logs: [sRelease, []] }), { code: 'INTEGRITY_FAILURE' });
+  assert.throws(() => settlementView(Object.assign([], sTrade), sProof), { code: 'INTEGRITY_FAILURE' });
+  assert.throws(() => settlementView(sTrade, Object.assign([], sProof)), { code: 'INTEGRITY_FAILURE' });
+  assert.throws(() => settlementView(sTrade, { ...sProof, anchor: Object.assign([], sProof.anchor) }), { code: 'INTEGRITY_FAILURE' });
+  assert.throws(() => settlementView(sTrade, sProof, Object.assign([], validPrev)), { code: 'INTEGRITY_FAILURE' });
 });
 
 // ============================================================================
@@ -532,6 +541,102 @@ test('ui-command: rejects hostile custom thenables and Promise subclasses, while
   assert.deepEqual([...vmBytes], [0, 0]);
 });
 
+test('ui-command: blocks H1 setPrototypeOf(trustedPromise), L1 fake-Promise proto mutation, Proxy(Promise), frozen Promise, and zeroes on all failures/TOCTOU/detached buffers', async () => {
+  // H1: Object.setPrototypeOf on a trusted pinPromise returned by runLocalnetUiCommand must NOT invoke attacker constructor/species
+  let evilCtorGetterHits = 0;
+  let evilCtorHits = 0;
+  class EvilPromise extends Promise {
+    constructor(exec) { evilCtorHits++; super(exec); }
+  }
+  const trusted = runLocalnetUiCommand({ type: 'status' }, () => true, async () => ({ type: 'status' }));
+  Object.setPrototypeOf(trusted, Object.defineProperty({}, 'constructor', {
+    get() { evilCtorGetterHits++; return EvilPromise; },
+  }));
+  const rTrusted = await runLocalnetUiCommand(() => trusted, () => true, async () => ({ ok: true }));
+  assert.deepEqual(rTrusted, { ok: true });
+  assert.equal(evilCtorGetterHits, 0);
+  assert.equal(evilCtorHits, 0);
+
+  // Frozen mutated trustedPromise must fail closed without invoking attacker constructor
+  const frozenTrusted = runLocalnetUiCommand({ type: 'status' }, () => true, async () => ({ type: 'status' }));
+  Object.setPrototypeOf(frozenTrusted, Object.defineProperty({}, 'constructor', {
+    get() { evilCtorGetterHits++; return EvilPromise; },
+  }));
+  Object.freeze(frozenTrusted);
+  await assert.rejects(() => runLocalnetUiCommand(() => frozenTrusted, () => true, async () => ({ ok: true })));
+  assert.equal(evilCtorGetterHits, 0);
+  assert.equal(evilCtorHits, 0);
+
+  // L1: same-realm object inheriting from { [Symbol.toStringTag]: 'Promise', then() {} } must be rejected without defineProperty/deleteProperty mutation
+  let trapHits = 0;
+  const fakeProto = { [Symbol.toStringTag]: 'Promise', then() { trapHits++; } };
+  const fakeTarget = Object.create(fakeProto);
+  const fakeProxy = new Proxy(fakeTarget, {
+    defineProperty() { trapHits++; return true; },
+    deleteProperty() { trapHits++; return true; },
+  });
+  await assert.rejects(() => runLocalnetUiCommand(() => fakeProxy, () => true, async () => ({ ok: true })), /Custom thenables/);
+  assert.equal(trapHits, 0);
+
+  // Proxy wrapping a real Promise has no [[PromiseState]] internal slot and must reject
+  const proxiedPromise = new Proxy(Promise.resolve({ type: 'status' }), {});
+  await assert.rejects(() => runLocalnetUiCommand(() => proxiedPromise, () => true, async () => ({ ok: true })));
+
+  // Frozen native Promise succeeds when Symbol.species is intact, fails closed when Symbol.species is poisoned
+  const frozenOk = Object.freeze(Promise.resolve({ type: 'status' }));
+  const rFrozen = await runLocalnetUiCommand(() => frozenOk, () => true, async () => ({ ok: true }));
+  assert.deepEqual(rFrozen, { ok: true });
+
+  const cSpec = { hits: 0, log: [] };
+  await assert.rejects(() => runWithPoisonsAsync([
+    [Promise, Symbol.species, { configurable: true, get() { cSpec.hits++; safePush(cSpec.log, 'species'); return origPromise; } }],
+  ], () => runLocalnetUiCommand(() => Object.freeze(origPromise.resolve({ type: 'status' })), () => true, () => origPromise.resolve({ ok: true }))));
+  assert.equal(cSpec.hits, 0);
+
+  // Promise.prototype.constructor poison must not be invoked
+  const cCtor = { hits: 0, log: [] };
+  const resCtor = await runWithPoisonsAsync([
+    [Promise.prototype, 'constructor', { configurable: true, get() { cCtor.hits++; safePush(cCtor.log, 'ctor'); return EvilPromise; } }],
+  ], () => runLocalnetUiCommand(
+    () => origPromise.resolve(Object.assign(origCreate(null), { type: 'status' })),
+    () => true,
+    () => origPromise.resolve(Object.assign(origCreate(null), { ok: true })),
+  ));
+  assert.equal(resCtor.ok, true);
+  assert.equal(cCtor.hits, 0);
+
+  // Zeroization on sync throw, async reject, current() throw, TOCTOU mutation, and detached ArrayBuffer
+  const bSync = Uint8Array.of(1, 2, 3);
+  await assert.rejects(() => runLocalnetUiCommand({ type: 'backup.verify', bytes: bSync }, () => { throw new Error('current-boom'); }, async () => ({ ok: true })), /current-boom/);
+  assert.deepEqual([...bSync], [0, 0, 0]);
+
+  const bReqSync = Uint8Array.of(4, 5, 6);
+  await assert.rejects(() => runLocalnetUiCommand({ type: 'backup.restore', bytes: bReqSync }, () => true, () => { throw new Error('req-sync'); }), /req-sync/);
+  assert.deepEqual([...bReqSync], [0, 0, 0]);
+
+  const bReqAsync = Uint8Array.of(7, 8, 9);
+  await assert.rejects(() => runLocalnetUiCommand(() => Promise.resolve({ type: 'backup.restore', bytes: bReqAsync }), () => true, () => Promise.reject(new Error('req-async'))), /req-async/);
+  assert.deepEqual([...bReqAsync], [0, 0, 0]);
+
+  // TOCTOU mutation of command.type / command.bytes during request must still zero originally captured bytes
+  const bToctou = Uint8Array.of(9, 9, 9);
+  const mutableCmd = { type: 'backup.restore', bytes: bToctou };
+  await runLocalnetUiCommand(mutableCmd, () => true, async cmd => {
+    cmd.type = 'status';
+    cmd.bytes = Uint8Array.of(1);
+    return { ok: true };
+  });
+  assert.deepEqual([...bToctou], [0, 0, 0]);
+
+  // Detached ArrayBuffer during request must not throw in finally
+  const bDetached = Uint8Array.of(5, 6, 7);
+  const rDetached = await runLocalnetUiCommand({ type: 'backup.restore', bytes: bDetached }, () => true, async cmd => {
+    structuredClone(cmd.bytes.buffer, { transfer: [cmd.bytes.buffer] });
+    return { ok: true };
+  });
+  assert.deepEqual(rDetached, { ok: true });
+});
+
 // ============================================================================
 // 5. apps/web/src/solana-localnet/discovery.ts
 // ============================================================================
@@ -559,7 +664,7 @@ test('discovery: resists Map/Array/Object/CustomEvent/EventTarget poisons, isola
   const extHandler = ev => {
     appReadyEvent = ev;
     appReadyApi = origDetailGet.call(ev);
-    unregFirst = appReadyApi.register(w1, throwingWallet, oversizeWallet, emptyWallet, w1);
+    unregFirst = appReadyApi.register(w1, {}, throwingWallet, oversizeWallet, emptyWallet, w1);
   };
   win.addEventListener('wallet-standard:app-ready', extHandler);
 
@@ -680,6 +785,81 @@ test('discovery: enforces CustomEvent brand on register-wallet, guards reentrant
     assert.equal(seen.length, countBefore);
   } finally {
     if (stop) stop();
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('discovery: blocks H3 Object.prototype.name spoofing, M1 cleans up on dispatchEvent/emit throws, L3 silences post-close events, and L4 reads window once', () => {
+  // H3: Object.prototype.name data string cannot spoof nameless {} wallet
+  const win = new EventTarget();
+  const seen = [];
+  let api = null;
+  win.addEventListener('wallet-standard:app-ready', ev => { api = ev.detail; });
+  runWithPoisonsSync([
+    [globalThis, 'window', { configurable: true, writable: true, value: win }],
+    [Object.prototype, 'name', { configurable: true, writable: true, value: 'SpoofedWallet' }],
+  ], () => {
+    const stop = discoverSolanaWallets(list => { safePush(seen, list); });
+    api.register({});
+    stop();
+  });
+  assert.equal(seen[seen.length - 1].length, 0);
+
+  // M1 + L3 + L4: fallback target where dispatchEvent throws after leaking api; window getter read once; captured removeEventListener used even if deleted
+  let windowReads = 0;
+  let removed = 0;
+  let savedListener = null;
+  let leakedApi = null;
+  const fallbackTarget = {
+    addEventListener(type, fn) { if (type === 'wallet-standard:register-wallet') savedListener = fn; },
+    removeEventListener(type, fn) { if (type === 'wallet-standard:register-wallet' && fn === savedListener) removed++; },
+    dispatchEvent(ev) {
+      leakedApi = ev.detail;
+      leakedApi.register({ name: 'BeforeThrow' });
+      // Tamper target.removeEventListener before throwing — L4 captured removeFn must still run!
+      fallbackTarget.removeEventListener = () => { throw new Error('tampered removeEventListener'); };
+      throw new Error('dispatch-boom');
+    },
+  };
+  const fallbackSeen = [];
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    get() { windowReads++; return fallbackTarget; },
+  });
+  try {
+    assert.throws(() => discoverSolanaWallets(list => { fallbackSeen.push(list); }), /dispatch-boom/);
+    assert.equal(windowReads, 1, 'globalThis.window must be evaluated exactly once');
+    assert.equal(removed, 1, 'cleanup must remove listener using captured removeFn on dispatchEvent throw');
+    const countAfterThrow = fallbackSeen.length;
+    leakedApi.register({ name: 'AfterThrowStillLive' });
+    assert.equal(fallbackSeen.length, countAfterThrow, 'leakedApi must be closed after dispatchEvent throw');
+
+    // L3: even if target still invokes savedListener post-close, callback(api) must not run
+    let postCloseCbHits = 0;
+    savedListener(new CustomEvent('wallet-standard:register-wallet', { detail: () => { postCloseCbHits++; } }));
+    assert.equal(postCloseCbHits, 0);
+
+    // M1: initial emit() throwing cleans up listener and closes api
+    let removedOnEmit = 0;
+    let leakedOnEmit = null;
+    const emitTarget = {
+      addEventListener() {},
+      removeEventListener() { removedOnEmit++; },
+      dispatchEvent(ev) { leakedOnEmit = ev.detail; },
+    };
+    Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: emitTarget });
+    let emitCalls = 0;
+    assert.throws(() => discoverSolanaWallets(() => {
+      emitCalls++;
+      throw new Error('onChange-boom');
+    }), /onChange-boom/);
+    assert.equal(removedOnEmit, 1);
+    assert.equal(emitCalls, 1);
+    leakedOnEmit.register({ name: 'PostEmitThrow' });
+    assert.equal(emitCalls, 1);
+  } finally {
     if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
     else Reflect.deleteProperty(globalThis, 'window');
   }
@@ -877,4 +1057,66 @@ test('manual-risk: rejects coercion, getters, inherited fields, extra keys, and 
   const { proxy, revoke } = Proxy.revocable(validRec, {});
   revoke();
   assert.equal(validRiskRecord(proxy, 'buyer:' + termsHash), false);
+});
+
+test('manual-risk: resists Object.setPrototypeOf(crypto/subtle) hijack and cross-module Object.prototype descriptor pollution', async () => {
+  const profileId = 'ab'.repeat(16);
+  const termsHash = 'cd'.repeat(32);
+  const key = 'seller:' + termsHash;
+  const expectedId = createHash('sha256')
+    .update('p2p-offramp/solana-local-manual-risk/v1:manual-v1:' + profileId + ':' + key)
+    .digest('hex')
+    .slice(0, 32);
+
+  // Object.setPrototypeOf on global crypto and crypto.subtle must not hijack riskRecordId
+  const realCrypto = globalThis.crypto;
+  const realSubtle = realCrypto.subtle;
+  const origCryptoProto = Object.getPrototypeOf(realCrypto);
+  const origSubtleProto = Object.getPrototypeOf(realSubtle);
+  let hijackHits = 0;
+  try {
+    Object.setPrototypeOf(realSubtle, { digest() { hijackHits++; throw new Error('subtle-proto-hijack'); } });
+    Object.setPrototypeOf(realCrypto, { get subtle() { hijackHits++; return { digest() { hijackHits++; throw new Error('crypto-proto-hijack'); } }; } });
+    const id = await riskRecordId(profileId, key);
+    assert.equal(id, expectedId);
+    assert.equal(hijackHits, 0);
+  } finally {
+    Object.setPrototypeOf(realCrypto, origCryptoProto);
+    Object.setPrototypeOf(realSubtle, origSubtleProto);
+  }
+
+  // Cross-module Object.prototype.{value,get,set,writable,enumerable,configurable} descriptor pollution
+  const ack = {
+    termsHash,
+    role: 'seller',
+    disclosureVersion: 'manual-v1',
+    sellerWithholdingAcknowledged: true,
+    railReversibilityAcknowledged: true,
+    deadlineRiskAcknowledged: true,
+  };
+  const baselineTerms = reviewedTermsRequest(addr('2'), sampleDomain, sampleTerms);
+  const baselineTx = reviewedTransactionRequest(samplePrepared);
+  const baselineSettlement = settlementView(sTrade, sProof);
+  const baselineRec = riskRecord(expectedId, ack, 1_700_000_000_000);
+  const c = { hits: 0, log: [] };
+  const descOut = runWithPoisonsSync([
+    [Object.prototype, 'value', setterPoison(c, 'Object.prototype.value')],
+    [Object.prototype, 'get', setterPoison(c, 'Object.prototype.get')],
+    [Object.prototype, 'set', setterPoison(c, 'Object.prototype.set')],
+    [Object.prototype, 'writable', setterPoison(c, 'Object.prototype.writable')],
+    [Object.prototype, 'enumerable', setterPoison(c, 'Object.prototype.enumerable')],
+    [Object.prototype, 'configurable', setterPoison(c, 'Object.prototype.configurable')],
+  ], () => ({
+    tReq: reviewedTermsRequest(addr('2'), sampleDomain, sampleTerms),
+    txReq: reviewedTransactionRequest(samplePrepared),
+    sett: settlementView(sTrade, sProof, baselineSettlement),
+    rec: riskRecord(expectedId, ack, 1_700_000_000_000),
+    valid: validRiskRecord(baselineRec, key),
+  }));
+  assert.deepEqual(descOut.tReq, baselineTerms);
+  assert.deepEqual(descOut.txReq, baselineTx);
+  assert.deepEqual(descOut.sett, baselineSettlement);
+  assert.deepEqual(descOut.rec, baselineRec);
+  assert.equal(descOut.valid, true);
+  assert.equal(c.hits, 0, `unexpected descriptor poison hits: ${c.log.join(', ')}`);
 });
