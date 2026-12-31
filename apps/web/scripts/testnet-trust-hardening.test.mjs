@@ -13,7 +13,7 @@ import {
   loadTestnetTrust,
   verifyTestnetTrust,
 } from './testnet-trust.mjs';
-import { writeTestnetTrust } from '../../../scripts/lib/testnet-fixture.mjs';
+import { FIXTURE_ESCROW, writeTestnetTrust } from '../../../scripts/lib/testnet-fixture.mjs';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..', '..', '..');
 const REGISTER_TSX = resolve(REPO_ROOT, 'scripts/test-support/register-tsx.mjs');
@@ -200,7 +200,15 @@ test('testnet-trust: survives builtin ESM sync, Object.prototype.then bypass att
   // Tampered registry with valid keyId and canonical ABI — used to test HIGH-1 Object.prototype.then bypass refusal!
   const tampWritten = await writeTestnetTrust(tamperedSigRoot);
   const tampRegPath = resolve(tamperedSigRoot, TESTNET_TRUST_FILES.registry);
-  await writeFile(tampRegPath, (await readFile(tampRegPath, 'utf8')).replace('0x1111111111111111111111111111111111111111', '0x9999999999999999999999999999999999999999'));
+  const origTampReg = await readFile(tampRegPath, 'utf8');
+  const mutatedTampReg = origTampReg.replace(FIXTURE_ESCROW, `0x${'99'.repeat(20)}`);
+  assert.notEqual(mutatedTampReg, origTampReg, 'tampered registry mutation MUST modify fixture bytes');
+  await writeFile(tampRegPath, mutatedTampReg);
+  assert.deepEqual(
+    await verifyTestnetTrust(tamperedSigRoot, { pinnedKeyId: tampWritten.keyId }),
+    { ok: false, error: { code: 'ASSET_MISMATCH' } },
+    'baseline control: tampered registry MUST fail with ASSET_MISMATCH without Object.prototype.then poison',
+  );
 
   // Missing-field key.json (omits keyId and publicKey) to ensure Object.prototype.{keyId,publicKey} are never inherited!
   const missWritten = await writeTestnetTrust(missingFieldRoot);
