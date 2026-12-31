@@ -28,7 +28,7 @@ async function bundlePenaltyCjs() {
   return chunk.code;
 }
 
-test('penalty.ts: immune to Object.prototype, Array.prototype, WeakMap, Reflect, and Object.freeze tampering in single-realm VM', async () => {
+test('penalty.ts: immune to Object.prototype, Function.prototype, Set, Array, WeakMap, Reflect, and Object.* tampering in single-realm VM', async () => {
   const penaltyCode = await bundlePenaltyCjs();
   const ctx = vm.createContext({ console });
   const calculateNonRevealPenalty = vm.runInContext(
@@ -59,6 +59,7 @@ test('penalty.ts: immune to Object.prototype, Array.prototype, WeakMap, Reflect,
         'diagnosticOnly', 'economicAuthority',
         'reservedBond', 'reservedRemaining', 'seated', 'accepted',
         'enteredCommit', 'validTimelyReveal', 'roundClosed', 'then',
+        'get', 'set', 'enumerable', 'writable', 'configurable',
       ];
       const descVal = (v, enumerable = true, writable = true, configurable = true) => {
         const d = realCreate(null);
@@ -85,6 +86,14 @@ test('penalty.ts: immune to Object.prototype, Array.prototype, WeakMap, Reflect,
           true,
         ));
       }
+      Function.prototype.call = function () { hits.push('Function.call'); return false; };
+      Function.prototype.apply = function () { hits.push('Function.apply'); return false; };
+      Function.prototype.bind = function () { hits.push('Function.bind'); return () => false; };
+      Set.prototype.has = function () { hits.push('Set.has'); return false; };
+      Object.prototype.hasOwnProperty = function () { hits.push('Object.hasOwnProperty'); return false; };
+      Object.hasOwn = function () { hits.push('Object.hasOwn'); return false; };
+      Object.create = function () { hits.push('Object.create'); return {}; };
+      Object.defineProperty = function () { hits.push('Object.defineProperty'); return {}; };
       Array.prototype.includes = function () { hits.push('Array.includes'); return true; };
       Array.prototype.some = function () { hits.push('Array.some'); return false; };
       WeakMap.prototype.get = function () { hits.push('WeakMap.get'); return 'FAKE'; };

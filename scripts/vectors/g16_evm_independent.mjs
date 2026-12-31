@@ -3,25 +3,33 @@
  * These fixtures check G16 integration; they do not qualify either provider or enable the app capability.
  */
 import { createRequire } from 'node:module';
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { isMain } from '../lib/is-main.mjs';
 
 const MAX_LOCKFILE_BYTES = 16 * 1024 * 1024;
 const MAX_PACKAGE_JSON_BYTES = 1024 * 1024;
 const MAX_SOURCE_FILE_BYTES = 4 * 1024 * 1024;
-const SRI_PATTERN = /^sha(?:256|384|512)-[A-Za-z0-9+/]+=*$/;
+const SRI_PATTERN = /^(?:sha256-[A-Za-z0-9+/]{43}=|sha384-[A-Za-z0-9+/]{64}|sha512-[A-Za-z0-9+/]{86}==)$/;
 const HEX64_PATTERN = /^[0-9a-f]{64}$/;
 const HEX130_PATTERN = /^[0-9a-f]{130}$/;
+const JS_EXT_PATTERN = /\.(?:js|cjs)$/;
 
 const objGetOwnPropDesc = Object.getOwnPropertyDescriptor;
-const objHasOwn = Object.prototype.hasOwnProperty;
+const objHasOwn = Object.hasOwn;
+const arrayIsArray = Array.isArray;
+const reflectApply = Reflect.apply;
+const regexTest = RegExp.prototype.test;
+
+function testPattern(pattern, value) {
+  return reflectApply(regexTest, pattern, [value]);
+}
 
 function readOwnData(obj, key) {
   if (typeof obj !== 'object' || obj === null) return undefined;
   const desc = objGetOwnPropDesc(obj, key);
-  if (!desc || !objHasOwn.call(desc, 'value')) return undefined;
+  if (!desc || !objHasOwn(desc, 'value')) return undefined;
   return desc.value;
 }
 
@@ -32,21 +40,56 @@ function assertContained(baseRealDir, candidateRealPath) {
   }
 }
 
+function assertNoSymlinkSegments(baseRealDir, targetPath) {
+  const rel = relative(baseRealDir, targetPath);
+  if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
+    throw new Error('Oracle path escapes expected root.');
+  }
+  const parts = rel.split(sep);
+  let cursor = baseRealDir;
+  for (let i = 0; i < parts.length; i++) {
+    cursor = join(cursor, parts[i]);
+    const st = lstatSync(cursor);
+    if (st.isSymbolicLink()) {
+      throw new Error('Oracle input must not traverse symlinks.');
+    }
+  }
+}
+
 function readRegularBoundedFile(candidatePath, expectedRealParent, maxBytes) {
-  const lst = lstatSync(candidatePath);
-  if (lst.isSymbolicLink() || !lst.isFile()) {
-    throw new Error('Oracle input must be a regular non-symlink file.');
+  assertNoSymlinkSegments(expectedRealParent, candidatePath);
+  const lst = lstatSync(candidatePath, { bigint: true });
+  if (lst.isSymbolicLink() || !lst.isFile() || lst.size < 0n || lst.size > BigInt(maxBytes)) {
+    throw new Error('Oracle input must be a regular non-symlink file within size bound.');
   }
   const realFile = realpathSync(candidatePath);
   assertContained(expectedRealParent, realFile);
-  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
   const fd = openSync(realFile, flags);
   try {
-    const fst = fstatSync(fd);
-    if (!fst.isFile() || fst.size < 0 || fst.size > maxBytes) {
+    const fst = fstatSync(fd, { bigint: true });
+    if (!fst.isFile() || fst.dev !== lst.dev || fst.ino !== lst.ino || fst.size < 0n || fst.size > BigInt(maxBytes)) {
       throw new Error('Oracle input exceeds size bound or is non-regular.');
     }
-    return readFileSync(fd);
+    const chunks = [];
+    let total = 0;
+    const chunkBuf = Buffer.alloc(65536);
+    while (true) {
+      const remaining = maxBytes + 1 - total;
+      const toRead = remaining < chunkBuf.length ? remaining : chunkBuf.length;
+      const bytesRead = readSync(fd, chunkBuf, 0, toRead, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new Error('Oracle input exceeds size bound or is non-regular.');
+      }
+      chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+    }
+    const postStat = fstatSync(fd, { bigint: true });
+    if (!postStat.isFile() || postStat.dev !== lst.dev || postStat.ino !== lst.ino) {
+      throw new Error('Oracle input changed during read.');
+    }
+    return Buffer.concat(chunks, total);
   } finally {
     closeSync(fd);
   }
@@ -74,10 +117,21 @@ export function validateOracleRoot(rootArg) {
   return realRoot;
 }
 
+function resolveContainedPkgDir(realRoot, name) {
+  const pkgDir = resolve(realRoot, name);
+  assertNoSymlinkSegments(realRoot, pkgDir);
+  const pkgDirStat = lstatSync(pkgDir);
+  if (pkgDirStat.isSymbolicLink() || !pkgDirStat.isDirectory()) {
+    throw new Error('Unexpected offline oracle package directory.');
+  }
+  const realPkgDir = realpathSync(pkgDir);
+  assertContained(realRoot, realPkgDir);
+  return realPkgDir;
+}
+
 export function generateIndependentVectors(rootArg) {
   const realRoot = validateOracleRoot(rootArg);
   const parentReal = dirname(realRoot);
-  const requireFromHere = createRequire(import.meta.url);
   const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 
   const lockBytes = readRegularBoundedFile(resolve(parentReal, 'package-lock.json'), parentReal, MAX_LOCKFILE_BYTES);
@@ -88,12 +142,8 @@ export function generateIndependentVectors(rootArg) {
   }
 
   const provider = (name, version, sourceFile) => {
-    const pkgDir = resolve(realRoot, name);
-    const pkgDirStat = lstatSync(pkgDir);
-    if (pkgDirStat.isSymbolicLink() || !pkgDirStat.isDirectory()) {
-      throw new Error('Unexpected offline oracle package directory.');
-    }
-    const pkgJsonBytes = readRegularBoundedFile(resolve(pkgDir, 'package.json'), realRoot, MAX_PACKAGE_JSON_BYTES);
+    const realPkgDir = resolveContainedPkgDir(realRoot, name);
+    const pkgJsonBytes = readRegularBoundedFile(resolve(realPkgDir, 'package.json'), realPkgDir, MAX_PACKAGE_JSON_BYTES);
     const p = JSON.parse(pkgJsonBytes.toString('utf8'));
     const pVersion = readOwnData(p, 'version');
     const pLicense = readOwnData(p, 'license');
@@ -104,13 +154,13 @@ export function generateIndependentVectors(rootArg) {
     const lockVersion = readOwnData(lockEntry, 'version');
     const lockedIntegrity = readOwnData(lockEntry, 'integrity');
     if (
-      (lockVersion !== undefined && lockVersion !== version) ||
+      lockVersion !== version ||
       typeof lockedIntegrity !== 'string' ||
-      !SRI_PATTERN.test(lockedIntegrity)
+      !testPattern(SRI_PATTERN, lockedIntegrity)
     ) {
       throw new Error('Unexpected offline oracle lockfile integrity.');
     }
-    const sourceBytes = readRegularBoundedFile(resolve(pkgDir, sourceFile), realRoot, MAX_SOURCE_FILE_BYTES);
+    const sourceBytes = readRegularBoundedFile(resolve(realPkgDir, sourceFile), realPkgDir, MAX_SOURCE_FILE_BYTES);
     return {
       name,
       version,
@@ -130,23 +180,31 @@ export function generateIndependentVectors(rootArg) {
     ],
   };
 
-  const loadContainedPackage = (name) => {
-    const pkgDir = realpathSync(resolve(realRoot, name));
-    assertContained(realRoot, pkgDir);
-    const entryPath = requireFromHere.resolve(pkgDir);
+  const loadContainedPackage = (name, expectedEntryRel) => {
+    const realPkgDir = resolveContainedPkgDir(realRoot, name);
+    // Scope createRequire to the package's own package.json so resolution stays anchored in the oracle root.
+    const pkgRequire = createRequire(resolve(realPkgDir, 'package.json'));
+    const entryPath = pkgRequire.resolve(realPkgDir);
+    assertNoSymlinkSegments(realPkgDir, entryPath);
     const entryStat = lstatSync(entryPath);
     if (entryStat.isSymbolicLink() || !entryStat.isFile()) {
       throw new Error('Oracle package entry must be a regular non-symlink file.');
     }
     const realEntry = realpathSync(entryPath);
-    assertContained(pkgDir, realEntry);
-    return requireFromHere(realEntry);
+    assertContained(realPkgDir, realEntry);
+    if (!testPattern(JS_EXT_PATTERN, realEntry)) {
+      throw new Error('Oracle package entry must be a JavaScript module.');
+    }
+    if (expectedEntryRel !== undefined && realEntry !== resolve(realPkgDir, expectedEntryRel)) {
+      throw new Error('Oracle package entry does not match hashed provenance source.');
+    }
+    return pkgRequire(realEntry);
   };
 
-  const sha3Mod = loadContainedPackage('js-sha3');
+  const sha3Mod = loadContainedPackage('js-sha3', 'src/sha3.js');
   const ellipticMod = loadContainedPackage('elliptic');
-  const keccak_256 = sha3Mod && sha3Mod.keccak_256;
-  const EC = ellipticMod && ellipticMod.ec;
+  const keccak_256 = readOwnData(sha3Mod, 'keccak_256');
+  const EC = readOwnData(ellipticMod, 'ec');
   if (typeof keccak_256 !== 'function' || typeof EC !== 'function') {
     throw new Error('Unexpected offline oracle module exports.');
   }
@@ -154,7 +212,7 @@ export function generateIndependentVectors(rootArg) {
   const ec = new EC('secp256k1');
   const hash = bytes => {
     const out = keccak_256(bytes);
-    if (typeof out !== 'string' || !HEX64_PATTERN.test(out)) {
+    if (typeof out !== 'string' || !testPattern(HEX64_PATTERN, out)) {
       throw new Error('Unexpected oracle keccak output.');
     }
     return out;
@@ -202,7 +260,7 @@ export function generateIndependentVectors(rootArg) {
       throw new Error('Oracle signature self-check failed.');
     }
     const hexSig = signature.r.toString(16, 64) + signature.s.toString(16, 64) + (27 + signature.recoveryParam).toString(16);
-    if (!HEX130_PATTERN.test(hexSig)) throw new Error('Unexpected oracle signature encoding.');
+    if (!testPattern(HEX130_PATTERN, hexSig)) throw new Error('Unexpected oracle signature encoding.');
     return { role, account: account(key), publicKey: publicKey(key), signature: hexSig };
   };
   const signedTerms = { ...terms, seller: account(keys[0]), buyer: account(keys[1]) };
@@ -224,10 +282,11 @@ export function generateIndependentVectors(rootArg) {
 }
 
 export function main(argv) {
-  if (!Array.isArray(argv) || argv.length !== 1) {
+  if (!arrayIsArray(argv) || argv.length !== 1) {
     throw new Error('Pass the absolute existing node_modules directory.');
   }
-  const output = generateIndependentVectors(argv[0]);
+  const rootArg = readOwnData(argv, '0');
+  const output = generateIndependentVectors(rootArg);
   console.log(JSON.stringify(output, null, 2));
   return 0;
 }

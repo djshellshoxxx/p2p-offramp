@@ -8,10 +8,9 @@ const objDefineProperty = Object.defineProperty;
 const objFreeze = Object.freeze;
 const objGetOwnPropDesc = Object.getOwnPropertyDescriptor;
 const objGetPrototypeOf = Object.getPrototypeOf;
-const objHasOwn = Object.prototype.hasOwnProperty;
+const objHasOwn = Object.hasOwn;
 const reflectOwnKeys = Reflect.ownKeys;
 const arrayIsArray = Array.isArray;
-const setHas = Set.prototype.has;
 
 const REQUIRED_KEYS = objFreeze([
   'reservedBond',
@@ -22,7 +21,14 @@ const REQUIRED_KEYS = objFreeze([
   'validTimelyReveal',
   'roundClosed',
 ] as const);
-const REQUIRED_KEY_SET = new Set<string>(REQUIRED_KEYS);
+
+const REQUIRED_KEY_LOOKUP = (() => {
+  const table = objCreate(null) as Record<string, true>;
+  for (let i = 0; i < REQUIRED_KEYS.length; i++) {
+    table[REQUIRED_KEYS[i]!] = true;
+  }
+  return objFreeze(table);
+})();
 
 export interface NonRevealPenalty {
   readonly basis: 'accepted-no-reveal';
@@ -69,18 +75,17 @@ function readExactRecord(input: unknown): Record<string, unknown> | null {
     if (keys.length !== REQUIRED_KEYS.length) return null;
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
-      if (typeof k !== 'string' || !setHas.call(REQUIRED_KEY_SET, k)) return null;
+      if (typeof k !== 'string' || !objHasOwn(REQUIRED_KEY_LOOKUP, k)) return null;
     }
     const out = objCreate(null) as Record<string, unknown>;
     for (let i = 0; i < REQUIRED_KEYS.length; i++) {
       const key = REQUIRED_KEYS[i]!;
       const desc = objGetOwnPropDesc(input, key);
-      if (!desc) return null;
-      if (!objHasOwn.call(desc, 'value')) return null;
+      if (!desc || !objHasOwn(desc, 'value')) return null;
       const enumDesc = objGetOwnPropDesc(desc, 'enumerable');
-      if (!enumDesc || !objHasOwn.call(enumDesc, 'value') || enumDesc.value !== true) return null;
+      if (!enumDesc || !objHasOwn(enumDesc, 'value') || enumDesc.value !== true) return null;
       const valDesc = objGetOwnPropDesc(desc, 'value');
-      if (!valDesc || !objHasOwn.call(valDesc, 'value')) return null;
+      if (!valDesc || !objHasOwn(valDesc, 'value')) return null;
       out[key] = valDesc.value;
     }
     return out;

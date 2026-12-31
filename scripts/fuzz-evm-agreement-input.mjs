@@ -30,14 +30,17 @@ const MAX_COUNTEREXAMPLE_BYTES = 4096;
 
 // Captured intrinsics for snapshot & parameter verification (immune to post-load tampering).
 const OBJ_PROTO = Object.prototype;
+const AB_PROTO = ArrayBuffer.prototype;
 const objCreate = Object.create;
 const objDefineProperty = Object.defineProperty;
 const objDefineProperties = Object.defineProperties;
+const objFreeze = Object.freeze;
 const objGetOwnPropDesc = Object.getOwnPropertyDescriptor;
 const objGetOwnPropDescs = Object.getOwnPropertyDescriptors;
 const objGetProto = Object.getPrototypeOf;
-const objHasOwn = Object.prototype.hasOwnProperty;
+const objHasOwn = Object.hasOwn;
 const objIsFrozen = Object.isFrozen;
+const reflectApply = Reflect.apply;
 const reflectOwnKeys = Reflect.ownKeys;
 const arrayIsArray = Array.isArray;
 const typedProto = Object.getPrototypeOf(Uint8Array.prototype);
@@ -45,9 +48,15 @@ const typedTagGet = Object.getOwnPropertyDescriptor(typedProto, Symbol.toStringT
 const typedLenGet = Object.getOwnPropertyDescriptor(typedProto, 'length').get;
 const typedOffGet = Object.getOwnPropertyDescriptor(typedProto, 'byteOffset').get;
 const typedBufGet = Object.getOwnPropertyDescriptor(typedProto, 'buffer').get;
-const abByteLenGet = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
+const abByteLenGet = Object.getOwnPropertyDescriptor(AB_PROTO, 'byteLength').get;
+const abResizableGet = Object.getOwnPropertyDescriptor(AB_PROTO, 'resizable')?.get;
 const bufByteLength = Buffer.byteLength;
 const jsonStringify = JSON.stringify;
+
+const SAFE_ARG_ERROR_CODES = objFreeze(new Set([
+  'args', 'params', 'seed', 'cases', 'case-index', 'invalid seed', 'invalid cases', 'invalid caseIndex',
+  'output', 'output-exists', 'output-parent', 'output-in-source',
+]));
 
 class HarnessFault extends Error {}
 
@@ -56,7 +65,7 @@ function readOwnData(obj, key) {
   try {
     const desc = objGetOwnPropDesc(obj, key);
     if (!desc) return { present: false, ok: true, value: undefined };
-    if (!objHasOwn.call(desc, 'value')) return { present: true, ok: false, value: undefined };
+    if (!objHasOwn(desc, 'value')) return { present: true, ok: false, value: undefined };
     return { present: true, ok: true, value: desc.value };
   } catch {
     return { present: true, ok: false, value: undefined };
@@ -65,10 +74,15 @@ function readOwnData(obj, key) {
 
 function readParamFields(params) {
   if (params === undefined) return { seed: undefined, cases: 256, caseIndex: undefined };
-  if (typeof params !== 'object' || params === null || arrayIsArray(params)) throw new RangeError('params');
-  let proto;
-  try { proto = objGetProto(params); } catch { throw new RangeError('params'); }
-  if (proto !== OBJ_PROTO && proto !== null) throw new RangeError('params');
+  if (typeof params !== 'object' || params === null) throw new RangeError('params');
+  let isArr, proto;
+  try {
+    isArr = arrayIsArray(params);
+    proto = objGetProto(params);
+  } catch {
+    throw new RangeError('params');
+  }
+  if (isArr || (proto !== OBJ_PROTO && proto !== null)) throw new RangeError('params');
   const seedSlot = readOwnData(params, 'seed');
   const casesSlot = readOwnData(params, 'cases');
   const idxSlot = readOwnData(params, 'caseIndex');
@@ -342,12 +356,15 @@ export function generateCase(seed, index) {
 // ---------- evaluation ----------
 function safeCode(error) { try { const c = error && error.code; return typeof c === 'string' && c.length <= 32 ? c : 'unknown'; } catch { return 'unknown'; } }
 export function boundedCounterexample(obj) {
-  const t = jsonStringify(obj);
-  if (bufByteLength(t, 'utf8') <= MAX_COUNTEREXAMPLE_BYTES) return obj;
+  let t;
+  try { t = jsonStringify(obj); } catch { t = undefined; }
+  if (typeof t === 'string' && bufByteLength(t, 'utf8') <= MAX_COUNTEREXAMPLE_BYTES) return obj;
+  const kindSlot = readOwnData(obj, 'kind');
+  const obsSlot = readOwnData(obj, 'observed');
   const trimmed = {
     truncated: true,
-    kind: typeof obj.kind === 'string' ? obj.kind.slice(0, 64) : 'unknown',
-    observed: typeof obj.observed === 'string' ? obj.observed.slice(0, 64) : 'unknown',
+    kind: kindSlot.ok && typeof kindSlot.value === 'string' ? kindSlot.value.slice(0, 64) : 'unknown',
+    observed: obsSlot.ok && typeof obsSlot.value === 'string' ? obsSlot.value.slice(0, 64) : 'unknown',
   };
   if (bufByteLength(jsonStringify(trimmed), 'utf8') <= MAX_COUNTEREXAMPLE_BYTES) return trimmed;
   return { truncated: true, kind: 'unknown', observed: 'unknown' };
@@ -357,7 +374,7 @@ const bounded = boundedCounterexample;
 function isIntrinsicUint8Array(v) {
   if (typeof v !== 'object' || v === null) return false;
   try {
-    return typedTagGet.call(v) === 'Uint8Array';
+    return reflectApply(typedTagGet, v, []) === 'Uint8Array';
   } catch {
     return false;
   }
@@ -373,7 +390,7 @@ function deepFrozen(v, seen = new Set()) {
     const keys = reflectOwnKeys(v);
     for (let i = 0; i < keys.length; i++) {
       const desc = objGetOwnPropDesc(v, keys[i]);
-      if (!desc || !objHasOwn.call(desc, 'value')) return false;
+      if (!desc || !objHasOwn(desc, 'value')) return false;
       if (!deepFrozen(desc.value, seen)) return false;
     }
     return true;
@@ -400,28 +417,34 @@ export function evaluateCase(caseData, parser = realParser) {
   const { descriptor, input, expected, extra } = caseData;
   const info = { index: descriptor.index, family: descriptor.family, mutation: descriptor.mutation, expected: expected.accepted ? 'accept' : expected.code };
   const instr = extra && extra.instr;
+  const shouldPatchCore = Boolean(instr);
+  const noSigCopySlot = instr ? readOwnData(instr, 'noSigCopy') : { ok: true, value: false };
+  const shouldPatchSet = Boolean(shouldPatchCore && noSigCopySlot.ok && noSigCopySlot.value);
   const origEncode = TextEncoder.prototype.encode;
-  const hadOwnEncode = objHasOwn.call(TextEncoder.prototype, 'encode');
+  const hadOwnEncode = objHasOwn(TextEncoder.prototype, 'encode');
   const origEncodeDesc = hadOwnEncode ? objGetOwnPropDesc(TextEncoder.prototype, 'encode') : undefined;
   const origBigInt = globalThis.BigInt;
-  const hadOwnBigInt = objHasOwn.call(globalThis, 'BigInt');
+  const hadOwnBigInt = objHasOwn(globalThis, 'BigInt');
   const origBigIntDesc = hadOwnBigInt ? objGetOwnPropDesc(globalThis, 'BigInt') : undefined;
   const origSet = Uint8Array.prototype.set;
-  const hadOwnSet = objHasOwn.call(Uint8Array.prototype, 'set');
+  const hadOwnSet = objHasOwn(Uint8Array.prototype, 'set');
   const origSetDesc = hadOwnSet ? objGetOwnPropDesc(Uint8Array.prototype, 'set') : undefined;
   const calls = { encodeMax: 0, bigintMaxLen: 0, bigintCalls: 0, sigSet: 0 };
   let snapshot, thrown, didThrow = false;
   let wrapperFault = false;
+  let patchedCore = false;
+  let patchedSet = false;
   const sentinel = new HarnessFault('wrapper');
   try {
     try {
-      if (instr) {
+      if (shouldPatchCore) {
+        patchedCore = true;
         TextEncoder.prototype.encode = function (...a) {
           try {
             const v = a[0];
             if (typeof v === 'string' && v.length > calls.encodeMax) calls.encodeMax = v.length;
           } catch { wrapperFault = true; throw sentinel; }
-          return origEncode.apply(this, a);
+          return reflectApply(origEncode, this, a);
         };
         const Wrapped = function (...a) {
           try {
@@ -433,18 +456,21 @@ export function evaluateCase(caseData, parser = realParser) {
         };
         try { objDefineProperties(Wrapped, objGetOwnPropDescs(origBigInt)); } catch { /* ignore */ }
         globalThis.BigInt = Wrapped;
-        if (instr.noSigCopy) {
+        if (shouldPatchSet) {
+          patchedSet = true;
           Uint8Array.prototype.set = function (...a) {
             try { calls.sigSet++; } catch { wrapperFault = true; throw sentinel; }
-            return origSet.apply(this, a);
+            return reflectApply(origSet, this, a);
           };
         }
       }
       try { snapshot = parser(input); } catch (e) { didThrow = true; thrown = e; }
     } finally {
-      restoreProperty(TextEncoder.prototype, 'encode', hadOwnEncode, origEncodeDesc, origEncode);
-      restoreProperty(globalThis, 'BigInt', hadOwnBigInt, origBigIntDesc, origBigInt);
-      if (instr && instr.noSigCopy) {
+      if (patchedCore) {
+        restoreProperty(TextEncoder.prototype, 'encode', hadOwnEncode, origEncodeDesc, origEncode);
+        restoreProperty(globalThis, 'BigInt', hadOwnBigInt, origBigIntDesc, origBigInt);
+      }
+      if (patchedSet) {
         restoreProperty(Uint8Array.prototype, 'set', hadOwnSet, origSetDesc, origSet);
       }
     }
@@ -466,7 +492,7 @@ export function evaluateCase(caseData, parser = realParser) {
     if (extra && extra.getterCalled && extra.getterCalled.n !== 0) return fail(code, 'getter-invoked');
     if (instr && instr.noEncodeLen && calls.encodeMax >= instr.noEncodeLen) return fail(code, 'oversized-text-encoded');
     if (instr && instr.noBigIntLen && calls.bigintMaxLen >= instr.noBigIntLen) return fail(code, 'overlength-decimal-bigint');
-    if (instr && instr.noSigCopy && calls.sigSet > 0) return fail(code, 'oversized-signature-copied');
+    if (shouldPatchSet && calls.sigSet > 0) return fail(code, 'oversized-signature-copied');
     return { status: 'pass', ...info, observed: code };
   } catch {
     return { status: 'harness-error', ...info, observed: 'evaluator-error' };
@@ -477,44 +503,53 @@ export function evaluateCase(caseData, parser = realParser) {
 
 function checkAccept(snap, input, info, fail) {
   if (!snap || typeof snap !== 'object') return fail('none', 'no-snapshot');
-  if (!snap.privateAgreement || typeof snap.privateAgreement !== 'object' ||
-      !snap.domain || typeof snap.domain !== 'object' || !snap.terms || typeof snap.terms !== 'object' ||
-      !arrayIsArray(snap.privateAgreement.capabilities) || !arrayIsArray(snap.acceptances)) return fail('accepted', 'snapshot-shape');
   if (!deepFrozen(snap)) return fail('accepted', 'snapshot-not-frozen');
+  const paSlot = readOwnData(snap, 'privateAgreement');
+  const domSlot = readOwnData(snap, 'domain');
+  const termsSlot = readOwnData(snap, 'terms');
+  const accSlot = readOwnData(snap, 'acceptances');
+  if (!paSlot.ok || !domSlot.ok || !termsSlot.ok || !accSlot.ok) return fail('accepted', 'snapshot-shape');
+  const snapPa = paSlot.value, snapDom = domSlot.value, snapTerms = termsSlot.value, snapAcc = accSlot.value;
+  if (!snapPa || typeof snapPa !== 'object' || !snapDom || typeof snapDom !== 'object' || !snapTerms || typeof snapTerms !== 'object' ||
+      !arrayIsArray(snapAcc)) return fail('accepted', 'snapshot-shape');
+  const capsSlot = readOwnData(snapPa, 'capabilities');
+  if (!capsSlot.ok || !arrayIsArray(capsSlot.value)) return fail('accepted', 'snapshot-shape');
+  const snapCaps = capsSlot.value;
   const pa = input.privateAgreement;
-  if (snap.privateAgreement.paymentInstructions !== pa.paymentInstructions) return fail('accepted', 'text-changed');
-  for (const k of ['orderId', 'revision', 'fiatCurrency', 'fiatMinorUnits', 'fiatScale', 'agreementSalt']) if (snap.privateAgreement[k] !== pa[k]) return fail('accepted', 'field-changed:' + k);
-  if (snap.domain.chainId !== input.domain.chainId || snap.domain.verifyingContract !== input.domain.verifyingContract) return fail('accepted', 'domain-changed');
-  for (const k of Object.keys(input.terms)) if (snap.terms[k] !== input.terms[k]) return fail('accepted', 'terms-changed:' + k);
-  if (snap.privateAgreement.capabilities.length !== pa.capabilities.length) return fail('accepted', 'caps-count');
-  for (let i = 0; i < pa.capabilities.length; i++) for (const k of ['id', 'version', 'policyHash']) if (snap.privateAgreement.capabilities[i][k] !== pa.capabilities[i][k]) return fail('accepted', 'cap-changed');
-  if (snap.acceptances.length !== 2) return fail('accepted', 'acceptance-count');
+  if (readOwnData(snapPa, 'paymentInstructions').value !== pa.paymentInstructions) return fail('accepted', 'text-changed');
+  for (const k of ['orderId', 'revision', 'fiatCurrency', 'fiatMinorUnits', 'fiatScale', 'agreementSalt']) if (readOwnData(snapPa, k).value !== pa[k]) return fail('accepted', 'field-changed:' + k);
+  if (readOwnData(snapDom, 'chainId').value !== input.domain.chainId || readOwnData(snapDom, 'verifyingContract').value !== input.domain.verifyingContract) return fail('accepted', 'domain-changed');
+  for (const k of Object.keys(input.terms)) if (readOwnData(snapTerms, k).value !== input.terms[k]) return fail('accepted', 'terms-changed:' + k);
+  if (snapCaps.length !== pa.capabilities.length) return fail('accepted', 'caps-count');
+  for (let i = 0; i < pa.capabilities.length; i++) for (const k of ['id', 'version', 'policyHash']) if (readOwnData(snapCaps[i], k).value !== pa.capabilities[i][k]) return fail('accepted', 'cap-changed');
+  if (snapAcc.length !== 2) return fail('accepted', 'acceptance-count');
   for (let i = 0; i < 2; i++) {
-    const out = snap.acceptances[i], src = input.acceptances[i];
-    if (out.termsHash !== src.termsHash || out.role !== src.role || out.walletAccount !== src.walletAccount) return fail('accepted', 'acceptance-fields');
-    const sig = out.signature;
+    const out = snapAcc[i], src = input.acceptances[i];
+    if (readOwnData(out, 'termsHash').value !== src.termsHash || readOwnData(out, 'role').value !== src.role || readOwnData(out, 'walletAccount').value !== src.walletAccount) return fail('accepted', 'acceptance-fields');
+    const sig = readOwnData(out, 'signature').value;
     if (!isIntrinsicUint8Array(sig)) return fail('accepted', 'signature-not-compact');
-    let sigLen, sigOff, sigBuf, sigBufLen;
+    let sigLen, sigOff, sigBuf, sigBufLen, sigResizable;
     try {
-      sigLen = typedLenGet.call(sig);
-      sigOff = typedOffGet.call(sig);
-      sigBuf = typedBufGet.call(sig);
-      sigBufLen = abByteLenGet.call(sigBuf);
+      sigLen = reflectApply(typedLenGet, sig, []);
+      sigOff = reflectApply(typedOffGet, sig, []);
+      sigBuf = reflectApply(typedBufGet, sig, []);
+      sigBufLen = reflectApply(abByteLenGet, sigBuf, []);
+      sigResizable = abResizableGet ? reflectApply(abResizableGet, sigBuf, []) : false;
     } catch {
       return fail('accepted', 'signature-not-compact');
     }
-    if (sigLen !== 65 || sigOff !== 0 || sigBufLen !== 65 || objGetProto(sigBuf) !== ArrayBuffer.prototype) return fail('accepted', 'signature-not-compact');
+    if (sigLen !== 65 || sigOff !== 0 || sigBufLen !== 65 || sigResizable === true || objGetProto(sigBuf) !== AB_PROTO) return fail('accepted', 'signature-not-compact');
     // Also reject own shadowing descriptors on signature metadata properties.
     if (objGetOwnPropDesc(sig, 'length') || objGetOwnPropDesc(sig, 'byteLength') || objGetOwnPropDesc(sig, 'byteOffset') || objGetOwnPropDesc(sig, 'buffer')) {
       return fail('accepted', 'signature-not-compact');
     }
-    if (sigBuf === typedBufGet.call(src.signature)) return fail('accepted', 'signature-aliased');
+    if (sigBuf === reflectApply(typedBufGet, src.signature, [])) return fail('accepted', 'signature-aliased');
     for (let j = 0; j < 65; j++) if (sig[j] !== src.signature[j]) return fail('accepted', 'signature-bytes');
   }
   // source-mutation isolation: mutate source after parse, snapshot must not change
-  const before = Buffer.from(snap.acceptances[0].signature).toString('hex');
+  const before = Buffer.from(snapAcc[0].signature).toString('hex');
   const s0 = input.acceptances[0].signature; const orig = s0[0]; s0[0] = (orig + 1) & 255;
-  const after = Buffer.from(snap.acceptances[0].signature).toString('hex'); s0[0] = orig;
+  const after = Buffer.from(snapAcc[0].signature).toString('hex'); s0[0] = orig;
   if (before !== after) return fail('accepted', 'signature-not-isolated');
   return { status: 'pass', ...info, observed: 'accept' };
 }
@@ -524,10 +559,10 @@ export function validateParams(params) {
   const { seed, cases, caseIndex } = readParamFields(params);
   assertInt(seed, 0, 4294967295, 'seed'); assertInt(cases, 8, 4096, 'cases');
   if (caseIndex !== undefined) assertInt(caseIndex, 0, cases - 1, 'caseIndex');
+  return objFreeze({ seed, cases, caseIndex });
 }
 export function runCampaign(params, parser = realParser) {
-  const { seed, cases, caseIndex } = readParamFields(params);
-  validateParams(params);
+  const { seed, cases, caseIndex } = validateParams(params);
   const started = process.hrtime.bigint();
   const indices = caseIndex !== undefined ? [caseIndex] : Array.from({ length: cases }, (_, i) => i);
   const perFamily = Object.fromEntries(FAMILIES.map(f => [f, { executed: 0, accepted: 0, refused: 0, boundaryControls: 0 }]));
@@ -579,8 +614,16 @@ function assertMissingPath(targetPath) {
 function parseArgs(argv) {
   const known = new Set(['--seed', '--cases', '--output', '--case-index']);
   const got = new Map();
-  if (!arrayIsArray(argv) || argv.length === 0 || argv.length > 8 || (argv.length & 1) !== 0) throw new RangeError('args');
-  for (let i = 0; i < argv.length; i += 2) {
+  let isArr;
+  try { isArr = arrayIsArray(argv); } catch { throw new RangeError('args'); }
+  if (!isArr) throw new RangeError('args');
+  const lenSlot = readOwnData(argv, 'length');
+  if (!lenSlot.present || !lenSlot.ok || typeof lenSlot.value !== 'number' || !Number.isSafeInteger(lenSlot.value)) {
+    throw new RangeError('args');
+  }
+  const len = lenSlot.value;
+  if (len === 0 || len > 8 || (len & 1) !== 0) throw new RangeError('args');
+  for (let i = 0; i < len; i += 2) {
     const kSlot = readOwnData(argv, String(i));
     const vSlot = readOwnData(argv, String(i + 1));
     if (!kSlot.present || !kSlot.ok || !vSlot.present || !vSlot.ok) throw new RangeError('args');
@@ -624,16 +667,22 @@ function writeExclusiveNoFollow(filePath, content) {
 
 export function main(argv) {
   let p;
-  try { p = parseArgs(argv); } catch (e) { process.stderr.write('fuzz-evm-agreement-input: invalid arguments (' + (e && e.message ? String(e.message).slice(0, 32) : 'error') + ')\n'); return 2; }
+  try {
+    p = parseArgs(argv);
+  } catch (e) {
+    const rawMsg = e instanceof RangeError && typeof e.message === 'string' && SAFE_ARG_ERROR_CODES.has(e.message) ? e.message : 'error';
+    process.stderr.write('fuzz-evm-agreement-input: invalid arguments (' + rawMsg + ')\n');
+    return 2;
+  }
   let metrics;
   try { metrics = runCampaign({ seed: p.seed, cases: p.cases, caseIndex: p.caseIndex }); }
   catch { process.stderr.write('fuzz-evm-agreement-input: harness error\n'); return 3; }
   let text = jsonStringify(metrics, null, 1);
-  if (bufByteLength(text, 'utf8') > MAX_METRICS_BYTES) {
+  if (bufByteLength(text, 'utf8') + 1 > MAX_METRICS_BYTES) {
     metrics.firstFailure = metrics.firstFailure && { kind: typeof metrics.firstFailure.kind === 'string' ? metrics.firstFailure.kind.slice(0, 64) : 'unknown', truncated: true };
     metrics.perFamily = undefined;
     text = jsonStringify(metrics);
-    if (bufByteLength(text, 'utf8') > MAX_METRICS_BYTES) {
+    if (bufByteLength(text, 'utf8') + 1 > MAX_METRICS_BYTES) {
       process.stderr.write('fuzz-evm-agreement-input: metrics limit exceeded\n');
       return 3;
     }

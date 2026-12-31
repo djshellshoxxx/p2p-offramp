@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -23,8 +24,11 @@ const SCREENSHOTS_PATH = path.resolve(ROOT, 'scripts/capture-ux-screenshots.mjs'
 const ORACLE_PATH = path.resolve(ROOT, 'scripts/vectors/g16_evm_independent.mjs');
 const FIXTURE_JSON_PATH = path.resolve(ROOT, 'packages/wallet/test/fixtures/g16-evm-independent.json');
 
+const VALID_SHA512_A = 'sha512-' + 'A'.repeat(86) + '==';
+const VALID_SHA512_B = 'sha512-' + 'B'.repeat(86) + '==';
+
 function withTemp(fn) {
-  const dir = mkdtempSync(path.join(tmpdir(), 'p2p-tooling-harden-'));
+  const dir = mkdtempSync(path.join(realpathSync(tmpdir()), 'p2p-tooling-harden-'));
   try {
     return fn(dir);
   } finally {
@@ -33,7 +37,7 @@ function withTemp(fn) {
 }
 
 async function withTempAsync(fn) {
-  const dir = mkdtempSync(path.join(tmpdir(), 'p2p-tooling-harden-'));
+  const dir = mkdtempSync(path.join(realpathSync(tmpdir()), 'p2p-tooling-harden-'));
   try {
     return await fn(dir);
   } finally {
@@ -43,6 +47,15 @@ async function withTempAsync(fn) {
 
 function sha256(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+function hasHistoricalCommit(commit) {
+  try {
+    execFileSync('git', ['cat-file', '-e', `${commit}^{tree}`], { cwd: ROOT, stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // ---------- 1. scripts/fuzz-evm-agreement-input.mjs ----------
@@ -61,16 +74,14 @@ test('fuzz-evm-agreement-input: resource noSigCopy oracle catches parser copying
   }
   assert.ok(sigCase, 'expected signature-66 resource case');
 
-  const hadOwnSetBefore = Object.prototype.hasOwnProperty.call(Uint8Array.prototype, 'set');
+  const hadOwnSetBefore = Object.hasOwn(Uint8Array.prototype, 'set');
   const origSet = Uint8Array.prototype.set;
 
-  // Real parser must still pass
   const realRes = fuzz.evaluateCase(sigCase);
   assert.equal(realRes.status, 'pass');
-  assert.equal(Object.prototype.hasOwnProperty.call(Uint8Array.prototype, 'set'), hadOwnSetBefore);
+  assert.equal(Object.hasOwn(Uint8Array.prototype, 'set'), hadOwnSetBefore);
   assert.equal(Uint8Array.prototype.set, origSet);
 
-  // Naive parser that copies the 66-byte signature via Uint8Array.prototype.set before rejecting must fail!
   const naiveSigCopy = (input) => {
     const oversized = input.acceptances.find(a => a.signature.length === 66).signature;
     const dst = new Uint8Array(66);
@@ -80,11 +91,27 @@ test('fuzz-evm-agreement-input: resource noSigCopy oracle catches parser copying
   const naiveRes = fuzz.evaluateCase(sigCase, naiveSigCopy);
   assert.equal(naiveRes.status, 'counterexample');
   assert.equal(naiveRes.why, 'oversized-signature-copied');
-  assert.equal(Object.prototype.hasOwnProperty.call(Uint8Array.prototype, 'set'), hadOwnSetBefore);
+  assert.equal(Object.hasOwn(Uint8Array.prototype, 'set'), hadOwnSetBefore);
+  assert.equal(Uint8Array.prototype.set, origSet);
+
+  // Flipping instr.noSigCopy getter must never leak Uint8Array.prototype.set
+  let reads = 0;
+  const flippingInstrCase = {
+    ...sigCase,
+    extra: {
+      ...sigCase.extra,
+      instr: Object.defineProperty({}, 'noSigCopy', {
+        enumerable: true,
+        get() { reads++; return reads === 1; },
+      }),
+    },
+  };
+  fuzz.evaluateCase(flippingInstrCase);
+  assert.equal(Object.hasOwn(Uint8Array.prototype, 'set'), hadOwnSetBefore);
   assert.equal(Uint8Array.prototype.set, origSet);
 });
 
-test('fuzz-evm-agreement-input: bounded counterexample truncates by UTF-8 bytes (not UTF-16 code units)', async () => {
+test('fuzz-evm-agreement-input: boundedCounterexample truncates by UTF-8 bytes, ignores Object.prototype pollution, and handles undefined', async () => {
   const fuzz = await import(pathToFileURL(FUZZ_PATH).href);
   assert.equal(typeof fuzz.boundedCounterexample, 'function');
   const payload = { kind: 'counterexample', observed: 'bad-code', detail: '\u20ac'.repeat(1500) };
@@ -96,12 +123,23 @@ test('fuzz-evm-agreement-input: bounded counterexample truncates by UTF-8 bytes 
   assert.deepEqual(truncated, { truncated: true, kind: 'counterexample', observed: 'bad-code' });
   assert.ok(Buffer.byteLength(JSON.stringify(truncated), 'utf8') <= 4096);
 
-  // Small UTF-8 payload passes through unchanged
   const small = { kind: 'counterexample', observed: 'INVALID_INPUT', detail: 'ok' };
   assert.deepEqual(fuzz.boundedCounterexample(small), small);
+
+  // undefined must not throw
+  assert.deepEqual(fuzz.boundedCounterexample(undefined), { truncated: true, kind: 'unknown', observed: 'unknown' });
+
+  // Object.prototype.kind must not leak into truncated fallback
+  Object.defineProperty(Object.prototype, 'kind', { configurable: true, value: 'POLLUTED' });
+  try {
+    const noOwnKind = { observed: 'x', detail: '\u20ac'.repeat(1500) };
+    assert.deepEqual(fuzz.boundedCounterexample(noOwnKind), { truncated: true, kind: 'unknown', observed: 'x' });
+  } finally {
+    delete Object.prototype.kind;
+  }
 });
 
-test('fuzz-evm-agreement-input: validateParams / runCampaign ignore Object.prototype pollution and reject hostile accessors/null', async () => {
+test('fuzz-evm-agreement-input: validateParams / runCampaign defeat double-read Proxy TOCTOU and Object.prototype pollution', async () => {
   const fuzz = await import(pathToFileURL(FUZZ_PATH).href);
   const hits = [];
   Object.defineProperty(Object.prototype, 'cases', {
@@ -130,16 +168,38 @@ test('fuzz-evm-agreement-input: validateParams / runCampaign ignore Object.proto
     });
     assert.throws(() => fuzz.validateParams(hostileParams), RangeError);
     assert.equal(getterCalled, 0);
+
+    // M-1 regression: Proxy returning invalid cases=4 on read 1 and valid cases=8 on read 2 must fail!
+    let casesReads = 0;
+    const flippingCasesProxy = new Proxy({ seed: 1, cases: 8 }, {
+      getOwnPropertyDescriptor(target, prop) {
+        if (prop === 'cases') {
+          casesReads++;
+          return { value: casesReads === 1 ? 4 : 8, enumerable: true, writable: true, configurable: true };
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    });
+    assert.throws(() => fuzz.runCampaign(flippingCasesProxy), RangeError);
+    assert.equal(casesReads, 1, 'params.cases must be read exactly once');
   } finally {
     delete Object.prototype.cases;
     delete Object.prototype.caseIndex;
   }
 });
 
-test('fuzz-evm-agreement-input: deepFrozen rejects non-enumerable unfrozen nested objects and forged signature getters', async () => {
+test('fuzz-evm-agreement-input: checkAccept classifies throwing-getter snapshots as counterexample and rejects resizable ArrayBuffers and forged signature getters', async () => {
   const fuzz = await import(pathToFileURL(FUZZ_PATH).href);
   const c = fuzz.generateCase(1, 0);
   assert.equal(c.expected.accepted, true);
+
+  // M-2 regression 1: Throwing getter on frozen snapshot must be counterexample (snapshot-not-frozen), NOT harness-error!
+  const throwingGetterSnap = () => Object.freeze({
+    get privateAgreement() { throw new Error('boom'); },
+  });
+  const rThrow = fuzz.evaluateCase(c, throwingGetterSnap);
+  assert.equal(rThrow.status, 'counterexample');
+  assert.equal(rThrow.why, 'snapshot-not-frozen');
 
   // Non-enumerable unfrozen property attached to frozen snapshot must be caught
   const nonEnumUnfrozen = (input) => {
@@ -148,12 +208,24 @@ test('fuzz-evm-agreement-input: deepFrozen rejects non-enumerable unfrozen neste
     Object.defineProperty(wrapped, 'hidden', { value: { mutable: true }, enumerable: false });
     return Object.freeze(wrapped);
   };
-  const r1 = fuzz.evaluateCase(c, nonEnumUnfrozen);
+  const r1 = fuzz.evaluateCase(fuzz.generateCase(1, 0), nonEnumUnfrozen);
   assert.equal(r1.status, 'counterexample');
   assert.equal(r1.why, 'snapshot-not-frozen');
 
+  // M-2 regression 2: Resizable ArrayBuffer backing a 65-byte signature must fail!
+  const resizableSig = (input) => {
+    const snap = fuzz.realParser(input);
+    const rab = new ArrayBuffer(65, { maxByteLength: 128 });
+    const sig = new Uint8Array(rab);
+    sig.set(snap.acceptances[0].signature);
+    const acc0 = Object.freeze({ ...snap.acceptances[0], signature: sig });
+    return Object.freeze({ ...snap, acceptances: Object.freeze([acc0, snap.acceptances[1]]) });
+  };
+  const rRab = fuzz.evaluateCase(fuzz.generateCase(1, 0), resizableSig);
+  assert.equal(rRab.status, 'counterexample');
+  assert.equal(rRab.why, 'signature-not-compact');
+
   // Forged signature own getter returning fake buffer/byteLength
-  const c2 = fuzz.generateCase(1, 0);
   const forgedSig = (input) => {
     const snap = fuzz.realParser(input);
     const fakeSig = new Uint8Array(new ArrayBuffer(128), 8, 65);
@@ -163,12 +235,12 @@ test('fuzz-evm-agreement-input: deepFrozen rejects non-enumerable unfrozen neste
     const acc0 = Object.freeze({ ...snap.acceptances[0], signature: fakeSig });
     return Object.freeze({ ...snap, acceptances: Object.freeze([acc0, snap.acceptances[1]]) });
   };
-  const r2 = fuzz.evaluateCase(c2, forgedSig);
+  const r2 = fuzz.evaluateCase(fuzz.generateCase(1, 0), forgedSig);
   assert.equal(r2.status, 'counterexample');
   assert.equal(r2.why, 'signature-not-compact');
 });
 
-test('fuzz-evm-agreement-input: CLI refuses dangling symlink output and trailing separator with exit code 2 without running campaign', async () => {
+test('fuzz-evm-agreement-input: CLI refuses dangling symlink output, trailing separator, and throwing Proxy argv without leaking errors', async () => {
   const fuzz = await import(pathToFileURL(FUZZ_PATH).href);
   withTemp(dir => {
     const danglingToSource = path.join(dir, 'dangling-source.json');
@@ -186,19 +258,25 @@ test('fuzz-evm-agreement-input: CLI refuses dangling symlink output and trailing
       assert.equal(fuzz.main(['--seed', '1', '--cases', '8', '--output', danglingToSource]), 2);
       assert.equal(fuzz.main(['--seed', '1', '--cases', '8', '--output', danglingLocal]), 2);
       assert.equal(fuzz.main(['--seed', '1', '--cases', '8', '--output', path.join(dir, 'trailing.json') + path.sep]), 2);
+
+      // L-2 regression: Proxy argv throwing secret message must not leak to stderr
+      const hostileArgv = new Proxy([], {
+        getOwnPropertyDescriptor() { throw new RangeError('SECRET_PROXY_TOKEN'); },
+      });
+      assert.equal(fuzz.main(hostileArgv), 2);
     } finally {
       process.stderr.write = stderrWrite;
     }
     assert.equal(existsSync(sourceTarget), false);
     assert.equal(existsSync(localTarget), false);
     assert.match(errText, /invalid arguments/);
+    assert.equal(errText.includes('SECRET_PROXY_TOKEN'), false);
   });
 });
 
 // ---------- 2. scripts/capture-ux-screenshots.mjs ----------
 
-test('capture-ux-screenshots: importing module is inert and exports strict arg/route/static/path guards', async () => {
-  // Subprocess inert-import guard
+test('capture-ux-screenshots: importing module is inert and enforces strict arg, symlinked-parent, opaque-origin, and screenshot-dir guards', async () => {
   const sub = spawnSync(
     process.execPath,
     ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', 'await import(process.argv[1])', SCREENSHOTS_PATH],
@@ -214,7 +292,6 @@ test('capture-ux-screenshots: importing module is inert and exports strict arg/r
   assert.equal(typeof mod.createDemoStaticHandler, 'function');
   assert.equal(typeof mod.assertSafeScreenshotPath, 'function');
 
-  // Arg validation
   withTemp(dir => {
     const ok = mod.parseCaptureArgs([dir, 'ux-check-01']);
     assert.equal(ok.output, path.resolve(dir));
@@ -230,33 +307,37 @@ test('capture-ux-screenshots: importing module is inert and exports strict arg/r
     assert.throws(() => mod.parseCaptureArgs([dir, '../escape']), RangeError);
     assert.throws(() => mod.parseCaptureArgs([dir, 'a'.repeat(33)]), RangeError);
 
-    // Pre-existing symlink output dir refused
+    // Pre-existing symlink output dir and symlinked parent dir (M-5) refused
     const symOut = path.join(dir, 'sym-out');
     const realSub = path.join(dir, 'real-sub');
     mkdirSync(realSub);
     symlinkSync(realSub, symOut);
     assert.throws(() => mod.parseCaptureArgs([symOut, 'ok']), RangeError);
+    assert.throws(() => mod.parseCaptureArgs([path.join(symOut, 'new-child'), 'ok']), RangeError);
 
     // Pre-existing regular file as output dir refused
     const fileOut = path.join(dir, 'file-out');
     writeFileSync(fileOut, 'x');
     assert.throws(() => mod.parseCaptureArgs([fileOut, 'ok']), RangeError);
 
-    // Screenshot path symlink refused
+    // M-5 regression: assertSafeScreenshotPath refuses symlinked dir AND symlinked target PNG
+    assert.throws(() => mod.assertSafeScreenshotPath(symOut, 'ok-home-desktop.png'), RangeError);
     const shotSym = path.join(dir, 'ok-home-desktop.png');
     symlinkSync(fileOut, shotSym);
     assert.throws(() => mod.assertSafeScreenshotPath(dir, 'ok-home-desktop.png'), RangeError);
     assert.throws(() => mod.assertSafeScreenshotPath(dir, '../escape.png'), RangeError);
   });
 
-  // Same-origin route helper never throws on malformed URLs
+  // M-6 regression: opaque 'null' origin URLs never match 'null'
   assert.equal(mod.isSameOriginRouteUrl('http://127.0.0.1:4321/p2p-offramp/', 'http://127.0.0.1:4321'), true);
   assert.equal(mod.isSameOriginRouteUrl('https://evil.example/p2p-offramp/', 'http://127.0.0.1:4321'), false);
+  assert.equal(mod.isSameOriginRouteUrl('file:///etc/passwd', 'null'), false);
+  assert.equal(mod.isSameOriginRouteUrl('data:text/html,hi', 'null'), false);
   assert.equal(mod.isSameOriginRouteUrl('not a url :::', 'http://127.0.0.1:4321'), false);
   assert.equal(mod.isSameOriginRouteUrl('', 'http://127.0.0.1:4321'), false);
 });
 
-test('capture-ux-screenshots: static handler rejects non-GET, traversal, symlinks, bad extensions, and sets nosniff/no-store', async () => {
+test('capture-ux-screenshots: static handler rejects non-GET, backslash/control-char smuggling, traversal, symlinks, bad extensions, and supports HEAD', async () => {
   const mod = await import(pathToFileURL(SCREENSHOTS_PATH).href);
   await withTempAsync(async (dir) => {
     const out = path.join(dir, 'demo');
@@ -268,7 +349,21 @@ test('capture-ux-screenshots: static handler rejects non-GET, traversal, symlink
     writeFileSync(outside, 'TOP_SECRET');
     symlinkSync(outside, path.join(out, 'linked.html'));
 
-    const server = createServer(mod.createDemoStaticHandler(out));
+    const handler = mod.createDemoStaticHandler(out);
+
+    // M-4 regression: direct raw request URL checks for backslash & tab/CR/LF smuggling
+    for (const badUrl of ['/\\evil.com/p2p-offramp/index.html', '/\t/evil.com/p2p-offramp/index.html', '//evil.com/p2p-offramp/index.html']) {
+      let status = 0;
+      const res = {
+        headersSent: false,
+        writeHead(code) { status = code; this.headersSent = true; },
+        end() {},
+      };
+      handler({ method: 'GET', url: badUrl }, res);
+      assert.equal(status, 400, `expected 400 for ${JSON.stringify(badUrl)}`);
+    }
+
+    const server = createServer(handler);
     await new Promise((done, fail) => { server.once('error', fail); server.listen(0, '127.0.0.1', done); });
     const base = `http://127.0.0.1:${server.address().port}`;
     try {
@@ -276,8 +371,14 @@ test('capture-ux-screenshots: static handler rejects non-GET, traversal, symlink
       assert.equal(okHtml.status, 200);
       assert.equal(okHtml.headers.get('x-content-type-options'), 'nosniff');
       assert.equal(okHtml.headers.get('cache-control'), 'no-store');
+      assert.equal(okHtml.headers.get('content-length'), String(Buffer.byteLength('<h1>ok</h1>')));
       assert.match(okHtml.headers.get('content-type'), /^text\/html/);
       assert.equal(await okHtml.text(), '<h1>ok</h1>');
+
+      const headHtml = await fetch(`${base}/p2p-offramp/`, { method: 'HEAD' });
+      assert.equal(headHtml.status, 200);
+      assert.equal(headHtml.headers.get('content-length'), String(Buffer.byteLength('<h1>ok</h1>')));
+      assert.equal(await headHtml.text(), '');
 
       const post = await fetch(`${base}/p2p-offramp/`, { method: 'POST' });
       assert.equal(post.status, 405);
@@ -294,6 +395,7 @@ test('capture-ux-screenshots: static handler rejects non-GET, traversal, symlink
       const symlinked = await fetch(`${base}/p2p-offramp/linked.html`);
       assert.equal(symlinked.status, 404);
     } finally {
+      server.closeAllConnections?.();
       await new Promise(done => server.close(done));
     }
   });
@@ -339,7 +441,6 @@ function buildMockOracleTree(dir, opts = {}) {
       }
       keyFromPrivate(hex) {
         const priv = fromHex(hex);
-        const pub = secp256k1.getPublicKey(priv, false);
         return {
           priv,
           getPublic(compact, enc) {
@@ -358,7 +459,6 @@ function buildMockOracleTree(dir, opts = {}) {
               s: new BnWrap(BigInt('0x' + toHex(sBytes))),
               recoveryParam,
               _compact64: compact64,
-              _recovered65: sig,
             };
           },
         };
@@ -388,7 +488,7 @@ function buildMockOracleTree(dir, opts = {}) {
     name: 'js-sha3',
     version: opts.sha3Version ?? '0.8.0',
     license: opts.sha3License ?? 'MIT',
-    main: 'src/sha3.js',
+    main: opts.sha3Main ?? 'src/sha3.js',
   }));
   writeFileSync(path.join(sha3SrcDir, 'sha3.js'), sha3Index);
 
@@ -396,29 +496,22 @@ function buildMockOracleTree(dir, opts = {}) {
     name: 'elliptic',
     version: opts.ellipticVersion ?? '6.6.1',
     license: opts.ellipticLicense ?? 'MIT',
-    main: 'lib/elliptic/ec/index.js',
+    main: opts.ellipticMain ?? 'lib/elliptic/ec/index.js',
   }));
   writeFileSync(path.join(ellipticEcDir, 'index.js'), ellipticIndex);
 
   const lock = opts.lockOverride ?? {
     lockfileVersion: 3,
     packages: {
-      'node_modules/js-sha3': {
-        version: '0.8.0',
-        integrity: 'sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==',
-      },
-      'node_modules/elliptic': {
-        version: '6.6.1',
-        integrity: 'sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB==',
-      },
+      'node_modules/js-sha3': { version: '0.8.0', integrity: VALID_SHA512_A },
+      'node_modules/elliptic': { version: '6.6.1', integrity: VALID_SHA512_B },
     },
   };
   writeFileSync(path.join(dir, 'package-lock.json'), JSON.stringify(lock));
   return { nm, sha3Index, ellipticIndex, lock };
 }
 
-test('g16_evm_independent: inert on import, refuses relative/symlink/malformed paths, and reproduces exact canonical fixture vectors', async () => {
-  // Inert on import
+test('g16_evm_independent: inert on import, refuses relative/symlink/escape/malformed inputs, and reproduces exact canonical fixture vectors', async () => {
   const sub = spawnSync(
     process.execPath,
     ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', 'await import(process.argv[1])', ORACLE_PATH],
@@ -433,24 +526,21 @@ test('g16_evm_independent: inert on import, refuses relative/symlink/malformed p
   assert.equal(typeof mod.generateIndependentVectors, 'function');
   assert.equal(typeof mod.main, 'function');
 
-  // Relative path, null byte, non-node_modules basename, symlinked node_modules/lock/source all refused
   withTemp(dir => {
-    assert.throws(() => mod.validateOracleRoot('node_modules'));
-    assert.throws(() => mod.validateOracleRoot(path.join(dir, 'node_modules\0x')));
+    assert.throws(() => mod.validateOracleRoot('node_modules'), /absolute existing node_modules/);
+    assert.throws(() => mod.validateOracleRoot(path.join(dir, 'node_modules\0x')), /absolute existing node_modules/);
     const wrongName = path.join(dir, 'other_dir');
     mkdirSync(wrongName);
-    assert.throws(() => mod.validateOracleRoot(wrongName));
+    assert.throws(() => mod.validateOracleRoot(wrongName), /named node_modules/);
 
     const { nm } = buildMockOracleTree(dir);
 
-    // Symlinked node_modules refused
     const symNmParent = path.join(dir, 'sym-parent');
     mkdirSync(symNmParent);
     const symNm = path.join(symNmParent, 'node_modules');
     symlinkSync(nm, symNm);
-    assert.throws(() => mod.validateOracleRoot(symNm));
+    assert.throws(() => mod.validateOracleRoot(symNm), /non-symlink directory/);
 
-    // Exact canonical vector parity!
     const expectedFixture = JSON.parse(readFileSync(FIXTURE_JSON_PATH, 'utf8'));
     const generated = mod.generateIndependentVectors(nm);
     assert.equal(generated.version, 1);
@@ -459,31 +549,49 @@ test('g16_evm_independent: inert on import, refuses relative/symlink/malformed p
     assert.equal(generated.provenance.providers.length, 2);
     assert.deepEqual(generated.vectors, expectedFixture.vectors);
 
-    // CLI invocation matches exported output
     const cli = spawnSync(process.execPath, [ORACLE_PATH, nm], { encoding: 'utf8', timeout: 15000, cwd: tmpdir() });
     assert.equal(cli.status, 0, cli.stderr);
     assert.deepEqual(JSON.parse(cli.stdout).vectors, expectedFixture.vectors);
   });
 
-  // Tampered lockfile integrity / wrong version / symlinked source file refused
+  // L-4 + L-6: Malformed short SRI digest ('sha512-BBBB') and missing lock version must be refused
   withTemp(dir => {
     const { nm } = buildMockOracleTree(dir, {
       lockOverride: {
         lockfileVersion: 3,
         packages: {
-          'node_modules/js-sha3': { version: '0.8.0', integrity: 'not-valid-sri' },
-          'node_modules/elliptic': { version: '6.6.1', integrity: 'sha512-BBBB' },
+          'node_modules/js-sha3': { version: '0.8.0', integrity: 'sha512-BBBB' },
+          'node_modules/elliptic': { version: '6.6.1', integrity: VALID_SHA512_B },
         },
       },
     });
-    assert.throws(() => mod.generateIndependentVectors(nm));
+    assert.throws(() => mod.generateIndependentVectors(nm), /lockfile integrity/);
   });
 
   withTemp(dir => {
-    const { nm } = buildMockOracleTree(dir, { sha3License: 'GPL-3.0' });
-    assert.throws(() => mod.generateIndependentVectors(nm));
+    const { nm } = buildMockOracleTree(dir, {
+      lockOverride: {
+        lockfileVersion: 3,
+        packages: {
+          'node_modules/js-sha3': { integrity: VALID_SHA512_A },
+          'node_modules/elliptic': { version: '6.6.1', integrity: VALID_SHA512_B },
+        },
+      },
+    });
+    assert.throws(() => mod.generateIndependentVectors(nm), /lockfile integrity/);
   });
 
+  // Wrong package version and wrong license both explicitly tested
+  withTemp(dir => {
+    const { nm } = buildMockOracleTree(dir, { sha3Version: '0.8.1' });
+    assert.throws(() => mod.generateIndependentVectors(nm), /Unexpected offline oracle package/);
+  });
+  withTemp(dir => {
+    const { nm } = buildMockOracleTree(dir, { sha3License: 'GPL-3.0' });
+    assert.throws(() => mod.generateIndependentVectors(nm), /Unexpected offline oracle package/);
+  });
+
+  // Symlinked leaf source file refused
   withTemp(dir => {
     const { nm } = buildMockOracleTree(dir);
     const outsideFile = path.join(dir, 'outside.js');
@@ -491,10 +599,21 @@ test('g16_evm_independent: inert on import, refuses relative/symlink/malformed p
     const targetSrc = path.join(nm, 'js-sha3', 'src', 'sha3.js');
     rmSync(targetSrc);
     symlinkSync(outsideFile, targetSrc);
-    assert.throws(() => mod.generateIndependentVectors(nm));
+    assert.throws(() => mod.generateIndependentVectors(nm), /must not traverse symlinks/);
   });
 
-  // Malicious package.json main escaping package directory must be refused before require()
+  // M-7 regression: intermediate symlink inside js-sha3 pointing to sibling package inside node_modules refused
+  withTemp(dir => {
+    const { nm } = buildMockOracleTree(dir);
+    const siblingDir = path.join(nm, 'other-pkg');
+    mkdirSync(siblingDir);
+    writeFileSync(path.join(siblingDir, 'sha3.js'), 'module.exports = { keccak_256: () => "" };');
+    rmSync(path.join(nm, 'js-sha3', 'src'), { recursive: true, force: true });
+    symlinkSync(siblingDir, path.join(nm, 'js-sha3', 'src'));
+    assert.throws(() => mod.generateIndependentVectors(nm), /must not traverse symlinks/);
+  });
+
+  // M-9 regression: package.json main escaping pkgDir OR pointing to non-hashed entry / .node binary refused
   withTemp(dir => {
     const { nm } = buildMockOracleTree(dir);
     const escapedJs = path.join(dir, 'escaped-entry.js');
@@ -507,41 +626,105 @@ test('g16_evm_independent: inert on import, refuses relative/symlink/malformed p
     }));
     assert.throws(() => mod.generateIndependentVectors(nm), /escapes expected root/);
   });
+
+  withTemp(dir => {
+    const { nm } = buildMockOracleTree(dir, { sha3Main: 'src/other.js' });
+    writeFileSync(path.join(nm, 'js-sha3', 'src', 'other.js'), 'throw new Error("SHOULD_NEVER_EXECUTE");');
+    assert.throws(() => mod.generateIndependentVectors(nm), /does not match hashed provenance source/);
+  });
 });
 
 // ---------- 4. scripts/distribution/test-fixture.mjs ----------
 
-test('distribution/test-fixture: idempotent dispose, frozen handle, strict outDir validation, and post-dispose refusal', async () => {
+test('distribution/test-fixture: validateFixtureStageOutDir blocks dangling symlinks and disposal coordinator enforces abort -> rm -> prune order', async () => {
   const mod = await import(pathToFileURL(path.resolve(ROOT, 'scripts/distribution/test-fixture.mjs')).href);
   assert.equal(typeof mod.createBoundDistributionFixture, 'function');
   assert.equal(typeof mod.validateFixtureStageOutDir, 'function');
+  assert.equal(typeof mod.createFixtureDisposalCoordinator, 'function');
 
   withTemp(dir => {
     const fakeRoot = path.join(dir, 'fixture-root');
     mkdirSync(fakeRoot);
     const linkToRepo = path.join(dir, 'link-to-repo');
     symlinkSync(ROOT, linkToRepo);
-    assert.throws(() => mod.validateFixtureStageOutDir('', fakeRoot));
-    assert.throws(() => mod.validateFixtureStageOutDir('relative/out', fakeRoot));
-    assert.throws(() => mod.validateFixtureStageOutDir(path.join(dir, 'bad\0out'), fakeRoot));
-    assert.throws(() => mod.validateFixtureStageOutDir(path.join(fakeRoot, 'inside'), fakeRoot));
-    assert.throws(() => mod.validateFixtureStageOutDir(path.join(ROOT, 'inside-repo'), fakeRoot));
-    assert.throws(() => mod.validateFixtureStageOutDir(path.join(linkToRepo, 'nonexistent-sub', 'out'), fakeRoot));
+
+    // M-3 regressions: dangling leaf symlink and dangling ancestor symlink pointing into ROOT must fail
+    const danglingToRepo = path.join(dir, 'dangling-to-repo');
+    symlinkSync(path.join(ROOT, 'nonexistent-staged-dir'), danglingToRepo);
+
+    assert.throws(() => mod.validateFixtureStageOutDir('', fakeRoot), /INVALID_STAGE_OUTPUT/);
+    assert.throws(() => mod.validateFixtureStageOutDir('relative/out', fakeRoot), /INVALID_STAGE_OUTPUT/);
+    assert.throws(() => mod.validateFixtureStageOutDir(path.join(dir, 'bad\0out'), fakeRoot), /INVALID_STAGE_OUTPUT/);
+    assert.throws(() => mod.validateFixtureStageOutDir(path.join(fakeRoot, 'inside'), fakeRoot), /INVALID_STAGE_OUTPUT/);
+    assert.throws(() => mod.validateFixtureStageOutDir(path.join(ROOT, 'inside-repo'), fakeRoot), /INVALID_STAGE_OUTPUT/);
+    assert.throws(() => mod.validateFixtureStageOutDir(path.join(linkToRepo, 'nonexistent-sub', 'out'), fakeRoot), /INVALID_STAGE_OUTPUT/);
+    assert.throws(() => mod.validateFixtureStageOutDir(danglingToRepo, fakeRoot), /INVALID_STAGE_OUTPUT/);
+    assert.throws(() => mod.validateFixtureStageOutDir(path.join(danglingToRepo, 'sub'), fakeRoot), /INVALID_STAGE_OUTPUT/);
+
+    // Uncreated fixtureRoot symlink check still enforced
+    const uncreatedFixtureRoot = path.join(dir, 'uncreated-root');
+    assert.throws(() => mod.validateFixtureStageOutDir(path.join(uncreatedFixtureRoot, 'child'), uncreatedFixtureRoot), /INVALID_STAGE_OUTPUT/);
+
     const okDir = path.join(dir, 'valid-out');
     assert.equal(mod.validateFixtureStageOutDir(okDir, fakeRoot), path.resolve(okDir));
   });
 
-  const fixture = await mod.createBoundDistributionFixture();
-  try {
-    assert.equal(Object.isFrozen(fixture), true);
-    assert.equal(Object.isFrozen(fixture.toolingHashes), true);
-    await assert.rejects(() => fixture.stage('relative/out'), /INVALID_STAGE_OUTPUT/);
-    await assert.rejects(() => fixture.stage(path.join(fixture.root, 'inside')), /INVALID_STAGE_OUTPUT/);
-    await assert.rejects(() => fixture.stage(path.join(ROOT, 'inside-repo')), /INVALID_STAGE_OUTPUT/);
-  } finally {
-    // Concurrent and repeated dispose must succeed idempotently without throwing
-    await Promise.all([fixture.dispose(), fixture.dispose()]);
-    await fixture.dispose();
+  // H-2 regression: concurrent dispose aborts in-flight stage, awaits completion, removes parent BEFORE pruning worktrees
+  const events = [];
+  let releaseStage;
+  const stageStarted = new Promise(r => { releaseStage = r; });
+  const coord = mod.createFixtureDisposalCoordinator({
+    async removeWorktree() {
+      events.push('removeWorktree');
+      throw new Error('simulated busy worktree');
+    },
+    async removeParent() { events.push('removeParent'); },
+    async pruneWorktrees() { events.push('pruneWorktrees'); },
+  });
+  coord.markWorktreeTouched();
+  const stagePromise = coord.runTracked(async (signal) => {
+    events.push('stage:start');
+    releaseStage();
+    await new Promise(resolve => {
+      signal.addEventListener('abort', () => {
+        events.push('stage:aborted');
+        resolve();
+      }, { once: true });
+    });
+    return 'should-not-return';
+  });
+  await stageStarted;
+  const [disposeA, disposeB, stageOutcome] = await Promise.allSettled([
+    coord.dispose(),
+    coord.dispose(),
+    stagePromise,
+  ]);
+  assert.equal(disposeA.status, 'fulfilled');
+  assert.equal(disposeB.status, 'fulfilled');
+  assert.equal(stageOutcome.status, 'rejected');
+  assert.match(stageOutcome.reason.message, /FIXTURE_DISPOSED/);
+  assert.deepEqual(events, [
+    'stage:start',
+    'stage:aborted',
+    'removeWorktree',
+    'removeParent',
+    'pruneWorktrees',
+  ]);
+  await assert.rejects(() => coord.runTracked(async () => 'late'), /FIXTURE_DISPOSED/);
+
+  // Full historical worktree test (runs whenever full git history is present, e.g. local dev and docs-tooling CI)
+  if (hasHistoricalCommit(mod.BOUND_CLIENT_COMMIT)) {
+    const fixture = await mod.createBoundDistributionFixture();
+    try {
+      assert.equal(Object.isFrozen(fixture), true);
+      assert.equal(Object.isFrozen(fixture.toolingHashes), true);
+      await assert.rejects(() => fixture.stage('relative/out'), /INVALID_STAGE_OUTPUT/);
+      await assert.rejects(() => fixture.stage(path.join(fixture.root, 'inside')), /INVALID_STAGE_OUTPUT/);
+      await assert.rejects(() => fixture.stage(path.join(ROOT, 'inside-repo')), /INVALID_STAGE_OUTPUT/);
+    } finally {
+      await Promise.all([fixture.dispose(), fixture.dispose()]);
+      await fixture.dispose();
+    }
+    await assert.rejects(() => fixture.stage(path.join(tmpdir(), 'p2p-after-dispose')), /FIXTURE_DISPOSED/);
   }
-  await assert.rejects(() => fixture.stage(path.join(tmpdir(), 'p2p-after-dispose')), /FIXTURE_DISPOSED/);
 });

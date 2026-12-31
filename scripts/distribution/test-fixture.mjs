@@ -1,7 +1,7 @@
 /** Test-only historical client + current tooling. Never changes maintained source or evidence records. */
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, copyFile, cp, readFile, rm, lstat, realpath } from 'node:fs/promises';
-import { existsSync, realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, resolve, dirname, join, isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,11 +13,12 @@ import { resolveTool } from '../lib/tool-path.mjs';
 const ROOT = resolve(fileURLToPath(new URL('../../', import.meta.url)));
 const REAL_ROOT = realpathSync(ROOT);
 const run = promisify(execFile);
+const OBJ_PROTO = Object.prototype;
 const objCreate = Object.create;
 const objDefineProperty = Object.defineProperty;
 const objFreeze = Object.freeze;
 const objGetOwnPropDesc = Object.getOwnPropertyDescriptor;
-const objHasOwn = Object.prototype.hasOwnProperty;
+const objHasOwn = Object.hasOwn;
 const jsonParse = JSON.parse;
 
 export const BOUND_CLIENT_COMMIT = '2b23ee614ff2dd05bd3a6e79f1278658c30a3909';
@@ -42,16 +43,35 @@ function assertContained(baseDir, candidatePath, label) {
   }
 }
 
-function resolveThroughExistingAncestor(targetPath) {
+function canonicalizeNoDanglingSymlink(targetPath, { rejectLeafSymlink = true } = {}) {
   let cursor = targetPath;
   const suffix = [];
-  while (!existsSync(cursor)) {
-    const parent = dirname(cursor);
-    if (parent === cursor) break;
-    suffix.unshift(basename(cursor));
-    cursor = parent;
+  let nearestStat = null;
+  while (true) {
+    try {
+      nearestStat = lstatSync(cursor);
+      break;
+    } catch (error) {
+      if (!error || typeof error !== 'object' || error.code !== 'ENOENT') {
+        throw new Error('INVALID_STAGE_OUTPUT');
+      }
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      suffix.unshift(basename(cursor));
+      cursor = parent;
+    }
   }
-  const realBase = existsSync(cursor) ? realpathSync(cursor) : cursor;
+  if (!nearestStat) return targetPath;
+  if (rejectLeafSymlink && suffix.length === 0 && nearestStat.isSymbolicLink()) {
+    throw new Error('INVALID_STAGE_OUTPUT');
+  }
+  let realBase;
+  try {
+    realBase = realpathSync(cursor);
+  } catch {
+    // Dangling symlink at leaf or ancestor fails closed immediately.
+    throw new Error('INVALID_STAGE_OUTPUT');
+  }
   return suffix.length > 0 ? join(realBase, ...suffix) : realBase;
 }
 
@@ -66,67 +86,106 @@ export function validateFixtureStageOutDir(outDir, fixtureRoot) {
   if (!isStrictlyOutside(ROOT, resolved) || !isStrictlyOutside(REAL_ROOT, resolved)) {
     throw new Error('INVALID_STAGE_OUTPUT');
   }
-  const resolvedViaAncestors = resolveThroughExistingAncestor(resolved);
-  if (!isStrictlyOutside(REAL_ROOT, resolvedViaAncestors)) {
+  const canonicalOut = canonicalizeNoDanglingSymlink(resolved, { rejectLeafSymlink: true });
+  if (!isStrictlyOutside(ROOT, canonicalOut) || !isStrictlyOutside(REAL_ROOT, canonicalOut)) {
     throw new Error('INVALID_STAGE_OUTPUT');
   }
   if (typeof fixtureRoot === 'string' && fixtureRoot.length > 0) {
     const resolvedFixtureRoot = resolve(fixtureRoot);
-    if (!isStrictlyOutside(resolvedFixtureRoot, resolved)) {
+    if (!isStrictlyOutside(resolvedFixtureRoot, resolved) || !isStrictlyOutside(resolvedFixtureRoot, canonicalOut)) {
       throw new Error('INVALID_STAGE_OUTPUT');
     }
-    try {
-      const realFixtureRoot = realpathSync(resolvedFixtureRoot);
-      if (!isStrictlyOutside(realFixtureRoot, resolved) || !isStrictlyOutside(realFixtureRoot, resolvedViaAncestors)) {
-        throw new Error('INVALID_STAGE_OUTPUT');
-      }
-    } catch (error) {
-      if (error instanceof Error && error.message === 'INVALID_STAGE_OUTPUT') throw error;
+    const canonicalFixtureRoot = canonicalizeNoDanglingSymlink(resolvedFixtureRoot, { rejectLeafSymlink: false });
+    if (!isStrictlyOutside(canonicalFixtureRoot, resolved) || !isStrictlyOutside(canonicalFixtureRoot, canonicalOut)) {
+      throw new Error('INVALID_STAGE_OUTPUT');
     }
   }
-  return resolved;
+  return canonicalOut;
 }
 
 function readOwnData(obj, key) {
   if (typeof obj !== 'object' || obj === null) return undefined;
   const desc = objGetOwnPropDesc(obj, key);
-  if (!desc || !objHasOwn.call(desc, 'value')) return undefined;
+  if (!desc || !objHasOwn(desc, 'value')) return undefined;
   return desc.value;
+}
+
+/** Coordinates in-flight stage tasks with idempotent, ordered disposal (abort -> await -> worktree remove -> rm -> prune). */
+export function createFixtureDisposalCoordinator({ removeWorktree, removeParent, pruneWorktrees }) {
+  let disposed = false;
+  let worktreeTouched = false;
+  let disposePromise = null;
+  const active = new Set();
+
+  return objFreeze({
+    markWorktreeTouched() { worktreeTouched = true; },
+    isDisposed() { return disposed; },
+    async runTracked(work) {
+      if (disposed) throw new Error('FIXTURE_DISPOSED');
+      const controller = new AbortController();
+      let resolveDone;
+      const done = new Promise(r => { resolveDone = r; });
+      const entry = { controller, done };
+      active.add(entry);
+      try {
+        const value = await work(controller.signal);
+        if (disposed) throw new Error('FIXTURE_DISPOSED');
+        return value;
+      } catch (error) {
+        if (disposed) throw new Error('FIXTURE_DISPOSED');
+        throw error;
+      } finally {
+        active.delete(entry);
+        resolveDone();
+      }
+    },
+    dispose() {
+      disposed = true;
+      if (disposePromise) return disposePromise;
+      disposePromise = (async () => {
+        const pending = [...active];
+        for (const entry of pending) {
+          try { entry.controller.abort(); } catch { /* Best-effort abort. */ }
+        }
+        if (pending.length > 0) {
+          await Promise.allSettled(pending.map(entry => entry.done));
+        }
+        let needPrune = false;
+        try {
+          if (worktreeTouched) {
+            try {
+              await removeWorktree();
+            } catch {
+              needPrune = true;
+            }
+          }
+        } finally {
+          await removeParent();
+          if (needPrune || worktreeTouched) {
+            try { await pruneWorktrees(); } catch { /* Best-effort metadata cleanup after parent removal. */ }
+          }
+        }
+      })();
+      return disposePromise;
+    },
+  });
 }
 
 export async function createBoundDistributionFixture() {
   const parent = await mkdtemp(join(await realpath(tmpdir()), 'p2p-bound-stage-'));
   const root = resolve(parent, 'source');
-  let added = false;
-  let disposed = false;
-  let disposePromise = null;
 
   const git = (...args) => run(resolveTool('git'), args, { cwd: ROOT, maxBuffer: 1024 * 1024, timeout: 60000 });
-
-  const dispose = () => {
-    disposed = true;
-    if (disposePromise) return disposePromise;
-    disposePromise = (async () => {
-      try {
-        if (added) {
-          added = false;
-          try {
-            await git('worktree', 'remove', '--force', root);
-          } catch {
-            try { await git('worktree', 'prune'); } catch { /* Best-effort worktree metadata cleanup. */ }
-          }
-        }
-      } finally {
-        await rm(parent, { recursive: true, force: true });
-      }
-    })();
-    return disposePromise;
-  };
+  const coordinator = createFixtureDisposalCoordinator({
+    removeWorktree: () => git('worktree', 'remove', '--force', root),
+    removeParent: () => rm(parent, { recursive: true, force: true }),
+    pruneWorktrees: () => git('worktree', 'prune'),
+  });
 
   try {
     assert.equal((await git('rev-parse', `${BOUND_CLIENT_COMMIT}^{tree}`)).stdout.trim(), BOUND_CLIENT_TREE);
+    coordinator.markWorktreeTouched();
     await git('worktree', 'add', '--detach', root, BOUND_CLIENT_COMMIT);
-    added = true;
     const realFixtureRoot = await realpath(root);
     const rootNodeModules = resolve(ROOT, 'node_modules');
     const nmStat = await lstat(rootNodeModules);
@@ -135,7 +194,7 @@ export async function createBoundDistributionFixture() {
     await cp(rootNodeModules, resolve(realFixtureRoot, 'node_modules'), { recursive: true, verbatimSymlinks: true });
     assert.equal((await lstat(resolve(realFixtureRoot, 'node_modules'))).isSymbolicLink(), false);
 
-    const toolingHashes = objCreate(Object.prototype);
+    const toolingHashes = objCreate(OBJ_PROTO);
     for (let i = 0; i < TOOLING.length; i++) {
       const relPath = TOOLING[i];
       const srcPath = resolve(REAL_ROOT, relPath);
@@ -145,8 +204,10 @@ export async function createBoundDistributionFixture() {
       const srcStat = await lstat(srcPath);
       assert.equal(srcStat.isSymbolicLink(), false);
       assert.equal(srcStat.isFile(), true);
+      const realSrcPath = await realpath(srcPath);
+      assertContained(REAL_ROOT, realSrcPath, 'INVALID_TOOLING_SOURCE');
       await mkdir(dirname(dstPath), { recursive: true });
-      await copyFile(srcPath, dstPath);
+      await copyFile(realSrcPath, dstPath);
       const digest = createHash('sha256').update(await readFile(dstPath)).digest('hex');
       const desc = objCreate(null);
       desc.value = digest;
@@ -157,23 +218,21 @@ export async function createBoundDistributionFixture() {
     }
     objFreeze(toolingHashes);
 
-    const stage = async (outDir) => {
-      if (disposed) throw new Error('FIXTURE_DISPOSED');
+    const stage = (outDir) => coordinator.runTracked(async (signal) => {
       const safeOutDir = validateFixtureStageOutDir(outDir, realFixtureRoot);
       const script = "import{stageUnsignedDistribution}from'./scripts/distribution/stage.mjs';console.log(JSON.stringify(await stageUnsignedDistribution({outDir:process.argv[1]})))";
       const result = await run(
         process.execPath,
         ['--disable-warning=ExperimentalWarning', '--import', './scripts/test-support/register-tsx.mjs', '--input-type=module', '-e', script, safeOutDir],
-        { cwd: realFixtureRoot, maxBuffer: 8 * 1024 * 1024, timeout: 120000 },
+        { cwd: realFixtureRoot, maxBuffer: 8 * 1024 * 1024, timeout: 120000, signal },
       );
-      if (disposed) throw new Error('FIXTURE_DISPOSED');
       const answer = jsonParse(result.stdout);
       const manifest = readOwnData(answer, 'manifest');
       const source = readOwnData(manifest, 'source');
       assert.equal(readOwnData(source, 'commit'), BOUND_CLIENT_COMMIT);
       assert.equal(readOwnData(source, 'dirty'), true, 'the copied current tooling is explicitly a dirty historical fixture');
       return answer;
-    };
+    });
 
     return objFreeze({
       root: realFixtureRoot,
@@ -181,10 +240,10 @@ export async function createBoundDistributionFixture() {
       sourceTree: BOUND_CLIENT_TREE,
       toolingHashes,
       stage,
-      dispose,
+      dispose: coordinator.dispose,
     });
   } catch (error) {
-    await dispose();
+    await coordinator.dispose();
     throw error;
   }
 }
