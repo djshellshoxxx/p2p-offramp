@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { keygen } from '../sepolia/owner-release.mjs';
 import { NAK_PIN, startNak, verifyNak } from '../lib/nostr-relay-fixture.mjs';
 import {
   copySigningInputs,
@@ -299,6 +301,55 @@ test('testnet-fixture: validates options/roots/symlinks/numeric bounds/async-TOC
   const writtenManifest = JSON.parse(await readFile(join(abiToctouRoot, 'registry', 'testnet', 'sepolia.release.json'), 'utf8'));
   const abiAssetEntry = writtenManifest.assets.find(a => a.path === 'contracts/evm/abi/BasicEscrow.json');
   assert.equal(abiAssetEntry.sha256, expectedAbiSha);
+
+  // ownerPrivateJwk hardening (Round 2 M1): nested getter/Proxy fails BEFORE touching disk; async mutation TOCTOU defeated; Object.prototype JWK inheritance blocked.
+  const ownerReal = keygen();
+  const getterJwkRoot = join(dir, 'getter-jwk-uncreated');
+  await assert.rejects(writeTestnetTrust(getterJwkRoot, {
+    owner: { keyId: ownerReal.keyId, publicKey: ownerReal.publicKey, privateJwk: { get d() { throw Error('JWK_GETTER_TRAP'); } } },
+  }), err => !err.message.includes('JWK_GETTER_TRAP'));
+  assert.equal(existsSync(getterJwkRoot), false, 'getter privateJwk must fail before creating trust root');
+
+  const proxyJwkRoot = join(dir, 'proxy-jwk-uncreated');
+  await assert.rejects(writeTestnetTrust(proxyJwkRoot, {
+    owner: { keyId: ownerReal.keyId, publicKey: ownerReal.publicKey, privateJwk: { kty: 'EC', crv: 'P-256', x: 'a', y: 'b', d: trapProxy } },
+  }), err => !err.message.includes('PROXY_'));
+  assert.equal(existsSync(proxyJwkRoot), false, 'nested Proxy privateJwk must fail before creating trust root');
+
+  const jwkToctouRoot = join(dir, 'jwk-toctou');
+  const mutableOwner = { keyId: ownerReal.keyId, publicKey: { ...ownerReal.publicKey }, privateJwk: { ...ownerReal.privateJwk } };
+  const jwkToctouPromise = writeTestnetTrust(jwkToctouRoot, { owner: mutableOwner });
+  mutableOwner.privateJwk.d = 'CORRUPTED';
+  mutableOwner.privateJwk.x = 'CORRUPTED';
+  const jwkWritten = await jwkToctouPromise;
+  assert.equal(jwkWritten.keyId, ownerReal.keyId);
+  const jwkEnv = JSON.parse(await readFile(join(jwkToctouRoot, 'registry', 'testnet', 'sepolia.release.sig.json'), 'utf8'));
+  assert.equal(jwkEnv.keyId, ownerReal.keyId);
+
+  const protoJwkRoot = join(dir, 'proto-jwk-uncreated');
+  const protoJwkRes = runIsolated(`
+    const { existsSync } = await import('node:fs');
+    const { keygen } = await import(${JSON.stringify(pathToFileURL(resolve(REPO_ROOT, 'scripts/sepolia/owner-release.mjs')).href)});
+    const mod = await import(${JSON.stringify(TESTNET_FIXTURE_URL)});
+    const attacker = keygen();
+    const victim = keygen();
+    const rootDir = ${JSON.stringify(protoJwkRoot)};
+    const np = o => Object.assign(Object.create(null), o);
+    for (const k of ['kty', 'crv', 'x', 'y', 'd']) {
+      Object.defineProperty(Object.prototype, k, np({ configurable: true, value: attacker.privateJwk[k] }));
+    }
+    try {
+      let rejected = false;
+      try {
+        await mod.writeTestnetTrust(rootDir, { owner: { keyId: victim.keyId, publicKey: victim.publicKey, privateJwk: {} } });
+      } catch { rejected = true; }
+      console.log(JSON.stringify({ rejected, rootCreated: existsSync(rootDir) }));
+    } finally {
+      for (const k of ['kty', 'crv', 'x', 'y', 'd']) delete Object.prototype[k];
+    }
+  `);
+  assert.equal(protoJwkRes.rejected, true);
+  assert.equal(protoJwkRes.rootCreated, false);
 
   // Subprocess A: fixtureRegistry + copySigningInputs + fixtureTermsDocument under String.prototype.repeat, Object/Array.prototype.toJSON, Hash.prototype.{update,digest}, Object.prototype.{get,set,then,...}, Array[Symbol.iterator], and triple Promise poisons (H3, M1).
   const subDir = join(dir, 'sub');

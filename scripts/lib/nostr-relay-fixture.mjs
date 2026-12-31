@@ -28,6 +28,8 @@ const reflectOwnKeys = Reflect.ownKeys;
 const arrayIsArray = Array.isArray;
 const numberIsSafeInteger = Number.isSafeInteger;
 const dateNow = Date.now.bind(Date);
+const nativeSetTimeout = globalThis.setTimeout;
+const nativeClearTimeout = globalThis.clearTimeout;
 const jsonParse = JSON.parse;
 const stringIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
 const stringEndsWith = Function.prototype.call.bind(String.prototype.endsWith);
@@ -203,9 +205,14 @@ function runVersionCheck(binary, env) {
 function probeNip11(port) {
   return pinPromiseCtor(new NativePromise((resolvePromise, reject) => {
     let settled = false;
+    let timer = null;
     const finish = (err, text) => {
       if (settled) return;
       settled = true;
+      if (timer !== null) {
+        nativeClearTimeout(timer);
+        timer = null;
+      }
       if (err) reject(err);
       else resolvePromise(text);
     };
@@ -217,8 +224,12 @@ function probeNip11(port) {
     reqOpts.path = '/';
     reqOpts.method = 'GET';
     reqOpts.headers = headers;
-    reqOpts.timeout = 300;
+    reqOpts.agent = false;
     const req = httpRequest(reqOpts, res => {
+      if (settled) {
+        res.resume();
+        return;
+      }
       // Explicit HTTP 200 check refuses 3xx redirects without following them to any other host/port.
       if (res.statusCode !== 200) {
         res.resume();
@@ -229,6 +240,7 @@ function probeNip11(port) {
       let total = 0;
       let chunkIdx = 0;
       res.on('data', chunk => {
+        if (settled) return;
         const bytes = isUint8Array(chunk) ? chunk : bufferFrom(chunk);
         const len = typedArrayByteLengthGet(bytes);
         total += len;
@@ -240,6 +252,7 @@ function probeNip11(port) {
         def(chunks, chunkIdx++, bytes);
       });
       res.on('end', () => {
+        if (settled) return;
         try {
           const combined = new NativeUint8Array(total);
           let offset = 0;
@@ -256,9 +269,12 @@ function probeNip11(port) {
       });
       res.on('error', err => finish(err));
     });
-    req.on('timeout', () => {
-      req.destroy(new NativeError('Relay NIP-11 probe timed out'));
-    });
+    // Enforce a hard total wall-clock timeout (defeating slow-drip responses that reset idle socket timers).
+    timer = nativeSetTimeout(() => {
+      const timeoutErr = new NativeError('Relay NIP-11 probe timed out');
+      finish(timeoutErr);
+      req.destroy(timeoutErr);
+    }, 300);
     req.on('error', err => finish(err));
     req.end();
   }));

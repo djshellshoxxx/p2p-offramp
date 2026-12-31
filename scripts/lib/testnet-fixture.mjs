@@ -456,6 +456,16 @@ export function writeTestnetTrust(root, options = undefined) {
     const ownerPrivateJwk = ownData(owner, 'privateJwk');
     assertOk(typeof ownerKeyId === 'string' && ownerKeyId.length > 0, 'owner.keyId must be a non-empty string');
     assertOk(isPlainNonProxy(ownerPublicKey) && isPlainNonProxy(ownerPrivateJwk), 'owner publicKey and privateJwk must be non-Proxy plain objects');
+    // Snapshot private JWK into a null-prototype tree synchronously before any disk writes or await to prevent prototype inheritance, nested traps, and async mutation TOCTOU.
+    const privateJwkSnapshot = toNullProtoJsonTree(ownerPrivateJwk);
+    assertOk(
+      typeof privateJwkSnapshot.kty === 'string' &&
+      typeof privateJwkSnapshot.crv === 'string' &&
+      typeof privateJwkSnapshot.x === 'string' &&
+      typeof privateJwkSnapshot.y === 'string' &&
+      typeof privateJwkSnapshot.d === 'string',
+      'owner.privateJwk must carry own string EC JWK fields (kty, crv, x, y, d)',
+    );
 
     // Serialize registry & key document synchronously before any await or disk write.
     const regBytes = utf8Encode(stringifySafe(registry, 2) + '\n');
@@ -483,7 +493,7 @@ export function writeTestnetTrust(root, options = undefined) {
     const manifest = await mBuild;
     assertOk(isPlainNonProxy(manifest), 'buildManifest must return a non-Proxy plain object');
     assertOk(editManifest(manifest, sha) === undefined, 'editManifest must be synchronous and return undefined');
-    const signed = signManifest(ownerPrivateJwk, manifest);
+    const signed = signManifest(privateJwkSnapshot, manifest);
     assertOk(isPlainNonProxy(signed), 'signManifest must return a non-Proxy plain object');
     const manifestBytes = ownData(signed, 'manifestBytes');
     const envelope = ownData(signed, 'envelope');
