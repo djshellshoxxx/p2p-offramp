@@ -40,7 +40,13 @@ const viewBuffer = objectGetOwnPropertyDescriptor(typedArrayPrototype, 'buffer')
 const typedArraySet = (typedArrayPrototype as { set: (array: ArrayLike<number>, offset?: number) => void }).set;
 const typedArrayFill = (typedArrayPrototype as { fill: (value: number, start?: number, end?: number) => unknown }).fill;
 const arrayBufferByteLengthGet = objectGetOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')!.get!;
-const urlPrototype = NativeURL.prototype;
+const urlPrototype = (() => {
+  let proto: object | null = NativeURL.prototype;
+  while (proto !== null && !objectGetOwnPropertyDescriptor(proto, 'href')) {
+    proto = objectGetPrototypeOf(proto) as object | null;
+  }
+  return proto ?? NativeURL.prototype;
+})();
 const urlHrefGet = objectGetOwnPropertyDescriptor(urlPrototype, 'href')!.get!;
 const urlProtocolGet = objectGetOwnPropertyDescriptor(urlPrototype, 'protocol')!.get!;
 const urlHostnameGet = objectGetOwnPropertyDescriptor(urlPrototype, 'hostname')!.get!;
