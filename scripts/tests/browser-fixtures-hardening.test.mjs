@@ -1,0 +1,565 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { noQrAuthority, readPublicEnvelope, sha256, upload } from '../lib/qr-browser-fixture.mjs';
+import {
+  acknowledgeManualRisk,
+  idleLocalnetBrowser,
+  startLocalnetBrowserFixture,
+  waitLocalnetBrowser,
+} from '../lib/localnet-browser-fixture.mjs';
+import { waitSolanaBrowser } from '../lib/solana-localnet-browser-fixture.mjs';
+
+const REPO_ROOT = resolve(import.meta.dirname, '..', '..');
+const REGISTER_TSX = resolve(REPO_ROOT, 'scripts/test-support/register-tsx.mjs');
+const QR_FIXTURE_URL = pathToFileURL(resolve(REPO_ROOT, 'scripts/lib/qr-browser-fixture.mjs')).href;
+const LOCALNET_FIXTURE_URL = pathToFileURL(resolve(REPO_ROOT, 'scripts/lib/localnet-browser-fixture.mjs')).href;
+const SOLANA_FIXTURE_URL = pathToFileURL(resolve(REPO_ROOT, 'scripts/lib/solana-localnet-browser-fixture.mjs')).href;
+
+function runIsolated(scriptBody) {
+  const out = execFileSync(process.execPath, ['--import', REGISTER_TSX, '--input-type=module', '-e', scriptBody], {
+    cwd: tmpdir(),
+    env: process.env,
+    encoding: 'utf8',
+    timeout: 25000,
+  });
+  return JSON.parse(out.trim());
+}
+
+function assertNonConfigurablePromiseCtor(p) {
+  const desc = Object.getOwnPropertyDescriptor(p, 'constructor');
+  assert.ok(desc, 'returned promise must define own constructor');
+  assert.equal(desc.value, Promise);
+  assert.equal(desc.writable, false);
+  assert.equal(desc.enumerable, false);
+  assert.equal(desc.configurable, false);
+  assert.throws(() => Object.defineProperty(p, 'constructor', { value: function Fake() {} }), TypeError);
+}
+
+const trapProxy = new Proxy({}, {
+  get() { throw Error('PROXY_GET_TRAP'); },
+  has() { throw Error('PROXY_HAS_TRAP'); },
+  getOwnPropertyDescriptor() { throw Error('PROXY_GOPD_TRAP'); },
+});
+
+const BASE45_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:';
+function encodeBase45(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 2) {
+    if (i + 1 < bytes.length) {
+      const v = (bytes[i] << 8) | bytes[i + 1];
+      const e = Math.floor(v / 2025);
+      const rem = v % 2025;
+      const d = Math.floor(rem / 45);
+      const c = rem % 45;
+      out += BASE45_ALPHABET[c] + BASE45_ALPHABET[d] + BASE45_ALPHABET[e];
+    } else {
+      const v = bytes[i];
+      const d = Math.floor(v / 45);
+      const c = v % 45;
+      out += BASE45_ALPHABET[c] + BASE45_ALPHABET[d];
+    }
+  }
+  return out;
+}
+
+function makeValidQrText(overrides = {}) {
+  const payload = { byteLength: 42, format: 'p2p-offramp-backup/v1', sha256: 'ab'.repeat(32) };
+  const payloadCanonical = JSON.stringify(payload);
+  const envelope = {
+    chain: null,
+    payload,
+    payloadSha256: createHash('sha256').update(payloadCanonical).digest('hex'),
+    protocol: 'p2p-offramp-qr',
+    requestId: '0123456789abcdef0123456789abcdef',
+    type: 'recovery-fingerprint',
+    v: 1,
+    ...overrides,
+  };
+  const ordered = Object.fromEntries(Object.keys(envelope).sort().map(k => [k, envelope[k]]));
+  return 'P2POFFRAMP:1:' + encodeBase45(Buffer.from(JSON.stringify(ordered), 'utf8'));
+}
+
+function makeValidSnapshot(overrides = {}) {
+  return {
+    observed: {
+      wallet: 0,
+      fetch: 0,
+      sockets: 0,
+      beacon: 0,
+      cameraRequests: 0,
+      privateOperations: ['init', 'status', 'listProfiles'],
+      workers: [
+        {
+          url: 'http://127.0.0.1:41234/assets/vault.worker-Abc123.js',
+          type: 'module',
+          terminated: 0,
+          sent: [{ keys: ['operation'], operation: 'status' }],
+          replies: 1,
+        },
+        {
+          url: 'http://127.0.0.1:41234/assets/decode.worker-Xyz9.js',
+          type: 'module',
+          terminated: 1,
+          sent: [{ keys: ['height', 'id', 'kind', 'pixels', 'width'], kind: 'decode', width: 100, height: 100, pixelBytes: 40000 }],
+          replies: 1,
+        },
+      ],
+      policy: [],
+    },
+    localStorage: 0,
+    sessionStorage: 0,
+    caches: [],
+    registrations: 0,
+    tracks: ['ended'],
+    href: 'http://127.0.0.1:41234/#/recovery',
+    ...overrides,
+  };
+}
+
+test('qr-browser-fixture: hardens sha256, upload TOCTOU, readPublicEnvelope Base45/canonical JSON, and noQrAuthority against prototype/Proxy/origin/TOCTOU attacks', async () => {
+  // sha256 accepts string and Uint8Array, refuses Proxy and invalid types.
+  assert.equal(sha256('hello'), createHash('sha256').update('hello').digest('hex'));
+  assert.equal(sha256(new Uint8Array([1, 2, 3])), createHash('sha256').update(new Uint8Array([1, 2, 3])).digest('hex'));
+  assert.throws(() => sha256(trapProxy), err => !err.message.includes('PROXY_'));
+  assert.throws(() => sha256(new Proxy(new Uint8Array([1]), { get() { throw Error('PROXY_U8'); } })), err => !err.message.includes('PROXY_U8'));
+  assert.throws(() => sha256(null));
+  assert.throws(() => sha256(123));
+
+  // upload validates inputs and snapshots caller buffer synchronously (defeating TOCTOU).
+  const srcBytes = new Uint8Array([10, 20, 30, 40]);
+  const up = upload('backup.json', srcBytes);
+  srcBytes.fill(0xff);
+  assert.equal(up.name, 'backup.json');
+  assert.equal(up.mimeType, 'application/octet-stream');
+  assert.deepEqual([...up.buffer], [10, 20, 30, 40]);
+  assert.throws(() => upload('', new Uint8Array([1])));
+  assert.throws(() => upload('bad\0name', new Uint8Array([1])));
+  assert.throws(() => upload('ok.bin', 'not-bytes'));
+  assert.throws(() => upload('ok.bin', new Proxy(new Uint8Array([1]), { get() { throw Error('PROXY_UP'); } })), err => !err.message.includes('PROXY_UP'));
+  assert.throws(() => upload('ok.bin', new Uint8Array([1]), ''));
+
+  // readPublicEnvelope positive path preserves plain-object payload assert.deepEqual compatibility.
+  const validQr = makeValidQrText();
+  const decoded = readPublicEnvelope(validQr);
+  assert.equal(decoded.protocol, 'p2p-offramp-qr');
+  assert.equal(decoded.v, 1);
+  assert.deepEqual(decoded.payload, { byteLength: 42, format: 'p2p-offramp-backup/v1', sha256: 'ab'.repeat(32) });
+
+  // readPublicEnvelope rejects invalid types, Proxies, bad Base45, overflow, non-canonical JSON, bad hash, bad protocol/version/requestId.
+  assert.throws(() => readPublicEnvelope(trapProxy), err => !err.message.includes('PROXY_'));
+  assert.throws(() => readPublicEnvelope(123));
+  assert.throws(() => readPublicEnvelope('WRONG:1:00'));
+  assert.throws(() => readPublicEnvelope('P2POFFRAMP:1:'));
+  assert.throws(() => readPublicEnvelope('P2POFFRAMP:1:A'));
+  assert.throws(() => readPublicEnvelope('P2POFFRAMP:1:~~~'));
+  assert.throws(() => readPublicEnvelope('P2POFFRAMP:1::::')); // 44 + 45*44 + 2025*44 > 65535
+  assert.throws(() => readPublicEnvelope('P2POFFRAMP:1:::'));  // 44 + 45*44 > 255
+  assert.throws(() => readPublicEnvelope('P2POFFRAMP:1:' + '0'.repeat(3080)));
+  assert.throws(() => readPublicEnvelope(makeValidQrText({ payloadSha256: '00'.repeat(32) })));
+  assert.throws(() => readPublicEnvelope(makeValidQrText({ protocol: 'wrong' })));
+  assert.throws(() => readPublicEnvelope(makeValidQrText({ v: 2 })));
+  assert.throws(() => readPublicEnvelope(makeValidQrText({ requestId: 'not-hex' })));
+  const nonCanonical = 'P2POFFRAMP:1:' + encodeBase45(Buffer.from('{"v":1,"protocol":"p2p-offramp-qr"}', 'utf8'));
+  assert.throws(() => readPublicEnvelope(nonCanonical));
+
+  // noQrAuthority class-prototype MockPage positive path + non-configurable Promise ctor.
+  class MockQrPage {
+    #snap;
+    constructor(snap) { this.#snap = snap; }
+    async evaluate() { return this.#snap; }
+  }
+  const okAuthP = noQrAuthority(new MockQrPage(makeValidSnapshot()));
+  assertNonConfigurablePromiseCtor(okAuthP);
+  const okSnap = await okAuthP;
+  assert.equal(okSnap.observed.wallet, 0);
+
+  // noQrAuthority rejects hostile/Proxy pages, Proxy methods, options, non-Promise thenables, opaque null origins, NaN pixelBytes, and async expectedPrivateOperations TOCTOU.
+  await assert.rejects(noQrAuthority(null));
+  await assert.rejects(noQrAuthority(trapProxy), err => !err.message.includes('PROXY_'));
+  await assert.rejects(noQrAuthority({ evaluate: new Proxy(async () => makeValidSnapshot(), { apply() { throw Error('PROXY_EVAL'); } }) }),
+    err => !err.message.includes('PROXY_EVAL'));
+  await assert.rejects(noQrAuthority(new MockQrPage(makeValidSnapshot()), trapProxy), err => !err.message.includes('PROXY_'));
+  await assert.rejects(noQrAuthority(new MockQrPage(makeValidSnapshot()), { unexpected: 1 }));
+  await assert.rejects(noQrAuthority(new MockQrPage(makeValidSnapshot()), { allowTrustedActivity: 'yes' }));
+  await assert.rejects(noQrAuthority(new MockQrPage(makeValidSnapshot()), { expectedPrivateOperations: trapProxy }), err => !err.message.includes('PROXY_'));
+
+  let thenableCalls = 0;
+  await assert.rejects(noQrAuthority({ evaluate: () => ({ then(r) { thenableCalls++; r(makeValidSnapshot()); } }) }));
+  assert.equal(thenableCalls, 0);
+
+  // Opaque 'null' origin bypass MUST be refused!
+  const nullOriginSnap = makeValidSnapshot({ href: 'about:blank' });
+  nullOriginSnap.observed.workers[0].url = 'blob:null/vault.worker-Abc123.js';
+  await assert.rejects(noQrAuthority(new MockQrPage(nullOriginSnap)));
+
+  // NaN / negative / zero dimensions in decode worker MUST be refused!
+  const badDimSnap = makeValidSnapshot();
+  badDimSnap.observed.workers[1].sent[0] = { keys: ['height', 'id', 'kind', 'pixels', 'width'], kind: 'decode', width: 0, height: 100, pixelBytes: 0 };
+  await assert.rejects(noQrAuthority(new MockQrPage(badDimSnap)));
+
+  // Async expectedPrivateOperations mutation TOCTOU: mutating caller array after calling noQrAuthority must NOT relax check.
+  const expectedOps = ['unlock', 'lock'];
+  const unlockSnap = makeValidSnapshot();
+  unlockSnap.observed.privateOperations = ['init', 'unlock', 'lock'];
+  let resolveEval;
+  const toctouQrPage = { evaluate: () => new Promise(r => { resolveEval = r; }) };
+  const toctouAuthP = noQrAuthority(toctouQrPage, { expectedPrivateOperations: expectedOps });
+  expectedOps.length = 0;
+  resolveEval(unlockSnap);
+  await assert.doesNotReject(toctouAuthP);
+
+  // Isolated subprocess poison test for sha256, upload, readPublicEnvelope, and noQrAuthority.
+  const res = runIsolated(`
+    const { createHash } = await import('node:crypto');
+    const mod = await import(${JSON.stringify(QR_FIXTURE_URL)});
+    const validQr = ${JSON.stringify(validQr)};
+    const tamperedQr = ${JSON.stringify(makeValidQrText({ payloadSha256: 'ff'.repeat(32) }))};
+    const validSnapJson = ${JSON.stringify(JSON.stringify(makeValidSnapshot()))};
+    const uploadBytes = new Uint8Array([7, 8]);
+    let poisonHits = 0;
+    const hashProto = Object.getPrototypeOf(createHash('sha256'));
+    const origHashUpdate = hashProto.update;
+    const origHashDigest = hashProto.digest;
+    const origStrStartsWith = String.prototype.startsWith;
+    const origStrSlice = String.prototype.slice;
+    const origStrIndexOf = String.prototype.indexOf;
+    const origStrIter = String.prototype[Symbol.iterator];
+    const origArrIter = Array.prototype[Symbol.iterator];
+    const origArrMap = Array.prototype.map;
+    const origArrEvery = Array.prototype.every;
+    const origArrFilter = Array.prototype.filter;
+    const origArrIncludes = Array.prototype.includes;
+    const origRegExpExec = RegExp.prototype.exec;
+    const origSpeciesDesc = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+    const origCtorDesc = Object.getOwnPropertyDescriptor(Promise.prototype, 'constructor');
+    const origThen = Promise.prototype.then;
+    const origCatch = Promise.prototype.catch;
+    function FakePromise() {}
+    const np = o => Object.assign(Object.create(null), o);
+
+    hashProto.update = function(...a) { poisonHits++; return origHashUpdate.apply(this, a); };
+    hashProto.digest = function() { poisonHits++; return 'ff'.repeat(32); };
+    String.prototype.startsWith = () => { poisonHits++; return true; };
+    String.prototype.slice = () => { poisonHits++; return ''; };
+    String.prototype.indexOf = () => { poisonHits++; return 0; };
+    String.prototype[Symbol.iterator] = function() { poisonHits++; return origStrIter.call(this); };
+    Array.prototype[Symbol.iterator] = function() { poisonHits++; return origArrIter.call(this); };
+    Array.prototype.map = () => { poisonHits++; return []; };
+    Array.prototype.every = () => { poisonHits++; return true; };
+    Array.prototype.filter = () => { poisonHits++; return []; };
+    Array.prototype.includes = () => { poisonHits++; return true; };
+    RegExp.prototype.exec = () => { poisonHits++; return ['FORGED']; };
+    Object.defineProperty(Object.prototype, 'toJSON', np({ configurable: true, value() { poisonHits++; return 'POISONED'; } }));
+    Object.defineProperty(Array.prototype, 'toJSON', np({ configurable: true, value() { poisonHits++; return 'POISONED'; } }));
+    Object.defineProperty(Object.prototype, 'wallet', np({ configurable: true, get() { poisonHits++; return 0; } }));
+    Object.defineProperty(Object.prototype, 'fetch', np({ configurable: true, get() { poisonHits++; return 0; } }));
+    Object.defineProperty(Object.prototype, 'evaluate', np({ configurable: true, value: async () => JSON.parse(validSnapJson) }));
+    Object.defineProperty(Object.prototype, 'allowTrustedActivity', np({ configurable: true, get() { poisonHits++; return true; } }));
+    Object.defineProperty(Object.prototype, 'expectedPrivateOperations', np({ configurable: true, get() { poisonHits++; return ['unlock']; } }));
+    Object.defineProperty(Object.prototype, 'then', np({ configurable: true, value(r) { poisonHits++; r('HIJACKED'); } }));
+    Object.defineProperty(Promise, Symbol.species, np({ configurable: true, get() { poisonHits++; return FakePromise; } }));
+    Object.defineProperty(Promise.prototype, 'constructor', np({ configurable: true, get() { poisonHits++; return FakePromise; } }));
+    Promise.prototype.then = function(...a) { poisonHits++; return origThen.apply(this, a); };
+    Promise.prototype.catch = function(...a) { poisonHits++; return origCatch.apply(this, a); };
+    Object.defineProperty(Object.prototype, 'get', np({ configurable: true, value: () => { poisonHits++; } }));
+    Object.defineProperty(Object.prototype, 'set', np({ configurable: true, value: () => { poisonHits++; } }));
+
+    try {
+      const h = mod.sha256('abc');
+      const u = mod.upload('a.bin', uploadBytes);
+      const env = mod.readPublicEnvelope(validQr);
+      let tamperedRejected = false;
+      try { mod.readPublicEnvelope(tamperedQr); } catch { tamperedRejected = true; }
+      const shield = o => Object.defineProperty(o, 'then', np({ configurable: true, writable: true, value: undefined }));
+      const snap = shield(JSON.parse(validSnapJson));
+      const authSnap = await mod.noQrAuthority({ evaluate: async () => snap });
+      let inheritedPageRejected = false;
+      try { await mod.noQrAuthority({}); } catch { inheritedPageRejected = true; }
+      const badWalletSnap = shield(JSON.parse(validSnapJson));
+      badWalletSnap.observed.wallet = 1;
+      let badWalletRejected = false;
+      try { await mod.noQrAuthority({ evaluate: async () => badWalletSnap }); } catch { badWalletRejected = true; }
+      delete Object.prototype.toJSON;
+      delete Array.prototype.toJSON;
+      console.log(JSON.stringify({
+        poisonHits,
+        hashOk: h !== 'ff'.repeat(32) && h.length === 64,
+        uploadLen: u.buffer.length,
+        envV: env.v,
+        tamperedRejected,
+        authOk: authSnap.observed.wallet === 0,
+        inheritedPageRejected,
+        badWalletRejected,
+      }));
+    } finally {
+      hashProto.update = origHashUpdate;
+      hashProto.digest = origHashDigest;
+      String.prototype.startsWith = origStrStartsWith;
+      String.prototype.slice = origStrSlice;
+      String.prototype.indexOf = origStrIndexOf;
+      String.prototype[Symbol.iterator] = origStrIter;
+      Array.prototype[Symbol.iterator] = origArrIter;
+      Array.prototype.map = origArrMap;
+      Array.prototype.every = origArrEvery;
+      Array.prototype.filter = origArrFilter;
+      Array.prototype.includes = origArrIncludes;
+      RegExp.prototype.exec = origRegExpExec;
+      delete Object.prototype.toJSON;
+      delete Array.prototype.toJSON;
+      delete Object.prototype.wallet;
+      delete Object.prototype.fetch;
+      delete Object.prototype.evaluate;
+      delete Object.prototype.allowTrustedActivity;
+      delete Object.prototype.expectedPrivateOperations;
+      delete Object.prototype.then;
+      delete Object.prototype.get;
+      delete Object.prototype.set;
+      if (origSpeciesDesc) Object.defineProperty(Promise, Symbol.species, origSpeciesDesc);
+      if (origCtorDesc) Object.defineProperty(Promise.prototype, 'constructor', origCtorDesc);
+      Promise.prototype.then = origThen;
+      Promise.prototype.catch = origCatch;
+    }
+  `);
+
+  assert.equal(res.poisonHits, 0);
+  assert.equal(res.hashOk, true);
+  assert.equal(res.uploadLen, 2);
+  assert.equal(res.envV, 1);
+  assert.equal(res.tamperedRejected, true);
+  assert.equal(res.authOk, true);
+  assert.equal(res.inheritedPageRejected, true);
+  assert.equal(res.badWalletRejected, true);
+});
+
+test('localnet-browser-fixture: hardens waitLocalnetBrowser, idleLocalnetBrowser, acknowledgeManualRisk (role regex injection + class mocks + null-proto opts), and startLocalnetBrowserFixture options', async () => {
+  // waitLocalnetBrowser validation & positive polling.
+  let polls = 0;
+  const waitP = waitLocalnetBrowser(async () => (++polls >= 2), 'poll check', 2000);
+  assertNonConfigurablePromiseCtor(waitP);
+  await waitP;
+  assert.equal(polls, 2);
+
+  await assert.rejects(waitLocalnetBrowser('not-fn', 'x'));
+  await assert.rejects(waitLocalnetBrowser(new Proxy(() => true, { apply() { throw Error('PROXY_CHK'); } }), 'x'), err => !err.message.includes('PROXY_CHK'));
+  await assert.rejects(waitLocalnetBrowser(() => true, ''));
+  await assert.rejects(waitLocalnetBrowser(() => true, 'x', 0));
+  await assert.rejects(waitLocalnetBrowser(() => true, 'x', Number.NaN));
+  let thenHits = 0;
+  await assert.rejects(waitLocalnetBrowser(() => ({ then(r) { thenHits++; r(true); } }), 'x', 1000));
+  assert.equal(thenHits, 0);
+
+  // Class-prototype Playwright mocks for idleLocalnetBrowser & acknowledgeManualRisk.
+  const VALID_WARNING = 'Only the seller can release crypto to the buyer before expiry. Otherwise the buyer can lose the fiat payment and face chargeback risk.';
+  class MockButton {
+    #enabled;
+    constructor(enabled = true) { this.#enabled = enabled; }
+    async isEnabled() { return this.#enabled; }
+  }
+  class MockCheckbox {
+    #checked = false;
+    #onCheck;
+    constructor(onCheck) { this.#onCheck = onCheck; }
+    async isChecked() { return this.#checked; }
+    async check() { this.#checked = true; this.#onCheck(); }
+  }
+  class MockReview {
+    #confirmEnabled = false;
+    #warning;
+    #checkbox;
+    constructor(warning = VALID_WARNING) {
+      this.#warning = warning;
+      this.#checkbox = new MockCheckbox(() => { this.#confirmEnabled = true; });
+    }
+    async waitFor() {}
+    getByTestId() { return { isEnabled: async () => this.#confirmEnabled }; }
+    getByRole(_role, opts) {
+      assert.equal(Object.getPrototypeOf(opts), null);
+      assert.ok(opts.name instanceof RegExp);
+      return this.#checkbox;
+    }
+    async innerText() { return this.#warning; }
+  }
+  class MockLocalnetPage {
+    #review;
+    constructor(warning = VALID_WARNING) { this.#review = new MockReview(warning); }
+    getByRole(role, opts) {
+      assert.equal(Object.getPrototypeOf(opts), null);
+      if (role === 'button') return new MockButton(true);
+      return this.#review;
+    }
+  }
+
+  const idleP = idleLocalnetBrowser({ page: new MockLocalnetPage() });
+  assertNonConfigurablePromiseCtor(idleP);
+  await idleP;
+  await assert.rejects(idleLocalnetBrowser(trapProxy), err => !err.message.includes('PROXY_'));
+  await assert.rejects(idleLocalnetBrowser({ page: trapProxy }), err => !err.message.includes('PROXY_'));
+
+  const ackSellerP = acknowledgeManualRisk({ page: new MockLocalnetPage() }, 'seller');
+  assertNonConfigurablePromiseCtor(ackSellerP);
+  await ackSellerP;
+  await acknowledgeManualRisk({ page: new MockLocalnetPage() }, 'buyer');
+
+  // Regex injection / invalid roles MUST fail closed before touching page!
+  await assert.rejects(acknowledgeManualRisk({ page: new MockLocalnetPage() }, '.*'));
+  await assert.rejects(acknowledgeManualRisk({ page: new MockLocalnetPage() }, '(a+)+$'));
+  await assert.rejects(acknowledgeManualRisk({ page: new MockLocalnetPage() }, 'admin'));
+  await assert.rejects(acknowledgeManualRisk({ page: new MockLocalnetPage() }, ''));
+  await assert.rejects(acknowledgeManualRisk({ page: new MockLocalnetPage() }, trapProxy), err => !err.message.includes('PROXY_'));
+  await assert.rejects(acknowledgeManualRisk(trapProxy, 'seller'), err => !err.message.includes('PROXY_'));
+  await assert.rejects(acknowledgeManualRisk({ page: new MockLocalnetPage('missing text') }, 'seller'));
+
+  // startLocalnetBrowserFixture option validation + non-configurable Promise ctor.
+  const badStartP = startLocalnetBrowserFixture(trapProxy);
+  assertNonConfigurablePromiseCtor(badStartP);
+  await assert.rejects(badStartP, err => !err.message.includes('PROXY_'));
+  await assert.rejects(startLocalnetBrowserFixture({ extra: 1 }));
+  await assert.rejects(startLocalnetBrowserFixture({ erc20: 'yes' }));
+
+  // Isolated subprocess poison test for waitLocalnetBrowser & acknowledgeManualRisk.
+  const res = runIsolated(`
+    const mod = await import(${JSON.stringify(LOCALNET_FIXTURE_URL)});
+    await new Promise(r => setTimeout(r, 100));
+    let poisonHits = 0;
+    let optsClean = true;
+    const origRegExpExec = RegExp.prototype.exec;
+    const origDateNow = Date.now;
+    const origSetTimeout = globalThis.setTimeout;
+    const origSpeciesDesc = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+    const origCtorDesc = Object.getOwnPropertyDescriptor(Promise.prototype, 'constructor');
+    const origThen = Promise.prototype.then;
+    const origCatch = Promise.prototype.catch;
+    function FakePromise() {}
+    const np = o => Object.assign(Object.create(null), o);
+
+    RegExp.prototype.exec = () => { poisonHits++; return ['FORGED']; };
+    Date.now = () => { poisonHits++; return 0; };
+    globalThis.setTimeout = fn => { poisonHits++; fn(); };
+    Object.defineProperty(Object.prototype, 'disabled', np({ configurable: true, value: true }));
+    Object.defineProperty(Object.prototype, 'includeHidden', np({ configurable: true, value: true }));
+    Object.defineProperty(Object.prototype, 'page', np({ configurable: true, get() { poisonHits++; return {}; } }));
+    Object.defineProperty(Object.prototype, 'then', np({ configurable: true, value(r) { poisonHits++; r('HIJACKED'); } }));
+    Object.defineProperty(Promise, Symbol.species, np({ configurable: true, get() { poisonHits++; return FakePromise; } }));
+    Object.defineProperty(Promise.prototype, 'constructor', np({ configurable: true, get() { poisonHits++; return FakePromise; } }));
+    Promise.prototype.then = function(...a) { poisonHits++; return origThen.apply(this, a); };
+    Promise.prototype.catch = function(...a) { poisonHits++; return origCatch.apply(this, a); };
+    Object.defineProperty(Object.prototype, 'get', np({ configurable: true, value: () => { poisonHits++; } }));
+    Object.defineProperty(Object.prototype, 'set', np({ configurable: true, value: () => { poisonHits++; } }));
+
+    function checkOpts(o) {
+      if (Object.getPrototypeOf(o) !== null || 'disabled' in o || 'includeHidden' in o) optsClean = false;
+    }
+
+    function makeOwner(warning) {
+      let enabled = false;
+      const checkbox = { isChecked: async () => enabled, check: async () => { enabled = true; } };
+      const review = {
+        waitFor: async () => {},
+        getByTestId: () => ({ isEnabled: async () => enabled }),
+        getByRole: (_r, o) => { checkOpts(o); return checkbox; },
+        innerText: async () => warning,
+      };
+      return { page: { getByRole: (_r, o) => { checkOpts(o); return review; } } };
+    }
+
+    try {
+      let n = 0;
+      await mod.waitLocalnetBrowser(async () => (++n >= 2), 'poll', 2000);
+      await mod.acknowledgeManualRisk(makeOwner('Only the seller can release crypto to the buyer before expiry. Otherwise the buyer can lose the fiat payment and chargeback risk.'), 'seller');
+      let badWarnRejected = false;
+      try { await mod.acknowledgeManualRisk(makeOwner('SAFE'), 'seller'); } catch { badWarnRejected = true; }
+      let inheritedOwnerRejected = false;
+      try { await mod.acknowledgeManualRisk({}, 'seller'); } catch { inheritedOwnerRejected = true; }
+      console.log(JSON.stringify({ poisonHits, optsClean, badWarnRejected, inheritedOwnerRejected }));
+    } finally {
+      RegExp.prototype.exec = origRegExpExec;
+      Date.now = origDateNow;
+      globalThis.setTimeout = origSetTimeout;
+      delete Object.prototype.disabled;
+      delete Object.prototype.includeHidden;
+      delete Object.prototype.page;
+      delete Object.prototype.then;
+      delete Object.prototype.get;
+      delete Object.prototype.set;
+      if (origSpeciesDesc) Object.defineProperty(Promise, Symbol.species, origSpeciesDesc);
+      if (origCtorDesc) Object.defineProperty(Promise.prototype, 'constructor', origCtorDesc);
+      Promise.prototype.then = origThen;
+      Promise.prototype.catch = origCatch;
+    }
+  `);
+
+  assert.equal(res.poisonHits, 0);
+  assert.equal(res.optsClean, true);
+  assert.equal(res.badWarnRejected, true);
+  assert.equal(res.inheritedOwnerRejected, true);
+});
+
+test('solana-localnet-browser-fixture: hardens waitSolanaBrowser validation, non-Promise thenables, and timer/Promise/prototype poisons', async () => {
+  let polls = 0;
+  const waitP = waitSolanaBrowser(async () => (++polls >= 2), 'solana poll', 2000, 10);
+  assertNonConfigurablePromiseCtor(waitP);
+  await waitP;
+  assert.equal(polls, 2);
+
+  await assert.rejects(waitSolanaBrowser('not-fn', 'x'));
+  await assert.rejects(waitSolanaBrowser(new Proxy(() => true, { apply() { throw Error('PROXY_SOL'); } }), 'x'), err => !err.message.includes('PROXY_SOL'));
+  await assert.rejects(waitSolanaBrowser(() => true, ''));
+  await assert.rejects(waitSolanaBrowser(() => true, 'x', 0, 10));
+  await assert.rejects(waitSolanaBrowser(() => true, 'x', 1000, 0));
+  await assert.rejects(waitSolanaBrowser(() => true, 'x', Number.NaN, 10));
+  await assert.rejects(waitSolanaBrowser(() => true, 'x', 1000, Number.NaN));
+  let thenHits = 0;
+  await assert.rejects(waitSolanaBrowser(() => ({ then(r) { thenHits++; r(true); } }), 'x', 1000, 10));
+  assert.equal(thenHits, 0);
+
+  const res = runIsolated(`
+    const mod = await import(${JSON.stringify(SOLANA_FIXTURE_URL)});
+    await new Promise(r => setTimeout(r, 100));
+    let poisonHits = 0;
+    const origDateNow = Date.now;
+    const origSetTimeout = globalThis.setTimeout;
+    const origSpeciesDesc = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+    const origCtorDesc = Object.getOwnPropertyDescriptor(Promise.prototype, 'constructor');
+    const origThen = Promise.prototype.then;
+    const origCatch = Promise.prototype.catch;
+    function FakePromise() {}
+    const np = o => Object.assign(Object.create(null), o);
+
+    Date.now = () => { poisonHits++; return 0; };
+    globalThis.setTimeout = fn => { poisonHits++; fn(); };
+    Object.defineProperty(Object.prototype, 'then', np({ configurable: true, value(r) { poisonHits++; r('HIJACKED'); } }));
+    Object.defineProperty(Promise, Symbol.species, np({ configurable: true, get() { poisonHits++; return FakePromise; } }));
+    Object.defineProperty(Promise.prototype, 'constructor', np({ configurable: true, get() { poisonHits++; return FakePromise; } }));
+    Promise.prototype.then = function(...a) { poisonHits++; return origThen.apply(this, a); };
+    Promise.prototype.catch = function(...a) { poisonHits++; return origCatch.apply(this, a); };
+    Object.defineProperty(Object.prototype, 'get', np({ configurable: true, value: () => { poisonHits++; } }));
+    Object.defineProperty(Object.prototype, 'set', np({ configurable: true, value: () => { poisonHits++; } }));
+
+    try {
+      let n = 0;
+      await mod.waitSolanaBrowser(async () => (++n >= 2), 'solana-poll', 2000, 10);
+      let timedOut = false;
+      try { await mod.waitSolanaBrowser(() => false, 'timeout-check', 40, 10); } catch { timedOut = true; }
+      console.log(JSON.stringify({ poisonHits, n, timedOut }));
+    } finally {
+      Date.now = origDateNow;
+      globalThis.setTimeout = origSetTimeout;
+      delete Object.prototype.then;
+      delete Object.prototype.get;
+      delete Object.prototype.set;
+      if (origSpeciesDesc) Object.defineProperty(Promise, Symbol.species, origSpeciesDesc);
+      if (origCtorDesc) Object.defineProperty(Promise.prototype, 'constructor', origCtorDesc);
+      Promise.prototype.then = origThen;
+      Promise.prototype.catch = origCatch;
+    }
+  `);
+
+  assert.equal(res.poisonHits, 0);
+  assert.equal(res.n, 2);
+  assert.equal(res.timedOut, true);
+});
