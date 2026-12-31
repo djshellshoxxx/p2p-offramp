@@ -169,6 +169,71 @@ test('acceptance-gates: defeats sparse+extra, hidingProxy O(N) DoS, Object.proto
     String.prototype.toLowerCase = origToLower;
   }
 
+  // Finding #4: single-index has+gopd hidingProxy AND gopd-only hidingProxy under Object.prototype['0'] pollution must reject in O(1)!
+  const makeHasHidingU8 = (fields) => {
+    const u = new Uint8Array(2_000_000);
+    Object.setPrototypeOf(u, Object.prototype);
+    if (fields) Object.assign(u, fields);
+    return new Proxy(u, {
+      getOwnPropertyDescriptor(target, prop) {
+        if (prop === '0' || prop === 'length') return undefined;
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+      has(target, prop) {
+        if (prop === '0' || prop === 'length') return false;
+        return Reflect.has(target, prop);
+      },
+    });
+  };
+  const t1 = performance.now();
+  assert.equal((await evaluateGate([r], c, makeHasHidingU8({}))).ok, false);
+  Object.defineProperty(Object.prototype, '0', { value: 'polluted', configurable: true, writable: true });
+  try {
+    assert.equal((await evaluateGate([r], c, hidingOpts)).ok, false);
+  } finally {
+    delete Object.prototype['0'];
+  }
+  assert.ok(performance.now() - t1 < 150, 'has+gopd hiding Proxy and Object.prototype[0] polluted hiding Proxy must reject in O(1)');
+
+  // Finding #1: Promise[Symbol.species], Promise.prototype.then, and Promise.prototype.constructor pollution
+  // MUST NOT forge trusted=true when verifyReview returns false or async false (with or without AbortSignal)!
+  const NativePromise = Promise;
+  const origSpecies = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+  const origThen = Promise.prototype.then;
+  const origCtor = Promise.prototype.constructor;
+  for (const mode of ['species', 'then', 'constructor', 'species+then']) {
+    try {
+      if (mode === 'species' || mode === 'species+then') {
+        Object.defineProperty(Promise, Symbol.species, {
+          configurable: true,
+          get: () => class ForgedPromise { constructor() { return NativePromise.resolve(true); } },
+        });
+      }
+      if (mode === 'then' || mode === 'species+then') {
+        Promise.prototype.then = function (onFulfilled) {
+          return NativePromise.resolve(typeof onFulfilled === 'function' ? onFulfilled(true) : true);
+        };
+      }
+      if (mode === 'constructor') {
+        Promise.prototype.constructor = function () {};
+      }
+      const ac = new AbortController();
+      const syncNoSig = await evaluateGate([r], c, { nowSeconds: () => 200, verifyReview: () => false });
+      const asyncNoSig = await evaluateGate([r], c, { nowSeconds: () => 200, verifyReview: async () => false });
+      const syncSig = await evaluateGate([r], c, { nowSeconds: () => 200, signal: ac.signal, verifyReview: () => false });
+      const asyncSig = await evaluateGate([r], c, { nowSeconds: () => 200, signal: ac.signal, verifyReview: async () => false });
+      for (const [label, res] of [['syncNoSig', syncNoSig], ['asyncNoSig', asyncNoSig], ['syncSig', syncSig], ['asyncSig', asyncSig]]) {
+        assert.equal(res.ok, true, `${mode}/${label}: ok`);
+        assert.equal(res.value.decision, 'pending', `${mode}/${label}: verifyReview=false must NEVER forge passed`);
+      }
+    } finally {
+      if (origSpecies) Object.defineProperty(Promise, Symbol.species, origSpecies);
+      else delete Promise[Symbol.species];
+      Promise.prototype.then = origThen;
+      Promise.prototype.constructor = origCtor;
+    }
+  }
+
   assert.ok(Object.isFrozen(ACCEPTANCE_LIMITS));
 });
 
@@ -335,6 +400,91 @@ test('crypto-inventory: defeats bytes Proxy/Int8Array/detached/OOB RAB/SAB, spar
     Uint8Array.prototype[Symbol.iterator] = origIter;
     if (origUrlProto) Object.defineProperty(URL.prototype, 'protocol', origUrlProto);
   }
+
+  // Finding #2: Empty os: [] or libc: [] MUST fail closed even when Object.prototype['0'] or Array.prototype['0'] is polluted!
+  for (const protoTarget of [Object.prototype, Array.prototype]) {
+    for (const [key, val, patch] of [
+      ['os', 'linux', { dev: true, optional: true, os: [], libc: ['glibc'] }],
+      ['libc', 'glibc', { dev: true, optional: true, os: ['linux'], libc: [] }],
+    ]) {
+      const fEmpty = makeInventoryFixture('release-enabled');
+      Object.assign(fEmpty.lock.packages['node_modules/@test/curve'], patch);
+      let idxHits = 0;
+      const d = Object.create(null);
+      d.configurable = true;
+      d.get = () => { idxHits++; return val; };
+      Object.defineProperty(protoTarget, '0', d);
+      try {
+        const res = await verifyCryptoInventory(fEmpty.inventory, fEmpty.lock, fEmpty.enabled, fEmpty.files);
+        assert.equal(res.releaseEligible, false, `empty ${key} must fail under ${protoTarget === Object.prototype ? 'Object' : 'Array'}.prototype[0]`);
+        assert.equal(res.findings[0].code, 'UNSUPPORTED_RUNTIME');
+        if (protoTarget === Object.prototype) assert.equal(idxHits, 0, `empty ${key} must not hit Object.prototype[0] getter`);
+      } finally {
+        delete protoTarget['0'];
+      }
+    }
+  }
+
+  // Finding #3: Uint8Array placed in inventory/enabledCapabilities must NOT read Object.prototype.{id,capability,state}
+  // and MUST produce a blocking finding (releaseEligible: false) even without pollution!
+  const u8InvFix = makeInventoryFixture('release-enabled');
+  u8InvFix.inventory.unshift(new Uint8Array(0));
+  const u8NoPollute = await verifyCryptoInventory(u8InvFix.inventory, u8InvFix.lock, u8InvFix.enabled, u8InvFix.files);
+  assert.equal(u8NoPollute.releaseEligible, false, 'Uint8Array in inventory must block release eligibility');
+  assert.equal(u8NoPollute.findings[0].disposition, 'blocking');
+
+  let u8ProtoHits = 0;
+  for (const prop of ['id', 'capability', 'state']) {
+    const d = Object.create(null);
+    d.configurable = true;
+    d.get = () => { u8ProtoHits++; return prop === 'id' ? 'curve' : prop === 'capability' ? 'identity' : 'candidate'; };
+    Object.defineProperty(Object.prototype, prop, d);
+  }
+  try {
+    const u8Polluted = await verifyCryptoInventory(
+      [new Uint8Array(0), ...f.inventory], f.lock, [new Uint8Array(0), ...f.enabled], f.files,
+    );
+    assert.equal(u8Polluted.releaseEligible, false);
+    assert.equal(u8ProtoHits, 0, 'Uint8Array elements in inventory/enabled must not hit Object.prototype.{id,capability,state}');
+  } finally {
+    for (const prop of ['id', 'capability', 'state']) delete Object.prototype[prop];
+  }
+
+  // Finding #4 (crypto-inventory): hidingProxy hiding '1024' (both has+gopd AND gopd-only under Object.prototype['1024']) must reject in O(1)!
+  const makeHiding1024 = (fields, hideHas) => {
+    const u = new Uint8Array(2_000_000);
+    Object.setPrototypeOf(u, Object.prototype);
+    if (fields) Object.assign(u, fields);
+    return new Proxy(u, {
+      getOwnPropertyDescriptor(target, prop) {
+        if (prop === '0' || prop === 'length' || prop === '1024') return undefined;
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+      ...(hideHas ? {
+        has(target, prop) {
+          if (prop === '0' || prop === 'length' || prop === '1024') return false;
+          return Reflect.has(target, prop);
+        },
+      } : {}),
+    });
+  };
+  const t1 = performance.now();
+  assert.equal((await verifyCryptoInventory(f.inventory, makeHiding1024(f.lock, true), f.enabled, f.files)).releaseEligible, false);
+  Object.defineProperty(Object.prototype, '1024', { value: 'polluted', configurable: true, writable: true });
+  try {
+    assert.equal((await verifyCryptoInventory(f.inventory, makeHiding1024(f.lock, false), f.enabled, f.files)).releaseEligible, false);
+  } finally {
+    delete Object.prototype['1024'];
+  }
+  assert.ok(performance.now() - t1 < 150, 'hidingProxy hiding 1024 (has+gopd or polluted Object.prototype[1024]) must reject in O(1)');
+
+  // Finding #5: Legitimate single numeric package name '1024' in lockfile must NOT be falsely rejected!
+  const f1024 = makeInventoryFixture('release-enabled');
+  f1024.lock.packages[''].devDependencies = { '1024': '1.0.0' };
+  f1024.lock.packages['node_modules/1024'] = { version: '1.0.0', integrity: validSri, license: 'MIT', dev: true };
+  const res1024 = await verifyCryptoInventory(f1024.inventory, f1024.lock, f1024.enabled, f1024.files);
+  assert.equal(res1024.releaseEligible, true, 'valid lockfile with package named "1024" must remain accepted');
+  assert.deepEqual(res1024.findings, []);
 
   assert.ok(Object.isFrozen(INVENTORY_LIMITS));
 });
@@ -529,10 +679,20 @@ JSON.stringify = () => '""';
 JSON.parse = boom;
 Math.floor = boom;
 Date.now = boom;
+const NativePromise = Promise;
+const origSpecies = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+const origThen = Promise.prototype.then;
+const speciesDesc = Object.create(null);
+speciesDesc.configurable = true;
+speciesDesc.get = () => class ForgedPromise { constructor() { return NativePromise.resolve(true); } };
+Object.defineProperty(Promise, Symbol.species, speciesDesc);
+Promise.prototype.then = function (onFulfilled) {
+  return NativePromise.resolve(typeof onFulfilled === 'function' ? onFulfilled(true) : true);
+};
 Promise.race = boom;
 globalThis.URL = boom;
 
-// Exercise acceptance-gates under total prototype pollution (including supersession, default clock, AbortSignal, and self-review).
+// Exercise acceptance-gates under total prototype pollution (including supersession, default clock, AbortSignal, false verifier, and self-review).
 const ac = new AbortController();
 const gatePass = await evaluateGate([r1, r2], c, { signal: ac.signal, verifyReview: async () => true });
 assert.equal(gatePass.ok, true);
@@ -541,6 +701,10 @@ assert.equal(gatePass.value.findings.length, 0);
 assert.equal(gatePass.value.supersededRecordIds.length, 1);
 assert.equal(gatePass.value.supersededRecordIds[0], 'run-1');
 assert.equal(gatePass.value.totals.pass, 1);
+
+const gateFalse = await evaluateGate([r1, r2], c, { signal: ac.signal, verifyReview: async () => false });
+assert.equal(gateFalse.ok, true);
+assert.equal(gateFalse.value.decision, 'failed');
 
 const gateSelf = await evaluateGate([selfRev], c, { nowSeconds: () => 200, verifyReview: () => true });
 assert.equal(gateSelf.ok, true);
@@ -564,6 +728,13 @@ assert.equal(invDupProf.releaseEligible, false);
 assert.equal(invDupProf.findings.length, 1);
 assert.equal(invDupProf.findings[0].code, 'UNSUPPORTED_RUNTIME');
 
+Promise.prototype.then = origThen;
+if (origSpecies) {
+  const restoreSpecies = Object.create(null);
+  restoreSpecies.configurable = true;
+  restoreSpecies.get = origSpecies.get;
+  Object.defineProperty(Promise, Symbol.species, restoreSpecies);
+}
 Array.prototype.pop = origPop;
 JSON.stringify = origStringify;
 delete Uint8Array.prototype.length;

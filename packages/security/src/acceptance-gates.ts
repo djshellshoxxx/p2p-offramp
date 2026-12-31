@@ -20,8 +20,6 @@ const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const objectGetPrototypeOf = Object.getPrototypeOf;
 const objectHasOwn = Object.hasOwn;
 const objectProto = Object.prototype;
-const promiseResolve = Promise.resolve;
-const promiseThen = Promise.prototype.then;
 const reflectApply = Reflect.apply;
 const reflectHas = Reflect.has;
 const reflectOwnKeys = Reflect.ownKeys;
@@ -250,6 +248,8 @@ function count(budget: Budget): void {
   if (++budget.nodes > ACCEPTANCE_LIMITS.nodes) stop('LIMIT_EXCEEDED');
 }
 
+const OBJECT_INDEX_PROBES = objectFreeze(['0', '1', '1024', '65535', '1048575']);
+
 function object(
   input: unknown,
   required: readonly string[],
@@ -264,12 +264,15 @@ function object(
   const expected = objectCreate(null) as Record<string, true>;
   for (let i = 0; i < required.length; i++) expected[required[i]!] = true;
   for (let i = 0; i < optional.length; i++) expected[optional[i]!] = true;
-  if (
-    expected['0'] !== true &&
-    (objectHasOwn(input, '0') ||
-      ((proto === null || !objectHasOwn(objectProto, '0')) && reflectHas(input, '0')))
-  ) {
-    return stop();
+  for (let i = 0; i < OBJECT_INDEX_PROBES.length; i++) {
+    const idx = OBJECT_INDEX_PROBES[i]!;
+    if (
+      expected[idx] !== true &&
+      (objectHasOwn(input, idx) ||
+        ((proto === null || !objectHasOwn(objectProto, idx)) && reflectHas(input, idx)))
+    ) {
+      return stop();
+    }
   }
   if (expected['length'] !== true && objectHasOwn(input, 'length')) return stop();
   const out: Data = objectCreate(null) as Data;
@@ -606,19 +609,44 @@ function checkAbort(signal: unknown): void {
   } catch { return stop('CANCELLED'); }
 }
 
+function pinPromiseCtor<T>(p: Promise<T>): Promise<T> {
+  const d = objectCreate(null) as PropertyDescriptor;
+  d.value = NativePromise;
+  d.writable = false;
+  d.enumerable = false;
+  d.configurable = false;
+  try { objectDefineProperty(p, 'constructor', d); } catch { /* ignore */ }
+  return p;
+}
+
+function runVerify(
+  verify: NonNullable<AcceptanceOptions['verifyReview']>,
+  r: GateRecord,
+  c: AcceptanceCandidate,
+): Promise<boolean> {
+  return pinPromiseCtor((async (): Promise<boolean> => {
+    try {
+      const raw: unknown = verify(r, c);
+      if ((typeof raw !== 'object' && typeof raw !== 'function') || raw === null) {
+        return raw === true;
+      }
+      const resolved: unknown = await raw;
+      return resolved === true;
+    } catch {
+      return false;
+    }
+  })());
+}
+
 function reviewed(
   verify: NonNullable<AcceptanceOptions['verifyReview']>,
   r: GateRecord,
   c: AcceptanceCandidate,
   signal?: AbortSignal,
 ): Promise<boolean> {
-  const pending = reflectApply(
-    promiseThen,
-    reflectApply(promiseThen, reflectApply(promiseResolve, NativePromise, []), [() => verify(r, c)]),
-    [(value: unknown) => value === true, () => false],
-  ) as Promise<boolean>;
+  const pending = runVerify(verify, r, c);
   if (!signal) return pending;
-  return new NativePromise<boolean>((resolve, reject) => {
+  return pinPromiseCtor(new NativePromise<boolean>((resolve, reject) => {
     let settled = false;
     let abort: (() => void) | undefined;
     const cleanup = (): void => {
@@ -646,21 +674,14 @@ function reviewed(
       abort();
       return;
     }
-    reflectApply(promiseThen, pending, [
-      (ok: boolean) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(ok);
-      },
-      () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(false);
-      },
-    ]);
-  });
+    void (async (): Promise<void> => {
+      const ok = await pending;
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(ok);
+    })();
+  }));
 }
 
 interface Checked {

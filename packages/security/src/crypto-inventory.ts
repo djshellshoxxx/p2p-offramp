@@ -612,9 +612,13 @@ function snapshotAll(
     }
     if (isTypedArray(value) || isBoxedString(value)) return reject();
     if (proto !== objectProto && proto !== null) return reject();
+    const hasProbe = (idx: string): boolean =>
+      objectHasOwn(value, idx) ||
+      ((proto === null || !objectHasOwn(objectProto, idx)) && reflectHas(value, idx));
     if (
-      objectHasOwn(value, '1024') ||
-      ((proto === null || !objectHasOwn(objectProto, '1024')) && reflectHas(value, '1024'))
+      (hasProbe('1024') && hasProbe('1025')) ||
+      (hasProbe('65535') && hasProbe('65536')) ||
+      (hasProbe('1048575') && hasProbe('1048576'))
     ) {
       return reject();
     }
@@ -771,12 +775,12 @@ export async function verifyCryptoInventory(
 
     const enabledListForState = (): unknown[] => list(enabledCapabilities, INVENTORY_LIMITS.capabilities);
     const stateFor = (entry: unknown): CapabilityState | undefined => {
-      if (typeof entry !== 'object' || entry === null || arrayIsArray(entry)) return undefined;
+      if (typeof entry !== 'object' || entry === null || objectGetPrototypeOf(entry) !== null) return undefined;
       const capability = (entry as Data).capability;
       const capList = enabledListForState();
       for (let i = 0; i < capList.length; i++) {
         const value = capList[i];
-        if (typeof value !== 'object' || value === null || arrayIsArray(value)) continue;
+        if (typeof value !== 'object' || value === null || objectGetPrototypeOf(value) !== null) continue;
         const raw = value as Data;
         if (raw.capability === capability &&
             (raw.state === 'candidate' || raw.state === 'test-enabled' || raw.state === 'release-enabled')) {
@@ -794,7 +798,7 @@ export async function verifyCryptoInventory(
       const at = 'inventory/' + index;
       // Reserve claimed IDs before validating the rest of an entry: an invalid
       // candidate placed first cannot hide a duplicate release entry either.
-      const claimedId = typeof entry === 'object' && entry !== null && !arrayIsArray(entry)
+      const claimedId = typeof entry === 'object' && entry !== null && objectGetPrototypeOf(entry) === null
         ? (entry as Data).id
         : undefined;
       if (typeof claimedId === 'string') {
@@ -920,8 +924,8 @@ export async function verifyCryptoInventory(
       if (objectHasOwn(raw, 'libc')) {
         const os = list(raw.os, 1);
         const libc = list(raw.libc, 1);
-        if (!name || raw.dev !== true || raw.optional !== true || os[0] !== 'linux' ||
-            (libc[0] !== 'glibc' && libc[0] !== 'musl')) {
+        if (!name || raw.dev !== true || raw.optional !== true || os.length !== 1 || libc.length !== 1 ||
+            os[0] !== 'linux' || (libc[0] !== 'glibc' && libc[0] !== 'musl')) {
           return reject();
         }
       }
