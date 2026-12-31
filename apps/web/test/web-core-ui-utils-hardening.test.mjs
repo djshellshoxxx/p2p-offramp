@@ -174,6 +174,28 @@ const scopedMethodPoison = (counter, name, origFn, targetFragment) => ({
   },
 });
 
+const appSetterPoison = (counter, name, propKey) => ({
+  configurable: true,
+  get() {
+    const caller = immediateCallerFrame(new origError().stack ?? '');
+    if (origStrIncludes.call(caller, 'node:internal/')) return undefined;
+    counter.hits++;
+    safePush(counter.log, `get:${name}`);
+    return 'POISON';
+  },
+  set(val) {
+    const caller = immediateCallerFrame(new origError().stack ?? '');
+    if (origStrIncludes.call(caller, 'node:internal/')) {
+      const d = origCreate(null);
+      d.value = val; d.writable = true; d.enumerable = true; d.configurable = true;
+      origDefineProperty(this, propKey, d);
+      return;
+    }
+    counter.hits++;
+    safePush(counter.log, `set:${name}`);
+  },
+});
+
 // ============================================================================
 // 1. apps/web/src/compatibility/startup.ts
 // ============================================================================
@@ -200,7 +222,7 @@ test('startup: resists Array.filter, Promise/then/species, Object.hasOwn/getOwnP
     [Promise, Symbol.species, { configurable: true, get() { c.hits++; safePush(c.log, 'get:Promise[Symbol.species]'); return origPromise; } }],
     [Object.prototype, 'eligible', setterPoison(c, 'Object.prototype.eligible')],
     [Object.prototype, 'missing', setterPoison(c, 'Object.prototype.missing')],
-    [Object.prototype, '0', setterPoison(c, 'Object.prototype.0')],
+    [Object.prototype, '0', appSetterPoison(c, 'Object.prototype.0', '0')],
     [Object.prototype, 'value', setterPoison(c, 'Object.prototype.value')],
   ], () => {
     const stOk = requiredApiStatus(snapshot);
