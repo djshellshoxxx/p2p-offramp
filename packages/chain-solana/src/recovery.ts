@@ -794,14 +794,19 @@ function parsePayoutOptionsLocal(input: unknown): PayoutOptions {
       if (objectHasOwn(input, '0') || objectHasOwn(input, 'length')) return failLocal('INVALID_INPUT');
       const ataDesc = objectGetOwnPropertyDescriptor(input, 'createAta');
       if (ataDesc !== undefined) {
-        if (!isOwnEnumData(ataDesc) || typeof ataDesc.value !== 'boolean') return failLocal('INVALID_INPUT');
-        createAta = ataDesc.value;
+        if (!isOwnEnumData(ataDesc)) return failLocal('INVALID_INPUT');
+        if (ataDesc.value !== undefined) {
+          if (typeof ataDesc.value !== 'boolean') return failLocal('INVALID_INPUT');
+          createAta = ataDesc.value;
+        }
       }
       const maxDesc = objectGetOwnPropertyDescriptor(input, 'maxRentTopUpLamports');
       if (maxDesc !== undefined) {
         if (!isOwnEnumData(maxDesc)) return failLocal('INVALID_INPUT');
-        decimalU64Local(maxDesc.value);
-        maxRentTopUpLamports = maxDesc.value as string;
+        if (maxDesc.value !== undefined) {
+          decimalU64Local(maxDesc.value);
+          maxRentTopUpLamports = maxDesc.value as string;
+        }
       }
       const keys = reflectOwnKeys(input);
       if (keys.length > 2) return failLocal('INVALID_INPUT');

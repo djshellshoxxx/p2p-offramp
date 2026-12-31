@@ -494,6 +494,33 @@ test('journal: Object.prototype.value, JSON.stringify/toJSON bypass, UncertainWr
     getOwnPropertyDescriptor() { throw Object.freeze(new SolanaFailure('EXPIRED')); },
   }), PROFILE_A), null);
 
+  // Round 2 Finding 1: admitIntent must snapshot once (no double arrayLength TOCTOU) and read rec.state once.
+  const backing31 = Array.from({ length: MAX_INTENTS_PER_TRADE - 1 }, (_, i) => makeRec(base, i + 10));
+  let admitOwnKeys = 0;
+  const growingProxy = new Proxy(backing31, {
+    ownKeys(target) {
+      admitOwnKeys++;
+      const keys = Reflect.ownKeys(target);
+      if (admitOwnKeys === 1) target.push(makeRec(base, 99));
+      return keys;
+    },
+  });
+  admitIntent(growingProxy, makeRec(base, 200));
+  assert.equal(admitOwnKeys, 1, 'admitIntent must snapshot records with a single ownKeys call');
+  const droppedRec = { ...cancelled1, state: 'dropped' };
+  let stateReads = 0;
+  const stateToctou = new Proxy(droppedRec, {
+    getOwnPropertyDescriptor(target, prop) {
+      if (prop === 'state') {
+        stateReads++;
+        if (stateReads > 1) return { value: 'cancelled', enumerable: true, writable: true, configurable: true };
+      }
+      return Reflect.getOwnPropertyDescriptor(target, prop);
+    },
+  });
+  throwsCode(() => admitIntentWithoutCapacity([stateToctou], makeRec(base, 2)), 'CONFLICT', 'admit-state-toctou');
+  assert.equal(stateReads, 1, 'admitIntentWithoutCapacity must read rec.state strictly once');
+
   // Finding 7: storeIntent rejects NaN/invalid expectedRevision; reserveIntentV2/storeIntentV2 preserve
   // INTEGRITY_FAILURE on bad Ed25519 signature verification.
   await rejectsCode(() => storeIntent({
@@ -658,6 +685,16 @@ test('recovery: Object.prototype[0] blocker forgery, recoveryBinding validation,
       splEnv.document, splEnv.trade, splSnap, 'payout', 'buyer', MARGINS, BLOCKHASH,
     ));
     assert.equal(splMsg.plan.shape.createAta, true, 'Object.prototype.createAta=false must not suppress ATA');
+    // Round 2 Finding 2: explicit undefined optional PayoutOptions keys must keep defaults (never inherit proto!).
+    const splUndef = ok(buildRecoveryMessage(
+      splEnv.document, splEnv.trade, splSnap, 'payout', 'buyer', MARGINS, BLOCKHASH,
+      { createAta: undefined, maxRentTopUpLamports: undefined },
+    ));
+    assert.equal(splUndef.plan.shape.createAta, true);
+    expectErr(buildRecoveryMessage(
+      shortEnv.document, shortEnv.trade, shortSnap, 'payout', 'buyer', MARGINS, BLOCKHASH,
+      { createAta: undefined, maxRentTopUpLamports: undefined },
+    ), 'LIMIT_EXCEEDED');
   } finally {
     delete Object.prototype.maxRentTopUpLamports;
     delete Object.prototype.createAta;

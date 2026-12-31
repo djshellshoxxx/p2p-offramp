@@ -601,18 +601,7 @@ export async function migrateIntents(
   return loaded;
 }
 
-/**
- * A new intent may join a trade only when every stored record is terminal. A rebuild after a definitive drop must
- * name the dropped intent of the same action (`replacementOf`), and each dropped intent has at most one successor.
- */
-export function admitIntent(records: readonly SolanaIntentRecord[], next: SolanaIntentRecord): void {
-  const len = arrayLength(records, MAX_INTENTS_PER_TRADE);
-  if (len >= MAX_INTENTS_PER_TRADE) return failLocal('LIMIT_EXCEEDED');
-  admitIntentWithoutCapacity(records, next);
-}
-
-/** Check complete pre-retirement history, without changing the ordinary v1 capacity rule. */
-export function admitIntentWithoutCapacity(records: readonly SolanaIntentRecord[], next: SolanaIntentRecord): void {
+function snapshotIntentRecords(records: unknown): readonly SolanaIntentRecord[] {
   const len = arrayLength(records, MAX_INTENTS_PER_TRADE);
   const snap = new NativeArray<SolanaIntentRecord>(len);
   try {
@@ -624,6 +613,10 @@ export function admitIntentWithoutCapacity(records: readonly SolanaIntentRecord[
       def(snap, i, desc.value);
     }
   } catch { return failLocal('INTEGRITY_FAILURE'); }
+  return snap;
+}
+
+function admitIntentSnapshot(snap: readonly SolanaIntentRecord[], next: SolanaIntentRecord): void {
   let nextId: unknown;
   let nextAction: unknown;
   let nextRepl: unknown;
@@ -642,22 +635,23 @@ export function admitIntentWithoutCapacity(records: readonly SolanaIntentRecord[
   let originalAction: unknown = null;
   let originalId: unknown = null;
   let hasOriginal = false;
-  for (let i = 0; i < len; i++) {
+  for (let i = 0; i < snap.length; i++) {
     let recId: unknown;
-    let recTerminal: boolean;
+    let recState: unknown;
+    let recSig: unknown;
     let recRepl: unknown;
     let recAction: unknown;
     let recCreatedAt: unknown;
-    let recState: unknown;
     try {
       const rec = snap[i]!;
       recId = ownProp(rec, 'intentId');
-      recTerminal = isTerminalLocal(rec);
+      recState = ownProp(rec, 'state');
+      recSig = ownProp(rec, 'signature');
       recRepl = ownProp(rec, 'replacementOf');
       recAction = ownProp(rec, 'action');
       recCreatedAt = ownProp(rec, 'createdAt');
-      recState = ownProp(rec, 'state');
     } catch { return failLocal('INTEGRITY_FAILURE'); }
+    const recTerminal = hasTerminalState(recState) && !(recState === 'cancelled' && recSig !== null);
     if (!recTerminal || recId === nextId) return failLocal('CONFLICT');
     if (typeof recRepl === 'string') successors[recRepl] = true;
     if (nextRepl !== null && recId === nextRepl) {
@@ -687,4 +681,19 @@ export function admitIntentWithoutCapacity(records: readonly SolanaIntentRecord[
   } else if (hasLatest && latestState === 'dropped' && successors[latestId as string] !== true) {
     return failLocal('CONFLICT');
   }
+}
+
+/**
+ * A new intent may join a trade only when every stored record is terminal. A rebuild after a definitive drop must
+ * name the dropped intent of the same action (`replacementOf`), and each dropped intent has at most one successor.
+ */
+export function admitIntent(records: readonly SolanaIntentRecord[], next: SolanaIntentRecord): void {
+  const snap = snapshotIntentRecords(records);
+  if (snap.length >= MAX_INTENTS_PER_TRADE) return failLocal('LIMIT_EXCEEDED');
+  admitIntentSnapshot(snap, next);
+}
+
+/** Check complete pre-retirement history, without changing the ordinary v1 capacity rule. */
+export function admitIntentWithoutCapacity(records: readonly SolanaIntentRecord[], next: SolanaIntentRecord): void {
+  admitIntentSnapshot(snapshotIntentRecords(records), next);
 }
