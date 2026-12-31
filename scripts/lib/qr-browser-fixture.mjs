@@ -13,6 +13,7 @@ import {
   assertEqual,
   assertNotProxyOrThenable,
   assertOk,
+  buildPortableBackupFixture,
   def,
   getTrustedMethod,
   isDataDesc,
@@ -425,14 +426,9 @@ export function startQrBrowserFixture() {
       browser = await pinPromiseCtor(chromium.launch(launchOpts));
 
       const python = jsonParse(utf8Decode(readRegularFileNoFollow(resolve(root, 'packages/storage/test/fixtures/vault-python-v1.json'))));
-      const cleanEnvelope = canonicalNullProto(ownData(python, 'envelope'));
-      const backupObject = objectCreate(null);
-      backupObject.format = 'p2p-offramp-backup';
-      backupObject.version = 1;
-      backupObject.envelope = cleanEnvelope;
-      backupObject.checksum = sha256(jsonStringify(cleanEnvelope));
-      const backup = bufferFrom(jsonStringify(backupObject));
-      const differentBackup = bufferFrom(jsonStringify(backupObject, null, 2));
+      const backupFixture = buildPortableBackupFixture(ownData(python, 'envelope'), sha256);
+      const backup = backupFixture.backup;
+      const differentBackup = backupFixture.differentBackup;
 
       const refBinding = objectCreate(null);
       refBinding.chain = 'evm';

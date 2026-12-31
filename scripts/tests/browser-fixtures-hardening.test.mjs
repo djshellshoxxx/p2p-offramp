@@ -815,3 +815,53 @@ test('browser-fixture-primitives: directly verifies readRegularFileNoFollow, str
   assert.equal(res.getterAssertRejected, true);
   assert.equal(res.frozenOk, true);
 });
+
+test('qr-browser-fixture backup helper: preserves schema-defined envelope field order for G03 checksum parity under toJSON poison', async () => {
+  const { createHash } = await import('node:crypto');
+  const { readFile } = await import('node:fs/promises');
+  const { canonicalEnvelopeBytes, parseBackupBytes } = await import('../../packages/schemas/src/backup.ts');
+  const { buildPortableBackupFixture } = await import('../lib/browser-fixture-primitives.mjs');
+  const python = JSON.parse(await readFile(resolve(REPO_ROOT, 'packages/storage/test/fixtures/vault-python-v1.json'), 'utf8'));
+  const expectedSha = createHash('sha256').update(canonicalEnvelopeBytes(python.envelope)).digest('hex');
+
+  const built = buildPortableBackupFixture(python.envelope, text => createHash('sha256').update(text).digest('hex'));
+  assert.equal(built.checksum, expectedSha, 'backup checksum MUST match canonicalEnvelopeBytes schema field order');
+  assert.ok(built.checksum.startsWith('54a33c70'), 'expected canonical python vault envelope checksum prefix');
+  const parsedCompact = parseBackupBytes(built.backup);
+  const parsedPretty = parseBackupBytes(built.differentBackup);
+  assert.equal(parsedCompact.checksum, expectedSha);
+  assert.equal(parsedPretty.checksum, expectedSha);
+  assert.throws(() => buildPortableBackupFixture(trapProxy, () => '0'.repeat(64)), err => !err.message.includes('PROXY_'));
+
+  // Isolated subprocess verification under Object.prototype.toJSON & Array.prototype.toJSON poison.
+  const res = runIsolated(`
+    const { createHash } = await import('node:crypto');
+    const mod = await import(${JSON.stringify(PRIMITIVES_URL)});
+    const envJson = ${JSON.stringify(JSON.stringify(python.envelope))};
+    const expectedSha = ${JSON.stringify(expectedSha)};
+    let poisonHits = 0;
+    const np = o => Object.assign(Object.create(null), o);
+    const shaFn = text => createHash('sha256').update(text).digest('hex');
+    const envObj = JSON.parse(envJson);
+    Object.defineProperty(Object.prototype, 'toJSON', np({ configurable: true, value() { poisonHits++; return 'POISONED'; } }));
+    Object.defineProperty(Array.prototype, 'toJSON', np({ configurable: true, value() { poisonHits++; return 'POISONED'; } }));
+    try {
+      const built = mod.buildPortableBackupFixture(envObj, shaFn);
+      delete Object.prototype.toJSON;
+      delete Array.prototype.toJSON;
+      console.log(JSON.stringify({
+        poisonHits,
+        checksumMatch: built.checksum === expectedSha,
+        hasPoison: built.backup.toString('utf8').includes('POISONED'),
+      }));
+    } finally {
+      delete Object.prototype.toJSON;
+      delete Array.prototype.toJSON;
+    }
+  `);
+
+  assert.equal(res.poisonHits, 0);
+  assert.equal(res.checksumMatch, true);
+  assert.equal(res.hasPoison, false);
+});
+

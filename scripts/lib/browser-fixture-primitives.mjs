@@ -221,6 +221,23 @@ export function stringifySafe(value) {
   return jsonStringify(toNullProtoJsonTree(value));
 }
 
+export function buildPortableBackupFixture(envelope, sha256Fn) {
+  assertOk(typeof sha256Fn === 'function' && !isProxy(sha256Fn), 'sha256Fn must be a non-Proxy function');
+  const cleanEnvelope = toNullProtoJsonTree(envelope);
+  const checksum = sha256Fn(jsonStringify(cleanEnvelope));
+  assertOk(typeof checksum === 'string' && checksum.length === 64, 'backup checksum must be 64-hex');
+  const backupObject = objectCreate(null);
+  backupObject.format = 'p2p-offramp-backup';
+  backupObject.version = 1;
+  backupObject.envelope = cleanEnvelope;
+  backupObject.checksum = checksum;
+  const out = objectCreate(null);
+  out.checksum = checksum;
+  out.backup = bufferFrom(jsonStringify(backupObject));
+  out.differentBackup = bufferFrom(jsonStringify(backupObject, null, 2));
+  return out;
+}
+
 export function readRegularFileNoFollow(filePath) {
   assertOk(typeof filePath === 'string' && filePath.length > 0 && stringIndexOf(filePath, '\0') === -1, 'filePath must be a non-empty string without NUL bytes');
   const fd = openSync(filePath, FS_O_RDONLY | FS_O_NOFOLLOW | FS_O_NONBLOCK);
