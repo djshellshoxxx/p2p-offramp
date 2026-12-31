@@ -542,3 +542,139 @@ test('nip17.ts resists Array.prototype.some cross-trade bypass, Array.prototype.
     assert.equal(iterSafe.value.conversationId, baselineConvId);
   `);
 });
+
+test('audit remediation: nip17 receive guards after publicKey await, nip59 wipes key before signing, enforces rumorLimits.maxJsonBytes, and incomplete providers return UNSUPPORTED_PROVIDER', async () => {
+  const alice = await party();
+  const bob = await party();
+  const tpl = { created_at: NOW, kind: 1, tags: [['p', bob.pub]], content: 'hello' };
+  const signed = await ev.signEvent(tpl, alice.secret, provider);
+  const rumor = ev.createUnsignedEvent(alice.pub, { kind: 14, created_at: NOW, tags: [['p', bob.pub]], content: 'x'.repeat(300) });
+  const seal = await nip59.createSeal(rumor, alice.secret, bob.pub, provider, NOW);
+  const wrap = await nip59.createGiftWrap(seal, bob.pub, provider, NOW);
+
+  // LOW-2: incomplete provider `{}` maps to UNSUPPORTED_PROVIDER across event.ts and nip59.ts
+  await assert.rejects(ev.signEvent(tpl, alice.secret, {}), expectNostrCode('UNSUPPORTED_PROVIDER'));
+  await assert.rejects(ev.verifyEvent(signed, {}), expectNostrCode('UNSUPPORTED_PROVIDER'));
+  await assert.rejects(nip59.createSeal(rumor, alice.secret, bob.pub, {}, NOW), expectNostrCode('UNSUPPORTED_PROVIDER'));
+  await assert.rejects(nip59.createGiftWrap(seal, bob.pub, {}, NOW), expectNostrCode('UNSUPPORTED_PROVIDER'));
+  await assert.rejects(nip59.unwrapGiftWrap(wrap, bob.secret, {}, { now: NOW }), expectNostrCode('UNSUPPORTED_PROVIDER'));
+
+  // LOW-4: unwrapGiftWrap enforces options.rumorLimits.maxJsonBytes
+  await assert.rejects(
+    nip59.unwrapGiftWrap(wrap, bob.secret, provider, {
+      now: NOW,
+      rumorLimits: { ...ev.DEFAULT_EVENT_LIMITS, maxJsonBytes: 250 },
+    }),
+    expectNostrCode('LIMIT_EXCEEDED'),
+  );
+
+  // LOW-3: createSeal & createGiftWrap wipe conversation key BEFORE signSchnorr awaits
+  const keysAtSign = [];
+  let lastKey;
+  const wipeSpyProvider = Object.freeze({
+    ...provider,
+    async conversationKey(s, p) {
+      lastKey = await provider.conversationKey(s, p);
+      return lastKey;
+    },
+    async signSchnorr(msg, sk) {
+      keysAtSign.push(lastKey.every(b => b === 0));
+      return await provider.signSchnorr(msg, sk);
+    },
+  });
+  const seal2 = await nip59.createSeal(rumor, alice.secret, bob.pub, wipeSpyProvider, NOW);
+  await nip59.createGiftWrap(seal2, bob.pub, wipeSpyProvider, NOW);
+  assert.deepEqual(keysAtSign, [true, true], 'conversation keys must be wiped before signSchnorr runs');
+
+  // MEDIUM-1: receive() re-checks close() and AbortSignal immediately after provider.publicKey()
+  let verifyCalls = 0;
+  let ecdhCalls = 0;
+  let releasePubKey;
+  const pausedProvider = Object.freeze({
+    ...provider,
+    async publicKey(sk) {
+      await new Promise(resolve => { releasePubKey = resolve; });
+      return await provider.publicKey(sk);
+    },
+    async verifySchnorr(sig, msg, pk) {
+      verifyCalls++;
+      return await provider.verifySchnorr(sig, msg, pk);
+    },
+    async conversationKey(sk, pk) {
+      ecdhCalls++;
+      return await provider.conversationKey(sk, pk);
+    },
+  });
+  const chat1 = nip17.createTradeChat({ binding: BINDING, participants: [alice.pub, bob.pub], selfPublicKey: bob.pub, provider: pausedProvider, now: () => NOW });
+  assert.equal(chat1.ok, true);
+  const recvClosedValid = chat1.value.receive(wrap, bob.secret);
+  chat1.value.close();
+  releasePubKey();
+  const resClosedValid = await recvClosedValid;
+  assert.equal(resClosedValid.ok, false);
+  assert.equal(resClosedValid.error.code, 'LOCKED');
+  assert.equal(verifyCalls, 0);
+  assert.equal(ecdhCalls, 0);
+
+  const chat2 = nip17.createTradeChat({ binding: BINDING, participants: [alice.pub, bob.pub], selfPublicKey: bob.pub, provider: pausedProvider, now: () => NOW });
+  assert.equal(chat2.ok, true);
+  const ctrl = new AbortController();
+  const recvAbortedBad = chat2.value.receive({ malformed: true }, bob.secret, ctrl.signal);
+  ctrl.abort();
+  releasePubKey();
+  const resAbortedBad = await recvAbortedBad;
+  assert.equal(resAbortedBad.ok, false);
+  assert.equal(resAbortedBad.error.code, 'CANCELLED');
+  chat2.value.close();
+});
+
+test('audit remediation: randomBytes/concatBytes never leak raw RangeError and event.array checks length before ownKeys', () => {
+  // MEDIUM-2: allocation failures stay inside NostrCryptoError
+  assert.throws(() => bytesMod.randomBytes(Number.MAX_SAFE_INTEGER), expectNostrCode('UNSUPPORTED_PROVIDER'));
+  const oneMiB = new Uint8Array(1024 * 1024);
+  const hugeParts = Array.from({ length: 100_000 }, () => oneMiB);
+  assert.throws(() => bytesMod.concatBytes(...hugeParts), expectNostrCode('LIMIT_EXCEEDED'));
+
+  // MEDIUM-3: event.ts array() rejects length > max BEFORE Reflect.ownKeys
+  let ownKeysCalls = 0;
+  const largeProxyTags = new Proxy(new Array(100), {
+    ownKeys(target) {
+      ownKeysCalls++;
+      return Reflect.ownKeys(target);
+    },
+  });
+  assert.throws(
+    () => ev.createUnsignedEvent('a'.repeat(64), { created_at: NOW, kind: 1, tags: largeProxyTags, content: 'x' }),
+    expectNostrCode('LIMIT_EXCEEDED'),
+  );
+  assert.equal(ownKeysCalls, 0, 'ownKeys must not run when length already exceeds max');
+});
+
+test('audit remediation: nip59.createGiftWrap rejects prototype-polluted Object.prototype.secretKey', () => {
+  runSubprocess(`
+    import assert from 'node:assert/strict';
+    import * as b from ${JSON.stringify(BYTES_URL)};
+    import * as ev from ${JSON.stringify(EVENT_URL)};
+    import * as nip59 from ${JSON.stringify(NIP59_URL)};
+    import { createLocalNobleNostrProvider } from ${JSON.stringify(PROVIDER_URL)};
+
+    const base = createLocalNobleNostrProvider();
+    const alice = await base.generate();
+    const bob = await base.generate();
+    const attacker = await base.generate();
+    const NOW = 1800000000;
+    const rumor = ev.createUnsignedEvent(alice.publicKey, { kind: 14, created_at: NOW, tags: [['p', bob.publicKey]], content: 'secret' });
+    const seal = await nip59.createSeal(rumor, alice.secretKey, bob.publicKey, base, NOW);
+
+    Object.prototype.secretKey = attacker.secretKey;
+    const partialProvider = { ...base, async generate() { return {}; } };
+    let blocked = false;
+    try {
+      await nip59.createGiftWrap(seal, bob.publicKey, partialProvider, NOW);
+    } catch (e) {
+      blocked = b.nostrCryptoErrorCode(e) === 'INVALID_INPUT';
+    }
+    assert.equal(blocked, true, 'createGiftWrap must reject missing own secretKey even if Object.prototype.secretKey is set');
+  `);
+});
+

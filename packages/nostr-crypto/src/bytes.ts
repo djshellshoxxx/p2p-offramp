@@ -30,10 +30,10 @@ const stringCharCodeAt = String.prototype.charCodeAt;
 const nativeCrypto = globalThis.crypto;
 const cryptoGetRandomValues = nativeCrypto?.getRandomValues;
 const NativeTextEncoder = typeof TextEncoder === 'function' ? TextEncoder : undefined;
-const textEncoderEncode = NativeTextEncoder?.prototype.encode;
+const textEncoderEncode = NativeTextEncoder?.prototype?.encode;
 const encoder = NativeTextEncoder ? new NativeTextEncoder() : undefined;
 const NativeTextDecoder = typeof TextDecoder === 'function' ? TextDecoder : undefined;
-const textDecoderDecode = NativeTextDecoder?.prototype.decode;
+const textDecoderDecode = NativeTextDecoder?.prototype?.decode;
 const decoder = NativeTextDecoder ? new NativeTextDecoder('utf-8', { fatal: true, ignoreBOM: true }) : undefined;
 
 const ALLOWED_ERROR_CODES: Record<string, true> = objectCreate(null) as Record<string, true>;
@@ -185,10 +185,15 @@ export function concatBytes(...parts: readonly Uint8Array[]): Uint8Array {
     if (!view) return fail();
     const partLen = reflectApply(typedArrayByteLengthGet, view, []);
     total += partLen;
-    if (!numberIsSafeInteger(total)) return fail('LIMIT_EXCEEDED');
+    if (!numberIsSafeInteger(total) || total > 0x7fff_ffff) return fail('LIMIT_EXCEEDED');
     objectDefineProperty(views, i, dataDescriptor(view, true, true, true));
   }
-  const out = new NativeUint8Array(total);
+  let out: Uint8Array;
+  try {
+    out = new NativeUint8Array(total);
+  } catch {
+    return fail('LIMIT_EXCEEDED');
+  }
   let offset = 0;
   for (let i = 0; i < parts.length; i++) {
     const view = views[i]!;
@@ -199,9 +204,9 @@ export function concatBytes(...parts: readonly Uint8Array[]): Uint8Array {
 }
 export function randomBytes(length: number): Uint8Array {
   if (!isNonNegativeSafeInteger(length)) return fail();
-  if (!nativeCrypto || typeof cryptoGetRandomValues !== 'function') return fail('UNSUPPORTED_PROVIDER');
-  const out = new NativeUint8Array(length);
+  if (!nativeCrypto || typeof cryptoGetRandomValues !== 'function' || length > 65_536) return fail('UNSUPPORTED_PROVIDER');
   try {
+    const out = new NativeUint8Array(length);
     const filled = reflectApply(cryptoGetRandomValues, nativeCrypto, [out]);
     if (filled !== out) return fail('UNSUPPORTED_PROVIDER');
     return out;

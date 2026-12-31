@@ -244,8 +244,8 @@ function array(input: unknown, max: number): unknown[] {
     if (typeof input !== 'object' || input === null || !meta(() => arrayIsArray(input)) || meta(() => objectGetPrototypeOf(input)) !== arrayPrototype) return fail();
     const lengthDesc = meta(() => objectGetOwnPropertyDescriptor(input, 'length'));
     const length: unknown = lengthDesc && objectHasOwn(lengthDesc, 'value') ? lengthDesc.value : undefined;
-    const ownKeysLen = meta(() => reflectOwnKeys(input)).length;
-    if (!isNonNegativeSafeInteger(length) || length > max || ownKeysLen !== length + 1) return fail('LIMIT_EXCEEDED');
+    if (!isNonNegativeSafeInteger(length) || length > max) return fail('LIMIT_EXCEEDED');
+    if (meta(() => reflectOwnKeys(input)).length !== length + 1) return fail('LIMIT_EXCEEDED');
     const out = new NativeArray<unknown>(length);
     for (let index = 0; index < length; index++) {
       const key = reflectApply(numberToString, index, [10]);
@@ -336,7 +336,12 @@ export async function signEvent(input: EventTemplate, secretKey: Uint8Array, pro
   try {
     const normalizedLimits = normalizeLimits(limits);
     const event = template(record(input, TEMPLATE_KEYS), normalizedLimits);
-    if (typeof provider !== 'object' || provider === null) return fail('UNSUPPORTED_PROVIDER');
+    if (
+      typeof provider !== 'object' || provider === null ||
+      typeof provider.publicKey !== 'function' ||
+      typeof provider.signSchnorr !== 'function' ||
+      typeof provider.verifySchnorr !== 'function'
+    ) return fail('UNSUPPORTED_PROVIDER');
     const pubkey = await provider.publicKey(secretKey);
     if (!isLowerHex(pubkey, 32)) return fail('INVALID_INPUT');
     const id = computeValidatedEventId(pubkey, event);
@@ -369,7 +374,7 @@ function parseSignedUnverified(input: unknown, limits: EventLimits): NostrEvent 
 export async function verifyEvent(input: unknown, provider: NostrMessagingProvider, limits: EventLimits = DEFAULT_EVENT_LIMITS): Promise<NostrEvent> {
   try {
     const event = parseSignedUnverified(input, limits);
-    if (typeof provider !== 'object' || provider === null) return fail('UNSUPPORTED_PROVIDER');
+    if (typeof provider !== 'object' || provider === null || typeof provider.verifySchnorr !== 'function') return fail('UNSUPPORTED_PROVIDER');
     if ((await provider.verifySchnorr(hexToBytes(event.sig, 64), hexToBytes(event.id, 32), hexToBytes(event.pubkey, 32))) !== true) return fail('INTEGRITY_FAILURE');
     return event;
   } catch (error) { return fail(nostrCryptoErrorCode(error) ?? 'INVALID_INPUT'); }

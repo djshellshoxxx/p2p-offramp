@@ -9,8 +9,8 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { createCoreError, createOperationId } from '../../domain/index.ts';
 import type { CoreErrorCode, CoreResult, TradeBinding } from '../../schemas/index.ts';
-import { bytesToHex, fail, isLowerHex, nostrCryptoErrorCode, utf8Encode } from './bytes.ts';
-import { createUnsignedEvent, DEFAULT_EVENT_LIMITS, type EventLimits, type NostrEvent, type UnsignedEvent } from './event.ts';
+import { bytesToHex, fail, isLowerHex, nostrCryptoErrorCode, utf8Encode, wipe } from './bytes.ts';
+import { createUnsignedEvent, type EventLimits, type NostrEvent, type UnsignedEvent } from './event.ts';
 import { createGiftWrap, createSeal, unwrapGiftWrap } from './nip59.ts';
 import type { NostrMessagingProvider } from './provider.ts';
 
@@ -44,14 +44,14 @@ const typedArrayByteLengthGet = objectGetOwnPropertyDescriptor(objectGetPrototyp
 
 let abortSignalAbortedGet: ((this: AbortSignal) => boolean) | undefined;
 if (typeof AbortSignal === 'function') {
-  let proto: object | null = AbortSignal.prototype;
-  while (proto !== null) {
+  let proto: unknown = AbortSignal.prototype;
+  while (typeof proto === 'object' && proto !== null) {
     const desc = objectGetOwnPropertyDescriptor(proto, 'aborted');
     if (desc && typeof desc.get === 'function') {
       abortSignalAbortedGet = desc.get as (this: AbortSignal) => boolean;
       break;
     }
-    proto = objectGetPrototypeOf(proto) as object | null;
+    proto = objectGetPrototypeOf(proto);
   }
 }
 
@@ -253,19 +253,23 @@ function codeOf(error: unknown): CoreErrorCode {
 }
 
 export function tradeConversationId(binding: TradeBinding, participants: readonly [string, string]): string {
-  const parsed = parseLocalTradeBinding(binding);
-  const pair = parseParticipants(participants);
-  const p0 = pair[0], p1 = pair[1];
-  const low = p0 < p1 ? p0 : p1;
-  const high = p0 < p1 ? p1 : p0;
-  const payload = '["p2p-offramp/g20-trade-chat",1,' +
-    quoteJsonString(parsed.chain) + ',' +
-    quoteJsonString(parsed.networkId) + ',' +
-    quoteJsonString(parsed.deploymentId) + ',' +
-    quoteJsonString(parsed.tradeId) + ',' +
-    quoteJsonString(low) + ',' +
-    quoteJsonString(high) + ']';
-  return bytesToHex(sha256(utf8Encode(payload)));
+  try {
+    const parsed = parseLocalTradeBinding(binding);
+    const pair = parseParticipants(participants);
+    const p0 = pair[0], p1 = pair[1];
+    const low = p0 < p1 ? p0 : p1;
+    const high = p0 < p1 ? p1 : p0;
+    const payload = '["p2p-offramp/g20-trade-chat",1,' +
+      quoteJsonString(parsed.chain) + ',' +
+      quoteJsonString(parsed.networkId) + ',' +
+      quoteJsonString(parsed.deploymentId) + ',' +
+      quoteJsonString(parsed.tradeId) + ',' +
+      quoteJsonString(low) + ',' +
+      quoteJsonString(high) + ']';
+    return bytesToHex(sha256(utf8Encode(payload)));
+  } catch (error) {
+    return fail(nostrCryptoErrorCode(error) ?? 'INVALID_INPUT');
+  }
 }
 
 export function createTradeChat(options: TradeChatOptions): CoreResult<TradeChat> {
@@ -275,6 +279,7 @@ export function createTradeChat(options: TradeChatOptions): CoreResult<TradeChat
   let provider: NostrMessagingProvider;
   let now: () => number;
   let maxSeen: number;
+  let conversationId: string;
   try {
     if (typeof options !== 'object' || options === null || meta(() => arrayIsArray(options))) return failure('INVALID_INPUT');
     const prototype: unknown = meta(() => objectGetPrototypeOf(options));
@@ -317,6 +322,7 @@ export function createTradeChat(options: TradeChatOptions): CoreResult<TradeChat
       else if (isNonNegativeSafeInteger(maxSeenDesc.value) && maxSeenDesc.value >= 1 && maxSeenDesc.value <= 1_000_000) maxSeen = maxSeenDesc.value;
       else return failure('INVALID_INPUT');
     }
+    conversationId = tradeConversationId(binding, pair);
   } catch (error) {
     return failure(codeOf(error));
   }
@@ -324,7 +330,6 @@ export function createTradeChat(options: TradeChatOptions): CoreResult<TradeChat
   const p0 = pair[0];
   const p1 = pair[1];
   const counterparty = p0 === self ? p1 : p0;
-  const conversationId = tradeConversationId(binding, pair);
   const seen = new NativeSet<string>();
   let closed = false;
 
@@ -367,7 +372,11 @@ export function createTradeChat(options: TradeChatOptions): CoreResult<TradeChat
         const time = clock();
         const rumor = createUnsignedEvent(self, { kind: KIND_PRIVATE_DIRECT_MESSAGE, created_at: time, tags: expectedTags(self), content }, RUMOR_LIMITS);
         const encodedRumor = utf8Encode(serializeRumorJson(rumor));
-        if (reflectApply(typedArrayByteLengthGet, encodedRumor, []) > MAX_RUMOR_JSON_BYTES) throw new Stop('LIMIT_EXCEEDED');
+        try {
+          if (reflectApply(typedArrayByteLengthGet, encodedRumor, []) > MAX_RUMOR_JSON_BYTES) throw new Stop('LIMIT_EXCEEDED');
+        } finally {
+          wipe(encodedRumor);
+        }
         const recipientSeal = await createSeal(rumor, senderSecret, counterparty, provider, time); guard(signal);
         const recipientWrap = await createGiftWrap(recipientSeal, counterparty, provider, time); guard(signal);
         const selfSeal = await createSeal(rumor, senderSecret, self, provider, time); guard(signal);
@@ -380,6 +389,7 @@ export function createTradeChat(options: TradeChatOptions): CoreResult<TradeChat
       try {
         guard(signal);
         if (await provider.publicKey(recipientSecret) !== self) throw new Stop('UNAUTHORIZED');
+        guard(signal);
         const { seal, rumor } = await unwrapGiftWrap(wrap, recipientSecret, provider, { now: clock(), rumorLimits: RUMOR_LIMITS });
         guard(signal);
         if (rumor.pubkey !== seal.pubkey || (rumor.pubkey !== p0 && rumor.pubkey !== p1)) throw new Stop('UNAUTHORIZED');

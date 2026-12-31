@@ -141,7 +141,7 @@ function canonicalJson(event: UnsignedEvent | NostrEvent): string {
     sigPart + '}';
 }
 
-function parseUnwrapOptions(options: unknown): { readonly now: number; readonly rumorLimits: EventLimits } {
+function parseUnwrapOptions(options: unknown): { readonly now: number; readonly rumorLimits: EventLimits; readonly maxRumorJsonBytes: number } {
   if (typeof options !== 'object' || options === null || meta(() => arrayIsArray(options))) return fail();
   const prototype: unknown = meta(() => objectGetPrototypeOf(options));
   if (prototype !== objectPrototype && prototype !== null) return fail();
@@ -155,25 +155,52 @@ function parseUnwrapOptions(options: unknown): { readonly now: number; readonly 
   const now: unknown = nowDesc.value;
   if (!isNonNegativeSafeInteger(now)) return fail();
   let rumorLimits: EventLimits = DEFAULT_EVENT_LIMITS;
+  let maxRumorJsonBytes = NIP44_MAX_PLAINTEXT_BYTES;
   const limitsDesc = meta(() => objectGetOwnPropertyDescriptor(options, 'rumorLimits'));
   if (limitsDesc !== undefined) {
     if (!objectHasOwn(limitsDesc, 'value') || limitsDesc.enumerable !== true) return fail();
-    if (limitsDesc.value !== undefined) rumorLimits = limitsDesc.value as EventLimits;
+    if (limitsDesc.value !== undefined) {
+      const candidate = limitsDesc.value;
+      if (candidate !== DEFAULT_EVENT_LIMITS) {
+        if (typeof candidate !== 'object' || candidate === null || meta(() => arrayIsArray(candidate))) return fail();
+        const limitsProto: unknown = meta(() => objectGetPrototypeOf(candidate));
+        if (limitsProto !== objectPrototype && limitsProto !== null) return fail();
+        const maxJsonDesc = meta(() => objectGetOwnPropertyDescriptor(candidate, 'maxJsonBytes'));
+        if (!maxJsonDesc || !objectHasOwn(maxJsonDesc, 'value') || maxJsonDesc.enumerable !== true) return fail();
+        const limitMaxJson = maxJsonDesc.value;
+        if (!isNonNegativeSafeInteger(limitMaxJson)) return fail();
+        if (limitMaxJson < maxRumorJsonBytes) maxRumorJsonBytes = limitMaxJson;
+      }
+      rumorLimits = candidate as EventLimits;
+    }
   }
-  return { now, rumorLimits };
+  return { now, rumorLimits, maxRumorJsonBytes };
 }
 
 export async function createSeal(rumor: UnsignedEvent, senderSecret: Uint8Array, recipientPublicKey: string, provider: NostrMessagingProvider, now: number): Promise<NostrEvent> {
   let key: Uint8Array | undefined;
   try {
     if (!isLowerHex(recipientPublicKey, 32)) return fail();
-    if (typeof provider !== 'object' || provider === null) return fail('UNSUPPORTED_PROVIDER');
+    if (
+      typeof provider !== 'object' || provider === null ||
+      typeof provider.publicKey !== 'function' ||
+      typeof provider.conversationKey !== 'function' ||
+      typeof provider.signSchnorr !== 'function' ||
+      typeof provider.verifySchnorr !== 'function'
+    ) return fail('UNSUPPORTED_PROVIDER');
     const checked = parseUnsignedEvent(rumor);
     const senderPub = await provider.publicKey(senderSecret);
     if (!isLowerHex(senderPub, 32) || checked.pubkey !== senderPub) return fail('UNAUTHORIZED');
     const createdAt = randomizedTimestamp(now);
-    key = await provider.conversationKey(senderSecret, recipientPublicKey);
-    return await signEvent({ kind: KIND_SEAL, created_at: createdAt, tags: [], content: encrypt(canonicalJson(checked), key) }, senderSecret, provider, SEAL_LIMITS);
+    let content: string;
+    try {
+      key = await provider.conversationKey(senderSecret, recipientPublicKey);
+      content = encrypt(canonicalJson(checked), key);
+    } finally {
+      wipe(key);
+      key = undefined;
+    }
+    return await signEvent({ kind: KIND_SEAL, created_at: createdAt, tags: [], content }, senderSecret, provider, SEAL_LIMITS);
   } catch (error) {
     return fail(nostrCryptoErrorCode(error) ?? 'INVALID_INPUT');
   } finally {
@@ -186,14 +213,30 @@ export async function createGiftWrap(seal: NostrEvent, recipientPublicKey: strin
   let ephemeralSecret: Uint8Array | undefined;
   try {
     if (!isLowerHex(recipientPublicKey, 32)) return fail();
-    if (typeof provider !== 'object' || provider === null) return fail('UNSUPPORTED_PROVIDER');
+    if (
+      typeof provider !== 'object' || provider === null ||
+      typeof provider.generate !== 'function' ||
+      typeof provider.publicKey !== 'function' ||
+      typeof provider.conversationKey !== 'function' ||
+      typeof provider.signSchnorr !== 'function' ||
+      typeof provider.verifySchnorr !== 'function'
+    ) return fail('UNSUPPORTED_PROVIDER');
     const createdAt = randomizedTimestamp(now);
     const checked = await verifyEvent(seal, provider, SEAL_LIMITS);
     const ephemeral = await provider.generate();
     if (typeof ephemeral !== 'object' || ephemeral === null) return fail('INVALID_INPUT');
-    ephemeralSecret = ephemeral.secretKey;
-    key = await provider.conversationKey(ephemeralSecret, recipientPublicKey);
-    return await signEvent({ kind: KIND_GIFT_WRAP, created_at: createdAt, tags: [['p', recipientPublicKey]], content: encrypt(canonicalJson(checked), key) }, ephemeralSecret, provider, OUTER_LIMITS);
+    const skDesc = meta(() => objectGetOwnPropertyDescriptor(ephemeral, 'secretKey'));
+    if (!skDesc || !objectHasOwn(skDesc, 'value') || skDesc.enumerable !== true) return fail('INVALID_INPUT');
+    ephemeralSecret = skDesc.value as Uint8Array;
+    let content: string;
+    try {
+      key = await provider.conversationKey(ephemeralSecret, recipientPublicKey);
+      content = encrypt(canonicalJson(checked), key);
+    } finally {
+      wipe(key);
+      key = undefined;
+    }
+    return await signEvent({ kind: KIND_GIFT_WRAP, created_at: createdAt, tags: [['p', recipientPublicKey]], content }, ephemeralSecret, provider, OUTER_LIMITS);
   } catch (error) {
     return fail(nostrCryptoErrorCode(error) ?? 'INVALID_INPUT');
   } finally {
@@ -212,8 +255,13 @@ export interface Unwrapped { readonly wrap: NostrEvent; readonly seal: NostrEven
 export async function unwrapGiftWrap(input: unknown, recipientSecret: Uint8Array, provider: NostrMessagingProvider, options: UnwrapOptions): Promise<Unwrapped> {
   let key: Uint8Array | undefined;
   try {
-    const { now, rumorLimits } = parseUnwrapOptions(options);
-    if (typeof provider !== 'object' || provider === null) return fail('UNSUPPORTED_PROVIDER');
+    const { now, rumorLimits, maxRumorJsonBytes } = parseUnwrapOptions(options);
+    if (
+      typeof provider !== 'object' || provider === null ||
+      typeof provider.publicKey !== 'function' ||
+      typeof provider.conversationKey !== 'function' ||
+      typeof provider.verifySchnorr !== 'function'
+    ) return fail('UNSUPPORTED_PROVIDER');
     const self = await provider.publicKey(recipientSecret);
     if (!isLowerHex(self, 32)) return fail('INVALID_INPUT');
     const wrap = await verifyEvent(input, provider, OUTER_LIMITS);
@@ -246,7 +294,7 @@ export async function unwrapGiftWrap(input: unknown, recipientSecret: Uint8Array
       wipe(key);
       key = undefined;
     }
-    const rumor = parseUnsignedEvent(parseEventJson(rumorJson, NIP44_MAX_PLAINTEXT_BYTES), rumorLimits);
+    const rumor = parseUnsignedEvent(parseEventJson(rumorJson, maxRumorJsonBytes), rumorLimits);
     if (rumor.pubkey !== seal.pubkey) return fail('UNAUTHORIZED');
     return objectFreeze({ wrap, seal, rumor });
   } catch (error) {
