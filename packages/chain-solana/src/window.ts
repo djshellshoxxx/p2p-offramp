@@ -2,8 +2,7 @@
  * Funding and settlement windows against a finalized chain time (`live.timestampSeconds`). The finalized
  * Clock lags the tip, so an open window is necessary but not sufficient. Neither helper reads a wall clock.
  */
-import { createCoreError, createOperationId } from '../../domain/index.ts';
-import type { CoreResult } from '../../schemas/index.ts';
+import type { CoreError, CoreResult } from '../../schemas/index.ts';
 import { U64_MAX } from './codec.ts';
 
 const MAX_SUBMIT_MARGIN = 3600n;
@@ -12,13 +11,19 @@ const MIN_ESCROW_DURATION = 1800n;
 const MAX_ESCROW_DURATION = 604_800n;
 type FundingWindow = 'open' | 'acceptance-expired' | 'deadline-out-of-range';
 
+const NativeUint8Array = Uint8Array;
 const NativeBigInt = BigInt;
+const NativeNumber = Number;
 const objectProto = Object.prototype;
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
 const objectFreeze = Object.freeze;
 const reflectApply = Reflect.apply;
 const stringCharCodeAt = String.prototype.charCodeAt;
+const nativeCrypto = globalThis.crypto;
+const cryptoGetRandomValues = nativeCrypto ? nativeCrypto.getRandomValues : undefined;
+const HEX = '0123456789abcdef';
+let diagnosticSequence = 0n;
 
 function def(target: object, key: string, value: unknown): void {
   const desc = objectCreate(null) as PropertyDescriptor;
@@ -29,6 +34,29 @@ function def(target: object, key: string, value: unknown): void {
   objectDefineProperty(target, key, desc);
 }
 
+function createOperationIdLocal(): string {
+  const bytes = new NativeUint8Array(16);
+  try {
+    if (cryptoGetRandomValues === undefined) throw 0;
+    reflectApply(cryptoGetRandomValues, nativeCrypto, [bytes]);
+    let out = '';
+    for (let i = 0; i < 16; i++) {
+      const b = bytes[i]!;
+      out += HEX[(b >> 4) & 0x0f]! + HEX[b & 0x0f]!;
+    }
+    return out;
+  } catch {
+    diagnosticSequence = (diagnosticSequence + 1n) & U64_MAX;
+    let tail = '';
+    for (let shift = 60n; shift >= 0n; shift -= 4n) {
+      tail += HEX[NativeNumber((diagnosticSequence >> shift) & 0x0fn)]!;
+    }
+    return '0000000000000000' + tail;
+  } finally {
+    for (let i = 0; i < 16; i++) bytes[i] = 0;
+  }
+}
+
 function okResult<T>(value: T): CoreResult<T> {
   const out = objectCreate(objectProto) as Record<string, unknown>;
   def(out, 'ok', true);
@@ -37,13 +65,15 @@ function okResult<T>(value: T): CoreResult<T> {
 }
 
 function invalid(): CoreResult<never> {
-  const ctx = objectCreate(objectProto) as Record<string, unknown>;
-  def(ctx, 'operationId', createOperationId());
-  def(ctx, 'readOnly', true);
+  const err = objectCreate(objectProto) as Record<string, unknown>;
+  def(err, 'code', 'INVALID_INPUT');
+  def(err, 'retryable', false);
+  def(err, 'action', 'edit-input');
+  def(err, 'correlationId', createOperationIdLocal());
+  def(err, 'messageKey', 'core.error.invalid_input');
   const out = objectCreate(objectProto) as Record<string, unknown>;
   def(out, 'ok', false);
-  const err = createCoreError('INVALID_INPUT', ctx as { readonly operationId: string; readonly readOnly: boolean });
-  def(out, 'error', err);
+  def(out, 'error', objectFreeze(err) as unknown as CoreError);
   return out as unknown as CoreResult<never>;
 }
 
