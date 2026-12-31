@@ -44,6 +44,7 @@ const objectHasOwn = Object.hasOwn;
 const objectIs = Object.is;
 const objectKeys = Object.keys;
 const objectPrototype = Object.prototype;
+const functionPrototype = Function.prototype;
 const arrayIsArray = Array.isArray;
 const numberIsSafeInteger = Number.isSafeInteger;
 const reflectApply = Reflect.apply;
@@ -58,8 +59,10 @@ const mapForEach = NativeMap.prototype.forEach;
 const setAdd = NativeSet.prototype.add;
 const setDelete = NativeSet.prototype.delete;
 const setHas = NativeSet.prototype.has;
+const setClear = NativeSet.prototype.clear;
 const setForEach = NativeSet.prototype.forEach;
 
+const MAX_PROTO_DEPTH = 32;
 const MAX_INT_BIGINT = 10n ** 78n;
 const MISSING = {};
 const EMPTY_VALUES = objectFreeze(objectCreate(null)) as MessageValues<Record<string, never>>;
@@ -94,11 +97,21 @@ function isPlainRecord(input: unknown): input is Record<string, unknown> {
 function ownData(input: object, key: PropertyKey): unknown {
   try {
     const desc = objectGetOwnPropertyDescriptor(input, key);
-    if (!desc || !objectHasOwn(desc, 'value')) return MISSING;
+    if (!desc || desc.enumerable !== true || !objectHasOwn(desc, 'value')) return MISSING;
     return desc.value;
   } catch {
     return MISSING;
   }
+}
+
+function hasOwnOrSubProtoProp(target: object, prop: string): boolean {
+  let cur: object | null = target;
+  for (let depth = 0; cur !== null && cur !== objectPrototype && cur !== functionPrototype; depth++) {
+    if (depth >= MAX_PROTO_DEPTH) return false;
+    if (objectHasOwn(cur, prop)) return true;
+    cur = objectGetPrototypeOf(cur) as object | null;
+  }
+  return false;
 }
 
 function isFixtureId(input: unknown): input is string {
@@ -132,8 +145,13 @@ const sourceTexts = (() => {
 })();
 const sourceLocale = validateLocale({ locale: SOURCE_LOCALE.locale, translator: null, reviewer: null, revision: SOURCE_LOCALE.revision,
   status: 'draft', messages: sourceTexts }, sourceCatalog);
-type Bundle = Readonly<{ id: string; catalog: LocaleCatalog; display: LocaleSnapshot['display'] }>;
-const sourceBundle: Bundle = objectFreeze({ id: 'en', catalog: sourceLocale, display: 'source-draft' });
+type Bundle = Readonly<{ id: string; catalog: LocaleCatalog; formattingTag: string; display: LocaleSnapshot['display'] }>;
+const sourceBundle: Bundle = objectFreeze({
+  id: 'en',
+  catalog: sourceLocale,
+  formattingTag: localeFormattingTag(sourceLocale.locale),
+  display: 'source-draft',
+});
 
 /** Constructor arguments are compiled application capabilities, not a parsed locale/reviewer/status envelope.
  * The app singleton is closed over bundled.ts. Only explicit development builds can include draft fixture text.
@@ -142,6 +160,7 @@ const sourceBundle: Bundle = objectFreeze({ id: 'en', catalog: sourceLocale, dis
 export function createBundledLocaleStore(configuration: BundledLocaleConfiguration, explicitPreferences?: LocalePreferencePort): BundledLocaleStore {
   let developmentFixtures: unknown;
   let fixtures: unknown;
+  let fixtureCount = 0;
   let configPreferences: unknown = undefined;
   try {
     if (!isPlainRecord(configuration)) return incomplete();
@@ -155,11 +174,17 @@ export function createBundledLocaleStore(configuration: BundledLocaleConfigurati
       else if (key === 'fixtures') fixtures = val;
       else configPreferences = val;
     }
+    if (typeof developmentFixtures !== 'boolean' || !arrayIsArray(fixtures)) return incomplete();
+    const lenDesc = objectGetOwnPropertyDescriptor(fixtures, 'length');
+    if (!lenDesc || !objectHasOwn(lenDesc, 'value') || typeof lenDesc.value !== 'number' ||
+        !numberIsSafeInteger(lenDesc.value) || lenDesc.value < 0 || objectIs(lenDesc.value, -0)) {
+      return incomplete();
+    }
+    fixtureCount = lenDesc.value;
+    if (fixtureCount > 19 || (!developmentFixtures && fixtureCount !== 0)) return incomplete();
   } catch {
     return incomplete();
   }
-  if (typeof developmentFixtures !== 'boolean' || !arrayIsArray(fixtures) || fixtures.length > 19 ||
-      (!developmentFixtures && fixtures.length !== 0)) return incomplete();
 
   const prefPort: unknown = explicitPreferences !== undefined ? explicitPreferences : configPreferences;
   let prefRead: (() => unknown) | undefined;
@@ -167,6 +192,7 @@ export function createBundledLocaleStore(configuration: BundledLocaleConfigurati
   if (prefPort !== undefined) {
     if (typeof prefPort !== 'object' || prefPort === null) return incomplete();
     try {
+      if (!hasOwnOrSubProtoProp(prefPort, 'read') || !hasOwnOrSubProtoProp(prefPort, 'write')) return incomplete();
       const r: unknown = (prefPort as LocalePreferencePort).read;
       const w: unknown = (prefPort as LocalePreferencePort).write;
       if (typeof r !== 'function' || typeof w !== 'function') return incomplete();
@@ -180,22 +206,28 @@ export function createBundledLocaleStore(configuration: BundledLocaleConfigurati
   const bundles = new NativeMap<string, Bundle>();
   reflectApply(mapSet, bundles, ['en', sourceBundle]);
   const listeners = new NativeSet<() => void>();
+  const mutators = new NativeSet<() => void>();
+  let notifying = false;
+  let dirty = false;
+  let activeListener: (() => void) | undefined;
 
-  const fixtureCount = fixtures.length;
-  for (let i = 0; i < fixtureCount; i++) {
-    try {
-      const fixture = ownData(fixtures, i);
-      if (fixture === MISSING || !isPlainRecord(fixture)) continue;
-      const own = reflectOwnKeys(fixture);
-      if (own.length !== 3) continue;
-      const id = ownData(fixture, 'id');
-      const locale = ownData(fixture, 'locale');
-      const messages = ownData(fixture, 'messages');
-      if (id === MISSING || locale === MISSING || messages === MISSING) continue;
-      if (!isFixtureId(id) || (reflectApply(mapHas, bundles, [id]) as boolean)) continue;
-      const catalog = validateLocale({ locale, translator: null, reviewer: null, revision: 1, status: 'draft', messages }, sourceCatalog);
-      reflectApply(mapSet, bundles, [id, objectFreeze({ id, catalog, display: 'development-fixture' })]);
-    } catch { /* The entire incomplete fixture remains unavailable; source is retained atomically. */ }
+  if (developmentFixtures && fixtureCount > 0) {
+    for (let i = 0; i < fixtureCount; i++) {
+      try {
+        const fixture = ownData(fixtures as object, i);
+        if (fixture === MISSING || !isPlainRecord(fixture)) continue;
+        const own = reflectOwnKeys(fixture);
+        if (own.length !== 3) continue;
+        const id = ownData(fixture, 'id');
+        const locale = ownData(fixture, 'locale');
+        const messages = ownData(fixture, 'messages');
+        if (id === MISSING || locale === MISSING || messages === MISSING) continue;
+        if (!isFixtureId(id) || (reflectApply(mapHas, bundles, [id]) as boolean)) continue;
+        const catalog = validateLocale({ locale, translator: null, reviewer: null, revision: 1, status: 'draft', messages }, sourceCatalog);
+        const formattingTag = localeFormattingTag(catalog.locale);
+        reflectApply(mapSet, bundles, [id, objectFreeze({ id, catalog, formattingTag, display: 'development-fixture' })]);
+      } catch { /* The entire incomplete fixture remains unavailable; source is retained atomically. */ }
+    }
   }
 
   const optionsList: LocaleOption[] = [];
@@ -229,12 +261,32 @@ export function createBundledLocaleStore(configuration: BundledLocaleConfigurati
       catch { /* Selection is local for this session if storage refuses. */ }
     }
     if (changed) {
+      if (notifying) {
+        dirty = true;
+        if (activeListener) reflectApply(setAdd, mutators, [activeListener]);
+        return snapshot;
+      }
+      notifying = true;
       const cohort = objectCreate(null) as Record<number, () => void>;
       let cohortLen = 0;
       reflectApply(setForEach, listeners, [(fn: () => void) => { cohort[cohortLen++] = fn; }]);
-      for (let i = 0; i < cohortLen; i++) {
-        try { cohort[i]!(); }
-        catch { /* One observer cannot suppress the coherent selection for others. */ }
+      reflectApply(setClear, mutators, []);
+      try {
+        do {
+          dirty = false;
+          for (let i = 0; i < cohortLen; i++) {
+            const listener = cohort[i]!;
+            if (!(reflectApply(setHas, listeners, [listener]) as boolean) || (reflectApply(setHas, mutators, [listener]) as boolean)) continue;
+            activeListener = listener;
+            try { listener(); }
+            catch { /* One observer cannot suppress the coherent selection for others. */ }
+            finally { activeListener = undefined; }
+          }
+        } while (dirty);
+      } finally {
+        notifying = false;
+        activeListener = undefined;
+        reflectApply(setClear, mutators, []);
       }
     }
     return snapshot;
@@ -265,7 +317,7 @@ export function createBundledLocaleStore(configuration: BundledLocaleConfigurati
       if (typeof value === 'number'
         ? !numberIsSafeInteger(value) || value < 0 || objectIs(value, -0)
         : typeof value !== 'bigint' || value < 0n || value >= MAX_INT_BIGINT) return incomplete();
-      const formatter = new NativeIntlNumberFormat(localeFormattingTag(selected.catalog.locale), INTEGER_FORMAT_OPTIONS);
+      const formatter = new NativeIntlNumberFormat(selected.formattingTag, INTEGER_FORMAT_OPTIONS);
       const formatFn = reflectApply(intlNumberFormatFormatGet, formatter, []) as (n: number | bigint) => string;
       return formatFn(value);
     },
@@ -326,17 +378,17 @@ function collectOwnDescriptors(dest: Record<PropertyKey, PropertyDescriptor>, so
     const key = own[i]!;
     const orig = objectGetOwnPropertyDescriptor(source, key);
     if (!orig) continue;
-    const clean = objectCreate(null) as PropertyDescriptor;
+    const clean = objectCreate(null) as Record<string, unknown>;
     clean.enumerable = orig.enumerable === true;
     clean.configurable = orig.configurable === true;
     if (objectHasOwn(orig, 'value')) {
       clean.value = orig.value;
       clean.writable = orig.writable === true;
     } else {
-      if (orig.get !== undefined) clean.get = orig.get;
-      if (orig.set !== undefined) clean.set = orig.set;
+      clean.get = orig.get;
+      clean.set = orig.set;
     }
-    dest[key] = clean;
+    dest[key] = clean as PropertyDescriptor;
   }
 }
 

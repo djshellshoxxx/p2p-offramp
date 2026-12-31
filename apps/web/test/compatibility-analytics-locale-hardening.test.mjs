@@ -290,6 +290,8 @@ test('runtime.ts defeats null config crash, -0 integer formatting, Symbol/access
     Object.defineProperty(Set.prototype, Symbol.iterator, { value: boom, configurable: true, writable: true });
     Object.defineProperty(Set.prototype, 'add', { value: boom, configurable: true, writable: true });
     Object.defineProperty(Set.prototype, 'delete', { value: boom, configurable: true, writable: true });
+    Object.defineProperty(Set.prototype, 'has', { value: boom, configurable: true, writable: true });
+    Object.defineProperty(Set.prototype, 'clear', { value: boom, configurable: true, writable: true });
     Object.defineProperty(Set.prototype, 'forEach', { value: boom, configurable: true, writable: true });
     Object.defineProperty(Array.prototype, Symbol.iterator, { value: boom, configurable: true, writable: true });
     Object.defineProperty(Object, 'freeze', { value: boom, configurable: true, writable: true });
@@ -310,3 +312,157 @@ test('runtime.ts defeats null config crash, -0 integer formatting, Symbol/access
     stdio: 'pipe',
   });
 });
+
+test('runtime.ts Round 1 F1-F6: fixtures Proxy TOCTOU, non-enumerable ownData, Object.prototype prefPort, precomputed formattingTag, listener liveness/bounded toggle, and empty accessor descriptors', () => {
+  const validFixture = { id: 'fixture-rtl', locale: 'ar', messages: allSourceTexts() };
+
+  // F1a: Proxy fixtures returning changing length cannot bypass developmentFixtures: false
+  let lenReadsFalse = 0;
+  const sneakProxy = new Proxy([validFixture], {
+    get(target, prop, receiver) {
+      if (prop === 'length') { lenReadsFalse++; return lenReadsFalse <= 2 ? 0 : 1; }
+      return Reflect.get(target, prop, receiver);
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      const d = Reflect.getOwnPropertyDescriptor(target, prop);
+      if (prop === 'length') { lenReadsFalse++; return { ...d, value: 0 }; }
+      return d;
+    },
+  });
+  const sFalse = createBundledLocaleStore({ developmentFixtures: false, fixtures: sneakProxy });
+  assert.deepEqual(sFalse.available().map(o => o.id), ['en']);
+
+  // F1b: Proxy fixtures returning changing length cannot bypass 19-fixture cap or hang
+  const twentyFive = Array.from({ length: 25 }, (_, i) => ({
+    id: `fixture-n-${i}`,
+    locale: 'ar',
+    messages: allSourceTexts(),
+  }));
+  let capReads = 0;
+  const capProxy = new Proxy(twentyFive, {
+    get(target, prop, receiver) {
+      if (prop === 'length') { capReads++; return capReads === 1 ? 0 : 25; }
+      return Reflect.get(target, prop, receiver);
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      const d = Reflect.getOwnPropertyDescriptor(target, prop);
+      if (prop === 'length') { capReads++; return { ...d, value: capReads === 1 ? 0 : 25 }; }
+      return d;
+    },
+  });
+  const sCap = createBundledLocaleStore({ developmentFixtures: true, fixtures: capProxy });
+  assert.ok(sCap.available().length <= 20);
+
+  // F1c: Revoked Proxy and throwing-length Proxy throw LocaleError('LOCALE_INCOMPLETE'), not raw TypeError/Error
+  const rev = Proxy.revocable([], {});
+  rev.revoke();
+  assert.throws(
+    () => createBundledLocaleStore({ developmentFixtures: false, fixtures: rev.proxy }),
+    err => err instanceof LocaleError && err.code === 'LOCALE_INCOMPLETE',
+  );
+  const throwingLenProxy = new Proxy([], {
+    getOwnPropertyDescriptor() { throw new Error('LEAKED_PROXY_LENGTH_ERROR'); },
+  });
+  assert.throws(
+    () => createBundledLocaleStore({ developmentFixtures: false, fixtures: throwingLenProxy }),
+    err => err instanceof LocaleError && err.code === 'LOCALE_INCOMPLETE',
+  );
+
+  // F2: Non-enumerable configuration, fixtures element, and fixture fields are rejected
+  const nonEnumConfig = {};
+  Object.defineProperty(nonEnumConfig, 'developmentFixtures', { value: false, enumerable: false });
+  Object.defineProperty(nonEnumConfig, 'fixtures', { value: [], enumerable: false });
+  assert.throws(
+    () => createBundledLocaleStore(nonEnumConfig),
+    err => err instanceof LocaleError && err.code === 'LOCALE_INCOMPLETE',
+  );
+  const nonEnumFixture = {};
+  Object.defineProperty(nonEnumFixture, 'id', { value: 'fixture-hidden', enumerable: false });
+  Object.defineProperty(nonEnumFixture, 'locale', { value: 'ar', enumerable: false });
+  Object.defineProperty(nonEnumFixture, 'messages', { value: allSourceTexts(), enumerable: false });
+  const nonEnumElemArr = [];
+  Object.defineProperty(nonEnumElemArr, '0', { value: validFixture, enumerable: false, configurable: true });
+  nonEnumElemArr.length = 1;
+  const sHidden = createBundledLocaleStore({ developmentFixtures: true, fixtures: [nonEnumFixture] });
+  assert.deepEqual(sHidden.available().map(o => o.id), ['en']);
+  const sHiddenElem = createBundledLocaleStore({ developmentFixtures: true, fixtures: nonEnumElemArr });
+  assert.deepEqual(sHiddenElem.available().map(o => o.id), ['en']);
+
+  // F3: Object.prototype.{read,write} pollution cannot bypass prefPort validation, while class-based ports remain accepted
+  let pollutedReadHits = 0;
+  let pollutedWriteHits = 0;
+  withPatches([
+    [Object.prototype, 'read', { value: () => { pollutedReadHits++; return 'fixture-rtl'; }, configurable: true, writable: true }],
+    [Object.prototype, 'write', { value: () => { pollutedWriteHits++; }, configurable: true, writable: true }],
+  ], () => {
+    assert.throws(
+      () => createBundledLocaleStore({ developmentFixtures: true, fixtures: [validFixture] }, {}),
+      err => err instanceof LocaleError && err.code === 'LOCALE_INCOMPLETE',
+    );
+  });
+  assert.equal(pollutedReadHits, 0);
+  assert.equal(pollutedWriteHits, 0);
+
+  class ClassPrefs {
+    constructor() { this.saved = 'fixture-rtl'; this.writes = []; }
+    read() { return this.saved; }
+    write(id) { this.writes.push(id); this.saved = id; }
+  }
+  const classPrefs = new ClassPrefs();
+  const sClass = createBundledLocaleStore({ developmentFixtures: true, fixtures: [validFixture] }, classPrefs);
+  assert.equal(sClass.getSnapshot().id, 'fixture-rtl');
+  sClass.select('en');
+  assert.deepEqual(classPrefs.writes, ['en']);
+
+  // F4: store.integer() uses precomputed formattingTag and is immune to Array.prototype.includes tampering
+  const expectedAr7 = new Intl.NumberFormat('ar-EG', { useGrouping: false }).format(7);
+  sClass.select('fixture-rtl');
+  let formattedAr7 = null;
+  withPatches([
+    [Array.prototype, 'includes', { value: () => { throw new Error('RAW_INCLUDES_ERROR'); }, configurable: true, writable: true }],
+  ], () => {
+    formattedAr7 = sClass.integer(7);
+  });
+  assert.equal(formattedAr7, expectedAr7);
+
+  // F5: Unsubscribed sibling listener is skipped during select() and reentrant toggling is bounded without stack overflow
+  const writes = [];
+  const sReent = createBundledLocaleStore(
+    { developmentFixtures: true, fixtures: [validFixture] },
+    { read: () => null, write: id => writes.push(id) },
+  );
+  let l2Calls = 0;
+  let unsubL2 = null;
+  sReent.subscribe(() => { if (unsubL2) unsubL2(); });
+  unsubL2 = sReent.subscribe(() => { l2Calls++; });
+  let toggleCalls = 0;
+  sReent.subscribe(() => {
+    toggleCalls++;
+    sReent.select(sReent.getSnapshot().id === 'fixture-rtl' ? 'en' : 'fixture-rtl');
+  });
+  const stableSnapshots = [];
+  sReent.subscribe(() => { stableSnapshots.push(sReent.getSnapshot().id); });
+
+  sReent.select('fixture-rtl');
+  assert.equal(l2Calls, 0);
+  assert.equal(toggleCalls, 1);
+  assert.equal(sReent.getSnapshot().id, 'en');
+  assert.equal(writes.at(-1), 'en');
+  assert.equal(stableSnapshots.at(-1), 'en');
+
+  // F6: mergeMessageViews preserves empty accessor descriptors ({ get: undefined, set: undefined }) as accessor descriptors
+  const srcWithEmptyAccessor = {};
+  Object.defineProperty(srcWithEmptyAccessor, 'emptyAcc', {
+    get: undefined,
+    set: undefined,
+    enumerable: true,
+    configurable: true,
+  });
+  const merged = mergeMessageViews(srcWithEmptyAccessor, { other: 1 });
+  const accDesc = Object.getOwnPropertyDescriptor(merged, 'emptyAcc');
+  assert.ok(accDesc);
+  assert.equal(Object.hasOwn(accDesc, 'get'), true);
+  assert.equal(Object.hasOwn(accDesc, 'set'), true);
+  assert.equal(Object.hasOwn(accDesc, 'value'), false);
+});
+
