@@ -161,13 +161,15 @@ function focusElement(el: unknown): void {
 
 function bindDocumentKeydown(doc: object | null, listener: (event: KeyboardEvent) => void): void {
   if (!doc) return;
-  if (nativeAddEventListener && (hasBrowserWindow || isOnProtoChain(doc, eventTargetProto))) {
-    fnCall(nativeAddEventListener, doc, 'keydown', listener, true);
-    return;
-  }
-  if (hasBrowserWindow) return;
-  const fn = readChainProp(doc, 'addEventListener');
-  if (typeof fn === 'function') fnCall(fn as (this: object, ...args: unknown[]) => unknown, doc, 'keydown', listener, true);
+  try {
+    if (nativeAddEventListener && (hasBrowserWindow || isOnProtoChain(doc, eventTargetProto))) {
+      fnCall(nativeAddEventListener, doc, 'keydown', listener, true);
+      return;
+    }
+    if (hasBrowserWindow) return;
+    const fn = readChainProp(doc, 'addEventListener');
+    if (typeof fn === 'function') fnCall(fn as (this: object, ...args: unknown[]) => unknown, doc, 'keydown', listener, true);
+  } catch { /* ignore */ }
 }
 
 function unbindDocumentKeydown(doc: object | null, listener: (event: KeyboardEvent) => void): void {

@@ -23,15 +23,17 @@ export function StartupCompatibilityNotice({ snapshot, runtimeUnavailable }: {
 
   let missingList = '';
   for (let i = 0; i < missing.length; i++) {
+    if (!objectHasOwn(missing, i)) continue;
     const key = missing[i];
     if (typeof key !== 'string' || !objectHasOwn(labels, key)) continue;
     missingList = missingList.length === 0 ? labels[key] : `${missingList}, ${labels[key]}`;
   }
+  const hasMissing = missingList.length > 0;
 
   return <section className="notice" aria-labelledby="startup-compatibility-title">
-    <h2 id="startup-compatibility-title">{missing.length ? c.readOnlyTitle : c.recoveryTitle}</h2>
-    <p>{missing.length ? c.readOnlyHelp : c.runtimeFailure}</p>
-    {missing.length ? <p>{c.missingFeatures(missingList)}</p> : null}
+    <h2 id="startup-compatibility-title">{hasMissing ? c.readOnlyTitle : c.recoveryTitle}</h2>
+    <p>{hasMissing ? c.readOnlyHelp : c.runtimeFailure}</p>
+    {hasMissing ? <p>{c.missingFeatures(missingList)}</p> : null}
     <p>{c.recoveryHelp} <a href="#/recovery">{c.recoveryLink}</a></p>
     <p>{c.qualificationWarning}</p>
   </section>;

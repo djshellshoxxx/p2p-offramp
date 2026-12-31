@@ -31,8 +31,10 @@ const MAX_PROTO_DEPTH = 32;
 
 const hasBrowserWindow = typeof Window === 'function';
 const NativeNavigator = hasBrowserWindow && typeof navigator === 'object' && navigator !== null ? navigator : null;
-const navigatorOwnClipboardAtLoad =
-  NativeNavigator !== null && objectGetOwnPropertyDescriptor(NativeNavigator, 'clipboard') !== undefined;
+const navigatorOwnClipboardDesc =
+  NativeNavigator !== null ? objectGetOwnPropertyDescriptor(NativeNavigator, 'clipboard') : undefined;
+const navigatorOwnClipboardDataAtLoad =
+  navigatorOwnClipboardDesc !== undefined && objectHasOwn(navigatorOwnClipboardDesc, 'value');
 const hasBrowserNavigator = hasBrowserWindow && typeof Navigator === 'function';
 const clipboardProto = typeof Clipboard === 'function' ? Clipboard.prototype : null;
 const hasBrowserClipboard = clipboardProto !== null;
@@ -77,11 +79,18 @@ function isOnProtoChain(target: object, proto: object | null): boolean {
   return false;
 }
 
-// Capture prototype getters/methods ONLY — never invoke navigator.clipboard at module load.
-const navigatorClipboardGet =
-  hasBrowserNavigator && !navigatorOwnClipboardAtLoad
-    ? captureGetterOnChain(Navigator.prototype, 'clipboard')
-    : null;
+// Capture prototype or own accessor getters/methods ONLY — never invoke navigator.clipboard at module load.
+const navigatorClipboardGet: ((this: object) => unknown) | null = (() => {
+  if (!hasBrowserNavigator || navigatorOwnClipboardDataAtLoad) return null;
+  if (
+    navigatorOwnClipboardDesc !== undefined &&
+    objectHasOwn(navigatorOwnClipboardDesc, 'get') &&
+    typeof navigatorOwnClipboardDesc.get === 'function'
+  ) {
+    return navigatorOwnClipboardDesc.get as (this: object) => unknown;
+  }
+  return captureGetterOnChain(Navigator.prototype, 'clipboard');
+})();
 const clipboardWriteText = clipboardProto ? captureMethodOnChain(clipboardProto, 'writeText') : null;
 const htmlInputSelect = htmlInputProto ? captureMethodOnChain(htmlInputProto, 'select') : null;
 
@@ -125,7 +134,7 @@ function readClipboard(nav: object): object | null {
     const clip = fnCall(navigatorClipboardGet, nav);
     return typeof clip === 'object' && clip !== null ? (clip as object) : null;
   }
-  if (hasBrowserNavigator && !navigatorOwnClipboardAtLoad) return null;
+  if (hasBrowserNavigator && !navigatorOwnClipboardDataAtLoad) return null;
   const clip = readChainProp(nav, 'clipboard');
   return typeof clip === 'object' && clip !== null ? (clip as object) : null;
 }
@@ -134,7 +143,7 @@ function invokeWriteText(clipboard: object, text: string): unknown {
   if (clipboardWriteText && isOnProtoChain(clipboard, clipboardProto)) {
     return fnCall(clipboardWriteText, clipboard, text);
   }
-  if (hasBrowserClipboard && !navigatorOwnClipboardAtLoad) {
+  if (hasBrowserClipboard && !navigatorOwnClipboardDataAtLoad) {
     throw new NativeTypeError('Clipboard writeText is unavailable.');
   }
   const fn = readChainProp(clipboard, 'writeText');
@@ -158,7 +167,7 @@ function selectInputElement(input: unknown): void {
 function isSpeciesIntact(): boolean {
   try {
     const desc = objectGetOwnPropertyDescriptor(NativePromise, symbolSpecies);
-    return !!desc && !objectHasOwn(desc, 'value') && desc.get === origSpeciesGet;
+    return !!desc && !objectHasOwn(desc, 'value') && objectHasOwn(desc, 'get') && desc.get === origSpeciesGet;
   } catch {
     return false;
   }

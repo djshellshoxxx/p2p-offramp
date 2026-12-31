@@ -43,7 +43,7 @@ const windowLocalStorageGet: ((this: object) => unknown) | null = (() => {
     const fromNativeWin = captureGetterOnChain(NativeWindow, 'localStorage');
     if (fromNativeWin) return fromNativeWin;
   }
-  return NativeWindow === globalThis ? captureGetterOnChain(globalThis, 'localStorage') : null;
+  return null;
 })();
 
 const storageProto = typeof Storage === 'function' ? Storage.prototype : null;
@@ -107,8 +107,18 @@ function resolveStorageOrAbsent(): object | null {
     throw new NativeTypeError('Window storage is unavailable.');
   }
   if (hasBrowserWindow) throw new NativeTypeError('Window storage is unavailable.');
-  const desc = objectGetOwnPropertyDescriptor(win, 'localStorage');
-  const store = desc && objectHasOwn(desc, 'value') ? desc.value : undefined;
+  let store: unknown;
+  try {
+    const desc = objectGetOwnPropertyDescriptor(win, 'localStorage');
+    if (desc !== undefined) {
+      if (objectHasOwn(desc, 'value')) store = desc.value;
+      else if (objectHasOwn(desc, 'get') && typeof desc.get === 'function') {
+        store = fnCall(desc.get as (this: object) => unknown, win);
+      }
+    }
+  } catch {
+    throw new NativeTypeError('Window storage is unavailable.');
+  }
   if (typeof store !== 'object' || store === null) throw new NativeTypeError('Window storage is unavailable.');
   return store;
 }

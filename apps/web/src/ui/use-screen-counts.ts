@@ -163,15 +163,18 @@ function uscIsEventPersisted(event: unknown): boolean {
   try { return uscReadChainProp(event, 'persisted') === true; } catch { return false; }
 }
 
+const uscTypeError = TypeError;
+
 function uscBindListener(target: object | null, type: string, listener: (event: Event) => void): void {
   if (!target) return;
   if (uscAddEventListener && (uscHasBrowserWindow || uscIsOnProtoChain(target, uscEventTargetProto))) {
     uscFnCall(uscAddEventListener, target, type, listener);
     return;
   }
-  if (uscHasBrowserWindow) return;
+  if (uscHasBrowserWindow) throw new uscTypeError('EventTarget addEventListener is unavailable.');
   const fn = uscReadChainProp(target, 'addEventListener');
-  if (typeof fn === 'function') uscFnCall(fn as (this: object, ...args: unknown[]) => unknown, target, type, listener);
+  if (typeof fn !== 'function') throw new uscTypeError('EventTarget addEventListener is unavailable.');
+  uscFnCall(fn as (this: object, ...args: unknown[]) => unknown, target, type, listener);
 }
 
 function uscUnbindListener(target: object | null, type: string, listener: (event: Event) => void): void {
