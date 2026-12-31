@@ -35,7 +35,7 @@ const typedArrayTagGet = objectGetOwnPropertyDescriptor(typedArrayPrototype, Sym
 const typedArrayByteLengthGet = objectGetOwnPropertyDescriptor(typedArrayPrototype, 'byteLength')!.get!;
 const typedArrayBufferGet = objectGetOwnPropertyDescriptor(typedArrayPrototype, 'buffer')!.get!;
 const typedArraySet = (typedArrayPrototype as { set: (array: ArrayLike<number>, offset?: number) => void }).set;
-const typedArrayFill = (typedArrayPrototype as { fill: (value: number, start?: number, end?: number) => unknown }).fill;
+const typedArrayAt = (typedArrayPrototype as { at: (index: number) => number | undefined }).at;
 const arrayBufferByteLengthGet = objectGetOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')!.get!;
 const TOO_LARGE = objectFreeze(objectCreate(null));
 
@@ -434,7 +434,6 @@ export function checkFundingWindow(acceptBeforeSeconds: string, escrowExpirySeco
 const arrayBufferDetachedGet = objectGetOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get;
 
 export async function sha256Hex(bytes: Uint8Array<ArrayBuffer>, digest = (data: Uint8Array<ArrayBuffer>) => globalThis.crypto.subtle.digest('SHA-256', data)): Promise<string> {
-  let copy: Uint8Array<ArrayBuffer>;
   try {
     if (typeof bytes !== 'object' || bytes === null || !arrayBufferIsView(bytes) ||
         objectGetPrototypeOf(bytes) !== NativeUint8Array.prototype ||
@@ -444,23 +443,20 @@ export async function sha256Hex(bytes: Uint8Array<ArrayBuffer>, digest = (data: 
     const backing = reflectApply(typedArrayBufferGet, bytes, []) as ArrayBufferLike;
     reflectApply(arrayBufferByteLengthGet, backing, []);
     if (arrayBufferDetachedGet && reflectApply(arrayBufferDetachedGet, backing, []) === true) return fail();
-    const length = reflectApply(typedArrayByteLengthGet, bytes, []) as number;
-    copy = new NativeUint8Array(length);
-    reflectApply(typedArraySet, copy, [bytes]);
+    // Throws TypeError on detached or out-of-bounds shrunk resizable ArrayBuffer views without copying caller-owned bytes.
+    reflectApply(typedArrayAt, bytes, [0]);
   } catch {
     return fail();
   }
+  const buffer = await reflectApply(digest, undefined, [bytes]);
   let view: Uint8Array<ArrayBuffer>;
   try {
-    const buffer = await reflectApply(digest, undefined, [copy]);
     const digestLen = reflectApply(arrayBufferByteLengthGet, buffer, []) as number;
     if (arrayBufferDetachedGet && reflectApply(arrayBufferDetachedGet, buffer, []) === true) return fail();
     if (digestLen !== 32) return fail();
     view = new NativeUint8Array(buffer, 0, 32);
   } catch {
     return fail();
-  } finally {
-    try { reflectApply(typedArrayFill, copy, [0]); } catch { /* copy buffer detached by custom digest */ }
   }
   let out = '';
   for (let i = 0; i < 32; i++) {

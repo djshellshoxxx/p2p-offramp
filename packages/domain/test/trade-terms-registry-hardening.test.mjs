@@ -356,17 +356,30 @@ test('Round 2 hardening: sha256Hex digest/view bounds, globalThis.Number/Symbol 
       const ab = new ArrayBuffer(4); const u8 = new Uint8Array(ab); ab.transfer();
       return sha256Hex(u8);
     });
+    await expectTermsInvalid('oobRabInput', () => {
+      const rab = new ArrayBuffer(16, { maxByteLength: 32 });
+      const u8 = new Uint8Array(rab, 8, 4);
+      rab.resize(4);
+      return sha256Hex(u8);
+    });
     await expectTermsInvalid('sabInput', () => sha256Hex(new Uint8Array(new SharedArrayBuffer(4))));
     class SubU8 extends Uint8Array {}
     await expectTermsInvalid('subInput', () => sha256Hex(new SubU8([1, 2, 3])));
-    // Caller mutation across await must not change hashed snapshot
-    const mutable = new Uint8Array([1, 2, 3, 4]);
-    const expectedHash = await sha256Hex(new Uint8Array([1, 2, 3, 4]));
-    const mutHash = await sha256Hex(mutable, async (copy) => {
-      mutable.fill(9);
-      return globalThis.crypto.subtle.digest('SHA-256', copy);
+    // Direct ownership preserved so callers (e.g. evm-agreement) can zero bytes immediately on abort
+    const owned = new Uint8Array([1, 2, 3, 4]);
+    let sameRef = false;
+    await sha256Hex(owned, async (buf) => {
+      sameRef = buf === owned;
+      return globalThis.crypto.subtle.digest('SHA-256', buf);
     });
-    checks.snapshotStable = mutHash === expectedHash;
+    checks.directOwnership = sameRef;
+    // Provider rejections propagate so callers classify backend outage as UNAVAILABLE rather than INVALID_INPUT
+    try {
+      await sha256Hex(new Uint8Array([1, 2, 3]), async () => { throw new Error('BACKEND_OUTAGE'); });
+      checks.providerErr = 'NO_THROW';
+    } catch (e) {
+      checks.providerErr = TermsError.isTermsError(e) ? 'TERMS:' + e.code : e.message;
+    }
     process.stdout.write(JSON.stringify(checks));
   `);
   assert.deepEqual(shaRes, {
@@ -375,9 +388,11 @@ test('Round 2 hardening: sha256Hex digest/view bounds, globalThis.Number/Symbol 
     longDigest: 'INVALID_INPUT',
     detachedDigest: 'INVALID_INPUT',
     detachedInput: 'INVALID_INPUT',
+    oobRabInput: 'INVALID_INPUT',
     sabInput: 'INVALID_INPUT',
     subInput: 'INVALID_INPUT',
-    snapshotStable: true,
+    directOwnership: true,
+    providerErr: 'BACKEND_OUTAGE',
   });
 
   // HIGH-2 & MEDIUM-2: globalThis.Number and globalThis.Symbol tampering in trade-terms.ts
