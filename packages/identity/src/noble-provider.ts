@@ -16,6 +16,7 @@ const NativeUint8Array = Uint8Array;
 const uint8ArrayPrototype = NativeUint8Array.prototype;
 const uint8ArrayFill = uint8ArrayPrototype.fill;
 const arrayBufferPrototype = ArrayBuffer.prototype;
+const arrayBufferByteLength = objectGetOwnPropertyDescriptor(arrayBufferPrototype, 'byteLength')!.get as (this: ArrayBuffer) => number;
 const typedArrayPrototype = objectGetPrototypeOf(uint8ArrayPrototype) as object;
 const typedArrayByteLength = objectGetOwnPropertyDescriptor(typedArrayPrototype, 'byteLength')!.get as (this: Uint8Array) => number;
 const typedArrayBuffer = objectGetOwnPropertyDescriptor(typedArrayPrototype, 'buffer')!.get as (this: Uint8Array) => ArrayBufferLike;
@@ -45,6 +46,9 @@ function copyStrictBytes32(input: unknown): Uint8Array | null {
     if (reflectApply(typedArrayByteLength, input, []) !== 32) return null;
     const buffer: unknown = reflectApply(typedArrayBuffer, input, []);
     if (typeof buffer !== 'object' || buffer === null || objectGetPrototypeOf(buffer) !== arrayBufferPrototype) return null;
+    // Per ES spec, ArrayBuffer.prototype.byteLength checks IsSharedArrayBuffer(O) and throws TypeError on SharedArrayBuffer regardless of [[Prototype]].
+    const backingByteLength = reflectApply(arrayBufferByteLength, buffer as ArrayBuffer, []);
+    if (typeof backingByteLength !== 'number' || backingByteLength < 32) return null;
     const copy = new NativeUint8Array(32);
     for (let i = 0; i < 32; i++) copy[i] = (input as Uint8Array)[i]!;
     return copy;

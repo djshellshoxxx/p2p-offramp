@@ -14,13 +14,14 @@ export interface IdentityHistoryDependencies {
   readonly records:readonly Readonly<{recordId:string;receivedSequence:number;receivedAt:number}>[];
 }
 
-interface Job { epoch: number; lease: VaultSessionLease; controller: AbortController; signal: AbortSignal; buffers: Set<Uint8Array>; kept: boolean; committed: boolean; revision?: number; reference?: IdentityReference; handle?: HandleState; }
+interface Job { epoch: number; lease: VaultSessionLease; controller: AbortController; signal: AbortSignal; buffers: Set<Uint8Array>; kept: boolean; committed: boolean; revision: number | undefined; reference: IdentityReference | undefined; handle: HandleState | undefined; }
 interface HandleState { handle: IdentityHandle; session: Readonly<VaultSession>; lease: VaultSessionLease; profileId: string; recordId: string; publicKey: string; active: boolean; }
 export interface IdentityServiceOptions { readonly provider?: MessagingIdentityProvider; readonly lifecycle?: boolean; readonly now?: () => number; }
 
 const reflectApply = Reflect.apply;
 const reflectOwnKeys = Reflect.ownKeys;
 const objectCreate = Object.create;
+const objectDefineProperty = Object.defineProperty;
 const objectFreeze = Object.freeze;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const objectGetPrototypeOf = Object.getPrototypeOf;
@@ -36,14 +37,17 @@ const NativeUint8Array = Uint8Array;
 const uint8ArrayPrototype = NativeUint8Array.prototype;
 const uint8ArrayFill = uint8ArrayPrototype.fill;
 const arrayBufferPrototype = ArrayBuffer.prototype;
+const arrayBufferByteLength = objectGetOwnPropertyDescriptor(arrayBufferPrototype, 'byteLength')!.get as (this: ArrayBuffer) => number;
 const typedArrayPrototype = objectGetPrototypeOf(uint8ArrayPrototype) as object;
 const typedArrayByteLength = objectGetOwnPropertyDescriptor(typedArrayPrototype, 'byteLength')!.get as (this: Uint8Array) => number;
 const typedArrayBuffer = objectGetOwnPropertyDescriptor(typedArrayPrototype, 'buffer')!.get as (this: Uint8Array) => ArrayBufferLike;
 const typedArrayTag = objectGetOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get as (this: unknown) => string | undefined;
 const numberIsFinite = Number.isFinite;
+const numberIsSafeInteger = Number.isSafeInteger;
 const MAX_SAFE_INTEGER = Number.MAX_SAFE_INTEGER;
 const IDLE_MS = 5 * 60_000;
 const MAX_IDLE_CLOCK_MS = MAX_SAFE_INTEGER - IDLE_MS;
+const MAX_PROTOTYPE_DEPTH = 32;
 
 const mapGet = NativeMap.prototype.get;
 const mapSet = NativeMap.prototype.set;
@@ -122,14 +126,28 @@ ERROR_MESSAGE_KEYS.CONFLICT = 'identity.error.conflict';
 ERROR_MESSAGE_KEYS.LIMIT_EXCEEDED = 'identity.error.limit_exceeded';
 objectFreeze(ERROR_MESSAGE_KEYS);
 
+/** Define an own indexed array element without invoking Array.prototype / Object.prototype setters. */
+function setIndex<T>(arr: T[], index: number, value: T): void {
+  const desc = objectCreate(null) as PropertyDescriptor;
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  objectDefineProperty(arr, index, desc);
+}
+
 function isIdentityError(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false;
-  let proto: unknown = objectGetPrototypeOf(error);
-  while (proto !== null) {
-    if (proto === identityErrorPrototype) return true;
-    proto = objectGetPrototypeOf(proto);
+  try {
+    if (typeof error !== 'object' || error === null) return false;
+    let proto: unknown = objectGetPrototypeOf(error);
+    for (let depth = 0; depth < MAX_PROTOTYPE_DEPTH && proto !== null; depth++) {
+      if (proto === identityErrorPrototype) return true;
+      proto = objectGetPrototypeOf(proto);
+    }
+    return false;
+  } catch {
+    return false;
   }
-  return false;
 }
 
 function errorCode(error: unknown, fallback: IdentityErrorCode): IdentityErrorCode {
@@ -183,6 +201,9 @@ function copyStrictBytes32(input: unknown): Uint8Array | null {
     if (reflectApply(typedArrayByteLength, input, []) !== 32) return null;
     const buffer: unknown = reflectApply(typedArrayBuffer, input, []);
     if (typeof buffer !== 'object' || buffer === null || objectGetPrototypeOf(buffer) !== arrayBufferPrototype) return null;
+    // Per ES spec, ArrayBuffer.prototype.byteLength checks IsSharedArrayBuffer(O) and throws TypeError on SharedArrayBuffer regardless of [[Prototype]].
+    const backingByteLength = reflectApply(arrayBufferByteLength, buffer as ArrayBuffer, []);
+    if (typeof backingByteLength !== 'number' || backingByteLength < 32) return null;
     const copy = new NativeUint8Array(32);
     for (let i = 0; i < 32; i++) copy[i] = (input as Uint8Array)[i]!;
     return copy;
@@ -193,24 +214,47 @@ function copyStrictBytes32(input: unknown): Uint8Array | null {
 
 function snapshotSetValues<T>(set: Set<T>): T[] {
   const out: T[] = new NativeArray();
+  let count = 0;
   const iter = reflectApply(setValues, set, []);
   while (true) {
     const step = reflectApply(setIteratorNext, iter, []);
     if (step.done) break;
-    out[out.length] = step.value as T;
+    setIndex(out, count++, step.value as T);
   }
   return out;
 }
 
 function snapshotMapValues<T>(map: Map<unknown, T>): T[] {
   const out: T[] = new NativeArray();
+  let count = 0;
   const iter = reflectApply(mapValues, map, []);
   while (true) {
     const step = reflectApply(mapIteratorNext, iter, []);
     if (step.done) break;
-    out[out.length] = step.value as T;
+    setIndex(out, count++, step.value as T);
   }
   return out;
+}
+
+function readOwnOption(options: object, key: string): unknown {
+  let desc: PropertyDescriptor | undefined;
+  try { desc = objectGetOwnPropertyDescriptor(options, key); } catch { throw new IdentityError('INVALID_IDENTITY'); }
+  if (desc === undefined) return undefined;
+  if (!objectHasOwn(desc, 'value')) throw new IdentityError('INVALID_IDENTITY');
+  return desc.value;
+}
+
+function readOwnData(input: object, key: string): unknown {
+  const desc = objectGetOwnPropertyDescriptor(input, key);
+  if (!desc || !objectHasOwn(desc, 'value')) throw new IdentityError();
+  return desc.value;
+}
+
+function validRevision(value: unknown): number {
+  if (typeof value !== 'number' || !numberIsSafeInteger(value) || value < 0) {
+    throw new IdentityError('STORAGE_UNAVAILABLE');
+  }
+  return value;
 }
 
 function failure(code: IdentityErrorCode): IdentityResult<never> {
@@ -219,10 +263,21 @@ function failure(code: IdentityErrorCode): IdentityResult<never> {
 
 function fromVault<T>(result: Result<T>): T {
   if (typeof result !== 'object' || result === null) throw new IdentityError('STORAGE_UNAVAILABLE');
-  if (result.ok === true) return result.value;
-  if (result.ok !== false) throw new IdentityError('STORAGE_UNAVAILABLE');
-  const err = result.error;
-  const code: unknown = typeof err === 'object' && err !== null ? err.code : undefined;
+  const okDesc = objectGetOwnPropertyDescriptor(result, 'ok');
+  const ok: unknown = okDesc && objectHasOwn(okDesc, 'value') ? okDesc.value : undefined;
+  if (ok === true) {
+    const valDesc = objectGetOwnPropertyDescriptor(result, 'value');
+    if (!valDesc || !objectHasOwn(valDesc, 'value')) throw new IdentityError('STORAGE_UNAVAILABLE');
+    return valDesc.value as T;
+  }
+  if (ok !== false) throw new IdentityError('STORAGE_UNAVAILABLE');
+  const errDesc = objectGetOwnPropertyDescriptor(result, 'error');
+  const err: unknown = errDesc && objectHasOwn(errDesc, 'value') ? errDesc.value : undefined;
+  let code: unknown;
+  if (typeof err === 'object' && err !== null) {
+    const codeDesc = objectGetOwnPropertyDescriptor(err, 'code');
+    code = codeDesc && objectHasOwn(codeDesc, 'value') ? codeDesc.value : undefined;
+  }
   throw new IdentityError(
     code === 'LOCKED' || code === 'CANCELLED' || code === 'CONFLICT' || code === 'LIMIT_EXCEEDED' ? code
       : code === 'INVALID_INPUT' || code === 'NOT_FOUND' ? 'INVALID_IDENTITY'
@@ -231,12 +286,22 @@ function fromVault<T>(result: Result<T>): T {
 }
 
 function validateVaultIdentityRecord(record: unknown): { readonly id: string; readonly payload: string } {
-  if (typeof record !== 'object' || record === null) throw new IdentityError();
-  const rec = record as Record<string, unknown>;
-  if (typeof rec.id !== 'string' || rec.kind !== 'identity' || rec.schemaVersion !== 1 || typeof rec.payload !== 'string') {
+  try {
+    if (typeof record !== 'object' || record === null || arrayIsArray(record)) throw new IdentityError();
+    const proto: unknown = objectGetPrototypeOf(record);
+    if (proto !== objectPrototype && proto !== null) throw new IdentityError();
+    const id = readOwnData(record, 'id');
+    const kind = readOwnData(record, 'kind');
+    const schemaVersion = readOwnData(record, 'schemaVersion');
+    const payload = readOwnData(record, 'payload');
+    if (typeof id !== 'string' || kind !== 'identity' || schemaVersion !== 1 || typeof payload !== 'string') {
+      throw new IdentityError();
+    }
+    return objectFreeze({ id, payload });
+  } catch (error) {
+    if (isIdentityError(error)) throw error;
     throw new IdentityError();
   }
-  return { id: rec.id, payload: rec.payload };
 }
 
 function snapshotHistoryContext(context: unknown): { readonly binding: TradeBinding; readonly participants: readonly [string, string] } {
@@ -283,45 +348,51 @@ export class MessagingIdentityService {
   #lastTime = -Infinity;
   #checkingIdle = false;
   #idleTimer: ReturnType<typeof setTimeout> | undefined;
-  constructor(vault: IdentityVault, options: IdentityServiceOptions = {}) {
-    if (options !== undefined && (typeof options !== 'object' || options === null)) {
-      throw new IdentityError('INVALID_IDENTITY');
+  constructor(vault: IdentityVault, options?: IdentityServiceOptions) {
+    let provider: MessagingIdentityProvider | undefined;
+    let lifecycleOption: unknown;
+    let nowOption: unknown;
+    if (options !== undefined) {
+      if (typeof options !== 'object' || options === null || arrayIsArray(options)) {
+        throw new IdentityError('INVALID_IDENTITY');
+      }
+      provider = readOwnOption(options, 'provider') as MessagingIdentityProvider | undefined;
+      lifecycleOption = readOwnOption(options, 'lifecycle');
+      nowOption = readOwnOption(options, 'now');
     }
-    const provider = options?.provider;
-    const lifecycleOption = options?.lifecycle;
-    const nowOption = options?.now;
     if (nowOption !== undefined && typeof nowOption !== 'function') {
       throw new IdentityError('INVALID_IDENTITY');
     }
-    this.#vault = vault; this.#provider = provider; this.#now = nowOption ?? (() => performance.now());
-    const win = lifecycleOption !== false && typeof window !== 'undefined' ? window : undefined;
-    const doc = lifecycleOption !== false && typeof document !== 'undefined' ? document : undefined;
+    this.#vault = vault; this.#provider = provider; this.#now = (nowOption as (() => number) | undefined) ?? (() => performance.now());
+    const win = lifecycleOption !== false && typeof window === 'object' && window !== null ? window : undefined;
+    const doc = lifecycleOption !== false && typeof document === 'object' && document !== null ? document : undefined;
     this.#lifecycle = win !== undefined && doc !== undefined;
     if (this.#lifecycle && win && doc) {
       const cleanups: (() => void)[] = new NativeArray();
+      let cleanupsLen = 0;
       const bind = (target: EventTarget, type: string, listener: EventListener, opts?: AddEventListenerOptions): void => {
         const add = target.addEventListener;
         const remove = target.removeEventListener;
         if (typeof add !== 'function' || typeof remove !== 'function') throw new IdentityError('UNSUPPORTED_PROVIDER');
         if (opts !== undefined) reflectApply(add, target, [type, listener, opts]);
         else reflectApply(add, target, [type, listener]);
-        cleanups[cleanups.length] = () => {
+        setIndex(cleanups, cleanupsLen++, () => {
           try {
             if (opts !== undefined) reflectApply(remove, target, [type, listener, opts]);
             else reflectApply(remove, target, [type, listener]);
           } catch { /* listener removal failure cannot block disposal */ }
-        };
+        });
       };
       try {
         bind(win, 'pagehide', this.#pagehide);
         bind(doc, 'keydown', this.#activity, CAPTURE_OPTIONS);
         bind(doc, 'pointerdown', this.#activity, CAPTURE_OPTIONS);
       } catch (error) {
-        for (let i = cleanups.length - 1; i >= 0; i--) cleanups[i]!();
+        for (let i = cleanupsLen - 1; i >= 0; i--) cleanups[i]!();
         throw error;
       }
       this.#detachLifecycle = () => {
-        for (let i = cleanups.length - 1; i >= 0; i--) cleanups[i]!();
+        for (let i = cleanupsLen - 1; i >= 0; i--) cleanups[i]!();
       };
     }
   }
@@ -348,18 +419,32 @@ export class MessagingIdentityService {
   #resetIdle(trustedActivity = false): void {
     if (!this.#lifecycle || !this.#idleCurrent()) return;
     if (this.#handleCount() === 0) {
-      if (this.#idleTimer !== undefined) {
-        try { clearTimeout(this.#idleTimer); } catch { /* ignore */ }
+      const timer = this.#idleTimer;
+      this.#idleTimer = undefined;
+      this.#deadline = undefined;
+      if (timer !== undefined) {
+        try { clearTimeout(timer); } catch { /* ignore */ }
       }
-      this.#idleTimer = undefined; this.#deadline = undefined; return;
+      return;
     }
     if (this.#idleTimer !== undefined && !trustedActivity) return;
-    if (this.#idleTimer !== undefined) {
-      try { clearTimeout(this.#idleTimer); } catch { /* ignore */ }
+    const previousTimer = this.#idleTimer;
+    this.#idleTimer = undefined;
+    if (previousTimer !== undefined) {
+      try { clearTimeout(previousTimer); } catch { /* ignore */ }
     }
     // #idleCurrent checked the monotonic clock before activity can renew authority.
-    this.#deadline = this.#lastTime + IDLE_MS;
-    this.#idleTimer = setTimeout(() => { this.#idleTimer = undefined; this.lockAll(); }, IDLE_MS);
+    const nextDeadline = this.#lastTime + IDLE_MS;
+    let nextTimer: ReturnType<typeof setTimeout>;
+    try {
+      nextTimer = setTimeout(() => { this.#idleTimer = undefined; this.lockAll(); }, IDLE_MS);
+    } catch {
+      this.#deadline = undefined;
+      this.lockAll();
+      return;
+    }
+    this.#deadline = nextDeadline;
+    this.#idleTimer = nextTimer;
   }
   #wipe(job: Job): void {
     const buffers = snapshotSetValues(job.buffers);
@@ -433,13 +518,24 @@ export class MessagingIdentityService {
       const internalSignal = controllerSignal(controller);
       const lease = fromVault(this.#vault.captureSession(session, () => {
         if (job) this.#wipe(job);
-        safeAbort(controller);
         if (job?.handle) this.#revoke(job.handle);
+        safeAbort(controller);
       }));
       if (typeof lease !== 'object' || lease === null || typeof lease.current !== 'function' || typeof lease.dispose !== 'function') {
         throw new IdentityError('STORAGE_UNAVAILABLE');
       }
-      job = { epoch: this.#epoch, lease, controller, signal: internalSignal, buffers: new NativeSet(), kept: false, committed: false };
+      const nextJob = objectCreate(null) as Job;
+      nextJob.epoch = this.#epoch;
+      nextJob.lease = lease;
+      nextJob.controller = controller;
+      nextJob.signal = internalSignal;
+      nextJob.buffers = new NativeSet();
+      nextJob.kept = false;
+      nextJob.committed = false;
+      nextJob.revision = undefined;
+      nextJob.reference = undefined;
+      nextJob.handle = undefined;
+      job = nextJob;
       const abort = (): void => { if (job) this.#wipe(job); safeAbort(controller); };
       remove = () => { try { if (signal !== undefined) reflectApply(removeSignalListener, signal, ['abort', abort]); } catch { /* Cleanup cannot expose caller exceptions. */ } };
       if (signal !== undefined) reflectApply(addSignalListener, signal, ['abort', abort, ONCE_OPTIONS]);
@@ -479,10 +575,12 @@ export class MessagingIdentityService {
   async #synchronize(job: Job): Promise<Readonly<VaultSession>> {
     const session = this.#guard(job);
     fromVault(await this.#vault.commit(session.sessionId, session.revision, [], job.signal));
-    const current = this.#guard(job); if (current.revision !== session.revision) throw new IdentityError('CONFLICT');
+    const current = this.#guard(job);
+    const rev = validRevision(current.revision);
+    if (rev !== session.revision) throw new IdentityError('CONFLICT');
     // Bind all subsequent reads, derivation awaits and output publication to this
     // authenticated snapshot. A newer live session revision is not authority for it.
-    job.revision = current.revision; return current;
+    job.revision = rev; return current;
   }
   async #load(job: Job, recordId: string): Promise<PrivateIdentityRecordV1> {
     const session = await this.#synchronize(job);
@@ -502,7 +600,14 @@ export class MessagingIdentityService {
     for (let i = 0; i < existing.length; i++) {
       if (existing[i]!.profileId === session.profileId) this.#revoke(existing[i]!);
     }
-    const state: HandleState = { handle, session, lease: job.lease, profileId: session.profileId, recordId, publicKey, active: true };
+    const state = objectCreate(null) as HandleState;
+    state.handle = handle;
+    state.session = session;
+    state.lease = job.lease;
+    state.profileId = session.profileId;
+    state.recordId = recordId;
+    state.publicKey = publicKey;
+    state.active = true;
     reflectApply(mapSet, this.#handles, [handle, state]);
     job.handle = state; job.kept = true; this.#resetIdle(); return handle;
   }
@@ -510,7 +615,8 @@ export class MessagingIdentityService {
     if (!this.#idleCurrent()) throw new IdentityError('LOCKED');
     parseIdentityHandle(handle);
     const state = reflectApply(mapGet, this.#handles, [handle]) as HandleState | undefined;
-    if (this.#disposed || !state?.active || state.lease.current() === null) throw new IdentityError('LOCKED');
+    const current = state?.active ? state.lease.current() : null;
+    if (this.#disposed || !state?.active || typeof current !== 'object' || current === null) throw new IdentityError('LOCKED');
     return state;
   }
   async create(session: VaultSession, signal?: AbortSignal): Promise<IdentityResult<CreatedIdentity>> {
@@ -520,8 +626,9 @@ export class MessagingIdentityService {
       if (this.#guard(job).revision !== current.revision) throw new IdentityError('CONFLICT');
       if (!arrayIsArray(records)) throw new IdentityError();
       for (let i = 0; i < records.length; i++) {
-        if (!objectHasOwn(records, i)) throw new IdentityError();
-        const validated = validateVaultIdentityRecord(records[i]);
+        const elemDesc = objectGetOwnPropertyDescriptor(records, i);
+        if (!elemDesc || !objectHasOwn(elemDesc, 'value')) throw new IdentityError();
+        const validated = validateVaultIdentityRecord(elemDesc.value);
         const parsed = decodeIdentityPayload(validated.payload);
         if (parsed.profileId !== current.profileId || parsed.identityRecordId !== validated.id) throw new IdentityError();
         if (parsed.state === 'active') throw new IdentityError('CONFLICT');
@@ -532,25 +639,38 @@ export class MessagingIdentityService {
       try {
         if (typeof pair !== 'object' || pair === null) throw new IdentityError();
         rawSecret = pair.secretKey;
+        if (isUint8ArrayLike(rawSecret)) reflectApply(setAdd, job.buffers, [rawSecret]);
         rawPublic = pair.publicKey;
       } catch (error) {
+        safeZero(rawSecret);
         if (isIdentityError(error)) throw error;
         throw new IdentityError();
       }
-      if (isUint8ArrayLike(rawSecret)) reflectApply(setAdd, job.buffers, [rawSecret]);
       this.#guard(job);
+      if (typeof rawPublic !== 'string') throw new IdentityError();
       const secretCopy = copyStrictBytes32(rawSecret);
-      if (!secretCopy || typeof rawPublic !== 'string') throw new IdentityError();
+      if (!secretCopy) throw new IdentityError();
       reflectApply(setAdd, job.buffers, [secretCopy]);
-      const publicKey = identityPublicKey(await provider.publicKey(secretCopy)); this.#guard(job);
+      const deriveCopy = copyStrictBytes32(secretCopy);
+      if (!deriveCopy) throw new IdentityError();
+      reflectApply(setAdd, job.buffers, [deriveCopy]);
+      let publicKey: string;
+      try {
+        publicKey = identityPublicKey(await provider.publicKey(deriveCopy));
+      } finally {
+        safeZero(deriveCopy);
+        reflectApply(setDelete, job.buffers, [deriveCopy]);
+      }
+      this.#guard(job);
       if (publicKey !== rawPublic) throw new IdentityError();
       const recordId = this.#recordId();
       const collision = fromVault(await this.#vault.read(current.sessionId, recordId)); this.#guard(job);
       if (collision !== null || this.#guard(job).revision !== current.revision) throw new IdentityError('CONFLICT');
       const payload = encodeIdentityPayload({ format: 'p2p-offramp-messaging-identity', version: 1, profileId: current.profileId, identityRecordId: recordId, purpose: 'messaging', providerId: IDENTITY_PROVIDER_ID, publicKey, secretKey: encodeBase64url(secretCopy), state: 'active' });
       if (this.#guard(job).revision !== current.revision) throw new IdentityError('CONFLICT');
-      const revision = fromVault(await this.#vault.commit(current.sessionId, current.revision, [{ op: 'put', record: { id: recordId, kind: 'identity', schemaVersion: 1, payload } }], job.signal));
-      job.committed = true; job.revision = revision; job.reference = objectFreeze({ profileId: current.profileId, identityRecordId: recordId });
+      const rawRevision = fromVault(await this.#vault.commit(current.sessionId, current.revision, [{ op: 'put', record: { id: recordId, kind: 'identity', schemaVersion: 1, payload } }], job.signal));
+      job.committed = true; job.reference = objectFreeze({ profileId: current.profileId, identityRecordId: recordId });
+      job.revision = validRevision(rawRevision);
       this.#guard(job);
       return objectFreeze({ profileId: current.profileId, identityRecordId: recordId, state: 'unlocked' as const, handle: this.#select(job, recordId, publicKey) });
     }, job => {
@@ -587,8 +707,9 @@ export class MessagingIdentityService {
       const records = fromVault(await this.#vault.list(current.sessionId, 'identity')); this.#guard(job);
       if (!arrayIsArray(records)) throw new IdentityError();
       for (let i = 0; i < records.length; i++) {
-        if (!objectHasOwn(records, i)) throw new IdentityError();
-        const other = validateVaultIdentityRecord(records[i]);
+        const elemDesc = objectGetOwnPropertyDescriptor(records, i);
+        if (!elemDesc || !objectHasOwn(elemDesc, 'value')) throw new IdentityError();
+        const other = validateVaultIdentityRecord(elemDesc.value);
         const parsed = decodeIdentityPayload(other.payload);
         if (parsed.identityRecordId !== other.id) throw new IdentityError();
         if (other.id !== recordId && identity.state === 'active' && parsed.state === 'active') throw new IdentityError('CONFLICT');
@@ -598,8 +719,8 @@ export class MessagingIdentityService {
       if (publicKey !== identity.publicKey) throw new IdentityError();
       const replacement: PrivateRecordV1 = { id: recordId, kind: 'identity', schemaVersion: 1, payload: encodeIdentityPayload({ ...identity, profileId: current.profileId }) };
       job.reference = objectFreeze({ profileId: current.profileId, identityRecordId: recordId });
-      const revision = fromVault(await this.#vault.commit(current.sessionId, current.revision, [{ op: 'put', record: replacement }], job.signal));
-      job.committed = true; job.revision = revision;
+      const rawRevision = fromVault(await this.#vault.commit(current.sessionId, current.revision, [{ op: 'put', record: replacement }], job.signal));
+      job.committed = true; job.revision = validRevision(rawRevision);
       this.#guard(job);
       return job.reference;
     }, job => job.reference!);
@@ -622,10 +743,11 @@ export class MessagingIdentityService {
         if(!history.ok)throw new IdentityError(history.error.code==='LOCKED'||history.error.code==='CANCELLED'||history.error.code==='CONFLICT'||history.error.code==='LIMIT_EXCEEDED'?history.error.code:'INVALID_IDENTITY');
         const current=this.#guard(job);
         const messages=history.value.messages;
+        if(!arrayIsArray(messages))throw new IdentityError();
         const records=new NativeArray<{readonly recordId:string;readonly receivedSequence:number;readonly receivedAt:number}>(messages.length);
         for(let i=0;i<messages.length;i++){
           const message=messages[i]!;
-          records[i]=objectFreeze({recordId:message.recordId,receivedSequence:message.receivedSequence,receivedAt:message.receivedAt});
+          setIndex(records,i,objectFreeze({recordId:message.recordId,receivedSequence:message.receivedSequence,receivedAt:message.receivedAt}));
         }
         return objectFreeze({profileId:current.profileId,revision:current.revision,conversationId:opened.value.conversationId,binding:snapshot.binding,selfPublicKey:publicKey,records:objectFreeze(records)});
       }finally{
@@ -659,32 +781,35 @@ export class MessagingIdentityService {
       if (record.state !== 'active' || record.publicKey !== state.publicKey) throw new IdentityError();
       const current = this.#guard(job);
       const replacement: PrivateRecordV1 = { id: state.recordId, kind: 'identity', schemaVersion: 1, payload: encodeIdentityPayload({ ...record, state: 'retired' }) };
-      const revision = fromVault(await this.#vault.commit(current.sessionId, current.revision, [{ op: 'put', record: replacement }], job.signal));
-      job.committed = true; job.revision = revision;
+      const rawRevision = fromVault(await this.#vault.commit(current.sessionId, current.revision, [{ op: 'put', record: replacement }], job.signal));
+      job.committed = true;
       revokeRetired();
+      job.revision = validRevision(rawRevision);
     }, () => { revokeRetired(); return undefined; });
   }
   lockAll(): void {
     this.#epoch++;
     const jobs = snapshotSetValues(this.#jobs);
-    for (let i = 0; i < jobs.length; i++) {
-      const job = jobs[i]!;
-      this.#wipe(job);
-      safeAbort(job.controller);
-      this.#disposeLease(job.lease);
-    }
+    // Phase 1: wipe all in-flight secret buffers before any external callback or abort listener runs.
+    for (let i = 0; i < jobs.length; i++) this.#wipe(jobs[i]!);
+    // Phase 2: revoke all handles and dispose all job leases before dispatching abort events.
     const handles = snapshotMapValues(this.#handles);
     for (let i = 0; i < handles.length; i++) this.#revoke(handles[i]!);
+    for (let i = 0; i < jobs.length; i++) this.#disposeLease(jobs[i]!.lease);
+    // Phase 3: dispatch abort only after all secrets are wiped and handles revoked.
+    for (let i = 0; i < jobs.length; i++) safeAbort(jobs[i]!.controller);
+    // Phase 4: clear idle timer / deadline.
     try { this.#resetIdle(); } catch { /* ignore clock/timer errors on lock */ }
   }
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
     this.lockAll();
-    if (this.#idleTimer !== undefined) {
-      try { clearTimeout(this.#idleTimer); } catch { /* ignore */ }
-      this.#idleTimer = undefined;
-      this.#deadline = undefined;
+    const timer = this.#idleTimer;
+    this.#idleTimer = undefined;
+    this.#deadline = undefined;
+    if (timer !== undefined) {
+      try { clearTimeout(timer); } catch { /* ignore */ }
     }
     const detach = this.#detachLifecycle;
     this.#detachLifecycle = undefined;

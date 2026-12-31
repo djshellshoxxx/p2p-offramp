@@ -41,7 +41,7 @@ function runSubprocess(script) {
   });
 }
 
-test('noble-provider rejects SharedArrayBuffer, Uint8Array subclasses, Buffer, detached buffers, and returns frozen pairs; resists prototype tampering', async () => {
+test('noble-provider rejects SharedArrayBuffer (including prototype-spoofed SAB), Uint8Array subclasses, Buffer, detached buffers, returns frozen pairs, and resists prototype tampering', async () => {
   const provider = createLocalNobleIdentityProvider();
   const validPair = await provider.generate();
   assert.equal(Object.isFrozen(validPair), true, 'generated pair must be frozen');
@@ -50,11 +50,17 @@ test('noble-provider rejects SharedArrayBuffer, Uint8Array subclasses, Buffer, d
   const expectedPub = validPair.publicKey;
   assert.equal(await provider.publicKey(validPair.secretKey), expectedPub);
 
-  // SharedArrayBuffer-backed Uint8Array must be rejected
+  // SharedArrayBuffer-backed Uint8Array (both normal and Object.setPrototypeOf(sab, ArrayBuffer.prototype) — H3) must be rejected
   const sab = new SharedArrayBuffer(32);
   const sabView = new Uint8Array(sab);
   sabView.set(validPair.secretKey);
   await assert.rejects(() => provider.publicKey(sabView), err => err instanceof IdentityError && err.code === 'INVALID_IDENTITY');
+
+  const spoofedSab = new SharedArrayBuffer(32);
+  Object.setPrototypeOf(spoofedSab, ArrayBuffer.prototype);
+  const spoofedSabView = new Uint8Array(spoofedSab);
+  spoofedSabView.set(validPair.secretKey);
+  await assert.rejects(() => provider.publicKey(spoofedSabView), err => err instanceof IdentityError && err.code === 'INVALID_IDENTITY');
 
   // Uint8Array subclass and Node Buffer must be rejected
   class EvilBytes extends Uint8Array {}
@@ -71,16 +77,17 @@ test('noble-provider rejects SharedArrayBuffer, Uint8Array subclasses, Buffer, d
   structuredClone(ab, { transfer: [ab] });
   await assert.rejects(() => provider.publicKey(detached), err => err instanceof IdentityError && err.code === 'INVALID_IDENTITY');
 
-  // Other TypedArrays and plain objects must be rejected
+  // Other TypedArrays and null must be rejected
   await assert.rejects(() => provider.publicKey(new Int8Array(32).fill(1)), err => err instanceof IdentityError && err.code === 'INVALID_IDENTITY');
   await assert.rejects(() => provider.publicKey(null), err => err instanceof IdentityError && err.code === 'INVALID_IDENTITY');
 
   validPair.secretKey.fill(0);
   sabView.fill(0);
+  spoofedSabView.fill(0);
   sub.fill(0);
   buf.fill(0);
 
-  // Subprocess: hex encoding and validation must resist Array.from/join/toString/padStart/Symbol.hasInstance/iterator tampering
+  // Subprocess: hex encoding and validation must resist Array.from, Array.prototype.join, Number.prototype.toString, and Uint8Array[Symbol.iterator] tampering
   runSubprocess(`
     import assert from 'node:assert/strict';
     import { createLocalNobleIdentityProvider } from ${JSON.stringify(NOBLE_URL)};
@@ -116,7 +123,7 @@ test('noble-provider rejects SharedArrayBuffer, Uint8Array subclasses, Buffer, d
   `);
 });
 
-test('MessagingIdentityService create() snapshots pair.secretKey/publicKey once and prevents TOCTOU key swap, SharedArrayBuffer, or null pair', async () => {
+test('MessagingIdentityService create() snapshots pair once, isolates deriveCopy from provider mutation (M2), wipes secrets on pair.publicKey failure (H2), and rejects spoofed SAB/null pairs (H3)', async () => {
   const store = new MemStore();
   const vault = new EncryptedVaultService(store, crypto, { lifecycle: false });
   const session = (await vault.create(PASS)).value;
@@ -144,39 +151,36 @@ test('MessagingIdentityService create() snapshots pair.secretKey/publicKey once 
     const svc1 = new MessagingIdentityService(vault, { provider: hostileGetterProvider, lifecycle: false });
     try {
       const res = await svc1.create(session);
-      // Either strictly rejects getter or reads exactly once (never reads keyB) and persists keyA matching pubA!
-      if (res.ok) {
-        assert.equal(reads, 1, 'pair.secretKey must be read at most once');
-        const unlockedPub = await svc1.publicIdentity(res.value.handle);
-        assert.equal(unlockedPub.ok, true);
-        assert.equal(unlockedPub.value, pubA);
-        assert.equal(keyA.secretKey.every(b => b === 0), true, 'keyA must be wiped');
-        // Must also be unlockable with matching keyA (not swapped keyB)
-        svc1.lockAll();
-        const re = await svc1.unlock(session, res.value.identityRecordId);
-        assert.equal(re.ok, true, 'persisted secret must match publicKey (keyA, not keyB)');
-      } else {
-        assert.equal(res.error.code, 'INVALID_IDENTITY');
-      }
+      assert.equal(res.ok, true);
+      assert.equal(reads, 1, 'pair.secretKey must be read at most once');
+      const unlockedPub = await svc1.publicIdentity(res.value.handle);
+      assert.equal(unlockedPub.ok, true);
+      assert.equal(unlockedPub.value, pubA);
+      assert.equal(keyA.secretKey.every(b => b === 0), true, 'keyA must be wiped');
+      svc1.lockAll();
+      const re = await svc1.unlock(session, res.value.identityRecordId);
+      assert.equal(re.ok, true, 'persisted secret must match publicKey (keyA, not keyB)');
     } finally {
       svc1.dispose();
       keyA.secretKey.fill(0);
       keyB.secretKey.fill(0);
     }
 
-    // 2. Provider mutating its own pair.secretKey during provider.publicKey() must NOT corrupt persisted secret
+    // 2. Provider mutating BOTH pair.secretKey AND its own `secret` argument inside publicKey(secret) must NOT corrupt persisted secret (M2)
     const store2 = new MemStore();
     const vault2 = new EncryptedVaultService(store2, crypto, { lifecycle: false });
     const session2 = (await vault2.create(PASS)).value;
     const pair2 = schnorr.keygen();
     const pub2 = Buffer.from(pair2.publicKey).toString('hex');
+    let argSeen;
     const mutatingProvider = {
       id: IDENTITY_PROVIDER_ID,
       async generate() { return { secretKey: pair2.secretKey, publicKey: pub2 }; },
       async publicKey(secret) {
+        argSeen = secret;
         const derived = await real.publicKey(secret);
-        // Hostile provider mutates its own pair2.secretKey after deriving publicKey!
         pair2.secretKey.fill(0x55);
+        secret.fill(0x42);
         return derived;
       },
     };
@@ -185,18 +189,64 @@ test('MessagingIdentityService create() snapshots pair.secretKey/publicKey once 
       const created = await svc2.create(session2);
       assert.equal(created.ok, true);
       assert.equal(pair2.secretKey.every(b => b === 0), true, 'provider secretKey must be wiped');
+      assert.equal(argSeen.every(b => b === 0), true, 'deriveCopy passed to provider.publicKey must be wiped');
       svc2.lockAll();
-      // Unlocking derives publicKey from persisted secret and verifies it matches pub2
       const unlocked = await svc2.unlock(session2, created.value.identityRecordId);
-      assert.equal(unlocked.ok, true, 'persisted secret must not be corrupted by provider mutating pair.secretKey');
+      assert.equal(unlocked.ok, true, 'persisted secret must not be corrupted by provider mutating secret argument');
     } finally {
       svc2.dispose();
       vault2.dispose();
       pair2.secretKey.fill(0);
     }
 
-    // 3. null pair and SharedArrayBuffer secretKey reject cleanly with INVALID_IDENTITY (never STORAGE_UNAVAILABLE)
-    for (const badGen of [
+    // 3. H2: pair.publicKey throwing getter AND non-string pair.publicKey MUST wipe rawSecret and leave zero unwiped copies
+    {
+      const storeH2 = new MemStore();
+      const vaultH2 = new EncryptedVaultService(storeH2, crypto, { lifecycle: false });
+      const sessionH2 = (await vaultH2.create(PASS)).value;
+      const kpThrow = schnorr.keygen();
+      const kpBadPub = schnorr.keygen();
+      const svcH2a = new MessagingIdentityService(vaultH2, {
+        provider: {
+          id: IDENTITY_PROVIDER_ID,
+          async generate() {
+            return { secretKey: kpThrow.secretKey, get publicKey() { throw new Error('boom'); } };
+          },
+          publicKey: s => real.publicKey(s),
+        },
+        lifecycle: false,
+      });
+      const svcH2b = new MessagingIdentityService(vaultH2, {
+        provider: {
+          id: IDENTITY_PROVIDER_ID,
+          async generate() {
+            return { secretKey: kpBadPub.secretKey, publicKey: 12345 };
+          },
+          publicKey: s => real.publicKey(s),
+        },
+        lifecycle: false,
+      });
+      try {
+        const ra = await svcH2a.create(sessionH2);
+        assert.equal(ra.ok, false);
+        assert.equal(ra.error.code, 'INVALID_IDENTITY');
+        assert.equal(kpThrow.secretKey.every(b => b === 0), true, 'rawSecret must be wiped when pair.publicKey throws');
+
+        const rb = await svcH2b.create(sessionH2);
+        assert.equal(rb.ok, false);
+        assert.equal(rb.error.code, 'INVALID_IDENTITY');
+        assert.equal(kpBadPub.secretKey.every(b => b === 0), true, 'rawSecret must be wiped when pair.publicKey is non-string');
+      } finally {
+        svcH2a.dispose();
+        svcH2b.dispose();
+        vaultH2.dispose();
+        kpThrow.secretKey.fill(0);
+        kpBadPub.secretKey.fill(0);
+      }
+    }
+
+    // 4. H3 + H4: null pair, SAB, prototype-spoofed SAB, and throwing-getPrototypeOf Proxy in pair reject with INVALID_IDENTITY
+    const badGenerators = [
       async () => null,
       async () => {
         const p = schnorr.keygen();
@@ -206,7 +256,21 @@ test('MessagingIdentityService create() snapshots pair.secretKey/publicKey once 
         p.secretKey.fill(0);
         return { secretKey: view, publicKey: Buffer.from(p.publicKey).toString('hex') };
       },
-    ]) {
+      async () => {
+        const p = schnorr.keygen();
+        const sab = new SharedArrayBuffer(32);
+        Object.setPrototypeOf(sab, ArrayBuffer.prototype);
+        const view = new Uint8Array(sab);
+        view.set(p.secretKey);
+        p.secretKey.fill(0);
+        return { secretKey: view, publicKey: Buffer.from(p.publicKey).toString('hex') };
+      },
+      async () => ({
+        get secretKey() { throw new Proxy({}, { getPrototypeOf() { throw new Error('SECRET_PROTO'); } }); },
+        publicKey: 'aa'.repeat(32),
+      }),
+    ];
+    for (const badGen of badGenerators) {
       const store3 = new MemStore();
       const vault3 = new EncryptedVaultService(store3, crypto, { lifecycle: false });
       const session3 = (await vault3.create(PASS)).value;
@@ -228,33 +292,62 @@ test('MessagingIdentityService create() snapshots pair.secretKey/publicKey once 
   }
 });
 
-test('lockAll() and dispose() survive throwing abort listeners, wipe secrets before firing abort, and revoke remaining handles', async () => {
+test('lockAll() and dispose() execute 4-phase cleanup: wipe ALL concurrent jobs and revoke handles BEFORE dispatching abort listeners (M5, M6)', async () => {
   const store = new MemStore();
   const vault = new EncryptedVaultService(store, crypto, { lifecycle: false });
   const s1 = (await vault.create(PASS)).value;
   const s2 = (await vault.create(PASS)).value;
+  const s3 = (await vault.create(PASS)).value;
   const real = createLocalNobleIdentityProvider();
 
-  let releaseCommit;
-  let commitEntered;
-  const commitStarted = new Promise(r => { commitEntered = r; });
-  let seenSecret;
-  let secretWasZeroWhenAbortFired = false;
+  let release1;
+  let release2;
+  let entered1;
+  let entered2;
+  const started1 = new Promise(r => { entered1 = r; });
+  const started2 = new Promise(r => { entered2 = r; });
+  const secretsByProfile = new Map();
+  let observedInAbort = null;
+  let handle3;
 
   const origCommit = vault.commit.bind(vault);
   let interceptCommit = false;
+  let lease3Disposed = false;
   const wrappedVault = new Proxy(vault, {
     get(target, key) {
+      if (key === 'captureSession') {
+        return (sess, onInvalidate) => {
+          const r = target.captureSession(sess, onInvalidate);
+          if (!r.ok || sess.profileId !== s3.profileId) return r;
+          const realLease = r.value;
+          return {
+            ok: true,
+            value: {
+              current: () => realLease.current(),
+              dispose() { lease3Disposed = true; realLease.dispose(); },
+            },
+          };
+        };
+      }
       if (key === 'commit') {
         return async (sid, rev, ops, signal) => {
           if (interceptCommit && ops.length > 0) {
-            signal.addEventListener('abort', () => {
-              secretWasZeroWhenAbortFired = seenSecret.every(b => b === 0);
-              // Re-entrant lockAll() during abort dispatch must not disrupt wipe or handle revocation.
-              svc.lockAll();
-            });
-            commitEntered();
-            await new Promise(r => { releaseCommit = r; });
+            const isFirst = sid === s1.sessionId;
+            if (isFirst) {
+              signal.addEventListener('abort', () => {
+                // Do NOT call svc.lockAll() re-entrantly: directly observe whether phase 1 & phase 2 already finished!
+                observedInAbort = {
+                  secret1Zero: secretsByProfile.get(s1.profileId).every(b => b === 0),
+                  secret2Zero: secretsByProfile.get(s2.profileId).every(b => b === 0),
+                  lease3AlreadyDisposed: lease3Disposed,
+                };
+              });
+              entered1();
+              await new Promise(r => { release1 = r; });
+            } else {
+              entered2();
+              await new Promise(r => { release2 = r; });
+            }
           }
           return origCommit(sid, rev, ops, signal);
         };
@@ -264,12 +357,13 @@ test('lockAll() and dispose() survive throwing abort listeners, wipe secrets bef
     },
   });
 
+  let nextProfile = null;
   const svc = new MessagingIdentityService(wrappedVault, {
     provider: {
       id: IDENTITY_PROVIDER_ID,
       async generate() {
         const pair = await real.generate();
-        seenSecret = pair.secretKey;
+        if (nextProfile) secretsByProfile.set(nextProfile, pair.secretKey);
         return pair;
       },
       publicKey: s => real.publicKey(s),
@@ -278,54 +372,93 @@ test('lockAll() and dispose() survive throwing abort listeners, wipe secrets bef
   });
 
   try {
-    // Create an active handle on profile 2 first
-    const created2 = await svc.create(s2);
-    assert.equal(created2.ok, true);
-    const handle2 = created2.value.handle;
+    // Active handle on profile 3
+    const created3 = await svc.create(s3);
+    assert.equal(created3.ok, true);
+    handle3 = created3.value.handle;
+    lease3Disposed = false;
 
-    // Now start create on profile 1, stalling inside vault.commit where a throwing abort listener is attached
+    // Two concurrent in-flight create() calls on s1 and s2 stalled in vault.commit
     interceptCommit = true;
-    const pending1 = svc.create(s1);
-    await commitStarted;
-    assert.equal(seenSecret.some(b => b !== 0), true);
+    nextProfile = s1.profileId;
+    const p1 = svc.create(s1);
+    await started1;
+    nextProfile = s2.profileId;
+    const p2 = svc.create(s2);
+    await started2;
+    assert.equal(secretsByProfile.get(s1.profileId).some(b => b !== 0), true);
+    assert.equal(secretsByProfile.get(s2.profileId).some(b => b !== 0), true);
 
-    // lockAll() must NOT throw despite the throwing abort listener, must wipe seenSecret BEFORE abort fires, AND must revoke handle2!
-    assert.doesNotThrow(() => svc.lockAll());
-    assert.equal(seenSecret.every(b => b === 0), true, 'secret must be wiped even when abort listener throws');
-    assert.equal(secretWasZeroWhenAbortFired, true, 'secret must be wiped BEFORE abort event dispatches to external listeners');
-    const pub2AfterLock = await svc.publicIdentity(handle2);
-    assert.equal(pub2AfterLock.ok, false);
-    assert.equal(pub2AfterLock.error.code, 'LOCKED', 'handle2 must still be revoked despite throwing abort listener');
+    svc.lockAll();
+    assert.deepEqual(observedInAbort, {
+      secret1Zero: true,
+      secret2Zero: true,
+      lease3AlreadyDisposed: true,
+    }, 'all concurrent jobs must be wiped and all handles revoked BEFORE any abort listener runs');
 
-    releaseCommit();
-    const res1 = await pending1;
-    assert.equal(res1.ok, false);
-    assert.equal(res1.error.code, 'LOCKED');
+    const pub3AfterLock = await svc.publicIdentity(handle3);
+    assert.equal(pub3AfterLock.ok, false);
+    assert.equal(pub3AfterLock.error.code, 'LOCKED');
+
+    release1();
+    release2();
+    assert.equal((await p1).error.code, 'LOCKED');
+    assert.equal((await p2).error.code, 'LOCKED');
+
+    // Now test dispose() directly on an active handle + live in-flight job
+    interceptCommit = false;
+    const h3b = (await svc.unlock(s3, created3.value.identityRecordId)).value;
+    interceptCommit = true;
+    let enteredD;
+    const startedD = new Promise(r => { enteredD = r; });
+    entered1 = enteredD;
+    nextProfile = s1.profileId;
+    const pDispose = svc.create(s1);
+    await startedD;
+    assert.equal(secretsByProfile.get(s1.profileId).some(b => b !== 0), true);
+    svc.dispose();
+    assert.equal(secretsByProfile.get(s1.profileId).every(b => b === 0), true, 'dispose() must wipe in-flight secret');
+    assert.equal((await svc.publicIdentity(h3b)).error.code, 'LOCKED');
+    release1();
+    assert.equal((await pDispose).error.code, 'LOCKED');
   } finally {
-    releaseCommit?.();
+    release1?.();
+    release2?.();
     svc.dispose();
     vault.dispose();
   }
 });
 
-test('lifecycle listeners roll back on partial constructor failure, detach from original window/document after global replacement, reject hostile isTrusted/clock overflow/options', async t => {
+test('lifecycle listeners roll back on partial constructor failure, detach after global replacement, handle null window/document (L2), throwing setTimeout (L1), and hostile isTrusted/clock/options', async t => {
   const store = new MemStore();
   const vault = new EncryptedVaultService(store, crypto, { lifecycle: false });
   const session = (await vault.create(PASS)).value;
   const oldWindow = globalThis.window;
   const oldDocument = globalThis.document;
+  const oldSetTimeout = globalThis.setTimeout;
 
   try {
     // 1. Invalid options reject with IdentityError('INVALID_IDENTITY')
     assert.throws(() => new MessagingIdentityService(vault, null), err => err instanceof IdentityError && err.code === 'INVALID_IDENTITY');
+    assert.throws(() => new MessagingIdentityService(vault, []), err => err instanceof IdentityError && err.code === 'INVALID_IDENTITY');
     assert.throws(() => new MessagingIdentityService(vault, { now: 'not-a-fn' }), err => err instanceof IdentityError && err.code === 'INVALID_IDENTITY');
 
-    // 2. Partial listener registration failure rolls back previously attached window 'pagehide' listener
+    // 2. L2: window === null / document === null disables lifecycle cleanly instead of enabling #lifecycle without listeners
+    globalThis.window = null;
+    globalThis.document = null;
+    const svcNullWin = new MessagingIdentityService(vault, {
+      provider: createLocalNobleIdentityProvider(),
+      now: () => 1e308, // would fail closed if #lifecycle were erroneously enabled
+    });
+    const createdNullWin = await svcNullWin.create(session);
+    assert.equal(createdNullWin.ok, true);
+    assert.equal(createdNullWin.value.state, 'unlocked');
+    svcNullWin.dispose();
+
+    // 3. Partial listener registration failure rolls back previously attached window 'pagehide' listener
     const win1 = new EventTarget();
     const doc1 = {
-      addEventListener(type) {
-        if (type === 'pointerdown') throw new Error('boom');
-      },
+      addEventListener(type) { if (type === 'pointerdown') throw new Error('boom'); },
       removeEventListener() {},
     };
     globalThis.window = win1;
@@ -333,7 +466,7 @@ test('lifecycle listeners roll back on partial constructor failure, detach from 
     assert.throws(() => new MessagingIdentityService(vault, { provider: createLocalNobleIdentityProvider() }));
     assert.equal(getEventListeners(win1, 'pagehide').length, 0, 'pagehide listener must be rolled back if document.addEventListener throws');
 
-    // 3. Replacing or deleting globalThis.window/document before dispose() still removes listeners from the original targets
+    // 4. Replacing or deleting globalThis.window/document before dispose() still removes listeners from the original targets
     const origWin = new EventTarget();
     const origDoc = new EventTarget();
     globalThis.window = origWin;
@@ -350,7 +483,7 @@ test('lifecycle listeners roll back on partial constructor failure, detach from 
     assert.equal(getEventListeners(origDoc, 'keydown').length, 0, 'original document keydown listener must be detached');
     assert.equal(getEventListeners(origDoc, 'pointerdown').length, 0, 'original document pointerdown listener must be detached');
 
-    // 4. Non-boolean truthy isTrusted=1 and throwing isTrusted getter do NOT renew idle deadline; clock overflow locks immediately
+    // 5. Non-boolean truthy isTrusted=1 and throwing isTrusted getter do NOT renew idle deadline; clock overflow locks immediately
     const win2 = new EventTarget();
     const doc2 = new EventTarget();
     globalThis.window = win2;
@@ -359,8 +492,8 @@ test('lifecycle listeners roll back on partial constructor failure, detach from 
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const svc2 = new MessagingIdentityService(vault, { provider: createLocalNobleIdentityProvider(), now: () => clock });
     try {
-      const created = await svc2.create(session);
-      assert.equal(created.ok, true);
+      const unlocked = await svc2.unlock(session, createdNullWin.value.identityRecordId);
+      assert.equal(unlocked.ok, true);
       clock += 299_999;
       t.mock.timers.tick(299_999);
       const fakeTrusted = new Event('keydown');
@@ -371,27 +504,55 @@ test('lifecycle listeners roll back on partial constructor failure, detach from 
       assert.doesNotThrow(() => doc2.dispatchEvent(throwingTrusted));
       clock += 1;
       t.mock.timers.tick(1);
-      const expired = await svc2.publicIdentity(created.value.handle);
+      const expired = await svc2.publicIdentity(unlocked.value);
       assert.equal(expired.ok, false);
       assert.equal(expired.error.code, 'LOCKED', 'truthy non-boolean isTrusted=1 must not extend idle timer');
 
       // Clock overflow (1e308 where now + 300_000 === now) must fail closed (LOCKED)
       clock = 1e308;
-      const unlockedOverflow = await svc2.unlock(session, created.value.identityRecordId);
+      const unlockedOverflow = await svc2.unlock(session, createdNullWin.value.identityRecordId);
       assert.equal(unlockedOverflow.ok, false);
       assert.equal(unlockedOverflow.error.code, 'LOCKED', 'overflow clock must fail closed');
     } finally {
       svc2.dispose();
       t.mock.timers.reset();
     }
+
+    // 6. L1: If setTimeout throws during trusted activity, fail closed (lockAll) instead of leaving an untimed handle
+    const win3 = new EventTarget();
+    const doc3 = new EventTarget();
+    globalThis.window = win3;
+    globalThis.document = doc3;
+    let clock3 = 100;
+    let failTimer = false;
+    globalThis.setTimeout = (...args) => {
+      if (failTimer) throw new Error('timer exhaustion');
+      return oldSetTimeout(...args);
+    };
+    const svc3 = new MessagingIdentityService(vault, { provider: createLocalNobleIdentityProvider(), now: () => clock3 });
+    try {
+      const h = (await svc3.unlock(session, createdNullWin.value.identityRecordId)).value;
+      failTimer = true;
+      clock3 = 200_000;
+      const trusted = new Event('keydown');
+      Object.defineProperty(trusted, 'isTrusted', { value: true });
+      doc3.dispatchEvent(trusted);
+      const afterFail = await svc3.publicIdentity(h);
+      assert.equal(afterFail.ok, false);
+      assert.equal(afterFail.error.code, 'LOCKED', 'throwing setTimeout on activity must fail closed to LOCKED');
+    } finally {
+      globalThis.setTimeout = oldSetTimeout;
+      svc3.dispose();
+    }
   } finally {
+    globalThis.setTimeout = oldSetTimeout;
     if (oldWindow === undefined) delete globalThis.window; else globalThis.window = oldWindow;
     if (oldDocument === undefined) delete globalThis.document; else globalThis.document = oldDocument;
     vault.dispose();
   }
 });
 
-test('authenticateHistoryDependencies snapshots context before await, rejects hostile context/records, and fromVault refuses non-boolean ok', async () => {
+test('hostile boundaries: context snapshot TOCTOU, H4 prototype loops/throwing proxies, M3 single-read records, M4 non-boolean ok & invalid commit revision, and L3 undefined lease.current()', async () => {
   const store = new MemStore();
   const vault = new EncryptedVaultService(store, crypto, { lifecycle: false });
   const session = (await vault.create(PASS)).value;
@@ -428,13 +589,15 @@ test('authenticateHistoryDependencies snapshots context before await, rejects ho
 
     const history = createIdentityHistoryRetention(vault);
     try {
-      // Hostile contexts must fail closed with INVALID_IDENTITY (not STORAGE_UNAVAILABLE)
+      // Hostile contexts (including H4 throwing getPrototypeOf Proxy) fail closed with INVALID_IDENTITY
+      const protoPoison = new Proxy({}, { getPrototypeOf() { throw new Error('SECRET'); } });
       for (const badCtx of [
         null,
         undefined,
+        protoPoison,
         { binding: BINDING, participants, extra: 1 },
         { binding: BINDING, participants: [selfPub] },
-        { get binding() { throw new Error('SECRET'); }, participants },
+        { get binding() { throw protoPoison; }, participants },
         { binding: BINDING, get participants() { throw new Error('SECRET'); } },
       ]) {
         const r = await history.authenticate(session, created.identityRecordId, badCtx);
@@ -453,7 +616,7 @@ test('authenticateHistoryDependencies snapshots context before await, rejects ho
       get(target, key) {
         if (key === 'read') {
           return async (...args) => {
-            mutableParticipants[1] = 'ff'.repeat(32); // Mutate after authenticate() started!
+            mutableParticipants[1] = 'ff'.repeat(32);
             return origRead(...args);
           };
         }
@@ -470,17 +633,131 @@ test('authenticateHistoryDependencies snapshots context before await, rejects ho
       history2.dispose();
     }
 
-    // Hostile vault returning non-boolean truthy ok: 1 or null record/list fails closed
-    const badVault = {
-      captureSession: () => ({ ok: 1, value: { current: () => session, dispose() {} } }),
-    };
-    const svcBad = new MessagingIdentityService(badVault, { provider: native, lifecycle: false });
-    try {
-      const r = await svcBad.create(session);
-      assert.equal(r.ok, false);
-      assert.equal(r.error.code, 'STORAGE_UNAVAILABLE');
-    } finally {
-      svcBad.dispose();
+    // H4: Self-referential Proxy getPrototypeOf loop terminates cleanly (bounded depth) with STORAGE_UNAVAILABLE
+    {
+      let steps = 0;
+      const loop = new Proxy({}, {
+        getPrototypeOf() {
+          steps++;
+          if (steps > 100) throw new Error('unbounded loop');
+          return loop;
+        },
+      });
+      const svcLoop = new MessagingIdentityService({ captureSession() { throw loop; } }, { lifecycle: false });
+      try {
+        const r = await svcLoop.create(session);
+        assert.equal(r.ok, false);
+        assert.equal(r.error.code, 'STORAGE_UNAVAILABLE');
+        assert.ok(steps <= 35, `expected bounded prototype hops, got ${steps}`);
+      } finally {
+        svcLoop.dispose();
+      }
+    }
+
+    // M3: Hostile record getters, null/undefined read, non-array list, and wrong-kind list entries reject with INVALID_IDENTITY
+    {
+      let idReads = 0;
+      const getterRecord = {
+        get id() { idReads++; return created.identityRecordId; },
+        kind: 'identity',
+        schemaVersion: 1,
+        payload: 'e30',
+      };
+      for (const badReadVal of [undefined, null, 'bad', getterRecord]) {
+        const mockReadVault = {
+          captureSession: () => ({ ok: true, value: { current: () => session, dispose() {} } }),
+          commit: async () => ({ ok: true, value: session.revision }),
+          read: async () => ({ ok: true, value: badReadVal }),
+          list: async () => ({ ok: true, value: [] }),
+        };
+        const svcR = new MessagingIdentityService(mockReadVault, { provider: native, lifecycle: false });
+        try {
+          const r = await svcR.unlock(session, created.identityRecordId);
+          assert.equal(r.ok, false);
+          assert.equal(r.error.code, 'INVALID_IDENTITY');
+        } finally {
+          svcR.dispose();
+        }
+      }
+      assert.equal(idReads, 0, 'record own getter must never be invoked');
+
+      for (const badListVal of [null, 'not-array', [{ id: 'aa'.repeat(16), kind: 'trade', schemaVersion: 1, payload: 'e30' }]]) {
+        const mockListVault = {
+          captureSession: () => ({ ok: true, value: { current: () => session, dispose() {} } }),
+          commit: async () => ({ ok: true, value: session.revision }),
+          read: async () => ({ ok: true, value: null }),
+          list: async () => ({ ok: true, value: badListVal }),
+        };
+        const svcL = new MessagingIdentityService(mockListVault, { provider: native, lifecycle: false });
+        try {
+          const r = await svcL.create(session);
+          assert.equal(r.ok, false);
+          assert.equal(r.error.code, 'INVALID_IDENTITY');
+        } finally {
+          svcL.dispose();
+        }
+      }
+    }
+
+    // M4: Non-boolean ok: 1 fails closed; vault.commit returning { ok: true, value: undefined } NEVER mints an unlocked handle
+    {
+      const svcBadOk = new MessagingIdentityService(
+        { captureSession: () => ({ ok: 1, value: { current: () => session, dispose() {} } }) },
+        { provider: native, lifecycle: false },
+      );
+      try {
+        const r = await svcBadOk.create(session);
+        assert.equal(r.ok, false);
+        assert.equal(r.error.code, 'STORAGE_UNAVAILABLE');
+      } finally {
+        svcBadOk.dispose();
+      }
+
+      let curRev = 0;
+      const badRevVault = {
+        captureSession: () => ({ ok: true, value: { current: () => ({ ...session, revision: curRev }), dispose() {} } }),
+        commit: async (_sid, _rev, ops) => {
+          if (ops.length === 0) return { ok: true, value: curRev };
+          curRev = 999; // Concurrent jump while returning undefined revision
+          return { ok: true, value: undefined };
+        },
+        read: async () => ({ ok: true, value: null }),
+        list: async () => ({ ok: true, value: [] }),
+      };
+      const svcBadRev = new MessagingIdentityService(badRevVault, { provider: native, lifecycle: false });
+      try {
+        const r = await svcBadRev.create(session);
+        assert.equal(r.ok, true);
+        assert.equal(r.value.state, 'locked', 'invalid commit revision must never mint an unlocked handle');
+        assert.equal(r.value.handle, null);
+      } finally {
+        svcBadRev.dispose();
+      }
+    }
+
+    // L3: Hostile lease whose current() returns undefined causes #state() to fail closed with LOCKED
+    {
+      let dropSession = false;
+      const undefLeaseVault = {
+        captureSession: () => ({
+          ok: true,
+          value: { current: () => (dropSession ? undefined : session), dispose() {} },
+        }),
+        commit: async () => ({ ok: true, value: session.revision }),
+        read: async () => ({ ok: true, value: null }),
+        list: async () => ({ ok: true, value: [] }),
+      };
+      const svcUndef = new MessagingIdentityService(undefLeaseVault, { provider: native, lifecycle: false });
+      try {
+        const c = await svcUndef.create(session);
+        assert.equal(c.ok, true);
+        dropSession = true;
+        const pub = await svcUndef.publicIdentity(c.value.handle);
+        assert.equal(pub.ok, false);
+        assert.equal(pub.error.code, 'LOCKED');
+      } finally {
+        svcUndef.dispose();
+      }
     }
   } finally {
     secret?.fill(0);
@@ -490,7 +767,7 @@ test('authenticateHistoryDependencies snapshots context before await, rejects ho
   }
 });
 
-test('MessagingIdentityService resists prototype tampering across Map/Set/Array/String/Number/Uint8Array/AbortSignal/Object.prototype', () => {
+test('MessagingIdentityService resists prototype tampering (H1 Array.prototype[0], M1 Object.prototype.{handle,revision,provider,lifecycle}, M3/M4 Object.prototype.{ok,kind}, M6 active fill/abort/capture)', () => {
   runSubprocess(`
     import assert from 'node:assert/strict';
     import { MessagingIdentityService, createIdentityHistoryRetention } from ${JSON.stringify(SERVICE_URL)};
@@ -500,17 +777,63 @@ test('MessagingIdentityService resists prototype tampering across Map/Set/Array/
     import { createDurableTradeChat, encodeMessage } from ${JSON.stringify(MSG_URL)};
     import { IdentityError } from ${JSON.stringify(SCHEMAS_URL)};
 
-    // Part A: Full MessagingIdentityService lifecycle under heavy prototype tampering (isolated closure-backed vault)
+    const provider = createLocalNobleIdentityProvider();
+    const pre0 = await provider.generate();
+    const pre1 = await provider.generate();
+    const pre2 = await provider.generate();
+    const prePairs = [
+      { secretKey: new Uint8Array(pre0.secretKey), publicKey: pre0.publicKey },
+      { secretKey: new Uint8Array(pre1.secretKey), publicKey: pre1.publicKey },
+      { secretKey: new Uint8Array(pre2.secretKey), publicKey: pre2.publicKey },
+    ];
+    pre0.secretKey.fill(0); pre1.secretKey.fill(0); pre2.secretKey.fill(0);
+    let genIdx = 0;
+    let activeLiveSecret = null;
+    const eq32 = (a, b) => {
+      if (a.length !== 32 || b.length !== 32) return false;
+      for (let i = 0; i < 32; i++) if (a[i] !== b[i]) return false;
+      return true;
+    };
+    const isolatedProvider = {
+      id: provider.id,
+      async generate() {
+        const entry = prePairs[genIdx++];
+        const s = new Uint8Array(entry.secretKey);
+        activeLiveSecret = s;
+        return { secretKey: s, publicKey: entry.publicKey };
+      },
+      async publicKey(secret) {
+        for (let i = 0; i < prePairs.length; i++) {
+          if (eq32(secret, prePairs[i].secretKey)) return prePairs[i].publicKey;
+        }
+        throw new Error('unknown key');
+      },
+    };
+
     const profileId = 'a'.repeat(32);
     const session = Object.freeze({ sessionId: 's1', profileId, revision: 0 });
     const records = Object.create(null);
     let rev = 0;
+    let holdCommit = false;
+    let releaseCommit = null;
+    let enteredCommit = null;
+    let commitStarted = null;
+    const realAbortedGet = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted').get;
+    let commitSawGenuineAbort = false;
     const mockVault = {
-      captureSession(_s, _onRevoke) {
+      captureSession() {
         return { ok: true, value: { current: () => ({ sessionId: 's1', profileId, revision: rev }), dispose() {} } };
       },
-      async commit(_sid, expectedRev, ops) {
+      async commit(_sid, expectedRev, ops, sig) {
         if (expectedRev !== rev) return { ok: false, error: { code: 'CONFLICT' } };
+        if (ops.length > 0 && holdCommit) {
+          enteredCommit();
+          await new Promise(r => { releaseCommit = r; });
+          if (sig && Reflect.apply(realAbortedGet, sig, []) === true) {
+            commitSawGenuineAbort = true;
+            return { ok: false, error: { code: 'CANCELLED' } };
+          }
+        }
         if (ops.length > 0) {
           for (let i = 0; i < ops.length; i++) {
             const op = ops[i];
@@ -525,43 +848,17 @@ test('MessagingIdentityService resists prototype tampering across Map/Set/Array/
       },
       async list(_sid, kind) {
         const out = [];
+        let idx = 0;
         for (const k of Object.keys(records)) {
-          if (records[k].kind === kind) out[out.length] = { ...records[k] };
+          if (records[k].kind === kind) {
+            Object.defineProperty(out, idx++, { value: { ...records[k] }, writable: true, enumerable: true, configurable: true });
+          }
         }
         return { ok: true, value: out };
       },
     };
 
-    const provider = createLocalNobleIdentityProvider();
-    const pre0 = await provider.generate();
-    const pre1 = await provider.generate();
-    const prePairs = [
-      { secretKey: new Uint8Array(pre0.secretKey), publicKey: pre0.publicKey },
-      { secretKey: new Uint8Array(pre1.secretKey), publicKey: pre1.publicKey },
-    ];
-    pre0.secretKey.fill(0);
-    pre1.secretKey.fill(0);
-    let genIdx = 0;
-    const eq32 = (a, b) => {
-      if (a.length !== 32 || b.length !== 32) return false;
-      for (let i = 0; i < 32; i++) if (a[i] !== b[i]) return false;
-      return true;
-    };
-    const isolatedProvider = {
-      id: provider.id,
-      async generate() {
-        const entry = prePairs[genIdx++];
-        return { secretKey: new Uint8Array(entry.secretKey), publicKey: entry.publicKey };
-      },
-      async publicKey(secret) {
-        for (let i = 0; i < prePairs.length; i++) {
-          if (eq32(secret, prePairs[i].secretKey)) return prePairs[i].publicKey;
-        }
-        throw new Error('unknown key');
-      },
-    };
-    const svc = new MessagingIdentityService(mockVault, { provider: isolatedProvider, lifecycle: false });
-
+    // Part A: H1 Array.prototype[0] setter + M1/M3/M4 Object.prototype pollution + M6 non-tautological fill/abort/capture tampering
     const origMapGet = Map.prototype.get;
     const origMapSet = Map.prototype.set;
     const origMapDel = Map.prototype.delete;
@@ -580,11 +877,74 @@ test('MessagingIdentityService resists prototype tampering across Map/Set/Array/
     const origAbortCtrlAbort = AbortController.prototype.abort;
     const origAbortCtrlSignal = Object.getOwnPropertyDescriptor(AbortController.prototype, 'signal');
     const origU8Fill = Uint8Array.prototype.fill;
+    const oldWin = globalThis.window;
+    const oldDoc = globalThis.document;
+
+    let arrSetterHits = 0;
+    let handleSetterHits = 0;
+    let svc = null;
+    let svcNoProvider = null;
 
     try {
       const ac = new AbortController();
       const acSignal = ac.signal;
+      globalThis.window = new EventTarget();
+      globalThis.document = new EventTarget();
 
+      // Pollute Object.prototype BEFORE constructing services (M1, M3, M4)
+      Object.defineProperty(Array.prototype, '0', {
+        set() { arrSetterHits++; },
+        get() { return undefined; },
+        configurable: true,
+      });
+      Object.defineProperty(Object.prototype, 'handle', {
+        set() { handleSetterHits++; },
+        get() { return undefined; },
+        configurable: true,
+      });
+      Object.defineProperty(Object.prototype, 'revision', { value: 999, configurable: true, writable: true });
+      Object.defineProperty(Object.prototype, 'provider', { value: isolatedProvider, configurable: true, writable: true });
+      Object.defineProperty(Object.prototype, 'lifecycle', { value: false, configurable: true, writable: true });
+      Object.defineProperty(Object.prototype, 'once', { value: false, configurable: true, writable: true });
+      Object.defineProperty(Object.prototype, 'capture', { value: false, configurable: true, writable: true });
+
+      // M1: Default service without explicit provider must STILL fail with UNSUPPORTED_PROVIDER despite Object.prototype.provider!
+      svcNoProvider = new MessagingIdentityService(mockVault);
+      const noProvRes = await svcNoProvider.create(session);
+      assert.equal(noProvRes.ok, false);
+      assert.equal(noProvRes.error.code, 'UNSUPPORTED_PROVIDER');
+      svcNoProvider.dispose();
+
+      // M1 + M6: Service with lifecycle: true registers listeners with null-proto CAPTURE_OPTIONS even under Object.prototype.lifecycle=false/capture=false
+      svc = new MessagingIdentityService(mockVault, { provider: isolatedProvider, lifecycle: true, now: () => 100 });
+
+      // M3: Incomplete record missing own kind/schemaVersion fails even under Object.prototype.kind/schemaVersion
+      Object.defineProperty(Object.prototype, 'kind', { value: 'identity', configurable: true, writable: true });
+      Object.defineProperty(Object.prototype, 'schemaVersion', { value: 1, configurable: true, writable: true });
+      const incompleteVault = {
+        captureSession: () => ({ ok: true, value: { current: () => session, dispose() {} } }),
+        commit: async () => ({ ok: true, value: 0 }),
+        read: async () => ({ ok: true, value: { id: 'aa'.repeat(16), payload: 'e30' } }),
+      };
+      const svcInc = new MessagingIdentityService(incompleteVault, { provider: isolatedProvider, lifecycle: false });
+      const incRes = await svcInc.unlock(session, 'aa'.repeat(16));
+      assert.equal(incRes.ok, false);
+      assert.equal(incRes.error.code, 'INVALID_IDENTITY');
+      svcInc.dispose();
+      delete Object.prototype.kind;
+      delete Object.prototype.schemaVersion;
+
+      // M4: Empty {} vault response fails even under Object.prototype.ok=true
+      Object.defineProperty(Object.prototype, 'ok', { value: true, configurable: true, writable: true });
+      const emptyVault = { captureSession: () => ({}) };
+      const svcEmpty = new MessagingIdentityService(emptyVault, { provider: isolatedProvider, lifecycle: false });
+      const emptyRes = await svcEmpty.create(session);
+      assert.equal(emptyRes.ok, false);
+      assert.equal(emptyRes.error.code, 'STORAGE_UNAVAILABLE');
+      svcEmpty.dispose();
+      delete Object.prototype.ok;
+
+      // Poison Map/Set/Array/String/Number/Abort/IdentityError/Uint8Array.prototype.fill BEFORE active operations!
       Map.prototype.get = () => { throw new Error('POISON Map.get'); };
       Map.prototype.set = () => { throw new Error('POISON Map.set'); };
       Map.prototype.delete = () => { throw new Error('POISON Map.delete'); };
@@ -607,12 +967,16 @@ test('MessagingIdentityService resists prototype tampering across Map/Set/Array/
       Object.defineProperty(AbortSignal.prototype, 'aborted', { get() { return true; }, configurable: true });
       AbortController.prototype.abort = () => { throw new Error('POISON abort'); };
       Object.defineProperty(AbortController.prototype, 'signal', { get() { throw new Error('POISON signal'); }, configurable: true });
-      Object.defineProperty(Object.prototype, 'once', { value: false, configurable: true, writable: true });
-      Object.defineProperty(Object.prototype, 'capture', { value: true, configurable: true, writable: true });
 
       const created0 = await svc.create(session, acSignal);
       assert.equal(created0.ok, true);
       assert.match(created0.value.identityRecordId, /^[0-9a-f]{32}$/);
+      assert.equal(activeLiveSecret.every(b => b === 0), true, 'create() finally must wipe secret');
+
+      // Exercise the live lifecycle keydown listener registered under Object.prototype.capture=false
+      const trustedKey = new Event('keydown');
+      Object.defineProperty(trustedKey, 'isTrusted', { value: true });
+      assert.doesNotThrow(() => globalThis.document.dispatchEvent(trustedKey));
 
       const pubRes = await svc.publicIdentity(created0.value.handle);
       assert.equal(pubRes.ok, true);
@@ -630,15 +994,27 @@ test('MessagingIdentityService resists prototype tampering across Map/Set/Array/
       const retRes = await svc.retire(reUnlocked.value);
       assert.equal(retRes.ok, true);
 
-      const created1 = await svc.create(session, acSignal);
-      assert.equal(created1.ok, true);
-      assert.match(created1.value.identityRecordId, /^[0-9a-f]{32}$/);
-
-      // Wipe works even if Uint8Array.prototype.fill is tampered
+      // M6 + H1: Stall a LIVE in-flight create() job, poison Uint8Array.prototype.fill while secret is live, then lockAll()!
+      holdCommit = true;
+      commitStarted = new Promise(r => { enteredCommit = r; });
+      const pendingCreate = svc.create(session, acSignal);
+      await commitStarted;
+      const inFlightSecret = activeLiveSecret;
+      assert.equal(inFlightSecret.some(b => b !== 0), true, 'secret must be non-zero while in-flight');
       Uint8Array.prototype.fill = () => { throw new Error('POISON fill'); };
       assert.doesNotThrow(() => svc.lockAll());
+      assert.equal(inFlightSecret.every(b => b === 0), true, 'lockAll() must wipe live in-flight secret despite poisoned fill, abort, and Array.prototype[0]');
+      releaseCommit();
+      const abortedCreate = await pendingCreate;
+      assert.equal(commitSawGenuineAbort, true, 'lockAll() must genuinely abort internal job signal despite poisoned AbortController.prototype.abort');
+      assert.equal(abortedCreate.ok, false);
+      assert.equal(abortedCreate.error.code, 'LOCKED');
+
+      assert.equal(arrSetterHits, 0, 'Array.prototype[0] setter must NEVER be invoked (H1)');
+      assert.equal(handleSetterHits, 0, 'Object.prototype.handle setter must NEVER be invoked (M1)');
       assert.doesNotThrow(() => svc.dispose());
     } finally {
+      releaseCommit?.();
       Map.prototype.get = origMapGet;
       Map.prototype.set = origMapSet;
       Map.prototype.delete = origMapDel;
@@ -658,11 +1034,22 @@ test('MessagingIdentityService resists prototype tampering across Map/Set/Array/
       AbortController.prototype.abort = origAbortCtrlAbort;
       Object.defineProperty(AbortController.prototype, 'signal', origAbortCtrlSignal);
       Uint8Array.prototype.fill = origU8Fill;
+      delete Array.prototype['0'];
+      delete Object.prototype.handle;
+      delete Object.prototype.revision;
+      delete Object.prototype.provider;
+      delete Object.prototype.lifecycle;
       delete Object.prototype.once;
       delete Object.prototype.capture;
+      delete Object.prototype.kind;
+      delete Object.prototype.schemaVersion;
+      delete Object.prototype.ok;
+      if (oldWin === undefined) delete globalThis.window; else globalThis.window = oldWin;
+      if (oldDoc === undefined) delete globalThis.document; else globalThis.document = oldDoc;
+      for (const p of prePairs) p.secretKey.fill(0);
     }
 
-    // Part B: authenticateHistoryDependencies resists Array.prototype.map tampering
+    // Part B: authenticateHistoryDependencies resists Array.prototype.map and Array.prototype[0] tampering
     const PASS = 'subprocess history tampering passphrase';
     const BINDING = { chain: 'evm', networkId: 'local-evm', deploymentId: 'basic-v1', tradeId: 'ef'.repeat(32) };
     class Store {
