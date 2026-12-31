@@ -154,16 +154,23 @@ test('offchain: bytesOf, encode, decode & verifyEd25519StrictAll block proxies, 
   const tooMany = Array.from({ length: 65 }, () => [sig, msg]);
   assert.equal(verifyEd25519StrictAll(pub, tooMany), false);
 
-  // Finding 1 regression: Array.prototype[0] accessor cannot forge Ed25519 verification or leak owned buffers.
+  // Finding 1 / R2-2 regression: Array.prototype[0] accessor cannot forge Ed25519 verification or leak buffers.
   let leakedBufs = 0;
+  let len1Sets = 0;
   Object.defineProperty(Array.prototype, 0, {
     configurable: true,
     get() { return [sig, msg]; },
-    set(val) { if (val instanceof Uint8Array) leakedBufs++; },
+    set(val) {
+      if (val instanceof Uint8Array) leakedBufs++;
+      if (this.length === 1) { len1Sets++; return; }
+      Object.defineProperty(this, 0, { value: val, writable: true, enumerable: true, configurable: true });
+    },
   });
   try {
+    assert.equal(verifyEd25519Strict(sig, msg, pub), true, 'valid signature must still verify');
     assert.equal(verifyEd25519Strict(new Uint8Array(64).fill(0xaa), enc.encode('forged'), pub), false);
     assert.equal(leakedBufs, 0, 'owned buffers must never pass to Array.prototype[0] setter');
+    assert.equal(len1Sets, 0, 'length-1 snapPairs must never invoke Array.prototype[0] setter');
   } finally {
     delete Array.prototype[0];
   }
@@ -446,6 +453,14 @@ test('replay: corrupted parties map to INTEGRITY_FAILURE, hostile vault/clock th
     commit: async (_sid, _exp, _muts, _sig, guard) => { curRev = 1; guard?.(); return { ok: true, value: 1 }; },
   };
   expectErr(await new SolanaPeerReplayLedger(conflictVault, s1.session, clock).tombstone(trade), 'CONFLICT');
+
+  // R2-1 regression: hostile vault.commit throwing a constructor-captured OWNED_FAILURES error maps to UNAVAILABLE.
+  let harvested;
+  try { new SolanaPeerReplayLedger(null, s1.session, clock); } catch (e) { harvested = e; }
+  assert.equal(harvested?.code, 'INVALID_INPUT');
+  const smuggleVault = { ...makeStubVault(null).vault, commit: async () => { throw harvested; } };
+  expectErr(await new SolanaPeerReplayLedger(smuggleVault, s1.session, clock).tombstone(trade), 'UNAVAILABLE');
+  expectErr(await new SolanaPeerReplayLedger(smuggleVault, s1.session, clock).status(trade), 'UNAVAILABLE');
 
   // Finding 1: Object.prototype[0] accessor cannot silently drop tombstones or leak halfway-snapshot buffers.
   const sTomb = makeStubVault(null);

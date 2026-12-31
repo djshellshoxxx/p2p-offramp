@@ -976,7 +976,11 @@ export class SolanaPeerReplayLedger {
         return failLocal('UNAVAILABLE');
       }
       const record = vaultValue<PrivateRecordV1 | null>(readRes);
-      const guard = () => { if (this.#current().revision !== session.revision) failLocal('CONFLICT'); };
+      let guardError: unknown;
+      const guard = () => {
+        try { if (this.#current().revision !== session.revision) failLocal('CONFLICT'); }
+        catch (err) { guardError = err; throw err; }
+      };
       guard();
       const state = decode(record);
       const now = this.#now(state);
@@ -985,13 +989,11 @@ export class SolanaPeerReplayLedger {
       const mutations = outcome.changed || evicted ? makeMutationList(encode(state)) : new NativeArray<never>(0);
       // Even an unchanged result runs the vault's empty-commit freshness check against persisted state.
       let commitRes: unknown;
+      guardError = undefined;
       try {
         commitRes = await this.#vault.commit(session.sessionId, session.revision, mutations, undefined, guard);
       } catch (error) {
-        if (typeof error === 'object' && error !== null &&
-          reflectApply(weakMapGet, OWNED_FAILURES, [error]) !== undefined) {
-          throw error;
-        }
+        if (guardError !== undefined && error === guardError) throw error;
         return failLocal('UNAVAILABLE');
       }
       vaultValue(commitRes);
