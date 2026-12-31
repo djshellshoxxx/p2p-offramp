@@ -22,6 +22,7 @@ const NativeError = Error;
 const NativePromise = Promise;
 const NativeBigInt = BigInt;
 const NativeNumber = Number;
+const NativeWeakSet = WeakSet;
 const NativeTextDecoder = TextDecoder;
 const bufferAllocUnsafe = Buffer.allocUnsafe;
 const bufferToString = Buffer.prototype.toString;
@@ -35,6 +36,8 @@ const objectIsExtensible = Object.isExtensible;
 const objectPrototype = Object.prototype;
 const reflectDeleteProperty = Reflect.deleteProperty;
 const promiseThen = Promise.prototype.then;
+const weakSetAdd = NativeWeakSet.prototype.add;
+const weakSetHas = NativeWeakSet.prototype.has;
 const stringIndexOf = String.prototype.indexOf;
 const stringSlice = String.prototype.slice;
 const textDecode = NativeTextDecoder.prototype.decode;
@@ -42,6 +45,8 @@ const fnCall = Function.prototype.call.bind(Function.prototype.call);
 const fnApply = Function.prototype.call.bind(Function.prototype.apply);
 const isProxy = utilTypes.isProxy;
 const isNativePromise = utilTypes.isPromise;
+
+const guardErrorBrand = new NativeWeakSet();
 
 const hashSync = cryptoHash;
 const fsOpenSync = openSync;
@@ -122,9 +127,19 @@ function shieldNonThenable(obj) {
   return obj;
 }
 
+function guardError(code) {
+  const err = new NativeError(code);
+  fnCall(weakSetAdd, guardErrorBrand, err);
+  return err;
+}
+
+function isGuardError(err) {
+  return err !== null && typeof err === 'object' && !isProxy(err) && fnCall(weakSetHas, guardErrorBrand, err);
+}
+
 function assertNoObjectProtoThen() {
   if (objectGetOwnPropertyDescriptor(objectPrototype, 'then') !== undefined) {
-    throw new NativeError('SCENARIO_OBJECT_PROTO_THEN');
+    throw guardError('SCENARIO_OBJECT_PROTO_THEN');
   }
 }
 
@@ -132,13 +147,13 @@ function assertNoInheritedThen(obj) {
   let proto = objectGetPrototypeOf(obj);
   for (let depth = 0; depth < MAX_PROTO_DEPTH; depth++) {
     if (proto === null) return;
-    if (isProxy(proto)) throw new NativeError('SCENARIO_INVALID_OUTPUT');
+    if (isProxy(proto)) throw guardError('SCENARIO_INVALID_OUTPUT');
     if (objectGetOwnPropertyDescriptor(proto, 'then') !== undefined) {
-      throw new NativeError('SCENARIO_OBJECT_PROTO_THEN');
+      throw guardError('SCENARIO_OBJECT_PROTO_THEN');
     }
     proto = objectGetPrototypeOf(proto);
   }
-  throw new NativeError('SCENARIO_INVALID_OUTPUT');
+  throw guardError('SCENARIO_INVALID_OUTPUT');
 }
 
 function safeInvoke(fn, arg, fallbackErr) {
@@ -172,11 +187,11 @@ function observeNativePromise(promise, onOk, onErr) {
       awaitPinnedPromise(promise, safeOk, safeErr);
       return;
     }
-    safeErr(new NativeError('SCENARIO_INVALID_PROMISE'));
+    safeErr(guardError('SCENARIO_INVALID_PROMISE'));
     return;
   }
   if (!objectIsExtensible(promise)) {
-    safeErr(new NativeError('SCENARIO_INVALID_PROMISE'));
+    safeErr(guardError('SCENARIO_INVALID_PROMISE'));
     return;
   }
   objectDefineProperty(promise, 'constructor', {
@@ -200,13 +215,13 @@ function safeAwait(value) {
         assertNoObjectProtoThen();
         if (resolved !== null && (typeof resolved === 'object' || typeof resolved === 'function')) {
           if (isProxy(resolved)) {
-            reject(new NativeError('SCENARIO_INVALID_OUTPUT'));
+            reject(guardError('SCENARIO_INVALID_OUTPUT'));
             return;
           }
           const thenDesc = objectGetOwnPropertyDescriptor(resolved, 'then');
           if (thenDesc !== undefined) {
             if (objectGetOwnPropertyDescriptor(thenDesc, 'value') === undefined || thenDesc.value !== undefined) {
-              reject(new NativeError('SCENARIO_INVALID_OUTPUT'));
+              reject(guardError('SCENARIO_INVALID_OUTPUT'));
               return;
             }
           } else {
@@ -222,7 +237,7 @@ function safeAwait(value) {
       assertNoObjectProtoThen();
       if (isNativePromise(value)) {
         if (isProxy(value)) {
-          reject(new NativeError('SCENARIO_INVALID_PROMISE'));
+          reject(guardError('SCENARIO_INVALID_PROMISE'));
           return;
         }
         observeNativePromise(value, finishOk, reject);
@@ -433,6 +448,7 @@ async function runInternal(input) {
       try {
         await safeAwait(runLoadTestnetTrust(root));
       } catch (error) {
+        if (isGuardError(error)) throw error;
         assertNoObjectProtoThen();
         const msgProp = error !== null && typeof error === 'object' && !isProxy(error) ? ownData(error, 'message') : null;
         buildOutcome = msgProp !== null && msgProp.present && typeof msgProp.value === 'string' ? msgProp.value : 'THREW';
@@ -454,6 +470,7 @@ async function runInternal(input) {
       try {
         built = await safeAwait(runBuildConfiguredEvmRecovery(buildOpts));
       } catch (error) {
+        if (isGuardError(error)) throw error;
         assertNoObjectProtoThen();
         let code = 'THREW';
         if (error !== null && typeof error === 'object' && !isProxy(error)) {

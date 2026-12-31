@@ -53,6 +53,7 @@ const fnCall = Function.prototype.call.bind(Function.prototype.call);
 const isProxy = utilTypes.isProxy;
 const isNativePromise = utilTypes.isPromise;
 const isArrayBuffer = utilTypes.isAnyArrayBuffer;
+const isModuleNamespaceObject = utilTypes.isModuleNamespaceObject;
 
 const fsOpenSync = openSync;
 const fsFstatSync = fstatSync;
@@ -446,13 +447,21 @@ hooks.load = function load(url, context, nextLoad) {
 registerModuleHooks(hooks);
 
 assertNoObjectProtoThen();
-const scenarioMod = await import(toFileURL(resolvedScenario).href);
-if (scenarioMod === null || typeof scenarioMod !== 'object' || typeof scenarioMod.default !== 'function') {
+const scenarioMod = await safeAwait(import(toFileURL(resolvedScenario).href));
+if (!isModuleNamespaceObject(scenarioMod) || isProxy(scenarioMod)) {
   throw new NativeError('TEST_PIN_SCENARIO_INVALID');
 }
-const result = await safeAwait(scenarioMod.default(parsedInput));
-const networkMod = await import(target);
-if (applied !== 1 || networkMod.SEPOLIA_RELEASE_KEY_ID !== pin) {
+const defaultDesc = objectGetOwnPropertyDescriptor(scenarioMod, 'default');
+if (defaultDesc === undefined || objectGetOwnPropertyDescriptor(defaultDesc, 'value') === undefined || typeof defaultDesc.value !== 'function') {
+  throw new NativeError('TEST_PIN_SCENARIO_INVALID');
+}
+const result = await safeAwait(defaultDesc.value(parsedInput));
+const networkMod = await safeAwait(import(target));
+if (!isModuleNamespaceObject(networkMod) || isProxy(networkMod)) {
+  throw new NativeError('TEST_PIN_NOT_APPLIED');
+}
+const keyDesc = objectGetOwnPropertyDescriptor(networkMod, 'SEPOLIA_RELEASE_KEY_ID');
+if (applied !== 1 || keyDesc === undefined || objectGetOwnPropertyDescriptor(keyDesc, 'value') === undefined || keyDesc.value !== pin) {
   throw new NativeError('TEST_PIN_NOT_APPLIED');
 }
 const safeOutput = toNullProtoJsonTree(result, new NativeSet(), 0);

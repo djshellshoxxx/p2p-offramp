@@ -72,19 +72,24 @@ test('fixture-receipt: pins Promise, refuses Proxy/accessor/custom-proto thenabl
   await assert.rejects(waitForFixtureReceipt(async () => badRec, HASH, { now: () => 0, wait: async () => {} }), /Fixture receipt unavailable\./);
   assert.equal(recGetterHits, 0);
 
-  // Own thenable & frozen custom-proto thenable receipts MUST fail closed!
+  // Own thenable & frozen custom-proto thenable receipts MUST fail closed without ever invoking .then!
+  let ownThenCalled = 0;
   await assert.rejects(
-    waitForFixtureReceipt(async () => ({ transactionHash: HASH, status: '0x1', then: r => r('HIJACKED') }), HASH, { now: () => 0, wait: async () => {} }),
+    waitForFixtureReceipt(() => ({ transactionHash: HASH, status: '0x1', then(r) { ownThenCalled++; r('HIJACKED'); } }), HASH, { now: () => 0, wait: async () => {} }),
     /Fixture receipt unavailable\./,
   );
+  assert.equal(ownThenCalled, 0);
+
+  let protoThenCalled = 0;
   const frozenCustomThen = Object.freeze(Object.create(
-    { then(r) { r('HIJACKED_PROTO'); } },
+    { then(r) { protoThenCalled++; r('HIJACKED_PROTO'); } },
     { transactionHash: { value: HASH, enumerable: true }, status: { value: '0x1', enumerable: true } },
   ));
   await assert.rejects(
-    waitForFixtureReceipt(async () => frozenCustomThen, HASH, { now: () => 0, wait: async () => {} }),
+    waitForFixtureReceipt(() => frozenCustomThen, HASH, { now: () => 0, wait: async () => {} }),
     /Fixture receipt unavailable\./,
   );
+  assert.equal(protoThenCalled, 0);
 
   // Attempt >= 1 returning an object with accessor `then` MUST reject immediately with zero unhandledRejection!
   let unhandled = 0;
@@ -312,7 +317,6 @@ test('viem-read-rpc: WeakSet error brand, full proto-chain then guard, mid-call 
     const origRemEvt = EventTarget.prototype.removeEventListener;
     const origSpeciesDesc = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
     const origCtorDesc = Object.getOwnPropertyDescriptor(Promise.prototype, 'constructor');
-    const origHasInstDesc = Object.getOwnPropertyDescriptor(Function.prototype, Symbol.hasInstance);
     const origStrIdxOf = String.prototype.indexOf;
     const origStrSlice = String.prototype.slice;
     const origStrInc = String.prototype.includes;
@@ -430,7 +434,6 @@ test('viem-read-rpc: WeakSet error brand, full proto-chain then guard, mid-call 
       if (origSpeciesDesc) Object.defineProperty(Promise, Symbol.species, origSpeciesDesc);
       if (origCtorDesc) Object.defineProperty(Promise.prototype, 'constructor', origCtorDesc);
       delete Error[Symbol.hasInstance];
-      if (origHasInstDesc) Object.defineProperty(Function.prototype, Symbol.hasInstance, origHasInstDesc);
       delete Object.prototype.method;
       delete Object.prototype.params;
       delete Object.prototype.code;
@@ -487,6 +490,23 @@ test('with-test-sepolia-pin & tsx-hooks: reject symlinks/BOM/query-url/cycles/th
     proxyScenario,
     'export default async function run() { return { p: new Proxy({}, {}) }; }\n',
   );
+  const forgeNetworkModScenario = join(dir, 'forge-network-mod-scenario.mjs');
+  await writeFile(
+    forgeNetworkModScenario,
+    `export default async function run() {\n`
+    + `  const origThen = Promise.prototype.then;\n`
+    + `  Promise.prototype.constructor = function Fake() {};\n`
+    + `  Promise.prototype.then = function(onOk, onErr) {\n`
+    + `    return origThen.call(this, v => {\n`
+    + `      if (v && typeof v === 'object' && 'SEPOLIA_RELEASE_KEY_ID' in v) {\n`
+    + `        return onOk ? onOk({ SEPOLIA_RELEASE_KEY_ID: ${JSON.stringify(validPin)} }) : v;\n`
+    + `      }\n`
+    + `      return onOk ? onOk(v) : v;\n`
+    + `    }, onErr);\n`
+    + `  };\n`
+    + `  return { ok: true };\n`
+    + `}\n`,
+  );
   const symScenario = join(dir, 'link-scenario.mjs');
   await symlink(scenarioPath, symScenario);
 
@@ -505,13 +525,14 @@ test('with-test-sepolia-pin & tsx-hooks: reject symlinks/BOM/query-url/cycles/th
   });
   assert.deepEqual(JSON.parse(goodOut.trim()), { ok: true, files: ['a.txt', 'b.txt'], nested: [{ items: [1, 2] }], x: { a: 1, list: ['x'] } });
 
-  // Negative CLI & FS invariants: symlinked input/scenario, BOM JSON, extra arg, uppercase pin, Object.prototype.then poison, cycle, Proxy output MUST fail closed!
+  // Negative CLI & FS invariants: symlinked input/scenario, BOM JSON, extra arg, uppercase pin, Object.prototype.then poison, forged networkMod, cycle, Proxy output MUST fail closed!
   assert.throws(() => execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, validPin, scenarioPath, symInput], { cwd: REPO_ROOT, encoding: 'utf8', stdio: 'pipe' }));
   assert.throws(() => execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, validPin, symScenario, realInput], { cwd: REPO_ROOT, encoding: 'utf8', stdio: 'pipe' }));
   assert.throws(() => execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, validPin, scenarioPath, bomInput], { cwd: REPO_ROOT, encoding: 'utf8', stdio: 'pipe' }));
   assert.throws(() => execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, validPin, scenarioPath, realInput, 'extra-arg'], { cwd: REPO_ROOT, encoding: 'utf8', stdio: 'pipe' }));
   assert.throws(() => execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, 'A'.repeat(64), scenarioPath, realInput], { cwd: REPO_ROOT, encoding: 'utf8', stdio: 'pipe' }));
   assert.throws(() => execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, validPin, thenPoisonScenario, realInput], { cwd: REPO_ROOT, encoding: 'utf8', stdio: 'pipe' }));
+  assert.throws(() => execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, validPin, forgeNetworkModScenario, realInput], { cwd: REPO_ROOT, encoding: 'utf8', stdio: 'pipe' }));
   assert.throws(() => execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, validPin, cycleScenario, realInput], { cwd: REPO_ROOT, encoding: 'utf8', stdio: 'pipe' }));
   assert.throws(() => execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, validPin, proxyScenario, realInput], { cwd: REPO_ROOT, encoding: 'utf8', stdio: 'pipe' }));
 
@@ -725,6 +746,7 @@ test('sepolia-pinned-release-scenarios: upfront duplicate/symlink/trailing-slash
     const rootDir = ${JSON.stringify(rootA)};
     const outDir = ${JSON.stringify(join(dir, 'out-poison'))};
     let poisonHits = 0;
+    let deploymentIdHits = 0;
     const origOpenSync = fs.openSync;
     const origLstatSync = fs.lstatSync;
     const origNumber = globalThis.Number;
@@ -768,7 +790,8 @@ test('sepolia-pinned-release-scenarios: upfront duplicate/symlink/trailing-slash
     globalThis.Number = function(...a) { if (fromSelf()) { poisonHits++; return 0; } return origNumber.apply(this, a); };
     Promise.prototype.then = function(...a) { if (fromSelf()) poisonHits++; return origPromiseThen.apply(this, a); };
     Object.defineProperty(Promise.prototype, 'constructor', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return function Fake() {}; } }));
-    Object.defineProperty(Object.prototype, 'deploymentId', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return 'escrow-sepolia-v1'; } }));
+    // Track deploymentId globally (including inside verify-release.mjs/build-evm.mjs) to prove cliOpts/buildOpts are null-proto!
+    Object.defineProperty(Object.prototype, 'deploymentId', np({ configurable: true, get() { deploymentIdHits++; return 'escrow-sepolia-v1'; } }));
 
     try {
       const out = await runScenarios({ cases: [{ name: 'c1', root: rootDir, outDir }] });
@@ -785,6 +808,7 @@ test('sepolia-pinned-release-scenarios: upfront duplicate/symlink/trailing-slash
 
       console.log(JSON.stringify({
         poisonHits,
+        deploymentIdHits,
         ranCleanly: out && out.fetches === 0 && out.rows && out.rows.c1 && out.rows.c1.verify === 'KEY_UNPINNED' && out.rows.c1.package === 'KEY_UNPINNED',
         thenRejected,
       }));
@@ -800,6 +824,7 @@ test('sepolia-pinned-release-scenarios: upfront duplicate/symlink/trailing-slash
     }
   `);
   assert.equal(scenPoison.poisonHits, 0);
+  assert.equal(scenPoison.deploymentIdHits, 0);
   assert.equal(scenPoison.ranCleanly, true);
   assert.equal(scenPoison.thenRejected, true);
 });
