@@ -1,10 +1,12 @@
 /** Test-only evidence assertion. Call with decoded records read from durable encrypted storage immediately before a fixture wallet send. */
 import assert from 'node:assert/strict';
+import { types } from 'node:util';
 
 const NativeBigInt = BigInt;
 const arrayIsArray = Array.isArray;
 const arrayProto = Array.prototype;
 const bigIntToString = BigInt.prototype.toString;
+const isProxy = types.isProxy;
 const jsonParse = JSON.parse;
 const numberIsSafeInteger = Number.isSafeInteger;
 const objectCreate = Object.create;
@@ -16,17 +18,25 @@ const objectProto = Object.prototype;
 const reflectApply = Reflect.apply;
 const reflectOwnKeys = Reflect.ownKeys;
 const stringCharCodeAt = String.prototype.charCodeAt;
+const stringSlice = String.prototype.slice;
 
 const PREPARED_FIELDS = objectFreeze(['v', 'chainId', 'from', 'to', 'data', 'value', 'nonce', 'preparedAtBlock']);
 const TX_FIELDS = objectFreeze(['from', 'to', 'data', 'value', 'nonce', 'chainId']);
+const MAX_PREPARED_JSON_CHARS = 65536;
 
 function isOwnEnumData(desc) {
   return desc !== undefined && objectHasOwn(desc, 'enumerable') && desc.enumerable === true &&
     objectHasOwn(desc, 'value');
 }
 
+function isPlainNonProxy(value) {
+  if (typeof value !== 'object' || value === null || arrayIsArray(value) || isProxy(value)) return false;
+  const proto = objectGetPrototypeOf(value);
+  return proto === objectProto || proto === null;
+}
+
 function ownData(target, key) {
-  if (typeof target !== 'object' || target === null) return undefined;
+  if (!isPlainNonProxy(target)) return undefined;
   const desc = objectGetOwnPropertyDescriptor(target, key);
   return isOwnEnumData(desc) ? desc.value : undefined;
 }
@@ -46,10 +56,50 @@ function isCanonicalIndexBelow(key, len) {
   return value >= 0 && value < len;
 }
 
+function checkStrictJson(source) {
+  assert.ok(source.length > 0 && source.length <= MAX_PREPARED_JSON_CHARS, 'preparedRequest size out of bounds');
+  const stackKind = objectCreate(null);
+  const stackExpectKey = objectCreate(null);
+  const stackKeys = objectCreate(null);
+  let depth = 0;
+  const len = source.length;
+  for (let index = 0; index < len; index++) {
+    const ch = reflectApply(stringCharCodeAt, source, [index]);
+    if (ch === 34) {
+      const start = index;
+      for (index++; index < len; index++) {
+        const cur = reflectApply(stringCharCodeAt, source, [index]);
+        if (cur === 92) index++;
+        else if (cur === 34) break;
+      }
+      assert.ok(index < len, 'unterminated string in preparedRequest');
+      if (depth > 0 && stackKind[depth - 1] === 1 && stackExpectKey[depth - 1] === true) {
+        const key = jsonParse(reflectApply(stringSlice, source, [start, index + 1]));
+        const seen = stackKeys[depth - 1];
+        assert.notEqual(seen[key], true, 'duplicate key in preparedRequest');
+        seen[key] = true;
+        stackExpectKey[depth - 1] = false;
+      }
+    } else if (ch === 123 || ch === 91) {
+      assert.ok(depth < 4, 'preparedRequest nesting depth exceeded');
+      const isObj = ch === 123;
+      stackKind[depth] = isObj ? 1 : 0;
+      stackExpectKey[depth] = isObj;
+      stackKeys[depth] = isObj ? objectCreate(null) : null;
+      depth++;
+    } else if (ch === 125 || ch === 93) {
+      const expectedKind = ch === 125 ? 1 : 0;
+      assert.ok(depth > 0 && stackKind[depth - 1] === expectedKind, 'mismatched bracket in preparedRequest');
+      depth--;
+    } else if (ch === 44 && depth > 0 && stackKind[depth - 1] === 1) {
+      stackExpectKey[depth - 1] = true;
+    }
+  }
+  assert.equal(depth, 0, 'unbalanced structure in preparedRequest');
+}
+
 function exactPlainObject(value, fields, label) {
-  assert.ok(typeof value === 'object' && value !== null && !arrayIsArray(value), `${label} must be a plain object`);
-  const proto = objectGetPrototypeOf(value);
-  assert.ok(proto === objectProto || proto === null, `${label} must have a plain prototype`);
+  assert.ok(isPlainNonProxy(value), `${label} must be a non-Proxy plain object`);
   const expected = objectCreate(null);
   for (let i = 0; i < fields.length; i++) expected[fields[i]] = true;
   const out = objectCreate(null);
@@ -113,6 +163,7 @@ function hexQuantity(decimalStr) {
 function walletTransaction(intent) {
   const preparedRequest = ownData(intent, 'preparedRequest');
   assert.equal(typeof preparedRequest, 'string', 'preparedRequest must be a JSON string');
+  checkStrictJson(preparedRequest);
   const parsed = jsonParse(preparedRequest);
   const prepared = exactPlainObject(parsed, PREPARED_FIELDS, 'preparedRequest');
   assert.equal(prepared.v, 1);
@@ -145,10 +196,11 @@ function sameTx(left, right) {
 }
 
 export function assertLocalnetSendMarked(intents, transaction, profileId) {
+  assert.ok(typeof profileId === 'string' && profileId.length > 0, 'profileId must be a non-empty string');
   assert.ok(
-    typeof intents === 'object' && intents !== null && arrayIsArray(intents) &&
+    typeof intents === 'object' && intents !== null && arrayIsArray(intents) && !isProxy(intents) &&
       objectGetPrototypeOf(intents) === arrayProto,
-    'intents must be a plain array',
+    'intents must be a non-Proxy plain array',
   );
   const lenDesc = objectGetOwnPropertyDescriptor(intents, 'length');
   assert.ok(
@@ -166,17 +218,21 @@ export function assertLocalnetSendMarked(intents, transaction, profileId) {
 
   let matchedCount = 0;
   let marker;
+  let markerSubmission;
   for (let i = 0; i < len; i++) {
     const desc = objectGetOwnPropertyDescriptor(intents, i);
     assert.ok(isOwnEnumData(desc), 'intent slot must be an own enumerable data property');
     const intent = desc.value;
+    if (!isPlainNonProxy(intent)) continue;
     if (ownData(intent, 'state') !== 'broadcast-unknown') continue;
     const binding = ownData(intent, 'binding');
     const submission = ownData(intent, 'submission');
+    if (!isPlainNonProxy(binding) || !isPlainNonProxy(submission)) continue;
     if (ownData(binding, 'chain') !== 'evm' || ownData(submission, 'chain') !== 'evm') continue;
     if (sameTx(walletTransaction(intent), expectedTx)) {
       matchedCount++;
       marker = intent;
+      markerSubmission = submission;
     }
   }
   assert.equal(matchedCount, 1, 'one durable marker precedes the exact wallet transaction');
@@ -187,17 +243,17 @@ export function assertLocalnetSendMarked(intents, transaction, profileId) {
   const updatedAt = ownData(marker, 'updatedAt');
   assert.ok(
     numberIsSafeInteger(sendMarkedAt) && sendMarkedAt >= 0 &&
-      numberIsSafeInteger(createdAt) && numberIsSafeInteger(updatedAt) &&
+      numberIsSafeInteger(createdAt) && createdAt >= 0 &&
+      numberIsSafeInteger(updatedAt) &&
       sendMarkedAt >= createdAt && sendMarkedAt <= updatedAt,
     'the durable marker has a valid persisted timestamp',
   );
   assert.equal(ownData(marker, 'account'), expectedTx.from, 'the durable journal account matches the wallet send');
-  const sub = ownData(marker, 'submission');
   assert.equal(
-    ownData(sub, 'nonce'),
+    ownData(markerSubmission, 'nonce'),
     reflectApply(bigIntToString, NativeBigInt(expectedTx.nonce), [10]),
     'the durable journal nonce matches the wallet send',
   );
-  assert.equal(ownData(sub, 'hash'), null, 'the pre-send marker has no returned transaction hash');
+  assert.equal(ownData(markerSubmission, 'hash'), null, 'the pre-send marker has no returned transaction hash');
   return marker;
 }

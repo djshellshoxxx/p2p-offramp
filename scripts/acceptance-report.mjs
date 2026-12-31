@@ -8,8 +8,8 @@ import { lstat, open } from 'node:fs/promises';
 import { isMain } from './lib/is-main.mjs';
 import { evaluateGate } from '../packages/security/src/acceptance-gates.ts';
 
-const NativeBufferAlloc = Buffer.alloc;
 const NativeErrorProto = Error.prototype;
+const NativeUint8Array = Uint8Array;
 const NativeWeakSet = WeakSet;
 const jsonParse = JSON.parse;
 const jsonStringify = JSON.stringify;
@@ -21,8 +21,9 @@ const objectProto = Object.prototype;
 const reflectApply = Reflect.apply;
 const stringCharCodeAt = String.prototype.charCodeAt;
 const stringSlice = String.prototype.slice;
-const typedArrayProto = objectGetPrototypeOf(Uint8Array.prototype);
-const typedArraySubarray = objectGetOwnPropertyDescriptor(typedArrayProto, 'subarray').value;
+const typedArrayProto = objectGetPrototypeOf(NativeUint8Array.prototype);
+const typedArrayBufferGet = objectGetOwnPropertyDescriptor(typedArrayProto, 'buffer').get;
+const typedArrayByteOffsetGet = objectGetOwnPropertyDescriptor(typedArrayProto, 'byteOffset').get;
 const typedArrayFill = objectGetOwnPropertyDescriptor(typedArrayProto, 'fill').value;
 const weakSetAdd = WeakSet.prototype.add;
 const weakSetHas = WeakSet.prototype.has;
@@ -106,7 +107,8 @@ function checkJsonStructure(source) {
       stackKeys[depth] = isObj ? objectCreate(null) : null;
       depth++;
     } else if (ch === 125 || ch === 93) {
-      if (depth <= 0) throw makeInvalid();
+      const expectedKind = ch === 125 ? 1 : 0;
+      if (depth <= 0 || stackKind[depth - 1] !== expectedKind) throw makeInvalid();
       depth--;
     } else if (ch === 44 && depth > 0 && stackKind[depth - 1] === 1) {
       stackExpectKey[depth - 1] = true;
@@ -125,15 +127,20 @@ async function jsonFile(path) {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.dev !== initial.dev || stat.ino !== initial.ino) throw makeInvalid();
     if (stat.size > MAX_INPUT_BYTES) limit();
-    buffer = NativeBufferAlloc(stat.size + 1);
+    const capacity = stat.size + 1;
+    buffer = new NativeUint8Array(capacity);
     let length = 0;
-    while (length < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+    while (length < capacity) {
+      const { bytesRead } = await handle.read(buffer, length, capacity - length, length);
       if (!bytesRead) break;
       length += bytesRead;
     }
     if (length > stat.size) limit();
-    const view = reflectApply(typedArraySubarray, buffer, [0, length]);
+    const view = new NativeUint8Array(
+      reflectApply(typedArrayBufferGet, buffer, []),
+      reflectApply(typedArrayByteOffsetGet, buffer, []),
+      length,
+    );
     const source = reflectApply(decodeUtf8, decoder, [view]);
     checkJsonStructure(source);
     return jsonParse(source);

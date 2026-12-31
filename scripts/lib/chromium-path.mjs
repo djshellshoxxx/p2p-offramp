@@ -1,12 +1,16 @@
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { types } from 'node:util';
 
 const bundledRoot = '/opt/pw-browsers';
+const NativeBigInt = BigInt;
+const isProxy = types.isProxy;
 const objectCreate = Object.create;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const objectHasOwn = Object.hasOwn;
 const reflectApply = Reflect.apply;
 const stringCharCodeAt = String.prototype.charCodeAt;
+const stringSlice = String.prototype.slice;
 const stringTrim = String.prototype.trim;
 
 function hasNul(value) {
@@ -26,24 +30,22 @@ function startsWithLiteral(value, prefix) {
 
 function parseChromiumBuildNumber(name) {
   const prefix = 'chromium-';
-  if (typeof name !== 'string' || name.length <= prefix.length || !startsWithLiteral(name, prefix)) return -1;
-  let num = 0;
+  if (typeof name !== 'string' || name.length <= prefix.length || !startsWithLiteral(name, prefix)) return null;
   for (let i = prefix.length; i < name.length; i++) {
     const ch = reflectApply(stringCharCodeAt, name, [i]);
-    if (ch < 48 || ch > 57) return -1;
-    num = num * 10 + (ch - 48);
+    if (ch < 48 || ch > 57) return null;
   }
-  return num;
+  return NativeBigInt(reflectApply(stringSlice, name, [prefix.length]));
 }
 
 function sortBuildsDesc(items, n) {
   if (n <= 1) return items;
   let src = items;
   let dst = objectCreate(null);
-  for (let width = 1; width < n; width <<= 1) {
-    for (let left = 0; left < n; left += width << 1) {
+  for (let width = 1; width < n; width *= 2) {
+    for (let left = 0; left < n; left += width * 2) {
       const mid = left + width < n ? left + width : n;
-      const right = left + (width << 1) < n ? left + (width << 1) : n;
+      const right = left + width * 2 < n ? left + width * 2 : n;
       let i = left;
       let j = mid;
       let k = left;
@@ -65,20 +67,24 @@ function sortBuildsDesc(items, n) {
  * Resolve the Chromium executable for the browser fixtures. Order: P2P_CHROMIUM, the system
  * package path, then the newest bundled Playwright Chromium. Undefined lets playwright-core choose.
  */
-export function resolveChromiumPath(env = process.env) {
-  if (typeof env === 'object' && env !== null) {
+export function resolveChromiumPath(env = process.env, root = bundledRoot) {
+  if (typeof env === 'object' && env !== null && !isProxy(env)) {
     const desc = objectGetOwnPropertyDescriptor(env, 'P2P_CHROMIUM');
-    if (desc !== undefined && objectHasOwn(desc, 'value') && typeof desc.value === 'string') {
+    if (
+      desc !== undefined && objectHasOwn(desc, 'enumerable') && desc.enumerable === true &&
+      objectHasOwn(desc, 'value') && typeof desc.value === 'string'
+    ) {
       const configured = desc.value;
       if (reflectApply(stringTrim, configured, []).length > 0 && !hasNul(configured)) {
         return configured;
       }
     }
   }
-  if (existsSync('/usr/bin/chromium')) return '/usr/bin/chromium';
+  const scanRoot = typeof root === 'string' && root.length > 0 && !hasNul(root) ? root : bundledRoot;
+  if (scanRoot === bundledRoot && existsSync('/usr/bin/chromium')) return '/usr/bin/chromium';
   let entries;
   try {
-    entries = readdirSync(bundledRoot);
+    entries = readdirSync(scanRoot);
   } catch {
     return undefined;
   }
@@ -87,7 +93,7 @@ export function resolveChromiumPath(env = process.env) {
   for (let i = 0; i < entries.length; i++) {
     const name = entries[i];
     const num = parseChromiumBuildNumber(name);
-    if (num >= 0) {
+    if (num !== null) {
       const rec = objectCreate(null);
       rec.name = name;
       rec.num = num;
@@ -99,14 +105,14 @@ export function resolveChromiumPath(env = process.env) {
     const build = sorted[i].name;
     let dirs;
     try {
-      dirs = readdirSync(join(bundledRoot, build));
+      dirs = readdirSync(join(scanRoot, build));
     } catch {
       continue;
     }
     for (let j = 0; j < dirs.length; j++) {
       const dir = dirs[j];
       if (typeof dir !== 'string' || !startsWithLiteral(dir, 'chrome-linux')) continue;
-      const candidate = join(bundledRoot, build, dir, 'chrome');
+      const candidate = join(scanRoot, build, dir, 'chrome');
       if (existsSync(candidate)) return candidate;
     }
   }
