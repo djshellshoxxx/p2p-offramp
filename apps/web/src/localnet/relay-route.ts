@@ -4,6 +4,7 @@ import { parseLocalnetRelayUrl } from './config.ts';
 
 const NativeError = Error;
 const NativeAbortController = AbortController;
+const NativeAbortSignal = AbortSignal;
 const NativeSet = Set;
 const objectCreate = Object.create;
 const objectFreeze = Object.freeze;
@@ -13,6 +14,8 @@ const objectHasOwn = Object.hasOwn;
 const objectPrototype = Object.prototype;
 const arrayIsArray = Array.isArray;
 const reflectApply = Reflect.apply;
+const reflectOwnKeys = Reflect.ownKeys;
+const symbolIterator = Symbol.iterator;
 const setAdd = NativeSet.prototype.add;
 const setDelete = NativeSet.prototype.delete;
 const setClear = NativeSet.prototype.clear;
@@ -20,7 +23,8 @@ const setForEach = NativeSet.prototype.forEach;
 const setSizeGet = objectGetOwnPropertyDescriptor(NativeSet.prototype, 'size')!.get!;
 const abortControllerAbort = NativeAbortController.prototype.abort;
 const abortControllerSignalGet = objectGetOwnPropertyDescriptor(NativeAbortController.prototype, 'signal')!.get!;
-const abortSignalAbortedGet = objectGetOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
+const abortSignalAny = typeof NativeAbortSignal.any === 'function' ? NativeAbortSignal.any : undefined;
+const abortSignalAbortedGet = objectGetOwnPropertyDescriptor(NativeAbortSignal.prototype, 'aborted')!.get!;
 const eventTargetAdd = EventTarget.prototype.addEventListener;
 const eventTargetRemove = EventTarget.prototype.removeEventListener;
 
@@ -30,6 +34,8 @@ const ONCE_OPTION: AddEventListenerOptions = (() => {
   return objectFreeze(opts) as AddEventListenerOptions;
 })();
 
+const RUN_CANCELLED = objectFreeze({ ok: false as const, error: 'CANCELLED' as const });
+const RUN_UNAVAILABLE = objectFreeze({ ok: false as const, error: 'ROUTE_UNAVAILABLE' as const });
 const MISSING = {};
 
 function isPlainRecord(input: unknown): input is Record<string, unknown> {
@@ -44,8 +50,34 @@ function ownData(input: object, key: string): unknown {
   return desc.value;
 }
 
+function isNativeAbortSignal(candidate: unknown): candidate is AbortSignal {
+  if (typeof candidate !== 'object' || candidate === null) return false;
+  if (abortSignalAny === undefined) {
+    try { reflectApply(abortSignalAbortedGet, candidate, []); return true; }
+    catch { return false; }
+  }
+  try {
+    let yielded = false;
+    const iter = objectCreate(null) as { next: () => { done: boolean; value: unknown } };
+    iter.next = () => {
+      const res = objectCreate(null) as { done: boolean; value: unknown };
+      if (yielded) { res.done = true; res.value = undefined; return res; }
+      yielded = true;
+      res.done = false;
+      res.value = candidate;
+      return res;
+    };
+    const iterable = objectCreate(null) as Record<symbol, () => unknown>;
+    iterable[symbolIterator] = () => iter;
+    reflectApply(abortSignalAny, NativeAbortSignal, [iterable]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function isSignalAborted(signal: unknown): boolean {
-  if (typeof signal !== 'object' || signal === null) return true;
+  if (!isNativeAbortSignal(signal)) return true;
   try {
     return reflectApply(abortSignalAbortedGet, signal, []) as boolean;
   } catch {
@@ -71,10 +103,17 @@ export function createLocalnetRelayRoute(relayUrl: string, current: () => boolea
   const broker: RelayBroker = objectFreeze<RelayBroker>({
     authorize(request) {
       if (!active()) return 'CANCELLED';
-      if (!isPlainRecord(request)) return 'POLICY_BLOCKED';
-      const channel = ownData(request, 'channel');
-      const endpointId = ownData(request, 'endpointId');
-      const method = ownData(request, 'method');
+      let channel: unknown, endpointId: unknown, method: unknown;
+      try {
+        if (!isPlainRecord(request)) return 'POLICY_BLOCKED';
+        const keys = reflectOwnKeys(request);
+        if (keys.length !== 3) return 'POLICY_BLOCKED';
+        channel = ownData(request, 'channel');
+        endpointId = ownData(request, 'endpointId');
+        method = ownData(request, 'method');
+      } catch {
+        return 'POLICY_BLOCKED';
+      }
       if (channel !== 'relay' || endpointId !== LOCALNET_RELAY_ENDPOINT.endpointId ||
           (method !== 'read' && method !== 'publish')) return 'POLICY_BLOCKED';
       const inUse = (reflectApply(setSizeGet, permits, []) as number) + (reflectApply(setSizeGet, scopeDisposers, []) as number);
@@ -88,16 +127,19 @@ export function createLocalnetRelayRoute(relayUrl: string, current: () => boolea
       let expectedURL: unknown = undefined;
       let optSignal: unknown = undefined;
       if (options !== undefined) {
-        if (!isPlainRecord(options)) return 'CANCELLED';
-        const urlDesc = objectGetOwnPropertyDescriptor(options, 'expectedURL');
-        if (urlDesc !== undefined) {
-          if (!objectHasOwn(urlDesc, 'value')) return 'CANCELLED';
-          expectedURL = urlDesc.value;
-        }
-        const sigDesc = objectGetOwnPropertyDescriptor(options, 'signal');
-        if (sigDesc !== undefined) {
-          if (!objectHasOwn(sigDesc, 'value')) return 'CANCELLED';
-          optSignal = sigDesc.value;
+        try {
+          if (!isPlainRecord(options)) return 'CANCELLED';
+          const keys = reflectOwnKeys(options);
+          for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            if (key !== 'expectedURL' && key !== 'signal') return 'CANCELLED';
+            const desc = objectGetOwnPropertyDescriptor(options, key);
+            if (!desc || !objectHasOwn(desc, 'value')) return 'CANCELLED';
+            if (key === 'expectedURL') expectedURL = desc.value;
+            else optSignal = desc.value;
+          }
+        } catch {
+          return 'CANCELLED';
         }
       }
       if (optSignal !== undefined && isSignalAborted(optSignal)) return 'CANCELLED';
@@ -129,14 +171,14 @@ export function createLocalnetRelayRoute(relayUrl: string, current: () => boolea
         signal: controllerSignal,
         current: isCurrent,
         async run(operation) {
-          if (used || !isCurrent()) return objectFreeze({ ok: false as const, error: 'CANCELLED' as const });
-          if (typeof operation !== 'function') return objectFreeze({ ok: false as const, error: 'ROUTE_UNAVAILABLE' as const });
+          if (used || !isCurrent()) return RUN_CANCELLED;
+          if (typeof operation !== 'function') return RUN_UNAVAILABLE;
           used = true;
           try {
             const value = await operation(controllerSignal);
-            return isCurrent() ? objectFreeze({ ok: true as const, value }) : objectFreeze({ ok: false as const, error: 'CANCELLED' as const });
+            return isCurrent() ? objectFreeze({ ok: true as const, value }) : RUN_CANCELLED;
           } catch {
-            return objectFreeze({ ok: false as const, error: 'ROUTE_UNAVAILABLE' as const });
+            return isCurrent() ? RUN_UNAVAILABLE : RUN_CANCELLED;
           }
         },
         dispose,

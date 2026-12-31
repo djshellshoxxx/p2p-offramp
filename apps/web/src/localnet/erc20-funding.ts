@@ -16,7 +16,7 @@ interface Options {
 
 const NativeBigInt = BigInt;
 const NativePromise = Promise;
-const promiseRace = NativePromise.race;
+const NativeAbortSignal = AbortSignal;
 const bigIntToString = NativeBigInt.prototype.toString;
 const objectCreate = Object.create;
 const objectFreeze = Object.freeze;
@@ -28,7 +28,9 @@ const arrayIsArray = Array.isArray;
 const reflectApply = Reflect.apply;
 const stringCharCodeAt = String.prototype.charCodeAt;
 const stringSlice = String.prototype.slice;
-const abortSignalAbortedGet = objectGetOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
+const symbolIterator = Symbol.iterator;
+const abortSignalAny = typeof NativeAbortSignal.any === 'function' ? NativeAbortSignal.any : undefined;
+const abortSignalAbortedGet = objectGetOwnPropertyDescriptor(NativeAbortSignal.prototype, 'aborted')!.get!;
 const eventTargetAdd = EventTarget.prototype.addEventListener;
 const eventTargetRemove = EventTarget.prototype.removeEventListener;
 
@@ -36,12 +38,34 @@ const ALLOWANCE_SELECTOR = selectorOf('allowance(address,address)');
 const BALANCE_OF_SELECTOR = selectorOf('balanceOf(address)');
 const ZERO_ADDRESS_PADDING = '000000000000000000000000';
 const MAX_CODE_HEX_LEN = 2 + 24_576 * 2;
+const UINT256_LIMIT = 1n << 256n;
+const MISSING = {};
 
 const ONCE_OPTION: AddEventListenerOptions = (() => {
   const opts = objectCreate(null) as { once: boolean };
   opts.once = true;
   return objectFreeze(opts) as AddEventListenerOptions;
 })();
+
+function isPlainRecord(input: unknown): input is Record<string, unknown> {
+  if (typeof input !== 'object' || input === null || arrayIsArray(input)) return false;
+  try {
+    const proto: unknown = objectGetPrototypeOf(input);
+    return proto === objectPrototype || proto === null;
+  } catch {
+    return false;
+  }
+}
+
+function ownData(input: object, key: string): unknown {
+  try {
+    const desc = objectGetOwnPropertyDescriptor(input, key);
+    if (!desc || !objectHasOwn(desc, 'value')) return MISSING;
+    return desc.value;
+  } catch {
+    return MISSING;
+  }
+}
 
 function isLowerHexChar(c: number): boolean {
   return (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
@@ -57,16 +81,20 @@ function hasHexPrefix(value: string): boolean {
     (reflectApply(stringCharCodeAt, value, [1]) as number) === 120;
 }
 
-function isCanonicalUintDecimal(input: unknown): input is string {
-  if (typeof input !== 'string' || input.length < 1 || input.length > 78) return false;
+function parseCanonicalUint256(input: unknown): bigint | null {
+  if (typeof input !== 'string' || input.length < 1 || input.length > 78) return null;
   const first = reflectApply(stringCharCodeAt, input, [0]) as number;
-  if (input.length === 1) return first >= 48 && first <= 57;
-  if (first < 49 || first > 57) return false;
-  for (let i = 1; i < input.length; i++) {
-    const c = reflectApply(stringCharCodeAt, input, [i]) as number;
-    if (c < 48 || c > 57) return false;
+  if (input.length === 1) {
+    if (first < 48 || first > 57) return null;
+  } else {
+    if (first < 49 || first > 57) return null;
+    for (let i = 1; i < input.length; i++) {
+      const c = reflectApply(stringCharCodeAt, input, [i]) as number;
+      if (c < 48 || c > 57) return null;
+    }
   }
-  return true;
+  const parsed = NativeBigInt(input);
+  return parsed < UINT256_LIMIT ? parsed : null;
 }
 
 function isNonZeroLowerAddress(input: unknown): input is string {
@@ -106,11 +134,9 @@ function word(value: unknown): string {
 }
 
 function own(input: unknown, key: string): unknown {
-  if (typeof input !== 'object' || input === null || arrayIsArray(input)) return fail('INTEGRITY_FAILURE');
-  const proto: unknown = objectGetPrototypeOf(input);
-  if (proto !== objectPrototype && proto !== null) return fail('INTEGRITY_FAILURE');
-  const descriptor = objectGetOwnPropertyDescriptor(input, key);
-  return descriptor && objectHasOwn(descriptor, 'value') ? descriptor.value : fail('INTEGRITY_FAILURE');
+  if (!isPlainRecord(input)) return fail('INTEGRITY_FAILURE');
+  const val = ownData(input, key);
+  return val === MISSING ? fail('INTEGRITY_FAILURE') : val;
 }
 
 function quantity(input: unknown): string {
@@ -146,6 +172,32 @@ const same = (left: { readonly height: string; readonly hash: string; readonly t
   right: { readonly height: string; readonly hash: string; readonly timestampSeconds: string }): boolean =>
   left.height === right.height && left.hash === right.hash && left.timestampSeconds === right.timestampSeconds;
 
+function isNativeAbortSignal(candidate: unknown): candidate is AbortSignal {
+  if (typeof candidate !== 'object' || candidate === null) return false;
+  if (abortSignalAny === undefined) {
+    try { reflectApply(abortSignalAbortedGet, candidate, []); return true; }
+    catch { return false; }
+  }
+  try {
+    let yielded = false;
+    const iter = objectCreate(null) as { next: () => { done: boolean; value: unknown } };
+    iter.next = () => {
+      const res = objectCreate(null) as { done: boolean; value: unknown };
+      if (yielded) { res.done = true; res.value = undefined; return res; }
+      yielded = true;
+      res.done = false;
+      res.value = candidate;
+      return res;
+    };
+    const iterable = objectCreate(null) as Record<symbol, () => unknown>;
+    iterable[symbolIterator] = () => iter;
+    reflectApply(abortSignalAny, NativeAbortSignal, [iterable]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function isSignalAborted(signal: AbortSignal): boolean {
   try {
     return reflectApply(abortSignalAbortedGet, signal, []) as boolean;
@@ -154,22 +206,37 @@ function isSignalAborted(signal: AbortSignal): boolean {
   }
 }
 
+function readFundingStateFields(state: unknown): { readonly allowance: bigint; readonly balance: bigint } | null {
+  try {
+    if (!isPlainRecord(state)) return null;
+    if (ownData(state, 'settled') !== true) return null;
+    const rawBalance = ownData(state, 'balanceBaseUnits');
+    const rawAllowance = ownData(state, 'allowanceBaseUnits');
+    const balance = parseCanonicalUint256(rawBalance);
+    const allowance = parseCanonicalUint256(rawAllowance);
+    if (balance === null || allowance === null) return null;
+    return { allowance, balance };
+  } catch {
+    return null;
+  }
+}
+
 /** Only the approved principal or zero can be proposed. Existing non-exact allowance is reset before replacement. */
 export function nextErc20Approval(amountBaseUnits: string, state: Erc20FundingState): string | null {
-  if (typeof state !== 'object' || state === null || state.settled !== true) return null;
-  if (!isCanonicalUintDecimal(amountBaseUnits) ||
-      !isCanonicalUintDecimal(state.balanceBaseUnits) ||
-      !isCanonicalUintDecimal(state.allowanceBaseUnits)) return null;
-  if (NativeBigInt(state.balanceBaseUnits) < NativeBigInt(amountBaseUnits) || state.allowanceBaseUnits === amountBaseUnits) return null;
-  return state.allowanceBaseUnits === '0' ? amountBaseUnits : '0';
+  const amount = parseCanonicalUint256(amountBaseUnits);
+  if (amount === null) return null;
+  const fields = readFundingStateFields(state);
+  if (fields === null) return null;
+  if (fields.balance < amount || fields.allowance === amount) return null;
+  return fields.allowance === 0n ? amountBaseUnits : '0';
 }
 
 export function erc20FundingReady(amountBaseUnits: string, state: Erc20FundingState): boolean {
-  if (typeof state !== 'object' || state === null || state.settled !== true) return false;
-  if (!isCanonicalUintDecimal(amountBaseUnits) ||
-      !isCanonicalUintDecimal(state.balanceBaseUnits) ||
-      !isCanonicalUintDecimal(state.allowanceBaseUnits)) return false;
-  return state.allowanceBaseUnits === amountBaseUnits && NativeBigInt(state.balanceBaseUnits) >= NativeBigInt(amountBaseUnits);
+  const amount = parseCanonicalUint256(amountBaseUnits);
+  if (amount === null) return false;
+  const fields = readFundingStateFields(state);
+  if (fields === null) return false;
+  return fields.allowance === amount && fields.balance >= amount;
 }
 
 /** The caller first validates the registry's chain/genesis/escrow runtime with EvmChainReader.validateLive. */
@@ -184,28 +251,32 @@ export async function readErc20FundingState(options: Options): Promise<Erc20Fund
   const genesisHash = options.genesisHash;
   const rawAnchor = options.anchor;
   if (typeof request !== 'function' || typeof assertCurrent !== 'function' ||
-      typeof signal !== 'object' || signal === null || typeof rawAnchor !== 'object' || rawAnchor === null ||
       !isNonZeroLowerAddress(token) || !isNonZeroLowerAddress(seller) || !isNonZeroLowerAddress(spender) ||
       !isLowerHexHash64(genesisHash)) {
     fail('INVALID_INPUT');
   }
-  const anchorHeight = rawAnchor.height;
-  const anchorHash = rawAnchor.hash;
-  const anchorTimestampSeconds = rawAnchor.timestampSeconds;
-  if (!isCanonicalUintDecimal(anchorHeight) || !isLowerHexHash64(anchorHash) || !isCanonicalUintDecimal(anchorTimestampSeconds)) {
+  if (!isNativeAbortSignal(signal)) fail('CANCELLED');
+  if (!isPlainRecord(rawAnchor)) fail('INVALID_INPUT');
+  const anchorHeight = ownData(rawAnchor, 'height');
+  const anchorHash = ownData(rawAnchor, 'hash');
+  const anchorTimestampSeconds = ownData(rawAnchor, 'timestampSeconds');
+  if (parseCanonicalUint256(anchorHeight) === null || !isLowerHexHash64(anchorHash) || parseCanonicalUint256(anchorTimestampSeconds) === null) {
     fail('INVALID_INPUT');
   }
-  const anchor = { height: anchorHeight, hash: anchorHash, timestampSeconds: anchorTimestampSeconds };
+  const anchor = { height: anchorHeight as string, hash: anchorHash, timestampSeconds: anchorTimestampSeconds as string };
   const allowanceData = `0x${ALLOWANCE_SELECTOR}${addressHexWord(seller)}${addressHexWord(spender)}`;
   const balanceData = `0x${BALANCE_OF_SELECTOR}${addressHexWord(seller)}`;
-  let active = true, stop!: () => void;
+  let active = true;
+  let activeStop: ((err: unknown) => void) | null = null;
   const guard = (): void => { if (!active || isSignalAborted(signal)) fail('CANCELLED'); assertCurrent(); };
-  const stopped = new NativePromise<never>((_, reject) => {
-    stop = () => {
-      active = false;
-      try { fail(isSignalAborted(signal) ? 'CANCELLED' : 'TIMEOUT'); } catch (error) { reject(error); }
-    };
-  });
+  const stop = () => {
+    active = false;
+    let err: unknown;
+    try { fail(isSignalAborted(signal) ? 'CANCELLED' : 'TIMEOUT'); } catch (e) { err = e; }
+    const notify = activeStop;
+    activeStop = null;
+    if (notify) notify(err);
+  };
   let timer: ReturnType<typeof setTimeout> | undefined;
   let listenerAdded = false;
   try {
@@ -244,9 +315,20 @@ export async function readErc20FundingState(options: Options): Promise<Erc20Fund
         settled: finalized.allowanceBaseUnits === current.allowanceBaseUnits && finalized.code === current.code,
       });
     };
-    return await (reflectApply(promiseRace, NativePromise, [[read(), stopped]]) as Promise<Erc20FundingState>);
+    return await new NativePromise<Erc20FundingState>((resolve, reject) => {
+      let settled = false;
+      const onOk = (value: Erc20FundingState) => { if (!settled) { settled = true; activeStop = null; resolve(value); } };
+      const onErr = (err: unknown) => { if (!settled) { settled = true; activeStop = null; reject(err); } };
+      activeStop = onErr;
+      if (!active) { stop(); return; }
+      void (async () => {
+        try { onOk(await read()); }
+        catch (err) { onErr(err); }
+      })();
+    });
   } finally {
     active = false;
+    activeStop = null;
     if (timer !== undefined) { try { clearTimeout(timer); } catch { /* Best-effort timer cleanup. */ } }
     if (listenerAdded) { try { reflectApply(eventTargetRemove, signal, ['abort', stop]); } catch { /* Best-effort listener cleanup. */ } }
   }

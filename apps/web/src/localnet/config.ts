@@ -287,11 +287,18 @@ export function localnetConfigDocument(option: unknown): Readonly<LocalnetConfig
 }
 
 const loopbackRpc = (value: string): boolean => {
+  if (typeof value !== 'string' || containsForbiddenUrlChar(value)) return false;
   try {
     const url = new NativeURL(value);
+    const href = reflectApply(urlHrefGet, url, []) as string;
     const protocol = reflectApply(urlProtocolGet, url, []) as string;
     const hostname = reflectApply(urlHostnameGet, url, []) as string;
-    return protocol === 'http:' && (hostname === '127.0.0.1' || hostname === '[::1]');
+    const username = reflectApply(urlUsernameGet, url, []) as string;
+    const password = reflectApply(urlPasswordGet, url, []) as string;
+    const search = reflectApply(urlSearchGet, url, []) as string;
+    const hash = reflectApply(urlHashGet, url, []) as string;
+    return href === value && protocol === 'http:' && (hostname === '127.0.0.1' || hostname === '[::1]') &&
+      !username && !password && !search && !hash;
   } catch { return false; }
 };
 
