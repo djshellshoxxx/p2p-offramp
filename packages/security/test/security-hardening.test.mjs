@@ -358,3 +358,233 @@ test('release-update-store.ts defeats Object.prototype.value smuggling, RegExp.t
     txAborts: 1,
   });
 });
+
+test('Round 2 security hardening: toJSON key-confusion, archiveBytes SAB/OOB, importKey iterator/base64url/strict-bool, Promise.then/species, advance abort, proxy acceptedRelease', async () => {
+  // 1. content-policy: OOB resizable ArrayBuffer + full Object.prototype descriptor pollution
+  const rab = new ArrayBuffer(16, { maxByteLength: 32 });
+  const oobView = new Uint8Array(rab, 8, 4);
+  rab.resize(4);
+  assert.throws(() => decodePlainText(oobView, 'order'), e => e instanceof ContentBoundaryError && e.code === 'INVALID_INPUT');
+
+  // 2. release-locator: Critical #1 (Object.prototype.toJSON signer substitution), Medium #6 (archiveBytes SAB/OOB -> ASSET_MISMATCH),
+  //    Medium #7 (decodeBase64url / globalThis.String tamper), Medium #8 (Array.prototype[Symbol.iterator] on subtle.importKey), Low #13 (non-boolean subtle.verify)
+  const locRes = runIsolatedSubprocess(`
+    import { verifyRelease } from ${JSON.stringify(RELEASE_MANIFEST_URL)};
+    import { verifyReleaseLocator } from ${JSON.stringify(RELEASE_LOCATOR_URL)};
+    import { locatorFixture } from ${JSON.stringify(LOCATOR_FIXTURE_URL)};
+    const fA = locatorFixture();
+    const fB = locatorFixture();
+    const relB = await verifyRelease(fB.release.bytes, fB.release.envelope, [fB.release.key], 0, { ...fB.release.options, channel: fB.release.manifest.channel });
+    // Forged locator signed by attacker keyA but claiming keyId of keyB (same manifest bindings as fB)
+    const forgedEnv = { ...fA.makeEnvelope(fB.bytes), keyId: fB.release.keyId };
+
+    // Critical #1: Object.prototype.toJSON tries to substitute keyB thumbprint when hashing keyA
+    let toJsonActive = false;
+    Object.defineProperty(Object.prototype, 'toJSON', {
+      configurable: true,
+      writable: true,
+      value() {
+        if (toJsonActive) return this;
+        if (this && this.kty === 'EC' && this.x === fA.release.key.x) {
+          toJsonActive = true;
+          try { return { crv: fB.release.key.crv, kty: fB.release.key.kty, x: fB.release.key.x, y: fB.release.key.y }; }
+          finally { toJsonActive = false; }
+        }
+        return this;
+      },
+    });
+    let toJsonAttack, toJsonValid;
+    try {
+      toJsonAttack = await verifyReleaseLocator(fB.bytes, forgedEnv, relB.value, [fA.release.key, fB.release.key]);
+      toJsonValid = await verifyReleaseLocator(fB.bytes, fB.envelope, relB.value, [fB.release.key]);
+    } finally {
+      delete Object.prototype.toJSON;
+    }
+
+    // Medium #6: archiveBytes SAB & OOB resizable ArrayBuffer MUST classify as ASSET_MISMATCH
+    const sabArchive = new Uint8Array(new SharedArrayBuffer(fB.archive.length));
+    sabArchive.set(fB.archive);
+    const sabArchiveRes = await verifyReleaseLocator(fB.bytes, fB.envelope, relB.value, [fB.release.key], { archiveBytes: sabArchive });
+    const oobRab = new ArrayBuffer(16, { maxByteLength: 32 });
+    const oobArchive = new Uint8Array(oobRab, 8, 4);
+    oobRab.resize(4);
+    const oobArchiveRes = await verifyReleaseLocator(fB.bytes, fB.envelope, relB.value, [fB.release.key], { archiveBytes: oobArchive });
+
+    // Medium #7 & #8: Array.prototype[Symbol.iterator], String.prototype.replaceAll, Uint8Array.from, globalThis.atob, globalThis.String tampering
+    const patches = [
+      [Array.prototype, Symbol.iterator, { value() { throw new Error('tampered Array iterator'); }, configurable: true, writable: true }],
+      [Uint8Array.prototype, Symbol.iterator, { value() { throw new Error('tampered U8 iterator'); }, configurable: true, writable: true }],
+      [Uint8Array, 'from', { value: () => { throw new Error('tampered U8.from'); }, configurable: true, writable: true }],
+      [Uint8Array, Symbol.hasInstance, { value: () => false, configurable: true, writable: true }],
+      [String.prototype, 'replaceAll', { value: () => { throw new Error('tampered replaceAll'); }, configurable: true, writable: true }],
+      [globalThis, 'atob', { value: () => { throw new Error('tampered atob'); }, configurable: true, writable: true }],
+      [globalThis, 'String', { value: () => { throw new Error('tampered String'); }, configurable: true, writable: true }],
+    ];
+    const saved = [];
+    for (let i = 0; i < patches.length; i++) {
+      const p = patches[i];
+      saved[i] = [p[0], p[1], Object.getOwnPropertyDescriptor(p[0], p[1])];
+    }
+    for (let i = 0; i < patches.length; i++) {
+      const p = patches[i];
+      Object.defineProperty(p[0], p[1], p[2]);
+    }
+    let tamperedValidRes;
+    try {
+      tamperedValidRes = await verifyReleaseLocator(fB.bytes, fB.envelope, relB.value, [fB.release.key], { archiveBytes: fB.archive });
+    } finally {
+      for (let i = saved.length - 1; i >= 0; i--) {
+        const s = saved[i];
+        if (s[2]) Object.defineProperty(s[0], s[1], s[2]); else delete s[0][s[1]];
+      }
+    }
+
+    // Low #13: truthy non-boolean subtle.verify return MUST be rejected as SIGNATURE_INVALID
+    const origVerify = globalThis.crypto.subtle.verify;
+    globalThis.crypto.subtle.verify = async () => 'not-a-boolean';
+    let truthyVerifyRes;
+    try {
+      truthyVerifyRes = await verifyReleaseLocator(fB.bytes, fB.envelope, relB.value, [fB.release.key]);
+    } finally {
+      globalThis.crypto.subtle.verify = origVerify;
+    }
+
+    process.stdout.write(JSON.stringify({
+      toJsonAttackOk: toJsonAttack.ok,
+      toJsonAttackCode: toJsonAttack.ok ? null : toJsonAttack.error.code,
+      toJsonValidOk: toJsonValid.ok,
+      sabArchiveCode: sabArchiveRes.ok ? 'BYPASSED' : sabArchiveRes.error.code,
+      oobArchiveCode: oobArchiveRes.ok ? 'BYPASSED' : oobArchiveRes.error.code,
+      tamperedValidOk: tamperedValidRes.ok,
+      truthyVerifyCode: truthyVerifyRes.ok ? 'BYPASSED' : truthyVerifyRes.error.code,
+    }));
+  `);
+  assert.deepEqual(locRes, {
+    toJsonAttackOk: false,
+    toJsonAttackCode: 'SIGNATURE_INVALID',
+    toJsonValidOk: true,
+    sabArchiveCode: 'ASSET_MISMATCH',
+    oobArchiveCode: 'ASSET_MISMATCH',
+    tamperedValidOk: true,
+    truthyVerifyCode: 'SIGNATURE_INVALID',
+  });
+
+  // 3. release-update-store: High #2 (Promise.prototype.then), High #3 (Promise[Symbol.species]),
+  //    Medium #10 (2nd current() aborts before store.put), Low #12 (revoked Proxy in acceptedRelease), Low #16 (throwing db.transaction)
+  const storeRes = runIsolatedSubprocess(`
+    import { IndexedDbAcceptedReleaseStore, acceptedRelease } from ${JSON.stringify(RELEASE_STORE_URL)};
+    Object.defineProperty(globalThis, 'isSecureContext', { configurable: true, value: true });
+    const key = '1'.repeat(64), channel = 'fixture-beta';
+    const row = (seq) => ({ v: 1, channel, keyId: key, sequence: seq, manifestSha256: '2'.repeat(64) });
+
+    // Low #12: revoked Proxy in acceptedRelease -> STORAGE_UNAVAILABLE (not raw TypeError)
+    const { proxy: revoked, revoke } = Proxy.revocable({}, {});
+    revoke();
+    let revokedMsg = 'NO_THROW';
+    try { acceptedRelease(revoked, channel, key); } catch (e) { revokedMsg = e.message; }
+
+    // High #2 & #3: Promise.prototype.then and Promise[Symbol.species] tampering
+    let stored = row(5);
+    let putCalls = 0;
+    const makeFactory = (throwTx = false) => ({
+      open() {
+        const req = {};
+        queueMicrotask(() => {
+          req.result = {
+            close() {},
+            transaction() {
+              if (throwTx) throw new Error('RAW_DOM_INVALID_STATE');
+              let aborted = false, pending;
+              const tx = {
+                abort() { if (aborted) return; aborted = true; queueMicrotask(() => tx.onabort?.()); },
+                objectStore() {
+                  return {
+                    get() {
+                      const g = { result: structuredClone(stored), transaction: tx };
+                      queueMicrotask(() => {
+                        if (aborted) return;
+                        g.onsuccess?.();
+                        queueMicrotask(() => {
+                          if (aborted) return;
+                          if (pending !== undefined) stored = structuredClone(pending);
+                          tx.oncomplete?.();
+                        });
+                      });
+                      return g;
+                    },
+                    put(v) { putCalls++; pending = structuredClone(v); },
+                  };
+                },
+              };
+              return tx;
+            },
+          };
+          req.onsuccess?.();
+        });
+        return req;
+      },
+    });
+
+    let thenHits = 0;
+    const origThenDesc = Object.getOwnPropertyDescriptor(Promise.prototype, 'then');
+    const origSpeciesDesc = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+    Object.defineProperty(Promise.prototype, 'then', {
+      configurable: true,
+      writable: true,
+      value(...args) { thenHits++; return origThenDesc.value.apply(this, args); },
+    });
+    Object.defineProperty(Promise, Symbol.species, {
+      configurable: true,
+      get() { throw new Error('SPECIES_BOOM'); },
+    });
+    let readSeq = null, advStatus = null, closeOk = false;
+    try {
+      const store = new IndexedDbAcceptedReleaseStore(channel, key, makeFactory());
+      const r = await store.read(new AbortController().signal);
+      readSeq = r?.sequence ?? null;
+      advStatus = await store.advance(row(5), row(6), new AbortController().signal, () => {});
+      store.close();
+      closeOk = true;
+    } finally {
+      Object.defineProperty(Promise.prototype, 'then', origThenDesc);
+      Object.defineProperty(Promise, Symbol.species, origSpeciesDesc);
+    }
+
+    // Medium #10: 2nd current() call aborts signal without throwing -> store.put MUST NOT be invoked
+    putCalls = 0;
+    const ac2 = new AbortController();
+    let currentCalls = 0;
+    const store2 = new IndexedDbAcceptedReleaseStore(channel, key, makeFactory());
+    const adv2Msg = await store2.advance(row(6), row(7), ac2.signal, () => {
+      if (++currentCalls === 2) ac2.abort();
+    }).then(() => 'BYPASSED', e => e.message);
+    store2.close();
+
+    // Low #16: db.transaction throwing raw DOMException -> STORAGE_UNAVAILABLE
+    const store3 = new IndexedDbAcceptedReleaseStore(channel, key, makeFactory(true));
+    const txErrMsg = await store3.read(new AbortController().signal).then(() => 'BYPASSED', e => e.message);
+    store3.close();
+
+    process.stdout.write(JSON.stringify({
+      revokedMsg,
+      thenHits,
+      readSeq,
+      advStatus,
+      closeOk,
+      adv2Msg,
+      putCallsAfter2ndAbort: putCalls,
+      txErrMsg,
+    }));
+  `);
+  assert.deepEqual(storeRes, {
+    revokedMsg: 'STORAGE_UNAVAILABLE',
+    thenHits: 0,
+    readSeq: 5,
+    advStatus: 'written',
+    closeOk: true,
+    adv2Msg: 'CANCELLED',
+    putCallsAfter2ndAbort: 0,
+    txErrMsg: 'STORAGE_UNAVAILABLE',
+  });
+});
+

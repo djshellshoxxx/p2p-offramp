@@ -17,8 +17,6 @@ const stringCharCodeAt = String.prototype.charCodeAt;
 const setAdd = NativeSet.prototype.add;
 const setDelete = NativeSet.prototype.delete;
 const setForEach = NativeSet.prototype.forEach;
-const promiseThen = NativePromise.prototype.then;
-const promiseReject = NativePromise.reject;
 const abortSignalAbortedGet = objectGetOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
 const eventTargetAddEventListener = EventTarget.prototype.addEventListener;
 const eventTargetRemoveEventListener = EventTarget.prototype.removeEventListener;
@@ -73,26 +71,28 @@ export interface AcceptedReleaseStore {
 }
 export function acceptedRelease(input:unknown,channel:string,keyId:string):AcceptedRelease|null{
   if(input===null)return null;
-  if(typeof input!=='object'||input===null||objectGetPrototypeOf(input)!==objectPrototype)throw NativeError('STORAGE_UNAVAILABLE');
-  const keys=reflectOwnKeys(input);
-  if(keys.length!==ACCEPTED_FIELDS.length)throw NativeError('STORAGE_UNAVAILABLE');
-  for(let i=0;i<keys.length;i++){
-    const k=keys[i];
-    if(typeof k!=='string'||!hasField(ACCEPTED_FIELDS,k))throw NativeError('STORAGE_UNAVAILABLE');
-  }
-  const data:Record<string,unknown>=objectCreate(null) as Record<string,unknown>;
-  for(let i=0;i<ACCEPTED_FIELDS.length;i++){
-    const field=ACCEPTED_FIELDS[i]!;
-    const d=objectGetOwnPropertyDescriptor(input,field);
-    if(!d||d.enumerable!==true||!objectHasOwn(d,'value'))throw NativeError('STORAGE_UNAVAILABLE');
-    const desc=objectCreate(null) as PropertyDescriptor;
-    desc.value=d.value;desc.writable=true;desc.enumerable=true;desc.configurable=true;
-    objectDefineProperty(data,field,desc);
-  }
-  if(data.v!==1||data.channel!==channel||data.keyId!==keyId||typeof data.sequence!=='number'||
-     !numberIsSafeInteger(data.sequence)||objectIs(data.sequence,-0)||data.sequence<1||
-     !isLowerHex64(data.manifestSha256))throw NativeError('STORAGE_UNAVAILABLE');
-  return objectFreeze({v:1,channel,keyId,sequence:data.sequence,manifestSha256:data.manifestSha256});
+  try{
+    if(typeof input!=='object'||input===null||objectGetPrototypeOf(input)!==objectPrototype)throw NativeError('STORAGE_UNAVAILABLE');
+    const keys=reflectOwnKeys(input);
+    if(keys.length!==ACCEPTED_FIELDS.length)throw NativeError('STORAGE_UNAVAILABLE');
+    for(let i=0;i<keys.length;i++){
+      const k=keys[i];
+      if(typeof k!=='string'||!hasField(ACCEPTED_FIELDS,k))throw NativeError('STORAGE_UNAVAILABLE');
+    }
+    const data:Record<string,unknown>=objectCreate(null) as Record<string,unknown>;
+    for(let i=0;i<ACCEPTED_FIELDS.length;i++){
+      const field=ACCEPTED_FIELDS[i]!;
+      const d=objectGetOwnPropertyDescriptor(input,field);
+      if(!d||d.enumerable!==true||!objectHasOwn(d,'value'))throw NativeError('STORAGE_UNAVAILABLE');
+      const desc=objectCreate(null) as PropertyDescriptor;
+      desc.value=d.value;desc.writable=true;desc.enumerable=true;desc.configurable=true;
+      objectDefineProperty(data,field,desc);
+    }
+    if(data.v!==1||data.channel!==channel||data.keyId!==keyId||typeof data.sequence!=='number'||
+       !numberIsSafeInteger(data.sequence)||objectIs(data.sequence,-0)||data.sequence<1||
+       !isLowerHex64(data.manifestSha256))throw NativeError('STORAGE_UNAVAILABLE');
+    return objectFreeze({v:1,channel,keyId,sequence:data.sequence,manifestSha256:data.manifestSha256});
+  }catch{throw NativeError('STORAGE_UNAVAILABLE');}
 }
 const same=(a:AcceptedRelease|null,b:AcceptedRelease|null)=>a===null?b===null:b!==null&&a.sequence===b.sequence&&a.manifestSha256===b.manifestSha256&&a.keyId===b.keyId&&a.channel===b.channel;
 export class IndexedDbAcceptedReleaseStore implements AcceptedReleaseStore {
@@ -100,52 +100,70 @@ export class IndexedDbAcceptedReleaseStore implements AcceptedReleaseStore {
   readonly channel:string;readonly keyId:string;readonly factory:IDBFactory|undefined;
   constructor(channel:string,keyId:string,factory:IDBFactory|undefined=globalThis.indexedDB){this.channel=channel;this.keyId=keyId;this.factory=factory;}
   #open():Promise<IDBDatabase>{
-    if(this.#closed||!this.factory||globalThis.isSecureContext!==true)return reflectApply(promiseReject,NativePromise,[NativeError('STORAGE_UNAVAILABLE')]) as Promise<IDBDatabase>;
+    if(this.#closed||!this.factory||globalThis.isSecureContext!==true)return new NativePromise<IDBDatabase>((_,reject)=>{reject(NativeError('STORAGE_UNAVAILABLE'));});
     if(this.#database)return this.#database;
     let cancel=()=>{};
-    const opening=new NativePromise<IDBDatabase>((resolve,reject)=>{
+    let opening!:Promise<IDBDatabase>;
+    opening=new NativePromise<IDBDatabase>((resolve,reject)=>{
       let failed=false;
-      const fail=()=>{failed=true;reject(NativeError('STORAGE_UNAVAILABLE'));};cancel=fail;
+      const fail=()=>{
+        failed=true;
+        if(this.#database===opening){this.#database=undefined;this.#cancelOpen=undefined;}
+        reject(NativeError('STORAGE_UNAVAILABLE'));
+      };
+      cancel=fail;
       let request:IDBOpenDBRequest;try{request=this.factory!.open('p2p-offramp-accepted-releases',1);}catch{fail();return;}
       request.onupgradeneeded=()=>{if(!request.result.objectStoreNames.contains('accepted'))request.result.createObjectStore('accepted');};
       request.onerror=fail;request.onblocked=fail;
-      request.onsuccess=()=>{const db=request.result;if(this.#closed||failed||this.#database!==opening){db.close();fail();return;}db.onversionchange=()=>this.close();resolve(db);};});
+      request.onsuccess=()=>{
+        const db=request.result;
+        if(this.#closed||failed||this.#database!==opening){db.close();fail();return;}
+        this.#cancelOpen=undefined;
+        db.onversionchange=()=>this.close();
+        resolve(db);
+      };
+    });
     this.#database=opening;this.#cancelOpen=cancel;
     // Failed attempts are retryable only through a later explicit operation. Late native results cannot replace it.
-    void reflectApply(promiseThen,opening,[()=>{if(this.#database===opening)this.#cancelOpen=undefined;},()=>{
-      if(this.#database===opening){this.#database=undefined;this.#cancelOpen=undefined;}
-    }]);return opening;
+    // Attach an engine-level await observer (avoids Promise.prototype.then & Promise[Symbol.species]) so orphaned rejections never crash.
+    void (async()=>{try{await opening;}catch{if(this.#database===opening){this.#database=undefined;this.#cancelOpen=undefined;}}})();
+    return opening;
   }
   #waitForOpen(signal:AbortSignal):Promise<IDBDatabase>{
     // Retire only this operation. Other callers and later explicit operations share the native open.
     const opening=this.#open();
     return new NativePromise<IDBDatabase>((resolve,reject)=>{
-      const abort=()=>{removeAbortListener(signal,abort);reject(NativeError('CANCELLED'));};
-      try{addAbortListener(signal,abort);}catch{reject(NativeError('CANCELLED'));return;}
-      void reflectApply(promiseThen,opening,[
-        (db:IDBDatabase)=>{removeAbortListener(signal,abort);resolve(db);},
-        (error:unknown)=>{removeAbortListener(signal,abort);reject(error);},
-      ]);
+      let settled=false;
+      const finishResolve=(db:IDBDatabase)=>{if(settled)return;settled=true;removeAbortListener(signal,abort);resolve(db);};
+      const finishReject=(error:unknown)=>{if(settled)return;settled=true;removeAbortListener(signal,abort);reject(error);};
+      const abort=()=>{finishReject(NativeError('CANCELLED'));};
+      try{addAbortListener(signal,abort);}catch{finishReject(NativeError('CANCELLED'));return;}
+      void (async()=>{try{finishResolve(await opening);}catch(error){finishReject(error);}})();
       if(isAborted(signal))abort();
     });
   }
   async #run<T>(mode:IDBTransactionMode,signal:AbortSignal,work:(store:IDBObjectStore,finish:(value:T)=>void)=>void):Promise<T>{
     if(isAborted(signal)||this.#closed)throw NativeError('CANCELLED');const db=await this.#waitForOpen(signal);if(isAborted(signal)||this.#closed)throw NativeError('CANCELLED');
-    return new NativePromise<T>((resolve,reject)=>{const tx=db.transaction('accepted',mode,STRICT_TX_OPTIONS);reflectApply(setAdd,this.#transactions,[tx]);let output:T,done=false;
-      const abort=()=>{try{tx.abort();}catch{}};
+    return await new NativePromise<T>((resolve,reject)=>{
+      let tx:IDBTransaction;
+      try{tx=db.transaction('accepted',mode,STRICT_TX_OPTIONS);}catch{reject(NativeError('STORAGE_UNAVAILABLE'));return;}
+      reflectApply(setAdd,this.#transactions,[tx]);let output:T,done=false,settled=false;
       const end=()=>{reflectApply(setDelete,this.#transactions,[tx]);removeAbortListener(signal,abort);};
-      try{addAbortListener(signal,abort);}catch{end();abort();reject(NativeError('CANCELLED'));return;}
-      tx.oncomplete=()=>{end();if(!done)reject(NativeError('STORAGE_UNAVAILABLE'));else resolve(output);};
-      tx.onerror=tx.onabort=()=>{end();reject(NativeError(isAborted(signal)?'CANCELLED':'STORAGE_UNAVAILABLE'));};
+      const resolveOnce=(value:T)=>{if(settled)return;settled=true;end();resolve(value);};
+      const rejectOnce=(error:Error)=>{if(settled)return;settled=true;end();reject(error);};
+      const abort=()=>{try{tx.abort();}catch{rejectOnce(NativeError(isAborted(signal)?'CANCELLED':'STORAGE_UNAVAILABLE'));}};
+      try{addAbortListener(signal,abort);}catch{abort();rejectOnce(NativeError('CANCELLED'));return;}
+      tx.oncomplete=()=>{if(!done)rejectOnce(NativeError('STORAGE_UNAVAILABLE'));else resolveOnce(output);};
+      tx.onerror=tx.onabort=()=>{rejectOnce(NativeError(isAborted(signal)?'CANCELLED':'STORAGE_UNAVAILABLE'));};
       try{if(isAborted(signal))abort();else work(tx.objectStore('accepted'),value=>{output=value;done=true;});}catch{abort();}
     });
   }
   read(signal:AbortSignal):Promise<AcceptedRelease|null>{return this.#run('readonly',signal,(store,finish)=>{const get=store.get(this.channel+'\n'+this.keyId);get.onsuccess=()=>{try{finish(acceptedRelease(get.result===undefined?null:get.result,this.channel,this.keyId));}catch{get.transaction?.abort();}};});}
-  advance(expected:AcceptedRelease|null,next:AcceptedRelease,signal:AbortSignal,current:()=>void):Promise<'written'|'same'|'conflict'>{
-    const before=acceptedRelease(expected,this.channel,this.keyId),after=acceptedRelease(next,this.channel,this.keyId);if(!after)return reflectApply(promiseReject,NativePromise,[NativeError('STORAGE_UNAVAILABLE')]) as Promise<'written'|'same'|'conflict'>;
-    return this.#run('readwrite',signal,(store,finish)=>{const key=this.channel+'\n'+this.keyId,get=store.get(key);get.onsuccess=()=>{try{reflectApply(current,undefined,[]);if(isAborted(signal))throw NativeError();const actual=acceptedRelease(get.result===undefined?null:get.result,this.channel,this.keyId);
+  async advance(expected:AcceptedRelease|null,next:AcceptedRelease,signal:AbortSignal,current:()=>void):Promise<'written'|'same'|'conflict'>{
+    const before=acceptedRelease(expected,this.channel,this.keyId),after=acceptedRelease(next,this.channel,this.keyId);if(!after)throw NativeError('STORAGE_UNAVAILABLE');
+    return await this.#run('readwrite',signal,(store,finish)=>{const key=this.channel+'\n'+this.keyId,get=store.get(key);get.onsuccess=()=>{try{reflectApply(current,undefined,[]);if(isAborted(signal)||this.#closed)throw NativeError();const actual=acceptedRelease(get.result===undefined?null:get.result,this.channel,this.keyId);
       if(same(actual,after)){finish('same');return;}if(!same(actual,before)||actual&&after.sequence<=actual.sequence){finish('conflict');return;}
-      reflectApply(current,undefined,[]);store.put(after,key);finish('written');}catch{get.transaction?.abort();}};});
+      reflectApply(current,undefined,[]);if(isAborted(signal)||this.#closed)throw NativeError();store.put(after,key);finish('written');}catch{get.transaction?.abort();}};});
   }
-  close():void{if(this.#closed)return;this.#closed=true;const database=this.#database;this.#database=undefined;this.#cancelOpen?.();this.#cancelOpen=undefined;reflectApply(setForEach,this.#transactions,[(tx:IDBTransaction)=>{try{tx.abort();}catch{}}]);if(database)void reflectApply(promiseThen,database,[(db:IDBDatabase)=>db.close(),()=>{}]);}
+  close():void{if(this.#closed)return;this.#closed=true;const database=this.#database;this.#database=undefined;this.#cancelOpen?.();this.#cancelOpen=undefined;reflectApply(setForEach,this.#transactions,[(tx:IDBTransaction)=>{try{tx.abort();}catch{}}]);if(database)void (async()=>{try{(await database).close();}catch{}})();}
 }

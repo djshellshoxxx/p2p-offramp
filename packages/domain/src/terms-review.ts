@@ -204,6 +204,7 @@ function copyRecord(input: unknown): Record<string, unknown> | null {
 function copyAgreement(input: unknown): Record<string, unknown> | null {
   const agreement = copyRecord(input);
   if (agreement === null) return null;
+  if (!objectHasOwn(agreement, 'capabilities')) return agreement;
   const capabilities = agreement.capabilities;
   if (!arrayIsArray(capabilities)) { defineOwnData(agreement, 'capabilities', null); return agreement; }
   const length: unknown = capabilities.length;
@@ -215,7 +216,9 @@ function copyAgreement(input: unknown): Record<string, unknown> | null {
     defineOwnData(agreement, 'capabilities', sentinel);
   } else {
     const copiedCaps: (Record<string, unknown> | null)[] = [];
-    for (let i = 0; i < length; i++) defineOwnData(copiedCaps, i, copyRecord(capabilities[i]));
+    for (let i = 0; i < length; i++) {
+      defineOwnData(copiedCaps, i, objectHasOwn(capabilities, i) ? copyRecord(capabilities[i]) : null);
+    }
     defineOwnData(agreement, 'capabilities', copiedCaps);
   }
   return agreement;
@@ -305,23 +308,24 @@ async function digestHex(sha256: Sha256, bytes: Uint8Array): Promise<string | nu
     copy = new NativeUint8Array(len);
     reflectApply(copyBytes, copy, [bytes]);
   } catch { return null; }
-  let view: Uint8Array<ArrayBuffer>;
+  const copyBuffer = reflectApply(viewBuffer, copy, []) as ArrayBufferLike;
   try {
     const digest: unknown = await reflectApply(sha256, undefined, [copy]);
+    if (digest === copyBuffer) return null;
     const digestLen = reflectApply(arrayBufferByteLengthGet, digest, []) as number;
     if (arrayBufferDetachedGet && reflectApply(arrayBufferDetachedGet, digest, []) === true) return null;
     if (digestLen !== 32) return null;
-    view = new NativeUint8Array(digest as ArrayBuffer, 0, 32);
+    const view = new NativeUint8Array(digest as ArrayBuffer, 0, 32);
+    let out = '';
+    for (let i = 0; i < 32; i++) {
+      const byte = view[i]!;
+      out += HEX_CHARS[byte >> 4]! + HEX_CHARS[byte & 0x0f]!;
+    }
+    return out;
   } catch { return null; }
   finally {
     try { reflectApply(typedArrayFill, copy, [0]); } catch { /* custom sha256 detached copy */ }
   }
-  let out = '';
-  for (let i = 0; i < 32; i++) {
-    const byte = view[i]!;
-    out += HEX_CHARS[byte >> 4]! + HEX_CHARS[byte & 0x0f]!;
-  }
-  return out;
 }
 
 /** Bytes → frozen result. Never throws for any input; size is checked before decoding. */
@@ -343,7 +347,7 @@ export async function reviewTermsBytes(registry: RegistryLookup, bytes: Uint8Arr
   try { parsed = parseStrictJsonBytes(copy, MAX_TERMS_REVIEW_BYTES); }
   catch (error) { return reject(isValidationErrorCode(error) === 'LIMIT_EXCEEDED' ? 'TOO_LARGE' : 'MALFORMED'); }
   finally { reflectApply(typedArrayFill, copy, [0]); }
-  return reviewTermsDocument(registry, parsed, sha256);
+  return await reviewTermsDocument(registry, parsed, sha256);
 }
 
 /** Already-parsed document → frozen result. Never throws for any input. */
@@ -357,27 +361,37 @@ export async function reviewTermsDocument(registry: RegistryLookup, input: unkno
   try { const fields = exactFields(container.terms, TERMS_KEYS); terms = fields && canonicalTerms(fields); } catch { return reject('INVALID_TERMS'); }
   if (terms === null) return reject('INVALID_TERMS');
 
-  let agreement: PrivateAgreementV1, agreementBytes: Uint8Array<ArrayBuffer>, capabilityBytes: Uint8Array<ArrayBuffer>;
+  let agreement: PrivateAgreementV1;
   try {
     const copied = copyAgreement(container.privateAgreement);
     if (copied === null) return reject('INVALID_AGREEMENT');
     agreement = copied as unknown as PrivateAgreementV1;
   } catch { return reject('INVALID_AGREEMENT'); }
-  try { agreementBytes = encodePrivateAgreement(agreement); capabilityBytes = encodeCapabilities(agreement.capabilities); }
-  catch (error) {
-    // The encoders only ever see the plain-data copy, so anything thrown is a TermsError from this repository.
-    const code = isTermsErrorCode(error);
-    return reject(code === 'UNSUPPORTED_VERSION' ? 'UNSUPPORTED_FORMAT' : code === 'LIMIT_EXCEEDED' ? 'TOO_LARGE' : 'INVALID_AGREEMENT');
-  }
-  if (agreement.orderId !== terms.orderId || agreement.revision !== terms.revision) return reject('AGREEMENT_MISMATCH');
+  let agreementBytes: Uint8Array<ArrayBuffer> | undefined;
+  let capabilityBytes: Uint8Array<ArrayBuffer> | undefined;
+  let privateAgreementSha256: string | null;
+  let capabilitiesSha256: string | null;
+  try {
+    try { agreementBytes = encodePrivateAgreement(agreement); capabilityBytes = encodeCapabilities(agreement.capabilities); }
+    catch (error) {
+      // The encoders only ever see the plain-data copy, so anything thrown is a TermsError from this repository.
+      const code = isTermsErrorCode(error);
+      return reject(code === 'UNSUPPORTED_VERSION' ? 'UNSUPPORTED_FORMAT' : code === 'LIMIT_EXCEEDED' ? 'TOO_LARGE' : 'INVALID_AGREEMENT');
+    }
+    if (agreement.orderId !== terms.orderId || agreement.revision !== terms.revision) return reject('AGREEMENT_MISMATCH');
 
-  const privateAgreementSha256 = await digestHex(sha256, agreementBytes);
-  try { reflectApply(typedArrayFill, agreementBytes, [0]); } catch { /* ignore */ }
-  if (privateAgreementSha256 === null) return reject('UNAVAILABLE');
-  if (privateAgreementSha256 !== terms.privateAgreementHash) return reject('AGREEMENT_HASH_MISMATCH');
-  const capabilitiesSha256 = await digestHex(sha256, capabilityBytes);
-  if (capabilitiesSha256 === null) return reject('UNAVAILABLE');
-  if (capabilitiesSha256 !== terms.capabilitiesHash) return reject('CAPABILITIES_HASH_MISMATCH');
+    privateAgreementSha256 = await digestHex(sha256, agreementBytes);
+    try { reflectApply(typedArrayFill, agreementBytes, [0]); } catch { /* ignore */ }
+    agreementBytes = undefined;
+    if (privateAgreementSha256 === null) return reject('UNAVAILABLE');
+    if (privateAgreementSha256 !== terms.privateAgreementHash) return reject('AGREEMENT_HASH_MISMATCH');
+    capabilitiesSha256 = await digestHex(sha256, capabilityBytes);
+    if (capabilitiesSha256 === null) return reject('UNAVAILABLE');
+    if (capabilitiesSha256 !== terms.capabilitiesHash) return reject('CAPABILITIES_HASH_MISMATCH');
+  } finally {
+    if (agreementBytes) { try { reflectApply(typedArrayFill, agreementBytes, [0]); } catch { /* ignore */ } }
+    if (capabilityBytes) { try { reflectApply(typedArrayFill, capabilityBytes, [0]); } catch { /* ignore */ } }
+  }
 
   // Registry entries are read once into primitives; a lookup that throws or answers for another ID fails at its own step.
   let network: NetworkV1 | null, chainId: string, environment: NetworkV1['environment'];
@@ -399,6 +413,7 @@ export async function reviewTermsDocument(registry: RegistryLookup, input: unkno
   try {
     const kind = terms.assetKind, address = terms.asset;
     const assets = network.assets;
+    if (!arrayIsArray(assets)) return reject('UNSUPPORTED_ASSET');
     let entry: NetworkV1['assets'][number] | undefined;
     for (let i = 0; i < assets.length; i++) {
       const candidate = assets[i]!;
@@ -410,6 +425,7 @@ export async function reviewTermsDocument(registry: RegistryLookup, input: unkno
     if (entry === undefined) return reject('UNSUPPORTED_ASSET');
     const id = entry.id, decimals = entry.decimals;
     const supportedIds = deployment.supportedAssetIds;
+    if (!arrayIsArray(supportedIds)) return reject('UNSUPPORTED_ASSET');
     let supported = false;
     for (let i = 0; i < supportedIds.length; i++) {
       if (supportedIds[i] === id) { supported = true; break; }

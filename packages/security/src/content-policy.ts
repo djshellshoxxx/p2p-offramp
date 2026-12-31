@@ -39,7 +39,13 @@ const strictUtf8Decoder = (() => {
   opts.ignoreBOM = true;
   return new NativeTextDecoder('utf-8', opts);
 })();
-const urlPrototype = NativeURL.prototype;
+const urlPrototype = (() => {
+  let proto: object | null = NativeURL.prototype;
+  while (proto !== null && !objectGetOwnPropertyDescriptor(proto, 'href')) {
+    proto = objectGetPrototypeOf(proto) as object | null;
+  }
+  return proto ?? NativeURL.prototype;
+})();
 const urlProtocolGet = objectGetOwnPropertyDescriptor(urlPrototype, 'protocol')!.get!;
 const urlHostnameGet = objectGetOwnPropertyDescriptor(urlPrototype, 'hostname')!.get!;
 const urlUsernameGet = objectGetOwnPropertyDescriptor(urlPrototype, 'username')!.get!;

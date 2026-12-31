@@ -225,3 +225,145 @@ test('terms-review.ts defeats SAB/detached inputs, detached digest buffers, sha2
     okDoc: true,
   });
 });
+
+test('Round 2 terms-review hardening: Promise.then, sparse capabilities smuggling, missing-cap precedence, non-array registry, non-empty capabilities mapping, and agreementBytes zeroization', async () => {
+  const regBytes = new TextEncoder().encode(JSON.stringify(registryData));
+  const reg = new RegistryService();
+  assert.equal((await reg.load(regBytes, createHash('sha256').update(regBytes).digest('hex'))).ok, true);
+
+  // Low #14: missing capabilities key + v: 2 MUST return INVALID_AGREEMENT (key set beats v)
+  const missingCapDoc = await makeDoc();
+  missingCapDoc.privateAgreement.v = 2;
+  delete missingCapDoc.privateAgreement.capabilities;
+  assert.deepEqual(await reviewTermsDocument(reg, missingCapDoc, sha256), { ok: false, code: 'INVALID_AGREEMENT' });
+
+  // Low #15: faulty custom RegistryLookup returning string supportedAssetIds MUST return UNSUPPORTED_ASSET
+  const baseDoc = await makeDoc();
+  const net = reg.network('local-evm');
+  const dep = reg.deployment('local-evm', 'escrow-v1');
+  const stringSupportedLookup = {
+    network: () => ({ ...net, assets: [{ id: 'n', kind: 'native', address: null, decimals: 18, transferPolicy: 'exact-transfer' }] }),
+    deployment: () => ({ ...dep, supportedAssetIds: 'not-an-array' }),
+  };
+  assert.deepEqual(await reviewTermsDocument(stringSupportedLookup, baseDoc, sha256), { ok: false, code: 'UNSUPPORTED_ASSET' });
+
+  // Isolated subprocess: High #4 (zeroize agreementBytes on AGREEMENT_MISMATCH), High #5 (Promise.prototype.then in reviewTermsBytes),
+  // Medium #9 (sparse capabilities + Array.prototype[0] smuggling), non-empty capabilities mapping under Array.prototype.map tampering
+  const cap = { id: 'cap-alpha', version: '1', policyHash: 'ab'.repeat(32) };
+  const capDoc = await makeDoc();
+  capDoc.privateAgreement.capabilities = [cap];
+  capDoc.terms.privateAgreementHash = createHash('sha256').update(encodePrivateAgreement(capDoc.privateAgreement)).digest('hex');
+  capDoc.terms.capabilitiesHash = createHash('sha256').update(encodeCapabilities([cap])).digest('hex');
+
+  const res = runIsolatedSubprocess(`
+    import { createHash } from 'node:crypto';
+    import { RegistryService } from ${JSON.stringify(REGISTRY_URL)};
+    import { reviewTermsBytes, reviewTermsDocument } from ${JSON.stringify(TERMS_REVIEW_URL)};
+    const regBytes = new TextEncoder().encode(${JSON.stringify(JSON.stringify(registryData))});
+    const reg = new RegistryService();
+    await reg.load(regBytes, createHash('sha256').update(regBytes).digest('hex'));
+    const net = reg.network('local-evm');
+    const dep = reg.deployment('local-evm', 'escrow-v1');
+    const lookup = {
+      network: id => (id === 'local-evm' ? net : null),
+      deployment: (n, d) => (n === 'local-evm' && d === 'escrow-v1' ? dep : null),
+    };
+    const sha256 = async b => new Uint8Array(createHash('sha256').update(b).digest()).buffer;
+    const baseDoc = ${JSON.stringify(baseDoc)};
+    const capDoc = ${JSON.stringify(capDoc)};
+
+    // High #4: agreementBytes allocated during encodePrivateAgreement must be zeroed even on AGREEMENT_MISMATCH
+    const mismatchDoc = structuredClone(baseDoc);
+    mismatchDoc.privateAgreement.paymentInstructions = 'SECRET_IBAN_12345';
+    mismatchDoc.terms.revision = '2';
+    const capturedBuffers = [];
+    const NativeU8 = globalThis.Uint8Array;
+    globalThis.Uint8Array = new Proxy(NativeU8, {
+      construct(target, args, newTarget) {
+        const inst = Reflect.construct(target, args, newTarget);
+        if (inst.byteLength >= 32) capturedBuffers.push(inst);
+        return inst;
+      },
+    });
+    let mismatchRes;
+    try {
+      mismatchRes = await reviewTermsDocument(lookup, mismatchDoc, sha256);
+    } finally {
+      globalThis.Uint8Array = NativeU8;
+    }
+    const secretNeedle = new TextEncoder().encode('SECRET_IBAN_12345');
+    const containsNeedle = (buf) => {
+      for (let i = 0; i <= buf.length - secretNeedle.length; i++) {
+        let match = true;
+        for (let j = 0; j < secretNeedle.length; j++) if (buf[i + j] !== secretNeedle[j]) { match = false; break; }
+        if (match) return true;
+      }
+      return false;
+    };
+    const secretLeakedOnMismatch = capturedBuffers.some(containsNeedle);
+
+    // High #5: Promise.prototype.then MUST NOT be invoked by reviewTermsBytes
+    let thenHits = 0;
+    const origThenDesc = Object.getOwnPropertyDescriptor(Promise.prototype, 'then');
+    Object.defineProperty(Promise.prototype, 'then', {
+      configurable: true,
+      writable: true,
+      value(...args) { thenHits++; return origThenDesc.value.apply(this, args); },
+    });
+    let bytesRes;
+    try {
+      bytesRes = await reviewTermsBytes(lookup, new TextEncoder().encode(JSON.stringify(baseDoc)), sha256);
+    } finally {
+      Object.defineProperty(Promise.prototype, 'then', origThenDesc);
+    }
+
+    // Medium #9: sparse capabilities array MUST NOT inherit from Array.prototype[0]
+    const sparseDoc = structuredClone(capDoc);
+    sparseDoc.privateAgreement.capabilities = new Array(1);
+    Object.defineProperty(Array.prototype, 0, {
+      configurable: true,
+      writable: true,
+      value: ${JSON.stringify(cap)},
+    });
+    let sparseRes;
+    try {
+      sparseRes = await reviewTermsDocument(lookup, sparseDoc, sha256);
+    } finally {
+      delete Array.prototype[0];
+    }
+
+    // Non-empty capabilities mapping under Array.prototype.map tampering
+    const origMapDesc = Object.getOwnPropertyDescriptor(Array.prototype, 'map');
+    Object.defineProperty(Array.prototype, 'map', {
+      configurable: true,
+      writable: true,
+      value() { throw new Error('tampered map'); },
+    });
+    let capDocRes;
+    try {
+      capDocRes = await reviewTermsDocument(lookup, capDoc, sha256);
+    } finally {
+      Object.defineProperty(Array.prototype, 'map', origMapDesc);
+    }
+
+    process.stdout.write(JSON.stringify({
+      mismatchCode: mismatchRes.ok ? 'BYPASSED' : mismatchRes.code,
+      secretLeakedOnMismatch,
+      bytesOk: bytesRes.ok,
+      thenHits,
+      sparseCode: sparseRes.ok ? 'BYPASSED' : sparseRes.code,
+      capDocOk: capDocRes.ok,
+      capIds: capDocRes.ok ? capDocRes.value.unsupportedCapabilities : null,
+    }));
+  `);
+  assert.deepEqual(res, {
+    mismatchCode: 'AGREEMENT_MISMATCH',
+    secretLeakedOnMismatch: false,
+    bytesOk: true,
+    thenHits: 0,
+    sparseCode: 'INVALID_AGREEMENT',
+    capDocOk: true,
+    capIds: ['cap-alpha'],
+  });
+});
+
