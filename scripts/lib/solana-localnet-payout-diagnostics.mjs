@@ -1,31 +1,196 @@
 /** Failure-only observations for the existing native browser gate; no refresh, retry or wallet authority. */
 import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
+import { types } from 'node:util';
 
-const ACTIONS = ['fund', 'release', 'refund', 'payout'];
-const STATES = ['prepared', 'signed', 'sendMarked', 'sent', 'unknown', 'finalized', 'failed', 'dropped', 'cancelled'];
-const TERMINAL = ['finalized', 'failed', 'dropped', 'cancelled'];
-const SCENARIOS = ['initial-release', 'replacement-after-recovery', 'promoted-recovery', 'refund'];
-const STAGES = ['readiness-wait', 'payout-click', 'review-visible', 'ui-acknowledgement', 'review-assertions', 'journal-assertions'];
-const CONDITIONS = ['rent-shortfall', 'rent-unknown', 'vault-frozen'];
-const MAX_INTENTS = 32, MAX_CONDITIONS = 8;
-const category = (value, allowed) => value == null ? null : allowed.includes(value) ? value : 'unrecognized';
-const boolean = value => typeof value === 'boolean' ? value : null;
-const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
-const intentStates = intents => intents.slice(0, MAX_INTENTS).map(intent => ({
-  action: category(intent?.action, ACTIONS), state: category(intent?.state, STATES),
-}));
-const counters = fixture => ({ sends: count(fixture.chain.summary.appSends.length),
-  prompts: count(fixture.prompts.length), walletConnects: count(fixture.walletConnects) });
+const NativeAssertionError = assert.AssertionError;
+const objectCreate = Object.create;
+const objectDefineProperty = Object.defineProperty;
+const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const objectGetPrototypeOf = Object.getPrototypeOf;
+const objectIsExtensible = Object.isExtensible;
+const objectPrototype = Object.prototype;
+const arrayIsArray = Array.isArray;
+const arrayPrototype = Array.prototype;
+const numberIsSafeInteger = Number.isSafeInteger;
+const numberIsFinite = Number.isFinite;
+const mathMin = Math.min;
+const mathMax = Math.max;
+const mathRound = Math.round;
+const jsonStringify = JSON.stringify;
+const consoleError = console.error.bind(console);
+const nativeSetTimeout = globalThis.setTimeout;
+const nativeClearTimeout = globalThis.clearTimeout;
+const perfNow = performance.now.bind(performance);
+const NativePromise = Promise;
+const promiseProto = Promise.prototype;
+const isProxy = types.isProxy;
+const isPromise = types.isPromise;
+
+function assertOk(cond, message) {
+  if (!cond) {
+    const opts = objectCreate(null);
+    opts.message = message ?? 'assertion failed';
+    opts.actual = false;
+    opts.expected = true;
+    opts.operator = '==';
+    throw new NativeAssertionError(opts);
+  }
+}
+
+function def(target, key, value) {
+  objectDefineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+}
+
+function makeSet(items) {
+  const map = objectCreate(null);
+  for (let i = 0; i < items.length; i++) map[items[i]] = true;
+  return map;
+}
+
+const ACTIONS = makeSet(['fund', 'release', 'refund', 'payout']);
+const STATES = makeSet(['prepared', 'signed', 'sendMarked', 'sent', 'unknown', 'finalized', 'failed', 'dropped', 'cancelled']);
+const TERMINAL = makeSet(['finalized', 'failed', 'dropped', 'cancelled']);
+const SCENARIOS = makeSet(['initial-release', 'replacement-after-recovery', 'promoted-recovery', 'refund']);
+const STAGES = makeSet(['readiness-wait', 'payout-click', 'review-visible', 'ui-acknowledgement', 'review-assertions', 'journal-assertions']);
+const CONDITIONS = makeSet(['rent-shortfall', 'rent-unknown', 'vault-frozen']);
+const PHASES = makeSet(['locked', 'working', 'ready']);
+const CHAIN_STATES = makeSet(['absent', 'funded', 'released', 'refunded', 'unverified']);
+const MAX_INTENTS = 32;
+const MAX_CONDITIONS = 8;
+const MAX_SCAN_INTENTS = 10000;
+
+function isPlainNonProxy(value) {
+  if (typeof value !== 'object' || value === null || isProxy(value)) return false;
+  const proto = objectGetPrototypeOf(value);
+  return proto === objectPrototype || proto === null;
+}
+
+function isArrayNonProxy(value) {
+  return arrayIsArray(value) && !isProxy(value) && objectGetPrototypeOf(value) === arrayPrototype;
+}
+
+function ownData(obj, key) {
+  const desc = objectGetOwnPropertyDescriptor(obj, key);
+  return desc && !('get' in desc) && !('set' in desc) ? desc.value : undefined;
+}
+
+function hasOwnData(obj, key) {
+  const desc = objectGetOwnPropertyDescriptor(obj, key);
+  return Boolean(desc && !('get' in desc) && !('set' in desc));
+}
+
+function pinPromiseCtor(p) {
+  if (isPromise(p) && !isProxy(p) && objectGetPrototypeOf(p) === promiseProto && !objectGetOwnPropertyDescriptor(p, 'then')) {
+    const ownCtor = objectGetOwnPropertyDescriptor(p, 'constructor');
+    if (!ownCtor && objectIsExtensible(p)) {
+      objectDefineProperty(p, 'constructor', { value: NativePromise, writable: false, enumerable: false, configurable: true });
+    }
+  }
+  return p;
+}
+
+function isSafeNativePromise(value) {
+  if (!isPromise(value) || isProxy(value) || objectGetPrototypeOf(value) !== promiseProto) return false;
+  if (objectGetOwnPropertyDescriptor(value, 'then')) return false;
+  pinPromiseCtor(value);
+  const ownCtor = objectGetOwnPropertyDescriptor(value, 'constructor');
+  if (ownCtor) return !('get' in ownCtor) && ownCtor.value === NativePromise;
+  const protoCtor = objectGetOwnPropertyDescriptor(promiseProto, 'constructor');
+  return Boolean(protoCtor && !('get' in protoCtor) && protoCtor.value === NativePromise);
+}
+
+function category(value, allowed) {
+  if (value === null || value === undefined) return null;
+  return typeof value === 'string' && allowed[value] === true ? value : 'unrecognized';
+}
+
+const boolean = value => (typeof value === 'boolean' ? value : null);
+const count = value => (numberIsSafeInteger(value) && value >= 0 ? value : null);
+
+function intentStates(intents) {
+  const out = [];
+  const limit = mathMin(intents.length, MAX_INTENTS);
+  let outIdx = 0;
+  for (let i = 0; i < limit; i++) {
+    const intent = ownData(intents, String(i));
+    const entry = {};
+    if (isPlainNonProxy(intent)) {
+      def(entry, 'action', category(ownData(intent, 'action'), ACTIONS));
+      def(entry, 'state', category(ownData(intent, 'state'), STATES));
+    } else {
+      def(entry, 'action', null);
+      def(entry, 'state', null);
+    }
+    def(out, String(outIdx++), entry);
+  }
+  return out;
+}
+
+function counters(fixture) {
+  assertOk(typeof fixture === 'object' && fixture !== null && !isProxy(fixture), 'fixture must be a non-Proxy object');
+  const chain = fixture.chain;
+  assertOk(typeof chain === 'object' && chain !== null && !isProxy(chain), 'fixture.chain must be a non-Proxy object');
+  const summary = chain.summary;
+  assertOk(typeof summary === 'object' && summary !== null && !isProxy(summary), 'fixture.chain.summary must be a non-Proxy object');
+  const appSends = summary.appSends;
+  assertOk(isArrayNonProxy(appSends), 'fixture.chain.summary.appSends must be a non-Proxy array');
+  const prompts = fixture.prompts;
+  assertOk(isArrayNonProxy(prompts), 'fixture.prompts must be a non-Proxy array');
+  const out = {};
+  def(out, 'sends', count(appSends.length));
+  def(out, 'prompts', count(prompts.length));
+  def(out, 'walletConnects', count(fixture.walletConnects));
+  return out;
+}
 
 // This function executes in the browser. It reads immediate DOM observations, never locator waits,
 // application globals, input values, review fields, signatures in <code>, or raw HTML.
 function readUi({ tradeId, seller }) {
   const main = document.querySelector('main');
-  const trade = [...document.querySelectorAll('[data-trade-id]')].find(node => node.getAttribute('data-trade-id') === tradeId);
-  const payout = trade && [...trade.querySelectorAll('button')].find(node => node.textContent === 'Review separate payout');
-  const intents = trade ? [...trade.querySelectorAll('ul > li')] : [];
-  const conditions = trade ? [...trade.querySelectorAll('p')].filter(node => node.textContent.startsWith('Payout condition:')) : [];
-  const flag = value => value === 'true' ? true : value === 'false' ? false : null;
+  const cards = document.querySelectorAll('[data-trade-id]');
+  let trade = null;
+  for (let i = 0; i < cards.length; i++) {
+    if (cards[i].getAttribute('data-trade-id') === tradeId) { trade = cards[i]; break; }
+  }
+  let payout = null;
+  if (trade) {
+    const buttons = trade.querySelectorAll('button');
+    for (let i = 0; i < buttons.length; i++) {
+      if (buttons[i].textContent === 'Review separate payout') { payout = buttons[i]; break; }
+    }
+  }
+  const intentNodes = trade ? trade.querySelectorAll('ul > li') : [];
+  const condNodes = [];
+  if (trade) {
+    const paragraphs = trade.querySelectorAll('p');
+    for (let i = 0; i < paragraphs.length; i++) {
+      const text = paragraphs[i].textContent;
+      if (typeof text === 'string' && text.startsWith('Payout condition:')) condNodes.push(paragraphs[i]);
+    }
+  }
+  const flag = value => (value === 'true' ? true : value === 'false' ? false : null);
+  const intentsOut = [];
+  const intentLimit = intentNodes.length < 32 ? intentNodes.length : 32;
+  for (let i = 0; i < intentLimit; i++) {
+    const children = intentNodes[i].childNodes;
+    let prefix = '';
+    for (let j = 0; j < children.length && prefix.length < 80; j++) {
+      if (children[j].nodeType === 3 && typeof children[j].textContent === 'string') {
+        prefix += children[j].textContent;
+      }
+    }
+    const match = /^([^:\s]+):\s+(\S+)/.exec(prefix.slice(0, 80));
+    intentsOut.push({ action: match ? match[1] : undefined, state: match ? match[2] : undefined });
+  }
+  const conditionsOut = [];
+  const condLimit = condNodes.length < 8 ? condNodes.length : 8;
+  for (let i = 0; i < condLimit && conditionsOut.length < 8; i++) {
+    const parts = condNodes[i].textContent.slice(17, 273).split(',');
+    for (let j = 0; j < parts.length && conditionsOut.length < 8; j++) {
+      conditionsOut.push(parts[j].trim());
+    }
+  }
   return {
     mainPresent: !!main, profilePresent: !!main?.getAttribute('data-profile-id'), cardPresent: !!trade,
     phase: main?.getAttribute('data-phase'), busy: flag(main?.getAttribute('aria-busy')),
@@ -34,92 +199,241 @@ function readUi({ tradeId, seller }) {
     chainState: trade?.getAttribute('data-chain-state'), paidOut: flag(trade?.getAttribute('data-paid-out')),
     payoutPresent: !!payout, payoutEnabled: payout ? !payout.disabled : null,
     reviewPresent: !!document.querySelector('[data-review-id]'), alertPresent: !!document.querySelector('[role="alert"]'),
-    intentCount: intents.length, intentsTruncated: intents.length > 32,
-    intents: intents.slice(0, 32).map(node => {
-      const prefix = [...node.childNodes].filter(child => child.nodeType === 3).map(child => child.textContent).join('').slice(0, 80);
-      const match = /^([^:\s]+):\s+(\S+)/.exec(prefix);
-      return { action: match?.[1], state: match?.[2] };
-    }),
-    conditions: conditions.slice(0, 8).flatMap(node => node.textContent.slice(17, 273).split(',').map(value => value.trim())).slice(0, 8),
+    intentCount: intentNodes.length, intentsTruncated: intentNodes.length > 32,
+    intents: intentsOut,
+    conditions: conditionsOut,
   };
 }
 
 // An explicit projection also protects against unexpected DOM strings or fixture read results.
 function sanitizeUi(raw) {
-  const intents = Array.isArray(raw?.intents) ? raw.intents : [];
-  return {
-    mainPresent: boolean(raw?.mainPresent), profilePresent: boolean(raw?.profilePresent), cardPresent: boolean(raw?.cardPresent),
-    phase: category(raw?.phase, ['locked', 'working', 'ready']), busy: boolean(raw?.busy),
-    walletTradeMatched: boolean(raw?.walletTradeMatched), walletAccountMatched: boolean(raw?.walletAccountMatched),
-    chainState: category(raw?.chainState, ['absent', 'funded', 'released', 'refunded', 'unverified']), paidOut: boolean(raw?.paidOut),
-    payoutPresent: boolean(raw?.payoutPresent), payoutEnabled: boolean(raw?.payoutEnabled),
-    reviewPresent: boolean(raw?.reviewPresent), alertPresent: boolean(raw?.alertPresent),
-    intentCount: count(raw?.intentCount), intentsTruncated: raw?.intentsTruncated === true || intents.length > MAX_INTENTS,
-    intents: intentStates(intents),
-    conditions: (Array.isArray(raw?.conditions) ? raw.conditions : []).slice(0, MAX_CONDITIONS).map(value => category(value, CONDITIONS)),
-  };
+  assertOk(isPlainNonProxy(raw), 'UI observation must be a non-Proxy plain object');
+  const rawIntents = ownData(raw, 'intents');
+  const intents = isArrayNonProxy(rawIntents) ? rawIntents : [];
+  const rawConditions = ownData(raw, 'conditions');
+  const conditions = [];
+  if (isArrayNonProxy(rawConditions)) {
+    const condLimit = mathMin(rawConditions.length, MAX_CONDITIONS);
+    for (let i = 0; i < condLimit; i++) {
+      def(conditions, String(i), category(ownData(rawConditions, String(i)), CONDITIONS));
+    }
+  }
+  const out = {};
+  def(out, 'mainPresent', boolean(ownData(raw, 'mainPresent')));
+  def(out, 'profilePresent', boolean(ownData(raw, 'profilePresent')));
+  def(out, 'cardPresent', boolean(ownData(raw, 'cardPresent')));
+  def(out, 'phase', category(ownData(raw, 'phase'), PHASES));
+  def(out, 'busy', boolean(ownData(raw, 'busy')));
+  def(out, 'walletTradeMatched', boolean(ownData(raw, 'walletTradeMatched')));
+  def(out, 'walletAccountMatched', boolean(ownData(raw, 'walletAccountMatched')));
+  def(out, 'chainState', category(ownData(raw, 'chainState'), CHAIN_STATES));
+  def(out, 'paidOut', boolean(ownData(raw, 'paidOut')));
+  def(out, 'payoutPresent', boolean(ownData(raw, 'payoutPresent')));
+  def(out, 'payoutEnabled', boolean(ownData(raw, 'payoutEnabled')));
+  def(out, 'reviewPresent', boolean(ownData(raw, 'reviewPresent')));
+  def(out, 'alertPresent', boolean(ownData(raw, 'alertPresent')));
+  def(out, 'intentCount', count(ownData(raw, 'intentCount')));
+  def(out, 'intentsTruncated', ownData(raw, 'intentsTruncated') === true || intents.length > MAX_INTENTS);
+  def(out, 'intents', intentStates(intents));
+  def(out, 'conditions', conditions);
+  return out;
 }
 
 function journalObservation(stored, tradeId, precedingAction) {
-  const intents = stored.intents.filter(intent => intent.binding.tradeId === tradeId);
-  return { count: intents.length, truncated: intents.length > MAX_INTENTS, intents: intentStates(intents),
-    precedingFinalized: intents.some(intent => intent.action === precedingAction && intent.state === 'finalized'),
-    precedingUnresolved: intents.some(intent => intent.action === precedingAction && !TERMINAL.includes(intent.state)),
-    otherUnresolved: intents.some(intent => intent.action !== precedingAction && !TERMINAL.includes(intent.state)),
-  };
+  assertOk(isPlainNonProxy(stored), 'vault snapshot must be a non-Proxy plain object');
+  const allIntents = ownData(stored, 'intents');
+  assertOk(isArrayNonProxy(allIntents) && allIntents.length <= MAX_SCAN_INTENTS, 'vault intents must be a bounded non-Proxy array');
+  assertOk(typeof tradeId === 'string' && tradeId.length > 0, 'tradeId must be a non-empty string');
+  const matched = [];
+  let matchCount = 0;
+  let precedingFinalized = false;
+  let precedingUnresolved = false;
+  let otherUnresolved = false;
+  for (let i = 0; i < allIntents.length; i++) {
+    assertOk(hasOwnData(allIntents, String(i)), 'vault intents must not be sparse');
+    const intent = ownData(allIntents, String(i));
+    assertOk(isPlainNonProxy(intent), 'vault intent must be a non-Proxy plain object');
+    const binding = ownData(intent, 'binding');
+    assertOk(isPlainNonProxy(binding), 'vault intent binding must be a non-Proxy plain object');
+    if (ownData(binding, 'tradeId') !== tradeId) continue;
+    const action = ownData(intent, 'action');
+    const state = ownData(intent, 'state');
+    if (matchCount < MAX_INTENTS) def(matched, String(matchCount), intent);
+    matchCount++;
+    const isTerminal = typeof state === 'string' && TERMINAL[state] === true;
+    if (action === precedingAction) {
+      if (state === 'finalized') precedingFinalized = true;
+      if (!isTerminal) precedingUnresolved = true;
+    } else if (!isTerminal) {
+      otherUnresolved = true;
+    }
+  }
+  const out = {};
+  def(out, 'count', matchCount);
+  def(out, 'truncated', matchCount > MAX_INTENTS);
+  def(out, 'intents', intentStates(matched));
+  def(out, 'precedingFinalized', precedingFinalized);
+  def(out, 'precedingUnresolved', precedingUnresolved);
+  def(out, 'otherUnresolved', otherUnresolved);
+  return out;
 }
 
-async function observe(read, timeoutMs) {
-  let timer;
-  try {
-    return await Promise.race([
-      Promise.resolve().then(read).then(value => ({ status: 'available', ...value }), () => ({ status: 'unavailable' })),
-      new Promise(resolve => { timer = setTimeout(() => resolve({ status: 'timed-out' }), timeoutMs); }),
-    ]);
-  } finally { clearTimeout(timer); }
+function withStatus(status, fields) {
+  const out = {};
+  def(out, 'status', status);
+  if (fields) {
+    const keys = Object.keys(fields);
+    for (let i = 0; i < keys.length; i++) {
+      def(out, keys[i], ownData(fields, keys[i]));
+    }
+  }
+  return out;
+}
+
+function observe(read, timeoutMs) {
+  return pinPromiseCtor(new NativePromise(resolve => {
+    let settled = false;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      nativeClearTimeout(timer);
+      resolve(value);
+    };
+    const timer = nativeSetTimeout(() => finish(withStatus('timed-out', null)), timeoutMs);
+    void (async () => {
+      try {
+        const raw = read();
+        const value = isPromise(raw) ? (isSafeNativePromise(raw) ? await raw : (() => { throw new Error('unsafe promise'); })()) : raw;
+        finish(withStatus('available', value));
+      } catch {
+        finish(withStatus('unavailable', null));
+      }
+    })();
+  }));
+}
+
+function defaultLog(record) {
+  consoleError('payout admission diagnostic (sanitized):', jsonStringify(record));
 }
 
 /** Retain the original action, timeout, return value and thrown error; capture only after failure. */
-export async function withSolanaPayoutDiagnostics({ fixture, tradeId, scenario, stage = 'payout-click', precedingAction }, operation,
-  { log = record => console.error('payout admission diagnostic (sanitized):', JSON.stringify(record)), captureTimeoutMs = 2000 } = {}) {
-  const before = counters(fixture), started = performance.now();
-  let currentStage = category(stage, STAGES);
-  try {
-    const result = await operation(next => { currentStage = category(next, STAGES); });
-    const after = counters(fixture);
-    assert.equal(after.sends, before.sends, 'payout admission must not broadcast');
-    assert.equal(after.prompts, before.prompts, 'payout admission must not open a wallet prompt');
-    assert.equal(after.walletConnects, before.walletConnects, 'payout admission must not reconnect the wallet');
-    return result;
-  } catch (original) {
-    // Diagnostic sources are independent and non-atomic. A locked vault, missing card or hung
-    // renderer must neither hide the original failure nor create another 45-second locator wait.
-    const elapsedMs = Math.round(performance.now() - started), after = counters(fixture);
+export function withSolanaPayoutDiagnostics(params, operation, options = undefined) {
+  return pinPromiseCtor((async () => {
+    assertOk(isPlainNonProxy(params), 'diagnostic parameters must be a non-Proxy plain object');
+    assertOk(typeof operation === 'function', 'operation must be a function');
+    let log = defaultLog;
+    let captureTimeoutMs = 2000;
+    if (options !== undefined) {
+      assertOk(isPlainNonProxy(options), 'diagnostic options must be a non-Proxy plain object');
+      const optLog = ownData(options, 'log');
+      if (optLog !== undefined) {
+        assertOk(typeof optLog === 'function', 'diagnostic log option must be a function');
+        log = optLog;
+      }
+      const optTimeout = ownData(options, 'captureTimeoutMs');
+      if (optTimeout !== undefined) captureTimeoutMs = optTimeout;
+    }
+    const fixture = ownData(params, 'fixture');
+    const tradeId = ownData(params, 'tradeId');
+    const scenario = ownData(params, 'scenario');
+    const stage = hasOwnData(params, 'stage') && ownData(params, 'stage') !== undefined ? ownData(params, 'stage') : 'payout-click';
+    const precedingAction = ownData(params, 'precedingAction');
+
+    const before = counters(fixture);
+    const started = perfNow();
+    let currentStage = category(stage, STAGES);
     try {
-      const budget = Number.isFinite(captureTimeoutMs) && captureTimeoutMs > 0 ? Math.min(captureTimeoutMs, 2000) : 2000;
-      const [ui, journal] = await Promise.all([
-        observe(async () => sanitizeUi(await fixture.page.evaluate(readUi, { tradeId, seller: fixture.chain.seller })), budget),
-        observe(async () => journalObservation(await fixture.vault(), tradeId, precedingAction), budget),
-      ]);
-      // The logger is synchronous in the gate. Ignore any rejected asynchronous logger without
-      // awaiting it, so diagnostic output cannot replace or indefinitely postpone the original error.
-      Promise.resolve(log({ kind: 'SOLANA_PAYOUT_ADMISSION_DIAGNOSTIC', version: 1,
-        scenario: category(scenario, SCENARIOS), stage: currentStage, elapsedMs, ReleaseEnabled: 0,
-        counts: { before, after, sendsUnchanged: after.sends === before.sends,
-          promptsUnchanged: after.prompts === before.prompts, walletConnectsUnchanged: after.walletConnects === before.walletConnects },
-        ui, journal,
-      })).catch(() => {});
-    } catch { /* Reporting is secondary to the original failed assertion or operation. */ }
-    throw original;
-  }
+      const rawResult = operation(next => { currentStage = category(next, STAGES); });
+      const result = isPromise(rawResult)
+        ? (isSafeNativePromise(rawResult) ? await rawResult : (() => { throw new Error('operation returned unsafe promise'); })())
+        : rawResult;
+      const after = counters(fixture);
+      assertOk(before.sends !== null && after.sends === before.sends, 'payout admission must not broadcast');
+      assertOk(before.prompts !== null && after.prompts === before.prompts, 'payout admission must not open a wallet prompt');
+      assertOk(before.walletConnects !== null && after.walletConnects === before.walletConnects, 'payout admission must not reconnect the wallet');
+      return result;
+    } catch (original) {
+      // Diagnostic sources are independent and non-atomic. A locked vault, missing card or hung
+      // renderer must neither hide the original failure nor create another 45-second locator wait.
+      const elapsedMs = mathMax(0, mathRound(perfNow() - started));
+      try {
+        const after = counters(fixture);
+        const budget = numberIsFinite(captureTimeoutMs) && captureTimeoutMs > 0 ? mathMin(captureTimeoutMs, 2000) : 2000;
+        const uiPromise = observe(async () => {
+          const evalRes = fixture.page.evaluate(readUi, { tradeId, seller: fixture.chain.seller });
+          const raw = isPromise(evalRes)
+            ? (isSafeNativePromise(evalRes) ? await evalRes : (() => { throw new Error('unsafe evaluate promise'); })())
+            : evalRes;
+          return sanitizeUi(raw);
+        }, budget);
+        const journalPromise = observe(async () => {
+          const vaultRes = fixture.vault();
+          const stored = isPromise(vaultRes)
+            ? (isSafeNativePromise(vaultRes) ? await vaultRes : (() => { throw new Error('unsafe vault promise'); })())
+            : vaultRes;
+          return journalObservation(stored, tradeId, precedingAction);
+        }, budget);
+        const ui = await uiPromise;
+        const journal = await journalPromise;
+        const counts = {};
+        def(counts, 'before', before);
+        def(counts, 'after', after);
+        def(counts, 'sendsUnchanged', before.sends !== null && after.sends === before.sends);
+        def(counts, 'promptsUnchanged', before.prompts !== null && after.prompts === before.prompts);
+        def(counts, 'walletConnectsUnchanged', before.walletConnects !== null && after.walletConnects === before.walletConnects);
+        const record = {};
+        def(record, 'kind', 'SOLANA_PAYOUT_ADMISSION_DIAGNOSTIC');
+        def(record, 'version', 1);
+        def(record, 'scenario', category(scenario, SCENARIOS));
+        def(record, 'stage', currentStage);
+        def(record, 'elapsedMs', numberIsFinite(elapsedMs) ? elapsedMs : 0);
+        def(record, 'ReleaseEnabled', 0);
+        def(record, 'counts', counts);
+        def(record, 'ui', ui);
+        def(record, 'journal', journal);
+        // The logger is synchronous in the gate. Ignore any rejected asynchronous logger without
+        // awaiting it, so diagnostic output cannot replace or indefinitely postpone the original error.
+        void (async () => {
+          try {
+            const logRes = log(record);
+            if (isPromise(logRes) && isSafeNativePromise(logRes)) await logRes;
+          } catch { /* ignore logger failures */ }
+        })();
+      } catch { /* Reporting is secondary to the original failed assertion or operation. */ }
+      throw original;
+    }
+  })());
 }
 
 /** Additional pre-confirmation evidence; only booleans, never private records, enter assertion errors. */
 export function assertPayoutJournalTerminal(intents, tradeId, action, expectedIntentId = null) {
-  assert.ok(['release', 'refund'].includes(action), 'payout predecessor must be release or refund');
-  const predecessors = intents.filter(intent => intent.binding.tradeId === tradeId && intent.action === action);
-  assert.ok(predecessors.some(intent => intent.state === 'finalized'), 'payout requires a finalized predecessor journal entry');
-  assert.ok(predecessors.every(intent => TERMINAL.includes(intent.state)), 'payout must not bypass an unresolved predecessor intent');
-  if (expectedIntentId !== null) assert.ok(predecessors.some(intent => intent.intentId === expectedIntentId && intent.state === 'finalized'),
-    'payout requires finalized evidence for the exact preceding intent');
+  assertOk(action === 'release' || action === 'refund', 'payout predecessor must be release or refund');
+  assertOk(typeof tradeId === 'string' && tradeId.length > 0, 'payout trade identifier must be a non-empty string');
+  assertOk(expectedIntentId === null || (typeof expectedIntentId === 'string' && expectedIntentId.length > 0),
+    'expected predecessor intent identifier must be null or a non-empty string');
+  assertOk(isArrayNonProxy(intents) && intents.length <= MAX_SCAN_INTENTS, 'journal intents must be a bounded non-Proxy array');
+  let hasFinalized = false;
+  let allTerminal = true;
+  let hasExactFinalized = false;
+  for (let i = 0; i < intents.length; i++) {
+    assertOk(hasOwnData(intents, String(i)), 'journal intents must not be sparse');
+    const intent = ownData(intents, String(i));
+    assertOk(isPlainNonProxy(intent), 'journal intent must be a non-Proxy plain object');
+    const binding = ownData(intent, 'binding');
+    assertOk(isPlainNonProxy(binding), 'journal intent binding must be a non-Proxy plain object');
+    const entryTradeId = ownData(binding, 'tradeId');
+    assertOk(typeof entryTradeId === 'string' && entryTradeId.length > 0, 'journal intent tradeId must be a non-empty string');
+    const entryAction = ownData(intent, 'action');
+    const entryState = ownData(intent, 'state');
+    assertOk(typeof entryAction === 'string' && typeof entryState === 'string', 'journal intent action and state must be strings');
+    if (entryTradeId !== tradeId || entryAction !== action) continue;
+    if (entryState === 'finalized') {
+      hasFinalized = true;
+      if (expectedIntentId !== null && ownData(intent, 'intentId') === expectedIntentId) hasExactFinalized = true;
+    }
+    if (TERMINAL[entryState] !== true) allTerminal = false;
+  }
+  assertOk(hasFinalized, 'payout requires a finalized predecessor journal entry');
+  assertOk(allTerminal, 'payout must not bypass an unresolved predecessor intent');
+  if (expectedIntentId !== null) assertOk(hasExactFinalized, 'payout requires finalized evidence for the exact preceding intent');
 }
