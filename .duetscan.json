@@ -1,7 +1,7 @@
 {
   "about": "Open issues found by the nightly Duet scan. Fix one, then delete its object from issues. Keep the file valid JSON.",
   "repo": "djshellshoxxx/p2p-offramp",
-  "updated": "2026-12-30",
+  "updated": "2026-12-31",
   "scanned": {
     "main": "61d86c00bc634e8a07db4435f5df19290ac568c3",
     "prs": {
@@ -17,10 +17,22 @@
       "344": "90d72ae2cbedc1cbcee3b2392a18f3a4424b6cd9",
       "345": "a789d054affea2d2867370ad84ab40d7480b8ef2",
       "346": "44863be70a2f3576c7fa13284ec3f63542c0dc8d",
-      "347": "5a67db18a9cfc699e527704187c2299123f71348",
-      "348": "f1f6c91f98494812e33bb4e0e3da42203d119a55"
+      "347": "1ca5e6a91a233b43e8f7b42c2e6f1e4563901bc6",
+      "348": "f1f6c91f98494812e33bb4e0e3da42203d119a55",
+      "391": "afa430481ae3b510dcce03832021f20bdedf6e11",
+      "378": "bd46c204e210265d17147d15eb00b6691f883270",
+      "393": "c8e3567483bf65ecbef919895ccae701812b985e",
+      "389": "1d8d796f54e7986d53fd07ab033f8fe25af4c599",
+      "386": "e59f8e554a4d3a18571a7f60f6c19c5694cec028",
+      "394": "753d27c069a90171c61de306f244b219ecaf202f",
+      "392": "8fcf69503d4662512e28ecf10bb3daa4e3cc0664",
+      "390": "9b285c7674a6f0ead89ca38c8958574e16dedeaa",
+      "387": "3498e9a931dc0b83898b5cc13b8af49e2ceebf01",
+      "383": "8d59591ca2553a9661ab123a1e25d9915b89802e",
+      "382": "e145af219c18e6755ab6c6c82142677353dd839e",
+      "385": "6788f8d640d1aa720e8c6b667f78f1969b9d690d"
     },
-    "notes": "Static read only; no build or tests. Main covered to 12-28: EVM and Solana localnet controllers and UI; relay pool, ads; exchange; most of offline app and trade UI; BasicEscrow.sol; Solana program; EVM transaction lifecycle; Sepolia trade script; storage; EVM wallet submit, execution, adapter, discovery, peer envelope, port, acceptance, replay, verifier; scripts/recovery; chain-evm reader; payment preflight; most of chain-solana; Solana wallet bridge. 12-29: main moved by docs and repo-nav only (glance). PR #336 delta bbcfe291..c4f600ec: exchange, EVM localnet controller and UI, Solana archive, wallet, storage, intents, recovery CLI, review import; courier, meetup, qr splits compared by line only, looked like pure moves. Other PRs: #340, #338, #328, #326 source; parts of #333 (contains #334), #335. Checked, not filed: preflight accepts an old latest block but display is bounded by wall clock; hung RPC reads hold their slot by design; Solana ledger limit of 64 tombstones documented; Solana peer ledger, acceptance, settlement planner staged; migration registry empty by design; SPL and Solana negotiation staged; #336 delivery tracker never prunes its 256 entries (hard to reach). 12-30: main unchanged. Source of #344 to #348 read (distribution staging, governance evidence, proof-jobs, privacy-controls, privacy-policy, stealth store): nothing filed. #336 delta c4f600ec..66fe6234: EVM and Solana localnet, storage persistence, exchange, delivery tracker, recovery CLI. #343 against #336: EVM localnet controller, exchange, durable chat, relay pool, Solana controller delta, Solana recovery tool, trade status, backup inspection read; most of retransmit and tx-lifecycle read. Checked, not filed: sweep reminder clock drift is now cumulative, looks intended; editing a used listing leaves the old one public with a note to withdraw it. Not covered: chain-solana intent and reservation remainder; EVM contract acceptance; second half of native retention authority; #339 (docs), #324; #336 demo root, Pages, review-model, new tests; most tests, docs, workflows; distribution and governance scripts on main outside #345 and #348; optional packages except via #338, #344, #346, #347; Solana SPL, transcript, migration, multi-relay in #335, #336; #343 recovery-reference and runtime schemas, backup-inspection projection, end of tx-lifecycle and retransmit, web build script, workflows, import-boundary scripts, UI copy, tests."
+    "notes": "Static read only; no build or tests. Main covered to 12-28: EVM and Solana localnet controllers and UI; relay pool, ads; exchange; most of offline app and trade UI; BasicEscrow.sol; Solana program; EVM tx lifecycle; Sepolia trade script; storage; EVM wallet modules; scripts/recovery; chain-evm reader; payment preflight; most of chain-solana; Solana wallet bridge. 12-29: #336 delta bbcfe291..c4f600ec (courier, meetup, qr splits by line only); source of #340, #338, #328, #326; parts of #333, #335. 12-30: #344 to #348 source; #336 delta c4f600ec..66fe6234; #343 against #336, most of it. Checked, not filed: preflight old latest block bounded by wall clock; hung RPC reads hold slot by design; Solana 64 tombstones documented; Solana peer ledger, acceptance, settlement planner, SPL, negotiation staged; migration registry empty by design; #336 delivery tracker never prunes 256 entries; sweep clock drift cumulative, intended; editing a used listing leaves old one public with a note. 12-31: main unchanged. Read for regressions: #391, #378, #393, #389, #386 (most), #390 (not chacha20), #385, #347 new commit; in part: #394 (parsers, not the end of either file), #392 (first half of service, not provider), #387 (terms-review, byte guards), #383 (not all of erc20-funding), #382 (not image-header). Callers on main and #336 checked: vault options, retention worker, peer verifier, registry load, relay broker, event limits. Checked, not filed: exact Uint8Array prototype guards refuse Buffer, but no product caller passes one; no file is changed by two of the fetched PRs. NOT READ, new 12-30/31: 349 to 377 (every new one), 379, 380, 381, 384, 388. Not covered: chain-solana intent and reservation remainder; EVM contract acceptance; #339, #324; #336 demo root, Pages, review-model, new tests; most tests, docs, workflows; distribution and governance scripts on main outside #345, #348; optional packages except via #338, #344, #346, #347; Solana SPL, transcript, migration, multi-relay in #335, #336; #343 recovery-reference and runtime schemas, backup-inspection projection, end of tx-lifecycle and retransmit, build and boundary scripts, UI copy."
   },
   "issues": [
     {
@@ -373,6 +385,19 @@
       "title": "New listingStatus and staleTakes methods are not used by the app and repeat checks it already has",
       "description": "This PR adds listingStatus() and staleTakes() to the terms exchange. Neither has a caller outside packages/exchange and its tests. The localnet controller still uses isListingConsumed() and sessionAdSnapshot() from PR #336, and compares asset, amount and currency itself in #offerContext, #advertise and assertOfferAdAvailable. The same rule for an outdated request now exists in several places, and the copies already differ: staleTakes also compares the network and skips expired requests, while the controller copies do not.",
       "suggested_fix": "Use staleTakes() in #advertise and for the adOutdated flag, and listingStatus() in #isOwnAdConsumed, then remove the older methods if nothing else needs them. Otherwise drop the two new methods from this PR."
+    },
+    {
+      "id": "duet-977d49c866",
+      "type": "bug",
+      "severity": "low",
+      "branch": "hardening/wallet-evm-adapter-20261230",
+      "pr": 393,
+      "date_found": "2026-12-31",
+      "file": "packages/wallet/src/evm-adapter.ts",
+      "line": 125,
+      "title": "Wallet connect and signing now fail on browsers that lack AbortSignal.any",
+      "description": "The new isolateSignal() returns INVALID_INPUT for every caller signal when AbortSignal.any does not exist, and connect(), signTerms() and signPeerAcceptance() all go through it. The localnet controller always passes its operation signal to those calls (apps/web/src/localnet/controller.ts, adapter.connect(network.id, this.#operation.signal)), so on a browser with a normal AbortSignal but no AbortSignal.any, Connect always fails with an input error. On main the adapter only reads signal.aborted, so connecting works there. The matching helper in PR #383 (isNativeAbortSignal in fee-preview.ts and relay-route.ts) falls back to the native aborted getter in the same case, so the two PRs disagree. Some later steps already need AbortSignal.any (the funding review in the same controller), but connecting and signing did not.",
+      "suggested_fix": "When AbortSignal.any is missing, validate the signal with the captured aborted getter and use the caller's signal directly, as PR #383 does, and add a test that loads the adapter with AbortSignal.any removed. If older browsers are meant to be refused, report that as UNSUPPORTED_PROVIDER or in the compatibility check, not as INVALID_INPUT."
     }
   ]
 }
