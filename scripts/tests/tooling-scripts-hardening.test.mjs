@@ -785,15 +785,17 @@ test('distribution/test-fixture: runStageProcess kills child process tree (inclu
     const exitFile = path.join(dir, 'child-exited.txt');
     const childScript = `
       const { spawn } = require('node:child_process');
-      const { writeFileSync } = require('node:fs');
-      const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' });
-      writeFileSync(process.argv[1], JSON.stringify({ parentPid: process.pid, grandchildPid: gc.pid }));
+      const { renameSync, writeFileSync } = require('node:fs');
       process.on('SIGTERM', () => {
         setTimeout(() => {
           writeFileSync(process.argv[2], 'CHILD_CLOSED');
           process.exit(0);
         }, 120);
       });
+      const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' });
+      const tmp = process.argv[1] + '.tmp';
+      writeFileSync(tmp, JSON.stringify({ parentPid: process.pid, grandchildPid: gc.pid }));
+      renameSync(tmp, process.argv[1]);
       setInterval(() => {}, 1000);
     `;
 
@@ -825,7 +827,7 @@ test('distribution/test-fixture: runStageProcess kills child process tree (inclu
       }),
     );
 
-    // Wait for child + grandchild to boot and write PIDs
+    // Wait for child + grandchild to boot and atomically publish PIDs
     for (let i = 0; i < 100 && !existsSync(pidFile); i++) {
       await new Promise(r => setTimeout(r, 20));
     }
@@ -849,9 +851,11 @@ test('distribution/test-fixture: runStageProcess kills child process tree (inclu
   await withTempAsync(async (dir) => {
     const pidFile = path.join(dir, 'stubborn.json');
     const stubbornScript = `
-      const { writeFileSync } = require('node:fs');
+      const { renameSync, writeFileSync } = require('node:fs');
       process.on('SIGTERM', () => {});
-      writeFileSync(process.argv[1], JSON.stringify({ pid: process.pid }));
+      const tmp = process.argv[1] + '.tmp';
+      writeFileSync(tmp, JSON.stringify({ pid: process.pid }));
+      renameSync(tmp, process.argv[1]);
       setInterval(() => {}, 1000);
     `;
     let stubbornPid = 0;
@@ -873,6 +877,7 @@ test('distribution/test-fixture: runStageProcess kills child process tree (inclu
     for (let i = 0; i < 100 && !existsSync(pidFile); i++) {
       await new Promise(r => setTimeout(r, 20));
     }
+    assert.ok(existsSync(pidFile), 'expected stubborn child to write stubborn.json');
     ({ pid: stubbornPid } = JSON.parse(readFileSync(pidFile, 'utf8')));
     assert.equal(isPidAlive(stubbornPid), true);
     const [dRes, sRes] = await Promise.allSettled([coord.dispose(), p]);
