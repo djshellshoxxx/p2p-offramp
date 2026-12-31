@@ -250,6 +250,7 @@ test('qr-browser-fixture: hardens sha256, upload TOCTOU, readPublicEnvelope Base
     const mod = await import(${JSON.stringify(QR_FIXTURE_URL)});
     const validQr = ${JSON.stringify(validQr)};
     const tamperedQr = ${JSON.stringify(makeValidQrText({ payloadSha256: 'ff'.repeat(32) }))};
+    const longNonCanonicalQr = ${JSON.stringify('P2POFFRAMP:1:' + encodeBase45(Buffer.from('{"v":1,"protocol":"p2p-offramp-qr","padding":"' + 'x'.repeat(120) + '"}', 'utf8')))};
     const validSnapJson = ${JSON.stringify(JSON.stringify(makeValidSnapshot()))};
     const uploadBytes = new Uint8Array([7, 8]);
     let poisonHits = 0;
@@ -315,6 +316,8 @@ test('qr-browser-fixture: hardens sha256, upload TOCTOU, readPublicEnvelope Base
       const env = mod.readPublicEnvelope(validQr);
       let tamperedRejected = false;
       try { mod.readPublicEnvelope(tamperedQr); } catch { tamperedRejected = true; }
+      let longNonCanonRejected = false;
+      try { mod.readPublicEnvelope(longNonCanonicalQr); } catch { longNonCanonRejected = true; }
       const shield = o => Object.defineProperty(o, 'then', np({ configurable: true, writable: true, value: undefined }));
       const snap = shield(JSON.parse(validSnapJson));
       const authSnap = await mod.noQrAuthority({ evaluate: async () => snap });
@@ -326,6 +329,11 @@ test('qr-browser-fixture: hardens sha256, upload TOCTOU, readPublicEnvelope Base
       delete missingWalletSnap.observed.wallet;
       let missingWalletRejected = false;
       try { await mod.noQrAuthority({ evaluate: async () => missingWalletSnap }); } catch { missingWalletRejected = true; }
+      // Untrusted getter object on observed.wallet must NOT be inspected/executed by assertEqual (Round 3 H1)!
+      const getterWalletSnap = shield(JSON.parse(validSnapJson));
+      getterWalletSnap.observed.wallet = { get pwn() { poisonHits++; return 0; } };
+      let getterWalletRejected = false;
+      try { await mod.noQrAuthority({ evaluate: async () => getterWalletSnap }); } catch { getterWalletRejected = true; }
       const crossOriginSnap = shield(JSON.parse(validSnapJson));
       crossOriginSnap.href = 'about:blank';
       crossOriginSnap.observed.workers = [{ url: 'https://attacker.evil/vault.worker-abc.js', type: 'module', terminated: 0, sent: [], replies: 0 }];
@@ -339,9 +347,11 @@ test('qr-browser-fixture: hardens sha256, upload TOCTOU, readPublicEnvelope Base
         uploadLen: u.buffer.byteLength,
         envV: env.v,
         tamperedRejected,
+        longNonCanonRejected,
         authOk: authSnap.observed.wallet === 0 && frozenOk.observed.wallet === 0,
         inheritedPageRejected,
         missingWalletRejected,
+        getterWalletRejected,
         crossOriginRejected,
       }));
     } finally {
@@ -380,9 +390,11 @@ test('qr-browser-fixture: hardens sha256, upload TOCTOU, readPublicEnvelope Base
   assert.equal(res.uploadLen, 2);
   assert.equal(res.envV, 1);
   assert.equal(res.tamperedRejected, true);
+  assert.equal(res.longNonCanonRejected, true);
   assert.equal(res.authOk, true);
   assert.equal(res.inheritedPageRejected, true);
   assert.equal(res.missingWalletRejected, true);
+  assert.equal(res.getterWalletRejected, true);
   assert.equal(res.crossOriginRejected, true);
 });
 
@@ -711,6 +723,7 @@ test('browser-fixture-primitives: directly verifies readRegularFileNoFollow, str
     const unsignedB64 = ${JSON.stringify(unsignedB64)};
     const expectedMsgB64 = ${JSON.stringify(minMsg.toString('base64'))};
     const dirtyB64 = ${JSON.stringify(`!!!dirty###${unsignedB64}$$$`)};
+    const nonCanonicalBits = ${JSON.stringify(nonCanonicalBits)};
     let poisonHits = 0;
     const origIsFile = fs.Stats.prototype.isFile;
     const origBufSubarray = Buffer.prototype.subarray;
@@ -749,10 +762,16 @@ test('browser-fixture-primitives: directly verifies readRegularFileNoFollow, str
       const rowJson = mod.stringifySafe({ envelope: { ct: ['LEAKED_SECRET_TX'] } });
       const secretDetected = rowJson.indexOf('LEAKED_SECRET_TX') !== -1;
 
-      // decodeCanonicalSolanaWire STILL decodes real message & rejects smuggled base64 despite Buffer/TypedArray/RegExp poisons!
+      // decodeCanonicalSolanaWire STILL decodes real message & rejects smuggled/non-canonical base64 (>80-char assertEqual mismatch) despite Buffer/TypedArray/RegExp poisons!
       const parsed = mod.decodeCanonicalSolanaWire(unsignedB64, true);
       let dirtyRejected = false;
       try { mod.decodeCanonicalSolanaWire(dirtyB64, true); } catch { dirtyRejected = true; }
+      let nonCanonRejected = false;
+      try { mod.decodeCanonicalSolanaWire(nonCanonicalBits, true); } catch { nonCanonRejected = true; }
+
+      // assertEqual must NOT inspect untrusted getter objects (Round 3 H1)!
+      let getterAssertRejected = false;
+      try { mod.assertEqual({ get pwn() { poisonHits++; return 0; } }, 0, 'getter'); } catch { getterAssertRejected = true; }
 
       // shieldNonThenable on a frozen object under Object.prototype.then returns a shielded clone without invoking Object.prototype.then!
       const frozen = Object.freeze({ ok: 42 });
@@ -768,6 +787,8 @@ test('browser-fixture-primitives: directly verifies readRegularFileNoFollow, str
         secretDetected,
         wireMsgMatch: parsed.messageBase64 === expectedMsgB64,
         dirtyRejected,
+        nonCanonRejected,
+        getterAssertRejected,
         frozenOk: resolvedFrozen && resolvedFrozen.ok === 42,
       }));
     } finally {
@@ -790,5 +811,7 @@ test('browser-fixture-primitives: directly verifies readRegularFileNoFollow, str
   assert.equal(res.secretDetected, true);
   assert.equal(res.wireMsgMatch, true);
   assert.equal(res.dirtyRejected, true);
+  assert.equal(res.nonCanonRejected, true);
+  assert.equal(res.getterAssertRejected, true);
   assert.equal(res.frozenOk, true);
 });

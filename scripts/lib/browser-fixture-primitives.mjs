@@ -43,10 +43,7 @@ const MAX_SOLANA_WIRE_B64 = 1644;
 export function assertOk(cond, message) {
   if (!cond) {
     const opts = objectCreate(null);
-    opts.message = message ?? 'assertion failed';
-    opts.actual = false;
-    opts.expected = true;
-    opts.operator = '==';
+    opts.message = typeof message === 'string' ? message : 'assertion failed';
     throw new NativeAssertionError(opts);
   }
 }
@@ -54,10 +51,7 @@ export function assertOk(cond, message) {
 export function assertEqual(actual, expected, message) {
   if (!objectIs(actual, expected)) {
     const opts = objectCreate(null);
-    opts.message = message ?? 'assertion failed';
-    opts.actual = actual;
-    opts.expected = expected;
-    opts.operator = 'strictEqual';
+    opts.message = typeof message === 'string' ? message : 'assertion failed';
     throw new NativeAssertionError(opts);
   }
 }
