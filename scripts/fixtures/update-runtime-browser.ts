@@ -10,8 +10,8 @@ import { createAssetUpdateController, type AssetUpdateController } from '../../p
 import type { AcceptedRelease } from '../../packages/security/src/release-update-store.ts';
 import { AttemptLedger } from './update-attempts.ts';
 
-export const UPDATE_RUNTIME_SCENARIOS = ['missing-proof', 'verified', 'persisted-mutation',
-  'held-own-lock', 'cancel-held-lock', 'competing-opening'] as const;
+export const UPDATE_RUNTIME_SCENARIOS = Object.freeze(['missing-proof', 'verified', 'persisted-mutation',
+  'held-own-lock', 'cancel-held-lock', 'competing-opening'] as const);
 type Scenario = typeof UPDATE_RUNTIME_SCENARIOS[number];
 type Acceptance = Awaited<ReturnType<AssetUpdateController['acceptUpdate']>>;
 export interface PublicReleaseCorpus {
@@ -21,7 +21,17 @@ export interface PublicReleaseCorpus {
   readonly assets: readonly { readonly path: string; readonly bytes: readonly number[] }[];
 }
 const PASSPHRASE = 'synthetic native update runtime backup passphrase';
-function check(value: unknown, label: string): asserts value { if (!value) throw Error('UPDATE_RUNTIME_' + label); }
+const objGetOwnPropDesc = Object.getOwnPropertyDescriptor;
+const objHasOwn = Object.hasOwn;
+const NativeURL = URL;
+const NativeError = Error;
+function readOwnData(obj: unknown, key: string): unknown {
+  if (typeof obj !== 'object' || obj === null) return undefined;
+  const desc = objGetOwnPropDesc(obj, key);
+  if (!desc || !objHasOwn(desc, 'value')) return undefined;
+  return desc.value;
+}
+function check(value: unknown, label: string): asserts value { if (!value) throw new NativeError('UPDATE_RUNTIME_' + label); }
 function value<T>(result: RuntimeResult<T>): T { check(result.ok, result.ok ? 'RESULT' : result.error.code); return result.value; }
 const same = (left: unknown, right: unknown): boolean => JSON.stringify(left) === JSON.stringify(right);
 const turn = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 0));
@@ -54,13 +64,20 @@ class NativeWorkerPort extends EventTarget implements RuntimeWorkerPort {
   }
   private event(label: string): void { check(this.events.length < 256, 'EVENT_BOUND'); this.events.push(label); }
   postMessage(command: RuntimeCommand): void {
+    check(!this.terminated, 'WORKER_TERMINATED');
     this.event('request:' + command.operation);
     const gate = [...this.held].find(item => item.operation === command.operation && item.identity === null);
     if (gate) gate.identity = { requestId: command.requestId, generation: command.generation };
     this.native.postMessage(command);
   }
   private receive = (event: MessageEvent<RuntimeMessage>): void => {
-    const message = event.data; this.received++;
+    if (this.terminated) return;
+    const message = event.data;
+    if (typeof message !== 'object' || message === null) {
+      this.errors.push('WORKER_MALFORMED_MESSAGE');
+      return;
+    }
+    this.received++;
     if (message.kind === 'response') {
       const gate = [...this.held].find(item => item.operation === message.operation &&
         item.identity?.requestId === message.requestId && item.identity.generation === message.generation);
@@ -77,6 +94,7 @@ class NativeWorkerPort extends EventTarget implements RuntimeWorkerPort {
     this.dispatchEvent(new MessageEvent('message', { data: message }));
   }
   holdNext(operation: RuntimeOperation) {
+    check(!this.terminated, 'WORKER_TERMINATED');
     check(this.held.size < 2, 'HELD_RESPONSE_BOUND');
     check(![...this.held].some(item => item.operation === operation), 'DUPLICATE_RESPONSE_GATE');
     let observe!: (message: RuntimeResponse) => void;
@@ -106,23 +124,29 @@ class NativeWorkerPort extends EventTarget implements RuntimeWorkerPort {
  * Return public revision/identity and a ciphertext hash, never private records. */
 async function encryptedRow(profileId: string) {
   const row = await new Promise<VaultEnvelopeV1>((resolve, reject) => {
+    let settled = false;
+    const done = (value: VaultEnvelopeV1) => { if (!settled) { settled = true; resolve(value); } };
+    const fail = (err: Error) => { if (!settled) { settled = true; reject(err); } };
     const request = indexedDB.open('p2p-offramp-vault', 1);
-    request.onupgradeneeded = () => { request.transaction?.abort(); reject(Error('UPDATE_RUNTIME_MISSING_DATABASE')); };
-    request.onerror = () => reject(Error('UPDATE_RUNTIME_DATABASE_OPEN'));
-    request.onblocked = () => reject(Error('UPDATE_RUNTIME_DATABASE_BLOCKED'));
+    request.onupgradeneeded = () => {
+      try { request.transaction?.abort(); } catch { /* Ignore abort errors. */ }
+      fail(new NativeError('UPDATE_RUNTIME_MISSING_DATABASE'));
+    };
+    request.onerror = () => fail(new NativeError('UPDATE_RUNTIME_DATABASE_OPEN'));
+    request.onblocked = () => fail(new NativeError('UPDATE_RUNTIME_DATABASE_BLOCKED'));
     request.onsuccess = () => {
       const db = request.result;
       let transaction: IDBTransaction | undefined;
       try {
         const tx = db.transaction('vaults', 'readonly'); transaction = tx;
         let result: VaultEnvelopeV1 | undefined;
-        tx.oncomplete = () => { db.close(); result ? resolve(result) : reject(Error('UPDATE_RUNTIME_MISSING_ROW')); };
-        tx.onerror = tx.onabort = () => { db.close(); reject(Error('UPDATE_RUNTIME_DATABASE_READ')); };
+        tx.oncomplete = () => { db.close(); result ? done(result) : fail(new NativeError('UPDATE_RUNTIME_MISSING_ROW')); };
+        tx.onerror = tx.onabort = () => { db.close(); fail(new NativeError('UPDATE_RUNTIME_DATABASE_READ')); };
         const get = tx.objectStore('vaults').get(profileId);
         get.onsuccess = () => { try { result = parseVaultEnvelope(get.result); } catch { tx.abort(); } };
       } catch {
         try { transaction?.abort(); } catch { /* The failed transaction may already be inactive. */ }
-        db.close(); reject(Error('UPDATE_RUNTIME_DATABASE_READ'));
+        db.close(); fail(new NativeError('UPDATE_RUNTIME_DATABASE_READ'));
       }
     };
   });
@@ -136,7 +160,7 @@ async function encryptedRow(profileId: string) {
 async function world(workerUrl: string, corpus: PublicReleaseCorpus) {
   const worker = new NativeWorkerPort(workerUrl);
   const started = await startAppServices({ createWorker: () => worker });
-  if (!started.ok) { worker.terminate(); throw Error('UPDATE_RUNTIME_' + started.error.code); }
+  if (!started.ok) { worker.terminate(); throw new NativeError('UPDATE_RUNTIME_' + started.error.code); }
   const services = started.value, events = worker.events;
   const destination = `https://${corpus.cid}.ipfs.fixture.test/`;
   const endpoints = new Map<string, string>(), payloads = new Map<string, Uint8Array>();
@@ -237,11 +261,19 @@ async function world(workerUrl: string, corpus: PublicReleaseCorpus) {
     checks: () => events.filter(event => event === 'request:checkBackupVerification').length,
     locks: () => events.filter(event => event === 'request:lock').length,
     async close() {
-      controller.cancel(); worker.releaseAll();
-      try { await controller.dispose(); } finally {
-        try { await services.dispose(); } finally { worker.terminate(); transport.dispose(); }
+      try {
+        try { controller.cancel(); } catch { /* Ensure cleanup continues. */ }
+        try { worker.releaseAll(); } catch { /* Ensure cleanup continues. */ }
+        try { await controller.dispose(); } finally {
+          try { await services.dispose(); } finally {
+            try { worker.terminate(); } finally { transport.dispose(); }
+          }
+        }
+      } finally {
+        for (const bytes of payloads.values()) {
+          try { bytes.fill(0); } catch { /* Best-effort zeroization. */ }
+        }
       }
-      for (const bytes of payloads.values()) bytes.fill(0);
     },
   };
 }
@@ -259,17 +291,39 @@ const acceptanceOrder = ['wallet:acquire', 'request:checkBackupVerification', 'a
   'floor:write', 'request:checkBackupVerification', 'ack:checkBackupVerification', 'wallet:disconnect',
   'request:lock', 'ack:lock', 'destination:observe', 'wallet:release'];
 
+function validateSameOriginWorkerUrl(workerUrl: unknown): string {
+  check(typeof workerUrl === 'string' && workerUrl.length > 0 && !workerUrl.includes('\0'), 'SAME_ORIGIN_WORKER');
+  let parsed: URL;
+  try {
+    parsed = new NativeURL(workerUrl, location.href);
+  } catch {
+    throw new NativeError('UPDATE_RUNTIME_SAME_ORIGIN_WORKER');
+  }
+  check(
+    parsed.origin !== 'null' &&
+    (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+    parsed.origin === location.origin,
+    'SAME_ORIGIN_WORKER',
+  );
+  return workerUrl;
+}
+
 export async function runUpdateRuntimeScenario(input: { readonly scenario: Scenario; readonly workerUrl: string; readonly corpus: PublicReleaseCorpus }) {
-  check(UPDATE_RUNTIME_SCENARIOS.includes(input.scenario), 'SCENARIO');
-  check(new URL(input.workerUrl, location.href).origin === location.origin, 'SAME_ORIGIN_WORKER');
-  const initialLocation = location.href, s = await world(input.workerUrl, input.corpus);
+  check(typeof input === 'object' && input !== null && !Array.isArray(input), 'INPUT');
+  const scenario = readOwnData(input, 'scenario') as Scenario;
+  const workerUrl = readOwnData(input, 'workerUrl');
+  const corpus = readOwnData(input, 'corpus') as PublicReleaseCorpus;
+  check(typeof scenario === 'string' && UPDATE_RUNTIME_SCENARIOS.includes(scenario), 'SCENARIO');
+  const safeWorkerUrl = validateSameOriginWorkerUrl(workerUrl);
+  check(typeof corpus === 'object' && corpus !== null, 'CORPUS');
+  const initialLocation = location.href, s = await world(safeWorkerUrl, corpus);
   let before: Awaited<ReturnType<typeof encryptedRow>> | undefined;
   const attemptIds: number[] = [];
   const accept = (token: object) => { const id = s.accept(token); attemptIds.push(id); return id; };
   let observedPending = false, lateResponseDrained = false, admittedOpening = false;
   try {
     before = await s.create();
-    if (input.scenario === 'missing-proof') {
+    if (scenario === 'missing-proof') {
       const token = await s.candidate();
       refused(await s.attempts.wait(accept(token)), 'BACKUP_REQUIRED');
       check(s.checks() === 1, 'MISSING_PROOF_FRESH_CHECK');
@@ -279,21 +333,21 @@ export async function runUpdateRuntimeScenario(input: { readonly scenario: Scena
         s.state.disconnects === 0 && s.state.destinations.length === 0 && s.state.releases === 2, 'EXPORT_DOES_NOT_VERIFY');
     } else {
       let priorAttempt: number | undefined;
-      if (input.scenario === 'held-own-lock') {
+      if (scenario === 'held-own-lock') {
         priorAttempt = accept(await s.candidate());
         refused(await s.attempts.wait(priorAttempt), 'BACKUP_REQUIRED');
       }
       const receipt = await s.verify(); check(receipt.revision === before.revision, 'VERIFIED_PERSISTED_REVISION');
       const token = await s.candidate(), start = s.events.length, initialChecks = s.checks();
-      if (input.scenario === 'persisted-mutation') {
+      if (scenario === 'persisted-mutation') {
         s.state.afterAdvance = async () => { value(await s.services.saveTermsReview('file', new Uint8Array([1]))); };
         refused(await s.attempts.wait(accept(token)), 'BACKUP_REQUIRED');
         const after = await s.row();
         check(after.revision === before.revision + 1 && after.envelopeSha256 !== before.envelopeSha256, 'NATIVE_PERSISTED_MUTATION');
-        retainedFloor(s, input.corpus.sequence);
+        retainedFloor(s, corpus.sequence);
         check(s.checks() - initialChecks === 2 && s.locks() === 0 && s.state.disconnects === 0 &&
           s.services.current.state === 'unlocked', 'SECOND_CHECK_REFUSAL');
-      } else if (input.scenario === 'verified') {
+      } else if (scenario === 'verified') {
         const id = accept(token), result = await s.attempts.wait(id);
         check(result.ok && result.value.releaseEnabled === false, 'ACCEPTED');
         check(same(s.events.slice(start), acceptanceOrder), 'EXACT_ACCEPTANCE_ORDER');
@@ -304,18 +358,18 @@ export async function runUpdateRuntimeScenario(input: { readonly scenario: Scena
         genuineLocked(await lock.seen); await turn();
         check(s.services.current.state === 'locked' && s.attempts.read(id).state === 'pending' &&
           s.state.walletHeld && s.state.disconnects === 1, 'ACK_REQUIRED_AFTER_LOCKED_SNAPSHOT');
-        retainedFloor(s, input.corpus.sequence); observedPending = true;
+        retainedFloor(s, corpus.sequence); observedPending = true;
         if (priorAttempt !== undefined) check(s.attempts.read(priorAttempt).state === 'completed' && priorAttempt !== id, 'FRESH_ATTEMPT_ORACLE');
-        if (input.scenario === 'held-own-lock') {
+        if (scenario === 'held-own-lock') {
           lock.release(); const result = await s.attempts.wait(id);
           check(result.ok && same(s.events.slice(start), acceptanceOrder), 'OWN_ACK_COMPLETES');
           check(s.state.destinations.length === 1, 'SINGLE_DESTINATION');
-        } else if (input.scenario === 'cancel-held-lock') {
+        } else if (scenario === 'cancel-held-lock') {
           s.controller.cancel(); refused(await s.attempts.wait(id), 'CANCELLED');
           check(s.state.walletHeld, 'CANCELLED_LOCK_STILL_DRAINING');
           check(same(await s.controller.checkForUpdate(), { kind: 'unreachable', reason: 'BUSY' }), 'NO_REENTRY_DURING_DRAIN');
           lock.release(); await s.controller.dispose(); await turn();
-          retainedFloor(s, input.corpus.sequence); lateResponseDrained = true;
+          retainedFloor(s, corpus.sequence); lateResponseDrained = true;
           check(s.state.releases === 1 && !s.state.walletHeld, 'DRAIN_RELEASES_WALLET');
         } else {
           const openingGate = s.worker.holdNext('unlock');
@@ -327,19 +381,19 @@ export async function runUpdateRuntimeScenario(input: { readonly scenario: Scena
           const message = await openingGate.seen;
           check(message.operation === 'unlock' && message.result.ok && 'state' in message.result.value &&
             message.result.value.state === 'unlocked', 'ACTUALLY_ADMITTED_OPENING');
-          retainedFloor(s, input.corpus.sequence); openingGate.release();
+          retainedFloor(s, corpus.sequence); openingGate.release();
           check(opening, 'OPENING_PROMISE'); value(await opening); await turn();
           check(s.services.getSnapshot().state === 'unlocked' && !s.state.walletHeld, 'LATE_OPENING_ONLY');
-          retainedFloor(s, input.corpus.sequence); admittedOpening = true;
+          retainedFloor(s, corpus.sequence); admittedOpening = true;
         }
         check(s.checks() - initialChecks === 2 && s.locks() === 1, 'NATIVE_CHECK_AND_LOCK_COUNTS');
       }
     }
     const after = await s.row();
-    if (input.scenario !== 'persisted-mutation') check(same(before, after), 'VAULT_CIPHERTEXT_UNCHANGED');
+    if (scenario !== 'persisted-mutation') check(same(before, after), 'VAULT_CIPHERTEXT_UNCHANGED');
     check(!s.state.walletHeld && s.worker.errors.length === 0 && location.href === initialLocation, 'NO_NATIVE_SIDE_EFFECT_FAILURE');
     check(attemptIds.every(id => s.attempts.read(id).state === 'completed'), 'EVERY_EXACT_ATTEMPT_COMPLETED');
-    return { scenario: input.scenario, attemptIds, attempts: attemptIds.map(id => s.attempts.read(id)),
+    return { scenario, attemptIds, attempts: attemptIds.map(id => s.attempts.read(id)),
       nativeChecks: s.checks(), nativeLocks: s.locks(), floorWrites: s.state.floorWrites,
       walletDisconnects: s.state.disconnects, walletReleases: s.state.releases, destinationObservations: s.state.destinations.length,
       observedPending, lateResponseDrained, admittedOpening,
