@@ -27,62 +27,175 @@ export interface PrivacyPolicyController {
   acknowledgeOrdinary(consent: boolean): void;
   apply(): Promise<RuntimeResult<RuntimeTransportSelection>>;
 }
-const initial = (): PrivacyPolicyState => Object.freeze({ phase: 'unavailable', selection: null, proposedMode: null, ordinaryConsent: false, error: null });
+
+const NativeError = Error;
+const NativeTypeError = TypeError;
+const NativeRangeError = RangeError;
+const NativePromise = Promise;
+const NativeSet = Set;
+const objectCreate = Object.create;
+const objectFreeze = Object.freeze;
+const objectGetPrototypeOf = Object.getPrototypeOf;
+const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const objectHasOwn = Object.hasOwn;
+const objectIs = Object.is;
+const objectPrototype = Object.prototype;
+const arrayIsArray = Array.isArray;
+const reflectApply = Reflect.apply;
+const reflectOwnKeys = Reflect.ownKeys;
+const numberIsSafeInteger = Number.isSafeInteger;
+const promiseResolve = NativePromise.resolve;
+const setAdd = NativeSet.prototype.add;
+const setHas = NativeSet.prototype.has;
+const setDelete = NativeSet.prototype.delete;
+const setClear = NativeSet.prototype.clear;
+const setForEach = NativeSet.prototype.forEach;
+const setSizeGet = objectGetOwnPropertyDescriptor(NativeSet.prototype, 'size')!.get!;
+const nativeQueueMicrotask = queueMicrotask;
+
+const FIXED_FAILURES: Record<RuntimeErrorCode, RuntimeResult<RuntimeTransportSelection>> = (() => {
+  const table = objectCreate(null) as Record<RuntimeErrorCode, RuntimeResult<RuntimeTransportSelection>>;
+  const codes: readonly RuntimeErrorCode[] = [
+    'LOCKED', 'BUSY', 'CONFLICT', 'CANCELLED', 'INVALID_INPUT', 'TIMEOUT', 'LIMIT_EXCEEDED', 'PROTOCOL_ERROR',
+  ];
+  for (let i = 0; i < codes.length; i++) {
+    const code = codes[i]!;
+    table[code] = runtimeFailure(code);
+  }
+  return objectFreeze(table);
+})();
+
+function failure(code: RuntimeErrorCode): RuntimeResult<RuntimeTransportSelection> {
+  return FIXED_FAILURES[code] ?? runtimeFailure(code);
+}
+
+function resolvedFailure(code: RuntimeErrorCode): Promise<RuntimeResult<RuntimeTransportSelection>> {
+  return reflectApply(promiseResolve, NativePromise, [failure(code)]) as Promise<RuntimeResult<RuntimeTransportSelection>>;
+}
+
+const initial = (): PrivacyPolicyState => objectFreeze({ phase: 'unavailable', selection: null, proposedMode: null, ordinaryConsent: false, error: null });
+
+function isPlainRecord(input: unknown): input is Record<string, unknown> {
+  if (typeof input !== 'object' || input === null || arrayIsArray(input)) return false;
+  const proto: unknown = objectGetPrototypeOf(input);
+  return proto === objectPrototype || proto === null;
+}
+
 function data(input: unknown, key: string): unknown {
-  if (typeof input !== 'object' || input === null) throw Error();
-  const descriptor = Object.getOwnPropertyDescriptor(input, key);
-  if (!descriptor || !('value' in descriptor)) throw Error();
+  if (typeof input !== 'object' || input === null) throw new NativeError();
+  const descriptor = objectGetOwnPropertyDescriptor(input, key);
+  if (!descriptor || !objectHasOwn(descriptor, 'value')) throw new NativeError();
   return descriptor.value;
 }
-function result(input: unknown): RuntimeResult<RuntimeTransportSelection> {
-  const ok = data(input, 'ok');
-  if (ok === true) return Object.freeze({ ok: true, value: parseRuntimeTransportSelection(data(input, 'value')) });
-  if (ok !== false) throw Error();
-  const code = data(data(input, 'error'), 'code');
-  if (code === 'LOCKED' || code === 'BUSY' || code === 'CONFLICT' || code === 'CANCELLED' || code === 'INVALID_INPUT' || code === 'TIMEOUT' || code === 'LIMIT_EXCEEDED') return runtimeFailure(code);
-  return runtimeFailure('PROTOCOL_ERROR');
+
+function joinChannels(channels: readonly string[]): string {
+  let out = '';
+  for (let i = 0; i < channels.length; i++) {
+    if (i > 0) out += ',';
+    out += channels[i]!;
+  }
+  return out;
 }
+
+function result(input: unknown): RuntimeResult<RuntimeTransportSelection> {
+  if (!isPlainRecord(input)) throw new NativeError();
+  const keys = reflectOwnKeys(input);
+  if (keys.length !== 2) throw new NativeError();
+  const ok = data(input, 'ok');
+  if (ok === true) return objectFreeze({ ok: true, value: parseRuntimeTransportSelection(data(input, 'value')) });
+  if (ok !== false) throw new NativeError();
+  const errObj = data(input, 'error');
+  if (!isPlainRecord(errObj)) throw new NativeError();
+  const errKeys = reflectOwnKeys(errObj);
+  if (errKeys.length < 1 || errKeys.length > 2) throw new NativeError();
+  for (let i = 0; i < errKeys.length; i++) {
+    const key = errKeys[i];
+    if (key !== 'code' && key !== 'messageKey') throw new NativeError();
+    const desc = objectGetOwnPropertyDescriptor(errObj, key);
+    if (!desc || !objectHasOwn(desc, 'value')) throw new NativeError();
+    if (key === 'messageKey' && typeof desc.value !== 'string') throw new NativeError();
+  }
+  const code = data(errObj, 'code');
+  if (code === 'LOCKED' || code === 'BUSY' || code === 'CONFLICT' || code === 'CANCELLED' || code === 'INVALID_INPUT' || code === 'TIMEOUT' || code === 'LIMIT_EXCEEDED') return failure(code);
+  return failure('PROTOCOL_ERROR');
+}
+
+interface BoundPolicyPort {
+  readonly target: TransportPolicyPort;
+  readonly selectionScope: () => number;
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly getTransportSelection: () => Promise<RuntimeResult<RuntimeTransportSelection>>;
+  readonly selectTransportMode: (input: RuntimeSelectTransportMode) => Promise<RuntimeResult<RuntimeTransportSelection>>;
+}
+
+function bindPort(port: TransportPolicyPort | null): { readonly bound: BoundPolicyPort | null; readonly invalid: boolean } {
+  if (port === null) return { bound: null, invalid: false };
+  if (typeof port !== 'object') return { bound: null, invalid: true };
+  try {
+    const selectionScope = port.selectionScope;
+    const subscribe = port.subscribe;
+    const getTransportSelection = port.getTransportSelection;
+    const selectTransportMode = port.selectTransportMode;
+    if (typeof selectionScope !== 'function' || typeof subscribe !== 'function' ||
+        typeof getTransportSelection !== 'function' || typeof selectTransportMode !== 'function') {
+      return { bound: null, invalid: true };
+    }
+    return { bound: { target: port, selectionScope, subscribe, getTransportSelection, selectTransportMode }, invalid: false };
+  } catch {
+    return { bound: null, invalid: true };
+  }
+}
+
 export function createPrivacyPolicyController(port: TransportPolicyPort | null, expectedScope?: number): PrivacyPolicyController {
+  const { bound: boundPort, invalid: portInvalid } = bindPort(port);
+  const validExpectedScope = expectedScope === undefined ||
+    (typeof expectedScope === 'number' && numberIsSafeInteger(expectedScope) && !objectIs(expectedScope, -0) &&
+      expectedScope >= 0 && expectedScope <= MAX_TRANSPORT_SELECTION_GENERATION);
   let state = initial(), active = false, ready = false, lease = 0, revision = 0, scope: number | undefined;
   let checking = false, queued = false, notifying = false, wanted = false, readQueued = false;
   let notificationDirty = false, activeObserver: (() => void) | undefined;
   let pending: object | undefined, lastGeneration = -1, compiledChannels: string | undefined;
-  const observers = new Set<() => void>();
-  const batchMutators = new Set<() => void>();
+  const observers = new NativeSet<() => void>();
+  const batchMutators = new NativeSet<() => void>();
   const notify = (): void => {
     if (notifying) {
       notificationDirty = true;
-      if (activeObserver) batchMutators.add(activeObserver);
+      if (activeObserver) reflectApply(setAdd, batchMutators, [activeObserver]);
       return;
     }
-    if (queued || !observers.size) return;
+    if (queued || (reflectApply(setSizeGet, observers, []) as number) === 0) return;
     queued = true;
-    queueMicrotask(() => {
+    nativeQueueMicrotask(() => {
       queued = false; notifying = true;
       // Same bounded catch-up as the actual broker: each dirty pass excludes a new mutator.
       // Stable observers see the final state; the initial cohort never grows within the batch.
-      const eligible = [...observers]; batchMutators.clear();
+      const eligible = objectCreate(null) as Record<number, () => void>;
+      let eligibleLen = 0;
+      reflectApply(setForEach, observers, [(observer: () => void) => { eligible[eligibleLen++] = observer; }]);
+      reflectApply(setClear, batchMutators, []);
       try {
         do {
           notificationDirty = false;
-          for (const observer of eligible) {
-            if (!observers.has(observer) || batchMutators.has(observer)) continue;
+          for (let i = 0; i < eligibleLen; i++) {
+            const observer = eligible[i]!;
+            if (!(reflectApply(setHas, observers, [observer]) as boolean) ||
+                (reflectApply(setHas, batchMutators, [observer]) as boolean)) continue;
             activeObserver = observer;
             try { observer(); } catch { /* Hints cannot prevent other readers. */ }
             finally { activeObserver = undefined; }
           }
         } while (notificationDirty);
-      } finally { activeObserver = undefined; batchMutators.clear(); notifying = false; }
+      } finally { activeObserver = undefined; reflectApply(setClear, batchMutators, []); notifying = false; }
     });
   };
   const publish = (phase: PrivacyPolicyState['phase'], selection: RuntimeTransportSelection | null = null, proposedMode: TransportMode | null = null, ordinaryConsent = false, error: RuntimeErrorCode | null = null): void => {
-    state = Object.freeze({ phase, selection, proposedMode, ordinaryConsent, error }); notify();
+    state = objectFreeze({ phase, selection, proposedMode, ordinaryConsent, error }); notify();
   };
   const unavailable = (error: RuntimeErrorCode): void => { revision++; ready = false; wanted = false; publish('unavailable', null, null, false, error); };
   const schedule = (): void => {
     if (readQueued || pending || !active || !ready || !wanted) return;
     readQueued = true;
-    queueMicrotask(() => { readQueued = false; if (active && ready && wanted && !pending) { wanted = false; void refresh(); } });
+    nativeQueueMicrotask(() => { readQueued = false; if (active && ready && wanted && !pending) { wanted = false; void refresh(); } });
   };
   const changed = (): void => {
     if (!active || !ready) return;
@@ -91,55 +204,60 @@ export function createPrivacyPolicyController(port: TransportPolicyPort | null, 
     if (ready) schedule();
   };
   const currentScope = (): boolean => {
-    if (!active || !ready || !port || checking) return false;
+    if (!active || !ready || !boundPort || checking) return false;
     const mine = lease, version = revision;
     checking = true;
     let observed: number;
-    try { observed = port.selectionScope(); }
+    try { observed = reflectApply(boundPort.selectionScope, boundPort.target, []); }
     catch { unavailable('PROTOCOL_ERROR'); return false; }
     finally { checking = false; }
     if (!active || !ready || lease !== mine || revision !== version) return false;
-    if (!Number.isSafeInteger(observed) || Object.is(observed, -0) || observed < 0 || observed > MAX_TRANSPORT_SELECTION_GENERATION) { unavailable('PROTOCOL_ERROR'); return false; }
-    if (expectedScope !== undefined && observed !== expectedScope) { unavailable('LOCKED'); return false; }
+    if (typeof observed !== 'number' || !numberIsSafeInteger(observed) || objectIs(observed, -0) || observed < 0 || observed > MAX_TRANSPORT_SELECTION_GENERATION) { unavailable('PROTOCOL_ERROR'); return false; }
+    if (!validExpectedScope || (expectedScope !== undefined && observed !== expectedScope)) { unavailable('LOCKED'); return false; }
     if (scope !== undefined && scope !== observed) { scope = observed; changed(); return false; }
     scope = observed; return true;
   };
   const current = (mine: number, version: number, ownerScope: number): boolean => currentScope() && lease === mine && revision === version && scope === ownerScope;
   async function run(input?: RuntimeSelectTransportMode): Promise<RuntimeResult<RuntimeTransportSelection>> {
-    if (pending) return runtimeFailure('BUSY');
-    if (!currentScope() || !port || scope === undefined) return runtimeFailure('LOCKED');
+    if (pending) return failure('BUSY');
+    if (!currentScope() || !boundPort || scope === undefined) return failure('LOCKED');
     const mine = lease, version = revision, ownerScope = scope, token = {};
     pending = token; wanted = false;
     const prior = state.selection;
     if (input) publish('applying', prior, input.mode); else publish('loading');
     try {
-      const raw = await (input ? port.selectTransportMode(input) : port.getTransportSelection());
-      if (!current(mine, version, ownerScope)) return runtimeFailure('CANCELLED');
+      const raw = await (input
+        ? reflectApply(boundPort.selectTransportMode, boundPort.target, [input])
+        : reflectApply(boundPort.getTransportSelection, boundPort.target, []));
+      if (!current(mine, version, ownerScope)) return failure('CANCELLED');
       let checked: RuntimeResult<RuntimeTransportSelection>;
       checking = true;
       try { checked = result(raw); } finally { checking = false; }
-      if (!current(mine, version, ownerScope)) return runtimeFailure('CANCELLED');
+      if (!current(mine, version, ownerScope)) return failure('CANCELLED');
       if (checked.ok) {
-        const selected = checked.value, channels = selected.brokeredChannels.join(',');
+        const selected = checked.value, channels = joinChannels(selected.brokeredChannels);
         const expected = input ? input.expectedBrokerGeneration + (prior?.mode === input.mode ? 0 : 1) : selected.brokerGeneration;
         if (selected.brokerGeneration < lastGeneration || (compiledChannels !== undefined && channels !== compiledChannels) ||
-            (input && (selected.mode !== input.mode || selected.brokerGeneration !== expected))) throw Error();
+            (input && (selected.mode !== input.mode || selected.brokerGeneration !== expected))) throw new NativeError();
         lastGeneration = selected.brokerGeneration; compiledChannels = channels;
         publish('ready', selected, selected.mode);
       } else publish(checked.error.code === 'LOCKED' ? 'unavailable' : 'error', null, null, false, checked.error.code);
       return checked;
     } catch {
-      if (!current(mine, version, ownerScope)) return runtimeFailure('CANCELLED');
-      publish('error', null, null, false, 'PROTOCOL_ERROR'); return runtimeFailure('PROTOCOL_ERROR');
+      if (!current(mine, version, ownerScope)) return failure('CANCELLED');
+      publish('error', null, null, false, 'PROTOCOL_ERROR'); return failure('PROTOCOL_ERROR');
     } finally { if (pending === token) pending = undefined; schedule(); }
   }
   function refresh(): Promise<RuntimeResult<RuntimeTransportSelection>> { return run(); }
-  return Object.freeze({
+  return objectFreeze({
     getSnapshot(): PrivacyPolicyState { if (active && ready) currentScope(); return state; },
     subscribe(listener: () => void): () => void {
-      if (typeof listener !== 'function') throw new TypeError('INVALID_INPUT');
-      if (!observers.has(listener) && observers.size >= 64) throw new RangeError('LIMIT_EXCEEDED');
-      observers.add(listener); return () => { observers.delete(listener); };
+      if (typeof listener !== 'function') throw new NativeTypeError('INVALID_INPUT');
+      if (!(reflectApply(setHas, observers, [listener]) as boolean) && (reflectApply(setSizeGet, observers, []) as number) >= 64) {
+        throw new NativeRangeError('LIMIT_EXCEEDED');
+      }
+      reflectApply(setAdd, observers, [listener]);
+      return () => { reflectApply(setDelete, observers, [listener]); };
     },
     activate(): () => void {
       if (active) return () => undefined;
@@ -151,10 +269,12 @@ export function createPrivacyPolicyController(port: TransportPolicyPort | null, 
         const close = off; off = undefined; publish('unavailable');
         try { close?.(); } catch { /* A released owner cannot publish again. */ }
       };
-      if (port) {
+      if (portInvalid) {
+        unavailable('LOCKED');
+      } else if (boundPort) {
         try {
-          const unsubscribe = port.subscribe(() => { if (active && lease === mine) changed(); });
-          if (typeof unsubscribe !== 'function') throw Error();
+          const unsubscribe = reflectApply(boundPort.subscribe, boundPort.target, [() => { if (active && lease === mine) changed(); }]);
+          if (typeof unsubscribe !== 'function') throw new NativeError();
           if (!active || lease !== mine) { try { unsubscribe(); } catch { /* Lease already retired. */ } return stop; }
           off = unsubscribe; ready = true;
           if (currentScope()) { wanted = true; publish('loading'); schedule(); }
@@ -172,10 +292,15 @@ export function createPrivacyPolicyController(port: TransportPolicyPort | null, 
       publish('ready', state.selection, state.proposedMode, consent === true && state.selection.mode === 'strict' && state.proposedMode === 'ordinary');
     },
     apply(): Promise<RuntimeResult<RuntimeTransportSelection>> {
-      if (pending) return Promise.resolve(runtimeFailure('BUSY'));
-      if (!currentScope() || state.phase !== 'ready' || !state.selection || !state.proposedMode) return Promise.resolve(runtimeFailure('LOCKED'));
-      if (state.selection.mode === 'strict' && state.proposedMode === 'ordinary' && !state.ordinaryConsent) return Promise.resolve(runtimeFailure('INVALID_INPUT'));
-      const input = parseRuntimeSelectTransportMode({ mode: state.proposedMode, expectedBrokerGeneration: state.selection.brokerGeneration, ordinaryConsent: state.ordinaryConsent });
+      if (pending) return resolvedFailure('BUSY');
+      if (!currentScope() || state.phase !== 'ready' || !state.selection || !state.proposedMode) return resolvedFailure('LOCKED');
+      if (state.selection.mode === 'strict' && state.proposedMode === 'ordinary' && !state.ordinaryConsent) return resolvedFailure('INVALID_INPUT');
+      let input: RuntimeSelectTransportMode;
+      try {
+        input = parseRuntimeSelectTransportMode({ mode: state.proposedMode, expectedBrokerGeneration: state.selection.brokerGeneration, ordinaryConsent: state.ordinaryConsent });
+      } catch {
+        return resolvedFailure('PROTOCOL_ERROR');
+      }
       return run(input);
     },
   });
