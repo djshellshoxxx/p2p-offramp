@@ -12,6 +12,7 @@ const objectHasOwn = Object.hasOwn;
 const objectIs = Object.is;
 const objectPrototype = Object.prototype;
 const arrayIsArray = Array.isArray;
+const arrayPrototype = Array.prototype;
 const NativeArray = Array;
 const NativeError = Error;
 const NativePromise = Promise;
@@ -165,7 +166,7 @@ function sameWrappedKey(a: unknown, b: unknown): boolean {
   if (!ka || !kb) return false;
   return (
     typeof ka.kdf === 'string' && ka.kdf === kb.kdf &&
-    typeof ka.iterations === 'number' && objectIs(ka.iterations, kb.iterations) &&
+    isNonNegativeSafeInteger(ka.iterations) && ka.iterations === kb.iterations &&
     typeof ka.salt === 'string' && ka.salt === kb.salt &&
     typeof ka.cipher === 'string' && ka.cipher === kb.cipher &&
     typeof ka.nonce === 'string' && ka.nonce === kb.nonce &&
@@ -182,10 +183,10 @@ export function sameEnvelope(a: VaultEnvelopeV1, b: VaultEnvelopeV1): boolean {
   if (!sa || !sb) return false;
   return (
     typeof ea.format === 'string' && ea.format === eb.format &&
-    typeof ea.version === 'number' && objectIs(ea.version, eb.version) &&
+    isNonNegativeSafeInteger(ea.version) && ea.version === eb.version &&
     typeof ea.profileId === 'string' && ea.profileId === eb.profileId &&
     typeof ea.keyId === 'string' && ea.keyId === eb.keyId &&
-    typeof ea.revision === 'number' && objectIs(ea.revision, eb.revision) &&
+    isNonNegativeSafeInteger(ea.revision) && ea.revision === eb.revision &&
     sameWrappedKey(ea.wrappedKey, eb.wrappedKey) &&
     typeof sa.nonce === 'string' && sa.nonce === sb.nonce &&
     typeof sa.ciphertext === 'string' && sa.ciphertext === sb.ciphertext
@@ -206,6 +207,12 @@ function storageError(error: unknown): VaultStorageError {
     name === 'ConstraintError' ? 'ALREADY_EXISTS' :
     name === 'VersionError' ? 'UNSUPPORTED_VERSION' : 'STORAGE_UNAVAILABLE',
   );
+}
+
+function readStorageError(source: { readonly error: unknown }): VaultStorageError {
+  let raw: unknown;
+  try { raw = source.error; } catch (error) { return storageError(error); }
+  return storageError(raw);
 }
 
 interface ParsedWriteOptions {
@@ -263,6 +270,7 @@ function checkCurrent(options: ParsedWriteOptions): void {
   if (isSignalAborted(options.signal)) throw new VaultStorageError('CANCELLED');
   if (options.assertCurrent) {
     try { options.assertCurrent(); } catch { throw new VaultStorageError('CANCELLED'); }
+    if (isSignalAborted(options.signal)) throw new VaultStorageError('CANCELLED');
   }
 }
 
@@ -352,9 +360,11 @@ export class IndexedDbVaultStore implements VaultStore {
     let cancel: () => void = () => undefined;
     const opening = new NativePromise<IDBDatabase>((resolve, reject) => {
       let settled = false;
+      let resolved = false;
       const resolveOnce = (db: IDBDatabase): void => {
         if (settled) return;
         settled = true;
+        resolved = true;
         resolve(db);
       };
       const fail = (error: VaultStorageError): void => {
@@ -375,15 +385,23 @@ export class IndexedDbVaultStore implements VaultStore {
           if (!request.result.objectStoreNames.contains('vaults')) {
             request.result.createObjectStore('vaults', { keyPath: 'profileId' });
           }
-        } catch { /* IDB aborts upgrade transaction */ }
+        } catch (error) {
+          try { request.transaction?.abort(); } catch { /* best effort */ }
+          fail(storageError(error));
+        }
       };
-      request.onerror = () => { fail(storageError(request.error)); };
+      request.onerror = () => { fail(readStorageError(request)); };
       request.onblocked = () => { fail(new VaultStorageError('STORAGE_UNAVAILABLE')); };
       request.onsuccess = () => {
+        if (resolved) return;
         let db: IDBDatabase;
         try { db = request.result; } catch (error) { fail(storageError(error)); return; }
+        if (typeof db !== 'object' || db === null) {
+          fail(new VaultStorageError('STORAGE_UNAVAILABLE'));
+          return;
+        }
         if (settled || this.#closed || this.#connection !== opening) {
-          try { db?.close(); } catch { /* best effort */ }
+          try { db.close(); } catch { /* best effort */ }
           fail(new VaultStorageError('STORAGE_UNAVAILABLE'));
           return;
         }
@@ -393,9 +411,9 @@ export class IndexedDbVaultStore implements VaultStore {
           if (this.#connection === opening) this.#connection = undefined;
           this.#notifyInvalidated();
         };
-        db.onversionchange = () => { try { db.close(); } catch { /* best effort */ } invalidate(); };
-        db.onclose = invalidate;
         try {
+          db.onversionchange = () => { try { db.close(); } catch { /* best effort */ } invalidate(); };
+          db.onclose = invalidate;
           const tx = db.transaction('vaults', 'readonly');
           if (tx.objectStore('vaults').keyPath !== 'profileId') {
             try { tx.abort(); } catch { /* best effort */ }
@@ -435,7 +453,8 @@ export class IndexedDbVaultStore implements VaultStore {
       throw storageError(error);
     }
     this.#ensureOpen();
-    const raw = await new NativePromise<unknown>((resolve, reject) => {
+    let raw: unknown;
+    await new NativePromise<void>((resolve, reject) => {
       let tx: IDBTransaction;
       try {
         tx = db.transaction('vaults', 'readonly');
@@ -445,13 +464,12 @@ export class IndexedDbVaultStore implements VaultStore {
         return;
       }
       let settled = false;
-      let value: unknown;
       let failure: VaultStorageError | undefined;
-      const finishOk = (result: unknown): void => {
+      const finishOk = (): void => {
         if (settled) return;
         settled = true;
         reflectApply(setDelete, this.#transactions, [tx]);
-        resolve(result);
+        resolve();
       };
       const finishErr = (err: VaultStorageError): void => {
         if (settled) return;
@@ -459,15 +477,24 @@ export class IndexedDbVaultStore implements VaultStore {
         reflectApply(setDelete, this.#transactions, [tx]);
         reject(err);
       };
-      tx.onerror = () => { failure ??= storageError(tx.error); };
-      tx.onabort = () => { finishErr(failure ?? storageError(tx.error)); };
-      tx.oncomplete = () => { finishOk(value); };
+      tx.onerror = () => { failure ??= readStorageError(tx); };
+      tx.onabort = () => { finishErr(failure ?? readStorageError(tx)); };
+      tx.oncomplete = () => {
+        if (failure) finishErr(failure);
+        else finishOk();
+      };
       try {
         const request = tx.objectStore('vaults').get(profileId);
-        request.onsuccess = () => { value = request.result; };
-        request.onerror = () => { failure = storageError(request.error); };
+        request.onsuccess = () => {
+          try { raw = request.result; }
+          catch (error) {
+            failure ??= storageError(error);
+            try { tx.abort(); } catch { /* terminal event decides */ }
+          }
+        };
+        request.onerror = () => { failure ??= readStorageError(request); };
       } catch (error) {
-        failure = storageError(error);
+        failure ??= storageError(error);
         try { tx.abort(); } catch { finishErr(failure); }
       }
     });
@@ -482,7 +509,8 @@ export class IndexedDbVaultStore implements VaultStore {
       throw storageError(error);
     }
     this.#ensureOpen();
-    const raw = await new NativePromise<unknown>((resolve, reject) => {
+    let raw: unknown;
+    await new NativePromise<void>((resolve, reject) => {
       let tx: IDBTransaction;
       try {
         tx = db.transaction('vaults', 'readonly');
@@ -492,13 +520,12 @@ export class IndexedDbVaultStore implements VaultStore {
         return;
       }
       let settled = false;
-      let value: unknown;
       let failure: VaultStorageError | undefined;
-      const finishOk = (result: unknown): void => {
+      const finishOk = (): void => {
         if (settled) return;
         settled = true;
         reflectApply(setDelete, this.#transactions, [tx]);
-        resolve(result);
+        resolve();
       };
       const finishErr = (err: VaultStorageError): void => {
         if (settled) return;
@@ -506,29 +533,45 @@ export class IndexedDbVaultStore implements VaultStore {
         reflectApply(setDelete, this.#transactions, [tx]);
         reject(err);
       };
-      tx.onerror = () => { failure ??= storageError(tx.error); };
-      tx.onabort = () => { finishErr(failure ?? storageError(tx.error)); };
-      tx.oncomplete = () => { finishOk(value); };
+      tx.onerror = () => { failure ??= readStorageError(tx); };
+      tx.onabort = () => { finishErr(failure ?? readStorageError(tx)); };
+      tx.oncomplete = () => {
+        if (failure) finishErr(failure);
+        else finishOk();
+      };
       try {
         // One extra key detects rows beyond the bound without reading every key or any envelope.
         const request = tx.objectStore('vaults').getAllKeys(null, MAX_VAULT_PROFILES + 1);
-        request.onsuccess = () => { value = request.result; };
-        request.onerror = () => { failure = storageError(request.error); };
+        request.onsuccess = () => {
+          try { raw = request.result; }
+          catch (error) {
+            failure ??= storageError(error);
+            try { tx.abort(); } catch { /* terminal event decides */ }
+          }
+        };
+        request.onerror = () => { failure ??= readStorageError(request); };
       } catch (error) {
-        failure = storageError(error);
+        failure ??= storageError(error);
         try { tx.abort(); } catch { finishErr(failure); }
       }
     });
-    // A malformed, sparse, or foreign key array is corrupt state: fail closed without deleting or exposing it.
-    if (!arrayIsArray(raw)) throw new VaultStorageError('STORAGE_UNAVAILABLE');
-    let len: unknown;
+    // A malformed, non-plain, sparse, or foreign key array is corrupt state: fail closed without deleting or exposing it.
+    let len: number;
     try {
+      if (!arrayIsArray(raw) || objectGetPrototypeOf(raw) !== arrayPrototype) {
+        throw new VaultStorageError('STORAGE_UNAVAILABLE');
+      }
       const lenDesc = objectGetOwnPropertyDescriptor(raw, 'length');
-      len = lenDesc && objectHasOwn(lenDesc, 'value') ? lenDesc.value : undefined;
-    } catch {
-      throw new VaultStorageError('STORAGE_UNAVAILABLE');
-    }
-    if (!isNonNegativeSafeInteger(len) || len > MAX_VAULT_PROFILES + 1) {
+      const rawLen: unknown = lenDesc && objectHasOwn(lenDesc, 'value') ? lenDesc.value : undefined;
+      if (!isNonNegativeSafeInteger(rawLen) || rawLen > MAX_VAULT_PROFILES + 1) {
+        throw new VaultStorageError('STORAGE_UNAVAILABLE');
+      }
+      if (reflectOwnKeys(raw).length !== rawLen + 1) {
+        throw new VaultStorageError('STORAGE_UNAVAILABLE');
+      }
+      len = rawLen;
+    } catch (error) {
+      if (lookupStorageError(error) !== undefined) throw error;
       throw new VaultStorageError('STORAGE_UNAVAILABLE');
     }
     const outLen = len > MAX_VAULT_PROFILES ? MAX_VAULT_PROFILES : len;
@@ -595,6 +638,7 @@ export class IndexedDbVaultStore implements VaultStore {
         return;
       }
       let settled = false;
+      let submitted = false;
       let listenerAttached = false;
       let failure: VaultStorageError | undefined;
       const cleanup = (): void => {
@@ -620,6 +664,13 @@ export class IndexedDbVaultStore implements VaultStore {
         failure ??= new VaultStorageError('CANCELLED');
         try { tx.abort(); } catch { /* terminal completion decides */ }
       };
+      // Attach terminal transaction handlers before any call that may abort `tx`.
+      tx.onerror = () => { failure ??= readStorageError(tx); };
+      tx.onabort = () => { finishErr(failure ?? readStorageError(tx)); };
+      tx.oncomplete = () => {
+        if (!submitted) finishErr(failure ?? new VaultStorageError('STORAGE_UNAVAILABLE'));
+        else finishOk();
+      };
       if (options.signal) {
         const onceOpts = objectCreate(null) as AddEventListenerOptions;
         onceOpts.once = true;
@@ -627,14 +678,11 @@ export class IndexedDbVaultStore implements VaultStore {
           reflectApply(eventTargetAddEventListener!, options.signal, ['abort', abort, onceOpts]);
           listenerAttached = true;
         } catch {
-          failure = new VaultStorageError('CANCELLED');
+          failure ??= new VaultStorageError('CANCELLED');
           try { tx.abort(); } catch { finishErr(failure); }
           return;
         }
       }
-      tx.onerror = () => { failure ??= storageError(tx.error); };
-      tx.onabort = () => { finishErr(failure ?? storageError(tx.error)); };
-      tx.oncomplete = () => { finishOk(); };
       const put = (): void => {
         if (this.#closed) {
           failure ??= new VaultStorageError('STORAGE_UNAVAILABLE');
@@ -644,9 +692,10 @@ export class IndexedDbVaultStore implements VaultStore {
         try { checkCurrent(options); } catch { abort(); return; }
         try {
           const request = mode === 'add' ? tx.objectStore('vaults').add(next) : tx.objectStore('vaults').put(next);
-          request.onerror = () => { failure = storageError(request.error); };
+          submitted = true;
+          request.onerror = () => { failure ??= readStorageError(request); };
         } catch (error) {
-          failure = storageError(error);
+          failure ??= storageError(error);
           abort();
         }
       };
@@ -661,13 +710,13 @@ export class IndexedDbVaultStore implements VaultStore {
         }
         let counted: IDBRequest<number>;
         try { counted = tx.objectStore('vaults').count(); }
-        catch (error) { failure = storageError(error); abort(); return; }
-        counted.onerror = () => { failure = storageError(counted.error); };
+        catch (error) { failure ??= storageError(error); abort(); return; }
+        counted.onerror = () => { failure ??= readStorageError(counted); };
         counted.onsuccess = () => {
           let rowCount: unknown;
           try { rowCount = counted.result; } catch { rowCount = undefined; }
           if (!isNonNegativeSafeInteger(rowCount) || rowCount >= MAX_VAULT_PROFILES) {
-            failure = new VaultStorageError('LIMIT_EXCEEDED');
+            failure ??= new VaultStorageError('LIMIT_EXCEEDED');
             try { tx.abort(); } catch { /* terminal event decides */ }
             return;
           }
@@ -681,8 +730,8 @@ export class IndexedDbVaultStore implements VaultStore {
       }
       let request: IDBRequest;
       try { request = tx.objectStore('vaults').get(expected.profileId); }
-      catch (error) { failure = storageError(error); abort(); return; }
-      request.onerror = () => { failure = storageError(request.error); };
+      catch (error) { failure ??= storageError(error); abort(); return; }
+      request.onerror = () => { failure ??= readStorageError(request); };
       request.onsuccess = () => {
         if (this.#closed) {
           failure ??= new VaultStorageError('STORAGE_UNAVAILABLE');
@@ -692,13 +741,13 @@ export class IndexedDbVaultStore implements VaultStore {
         try {
           const actual = request.result === undefined ? undefined : parseVaultEnvelope(request.result);
           if (actual === undefined || !sameEnvelope(actual, expected)) {
-            failure = new VaultStorageError('CONFLICT');
+            failure ??= new VaultStorageError('CONFLICT');
             try { tx.abort(); } catch { /* terminal event decides */ }
             return;
           }
           countThenPut();
         } catch {
-          failure = new VaultStorageError('CONFLICT');
+          failure ??= new VaultStorageError('CONFLICT');
           try { tx.abort(); } catch { /* terminal event decides */ }
         }
       };
