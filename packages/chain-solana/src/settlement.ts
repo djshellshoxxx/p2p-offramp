@@ -10,11 +10,8 @@
  * `release` is the seller's irreversible decision, taken only after the seller explicitly confirms fiat receipt
  * (G18/G22): the planner plans it only from `sellerDecision: 'release'`, and a step is never auto-submitted.
  */
-import { createCoreError, createOperationId } from '../../domain/index.ts';
-import type { CoreResult } from '../../schemas/index.ts';
-import { decimalU64 } from './codec.ts';
+import type { CoreError, CoreResult } from '../../schemas/index.ts';
 import { isSolanaEscrowSnapshot, type SolanaEscrowSnapshot } from './reader.ts';
-import { settlementWindow } from './window.ts';
 
 export type SettlementRole = 'seller' | 'buyer' | 'third-party';
 /** The seller's own choice: `release` only after confirmed fiat receipt, otherwise `hold`. */
@@ -48,12 +45,111 @@ export type SettlementStep =
   | { readonly action: 'wait'; readonly reason: 'awaiting-seller-release' | 'release-margin' | PayoutBlocker }
   | { readonly action: 'none'; readonly reason: 'escrow-absent' | 'payout-complete' };
 
-const ROLES: readonly string[] = Object.freeze(['seller', 'buyer', 'third-party']);
-const DECISIONS: readonly unknown[] = Object.freeze(['release', 'hold']);
-const invalid = (): CoreResult<never> => ({
-  ok: false, error: createCoreError('INVALID_INPUT', { operationId: createOperationId(), readOnly: true }),
-});
-const step = (value: SettlementStep): CoreResult<SettlementStep> => ({ ok: true, value: Object.freeze(value) });
+const NativeBigInt = BigInt;
+const NativeNumber = Number;
+const NativeUint8Array = Uint8Array;
+const arrayIsArray = Array.isArray;
+const objectCreate = Object.create;
+const objectDefineProperty = Object.defineProperty;
+const objectFreeze = Object.freeze;
+const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const objectGetPrototypeOf = Object.getPrototypeOf;
+const objectHasOwn = Object.hasOwn;
+const objectProto = Object.prototype;
+const reflectApply = Reflect.apply;
+const stringCharCodeAt = String.prototype.charCodeAt;
+const cryptoGlobal = globalThis.crypto;
+const getRandomValuesFn = cryptoGlobal && typeof cryptoGlobal.getRandomValues === 'function'
+  ? cryptoGlobal.getRandomValues.bind(cryptoGlobal)
+  : null;
+
+const U64_MAX = (1n << 64n) - 1n;
+const MAX_RELEASE_MARGIN = 604_800n;
+const HEX = '0123456789abcdef';
+let diagnosticSequence = 0n;
+
+function def(target: object, key: PropertyKey, value: unknown): void {
+  const desc = objectCreate(null) as PropertyDescriptor;
+  desc.value = value;
+  desc.enumerable = true;
+  desc.writable = false;
+  desc.configurable = false;
+  objectDefineProperty(target, key, desc);
+}
+
+function ownProp(target: object, key: string): unknown {
+  if (!objectHasOwn(target, key)) return undefined;
+  const desc = objectGetOwnPropertyDescriptor(target, key);
+  return desc !== undefined && objectHasOwn(desc, 'value') ? desc.value : undefined;
+}
+
+/** Reads an own property at most once; never inherits from Object.prototype (blocks forged sellerDecision). */
+function readOwnOnce(target: object, key: string): unknown {
+  return objectHasOwn(target, key) ? (target as Record<string, unknown>)[key] : undefined;
+}
+
+function parseU64(input: unknown): bigint | null {
+  if (typeof input !== 'string' || input.length < 1 || input.length > 20) return null;
+  const first = reflectApply(stringCharCodeAt, input, [0]) as number;
+  if (first < 48 || first > 57) return null;
+  if (input.length > 1 && first === 48) return null;
+  let value = NativeBigInt(first - 48);
+  for (let i = 1; i < input.length; i++) {
+    const ch = reflectApply(stringCharCodeAt, input, [i]) as number;
+    if (ch < 48 || ch > 57) return null;
+    value = value * 10n + NativeBigInt(ch - 48);
+  }
+  return value <= U64_MAX ? value : null;
+}
+
+function createOperationIdLocal(): string {
+  const bytes = new NativeUint8Array(16);
+  try {
+    if (!getRandomValuesFn) throw new Error();
+    getRandomValuesFn(bytes);
+    let out = '';
+    for (let i = 0; i < 16; i++) {
+      const b = bytes[i]!;
+      out += HEX[(b >> 4) & 0x0f]! + HEX[b & 0x0f]!;
+    }
+    return out;
+  } catch {
+    diagnosticSequence = (diagnosticSequence + 1n) & U64_MAX;
+    let tail = '';
+    for (let shift = 60n; shift >= 0n; shift -= 4n) {
+      tail += HEX[NativeNumber((diagnosticSequence >> shift) & 0x0fn)]!;
+    }
+    return '0000000000000000' + tail;
+  } finally {
+    for (let i = 0; i < 16; i++) bytes[i] = 0;
+  }
+}
+
+function invalid(): CoreResult<never> {
+  const err = objectCreate(objectProto) as Record<string, unknown>;
+  def(err, 'code', 'INVALID_INPUT');
+  def(err, 'retryable', false);
+  def(err, 'action', 'edit-input');
+  def(err, 'correlationId', createOperationIdLocal());
+  def(err, 'messageKey', 'core.error.invalid_input');
+  const out = objectCreate(objectProto) as Record<string, unknown>;
+  def(out, 'ok', false);
+  def(out, 'error', objectFreeze(err) as unknown as CoreError);
+  return out as unknown as CoreResult<never>;
+}
+
+function stepResult(
+  action: SettlementStep['action'], reason: SettlementStep['reason'], outcome?: 'released' | 'refunded',
+): CoreResult<SettlementStep> {
+  const val = objectCreate(objectProto) as Record<string, unknown>;
+  def(val, 'action', action);
+  def(val, 'reason', reason);
+  if (outcome !== undefined) def(val, 'outcome', outcome);
+  const out = objectCreate(objectProto) as Record<string, unknown>;
+  def(out, 'ok', true);
+  def(out, 'value', objectFreeze(val));
+  return out as unknown as CoreResult<SettlementStep>;
+}
 
 /**
  * Rules, in order: absent or paid -> none; released/refunded and unpaid -> payout of that outcome unless custody
@@ -73,31 +169,75 @@ const step = (value: SettlementStep): CoreResult<SettlementStep> => ({ ok: true,
 export function nextSettlementStep(
   snapshot: SolanaEscrowSnapshot, context: SettlementContext,
 ): CoreResult<SettlementStep> {
-  let role: unknown, chainTime: unknown, releaseMargin: unknown, sellerDecision: unknown;
+  let role: unknown;
+  let chainTime: unknown;
+  let releaseMargin: unknown;
+  let sellerDecision: unknown;
+  let now: bigint | null;
+  let slack: bigint | null;
+  let end: bigint | null;
+  let escrow: object | null;
+  let payout: unknown;
+  let custody: object | null;
   try {
-    if (!isSolanaEscrowSnapshot(snapshot) || snapshot.observation.finality !== 'finalized') return invalid();
-    if (typeof context !== 'object' || context === null || Array.isArray(context)) return invalid();
-    ({ role, chainTime, releaseMargin, sellerDecision } = context);
-    if (typeof role !== 'string' || !ROLES.includes(role)) return invalid();
+    if (!isSolanaEscrowSnapshot(snapshot)) return invalid();
+    const obs = ownProp(snapshot, 'observation');
+    const live = ownProp(snapshot, 'live');
+    if (
+      typeof obs !== 'object' || obs === null || ownProp(obs, 'finality') !== 'finalized' ||
+      typeof live !== 'object' || live === null
+    ) {
+      return invalid();
+    }
+    if (typeof context !== 'object' || context === null || arrayIsArray(context)) return invalid();
+    const proto: unknown = objectGetPrototypeOf(context);
+    if (proto !== objectProto && proto !== null) return invalid();
+    role = readOwnOnce(context, 'role');
+    chainTime = readOwnOnce(context, 'chainTime');
+    releaseMargin = readOwnOnce(context, 'releaseMargin');
+    sellerDecision = readOwnOnce(context, 'sellerDecision');
+    if (role !== 'seller' && role !== 'buyer' && role !== 'third-party') return invalid();
     // Only the seller decides, and must say so: a missing decision is never read as consent to release.
-    if (role === 'seller' ? !DECISIONS.includes(sellerDecision) : sellerDecision !== undefined) return invalid();
+    if (role === 'seller') {
+      if (sellerDecision !== 'release' && sellerDecision !== 'hold') return invalid();
+    } else if (sellerDecision !== undefined) {
+      return invalid();
+    }
     // An older time would reopen a closed window; a later one pairs old state with a newer Clock (a refund planned
     // for an escrow the seller released in between). Only the snapshot's own finalized Clock describes it.
-    if (decimalU64(chainTime) !== BigInt(snapshot.live.timestampSeconds)) return invalid();
+    now = parseU64(chainTime);
+    const snapTime = parseU64(ownProp(live, 'timestampSeconds'));
+    if (now === null || snapTime === null || now !== snapTime) return invalid();
+    slack = parseU64(releaseMargin);
+    if (slack === null || slack > MAX_RELEASE_MARGIN) return invalid();
+    const rawEscrow = ownProp(snapshot, 'escrow');
+    escrow = typeof rawEscrow === 'object' && rawEscrow !== null ? rawEscrow : null;
+    // The deadline is needed only while funded; '0' still validates chainTime and releaseMargin in other states.
+    end = escrow !== null ? parseU64(ownProp(escrow, 'deadlineSeconds')) : 0n;
+    if (end === null) return invalid();
+    payout = ownProp(snapshot, 'payout');
+    const rawCustody = ownProp(snapshot, 'custody');
+    custody = typeof rawCustody === 'object' && rawCustody !== null ? rawCustody : null;
   } catch { return invalid(); }
-  const escrow = snapshot.escrow;
-  // The deadline is needed only while funded; '0' still validates chainTime and releaseMargin in other states.
-  const window = settlementWindow(escrow?.deadlineSeconds ?? '0', chainTime as string, releaseMargin as string);
-  if (!window.ok) return window;
-  if (escrow === null) return step({ action: 'none', reason: 'escrow-absent' });
-  if (snapshot.payout === 'complete') return step({ action: 'none', reason: 'payout-complete' });
-  if (escrow.state !== 'funded') {
-    const blocker = snapshot.custody?.payoutBlockedBy[0];
-    if (blocker !== undefined) return step({ action: 'wait', reason: blocker });
-    return step({ action: 'payout', reason: 'payout-pending', outcome: escrow.state });
+  if (escrow === null) return stepResult('none', 'escrow-absent');
+  if (payout === 'complete') return stepResult('none', 'payout-complete');
+  const escrowState = ownProp(escrow, 'state');
+  if (escrowState !== 'funded') {
+    if (escrowState !== 'released' && escrowState !== 'refunded') return invalid();
+    if (custody !== null) {
+      const blockedBy = ownProp(custody, 'payoutBlockedBy');
+      if (arrayIsArray(blockedBy) && blockedBy.length > 0 && objectHasOwn(blockedBy, '0')) {
+        const blocker = ownProp(blockedBy, '0');
+        if (blocker === 'rent-shortfall' || blocker === 'rent-unknown' || blocker === 'vault-frozen') {
+          return stepResult('wait', blocker);
+        }
+      }
+    }
+    return stepResult('payout', 'payout-pending', escrowState);
   }
-  if (window.value.refundOpen) return step({ action: 'refund', reason: 'refund-open' });
-  if (!window.value.releaseOpen) return step({ action: 'wait', reason: 'release-margin' });
-  return role === 'seller' && sellerDecision === 'release' ? step({ action: 'release', reason: 'release-open' })
-    : step({ action: 'wait', reason: 'awaiting-seller-release' });
+  if (now >= end) return stepResult('refund', 'refund-open');
+  if (now + slack >= end) return stepResult('wait', 'release-margin');
+  return role === 'seller' && sellerDecision === 'release'
+    ? stepResult('release', 'release-open')
+    : stepResult('wait', 'awaiting-seller-release');
 }
