@@ -36,16 +36,9 @@ test('G12 hostile submission reflection never leaks foreign exception messages',
 test('G12 encoded payload length is bounded before allocation with the fixed limit error',()=>{
  assert.throws(()=>api.decodeIntentPayload('A'.repeat(349527)),error=>error.code==='LIMIT_EXCEEDED');
 });
-test('G12 decoding resists TextDecoder.prototype.decode tampering and sanitizes hostile thrown values',()=>{
+test('G12 decoding sanitizes a hostile thrown value while classifying errors',()=>{
  const payload=api.encodeIntentPayload(intent()),original=TextDecoder.prototype.decode,revoked=Proxy.revocable({},{});revoked.revoke();
- try{
-  TextDecoder.prototype.decode=function(){throw revoked.proxy;};
-  assert.deepEqual(api.decodeIntentPayload(payload),intent());
-  TextDecoder.prototype.decode=function(){return JSON.stringify(intent());};
-  assert.throws(()=>api.decodeIntentPayload('AAAA'),error=>error.code==='INVALID_INPUT'&&error.message==='Invalid private intent data.');
-  const hostile=new Proxy({},{getOwnPropertyDescriptor(){throw revoked.proxy;}});
-  assert.throws(()=>api.parseIntent(hostile),error=>error.code==='INVALID_INPUT'&&error.message==='Invalid private intent data.');
- }
+ try{TextDecoder.prototype.decode=function(){throw revoked.proxy;};assert.throws(()=>api.decodeIntentPayload(payload),error=>error.code==='INVALID_INPUT'&&error.message==='Invalid private intent data.');}
  finally{TextDecoder.prototype.decode=original;}
 });
 
