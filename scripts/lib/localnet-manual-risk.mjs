@@ -6,8 +6,18 @@ const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const objectGetPrototypeOf = Object.getPrototypeOf;
+const objectHasOwn = Object.hasOwn;
 const objectIs = Object.is;
 const objectPrototype = Object.prototype;
+const reflectOwnKeys = Reflect.ownKeys;
+const arrayIsArray = Array.isArray;
+const arrayPrototype = Array.prototype;
+const numberIsSafeInteger = Number.isSafeInteger;
+const regExpExec = Function.prototype.call.bind(RegExp.prototype.exec);
+const isProxy = types.isProxy;
+
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const MAX_FIELDS = 256;
 
 function assertOk(cond, message) {
   if (!cond) {
@@ -30,18 +40,18 @@ function assertEqual(actual, expected, message) {
     throw new NativeAssertionError(opts);
   }
 }
-const reflectOwnKeys = Reflect.ownKeys;
-const arrayIsArray = Array.isArray;
-const arrayPrototype = Array.prototype;
-const numberIsSafeInteger = Number.isSafeInteger;
-const regExpTest = Function.prototype.call.bind(RegExp.prototype.test);
-const isProxy = types.isProxy;
-
-const HEX64_RE = /^[0-9a-f]{64}$/;
-const MAX_FIELDS = 256;
 
 function def(target, key, value) {
-  objectDefineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+  const desc = objectCreate(null);
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  objectDefineProperty(target, key, desc);
+}
+
+function isDataDesc(desc) {
+  return !!(desc && objectHasOwn(desc, 'value') && !objectHasOwn(desc, 'get') && !objectHasOwn(desc, 'set'));
 }
 
 function isPlainNonProxy(value) {
@@ -52,7 +62,7 @@ function isPlainNonProxy(value) {
 
 function ownData(obj, key) {
   const desc = objectGetOwnPropertyDescriptor(obj, key);
-  return desc && !('get' in desc) && !('set' in desc) ? desc.value : undefined;
+  return isDataDesc(desc) ? desc.value : undefined;
 }
 
 function assertExactOwnKeys(obj, expectedKeys) {
@@ -65,7 +75,7 @@ function assertExactOwnKeys(obj, expectedKeys) {
     const k = keys[i];
     assertOk(typeof k === 'string' && allowed[k] === true, 'unexpected object key');
     const desc = objectGetOwnPropertyDescriptor(obj, k);
-    assertOk(desc && !('get' in desc) && !('set' in desc) && desc.enumerable, 'object key must be own enumerable data');
+    assertOk(isDataDesc(desc) && desc.enumerable, 'object key must be own enumerable data');
   }
 }
 
@@ -82,8 +92,8 @@ export function confirmManualRisk(review, role) {
   let termsHash = null;
   let tradeIdMatches = 0;
   for (let i = 0; i < fields.length; i++) {
-    const desc = objectGetOwnPropertyDescriptor(fields, String(i));
-    assertOk(desc && !('get' in desc) && !('set' in desc), 'review.fields must not be sparse');
+    const desc = objectGetOwnPropertyDescriptor(fields, i);
+    assertOk(isDataDesc(desc), 'review.fields must not be sparse');
     const field = desc.value;
     assertOk(isPlainNonProxy(field), 'review field must be a non-Proxy plain object');
     const label = ownData(field, 'label');
@@ -94,7 +104,7 @@ export function confirmManualRisk(review, role) {
     }
   }
   assertEqual(tradeIdMatches, 1, 'review must contain exactly one Trade ID field');
-  assertOk(typeof termsHash === 'string' && regExpTest(HEX64_RE, termsHash), 'Trade ID must be 64 lowercase hex characters');
+  assertOk(typeof termsHash === 'string' && regExpExec(HEX64_RE, termsHash) !== null, 'Trade ID must be 64 lowercase hex characters');
 
   const manualRisk = ownData(review, 'manualRisk');
   assertExactOwnKeys(manualRisk, ['disclosureVersion', 'termsHash', 'role']);

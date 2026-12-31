@@ -6,9 +6,22 @@ const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const objectGetPrototypeOf = Object.getPrototypeOf;
+const objectHasOwn = Object.hasOwn;
 const objectIs = Object.is;
 const objectIsExtensible = Object.isExtensible;
 const objectPrototype = Object.prototype;
+const reflectOwnKeys = Reflect.ownKeys;
+const arrayIsArray = Array.isArray;
+const arrayPrototype = Array.prototype;
+const numberIsSafeInteger = Number.isSafeInteger;
+const NativeError = Error;
+const NativePromise = Promise;
+const promiseProto = Promise.prototype;
+const isProxy = types.isProxy;
+const isPromise = types.isPromise;
+
+export const WARM_READS = 8;
+export const MAX_TRANSPORT_TRIALS = 8;
 
 function assertOk(cond, message) {
   if (!cond) {
@@ -31,21 +44,28 @@ function assertEqual(actual, expected, message) {
     throw new NativeAssertionError(opts);
   }
 }
-const reflectOwnKeys = Reflect.ownKeys;
-const arrayIsArray = Array.isArray;
-const arrayPrototype = Array.prototype;
-const numberIsSafeInteger = Number.isSafeInteger;
-const NativeError = Error;
-const NativePromise = Promise;
-const promiseProto = Promise.prototype;
-const isProxy = types.isProxy;
-const isPromise = types.isPromise;
-
-export const WARM_READS = 8;
-export const MAX_TRANSPORT_TRIALS = 8;
 
 function def(target, key, value) {
-  objectDefineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+  const desc = objectCreate(null);
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  objectDefineProperty(target, key, desc);
+}
+
+function shieldNonThenable(obj) {
+  const desc = objectCreate(null);
+  desc.value = undefined;
+  desc.writable = true;
+  desc.enumerable = false;
+  desc.configurable = true;
+  objectDefineProperty(obj, 'then', desc);
+  return obj;
+}
+
+function isDataDesc(desc) {
+  return !!(desc && objectHasOwn(desc, 'value') && !objectHasOwn(desc, 'get') && !objectHasOwn(desc, 'set'));
 }
 
 function isPlainNonProxy(value) {
@@ -58,15 +78,14 @@ function isDenseNonProxyArray(value, expectedLength) {
   if (!arrayIsArray(value) || isProxy(value) || objectGetPrototypeOf(value) !== arrayPrototype) return false;
   if (value.length !== expectedLength) return false;
   for (let i = 0; i < expectedLength; i++) {
-    const desc = objectGetOwnPropertyDescriptor(value, String(i));
-    if (!desc || 'get' in desc || 'set' in desc) return false;
+    if (!isDataDesc(objectGetOwnPropertyDescriptor(value, i))) return false;
   }
   return true;
 }
 
 function ownData(obj, key) {
   const desc = objectGetOwnPropertyDescriptor(obj, key);
-  return desc && !('get' in desc) && !('set' in desc) ? desc.value : undefined;
+  return isDataDesc(desc) ? desc.value : undefined;
 }
 
 function assertExactOwnKeys(obj, expectedKeys) {
@@ -79,7 +98,7 @@ function assertExactOwnKeys(obj, expectedKeys) {
     const k = keys[i];
     assertOk(typeof k === 'string' && allowed[k] === true, 'unexpected object key');
     const desc = objectGetOwnPropertyDescriptor(obj, k);
-    assertOk(desc && !('get' in desc) && !('set' in desc) && desc.enumerable, 'object key must be own enumerable data');
+    assertOk(isDataDesc(desc) && desc.enumerable, 'object key must be own enumerable data');
   }
 }
 
@@ -87,7 +106,12 @@ function pinPromiseCtor(p) {
   if (isPromise(p) && !isProxy(p) && objectGetPrototypeOf(p) === promiseProto && !objectGetOwnPropertyDescriptor(p, 'then')) {
     const ownCtor = objectGetOwnPropertyDescriptor(p, 'constructor');
     if (!ownCtor && objectIsExtensible(p)) {
-      objectDefineProperty(p, 'constructor', { value: NativePromise, writable: false, enumerable: false, configurable: true });
+      const desc = objectCreate(null);
+      desc.value = NativePromise;
+      desc.writable = false;
+      desc.enumerable = false;
+      desc.configurable = true;
+      objectDefineProperty(p, 'constructor', desc);
     }
   }
   return p;
@@ -98,9 +122,23 @@ function isSafeNativePromise(value) {
   if (objectGetOwnPropertyDescriptor(value, 'then')) return false;
   pinPromiseCtor(value);
   const ownCtor = objectGetOwnPropertyDescriptor(value, 'constructor');
-  if (ownCtor) return !('get' in ownCtor) && ownCtor.value === NativePromise;
+  if (ownCtor) return isDataDesc(ownCtor) && ownCtor.value === NativePromise;
   const protoCtor = objectGetOwnPropertyDescriptor(promiseProto, 'constructor');
-  return Boolean(protoCtor && !('get' in protoCtor) && protoCtor.value === NativePromise);
+  return isDataDesc(protoCtor) && protoCtor.value === NativePromise;
+}
+
+function hasThenableProperty(value) {
+  let cur = value;
+  while (cur !== null) {
+    if (isProxy(cur)) return true;
+    const desc = objectGetOwnPropertyDescriptor(cur, 'then');
+    if (desc) {
+      if (objectHasOwn(desc, 'get') || objectHasOwn(desc, 'set')) return true;
+      return typeof desc.value === 'function';
+    }
+    cur = objectGetPrototypeOf(cur);
+  }
+  return false;
 }
 
 function readSocket(record) {
@@ -127,10 +165,17 @@ export function qualifyWarmedSolanaTransport(runTrial) {
     for (let number = 1; number <= MAX_TRANSPORT_TRIALS; number++) {
       // Execution, assertions and teardown errors propagate immediately; they are never retried.
       const rawTrial = runTrial(number);
-      const trialResult = isPromise(rawTrial)
-        ? (isSafeNativePromise(rawTrial) ? await rawTrial : (() => { throw new NativeError('runTrial returned unsafe promise'); })())
-        : rawTrial;
-      assertOk(isPlainNonProxy(trialResult), 'trial result must be a non-Proxy plain object');
+      let trialResult;
+      if (isPromise(rawTrial)) {
+        if (!isSafeNativePromise(rawTrial)) throw new NativeError('runTrial returned unsafe promise');
+        trialResult = await rawTrial;
+      } else {
+        if ((typeof rawTrial === 'object' && rawTrial !== null) || typeof rawTrial === 'function') {
+          if (isProxy(rawTrial) || hasThenableProperty(rawTrial)) throw new NativeError('runTrial returned unsafe thenable');
+        }
+        trialResult = rawTrial;
+      }
+      assertExactOwnKeys(trialResult, ['observed', 'warm', 'sends', 'completed', 'errors', 'pageErrors', 'unexpected']);
 
       const observed = ownData(trialResult, 'observed');
       const warm = ownData(trialResult, 'warm');
@@ -146,30 +191,30 @@ export function qualifyWarmedSolanaTransport(runTrial) {
       assertEqual(ownData(observed, 'fetchFailures'), 0);
       assertEqual(ownData(observed, 'refusal'), 'RPC_UNAVAILABLE');
       const obsStatuses = ownData(observed, 'statuses');
-      assertOk(isDenseNonProxyArray(obsStatuses, 1) && ownData(obsStatuses, '0') === 503, 'observed.statuses must be [503]');
+      assertOk(isDenseNonProxyArray(obsStatuses, 1) && ownData(obsStatuses, 0) === 503, 'observed.statuses must be [503]');
 
       assertOk(isDenseNonProxyArray(warm, WARM_READS + 1), 'warm reads array length mismatch');
       assertOk(isDenseNonProxyArray(sends, 1), 'one physical POST for the one application send call in each trial');
-      assertOk(isDenseNonProxyArray(completed, 1) && ownData(completed, '0') === 503, 'completed statuses must be [503]');
+      assertOk(isDenseNonProxyArray(completed, 1) && ownData(completed, 0) === 503, 'completed statuses must be [503]');
       assertOk(isDenseNonProxyArray(errors, 0), 'trial fixture errors must be empty');
       assertOk(isDenseNonProxyArray(pageErrors, 0), 'trial pageErrors must be empty');
       assertOk(isDenseNonProxyArray(unexpected, 0), 'trial unexpected requests must be empty');
 
       const warmSockets = [];
       let warmedConnection = false;
-      const sendSocket = readSocket(ownData(sends, '0'));
+      const sendSocket = readSocket(ownData(sends, 0));
       for (let i = 0; i < WARM_READS + 1; i++) {
-        const sock = readSocket(ownData(warm, String(i)));
+        const sock = readSocket(ownData(warm, i));
         if (i < WARM_READS) {
-          def(warmSockets, String(i), sock);
+          def(warmSockets, i, sock);
           if (sock === sendSocket) warmedConnection = true;
         }
       }
 
       const statusesCopy = [];
-      def(statusesCopy, '0', 503);
+      def(statusesCopy, 0, 503);
       const completedCopy = [];
-      def(completedCopy, '0', 503);
+      def(completedCopy, 0, 503);
       const entry = {};
       def(entry, 'number', number);
       def(entry, 'applicationCalls', 1);
@@ -184,7 +229,7 @@ export function qualifyWarmedSolanaTransport(runTrial) {
       def(entry, 'completedStatuses', completedCopy);
       def(entry, 'unexpectedRequests', 0);
       def(entry, 'fixtureErrors', 0);
-      def(trials, String(number - 1), entry);
+      def(trials, number - 1, entry);
 
       totalAppCalls += 1;
       totalFetchCalls += 1;
@@ -192,7 +237,7 @@ export function qualifyWarmedSolanaTransport(runTrial) {
       totalPhysicalSendPosts += 1;
       totalUnexpectedRequests += 0;
       totalFixtureErrors += 0;
-      def(totalStatuses, String(totalStatusesIdx++), 503);
+      def(totalStatuses, totalStatusesIdx++, 503);
 
       if (warmedConnection) {
         const totals = {};
@@ -207,7 +252,7 @@ export function qualifyWarmedSolanaTransport(runTrial) {
         def(out, 'trials', trials);
         def(out, 'qualifiedTrial', number);
         def(out, 'totals', totals);
-        return out;
+        return shieldNonThenable(out);
       }
     }
     const error = new NativeError(`No actual warmed connection in ${MAX_TRANSPORT_TRIALS} invariant-clean transport trials.`);

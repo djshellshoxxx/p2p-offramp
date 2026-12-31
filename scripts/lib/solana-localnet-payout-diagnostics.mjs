@@ -4,11 +4,15 @@ import { performance } from 'node:perf_hooks';
 import { types } from 'node:util';
 
 const NativeAssertionError = assert.AssertionError;
+const NativeError = Error;
+const fnCall = Function.prototype.call.bind(Function.prototype.call);
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const objectGetPrototypeOf = Object.getPrototypeOf;
+const objectHasOwn = Object.hasOwn;
 const objectIsExtensible = Object.isExtensible;
+const objectKeys = Object.keys;
 const objectPrototype = Object.prototype;
 const arrayIsArray = Array.isArray;
 const arrayPrototype = Array.prototype;
@@ -39,7 +43,16 @@ function assertOk(cond, message) {
 }
 
 function def(target, key, value) {
-  objectDefineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+  const desc = objectCreate(null);
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  objectDefineProperty(target, key, desc);
+}
+
+function isDataDesc(desc) {
+  return !!(desc && objectHasOwn(desc, 'value') && !objectHasOwn(desc, 'get') && !objectHasOwn(desc, 'set'));
 }
 
 function makeSet(items) {
@@ -72,19 +85,42 @@ function isArrayNonProxy(value) {
 
 function ownData(obj, key) {
   const desc = objectGetOwnPropertyDescriptor(obj, key);
-  return desc && !('get' in desc) && !('set' in desc) ? desc.value : undefined;
+  return isDataDesc(desc) ? desc.value : undefined;
 }
 
 function hasOwnData(obj, key) {
+  return isDataDesc(objectGetOwnPropertyDescriptor(obj, key));
+}
+
+function ownDataOrGetter(obj, key) {
   const desc = objectGetOwnPropertyDescriptor(obj, key);
-  return Boolean(desc && !('get' in desc) && !('set' in desc));
+  if (!desc) return undefined;
+  if (isDataDesc(desc)) return desc.value;
+  if (objectHasOwn(desc, 'get') && typeof desc.get === 'function') return fnCall(desc.get, obj);
+  return undefined;
+}
+
+function getTrustedMethod(obj, key) {
+  let cur = obj;
+  while (cur !== null && cur !== objectPrototype) {
+    if (isProxy(cur)) return undefined;
+    const desc = objectGetOwnPropertyDescriptor(cur, key);
+    if (desc) return isDataDesc(desc) && typeof desc.value === 'function' ? desc.value : undefined;
+    cur = objectGetPrototypeOf(cur);
+  }
+  return undefined;
 }
 
 function pinPromiseCtor(p) {
   if (isPromise(p) && !isProxy(p) && objectGetPrototypeOf(p) === promiseProto && !objectGetOwnPropertyDescriptor(p, 'then')) {
     const ownCtor = objectGetOwnPropertyDescriptor(p, 'constructor');
     if (!ownCtor && objectIsExtensible(p)) {
-      objectDefineProperty(p, 'constructor', { value: NativePromise, writable: false, enumerable: false, configurable: true });
+      const desc = objectCreate(null);
+      desc.value = NativePromise;
+      desc.writable = false;
+      desc.enumerable = false;
+      desc.configurable = true;
+      objectDefineProperty(p, 'constructor', desc);
     }
   }
   return p;
@@ -95,9 +131,29 @@ function isSafeNativePromise(value) {
   if (objectGetOwnPropertyDescriptor(value, 'then')) return false;
   pinPromiseCtor(value);
   const ownCtor = objectGetOwnPropertyDescriptor(value, 'constructor');
-  if (ownCtor) return !('get' in ownCtor) && ownCtor.value === NativePromise;
+  if (ownCtor) return isDataDesc(ownCtor) && ownCtor.value === NativePromise;
   const protoCtor = objectGetOwnPropertyDescriptor(promiseProto, 'constructor');
-  return Boolean(protoCtor && !('get' in protoCtor) && protoCtor.value === NativePromise);
+  return isDataDesc(protoCtor) && protoCtor.value === NativePromise;
+}
+
+function hasThenableProperty(value) {
+  let cur = value;
+  while (cur !== null) {
+    if (isProxy(cur)) return true;
+    const desc = objectGetOwnPropertyDescriptor(cur, 'then');
+    if (desc) {
+      if (objectHasOwn(desc, 'get') || objectHasOwn(desc, 'set')) return true;
+      return typeof desc.value === 'function';
+    }
+    cur = objectGetPrototypeOf(cur);
+  }
+  return false;
+}
+
+function assertNotProxyOrThenable(value, message) {
+  if ((typeof value === 'object' && value !== null) || typeof value === 'function') {
+    if (isProxy(value) || hasThenableProperty(value)) throw new NativeError(message);
+  }
 }
 
 function category(value, allowed) {
@@ -113,7 +169,7 @@ function intentStates(intents) {
   const limit = mathMin(intents.length, MAX_INTENTS);
   let outIdx = 0;
   for (let i = 0; i < limit; i++) {
-    const intent = ownData(intents, String(i));
+    const intent = ownData(intents, i);
     const entry = {};
     if (isPlainNonProxy(intent)) {
       def(entry, 'action', category(ownData(intent, 'action'), ACTIONS));
@@ -122,25 +178,26 @@ function intentStates(intents) {
       def(entry, 'action', null);
       def(entry, 'state', null);
     }
-    def(out, String(outIdx++), entry);
+    def(out, outIdx++, entry);
   }
   return out;
 }
 
 function counters(fixture) {
   assertOk(typeof fixture === 'object' && fixture !== null && !isProxy(fixture), 'fixture must be a non-Proxy object');
-  const chain = fixture.chain;
+  const chain = ownData(fixture, 'chain');
   assertOk(typeof chain === 'object' && chain !== null && !isProxy(chain), 'fixture.chain must be a non-Proxy object');
-  const summary = chain.summary;
+  const summary = ownData(chain, 'summary');
   assertOk(typeof summary === 'object' && summary !== null && !isProxy(summary), 'fixture.chain.summary must be a non-Proxy object');
-  const appSends = summary.appSends;
+  const appSends = ownData(summary, 'appSends');
   assertOk(isArrayNonProxy(appSends), 'fixture.chain.summary.appSends must be a non-Proxy array');
-  const prompts = fixture.prompts;
+  const prompts = ownData(fixture, 'prompts');
   assertOk(isArrayNonProxy(prompts), 'fixture.prompts must be a non-Proxy array');
+  const walletConnects = ownDataOrGetter(fixture, 'walletConnects');
   const out = {};
   def(out, 'sends', count(appSends.length));
   def(out, 'prompts', count(prompts.length));
-  def(out, 'walletConnects', count(fixture.walletConnects));
+  def(out, 'walletConnects', count(walletConnects));
   return out;
 }
 
@@ -215,7 +272,7 @@ function sanitizeUi(raw) {
   if (isArrayNonProxy(rawConditions)) {
     const condLimit = mathMin(rawConditions.length, MAX_CONDITIONS);
     for (let i = 0; i < condLimit; i++) {
-      def(conditions, String(i), category(ownData(rawConditions, String(i)), CONDITIONS));
+      def(conditions, i, category(ownData(rawConditions, i), CONDITIONS));
     }
   }
   const out = {};
@@ -250,15 +307,15 @@ function journalObservation(stored, tradeId, precedingAction) {
   let precedingUnresolved = false;
   let otherUnresolved = false;
   for (let i = 0; i < allIntents.length; i++) {
-    assertOk(hasOwnData(allIntents, String(i)), 'vault intents must not be sparse');
-    const intent = ownData(allIntents, String(i));
+    assertOk(hasOwnData(allIntents, i), 'vault intents must not be sparse');
+    const intent = ownData(allIntents, i);
     assertOk(isPlainNonProxy(intent), 'vault intent must be a non-Proxy plain object');
     const binding = ownData(intent, 'binding');
     assertOk(isPlainNonProxy(binding), 'vault intent binding must be a non-Proxy plain object');
     if (ownData(binding, 'tradeId') !== tradeId) continue;
     const action = ownData(intent, 'action');
     const state = ownData(intent, 'state');
-    if (matchCount < MAX_INTENTS) def(matched, String(matchCount), intent);
+    if (matchCount < MAX_INTENTS) def(matched, matchCount, intent);
     matchCount++;
     const isTerminal = typeof state === 'string' && TERMINAL[state] === true;
     if (action === precedingAction) {
@@ -278,11 +335,18 @@ function journalObservation(stored, tradeId, precedingAction) {
   return out;
 }
 
+function makeCarrier(status, value) {
+  const carrier = objectCreate(null);
+  carrier.status = status;
+  carrier.value = value;
+  return carrier;
+}
+
 function withStatus(status, fields) {
   const out = {};
   def(out, 'status', status);
   if (fields) {
-    const keys = Object.keys(fields);
+    const keys = objectKeys(fields);
     for (let i = 0; i < keys.length; i++) {
       def(out, keys[i], ownData(fields, keys[i]));
     }
@@ -293,20 +357,27 @@ function withStatus(status, fields) {
 function observe(read, timeoutMs) {
   return pinPromiseCtor(new NativePromise(resolve => {
     let settled = false;
-    const finish = value => {
+    const finish = carrier => {
       if (settled) return;
       settled = true;
       nativeClearTimeout(timer);
-      resolve(value);
+      resolve(carrier);
     };
-    const timer = nativeSetTimeout(() => finish(withStatus('timed-out', null)), timeoutMs);
+    const timer = nativeSetTimeout(() => finish(makeCarrier('timed-out', null)), timeoutMs);
     void (async () => {
       try {
         const raw = read();
-        const value = isPromise(raw) ? (isSafeNativePromise(raw) ? await raw : (() => { throw new Error('unsafe promise'); })()) : raw;
-        finish(withStatus('available', value));
+        let value;
+        if (isPromise(raw)) {
+          if (!isSafeNativePromise(raw)) throw new NativeError('unsafe promise');
+          value = await raw;
+        } else {
+          assertNotProxyOrThenable(raw, 'unsafe thenable');
+          value = raw;
+        }
+        finish(makeCarrier('available', value));
       } catch {
-        finish(withStatus('unavailable', null));
+        finish(makeCarrier('unavailable', null));
       }
     })();
   }));
@@ -344,9 +415,14 @@ export function withSolanaPayoutDiagnostics(params, operation, options = undefin
     let currentStage = category(stage, STAGES);
     try {
       const rawResult = operation(next => { currentStage = category(next, STAGES); });
-      const result = isPromise(rawResult)
-        ? (isSafeNativePromise(rawResult) ? await rawResult : (() => { throw new Error('operation returned unsafe promise'); })())
-        : rawResult;
+      let result;
+      if (isPromise(rawResult)) {
+        if (!isSafeNativePromise(rawResult)) throw new NativeError('operation returned unsafe promise');
+        result = await rawResult;
+      } else {
+        assertNotProxyOrThenable(rawResult, 'operation returned unsafe thenable');
+        result = rawResult;
+      }
       const after = counters(fixture);
       assertOk(before.sends !== null && after.sends === before.sends, 'payout admission must not broadcast');
       assertOk(before.prompts !== null && after.prompts === before.prompts, 'payout admission must not open a wallet prompt');
@@ -359,22 +435,51 @@ export function withSolanaPayoutDiagnostics(params, operation, options = undefin
       try {
         const after = counters(fixture);
         const budget = numberIsFinite(captureTimeoutMs) && captureTimeoutMs > 0 ? mathMin(captureTimeoutMs, 2000) : 2000;
-        const uiPromise = observe(async () => {
-          const evalRes = fixture.page.evaluate(readUi, { tradeId, seller: fixture.chain.seller });
-          const raw = isPromise(evalRes)
-            ? (isSafeNativePromise(evalRes) ? await evalRes : (() => { throw new Error('unsafe evaluate promise'); })())
-            : evalRes;
-          return sanitizeUi(raw);
-        }, budget);
-        const journalPromise = observe(async () => {
-          const vaultRes = fixture.vault();
-          const stored = isPromise(vaultRes)
-            ? (isSafeNativePromise(vaultRes) ? await vaultRes : (() => { throw new Error('unsafe vault promise'); })())
-            : vaultRes;
-          return journalObservation(stored, tradeId, precedingAction);
-        }, budget);
-        const ui = await uiPromise;
-        const journal = await journalPromise;
+        const page = ownData(fixture, 'page');
+        const chain = ownData(fixture, 'chain');
+        const seller = chain ? ownData(chain, 'seller') : undefined;
+        const vaultFn = ownData(fixture, 'vault');
+        const uiPromise = observe(() => pinPromiseCtor((async () => {
+          assertOk(typeof page === 'object' && page !== null && !isProxy(page), 'fixture.page must be a non-Proxy object');
+          const evaluateFn = getTrustedMethod(page, 'evaluate');
+          assertOk(typeof evaluateFn === 'function', 'fixture.page.evaluate must be a function');
+          const evalInput = {};
+          def(evalInput, 'tradeId', tradeId);
+          def(evalInput, 'seller', seller);
+          const evalRes = fnCall(evaluateFn, page, readUi, evalInput);
+          let raw;
+          if (isPromise(evalRes)) {
+            if (!isSafeNativePromise(evalRes)) throw new NativeError('unsafe evaluate promise');
+            raw = await evalRes;
+          } else {
+            assertNotProxyOrThenable(evalRes, 'unsafe evaluate thenable');
+            raw = evalRes;
+          }
+          const sanitized = sanitizeUi(raw);
+          const outCarrier = objectCreate(null);
+          outCarrier.data = sanitized;
+          return outCarrier;
+        })()), budget);
+        const journalPromise = observe(() => pinPromiseCtor((async () => {
+          assertOk(typeof vaultFn === 'function', 'fixture.vault must be a function');
+          const vaultRes = fnCall(vaultFn, fixture);
+          let stored;
+          if (isPromise(vaultRes)) {
+            if (!isSafeNativePromise(vaultRes)) throw new NativeError('unsafe vault promise');
+            stored = await vaultRes;
+          } else {
+            assertNotProxyOrThenable(vaultRes, 'unsafe vault thenable');
+            stored = vaultRes;
+          }
+          const observed = journalObservation(stored, tradeId, precedingAction);
+          const outCarrier = objectCreate(null);
+          outCarrier.data = observed;
+          return outCarrier;
+        })()), budget);
+        const uiCarrier = await uiPromise;
+        const journalCarrier = await journalPromise;
+        const ui = withStatus(uiCarrier.status, uiCarrier.value ? uiCarrier.value.data : null);
+        const journal = withStatus(journalCarrier.status, journalCarrier.value ? journalCarrier.value.data : null);
         const counts = {};
         def(counts, 'before', before);
         def(counts, 'after', after);
@@ -416,8 +521,8 @@ export function assertPayoutJournalTerminal(intents, tradeId, action, expectedIn
   let allTerminal = true;
   let hasExactFinalized = false;
   for (let i = 0; i < intents.length; i++) {
-    assertOk(hasOwnData(intents, String(i)), 'journal intents must not be sparse');
-    const intent = ownData(intents, String(i));
+    assertOk(hasOwnData(intents, i), 'journal intents must not be sparse');
+    const intent = ownData(intents, i);
     assertOk(isPlainNonProxy(intent), 'journal intent must be a non-Proxy plain object');
     const binding = ownData(intent, 'binding');
     assertOk(isPlainNonProxy(binding), 'journal intent binding must be a non-Proxy plain object');

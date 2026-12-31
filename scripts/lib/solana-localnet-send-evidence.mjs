@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { types } from 'node:util';
 import { decodeBase64url, parseStrictJsonBytes, sameBinding } from '../../packages/schemas/index.ts';
-import { exactData, hasTerminalLabel, parseSolanaIntent, verifyIntentForTrade } from '../../packages/chain-solana/src/intent.ts';
+import { hasTerminalLabel, parseSolanaIntent, verifyIntentForTrade } from '../../packages/chain-solana/src/intent.ts';
 import { parseReservationEntries } from '../../packages/chain-solana/src/reservation.ts';
 import { bindTrade, parseSolanaBinding } from '../../packages/chain-solana/src/bind.ts';
 import { parseRecoveryDocument } from '../../packages/chain-solana/src/recovery.ts';
@@ -17,9 +17,39 @@ const objectDefineProperty = Object.defineProperty;
 const objectFreeze = Object.freeze;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const objectGetPrototypeOf = Object.getPrototypeOf;
+const objectHasOwn = Object.hasOwn;
 const objectIs = Object.is;
 const objectIsExtensible = Object.isExtensible;
 const objectPrototype = Object.prototype;
+const reflectOwnKeys = Reflect.ownKeys;
+const arrayIsArray = Array.isArray;
+const arrayPrototype = Array.prototype;
+const numberIsSafeInteger = Number.isSafeInteger;
+const jsonStringify = JSON.stringify;
+const stringSlice = Function.prototype.call.bind(String.prototype.slice);
+const regExpExec = Function.prototype.call.bind(RegExp.prototype.exec);
+const setHas = Function.prototype.call.bind(Set.prototype.has);
+const setAdd = Function.prototype.call.bind(Set.prototype.add);
+const NativeUint8Array = Uint8Array;
+const typedArrayProto = objectGetPrototypeOf(NativeUint8Array.prototype);
+const typedArrayBufferGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(typedArrayProto, 'buffer').get);
+const typedArrayByteOffsetGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(typedArrayProto, 'byteOffset').get);
+const typedArrayByteLengthGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(typedArrayProto, 'byteLength').get);
+const bufferFrom = Buffer.from.bind(Buffer);
+const bufferToString = Function.prototype.call.bind(Buffer.prototype.toString);
+const NativePromise = Promise;
+const promiseProto = Promise.prototype;
+const isProxy = types.isProxy;
+const isSet = types.isSet;
+const isPromise = types.isPromise;
+const isUint8Array = types.isUint8Array;
+
+const HEX32_RE = /^[0-9a-f]{32}$/;
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const ZERO32 = '0'.repeat(32);
+const ED25519_SPKI_PREFIX = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+const MAX_RECORDS = 10000;
 
 function assertOk(cond, message) {
   if (!cond) {
@@ -53,37 +83,28 @@ function assertNotEqual(actual, expected, message) {
     throw new NativeAssertionError(opts);
   }
 }
-const reflectOwnKeys = Reflect.ownKeys;
-const arrayIsArray = Array.isArray;
-const arrayPrototype = Array.prototype;
-const numberIsSafeInteger = Number.isSafeInteger;
-const jsonStringify = JSON.stringify;
-const stringSlice = Function.prototype.call.bind(String.prototype.slice);
-const regExpTest = Function.prototype.call.bind(RegExp.prototype.test);
-const setHas = Function.prototype.call.bind(Set.prototype.has);
-const setAdd = Function.prototype.call.bind(Set.prototype.add);
-const NativeUint8Array = Uint8Array;
-const typedArrayProto = objectGetPrototypeOf(NativeUint8Array.prototype);
-const typedArrayBufferGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(typedArrayProto, 'buffer').get);
-const typedArrayByteOffsetGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(typedArrayProto, 'byteOffset').get);
-const typedArrayByteLengthGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(typedArrayProto, 'byteLength').get);
-const bufferFrom = Buffer.from.bind(Buffer);
-const bufferToString = Function.prototype.call.bind(Buffer.prototype.toString);
-const NativePromise = Promise;
-const promiseProto = Promise.prototype;
-const isProxy = types.isProxy;
-const isSet = types.isSet;
-const isPromise = types.isPromise;
-
-const HEX32_RE = /^[0-9a-f]{32}$/;
-const HEX64_RE = /^[0-9a-f]{64}$/;
-const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
-const ZERO32 = '0'.repeat(32);
-const ED25519_SPKI_PREFIX = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
-const MAX_RECORDS = 10000;
 
 function def(target, key, value) {
-  objectDefineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+  const desc = objectCreate(null);
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  objectDefineProperty(target, key, desc);
+}
+
+function shieldNonThenable(obj) {
+  const desc = objectCreate(null);
+  desc.value = undefined;
+  desc.writable = true;
+  desc.enumerable = false;
+  desc.configurable = true;
+  objectDefineProperty(obj, 'then', desc);
+  return obj;
+}
+
+function isDataDesc(desc) {
+  return !!(desc && objectHasOwn(desc, 'value') && !objectHasOwn(desc, 'get') && !objectHasOwn(desc, 'set'));
 }
 
 function isPlainNonProxy(value) {
@@ -97,15 +118,14 @@ function isDenseNonProxyArray(value, maxLen = MAX_RECORDS) {
   const len = value.length;
   if (!numberIsSafeInteger(len) || len < 0 || len > maxLen) return false;
   for (let i = 0; i < len; i++) {
-    const desc = objectGetOwnPropertyDescriptor(value, String(i));
-    if (!desc || 'get' in desc || 'set' in desc) return false;
+    if (!isDataDesc(objectGetOwnPropertyDescriptor(value, i))) return false;
   }
   return true;
 }
 
 function ownData(obj, key) {
   const desc = objectGetOwnPropertyDescriptor(obj, key);
-  return desc && !('get' in desc) && !('set' in desc) ? desc.value : undefined;
+  return isDataDesc(desc) ? desc.value : undefined;
 }
 
 function assertExactOwnKeys(obj, expectedKeys) {
@@ -118,7 +138,7 @@ function assertExactOwnKeys(obj, expectedKeys) {
     const k = keys[i];
     assertOk(typeof k === 'string' && allowed[k] === true, 'unexpected object key');
     const desc = objectGetOwnPropertyDescriptor(obj, k);
-    assertOk(desc && !('get' in desc) && !('set' in desc) && desc.enumerable, 'object key must be own enumerable data');
+    assertOk(isDataDesc(desc) && desc.enumerable, 'object key must be own enumerable data');
   }
 }
 
@@ -126,7 +146,12 @@ function pinPromiseCtor(p) {
   if (isPromise(p) && !isProxy(p) && objectGetPrototypeOf(p) === promiseProto && !objectGetOwnPropertyDescriptor(p, 'then')) {
     const ownCtor = objectGetOwnPropertyDescriptor(p, 'constructor');
     if (!ownCtor && objectIsExtensible(p)) {
-      objectDefineProperty(p, 'constructor', { value: NativePromise, writable: false, enumerable: false, configurable: true });
+      const desc = objectCreate(null);
+      desc.value = NativePromise;
+      desc.writable = false;
+      desc.enumerable = false;
+      desc.configurable = true;
+      objectDefineProperty(p, 'constructor', desc);
     }
   }
   return p;
@@ -137,13 +162,23 @@ function isSafeNativePromise(value) {
   if (objectGetOwnPropertyDescriptor(value, 'then')) return false;
   pinPromiseCtor(value);
   const ownCtor = objectGetOwnPropertyDescriptor(value, 'constructor');
-  if (ownCtor) return !('get' in ownCtor) && ownCtor.value === NativePromise;
+  if (ownCtor) return isDataDesc(ownCtor) && ownCtor.value === NativePromise;
   const protoCtor = objectGetOwnPropertyDescriptor(promiseProto, 'constructor');
-  return Boolean(protoCtor && !('get' in protoCtor) && protoCtor.value === NativePromise);
+  return isDataDesc(protoCtor) && protoCtor.value === NativePromise;
+}
+
+function freezePrivateRecordSnapshot(record) {
+  assertExactOwnKeys(record, ['id', 'kind', 'schemaVersion', 'payload']);
+  const snap = {};
+  def(snap, 'id', ownData(record, 'id'));
+  def(snap, 'kind', ownData(record, 'kind'));
+  def(snap, 'schemaVersion', ownData(record, 'schemaVersion'));
+  def(snap, 'payload', ownData(record, 'payload'));
+  return objectFreeze(snap);
 }
 
 function assertValidProfileId(profileId) {
-  assertOk(typeof profileId === 'string' && regExpTest(HEX32_RE, profileId), 'profileId must be 32 lowercase hex characters');
+  assertOk(typeof profileId === 'string' && regExpExec(HEX32_RE, profileId) !== null, 'profileId must be 32 lowercase hex characters');
   assertNotEqual(profileId, ZERO32, 'profileId must be non-zero');
 }
 
@@ -154,7 +189,7 @@ function readPins(pins) {
   const programDataSha256 = ownData(pins, 'programDataSha256');
   assertOk(typeof genesisHash === 'string' && genesisHash.length > 0, 'pins.genesisHash must be a non-empty string');
   assertOk(typeof programId === 'string' && programId.length > 0, 'pins.programId must be a non-empty string');
-  assertOk(typeof programDataSha256 === 'string' && regExpTest(HEX64_RE, programDataSha256), 'pins.programDataSha256 must be 64 lowercase hex characters');
+  assertOk(typeof programDataSha256 === 'string' && regExpExec(HEX64_RE, programDataSha256) !== null, 'pins.programDataSha256 must be 64 lowercase hex characters');
   const out = {};
   def(out, 'genesisHash', genesisHash);
   def(out, 'programId', programId);
@@ -164,7 +199,7 @@ function readPins(pins) {
 
 function parseWire(base64Wire) {
   assertEqual(typeof base64Wire, 'string');
-  assertOk(base64Wire.length > 0 && base64Wire.length <= 1644 && base64Wire.length % 4 === 0 && regExpTest(BASE64_RE, base64Wire));
+  assertOk(base64Wire.length > 0 && base64Wire.length <= 1644 && base64Wire.length % 4 === 0 && regExpExec(BASE64_RE, base64Wire) !== null);
   const wire = bufferFrom(base64Wire, 'base64');
   assertEqual(bufferToString(wire, 'base64'), base64Wire);
   const wireLen = typedArrayByteLengthGet(wire);
@@ -182,11 +217,15 @@ function parseWire(base64Wire) {
 
 function verifyEd25519Signature(feePayer, message, signatureBytes, label) {
   const keyBytes = decodeKey(feePayer);
-  assertOk(keyBytes instanceof NativeUint8Array && !isProxy(keyBytes) && typedArrayByteLengthGet(keyBytes) === 32, 'feePayer must decode to 32 bytes');
+  assertOk(isUint8Array(keyBytes) && !isProxy(keyBytes) && typedArrayByteLengthGet(keyBytes) === 32, 'feePayer must decode to 32 bytes');
   const spki = new NativeUint8Array(44);
   for (let i = 0; i < 12; i++) spki[i] = ED25519_SPKI_PREFIX[i];
   for (let i = 0; i < 32; i++) spki[12 + i] = keyBytes[i];
-  const publicKey = createPublicKey({ key: spki, type: 'spki', format: 'der' });
+  const keyOpts = objectCreate(null);
+  keyOpts.key = spki;
+  keyOpts.type = 'spki';
+  keyOpts.format = 'der';
+  const publicKey = createPublicKey(keyOpts);
   assertEqual(verify(null, message, publicKey, signatureBytes), true, label);
 }
 
@@ -195,7 +234,7 @@ function findExactMarker(intents, signature, messageBase64) {
   let matched = null;
   let matchCount = 0;
   for (let i = 0; i < intents.length; i++) {
-    const record = ownData(intents, String(i));
+    const record = ownData(intents, i);
     assertOk(isPlainNonProxy(record), 'intent record must be a non-Proxy plain object');
     if (ownData(record, 'state') === 'sendMarked'
       && ownData(record, 'signature') === signature
@@ -219,7 +258,7 @@ export function readSolanaVaultRecords(snapshot) {
   const seenRecordIds = objectCreate(null);
   const seenIntentIds = objectCreate(null);
   for (let i = 0; i < records.length; i++) {
-    const record = ownData(records, String(i));
+    const record = ownData(records, i);
     assertOk(isPlainNonProxy(record), 'snapshot record must be a non-Proxy plain object');
     const id = ownData(record, 'id');
     const kind = ownData(record, 'kind');
@@ -227,14 +266,14 @@ export function readSolanaVaultRecords(snapshot) {
     assertOk(seenRecordIds[id] !== true, 'duplicate record id in snapshot');
     seenRecordIds[id] = true;
     if (kind !== 'journal' && kind !== 'trade') continue;
-    exactData(record, ['kind', 'schemaVersion', 'id', 'payload']);
+    assertExactOwnKeys(record, ['kind', 'schemaVersion', 'id', 'payload']);
     const payload = ownData(record, 'payload');
     const raw = parseStrictJsonBytes(decodeBase64url(payload, 1, 262144), 262144);
     assertOk(isPlainNonProxy(raw), 'record payload must decode to a plain object');
     if (kind === 'journal') {
       const version = ownData(record, 'schemaVersion');
       assertOk(version === 1 || version === 2);
-      exactData(raw, ['format', 'binding', 'revision', version === 1 ? 'records' : 'entries']);
+      assertExactOwnKeys(raw, ['format', 'binding', 'revision', version === 1 ? 'records' : 'entries']);
       const rawBinding = ownData(raw, 'binding');
       const binding = parseSolanaBinding(rawBinding);
       const locator = 'p2p-offramp/solana/vault-journal/v1';
@@ -249,7 +288,7 @@ export function readSolanaVaultRecords(snapshot) {
           const intent = entries[j].intent;
           assertOk(seenIntentIds[intent.intentId] !== true, 'duplicate intentId across vault journals');
           seenIntentIds[intent.intentId] = true;
-          def(intents, String(intentIdx++), intent);
+          def(intents, intentIdx++, intent);
         }
         continue;
       }
@@ -260,18 +299,18 @@ export function readSolanaVaultRecords(snapshot) {
       let previous = '';
       let open = 0;
       for (let j = 0; j < rawRecords.length; j++) {
-        const intent = parseSolanaIntent(ownData(rawRecords, String(j)));
+        const intent = parseSolanaIntent(ownData(rawRecords, j));
         assertEqual(sameBinding(binding, intent.binding), true);
         assertOk(intent.intentId > previous);
         previous = intent.intentId;
         if (!hasTerminalLabel(intent)) assertOk(++open <= 1);
         assertOk(seenIntentIds[intent.intentId] !== true, 'duplicate intentId across vault journals');
         seenIntentIds[intent.intentId] = true;
-        def(intents, String(intentIdx++), intent);
+        def(intents, intentIdx++, intent);
       }
     } else {
       assertEqual(ownData(record, 'schemaVersion'), 1);
-      exactData(raw, ['format', 'document', 'originProfileId', 'role']);
+      assertExactOwnKeys(raw, ['format', 'document', 'originProfileId', 'role']);
       const format = ownData(raw, 'format');
       assertEqual(format, 'p2p-offramp/solana-local-recovery/v1');
       const document = parseRecoveryDocument(ownData(raw, 'document'));
@@ -285,7 +324,7 @@ export function readSolanaVaultRecords(snapshot) {
       def(docEntry, 'document', document);
       def(docEntry, 'role', role);
       def(docEntry, 'originProfileId', originProfileId);
-      def(documents, String(docIdx++), docEntry);
+      def(documents, docIdx++, docEntry);
     }
   }
   const out = {};
@@ -304,35 +343,32 @@ export function readSolanaBrowserVaultRecords(snapshot) {
     const proposals = [];
     let recIdx = 0;
     let propIdx = 0;
-    const seenProposalIds = objectCreate(null);
+    const seenAllRecordIds = objectCreate(null);
     for (let i = 0; i < sourceRecords.length; i++) {
-      const record = ownData(sourceRecords, String(i));
+      const record = ownData(sourceRecords, i);
       assertOk(isPlainNonProxy(record), 'snapshot record must be a non-Proxy plain object');
+      const id = ownData(record, 'id');
+      assertOk(typeof id === 'string' && id.length > 0, 'record.id must be a non-empty string');
+      assertOk(seenAllRecordIds[id] !== true, 'duplicate record id in browser snapshot');
+      seenAllRecordIds[id] = true;
       if (ownData(record, 'kind') === 'trade') {
-        exactData(record, ['id', 'kind', 'schemaVersion', 'payload']);
+        assertExactOwnKeys(record, ['id', 'kind', 'schemaVersion', 'payload']);
         const raw = parseStrictJsonBytes(decodeBase64url(ownData(record, 'payload'), 1, 262144), 262144);
         assertOk(isPlainNonProxy(raw), 'trade payload must decode to a plain object');
         if (ownData(raw, 'format') === SOLANA_FUNDING_PROPOSAL_RECORD_FORMAT) {
-          const id = ownData(record, 'id');
-          assertOk(typeof id === 'string' && seenProposalIds[id] !== true, 'duplicate proposal record id');
-          seenProposalIds[id] = true;
-          const retainedObj = {};
-          def(retainedObj, 'id', id);
-          def(retainedObj, 'kind', ownData(record, 'kind'));
-          def(retainedObj, 'schemaVersion', ownData(record, 'schemaVersion'));
-          def(retainedObj, 'payload', ownData(record, 'payload'));
-          const retained = objectFreeze(retainedObj);
+          const retained = freezePrivateRecordSnapshot(record);
           const decodedPromise = pinPromiseCtor(decodeSolanaFundingProposalRecord(retained));
           assertOk(isSafeNativePromise(decodedPromise), 'proposal decode must return native promise');
           const value = await decodedPromise;
+          assertOk(isPlainNonProxy(value), 'decoded proposal must be a non-Proxy plain object');
           const propEntry = {};
           def(propEntry, 'record', retained);
           def(propEntry, 'value', value);
-          def(proposals, String(propIdx++), propEntry);
+          def(proposals, propIdx++, propEntry);
           continue;
         }
       }
-      def(records, String(recIdx++), record);
+      def(records, recIdx++, record);
     }
     const vaultInput = {};
     def(vaultInput, 'records', records);
@@ -341,7 +377,7 @@ export function readSolanaBrowserVaultRecords(snapshot) {
     def(out, 'intents', parsed.intents);
     def(out, 'documents', parsed.documents);
     def(out, 'proposals', proposals);
-    return out;
+    return shieldNonThenable(out);
   })());
 }
 
@@ -398,19 +434,21 @@ export function assertSolanaFundingSendMarked(intents, proposals, base64Wire, pr
     assertOk(numberIsSafeInteger(marker.createdAt) && marker.createdAt >= 0);
     assertOk(numberIsSafeInteger(marker.sendMarkedAt) && marker.sendMarkedAt >= marker.createdAt && marker.sendMarkedAt <= marker.updatedAt);
 
-    // Re-decode the retained bytes, rather than accepting a caller's cached display projection as evidence.
+    // Re-decode frozen record snapshots, rather than accepting a caller's cached display projection or mutable record.
     let matchedProposal = null;
     let matchedCount = 0;
     for (let i = 0; i < proposals.length; i++) {
-      const entry = ownData(proposals, String(i));
+      const entry = ownData(proposals, i);
       assertOk(isPlainNonProxy(entry), 'proposal entry must be a non-Proxy plain object');
-      const record = ownData(entry, 'record');
-      assertOk(isPlainNonProxy(record), 'proposal record must be a non-Proxy plain object');
-      const decodedPromise = pinPromiseCtor(decodeSolanaFundingProposalRecord(record));
+      const rawRecord = ownData(entry, 'record');
+      const retained = freezePrivateRecordSnapshot(rawRecord);
+      const recordId = ownData(retained, 'id');
+      const decodedPromise = pinPromiseCtor(decodeSolanaFundingProposalRecord(retained));
       assertOk(isSafeNativePromise(decodedPromise), 'proposal decode must return native promise');
       const value = await decodedPromise;
+      assertOk(isPlainNonProxy(value), 'decoded proposal must be a non-Proxy plain object');
       if (sameBinding(value.binding, marker.binding)) {
-        matchedProposal = { record, value };
+        matchedProposal = { recordId, value };
         matchedCount++;
       }
     }
@@ -424,8 +462,8 @@ export function assertSolanaFundingSendMarked(intents, proposals, base64Wire, pr
     assertOk(isDenseNonProxyArray(deployments, 1) && deployments.length === 1, 'network.deployments must contain exactly one deployment');
     const assets = ownData(network, 'assets');
     assertOk(isDenseNonProxyArray(assets, 1) && assets.length === 1, 'network.assets must contain exactly one asset');
-    const deployment = ownData(deployments, '0');
-    const asset = ownData(assets, '0');
+    const deployment = ownData(deployments, 0);
+    const asset = ownData(assets, 0);
     assertOk(isPlainNonProxy(deployment) && isPlainNonProxy(asset), 'deployment and asset must be non-Proxy plain objects');
     const runtime = ownData(deployment, 'runtime');
     assertOk(isPlainNonProxy(runtime), 'deployment.runtime must be a non-Proxy plain object');
@@ -482,8 +520,8 @@ export function assertSolanaFundingSendMarked(intents, proposals, base64Wire, pr
     def(out, 'sendMarkedAt', marker.sendMarkedAt);
     def(out, 'messageSha256', createHash('sha256').update(message).digest('hex'));
     def(out, 'replacementOf', marker.replacementOf);
-    def(out, 'proposalId', ownData(proposal.record, 'id'));
+    def(out, 'proposalId', proposal.recordId);
     def(out, 'proposalOriginProfileId', proposal.value.originProfileId);
-    return out;
+    return shieldNonThenable(out);
   })());
 }

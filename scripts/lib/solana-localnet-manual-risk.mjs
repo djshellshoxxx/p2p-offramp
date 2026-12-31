@@ -5,13 +5,30 @@ import { types } from 'node:util';
 import { decodeBase64url, parseStrictJsonBytes } from '../../packages/schemas/index.ts';
 
 const NativeAssertionError = assert.AssertionError;
+const fnCall = Function.prototype.call.bind(Function.prototype.call);
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const objectGetPrototypeOf = Object.getPrototypeOf;
+const objectHasOwn = Object.hasOwn;
 const objectIs = Object.is;
 const objectIsExtensible = Object.isExtensible;
 const objectPrototype = Object.prototype;
+const reflectOwnKeys = Reflect.ownKeys;
+const arrayIsArray = Array.isArray;
+const arrayPrototype = Array.prototype;
+const numberIsSafeInteger = Number.isSafeInteger;
+const stringSlice = Function.prototype.call.bind(String.prototype.slice);
+const regExpExec = Function.prototype.call.bind(RegExp.prototype.exec);
+const NativePromise = Promise;
+const promiseProto = Promise.prototype;
+const isProxy = types.isProxy;
+const isPromise = types.isPromise;
+
+const HEX32_RE = /^[0-9a-f]{32}$/;
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const ZERO32 = '0'.repeat(32);
+const MAX_RECORDS = 10000;
 
 function assertOk(cond, message) {
   if (!cond) {
@@ -45,24 +62,28 @@ function assertNotEqual(actual, expected, message) {
     throw new NativeAssertionError(opts);
   }
 }
-const reflectOwnKeys = Reflect.ownKeys;
-const arrayIsArray = Array.isArray;
-const arrayPrototype = Array.prototype;
-const numberIsSafeInteger = Number.isSafeInteger;
-const stringSlice = Function.prototype.call.bind(String.prototype.slice);
-const regExpTest = Function.prototype.call.bind(RegExp.prototype.test);
-const NativePromise = Promise;
-const promiseProto = Promise.prototype;
-const isProxy = types.isProxy;
-const isPromise = types.isPromise;
-
-const HEX32_RE = /^[0-9a-f]{32}$/;
-const HEX64_RE = /^[0-9a-f]{64}$/;
-const ZERO32 = '0'.repeat(32);
-const MAX_RECORDS = 10000;
 
 function def(target, key, value) {
-  objectDefineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+  const desc = objectCreate(null);
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  objectDefineProperty(target, key, desc);
+}
+
+function shieldNonThenable(obj) {
+  const desc = objectCreate(null);
+  desc.value = undefined;
+  desc.writable = true;
+  desc.enumerable = false;
+  desc.configurable = true;
+  objectDefineProperty(obj, 'then', desc);
+  return obj;
+}
+
+function isDataDesc(desc) {
+  return !!(desc && objectHasOwn(desc, 'value') && !objectHasOwn(desc, 'get') && !objectHasOwn(desc, 'set'));
 }
 
 function isPlainNonProxy(value) {
@@ -76,15 +97,25 @@ function isDenseNonProxyArray(value) {
   const len = value.length;
   if (!numberIsSafeInteger(len) || len < 0 || len > MAX_RECORDS) return false;
   for (let i = 0; i < len; i++) {
-    const desc = objectGetOwnPropertyDescriptor(value, String(i));
-    if (!desc || 'get' in desc || 'set' in desc) return false;
+    if (!isDataDesc(objectGetOwnPropertyDescriptor(value, i))) return false;
   }
   return true;
 }
 
 function ownData(obj, key) {
   const desc = objectGetOwnPropertyDescriptor(obj, key);
-  return desc && !('get' in desc) && !('set' in desc) ? desc.value : undefined;
+  return isDataDesc(desc) ? desc.value : undefined;
+}
+
+function getTrustedMethod(obj, key) {
+  let cur = obj;
+  while (cur !== null && cur !== objectPrototype) {
+    if (isProxy(cur)) return undefined;
+    const desc = objectGetOwnPropertyDescriptor(cur, key);
+    if (desc) return isDataDesc(desc) && typeof desc.value === 'function' ? desc.value : undefined;
+    cur = objectGetPrototypeOf(cur);
+  }
+  return undefined;
 }
 
 function assertExactOwnKeys(obj, expectedKeys) {
@@ -97,7 +128,7 @@ function assertExactOwnKeys(obj, expectedKeys) {
     const k = keys[i];
     assertOk(typeof k === 'string' && allowed[k] === true, 'unexpected object key');
     const desc = objectGetOwnPropertyDescriptor(obj, k);
-    assertOk(desc && !('get' in desc) && !('set' in desc) && desc.enumerable, 'object key must be own enumerable data');
+    assertOk(isDataDesc(desc) && desc.enumerable, 'object key must be own enumerable data');
   }
 }
 
@@ -105,7 +136,12 @@ function pinPromiseCtor(p) {
   if (isPromise(p) && !isProxy(p) && objectGetPrototypeOf(p) === promiseProto && !objectGetOwnPropertyDescriptor(p, 'then')) {
     const ownCtor = objectGetOwnPropertyDescriptor(p, 'constructor');
     if (!ownCtor && objectIsExtensible(p)) {
-      objectDefineProperty(p, 'constructor', { value: NativePromise, writable: false, enumerable: false, configurable: true });
+      const desc = objectCreate(null);
+      desc.value = NativePromise;
+      desc.writable = false;
+      desc.enumerable = false;
+      desc.configurable = true;
+      objectDefineProperty(p, 'constructor', desc);
     }
   }
   return p;
@@ -116,15 +152,39 @@ function isSafeNativePromise(value) {
   if (objectGetOwnPropertyDescriptor(value, 'then')) return false;
   pinPromiseCtor(value);
   const ownCtor = objectGetOwnPropertyDescriptor(value, 'constructor');
-  if (ownCtor) return !('get' in ownCtor) && ownCtor.value === NativePromise;
+  if (ownCtor) return isDataDesc(ownCtor) && ownCtor.value === NativePromise;
   const protoCtor = objectGetOwnPropertyDescriptor(promiseProto, 'constructor');
-  return Boolean(protoCtor && !('get' in protoCtor) && protoCtor.value === NativePromise);
+  return isDataDesc(protoCtor) && protoCtor.value === NativePromise;
 }
 
-async function awaitSafe(value) {
-  if (!isPromise(value)) return value;
-  assertOk(isSafeNativePromise(value), 'expected a safe native promise');
-  return await value;
+function hasThenableProperty(value) {
+  let cur = value;
+  while (cur !== null) {
+    if (isProxy(cur)) return true;
+    const desc = objectGetOwnPropertyDescriptor(cur, 'then');
+    if (desc) {
+      if (objectHasOwn(desc, 'get') || objectHasOwn(desc, 'set')) return true;
+      return typeof desc.value === 'function';
+    }
+    cur = objectGetPrototypeOf(cur);
+  }
+  return false;
+}
+
+function assertNotProxyOrThenable(value) {
+  if ((typeof value === 'object' && value !== null) || typeof value === 'function') {
+    assertOk(!isProxy(value), 'unexpected Proxy value');
+    assertOk(!hasThenableProperty(value), 'unexpected non-Promise thenable');
+  }
+}
+
+function prepareSafeAwait(value) {
+  if (isPromise(value)) {
+    assertOk(isSafeNativePromise(value), 'expected a safe native promise');
+    return value;
+  }
+  assertNotProxyOrThenable(value);
+  return value;
 }
 
 function parseSelection(selection) {
@@ -134,28 +194,36 @@ function parseSelection(selection) {
   const key = keys[0];
   assertOk(key === 'proposalId' || key === 'tradeId', 'selection key must be proposalId or tradeId');
   const desc = objectGetOwnPropertyDescriptor(selection, key);
-  assertOk(desc && !('get' in desc) && !('set' in desc) && desc.enumerable, 'selection key must be own enumerable data');
+  assertOk(isDataDesc(desc) && desc.enumerable, 'selection key must be own enumerable data');
   assertOk(typeof desc.value === 'string' && desc.value.length > 0, 'selection identifier must be a non-empty string');
   return { funding: key === 'proposalId', key, value: desc.value };
 }
 
-function assertController(controller) {
+function readControllerMethods(controller) {
   assertOk(typeof controller === 'object' && controller !== null && !isProxy(controller), 'controller must be a non-Proxy object');
-  assertOk(typeof controller.snapshot === 'function' && typeof controller.dispatch === 'function', 'controller must provide snapshot and dispatch');
+  const snapshotFn = getTrustedMethod(controller, 'snapshot');
+  const dispatchFn = getTrustedMethod(controller, 'dispatch');
+  assertOk(typeof snapshotFn === 'function' && typeof dispatchFn === 'function', 'controller must provide snapshot and dispatch');
+  return { snapshotFn, dispatchFn };
+}
+
+function assertLocatorObject(loc, name) {
+  assertOk(typeof loc === 'object' && loc !== null && !isProxy(loc), `${name} must be a non-Proxy object`);
+  return loc;
 }
 
 export function acknowledgeSolanaRisk(controller, selection) {
   return pinPromiseCtor((async () => {
-    assertController(controller);
+    const { snapshotFn, dispatchFn } = readControllerMethods(controller);
     const { funding, value } = parseSelection(selection);
-    const snapshot = controller.snapshot();
+    const snapshot = fnCall(snapshotFn, controller);
     assertOk(isPlainNonProxy(snapshot), 'controller snapshot must be a non-Proxy plain object');
     const list = ownData(snapshot, funding ? 'proposals' : 'trades');
     assertOk(isDenseNonProxyArray(list), 'snapshot items must be a dense non-Proxy array');
     let view = null;
     let matches = 0;
     for (let i = 0; i < list.length; i++) {
-      const item = ownData(list, String(i));
+      const item = ownData(list, i);
       assertOk(isPlainNonProxy(item), 'snapshot item must be a non-Proxy plain object');
       if (ownData(item, 'id') === value) {
         view = item;
@@ -175,7 +243,7 @@ export function acknowledgeSolanaRisk(controller, selection) {
       termsHash = ownData(view, 'id');
       role = ownData(view, 'role');
     }
-    assertOk(typeof termsHash === 'string' && regExpTest(HEX64_RE, termsHash), 'termsHash must be 64 lowercase hex characters');
+    assertOk(typeof termsHash === 'string' && regExpExec(HEX64_RE, termsHash) !== null, 'termsHash must be 64 lowercase hex characters');
     assertOk(role === 'seller' || role === 'buyer', 'role must be seller or buyer');
     const acknowledgement = {};
     def(acknowledgement, 'termsHash', termsHash);
@@ -187,53 +255,94 @@ export function acknowledgeSolanaRisk(controller, selection) {
     const cmd = {};
     def(cmd, 'type', 'manualRisk.acknowledge');
     def(cmd, 'acknowledgement', acknowledgement);
-    const acknowledged = await awaitSafe(controller.dispatch(cmd));
+    const rawAck = fnCall(dispatchFn, controller, cmd);
+    const acknowledged = isPromise(rawAck) ? await prepareSafeAwait(rawAck) : prepareSafeAwait(rawAck);
     assertOk(isPlainNonProxy(acknowledged), 'acknowledgement result must be a non-Proxy plain object');
-    assertEqual(ownData(acknowledged, 'ok'), true, ownData(acknowledged, 'code'));
+    const code = ownData(acknowledged, 'code');
+    const errMsg = typeof code === 'string' ? code : 'manual risk acknowledgement failed';
+    assertEqual(ownData(acknowledged, 'ok'), true, errMsg);
   })());
 }
 
 export function acknowledgeAndConnect(controller, selection) {
   return pinPromiseCtor((async () => {
-    assertController(controller);
+    const { dispatchFn } = readControllerMethods(controller);
     const parsed = parseSelection(selection);
     await acknowledgeSolanaRisk(controller, selection);
     const cmd = {};
     def(cmd, 'type', parsed.funding ? 'funding.wallet.connect' : 'wallet.connect');
     def(cmd, parsed.key, parsed.value);
-    return await awaitSafe(controller.dispatch(cmd));
+    const rawConnect = fnCall(dispatchFn, controller, cmd);
+    const connected = isPromise(rawConnect) ? await prepareSafeAwait(rawConnect) : prepareSafeAwait(rawConnect);
+    if (isPlainNonProxy(connected) && !objectHasOwn(connected, 'then') && objectIsExtensible(connected)) {
+      shieldNonThenable(connected);
+    } else {
+      assertNotProxyOrThenable(connected);
+    }
+    return connected;
   })());
 }
 
 export function acknowledgeSolanaRiskInBrowser(section) {
   return pinPromiseCtor((async () => {
-    assertOk(typeof section === 'object' && section !== null && !isProxy(section) && typeof section.locator === 'function',
-      'section must be a non-Proxy Playwright locator');
-    const risk = section.locator('[data-manual-risk]');
-    await awaitSafe(risk.waitFor());
-    if (await awaitSafe(risk.getAttribute('data-manual-risk')) === 'acknowledged') return;
+    assertLocatorObject(section, 'section');
+    const sectionLocatorFn = getTrustedMethod(section, 'locator');
+    assertOk(typeof sectionLocatorFn === 'function', 'section must provide locator');
+    const risk = assertLocatorObject(fnCall(sectionLocatorFn, section, '[data-manual-risk]'), 'risk locator');
+    const riskWaitFor = getTrustedMethod(risk, 'waitFor');
+    const riskGetAttr = getTrustedMethod(risk, 'getAttribute');
+    const riskGetByRole = getTrustedMethod(risk, 'getByRole');
+    assertOk(typeof riskWaitFor === 'function' && typeof riskGetAttr === 'function' && typeof riskGetByRole === 'function',
+      'risk locator must provide waitFor, getAttribute, and getByRole');
+    const rawWait = fnCall(riskWaitFor, risk);
+    if (isPromise(rawWait)) await prepareSafeAwait(rawWait); else prepareSafeAwait(rawWait);
+    const rawState = fnCall(riskGetAttr, risk, 'data-manual-risk');
+    const state = isPromise(rawState) ? await prepareSafeAwait(rawState) : prepareSafeAwait(rawState);
+    if (state === 'acknowledged') return;
     const acknowledgeOpts = {};
     def(acknowledgeOpts, 'name', 'Acknowledge settlement risks');
     def(acknowledgeOpts, 'exact', true);
-    const acknowledge = risk.getByRole('button', acknowledgeOpts);
-    const checks = risk.getByRole('checkbox');
-    assertEqual(await awaitSafe(checks.count()), 3);
+    const acknowledge = assertLocatorObject(fnCall(riskGetByRole, risk, 'button', acknowledgeOpts), 'acknowledge button');
+    const ackIsDisabled = getTrustedMethod(acknowledge, 'isDisabled');
+    const ackClick = getTrustedMethod(acknowledge, 'click');
+    assertOk(typeof ackIsDisabled === 'function' && typeof ackClick === 'function', 'acknowledge button must provide isDisabled and click');
+    const checks = assertLocatorObject(fnCall(riskGetByRole, risk, 'checkbox'), 'checkboxes locator');
+    const checksCount = getTrustedMethod(checks, 'count');
+    const checksNth = getTrustedMethod(checks, 'nth');
+    assertOk(typeof checksCount === 'function' && typeof checksNth === 'function', 'checkboxes locator must provide count and nth');
+    const rawCount = fnCall(checksCount, checks);
+    const countVal = isPromise(rawCount) ? await prepareSafeAwait(rawCount) : prepareSafeAwait(rawCount);
+    assertEqual(countVal, 3);
     for (let i = 0; i < 3; i++) {
-      assertEqual(await awaitSafe(acknowledge.isDisabled()), true);
-      assertEqual(await awaitSafe(checks.nth(i).isChecked()), false);
-      await awaitSafe(checks.nth(i).check());
+      const rawDisabled = fnCall(ackIsDisabled, acknowledge);
+      const disabledVal = isPromise(rawDisabled) ? await prepareSafeAwait(rawDisabled) : prepareSafeAwait(rawDisabled);
+      assertEqual(disabledVal, true);
+      const item = assertLocatorObject(fnCall(checksNth, checks, i), 'checkbox item');
+      const itemIsChecked = getTrustedMethod(item, 'isChecked');
+      const itemCheck = getTrustedMethod(item, 'check');
+      assertOk(typeof itemIsChecked === 'function' && typeof itemCheck === 'function', 'checkbox item must provide isChecked and check');
+      const rawChecked = fnCall(itemIsChecked, item);
+      const checkedVal = isPromise(rawChecked) ? await prepareSafeAwait(rawChecked) : prepareSafeAwait(rawChecked);
+      assertEqual(checkedVal, false);
+      const rawCheck = fnCall(itemCheck, item);
+      if (isPromise(rawCheck)) await prepareSafeAwait(rawCheck); else prepareSafeAwait(rawCheck);
     }
-    await awaitSafe(acknowledge.click());
-    await awaitSafe(section.locator('[data-manual-risk="acknowledged"]').waitFor());
+    const rawClick = fnCall(ackClick, acknowledge);
+    if (isPromise(rawClick)) await prepareSafeAwait(rawClick); else prepareSafeAwait(rawClick);
+    const ackDone = assertLocatorObject(fnCall(sectionLocatorFn, section, '[data-manual-risk="acknowledged"]'), 'acknowledged locator');
+    const ackDoneWait = getTrustedMethod(ackDone, 'waitFor');
+    assertOk(typeof ackDoneWait === 'function', 'acknowledged locator must provide waitFor');
+    const rawDone = fnCall(ackDoneWait, ackDone);
+    if (isPromise(rawDone)) await prepareSafeAwait(rawDone); else prepareSafeAwait(rawDone);
   })());
 }
 
 /** Independently inspect the encrypted row before each synthetic external signer invocation. */
 export function assertSolanaRiskRecord(snapshot, profileId, termsHash, role) {
   assertOk(isPlainNonProxy(snapshot), 'snapshot must be a non-Proxy plain object');
-  assertOk(typeof profileId === 'string' && regExpTest(HEX32_RE, profileId), 'profileId must be 32 lowercase hex characters');
+  assertOk(typeof profileId === 'string' && regExpExec(HEX32_RE, profileId) !== null, 'profileId must be 32 lowercase hex characters');
   assertNotEqual(profileId, ZERO32, 'profileId must be non-zero');
-  assertOk(typeof termsHash === 'string' && regExpTest(HEX64_RE, termsHash), 'termsHash must be 64 lowercase hex characters');
+  assertOk(typeof termsHash === 'string' && regExpExec(HEX64_RE, termsHash) !== null, 'termsHash must be 64 lowercase hex characters');
   assertOk(role === 'seller' || role === 'buyer', 'role must be seller or buyer');
   const records = ownData(snapshot, 'records');
   assertOk(isDenseNonProxyArray(records), 'snapshot.records must be a dense non-Proxy array');
@@ -242,7 +351,7 @@ export function assertSolanaRiskRecord(snapshot, profileId, termsHash, role) {
   let record = null;
   let matchCount = 0;
   for (let i = 0; i < records.length; i++) {
-    const entry = ownData(records, String(i));
+    const entry = ownData(records, i);
     assertOk(isPlainNonProxy(entry), 'snapshot record must be a non-Proxy plain object');
     if (ownData(entry, 'id') === id) {
       record = entry;
