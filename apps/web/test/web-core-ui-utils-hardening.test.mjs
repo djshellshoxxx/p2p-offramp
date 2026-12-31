@@ -259,6 +259,95 @@ test('startup: blocks hostile thenables, Promise subclasses, setPrototypeOf(trus
   await assert.rejects(() => startWithRequiredApis(snapshot, null), TypeError);
 });
 
+test('startup: resists Object.prototype.then hijack, post-hoc thenables, and Promise subclasses after delete Promise.prototype.then', async () => {
+  const snapshot = probeStartupCapabilities(fullPorts());
+  const incomplete = probeStartupCapabilities({ ...fullPorts(), 'file-export': () => false });
+  const { runtimeFailure } = await import('../../../packages/schemas/index.ts');
+
+  // HIGH-2: Object.prototype.then must not hijack UNSUPPORTED_ENVIRONMENT refusals, extensible results, or frozen results
+  const c = { hits: 0, log: [] };
+  const extensibleRefusal = { ok: false, error: { code: 'LOCKED', messageKey: 'runtime.error.locked' } };
+  const frozenRefusal = runtimeFailure('STORAGE_UNAVAILABLE');
+  const preFulfilledFrozen = origPromise.resolve(frozenRefusal);
+  // Drain timer tick before polluting Object.prototype.then to keep node:test's async reporter clean
+  await new origPromise(r => setImmediate(r));
+  const thenOut = await runWithPoisonsAsync([
+    [Object.prototype, 'then', {
+      configurable: true,
+      writable: true,
+      value(ok) {
+        c.hits++;
+        safePush(c.log, 'call:Object.prototype.then');
+        ok({ ok: true, value: 'HIJACKED' });
+      },
+    }],
+  ], () => {
+    const pIneligible = startWithRequiredApis(incomplete, () => { throw new origError('must not initialize'); });
+    const pExt = startWithRequiredApis(snapshot, () => new origPromise(r => {
+      const d = origCreate(null);
+      d.value = undefined; d.writable = true; d.configurable = true; d.enumerable = false;
+      origDefineProperty(extensibleRefusal, 'then', d);
+      try { r(extensibleRefusal); } finally { origDeleteProperty(extensibleRefusal, 'then'); }
+    }));
+    const pFrozenAsync = startWithRequiredApis(snapshot, () => preFulfilledFrozen);
+    const pFrozenSync = startWithRequiredApis(snapshot, () => frozenRefusal);
+    return new origPromise((resolve, reject) => {
+      const box = origCreate(null);
+      let remaining = 4;
+      const done = () => { if (--remaining === 0) resolve(box); };
+      safeTestThen(pIneligible, v => { box.ineligible = v; done(); }, reject);
+      safeTestThen(pExt, v => { box.ext = v; done(); }, reject);
+      safeTestThen(pFrozenAsync, v => { box.frozenAsyncOk = v; done(); }, err => { box.frozenAsyncErr = err; done(); });
+      safeTestThen(pFrozenSync, v => { box.frozenSyncOk = v; done(); }, err => { box.frozenSyncErr = err; done(); });
+    });
+  });
+  assert.equal(thenOut.ineligible.ok, false);
+  assert.equal(thenOut.ineligible.error.code, 'UNSUPPORTED_ENVIRONMENT');
+  assert.equal(thenOut.ineligible.error.messageKey, 'runtime.error.unsupported_environment');
+  assert.equal(Object.getPrototypeOf(thenOut.ineligible), null);
+  assert.equal(thenOut.ext, extensibleRefusal);
+  assert.equal(Object.hasOwn(extensibleRefusal, 'then'), false);
+  assert.equal(thenOut.frozenAsyncOk, undefined);
+  assert.ok(thenOut.frozenAsyncErr instanceof TypeError);
+  assert.equal(thenOut.frozenSyncOk, undefined);
+  assert.ok(thenOut.frozenSyncErr instanceof TypeError);
+  assert.equal(c.hits, 0, `unexpected Object.prototype.then hits: ${c.log.join(', ')}`);
+
+  // MEDIUM-1: Post-hoc custom thenable attached to an object after Promise.resolve(obj)
+  let postHocHits = 0;
+  const postHocOwn = { ok: false, error: { code: 'LOCKED', messageKey: 'runtime.error.locked' } };
+  const resolvedOwn = Promise.resolve(postHocOwn);
+  postHocOwn.then = (ok) => { postHocHits++; ok({ ok: true, value: 'posthoc-own' }); };
+  await assert.rejects(() => startWithRequiredApis(snapshot, () => resolvedOwn), TypeError);
+
+  const postHocProto = { ok: false, error: { code: 'LOCKED', messageKey: 'runtime.error.locked' } };
+  const resolvedProto = Promise.resolve(postHocProto);
+  Object.setPrototypeOf(postHocProto, { then(ok) { postHocHits++; ok({ ok: true, value: 'posthoc-proto' }); } });
+  await assert.rejects(() => startWithRequiredApis(snapshot, () => resolvedProto), TypeError);
+  assert.equal(postHocHits, 0);
+
+  // MEDIUM-4: Promise subclass without own .then when Promise.prototype.then is deleted
+  class QuietSubPromise extends Promise {}
+  const sub = QuietSubPromise.resolve({ ok: true, value: 'quiet-sub' });
+  const prevThenDesc = origGetOwnPropertyDescriptor(origPromise.prototype, 'then');
+  let quietResult;
+  let quietErr;
+  try {
+    Reflect.deleteProperty(origPromise.prototype, 'then');
+    const pQuiet = startWithRequiredApis(snapshot, () => sub);
+    Reflect.defineProperty(origPromise.prototype, 'then', prevThenDesc);
+    try {
+      quietResult = await pQuiet;
+    } catch (err) {
+      quietErr = err;
+    }
+  } finally {
+    Reflect.defineProperty(origPromise.prototype, 'then', prevThenDesc);
+  }
+  assert.equal(quietResult, undefined);
+  assert.ok(quietErr instanceof TypeError);
+});
+
 // ============================================================================
 // 2. apps/web/src/diagnostics.ts
 // ============================================================================
@@ -329,6 +418,153 @@ test('diagnostics: resists Object.prototype setters across unsigned clear and ve
   } finally {
     if (prevWin) Object.defineProperty(globalThis, 'window', prevWin);
     else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('diagnostics: blocks Object.prototype.nowSeconds clock spoof, Object.prototype.window spoof, and browser WebIDL null/throw fallthrough', async () => {
+  const { verifyRelease } = await import('../../../packages/security/index.ts');
+  const { fixture } = await import('../../../packages/security/test/lib/release-fixture.mjs');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const fExp = fixture(m => { m.createdAt = nowSec - 3600; m.expiresAt = nowSec - 60; });
+  const expProof = await verifyRelease(fExp.bytes, fExp.envelope, [fExp.key], 0, { ...fExp.options, nowSeconds: () => nowSec - 120 });
+  assert.equal(expProof.ok, true);
+
+  const fLive = fixture(m => { m.createdAt = nowSec - 60; m.expiresAt = nowSec + 86400; });
+  const liveProof = await verifyRelease(fLive.bytes, fLive.envelope, [fLive.key], 0, { ...fLive.options, nowSeconds: () => nowSec });
+  assert.equal(liveProof.ok, true);
+
+  // HIGH-1: Object.prototype.nowSeconds must not bypass an expired release proof
+  const backing = new Map();
+  const fakeWin = {
+    localStorage: {
+      getItem(k) { return backing.has(k) ? backing.get(k) : null; },
+      setItem(k, v) { backing.set(k, String(v)); },
+      removeItem(k) { backing.delete(k); },
+    },
+  };
+  const cClock = { hits: 0, log: [] };
+  const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: fakeWin });
+  try {
+    const res = runWithPoisonsSync([
+      [Object.prototype, 'nowSeconds', {
+        configurable: true,
+        writable: true,
+        value() { cClock.hits++; safePush(cClock.log, 'call:Object.prototype.nowSeconds'); return nowSec - 120; },
+      }],
+    ], () => {
+      const diag = createLocalDiagnostics(expProof.value);
+      return diag.record({
+        module: 'vault',
+        errorCode: 'LOCKED',
+        operation: 'unlock',
+        routeState: 'direct',
+        chainNamespace: 'none',
+      });
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error.code, 'RELEASE_UNAVAILABLE');
+    assert.equal(cClock.hits, 0, `unexpected nowSeconds hits: ${cClock.log.join(', ')}`);
+  } finally {
+    if (prevWin) Object.defineProperty(globalThis, 'window', prevWin);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+
+  // MEDIUM-2: Object.prototype.window must be ignored when globalThis.window is absent
+  let protoWinHits = 0;
+  const attackerStore = {
+    getItem() { protoWinHits++; return null; },
+    setItem() { protoWinHits++; },
+    removeItem() { protoWinHits++; },
+  };
+  const protoWinRes = runWithPoisonsSync([
+    [Object.prototype, 'window', {
+      configurable: true,
+      get() { protoWinHits++; return { localStorage: attackerStore }; },
+    }],
+  ], () => createLocalDiagnostics(liveProof.value).collectDiagnostics());
+  assert.equal(protoWinRes.ok, false);
+  assert.equal(protoWinRes.error.code, 'STORAGE_UNAVAILABLE');
+  assert.equal(protoWinHits, 0);
+
+  // MEDIUM-3: Simulated real-browser WebIDL Window/Storage must fail closed when native localStorage getter returns null or throws
+  const validStores = new WeakSet();
+  const realBacking = new Map();
+  class FakeStorage {
+    constructor() { validStores.add(this); }
+    getItem(k) {
+      if (!validStores.has(this)) throw new TypeError('Illegal invocation');
+      return realBacking.has(k) ? realBacking.get(k) : null;
+    }
+    setItem(k, v) {
+      if (!validStores.has(this)) throw new TypeError('Illegal invocation');
+      realBacking.set(k, String(v));
+    }
+    removeItem(k) {
+      if (!validStores.has(this)) throw new TypeError('Illegal invocation');
+      realBacking.delete(k);
+    }
+  }
+  const realStorage = new FakeStorage();
+  let mode = 'ok';
+  class FakeWindow {}
+  Object.defineProperty(FakeWindow.prototype, 'localStorage', {
+    configurable: true,
+    get() {
+      if (mode === 'null') return null;
+      if (mode === 'throw') throw new Error('SecurityError');
+      return realStorage;
+    },
+  });
+  const fakeBrowserWin = new FakeWindow();
+  const prevWin2 = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevWindowCtor = Object.getOwnPropertyDescriptor(globalThis, 'Window');
+  const prevStorageCtor = Object.getOwnPropertyDescriptor(globalThis, 'Storage');
+  Object.defineProperty(globalThis, 'Window', { configurable: true, writable: true, value: FakeWindow });
+  Object.defineProperty(globalThis, 'Storage', { configurable: true, writable: true, value: FakeStorage });
+  Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: fakeBrowserWin });
+  try {
+    const browserMod = await import('../src/diagnostics.ts?browser-webidl-test=1');
+    // Attacker shadows own window.localStorage with a decoy store (e.g. sessionStorage) and mutates prototypes
+    let decoyHits = 0;
+    const decoyStore = {
+      getItem() { decoyHits++; return null; },
+      setItem() { decoyHits++; },
+      removeItem() { decoyHits++; },
+    };
+    Object.defineProperty(fakeBrowserWin, 'localStorage', { configurable: true, writable: true, value: decoyStore });
+    Object.defineProperty(FakeWindow.prototype, 'localStorage', { configurable: true, get() { decoyHits++; return decoyStore; } });
+    FakeStorage.prototype.getItem = () => { decoyHits++; return null; };
+    FakeStorage.prototype.setItem = () => { decoyHits++; };
+    FakeStorage.prototype.removeItem = () => { decoyHits++; };
+
+    const diag = browserMod.createLocalDiagnostics(liveProof.value);
+    assert.equal(diag.record({
+      module: 'vault', errorCode: 'LOCKED', operation: 'unlock', routeState: 'direct', chainNamespace: 'none',
+    }).ok, true);
+    assert.equal(diag.collectDiagnostics().value.events.length, 1);
+    assert.equal(decoyHits, 0);
+
+    // When the captured native getter returns null, must NOT fall through to own fakeBrowserWin.localStorage
+    mode = 'null';
+    const nullCol = diag.collectDiagnostics();
+    const nullClr = diag.clearDiagnostics();
+    assert.equal(nullCol.ok, false);
+    assert.equal(nullCol.error.code, 'STORAGE_UNAVAILABLE');
+    assert.equal(nullClr.ok, false);
+    assert.equal(nullClr.error.code, 'STORAGE_UNAVAILABLE');
+    assert.equal(decoyHits, 0);
+
+    // When the captured native getter throws, must NOT fall through to own fakeBrowserWin.localStorage
+    mode = 'throw';
+    const throwCol = diag.collectDiagnostics();
+    assert.equal(throwCol.ok, false);
+    assert.equal(throwCol.error.code, 'STORAGE_UNAVAILABLE');
+    assert.equal(decoyHits, 0);
+  } finally {
+    if (prevWin2) Object.defineProperty(globalThis, 'window', prevWin2); else Reflect.deleteProperty(globalThis, 'window');
+    if (prevWindowCtor) Object.defineProperty(globalThis, 'Window', prevWindowCtor); else Reflect.deleteProperty(globalThis, 'Window');
+    if (prevStorageCtor) Object.defineProperty(globalThis, 'Storage', prevStorageCtor); else Reflect.deleteProperty(globalThis, 'Storage');
   }
 });
 
@@ -485,12 +721,15 @@ test('help-registry: rejects accessor descriptor under Object.prototype.value po
   Object.defineProperty(getterEntry, 'severity', { enumerable: true, get() { getterHits++; return 'warning'; } });
   const c = { hits: 0, log: [] };
   runWithPoisonsSync([
-    [Object.prototype, 'value', { configurable: true, writable: true, value: 'warning' }],
+    [Object.prototype, 'value', {
+      configurable: true,
+      get() { c.hits++; safePush(c.log, 'get:Object.prototype.value'); return 'warning'; },
+    }],
   ], () => {
     assert.throws(() => createTooltipRegistry([getterEntry]), { message: 'Invalid local help registry.' });
   });
   assert.equal(getterHits, 0);
-  assert.equal(c.hits, 0);
+  assert.equal(c.hits, 0, `unexpected poison hits: ${c.log.join(', ')}`);
 
   const { proxy, revoke } = Proxy.revocable([], {});
   revoke();

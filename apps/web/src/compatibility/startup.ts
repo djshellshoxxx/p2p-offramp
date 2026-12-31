@@ -119,6 +119,8 @@ function hasNonObjectProtoThen(value: object): boolean {
       return true;
     }
     if (next === null || next === objectPrototype) return false;
+    // Unconditionally reject any Promise subclass/derivative even if Promise.prototype.then was deleted.
+    if (next === promiseProto) return true;
     try {
       if (objectGetOwnPropertyDescriptor(next, 'then') !== undefined) return true;
     } catch {
@@ -127,6 +129,89 @@ function hasNonObjectProtoThen(value: object): boolean {
     cursor = next;
   }
   return true;
+}
+
+function reachesObjectPrototype(value: object): boolean {
+  let cursor: object | null = value;
+  for (let depth = 0; depth < MAX_PROTO_DEPTH; depth++) {
+    let next: object | null;
+    try {
+      next = objectGetPrototypeOf(cursor);
+    } catch {
+      return true;
+    }
+    if (next === null) return false;
+    if (next === objectPrototype) return true;
+    cursor = next;
+  }
+  return true;
+}
+
+function isObjectProtoThenPolluted(): boolean {
+  try {
+    return objectGetOwnPropertyDescriptor(objectPrototype, 'then') !== undefined;
+  } catch {
+    return true;
+  }
+}
+
+function toNullProtoFailure<T>(failure: RuntimeResult<T>): RuntimeResult<T> {
+  const out = objectCreate(null) as Record<string, unknown>;
+  out.ok = false;
+  const errObj = ownValue(failure, 'error');
+  const errCopy = objectCreate(null) as Record<string, unknown>;
+  const code = ownValue(errObj, 'code');
+  errCopy.code = typeof code === 'string' ? code : 'UNSUPPORTED_ENVIRONMENT';
+  const messageKey = ownValue(errObj, 'messageKey');
+  errCopy.messageKey = typeof messageKey === 'string' ? messageKey : 'runtime.error.unsupported_environment';
+  out.error = objectFreeze(errCopy);
+  return objectFreeze(out) as unknown as RuntimeResult<T>;
+}
+
+const UNSUPPORTED_ENV_FAILURE = runtimeFailure('UNSUPPORTED_ENVIRONMENT');
+const UNSUPPORTED_ENV_FAILURE_NULL_PROTO = toNullProtoFailure(UNSUPPORTED_ENV_FAILURE);
+
+function safeResolve<T>(
+  val: unknown,
+  resolve: (value: T) => void,
+  reject: (reason?: unknown) => void,
+): void {
+  if (val === null || (typeof val !== 'object' && typeof val !== 'function')) {
+    resolve(val as T);
+    return;
+  }
+  let ownThenDesc: PropertyDescriptor | undefined;
+  try {
+    ownThenDesc = objectGetOwnPropertyDescriptor(val, 'then');
+  } catch {
+    reject(new NativeTypeError('Invalid promise outcome.'));
+    return;
+  }
+  if (ownThenDesc !== undefined || hasNonObjectProtoThen(val)) {
+    reject(new NativeTypeError('Custom thenables are not accepted.'));
+    return;
+  }
+  if (isObjectProtoThenPolluted() && reachesObjectPrototype(val)) {
+    let extensible = false;
+    try { extensible = objectIsExtensible(val); } catch { extensible = false; }
+    if (extensible) {
+      try {
+        objectDefineProperty(val, 'then', makeDesc(undefined, true, false, true));
+        try {
+          resolve(val as T);
+          return;
+        } finally {
+          reflectDeleteProperty(val, 'then');
+        }
+      } catch {
+        reject(new NativeTypeError('Invalid promise outcome.'));
+        return;
+      }
+    }
+    reject(new NativeTypeError('Invalid promise outcome.'));
+    return;
+  }
+  resolve(val as T);
 }
 
 function observeOutcome(value: unknown, onOk: (resolved: unknown) => void, onErr: (reason: unknown) => void): void {
@@ -294,7 +379,7 @@ export function startWithRequiredApis<T>(
     try {
       const status = requiredApiStatus(snapshot);
       if (!status.eligible) {
-        resolve(runtimeFailure('UNSUPPORTED_ENVIRONMENT'));
+        resolve((isObjectProtoThenPolluted() ? UNSUPPORTED_ENV_FAILURE_NULL_PROTO : UNSUPPORTED_ENV_FAILURE) as RuntimeResult<T>);
         return;
       }
       if (typeof initialize !== 'function') {
@@ -302,7 +387,7 @@ export function startWithRequiredApis<T>(
         return;
       }
       const outcome = initialize();
-      observeOutcome(outcome, value => resolve(value as RuntimeResult<T>), reject);
+      observeOutcome(outcome, value => safeResolve<RuntimeResult<T>>(value, resolve, reject), reject);
     } catch (err) {
       reject(err);
     }

@@ -10,26 +10,41 @@ const fnCall = Function.prototype.call.bind(Function.prototype.call) as <T, A ex
 ) => R;
 const NativeTypeError = TypeError;
 const objectCreate = Object.create;
-const objectDefineProperty = Object.defineProperty;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const objectGetPrototypeOf = Object.getPrototypeOf;
 const objectHasOwn = Object.hasOwn;
+const objectPrototype = Object.prototype;
+const MAX_PROTO_DEPTH = 32;
 
 const NativeWindow = typeof window === 'object' && window !== null ? window : null;
-const windowLocalStorageGet: ((this: object) => Storage) | null = (() => {
-  const proto =
-    typeof Window === 'function'
-      ? Window.prototype
-      : NativeWindow !== null
-        ? objectGetPrototypeOf(NativeWindow)
+const hasBrowserWindow = typeof Window === 'function';
+
+function captureGetterOnChain(start: object | null, prop: string): ((this: object) => unknown) | null {
+  let cursor = start;
+  for (let depth = 0; depth < MAX_PROTO_DEPTH && cursor !== null && cursor !== objectPrototype; depth++) {
+    const desc = objectGetOwnPropertyDescriptor(cursor, prop);
+    if (desc !== undefined) {
+      return objectHasOwn(desc, 'get') && typeof desc.get === 'function'
+        ? (desc.get as (this: object) => unknown)
         : null;
-  const desc = proto ? objectGetOwnPropertyDescriptor(proto, 'localStorage') : undefined;
-  if (desc && typeof desc.get === 'function') return desc.get as (this: object) => Storage;
-  const globalDesc = objectGetOwnPropertyDescriptor(globalThis, 'localStorage');
-  return globalDesc && typeof globalDesc.get === 'function' ? (globalDesc.get as (this: object) => Storage) : null;
+    }
+    cursor = objectGetPrototypeOf(cursor);
+  }
+  return null;
+}
+
+const windowLocalStorageGet: ((this: object) => unknown) | null = (() => {
+  const fromWindowProto = hasBrowserWindow ? captureGetterOnChain(Window.prototype, 'localStorage') : null;
+  if (fromWindowProto) return fromWindowProto;
+  if (NativeWindow !== null) {
+    const fromNativeWin = captureGetterOnChain(NativeWindow, 'localStorage');
+    if (fromNativeWin) return fromNativeWin;
+  }
+  return NativeWindow === globalThis ? captureGetterOnChain(globalThis, 'localStorage') : null;
 })();
 
 const storageProto = typeof Storage === 'function' ? Storage.prototype : null;
+const hasBrowserStorage = storageProto !== null;
 const nativeGetItem = (() => {
   const d = storageProto ? objectGetOwnPropertyDescriptor(storageProto, 'getItem') : undefined;
   return d && objectHasOwn(d, 'value') && typeof d.value === 'function' ? (d.value as Storage['getItem']) : null;
@@ -43,24 +58,6 @@ const nativeRemoveItem = (() => {
   return d && objectHasOwn(d, 'value') && typeof d.value === 'function' ? (d.value as Storage['removeItem']) : null;
 })();
 
-function makeDesc(value: unknown, writable: boolean, enumerable: boolean, configurable: boolean): PropertyDescriptor {
-  const desc = objectCreate(null) as {
-    value: unknown;
-    writable: boolean;
-    enumerable: boolean;
-    configurable: boolean;
-  };
-  desc.value = value;
-  desc.writable = writable;
-  desc.enumerable = enumerable;
-  desc.configurable = configurable;
-  return desc as PropertyDescriptor;
-}
-
-function definePlain(target: object, key: string, value: unknown): void {
-  objectDefineProperty(target, key, makeDesc(value, true, true, true));
-}
-
 function ownFunction(target: object, key: string): ((...args: unknown[]) => unknown) | null {
   try {
     const desc = objectGetOwnPropertyDescriptor(target, key);
@@ -72,18 +69,46 @@ function ownFunction(target: object, key: string): ((...args: unknown[]) => unkn
   }
 }
 
+/** Read `window` on globalThis without walking into Object.prototype.window. */
+function readAmbientWindow(): object | null {
+  if (NativeWindow !== null) return NativeWindow;
+  try {
+    let cursor: object | null = globalThis;
+    for (let depth = 0; depth < MAX_PROTO_DEPTH && cursor !== null && cursor !== objectPrototype; depth++) {
+      const desc = objectGetOwnPropertyDescriptor(cursor, 'window');
+      if (desc !== undefined) {
+        let candidate: unknown;
+        if (objectHasOwn(desc, 'value')) {
+          candidate = desc.value;
+        } else if (objectHasOwn(desc, 'get') && typeof desc.get === 'function') {
+          candidate = fnCall(desc.get as (this: object) => unknown, globalThis);
+        } else {
+          return null;
+        }
+        return typeof candidate === 'object' && candidate !== null ? (candidate as object) : null;
+      }
+      cursor = objectGetPrototypeOf(cursor);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function resolveStorage(): object {
-  const winCandidate: unknown = NativeWindow !== null ? NativeWindow : globalThis.window;
-  const win = typeof winCandidate === 'object' && winCandidate !== null ? (winCandidate as object) : null;
+  const win = readAmbientWindow();
   if (!win) throw new NativeTypeError('Window storage is unavailable.');
   if (windowLocalStorageGet) {
+    let store: unknown;
     try {
-      const s = fnCall(windowLocalStorageGet, win);
-      if (typeof s === 'object' && s !== null) return s;
+      store = fnCall(windowLocalStorageGet, win);
     } catch {
-      if (NativeWindow !== null) throw new NativeTypeError('Window storage is unavailable.');
+      throw new NativeTypeError('Window storage is unavailable.');
     }
+    if (typeof store === 'object' && store !== null) return store;
+    throw new NativeTypeError('Window storage is unavailable.');
   }
+  if (hasBrowserWindow) throw new NativeTypeError('Window storage is unavailable.');
   const desc = objectGetOwnPropertyDescriptor(win, 'localStorage');
   const store = desc && objectHasOwn(desc, 'value') ? desc.value : undefined;
   if (typeof store !== 'object' || store === null) throw new NativeTypeError('Window storage is unavailable.');
@@ -96,9 +121,10 @@ function readStorage(): string | null {
     try {
       return fnCall(nativeGetItem, store as Storage, KEY);
     } catch {
-      if (NativeWindow !== null) throw new NativeTypeError('Storage getItem failed.');
+      throw new NativeTypeError('Storage getItem failed.');
     }
   }
+  if (hasBrowserWindow || hasBrowserStorage) throw new NativeTypeError('Storage getItem is unavailable.');
   const fn = ownFunction(store, 'getItem');
   if (!fn) throw new NativeTypeError('Storage getItem is unavailable.');
   return fnCall(fn, store, KEY) as string | null;
@@ -111,9 +137,10 @@ function writeStorage(value: string): void {
       fnCall(nativeSetItem, store as Storage, KEY, value);
       return;
     } catch {
-      if (NativeWindow !== null) throw new NativeTypeError('Storage setItem failed.');
+      throw new NativeTypeError('Storage setItem failed.');
     }
   }
+  if (hasBrowserWindow || hasBrowserStorage) throw new NativeTypeError('Storage setItem is unavailable.');
   const fn = ownFunction(store, 'setItem');
   if (!fn) throw new NativeTypeError('Storage setItem is unavailable.');
   fnCall(fn, store, KEY, value);
@@ -126,31 +153,33 @@ function clearStorage(): void {
       fnCall(nativeRemoveItem, store as Storage, KEY);
       return;
     } catch {
-      if (NativeWindow !== null) throw new NativeTypeError('Storage removeItem failed.');
+      throw new NativeTypeError('Storage removeItem failed.');
     }
   }
+  if (hasBrowserWindow || hasBrowserStorage) throw new NativeTypeError('Storage removeItem is unavailable.');
   const fn = ownFunction(store, 'removeItem');
   if (!fn) throw new NativeTypeError('Storage removeItem is unavailable.');
   fnCall(fn, store, KEY);
 }
 
 export function createLocalDiagnostics(release?: unknown): Diagnostics {
-  const storageAdapter = {} as {
+  // Null-prototype adapters prevent inherited optional fields (e.g. Object.prototype.nowSeconds) from leaking into createDiagnostics.
+  const storageAdapter = objectCreate(null) as {
     read: () => string | null;
     write: (value: string) => void;
     clear: () => void;
   };
-  definePlain(storageAdapter, 'read', readStorage);
-  definePlain(storageAdapter, 'write', writeStorage);
-  definePlain(storageAdapter, 'clear', clearStorage);
+  storageAdapter.read = readStorage;
+  storageAdapter.write = writeStorage;
+  storageAdapter.clear = clearStorage;
 
-  const options = {} as {
+  const options = objectCreate(null) as {
     release?: unknown;
     storageSchema: 1;
     storage: typeof storageAdapter;
   };
-  definePlain(options, 'release', release);
-  definePlain(options, 'storageSchema', 1);
-  definePlain(options, 'storage', storageAdapter);
+  options.release = release;
+  options.storageSchema = 1;
+  options.storage = storageAdapter;
   return createDiagnostics(options);
 }
