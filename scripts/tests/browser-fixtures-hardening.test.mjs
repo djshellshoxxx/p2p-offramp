@@ -832,6 +832,9 @@ test('qr-browser-fixture backup helper: preserves schema-defined envelope field 
   assert.equal(parsedCompact.checksum, expectedSha);
   assert.equal(parsedPretty.checksum, expectedSha);
   assert.throws(() => buildPortableBackupFixture(trapProxy, () => '0'.repeat(64)), err => !err.message.includes('PROXY_'));
+  assert.throws(() => buildPortableBackupFixture(null, () => '0'.repeat(64)));
+  assert.throws(() => buildPortableBackupFixture([], () => '0'.repeat(64)));
+  assert.throws(() => buildPortableBackupFixture(python.envelope, () => 'z'.repeat(64)));
 
   // Isolated subprocess verification under Object.prototype.toJSON & Array.prototype.toJSON poison.
   const res = runIsolated(`

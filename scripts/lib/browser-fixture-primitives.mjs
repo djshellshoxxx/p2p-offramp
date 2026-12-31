@@ -37,6 +37,7 @@ const isProxy = types.isProxy;
 const isPromise = types.isPromise;
 
 const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const HEX64_RE = /^[0-9a-f]{64}$/;
 const MAX_SOLANA_WIRE_BYTES = 1232;
 const MAX_SOLANA_WIRE_B64 = 1644;
 
@@ -222,10 +223,11 @@ export function stringifySafe(value) {
 }
 
 export function buildPortableBackupFixture(envelope, sha256Fn) {
+  assertOk(isPlainNonProxy(envelope), 'backup envelope must be a non-Proxy plain object');
   assertOk(typeof sha256Fn === 'function' && !isProxy(sha256Fn), 'sha256Fn must be a non-Proxy function');
   const cleanEnvelope = toNullProtoJsonTree(envelope);
   const checksum = sha256Fn(jsonStringify(cleanEnvelope));
-  assertOk(typeof checksum === 'string' && checksum.length === 64, 'backup checksum must be 64-hex');
+  assertOk(typeof checksum === 'string' && regExpExec(HEX64_RE, checksum) !== null, 'backup checksum must be 64-hex');
   const backupObject = objectCreate(null);
   backupObject.format = 'p2p-offramp-backup';
   backupObject.version = 1;
