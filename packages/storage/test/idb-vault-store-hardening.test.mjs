@@ -684,13 +684,64 @@ test('audit remediation (HIGH-1..5): preserves CANCELLED across AbortError/asser
 });
 
 test('audit remediation (MEDIUM-1..4): rejects NaN/-0/non-int in sameEnvelope, non-plain/extra-key getAllKeys, survives double onsuccess / null db / throwing IDB error & result getters', async () => {
-  // MEDIUM-1: sameEnvelope rejects NaN, +/-Infinity, fractional, negative, -0, extra keys, and non-enumerable properties
+  // MEDIUM-1 + MEDIUM-R2-1: sameEnvelope rejects NaN, +/-Infinity, fractional, negative, -0 (both symmetric pairs), extra keys, and non-enumerable properties
   for (const badNum of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1.5, -1, -0]) {
     assert.equal(sameEnvelope({ ...copy(envelope), revision: badNum }, { ...copy(envelope), revision: badNum }), false, `revision ${String(badNum)}`);
     assert.equal(sameEnvelope({ ...copy(envelope), version: badNum }, { ...copy(envelope), version: badNum }), false, `version ${String(badNum)}`);
     const a = copy(envelope); a.wrappedKey.iterations = badNum;
     const b = copy(envelope); b.wrappedKey.iterations = badNum;
     assert.equal(sameEnvelope(a, b), false, `iterations ${String(badNum)}`);
+  }
+  // Symmetric (0, -0) and (-0, 0) checks across revision, version, and wrappedKey.iterations
+  {
+    const revZero = { ...copy(envelope), revision: 0 };
+    const revNegZero = { ...copy(envelope), revision: -0 };
+    assert.equal(sameEnvelope(revZero, revNegZero), false, 'sameEnvelope(0, -0) revision must be false');
+    assert.equal(sameEnvelope(revNegZero, revZero), false, 'sameEnvelope(-0, 0) revision must be false');
+    const verZero = { ...copy(envelope), version: 0 };
+    const verNegZero = { ...copy(envelope), version: -0 };
+    assert.equal(sameEnvelope(verZero, verNegZero), false, 'sameEnvelope(0, -0) version must be false');
+    assert.equal(sameEnvelope(verNegZero, verZero), false, 'sameEnvelope(-0, 0) version must be false');
+    const itZero = copy(envelope); itZero.wrappedKey.iterations = 0;
+    const itNegZero = copy(envelope); itNegZero.wrappedKey.iterations = -0;
+    assert.equal(sameEnvelope(itZero, itNegZero), false, 'sameEnvelope(0, -0) iterations must be false');
+    assert.equal(sameEnvelope(itNegZero, itZero), false, 'sameEnvelope(-0, 0) iterations must be false');
+
+    // compareAndSwap with expected.revision = -0 against stored revision = 0 must reject with CONFLICT without calling put()
+    let putCalled = 0;
+    const fCas = makeFactory();
+    const sCas = new IndexedDbVaultStore(fCas);
+    const pCas = sCas.compareAndSwap(revNegZero, { ...copy(envelope), revision: 1 });
+    await flush();
+    fCas.requests[0].result = {
+      close() {},
+      transaction() {
+        const tx = {
+          error: null,
+          abort() { queueMicrotask(() => tx.onabort?.()); },
+          objectStore() {
+            return {
+              keyPath: 'profileId',
+              get() {
+                const r = { result: copy(revZero), error: null };
+                queueMicrotask(() => r.onsuccess?.());
+                return r;
+              },
+              put() {
+                putCalled++;
+                const r = { error: null };
+                queueMicrotask(() => { r.onsuccess?.(); tx.oncomplete?.(); });
+                return r;
+              },
+            };
+          },
+        };
+        return tx;
+      },
+    };
+    fCas.requests[0].onsuccess();
+    await assert.rejects(pCas, err => err?.code === 'CONFLICT');
+    assert.equal(putCalled, 0, 'compareAndSwap with expected.revision = -0 must not call put()');
   }
   assert.equal(sameEnvelope({ ...copy(envelope), extra: 1 }, { ...copy(envelope), extra: 1 }), false);
   const nonEnum = copy(envelope);

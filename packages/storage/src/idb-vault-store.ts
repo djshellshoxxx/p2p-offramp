@@ -166,7 +166,7 @@ function sameWrappedKey(a: unknown, b: unknown): boolean {
   if (!ka || !kb) return false;
   return (
     typeof ka.kdf === 'string' && ka.kdf === kb.kdf &&
-    isNonNegativeSafeInteger(ka.iterations) && ka.iterations === kb.iterations &&
+    isNonNegativeSafeInteger(ka.iterations) && objectIs(ka.iterations, kb.iterations) &&
     typeof ka.salt === 'string' && ka.salt === kb.salt &&
     typeof ka.cipher === 'string' && ka.cipher === kb.cipher &&
     typeof ka.nonce === 'string' && ka.nonce === kb.nonce &&
@@ -183,10 +183,10 @@ export function sameEnvelope(a: VaultEnvelopeV1, b: VaultEnvelopeV1): boolean {
   if (!sa || !sb) return false;
   return (
     typeof ea.format === 'string' && ea.format === eb.format &&
-    isNonNegativeSafeInteger(ea.version) && ea.version === eb.version &&
+    isNonNegativeSafeInteger(ea.version) && objectIs(ea.version, eb.version) &&
     typeof ea.profileId === 'string' && ea.profileId === eb.profileId &&
     typeof ea.keyId === 'string' && ea.keyId === eb.keyId &&
-    isNonNegativeSafeInteger(ea.revision) && ea.revision === eb.revision &&
+    isNonNegativeSafeInteger(ea.revision) && objectIs(ea.revision, eb.revision) &&
     sameWrappedKey(ea.wrappedKey, eb.wrappedKey) &&
     typeof sa.nonce === 'string' && sa.nonce === sb.nonce &&
     typeof sa.ciphertext === 'string' && sa.ciphertext === sb.ciphertext
