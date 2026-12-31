@@ -55,7 +55,9 @@ const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const objectGetPrototypeOf = Object.getPrototypeOf;
 const objectHasOwn = Object.hasOwn;
 const reflectApply = Reflect.apply;
+const reflectOwnKeys = Reflect.ownKeys;
 const arrayIsArray = Array.isArray;
+const arrayPrototype = Array.prototype;
 const NativeArray = Array;
 const NativeBigInt = BigInt;
 const NativeNumber = Number;
@@ -71,6 +73,8 @@ const typedArrayTagGet = objectGetOwnPropertyDescriptor(typedArrayProto, Symbol.
 const sampleBacking = reflectApply(typedArrayBackingGet, new NativeUint8Array(0), []) as object;
 const arrayBackingProto = objectGetPrototypeOf(sampleBacking) as object;
 const backingByteLengthGet = objectGetOwnPropertyDescriptor(arrayBackingProto, 'byteLength')!.get!;
+const backingDetachedGet = objectGetOwnPropertyDescriptor(arrayBackingProto, 'detached')?.get;
+const backingResizableGet = objectGetOwnPropertyDescriptor(arrayBackingProto, 'resizable')?.get;
 const stringCharCodeAt = String.prototype.charCodeAt;
 const weakMapGet = WeakMap.prototype.get;
 const weakMapHas = WeakMap.prototype.has;
@@ -126,26 +130,33 @@ function own(input: unknown, key: string): unknown {
   try {
     if (typeof input !== 'object' || input === null) return fail();
     const field = objectGetOwnPropertyDescriptor(input, key);
-    if (!field || !objectHasOwn(field, 'value')) return fail();
+    if (!field || field.enumerable !== true || !objectHasOwn(field, 'value')) return fail();
     return field.value;
   } catch { return fail(); }
 }
-function arrayLen(input: unknown, maximum: number): number {
+function strictArray(
+  input: unknown, maximum: number,
+): { readonly len: number; readonly items: Record<number, unknown> } {
+  let len: number;
   try {
-    if (!arrayIsArray(input)) return fail();
+    if (!arrayIsArray(input) || objectGetPrototypeOf(input) !== arrayPrototype) return fail();
     const lenDesc = objectGetOwnPropertyDescriptor(input, 'length');
-    const len = lenDesc && objectHasOwn(lenDesc, 'value') ? lenDesc.value : -1;
-    if (typeof len !== 'number' || !numberIsSafeInteger(len) || len < 0 || len > maximum) return fail();
-    return len;
+    const raw = lenDesc && objectHasOwn(lenDesc, 'value') ? lenDesc.value : -1;
+    if (typeof raw !== 'number' || !numberIsSafeInteger(raw) || raw < 0 || raw > maximum) return fail();
+    if (reflectOwnKeys(input).length !== raw + 1) return fail();
+    len = raw;
   } catch {
     return fail();
   }
+  const items = objectCreate(null) as Record<number, unknown>;
+  for (let i = 0; i < len; i++) items[i] = own(input, `${i}`);
+  return { len, items };
 }
 function strings(input: unknown, maximum: number): readonly string[] {
-  const len = arrayLen(input, maximum);
-  const out: string[] = new NativeArray(len);
-  for (let index = 0; index < len; index++) {
-    const entry = own(input, `${index}`);
+  const snap = strictArray(input, maximum);
+  const out: string[] = new NativeArray(snap.len);
+  for (let index = 0; index < snap.len; index++) {
+    const entry = snap.items[index];
     if (typeof entry !== 'string' || entry.length > 128) return fail();
     setIndex(out, index, entry);
   }
@@ -166,6 +177,8 @@ function bytesOf(input: unknown, maximum?: number): Uint8Array {
     const backing = reflectApply(typedArrayBackingGet, input, []) as unknown;
     if (typeof backing !== 'object' || backing === null) return fail();
     reflectApply(backingByteLengthGet, backing, []);
+    if (backingDetachedGet && reflectApply(backingDetachedGet, backing, []) === true) return fail();
+    if (backingResizableGet && reflectApply(backingResizableGet, backing, []) === true) return fail();
     len = reflectApply(typedArrayByteLengthGet, input, []) as number;
   } catch {
     return fail();
@@ -206,7 +219,8 @@ export function verifySignature(signature: string, message: Uint8Array, key: str
 function account(entry: unknown, address: string, chain: string): SolanaWalletAccount | null {
   if (own(entry, 'address') !== address) return null;
   const publicKey = bytesOf(own(entry, 'publicKey'), 32);
-  if (publicKey.length !== 32 || !equalBytes(publicKey, decodeKey(address))) return fail('INTEGRITY_FAILURE');
+  const pkLen = reflectApply(typedArrayByteLengthGet, publicKey, []) as number;
+  if (pkLen !== 32 || !equalBytes(publicKey, decodeKey(address))) return fail('INTEGRITY_FAILURE');
   const chains = strings(own(entry, 'chains'), 16), features = strings(own(entry, 'features'), 64);
   if (!includesString(chains, chain) || !includesString(features, SOLANA_SIGN_TRANSACTION)) {
     return fail('UNSUPPORTED_PROVIDER');
@@ -250,11 +264,10 @@ export async function connectWalletRole(
     feature(wallet, SOLANA_SIGN_TRANSACTION, 'signTransaction');
     let output: unknown;
     try { output = await connect(); } catch (error) { return walletError(error); }
-    const accounts = own(output, 'accounts');
-    const count = arrayLen(accounts, 16);
+    const snap = strictArray(own(output, 'accounts'), 16);
     let chosen: SolanaWalletAccount | null = null;
-    for (let index = 0; index < count && chosen === null; index++) {
-      chosen = account(own(accounts, `${index}`), address, chain);
+    for (let index = 0; index < snap.len && chosen === null; index++) {
+      chosen = account(snap.items[index], address, chain);
     }
     if (chosen === null) return failure('UNAUTHORIZED');
     const sessionObj: Record<string, unknown> = {};
@@ -282,10 +295,11 @@ export const isWalletSession = (value: unknown): value is SolanaWalletSession =>
 export function checkSignedTransaction(
   output: unknown, message: Uint8Array, signer: string,
 ): SignedSolanaTransaction {
-  if (arrayLen(output, 1) !== 1) return fail('INTEGRITY_FAILURE');
+  const snap = strictArray(output, 1);
+  if (snap.len !== 1) return fail('INTEGRITY_FAILURE');
   const msgCopy = bytesOf(message, MAX_WALLET_TX_BYTES);
   decodeKey(signer, 'INTEGRITY_FAILURE');
-  const wire = bytesOf(own(own(output, '0'), 'signedTransaction'), MAX_WALLET_TX_BYTES);
+  const wire = bytesOf(own(snap.items[0], 'signedTransaction'), MAX_WALLET_TX_BYTES);
   let decoded: ReturnType<typeof decodeTransaction>;
   try { decoded = decodeTransaction(wire); } catch { return fail('INTEGRITY_FAILURE'); }
   if (decoded.signatures.length !== 1 || !equalBytes(decoded.message, msgCopy)) return fail('INTEGRITY_FAILURE');
@@ -316,7 +330,10 @@ export async function signWithWallet(
     // Descriptor traps in an injected feature can revoke the session during lookup; check before invoking it.
     if (assertActive) assertActive();
     let output: unknown;
-    try { output = await sign(inputObj); } catch (error) { return walletError(error); }
+    try { output = await sign(inputObj); } catch (error) {
+      if (assertActive) assertActive();
+      return walletError(error);
+    }
     // Cancellation or vault lock can win while the wallet prompt is open; never accept a late signature.
     if (assertActive) assertActive();
     const res: Record<string, unknown> = {};

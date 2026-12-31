@@ -25,6 +25,8 @@ const typedArrayTagGet = objectGetOwnPropertyDescriptor(typedArrayProto, Symbol.
 const sampleBacking = reflectApply(typedArrayBackingGet, new NativeUint8Array(0), []) as object;
 const arrayBackingProto = objectGetPrototypeOf(sampleBacking) as object;
 const backingByteLengthGet = objectGetOwnPropertyDescriptor(arrayBackingProto, 'byteLength')!.get!;
+const backingDetachedGet = objectGetOwnPropertyDescriptor(arrayBackingProto, 'detached')?.get;
+const backingResizableGet = objectGetOwnPropertyDescriptor(arrayBackingProto, 'resizable')?.get;
 
 function setIndex<T>(arr: T[], index: number, value: T): void {
   const desc = objectCreate(null) as PropertyDescriptor;
@@ -50,6 +52,8 @@ function validBytesLength(value: unknown): number {
     const backing = reflectApply(typedArrayBackingGet, value, []) as unknown;
     if (typeof backing !== 'object' || backing === null) return -1;
     reflectApply(backingByteLengthGet, backing, []);
+    if (backingDetachedGet && reflectApply(backingDetachedGet, backing, []) === true) return -1;
+    if (backingResizableGet && reflectApply(backingResizableGet, backing, []) === true) return -1;
     return reflectApply(typedArrayByteLengthGet, value, []) as number;
   } catch {
     return -1;
@@ -73,6 +77,7 @@ export const WRAPPED_SOL_MINTS: readonly string[] = objectFreeze([
 const ESCROW_SEED = new TextEncoder().encode('p2p-offramp-escrow-v1');
 const VAULT_SEED = new TextEncoder().encode('p2p-offramp-vault-v1');
 const PDA_MARKER = new TextEncoder().encode('ProgramDerivedAddress');
+const PDA_MARKER_LEN = PDA_MARKER.length;
 const MAX_SEEDS = 15;
 const MAX_SEED_BYTES = 32;
 
@@ -107,6 +112,9 @@ export function isOnCurve(bytes32: Uint8Array): boolean {
 
 /** First off-curve sha256(seeds ‖ [bump] ‖ programId ‖ marker), bump counting down from 255. */
 export function findProgramAddress(seeds: readonly Uint8Array[], programId: Uint8Array): ProgramAddress {
+  if (validBytesLength(programId) !== 32) return fail('INVALID_INPUT');
+  const progCopy = new NativeUint8Array(32);
+  try { reflectApply(uint8Set, progCopy, [programId, 0]); } catch { return fail('INVALID_INPUT'); }
   let count: number;
   try {
     if (!arrayIsArray(seeds) || objectGetPrototypeOf(seeds) !== arrayPrototype) return fail('INVALID_INPUT');
@@ -120,7 +128,6 @@ export function findProgramAddress(seeds: readonly Uint8Array[], programId: Uint
   } catch {
     return fail('INVALID_INPUT');
   }
-  if (validBytesLength(programId) !== 32) return fail('INVALID_INPUT');
   const seedSnap = objectCreate(null) as Record<number, Uint8Array>;
   const seedLens = objectCreate(null) as Record<number, number>;
   let seedBytes = 0;
@@ -131,22 +138,29 @@ export function findProgramAddress(seeds: readonly Uint8Array[], programId: Uint
     const seed = desc.value;
     const len = validBytesLength(seed);
     if (len < 0 || len > MAX_SEED_BYTES) return fail('INVALID_INPUT');
-    seedSnap[i] = seed as Uint8Array;
-    seedLens[i] = len;
+    try {
+      const copy = new NativeUint8Array(len);
+      reflectApply(uint8Set, copy, [seed as Uint8Array, 0]);
+      seedSnap[i] = copy;
+      seedLens[i] = len;
+    } catch {
+      return fail('INVALID_INPUT');
+    }
     seedBytes += len;
   }
-  const input = new NativeUint8Array(seedBytes + 1 + 32 + PDA_MARKER.length);
+  const input = new NativeUint8Array(seedBytes + 1 + 32 + PDA_MARKER_LEN);
   let offset = 0;
   for (let i = 0; i < count; i++) {
     reflectApply(uint8Set, input, [seedSnap[i]!, offset]);
     offset += seedLens[i]!;
   }
   const bumpOffset = offset;
-  reflectApply(uint8Set, input, [programId, bumpOffset + 1]);
+  reflectApply(uint8Set, input, [progCopy, bumpOffset + 1]);
   reflectApply(uint8Set, input, [PDA_MARKER, bumpOffset + 33]);
   for (let bump = 255; bump >= 0; bump--) {
     input[bumpOffset] = bump;
-    const candidate = sha256(input);
+    let candidate: Uint8Array;
+    try { candidate = sha256(input); } catch { return fail('INVALID_INPUT'); }
     if (!isOnCurve(candidate)) {
       const out: Record<string, unknown> = {};
       defineOwnData(out, 'address', encodeBase58(candidate));

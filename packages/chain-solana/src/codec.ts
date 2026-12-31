@@ -2,6 +2,7 @@
 import type { CoreErrorCode } from '../../schemas/index.ts';
 
 const objectCreate = Object.create;
+const objectDefineProperty = Object.defineProperty;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const objectGetPrototypeOf = Object.getPrototypeOf;
 const objectHasOwn = Object.hasOwn;
@@ -22,6 +23,8 @@ const typedArrayTagGet = objectGetOwnPropertyDescriptor(typedArrayProto, Symbol.
 const sampleBacking = reflectApply(typedArrayBackingGet, new NativeUint8Array(0), []) as object;
 const arrayBackingProto = objectGetPrototypeOf(sampleBacking) as object;
 const backingByteLengthGet = objectGetOwnPropertyDescriptor(arrayBackingProto, 'byteLength')!.get!;
+const backingDetachedGet = objectGetOwnPropertyDescriptor(arrayBackingProto, 'detached')?.get;
+const backingResizableGet = objectGetOwnPropertyDescriptor(arrayBackingProto, 'resizable')?.get;
 const stringCharCodeAt = String.prototype.charCodeAt;
 const weakMapGet = WeakMap.prototype.get;
 const weakMapSet = WeakMap.prototype.set;
@@ -31,6 +34,7 @@ const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const BASE64_RE = /^[A-Za-z0-9+/]*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const HEX_DIGITS = '0123456789abcdef';
 const U64_MAX_STR = '18446744073709551615';
+const MAX_READ_UINT_WIDTH = 64;
 export const U64_MAX = (1n << 64n) - 1n;
 
 function charCode(text: string, index: number): number {
@@ -43,8 +47,10 @@ function bytesLength(value: unknown): number {
     if (reflectApply(typedArrayTagGet, value, []) !== 'Uint8Array') return -1;
     const backing = reflectApply(typedArrayBackingGet, value, []) as unknown;
     if (typeof backing !== 'object' || backing === null) return -1;
-    // Invokes the native non-shared backing byteLength slot check, rejecting shared memory even if re-prototyped.
+    // Invokes the native non-shared backing slot check; also rejects detached or resizable memory.
     reflectApply(backingByteLengthGet, backing, []);
+    if (backingDetachedGet && reflectApply(backingDetachedGet, backing, []) === true) return -1;
+    if (backingResizableGet && reflectApply(backingResizableGet, backing, []) === true) return -1;
     return reflectApply(typedArrayByteLengthGet, value, []) as number;
   } catch {
     return -1;
@@ -80,12 +86,24 @@ function lowerHexNibble(code: number): number {
 
 /** Internal fixed-code failure. Its message never carries input or provider detail. */
 export class SolanaFailure extends Error {
-  readonly code: CoreErrorCode;
+  declare readonly code: CoreErrorCode;
   constructor(code: CoreErrorCode) {
     super('Solana read failed.');
-    this.name = 'SolanaFailure';
-    this.code = code;
-    reflectApply(weakMapSet, FAILURE_CODES, [this, code]);
+    const nameDesc = objectCreate(null) as PropertyDescriptor;
+    nameDesc.value = 'SolanaFailure';
+    nameDesc.writable = true;
+    nameDesc.enumerable = false;
+    nameDesc.configurable = false;
+    objectDefineProperty(this, 'name', nameDesc);
+    const codeDesc = objectCreate(null) as PropertyDescriptor;
+    codeDesc.value = code;
+    codeDesc.writable = false;
+    codeDesc.enumerable = true;
+    codeDesc.configurable = false;
+    objectDefineProperty(this, 'code', codeDesc);
+    if (typeof code === 'string' && code.length > 0) {
+      reflectApply(weakMapSet, FAILURE_CODES, [this, code]);
+    }
   }
 }
 export const fail = (code: CoreErrorCode = 'INTEGRITY_FAILURE'): never => { throw new SolanaFailure(code); };
@@ -93,8 +111,8 @@ export const fail = (code: CoreErrorCode = 'INTEGRITY_FAILURE'): never => { thro
 export function failureCode(error: unknown, fallback: CoreErrorCode): CoreErrorCode {
   if (typeof error !== 'object' || error === null) return fallback;
   try {
-    const code = reflectApply(weakMapGet, FAILURE_CODES, [error]) as CoreErrorCode | undefined;
-    return code ?? fallback;
+    const code = reflectApply(weakMapGet, FAILURE_CODES, [error]) as unknown;
+    return typeof code === 'string' && code.length > 0 ? (code as CoreErrorCode) : fallback;
   } catch {
     return fallback;
   }
@@ -208,7 +226,10 @@ export function fromHex32(input: unknown, code: CoreErrorCode = 'INVALID_INPUT')
 export function readUintLE(bytes: Uint8Array, offset: number, width: number): bigint {
   const len = assertBytes(bytes, 'INTEGRITY_FAILURE');
   if (typeof offset !== 'number' || !numberIsSafeInteger(offset) || offset < 0) return fail();
-  if (typeof width !== 'number' || !numberIsSafeInteger(width) || width < 1 || offset + width > len) return fail();
+  if (typeof width !== 'number' || !numberIsSafeInteger(width) || width < 1 || width > MAX_READ_UINT_WIDTH ||
+      offset + width > len) {
+    return fail();
+  }
   let value = 0n;
   for (let index = width - 1; index >= 0; index--) value = (value << 8n) | NativeBigInt(bytes[offset + index]!);
   return value;
@@ -248,18 +269,28 @@ export function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
     if (!desc || desc.enumerable !== true || !objectHasOwn(desc, 'value')) return fail('INVALID_INPUT');
     const part = desc.value;
     const partLen = assertBytes(part, 'INVALID_INPUT');
-    snap[i] = part as Uint8Array;
-    lens[i] = partLen;
     total += partLen;
     if (!numberIsSafeInteger(total)) return fail('INVALID_INPUT');
+    try {
+      const copy = new NativeUint8Array(partLen);
+      reflectApply(uint8Set, copy, [part as Uint8Array, 0]);
+      snap[i] = copy;
+      lens[i] = partLen;
+    } catch {
+      return fail('INVALID_INPUT');
+    }
   }
-  const out = new NativeUint8Array(total);
-  let offset = 0;
-  for (let i = 0; i < count; i++) {
-    reflectApply(uint8Set, out, [snap[i]!, offset]);
-    offset += lens[i]!;
+  try {
+    const out = new NativeUint8Array(total);
+    let offset = 0;
+    for (let i = 0; i < count; i++) {
+      reflectApply(uint8Set, out, [snap[i]!, offset]);
+      offset += lens[i]!;
+    }
+    return out;
+  } catch {
+    return fail('INVALID_INPUT');
   }
-  return out;
 }
 export function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
   const lenA = bytesLength(a);
