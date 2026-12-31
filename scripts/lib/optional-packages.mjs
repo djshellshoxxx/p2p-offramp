@@ -1,37 +1,130 @@
 import { posix } from 'node:path';
 
+const objectFreeze = Object.freeze;
+const reflectApply = Reflect.apply;
+const stringCharCodeAt = String.prototype.charCodeAt;
+const stringSlice = String.prototype.slice;
+const stringFromCharCode = String.fromCharCode;
+const nativeDecodeURIComponent = decodeURIComponent;
+const posixNormalize = posix.normalize;
+
 /** Accepted optional reference packages stay outside every core application build (D7). */
-export const OPTIONAL_PACKAGE_NAMES = Object.freeze([
+export const OPTIONAL_PACKAGE_NAMES = objectFreeze([
   'proof-inputs', 'liquidity', 'courier', 'arbitration', 'privacy-policy',
   'privacy-controls', 'stealth', 'proof-jobs', 'meetup',
 ]);
 
-// Match a complete package name at any depth across normalized, decoded, and raw forms so
-// nested, traversed, encoded, backslash, query/hash, or case-variant paths cannot acquire a core profile exception.
-const optionalPackagePath = new RegExp(`(?:^|/)packages/(?:${OPTIONAL_PACKAGE_NAMES.join('|')})(?:/|$)`, 'i');
+const OPTIONAL_NAMES_LOWER = objectFreeze([
+  'proof-inputs', 'liquidity', 'courier', 'arbitration', 'privacy-policy',
+  'privacy-controls', 'stealth', 'proof-jobs', 'meetup',
+]);
 
-function decodePercentIterations(value) {
-  let current = value;
-  for (let i = 0; i < 8; i++) {
-    let next;
-    try {
-      next = decodeURIComponent(current);
-    } catch {
-      next = current.replace(/%[0-9a-fA-F]{2}/g, hex => String.fromCharCode(Number.parseInt(hex.slice(1), 16)));
-    }
-    if (next === current) break;
-    current = next;
+const MAX_PERCENT_DECODE_ITERATIONS = 16;
+
+function hexNibble(code) {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 97 && code <= 102) return code - 87;
+  if (code >= 65 && code <= 70) return code - 55;
+  return -1;
+}
+
+function stripControlAndNormalizeSlashes(value) {
+  let out = '';
+  for (let i = 0; i < value.length; i++) {
+    const c = reflectApply(stringCharCodeAt, value, [i]);
+    if (c <= 0x1f || c === 0x7f) continue;
+    out += c === 92 ? '/' : stringFromCharCode(c);
   }
-  return current;
+  return out;
+}
+
+function stripQueryAndHash(value) {
+  for (let i = 0; i < value.length; i++) {
+    const c = reflectApply(stringCharCodeAt, value, [i]);
+    if (c === 63 || c === 35) return reflectApply(stringSlice, value, [0, i]);
+  }
+  return value;
+}
+
+function decodePercentFallback(value) {
+  let out = '';
+  for (let i = 0; i < value.length; i++) {
+    const c = reflectApply(stringCharCodeAt, value, [i]);
+    if (c === 37 && i + 2 < value.length) {
+      const hi = hexNibble(reflectApply(stringCharCodeAt, value, [i + 1]));
+      const lo = hexNibble(reflectApply(stringCharCodeAt, value, [i + 2]));
+      if (hi >= 0 && lo >= 0) {
+        out += stringFromCharCode((hi << 4) | lo);
+        i += 2;
+        continue;
+      }
+    }
+    out += stringFromCharCode(c);
+  }
+  return out;
+}
+
+function decodePercentOnce(value) {
+  try {
+    return nativeDecodeURIComponent(value);
+  } catch {
+    return decodePercentFallback(value);
+  }
+}
+
+function toAsciiLower(value) {
+  let out = '';
+  for (let i = 0; i < value.length; i++) {
+    const c = reflectApply(stringCharCodeAt, value, [i]);
+    out += (c >= 65 && c <= 90) ? stringFromCharCode(c + 32) : stringFromCharCode(c);
+  }
+  return out;
+}
+
+function isOptionalName(segment) {
+  for (let i = 0; i < OPTIONAL_NAMES_LOWER.length; i++) {
+    if (OPTIONAL_NAMES_LOWER[i] === segment) return true;
+  }
+  return false;
+}
+
+// Match (?:^|/)packages/(?:<optional>)(?:/|$) case-insensitively without RegExp.prototype.test.
+function matchesOptionalSegment(value) {
+  const lower = toAsciiLower(value);
+  const len = lower.length;
+  let prevWasPackages = false;
+  let segStart = 0;
+  for (let i = 0; i <= len; i++) {
+    if (i === len || reflectApply(stringCharCodeAt, lower, [i]) === 47) {
+      const seg = reflectApply(stringSlice, lower, [segStart, i]);
+      if (prevWasPackages && isOptionalName(seg)) return true;
+      prevWasPackages = seg === 'packages';
+      segStart = i + 1;
+    }
+  }
+  return false;
+}
+
+function checkCandidateForms(cleaned) {
+  if (matchesOptionalSegment(cleaned)) return true;
+  if (matchesOptionalSegment(posixNormalize(cleaned))) return true;
+  const base = stripQueryAndHash(cleaned);
+  if (base !== cleaned) {
+    if (matchesOptionalSegment(base)) return true;
+    if (matchesOptionalSegment(posixNormalize(base))) return true;
+  }
+  return false;
 }
 
 export function isOptionalPackagePath(path) {
   if (typeof path !== 'string' || path.length === 0) return false;
-  const cleaned = decodePercentIterations(path.replace(/[\u0000-\u001f\u007f]/g, ''))
-    .replace(/[\u0000-\u001f\u007f]/g, '')
-    .replaceAll('\\', '/');
-  if (optionalPackagePath.test(cleaned)) return true;
-  const base = cleaned.split(/[?#]/)[0];
-  if (optionalPackagePath.test(base)) return true;
-  return optionalPackagePath.test(posix.normalize(base));
+  let current = stripControlAndNormalizeSlashes(path);
+  if (checkCandidateForms(current)) return true;
+  for (let i = 0; i < MAX_PERCENT_DECODE_ITERATIONS; i++) {
+    const next = stripControlAndNormalizeSlashes(decodePercentOnce(current));
+    if (next === current) break;
+    current = next;
+    if (checkCandidateForms(current)) return true;
+  }
+  return false;
 }
