@@ -25,6 +25,7 @@ const numberIsSafeInteger = Number.isSafeInteger;
 const reflectApply = Reflect.apply;
 const reflectDeleteProperty = Reflect.deleteProperty;
 const scheduleMicrotask = queueMicrotask;
+const symSpecies = Symbol.species;
 const mapGet = Map.prototype.get;
 const mapSet = Map.prototype.set;
 const mapSizeGet = Object.getOwnPropertyDescriptor(Map.prototype, 'size')!.get!;
@@ -141,45 +142,55 @@ function safeResolve<T>(resolve: (v: T) => void, reject: (reason?: unknown) => v
   resolve(value as T);
 }
 
-function resolvesConstructorToUndefined(candidate: object): boolean {
+/**
+ * Descriptor-only check proving that `SpeciesConstructor(candidate, %Promise%)` cannot invoke
+ * any accessor (`constructor` or `[Symbol.species]`), throw on non-object `constructor`, or
+ * dispatch to a foreign constructor. Returns `true` only when `constructor` is absent/data-`undefined`,
+ * or an object whose `[Symbol.species]` resolves to absent or data `undefined`/`null`/`NativePromise`.
+ */
+function isSpeciesSafeData(candidate: object): boolean {
   let cursor: object | null = candidate;
   let depth = 0;
+  let ctorDesc: PropertyDescriptor | undefined;
   while (cursor !== null && depth++ < 32) {
-    let desc: PropertyDescriptor | undefined;
     try {
-      desc = objGetOwnPropDesc(cursor, 'constructor');
+      ctorDesc = objGetOwnPropDesc(cursor, 'constructor');
     } catch {
       return false;
     }
-    if (desc !== undefined) {
-      return objHasOwn(desc, 'value') && desc.value === undefined;
-    }
+    if (ctorDesc !== undefined) break;
     try {
       cursor = objGetPrototypeOf(cursor);
     } catch {
       return false;
     }
   }
-  return cursor === null;
-}
+  if (ctorDesc === undefined) return cursor === null;
+  if (!objHasOwn(ctorDesc, 'value')) return false;
+  const ctor = ctorDesc.value;
+  if (ctor === undefined) return true;
+  if ((typeof ctor !== 'object' && typeof ctor !== 'function') || ctor === null) return false;
 
-function hasPrototypeInChain(candidate: object, targetProto: object): boolean {
-  let cursor: object | null;
-  try {
-    cursor = objGetPrototypeOf(candidate);
-  } catch {
-    return true;
-  }
-  let depth = 0;
-  while (cursor !== null && depth++ < 32) {
-    if (cursor === targetProto) return true;
+  let speciesCursor: object | null = ctor;
+  let speciesDepth = 0;
+  let speciesDesc: PropertyDescriptor | undefined;
+  while (speciesCursor !== null && speciesDepth++ < 32) {
     try {
-      cursor = objGetPrototypeOf(cursor);
+      speciesDesc = objGetOwnPropDesc(speciesCursor, symSpecies);
     } catch {
-      return true;
+      return false;
+    }
+    if (speciesDesc !== undefined) break;
+    try {
+      speciesCursor = objGetPrototypeOf(speciesCursor);
+    } catch {
+      return false;
     }
   }
-  return cursor !== null;
+  if (speciesDesc === undefined) return speciesCursor === null;
+  if (!objHasOwn(speciesDesc, 'value')) return false;
+  const species = speciesDesc.value;
+  return species === undefined || species === null || species === NativePromise;
 }
 
 function cloneDescriptorToNullProto(desc: PropertyDescriptor): PropertyDescriptor {
@@ -201,7 +212,7 @@ function cloneDescriptorToNullProto(desc: PropertyDescriptor): PropertyDescripto
  * `Promise.prototype.then`, `Promise.prototype.constructor`, or `Promise[Symbol.species]`.
  * Returns `'adopted'` if `candidate` was a genuine native Promise and handlers were attached,
  * `'not-promise'` if `candidate` is not a native Promise, or `'unadoptable'` if it is a
- * non-patchable Promise whose `constructor` prevents safely bypassing `SpeciesConstructor`.
+ * non-patchable object whose `constructor`/`[Symbol.species]` chain is not descriptor-safe.
  */
 function tryAdoptNativePromise(
   candidate: object,
@@ -211,7 +222,6 @@ function tryAdoptNativePromise(
   let hadOwnCtor = false;
   let origCtorDesc: PropertyDescriptor | undefined;
   let patchedCtor = false;
-  let safeWithoutPatch = false;
   try {
     hadOwnCtor = objHasOwn(candidate, 'constructor');
     origCtorDesc = hadOwnCtor ? objGetOwnPropDesc(candidate, 'constructor') : undefined;
@@ -221,23 +231,17 @@ function tryAdoptNativePromise(
     if (canPatch) {
       objDefineProperty(candidate, 'constructor', makeDescriptor(undefined, false, true, true));
       patchedCtor = true;
-    } else {
-      safeWithoutPatch = resolvesConstructorToUndefined(candidate);
-      if (!safeWithoutPatch && hasPrototypeInChain(candidate, NativePromise.prototype)) {
-        return 'unadoptable';
-      }
+    } else if (!isSpeciesSafeData(candidate)) {
+      return 'unadoptable';
     }
-    // Own `constructor: undefined` makes ECMA-262 SpeciesConstructor return %Promise% directly
-    // without touching Promise.prototype.constructor or Promise[Symbol.species].
+    // Own `constructor: undefined` (or verified species-safe data) makes ECMA-262
+    // SpeciesConstructor return %Promise% directly without invoking accessors or foreign ctors.
     reflectApply(promiseThen, candidate, [onFulfilled, onRejected]);
     return 'adopted';
   } catch {
-    // If `constructor` resolved to undefined (patched or innate), the only TypeError from
-    // promiseThen is the Promise internal-slot brand check (not a native Promise).
-    if (patchedCtor || safeWithoutPatch) return 'not-promise';
-    // Non-Promise non-extensible objects (e.g. Object.freeze({ a: 1 })) fail the brand check
-    // before SpeciesConstructor runs.
-    return hasPrototypeInChain(candidate, NativePromise.prototype) ? 'unadoptable' : 'not-promise';
+    // Because SpeciesConstructor was either bypassed via `constructor: undefined` or proven
+    // descriptor-safe before calling promiseThen, any thrown TypeError is the Promise brand check.
+    return 'not-promise';
   } finally {
     if (patchedCtor) {
       try {

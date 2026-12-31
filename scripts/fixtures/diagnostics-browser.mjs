@@ -22,6 +22,7 @@ const NativeError = Error;
 
 let activeRevoke = null;
 let activeUnmount = null;
+let mountEpoch = 0;
 
 function isPlainObject(value) {
   if (typeof value !== 'object' || value === null) return false;
@@ -72,6 +73,19 @@ function copyStrictByteArray(values, maxLength) {
   }
 }
 
+function revokeAndUnmountActive() {
+  if (activeRevoke) {
+    const priorRevoke = activeRevoke;
+    activeRevoke = null;
+    try { priorRevoke(); } catch { /* Best-effort prior revoke. */ }
+  }
+  if (activeUnmount) {
+    const priorUnmount = activeUnmount;
+    activeUnmount = null;
+    try { priorUnmount(); } catch { /* Best-effort prior unmount. */ }
+  }
+}
+
 export async function mountDiagnosticsFixture(corpus) {
   if (!isPlainObject(corpus)) {
     throw new NativeError('DIAGNOSTICS_FIXTURE_INVALID');
@@ -81,24 +95,34 @@ export async function mountDiagnosticsFixture(corpus) {
   const keySlot = readOwnEnumerableData(corpus, 'key');
   const channelSlot = readOwnEnumerableData(corpus, 'channel');
   const rawAssetsSlot = readOwnEnumerableData(corpus, 'assets');
-  if (
-    !rawBytesSlot.ok ||
-    !envelopeSlot.ok || !isPlainObject(envelopeSlot.value) ||
-    !keySlot.ok || !isPlainObject(keySlot.value) ||
-    !channelSlot.ok || typeof channelSlot.value !== 'string' || channelSlot.value.length === 0 ||
-    !rawAssetsSlot.ok || !arrayIsArray(rawAssetsSlot.value)
-  ) {
-    throw new NativeError('DIAGNOSTICS_FIXTURE_INVALID');
-  }
-  const rawAssets = rawAssetsSlot.value;
-  const assetLenDesc = objGetOwnPropDesc(rawAssets, 'length');
-  if (!assetLenDesc || !objHasOwn(assetLenDesc, 'value') || typeof assetLenDesc.value !== 'number' ||
-      !isSafeInteger(assetLenDesc.value) || assetLenDesc.value < 0 || assetLenDesc.value > MAX_CORPUS_ASSETS) {
+  let rawAssets;
+  let assetLen;
+  try {
+    if (
+      !rawBytesSlot.ok ||
+      !envelopeSlot.ok || !isPlainObject(envelopeSlot.value) ||
+      !keySlot.ok || !isPlainObject(keySlot.value) ||
+      !channelSlot.ok || typeof channelSlot.value !== 'string' || channelSlot.value.length === 0 ||
+      !rawAssetsSlot.ok || !arrayIsArray(rawAssetsSlot.value)
+    ) {
+      throw new NativeError('DIAGNOSTICS_FIXTURE_INVALID');
+    }
+    rawAssets = rawAssetsSlot.value;
+    const assetLenDesc = objGetOwnPropDesc(rawAssets, 'length');
+    if (
+      !assetLenDesc || !objHasOwn(assetLenDesc, 'value') || typeof assetLenDesc.value !== 'number' ||
+      !isSafeInteger(assetLenDesc.value) || assetLenDesc.value < 0 || assetLenDesc.value > MAX_CORPUS_ASSETS
+    ) {
+      throw new NativeError('DIAGNOSTICS_FIXTURE_INVALID');
+    }
+    assetLen = assetLenDesc.value;
+  } catch (error) {
+    if (error instanceof NativeError && error.message === 'DIAGNOSTICS_FIXTURE_INVALID') throw error;
     throw new NativeError('DIAGNOSTICS_FIXTURE_INVALID');
   }
   const manifestBytes = copyStrictByteArray(rawBytesSlot.value, MAX_CORPUS_BYTES);
   const assets = [];
-  for (let i = 0; i < assetLenDesc.value; i++) {
+  for (let i = 0; i < assetLen; i++) {
     const assetSlot = readOwnEnumerableData(rawAssets, String(i));
     if (!assetSlot.ok || !isPlainObject(assetSlot.value)) {
       throw new NativeError('DIAGNOSTICS_FIXTURE_INVALID');
@@ -115,27 +139,31 @@ export async function mountDiagnosticsFixture(corpus) {
     throw new NativeError('DIAGNOSTICS_FIXTURE_ROOT_MISSING');
   }
 
-  // Revoke and unmount any prior fixture mount before establishing a new one.
-  if (activeRevoke) {
-    try { activeRevoke(); } catch { /* Best-effort prior revoke. */ }
-    activeRevoke = null;
-  }
-  if (activeUnmount) {
-    try { activeUnmount(); } catch { /* Best-effort prior unmount. */ }
-    activeUnmount = null;
-  }
+  const epoch = ++mountEpoch;
+  revokeAndUnmountActive();
 
   let current = true;
-  const proof = await verifyRelease(manifestBytes, envelopeSlot.value, [keySlot.value], 0, {
-    channel: channelSlot.value,
-    nowSeconds: () => 1500,
-    isCurrent: () => current,
-    assets,
-  });
+  let proof;
+  try {
+    proof = await verifyRelease(manifestBytes, envelopeSlot.value, [keySlot.value], 0, {
+      channel: channelSlot.value,
+      nowSeconds: () => 1500,
+      isCurrent: () => current,
+      assets,
+    });
+  } catch (error) {
+    current = false;
+    throw error;
+  }
+  if (epoch !== mountEpoch) {
+    current = false;
+    throw new NativeError('DIAGNOSTICS_FIXTURE_SUPERSEDED');
+  }
   if (!proof.ok) {
     current = false;
     throw new NativeError('DIAGNOSTICS_FIXTURE_PROOF_REFUSED');
   }
+  revokeAndUnmountActive();
   const storage = objFreeze({
     read: () => localStorage.getItem('fixture-diagnostics'),
     write: value => localStorage.setItem('fixture-diagnostics', value),

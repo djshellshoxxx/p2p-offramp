@@ -27,7 +27,7 @@ const objHasOwn = Object.hasOwn;
 const arrayIsArray = Array.isArray;
 const isSafeInteger = Number.isSafeInteger;
 const reflectApply = Reflect.apply;
-const regexTest = RegExp.prototype.test;
+const regexExec = RegExp.prototype.exec;
 const NativeURL = URL;
 const NativeError = Error;
 function readOwnData(obj: unknown, key: string): unknown {
@@ -206,7 +206,7 @@ function validateCorpus(raw: unknown): PublicReleaseCorpus {
   check(
     typeof key === 'object' && key !== null && !arrayIsArray(key) &&
     typeof keyId === 'string' && keyId.length > 0 &&
-    typeof cid === 'string' && reflectApply(regexTest, SAFE_CID_LABEL, [cid]) &&
+    typeof cid === 'string' && reflectApply(regexExec, SAFE_CID_LABEL, [cid]) !== null &&
     typeof sequence === 'number' && isSafeInteger(sequence) && sequence >= 1 &&
     arrayIsArray(locator) &&
     arrayIsArray(locatorEnvelope) &&
@@ -221,7 +221,7 @@ function validateCorpus(raw: unknown): PublicReleaseCorpus {
     check(
       typeof asset === 'object' && asset !== null && !arrayIsArray(asset) &&
       typeof path === 'string' && path.length > 0 && !path.startsWith('/') &&
-      !path.includes('..') && !reflectApply(regexTest, UNSAFE_URL_CHARS, [path]) &&
+      !path.includes('..') && reflectApply(regexExec, UNSAFE_URL_CHARS, [path]) === null &&
       arrayIsArray(readOwnData(asset, 'bytes')),
       'CORPUS',
     );
@@ -388,7 +388,7 @@ function validateSameOriginWorkerUrl(workerUrl: unknown): string {
     typeof workerUrl === 'string' &&
     workerUrl.length > 0 &&
     workerUrl.length <= 2048 &&
-    !reflectApply(regexTest, UNSAFE_URL_CHARS, [workerUrl]),
+    reflectApply(regexExec, UNSAFE_URL_CHARS, [workerUrl]) === null,
     'SAME_ORIGIN_WORKER',
   );
   let parsed: URL;

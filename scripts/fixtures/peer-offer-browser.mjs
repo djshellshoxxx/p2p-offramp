@@ -23,7 +23,6 @@ const objFreeze = Object.freeze;
 const arrayIsArray = Array.isArray;
 const reflectOwnKeys = Reflect.ownKeys;
 const reflectApply = Reflect.apply;
-const regexTest = RegExp.prototype.test;
 const regexExec = RegExp.prototype.exec;
 
 const RESERVED_FIELDS = (() => {
@@ -39,7 +38,7 @@ export function assertLoopbackRelayUrl(relayUrl) {
     typeof relayUrl !== 'string' ||
     relayUrl.length === 0 ||
     relayUrl.length > 256 ||
-    reflectApply(regexTest, UNSAFE_URL_CHARS, [relayUrl])
+    reflectApply(regexExec, UNSAFE_URL_CHARS, [relayUrl]) !== null
   ) {
     throw new NativeError('LOOPBACK_RELAY_URL_INVALID');
   }
@@ -48,7 +47,7 @@ export function assertLoopbackRelayUrl(relayUrl) {
     throw new NativeError('LOOPBACK_RELAY_URL_INVALID');
   }
   const portNum = NativeNumber(match[2]);
-  if (!isSafeInteger(portNum) || portNum < 1 || portNum > 65535) {
+  if (!isSafeInteger(portNum) || portNum < 1 || portNum > 65535 || portNum === 80) {
     throw new NativeError('LOOPBACK_RELAY_URL_INVALID');
   }
   let parsed;
@@ -58,7 +57,7 @@ export function assertLoopbackRelayUrl(relayUrl) {
     throw new NativeError('LOOPBACK_RELAY_URL_INVALID');
   }
   const host = parsed.hostname;
-  const expectedPort = portNum === 80 ? '' : NativeString(portNum);
+  const expectedPort = NativeString(portNum);
   if (
     parsed.protocol !== 'ws:' ||
     (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]') ||
@@ -163,7 +162,7 @@ export async function publishOffer(fields, relayUrl) {
 }
 
 export async function subscribeToOrder(orderId, relayUrl) {
-  if (typeof orderId !== 'string' || !reflectApply(regexTest, HEX64_PATTERN, [orderId])) {
+  if (typeof orderId !== 'string' || reflectApply(regexExec, HEX64_PATTERN, [orderId]) === null) {
     throw new NativeError('PEER_OFFER_ORDER_ID_INVALID');
   }
   const safeUrl = assertLoopbackRelayUrl(relayUrl);

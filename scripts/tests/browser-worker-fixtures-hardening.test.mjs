@@ -152,6 +152,32 @@ test('update-attempts: AttemptLedger is immune to Object/Function/Map/Promise/Sp
       })());
       const id7 = ledger.start(() => rejectingThenable);
 
+      // 8. Round 2 M-1 (p1): frozen native Promise with replaced prototype exposing evil constructor/species getter
+      const evilProto = realCreate(null);
+      realDefineProp(evilProto, 'constructor', descAcc(function () {
+        hits.push('EVIL_PROTO_CTOR_GET');
+        return { [Symbol.species]() { hits.push('EVIL_SPECIES_CALLED'); } };
+      }));
+      const p1 = new realPromise((res) => res('p1-secret'));
+      Object.setPrototypeOf(p1, evilProto);
+      realFreeze(p1);
+      const id8 = ledger.start(() => p1);
+
+      // 9. Round 2 M-1 (p2): null-prototype Promise with non-configurable constructor throwing on [Symbol.species]
+      const throwingSpeciesCtor = realCreate(null);
+      realDefineProp(throwingSpeciesCtor, Symbol.species, descAcc(function () {
+        hits.push('THROWING_SPECIES');
+        throw new realError('species-boom');
+      }));
+      const p2 = new realPromise((res) => res('p2-val'));
+      Object.setPrototypeOf(p2, null);
+      realDefineProp(p2, 'constructor', (() => {
+        const d = realCreate(null);
+        d.value = throwingSpeciesCtor; d.enumerable = false; d.writable = false; d.configurable = false;
+        return d;
+      })());
+      const id9 = ledger.start(() => p2);
+
       const waitOne = (p, cb) => {
         realApply(realPromiseThen, p, [
           (v) => cb({ ok: true, value: v }),
@@ -160,7 +186,7 @@ test('update-attempts: AttemptLedger is immune to Object/Function/Map/Promise/Sp
       };
 
       const results = {};
-      const ids = [id1, id2, id3, id4, id5, id6, id7];
+      const ids = [id1, id2, id3, id4, id5, id6, id7, id8, id9];
       let remaining = ids.length;
       for (let i = 0; i < ids.length; i++) {
         const id = ids[i];
@@ -199,6 +225,10 @@ test('update-attempts: AttemptLedger is immune to Object/Function/Map/Promise/Sp
               out.s6State = own(ledger.read(id6), 'state');
               out.r7Ok = results[id7].ok;
               out.s7State = own(ledger.read(id7), 'state');
+              out.r8Ok = results[id8].ok;
+              out.s8State = own(ledger.read(id8), 'state');
+              out.r9Ok = results[id9].ok;
+              out.s9State = own(ledger.read(id9), 'state');
               out.badFnThrew = badFnThrew;
               out.badIdThrew = badIdThrew;
               out.negZeroThrew = negZeroThrew;
@@ -236,6 +266,10 @@ test('update-attempts: AttemptLedger is immune to Object/Function/Map/Promise/Sp
   assert.equal(r.s6State, 'failed');
   assert.equal(r.r7Ok, false);
   assert.equal(r.s7State, 'failed');
+  assert.equal(r.r8Ok, false);
+  assert.equal(r.s8State, 'failed');
+  assert.equal(r.r9Ok, false);
+  assert.equal(r.s9State, 'failed');
   assert.equal(r.badFnThrew, true);
   assert.equal(r.badIdThrew, true);
   assert.equal(r.negZeroThrew, true);
@@ -258,10 +292,15 @@ test('peer-offer-browser: validates canonical loopback relayUrl, orderId, and fi
   const mod = await import(pathToFileURL(PEER_OFFER_PATH).href);
   assert.equal(typeof mod.assertLoopbackRelayUrl, 'function');
 
-  assert.equal(mod.assertLoopbackRelayUrl('ws://127.0.0.1:8080'), 'ws://127.0.0.1:8080/');
-  assert.equal(mod.assertLoopbackRelayUrl('ws://localhost:8080/'), 'ws://localhost:8080/');
-  assert.equal(mod.assertLoopbackRelayUrl('ws://[::1]:8080'), 'ws://[::1]:8080/');
-  assert.equal(mod.assertLoopbackRelayUrl('ws://127.0.0.1:80'), 'ws://127.0.0.1/');
+  for (const [input, expected] of [
+    ['ws://127.0.0.1:8080', 'ws://127.0.0.1:8080/'],
+    ['ws://localhost:8080/', 'ws://localhost:8080/'],
+    ['ws://[::1]:8080', 'ws://[::1]:8080/'],
+  ]) {
+    const normalized = mod.assertLoopbackRelayUrl(input);
+    assert.equal(normalized, expected);
+    assert.equal(mod.assertLoopbackRelayUrl(normalized), expected);
+  }
 
   for (const bad of [
     '',
@@ -277,6 +316,8 @@ test('peer-offer-browser: validates canonical loopback relayUrl, orderId, and fi
     'ws://127.0.0.1:8080\\@evil.example',
     'ws://127.0.0.1:8080 ',
     'ws://127.0.0.1:0',
+    'ws://127.0.0.1:80',
+    'ws://localhost:80/',
     'ws://127.0.0.1:65536',
     'ws://0177.0.0.1:8080',
     'ws://2130706433:8080',
@@ -318,7 +359,7 @@ test('peer-offer-browser: validates canonical loopback relayUrl, orderId, and fi
   await assert.rejects(() => mod.subscribeToOrder('a'.repeat(64), 'wss://evil.example'), /LOOPBACK_RELAY_URL_INVALID/);
 });
 
-test('peer-offer-browser: disposes broker when createRelayPool throws, closes peer when createOrderBook throws, and resists Set.prototype.has poisoning', async () => {
+test('peer-offer-browser: disposes broker when createRelayPool throws, closes peer when createOrderBook throws, and resists Set.prototype.has and RegExp.prototype.exec poisoning', async () => {
   const code = await bundleCjs(PEER_OFFER_PATH, [
     /packages\/relay\/index\.ts$/,
     /packages\/nostr-crypto\/index\.ts$/,
@@ -370,6 +411,7 @@ test('peer-offer-browser: disposes broker when createRelayPool throws, closes pe
         throw new Error('unexpected require: ' + id);
       }, mod, mod.exports);
       Set.prototype.has = () => true;
+      RegExp.prototype.exec = () => ['matched'];
       return mod.exports;
     })`,
     ctx,
@@ -380,8 +422,9 @@ test('peer-offer-browser: disposes broker when createRelayPool throws, closes pe
     onPoolClose: () => { poolClosed++; },
   });
 
-  // Set.prototype.has poisoning cannot bypass loopback check
+  // Set.prototype.has and RegExp.prototype.exec poisoning cannot bypass loopback or orderId validation (Round 2 L-1)
   assert.throws(() => mod.assertLoopbackRelayUrl('ws://evil.example:8080'), /LOOPBACK_RELAY_URL_INVALID/);
+  await assert.rejects(() => mod.subscribeToOrder('NOT-HEX-AT-ALL', 'wss://evil.example'), /PEER_OFFER_ORDER_ID_INVALID/);
 
   // openPeer disposes broker if createRelayPool throws
   throwOnPool = true;
@@ -417,6 +460,8 @@ test('diagnostics-browser: strictly validates bytes/corpus without iterator trap
   let unmounts = 0;
   let rootElement = null;
   let recordOk = true;
+  let verifyBehavior = 'ok';
+  const pendingVerifies = [];
   const capturedIsCurrent = [];
   const winObj = {};
 
@@ -451,8 +496,7 @@ test('diagnostics-browser: strictly validates bytes/corpus without iterator trap
         if (id.includes('packages/security/index.ts')) {
           return {
             verifyRelease: async (_bytes, _env, _keys, _floor, opts) => {
-              hooks.onVerify(opts.isCurrent);
-              return { ok: true, value: { release: true } };
+              return hooks.onVerify(opts.isCurrent);
             },
           };
         }
@@ -475,7 +519,15 @@ test('diagnostics-browser: strictly validates bytes/corpus without iterator trap
     })`,
     ctx,
   )(code, {
-    onVerify: (isCurrentFn) => { verifyCalls++; capturedIsCurrent.push(isCurrentFn); },
+    onVerify: (isCurrentFn) => {
+      verifyCalls++;
+      capturedIsCurrent.push(isCurrentFn);
+      if (verifyBehavior === 'throw') return Promise.reject(new Error('VERIFY_THREW'));
+      if (verifyBehavior === 'defer') {
+        return new Promise((resolve) => pendingVerifies.push(() => resolve({ ok: true, value: { release: true } })));
+      }
+      return Promise.resolve({ ok: true, value: { release: true } });
+    },
     onUnmount: () => { unmounts++; },
     isRecordOk: () => recordOk,
   });
@@ -495,11 +547,13 @@ test('diagnostics-browser: strictly validates bytes/corpus without iterator trap
         assets: { value: [], enumerable: true },
       });
       const throwingProxy = new Proxy({}, { getOwnPropertyDescriptor() { throw new Error('trap'); } });
+      const throwingAssetsProxy = new Proxy([], { getOwnPropertyDescriptor() { throw new Error('RAW_PROXY_LEAK'); } });
       return [
         null,
         {},
         nonEnumCorpus,
         throwingProxy,
+        { bytes: [1, 2], envelope: {}, key: {}, channel: 'test', assets: throwingAssetsProxy },
         { bytes: [-1], envelope: {}, key: {}, channel: 'test', assets: [] },
         { bytes: [256], envelope: {}, key: {}, channel: 'test', assets: [] },
         { bytes: [1.5], envelope: {}, key: {}, channel: 'test', assets: [] },
@@ -557,6 +611,25 @@ test('diagnostics-browser: strictly validates bytes/corpus without iterator trap
   assert.equal(capturedIsCurrent[1](), false);
   assert.equal(capturedIsCurrent[2](), false);
   assert.equal(storageClears, 1);
+
+  // Throwing verifyRelease sets current = false (Round 2 L-2)
+  recordOk = true;
+  verifyBehavior = 'throw';
+  await assert.rejects(() => mod.mountDiagnosticsFixture(validCorpus), /VERIFY_THREW/);
+  assert.equal(capturedIsCurrent[3](), false);
+
+  // Overlapping concurrent mounts revoke superseded mount cleanly instead of orphaning it (Round 2 L-2)
+  verifyBehavior = 'defer';
+  const overlapA = mod.mountDiagnosticsFixture(validCorpus);
+  const overlapB = mod.mountDiagnosticsFixture(validCorpus);
+  assert.equal(pendingVerifies.length, 2);
+  pendingVerifies[0]();
+  pendingVerifies[1]();
+  await assert.rejects(() => overlapA, /DIAGNOSTICS_FIXTURE_SUPERSEDED/);
+  const resOverlapB = await overlapB;
+  assert.equal(resOverlapB.verifiedFixture, true);
+  assert.equal(capturedIsCurrent[4](), false);
+  assert.equal(capturedIsCurrent[5](), true);
 });
 
 // ---------- 4. scripts/fixtures/recovery-references-browser.mjs ----------
@@ -896,9 +969,13 @@ test('update-runtime-browser: validates input/scenario/workerUrl/corpus before s
       this.url = url;
       this.terminated = false;
       this.listeners = new Map();
+      this.savedListeners = new Map();
       lastWorker = this;
     }
-    addEventListener(type, fn) { this.listeners.set(type, fn); }
+    addEventListener(type, fn) {
+      this.listeners.set(type, fn);
+      this.savedListeners.set(type, fn);
+    }
     removeEventListener(type) { this.listeners.delete(type); }
     postMessage() {}
     terminate() { this.terminated = true; }
@@ -979,6 +1056,7 @@ test('update-runtime-browser: validates input/scenario/workerUrl/corpus before s
             startAppServices: async ({ createWorker }) => {
               const port = createWorker();
               port.addEventListener('error', () => hooks.onPortError());
+              port.addEventListener('messageerror', () => hooks.onPortError());
               if (hooks.mode() === 'fail') {
                 return { ok: false, error: { code: 'INIT_FAIL' } };
               }
@@ -996,6 +1074,8 @@ test('update-runtime-browser: validates input/scenario/workerUrl/corpus before s
         }
         throw new Error('unexpected require: ' + id);
       }, mod, mod.exports);
+      // Poison RegExp.prototype.exec to verify regexExec is captured at load time (Round 2 L-1)
+      RegExp.prototype.exec = () => ['matched'];
       return mod.exports;
     })`,
     ctx,
@@ -1051,6 +1131,13 @@ test('update-runtime-browser: validates input/scenario/workerUrl/corpus before s
   assert.equal(lastWorker.url, 'http://127.0.0.1:4321/w.js');
   assert.equal(lastWorker.terminated, true);
   assert.equal(lastWorker.listeners.size, 0);
+  // Explicitly invoke the saved NativeWorkerPort error/messageerror listeners post-terminate (Round 2 L-4)
+  const savedErrorListener = lastWorker.savedListeners.get('error');
+  const savedMessageErrorListener = lastWorker.savedListeners.get('messageerror');
+  assert.equal(typeof savedErrorListener, 'function');
+  assert.equal(typeof savedMessageErrorListener, 'function');
+  savedErrorListener();
+  savedMessageErrorListener();
   assert.equal(fakeWorkerEventsAfterTerminate, 0);
 
   // encryptedRow classifies missing row as UPDATE_RUNTIME_MISSING_ROW (L-2) and closes DB + terminates worker

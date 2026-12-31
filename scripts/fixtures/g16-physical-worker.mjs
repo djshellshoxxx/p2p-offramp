@@ -72,6 +72,7 @@ self.onmessage = event => {
       let resolve, reject;
       const gate = new Promise((yes, no) => { resolve = yes; reject = no; });
       const native = crypto.subtle.digest('SHA-256', bytes);
+      void native.catch(() => {});
       const call = { bytes, native, gate, resolve, reject, released: false, nonzeroAtCapture: bytes.some(byte => byte !== 0) };
       calls.push(call);
       active++; maximumActive = Math.max(maximumActive, active);
