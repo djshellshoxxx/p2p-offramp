@@ -3,11 +3,21 @@ import { EncryptedVaultService } from '../../packages/storage/index.ts';
 import { encodeIntentPayload } from '../../packages/schemas/index.ts';
 
 const passphrase = 'synthetic private recovery browser fixture passphrase';
-const PROFILE_ID_PATTERN = /^[0-9a-f]{32}$/;
 const objFreeze = Object.freeze;
 const reflectApply = Reflect.apply;
-const regexTest = RegExp.prototype.test;
+const charCodeAt = String.prototype.charCodeAt;
 const NativeError = Error;
+
+function isValidProfileId(profileId) {
+  if (typeof profileId !== 'string' || profileId.length !== 32) return false;
+  for (let i = 0; i < 32; i++) {
+    const c = reflectApply(charCodeAt, profileId, [i]);
+    const isDigit = c >= 48 && c <= 57;
+    const isLowerHex = c >= 97 && c <= 102;
+    if (!isDigit && !isLowerHex) return false;
+  }
+  return true;
+}
 
 export async function seedRecoveryReferences() {
   const vault = new EncryptedVaultService(undefined, crypto, { lifecycle: false });
@@ -53,7 +63,7 @@ export async function seedRecoveryReferences() {
 }
 
 export async function changeRecoveryFixture(profileId) {
-  if (typeof profileId !== 'string' || !reflectApply(regexTest, PROFILE_ID_PATTERN, [profileId])) {
+  if (!isValidProfileId(profileId)) {
     throw new NativeError('FIXTURE_INVALID_PROFILE_ID');
   }
   const vault = new EncryptedVaultService(undefined, crypto, { lifecycle: false });

@@ -5,30 +5,52 @@ import { createEvmAgreementHost } from '../../packages/wallet/test/lib/evm-agree
 
 const objGetOwnPropDesc = Object.getOwnPropertyDescriptor;
 const objHasOwn = Object.hasOwn;
+const objIs = Object.is;
+const arrayIsArray = Array.isArray;
 const isSafeInteger = Number.isSafeInteger;
 const isFiniteNumber = Number.isFinite;
+const NativeError = Error;
 
-function readOwnData(obj, key) {
-  if (typeof obj !== 'object' || obj === null) return undefined;
-  const desc = objGetOwnPropDesc(obj, key);
-  if (!desc || !objHasOwn(desc, 'value')) return undefined;
-  return desc.value;
+function readOwnEnumerableData(obj, key) {
+  if (typeof obj !== 'object' || obj === null) return { ok: false, value: undefined };
+  try {
+    const desc = objGetOwnPropDesc(obj, key);
+    if (!desc || !desc.enumerable || !objHasOwn(desc, 'value')) return { ok: false, value: undefined };
+    return { ok: true, value: desc.value };
+  } catch {
+    return { ok: false, value: undefined };
+  }
 }
 
 function isPortLike(port) {
-  return typeof port === 'object' && port !== null && typeof port.postMessage === 'function' && typeof port.start === 'function';
+  if (typeof port !== 'object' || port === null) return false;
+  try {
+    return typeof port.postMessage === 'function' && typeof port.start === 'function';
+  } catch {
+    return false;
+  }
 }
 
 let initialized = false;
 self.onmessage = event => {
   if (initialized) return;
-  const initData = event && typeof event === 'object' ? event.data : null;
-  if (typeof initData !== 'object' || initData === null) return;
-  const port = readOwnData(initData, 'port');
-  const options = readOwnData(initData, 'options');
-  if (!isPortLike(port) || typeof options !== 'object' || options === null) return;
-  const holdAt = readOwnData(options, 'holdAt');
-  if (typeof holdAt !== 'number' || !isSafeInteger(holdAt) || holdAt < 0 || holdAt > 64) return;
+  let port, holdAt;
+  try {
+    const initData = event && typeof event === 'object' ? event.data : null;
+    if (typeof initData !== 'object' || initData === null || arrayIsArray(initData)) return;
+    const portSlot = readOwnEnumerableData(initData, 'port');
+    const optionsSlot = readOwnEnumerableData(initData, 'options');
+    if (!portSlot.ok || !optionsSlot.ok) return;
+    port = portSlot.value;
+    const options = optionsSlot.value;
+    if (!isPortLike(port) || typeof options !== 'object' || options === null || arrayIsArray(options)) return;
+    const holdSlot = readOwnEnumerableData(options, 'holdAt');
+    if (!holdSlot.ok) return;
+    holdAt = holdSlot.value;
+    if (typeof holdAt !== 'number' || !isSafeInteger(holdAt) || holdAt < 0 || holdAt > 64 || objIs(holdAt, -0)) return;
+  } catch {
+    return;
+  }
   initialized = true;
 
   const calls = [], timers = [], delays = [];
@@ -60,22 +82,27 @@ self.onmessage = event => {
     },
   });
   port.onmessage = async event => {
-    const msg = event && typeof event === 'object' ? event.data : null;
-    if (typeof msg !== 'object' || msg === null) {
-      emit({ type: 'fixtureError' });
-      return;
-    }
-    const id = readOwnData(msg, 'id');
-    const command = readOwnData(msg, 'command');
-    const response = extra => emit({ type: 'response', id, ...snapshot(), ...extra });
+    let id;
     try {
+      const msg = event && typeof event === 'object' ? event.data : null;
+      if (typeof msg !== 'object' || msg === null || arrayIsArray(msg)) {
+        emit({ type: 'fixtureError' });
+        return;
+      }
+      const idSlot = readOwnEnumerableData(msg, 'id');
+      const cmdSlot = readOwnEnumerableData(msg, 'command');
+      id = idSlot.ok ? idSlot.value : undefined;
+      const command = cmdSlot.ok ? cmdSlot.value : undefined;
+      const response = extra => emit({ type: 'response', id, ...snapshot(), ...extra });
       if (command === 'check') {
+        const reqSlot = readOwnEnumerableData(msg, 'requestId');
+        const bundleSlot = readOwnEnumerableData(msg, 'bundle');
         const reply = await host.dispatch({
           version: 1,
-          requestId: readOwnData(msg, 'requestId'),
+          requestId: reqSlot.ok ? reqSlot.value : undefined,
           generation: host.generation,
           operation: 'checkEvmAgreement',
-          input: readOwnData(msg, 'bundle'),
+          input: bundleSlot.ok ? bundleSlot.value : undefined,
         });
         response({
           code: reply === undefined ? 'SUPPRESSED' : reply.result.ok ? 'OK' : reply.result.error.code,
@@ -89,9 +116,10 @@ self.onmessage = event => {
         await new Promise(done => setTimeout(done, 0));
         response({});
       } else if (command === 'advance') {
-        const nextElapsed = readOwnData(msg, 'elapsed');
-        if (typeof nextElapsed !== 'number' || !isFiniteNumber(nextElapsed) || nextElapsed < elapsed) {
-          throw new Error('Non-monotonic or non-finite elapsed time.');
+        const elapsedSlot = readOwnEnumerableData(msg, 'elapsed');
+        const nextElapsed = elapsedSlot.ok ? elapsedSlot.value : undefined;
+        if (typeof nextElapsed !== 'number' || !isFiniteNumber(nextElapsed) || nextElapsed < elapsed || objIs(nextElapsed, -0)) {
+          throw new NativeError('Non-monotonic or non-finite elapsed time.');
         }
         elapsed = nextElapsed;
         // Snapshot current timers so callbacks registering new timers cannot trigger unbounded re-entry.
@@ -105,14 +133,20 @@ self.onmessage = event => {
         emit({ type: 'drained', id, ...snapshot() });
       } else if (command === 'release') {
         const call = holdAt > 0 ? calls[holdAt - 1] : undefined;
-        if (!call || call.released) throw new Error('No held call available to release.');
+        if (!call || call.released) throw new NativeError('No held call available to release.');
         call.released = true;
         // Native completion is independently observed before the controlled wrapper settles/rejects.
-        await call.native;
-        if (readOwnData(msg, 'backend') === 'reject') call.reject(new Error('Synthetic backend failure.'));
+        try {
+          await call.native;
+        } catch (nativeErr) {
+          call.reject(nativeErr);
+          throw nativeErr;
+        }
+        const backendSlot = readOwnEnumerableData(msg, 'backend');
+        if (backendSlot.ok && backendSlot.value === 'reject') call.reject(new NativeError('Synthetic backend failure.'));
         else call.resolve();
         response({});
-      } else throw new Error('Unknown fixture control.');
+      } else throw new NativeError('Unknown fixture control.');
     } catch {
       // Never serialize an exception or an input. This is a fixture failure, not a product error result.
       emit({ type: 'fixtureError', id });

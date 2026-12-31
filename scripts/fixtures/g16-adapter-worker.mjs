@@ -4,30 +4,55 @@ import { createEvmAgreementPortAdapter } from '../../packages/wallet/test/lib/ev
 
 const objGetOwnPropDesc = Object.getOwnPropertyDescriptor;
 const objHasOwn = Object.hasOwn;
+const objIs = Object.is;
+const arrayIsArray = Array.isArray;
 const isSafeInteger = Number.isSafeInteger;
+const NativeError = Error;
 
-function readOwnData(obj, key) {
-  if (typeof obj !== 'object' || obj === null) return undefined;
-  const desc = objGetOwnPropDesc(obj, key);
-  if (!desc || !objHasOwn(desc, 'value')) return undefined;
-  return desc.value;
+function readOwnEnumerableData(obj, key) {
+  if (typeof obj !== 'object' || obj === null) return { ok: false, value: undefined };
+  try {
+    const desc = objGetOwnPropDesc(obj, key);
+    if (!desc || !desc.enumerable || !objHasOwn(desc, 'value')) return { ok: false, value: undefined };
+    return { ok: true, value: desc.value };
+  } catch {
+    return { ok: false, value: undefined };
+  }
 }
 
-function isPortLike(port) {
-  return typeof port === 'object' && port !== null && typeof port.postMessage === 'function' && typeof port.start === 'function';
+function isPortLike(port, requireDispatch = false) {
+  if (typeof port !== 'object' || port === null) return false;
+  try {
+    if (typeof port.postMessage !== 'function' || typeof port.start !== 'function') return false;
+    if (requireDispatch && typeof port.dispatchEvent !== 'function') return false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 let initialized = false;
 self.onmessage = event => {
   if (initialized) return;
-  const initData = event && typeof event === 'object' ? event.data : null;
-  if (typeof initData !== 'object' || initData === null) return;
-  const fixturePort = readOwnData(initData, 'fixturePort');
-  const wirePort = readOwnData(initData, 'wirePort');
-  const holdAt = readOwnData(initData, 'holdAt');
-  const failSend = Boolean(readOwnData(initData, 'failSend'));
-  if (!isPortLike(fixturePort) || !isPortLike(wirePort)) return;
-  if (typeof holdAt !== 'number' || !isSafeInteger(holdAt) || holdAt < 0 || holdAt > 64) return;
+  let fixturePort, wirePort, holdAt, failSend;
+  try {
+    const initData = event && typeof event === 'object' ? event.data : null;
+    if (typeof initData !== 'object' || initData === null || arrayIsArray(initData)) return;
+    const fpSlot = readOwnEnumerableData(initData, 'fixturePort');
+    const wpSlot = readOwnEnumerableData(initData, 'wirePort');
+    const holdSlot = readOwnEnumerableData(initData, 'holdAt');
+    const failSlot = readOwnEnumerableData(initData, 'failSend');
+    if (!fpSlot.ok || !wpSlot.ok || !holdSlot.ok) return;
+    fixturePort = fpSlot.value;
+    wirePort = wpSlot.value;
+    holdAt = holdSlot.value;
+    failSend = Boolean(failSlot.ok ? failSlot.value : false);
+    if (fixturePort === wirePort) return;
+    if (!isPortLike(fixturePort, false) || !isPortLike(wirePort, true)) return;
+    if (typeof holdAt !== 'number' || !isSafeInteger(holdAt) || holdAt < 0 || holdAt > 64 || objIs(holdAt, -0)) return;
+  } catch {
+    return;
+  }
   initialized = true;
 
   const calls = [];
@@ -53,39 +78,54 @@ self.onmessage = event => {
   });
   adapter = createEvmAgreementPortAdapter(host, frame => {
     sendAttempts++;
-    if (failSend) throw new Error('Synthetic send failure.');
+    if (failSend) throw new NativeError('Synthetic send failure.');
     wirePort.postMessage(frame);
   });
   wirePort.onmessage = e => {
-    const data = e && typeof e === 'object' ? e.data : undefined;
-    const requestId = data && typeof data === 'object' ? readOwnData(data, 'requestId') : undefined;
+    let data, requestId;
+    try {
+      data = e && typeof e === 'object' ? e.data : undefined;
+      requestId = data && typeof data === 'object' ? readOwnEnumerableData(data, 'requestId').value : undefined;
+    } catch {
+      emit({ type: 'fixtureError' });
+      return;
+    }
     void adapter.receive(data).then(() => emit({ type: 'processed', requestId, ...snapshot() })).catch(() => emit({ type: 'fixtureError' }));
   };
   wirePort.onmessageerror = () => adapter.close();
   wirePort.start();
   fixturePort.onmessage = async event => {
-    const msg = event && typeof event === 'object' ? event.data : null;
-    if (typeof msg !== 'object' || msg === null) {
-      emit({ type: 'fixtureError' });
-      return;
-    }
-    const id = readOwnData(msg, 'id');
-    const command = readOwnData(msg, 'command');
-    const mode = readOwnData(msg, 'mode');
+    let id;
     try {
+      const msg = event && typeof event === 'object' ? event.data : null;
+      if (typeof msg !== 'object' || msg === null || arrayIsArray(msg)) {
+        emit({ type: 'fixtureError' });
+        return;
+      }
+      const idSlot = readOwnEnumerableData(msg, 'id');
+      const cmdSlot = readOwnEnumerableData(msg, 'command');
+      const modeSlot = readOwnEnumerableData(msg, 'mode');
+      id = idSlot.ok ? idSlot.value : undefined;
+      const command = cmdSlot.ok ? cmdSlot.value : undefined;
+      const mode = modeSlot.ok ? modeSlot.value : undefined;
       if (command === 'state') emit({ type: 'state', id, ...snapshot() });
       else if (command === 'release') {
         const call = holdAt > 0 ? calls[holdAt - 1] : undefined;
-        if (!call || call.released) throw new Error('No held call available to release.');
+        if (!call || call.released) throw new NativeError('No held call available to release.');
         call.released = true;
-        await call.native;
-        if (mode === 'reject') call.reject(new Error('Synthetic backend failure.'));
+        try {
+          await call.native;
+        } catch (nativeErr) {
+          call.reject(nativeErr);
+          throw nativeErr;
+        }
+        if (mode === 'reject') call.reject(new NativeError('Synthetic backend failure.'));
         else call.resolve();
         emit({ type: 'released', id, ...snapshot() });
       }
       else if (command === 'drain') { const pending = adapter.drain(); emit({ type: 'draining', id, ...snapshot() }); await pending; emit({ type: 'drained', id, ...snapshot() }); }
       else if (command === 'messageerror') { wirePort.dispatchEvent(new MessageEvent('messageerror')); emit({ type: 'messageerror', id, ...snapshot() }); }
-      else throw new Error('Unknown synthetic command.');
+      else throw new NativeError('Unknown synthetic command.');
     } catch { emit({ type: 'fixtureError', id }); }
   };
   fixturePort.start();

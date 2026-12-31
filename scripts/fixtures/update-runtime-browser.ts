@@ -21,15 +21,24 @@ export interface PublicReleaseCorpus {
   readonly assets: readonly { readonly path: string; readonly bytes: readonly number[] }[];
 }
 const PASSPHRASE = 'synthetic native update runtime backup passphrase';
+const UNSAFE_URL_CHARS = /[\u0000-\u0020\u007f\\@]/;
 const objGetOwnPropDesc = Object.getOwnPropertyDescriptor;
 const objHasOwn = Object.hasOwn;
+const arrayIsArray = Array.isArray;
+const isSafeInteger = Number.isSafeInteger;
+const reflectApply = Reflect.apply;
+const regexTest = RegExp.prototype.test;
 const NativeURL = URL;
 const NativeError = Error;
 function readOwnData(obj: unknown, key: string): unknown {
   if (typeof obj !== 'object' || obj === null) return undefined;
-  const desc = objGetOwnPropDesc(obj, key);
-  if (!desc || !objHasOwn(desc, 'value')) return undefined;
-  return desc.value;
+  try {
+    const desc = objGetOwnPropDesc(obj, key);
+    if (!desc || !desc.enumerable || !objHasOwn(desc, 'value')) return undefined;
+    return desc.value;
+  } catch {
+    return undefined;
+  }
 }
 function check(value: unknown, label: string): asserts value { if (!value) throw new NativeError('UPDATE_RUNTIME_' + label); }
 function value<T>(result: RuntimeResult<T>): T { check(result.ok, result.ok ? 'RESULT' : result.error.code); return result.value; }
@@ -62,10 +71,10 @@ class NativeWorkerPort extends EventTarget implements RuntimeWorkerPort {
     this.native.addEventListener('error', this.error);
     this.native.addEventListener('messageerror', this.messageError);
   }
-  private event(label: string): void { check(this.events.length < 256, 'EVENT_BOUND'); this.events.push(label); }
+  recordEvent(label: string): void { check(this.events.length < 256, 'EVENT_BOUND'); this.events.push(label); }
   postMessage(command: RuntimeCommand): void {
     check(!this.terminated, 'WORKER_TERMINATED');
-    this.event('request:' + command.operation);
+    this.recordEvent('request:' + command.operation);
     const gate = [...this.held].find(item => item.operation === command.operation && item.identity === null);
     if (gate) gate.identity = { requestId: command.requestId, generation: command.generation };
     this.native.postMessage(command);
@@ -85,10 +94,19 @@ class NativeWorkerPort extends EventTarget implements RuntimeWorkerPort {
     }
     this.deliver(message);
   };
-  private error = (): void => { this.errors.push('WORKER_ERROR'); this.dispatchEvent(new Event('error')); };
-  private messageError = (): void => { this.errors.push('WORKER_MESSAGE_ERROR'); this.dispatchEvent(new Event('messageerror')); };
+  private error = (): void => {
+    if (this.terminated) return;
+    this.errors.push('WORKER_ERROR');
+    this.dispatchEvent(new Event('error'));
+  };
+  private messageError = (): void => {
+    if (this.terminated) return;
+    this.errors.push('WORKER_MESSAGE_ERROR');
+    this.dispatchEvent(new Event('messageerror'));
+  };
   private deliver(message: RuntimeMessage): void {
-    if (message.kind === 'response') this.event('ack:' + message.operation);
+    if (this.terminated) return;
+    if (message.kind === 'response') this.recordEvent('ack:' + message.operation);
     // Re-dispatching the original native Event while it is being dispatched is
     // invalid. This delivery event retains the exact native message data.
     this.dispatchEvent(new MessageEvent('message', { data: message }));
@@ -102,17 +120,23 @@ class NativeWorkerPort extends EventTarget implements RuntimeWorkerPort {
     const gate: HeldResponse = { operation, identity: null, message: null, seen, observe };
     this.held.add(gate);
     return { seen, release: (afterDelivery: () => void = () => {}) => {
+      check(!this.terminated, 'WORKER_TERMINATED');
       check(this.held.has(gate) && gate.message !== null, 'ACTUAL_RESPONSE_REQUIRED');
       this.held.delete(gate); this.deliver(gate.message); afterDelivery();
     } };
   }
   releaseAll(): void {
+    if (this.terminated) {
+      this.held.clear();
+      return;
+    }
     const gates = [...this.held]; this.held.clear();
     for (const gate of gates) if (gate.message) this.deliver(gate.message);
   }
   terminate(): void {
     if (this.terminated) return;
     this.terminated = true;
+    this.held.clear();
     this.native.removeEventListener('message', this.receive);
     this.native.removeEventListener('error', this.error);
     this.native.removeEventListener('messageerror', this.messageError);
@@ -130,12 +154,17 @@ async function encryptedRow(profileId: string) {
     const request = indexedDB.open('p2p-offramp-vault', 1);
     request.onupgradeneeded = () => {
       try { request.transaction?.abort(); } catch { /* Ignore abort errors. */ }
+      finally { try { request.result?.close(); } catch { /* Ignore close errors. */ } }
       fail(new NativeError('UPDATE_RUNTIME_MISSING_DATABASE'));
     };
     request.onerror = () => fail(new NativeError('UPDATE_RUNTIME_DATABASE_OPEN'));
     request.onblocked = () => fail(new NativeError('UPDATE_RUNTIME_DATABASE_BLOCKED'));
     request.onsuccess = () => {
       const db = request.result;
+      if (settled) {
+        try { db.close(); } catch { /* Ignore late open after blocked/error. */ }
+        return;
+      }
       let transaction: IDBTransaction | undefined;
       try {
         const tx = db.transaction('vaults', 'readonly'); transaction = tx;
@@ -143,7 +172,10 @@ async function encryptedRow(profileId: string) {
         tx.oncomplete = () => { db.close(); result ? done(result) : fail(new NativeError('UPDATE_RUNTIME_MISSING_ROW')); };
         tx.onerror = tx.onabort = () => { db.close(); fail(new NativeError('UPDATE_RUNTIME_DATABASE_READ')); };
         const get = tx.objectStore('vaults').get(profileId);
-        get.onsuccess = () => { try { result = parseVaultEnvelope(get.result); } catch { tx.abort(); } };
+        get.onsuccess = () => {
+          if (get.result === undefined) return;
+          try { result = parseVaultEnvelope(get.result); } catch { tx.abort(); }
+        };
       } catch {
         try { transaction?.abort(); } catch { /* The failed transaction may already be inactive. */ }
         db.close(); fail(new NativeError('UPDATE_RUNTIME_DATABASE_READ'));
@@ -157,125 +189,185 @@ async function encryptedRow(profileId: string) {
     envelopeSha256: await digest(new TextEncoder().encode(serialized)), encrypted: true as const };
 }
 
+const SAFE_CID_LABEL = /^[a-z0-9][a-z0-9-]{0,127}$/i;
+const MAX_UPDATE_CORPUS_ASSETS = 64;
+
+function validateCorpus(raw: unknown): PublicReleaseCorpus {
+  check(typeof raw === 'object' && raw !== null && !arrayIsArray(raw), 'CORPUS');
+  const key = readOwnData(raw, 'key');
+  const keyId = readOwnData(raw, 'keyId');
+  const cid = readOwnData(raw, 'cid');
+  const sequence = readOwnData(raw, 'sequence');
+  const locator = readOwnData(raw, 'locator');
+  const locatorEnvelope = readOwnData(raw, 'locatorEnvelope');
+  const manifest = readOwnData(raw, 'manifest');
+  const manifestEnvelope = readOwnData(raw, 'manifestEnvelope');
+  const assets = readOwnData(raw, 'assets');
+  check(
+    typeof key === 'object' && key !== null && !arrayIsArray(key) &&
+    typeof keyId === 'string' && keyId.length > 0 &&
+    typeof cid === 'string' && reflectApply(regexTest, SAFE_CID_LABEL, [cid]) &&
+    typeof sequence === 'number' && isSafeInteger(sequence) && sequence >= 1 &&
+    arrayIsArray(locator) &&
+    arrayIsArray(locatorEnvelope) &&
+    arrayIsArray(manifest) &&
+    arrayIsArray(manifestEnvelope) &&
+    arrayIsArray(assets) && assets.length <= MAX_UPDATE_CORPUS_ASSETS,
+    'CORPUS',
+  );
+  for (let i = 0; i < assets.length; i++) {
+    const asset = readOwnData(assets, String(i));
+    const path = readOwnData(asset, 'path');
+    check(
+      typeof asset === 'object' && asset !== null && !arrayIsArray(asset) &&
+      typeof path === 'string' && path.length > 0 && !path.startsWith('/') &&
+      !path.includes('..') && !reflectApply(regexTest, UNSAFE_URL_CHARS, [path]) &&
+      arrayIsArray(readOwnData(asset, 'bytes')),
+      'CORPUS',
+    );
+  }
+  return raw as PublicReleaseCorpus;
+}
+
 async function world(workerUrl: string, corpus: PublicReleaseCorpus) {
   const worker = new NativeWorkerPort(workerUrl);
-  const started = await startAppServices({ createWorker: () => worker });
-  if (!started.ok) { worker.terminate(); throw new NativeError('UPDATE_RUNTIME_' + started.error.code); }
-  const services = started.value, events = worker.events;
-  const destination = `https://${corpus.cid}.ipfs.fixture.test/`;
-  const endpoints = new Map<string, string>(), payloads = new Map<string, Uint8Array>();
-  const endpoint = (id: string, url: string, bytes: readonly number[]) => {
-    endpoints.set(id, url); payloads.set(url, new Uint8Array(bytes)); return { endpointId: id, url };
-  };
-  const locator = endpoint('locator', 'https://updates.fixture.test/locator', corpus.locator);
-  const locatorEnvelope = endpoint('locator-envelope', 'https://updates.fixture.test/locator-envelope', corpus.locatorEnvelope);
-  const manifest = endpoint('manifest', destination + 'release.json', corpus.manifest);
-  const manifestEnvelope = endpoint('manifest-envelope', destination + 'release-envelope.json', corpus.manifestEnvelope);
-  const assets = corpus.assets.map((asset, index) => endpoint('asset-' + index, destination + asset.path, asset.bytes));
-  const state: { stored: AcceptedRelease | null; floorWrites: number; walletHeld: boolean; walletConnected: boolean;
-    disconnects: number; releases: number; destinations: string[]; fetches: number; afterAdvance: () => Promise<void> } = {
-    stored: null, floorWrites: 0, walletHeld: false, walletConnected: true, disconnects: 0,
-    releases: 0, destinations: [], fetches: 0, afterAdvance: async () => {},
-  };
-  const registry: TrustedTransportRegistryCapability = {
-    inspect: () => ({ channel: 'update', coverage: 'direct', adapterId: 'fixture', expiresAt: 1_000_000 }),
-    subscribeInvalidation: () => () => {},
-    capture(request, owner) {
-      const url = endpoints.get(request.endpointId); if (!url) return null;
-      return { owner, current: candidate => candidate === owner,
-        snapshot: () => ({ version: 1, request, endpoint: { id: request.endpointId, channel: 'update', url,
-          adapterId: 'fixture', methods: ['read'] }, evidence: this.inspect('update'), directConsent: true }),
-        subscribeInvalidation: () => () => {}, dispose() {} };
-    },
-  };
-  const transport = new SessionTransportPolicy({ trustedRegistry: registry, now: () => 0 });
-  const controller = createAssetUpdateController({
-    trust: { keyId: corpus.keyId, key: corpus.key, channel: 'fixture-beta', storageSchema: 1,
-      gateway: 'https://ipfs.fixture.test/', current: { sequence: 1, manifestSha256: '0'.repeat(64) } },
-    source: { locator, locatorEnvelope,
-      resolve(_cid, kind, path) {
-        if (kind === 'manifest') return manifest;
-        if (kind === 'manifest-envelope') return manifestEnvelope;
-        const asset = assets[corpus.assets.findIndex(candidate => candidate.path === path)];
-        check(asset, 'FIXTURE_ASSET'); return asset;
-      }, destination: () => destination },
-    transport,
-    fetch: async (url, init) => {
-      check(init.method === 'GET' && init.redirect === 'error' && init.credentials === 'omit' &&
-        init.cache === 'no-store' && init.referrerPolicy === 'no-referrer', 'HTTP_CONTRACT');
-      const bytes = payloads.get(url); check(bytes, 'EXACT_FIXTURE_ENDPOINT'); state.fetches++;
-      return { ok: true, redirected: false, url, headers: new Headers({ 'content-length': String(bytes.length) }),
-        body: new ReadableStream<Uint8Array>({ start(stream) { stream.enqueue(new Uint8Array(bytes)); stream.close(); } }) };
-    },
-    acceptedStore: {
-      async read() { return state.stored; },
-      async advance(expected, next, _signal, current) {
-        current(); if (!same(expected, state.stored)) return 'conflict';
-        state.stored = structuredClone(next); state.floorWrites++; events.push('floor:write');
-        await state.afterAdvance(); return 'written';
-      }, close() {},
-    },
-    // Gesture and wallet authority are controlled, just as in the G23 composition
-    // test. This fixture makes no browser activation or physical-wallet claim.
-    owner: { current: () => true, subscribeInvalidation: () => () => {}, isUserGesture: () => true },
-    backup: { capture: services.captureBackupSelection },
-    walletQuiescence: { acquire() {
-      if (state.walletHeld) return null;
-      state.walletHeld = true; events.push('wallet:acquire');
-      return { current: () => state.walletHeld,
-        async disconnect() { state.walletConnected = false; state.disconnects++; events.push('wallet:disconnect'); },
-        release() { state.walletHeld = false; state.releases++; events.push('wallet:release'); } };
-    } },
-    navigation: { openVerifiedDestination(url) {
-      check(url === destination && services.current.state === 'locked' && !state.walletConnected &&
-        state.walletHeld && state.stored?.sequence === corpus.sequence, 'DESTINATION_ORDER');
-      state.destinations.push(url); events.push('destination:observe');
-    } }, monotonicNow: () => 0, nowSeconds: () => 1500,
-  });
-  const attempts = new AttemptLedger<Acceptance>();
-  let profileId = '';
-  const candidate = async () => {
-    const result = await controller.checkForUpdate();
-    check(result.kind === 'candidate', 'VERIFIED_CANDIDATE');
-    check(result.review.releaseEnabled === false && result.review.destination === destination, 'CANDIDATE_REVIEW');
-    return result.candidate;
-  };
-  const exportBytes = async () => {
-    const exported = value(await services.exportEncrypted(profileId));
-    check(exported.authentication === 'not-checked', 'EXPORT_IS_UNCHECKED'); return exported.bytes;
-  };
-  return { worker, services, events, state, controller, attempts, candidate, destination,
-    create: async () => { profileId = value(await services.create(PASSPHRASE)).profileId; return encryptedRow(profileId); },
-    row: () => encryptedRow(profileId),
-    exportOnly: async () => { const bytes = await exportBytes(); bytes.fill(0); },
-    verify: async () => {
-      const bytes = await exportBytes();
-      try {
-        const fileDigest = await digest(bytes), receipt = value(await services.verifyBackup(bytes, PASSPHRASE));
-        check(receipt.profileId === profileId && receipt.backupSha256 === fileDigest, 'ACTUAL_BACKUP_AUTHENTICATION');
-        return receipt;
-      } finally { bytes.fill(0); }
-    },
-    open: () => services.unlock(profileId, PASSPHRASE),
-    accept: (token: object) => attempts.start(() => controller.acceptUpdate(token)),
-    checks: () => events.filter(event => event === 'request:checkBackupVerification').length,
-    locks: () => events.filter(event => event === 'request:lock').length,
-    async close() {
-      try {
-        try { controller.cancel(); } catch { /* Ensure cleanup continues. */ }
-        try { worker.releaseAll(); } catch { /* Ensure cleanup continues. */ }
-        try { await controller.dispose(); } finally {
-          try { await services.dispose(); } finally {
-            try { worker.terminate(); } finally { transport.dispose(); }
+  const payloads = new Map<string, Uint8Array>();
+  let services: Extract<Awaited<ReturnType<typeof startAppServices>>, { ok: true }>['value'] | undefined;
+  let transport: SessionTransportPolicy | undefined;
+  let controller: AssetUpdateController | undefined;
+  try {
+    const started = await startAppServices({ createWorker: () => worker });
+    if (!started.ok) throw new NativeError('UPDATE_RUNTIME_' + started.error.code);
+    const activeServices = started.value;
+    services = activeServices;
+    const events = worker.events;
+    const destination = `https://${corpus.cid}.ipfs.fixture.test/`;
+    const endpoints = new Map<string, string>();
+    const endpoint = (id: string, url: string, bytes: readonly number[]) => {
+      endpoints.set(id, url); payloads.set(url, new Uint8Array(bytes)); return { endpointId: id, url };
+    };
+    const locator = endpoint('locator', 'https://updates.fixture.test/locator', corpus.locator);
+    const locatorEnvelope = endpoint('locator-envelope', 'https://updates.fixture.test/locator-envelope', corpus.locatorEnvelope);
+    const manifest = endpoint('manifest', destination + 'release.json', corpus.manifest);
+    const manifestEnvelope = endpoint('manifest-envelope', destination + 'release-envelope.json', corpus.manifestEnvelope);
+    const assets = corpus.assets.map((asset, index) => endpoint('asset-' + index, destination + asset.path, asset.bytes));
+    const state: { stored: AcceptedRelease | null; floorWrites: number; walletHeld: boolean; walletConnected: boolean;
+      disconnects: number; releases: number; destinations: string[]; fetches: number; afterAdvance: () => Promise<void> } = {
+      stored: null, floorWrites: 0, walletHeld: false, walletConnected: true, disconnects: 0,
+      releases: 0, destinations: [], fetches: 0, afterAdvance: async () => {},
+    };
+    const registry: TrustedTransportRegistryCapability = {
+      inspect: () => ({ channel: 'update', coverage: 'direct', adapterId: 'fixture', expiresAt: 1_000_000 }),
+      subscribeInvalidation: () => () => {},
+      capture(request, owner) {
+        const url = endpoints.get(request.endpointId); if (!url) return null;
+        return { owner, current: candidate => candidate === owner,
+          snapshot: () => ({ version: 1, request, endpoint: { id: request.endpointId, channel: 'update', url,
+            adapterId: 'fixture', methods: ['read'] }, evidence: this.inspect('update'), directConsent: true }),
+          subscribeInvalidation: () => () => {}, dispose() {} };
+      },
+    };
+    const activeTransport = new SessionTransportPolicy({ trustedRegistry: registry, now: () => 0 });
+    transport = activeTransport;
+    const activeController = createAssetUpdateController({
+      trust: { keyId: corpus.keyId, key: corpus.key, channel: 'fixture-beta', storageSchema: 1,
+        gateway: 'https://ipfs.fixture.test/', current: { sequence: 1, manifestSha256: '0'.repeat(64) } },
+      source: { locator, locatorEnvelope,
+        resolve(_cid, kind, path) {
+          if (kind === 'manifest') return manifest;
+          if (kind === 'manifest-envelope') return manifestEnvelope;
+          const asset = assets[corpus.assets.findIndex(candidate => candidate.path === path)];
+          check(asset, 'FIXTURE_ASSET'); return asset;
+        }, destination: () => destination },
+      transport: activeTransport,
+      fetch: async (url, init) => {
+        check(init.method === 'GET' && init.redirect === 'error' && init.credentials === 'omit' &&
+          init.cache === 'no-store' && init.referrerPolicy === 'no-referrer', 'HTTP_CONTRACT');
+        const bytes = payloads.get(url); check(bytes, 'EXACT_FIXTURE_ENDPOINT'); state.fetches++;
+        return { ok: true, redirected: false, url, headers: new Headers({ 'content-length': String(bytes.length) }),
+          body: new ReadableStream<Uint8Array>({ start(stream) { stream.enqueue(new Uint8Array(bytes)); stream.close(); } }) };
+      },
+      acceptedStore: {
+        async read() { return state.stored; },
+        async advance(expected, next, _signal, current) {
+          current(); if (!same(expected, state.stored)) return 'conflict';
+          state.stored = structuredClone(next); state.floorWrites++; worker.recordEvent('floor:write');
+          await state.afterAdvance(); return 'written';
+        }, close() {},
+      },
+      // Gesture and wallet authority are controlled, just as in the G23 composition
+      // test. This fixture makes no browser activation or physical-wallet claim.
+      owner: { current: () => true, subscribeInvalidation: () => () => {}, isUserGesture: () => true },
+      backup: { capture: activeServices.captureBackupSelection },
+      walletQuiescence: { acquire() {
+        if (state.walletHeld) return null;
+        state.walletHeld = true; worker.recordEvent('wallet:acquire');
+        return { current: () => state.walletHeld,
+          async disconnect() { state.walletConnected = false; state.disconnects++; worker.recordEvent('wallet:disconnect'); },
+          release() { state.walletHeld = false; state.releases++; worker.recordEvent('wallet:release'); } };
+      } },
+      navigation: { openVerifiedDestination(url) {
+        check(url === destination && activeServices.current.state === 'locked' && !state.walletConnected &&
+          state.walletHeld && state.stored?.sequence === corpus.sequence, 'DESTINATION_ORDER');
+        state.destinations.push(url); worker.recordEvent('destination:observe');
+      } }, monotonicNow: () => 0, nowSeconds: () => 1500,
+    });
+    controller = activeController;
+    const attempts = new AttemptLedger<Acceptance>();
+    let profileId = '';
+    const candidate = async () => {
+      const result = await activeController.checkForUpdate();
+      check(result.kind === 'candidate', 'VERIFIED_CANDIDATE');
+      check(result.review.releaseEnabled === false && result.review.destination === destination, 'CANDIDATE_REVIEW');
+      return result.candidate;
+    };
+    const exportBytes = async () => {
+      const exported = value(await activeServices.exportEncrypted(profileId));
+      check(exported.authentication === 'not-checked', 'EXPORT_IS_UNCHECKED'); return exported.bytes;
+    };
+    return { worker, services: activeServices, events, state, controller: activeController, attempts, candidate, destination,
+      create: async () => { profileId = value(await activeServices.create(PASSPHRASE)).profileId; return encryptedRow(profileId); },
+      row: () => encryptedRow(profileId),
+      exportOnly: async () => { const bytes = await exportBytes(); bytes.fill(0); },
+      verify: async () => {
+        const bytes = await exportBytes();
+        try {
+          const fileDigest = await digest(bytes), receipt = value(await activeServices.verifyBackup(bytes, PASSPHRASE));
+          check(receipt.profileId === profileId && receipt.backupSha256 === fileDigest, 'ACTUAL_BACKUP_AUTHENTICATION');
+          return receipt;
+        } finally { bytes.fill(0); }
+      },
+      open: () => activeServices.unlock(profileId, PASSPHRASE),
+      accept: (token: object) => attempts.start(() => activeController.acceptUpdate(token)),
+      checks: () => events.filter(event => event === 'request:checkBackupVerification').length,
+      locks: () => events.filter(event => event === 'request:lock').length,
+      async close() {
+        try {
+          try { activeController.cancel(); } catch { /* Ensure cleanup continues. */ }
+          try { worker.releaseAll(); } catch { /* Ensure cleanup continues. */ }
+          try { await activeController.dispose(); } finally {
+            try { await activeServices.dispose(); } finally {
+              try { worker.terminate(); } finally { activeTransport.dispose(); }
+            }
+          }
+        } finally {
+          for (const bytes of payloads.values()) {
+            try { bytes.fill(0); } catch { /* Best-effort zeroization. */ }
           }
         }
-      } finally {
-        for (const bytes of payloads.values()) {
-          try { bytes.fill(0); } catch { /* Best-effort zeroization. */ }
-        }
-      }
-    },
-  };
+      },
+    };
+  } catch (error) {
+    try { controller?.cancel(); } catch { /* Best-effort teardown. */ }
+    try { await controller?.dispose(); } catch { /* Best-effort teardown. */ }
+    try { await services?.dispose(); } catch { /* Best-effort teardown. */ }
+    try { worker.terminate(); } catch { /* Best-effort teardown. */ }
+    try { transport?.dispose(); } catch { /* Best-effort teardown. */ }
+    for (const bytes of payloads.values()) {
+      try { bytes.fill(0); } catch { /* Best-effort zeroization. */ }
+    }
+    throw error;
+  }
 }
 
 type World = Awaited<ReturnType<typeof world>>;
@@ -292,7 +384,13 @@ const acceptanceOrder = ['wallet:acquire', 'request:checkBackupVerification', 'a
   'request:lock', 'ack:lock', 'destination:observe', 'wallet:release'];
 
 function validateSameOriginWorkerUrl(workerUrl: unknown): string {
-  check(typeof workerUrl === 'string' && workerUrl.length > 0 && !workerUrl.includes('\0'), 'SAME_ORIGIN_WORKER');
+  check(
+    typeof workerUrl === 'string' &&
+    workerUrl.length > 0 &&
+    workerUrl.length <= 2048 &&
+    !reflectApply(regexTest, UNSAFE_URL_CHARS, [workerUrl]),
+    'SAME_ORIGIN_WORKER',
+  );
   let parsed: URL;
   try {
     parsed = new NativeURL(workerUrl, location.href);
@@ -302,20 +400,22 @@ function validateSameOriginWorkerUrl(workerUrl: unknown): string {
   check(
     parsed.origin !== 'null' &&
     (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+    parsed.username === '' &&
+    parsed.password === '' &&
     parsed.origin === location.origin,
     'SAME_ORIGIN_WORKER',
   );
-  return workerUrl;
+  return parsed.href;
 }
 
 export async function runUpdateRuntimeScenario(input: { readonly scenario: Scenario; readonly workerUrl: string; readonly corpus: PublicReleaseCorpus }) {
-  check(typeof input === 'object' && input !== null && !Array.isArray(input), 'INPUT');
+  check(typeof input === 'object' && input !== null && !arrayIsArray(input), 'INPUT');
   const scenario = readOwnData(input, 'scenario') as Scenario;
   const workerUrl = readOwnData(input, 'workerUrl');
-  const corpus = readOwnData(input, 'corpus') as PublicReleaseCorpus;
+  const rawCorpus = readOwnData(input, 'corpus');
   check(typeof scenario === 'string' && UPDATE_RUNTIME_SCENARIOS.includes(scenario), 'SCENARIO');
   const safeWorkerUrl = validateSameOriginWorkerUrl(workerUrl);
-  check(typeof corpus === 'object' && corpus !== null, 'CORPUS');
+  const corpus = validateCorpus(rawCorpus);
   const initialLocation = location.href, s = await world(safeWorkerUrl, corpus);
   let before: Awaited<ReturnType<typeof encryptedRow>> | undefined;
   const attemptIds: number[] = [];

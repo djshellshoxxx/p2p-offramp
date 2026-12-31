@@ -17,20 +17,30 @@ const NativeError = Error;
 const objCreate = Object.create;
 const objDefineProperty = Object.defineProperty;
 const objFreeze = Object.freeze;
+const objGetOwnPropDesc = Object.getOwnPropertyDescriptor;
+const objGetPrototypeOf = Object.getPrototypeOf;
+const objHasOwn = Object.hasOwn;
+const objIsExtensible = Object.isExtensible;
 const numberIsSafeInteger = Number.isSafeInteger;
 const reflectApply = Reflect.apply;
+const reflectDeleteProperty = Reflect.deleteProperty;
+const scheduleMicrotask = queueMicrotask;
 const mapGet = Map.prototype.get;
 const mapSet = Map.prototype.set;
 const mapSizeGet = Object.getOwnPropertyDescriptor(Map.prototype, 'size')!.get!;
 const promiseThen = Promise.prototype.then;
 
-function defineReadonlyData(target: object, key: string, value: unknown): void {
+function makeDescriptor(value: unknown, enumerable: boolean, writable: boolean, configurable: boolean): PropertyDescriptor {
   const desc = objCreate(null) as PropertyDescriptor;
   desc.value = value;
-  desc.enumerable = true;
-  desc.writable = false;
-  desc.configurable = false;
-  objDefineProperty(target, key, desc);
+  desc.enumerable = enumerable;
+  desc.writable = writable;
+  desc.configurable = configurable;
+  return desc;
+}
+
+function defineReadonlyData(target: object, key: string, value: unknown): void {
+  objDefineProperty(target, key, makeDescriptor(value, true, false, false));
 }
 
 function makePendingState<T>(id: number): AttemptState<T> {
@@ -56,8 +66,189 @@ function makeFailedState<T>(id: number): AttemptState<T> {
   return objFreeze(state);
 }
 
-function resolvedUndefined(): Promise<void> {
-  return new NativePromise<void>(resolve => { resolve(undefined); });
+function hasInheritedThen(value: object): boolean {
+  let cursor: object | null;
+  try {
+    cursor = objGetPrototypeOf(value);
+  } catch {
+    return true;
+  }
+  let depth = 0;
+  while (cursor !== null && depth++ < 32) {
+    if (objHasOwn(cursor, 'then')) return true;
+    try {
+      cursor = objGetPrototypeOf(cursor);
+    } catch {
+      return true;
+    }
+  }
+  return cursor !== null;
+}
+
+/**
+ * Resolves `promise` with `value` without triggering inherited `Object.prototype.then`
+ * on plain objects. For extensible objects with no own `then`, temporarily shadows own
+ * `then: undefined` synchronously across `resolve(value)` and restores immediately in `finally`.
+ * Non-extensible objects inheriting a poisoned prototype `then` fail closed to `reject`.
+ */
+function safeResolve<T>(resolve: (v: T) => void, reject: (reason?: unknown) => void, value: unknown): void {
+  if (typeof value !== 'object' && typeof value !== 'function') {
+    resolve(value as T);
+    return;
+  }
+  if (value === null) {
+    resolve(value as T);
+    return;
+  }
+  let hasOwnThen = false;
+  try {
+    hasOwnThen = objHasOwn(value, 'then');
+  } catch {
+    reject(new NativeError('UPDATE_ATTEMPT_FAILED'));
+    return;
+  }
+  if (hasOwnThen) {
+    resolve(value as T);
+    return;
+  }
+  let extensible = false;
+  try {
+    extensible = objIsExtensible(value);
+  } catch {
+    reject(new NativeError('UPDATE_ATTEMPT_FAILED'));
+    return;
+  }
+  if (extensible) {
+    let shadowed = false;
+    try {
+      objDefineProperty(value, 'then', makeDescriptor(undefined, false, true, true));
+      shadowed = true;
+      resolve(value as T);
+      return;
+    } catch (error) {
+      reject(error);
+      return;
+    } finally {
+      if (shadowed) {
+        try { reflectDeleteProperty(value, 'then'); } catch { /* Best-effort restore. */ }
+      }
+    }
+  }
+  if (hasInheritedThen(value)) {
+    reject(new NativeError('UPDATE_ATTEMPT_FAILED'));
+    return;
+  }
+  resolve(value as T);
+}
+
+function resolvesConstructorToUndefined(candidate: object): boolean {
+  let cursor: object | null = candidate;
+  let depth = 0;
+  while (cursor !== null && depth++ < 32) {
+    let desc: PropertyDescriptor | undefined;
+    try {
+      desc = objGetOwnPropDesc(cursor, 'constructor');
+    } catch {
+      return false;
+    }
+    if (desc !== undefined) {
+      return objHasOwn(desc, 'value') && desc.value === undefined;
+    }
+    try {
+      cursor = objGetPrototypeOf(cursor);
+    } catch {
+      return false;
+    }
+  }
+  return cursor === null;
+}
+
+function hasPrototypeInChain(candidate: object, targetProto: object): boolean {
+  let cursor: object | null;
+  try {
+    cursor = objGetPrototypeOf(candidate);
+  } catch {
+    return true;
+  }
+  let depth = 0;
+  while (cursor !== null && depth++ < 32) {
+    if (cursor === targetProto) return true;
+    try {
+      cursor = objGetPrototypeOf(cursor);
+    } catch {
+      return true;
+    }
+  }
+  return cursor !== null;
+}
+
+function cloneDescriptorToNullProto(desc: PropertyDescriptor): PropertyDescriptor {
+  const copy = objCreate(null) as PropertyDescriptor;
+  if (objHasOwn(desc, 'enumerable') && desc.enumerable !== undefined) copy.enumerable = desc.enumerable;
+  if (objHasOwn(desc, 'configurable') && desc.configurable !== undefined) copy.configurable = desc.configurable;
+  if (objHasOwn(desc, 'value')) {
+    copy.value = desc.value;
+    if (objHasOwn(desc, 'writable') && desc.writable !== undefined) copy.writable = desc.writable;
+  } else {
+    if (objHasOwn(desc, 'get') && desc.get !== undefined) copy.get = desc.get;
+    if (objHasOwn(desc, 'set') && desc.set !== undefined) copy.set = desc.set;
+  }
+  return copy;
+}
+
+/**
+ * Attaches fulfillment/rejection callbacks to a native Promise without invoking
+ * `Promise.prototype.then`, `Promise.prototype.constructor`, or `Promise[Symbol.species]`.
+ * Returns `'adopted'` if `candidate` was a genuine native Promise and handlers were attached,
+ * `'not-promise'` if `candidate` is not a native Promise, or `'unadoptable'` if it is a
+ * non-patchable Promise whose `constructor` prevents safely bypassing `SpeciesConstructor`.
+ */
+function tryAdoptNativePromise(
+  candidate: object,
+  onFulfilled: (value: unknown) => void,
+  onRejected: (reason: unknown) => void,
+): 'adopted' | 'not-promise' | 'unadoptable' {
+  let hadOwnCtor = false;
+  let origCtorDesc: PropertyDescriptor | undefined;
+  let patchedCtor = false;
+  let safeWithoutPatch = false;
+  try {
+    hadOwnCtor = objHasOwn(candidate, 'constructor');
+    origCtorDesc = hadOwnCtor ? objGetOwnPropDesc(candidate, 'constructor') : undefined;
+    const canPatch = hadOwnCtor
+      ? Boolean(origCtorDesc && origCtorDesc.configurable)
+      : objIsExtensible(candidate);
+    if (canPatch) {
+      objDefineProperty(candidate, 'constructor', makeDescriptor(undefined, false, true, true));
+      patchedCtor = true;
+    } else {
+      safeWithoutPatch = resolvesConstructorToUndefined(candidate);
+      if (!safeWithoutPatch && hasPrototypeInChain(candidate, NativePromise.prototype)) {
+        return 'unadoptable';
+      }
+    }
+    // Own `constructor: undefined` makes ECMA-262 SpeciesConstructor return %Promise% directly
+    // without touching Promise.prototype.constructor or Promise[Symbol.species].
+    reflectApply(promiseThen, candidate, [onFulfilled, onRejected]);
+    return 'adopted';
+  } catch {
+    // If `constructor` resolved to undefined (patched or innate), the only TypeError from
+    // promiseThen is the Promise internal-slot brand check (not a native Promise).
+    if (patchedCtor || safeWithoutPatch) return 'not-promise';
+    // Non-Promise non-extensible objects (e.g. Object.freeze({ a: 1 })) fail the brand check
+    // before SpeciesConstructor runs.
+    return hasPrototypeInChain(candidate, NativePromise.prototype) ? 'unadoptable' : 'not-promise';
+  } finally {
+    if (patchedCtor) {
+      try {
+        if (hadOwnCtor && origCtorDesc) {
+          objDefineProperty(candidate, 'constructor', cloneDescriptorToNullProto(origCtorDesc));
+        } else {
+          reflectDeleteProperty(candidate, 'constructor');
+        }
+      } catch { /* Best-effort restore. */ }
+    }
+  }
 }
 
 export class AttemptLedger<T> {
@@ -69,37 +260,54 @@ export class AttemptLedger<T> {
     if (size >= MAX_UPDATE_ATTEMPTS) throw new NativeError('UPDATE_ATTEMPT_LIMIT');
     // Admit synchronously; the callback cannot run before its own pending state exists.
     const id = size + 1;
+    const attempt: Attempt<T> = objCreate(null) as Attempt<T>;
+    attempt.state = makePendingState<T>(id);
+
     const promise = new NativePromise<T>((resolve, reject) => {
-      void reflectApply(promiseThen, resolvedUndefined(), [() => {
+      let settled = false;
+      const settleFulfilled = (value: unknown) => {
+        if (settled) return;
+        settled = true;
+        safeResolve<T>(resolve, reject, value);
+      };
+      const settleRejected = (reason: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(reason);
+      };
+
+      scheduleMicrotask(() => {
         let out: unknown;
         try {
           out = run();
         } catch (error) {
-          reject(error);
+          settleRejected(error);
           return;
         }
-        let adopted = false;
         if (typeof out === 'object' && out !== null) {
-          try {
-            reflectApply(promiseThen, out, [resolve, reject]);
-            adopted = true;
-          } catch {
-            // Non-Promise values (including plain objects or custom thenables) fall through to resolve.
+          const status = tryAdoptNativePromise(out, settleFulfilled, settleRejected);
+          if (status === 'adopted') return;
+          if (status === 'unadoptable') {
+            settleRejected(new NativeError('UPDATE_ATTEMPT_FAILED'));
+            return;
           }
         }
-        if (!adopted) resolve(out as T);
-      }]);
+        settleFulfilled(out);
+      });
     });
-    const attempt: Attempt<T> = objCreate(null) as Attempt<T>;
-    attempt.state = makePendingState<T>(id);
-    defineReadonlyData(attempt, 'promise', promise);
-    reflectApply(mapSet, this.#attempts, [id, attempt]);
-    // Both handlers are attached immediately, including when the caller only polls read().
-    // Completion has no public setter or caller-selected identity.
+
+    // Pin own `constructor: undefined` on the owned promise so attaching the state-sync
+    // reactions never touches Promise.prototype.constructor or Promise[Symbol.species].
+    objDefineProperty(promise, 'constructor', makeDescriptor(undefined, false, false, false));
+    // Attach both reactions immediately (before any caller wait() subscriber) so attempt.state
+    // always matches the owned promise outcome and polled-only rejections never go unhandled.
     void reflectApply(promiseThen, promise, [
       (result: T) => { attempt.state = makeCompletedState<T>(id, result); },
       () => { attempt.state = makeFailedState<T>(id); },
     ]);
+
+    defineReadonlyData(attempt, 'promise', promise);
+    reflectApply(mapSet, this.#attempts, [id, attempt]);
     return id;
   }
 
