@@ -2,9 +2,10 @@
  * Unsigned D5 instruction builders. Pure data: no message, blockhash, fee payer, signature or send. No
  * System Program instruction is ever produced, so a durable-nonce advance cannot be smuggled in here.
  */
+import { sha256 } from '@noble/hashes/sha2.js';
 import { createCoreError, createOperationId } from '../../domain/index.ts';
 import type { CoreErrorCode, CoreResult } from '../../schemas/index.ts';
-import { associatedTokenAddress, SYSTEM_PROGRAM_ID, SPL_PROGRAM_ID } from './address.ts';
+import { ATA_PROGRAM_ID, SYSTEM_PROGRAM_ID, SPL_PROGRAM_ID } from './address.ts';
 import { isBoundSolanaTrade, type BoundSolanaTrade } from './bind.ts';
 import { failureCode, fail, U64_MAX } from './codec.ts';
 
@@ -28,6 +29,18 @@ const stringCharCodeAt = String.prototype.charCodeAt;
 const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const BASE58_MAP = new Int8Array(128).fill(-1);
 for (let i = 0; i < 58; i++) BASE58_MAP[reflectApply(stringCharCodeAt, BASE58, [i]) as number] = i;
+
+const P = (1n << 255n) - 19n;
+function modPow(base: bigint, exponent: bigint): bigint {
+  let acc = 1n, factor = base % P;
+  for (let rest = exponent; rest > 0n; rest >>= 1n) {
+    if (rest & 1n) acc = acc * factor % P;
+    factor = factor * factor % P;
+  }
+  return acc;
+}
+const D = (P - 121665n) * modPow(121666n, P - 2n) % P;
+const PDA_MARKER = new TextEncoder().encode('ProgramDerivedAddress');
 
 function bytes8(
   b0: number, b1: number, b2: number, b3: number, b4: number, b5: number, b6: number, b7: number,
@@ -99,6 +112,40 @@ function decodeKey32(input: unknown): Uint8Array {
   for (let i = 0; i < bodyLen; i++) out[leading + i] = body[bodyLen - 1 - i]!;
   if (encodeBase58Local(out, 0, 32) !== input) return fail('INVALID_INPUT');
   return out;
+}
+
+const SPL_PROGRAM_BYTES = decodeKey32(SPL_PROGRAM_ID);
+const ATA_PROGRAM_BYTES = decodeKey32(ATA_PROGRAM_ID);
+
+function isOnCurve32(bytes32: Uint8Array): boolean {
+  let y = 0n;
+  for (let index = 31; index >= 0; index--) y = (y << 8n) | NativeBigInt(bytes32[index]!);
+  y = (y & ((1n << 255n) - 1n)) % P;
+  const y2 = y * y % P;
+  const u = (y2 - 1n + P) % P, v = (D * y2 + 1n) % P;
+  const legendre = modPow(u * v % P, (P - 1n) / 2n);
+  return legendre === 0n || legendre === 1n;
+}
+
+/** Local prototype-immune canonical original-SPL ATA derivation (matches address.ts). */
+function deriveSplAta(owner: string, mint: string): string {
+  const ownerBytes = decodeKey32(owner);
+  const mintBytes = decodeKey32(mint);
+  const buf = new NativeUint8Array(150);
+  for (let i = 0; i < 32; i++) {
+    buf[i] = ownerBytes[i]!;
+    buf[32 + i] = SPL_PROGRAM_BYTES[i]!;
+    buf[64 + i] = mintBytes[i]!;
+    buf[97 + i] = ATA_PROGRAM_BYTES[i]!;
+  }
+  for (let i = 0; i < 21; i++) buf[129 + i] = PDA_MARKER[i]!;
+  for (let bump = 255; bump >= 0; bump--) {
+    buf[96] = bump;
+    let candidate: Uint8Array;
+    try { candidate = sha256(buf); } catch { return fail('INVALID_INPUT'); }
+    if (!isOnCurve32(candidate)) return encodeBase58Local(candidate, 0, 32);
+  }
+  return fail('INVALID_INPUT');
 }
 
 function hexNibble(code: number): number {
@@ -274,7 +321,7 @@ export function buildPayout(trade: BoundSolanaTrade, outcome: 'released' | 'refu
     def(metas, 0, meta(bound.escrow.address, true));
     def(metas, 1, meta(vault, true));
     def(metas, 2, meta(mint, false));
-    def(metas, 3, meta(associatedTokenAddress(recipient, mint).address, true));
+    def(metas, 3, meta(deriveSplAta(recipient, mint), true));
     def(metas, 4, meta(SPL_PROGRAM_ID, false));
     return instruction(bound, metas, 5, DISC_PAYOUT_SPL, 8);
   });

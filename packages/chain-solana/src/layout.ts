@@ -39,6 +39,7 @@ const objectProto = Object.prototype;
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
 const objectFreeze = Object.freeze;
+const objectIs = Object.is;
 const objectGetPrototypeOf = Object.getPrototypeOf;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const reflectApply = Reflect.apply;
@@ -73,13 +74,14 @@ function snapshotBytes(
   code: CoreErrorCode = 'INTEGRITY_FAILURE',
 ): Uint8Array {
   if (typeof input !== 'object' || input === null) return fail(code);
-  let proto: unknown;
   let tag: unknown;
+  let proto: unknown;
   try {
-    proto = objectGetPrototypeOf(input);
     tag = reflectApply(typedArrayTagGet, input, []);
+    if (tag !== 'Uint8Array') return fail(code);
+    proto = objectGetPrototypeOf(input);
   } catch { return fail(code); }
-  if (proto !== uint8Proto || tag !== 'Uint8Array') return fail(code);
+  if (proto !== uint8Proto) return fail(code);
   let backing: unknown;
   let byteOffset: number;
   let byteLength: number;
@@ -241,7 +243,11 @@ export function escrowRentMinimum(bytes: Uint8Array): bigint | null {
 /** The same rule for any account size: (128 + dataLength) * lamportsPerByteYear * threshold, or null. */
 export function rentExemptMinimum(bytes: Uint8Array, dataLength: number): bigint | null {
   const snap = snapshotBytes(bytes, RENT_BYTES, RENT_BYTES);
-  if (typeof dataLength !== 'number' || !numberIsSafeInteger(dataLength) || dataLength < 0) return fail();
+  if (
+    typeof dataLength !== 'number' || !numberIsSafeInteger(dataLength) || dataLength < 0 || objectIs(dataLength, -0)
+  ) {
+    return fail();
+  }
   const lamportsPerByteYear = readU64At(snap, 0);
   const threshold = hexRange(snap, 8, 8);
   const base = (128n + NativeBigInt(dataLength)) * lamportsPerByteYear;

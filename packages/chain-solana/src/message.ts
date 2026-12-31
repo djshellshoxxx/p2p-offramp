@@ -25,6 +25,8 @@ import type { SolanaAccountMeta, SolanaInstruction } from './instructions.ts';
 export const MAX_TRANSACTION_BYTES = 1232;
 export const SIGNATURE_BYTES = 64;
 const MAX_KEYS = 255;
+/** Maximum instructions that can fit in a <= 1232-byte legacy message (69B min overhead, >= 3B per instruction). */
+const MAX_DECOMPILED_INSTRUCTIONS = 387;
 
 export interface LegacyMessageHeader {
   readonly numRequiredSignatures: number; readonly numReadonlySigned: number; readonly numReadonlyUnsigned: number;
@@ -41,12 +43,15 @@ const NativeUint8Array = Uint8Array;
 const NativeArray = Array;
 const NativeBigInt = BigInt;
 const NativeNumber = Number;
+const nativeStructuredClone = structuredClone;
 const uint8Proto = NativeUint8Array.prototype;
 const arrayProto = NativeArray.prototype;
 const objectProto = Object.prototype;
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
 const objectFreeze = Object.freeze;
+const objectHasOwn = Object.hasOwn;
+const objectIs = Object.is;
 const objectGetPrototypeOf = Object.getPrototypeOf;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const reflectApply = Reflect.apply;
@@ -80,6 +85,19 @@ function def(target: object, key: PropertyKey, value: unknown): void {
   objectDefineProperty(target, key, desc);
 }
 
+function isNonNegSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && numberIsSafeInteger(value) && value >= 0 && !objectIs(value, -0);
+}
+
+function isOwnEnumData(desc: PropertyDescriptor | undefined): desc is PropertyDescriptor & { value: unknown } {
+  return desc !== undefined && objectHasOwn(desc, 'enumerable') && desc.enumerable === true &&
+    objectHasOwn(desc, 'value');
+}
+
+function assertNotProxy(value: unknown, code: CoreErrorCode): void {
+  try { nativeStructuredClone(value); } catch { return fail(code); }
+}
+
 interface RawBytesView { readonly view: Uint8Array; readonly length: number }
 
 function inspectBytes(
@@ -88,13 +106,13 @@ function inspectBytes(
   code: CoreErrorCode,
 ): RawBytesView {
   if (typeof input !== 'object' || input === null) return fail(code);
-  let proto: unknown;
   let tag: unknown;
+  let proto: unknown;
   try {
-    proto = objectGetPrototypeOf(input);
     tag = reflectApply(typedArrayTagGet, input, []);
+    if (tag !== 'Uint8Array') return fail(code);
+    proto = objectGetPrototypeOf(input);
   } catch { return fail(code); }
-  if (tag !== 'Uint8Array') return fail(code);
   if (!allowSubclass && proto !== uint8Proto) return fail(code);
   let backing: unknown;
   let byteOffset: number;
@@ -199,25 +217,35 @@ function readStrictArray(
   if (typeof input !== 'object' || input === null) return fail(code);
   let isArr: boolean;
   let proto: unknown;
-  let ownKeys: (string | symbol)[];
+  let lenDesc: PropertyDescriptor | undefined;
   try {
     isArr = arrayIsArray(input);
+    if (!isArr) return fail(code);
     proto = objectGetPrototypeOf(input);
-    ownKeys = reflectOwnKeys(input);
+    if (proto !== arrayProto) return fail(code);
+    lenDesc = objectGetOwnPropertyDescriptor(input, 'length');
   } catch { return fail(code); }
-  if (!isArr || proto !== arrayProto) return fail(code);
-  let lenDesc: PropertyDescriptor | undefined;
-  try { lenDesc = objectGetOwnPropertyDescriptor(input, 'length'); } catch { return fail(code); }
-  if (!lenDesc || !('value' in lenDesc) || typeof lenDesc.value !== 'number') return fail(code);
+  if (!lenDesc || !objectHasOwn(lenDesc, 'value') || !isNonNegSafeInt(lenDesc.value)) return fail(code);
   const len = lenDesc.value;
-  if (!numberIsSafeInteger(len) || len < minLen) return fail(code);
+  if (len < minLen) return fail(code);
+  if (len > maxLen) {
+    if (overLimitCode === code) return fail(code);
+    // Probe bounded prefix without calling Reflect.ownKeys on multi-million-element arrays.
+    for (let i = 0; i <= maxLen; i++) {
+      let desc: PropertyDescriptor | undefined;
+      try { desc = objectGetOwnPropertyDescriptor(input, i); } catch { return fail(code); }
+      if (!isOwnEnumData(desc)) return fail(code);
+    }
+    return fail(overLimitCode);
+  }
+  let ownKeys: (string | symbol)[];
+  try { ownKeys = reflectOwnKeys(input); } catch { return fail(code); }
   if (ownKeys.length !== len + 1) return fail(code);
-  if (len > maxLen) return fail(overLimitCode);
   const out = new NativeArray<unknown>(len);
   for (let i = 0; i < len; i++) {
     let desc: PropertyDescriptor | undefined;
     try { desc = objectGetOwnPropertyDescriptor(input, i); } catch { return fail(code); }
-    if (!desc || !desc.enumerable || !('value' in desc)) return fail(code);
+    if (!isOwnEnumData(desc)) return fail(code);
     def(out, i, desc.value);
   }
   return out;
@@ -231,20 +259,21 @@ function readStrictPlainObject(
   if (typeof input !== 'object' || input === null) return fail(code);
   let isArr: boolean;
   let proto: unknown;
-  let ownKeys: (string | symbol)[];
   try {
     isArr = arrayIsArray(input);
+    if (isArr) return fail(code);
     proto = objectGetPrototypeOf(input);
-    ownKeys = reflectOwnKeys(input);
   } catch { return fail(code); }
-  if (isArr || (proto !== objectProto && proto !== null)) return fail(code);
+  if (proto !== objectProto && proto !== null) return fail(code);
+  let ownKeys: (string | symbol)[];
+  try { ownKeys = reflectOwnKeys(input); } catch { return fail(code); }
   if (ownKeys.length !== expectedKeys.length) return fail(code);
   const out = objectCreate(null) as Record<string, unknown>;
   for (let i = 0; i < expectedKeys.length; i++) {
     const key = expectedKeys[i]!;
     let desc: PropertyDescriptor | undefined;
     try { desc = objectGetOwnPropertyDescriptor(input, key); } catch { return fail(code); }
-    if (!desc || !desc.enumerable || !('value' in desc)) return fail(code);
+    if (!isOwnEnumData(desc)) return fail(code);
     out[key] = desc.value;
   }
   return out;
@@ -278,9 +307,7 @@ function writeCompactU16(target: Uint8Array, offset: number, value: number): num
 
 /** compact-u16 (ShortU16): 7 bits per byte, low bits first, continuation bit 0x80, at most 3 bytes. */
 export function encodeCompactU16(value: number): Uint8Array {
-  if (typeof value !== 'number' || !numberIsSafeInteger(value) || value < 0 || value > 0xffff) {
-    return fail('INVALID_INPUT');
-  }
+  if (!isNonNegSafeInt(value) || value > 0xffff) return fail('INVALID_INPUT');
   const out = new NativeUint8Array(compactU16Length(value));
   writeCompactU16(out, 0, value);
   return out;
@@ -291,7 +318,7 @@ function decodeCompactFromView(
   len: number,
   offset: number,
 ): { readonly value: number; readonly next: number } {
-  if (typeof offset !== 'number' || !numberIsSafeInteger(offset) || offset < 0 || offset >= len) return fail();
+  if (!isNonNegSafeInt(offset) || offset >= len) return fail();
   let value = 0;
   for (let index = 0; index < 3; index++) {
     if (offset + index >= len) return fail();
@@ -347,6 +374,13 @@ export function compileLegacyMessage(
   const uniqueKeys: string[] = new NativeArray<string>(0);
   let uniqueCount = 0;
 
+  const resolveKey = (k: unknown): Uint8Array => {
+    if (typeof k !== 'string') return fail('INVALID_INPUT');
+    const cached = bytesByKey[k];
+    if (cached !== undefined) return cached;
+    return decodeKey32(k, 'INVALID_INPUT');
+  };
+
   const addKey = (key: string, keyBytes: Uint8Array, signer: boolean, writable: boolean) => {
     const existing = flagsByKey[key];
     if (existing === undefined) {
@@ -364,19 +398,20 @@ export function compileLegacyMessage(
     }
   };
 
-  let dataTooBig = false;
+  let minWireBytes = 65 + 3 + 1 + 32 + 32 + compactU16Length(rawIxs.length);
   const snappedIxs = new NativeArray<SnapIx>(rawIxs.length);
   for (let i = 0; i < rawIxs.length; i++) {
     const ixObj = readStrictPlainObject(rawIxs[i], IX_KEYS, 'INVALID_INPUT');
     const programId = ixObj.programId;
-    const progBytes = decodeKey32(programId, 'INVALID_INPUT');
+    const progBytes = resolveKey(programId);
     if (programId === feePayer) return fail('INVALID_INPUT');
     const rawMetas = readStrictArray(ixObj.accounts, 0, MAX_TRANSACTION_BYTES, 'INVALID_INPUT', 'LIMIT_EXCEEDED');
+    const rawData = inspectBytes(ixObj.data, false, 'INVALID_INPUT');
     const snappedMetas = new NativeArray<SnapMeta>(rawMetas.length);
     for (let j = 0; j < rawMetas.length; j++) {
       const mObj = readStrictPlainObject(rawMetas[j], META_KEYS, 'INVALID_INPUT');
       const pubkey = mObj.pubkey;
-      const pkBytes = decodeKey32(pubkey, 'INVALID_INPUT');
+      const pkBytes = resolveKey(pubkey);
       const isSigner = mObj.isSigner;
       const isWritable = mObj.isWritable;
       if (typeof isSigner !== 'boolean' || typeof isWritable !== 'boolean') return fail('INVALID_INPUT');
@@ -388,22 +423,21 @@ export function compileLegacyMessage(
       def(snappedMetas, j, sm as unknown as SnapMeta);
     }
     addKey(programId as string, progBytes, false, false);
-    const rawData = inspectBytes(ixObj.data, false, 'INVALID_INPUT');
-    let dataCopy: Uint8Array;
-    if (rawData.length > MAX_TRANSACTION_BYTES) {
-      dataTooBig = true;
-      dataCopy = new NativeUint8Array(0);
-    } else {
-      dataCopy = new NativeUint8Array(rawData.length);
-      for (let b = 0; b < rawData.length; b++) dataCopy[b] = rawData.view[b]!;
+    minWireBytes += 1 + compactU16Length(rawMetas.length) + rawMetas.length +
+      compactU16Length(rawData.length) + rawData.length;
+    if (rawData.length > MAX_TRANSACTION_BYTES || minWireBytes > MAX_TRANSACTION_BYTES) {
+      return fail('LIMIT_EXCEEDED');
     }
+    const dataCopy = new NativeUint8Array(rawData.length);
+    for (let b = 0; b < rawData.length; b++) dataCopy[b] = rawData.view[b]!;
     const six = objectCreate(null) as Record<string, unknown>;
     six.programId = programId;
     six.accounts = snappedMetas;
     six.data = dataCopy;
     def(snappedIxs, i, six as unknown as SnapIx);
   }
-  if (dataTooBig) return fail('LIMIT_EXCEEDED');
+  // Refuse Proxy containers/objects without calling getters (all own fields are verified data properties).
+  assertNotProxy(instructions, 'INVALID_INPUT');
 
   addKey(feePayer, payerBytes, true, true);
   if (uniqueCount > MAX_KEYS) return fail('LIMIT_EXCEEDED');
@@ -567,11 +601,9 @@ export function decompileInstructions(message: LegacyMessageV1): readonly Solana
   const readonlySigned = hdrObj.numReadonlySigned;
   const readonlyUnsigned = hdrObj.numReadonlyUnsigned;
   if (
-    typeof signers !== 'number' || !numberIsSafeInteger(signers) || signers < 1 || signers > 0x7f ||
-    typeof readonlySigned !== 'number' || !numberIsSafeInteger(readonlySigned) ||
-    readonlySigned < 0 || readonlySigned >= signers ||
-    typeof readonlyUnsigned !== 'number' || !numberIsSafeInteger(readonlyUnsigned) ||
-    readonlyUnsigned < 0 || readonlyUnsigned > MAX_KEYS
+    !isNonNegSafeInt(signers) || signers < 1 || signers > 0x7f ||
+    !isNonNegSafeInt(readonlySigned) || readonlySigned >= signers ||
+    !isNonNegSafeInt(readonlyUnsigned) || readonlyUnsigned > MAX_KEYS
   ) {
     return fail('INVALID_INPUT');
   }
@@ -588,21 +620,25 @@ export function decompileInstructions(message: LegacyMessageV1): readonly Solana
     seen[k as string] = true;
     def(keys, i, k as string);
   }
-  const rawIxs = readStrictArray(msgObj.instructions, 0, MAX_TRANSACTION_BYTES, 'INVALID_INPUT');
+  const rawIxs = readStrictArray(msgObj.instructions, 0, MAX_DECOMPILED_INSTRUCTIONS, 'INVALID_INPUT');
+  let wireBytes = 3 + compactU16Length(keyCount) + keyCount * 32 + 32 + compactU16Length(rawIxs.length);
+  if (wireBytes > MAX_TRANSACTION_BYTES) return fail('INVALID_INPUT');
   const out = new NativeArray<SolanaInstruction>(rawIxs.length);
   for (let i = 0; i < rawIxs.length; i++) {
     const ixObj = readStrictPlainObject(rawIxs[i], CIX_KEYS, 'INVALID_INPUT');
     const progIdx = ixObj.programIdIndex;
-    if (typeof progIdx !== 'number' || !numberIsSafeInteger(progIdx) || progIdx < 1 || progIdx >= keyCount) {
+    if (!isNonNegSafeInt(progIdx) || progIdx < 1 || progIdx >= keyCount) {
       return fail('INVALID_INPUT');
     }
     const rawAccs = readStrictArray(ixObj.accounts, 0, MAX_TRANSACTION_BYTES, 'INVALID_INPUT');
+    const rawData = inspectBytes(ixObj.data, false, 'INVALID_INPUT');
+    wireBytes += 1 + compactU16Length(rawAccs.length) + rawAccs.length +
+      compactU16Length(rawData.length) + rawData.length;
+    if (wireBytes > MAX_TRANSACTION_BYTES) return fail('INVALID_INPUT');
     const metas = new NativeArray<SolanaAccountMeta>(rawAccs.length);
     for (let j = 0; j < rawAccs.length; j++) {
       const idx = rawAccs[j];
-      if (typeof idx !== 'number' || !numberIsSafeInteger(idx) || idx < 0 || idx >= keyCount) {
-        return fail('INVALID_INPUT');
-      }
+      if (!isNonNegSafeInt(idx) || idx >= keyCount) return fail('INVALID_INPUT');
       const isWritable = idx < signers ? idx < signers - readonlySigned : idx < keyCount - readonlyUnsigned;
       const m = objectCreate(objectProto) as Record<string, unknown>;
       def(m, 'pubkey', keys[idx]!);
@@ -610,13 +646,16 @@ export function decompileInstructions(message: LegacyMessageV1): readonly Solana
       def(m, 'isWritable', isWritable);
       def(metas, j, objectFreeze(m) as unknown as SolanaAccountMeta);
     }
-    const data = snapshotBytes(ixObj.data, 0, MAX_TRANSACTION_BYTES, 'INVALID_INPUT');
+    const data = new NativeUint8Array(rawData.length);
+    for (let b = 0; b < rawData.length; b++) data[b] = rawData.view[b]!;
     const ix = objectCreate(objectProto) as Record<string, unknown>;
     def(ix, 'programId', keys[progIdx]!);
     def(ix, 'accounts', objectFreeze(metas));
     def(ix, 'data', data);
     def(out, i, objectFreeze(ix) as unknown as SolanaInstruction);
   }
+  // Refuse Proxy containers/objects without calling getters (all own fields are verified data properties).
+  assertNotProxy(message, 'INVALID_INPUT');
   return objectFreeze(out);
 }
 
@@ -643,6 +682,7 @@ export function encodeTransaction(signatures: readonly Uint8Array[], message: Ui
   for (let i = 0; i < signers; i++) {
     def(copiedSigs, i, snapshotBytes(rawSigs[i], SIGNATURE_BYTES, SIGNATURE_BYTES, 'INVALID_INPUT'));
   }
+  assertNotProxy(signatures, 'INVALID_INPUT');
   const totalLen = transactionLength(signers, msgLen);
   if (totalLen > MAX_TRANSACTION_BYTES) return fail('LIMIT_EXCEEDED');
   const out = new NativeUint8Array(totalLen);
