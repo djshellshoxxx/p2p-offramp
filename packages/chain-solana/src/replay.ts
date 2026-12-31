@@ -14,12 +14,11 @@ import type {
   VaultSessionAuthority, VaultSessionLease,
 } from '../../schemas/index.ts';
 import {
-  checkSolanaPeerAcceptance, exactData, snapshotPeerAcceptance, type SolanaPeerAcceptanceV1, type SolanaPeerContext,
-  type SolanaPeerProof, type SolanaPeerVerification, type SolanaRole,
+  exactData, snapshotPeerAcceptance, verifySolanaPeerAcceptance, type SolanaPeerAcceptanceV1,
+  type SolanaPeerContext, type SolanaPeerProof, type SolanaPeerVerification, type SolanaRole,
 } from './acceptance.ts';
 import { isBoundSolanaTrade, type BoundSolanaTrade } from './bind.ts';
 import { SolanaFailure } from './codec.ts';
-import { bytesOf } from './offchain.ts';
 
 const NativeArray = Array;
 const NativeBigInt = BigInt;
@@ -47,6 +46,10 @@ const weakMapSet = WeakMap.prototype.set;
 const solanaFailureProto = SolanaFailure.prototype;
 const typedArrayProto = objectGetPrototypeOf(NativeUint8Array.prototype);
 const typedArrayTagGet = objectGetOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag)!.get!;
+const typedArrayByteLengthGet = objectGetOwnPropertyDescriptor(typedArrayProto, 'byteLength')!.get!;
+const typedArraySet = objectGetOwnPropertyDescriptor(typedArrayProto, 'set')!.value as (
+  src: ArrayLike<number>, offset?: number,
+) => void;
 
 const hashSha256 = sha256;
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -65,17 +68,11 @@ const B64URL_MAP = (() => {
   return table;
 })();
 const OWNED_FAILURES = new NativeWeakMap<object, CoreErrorCode>();
-const VALID_ERROR_CODES = (() => {
-  const map = objectCreate(null) as Record<string, true>;
-  const list: readonly CoreErrorCode[] = [
-    'INVALID_INPUT', 'UNSUPPORTED_VERSION', 'UNSUPPORTED_PROVIDER', 'WRONG_CHAIN', 'UNAUTHORIZED',
-    'USER_REJECTED', 'LOCKED', 'CONFLICT', 'UNAVAILABLE', 'TIMEOUT', 'CANCELLED', 'LIMIT_EXCEEDED',
-    'INTEGRITY_FAILURE', 'BROADCAST_UNKNOWN', 'EXPIRED',
-  ];
-  for (let i = 0; i < list.length; i++) map[list[i]!] = true;
-  return map;
-})();
 let diagnosticSequence = 0n;
+
+function byteLen(bytes: Uint8Array): number {
+  return reflectApply(typedArrayByteLengthGet, bytes, []) as number;
+}
 
 function asciiBytes(text: string): Uint8Array {
   const out = new NativeUint8Array(text.length);
@@ -83,7 +80,7 @@ function asciiBytes(text: string): Uint8Array {
   return out;
 }
 
-function hexLocal(bytes: Uint8Array, length = bytes.length): string {
+function hexLocal(bytes: Uint8Array, length = byteLen(bytes)): string {
   let out = '';
   for (let i = 0; i < length; i++) {
     const b = bytes[i]!;
@@ -127,6 +124,10 @@ const ENTRY_FIELDS = objectFreeze([
   'termsHash', 'acceptBeforeSeconds', 'networkId', 'deploymentId', 'genesisHash', 'programId', 'seller', 'buyer',
 ]);
 const PARTY_FIELDS = objectFreeze(['wallet', 'ownMessagingKey', 'counterpartyMessagingKey', 'notAfterSeconds']);
+const STATEMENT_FIELDS = objectFreeze([
+  'v', 'role', 'wallet', 'ownMessagingKey', 'counterpartyMessagingKey', 'networkId',
+  'deploymentId', 'genesisHash', 'programId', 'termsHash', 'notAfterSeconds',
+]);
 const LEDGER_CTX_FIELDS = objectFreeze([
   'role', 'ownMessagingKey', 'counterpartyMessagingKey', 'envelopeExpiresAtSeconds',
 ]);
@@ -138,6 +139,15 @@ function def(target: object, key: PropertyKey, value: unknown): void {
   desc.enumerable = true;
   desc.writable = false;
   desc.configurable = false;
+  objectDefineProperty(target, key, desc);
+}
+
+function defMut(target: object, key: PropertyKey, value: unknown): void {
+  const desc = objectCreate(null) as PropertyDescriptor;
+  desc.value = value;
+  desc.enumerable = true;
+  desc.writable = true;
+  desc.configurable = true;
   objectDefineProperty(target, key, desc);
 }
 
@@ -161,7 +171,8 @@ function isBoxedString(value: object): boolean {
 }
 
 function zeroize(bytes: Uint8Array): void {
-  for (let i = 0; i < bytes.length; i++) bytes[i] = 0;
+  const len = byteLen(bytes);
+  for (let i = 0; i < len; i++) bytes[i] = 0;
 }
 
 function failLocal(code: CoreErrorCode = 'INTEGRITY_FAILURE'): never {
@@ -173,22 +184,26 @@ function failLocal(code: CoreErrorCode = 'INTEGRITY_FAILURE'): never {
   throw err;
 }
 
+/** Unforgeable module-private WeakMap lookup only: never trusts external prototype/descriptor shapes. */
 function ownFailureCode(error: unknown, fallback: CoreErrorCode): CoreErrorCode {
   if (typeof error !== 'object' || error === null) return fallback;
   const owned = reflectApply(weakMapGet, OWNED_FAILURES, [error]) as CoreErrorCode | undefined;
-  if (owned !== undefined) return owned;
+  return owned !== undefined ? owned : fallback;
+}
+
+function copyBytes64(input: unknown): Uint8Array {
+  if (typeof input !== 'object' || input === null) return failLocal('INVALID_INPUT');
+  let length: number;
   try {
-    if (objectGetPrototypeOf(error) !== solanaFailureProto) return fallback;
-    const desc = objectGetOwnPropertyDescriptor(error, 'code');
-    if (
-      desc !== undefined && objectHasOwn(desc, 'value') &&
-      desc.writable === false && desc.configurable === false && desc.enumerable === true &&
-      typeof desc.value === 'string' && VALID_ERROR_CODES[desc.value] === true
-    ) {
-      return desc.value as CoreErrorCode;
-    }
-  } catch { return fallback; }
-  return fallback;
+    if (reflectApply(typedArrayTagGet, input, []) !== 'Uint8Array') return failLocal('INVALID_INPUT');
+    length = reflectApply(typedArrayByteLengthGet, input, []) as number;
+  } catch { return failLocal('INVALID_INPUT'); }
+  if (length !== 64) return failLocal('INVALID_INPUT');
+  const out = new NativeUint8Array(64);
+  try {
+    reflectApply(typedArraySet, out, [input]);
+  } catch { return failLocal('INVALID_INPUT'); }
+  return out;
 }
 
 function createOperationIdLocal(): string {
@@ -294,7 +309,7 @@ function u64ToDecimal(value: bigint): string {
 
 function encodeBase64urlLocal(bytes: Uint8Array): string {
   let out = '';
-  const len = bytes.length;
+  const len = byteLen(bytes);
   let i = 0;
   for (; i + 2 < len; i += 3) {
     const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
@@ -489,7 +504,7 @@ class StrictJsonParser {
 }
 
 function parseStrictJsonBytesLocal(bytes: Uint8Array, maxBytes: number): unknown {
-  if (bytes.length > maxBytes) return failLocal('INTEGRITY_FAILURE');
+  if (byteLen(bytes) > maxBytes) return failLocal('INTEGRITY_FAILURE');
   let text: string;
   try { text = reflectApply(utf8Decode, utf8Decoder, [bytes]) as string; } catch {
     return failLocal('INTEGRITY_FAILURE');
@@ -508,6 +523,8 @@ function exactIntegrityData(input: unknown, fields: readonly string[]): Record<s
     if (proto !== objectProto && proto !== null) return failLocal('INTEGRITY_FAILURE');
     const expected = objectCreate(null) as Record<string, true>;
     for (let i = 0; i < fields.length; i++) expected[fields[i]!] = true;
+    if (expected['0'] !== true && objectHasOwn(input, '0')) return failLocal('INTEGRITY_FAILURE');
+    if (expected['length'] !== true && objectHasOwn(input, 'length')) return failLocal('INTEGRITY_FAILURE');
     const keys = reflectOwnKeys(input);
     if (keys.length !== fields.length) return failLocal('INTEGRITY_FAILURE');
     for (let i = 0; i < keys.length; i++) {
@@ -599,10 +616,10 @@ function sortByHash<T extends { readonly termsHash: string }>(items: readonly T[
     const cur = items[i]!;
     let pos = i;
     while (pos > 0 && byHash(out[pos - 1]!, cur) > 0) {
-      out[pos] = out[pos - 1]!;
+      defMut(out, pos, out[pos - 1]!);
       pos--;
     }
-    out[pos] = cur;
+    defMut(out, pos, cur);
   }
   return out;
 }
@@ -664,7 +681,7 @@ function decode(record: PrivateRecordV1 | null): State {
       seen[termsHash] = true;
       const item = makeTombstone(termsHash, acceptBefore);
       if (i > 0 && byHash(tombstones[i - 1]!, item) >= 0) return failLocal('INTEGRITY_FAILURE');
-      tombstones[i] = item;
+      defMut(tombstones, i, item);
     }
     const acceptances = new NativeArray<Entry>(rawAcceptances.length);
     for (let i = 0; i < rawAcceptances.length; i++) {
@@ -693,7 +710,7 @@ function decode(record: PrivateRecordV1 | null): State {
         return failLocal('INTEGRITY_FAILURE');
       }
       if (i > 0 && byHash(acceptances[i - 1]!, entry) >= 0) return failLocal('INTEGRITY_FAILURE');
-      acceptances[i] = entry;
+      defMut(acceptances, i, entry);
     }
     const state = objectCreate(null) as Record<string, unknown>;
     state.watermark = watermark;
@@ -739,7 +756,7 @@ function serializeStateJson(state: State): string {
 function encode(state: State): PrivateRecordV1 {
   const bytes = asciiBytes(serializeStateJson(state));
   try {
-    if (bytes.length > MAX_RECORD_BYTES) return failLocal('LIMIT_EXCEEDED');
+    if (byteLen(bytes) > MAX_RECORD_BYTES) return failLocal('LIMIT_EXCEEDED');
     const out = objectCreate(objectProto) as Record<string, unknown>;
     def(out, 'id', SOLANA_PEER_REPLAY_RECORD_ID);
     def(out, 'kind', 'preference');
@@ -760,7 +777,7 @@ function evict(state: State, now: bigint): boolean {
       dropped = true;
       if (value > state.watermark) state.watermark = value;
     } else {
-      keptAcc[keptAcc.length] = row;
+      defMut(keptAcc, keptAcc.length, row);
     }
   }
   const keptTomb = new NativeArray<Tombstone>();
@@ -771,7 +788,7 @@ function evict(state: State, now: bigint): boolean {
       dropped = true;
       if (value > state.watermark) state.watermark = value;
     } else {
-      keptTomb[keptTomb.length] = row;
+      defMut(keptTomb, keptTomb.length, row);
     }
   }
   if (!dropped) return false;
@@ -781,11 +798,23 @@ function evict(state: State, now: bigint): boolean {
 }
 
 function vaultValue<T>(result: unknown): T {
-  if (typeof result !== 'object' || result === null) return failLocal('UNAVAILABLE');
-  const isOk = ownProp(result, 'ok');
-  if (isOk === true) return ownProp(result, 'value') as T;
-  const errObj = ownProp(result, 'error');
-  const code = typeof errObj === 'object' && errObj !== null ? ownProp(errObj, 'code') : undefined;
+  let isOk: unknown;
+  let valueDesc: PropertyDescriptor | undefined;
+  let code: unknown;
+  try {
+    if (typeof result !== 'object' || result === null) return failLocal('UNAVAILABLE');
+    isOk = ownProp(result, 'ok');
+    if (isOk === true) {
+      if (!objectHasOwn(result, 'value')) return failLocal('UNAVAILABLE');
+      valueDesc = objectGetOwnPropertyDescriptor(result, 'value');
+      if (valueDesc === undefined || !objectHasOwn(valueDesc, 'value')) return failLocal('UNAVAILABLE');
+      return valueDesc.value as T;
+    }
+    const errObj = ownProp(result, 'error');
+    code = typeof errObj === 'object' && errObj !== null ? ownProp(errObj, 'code') : undefined;
+  } catch {
+    return failLocal('UNAVAILABLE');
+  }
   if (
     code === 'LOCKED' || code === 'CONFLICT' || code === 'CANCELLED' || code === 'LIMIT_EXCEEDED' ||
     code === 'UNSUPPORTED_VERSION'
@@ -804,17 +833,21 @@ interface Snapshot {
 function snapshot(contextInput: unknown, proofInput: unknown): Snapshot {
   const owned = new NativeArray<Uint8Array>();
   try {
-    const context = exactData(contextInput, LEDGER_CTX_FIELDS);
-    const proof = exactData(proofInput, PROOF_FIELDS);
-    let termsSignature: Uint8Array;
-    let acceptanceSignature: Uint8Array;
+    let context: Record<string, unknown>;
+    let proof: Record<string, unknown>;
+    let rawStmt: Record<string, unknown>;
     try {
-      termsSignature = bytesOf(proof.termsSignature, 64, 64);
-      owned[owned.length] = termsSignature;
-      acceptanceSignature = bytesOf(proof.acceptanceSignature, 64, 64);
-      owned[owned.length] = acceptanceSignature;
+      context = exactData(contextInput, LEDGER_CTX_FIELDS);
+      proof = exactData(proofInput, PROOF_FIELDS);
     } catch { return failLocal('INVALID_INPUT'); }
-    const statement = snapshotPeerAcceptance(proof.statement);
+    const termsSignature = copyBytes64(proof.termsSignature);
+    defMut(owned, owned.length, termsSignature);
+    const acceptanceSignature = copyBytes64(proof.acceptanceSignature);
+    defMut(owned, owned.length, acceptanceSignature);
+    try { rawStmt = exactData(proof.statement, STATEMENT_FIELDS); } catch { return failLocal('INVALID_INPUT'); }
+    if (rawStmt.v !== 1) return failLocal('UNSUPPORTED_VERSION');
+    let statement: SolanaPeerAcceptanceV1;
+    try { statement = snapshotPeerAcceptance(rawStmt); } catch { return failLocal('INVALID_INPUT'); }
     const ctxObj = objectCreate(objectProto) as Record<string, unknown>;
     def(ctxObj, 'role', context.role);
     def(ctxObj, 'ownMessagingKey', context.ownMessagingKey);
@@ -881,14 +914,16 @@ export class SolanaPeerReplayLedger {
   #closed = false;
   #busy = false;
   constructor(vault: VaultPort, session: VaultSession, clock: SolanaLedgerClock) {
-    if (
-      typeof vault !== 'object' || vault === null ||
-      typeof vault.read !== 'function' || typeof vault.commit !== 'function' ||
-      typeof vault.captureSession !== 'function' ||
-      typeof clock !== 'object' || clock === null || typeof clock.nowSeconds !== 'function'
-    ) {
+    let validPorts = false;
+    try {
+      validPorts = typeof vault === 'object' && vault !== null &&
+        typeof vault.read === 'function' && typeof vault.commit === 'function' &&
+        typeof vault.captureSession === 'function' &&
+        typeof clock === 'object' && clock !== null && typeof clock.nowSeconds === 'function';
+    } catch {
       failLocal('INVALID_INPUT');
     }
+    if (!validPorts) failLocal('INVALID_INPUT');
     this.#vault = vault;
     this.#clock = clock;
     let captured: Result<VaultSessionLease>;
@@ -896,21 +931,26 @@ export class SolanaPeerReplayLedger {
       failLocal('UNAVAILABLE');
     }
     const lease = vaultValue<VaultSessionLease>(captured);
-    if (
-      typeof lease !== 'object' || lease === null ||
-      typeof lease.current !== 'function' || typeof lease.dispose !== 'function'
-    ) {
+    let validLease = false;
+    try {
+      validLease = typeof lease === 'object' && lease !== null &&
+        typeof lease.current === 'function' && typeof lease.dispose === 'function';
+    } catch {
       failLocal('UNAVAILABLE');
     }
+    if (!validLease) failLocal('UNAVAILABLE');
     this.#lease = lease;
   }
   #current(): { readonly sessionId: string; readonly revision: number } {
     if (this.#closed) return failLocal('LOCKED');
-    let current: Readonly<VaultSession> | null | undefined;
-    try { current = this.#lease.current(); } catch { return failLocal('LOCKED'); }
-    if (this.#closed || typeof current !== 'object' || current === null) return failLocal('LOCKED');
-    const sessionId = ownProp(current, 'sessionId');
-    const revision = ownProp(current, 'revision');
+    let sessionId: unknown;
+    let revision: unknown;
+    try {
+      const current = this.#lease.current();
+      if (this.#closed || typeof current !== 'object' || current === null) return failLocal('LOCKED');
+      sessionId = ownProp(current, 'sessionId');
+      revision = ownProp(current, 'revision');
+    } catch { return failLocal('LOCKED'); }
     if (typeof sessionId !== 'string' || typeof revision !== 'number' || !numberIsSafeInteger(revision)) {
       return failLocal('LOCKED');
     }
@@ -947,7 +987,11 @@ export class SolanaPeerReplayLedger {
       let commitRes: unknown;
       try {
         commitRes = await this.#vault.commit(session.sessionId, session.revision, mutations, undefined, guard);
-      } catch {
+      } catch (error) {
+        if (typeof error === 'object' && error !== null &&
+          reflectApply(weakMapGet, OWNED_FAILURES, [error]) !== undefined) {
+          throw error;
+        }
         return failLocal('UNAVAILABLE');
       }
       vaultValue(commitRes);
@@ -979,7 +1023,9 @@ export class SolanaPeerReplayLedger {
         def(peerCtx, 'counterpartyMessagingKey', copy.context.counterpartyMessagingKey);
         def(peerCtx, 'nowSeconds', u64ToDecimal(now));
         def(peerCtx, 'envelopeExpiresAtSeconds', copy.context.envelopeExpiresAtSeconds);
-        const verified = checkSolanaPeerAcceptance(trade, peerCtx as unknown as SolanaPeerContext, copy.proof);
+        const verRes = verifySolanaPeerAcceptance(trade, peerCtx as unknown as SolanaPeerContext, copy.proof);
+        if (!verRes.ok) return failLocal(verRes.error.code);
+        const verified = verRes.value;
         const statement = verified.statement;
         const tradeTerms = ownProp(trade, 'terms') as object;
         const acceptBefore = ownProp(tradeTerms, 'acceptBeforeSeconds') as string;
@@ -1020,7 +1066,7 @@ export class SolanaPeerReplayLedger {
             statement.termsHash, acceptBefore, statement.networkId, statement.deploymentId,
             statement.genesisHash, statement.programId, null, null,
           );
-          state.acceptances[state.acceptances.length] = entry;
+          defMut(state.acceptances, state.acceptances.length, entry);
         }
         if (statement.role === 'seller') entry.seller = party;
         else entry.buyer = party;
@@ -1069,10 +1115,10 @@ export class SolanaPeerReplayLedger {
       }
       const nextAcc = new NativeArray<Entry>();
       for (let i = 0; i < state.acceptances.length; i++) {
-        if (state.acceptances[i]!.termsHash !== termsHash) nextAcc[nextAcc.length] = state.acceptances[i]!;
+        if (state.acceptances[i]!.termsHash !== termsHash) defMut(nextAcc, nextAcc.length, state.acceptances[i]!);
       }
       state.acceptances = nextAcc;
-      state.tombstones[state.tombstones.length] = makeTombstone(termsHash, u64ToDecimal(acceptBefore));
+      defMut(state.tombstones, state.tombstones.length, makeTombstone(termsHash, u64ToDecimal(acceptBefore)));
       const out = objectCreate(null) as Record<string, unknown>;
       out.changed = true;
       out.result = undefined;

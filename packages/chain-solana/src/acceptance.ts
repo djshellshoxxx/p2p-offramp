@@ -11,7 +11,8 @@ import type { CoreError, CoreErrorCode, CoreResult, RecoveryAction } from '../..
 import { isBoundSolanaTrade, type BoundSolanaTrade } from './bind.ts';
 import { SolanaFailure } from './codec.ts';
 import {
-  bytesOf, decodeOffchainMessageV1, encodeOffchainMessageV1, MAX_OFFCHAIN_MESSAGE_BYTES, verifyEd25519StrictAll,
+  decodeOffchainMessageV1, encodeOffchainMessageV1, MAX_OFFCHAIN_MESSAGE_BYTES, OFFCHAIN_VERSION,
+  verifyEd25519StrictAll,
 } from './offchain.ts';
 
 export const SOLANA_TERMS_CONSENT_DOMAIN = 'p2p-offramp/solana/terms-consent/v1';
@@ -81,6 +82,10 @@ const weakMapSet = WeakMap.prototype.set;
 const solanaFailureProto = SolanaFailure.prototype;
 const typedArrayProto = objectGetPrototypeOf(NativeUint8Array.prototype);
 const typedArrayTagGet = objectGetOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag)!.get!;
+const typedArrayByteLengthGet = objectGetOwnPropertyDescriptor(typedArrayProto, 'byteLength')!.get!;
+const typedArraySet = objectGetOwnPropertyDescriptor(typedArrayProto, 'set')!.value as (
+  src: ArrayLike<number>, offset?: number,
+) => void;
 
 const hashSha256 = sha256;
 const SecpPoint = secp256k1.Point;
@@ -91,6 +96,10 @@ const getRandomValuesFn = cryptoGlobal && typeof cryptoGlobal.getRandomValues ==
   ? cryptoGlobal.getRandomValues.bind(cryptoGlobal)
   : null;
 
+const SIGNING_DOMAIN = new NativeUint8Array([
+  0xff, 0x73, 0x6f, 0x6c, 0x61, 0x6e, 0x61, 0x20, 0x6f, 0x66, 0x66, 0x63, 0x68, 0x61, 0x69, 0x6e,
+]);
+const DOMAIN_BYTES = 16;
 const U64_MAX = (1n << 64n) - 1n;
 const HEX = '0123456789abcdef';
 const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -99,18 +108,8 @@ const BASE58_MAP = (() => {
   for (let i = 0; i < BASE58.length; i++) table[BASE58.charCodeAt(i)] = i;
   return table;
 })();
-const MIN_OFFCHAIN_BYTES = 18 + 32 + 1;
+const MIN_OFFCHAIN_BYTES = DOMAIN_BYTES + 2 + 32 + 1;
 const OWNED_FAILURES = new NativeWeakMap<object, CoreErrorCode>();
-const VALID_ERROR_CODES = (() => {
-  const map = objectCreate(null) as Record<string, true>;
-  const list: readonly CoreErrorCode[] = [
-    'INVALID_INPUT', 'UNSUPPORTED_VERSION', 'UNSUPPORTED_PROVIDER', 'WRONG_CHAIN', 'UNAUTHORIZED',
-    'USER_REJECTED', 'LOCKED', 'CONFLICT', 'UNAVAILABLE', 'TIMEOUT', 'CANCELLED', 'LIMIT_EXCEEDED',
-    'INTEGRITY_FAILURE', 'BROADCAST_UNKNOWN', 'EXPIRED',
-  ];
-  for (let i = 0; i < list.length; i++) map[list[i]!] = true;
-  return map;
-})();
 let diagnosticSequence = 0n;
 
 const TERMS_FIELDS = objectFreeze([
@@ -149,6 +148,10 @@ const ACCEPTANCE_LINES: Layout<SolanaPeerAcceptanceV1> = objectFreeze([
   objectFreeze(['not-after', 'notAfterSeconds'] as const),
 ]);
 
+function byteLen(bytes: Uint8Array): number {
+  return reflectApply(typedArrayByteLengthGet, bytes, []) as number;
+}
+
 function def(target: object, key: PropertyKey, value: unknown): void {
   const desc = objectCreate(null) as PropertyDescriptor;
   desc.value = value;
@@ -186,22 +189,27 @@ function failLocal(code: CoreErrorCode = 'INTEGRITY_FAILURE'): never {
   throw err;
 }
 
+/** Unforgeable module-private WeakMap lookup only: never trusts external prototype/descriptor shapes. */
 function ownFailureCode(error: unknown, fallback: CoreErrorCode): CoreErrorCode {
   if (typeof error !== 'object' || error === null) return fallback;
   const owned = reflectApply(weakMapGet, OWNED_FAILURES, [error]) as CoreErrorCode | undefined;
-  if (owned !== undefined) return owned;
+  return owned !== undefined ? owned : fallback;
+}
+
+function copyBytesBounded(input: unknown, minimum: number, maximum: number): Uint8Array {
+  if (typeof input !== 'object' || input === null) return failLocal('INVALID_INPUT');
+  let length: number;
   try {
-    if (objectGetPrototypeOf(error) !== solanaFailureProto) return fallback;
-    const desc = objectGetOwnPropertyDescriptor(error, 'code');
-    if (
-      desc !== undefined && objectHasOwn(desc, 'value') &&
-      desc.writable === false && desc.configurable === false && desc.enumerable === true &&
-      typeof desc.value === 'string' && VALID_ERROR_CODES[desc.value] === true
-    ) {
-      return desc.value as CoreErrorCode;
-    }
-  } catch { return fallback; }
-  return fallback;
+    if (reflectApply(typedArrayTagGet, input, []) !== 'Uint8Array') return failLocal('INVALID_INPUT');
+    length = reflectApply(typedArrayByteLengthGet, input, []) as number;
+  } catch { return failLocal('INVALID_INPUT'); }
+  if (length > maximum) return failLocal('LIMIT_EXCEEDED');
+  if (length < minimum) return failLocal('INVALID_INPUT');
+  const out = new NativeUint8Array(length);
+  try {
+    reflectApply(typedArraySet, out, [input]);
+  } catch { return failLocal('INVALID_INPUT'); }
+  return out;
 }
 
 function createOperationIdLocal(): string {
@@ -266,15 +274,16 @@ function createReadOnlyError(code: CoreErrorCode): CoreError {
 }
 
 function encodeBase58Local(bytes: Uint8Array): string {
+  const len = byteLen(bytes);
   let value = 0n;
-  for (let i = 0; i < bytes.length; i++) value = (value << 8n) | NativeBigInt(bytes[i]!);
+  for (let i = 0; i < len; i++) value = (value << 8n) | NativeBigInt(bytes[i]!);
   let out = '';
   while (value > 0n) {
     out = BASE58[NativeNumber(value % 58n)]! + out;
     value /= 58n;
   }
   let prefix = '';
-  for (let i = 0; i < bytes.length && bytes[i] === 0; i++) prefix += '1';
+  for (let i = 0; i < len && bytes[i] === 0; i++) prefix += '1';
   return prefix + out;
 }
 
@@ -306,8 +315,9 @@ function decodeKey32(input: unknown, code: CoreErrorCode = 'INVALID_INPUT'): Uin
 }
 
 function hexLocal(bytes: Uint8Array): string {
+  const len = byteLen(bytes);
   let out = '';
-  for (let i = 0; i < bytes.length; i++) {
+  for (let i = 0; i < len; i++) {
     const b = bytes[i]!;
     out += HEX[(b >> 4) & 0x0f]! + HEX[b & 0x0f]!;
   }
@@ -359,8 +369,9 @@ function u64ToDecimal(value: bigint): string {
 }
 
 function equalBytesLocal(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  const len = byteLen(a);
+  if (len !== byteLen(b)) return false;
+  for (let i = 0; i < len; i++) if (a[i] !== b[i]) return false;
   return true;
 }
 
@@ -396,8 +407,10 @@ export function exactData(input: unknown, fields: readonly string[]): Record<str
       const fDesc = objectGetOwnPropertyDescriptor(fields, i);
       if (!isOwnEnumData(fDesc) || typeof fDesc.value !== 'string') return failLocal('INVALID_INPUT');
       expected[fDesc.value] = true;
-      fieldNames[i] = fDesc.value;
+      def(fieldNames, i, fDesc.value);
     }
+    if (expected['0'] !== true && objectHasOwn(input, '0')) return failLocal('INVALID_INPUT');
+    if (expected['length'] !== true && objectHasOwn(input, 'length')) return failLocal('INVALID_INPUT');
     const keys = reflectOwnKeys(input);
     if (keys.length !== fieldCount) return failLocal('INVALID_INPUT');
     for (let i = 0; i < keys.length; i++) {
@@ -521,11 +534,18 @@ const termsText = (statement: SolanaTermsConsentV1): string =>
   bodyText(SOLANA_TERMS_CONSENT_DOMAIN, TERMS_CONSENT_SENTENCE, TERMS_LINES, statement);
 const acceptanceText = (statement: SolanaPeerAcceptanceV1): string =>
   bodyText(SOLANA_PEER_ACCEPTANCE_DOMAIN, PEER_ACCEPTANCE_SENTENCE, ACCEPTANCE_LINES, statement);
+
+function encodeWrapped(signers: readonly Uint8Array[], body: Uint8Array): Uint8Array {
+  if (DOMAIN_BYTES + 2 + 32 * signers.length + byteLen(body) > MAX_OFFCHAIN_MESSAGE_BYTES) {
+    return failLocal('LIMIT_EXCEEDED');
+  }
+  try { return encodeOffchainMessageV1(signers, body); } catch { return failLocal('INVALID_INPUT'); }
+}
+
 const termsMessage = (statement: SolanaTermsConsentV1): Uint8Array =>
-  encodeOffchainMessageV1([decodeKey32(statement.seller), decodeKey32(statement.buyer)],
-    asciiEncode(termsText(statement)));
+  encodeWrapped([decodeKey32(statement.seller), decodeKey32(statement.buyer)], asciiEncode(termsText(statement)));
 const acceptanceMessage = (statement: SolanaPeerAcceptanceV1): Uint8Array =>
-  encodeOffchainMessageV1([decodeKey32(statement.wallet)], asciiEncode(acceptanceText(statement)));
+  encodeWrapped([decodeKey32(statement.wallet)], asciiEncode(acceptanceText(statement)));
 
 /** Terms consent rebuilt from the locally bound trade (registry ids and native identities), never a message. */
 function termsConsentOf(trade: BoundSolanaTrade): SolanaTermsConsentV1 {
@@ -644,16 +664,17 @@ function isForeignVersionLine(line: string, domain: string): boolean {
 function lines(body: Uint8Array, domain: string, sentence: string, count: number): string[] {
   const expectedTotal = count + 2;
   const parts = new NativeArray<string>(expectedTotal);
+  const bodyLen = byteLen(body);
   let partIdx = 0;
   let cur = '';
-  for (let i = 0; i < body.length; i++) {
+  for (let i = 0; i < bodyLen; i++) {
     const b = body[i]!;
     if (b === 0x0a) {
       if (partIdx === 0 && cur !== domain) {
         return failLocal(isForeignVersionLine(cur, domain) ? 'UNSUPPORTED_VERSION' : 'INVALID_INPUT');
       }
       if (partIdx >= expectedTotal - 1) return failLocal('INVALID_INPUT');
-      parts[partIdx++] = cur;
+      def(parts, partIdx++, cur);
       cur = '';
     } else {
       cur += stringFromCharCode(b);
@@ -662,13 +683,13 @@ function lines(body: Uint8Array, domain: string, sentence: string, count: number
   if (partIdx === 0 && cur !== domain) {
     return failLocal(isForeignVersionLine(cur, domain) ? 'UNSUPPORTED_VERSION' : 'INVALID_INPUT');
   }
-  parts[partIdx++] = cur;
+  def(parts, partIdx++, cur);
   if (parts[0] !== domain) {
     return failLocal(isForeignVersionLine(parts[0]!, domain) ? 'UNSUPPORTED_VERSION' : 'INVALID_INPUT');
   }
   if (partIdx !== expectedTotal || parts[1] !== sentence) return failLocal('INVALID_INPUT');
   const out = new NativeArray<string>(count);
-  for (let i = 0; i < count; i++) out[i] = parts[i + 2]!;
+  for (let i = 0; i < count; i++) def(out, i, parts[i + 2]!);
   return out;
 }
 
@@ -693,10 +714,23 @@ function fields<T>(values: readonly string[], layout: Layout<T>): Record<string,
   return out;
 }
 
+function decodeOffchainWrapped(rawBytes: Uint8Array) {
+  try {
+    return decodeOffchainMessageV1(rawBytes);
+  } catch {
+    let domainMatches = true;
+    for (let i = 0; i < DOMAIN_BYTES; i++) {
+      if (rawBytes[i] !== SIGNING_DOMAIN[i]) { domainMatches = false; break; }
+    }
+    return failLocal(domainMatches && rawBytes[DOMAIN_BYTES] !== OFFCHAIN_VERSION
+      ? 'UNSUPPORTED_VERSION' : 'INVALID_INPUT');
+  }
+}
+
 /** Strict decode of signed bytes; the re-encoding must reproduce them exactly. */
 function decodeTermsConsent(bytes: unknown): SolanaTermsConsentV1 {
-  const rawBytes = bytesOf(bytes, MIN_OFFCHAIN_BYTES, MAX_OFFCHAIN_MESSAGE_BYTES);
-  const message = decodeOffchainMessageV1(rawBytes);
+  const rawBytes = copyBytesBounded(bytes, MIN_OFFCHAIN_BYTES, MAX_OFFCHAIN_MESSAGE_BYTES);
+  const message = decodeOffchainWrapped(rawBytes);
   if (message.signers.length !== 2) return failLocal('INVALID_INPUT');
   const raw = fields(lines(message.body, SOLANA_TERMS_CONSENT_DOMAIN, TERMS_CONSENT_SENTENCE, TERMS_LINES.length),
     TERMS_LINES);
@@ -706,8 +740,8 @@ function decodeTermsConsent(bytes: unknown): SolanaTermsConsentV1 {
 }
 
 function decodePeerAcceptance(bytes: unknown): SolanaPeerAcceptanceV1 {
-  const rawBytes = bytesOf(bytes, MIN_OFFCHAIN_BYTES, MAX_OFFCHAIN_MESSAGE_BYTES);
-  const message = decodeOffchainMessageV1(rawBytes);
+  const rawBytes = copyBytesBounded(bytes, MIN_OFFCHAIN_BYTES, MAX_OFFCHAIN_MESSAGE_BYTES);
+  const message = decodeOffchainWrapped(rawBytes);
   if (message.signers.length !== 1) return failLocal('INVALID_INPUT');
   const raw = fields(lines(message.body, SOLANA_PEER_ACCEPTANCE_DOMAIN, PEER_ACCEPTANCE_SENTENCE,
     ACCEPTANCE_LINES.length), ACCEPTANCE_LINES);
@@ -745,8 +779,8 @@ export function checkSolanaPeerAcceptance(
     const envelopeExpiry = seconds(context.envelopeExpiresAtSeconds, false);
     const statement = snapshotPeerAcceptance(proof.statement);
     try {
-      termsSignature = bytesOf(proof.termsSignature, 64, 64);
-      acceptanceSignature = bytesOf(proof.acceptanceSignature, 64, 64);
+      termsSignature = copyBytesBounded(proof.termsSignature, 64, 64);
+      acceptanceSignature = copyBytesBounded(proof.acceptanceSignature, 64, 64);
     } catch { return failLocal('INVALID_INPUT'); }
     if (
       statement.networkId !== consent.networkId || statement.deploymentId !== consent.deploymentId ||
@@ -783,8 +817,8 @@ export function checkSolanaPeerAcceptance(
     def(out, 'effectiveNotAfterSeconds', u64ToDecimal(deadline));
     return objectFreeze(out) as unknown as SolanaPeerVerification;
   } finally {
-    if (termsSignature !== null) for (let i = 0; i < termsSignature.length; i++) termsSignature[i] = 0;
-    if (acceptanceSignature !== null) for (let i = 0; i < acceptanceSignature.length; i++) acceptanceSignature[i] = 0;
+    if (termsSignature !== null) for (let i = 0; i < 64; i++) termsSignature[i] = 0;
+    if (acceptanceSignature !== null) for (let i = 0; i < 64; i++) acceptanceSignature[i] = 0;
   }
 }
 

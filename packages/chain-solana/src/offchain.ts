@@ -33,23 +33,29 @@ const solanaFailureProto = SolanaFailure.prototype;
 const typedArrayProto = objectGetPrototypeOf(NativeUint8Array.prototype);
 const typedArrayTagGet = objectGetOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag)!.get!;
 const typedArrayByteLengthGet = objectGetOwnPropertyDescriptor(typedArrayProto, 'byteLength')!.get!;
-const typedArrayByteOffsetGet = objectGetOwnPropertyDescriptor(typedArrayProto, 'byteOffset')!.get!;
-const typedArrayBackingGet = objectGetOwnPropertyDescriptor(typedArrayProto, 'buffer')!.get!;
+const typedArraySet = objectGetOwnPropertyDescriptor(typedArrayProto, 'set')!.value as (
+  src: ArrayLike<number>, offset?: number,
+) => void;
 
 /** Module-private: a typed array cannot be frozen, so callers never receive this instance. */
 const SIGNING_DOMAIN = new NativeUint8Array([
   0xff, 0x73, 0x6f, 0x6c, 0x61, 0x6e, 0x61, 0x20, 0x6f, 0x66, 0x66, 0x63, 0x68, 0x61, 0x69, 0x6e,
 ]);
+const DOMAIN_BYTES = 16;
 export const OFFCHAIN_VERSION = 1;
 /** Hardware-wallet bound for the whole message (PACKET_DATA_SIZE, the Ledger app limit). */
 export const MAX_OFFCHAIN_MESSAGE_BYTES = 1232;
 /** This profile signs alone (acceptance) or with the counterparty (terms consent). */
 export const MAX_OFFCHAIN_SIGNERS = 2;
-const HEADER_BYTES = SIGNING_DOMAIN.length + 2;
+const HEADER_BYTES = DOMAIN_BYTES + 2;
 const MAX_VERIFY_PAIRS = 64;
 const MAX_VERIFY_MESSAGE_BYTES = 1_048_576;
 
 export interface OffchainMessageV1 { readonly signers: readonly Uint8Array[]; readonly body: Uint8Array }
+
+function byteLen(bytes: Uint8Array): number {
+  return reflectApply(typedArrayByteLengthGet, bytes, []) as number;
+}
 
 function def(target: object, key: PropertyKey, value: unknown): void {
   const desc = objectCreate(null) as PropertyDescriptor;
@@ -57,6 +63,15 @@ function def(target: object, key: PropertyKey, value: unknown): void {
   desc.enumerable = true;
   desc.writable = false;
   desc.configurable = false;
+  objectDefineProperty(target, key, desc);
+}
+
+function defMut(target: object, key: PropertyKey, value: unknown): void {
+  const desc = objectCreate(null) as PropertyDescriptor;
+  desc.value = value;
+  desc.enumerable = true;
+  desc.writable = true;
+  desc.configurable = true;
   objectDefineProperty(target, key, desc);
 }
 
@@ -74,7 +89,8 @@ function isOwnEnumData(desc: PropertyDescriptor | undefined): desc is PropertyDe
 }
 
 function zeroize(bytes: Uint8Array): void {
-  for (let i = 0; i < bytes.length; i++) bytes[i] = 0;
+  const len = byteLen(bytes);
+  for (let i = 0; i < len; i++) bytes[i] = 0;
 }
 
 /** Byte length through the intrinsic getters, so a subclass or proxy cannot report a different size. */
@@ -88,22 +104,16 @@ export function bytesOf(input: unknown, minimum: number, maximum: number): Uint8
   }
   if (typeof input !== 'object' || input === null) return failLocal('INVALID_INPUT');
   let length: number;
-  let offset: number;
-  let backing: unknown;
   try {
     if (reflectApply(typedArrayTagGet, input, []) !== 'Uint8Array') return failLocal('INVALID_INPUT');
     length = reflectApply(typedArrayByteLengthGet, input, []) as number;
-    offset = reflectApply(typedArrayByteOffsetGet, input, []) as number;
-    backing = reflectApply(typedArrayBackingGet, input, []);
   } catch { return failLocal('INVALID_INPUT'); }
   if (length > maximum) return failLocal('LIMIT_EXCEEDED');
   if (length < minimum) return failLocal('INVALID_INPUT');
-  let view: Uint8Array;
-  try {
-    view = new NativeUint8Array(backing as never, offset, length);
-  } catch { return failLocal('INVALID_INPUT'); }
   const out = new NativeUint8Array(length);
-  for (let i = 0; i < length; i++) out[i] = view[i]!;
+  try {
+    reflectApply(typedArraySet, out, [input]);
+  } catch { return failLocal('INVALID_INPUT'); }
   return out;
 }
 
@@ -154,43 +164,45 @@ export function encodeOffchainMessageV1(signers: readonly Uint8Array[], body: Ui
     try { key = bytesOf(rawSigners[i], 32, 32); } catch { return failLocal('INVALID_INPUT'); }
     let pos = i;
     while (pos > 0 && compare(sorted[pos - 1]!, key) > 0) {
-      sorted[pos] = sorted[pos - 1]!;
+      defMut(sorted, pos, sorted[pos - 1]!);
       pos--;
     }
-    sorted[pos] = key;
+    defMut(sorted, pos, key);
   }
   for (let index = 1; index < count; index++) {
     if (compare(sorted[index - 1]!, sorted[index]!) === 0) return failLocal('INVALID_INPUT');
   }
   const maxBody = MAX_OFFCHAIN_MESSAGE_BYTES - HEADER_BYTES - 32 * count;
   const bodyBytes = bytesOf(body, 1, maxBody);
-  for (let i = 0; i < bodyBytes.length; i++) {
+  const bodyLength = byteLen(bodyBytes);
+  for (let i = 0; i < bodyLength; i++) {
     if (!profileByte(bodyBytes[i]!)) return failLocal('INVALID_INPUT');
   }
-  const total = HEADER_BYTES + 32 * count + bodyBytes.length;
+  const total = HEADER_BYTES + 32 * count + bodyLength;
   const out = new NativeUint8Array(total);
-  for (let i = 0; i < SIGNING_DOMAIN.length; i++) out[i] = SIGNING_DOMAIN[i]!;
-  out[SIGNING_DOMAIN.length] = OFFCHAIN_VERSION;
-  out[SIGNING_DOMAIN.length + 1] = count;
+  for (let i = 0; i < DOMAIN_BYTES; i++) out[i] = SIGNING_DOMAIN[i]!;
+  out[DOMAIN_BYTES] = OFFCHAIN_VERSION;
+  out[DOMAIN_BYTES + 1] = count;
   let offset = HEADER_BYTES;
   for (let s = 0; s < count; s++) {
     const key = sorted[s]!;
     for (let i = 0; i < 32; i++) out[offset++] = key[i]!;
   }
-  for (let i = 0; i < bodyBytes.length; i++) out[offset++] = bodyBytes[i]!;
+  for (let i = 0; i < bodyLength; i++) out[offset++] = bodyBytes[i]!;
   return out;
 }
 
 /** Strict decode: size first, exact domain, version 1 only, sorted unique signers, non-empty profile body. */
 export function decodeOffchainMessageV1(input: unknown): OffchainMessageV1 {
   const bytes = bytesOf(input, HEADER_BYTES + 32 + 1, MAX_OFFCHAIN_MESSAGE_BYTES);
-  for (let i = 0; i < SIGNING_DOMAIN.length; i++) {
+  const totalLen = byteLen(bytes);
+  for (let i = 0; i < DOMAIN_BYTES; i++) {
     if (bytes[i] !== SIGNING_DOMAIN[i]) return failLocal('INVALID_INPUT');
   }
-  if (bytes[SIGNING_DOMAIN.length] !== OFFCHAIN_VERSION) return failLocal('UNSUPPORTED_VERSION');
-  const count = bytes[SIGNING_DOMAIN.length + 1]!;
+  if (bytes[DOMAIN_BYTES] !== OFFCHAIN_VERSION) return failLocal('UNSUPPORTED_VERSION');
+  const count = bytes[DOMAIN_BYTES + 1]!;
   const bodyStart = HEADER_BYTES + 32 * count;
-  if (count < 1 || count > MAX_OFFCHAIN_SIGNERS || bodyStart >= bytes.length) return failLocal('INVALID_INPUT');
+  if (count < 1 || count > MAX_OFFCHAIN_SIGNERS || bodyStart >= totalLen) return failLocal('INVALID_INPUT');
   const signers = new NativeArray<Uint8Array>(count);
   for (let index = 0; index < count; index++) {
     const key = new NativeUint8Array(32);
@@ -199,7 +211,7 @@ export function decodeOffchainMessageV1(input: unknown): OffchainMessageV1 {
     if (index > 0 && compare(signers[index - 1]!, key) >= 0) return failLocal('INVALID_INPUT');
     def(signers, index, key);
   }
-  const bodyLen = bytes.length - bodyStart;
+  const bodyLen = totalLen - bodyStart;
   const body = new NativeUint8Array(bodyLen);
   for (let i = 0; i < bodyLen; i++) {
     const b = bytes[bodyStart + i]!;
@@ -232,7 +244,7 @@ const STRICT_VERIFY_OPTS = (() => {
 
 function littleEndian(bytes: Uint8Array): bigint {
   let value = 0n;
-  for (let index = bytes.length - 1; index >= 0; index--) value = (value << 8n) | NativeBigInt(bytes[index]!);
+  for (let index = byteLen(bytes) - 1; index >= 0; index--) value = (value << 8n) | NativeBigInt(bytes[index]!);
   return value;
 }
 type EdPoint = ReturnType<typeof Point.fromBytes>;
@@ -251,25 +263,29 @@ function strictPoint(bytes: Uint8Array): EdPoint | null {
 export function verifyEd25519StrictAll(
   publicKey: Uint8Array, pairs: readonly (readonly [signature: Uint8Array, message: Uint8Array])[],
 ): boolean {
-  const owned: Uint8Array[] = [];
+  const owned = new NativeArray<Uint8Array>();
   try {
     const keyCopy = bytesOf(publicKey, 32, 32);
-    owned[owned.length] = keyCopy;
+    defMut(owned, owned.length, keyCopy);
     const rawPairs = snapshotArray(pairs, 1, MAX_VERIFY_PAIRS);
     const snapPairs = new NativeArray<[Uint8Array, Uint8Array]>(rawPairs.length);
     for (let i = 0; i < rawPairs.length; i++) {
       const tuple = snapshotArray(rawPairs[i], 2, 2);
       const sigCopy = bytesOf(tuple[0], 64, 64);
-      owned[owned.length] = sigCopy;
+      defMut(owned, owned.length, sigCopy);
       const msgCopy = bytesOf(tuple[1], 0, MAX_VERIFY_MESSAGE_BYTES);
-      owned[owned.length] = msgCopy;
-      snapPairs[i] = [sigCopy, msgCopy];
+      defMut(owned, owned.length, msgCopy);
+      const pair = new NativeArray<Uint8Array>(2);
+      def(pair, 0, sigCopy);
+      def(pair, 1, msgCopy);
+      def(snapPairs, i, pair);
     }
     const A = strictPoint(keyCopy);
     if (!A || reflectApply(pointIsSmallOrder, A, []) || !reflectApply(pointIsTorsionFree, A, [])) return false;
     for (let i = 0; i < snapPairs.length; i++) {
       const sig = snapPairs[i]![0];
       const msg = snapPairs[i]![1];
+      const msgLen = byteLen(msg);
       const rBytes = new NativeUint8Array(32);
       const sBytes = new NativeUint8Array(32);
       for (let j = 0; j < 32; j++) {
@@ -279,10 +295,10 @@ export function verifyEd25519StrictAll(
       const s = littleEndian(sBytes);
       const R = strictPoint(rBytes);
       if (s >= L || !R || reflectApply(pointIsSmallOrder, R, [])) return false;
-      const hashInput = new NativeUint8Array(64 + msg.length);
+      const hashInput = new NativeUint8Array(64 + msgLen);
       for (let j = 0; j < 32; j++) hashInput[j] = rBytes[j]!;
       for (let j = 0; j < 32; j++) hashInput[32 + j] = keyCopy[j]!;
-      for (let j = 0; j < msg.length; j++) hashInput[64 + j] = msg[j]!;
+      for (let j = 0; j < msgLen; j++) hashInput[64 + j] = msg[j]!;
       const k = littleEndian(hashSha512(hashInput)) % L;
       const lhs = reflectApply(pointMultiplyUnsafe, PointBase, [s]) as EdPoint;
       const rhs = reflectApply(pointAdd, R, [reflectApply(pointMultiplyUnsafe, A, [k])]) as EdPoint;

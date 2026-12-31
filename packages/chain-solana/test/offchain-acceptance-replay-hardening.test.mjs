@@ -98,13 +98,17 @@ test('offchain: bytesOf, encode, decode & verifyEd25519StrictAll block proxies, 
   assert.equal(copied[0], 0x41);
   assert.equal(iterCalls, 0, 'bytesOf must not invoke [Symbol.iterator]');
 
-  // Detached backing buffer rejected; non-zero byteOffset slice and Buffer.from accepted cleanly.
+  // Detached backing buffer and out-of-bounds ResizableArrayBuffer rejected even when minimum = 0.
   const ab = new ArrayBuffer(64);
   const sub = new Uint8Array(ab, 16, 32).fill(0x42);
   assert.deepEqual(bytesOf(sub, 32, 32), new Uint8Array(32).fill(0x42));
   assert.deepEqual(bytesOf(Buffer.from(sub), 32, 32), new Uint8Array(32).fill(0x42));
   structuredClone(ab, { transfer: [ab] });
-  throwsCode(() => bytesOf(sub, 1, 64), 'INVALID_INPUT', 'detached');
+  throwsCode(() => bytesOf(sub, 0, 64), 'INVALID_INPUT', 'detached-min0');
+  const rab = new ArrayBuffer(64, { maxByteLength: 128 });
+  const rabView = new Uint8Array(rab, 16, 32).fill(0x43);
+  rab.resize(8);
+  throwsCode(() => bytesOf(rabView, 0, 64), 'INVALID_INPUT', 'oob-rab-min0');
 
   // encodeOffchainMessageV1 rejects 33-byte signer with INVALID_INPUT, huge body fast with LIMIT_EXCEEDED,
   // and sparse/getter/Proxy signers without calling getters.
@@ -129,11 +133,13 @@ test('offchain: bytesOf, encode, decode & verifyEd25519StrictAll block proxies, 
   assert.equal(getterHits, 0);
   assert.equal(arrGetHits, 0);
 
-  // verifyEd25519StrictAll refuses byte-view Proxies (0 traps), lying subclasses, and hostile pairs arrays.
+  // verifyEd25519StrictAll refuses byte-view Proxies (0 traps), OOB RAB views, lying subclasses & hostile pairs.
   const pub = ed25519.getPublicKey(SEEDS.seller);
   const msg = enc.encode('strict-test');
   const sig = ed25519.sign(msg, SEEDS.seller);
+  const emptySig = ed25519.sign(new Uint8Array(0), SEEDS.seller);
   assert.equal(verifyEd25519Strict(sig, msg, pub), true);
+  assert.equal(verifyEd25519Strict(emptySig, rabView, pub), false, 'OOB RAB must not verify as empty');
   assert.equal(verifyEd25519Strict(new Proxy(sig, handler), msg, pub), false);
   assert.equal(verifyEd25519Strict(sig, new Proxy(msg, handler), pub), false);
   assert.equal(verifyEd25519Strict(sig, msg, new Proxy(pub, handler)), false);
@@ -147,6 +153,35 @@ test('offchain: bytesOf, encode, decode & verifyEd25519StrictAll block proxies, 
   assert.equal(getterHits, 0);
   const tooMany = Array.from({ length: 65 }, () => [sig, msg]);
   assert.equal(verifyEd25519StrictAll(pub, tooMany), false);
+
+  // Finding 1 regression: Array.prototype[0] accessor cannot forge Ed25519 verification or leak owned buffers.
+  let leakedBufs = 0;
+  Object.defineProperty(Array.prototype, 0, {
+    configurable: true,
+    get() { return [sig, msg]; },
+    set(val) { if (val instanceof Uint8Array) leakedBufs++; },
+  });
+  try {
+    assert.equal(verifyEd25519Strict(new Uint8Array(64).fill(0xaa), enc.encode('forged'), pub), false);
+    assert.equal(leakedBufs, 0, 'owned buffers must never pass to Array.prototype[0] setter');
+  } finally {
+    delete Array.prototype[0];
+  }
+
+  // Finding 5 regression: Uint8Array.prototype.length pollution cannot corrupt encodeOffchainMessageV1.
+  Object.defineProperty(Uint8Array.prototype, 'length', { configurable: true, get: () => 0 });
+  try {
+    const encoded = encodeOffchainMessageV1([low], enc.encode('hello'));
+    const realLen = Reflect.apply(
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength').get,
+      encoded, [],
+    );
+    assert.equal(realLen, 18 + 32 + 5);
+    assert.equal(encoded[0], 0xff);
+    assert.equal(encoded[16], 1);
+  } finally {
+    delete Uint8Array.prototype.length;
+  }
 });
 
 test('acceptance: exactData O(1) bounds, Object.prototype.value guard, Symbol.hasInstance & forged errors', () => {
@@ -154,7 +189,7 @@ test('acceptance: exactData O(1) bounds, Object.prototype.value guard, Symbol.ha
   const ctx = contextFor('seller');
   const proof = proofFor(trade, 'seller');
 
-  // Reparented Uint8Array and boxed String must fail in O(1) before Reflect.ownKeys.
+  // Reparented Uint8Array/boxed String (direct AND Proxy-wrapped, Finding 4) must fail in O(1) before ownKeys.
   const repU8 = new Uint8Array(2_000_000);
   Object.setPrototypeOf(repU8, Object.prototype);
   const repStr = new String('a'.repeat(500_000));
@@ -162,7 +197,10 @@ test('acceptance: exactData O(1) bounds, Object.prototype.value guard, Symbol.ha
   const t0 = performance.now();
   throwsCode(() => exactData(repU8, ['v']), 'INVALID_INPUT', 'repU8');
   throwsCode(() => exactData(repStr, ['v']), 'INVALID_INPUT', 'repStr');
+  throwsCode(() => exactData(new Proxy(repU8, {}), ['v']), 'INVALID_INPUT', 'proxy-repU8');
+  throwsCode(() => exactData(new Proxy(repStr, {}), ['v']), 'INVALID_INPUT', 'proxy-repStr');
   expectErr(verifySolanaPeerAcceptance(trade, ctx, { ...proof, statement: repU8 }), 'INVALID_INPUT');
+  expectErr(verifySolanaPeerAcceptance(trade, ctx, { ...proof, statement: new Proxy(repU8, {}) }), 'INVALID_INPUT');
   expectErr(verifySolanaPeerAcceptance(trade, ctx, {
     ...proof, statement: { ...proof.statement, networkId: 'a'.repeat(20_000_000) },
   }), 'INVALID_INPUT');
@@ -299,52 +337,135 @@ test('replay: corrupted parties map to INTEGRITY_FAILURE, hostile vault/clock th
     + `"watermarkSeconds":"0","acceptances":[],"tombstones":[]}`;
   const protoJson = `{"__proto__":{},"format":"${SOLANA_PEER_REPLAY_FORMAT}",`
     + `"watermarkSeconds":"0","acceptances":[],"tombstones":[]}`;
-  // Non-canonical base64url: 1 byte "{" (0x7b = 011110_11) -> canonical "ew", non-canonical "ex" (low 4 bits != 0).
-  const badPadRec = {
-    id: SOLANA_PEER_REPLAY_RECORD_ID, kind: 'preference', schemaVersion: 1, payload: 'ex',
+  // Non-vacuous pad-bit tests (Finding 7): valid JSON padded with spaces to 1 mod 3 (rem=2) and 2 mod 3 (rem=3).
+  const b64Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const padToMod = (str, mod) => {
+    let out = str;
+    while (enc.encode(out).length % 3 !== mod) out += ' ';
+    return out;
   };
+  const flipLastBit = b64 => {
+    const idx = b64Alphabet.indexOf(b64[b64.length - 1]);
+    return b64.slice(0, -1) + b64Alphabet[idx ^ 1];
+  };
+  const goodMod1 = encodeBase64url(enc.encode(padToMod(validJson, 1)));
+  const goodMod2 = encodeBase64url(enc.encode(padToMod(validJson, 2)));
+  s1.vault.setStored({ id: SOLANA_PEER_REPLAY_RECORD_ID, kind: 'preference', schemaVersion: 1, payload: goodMod1 });
+  assert.equal((await ledger1.status(trade)).ok, true, 'canonical rem=2 payload must succeed');
+  s1.vault.setStored({ id: SOLANA_PEER_REPLAY_RECORD_ID, kind: 'preference', schemaVersion: 1, payload: goodMod2 });
+  assert.equal((await ledger1.status(trade)).ok, true, 'canonical rem=3 payload must succeed');
+  // Non-vacuous invalid UTF-8: 0xff inside "format" string (fatal:false would return UNSUPPORTED_VERSION).
+  const badUtf8Payload = encodeBase64url(cat(
+    enc.encode('{"format":"p2p-'), Uint8Array.of(0xff),
+    enc.encode('","watermarkSeconds":"0","acceptances":[],"tombstones":[]}'),
+  ));
   for (const [label, badRec] of [
     ['getter', getterRec],
     ['bom', { id: SOLANA_PEER_REPLAY_RECORD_ID, kind: 'preference', schemaVersion: 1, payload: bomPayload }],
     ['dup-key', makeRec(dupJson)],
     ['proto-key', makeRec(protoJson)],
-    ['bad-b64url-pad', badPadRec],
+    ['bad-b64url-rem2', {
+      id: SOLANA_PEER_REPLAY_RECORD_ID, kind: 'preference', schemaVersion: 1, payload: flipLastBit(goodMod1),
+    }],
+    ['bad-b64url-rem3', {
+      id: SOLANA_PEER_REPLAY_RECORD_ID, kind: 'preference', schemaVersion: 1, payload: flipLastBit(goodMod2),
+    }],
     ['invalid-utf8', {
-      id: SOLANA_PEER_REPLAY_RECORD_ID, kind: 'preference', schemaVersion: 1,
-      payload: encodeBase64url(Uint8Array.of(0xff, 0xfe, 0xfd)),
+      id: SOLANA_PEER_REPLAY_RECORD_ID, kind: 'preference', schemaVersion: 1, payload: badUtf8Payload,
     }],
   ]) {
     s1.vault.setStored(badRec);
     expectErr(await ledger1.status(trade), 'INTEGRITY_FAILURE', label);
   }
+  // Finding 4: Proxy-wrapped reparented Uint8Array returned as vault record rejects in O(1) as INTEGRITY_FAILURE.
+  const repRec = new Uint8Array(2_000_000);
+  Object.setPrototypeOf(repRec, Object.prototype);
+  const tRepRec = performance.now();
+  s1.vault.setStored(new Proxy(repRec, {}));
+  expectErr(await ledger1.status(trade), 'INTEGRITY_FAILURE', 'proxy-rep-record');
+  assert.ok(performance.now() - tRepRec < 100);
   assert.equal(recGetterHits, 0, 'record getters must never be invoked');
   assert.equal(s1.vault.getCommits(), 0);
 
-  // Forged SolanaFailure thrown by hostile vault.read, vault.commit, or clock maps to UNAVAILABLE, never EXPIRED!
-  const hostileReadVault = {
-    ...s1.vault,
-    read: async () => { throw new SolanaFailure('EXPIRED'); },
-  };
-  const ledgerRead = new SolanaPeerReplayLedger(hostileReadVault, s1.session, clock);
-  expectErr(await ledgerRead.admit(trade, ledgerContext('seller'), proof), 'UNAVAILABLE');
-
-  const hostileCommitVault = {
+  // Finding 2: Forged frozen SolanaFailure thrown by vault.read, vault.commit, Proxy results, lease.current,
+  // or constructor maps to UNAVAILABLE/LOCKED/INVALID_INPUT, NEVER EXPIRED; malformed { ok: true } -> UNAVAILABLE.
+  const forgedFrozen = Object.freeze(new SolanaFailure('EXPIRED'));
+  const throwingProxy = new Proxy({}, { getOwnPropertyDescriptor() { throw forgedFrozen; } });
+  const hostileReadVault = { ...s1.vault, read: async () => { throw forgedFrozen; } };
+  expectErr(await new SolanaPeerReplayLedger(hostileReadVault, s1.session, clock)
+    .admit(trade, ledgerContext('seller'), proof), 'UNAVAILABLE');
+  const proxyReadVault = { ...s1.vault, read: async () => throwingProxy };
+  expectErr(await new SolanaPeerReplayLedger(proxyReadVault, s1.session, clock).status(trade), 'UNAVAILABLE');
+  const missingValVault = { ...makeStubVault(null).vault, read: async () => ({ ok: true }) };
+  expectErr(await new SolanaPeerReplayLedger(missingValVault, s1.session, clock).status(trade), 'UNAVAILABLE');
+  const getterValRes = { ok: true };
+  Object.defineProperty(getterValRes, 'value', { enumerable: true, get: () => null });
+  const getterValVault = { ...makeStubVault(null).vault, read: async () => getterValRes };
+  expectErr(await new SolanaPeerReplayLedger(getterValVault, s1.session, clock).status(trade), 'UNAVAILABLE');
+  const hostileCommitVault = { ...makeStubVault(null).vault, commit: async () => { throw forgedFrozen; } };
+  expectErr(await new SolanaPeerReplayLedger(hostileCommitVault, s1.session, clock)
+    .admit(trade, ledgerContext('seller'), proof), 'UNAVAILABLE');
+  const proxyCommitVault = { ...makeStubVault(null).vault, commit: async () => throwingProxy };
+  expectErr(await new SolanaPeerReplayLedger(proxyCommitVault, s1.session, clock)
+    .admit(trade, ledgerContext('seller'), proof), 'UNAVAILABLE');
+  const malformedResultVault = { ...makeStubVault(null).vault, read: async () => null };
+  expectErr(await new SolanaPeerReplayLedger(malformedResultVault, s1.session, clock).status(trade), 'UNAVAILABLE');
+  const hostileClock = { nowSeconds: () => { throw forgedFrozen; } };
+  expectErr(await new SolanaPeerReplayLedger(makeStubVault(null).vault, s1.session, hostileClock)
+    .admit(trade, ledgerContext('seller'), proof), 'UNAVAILABLE');
+  const proxyLeaseVault = {
     ...makeStubVault(null).vault,
-    commit: async () => { throw new SolanaFailure('UNAUTHORIZED'); },
+    captureSession: () => ({ ok: true, value: { current: () => throwingProxy, dispose: () => {} } }),
   };
-  const ledgerCommit = new SolanaPeerReplayLedger(hostileCommitVault, s1.session, clock);
-  expectErr(await ledgerCommit.admit(trade, ledgerContext('seller'), proof), 'UNAVAILABLE');
-
-  const malformedResultVault = {
+  expectErr(await new SolanaPeerReplayLedger(proxyLeaseVault, s1.session, clock).status(trade), 'LOCKED');
+  const errLeaseVault = {
     ...makeStubVault(null).vault,
-    read: async () => null,
+    captureSession: () => ({
+      ok: true,
+      value: { current: () => new Proxy({}, { getOwnPropertyDescriptor() { throw new Error('x'); } }), dispose() {} },
+    }),
   };
-  const ledgerMalformed = new SolanaPeerReplayLedger(malformedResultVault, s1.session, clock);
-  expectErr(await ledgerMalformed.status(trade), 'UNAVAILABLE');
+  expectErr(await new SolanaPeerReplayLedger(errLeaseVault, s1.session, clock).status(trade), 'LOCKED');
 
-  const hostileClock = { nowSeconds: () => { throw new SolanaFailure('EXPIRED'); } };
-  const ledgerClock = new SolanaPeerReplayLedger(makeStubVault(null).vault, s1.session, hostileClock);
-  expectErr(await ledgerClock.admit(trade, ledgerContext('seller'), proof), 'UNAVAILABLE');
+  // Finding 3: guard() throws (LOCKED / CONFLICT) invoked directly by vault.commit must be preserved.
+  const sGuardLock = makeStubVault(null);
+  const origCommitLock = sGuardLock.vault.commit;
+  sGuardLock.vault.commit = async (sid, exp, muts, sig, guard) => {
+    sGuardLock.vault.triggerLock();
+    return origCommitLock(sid, exp, muts, sig, guard);
+  };
+  expectErr(await new SolanaPeerReplayLedger(sGuardLock.vault, sGuardLock.session, clock)
+    .tombstone(trade), 'LOCKED');
+  let curRev = 0;
+  const conflictVault = {
+    captureSession: () => ({
+      ok: true,
+      value: { current: () => ({ sessionId: 's', profileId: 'p', revision: curRev }), dispose: () => {} },
+    }),
+    read: async () => ({ ok: true, value: null }),
+    commit: async (_sid, _exp, _muts, _sig, guard) => { curRev = 1; guard?.(); return { ok: true, value: 1 }; },
+  };
+  expectErr(await new SolanaPeerReplayLedger(conflictVault, s1.session, clock).tombstone(trade), 'CONFLICT');
+
+  // Finding 1: Object.prototype[0] accessor cannot silently drop tombstones or leak halfway-snapshot buffers.
+  const sTomb = makeStubVault(null);
+  const ledgerTomb = new SolanaPeerReplayLedger(sTomb.vault, sTomb.session, clock);
+  let idxSetHits = 0;
+  Object.defineProperty(Object.prototype, 0, {
+    configurable: true,
+    get() { return undefined; },
+    set() { idxSetHits++; },
+  });
+  try {
+    assert.equal((await ledgerTomb.tombstone(trade)).ok, true);
+    expectErr(await ledgerTomb.admit(trade, ledgerContext('seller'),
+      { ...proof, acceptanceSignature: new Uint8Array(65) }), 'INVALID_INPUT');
+  } finally {
+    delete Object.prototype[0];
+  }
+  assert.equal(idxSetHits, 0, 'Object.prototype[0] setter must never fire');
+  assert.equal(ok(await ledgerTomb.status(trade)).tombstoned, true, 'tombstone must persist');
+  expectErr(await ledgerTomb.admit(trade, ledgerContext('seller'), proof), 'CONFLICT');
 
   // Statement v: 2 through admit returns UNSUPPORTED_VERSION; 65-byte sig returns INVALID_INPUT.
   const s2 = makeStubVault(null);
@@ -359,9 +480,14 @@ test('replay: corrupted parties map to INTEGRITY_FAILURE, hostile vault/clock th
   );
   assert.equal(s2.vault.getCommits(), 0);
 
-  // Constructor rejects invalid vault/clock; dispose guarantees LOCKED without calling lease.current().
+  // Constructor rejects invalid vault/clock, throwing getters, and throwing captureSession Proxy cleanly.
   throwsCode(() => new SolanaPeerReplayLedger(null, s2.session, clock), 'INVALID_INPUT', 'null-vault');
   throwsCode(() => new SolanaPeerReplayLedger(s2.vault, s2.session, null), 'INVALID_INPUT', 'null-clock');
+  const getterVault = {};
+  Object.defineProperty(getterVault, 'read', { get() { throw new Error('boom'); } });
+  throwsCode(() => new SolanaPeerReplayLedger(getterVault, s2.session, clock), 'INVALID_INPUT', 'getter-vault');
+  const proxyCapVault = { ...s2.vault, captureSession: () => throwingProxy };
+  throwsCode(() => new SolanaPeerReplayLedger(proxyCapVault, s2.session, clock), 'UNAVAILABLE', 'proxy-cap');
   let leaseReads = 0;
   const countedVault = {
     ...s2.vault,
@@ -458,6 +584,9 @@ const ledger = new SolanaPeerReplayLedger(vault, session, clock);
 let setterHits = 0;
 let getterHits = 0;
 let toJsonHits = 0;
+const realByteLen = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype), 'byteLength',
+).get;
 const trapProps = [
   'value', 'code', 'v', 'role', 'wallet', 'termsHash', 'signers', 'body', 'status', 'tombstoned',
   'seller', 'buyer', 'op', 'record', 'payload', 'ok', 'error', 'action', 'messageKey',
@@ -466,6 +595,7 @@ const trapProps = [
   'watermarkSeconds', 'acceptances', 'tombstones', 'networkId', 'deploymentId', 'genesisHash',
   'programId', 'notAfterSeconds', 'ownMessagingKey', 'counterpartyMessagingKey',
 ];
+const idxTrapProps = ['0', '1'];
 for (const p of trapProps) {
   const d = Object.create(null);
   d.configurable = true;
@@ -563,7 +693,14 @@ const rExp = await ledger.admit(trade, sellerLedgerCtx, sellerProof);
 assert.equal(rExp.ok, false);
 assert.equal(rExp.error.code, 'EXPIRED');
 
-// Phase 2: poison every remaining Array/Uint8Array method for non-@noble/curves paths.
+// Phase 2: poison numeric indices '0'/'1', remaining Array/Uint8Array methods, and Uint8Array.prototype.length.
+for (let i = 0; i < idxTrapProps.length; i++) {
+  const d = Object.create(null);
+  d.configurable = true;
+  d.get = () => { getterHits++; return 'POISON'; };
+  d.set = () => { setterHits++; };
+  Object.defineProperty(Object.prototype, idxTrapProps[i], d);
+}
 const arrPhase2 = ['find', 'forEach', 'map', 'push', 'reduce'];
 for (let i = 0; i < arrPhase2.length; i++) Array.prototype[arrPhase2[i]] = boom;
 Array.prototype[Symbol.iterator] = boom;
@@ -574,8 +711,15 @@ Uint8Array.prototype[Symbol.iterator] = boom;
 Uint8Array.prototype.subarray = boom;
 Uint8Array.prototype.slice = boom;
 Uint8Array.prototype.set = boom;
-assert.equal(bytesOf(rawOffchain, 1, 1232).length, rawOffchain.length);
-assert.equal(decodeOffchainMessageV1(encodeOffchainMessageV1([sellerPub], rawBody)).signers.length, 1);
+const zeroLenDesc = Object.create(null);
+zeroLenDesc.get = () => 0;
+zeroLenDesc.configurable = true;
+Object.defineProperty(Uint8Array.prototype, 'length', zeroLenDesc);
+const rawLen = Reflect.apply(realByteLen, rawOffchain, []);
+assert.equal(Reflect.apply(realByteLen, bytesOf(rawOffchain, 1, 1232), []), rawLen);
+const encP2 = encodeOffchainMessageV1([buyerPub, sellerPub], rawBody);
+assert.equal(Reflect.apply(realByteLen, encP2, []), 18 + 64 + Reflect.apply(realByteLen, rawBody, []));
+assert.equal(decodeOffchainMessageV1(encP2).signers.length, 2);
 assert.equal(exactData({ a: 1 }, ['a']).a, 1);
 assert.equal(solanaTermsConsentRequest(trade).ok, true);
 assert.equal(decodeSolanaTermsConsent(termsReqClean.message).ok, true);
@@ -587,6 +731,8 @@ const rCorrupt = await ledger.status(trade);
 assert.equal(rCorrupt.ok, false);
 assert.equal(rCorrupt.error.code, 'INTEGRITY_FAILURE');
 
+delete Uint8Array.prototype.length;
+for (let i = 0; i < idxTrapProps.length; i++) delete Object.prototype[idxTrapProps[i]];
 for (let i = 0; i < trapProps.length; i++) delete Object.prototype[trapProps[i]];
 delete Object.prototype.toJSON;
 assert.equal(setterHits, 0, 'Object.prototype setter hits must be 0');
