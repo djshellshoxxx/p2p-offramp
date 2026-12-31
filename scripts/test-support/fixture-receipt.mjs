@@ -4,13 +4,14 @@ import { types as utilTypes } from 'node:util';
 const ATTEMPTS = 40;
 const BUDGET_MS = 5000;
 const DELAY_MS = 50;
+const MAX_PROTO_DEPTH = 32;
 
 const NativeError = Error;
 const NativePromise = Promise;
 const objectDefineProperty = Object.defineProperty;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const objectGetPrototypeOf = Object.getPrototypeOf;
 const objectIsExtensible = Object.isExtensible;
-const objectPrototype = Object.prototype;
 const reflectDeleteProperty = Reflect.deleteProperty;
 const arrayIsArray = Array.isArray;
 const numberIsFinite = Number.isFinite;
@@ -35,18 +36,25 @@ function pinPromiseCtor(promise) {
   return promise;
 }
 
-function hasObjectProtoThen() {
-  return objectGetOwnPropertyDescriptor(objectPrototype, 'then') !== undefined;
-}
-
 function ownData(obj, key) {
   if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function') || isProxy(obj)) {
-    throw failure();
+    return null;
   }
   const desc = objectGetOwnPropertyDescriptor(obj, key);
   if (desc === undefined) return { __proto__: null, present: false, value: undefined };
-  if (objectGetOwnPropertyDescriptor(desc, 'value') === undefined) throw failure();
+  if (objectGetOwnPropertyDescriptor(desc, 'value') === undefined) return null;
   return { __proto__: null, present: true, value: desc.value };
+}
+
+function assertNoInheritedThen(obj) {
+  let proto = objectGetPrototypeOf(obj);
+  for (let depth = 0; depth < MAX_PROTO_DEPTH; depth++) {
+    if (proto === null) return;
+    if (isProxy(proto)) throw failure();
+    if (objectGetOwnPropertyDescriptor(proto, 'then') !== undefined) throw failure();
+    proto = objectGetPrototypeOf(proto);
+  }
+  throw failure();
 }
 
 function isHex64Hash(value) {
@@ -62,26 +70,42 @@ function isHex64Hash(value) {
   return true;
 }
 
-async function awaitPinnedPromise(promise, onOk, onErr) {
+function safeInvoke(fn, arg, fallbackErr) {
   try {
-    onOk(await promise);
+    fn(arg);
   } catch (err) {
-    onErr(err);
+    if (fallbackErr !== null) {
+      try { fallbackErr(err); } catch { /* swallow secondary handler error */ }
+    }
   }
 }
 
+async function awaitPinnedPromise(promise, safeOk, safeErr) {
+  let value;
+  try {
+    value = await promise;
+  } catch (err) {
+    safeErr(err);
+    return;
+  }
+  safeOk(value);
+}
+
 function observeNativePromise(promise, onOk, onErr) {
+  const safeErr = err => safeInvoke(onErr, err, null);
+  const safeOk = val => safeInvoke(onOk, val, safeErr);
+
   const ownCtor = objectGetOwnPropertyDescriptor(promise, 'constructor');
   if (ownCtor !== undefined) {
     if (objectGetOwnPropertyDescriptor(ownCtor, 'value') !== undefined && ownCtor.value === NativePromise) {
-      awaitPinnedPromise(promise, onOk, onErr);
+      awaitPinnedPromise(promise, safeOk, safeErr);
       return;
     }
-    onErr(failure());
+    safeErr(failure());
     return;
   }
   if (!objectIsExtensible(promise)) {
-    onErr(failure());
+    safeErr(failure());
     return;
   }
   objectDefineProperty(promise, 'constructor', {
@@ -92,7 +116,7 @@ function observeNativePromise(promise, onOk, onErr) {
     configurable: true,
   });
   try {
-    fnCall(promiseThen, promise, onOk, onErr);
+    fnCall(promiseThen, promise, safeOk, safeErr);
   } finally {
     reflectDeleteProperty(promise, 'constructor');
   }
@@ -101,7 +125,7 @@ function observeNativePromise(promise, onOk, onErr) {
 function observeOutcome(value, onOk, onErr) {
   if (isNativePromise(value)) {
     if (isProxy(value)) {
-      onErr(failure());
+      safeInvoke(onErr, failure(), null);
       return;
     }
     observeNativePromise(value, onOk, onErr);
@@ -109,16 +133,16 @@ function observeOutcome(value, onOk, onErr) {
   }
   if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
     if (isProxy(value)) {
-      onErr(failure());
+      safeInvoke(onErr, failure(), null);
       return;
     }
     const thenProp = ownData(value, 'then');
-    if (thenProp.present && thenProp.value !== undefined) {
-      onErr(failure());
+    if (thenProp === null || (thenProp.present && thenProp.value !== undefined)) {
+      safeInvoke(onErr, failure(), null);
       return;
     }
   }
-  onOk(value);
+  safeInvoke(onOk, value, err => safeInvoke(onErr, err, null));
 }
 
 function defaultNow() {
@@ -128,12 +152,12 @@ function defaultNow() {
 
 function defaultWait(milliseconds) {
   return pinPromiseCtor(new NativePromise((resolve, reject) => {
-    const setTimer = globalThis.setTimeout;
-    if (typeof setTimer !== 'function' || isProxy(setTimer)) {
-      reject(failure());
-      return;
-    }
     try {
+      const setTimer = globalThis.setTimeout;
+      if (typeof setTimer !== 'function' || isProxy(setTimer)) {
+        reject(failure());
+        return;
+      }
       setTimer(() => resolve(undefined), milliseconds);
     } catch {
       reject(failure());
@@ -147,11 +171,11 @@ function validateAndShieldReceipt(receipt, hash) {
   }
   const txHash = ownData(receipt, 'transactionHash');
   const status = ownData(receipt, 'status');
-  if (!txHash.present || txHash.value !== hash || !status.present || status.value !== '0x1') {
+  if (txHash === null || !txHash.present || txHash.value !== hash || status === null || !status.present || status.value !== '0x1') {
     throw failure();
   }
   const ownThen = ownData(receipt, 'then');
-  if (ownThen.present && ownThen.value !== undefined) throw failure();
+  if (ownThen === null || (ownThen.present && ownThen.value !== undefined)) throw failure();
   if (!ownThen.present) {
     if (objectIsExtensible(receipt)) {
       objectDefineProperty(receipt, 'then', {
@@ -161,8 +185,8 @@ function validateAndShieldReceipt(receipt, hash) {
         enumerable: false,
         configurable: false,
       });
-    } else if (hasObjectProtoThen()) {
-      throw failure();
+    } else {
+      assertNoInheritedThen(receipt);
     }
   }
   return receipt;
@@ -196,6 +220,10 @@ export function waitForFixtureReceipt(rpc, hash, options = undefined) {
           return;
         }
         const nowProp = ownData(options, 'now');
+        if (nowProp === null) {
+          fail();
+          return;
+        }
         if (nowProp.present && nowProp.value !== undefined) {
           if (typeof nowProp.value !== 'function' || isProxy(nowProp.value)) {
             fail();
@@ -204,6 +232,10 @@ export function waitForFixtureReceipt(rpc, hash, options = undefined) {
           nowFn = nowProp.value;
         }
         const waitProp = ownData(options, 'wait');
+        if (waitProp === null) {
+          fail();
+          return;
+        }
         if (waitProp.present && waitProp.value !== undefined) {
           if (typeof waitProp.value !== 'function' || isProxy(waitProp.value)) {
             fail();
@@ -231,84 +263,78 @@ export function waitForFixtureReceipt(rpc, hash, options = undefined) {
 
       const runAttempt = attempt => {
         if (settled) return;
-        let budget;
-        try {
-          budget = remaining();
-        } catch {
-          fail();
-          return;
-        }
-
-        const setTimer = globalThis.setTimeout;
-        const clearTimer = globalThis.clearTimeout;
-        if (typeof setTimer !== 'function' || isProxy(setTimer) || typeof clearTimer !== 'function' || isProxy(clearTimer)) {
-          fail();
-          return;
-        }
-
         let attemptDone = false;
         let timer;
+        let clearTimer = null;
         const clear = () => {
           if (timer !== undefined) {
             const t = timer;
             timer = undefined;
-            try { clearTimer(t); } catch { /* ignore cleanup error */ }
+            if (typeof clearTimer === 'function') {
+              try { clearTimer(t); } catch { /* ignore cleanup error */ }
+            }
           }
         };
 
         try {
+          const budget = remaining();
+          const setTimer = globalThis.setTimeout;
+          clearTimer = globalThis.clearTimeout;
+          if (typeof setTimer !== 'function' || isProxy(setTimer) || typeof clearTimer !== 'function' || isProxy(clearTimer)) {
+            fail();
+            return;
+          }
+
           timer = setTimer(() => {
             if (attemptDone) return;
             attemptDone = true;
             timer = undefined;
             fail();
           }, budget);
-        } catch {
-          fail();
-          return;
-        }
 
-        let rpcOut;
-        try {
-          rpcOut = rpc('eth_getTransactionReceipt', [hash]);
+          if (settled || attemptDone) {
+            clear();
+            return;
+          }
+
+          const rpcOut = rpc('eth_getTransactionReceipt', [hash]);
+
+          observeOutcome(
+            rpcOut,
+            receipt => {
+              if (attemptDone || settled) return;
+              attemptDone = true;
+              clear();
+              try {
+                remaining();
+                if (receipt !== null) {
+                  succeed(validateAndShieldReceipt(receipt, hash));
+                  return;
+                }
+                if (attempt + 1 === ATTEMPTS) {
+                  fail();
+                  return;
+                }
+                const rem = remaining();
+                const delay = DELAY_MS < rem ? DELAY_MS : rem;
+                const waitOut = waitFn(delay);
+                observeOutcome(waitOut, () => runAttempt(attempt + 1), fail);
+              } catch {
+                fail();
+              }
+            },
+            () => {
+              if (attemptDone || settled) return;
+              attemptDone = true;
+              clear();
+              fail();
+            },
+          );
         } catch {
           attemptDone = true;
           clear();
           fail();
-          return;
         }
-
-        observeOutcome(
-          rpcOut,
-          receipt => {
-            if (attemptDone || settled) return;
-            attemptDone = true;
-            clear();
-            try {
-              remaining();
-              if (receipt !== null) {
-                succeed(validateAndShieldReceipt(receipt, hash));
-                return;
-              }
-              if (attempt + 1 === ATTEMPTS) {
-                fail();
-                return;
-              }
-              const rem = remaining();
-              const delay = DELAY_MS < rem ? DELAY_MS : rem;
-              const waitOut = waitFn(delay);
-              observeOutcome(waitOut, () => runAttempt(attempt + 1), fail);
-            } catch {
-              fail();
-            }
-          },
-          () => {
-            if (attemptDone || settled) return;
-            attemptDone = true;
-            clear();
-            fail();
-          },
-        );
       };
 
       runAttempt(0);

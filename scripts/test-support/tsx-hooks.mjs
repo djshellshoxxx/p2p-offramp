@@ -4,15 +4,18 @@ import { fileURLToPath as fileURLToPathImport } from 'node:url';
 import { types as utilTypes } from 'node:util';
 
 const MAX_TSX_BYTES = 16 * 1024 * 1024;
+const MAX_PROTO_DEPTH = 32;
 
 const NativeError = Error;
 const NativePromise = Promise;
 const NativeBigInt = BigInt;
+const NativeNumber = Number;
 const NativeTextDecoder = TextDecoder;
 const bufferAllocUnsafe = Buffer.allocUnsafe;
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const objectGetPrototypeOf = Object.getPrototypeOf;
 const objectIsExtensible = Object.isExtensible;
 const objectPrototype = Object.prototype;
 const reflectDeleteProperty = Reflect.deleteProperty;
@@ -75,41 +78,83 @@ function pinPromiseCtor(promise) {
   return promise;
 }
 
-function shieldNonThenable(obj) {
-  objectDefineProperty(obj, 'then', {
-    __proto__: null,
-    value: undefined,
-    writable: false,
-    enumerable: false,
-    configurable: false,
-  });
-  return obj;
-}
-
 function hasObjectProtoThen() {
   return objectGetOwnPropertyDescriptor(objectPrototype, 'then') !== undefined;
 }
 
-async function awaitPinnedPromise(promise, onOk, onErr) {
+function assertNoInheritedThen(obj) {
+  let proto = objectGetPrototypeOf(obj);
+  for (let depth = 0; depth < MAX_PROTO_DEPTH; depth++) {
+    if (proto === null) return;
+    if (isProxy(proto)) throw new NativeError('TSX_HOOK_INVALID_OUTPUT');
+    if (objectGetOwnPropertyDescriptor(proto, 'then') !== undefined) {
+      throw new NativeError('TSX_HOOK_OBJECT_PROTO_THEN');
+    }
+    proto = objectGetPrototypeOf(proto);
+  }
+  throw new NativeError('TSX_HOOK_INVALID_OUTPUT');
+}
+
+function shieldNonThenableValue(value) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value;
+  if (isProxy(value)) throw new NativeError('TSX_HOOK_INVALID_OUTPUT');
+  const ownThen = objectGetOwnPropertyDescriptor(value, 'then');
+  if (ownThen !== undefined) {
+    if (objectGetOwnPropertyDescriptor(ownThen, 'value') === undefined || ownThen.value !== undefined) {
+      throw new NativeError('TSX_HOOK_INVALID_OUTPUT');
+    }
+    return value;
+  }
+  if (objectIsExtensible(value)) {
+    objectDefineProperty(value, 'then', {
+      __proto__: null,
+      value: undefined,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+  } else {
+    assertNoInheritedThen(value);
+  }
+  return value;
+}
+
+function safeInvoke(fn, arg, fallbackErr) {
   try {
-    onOk(await promise);
+    fn(arg);
   } catch (err) {
-    onErr(err);
+    if (fallbackErr !== null) {
+      try { fallbackErr(err); } catch { /* swallow secondary handler error */ }
+    }
   }
 }
 
+async function awaitPinnedPromise(promise, safeOk, safeErr) {
+  let value;
+  try {
+    value = await promise;
+  } catch (err) {
+    safeErr(err);
+    return;
+  }
+  safeOk(value);
+}
+
 function observeNativePromise(promise, onOk, onErr) {
+  const safeErr = err => safeInvoke(onErr, err, null);
+  const safeOk = val => safeInvoke(onOk, val, safeErr);
+
   const ownCtor = objectGetOwnPropertyDescriptor(promise, 'constructor');
   if (ownCtor !== undefined) {
     if (objectGetOwnPropertyDescriptor(ownCtor, 'value') !== undefined && ownCtor.value === NativePromise) {
-      awaitPinnedPromise(promise, onOk, onErr);
+      awaitPinnedPromise(promise, safeOk, safeErr);
       return;
     }
-    onErr(new NativeError('TSX_HOOK_INVALID_PROMISE'));
+    safeErr(new NativeError('TSX_HOOK_INVALID_PROMISE'));
     return;
   }
   if (!objectIsExtensible(promise)) {
-    onErr(new NativeError('TSX_HOOK_INVALID_PROMISE'));
+    safeErr(new NativeError('TSX_HOOK_INVALID_PROMISE'));
     return;
   }
   objectDefineProperty(promise, 'constructor', {
@@ -120,7 +165,7 @@ function observeNativePromise(promise, onOk, onErr) {
     configurable: true,
   });
   try {
-    fnCall(promiseThen, promise, onOk, onErr);
+    fnCall(promiseThen, promise, safeOk, safeErr);
   } finally {
     reflectDeleteProperty(promise, 'constructor');
   }
@@ -129,13 +174,24 @@ function observeNativePromise(promise, onOk, onErr) {
 function observeOutcome(value, onOk, onErr) {
   if (isNativePromise(value)) {
     if (isProxy(value)) {
-      onErr(new NativeError('TSX_HOOK_INVALID_PROMISE'));
+      safeInvoke(onErr, new NativeError('TSX_HOOK_INVALID_PROMISE'), null);
       return;
     }
     observeNativePromise(value, onOk, onErr);
     return;
   }
-  onOk(value);
+  if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
+    if (isProxy(value)) {
+      safeInvoke(onErr, new NativeError('TSX_HOOK_INVALID_OUTPUT'), null);
+      return;
+    }
+    const ownThen = objectGetOwnPropertyDescriptor(value, 'then');
+    if (ownThen !== undefined && (objectGetOwnPropertyDescriptor(ownThen, 'value') === undefined || ownThen.value !== undefined)) {
+      safeInvoke(onErr, new NativeError('TSX_HOOK_INVALID_OUTPUT'), null);
+      return;
+    }
+  }
+  safeInvoke(onOk, value, err => safeInvoke(onErr, err, null));
 }
 
 function readRegularUtf8NoFollow(filePath) {
@@ -144,7 +200,7 @@ function readRegularUtf8NoFollow(filePath) {
     const pre = fsFstatSync(fd, STAT_OPTS);
     if ((pre.mode & S_IFMT_BIG) !== S_IFREG_BIG) throw new NativeError('TSX_HOOK_NOT_REGULAR_FILE');
     if (pre.size < 0n || pre.size > NativeBigInt(MAX_TSX_BYTES)) throw new NativeError('TSX_HOOK_FILE_TOO_LARGE');
-    const size = Number(pre.size);
+    const size = NativeNumber(pre.size);
     const buf = pinByteLength(bufferAllocUnsafe(size), size);
     let offset = 0;
     while (offset < size) {
@@ -164,6 +220,13 @@ function readRegularUtf8NoFollow(filePath) {
   }
 }
 
+function isPlainTsxFileUrl(url) {
+  return fnCall(stringStartsWith, url, 'file:')
+    && fnCall(stringEndsWith, url, '.tsx')
+    && fnCall(stringIndexOf, url, '?') === -1
+    && fnCall(stringIndexOf, url, '#') === -1;
+}
+
 export function load(url, context, next) {
   return pinPromiseCtor(new NativePromise((resolve, reject) => {
     try {
@@ -171,23 +234,46 @@ export function load(url, context, next) {
         reject(new NativeError('TSX_HOOK_INVALID_URL'));
         return;
       }
-      if (!fnCall(stringStartsWith, url, 'file:') || !fnCall(stringEndsWith, url, '.tsx')) {
+      if (!isPlainTsxFileUrl(url)) {
         if (typeof next !== 'function' || isProxy(next)) {
           reject(new NativeError('TSX_HOOK_INVALID_NEXT'));
           return;
         }
-        observeOutcome(next(url, context), resolve, reject);
+        if (hasObjectProtoThen()) {
+          reject(new NativeError('TSX_HOOK_OBJECT_PROTO_THEN'));
+          return;
+        }
+        observeOutcome(
+          next(url, context),
+          delegated => {
+            try {
+              if (hasObjectProtoThen()) {
+                reject(new NativeError('TSX_HOOK_OBJECT_PROTO_THEN'));
+                return;
+              }
+              resolve(shieldNonThenableValue(delegated));
+            } catch (err) {
+              reject(err);
+            }
+          },
+          reject,
+        );
         return;
       }
       const filePath = urlToPath(url);
-      if (typeof filePath !== 'string' || filePath.length === 0 || fnCall(stringIndexOf, filePath, '\0') !== -1) {
+      if (
+        typeof filePath !== 'string'
+        || filePath.length === 0
+        || fnCall(stringIndexOf, filePath, '\0') !== -1
+        || !fnCall(stringEndsWith, filePath, '.tsx')
+      ) {
         reject(new NativeError('TSX_HOOK_INVALID_PATH'));
         return;
       }
       const source = readRegularUtf8NoFollow(filePath);
-      const jsx = {};
+      const jsx = objectCreate(null);
       defData(jsx, 'runtime', 'automatic');
-      const opts = {};
+      const opts = objectCreate(null);
       defData(opts, 'lang', 'tsx');
       defData(opts, 'jsx', jsx);
 
@@ -199,6 +285,10 @@ export function load(url, context, next) {
         oxcTransform(source, filePath, opts),
         out => {
           try {
+            if (hasObjectProtoThen()) {
+              reject(new NativeError('TSX_HOOK_OBJECT_PROTO_THEN'));
+              return;
+            }
             if (out === null || typeof out !== 'object' || isProxy(out)) {
               reject(new NativeError('TSX_HOOK_INVALID_OUTPUT'));
               return;
@@ -208,11 +298,11 @@ export function load(url, context, next) {
               reject(new NativeError('TSX_HOOK_INVALID_OUTPUT'));
               return;
             }
-            const res = {};
+            const res = objectCreate(null);
             defData(res, 'format', 'module');
             defData(res, 'source', codeDesc.value);
             defData(res, 'shortCircuit', true);
-            resolve(shieldNonThenable(res));
+            resolve(res);
           } catch (err) {
             reject(err);
           }

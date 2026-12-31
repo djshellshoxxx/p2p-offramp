@@ -6,8 +6,11 @@
  */
 import { types as utilTypes } from 'node:util';
 
+const MAX_PROTO_DEPTH = 32;
+
 const NativeError = Error;
 const NativePromise = Promise;
+const NativeWeakSet = WeakSet;
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
 const objectFreeze = Object.freeze;
@@ -18,6 +21,8 @@ const objectPrototype = Object.prototype;
 const reflectDeleteProperty = Reflect.deleteProperty;
 const arrayIsArray = Array.isArray;
 const promiseThen = Promise.prototype.then;
+const weakSetAdd = NativeWeakSet.prototype.add;
+const weakSetHas = NativeWeakSet.prototype.has;
 const fnCall = Function.prototype.call.bind(Function.prototype.call);
 const isProxy = utilTypes.isProxy;
 const isNativePromise = utilTypes.isPromise;
@@ -25,6 +30,8 @@ const isNativePromise = utilTypes.isPromise;
 const abortSignalAbortedGet = objectGetOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')?.get;
 const eventTargetAdd = EventTarget.prototype.addEventListener;
 const eventTargetRemove = EventTarget.prototype.removeEventListener;
+
+const viemErrorBrand = new NativeWeakSet();
 
 export const READ_METHOD_ALLOWLIST = objectFreeze([
   'eth_chainId',
@@ -67,8 +74,8 @@ function pinPromiseCtor(promise) {
   return promise;
 }
 
-function hasObjectProtoThen() {
-  return objectGetOwnPropertyDescriptor(objectPrototype, 'then') !== undefined;
+function isViemReadRpcError(err) {
+  return err !== null && typeof err === 'object' && !isProxy(err) && fnCall(weakSetHas, viemErrorBrand, err);
 }
 
 function ownData(obj, key) {
@@ -79,6 +86,19 @@ function ownData(obj, key) {
   if (desc === undefined) return { __proto__: null, present: false, value: undefined };
   if (objectGetOwnPropertyDescriptor(desc, 'value') === undefined) return null;
   return { __proto__: null, present: true, value: desc.value };
+}
+
+function assertNoInheritedThen(obj) {
+  let proto = objectGetPrototypeOf(obj);
+  for (let depth = 0; depth < MAX_PROTO_DEPTH; depth++) {
+    if (proto === null) return;
+    if (isProxy(proto)) throw new ViemReadRpcError('provider error');
+    if (objectGetOwnPropertyDescriptor(proto, 'then') !== undefined) {
+      throw new ViemReadRpcError('provider error');
+    }
+    proto = objectGetPrototypeOf(proto);
+  }
+  throw new ViemReadRpcError('provider error');
 }
 
 function getTrustedMethod(target, key) {
@@ -114,26 +134,42 @@ function readAbortState(signal) {
   }
 }
 
-async function awaitPinnedPromise(promise, onOk, onErr) {
+function safeInvoke(fn, arg, fallbackErr) {
   try {
-    onOk(await promise);
+    fn(arg);
   } catch (err) {
-    onErr(err);
+    if (fallbackErr !== null) {
+      try { fallbackErr(err); } catch { /* swallow secondary handler error */ }
+    }
   }
 }
 
+async function awaitPinnedPromise(promise, safeOk, safeErr) {
+  let value;
+  try {
+    value = await promise;
+  } catch (err) {
+    safeErr(err);
+    return;
+  }
+  safeOk(value);
+}
+
 function observeNativePromise(promise, onOk, onErr) {
+  const safeErr = err => safeInvoke(onErr, err, null);
+  const safeOk = val => safeInvoke(onOk, val, safeErr);
+
   const ownCtor = objectGetOwnPropertyDescriptor(promise, 'constructor');
   if (ownCtor !== undefined) {
     if (objectGetOwnPropertyDescriptor(ownCtor, 'value') !== undefined && ownCtor.value === NativePromise) {
-      awaitPinnedPromise(promise, onOk, onErr);
+      awaitPinnedPromise(promise, safeOk, safeErr);
       return;
     }
-    onErr(new ViemReadRpcError('provider error'));
+    safeErr(new ViemReadRpcError('provider error'));
     return;
   }
   if (!objectIsExtensible(promise)) {
-    onErr(new ViemReadRpcError('provider error'));
+    safeErr(new ViemReadRpcError('provider error'));
     return;
   }
   objectDefineProperty(promise, 'constructor', {
@@ -144,7 +180,7 @@ function observeNativePromise(promise, onOk, onErr) {
     configurable: true,
   });
   try {
-    fnCall(promiseThen, promise, onOk, onErr);
+    fnCall(promiseThen, promise, safeOk, safeErr);
   } finally {
     reflectDeleteProperty(promise, 'constructor');
   }
@@ -153,7 +189,7 @@ function observeNativePromise(promise, onOk, onErr) {
 function observeOutcome(value, onOk, onErr) {
   if (isNativePromise(value)) {
     if (isProxy(value)) {
-      onErr(new ViemReadRpcError('provider error'));
+      safeInvoke(onErr, new ViemReadRpcError('provider error'), null);
       return;
     }
     observeNativePromise(value, onOk, onErr);
@@ -161,16 +197,16 @@ function observeOutcome(value, onOk, onErr) {
   }
   if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
     if (isProxy(value)) {
-      onErr(new ViemReadRpcError('provider error'));
+      safeInvoke(onErr, new ViemReadRpcError('provider error'), null);
       return;
     }
     const thenProp = ownData(value, 'then');
     if (thenProp === null || (thenProp.present && thenProp.value !== undefined)) {
-      onErr(new ViemReadRpcError('provider error'));
+      safeInvoke(onErr, new ViemReadRpcError('provider error'), null);
       return;
     }
   }
-  onOk(value);
+  safeInvoke(onOk, value, err => safeInvoke(onErr, err, null));
 }
 
 function shieldResult(result) {
@@ -189,11 +225,18 @@ function shieldResult(result) {
         enumerable: false,
         configurable: false,
       });
-    } else if (hasObjectProtoThen()) {
-      throw new ViemReadRpcError('provider error');
+    } else {
+      assertNoInheritedThen(result);
     }
   }
   return result;
+}
+
+function normalizeProviderError(error) {
+  if (isViemReadRpcError(error)) return error;
+  const codeProp = ownData(error, 'code');
+  const code = codeProp !== null && codeProp.present && typeof codeProp.value === 'number' ? codeProp.value : undefined;
+  return new ViemReadRpcError('provider error', code);
 }
 
 /** Fixed-text error: never carries a URL, request body or provider message. */
@@ -201,6 +244,7 @@ export class ViemReadRpcError extends NativeError {
   constructor(kind, code) {
     const safeKind = typeof kind === 'string' ? kind : 'provider error';
     super(`viem read rpc: ${safeKind}`);
+    fnCall(weakSetAdd, viemErrorBrand, this);
     defData(this, 'name', 'ViemReadRpcError');
     defData(this, 'kind', safeKind);
     defData(this, 'code', code);
@@ -308,13 +352,7 @@ export function createViemReadRpc(publicClient) {
       try {
         physicalOut = fnCall(clientRequest, publicClient, reqArg);
       } catch (error) {
-        if (error instanceof ViemReadRpcError) {
-          fail(error);
-          return;
-        }
-        const codeProp = ownData(error, 'code');
-        const code = codeProp !== null && codeProp.present && typeof codeProp.value === 'number' ? codeProp.value : undefined;
-        fail(new ViemReadRpcError('provider error', code));
+        fail(normalizeProviderError(error));
         return;
       }
 
@@ -329,26 +367,20 @@ export function createViemReadRpc(publicClient) {
             }
             succeed(shieldResult(result));
           } catch (err) {
-            fail(err instanceof ViemReadRpcError ? err : new ViemReadRpcError('provider error'));
+            fail(isViemReadRpcError(err) ? err : new ViemReadRpcError('provider error'));
           }
         },
         error => {
           if (settled) return;
-          if (error instanceof ViemReadRpcError) {
-            fail(error);
-            return;
+          try {
+            fail(normalizeProviderError(error));
+          } catch {
+            fail(new ViemReadRpcError('provider error'));
           }
-          const codeProp = ownData(error, 'code');
-          const code = codeProp !== null && codeProp.present && typeof codeProp.value === 'number' ? codeProp.value : undefined;
-          fail(new ViemReadRpcError('provider error', code));
         },
       );
     } catch (error) {
-      if (error instanceof ViemReadRpcError) {
-        fail(error);
-        return;
-      }
-      fail(new ViemReadRpcError('provider error'));
+      fail(isViemReadRpcError(error) ? error : new ViemReadRpcError('provider error'));
     }
   }));
 

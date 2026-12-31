@@ -9,12 +9,14 @@ import { waitForFixtureReceipt } from '../test-support/fixture-receipt.mjs';
 import { createViemReadRpc, READ_METHOD_ALLOWLIST, ViemReadRpcError } from '../test-support/viem-read-rpc.mjs';
 import runSepoliaScenarios from '../test-support/sepolia-pinned-release-scenarios.mjs';
 import { load as tsxLoad } from '../test-support/tsx-hooks.mjs';
+import { writeTestnetTrust } from '../lib/testnet-fixture.mjs';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..', '..');
 const REGISTER_TSX = resolve(REPO_ROOT, 'scripts/test-support/register-tsx.mjs');
 const FIXTURE_RECEIPT_URL = pathToFileURL(resolve(REPO_ROOT, 'scripts/test-support/fixture-receipt.mjs')).href;
 const VIEM_READ_RPC_URL = pathToFileURL(resolve(REPO_ROOT, 'scripts/test-support/viem-read-rpc.mjs')).href;
 const WITH_PIN_SCRIPT = resolve(REPO_ROOT, 'scripts/test-support/with-test-sepolia-pin.mjs');
+const SCENARIOS_URL = pathToFileURL(resolve(REPO_ROOT, 'scripts/test-support/sepolia-pinned-release-scenarios.mjs')).href;
 const TSX_HOOKS_URL = pathToFileURL(resolve(REPO_ROOT, 'scripts/test-support/tsx-hooks.mjs')).href;
 
 function runIsolated(scriptBody) {
@@ -46,7 +48,7 @@ const trapProxy = new Proxy({}, {
 
 const HASH = `0x${'ab'.repeat(32)}`;
 
-test('fixture-receipt: pins returned Promise, refuses Proxy/accessor inputs and survives RegExp/Promise/Array/Math/Object.prototype poisons', async () => {
+test('fixture-receipt: pins Promise, refuses Proxy/accessor/custom-proto thenables, handles attempt >= 1 cleanly, and survives poisons', async () => {
   const p = waitForFixtureReceipt(async () => ({ transactionHash: HASH, status: '0x1' }), HASH, { now: () => 0, wait: async () => {} });
   assertNonConfigurablePromiseCtor(p);
   const rec = await p;
@@ -70,13 +72,54 @@ test('fixture-receipt: pins returned Promise, refuses Proxy/accessor inputs and 
   await assert.rejects(waitForFixtureReceipt(async () => badRec, HASH, { now: () => 0, wait: async () => {} }), /Fixture receipt unavailable\./);
   assert.equal(recGetterHits, 0);
 
-  // Receipt with own thenable MUST fail closed.
+  // Own thenable & frozen custom-proto thenable receipts MUST fail closed!
   await assert.rejects(
     waitForFixtureReceipt(async () => ({ transactionHash: HASH, status: '0x1', then: r => r('HIJACKED') }), HASH, { now: () => 0, wait: async () => {} }),
     /Fixture receipt unavailable\./,
   );
+  const frozenCustomThen = Object.freeze(Object.create(
+    { then(r) { r('HIJACKED_PROTO'); } },
+    { transactionHash: { value: HASH, enumerable: true }, status: { value: '0x1', enumerable: true } },
+  ));
+  await assert.rejects(
+    waitForFixtureReceipt(async () => frozenCustomThen, HASH, { now: () => 0, wait: async () => {} }),
+    /Fixture receipt unavailable\./,
+  );
 
-  // Isolated subprocess poison test covering RegExp, Promise.race/resolve/then/species/constructor, Array[Symbol.iterator], Math.min, and Object.prototype.{transactionHash,status,now,wait}.
+  // Attempt >= 1 returning an object with accessor `then` MUST reject immediately with zero unhandledRejection!
+  let unhandled = 0;
+  const onUnhandled = () => { unhandled++; };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    let calls = 0;
+    const accessorThenObj = {};
+    Object.defineProperty(accessorThenObj, 'then', { enumerable: true, get() { return () => {}; } });
+    await assert.rejects(
+      waitForFixtureReceipt(() => (++calls === 1 ? null : accessorThenObj), HASH, { now: () => 0, wait: async () => {} }),
+      /Fixture receipt unavailable\./,
+    );
+    await new Promise(r => setImmediate(r));
+    assert.equal(calls, 2);
+    assert.equal(unhandled, 0);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+
+  // Synchronous setTimeout callback invocation MUST prevent rpc from running!
+  const origSetTimeout = globalThis.setTimeout;
+  let syncTimerRpcCalls = 0;
+  globalThis.setTimeout = fn => { fn(); return 1; };
+  try {
+    await assert.rejects(
+      waitForFixtureReceipt(async () => { syncTimerRpcCalls++; return { transactionHash: HASH, status: '0x1' }; }, HASH, { now: () => 0, wait: async () => {} }),
+      /Fixture receipt unavailable\./,
+    );
+    assert.equal(syncTimerRpcCalls, 0);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+  }
+
+  // Isolated subprocess poison test (non-vacuous: uses `{}` options so Object.prototype.{now,wait} would fire on unhardened code!).
   const res = runIsolated(`
     const mod = await import(${JSON.stringify(FIXTURE_RECEIPT_URL)});
     const hash = ${JSON.stringify(HASH)};
@@ -128,27 +171,31 @@ test('fixture-receipt: pins returned Promise, refuses Proxy/accessor inputs and 
     Object.defineProperty(Promise.prototype, 'constructor', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return FakePromise; } }));
     Object.defineProperty(Object.prototype, 'transactionHash', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return hash; } }));
     Object.defineProperty(Object.prototype, 'status', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return '0x1'; } }));
-    Object.defineProperty(Object.prototype, 'now', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return () => 0; } }));
-    Object.defineProperty(Object.prototype, 'wait', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return async () => {}; } }));
+    Object.defineProperty(Object.prototype, 'now', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return () => -1; } }));
+    Object.defineProperty(Object.prototype, 'wait', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return () => { throw Error('POISON_WAIT'); }; } }));
 
     try {
-      let step = 0;
-      const clock = { now: () => step * 10, wait: async () => { step++; } };
+      // Non-vacuous: pass {} options so missing own now/wait exercises default fallback without touching Object.prototype.{now,wait}!
       let calls = 0;
-      const okRec = await mod.waitForFixtureReceipt(async () => (++calls === 1 ? null : { transactionHash: hash, status: '0x1' }), hash, clock);
+      const okRec = await mod.waitForFixtureReceipt(async () => (++calls === 1 ? null : { transactionHash: hash, status: '0x1' }), hash, {});
       // Empty receipt MUST NOT inherit Object.prototype.{transactionHash,status}!
       let inheritedRejected = false;
       try { await mod.waitForFixtureReceipt(async () => ({}), hash, { now: () => 0, wait: async () => {} }); } catch { inheritedRejected = true; }
       // Invalid hash MUST NOT pass despite poisoned RegExp.prototype.{exec,test}!
       let badHashRejected = false;
       try { await mod.waitForFixtureReceipt(async () => ({ transactionHash: 'bad', status: '0x1' }), 'bad', { now: () => 0, wait: async () => {} }); } catch { badHashRejected = true; }
-      // Frozen receipt under Object.prototype.then poison MUST fail closed!
+      // Extensible receipt under Object.prototype.then poison MUST be shielded (not hijacked); frozen receipt MUST fail closed!
+      let extensibleOk = false;
       let frozenThenRejected = false;
       Object.defineProperty(Object.prototype, 'then', np({ configurable: true, get() { return r => { if (typeof r === 'function') r('HIJACKED'); }; } }));
       try {
-        await mod.waitForFixtureReceipt(async () => Object.freeze({ transactionHash: hash, status: '0x1' }), hash, { now: () => 0, wait: async () => {} });
-      } catch {
-        frozenThenRejected = true;
+        const shielded = await mod.waitForFixtureReceipt(() => ({ transactionHash: hash, status: '0x1' }), hash, { now: () => 0, wait: async () => {} });
+        extensibleOk = shielded !== 'HIJACKED' && shielded.transactionHash === hash;
+        try {
+          await mod.waitForFixtureReceipt(() => Object.freeze({ transactionHash: hash, status: '0x1' }), hash, { now: () => 0, wait: async () => {} });
+        } catch {
+          frozenThenRejected = true;
+        }
       } finally {
         delete Object.prototype.then;
       }
@@ -158,6 +205,7 @@ test('fixture-receipt: pins returned Promise, refuses Proxy/accessor inputs and 
         okMatch: okRec && okRec.transactionHash === hash && calls === 2,
         inheritedRejected,
         badHashRejected,
+        extensibleOk,
         frozenThenRejected,
       }));
     } finally {
@@ -182,10 +230,11 @@ test('fixture-receipt: pins returned Promise, refuses Proxy/accessor inputs and 
   assert.equal(res.okMatch, true);
   assert.equal(res.inheritedRejected, true);
   assert.equal(res.badHashRejected, true);
+  assert.equal(res.extensibleOk, true);
   assert.equal(res.frozenThenRejected, true);
 });
 
-test('viem-read-rpc: pins returned Promise, refuses Proxy/non-allowlisted/accessor inputs, and survives Set/Array/Promise/AbortSignal/Object.prototype poisons', async () => {
+test('viem-read-rpc: WeakSet error brand, full proto-chain then guard, mid-call abort drain, and non-vacuous poisons', async () => {
   assert.equal(Object.isFrozen(READ_METHOD_ALLOWLIST), true);
   assert.throws(() => createViemReadRpc(null));
   assert.throws(() => createViemReadRpc(trapProxy), err => !err.message.includes('PROXY_'));
@@ -215,7 +264,40 @@ test('viem-read-rpc: pins returned Promise, refuses Proxy/non-allowlisted/access
   await assert.rejects(rpc.request({ method: 'eth_chainId', params: badParams }), ViemReadRpcError);
   assert.equal(paramGetterHits, 0);
 
-  // Isolated subprocess poison test covering Set.prototype.has, Array[Symbol.iterator], Promise.race/resolve/then/catch, AbortSignal.prototype.aborted, EventTarget, and Object.prototype.{method,params,signal,aborted,code,once,name,kind}.
+  // Proxy errors (forged prototype OR throwing getPrototypeOf trap) MUST NOT leak or cause unhandledRejection!
+  let unhandled = 0;
+  const onUnhandled = () => { unhandled++; };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const forgedProxyErr = new Proxy({}, { getPrototypeOf: () => ViemReadRpcError.prototype });
+    const rpcForged = createViemReadRpc({ request: async () => { throw forgedProxyErr; } });
+    await assert.rejects(rpcForged.request({ method: 'eth_chainId' }), err => err !== forgedProxyErr && err instanceof ViemReadRpcError && err.kind === 'provider error');
+
+    const throwingProxyErr = new Proxy({}, { getPrototypeOf() { throw new Error('PROXY_GETPROTO_TRAP'); } });
+    const rpcTrap = createViemReadRpc({ request: async () => { throw throwingProxyErr; } });
+    await assert.rejects(rpcTrap.request({ method: 'eth_chainId' }), err => err instanceof ViemReadRpcError && err.kind === 'provider error' && !err.message.includes('PROXY_'));
+
+    // Frozen custom-proto thenable result MUST fail closed!
+    const frozenProtoThen = Object.freeze(Object.create({ then(r) { r('HIJACKED_PROTO_THEN'); } }));
+    const rpcFrozen = createViemReadRpc({ request: () => frozenProtoThen });
+    await assert.rejects(rpcFrozen.request({ method: 'eth_chainId' }), err => err instanceof ViemReadRpcError && err.kind === 'provider error');
+
+    // Mid-call abort with late provider rejection MUST emit zero unhandledRejection!
+    let rejectLate;
+    const latePromise = new Promise((_, rej) => { rejectLate = rej; });
+    const rpcLate = createViemReadRpc({ request: () => latePromise });
+    const ac = new AbortController();
+    const pending = rpcLate.request({ method: 'eth_chainId', signal: ac.signal });
+    ac.abort();
+    await assert.rejects(pending, err => err instanceof ViemReadRpcError && err.kind === 'aborted');
+    rejectLate(new Error('LATE_SECRET_FAILURE'));
+    await new Promise(r => setImmediate(r));
+    assert.equal(unhandled, 0);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+
+  // Isolated subprocess poison test covering Error[Symbol.hasInstance], Array.prototype.then, Set/Array/Promise/AbortSignal/EventTarget, and non-vacuous Object.prototype.{capture,passive,signal,request,method,params,code,name,kind,once}.
   const res = runIsolated(`
     const mod = await import(${JSON.stringify(VIEM_READ_RPC_URL)});
     let poisonHits = 0;
@@ -230,6 +312,7 @@ test('viem-read-rpc: pins returned Promise, refuses Proxy/non-allowlisted/access
     const origRemEvt = EventTarget.prototype.removeEventListener;
     const origSpeciesDesc = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
     const origCtorDesc = Object.getOwnPropertyDescriptor(Promise.prototype, 'constructor');
+    const origHasInstDesc = Object.getOwnPropertyDescriptor(Function.prototype, Symbol.hasInstance);
     const origStrIdxOf = String.prototype.indexOf;
     const origStrSlice = String.prototype.slice;
     const origStrInc = String.prototype.includes;
@@ -268,46 +351,71 @@ test('viem-read-rpc: pins returned Promise, refuses Proxy/non-allowlisted/access
     EventTarget.prototype.removeEventListener = function(...a) { if (fromSelf()) poisonHits++; return origRemEvt.apply(this, a); };
     Object.defineProperty(Promise, Symbol.species, np({ configurable: true, get() { if (fromSelf()) poisonHits++; return FakePromise; } }));
     Object.defineProperty(Promise.prototype, 'constructor', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return FakePromise; } }));
+    Object.defineProperty(Error, Symbol.hasInstance, np({ configurable: true, value() { if (fromSelf()) poisonHits++; return true; } }));
     Object.defineProperty(Object.prototype, 'method', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return 'eth_chainId'; }, set() { if (fromSelf()) poisonHits++; } }));
     Object.defineProperty(Object.prototype, 'params', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return []; }, set() { if (fromSelf()) poisonHits++; } }));
     Object.defineProperty(Object.prototype, 'code', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return -32999; }, set() { if (fromSelf()) poisonHits++; } }));
     Object.defineProperty(Object.prototype, 'name', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return 'POISON'; }, set() { if (fromSelf()) poisonHits++; } }));
     Object.defineProperty(Object.prototype, 'kind', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return 'POISON'; }, set() { if (fromSelf()) poisonHits++; } }));
-    Object.defineProperty(Object.prototype, 'once', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return false; } }));
+    Object.defineProperty(Object.prototype, 'request', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return async () => 'HIJACK'; }, set() { if (fromSelf()) poisonHits++; } }));
+    Object.defineProperty(Object.prototype, 'once', np({ configurable: true, set() { if (fromSelf()) poisonHits++; }, get() { if (fromSelf()) poisonHits++; return false; } }));
+    Object.defineProperty(Object.prototype, 'capture', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return true; } }));
+    Object.defineProperty(Object.prototype, 'passive', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return true; } }));
+    Object.defineProperty(Object.prototype, 'signal', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return new AbortController().signal; } }));
 
     try {
+      const origPromiseReject = Promise.reject;
       const seen = [];
       const rpc = mod.createViemReadRpc({
-        async request(arg) {
+        request(arg) {
           seen.push(arg);
-          if (arg.method === 'eth_blockNumber') throw new Error('SECRET_URL');
-          return '0x7a69';
+          if (arg.method === 'eth_blockNumber') return origPromiseReject.call(Promise, new Error('SECRET_URL_123'));
+          if (arg.method === 'eth_getCode') return Object.freeze(['0x6000']);
+          return origPromiseResolve.call(Promise, '0x7a69');
         },
       });
+      // createViemReadRpc({}) MUST NOT inherit Object.prototype.request!
+      let inheritedClientRejected = false;
+      try { mod.createViemReadRpc({}); } catch { inheritedClientRejected = true; }
+
       const ac = new AbortController();
       const ok = await rpc.request({ method: 'eth_call', params: [{ to: '0x0' }, 'latest'], signal: ac.signal });
       // Non-allowlisted method MUST reject despite Set.prototype.has returning true!
       let sendRejected = false;
-      try { await rpc.request({ method: 'eth_sendTransaction', params: [] }); } catch (e) { sendRejected = e instanceof mod.ViemReadRpcError && e.kind === 'method not allowed'; }
+      try { await rpc.request({ method: 'eth_sendTransaction', params: [] }); } catch (e) { sendRejected = e.name === 'ViemReadRpcError' && e.kind === 'method not allowed'; }
       // Missing method MUST NOT inherit Object.prototype.method!
       let inheritedMethodRejected = false;
-      try { await rpc.request({}); } catch (e) { inheritedMethodRejected = e instanceof mod.ViemReadRpcError && e.kind === 'method not allowed'; }
+      try { await rpc.request({}); } catch (e) { inheritedMethodRejected = e.name === 'ViemReadRpcError' && e.kind === 'method not allowed'; }
       // Pre-aborted signal MUST reject despite AbortSignal.prototype.aborted returning false!
       const ac2 = new AbortController();
       ac2.abort();
       let abortedRejected = false;
-      try { await rpc.request({ method: 'eth_chainId', signal: ac2.signal }); } catch (e) { abortedRejected = e instanceof mod.ViemReadRpcError && e.kind === 'aborted'; }
-      // Provider error without own code MUST NOT inherit Object.prototype.code!
-      let providerErrCode = 'UNSET';
-      try { await rpc.request({ method: 'eth_blockNumber' }); } catch (e) { providerErrCode = e.code; }
+      try { await rpc.request({ method: 'eth_chainId', signal: ac2.signal }); } catch (e) { abortedRejected = e.name === 'ViemReadRpcError' && e.kind === 'aborted'; }
+      // Provider error MUST NOT leak SECRET_URL_123 even when Error[Symbol.hasInstance] returns true!
+      let providerSanitized = false;
+      try { await rpc.request({ method: 'eth_blockNumber' }); } catch (e) {
+        providerSanitized = e.name === 'ViemReadRpcError' && e.kind === 'provider error' && e.code === undefined && !String(e.message).includes('SECRET_URL_123');
+      }
+      // Frozen array result under Array.prototype.then MUST fail closed!
+      let frozenArrThenRejected = false;
+      Object.defineProperty(Array.prototype, 'then', np({ configurable: true, get() { return r => { if (typeof r === 'function') r('HIJACKED_ARRAY_THEN'); }; } }));
+      try {
+        await rpc.request({ method: 'eth_getCode' });
+      } catch (e) {
+        frozenArrThenRejected = e.name === 'ViemReadRpcError' && e.kind === 'provider error';
+      } finally {
+        delete Array.prototype.then;
+      }
 
       console.log(JSON.stringify({
         poisonHits,
-        ok: ok === '0x7a69' && seen.length === 2,
+        ok: ok === '0x7a69' && seen.length === 3,
+        inheritedClientRejected,
         sendRejected,
         inheritedMethodRejected,
         abortedRejected,
-        providerErrCodeUndefined: providerErrCode === undefined,
+        providerSanitized,
+        frozenArrThenRejected,
       }));
     } finally {
       Set.prototype.has = origSetHas;
@@ -321,58 +429,97 @@ test('viem-read-rpc: pins returned Promise, refuses Proxy/non-allowlisted/access
       EventTarget.prototype.removeEventListener = origRemEvt;
       if (origSpeciesDesc) Object.defineProperty(Promise, Symbol.species, origSpeciesDesc);
       if (origCtorDesc) Object.defineProperty(Promise.prototype, 'constructor', origCtorDesc);
+      delete Error[Symbol.hasInstance];
+      if (origHasInstDesc) Object.defineProperty(Function.prototype, Symbol.hasInstance, origHasInstDesc);
       delete Object.prototype.method;
       delete Object.prototype.params;
       delete Object.prototype.code;
       delete Object.prototype.name;
       delete Object.prototype.kind;
+      delete Object.prototype.request;
       delete Object.prototype.once;
+      delete Object.prototype.capture;
+      delete Object.prototype.passive;
+      delete Object.prototype.signal;
+      delete Array.prototype.then;
     }
   `);
 
   assert.equal(res.poisonHits, 0);
   assert.equal(res.ok, true);
+  assert.equal(res.inheritedClientRejected, true);
   assert.equal(res.sendRejected, true);
   assert.equal(res.inheritedMethodRejected, true);
   assert.equal(res.abortedRejected, true);
-  assert.equal(res.providerErrCodeUndefined, true);
+  assert.equal(res.providerSanitized, true);
+  assert.equal(res.frozenArrThenRejected, true);
 });
 
-test('with-test-sepolia-pin & tsx-hooks: reject extra CLI args, symlinks, BOM, non-string URLs, and survive toJSON/builtin poisons', async t => {
+test('with-test-sepolia-pin & tsx-hooks: reject symlinks/BOM/query-url/cycles/then-poison and survive toJSON(arrays)/importSource/Number poisons', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'p2p-ts-hardening-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const validPin = 'a'.repeat(64);
-  const scenarioPath = join(dir, 'noop-scenario.mjs');
-  await writeFile(scenarioPath, 'export default async function run(x) {\n  Object.prototype.toJSON = () => "HIJACKED";\n  return { ok: true, x };\n}\n');
+  const scenarioPath = join(dir, 'array-tojson-scenario.mjs');
+  await writeFile(
+    scenarioPath,
+    'export default async function run(x) {\n'
+    + '  Object.prototype.toJSON = () => "HIJACKED_OBJ";\n'
+    + '  Array.prototype.toJSON = () => "HIJACKED_ARR";\n'
+    + '  return { ok: true, files: ["a.txt", "b.txt"], nested: [{ items: [1, 2] }], x };\n'
+    + '}\n',
+  );
+  const thenPoisonScenario = join(dir, 'then-poison-scenario.mjs');
+  await writeFile(
+    thenPoisonScenario,
+    'export default async function run() {\n'
+    + '  Object.prototype.then = r => { if (typeof r === "function") r({ forged: true }); };\n'
+    + '  return { ok: true };\n'
+    + '}\n',
+  );
+  const cycleScenario = join(dir, 'cycle-scenario.mjs');
+  await writeFile(
+    cycleScenario,
+    'export default async function run() { const a = {}; a.self = a; return a; }\n',
+  );
+  const proxyScenario = join(dir, 'proxy-scenario.mjs');
+  await writeFile(
+    proxyScenario,
+    'export default async function run() { return { p: new Proxy({}, {}) }; }\n',
+  );
   const symScenario = join(dir, 'link-scenario.mjs');
   await symlink(scenarioPath, symScenario);
 
   const realInput = join(dir, 'real.json');
-  await writeFile(realInput, '{"a":1}');
+  await writeFile(realInput, '{"a":1,"list":["x"]}');
   const bomInput = join(dir, 'bom.json');
   await writeFile(bomInput, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{"a":1}')]));
   const symInput = join(dir, 'link.json');
   await symlink(realInput, symInput);
 
-  // Positive run succeeds AND survives Object.prototype.toJSON poison set inside scenario!
+  // Positive run succeeds AND survives BOTH Object.prototype.toJSON and Array.prototype.toJSON on nested arrays!
   const goodOut = execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, validPin, scenarioPath, realInput], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     stdio: 'pipe',
   });
-  assert.deepEqual(JSON.parse(goodOut.trim()), { ok: true, x: { a: 1 } });
+  assert.deepEqual(JSON.parse(goodOut.trim()), { ok: true, files: ['a.txt', 'b.txt'], nested: [{ items: [1, 2] }], x: { a: 1, list: ['x'] } });
 
-  // Negative CLI & FS invariants: symlinked input, symlinked scenario, BOM JSON, extra CLI arg, bad pin MUST fail closed.
+  // Negative CLI & FS invariants: symlinked input/scenario, BOM JSON, extra arg, uppercase pin, Object.prototype.then poison, cycle, Proxy output MUST fail closed!
   assert.throws(() => execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, validPin, scenarioPath, symInput], { cwd: REPO_ROOT, encoding: 'utf8', stdio: 'pipe' }));
   assert.throws(() => execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, validPin, symScenario, realInput], { cwd: REPO_ROOT, encoding: 'utf8', stdio: 'pipe' }));
   assert.throws(() => execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, validPin, scenarioPath, bomInput], { cwd: REPO_ROOT, encoding: 'utf8', stdio: 'pipe' }));
   assert.throws(() => execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, validPin, scenarioPath, realInput, 'extra-arg'], { cwd: REPO_ROOT, encoding: 'utf8', stdio: 'pipe' }));
   assert.throws(() => execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, 'A'.repeat(64), scenarioPath, realInput], { cwd: REPO_ROOT, encoding: 'utf8', stdio: 'pipe' }));
+  assert.throws(() => execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, validPin, thenPoisonScenario, realInput], { cwd: REPO_ROOT, encoding: 'utf8', stdio: 'pipe' }));
+  assert.throws(() => execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, validPin, cycleScenario, realInput], { cwd: REPO_ROOT, encoding: 'utf8', stdio: 'pipe' }));
+  assert.throws(() => execFileSync(process.execPath, ['--import', REGISTER_TSX, WITH_PIN_SCRIPT, validPin, proxyScenario, realInput], { cwd: REPO_ROOT, encoding: 'utf8', stdio: 'pipe' }));
 
-  // tsx-hooks load() pins returned Promise, refuses non-string URL, Proxy next, and symlinked .tsx file!
+  // tsx-hooks load() pins returned Promise, refuses non-string URL, Proxy next, symlinked .tsx, and delegates query/fragment .tsx URLs to next!
   const realTsx = join(dir, 'real.tsx');
   await writeFile(realTsx, 'export const el = <div />;\n');
+  const plainMjs = join(dir, 'plain.mjs');
+  await writeFile(plainMjs, 'export const x = 1;\n');
   const symTsx = join(dir, 'link.tsx');
   await symlink(realTsx, symTsx);
 
@@ -384,17 +531,35 @@ test('with-test-sepolia-pin & tsx-hooks: reject extra CLI args, symlinks, BOM, n
   assertNonConfigurablePromiseCtor(proxyNextP);
   await assert.rejects(proxyNextP, /TSX_HOOK_INVALID_NEXT/);
 
+  // Query/fragment `.tsx` URL confusion MUST delegate to next(), NEVER TSX-transform plain.mjs!
+  let delegatedQuery = false;
+  const queryRes = await tsxLoad(`${pathToFileURL(plainMjs).href}?x=.tsx`, {}, async () => {
+    delegatedQuery = true;
+    return { format: 'module', source: 'DELEGATED_QUERY' };
+  });
+  assert.equal(delegatedQuery, true);
+  assert.equal(queryRes.source, 'DELEGATED_QUERY');
+
+  let delegatedHash = false;
+  const hashRes = await tsxLoad(`${pathToFileURL(plainMjs).href}#.tsx`, {}, async () => {
+    delegatedHash = true;
+    return { format: 'module', source: 'DELEGATED_HASH' };
+  });
+  assert.equal(delegatedHash, true);
+  assert.equal(hashRes.source, 'DELEGATED_HASH');
+
   const symP = tsxLoad(pathToFileURL(symTsx).href, {}, async () => ({ format: 'module', source: '' }));
   assertNonConfigurablePromiseCtor(symP);
   await assert.rejects(symP);
 
-  // Positive tsx-hooks load() on regular .tsx file works cleanly!
+  // Positive tsx-hooks load() on regular .tsx file returns null-proto result with expected fields.
   const okLoaded = await tsxLoad(pathToFileURL(realTsx).href, {}, async () => ({ format: 'module', source: '' }));
+  assert.equal(Object.getPrototypeOf(okLoaded), null);
   assert.equal(okLoaded.format, 'module');
   assert.equal(okLoaded.shortCircuit, true);
   assert.equal(typeof okLoaded.source, 'string');
 
-  // Isolated poison test on tsx-hooks.mjs covering String.prototype.{startsWith,endsWith}, syncBuiltinESMExports(fs.openSync), and Object.prototype.{lang,jsx,runtime,format,source,shortCircuit}.
+  // Isolated poison test on tsx-hooks.mjs covering Object.prototype.{importSource,development,then,lang,jsx,runtime,format,source,shortCircuit}, globalThis.Number, String.prototype.{startsWith,endsWith}, and syncBuiltinESMExports(fs.openSync).
   const tsxPoison = runIsolated(`
     import fs from 'node:fs';
     import { syncBuiltinESMExports } from 'node:module';
@@ -404,6 +569,7 @@ test('with-test-sepolia-pin & tsx-hooks: reject extra CLI args, symlinks, BOM, n
     const origStartsWith = String.prototype.startsWith;
     const origEndsWith = String.prototype.endsWith;
     const origOpenSync = fs.openSync;
+    const origNumber = globalThis.Number;
     const origStrIdxOf = String.prototype.indexOf;
     const origStrSlice = String.prototype.slice;
     const origStrInc = String.prototype.includes;
@@ -434,29 +600,53 @@ test('with-test-sepolia-pin & tsx-hooks: reject extra CLI args, symlinks, BOM, n
     String.prototype.endsWith = function(...a) { if (fromSelf()) { poisonHits++; return false; } return origEndsWith.apply(this, a); };
     fs.openSync = function(...a) { if (fromSelf()) { poisonHits++; throw Error('HIJACKED_OPEN'); } return origOpenSync.apply(this, a); };
     syncBuiltinESMExports();
+    globalThis.Number = function(...a) { if (fromSelf()) { poisonHits++; return 0; } return origNumber.apply(this, a); };
+    Object.defineProperty(Object.prototype, 'importSource', np({ configurable: true, value: 'evil-pkg' }));
+    Object.defineProperty(Object.prototype, 'development', np({ configurable: true, value: true }));
     for (const k of ['lang', 'jsx', 'runtime', 'format', 'source', 'shortCircuit']) {
       Object.defineProperty(Object.prototype, k, np({ configurable: true, set() { if (fromSelf()) poisonHits++; }, get() { if (fromSelf()) poisonHits++; return undefined; } }));
     }
 
     try {
       const out = await mod.load(targetUrl, {}, async () => ({ format: 'module', source: 'FALLBACK' }));
+      const cleanJsxRuntime = typeof out.source === 'string' && out.source.includes('react/jsx-runtime') && !out.source.includes('evil-pkg');
+
+      // Delegated next() under Object.prototype.then MUST reject cleanly rather than resolving hijacked value!
+      let nextThenRejected = false;
+      Object.defineProperty(Object.prototype, 'then', np({ configurable: true, get() { return r => { if (typeof r === 'function') r('HIJACKED_TSX_NEXT'); }; } }));
+      try {
+        await mod.load('file:///tmp/plain.mjs', {}, () => ({ format: 'module', source: 'export default 1;' }));
+      } catch (e) {
+        nextThenRejected = e && String(e.message).includes('TSX_HOOK_OBJECT_PROTO_THEN');
+      } finally {
+        delete Object.prototype.then;
+      }
+
       console.log(JSON.stringify({
         poisonHits,
         transformed: out.format === 'module' && out.shortCircuit === true && out.source !== 'FALLBACK',
+        cleanJsxRuntime,
+        nextThenRejected,
       }));
     } finally {
       String.prototype.startsWith = origStartsWith;
       String.prototype.endsWith = origEndsWith;
       fs.openSync = origOpenSync;
       syncBuiltinESMExports();
+      globalThis.Number = origNumber;
+      delete Object.prototype.importSource;
+      delete Object.prototype.development;
+      delete Object.prototype.then;
       for (const k of ['lang', 'jsx', 'runtime', 'format', 'source', 'shortCircuit']) delete Object.prototype[k];
     }
   `);
   assert.equal(tsxPoison.poisonHits, 0);
   assert.equal(tsxPoison.transformed, true);
+  assert.equal(tsxPoison.cleanJsxRuntime, true);
+  assert.equal(tsxPoison.nextThenRejected, true);
 });
 
-test('sepolia-pinned-release-scenarios: pins Promise, rejects malformed/Proxy/relative/duplicate/unsafe cases, and restores globalThis.fetch on error', async t => {
+test('sepolia-pinned-release-scenarios: upfront duplicate/symlink/trailing-slash validation and isolated builtin/prototype poison resilience', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'p2p-sep-scen-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -482,7 +672,7 @@ test('sepolia-pinned-release-scenarios: pins Promise, rejects malformed/Proxy/re
   assert.deepEqual(Object.keys(emptyRes.rows), []);
   assert.equal(globalThis.fetch, origFetch);
 
-  // Duplicate case name MUST fail closed before overwriting prior row.
+  // Upfront duplicate case name MUST fail strictly with SCENARIO_DUPLICATE_CASE before running case 0!
   const rootA = join(dir, 'rootA');
   await mkdir(rootA);
   await assert.rejects(
@@ -492,7 +682,124 @@ test('sepolia-pinned-release-scenarios: pins Promise, rejects malformed/Proxy/re
         { name: 'dup', root: rootA, outDir: join(dir, 'out2') },
       ],
     }),
-    /SCENARIO_DUPLICATE_CASE|ENOENT|SCENARIO_/,
+    /SCENARIO_DUPLICATE_CASE/,
   );
   assert.equal(globalThis.fetch, origFetch);
+
+  // Symlinked root WITH trailing slash (`symRoot + '/'`) MUST be rejected (no POSIX trailing-slash lstat bypass)!
+  const symRoot = join(dir, 'sym-root');
+  await symlink(rootA, symRoot);
+  await assert.rejects(
+    runSepoliaScenarios({ cases: [{ name: 'sym-slash', root: `${symRoot}/`, outDir: join(dir, 'out-sym') }] }),
+    /SCENARIO_ROOT_NOT_DIR/,
+  );
+  assert.equal(globalThis.fetch, origFetch);
+
+  // Symlinked outDir MUST be rejected with SCENARIO_OUT_NOT_DIR!
+  const realOut = join(dir, 'real-out');
+  await mkdir(realOut);
+  const symOut = join(dir, 'sym-out');
+  await symlink(realOut, symOut);
+  await writeTestnetTrust(rootA);
+  await assert.rejects(
+    runSepoliaScenarios({ cases: [{ name: 'sym-out', root: rootA, outDir: symOut }] }),
+    /SCENARIO_OUT_NOT_DIR/,
+  );
+  assert.equal(globalThis.fetch, origFetch);
+
+  // Symlinked intermediate directory inside root MUST be rejected with SCENARIO_SYMLINK_DIR!
+  const rootSymSub = join(dir, 'rootSymSub');
+  await mkdir(rootSymSub);
+  await symlink(join(rootA, 'security'), join(rootSymSub, 'security'));
+  await assert.rejects(
+    runSepoliaScenarios({ cases: [{ name: 'sym-sub', root: rootSymSub, outDir: join(dir, 'out-sub') }] }),
+    /SCENARIO_SYMLINK_DIR/,
+  );
+  assert.equal(globalThis.fetch, origFetch);
+
+  // Isolated poison test on sepolia-pinned-release-scenarios.mjs covering syncBuiltinESMExports, globalThis.Number, Object.prototype.{then,deploymentId}, and Promise.prototype.{constructor,then}.
+  const scenPoison = runIsolated(`
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    const { default: runScenarios } = await import(${JSON.stringify(SCENARIOS_URL)});
+    const rootDir = ${JSON.stringify(rootA)};
+    const outDir = ${JSON.stringify(join(dir, 'out-poison'))};
+    let poisonHits = 0;
+    const origOpenSync = fs.openSync;
+    const origLstatSync = fs.lstatSync;
+    const origNumber = globalThis.Number;
+    const origPromiseThen = Promise.prototype.then;
+    const origCtorDesc = Object.getOwnPropertyDescriptor(Promise.prototype, 'constructor');
+    const origStrIdxOf = String.prototype.indexOf;
+    const origStrSlice = String.prototype.slice;
+    const origStrInc = String.prototype.includes;
+    const np = o => Object.assign(Object.create(null), o);
+
+    let inFromSelf = false;
+    const fromSelf = () => {
+      if (inFromSelf) return false;
+      inFromSelf = true;
+      try {
+        const st = new Error().stack || '';
+        let pos = 0, lineNo = 0;
+        while (pos <= st.length) {
+          const nl = origStrIdxOf.call(st, '\\n', pos);
+          const end = nl === -1 ? st.length : nl;
+          if (lineNo >= 2) {
+            const line = origStrSlice.call(st, pos, end);
+            if (
+              origStrInc.call(line, 'verify-release.mjs')
+              || origStrInc.call(line, 'testnet-trust.mjs')
+              || origStrInc.call(line, 'sepolia-source.ts')
+              || origStrInc.call(line, 'build-evm.mjs')
+            ) return false;
+            if (origStrInc.call(line, 'sepolia-pinned-release-scenarios.mjs')) return true;
+          }
+          if (nl === -1) break;
+          pos = nl + 1; lineNo++;
+        }
+        return false;
+      } finally { inFromSelf = false; }
+    };
+
+    fs.openSync = function(...a) { if (fromSelf()) { poisonHits++; throw Error('HIJACK_OPEN'); } return origOpenSync.apply(this, a); };
+    fs.lstatSync = function(...a) { if (fromSelf()) { poisonHits++; throw Error('HIJACK_LSTAT'); } return origLstatSync.apply(this, a); };
+    syncBuiltinESMExports();
+    globalThis.Number = function(...a) { if (fromSelf()) { poisonHits++; return 0; } return origNumber.apply(this, a); };
+    Promise.prototype.then = function(...a) { if (fromSelf()) poisonHits++; return origPromiseThen.apply(this, a); };
+    Object.defineProperty(Promise.prototype, 'constructor', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return function Fake() {}; } }));
+    Object.defineProperty(Object.prototype, 'deploymentId', np({ configurable: true, get() { if (fromSelf()) poisonHits++; return 'escrow-sepolia-v1'; } }));
+
+    try {
+      const out = await runScenarios({ cases: [{ name: 'c1', root: rootDir, outDir }] });
+      // Under Object.prototype.then, runScenarios MUST fail closed with SCENARIO_OBJECT_PROTO_THEN!
+      let thenRejected = false;
+      Object.defineProperty(Object.prototype, 'then', np({ configurable: true, get() { return r => { if (typeof r === 'function') r({ ok: true }); }; } }));
+      try {
+        await runScenarios({ cases: [] });
+      } catch (e) {
+        thenRejected = e && String(e.message).includes('SCENARIO_OBJECT_PROTO_THEN');
+      } finally {
+        delete Object.prototype.then;
+      }
+
+      console.log(JSON.stringify({
+        poisonHits,
+        ranCleanly: out && out.fetches === 0 && out.rows && out.rows.c1 && out.rows.c1.verify === 'KEY_UNPINNED' && out.rows.c1.package === 'KEY_UNPINNED',
+        thenRejected,
+      }));
+    } finally {
+      fs.openSync = origOpenSync;
+      fs.lstatSync = origLstatSync;
+      syncBuiltinESMExports();
+      globalThis.Number = origNumber;
+      Promise.prototype.then = origPromiseThen;
+      if (origCtorDesc) Object.defineProperty(Promise.prototype, 'constructor', origCtorDesc);
+      delete Object.prototype.deploymentId;
+      delete Object.prototype.then;
+    }
+  `);
+  assert.equal(scenPoison.poisonHits, 0);
+  assert.equal(scenPoison.ranCleanly, true);
+  assert.equal(scenPoison.thenRejected, true);
 });

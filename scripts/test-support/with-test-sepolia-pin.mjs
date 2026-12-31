@@ -17,25 +17,31 @@ import { pathToFileURL as pathToFileURLImport } from 'node:url';
 import { types as utilTypes } from 'node:util';
 
 const MAX_INPUT_BYTES = 16 * 1024 * 1024;
+const MAX_PROTO_DEPTH = 32;
 const PIN_PREFIX = 'export const SEPOLIA_RELEASE_KEY_ID';
 
 const NativeError = Error;
+const NativePromise = Promise;
 const NativeBigInt = BigInt;
+const NativeNumber = Number;
 const NativeSet = Set;
 const NativeURL = URL;
 const NativeTextDecoder = TextDecoder;
 const bufferAllocUnsafe = Buffer.allocUnsafe;
 const arrayBufferIsView = ArrayBuffer.isView;
 const arrayIsArray = Array.isArray;
-const numberIsFinite = Number.isFinite;
+const numberIsFinite = NativeNumber.isFinite;
 const jsonParse = JSON.parse;
 const jsonStringify = JSON.stringify;
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const objectGetPrototypeOf = Object.getPrototypeOf;
+const objectIsExtensible = Object.isExtensible;
 const objectPrototype = Object.prototype;
+const reflectDeleteProperty = Reflect.deleteProperty;
 const reflectOwnKeys = Reflect.ownKeys;
+const promiseThen = Promise.prototype.then;
 const setAdd = Set.prototype.add;
 const setDelete = Set.prototype.delete;
 const setHas = Set.prototype.has;
@@ -45,6 +51,7 @@ const stringSlice = String.prototype.slice;
 const textDecode = NativeTextDecoder.prototype.decode;
 const fnCall = Function.prototype.call.bind(Function.prototype.call);
 const isProxy = utilTypes.isProxy;
+const isNativePromise = utilTypes.isPromise;
 const isArrayBuffer = utilTypes.isAnyArrayBuffer;
 
 const fsOpenSync = openSync;
@@ -89,6 +96,130 @@ function pinByteLength(buf, size) {
   return buf;
 }
 
+function pinPromiseCtor(promise) {
+  objectDefineProperty(promise, 'constructor', {
+    __proto__: null,
+    value: NativePromise,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+  return promise;
+}
+
+function assertNoObjectProtoThen() {
+  if (objectGetOwnPropertyDescriptor(objectPrototype, 'then') !== undefined) {
+    throw new NativeError('TEST_PIN_OBJECT_PROTO_THEN');
+  }
+}
+
+function assertNoInheritedThen(obj) {
+  let proto = objectGetPrototypeOf(obj);
+  for (let depth = 0; depth < MAX_PROTO_DEPTH; depth++) {
+    if (proto === null) return;
+    if (isProxy(proto)) throw new NativeError('TEST_PIN_INVALID_RESULT');
+    if (objectGetOwnPropertyDescriptor(proto, 'then') !== undefined) {
+      throw new NativeError('TEST_PIN_OBJECT_PROTO_THEN');
+    }
+    proto = objectGetPrototypeOf(proto);
+  }
+  throw new NativeError('TEST_PIN_INVALID_RESULT');
+}
+
+function safeInvoke(fn, arg, fallbackErr) {
+  try {
+    fn(arg);
+  } catch (err) {
+    if (fallbackErr !== null) {
+      try { fallbackErr(err); } catch { /* swallow secondary handler error */ }
+    }
+  }
+}
+
+async function awaitPinnedPromise(promise, safeOk, safeErr) {
+  let value;
+  try {
+    value = await promise;
+  } catch (err) {
+    safeErr(err);
+    return;
+  }
+  safeOk(value);
+}
+
+function observeNativePromise(promise, onOk, onErr) {
+  const safeErr = err => safeInvoke(onErr, err, null);
+  const safeOk = val => safeInvoke(onOk, val, safeErr);
+
+  const ownCtor = objectGetOwnPropertyDescriptor(promise, 'constructor');
+  if (ownCtor !== undefined) {
+    if (objectGetOwnPropertyDescriptor(ownCtor, 'value') !== undefined && ownCtor.value === NativePromise) {
+      awaitPinnedPromise(promise, safeOk, safeErr);
+      return;
+    }
+    safeErr(new NativeError('TEST_PIN_INVALID_PROMISE'));
+    return;
+  }
+  if (!objectIsExtensible(promise)) {
+    safeErr(new NativeError('TEST_PIN_INVALID_PROMISE'));
+    return;
+  }
+  objectDefineProperty(promise, 'constructor', {
+    __proto__: null,
+    value: undefined,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  try {
+    fnCall(promiseThen, promise, safeOk, safeErr);
+  } finally {
+    reflectDeleteProperty(promise, 'constructor');
+  }
+}
+
+function safeAwait(value) {
+  return pinPromiseCtor(new NativePromise((resolve, reject) => {
+    const finishOk = resolved => {
+      try {
+        assertNoObjectProtoThen();
+        if (resolved !== null && (typeof resolved === 'object' || typeof resolved === 'function')) {
+          if (isProxy(resolved)) {
+            reject(new NativeError('TEST_PIN_INVALID_RESULT'));
+            return;
+          }
+          const thenDesc = objectGetOwnPropertyDescriptor(resolved, 'then');
+          if (thenDesc !== undefined) {
+            if (objectGetOwnPropertyDescriptor(thenDesc, 'value') === undefined || thenDesc.value !== undefined) {
+              reject(new NativeError('TEST_PIN_INVALID_RESULT'));
+              return;
+            }
+          } else {
+            assertNoInheritedThen(resolved);
+          }
+        }
+        resolve(resolved);
+      } catch (err) {
+        reject(err);
+      }
+    };
+    try {
+      assertNoObjectProtoThen();
+      if (isNativePromise(value)) {
+        if (isProxy(value)) {
+          reject(new NativeError('TEST_PIN_INVALID_PROMISE'));
+          return;
+        }
+        observeNativePromise(value, finishOk, reject);
+        return;
+      }
+      finishOk(value);
+    } catch (err) {
+      reject(err);
+    }
+  }));
+}
+
 function isLowerHex64(value) {
   if (typeof value !== 'string' || value.length !== 64) return false;
   for (let i = 0; i < 64; i++) {
@@ -120,7 +251,7 @@ function readRegularUtf8NoFollow(filePath, maxBytes) {
     const pre = fsFstatSync(fd, STAT_OPTS);
     if ((pre.mode & S_IFMT_BIG) !== S_IFREG_BIG) throw new NativeError('TEST_PIN_NOT_REGULAR_FILE');
     if (pre.size < 0n || pre.size > NativeBigInt(maxBytes)) throw new NativeError('TEST_PIN_FILE_TOO_LARGE');
-    const size = Number(pre.size);
+    const size = NativeNumber(pre.size);
     const buf = pinByteLength(bufferAllocUnsafe(size), size);
     let offset = 0;
     while (offset < size) {
@@ -222,6 +353,13 @@ function toNullProtoJsonTree(value, seen, depth) {
   try {
     if (arrayIsArray(value)) {
       const out = [];
+      objectDefineProperty(out, 'toJSON', {
+        __proto__: null,
+        value: undefined,
+        writable: false,
+        enumerable: false,
+        configurable: false,
+      });
       const len = value.length;
       for (let i = 0; i < len; i++) {
         const desc = objectGetOwnPropertyDescriptor(value, i);
@@ -281,6 +419,7 @@ hooks.load = function load(url, context, nextLoad) {
     throw new NativeError('TEST_PIN_SITE_NOT_FOUND');
   }
   const rawSource = srcDesc.value;
+  if (isProxy(rawSource)) throw new NativeError('TEST_PIN_SITE_NOT_FOUND');
   let text;
   if (typeof rawSource === 'string') {
     text = rawSource;
@@ -291,7 +430,7 @@ hooks.load = function load(url, context, nextLoad) {
   }
   const patched = replacePinLiteral(text, pin);
   applied++;
-  const nextResult = {};
+  const nextResult = objectCreate(null);
   const keys = reflectOwnKeys(result);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
@@ -306,11 +445,12 @@ hooks.load = function load(url, context, nextLoad) {
 };
 registerModuleHooks(hooks);
 
+assertNoObjectProtoThen();
 const scenarioMod = await import(toFileURL(resolvedScenario).href);
 if (scenarioMod === null || typeof scenarioMod !== 'object' || typeof scenarioMod.default !== 'function') {
   throw new NativeError('TEST_PIN_SCENARIO_INVALID');
 }
-const result = await scenarioMod.default(parsedInput);
+const result = await safeAwait(scenarioMod.default(parsedInput));
 const networkMod = await import(target);
 if (applied !== 1 || networkMod.SEPOLIA_RELEASE_KEY_ID !== pin) {
   throw new NativeError('TEST_PIN_NOT_APPLIED');

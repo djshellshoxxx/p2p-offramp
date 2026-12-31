@@ -16,10 +16,12 @@ import { verifySepoliaRelease } from '../sepolia/verify-release.mjs';
 
 const MAX_CASES = 1000;
 const MAX_ASSET_BYTES = 16 * 1024 * 1024;
+const MAX_PROTO_DEPTH = 32;
 
 const NativeError = Error;
 const NativePromise = Promise;
 const NativeBigInt = BigInt;
+const NativeNumber = Number;
 const NativeTextDecoder = TextDecoder;
 const bufferAllocUnsafe = Buffer.allocUnsafe;
 const bufferToString = Buffer.prototype.toString;
@@ -28,14 +30,18 @@ const jsonParse = JSON.parse;
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const objectGetPrototypeOf = Object.getPrototypeOf;
+const objectIsExtensible = Object.isExtensible;
 const objectPrototype = Object.prototype;
 const reflectDeleteProperty = Reflect.deleteProperty;
+const promiseThen = Promise.prototype.then;
 const stringIndexOf = String.prototype.indexOf;
 const stringSlice = String.prototype.slice;
 const textDecode = NativeTextDecoder.prototype.decode;
 const fnCall = Function.prototype.call.bind(Function.prototype.call);
 const fnApply = Function.prototype.call.bind(Function.prototype.apply);
 const isProxy = utilTypes.isProxy;
+const isNativePromise = utilTypes.isPromise;
 
 const hashSync = cryptoHash;
 const fsOpenSync = openSync;
@@ -122,6 +128,113 @@ function assertNoObjectProtoThen() {
   }
 }
 
+function assertNoInheritedThen(obj) {
+  let proto = objectGetPrototypeOf(obj);
+  for (let depth = 0; depth < MAX_PROTO_DEPTH; depth++) {
+    if (proto === null) return;
+    if (isProxy(proto)) throw new NativeError('SCENARIO_INVALID_OUTPUT');
+    if (objectGetOwnPropertyDescriptor(proto, 'then') !== undefined) {
+      throw new NativeError('SCENARIO_OBJECT_PROTO_THEN');
+    }
+    proto = objectGetPrototypeOf(proto);
+  }
+  throw new NativeError('SCENARIO_INVALID_OUTPUT');
+}
+
+function safeInvoke(fn, arg, fallbackErr) {
+  try {
+    fn(arg);
+  } catch (err) {
+    if (fallbackErr !== null) {
+      try { fallbackErr(err); } catch { /* swallow secondary handler error */ }
+    }
+  }
+}
+
+async function awaitPinnedPromise(promise, safeOk, safeErr) {
+  let value;
+  try {
+    value = await promise;
+  } catch (err) {
+    safeErr(err);
+    return;
+  }
+  safeOk(value);
+}
+
+function observeNativePromise(promise, onOk, onErr) {
+  const safeErr = err => safeInvoke(onErr, err, null);
+  const safeOk = val => safeInvoke(onOk, val, safeErr);
+
+  const ownCtor = objectGetOwnPropertyDescriptor(promise, 'constructor');
+  if (ownCtor !== undefined) {
+    if (objectGetOwnPropertyDescriptor(ownCtor, 'value') !== undefined && ownCtor.value === NativePromise) {
+      awaitPinnedPromise(promise, safeOk, safeErr);
+      return;
+    }
+    safeErr(new NativeError('SCENARIO_INVALID_PROMISE'));
+    return;
+  }
+  if (!objectIsExtensible(promise)) {
+    safeErr(new NativeError('SCENARIO_INVALID_PROMISE'));
+    return;
+  }
+  objectDefineProperty(promise, 'constructor', {
+    __proto__: null,
+    value: undefined,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  try {
+    fnCall(promiseThen, promise, safeOk, safeErr);
+  } finally {
+    reflectDeleteProperty(promise, 'constructor');
+  }
+}
+
+function safeAwait(value) {
+  return pinPromiseCtor(new NativePromise((resolve, reject) => {
+    const finishOk = resolved => {
+      try {
+        assertNoObjectProtoThen();
+        if (resolved !== null && (typeof resolved === 'object' || typeof resolved === 'function')) {
+          if (isProxy(resolved)) {
+            reject(new NativeError('SCENARIO_INVALID_OUTPUT'));
+            return;
+          }
+          const thenDesc = objectGetOwnPropertyDescriptor(resolved, 'then');
+          if (thenDesc !== undefined) {
+            if (objectGetOwnPropertyDescriptor(thenDesc, 'value') === undefined || thenDesc.value !== undefined) {
+              reject(new NativeError('SCENARIO_INVALID_OUTPUT'));
+              return;
+            }
+          } else {
+            assertNoInheritedThen(resolved);
+          }
+        }
+        resolve(resolved);
+      } catch (err) {
+        reject(err);
+      }
+    };
+    try {
+      assertNoObjectProtoThen();
+      if (isNativePromise(value)) {
+        if (isProxy(value)) {
+          reject(new NativeError('SCENARIO_INVALID_PROMISE'));
+          return;
+        }
+        observeNativePromise(value, finishOk, reject);
+        return;
+      }
+      finishOk(value);
+    } catch (err) {
+      reject(err);
+    }
+  }));
+}
+
 function ownData(obj, key) {
   if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function') || isProxy(obj)) {
     throw new NativeError('SCENARIO_INVALID_INPUT');
@@ -140,7 +253,7 @@ function readRegularBytesNoFollow(filePath) {
     const pre = fsFstatSync(fd, STAT_OPTS);
     if ((pre.mode & S_IFMT_BIG) !== S_IFREG_BIG) throw new NativeError('SCENARIO_NOT_REGULAR_FILE');
     if (pre.size < 0n || pre.size > NativeBigInt(MAX_ASSET_BYTES)) throw new NativeError('SCENARIO_FILE_TOO_LARGE');
-    const size = Number(pre.size);
+    const size = NativeNumber(pre.size);
     const buf = pinByteLength(bufferAllocUnsafe(size), size);
     let offset = 0;
     while (offset < size) {
@@ -161,9 +274,10 @@ function readRegularBytesNoFollow(filePath) {
 }
 
 function readUnderRoot(root, relPath) {
-  const rootSt = fsLstatSync(root, STAT_OPTS);
+  const normalizedRoot = pathResolve(root);
+  const rootSt = fsLstatSync(normalizedRoot, STAT_OPTS);
   if ((rootSt.mode & S_IFMT_BIG) !== S_IFDIR_BIG) throw new NativeError('SCENARIO_ROOT_NOT_DIR');
-  let cur = root;
+  let cur = normalizedRoot;
   let pos = 0;
   while (pos < relPath.length) {
     const slash = fnCall(stringIndexOf, relPath, '/', pos);
@@ -184,7 +298,12 @@ function sha256Hex(bytes) {
   return hashSync('sha256', bytes, 'hex');
 }
 
-function optionalSha(filePath) {
+function optionalOutDirSha(outDir, filename) {
+  const normalizedOut = pathResolve(outDir);
+  const outSt = fsLstatSync(normalizedOut, OPTIONAL_STAT_OPTS);
+  if (outSt === undefined) return null;
+  if ((outSt.mode & S_IFMT_BIG) !== S_IFDIR_BIG) throw new NativeError('SCENARIO_OUT_NOT_DIR');
+  const filePath = pathResolve(normalizedOut, filename);
   const st = fsLstatSync(filePath, OPTIONAL_STAT_OPTS);
   if (st === undefined) return null;
   if ((st.mode & S_IFMT_BIG) !== S_IFREG_BIG) throw new NativeError('SCENARIO_NOT_REGULAR_FILE');
@@ -214,7 +333,7 @@ function bundleFrom(root, legacy) {
   return bundle;
 }
 
-function isSafePath(value) {
+function isSafeAbsolutePath(value) {
   return typeof value === 'string' && value.length > 0 && fnCall(stringIndexOf, value, '\0') === -1 && pathIsAbsolute(value);
 }
 
@@ -222,8 +341,7 @@ function isSafeCaseName(value) {
   return typeof value === 'string' && value.length > 0 && value !== '__proto__' && value !== 'constructor' && value !== 'prototype';
 }
 
-async function runInternal(input) {
-  assertNoObjectProtoThen();
+function parseCases(input) {
   if (input === null || typeof input !== 'object' || isProxy(input) || arrayIsArray(input)) {
     throw new NativeError('SCENARIO_INVALID_INPUT');
   }
@@ -231,7 +349,52 @@ async function runInternal(input) {
   if (!casesProp.present || !arrayIsArray(casesProp.value) || isProxy(casesProp.value) || casesProp.value.length > MAX_CASES) {
     throw new NativeError('SCENARIO_INVALID_INPUT');
   }
-  const cases = casesProp.value;
+  const rawCases = casesProp.value;
+  const seenNames = objectCreate(null);
+  const parsed = [];
+
+  for (let i = 0; i < rawCases.length; i++) {
+    const itemProp = ownData(rawCases, i);
+    if (!itemProp.present || itemProp.value === null || typeof itemProp.value !== 'object' || isProxy(itemProp.value) || arrayIsArray(itemProp.value)) {
+      throw new NativeError('SCENARIO_INVALID_INPUT');
+    }
+    const item = itemProp.value;
+    const nameProp = ownData(item, 'name');
+    const rootProp = ownData(item, 'root');
+    const outDirProp = ownData(item, 'outDir');
+    const deployProp = ownData(item, 'deploymentId');
+    const legacyProp = ownData(item, 'legacyBundle');
+
+    if (!nameProp.present || !isSafeCaseName(nameProp.value)) throw new NativeError('SCENARIO_INVALID_INPUT');
+    const caseName = nameProp.value;
+    if (seenNames[caseName] === true) throw new NativeError('SCENARIO_DUPLICATE_CASE');
+    seenNames[caseName] = true;
+
+    // Absolute paths only: a relative output directory would land in the checkout this child runs from.
+    if (!rootProp.present || !outDirProp.present || !isSafeAbsolutePath(rootProp.value) || !isSafeAbsolutePath(outDirProp.value)) {
+      throw new NativeError('SCENARIO_PATH_NOT_ABSOLUTE');
+    }
+    if (deployProp.present && deployProp.value !== undefined && typeof deployProp.value !== 'string') {
+      throw new NativeError('SCENARIO_INVALID_INPUT');
+    }
+    if (legacyProp.present && legacyProp.value !== undefined && typeof legacyProp.value !== 'boolean') {
+      throw new NativeError('SCENARIO_INVALID_INPUT');
+    }
+
+    const entry = objectCreate(null);
+    entry.name = caseName;
+    entry.root = pathResolve(rootProp.value);
+    entry.outDir = pathResolve(outDirProp.value);
+    entry.deploymentId = deployProp.present ? deployProp.value : undefined;
+    entry.legacyBundle = legacyProp.present && legacyProp.value === true;
+    defData(parsed, i, entry);
+  }
+  return parsed;
+}
+
+async function runInternal(input) {
+  assertNoObjectProtoThen();
+  const cases = parseCases(input);
 
   let fetches = 0;
   const realFetchDesc = objectGetOwnPropertyDescriptor(globalThis, 'fetch');
@@ -247,73 +410,65 @@ async function runInternal(input) {
   const rows = objectCreate(null);
   try {
     for (let i = 0; i < cases.length; i++) {
-      const itemProp = ownData(cases, i);
-      if (!itemProp.present || itemProp.value === null || typeof itemProp.value !== 'object' || isProxy(itemProp.value) || arrayIsArray(itemProp.value)) {
-        throw new NativeError('SCENARIO_INVALID_INPUT');
-      }
-      const item = itemProp.value;
-      const nameProp = ownData(item, 'name');
-      const rootProp = ownData(item, 'root');
-      const outDirProp = ownData(item, 'outDir');
-      const deployProp = ownData(item, 'deploymentId');
-      const legacyProp = ownData(item, 'legacyBundle');
-
-      if (!nameProp.present || !isSafeCaseName(nameProp.value)) throw new NativeError('SCENARIO_INVALID_INPUT');
-      const caseName = nameProp.value;
-      if (objectGetOwnPropertyDescriptor(rows, caseName) !== undefined) throw new NativeError('SCENARIO_DUPLICATE_CASE');
-      // Absolute paths only: a relative output directory would land in the checkout this child runs from.
-      if (!rootProp.present || !outDirProp.present || !isSafePath(rootProp.value) || !isSafePath(outDirProp.value)) {
-        throw new NativeError('SCENARIO_PATH_NOT_ABSOLUTE');
-      }
-      const root = rootProp.value;
-      const outDir = outDirProp.value;
-      if (deployProp.present && deployProp.value !== undefined && typeof deployProp.value !== 'string') {
-        throw new NativeError('SCENARIO_INVALID_INPUT');
-      }
-      const deploymentId = deployProp.present ? deployProp.value : undefined;
-      if (legacyProp.present && legacyProp.value !== undefined && typeof legacyProp.value !== 'boolean') {
-        throw new NativeError('SCENARIO_INVALID_INPUT');
-      }
-      const legacyBundle = legacyProp.present && legacyProp.value === true;
+      const entry = cases[i];
+      const caseName = entry.name;
+      const root = entry.root;
+      const outDir = entry.outDir;
+      const deploymentId = entry.deploymentId;
+      const legacyBundle = entry.legacyBundle;
 
       const row = objectCreate(null);
-      assertNoObjectProtoThen();
-      const verified = await runVerifyTestnetTrust(root);
-      assertNoObjectProtoThen();
+      const verified = await safeAwait(runVerifyTestnetTrust(root));
       const verifiedOk = ownData(verified, 'ok').value === true;
       defData(row, 'verify', verifiedOk ? 'ok' : ownData(ownData(verified, 'error').value, 'code').value);
 
-      const cliOpts = {};
+      const cliOpts = objectCreate(null);
       defData(cliOpts, 'root', root);
       if (deploymentId !== undefined) defData(cliOpts, 'deploymentId', deploymentId);
-      const cli = await runVerifySepoliaRelease(cliOpts);
-      assertNoObjectProtoThen();
+      const cli = await safeAwait(runVerifySepoliaRelease(cliOpts));
       const cliOk = ownData(cli, 'ok').value === true;
       defData(row, 'sepoliaVerify', cliOk ? 'ok' : ownData(ownData(cli, 'error').value, 'code').value);
 
+      let buildOutcome = 'ok';
       try {
-        await runLoadTestnetTrust(root);
-        assertNoObjectProtoThen();
-        defData(row, 'build', 'ok');
+        await safeAwait(runLoadTestnetTrust(root));
       } catch (error) {
+        assertNoObjectProtoThen();
         const msgProp = error !== null && typeof error === 'object' && !isProxy(error) ? ownData(error, 'message') : null;
-        defData(row, 'build', msgProp !== null && msgProp.present && typeof msgProp.value === 'string' ? msgProp.value : 'THREW');
+        buildOutcome = msgProp !== null && msgProp.present && typeof msgProp.value === 'string' ? msgProp.value : 'THREW';
       }
+      assertNoObjectProtoThen();
+      defData(row, 'build', buildOutcome);
 
       const sourceFn = runSepoliaRegistrySource(bundleFrom(root, legacyBundle));
-      const runtimeRes = await sourceFn();
-      assertNoObjectProtoThen();
+      const runtimeRes = await safeAwait(sourceFn());
       defData(row, 'runtime', ownData(runtimeRes, 'kind').value);
 
-      const checksumsPath = pathResolve(outDir, 'checksums.json');
-      const before = optionalSha(checksumsPath);
+      const before = optionalOutDirSha(outDir, 'checksums.json');
+      let built = null;
+      let packageErrCode = null;
+      const buildOpts = objectCreate(null);
+      defData(buildOpts, 'outDir', outDir);
+      defData(buildOpts, 'root', root);
+      if (deploymentId !== undefined) defData(buildOpts, 'deploymentId', deploymentId);
       try {
-        const buildOpts = {};
-        defData(buildOpts, 'outDir', outDir);
-        defData(buildOpts, 'root', root);
-        if (deploymentId !== undefined) defData(buildOpts, 'deploymentId', deploymentId);
-        const built = await runBuildConfiguredEvmRecovery(buildOpts);
+        built = await safeAwait(runBuildConfiguredEvmRecovery(buildOpts));
+      } catch (error) {
         assertNoObjectProtoThen();
+        let code = 'THREW';
+        if (error !== null && typeof error === 'object' && !isProxy(error)) {
+          const desc = objectGetOwnPropertyDescriptor(error, 'code');
+          if (desc !== undefined && objectGetOwnPropertyDescriptor(desc, 'value') !== undefined && desc.value !== undefined) {
+            code = desc.value;
+          }
+        }
+        packageErrCode = code;
+      }
+      assertNoObjectProtoThen();
+
+      if (packageErrCode !== null) {
+        defData(row, 'package', packageErrCode);
+      } else {
         defData(row, 'package', 'ok');
         const builtProfile = ownData(built, 'profile').value;
         const profileOut = objectCreate(null);
@@ -328,23 +483,14 @@ async function runInternal(input) {
         if (!arrayIsArray(builtFiles) || isProxy(builtFiles)) throw new NativeError('SCENARIO_INVALID_OUTPUT');
         const filePaths = [];
         for (let j = 0; j < builtFiles.length; j++) {
-          const entry = ownData(builtFiles, j).value;
-          defData(filePaths, j, ownData(entry, 'path').value);
+          const fileEntry = ownData(builtFiles, j).value;
+          defData(filePaths, j, ownData(fileEntry, 'path').value);
         }
         defData(row, 'files', filePaths);
-      } catch (error) {
-        let code = 'THREW';
-        if (error !== null && typeof error === 'object' && !isProxy(error)) {
-          const desc = objectGetOwnPropertyDescriptor(error, 'code');
-          if (desc !== undefined && objectGetOwnPropertyDescriptor(desc, 'value') !== undefined && desc.value !== undefined) {
-            code = desc.value;
-          }
-        }
-        defData(row, 'package', code);
       }
 
       if (before !== null) {
-        defData(row, 'existingPackageUnchanged', before === optionalSha(checksumsPath));
+        defData(row, 'existingPackageUnchanged', before === optionalOutDirSha(outDir, 'checksums.json'));
       }
       defData(rows, caseName, row);
     }
