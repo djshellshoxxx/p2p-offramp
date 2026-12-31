@@ -1,9 +1,19 @@
 import { createQrDecodeClient, type DecodeWorkerPort } from './decode-client.ts';
 import { boundedDecodeDimensions, inspectQrImage } from './image-header.ts';
-import { fixedFailure, refuse, type QrAppCode, type QrAppResult, type QrPixels } from './protocol.ts';
+import { fixedFailure, QR_APP_CODES, refuse, type QrAppCode, type QrAppResult, type QrPixels } from './protocol.ts';
 
+const MAX_PROTO_DEPTH = 32;
+
+const NativeError = Error;
 const NativePromise = Promise;
+const NativeWeakSet = WeakSet;
 const NativeBlob = typeof Blob === 'function' ? Blob : undefined;
+const NativeWorker = typeof Worker === 'function' ? Worker : undefined;
+const NativeURL = typeof URL === 'function' ? URL : undefined;
+const urlProto = NativeURL !== undefined ? NativeURL.prototype : null;
+const urlToString = urlProto !== null ? urlProto.toString : undefined;
+const symbolIterator = Symbol.iterator;
+const symbolSpecies = Symbol.species;
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
 const objectFreeze = Object.freeze;
@@ -13,7 +23,10 @@ const objectIsExtensible = Object.isExtensible;
 const objectPrototype = Object.prototype;
 const promisePrototype = NativePromise.prototype;
 const promiseThen = promisePrototype.then;
+const origSpeciesGet = objectGetOwnPropertyDescriptor(NativePromise, symbolSpecies)?.get;
 const reflectDeleteProperty = Reflect.deleteProperty;
+const weakSetAdd = NativeWeakSet.prototype.add;
+const weakSetHas = NativeWeakSet.prototype.has;
 const typedArrayProto = objectGetPrototypeOf(Uint8ClampedArray.prototype) as {
   readonly fill: (value: number, start?: number, end?: number) => Uint8ClampedArray;
 };
@@ -52,23 +65,33 @@ const ctx2dGetImageData = typeof CanvasRenderingContext2D === 'function'
 const imageDataDataGet = typeof ImageData === 'function'
   ? objectGetOwnPropertyDescriptor(ImageData.prototype, 'data')?.get
   : undefined;
+const htmlVideoProto = typeof HTMLVideoElement === 'function' ? HTMLVideoElement.prototype : null;
 const mediaReadyStateGet = typeof HTMLMediaElement === 'function'
   ? objectGetOwnPropertyDescriptor(HTMLMediaElement.prototype, 'readyState')?.get
   : undefined;
-const videoWidthGet = typeof HTMLVideoElement === 'function'
-  ? objectGetOwnPropertyDescriptor(HTMLVideoElement.prototype, 'videoWidth')?.get
+const videoWidthGet = htmlVideoProto !== null
+  ? objectGetOwnPropertyDescriptor(htmlVideoProto, 'videoWidth')?.get
   : undefined;
-const videoHeightGet = typeof HTMLVideoElement === 'function'
-  ? objectGetOwnPropertyDescriptor(HTMLVideoElement.prototype, 'videoHeight')?.get
+const videoHeightGet = htmlVideoProto !== null
+  ? objectGetOwnPropertyDescriptor(htmlVideoProto, 'videoHeight')?.get
   : undefined;
 const createBitmapFn = typeof createImageBitmap === 'function' ? createImageBitmap : undefined;
-const bitmapWidthGet = typeof ImageBitmap === 'function'
-  ? objectGetOwnPropertyDescriptor(ImageBitmap.prototype, 'width')?.get
+const imageBitmapProto = typeof ImageBitmap === 'function' ? ImageBitmap.prototype : null;
+const bitmapWidthGet = imageBitmapProto !== null
+  ? objectGetOwnPropertyDescriptor(imageBitmapProto, 'width')?.get
   : undefined;
-const bitmapHeightGet = typeof ImageBitmap === 'function'
-  ? objectGetOwnPropertyDescriptor(ImageBitmap.prototype, 'height')?.get
+const bitmapHeightGet = imageBitmapProto !== null
+  ? objectGetOwnPropertyDescriptor(imageBitmapProto, 'height')?.get
   : undefined;
-const bitmapClose = typeof ImageBitmap === 'function' ? ImageBitmap.prototype.close : undefined;
+const bitmapClose = imageBitmapProto !== null ? imageBitmapProto.close : undefined;
+
+const VALID_QR_CODES = objectCreate(null) as Record<string, QrAppCode>;
+for (let i = 0; i < QR_APP_CODES.length; i++) {
+  const code = QR_APP_CODES[i]!;
+  VALID_QR_CODES[code] = code;
+}
+
+const trustedPromises = new NativeWeakSet<object>();
 
 function makeDesc(value: unknown, writable: boolean, enumerable: boolean, configurable: boolean): PropertyDescriptor {
   const desc = objectCreate(null) as PropertyDescriptor;
@@ -91,29 +114,105 @@ function shieldNonThenable<T extends object>(target: T): T {
 
 function pinPromiseCtor<T>(promise: Promise<T>): Promise<T> {
   objectDefineProperty(promise, 'constructor', makeDesc(NativePromise, false, false, false));
+  fnCall(weakSetAdd, trustedPromises, promise);
   return promise;
 }
 
 function ownData(obj: unknown, key: string): { readonly present: boolean; readonly value: unknown } | null {
   if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) return null;
-  const desc = objectGetOwnPropertyDescriptor(obj, key);
-  if (desc === undefined) return { __proto__: null, present: false, value: undefined } as unknown as {
-    readonly present: boolean;
-    readonly value: unknown;
+  try {
+    const desc = objectGetOwnPropertyDescriptor(obj, key);
+    if (desc === undefined) return { __proto__: null, present: false, value: undefined } as unknown as {
+      readonly present: boolean;
+      readonly value: unknown;
+    };
+    if (objectGetOwnPropertyDescriptor(desc, 'value') === undefined) return null;
+    return { __proto__: null, present: true, value: desc.value } as unknown as {
+      readonly present: boolean;
+      readonly value: unknown;
+    };
+  } catch {
+    return null;
+  }
+}
+
+function hasProto(obj: object, target: object): boolean {
+  try {
+    let cur: object | null = objectGetPrototypeOf(obj);
+    for (let depth = 0; depth < 8 && cur !== null; depth++) {
+      if (cur === target) return true;
+      cur = objectGetPrototypeOf(cur);
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function hasNonObjectProtoThen(obj: object): boolean {
+  let proto: object | null;
+  try {
+    proto = objectGetPrototypeOf(obj);
+  } catch {
+    return true;
+  }
+  for (let depth = 0; depth < MAX_PROTO_DEPTH; depth++) {
+    if (proto === null || proto === objectPrototype) return false;
+    try {
+      if (objectGetOwnPropertyDescriptor(proto, 'then') !== undefined) return true;
+      proto = objectGetPrototypeOf(proto);
+    } catch {
+      return true;
+    }
+  }
+  return true;
+}
+
+function getTrustedMethod(target: unknown, key: string): ((...args: unknown[]) => unknown) | null {
+  if (target === null || typeof target !== 'object') return null;
+  try {
+    let cur: object | null = target;
+    for (let depth = 0; depth < 8 && cur !== null && cur !== objectPrototype; depth++) {
+      const desc = objectGetOwnPropertyDescriptor(cur, key);
+      if (desc !== undefined) {
+        if (objectGetOwnPropertyDescriptor(desc, 'value') === undefined) return null;
+        return typeof desc.value === 'function' ? (desc.value as (...args: unknown[]) => unknown) : null;
+      }
+      cur = objectGetPrototypeOf(cur);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function makeSinglePartIterable(part: BlobPart): BlobPart[] {
+  const iterable = objectCreate(null) as Record<PropertyKey, unknown>;
+  iterable[symbolIterator] = function iterator() {
+    let done = false;
+    const it = objectCreate(null) as Record<string, unknown>;
+    it.next = function next() {
+      const step = objectCreate(null) as Record<string, unknown>;
+      if (done) {
+        step.value = undefined;
+        step.done = true;
+        return step;
+      }
+      done = true;
+      step.value = part;
+      step.done = false;
+      return step;
+    };
+    return it;
   };
-  if (objectGetOwnPropertyDescriptor(desc, 'value') === undefined) return null;
-  return { __proto__: null, present: true, value: desc.value } as unknown as {
-    readonly present: boolean;
-    readonly value: unknown;
-  };
+  return iterable as unknown as BlobPart[];
 }
 
 function makeFailureResult(error: unknown): { readonly ok: false; readonly code: QrAppCode } {
   const raw = fixedFailure(error);
   const codeProp = ownData(raw, 'code');
-  const code: QrAppCode = codeProp !== null && codeProp.present && typeof codeProp.value === 'string'
-    ? (codeProp.value as QrAppCode)
-    : 'UNAVAILABLE';
+  const rawCode = codeProp !== null && codeProp.present && typeof codeProp.value === 'string' ? codeProp.value : '';
+  const code: QrAppCode = VALID_QR_CODES[rawCode] ?? 'UNAVAILABLE';
   const out = {};
   defData(out, 'ok', false);
   defData(out, 'code', code);
@@ -132,12 +231,16 @@ function normalizeAppResult(raw: unknown): QrAppResult<string | null> {
     }
     return makeFailureResult(null);
   }
-  const codeProp = ownData(raw, 'code');
-  if (codeProp !== null && codeProp.present && typeof codeProp.value === 'string') {
-    const out = {};
-    defData(out, 'ok', false);
-    defData(out, 'code', codeProp.value as QrAppCode);
-    return objectFreeze(shieldNonThenable(out)) as unknown as QrAppResult<string | null>;
+  if (okProp !== null && okProp.present && okProp.value === false) {
+    const codeProp = ownData(raw, 'code');
+    const rawCode = codeProp !== null && codeProp.present && typeof codeProp.value === 'string' ? codeProp.value : '';
+    const validCode = VALID_QR_CODES[rawCode];
+    if (validCode !== undefined) {
+      const out = {};
+      defData(out, 'ok', false);
+      defData(out, 'code', validCode);
+      return objectFreeze(shieldNonThenable(out)) as unknown as QrAppResult<string | null>;
+    }
   }
   return makeFailureResult(null);
 }
@@ -174,42 +277,96 @@ async function awaitPinnedPromise(promise: Promise<unknown>, safeOk: (val: unkno
   safeOk(value);
 }
 
+function isSpeciesIntact(): boolean {
+  try {
+    const desc = objectGetOwnPropertyDescriptor(NativePromise, symbolSpecies);
+    return desc !== undefined
+      && objectGetOwnPropertyDescriptor(desc, 'value') === undefined
+      && desc.get === origSpeciesGet;
+  } catch {
+    return false;
+  }
+}
+
 function observeOutcome(value: unknown, onOk: (val: unknown) => void, onErr: (err: unknown) => void): void {
   const safeErr = (err: unknown) => safeInvoke(onErr, err, null);
   const safeOk = (val: unknown) => safeInvoke(onOk, val, safeErr);
 
-  if (value !== null && typeof value === 'object' && objectGetPrototypeOf(value) === promisePrototype) {
-    const ownCtor = objectGetOwnPropertyDescriptor(value, 'constructor');
-    if (ownCtor !== undefined) {
-      const ownThen = objectGetOwnPropertyDescriptor(value, 'then');
-      if (objectGetOwnPropertyDescriptor(ownCtor, 'value') !== undefined && ownCtor.value === NativePromise && ownThen === undefined) {
-        awaitPinnedPromise(value as Promise<unknown>, safeOk, safeErr);
-        return;
-      }
-      safeErr(new Error('INVALID_PROMISE'));
+  if (value !== null && typeof value === 'object') {
+    if (fnCall(weakSetHas, trustedPromises, value)) {
+      awaitPinnedPromise(value as Promise<unknown>, safeOk, safeErr);
       return;
     }
-    if (objectIsExtensible(value)) {
-      let attached = false;
-      objectDefineProperty(value, 'constructor', makeDesc(undefined, true, false, true));
-      try {
-        fnCall(promiseThen, value as Promise<unknown>, safeOk, safeErr);
-        attached = true;
-      } catch {
-        attached = false;
-      } finally {
-        reflectDeleteProperty(value, 'constructor');
-      }
-      if (attached) return;
+
+    let proto: object | null;
+    try {
+      proto = objectGetPrototypeOf(value);
+    } catch {
+      safeErr(new NativeError('INVALID_PROMISE'));
+      return;
     }
-    safeErr(new Error('INVALID_PROMISE'));
-    return;
+
+    if (proto === promisePrototype) {
+      let ownCtor: PropertyDescriptor | undefined;
+      try {
+        ownCtor = objectGetOwnPropertyDescriptor(value, 'constructor');
+      } catch {
+        safeErr(new NativeError('INVALID_PROMISE'));
+        return;
+      }
+
+      if (ownCtor !== undefined) {
+        if (
+          objectGetOwnPropertyDescriptor(ownCtor, 'value') !== undefined
+          && ownCtor.value === NativePromise
+          && isSpeciesIntact()
+        ) {
+          try {
+            fnCall(promiseThen, value as Promise<unknown>, safeOk, safeErr);
+            return;
+          } catch {
+            safeErr(new NativeError('INVALID_PROMISE'));
+            return;
+          }
+        }
+        safeErr(new NativeError('INVALID_PROMISE'));
+        return;
+      }
+
+      let extensible = false;
+      try {
+        extensible = objectIsExtensible(value);
+      } catch {
+        safeErr(new NativeError('INVALID_PROMISE'));
+        return;
+      }
+
+      if (extensible) {
+        let defined = false;
+        let attached = false;
+        try {
+          objectDefineProperty(value, 'constructor', makeDesc(undefined, true, false, true));
+          defined = true;
+          fnCall(promiseThen, value as Promise<unknown>, safeOk, safeErr);
+          attached = true;
+        } catch {
+          attached = false;
+        } finally {
+          if (defined) {
+            try { reflectDeleteProperty(value, 'constructor'); } catch { /* ignore cleanup error */ }
+          }
+        }
+        if (attached) return;
+      }
+      safeErr(new NativeError('INVALID_PROMISE'));
+      return;
+    }
   }
 
   if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
     const thenProp = ownData(value, 'then');
-    if (thenProp === null || (thenProp.present && thenProp.value !== undefined)) {
-      safeErr(new Error('INVALID_THENABLE'));
+    if (thenProp === null || (thenProp.present && thenProp.value !== undefined) || hasNonObjectProtoThen(value as object)) {
+      safeErr(new NativeError('INVALID_THENABLE'));
       return;
     }
   }
@@ -220,37 +377,40 @@ function pixelsFrom(source: CanvasImageSource, width: number, height: number): Q
   const target = boundedDecodeDimensions(width, height);
   const doc = docObj ?? (typeof document !== 'undefined' ? document : null);
   if (doc === null) refuse('UNAVAILABLE');
-  const canvas = (typeof docCreateElement === 'function'
-    ? fnCall(docCreateElement, doc, 'canvas')
-    : doc.createElement('canvas')) as HTMLCanvasElement;
+  const createEl = typeof docCreateElement === 'function' ? docCreateElement : getTrustedMethod(doc, 'createElement');
+  if (typeof createEl !== 'function') refuse('UNAVAILABLE');
+  const canvas = fnCall(createEl, doc, 'canvas') as HTMLCanvasElement;
+  if (canvas === null || typeof canvas !== 'object') refuse('UNAVAILABLE');
   const setSize = (w: number, h: number) => {
     if (typeof canvasWidthSet === 'function' && typeof canvasHeightSet === 'function') {
       fnCall(canvasWidthSet, canvas, w);
       fnCall(canvasHeightSet, canvas, h);
     } else {
-      canvas.width = w;
-      canvas.height = h;
+      defData(canvas, 'width', w);
+      defData(canvas, 'height', h);
     }
   };
   setSize(target.width, target.height);
   try {
     const ctxOpts = objectCreate(null) as Record<string, boolean>;
     ctxOpts.willReadFrequently = true;
-    const context = (typeof canvasGetContext === 'function'
-      ? fnCall(canvasGetContext, canvas, '2d', ctxOpts as CanvasRenderingContext2DSettings)
-      : canvas.getContext('2d', ctxOpts as CanvasRenderingContext2DSettings)) as CanvasRenderingContext2D | null;
-    if (!context) refuse('UNAVAILABLE');
-    if (typeof ctx2dDrawImage === 'function') {
-      fnCall(ctx2dDrawImage, context, source, 0, 0, target.width, target.height);
+    const getCtx = typeof canvasGetContext === 'function' ? canvasGetContext : getTrustedMethod(canvas, 'getContext');
+    if (typeof getCtx !== 'function') refuse('UNAVAILABLE');
+    const context = fnCall(getCtx, canvas, '2d', ctxOpts as CanvasRenderingContext2DSettings) as CanvasRenderingContext2D | null;
+    if (!context || typeof context !== 'object') refuse('UNAVAILABLE');
+    const drawImg = typeof ctx2dDrawImage === 'function' ? ctx2dDrawImage : getTrustedMethod(context, 'drawImage');
+    const getImgData = typeof ctx2dGetImageData === 'function' ? ctx2dGetImageData : getTrustedMethod(context, 'getImageData');
+    if (typeof drawImg !== 'function' || typeof getImgData !== 'function') refuse('UNAVAILABLE');
+    fnCall(drawImg, context, source, 0, 0, target.width, target.height);
+    const imageData = fnCall(getImgData, context, 0, 0, target.width, target.height) as ImageData;
+    let pixels: Uint8ClampedArray<ArrayBuffer>;
+    if (typeof imageDataDataGet === 'function') {
+      pixels = fnCall(imageDataDataGet, imageData) as Uint8ClampedArray<ArrayBuffer>;
     } else {
-      context.drawImage(source, 0, 0, target.width, target.height);
+      const dataProp = ownData(imageData, 'data');
+      if (dataProp === null || !dataProp.present) refuse('UNAVAILABLE');
+      pixels = dataProp.value as Uint8ClampedArray<ArrayBuffer>;
     }
-    const imageData = typeof ctx2dGetImageData === 'function'
-      ? fnCall(ctx2dGetImageData, context, 0, 0, target.width, target.height)
-      : context.getImageData(0, 0, target.width, target.height);
-    const pixels = (typeof imageDataDataGet === 'function'
-      ? fnCall(imageDataDataGet, imageData)
-      : imageData.data) as Uint8ClampedArray<ArrayBuffer>;
     const frame = {};
     defData(frame, 'width', target.width);
     defData(frame, 'height', target.height);
@@ -266,18 +426,16 @@ export function captureQrFrame(video: HTMLVideoElement): QrPixels {
   let readyState: unknown;
   let videoWidth: unknown;
   let videoHeight: unknown;
-  let usedNative = false;
-  if (typeof mediaReadyStateGet === 'function' && typeof videoWidthGet === 'function' && typeof videoHeightGet === 'function') {
+  if (htmlVideoProto !== null && typeof mediaReadyStateGet === 'function' && typeof videoWidthGet === 'function' && typeof videoHeightGet === 'function') {
+    if (!hasProto(video, htmlVideoProto)) refuse('CAMERA_UNAVAILABLE');
     try {
       readyState = fnCall(mediaReadyStateGet, video);
       videoWidth = fnCall(videoWidthGet, video);
       videoHeight = fnCall(videoHeightGet, video);
-      usedNative = true;
     } catch {
-      usedNative = false;
+      refuse('CAMERA_UNAVAILABLE');
     }
-  }
-  if (!usedNative) {
+  } else {
     const rsProp = ownData(video, 'readyState');
     const vwProp = ownData(video, 'videoWidth');
     const vhProp = ownData(video, 'videoHeight');
@@ -288,7 +446,7 @@ export function captureQrFrame(video: HTMLVideoElement): QrPixels {
     videoWidth = vwProp.value;
     videoHeight = vhProp.value;
   }
-  if (typeof readyState !== 'number' || readyState < 2) refuse('CAMERA_UNAVAILABLE');
+  if (typeof readyState !== 'number' || !(readyState >= 2)) refuse('CAMERA_UNAVAILABLE');
   if (typeof videoWidth !== 'number' || typeof videoHeight !== 'number') refuse('CAMERA_UNAVAILABLE');
   return pixelsFrom(video, videoWidth, videoHeight);
 }
@@ -296,7 +454,22 @@ export function captureQrFrame(video: HTMLVideoElement): QrPixels {
 export function createBrowserQrDecoder() {
   const clientOpts = objectCreate(null) as Record<string, unknown>;
   clientOpts.makeWorker = function makeWorker() {
-    if (objectGetOwnPropertyDescriptor(objectPrototype, 'credentials') !== undefined) refuse('UNAVAILABLE');
+    if (
+      NativeWorker === undefined
+      || typeof Worker !== 'function'
+      || Worker !== NativeWorker
+      || NativeURL === undefined
+      || typeof URL !== 'function'
+      || URL !== NativeURL
+      || urlProto === null
+      || objectGetOwnPropertyDescriptor(urlProto, 'toString')?.value !== urlToString
+      || objectGetOwnPropertyDescriptor(objectPrototype, 'credentials') !== undefined
+      || objectGetOwnPropertyDescriptor(objectPrototype, 'type') !== undefined
+      || objectGetOwnPropertyDescriptor(objectPrototype, 'name') !== undefined
+      || objectGetOwnPropertyDescriptor(objectPrototype, 'href') !== undefined
+    ) {
+      refuse('UNAVAILABLE');
+    }
     // Literal `new Worker(new URL(...), { type: 'module', ... })` is required for Vite static Worker bundling.
     const worker = new Worker(new URL('./decode.worker.ts', import.meta.url), { type: 'module', name: 'public-qr-decoder' });
     return worker as unknown as DecodeWorkerPort;
@@ -331,19 +504,30 @@ export function createBrowserQrDecoder() {
       };
 
       try {
+        if (pixels === null || typeof pixels !== 'object') refuse('INVALID_INPUT');
+        const wProp = ownData(pixels, 'width');
+        const hProp = ownData(pixels, 'height');
         const pxProp = ownData(pixels, 'pixels');
         if (pxProp !== null && pxProp.present && pxProp.value !== null && typeof pxProp.value === 'object') {
           pixelBuf = pxProp.value as Uint8ClampedArray<ArrayBuffer>;
         }
         if (readAbortState(signal)) refuse('CANCELLED');
+        if (wProp === null || !wProp.present || hProp === null || !hProp.present || pxProp === null || !pxProp.present) {
+          refuse('INVALID_INPUT');
+        }
         if (typeof eventTargetAdd !== 'function' || typeof eventTargetRemove !== 'function') refuse('UNAVAILABLE');
         const listenOpts = objectCreate(null) as Record<string, boolean>;
         listenOpts.once = true;
         fnCall(eventTargetAdd, signal, 'abort', cancel, listenOpts as AddEventListenerOptions);
         attachedSignal = signal;
 
+        const cleanFrame = objectCreate(null) as Record<string, unknown>;
+        defData(cleanFrame, 'width', wProp.value);
+        defData(cleanFrame, 'height', hProp.value);
+        defData(cleanFrame, 'pixels', pxProp.value);
+
         observeOutcome(
-          client.decode(pixels),
+          client.decode(cleanFrame as unknown as QrPixels),
           result => {
             try {
               if (readAbortState(signal)) refuse('CANCELLED');
@@ -370,8 +554,12 @@ export function createBrowserQrDecoder() {
           const bm = bitmap;
           bitmap = null;
           try {
-            if (typeof bitmapClose === 'function') fnCall(bitmapClose, bm);
-            else bm.close();
+            if (imageBitmapProto !== null && typeof bitmapClose === 'function' && hasProto(bm, imageBitmapProto)) {
+              fnCall(bitmapClose, bm);
+            } else {
+              const closeFn = getTrustedMethod(bm, 'close');
+              if (closeFn !== null) fnCall(closeFn, bm);
+            }
           } catch { /* ignore bitmap close error */ }
         }
       };
@@ -392,7 +580,7 @@ export function createBrowserQrDecoder() {
         const blobOpts = objectCreate(null) as Record<string, string>;
         blobOpts.type = header.format === 'png' ? 'image/png' : 'image/jpeg';
         // Blob/native image promises are physically uncancellable. The owning file slot remains held until finally.
-        const bitmapPromise = makeBitmap(new BlobCtor([bytes], blobOpts as BlobPropertyBag));
+        const bitmapPromise = makeBitmap(new BlobCtor(makeSinglePartIterable(bytes), blobOpts as BlobPropertyBag));
 
         observeOutcome(
           bitmapPromise,
@@ -401,8 +589,20 @@ export function createBrowserQrDecoder() {
               if (bmVal === null || typeof bmVal !== 'object') refuse('IMAGE_FORMAT');
               bitmap = bmVal as ImageBitmap;
               if (readAbortState(signal)) refuse('CANCELLED');
-              const bmWidth = typeof bitmapWidthGet === 'function' ? (fnCall(bitmapWidthGet, bitmap) as number) : bitmap.width;
-              const bmHeight = typeof bitmapHeightGet === 'function' ? (fnCall(bitmapHeightGet, bitmap) as number) : bitmap.height;
+              let bmWidth: unknown;
+              let bmHeight: unknown;
+              if (imageBitmapProto !== null && typeof bitmapWidthGet === 'function' && typeof bitmapHeightGet === 'function') {
+                if (!hasProto(bitmap, imageBitmapProto)) refuse('IMAGE_FORMAT');
+                bmWidth = fnCall(bitmapWidthGet, bitmap);
+                bmHeight = fnCall(bitmapHeightGet, bitmap);
+              } else {
+                const bwProp = ownData(bitmap, 'width');
+                const bhProp = ownData(bitmap, 'height');
+                if (bwProp === null || !bwProp.present || bhProp === null || !bhProp.present) refuse('IMAGE_FORMAT');
+                bmWidth = bwProp.value;
+                bmHeight = bhProp.value;
+              }
+              if (typeof bmWidth !== 'number' || typeof bmHeight !== 'number') refuse('IMAGE_FORMAT');
               if (!(
                 (bmWidth === header.width && bmHeight === header.height)
                 || (bmWidth === header.height && bmHeight === header.width)

@@ -1,4 +1,4 @@
-import { arrayBufferBytes, refuse } from './protocol.ts';
+import { arrayBufferBytes, refuse, type QrAppCode } from './protocol.ts';
 
 export interface QrFile { readonly size: number; arrayBuffer(): Promise<ArrayBuffer> }
 
@@ -6,6 +6,8 @@ const MAX_PROTO_DEPTH = 32;
 
 const NativePromise = Promise;
 const NativeUint8Array = Uint8Array;
+const NativeWeakSet = WeakSet;
+const symbolSpecies = Symbol.species;
 const numberIsSafeInteger = Number.isSafeInteger;
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
@@ -15,7 +17,10 @@ const objectIsExtensible = Object.isExtensible;
 const objectPrototype = Object.prototype;
 const promisePrototype = NativePromise.prototype;
 const promiseThen = promisePrototype.then;
+const origSpeciesGet = objectGetOwnPropertyDescriptor(NativePromise, symbolSpecies)?.get;
 const reflectDeleteProperty = Reflect.deleteProperty;
+const weakSetAdd = NativeWeakSet.prototype.add;
+const weakSetHas = NativeWeakSet.prototype.has;
 const typedArrayProto = objectGetPrototypeOf(Uint8Array.prototype) as {
   readonly fill: (value: number, start?: number, end?: number) => Uint8Array;
 };
@@ -37,6 +42,7 @@ const blobSizeGet = blobProto !== null
   : undefined;
 const blobArrayBuffer = blobProto !== null ? blobProto.arrayBuffer : undefined;
 
+const trustedPromises = new NativeWeakSet<object>();
 let physicalOwner: object | null = null;
 
 function makeDesc(value: unknown, writable: boolean, enumerable: boolean, configurable: boolean): PropertyDescriptor {
@@ -48,33 +54,74 @@ function makeDesc(value: unknown, writable: boolean, enumerable: boolean, config
   return desc;
 }
 
+function fixedAppError(code: QrAppCode): unknown {
+  try {
+    refuse(code);
+  } catch (err) {
+    return err;
+  }
+}
+
 function pinPromiseCtor<T>(promise: Promise<T>): Promise<T> {
   objectDefineProperty(promise, 'constructor', makeDesc(NativePromise, false, false, false));
+  fnCall(weakSetAdd, trustedPromises, promise);
   return promise;
 }
 
 function ownData(obj: unknown, key: string): { readonly present: boolean; readonly value: unknown } | null {
   if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) return null;
-  const desc = objectGetOwnPropertyDescriptor(obj, key);
-  if (desc === undefined) return { __proto__: null, present: false, value: undefined } as unknown as {
-    readonly present: boolean;
-    readonly value: unknown;
-  };
-  if (objectGetOwnPropertyDescriptor(desc, 'value') === undefined) return null;
-  return { __proto__: null, present: true, value: desc.value } as unknown as {
-    readonly present: boolean;
-    readonly value: unknown;
-  };
+  try {
+    const desc = objectGetOwnPropertyDescriptor(obj, key);
+    if (desc === undefined) return { __proto__: null, present: false, value: undefined } as unknown as {
+      readonly present: boolean;
+      readonly value: unknown;
+    };
+    if (objectGetOwnPropertyDescriptor(desc, 'value') === undefined) return null;
+    return { __proto__: null, present: true, value: desc.value } as unknown as {
+      readonly present: boolean;
+      readonly value: unknown;
+    };
+  } catch {
+    return null;
+  }
 }
 
 function assertNoInheritedThen(obj: object): void {
-  let proto: object | null = objectGetPrototypeOf(obj);
+  let proto: object | null;
+  try {
+    proto = objectGetPrototypeOf(obj);
+  } catch {
+    refuse('UNAVAILABLE');
+  }
   for (let depth = 0; depth < MAX_PROTO_DEPTH; depth++) {
     if (proto === null) return;
-    if (objectGetOwnPropertyDescriptor(proto, 'then') !== undefined) refuse('UNAVAILABLE');
-    proto = objectGetPrototypeOf(proto);
+    try {
+      if (objectGetOwnPropertyDescriptor(proto, 'then') !== undefined) refuse('UNAVAILABLE');
+      proto = objectGetPrototypeOf(proto);
+    } catch {
+      refuse('UNAVAILABLE');
+    }
   }
   refuse('UNAVAILABLE');
+}
+
+function hasNonObjectProtoThen(obj: object): boolean {
+  let proto: object | null;
+  try {
+    proto = objectGetPrototypeOf(obj);
+  } catch {
+    return true;
+  }
+  for (let depth = 0; depth < MAX_PROTO_DEPTH; depth++) {
+    if (proto === null || proto === objectPrototype) return false;
+    try {
+      if (objectGetOwnPropertyDescriptor(proto, 'then') !== undefined) return true;
+      proto = objectGetPrototypeOf(proto);
+    } catch {
+      return true;
+    }
+  }
+  return true;
 }
 
 function shieldReturnValue<T>(value: T): T {
@@ -82,8 +129,18 @@ function shieldReturnValue<T>(value: T): T {
   const ownThen = ownData(value, 'then');
   if (ownThen === null || (ownThen.present && ownThen.value !== undefined)) refuse('UNAVAILABLE');
   if (!ownThen.present) {
-    if (objectIsExtensible(value)) {
-      objectDefineProperty(value, 'then', makeDesc(undefined, false, false, false));
+    let extensible = false;
+    try {
+      extensible = objectIsExtensible(value);
+    } catch {
+      refuse('UNAVAILABLE');
+    }
+    if (extensible) {
+      try {
+        objectDefineProperty(value, 'then', makeDesc(undefined, false, false, false));
+      } catch {
+        refuse('UNAVAILABLE');
+      }
     } else {
       assertNoInheritedThen(value as object);
     }
@@ -103,10 +160,14 @@ function readAbortState(signal: unknown): boolean {
 }
 
 function hasProto(obj: object, target: object): boolean {
-  let cur: object | null = objectGetPrototypeOf(obj);
-  for (let depth = 0; depth < 8 && cur !== null; depth++) {
-    if (cur === target) return true;
-    cur = objectGetPrototypeOf(cur);
+  try {
+    let cur: object | null = objectGetPrototypeOf(obj);
+    for (let depth = 0; depth < 8 && cur !== null; depth++) {
+      if (cur === target) return true;
+      cur = objectGetPrototypeOf(cur);
+    }
+  } catch {
+    return false;
   }
   return false;
 }
@@ -159,42 +220,96 @@ async function awaitPinnedPromise(promise: Promise<unknown>, safeOk: (val: unkno
   safeOk(value);
 }
 
+function isSpeciesIntact(): boolean {
+  try {
+    const desc = objectGetOwnPropertyDescriptor(NativePromise, symbolSpecies);
+    return desc !== undefined
+      && objectGetOwnPropertyDescriptor(desc, 'value') === undefined
+      && desc.get === origSpeciesGet;
+  } catch {
+    return false;
+  }
+}
+
 function observeOutcome(value: unknown, onOk: (val: unknown) => void, onErr: (err: unknown) => void): void {
   const safeErr = (err: unknown) => safeInvoke(onErr, err, null);
   const safeOk = (val: unknown) => safeInvoke(onOk, val, safeErr);
 
-  if (value !== null && typeof value === 'object' && objectGetPrototypeOf(value) === promisePrototype) {
-    const ownCtor = objectGetOwnPropertyDescriptor(value, 'constructor');
-    if (ownCtor !== undefined) {
-      const ownThen = objectGetOwnPropertyDescriptor(value, 'then');
-      if (objectGetOwnPropertyDescriptor(ownCtor, 'value') !== undefined && ownCtor.value === NativePromise && ownThen === undefined) {
-        awaitPinnedPromise(value as Promise<unknown>, safeOk, safeErr);
-        return;
-      }
-      safeErr(new Error('INVALID_PROMISE'));
+  if (value !== null && typeof value === 'object') {
+    if (fnCall(weakSetHas, trustedPromises, value)) {
+      awaitPinnedPromise(value as Promise<unknown>, safeOk, safeErr);
       return;
     }
-    if (objectIsExtensible(value)) {
-      let attached = false;
-      objectDefineProperty(value, 'constructor', makeDesc(undefined, true, false, true));
-      try {
-        fnCall(promiseThen, value as Promise<unknown>, safeOk, safeErr);
-        attached = true;
-      } catch {
-        attached = false;
-      } finally {
-        reflectDeleteProperty(value, 'constructor');
-      }
-      if (attached) return;
+
+    let proto: object | null;
+    try {
+      proto = objectGetPrototypeOf(value);
+    } catch {
+      safeErr(fixedAppError('UNAVAILABLE'));
+      return;
     }
-    safeErr(new Error('INVALID_PROMISE'));
-    return;
+
+    if (proto === promisePrototype) {
+      let ownCtor: PropertyDescriptor | undefined;
+      try {
+        ownCtor = objectGetOwnPropertyDescriptor(value, 'constructor');
+      } catch {
+        safeErr(fixedAppError('UNAVAILABLE'));
+        return;
+      }
+
+      if (ownCtor !== undefined) {
+        if (
+          objectGetOwnPropertyDescriptor(ownCtor, 'value') !== undefined
+          && ownCtor.value === NativePromise
+          && isSpeciesIntact()
+        ) {
+          try {
+            fnCall(promiseThen, value as Promise<unknown>, safeOk, safeErr);
+            return;
+          } catch {
+            safeErr(fixedAppError('UNAVAILABLE'));
+            return;
+          }
+        }
+        safeErr(fixedAppError('UNAVAILABLE'));
+        return;
+      }
+
+      let extensible = false;
+      try {
+        extensible = objectIsExtensible(value);
+      } catch {
+        safeErr(fixedAppError('UNAVAILABLE'));
+        return;
+      }
+
+      if (extensible) {
+        let defined = false;
+        let attached = false;
+        try {
+          objectDefineProperty(value, 'constructor', makeDesc(undefined, true, false, true));
+          defined = true;
+          fnCall(promiseThen, value as Promise<unknown>, safeOk, safeErr);
+          attached = true;
+        } catch {
+          attached = false;
+        } finally {
+          if (defined) {
+            try { reflectDeleteProperty(value, 'constructor'); } catch { /* ignore cleanup error */ }
+          }
+        }
+        if (attached) return;
+      }
+      safeErr(fixedAppError('UNAVAILABLE'));
+      return;
+    }
   }
 
   if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
     const thenProp = ownData(value, 'then');
-    if (thenProp === null || (thenProp.present && thenProp.value !== undefined)) {
-      safeErr(new Error('INVALID_THENABLE'));
+    if (thenProp === null || (thenProp.present && thenProp.value !== undefined) || hasNonObjectProtoThen(value as object)) {
+      safeErr(fixedAppError('UNAVAILABLE'));
       return;
     }
   }
@@ -249,10 +364,18 @@ export function withQrFile<T>(
 
     try {
       if (physicalOwner !== null) refuse('BUSY');
+      owner = objectCreate(null) as object;
+      physicalOwner = owner;
+
       if (!numberIsSafeInteger(maximum) || maximum < 1) refuse('INVALID_INPUT');
       if (typeof consume !== 'function') refuse('INVALID_INPUT');
       if (readAbortState(signal)) refuse('CANCELLED');
       if (typeof eventTargetAdd !== 'function' || typeof eventTargetRemove !== 'function') refuse('UNAVAILABLE');
+
+      const listenOpts = objectCreate(null) as Record<string, boolean>;
+      listenOpts.once = true;
+      fnCall(eventTargetAdd, signal, 'abort', wipe, listenOpts as AddEventListenerOptions);
+      attachedSignal = signal;
 
       const info = readFileInfo(file);
       const size = info.size;
@@ -260,15 +383,6 @@ export function withQrFile<T>(
       if (!numberIsSafeInteger(size) || size < 1) refuse('INVALID_INPUT');
       if (size > maximum) refuse('FILE_TOO_LARGE');
 
-      owner = {};
-      physicalOwner = owner;
-
-      const listenOpts = objectCreate(null) as Record<string, boolean>;
-      listenOpts.once = true;
-      fnCall(eventTargetAdd, signal, 'abort', wipe, listenOpts as AddEventListenerOptions);
-      attachedSignal = signal;
-
-      if (readAbortState(signal)) refuse('CANCELLED');
       const readOut = info.read();
 
       observeOutcome(
@@ -286,11 +400,6 @@ export function withQrFile<T>(
               result => {
                 try {
                   if (readAbortState(signal)) refuse('CANCELLED');
-                  if (objectGetOwnPropertyDescriptor(objectPrototype, 'then') !== undefined) {
-                    const shielded = shieldReturnValue(result as T);
-                    succeed(shielded);
-                    return;
-                  }
                   succeed(shieldReturnValue(result as T));
                 } catch (err) {
                   fail(err);

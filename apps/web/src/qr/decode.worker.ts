@@ -51,23 +51,31 @@ function defData<T extends object>(target: T, key: string, value: unknown): T {
 
 function ownData(obj: unknown, key: string): { readonly present: boolean; readonly value: unknown } | null {
   if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) return null;
-  const desc = objectGetOwnPropertyDescriptor(obj, key);
-  if (desc === undefined) return { __proto__: null, present: false, value: undefined } as unknown as {
-    readonly present: boolean;
-    readonly value: unknown;
-  };
-  if (objectGetOwnPropertyDescriptor(desc, 'value') === undefined) return null;
-  return { __proto__: null, present: true, value: desc.value } as unknown as {
-    readonly present: boolean;
-    readonly value: unknown;
-  };
+  try {
+    const desc = objectGetOwnPropertyDescriptor(obj, key);
+    if (desc === undefined) return { __proto__: null, present: false, value: undefined } as unknown as {
+      readonly present: boolean;
+      readonly value: unknown;
+    };
+    if (objectGetOwnPropertyDescriptor(desc, 'value') === undefined) return null;
+    return { __proto__: null, present: true, value: desc.value } as unknown as {
+      readonly present: boolean;
+      readonly value: unknown;
+    };
+  } catch {
+    return null;
+  }
 }
 
 function hasProto(obj: object, target: object): boolean {
-  let cur: object | null = objectGetPrototypeOf(obj);
-  for (let depth = 0; depth < 8 && cur !== null; depth++) {
-    if (cur === target) return true;
-    cur = objectGetPrototypeOf(cur);
+  try {
+    let cur: object | null = objectGetPrototypeOf(obj);
+    for (let depth = 0; depth < 8 && cur !== null; depth++) {
+      if (cur === target) return true;
+      cur = objectGetPrototypeOf(cur);
+    }
+  } catch {
+    return false;
   }
   return false;
 }
@@ -96,39 +104,49 @@ fnCall(endpointAddEventListener, endpoint, 'message', (event: Event) => {
   let reply: QrDecodeReply;
   try {
     const value = readEventData(event);
-    if (typeof value !== 'object' || value === null || objectGetPrototypeOf(value) !== objectPrototype) {
+    let proto: object | null;
+    let keys: (string | symbol)[];
+    try {
+      if (typeof value !== 'object' || value === null) refuse('INVALID_INPUT');
+      proto = objectGetPrototypeOf(value);
+      if (proto !== objectPrototype) refuse('INVALID_INPUT');
+      keys = reflectOwnKeys(value);
+    } catch {
       refuse('INVALID_INPUT');
     }
-    const keys = reflectOwnKeys(value);
     if (keys.length !== 5) refuse('INVALID_INPUT');
+
+    const fields = objectCreate(null) as Record<string, unknown>;
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
       if (typeof k !== 'string' || EXPECTED_KEYS[k] !== true) refuse('INVALID_INPUT');
-      const d = objectGetOwnPropertyDescriptor(value, k);
+      let d: PropertyDescriptor | undefined;
+      try {
+        d = objectGetOwnPropertyDescriptor(value, k);
+      } catch {
+        refuse('INVALID_INPUT');
+      }
       if (d === undefined || !d.enumerable || objectGetOwnPropertyDescriptor(d, 'value') === undefined) {
         refuse('INVALID_INPUT');
       }
+      fields[k] = d.value;
     }
 
-    const kindProp = ownData(value, 'kind');
-    const idProp = ownData(value, 'id');
-    const widthProp = ownData(value, 'width');
-    const heightProp = ownData(value, 'height');
-    const pixelsProp = ownData(value, 'pixels');
     if (
-      kindProp === null || kindProp.value !== 'decode'
-      || idProp === null || typeof idProp.value !== 'number' || !numberIsSafeInteger(idProp.value) || idProp.value < 1
-      || widthProp === null || heightProp === null || pixelsProp === null
+      fields.kind !== 'decode'
+      || typeof fields.id !== 'number'
+      || !numberIsSafeInteger(fields.id)
+      || fields.id < 1
     ) {
       refuse('INVALID_INPUT');
     }
 
-    id = idProp.value;
-    const width = widthProp.value;
-    const height = heightProp.value;
+    id = fields.id;
+    const width = fields.width;
+    const height = fields.height;
     checkPixelDimensions(width, height);
-    if (arrayBufferBytes(pixelsProp.value) !== width * (height as number) * 4) refuse('INVALID_INPUT');
-    pixels = new NativeUint8ClampedArray(pixelsProp.value as ArrayBuffer);
+    if (arrayBufferBytes(fields.pixels) !== width * (height as number) * 4) refuse('INVALID_INPUT');
+    pixels = new NativeUint8ClampedArray(fields.pixels as ArrayBuffer);
 
     const frame = objectCreate(null) as Record<string, unknown>;
     defData(frame, 'width', width);

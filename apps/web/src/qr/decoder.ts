@@ -21,16 +21,20 @@ const fnCall = Function.prototype.call.bind(Function.prototype.call) as <T, A ex
 
 function ownData(obj: unknown, key: string): { readonly present: boolean; readonly value: unknown } | null {
   if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) return null;
-  const desc = objectGetOwnPropertyDescriptor(obj, key);
-  if (desc === undefined) return { __proto__: null, present: false, value: undefined } as unknown as {
-    readonly present: boolean;
-    readonly value: unknown;
-  };
-  if (objectGetOwnPropertyDescriptor(desc, 'value') === undefined) return null;
-  return { __proto__: null, present: true, value: desc.value } as unknown as {
-    readonly present: boolean;
-    readonly value: unknown;
-  };
+  try {
+    const desc = objectGetOwnPropertyDescriptor(obj, key);
+    if (desc === undefined) return { __proto__: null, present: false, value: undefined } as unknown as {
+      readonly present: boolean;
+      readonly value: unknown;
+    };
+    if (objectGetOwnPropertyDescriptor(desc, 'value') === undefined) return null;
+    return { __proto__: null, present: true, value: desc.value } as unknown as {
+      readonly present: boolean;
+      readonly value: unknown;
+    };
+  } catch {
+    return null;
+  }
 }
 
 function defData(target: object, key: string, value: unknown): void {
@@ -60,6 +64,12 @@ function readCorner(location: unknown, key: string): { readonly x: number; reado
     refuse('UNAVAILABLE');
   }
   return { __proto__: null, x: xProp.value, y: yProp.value } as unknown as { readonly x: number; readonly y: number };
+}
+
+function clamp(value: number, low: number, high: number): number {
+  if (value < low) return low;
+  if (value > high) return high;
+  return value;
 }
 
 export function decodeQrPixels(frame: QrPixels): string | null {
@@ -114,17 +124,15 @@ export function decodeQrPixels(frame: QrPixels): string | null {
     if (br.y < rawMinY) rawMinY = br.y;
     if (br.y > rawMaxY) rawMaxY = br.y;
 
-    const minXRaw = mathFloor(rawMinX) - 1;
-    const minX = minXRaw > 0 ? minXRaw : 0;
-    const maxXRaw = mathCeil(rawMaxX) + 1;
-    const maxX = maxXRaw < owned.width ? maxXRaw : owned.width;
-    const minYRaw = mathFloor(rawMinY) - 1;
-    const minY = minYRaw > 0 ? minYRaw : 0;
-    const maxYRaw = mathCeil(rawMaxY) + 1;
-    const maxY = maxYRaw < owned.height ? maxYRaw : owned.height;
+    const minX = clamp(mathFloor(rawMinX) - 1, 0, owned.width);
+    const maxX = clamp(mathCeil(rawMaxX) + 1, 0, owned.width);
+    const minY = clamp(mathFloor(rawMinY) - 1, 0, owned.height);
+    const maxY = clamp(mathCeil(rawMaxY) + 1, 0, owned.height);
 
-    for (let y = minY; y < maxY; y++) {
-      fnCall(typedArrayFill, owned.pixels, 255, (y * owned.width + minX) * 4, (y * owned.width + maxX) * 4);
+    if (minX < maxX && minY < maxY) {
+      for (let y = minY; y < maxY; y++) {
+        fnCall(typedArrayFill, owned.pixels, 255, (y * owned.width + minX) * 4, (y * owned.width + maxX) * 4);
+      }
     }
     if (jsQR(owned.pixels, owned.width, owned.height, makeDecodeOptions())) refuse('MULTIPLE_CODES');
     return text;

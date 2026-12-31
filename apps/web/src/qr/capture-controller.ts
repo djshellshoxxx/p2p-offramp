@@ -1,12 +1,17 @@
-import { fixedFailure, refuse, type QrAppCode, type QrAppResult } from './protocol.ts';
+import { fixedFailure, QR_APP_CODES, refuse, type QrAppCode, type QrAppResult } from './protocol.ts';
 
 export interface CameraTrack { stop(): void }
 export interface CameraStream { getTracks(): CameraTrack[] }
 export interface CameraSnapshot { readonly state: 'idle' | 'requesting' | 'live' | 'error'; readonly error: QrAppCode | null }
 export interface CameraCaptureOptions<S extends CameraStream> { request(): Promise<S>; attach(stream: S): void; detach(): void }
 
+const MAX_PROTO_DEPTH = 32;
+
+const NativeError = Error;
 const NativePromise = Promise;
 const NativeSet = Set;
+const NativeWeakSet = WeakSet;
+const symbolSpecies = Symbol.species;
 const arrayIsArray = Array.isArray;
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
@@ -17,17 +22,32 @@ const objectIsExtensible = Object.isExtensible;
 const objectPrototype = Object.prototype;
 const promisePrototype = NativePromise.prototype;
 const promiseThen = promisePrototype.then;
+const origSpeciesGet = objectGetOwnPropertyDescriptor(NativePromise, symbolSpecies)?.get;
 const reflectDeleteProperty = Reflect.deleteProperty;
 const setAdd = NativeSet.prototype.add;
 const setDelete = NativeSet.prototype.delete;
 const setClear = NativeSet.prototype.clear;
 const setForEach = NativeSet.prototype.forEach;
+const weakSetAdd = NativeWeakSet.prototype.add;
+const weakSetHas = NativeWeakSet.prototype.has;
 const fnCall = Function.prototype.call.bind(Function.prototype.call) as <T, A extends readonly unknown[], R>(
   fn: (this: T, ...args: A) => R,
   thisArg: T,
   ...args: A
 ) => R;
 
+const mediaStreamProto = typeof MediaStream === 'function' ? MediaStream.prototype : null;
+const mediaStreamGetTracks = mediaStreamProto !== null ? mediaStreamProto.getTracks : undefined;
+const mediaStreamTrackProto = typeof MediaStreamTrack === 'function' ? MediaStreamTrack.prototype : null;
+const mediaStreamTrackStop = mediaStreamTrackProto !== null ? mediaStreamTrackProto.stop : undefined;
+
+const VALID_QR_CODES = objectCreate(null) as Record<string, QrAppCode>;
+for (let i = 0; i < QR_APP_CODES.length; i++) {
+  const code = QR_APP_CODES[i]!;
+  VALID_QR_CODES[code] = code;
+}
+
+const trustedPromises = new NativeWeakSet<object>();
 let permissionOwner: object | null = null;
 
 function makeDesc(value: unknown, writable: boolean, enumerable: boolean, configurable: boolean): PropertyDescriptor {
@@ -51,33 +71,74 @@ function shieldNonThenable<T extends object>(target: T): T {
 
 function pinPromiseCtor<T>(promise: Promise<T>): Promise<T> {
   objectDefineProperty(promise, 'constructor', makeDesc(NativePromise, false, false, false));
+  fnCall(weakSetAdd, trustedPromises, promise);
   return promise;
 }
 
 function ownData(obj: unknown, key: string): { readonly present: boolean; readonly value: unknown } | null {
   if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) return null;
-  const desc = objectGetOwnPropertyDescriptor(obj, key);
-  if (desc === undefined) return { __proto__: null, present: false, value: undefined } as unknown as {
-    readonly present: boolean;
-    readonly value: unknown;
-  };
-  if (objectGetOwnPropertyDescriptor(desc, 'value') === undefined) return null;
-  return { __proto__: null, present: true, value: desc.value } as unknown as {
-    readonly present: boolean;
-    readonly value: unknown;
-  };
+  try {
+    const desc = objectGetOwnPropertyDescriptor(obj, key);
+    if (desc === undefined) return { __proto__: null, present: false, value: undefined } as unknown as {
+      readonly present: boolean;
+      readonly value: unknown;
+    };
+    if (objectGetOwnPropertyDescriptor(desc, 'value') === undefined) return null;
+    return { __proto__: null, present: true, value: desc.value } as unknown as {
+      readonly present: boolean;
+      readonly value: unknown;
+    };
+  } catch {
+    return null;
+  }
+}
+
+function hasProto(obj: object, target: object): boolean {
+  try {
+    let cur: object | null = objectGetPrototypeOf(obj);
+    for (let depth = 0; depth < 8 && cur !== null; depth++) {
+      if (cur === target) return true;
+      cur = objectGetPrototypeOf(cur);
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function hasNonObjectProtoThen(obj: object): boolean {
+  let proto: object | null;
+  try {
+    proto = objectGetPrototypeOf(obj);
+  } catch {
+    return true;
+  }
+  for (let depth = 0; depth < MAX_PROTO_DEPTH; depth++) {
+    if (proto === null || proto === objectPrototype) return false;
+    try {
+      if (objectGetOwnPropertyDescriptor(proto, 'then') !== undefined) return true;
+      proto = objectGetPrototypeOf(proto);
+    } catch {
+      return true;
+    }
+  }
+  return true;
 }
 
 function getTrustedMethod(target: unknown, key: string): ((...args: unknown[]) => unknown) | null {
   if (target === null || typeof target !== 'object') return null;
-  let cur: object | null = target;
-  for (let depth = 0; depth < 8 && cur !== null && cur !== objectPrototype; depth++) {
-    const desc = objectGetOwnPropertyDescriptor(cur, key);
-    if (desc !== undefined) {
-      if (objectGetOwnPropertyDescriptor(desc, 'value') === undefined) return null;
-      return typeof desc.value === 'function' ? (desc.value as (...args: unknown[]) => unknown) : null;
+  try {
+    let cur: object | null = target;
+    for (let depth = 0; depth < 8 && cur !== null && cur !== objectPrototype; depth++) {
+      const desc = objectGetOwnPropertyDescriptor(cur, key);
+      if (desc !== undefined) {
+        if (objectGetOwnPropertyDescriptor(desc, 'value') === undefined) return null;
+        return typeof desc.value === 'function' ? (desc.value as (...args: unknown[]) => unknown) : null;
+      }
+      cur = objectGetPrototypeOf(cur);
     }
-    cur = objectGetPrototypeOf(cur);
+  } catch {
+    return null;
   }
   return null;
 }
@@ -91,9 +152,8 @@ function makeOkResult(): QrAppResult {
 function makeFailureResult(error: unknown): { readonly ok: false; readonly code: QrAppCode } {
   const raw = fixedFailure(error);
   const codeProp = ownData(raw, 'code');
-  const code: QrAppCode = codeProp !== null && codeProp.present && typeof codeProp.value === 'string'
-    ? (codeProp.value as QrAppCode)
-    : 'UNAVAILABLE';
+  const rawCode = codeProp !== null && codeProp.present && typeof codeProp.value === 'string' ? codeProp.value : '';
+  const code: QrAppCode = VALID_QR_CODES[rawCode] ?? 'UNAVAILABLE';
   const out = {};
   defData(out, 'ok', false);
   defData(out, 'code', code);
@@ -128,42 +188,96 @@ async function awaitPinnedPromise(promise: Promise<unknown>, safeOk: (val: unkno
   safeOk(value);
 }
 
+function isSpeciesIntact(): boolean {
+  try {
+    const desc = objectGetOwnPropertyDescriptor(NativePromise, symbolSpecies);
+    return desc !== undefined
+      && objectGetOwnPropertyDescriptor(desc, 'value') === undefined
+      && desc.get === origSpeciesGet;
+  } catch {
+    return false;
+  }
+}
+
 function observeOutcome(value: unknown, onOk: (val: unknown) => void, onErr: (err: unknown) => void): void {
   const safeErr = (err: unknown) => safeInvoke(onErr, err, null);
   const safeOk = (val: unknown) => safeInvoke(onOk, val, safeErr);
 
-  if (value !== null && typeof value === 'object' && objectGetPrototypeOf(value) === promisePrototype) {
-    const ownCtor = objectGetOwnPropertyDescriptor(value, 'constructor');
-    if (ownCtor !== undefined) {
-      const ownThen = objectGetOwnPropertyDescriptor(value, 'then');
-      if (objectGetOwnPropertyDescriptor(ownCtor, 'value') !== undefined && ownCtor.value === NativePromise && ownThen === undefined) {
-        awaitPinnedPromise(value as Promise<unknown>, safeOk, safeErr);
-        return;
-      }
-      safeErr(new Error('INVALID_PROMISE'));
+  if (value !== null && typeof value === 'object') {
+    if (fnCall(weakSetHas, trustedPromises, value)) {
+      awaitPinnedPromise(value as Promise<unknown>, safeOk, safeErr);
       return;
     }
-    if (objectIsExtensible(value)) {
-      let attached = false;
-      objectDefineProperty(value, 'constructor', makeDesc(undefined, true, false, true));
-      try {
-        fnCall(promiseThen, value as Promise<unknown>, safeOk, safeErr);
-        attached = true;
-      } catch {
-        attached = false;
-      } finally {
-        reflectDeleteProperty(value, 'constructor');
-      }
-      if (attached) return;
+
+    let proto: object | null;
+    try {
+      proto = objectGetPrototypeOf(value);
+    } catch {
+      safeErr(new NativeError('INVALID_PROMISE'));
+      return;
     }
-    safeErr(new Error('INVALID_PROMISE'));
-    return;
+
+    if (proto === promisePrototype) {
+      let ownCtor: PropertyDescriptor | undefined;
+      try {
+        ownCtor = objectGetOwnPropertyDescriptor(value, 'constructor');
+      } catch {
+        safeErr(new NativeError('INVALID_PROMISE'));
+        return;
+      }
+
+      if (ownCtor !== undefined) {
+        if (
+          objectGetOwnPropertyDescriptor(ownCtor, 'value') !== undefined
+          && ownCtor.value === NativePromise
+          && isSpeciesIntact()
+        ) {
+          try {
+            fnCall(promiseThen, value as Promise<unknown>, safeOk, safeErr);
+            return;
+          } catch {
+            safeErr(new NativeError('INVALID_PROMISE'));
+            return;
+          }
+        }
+        safeErr(new NativeError('INVALID_PROMISE'));
+        return;
+      }
+
+      let extensible = false;
+      try {
+        extensible = objectIsExtensible(value);
+      } catch {
+        safeErr(new NativeError('INVALID_PROMISE'));
+        return;
+      }
+
+      if (extensible) {
+        let defined = false;
+        let attached = false;
+        try {
+          objectDefineProperty(value, 'constructor', makeDesc(undefined, true, false, true));
+          defined = true;
+          fnCall(promiseThen, value as Promise<unknown>, safeOk, safeErr);
+          attached = true;
+        } catch {
+          attached = false;
+        } finally {
+          if (defined) {
+            try { reflectDeleteProperty(value, 'constructor'); } catch { /* ignore cleanup error */ }
+          }
+        }
+        if (attached) return;
+      }
+      safeErr(new NativeError('INVALID_PROMISE'));
+      return;
+    }
   }
 
   if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
     const thenProp = ownData(value, 'then');
-    if (thenProp === null || (thenProp.present && thenProp.value !== undefined)) {
-      safeErr(new Error('INVALID_THENABLE'));
+    if (thenProp === null || (thenProp.present && thenProp.value !== undefined) || hasNonObjectProtoThen(value as object)) {
+      safeErr(new NativeError('INVALID_THENABLE'));
       return;
     }
   }
@@ -173,16 +287,27 @@ function observeOutcome(value: unknown, onOk: (val: unknown) => void, onErr: (er
 function stop(stream: CameraStream | null): void {
   if (!stream) return;
   try {
-    const getTracks = getTrustedMethod(stream, 'getTracks');
-    if (getTracks === null) return;
-    const tracks = fnCall(getTracks, stream);
+    let tracks: unknown;
+    if (mediaStreamProto !== null && typeof mediaStreamGetTracks === 'function' && hasProto(stream, mediaStreamProto)) {
+      tracks = fnCall(mediaStreamGetTracks, stream as unknown as MediaStream);
+    } else {
+      const getTracks = getTrustedMethod(stream, 'getTracks');
+      if (getTracks === null) return;
+      tracks = fnCall(getTracks, stream);
+    }
     if (!arrayIsArray(tracks)) return;
     for (let i = 0; i < tracks.length; i++) {
       try {
         const trackDesc = objectGetOwnPropertyDescriptor(tracks, i);
         if (trackDesc === undefined || objectGetOwnPropertyDescriptor(trackDesc, 'value') === undefined) continue;
-        const stopFn = getTrustedMethod(trackDesc.value, 'stop');
-        if (stopFn !== null) fnCall(stopFn, trackDesc.value);
+        const track = trackDesc.value;
+        if (track === null || typeof track !== 'object') continue;
+        if (mediaStreamTrackProto !== null && typeof mediaStreamTrackStop === 'function' && hasProto(track, mediaStreamTrackProto)) {
+          fnCall(mediaStreamTrackStop, track as unknown as MediaStreamTrack);
+        } else {
+          const stopFn = getTrustedMethod(track, 'stop');
+          if (stopFn !== null) fnCall(stopFn, track);
+        }
       } catch { /* Stop all other tracks. */ }
     }
   } catch { /* Native stream failure. */ }
