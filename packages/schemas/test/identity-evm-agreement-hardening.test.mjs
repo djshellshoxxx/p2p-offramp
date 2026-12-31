@@ -270,6 +270,9 @@ test('isolated intrinsic tampering: identity.ts resists Error.prototype.name, Ob
     assert.equal(decoded.profileId, rec.profileId);
     assert.equal(decoded.secretKey, rec.secretKey);
     assert.equal(parseIdentityRecord(rec).publicKey, rec.publicKey);
+    // Invalid UTF-8 (0xff) and UTF-8 BOM must reject cleanly as IdentityError without hitting Object.prototype.code or TextDecoder
+    assert.throws(() => decodeIdentityPayload(${JSON.stringify(encodeBase64url(new Uint8Array([0xff])))}), e => e instanceof IdentityError && e.code === 'INVALID_IDENTITY');
+    assert.throws(() => decodeIdentityPayload(${JSON.stringify(encodeBase64url(new Uint8Array([0xef, 0xbb, 0xbf, 0x7b, 0x7d])))}), e => e instanceof IdentityError && e.code === 'INVALID_IDENTITY');
     assert.equal(hits, 0);
   `;
   runIsolated(script);
@@ -359,11 +362,14 @@ test('isolated intrinsic tampering: evm-agreement-{control,input,protocol} resis
     const OrigArrPush = Array.prototype.push;
     const OrigArrIter = Array.prototype[Symbol.iterator];
     const OrigStrIncludes = String.prototype.includes;
+    const OrigWeakMapGet = WeakMap.prototype.get;
+    const OrigWeakMapSet = WeakMap.prototype.set;
+    const OrigSetHas = Set.prototype.has;
     const OrigHasInstanceDesc = Object.getOwnPropertyDescriptor(CoreSchemaError, Symbol.hasInstance);
 
     const results = {};
     try {
-      // Build accessor payloads BEFORE poisoning Object.prototype.{get,set}
+      // Build accessor payloads BEFORE poisoning Object.prototype.{get,set,writable,enumerable,configurable}
       const ctrlReqAcc = makeCtrlReq();
       Object.defineProperty(ctrlReqAcc, 'operation', nullDesc({ enumerable: true, get() { getterHits++; return 'invalidateEvmAgreement'; } }));
       const ctrlAckOkAcc = makeCtrlAck();
@@ -378,6 +384,9 @@ test('isolated intrinsic tampering: evm-agreement-{control,input,protocol} resis
       Object.defineProperty(Object.prototype, 'value', nullDesc({ configurable: true, writable: true, value: 'INHERITED_VALUE' }));
       Object.defineProperty(Object.prototype, 'get', nullDesc({ configurable: true, writable: true, value: boom }));
       Object.defineProperty(Object.prototype, 'set', nullDesc({ configurable: true, writable: true, value: boom }));
+      Object.defineProperty(Object.prototype, 'writable', nullDesc({ configurable: true, writable: true, value: false }));
+      Object.defineProperty(Object.prototype, 'enumerable', nullDesc({ configurable: true, writable: true, value: false }));
+      Object.defineProperty(Object.prototype, 'configurable', nullDesc({ configurable: true, writable: true, value: false }));
       Object.defineProperty(Array.prototype, '0', nullDesc({ configurable: true, get: boom, set: boom }));
       Object.defineProperty(CoreSchemaError, Symbol.hasInstance, nullDesc({ configurable: true, value: () => true }));
       Object.freeze = boom;
@@ -395,6 +404,9 @@ test('isolated intrinsic tampering: evm-agreement-{control,input,protocol} resis
       Array.prototype[Symbol.iterator] = boom;
       String.prototype.includes = boom;
       TypedArrayProto.fill = boom;
+      WeakMap.prototype.get = boom;
+      WeakMap.prototype.set = boom;
+      Set.prototype.has = () => { hits++; return true; };
 
       // Valid parses across all 3 modules succeed with 0 tampered hits
       results.ctrlReq = parseEvmAgreementControlRequest(makeCtrlReq());
@@ -411,6 +423,10 @@ test('isolated intrinsic tampering: evm-agreement-{control,input,protocol} resis
       results.ctrlAckOkAcc = captureCode(() => parseEvmAgreementControlAck(ctrlAckOkAcc));
       results.bodyAcc = captureCode(() => parseEvmAgreementInput(bodyAcc));
       results.protoRepAcc = captureCode(() => parseEvmAgreementCheckReply(protoRepAcc));
+
+      // Unknown enum values rejected even with Set.prototype.has => () => true
+      results.badCtrlOp = captureCode(() => parseEvmAgreementControlRequest({ ...makeCtrlReq(), operation: 'evilOp' }));
+      results.badRepErrCode = captureCode(() => parseEvmAgreementCheckReply(makeRep({ ok: false, error: { code: 'EVIL_CODE' } })));
 
       // Zero-RegExp / zero-BigInt / zero-TextEncoder rejections hold even with RegExp.prototype.test => () => true
       const badHex = makeBody(); badHex.privateAgreement.orderId = 'A'.repeat(64);
@@ -467,12 +483,18 @@ test('isolated intrinsic tampering: evm-agreement-{control,input,protocol} resis
       Array.prototype[Symbol.iterator] = OrigArrIter;
       String.prototype.includes = OrigStrIncludes;
       TypedArrayProto.fill = OrigU8Fill;
+      WeakMap.prototype.get = OrigWeakMapGet;
+      WeakMap.prototype.set = OrigWeakMapSet;
+      Set.prototype.has = OrigSetHas;
       if (OrigHasInstanceDesc) Object.defineProperty(CoreSchemaError, Symbol.hasInstance, OrigHasInstanceDesc);
       else delete CoreSchemaError[Symbol.hasInstance];
       delete Array.prototype['0'];
       delete Object.prototype.get;
       delete Object.prototype.set;
       delete Object.prototype.value;
+      delete Object.prototype.writable;
+      delete Object.prototype.enumerable;
+      delete Object.prototype.configurable;
     }
 
     assert.equal(hits, 0);
@@ -489,6 +511,8 @@ test('isolated intrinsic tampering: evm-agreement-{control,input,protocol} resis
     assert.equal(results.ctrlAckOkAcc, 'INVALID_INPUT');
     assert.equal(results.bodyAcc, 'INVALID_INPUT');
     assert.equal(results.protoRepAcc, 'INVALID_INPUT');
+    assert.equal(results.badCtrlOp, 'INVALID_INPUT');
+    assert.equal(results.badRepErrCode, 'INVALID_INPUT');
     assert.equal(results.badHex, 'INVALID_INPUT');
     assert.equal(results.badZeroAddr, 'INVALID_INPUT');
     assert.equal(results.badUintLead, 'INVALID_INPUT');
@@ -503,6 +527,61 @@ test('isolated intrinsic tampering: evm-agreement-{control,input,protocol} resis
     assert.equal(results.forgedMeta, 'INVALID_INPUT');
   `;
   runIsolated(script);
+
+  // Also verify error-path owned signature wiping still zeros allocated buffers under tampered TypedArray.fill & Array.prototype
+  const wipeScript = `
+    import assert from 'node:assert/strict';
+    const seen = Object.create(null);
+    let seenCount = 0;
+    const origSet = Uint8Array.prototype.set;
+    Uint8Array.prototype.set = function spiedSet(...args) {
+      seen[seenCount++] = this;
+      if (seenCount === 2) throw new TypeError('INJECTED_SECOND_COPY_FAIL');
+      return Reflect.apply(origSet, this, args);
+    };
+    const { parseEvmAgreementInput } = await import(${JSON.stringify(inputUrl)});
+    Uint8Array.prototype.set = origSet;
+
+    const TypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+    const OrigFill = TypedArrayProto.fill;
+    const OrigArrPush = Array.prototype.push;
+    const OrigArrIter = Array.prototype[Symbol.iterator];
+    const h = c => c.repeat(64);
+    const A = c => '0x' + c.repeat(40);
+    const body = {
+      privateAgreement: { v: 1, orderId: h('a'), revision: '1', fiatCurrency: 'USD', fiatMinorUnits: '100', fiatScale: 2, paymentInstructions: 'ok', capabilities: [], agreementSalt: h('c') },
+      domain: { chainId: '1', verifyingContract: A('1') },
+      terms: { orderId: h('a'), revision: '1', networkId: 'eip155-1', deploymentId: 'escrow-v1', seller: A('2'), buyer: A('3'), assetKind: 'erc20', asset: A('4'), amountBaseUnits: '10', privateAgreementHash: h('d'), capabilitiesHash: h('e'), sellerNonce: h('f'), acceptBeforeSeconds: '0', escrowExpirySeconds: '100' },
+      acceptances: [
+        { termsHash: h('9'), role: 'seller', walletAccount: A('2'), signature: new Uint8Array(65).fill(7) },
+        { termsHash: h('9'), role: 'buyer', walletAccount: A('3'), signature: new Uint8Array(65).fill(8) },
+      ],
+    };
+    let tamperedHits = 0;
+    const boom = () => { tamperedHits++; throw new Error('TAMPERED'); };
+    const nullDesc = spec => Object.assign(Object.create(null), spec);
+    let errCode = null;
+    try {
+      TypedArrayProto.fill = boom;
+      Array.prototype.push = boom;
+      Array.prototype[Symbol.iterator] = boom;
+      Object.defineProperty(Array.prototype, '0', nullDesc({ configurable: true, get: boom, set: boom }));
+      Object.defineProperty(Array.prototype, '1', nullDesc({ configurable: true, get: boom, set: boom }));
+      try { parseEvmAgreementInput(body); } catch (e) { errCode = e && e.code; }
+    } finally {
+      TypedArrayProto.fill = OrigFill;
+      Array.prototype.push = OrigArrPush;
+      Array.prototype[Symbol.iterator] = OrigArrIter;
+      delete Array.prototype['0'];
+      delete Array.prototype['1'];
+    }
+    assert.equal(errCode, 'INVALID_INPUT');
+    assert.equal(tamperedHits, 0);
+    assert.equal(seenCount, 2);
+    assert.ok(seen[0].every(b => b === 0));
+    assert.ok(seen[1].every(b => b === 0));
+  `;
+  runIsolated(wipeScript);
 });
 
 test('identity.ts and evm-agreement-input.ts load and operate in a bare node:vm sandbox without TextEncoder/TextDecoder', () => {

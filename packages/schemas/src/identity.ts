@@ -23,12 +23,6 @@ const u8Fill = objectGetOwnPropertyDescriptor(typedArrayProto, 'fill')!.value as
 const u8ByteLengthGet = objectGetOwnPropertyDescriptor(typedArrayProto, 'byteLength')!.get as (this: Uint8Array) => number;
 const strCharCodeAt = String.prototype.charCodeAt;
 const strFromCharCode = String.fromCharCode;
-const NativeTextEncoder = typeof TextEncoder === 'function' ? TextEncoder : undefined;
-const utf8Encoder = NativeTextEncoder ? new NativeTextEncoder() : undefined;
-const utf8EncoderEncode = NativeTextEncoder ? NativeTextEncoder.prototype.encode : undefined;
-const NativeTextDecoder = typeof TextDecoder === 'function' ? TextDecoder : undefined;
-const utf8Decoder = NativeTextDecoder ? new NativeTextDecoder('utf-8', { fatal: true, ignoreBOM: true }) : undefined;
-const utf8DecoderDecode = NativeTextDecoder ? NativeTextDecoder.prototype.decode : undefined;
 
 const HANDLE_KEYS = objectFreeze(['id', 'generation', 'purpose'] as const);
 const RECORD_KEYS = objectFreeze([
@@ -114,9 +108,6 @@ function serializeIdentityRecord(record: PrivateIdentityRecordV1): string {
 }
 
 function encodeAsciiJson(text: string): Uint8Array {
-  if (utf8Encoder !== undefined && utf8EncoderEncode !== undefined) {
-    return reflectApply(utf8EncoderEncode, utf8Encoder, [text]);
-  }
   const bytes = new NativeUint8Array(text.length);
   for (let i = 0; i < text.length; i++) {
     const code = reflectApply(strCharCodeAt, text, [i]);
@@ -127,9 +118,6 @@ function encodeAsciiJson(text: string): Uint8Array {
 }
 
 function decodeUtf8Text(bytes: Uint8Array): string {
-  if (utf8Decoder !== undefined && utf8DecoderDecode !== undefined) {
-    return reflectApply(utf8DecoderDecode, utf8Decoder, [bytes]);
-  }
   const length = reflectApply(u8ByteLengthGet, bytes, []);
   let out = '';
   for (let i = 0; i < length; i++) {
