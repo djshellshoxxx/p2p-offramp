@@ -56,6 +56,47 @@ test('payout: classifyTokenAccount, planSplPayout & planNativePayout block proxi
     owner: SPL_PROGRAM, executable: false, lamports: 1, dataLength: 165, data: rabView,
   }), 'INTEGRITY_FAILURE', 'oob-rab-data');
 
+  // Length-0 detached ArrayBuffer and length-0 OOB ResizableArrayBuffer views must also fail closed.
+  const ab0 = new ArrayBuffer(0);
+  const detached0 = new Uint8Array(ab0);
+  structuredClone(ab0, { transfer: [ab0] });
+  throwsCode(() => classifyTokenAccount({
+    owner: SYSTEM, executable: false, lamports: 1, dataLength: 0, data: detached0,
+  }), 'INTEGRITY_FAILURE', 'detached-len0');
+
+  const rab0 = new ArrayBuffer(16, { maxByteLength: 32 });
+  const oob0 = new Uint8Array(rab0, 8, 0);
+  rab0.resize(4);
+  throwsCode(() => classifyTokenAccount({
+    owner: SYSTEM, executable: false, lamports: 1, dataLength: 0, data: oob0,
+  }), 'INTEGRITY_FAILURE', 'oob-rab-len0');
+
+  // Non-Uint8Array TypedArrays, DataView, and Uint8Array[Symbol.hasInstance] spoofs must fail closed.
+  for (const badData of [
+    new Int8Array(165), new Uint8ClampedArray(165), new Uint16Array(83), new DataView(new ArrayBuffer(165)),
+  ]) {
+    throwsCode(() => classifyTokenAccount({
+      owner: SPL_PROGRAM, executable: false, lamports: 1, dataLength: 165, data: badData,
+    }), 'INTEGRITY_FAILURE', `bad-view-${badData.constructor.name}`);
+  }
+  const origU8HasInst = Object.getOwnPropertyDescriptor(Uint8Array, Symbol.hasInstance);
+  Object.defineProperty(Uint8Array, Symbol.hasInstance, { value: () => true, configurable: true });
+  try {
+    throwsCode(() => classifyTokenAccount({
+      owner: SPL_PROGRAM, executable: false, lamports: 1, dataLength: 165, data: { byteLength: 165, length: 165 },
+    }), 'INTEGRITY_FAILURE', 'hasInstance-spoof');
+  } finally {
+    if (origU8HasInst) Object.defineProperty(Uint8Array, Symbol.hasInstance, origU8HasInst);
+    else delete Uint8Array[Symbol.hasInstance];
+  }
+
+  // Malformed lamports (fractional, negative, NaN, Infinity, unsafe integer) must fail closed.
+  for (const badLamports of [1.5, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, 1e300]) {
+    throwsCode(() => classifyTokenAccount({
+      owner: SPL_PROGRAM, executable: false, lamports: badLamports, dataLength: 165, data: tokBytes,
+    }), 'INTEGRITY_FAILURE', `bad-lamports-${String(badLamports)}`);
+  }
+
   // Subclass overriding length/byteLength/iterator cannot spoof or invoke iterator.
   let iterHits = 0;
   class LyingToken extends Uint8Array {
@@ -151,6 +192,23 @@ test('payout: classifyTokenAccount, planSplPayout & planNativePayout block proxi
   expectErr(planNativePayout(new Proxy(natGood, {
     ownKeys() { throw Object.freeze(new SolanaFailure('UNAUTHORIZED')); },
   })), 'INVALID_INPUT');
+
+  // tokenView must read `kind` strictly once (no TOCTOU double-read on stateful Proxy views).
+  const tokViewGood = classifyTokenAccount(shallow(tokBytes));
+  for (const baseView of [{ kind: 'absent' }, { kind: 'foreign', programOwner: SYSTEM }, tokViewGood]) {
+    let kindReads = 0;
+    const statefulView = new Proxy(baseView, {
+      getOwnPropertyDescriptor(target, prop) {
+        if (prop === 'kind') {
+          kindReads++;
+          if (kindReads > 1) return { value: 'MUTATED', enumerable: true, writable: true, configurable: true };
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    });
+    ok(planSplPayout({ ...splGood, view: statefulView }));
+    assert.equal(kindReads, 1, `tokenView must read kind once for ${baseView.kind}`);
+  }
 
   // u64::MAX arithmetic and CoreError canonical fields.
   const u64Max = '18446744073709551615';
@@ -355,11 +413,11 @@ let setterHits = 0;
 let getterHits = 0;
 let toJsonHits = 0;
 const trapProps = [
-  'value', 'code', 'ok', 'error', 'kind', 'action', 'reason', 'outcome', 'recipient', 'destination',
-  'lamports', 'rentExemptMinimum', 'programOwner', 'mint', 'owner', 'amount', 'state', 'delegated', 'native',
-  'closeAuthority', 'sellerDecision', 'role', 'chainTime', 'releaseMargin', 'message', 'blockhash',
-  'lastValidBlockHeight', 'terms', 'deployment', 'network', 'principal', 'escrow', 'fundingSource',
-  'transaction', 'costs', 'retryable', 'correlationId', 'messageKey', 'rentLamports',
+  'value', 'get', 'set', 'enumerable', 'writable', 'configurable', 'code', 'ok', 'error', 'kind', 'action',
+  'reason', 'outcome', 'recipient', 'destination', 'lamports', 'rentExemptMinimum', 'programOwner', 'mint',
+  'owner', 'amount', 'state', 'delegated', 'native', 'closeAuthority', 'sellerDecision', 'role', 'chainTime',
+  'releaseMargin', 'message', 'blockhash', 'lastValidBlockHeight', 'terms', 'deployment', 'network', 'principal',
+  'escrow', 'fundingSource', 'transaction', 'costs', 'retryable', 'correlationId', 'messageKey', 'rentLamports',
 ];
 const idxProps = ['0', '1'];
 for (let i = 0; i < trapProps.length; i++) {
@@ -393,6 +451,11 @@ for (let i = 0; i < idxProps.length; i++) {
   d.set = () => { setterHits++; };
   Object.defineProperty(Object.prototype, idxProps[i], d);
 }
+const arr0Desc = Object.create(null);
+arr0Desc.configurable = true;
+arr0Desc.get = () => { getterHits++; return 'POISON_ARR0'; };
+arr0Desc.set = () => { setterHits++; };
+Object.defineProperty(Array.prototype, '0', arr0Desc);
 const boom = () => { throw new Error('POISONED_PROTO'); };
 const arrMethods = ['map', 'filter', 'some', 'every', 'find', 'includes', 'sort', 'join', 'slice', 'push',
   'forEach', 'reduce', 'unshift'];
@@ -460,11 +523,12 @@ assert.equal(stBadMargin.ok, false);
 assert.equal(stBadMargin.error.code, 'INVALID_INPUT');
 
 delete Uint8Array.prototype.length;
+delete Array.prototype['0'];
 for (let i = 0; i < idxProps.length; i++) delete Object.prototype[idxProps[i]];
 for (let i = 0; i < trapProps.length; i++) delete Object.prototype[trapProps[i]];
 delete Object.prototype.toJSON;
-assert.equal(setterHits, 0, 'Object.prototype setter hits must be 0');
-assert.equal(getterHits, 0, 'Object.prototype getter hits must be 0');
+assert.equal(setterHits, 0, 'Object.prototype/Array.prototype setter hits must be 0');
+assert.equal(getterHits, 0, 'Object.prototype/Array.prototype getter hits must be 0');
 assert.equal(toJsonHits, 0, 'Object.prototype.toJSON hits must be 0');
 console.log('PROTO_POLLUTION_OK');
 `;

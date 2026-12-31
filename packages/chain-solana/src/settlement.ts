@@ -105,24 +105,26 @@ function parseU64(input: unknown): bigint | null {
 function createOperationIdLocal(): string {
   const bytes = new NativeUint8Array(16);
   try {
-    if (!getRandomValuesFn) throw new Error();
-    getRandomValuesFn(bytes);
-    let out = '';
-    for (let i = 0; i < 16; i++) {
-      const b = bytes[i]!;
-      out += HEX[(b >> 4) & 0x0f]! + HEX[b & 0x0f]!;
+    if (getRandomValuesFn) {
+      getRandomValuesFn(bytes);
+      let out = '';
+      for (let i = 0; i < 16; i++) {
+        const b = bytes[i]!;
+        out += HEX[(b >> 4) & 0x0f]! + HEX[b & 0x0f]!;
+      }
+      return out;
     }
-    return out;
   } catch {
-    diagnosticSequence = (diagnosticSequence + 1n) & U64_MAX;
-    let tail = '';
-    for (let shift = 60n; shift >= 0n; shift -= 4n) {
-      tail += HEX[NativeNumber((diagnosticSequence >> shift) & 0x0fn)]!;
-    }
-    return '0000000000000000' + tail;
+    // Fall through to monotonic sequence fallback.
   } finally {
     for (let i = 0; i < 16; i++) bytes[i] = 0;
   }
+  diagnosticSequence = (diagnosticSequence + 1n) & U64_MAX;
+  let tail = '';
+  for (let shift = 60n; shift >= 0n; shift -= 4n) {
+    tail += HEX[NativeNumber((diagnosticSequence >> shift) & 0x0fn)]!;
+  }
+  return '0000000000000000' + tail;
 }
 
 function invalid(): CoreResult<never> {

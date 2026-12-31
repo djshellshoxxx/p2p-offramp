@@ -71,7 +71,6 @@ const NativeUint8Array = Uint8Array;
 const NativeWeakMap = WeakMap;
 const arrayIsArray = Array.isArray;
 const arrayProto = Array.prototype;
-const numberIsFinite = Number.isFinite;
 const numberIsSafeInteger = Number.isSafeInteger;
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
@@ -171,24 +170,26 @@ function ownFailureCode(error: unknown, fallback: CoreErrorCode): CoreErrorCode 
 function createOperationIdLocal(): string {
   const bytes = new NativeUint8Array(16);
   try {
-    if (!getRandomValuesFn) throw new Error();
-    getRandomValuesFn(bytes);
-    let out = '';
-    for (let i = 0; i < 16; i++) {
-      const b = bytes[i]!;
-      out += HEX[(b >> 4) & 0x0f]! + HEX[b & 0x0f]!;
+    if (getRandomValuesFn) {
+      getRandomValuesFn(bytes);
+      let out = '';
+      for (let i = 0; i < 16; i++) {
+        const b = bytes[i]!;
+        out += HEX[(b >> 4) & 0x0f]! + HEX[b & 0x0f]!;
+      }
+      return out;
     }
-    return out;
   } catch {
-    diagnosticSequence = (diagnosticSequence + 1n) & U64_MAX;
-    let tail = '';
-    for (let shift = 60n; shift >= 0n; shift -= 4n) {
-      tail += HEX[NativeNumber((diagnosticSequence >> shift) & 0x0fn)]!;
-    }
-    return '0000000000000000' + tail;
+    // Fall through to monotonic sequence fallback.
   } finally {
     for (let i = 0; i < 16; i++) bytes[i] = 0;
   }
+  diagnosticSequence = (diagnosticSequence + 1n) & U64_MAX;
+  let tail = '';
+  for (let shift = 60n; shift >= 0n; shift -= 4n) {
+    tail += HEX[NativeNumber((diagnosticSequence >> shift) & 0x0fn)]!;
+  }
+  return '0000000000000000' + tail;
 }
 
 function errorMeta(code: CoreErrorCode): { readonly action: RecoveryAction; readonly key: string } {
@@ -380,7 +381,7 @@ export function classifyTokenAccount(account: ShallowAccount | null): RecipientT
   const raw = exactObject(account, SHALLOW_FIELDS, 'INTEGRITY_FAILURE');
   if (
     typeof raw.executable !== 'boolean' ||
-    typeof raw.lamports !== 'number' || !numberIsFinite(raw.lamports) || raw.lamports < 0 ||
+    typeof raw.lamports !== 'number' || !numberIsSafeInteger(raw.lamports) || raw.lamports < 0 ||
     typeof raw.dataLength !== 'number' || !numberIsSafeInteger(raw.dataLength) || raw.dataLength < 0
   ) {
     return failLocal('INTEGRITY_FAILURE');
@@ -551,27 +552,49 @@ function decimalOrNull(input: unknown): string | null {
 function tokenView(input: unknown): RecipientTokenAccountView {
   if (typeof input !== 'object' || input === null || arrayIsArray(input)) return failLocal('INVALID_INPUT');
   if (isTypedArray(input) || isBoxedString(input)) return failLocal('INVALID_INPUT');
-  let proto: unknown;
   let kindDesc: PropertyDescriptor | undefined;
   try {
-    proto = objectGetPrototypeOf(input);
+    const proto: unknown = objectGetPrototypeOf(input);
     if (proto !== objectProto && proto !== null) return failLocal('INVALID_INPUT');
     if (objectHasOwn(input, '0') || objectHasOwn(input, 'length')) return failLocal('INVALID_INPUT');
     kindDesc = objectGetOwnPropertyDescriptor(input, 'kind');
   } catch { return failLocal('INVALID_INPUT'); }
   if (!isOwnEnumData(kindDesc) || typeof kindDesc.value !== 'string') return failLocal('INVALID_INPUT');
   const kind = kindDesc.value;
-  if (kind === 'absent') { exactObject(input, KIND_ONLY_FIELDS, 'INVALID_INPUT'); return ABSENT; }
-  if (kind === 'system-prefunded') { exactObject(input, KIND_ONLY_FIELDS, 'INVALID_INPUT'); return PREFUNDED; }
+  const fields = kind === 'absent' || kind === 'system-prefunded'
+    ? KIND_ONLY_FIELDS
+    : kind === 'foreign'
+      ? FOREIGN_VIEW_FIELDS
+      : kind === 'token'
+        ? TOKEN_VIEW_FIELDS
+        : null;
+  if (fields === null) return failLocal('INVALID_INPUT');
+  const expected = objectCreate(null) as Record<string, true>;
+  for (let i = 0; i < fields.length; i++) expected[fields[i]!] = true;
+  const raw = objectCreate(null) as Record<string, unknown>;
+  try {
+    const keys = reflectOwnKeys(input);
+    if (keys.length !== fields.length) return failLocal('INVALID_INPUT');
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      if (typeof k !== 'string' || expected[k] !== true) return failLocal('INVALID_INPUT');
+    }
+    for (let i = 0; i < fields.length; i++) {
+      const f = fields[i]!;
+      if (f === 'kind') continue;
+      const desc = objectGetOwnPropertyDescriptor(input, f);
+      if (!isOwnEnumData(desc)) return failLocal('INVALID_INPUT');
+      def(raw, f, desc.value);
+    }
+  } catch { return failLocal('INVALID_INPUT'); }
+  if (kind === 'absent') return ABSENT;
+  if (kind === 'system-prefunded') return PREFUNDED;
   if (kind === 'foreign') {
-    const raw = exactObject(input, FOREIGN_VIEW_FIELDS, 'INVALID_INPUT');
     const out = objectCreate(objectProto) as Record<string, unknown>;
     def(out, 'kind', 'foreign');
     def(out, 'programOwner', canonicalKeyLocal(raw.programOwner, 'INVALID_INPUT'));
     return objectFreeze(out) as unknown as RecipientTokenAccountView;
   }
-  if (kind !== 'token') return failLocal('INVALID_INPUT');
-  const raw = exactObject(input, TOKEN_VIEW_FIELDS, 'INVALID_INPUT');
   if (
     (raw.state !== 'uninitialized' && raw.state !== 'initialized' && raw.state !== 'frozen') ||
     typeof raw.delegated !== 'boolean' || typeof raw.native !== 'boolean' || typeof raw.closeAuthority !== 'boolean'
