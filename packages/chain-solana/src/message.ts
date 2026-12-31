@@ -94,11 +94,35 @@ function isOwnEnumData(desc: PropertyDescriptor | undefined): desc is PropertyDe
     objectHasOwn(desc, 'value');
 }
 
+const MAX_CLONED_BACKING_BYTES = 65_536;
+
+interface BackingTracker { readonly seen: object[]; count: number; bytes: number }
+
+function createBackingTracker(): BackingTracker {
+  const out = objectCreate(null) as Record<string, unknown>;
+  out.seen = new NativeArray<object>(0);
+  out.count = 0;
+  out.bytes = 0;
+  return out as unknown as BackingTracker;
+}
+
+function trackBacking(tracker: BackingTracker, backing: object, backingLen: number, code: CoreErrorCode): void {
+  for (let i = 0; i < tracker.count; i++) {
+    if (tracker.seen[i] === backing) return;
+  }
+  const next = tracker.bytes + backingLen;
+  if (next > MAX_CLONED_BACKING_BYTES) return fail(code);
+  def(tracker.seen, tracker.count++, backing);
+  tracker.bytes = next;
+}
+
 function assertNotProxy(value: unknown, code: CoreErrorCode): void {
   try { nativeStructuredClone(value); } catch { return fail(code); }
 }
 
-interface RawBytesView { readonly view: Uint8Array; readonly length: number }
+interface RawBytesView {
+  readonly view: Uint8Array; readonly length: number; readonly backing: object; readonly backingLen: number;
+}
 
 function inspectBytes(
   input: unknown,
@@ -143,6 +167,8 @@ function inspectBytes(
   const out = objectCreate(null) as Record<string, unknown>;
   out.view = view;
   out.length = byteLength;
+  out.backing = backing;
+  out.backingLen = backingLen;
   return out as unknown as RawBytesView;
 }
 
@@ -399,6 +425,7 @@ export function compileLegacyMessage(
   };
 
   let minWireBytes = 65 + 3 + 1 + 32 + 32 + compactU16Length(rawIxs.length);
+  const backingTracker = createBackingTracker();
   const snappedIxs = new NativeArray<SnapIx>(rawIxs.length);
   for (let i = 0; i < rawIxs.length; i++) {
     const ixObj = readStrictPlainObject(rawIxs[i], IX_KEYS, 'INVALID_INPUT');
@@ -428,6 +455,7 @@ export function compileLegacyMessage(
     if (rawData.length > MAX_TRANSACTION_BYTES || minWireBytes > MAX_TRANSACTION_BYTES) {
       return fail('LIMIT_EXCEEDED');
     }
+    trackBacking(backingTracker, rawData.backing, rawData.backingLen, 'LIMIT_EXCEEDED');
     const dataCopy = new NativeUint8Array(rawData.length);
     for (let b = 0; b < rawData.length; b++) dataCopy[b] = rawData.view[b]!;
     const six = objectCreate(null) as Record<string, unknown>;
@@ -623,6 +651,7 @@ export function decompileInstructions(message: LegacyMessageV1): readonly Solana
   const rawIxs = readStrictArray(msgObj.instructions, 0, MAX_DECOMPILED_INSTRUCTIONS, 'INVALID_INPUT');
   let wireBytes = 3 + compactU16Length(keyCount) + keyCount * 32 + 32 + compactU16Length(rawIxs.length);
   if (wireBytes > MAX_TRANSACTION_BYTES) return fail('INVALID_INPUT');
+  const backingTracker = createBackingTracker();
   const out = new NativeArray<SolanaInstruction>(rawIxs.length);
   for (let i = 0; i < rawIxs.length; i++) {
     const ixObj = readStrictPlainObject(rawIxs[i], CIX_KEYS, 'INVALID_INPUT');
@@ -635,6 +664,7 @@ export function decompileInstructions(message: LegacyMessageV1): readonly Solana
     wireBytes += 1 + compactU16Length(rawAccs.length) + rawAccs.length +
       compactU16Length(rawData.length) + rawData.length;
     if (wireBytes > MAX_TRANSACTION_BYTES) return fail('INVALID_INPUT');
+    trackBacking(backingTracker, rawData.backing, rawData.backingLen, 'INVALID_INPUT');
     const metas = new NativeArray<SolanaAccountMeta>(rawAccs.length);
     for (let j = 0; j < rawAccs.length; j++) {
       const idx = rawAccs[j];
@@ -678,9 +708,15 @@ export function encodeTransaction(signatures: readonly Uint8Array[], message: Ui
   const msgLen = reflectApply(typedArrayByteLengthGet, msg, []) as number;
   const signers = parseSnapshot(msg, msgLen).header.numRequiredSignatures;
   const rawSigs = readStrictArray(signatures, signers, signers, 'INVALID_INPUT');
+  const backingTracker = createBackingTracker();
   const copiedSigs = new NativeArray<Uint8Array>(signers);
   for (let i = 0; i < signers; i++) {
-    def(copiedSigs, i, snapshotBytes(rawSigs[i], SIGNATURE_BYTES, SIGNATURE_BYTES, 'INVALID_INPUT'));
+    const raw = inspectBytes(rawSigs[i], false, 'INVALID_INPUT');
+    if (raw.length !== SIGNATURE_BYTES) return fail('INVALID_INPUT');
+    trackBacking(backingTracker, raw.backing, raw.backingLen, 'LIMIT_EXCEEDED');
+    const copy = new NativeUint8Array(SIGNATURE_BYTES);
+    for (let b = 0; b < SIGNATURE_BYTES; b++) copy[b] = raw.view[b]!;
+    def(copiedSigs, i, copy);
   }
   assertNotProxy(signatures, 'INVALID_INPUT');
   const totalLen = transactionLength(signers, msgLen);

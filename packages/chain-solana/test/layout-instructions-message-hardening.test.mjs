@@ -60,8 +60,6 @@ const PAYER = key('hardening-payer');
 const BLOCKHASH = key('hardening-blockhash');
 const RECIPIENT = key('hardening-recipient');
 const SELLER_TOKEN = key('hardening-seller-token');
-const PROG_A = key('hardening-prog-a');
-const PROG_B = key('hardening-prog-b');
 
 class SubUint8 extends Uint8Array {}
 class SubArray extends Array {}
@@ -470,6 +468,38 @@ test('message: parse/decompile/tx/base64 reject hostile views (0 traps), proxies
     assert.throws(() => encodeTransaction(badSigs, msg), code('INVALID_INPUT'));
   }
   assert.equal(sigGetterHits, 0);
+  assert.equal(descReads, 1, 'toctouSigs descriptor read once before Proxy rejection');
+
+  // R2-1: tiny views backed by oversized ArrayBuffers fail closed without cloning megabytes.
+  const bigBacking = new ArrayBuffer(8 << 20);
+  const tinyView = new Uint8Array(bigBacking, 0, 4);
+  const tinySig = new Uint8Array(bigBacking, 0, 64);
+  const tBacking = performance.now();
+  assert.throws(
+    () => compileLegacyMessage(PAYER, [{ programId: SYSTEM, accounts: [meta(PAYER, true, true)], data: tinyView }],
+      BLOCKHASH),
+    code('LIMIT_EXCEEDED'),
+  );
+  assert.throws(
+    () => decompileInstructions({ ...parsed, instructions: [{ programIdIndex: 1, accounts: [0], data: tinyView }] }),
+    code('INVALID_INPUT'),
+  );
+  assert.throws(() => encodeTransaction([tinySig], msg), code('LIMIT_EXCEEDED'));
+  // Cumulative distinct backing buffers > 64 KiB also fail closed; shared 4 KiB backing succeeds.
+  const distinctIxs = Array.from({ length: 10 }, () => ({
+    programId: SYSTEM,
+    accounts: [meta(PAYER, true, true)],
+    data: new Uint8Array(new ArrayBuffer(8192), 0, 1),
+  }));
+  assert.throws(() => compileLegacyMessage(PAYER, distinctIxs, BLOCKHASH), code('LIMIT_EXCEEDED'));
+  const shared4k = new ArrayBuffer(4096);
+  const sharedIxs = Array.from({ length: 20 }, (_, i) => ({
+    programId: SYSTEM,
+    accounts: [meta(PAYER, true, true)],
+    data: new Uint8Array(shared4k, i * 4, 2),
+  }));
+  assert.equal(parseLegacyMessage(compileLegacyMessage(PAYER, sharedIxs, BLOCKHASH)).instructions.length, 20);
+  assert.ok(performance.now() - tBacking < 100, 'oversized backing buffers must reject without cloning');
 
   // decompileInstructions rejects malformed, -0, getter, symbol, Proxy and quadratic DoS inputs.
   let decompileTouched = 0;
