@@ -435,7 +435,7 @@ export function createPeerAcceptanceVerifier(options: PeerVerifierOptions): Peer
   const registry = registryField.value as PeerRegistryView;
   const request = requestField.value as Eip1193Request;
   const clock = (!clockField.present || clockField.value === undefined)
-    ? (() => (nativePerformance && typeof performanceNow === 'function' ? reflectApply(performanceNow, nativePerformance, []) : Number.NaN))
+    ? (() => (nativePerformance && typeof performanceNow === 'function' ? reflectApply(performanceNow, nativePerformance, []) : NativeNumber.NaN))
     : clockField.value as () => number;
   const rawTimeout: unknown = (!timeoutField.present || timeoutField.value === undefined)
     ? PEER_VERIFIER_LIMITS.timeoutMs
@@ -485,7 +485,9 @@ export function createPeerAcceptanceVerifier(options: PeerVerifierOptions): Peer
       objectDefineProperty(owned, ownedCount++, dataDescriptor(bytes, true, true, true));
     };
     const wipeOwned = (): void => {
-      for (let i = 0; i < ownedCount; i++) reflectApply(typedArrayFill, owned[i]!, [0]);
+      for (let i = 0; i < ownedCount; i++) {
+        try { reflectApply(typedArrayFill, owned[i]!, [0]); } catch { /* detached buffer */ }
+      }
     };
 
     let terms: Readonly<EvmTermsInput>, binding: Readonly<PeerAcceptanceV1>, role: 'seller' | 'buyer';
@@ -538,21 +540,54 @@ export function createPeerAcceptanceVerifier(options: PeerVerifierOptions): Peer
     const ctrlSignal = reflectApply(abortControllerSignalGet, controller, []);
     reflectApply(setAdd, jobs, [controller]);
     let reason: PeerVerifyCode = 'CANCELLED';
-    const abortCtrl = (): void => { reflectApply(abortControllerAbort, controller, []); };
+    let released = false;
+    let attachedSignal = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const abortCtrl = (): void => {
+      try { reflectApply(abortControllerAbort, controller, []); } catch { /* ignore */ }
+    };
+    const release = (): void => {
+      wipeOwned();
+      if (released) return;
+      released = true;
+      reflectApply(setDelete, jobs, [controller]);
+      if (timer !== undefined) {
+        const handle = timer;
+        timer = undefined;
+        try { globalThis.clearTimeout(handle); } catch { /* ignore */ }
+      }
+      if (attachedSignal && signal !== undefined) {
+        attachedSignal = false;
+        try { reflectApply(eventTargetRemoveEventListener, signal, ['abort', abortCtrl]); } catch { /* ignore */ }
+      }
+    };
     const onceOpts = objectCreate(null) as AddEventListenerOptions;
     onceOpts.once = true;
     try {
       if (signal !== undefined) {
         reflectApply(eventTargetAddEventListener, signal, ['abort', abortCtrl, onceOpts]);
+        attachedSignal = true;
         if (reflectApply(abortSignalAbortedGet, signal, []) === true) abortCtrl();
       }
     } catch {
-      wipeOwned();
-      reflectApply(setDelete, jobs, [controller]);
+      release();
       return refused('INVALID_INPUT');
     }
+    if (disposed || reflectApply(abortSignalAbortedGet, ctrlSignal, []) === true) {
+      release();
+      return refused(reason);
+    }
     // Keep globalThis.setTimeout / clearTimeout dynamic so test timer mocks work.
-    const timer = globalThis.setTimeout(() => { reason = 'TIMEOUT'; abortCtrl(); }, timeout);
+    try {
+      timer = globalThis.setTimeout(() => { reason = 'TIMEOUT'; abortCtrl(); }, timeout);
+    } catch {
+      release();
+      return refused('UNAVAILABLE');
+    }
+    if (disposed || reflectApply(abortSignalAbortedGet, ctrlSignal, []) === true) {
+      release();
+      return refused(reason);
+    }
     let started = 0;
     const guard = (): void => {
       if (disposed || reflectApply(abortSignalAbortedGet, ctrlSignal, []) === true) return stop(reason);
@@ -639,24 +674,9 @@ export function createPeerAcceptanceVerifier(options: PeerVerifierOptions): Peer
         const info = lookupRefusal(error);
         return refused(info ? info.code : 'UNAVAILABLE', info ? info.reason : undefined);
       } finally {
-        wipeOwned();
-        reflectApply(setDelete, jobs, [controller]);
-        globalThis.clearTimeout(timer);
-        if (signal !== undefined) {
-          try { reflectApply(eventTargetRemoveEventListener, signal, ['abort', abortCtrl]); } catch { /* ignore */ }
-        }
+        release();
       }
     };
-
-    if (reflectApply(abortSignalAbortedGet, ctrlSignal, []) === true) {
-      wipeOwned();
-      reflectApply(setDelete, jobs, [controller]);
-      globalThis.clearTimeout(timer);
-      if (signal !== undefined) {
-        try { reflectApply(eventTargetRemoveEventListener, signal, ['abort', abortCtrl]); } catch { /* ignore */ }
-      }
-      return refused(reason);
-    }
 
     return await new NativePromise<PeerVerifyResult>(resolve => {
       let settled = false;
@@ -667,14 +687,29 @@ export function createPeerAcceptanceVerifier(options: PeerVerifierOptions): Peer
         resolve(result);
       };
       const onCancel = (): void => {
-        wipeOwned();
-        globalThis.clearTimeout(timer);
+        release();
         finish(refused(reason));
       };
-      reflectApply(eventTargetAddEventListener, ctrlSignal, ['abort', onCancel, onceOpts]);
+      try {
+        reflectApply(eventTargetAddEventListener, ctrlSignal, ['abort', onCancel, onceOpts]);
+      } catch {
+        release();
+        finish(refused('UNAVAILABLE'));
+        return;
+      }
+      if (disposed || reflectApply(abortSignalAbortedGet, ctrlSignal, []) === true) {
+        release();
+        finish(refused(reason));
+        return;
+      }
       void (async () => {
-        const result = await work();
-        finish(result);
+        try {
+          const result = await work();
+          finish(result);
+        } catch {
+          release();
+          finish(refused('UNAVAILABLE'));
+        }
       })();
     });
   }
@@ -687,7 +722,13 @@ export function createPeerAcceptanceVerifier(options: PeerVerifierOptions): Peer
       for (;;) {
         const step = reflectApply(setIteratorNext, iter, []);
         if (step.done) break;
-        if (abortControllerAbort) reflectApply(abortControllerAbort, step.value as AbortController, []);
+        const controller = step.value as AbortController;
+        try {
+          if (abortControllerAbort) reflectApply(abortControllerAbort, controller, []);
+        } catch {
+          /* continue cancelling remaining jobs */
+        }
+        reflectApply(setDelete, jobs, [controller]);
       }
     },
   });

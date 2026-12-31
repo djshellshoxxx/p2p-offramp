@@ -4,7 +4,6 @@
  */
 import { encodePrivateAgreement, encodeCapabilities, sha256Hex, createCoreError, createOperationId, normalizeError,
   type PrivateAgreementV1, type CapabilityV1, type CoreResult, type CoreErrorCode } from '../../domain/index.ts';
-import { CoreSchemaError } from '../../schemas/index.ts';
 import { snapshotEvmDomain, snapshotEvmTerms, evmTermsHash, verifyEoaAcceptance } from './evm-terms.ts';
 
 const reflectApply = Reflect.apply;
@@ -19,7 +18,12 @@ const objectPrototype = Object.prototype;
 const arrayIsArray = Array.isArray;
 const arrayPrototype = Array.prototype;
 const NativeArray = Array;
+const NativeNumber = Number;
 const NativeUint8Array = Uint8Array;
+const NativeWeakMap = WeakMap;
+const numberIsSafeInteger = NativeNumber.isSafeInteger;
+const weakMapGet = NativeWeakMap.prototype.get;
+const weakMapSet = NativeWeakMap.prototype.set;
 const arrayBufferIsView = ArrayBuffer.isView;
 const arrayBufferByteLengthGet = objectGetOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')!.get!;
 const arrayBufferDetachedGet = objectGetOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get;
@@ -86,29 +90,48 @@ function dataDescriptor(value: unknown, writable: boolean, enumerable: boolean, 
   return desc;
 }
 
+const agreementErrors = new NativeWeakMap<object, CoreErrorCode>();
+class AgreementSchemaError extends Error {
+  declare readonly code: CoreErrorCode;
+  constructor(code: CoreErrorCode = 'INVALID_INPUT') {
+    super('Invalid agreement bundle.');
+    objectDefineProperty(this, 'name', dataDescriptor('AgreementSchemaError', true, false, true));
+    objectDefineProperty(this, 'code', dataDescriptor(code, false, true, false));
+    reflectApply(weakMapSet, agreementErrors, [this, code]);
+  }
+}
+function lookupAgreementError(error: unknown): CoreErrorCode | undefined {
+  return typeof error === 'object' && error !== null ? reflectApply(weakMapGet, agreementErrors, [error]) : undefined;
+}
+
 function keyInList(key: string, keys: readonly string[]): boolean {
   for (let i = 0; i < keys.length; i++) if (keys[i] === key) return true;
   return false;
 }
 
 function exactData(input: unknown, keys: readonly string[]): Record<string, unknown> {
-  if (typeof input !== 'object' || input === null || arrayIsArray(input)) throw new CoreSchemaError();
-  const proto: unknown = objectGetPrototypeOf(input);
-  if (proto !== objectPrototype && proto !== null) throw new CoreSchemaError();
-  const own = reflectOwnKeys(input);
-  if (own.length !== keys.length) throw new CoreSchemaError();
-  for (let i = 0; i < own.length; i++) {
-    const k = own[i];
-    if (typeof k !== 'string' || !keyInList(k, keys)) throw new CoreSchemaError();
+  try {
+    if (typeof input !== 'object' || input === null || arrayIsArray(input)) throw new AgreementSchemaError('INVALID_INPUT');
+    const proto: unknown = objectGetPrototypeOf(input);
+    if (proto !== objectPrototype && proto !== null) throw new AgreementSchemaError('INVALID_INPUT');
+    const own = reflectOwnKeys(input);
+    if (own.length !== keys.length) throw new AgreementSchemaError('INVALID_INPUT');
+    for (let i = 0; i < own.length; i++) {
+      const k = own[i];
+      if (typeof k !== 'string' || !keyInList(k, keys)) throw new AgreementSchemaError('INVALID_INPUT');
+    }
+    const out = objectCreate(null) as Record<string, unknown>;
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      const desc = objectGetOwnPropertyDescriptor(input, k);
+      if (!desc || !objectHasOwn(desc, 'value') || desc.enumerable !== true) throw new AgreementSchemaError('INVALID_INPUT');
+      out[k] = desc.value;
+    }
+    return out;
+  } catch (error) {
+    if (lookupAgreementError(error) !== undefined) throw error;
+    throw new AgreementSchemaError('INVALID_INPUT');
   }
-  const out = objectCreate(null) as Record<string, unknown>;
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i]!;
-    const desc = objectGetOwnPropertyDescriptor(input, k);
-    if (!desc || !objectHasOwn(desc, 'value') || desc.enumerable !== true) throw new CoreSchemaError();
-    out[k] = desc.value;
-  }
-  return out;
 }
 
 function isLowerHexChars(value: string, start: number, end: number): boolean {
@@ -131,53 +154,63 @@ function isEvmAddress(input: unknown): input is string {
 }
 
 function copyStrictSignature65(input: unknown): Uint8Array<ArrayBuffer> {
-  if (!arrayBufferIsView(input)) throw new CoreSchemaError();
+  if (!arrayBufferIsView(input)) throw new AgreementSchemaError('INVALID_INPUT');
   try {
-    if (reflectApply(typedArrayTagGet, input, []) !== 'Uint8Array') throw new CoreSchemaError();
+    if (reflectApply(typedArrayTagGet, input, []) !== 'Uint8Array') throw new AgreementSchemaError('INVALID_INPUT');
     const typed = input as Uint8Array;
     const buffer = reflectApply(typedArrayBufferGet, typed, []);
     // ArrayBuffer.prototype.byteLength throws on SharedArrayBuffer.
     reflectApply(arrayBufferByteLengthGet, buffer, []);
-    if (arrayBufferDetachedGet && reflectApply(arrayBufferDetachedGet, buffer, []) === true) throw new CoreSchemaError();
+    if (arrayBufferDetachedGet && reflectApply(arrayBufferDetachedGet, buffer, []) === true) throw new AgreementSchemaError('INVALID_INPUT');
     reflectApply(typedArrayAt, typed, [0]);
     const byteOffset = reflectApply(typedArrayByteOffsetGet, typed, []);
     const byteLength = reflectApply(typedArrayByteLengthGet, typed, []);
-    if (byteLength !== 65) throw new CoreSchemaError();
+    if (byteLength !== 65) throw new AgreementSchemaError('INVALID_INPUT');
     const view = new NativeUint8Array(buffer as ArrayBuffer, byteOffset, 65);
     const copy = new NativeUint8Array(65);
     reflectApply(typedArraySet, copy, [view, 0]);
     return copy;
   } catch {
-    throw new CoreSchemaError();
+    throw new AgreementSchemaError('INVALID_INPUT');
   }
 }
 
 function snapshotAcceptances(input: unknown, pushOwned: (bytes: Uint8Array<ArrayBuffer>) => void): readonly Acceptance[] {
-  if (typeof input !== 'object' || input === null || !arrayIsArray(input) || objectGetPrototypeOf(input) !== arrayPrototype) throw new CoreSchemaError();
-  const lenDesc = objectGetOwnPropertyDescriptor(input, 'length');
-  const length: unknown = lenDesc && objectHasOwn(lenDesc, 'value') ? lenDesc.value : undefined;
-  if (typeof length !== 'number' || length > 2) throw new CoreSchemaError('LIMIT_EXCEEDED');
-  if (length !== 2 || reflectOwnKeys(input).length !== 3) throw new CoreSchemaError();
-  const result = new NativeArray<Acceptance>(2);
-  let firstRole: 'seller' | 'buyer' | undefined;
-  for (let index = 0; index < 2; index++) {
-    const key = index === 0 ? '0' : '1';
-    const descriptor = objectGetOwnPropertyDescriptor(input, key);
-    if (!descriptor || !objectHasOwn(descriptor, 'value') || descriptor.enumerable !== true) throw new CoreSchemaError();
-    const raw = exactData(descriptor.value, ACCEPTANCE_FIELDS);
-    if (
-      !isLowerHex64(raw.termsHash) ||
-      (raw.role !== 'seller' && raw.role !== 'buyer') ||
-      !isEvmAddress(raw.walletAccount)
-    ) throw new CoreSchemaError();
-    const signature = copyStrictSignature65(raw.signature);
-    pushOwned(signature);
-    if (firstRole !== undefined && firstRole === raw.role) throw new CoreSchemaError();
-    firstRole = raw.role;
-    const item = objectFreeze({ termsHash: raw.termsHash, role: raw.role, walletAccount: raw.walletAccount, signature });
-    objectDefineProperty(result, index, dataDescriptor(item, true, true, true));
+  try {
+    if (typeof input !== 'object' || input === null || !arrayIsArray(input) || objectGetPrototypeOf(input) !== arrayPrototype) {
+      throw new AgreementSchemaError('INVALID_INPUT');
+    }
+    const lenDesc = objectGetOwnPropertyDescriptor(input, 'length');
+    const length: unknown = lenDesc && objectHasOwn(lenDesc, 'value') ? lenDesc.value : undefined;
+    if (typeof length !== 'number' || !numberIsSafeInteger(length) || length < 0) throw new AgreementSchemaError('INVALID_INPUT');
+    if (length > 2) throw new AgreementSchemaError('LIMIT_EXCEEDED');
+    if (length !== 2 || reflectOwnKeys(input).length !== 3) throw new AgreementSchemaError('INVALID_INPUT');
+    const result = new NativeArray<Acceptance>(2);
+    let firstRole: 'seller' | 'buyer' | undefined;
+    for (let index = 0; index < 2; index++) {
+      const key = index === 0 ? '0' : '1';
+      const descriptor = objectGetOwnPropertyDescriptor(input, key);
+      if (!descriptor || !objectHasOwn(descriptor, 'value') || descriptor.enumerable !== true) {
+        throw new AgreementSchemaError('INVALID_INPUT');
+      }
+      const raw = exactData(descriptor.value, ACCEPTANCE_FIELDS);
+      if (
+        !isLowerHex64(raw.termsHash) ||
+        (raw.role !== 'seller' && raw.role !== 'buyer') ||
+        !isEvmAddress(raw.walletAccount)
+      ) throw new AgreementSchemaError('INVALID_INPUT');
+      const signature = copyStrictSignature65(raw.signature);
+      pushOwned(signature);
+      if (firstRole !== undefined && firstRole === raw.role) throw new AgreementSchemaError('INVALID_INPUT');
+      firstRole = raw.role;
+      const item = objectFreeze({ termsHash: raw.termsHash, role: raw.role, walletAccount: raw.walletAccount, signature });
+      objectDefineProperty(result, index, dataDescriptor(item, true, true, true));
+    }
+    return objectFreeze(result);
+  } catch (error) {
+    if (lookupAgreementError(error) !== undefined) throw error;
+    throw new AgreementSchemaError('INVALID_INPUT');
   }
-  return objectFreeze(result);
 }
 
 function parseContext(context: unknown): {
@@ -234,8 +267,11 @@ export async function verifyEvmAgreementBundle(input: unknown, context: EvmAgree
     objectDefineProperty(owned, ownedCount++, dataDescriptor(bytes, true, true, true));
   };
   const failure = (code: CoreErrorCode): CoreResult<never> => ({ ok: false, error: createCoreError(code, { operationId, readOnly: true }) });
+  const safeZero = (bytes: Uint8Array<ArrayBuffer>): void => {
+    try { reflectApply(typedArrayFill, bytes, [0]); } catch { /* detached buffer */ }
+  };
   const wipe = (): void => {
-    for (let i = 0; i < ownedCount; i++) reflectApply(typedArrayFill, owned[i]!, [0]);
+    for (let i = 0; i < ownedCount; i++) safeZero(owned[i]!);
   };
   let signal: AbortSignal | undefined;
   let isCurrent: (() => boolean) | undefined;
@@ -281,7 +317,7 @@ export async function verifyEvmAgreementBundle(input: unknown, context: EvmAgree
     }
     if (!current()) return failure('CANCELLED');
     const privateHash = await sha256Hex(privateBytes, digest);
-    reflectApply(typedArrayFill, privateBytes, [0]);
+    safeZero(privateBytes);
     if (!current()) return failure('CANCELLED');
     if (privateHash !== terms.privateAgreementHash) return failure('INTEGRITY_FAILURE');
     const capabilitiesHash = await sha256Hex(capabilityBytes, digest);
@@ -297,7 +333,10 @@ export async function verifyEvmAgreementBundle(input: unknown, context: EvmAgree
       }),
     };
   } catch (error) {
-    return !current() ? failure('CANCELLED') : { ok: false, error: normalizeError(error, { operationId, phase: 'read' }) };
+    if (!current()) return failure('CANCELLED');
+    const known = lookupAgreementError(error);
+    if (known !== undefined) return failure(known);
+    return { ok: false, error: normalizeError(error, { operationId, phase: 'read' }) };
   } finally {
     if (attachedAbort && signal) {
       try { reflectApply(eventTargetRemoveEventListener!, signal, ['abort', wipe]); } catch { /* ignore */ }

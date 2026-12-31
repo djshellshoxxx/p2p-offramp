@@ -231,10 +231,10 @@ test('evm-peer-envelope.ts resists Object.prototype.revision and RegExp.prototyp
     const buyerRes = verifyCandidatePeerEnvelope(registry, buyerF.domain, buyerF.terms, buyerF.context, buyerF.text);
     assert.equal(buyerRes?.candidateOnly, true);
 
-    // Phase B: RegExp.prototype.test = () => true must NOT bypass EOA signature length or nowSeconds validation
+    // Phase B: RegExp.prototype.test = () => true must NOT bypass EOA signature length or leading-zero in-window nowSeconds validation
     RegExp.prototype.test = () => true;
     assert.equal(parseCandidatePeerEnvelope(badSigText), null);
-    const badNowRes = verifyCandidatePeerEnvelope(registry, sellerF.domain, sellerF.terms, { ...sellerF.context, nowSeconds: '01' }, sellerF.text);
+    const badNowRes = verifyCandidatePeerEnvelope(registry, sellerF.domain, sellerF.terms, { ...sellerF.context, nowSeconds: '01699990000' }, sellerF.text);
     assert.equal(badNowRes, null);
   `);
 });
@@ -336,6 +336,8 @@ test('evm-peer-verifier.ts resists WeakSet forge, EIP-7702/0xef/ERC-6492 string 
     const erc6492Wrapped = new Uint8Array(65 + 32);
     erc6492Wrapped.set(fromHex(vector.bindingSignature));
     erc6492Wrapped.set(fromHex('6492'.repeat(16)), 65);
+    const erc6492Exact65 = new Uint8Array(65);
+    erc6492Exact65.set(fromHex('6492'.repeat(16)), 33);
 
     const abortedCtrl = new AbortController();
     abortedCtrl.abort();
@@ -383,6 +385,7 @@ test('evm-peer-verifier.ts resists WeakSet forge, EIP-7702/0xef/ERC-6492 string 
     const delegatedInput = makeEoa();
     const reservedInput = makeEoa();
     const erc6492Input = { ...makeEoa(), bindingSignature: erc6492Wrapped };
+    const erc6492Exact65Input = { ...makeEoa(), bindingSignature: erc6492Exact65 };
     const contractOkInput = { ...makeEoa(), terms: cTerms, binding: cBinding, termsSignature: cTermsSig, bindingSignature: cBindingSig };
     const contractUnauthInput = { ...makeEoa(), terms: cTerms, binding: cBinding, termsSignature: cTermsSig, bindingSignature: cBindingSig };
     const badQtyInput = makeEoa();
@@ -444,12 +447,16 @@ test('evm-peer-verifier.ts resists WeakSet forge, EIP-7702/0xef/ERC-6492 string 
     assert.equal(resvRes.code, 'UNSUPPORTED');
     assert.equal(resvRes.reason, 'reserved-code-prefix');
 
-    // 7. ERC-6492 wrapped signature on empty code MUST fail UNSUPPORTED despite String.prototype.endsWith = () => false
+    // 7. ERC-6492 wrapped AND exact 65-byte ERC-6492-suffixed signature on empty code MUST fail UNSUPPORTED despite String.prototype.endsWith = () => false
     state.walletCode = '0x';
     const cfRes = await verifier.verify(erc6492Input);
     assert.equal(cfRes.ok, false);
     assert.equal(cfRes.code, 'UNSUPPORTED');
     assert.equal(cfRes.reason, 'counterfactual-or-undeployed');
+    const cf65Res = await verifier.verify(erc6492Exact65Input);
+    assert.equal(cf65Res.ok, false);
+    assert.equal(cf65Res.code, 'UNSUPPORTED');
+    assert.equal(cf65Res.reason, 'counterfactual-or-undeployed');
 
     // 8. Phase B: During RPC phase (after sibling snapshot), ALSO poison RegExp.test, Array.from, Array.forEach, BigInt, Uint8Array.fill, Array[Symbol.iterator]
     const origRegExpTest = RegExp.prototype.test;
@@ -521,3 +528,195 @@ test('evm-peer-verifier.ts resists WeakSet forge, EIP-7702/0xef/ERC-6492 string 
     Array.prototype.forEach = origForEach;
   `);
 });
+
+test('audit remediation (HIGH-1): timed-out and aborted hanging RPC verifications free pending job slots and detach AbortSignal listeners', async () => {
+  const { getEventListeners } = await import('node:events');
+  const { registry, raw } = await makeRegistry();
+  let hang = true;
+  const verifier = createPeerAcceptanceVerifier({
+    registry,
+    timeoutMs: 250,
+    request: async ({ method, params = [] }) => {
+      if (hang) return await new Promise(() => {});
+      if (method === 'eth_chainId') return '0x7a69';
+      if (method === 'eth_getBlockByNumber') {
+        return params[0] === '0x0'
+          ? { number: '0x0', hash: raw.networks[0].genesisHash, timestamp: '0x0' }
+          : { number: '0x10', hash: H1, timestamp: '0x' + NOW.toString(16) };
+      }
+      if (method === 'eth_getCode') return params[0] === raw.networks[0].deployments[0].address ? ESCROW_CODE : '0x';
+      return '0x0';
+    },
+  });
+
+  // Trigger 16 timeouts on hanging RPC with shared AbortSignal
+  const sharedCtrl = new AbortController();
+  const timedOut = await Promise.all(Array.from({ length: 16 }, () => verifier.verify(makeEoaInput(), sharedCtrl.signal)));
+  for (const r of timedOut) assert.deepEqual(r, { ok: false, code: 'TIMEOUT' });
+  assert.equal(getEventListeners(sharedCtrl.signal, 'abort').length, 0, 'abort listeners must be detached after timeout');
+
+  // 17th verification against restored healthy RPC MUST succeed (no leaked job slots)
+  hang = false;
+  const healthy = await verifier.verify(makeEoaInput());
+  assert.equal(healthy.ok, true, 'verifier must recover full capacity after 16 hanging timeouts');
+
+  // Also test 16 caller-aborted hanging calls
+  hang = true;
+  const ctrls = Array.from({ length: 16 }, () => new AbortController());
+  const abortedPromises = ctrls.map(c => verifier.verify(makeEoaInput(), c.signal));
+  for (const c of ctrls) c.abort();
+  const abortedResults = await Promise.all(abortedPromises);
+  for (const r of abortedResults) assert.deepEqual(r, { ok: false, code: 'CANCELLED' });
+  hang = false;
+  const healthyAfterAbort = await verifier.verify(makeEoaInput());
+  assert.equal(healthyAfterAbort.ok, true, 'verifier must recover full capacity after 16 hanging aborts');
+  verifier.dispose();
+});
+
+test('audit remediation (HIGH-2, LOW-2): evm-agreement.ts blocks forged Proxy error codes, maps revoked proxies and non-numeric length to INVALID_INPUT, and survives detached buffer in custom sha256', async () => {
+  const base = await agreementFixture();
+
+  const forgedInput = new Proxy({}, { getPrototypeOf() { throw { code: 'BROADCAST_UNKNOWN' }; } });
+  const r1 = await verifyEvmAgreementBundle(forgedInput, { isCurrent: () => true });
+  assert.equal(r1.ok, false);
+  assert.equal(r1.error.code, 'INVALID_INPUT');
+
+  const forgedAccBundle = structuredClone(base);
+  forgedAccBundle.acceptances = new Proxy(forgedAccBundle.acceptances, { ownKeys() { throw { code: 'BROADCAST_UNKNOWN' }; } });
+  const r2 = await verifyEvmAgreementBundle(forgedAccBundle, { isCurrent: () => true });
+  assert.equal(r2.ok, false);
+  assert.equal(r2.error.code, 'INVALID_INPUT');
+
+  const revokedInput = Proxy.revocable({}, {});
+  revokedInput.revoke();
+  const r3 = await verifyEvmAgreementBundle(revokedInput.proxy, { isCurrent: () => true });
+  assert.equal(r3.ok, false);
+  assert.equal(r3.error.code, 'INVALID_INPUT');
+
+  const revokedAcc = Proxy.revocable([], {});
+  revokedAcc.revoke();
+  const revokedAccBundle = structuredClone(base);
+  revokedAccBundle.acceptances = revokedAcc.proxy;
+  const r4 = await verifyEvmAgreementBundle(revokedAccBundle, { isCurrent: () => true });
+  assert.equal(r4.ok, false);
+  assert.equal(r4.error.code, 'INVALID_INPUT');
+
+  // Non-number length descriptor on a Proxy array must map to INVALID_INPUT (not LIMIT_EXCEEDED)
+  const nonNumLenBundle = structuredClone(base);
+  nonNumLenBundle.acceptances = new Proxy(nonNumLenBundle.acceptances, {
+    getOwnPropertyDescriptor(target, prop) {
+      if (prop === 'length') return { value: '2', writable: true, enumerable: false, configurable: false };
+      return Reflect.getOwnPropertyDescriptor(target, prop);
+    },
+  });
+  const r5 = await verifyEvmAgreementBundle(nonNumLenBundle, { isCurrent: () => true });
+  assert.equal(r5.ok, false);
+  assert.equal(r5.error.code, 'INVALID_INPUT');
+
+  // LOW-2: custom sha256 transferring/detaching privateBytes.buffer must not reject or skip wiping later buffers
+  const seen = [];
+  const detachRes = await verifyEvmAgreementBundle(structuredClone(base), {
+    isCurrent: () => true,
+    sha256: async bytes => {
+      seen.push(bytes);
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      if (seen.length === 1) structuredClone(bytes.buffer, { transfer: [bytes.buffer] });
+      return digest;
+    },
+  });
+  assert.equal(detachRes.ok, true);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].every(b => b === 0), true, 'capabilityBytes must still be wiped after privateBytes buffer was detached');
+});
+
+test('audit remediation (MEDIUM-1, MEDIUM-2): evm-agreement resists read-only Error.name / Object.prototype.code setter and evm-peer-verifier survives throwing setTimeout/clearTimeout/dispose', () => {
+  runSubprocess(`
+    import assert from 'node:assert/strict';
+    import { readFile } from 'node:fs/promises';
+    import { createHash } from 'node:crypto';
+    import { getEventListeners } from 'node:events';
+    import { RegistryService } from ${JSON.stringify(DOMAIN_INDEX_URL)};
+    import { keccak256 } from ${JSON.stringify(TERMS_URL)};
+    import { verifyEvmAgreementBundle } from ${JSON.stringify(AGREEMENT_URL)};
+    import { fixture } from ${JSON.stringify(AGREEMENT_FIXTURE_URL)};
+    import { createPeerAcceptanceVerifier } from ${JSON.stringify(VERIFIER_URL)};
+
+    // MEDIUM-1: evm-agreement under frozen Error.prototype.name and throwing Object.prototype.code setter
+    const base = await fixture();
+    const len3 = structuredClone(base);
+    len3.acceptances.push(structuredClone(len3.acceptances[0]));
+
+    // Setup verifier before tampering
+    const scenario = JSON.parse(await readFile(new URL(${JSON.stringify(SCENARIO_URL)}), 'utf8'));
+    const registryJSON = JSON.parse(await readFile(new URL(${JSON.stringify(REGISTRY_URL)}), 'utf8'));
+    const vectors = JSON.parse(await readFile(new URL(${JSON.stringify(VECTORS_URL)}), 'utf8'));
+    const NOW = 1_699_990_000;
+    const ESCROW_CODE = '0x6000';
+    const H1 = '0x' + '12'.repeat(32);
+    const hexOf = b => Buffer.from(b).toString('hex');
+    const fromHex = v => new Uint8Array(Buffer.from(v.replace(/^0x/, ''), 'hex'));
+    const rawReg = structuredClone(registryJSON);
+    rawReg.networks[0].deployments[0].runtime.keccak256 = hexOf(keccak256(fromHex(ESCROW_CODE)));
+    const encoded = new TextEncoder().encode(JSON.stringify(rawReg));
+    const registry = new RegistryService();
+    assert.equal((await registry.load(encoded, createHash('sha256').update(encoded).digest('hex'))).ok, true);
+    const vector = vectors.vectors.find(row => row.role === 'seller' && row.assetKind === 'native');
+    const makeEoa = () => ({
+      terms: { ...scenario.sets.native.terms }, role: 'seller',
+      signerMessagingKey: vector.binding.ownMessagingKey, counterpartyMessagingKey: vector.binding.counterpartyMessagingKey,
+      nowSeconds: String(NOW), envelopeExpiresAtSeconds: String(NOW + 6000),
+      binding: { ...vector.binding }, termsSignature: fromHex(vector.termsSignature), bindingSignature: fromHex(vector.bindingSignature),
+    });
+
+    const origErrNameDesc = Object.getOwnPropertyDescriptor(Error.prototype, 'name');
+    Object.defineProperty(Error.prototype, 'name', { value: 'FrozenError', writable: false, configurable: true });
+    Object.defineProperty(Object.prototype, 'code', { get() { return 'FORGED'; }, set() { throw new Error('code setter'); }, configurable: true });
+
+    const rLen3 = await verifyEvmAgreementBundle(len3, { isCurrent: () => true });
+    const rBad = await verifyEvmAgreementBundle({ extra: 1 }, { isCurrent: () => true });
+    delete Object.prototype.code;
+    Object.defineProperty(Error.prototype, 'name', origErrNameDesc);
+    assert.equal(rLen3.ok, false);
+    assert.equal(rLen3.error.code, 'LIMIT_EXCEEDED');
+    assert.equal(rBad.ok, false);
+    assert.equal(rBad.error.code, 'INVALID_INPUT');
+
+    // MEDIUM-2: throwing setTimeout and clearTimeout must never reject, hang, or leak listeners/slots
+    let unhandled = 0;
+    process.on('unhandledRejection', () => { unhandled++; });
+
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const v = createPeerAcceptanceVerifier({
+      registry,
+      timeoutMs: 250,
+      request: async ({ method, params = [] }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getBlockByNumber') {
+          return params[0] === '0x0'
+            ? { number: '0x0', hash: rawReg.networks[0].genesisHash, timestamp: '0x0' }
+            : { number: '0x10', hash: H1, timestamp: '0x' + NOW.toString(16) };
+        }
+        if (method === 'eth_getCode') return params[0] === rawReg.networks[0].deployments[0].address ? ESCROW_CODE : '0x';
+        return '0x0';
+      },
+    });
+    const ctrl = new AbortController();
+    globalThis.setTimeout = () => { throw new Error('no timer'); };
+    const noTimerRes = await v.verify(makeEoa(), ctrl.signal);
+    globalThis.setTimeout = origSetTimeout;
+    assert.deepEqual(noTimerRes, { ok: false, code: 'UNAVAILABLE' });
+    assert.equal(getEventListeners(ctrl.signal, 'abort').length, 0);
+
+    globalThis.clearTimeout = () => { throw new Error('bad clearTimeout'); };
+    const badClearRes = await v.verify(makeEoa());
+    globalThis.clearTimeout = origClearTimeout;
+    assert.equal(badClearRes.ok, true);
+    // Let the uncancelled 250ms timer fire to confirm no unhandled rejection or crash occurs
+    await new Promise(r => origSetTimeout(r, 300));
+    assert.equal(unhandled, 0, 'must emit zero unhandled rejections');
+    v.dispose();
+  `);
+});
+
+
