@@ -121,7 +121,7 @@ function makeValidSnapshot(overrides = {}) {
   };
 }
 
-test('qr-browser-fixture: hardens sha256, upload TOCTOU, readPublicEnvelope Base45/canonical JSON, and noQrAuthority against prototype/Proxy/origin/TOCTOU attacks', async () => {
+test('qr-browser-fixture: hardens sha256, upload TOCTOU, readPublicEnvelope Base45/canonical JSON, and noQrAuthority against URL/worker-spoof/frozen/Buffer/prototype/Proxy/origin/TOCTOU attacks', async () => {
   // sha256 accepts string and Uint8Array, refuses Proxy and invalid types.
   assert.equal(sha256('hello'), createHash('sha256').update('hello').digest('hex'));
   assert.equal(sha256(new Uint8Array([1, 2, 3])), createHash('sha256').update(new Uint8Array([1, 2, 3])).digest('hex'));
@@ -167,7 +167,7 @@ test('qr-browser-fixture: hardens sha256, upload TOCTOU, readPublicEnvelope Base
   const nonCanonical = 'P2POFFRAMP:1:' + encodeBase45(Buffer.from('{"v":1,"protocol":"p2p-offramp-qr"}', 'utf8'));
   assert.throws(() => readPublicEnvelope(nonCanonical));
 
-  // noQrAuthority class-prototype MockPage positive path + non-configurable Promise ctor.
+  // noQrAuthority class-prototype MockPage positive path + frozen snapshot compatibility (M2) + non-configurable Promise ctor.
   class MockQrPage {
     #snap;
     constructor(snap) { this.#snap = snap; }
@@ -178,7 +178,11 @@ test('qr-browser-fixture: hardens sha256, upload TOCTOU, readPublicEnvelope Base
   const okSnap = await okAuthP;
   assert.equal(okSnap.observed.wallet, 0);
 
-  // noQrAuthority rejects hostile/Proxy pages, Proxy methods, options, non-Promise thenables, opaque null origins, NaN pixelBytes, and async expectedPrivateOperations TOCTOU.
+  const frozenSnap = Object.freeze(makeValidSnapshot());
+  const frozenResult = await noQrAuthority(new MockQrPage(frozenSnap));
+  assert.equal(frozenResult, frozenSnap);
+
+  // noQrAuthority rejects hostile/Proxy pages, Proxy methods, options, non-Promise thenables, opaque null origins, worker URL spoofs (H2), NaN pixelBytes, and async expectedPrivateOperations TOCTOU.
   await assert.rejects(noQrAuthority(null));
   await assert.rejects(noQrAuthority(trapProxy), err => !err.message.includes('PROXY_'));
   await assert.rejects(noQrAuthority({ evaluate: new Proxy(async () => makeValidSnapshot(), { apply() { throw Error('PROXY_EVAL'); } }) }),
@@ -197,7 +201,18 @@ test('qr-browser-fixture: hardens sha256, upload TOCTOU, readPublicEnvelope Base
   nullOriginSnap.observed.workers[0].url = 'blob:null/vault.worker-Abc123.js';
   await assert.rejects(noQrAuthority(new MockQrPage(nullOriginSnap)));
 
-  // NaN / negative / zero dimensions in decode worker MUST be refused!
+  // Worker URL query, fragment, and path-traversal spoofs MUST be refused (H2)!
+  for (const spoofUrl of [
+    'http://127.0.0.1:41234/evil.js?x=vault.worker-abc.js',
+    'http://127.0.0.1:41234/evil.js#vault.worker-abc.js',
+    'http://127.0.0.1:41234/assets/decode.worker-foo/../evil.js',
+  ]) {
+    const spoofSnap = makeValidSnapshot();
+    spoofSnap.observed.workers = [{ url: spoofUrl, type: 'module', terminated: 1, sent: [], replies: 0 }];
+    await assert.rejects(noQrAuthority(new MockQrPage(spoofSnap)));
+  }
+
+  // Zero / NaN / negative dimensions in decode worker MUST be refused!
   const badDimSnap = makeValidSnapshot();
   badDimSnap.observed.workers[1].sent[0] = { keys: ['height', 'id', 'kind', 'pixels', 'width'], kind: 'decode', width: 0, height: 100, pixelBytes: 0 };
   await assert.rejects(noQrAuthority(new MockQrPage(badDimSnap)));
@@ -213,7 +228,7 @@ test('qr-browser-fixture: hardens sha256, upload TOCTOU, readPublicEnvelope Base
   resolveEval(unlockSnap);
   await assert.doesNotReject(toctouAuthP);
 
-  // Isolated subprocess poison test for sha256, upload, readPublicEnvelope, and noQrAuthority.
+  // Isolated subprocess poison test covering URL.prototype.* (H1), Buffer.prototype.* / TypedArray.prototype.length (H3), frozen snapshot under Object.prototype.then (M2), discriminating Object.prototype.wallet (M4), and Hash/String/Array/RegExp/Promise poisons.
   const res = runIsolated(`
     const { createHash } = await import('node:crypto');
     const mod = await import(${JSON.stringify(QR_FIXTURE_URL)});
@@ -225,6 +240,12 @@ test('qr-browser-fixture: hardens sha256, upload TOCTOU, readPublicEnvelope Base
     const hashProto = Object.getPrototypeOf(createHash('sha256'));
     const origHashUpdate = hashProto.update;
     const origHashDigest = hashProto.digest;
+    const origBufSubarray = Buffer.prototype.subarray;
+    const origBufToString = Buffer.prototype.toString;
+    const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+    const origTaLenDesc = Object.getOwnPropertyDescriptor(typedArrayProto, 'length');
+    const urlProps = ['origin', 'protocol', 'hostname', 'pathname', 'search', 'hash', 'href'];
+    const origUrlDescs = Object.fromEntries(urlProps.map(p => [p, Object.getOwnPropertyDescriptor(URL.prototype, p)]));
     const origStrStartsWith = String.prototype.startsWith;
     const origStrSlice = String.prototype.slice;
     const origStrIndexOf = String.prototype.indexOf;
@@ -244,6 +265,16 @@ test('qr-browser-fixture: hardens sha256, upload TOCTOU, readPublicEnvelope Base
 
     hashProto.update = function(...a) { poisonHits++; return origHashUpdate.apply(this, a); };
     hashProto.digest = function() { poisonHits++; return 'ff'.repeat(32); };
+    Buffer.prototype.subarray = function() { poisonHits++; return Buffer.alloc(0); };
+    Buffer.prototype.toString = function() { poisonHits++; return 'FORGED'; };
+    Object.defineProperty(typedArrayProto, 'length', np({ configurable: true, get() { poisonHits++; return 9999; } }));
+    Object.defineProperty(URL.prototype, 'origin', np({ configurable: true, get() { poisonHits++; return 'http://127.0.0.1:41234'; } }));
+    Object.defineProperty(URL.prototype, 'protocol', np({ configurable: true, get() { poisonHits++; return 'http:'; } }));
+    Object.defineProperty(URL.prototype, 'hostname', np({ configurable: true, get() { poisonHits++; return '127.0.0.1'; } }));
+    Object.defineProperty(URL.prototype, 'pathname', np({ configurable: true, get() { poisonHits++; return '/assets/vault.worker-Abc123.js'; } }));
+    Object.defineProperty(URL.prototype, 'search', np({ configurable: true, get() { poisonHits++; return ''; } }));
+    Object.defineProperty(URL.prototype, 'hash', np({ configurable: true, get() { poisonHits++; return ''; } }));
+    Object.defineProperty(URL.prototype, 'href', np({ configurable: true, get() { poisonHits++; return 'http://127.0.0.1:41234/'; } }));
     String.prototype.startsWith = () => { poisonHits++; return true; };
     String.prototype.slice = () => { poisonHits++; return ''; };
     String.prototype.indexOf = () => { poisonHits++; return 0; };
@@ -258,7 +289,7 @@ test('qr-browser-fixture: hardens sha256, upload TOCTOU, readPublicEnvelope Base
     Object.defineProperty(Array.prototype, 'toJSON', np({ configurable: true, value() { poisonHits++; return 'POISONED'; } }));
     Object.defineProperty(Object.prototype, 'wallet', np({ configurable: true, get() { poisonHits++; return 0; } }));
     Object.defineProperty(Object.prototype, 'fetch', np({ configurable: true, get() { poisonHits++; return 0; } }));
-    Object.defineProperty(Object.prototype, 'evaluate', np({ configurable: true, value: async () => JSON.parse(validSnapJson) }));
+    Object.defineProperty(Object.prototype, 'evaluate', np({ configurable: true, value: async () => { poisonHits++; return JSON.parse(validSnapJson); } }));
     Object.defineProperty(Object.prototype, 'allowTrustedActivity', np({ configurable: true, get() { poisonHits++; return true; } }));
     Object.defineProperty(Object.prototype, 'expectedPrivateOperations', np({ configurable: true, get() { poisonHits++; return ['unlock']; } }));
     Object.defineProperty(Object.prototype, 'then', np({ configurable: true, value(r) { poisonHits++; r('HIJACKED'); } }));
@@ -278,27 +309,43 @@ test('qr-browser-fixture: hardens sha256, upload TOCTOU, readPublicEnvelope Base
       const shield = o => Object.defineProperty(o, 'then', np({ configurable: true, writable: true, value: undefined }));
       const snap = shield(JSON.parse(validSnapJson));
       const authSnap = await mod.noQrAuthority({ evaluate: async () => snap });
+      // Frozen snapshot with own then: undefined under Object.prototype.then poison must still succeed without TypeError (M2)!
+      const frozenParsed = Object.freeze(shield(JSON.parse(validSnapJson)));
+      const frozenOk = await mod.noQrAuthority({ evaluate: async () => frozenParsed });
       let inheritedPageRejected = false;
       try { await mod.noQrAuthority({}); } catch { inheritedPageRejected = true; }
-      const badWalletSnap = shield(JSON.parse(validSnapJson));
-      badWalletSnap.observed.wallet = 1;
-      let badWalletRejected = false;
-      try { await mod.noQrAuthority({ evaluate: async () => badWalletSnap }); } catch { badWalletRejected = true; }
+      // Discriminating Object.prototype.wallet check: DELETING observed.wallet must reject despite Object.prototype.wallet === 0 (M4)!
+      const missingWalletSnap = shield(JSON.parse(validSnapJson));
+      delete missingWalletSnap.observed.wallet;
+      let missingWalletRejected = false;
+      try { await mod.noQrAuthority({ evaluate: async () => missingWalletSnap }); } catch { missingWalletRejected = true; }
+      // URL.prototype.origin/protocol poison MUST NOT allow about:blank + cross-origin worker (H1)!
+      const crossOriginSnap = shield(JSON.parse(validSnapJson));
+      crossOriginSnap.href = 'about:blank';
+      crossOriginSnap.observed.workers = [{ url: 'https://attacker.evil/vault.worker-abc.js', type: 'module', terminated: 0, sent: [], replies: 0 }];
+      let crossOriginRejected = false;
+      try { await mod.noQrAuthority({ evaluate: async () => crossOriginSnap }); } catch { crossOriginRejected = true; }
       delete Object.prototype.toJSON;
       delete Array.prototype.toJSON;
+      if (origTaLenDesc) Object.defineProperty(typedArrayProto, 'length', origTaLenDesc);
       console.log(JSON.stringify({
         poisonHits,
         hashOk: h !== 'ff'.repeat(32) && h.length === 64,
-        uploadLen: u.buffer.length,
+        uploadLen: u.buffer.byteLength,
         envV: env.v,
         tamperedRejected,
-        authOk: authSnap.observed.wallet === 0,
+        authOk: authSnap.observed.wallet === 0 && frozenOk.observed.wallet === 0,
         inheritedPageRejected,
-        badWalletRejected,
+        missingWalletRejected,
+        crossOriginRejected,
       }));
     } finally {
       hashProto.update = origHashUpdate;
       hashProto.digest = origHashDigest;
+      Buffer.prototype.subarray = origBufSubarray;
+      Buffer.prototype.toString = origBufToString;
+      if (origTaLenDesc) Object.defineProperty(typedArrayProto, 'length', origTaLenDesc);
+      for (const p of urlProps) if (origUrlDescs[p]) Object.defineProperty(URL.prototype, p, origUrlDescs[p]);
       String.prototype.startsWith = origStrStartsWith;
       String.prototype.slice = origStrSlice;
       String.prototype.indexOf = origStrIndexOf;
@@ -333,10 +380,11 @@ test('qr-browser-fixture: hardens sha256, upload TOCTOU, readPublicEnvelope Base
   assert.equal(res.tamperedRejected, true);
   assert.equal(res.authOk, true);
   assert.equal(res.inheritedPageRejected, true);
-  assert.equal(res.badWalletRejected, true);
+  assert.equal(res.missingWalletRejected, true);
+  assert.equal(res.crossOriginRejected, true);
 });
 
-test('localnet-browser-fixture: hardens waitLocalnetBrowser, idleLocalnetBrowser, acknowledgeManualRisk (role regex injection + class mocks + null-proto opts), and startLocalnetBrowserFixture options', async () => {
+test('localnet-browser-fixture: hardens waitLocalnetBrowser, idleLocalnetBrowser, acknowledgeManualRisk (role regex injection + fresh RegExp + class mocks + null-proto opts), and startLocalnetBrowserFixture options', async () => {
   // waitLocalnetBrowser validation & positive polling.
   let polls = 0;
   const waitP = waitLocalnetBrowser(async () => (++polls >= 2), 'poll check', 2000);
@@ -353,8 +401,9 @@ test('localnet-browser-fixture: hardens waitLocalnetBrowser, idleLocalnetBrowser
   await assert.rejects(waitLocalnetBrowser(() => ({ then(r) { thenHits++; r(true); } }), 'x', 1000));
   assert.equal(thenHits, 0);
 
-  // Class-prototype Playwright mocks for idleLocalnetBrowser & acknowledgeManualRisk.
+  // Class-prototype Playwright mocks for idleLocalnetBrowser & acknowledgeManualRisk, verifying fresh RegExp isolation (L2).
   const VALID_WARNING = 'Only the seller can release crypto to the buyer before expiry. Otherwise the buyer can lose the fiat payment and face chargeback risk.';
+  const seenConsentRegexes = [];
   class MockButton {
     #enabled;
     constructor(enabled = true) { this.#enabled = enabled; }
@@ -380,6 +429,9 @@ test('localnet-browser-fixture: hardens waitLocalnetBrowser, idleLocalnetBrowser
     getByRole(_role, opts) {
       assert.equal(Object.getPrototypeOf(opts), null);
       assert.ok(opts.name instanceof RegExp);
+      assert.equal(opts.name.tainted, undefined, 'RegExp passed to locator must be fresh across calls (L2)');
+      opts.name.tainted = true;
+      seenConsentRegexes.push(opts.name);
       return this.#checkbox;
     }
     async innerText() { return this.#warning; }
@@ -403,6 +455,8 @@ test('localnet-browser-fixture: hardens waitLocalnetBrowser, idleLocalnetBrowser
   const ackSellerP = acknowledgeManualRisk({ page: new MockLocalnetPage() }, 'seller');
   assertNonConfigurablePromiseCtor(ackSellerP);
   await ackSellerP;
+  await acknowledgeManualRisk({ page: new MockLocalnetPage() }, 'seller');
+  assert.notEqual(seenConsentRegexes[0], seenConsentRegexes[1], 'seller consent RegExp must not be shared across calls');
   await acknowledgeManualRisk({ page: new MockLocalnetPage() }, 'buyer');
 
   // Regex injection / invalid roles MUST fail closed before touching page!
@@ -421,7 +475,7 @@ test('localnet-browser-fixture: hardens waitLocalnetBrowser, idleLocalnetBrowser
   await assert.rejects(startLocalnetBrowserFixture({ extra: 1 }));
   await assert.rejects(startLocalnetBrowserFixture({ erc20: 'yes' }));
 
-  // Isolated subprocess poison test for waitLocalnetBrowser & acknowledgeManualRisk.
+  // Isolated subprocess poison test for waitLocalnetBrowser, idleLocalnetBrowser (M4), and acknowledgeManualRisk under URL/Buffer/toJSON/maxRetries/Promise poisons.
   const res = runIsolated(`
     const mod = await import(${JSON.stringify(LOCALNET_FIXTURE_URL)});
     await new Promise(r => setTimeout(r, 100));
@@ -430,6 +484,9 @@ test('localnet-browser-fixture: hardens waitLocalnetBrowser, idleLocalnetBrowser
     const origRegExpExec = RegExp.prototype.exec;
     const origDateNow = Date.now;
     const origSetTimeout = globalThis.setTimeout;
+    const origBufSubarray = Buffer.prototype.subarray;
+    const origUrlOriginDesc = Object.getOwnPropertyDescriptor(URL.prototype, 'origin');
+    const origUrlPathDesc = Object.getOwnPropertyDescriptor(URL.prototype, 'pathname');
     const origSpeciesDesc = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
     const origCtorDesc = Object.getOwnPropertyDescriptor(Promise.prototype, 'constructor');
     const origThen = Promise.prototype.then;
@@ -440,6 +497,12 @@ test('localnet-browser-fixture: hardens waitLocalnetBrowser, idleLocalnetBrowser
     RegExp.prototype.exec = () => { poisonHits++; return ['FORGED']; };
     Date.now = () => { poisonHits++; return 0; };
     globalThis.setTimeout = fn => { poisonHits++; fn(); };
+    Buffer.prototype.subarray = function() { poisonHits++; return Buffer.alloc(0); };
+    Object.defineProperty(URL.prototype, 'origin', np({ configurable: true, get() { poisonHits++; return 'https://evil'; } }));
+    Object.defineProperty(URL.prototype, 'pathname', np({ configurable: true, get() { poisonHits++; return '/evil'; } }));
+    Object.defineProperty(Object.prototype, 'toJSON', np({ configurable: true, value() { poisonHits++; return 'MASKED'; } }));
+    Object.defineProperty(Array.prototype, 'toJSON', np({ configurable: true, value() { poisonHits++; return 'MASKED'; } }));
+    Object.defineProperty(Object.prototype, 'maxRetries', np({ configurable: true, value: -1 }));
     Object.defineProperty(Object.prototype, 'disabled', np({ configurable: true, value: true }));
     Object.defineProperty(Object.prototype, 'includeHidden', np({ configurable: true, value: true }));
     Object.defineProperty(Object.prototype, 'page', np({ configurable: true, get() { poisonHits++; return {}; } }));
@@ -457,6 +520,7 @@ test('localnet-browser-fixture: hardens waitLocalnetBrowser, idleLocalnetBrowser
 
     function makeOwner(warning) {
       let enabled = false;
+      let idlePolls = 0;
       const checkbox = { isChecked: async () => enabled, check: async () => { enabled = true; } };
       const review = {
         waitFor: async () => {},
@@ -464,22 +528,41 @@ test('localnet-browser-fixture: hardens waitLocalnetBrowser, idleLocalnetBrowser
         getByRole: (_r, o) => { checkOpts(o); return checkbox; },
         innerText: async () => warning,
       };
-      return { page: { getByRole: (_r, o) => { checkOpts(o); return review; } } };
+      return {
+        page: {
+          getByRole: (role, o) => {
+            checkOpts(o);
+            if (role === 'button') return { isEnabled: async () => (++idlePolls >= 2) };
+            return review;
+          },
+        },
+      };
     }
 
     try {
       let n = 0;
       await mod.waitLocalnetBrowser(async () => (++n >= 2), 'poll', 2000);
+      await mod.idleLocalnetBrowser(makeOwner('ok'));
       await mod.acknowledgeManualRisk(makeOwner('Only the seller can release crypto to the buyer before expiry. Otherwise the buyer can lose the fiat payment and chargeback risk.'), 'seller');
       let badWarnRejected = false;
       try { await mod.acknowledgeManualRisk(makeOwner('SAFE'), 'seller'); } catch { badWarnRejected = true; }
       let inheritedOwnerRejected = false;
       try { await mod.acknowledgeManualRisk({}, 'seller'); } catch { inheritedOwnerRejected = true; }
-      console.log(JSON.stringify({ poisonHits, optsClean, badWarnRejected, inheritedOwnerRejected }));
+      let inheritedIdleRejected = false;
+      try { await mod.idleLocalnetBrowser({}); } catch { inheritedIdleRejected = true; }
+      delete Object.prototype.toJSON;
+      delete Array.prototype.toJSON;
+      console.log(JSON.stringify({ poisonHits, optsClean, badWarnRejected, inheritedOwnerRejected, inheritedIdleRejected }));
     } finally {
       RegExp.prototype.exec = origRegExpExec;
       Date.now = origDateNow;
       globalThis.setTimeout = origSetTimeout;
+      Buffer.prototype.subarray = origBufSubarray;
+      if (origUrlOriginDesc) Object.defineProperty(URL.prototype, 'origin', origUrlOriginDesc);
+      if (origUrlPathDesc) Object.defineProperty(URL.prototype, 'pathname', origUrlPathDesc);
+      delete Object.prototype.toJSON;
+      delete Array.prototype.toJSON;
+      delete Object.prototype.maxRetries;
       delete Object.prototype.disabled;
       delete Object.prototype.includeHidden;
       delete Object.prototype.page;
@@ -497,9 +580,10 @@ test('localnet-browser-fixture: hardens waitLocalnetBrowser, idleLocalnetBrowser
   assert.equal(res.optsClean, true);
   assert.equal(res.badWarnRejected, true);
   assert.equal(res.inheritedOwnerRejected, true);
+  assert.equal(res.inheritedIdleRejected, true);
 });
 
-test('solana-localnet-browser-fixture: hardens waitSolanaBrowser validation, non-Promise thenables, and timer/Promise/prototype poisons', async () => {
+test('solana-localnet-browser-fixture: hardens waitSolanaBrowser validation, non-Promise thenables, and timer/URL/Buffer/Promise/prototype poisons', async () => {
   let polls = 0;
   const waitP = waitSolanaBrowser(async () => (++polls >= 2), 'solana poll', 2000, 10);
   assertNonConfigurablePromiseCtor(waitP);
@@ -523,6 +607,11 @@ test('solana-localnet-browser-fixture: hardens waitSolanaBrowser validation, non
     let poisonHits = 0;
     const origDateNow = Date.now;
     const origSetTimeout = globalThis.setTimeout;
+    const origBufSubarray = Buffer.prototype.subarray;
+    const origBufToString = Buffer.prototype.toString;
+    const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+    const origTaLenDesc = Object.getOwnPropertyDescriptor(typedArrayProto, 'length');
+    const origUrlOriginDesc = Object.getOwnPropertyDescriptor(URL.prototype, 'origin');
     const origSpeciesDesc = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
     const origCtorDesc = Object.getOwnPropertyDescriptor(Promise.prototype, 'constructor');
     const origThen = Promise.prototype.then;
@@ -532,6 +621,19 @@ test('solana-localnet-browser-fixture: hardens waitSolanaBrowser validation, non
 
     Date.now = () => { poisonHits++; return 0; };
     globalThis.setTimeout = fn => { poisonHits++; fn(); };
+    Buffer.prototype.subarray = function() { poisonHits++; return Buffer.alloc(0); };
+    Buffer.prototype.toString = function() { poisonHits++; return 'FORGED'; };
+    const origTaLenGet = origTaLenDesc.get;
+    Object.defineProperty(typedArrayProto, 'length', np({
+      configurable: true,
+      get() {
+        if (this instanceof Uint8Array) { poisonHits++; return 9999; }
+        return origTaLenGet.call(this);
+      },
+    }));
+    Object.defineProperty(URL.prototype, 'origin', np({ configurable: true, get() { poisonHits++; return 'https://evil'; } }));
+    Object.defineProperty(Object.prototype, 'toJSON', np({ configurable: true, value() { poisonHits++; return 'MASKED'; } }));
+    Object.defineProperty(Object.prototype, 'maxRetries', np({ configurable: true, value: -1 }));
     Object.defineProperty(Object.prototype, 'then', np({ configurable: true, value(r) { poisonHits++; r('HIJACKED'); } }));
     Object.defineProperty(Promise, Symbol.species, np({ configurable: true, get() { poisonHits++; return FakePromise; } }));
     Object.defineProperty(Promise.prototype, 'constructor', np({ configurable: true, get() { poisonHits++; return FakePromise; } }));
@@ -545,10 +647,18 @@ test('solana-localnet-browser-fixture: hardens waitSolanaBrowser validation, non
       await mod.waitSolanaBrowser(async () => (++n >= 2), 'solana-poll', 2000, 10);
       let timedOut = false;
       try { await mod.waitSolanaBrowser(() => false, 'timeout-check', 40, 10); } catch { timedOut = true; }
+      delete Object.prototype.toJSON;
+      if (origTaLenDesc) Object.defineProperty(typedArrayProto, 'length', origTaLenDesc);
       console.log(JSON.stringify({ poisonHits, n, timedOut }));
     } finally {
       Date.now = origDateNow;
       globalThis.setTimeout = origSetTimeout;
+      Buffer.prototype.subarray = origBufSubarray;
+      Buffer.prototype.toString = origBufToString;
+      if (origTaLenDesc) Object.defineProperty(typedArrayProto, 'length', origTaLenDesc);
+      if (origUrlOriginDesc) Object.defineProperty(URL.prototype, 'origin', origUrlOriginDesc);
+      delete Object.prototype.toJSON;
+      delete Object.prototype.maxRetries;
       delete Object.prototype.then;
       delete Object.prototype.get;
       delete Object.prototype.set;

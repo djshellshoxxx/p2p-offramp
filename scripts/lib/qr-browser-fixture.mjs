@@ -1,7 +1,7 @@
 /** External browser fixture only. The emitted app and both of its module Workers are always real. */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -13,7 +13,6 @@ import { resolveChromiumPath } from './chromium-path.mjs';
 import { buildWeb } from '../../apps/web/scripts/build.mjs';
 
 const NativeAssertionError = assert.AssertionError;
-const NativeError = Error;
 const NativePromise = Promise;
 const NativeURL = URL;
 const NativeUint8Array = Uint8Array;
@@ -44,6 +43,13 @@ const typedArrayBufferGet = Function.prototype.call.bind(objectGetOwnPropertyDes
 const typedArrayByteLengthGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(typedArrayProto, 'byteLength').get);
 const bufferFrom = Buffer.from.bind(Buffer);
 const bufferAlloc = Buffer.alloc.bind(Buffer);
+const bufferSubarray = Function.prototype.call.bind(Buffer.prototype.subarray);
+const urlOriginGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(NativeURL.prototype, 'origin').get);
+const urlProtocolGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(NativeURL.prototype, 'protocol').get);
+const urlHostnameGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(NativeURL.prototype, 'hostname').get);
+const urlPathnameGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(NativeURL.prototype, 'pathname').get);
+const urlSearchGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(NativeURL.prototype, 'search').get);
+const urlHashGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(NativeURL.prototype, 'hash').get);
 const hashProto = objectGetPrototypeOf(createHash('sha256'));
 const hashUpdate = Function.prototype.call.bind(hashProto.update);
 const hashDigest = Function.prototype.call.bind(hashProto.digest);
@@ -65,8 +71,8 @@ const PREFIX = 'P2POFFRAMP:1:';
 const MAX_QR_TEXT_LEN = 3085;
 const HEX32_RE = /^[0-9a-f]{32}$/;
 const ALLOWED_STATIC_EXT_RE = /\.(?:html|js|css|json)$/;
-const DECODE_WORKER_RE = /decode\.worker-/;
-const VAULT_WORKER_RE = /vault\.worker-[A-Za-z0-9_-]+\.js$/;
+const DECODE_WORKER_RE = /(?:^|\/)decode\.worker-[A-Za-z0-9_-]+\.js$/;
+const VAULT_WORKER_RE = /(?:^|\/)vault\.worker-[A-Za-z0-9_-]+\.js$/;
 const BASE45_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:';
 const BASE45_TABLE = new NativeInt8Array(128);
 for (let i = 0; i < 128; i++) BASE45_TABLE[i] = -1;
@@ -120,16 +126,6 @@ function def(target, key, value) {
   objectDefineProperty(target, key, desc);
 }
 
-function shieldNonThenable(obj) {
-  const desc = objectCreate(null);
-  desc.value = undefined;
-  desc.writable = true;
-  desc.enumerable = false;
-  desc.configurable = true;
-  objectDefineProperty(obj, 'then', desc);
-  return obj;
-}
-
 function isDataDesc(desc) {
   return !!(desc && objectHasOwn(desc, 'value') && !objectHasOwn(desc, 'get') && !objectHasOwn(desc, 'set'));
 }
@@ -143,6 +139,43 @@ function isPlainNonProxy(value) {
 function ownData(obj, key) {
   const desc = objectGetOwnPropertyDescriptor(obj, key);
   return isDataDesc(desc) ? desc.value : undefined;
+}
+
+function hasThenableProperty(value) {
+  let cur = value;
+  while (cur !== null) {
+    if (isProxy(cur)) return true;
+    const desc = objectGetOwnPropertyDescriptor(cur, 'then');
+    if (desc) {
+      if (objectHasOwn(desc, 'get') || objectHasOwn(desc, 'set')) return true;
+      return typeof desc.value === 'function';
+    }
+    cur = objectGetPrototypeOf(cur);
+  }
+  return false;
+}
+
+function shieldNonThenable(obj) {
+  const existing = objectGetOwnPropertyDescriptor(obj, 'then');
+  if (existing && isDataDesc(existing) && typeof existing.value !== 'function') return obj;
+  if (!objectIsExtensible(obj)) {
+    if (!hasThenableProperty(obj)) return obj;
+    const clone = {};
+    const keys = reflectOwnKeys(obj);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const desc = objectGetOwnPropertyDescriptor(obj, k);
+      if (desc && isDataDesc(desc) && desc.enumerable) def(clone, k, desc.value);
+    }
+    return shieldNonThenable(clone);
+  }
+  const desc = objectCreate(null);
+  desc.value = undefined;
+  desc.writable = true;
+  desc.enumerable = false;
+  desc.configurable = true;
+  objectDefineProperty(obj, 'then', desc);
+  return obj;
 }
 
 function getTrustedMethod(obj, key) {
@@ -179,20 +212,6 @@ function isSafeNativePromise(value) {
   if (ownCtor) return isDataDesc(ownCtor) && ownCtor.value === NativePromise;
   const protoCtor = objectGetOwnPropertyDescriptor(promiseProto, 'constructor');
   return isDataDesc(protoCtor) && protoCtor.value === NativePromise;
-}
-
-function hasThenableProperty(value) {
-  let cur = value;
-  while (cur !== null) {
-    if (isProxy(cur)) return true;
-    const desc = objectGetOwnPropertyDescriptor(cur, 'then');
-    if (desc) {
-      if (objectHasOwn(desc, 'get') || objectHasOwn(desc, 'set')) return true;
-      return typeof desc.value === 'function';
-    }
-    cur = objectGetPrototypeOf(cur);
-  }
-  return false;
 }
 
 function assertNotProxyOrThenable(value) {
@@ -299,10 +318,11 @@ function readRegularFileNoFollow(filePath) {
     let offset = 0;
     while (offset < size) {
       const n = readSync(fd, buf, offset, size - offset, null);
-      if (n <= 0) break;
+      assertOk(numberIsSafeInteger(n) && n >= 0 && n <= size - offset, 'invalid read count');
+      if (n === 0) break;
       offset += n;
     }
-    return offset === size ? buf : buf.subarray(0, offset);
+    return offset === size ? buf : bufferSubarray(buf, 0, offset);
   } finally {
     closeSync(fd);
   }
@@ -456,7 +476,7 @@ function instrument() {
 
 export function startQrBrowserFixture() {
   return pinPromiseCtor((async () => {
-    const temporary = await mkdtemp(resolve(tmpdir(), 'p2p-public-qr-'));
+    const temporary = await pinPromiseCtor(mkdtemp(resolve(tmpdir(), 'p2p-public-qr-')));
     const unexpected = [];
     const contexts = [];
     let unexpectedIdx = 0;
@@ -467,12 +487,15 @@ export function startQrBrowserFixture() {
     const close = () => {
       if (closing === null) {
         closing = pinPromiseCtor((async () => {
-          if (browser) await browser.close();
+          if (browser) await pinPromiseCtor(browser.close());
           if (server) {
             server.closeAllConnections();
-            await new NativePromise(done => server.close(done));
+            await pinPromiseCtor(new NativePromise(done => server.close(done)));
           }
-          await rm(temporary, { recursive: true, force: true });
+          const rmOpts = objectCreate(null);
+          rmOpts.recursive = true;
+          rmOpts.force = true;
+          await pinPromiseCtor(rm(temporary, rmOpts));
         })());
       }
       return closing;
@@ -481,7 +504,7 @@ export function startQrBrowserFixture() {
       const out = resolve(temporary, 'web');
       const buildOpts = objectCreate(null);
       buildOpts.outDir = out;
-      const evidence = await buildWeb(buildOpts);
+      const evidence = await pinPromiseCtor(buildWeb(buildOpts));
       assertOk(isPlainNonProxy(evidence), 'buildWeb must return plain object evidence');
       assertEqual(ownData(evidence, 'ReleaseEnabled'), 0);
       assertEqual(ownData(evidence, 'releaseAcceptance'), false);
@@ -502,7 +525,7 @@ export function startQrBrowserFixture() {
         }
         let pathname;
         try {
-          pathname = new NativeURL(request.url ?? '/', 'http://127.0.0.1').pathname;
+          pathname = urlPathnameGet(new NativeURL(request.url ?? '/', 'http://127.0.0.1'));
         } catch {
           response.writeHead(400);
           response.end();
@@ -521,7 +544,7 @@ export function startQrBrowserFixture() {
         }
         try {
           const canonicalTarget = realpathSync(target);
-          if (!stringStartsWith(canonicalTarget, realOutPrefix)) {
+          if (!stringStartsWith(canonicalTarget, realOutPrefix) || regExpExec(ALLOWED_STATIC_EXT_RE, canonicalTarget) === null) {
             response.writeHead(404);
             response.end();
             return;
@@ -541,10 +564,10 @@ export function startQrBrowserFixture() {
         def(unexpected, unexpectedIdx++, 'UNEXPECTED_WEBSOCKET');
         socket.destroy();
       });
-      await new NativePromise((done, fail) => {
+      await pinPromiseCtor(new NativePromise((done, fail) => {
         server.once('error', fail);
         server.listen(0, '127.0.0.1', done);
-      });
+      }));
       const addr = server.address();
       const port = addr && typeof addr === 'object' ? ownData(addr, 'port') : null;
       assertOk(numberIsSafeInteger(port) && port > 0 && port <= 65535, 'invalid QR server port');
@@ -554,9 +577,9 @@ export function startQrBrowserFixture() {
       const launchArgs = [];
       def(launchArgs, 0, '--no-sandbox');
       launchOpts.args = launchArgs;
-      browser = await chromium.launch(launchOpts);
+      browser = await pinPromiseCtor(chromium.launch(launchOpts));
 
-      const python = jsonParse(readFileSync(resolve(root, 'packages/storage/test/fixtures/vault-python-v1.json'), 'utf8'));
+      const python = jsonParse(utf8Decode(readRegularFileNoFollow(resolve(root, 'packages/storage/test/fixtures/vault-python-v1.json'))));
       const cleanEnvelope = canonicalNullProto(ownData(python, 'envelope'));
       const backupObject = objectCreate(null);
       backupObject.format = 'p2p-offramp-backup';
@@ -603,22 +626,22 @@ export function startQrBrowserFixture() {
         viewport.width = 1280;
         viewport.height = 1000;
         ctxOpts.viewport = viewport;
-        const context = await browser.newContext(ctxOpts);
+        const context = await pinPromiseCtor(browser.newContext(ctxOpts));
         def(contexts, contextsIdx++, context);
-        await context.addInitScript(instrument);
-        await context.route('**/*', route => {
+        await pinPromiseCtor(context.addInitScript(instrument));
+        await pinPromiseCtor(context.route('**/*', route => {
           try {
             const destination = new NativeURL(route.request().url());
-            if (destination.origin === origin && destination.hostname === '127.0.0.1') return route.continue();
+            if (urlOriginGet(destination) === origin && urlHostnameGet(destination) === '127.0.0.1') return route.continue();
           } catch { /* fall through to abort */ }
           def(unexpected, unexpectedIdx++, 'UNEXPECTED_NETWORK');
           return route.abort();
-        });
-        await context.routeWebSocket(() => true, socket => {
+        }));
+        await pinPromiseCtor(context.routeWebSocket(() => true, socket => {
           def(unexpected, unexpectedIdx++, 'UNEXPECTED_WEBSOCKET');
           socket.close();
-        });
-        const value = await context.newPage();
+        }));
+        const value = await pinPromiseCtor(context.newPage());
         value.on('pageerror', error => {
           def(unexpected, unexpectedIdx++, `PAGE_ERROR:${error && typeof error.message === 'string' ? error.message : 'unknown'}`);
         });
@@ -626,15 +649,15 @@ export function startQrBrowserFixture() {
           def(unexpected, unexpectedIdx++, 'UNEXPECTED_DIALOG');
           void dialog.dismiss();
         });
-        await value.goto(origin + '/#/recovery');
+        await pinPromiseCtor(value.goto(origin + '/#/recovery'));
         const headingOpts = objectCreate(null);
         headingOpts.name = 'Public QR tools';
         headingOpts.exact = true;
-        await value.getByRole('heading', headingOpts).waitFor();
+        await pinPromiseCtor(value.getByRole('heading', headingOpts).waitFor());
         const refreshOpts = objectCreate(null);
         refreshOpts.name = 'Refresh vault status';
         refreshOpts.exact = true;
-        await value.getByRole('button', refreshOpts).waitFor();
+        await pinPromiseCtor(value.getByRole('button', refreshOpts).waitFor());
         return value;
       })());
 
@@ -730,7 +753,7 @@ export function noQrAuthority(page, options = undefined) {
     assertOk(arrayIsArray(rawPrivateOps) && !isProxy(rawPrivateOps), 'observed.privateOperations must be an array');
     const privateOps = [];
     let privateOpsIdx = 0;
-    let nonActivityOps = [];
+    const nonActivityOps = [];
     let nonActivityIdx = 0;
     let observedActivityCount = 0;
     for (let i = 0; i < rawPrivateOps.length; i++) {
@@ -753,7 +776,9 @@ export function noQrAuthority(page, options = undefined) {
     const href = ownData(snapshot, 'href');
     assertOk(typeof href === 'string' && href.length > 0, 'snapshot.href must be a non-empty string');
     const pageUrl = new NativeURL(href);
-    assertOk((pageUrl.protocol === 'http:' || pageUrl.protocol === 'https:') && pageUrl.origin !== 'null',
+    const pageProtocol = urlProtocolGet(pageUrl);
+    const pageOrigin = urlOriginGet(pageUrl);
+    assertOk((pageProtocol === 'http:' || pageProtocol === 'https:') && pageOrigin !== 'null',
       'snapshot.href must have a concrete http(s) origin');
 
     const workers = ownData(observed, 'workers');
@@ -767,9 +792,15 @@ export function noQrAuthority(page, options = undefined) {
       const workerUrlRaw = ownData(worker, 'url');
       assertOk(typeof workerUrlRaw === 'string' && workerUrlRaw.length > 0, 'worker.url must be a non-empty string');
       const workerUrl = new NativeURL(workerUrlRaw, href);
-      assertOk((workerUrl.protocol === 'http:' || workerUrl.protocol === 'https:') && workerUrl.origin !== 'null',
+      const workerProtocol = urlProtocolGet(workerUrl);
+      const workerOrigin = urlOriginGet(workerUrl);
+      const workerPathname = urlPathnameGet(workerUrl);
+      const workerSearch = urlSearchGet(workerUrl);
+      const workerHash = urlHashGet(workerUrl);
+      assertOk((workerProtocol === 'http:' || workerProtocol === 'https:') && workerOrigin !== 'null',
         'worker URL must have a concrete http(s) origin');
-      assertEqual(workerUrl.origin, pageUrl.origin, 'worker origin must match page origin');
+      assertEqual(workerOrigin, pageOrigin, 'worker origin must match page origin');
+      assertOk(workerSearch === '' && workerHash === '', 'worker URL must not include query string or fragment');
 
       const sent = ownData(worker, 'sent');
       assertOk(arrayIsArray(sent) && !isProxy(sent), 'worker.sent must be an array');
@@ -794,7 +825,7 @@ export function noQrAuthority(page, options = undefined) {
           assertOk(actType === 'keydown' || actType === 'pointerdown', 'activity input type must be keydown or pointerdown');
         }
       }
-      if (regExpExec(DECODE_WORKER_RE, workerUrlRaw) !== null) {
+      if (regExpExec(DECODE_WORKER_RE, workerPathname) !== null) {
         assertEqual(ownData(worker, 'terminated'), 1, 'each physical decode Worker must terminate');
         for (let j = 0; j < sent.length; j++) {
           const message = ownData(sent, j);
@@ -809,7 +840,7 @@ export function noQrAuthority(page, options = undefined) {
             'decode pixelBytes out of bounds');
         }
       } else {
-        assertOk(regExpExec(VAULT_WORKER_RE, workerUrlRaw) !== null, 'unexpected worker script URL');
+        assertOk(regExpExec(VAULT_WORKER_RE, workerPathname) !== null, 'unexpected worker script URL');
       }
     }
     assertEqual(activityMessages, observedActivityCount);

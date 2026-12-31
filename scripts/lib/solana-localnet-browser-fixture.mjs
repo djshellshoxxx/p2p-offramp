@@ -23,7 +23,9 @@ const NativeError = Error;
 const NativePromise = Promise;
 const NativeMap = Map;
 const NativeSet = Set;
+const NativeRegExp = RegExp;
 const NativeURL = URL;
+const NativeUint8Array = Uint8Array;
 const promiseProto = Promise.prototype;
 const fnCall = Function.prototype.call.bind(Function.prototype.call);
 const objectCreate = Object.create;
@@ -48,8 +50,15 @@ const stringIncludes = Function.prototype.call.bind(String.prototype.includes);
 const stringIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
 const stringSlice = Function.prototype.call.bind(String.prototype.slice);
 const regExpExec = Function.prototype.call.bind(RegExp.prototype.exec);
+const typedArrayProto = objectGetPrototypeOf(NativeUint8Array.prototype);
+const typedArrayByteLengthGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(typedArrayProto, 'byteLength').get);
 const bufferFrom = Buffer.from.bind(Buffer);
 const bufferAlloc = Buffer.alloc.bind(Buffer);
+const bufferSubarray = Function.prototype.call.bind(Buffer.prototype.subarray);
+const bufferToString = Function.prototype.call.bind(Buffer.prototype.toString);
+const urlOriginGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(NativeURL.prototype, 'origin').get);
+const urlPathnameGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(NativeURL.prototype, 'pathname').get);
+const urlHrefGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(NativeURL.prototype, 'href').get);
 const hashProto = objectGetPrototypeOf(createHash('sha256'));
 const hashUpdate = Function.prototype.call.bind(hashProto.update);
 const hashDigest = Function.prototype.call.bind(hashProto.digest);
@@ -62,8 +71,10 @@ const isProxy = types.isProxy;
 const isPromise = types.isPromise;
 
 const HEX32_RE = /^[0-9a-f]{32}$/;
-const MESSAGE_BASE64_DT_RE = /^Message \(base64\)$/;
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const SOLANA_WORKER_RE = /solana-localnet\.worker-/;
+const MAX_SOLANA_WIRE_BYTES = 1232;
+const MAX_SOLANA_WIRE_B64 = 1644;
 
 function assertOk(cond, message) {
   if (!cond) {
@@ -96,16 +107,6 @@ function def(target, key, value) {
   objectDefineProperty(target, key, desc);
 }
 
-function shieldNonThenable(obj) {
-  const desc = objectCreate(null);
-  desc.value = undefined;
-  desc.writable = true;
-  desc.enumerable = false;
-  desc.configurable = true;
-  objectDefineProperty(obj, 'then', desc);
-  return obj;
-}
-
 function isDataDesc(desc) {
   return !!(desc && objectHasOwn(desc, 'value') && !objectHasOwn(desc, 'get') && !objectHasOwn(desc, 'set'));
 }
@@ -119,6 +120,43 @@ function isPlainNonProxy(value) {
 function ownData(obj, key) {
   const desc = objectGetOwnPropertyDescriptor(obj, key);
   return isDataDesc(desc) ? desc.value : undefined;
+}
+
+function hasThenableProperty(value) {
+  let cur = value;
+  while (cur !== null) {
+    if (isProxy(cur)) return true;
+    const desc = objectGetOwnPropertyDescriptor(cur, 'then');
+    if (desc) {
+      if (objectHasOwn(desc, 'get') || objectHasOwn(desc, 'set')) return true;
+      return typeof desc.value === 'function';
+    }
+    cur = objectGetPrototypeOf(cur);
+  }
+  return false;
+}
+
+function shieldNonThenable(obj) {
+  const existing = objectGetOwnPropertyDescriptor(obj, 'then');
+  if (existing && isDataDesc(existing) && typeof existing.value !== 'function') return obj;
+  if (!objectIsExtensible(obj)) {
+    if (!hasThenableProperty(obj)) return obj;
+    const clone = {};
+    const keys = reflectOwnKeys(obj);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const desc = objectGetOwnPropertyDescriptor(obj, k);
+      if (desc && isDataDesc(desc) && desc.enumerable) def(clone, k, desc.value);
+    }
+    return shieldNonThenable(clone);
+  }
+  const desc = objectCreate(null);
+  desc.value = undefined;
+  desc.writable = true;
+  desc.enumerable = false;
+  desc.configurable = true;
+  objectDefineProperty(obj, 'then', desc);
+  return obj;
 }
 
 function pinPromiseCtor(p) {
@@ -146,20 +184,6 @@ function isSafeNativePromise(value) {
   return isDataDesc(protoCtor) && protoCtor.value === NativePromise;
 }
 
-function hasThenableProperty(value) {
-  let cur = value;
-  while (cur !== null) {
-    if (isProxy(cur)) return true;
-    const desc = objectGetOwnPropertyDescriptor(cur, 'then');
-    if (desc) {
-      if (objectHasOwn(desc, 'get') || objectHasOwn(desc, 'set')) return true;
-      return typeof desc.value === 'function';
-    }
-    cur = objectGetPrototypeOf(cur);
-  }
-  return false;
-}
-
 function assertNotProxyOrThenable(value) {
   if ((typeof value === 'object' && value !== null) || typeof value === 'function') {
     assertOk(!isProxy(value), 'unexpected Proxy value');
@@ -174,6 +198,45 @@ function prepareSafeAwait(value) {
   }
   assertNotProxyOrThenable(value);
   return value;
+}
+
+function toNullProtoJsonTree(value, depth = 0) {
+  assertOk(depth <= 64, 'JSON nesting depth exceeded');
+  assertOk(typeof value !== 'bigint', 'JSON value must not be BigInt');
+  if (value === null || typeof value !== 'object') return value;
+  assertOk(!isProxy(value), 'JSON value must not be a Proxy');
+  if (arrayIsArray(value)) {
+    const arr = [];
+    for (let i = 0; i < value.length; i++) {
+      const desc = objectGetOwnPropertyDescriptor(value, i);
+      assertOk(isDataDesc(desc), 'JSON array element must be own data');
+      def(arr, i, toNullProtoJsonTree(desc.value, depth + 1));
+    }
+    const toJsonDesc = objectCreate(null);
+    toJsonDesc.value = undefined;
+    toJsonDesc.writable = true;
+    toJsonDesc.enumerable = false;
+    toJsonDesc.configurable = true;
+    objectDefineProperty(arr, 'toJSON', toJsonDesc);
+    return arr;
+  }
+  assertOk(isPlainNonProxy(value), 'JSON object must be a non-Proxy plain object');
+  const out = objectCreate(null);
+  const keys = reflectOwnKeys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (typeof k !== 'string') continue;
+    const desc = objectGetOwnPropertyDescriptor(value, k);
+    if (!desc || !desc.enumerable) continue;
+    assertOk(isDataDesc(desc), 'JSON object property must be data');
+    assertOk(k !== 'toJSON' || typeof desc.value !== 'function', 'JSON object must not define callable toJSON');
+    if (desc.value !== undefined) out[k] = toNullProtoJsonTree(desc.value, depth + 1);
+  }
+  return out;
+}
+
+function stringifySafe(value) {
+  return jsonStringify(toNullProtoJsonTree(value));
 }
 
 function sleepMs(ms) {
@@ -194,10 +257,11 @@ function readRegularFileNoFollow(filePath) {
     let offset = 0;
     while (offset < size) {
       const n = readSync(fd, buf, offset, size - offset, null);
-      if (n <= 0) break;
+      assertOk(numberIsSafeInteger(n) && n >= 0 && n <= size - offset, 'invalid read count');
+      if (n === 0) break;
       offset += n;
     }
-    return offset === size ? buf : buf.subarray(0, offset);
+    return offset === size ? buf : bufferSubarray(buf, 0, offset);
   } finally {
     closeSync(fd);
   }
@@ -207,6 +271,30 @@ function sha256Hex(bytes) {
   const h = createHash('sha256');
   hashUpdate(h, bytes);
   return hashDigest(h, 'hex');
+}
+
+function decodeCanonicalSolanaWire(rawBase64, requireUnsigned) {
+  assertOk(
+    typeof rawBase64 === 'string' && rawBase64.length > 0 && rawBase64.length <= MAX_SOLANA_WIRE_B64 &&
+    regExpExec(STRICT_BASE64_RE, rawBase64) !== null,
+    'Solana wire transaction must be canonical base64 within 1232-byte limit',
+  );
+  const wire = bufferFrom(rawBase64, 'base64');
+  const byteLen = typedArrayByteLengthGet(wire);
+  assertOk(byteLen > 65 && byteLen <= MAX_SOLANA_WIRE_BYTES, 'Solana wire transaction length out of bounds');
+  assertEqual(bufferToString(wire, 'base64'), rawBase64, 'Solana wire base64 is non-canonical');
+  assertEqual(wire[0], 1, 'Solana wire transaction must carry exactly 1 signature slot');
+  if (requireUnsigned) {
+    for (let i = 1; i < 65; i++) assertEqual(wire[i], 0, 'unsigned transaction signature slot must be zeroed');
+  }
+  const sigBytes = bufferSubarray(wire, 1, 65);
+  const messageBytes = bufferSubarray(wire, 65);
+  const parsed = objectCreate(null);
+  parsed.wire = wire;
+  parsed.sigBytes = sigBytes;
+  parsed.messageBytes = messageBytes;
+  parsed.messageBase64 = bufferToString(messageBytes, 'base64');
+  return parsed;
 }
 
 export function waitSolanaBrowser(check, label, timeoutMs = 45000, intervalMs = 100) {
@@ -227,9 +315,9 @@ export function waitSolanaBrowser(check, label, timeoutMs = 45000, intervalMs = 
   })());
 }
 
-const profileId = page => page.locator('main[data-profile-id]').getAttribute('data-profile-id');
-async function encryptedRow(page, id) {
-  return page.evaluate(profile => new Promise((resolve, reject) => {
+const profileId = page => pinPromiseCtor(page.locator('main[data-profile-id]').getAttribute('data-profile-id'));
+function encryptedRow(page, id) {
+  return pinPromiseCtor(page.evaluate(profile => new Promise((resolve, reject) => {
     const request = indexedDB.open('p2p-offramp-vault', 1);
     request.onerror = () => reject(Error('Fixture encrypted profile inspection failed.'));
     request.onsuccess = () => {
@@ -237,7 +325,7 @@ async function encryptedRow(page, id) {
       get.onsuccess = () => resolve(get.result); get.onerror = () => reject(Error('Fixture encrypted profile read failed.'));
       tx.oncomplete = () => db.close(); tx.onabort = () => db.close();
     };
-  }), id);
+  }), id));
 }
 
 export function startSolanaBrowserFixture() {
@@ -261,13 +349,18 @@ export function startSolanaBrowserFixture() {
       if (closing === null) {
         closing = pinPromiseCtor((async () => {
           if (heldSign) heldSign.resolve();
-          if (browser) await browser.close();
+          if (browser) await pinPromiseCtor(browser.close());
           if (server) {
             server.closeAllConnections();
-            await new NativePromise(resolvePromise => server.close(resolvePromise));
+            await pinPromiseCtor(new NativePromise(resolvePromise => server.close(resolvePromise)));
           }
-          if (chain) await chain.close();
-          if (temporary) await rm(temporary, { recursive: true, force: true });
+          if (chain) await pinPromiseCtor(chain.close());
+          if (temporary) {
+            const rmOpts = objectCreate(null);
+            rmOpts.recursive = true;
+            rmOpts.force = true;
+            await pinPromiseCtor(rm(temporary, rmOpts));
+          }
         })());
       }
       return closing;
@@ -278,9 +371,9 @@ export function startSolanaBrowserFixture() {
       assertOk(typeof id === 'string' && regExpExec(HEX32_RE, id) !== null, 'invalid solana profileId');
       assertEqual(typeof passphrase, 'string');
       const row = await encryptedRow(page, id);
-      const opened = await openEnvelope(row, passphrase, crypto);
+      const opened = await pinPromiseCtor(openEnvelope(row, passphrase, crypto));
       try {
-        const records = await readSolanaBrowserVaultRecords(opened.snapshot);
+        const records = await pinPromiseCtor(readSolanaBrowserVaultRecords(opened.snapshot));
         const out = {};
         def(out, 'id', id);
         def(out, 'row', row);
@@ -297,15 +390,15 @@ export function startSolanaBrowserFixture() {
     })());
 
     try {
-      chain = await startSolanaLocalnetFixture();
-      temporary = await mkdtemp(join(tmpdir(), 'p2p-solana-browser-artifact-'));
-      const config = await parseSolanaLocalnetConfig(solanaLocalnetConfigDocument(chain.buildOption));
+      chain = await pinPromiseCtor(startSolanaLocalnetFixture());
+      temporary = await pinPromiseCtor(mkdtemp(join(tmpdir(), 'p2p-solana-browser-artifact-')));
+      const config = await pinPromiseCtor(parseSolanaLocalnetConfig(solanaLocalnetConfigDocument(chain.buildOption)));
       const outDir = join(temporary, 'app');
       const buildOpts = objectCreate(null);
       buildOpts.delivery = 'solana-localnet';
       buildOpts.outDir = outDir;
       buildOpts.solanaLocalnet = chain.buildOption;
-      const evidence = await buildWeb(buildOpts);
+      const evidence = await pinPromiseCtor(buildWeb(buildOpts));
       assertOk(isPlainNonProxy(evidence), 'buildWeb must return plain object evidence');
       assertEqual(ownData(evidence, 'ReleaseEnabled'), 0);
 
@@ -326,7 +419,7 @@ export function startSolanaBrowserFixture() {
         mapSet(files, assetPath, readRegularFileNoFollow(canonicalTarget));
       }
 
-      const rpcOrigin = new NativeURL(chain.rpcUrl).origin;
+      const rpcOrigin = urlOriginGet(new NativeURL(chain.rpcUrl));
       const policyOpts = objectCreate(null);
       policyOpts.version = 1;
       policyOpts.releaseId = 'local-development';
@@ -342,7 +435,7 @@ export function startSolanaBrowserFixture() {
         }
         let pathname;
         try {
-          pathname = new NativeURL(request.url ?? '/', 'http://127.0.0.1').pathname;
+          pathname = urlPathnameGet(new NativeURL(request.url ?? '/', 'http://127.0.0.1'));
         } catch {
           response.writeHead(400).end();
           return;
@@ -365,10 +458,10 @@ export function startSolanaBrowserFixture() {
         respHeaders['Cache-Control'] = 'no-store';
         response.writeHead(200, respHeaders).end(request.method === 'HEAD' ? undefined : bytes);
       });
-      await new NativePromise((resolvePromise, reject) => {
+      await pinPromiseCtor(new NativePromise((resolvePromise, reject) => {
         server.once('error', reject);
         server.listen(0, '127.0.0.1', resolvePromise);
-      });
+      }));
       const addr = server.address();
       const port = addr && typeof addr === 'object' ? ownData(addr, 'port') : null;
       assertOk(numberIsSafeInteger(port) && port > 0 && port <= 65535, 'invalid solana server port');
@@ -378,46 +471,42 @@ export function startSolanaBrowserFixture() {
       const launchArgs = [];
       def(launchArgs, 0, '--no-sandbox');
       launchOpts.args = launchArgs;
-      browser = await chromium.launch(launchOpts);
+      browser = await pinPromiseCtor(chromium.launch(launchOpts));
 
       const ctxOpts = objectCreate(null);
       ctxOpts.serviceWorkers = 'block';
       ctxOpts.acceptDownloads = true;
-      context = await browser.newContext(ctxOpts);
-      await context.route('**/*', route => {
+      context = await pinPromiseCtor(browser.newContext(ctxOpts));
+      await pinPromiseCtor(context.route('**/*', route => {
         try {
           const url = new NativeURL(route.request().url());
-          if (url.origin === origin || url.origin === rpcOrigin) return route.continue();
-          def(unexpected, unexpectedIdx++, url.href);
+          const reqOrigin = urlOriginGet(url);
+          if (reqOrigin === origin || reqOrigin === rpcOrigin) return route.continue();
+          def(unexpected, unexpectedIdx++, urlHrefGet(url));
         } catch {
           def(unexpected, unexpectedIdx++, route.request().url());
         }
         return route.abort();
-      });
-      await context.routeWebSocket(() => true, socket => {
+      }));
+      await pinPromiseCtor(context.routeWebSocket(() => true, socket => {
         def(unexpected, unexpectedIdx++, socket.url());
         socket.close();
-      });
-      await context.exposeBinding('__solanaFixtureConnect', async () => { walletConnects++; });
-      await context.exposeBinding('__solanaFixtureSign', async (_source, request) => {
+      }));
+      await pinPromiseCtor(context.exposeBinding('__solanaFixtureConnect', () => pinPromiseCtor((async () => { walletConnects++; })())));
+      await pinPromiseCtor(context.exposeBinding('__solanaFixtureSign', (_source, request) => pinPromiseCtor((async () => {
         assertOk(isPlainNonProxy(request), 'sign request must be a plain object');
         const reqAccount = ownData(request, 'account');
         const reqChain = ownData(request, 'chain');
         const reqTx = ownData(request, 'transaction');
         assertEqual(reqAccount, chain.seller);
         assertEqual(reqChain, 'solana:localnet');
-        assertOk(typeof reqTx === 'string' && reqTx.length > 0, 'sign transaction must be non-empty base64');
-        const wire = bufferFrom(reqTx, 'base64');
-        assertOk(wire.length > 65, 'Solana wire transaction must contain 1-byte sig count, 64-byte signature slot, and message bytes');
-        assertEqual(wire[0], 1);
-        for (let i = 1; i < 65; i++) assertEqual(wire[i], 0, 'unsigned transaction signature slot must be zeroed');
+        const decoded = decodeCanonicalSolanaWire(reqTx, true);
         const review = page.locator('[data-review-id]');
-        assertEqual(await review.count(), 1);
+        assertEqual(await pinPromiseCtor(review.count()), 1);
         const filterOpts = objectCreate(null);
-        filterOpts.hasText = MESSAGE_BASE64_DT_RE;
-        const displayedMessage = await review.locator('dt').filter(filterOpts).evaluate(node => node.nextElementSibling.textContent);
-        const messageBytes = wire.subarray(65);
-        assertEqual(messageBytes.toString('base64'), displayedMessage, 'wallet receives exactly the message reviewed by the person');
+        filterOpts.hasText = new NativeRegExp('^Message \\(base64\\)$');
+        const displayedMessage = await pinPromiseCtor(review.locator('dt').filter(filterOpts).evaluate(node => node.nextElementSibling.textContent));
+        assertEqual(decoded.messageBase64, displayedMessage, 'wallet receives exactly the message reviewed by the person');
         const stored = await vault();
         const matching = [];
         let matchIdx = 0;
@@ -433,26 +522,27 @@ export function startSolanaBrowserFixture() {
         def(promptRec, 'intentId', matching[0].intentId);
         def(promptRec, 'profileId', stored.id);
         def(promptRec, 'action', matching[0].action);
-        def(promptRec, 'messageSha256', sha256Hex(messageBytes));
+        def(promptRec, 'messageSha256', sha256Hex(decoded.messageBytes));
         def(prompts, promptsIdx++, promptRec);
         if (holdNext) {
           holdNext = false;
-          await new NativePromise(resolvePromise => {
+          await pinPromiseCtor(new NativePromise(resolvePromise => {
             heldSign = objectCreate(null);
             heldSign.resolve = resolvePromise;
-          });
+          }));
           heldSign = null;
         }
-        return bufferFrom(chain.sign(reqTx)).toString('base64');
-      });
+        return bufferToString(bufferFrom(chain.sign(reqTx)), 'base64');
+      })())));
 
       const account = chain.account();
+      const pubKeyLen = typedArrayByteLengthGet(account.publicKey);
       const pubKeyArr = [];
-      for (let i = 0; i < account.publicKey.length; i++) def(pubKeyArr, i, account.publicKey[i]);
+      for (let i = 0; i < pubKeyLen; i++) def(pubKeyArr, i, account.publicKey[i]);
       const initArg = objectCreate(null);
       initArg.address = account.address;
       initArg.publicKey = pubKeyArr;
-      await context.addInitScript(({ address, publicKey }) => {
+      await pinPromiseCtor(context.addInitScript(({ address, publicKey }) => {
         const listeners = new Set(), account = { address, publicKey: new Uint8Array(publicKey), chains: ['solana:localnet'], features: ['solana:signTransaction'] };
         const wallet = { name: 'Local fixture sign-only wallet', version: '1.0.0', chains: ['solana:localnet'], accounts: [account], features: {
           'standard:connect': { version: '1.0.0', async connect() { await window.__solanaFixtureConnect(); return { accounts: wallet.accounts }; } },
@@ -469,54 +559,51 @@ export function startSolanaBrowserFixture() {
         window.__solanaFixtureWalletChange = () => { for (const listener of listeners) listener({ accounts: wallet.accounts }); };
         window.addEventListener('wallet-standard:app-ready', event => event.detail.register(wallet));
         window.dispatchEvent(new CustomEvent('wallet-standard:register-wallet', { detail: api => api.register(wallet) }));
-      }, initArg);
+      }, initArg));
 
-      chain.observeSends(async wire => {
-        assertOk(typeof wire === 'string' && wire.length > 0, 'observed wire transaction must be non-empty base64');
+      chain.observeSends(wire => pinPromiseCtor((async () => {
+        const decoded = decodeCanonicalSolanaWire(wire, false);
         const stored = await vault();
-        const bytes = bufferFrom(wire, 'base64');
-        assertOk(bytes.length > 65, 'observed Solana wire transaction must exceed 65 bytes');
-        const signature = base58Encode(bytes.subarray(1, 65));
-        const messageB64 = bytes.subarray(65).toString('base64');
+        const signature = base58Encode(decoded.sigBytes);
         const matching = [];
         let matchIdx = 0;
         for (let i = 0; i < stored.intents.length; i++) {
           const record = stored.intents[i];
-          if (record.state === 'sendMarked' && record.signature === signature && record.message === messageB64) {
+          if (record.state === 'sendMarked' && record.signature === signature && record.message === decoded.messageBase64) {
             def(matching, matchIdx++, record);
           }
         }
         assertEqual(matchIdx, 1, 'one exact marker selects its fixed physical-send verifier');
         const proof = matching[0].action === 'fund'
-          ? await assertSolanaFundingSendMarked(stored.intents, stored.proposals, wire, stored.id, chain.summary, config, seen)
+          ? await pinPromiseCtor(assertSolanaFundingSendMarked(stored.intents, stored.proposals, wire, stored.id, chain.summary, config, seen))
           : assertSolanaSendMarked(stored.intents, wire, stored.id, chain.summary, seen);
         let matchedIntent = null;
         for (let i = 0; i < stored.intents.length; i++) {
           if (stored.intents[i].intentId === proof.intentId) { matchedIntent = stored.intents[i]; break; }
         }
         assertOk(matchedIntent !== null, 'proof intent must exist in stored intents');
-        assertEqual(stringIncludes(jsonStringify(stored.row), matchedIntent.message), false, 'signed message is encrypted at rest');
+        assertEqual(stringIncludes(stringifySafe(stored.row), matchedIntent.message), false, 'signed message is encrypted at rest');
         return proof;
-      });
+      })()));
 
-      page = await context.newPage();
+      page = await pinPromiseCtor(context.newPage());
       page.setDefaultTimeout(45000);
       page.on('worker', worker => def(workers, workersIdx++, worker.url()));
       page.on('pageerror', error => def(errors, errorsIdx++, error.message));
-      await page.goto(origin);
+      await pinPromiseCtor(page.goto(origin));
       const chooseWalletOpts = objectCreate(null);
       chooseWalletOpts.name = 'Choose your wallet';
-      await page.getByRole('heading', chooseWalletOpts).waitFor();
+      await pinPromiseCtor(page.getByRole('heading', chooseWalletOpts).waitFor());
       const selectOpts = objectCreate(null);
       selectOpts.label = 'Local fixture sign-only wallet';
-      await page.getByLabel('Wallet Standard wallet').selectOption(selectOpts);
+      await pinPromiseCtor(page.getByLabel('Wallet Standard wallet').selectOption(selectOpts));
       const useWalletOpts = objectCreate(null);
       useWalletOpts.name = 'Use selected wallet';
       useWalletOpts.exact = true;
-      await page.getByRole('button', useWalletOpts).click();
+      await pinPromiseCtor(page.getByRole('button', useWalletOpts).click());
       const recoveryHeadingOpts = objectCreate(null);
       recoveryHeadingOpts.name = 'Your encrypted recovery profile';
-      await page.getByRole('heading', recoveryHeadingOpts).waitFor();
+      await pinPromiseCtor(page.getByRole('heading', recoveryHeadingOpts).waitFor());
       await waitSolanaBrowser(() => {
         for (let i = 0; i < workersIdx; i++) {
           if (regExpExec(SOLANA_WORKER_RE, workers[i]) !== null) return true;

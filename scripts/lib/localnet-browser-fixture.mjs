@@ -19,6 +19,7 @@ const NativeAssertionError = assert.AssertionError;
 const NativeError = Error;
 const NativePromise = Promise;
 const NativeMap = Map;
+const NativeRegExp = RegExp;
 const NativeURL = URL;
 const promiseProto = Promise.prototype;
 const fnCall = Function.prototype.call.bind(Function.prototype.call);
@@ -45,6 +46,10 @@ const stringIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
 const stringSlice = Function.prototype.call.bind(String.prototype.slice);
 const regExpExec = Function.prototype.call.bind(RegExp.prototype.exec);
 const bufferAlloc = Buffer.alloc.bind(Buffer);
+const bufferSubarray = Function.prototype.call.bind(Buffer.prototype.subarray);
+const urlOriginGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(NativeURL.prototype, 'origin').get);
+const urlPathnameGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(NativeURL.prototype, 'pathname').get);
+const urlHrefGet = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(NativeURL.prototype, 'href').get);
 const FS_O_RDONLY = fsConstants.O_RDONLY;
 const FS_O_NOFOLLOW = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
 const FS_O_NONBLOCK = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
@@ -53,8 +58,6 @@ const FS_S_IFREG = fsConstants.S_IFREG;
 const isProxy = types.isProxy;
 const isPromise = types.isPromise;
 
-const SELLER_CONSENT_RE = /^As the seller,/;
-const BUYER_CONSENT_RE = /^As the buyer,/;
 const ONLY_SELLER_RELEASE_RE = /Only the seller can release crypto to the buyer before expiry/;
 const BUYER_LOSE_FIAT_RE = /the buyer can lose the fiat payment/;
 const CHARGEBACK_RE = /chargeback/i;
@@ -94,16 +97,6 @@ function def(target, key, value) {
   objectDefineProperty(target, key, desc);
 }
 
-function shieldNonThenable(obj) {
-  const desc = objectCreate(null);
-  desc.value = undefined;
-  desc.writable = true;
-  desc.enumerable = false;
-  desc.configurable = true;
-  objectDefineProperty(obj, 'then', desc);
-  return obj;
-}
-
 function isDataDesc(desc) {
   return !!(desc && objectHasOwn(desc, 'value') && !objectHasOwn(desc, 'get') && !objectHasOwn(desc, 'set'));
 }
@@ -117,6 +110,43 @@ function isPlainNonProxy(value) {
 function ownData(obj, key) {
   const desc = objectGetOwnPropertyDescriptor(obj, key);
   return isDataDesc(desc) ? desc.value : undefined;
+}
+
+function hasThenableProperty(value) {
+  let cur = value;
+  while (cur !== null) {
+    if (isProxy(cur)) return true;
+    const desc = objectGetOwnPropertyDescriptor(cur, 'then');
+    if (desc) {
+      if (objectHasOwn(desc, 'get') || objectHasOwn(desc, 'set')) return true;
+      return typeof desc.value === 'function';
+    }
+    cur = objectGetPrototypeOf(cur);
+  }
+  return false;
+}
+
+function shieldNonThenable(obj) {
+  const existing = objectGetOwnPropertyDescriptor(obj, 'then');
+  if (existing && isDataDesc(existing) && typeof existing.value !== 'function') return obj;
+  if (!objectIsExtensible(obj)) {
+    if (!hasThenableProperty(obj)) return obj;
+    const clone = {};
+    const keys = reflectOwnKeys(obj);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const desc = objectGetOwnPropertyDescriptor(obj, k);
+      if (desc && isDataDesc(desc) && desc.enumerable) def(clone, k, desc.value);
+    }
+    return shieldNonThenable(clone);
+  }
+  const desc = objectCreate(null);
+  desc.value = undefined;
+  desc.writable = true;
+  desc.enumerable = false;
+  desc.configurable = true;
+  objectDefineProperty(obj, 'then', desc);
+  return obj;
 }
 
 function getTrustedMethod(obj, key) {
@@ -160,20 +190,6 @@ function isSafeNativePromise(value) {
   return isDataDesc(protoCtor) && protoCtor.value === NativePromise;
 }
 
-function hasThenableProperty(value) {
-  let cur = value;
-  while (cur !== null) {
-    if (isProxy(cur)) return true;
-    const desc = objectGetOwnPropertyDescriptor(cur, 'then');
-    if (desc) {
-      if (objectHasOwn(desc, 'get') || objectHasOwn(desc, 'set')) return true;
-      return typeof desc.value === 'function';
-    }
-    cur = objectGetPrototypeOf(cur);
-  }
-  return false;
-}
-
 function assertNotProxyOrThenable(value) {
   if ((typeof value === 'object' && value !== null) || typeof value === 'function') {
     assertOk(!isProxy(value), 'unexpected Proxy value');
@@ -188,6 +204,45 @@ function prepareSafeAwait(value) {
   }
   assertNotProxyOrThenable(value);
   return value;
+}
+
+function toNullProtoJsonTree(value, depth = 0) {
+  assertOk(depth <= 64, 'JSON nesting depth exceeded');
+  assertOk(typeof value !== 'bigint', 'JSON value must not be BigInt');
+  if (value === null || typeof value !== 'object') return value;
+  assertOk(!isProxy(value), 'JSON value must not be a Proxy');
+  if (arrayIsArray(value)) {
+    const arr = [];
+    for (let i = 0; i < value.length; i++) {
+      const desc = objectGetOwnPropertyDescriptor(value, i);
+      assertOk(isDataDesc(desc), 'JSON array element must be own data');
+      def(arr, i, toNullProtoJsonTree(desc.value, depth + 1));
+    }
+    const toJsonDesc = objectCreate(null);
+    toJsonDesc.value = undefined;
+    toJsonDesc.writable = true;
+    toJsonDesc.enumerable = false;
+    toJsonDesc.configurable = true;
+    objectDefineProperty(arr, 'toJSON', toJsonDesc);
+    return arr;
+  }
+  assertOk(isPlainNonProxy(value), 'JSON object must be a non-Proxy plain object');
+  const out = objectCreate(null);
+  const keys = reflectOwnKeys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (typeof k !== 'string') continue;
+    const desc = objectGetOwnPropertyDescriptor(value, k);
+    if (!desc || !desc.enumerable) continue;
+    assertOk(isDataDesc(desc), 'JSON object property must be data');
+    assertOk(k !== 'toJSON' || typeof desc.value !== 'function', 'JSON object must not define callable toJSON');
+    if (desc.value !== undefined) out[k] = toNullProtoJsonTree(desc.value, depth + 1);
+  }
+  return out;
+}
+
+function stringifySafe(value) {
+  return jsonStringify(toNullProtoJsonTree(value));
 }
 
 function sleepMs(ms) {
@@ -208,18 +263,19 @@ function readRegularFileNoFollow(filePath) {
     let offset = 0;
     while (offset < size) {
       const n = readSync(fd, buf, offset, size - offset, null);
-      if (n <= 0) break;
+      assertOk(numberIsSafeInteger(n) && n >= 0 && n <= size - offset, 'invalid read count');
+      if (n === 0) break;
       offset += n;
     }
-    return offset === size ? buf : buf.subarray(0, offset);
+    return offset === size ? buf : bufferSubarray(buf, 0, offset);
   } finally {
     closeSync(fd);
   }
 }
 
-const profileId = page => page.locator('[data-profile-id]').getAttribute('data-profile-id');
-async function encryptedRow(page, id) {
-  return page.evaluate(profile => new Promise((resolve, reject) => {
+const profileId = page => pinPromiseCtor(page.locator('[data-profile-id]').getAttribute('data-profile-id'));
+function encryptedRow(page, id) {
+  return pinPromiseCtor(page.evaluate(profile => new Promise((resolve, reject) => {
     const open = indexedDB.open('p2p-offramp-vault', 1);
     open.onerror = () => reject(new Error('Fixture could not inspect encrypted profile.'));
     open.onsuccess = () => {
@@ -228,7 +284,7 @@ async function encryptedRow(page, id) {
       request.onerror = () => reject(new Error('Fixture encrypted profile read failed.'));
       tx.oncomplete = () => db.close(); tx.onabort = () => db.close();
     };
-  }), id);
+  }), id));
 }
 
 export function waitLocalnetBrowser(check, label, timeout = 30_000) {
@@ -305,7 +361,7 @@ export function acknowledgeManualRisk(owner, role) {
     assertEqual(confirmBefore, false, 'offer and acceptance require explicit consent');
 
     const checkboxOpts = objectCreate(null);
-    checkboxOpts.name = role === 'seller' ? SELLER_CONSENT_RE : BUYER_CONSENT_RE;
+    checkboxOpts.name = new NativeRegExp(role === 'seller' ? '^As the seller,' : '^As the buyer,');
     const consent = assertLocator(fnCall(reviewGetByRole, review, 'checkbox', checkboxOpts), 'consent checkbox');
     const consentIsChecked = getTrustedMethod(consent, 'isChecked');
     const consentCheck = getTrustedMethod(consent, 'check');
@@ -363,13 +419,18 @@ export function startLocalnetBrowserFixture(options = undefined) {
     const close = () => {
       if (closing === null) {
         closing = pinPromiseCtor((async () => {
-          if (browser) await browser.close();
+          if (browser) await pinPromiseCtor(browser.close());
           if (server) {
             server.closeAllConnections();
-            await new NativePromise(resolvePromise => server.close(resolvePromise));
+            await pinPromiseCtor(new NativePromise(resolvePromise => server.close(resolvePromise)));
           }
-          if (chain) await chain.close();
-          if (temporary) await rm(temporary, { recursive: true, force: true });
+          if (chain) await pinPromiseCtor(chain.close());
+          if (temporary) {
+            const rmOpts = objectCreate(null);
+            rmOpts.recursive = true;
+            rmOpts.force = true;
+            await pinPromiseCtor(rm(temporary, rmOpts));
+          }
         })());
       }
       return closing;
@@ -378,14 +439,14 @@ export function startLocalnetBrowserFixture(options = undefined) {
     try {
       const fixtureOpts = objectCreate(null);
       fixtureOpts.erc20 = erc20;
-      chain = await startLocalnetFixture(fixtureOpts);
-      temporary = await mkdtemp(join(tmpdir(), 'p2p-localnet-browser-'));
+      chain = await pinPromiseCtor(startLocalnetFixture(fixtureOpts));
+      temporary = await pinPromiseCtor(mkdtemp(join(tmpdir(), 'p2p-localnet-browser-')));
       const outDir = join(temporary, 'app');
       const buildOpts = objectCreate(null);
       buildOpts.delivery = 'localnet';
       buildOpts.outDir = outDir;
       buildOpts.localnet = chain.buildOption;
-      const evidence = await buildWeb(buildOpts);
+      const evidence = await pinPromiseCtor(buildWeb(buildOpts));
       assertOk(isPlainNonProxy(evidence), 'buildWeb must return plain object evidence');
       assertEqual(ownData(evidence, 'ReleaseEnabled'), 0);
 
@@ -421,7 +482,7 @@ export function startLocalnetBrowserFixture(options = undefined) {
         }
         let pathname;
         try {
-          pathname = new NativeURL(request.url ?? '/', 'http://127.0.0.1').pathname;
+          pathname = urlPathnameGet(new NativeURL(request.url ?? '/', 'http://127.0.0.1'));
         } catch {
           response.writeHead(400).end();
           return;
@@ -444,10 +505,10 @@ export function startLocalnetBrowserFixture(options = undefined) {
         respHeaders['Cache-Control'] = 'no-store';
         response.writeHead(200, respHeaders).end(request.method === 'HEAD' ? undefined : bytes);
       });
-      await new NativePromise((resolvePromise, reject) => {
+      await pinPromiseCtor(new NativePromise((resolvePromise, reject) => {
         server.once('error', reject);
         server.listen(0, '127.0.0.1', resolvePromise);
-      });
+      }));
       const addr = server.address();
       const port = addr && typeof addr === 'object' ? ownData(addr, 'port') : null;
       assertOk(numberIsSafeInteger(port) && port > 0 && port <= 65535, 'invalid localnet server port');
@@ -457,7 +518,7 @@ export function startLocalnetBrowserFixture(options = undefined) {
       const launchArgs = [];
       def(launchArgs, 0, '--no-sandbox');
       launchOpts.args = launchArgs;
-      browser = await chromium.launch(launchOpts);
+      browser = await pinPromiseCtor(chromium.launch(launchOpts));
 
       const party = (index, passphrase) => pinPromiseCtor((async () => {
         assertOk(numberIsSafeInteger(index) && index >= 0, 'party index must be a non-negative safe integer');
@@ -465,25 +526,31 @@ export function startLocalnetBrowserFixture(options = undefined) {
         const ctxOpts = objectCreate(null);
         ctxOpts.serviceWorkers = 'block';
         ctxOpts.acceptDownloads = true;
-        const context = await browser.newContext(ctxOpts);
-        await context.route('**/*', route => {
+        const context = await pinPromiseCtor(browser.newContext(ctxOpts));
+        await pinPromiseCtor(context.route('**/*', route => {
           try {
-            if (new NativeURL(route.request().url()).origin === origin) return route.continue();
+            if (urlOriginGet(new NativeURL(route.request().url())) === origin) return route.continue();
           } catch { /* fall through to abort */ }
           def(unexpected, unexpectedIdx++, route.request().url());
           return route.abort();
-        });
-        await context.routeWebSocket(url => url.href !== chain.config.relayUrl, socket => {
+        }));
+        await pinPromiseCtor(context.routeWebSocket(url => {
+          try {
+            return urlHrefGet(url) !== chain.config.relayUrl;
+          } catch {
+            return true;
+          }
+        }, socket => {
           def(unexpected, unexpectedIdx++, socket.url());
           socket.close();
-        });
+        }));
         let page;
         const providerOpts = objectCreate(null);
-        providerOpts.beforeSend = async transaction => {
+        providerOpts.beforeSend = transaction => pinPromiseCtor((async () => {
           const id = await profileId(page);
           assertOk(typeof id === 'string' && regExpExec(HEX32_RE, id) !== null, 'invalid localnet profileId');
           const row = await encryptedRow(page, id);
-          const opened = await openEnvelope(row, passphrase, crypto);
+          const opened = await pinPromiseCtor(openEnvelope(row, passphrase, crypto));
           try {
             const intents = [];
             let intentIdx = 0;
@@ -494,17 +561,28 @@ export function startLocalnetBrowserFixture(options = undefined) {
             }
             const marked = assertLocalnetSendMarked(intents, transaction, id);
             markers++;
-            assertEqual(stringIncludes(jsonStringify(row), marked.preparedRequest), false, 'the exact prepared request is encrypted at rest');
+            assertEqual(stringIncludes(stringifySafe(row), marked.preparedRequest), false, 'the exact prepared request is encrypted at rest');
           } finally {
             disposeMaterial(opened.material);
           }
-        };
+        })());
         const provider = chain.provider(index, providerOpts);
-        await context.exposeBinding('__localnetFixtureRequest', async (_source, request) => {
-          try { return { ok: true, value: await provider.request(request) }; }
-          catch (error) { return { ok: false, code: typeof error?.code === 'number' ? error.code : 5000 }; }
-        });
-        await context.addInitScript(() => {
+        await pinPromiseCtor(context.exposeBinding('__localnetFixtureRequest', (_source, request) => pinPromiseCtor((async () => {
+          try {
+            const value = await pinPromiseCtor(provider.request(request));
+            const okRes = {};
+            def(okRes, 'ok', true);
+            def(okRes, 'value', value);
+            return shieldNonThenable(okRes);
+          } catch (error) {
+            const rawCode = typeof error === 'object' && error !== null && !isProxy(error) ? ownData(error, 'code') : undefined;
+            const errRes = {};
+            def(errRes, 'ok', false);
+            def(errRes, 'code', typeof rawCode === 'number' ? rawCode : 5000);
+            return shieldNonThenable(errRes);
+          }
+        })())));
+        await pinPromiseCtor(context.addInitScript(() => {
           const listeners = new Map();
           // Test-only event delivery uses the same listeners an external EIP-1193 wallet would notify.
           Object.defineProperty(window, '__localnetFixtureEmit', { value(event, value) {
@@ -519,21 +597,21 @@ export function startLocalnetBrowserFixture(options = undefined) {
             on(event, listener) { const set = listeners.get(event) ?? new Set(); set.add(listener); listeners.set(event, set); },
             removeListener(event, listener) { listeners.get(event)?.delete(listener); },
           }), configurable: false });
-        });
-        page = await context.newPage();
+        }));
+        page = await pinPromiseCtor(context.newPage());
         page.setDefaultTimeout(30_000);
-        await page.goto(origin);
+        await pinPromiseCtor(page.goto(origin));
         const headingOpts = objectCreate(null);
         headingOpts.name = 'Your encrypted profile';
-        await page.getByRole('heading', headingOpts).waitFor();
+        await pinPromiseCtor(page.getByRole('heading', headingOpts).waitFor());
 
         const partyObj = {};
         def(partyObj, 'page', page);
         def(partyObj, 'provider', provider);
         def(partyObj, 'passphrase', passphrase);
         def(partyObj, 'profileId', () => profileId(page));
-        def(partyObj, 'emit', (event, value) => page.evaluate(([name, payload]) => window.__localnetFixtureEmit(name, payload), [event, value]));
-        def(partyObj, 'close', () => pinPromiseCtor((async () => { await context.close(); })()));
+        def(partyObj, 'emit', (event, value) => pinPromiseCtor(page.evaluate(([name, payload]) => window.__localnetFixtureEmit(name, payload), [event, value])));
+        def(partyObj, 'close', () => pinPromiseCtor((async () => { await pinPromiseCtor(context.close()); })()));
         return shieldNonThenable(partyObj);
       })());
 
