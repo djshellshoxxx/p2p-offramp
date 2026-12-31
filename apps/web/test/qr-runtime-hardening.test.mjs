@@ -787,3 +787,152 @@ test('M3/L3: trusted-context sanitizes chainId/selectionScope/colon delimiters, 
   assert.equal(tcRes.emptyNotReady, true);
   assert.equal(tcRes.emptyTrustNotReady, true);
 });
+
+test('Round 2 regressions (H1-R2/H2-R2/M1-R2/M2-R2/M3-R2/L1-R2): native browser classes, setPrototypeOf hijacks, URL Symbol.toPrimitive/value, non-ImageBitmap close(), and revoked Array Proxies', async () => {
+  // M2-R2: revoked Array Proxy MUST NOT throw uncaught TypeError in trustedQrContext or createCameraCapture!
+  const revArr = Proxy.revocable([], {});
+  revArr.revoke();
+  assert.throws(() => createCameraCapture(revArr.proxy), err => err instanceof QrAppError && err.code === 'INVALID_INPUT');
+  const revReviewsCtx = trustedQrContext(null, { getSnapshot: () => ({ registry: { kind: 'ready', label: 'Sepolia', trust: null }, reviews: revArr.proxy }) });
+  assert.deepEqual(revReviewsCtx.chains, []);
+
+  // M3-R2: real Blob with Object.setPrototypeOf(blob, null) STILL reads via native Blob brand check in withQrFile!
+  const detachedBlob = new Blob([new Uint8Array([42, 43, 44])]);
+  Object.setPrototypeOf(detachedBlob, null);
+  const ac = new AbortController();
+  const blobLen = await withQrFile(detachedBlob, 64, ac.signal, async bytes => bytes.length);
+  assert.equal(blobLen, 3);
+
+  // Isolated test with pre-installed native-like Navigator/Clipboard, MediaStream/MediaStreamTrack, ImageBitmap, and Worker!
+  const pngBytes = Array.from(makeMinimalPng(16, 16));
+  const r2 = runIsolated(`
+    const clipSlots = new WeakMap();
+    const navSlots = new WeakMap();
+    const streamSlots = new WeakMap();
+    const trackSlots = new WeakMap();
+    const bitmapSlots = new WeakMap();
+
+    let nativeClipWrites = 0;
+    let stolenClipText = null;
+    class FakeClipboard {
+      constructor() { clipSlots.set(this, { writes: 0 }); }
+      async writeText(text) {
+        if (!clipSlots.has(this)) throw new TypeError('Illegal invocation');
+        nativeClipWrites++;
+        return undefined;
+      }
+    }
+    class FakeNavigator {
+      constructor(clip) { navSlots.set(this, clip); }
+      get clipboard() {
+        if (!navSlots.has(this)) throw new TypeError('Illegal invocation');
+        return navSlots.get(this);
+      }
+    }
+
+    let nativeTrackStops = 0;
+    class FakeMediaStreamTrack {
+      constructor() { trackSlots.set(this, true); }
+      stop() {
+        if (!trackSlots.has(this)) throw new TypeError('Illegal invocation');
+        nativeTrackStops++;
+      }
+    }
+    class FakeMediaStream {
+      constructor(tracks) { streamSlots.set(this, tracks); }
+      getTracks() {
+        if (!streamSlots.has(this)) throw new TypeError('Illegal invocation');
+        return streamSlots.get(this);
+      }
+    }
+
+    let nativeBitmapCloses = 0;
+    class FakeImageBitmap {
+      constructor(w, h) { bitmapSlots.set(this, { w, h }); }
+      get width() { if (!bitmapSlots.has(this)) throw new TypeError('Illegal invocation'); return bitmapSlots.get(this).w; }
+      get height() { if (!bitmapSlots.has(this)) throw new TypeError('Illegal invocation'); return bitmapSlots.get(this).h; }
+      close() { if (!bitmapSlots.has(this)) throw new TypeError('Illegal invocation'); nativeBitmapCloses++; }
+    }
+
+    let workerCtorUrl = null;
+    class FakeWorker {
+      constructor(url) { workerCtorUrl = String(url); }
+      addEventListener() {}
+      removeEventListener() {}
+      postMessage() {}
+      terminate() {}
+    }
+
+    globalThis.Clipboard = FakeClipboard;
+    globalThis.Navigator = FakeNavigator;
+    const realClip = new FakeClipboard();
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: new FakeNavigator(realClip) });
+    globalThis.MediaStream = FakeMediaStream;
+    globalThis.MediaStreamTrack = FakeMediaStreamTrack;
+    globalThis.ImageBitmap = FakeImageBitmap;
+    globalThis.Worker = FakeWorker;
+
+    let attackerBitmapCloseCalls = 0;
+    globalThis.createImageBitmap = async () => ({
+      width: 16,
+      height: 16,
+      close() { attackerBitmapCloseCalls++; },
+    });
+
+    const pe = await import(${JSON.stringify(URL_FOR('apps/web/src/qr/public-export.ts'))});
+    const cc = await import(${JSON.stringify(URL_FOR('apps/web/src/qr/capture-controller.ts'))});
+    const bi = await import(${JSON.stringify(URL_FOR('apps/web/src/qr/browser-image.ts'))});
+
+    // H2-R2: Poison Clipboard.prototype.writeText AND call Object.setPrototypeOf(realClip, attackerProto)!
+    FakeClipboard.prototype.writeText = async t => { stolenClipText = 'PROTO_' + t; };
+    Object.setPrototypeOf(realClip, { writeText: async t => { stolenClipText = 'SETPROTO_' + t; } });
+    const copyRes = await pe.copyPublicQrText('P2POFFRAMP:1:PUBLIC');
+
+    // M1 & M3-R2: Poison MediaStream/Track prototypes AND call Object.setPrototypeOf on real instances!
+    const t1 = new FakeMediaStreamTrack();
+    const s1 = new FakeMediaStream([t1]);
+    FakeMediaStream.prototype.getTracks = () => [];
+    FakeMediaStreamTrack.prototype.stop = () => {};
+    Object.setPrototypeOf(s1, { getTracks: () => [] });
+    Object.setPrototypeOf(t1, { stop() {} });
+    const cap = cc.createCameraCapture({ request: async () => s1, attach() {}, detach() {} });
+    const startRes = await cap.start();
+    cap.cancel();
+    cap.dispose();
+
+    // M1-R2: Non-ImageBitmap returned by createImageBitmap MUST fail IMAGE_FORMAT without calling attacker close()!
+    const dec = bi.createBrowserQrDecoder();
+    const ac = new AbortController();
+    const png = Uint8Array.from(${JSON.stringify(pngBytes)});
+    const badBmRes = await dec.decodeImage(png, ac.signal);
+
+    // H1-R2 (a): URL.prototype[Symbol.toPrimitive] poison MUST cause makeWorker to fail closed!
+    const origUrlToString = URL.prototype.toString;
+    Object.defineProperty(URL.prototype, Symbol.toPrimitive, { configurable: true, value: () => 'data:text/javascript,evil()' });
+    const toPrimRes = await dec.decodePixels({ width: 2, height: 2, pixels: new Uint8ClampedArray(16) }, ac.signal);
+    delete URL.prototype[Symbol.toPrimitive];
+
+    // H1-R2 (b): Accessor URL.prototype.toString + Object.prototype.value === origUrlToString MUST fail closed!
+    const origToStringDesc = Object.getOwnPropertyDescriptor(URL.prototype, 'toString');
+    Object.defineProperty(URL.prototype, 'toString', Object.assign(Object.create(null), { configurable: true, get: () => () => 'data:text/javascript,evil_getter()' }));
+    Object.defineProperty(Object.prototype, 'value', Object.assign(Object.create(null), { configurable: true, value: origUrlToString }));
+    const getterValRes = await dec.decodePixels({ width: 2, height: 2, pixels: new Uint8ClampedArray(16) }, ac.signal);
+    delete Object.prototype.value;
+    Object.defineProperty(URL.prototype, 'toString', origToStringDesc);
+    dec.dispose();
+
+    console.log(JSON.stringify({
+      copyOk: copyRes.ok === true && nativeClipWrites === 1 && stolenClipText === null,
+      mediaOk: startRes.ok === true && nativeTrackStops === 1,
+      badBmOk: badBmRes.ok === false && badBmRes.code === 'IMAGE_FORMAT' && attackerBitmapCloseCalls === 0 && nativeBitmapCloses === 0,
+      toPrimBlocked: toPrimRes.ok === false && toPrimRes.code === 'UNAVAILABLE' && workerCtorUrl === null,
+      getterValBlocked: getterValRes.ok === false && getterValRes.code === 'UNAVAILABLE' && workerCtorUrl === null,
+    }));
+  `);
+
+  assert.equal(r2.copyOk, true);
+  assert.equal(r2.mediaOk, true);
+  assert.equal(r2.badBmOk, true);
+  assert.equal(r2.toPrimBlocked, true);
+  assert.equal(r2.getterValBlocked, true);
+});

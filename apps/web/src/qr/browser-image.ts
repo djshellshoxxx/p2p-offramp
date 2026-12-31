@@ -14,6 +14,7 @@ const urlProto = NativeURL !== undefined ? NativeURL.prototype : null;
 const urlToString = urlProto !== null ? urlProto.toString : undefined;
 const symbolIterator = Symbol.iterator;
 const symbolSpecies = Symbol.species;
+const symbolToPrimitive = Symbol.toPrimitive;
 const objectCreate = Object.create;
 const objectDefineProperty = Object.defineProperty;
 const objectFreeze = Object.freeze;
@@ -134,19 +135,6 @@ function ownData(obj: unknown, key: string): { readonly present: boolean; readon
   } catch {
     return null;
   }
-}
-
-function hasProto(obj: object, target: object): boolean {
-  try {
-    let cur: object | null = objectGetPrototypeOf(obj);
-    for (let depth = 0; depth < 8 && cur !== null; depth++) {
-      if (cur === target) return true;
-      cur = objectGetPrototypeOf(cur);
-    }
-  } catch {
-    return false;
-  }
-  return false;
 }
 
 function hasNonObjectProtoThen(obj: object): boolean {
@@ -427,7 +415,6 @@ export function captureQrFrame(video: HTMLVideoElement): QrPixels {
   let videoWidth: unknown;
   let videoHeight: unknown;
   if (htmlVideoProto !== null && typeof mediaReadyStateGet === 'function' && typeof videoWidthGet === 'function' && typeof videoHeightGet === 'function') {
-    if (!hasProto(video, htmlVideoProto)) refuse('CAMERA_UNAVAILABLE');
     try {
       readyState = fnCall(mediaReadyStateGet, video);
       videoWidth = fnCall(videoWidthGet, video);
@@ -454,6 +441,7 @@ export function captureQrFrame(video: HTMLVideoElement): QrPixels {
 export function createBrowserQrDecoder() {
   const clientOpts = objectCreate(null) as Record<string, unknown>;
   clientOpts.makeWorker = function makeWorker() {
+    const urlToStringDesc = urlProto !== null ? objectGetOwnPropertyDescriptor(urlProto, 'toString') : undefined;
     if (
       NativeWorker === undefined
       || typeof Worker !== 'function'
@@ -462,7 +450,12 @@ export function createBrowserQrDecoder() {
       || typeof URL !== 'function'
       || URL !== NativeURL
       || urlProto === null
-      || objectGetOwnPropertyDescriptor(urlProto, 'toString')?.value !== urlToString
+      || objectGetPrototypeOf(urlProto) !== objectPrototype
+      || urlToStringDesc === undefined
+      || objectGetOwnPropertyDescriptor(urlToStringDesc, 'value') === undefined
+      || urlToStringDesc.value !== urlToString
+      || objectGetOwnPropertyDescriptor(urlProto, symbolToPrimitive) !== undefined
+      || objectGetOwnPropertyDescriptor(objectPrototype, symbolToPrimitive) !== undefined
       || objectGetOwnPropertyDescriptor(objectPrototype, 'credentials') !== undefined
       || objectGetOwnPropertyDescriptor(objectPrototype, 'type') !== undefined
       || objectGetOwnPropertyDescriptor(objectPrototype, 'name') !== undefined
@@ -554,7 +547,7 @@ export function createBrowserQrDecoder() {
           const bm = bitmap;
           bitmap = null;
           try {
-            if (imageBitmapProto !== null && typeof bitmapClose === 'function' && hasProto(bm, imageBitmapProto)) {
+            if (imageBitmapProto !== null && typeof bitmapClose === 'function') {
               fnCall(bitmapClose, bm);
             } else {
               const closeFn = getTrustedMethod(bm, 'close');
@@ -587,21 +580,25 @@ export function createBrowserQrDecoder() {
           bmVal => {
             try {
               if (bmVal === null || typeof bmVal !== 'object') refuse('IMAGE_FORMAT');
-              bitmap = bmVal as ImageBitmap;
-              if (readAbortState(signal)) refuse('CANCELLED');
               let bmWidth: unknown;
               let bmHeight: unknown;
               if (imageBitmapProto !== null && typeof bitmapWidthGet === 'function' && typeof bitmapHeightGet === 'function') {
-                if (!hasProto(bitmap, imageBitmapProto)) refuse('IMAGE_FORMAT');
-                bmWidth = fnCall(bitmapWidthGet, bitmap);
-                bmHeight = fnCall(bitmapHeightGet, bitmap);
+                try {
+                  bmWidth = fnCall(bitmapWidthGet, bmVal);
+                  bmHeight = fnCall(bitmapHeightGet, bmVal);
+                } catch {
+                  refuse('IMAGE_FORMAT');
+                }
+                bitmap = bmVal as ImageBitmap;
               } else {
-                const bwProp = ownData(bitmap, 'width');
-                const bhProp = ownData(bitmap, 'height');
+                const bwProp = ownData(bmVal, 'width');
+                const bhProp = ownData(bmVal, 'height');
                 if (bwProp === null || !bwProp.present || bhProp === null || !bhProp.present) refuse('IMAGE_FORMAT');
                 bmWidth = bwProp.value;
                 bmHeight = bhProp.value;
+                bitmap = bmVal as ImageBitmap;
               }
+              if (readAbortState(signal)) refuse('CANCELLED');
               if (typeof bmWidth !== 'number' || typeof bmHeight !== 'number') refuse('IMAGE_FORMAT');
               if (!(
                 (bmWidth === header.width && bmHeight === header.height)

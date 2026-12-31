@@ -198,11 +198,26 @@ export function trustedQrContext(services: AppServices | null, trade: TradeRevie
   const chains: string[] = [];
   if (ready) {
     const reviewsProp = ownData(state, 'reviews');
-    if (reviewsProp !== null && reviewsProp.present && arrayIsArray(reviewsProp.value)) {
-      const reviews = reviewsProp.value;
+    let isReviewsArray = false;
+    let reviewsLength = 0;
+    if (reviewsProp !== null && reviewsProp.present) {
+      try {
+        if (arrayIsArray(reviewsProp.value)) {
+          const len = reviewsProp.value.length;
+          if (typeof len === 'number' && len >= 0) {
+            isReviewsArray = true;
+            reviewsLength = len;
+          }
+        }
+      } catch {
+        isReviewsArray = false;
+      }
+    }
+    if (isReviewsArray) {
+      const reviews = reviewsProp!.value as unknown[];
       const seen = objectCreate(null) as Record<string, boolean>;
       let outIdx = 0;
-      const limit = reviews.length < MAX_REVIEWS_SCAN ? reviews.length : MAX_REVIEWS_SCAN;
+      const limit = reviewsLength < MAX_REVIEWS_SCAN ? reviewsLength : MAX_REVIEWS_SCAN;
       for (let i = 0; i < limit && outIdx < MAX_TRUSTED_CHAINS; i++) {
         const itemProp = ownData(reviews, i);
         if (itemProp === null || !itemProp.present) continue;

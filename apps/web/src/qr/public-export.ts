@@ -107,19 +107,6 @@ function ownData(obj: unknown, key: string): { readonly present: boolean; readon
   }
 }
 
-function hasProto(obj: object, target: object): boolean {
-  try {
-    let cur: object | null = objectGetPrototypeOf(obj);
-    for (let depth = 0; depth < 8 && cur !== null; depth++) {
-      if (cur === target) return true;
-      cur = objectGetPrototypeOf(cur);
-    }
-  } catch {
-    return false;
-  }
-  return false;
-}
-
 function hasNonObjectProtoThen(obj: object): boolean {
   let proto: object | null;
   try {
@@ -327,11 +314,11 @@ function resolveClipboard(): { readonly clipboard: unknown; readonly writeText: 
   const nav = typeof navigator !== 'undefined' ? navigator : null;
   if (nav === null || typeof nav !== 'object') refuse('UNAVAILABLE');
   let clipboard: unknown = null;
-  if (navigatorProto !== null && typeof navigatorClipboardGet === 'function' && hasProto(nav, navigatorProto)) {
+  if (navigatorProto !== null && typeof navigatorClipboardGet === 'function') {
     try {
       clipboard = fnCall(navigatorClipboardGet, nav);
     } catch {
-      clipboard = null;
+      refuse('UNAVAILABLE');
     }
   } else {
     const prop = ownData(nav, 'clipboard');
@@ -339,7 +326,7 @@ function resolveClipboard(): { readonly clipboard: unknown; readonly writeText: 
   }
   if (clipboard === null || typeof clipboard !== 'object') refuse('UNAVAILABLE');
 
-  if (clipboardProto !== null && typeof clipboardWriteText === 'function' && hasProto(clipboard, clipboardProto)) {
+  if (clipboardProto !== null && typeof clipboardWriteText === 'function') {
     return {
       __proto__: null,
       clipboard,
@@ -399,7 +386,6 @@ export function downloadPublicQrText(text: string): void {
 
   let body: unknown = null;
   if (docProto !== null && typeof docBodyGet === 'function') {
-    if (!hasProto(doc, docProto)) refuse('UNAVAILABLE');
     try {
       body = fnCall(docBodyGet, doc);
     } catch {

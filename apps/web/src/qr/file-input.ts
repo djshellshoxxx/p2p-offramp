@@ -174,18 +174,23 @@ function hasProto(obj: object, target: object): boolean {
 
 function readFileInfo(file: unknown): { readonly size: number; readonly read: () => unknown } {
   if (file === null || typeof file !== 'object') refuse('INVALID_INPUT');
-  if (blobProto !== null && typeof blobSizeGet === 'function' && typeof blobArrayBuffer === 'function' && hasProto(file, blobProto)) {
+  if (typeof blobSizeGet === 'function' && typeof blobArrayBuffer === 'function') {
+    let isNativeBlob = false;
     let blobSize = -1;
     try {
       blobSize = fnCall(blobSizeGet, file) as number;
+      isNativeBlob = true;
     } catch {
-      return refuse('INVALID_INPUT');
+      isNativeBlob = false;
     }
-    return {
-      __proto__: null,
-      size: blobSize,
-      read: () => fnCall(blobArrayBuffer, file as Blob),
-    } as unknown as { readonly size: number; readonly read: () => unknown };
+    if (isNativeBlob) {
+      return {
+        __proto__: null,
+        size: blobSize,
+        read: () => fnCall(blobArrayBuffer, file as Blob),
+      } as unknown as { readonly size: number; readonly read: () => unknown };
+    }
+    if (blobProto !== null && hasProto(file, blobProto)) refuse('INVALID_INPUT');
   }
   const sizeProp = ownData(file, 'size');
   if (sizeProp === null || !sizeProp.present || typeof sizeProp.value !== 'number') refuse('INVALID_INPUT');

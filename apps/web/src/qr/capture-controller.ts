@@ -93,19 +93,6 @@ function ownData(obj: unknown, key: string): { readonly present: boolean; readon
   }
 }
 
-function hasProto(obj: object, target: object): boolean {
-  try {
-    let cur: object | null = objectGetPrototypeOf(obj);
-    for (let depth = 0; depth < 8 && cur !== null; depth++) {
-      if (cur === target) return true;
-      cur = objectGetPrototypeOf(cur);
-    }
-  } catch {
-    return false;
-  }
-  return false;
-}
-
 function hasNonObjectProtoThen(obj: object): boolean {
   let proto: object | null;
   try {
@@ -284,11 +271,19 @@ function observeOutcome(value: unknown, onOk: (val: unknown) => void, onErr: (er
   safeOk(value);
 }
 
+function safeIsArray(value: unknown): value is unknown[] {
+  try {
+    return arrayIsArray(value);
+  } catch {
+    return refuse('INVALID_INPUT');
+  }
+}
+
 function stop(stream: CameraStream | null): void {
   if (!stream) return;
   try {
     let tracks: unknown;
-    if (mediaStreamProto !== null && typeof mediaStreamGetTracks === 'function' && hasProto(stream, mediaStreamProto)) {
+    if (mediaStreamProto !== null && typeof mediaStreamGetTracks === 'function') {
       tracks = fnCall(mediaStreamGetTracks, stream as unknown as MediaStream);
     } else {
       const getTracks = getTrustedMethod(stream, 'getTracks');
@@ -302,7 +297,7 @@ function stop(stream: CameraStream | null): void {
         if (trackDesc === undefined || objectGetOwnPropertyDescriptor(trackDesc, 'value') === undefined) continue;
         const track = trackDesc.value;
         if (track === null || typeof track !== 'object') continue;
-        if (mediaStreamTrackProto !== null && typeof mediaStreamTrackStop === 'function' && hasProto(track, mediaStreamTrackProto)) {
+        if (mediaStreamTrackProto !== null && typeof mediaStreamTrackStop === 'function') {
           fnCall(mediaStreamTrackStop, track as unknown as MediaStreamTrack);
         } else {
           const stopFn = getTrustedMethod(track, 'stop');
@@ -314,7 +309,7 @@ function stop(stream: CameraStream | null): void {
 }
 
 export function createCameraCapture<S extends CameraStream>(options: CameraCaptureOptions<S>) {
-  if (options === null || typeof options !== 'object' || arrayIsArray(options)) {
+  if (options === null || typeof options !== 'object' || safeIsArray(options)) {
     refuse('INVALID_INPUT');
   }
   const requestFn = getTrustedMethod(options, 'request');
