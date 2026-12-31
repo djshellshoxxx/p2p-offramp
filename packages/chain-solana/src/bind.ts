@@ -556,7 +556,7 @@ function snapshotJsonValue(value: unknown, depth: number, state: SnapshotState, 
   const out = objectCreate(objectProto) as Record<string, unknown>;
   for (let i = 0; i < ownKeys.length; i++) {
     const k = ownKeys[i]!;
-    if (typeof k !== 'string') return failLocal(code);
+    if (typeof k !== 'string' || k.length > 256) return failLocal(code);
     let desc: PropertyDescriptor | undefined;
     try { desc = objectGetOwnPropertyDescriptor(value, k); } catch { return failLocal(code); }
     if (!isOwnEnumData(desc)) return failLocal(code);

@@ -189,7 +189,7 @@ test('bind: resolveDeployment, bindTrade, registry snapshot bounds, terms parity
   assert.equal(regGetterHits, 0, 'registry getters must never be invoked');
 
   // Registry JSON snapshot rejects Proxies (top-level & nested), -0, NaN, Infinity, cycles, depth>8,
-  // nodes>2048, keys>64, array len>128, oversized strings>4096, reparented Uint8Array & boxed String.
+  // nodes>2048, keys>64, key len>256, array len>128, strings>4096, reparented Uint8Array & boxed String.
   const cycNet = { ...baseReg.network(NETWORK_ID) };
   cycNet.self = cycNet;
   let deep = { leaf: 1 };
@@ -212,6 +212,8 @@ test('bind: resolveDeployment, bindTrade, registry snapshot bounds, terms parity
     { ...baseReg.network(NETWORK_ID), extra: Number.NaN },
     { ...baseReg.network(NETWORK_ID), extra: Infinity },
     { ...baseReg.network(NETWORK_ID), extra: 'x'.repeat(4097) },
+    { ...baseReg.network(NETWORK_ID), ['k'.repeat(257)]: 1 },
+    { ...baseReg.network(NETWORK_ID), ['k'.repeat(20_000_000)]: 1 },
     { ...baseReg.network(NETWORK_ID), extra: deep },
     { ...baseReg.network(NETWORK_ID), extra: manyKeys },
     { ...baseReg.network(NETWORK_ID), extra: manyNodes },
