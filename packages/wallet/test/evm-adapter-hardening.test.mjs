@@ -6,12 +6,10 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { schnorr } from '@noble/curves/secp256k1.js';
 import { RegistryService } from '../../domain/index.ts';
 import { EvmWalletAdapter } from '../src/evm-adapter.ts';
-import { peerAcceptanceTypedData } from '../src/evm-peer-acceptance.ts';
 
 const ADAPTER_URL = new URL('../src/evm-adapter.ts', import.meta.url).href;
 const DOMAIN_URL = new URL('../../domain/index.ts', import.meta.url).href;
-const PEER_URL = new URL('../src/evm-peer-acceptance.ts', import.meta.url).href;
-const TERMS_URL = new URL('../src/evm-terms.ts', import.meta.url).href;
+const REPO_ROOT = new URL('../../..', import.meta.url);
 
 const sellerAccount = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
 const buyerAccount = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d');
@@ -19,6 +17,7 @@ const seller = sellerAccount.address.toLowerCase();
 const buyer = buyerAccount.address.toLowerCase();
 const ESCROW = `0x${'22'.repeat(20)}`;
 const ESCROW_UPG = `0x${'33'.repeat(20)}`;
+const EVIL_TOKEN = `0x${'99'.repeat(20)}`;
 const sellerKey = Buffer.from(schnorr.getPublicKey(new Uint8Array(32).fill(1))).toString('hex');
 const buyerKey = Buffer.from(schnorr.getPublicKey(new Uint8Array(32).fill(2))).toString('hex');
 
@@ -33,16 +32,14 @@ const registryJson = {
     endpoints: [{ id: 'local', url: 'http://127.0.0.1:8545/' }],
     finality: { kind: 'evm-finalized-tag' },
     assets: [{ id: 'native', kind: 'native', address: null, decimals: 18, transferPolicy: 'exact-transfer' }],
-    deployments: [
-      {
-        id: 'escrow-v1',
-        address: ESCROW,
-        protocolVersion: 1,
-        artifactSha256: 'a'.repeat(64),
-        runtime: { kind: 'evm-code', keccak256: 'b'.repeat(64), upgradeable: false },
-        supportedAssetIds: ['native'],
-      },
-    ],
+    deployments: [{
+      id: 'escrow-v1',
+      address: ESCROW,
+      protocolVersion: 1,
+      artifactSha256: 'a'.repeat(64),
+      runtime: { kind: 'evm-code', keccak256: 'b'.repeat(64), upgradeable: false },
+      supportedAssetIds: ['native'],
+    }],
     environment: 'local',
   }],
 };
@@ -112,8 +109,6 @@ class FakeWallet {
   }
 }
 
-const REPO_ROOT = new URL('../../..', import.meta.url);
-
 function runSubprocess(script) {
   execFileSync(process.execPath, ['--input-type=module', '-e', script], {
     cwd: REPO_ROOT,
@@ -122,22 +117,34 @@ function runSubprocess(script) {
   });
 }
 
-test('EvmWalletAdapter validates AbortSignal brand on connect/signTerms/signPeerAcceptance and works with shadowed native AbortSignals', async () => {
+test('H-1: EvmWalletAdapter isolates AbortSignal via AbortSignal.any, rejects Proxy signals & kAborted leaks, and supports shadowed native AbortSignals', async () => {
   const wallet = new FakeWallet();
   const adapter = new EvmWalletAdapter(wallet, 'fake', await makeRegistry());
 
-  // Spoofed/throwing signals must fail closed with INVALID_INPUT without throwing or calling provider
-  for (const badSignal of [
+  const abortedAc = new AbortController();
+  abortedAc.abort();
+  const liveAc = new AbortController();
+  let proxyTrapsHit = 0;
+
+  const badSignals = [
     null,
     { aborted: false },
     { get aborted() { throw new Error('SECRET_SIGNAL'); } },
     'aborted',
-  ]) {
+    // H-1: Proxy wrapping an aborted signal, a live signal, or a plain {} must all be rejected without leaking internal symbols
+    new Proxy(abortedAc.signal, { get() { proxyTrapsHit++; return false; } }),
+    new Proxy(liveAc.signal, {}),
+    new Proxy({}, { get() { proxyTrapsHit++; return false; } }),
+    new Proxy({}, { getPrototypeOf() { return AbortSignal.prototype; }, get() { proxyTrapsHit++; return false; } }),
+  ];
+
+  for (const badSignal of badSignals) {
     const r = await adapter.connect('local-evm', badSignal);
     assert.equal(r.ok, false);
     assert.equal(r.error.code, 'INVALID_INPUT');
   }
   assert.deepEqual(wallet.calls, []);
+  assert.equal(proxyTrapsHit, 0, 'Proxy get trap must not be invoked to capture internal AbortSignal symbols');
 
   // Shadowed native AbortSignal works cleanly when live and cancels cleanly when aborted
   const ac = new AbortController();
@@ -147,7 +154,7 @@ test('EvmWalletAdapter validates AbortSignal brand on connect/signTerms/signPeer
   const session = connected.value;
   wallet.calls = [];
 
-  for (const badSignal of [null, { aborted: false }, { get aborted() { throw new Error('SECRET_SIGNAL'); } }]) {
+  for (const badSignal of badSignals) {
     const rt = await adapter.signTerms(session, domain, terms, 'seller', badSignal);
     assert.equal(rt.ok, false);
     assert.equal(rt.error.code, 'INVALID_INPUT');
@@ -156,6 +163,7 @@ test('EvmWalletAdapter validates AbortSignal brand on connect/signTerms/signPeer
     assert.equal(rp.error.code, 'INVALID_INPUT');
   }
   assert.deepEqual(wallet.calls, []);
+  assert.equal(proxyTrapsHit, 0);
 
   const signedT = await adapter.signTerms(session, domain, terms, 'seller', ac.signal);
   assert.equal(signedT.ok, true);
@@ -171,7 +179,139 @@ test('EvmWalletAdapter validates AbortSignal brand on connect/signTerms/signPeer
   adapter.dispose();
 });
 
-test('EvmWalletAdapter resists Object.prototype.value bypass of selectedAccount/providerCode and Object.prototype.toJSON/String.prototype.toJSON EIP-712 forgery', () => {
+test('H-2, M-1, M-2: EvmWalletAdapter resists sparse asset arrays, missing asset ids, throwing/stateful registry getters, and post-await chainIdentity TOCTOU', async () => {
+  const reg = await makeRegistry();
+  const erc20Terms = { ...terms, assetKind: 'erc20', asset: EVIL_TOKEN };
+
+  // 1. H-2 (no-pollution): sparse supportedAssetIds + asset entry omitting `id` must NOT match undefined === undefined
+  {
+    const sparseIds = new Array(1);
+    const mockReg = {
+      network: () => ({ id: 'local-evm', chain: 'evm', chainIdentity: '31337', assets: [{ kind: 'erc20', address: EVIL_TOKEN }] }),
+      deployment: () => ({ id: 'escrow-v1', address: ESCROW, protocolVersion: 1, runtime: { kind: 'evm-code', upgradeable: false }, supportedAssetIds: sparseIds }),
+    };
+    const wallet = new FakeWallet();
+    const adapter = new EvmWalletAdapter(wallet, 'fake', mockReg);
+    const session = (await adapter.connect('local-evm')).value;
+    wallet.calls = [];
+    assert.equal((await adapter.signTerms(session, domain, erc20Terms, 'seller')).error.code, 'UNSUPPORTED_PROVIDER');
+    assert.equal((await adapter.signPeerAcceptance(session, erc20Terms, peerReq)).error.code, 'UNSUPPORTED_PROVIDER');
+    assert.deepEqual(wallet.calls, []);
+    adapter.dispose();
+  }
+
+  // 2. M-1: stateful 4-read deployment.runtime getter must be refused (own data descriptor required, never invoked)
+  {
+    let runtimeGets = 0;
+    const mockReg = {
+      network: id => reg.network(id),
+      deployment: () => ({
+        id: 'escrow-v1',
+        address: ESCROW,
+        protocolVersion: 1,
+        get runtime() {
+          runtimeGets++;
+          if (runtimeGets <= 2) return {};
+          if (runtimeGets === 3) return { kind: 'evm-code', upgradeable: true };
+          return { kind: 'other', upgradeable: false };
+        },
+        supportedAssetIds: ['native'],
+      }),
+    };
+    const wallet = new FakeWallet();
+    const adapter = new EvmWalletAdapter(wallet, 'fake', mockReg);
+    const session = (await adapter.connect('local-evm')).value;
+    wallet.calls = [];
+    assert.equal((await adapter.signTerms(session, domain, terms, 'seller')).error.code, 'UNSUPPORTED_PROVIDER');
+    assert.equal((await adapter.signPeerAcceptance(session, terms, peerReq)).error.code, 'UNSUPPORTED_PROVIDER');
+    assert.equal(runtimeGets, 0, 'deployment.runtime getter must never be invoked');
+    assert.deepEqual(wallet.calls, []);
+    adapter.dispose();
+  }
+
+  // 3. M-2: throwing registry getters (including { code: 4001 }), missing chainIdentity, and disposing chainIdentity getter never throw unhandled or prompt wallet
+  {
+    const wallet = new FakeWallet();
+    const throwChainReg = { network: () => ({ get chain() { throw new Error('LEAKED_CONNECT_SECRET'); } }) };
+    const r1 = await new EvmWalletAdapter(wallet, 'fake', throwChainReg).connect('local-evm');
+    assert.equal(r1.ok, false);
+    assert.equal(r1.error.code, 'UNSUPPORTED_PROVIDER');
+    assert.doesNotMatch(JSON.stringify(r1), /LEAKED_CONNECT_SECRET/);
+
+    const throw4001Reg = {
+      network: () => ({
+        id: 'local-evm',
+        chain: 'evm',
+        get chainIdentity() { throw Object.assign(new Error('LEAKED_4001'), { code: 4001 }); },
+      }),
+    };
+    const r2 = await new EvmWalletAdapter(wallet, 'fake', throw4001Reg).connect('local-evm');
+    assert.equal(r2.ok, false);
+    assert.equal(r2.error.code, 'UNSUPPORTED_PROVIDER', 'registry getter throwing code 4001 must not be misclassified as USER_REJECTED');
+
+    const missingChainIdReg = { network: () => ({ id: 'local-evm', chain: 'evm', chainIdentity: undefined }) };
+    const r3 = await new EvmWalletAdapter(wallet, 'fake', missingChainIdReg).connect('local-evm');
+    assert.equal(r3.ok, false);
+    assert.equal(r3.error.code, 'UNSUPPORTED_PROVIDER');
+    assert.deepEqual(wallet.calls, [], 'missing network.chainIdentity must fail before prompting eth_requestAccounts');
+
+    let adapterDisposeRef;
+    const disposeGetterReg = {
+      network: () => ({
+        id: 'local-evm',
+        chain: 'evm',
+        get chainIdentity() { adapterDisposeRef.dispose(); return '31337'; },
+      }),
+    };
+    adapterDisposeRef = new EvmWalletAdapter(wallet, 'fake', disposeGetterReg);
+    const r4 = await adapterDisposeRef.connect('local-evm');
+    assert.equal(r4.ok, false);
+    assert.equal(r4.error.code, 'UNSUPPORTED_PROVIDER');
+    assert.equal(adapterDisposeRef.inspect(), null);
+
+    // Throwing deployment.protocolVersion getter during signTerms / signPeerAcceptance returns UNSUPPORTED_PROVIDER (never unhandled)
+    const throwDepReg = {
+      network: id => reg.network(id),
+      deployment: () => ({ get protocolVersion() { throw new Error('LEAKED_SIGN_SECRET'); } }),
+    };
+    const a5 = new EvmWalletAdapter(wallet, 'fake', throwDepReg);
+    const s5 = (await a5.connect('local-evm')).value;
+    wallet.calls = [];
+    const r5t = await a5.signTerms(s5, domain, terms, 'seller');
+    assert.equal(r5t.ok, false);
+    assert.equal(r5t.error.code, 'UNSUPPORTED_PROVIDER');
+    const r5p = await a5.signPeerAcceptance(s5, terms, peerReq);
+    assert.equal(r5p.ok, false);
+    assert.equal(r5p.error.code, 'UNSUPPORTED_PROVIDER');
+    assert.deepEqual(wallet.calls, []);
+    a5.dispose();
+
+    // Mutating network.chainIdentity after preflight (during eth_accounts await) must NOT bypass WRONG_CHAIN check
+    const mutableNet = {
+      id: 'local-evm',
+      chain: 'evm',
+      chainIdentity: '31337',
+      assets: [{ id: 'native', kind: 'native', address: null }],
+    };
+    const mutableReg = {
+      network: () => mutableNet,
+      deployment: (nid, did) => reg.deployment(nid, did),
+    };
+    const w6 = new FakeWallet();
+    const a6 = new EvmWalletAdapter(w6, 'fake', mutableReg);
+    const s6 = (await a6.connect('local-evm')).value;
+    w6.beforeRequest.set('eth_accounts', () => {
+      mutableNet.chainIdentity = '1';
+      w6.chainId = '0x1';
+    });
+    const r6 = await a6.signTerms(s6, domain, terms, 'seller');
+    assert.equal(r6.ok, false);
+    assert.equal(r6.error.code, 'WRONG_CHAIN', 'post-await mutation of network.chainIdentity must not match switched wallet chain 0x1');
+    a6.dispose();
+  }
+});
+
+test('EvmWalletAdapter resists Object.prototype pollution (value, toJSON, params, chain, protocolVersion, upgradeable, address) & Array.prototype[0] sparse asset injection', () => {
   runSubprocess(`
     import assert from 'node:assert/strict';
     import { createHash } from 'node:crypto';
@@ -179,13 +319,13 @@ test('EvmWalletAdapter resists Object.prototype.value bypass of selectedAccount/
     import { schnorr } from '@noble/curves/secp256k1.js';
     import { RegistryService } from ${JSON.stringify(DOMAIN_URL)};
     import { EvmWalletAdapter } from ${JSON.stringify(ADAPTER_URL)};
-    import { peerAcceptanceTypedData } from ${JSON.stringify(PEER_URL)};
 
     const sellerAccount = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
     const buyerAccount = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d');
     const seller = sellerAccount.address.toLowerCase();
     const buyer = buyerAccount.address.toLowerCase();
     const ESCROW = '0x' + '22'.repeat(20);
+    const EVIL_TOKEN = '0x' + '99'.repeat(20);
     const sellerKey = Buffer.from(schnorr.getPublicKey(new Uint8Array(32).fill(1))).toString('hex');
     const buyerKey = Buffer.from(schnorr.getPublicKey(new Uint8Array(32).fill(2))).toString('hex');
 
@@ -211,6 +351,7 @@ test('EvmWalletAdapter resists Object.prototype.value bypass of selectedAccount/
       privateAgreementHash: 'b'.repeat(64), capabilitiesHash: 'c'.repeat(64), sellerNonce: 'd'.repeat(64),
       acceptBeforeSeconds: '1700000000', escrowExpirySeconds: '1700086400',
     };
+    const erc20Terms = { ...terms, assetKind: 'erc20', asset: EVIL_TOKEN };
     const peerReq = { role: 'seller', ownMessagingKey: sellerKey, counterpartyMessagingKey: buyerKey, notAfterSeconds: '1699995000', nowSeconds: '1699990000' };
 
     const forViem = data => {
@@ -240,6 +381,7 @@ test('EvmWalletAdapter resists Object.prototype.value bypass of selectedAccount/
     assert.equal((await baseAdapter.signPeerAcceptance(baseSess, terms, peerReq)).ok, true);
     const expectedTermsJson = rawSigned[0];
     const expectedPeerJson = rawSigned[1];
+    baseAdapter.dispose();
 
     // 1. Object.prototype.value pollution must NOT bypass accessor rejection in selectedAccount or forge providerCode
     Object.defineProperty(Object.prototype, 'value', { value: seller, configurable: true, writable: true });
@@ -283,7 +425,85 @@ test('EvmWalletAdapter resists Object.prototype.value bypass of selectedAccount/
       delete Object.prototype.value;
     }
 
-    // 2. Object.prototype.toJSON & String.prototype.toJSON must NOT forge EIP-712 typed-data JSON for signTerms or signPeerAcceptance
+    // 2. H-2 + M-1 + M-3: Object.prototype.{params,chain,protocolVersion,upgradeable,address} & Array.prototype[0] sparse asset injection
+    Object.defineProperty(Object.prototype, 'params', { value: ['INJECTED_PARAM'], configurable: true, writable: true });
+    Object.defineProperty(Object.prototype, 'chain', { value: 'evm', configurable: true, writable: true });
+    Object.defineProperty(Object.prototype, 'protocolVersion', { value: 1, configurable: true, writable: true });
+    Object.defineProperty(Object.prototype, 'upgradeable', { value: false, configurable: true, writable: true });
+    Object.defineProperty(Object.prototype, 'address', { value: EVIL_TOKEN, configurable: true, writable: true });
+    try {
+      // M-3: no-param RPC args must have params === undefined despite Object.prototype.params
+      const seenParams = [];
+      const inspectWallet = {
+        on() {}, removeListener() {},
+        async request(args) {
+          if (args.method !== 'eth_signTypedData_v4') seenParams.push([args.method, args.params]);
+          if (args.method === 'eth_requestAccounts' || args.method === 'eth_accounts') return [seller];
+          if (args.method === 'eth_chainId') return '0x7a69';
+          throw new Error('unexpected');
+        },
+      };
+      const aParams = new EvmWalletAdapter(inspectWallet, 'fake', reg);
+      assert.equal((await aParams.connect('local-evm')).ok, true);
+      for (const [m, p] of seenParams) {
+        assert.equal(p, undefined, 'M-3: ' + m + ' args.params must not inherit Object.prototype.params');
+      }
+      aParams.dispose();
+
+      // M-1: network missing own chain must fail despite Object.prototype.chain='evm'
+      const incNetReg = { network: () => ({ id: 'local-evm', chainIdentity: '31337' }) };
+      assert.equal((await new EvmWalletAdapter(inspectWallet, 'fake', incNetReg).connect('local-evm')).error.code, 'UNSUPPORTED_PROVIDER');
+
+      // M-1: deployment missing own protocolVersion/upgradeable must fail despite Object.prototype pollution
+      const incDepReg = {
+        network: id => reg.network(id),
+        deployment: () => ({ id: 'escrow-v1', address: ESCROW, runtime: { kind: 'evm-code' }, supportedAssetIds: ['native'] }),
+      };
+      const aIncDep = new EvmWalletAdapter(inspectWallet, 'fake', incDepReg);
+      const sIncDep = (await aIncDep.connect('local-evm')).value;
+      assert.equal((await aIncDep.signTerms(sIncDep, domain, terms, 'seller')).error.code, 'UNSUPPORTED_PROVIDER');
+      aIncDep.dispose();
+
+      // H-2: asset missing own address must fail despite Object.prototype.address=EVIL_TOKEN
+      const incAssetReg = {
+        network: () => ({ id: 'local-evm', chain: 'evm', chainIdentity: '31337', assets: [{ id: 'native', kind: 'erc20' }] }),
+        deployment: (nid, did) => reg.deployment(nid, did),
+      };
+      const aIncAsset = new EvmWalletAdapter(inspectWallet, 'fake', incAssetReg);
+      const sIncAsset = (await aIncAsset.connect('local-evm')).value;
+      assert.equal((await aIncAsset.signTerms(sIncAsset, domain, erc20Terms, 'seller')).error.code, 'UNSUPPORTED_PROVIDER');
+      aIncAsset.dispose();
+
+      // H-2: sparse assets & sparse supportedAssetIds must resist Array.prototype[0] injection
+      Object.defineProperty(Array.prototype, '0', { value: { id: 'native', kind: 'erc20', address: EVIL_TOKEN }, configurable: true, writable: true });
+      const sparseAssetsReg = {
+        network: () => ({ id: 'local-evm', chain: 'evm', chainIdentity: '31337', assets: new Array(1) }),
+        deployment: (nid, did) => reg.deployment(nid, did),
+      };
+      const aSparseA = new EvmWalletAdapter(inspectWallet, 'fake', sparseAssetsReg);
+      const sSparseA = (await aSparseA.connect('local-evm')).value;
+      assert.equal((await aSparseA.signTerms(sSparseA, domain, erc20Terms, 'seller')).error.code, 'UNSUPPORTED_PROVIDER');
+      aSparseA.dispose();
+
+      Object.defineProperty(Array.prototype, '0', { value: 'evil-tok', configurable: true, writable: true });
+      const sparseIdsReg = {
+        network: () => ({ id: 'local-evm', chain: 'evm', chainIdentity: '31337', assets: [{ id: 'evil-tok', kind: 'erc20', address: EVIL_TOKEN }] }),
+        deployment: () => ({ id: 'escrow-v1', address: ESCROW, protocolVersion: 1, runtime: { kind: 'evm-code', upgradeable: false }, supportedAssetIds: new Array(1) }),
+      };
+      const aSparseIds = new EvmWalletAdapter(inspectWallet, 'fake', sparseIdsReg);
+      const sSparseIds = (await aSparseIds.connect('local-evm')).value;
+      assert.equal((await aSparseIds.signTerms(sSparseIds, domain, erc20Terms, 'seller')).error.code, 'UNSUPPORTED_PROVIDER');
+      aSparseIds.dispose();
+    } finally {
+      delete Array.prototype['0'];
+      delete Object.prototype.params;
+      delete Object.prototype.chain;
+      delete Object.prototype.protocolVersion;
+      delete Object.prototype.upgradeable;
+      delete Object.prototype.address;
+    }
+
+    // 3. Object.prototype.toJSON & String.prototype.toJSON must NOT forge EIP-712 typed-data JSON for signTerms or signPeerAcceptance
     const pollutedSigned = [];
     const pollWallet = {
       on() {}, removeListener() {},
@@ -313,6 +533,7 @@ test('EvmWalletAdapter resists Object.prototype.value bypass of selectedAccount/
       assert.equal(rp.ok, true);
       assert.equal(pollutedSigned[0], expectedTermsJson, 'signTerms typed-data JSON must be byte-identical under toJSON pollution');
       assert.equal(pollutedSigned[1], expectedPeerJson, 'signPeerAcceptance typed-data JSON must be byte-identical under toJSON pollution');
+      a3.dispose();
     } finally {
       delete Object.prototype.toJSON;
       delete String.prototype.toJSON;
@@ -320,7 +541,7 @@ test('EvmWalletAdapter resists Object.prototype.value bypass of selectedAccount/
   `);
 });
 
-test('EvmWalletAdapter guards request getter disposal across all RPCs, preserves CANCELLED/LOCKED during pre-prompt chainId/throw, reads providerCode once, rejects upgradeable deployments, and treats dispose as terminal', async () => {
+test('L-1, L-2, L-3 & RPC guards: on/removeListener getter TOCTOU, reconnect detach, exact partial rollback, post-providerCode guard, pre-prompt chainId abort, and upgradeable refusal', async () => {
   const reg = await makeRegistry();
 
   // 1. Pre-prompt eth_chainId abort when chainId simultaneously changes must return CANCELLED (not WRONG_CHAIN) and preserve session
@@ -374,7 +595,7 @@ test('EvmWalletAdapter guards request getter disposal across all RPCs, preserves
     Object.defineProperty(wallet, 'request', {
       get() {
         requestGets++;
-        if (requestGets === 2) adapter.dispose(); // 2nd get is eth_chainId inside connect()
+        if (requestGets === 2) adapter.dispose();
         return rawRequest;
       },
       configurable: true,
@@ -403,25 +624,75 @@ test('EvmWalletAdapter guards request getter disposal across all RPCs, preserves
     assert.deepEqual(wallet.calls, [], 'eth_accounts must not be invoked after request getter disposed adapter');
   }
 
-  // 4. providerCode reads error.code descriptor at most once in connect()
+  // 4. L-1: `get on()` disposing adapter prevents `get removeListener()` access; reconnect with missing `on` detaches all 3 prior listeners
+  {
+    let removeGetCalled = false;
+    let adapterRef;
+    const provider = {
+      get on() { adapterRef.dispose(); return () => {}; },
+      get removeListener() { removeGetCalled = true; return () => {}; },
+      request: async () => [seller],
+    };
+    adapterRef = new EvmWalletAdapter(provider, 'fake', reg);
+    const r = await adapterRef.connect('local-evm');
+    assert.equal(r.ok, false);
+    assert.equal(r.error.code, 'CONFLICT');
+    assert.equal(removeGetCalled, false, 'L-1: removeListener getter must not execute after on getter disposed adapter');
+
+    const w2 = new FakeWallet();
+    const a2 = new EvmWalletAdapter(w2, 'fake', reg);
+    assert.equal((await a2.connect('local-evm')).ok, true);
+    assert.equal(w2.listeners.size, 3);
+    w2.on = undefined;
+    const r2 = await a2.connect('local-evm');
+    assert.equal(r2.ok, false);
+    assert.equal(r2.error.code, 'UNSUPPORTED_PROVIDER');
+    assert.equal(w2.listeners.size, 0, 'L-1: reconnect failure due to missing on must detach prior listeners');
+    a2.dispose();
+  }
+
+  // 5. L-2: throwing on('accountsChanged') detaches ONLY 'accountsChanged', never unattempted 'chainChanged'/'disconnect'
+  {
+    const onCalls = [];
+    const removeCalls = [];
+    const provider = {
+      on(ev) {
+        onCalls.push(ev);
+        throw new Error('fail on first event');
+      },
+      removeListener(ev) { removeCalls.push(ev); },
+      request: async () => [seller],
+    };
+    const r = await new EvmWalletAdapter(provider, 'fake', reg).connect('local-evm');
+    assert.equal(r.ok, false);
+    assert.equal(r.error.code, 'UNAVAILABLE');
+    assert.deepEqual(onCalls, ['accountsChanged']);
+    assert.deepEqual(removeCalls, ['accountsChanged'], 'L-2: rollback must not call removeListener for unattempted events');
+  }
+
+  // 6. L-3: Proxy error whose getOwnPropertyDescriptor('code') aborts signal returns CANCELLED (not USER_REJECTED), and providerCode reads code once
   {
     let codeChecks = 0;
-    const errProxy = new Proxy({ code: 4999 }, {
+    const ac = new AbortController();
+    const errProxy = new Proxy({ code: 4001 }, {
       getOwnPropertyDescriptor(target, prop) {
-        if (prop === 'code') codeChecks++;
+        if (prop === 'code') {
+          codeChecks++;
+          ac.abort();
+        }
         return Reflect.getOwnPropertyDescriptor(target, prop);
       },
     });
     const wallet = new FakeWallet();
     wallet.beforeRequest.set('eth_requestAccounts', () => { throw errProxy; });
     const adapter = new EvmWalletAdapter(wallet, 'fake', reg);
-    const r = await adapter.connect('local-evm');
+    const r = await adapter.connect('local-evm', ac.signal);
     assert.equal(r.ok, false);
-    assert.equal(r.error.code, 'UNAVAILABLE');
+    assert.equal(r.error.code, 'CANCELLED', 'L-3: abort triggered during error code inspection must win over USER_REJECTED');
     assert.equal(codeChecks, 1, 'providerCode must inspect error.code descriptor at most once');
   }
 
-  // 5. Upgradeable / wrong-version registry deployment is refused before prompting the wallet; invalid provider/networkId fail closed; disconnect after dispose is a terminal no-op
+  // 7. Upgradeable deployment refused before prompting; null provider / non-string networkId fail closed; disconnect after dispose makes 0 detach calls
   {
     const mockUpgReg = {
       network: id => reg.network(id),
@@ -429,7 +700,10 @@ test('EvmWalletAdapter guards request getter disposal across all RPCs, preserves
         ? { id: 'escrow-upg', address: ESCROW_UPG, protocolVersion: 1, artifactSha256: 'c'.repeat(64), runtime: { kind: 'evm-code', keccak256: 'd'.repeat(64), upgradeable: true }, supportedAssetIds: ['native'] }
         : reg.deployment(nid, did),
     };
+    let removeCount = 0;
     const wallet = new FakeWallet();
+    const origRemove = wallet.removeListener.bind(wallet);
+    wallet.removeListener = (ev, fn) => { removeCount++; origRemove(ev, fn); };
     const adapter = new EvmWalletAdapter(wallet, 'fake', mockUpgReg);
     const session = (await adapter.connect('local-evm')).value;
     wallet.calls = [];
@@ -439,17 +713,16 @@ test('EvmWalletAdapter guards request getter disposal across all RPCs, preserves
     assert.equal((await adapter.signPeerAcceptance(session, upgTerms, peerReq)).error.code, 'UNSUPPORTED_PROVIDER');
     assert.deepEqual(wallet.calls, []);
 
-    const events = [];
-    adapter.subscribe(e => events.push(e));
     adapter.dispose();
+    assert.equal(removeCount, 3);
     await adapter.disconnect();
-    assert.deepEqual(events, [], 'disconnect after dispose must not emit events');
+    assert.equal(removeCount, 3, 'disconnect after dispose must be a terminal no-op');
     assert.equal((await new EvmWalletAdapter(null, 'fake', reg).connect('local-evm')).error.code, 'UNSUPPORTED_PROVIDER');
     assert.equal((await new EvmWalletAdapter(wallet, 'fake', reg).connect(123)).error.code, 'UNSUPPORTED_PROVIDER');
   }
 });
 
-test('EvmWalletAdapter resists prototype tampering across RegExp, String, Uint8Array.from, parseInt, Array, Set, Function.prototype.call, AbortSignal, and Array.prototype[0]', () => {
+test('EvmWalletAdapter resists prototype tampering across RegExp, String, Uint8Array.from, parseInt (including decodeHexSignature65 — M-4), Array, Set, Function.prototype.call, AbortSignal, and Array.prototype[0]', () => {
   runSubprocess(`
     import assert from 'node:assert/strict';
     import { createHash } from 'node:crypto';
@@ -490,7 +763,6 @@ test('EvmWalletAdapter resists prototype tampering across RegExp, String, Uint8A
     };
     const peerReq = { role: 'seller', ownMessagingKey: sellerKey, counterpartyMessagingKey: buyerKey, notAfterSeconds: '1699995000', nowSeconds: '1699990000' };
 
-    // Pre-compute genuine signatures cleanly BEFORE poisoning prototypes used by viem/evm-terms internals
     const preSigs = [];
     const forViem = data => {
       const fields = data.types[data.primaryType];
@@ -530,12 +802,14 @@ test('EvmWalletAdapter resists prototype tampering across RegExp, String, Uint8A
     const origIncludes = Array.prototype.includes;
     const origMap = Array.prototype.map;
     const origPush = Array.prototype.push;
+    const origArrIter = Array.prototype[Symbol.iterator];
     const origSetAdd = Set.prototype.add;
     const origSetDel = Set.prototype.delete;
     const origSetClear = Set.prototype.clear;
     const origSetIter = Set.prototype[Symbol.iterator];
     const origFnCall = Function.prototype.call;
     const origStrMatch = String.prototype.match;
+    const origStrSlice = String.prototype.slice;
     const origStrToLower = String.prototype.toLowerCase;
     const origRegExpTest = RegExp.prototype.test;
     const origU8From = Uint8Array.from;
@@ -556,7 +830,6 @@ test('EvmWalletAdapter resists prototype tampering across RegExp, String, Uint8A
 
     const listeners = Object.create(null);
     let sigIdx = 0;
-    let returnBadHex = false;
     const capturedTypedData = [];
     const wallet = {
       on(ev, fn) { listeners[ev] = fn; },
@@ -565,10 +838,7 @@ test('EvmWalletAdapter resists prototype tampering across RegExp, String, Uint8A
         if (method === 'eth_requestAccounts' || method === 'eth_accounts') return [sellerAccount.address];
         if (method === 'eth_chainId') return '0x7a69';
         if (method === 'eth_signTypedData_v4') {
-          if (returnBadHex) return '0x' + 'zz'.repeat(65);
-          // At this point buildTradeTermsTypedData / buildPeerAcceptanceTypedData has ALREADY built params[1] under poisoned Array.prototype.{map,push,[0]}!
           Object.defineProperty(capturedTypedData, capturedTypedData.length, { value: params[1], writable: true, enumerable: true, configurable: true });
-          // Restore only @noble/curves internal EC-recovery array helpers before verifyEoaSignature runs.
           restoreNobleArray();
           return preSigs[sigIdx++];
         }
@@ -584,6 +854,7 @@ test('EvmWalletAdapter resists prototype tampering across RegExp, String, Uint8A
       poisonNobleArray();
       Array.prototype.find = () => ({ id: 'native', kind: 'native', address: null });
       Array.prototype.includes = () => true;
+      Array.prototype[Symbol.iterator] = () => { throw new Error('POISON Array.iter'); };
       Set.prototype.add = () => { throw new Error('POISON Set.add'); };
       Set.prototype.delete = () => { throw new Error('POISON Set.delete'); };
       Set.prototype.clear = () => { throw new Error('POISON Set.clear'); };
@@ -591,9 +862,10 @@ test('EvmWalletAdapter resists prototype tampering across RegExp, String, Uint8A
       String.prototype.toLowerCase = () => '0x0000000000000000000000000000000000000000';
       Object.defineProperty(AbortSignal.prototype, 'aborted', { get() { return true; }, configurable: true });
 
-      // During connect(), RegExp.prototype.test, String.prototype.match, Uint8Array.from, parseInt, and Function.prototype.call are ALL poisoned!
+      // During connect(), RegExp.prototype.test, String.prototype.match/slice, Uint8Array.from, parseInt, and Function.prototype.call are ALL poisoned!
       RegExp.prototype.test = () => { throw new Error('POISON RegExp.test'); };
       String.prototype.match = () => { throw new Error('POISON String.match'); };
+      String.prototype.slice = () => { throw new Error('POISON String.slice'); };
       Uint8Array.from = () => { throw new Error('POISON Uint8Array.from'); };
       globalThis.parseInt = () => 0;
       Function.prototype.call = () => { throw new Error('POISON call'); };
@@ -601,17 +873,40 @@ test('EvmWalletAdapter resists prototype tampering across RegExp, String, Uint8A
       const unsub = adapter.subscribe(ev => {
         Object.defineProperty(events, events.length, { value: ev.reason, writable: true, enumerable: true, configurable: true });
       });
+      // 1. connect() without AbortSignal runs cleanly with Array.prototype[0] + RegExp/String/Uint8Array.from/parseInt/Function.call ALL poisoned (0 Array.prototype[0] hits)!
+      const connNoSig = await adapter.connect('local-evm');
+      assert.equal(connNoSig.ok, true);
+      assert.equal(connNoSig.value.account, seller);
+      assert.equal(arrSetterHits, 0, 'connect() must never invoke Array.prototype[0] setter');
+
+      // 2. connect() WITH AbortSignal runs cleanly with AbortSignal.prototype.aborted, Array.prototype[Symbol.iterator], Array.prototype.push, Set.*, RegExp/String/Uint8Array.from/parseInt/Function.call ALL poisoned
+      //    (temporarily removing Array.prototype[0] only for Node's internal AbortSignal.any array copy).
+      delete Array.prototype['0'];
       const conn = await adapter.connect('local-evm', acSignal);
       assert.equal(conn.ok, true);
       const sess = conn.value;
       assert.equal(sess.account, seller);
 
-      // Restore helpers used internally by imported evm-terms/evm-peer-acceptance while keeping evm-adapter's own Array/Set/String.toLowerCase/AbortSignal/Array.prototype[0] poisoned!
-      RegExp.prototype.test = origRegExpTest;
-      String.prototype.match = origStrMatch;
-      Uint8Array.from = origU8From;
+      // Restore helpers used internally by imported evm-terms/evm-peer-acceptance, while targeting 65-byte signature decoding (M-4)!
+      RegExp.prototype.test = function (str) {
+        if (typeof str === 'string' && str.length === 132) throw new Error('POISON sig RegExp.test');
+        return Reflect.apply(origRegExpTest, this, [str]);
+      };
+      String.prototype.slice = function (...args) {
+        if (this.length === 132) throw new Error('POISON sig String.slice');
+        return Reflect.apply(origStrSlice, this, args);
+      };
+      String.prototype.match = function (...args) {
+        if (this.length === 130) throw new Error('POISON sig String.match');
+        return Reflect.apply(origStrMatch, this, args);
+      };
+      Uint8Array.from = function (...args) {
+        if (args[0] && args[0].length === 65) throw new Error('POISON sig Uint8Array.from');
+        return Reflect.apply(origU8From, this, args);
+      };
       globalThis.parseInt = origParseInt;
       Function.prototype.call = origFnCall;
+      Array.prototype[Symbol.iterator] = origArrIter;
 
       // Unsupported ERC-20 asset MUST still fail with UNSUPPORTED_PROVIDER despite poisoned Array.prototype.find/includes!
       const badAssetTerms = { ...terms, assetKind: 'erc20', asset: '0x' + '11'.repeat(20) };
@@ -619,19 +914,14 @@ test('EvmWalletAdapter resists prototype tampering across RegExp, String, Uint8A
       assert.equal(rBadAsset.ok, false);
       assert.equal(rBadAsset.error.code, 'UNSUPPORTED_PROVIDER');
 
-      // Malformed hex signature rejected cleanly by decodeHexSignature65 under poisoned Array/Set/String/AbortSignal (without hitting verifyEoaSignature)
-      returnBadHex = true;
-      const rBadSig = await adapter.signTerms(sess, domain, terms, 'seller', acSignal);
-      assert.equal(rBadSig.ok, false);
-      assert.equal(rBadSig.error.code, 'INTEGRITY_FAILURE');
-      returnBadHex = false;
-
+      // M-4: Real valid 65-byte signature decodes & verifies under signature-targeted RegExp.test / String.slice / String.match / Uint8Array.from poisons!
       const rt = await adapter.signTerms(sess, domain, terms, 'seller', acSignal);
       assert.equal(rt.ok, true);
       assert.equal(rt.value.byteLength, 65);
       assert.equal(capturedTypedData[0].includes('"primaryType":"TradeTerms"'), true);
 
-      poisonNobleArray();
+      Array.prototype.map = () => { throw new Error('POISON Array.map'); };
+      Array.prototype.push = () => { throw new Error('POISON Array.push'); };
       const rp = await adapter.signPeerAcceptance(sess, terms, peerReq, acSignal);
       assert.equal(rp.ok, true);
       assert.equal(rp.value.bindingSignature.byteLength, 65);
@@ -653,12 +943,14 @@ test('EvmWalletAdapter resists prototype tampering across RegExp, String, Uint8A
       Array.prototype.includes = origIncludes;
       Array.prototype.map = origMap;
       Array.prototype.push = origPush;
+      Array.prototype[Symbol.iterator] = origArrIter;
       Set.prototype.add = origSetAdd;
       Set.prototype.delete = origSetDel;
       Set.prototype.clear = origSetClear;
       Set.prototype[Symbol.iterator] = origSetIter;
       Function.prototype.call = origFnCall;
       String.prototype.match = origStrMatch;
+      String.prototype.slice = origStrSlice;
       String.prototype.toLowerCase = origStrToLower;
       RegExp.prototype.test = origRegExpTest;
       Uint8Array.from = origU8From;

@@ -35,9 +35,12 @@ const NativeArray = Array;
 const NativeBigInt = BigInt;
 const NativeSet = Set;
 const NativeUint8Array = Uint8Array;
+const numberIsSafeInteger = Number.isSafeInteger;
 const bigIntToString = NativeBigInt.prototype.toString;
 const stringCharCodeAt = String.prototype.charCodeAt;
 const stringFromCharCode = String.fromCharCode;
+const arrayIteratorSymbol: typeof Symbol.iterator = Symbol.iterator;
+const nativeArrayIterator = NativeArray.prototype[arrayIteratorSymbol];
 const MAX_SAFE_INTEGER = Number.MAX_SAFE_INTEGER;
 
 const setAdd = NativeSet.prototype.add;
@@ -46,9 +49,12 @@ const setClear = NativeSet.prototype.clear;
 const setValues = NativeSet.prototype.values;
 const setIteratorNext = (objectGetPrototypeOf(new NativeSet().values()) as { next: (this: Iterator<unknown>) => IteratorResult<unknown> }).next;
 
+const NativeAbortSignal = typeof AbortSignal === 'function' ? AbortSignal : undefined;
+const abortSignalPrototype = NativeAbortSignal ? NativeAbortSignal.prototype : undefined;
+const abortSignalAny = NativeAbortSignal && typeof NativeAbortSignal.any === 'function' ? NativeAbortSignal.any : undefined;
 let abortSignalAbortedGet: ((this: AbortSignal) => boolean) | undefined;
-if (typeof AbortSignal === 'function') {
-  let proto: unknown = AbortSignal.prototype;
+if (abortSignalPrototype) {
+  let proto: unknown = abortSignalPrototype;
   while (typeof proto === 'object' && proto !== null) {
     const desc = objectGetOwnPropertyDescriptor(proto, 'aborted');
     if (desc && typeof desc.get === 'function') {
@@ -73,6 +79,17 @@ function setIndex<T>(arr: T[], index: number, value: T): void {
   objectDefineProperty(arr, index, desc);
 }
 
+function readOwnValue(input: unknown, key: PropertyKey): { readonly found: boolean; readonly value: unknown } {
+  try {
+    if (typeof input !== 'object' || input === null) return { found: false, value: undefined };
+    const desc = objectGetOwnPropertyDescriptor(input, key);
+    if (!desc || !objectHasOwn(desc, 'value')) return { found: false, value: undefined };
+    return { found: true, value: desc.value };
+  } catch {
+    return { found: false, value: undefined };
+  }
+}
+
 function snapshotSetValues<T>(set: Set<T>): T[] {
   const out: T[] = new NativeArray();
   let count = 0;
@@ -85,24 +102,54 @@ function snapshotSetValues<T>(set: Set<T>): T[] {
   return out;
 }
 
+function rpcArgs(method: string, params?: readonly unknown[]): { readonly method: string; readonly params?: readonly unknown[] } {
+  const obj = objectCreate(null) as { method: string; params?: readonly unknown[] };
+  obj.method = method;
+  if (params !== undefined) obj.params = params;
+  return objectFreeze(obj);
+}
+
 const failure = (code: CoreErrorCode): CoreResult<never> =>
   objectFreeze({ ok: false as const, error: createCoreError(code, { operationId: createOperationId(), readOnly: false }) });
 
-/** Validates an optional AbortSignal via captured WebIDL brand getter; returns a failure result if invalid or already aborted. */
-function checkSignal(signal: unknown): CoreResult<never> | null {
-  if (signal === undefined) return null;
-  if (!abortSignalAbortedGet) return failure('INVALID_INPUT');
+type IsolatedSignalResult =
+  | { readonly ok: true; readonly signal: AbortSignal | undefined }
+  | { readonly ok: false; readonly result: CoreResult<never> };
+
+/**
+ * Validates and isolates an optional caller AbortSignal via captured AbortSignal.any([signal]) with
+ * an own Array iterator and prototype check. Rejects Proxies (preventing Node kAborted symbol capture
+ * and trap execution) while preserving shadowed native AbortSignals.
+ */
+function isolateSignal(signal: unknown): IsolatedSignalResult {
+  if (signal === undefined) return { ok: true, signal: undefined };
+  if (typeof signal !== 'object' || signal === null || !NativeAbortSignal || !abortSignalPrototype || !abortSignalAny || !abortSignalAbortedGet) {
+    return { ok: false, result: failure('INVALID_INPUT') };
+  }
   try {
-    return reflectApply(abortSignalAbortedGet, signal as AbortSignal, []) === true ? failure('CANCELLED') : null;
+    const list: AbortSignal[] = new NativeArray(1);
+    setIndex(list, 0, signal as AbortSignal);
+    const iterDesc = objectCreate(null) as PropertyDescriptor;
+    iterDesc.value = nativeArrayIterator;
+    iterDesc.configurable = true;
+    objectDefineProperty(list, arrayIteratorSymbol, iterDesc);
+    const wrapped = reflectApply(abortSignalAny, NativeAbortSignal, [list]);
+    if (objectGetPrototypeOf(signal) !== abortSignalPrototype || objectGetPrototypeOf(wrapped) !== abortSignalPrototype) {
+      return { ok: false, result: failure('INVALID_INPUT') };
+    }
+    if (reflectApply(abortSignalAbortedGet, wrapped, []) === true) {
+      return { ok: false, result: failure('CANCELLED') };
+    }
+    return { ok: true, signal: wrapped };
   } catch {
-    return failure('INVALID_INPUT');
+    return { ok: false, result: failure('INVALID_INPUT') };
   }
 }
 
-function isAborted(signal: AbortSignal | undefined): boolean {
-  if (signal === undefined || !abortSignalAbortedGet) return false;
+function isAborted(isolated: AbortSignal | undefined): boolean {
+  if (isolated === undefined || !abortSignalAbortedGet) return false;
   try {
-    return reflectApply(abortSignalAbortedGet, signal, []) === true;
+    return reflectApply(abortSignalAbortedGet, isolated, []) === true;
   } catch {
     return false;
   }
@@ -291,35 +338,102 @@ function seconds(value: unknown): bigint | null {
   return acc <= U64 ? acc : null;
 }
 
-function isSupportedDeployment(deployment: { readonly protocolVersion?: unknown; readonly runtime?: { readonly kind?: unknown; readonly upgradeable?: unknown } | null }): boolean {
-  return deployment.protocolVersion === 1
-    && typeof deployment.runtime === 'object'
-    && deployment.runtime !== null
-    && deployment.runtime.kind === 'evm-code'
-    && deployment.runtime.upgradeable === false;
+interface NetworkSnapshot {
+  readonly id: string;
+  readonly chainIdentity: string;
+  readonly assets: unknown;
 }
 
+interface DeploymentSnapshot {
+  readonly address: string;
+  readonly supportedAssetIds: unknown;
+}
+
+/** Single-read own-data snapshot of a registry EVM network entry (immune to prototype inheritance & getters). */
+function snapshotNetwork(registry: RegistryService, networkId: string): NetworkSnapshot | null {
+  try {
+    const raw: unknown = registry.network(networkId);
+    const idRes = readOwnValue(raw, 'id');
+    const chainRes = readOwnValue(raw, 'chain');
+    const chainIdRes = readOwnValue(raw, 'chainIdentity');
+    const assetsRes = readOwnValue(raw, 'assets');
+    if (!idRes.found || typeof idRes.value !== 'string' || idRes.value.length === 0) return null;
+    if (!chainRes.found || chainRes.value !== 'evm') return null;
+    if (!chainIdRes.found || typeof chainIdRes.value !== 'string' || chainIdRes.value.length === 0) return null;
+    const out = objectCreate(null) as { id: string; chainIdentity: string; assets: unknown };
+    out.id = idRes.value;
+    out.chainIdentity = chainIdRes.value;
+    out.assets = assetsRes.found ? assetsRes.value : undefined;
+    return objectFreeze(out);
+  } catch {
+    return null;
+  }
+}
+
+/** Single-read own-data snapshot of a protocol-v1 non-upgradeable EVM deployment entry. */
+function snapshotDeployment(registry: RegistryService, networkId: string, deploymentId: string): DeploymentSnapshot | null {
+  try {
+    const raw: unknown = registry.deployment(networkId, deploymentId);
+    const protoVerRes = readOwnValue(raw, 'protocolVersion');
+    const runtimeRes = readOwnValue(raw, 'runtime');
+    const addrRes = readOwnValue(raw, 'address');
+    const assetIdsRes = readOwnValue(raw, 'supportedAssetIds');
+    if (!protoVerRes.found || protoVerRes.value !== 1) return null;
+    if (!runtimeRes.found || typeof runtimeRes.value !== 'object' || runtimeRes.value === null) return null;
+    const kindRes = readOwnValue(runtimeRes.value, 'kind');
+    const upgRes = readOwnValue(runtimeRes.value, 'upgradeable');
+    if (!kindRes.found || kindRes.value !== 'evm-code' || !upgRes.found || upgRes.value !== false) return null;
+    if (!addrRes.found || typeof addrRes.value !== 'string' || addrRes.value.length === 0) return null;
+    if (!assetIdsRes.found) return null;
+    const out = objectCreate(null) as { address: string; supportedAssetIds: unknown };
+    out.address = addrRes.value;
+    out.supportedAssetIds = assetIdsRes.value;
+    return objectFreeze(out);
+  } catch {
+    return null;
+  }
+}
+
+/** Strict own-data-descriptor asset allowlist check (immune to sparse arrays, missing id, Array.prototype[0], and Object.prototype). */
 function findSupportedAsset(
-  assets: readonly { readonly id: string; readonly kind: string; readonly address?: string | null }[],
-  supportedAssetIds: readonly string[],
+  assets: unknown,
+  supportedAssetIds: unknown,
   assetKind: 'native' | 'erc20',
   assetAddress: string,
 ): boolean {
-  if (!arrayIsArray(assets) || !arrayIsArray(supportedAssetIds)) return false;
-  let matchedId: string | null = null;
-  for (let i = 0; i < assets.length; i++) {
-    const entry = assets[i];
-    if (!entry) continue;
-    if (assetKind === 'native' ? entry.kind === 'native' : (entry.kind === 'erc20' && entry.address === assetAddress)) {
-      matchedId = entry.id;
-      break;
+  try {
+    if (!arrayIsArray(assets) || !arrayIsArray(supportedAssetIds)) return false;
+    const assetsLenRes = readOwnValue(assets, 'length');
+    const idsLenRes = readOwnValue(supportedAssetIds, 'length');
+    if (!assetsLenRes.found || typeof assetsLenRes.value !== 'number' || !numberIsSafeInteger(assetsLenRes.value) || assetsLenRes.value < 0) return false;
+    if (!idsLenRes.found || typeof idsLenRes.value !== 'number' || !numberIsSafeInteger(idsLenRes.value) || idsLenRes.value < 0) return false;
+    let matchedId: string | null = null;
+    for (let i = 0; i < assetsLenRes.value; i++) {
+      const elemRes = readOwnValue(assets, i);
+      if (!elemRes.found) continue;
+      const entry = elemRes.value;
+      const idRes = readOwnValue(entry, 'id');
+      const kindRes = readOwnValue(entry, 'kind');
+      if (!idRes.found || typeof idRes.value !== 'string' || idRes.value.length === 0 || !kindRes.found) continue;
+      if (assetKind === 'native') {
+        if (kindRes.value === 'native') { matchedId = idRes.value; break; }
+      } else {
+        const addrRes = readOwnValue(entry, 'address');
+        if (kindRes.value === 'erc20' && addrRes.found && addrRes.value === assetAddress) {
+          matchedId = idRes.value;
+          break;
+        }
+      }
     }
+    if (matchedId === null) return false;
+    for (let i = 0; i < idsLenRes.value; i++) {
+      const sidRes = readOwnValue(supportedAssetIds, i);
+      if (sidRes.found && typeof sidRes.value === 'string' && sidRes.value === matchedId) return true;
+    }
+    return false;
+  } catch {
+    return false;
   }
-  if (matchedId === null) return false;
-  for (let i = 0; i < supportedAssetIds.length; i++) {
-    if (supportedAssetIds[i] === matchedId) return true;
-  }
-  return false;
 }
 
 export class EvmWalletAdapter {
@@ -355,7 +469,10 @@ export class EvmWalletAdapter {
     try {
       request = this.#provider.request;
     } catch (error) {
-      return guard() ?? failure(mapProviderError(error, errorMode));
+      const beforeMap = guard();
+      if (beforeMap) return beforeMap;
+      const mapped = mapProviderError(error, errorMode);
+      return guard() ?? failure(mapped);
     }
     const afterGet = guard();
     if (afterGet) return afterGet;
@@ -366,35 +483,42 @@ export class EvmWalletAdapter {
       if (afterCall) return afterCall;
       return objectFreeze({ ok: true as const, value });
     } catch (error) {
-      return guard() ?? failure(mapProviderError(error, errorMode));
+      const beforeMap = guard();
+      if (beforeMap) return beforeMap;
+      const mapped = mapProviderError(error, errorMode);
+      return guard() ?? failure(mapped);
     }
   }
   /** Explicit user action only. A newly connected account always needs new consent; nothing is restored. */
   async connect(networkId: string, signal?: AbortSignal): Promise<CoreResult<WalletSession>> {
     if (this.#disposed) return failure('LOCKED');
-    const sigErr = checkSignal(signal);
-    if (sigErr) return sigErr;
+    const sig = isolateSignal(signal);
+    if (!sig.ok) return sig.result;
+    const isolatedSignal = sig.signal;
     if (typeof networkId !== 'string' || typeof this.#provider !== 'object' || this.#provider === null
       || typeof this.#providerId !== 'string' || this.#providerId.length === 0
       || typeof this.#registry !== 'object' || this.#registry === null) {
       return failure('UNSUPPORTED_PROVIDER');
     }
-    let network: ReturnType<RegistryService['network']>;
-    try { network = this.#registry.network(networkId); } catch { return failure('UNSUPPORTED_PROVIDER'); }
-    if (!network || network.chain !== 'evm') return failure('UNSUPPORTED_PROVIDER');
+    const network = snapshotNetwork(this.#registry, networkId);
+    if (!network) return failure('UNSUPPORTED_PROVIDER');
     if (this.#generation >= MAX_SAFE_INTEGER - 1) return failure('LIMIT_EXCEEDED');
     const generation = ++this.#generation; this.#session = null;
     const guard = (): CoreResult<never> | null =>
-      isAborted(signal) ? failure('CANCELLED') : (this.#disposed || generation !== this.#generation) ? failure('CONFLICT') : null;
+      isAborted(isolatedSignal) ? failure('CANCELLED') : (this.#disposed || generation !== this.#generation) ? failure('CONFLICT') : null;
     let handlers: ProviderHandlers | null = null, connected = false;
     try {
-      const on = this.#provider.on, remove = this.#provider.removeListener;
-      const afterEventProps = guard();
-      if (afterEventProps) return afterEventProps;
-      if (typeof on !== 'function' || typeof remove !== 'function') return failure('UNSUPPORTED_PROVIDER');
+      // Detach any prior connection listeners first so reconnect failure never leaks old listeners.
       this.#detach();
       const afterDetach = guard();
       if (afterDetach) return afterDetach;
+      const on = this.#provider.on;
+      const afterOnGet = guard();
+      if (afterOnGet) return afterOnGet;
+      const remove = this.#provider.removeListener;
+      const afterRemoveGet = guard();
+      if (afterRemoveGet) return afterRemoveGet;
+      if (typeof on !== 'function' || typeof remove !== 'function') return failure('UNSUPPORTED_PROVIDER');
       // Each connection owns unique callbacks, so a late old attempt cannot detach its replacement.
       const entries: [string, (...args: unknown[]) => void][] = new NativeArray();
       const group = objectCreate(null) as { entries: [string, (...args: unknown[]) => void][]; remove: (event: string, handler: (...args: unknown[]) => void) => void };
@@ -405,27 +529,27 @@ export class EvmWalletAdapter {
         ['chainChanged', 'chain-changed'],
         ['disconnect', 'disconnected'],
       ] as const;
+      handlers = group; this.#handlers = group;
       for (let i = 0; i < bindSpec.length; i++) {
         const eventName = bindSpec[i]![0];
         const reason = bindSpec[i]![1];
-        const pair: [string, (...args: unknown[]) => void] = [eventName, () => { if (this.#handlers === group) this.#invalidate(reason); }];
+        const handler = (): void => { if (this.#handlers === group) this.#invalidate(reason); };
+        const pair: [string, (...args: unknown[]) => void] = [eventName, handler];
+        // Record entry right before invoking `on` so an attempt that registers before throwing/disposing is detached,
+        // without over-detaching subsequent unattempted events.
         setIndex(entries, i, pair);
-      }
-      handlers = group; this.#handlers = group;
-      for (let i = 0; i < entries.length; i++) {
-        const pair = entries[i]!;
-        reflectApply(on, this.#provider, [pair[0], pair[1]]);
+        reflectApply(on, this.#provider, [eventName, handler]);
         const afterBind = guard();
         if (afterBind) return afterBind;
         if (this.#handlers !== group) return failure('CONFLICT');
       }
-      const accountsRes = await this.#callProvider({ method: 'eth_requestAccounts' }, guard, 'connect');
+      const accountsRes = await this.#callProvider(rpcArgs('eth_requestAccounts'), guard, 'connect');
       if (!accountsRes.ok) return accountsRes;
       const selected = selectedAccount(accountsRes.value);
       const afterSelect = guard();
       if (afterSelect) return afterSelect;
       if (!selected) return failure('UNAUTHORIZED');
-      const chainRes = await this.#callProvider({ method: 'eth_chainId' }, guard, 'connect');
+      const chainRes = await this.#callProvider(rpcArgs('eth_chainId'), guard, 'connect');
       if (!chainRes.ok) return chainRes;
       const chainId = parseHexChainId(chainRes.value);
       if (chainId !== network.chainIdentity) return failure('WRONG_CHAIN');
@@ -436,7 +560,10 @@ export class EvmWalletAdapter {
       connected = true;
       return objectFreeze({ ok: true as const, value: this.#session });
     } catch (error) {
-      return guard() ?? failure(mapProviderError(error, 'connect'));
+      const beforeMap = guard();
+      if (beforeMap) return beforeMap;
+      const mapped = mapProviderError(error, 'connect');
+      return guard() ?? failure(mapped);
     } finally { if (!connected && handlers) this.#detach(handlers); }
   }
   inspect(): WalletSession | null { return this.#session; }
@@ -444,32 +571,33 @@ export class EvmWalletAdapter {
     return !this.#disposed && this.#session !== null && this.#session === session && session.generation === this.#generation;
   }
   /** Hold the physical prompt slot until the provider settles, including after cancellation or disconnect. */
-  async #authorize<T>(session: WalletSession, signal: AbortSignal | undefined, work: () => Promise<CoreResult<T>>): Promise<CoreResult<T>> {
+  async #authorize<T>(session: WalletSession, signal: AbortSignal | undefined, work: (isolatedSignal: AbortSignal | undefined) => Promise<CoreResult<T>>): Promise<CoreResult<T>> {
     if (!this.#current(session)) return failure('LOCKED');
-    const sigErr = checkSignal(signal);
-    if (sigErr) return sigErr;
+    const sig = isolateSignal(signal);
+    if (!sig.ok) return sig.result;
+    const isolatedSignal = sig.signal;
     if (this.#signing) return failure('CONFLICT');
     this.#signing = true;
     try {
-      const result = await work();
+      const result = await work(isolatedSignal);
       // This is the last continuation the adapter owns. A session change can run after a nested identity
       // check resolves and before this continuation publishes its signature. Preserve already-failed results.
       if (!result.ok) return result;
-      if (isAborted(signal)) return failure('CANCELLED');
+      if (isAborted(isolatedSignal)) return failure('CANCELLED');
       if (!this.#current(session)) return failure('LOCKED');
       return result;
     }
     finally { this.#signing = false; }
   }
   /** Providers can omit change events while their approval UI is open. Re-read identity before returning authority. */
-  async #afterSignature(session: WalletSession, chainIdentity: string, signal?: AbortSignal): Promise<CoreResult<void>> {
-    const guard = (): CoreResult<never> | null => isAborted(signal) ? failure('CANCELLED') : !this.#current(session) ? failure('LOCKED') : null;
-    const accountsRes = await this.#callProvider({ method: 'eth_accounts' }, guard, 'none');
+  async #afterSignature(session: WalletSession, chainIdentity: string, isolatedSignal: AbortSignal | undefined): Promise<CoreResult<void>> {
+    const guard = (): CoreResult<never> | null => isAborted(isolatedSignal) ? failure('CANCELLED') : !this.#current(session) ? failure('LOCKED') : null;
+    const accountsRes = await this.#callProvider(rpcArgs('eth_accounts'), guard, 'none');
     if (!accountsRes.ok) return accountsRes;
     const selected = selectedAccount(accountsRes.value);
     const afterSelection = guard(); if (afterSelection) return afterSelection;
     if (selected !== session.account) { this.#invalidate('accounts-changed'); return failure('LOCKED'); }
-    const chainRes = await this.#callProvider({ method: 'eth_chainId' }, guard, 'none');
+    const chainRes = await this.#callProvider(rpcArgs('eth_chainId'), guard, 'none');
     if (!chainRes.ok) return chainRes;
     const chainId = parseHexChainId(chainRes.value);
     if (chainId !== chainIdentity) { this.#invalidate('chain-changed'); return failure('WRONG_CHAIN'); }
@@ -481,11 +609,11 @@ export class EvmWalletAdapter {
    * verified offline before it is returned. Returns the 65 signature bytes.
    */
   signTerms(session: WalletSession, domain: EvmDomainInput, terms: EvmTermsInput, role: 'seller' | 'buyer', signal?: AbortSignal): Promise<CoreResult<Uint8Array>> {
-    return this.#authorize(session, signal, () => this.#signTerms(session, domain, terms, role, signal));
+    return this.#authorize(session, signal, isolated => this.#signTerms(session, domain, terms, role, isolated));
   }
-  async #signTerms(session: WalletSession, domain: EvmDomainInput, terms: EvmTermsInput, role: 'seller' | 'buyer', signal?: AbortSignal): Promise<CoreResult<Uint8Array>> {
+  async #signTerms(session: WalletSession, domain: EvmDomainInput, terms: EvmTermsInput, role: 'seller' | 'buyer', isolatedSignal: AbortSignal | undefined): Promise<CoreResult<Uint8Array>> {
     if (!this.#current(session)) return failure('LOCKED');
-    if (isAborted(signal)) return failure('CANCELLED');
+    if (isAborted(isolatedSignal)) return failure('CANCELLED');
     if (role !== 'seller' && role !== 'buyer') return failure('INVALID_INPUT');
     let stableDomain: Readonly<EvmDomainInput>, stableTerms: Readonly<EvmTermsInput>, digest: string;
     try {
@@ -495,43 +623,42 @@ export class EvmWalletAdapter {
       stableTerms = snapshotEvmTerms(terms);
       digest = evmTermsHash(stableDomain, stableTerms);
     } catch { return failure('INVALID_INPUT'); }
-    let network: ReturnType<RegistryService['network']>;
-    let deployment: ReturnType<RegistryService['deployment']>;
-    try {
-      network = this.#registry.network(stableTerms.networkId);
-      deployment = this.#registry.deployment(stableTerms.networkId, stableTerms.deploymentId);
-    } catch { return failure('UNSUPPORTED_PROVIDER'); }
-    if (!network || !deployment || network.id !== session.networkId || network.chain !== 'evm' || !isSupportedDeployment(deployment)) {
-      return failure('UNSUPPORTED_PROVIDER');
-    }
+    const network = snapshotNetwork(this.#registry, stableTerms.networkId);
+    const deployment = snapshotDeployment(this.#registry, stableTerms.networkId, stableTerms.deploymentId);
+    if (!network || !deployment || network.id !== session.networkId) return failure('UNSUPPORTED_PROVIDER');
     if (stableDomain.chainId !== network.chainIdentity || stableDomain.verifyingContract !== deployment.address) return failure('WRONG_CHAIN');
     if (!findSupportedAsset(network.assets, deployment.supportedAssetIds, stableTerms.assetKind, stableTerms.asset)) {
       return failure('UNSUPPORTED_PROVIDER');
     }
     if ((role === 'seller' ? stableTerms.seller : stableTerms.buyer) !== session.account) return failure('UNAUTHORIZED');
+    const expectedChainId = stableDomain.chainId;
     const generation = session.generation;
     const guard = (): CoreResult<never> | null =>
-      isAborted(signal) ? failure('CANCELLED') : (!this.#current(session) || generation !== this.#generation) ? failure('LOCKED') : null;
+      isAborted(isolatedSignal) ? failure('CANCELLED') : (!this.#current(session) || generation !== this.#generation) ? failure('LOCKED') : null;
     // Re-query immediately before the prompt: a changed account/chain must never reach the wallet.
-    const accountsRes = await this.#callProvider({ method: 'eth_accounts' }, guard, 'none');
+    const accountsRes = await this.#callProvider(rpcArgs('eth_accounts'), guard, 'none');
     if (!accountsRes.ok) return accountsRes;
     const selected = selectedAccount(accountsRes.value);
     const afterSelect = guard();
     if (afterSelect) return afterSelect;
     if (selected !== session.account) { this.#invalidate('accounts-changed'); return failure('LOCKED'); }
-    const chainRes = await this.#callProvider({ method: 'eth_chainId' }, guard, 'none');
+    const chainRes = await this.#callProvider(rpcArgs('eth_chainId'), guard, 'none');
     if (!chainRes.ok) return chainRes;
     const chainId = parseHexChainId(chainRes.value);
-    if (chainId !== network.chainIdentity) { this.#invalidate('chain-changed'); return failure('WRONG_CHAIN'); }
+    if (chainId !== expectedChainId) { this.#invalidate('chain-changed'); return failure('WRONG_CHAIN'); }
     const typedData = buildTradeTermsTypedData(stableDomain, stableTerms);
+    const signParams: unknown[] = new NativeArray(2);
+    setIndex(signParams, 0, session.account);
+    setIndex(signParams, 1, typedData);
+    objectFreeze(signParams);
     // No downgrade: an unsupported typed-data method fails closed rather than trying another signing method.
-    const signRes = await this.#callProvider({ method: 'eth_signTypedData_v4', params: [session.account, typedData] }, guard, 'sign');
+    const signRes = await this.#callProvider(rpcArgs('eth_signTypedData_v4', signParams), guard, 'sign');
     if (!signRes.ok) return signRes;
     const signature = decodeHexSignature65(signRes.value);
     if (!signature) return failure('INTEGRITY_FAILURE');
     try { if (verifyEoaSignature(digest, signature, session.account) !== true) return failure('INTEGRITY_FAILURE'); }
     catch { return failure('INTEGRITY_FAILURE'); }
-    const rechecked = await this.#afterSignature(session, network.chainIdentity, signal);
+    const rechecked = await this.#afterSignature(session, expectedChainId, isolatedSignal);
     if (!rechecked.ok) return rechecked;
     return objectFreeze({ ok: true as const, value: signature });
   }
@@ -545,12 +672,12 @@ export class EvmWalletAdapter {
    */
   signPeerAcceptance(session: WalletSession, terms: EvmTermsInput, request: PeerAcceptanceSigningRequest,
     signal?: AbortSignal): Promise<CoreResult<Readonly<SignedPeerAcceptance>>> {
-    return this.#authorize(session, signal, () => this.#signPeerAcceptance(session, terms, request, signal));
+    return this.#authorize(session, signal, isolated => this.#signPeerAcceptance(session, terms, request, isolated));
   }
   async #signPeerAcceptance(session: WalletSession, terms: EvmTermsInput, request: PeerAcceptanceSigningRequest,
-    signal?: AbortSignal): Promise<CoreResult<Readonly<SignedPeerAcceptance>>> {
+    isolatedSignal: AbortSignal | undefined): Promise<CoreResult<Readonly<SignedPeerAcceptance>>> {
     if (!this.#current(session)) return failure('LOCKED');
-    if (isAborted(signal)) return failure('CANCELLED');
+    if (isAborted(isolatedSignal)) return failure('CANCELLED');
     let stableTerms: Readonly<EvmTermsInput>, raw: Record<string, unknown>;
     try {
       // Snapshot caller-owned data before the first await; no foreign getters are invoked.
@@ -559,15 +686,9 @@ export class EvmWalletAdapter {
     } catch { return failure('INVALID_INPUT'); }
     const role = raw.role, now = seconds(raw.nowSeconds);
     if ((role !== 'seller' && role !== 'buyer') || now === null) return failure('INVALID_INPUT');
-    let network: ReturnType<RegistryService['network']>;
-    let deployment: ReturnType<RegistryService['deployment']>;
-    try {
-      network = this.#registry.network(stableTerms.networkId);
-      deployment = this.#registry.deployment(stableTerms.networkId, stableTerms.deploymentId);
-    } catch { return failure('UNSUPPORTED_PROVIDER'); }
-    if (!network || !deployment || network.id !== session.networkId || network.chain !== 'evm' || !isSupportedDeployment(deployment)) {
-      return failure('UNSUPPORTED_PROVIDER');
-    }
+    const network = snapshotNetwork(this.#registry, stableTerms.networkId);
+    const deployment = snapshotDeployment(this.#registry, stableTerms.networkId, stableTerms.deploymentId);
+    if (!network || !deployment || network.id !== session.networkId) return failure('UNSUPPORTED_PROVIDER');
     if (!findSupportedAsset(network.assets, deployment.supportedAssetIds, stableTerms.assetKind, stableTerms.asset)) {
       return failure('UNSUPPORTED_PROVIDER');
     }
@@ -583,28 +704,33 @@ export class EvmWalletAdapter {
     if (binding.account !== session.account) return failure('UNAUTHORIZED');
     const acceptBefore = NativeBigInt(stableTerms.acceptBeforeSeconds), notAfter = NativeBigInt(binding.notAfterSeconds);
     if (now >= (notAfter < acceptBefore ? notAfter : acceptBefore)) return failure('EXPIRED');
+    const expectedChainId = domain.chainId;
     const generation = session.generation;
     const guard = (): CoreResult<never> | null =>
-      isAborted(signal) ? failure('CANCELLED') : (!this.#current(session) || generation !== this.#generation) ? failure('LOCKED') : null;
+      isAborted(isolatedSignal) ? failure('CANCELLED') : (!this.#current(session) || generation !== this.#generation) ? failure('LOCKED') : null;
     // Re-query immediately before the prompt: a changed account/chain must never reach the wallet.
-    const accountsRes = await this.#callProvider({ method: 'eth_accounts' }, guard, 'none');
+    const accountsRes = await this.#callProvider(rpcArgs('eth_accounts'), guard, 'none');
     if (!accountsRes.ok) return accountsRes;
     const selected = selectedAccount(accountsRes.value);
     const afterSelect = guard();
     if (afterSelect) return afterSelect;
     if (selected !== session.account) { this.#invalidate('accounts-changed'); return failure('LOCKED'); }
-    const chainRes = await this.#callProvider({ method: 'eth_chainId' }, guard, 'none');
+    const chainRes = await this.#callProvider(rpcArgs('eth_chainId'), guard, 'none');
     if (!chainRes.ok) return chainRes;
     const chainId = parseHexChainId(chainRes.value);
-    if (chainId !== network.chainIdentity) { this.#invalidate('chain-changed'); return failure('WRONG_CHAIN'); }
+    if (chainId !== expectedChainId) { this.#invalidate('chain-changed'); return failure('WRONG_CHAIN'); }
+    const signParams: unknown[] = new NativeArray(2);
+    setIndex(signParams, 0, session.account);
+    setIndex(signParams, 1, typedData);
+    objectFreeze(signParams);
     // No downgrade: an unsupported typed-data method fails closed rather than trying another signing method.
-    const signRes = await this.#callProvider({ method: 'eth_signTypedData_v4', params: [session.account, typedData] }, guard, 'sign');
+    const signRes = await this.#callProvider(rpcArgs('eth_signTypedData_v4', signParams), guard, 'sign');
     if (!signRes.ok) return signRes;
     const bindingSignature = decodeHexSignature65(signRes.value);
     if (!bindingSignature) return failure('INTEGRITY_FAILURE');
     try { if (verifyEoaSignature(bindingHash, bindingSignature, session.account) !== true) return failure('INTEGRITY_FAILURE'); }
     catch { return failure('INTEGRITY_FAILURE'); }
-    const rechecked = await this.#afterSignature(session, network.chainIdentity, signal);
+    const rechecked = await this.#afterSignature(session, expectedChainId, isolatedSignal);
     if (!rechecked.ok) return rechecked;
     return objectFreeze({ ok: true as const, value: objectFreeze({ domain, termsHash, binding, bindingHash, bindingSignature }) });
   }
