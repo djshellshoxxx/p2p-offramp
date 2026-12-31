@@ -1,4 +1,6 @@
 /** G02 wire format. Validation grants no claim that ciphertext is authentic. */
+import { markValidationError } from './internal-errors.ts';
+
 export const MAX_REVISION = 1_048_575;
 export const MAX_RECORDS = 10_000;
 export const MAX_PAYLOAD_BYTES = 262_144;
@@ -28,7 +30,6 @@ export type ValidationCode = 'INVALID_INPUT' | 'UNSUPPORTED_VERSION' | 'LIMIT_EX
 
 const NativeError = Error;
 const NativeUint8Array = Uint8Array;
-const NativeWeakMap = WeakMap;
 const NativeTextEncoder = typeof TextEncoder === 'function' ? TextEncoder : undefined;
 const NativeTextDecoder = typeof TextDecoder === 'function' ? TextDecoder : undefined;
 
@@ -49,8 +50,6 @@ const numberToString = Number.prototype.toString;
 const mathCeil = Math.ceil;
 const stringCharCodeAt = String.prototype.charCodeAt;
 const jsonParse = JSON.parse;
-const weakMapGet = NativeWeakMap.prototype.get;
-const weakMapSet = NativeWeakMap.prototype.set;
 const uint8ArrayPrototype = NativeUint8Array.prototype;
 const typedArrayPrototype = objectGetPrototypeOf(uint8ArrayPrototype) as object;
 const typedArrayTagGet = objectGetOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
@@ -94,19 +93,23 @@ const SNAPSHOT_HEADER_FIXED_LEN =
   '{"format":"p2p-offramp-private-records","version":1,"profileId":"","keyId":"","revision":,"records":[]}'.length;
 const RECORD_FIXED_LEN = '{"id":"","kind":"","schemaVersion":,"payload":""}'.length;
 
-const validationErrorCodes = new NativeWeakMap<object, ValidationCode>();
+function defineErrorName(target: object, name: string): void {
+  const desc = objectCreate(null) as PropertyDescriptor;
+  desc.value = name;
+  desc.writable = true;
+  desc.enumerable = false;
+  desc.configurable = true;
+  objectDefineProperty(target, 'name', desc);
+}
+
 export class ValidationError extends NativeError {
   readonly code: ValidationCode;
   constructor(code: ValidationCode = 'INVALID_INPUT') {
     super('Invalid vault data.');
-    this.name = 'ValidationError';
+    defineErrorName(this, 'ValidationError');
     this.code = code;
-    reflectApply(weakMapSet, validationErrorCodes, [this, code]);
+    markValidationError(this);
   }
-}
-function getOwnValidationCode(thrown: unknown): ValidationCode | undefined {
-  if (typeof thrown !== 'object' || thrown === null) return undefined;
-  return reflectApply(weakMapGet, validationErrorCodes, [thrown]) as ValidationCode | undefined;
 }
 function fail(code: ValidationCode = 'INVALID_INPUT'): never { throw new ValidationError(code); }
 function reflect<T>(operation: () => T): T {
@@ -121,12 +124,12 @@ function hasKey(keys: readonly string[], candidate: string): boolean {
 }
 
 function defineDataElement<T>(target: T[], index: number, value: T): void {
-  objectDefineProperty(target, index, {
-    value,
-    writable: true,
-    enumerable: true,
-    configurable: true,
-  });
+  const desc = objectCreate(null) as PropertyDescriptor;
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  objectDefineProperty(target, index, desc);
 }
 
 function isUint8ArrayLike(input: unknown): input is Uint8Array {
@@ -144,17 +147,14 @@ function isUint8ArrayLike(input: unknown): input is Uint8Array {
   return reflectApply(typedArrayTagGet, input, []) === 'Uint8Array';
 }
 
-function copyUint8Array(input: unknown, maxBytes?: number): Uint8Array {
+function copyUint8Array(input: unknown): Uint8Array {
   let owned: Uint8Array;
   try {
     if (!isUint8ArrayLike(input)) fail();
     const len = reflectApply(typedArrayByteLengthGet, input, []) as number;
-    if (maxBytes !== undefined && len > maxBytes) fail('LIMIT_EXCEEDED');
     owned = new NativeUint8Array(len);
     reflectApply(typedArraySet, owned, [input]);
-  } catch (err) {
-    const code = getOwnValidationCode(err);
-    if (code !== undefined) fail(code);
+  } catch {
     fail();
   }
   return owned;
@@ -390,9 +390,7 @@ export function decodeSnapshot(bytes: Uint8Array): PrivateSnapshotV1 {
     if (byteLen < SNAPSHOT_BLOCK_BYTES || byteLen > MAX_SNAPSHOT_BYTES || byteLen % SNAPSHOT_BLOCK_BYTES !== 0) fail();
     owned = new NativeUint8Array(byteLen);
     reflectApply(typedArraySet, owned, [bytes]);
-  } catch (err) {
-    const code = getOwnValidationCode(err);
-    if (code !== undefined) fail(code);
+  } catch {
     fail();
   }
   const length = (owned[0]! * 0x1000000) + ((owned[1]! << 16) | (owned[2]! << 8) | owned[3]!);

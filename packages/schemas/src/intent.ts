@@ -1,6 +1,7 @@
 /** G12 encrypted private journal format. Structural validity is never chain or wallet authority. */
 import { parseTradeBinding, type TradeBinding } from './core.ts';
-import { decodeBase64url, encodeBase64url, MAX_PAYLOAD_BYTES, ValidationError } from './vault.ts';
+import { isBrandedValidationError } from './internal-errors.ts';
+import { decodeBase64url, encodeBase64url, MAX_PAYLOAD_BYTES } from './vault.ts';
 export const MAX_PREPARED_REQUEST_BYTES = 65_536;
 export type IntentState = 'prepared' | 'broadcast-unknown' | 'pending' | 'confirmed' | 'finalized' | 'failed' | 'reorged' | 'expired' | 'replaced';
 export interface IntentV1 {
@@ -26,6 +27,7 @@ const NativeTextEncoder = typeof TextEncoder === 'function' ? TextEncoder : unde
 const NativeTextDecoder = typeof TextDecoder === 'function' ? TextDecoder : undefined;
 
 const objectCreate = Object.create;
+const objectDefineProperty = Object.defineProperty;
 const objectFreeze = Object.freeze;
 const objectGetPrototypeOf = Object.getPrototypeOf;
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -44,7 +46,6 @@ const weakMapSet = NativeWeakMap.prototype.set;
 const typedArrayPrototype = objectGetPrototypeOf(NativeUint8Array.prototype) as object;
 const typedArrayByteLengthGet = objectGetOwnPropertyDescriptor(typedArrayPrototype, 'byteLength')!.get!;
 const typedArrayFill = (typedArrayPrototype as { fill: (value: number, start?: number, end?: number) => Uint8Array }).fill;
-const validationErrorPrototype = ValidationError.prototype;
 
 const UTF8_DECODER_OPTIONS: TextDecoderOptions = (() => {
   const opts = objectCreate(null) as { fatal: boolean; ignoreBOM: boolean };
@@ -54,6 +55,8 @@ const UTF8_DECODER_OPTIONS: TextDecoderOptions = (() => {
 })();
 const utf8Encoder = NativeTextEncoder ? new NativeTextEncoder() : undefined;
 const utf8EncoderEncode = NativeTextEncoder ? NativeTextEncoder.prototype.encode : undefined;
+const utf8Decoder = NativeTextDecoder ? new NativeTextDecoder('utf-8', UTF8_DECODER_OPTIONS) : undefined;
+const utf8DecoderDecode = NativeTextDecoder ? NativeTextDecoder.prototype.decode : undefined;
 
 const INTENT_V1_KEYS = objectFreeze([
   'version', 'intentId', 'binding', 'account', 'action', 'state', 'walletGeneration',
@@ -80,12 +83,21 @@ const BASE58_VALID = (() => {
   return table;
 })();
 
+function defineErrorName(target: object, name: string): void {
+  const desc = objectCreate(null) as PropertyDescriptor;
+  desc.value = name;
+  desc.writable = true;
+  desc.enumerable = false;
+  desc.configurable = true;
+  objectDefineProperty(target, 'name', desc);
+}
+
 const intentErrorCodes = new NativeWeakMap<object, IntentSchemaError['code']>();
 export class IntentSchemaError extends NativeError {
   readonly code: 'INVALID_INPUT' | 'UNSUPPORTED_VERSION' | 'LIMIT_EXCEEDED';
   constructor(code: IntentSchemaError['code'] = 'INVALID_INPUT') {
     super('Invalid private intent data.');
-    this.name = 'IntentSchemaError';
+    defineErrorName(this, 'IntentSchemaError');
     this.code = code;
     reflectApply(weakMapSet, intentErrorCodes, [this, code]);
   }
@@ -95,16 +107,6 @@ function fail(code?: IntentSchemaError['code']): never { throw new IntentSchemaE
 function hasKey(keys: readonly string[], candidate: string): boolean {
   for (let i = 0; i < keys.length; i++) {
     if (keys[i] === candidate) return true;
-  }
-  return false;
-}
-
-function hasPrototypeInChain(input: unknown, targetProto: object): boolean {
-  if (typeof input !== 'object' || input === null) return false;
-  let proto: unknown = objectGetPrototypeOf(input);
-  for (let hop = 0; hop < 4 && proto !== null; hop++) {
-    if (proto === targetProto) return true;
-    proto = objectGetPrototypeOf(proto as object);
   }
   return false;
 }
@@ -371,8 +373,8 @@ export function decodeIntentPayload(input: unknown): Intent {
   let bytes: Uint8Array | undefined;
   try {
     bytes = decodeBase64url(input, 1, MAX_PAYLOAD_BYTES);
-    if (!NativeTextDecoder) return fail();
-    const text = new NativeTextDecoder('utf-8', UTF8_DECODER_OPTIONS).decode(bytes);
+    if (!utf8Decoder || !utf8DecoderDecode) return fail();
+    const text = reflectApply(utf8DecoderDecode, utf8Decoder, [bytes]) as string;
     const parsed = parseIntent(reflectApply(jsonParse, null, [text]) as unknown);
     if (serializeIntent(parsed) !== text) return fail();
     return parsed;
@@ -383,7 +385,7 @@ export function decodeIntentPayload(input: unknown): Intent {
     try {
       if (typeof error === 'object' && error !== null) {
         const ownIntentCode = reflectApply(weakMapGet, intentErrorCodes, [error]) as IntentSchemaError['code'] | undefined;
-        if (ownIntentCode !== undefined || hasPrototypeInChain(error, validationErrorPrototype)) {
+        if (ownIntentCode !== undefined || isBrandedValidationError(error)) {
           const descriptor = objectGetOwnPropertyDescriptor(error, 'code');
           if (descriptor && objectHasOwn(descriptor, 'value') &&
               (descriptor.value === 'INVALID_INPUT' || descriptor.value === 'UNSUPPORTED_VERSION' || descriptor.value === 'LIMIT_EXCEEDED')) {

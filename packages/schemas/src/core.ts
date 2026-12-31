@@ -91,10 +91,21 @@ const TOKEN_VALID = (() => {
   return table;
 })();
 
+function defineErrorName(target: object, name: string): void {
+  const desc = objectCreate(null) as PropertyDescriptor;
+  desc.value = name;
+  desc.writable = true;
+  desc.enumerable = false;
+  desc.configurable = true;
+  objectDefineProperty(target, 'name', desc);
+}
+
 export class CoreSchemaError extends NativeError {
   readonly code: 'INVALID_INPUT' | 'UNSUPPORTED_VERSION' | 'LIMIT_EXCEEDED';
   constructor(code: 'INVALID_INPUT' | 'UNSUPPORTED_VERSION' | 'LIMIT_EXCEEDED' = 'INVALID_INPUT') {
-    super('Invalid core data.'); this.name = 'CoreSchemaError'; this.code = code;
+    super('Invalid core data.');
+    defineErrorName(this, 'CoreSchemaError');
+    this.code = code;
   }
 }
 function fail(code: CoreSchemaError['code'] = 'INVALID_INPUT'): never { throw new CoreSchemaError(code); }
@@ -108,12 +119,12 @@ function hasKey(keys: readonly string[], candidate: string): boolean {
 }
 
 function defineDataElement<T>(target: T[], index: number, value: T): void {
-  objectDefineProperty(target, index, {
-    value,
-    writable: true,
-    enumerable: true,
-    configurable: true,
-  });
+  const desc = objectCreate(null) as PropertyDescriptor;
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  objectDefineProperty(target, index, desc);
 }
 
 function exact(input: unknown, keys: readonly string[]): Record<string, unknown> {

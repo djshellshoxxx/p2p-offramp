@@ -1,4 +1,5 @@
 /** G03 portable encrypted backup. A checksum detects transport corruption, never authenticity or freshness. */
+import { isBrandedValidationError } from './internal-errors.ts';
 import { parseVaultEnvelope, ValidationError, type VaultEnvelopeV1 } from './vault.ts';
 export const MAX_BACKUP_BYTES = 12 * 1024 * 1024;
 export interface BackupV1 { format: 'p2p-offramp-backup'; version: 1; envelope: VaultEnvelopeV1; checksum: string; }
@@ -30,7 +31,6 @@ const typedArrayPrototype = objectGetPrototypeOf(uint8ArrayPrototype) as object;
 const typedArrayTagGet = objectGetOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
 const typedArrayByteLengthGet = objectGetOwnPropertyDescriptor(typedArrayPrototype, 'byteLength')!.get!;
 const typedArraySet = (typedArrayPrototype as { set: (array: ArrayLike<number>, offset?: number) => void }).set;
-const validationErrorPrototype = ValidationError.prototype;
 
 const UTF8_DECODER_OPTIONS: TextDecoderOptions = (() => {
   const opts = objectCreate(null) as { fatal: boolean; ignoreBOM: boolean };
@@ -213,7 +213,7 @@ export function parseBackupBytes(input: Uint8Array): BackupV1 {
   } catch (error) {
     let code: ValidationError['code'] = 'INVALID_INPUT';
     try {
-      if (hasPrototypeInChain(error, validationErrorPrototype)) {
+      if (isBrandedValidationError(error)) {
         const descriptor = objectGetOwnPropertyDescriptor(error, 'code');
         if (descriptor && objectHasOwn(descriptor, 'value') &&
             (descriptor.value === 'INVALID_INPUT' || descriptor.value === 'UNSUPPORTED_VERSION' || descriptor.value === 'LIMIT_EXCEEDED')) {

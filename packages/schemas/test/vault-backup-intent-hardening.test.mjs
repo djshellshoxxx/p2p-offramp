@@ -172,8 +172,11 @@ test('Object.prototype.value descriptor smuggling cannot admit accessor properti
   const intentFieldAcc = makeIntentV1();
   Object.defineProperty(intentFieldAcc, 'action', { enumerable: true, get() { getterHits++; return 'fund'; } });
 
-  const getterIntentErr = new IntentSchemaError('LIMIT_EXCEEDED');
-  Object.defineProperty(getterIntentErr, 'code', { enumerable: true, get() { getterHits++; return 'LIMIT_EXCEEDED'; } });
+  const protoForgedErr = Object.assign(Object.create(ValidationError.prototype), { code: 'UNSUPPORTED_VERSION' });
+  const throwingForgedBackup = new Proxy(new Uint8Array(1), { getPrototypeOf() { throw protoForgedErr; } });
+  const throwingUnsupportedBytes = new Proxy(new Uint8Array(4096), {
+    getPrototypeOf() { throw new ValidationError('UNSUPPORTED_VERSION'); },
+  });
 
   withPatches([
     [Object.prototype, 'value', { value: 1, configurable: true, writable: true }],
@@ -184,21 +187,56 @@ test('Object.prototype.value descriptor smuggling cannot admit accessor properti
     assert.throws(() => parsePrivateSnapshot(snapAcc), err => err instanceof ValidationError && err.code === 'INVALID_INPUT');
     assert.throws(() => parseBackup(bkpAcc), err => err instanceof ValidationError && err.code === 'INVALID_INPUT');
     assert.throws(() => parseBackupBytes(throwingBackupInput), err => err instanceof ValidationError && err.code === 'INVALID_INPUT');
+    assert.throws(() => parseBackupBytes(throwingForgedBackup), err => err instanceof ValidationError && err.code === 'INVALID_INPUT');
+    assert.throws(() => encodeBase64url(throwingUnsupportedBytes), err => err instanceof ValidationError && err.code === 'INVALID_INPUT');
+    assert.throws(() => decodeSnapshot(throwingUnsupportedBytes), err => err instanceof ValidationError && err.code === 'INVALID_INPUT');
     assert.throws(() => parseIntent(intentVerAcc), err => err instanceof IntentSchemaError && err.code === 'INVALID_INPUT');
     assert.throws(() => parseIntent(intentSubAcc), err => err instanceof IntentSchemaError && err.code === 'INVALID_INPUT');
     assert.throws(() => parseIntent(intentFieldAcc), err => err instanceof IntentSchemaError && err.code === 'INVALID_INPUT');
     assert.throws(() => intentData(intentFieldAcc, Object.keys(makeIntentV1())), err => err instanceof IntentSchemaError && err.code === 'INVALID_INPUT');
-
-    const validPayload = encodeIntentPayload(makeIntentV1());
-    const origDecode = TextDecoder.prototype.decode;
-    try {
-      TextDecoder.prototype.decode = () => { throw getterIntentErr; };
-      assert.throws(() => decodeIntentPayload(validPayload), err => err instanceof IntentSchemaError && err.code === 'INVALID_INPUT');
-    } finally {
-      TextDecoder.prototype.decode = origDecode;
-    }
   });
   assert.equal(getterHits, 0);
+
+  // M1: Object.prototype.{get,set} must not crash defineDataElement in vault.ts or core.ts
+  const eventId = Buffer.alloc(32, 9).toString('base64url');
+  for (const prop of ['get', 'set']) {
+    withPatches([
+      [Object.prototype, prop, { value: () => {}, configurable: true, writable: true }],
+    ], () => {
+      const parsedSnap = parsePrivateSnapshot(makeSnapshot());
+      assert.equal(parsedSnap.records.length, 1);
+      const snapBytes = encodeSnapshot(makeSnapshot());
+      assert.equal(decodeSnapshot(snapBytes).records.length, 1);
+      const hint = parseJournalPendingHint({ pendingIntentIds: [eventId], revision: 1 });
+      assert.deepEqual(hint.pendingIntentIds, [eventId]);
+    });
+  }
+
+  // L1: Error.prototype.name non-writable or throwing setter must not break ValidationError/IntentSchemaError/CoreSchemaError
+  let nameSetterHits = 0;
+  for (const desc of [
+    { value: 'Error', writable: false, configurable: true },
+    { get() { return 'Error'; }, set() { nameSetterHits++; throw new Error('SECRET_NAME_SETTER'); }, configurable: true },
+  ]) {
+    withPatches([[Error.prototype, 'name', desc]], () => {
+      assert.throws(() => parseVaultEnvelope(null), err => err instanceof ValidationError && err.name === 'ValidationError' && err.code === 'INVALID_INPUT');
+      assert.throws(() => parseIntent(null), err => err instanceof IntentSchemaError && err.name === 'IntentSchemaError' && err.code === 'INVALID_INPUT');
+      assert.throws(() => parseTradeBinding(null), err => err instanceof CoreSchemaError && err.name === 'CoreSchemaError' && err.code === 'INVALID_INPUT');
+    });
+  }
+  assert.equal(nameSetterHits, 0);
+
+  // M2: TextDecoder.prototype.decode tampering cannot exfiltrate plaintext intent bytes or forge Intent outputs
+  const validIntent = makeIntentV1();
+  const validPayload = encodeIntentPayload(validIntent);
+  let decoderCalls = 0;
+  withPatches([
+    [TextDecoder.prototype, 'decode', { value() { decoderCalls++; return JSON.stringify(validIntent); }, configurable: true, writable: true }],
+  ], () => {
+    assert.deepEqual(decodeIntentPayload(validPayload), validIntent);
+    assert.throws(() => decodeIntentPayload('AAAA'), err => err instanceof IntentSchemaError && err.code === 'INVALID_INPUT');
+  });
+  assert.equal(decoderCalls, 0);
 });
 
 test('RegExp.prototype.{test,exec} tampering cannot admit malformed hex, base64url, backup JSON numbers, decimals, addresses, or base58', () => {
@@ -344,12 +382,16 @@ test('Uint8Array own-getter hijacks and hostile TypedArray/btoa/atob/DataView/Ar
   assert.equal(byteGetterHits, 0);
 
   // 2. Aggressive global/prototype tampering isolated in a child Node process so node:test harness is never polluted
+  const vaultUrl = JSON.stringify(new URL('../src/vault.ts', import.meta.url).href);
+  const backupUrl = JSON.stringify(new URL('../src/backup.ts', import.meta.url).href);
+  const intentUrl = JSON.stringify(new URL('../src/intent.ts', import.meta.url).href);
+  const coreUrl = JSON.stringify(new URL('../src/core.ts', import.meta.url).href);
   const tamperScript = `
-    const assert = await import('node:assert/strict');
     const { createHash } = await import('node:crypto');
-    const vault = await import('./packages/schemas/src/vault.ts');
-    const backup = await import('./packages/schemas/src/backup.ts');
-    const intent = await import('./packages/schemas/src/intent.ts');
+    const vault = await import(${vaultUrl});
+    const backup = await import(${backupUrl});
+    const intent = await import(${intentUrl});
+    const core = await import(${coreUrl});
 
     const b64 = bytes => Buffer.from(bytes).toString('base64url');
     const env = {
@@ -415,7 +457,10 @@ test('Uint8Array own-getter hijacks and hostile TypedArray/btoa/atob/DataView/Ar
     Object.defineProperty(globalThis, 'btoa', { value: boom, configurable: true, writable: true });
     Object.defineProperty(globalThis, 'atob', { value: boom, configurable: true, writable: true });
     Object.defineProperty(globalThis, 'DataView', { value: boom, configurable: true, writable: true });
+    Object.defineProperty(TextEncoder.prototype, 'encode', { value: boom, configurable: true, writable: true });
+    Object.defineProperty(TextDecoder.prototype, 'decode', { value: boom, configurable: true, writable: true });
     Object.defineProperty(globalThis, 'TextEncoder', { value: boom, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'TextDecoder', { value: boom, configurable: true, writable: true });
     Object.defineProperty(TypedArrayProto, 'fill', { value: boom, configurable: true, writable: true });
     Object.defineProperty(TypedArrayProto, 'set', { value: boom, configurable: true, writable: true });
     Object.defineProperty(TypedArrayProto, 'subarray', { value: boom, configurable: true, writable: true });
@@ -431,8 +476,11 @@ test('Uint8Array own-getter hijacks and hostile TypedArray/btoa/atob/DataView/Ar
     Object.defineProperty(Object, 'is', { value: () => false, configurable: true, writable: true });
     Object.defineProperty(Number, 'isSafeInteger', { value: () => false, configurable: true, writable: true });
     Object.defineProperty(Math, 'ceil', { value: boom, configurable: true, writable: true });
+    Object.defineProperty(Array.prototype, 'sort', { value: boom, configurable: true, writable: true });
+    Object.defineProperty(Set.prototype, 'has', { value: boom, configurable: true, writable: true });
+    Object.defineProperty(Set.prototype, 'add', { value: boom, configurable: true, writable: true });
 
-    // All round-trips and error classifications survive aggressive intrinsic tampering
+    // All round-trips and error classifications survive aggressive intrinsic tampering (including TextDecoder.prototype.decode)
     const encoded = vault.encodeBase64url(new Uint8Array([1, 2, 3, 4]));
     const decoded = vault.decodeBase64url(encoded, 4, 4);
     if (decoded.length !== 4 || decoded[0] !== 1 || decoded[3] !== 4) throw new Error('base64url mismatch');
@@ -468,17 +516,7 @@ test('Uint8Array own-getter hijacks and hostile TypedArray/btoa/atob/DataView/Ar
     const parsedIntent = intent.decodeIntentPayload(expectedIntent);
     if (parsedIntent.version !== 2 || parsedIntent.sendMarkedAt !== 0) throw new Error('intent decode mismatch');
 
-    // Foreign { code: 'LIMIT_EXCEEDED' } thrown from TextDecoder.prototype.decode MUST classify as INVALID_INPUT
-    TextDecoder.prototype.decode = () => { throw foreignLimit; };
-    let intentErrCode = null;
-    try { intent.decodeIntentPayload(expectedIntent); } catch (e) { intentErrCode = e.code; }
-    if (intentErrCode !== 'INVALID_INPUT') throw new Error('foreign IntentSchemaError spoofed: ' + intentErrCode);
-
     // Core: parseJournalPendingHint survives Array.prototype.{sort,includes,push,'0'} + Set.prototype.{has,add} + Object.freeze tampering
-    const core = await import('./packages/schemas/src/core.ts');
-    Object.defineProperty(Array.prototype, 'sort', { value: boom, configurable: true, writable: true });
-    Object.defineProperty(Set.prototype, 'has', { value: boom, configurable: true, writable: true });
-    Object.defineProperty(Set.prototype, 'add', { value: boom, configurable: true, writable: true });
     const idB = Buffer.alloc(32, 2).toString('base64url');
     const idA = Buffer.alloc(32, 1).toString('base64url');
     const hint = core.parseJournalPendingHint({ pendingIntentIds: [idB, idA], revision: 3 });
@@ -606,6 +644,7 @@ test('vault.ts loads and executes base64url/envelope/snapshot validation cleanly
   const srcPath = new URL('../src/vault.ts', import.meta.url);
   const stripped = stripTypeScriptTypes(fs.readFileSync(srcPath, 'utf8'));
   const compiled = stripped
+    .replace(/import\s+\{[^}]*\}\s+from\s+['"]\.\/internal-errors\.ts['"];?/g, 'const markValidationError = () => {};')
     .replace(/export\s+const\s+(\w+)\s*=/g, 'const $1 = exports.$1 =')
     .replace(/export\s+class\s+ValidationError/g, 'class ValidationError')
     .replace(/export\s+function\s+(\w+)/g, 'exports.$1 = function $1') +
