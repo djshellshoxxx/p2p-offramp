@@ -1,6 +1,30 @@
-import { useEffect, useId, useMemo, useSyncExternalStore } from 'react';
+import { useEffect, useId, useMemo, useSyncExternalStore, type ReactElement } from 'react';
 import { createPrivacyPolicyController, type TransportPolicyPort } from '../privacy/policy-controller.ts';
 import type { AppTransportChannel } from '../../../../packages/schemas/index.ts';
+
+const arrayIsArray = Array.isArray;
+const objectCreate = Object.create;
+const objectDefineProperty = Object.defineProperty;
+const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const objectHasOwn = Object.hasOwn;
+
+function makePlainDesc(value: unknown): PropertyDescriptor {
+  const desc = objectCreate(null) as { value: unknown; writable: boolean; enumerable: boolean; configurable: boolean };
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  return desc as PropertyDescriptor;
+}
+
+function readOwnData(target: object, key: PropertyKey): unknown {
+  try {
+    const desc = objectGetOwnPropertyDescriptor(target, key);
+    return desc && objectHasOwn(desc, 'value') ? desc.value : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** The caller supplies its ordinary locale catalog. No user content becomes markup or transport authority. */
 export interface PrivacyPolicyMessages {
@@ -37,6 +61,23 @@ export function PrivacyPolicySelector({ services, scope, messages: m }: {
   const modeText = (mode: 'ordinary' | 'strict') => mode === 'ordinary' ? m.policyOrdinary : m.policyStrict;
   const status = state.phase === 'loading' ? m.policyLoading : state.phase === 'applying' ? m.policyBusy :
     state.error === 'CONFLICT' || state.error === 'CANCELLED' ? m.policyChanged : m.policyUnavailable;
+
+  const channelItems: ReactElement[] = [];
+  const labelMap = m.channelLabels;
+  if (selected && labelMap && typeof labelMap === 'object' && arrayIsArray(selected.brokeredChannels)) {
+    const channels = selected.brokeredChannels;
+    let outIdx = 0;
+    for (let i = 0; i < channels.length; i++) {
+      const channel = readOwnData(channels, i);
+      if (typeof channel !== 'string' || !objectHasOwn(labelMap, channel)) continue;
+      objectDefineProperty(
+        channelItems,
+        outIdx++,
+        makePlainDesc(<li key={channel}>{labelMap[channel as AppTransportChannel]}</li>),
+      );
+    }
+  }
+
   return <section className="plain-section" aria-labelledby={id + '-title'}>
     <h2 id={id + '-title'}>{m.policyTitle}</h2>
     <p>{m.policyIntro}</p>
@@ -55,7 +96,7 @@ export function PrivacyPolicySelector({ services, scope, messages: m }: {
     <div className="actions"><button type="button" disabled={!ready || (relaxation && !state.ordinaryConsent)} onClick={() => { void controller.apply(); }}>{m.policyApply}</button>
       {services && (state.phase === 'error' || state.phase === 'unavailable') ? <button type="button" onClick={() => { void controller.refresh(); }}>{m.policyRetry}</button> : null}</div>
     {state.phase !== 'ready' ? <p role="status">{status}</p> : null}
-    {selected ? <><h3>{m.policyChannels}</h3>{selected.brokeredChannels.length ? <ul>{selected.brokeredChannels.map(channel => <li key={channel}>{m.channelLabels[channel]}</li>)}</ul> : <p>{m.policyNoChannels}</p>}</> : null}
+    {selected ? <><h3>{m.policyChannels}</h3>{channelItems.length ? <ul>{channelItems}</ul> : <p>{m.policyNoChannels}</p>}</> : null}
     <p>{m.policyUnknownCoverage}</p><p>{m.policyBytesSent}</p>
   </section>;
 }
