@@ -20,6 +20,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CHECK_CACHE = ROOT / "scripts/check-crypto-cache.py"
@@ -231,17 +232,42 @@ class CheckCryptoCacheHardeningTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"Directory must not be a symlink"):
                 mod.check_crypto_cache(cache6, root=root6)
 
-            # 7) Unreadable chmod 000 subdir inside installed dir fails closed (M2).
+            # 7) Unreadable chmod 000 subdir inside installed dir fails closed (M2; root-container safe).
             root7, cache7 = stage_crypto_cache(base / "unreadable-sub")
             hidden_dir = root7 / "node_modules/@noble/hashes/secret-sub"
             hidden_dir.mkdir()
             (hidden_dir / "extra.js").write_text("evil", encoding="utf-8")
             os.chmod(hidden_dir, 0o000)
             try:
-                with self.assertRaisesRegex(ValueError, r"Unreadable|Unable to open directory"):
-                    mod.check_crypto_cache(cache7, root=root7)
+                bypassed = False
+                try:
+                    os.listdir(hidden_dir)
+                    bypassed = True
+                except PermissionError:
+                    bypassed = False
+                if not bypassed:
+                    with self.assertRaisesRegex(ValueError, r"Unreadable|Unable to open directory"):
+                        mod.check_crypto_cache(cache7, root=root7)
+                else:
+                    # Privileged root environments (e.g. CAP_DAC_OVERRIDE) bypass chmod 000;
+                    # verify extra files are still refused and test explicit PermissionError below.
+                    with self.assertRaisesRegex(ValueError, r"Unexpected installed provider files"):
+                        mod.check_crypto_cache(cache7, root=root7)
             finally:
                 os.chmod(hidden_dir, 0o700)
+            # Deterministically verify fail-closed handling when os.listdir raises PermissionError (works under root too).
+            real_listdir = os.listdir
+            def deny_second_listdir(arg="."):
+                if isinstance(arg, int) and os.path.sameopenfile(arg, hidden_fd):
+                    raise PermissionError("simulated unreadable subdir")
+                return real_listdir(arg)
+            hidden_fd = os.open(hidden_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                with unittest.mock.patch.object(mod.os, "listdir", side_effect=deny_second_listdir):
+                    with self.assertRaisesRegex(ValueError, r"Unreadable directory inside installed provider"):
+                        mod.check_crypto_cache(cache7, root=root7)
+            finally:
+                os.close(hidden_fd)
 
             # 8) Symlinked package-lock.json refused.
             root8, cache8 = stage_crypto_cache(base / "sym-lock")
@@ -280,11 +306,14 @@ class BranchLedgerHardeningTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(work), "commit", "-m", "init"], check=True, capture_output=True, env=env)
         subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, capture_output=True, env=env)
         subprocess.run(["git", "-C", str(work), "checkout", "-b", "feat/sample"], check=True, capture_output=True, env=env)
-        # Include non-ASCII filename to verify git diff -z handles quoted paths (M3).
+        # Include both valid non-ASCII UTF-8 and raw non-UTF-8 POSIX filename bytes to verify git diff -z handling.
         (work / "docs").mkdir()
         (work / "docs/café.md").write_text("bonjour\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(work), "add", "docs/café.md"], check=True, capture_output=True, env=env)
-        subprocess.run(["git", "-C", str(work), "commit", "-m", "feat non-ascii"], check=True, capture_output=True, env=env)
+        raw_name_path = os.path.join(os.fsencode(work / "docs"), b"raw-\xff.md")
+        with open(raw_name_path, "wb") as handle:
+            handle.write(b"raw bytes filename\n")
+        subprocess.run(["git", "-C", str(work), "add", "docs/café.md", os.fsdecode(b"docs/raw-\xff.md")], check=True, capture_output=True, env=env)
+        subprocess.run(["git", "-C", str(work), "commit", "-m", "feat non-ascii and raw bytes"], check=True, capture_output=True, env=env)
         subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "feat/sample"], check=True, capture_output=True, env=env)
         subprocess.run(["git", "-C", str(work), "fetch", "origin"], check=True, capture_output=True, env=env)
         return work
@@ -305,7 +334,7 @@ class BranchLedgerHardeningTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, r"Invalid git ref"):
                     mod.build_ledger(work, bad_ref)
 
-            # Non-ASCII path (docs/café.md) is accurately counted as missing_in_candidate (M3).
+            # Non-ASCII UTF-8 (docs/café.md) and raw non-UTF-8 POSIX (docs/raw-\xff.md) paths are both counted safely.
             ledger = mod.build_ledger(work, "origin/main")
             self.assertEqual(mod.DISPOSITIONS, before_dispositions, "build_ledger must not mutate global DISPOSITIONS")
             names = [r["branch"] for r in ledger["branches"]]
@@ -313,9 +342,11 @@ class BranchLedgerHardeningTests(unittest.TestCase):
             feat_row = next(r for r in ledger["branches"] if r["branch"] == "feat/sample")
             self.assertFalse(feat_row["in_main"])
             self.assertEqual(feat_row["unique_commits"], 1)
-            self.assertEqual(feat_row["branch_files"], 1)
-            self.assertEqual(feat_row["files_not_matching_candidate"], 1)
-            self.assertEqual(feat_row["missing_in_candidate"], 1)
+            self.assertEqual(feat_row["branch_files"], 2)
+            self.assertEqual(feat_row["files_not_matching_candidate"], 2)
+            self.assertEqual(feat_row["missing_in_candidate"], 2)
+            # Ensure JSON encoding succeeds cleanly without lone-surrogate UnicodeEncodeError.
+            json.dumps(ledger).encode("utf-8")
 
             # Markdown renderer escapes backslash-before-pipe (\|), backticks in head, HTML tags, and Unicode linebreaks (L1).
             md = mod.render_markdown([

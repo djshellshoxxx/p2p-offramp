@@ -122,6 +122,14 @@ def _run_git(repo: Path, *args: str, ok: bool = False) -> subprocess.CompletedPr
     return result
 
 
+def _run_git_bytes(repo: Path, *args: str, ok: bool = False) -> subprocess.CompletedProcess:
+    result = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, check=False)
+    if result.returncode and not ok:
+        stderr_text = result.stderr.decode('utf-8', errors='replace').strip()
+        raise RuntimeError(f'git {args}: {stderr_text}')
+    return result
+
+
 def _is_ancestor(repo: Path, ancestor_ref: str, descendant_ref: str) -> bool:
     result = _run_git(repo, 'merge-base', '--is-ancestor', ancestor_ref, descendant_ref, ok=True)
     if result.returncode == 0:
@@ -176,18 +184,20 @@ def build_ledger(repo, candidate_ref: str) -> dict:
             row['unique_commits'] = sum(1 for line in cherry if line.startswith('+'))
             row['equivalent_commits'] = sum(1 for line in cherry if line.startswith('-'))
             base = _run_git(repo_path, 'merge-base', ref, main).stdout.strip()
-            # Use -z so non-ASCII or special filenames are never C-quoted by core.quotePath.
-            diff_raw = _run_git(repo_path, 'diff', '-z', '--name-only', base, ref, '--').stdout
-            files = [f for f in diff_raw.split('\x00') if f]
+            # Use -z and raw bytes + os.fsdecode so non-ASCII and non-UTF-8 POSIX paths round-trip cleanly.
+            diff_raw = _run_git_bytes(repo_path, 'diff', '-z', '--name-only', base, ref, '--').stdout
+            raw_files = [item for item in diff_raw.split(b'\x00') if item]
             absent = []
-            for file_path in files:
-                a = _run_git(repo_path, 'rev-parse', '--verify', '--end-of-options', f'{ref}:{file_path}', ok=True)
-                c = _run_git(repo_path, 'rev-parse', '--verify', '--end-of-options', f'{cand}:{file_path}', ok=True)
+            for raw_path in raw_files:
+                fs_path = os.fsdecode(raw_path)
+                display_path = raw_path.decode('utf-8', errors='replace')
+                a = _run_git_bytes(repo_path, 'rev-parse', '--verify', '--end-of-options', f'{ref}:{fs_path}', ok=True)
+                c = _run_git_bytes(repo_path, 'rev-parse', '--verify', '--end-of-options', f'{cand}:{fs_path}', ok=True)
                 av = a.stdout.strip() if a.returncode == 0 else None
                 cv = c.stdout.strip() if c.returncode == 0 else None
                 if av != cv:
-                    absent.append((file_path, 'deleted-on-branch' if av is None else ('missing-in-candidate' if cv is None else 'differs')))
-            row['branch_files'] = len(files)
+                    absent.append((display_path, 'deleted-on-branch' if av is None else ('missing-in-candidate' if cv is None else 'differs')))
+            row['branch_files'] = len(raw_files)
             row['files_not_matching_candidate'] = len(absent)
             row['absent_by_area'] = dict(Counter('/'.join(f.split('/')[:2]) for f, _ in absent).most_common(8))
             row['missing_in_candidate'] = sum(1 for _, kind in absent if kind == 'missing-in-candidate')
