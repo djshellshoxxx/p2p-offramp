@@ -1161,7 +1161,7 @@ test('PBT: formal EVM canonical JSON, Keccak queryIdentity, solverAnswer, UTF-8 
     await assert.rejects(() => recheckTools(tools, before, { pin, solcSha256 }), { message: 'TOOL_ARTIFACT_MISSING' }, `${tag}: recheckTools detects missing solc (H5)`);
   });
 
-  // 11d. bridge() compiler/solver loop: clean completion, SOLVER_UNKNOWN, COMPILER_STDERR/FAILURE/OUTPUT_INVALID/ERROR, QUERY_KEY_MISMATCH, QUERY_REPEATED, ROUND_LIMIT, QUERY_LIMIT, TOTAL_DEADLINE (H5)!
+  // 11d. bridge() compiler/solver loop: clean completion, SOLVER_UNKNOWN (+ stderr + multi-query retention), COMPILER_STDERR/FAILURE/OUTPUT_INVALID/ERROR, QUERY_REQUEST_INVALID/INVALID/KEY_MISMATCH/REPEATED/LIMIT/BYTES_LIMIT, ROUND_LIMIT, ROUND_EXHAUSTED, TOTAL_DEADLINE (H5/R2-M1/R2-L1)!
   await withTempDir('pbt-formal-bridge-', async dir => {
     const mkStub = async (subDir, name, plan, body) => {
       const p = join(subDir, name);
@@ -1169,27 +1169,33 @@ test('PBT: formal EVM canonical JSON, Keccak queryIdentity, solverAnswer, UTF-8 
       await chmod(p, 0o755);
       return p;
     };
-    const stubSolcBody = `let raw='';process.stdin.on('data',c=>raw+=c).on('end',()=>{const res=JSON.parse(raw).auxiliaryInput?.smtlib2responses??{};const s=plan.rounds[Math.min(Object.keys(res).length,plan.rounds.length-1)];if(s.raw!==undefined)process.stdout.write(s.raw);else process.stdout.write(JSON.stringify({errors:s.errors??[],...(s.queries?{auxiliaryInputRequested:{smtlib2queries:s.queries}}:{})}));if(s.stderr)process.stderr.write(s.stderr);process.exitCode=s.exit??0;});`;
+    const stubSolcBody = `let raw='';process.stdin.on('data',c=>raw+=c).on('end',()=>{const res=JSON.parse(raw).auxiliaryInput?.smtlib2responses??{};const s=plan.rounds[Math.min(Object.keys(res).length,plan.rounds.length-1)];if(s.raw!==undefined)process.stdout.write(s.raw);else process.stdout.write(JSON.stringify({errors:s.errors??[],...(s.queries!==undefined?{auxiliaryInputRequested:{smtlib2queries:s.queries}}:{})}));if(s.stderr)process.stderr.write(s.stderr);process.exitCode=s.exit??0;});`;
     const stubZ3Body = `let raw='';process.stdin.on('data',c=>raw+=c).on('end',()=>{process.stdout.write(plan.stdout??'');if(plan.stderr)process.stderr.write(plan.stderr);process.exitCode=plan.exit??0;});`;
 
-    const q0 = '(set-logic HORN)\n(check-sat)\n';
-    const k0 = queryIdentity(q0);
-    const q1 = '(set-logic HORN)\n; second\n(check-sat)\n';
-    const k1 = queryIdentity(q1);
+    const distinctQueries = Array.from({ length: FORMAL_LIMITS.rounds }, (_, i) => {
+      const text = `(set-logic HORN)\n; round ${i}\n(check-sat)\n`;
+      return { key: queryIdentity(text), text };
+    });
+    const [{ key: k0, text: q0 }, { key: k1, text: q1 }] = distinctQueries;
     const baseInput = { language: 'Solidity', sources: { 'T.sol': { content: 'contract T {}' } }, settings: {} };
 
     const scenarios = [
-      { label: 'clean-2round', rounds: [{ queries: { [k0]: q0 } }, {}], z3: { stdout: 'sat\n' }, expectStop: null, expectQueries: 1 },
-      { label: 'solver-unknown', rounds: [{ queries: { [k0]: q0 } }, {}], z3: { stdout: 'unknown\n' }, expectStop: 'SOLVER_UNKNOWN', expectQueries: 1 },
-      { label: 'compiler-stderr', rounds: [{ stderr: 'unexpected stderr\n' }], z3: { stdout: 'sat\n' }, expectStop: 'COMPILER_STDERR', expectQueries: 0 },
-      { label: 'compiler-failure', rounds: [{ exit: 2 }], z3: { stdout: 'sat\n' }, expectStop: 'COMPILER_FAILURE', expectQueries: 0 },
-      { label: 'compiler-bad-json', rounds: [{ raw: '{broken' }], z3: { stdout: 'sat\n' }, expectStop: 'COMPILER_OUTPUT_INVALID', expectQueries: 0 },
-      { label: 'compiler-error-diag', rounds: [{ errors: [{ severity: 'error', message: 'SyntaxError' }] }], z3: { stdout: 'sat\n' }, expectStop: 'COMPILER_ERROR', expectQueries: 0 },
-      { label: 'query-key-mismatch', rounds: [{ queries: { [k1]: q0 } }], z3: { stdout: 'sat\n' }, expectStop: 'QUERY_KEY_MISMATCH', expectQueries: 0 },
-      { label: 'query-repeated', rounds: [{ queries: { [k0]: q0 } }, { queries: { [k0]: q0 } }], z3: { stdout: 'sat\n' }, expectStop: 'QUERY_REPEATED', expectQueries: 1 },
-      { label: 'round-limit', rounds: [{}], z3: { stdout: 'sat\n' }, budget: { queries: 0, bytes: 0, rounds: FORMAL_LIMITS.rounds }, expectStop: 'ROUND_LIMIT', expectQueries: 0 },
-      { label: 'query-limit', rounds: [{ queries: { [k0]: q0 } }], z3: { stdout: 'sat\n' }, budget: { queries: FORMAL_LIMITS.queries, bytes: 0, rounds: 0 }, expectStop: 'QUERY_LIMIT', expectQueries: 0 },
-      { label: 'total-deadline', rounds: [{}], z3: { stdout: 'sat\n' }, expired: true, expectStop: 'TOTAL_DEADLINE', expectQueries: 0 },
+      { label: 'clean-2round', rounds: [{ queries: { [k0]: q0 } }, {}], z3: { stdout: 'sat\n' }, expectStop: null, expectQueries: 1, expectRuns: 2 },
+      { label: 'solver-unknown', rounds: [{ queries: { [k0]: q0 } }, {}], z3: { stdout: 'unknown\n' }, expectStop: 'SOLVER_UNKNOWN', expectQueries: 1, expectRuns: 1 },
+      { label: 'solver-stderr-retains-round', rounds: [{ queries: { [k0]: q0, [k1]: q1 } }, {}], z3: { stdout: 'sat\n', stderr: 'solver noise\n' }, expectStop: 'SOLVER_UNKNOWN', expectQueries: 2, expectRuns: 1 },
+      { label: 'compiler-stderr', rounds: [{ stderr: 'unexpected stderr\n' }], z3: { stdout: 'sat\n' }, expectStop: 'COMPILER_STDERR', expectQueries: 0, expectRuns: 1 },
+      { label: 'compiler-failure', rounds: [{ exit: 2 }], z3: { stdout: 'sat\n' }, expectStop: 'COMPILER_FAILURE', expectQueries: 0, expectRuns: 1 },
+      { label: 'compiler-bad-json', rounds: [{ raw: '{broken' }], z3: { stdout: 'sat\n' }, expectStop: 'COMPILER_OUTPUT_INVALID', expectQueries: 0, expectRuns: 1 },
+      { label: 'compiler-error-diag', rounds: [{ errors: [{ severity: 'error', message: 'SyntaxError' }] }], z3: { stdout: 'sat\n' }, expectStop: 'COMPILER_ERROR', expectQueries: 0, expectRuns: 1 },
+      { label: 'query-request-invalid', rounds: [{ queries: [] }], z3: { stdout: 'sat\n' }, expectStop: 'QUERY_REQUEST_INVALID', expectQueries: 0, expectRuns: 1 },
+      { label: 'query-invalid-type', rounds: [{ queries: { [k0]: 123 } }], z3: { stdout: 'sat\n' }, expectStop: 'QUERY_INVALID', expectQueries: 0, expectRuns: 1 },
+      { label: 'query-key-mismatch', rounds: [{ queries: { [k1]: q0 } }], z3: { stdout: 'sat\n' }, expectStop: 'QUERY_KEY_MISMATCH', expectQueries: 0, expectRuns: 1 },
+      { label: 'query-repeated', rounds: [{ queries: { [k0]: q0 } }, { queries: { [k0]: q0 } }], z3: { stdout: 'sat\n' }, expectStop: 'QUERY_REPEATED', expectQueries: 1, expectRuns: 2 },
+      { label: 'round-limit', rounds: [{}], z3: { stdout: 'sat\n' }, budget: { queries: 0, bytes: 0, rounds: FORMAL_LIMITS.rounds }, expectStop: 'ROUND_LIMIT', expectQueries: 0, expectRuns: 0 },
+      { label: 'round-exhausted', rounds: distinctQueries.map(({ key, text }) => ({ queries: { [key]: text } })), z3: { stdout: 'sat\n' }, expectStop: 'ROUND_EXHAUSTED', expectQueries: FORMAL_LIMITS.rounds, expectRuns: FORMAL_LIMITS.rounds },
+      { label: 'query-limit', rounds: [{ queries: { [k0]: q0 } }], z3: { stdout: 'sat\n' }, budget: { queries: FORMAL_LIMITS.queries, bytes: 0, rounds: 0 }, expectStop: 'QUERY_LIMIT', expectQueries: 0, expectRuns: 1 },
+      { label: 'query-bytes-limit', rounds: [{ queries: { [k0]: q0 } }], z3: { stdout: 'sat\n' }, budget: { queries: 0, bytes: FORMAL_LIMITS.totalQueryBytes, rounds: 0 }, expectStop: 'QUERY_BYTES_LIMIT', expectQueries: 0, expectRuns: 1 },
+      { label: 'total-deadline', rounds: [{}], z3: { stdout: 'sat\n' }, expired: true, expectStop: 'TOTAL_DEADLINE', expectQueries: 0, expectRuns: 0 },
     ];
     for (const sc of scenarios) {
       const work = join(dir, sc.label);
@@ -1205,9 +1211,10 @@ test('PBT: formal EVM canonical JSON, Keccak queryIdentity, solverAnswer, UTF-8 
         tools,
         ...(sc.budget ? { budget: sc.budget } : {}),
       });
-      assert.equal(out.stopReason, sc.expectStop, `${tag} bridge=${sc.label}: stopReason matches (H5)`);
-      assert.equal(out.incomplete, sc.expectStop !== null, `${tag} bridge=${sc.label}: incomplete flag matches stopReason (H5)`);
-      assert.equal(out.queries.length, sc.expectQueries, `${tag} bridge=${sc.label}: query count matches (H5)`);
+      assert.equal(out.stopReason, sc.expectStop, `${tag} bridge=${sc.label}: stopReason matches (H5/R2)`);
+      assert.equal(out.incomplete, sc.expectStop !== null, `${tag} bridge=${sc.label}: incomplete flag matches stopReason (H5/R2)`);
+      assert.equal(out.queries.length, sc.expectQueries, `${tag} bridge=${sc.label}: query count matches (H5/R2)`);
+      assert.equal(out.compilerRuns.length, sc.expectRuns, `${tag} bridge=${sc.label}: compilerRuns count matches (H5/R2)`);
     }
   });
 });
