@@ -838,7 +838,7 @@ test('PBT: compatibility model/catalog/lookup, startup probe & admission gates, 
     let supersededPreviewChecks = 0;
     let countInc = 0;
 
-    for (let step = 0; step < 60; step++) {
+    for (let step = 0; step < 120; step++) {
       const sctx = `${ctx} step=${step}`;
       const op = randInt(rng, 0, 5);
       if (op === 0) {
@@ -861,7 +861,7 @@ test('PBT: compatibility model/catalog/lookup, startup probe & admission gates, 
         model.enabled = false;
         model.counts = zero();
         model.hasPreview = false;
-      } else if (op === 3 || op === 4) {
+      } else if (op === 3) {
         const nextCat = rng() < 0.15 ? null : pick(rng, SCREEN_CATEGORIES);
         const visible = rng() < 0.75;
         observer.commit(nextCat, visible);
@@ -876,14 +876,16 @@ test('PBT: compatibility model/catalog/lookup, startup probe & admission gates, 
           model.hasPreview = false;
         }
       } else {
+        const hadActivePreview = model.hasPreview;
         const priorPreview = lastPreview;
         const prev = controller.reviewExport();
         if (model.enabled && model.foreground) {
           assert.notEqual(prev, null, `${sctx} reviewExport issued`);
           assert.equal(Object.isFrozen(prev), true, `${sctx} preview frozen`);
-          // Issuing a fresh preview MUST immediately revoke any superseded prior preview!
-          if (priorPreview !== null) {
-            assert.equal(controller.confirmExport(priorPreview), null, `${sctx} superseded prior preview revoked`);
+          // Issuing a fresh preview while a previous preview was ACTIVE MUST immediately revoke the active prior preview!
+          if (hadActivePreview && priorPreview !== null) {
+            assert.notEqual(prev, priorPreview, `${sctx} fresh preview distinct from active prior`);
+            assert.equal(controller.confirmExport(priorPreview), null, `${sctx} active prior preview revoked by consecutive reviewExport`);
             supersededPreviewChecks++;
           }
           model.hasPreview = true;
@@ -911,7 +913,22 @@ test('PBT: compatibility model/catalog/lookup, startup probe & admission gates, 
       }
     }
     unsub();
-    assert.ok(countInc >= 5 && exportOk >= 2 && notifications >= 10 && supersededPreviewChecks >= 1, `${ctx} coverage inc=${countInc} exp=${exportOk} notif=${notifications} sup=${supersededPreviewChecks}`);
+    assert.ok(
+      countInc >= 5 && exportOk >= 4 && notifications >= 10 && supersededPreviewChecks >= 2,
+      `${ctx} coverage inc=${countInc} exp=${exportOk} notif=${notifications} activeSup=${supersededPreviewChecks}`,
+    );
+
+    // Deterministic back-to-back active preview supersession check:
+    observer.commit('home', true);
+    controller.optIn();
+    const activeP1 = controller.reviewExport();
+    assert.notEqual(activeP1, null, `${ctx} activeP1 issued`);
+    assert.equal(controller.confirmExport(activeP1), activeP1.text, `${ctx} activeP1 valid before supersession`);
+    const activeP2 = controller.reviewExport();
+    assert.notEqual(activeP2, null, `${ctx} activeP2 issued`);
+    assert.notEqual(activeP1, activeP2, `${ctx} activeP2 distinct object`);
+    assert.equal(controller.confirmExport(activeP1), null, `${ctx} activeP1 revoked immediately by activeP2`);
+    assert.equal(controller.confirmExport(activeP2), activeP2.text, `${ctx} activeP2 confirms cleanly`);
 
     // Subscriber ceiling (16 max)!
     const { controller: c2, observer: o2 } = createScreenCounts();
