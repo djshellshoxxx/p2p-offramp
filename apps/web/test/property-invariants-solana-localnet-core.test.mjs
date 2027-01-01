@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 
-import { encodeBase64url, MAX_BACKUP_BYTES, MAX_REGISTRY_BYTES } from '../../../packages/schemas/index.ts';
+import { RegistryService } from '../../../packages/domain/index.ts';
+import { decodeBase64url, encodeBase64url, MAX_BACKUP_BYTES, MAX_REGISTRY_BYTES } from '../../../packages/schemas/index.ts';
 import {
   SOLANA_LOCALNET_FORMAT,
   dataFields,
@@ -69,7 +71,7 @@ function makeSolanaBinding(rng) {
 
 function makeMockSolanaWallet(rng, opts = {}) {
   const pubkey = randBytes(rng, 32);
-  const address = opts.address ?? `SolAddr${randHex(rng, 24)}`;
+  const address = `SolAddr${randHex(rng, 24)}`;
   const account = {
     address,
     publicKey: pubkey,
@@ -129,9 +131,10 @@ test('PBT: Solana localnet config URL/margin/document/registry parsing and fail-
   const rng = mulberry32(SEED);
   const tag = `seed=0x${SEED.toString(16)} tag=solana-config`;
 
-  // 1. parseSolanaRpcUrl accepts valid 127.0.0.1:[1..65535]/ and refuses all bypasses
+  // 1. parseSolanaRpcUrl accepts valid 127.0.0.1:[1..65535 \ {80}]/ and refuses default port 80 & all bypasses
   for (let i = 0; i < 20; i++) {
-    const port = i === 0 ? 1 : i === 1 ? 65535 : randInt(rng, 2, 65534);
+    let port = i === 0 ? 1 : i === 1 ? 65535 : randInt(rng, 2, 65534);
+    if (port === 80) port = 8899; // HTTP default port 80 is normalized away by WHATWG URL and explicitly rejected by config.ts:36
     const parsed = parseSolanaRpcUrl(`http://127.0.0.1:${port}/`);
     assert.equal(parsed.url, `http://127.0.0.1:${port}/`, `${tag}: port=${port} url`);
     assert.equal(parsed.origin, `http://127.0.0.1:${port}`, `${tag}: port=${port} origin`);
@@ -141,7 +144,7 @@ test('PBT: Solana localnet config URL/margin/document/registry parsing and fail-
   assert.throws(() => parseSolanaRpcUrl('http://127.0.0.1:65536/'), err => err instanceof TypeError, `${tag}: port 65536 rejected`);
   const badUrls = [
     '', null, 1234,
-    'http://127.0.0.1:0/', 'http://127.0.0.1:08899/',
+    'http://127.0.0.1:0/', 'http://127.0.0.1:80/', 'http://127.0.0.1:08899/',
     'http://localhost:8899/', 'https://127.0.0.1:8899/', 'http://127.0.0.1:8899',
     'http://127.0.0.1:8899/rpc', 'http://127.0.0.1:8899/?x=1', 'http://127.0.0.1:8899/#h',
     'http://[::1]:8899/', 'ws://127.0.0.1:8899/',
@@ -195,7 +198,7 @@ test('PBT: Solana localnet config URL/margin/document/registry parsing and fail-
     assert.throws(() => solanaLocalnetConfigDocument(bad), /SOLANA_LOCALNET_CONFIG_INVALID/, `${tag}: doc ${label}`);
   }
 
-  // 4. parseSolanaLocalnetConfig valid round-trip + unshadowed single-field mutation rejections
+  // 4. parseSolanaLocalnetConfig valid round-trip + unshadowed single-field profile-guard rejections (each pre-verified against RegistryService.load!)
   const parsed = await parseSolanaLocalnetConfig(docFromJson);
   assert.equal(parsed.ReleaseEnabled, 0, `${tag}: parsed ReleaseEnabled=0`);
   assert.equal(parsed.rpcUrl, DEFAULT_RPC_URL, `${tag}: parsed rpcUrl`);
@@ -214,24 +217,84 @@ test('PBT: Solana localnet config URL/margin/document/registry parsing and fail-
     await assert.rejects(() => parseSolanaLocalnetConfig(bad), /SOLANA_LOCALNET_CONFIG_INVALID/, `${tag}: parse doc ${label}`);
   }
 
-  const registryMutations = [
-    ['non-local-env', n => { n.environment = 'testnet'; }],
-    ['wrong-endpoint-url', n => { n.endpoints[0].url = 'http://127.0.0.1:19999/'; }],
-    ['two-endpoints', n => { n.endpoints.push({ id: 'extra', url: DEFAULT_RPC_URL }); }],
-    ['spl-asset-kind', n => { n.assets[0].kind = 'spl-token'; n.assets[0].address = GENESIS; }],
-    ['wrong-decimals', n => { n.assets[0].decimals = 6; }],
-    ['confirmed-finality', n => { n.finality.commitment = 'confirmed'; }],
-    ['non-null-upgradeAuthority', n => { n.deployments[0].runtime.upgradeAuthority = GENESIS; }],
-    ['supportedAssetIds-mismatch', n => { n.deployments[0].supportedAssetIds = ['other']; }],
-    ['extra-deployment', n => { n.deployments.push(structuredClone(n.deployments[0])); n.deployments[1].id = 'escrow-v2'; }],
+  const validLocalEvmNetwork = () => ({
+    id: 'evm-localnet',
+    chain: 'evm',
+    chainIdentity: '31337',
+    genesisHash: `0x${'11'.repeat(32)}`,
+    environment: 'local',
+    endpoints: [{ id: 'evm-rpc', url: DEFAULT_RPC_URL }],
+    finality: { kind: 'evm-finalized-tag' },
+    assets: [{ id: 'eth', kind: 'native', address: null, decimals: 18, transferPolicy: 'exact-transfer' }],
+    deployments: [{
+      id: 'evm-escrow-v1',
+      address: `0x${'22'.repeat(20)}`,
+      protocolVersion: 1,
+      artifactSha256: '33'.repeat(32),
+      runtime: { kind: 'evm-code', keccak256: '44'.repeat(32), upgradeable: false },
+      supportedAssetIds: ['eth'],
+    }],
+  });
+
+  const makeMutatedDoc = mutateRegistry => {
+    const base = JSON.parse(validOpt.registryJson);
+    mutateRegistry(base);
+    const registryJson = JSON.stringify(base);
+    const registrySha256 = createHash('sha256').update(registryJson).digest('hex');
+    return solanaLocalnetConfigDocument({
+      registryJson,
+      registrySha256,
+      rpcUrl: validOpt.rpcUrl,
+      margins: validOpt.margins,
+    });
+  };
+
+  // Every mutation below passes RegistryService.load() cleanly so rejection MUST come from config.ts:75-81!
+  const profileGuardMutations = [
+    ['zero-networks', reg => { reg.networks = []; }],
+    ['two-networks', reg => { reg.networks.push(validLocalEvmNetwork()); }],
+    ['evm-chain', reg => { reg.networks = [validLocalEvmNetwork()]; }],
+    ['non-local-env', reg => { reg.networks[0].environment = 'testnet'; reg.networks[0].endpoints[0].url = 'https://127.0.0.1:18999/'; }],
+    ['wrong-endpoint-url', reg => { reg.networks[0].endpoints[0].url = 'http://127.0.0.1:19999/'; }],
+    ['two-endpoints', reg => { reg.networks[0].endpoints.push({ id: 'extra', url: 'http://127.0.0.1:19000/' }); }],
+    ['spl-asset-kind', reg => { reg.networks[0].assets[0].kind = 'spl'; reg.networks[0].assets[0].address = GENESIS; }],
+    ['two-assets', reg => { reg.networks[0].assets.push({ id: 'usdc', kind: 'spl', address: GENESIS, decimals: 6, transferPolicy: 'exact-transfer' }); }],
+    ['wrong-decimals', reg => { reg.networks[0].assets[0].decimals = 6; }],
+    ['zero-deployments', reg => { reg.networks[0].deployments = []; }],
+    ['extra-deployment', reg => {
+      const second = structuredClone(reg.networks[0].deployments[0]);
+      second.id = 'escrow-v2';
+      second.address = GENESIS;
+      reg.networks[0].deployments.push(second);
+    }],
   ];
-  for (const [label, mutate] of registryMutations) {
-    const opt = configOption(mutate);
-    const mutatedDoc = solanaLocalnetConfigDocument(opt);
+  for (const [label, mutate] of profileGuardMutations) {
+    const mutatedDoc = makeMutatedDoc(mutate);
+    const bytes = decodeBase64url(mutatedDoc.registry, 1, MAX_REGISTRY_BYTES);
+    const loaded = await new RegistryService().load(bytes, mutatedDoc.registrySha256);
+    assert.equal(loaded.ok, true, `${tag}: pre-check RegistryService.load passes for profile guard ${label}`);
     await assert.rejects(
       () => parseSolanaLocalnetConfig(mutatedDoc),
       /SOLANA_LOCALNET_CONFIG_INVALID/,
-      `${tag}: parse registry mutation ${label}`,
+      `${tag}: profile guard rejects ${label}`,
+    );
+  }
+
+  // Defense-in-depth schema-rejected registry mutations (fail in RegistryService.load -> config.ts:73)
+  const schemaDefenseMutations = [
+    ['confirmed-finality', reg => { reg.networks[0].finality.commitment = 'confirmed'; }],
+    ['non-null-upgradeAuthority', reg => { reg.networks[0].deployments[0].runtime.upgradeAuthority = GENESIS; }],
+    ['supportedAssetIds-mismatch', reg => { reg.networks[0].deployments[0].supportedAssetIds = ['other']; }],
+  ];
+  for (const [label, mutate] of schemaDefenseMutations) {
+    const mutatedDoc = makeMutatedDoc(mutate);
+    const bytes = decodeBase64url(mutatedDoc.registry, 1, MAX_REGISTRY_BYTES);
+    const loaded = await new RegistryService().load(bytes, mutatedDoc.registrySha256);
+    assert.equal(loaded.ok, false, `${tag}: schema defense rejects ${label} at RegistryService.load`);
+    await assert.rejects(
+      () => parseSolanaLocalnetConfig(mutatedDoc),
+      /SOLANA_LOCALNET_CONFIG_INVALID/,
+      `${tag}: parseSolanaLocalnetConfig rejects schema mutation ${label}`,
     );
   }
 });
@@ -254,11 +317,15 @@ test('PBT: Solana command validation, migration/risk parsers, locked-command tru
     assert.equal(isLockedCommand(type), lockedTypes.has(type), `${tag}: isLockedCommand(${type})`);
   }
 
-  // 2. clearVerificationInput zeroes Uint8Array on backup.verify, preserves others, and never throws on hostile inputs
+  // 2. clearVerificationInput zeroes owned ArrayBuffer Uint8Array on backup.verify, leaves SharedArrayBuffer/non-verify untouched, never throws
   const verifyBuf = randBytes(rng, 48);
   verifyBuf[0] = 0xfe;
   clearVerificationInput({ type: 'backup.verify', bytes: verifyBuf });
   assert.equal(verifyBuf.every(b => b === 0), true, `${tag}: clearVerificationInput zeroed backup.verify bytes`);
+
+  const sharedBuf = new Uint8Array(new SharedArrayBuffer(8)).fill(0x5a);
+  clearVerificationInput({ type: 'backup.verify', bytes: sharedBuf });
+  assert.equal(sharedBuf.every(b => b === 0x5a), true, `${tag}: clearVerificationInput leaves SharedArrayBuffer untouched`);
 
   const restoreBuf = new Uint8Array([1, 2, 3, 4]);
   clearVerificationInput({ type: 'backup.restore', bytes: restoreBuf });
@@ -298,7 +365,7 @@ test('PBT: Solana command validation, migration/risk parsers, locked-command tru
     );
   }
 
-  // 4. parseMigrationReview bounds (recordCount 0..32, revision >= recordCount, chain=solana, no ':' in networkId)
+  // 4. parseMigrationReview bounds (recordCount 0..32, revision in [recordCount, MAX_SAFE_INTEGER - recordCount - 1], chain=solana, 64-hex tradeId, no ':' in networkId)
   const binding = makeSolanaBinding(rng);
   const validMig = {
     id: randHex(rng, 32),
@@ -311,14 +378,21 @@ test('PBT: Solana command validation, migration/risk parsers, locked-command tru
     requiresUpgradedReader: true,
   };
   assert.equal(Object.isFrozen(parseMigrationReview(validMig)), true, `${tag}: valid migration review at recordCount=32`);
+  assert.equal(
+    parseMigrationReview({ ...validMig, recordCount: 5, revision: Number.MAX_SAFE_INTEGER - 6 }).revision,
+    Number.MAX_SAFE_INTEGER - 6,
+    `${tag}: migration review accepts exact max revision bound`,
+  );
   for (const [label, bad] of [
     ['fromVersion=2', { ...validMig, fromVersion: 2 }],
     ['toVersion=3', { ...validMig, toVersion: 3 }],
     ['requiresUpgradedReader=false', { ...validMig, requiresUpgradedReader: false }],
     ['recordCount=33', { ...validMig, recordCount: 33, revision: 33 }],
     ['revision<recordCount', { ...validMig, recordCount: 5, revision: 4 }],
+    ['revision-above-safe-bound', { ...validMig, recordCount: 5, revision: Number.MAX_SAFE_INTEGER - 5 }],
     ['expiresAtMs=0', { ...validMig, expiresAtMs: 0 }],
     ['networkId-colon', { ...validMig, binding: { ...binding, networkId: 'solana:local' } }],
+    ['non-64hex-tradeId', { ...validMig, binding: { ...binding, tradeId: 'short-trade-id' } }],
     ['evm-chain', { ...validMig, binding: { ...binding, chain: 'evm' } }],
   ]) {
     assert.throws(
@@ -340,6 +414,11 @@ test('PBT: Solana command validation, migration/risk parsers, locked-command tru
   assert.equal(parsedVerify.type, 'backup.verify', `${tag}: backup.verify parsed`);
   origBytes[0] = 0x00;
   assert.equal(parsedVerify.bytes[0], 0xab, `${tag}: backup.verify defensively copies bytes`);
+  assert.throws(
+    () => parseSolanaCommand({ type: 'backup.verify', profileId: profId, bytes: sharedBuf, passphrase: pass }),
+    err => err instanceof SolanaUiFailure && err.code === 'INVALID_INPUT',
+    `${tag}: backup.verify rejects SharedArrayBuffer-backed Uint8Array`,
+  );
 
   const parsedExportLocked = parseSolanaCommand({ type: 'backup.exportLocked', profileId: profId, uncheckedAcknowledged: true });
   assert.equal(parsedExportLocked.uncheckedAcknowledged, true, `${tag}: backup.exportLocked ok`);
@@ -349,7 +428,7 @@ test('PBT: Solana command validation, migration/risk parsers, locked-command tru
     `${tag}: backup.exportLocked requires uncheckedAcknowledged=true`,
   );
 
-  // review.prepare valid actions + rebuildOf binding tradeId match/mismatch + invalid intentId + maxRentTopUpLamports bounds
+  // review.prepare valid actions + rebuildOf binding tradeId match/mismatch + invalid intentId + non-boolean fiatReceiptConfirmed + maxRentTopUpLamports bounds
   const intentId = encodeBase64url(randBytes(rng, 32));
   const validRebuildObj = { binding, generation: 1, originProfileId: profId, intentId };
   for (const action of ['release', 'refund', 'payout']) {
@@ -363,6 +442,11 @@ test('PBT: Solana command validation, migration/risk parsers, locked-command tru
     });
     assert.equal(cmd.action, action, `${tag}: review.prepare action=${action}`);
   }
+  assert.throws(
+    () => parseSolanaCommand({ type: 'review.prepare', tradeId, action: 'release', fiatReceiptConfirmed: 'yes' }),
+    err => err instanceof SolanaUiFailure && err.code === 'INVALID_INPUT',
+    `${tag}: review.prepare non-boolean fiatReceiptConfirmed -> INVALID_INPUT`,
+  );
   assert.throws(
     () => parseSolanaCommand({
       type: 'review.prepare',
@@ -398,6 +482,11 @@ test('PBT: Solana command validation, migration/risk parsers, locked-command tru
   assert.equal(parsedFundingPrepare.proposalId, revId, `${tag}: funding.prepare proposalId`);
   assert.equal(parsedFundingPrepare.rebuildOf, 'ok_rebuild-1', `${tag}: funding.prepare accepts string rebuildOf`);
   assert.throws(
+    () => parseSolanaCommand({ type: 'funding.wallet.connect', proposalId: revId, rebuildOf: 'ok_rebuild-1' }),
+    err => err instanceof SolanaUiFailure && err.code === 'INVALID_INPUT',
+    `${tag}: funding.wallet.connect refuses rebuildOf -> INVALID_INPUT`,
+  );
+  assert.throws(
     () => parseSolanaCommand({ type: 'unknown.command' }),
     err => err instanceof SolanaUiFailure && err.code === 'UNSUPPORTED_COMMAND',
     `${tag}: unknown command -> UNSUPPORTED_COMMAND`,
@@ -424,10 +513,11 @@ test('PBT: Solana wallet-bridge wireBase64/wireBytes bijection, grant exclusivit
   const rng = mulberry32(SEED);
   const tag = `seed=0x${SEED.toString(16)} tag=solana-wallet-bridge`;
 
-  // 1. wireBase64 / wireBytes bijection over randomized sizes (1, 2, 3, ..., 1232)
+  // 1. wireBase64 / wireBytes bijection + independent RFC 4648 base64 oracle over randomized sizes (1..1232) (M4)
   for (const len of [1, 2, 3, 17, 64, 512, 1232]) {
     const raw = randBytes(rng, len);
     const b64 = wireBase64(raw);
+    assert.equal(b64, Buffer.from(raw).toString('base64'), `${tag}: wireBase64 matches RFC 4648 base64 len=${len}`);
     const back = wireBytes(b64);
     assert.deepEqual(back, raw, `${tag}: wireBase64/wireBytes round-trip len=${len}`);
   }
@@ -443,11 +533,13 @@ test('PBT: Solana wallet-bridge wireBase64/wireBytes bijection, grant exclusivit
     assert.throws(() => wireBytes(bad), /WALLET_UNAUTHORIZED/, `${tag}: wireBytes rejects ${label}`);
   }
 
-  // 2. Constructor requires standard:events v1.0.0
+  // 2. Constructor requires standard:events v1.0.0 and function unsubscribe return (L2)
   const badWallet = makeMockSolanaWallet(rng, { eventsVersion: '2.0.0' });
   assert.throws(() => createSolanaWalletBridge(badWallet, () => {}), /WALLET_UNAUTHORIZED/, `${tag}: wrong events version`);
+  const nonFnOffWallet = makeMockSolanaWallet(rng, { on: () => 'not-a-function' });
+  assert.throws(() => createSolanaWalletBridge(nonFnOffWallet, () => {}), /WALLET_UNAUTHORIZED/, `${tag}: non-function events unsubscribe rejected`);
 
-  // 3. Full connect -> signTransaction -> wall-tightened monotonic expiry -> rollback -> change event -> account mutation -> dispose
+  // 3. Full connect -> signTransaction -> tampering -> wall-tightened pre-sign deadline -> rollback -> change event -> account mutation -> dispose
   let wallMs = 1_800_000_000_000;
   let monoMs = 50_000;
   let onChangeCalls = 0;
@@ -463,6 +555,7 @@ test('PBT: Solana wallet-bridge wireBase64/wireBytes bijection, grant exclusivit
   try {
     assert.deepEqual(wallet.counts().subscribedEvents, ['change'], `${tag}: subscribed exclusively to change event`);
     const txWire = wireBase64(randBytes(rng, 64));
+    const altTxWire = wireBase64(randBytes(rng, 64));
     const signReq = { method: 'signTransaction', account: wallet.account.address, chain: 'solana:localnet', transaction: txWire };
     const makeReview = (extra = {}) => ({
       id: randHex(rng, 32),
@@ -473,9 +566,23 @@ test('PBT: Solana wallet-bridge wireBase64/wireBytes bijection, grant exclusivit
       ...extra,
     });
 
-    // Unapproved requests fail
+    // Unapproved requests fail without prompting the wallet (H3)
     await assert.rejects(() => bridge.request({ method: 'connect' }), /WALLET_UNAUTHORIZED/, `${tag}: unapproved connect`);
     await assert.rejects(() => bridge.request(signReq), /WALLET_UNAUTHORIZED/, `${tag}: unapproved sign`);
+    assert.equal(wallet.counts().connectCalls, 0, `${tag}: unapproved connect never invokes wallet.connect`);
+    assert.equal(wallet.counts().signCalls, 0, `${tag}: unapproved sign never invokes wallet.signTransaction`);
+
+    // beginReview rejects non-solana:localnet chain and non-signTransaction method (wallet-bridge.ts:88, H3)
+    assert.throws(
+      () => bridge.beginReview(makeReview({ walletRequest: { ...signReq, chain: 'solana:mainnet' } })),
+      /WALLET_UNAUTHORIZED/,
+      `${tag}: beginReview refuses solana:mainnet`,
+    );
+    assert.throws(
+      () => bridge.beginReview(makeReview({ walletRequest: { method: 'connect' } })),
+      /WALLET_UNAUTHORIZED/,
+      `${tag}: beginReview refuses non-signTransaction method`,
+    );
 
     // beginConnect exclusivity + change event during connect is ignored (wallet-bridge.ts:65)
     const endConnect = bridge.beginConnect();
@@ -488,6 +595,7 @@ test('PBT: Solana wallet-bridge wireBase64/wireBytes bijection, grant exclusivit
     const connected = await bridge.request({ method: 'connect' });
     assert.equal(connected.accounts.length, 1, `${tag}: connect returned 1 account`);
     assert.equal(connected.accounts[0].address, wallet.account.address, `${tag}: connected address matches`);
+    assert.equal(wallet.counts().connectCalls, 1, `${tag}: connect invoked wallet.connect once`);
     assert.equal(onChangeCalls, 0, `${tag}: change event during connect ignored`);
     endConnect();
     onConnectHook = null;
@@ -499,17 +607,37 @@ test('PBT: Solana wallet-bridge wireBase64/wireBytes bijection, grant exclusivit
     endDup();
     onConnectHook = null;
 
-    // Valid signTransaction succeeds once and consumes approval
+    // Tampered signTransaction payload or account rejected BEFORE invoking wallet.signTransaction (wallet-bridge.ts:114, H3)
+    const endTamper = bridge.beginReview(makeReview());
+    const signsBeforeTamper = wallet.counts().signCalls;
+    await assert.rejects(
+      () => bridge.request({ ...signReq, transaction: altTxWire }),
+      /WALLET_UNAUTHORIZED/,
+      `${tag}: tampered transaction rejected`,
+    );
+    await assert.rejects(
+      () => bridge.request({ ...signReq, account: `SolAddr${randHex(rng, 24)}` }),
+      /WALLET_UNAUTHORIZED/,
+      `${tag}: tampered account rejected`,
+    );
+    assert.equal(wallet.counts().signCalls, signsBeforeTamper, `${tag}: tampered sign never prompts wallet`);
+    endTamper();
+
+    // Valid signTransaction succeeds once and consumes approval (replay never prompts wallet)
     const endSign = bridge.beginReview(makeReview());
     const signed = await bridge.request(signReq);
     assert.equal(signed.signedTransaction, wireBase64(new Uint8Array([9, 8, 7, 6])), `${tag}: signedTransaction exact`);
+    assert.equal(wallet.counts().signCalls, 1, `${tag}: approved sign invoked wallet once`);
     await assert.rejects(() => bridge.request(signReq), /WALLET_UNAUTHORIZED/, `${tag}: approval single-use`);
+    assert.equal(wallet.counts().signCalls, 1, `${tag}: replayed sign never invokes wallet`);
     endSign();
 
-    // Wall-tightened monotonic deadline: expiresAtMs = wallMs + 400 (< monoMs + 5000), wall stalled, monoMs += 400 -> rejects!
+    // Wall-tightened monotonic deadline: expiresAtMs = wallMs + 400 (< monoMs + 5000), wall stalled, monoMs += 400 -> rejects BEFORE prompting wallet (wallet-bridge.ts:129, H3)!
     const endTight = bridge.beginReview(makeReview({ expiresAtMs: wallMs + 400, monotonicExpiresAtMs: monoMs + 5000 }));
     monoMs += 400;
+    const signsBeforeExpired = wallet.counts().signCalls;
     await assert.rejects(() => bridge.request(signReq), /WALLET_UNAUTHORIZED/, `${tag}: wall-tightened monotonic deadline enforced`);
+    assert.equal(wallet.counts().signCalls, signsBeforeExpired, `${tag}: expired pre-sign deadline never prompts wallet`);
     endTight();
 
     // Monotonic clock rollback during async sign -> rejects!
@@ -534,7 +662,7 @@ test('PBT: Solana wallet-bridge wireBase64/wireBytes bijection, grant exclusivit
     endMutate();
     onSignHook = null;
 
-    // Mid-flight change event during sign revokes authority and fires onChange!
+    // Mid-flight change event during sign revokes authority and fires onChange! (L3: attach catch to pendingSign immediately)
     const signEntered = Promise.withResolvers();
     const releaseSign = Promise.withResolvers();
     const endRevoke = bridge.beginReview(makeReview());
@@ -544,6 +672,7 @@ test('PBT: Solana wallet-bridge wireBase64/wireBytes bijection, grant exclusivit
       return [{ signedTransaction: new Uint8Array([1, 2, 3]) }];
     };
     const pendingSign = bridge.request(signReq);
+    pendingSign.catch(() => {});
     await signEntered.promise;
     try {
       wallet.emitChange();
@@ -561,6 +690,34 @@ test('PBT: Solana wallet-bridge wireBase64/wireBytes bijection, grant exclusivit
   }
   assert.equal(wallet.counts().offCalls, 1, `${tag}: dispose invoked unsubscribe once`);
   assert.throws(() => bridge.beginConnect(), /WALLET_UNAUTHORIZED/, `${tag}: disposed bridge refuses beginConnect`);
+
+  // 4. Account chain/feature capabilities and legacy transaction version gates (wallet-bridge.ts:125, 127, H3, L2)
+  for (const [label, walletOpts] of [
+    ['missing-localnet-chain', { chains: ['solana:mainnet'] }],
+    ['missing-signTransaction-feature', { features: ['solana:signMessage'] }],
+    ['missing-legacy-version', { supportedVersions: [0] }],
+  ]) {
+    const capWallet = makeMockSolanaWallet(rng, walletOpts);
+    const capBridge = createSolanaWalletBridge(capWallet, () => {}, () => wallMs, () => monoMs);
+    try {
+      const endC = capBridge.beginConnect();
+      await capBridge.request({ method: 'connect' });
+      endC();
+      const capReq = { method: 'signTransaction', account: capWallet.account.address, chain: 'solana:localnet', transaction: wireBase64(randBytes(rng, 32)) };
+      const endR = capBridge.beginReview({
+        id: randHex(rng, 32),
+        action: 'release',
+        expiresAtMs: wallMs + 5000,
+        monotonicExpiresAtMs: monoMs + 5000,
+        walletRequest: capReq,
+      });
+      await assert.rejects(() => capBridge.request(capReq), /WALLET_UNAUTHORIZED/, `${tag}: ${label} rejected`);
+      assert.equal(capWallet.counts().signCalls, 0, `${tag}: ${label} never prompts wallet`);
+      endR();
+    } finally {
+      capBridge.dispose();
+    }
+  }
 });
 
 test('PBT: Solana local read/send HTTP RPC ports enforce method allowlist, send options, 2MiB cap, strict JSON-RPC, and zero retries', async () => {
@@ -572,16 +729,18 @@ test('PBT: Solana local read/send HTTP RPC ports enforce method allowlist, send 
   let fetchCalls = [];
   let nextFetchImpl = null;
 
-  const makeStreamResponse = (chunks, { ok = true, contentLength = null, onCancel = null } = {}) => {
+  const makeStreamResponse = (chunks, { ok = true, contentLength = null, onCancel = null, stats = null } = {}) => {
     let idx = 0;
     return {
       ok,
       headers: { get: name => (name.toLowerCase() === 'content-length' ? contentLength : null) },
       body: {
         getReader() {
+          if (stats) stats.readerOpened = true;
           return {
             async read() {
               if (idx >= chunks.length) return { done: true, value: undefined };
+              if (stats) stats.chunksRead++;
               return { done: false, value: chunks[idx++] };
             },
             async cancel() { onCancel?.(); },
@@ -631,34 +790,94 @@ test('PBT: Solana local read/send HTTP RPC ports enforce method allowlist, send 
     }
     assert.equal(fetchCalls.length, callsBeforeDisallowed, `${tag}: disallowed read methods never call fetch`);
 
-    // 2. Oversized request (>16384B), Content-Length > 2MiB, streamed > 2MiB (with reader.cancel), bad JSON-RPC replies all refuse RPC_UNAVAILABLE
+    // Pre-aborted or non-AbortSignal caller signal refused before fetch (rpc.ts:73, M2)
+    const preAbortedRead = new AbortController();
+    preAbortedRead.abort();
+    await assert.rejects(() => readRpc.request({ method: 'getBlockHeight', signal: preAbortedRead.signal }), /RPC_UNAVAILABLE/, `${tag}: pre-aborted read signal refused`);
+    await assert.rejects(() => readRpc.request({ method: 'getBlockHeight', signal: { aborted: false } }), /RPC_UNAVAILABLE/, `${tag}: non-AbortSignal read signal refused`);
+    assert.equal(fetchCalls.length, callsBeforeDisallowed, `${tag}: invalid/aborted read signals never call fetch`);
+
+    // 2. Oversized request (>16384B), unshadowed Content-Length > 2MiB, unshadowed streamed > 2MiB, !response.ok, bad JSON-RPC replies all refuse RPC_UNAVAILABLE
     await assert.rejects(() => readRpc.request({ method: 'getBlock', params: ['x'.repeat(17000)] }), /RPC_UNAVAILABLE/, `${tag}: >16KB body refused`);
     assert.equal(fetchCalls.length, callsBeforeDisallowed, `${tag}: >16KB body refused before fetch`);
 
-    // Content-Length > 2MiB
-    nextFetchImpl = async () => makeStreamResponse([], { contentLength: String(2 * 1024 * 1024 + 1) });
-    await assert.rejects(() => readRpc.request({ method: 'getBlockHeight' }), /RPC_UNAVAILABLE/, `${tag}: Content-Length > 2MiB`);
+    // Unshadowed Content-Length > 2MiB: valid JSON-RPC body, reader MUST NOT even be opened (rpc.ts:44, H2)
+    const clStats = { readerOpened: false, chunksRead: 0 };
+    nextFetchImpl = async (_u, init) => {
+      const req = JSON.parse(init.body);
+      const validBody = new TextEncoder().encode(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: 1 }));
+      return makeStreamResponse([validBody], { contentLength: String(2 * 1024 * 1024 + 1), stats: clStats });
+    };
+    await assert.rejects(() => readRpc.request({ method: 'getBlockHeight' }), /RPC_UNAVAILABLE/, `${tag}: Content-Length > 2MiB rejected`);
+    assert.equal(clStats.readerOpened, false, `${tag}: Content-Length > 2MiB refused before opening body reader`);
 
-    // Streamed body exceeding 2MiB triggers reader.cancel()
+    // Unshadowed streamed > 2MiB: valid 4-chunk JSON-RPC response exceeding 2MiB on chunk 3 -> aborts BEFORE chunk 4 (rpc.ts:51, H2)
     let cancelCount = 0;
-    nextFetchImpl = async () => makeStreamResponse(
-      [new Uint8Array(1024 * 1024), new Uint8Array(1024 * 1024), new Uint8Array(1)],
-      { onCancel: () => { cancelCount++; } },
-    );
-    await assert.rejects(() => readRpc.request({ method: 'getBlockHeight' }), /RPC_UNAVAILABLE/, `${tag}: streamed > 2MiB`);
+    const streamStats = { readerOpened: false, chunksRead: 0 };
+    nextFetchImpl = async (_u, init) => {
+      const req = JSON.parse(init.body);
+      const enc = new TextEncoder();
+      const prefix = enc.encode(`{"jsonrpc":"2.0","id":${req.id},"result":"`);
+      const chunk1 = new Uint8Array(1024 * 1024);
+      chunk1.fill(0x61); // 'a'
+      chunk1.set(prefix, 0);
+      const chunk2 = new Uint8Array(1024 * 1024).fill(0x62); // 'b' -> total exactly 2MiB
+      const chunk3 = enc.encode('c'); // pushes total to 2MiB + 1 > CAP
+      const chunk4 = enc.encode('"}'); // valid closing JSON never read if CAP enforced!
+      return makeStreamResponse([chunk1, chunk2, chunk3, chunk4], { onCancel: () => { cancelCount++; }, stats: streamStats });
+    };
+    await assert.rejects(() => readRpc.request({ method: 'getBlockHeight' }), /RPC_UNAVAILABLE/, `${tag}: streamed > 2MiB rejected`);
     assert.equal(cancelCount, 1, `${tag}: oversized stream cancels reader`);
+    assert.equal(streamStats.chunksRead, 3, `${tag}: oversized stream aborted immediately on chunk 3 (< 4)`);
 
-    // Strict JSON-RPC reply validation: wrong id, extra key, error reply (no result), invalid UTF-8
+    // HTTP !response.ok with valid JSON-RPC body still rejected before opening reader (rpc.ts:43, M2)
+    const httpErrStats = { readerOpened: false, chunksRead: 0 };
+    nextFetchImpl = async (_u, init) => {
+      const req = JSON.parse(init.body);
+      return makeStreamResponse(
+        [new TextEncoder().encode(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: 1 }))],
+        { ok: false, stats: httpErrStats },
+      );
+    };
+    await assert.rejects(() => readRpc.request({ method: 'getBlockHeight' }), /RPC_UNAVAILABLE/, `${tag}: !response.ok rejected despite valid JSON body`);
+    assert.equal(httpErrStats.readerOpened, false, `${tag}: !response.ok refused before opening reader`);
+
+    // Strict JSON-RPC reply validation: wrong id, wrong version, extra key, error reply, and UNSHADOWED fatal UTF-8 (0xff inside valid JSON string, M2)
     const badReplies = [
       ['wrong-id', req => new TextEncoder().encode(JSON.stringify({ jsonrpc: '2.0', id: req.id + 1, result: 1 }))],
       ['wrong-version', req => new TextEncoder().encode(JSON.stringify({ jsonrpc: '1.0', id: req.id, result: 1 }))],
       ['extra-key', req => new TextEncoder().encode(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: 1, extra: 2 }))],
       ['jsonrpc-error', req => new TextEncoder().encode(JSON.stringify({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: 'fail' } }))],
-      ['invalid-utf8', () => new Uint8Array([0xff, 0xfe, 0xfd])],
+      ['invalid-utf8-in-valid-json', req => {
+        const pre = new TextEncoder().encode(`{"jsonrpc":"2.0","id":${req.id},"result":"`);
+        const suf = new TextEncoder().encode('"}');
+        const out = new Uint8Array(pre.length + 1 + suf.length);
+        out.set(pre, 0);
+        out[pre.length] = 0xff;
+        out.set(suf, pre.length + 1);
+        return out;
+      }],
     ];
     for (const [label, makeBytes] of badReplies) {
       nextFetchImpl = async (_u, init) => makeStreamResponse([makeBytes(JSON.parse(init.body))]);
       await assert.rejects(() => readRpc.request({ method: 'getBlockHeight' }), /RPC_UNAVAILABLE/, `${tag}: bad reply ${label}`);
+    }
+
+    // Mid-flight caller AbortSignal cancels active fetch (rpc.ts:37, M2)
+    {
+      const midEntered = Promise.withResolvers();
+      let abortedByCaller = false;
+      const callerAc = new AbortController();
+      nextFetchImpl = (_u, init) => new Promise((_res, rej) => {
+        midEntered.resolve();
+        init.signal.addEventListener('abort', () => { abortedByCaller = true; rej(new Error('caller-abort')); }, { once: true });
+      });
+      const reqP = readRpc.request({ method: 'getGenesisHash', signal: callerAc.signal });
+      reqP.catch(() => {});
+      await midEntered.promise;
+      callerAc.abort();
+      await assert.rejects(() => reqP, /RPC_UNAVAILABLE/, `${tag}: mid-flight caller abort rejects RPC_UNAVAILABLE`);
+      assert.equal(abortedByCaller, true, `${tag}: caller AbortSignal propagated to fetch signal`);
     }
 
     // 3. sendRpc enforces exact SendOptions & single-attempt zero-retry semantics (asserted outside fetch mock)
@@ -707,7 +926,30 @@ test('PBT: Solana local read/send HTTP RPC ports enforce method allowlist, send 
     );
     assert.equal(fetchCalls.length, callsBeforeBadSend + 1, `${tag}: sendTransaction makes strictly 1 attempt (zero retry)`);
 
-    // dispose() aborts in-flight read and refuses future requests
+    // sendRpc.dispose() aborts in-flight sendTransaction and refuses post-dispose sends before fetch (rpc.ts:87, 93, M2)
+    {
+      const sendEntered = Promise.withResolvers();
+      let sendAborted = false;
+      nextFetchImpl = (_u, init) => new Promise((_res, rej) => {
+        sendEntered.resolve();
+        init.signal.addEventListener('abort', () => { sendAborted = true; rej(new Error('send-disposed')); }, { once: true });
+      });
+      const inFlightSend = sendRpc.sendTransaction(wire, { encoding: 'base64', skipPreflight: true, maxRetries: 0 });
+      inFlightSend.catch(() => {});
+      await sendEntered.promise;
+      sendRpc.dispose();
+      await assert.rejects(() => inFlightSend, /RPC_UNAVAILABLE/, `${tag}: disposed sendRpc rejects in-flight send`);
+      assert.equal(sendAborted, true, `${tag}: sendRpc.dispose aborted active fetch signal`);
+      const callsAfterSendDispose = fetchCalls.length;
+      await assert.rejects(
+        () => sendRpc.sendTransaction(wire, { encoding: 'base64', skipPreflight: true, maxRetries: 0 }),
+        /RPC_UNAVAILABLE/,
+        `${tag}: post-dispose sendRpc refused`,
+      );
+      assert.equal(fetchCalls.length, callsAfterSendDispose, `${tag}: post-dispose sendRpc never invokes fetch`);
+    }
+
+    // readRpc.dispose() aborts in-flight read and refuses future requests
     const entered = Promise.withResolvers();
     let abortedByDispose = false;
     nextFetchImpl = (_u, init) => new Promise((_res, rej) => {
@@ -715,6 +957,7 @@ test('PBT: Solana local read/send HTTP RPC ports enforce method allowlist, send 
       init.signal.addEventListener('abort', () => { abortedByDispose = true; rej(new Error('aborted')); }, { once: true });
     });
     const inFlight = readRpc.request({ method: 'getGenesisHash' });
+    inFlight.catch(() => {});
     await entered.promise;
     readRpc.dispose();
     await assert.rejects(() => inFlight, /RPC_UNAVAILABLE/, `${tag}: disposed read rejects`);
@@ -777,6 +1020,15 @@ test('PBT: createSolanaRecoveryClient exportOnly gating, manual-risk enforcement
       return globalTarget.removeEventListener(type, fn, opts);
     };
 
+    // 0. Constructor terminates Worker if createSolanaWalletBridge throws (client.ts:53, M3)
+    const badWalletForClient = makeMockSolanaWallet(rng, { eventsVersion: '2.0.0' });
+    assert.throws(
+      () => createSolanaRecoveryClient(cfg, badWalletForClient),
+      /WALLET_UNAUTHORIZED/,
+      `${tag}: bad wallet throws in createSolanaRecoveryClient`,
+    );
+    assert.equal(workers.at(-1).terminated, 1, `${tag}: failed wallet bridge terminates constructed Worker`);
+
     // 1. Export-only mode (wallet === null) uses 'solana-locked-export' and rejects non-locked commands with WALLET_REQUIRED
     const exportClient = createSolanaRecoveryClient(cfg, null);
     try {
@@ -799,7 +1051,8 @@ test('PBT: createSolanaRecoveryClient exportOnly gating, manual-risk enforcement
     } finally { exportClient.dispose(); }
     assert.equal(workers.at(-1).terminated, 1, `${tag}: exportClient dispose terminates Worker`);
 
-    // 2. Full wallet mode: locked privacy stripping, unlock, manualRisk gate, isWalletRefusal, expired fund review rewrite, migration barrier, wallet change revocation, cap 8, messageerror dispose
+    // 2. Full wallet mode: locked privacy stripping, unlock, cross-profile/unsolicited strips, manualRisk gate, isWalletRefusal,
+    //    positive backup.verify + BUSY exclusivity, expired fund vs non-fund review.confirm, migration barrier, profile.lock, wallet change, cap 8, messageerror dispose
     let nextConnectRejection = null;
     const wallet = makeMockSolanaWallet(rng, {
       onConnect: (acct, w) => {
@@ -875,6 +1128,33 @@ test('PBT: createSolanaRecoveryClient exportOnly gating, manual-risk enforcement
       assert.equal(unlocked.snapshot.trades[0].intents[0].canRebuild, false, `${tag}: walletBlocked masks canRebuild`);
       assert.equal(unlocked.snapshot.proposals[0].walletConnected, false, `${tag}: walletBlocked masks proposal walletConnected`);
 
+      // Cross-profile unsolicited snapshot is dropped without replacing active profile (client.ts:32, M3)
+      worker.emit({ kind: 'snapshot', snapshot: readySnapshot({ profileId: '9'.repeat(32), trades: [] }) });
+      assert.equal(client.snapshot().profileId, profileId, `${tag}: cross-profile snapshot ignored`);
+      assert.equal(client.snapshot().trades.length, 1, `${tag}: cross-profile snapshot preserves active trades`);
+
+      // Unsolicited Worker snapshot injecting review or migrationReview is stripped while blocked (client.ts:34-37, M3)
+      const spoofedReview = {
+        id: reviewId,
+        action: 'release',
+        expiresAtMs: Date.now() + 60_000,
+        monotonicExpiresAtMs: performance.timeOrigin + performance.now() + 60_000,
+        walletRequest: { method: 'signTransaction', account: wallet.account.address, chain: 'solana:localnet', transaction: wireBase64(randBytes(rng, 32)) },
+      };
+      const spoofedMig = {
+        id: migId,
+        expiresAtMs: Date.now() + 60_000,
+        binding,
+        revision: 2,
+        recordCount: 1,
+        fromVersion: 1,
+        toVersion: 2,
+        requiresUpgradedReader: true,
+      };
+      worker.emit({ kind: 'snapshot', snapshot: readySnapshot({ review: spoofedReview, migrationReview: spoofedMig }) });
+      assert.equal(client.snapshot().review, null, `${tag}: unsolicited review stripped while reviewBlocked`);
+      assert.equal(client.snapshot().migrationReview, null, `${tag}: unsolicited migrationReview stripped without validated prepare`);
+
       // backup.exportLocked refused UNAUTHORIZED while unlocked
       const lockedExportWhileOpen = await client.request({ type: 'backup.exportLocked', profileId, uncheckedAcknowledged: true });
       assert.equal(lockedExportWhileOpen.code, 'UNAUTHORIZED', `${tag}: backup.exportLocked refused while unlocked`);
@@ -914,7 +1194,7 @@ test('PBT: createSolanaRecoveryClient exportOnly gating, manual-risk enforcement
         assert.equal((await wcPromise).ok, false, `${tag}: ${label} connect settled`);
       }
 
-      // backup.verify zeroes caller input bytes even on wrong profileId (UNAUTHORIZED), and validates receipt profileId on success
+      // backup.verify: wrong profileId -> UNAUTHORIZED + zeroes; in-flight BUSY exclusivity (both verify & refresh); positive receipt -> ok: true; spoofed receipt -> LOCKED (M3)
       const wrongProfBytes = new Uint8Array([11, 22, 33, 44]);
       const wrongProfRes = await client.request({
         type: 'backup.verify',
@@ -924,6 +1204,40 @@ test('PBT: createSolanaRecoveryClient exportOnly gating, manual-risk enforcement
       });
       assert.equal(wrongProfRes.code, 'UNAUTHORIZED', `${tag}: backup.verify wrong profile -> UNAUTHORIZED`);
       assert.equal(wrongProfBytes.every(b => b === 0), true, `${tag}: wrong profile still zeroes input bytes`);
+
+      // Hold valid backup.verify in-flight to test BUSY exclusivity + positive receipt path (client.ts:74-85, 122, 145-146)
+      worker.onPost = () => {};
+      const validVerifyBuf = new Uint8Array([21, 22, 23, 24]);
+      const inFlightVerify = client.request({
+        type: 'backup.verify',
+        profileId,
+        bytes: validVerifyBuf,
+        passphrase: 'valid-solana-passphrase-for-pbt-01',
+      });
+      assert.equal(validVerifyBuf.every(b => b === 0), true, `${tag}: in-flight backup.verify zeroes caller buffer immediately`);
+      const concurrentVerifyBuf = new Uint8Array([31, 32, 33, 34]);
+      assert.equal((await client.request({
+        type: 'backup.verify', profileId, bytes: concurrentVerifyBuf, passphrase: 'valid-solana-passphrase-for-pbt-01',
+      })).code, 'BUSY', `${tag}: concurrent backup.verify -> BUSY`);
+      assert.equal(concurrentVerifyBuf.every(b => b === 0), true, `${tag}: BUSY backup.verify still zeroes caller bytes`);
+      assert.equal((await client.request({ type: 'refresh' })).code, 'BUSY', `${tag}: refresh blocked with BUSY during backup.verify`);
+
+      const verifyCmd = worker.sent.findLast(m => m.kind === 'command' && m.command.type === 'backup.verify');
+      const expectedReceipt = {
+        profileId,
+        revision: 3,
+        scope: 'complete-profile-v1',
+        envelopeSha256: 'a'.repeat(64),
+        backupSha256: 'b'.repeat(64),
+      };
+      worker.emit({
+        kind: 'result',
+        id: verifyCmd.id,
+        result: { ok: true, backupVerification: expectedReceipt, snapshot: readySnapshot() },
+      });
+      const verifiedOk = await inFlightVerify;
+      assert.equal(verifiedOk.ok, true, `${tag}: matching backup.verify receipt returns ok=true`);
+      assert.deepEqual(verifiedOk.backupVerification, expectedReceipt, `${tag}: exact backupVerification receipt preserved`);
 
       // backup.verify with spoofed receipt profileId fails closed with LOCKED
       worker.onPost = (msg, w) => {
@@ -955,8 +1269,54 @@ test('PBT: createSolanaRecoveryClient exportOnly gating, manual-risk enforcement
       assert.equal(spoofedVerify.code, 'LOCKED', `${tag}: mismatched receipt profileId rejected fail-closed as LOCKED`);
       assert.equal(goodBuf.every(b => b === 0), true, `${tag}: backup.verify zeroes input buffer on dispatch`);
 
-      // Expired fund review in review.confirm rewrites command to funding.review.expire!
+      // review.confirm manualRiskAcknowledged=false -> MANUAL_RISK_REQUIRED; expired non-fund ('release') -> UNAUTHORIZED (client.ts:177-182, M3)
       const txWire = wireBase64(randBytes(rng, 32));
+      const releaseReviewId = randHex(rng, 32);
+      const unackReleaseSnap = readySnapshot({
+        trades: [{ id: tradeId, manualRiskAcknowledged: false, canRelease: true, canRefund: true, canPayout: false, intents: [] }],
+        review: {
+          id: releaseReviewId,
+          action: 'release',
+          expiresAtMs: Date.now() + 60_000,
+          monotonicExpiresAtMs: performance.timeOrigin + performance.now() + 60_000,
+          walletRequest: { method: 'signTransaction', account: wallet.account.address, chain: 'solana:localnet', transaction: txWire },
+        },
+      });
+      // First connect wallet so snapshot.wallet is unmasked for review.confirm tradeId lookup
+      worker.onPost = (msg, w) => {
+        if (msg.kind === 'command' && msg.command.type === 'wallet.connect') {
+          queueMicrotask(() => w.emit({ kind: 'result', id: msg.id, result: { ok: true, snapshot: ackSnap } }));
+        } else if (msg.kind === 'command' && msg.command.type === 'review.prepare') {
+          queueMicrotask(() => w.emit({ kind: 'result', id: msg.id, result: { ok: true, snapshot: unackReleaseSnap } }));
+        }
+      };
+      worker.emit({ kind: 'snapshot', snapshot: ackSnap });
+      assert.equal((await client.request({ type: 'wallet.connect', tradeId })).ok, true, `${tag}: wallet.connect unblocks wallet`);
+      assert.equal((await client.request({ type: 'review.prepare', tradeId, action: 'release', fiatReceiptConfirmed: true })).ok, true, `${tag}: review.prepare unblocks review`);
+      assert.equal((await client.request({ type: 'review.confirm', reviewId: releaseReviewId })).code, 'MANUAL_RISK_REQUIRED', `${tag}: review.confirm without manualRisk -> MANUAL_RISK_REQUIRED`);
+
+      // Expired non-fund ('release') review.confirm MUST NOT rewrite to funding.review.expire; returns UNAUTHORIZED!
+      const expiredReleaseSnap = readySnapshot({
+        trades: [{ id: tradeId, manualRiskAcknowledged: true, canRelease: true, canRefund: true, canPayout: false, intents: [] }],
+        review: {
+          id: releaseReviewId,
+          action: 'release',
+          expiresAtMs: Date.now() - 1000,
+          monotonicExpiresAtMs: performance.timeOrigin + performance.now() - 1000,
+          walletRequest: { method: 'signTransaction', account: wallet.account.address, chain: 'solana:localnet', transaction: txWire },
+        },
+      });
+      worker.onPost = (msg, w) => {
+        if (msg.kind === 'command' && msg.command.type === 'review.prepare') {
+          queueMicrotask(() => w.emit({ kind: 'result', id: msg.id, result: { ok: true, snapshot: expiredReleaseSnap } }));
+        }
+      };
+      assert.equal((await client.request({ type: 'review.prepare', tradeId, action: 'release', fiatReceiptConfirmed: true })).ok, true, `${tag}: expired release prepare ok`);
+      const sentBeforeExpiredRelease = worker.sent.length;
+      assert.equal((await client.request({ type: 'review.confirm', reviewId: releaseReviewId })).code, 'UNAUTHORIZED', `${tag}: expired non-fund review.confirm -> UNAUTHORIZED`);
+      assert.equal(worker.sent.length, sentBeforeExpiredRelease, `${tag}: expired non-fund review.confirm never posts funding.review.expire`);
+
+      // Expired fund review in review.confirm rewrites command to funding.review.expire!
       const expiredFundSnap = readySnapshot({
         proposals: [{ id: proposalId, manualRiskAcknowledged: true, walletConnected: true }],
         review: {
@@ -1027,6 +1387,15 @@ test('PBT: createSolanaRecoveryClient exportOnly gating, manual-risk enforcement
       worker.emit({ kind: 'result', id: rcCmd.id, result: { ok: true, snapshot: readySnapshot() } });
       assert.equal((await cancelAllP).ok, true, `${tag}: review.cancel completed`);
 
+      // profile.lock while unlocked cancels pending jobs with CANCELLED and synchronously masks snapshot to locked (client.ts:147, M3)
+      const pendingBeforeLock = client.request({ type: 'refresh' });
+      const lockP = client.request({ type: 'profile.lock' });
+      assert.equal((await pendingBeforeLock).code, 'CANCELLED', `${tag}: profile.lock cancels in-flight refresh`);
+      assert.equal(client.snapshot().phase, 'locked', `${tag}: profile.lock masks snapshot to locked synchronously`);
+      const lockCmd = worker.sent.at(-1);
+      worker.emit({ kind: 'result', id: lockCmd.id, result: { ok: true, snapshot: { ...readySnapshot(), phase: 'locked', profileId: null, trades: [], proposals: [] } } });
+      assert.equal((await lockP).ok, true, `${tag}: profile.lock settled ok`);
+
       // messageerror disposes client and terminates Worker
       worker.dispatchEvent(new Event('messageerror'));
       assert.equal(worker.terminated, 1, `${tag}: messageerror terminated Worker`);
@@ -1055,7 +1424,7 @@ test('PBT: createSolanaRecoveryClient exportOnly gating, manual-risk enforcement
   }
 });
 
-test('PBT: discoverSolanaWallets enforces 16-wallet cap, 80-char name bound, hostile getter containment, unregister, and listener removal', () => {
+test('PBT: discoverSolanaWallets enforces 16-wallet cap, slice(0,16) input bound, unregister scoping, monotonic IDs, and listener removal', () => {
   const SEED = 0x95060001;
   const rng = mulberry32(SEED);
   const tag = `seed=0x${SEED.toString(16)} tag=solana-discovery`;
@@ -1094,7 +1463,18 @@ test('PBT: discoverSolanaWallets enforces 16-wallet cap, 80-char name bound, hos
     mockWindow.dispatchEvent(new CustomEvent('wallet-standard:register-wallet', { detail: 'not-a-fn' }));
     mockWindow.dispatchEvent(new CustomEvent('wallet-standard:register-wallet', { detail: () => { throw new Error('rogue'); } }));
 
-    // Hostile wallet entries (null, empty name, >80 chars, throwing getter) ignored while valid wallet registers
+    // Keep an independently registered wallet active to prove unregister scoping & non-hijack (L1)
+    const wKeep = { name: `Keep-${randHex(rng, 8)}`, features: {}, accounts: [] };
+    const unregKeep = appReadyApi.register(wKeep);
+    const keepId = emissions.at(-1)[0].id;
+    assert.equal(keepId, 1, `${tag}: first wallet receives id=1`);
+
+    // Duplicate registration of wKeep returns a no-op unregister that CANNOT hijack/remove wKeep (discovery.ts:17, L1)
+    const dupUnreg = appReadyApi.register(wKeep);
+    dupUnreg();
+    assert.deepEqual(emissions.at(-1), [{ id: keepId, name: wKeep.name }], `${tag}: duplicate register cannot hijack existing wallet`);
+
+    // Hostile wallet entries (null, empty name, >80 chars, throwing getter) ignored while valid wallets register with monotonic IDs
     const throwingWallet = {};
     Object.defineProperty(throwingWallet, 'name', { get() { throw new Error('name-boom'); } });
     const w1 = { name: `Wallet-${randHex(rng, 8)}`, features: {}, accounts: [] };
@@ -1106,23 +1486,40 @@ test('PBT: discoverSolanaWallets enforces 16-wallet cap, 80-char name bound, hos
         unreg = api.register(null, { name: '' }, wOver, throwingWallet, w1, w1, wMax);
       },
     }));
+    const afterAdd = emissions.at(-1);
     assert.deepEqual(
-      emissions.at(-1).map(w => w.name),
-      [w1.name, wMax.name],
+      afterAdd.map(w => w.name),
+      [wKeep.name, w1.name, wMax.name],
       `${tag}: valid wallets registered without duplicates or invalid entries`,
     );
+    assert.deepEqual(afterAdd.map(w => w.id), [1, 2, 3], `${tag}: strictly monotonic IDs assigned`);
 
-    // Unregister removes only added wallets
+    // Unregister removes ONLY its own added wallets (w1 & wMax), leaving wKeep intact (L1)
     unreg();
-    assert.deepEqual(emissions.at(-1), [], `${tag}: unregister removed added wallets`);
+    assert.deepEqual(emissions.at(-1), [{ id: keepId, name: wKeep.name }], `${tag}: unregister preserves unrelated wallets`);
+    unregKeep();
+    assert.deepEqual(emissions.at(-1), [], `${tag}: unregistering wKeep leaves list empty`);
 
-    // Cap of 16 enforced across single call (>16 args) and cumulative calls
-    const batch = Array.from({ length: 20 }, (_, i) => ({ name: `W-${i}`, features: {}, accounts: [] }));
-    appReadyApi.register(...batch);
-    assert.equal(emissions.at(-1).length, 16, `${tag}: single call capped at 16 wallets`);
-    const extraW = { name: 'Extra-17', features: {}, accounts: [] };
-    appReadyApi.register(extraW);
+    // Isolate inputs.slice(0, 16) (discovery.ts:9) from wallets.size >= 16 (discovery.ts:10): 4 nulls + 16 valid -> only 12 admitted! (L1)
+    const sliceBatch = [
+      null, null, null, null,
+      ...Array.from({ length: 16 }, (_, i) => ({ name: `S-${i}`, features: {}, accounts: [] })),
+    ];
+    appReadyApi.register(...sliceBatch);
+    const afterSlice = emissions.at(-1);
+    assert.equal(afterSlice.length, 12, `${tag}: inputs.slice(0, 16) drops args beyond index 15 even when wallets.size < 16`);
+    // IDs never reuse removed IDs (1..3) -> must start at 4 and strictly increase to 15!
+    assert.deepEqual(
+      afterSlice.map(w => w.id),
+      Array.from({ length: 12 }, (_, i) => i + 4),
+      `${tag}: monotonic IDs never reused after unregister`,
+    );
+
+    // Cumulative cap of 16 enforced across subsequent calls (4 more admitted -> total 16, 17th refused)
+    const fillBatch = Array.from({ length: 6 }, (_, i) => ({ name: `F-${i}`, features: {}, accounts: [] }));
+    appReadyApi.register(...fillBatch);
     assert.equal(emissions.at(-1).length, 16, `${tag}: cumulative wallet set capped at 16`);
+    assert.equal(emissions.at(-1).at(-1).id, 19, `${tag}: 16th cumulative wallet receives monotonic id=19`);
 
     // stop() removes register-wallet listener and suppresses further emissions
     const emissionsBeforeStop = emissions.length;
@@ -1136,4 +1533,5 @@ test('PBT: discoverSolanaWallets enforces 16-wallet cap, 80-char name bound, hos
     if (origWindow === undefined) delete globalThis.window; else globalThis.window = origWindow;
   }
 });
+
 
