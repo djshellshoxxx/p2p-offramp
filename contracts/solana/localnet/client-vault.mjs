@@ -1,33 +1,56 @@
 // Localnet-only fixture: production encryption and native journal semantics over an atomic in-memory store.
 // This does not replace the browser IndexedDB/Worker gate. No wallet, network or synthetic chain state lives here.
 import { webcrypto } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { EncryptedVaultService } from '../../../packages/storage/src/vault-service.ts';
 import { VaultStorageError } from '../../../packages/storage/src/idb-vault-store.ts';
-import { decodeBase64url, MAX_PAYLOAD_BYTES } from '../../../packages/schemas/index.ts';
+import { decodeBase64url, MAX_PAYLOAD_BYTES, MAX_VAULT_PROFILES } from '../../../packages/schemas/index.ts';
 import { SolanaVaultJournal, solanaJournalRecordId, SOLANA_VAULT_JOURNAL_FORMAT_V2 }
   from '../../../packages/chain-solana/src/vaultjournal.ts';
 
 const PASSPHRASE = 'synthetic localnet encrypted journal acceptance passphrase';
 const unwrap = (label, result) => {
-  if (!result.ok) throw new Error(`${label}: ${result.error.code}`);
+  if (!result || typeof result !== 'object' || !result.ok) {
+    throw new Error(`${label}: ${result?.error?.code ?? 'UNKNOWN_ERROR'}`);
+  }
   return result.value;
 };
-const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+const same = (left, right) => isDeepStrictEqual(left, right);
 const actionOrder = (left, right) => left.record.createdAt - right.record.createdAt ||
   (left.record.intentId < right.record.intentId ? -1 : left.record.intentId > right.record.intentId ? 1 : 0);
 
-class MemoryVaultStore {
+function assertStoreWriteAllowed(options) {
+  if (options?.signal?.aborted) throw new VaultStorageError('CANCELLED');
+  try {
+    options?.assertCurrent?.();
+  } catch (error) {
+    if (error instanceof VaultStorageError) throw error;
+    throw new VaultStorageError('CANCELLED');
+  }
+}
+
+export class MemoryVaultStore {
   rows = new Map();
   writes = 0;
   subscribeInvalidation() { return () => {}; }
-  async get(id) { return structuredClone(this.rows.get(id)); }
+  async get(id) {
+    if (typeof id !== 'string' || id.length === 0) return undefined;
+    return structuredClone(this.rows.get(id));
+  }
   async add(row, options) {
-    options?.assertCurrent?.();
+    assertStoreWriteAllowed(options);
+    if (!row || typeof row !== 'object' || typeof row.profileId !== 'string' || row.profileId.length === 0) {
+      throw new VaultStorageError('INVALID_INPUT');
+    }
     if (this.rows.has(row.profileId)) throw new VaultStorageError('ALREADY_EXISTS');
+    if (this.rows.size >= MAX_VAULT_PROFILES) throw new VaultStorageError('LIMIT_EXCEEDED');
     this.rows.set(row.profileId, structuredClone(row)); this.writes++;
   }
   async compareAndSwap(expected, next, options) {
-    options?.assertCurrent?.();
+    assertStoreWriteAllowed(options);
+    if (!expected || !next || typeof expected.profileId !== 'string' || expected.profileId !== next.profileId) {
+      throw new VaultStorageError('INVALID_INPUT');
+    }
     if (!same(this.rows.get(expected.profileId), expected)) throw new VaultStorageError('CONFLICT');
     // Guard, comparison and replacement run in one synchronous turn; no await can split this CAS.
     this.rows.set(next.profileId, structuredClone(next)); this.writes++;
@@ -37,26 +60,63 @@ class MemoryVaultStore {
 export async function createEncryptedClientJournal() {
   const store = new MemoryVaultStore();
   const vault = new EncryptedVaultService(store, webcrypto, { lifecycle: false });
+  let disposed = false;
+  const assertActive = () => {
+    if (disposed) throw new Error('ENCRYPTED_CLIENT_JOURNAL_DISPOSED');
+  };
   try {
     const session = unwrap('create synthetic encrypted vault', await vault.create(PASSPHRASE));
     const journal = new SolanaVaultJournal(vault, session);
-    return {
+    return Object.freeze({
       journal, profileId: session.profileId,
       get writes() { return store.writes; },
-      record: binding => vault.read(session.sessionId, solanaJournalRecordId(binding)),
-      async reopened(binding) {
-        const fresh = unwrap('reopen encrypted vault', await vault.unlock(session.profileId, PASSPHRASE));
-        const reader = new SolanaVaultJournal(vault, fresh);
-        try { return await reader.read(binding); }
-        finally { reader.dispose(); vault.lock(fresh.sessionId); }
+      async record(binding) {
+        assertActive();
+        return vault.read(session.sessionId, solanaJournalRecordId(binding));
       },
-      dispose() { journal.dispose(); vault.dispose(); },
-    };
-  } catch (error) { vault.dispose(); throw error; }
+      async reopened(binding) {
+        assertActive();
+        const fresh = unwrap('reopen encrypted vault', await vault.unlock(session.profileId, PASSPHRASE));
+        let reader;
+        try {
+          reader = new SolanaVaultJournal(vault, fresh);
+          return await reader.read(binding);
+        } finally {
+          reader?.dispose();
+          vault.lock(fresh.sessionId);
+        }
+      },
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        try {
+          journal.dispose();
+        } finally {
+          try { vault.dispose(); } finally { store.rows.clear(); }
+        }
+      },
+    });
+  } catch (error) {
+    try { vault.dispose(); } finally { store.rows.clear(); }
+    throw error;
+  }
+}
+
+function validateFlowArgs(options, requireSession) {
+  if (!options || typeof options !== 'object') throw new Error('CLIENT_VAULT_INVALID_INPUT');
+  const { client, trade, session, encrypted, label, measure, must } = options;
+  if (!client || typeof client !== 'object' || !trade || typeof trade !== 'object'
+    || !encrypted || typeof encrypted !== 'object' || typeof label !== 'string' || label.length === 0
+    || typeof measure !== 'function' || typeof must !== 'function'
+    || (requireSession && (!session || typeof session !== 'object'))) {
+    throw new Error('CLIENT_VAULT_INVALID_INPUT');
+  }
 }
 
 /** Nine mandatory checks per flow; inspection, conversion and decrypted readback stay entirely local. */
-export async function migrateClientJournal({ client, trade, encrypted, label, measure, must }) {
+export async function migrateClientJournal(options) {
+  validateFlowArgs(options, false);
+  const { client, trade, encrypted, label, measure, must } = options;
   const calls = measure(), writes = encrypted.writes;
   const before = unwrap(`${label} inspect v1`, await client.journalState(trade));
   const oldRecord = unwrap(`${label} read v1 private record`, await encrypted.record(trade.binding));
@@ -78,7 +138,13 @@ export async function migrateClientJournal({ client, trade, encrypted, label, me
     entry.identity.originProfileId === entry.record.originProfileId &&
     entry.identity.intentId === entry.record.intentId && same(entry.identity.binding, trade.binding)));
   const newRecord = unwrap(`${label} read v2 private record`, await encrypted.record(trade.binding));
-  const payload = JSON.parse(new TextDecoder().decode(decodeBase64url(newRecord.payload, 1, MAX_PAYLOAD_BYTES)));
+  const payloadBytes = decodeBase64url(newRecord.payload, 1, MAX_PAYLOAD_BYTES);
+  let payload;
+  try {
+    payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payloadBytes));
+  } finally {
+    payloadBytes.fill(0);
+  }
   must(`${label}: v2 keeps the original private-record locator`, newRecord.id === oldRecord.id &&
     newRecord.id === solanaJournalRecordId(trade.binding) && newRecord.schemaVersion === 2 &&
     payload.format === SOLANA_VAULT_JOURNAL_FORMAT_V2 && payload.revision === after.revision);
@@ -91,7 +157,9 @@ export async function migrateClientJournal({ client, trade, encrypted, label, me
 }
 
 /** Nine mandatory checks; the returned real review is subsequently confirmed against the validator. */
-export async function prepareWithCancellationRetirement({ client, trade, session, encrypted, label, measure, must }) {
+export async function prepareWithCancellationRetirement(options) {
+  validateFlowArgs(options, true);
+  const { client, trade, session, encrypted, label, measure, must } = options;
   const initial = unwrap(`${label} initial journal`, await client.journalState(trade));
   must(`${label}: pressure exercise starts with one finalized fund`, initial.version === 2 &&
     initial.entries.length === 1 && initial.entries[0].record.action === 'fund' &&
