@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSweepReminders, validateLocalSweepPlan } from '../index.ts';
-import { FOREIGN, clock as createClock, consent, scope, setup } from './support/native-vault.mjs';
+import {
+  createDecoyProfile,
+  createDuressController,
+  createSweepReminders,
+  validateLocalSweepPlan,
+} from '../index.ts';
+import { DECOY_PASS, FOREIGN, clock as createClock, consent, scope, setup } from './support/native-vault.mjs';
 
 const SEED = 0x59ee9001;
 const MAX_U256 = (1n << 256n) - 1n;
@@ -48,7 +53,7 @@ function randomNonZeroAddress(next) {
   }
 }
 
-test('privacy-controls PBT: validateLocalSweepPlan full u256 bounds, strict asset ordering, idempotence, and negative refusals', () => {
+test('privacy-controls PBT: validateLocalSweepPlan full u256 bounds, deep asset ordering, text ceilings, and hostile reflection', () => {
   const next = mulberry32(SEED);
 
   const pinnedPlans = [
@@ -56,11 +61,11 @@ test('privacy-controls PBT: validateLocalSweepPlan full u256 bounds, strict asse
       format: 'p2p-offramp-local-sweep-plan',
       version: 1,
       chain: 'evm',
-      networkId: 'local-31337',
+      networkId: 'a'.repeat(256), // exact max text length 256
       account: '0x' + '11'.repeat(20),
       accountGeneration: 0,
       destination: '0x' + '22'.repeat(20),
-      assets: [{ id: 'asset-00', amountCap: '1' }],
+      assets: [{ id: 'a'.repeat(64), amountCap: '1' }], // exact max asset.id length 64
       feeCap: '0',
       expiresAt: 1,
       nonce: '0'.repeat(64),
@@ -113,7 +118,7 @@ test('privacy-controls PBT: validateLocalSweepPlan full u256 bounds, strict asse
     });
   }
 
-  let swappedRefused = 0;
+  let deepSwappedRefused = 0;
   for (let i = 0; i < plans.length; i++) {
     const raw = plans[i];
     const tag = `seed=${SEED} plan-case=${i}`;
@@ -130,31 +135,36 @@ test('privacy-controls PBT: validateLocalSweepPlan full u256 bounds, strict asse
     assert.equal(rt.ok, true, `${tag}: roundtrip ok`);
     assert.deepEqual(rt.value, plan, `${tag}: roundtrip exact`);
 
-    // Out-of-order and duplicate asset IDs MUST be refused with INVALID_INPUT
+    // Swap a seeded adjacent pair (j-1, j) across full array length to catch i===1-only ordering checks
     if (raw.assets.length >= 2) {
+      const swapIdx = 1 + randomInt(next, raw.assets.length - 2);
       const swapped = [...raw.assets];
-      [swapped[0], swapped[1]] = [swapped[1], swapped[0]];
+      [swapped[swapIdx - 1], swapped[swapIdx]] = [swapped[swapIdx], swapped[swapIdx - 1]];
       const swapRes = validateLocalSweepPlan({ ...raw, assets: swapped });
-      assert.equal(swapRes.ok, false, `${tag}: swapped asset order fails`);
-      assert.equal(swapRes.error.code, 'INVALID_INPUT', `${tag}: swapped asset order INVALID_INPUT`);
-      swappedRefused++;
+      assert.equal(swapRes.ok, false, `${tag}: swapped adjacent [${swapIdx - 1},${swapIdx}] fails`);
+      assert.equal(swapRes.error.code, 'INVALID_INPUT', `${tag}: swapped adjacent INVALID_INPUT`);
+      if (swapIdx > 1) deepSwappedRefused++;
 
-      const duped = [raw.assets[0], raw.assets[0]];
+      const duped = [...raw.assets];
+      duped[swapIdx] = duped[swapIdx - 1];
       const dupRes = validateLocalSweepPlan({ ...raw, assets: duped });
-      assert.equal(dupRes.ok, false, `${tag}: duplicate asset id fails`);
+      assert.equal(dupRes.ok, false, `${tag}: duplicate asset id at ${swapIdx} fails`);
       assert.equal(dupRes.error.code, 'INVALID_INPUT', `${tag}: duplicate asset id INVALID_INPUT`);
     }
   }
-  assert.ok(swappedRefused > 100, `seed=${SEED}: exercised strict asset ordering refusals=${swappedRefused}`);
+  assert.ok(deepSwappedRefused > 50, `seed=${SEED}: exercised deep adjacent asset swaps=${deepSwappedRefused}`);
 
-  // Negative boundary refusals
+  // Negative & text ceiling & hostile reflection boundaries
   const base = pinnedPlans[0];
   const assets17 = Array.from({ length: 17 }, (_, idx) => ({ id: `a-${String(idx).padStart(2, '0')}`, amountCap: '1' }));
   const badPlans = [
     ['empty-assets', { ...base, assets: [] }, 'INVALID_INPUT'],
     ['17-assets', { ...base, assets: assets17 }, 'INVALID_INPUT'],
+    ['asset-id-65', { ...base, assets: [{ id: 'a'.repeat(65), amountCap: '1' }] }, 'LIMIT_EXCEEDED'],
+    ['networkId-257', { ...base, networkId: 'n'.repeat(257) }, 'LIMIT_EXCEEDED'],
     ['zero-amountCap', { ...base, assets: [{ id: 'a', amountCap: '0' }] }, 'INVALID_INPUT'],
     ['u256+1-amountCap', { ...base, assets: [{ id: 'a', amountCap: (MAX_U256 + 1n).toString() }] }, 'INVALID_INPUT'],
+    ['u256+1-feeCap', { ...base, feeCap: (MAX_U256 + 1n).toString() }, 'INVALID_INPUT'],
     ['79-digits-feeCap', { ...base, feeCap: '1' + '0'.repeat(78) }, 'INVALID_INPUT'],
     ['leading-zero-fee', { ...base, feeCap: '01' }, 'INVALID_INPUT'],
     ['negative-fee', { ...base, feeCap: '-1' }, 'INVALID_INPUT'],
@@ -167,30 +177,48 @@ test('privacy-controls PBT: validateLocalSweepPlan full u256 bounds, strict asse
     ['neg0-gen', { ...base, accountGeneration: -0 }, 'INVALID_INPUT'],
     ['version-2', { ...base, version: 2 }, 'UNSUPPORTED_VERSION'],
     ['chain-solana', { ...base, chain: 'solana' }, 'UNSUPPORTED_PROVIDER'],
+    ['extra-key', { ...base, extra: 1 }, 'INVALID_INPUT'],
+    ['non-plain-proto', Object.assign(Object.create({ p: 1 }), base), 'INVALID_INPUT'],
+    ['symbol-key', { ...base, [Symbol('s')]: 1 }, 'INVALID_INPUT'],
+    ['sparse-assets', { ...base, assets: new Array(1) }, 'INVALID_INPUT'],
   ];
   for (const [label, bad, code] of badPlans) {
     const res = validateLocalSweepPlan(bad);
     assert.equal(res.ok, false, `seed=${SEED} badPlan=${label}: fails`);
     assert.equal(res.error.code, code, `seed=${SEED} badPlan=${label}: ${code}`);
   }
+
+  let getterHits = 0;
+  const getterPlan = Object.defineProperty({ ...base }, 'feeCap', { enumerable: true, get() { getterHits++; return '0'; } });
+  const gRes = validateLocalSweepPlan(getterPlan);
+  assert.equal(gRes.ok, false, `seed=${SEED}: hostile getter plan fails`);
+  assert.equal(gRes.error.code, 'INVALID_INPUT', `seed=${SEED}: hostile getter plan INVALID_INPUT`);
+  assert.equal(getterHits, 0, `seed=${SEED}: zero getter hits`);
 });
 
-test('privacy-controls PBT: createSweepReminders stateful G02 campaign projection, handle fencing, clock uncertainty, and foreign-record preservation', async t => {
+test('privacy-controls PBT: createSweepReminders stateful G02 campaign exact boundaries, handle fencing, clock thresholds, and foreign-record preservation', async t => {
   const next = mulberry32(SEED ^ 0x13572468);
   const stats = {
     created: 0,
     scheduled: 0,
     readyPrepared: 0,
-    notReadyRefused: 0,
-    expiredObserved: 0,
+    notReadyScheduledRefused: 0,
+    pastPlanRefused: 0,
+    beforeAtRefused: 0,
+    badOrderRefused: 0,
+    exactNotBeforeReady: 0,
+    exactExpiryRefused: 0,
     cancelled: 0,
+    idempotentCancelChecked: 0,
     staleHandleRefused: 0,
+    forgedHandleRefused: 0,
+    clockDriftExact1000Certain: 0,
     clockUncertainBlocked: 0,
+    clockBackwardBlocked: 0,
   };
 
-  for (let campaign = 0; campaign < 6; campaign++) {
+  for (let campaign = 0; campaign < 5; campaign++) {
     const { vault, session } = await setup(t);
-    // Plant a foreign preference record and verify it survives every encrypted sweep commit untouched
     const plantRes = await vault.commit(session.sessionId, session.revision, [{ op: 'put', record: FOREIGN }]);
     assert.equal(plantRes.ok, true, `seed=${SEED} campaign=${campaign}: plant foreign record`);
 
@@ -205,8 +233,7 @@ test('privacy-controls PBT: createSweepReminders stateful G02 campaign projectio
     assert.equal(remRes.ok, true, `seed=${SEED} campaign=${campaign}: createSweepReminders ok`);
     const reminders = remRes.value;
 
-    // Independent shadow state machine
-    let shadowState = null; // null | { generation, state: 'draft'|'scheduled'|'cancelled', notBefore, expiry, planExpiry }
+    let shadowState = null; // { generation, state, notBefore, expiry, planExpiry, planInput, lastVaultRev }
     let currentHandle = null;
     const staleHandles = [];
     let shadowUncertain = false;
@@ -230,13 +257,25 @@ test('privacy-controls PBT: createSweepReminders stateful G02 campaign projectio
       assert.equal(v.notBefore, shadowState.notBefore, `${tag}: notBefore`);
       assert.equal(v.expiry, shadowState.expiry, `${tag}: expiry`);
       assert.equal(v.clockUncertain, shadowUncertain, `${tag}: clockUncertain`);
-      const expState = expectedProjectedState();
-      assert.equal(v.state, expState, `${tag}: projected state`);
-      if (expState === 'expired') stats.expiredObserved++;
+      assert.equal(v.state, expectedProjectedState(), `${tag}: projected state`);
+    };
+
+    const verifyReadyPlan = (prepValue, tag) => {
+      assert.equal(Object.isFrozen(prepValue), true, `${tag}: prepareReady frozen`);
+      assert.equal(prepValue.requiresFreshWalletConsent, true, `${tag}: requiresFreshWalletConsent`);
+      assert.equal(prepValue.executionSupported, false, `${tag}: executionSupported false`);
+      const p = prepValue.plan;
+      assert.equal(Object.isFrozen(p), true, `${tag}: plan frozen`);
+      assert.equal(Object.isFrozen(p.assets), true, `${tag}: plan.assets frozen`);
+      assert.match(p.nonce, /^[0-9a-f]{64}$/, `${tag}: plan.nonce 64-hex`);
+      assert.equal(p.destination, shadowState.planInput.destination, `${tag}: plan.destination matches`);
+      assert.deepEqual(p.assets, shadowState.planInput.assets, `${tag}: plan.assets matches`);
+      assert.equal(p.feeCap, shadowState.planInput.feeCap, `${tag}: plan.feeCap matches`);
+      assert.equal(p.expiresAt, shadowState.planInput.expiresAt, `${tag}: plan.expiresAt matches`);
     };
 
     const createFreshPlan = async tag => {
-      const ttl = 8_000 + randomInt(next, 12_000);
+      const ttl = 10_000 + randomInt(next, 10_000);
       const planExpiry = clk.state.wall + ttl;
       const planInput = {
         ...scope,
@@ -251,12 +290,19 @@ test('privacy-controls PBT: createSweepReminders stateful G02 campaign projectio
       if (currentHandle) staleHandles.push(currentHandle);
       currentHandle = res.value.handle;
       const nextGen = shadowState ? shadowState.generation + 1 : 0;
-      shadowState = { generation: nextGen, state: 'draft', notBefore: null, expiry: planExpiry, planExpiry };
+      shadowState = {
+        generation: nextGen,
+        state: 'draft',
+        notBefore: null,
+        expiry: planExpiry,
+        planExpiry,
+        planInput,
+        lastVaultRev: res.value.revision,
+      };
       stats.created++;
     };
 
     try {
-      // Initial load on empty vault returns null
       const emptyLoad = await reminders.load();
       assert.equal(emptyLoad.ok, true, `seed=${SEED} campaign=${campaign}: initial load ok`);
       assert.equal(emptyLoad.value, null, `seed=${SEED} campaign=${campaign}: initial load null`);
@@ -264,106 +310,194 @@ test('privacy-controls PBT: createSweepReminders stateful G02 campaign projectio
       await createFreshPlan(`seed=${SEED} campaign=${campaign} init`);
       await verifyInspect(`seed=${SEED} campaign=${campaign} init`);
 
-      for (let step = 0; step < 24; step++) {
+      // Deterministic exact-boundary phase probe per campaign:
+      // 1. schedule negative bounds (notBefore >= expiry, before < at, end > plan.expiresAt)
+      const bTag = `seed=${SEED} campaign=${campaign} boundaries`;
+      const badOrder = await reminders.schedule(currentHandle, clk.state.wall + 500, clk.state.wall + 500);
+      assert.equal(badOrder.ok, false, `${bTag}: notBefore === expiry refused`);
+      assert.equal(badOrder.error.code, 'INVALID_INPUT', `${bTag}: notBefore === expiry INVALID_INPUT`);
+      stats.badOrderRefused++;
+
+      const beforeAt = await reminders.schedule(currentHandle, clk.state.wall - 1, clk.state.wall + 2_000);
+      assert.equal(beforeAt.ok, false, `${bTag}: notBefore < at refused`);
+      assert.equal(beforeAt.error.code, 'EXPIRED', `${bTag}: notBefore < at EXPIRED`);
+      stats.beforeAtRefused++;
+
+      const pastPlan = await reminders.schedule(currentHandle, clk.state.wall + 100, shadowState.planExpiry + 1);
+      assert.equal(pastPlan.ok, false, `${bTag}: end > plan.expiresAt refused`);
+      assert.equal(pastPlan.error.code, 'EXPIRED', `${bTag}: end > plan.expiresAt EXPIRED`);
+      stats.pastPlanRefused++;
+
+      // 2. Schedule [notBefore, expiry) and probe exact [notBefore - 1, notBefore, expiry - 1, expiry]
+      const notBefore = clk.state.wall + 2_000;
+      const expiry = clk.state.wall + 5_000;
+      const schedRes = await reminders.schedule(currentHandle, notBefore, expiry);
+      assert.equal(schedRes.ok, true, `${bTag}: schedule ok`);
+      staleHandles.push(currentHandle);
+      currentHandle = schedRes.value.handle;
+      shadowState = { ...shadowState, generation: shadowState.generation + 1, state: 'scheduled', notBefore, expiry, lastVaultRev: schedRes.value.revision };
+      stats.scheduled++;
+
+      // Premature prepareReady while state === 'scheduled' at wall === notBefore - 1
+      clk.advance(1_999);
+      await verifyInspect(`${bTag} notBefore-1`);
+      const earlyPrep = await reminders.prepareReady(currentHandle);
+      assert.equal(earlyPrep.ok, false, `${bTag}: prepareReady at notBefore-1 refused`);
+      assert.equal(earlyPrep.error.code, 'EXPIRED', `${bTag}: prepareReady at notBefore-1 EXPIRED`);
+      stats.notReadyScheduledRefused++;
+
+      // Exact wall === notBefore transitions to 'ready' and returns verified frozen plan
+      clk.advance(1);
+      await verifyInspect(`${bTag} exact-notBefore`);
+      const exactReady = await reminders.prepareReady(currentHandle);
+      assert.equal(exactReady.ok, true, `${bTag}: prepareReady at exact notBefore ok`);
+      verifyReadyPlan(exactReady.value, `${bTag} exact-notBefore`);
+      stats.readyPrepared++;
+      stats.exactNotBeforeReady++;
+
+      // Exact wall === expiry - 1 stays ready, then +1 -> exact expiry transitions to expired
+      clk.advance(2_999);
+      await verifyInspect(`${bTag} expiry-1`);
+      const lastReady = await reminders.prepareReady(currentHandle);
+      assert.equal(lastReady.ok, true, `${bTag}: prepareReady at expiry-1 ok`);
+      verifyReadyPlan(lastReady.value, `${bTag} expiry-1`);
+
+      clk.advance(1);
+      await verifyInspect(`${bTag} exact-expiry`);
+      const exactExp = await reminders.prepareReady(currentHandle);
+      assert.equal(exactExp.ok, false, `${bTag}: prepareReady at exact expiry refused`);
+      assert.equal(exactExp.error.code, 'EXPIRED', `${bTag}: prepareReady at exact expiry EXPIRED`);
+      stats.exactExpiryRefused++;
+
+      // 3. Seeded randomized stateful operations
+      await createFreshPlan(`seed=${SEED} campaign=${campaign} fuzz-start`);
+      for (let step = 0; step < 16; step++) {
         const tag = `seed=${SEED} campaign=${campaign} step=${step}`;
-        clk.advance(500 + randomInt(next, 2_000));
-        const op = step === 0 ? 0 : randomInt(next, 6);
+        clk.advance(200 + randomInt(next, 1_500));
+        const op = randomInt(next, 5);
 
         if (op === 0) {
-          // Schedule (step 0 always schedules a valid reachable ready window; later steps also probe invalid/expired)
           const remaining = shadowState.planExpiry - clk.state.wall;
-          if (step > 0 && step % 5 === 0) {
-            const badOrder = await reminders.schedule(currentHandle, clk.state.wall + 500, clk.state.wall + 500);
-            assert.equal(badOrder.ok, false, `${tag}: notBefore >= expiry refused`);
-            assert.equal(badOrder.error.code, 'INVALID_INPUT', `${tag}: notBefore >= expiry INVALID_INPUT`);
-          } else if (shadowState.state === 'cancelled' || clk.state.wall >= shadowState.expiry) {
-            const badSched = await reminders.schedule(currentHandle, clk.state.wall + 100, clk.state.wall + 500);
-            assert.equal(badSched.ok, false, `${tag}: schedule on expired/cancelled refused`);
-            assert.equal(badSched.error.code, 'EXPIRED', `${tag}: schedule EXPIRED`);
-          } else if (remaining < 1000) {
-            const pastPlan = await reminders.schedule(currentHandle, clk.state.wall + 100, shadowState.planExpiry + 1);
-            assert.equal(pastPlan.ok, false, `${tag}: schedule past planExpiry refused`);
-            assert.equal(pastPlan.error.code, 'EXPIRED', `${tag}: schedule past planExpiry EXPIRED`);
+          if (shadowState.state === 'cancelled' || clk.state.wall >= shadowState.expiry || remaining < 500) {
+            const bad = await reminders.schedule(currentHandle, clk.state.wall + 100, shadowState.planExpiry + 1);
+            assert.equal(bad.ok, false, `${tag}: invalid schedule refused`);
+            assert.equal(bad.error.code, 'EXPIRED', `${tag}: invalid schedule EXPIRED`);
           } else {
-            const notBefore = clk.state.wall + Math.min(800, Math.floor(remaining / 4));
-            const expiry = Math.min(shadowState.planExpiry, notBefore + Math.max(3_000, Math.floor(remaining / 2)));
-            const res = await reminders.schedule(currentHandle, notBefore, expiry);
-            assert.equal(res.ok, true, `${tag}: valid schedule ok`);
+            const nb = clk.state.wall + Math.floor(remaining / 4);
+            const ex = Math.min(shadowState.planExpiry, nb + Math.max(200, Math.floor(remaining / 2)));
+            const res = await reminders.schedule(currentHandle, nb, ex);
+            assert.equal(res.ok, true, `${tag}: seeded schedule ok`);
             staleHandles.push(currentHandle);
             currentHandle = res.value.handle;
-            shadowState = { ...shadowState, generation: shadowState.generation + 1, state: 'scheduled', notBefore, expiry };
+            shadowState = { ...shadowState, generation: shadowState.generation + 1, state: 'scheduled', notBefore: nb, expiry: ex, lastVaultRev: res.value.revision };
             stats.scheduled++;
           }
-        } else if (op === 1 || op === 2) {
-          // prepareReady: succeeds ONLY when projected state === 'ready' && !shadowUncertain
+        } else if (op === 1) {
           const proj = expectedProjectedState();
           const prep = await reminders.prepareReady(currentHandle);
           if (proj === 'ready' && !shadowUncertain) {
-            assert.equal(prep.ok, true, `${tag}: prepareReady ok`);
-            assert.equal(Object.isFrozen(prep.value), true, `${tag}: prepareReady frozen`);
-            assert.equal(prep.value.requiresFreshWalletConsent, true, `${tag}: requiresFreshWalletConsent`);
-            assert.equal(prep.value.executionSupported, false, `${tag}: executionSupported false`);
+            assert.equal(prep.ok, true, `${tag}: seeded prepareReady ok`);
+            verifyReadyPlan(prep.value, tag);
             stats.readyPrepared++;
           } else {
-            assert.equal(prep.ok, false, `${tag}: prepareReady refused in state=${proj}`);
-            assert.equal(prep.error.code, 'EXPIRED', `${tag}: prepareReady EXPIRED`);
-            stats.notReadyRefused++;
+            assert.equal(prep.ok, false, `${tag}: seeded prepareReady refused (${proj})`);
+            assert.equal(prep.error.code, 'EXPIRED', `${tag}: seeded prepareReady EXPIRED`);
+            if (proj === 'scheduled') stats.notReadyScheduledRefused++;
           }
-        } else if (op === 3) {
-          // Cancel (idempotent when already cancelled, advances generation when transitioning)
+        } else if (op === 2) {
+          // Cancel + immediate idempotent second cancel check (revision unchanged, handle valid)
           const wasCancelled = shadowState.state === 'cancelled';
           const res = await reminders.cancel(currentHandle);
           assert.equal(res.ok, true, `${tag}: cancel ok`);
           if (!wasCancelled) {
             staleHandles.push(currentHandle);
-            shadowState = { ...shadowState, generation: shadowState.generation + 1, state: 'cancelled' };
+            shadowState = { ...shadowState, generation: shadowState.generation + 1, state: 'cancelled', lastVaultRev: res.value.revision };
             stats.cancelled++;
+          } else {
+            assert.equal(res.value.revision, shadowState.lastVaultRev, `${tag}: idempotent cancel keeps revision unchanged`);
+            stats.idempotentCancelChecked++;
           }
           currentHandle = res.value.handle;
-        } else if (op === 4) {
-          // Create a fresh replacement plan (always allowed while clock is certain)
+          const idem = await reminders.cancel(currentHandle);
+          assert.equal(idem.ok, true, `${tag}: immediate idempotent cancel ok`);
+          assert.equal(idem.value.revision, shadowState.lastVaultRev, `${tag}: immediate idempotent cancel keeps revision`);
+          currentHandle = idem.value.handle;
+          stats.idempotentCancelChecked++;
+        } else if (op === 3) {
           await createFreshPlan(tag);
-        } else if (op === 5 && staleHandles.length > 0) {
-          // Stale handle fencing: older-generation handles MUST fail with CONFLICT
+        } else if (op === 4 && staleHandles.length > 0) {
+          // Stale-handle fencing across ALL FOUR handle-taking methods + forged handle
           const stale = staleHandles[randomInt(next, staleHandles.length - 1)];
-          const sInsp = await reminders.inspect(stale);
-          assert.equal(sInsp.ok, false, `${tag}: stale handle inspect refused`);
-          assert.equal(sInsp.error.code, 'CONFLICT', `${tag}: stale handle CONFLICT`);
-          const sPrep = await reminders.prepareReady(stale);
-          assert.equal(sPrep.ok, false, `${tag}: stale handle prepareReady refused`);
-          assert.equal(sPrep.error.code, 'CONFLICT', `${tag}: stale handle prepareReady CONFLICT`);
+          for (const [mName, res] of [
+            ['inspect', await reminders.inspect(stale)],
+            ['prepareReady', await reminders.prepareReady(stale)],
+            ['schedule', await reminders.schedule(stale, clk.state.wall + 100, clk.state.wall + 500)],
+            ['cancel', await reminders.cancel(stale)],
+          ]) {
+            assert.equal(res.ok, false, `${tag}: stale handle ${mName} refused`);
+            assert.equal(res.error.code, 'CONFLICT', `${tag}: stale handle ${mName} CONFLICT`);
+          }
           stats.staleHandleRefused++;
+
+          const forged = Object.freeze({ kind: 'local-sweep-reminder' });
+          const fRes = await reminders.inspect(forged);
+          assert.equal(fRes.ok, false, `${tag}: forged handle refused`);
+          assert.equal(fRes.error.code, 'CONFLICT', `${tag}: forged handle CONFLICT`);
+          stats.forgedHandleRefused++;
         } else {
-          // Load returns a fresh valid handle for the current generation
           const loaded = await reminders.load();
           assert.equal(loaded.ok, true, `${tag}: load ok`);
           assert.notEqual(loaded.value, null, `${tag}: load non-null`);
           currentHandle = loaded.value;
         }
-
         await verifyInspect(`${tag} post`);
       }
 
-      // Inject >1000ms wall-vs-monotonic clock drift and verify permanent fail-closed clockUncertain latch
-      await createFreshPlan(`seed=${SEED} campaign=${campaign} pre-drift`);
-      const schedBeforeDrift = await reminders.schedule(currentHandle, clk.state.wall + 100, clk.state.wall + 4_000);
-      assert.equal(schedBeforeDrift.ok, true, `seed=${SEED} campaign=${campaign}: schedule pre-drift ok`);
-      currentHandle = schedBeforeDrift.value.handle;
-      shadowState = { ...shadowState, generation: shadowState.generation + 1, state: 'scheduled', notBefore: clk.state.wall + 100, expiry: clk.state.wall + 4_000 };
+      // 4. Exact clock-uncertainty thresholds: +1000ms certain vs +1001ms / backward wall / backward mono uncertain
+      await createFreshPlan(`seed=${SEED} campaign=${campaign} drift-plan`);
+      const dSched = await reminders.schedule(currentHandle, clk.state.wall + 500, clk.state.wall + 8_000);
+      assert.equal(dSched.ok, true, `seed=${SEED} campaign=${campaign}: drift schedule ok`);
+      currentHandle = dSched.value.handle;
+      shadowState = { ...shadowState, generation: shadowState.generation + 1, state: 'scheduled', notBefore: clk.state.wall + 500, expiry: clk.state.wall + 8_000, lastVaultRev: dSched.value.revision };
 
-      clk.state.wall += 2_000; // wall jumps 2000ms while mono jumps 0ms -> |delta| = 2000 > 1000
+      // Exact 1000ms drift is still within tolerance (clockUncertain === false)
+      clk.state.wall += 1_000;
+      await verifyInspect(`seed=${SEED} campaign=${campaign} drift-1000`);
+      stats.clockDriftExact1000Certain++;
+
+      if (campaign % 3 === 0) {
+        // +1001ms drift (> 1000ms) latches clockUncertain permanently
+        clk.state.wall += 1_001;
+      } else if (campaign % 3 === 1) {
+        // Backward wall clock (w < previousWall) latches clockUncertain permanently
+        clk.state.wall -= 1;
+        stats.clockBackwardBlocked++;
+      } else {
+        // Backward monotonic clock (m < previousMono) latches clockUncertain permanently
+        clk.state.mono -= 1;
+        stats.clockBackwardBlocked++;
+      }
       shadowUncertain = true;
       await verifyInspect(`seed=${SEED} campaign=${campaign} post-drift`);
-      const blockedPrep = await reminders.prepareReady(currentHandle);
-      assert.equal(blockedPrep.ok, false, `seed=${SEED} campaign=${campaign}: prepareReady blocked on clock drift`);
-      assert.equal(blockedPrep.error.code, 'EXPIRED', `seed=${SEED} campaign=${campaign}: clock drift EXPIRED`);
+
+      // Post-drift prepareReady, schedule, and createPlan ALL fail EXPIRED
+      const postPrep = await reminders.prepareReady(currentHandle);
+      assert.equal(postPrep.ok, false, `seed=${SEED} campaign=${campaign}: post-drift prepareReady fails`);
+      assert.equal(postPrep.error.code, 'EXPIRED', `seed=${SEED} campaign=${campaign}: post-drift prepareReady EXPIRED`);
+      const postSched = await reminders.schedule(currentHandle, clk.state.wall + 100, clk.state.wall + 1_000);
+      assert.equal(postSched.ok, false, `seed=${SEED} campaign=${campaign}: post-drift schedule fails`);
+      assert.equal(postSched.error.code, 'EXPIRED', `seed=${SEED} campaign=${campaign}: post-drift schedule EXPIRED`);
+      const postCreate = await reminders.createPlan({
+        ...scope, destination: randomNonZeroAddress(next), assets: [{ id: 'ETH', amountCap: '1' }], feeCap: '0', expiresAt: clk.state.wall + 5_000,
+      }, consent);
+      assert.equal(postCreate.ok, false, `seed=${SEED} campaign=${campaign}: post-drift createPlan fails`);
+      assert.equal(postCreate.error.code, 'EXPIRED', `seed=${SEED} campaign=${campaign}: post-drift createPlan EXPIRED`);
       stats.clockUncertainBlocked++;
 
       // Foreign preference record survived untouched across all encrypted commits
       const listed = await vault.list(session.sessionId);
       assert.equal(listed.ok, true, `seed=${SEED} campaign=${campaign}: vault.list ok`);
-      const foreignRow = listed.value.find(r => r.id === FOREIGN.id);
-      assert.deepEqual(foreignRow, FOREIGN, `seed=${SEED} campaign=${campaign}: foreign preference preserved intact`);
+      assert.deepEqual(listed.value.find(r => r.id === FOREIGN.id), FOREIGN, `seed=${SEED} campaign=${campaign}: foreign preference intact`);
     } finally {
       reminders.dispose();
     }
@@ -371,5 +505,130 @@ test('privacy-controls PBT: createSweepReminders stateful G02 campaign projectio
 
   for (const [metric, count] of Object.entries(stats)) {
     assert.ok(count > 0, `seed=${SEED}: non-vacuous sweep coverage ${metric}=${count} must be > 0`);
+  }
+});
+
+test('privacy-controls PBT: createDecoyProfile & createDuressController enrollment, DecoyView non-authority, rate limit, and clock rollback', async t => {
+  const next = mulberry32(SEED ^ 0xdec01100);
+  const stats = {
+    enrolled: 0,
+    disabled: 0,
+    decoyOpened: 0,
+    rateLimited: 0,
+    clockRollbackClosed: 0,
+  };
+
+  for (let campaign = 0; campaign < 3; campaign++) {
+    const tag = `seed=${SEED} duress-campaign=${campaign}`;
+    const { vault, session } = await setup(t);
+    const decoyPass = `${DECOY_PASS}-${campaign}-${randomInt(next, 9999)}`;
+    const created = await createDecoyProfile(vault, decoyPass);
+    assert.equal(created.ok, true, `${tag}: createDecoyProfile ok`);
+    assert.equal(created.value.initialized, true, `${tag}: decoy initialized`);
+    assert.equal(Object.isFrozen(created.value.decoy), true, `${tag}: decoy frozen`);
+    assert.equal(created.value.decoy.readOnly, true, `${tag}: decoy readOnly`);
+
+    let nowMs = 10_000;
+    const ctrlRes = createDuressController({
+      vault,
+      normalSession: session,
+      isCurrent: () => true,
+      now: () => nowMs,
+    });
+    assert.equal(ctrlRes.ok, true, `${tag}: createDuressController ok`);
+    const ctrl = ctrlRes.value;
+
+    try {
+      const initial = await ctrl.load();
+      assert.equal(initial.ok, true, `${tag}: initial load ok`);
+      assert.deepEqual(initial.value, { enabled: false, policyRevision: 0 }, `${tag}: initial unenrolled`);
+
+      // Forged decoy descriptor and missing consent MUST fail UNAUTHORIZED
+      const forgedDecoy = Object.freeze({ kind: 'independent-local-decoy', profileId: created.value.profileId, readOnly: true });
+      const badForged = await ctrl.enrollDuress(forgedDecoy, consent);
+      assert.equal(badForged.ok, false, `${tag}: forged decoy refused`);
+      assert.equal(badForged.error.code, 'UNAUTHORIZED', `${tag}: forged decoy UNAUTHORIZED`);
+
+      const badConsent = await ctrl.enrollDuress(created.value.decoy, { explainedLimits: true, explicit: false });
+      assert.equal(badConsent.ok, false, `${tag}: missing consent refused`);
+      assert.equal(badConsent.error.code, 'UNAUTHORIZED', `${tag}: missing consent UNAUTHORIZED`);
+
+      // Enroll -> Disable -> Re-enroll monotonic policyRevision 1 -> 2 -> 3
+      const e1 = await ctrl.enrollDuress(created.value.decoy, consent);
+      assert.equal(e1.ok, true, `${tag}: enroll 1 ok`);
+      assert.equal(e1.value.policyRevision, 1, `${tag}: enroll 1 rev=1`);
+      stats.enrolled++;
+
+      const d1 = await ctrl.disableDuress(consent);
+      assert.equal(d1.ok, true, `${tag}: disable ok`);
+      assert.equal(d1.value.policyRevision, 2, `${tag}: disable rev=2`);
+      stats.disabled++;
+
+      nowMs += 1_000;
+      const e2 = await ctrl.enrollDuress(created.value.decoy, consent);
+      assert.equal(e2.ok, true, `${tag}: re-enroll ok`);
+      assert.equal(e2.value.policyRevision, 3, `${tag}: re-enroll rev=3`);
+
+      // Wrong policyRevision -> CONFLICT; wrong purpose -> UNSUPPORTED_PROVIDER
+      const wrongRev = await ctrl.enterCredential({ purpose: 'decoy', passphrase: decoyPass }, 2);
+      assert.equal(wrongRev.ok, false, `${tag}: wrong policyRevision refused`);
+      assert.equal(wrongRev.error.code, 'CONFLICT', `${tag}: wrong policyRevision CONFLICT`);
+
+      const wrongPurpose = await ctrl.enterCredential({ purpose: 'normal', passphrase: decoyPass }, 3);
+      assert.equal(wrongPurpose.ok, false, `${tag}: wrong purpose refused`);
+      assert.equal(wrongPurpose.error.code, 'UNSUPPORTED_PROVIDER', `${tag}: wrong purpose UNSUPPORTED_PROVIDER`);
+
+      if (campaign === 0) {
+        // Valid decoy credential -> DecoyView non-authority flags
+        const viewRes = await ctrl.enterCredential({ purpose: 'decoy', passphrase: decoyPass }, 3);
+        assert.equal(viewRes.ok, true, `${tag}: valid decoy credential ok`);
+        assert.equal(Object.isFrozen(viewRes.value), true, `${tag}: DecoyView frozen`);
+        assert.deepEqual(viewRes.value, {
+          mode: 'decoy-session',
+          profileId: created.value.profileId,
+          readOnly: true,
+          demo: true,
+          walletAuthority: false,
+          notificationsHidden: true,
+        }, `${tag}: exact DecoyView non-authority flags`);
+        assert.equal(ctrl.inspect().phase, 'decoy-session', `${tag}: phase decoy-session`);
+        assert.equal(ctrl.inspect().notificationsHidden, true, `${tag}: notifications hidden`);
+        stats.decoyOpened++;
+      } else if (campaign === 1) {
+        // Clock rollback during enrollDuress -> EXPIRED and permanent closure
+        nowMs -= 1;
+        const rolled = await ctrl.enrollDuress(created.value.decoy, consent);
+        assert.equal(rolled.ok, false, `${tag}: clock rollback fails`);
+        assert.equal(rolled.error.code, 'EXPIRED', `${tag}: clock rollback EXPIRED`);
+        assert.equal(ctrl.inspect().phase, 'closed', `${tag}: closed after rollback`);
+        stats.clockRollbackClosed++;
+      } else {
+        // 5-attempts/60s rate limit across fresh controllers sharing the same vault
+        for (let attempt = 0; attempt < 6; attempt++) {
+          const unlocked = await vault.unlock(session.profileId, 'T59 normal public fixture passphrase');
+          assert.equal(unlocked.ok, true, `${tag} attempt=${attempt}: re-unlock normal ok`);
+          const c = createDuressController({ vault, normalSession: unlocked.value, isCurrent: () => true, now: () => nowMs });
+          assert.equal(c.ok, true, `${tag} attempt=${attempt}: fresh controller ok`);
+          try {
+            const res = await c.value.enterCredential({ purpose: 'decoy', passphrase: 'wrong-decoy-passphrase-12345' }, 3);
+            assert.equal(res.ok, false, `${tag} attempt=${attempt}: fails`);
+            if (attempt < 5) {
+              assert.equal(res.error.code, 'UNAUTHORIZED', `${tag} attempt=${attempt}: UNAUTHORIZED`);
+            } else {
+              assert.equal(res.error.code, 'LIMIT_EXCEEDED', `${tag} attempt=${attempt}: 6th attempt LIMIT_EXCEEDED`);
+              stats.rateLimited++;
+            }
+          } finally {
+            c.value.dispose();
+          }
+        }
+      }
+    } finally {
+      ctrl.dispose();
+    }
+  }
+
+  for (const [metric, count] of Object.entries(stats)) {
+    assert.ok(count > 0, `seed=${SEED}: non-vacuous duress coverage ${metric}=${count} must be > 0`);
   }
 });

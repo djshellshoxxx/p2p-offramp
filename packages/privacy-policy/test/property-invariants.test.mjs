@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   POLICY_LIMITS,
+  createModeController,
   createPolicyRuntime,
   diffPolicy,
   evaluatePolicy,
@@ -73,46 +74,179 @@ function makeSeededPolicy(next, pool, profilePool, opts = {}) {
     required,
     optional,
     disabled,
-    mode: randomInt(next, 1) === 0 ? 'ordinary' : 'strict-private',
+    mode: opts.mode ?? (randomInt(next, 1) === 0 ? 'ordinary' : 'strict-private'),
     profileIds,
   };
 }
 
+// Independent field-by-field diff oracle (does not mirror SUT string-key construction)
 function oracleDiff(a, b) {
-  const roleMap = policy => {
+  const indexOf = policy => {
     const m = new Map();
-    for (const role of ['required', 'optional', 'disabled']) {
-      for (const ref of policy[role]) {
-        m.set(ref.name, `${role}:${ref.protocolVersion}:${ref.schemaHash}`);
+    for (const bucket of ['required', 'optional', 'disabled']) {
+      for (const ref of policy[bucket]) {
+        m.set(ref.name, { bucket, protocolVersion: ref.protocolVersion, schemaHash: ref.schemaHash });
       }
     }
     return m;
   };
-  const left = roleMap(a);
-  const right = roleMap(b);
-  const names = [...new Set([...left.keys(), ...right.keys()])]
-    .filter(name => left.get(name) !== right.get(name))
-    .sort(compareCodeUnits);
-  const leftProfiles = [...a.profileIds].sort(compareCodeUnits);
-  const rightProfiles = [...b.profileIds].sort(compareCodeUnits);
-  const profilesChanged = leftProfiles.length !== rightProfiles.length
-    || leftProfiles.some((id, idx) => id !== rightProfiles[idx]);
+  const left = indexOf(a);
+  const right = indexOf(b);
+  const changed = [];
+  for (const name of new Set([...left.keys(), ...right.keys()])) {
+    const l = left.get(name);
+    const r = right.get(name);
+    if (!l || !r || l.bucket !== r.bucket || l.protocolVersion !== r.protocolVersion || l.schemaHash !== r.schemaHash) {
+      changed.push(name);
+    }
+  }
+  changed.sort(compareCodeUnits);
+  const lp = [...a.profileIds].sort(compareCodeUnits);
+  const rp = [...b.profileIds].sort(compareCodeUnits);
+  const profilesChanged = lp.length !== rp.length || lp.some((id, idx) => id !== rp[idx]);
   return {
     modeChanged: a.mode !== b.mode,
     profilesChanged,
-    changedCapabilities: names,
+    changedCapabilities: changed,
   };
 }
 
-test('privacy-policy PBT: parsePolicy canonicalization/idempotence, diffPolicy metric-space laws, and boundary refusals', () => {
+// Independent full-graph fixed-point evaluation oracle (never reads SUT output)
+function oracleEvaluate({ nodes, registeredManifests, enabledProfiles, policy, mode, coverage, runtimeUnbrokered }) {
+  const byName = new Map(nodes.map(n => [n.name, n]));
+  const disabledSet = new Set(policy.disabled.map(r => r.name));
+  const requiredRoots = new Set([
+    ...policy.required.map(r => r.name),
+    ...nodes.filter(n => n.mandatory).map(n => n.name),
+  ]);
+  const optionalRoots = new Set(policy.optional.map(r => r.name));
+
+  // Initial active dependency closure
+  const active = new Set([...requiredRoots, ...optionalRoots]);
+  const expand = set => {
+    let added = true;
+    while (added) {
+      added = false;
+      for (const id of [...set]) {
+        for (const dep of byName.get(id).dependencies) {
+          if (!set.has(dep)) { set.add(dep); added = true; }
+        }
+      }
+    }
+  };
+  expand(active);
+
+  const requiredClosure = new Set(requiredRoots);
+  expand(requiredClosure);
+
+  // Initial per-node evaluation in topological order (edges only point to lower indices)
+  const states = new Map();
+  const initialBlockedReasons = new Map();
+  for (const n of nodes) {
+    if (!active.has(n.name) || disabledSet.has(n.name)) {
+      states.set(n.name, 'disabled');
+      continue;
+    }
+    const reasons = [];
+    const manifest = registeredManifests.get(`${n.moduleId}:${n.protocolVersion}`);
+    if (!manifest || manifest.id !== n.moduleId || manifest.protocolVersion !== n.protocolVersion
+      || !manifest.capabilities.includes(n.name) || !manifest.schemaHashes.includes(n.schemaHash)) {
+      reasons.push('UNSUPPORTED_PROVIDER');
+    }
+    if ((n.profileId !== null && !enabledProfiles.includes(n.profileId)) || (n.channels.length > 0 && n.profileId === null)) {
+      reasons.push('MISSING_PROFILE');
+    }
+    for (const dep of n.dependencies) {
+      if (states.get(dep) !== 'enabled') reasons.push('DEPENDENCY_BLOCKED');
+    }
+    if (n.conflicts.some(c => active.has(c) && !disabledSet.has(c))) {
+      reasons.push('CONFLICT');
+    }
+    if (mode === 'strict-private' && n.unbrokeredPaths.length > 0) {
+      reasons.push('UNBROKERED_PATH');
+    }
+    if (n.channels.length > 0) {
+      const routeOk = mode === 'strict-private'
+        ? coverage === 'verified-private'
+        : (coverage === 'verified-private' || coverage === 'direct');
+      if (!routeOk) reasons.push('ROUTE_UNAVAILABLE');
+    }
+    states.set(n.name, reasons.length > 0 ? 'blocked' : 'enabled');
+    if (reasons.length > 0) initialBlockedReasons.set(n.name, reasons);
+  }
+
+  // Atomic multi-capability manifest groups
+  const groups = new Map();
+  for (const n of nodes) {
+    if (!active.has(n.name) || disabledSet.has(n.name)) continue;
+    const key = `${n.moduleId}:${n.protocolVersion}`;
+    if (groups.has(key)) continue;
+    const manifest = registeredManifests.get(key);
+    if (!manifest) continue;
+    const names = manifest.capabilities;
+    const complete = names.every(id => {
+      const member = byName.get(id);
+      return member && member.moduleId === n.moduleId && member.protocolVersion === n.protocolVersion
+        && active.has(id) && !disabledSet.has(id);
+    });
+    const hashes = new Set(names.map(id => byName.get(id)?.schemaHash));
+    const exactHashes = !hashes.has(undefined) && manifest.schemaHashes.length === hashes.size
+      && manifest.schemaHashes.every(h => hashes.has(h));
+    groups.set(key, { names, invalid: !complete ? 'CONFLICT' : !exactHashes ? 'UNSUPPORTED_PROVIDER' : null });
+  }
+
+  // Monotonic fixed-point closure (atomic group blocking + dep propagation + orphan pruning)
+  let changed;
+  const prunedActive = new Set();
+  do {
+    changed = false;
+    for (const g of groups.values()) {
+      const reason = g.invalid ?? (g.names.some(id => states.get(id) !== 'enabled') ? 'DEPENDENCY_BLOCKED' : null);
+      if (reason) {
+        for (const id of g.names) {
+          if (states.get(id) === 'enabled') { states.set(id, 'blocked'); changed = true; }
+        }
+      }
+    }
+    for (const n of nodes) {
+      if (states.get(n.name) === 'enabled' && n.dependencies.some(dep => states.get(dep) !== 'enabled')) {
+        states.set(n.name, 'blocked');
+        changed = true;
+      }
+    }
+    const retained = new Set();
+    const retain = id => {
+      if (retained.has(id)) return;
+      retained.add(id);
+      for (const dep of byName.get(id).dependencies) retain(dep);
+    };
+    for (const id of [...requiredRoots, ...optionalRoots]) {
+      if (states.get(id) === 'enabled') retain(id);
+    }
+    for (const [id, st] of states) {
+      if (st === 'enabled' && !retained.has(id)) {
+        states.set(id, 'disabled');
+        prunedActive.add(id);
+        changed = true;
+      }
+    }
+  } while (changed);
+
+  const blockedPaths = mode === 'strict-private' ? [...runtimeUnbrokered].sort(compareCodeUnits) : [];
+  const canPrepare = blockedPaths.length === 0 && [...requiredClosure].every(id => states.get(id) === 'enabled');
+  return { states, active, requiredClosure, blockedPaths, canPrepare, prunedActive, initialBlockedReasons, groups };
+}
+
+test('privacy-policy PBT: parsePolicy ascending code-unit sort, diffPolicy metric-space & raw-input laws, and hostile reflection', () => {
   const next = mulberry32(SEED);
+  // Mix ASCII punctuation (-, ., 0, :, _, a) to assert exact UTF-16 code-unit order vs locale order
+  const separators = ['-', '.', '0', ':', '_', 'a'];
   const capPool = Array.from({ length: 40 }, (_, i) => ({
-    name: `cap:${String(i).padStart(2, '0')}.feat-${i % 7}`,
+    name: `cap${separators[i % separators.length]}${String(i).padStart(2, '0')}`,
     schemaHash: `${i.toString(16).padStart(2, '0')}`.repeat(32),
   }));
-  const profilePool = Array.from({ length: 40 }, (_, i) => `profile-${String(i).padStart(2, '0')}`);
+  const profilePool = Array.from({ length: 40 }, (_, i) => `p${['-', '.', '0', '_', 'a'][i % 5]}${String(i).padStart(2, '0')}`);
 
-  // Pinned boundaries: 0 entries, exact 32 total entries, 32 profiles, protocolVersion 1 & 65535, MAX_SAFE_INTEGER revision, exact 32768-byte buffer
   const pinnedTriples = [
     [
       makeSeededPolicy(next, capPool, profilePool, { total: 0, profileCount: 0, revision: 0 }),
@@ -131,26 +265,34 @@ test('privacy-policy PBT: parsePolicy canonicalization/idempotence, diffPolicy m
   let nonEmptyDiffs = 0;
   let modeChanges = 0;
   let profileChanges = 0;
+  let singleFieldDiffs = 0;
 
   for (let i = 0; i < pinnedTriples.length; i++) {
     const [rawA, rawB, rawC] = pinnedTriples[i];
     const tag = `seed=${SEED} policy-triple=${i}`;
 
-    // Parse & canonicalize A, B, C
-    const bytesA = enc.encode(JSON.stringify(rawA));
-    const parsedA = parsePolicy(bytesA);
+    const parsedA = parsePolicy(enc.encode(JSON.stringify(rawA)));
     assert.equal(parsedA.ok, true, `${tag}: parse A ok`);
     const pA = parsedA.value;
     assert.equal(Object.isFrozen(pA), true, `${tag}: A frozen`);
-    assert.equal(Object.isFrozen(pA.required), true, `${tag}: A.required frozen`);
-    assert.equal(Object.isFrozen(pA.optional), true, `${tag}: A.optional frozen`);
-    assert.equal(Object.isFrozen(pA.disabled), true, `${tag}: A.disabled frozen`);
+    for (const bucket of ['required', 'optional', 'disabled']) {
+      assert.equal(Object.isFrozen(pA[bucket]), true, `${tag}: A.${bucket} frozen`);
+      for (let j = 0; j < pA[bucket].length; j++) {
+        assert.equal(Object.isFrozen(pA[bucket][j]), true, `${tag}: A.${bucket}[${j}] frozen`);
+        // Strict ascending UTF-16 code-unit sort direction check
+        if (j > 0) {
+          assert.ok(compareCodeUnits(pA[bucket][j - 1].name, pA[bucket][j].name) < 0,
+            `${tag}: A.${bucket} strictly ascending code-unit order`);
+        }
+      }
+    }
     assert.equal(Object.isFrozen(pA.profileIds), true, `${tag}: A.profileIds frozen`);
-    for (const ref of [...pA.required, ...pA.optional, ...pA.disabled]) {
-      assert.equal(Object.isFrozen(ref), true, `${tag}: ref ${ref.name} frozen`);
+    for (let j = 1; j < pA.profileIds.length; j++) {
+      assert.ok(compareCodeUnits(pA.profileIds[j - 1], pA.profileIds[j]) < 0,
+        `${tag}: A.profileIds strictly ascending code-unit order`);
     }
 
-    // Permutation invariance: shuffling required/optional/disabled/profileIds yields identical canonical FeaturePolicy
+    // Permutation invariance & raw/uncanonicalized diffPolicy canonicalization check
     const permutedRawA = {
       ...rawA,
       required: shuffle(next, rawA.required),
@@ -161,6 +303,46 @@ test('privacy-policy PBT: parsePolicy canonicalization/idempotence, diffPolicy m
     const parsedPermA = parsePolicy(enc.encode(JSON.stringify(permutedRawA)));
     assert.equal(parsedPermA.ok, true, `${tag}: parse permuted A ok`);
     assert.deepEqual(parsedPermA.value, pA, `${tag}: canonical order invariant under permutation`);
+
+    const rawPermDiff = diffPolicy(rawA, permutedRawA);
+    assert.equal(rawPermDiff.ok, true, `${tag}: raw/permuted diff ok`);
+    assert.equal(Object.isFrozen(rawPermDiff.value), true, `${tag}: raw/permuted diff frozen`);
+    assert.equal(Object.isFrozen(rawPermDiff.value.changedCapabilities), true, `${tag}: raw/permuted changedCapabilities frozen`);
+    assert.deepEqual(rawPermDiff.value, { modeChanged: false, profilesChanged: false, changedCapabilities: [] },
+      `${tag}: raw uncanonicalized diff equals empty`);
+
+    // Metadata-only changes (policyId, revision) yield an empty diff
+    const metaOnlyDiff = diffPolicy(rawA, { ...rawA, policyId: `${rawA.policyId}-alt`, revision: (rawA.revision + 1) % Number.MAX_SAFE_INTEGER });
+    assert.equal(metaOnlyDiff.ok, true, `${tag}: metadata-only diff ok`);
+    assert.deepEqual(metaOnlyDiff.value, { modeChanged: false, profilesChanged: false, changedCapabilities: [] },
+      `${tag}: policyId/revision-only change yields empty diff`);
+
+    // Targeted single-field diff perturbations (protocolVersion, schemaHash, bucket move)
+    if (rawA.required.length > 0 && i < 20) {
+      const target = rawA.required[0];
+      const vChange = diffPolicy(rawA, {
+        ...rawA,
+        required: [{ ...target, protocolVersion: target.protocolVersion === 65535 ? 1 : target.protocolVersion + 1 }, ...rawA.required.slice(1)],
+      });
+      assert.equal(vChange.ok, true, `${tag}: version change diff ok`);
+      assert.deepEqual(vChange.value.changedCapabilities, [target.name], `${tag}: version change detected`);
+
+      const hChange = diffPolicy(rawA, {
+        ...rawA,
+        required: [{ ...target, schemaHash: (target.schemaHash[0] === '0' ? '1' : '0') + target.schemaHash.slice(1) }, ...rawA.required.slice(1)],
+      });
+      assert.equal(hChange.ok, true, `${tag}: schemaHash change diff ok`);
+      assert.deepEqual(hChange.value.changedCapabilities, [target.name], `${tag}: schemaHash change detected`);
+
+      const roleMove = diffPolicy(rawA, {
+        ...rawA,
+        required: rawA.required.slice(1),
+        optional: [...rawA.optional, target],
+      });
+      assert.equal(roleMove.ok, true, `${tag}: bucket move diff ok`);
+      assert.deepEqual(roleMove.value.changedCapabilities, [target.name], `${tag}: bucket move detected`);
+      singleFieldDiffs++;
+    }
 
     // Idempotent roundtrip
     const roundtripA = parsePolicy(enc.encode(JSON.stringify(pA)));
@@ -177,19 +359,17 @@ test('privacy-policy PBT: parsePolicy canonicalization/idempotence, diffPolicy m
     // Metric law 1: Reflexivity diff(A, A) === empty
     const diffAA = diffPolicy(pA, pA);
     assert.equal(diffAA.ok, true, `${tag}: diff(A,A) ok`);
-    assert.equal(Object.isFrozen(diffAA.value), true, `${tag}: diff(A,A) frozen`);
-    assert.equal(diffAA.value.modeChanged, false, `${tag}: diff(A,A) modeChanged false`);
-    assert.equal(diffAA.value.profilesChanged, false, `${tag}: diff(A,A) profilesChanged false`);
-    assert.deepEqual(diffAA.value.changedCapabilities, [], `${tag}: diff(A,A) empty`);
+    assert.deepEqual(diffAA.value, { modeChanged: false, profilesChanged: false, changedCapabilities: [] }, `${tag}: diff(A,A) empty`);
 
-    // Metric law 2: Symmetry diff(A, B) === diff(B, A) and exact oracle parity
+    // Metric law 2: Symmetry diff(A, B) === diff(B, A), deep frozen, and independent oracle parity
     const diffAB = diffPolicy(pA, pB);
     const diffBA = diffPolicy(pB, pA);
     assert.equal(diffAB.ok, true, `${tag}: diff(A,B) ok`);
     assert.equal(diffBA.ok, true, `${tag}: diff(B,A) ok`);
+    assert.equal(Object.isFrozen(diffAB.value), true, `${tag}: diff(A,B) frozen`);
+    assert.equal(Object.isFrozen(diffAB.value.changedCapabilities), true, `${tag}: diff(A,B) changedCapabilities frozen`);
     assert.deepEqual(diffAB.value, diffBA.value, `${tag}: diff symmetry`);
-    const expectedAB = oracleDiff(rawA, rawB);
-    assert.deepEqual(diffAB.value, expectedAB, `${tag}: diff oracle parity`);
+    assert.deepEqual(diffAB.value, oracleDiff(rawA, rawB), `${tag}: diff independent oracle parity`);
     if (diffAB.value.changedCapabilities.length > 0) nonEmptyDiffs++;
     if (diffAB.value.modeChanged) modeChanges++;
     if (diffAB.value.profilesChanged) profileChanges++;
@@ -210,8 +390,8 @@ test('privacy-policy PBT: parsePolicy canonicalization/idempotence, diffPolicy m
       assert.equal(diffAB.value.profilesChanged || diffBC.value.profilesChanged, true, `${tag}: profilesChanged triangle inequality`);
     }
   }
-  assert.ok(nonEmptyDiffs > 80 && modeChanges > 20 && profileChanges > 20,
-    `seed=${SEED}: non-vacuous diff coverage diffs=${nonEmptyDiffs} mode=${modeChanges} profiles=${profileChanges}`);
+  assert.ok(nonEmptyDiffs > 80 && modeChanges > 20 && profileChanges > 20 && singleFieldDiffs > 5,
+    `seed=${SEED}: non-vacuous diff coverage diffs=${nonEmptyDiffs} mode=${modeChanges} profiles=${profileChanges} single=${singleFieldDiffs}`);
 
   // Exact byte-limit boundary: 32_768 ok vs 32_769 LIMIT_EXCEEDED
   const baseObj = makeSeededPolicy(next, capPool, profilePool, { total: 1, profileCount: 1 });
@@ -225,7 +405,7 @@ test('privacy-policy PBT: parsePolicy canonicalization/idempotence, diffPolicy m
   assert.equal(overRes.ok, false, `seed=${SEED}: 32769 bytes fails`);
   assert.equal(overRes.error.code, 'LIMIT_EXCEEDED', `seed=${SEED}: 32769 bytes LIMIT_EXCEEDED`);
 
-  // Negative boundary refusals
+  // Negative & hostile reflection boundaries
   const ref33 = Array.from({ length: 33 }, (_, i) => ({ name: `cap:${i}`, protocolVersion: 1, schemaHash: 'a'.repeat(64) }));
   const badPolicies = [
     ['33-entries', { ...baseObj, required: ref33.slice(0, 17), optional: ref33.slice(17) }, 'LIMIT_EXCEEDED'],
@@ -238,35 +418,74 @@ test('privacy-policy PBT: parsePolicy canonicalization/idempotence, diffPolicy m
     ['upper-hash', { ...baseObj, required: [{ ...ref33[0], schemaHash: 'A'.repeat(64) }], optional: [], disabled: [] }, 'INVALID_INPUT'],
     ['rev-negative', { ...baseObj, revision: -1 }, 'INVALID_INPUT'],
     ['bad-mode', { ...baseObj, mode: 'permissive' }, 'INVALID_INPUT'],
+    ['extra-key', { ...baseObj, extra: 1 }, 'INVALID_INPUT'],
   ];
   for (const [label, obj, code] of badPolicies) {
     const res = parsePolicy(enc.encode(JSON.stringify(obj)));
     assert.equal(res.ok, false, `seed=${SEED} badPolicy=${label}: fails`);
     assert.equal(res.error.code, code, `seed=${SEED} badPolicy=${label}: ${code}`);
   }
+
+  // Hostile reflection on diffPolicy & parsePolicy (0 getter hits)
+  let getterHits = 0;
+  const hostileGetter = Object.defineProperty({ ...baseObj }, 'mode', { enumerable: true, get() { getterHits++; return 'ordinary'; } });
+  const getterRes = diffPolicy(hostileGetter, baseObj);
+  assert.equal(getterRes.ok, false, `seed=${SEED}: hostile getter diff fails`);
+  assert.equal(getterRes.error.code, 'INVALID_INPUT', `seed=${SEED}: hostile getter INVALID_INPUT`);
+  assert.equal(getterHits, 0, `seed=${SEED}: zero getter hits`);
+
+  const badDiffInputs = [
+    ['non-plain-proto', Object.assign(Object.create({ inherited: 1 }), baseObj)],
+    ['symbol-key', { ...baseObj, [Symbol('s')]: 1 }],
+    ['sparse-array', { ...baseObj, profileIds: new Array(2) }],
+  ];
+  for (const [label, bad] of badDiffInputs) {
+    const res = diffPolicy(bad, baseObj);
+    assert.equal(res.ok, false, `seed=${SEED} hostileDiff=${label}: fails`);
+    assert.equal(res.error.code, 'INVALID_INPUT', `seed=${SEED} hostileDiff=${label}: INVALID_INPUT`);
+  }
+  const dupKeyJson = parsePolicy(enc.encode('{"format":"p2p-offramp-feature-policy","format":"dup"}'));
+  assert.equal(dupKeyJson.ok, false, `seed=${SEED}: dup JSON key fails`);
+  assert.equal(dupKeyJson.error.code, 'INVALID_INPUT', `seed=${SEED}: dup JSON key INVALID_INPUT`);
+  const nonBytes = parsePolicy('not-uint8array');
+  assert.equal(nonBytes.ok, false, `seed=${SEED}: non-Uint8Array fails`);
+  assert.equal(nonBytes.error.code, 'INVALID_INPUT', `seed=${SEED}: non-Uint8Array INVALID_INPUT`);
 });
 
-test('privacy-policy PBT: evaluatePolicy DAG closure, atomic pruning, strict-private unbrokered fail-closed, and cycle refusal', async () => {
+test('privacy-policy PBT: evaluatePolicy independent full-graph oracle, multi-capability atomic manifests, and mode/coverage scoping', async () => {
   const next = mulberry32(SEED ^ 0x44448888);
+  const coverages = ['verified-private', 'direct', 'unknown', 'unsupported'];
   const stats = {
-    canPrepareTrue: 0,
+    enabledNodes: 0,
+    canPrepareTrueWithNonEmptyRequired: 0,
     canPrepareFalse: 0,
+    unsupportedProviderBlocked: 0,
+    atomicPartialConflict: 0,
+    atomicHashMismatch: 0,
     strictUnbrokeredBlocked: 0,
+    strictDefaultStaticBlocked: 0,
+    ordinaryUnbrokeredAllowed: 0,
+    ordinaryUnknownRouteBlocked: 0,
+    missingProfileChannelBlocked: 0,
     dependencyBlocked: 0,
     conflictBlocked: 0,
     mandatoryDisableRefused: 0,
-    prunedUnusedDep: 0,
+    prunedActiveDep: 0,
   };
 
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 80; i++) {
     const tag = `seed=${SEED} dag-case=${i}`;
-    const nodeCount = 3 + randomInt(next, 7); // 3..10 nodes
+    const nodeCount = 4 + randomInt(next, 6); // 4..10 nodes
     const mode = i % 2 === 0 ? 'strict-private' : 'ordinary';
     const brokerMode = mode === 'strict-private' ? 'strict' : 'ordinary';
-    const coverage = mode === 'strict-private' && i % 4 === 0 ? 'verified-private' : 'direct';
+    // Ensure strong coverage of verified-private, direct, unknown, and unsupported across BOTH modes
+    const coverage = i < 16
+      ? (mode === 'strict-private' ? 'verified-private' : 'direct')
+      : coverages[i % coverages.length];
     const { broker } = makeBroker({ mode: brokerMode, coverage });
 
-    // Build an acyclic DAG catalog (edges only from higher index -> lower index)
+    // Build acyclic DAG catalog WITH multi-capability atomic manifest pairs (nodes 0 & 1 share mod-atomic on even cases)
+    const pairAtomic = i % 2 === 0;
     const nodes = [];
     for (let k = 0; k < nodeCount; k++) {
       const name = `feat:${String(k).padStart(2, '0')}`;
@@ -276,21 +495,29 @@ test('privacy-policy PBT: evaluatePolicy DAG closure, atomic pruning, strict-pri
         if (randomInt(next, 3) === 0) dependencies.push(`feat:${String(d).padStart(2, '0')}`);
       }
       const conflicts = [];
-      if (k > 0 && randomInt(next, 4) === 0) {
+      if (k > 1 && randomInt(next, 4) === 0) {
         const candidate = `feat:${String(randomInt(next, k - 1)).padStart(2, '0')}`;
         if (!dependencies.includes(candidate)) conflicts.push(candidate);
       }
       const hasChannel = randomInt(next, 2) === 0;
-      const profileId = hasChannel ? `prof-${k % 3}` : (randomInt(next, 1) === 0 ? `prof-${k % 3}` : null);
+      // Explicitly generate channel-bearing nodes with profileId: null to exercise MISSING_PROFILE
+      const missingChannelProfile = hasChannel && i >= 16 && k === 2 && i % 5 === 0;
+      const profileId = missingChannelProfile
+        ? null
+        : hasChannel
+          ? `prof-${k % 3}`
+          : (randomInt(next, 1) === 0 ? `prof-${k % 3}` : null);
       const channels = hasChannel ? ['relay'] : [];
-      const unbrokeredPaths = (mode === 'strict-private' && randomInt(next, 4) === 0) ? ['webrtc'] : [];
+      // Generate unbrokeredPaths on nodes in BOTH ordinary and strict-private modes
+      const unbrokeredPaths = (i >= 16 && randomInt(next, 5) === 0) ? ['webrtc'] : [];
+      const moduleId = pairAtomic && (k === 0 || k === 1) ? 'mod-atomic' : `mod-${k}`;
       nodes.push({
         name,
         protocolVersion: 1,
         schemaHash,
-        moduleId: `mod-${k}`,
+        moduleId,
         profileId,
-        mandatory: k === 0 && randomInt(next, 2) === 0,
+        mandatory: k === 0 && i % 3 === 0,
         dependencies,
         conflicts,
         channels,
@@ -299,23 +526,39 @@ test('privacy-policy PBT: evaluatePolicy DAG closure, atomic pruning, strict-pri
       });
     }
 
-    // Register a seeded subset of nodes in a real G14 ExtensionRegistry
-    const registeredNodes = nodes.filter(() => randomInt(next, 4) !== 0);
-    const entries = registeredNodes.map(n => ({
-      instance: {
-        manifest: {
-          format: 'p2p-offramp-extension',
-          version: 1,
-          id: n.moduleId,
-          protocolVersion: n.protocolVersion,
-          coreApiVersion: 1,
-          capabilities: [n.name],
-          schemaHashes: [n.schemaHash],
+    // Build G14 manifests (grouping shared moduleIds into atomic multi-capability manifests)
+    const byModule = new Map();
+    for (const n of nodes) {
+      const list = byModule.get(n.moduleId) ?? [];
+      list.push(n);
+      byModule.set(n.moduleId, list);
+    }
+    const registeredManifests = new Map();
+    const entries = [];
+    for (const [modId, members] of byModule) {
+      // Register most modules; deliberately omit some after case 16 to trigger UNSUPPORTED_PROVIDER
+      if (i >= 16 && modId !== 'mod-atomic' && randomInt(next, 4) === 0) continue;
+      // Occasionally add an extra schemaHash to atomic manifest to trigger !exactHashes -> UNSUPPORTED_PROVIDER
+      const extraHash = modId === 'mod-atomic' && i >= 20 && i % 10 === 0 ? ['f'.repeat(64)] : [];
+      const manifest = {
+        format: 'p2p-offramp-extension',
+        version: 1,
+        id: modId,
+        protocolVersion: 1,
+        coreApiVersion: 1,
+        capabilities: members.map(m => m.name),
+        schemaHashes: [...members.map(m => m.schemaHash), ...extraHash],
+      };
+      registeredManifests.set(`${modId}:1`, manifest);
+      entries.push({
+        instance: {
+          manifest,
+          initialize: async () => ({ ok: true, value: undefined }),
+          dispose: async () => {},
         },
-        initialize: async () => ({ ok: true, value: undefined }),
-        dispose: async () => {},
-      },
-    }));
+      });
+    }
+
     const regRes = createExtensionRegistry({
       entries,
       registeredCapabilities: nodes.map(n => n.name),
@@ -324,29 +567,37 @@ test('privacy-policy PBT: evaluatePolicy DAG closure, atomic pruning, strict-pri
     const registry = regRes.value;
 
     try {
-      const runtimeUnbrokered = mode === 'strict-private' && i % 6 === 0 ? ['static'] : [];
+      // Omit unbrokeredPaths on some cases to test fail-closed default ['static'], pass ['static'] in BOTH modes on others
+      const omitUnbrokered = i >= 16 && i % 8 === 0;
+      const runtimeUnbrokered = omitUnbrokered ? ['static'] : (i >= 16 && i % 4 === 1 ? ['static'] : []);
       const rtRes = createPolicyRuntime({
         broker,
         registry,
         catalog: nodes,
-        unbrokeredPaths: runtimeUnbrokered,
+        ...(omitUnbrokered ? {} : { unbrokeredPaths: runtimeUnbrokered }),
       });
       assert.equal(rtRes.ok, true, `${tag}: createPolicyRuntime ok`);
       const runtime = rtRes.value;
 
-      // Partition nodes into required / optional / disabled / omitted (respecting mandatory != disabled)
       const required = [];
       const optional = [];
       const disabled = [];
-      for (const n of nodes) {
+      for (let k = 0; k < nodes.length; k++) {
+        const n = nodes[k];
         const ref = { name: n.name, protocolVersion: n.protocolVersion, schemaHash: n.schemaHash };
-        const pick = randomInt(next, 3);
-        if (pick === 0) required.push(ref);
-        else if (pick === 1) optional.push(ref);
-        else if (pick === 2 && !n.mandatory) disabled.push(ref);
+        if (i < 16) {
+          // Ensure clean positive required-enabled cases (both atomic pair enabled)
+          if (k <= 1) required.push(ref);
+          else if (k === 2) optional.push(ref);
+        } else {
+          const pick = randomInt(next, 3);
+          if (pick === 0) required.push(ref);
+          else if (pick === 1) optional.push(ref);
+          else if (pick === 2 && !n.mandatory) disabled.push(ref);
+        }
       }
       const catalogProfiles = [...new Set(nodes.map(n => n.profileId).filter(p => p !== null))];
-      const enabledProfiles = catalogProfiles.filter(() => randomInt(next, 3) !== 0);
+      const enabledProfiles = i < 16 ? catalogProfiles : catalogProfiles.filter(() => randomInt(next, 3) !== 0);
 
       const policyObj = {
         format: 'p2p-offramp-feature-policy',
@@ -360,112 +611,87 @@ test('privacy-policy PBT: evaluatePolicy DAG closure, atomic pruning, strict-pri
         profileIds: enabledProfiles,
       };
 
+      const oracle = oracleEvaluate({
+        nodes,
+        registeredManifests,
+        enabledProfiles,
+        policy: policyObj,
+        mode,
+        coverage,
+        runtimeUnbrokered,
+      });
+
       const evalRes = evaluatePolicy(policyObj, runtime);
       assert.equal(evalRes.ok, true, `${tag}: evaluatePolicy ok`);
       const ev = evalRes.value;
 
-      // Immutability & non-authority invariants
+      // Deep immutability & non-authority invariants
       assert.equal(Object.isFrozen(ev), true, `${tag}: evaluation frozen`);
       assert.equal(Object.isFrozen(ev.nodes), true, `${tag}: evaluation.nodes frozen`);
+      assert.equal(Object.isFrozen(ev.blockedPaths), true, `${tag}: blockedPaths frozen`);
       assert.equal(ev.economicAuthority, false, `${tag}: economicAuthority false`);
       assert.equal(ev.nodes.length, nodes.length, `${tag}: evaluates every catalog node`);
-      for (let j = 1; j < ev.nodes.length; j++) {
-        assert.ok(ev.nodes[j - 1].name < ev.nodes[j].name, `${tag}: nodes strictly sorted`);
-      }
+      assert.deepEqual(ev.blockedPaths, oracle.blockedPaths, `${tag}: blockedPaths oracle parity`);
+      assert.equal(ev.canPrepare, oracle.canPrepare, `${tag}: canPrepare independent oracle parity`);
 
-      const byName = new Map(nodes.map(n => [n.name, n]));
+      // Exact per-node state parity against independent oracle
       const evalByName = new Map(ev.nodes.map(n => [n.name, n]));
-      const disabledSet = new Set(disabled.map(r => r.name));
-      const explicitRootSet = new Set([
-        ...required.map(r => r.name),
-        ...optional.map(r => r.name),
-        ...nodes.filter(n => n.mandatory).map(n => n.name),
-      ]);
+      for (let j = 0; j < ev.nodes.length; j++) {
+        const nEval = ev.nodes[j];
+        if (j > 0) assert.ok(compareCodeUnits(ev.nodes[j - 1].name, nEval.name) < 0, `${tag}: nodes strictly ascending`);
+        assert.equal(Object.isFrozen(nEval), true, `${tag} ${nEval.name}: node eval frozen`);
+        assert.equal(Object.isFrozen(nEval.reasons), true, `${tag} ${nEval.name}: reasons frozen`);
+        assert.equal(Object.isFrozen(nEval.routes), true, `${tag} ${nEval.name}: routes frozen`);
 
-      // Structural DAG & security invariants over evaluated graph
-      for (const nEval of ev.nodes) {
-        const spec = byName.get(nEval.name);
+        const expState = oracle.states.get(nEval.name);
+        assert.equal(nEval.state, expState, `${tag} ${nEval.name}: exact state matches independent oracle`);
         if (nEval.state === 'enabled') {
+          stats.enabledNodes++;
           assert.deepEqual(nEval.reasons, ['ENABLED'], `${tag} ${nEval.name}: enabled reasons`);
-          // Every transitive dependency of an enabled node MUST also be enabled
-          for (const dep of spec.dependencies) {
-            assert.equal(evalByName.get(dep).state, 'enabled', `${tag} ${nEval.name}: dep ${dep} must be enabled`);
-          }
-          // An enabled node must not be disabled
-          assert.equal(disabledSet.has(nEval.name), false, `${tag} ${nEval.name}: enabled cannot be disabled`);
-          // Strict-private enabled node must have zero unbrokered paths and all routes verified-private
-          if (mode === 'strict-private') {
-            assert.equal(spec.unbrokeredPaths.length, 0, `${tag} ${nEval.name}: strict-private has no unbrokered paths`);
-            for (const route of nEval.routes) {
-              assert.equal(route.coverage, 'verified-private', `${tag} ${nEval.name}: strict-private verified-private route`);
-            }
-          }
-          // Required profile must be enabled
-          if (spec.profileId !== null) {
-            assert.equal(enabledProfiles.includes(spec.profileId), true, `${tag} ${nEval.name}: profile present`);
-          }
         } else if (nEval.state === 'disabled') {
           assert.deepEqual(nEval.reasons, ['DISABLED'], `${tag} ${nEval.name}: disabled reasons`);
-          if (disabledSet.has(nEval.name)) {
-            assert.deepEqual(nEval.routes, [], `${tag} ${nEval.name}: explicitly disabled has empty routes`);
-          } else {
-            assert.equal(Object.isFrozen(nEval.routes), true, `${tag} ${nEval.name}: disabled routes frozen`);
-          }
         } else {
-          assert.equal(nEval.state, 'blocked', `${tag} ${nEval.name}: valid state`);
           assert.ok(nEval.reasons.length > 0 && !nEval.reasons.includes('ENABLED'), `${tag} ${nEval.name}: blocked reasons`);
+          if (nEval.reasons.includes('UNSUPPORTED_PROVIDER')) stats.unsupportedProviderBlocked++;
           if (nEval.reasons.includes('DEPENDENCY_BLOCKED')) stats.dependencyBlocked++;
           if (nEval.reasons.includes('CONFLICT')) stats.conflictBlocked++;
+          if (nEval.reasons.includes('MISSING_PROFILE')) stats.missingProfileChannelBlocked++;
         }
       }
 
-      // Monotonic pruning check: no enabled node may be unreachable from an enabled explicit root (required/mandatory/optional)
-      const reachable = new Set();
-      const visitEnabled = id => {
-        if (reachable.has(id)) return;
-        reachable.add(id);
-        for (const dep of byName.get(id).dependencies) visitEnabled(dep);
-      };
-      for (const rootId of explicitRootSet) {
-        if (evalByName.get(rootId).state === 'enabled') visitEnabled(rootId);
-      }
-      for (const nEval of ev.nodes) {
-        if (nEval.state === 'enabled') {
-          assert.equal(reachable.has(nEval.name), true, `${tag} ${nEval.name}: enabled node must be reachable from enabled root`);
-        }
-        if (!explicitRootSet.has(nEval.name) && !disabledSet.has(nEval.name) && nEval.state === 'disabled') {
-          stats.prunedUnusedDep++;
-        }
+      // Atomic multi-capability group invariant: all members of a shared manifest are either ALL enabled or NONE enabled
+      if (pairAtomic) {
+        const s0 = evalByName.get('feat:00').state;
+        const s1 = evalByName.get('feat:01').state;
+        assert.equal(s0 === 'enabled', s1 === 'enabled', `${tag}: atomic pair all-or-nothing activation`);
+        const grp = oracle.groups.get('mod-atomic:1');
+        if (grp?.invalid === 'CONFLICT') stats.atomicPartialConflict++;
+        if (grp?.invalid === 'UNSUPPORTED_PROVIDER') stats.atomicHashMismatch++;
       }
 
-      // Exact canPrepare specification
-      const requiredClosure = new Set([
-        ...required.map(r => r.name),
-        ...nodes.filter(n => n.mandatory).map(n => n.name),
-      ]);
-      const expandReq = id => {
-        for (const dep of byName.get(id).dependencies) {
-          if (!requiredClosure.has(dep)) {
-            requiredClosure.add(dep);
-            expandReq(dep);
-          }
-        }
-      };
-      for (const id of [...requiredClosure]) expandReq(id);
-
-      const expectedBlockedPaths = mode === 'strict-private' ? runtimeUnbrokered : [];
-      assert.deepEqual(ev.blockedPaths, expectedBlockedPaths, `${tag}: blockedPaths`);
-      const expectedCanPrepare = expectedBlockedPaths.length === 0
-        && [...requiredClosure].every(id => evalByName.get(id).state === 'enabled');
-      assert.equal(ev.canPrepare, expectedCanPrepare, `${tag}: exact canPrepare`);
-      if (ev.canPrepare) stats.canPrepareTrue++;
-      else stats.canPrepareFalse++;
+      // Non-vacuity tracking
+      if (ev.canPrepare && oracle.requiredClosure.size > 0) stats.canPrepareTrueWithNonEmptyRequired++;
+      if (!ev.canPrepare) stats.canPrepareFalse++;
       if (mode === 'strict-private' && runtimeUnbrokered.length > 0) {
         assert.equal(ev.canPrepare, false, `${tag}: strict-private unbrokered path forces canPrepare=false`);
         stats.strictUnbrokeredBlocked++;
+        if (omitUnbrokered) stats.strictDefaultStaticBlocked++;
       }
+      if (mode === 'ordinary' && runtimeUnbrokered.length > 0) {
+        assert.deepEqual(ev.blockedPaths, [], `${tag}: ordinary mode does not block unbrokered runtime paths`);
+        stats.ordinaryUnbrokeredAllowed++;
+      }
+      if (mode === 'ordinary' && (coverage === 'unknown' || coverage === 'unsupported')) {
+        for (const n of nodes) {
+          if (n.channels.length > 0 && oracle.active.has(n.name) && !disabled.some(d => d.name === n.name)) {
+            assert.equal(evalByName.get(n.name).state, 'blocked', `${tag} ${n.name}: unknown/unsupported route blocks in ordinary`);
+            stats.ordinaryUnknownRouteBlocked++;
+          }
+        }
+      }
+      stats.prunedActiveDep += oracle.prunedActive.size;
 
-      // Disabling a mandatory node MUST fail with UNAUTHORIZED
+      // Mandatory disable -> UNAUTHORIZED
       const mandatoryNode = nodes.find(n => n.mandatory);
       if (mandatoryNode) {
         const badMand = evaluatePolicy({
@@ -479,36 +705,276 @@ test('privacy-policy PBT: evaluatePolicy DAG closure, atomic pruning, strict-pri
         stats.mandatoryDisableRefused++;
       }
 
-      // Mode mismatch with broker MUST fail with CONFLICT
-      const wrongMode = evaluatePolicy({
-        ...policyObj,
-        mode: mode === 'strict-private' ? 'ordinary' : 'strict-private',
-      }, runtime);
+      // Mode mismatch with broker -> CONFLICT
+      const wrongMode = evaluatePolicy({ ...policyObj, mode: mode === 'strict-private' ? 'ordinary' : 'strict-private' }, runtime);
       assert.equal(wrongMode.ok, false, `${tag}: broker mode mismatch fails`);
       assert.equal(wrongMode.error.code, 'CONFLICT', `${tag}: broker mode mismatch CONFLICT`);
-
-      // Injecting a 2-node dependency cycle MUST fail createPolicyRuntime with CONFLICT
-      if (i < 5) {
-        const cyclic = [
-          { ...nodes[0], dependencies: [nodes[1].name], conflicts: [] },
-          { ...nodes[1], dependencies: [nodes[0].name], conflicts: [] },
-        ];
-        const cycRes = createPolicyRuntime({ broker, registry, catalog: cyclic, unbrokeredPaths: [] });
-        assert.equal(cycRes.ok, false, `${tag}: cycle refused`);
-        assert.equal(cycRes.error.code, 'CONFLICT', `${tag}: cycle CONFLICT`);
-
-        const selfConflict = [{ ...nodes[0], dependencies: [], conflicts: [nodes[0].name] }];
-        const scRes = createPolicyRuntime({ broker, registry, catalog: selfConflict, unbrokeredPaths: [] });
-        assert.equal(scRes.ok, false, `${tag}: self-conflict refused`);
-        assert.equal(scRes.error.code, 'CONFLICT', `${tag}: self-conflict CONFLICT`);
-      }
     } finally {
       await registry.disposeAll();
       broker.dispose();
     }
   }
 
+  // Targeted active-dependency orphan pruning case + catalog/runtime refusal boundaries
+  const { broker } = makeBroker({ mode: 'ordinary', coverage: 'direct' });
+  const depA = { name: 'dep:a', protocolVersion: 1, schemaHash: 'a'.repeat(64), moduleId: 'mod-a', profileId: null, mandatory: false, dependencies: [], conflicts: [], channels: [], unbrokeredPaths: [], dataClasses: ['private'] };
+  const rootB = { name: 'root:b', protocolVersion: 1, schemaHash: 'b'.repeat(64), moduleId: 'mod-b', profileId: 'missing-prof', mandatory: false, dependencies: ['dep:a'], conflicts: [], channels: [], unbrokeredPaths: [], dataClasses: ['private'] };
+  const regRes = createExtensionRegistry({
+    registeredCapabilities: ['dep:a', 'root:b'],
+    entries: [depA, rootB].map(n => ({
+      instance: {
+        manifest: { format: 'p2p-offramp-extension', version: 1, id: n.moduleId, protocolVersion: 1, coreApiVersion: 1, capabilities: [n.name], schemaHashes: [n.schemaHash] },
+        initialize: async () => ({ ok: true, value: undefined }),
+        dispose: async () => {},
+      },
+    })),
+  });
+  assert.equal(regRes.ok, true, `seed=${SEED}: boundary registry ok`);
+  const reg = regRes.value;
+  try {
+    const rt = createPolicyRuntime({ broker, registry: reg, catalog: [depA, rootB], unbrokeredPaths: [] });
+    assert.equal(rt.ok, true, `seed=${SEED}: prune runtime ok`);
+    const prunedEval = evaluatePolicy({
+      format: 'p2p-offramp-feature-policy', version: 1, policyId: 'prune', revision: 1,
+      required: [], optional: [{ name: 'root:b', protocolVersion: 1, schemaHash: rootB.schemaHash }],
+      disabled: [], mode: 'ordinary', profileIds: [],
+    }, rt.value);
+    assert.equal(prunedEval.ok, true, `seed=${SEED}: prune eval ok`);
+    assert.equal(prunedEval.value.nodes.find(n => n.name === 'dep:a').state, 'disabled', `seed=${SEED}: orphaned active dep pruned to disabled`);
+    stats.prunedActiveDep++;
+
+    // Forged runtime, unknown policy ref, 64 ok vs 65 LIMIT_EXCEEDED, 1/2/3-node cycles, missing dep/conflict targets
+    const forged = evaluatePolicy({
+      format: 'p2p-offramp-feature-policy', version: 1, policyId: 'f', revision: 0,
+      required: [], optional: [], disabled: [], mode: 'ordinary', profileIds: [],
+    }, { kind: 'native-policy-runtime' });
+    assert.equal(forged.ok, false, `seed=${SEED}: forged runtime fails`);
+    assert.equal(forged.error.code, 'INVALID_INPUT', `seed=${SEED}: forged runtime INVALID_INPUT`);
+
+    const unknownRef = evaluatePolicy({
+      format: 'p2p-offramp-feature-policy', version: 1, policyId: 'u', revision: 0,
+      required: [{ name: 'dep:a', protocolVersion: 1, schemaHash: 'c'.repeat(64) }], optional: [], disabled: [], mode: 'ordinary', profileIds: [],
+    }, rt.value);
+    assert.equal(unknownRef.ok, false, `seed=${SEED}: unknown hash fails`);
+    assert.equal(unknownRef.error.code, 'UNSUPPORTED_PROVIDER', `seed=${SEED}: unknown hash UNSUPPORTED_PROVIDER`);
+
+    const cat64 = Array.from({ length: 64 }, (_, k) => ({ ...depA, name: `n:${k}`, moduleId: `m-${k}` }));
+    assert.equal(createPolicyRuntime({ broker, registry: reg, catalog: cat64, unbrokeredPaths: [] }).ok, true, `seed=${SEED}: 64 catalog nodes ok`);
+    const cat65 = createPolicyRuntime({ broker, registry: reg, catalog: [...cat64, { ...depA, name: 'n:64', moduleId: 'm-64' }], unbrokeredPaths: [] });
+    assert.equal(cat65.ok, false, `seed=${SEED}: 65 catalog nodes fails`);
+    assert.equal(cat65.error.code, 'LIMIT_EXCEEDED', `seed=${SEED}: 65 catalog nodes LIMIT_EXCEEDED`);
+
+    const selfCycle = createPolicyRuntime({ broker, registry: reg, catalog: [{ ...depA, dependencies: ['dep:a'] }], unbrokeredPaths: [] });
+    assert.equal(selfCycle.ok, false, `seed=${SEED}: 1-node cycle fails`);
+    assert.equal(selfCycle.error.code, 'CONFLICT', `seed=${SEED}: 1-node cycle CONFLICT`);
+
+    const cyc3 = createPolicyRuntime({
+      broker, registry: reg, unbrokeredPaths: [],
+      catalog: [
+        { ...depA, name: 'c:0', dependencies: ['c:1'] },
+        { ...depA, name: 'c:1', dependencies: ['c:2'] },
+        { ...depA, name: 'c:2', dependencies: ['c:0'] },
+      ],
+    });
+    assert.equal(cyc3.ok, false, `seed=${SEED}: 3-node cycle fails`);
+    assert.equal(cyc3.error.code, 'CONFLICT', `seed=${SEED}: 3-node cycle CONFLICT`);
+
+    const missingDep = createPolicyRuntime({ broker, registry: reg, catalog: [{ ...depA, dependencies: ['ghost'] }], unbrokeredPaths: [] });
+    assert.equal(missingDep.ok, false, `seed=${SEED}: missing dep fails`);
+    assert.equal(missingDep.error.code, 'UNSUPPORTED_PROVIDER', `seed=${SEED}: missing dep UNSUPPORTED_PROVIDER`);
+
+    const missingConflict = createPolicyRuntime({ broker, registry: reg, catalog: [{ ...depA, conflicts: ['ghost'] }], unbrokeredPaths: [] });
+    assert.equal(missingConflict.ok, false, `seed=${SEED}: missing conflict target fails`);
+    assert.equal(missingConflict.error.code, 'CONFLICT', `seed=${SEED}: missing conflict CONFLICT`);
+
+    const selfConflict = createPolicyRuntime({ broker, registry: reg, catalog: [{ ...depA, conflicts: ['dep:a'] }], unbrokeredPaths: [] });
+    assert.equal(selfConflict.ok, false, `seed=${SEED}: self-conflict fails`);
+    assert.equal(selfConflict.error.code, 'CONFLICT', `seed=${SEED}: self-conflict CONFLICT`);
+
+    // Disposed registry -> LOCKED
+    await reg.disposeAll();
+    const lockedEval = evaluatePolicy({
+      format: 'p2p-offramp-feature-policy', version: 1, policyId: 'l', revision: 0,
+      required: [], optional: [], disabled: [], mode: 'ordinary', profileIds: [],
+    }, rt.value);
+    assert.equal(lockedEval.ok, false, `seed=${SEED}: disposed registry fails`);
+    assert.equal(lockedEval.error.code, 'LOCKED', `seed=${SEED}: disposed registry LOCKED`);
+  } finally {
+    await reg.disposeAll();
+    broker.dispose();
+  }
+
   for (const [metric, count] of Object.entries(stats)) {
     assert.ok(count > 0, `seed=${SEED}: non-vacuous DAG coverage ${metric}=${count} must be > 0`);
+  }
+});
+
+test('privacy-policy PBT: createModeController stateful transitions, strict downgrade guard, evidence retirement, and disposal', async () => {
+  const next = mulberry32(SEED ^ 0xabcdef12);
+  const hash = 'a'.repeat(64);
+  const capRef = { name: 'local:display', protocolVersion: 1, schemaHash: hash };
+  const capNode = {
+    ...capRef, moduleId: 'local-display', profileId: 'local-p', mandatory: false,
+    dependencies: [], conflicts: [], channels: ['relay'], unbrokeredPaths: [], dataClasses: ['private'],
+  };
+  const stats = {
+    ordinaryActivated: 0,
+    strictActivated: 0,
+    downgradeBlocked: 0,
+    downgradeConsented: 0,
+    evidenceRetired: 0,
+    drainBusyRefused: 0,
+    cancelTransitionCancelled: 0,
+    initFailureBlocked: 0,
+  };
+
+  for (let campaign = 0; campaign < 8; campaign++) {
+    const tag = `seed=${SEED} mode-campaign=${campaign}`;
+    let routeCoverage = 'verified-private';
+    let failInit = false;
+    let holdInit = false;
+    let releaseInit = null;
+    let enteredInit = null;
+    const { broker, registry: issuer } = makeBroker({ mode: 'ordinary', coverage: 'verified-private' });
+    const origInspect = issuer.inspect.bind(issuer);
+    issuer.inspect = channel => ({ ...origInspect(channel), coverage: routeCoverage });
+
+    const ctrl = createModeController({
+      broker,
+      catalog: [capNode],
+      unbrokeredPaths: [],
+      createRegistry: (generation, isCurrent) => createExtensionRegistry({
+        generation,
+        isCurrent,
+        registeredCapabilities: [capRef.name],
+        entries: [{
+          instance: {
+            manifest: { format: 'p2p-offramp-extension', version: 1, id: 'local-display', protocolVersion: 1, coreApiVersion: 1, capabilities: [capRef.name], schemaHashes: [hash] },
+            initialize: async () => {
+              if (holdInit) {
+                enteredInit?.();
+                await new Promise(done => { releaseInit = done; });
+              }
+              return failInit
+                ? { ok: false, error: { code: 'UNAVAILABLE', message: 'fail', operationId: '', readOnly: true } }
+                : { ok: true, value: undefined };
+            },
+            dispose: async () => {},
+          },
+        }],
+      }),
+    });
+
+    const mkPolicy = (mode, rev) => ({
+      format: 'p2p-offramp-feature-policy', version: 1, policyId: `mode-${campaign}`, revision: rev,
+      required: [capRef], optional: [], disabled: [], mode, profileIds: ['local-p'],
+    });
+
+    const checkSnap = (snap, label) => {
+      assert.equal(Object.isFrozen(snap), true, `${tag} ${label}: snapshot frozen`);
+      assert.equal(snap.preparationFrozen, snap.state !== 'active' || snap.evaluation?.canPrepare !== true, `${tag} ${label}: preparationFrozen invariant`);
+    };
+
+    try {
+      let prevGen = ctrl.inspectMode().policyGeneration;
+      checkSnap(ctrl.inspectMode(), 'init');
+      assert.equal(ctrl.inspectMode().state, 'inactive', `${tag}: initial inactive`);
+
+      // Step 1: Activate ordinary or strict-private
+      const startStrict = campaign % 2 === 0;
+      const r1 = await ctrl.requestMode(mkPolicy(startStrict ? 'strict-private' : 'ordinary', 1));
+      assert.equal(r1.ok, true, `${tag}: initial activation ok`);
+      checkSnap(r1.value, 'r1');
+      assert.equal(r1.value.state, 'active', `${tag}: r1 active`);
+      assert.ok(r1.value.policyGeneration > prevGen, `${tag}: generation strictly increased`);
+      prevGen = r1.value.policyGeneration;
+      if (startStrict) stats.strictActivated++;
+      else stats.ordinaryActivated++;
+
+      // Step 2: Move to strict-private if started ordinary
+      if (!startStrict) {
+        const rStrict = await ctrl.requestMode(mkPolicy('strict-private', 2));
+        assert.equal(rStrict.ok, true, `${tag}: upgrade to strict ok`);
+        checkSnap(rStrict.value, 'rStrict');
+        assert.ok(rStrict.value.policyGeneration > prevGen, `${tag}: upgrade gen increased`);
+        prevGen = rStrict.value.policyGeneration;
+        stats.strictActivated++;
+      }
+
+      // Step 3: Downgrade strict-private -> ordinary WITHOUT ordinaryConsent MUST fail UNAUTHORIZED
+      const unconsented = await ctrl.requestMode(mkPolicy('ordinary', 3));
+      assert.equal(unconsented.ok, false, `${tag}: unconsented downgrade refused`);
+      assert.equal(unconsented.error.code, 'UNAUTHORIZED', `${tag}: unconsented downgrade UNAUTHORIZED`);
+      assert.equal(ctrl.inspectMode().state, 'active', `${tag}: remains active after UNAUTHORIZED`);
+      stats.downgradeBlocked++;
+
+      // Step 4: Trigger evidence retirement, verify busy refusal during async drain, then await drain
+      if (randomInt(next, 1) === 0 || campaign < 4) {
+        routeCoverage = 'unknown';
+        ctrl.onEvidenceChanged();
+        const retiredSnap = ctrl.inspectMode();
+        checkSnap(retiredSnap, 'retired');
+        assert.equal(retiredSnap.state, 'blocked', `${tag}: strict-private evidence loss blocks`);
+        assert.equal(retiredSnap.preparationFrozen, true, `${tag}: frozen on retirement`);
+        stats.evidenceRetired++;
+        const duringDrain = await ctrl.requestMode(mkPolicy('ordinary', 4), { ordinaryConsent: true });
+        assert.equal(duringDrain.ok, false, `${tag}: requestMode during retirement drain refused`);
+        assert.equal(duringDrain.error.code, 'LIMIT_EXCEEDED', `${tag}: drain refusal LIMIT_EXCEEDED`);
+        stats.drainBusyRefused++;
+        await new Promise(done => setImmediate(done));
+        routeCoverage = 'verified-private';
+      }
+
+      // Step 5: Consented downgrade strict -> ordinary succeeds after drain
+      const consented = await ctrl.requestMode(mkPolicy('ordinary', 4), { ordinaryConsent: true });
+      assert.equal(consented.ok, true, `${tag}: consented downgrade ok`);
+      checkSnap(consented.value, 'consented');
+      assert.equal(consented.value.state, 'active', `${tag}: active in ordinary`);
+      assert.equal(consented.value.requestedMode, 'ordinary', `${tag}: requestedMode ordinary`);
+      stats.downgradeConsented++;
+
+      // Step 6: cancelTransition ignores wrong generation and cancels active generation
+      if (campaign < 4) {
+        holdInit = true;
+        const initEntered = new Promise(done => { enteredInit = done; });
+        const pendingReq = ctrl.requestMode(mkPolicy('ordinary', 5));
+        await initEntered;
+        const activeGen = ctrl.inspectMode().policyGeneration;
+        ctrl.cancelTransition(activeGen - 1); // wrong generation -> no-op
+        assert.equal(ctrl.inspectMode().state, 'validating', `${tag}: wrong-gen cancelTransition is no-op`);
+        ctrl.cancelTransition(activeGen);
+        assert.equal(ctrl.inspectMode().state, 'blocked', `${tag}: matching-gen cancelTransition blocks`);
+        releaseInit();
+        const cancelledRes = await pendingReq;
+        assert.equal(cancelledRes.ok, false, `${tag}: cancelled transition fails`);
+        assert.equal(cancelledRes.error.code, 'CANCELLED', `${tag}: cancelled transition CANCELLED`);
+        holdInit = false;
+        stats.cancelTransitionCancelled++;
+      }
+
+      // Step 7: Initializer failure transitions to blocked & preparationFrozen: true
+      failInit = true;
+      const failedInit = await ctrl.requestMode(mkPolicy('ordinary', 6));
+      assert.equal(failedInit.ok, false, `${tag}: failing init fails`);
+      assert.equal(failedInit.error.code, 'UNAVAILABLE', `${tag}: failing init UNAVAILABLE`);
+      const blockedSnap = ctrl.inspectMode();
+      checkSnap(blockedSnap, 'blockedInit');
+      assert.equal(blockedSnap.state, 'blocked', `${tag}: blocked after init failure`);
+      stats.initFailureBlocked++;
+
+      // Step 8: Dispose locks permanently
+      await ctrl.dispose();
+      const afterDispose = await ctrl.requestMode(mkPolicy('ordinary', 7));
+      assert.equal(afterDispose.ok, false, `${tag}: post-dispose fails`);
+      assert.equal(afterDispose.error.code, 'LOCKED', `${tag}: post-dispose LOCKED`);
+    } finally {
+      if (releaseInit) releaseInit();
+      await ctrl.dispose();
+      broker.dispose();
+    }
+  }
+
+  for (const [metric, count] of Object.entries(stats)) {
+    assert.ok(count > 0, `seed=${SEED}: non-vacuous mode controller coverage ${metric}=${count} must be > 0`);
   }
 });
