@@ -18,11 +18,12 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
+import { createECDH, createHash, createPrivateKey, createPublicKey, sign as cryptoSign } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
+import { accessSync, constants as fsConstants } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { resolveTool } from '../../../scripts/lib/tool-path.mjs';
@@ -75,6 +76,7 @@ import {
 const ROOT = resolve(fileURLToPath(new URL('../../../', import.meta.url)));
 const TSX_IMPORT = resolve(ROOT, 'scripts/test-support/register-tsx.mjs');
 const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+const P384_SPKI_PREFIX = Buffer.from('3076301006072a8648ce3d020106052b81040022036200', 'hex');
 
 const FIXED_GIT_ENV = Object.freeze({
   ...process.env,
@@ -119,6 +121,40 @@ function makeEd25519FromSeedHex(seedHex) {
   const publicKey = createPublicKey(privateKey);
   const publicKeyPem = publicKey.export({ format: 'pem', type: 'spki' });
   return { privateKey, publicKey, publicKeyPem };
+}
+
+function makeDeterministicP384SpkiBase64(seedHex48) {
+  const ecdh = createECDH('secp384r1');
+  ecdh.setPrivateKey(Buffer.from(seedHex48, 'hex'));
+  return Buffer.concat([P384_SPKI_PREFIX, ecdh.getPublicKey()]).toString('base64');
+}
+
+// Pure deterministic mathematical RSA SPKI (n = 2^1023 + 3, e = 65537) for non-Ed25519 algorithm rejection; no CSPRNG, no private key.
+function makeDeterministicRsaSpkiPem() {
+  const derLen = n => (n < 128 ? Buffer.from([n]) : n < 256 ? Buffer.from([0x81, n]) : Buffer.from([0x82, n >> 8, n & 0xff]));
+  const derTlv = (tag, body) => Buffer.concat([Buffer.from([tag]), derLen(body.length), body]);
+  const rsaMod = Buffer.alloc(129, 0);
+  rsaMod[1] = 0x80;
+  rsaMod[128] = 0x03;
+  const rsaPubSeq = derTlv(0x30, Buffer.concat([derTlv(0x02, rsaMod), derTlv(0x02, Buffer.from([0x01, 0x00, 0x01]))]));
+  const rsaAlgId = Buffer.from('300d06092a864886f70d0101010500', 'hex');
+  const rsaSpkiDer = derTlv(0x30, Buffer.concat([rsaAlgId, derTlv(0x03, Buffer.concat([Buffer.from([0x00]), rsaPubSeq]))]));
+  return createPublicKey({ key: rsaSpkiDer, format: 'der', type: 'spki' }).export({ format: 'pem', type: 'spki' });
+}
+
+async function withProcessProps(overrides, fn) {
+  const saved = new Map();
+  for (const [key, value] of Object.entries(overrides)) {
+    saved.set(key, Object.getOwnPropertyDescriptor(process, key));
+    Object.defineProperty(process, key, { value, configurable: true, enumerable: true, writable: false });
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [key, desc] of saved.entries()) {
+      if (desc) Object.defineProperty(process, key, desc);
+    }
+  }
 }
 
 async function withTempDir(prefix, fn) {
@@ -192,32 +228,40 @@ test('PBT: lib/tool-path.mjs resolveTool name grammar, PATH sanitization, world-
     assert.throws(() => resolveTool(badName, '/usr/bin'), /^Error: TOOL_NAME_INVALID$/, `${tag} badName=${JSON.stringify(badName)}: throws TOOL_NAME_INVALID`);
   }
 
-  // 2. Filesystem PATH resolution invariants.
+  // 2. Filesystem PATH resolution invariants (including unshadowed relative dir & exact 0o002 vs 0o020 bit checks).
   await withTempDir('pbt-tool-path-', async base => {
     const safe1 = join(base, 'safe-1');
     const safe2 = join(base, 'safe-2');
-    const worldDir = join(base, 'world-dir');
+    const groupWritableDir = join(base, 'group-writable-dir');
+    const worldOnlyDir = join(base, 'world-only-dir');
     const fileAsDir = join(base, 'file-as-dir');
     await mkdir(safe1, { recursive: true, mode: 0o755 });
     await mkdir(safe2, { recursive: true, mode: 0o755 });
-    await mkdir(worldDir, { recursive: true, mode: 0o755 });
+    await mkdir(groupWritableDir, { recursive: true, mode: 0o755 });
+    await mkdir(worldOnlyDir, { recursive: true, mode: 0o755 });
     await chmod(safe1, 0o755);
     await chmod(safe2, 0o755);
-    await chmod(worldDir, 0o777);
+    await chmod(groupWritableDir, 0o775); // group-writable (0o020), NOT world-writable (0o002) -> MUST be accepted!
+    await chmod(worldOnlyDir, 0o757);     // world-writable (0o002), NOT group-writable (0o020) -> MUST be skipped!
     await writeFile(fileAsDir, 'not-a-dir\n', { mode: 0o755 });
 
     const toolName = `pbt-tool-${randHex(rng, 4)}.v1_0`;
+    const groupToolName = `pbt-grp-${randHex(rng, 4)}`;
     const maxName = `t${'a'.repeat(63)}`;
     assert.equal(maxName.length, 64, `${tag}: maxName is exactly 64 chars`);
 
     // Plant unsafe / non-qualifying candidates before safe2!
-    const worldBin = join(worldDir, toolName);
+    const worldBin = join(worldOnlyDir, toolName);
     await writeFile(worldBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     await chmod(worldBin, 0o755);
 
-    const worldWritableExec = join(safe1, toolName);
-    await writeFile(worldWritableExec, '#!/bin/sh\nexit 0\n', { mode: 0o777 });
-    await chmod(worldWritableExec, 0o777);
+    const worldOnlyExec = join(safe1, toolName);
+    await writeFile(worldOnlyExec, '#!/bin/sh\nexit 0\n', { mode: 0o757 });
+    await chmod(worldOnlyExec, 0o757); // world-writable only (0o002 set, 0o020 clear) -> skipped!
+
+    const groupWritableExec = join(groupWritableDir, groupToolName);
+    await writeFile(groupWritableExec, '#!/bin/sh\nexit 0\n', { mode: 0o775 });
+    await chmod(groupWritableExec, 0o775); // group-writable only (0o020 set, 0o002 clear) -> accepted!
 
     const dirNamedTool = join(safe1, 'dir-tool');
     await mkdir(dirNamedTool, { mode: 0o755 });
@@ -233,16 +277,24 @@ test('PBT: lib/tool-path.mjs resolveTool name grammar, PATH sanitization, world-
     await writeFile(validMax, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     await chmod(validMax, 0o755);
 
-    const compositePath = ['relative/bin', join(base, 'missing-dir'), fileAsDir, worldDir, safe1, safe2].join(delimiter);
-    assert.equal(resolveTool(toolName, compositePath), validExec, `${tag}: skips relative, missing, file-as-dir, world-writable dir, and world-writable file to pick safe2`);
+    // Existing relative directory pointing to safe2 MUST be skipped by !isAbsolute(directory) (unshadowed)!
+    const existingRelativeSafe2 = relative(process.cwd(), safe2);
+    assert.equal(existingRelativeSafe2.startsWith('/'), false, `${tag}: existingRelativeSafe2 is genuinely relative`);
+    assert.throws(() => resolveTool(toolName, existingRelativeSafe2), /^Error: TOOL_NOT_FOUND$/, `${tag}: existing relative PATH dir containing executable is refused by isAbsolute guard`);
+
+    const compositePath = [existingRelativeSafe2, join(base, 'missing-dir'), fileAsDir, worldOnlyDir, safe1, safe2].join(delimiter);
+    assert.equal(resolveTool(toolName, compositePath), validExec, `${tag}: skips existing relative, missing, file-as-dir, world-only-writable dir (0o757), and world-only-writable file (0o757) to pick safe2`);
+    assert.equal(resolveTool(groupToolName, groupWritableDir), groupWritableExec, `${tag}: accepts group-writable (0o775) dir and executable (only 0o002 world-writable is excluded)`);
     assert.equal(resolveTool(maxName, compositePath), validMax, `${tag}: accepts boundary 64-char tool name`);
     assert.throws(() => resolveTool('dir-tool', compositePath), /^Error: TOOL_NOT_FOUND$/, `${tag}: directory matching tool name skipped -> TOOL_NOT_FOUND`);
     assert.throws(() => resolveTool('nonexec-tool', compositePath), /^Error: TOOL_NOT_FOUND$/, `${tag}: non-executable regular file skipped -> TOOL_NOT_FOUND`);
     assert.throws(() => resolveTool('missing-tool', ''), /^Error: TOOL_NOT_FOUND$/, `${tag}: empty searchPath throws TOOL_NOT_FOUND`);
 
-    // Ambient default PATH resolves standard 'sh' to an absolute path.
+    // Ambient default PATH resolves standard 'sh' to an executable regular file ending in '/sh'.
     const shPath = resolveTool('sh');
-    assert.equal(shPath.startsWith('/'), true, `${tag}: default PATH resolves sh to absolute path`);
+    assert.equal(shPath.startsWith('/') && shPath.endsWith('/sh'), true, `${tag}: default PATH resolves sh to absolute path ending in /sh`);
+    assert.equal((await stat(shPath)).isFile(), true, `${tag}: resolved sh path is a regular file`);
+    assert.doesNotThrow(() => accessSync(shPath, fsConstants.X_OK), `${tag}: resolved sh path is executable`);
   });
 });
 
@@ -254,7 +306,7 @@ test('PBT: lab command, recipe & run bounded logs, port/env/digest policies, evi
   const rng = mulberry32(seed);
   const tag = `seed=0x${seed.toString(16)} tag=lab-command-recipe-run`;
 
-  // 1. Constants & LabError.
+  // 1. Constants, LabError & exact LAB_COMMANDS allowlist (kills M4.1).
   assert.equal(IMAGE_DIGEST.startsWith('sha256:'), true, `${tag}: IMAGE_DIGEST pinned sha256`);
   assert.equal(NODE_VERSION, 'v24.19.0', `${tag}: NODE_VERSION exact pin`);
   assert.equal(NPM_VERSION, '11.17.0', `${tag}: NPM_VERSION exact pin`);
@@ -262,8 +314,27 @@ test('PBT: lab command, recipe & run bounded logs, port/env/digest policies, evi
   const le = new LabError('LAB_UNSUPPORTED');
   assert.equal(le instanceof Error && le.code === 'LAB_UNSUPPORTED' && le.message === 'LAB_UNSUPPORTED', true, `${tag}: LabError sets code and message`);
   assert.equal(Object.isFrozen(LAB_COMMANDS), true, `${tag}: LAB_COMMANDS frozen`);
-  assert.equal(LAB_COMMANDS.foundation.length, 5, `${tag}: foundation mode has 5 commands`);
-  assert.equal(LAB_COMMANDS.journey.length, 4, `${tag}: journey mode has 4 commands`);
+  assert.deepEqual(
+    LAB_COMMANDS.foundation,
+    [
+      ['npm', ['run', 'typecheck']],
+      ['npm', ['test']],
+      ['npm', ['run', 'check:boundaries']],
+      ['npm', ['run', 'test:build-policy']],
+      ['npm', ['run', 'build']],
+    ],
+    `${tag}: LAB_COMMANDS.foundation matches exact allowlisted commands`,
+  );
+  assert.deepEqual(
+    LAB_COMMANDS.journey,
+    [
+      ['npm', ['run', 'test:evm']],
+      ['npm', ['run', 'test:exchange:evm']],
+      ['npm', ['run', 'test:payment:preflight']],
+      ['npm', ['run', 'test:recovery:evm']],
+    ],
+    `${tag}: LAB_COMMANDS.journey matches exact allowlisted commands`,
+  );
 
   // 2. validatePortPolicy exact contract!
   const validPortCfg = {
@@ -284,18 +355,20 @@ test('PBT: lab command, recipe & run bounded logs, port/env/digest policies, evi
     assert.throws(() => validatePortPolicy(badCfg), err => err instanceof LabError && err.code === 'PORT_EXPOSURE', `${tag} portPolicy=${label}: throws PORT_EXPOSURE`);
   }
 
-  // 3. cleanLabEnvironment allowlist + forced FOUNDRY_OFFLINE='true'!
+  // 3. cleanLabEnvironment full 9-key allowlist, non-string filtering on allowlisted keys & forced FOUNDRY_OFFLINE='true' (kills M3.5, M3.6)!
   const cleanedEnv = cleanLabEnvironment({
     PATH: '/usr/bin',
     HOME: '/tmp/home',
     TMPDIR: '/tmp',
+    TMP: '/tmp/t1',
+    TEMP: '/tmp/t2',
     LANG: 'C.UTF-8',
+    LC_ALL: 'C.UTF-8',
     FOUNDRY_BIN: '/opt/foundry',
     FOUNDRY_SOLC: '/opt/solc',
     FOUNDRY_OFFLINE: 'false',
     SEPOLIA_SELLER_PRIVATE_KEY: '0xdeadbeef',
     AWS_SECRET_ACCESS_KEY: 'topsecret',
-    NUMERIC_VAL: 42,
   });
   assert.deepEqual(
     cleanedEnv,
@@ -303,12 +376,20 @@ test('PBT: lab command, recipe & run bounded logs, port/env/digest policies, evi
       PATH: '/usr/bin',
       HOME: '/tmp/home',
       TMPDIR: '/tmp',
+      TMP: '/tmp/t1',
+      TEMP: '/tmp/t2',
       LANG: 'C.UTF-8',
+      LC_ALL: 'C.UTF-8',
       FOUNDRY_BIN: '/opt/foundry',
       FOUNDRY_SOLC: '/opt/solc',
       FOUNDRY_OFFLINE: 'true',
     },
-    `${tag}: cleanLabEnvironment preserves allowlist only and forces FOUNDRY_OFFLINE=true`,
+    `${tag}: cleanLabEnvironment preserves all 9 allowlisted keys only and forces FOUNDRY_OFFLINE=true`,
+  );
+  assert.deepEqual(
+    cleanLabEnvironment({ PATH: '/usr/bin', LANG: 42, TMP: null, TEMP: undefined, LC_ALL: true }),
+    { PATH: '/usr/bin', FOUNDRY_OFFLINE: 'true' },
+    `${tag}: cleanLabEnvironment drops non-string values on allowlisted keys`,
   );
 
   await withTempDir('pbt-lab-', async base => {
@@ -346,12 +427,121 @@ test('PBT: lab command, recipe & run bounded logs, port/env/digest policies, evi
       await assert.rejects(() => digestFiles(root, badPaths), err => err instanceof LabError && err.code === 'LAB_PATH_INVALID', `${tag} digestBad=${label}: throws LAB_PATH_INVALID`);
     }
 
-    // createLabRecipe refuses mismatched host Node version cleanly with LAB_UNSUPPORTED!
-    if (process.version !== NODE_VERSION) {
+    // 4b. createLabRecipe platform/arch/version guards + body & collectFiles security walker (kills M3.12, M3.16, M3.17)!
+    await withProcessProps({ platform: 'darwin', arch: 'x64', version: NODE_VERSION }, async () => {
+      await assert.rejects(() => createLabRecipe(root), err => err instanceof LabError && err.code === 'LAB_UNSUPPORTED', `${tag}: createLabRecipe refuses non-linux platform`);
+    });
+    await withProcessProps({ platform: 'linux', arch: 'arm64', version: NODE_VERSION }, async () => {
+      await assert.rejects(() => createLabRecipe(root), err => err instanceof LabError && err.code === 'LAB_UNSUPPORTED', `${tag}: createLabRecipe refuses non-x64 arch`);
+    });
+    await withProcessProps({ platform: 'linux', arch: 'x64', version: 'v24.0.0' }, async () => {
       await assert.rejects(() => createLabRecipe(root), err => err instanceof LabError && err.code === 'LAB_UNSUPPORTED', `${tag}: createLabRecipe refuses non-pinned Node version`);
-    }
+    });
 
-    // 5. runLabCommand: pre-abort, missing binary, normal stdout+stderr, maxBytes kill, timeoutMs kill, mid-flight abort!
+    const labRepo = join(base, 'lab-repo');
+    await mkdir(labRepo, { recursive: true });
+    initGitRepo(labRepo);
+    const fixtureRel = 'packages/domain/test/fixtures/local-evm-scenario';
+    await writeTree(labRepo, {
+      '.devcontainer/Dockerfile': 'FROM scratch\n',
+      '.devcontainer/devcontainer.json': JSON.stringify(validPortCfg, null, 2) + '\n',
+      'scripts/lab/recipe.mjs': '// recipe\n',
+      'scripts/lab/run.mjs': '// run\n',
+      'scripts/lab/command.mjs': '// command\n',
+      'package-lock.json': '{"lockfileVersion":3}\n',
+      [`${fixtureRel}/a.json`]: '{"ok":true}\n',
+      [`${fixtureRel}/sub/b.json`]: '{"ok":true}\n',
+    });
+    commitAll(labRepo, 'init lab recipe repo');
+
+    await withProcessProps({ platform: 'linux', arch: 'x64', version: NODE_VERSION }, async () => {
+      // Valid repo passes git, port policy, recipe/lockfile digests & collectFiles, reaching checkToolchain -> TOOLCHAIN_MISSING!
+      await assert.rejects(
+        () => createLabRecipe(labRepo, { PATH: '', HOME: base }),
+        err => err.code === 'TOOLCHAIN_MISSING',
+        `${tag}: createLabRecipe traverses git, port policy, digests & collectFiles before checkToolchain`,
+      );
+
+      // Bad port policy inside devcontainer.json fails with PORT_EXPOSURE before toolchain!
+      await writeFile(join(labRepo, '.devcontainer/devcontainer.json'), JSON.stringify({ ...validPortCfg, forwardPorts: [8545] }));
+      await assert.rejects(
+        () => createLabRecipe(labRepo, { PATH: '', HOME: base }),
+        err => err instanceof LabError && err.code === 'PORT_EXPOSURE',
+        `${tag}: createLabRecipe enforces validatePortPolicy on repo devcontainer.json`,
+      );
+      await writeFile(join(labRepo, '.devcontainer/devcontainer.json'), JSON.stringify(validPortCfg, null, 2) + '\n');
+
+      // Oversized >16MiB file inside fixture dir -> collectFiles feeds it to digestFiles -> LAB_PATH_INVALID (kills collectFiles returning [])!
+      const bigFixture = join(labRepo, `${fixtureRel}/sub/too-big.bin`);
+      await writeFile(bigFixture, '');
+      await truncate(bigFixture, 16 * 1024 * 1024 + 1);
+      await assert.rejects(
+        () => createLabRecipe(labRepo, { PATH: '', HOME: base }),
+        err => err instanceof LabError && err.code === 'LAB_PATH_INVALID',
+        `${tag}: collectFiles passes discovered nested fixture files to digestFiles`,
+      );
+      await rm(bigFixture);
+
+      // Symlink inside fixture dir -> collectFiles rejects with LAB_PATH_INVALID!
+      const symFixture = join(labRepo, `${fixtureRel}/sym.json`);
+      await symlink(join(labRepo, `${fixtureRel}/a.json`), symFixture);
+      await assert.rejects(
+        () => createLabRecipe(labRepo, { PATH: '', HOME: base }),
+        err => err instanceof LabError && err.code === 'LAB_PATH_INVALID',
+        `${tag}: collectFiles rejects symlink entry inside fixtures`,
+      );
+      await rm(symFixture);
+
+      // Nested depth > 16 inside fixture dir -> collectFiles rejects with LAB_PATH_INVALID!
+      const deepRel = Array.from({ length: 17 }, (_, i) => `d${i}`).join('/');
+      await writeTree(labRepo, { [`${fixtureRel}/${deepRel}/leaf.json`]: '{}\n' });
+      await assert.rejects(
+        () => createLabRecipe(labRepo, { PATH: '', HOME: base }),
+        err => err instanceof LabError && err.code === 'LAB_PATH_INVALID',
+        `${tag}: collectFiles rejects fixture nesting depth > 16`,
+      );
+      await rm(join(labRepo, `${fixtureRel}/d0`), { recursive: true, force: true });
+
+      // Total files > 256 split across 2 subdirs (each <= 256) -> collectFiles state.count rejects with LAB_PATH_INVALID!
+      const manyFiles = {};
+      for (let i = 0; i < 130; i++) {
+        manyFiles[`${fixtureRel}/batch1/f${i}.json`] = '{}\n';
+        manyFiles[`${fixtureRel}/batch2/f${i}.json`] = '{}\n';
+      }
+      await writeTree(labRepo, manyFiles);
+      await assert.rejects(
+        () => createLabRecipe(labRepo, { PATH: '', HOME: base }),
+        err => err instanceof LabError && err.code === 'LAB_PATH_INVALID',
+        `${tag}: collectFiles rejects cumulative fixture count > 256`,
+      );
+      await rm(join(labRepo, `${fixtureRel}/batch1`), { recursive: true, force: true });
+      await rm(join(labRepo, `${fixtureRel}/batch2`), { recursive: true, force: true });
+
+      // Single dir > 256 entries -> collectFiles entries.length rejects with LAB_PATH_INVALID!
+      const wideFiles = {};
+      for (let i = 0; i < 257; i++) wideFiles[`${fixtureRel}/wide/w${i}.json`] = '{}\n';
+      await writeTree(labRepo, wideFiles);
+      await assert.rejects(
+        () => createLabRecipe(labRepo, { PATH: '', HOME: base }),
+        err => err instanceof LabError && err.code === 'LAB_PATH_INVALID',
+        `${tag}: collectFiles rejects directory with > 256 entries`,
+      );
+      await rm(join(labRepo, `${fixtureRel}/wide`), { recursive: true, force: true });
+
+      // Symlinked fixture root directory -> collectFiles rejects with LAB_PATH_INVALID!
+      const fixtureAbs = join(labRepo, fixtureRel);
+      const movedFixtures = join(base, 'moved-fixtures');
+      await mkdir(movedFixtures, { recursive: true });
+      await rm(fixtureAbs, { recursive: true, force: true });
+      await symlink(movedFixtures, fixtureAbs);
+      await assert.rejects(
+        () => createLabRecipe(labRepo, { PATH: '', HOME: base }),
+        err => err instanceof LabError && err.code === 'LAB_PATH_INVALID',
+        `${tag}: collectFiles rejects symlinked fixture root directory`,
+      );
+    });
+
+    // 5. runLabCommand: pre-abort, ENOENT, stdout+stderr capture, maxBytes kill, timeout SIGTERM, SIGKILL escalation, process-group cleanup & mid-flight abort (kills M2.4, M2.5, M2.7, V2.10, M2.11)!
     await assert.rejects(
       () => runLabCommand(process.execPath, ['-e', 'process.exit(0)'], { root, env: cleanLabEnvironment(process.env), signal: AbortSignal.abort() }),
       /^Error: LAB_CANCELLED$/,
@@ -372,6 +562,9 @@ test('PBT: lab command, recipe & run bounded logs, port/env/digest policies, evi
     assert.equal(okCmd.bounded, true, `${tag}: okCmd bounded true`);
     assert.equal(okCmd.timedOut, false, `${tag}: okCmd timedOut false`);
     assert.equal(okCmd.cancelled, false, `${tag}: okCmd cancelled false`);
+    const okText = okCmd.log.toString('utf8');
+    assert.equal(okText.includes('ok-out\n'), true, `${tag}: okCmd captures stdout bytes`);
+    assert.equal(okText.includes('ok-err\n'), true, `${tag}: okCmd captures stderr bytes`);
     assert.equal(okCmd.logSha256, sha256Hex(okCmd.log), `${tag}: okCmd logSha256 matches captured log bytes`);
     assert.deepEqual(okCmd.command, [process.execPath, '-e', 'process.stdout.write("ok-out\\n"); process.stderr.write("ok-err\\n");'], `${tag}: okCmd preserves command array`);
 
@@ -388,19 +581,73 @@ test('PBT: lab command, recipe & run bounded logs, port/env/digest policies, evi
       env: cleanLabEnvironment(process.env),
       timeoutMs: 80,
     });
-    assert.equal(timedCmd.timedOut, true, `${tag}: timeoutMs kills child and sets timedOut=true`);
+    assert.equal(timedCmd.timedOut, true, `${tag}: timeoutMs sets timedOut=true`);
+    assert.equal(timedCmd.exitSignal, 'SIGTERM', `${tag}: timeoutMs actively terminates child with SIGTERM`);
+    assert.equal(timedCmd.exitCode, null, `${tag}: timed-out child has null exitCode`);
+    assert.equal(timedCmd.cancelled, false, `${tag}: timeoutMs does not set cancelled=true`);
+
+    // SIGTERM-ignoring child MUST be escalated to SIGKILL after 2s grace timer (kills M2.4)!
+    const sigkillCmd = await runLabCommand(
+      process.execPath,
+      ['-e', 'process.on("SIGTERM", () => {}); require("node:net").createServer().listen(0);'],
+      { root, env: cleanLabEnvironment(process.env), timeoutMs: 500 },
+    );
+    assert.equal(sigkillCmd.timedOut, true, `${tag}: SIGTERM-ignoring child sets timedOut=true`);
+    assert.equal(sigkillCmd.exitSignal, 'SIGKILL', `${tag}: SIGTERM-ignoring child escalated to SIGKILL`);
+    assert.equal(sigkillCmd.exitCode, null, `${tag}: SIGKILL-escalated child has null exitCode`);
+
+    // Unref'd surviving grandchild in same process group MUST be killed by cleanup SIGKILL (kills M2.5)!
+    const readyFile = join(base, 'grandchild-ready');
+    const spawnGrandchildScript = [
+      'const cp = require("node:child_process");',
+      'const fs = require("node:fs");',
+      `const ready = ${JSON.stringify(readyFile)};`,
+      'const g = cp.spawn(process.execPath, ["-e", `const fs=require("node:fs");require("node:net").createServer().listen(0,()=>{fs.writeFileSync(${JSON.stringify(ready)},"ok");});`], { stdio: "ignore" });',
+      'const sab = new Int32Array(new SharedArrayBuffer(4));',
+      'for (let i = 0; i < 200 && !fs.existsSync(ready); i++) Atomics.wait(sab, 0, 0, 10);',
+      'g.unref();',
+      'process.stdout.write(String(g.pid));',
+    ].join('\n');
+    const orphanCmd = await runLabCommand(process.execPath, ['-e', spawnGrandchildScript], {
+      root,
+      env: cleanLabEnvironment(process.env),
+      timeoutMs: 10_000,
+    });
+    assert.equal(orphanCmd.exitCode, 0, `${tag}: parent spawning unref'd grandchild exits 0`);
+    const grandchildPid = Number(orphanCmd.log.toString('utf8').trim());
+    assert.equal(Number.isSafeInteger(grandchildPid) && grandchildPid > 1, true, `${tag}: grandchild PID captured`);
+    try {
+      const waitSab = new Int32Array(new SharedArrayBuffer(4));
+      let grandchildAlive = true;
+      for (let i = 0; i < 50; i++) {
+        try {
+          process.kill(grandchildPid, 0);
+        } catch (err) {
+          if (err?.code === 'ESRCH') {
+            grandchildAlive = false;
+            break;
+          }
+        }
+        Atomics.wait(waitSab, 0, 0, 10);
+      }
+      assert.equal(grandchildAlive, false, `${tag}: cleanup SIGKILL terminates surviving unref'd grandchild in process group`);
+    } finally {
+      try { process.kill(grandchildPid, 'SIGKILL'); } catch { /* already reaped */ }
+    }
 
     // Mid-flight AbortSignal cancellation (without hitting timeoutMs)!
     const cancelCmd = await runLabCommand(process.execPath, ['-e', 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10000);'], {
       root,
       env: cleanLabEnvironment(process.env),
       signal: AbortSignal.timeout(80),
-      timeoutMs: 10_000,
+      timeoutMs: 30_000,
     });
-    assert.equal(cancelCmd.cancelled, true, `${tag}: mid-flight AbortSignal kills child and sets cancelled=true`);
+    assert.equal(cancelCmd.cancelled, true, `${tag}: mid-flight AbortSignal sets cancelled=true`);
+    assert.equal(cancelCmd.exitSignal, 'SIGTERM', `${tag}: mid-flight AbortSignal terminates child with SIGTERM`);
+    assert.equal(cancelCmd.exitCode, null, `${tag}: cancelled child has null exitCode`);
     assert.equal(cancelCmd.timedOut, false, `${tag}: mid-flight AbortSignal does not set timedOut=true`);
 
-    // 6. runLab: mode allowlist, 0700/0600 evidence directory & files, sanitized env forwarding, failure short-circuit!
+    // 6. runLab: mode allowlist, 0700/0600 evidence directory & command-N.log files, sanitized env, partial run.json on fail (kills M4.6..M4.9, M4.11)!
     let recipeCalls = 0;
     const fakeRecipe = {
       sourceCommit: randHex(rng, 20),
@@ -448,12 +695,30 @@ test('PBT: lab command, recipe & run bounded logs, port/env/digest policies, evi
       assert.equal((await stat(join(res.output, 'recipe.json'))).mode & 0o777, 0o600, `${tag} mode=${mode}: recipe.json mode 0600`);
       assert.equal((await stat(join(res.output, 'run.json'))).mode & 0o777, 0o600, `${tag} mode=${mode}: run.json mode 0600`);
       const runJson = JSON.parse(await readFile(join(res.output, 'run.json'), 'utf8'));
+      assert.equal(runJson.version, 1, `${tag} mode=${mode}: run.json version === 1`);
+      assert.equal(runJson.mode, mode, `${tag} mode=${mode}: run.json mode matches`);
+      assert.equal(runJson.qualification, 'local-fake-funds-only', `${tag} mode=${mode}: run.json qualification exact`);
+      assert.equal(runJson.sourceCommit, fakeRecipe.sourceCommit, `${tag} mode=${mode}: run.json sourceCommit exact`);
+      assert.equal(runJson.sourceDirty, false, `${tag} mode=${mode}: run.json sourceDirty exact`);
+      assert.equal(runJson.fixtureDigest, fakeRecipe.fixturesDigest, `${tag} mode=${mode}: run.json fixtureDigest exact`);
+      assert.deepEqual(runJson.chainIds, fakeRecipe.chainIds, `${tag} mode=${mode}: run.json chainIds exact`);
+      assert.deepEqual(runJson.toolVersions, fakeRecipe.toolVersions, `${tag} mode=${mode}: run.json toolVersions exact`);
       assert.equal(runJson.recipeSha256, sha256Hex(JSON.stringify(fakeRecipe)), `${tag} mode=${mode}: run.json records exact recipeSha256`);
       assert.equal(runJson.results.length, LAB_COMMANDS[mode].length, `${tag} mode=${mode}: run.json records every command result`);
+      for (let idx = 0; idx < LAB_COMMANDS[mode].length; idx++) {
+        const rec = runJson.results[idx];
+        const expectedLogName = `command-${idx + 1}.log`;
+        const logPath = join(res.output, expectedLogName);
+        assert.equal(Object.hasOwn(rec, 'log'), false, `${tag} mode=${mode} idx=${idx}: run.json strips raw log buffer`);
+        assert.equal(rec.report, expectedLogName, `${tag} mode=${mode} idx=${idx}: result points to ${expectedLogName}`);
+        assert.equal((await stat(logPath)).mode & 0o777, 0o600, `${tag} mode=${mode} idx=${idx}: ${expectedLogName} mode 0600`);
+        const [cmd, args] = LAB_COMMANDS[mode][idx];
+        assert.equal(await readFile(logPath, 'utf8'), `ran:${cmd}:${args.join(' ')}\n`, `${tag} mode=${mode} idx=${idx}: ${expectedLogName} content exact`);
+      }
       assert.equal(seen.every(s => s.env.SECRET_KEY === undefined && s.env.FOUNDRY_OFFLINE === 'true'), true, `${tag} mode=${mode}: every command receives sanitized offline env`);
     }
 
-    // Command failure modes: exitCode !== 0, bounded: false, timedOut: true, cancelled: true -> LAB_COMMAND_FAILED & short-circuits!
+    // Command failure modes: exitCode !== 0, bounded: false, timedOut: true, cancelled: true -> persists partial run.json + logs, throws LAB_COMMAND_FAILED & short-circuits!
     for (const [label, patch] of [
       ['exit-1', { exitCode: 1 }],
       ['unbounded', { bounded: false }],
@@ -470,7 +735,7 @@ test('PBT: lab command, recipe & run bounded logs, port/env/digest policies, evi
           createRecipe: fakeCreateRecipe,
           runCommand: async (cmd, args) => {
             ran++;
-            const log = Buffer.from('fail-log\n');
+            const log = Buffer.from(`fail-log-${ran}\n`);
             return { command: [cmd, ...args], exitCode: 0, exitSignal: null, logSha256: sha256Hex(log), log, bounded: true, timedOut: false, cancelled: false, ...(ran === 2 ? patch : {}) };
           },
         }),
@@ -478,13 +743,30 @@ test('PBT: lab command, recipe & run bounded logs, port/env/digest policies, evi
         `${tag} labFail=${label}: throws LAB_COMMAND_FAILED`,
       );
       assert.equal(ran, 2, `${tag} labFail=${label}: stops immediately after failing command #2`);
+      const runSubdirs = await readdir(failOut);
+      assert.equal(runSubdirs.length, 1, `${tag} labFail=${label}: created exactly one run evidence dir`);
+      const partialDir = join(failOut, runSubdirs[0]);
+      const partialRun = JSON.parse(await readFile(join(partialDir, 'run.json'), 'utf8'));
+      assert.equal(partialRun.results.length, 2, `${tag} labFail=${label}: partial run.json persisted before throwing`);
+      assert.equal(await readFile(join(partialDir, 'command-1.log'), 'utf8'), 'fail-log-1\n', `${tag} labFail=${label}: command-1.log persisted`);
+      assert.equal(await readFile(join(partialDir, 'command-2.log'), 'utf8'), 'fail-log-2\n', `${tag} labFail=${label}: command-2.log persisted`);
     }
 
-    // CLI isMain check on invalid mode!
+    // CLI isMain checks: LabError prints error.code, non-LabError prints fixed 'LAB_FAILED' without leaking error.message (kills M4.11)!
     const cliLab = resolve(ROOT, 'scripts/lab/run.mjs');
     const cBadMode = spawnSync(process.execPath, [cliLab, 'not-a-mode'], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
     assert.equal(cBadMode.status, 1, `${tag}: lab CLI invalid mode exits 1`);
     assert.equal(cBadMode.stderr.trim(), 'LAB_UNSUPPORTED', `${tag}: lab CLI prints LAB_UNSUPPORTED`);
+
+    const preloadVersion = `data:text/javascript;base64,${Buffer.from(`Object.defineProperty(process,'version',{value:${JSON.stringify(NODE_VERSION)},configurable:true});`).toString('base64')}`;
+    const cNonLabErr = spawnSync(process.execPath, ['--import', preloadVersion, cliLab, 'foundation'], {
+      cwd: ROOT,
+      env: { PATH: '', HOME: base },
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    assert.equal(cNonLabErr.status, 1, `${tag}: lab CLI non-LabError exits 1`);
+    assert.equal(cNonLabErr.stderr.trim(), 'LAB_FAILED', `${tag}: lab CLI sanitizes non-LabError to fixed LAB_FAILED`);
   });
 });
 
@@ -496,16 +778,21 @@ test('PBT: research/receipts canonicalization, makeLog redaction, admitReceipt v
   const rng = mulberry32(seed);
   const tag = `seed=0x${seed.toString(16)} tag=research-receipts`;
 
-  // 1. canonicalize & parseCanonical strict invariants!
+  // 1. canonicalize & parseCanonical strict invariants (kills M5.1, M5.2, M5.3)!
   assert.equal(canonicalize({ b: 2, a: [1, true, null, 'x'] }), '{"a":[1,true,null,"x"],"b":2}', `${tag}: canonicalize sorts keys with zero whitespace`);
   assert.deepEqual(parseCanonical(Buffer.from('{"a":1,"b":2}', 'utf8')), { a: 1, b: 2 }, `${tag}: parseCanonical accepts canonical UTF-8 Buffer`);
 
-  let deep = 0;
-  for (let i = 0; i < 18; i++) deep = { a: deep };
+  // Exact depth boundary: depth 16 succeeds, depth 17 throws EVIDENCE_SCHEMA (kills M5.1)!
+  let depth16 = 0;
+  for (let i = 0; i < 16; i++) depth16 = { a: depth16 };
+  assert.equal(typeof canonicalize(depth16), 'string', `${tag}: canonicalize accepts exact boundary depth 16`);
+  const depth17 = { a: depth16 };
+
   for (const [label, badVal] of [
-    ['depth-gt-16', deep],
+    ['depth-17', depth17],
     ['neg-zero', -0],
     ['float', 1.5],
+    ['unsafe-int', Number.MAX_SAFE_INTEGER + 1],
     ['nan', Number.NaN],
     ['null-proto', Object.create(null)],
     ['date-instance', new Date(0)],
@@ -517,12 +804,13 @@ test('PBT: research/receipts canonicalization, makeLog redaction, admitReceipt v
     ['non-canonical-space', '{"a": 1}'],
     ['unsorted-keys', '{"b":1,"a":2}'],
     ['invalid-utf8', Buffer.from([0xff, 0xfe])],
+    ['utf8-bom-prefix', Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{"a":1}', 'utf8')])],
     ['over-max-bytes', `"${'a'.repeat(MAX_RECEIPT_BYTES)}"`],
   ]) {
     assert.throws(() => parseCanonical(badIn), /^Error: EVIDENCE_SCHEMA$/, `${tag} parseCanonBad=${label}: throws EVIDENCE_SCHEMA`);
   }
 
-  // 2. makeLog: secret redaction, secret config bounds, UTF-8 codepoint truncation, post-redaction hashing!
+  // 2. makeLog: secret redaction (all patterns + descending length sort), secret config bounds, UTF-8 truncation, post-redaction hashing (kills M5.13, M5.14, M5.15)!
   for (const [label, badSecrets] of [
     ['not-array', 'abc'],
     ['empty-secret', ['']],
@@ -547,6 +835,7 @@ test('PBT: research/receipts canonicalization, makeLog redaction, admitReceipt v
   const rawLogText = [
     `known=${rawSecret}`,
     'Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
+    'Basic dXNlcjpwYXNzMTIz',
     'api_key="mySecretApiKey99"',
     `token=ghp_${'A'.repeat(24)}`,
     `aws=AKIA${'1'.repeat(16)}`,
@@ -557,10 +846,19 @@ test('PBT: research/receipts canonicalization, makeLog redaction, admitReceipt v
   assert.equal(logEntry.redacted, true, `${tag}: makeLog marks redacted=true`);
   assert.equal(logEntry.truncated, false, `${tag}: short log not truncated`);
   assert.equal(logEntry.text.includes(rawSecret), false, `${tag}: explicit secret scrubbed`);
+  assert.equal(logEntry.text.includes('eyJhbGciOiJIUzI1NiJ9'), false, `${tag}: Bearer token scrubbed`);
+  assert.equal(logEntry.text.includes('dXNlcjpwYXNzMTIz'), false, `${tag}: Basic credential scrubbed`);
+  assert.equal(logEntry.text.includes('mySecretApiKey99'), false, `${tag}: api_key=value scrubbed`);
+  assert.equal(logEntry.text.includes('ghp_'), false, `${tag}: GitHub PAT scrubbed`);
+  assert.equal(logEntry.text.includes('AKIA'), false, `${tag}: AWS AKIA scrubbed`);
   assert.equal(logEntry.text.includes('hunter2'), false, `${tag}: URL password scrubbed`);
   assert.equal(logEntry.text.includes('PRIVATE KEY'), false, `${tag}: PEM private key scrubbed`);
   assert.equal(logEntry.sha256, sha256Hex(logEntry.text), `${tag}: makeLog hashes ONLY post-redaction text`);
   assert.notEqual(logEntry.sha256, sha256Hex(rawLogText), `${tag}: makeLog digest differs from pre-redaction text`);
+
+  // Overlapping explicit secrets MUST be sorted longest-first so shorter prefix never leaves trailing suffix unredacted (kills M5.15)!
+  const overlapLog = makeLog(0, 'val short_longer_secret end', { secrets: ['short', 'short_longer_secret'] });
+  assert.equal(overlapLog.text, 'val [REDACTED] end', `${tag}: overlapping secrets redacted longest-first without leaking suffix`);
 
   // Truncation on 4-byte emoji preserves valid UTF-8 and stays <= MAX_LOG_BYTES!
   const bigEmoji = '🔐'.repeat(2100); // 8400 bytes > 8192
@@ -570,7 +868,7 @@ test('PBT: research/receipts canonicalization, makeLog redaction, admitReceipt v
   assert.equal(truncLog.text.isWellFormed(), true, `${tag}: truncated emoji log stays well-formed UTF-8`);
   assert.equal(truncLog.sha256, sha256Hex(truncLog.text), `${tag}: truncated log hashes retained bytes`);
 
-  // 3. Full admitReceipt + signingBytes + cli.mjs main() on self-contained temp git repo!
+  // 3. Full admitReceipt + independent signingBytes oracle + cli.mjs main() on self-contained temp git repo!
   await withTempDir('pbt-receipts-', async base => {
     const repo = join(base, 'repo');
     await mkdir(repo, { recursive: true });
@@ -580,14 +878,16 @@ test('PBT: research/receipts canonicalization, makeLog redaction, admitReceipt v
     await writeTree(repo, {
       'src/app.mjs': srcBytes,
       'test/fix.json': fixBytes,
+      // Mirror inside sub/ so root=join(repo,'sub') fails ONLY the git toplevel check (kills V5.12)!
+      'sub/src/app.mjs': srcBytes,
+      'sub/test/fix.json': fixBytes,
     });
     const commitSha = commitAll(repo, 'initial receipt source');
     const repository = 'https://github.com/example/p2p-offramp';
 
     const signerKey = makeEd25519FromSeedHex(randHex(rng, 32));
     const otherKey = makeEd25519FromSeedHex(randHex(rng, 32));
-    const rsaKey = generateKeyPairSync('rsa', { modulusLength: 2048 });
-    const rsaPem = rsaKey.publicKey.export({ format: 'pem', type: 'spki' });
+    const rsaPem = makeDeterministicRsaSpkiPem();
 
     const validPolicy = {
       format: 'p2p-offramp/research-trust/v1',
@@ -644,21 +944,56 @@ test('PBT: research/receipts canonicalization, makeLog redaction, admitReceipt v
       };
     };
 
+    // Independent domain-separated signing oracle (NEVER calls production signingBytes; kills C1: M5.24, M5.25)!
+    const independentSigningPayload = (rcpt, signerId) =>
+      Buffer.from('p2p-offramp/research-evidence-attestation/v1\n' + canonicalize({
+        ...rcpt,
+        attestation: { algorithm: 'Ed25519', signer: signerId },
+      }));
+
     const signReceiptObj = (rcpt, signerId = 'auditor-1', privKey = signerKey.privateKey) => {
-      const withStub = { ...rcpt, attestation: { algorithm: 'Ed25519', signer: signerId, signature: '0'.repeat(128) } };
-      const sig = cryptoSign(null, signingBytes(withStub), privKey).toString('hex');
+      const payload = independentSigningPayload(rcpt, signerId);
+      const sig = cryptoSign(null, payload, privKey).toString('hex');
       return { ...rcpt, attestation: { algorithm: 'Ed25519', signer: signerId, signature: sig } };
     };
 
     assert.throws(() => signingBytes(makeBaseReceipt()), /^Error: EVIDENCE_SIGNER_REQUIRED$/, `${tag}: signingBytes refuses missing attestation`);
+    const signedPass = signReceiptObj(makeBaseReceipt());
+    assert.equal(
+      signingBytes(signedPass).equals(independentSigningPayload(makeBaseReceipt(), 'auditor-1')),
+      true,
+      `${tag}: signingBytes equals exact domain-separated canonical payload excluding signature`,
+    );
 
     // Signed PASS admitted as TRUSTED_ATTESTATION (never executionVerified or releaseAuthorized)!
-    const signedPass = signReceiptObj(makeBaseReceipt());
     const admittedPass = admitReceipt(canonicalize(signedPass), { root: repo, repository, commit: commitSha, policy: validPolicy });
     assert.deepEqual(
       admittedPass,
       { result: 'PASS', admission: 'TRUSTED_ATTESTATION', signer: 'auditor-1', executionVerified: false, releaseAuthorized: false },
       `${tag}: signed PASS admitted with TRUSTED_ATTESTATION and releaseAuthorized=false`,
+    );
+
+    // Tampering any receipt field after signing MUST fail with EVIDENCE_BAD_SIGNATURE (kills C1)!
+    const tamperedAfterSign = { ...signedPass, fixtureNote: 'Tampered after signing.' };
+    assert.throws(
+      () => admitReceipt(canonicalize(tamperedAfterSign), { root: repo, repository, commit: commitSha, policy: validPolicy }),
+      /^Error: EVIDENCE_BAD_SIGNATURE$/,
+      `${tag}: post-sign field tamper throws EVIDENCE_BAD_SIGNATURE`,
+    );
+
+    // Multi-command PASS where a non-test step has tests: null alongside a passing test command MUST be admitted (kills M5.30)!
+    const multiCmdBase = makeBaseReceipt({
+      commands: [
+        { argv: ['npm', 'run', 'typecheck'], cwd: '.', execution: 'EXECUTED', exitCode: 0, signal: null, tests: null },
+        makeBaseReceipt().commands[0],
+      ],
+      logs: [makeLog(0, 'typecheck ok\n'), makeLog(1, 'tests ok\n')],
+    });
+    const signedMultiPass = signReceiptObj(multiCmdBase);
+    assert.equal(
+      admitReceipt(canonicalize(signedMultiPass), { root: repo, repository, commit: commitSha, policy: validPolicy }).admission,
+      'TRUSTED_ATTESTATION',
+      `${tag}: multi-command PASS with tests:null build step + passing test step is admitted`,
     );
 
     // Unauthenticated FAIL admitted when requireSigner=false, refused when requireSigner=true!
@@ -679,24 +1014,66 @@ test('PBT: research/receipts canonicalization, makeLog redaction, admitReceipt v
       `${tag}: unauthenticated PASS always throws EVIDENCE_SIGNER_REQUIRED`,
     );
 
-    // Schema & semantics refusal matrix -> EVIDENCE_SCHEMA!
+    // Exhaustive shape() rule refusal matrix -> EVIDENCE_SCHEMA (kills all 9 mutants in C3: M5.4..M5.12)!
+    const baseCmd = makeBaseReceipt().commands[0];
+    const baseFix = makeBaseReceipt().fixtures[0];
+    const missingRequiredRcpt = makeBaseReceipt({ result: 'FAIL' });
+    delete missingRequiredRcpt.fixtureNote;
+    assert.throws(
+      () => admitReceipt(canonicalize(missingRequiredRcpt), { root: repo, repository, commit: commitSha }),
+      /^Error: EVIDENCE_SCHEMA$/,
+      `${tag} shapeBad=missing-required: throws EVIDENCE_SCHEMA`,
+    );
+
     for (const [label, patch] of [
-      ['extra-field', { extra: 1 }],
+      ['shape-const', { format: 'p2p-offramp/research-evidence/v2' }],
+      ['shape-enum-result', { result: 'MAYBE' }],
+      ['shape-enum-execution', { commands: [{ ...baseCmd, execution: 'BOGUS' }] }],
+      ['shape-type-string', { fixtureNote: 123 }],
+      ['shape-type-exitCode', { commands: [{ ...baseCmd, exitCode: '0' }] }],
+      ['shape-minLength', { fixtureNote: '' }],
+      ['shape-maxLength', { fixtureNote: 'x'.repeat(4097) }],
+      ['shape-pattern-id', { id: '-bad-id' }],
+      ['shape-pattern-commit', { commit: 'Z'.repeat(40) }],
+      ['shape-lone-surrogate', { fixtureNote: 'bad\uD800surrogate' }],
+      ['shape-minimum-exitCode', { commands: [{ ...baseCmd, exitCode: -1 }] }],
+      ['shape-maximum-exitCode', { commands: [{ ...baseCmd, exitCode: 256 }] }],
+      ['shape-minItems-limitations', { limitations: [] }],
+      ['shape-maxItems-limitations', { limitations: Array.from({ length: 65 }, (_, i) => `lim-${i}`) }],
+      ['shape-additionalProperties', { extra: 1 }],
+    ]) {
+      const badRcpt = makeBaseReceipt({ result: 'FAIL', ...patch });
+      assert.throws(() => admitReceipt(canonicalize(badRcpt), { root: repo, repository, commit: commitSha }), /^Error: EVIDENCE_SCHEMA$/, `${tag} shapeBad=${label}: throws EVIDENCE_SCHEMA`);
+    }
+
+    // Semantics refusal matrix -> EVIDENCE_SCHEMA (kills M5.16..M5.19, M5.28, M5.40)!
+    const overMaxLogBytesText = '€'.repeat(4000); // 4000 code points <= maxLength 8192, but 12000 UTF-8 bytes > MAX_LOG_BYTES (8192)!
+    for (const [label, patch] of [
       ['bad-createdAt-non-iso', { createdAt: '2027-02-30T00:00:00.000Z' }],
       ['non-https-repo', { repository: 'http://github.com/example/repo' }],
+      ['repo-with-username', { repository: 'https://alice@github.com/example/repo' }],
+      ['repo-with-password', { repository: 'https://:secret@github.com/example/repo' }],
       ['repo-with-query', { repository: 'https://github.com/example/repo?x=1' }],
+      ['repo-with-hash', { repository: 'https://github.com/example/repo#frag' }],
       ['repo-non-canonical', { repository: 'https://GITHUB.COM/example/repo' }],
       ['dup-sources', { sources: [{ path: 'src/app.mjs', sha256: sha256Hex(srcBytes) }, { path: 'src/app.mjs', sha256: sha256Hex(srcBytes) }] }],
       ['dotgit-source', { sources: [{ path: '.git/HEAD', sha256: sha256Hex('x') }], fixtures: [] }],
-      ['fixture-not-in-sources', { fixtures: [{ path: 'test/other.json', sha256: sha256Hex('x'), origin: 'o', license: 'MIT', rights: 'r', synthetic: true }] }],
+      ['single-dot-source', { sources: [{ path: 'src/./app.mjs', sha256: sha256Hex(srcBytes) }], fixtures: [] }],
+      ['dup-fixtures', { fixtures: [baseFix, baseFix] }],
+      ['fixture-not-in-sources', { fixtures: [{ ...baseFix, path: 'test/other.json' }] }],
+      ['fixture-sha-mismatch-source', { fixtures: [{ ...baseFix, sha256: '0'.repeat(64) }] }],
       ['dup-tools', { tools: [makeBaseReceipt().tools[0], makeBaseReceipt().tools[0]] }],
       ['dup-buildConfig', { buildConfiguration: [{ name: 'A', value: '1' }, { name: 'A', value: '2' }] }],
-      ['unsafe-cwd', { commands: [{ ...makeBaseReceipt().commands[0], cwd: '../escape' }] }],
+      ['unsafe-cwd-dotdot', { commands: [{ ...baseCmd, cwd: '../escape' }] }],
+      ['unsafe-cwd-single-dot', { commands: [{ ...baseCmd, cwd: 'src/./sub' }] }],
       ['log-count-mismatch', { logs: [makeLog(0, 'a'), makeLog(1, 'b')] }],
+      ['dup-log-commandIndex', { commands: [baseCmd, baseCmd], logs: [makeLog(0, 'a'), makeLog(0, 'b')] }],
+      ['log-commandIndex-oob', { logs: [makeLog(1, 'a')] }],
+      ['log-utf8-over-8192-bytes', { logs: [{ commandIndex: 0, text: overMaxLogBytesText, sha256: sha256Hex(overMaxLogBytesText), redacted: false, truncated: false }] }],
       ['log-sha-mismatch', { logs: [{ ...makeLog(0, 'a'), sha256: '0'.repeat(64) }] }],
     ]) {
       const badRcpt = makeBaseReceipt({ result: 'FAIL', ...patch });
-      assert.throws(() => admitReceipt(canonicalize(badRcpt), { root: repo, repository: badRcpt.repository, commit: commitSha }), /^Error: EVIDENCE_SCHEMA$/, `${tag} schemaBad=${label}: throws EVIDENCE_SCHEMA`);
+      assert.throws(() => admitReceipt(canonicalize(badRcpt), { root: repo, repository: badRcpt.repository, commit: commitSha }), /^Error: EVIDENCE_SCHEMA$/, `${tag} semanticsBad=${label}: throws EVIDENCE_SCHEMA`);
     }
 
     // Result contradiction matrix -> EVIDENCE_RESULT_CONTRADICTION!
@@ -711,51 +1088,156 @@ test('PBT: research/receipts canonicalization, makeLog redaction, admitReceipt v
       ['tests-zero-passed', { tests: { passed: 0, failed: 0, skipped: 0, todo: 0, cancelled: 0 } }],
       ['tests-null', { tests: null }],
     ]) {
-      const base = makeBaseReceipt({ commands: [{ ...makeBaseReceipt().commands[0], ...cmdPatch }] });
-      const badPass = signReceiptObj(base);
+      const baseRcpt = makeBaseReceipt({ commands: [{ ...baseCmd, ...cmdPatch }] });
+      const badPass = signReceiptObj(baseRcpt);
       assert.throws(() => admitReceipt(canonicalize(badPass), { root: repo, repository, commit: commitSha, policy: validPolicy }), /^Error: EVIDENCE_RESULT_CONTRADICTION$/, `${tag} contradiction=${label}: throws EVIDENCE_RESULT_CONTRADICTION`);
     }
 
     // Contextual & explicit secret detection -> EVIDENCE_SECRET; redacted placeholder passes!
     const okRedacted = signReceiptObj(makeBaseReceipt({
       buildConfiguration: [{ name: 'api_key', value: '[REDACTED]' }],
-      commands: [{ ...makeBaseReceipt().commands[0], argv: ['node', '--token', '[REDACTED]', 'src/app.mjs'] }],
+      commands: [{ ...baseCmd, argv: ['node', '--token', '[REDACTED]', 'src/app.mjs'] }],
     }));
     assert.equal(admitReceipt(canonicalize(okRedacted), { root: repo, repository, commit: commitSha, policy: validPolicy }).admission, 'TRUSTED_ATTESTATION', `${tag}: [REDACTED] contextual secret fields allowed`);
 
     for (const [label, patch, secrets] of [
       ['explicit-secret-in-note', { fixtureNote: `contains ${rawSecret}` }, [rawSecret]],
       ['buildConfig-unredacted-secret', { buildConfiguration: [{ name: 'api_key', value: 'plainval' }] }, []],
-      ['argv-flag-unredacted-secret', { commands: [{ ...makeBaseReceipt().commands[0], argv: ['node', '--token', 'plainval'] }] }, []],
-      ['secret-spanning-argv', { commands: [{ ...makeBaseReceipt().commands[0], argv: ['partA', 'partB'] }] }, ['partA partB']],
+      ['argv-flag-unredacted-secret', { commands: [{ ...baseCmd, argv: ['node', '--token', 'plainval'] }] }, []],
+      ['secret-spanning-argv', { commands: [{ ...baseCmd, argv: ['partA', 'partB'] }] }, ['partA partB']],
       ['github-pat-in-note', { fixtureNote: `leaked ghp_${'B'.repeat(24)}` }, []],
     ]) {
       const leaked = makeBaseReceipt({ result: 'FAIL', ...patch });
       assert.throws(() => admitReceipt(canonicalize(leaked), { root: repo, repository, commit: commitSha, secrets }), /^Error: EVIDENCE_SECRET$/, `${tag} secretLeak=${label}: throws EVIDENCE_SECRET`);
     }
 
-    // Source admission refusals -> EVIDENCE_SOURCE_MISMATCH!
-    assert.throws(() => admitReceipt(canonicalize(signedPass), { root: repo, repository: 'https://github.com/other/repo', commit: commitSha, policy: validPolicy }), /^Error: EVIDENCE_SOURCE_MISMATCH$/, `${tag}: repository mismatch refused`);
-    assert.throws(() => admitReceipt(canonicalize(signedPass), { root: repo, repository, commit: '0'.repeat(40), policy: validPolicy }), /^Error: EVIDENCE_SOURCE_MISMATCH$/, `${tag}: commit mismatch refused`);
-    assert.throws(() => admitReceipt(canonicalize(signedPass), { root: join(repo, 'src'), repository, commit: commitSha, policy: validPolicy }), /^Error: EVIDENCE_SOURCE_MISMATCH$/, `${tag}: subdirectory root (not git toplevel) refused`);
+    // Unshadowed sourceAdmission refusals -> EVIDENCE_SOURCE_MISMATCH (kills all 8 mutants in C4: V5.12, V5.13, M5.20..M5.23, M5.32, M5.33)!
+    // 1. Ambient GIT_DIR poisoning MUST be stripped so valid receipt still admits (kills M5.33)!
+    const prevGitDir = process.env.GIT_DIR;
+    process.env.GIT_DIR = join(base, 'not-a-git-dir');
+    try {
+      assert.equal(
+        admitReceipt(canonicalize(signedPass), { root: repo, repository, commit: commitSha, policy: validPolicy }).admission,
+        'TRUSTED_ATTESTATION',
+        `${tag}: sourceAdmission strips ambient GIT_* env vars`,
+      );
+    } finally {
+      if (prevGitDir === undefined) delete process.env.GIT_DIR;
+      else process.env.GIT_DIR = prevGitDir;
+    }
 
+    assert.throws(() => admitReceipt(canonicalize(signedPass), { root: repo, repository: 'https://github.com/other/repo', commit: commitSha, policy: validPolicy }), /^Error: EVIDENCE_SOURCE_MISMATCH$/, `${tag}: repository mismatch refused`);
+
+    // 2. Subdirectory containing IDENTICAL src/app.mjs + test/fix.json fails ONLY git toplevel check (kills V5.12)!
+    assert.throws(() => admitReceipt(canonicalize(signedPass), { root: join(repo, 'sub'), repository, commit: commitSha, policy: validPolicy }), /^Error: EVIDENCE_SOURCE_MISMATCH$/, `${tag}: subdirectory root with identical files refused by git toplevel guard`);
+
+    // 3. Working-tree drift fails readFileSync hash check!
     await writeFile(join(repo, 'src/app.mjs'), 'export const drifted = 2;\n');
     assert.throws(() => admitReceipt(canonicalize(signedPass), { root: repo, repository, commit: commitSha, policy: validPolicy }), /^Error: EVIDENCE_SOURCE_MISMATCH$/, `${tag}: working-tree drift refused`);
+    // 4. Receipt matching drifted working-tree hash but NOT git show commit:path fails ONLY git show check (kills M5.23)!
+    const driftedBytes = Buffer.from('export const drifted = 2;\n');
+    const driftedRcpt = signReceiptObj(makeBaseReceipt({
+      sources: [
+        { path: 'src/app.mjs', sha256: sha256Hex(driftedBytes) },
+        { path: 'test/fix.json', sha256: sha256Hex(fixBytes) },
+      ],
+    }));
+    assert.throws(() => admitReceipt(canonicalize(driftedRcpt), { root: repo, repository, commit: commitSha, policy: validPolicy }), /^Error: EVIDENCE_SOURCE_MISMATCH$/, `${tag}: receipt matching dirty worktree but not git commit blob refused by git show check`);
     await writeFile(join(repo, 'src/app.mjs'), srcBytes);
 
+    // 5. Symlink pointing to a file with IDENTICAL srcBytes fails ONLY realpathSync !== path check (kills V5.13)!
+    const identicalOutside = join(base, 'identical-src.mjs');
+    await writeFile(identicalOutside, srcBytes);
     await rm(join(repo, 'src/app.mjs'));
-    await symlink(join(repo, 'test/fix.json'), join(repo, 'src/app.mjs'));
-    assert.throws(() => admitReceipt(canonicalize(signedPass), { root: repo, repository, commit: commitSha, policy: validPolicy }), /^Error: EVIDENCE_SOURCE_MISMATCH$/, `${tag}: symlinked source file refused`);
+    await symlink(identicalOutside, join(repo, 'src/app.mjs'));
+    assert.throws(() => admitReceipt(canonicalize(signedPass), { root: repo, repository, commit: commitSha, policy: validPolicy }), /^Error: EVIDENCE_SOURCE_MISMATCH$/, `${tag}: symlinked source with identical bytes refused by realpathSync guard`);
     await rm(join(repo, 'src/app.mjs'));
     await writeFile(join(repo, 'src/app.mjs'), srcBytes);
 
-    // Policy & signature refusals!
+    // 6. Unshadowed options.commit !== receipt.commit (M5.32) AND git HEAD !== commit (M5.20) on a 2-commit repo!
+    const twoCommitRepo = join(base, 'two-commit-repo');
+    await mkdir(twoCommitRepo, { recursive: true });
+    initGitRepo(twoCommitRepo);
+    await writeTree(twoCommitRepo, { 'src/app.mjs': srcBytes, 'test/fix.json': fixBytes });
+    const cOld = commitAll(twoCommitRepo, 'commit 1');
+    await writeTree(twoCommitRepo, { 'docs/extra.md': '# extra\n' });
+    const cNew = commitAll(twoCommitRepo, 'commit 2', '2027-01-01T00:01:00Z');
+    const rcptAtOld = signReceiptObj(makeBaseReceipt({ commit: cOld }));
+    // HEAD === cNew === options.commit, files match cNew, ONLY options.commit !== receipt.commit (line 157) rejects!
+    assert.throws(
+      () => admitReceipt(canonicalize(rcptAtOld), { root: twoCommitRepo, repository, commit: cNew, policy: { ...validPolicy, commit: cNew } }),
+      /^Error: EVIDENCE_SOURCE_MISMATCH$/,
+      `${tag}: options.commit matching HEAD but differing from receipt.commit refused (kills M5.32)`,
+    );
+    // options.commit === receipt.commit === cOld (line 157 passes), ONLY git HEAD (cNew) !== cOld (line 166) rejects!
+    assert.throws(
+      () => admitReceipt(canonicalize(rcptAtOld), { root: twoCommitRepo, repository, commit: cOld, policy: { ...validPolicy, commit: cOld } }),
+      /^Error: EVIDENCE_SOURCE_MISMATCH$/,
+      `${tag}: receipt/options commit differing from git HEAD refused (kills M5.20)`,
+    );
+
+    // 7. Committed 120000 symlink replaced on disk with regular file matching target bytes fails ONLY git ls-tree 100644/100755 guard (kills M5.22)!
+    const modeRepo = join(base, 'mode-repo');
+    await mkdir(modeRepo, { recursive: true });
+    initGitRepo(modeRepo);
+    const symTargetStr = 'symlink-target-payload';
+    await mkdir(join(modeRepo, 'src'), { recursive: true });
+    await symlink(symTargetStr, join(modeRepo, 'src/sym.mjs'));
+    const modeCommit = commitAll(modeRepo, 'commit symlink mode 120000');
+    await rm(join(modeRepo, 'src/sym.mjs'));
+    await writeFile(join(modeRepo, 'src/sym.mjs'), symTargetStr); // regular file on disk, exact bytes match git show!
+    const modeRcpt = signReceiptObj(makeBaseReceipt({
+      commit: modeCommit,
+      sources: [{ path: 'src/sym.mjs', sha256: sha256Hex(symTargetStr) }],
+      fixtures: [],
+    }));
+    assert.throws(
+      () => admitReceipt(canonicalize(modeRcpt), { root: modeRepo, repository, commit: modeCommit, policy: { ...validPolicy, commit: modeCommit } }),
+      /^Error: EVIDENCE_SOURCE_MISMATCH$/,
+      `${tag}: committed 120000 symlink replaced by matching regular file refused by ls-tree blob-mode guard (kills M5.22)`,
+    );
+
+    // 8. Total source bytes > 64 MiB across 9 files each < 8 MiB fails ONLY source size cap (kills M5.21)!
+    const capRepo = join(base, 'cap-repo');
+    await mkdir(capRepo, { recursive: true });
+    initGitRepo(capRepo);
+    const chunk75 = Buffer.alloc(7_864_320, 0x30); // 7.5 MiB < 8 MiB MAX_SOURCE_BYTES; 9 * 7.5 MiB = 67.5 MiB > 64 MiB!
+    const chunkSha = sha256Hex(chunk75);
+    const capSources = [];
+    for (let i = 0; i < 9; i++) {
+      const rel = `src/f${i}.bin`;
+      await mkdir(dirname(join(capRepo, rel)), { recursive: true });
+      await writeFile(join(capRepo, rel), chunk75);
+      capSources.push({ path: rel, sha256: chunkSha });
+    }
+    const capCommit = commitAll(capRepo, '9 x 7.5MiB files');
+    const capRcpt = signReceiptObj(makeBaseReceipt({ commit: capCommit, sources: capSources, fixtures: [] }));
+    assert.throws(
+      () => admitReceipt(canonicalize(capRcpt), { root: capRepo, repository, commit: capCommit, policy: { ...validPolicy, commit: capCommit } }),
+      /^Error: EVIDENCE_SOURCE_MISMATCH$/,
+      `${tag}: aggregate >64MiB committed sources refused by size cap guard (kills M5.21)`,
+    );
+
+    // Policy & signature refusals (kills M5.34, M5.35)!
+    const sixtyFourSigners = [
+      { id: 'auditor-1', publicKeyPem: signerKey.publicKeyPem },
+      ...Array.from({ length: 63 }, (_, i) => ({ id: `extra-signer-${i}`, publicKeyPem: otherKey.publicKeyPem })),
+    ];
+    assert.equal(
+      admitReceipt(canonicalize(signedPass), { root: repo, repository, commit: commitSha, policy: { ...validPolicy, trustedSigners: sixtyFourSigners } }).admission,
+      'TRUSTED_ATTESTATION',
+      `${tag}: policy with exactly 64 trustedSigners accepted`,
+    );
+    const sixtyFiveSigners = [...sixtyFourSigners, { id: 'extra-signer-63', publicKeyPem: otherKey.publicKeyPem }];
+
     for (const [label, badPol] of [
       ['bad-format', { ...validPolicy, format: 'other' }],
       ['wrong-repo', { ...validPolicy, repository: 'https://github.com/other/repo' }],
       ['wrong-commit', { ...validPolicy, commit: '0'.repeat(40) }],
       ['non-bool-require', { ...validPolicy, requireSigner: 'yes' }],
       ['extra-key', { ...validPolicy, extra: 1 }],
+      ['too-many-signers-65', { ...validPolicy, trustedSigners: sixtyFiveSigners }],
+      ['bad-signer-id-regex', { ...validPolicy, trustedSigners: [{ id: '-bad-signer', publicKeyPem: signerKey.publicKeyPem }] }],
       ['dup-signer-id', { ...validPolicy, trustedSigners: [validPolicy.trustedSigners[0], validPolicy.trustedSigners[0]] }],
       ['rsa-not-ed25519', { ...validPolicy, trustedSigners: [{ id: 'rsa-1', publicKeyPem: rsaPem }] }],
     ]) {
@@ -768,14 +1250,20 @@ test('PBT: research/receipts canonicalization, makeLog redaction, admitReceipt v
     const badSigRcpt = { ...signedPass, attestation: { ...signedPass.attestation, signature: 'a'.repeat(128) } };
     assert.throws(() => admitReceipt(canonicalize(badSigRcpt), { root: repo, repository, commit: commitSha, policy: validPolicy }), /^Error: EVIDENCE_BAD_SIGNATURE$/, `${tag}: bad signature throws EVIDENCE_BAD_SIGNATURE`);
 
-    // 4. scripts/research/receipts/cli.mjs (`main` + spawned CLI)!
+    // 4. scripts/research/receipts/cli.mjs (`main` + spawned CLI, unshadowed guards killing H4: V5.14, V5.15, V5.16, M6.2..M6.7)!
     const rcptFile = join(base, 'receipt.json');
     const polFile = join(base, 'policy.json');
+    const prettyPolFile = join(base, 'policy-noncanonical.json');
     await writeFile(rcptFile, canonicalize(signedPass));
     await writeFile(polFile, canonicalize(validPolicy));
+    await writeFile(prettyPolFile, JSON.stringify(validPolicy, null, 2) + '\n');
 
-    const prevSecretEnv = process.env.PBT_RECEIPT_SECRET;
+    const prevSecretA = process.env.PBT_RECEIPT_SECRET;
+    const prevSecretB = process.env.PBT_RECEIPT_SECRET_B;
+    const prevBadName = process.env['bad-name'];
     process.env.PBT_RECEIPT_SECRET = 'unusedSecretToken99';
+    process.env.PBT_RECEIPT_SECRET_B = 'Synthetic fixture only.';
+    process.env['bad-name'] = 'presentButInvalidEnvName';
     try {
       const cliOk = captureProcessStreams(() => receiptCliMain([
         'verify', '--receipt', rcptFile, '--root', repo, '--repository', repository, '--commit', commitSha, '--policy', polFile, '--secret-env', 'PBT_RECEIPT_SECRET',
@@ -783,31 +1271,38 @@ test('PBT: research/receipts canonicalization, makeLog redaction, admitReceipt v
       assert.equal(cliOk.ret, 0, `${tag}: receipt CLI main returns 0 on valid signed receipt`);
       assert.equal(JSON.parse(cliOk.stdout).admission, 'TRUSTED_ATTESTATION', `${tag}: receipt CLI prints TRUSTED_ATTESTATION`);
 
-      // Secret present in receipt detected via --secret-env!
-      process.env.PBT_RECEIPT_SECRET = 'Synthetic fixture only.';
-      const cliLeak = captureProcessStreams(() => receiptCliMain([
-        'verify', '--receipt', rcptFile, '--root', repo, '--repository', repository, '--commit', commitSha, '--policy', polFile, '--secret-env', 'PBT_RECEIPT_SECRET',
+      // Comma-separated --secret-env loads second env var and catches secret in receipt (kills M6.2)!
+      const cliCommaLeak = captureProcessStreams(() => receiptCliMain([
+        'verify', '--receipt', rcptFile, '--root', repo, '--repository', repository, '--commit', commitSha, '--policy', polFile, '--secret-env', 'PBT_RECEIPT_SECRET,PBT_RECEIPT_SECRET_B',
       ]));
-      assert.equal(cliLeak.ret, 1, `${tag}: receipt CLI refuses secret loaded via --secret-env`);
-      assert.equal(cliLeak.stderr.trim(), 'EVIDENCE_SECRET', `${tag}: receipt CLI prints fixed EVIDENCE_SECRET without leaking value`);
-    } finally {
-      if (prevSecretEnv === undefined) delete process.env.PBT_RECEIPT_SECRET;
-      else process.env.PBT_RECEIPT_SECRET = prevSecretEnv;
-    }
+      assert.equal(cliCommaLeak.ret, 1, `${tag}: receipt CLI comma-splits --secret-env and refuses leaked second secret`);
+      assert.equal(cliCommaLeak.stderr.trim(), 'EVIDENCE_SECRET', `${tag}: receipt CLI prints fixed EVIDENCE_SECRET without leaking value`);
 
-    for (const [label, argv, expectedErr] of [
-      ['bad-subcommand', ['check', '--receipt', rcptFile], 'EVIDENCE_ARGUMENTS'],
-      ['unknown-flag', ['verify', '--bogus', '1'], 'EVIDENCE_ARGUMENTS'],
-      ['repeated-flag', ['verify', '--receipt', rcptFile, '--receipt', rcptFile], 'EVIDENCE_ARGUMENTS'],
-      ['flag-as-value', ['verify', '--receipt', '--root', repo], 'EVIDENCE_ARGUMENTS'],
-      ['missing-required', ['verify', '--receipt', rcptFile, '--root', repo], 'EVIDENCE_ARGUMENTS'],
-      ['bad-secret-env-name', ['verify', '--receipt', rcptFile, '--root', repo, '--repository', repository, '--commit', commitSha, '--secret-env', 'bad-name'], 'EVIDENCE_SECRET_CONFIGURATION'],
-      ['unset-secret-env', ['verify', '--receipt', rcptFile, '--root', repo, '--repository', repository, '--commit', commitSha, '--secret-env', 'UNSET_PBT_SECRET_XYZ'], 'EVIDENCE_SECRET_CONFIGURATION'],
-      ['dir-as-receipt', ['verify', '--receipt', repo, '--root', repo, '--repository', repository, '--commit', commitSha], 'EVIDENCE_SCHEMA'],
-    ]) {
-      const r = captureProcessStreams(() => receiptCliMain(argv));
-      assert.equal(r.ret, 1, `${tag} cliBad=${label}: returns 1`);
-      assert.equal(r.stderr.trim(), expectedErr, `${tag} cliBad=${label}: stderr equals ${expectedErr}`);
+      // Unshadowed CLI refusal matrix: ALL 4 required flags are valid & present so each guard is isolated!
+      for (const [label, argv, expectedErr] of [
+        ['bad-subcommand', ['check', '--receipt', rcptFile, '--root', repo, '--repository', repository, '--commit', commitSha, '--policy', polFile], 'EVIDENCE_ARGUMENTS'],
+        ['unknown-flag', ['verify', '--receipt', rcptFile, '--root', repo, '--repository', repository, '--commit', commitSha, '--bogus', '1'], 'EVIDENCE_ARGUMENTS'],
+        ['repeated-flag', ['verify', '--receipt', rcptFile, '--receipt', rcptFile, '--root', repo, '--repository', repository, '--commit', commitSha], 'EVIDENCE_ARGUMENTS'],
+        ['flag-as-value', ['verify', '--receipt', rcptFile, '--root', repo, '--repository', repository, '--commit', commitSha, '--policy', '--weird'], 'EVIDENCE_ARGUMENTS'],
+        ['dangling-flag-no-value', ['verify', '--receipt', rcptFile, '--root', repo, '--repository', repository, '--commit', commitSha, '--policy'], 'EVIDENCE_ARGUMENTS'],
+        ['missing-required', ['verify', '--receipt', rcptFile, '--root', repo], 'EVIDENCE_ARGUMENTS'],
+        ['bad-secret-env-name-set', ['verify', '--receipt', rcptFile, '--root', repo, '--repository', repository, '--commit', commitSha, '--secret-env', 'bad-name'], 'EVIDENCE_SECRET_CONFIGURATION'],
+        ['unset-secret-env', ['verify', '--receipt', rcptFile, '--root', repo, '--repository', repository, '--commit', commitSha, '--secret-env', 'UNSET_PBT_SECRET_XYZ'], 'EVIDENCE_SECRET_CONFIGURATION'],
+        ['non-canonical-policy', ['verify', '--receipt', rcptFile, '--root', repo, '--repository', repository, '--commit', commitSha, '--policy', prettyPolFile], 'EVIDENCE_SCHEMA'],
+        ['dir-as-receipt', ['verify', '--receipt', repo, '--root', repo, '--repository', repository, '--commit', commitSha], 'EVIDENCE_SCHEMA'],
+        ['enoent-sanitized-as-input', ['verify', '--receipt', join(base, 'missing-rcpt.json'), '--root', repo, '--repository', repository, '--commit', commitSha], 'EVIDENCE_INPUT'],
+      ]) {
+        const r = captureProcessStreams(() => receiptCliMain(argv));
+        assert.equal(r.ret, 1, `${tag} cliBad=${label}: returns 1`);
+        assert.equal(r.stderr.trim(), expectedErr, `${tag} cliBad=${label}: stderr equals ${expectedErr}`);
+      }
+    } finally {
+      if (prevSecretA === undefined) delete process.env.PBT_RECEIPT_SECRET;
+      else process.env.PBT_RECEIPT_SECRET = prevSecretA;
+      if (prevSecretB === undefined) delete process.env.PBT_RECEIPT_SECRET_B;
+      else process.env.PBT_RECEIPT_SECRET_B = prevSecretB;
+      if (prevBadName === undefined) delete process.env['bad-name'];
+      else process.env['bad-name'] = prevBadName;
     }
 
     const spawnedCli = spawnSync(process.execPath, [resolve(ROOT, 'scripts/research/receipts/cli.mjs'), 'verify', '--receipt', rcptFile, '--root', repo, '--repository', repository, '--commit', commitSha, '--policy', polFile], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
@@ -848,14 +1343,17 @@ test('PBT: agent/check-output.mjs checkBytes encodings/credentials, checkIndex p
     assert.throws(() => checkBytes(buf, secrets), /^Error: AGENT_OUTPUT_REFUSED$/, `${tag} checkBytesBad=${label}: throws AGENT_OUTPUT_REFUSED`);
   }
 
-  // 2. checkIndex on self-contained temp git repo!
+  // 2. checkIndex on self-contained temp git repo (kills H6: M7.1, M7.4, M7.5, M7.8, M7.10)!
   await withTempDir('pbt-agent-gate-', async base => {
     const repo = join(base, 'repo');
     await mkdir(repo, { recursive: true });
     initGitRepo(repo);
+    const fillerLines = Array.from({ length: 28 }, (_, i) => `filler-${i}`).join('\n');
     await writeTree(repo, {
       'src/existing.txt': `line1\n${secretVal}\nline3\n`,
+      'src/far-secret.txt': `${secretVal}\n${fillerLines}\ntail-v1\n`,
       'src/keep.txt': 'ok\n',
+      'package.json': '{"name":"fixture"}\n',
     });
     commitAll(repo, 'base');
 
@@ -870,15 +1368,23 @@ test('PBT: agent/check-output.mjs checkBytes encodings/credentials, checkIndex p
     gitRun(repo, ['reset', '--hard', 'HEAD']);
     await rm(join(repo, 'src/added.sh'), { force: true });
 
-    // Protected path matrix -> AGENT_OUTPUT_REFUSED!
+    // Deleting a protected file (status D) MUST still be refused (kills M7.5)!
+    await rm(join(repo, 'package.json'));
+    gitRun(repo, ['add', 'package.json']);
+    assert.throws(() => checkIndex(repo), /^Error: AGENT_OUTPUT_REFUSED$/, `${tag}: deleting protected package.json refused`);
+    gitRun(repo, ['reset', '--hard', 'HEAD']);
+
+    // Protected path matrix including mixed-case variants for /i flag (kills M7.1)!
     for (const protPath of [
       '.github/workflows/x.yml',
       '.husky/pre-commit',
       '.env',
       '.env.local',
       'certs/test.pem',
+      'Certs/Test.PEM',
       'certs/test.key',
       'package.json',
+      'PACKAGE.JSON',
       'package-lock.json',
       'npm-shrinkwrap.json',
       'pnpm-lock.yaml',
@@ -889,13 +1395,40 @@ test('PBT: agent/check-output.mjs checkBytes encodings/credentials, checkIndex p
       '.gitmodules',
       'Cargo.lock',
       'scripts/agent/evil.mjs',
+      'SCRIPTS/AGENT/evil.mjs',
     ]) {
-      await writeTree(repo, { [protPath]: 'harmless\n' });
+      await writeTree(repo, { [protPath]: 'harmless-update\n' });
       gitRun(repo, ['add', '-f', protPath]);
       assert.throws(() => checkIndex(repo), /^Error: AGENT_OUTPUT_REFUSED$/, `${tag} protPath=${protPath}: throws AGENT_OUTPUT_REFUSED`);
       gitRun(repo, ['reset', '--hard', 'HEAD']);
-      await rm(join(repo, protPath), { force: true });
+      if (protPath !== 'package.json') await rm(join(repo, protPath), { force: true });
     }
+
+    // Control characters in staged path refused by /[\x00-\x1f\x7f]/ guard (kills M7.4)!
+    for (const [label, ctrlPath] of [
+      ['tab-char', 'src/bad\tname.txt'],
+      ['del-char', 'src/bad\x7fname.txt'],
+    ]) {
+      await writeFile(join(repo, ctrlPath), 'clean\n');
+      gitRun(repo, ['add', ctrlPath]);
+      assert.throws(() => checkIndex(repo), /^Error: AGENT_OUTPUT_REFUSED$/, `${tag} ctrlPath=${label}: throws AGENT_OUTPUT_REFUSED`);
+      gitRun(repo, ['reset', '--hard', 'HEAD']);
+      await rm(join(repo, ctrlPath), { force: true });
+    }
+
+    // Per-blob checkBytes scan unshadowed by diff patch scan (kills M7.8)!
+    // (a) Binary NUL byte: git diff --cached --binary emits ASCII base85 (no NUL in patch), ONLY per-blob checkBytes catches NUL!
+    await writeFile(join(repo, 'src/bin-nul.dat'), Buffer.from([0x61, 0x00, 0x62]));
+    gitRun(repo, ['add', 'src/bin-nul.dat']);
+    assert.throws(() => checkIndex(repo), /^Error: AGENT_OUTPUT_REFUSED$/, `${tag}: staged binary NUL blob caught by per-blob checkBytes`);
+    gitRun(repo, ['reset', '--hard', 'HEAD']);
+    await rm(join(repo, 'src/bin-nul.dat'), { force: true });
+
+    // (b) Secret 29 lines outside the 3-line diff context: patch has NO secret, ONLY per-blob checkBytes catches it!
+    await writeFile(join(repo, 'src/far-secret.txt'), `${secretVal}\n${fillerLines}\ntail-v2\n`);
+    gitRun(repo, ['add', 'src/far-secret.txt']);
+    assert.throws(() => checkIndex(repo, [secretVal]), /^Error: AGENT_OUTPUT_REFUSED$/, `${tag}: secret outside diff context caught by per-blob checkBytes`);
+    gitRun(repo, ['reset', '--hard', 'HEAD']);
 
     // Staged symlink (mode 120000) -> AGENT_OUTPUT_REFUSED!
     await symlink('keep.txt', join(repo, 'src/sym.txt'));
@@ -920,7 +1453,7 @@ test('PBT: agent/check-output.mjs checkBytes encodings/credentials, checkIndex p
     await rm(join(repo, 'src/big1.txt'), { force: true });
     await rm(join(repo, 'src/big2.txt'), { force: true });
 
-    // CLI isMain checks!
+    // CLI isMain checks (including extra arg count refusal killing M7.10)!
     const cliAgent = resolve(ROOT, 'scripts/agent/check-output.mjs');
     await writeFile(join(repo, 'src/clean.txt'), 'hello-agent\n');
     gitRun(repo, ['add', 'src/clean.txt']);
@@ -937,9 +1470,11 @@ test('PBT: agent/check-output.mjs checkBytes encodings/credentials, checkIndex p
     assert.equal(cSecretFail.status, 1, `${tag}: agent CLI exits 1 when AGENT_OUTPUT_SECRET matches staged file`);
     assert.equal(cSecretFail.stderr, 'AGENT_OUTPUT_REFUSED\n', `${tag}: agent CLI stderr never leaks secret or path`);
 
-    const cBadArgs = spawnSync(process.execPath, [cliAgent], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
-    assert.equal(cBadArgs.status, 1, `${tag}: agent CLI exits 1 on missing repo arg`);
-    assert.equal(cBadArgs.stderr, 'AGENT_OUTPUT_REFUSED\n', `${tag}: agent CLI bad args prints AGENT_OUTPUT_REFUSED`);
+    for (const [label, extraArgs] of [['missing-arg', []], ['extra-arg', [repo, 'unexpected']]]) {
+      const cBadArgs = spawnSync(process.execPath, [cliAgent, ...extraArgs], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
+      assert.equal(cBadArgs.status, 1, `${tag} cliArgs=${label}: agent CLI exits 1`);
+      assert.equal(cBadArgs.stderr, 'AGENT_OUTPUT_REFUSED\n', `${tag} cliArgs=${label}: agent CLI prints AGENT_OUTPUT_REFUSED`);
+    }
   });
 });
 
@@ -948,20 +1483,23 @@ test('PBT: agent/check-output.mjs checkBytes encodings/credentials, checkIndex p
 // ============================================================================
 test('PBT: check-npm-registry-signatures.mjs real evidence pass and isolated tamper-control refusals', async () => {
   const seed = 0x10850001;
+  const rng = mulberry32(seed);
   const tag = `seed=0x${seed.toString(16)} tag=npm-registry-signatures`;
   const scriptPath = resolve(ROOT, 'scripts/check-npm-registry-signatures.mjs');
+  const keysRel = 'docs/evidence/npm-registry-keys-20261026.json';
+  const metaRel = 'docs/evidence/npm-signed-package-metadata-20261026.json';
 
-  // 1. Live retained evidence passes and reports exact digests & verified tamper controls!
+  // 1. Live retained evidence passes and reports exact digests & verified tamper controls (kills M8.9)!
   const liveRun = spawnSync(process.execPath, [scriptPath], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
   assert.equal(liveRun.status, 0, `${tag}: live check-npm-registry-signatures exits 0: ${liveRun.stderr}`);
   const liveJson = JSON.parse(liveRun.stdout);
   assert.equal(liveJson.observedDate, '2026-10-26', `${tag}: observedDate exact`);
+  assert.equal(liveJson.keyEvidenceSha256, sha256Hex(await readFile(resolve(ROOT, keysRel))), `${tag}: keyEvidenceSha256 matches exact file digest`);
+  assert.equal(liveJson.signedMetadataSha256, sha256Hex(await readFile(resolve(ROOT, metaRel))), `${tag}: signedMetadataSha256 matches exact file digest`);
   assert.equal(liveJson.results.length, 2, `${tag}: verifies both @noble packages`);
   assert.equal(liveJson.results.every(r => r.registrySignatureVerified && r.tamperedMessageRejected && r.tamperedSignatureRejected && r.wrongKeyRejected), true, `${tag}: all signatures and tamper controls verified`);
 
-  // 2. Isolated fixture directory testing every single refusal branch!
-  const keysRel = 'docs/evidence/npm-registry-keys-20261026.json';
-  const metaRel = 'docs/evidence/npm-signed-package-metadata-20261026.json';
+  // 2. Isolated fixture directory testing every single refusal branch (kills H7: M8.1..M8.8)!
   const origKeys = JSON.parse(await readFile(resolve(ROOT, keysRel), 'utf8'));
   const origMeta = JSON.parse(await readFile(resolve(ROOT, metaRel), 'utf8'));
   const origLock = JSON.parse(await readFile(resolve(ROOT, 'package-lock.json'), 'utf8'));
@@ -971,6 +1509,7 @@ test('PBT: check-npm-registry-signatures.mjs real evidence pass and isolated tam
       'node_modules/@noble/curves': origLock.packages['node_modules/@noble/curves'],
     },
   };
+  const p384SpkiBase64 = makeDeterministicP384SpkiBase64(randHex(rng, 48));
 
   await withTempDir('pbt-npm-sig-', async base => {
     const writeFixture = async (keysObj, metaObj, lockObj) => {
@@ -989,16 +1528,23 @@ test('PBT: check-npm-registry-signatures.mjs real evidence pass and isolated tam
     const activeIdx = origKeys.keys.findIndex(k => k.keyid === activeKeyId);
 
     for (const [label, mutator, expectedMsg] of [
+      ['bad-keytype', (k) => { k.keys[activeIdx].keytype = 'ssh-ed25519'; }, 'Unsupported recorded key scheme'],
       ['bad-scheme', (k) => { k.keys[activeIdx].scheme = 'ed25519'; }, 'Unsupported recorded key scheme'],
+      ['non-string-expiry-parseable-array', (k) => { k.keys[activeIdx].expires = ['2027-01-01T00:00:00Z']; }, 'Invalid recorded key expiry'],
       ['invalid-expiry', (k) => { k.keys[activeIdx].expires = 'not-a-date'; }, 'Invalid recorded key expiry'],
+      ['expired-at-exact-observation-date', (k) => { k.keys[activeIdx].expires = '2026-10-26T00:00:00Z'; }, 'Recorded key expired at observation date'],
       ['expired-key', (k) => { k.keys[activeIdx].expires = '2026-10-25T00:00:00Z'; }, 'Recorded key expired at observation date'],
+      ['wrong-curve-p384', (k) => { k.keys[activeIdx].key = p384SpkiBase64; }, 'Unexpected registry curve'],
       ['keyid-mismatch', (k) => { k.keys[activeIdx].keyid = 'SHA256:wrong'; }, 'No authoritative recorded key'],
       ['keyid-mismatch-bound', (k, m) => { k.keys[activeIdx].keyid = 'SHA256:wrong'; m[0].signatures[0].keyid = 'SHA256:wrong'; }, 'Registry key ID mismatch'],
       ['missing-provider', (_k, m) => { m.pop(); }, 'Missing provider evidence'],
+      ['unexpected-package-name', (_k, m) => { m[0].name = '@noble/unexpected'; }, 'Unexpected evidence package'],
       ['wrong-version', (_k, m) => { m[0].version = '2.4.1'; }, 'Unexpected evidence package'],
       ['dup-package', (_k, m) => { m[1] = structuredClone(m[0]); }, 'Duplicate evidence package'],
+      ['lock-version-drift', (_k, _m, l) => { l.packages['node_modules/@noble/hashes'].version = '2.4.1'; }, 'Lock differs from signed package'],
       ['lock-integrity-drift', (_k, _m, l) => { l.packages['node_modules/@noble/hashes'].integrity = 'sha512-tampered'; }, 'Lock differs from signed package'],
       ['empty-signatures', (_k, m) => { m[0].signatures = []; }, 'Unexpected signature set'],
+      ['multiple-signatures', (_k, m) => { m[0].signatures = [m[0].signatures[0], m[0].signatures[0]]; }, 'Unexpected signature set'],
       ['bad-signature-bytes', (_k, m) => {
         const b = Buffer.from(m[0].signatures[0].sig, 'base64');
         b[b.length - 1] ^= 0xff;
@@ -1070,8 +1616,10 @@ test('PBT: acceptance-report.mjs scope-only pending/failed decisions, strict JSO
   await withTempDir('pbt-acc-rep-', async base => {
     const candPath = join(base, 'candidate.json');
     const recPath = join(base, 'records.json');
-    await writeFile(candPath, JSON.stringify(validCandidate));
-    await writeFile(recPath, JSON.stringify([makeRecord('passed', 'pass')]));
+    const validCandJson = JSON.stringify(validCandidate);
+    const validRecJson = JSON.stringify([makeRecord('passed', 'pass')]);
+    await writeFile(candPath, validCandJson);
+    await writeFile(recPath, validRecJson);
 
     // 1. Valid candidate + passing record MUST stay pending (exitCode 1, never passed/promoted without trusted library verifyReview)!
     const pendingRes = await acceptanceReport(candPath, recPath);
@@ -1082,6 +1630,19 @@ test('PBT: acceptance-report.mjs scope-only pending/failed decisions, strict JSO
     assert.equal(pendingRes.report.value.releaseEnabled, false, `${tag}: releaseEnabled=false`);
     assert.equal(pendingRes.report.value.promotionAllowed, false, `${tag}: promotionAllowed=false`);
 
+    // Escaped quotes followed by >16 '[' chars inside a JSON string MUST NOT trip checkJsonStructure depth limit (INVALID_INPUT from schema, NOT LIMIT_EXCEEDED; kills M9.1)!
+    const escapedCandPath = join(base, 'candidate-escaped.json');
+    const escapedCandidate = {
+      ...validCandidate,
+      contributors: { designers: ['alice"escaped"' + '['.repeat(20)], implementers: ['bob'] },
+    };
+    await writeFile(escapedCandPath, JSON.stringify(escapedCandidate));
+    assert.deepEqual(
+      await acceptanceReport(escapedCandPath, recPath),
+      { report: { ok: false, error: { code: 'INVALID_INPUT' } }, exitCode: 2 },
+      `${tag}: escaped quotes + 20 brackets inside string pass structure check (schema INVALID_INPUT, not LIMIT_EXCEEDED)`,
+    );
+
     // Failing record -> decision='failed', exitCode 1!
     const failRecPath = join(base, 'records-fail.json');
     await writeFile(failRecPath, JSON.stringify([makeRecord('failed', 'fail')]));
@@ -1089,18 +1650,31 @@ test('PBT: acceptance-report.mjs scope-only pending/failed decisions, strict JSO
     assert.equal(failedRes.exitCode, 1, `${tag}: failed record returns exitCode 1`);
     assert.equal(failedRes.report.value.decision, 'failed', `${tag}: failed record produces decision=failed`);
 
-    // 2. JSON structure, duplicate keys, nesting depth > 16, >4 MiB limit, symlink, dir, invalid UTF-8!
-    const dupKeyPath = join(base, 'dup.json');
-    await writeFile(dupKeyPath, '{"a":1,"a":2}');
-    assert.deepEqual(await acceptanceReport(dupKeyPath, recPath), { report: { ok: false, error: { code: 'INVALID_INPUT' } }, exitCode: 2 }, `${tag}: duplicate JSON key refused with INVALID_INPUT`);
+    // 2. Unshadowed duplicate keys in OTHERWISE 100% VALID candidate & records JSON (kills C2: M9.2 & H8: M9.8)!
+    const dupValidCandPath = join(base, 'dup-valid-cand.json');
+    await writeFile(dupValidCandPath, '{"format":"p2p-offramp/acceptance-candidate/v1",' + validCandJson.slice(1));
+    assert.deepEqual(await acceptanceReport(dupValidCandPath, recPath), { report: { ok: false, error: { code: 'INVALID_INPUT' } }, exitCode: 2 }, `${tag}: literal duplicate key in valid candidate refused with INVALID_INPUT`);
 
-    const escDupPath = join(base, 'esc-dup.json');
-    await writeFile(escDupPath, '{"\\u0061":1,"a":2}');
-    assert.deepEqual(await acceptanceReport(escDupPath, recPath), { report: { ok: false, error: { code: 'INVALID_INPUT' } }, exitCode: 2 }, `${tag}: unicode-escaped duplicate key refused with INVALID_INPUT`);
+    const escDupValidCandPath = join(base, 'esc-dup-valid-cand.json');
+    await writeFile(escDupValidCandPath, '{"\\u0066ormat":"p2p-offramp/acceptance-candidate/v1",' + validCandJson.slice(1));
+    assert.deepEqual(await acceptanceReport(escDupValidCandPath, recPath), { report: { ok: false, error: { code: 'INVALID_INPUT' } }, exitCode: 2 }, `${tag}: unicode-escaped duplicate key in valid candidate refused with INVALID_INPUT`);
+
+    const dupValidRecPath = join(base, 'dup-valid-rec.json');
+    await writeFile(dupValidRecPath, '[{"id":"REC-1",' + validRecJson.slice(2));
+    assert.deepEqual(await acceptanceReport(candPath, dupValidRecPath), { report: { ok: false, error: { code: 'INVALID_INPUT' } }, exitCode: 2 }, `${tag}: duplicate key in valid recordsPath refused via jsonFile`);
+
+    // Unshadowed fatal UTF-8: invalid 0xff byte inside a depth-17 JSON fails fatal TextDecoder with INVALID_INPUT before checkJsonStructure would return LIMIT_EXCEEDED (kills M9.11)!
+    const badUtf8Depth17Path = join(base, 'bad-utf8-depth17.json');
+    await writeFile(
+      badUtf8Depth17Path,
+      Buffer.concat([Buffer.from('['.repeat(17) + '"', 'utf8'), Buffer.from([0xff]), Buffer.from('"' + ']'.repeat(17), 'utf8')]),
+    );
+    assert.deepEqual(await acceptanceReport(badUtf8Depth17Path, recPath), { report: { ok: false, error: { code: 'INVALID_INPUT' } }, exitCode: 2 }, `${tag}: invalid UTF-8 fails fatal TextDecoder with INVALID_INPUT before depth-17 LIMIT_EXCEEDED`);
 
     const deep17Path = join(base, 'deep17.json');
     await writeFile(deep17Path, '['.repeat(17) + ']'.repeat(17));
-    assert.deepEqual(await acceptanceReport(deep17Path, recPath), { report: { ok: false, error: { code: 'LIMIT_EXCEEDED' } }, exitCode: 2 }, `${tag}: depth 17 JSON refused with LIMIT_EXCEEDED`);
+    assert.deepEqual(await acceptanceReport(deep17Path, recPath), { report: { ok: false, error: { code: 'LIMIT_EXCEEDED' } }, exitCode: 2 }, `${tag}: depth 17 candidate refused with LIMIT_EXCEEDED`);
+    assert.deepEqual(await acceptanceReport(candPath, deep17Path), { report: { ok: false, error: { code: 'LIMIT_EXCEEDED' } }, exitCode: 2 }, `${tag}: depth 17 recordsPath refused via jsonFile with LIMIT_EXCEEDED`);
 
     const deep16Path = join(base, 'deep16.json');
     await writeFile(deep16Path, '['.repeat(16) + ']'.repeat(16));
@@ -1111,20 +1685,21 @@ test('PBT: acceptance-report.mjs scope-only pending/failed decisions, strict JSO
     await truncate(over4mPath, 4 * 1024 * 1024 + 1);
     assert.deepEqual(await acceptanceReport(over4mPath, recPath), { report: { ok: false, error: { code: 'LIMIT_EXCEEDED' } }, exitCode: 2 }, `${tag}: >4MiB input refused with LIMIT_EXCEEDED`);
 
-    const symPath = join(base, 'sym.json');
-    await symlink(candPath, symPath);
-    assert.deepEqual(await acceptanceReport(symPath, recPath), { report: { ok: false, error: { code: 'INVALID_INPUT' } }, exitCode: 2 }, `${tag}: symlinked input refused with INVALID_INPUT`);
+    const symCandPath = join(base, 'sym-cand.json');
+    const symRecPath = join(base, 'sym-rec.json');
+    await symlink(candPath, symCandPath);
+    await symlink(recPath, symRecPath);
+    assert.deepEqual(await acceptanceReport(symCandPath, recPath), { report: { ok: false, error: { code: 'INVALID_INPUT' } }, exitCode: 2 }, `${tag}: symlinked candidate refused with INVALID_INPUT`);
+    assert.deepEqual(await acceptanceReport(candPath, symRecPath), { report: { ok: false, error: { code: 'INVALID_INPUT' } }, exitCode: 2 }, `${tag}: symlinked recordsPath refused via jsonFile with INVALID_INPUT`);
     assert.deepEqual(await acceptanceReport(base, recPath), { report: { ok: false, error: { code: 'INVALID_INPUT' } }, exitCode: 2 }, `${tag}: directory input refused with INVALID_INPUT`);
 
-    const badUtf8Path = join(base, 'bad-utf8.json');
-    await writeFile(badUtf8Path, Buffer.from([0x7b, 0xff, 0x7d]));
-    assert.deepEqual(await acceptanceReport(badUtf8Path, recPath), { report: { ok: false, error: { code: 'INVALID_INPUT' } }, exitCode: 2 }, `${tag}: invalid UTF-8 refused with INVALID_INPUT`);
-
-    // 3. CLI isMain checks!
+    // 3. CLI isMain checks (too few AND too many args killing M9.9)!
     const cliAcc = resolve(ROOT, 'scripts/acceptance-report.mjs');
-    const cBadArgs = spawnSync(process.execPath, ['--import', TSX_IMPORT, cliAcc, candPath], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
-    assert.equal(cBadArgs.status, 2, `${tag}: CLI wrong arg count exits 2`);
-    assert.deepEqual(JSON.parse(cBadArgs.stdout), { ok: false, error: { code: 'INVALID_INPUT' } }, `${tag}: CLI wrong arg count prints INVALID_INPUT`);
+    for (const [label, extraArgs] of [['too-few', [candPath]], ['too-many', [candPath, recPath, recPath]]]) {
+      const cBadArgs = spawnSync(process.execPath, ['--import', TSX_IMPORT, cliAcc, ...extraArgs], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
+      assert.equal(cBadArgs.status, 2, `${tag} cliArgs=${label}: CLI wrong arg count exits 2`);
+      assert.deepEqual(JSON.parse(cBadArgs.stdout), { ok: false, error: { code: 'INVALID_INPUT' } }, `${tag} cliArgs=${label}: CLI wrong arg count prints INVALID_INPUT`);
+    }
 
     const cValid = spawnSync(process.execPath, ['--import', TSX_IMPORT, cliAcc, candPath, recPath], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
     assert.equal(cValid.status, 1, `${tag}: CLI valid scope-only report exits 1 (pending)`);
@@ -1141,7 +1716,7 @@ test('PBT: dev/repo-nav.mjs import extraction, workspace graph, feature/test loo
 
   assert.equal(DEFAULT_ROOT, ROOT, `${tag}: DEFAULT_ROOT points to repo root`);
 
-  // 1. extractRelativeSpecifiers strips comments without mangling string literals and skips bare imports!
+  // 1. extractRelativeSpecifiers strips comments without mangling string literals or backslash-escaped quotes (kills M10.3)!
   const sampleSrc = [
     '// import "./commented-line.ts";',
     '/* import "./commented-block.ts"; */',
@@ -1150,17 +1725,20 @@ test('PBT: dev/repo-nav.mjs import extraction, workspace graph, feature/test loo
     'import "./side-effect.mjs";',
     'export * from "../shared/mod.ts";',
     'const x = "https://example.invalid/*not-a-comment*/";',
+    'const q = "a\\" /*"; import "./after-escaped-quote.ts"; const tail = "*/";',
     'const lazy = () => import("./dynamic-chunk.ts");',
   ].join('\n');
   assert.deepEqual(
     extractRelativeSpecifiers(sampleSrc),
-    ['./real-a.ts', '../shared/mod.ts', './side-effect.mjs', './dynamic-chunk.ts'],
-    `${tag}: extractRelativeSpecifiers extracts static, re-export, side-effect, and dynamic relative specifiers only`,
+    ['./real-a.ts', '../shared/mod.ts', './side-effect.mjs', './after-escaped-quote.ts', './dynamic-chunk.ts'],
+    `${tag}: extractRelativeSpecifiers handles escaped quotes and extracts static, re-export, side-effect, and dynamic relative specifiers only`,
   );
 
-  // 2. D8 classifyPathTier & classifyChangesTier exhaustive security-tier matrix!
+  // 2. D8 classifyPathTier & classifyChangesTier exhaustive security-tier matrix (kills M10.1, M10.11)!
   for (const [path, expectedTier] of [
     ['contracts/evm/src/BasicEscrow.sol', 'Tier C'],
+    ['./contracts/evm/src/BasicEscrow.sol', 'Tier C'],
+    ['packages/escrow-evm/src/index.ts', 'Tier C'],
     ['packages/schemas/src/registry.ts', 'Tier C'],
     ['packages/wallet/src/evm-terms.ts', 'Tier C'],
     ['packages/chain-evm/localnet.ts', 'Tier C'],
@@ -1181,6 +1759,7 @@ test('PBT: dev/repo-nav.mjs import extraction, workspace graph, feature/test loo
     ['docs/wiki-source/claims-register.json', 'Tier C'],
     ['docs/wiki-source/docs-manifest.json', 'Tier C'],
     ['docs/OPERATOR.md', 'Tier A'],
+    ['./docs/OPERATOR.md', 'Tier A'],
     ['01_protocol/spec-x.md', 'Tier A'],
     ['.github/workflows/ci.yml', 'Tier A'],
     ['agents.md', 'Tier A'],
@@ -1209,7 +1788,9 @@ test('PBT: dev/repo-nav.mjs import extraction, workspace graph, feature/test loo
   await withTempDir('pbt-repo-nav-', async base => {
     const ws = join(base, 'ws');
     const outsideFile = join(base, 'outside.ts');
+    const outsideSpecDir = join(base, 'outside-specs');
     await writeFile(outsideFile, 'export const outside = 1;\n');
+    await writeTree(outsideSpecDir, { 'spec-leak.md': '# Leaked Symlink Spec\n' });
     await writeTree(ws, {
       'package.json': JSON.stringify({
         name: 'pbt-fixture-repo',
@@ -1246,13 +1827,26 @@ test('PBT: dev/repo-nav.mjs import extraction, workspace graph, feature/test loo
       'scripts/dev/helper.test.mjs': 'import "./helper.mjs";\n',
     });
     await symlink(outsideFile, join(ws, 'packages/domain/src/escape.ts'));
+    await symlink(join(outsideSpecDir, 'spec-leak.md'), join(ws, '01_protocol/spec-leak.md'));
+    await symlink(outsideSpecDir, join(ws, '01_protocol/sym-dir'));
     initGitRepo(ws);
     const c1 = commitAll(ws, 'initial workspace');
     await writeFile(join(ws, 'packages/domain/src/tx-lifecycle.ts'), 'export const TX = 2;\n');
     const c2 = commitAll(ws, 'touch tx-lifecycle', '2027-01-01T00:01:00Z');
+    // Commit c3: git mv Tier C file to Tier A docs/ path -> --no-renames preserves Tier C source path (kills M10.15)!
+    gitRun(ws, ['mv', 'packages/domain/src/tx-lifecycle.ts', 'docs/moved-tx.md'], '2027-01-01T00:02:00Z');
+    const c3 = commitAll(ws, 'move tx-lifecycle to docs', '2027-01-01T00:02:00Z');
+    // Commit c4: restore tx-lifecycle AND edit wallet/src/escrow.ts together -> affectedPackages excludes wallet from reverseDependentPackages (kills M10.17)!
+    await writeFile(join(ws, 'packages/domain/src/tx-lifecycle.ts'), 'export const TX = 3;\n');
+    await writeFile(join(ws, 'packages/wallet/src/escrow.ts'), 'export const E = 2;\n');
+    const c4 = commitAll(ws, 'edit domain and wallet together', '2027-01-01T00:03:00Z');
+    // Real git refs that pass git rev-parse --verify but MUST be refused by validateGitRefSyntax (kills M10.13)!
+    const realLongBranch = 'b'.repeat(129);
+    gitRun(ws, ['branch', realLongBranch, c4]);
+    gitRun(ws, ['tag', 'tag$bad', c4]);
     await writeFile(join(ws, 'docs/untracked.md'), '# untracked\n');
 
-    // scanWorkspaceDeps & getDeps!
+    // scanWorkspaceDeps & getDeps (including transitiveReverseDeps killing M10.5 & error messages killing M4)!
     const graph = scanWorkspaceDeps(ws);
     assert.deepEqual(graph.packages.get('wallet').directDeps, ['domain'], `${tag}: wallet depends on domain`);
     assert.deepEqual(graph.packages.get('domain').reverseDeps, ['wallet'], `${tag}: domain reverse-dep includes wallet`);
@@ -1261,28 +1855,33 @@ test('PBT: dev/repo-nav.mjs import extraction, workspace graph, feature/test loo
     const walletDeps = getDeps(ws, 'packages/wallet/');
     assert.deepEqual(walletDeps.transitiveDeps, ['domain', 'schemas'], `${tag}: wallet transitiveDeps resolves domain + schemas`);
     assert.deepEqual(walletDeps.appConsumers, ['apps/web/src/ui'], `${tag}: wallet appConsumers includes apps/web/src/ui`);
+    const schemasDeps = getDeps(ws, 'schemas');
+    assert.deepEqual(schemasDeps.transitiveReverseDeps, ['domain', 'wallet'], `${tag}: schemas transitiveReverseDeps resolves domain + wallet (kills M10.5)`);
     const webDeps = getDeps(ws, 'web');
     assert.deepEqual(webDeps.transitiveDeps, ['domain', 'schemas', 'wallet'], `${tag}: web alias transitiveDeps resolves full chain`);
-    assert.throws(() => getDeps(ws, ''), err => err.exitCode === 2, `${tag}: empty deps target exits 2`);
-    assert.throws(() => getDeps(ws, 'nonexistent'), err => err.exitCode === 1, `${tag}: unknown deps package exits 1`);
+    assert.throws(() => getDeps(ws, ''), err => err.exitCode === 2 && err.message.includes('deps requires'), `${tag}: empty deps target exits 2 with message`);
+    assert.throws(() => getDeps(ws, 'nonexistent'), err => err.exitCode === 1 && err.message.includes('Unknown package "nonexistent"'), `${tag}: unknown deps package exits 1 with message`);
 
-    // getSummary & formatSummary!
+    // getSummary & formatSummary (verifies walkFiles skips symlinked specs/dirs killing M10.2)!
     const sum = getSummary(ws);
     assert.equal(sum.counts.packagesTotal, 4, `${tag}: summary counts 4 packages`);
     assert.equal(sum.counts.packagesCore, 3, `${tag}: summary counts 3 core packages`);
     assert.equal(sum.counts.packagesOptionalD7, 1, `${tag}: summary counts 1 D7 optional package`);
-    assert.equal(sum.counts.specs, 1, `${tag}: summary counts 1 spec`);
+    assert.equal(sum.counts.specs, 1, `${tag}: summary counts 1 real spec and excludes symlinked spec file & dir (kills M10.2)`);
     assert.equal(formatSummary(sum).includes('pbt-fixture-repo'), true, `${tag}: formatSummary includes repo name`);
 
-    // findFeature & formatFeature (archive excluded!)!
+    // findFeature & formatFeature (archive excluded, symlinks skipped, FEATURE_ALIASES active killing M10.6)!
     const feat = findFeature(ws, 'escrow', { limit: 10 });
     assert.equal(feat.specs.some(s => s.path === '01_protocol/spec-escrow.md' && s.title === 'Escrow Protocol Spec'), true, `${tag}: findFeature finds spec and heading`);
     assert.equal(feat.docs.some(d => d.path === 'docs/escrow-guide.md'), true, `${tag}: findFeature finds active doc`);
     assert.equal(feat.docs.some(d => d.path.includes('archive/')), false, `${tag}: findFeature excludes docs/archive/`);
+    assert.equal(findFeature(ws, 'leak').specs.length, 0, `${tag}: findFeature ignores symlinked spec outside repo`);
+    const d7Feat = findFeature(ws, 'd7', { limit: 10 });
+    assert.equal(d7Feat.packages.some(p => p.package === 'stealth'), true, `${tag}: findFeature expands FEATURE_ALIASES ("d7" -> "stealth", kills M10.6)`);
     assert.equal(formatFeature(feat).includes('# Feature lookup: "escrow"'), true, `${tag}: formatFeature renders header`);
-    assert.throws(() => findFeature(ws, '   '), err => err.exitCode === 2, `${tag}: blank feature query exits 2`);
+    assert.throws(() => findFeature(ws, '   '), err => err.exitCode === 2 && err.message.includes('feature requires a search query'), `${tag}: blank feature query exits 2 with message`);
 
-    // findTests & formatTests + path containment / symlink escape refusals!
+    // findTests & formatTests + unshadowed path containment / symlink escape / '.' refusals (kills M10.7, M10.9, M4)!
     const domTests = findTests(ws, 'packages/domain/src/tx-lifecycle.ts');
     assert.deepEqual(domTests.directTests, ['packages/domain/test/tx-lifecycle.test.mjs'], `${tag}: findTests maps source file to direct test`);
     const uiTests = findTests(ws, 'apps/web/src/ui/TradePanel.tsx');
@@ -1294,19 +1893,25 @@ test('PBT: dev/repo-nav.mjs import extraction, workspace graph, feature/test loo
     assert.equal(formatTests(domTests).includes('# Test map:'), true, `${tag}: formatTests renders header`);
     assert.equal(formatDeps(walletDeps).includes('# Workspace dependencies: wallet'), true, `${tag}: formatDeps renders header`);
 
-    for (const [label, badTarget, expectedExit] of [
-      ['empty', '', 2],
-      ['absolute-posix', '/etc/passwd', 2],
-      ['absolute-win', 'C:\\Windows\\win.ini', 2],
-      ['parent-escape', '../outside.ts', 2],
-      ['symlink-escape', 'packages/domain/src/escape.ts', 2],
-      ['missing-path', 'packages/domain/src/missing.ts', 1],
-      ['unknown-pkg-prefix', 'packages/nope', 1],
+    for (const [label, badTarget, expectedExit, expectedMsg] of [
+      ['empty', '', 2, 'tests requires a file path or package name'],
+      ['absolute-posix', '/etc/passwd', 2, 'Path must be relative to repository root'],
+      ['absolute-win', 'C:\\Windows\\win.ini', 2, 'Path must be relative to repository root'],
+      ['dot-root', '.', 2, 'Path escapes repository root:'],
+      ['parent-escape-existing', '../outside.ts', 2, 'Path escapes repository root:'],
+      ['parent-escape-nonexistent', '../nonexistent-outside.ts', 2, 'Path escapes repository root:'],
+      ['symlink-escape', 'packages/domain/src/escape.ts', 2, 'Path escapes repository root via symlink:'],
+      ['missing-path', 'packages/domain/src/missing.ts', 1, 'Path or package not found:'],
+      ['unknown-pkg-prefix', 'packages/nope', 1, 'Unknown package "packages/nope"'],
     ]) {
-      assert.throws(() => findTests(ws, badTarget), err => err.exitCode === expectedExit, `${tag} findTestsBad=${label}: exits ${expectedExit}`);
+      assert.throws(
+        () => findTests(ws, badTarget),
+        err => err.exitCode === expectedExit && err.message.includes(expectedMsg),
+        `${tag} findTestsBad=${label}: exits ${expectedExit} with "${expectedMsg}"`,
+      );
     }
 
-    // analyzeChanged (single-ref includes untracked; A..B range excludes untracked; invalid refs refused)!
+    // analyzeChanged: single-ref, A..B range, --no-renames Tier C preservation (M10.15), affectedPackages exclusion (M10.17), unshadowed git ref checks (M10.13, M10.14)!
     const headDiff = analyzeChanged(ws, 'HEAD');
     assert.deepEqual(headDiff.changedFiles, ['docs/untracked.md'], `${tag}: single-ref diff includes untracked file`);
     assert.equal(headDiff.d8Tier, 'Tier A', `${tag}: untracked doc classifies Tier A`);
@@ -1317,16 +1922,50 @@ test('PBT: dev/repo-nav.mjs import extraction, workspace graph, feature/test loo
     assert.deepEqual(rangeDiff.reverseDependentPackages, ['wallet'], `${tag}: range diff reports reverseDependentPackages`);
     assert.equal(formatChanged(rangeDiff).includes('D8 Tier hint: Tier C'), true, `${tag}: formatChanged renders Tier C hint`);
 
-    for (const badRef of ['', '-exec', 'a..b..c', 'a'.repeat(129), 'nonexistent-ref-xyz']) {
-      assert.throws(() => analyzeChanged(ws, badRef), err => err.exitCode === 2, `${tag} badRef=${badRef.slice(0, 16)}: exits 2`);
+    // git mv Tier C -> Tier A MUST retain Tier C source path via --no-renames (kills M10.15)!
+    const renameDiff = analyzeChanged(ws, `${c2}..${c3}`);
+    assert.equal(renameDiff.changedFiles.includes('packages/domain/src/tx-lifecycle.ts'), true, `${tag}: --no-renames retains Tier C source path on rename`);
+    assert.equal(renameDiff.changedFiles.includes('docs/moved-tx.md'), true, `${tag}: --no-renames also includes destination path`);
+    assert.equal(renameDiff.d8Tier, 'Tier C', `${tag}: renaming Tier C file to Tier A docs/ preserves Tier C classification`);
+
+    // Editing domain + wallet together MUST remove wallet from reverseDependentPackages (kills M10.17)!
+    const bothPkgDiff = analyzeChanged(ws, `${c3}..${c4}`);
+    assert.deepEqual(bothPkgDiff.affectedPackages, ['domain', 'wallet'], `${tag}: both domain and wallet recorded in affectedPackages`);
+    assert.deepEqual(bothPkgDiff.reverseDependentPackages, [], `${tag}: affectedPackages excluded from reverseDependentPackages (kills M10.17)`);
+
+    // Real commit refs that fail ONLY validateGitRefSyntax (M10.13) or verifyGitDiffTarget range-parts (M10.14)!
+    for (const [label, badRef] of [
+      ['empty', ''],
+      ['leading-dash', '-exec'],
+      ['real-129-char-branch', realLongBranch],
+      ['real-dollar-tag', 'tag$bad'],
+      ['real-triple-range', `${c1}..${c2}..${c2}`],
+      ['real-mixed-range', `${c1}...${c2}..${c2}`],
+      ['real-trailing-dots', `${c1}..`],
+      ['real-leading-dots', `..${c2}`],
+      ['nonexistent-ref', 'nonexistent-ref-xyz'],
+    ]) {
+      assert.throws(
+        () => analyzeChanged(ws, badRef),
+        err => err.exitCode === 2 && err.message.includes('Invalid git ref'),
+        `${tag} badRef=${label}: exits 2 with "Invalid git ref"`,
+      );
     }
 
-    // parseCliArgs, runCli (text & --json) & CLI isMain!
+    // parseCliArgs, runCli (text AND --json modes killing M10.18, M10.19) & CLI isMain!
     assert.equal(usageText().includes('repo-nav.mjs'), true, `${tag}: usageText includes script name`);
     assert.equal(parseCliArgs(['summary', '--json', '--root', ws]).json, true, `${tag}: parseCliArgs parses --json & --root`);
     assert.equal(parseCliArgs(['--root=' + ws, 'summary']).root, ws, `${tag}: parseCliArgs parses --root=`);
-    for (const badArgv of [['--root'], ['--root='], ['--unknown-opt']]) {
-      assert.throws(() => parseCliArgs(badArgv), err => err.exitCode === 2, `${tag} parseCliBad=${badArgv.join(' ')}: exits 2`);
+    for (const [badArgv, expectedMsg] of [
+      [['--root'], '--root requires a directory path'],
+      [['--root='], '--root requires a directory path'],
+      [['--unknown-opt'], 'Unknown option: --unknown-opt'],
+    ]) {
+      assert.throws(
+        () => parseCliArgs(badArgv),
+        err => err.exitCode === 2 && err.message.includes(expectedMsg),
+        `${tag} parseCliBad=${badArgv.join(' ')}: exits 2 with "${expectedMsg}"`,
+      );
     }
 
     const collectIo = () => {
@@ -1338,9 +1977,20 @@ test('PBT: dev/repo-nav.mjs import extraction, workspace graph, feature/test loo
     assert.equal(runCli(['--help'], rHelp.io), 0, `${tag}: runCli --help exits 0`);
     const rNoCmd = collectIo();
     assert.equal(runCli([], rNoCmd.io), 2, `${tag}: runCli empty argv exits 2`);
-    const rUnknownCmd = collectIo();
-    assert.equal(runCli(['bogus', '--json', '--root', ws], rUnknownCmd.io), 2, `${tag}: runCli unknown command exits 2`);
-    assert.equal(JSON.parse(rUnknownCmd.out.join('')).ok, false, `${tag}: runCli --json error emits JSON ok:false`);
+    const rUnknownJson = collectIo();
+    assert.equal(runCli(['bogus', '--json', '--root', ws], rUnknownJson.io), 2, `${tag}: runCli --json unknown command exits 2`);
+    assert.equal(JSON.parse(rUnknownJson.out.join('')).ok, false, `${tag}: runCli --json error emits JSON ok:false`);
+
+    // Non-JSON text mode stdout (M10.18) and stderr (M10.19)!
+    const rTextSummary = collectIo();
+    assert.equal(runCli(['summary', '--root', ws], rTextSummary.io), 0, `${tag}: runCli text summary exits 0`);
+    assert.equal(rTextSummary.out.join('').startsWith('# pbt-fixture-repo — Compact Repo Summary'), true, `${tag}: runCli text mode outputs formatted text (kills M10.18)`);
+    assert.equal(rTextSummary.err.length, 0, `${tag}: runCli text summary writes nothing to stderr`);
+
+    const rTextErr = collectIo();
+    assert.equal(runCli(['bogus', '--root', ws], rTextErr.io), 2, `${tag}: runCli text unknown command exits 2`);
+    assert.equal(rTextErr.err.join('').startsWith('Error: Unknown command "bogus"'), true, `${tag}: runCli text error writes Error: message to stderr (kills M10.19)`);
+    assert.equal(rTextErr.out.length, 0, `${tag}: runCli text error writes nothing to stdout`);
 
     for (const argv of [
       ['summary', '--json', '--root', ws],
@@ -1376,7 +2026,7 @@ test('PBT: vectors/g16_evm_independent.mjs bit-exact G16 vectors and package/sel
     assert.equal(r.stderr.includes('Pass the absolute existing node_modules directory.'), true, `${tag} argc=${args.length}: prints argv error`);
   }
 
-  // 2. Self-contained offline node_modules fixture wrapping pinned @noble/hashes + @noble/curves!
+  // 2. Self-contained offline node_modules fixture wrapping pinned @noble/hashes + @noble/curves (kills H10: M11.4, M11.7, M11.10)!
   await withTempDir('pbt-g16-vec-', async base => {
     const nm = join(base, 'node_modules');
     const nobleHashes = resolve(ROOT, 'node_modules/@noble/hashes/sha3.js');
@@ -1388,7 +2038,7 @@ test('PBT: vectors/g16_evm_independent.mjs bit-exact G16 vectors and package/sel
       '',
     ].join('\n');
 
-    const makeEllipticSource = ({ badRecParam = false, badVerify = false } = {}) => [
+    const makeEllipticSource = ({ badRecParam = false, badVerify = false, badRecover = false } = {}) => [
       `const { secp256k1 } = require(${JSON.stringify(nobleSecp)});`,
       'const wrapBn = bi => ({ toString: (radix, pad = 0) => bi.toString(radix).padStart(pad, "0") });',
       'class EC {',
@@ -1398,7 +2048,8 @@ test('PBT: vectors/g16_evm_independent.mjs bit-exact G16 vectors and package/sel
       '    return {',
       '      _pubHex: pubHex,',
       '      getPublic: () => pubHex,',
-      '      sign: (msgHex) => {',
+      '      sign: (msgHex, opts) => {',
+      '        if (opts?.canonical !== true) throw new Error("CANONICAL_FLAG_REQUIRED");',
       '        const msg = Buffer.from(msgHex, "hex");',
       '        const recSig = secp256k1.sign(msg, priv, { prehash: false, lowS: true, format: "recovered" });',
       '        const r = BigInt("0x" + Buffer.from(recSig.subarray(1, 33)).toString("hex"));',
@@ -1412,6 +2063,7 @@ test('PBT: vectors/g16_evm_independent.mjs bit-exact G16 vectors and package/sel
       '    return secp256k1.verify(sig._raw.subarray(1), Buffer.from(msgHex, "hex"), Buffer.from(key._pubHex, "hex"), { prehash: false });',
       '  }',
       '  recoverPubKey(msgBuf, sig) {',
+      `    if (${badRecover ? 'true' : 'false'}) return { encode: () => "04" + "00".repeat(64) };`,
       '    const comp = secp256k1.recoverPublicKey(sig._raw, msgBuf, { prehash: false });',
       '    const uncompHex = Buffer.from(secp256k1.Point.fromBytes(comp).toBytes(false)).toString("hex");',
       '    return { encode: () => uncompHex };',
@@ -1428,8 +2080,9 @@ test('PBT: vectors/g16_evm_independent.mjs bit-exact G16 vectors and package/sel
       ellipticLicense = 'MIT',
       badRecParam = false,
       badVerify = false,
+      badRecover = false,
     } = {}) => {
-      const ellipticSrc = makeEllipticSource({ badRecParam, badVerify });
+      const ellipticSrc = makeEllipticSource({ badRecParam, badVerify, badRecover });
       await writeTree(base, {
         'package-lock.json': JSON.stringify({
           packages: {
@@ -1442,23 +2095,46 @@ test('PBT: vectors/g16_evm_independent.mjs bit-exact G16 vectors and package/sel
         'node_modules/elliptic/package.json': JSON.stringify({ name: 'elliptic', version: ellipticVersion, license: ellipticLicense, main: 'lib/elliptic/ec/index.js' }),
         'node_modules/elliptic/lib/elliptic/ec/index.js': ellipticSrc,
       });
+      return ellipticSrc;
     };
 
-    await writeOracleFixture();
+    const validEllipticSrc = await writeOracleFixture();
     const okRun = spawnSync(process.execPath, [scriptPath, nm], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
     assert.equal(okRun.status, 0, `${tag}: g16_evm_independent exits 0 on valid oracle node_modules: ${okRun.stderr}`);
     const out = JSON.parse(okRun.stdout);
     assert.equal(out.version, 1, `${tag}: emitted version is 1`);
-    assert.equal(out.provenance.providers.length, 2, `${tag}: emitted provenance pins 2 providers`);
     assert.equal(out.provenance.sourcePackageLockSha256, sha256Hex(await readFile(join(base, 'package-lock.json'))), `${tag}: provenance binds package-lock.json sha256`);
+    assert.deepEqual(
+      out.provenance.providers,
+      [
+        {
+          name: 'js-sha3',
+          version: '0.8.0',
+          license: 'MIT',
+          sourceFile: 'src/sha3.js',
+          sourceSha256: sha256Hex(jsSha3Source),
+          lockedIntegrity: 'sha512-pbt-js-sha3',
+        },
+        {
+          name: 'elliptic',
+          version: '6.6.1',
+          license: 'MIT',
+          sourceFile: 'lib/elliptic/ec/index.js',
+          sourceSha256: sha256Hex(validEllipticSrc),
+          lockedIntegrity: 'sha512-pbt-elliptic',
+        },
+      ],
+      `${tag}: provenance records exact provider metadata, sourceSha256 and lockedIntegrity (kills M11.4)`,
+    );
     assert.deepEqual(out.vectors, committedVectors.vectors, `${tag}: all 6 generated EIP-712 + ECDSA vectors match committed g16-evm-independent.json bit-for-bit`);
 
-    // Refusal matrix: wrong version, wrong license, invalid recoveryParam, failed signature self-check!
+    // Refusal matrix: wrong version, wrong license, invalid recoveryParam, failed verify & failed recoverPubKey self-check (kills M11.10)!
     for (const [label, opts, expectedMsg] of [
       ['bad-sha3-version', { sha3Version: '0.8.1' }, 'Unexpected offline oracle package.'],
       ['bad-elliptic-license', { ellipticLicense: 'Apache-2.0' }, 'Unexpected offline oracle package.'],
       ['bad-recovery-param', { badRecParam: true }, 'Unexpected recovery identifier.'],
       ['self-check-verify-false', { badVerify: true }, 'Oracle signature self-check failed.'],
+      ['self-check-recover-mismatch', { badRecover: true }, 'Oracle signature self-check failed.'],
     ]) {
       await writeOracleFixture(opts);
       const badRun = spawnSync(process.execPath, [scriptPath, nm], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
