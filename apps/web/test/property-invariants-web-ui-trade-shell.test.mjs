@@ -58,6 +58,17 @@ function withTimeout(promise, label, ms = 5000) {
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
+function flushMacrotask() {
+  const channel = new MessageChannel();
+  return new Promise(resolve => {
+    channel.port1.onmessage = () => {
+      channel.port1.close();
+      channel.port2.close();
+      resolve();
+    };
+    channel.port2.postMessage(null);
+  });
+}
 
 // --- Reusable Vite + VM path-keyed child-reconciling hook harness (no jsdom, no string replacement hacks) ---
 const localPath = rel => fileURLToPath(new URL(rel, import.meta.url));
@@ -134,7 +145,7 @@ function createHookHost(code, bundleName, extraEnv = {}) {
     __hooks: null,
   };
   runInNewContext(
-    `globalThis.HTMLInputElement = class HTMLInputElement { constructor(v = '') { this.value = v; this.focused = 0; } focus() { this.focused++; } };\n${code}\n;globalThis.__vmJsonParse = JSON.parse;\nglobalThis.__vmArrayBuffer = arr => new Uint8Array(arr).buffer;\nglobalThis.__vmZeroBuffer = len => new ArrayBuffer(len);\nglobalThis.__vmUint8Array = arr => new Uint8Array(arr);`,
+    `globalThis.HTMLInputElement = class HTMLInputElement { constructor(v = '') { this.value = v; this.focused = 0; } focus() { this.focused++; } };\n${code}\n;globalThis.__vmJsonParse = JSON.parse;\nglobalThis.__vmArrayBuffer = arr => new Uint8Array(arr).buffer;\nglobalThis.__vmZeroBuffer = len => new ArrayBuffer(len);\nglobalThis.__vmUint8Array = arr => new Uint8Array(arr);\nglobalThis.__vmDeferred = () => { let resolve, reject; const promise = new Promise((res, rej) => { resolve = res; reject = rej; }); promise.catch(() => {}); return { promise, resolve, reject }; };`,
     env,
   );
   const exportsObj = env[bundleName];
@@ -142,6 +153,7 @@ function createHookHost(code, bundleName, extraEnv = {}) {
   const vmArrayBuffer = arr => env.__vmArrayBuffer(arr);
   const vmZeroBuffer = len => env.__vmZeroBuffer(len);
   const vmUint8Array = arr => env.__vmUint8Array(arr);
+  const vmDeferred = () => env.__vmDeferred();
 
   function mount(exportName, initialProps, options = {}) {
     const rootComp = exportsObj[exportName];
@@ -152,6 +164,7 @@ function createHookHost(code, bundleName, extraEnv = {}) {
     let mounted = true;
     let rendering = false;
     let notifying = false;
+    let unmountedSetStates = 0;
     let props = initialProps;
     let tree = null;
     const mountId = handles.length + 1;
@@ -187,7 +200,10 @@ function createHookHost(code, bundleName, extraEnv = {}) {
         const at = inst.stateAt++;
         if (!(at in inst.states)) inst.states[at] = typeof init === 'function' ? init() : init;
         return [inst.states[at], val => {
-          if (!mounted || !inst.active) return;
+          if (!mounted || !inst.active) {
+            unmountedSetStates++;
+            return;
+          }
           const next = typeof val === 'function' ? val(inst.states[at]) : val;
           if (!Object.is(next, inst.states[at])) {
             inst.states[at] = next;
@@ -325,6 +341,7 @@ function createHookHost(code, bundleName, extraEnv = {}) {
 
     const handle = {
       get tree() { return tree; },
+      get unmountedSetStates() { return unmountedSetStates; },
       flush() { return renderNow(); },
       markDirty() {
         dirty = true;
@@ -370,6 +387,7 @@ function createHookHost(code, bundleName, extraEnv = {}) {
     vmArrayBuffer,
     vmZeroBuffer,
     vmUint8Array,
+    vmDeferred,
     mount,
     disposeAll() { for (const h of handles) h.unmount(); },
   };
@@ -1061,8 +1079,7 @@ test('PBT: BackupVerificationForm SSR fail-closed + mounted passphrase wipe, siz
     assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert').map(textOf), [errorMessage('TIMEOUT')], `${tag}: checkBackupVerification error renders exact errorMessage`);
 
     // 2g. Cancel while check is pending aborts signal, shows backupVerifyCancelled, and ignores late receipt!
-    pendingCheck = Promise.withResolvers();
-    pendingCheck.promise.catch(() => {});
+    pendingCheck = host.vmDeferred();
     const beforeCancel = calls.length;
     try {
       checkBtn().props.onClick();
@@ -1075,6 +1092,7 @@ test('PBT: BackupVerificationForm SSR fail-closed + mounted passphrase wipe, siz
       assert.ok(textOf(inst.tree).includes(m.backupVerifyCancelled), `${tag}: cancel renders backupVerifyCancelled`);
       pendingCheck.resolve(host.vmValue({ ok: true, value: { verification: receipt } }));
       await pendingCheck.promise;
+      await flushMacrotask();
     } finally {
       pendingCheck.resolve(host.vmValue({ ok: false, error: { code: 'CANCELLED' } }));
       pendingCheck = null;
@@ -1083,8 +1101,7 @@ test('PBT: BackupVerificationForm SSR fail-closed + mounted passphrase wipe, siz
     assert.equal(textOf(inst.tree).includes(receipt.envelopeSha256), false, `${tag}: late reply after cancel is ignored`);
 
     // 2h. Scope bump while check is pending aborts signal and resets form; unmount aborts & cleans up!
-    pendingCheck = Promise.withResolvers();
-    pendingCheck.promise.catch(() => {});
+    pendingCheck = host.vmDeferred();
     const beforeScope = calls.length;
     const resetsBefore = resets;
     try {
@@ -1098,10 +1115,13 @@ test('PBT: BackupVerificationForm SSR fail-closed + mounted passphrase wipe, siz
       assert.ok(resets > resetsBefore, `${tag}: scope change resets form`);
       pendingCheck.resolve(host.vmValue({ ok: true, value: { verification: receipt } }));
       await pendingCheck.promise;
+      await flushMacrotask();
     } finally {
       pendingCheck.resolve(host.vmValue({ ok: false, error: { code: 'CANCELLED' } }));
       pendingCheck = null;
     }
+    inst.flush();
+    assert.equal(textOf(inst.tree).includes(receipt.envelopeSha256), false, `${tag}: late reply after scope bump is ignored`);
     inst.unmount();
     assert.equal(subs.size, 0, `${tag}: unmount removes all services subscriptions`);
   } finally {
@@ -1184,8 +1204,7 @@ test('PBT: UnlockForm & ExportForm SSR + mounted inventory choices, passphrase w
     };
 
     // M4: useInventory unmount aborts listProfiles signal & ignores aborted reply!
-    pendingList = Promise.withResolvers();
-    pendingList.promise.catch(() => {});
+    pendingList = host.vmDeferred();
     const instAbortList = host.mount('UnlockForm', { services: unlockServices, onCancel: () => { cancelCount++; } }, { formElement: unlockFormEl });
     try {
       const abortSig = listSignals[0];
@@ -1194,10 +1213,12 @@ test('PBT: UnlockForm & ExportForm SSR + mounted inventory choices, passphrase w
       assert.equal(abortSig.aborted, true, `${tag}: useInventory unmount aborts pending listProfiles signal (VaultForms.tsx:25)`);
       pendingList.resolve(listReply);
       await pendingList.promise;
+      await flushMacrotask();
     } finally {
       pendingList.resolve(host.vmValue({ ok: false, error: { code: 'CANCELLED' } }));
       pendingList = null;
     }
+    assert.equal(instAbortList.unmountedSetStates, 0, `${tag}: unmounted useInventory performs 0 post-unmount setState calls`);
 
     // M4: useInventory rejection fallback renders m.inventoryUnavailable (VaultForms.tsx:24)!
     listRejects = true;
@@ -1269,8 +1290,7 @@ test('PBT: UnlockForm & ExportForm SSR + mounted inventory choices, passphrase w
     assert.deepEqual(findNodes(instU.tree, n => n.props?.role === 'alert').map(textOf), [errorMessage('PROTOCOL_ERROR')], `${tag}: rejected unlock renders PROTOCOL_ERROR`);
 
     // Cancel button aborts pending unlock, resets form, calls onCancel once, and suppresses late ok:true reply (L2)!
-    pendingUnlock = Promise.withResolvers();
-    pendingUnlock.promise.catch(() => {});
+    pendingUnlock = host.vmDeferred();
     unlockFields.profile.value = pidA;
     unlockFields.passphrase.value = 'SECRET_CANCEL';
     try {
@@ -1283,6 +1303,7 @@ test('PBT: UnlockForm & ExportForm SSR + mounted inventory choices, passphrase w
       assert.ok(unlockResets >= 1, `${tag}: cancel button resets form`);
       pendingUnlock.resolve(host.vmValue({ ok: true, value: { state: 'unlocked' } }));
       await pendingUnlock.promise;
+      await flushMacrotask();
     } finally {
       pendingUnlock.resolve(host.vmValue({ ok: false, error: { code: 'CANCELLED' } }));
       pendingUnlock = null;
@@ -1752,8 +1773,7 @@ test('PBT: RestoreForm pre-read size guard, secret/buffer zeroization, ALL 5 UNC
 
     // 5. Clicking Cancel while restore is in-flight aborts signal, transitions straight to uncertain=true, and suppresses late ok:true reply before unmount (L2)!
     fillValid();
-    pendingRestore = Promise.withResolvers();
-    pendingRestore.promise.catch(() => {});
+    pendingRestore = host.vmDeferred();
     enteredRestore = Promise.withResolvers();
     const beforeCancel = restoreCalls.length;
     const changesBeforeCancel = inventoryChanges;
@@ -1770,6 +1790,7 @@ test('PBT: RestoreForm pre-read size guard, secret/buffer zeroization, ALL 5 UNC
       assert.ok(Boolean(reconcileBtn()), `${tag}: cancel button reveals reconcile control`);
       pendingRestore.resolve(host.vmValue({ ok: true, value: { newProfileId: restoredId, records: 1 } }));
       await pendingRestore.promise;
+      await flushMacrotask();
     } finally {
       pendingRestore.resolve(host.vmValue({ ok: false, error: { code: 'CANCELLED' } }));
       pendingRestore = null;
@@ -1778,19 +1799,20 @@ test('PBT: RestoreForm pre-read size guard, secret/buffer zeroization, ALL 5 UNC
     assert.equal(textOf(inst.tree).includes(m.openRestored), false, `${tag}: late ok:true after cancel never reveals openRestored (L2)`);
     assert.equal(inventoryChanges, changesBeforeCancel, `${tag}: late ok:true after cancel never calls onInventoryChanged (L2)`);
 
-    // 6. M3: Unmounting while reconcile() is pending suppresses post-unmount onInventoryChanged (VaultForms.tsx:259)!
-    pendingList = Promise.withResolvers();
-    pendingList.promise.catch(() => {});
+    // 6. M3 / Codex P2: Unmounting while reconcile() is pending suppresses post-unmount onInventoryChanged & setState (VaultForms.tsx:259)!
+    pendingList = host.vmDeferred();
     const changesBeforeUnmountReconcile = inventoryChanges;
     try {
       reconcileBtn().props.onClick();
       inst.unmount();
       pendingList.resolve(host.vmValue({ ok: true, value: { profileIds: [listedId], truncated: false } }));
       await pendingList.promise;
+      await flushMacrotask();
     } finally {
       pendingList.resolve(host.vmValue({ ok: false, error: { code: 'CANCELLED' } }));
       pendingList = null;
     }
+    assert.equal(inst.unmountedSetStates, 0, `${tag}: unmounted reconcile performs 0 post-unmount setState calls (VaultForms.tsx:259)`);
     assert.equal(inventoryChanges, changesBeforeUnmountReconcile, `${tag}: unmounted reconcile never invokes onInventoryChanged (VaultForms.tsx:259)`);
   } finally {
     host.disposeAll();
