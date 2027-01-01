@@ -307,12 +307,13 @@ test('PBT: camera capture singleton physical-slot exclusivity across cancel/disp
       assert.deepEqual(await c3.start(), { ok: false, code: 'BUSY' }, `${tag}: physical slot still held after c1.dispose() remount`);
       assert.equal(c3Requested, 0, `${tag}: c3.request not called while unsettled`);
 
-      // Settling late request stops late stream tracks, detaches, returns CANCELLED, keeps state idle, and releases slot
+      // Settling late request stops late stream tracks, detaches (capture-controller.ts:43), returns CANCELLED, keeps state idle, and releases slot
+      const detachedBeforeSettle = c1Detached;
       settlePending(makeStream('late-stream', {}, stoppedTracks));
       assert.deepEqual(await startP, { ok: false, code: 'CANCELLED' }, `${tag}: cancelled request resolves CANCELLED`);
       assert.equal(c1.getSnapshot().state, 'idle', `${tag}: late cancellation does not overwrite idle with error`);
       assert.deepEqual(stoppedTracks, ['late-stream:t0', 'late-stream:t1'], `${tag}: late stream tracks stopped`);
-      assert.ok(c1Detached >= 2, `${tag}: late obtained stream triggered detach cleanup`);
+      assert.equal(c1Detached, detachedBeforeSettle + 1, `${tag}: late obtained stream triggered exact detach cleanup`);
 
       // Now physical slot is released and c2 can acquire camera cleanly
       assert.deepEqual(await c2.start(), { ok: true }, `${tag}: c2 succeeds after late promise settled`);
@@ -383,10 +384,10 @@ test('PBT: camera capture singleton physical-slot exclusivity across cancel/disp
       assert.deepEqual(await cCancelInRequesting.start(), { ok: false, code: 'CANCELLED' }, `${tag}: re-entrant cancel in requesting -> CANCELLED`);
       assert.equal(reentrantReqCalls, 0, `${tag}: re-entrant cancel skipped options.request()`);
 
-      // Re-entrant cancel during attach stops obtained stream and returns CANCELLED (capture-controller.ts:39)
+      // Re-entrant cancel during attach stops obtained stream and calls detach both in cancel() and catch (capture-controller.ts:21,43)
       assert.deepEqual(await cCancelInAttach.start(), { ok: false, code: 'CANCELLED' }, `${tag}: re-entrant cancel in attach -> CANCELLED`);
       assert.deepEqual(reentrantAttachStopped, ['re-attach:t0', 're-attach:t1'], `${tag}: re-entrant attach cancel stopped tracks`);
-      assert.ok(reentrantAttachDetach >= 1, `${tag}: re-entrant attach cancel detached`);
+      assert.equal(reentrantAttachDetach, 2, `${tag}: re-entrant attach cancel detached in cancel() and catch cleanup`);
     } finally {
       cFailReq.dispose();
       cFailAttach.dispose();
@@ -1237,6 +1238,7 @@ test('PBT: trade review-controller session eviction, loadSaved/deleteSaved/openF
   let nowSec = 1_800_000_000n;
   let customReviewHook = null;
   let releaseSlowImport = null;
+  let preDisposeBuf = null;
   const ctrl = createTradeReviewController({
     source: async () => ({
       kind: 'ready',
@@ -1276,19 +1278,44 @@ test('PBT: trade review-controller session eviction, loadSaved/deleteSaved/openF
     assert.deepEqual(spoofRes, { kind: 'rejected', code: 'TOO_LARGE' }, `${tag}: spoofed oversize actual bytes -> TOO_LARGE`);
     assert.equal(spoofBuf.every((b) => b === 0), true, `${tag}: spoofed oversize buffer zeroed`);
 
-    // 3. Seeded eviction at MAX_SESSION_REVIEWS (8) wipes evicted bytes; duplicate reuses localId; remove() wipes bytes and resets job
+    // 3. Seeded eviction at MAX_SESSION_REVIEWS (8) wipes evicted bytes; duplicate reuses localId; importSample & remove() invariants
     const createdIds = [];
+    const createdBuffers = [];
+    let lastPayloadBytes = null;
     for (let i = 0; i < MAX_SESSION_REVIEWS + 3; i++) {
       const payload = new TextEncoder().encode(`trade-item-${i}-${randHex(rng, 8)}`);
+      lastPayloadBytes = new Uint8Array(payload);
       const res = await ctrl.importFile({ size: payload.byteLength, arrayBuffer: async () => payload.buffer });
       assert.equal(res.kind, 'accepted', `${tag}: iter=${i} accepted`);
       createdIds.push(res.localId);
+      createdBuffers.push(ctrl.find(res.localId).bytes);
     }
     assert.equal(ctrl.getSnapshot().reviews.length, MAX_SESSION_REVIEWS, `${tag}: capped at MAX_SESSION_REVIEWS=${MAX_SESSION_REVIEWS}`);
-    assert.equal(ctrl.find(createdIds[0]), null, `${tag}: oldest evicted`);
+    for (let e = 0; e < 3; e++) {
+      assert.equal(ctrl.find(createdIds[e]), null, `${tag}: evicted idx=${e} absent`);
+      assert.equal(createdBuffers[e].every((b) => b === 0), true, `${tag}: evicted idx=${e} buffer zeroed`);
+    }
     assert.ok(ctrl.find(createdIds.at(-1)) !== null, `${tag}: newest retained`);
 
-    const lastAcceptedId = createdIds.at(-1);
+    // Duplicate re-import reuses identical localId without adding a second entry
+    const dupBytes = new Uint8Array(lastPayloadBytes);
+    const dupRes = await ctrl.importFile({ size: dupBytes.byteLength, arrayBuffer: async () => dupBytes.buffer });
+    assert.deepEqual(dupRes, { kind: 'accepted', localId: createdIds.at(-1) }, `${tag}: duplicate import reuses localId`);
+    assert.equal(ctrl.getSnapshot().reviews.length, MAX_SESSION_REVIEWS, `${tag}: duplicate does not increase review count`);
+
+    // importSample: unknown sample fails FILE_UNREADABLE; 's1' uses injected clock and sets accepted job
+    assert.deepEqual(await ctrl.importSample('missing-sample'), { kind: 'rejected', code: 'FILE_UNREADABLE' }, `${tag}: unknown sample -> FILE_UNREADABLE`);
+    const sampleRes = await ctrl.importSample('s1');
+    assert.equal(sampleRes.kind, 'accepted', `${tag}: importSample('s1') accepted`);
+    assert.equal(ctrl.find(sampleRes.localId)?.source, 'synthetic-sample', `${tag}: sample source tagged`);
+    assert.equal(
+      ctrl.find(sampleRes.localId)?.review.terms.termsHash,
+      makeReviewValue(`sample-${nowSec}`, `sample-${nowSec}`.length).terms.termsHash,
+      `${tag}: sample loader received injected nowSeconds`,
+    );
+
+    const lastAcceptedId = sampleRes.localId;
+    assert.deepEqual(ctrl.getSnapshot().job, { kind: 'accepted', localId: lastAcceptedId }, `${tag}: job points at sample review before remove()`);
     const lastBytesRef = ctrl.find(lastAcceptedId).bytes;
     ctrl.remove(lastAcceptedId);
     assert.equal(ctrl.find(lastAcceptedId), null, `${tag}: remove() evicted review`);
@@ -1535,8 +1562,53 @@ test('PBT: trade review-controller session eviction, loadSaved/deleteSaved/openF
       assert.equal(ctrl.getSnapshot().reviews.some((r) => r.review.terms.termsHash === slowHash), false, `${tag}: slow-one absent from reviews`);
     }
 
-    // 7. cancel() during busy save & busy favorites sets UNKNOWN_OUTCOME and aborts signal; scope lock wipes retained reviews & transient buffers!
+    // 7. cancel() during busy save & busy favorites sets UNKNOWN_OUTCOME and aborts signal; saved reviews survive unsaved eviction;
+    //    scope lock discards non-empty late loadSaved & wipes its bytes (H1); dispose() wipes non-empty retained buffers (M2)
     {
+      // Busy save cancel() (review-controller.ts:293)
+      const busySavePay = new TextEncoder().encode(`busy-save-${randHex(rng, 8)}`);
+      const busySaveRes = await ctrl.importFile({ size: busySavePay.byteLength, arrayBuffer: async () => busySavePay.buffer });
+      assert.equal(busySaveRes.kind, 'accepted', `${tag}: busySave review imported`);
+      const saveEntered = Promise.withResolvers();
+      const saveGate = Promise.withResolvers();
+      let saveSignal = null;
+      saveOverride = async (_source, _bytes, signal) => {
+        saveSignal = signal;
+        saveEntered.resolve();
+        await saveGate.promise;
+        return { ok: true, value: { recordId: randHex(rng, 32) } };
+      };
+      const saveP = ctrl.save(busySaveRes.localId);
+      await saveEntered.promise;
+      try {
+        ctrl.cancel();
+        assert.equal(saveSignal.aborted, true, `${tag}: cancel aborted busy save signal`);
+        assert.equal(ctrl.getSnapshot().saved.kind, 'failed', `${tag}: cancel busy save -> failed`);
+        assert.equal(ctrl.getSnapshot().saved.action, 'save', `${tag}: cancel busy save action=save`);
+        assert.equal(ctrl.getSnapshot().saved.code, 'UNKNOWN_OUTCOME', `${tag}: cancel busy save -> UNKNOWN_OUTCOME`);
+      } finally {
+        saveGate.resolve();
+      }
+      await saveP;
+      assert.equal(ctrl.getSnapshot().saved.code, 'UNKNOWN_OUTCOME', `${tag}: late save reply discarded after cancel`);
+      assert.equal(ctrl.find(busySaveRes.localId)?.savedId, null, `${tag}: late save reply did not mark savedId`);
+
+      // Saved review survives unsaved eviction past MAX_SESSION_REVIEWS (review-controller.ts:150-154)
+      await ctrl.save(busySaveRes.localId);
+      const survivedSavedId = ctrl.find(busySaveRes.localId)?.savedId;
+      assert.match(survivedSavedId, /^[0-9a-f]{32}$/, `${tag}: saved review persisted before eviction test`);
+      const extraUnsavedBufs = [];
+      for (let i = 0; i < MAX_SESSION_REVIEWS + 2; i++) {
+        const p = new TextEncoder().encode(`unsaved-evict-${i}-${randHex(rng, 6)}`);
+        const r = await ctrl.importFile({ size: p.byteLength, arrayBuffer: async () => p.buffer });
+        assert.equal(r.kind, 'accepted', `${tag}: extra unsaved ${i} accepted`);
+        extraUnsavedBufs.push(ctrl.find(r.localId).bytes);
+      }
+      assert.ok(ctrl.find(busySaveRes.localId)?.savedId === survivedSavedId, `${tag}: saved review survived unsaved eviction`);
+      assert.equal(ctrl.getSnapshot().reviews.filter((r) => r.savedId === null).length, MAX_SESSION_REVIEWS, `${tag}: unsaved capped at MAX_SESSION_REVIEWS`);
+      assert.equal(extraUnsavedBufs[0].every((b) => b === 0), true, `${tag}: oldest extra unsaved buffer zeroed on eviction`);
+
+      // Busy favorites cancel() (review-controller.ts:294)
       const favEntered = Promise.withResolvers();
       const favGate = Promise.withResolvers();
       let favSignal = null;
@@ -1558,17 +1630,19 @@ test('PBT: trade review-controller session eviction, loadSaved/deleteSaved/openF
       await favP;
       assert.equal(ctrl.getSnapshot().favorites.code, 'UNKNOWN_OUTCOME', `${tag}: late favorites reply discarded after cancel`);
 
-      // Lock/scope switch triggers clearSession(): wipes retained review buffers and aborts pending loadSaved
+      // Lock/scope switch triggers clearSession(): wipes retained review buffers, aborts pending loadSaved,
+      // AND discards a NON-EMPTY late loadSaved reply while zeroing its transferred buffer (review-controller.ts:349-351,395-397)!
       const retainedBuffers = ctrl.getSnapshot().reviews.map((r) => r.bytes);
       assert.ok(retainedBuffers.length >= 1, `${tag}: at least 1 retained review before lock`);
       const loadEntered = Promise.withResolvers();
       const loadGate = Promise.withResolvers();
       let loadSignal = null;
+      const lateLoadedBuf = new TextEncoder().encode(`late-saved-after-lock-${randHex(rng, 8)}`);
       listOverride = async (signal) => {
         loadSignal = signal;
         loadEntered.resolve();
         await loadGate.promise;
-        return { ok: true, value: { items: [], skipped: 0 } };
+        return { ok: true, value: { items: [{ recordId: randHex(rng, 32), source: 'file', bytes: lateLoadedBuf }], skipped: 0 } };
       };
       const loadP = ctrl.loadSaved();
       await loadEntered.promise;
@@ -1585,12 +1659,24 @@ test('PBT: trade review-controller session eviction, loadSaved/deleteSaved/openF
         loadGate.resolve();
       }
       await loadP;
-      assert.equal(ctrl.getSnapshot().reviews.length, 0, `${tag}: late loadSaved after lock did not repopulate reviews`);
+      assert.equal(ctrl.getSnapshot().reviews.length, 0, `${tag}: non-empty late loadSaved after lock did not repopulate reviews`);
+      assert.equal(lateLoadedBuf.every((b) => b === 0), true, `${tag}: late loadSaved transferred buffer zeroed after lock`);
+
+      // Re-unlock and import a fresh review so ctrl.dispose() wipes a NON-EMPTY retained buffer!
+      unlocked = true;
+      scope++;
+      persistencePort.notify();
+      const preDisposePay = new TextEncoder().encode(`pre-dispose-${randHex(rng, 8)}`);
+      const preDisposeRes = await ctrl.importFile({ size: preDisposePay.byteLength, arrayBuffer: async () => preDisposePay.buffer });
+      assert.equal(preDisposeRes.kind, 'accepted', `${tag}: pre-dispose review accepted`);
+      preDisposeBuf = ctrl.find(preDisposeRes.localId).bytes;
+      assert.equal(preDisposeBuf.some((b) => b !== 0), true, `${tag}: pre-dispose buffer non-zero before dispose()`);
     }
   } finally {
     releaseSlowImport?.();
     ctrl.dispose();
   }
+  assert.equal(preDisposeBuf.every((b) => b === 0), true, `${tag}: dispose() zeroed non-empty retained review buffer`);
   assert.deepEqual(
     await ctrl.importFile({ size: 2, arrayBuffer: async () => new Uint8Array([1, 2]).buffer }),
     { kind: 'stale' },
