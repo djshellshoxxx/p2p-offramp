@@ -22,7 +22,6 @@ const ROLES = ['seller', 'buyer'];
 const NEGOTIATIONS = ['none', 'taken', 'offered', 'accepted', 'rejected', 'cancelled'];
 const ACCEPTANCES = ['absent', 'verified', 'invalid', 'unknown'];
 const CHAIN_STATES = ['absent', 'funded', 'released', 'refunded'];
-const FINALITIES = ['finalized', 'provisional'];
 const FRESHNESS = ['fresh', 'loading', 'stale', 'unavailable', 'reorged'];
 const PENDING = ['approve', 'fund', 'release', 'refund', 'other'];
 
@@ -77,42 +76,60 @@ function compareDecimals(a, b) {
   return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
 }
 
-test('PBT: effectiveRate satisfies exact rational truncation bounds, minimality of places, scale invariance, and monotonicity', () => {
+test('PBT: effectiveRate satisfies exact rational truncation bounds, half-ULP ties, decimal-shift & scale invariance, and monotonicity', () => {
   const seed = 0xd0a1e001;
   const rng = createPrng(seed);
   let exactAtBase = 0;
   let exactAtPlus1 = 0;
   let exactAtPlus2 = 0;
   let truncatedCount = 0;
+  let exactHalfTie = 0;
+  let wouldRoundUpStrict = 0;
   let zeroFiatCount = 0;
   let scaleChecked = 0;
+  let decimalShiftChecked = 0;
+  let fiatShiftChecked = 0;
+  let extremeBoundaryHits = 0;
 
   assert.equal(MAX_RATE_DECIMALS, MAX_FIAT_SCALE_FOR_RATE + 2, `seed=0x${seed.toString(16)} tag=rate-const`);
 
-  // Include adversarial denominators (2, 5, 3, 7, 10, 40, 200, powers of 10, and full u256)
-  for (let i = 0; i < 400; i++) {
+  for (let i = 0; i < 440; i++) {
     const tag = `seed=0x${seed.toString(16)} tag=rate-${i}`;
     let amount;
     let fiat;
     let decimals;
     let fiatScale;
 
-    if (i < 40) {
+    if (i < 24) {
+      // Explicit half-ULP ties (exact 0.5 ulp at fiatScale + 2) & strict > 0.5 ulp truncation witnesses
+      decimals = rng.nextInt(0, 6);
+      fiatScale = rng.nextInt(0, MAX_FIAT_SCALE_FOR_RATE);
+      if (i % 2 === 0) {
+        // rate = (2k+1) / (2 * 10^(fiatScale+2)) => exact half-ULP tie at places = fiatScale + 2!
+        amount = 200n * 10n ** BigInt(decimals + 1);
+        fiat = BigInt(2 * rng.nextInt(0, 50) + 1) * 10n;
+      } else {
+        // rate = 2 / 3 * 10^(-fiatScale) => 0.6666... strict > half-ULP remainder
+        amount = 3n * 10n ** BigInt(decimals);
+        fiat = BigInt(3 * rng.nextInt(0, 100) + 2);
+      }
+    } else if (i < 64) {
       // Craft inputs that hit exact at base, +1, +2, and inexact truncation deterministically
       decimals = rng.nextInt(0, 6);
       fiatScale = rng.nextInt(0, MAX_FIAT_SCALE_FOR_RATE);
       const denomPool = [1n, 2n, 3n, 4n, 5n, 7n, 8n, 10n, 20n, 25n, 40n, 100n, 200n, 300n];
       amount = rng.pick(denomPool) * 10n ** BigInt(decimals);
       fiat = BigInt(rng.nextInt(0, 1000)) * 10n ** BigInt(fiatScale);
-    } else if (i < 50) {
+    } else if (i < 84) {
       // Extreme u256 and 38-decimal boundaries
+      extremeBoundaryHits++;
       decimals = rng.pick([0, 1, 18, 38]);
       fiatScale = rng.pick([0, 2, MAX_FIAT_SCALE_FOR_RATE]);
       amount = rng.pick([1n, 2n, 3n, U256_MAX - 1n, U256_MAX]);
       fiat = rng.pick([0n, 1n, MAX_FIAT_MINOR - 1n, MAX_FIAT_MINOR]);
-    } else if (i < 220) {
-      // Wide medium-range values guaranteeing multiplicative scaling stays well inside u256 & 10^40
-      decimals = rng.nextInt(0, 38);
+    } else if (i < 260) {
+      // Wide medium-range values guaranteeing multiplicative scaling & decimal shifts stay well inside bounds
+      decimals = rng.nextInt(0, 37);
       fiatScale = rng.nextInt(0, MAX_FIAT_SCALE_FOR_RATE);
       amount = rng.bigUint(10n ** 24n - 1n) + 1n;
       fiat = rng.bigUint(10n ** 20n - 1n);
@@ -138,26 +155,27 @@ test('PBT: effectiveRate satisfies exact rational truncation bounds, minimality 
     assert.ok(places >= fiatScale && places <= fiatScale + 2, `${tag}: places in [fiatScale, fiatScale + 2]`);
 
     // Exact rational truncation oracle:
-    // true rate = (fiat * 10^decimals) / (amount * 10^fiatScale)
     const num = fiat * 10n ** BigInt(decimals);
     const den = amount * 10n ** BigInt(fiatScale);
     const shifted = num * 10n ** BigInt(places);
+    const rem = shifted % den;
     assert.ok(parsed.scaled * den <= shifted, `${tag}: must never round up (overstate)`);
     assert.ok(shifted < (parsed.scaled + 1n) * den, `${tag}: must be floor (within 1 ulp)`);
-    assert.equal(parsed.scaled * den === shifted, exact, `${tag}: exact flag must match zero remainder`);
+    assert.equal(rem === 0n, exact, `${tag}: exact flag must match zero remainder`);
 
     if (exact) {
       if (places === fiatScale) exactAtBase++;
       else if (places === fiatScale + 1) exactAtPlus1++;
       else if (places === fiatScale + 2) exactAtPlus2++;
-      // Minimality: if places > fiatScale, smaller precision must NOT have been exact
       if (places > fiatScale) {
         assert.notEqual((num * 10n ** BigInt(places - 1)) % den, 0n, `${tag}: must choose smallest exact places`);
       }
     } else {
       truncatedCount++;
       assert.equal(places, fiatScale + 2, `${tag}: inexact rate must use fiatScale + 2 places`);
-      assert.notEqual(shifted % den, 0n, `${tag}: inexact flag requires non-zero remainder`);
+      assert.notEqual(rem, 0n, `${tag}: inexact flag requires non-zero remainder`);
+      if (2n * rem === den) exactHalfTie++;
+      if (2n * rem > den) wouldRoundUpStrict++;
     }
     if (fiat === 0n) {
       zeroFiatCount++;
@@ -180,7 +198,43 @@ test('PBT: effectiveRate satisfies exact rational truncation bounds, minimality 
       assert.deepEqual(scaledRes.value, res.value, `${tag}: (k*amount, k*fiat) must yield identical rate`);
     }
 
-    // Monotonicity in fiat (increasing fiat never lowers reported rate) & anti-monotonicity in amount
+    // Metamorphic decimal-shift invariance: (amount * 10, decimals + 1) gives identical EffectiveRate
+    if (decimals < 38 && amount <= U256_MAX / 10n) {
+      decimalShiftChecked++;
+      const decShiftRes = effectiveRate({
+        amountBaseUnits: (amount * 10n).toString(),
+        decimals: decimals + 1,
+        fiatMinorUnits: fiat.toString(),
+        fiatScale,
+      });
+      assert.equal(decShiftRes.ok, true, `${tag}: decimal shift must succeed`);
+      assert.deepEqual(decShiftRes.value, res.value, `${tag}: (amount*10, decimals+1) must yield identical rate`);
+    }
+
+    // Metamorphic fiat-scale shift: (fiat * 10, fiatScale + 1) preserves exact values and refines truncated floor monotonically
+    if (fiatScale < MAX_FIAT_SCALE_FOR_RATE && fiat <= MAX_FIAT_MINOR / 10n) {
+      fiatShiftChecked++;
+      const fiatShiftRes = effectiveRate({
+        amountBaseUnits: amount.toString(),
+        decimals,
+        fiatMinorUnits: (fiat * 10n).toString(),
+        fiatScale: fiatScale + 1,
+      });
+      assert.equal(fiatShiftRes.ok, true, `${tag}: fiatScale shift must succeed`);
+      const shiftedParsed = parseDecimal(fiatShiftRes.value.perWholeUnit, `${tag}:fiat-shift`);
+      if (exact) {
+        assert.equal(fiatShiftRes.value.exact, true, `${tag}: exact rate stays exact under fiatScale + 1`);
+        assert.equal(compareDecimals(parsed, shiftedParsed), 0, `${tag}: exact value preserved under fiatScale + 1`);
+      } else {
+        assert.ok(compareDecimals(parsed, shiftedParsed) <= 0, `${tag}: higher precision floor >= lower precision floor`);
+        assert.ok(
+          compareDecimals(shiftedParsed, { scaled: parsed.scaled + 1n, places }) < 0,
+          `${tag}: refined floor stays strictly below prev + 1 ulp`,
+        );
+      }
+    }
+
+    // Monotonicity in fiat & anti-monotonicity in amount
     if (fiat < MAX_FIAT_MINOR) {
       const deltaFiat = BigInt(rng.nextInt(1, 10_000));
       const fiatHi = fiat + deltaFiat <= MAX_FIAT_MINOR ? fiat + deltaFiat : MAX_FIAT_MINOR;
@@ -192,7 +246,7 @@ test('PBT: effectiveRate satisfies exact rational truncation bounds, minimality 
       });
       assert.equal(hiRes.ok, true, `${tag}: higher fiat must succeed`);
       assert.ok(
-        compareDecimals(parseDecimal(res.value.perWholeUnit, tag), parseDecimal(hiRes.value.perWholeUnit, tag)) <= 0,
+        compareDecimals(parsed, parseDecimal(hiRes.value.perWholeUnit, tag)) <= 0,
         `${tag}: rate must be non-decreasing in fiatMinorUnits`,
       );
     }
@@ -207,7 +261,7 @@ test('PBT: effectiveRate satisfies exact rational truncation bounds, minimality 
       });
       assert.equal(loRes.ok, true, `${tag}: higher amount must succeed`);
       assert.ok(
-        compareDecimals(parseDecimal(loRes.value.perWholeUnit, tag), parseDecimal(res.value.perWholeUnit, tag)) <= 0,
+        compareDecimals(parseDecimal(loRes.value.perWholeUnit, tag), parsed) <= 0,
         `${tag}: rate must be non-increasing in amountBaseUnits`,
       );
     }
@@ -217,8 +271,13 @@ test('PBT: effectiveRate satisfies exact rational truncation bounds, minimality 
   assert.ok(exactAtPlus1 > 0, `seed=0x${seed.toString(16)} tag=rate-cov-exact-plus1`);
   assert.ok(exactAtPlus2 > 0, `seed=0x${seed.toString(16)} tag=rate-cov-exact-plus2`);
   assert.ok(truncatedCount > 0, `seed=0x${seed.toString(16)} tag=rate-cov-truncated`);
+  assert.ok(exactHalfTie > 0, `seed=0x${seed.toString(16)} tag=rate-cov-half-ulp-tie`);
+  assert.ok(wouldRoundUpStrict > 0, `seed=0x${seed.toString(16)} tag=rate-cov-strict-round-up`);
   assert.ok(zeroFiatCount > 0, `seed=0x${seed.toString(16)} tag=rate-cov-zero`);
-  assert.ok(scaleChecked > 100, `seed=0x${seed.toString(16)} tag=rate-cov-scale`);
+  assert.ok(scaleChecked > 150, `seed=0x${seed.toString(16)} tag=rate-cov-scale`);
+  assert.ok(decimalShiftChecked > 150, `seed=0x${seed.toString(16)} tag=rate-cov-decimal-shift`);
+  assert.ok(fiatShiftChecked > 150, `seed=0x${seed.toString(16)} tag=rate-cov-fiat-shift`);
+  assert.equal(extremeBoundaryHits, 20, `seed=0x${seed.toString(16)} tag=rate-cov-extreme`);
 
   // Exact refusal boundaries
   const validBase = { amountBaseUnits: '100', decimals: 6, fiatMinorUnits: '250', fiatScale: 2 };
@@ -245,64 +304,146 @@ test('PBT: effectiveRate satisfies exact rational truncation bounds, minimality 
   }
 });
 
-test('PBT: deriveTradeStatus & recommendedFundingDeadline preserve safety, freshness/pending vetoes, device-clock caution, and totality', () => {
+test('PBT: deriveTradeStatus & recommendedFundingDeadline preserve branch semantics, role symmetry, caution-only clock, and totality', () => {
   const seed = 0xd0a1e002;
   const rng = createPrng(seed);
   const statusHits = new Map(TRADE_STATUSES.map(s => [s, 0]));
+  const nonFreshHits = new Map(FRESHNESS.slice(1).map(f => [f, 0]));
   let buyerPayableHits = 0;
   let buyerTooLateToPayHits = 0;
   let sellerTooLateToFundHits = 0;
   let sellerWaitToFundHits = 0;
   let sellerFundEscrowHits = 0;
-  let deviceClockCautioned = 0;
+  let devicePayCautionHits = 0;
+  let deviceFundCautionHits = 0;
   let unknownChainTimeHits = 0;
+  let provisionalHits = 0;
+  let acceptanceInvalidHits = 0;
+  let conflictingRecordsHits = 0;
+  let cancelledHits = 0;
+  let expiredHits = 0;
+  let completedHits = 0;
+  let refundedHits = 0;
+  let refundAvailableHits = 0;
+  let pendingStepHits = 0;
+  let inv9TrueHits = 0;
+  let inv9FalseHits = 0;
+  let laggingClockChecked = 0;
   let deadlineNonNullHits = 0;
   let deadlineNullHits = 0;
+  let deadlineTranslatedHits = 0;
+  let deadlineSemanticTransitionHits = 0;
 
+  const cutoff = BigInt(SELLER_FUNDING_CUTOFF_SECONDS);
+  const margin = BigInt(FUNDING_SUBMISSION_MARGIN_SECONDS);
   assert.equal(
     SELLER_FUNDING_CUTOFF_SECONDS,
     BUYER_PAYMENT_CUTOFF_SECONDS + BUYER_MIN_PAYMENT_WINDOW_SECONDS,
     `seed=0x${seed.toString(16)} tag=status-cutoff-const`,
   );
 
-  // 1. Algebraic oracle for recommendedFundingDeadline across full u64 domain
+  // 1. Algebraic & semantic laws for recommendedFundingDeadline (no reimplementation copy!)
   for (let i = 0; i < 200; i++) {
     const tag = `seed=0x${seed.toString(16)} tag=deadline-${i}`;
-    const accept = i < 10
-      ? rng.pick([0n, BigInt(FUNDING_SUBMISSION_MARGIN_SECONDS) - 1n, BigInt(FUNDING_SUBMISSION_MARGIN_SECONDS), U64_MAX])
+    const accept = i < 12
+      ? rng.pick([0n, margin - 1n, margin, margin + 500n, U64_MAX])
       : rng.bigUint(U64_MAX);
-    const expiry = i < 10
-      ? rng.pick([0n, BigInt(SELLER_FUNDING_CUTOFF_SECONDS) - 1n, BigInt(SELLER_FUNDING_CUTOFF_SECONDS), U64_MAX])
+    const expiry = i < 12
+      ? rng.pick([0n, cutoff - 1n, cutoff, cutoff + 500n, U64_MAX])
       : rng.bigUint(U64_MAX);
 
     const actual = recommendedFundingDeadline(accept.toString(), expiry.toString());
-    const cutoff = BigInt(SELLER_FUNDING_CUTOFF_SECONDS);
-    const margin = BigInt(FUNDING_SUBMISSION_MARGIN_SECONDS);
     if (accept < margin || expiry < cutoff) {
       deadlineNullHits++;
       assert.equal(actual, null, `${tag}: underflow must return null`);
     } else {
       deadlineNonNullHits++;
-      const expected = (accept - margin < expiry - cutoff ? accept - margin : expiry - cutoff).toString();
-      assert.equal(actual, expected, `${tag}: exact min(accept-margin, expiry-cutoff)`);
+      assert.ok(typeof actual === 'string' && /^(?:0|[1-9][0-9]*)$/.test(actual), `${tag}: canonical decimal string`);
+      const rec = BigInt(actual);
+      // Tight upper-bound inequalities: rec + margin <= accept AND rec + cutoff <= expiry, with AT LEAST ONE tight!
+      assert.ok(rec + margin <= accept, `${tag}: respects submission margin`);
+      assert.ok(rec + cutoff <= expiry, `${tag}: respects seller funding cutoff`);
+      assert.ok(rec + margin === accept || rec + cutoff === expiry, `${tag}: must be tight max satisfying both bounds`);
+
+      // Translation equivariance: shifting both inputs by +delta shifts deadline by +delta
+      const delta = BigInt(rng.nextInt(1, 50_000));
+      if (accept <= U64_MAX - delta && expiry <= U64_MAX - delta) {
+        deadlineTranslatedHits++;
+        assert.equal(
+          recommendedFundingDeadline((accept + delta).toString(), (expiry + delta).toString()),
+          (rec + delta).toString(),
+          `${tag}: translation equivariance`,
+        );
+      }
+
+      // Monotonicity: raising accept or expiry never lowers recommendedFundingDeadline
+      if (accept < U64_MAX) {
+        const raisedAccept = recommendedFundingDeadline((accept + 1n).toString(), expiry.toString());
+        assert.ok(BigInt(raisedAccept) >= rec, `${tag}: monotonic in acceptBefore`);
+      }
+      if (expiry < U64_MAX) {
+        const raisedExpiry = recommendedFundingDeadline(accept.toString(), (expiry + 1n).toString());
+        assert.ok(BigInt(raisedExpiry) >= rec, `${tag}: monotonic in escrowExpiry`);
+      }
+
+      // Semantic boundary witness against deriveTradeStatus at rec - 1 vs rec
+      if (
+        rec > 0n &&
+        accept < expiry &&
+        rec < accept &&
+        expiry - rec >= BigInt(MIN_ESCROW_SECONDS) &&
+        expiry - (rec - 1n) <= BigInt(MAX_ESCROW_SECONDS)
+      ) {
+        deadlineSemanticTransitionHits++;
+        const base = {
+          role: 'seller',
+          negotiation: 'accepted',
+          peerAcceptance: 'verified',
+          chain: { state: 'absent', finality: 'finalized', freshness: 'fresh' },
+          pendingActions: [],
+          deviceTimeSeconds: null,
+          acceptBeforeSeconds: accept.toString(),
+          escrowExpirySeconds: expiry.toString(),
+        };
+        const justBefore = deriveTradeStatus({ ...base, chainTimeSeconds: (rec - 1n).toString() });
+        const exactAt = deriveTradeStatus({ ...base, chainTimeSeconds: rec.toString() });
+        assert.equal(justBefore.nextAction, 'fund-escrow', `${tag}: rec - 1 must still recommend fund-escrow`);
+        assert.equal(exactAt.nextAction, 'too-late-to-fund', `${tag}: exact rec must transition to too-late-to-fund`);
+      }
     }
   }
-  assert.ok(deadlineNonNullHits > 0 && deadlineNullHits > 0, `seed=0x${seed.toString(16)} tag=deadline-coverage`);
-  assert.equal(recommendedFundingDeadline(null, '5000'), null, `seed=0x${seed.toString(16)} tag=deadline-null-accept`);
-  assert.equal(recommendedFundingDeadline('5000', null), null, `seed=0x${seed.toString(16)} tag=deadline-null-expiry`);
-  assert.equal(recommendedFundingDeadline((U64_MAX + 1n).toString(), '5000'), null, `seed=0x${seed.toString(16)} tag=deadline-u64-overflow`);
+  assert.ok(deadlineNonNullHits > 0 && deadlineNullHits > 0 && deadlineTranslatedHits > 50, `seed=0x${seed.toString(16)} tag=deadline-coverage`);
+  assert.ok(deadlineSemanticTransitionHits > 0, `seed=0x${seed.toString(16)} tag=deadline-semantic-transition`);
+
+  // Invalid format refusals on recommendedFundingDeadline
+  for (const [label, a, e] of [
+    ['null-accept', null, '5000'],
+    ['null-expiry', '5000', null],
+    ['u64-overflow', (U64_MAX + 1n).toString(), '5000'],
+    ['leading-zero', '05000', '10000'],
+    ['negative', '-1', '10000'],
+    ['empty', '', '10000'],
+    ['float', '5000.5', '10000'],
+    ['number', 5000, '10000'],
+    ['undefined', undefined, '10000'],
+    ['object', {}, '10000'],
+  ]) {
+    assert.equal(recommendedFundingDeadline(a, e), null, `seed=0x${seed.toString(16)} tag=deadline-bad-${label}`);
+  }
 
   // 2. Comprehensive randomized state-space sweep for deriveTradeStatus
-  for (let i = 0; i < 800; i++) {
+  for (let i = 0; i < 900; i++) {
     const tag = `seed=0x${seed.toString(16)} tag=status-${i}`;
     const preFundingRegime = i % 10 === 0;
-    const role = rng.pick(ROLES);
+    const fundedBuyerRegime = i % 10 === 1;
+    const role = fundedBuyerRegime ? 'buyer' : rng.pick(ROLES);
     const negotiation = preFundingRegime ? 'accepted' : rng.pick(NEGOTIATIONS);
     const peerAcceptance = preFundingRegime ? 'verified' : rng.pick(ACCEPTANCES);
 
-    // Bias freshness toward 'fresh' (65%) so non-indeterminate states get deep coverage
     const chain = preFundingRegime
       ? { state: 'absent', finality: 'finalized', freshness: 'fresh' }
+      : fundedBuyerRegime
+      ? { state: 'funded', finality: 'finalized', freshness: 'fresh' }
       : rng.nextInt(0, 9) === 0
       ? null
       : {
@@ -311,13 +452,11 @@ test('PBT: deriveTradeStatus & recommendedFundingDeadline preserve safety, fresh
           freshness: rng.nextInt(0, 9) < 7 ? 'fresh' : rng.pick(FRESHNESS.slice(1)),
         };
 
-    // Bias pendingActions toward empty (80%) so settled/in-escrow/accepted paths get deep coverage
-    const pendingCount = preFundingRegime ? 0 : (rng.nextInt(0, 4) === 0 ? rng.nextInt(1, 3) : 0);
+    const pendingCount = (preFundingRegime || fundedBuyerRegime) ? 0 : (rng.nextInt(0, 4) === 0 ? rng.nextInt(1, 3) : 0);
     const pendingActions = Array.from({ length: pendingCount }, () => rng.pick(PENDING));
 
-    // Generate valid deadlines (acceptBefore < expiry when both non-null) and interesting clock offsets
     const baseTime = BigInt(rng.nextInt(1_000_000, 10_000_000));
-    const hasTerms = preFundingRegime || rng.nextInt(0, 9) > 0;
+    const hasTerms = preFundingRegime || fundedBuyerRegime || rng.nextInt(0, 9) > 0;
     const acceptBefore = hasTerms ? baseTime + BigInt(rng.pick([50, 120, 600, 3000, 10_000])) : null;
     const escrowDuration = BigInt(rng.pick([MIN_ESCROW_SECONDS - 1, MIN_ESCROW_SECONDS, SELLER_FUNDING_CUTOFF_SECONDS, 5000, MAX_ESCROW_SECONDS, MAX_ESCROW_SECONDS + 5000]));
     let expiry = hasTerms ? baseTime + escrowDuration : null;
@@ -325,15 +464,14 @@ test('PBT: deriveTradeStatus & recommendedFundingDeadline preserve safety, fresh
       expiry = acceptBefore + BigInt(rng.pick([1, MIN_ESCROW_SECONDS, SELLER_FUNDING_CUTOFF_SECONDS + 100]));
     }
 
-    const chainTimeOffset = preFundingRegime ? rng.pick([-500, 0, 50]) : rng.pick([null, -500, 0, 50, 500, 2000, 5000, 100_000]);
+    const chainTimeOffset = (preFundingRegime || fundedBuyerRegime) ? rng.pick([-500, 0, 50]) : rng.pick([null, -500, 0, 50, 500, 2000, 5000, 100_000]);
     let chainTime = chainTimeOffset === null ? null : baseTime + BigInt(chainTimeOffset);
-    // Also probe exact boundary points relative to acceptBefore and expiry
-    if (expiry !== null && !preFundingRegime && i % 5 === 0) {
+    if (expiry !== null && !preFundingRegime && !fundedBuyerRegime && i % 5 === 0) {
       const boundaryOffsets = [
         -BigInt(MAX_ESCROW_SECONDS) - 1n,
         -BigInt(MAX_ESCROW_SECONDS),
-        -BigInt(SELLER_FUNDING_CUTOFF_SECONDS) - 1n,
-        -BigInt(SELLER_FUNDING_CUTOFF_SECONDS),
+        -cutoff - 1n,
+        -cutoff,
         -BigInt(BUYER_PAYMENT_CUTOFF_SECONDS) - 1n,
         -BigInt(BUYER_PAYMENT_CUTOFF_SECONDS),
         -BigInt(BUYER_PAYMENT_CUTOFF_SECONDS) + 1n,
@@ -366,7 +504,7 @@ test('PBT: deriveTradeStatus & recommendedFundingDeadline preserve safety, fresh
     assertDeepFrozen(out, tag);
     statusHits.set(out.status, (statusHits.get(out.status) ?? 0) + 1);
 
-    // Invariant 1: Never authorizes; terminal matches TRADE_STATUS_MODEL
+    // Universal invariants
     assert.equal(out.authorizes, false, `${tag}: authorizes must always be false`);
     assert.equal(out.terminal, TRADE_STATUS_MODEL.statuses[out.status].terminal, `${tag}: terminal must match model`);
     if (role === 'seller') {
@@ -374,35 +512,30 @@ test('PBT: deriveTradeStatus & recommendedFundingDeadline preserve safety, fresh
     } else {
       assert.ok(out.paymentGuidance === 'do-not-pay' || out.paymentGuidance === 'follow-agreed-instructions', `${tag}: buyer paymentGuidance domain`);
     }
-
-    // Invariant 2: G08 Freshness veto overrides EVERYTHING
-    if (chain !== null && chain.freshness !== 'fresh') {
-      assert.equal(out.status, 'indeterminate', `${tag}: stale/unhealthy chain must yield indeterminate`);
-      assert.equal(out.reason, `chain-${chain.freshness}`, `${tag}: chain freshness reason`);
-      assert.equal(out.evidence, 'none', `${tag}: unhealthy chain evidence must be none`);
-      assert.equal(out.nextAction, 'refresh', `${tag}: unhealthy chain nextAction must be refresh`);
-      assert.notEqual(out.paymentGuidance, 'follow-agreed-instructions', `${tag}: never advise pay on unhealthy chain`);
+    if (out.terminal || out.status === 'refund-available') {
+      assert.equal(out.releaseRequirements.length, 0, `${tag}: terminal/refund-available must have empty releaseRequirements`);
+    } else if (out.releaseRequirements.length > 0) {
+      const manualReq = out.releaseRequirements.find(r => r.id === 'seller-confirmed-bank-receipt');
+      assert.equal(manualReq?.state, 'manual', `${tag}: bank receipt check must always be manual`);
     }
 
-    // Invariant 3: G12 Unresolved pending actions block settled/in-escrow labels
-    if ((chain === null || chain.freshness === 'fresh') && pendingActions.length > 0) {
-      assert.equal(out.status, 'awaiting-confirmation', `${tag}: pending actions must yield awaiting-confirmation`);
-      assert.equal(out.nextAction, 'reconcile-pending', `${tag}: pending actions nextAction`);
-      assert.notEqual(out.paymentGuidance, 'follow-agreed-instructions', `${tag}: never advise pay with pending tx`);
-      if (out.releaseRequirements.length > 0) {
-        const req = out.releaseRequirements.find(r => r.id === 'no-pending-transactions');
-        assert.equal(req?.state, 'unmet', `${tag}: no-pending-transactions must be unmet`);
-      }
+    // Metamorphic role symmetry: flipping seller <-> buyer must preserve status, reason, evidence, terminal, releaseRequirements
+    const flipped = deriveTradeStatus({ ...input, role: role === 'seller' ? 'buyer' : 'seller' });
+    assert.equal(flipped.status, out.status, `${tag}: role symmetry status`);
+    assert.equal(flipped.reason, out.reason, `${tag}: role symmetry reason`);
+    assert.equal(flipped.evidence, out.evidence, `${tag}: role symmetry evidence`);
+    assert.equal(flipped.terminal, out.terminal, `${tag}: role symmetry terminal`);
+    assert.deepEqual(flipped.releaseRequirements, out.releaseRequirements, `${tag}: role symmetry releaseRequirements`);
+
+    // Lagging device clock invariance: deviceTime < chainTime must match deviceTime === null
+    if (chainTime !== null && chainTime > 0n) {
+      laggingClockChecked++;
+      const lagView = deriveTradeStatus({ ...input, deviceTimeSeconds: (chainTime - 1n).toString() });
+      const nullDevView = deriveTradeStatus({ ...input, deviceTimeSeconds: null });
+      assert.deepEqual(lagView, nullDevView, `${tag}: lagging deviceTime must equal null deviceTime`);
     }
 
-    // Invariant 4: Finalized settlement authority
-    if (['completed', 'refunded', 'in-escrow', 'refund-available'].includes(out.status)) {
-      assert.equal(chain?.freshness, 'fresh', `${tag}: settled/escrow status requires fresh chain`);
-      assert.equal(chain?.finality, 'finalized', `${tag}: settled/escrow status requires finalized chain`);
-      assert.equal(pendingActions.length, 0, `${tag}: settled/escrow status requires 0 pending`);
-    }
-
-    // Invariant 5: Unknown chain time never opens payment, expiry, or refund-available
+    // Unknown chain time safety
     if (chainTime === null) {
       unknownChainTimeHits++;
       assert.notEqual(out.paymentGuidance, 'follow-agreed-instructions', `${tag}: unknown chainTime must never tell buyer to pay`);
@@ -412,43 +545,151 @@ test('PBT: deriveTradeStatus & recommendedFundingDeadline preserve safety, fresh
       assert.notEqual(beforeReq?.state, 'met', `${tag}: unknown chainTime cannot mark before-refund-deadline met`);
     }
 
-    // Invariant 6: Buyer payment cutoff exactness under finalized funded escrow
-    if (
-      chain?.freshness === 'fresh' &&
-      chain.finality === 'finalized' &&
-      chain.state === 'funded' &&
-      pendingActions.length === 0 &&
-      role === 'buyer' &&
-      chainTime !== null &&
-      expiry !== null
-    ) {
-      const adviceTime = deviceTime !== null && deviceTime > chainTime ? deviceTime : chainTime;
-      const shouldPay = chainTime < expiry && expiry - adviceTime >= BigInt(BUYER_PAYMENT_CUTOFF_SECONDS);
-      assert.equal(
-        out.paymentGuidance === 'follow-agreed-instructions',
-        shouldPay,
-        `${tag}: buyer paymentGuidance must match exact BUYER_PAYMENT_CUTOFF_SECONDS rule`,
-      );
-      if (shouldPay) buyerPayableHits++;
-      else if (chainTime < expiry) buyerTooLateToPayHits++;
+    // Branch-complete transition semantics (precedence 1 -> 5)
+    const adviceTime = chainTime === null ? null : (deviceTime !== null && deviceTime > chainTime ? deviceTime : chainTime);
+    if (chain !== null && chain.freshness !== 'fresh') {
+      nonFreshHits.set(chain.freshness, (nonFreshHits.get(chain.freshness) ?? 0) + 1);
+      assert.equal(out.status, 'indeterminate', `${tag}: unhealthy chain -> indeterminate`);
+      assert.equal(out.reason, `chain-${chain.freshness}`, `${tag}: unhealthy chain reason`);
+      assert.equal(out.evidence, 'none', `${tag}: unhealthy chain evidence`);
+      assert.equal(out.nextAction, 'refresh', `${tag}: unhealthy chain nextAction`);
+      assert.notEqual(out.paymentGuidance, 'follow-agreed-instructions', `${tag}: never advise pay on unhealthy chain`);
+    } else if (pendingActions.length > 0) {
+      pendingStepHits++;
+      assert.equal(out.status, 'awaiting-confirmation', `${tag}: pending -> awaiting-confirmation`);
+      assert.equal(out.nextAction, 'reconcile-pending', `${tag}: pending nextAction`);
+      assert.notEqual(out.paymentGuidance, 'follow-agreed-instructions', `${tag}: never advise pay with pending tx`);
+      const kinds = new Set(pendingActions);
+      const expectedProg = [...kinds].every(k => k === 'approve' || k === 'fund')
+        ? { current: 'fund', path: 'release' }
+        : kinds.size === 1 && kinds.has('release')
+        ? { current: 'release', path: 'release' }
+        : kinds.size === 1 && kinds.has('refund')
+        ? { current: 'release', path: 'refund' }
+        : null;
+      assert.deepEqual(out.progress, expectedProg, `${tag}: pending progress mapping`);
+      if (out.releaseRequirements.length > 0) {
+        const req = out.releaseRequirements.find(r => r.id === 'no-pending-transactions');
+        assert.equal(req?.state, 'unmet', `${tag}: no-pending-transactions must be unmet`);
+      }
+    } else if (chain !== null && chain.state !== 'absent' && chain.finality !== 'finalized') {
+      provisionalHits++;
+      assert.equal(out.status, 'awaiting-confirmation', `${tag}: provisional chain -> awaiting-confirmation`);
+      assert.equal(out.evidence, 'chain-provisional', `${tag}: provisional chain evidence`);
+      assert.equal(out.nextAction, 'wait-for-confirmation', `${tag}: provisional nextAction`);
+      const expectedProg = chain.state === 'funded'
+        ? { current: 'fund', path: 'release' }
+        : { current: 'release', path: chain.state === 'refunded' ? 'refund' : 'release' };
+      assert.deepEqual(out.progress, expectedProg, `${tag}: provisional progress`);
+    } else if (chain?.state === 'released') {
+      completedHits++;
+      assert.equal(out.status, 'completed', `${tag}: finalized released -> completed`);
+      assert.equal(out.evidence, 'chain-finalized', `${tag}: completed evidence`);
+      assert.equal(out.nextAction, role === 'buyer' ? 'check-wallet-keep-receipt' : 'keep-receipt', `${tag}: completed nextAction`);
+      assert.deepEqual(out.progress, { current: 'done', path: 'release' }, `${tag}: completed progress`);
+    } else if (chain?.state === 'refunded') {
+      refundedHits++;
+      assert.equal(out.status, 'refunded', `${tag}: finalized refunded -> refunded`);
+      assert.equal(out.evidence, 'chain-finalized', `${tag}: refunded evidence`);
+      assert.equal(out.nextAction, role === 'buyer' ? 'if-paid-contact-seller' : 'check-refund-return-payment', `${tag}: refunded nextAction`);
+      assert.deepEqual(out.progress, { current: 'done', path: 'refund' }, `${tag}: refunded progress`);
+    } else if (chain?.state === 'funded') {
+      assert.equal(out.evidence, 'chain-finalized', `${tag}: funded evidence`);
+      if (chainTime === null || expiry === null) {
+        assert.equal(out.status, 'in-escrow', `${tag}: funded unknown time -> in-escrow`);
+        assert.equal(out.nextAction, 'refresh', `${tag}: funded unknown time -> refresh`);
+        assert.deepEqual(out.progress, { current: 'pay', path: 'release' }, `${tag}: funded unknown time progress`);
+      } else if (chainTime >= expiry) {
+        refundAvailableHits++;
+        assert.equal(out.status, 'refund-available', `${tag}: funded at/after expiry -> refund-available`);
+        assert.equal(out.nextAction, role === 'seller' ? 'refund-escrow' : 'do-not-pay-contact-seller', `${tag}: refund-available nextAction`);
+        assert.deepEqual(out.progress, { current: 'release', path: 'refund' }, `${tag}: refund-available progress`);
+      } else {
+        assert.equal(out.status, 'in-escrow', `${tag}: funded before expiry -> in-escrow`);
+        if (role === 'seller') {
+          assert.equal(out.nextAction, 'check-bank-then-release', `${tag}: seller in-escrow nextAction`);
+          assert.deepEqual(out.progress, { current: 'pay', path: 'release' }, `${tag}: seller in-escrow progress`);
+        } else {
+          const shouldPay = expiry - adviceTime >= BigInt(BUYER_PAYMENT_CUTOFF_SECONDS);
+          assert.equal(out.paymentGuidance === 'follow-agreed-instructions', shouldPay, `${tag}: buyer paymentGuidance cutoff`);
+          assert.equal(out.nextAction, shouldPay ? 'pay-with-agreed-instructions' : 'too-late-to-pay', `${tag}: buyer in-escrow nextAction`);
+          assert.deepEqual(out.progress, { current: shouldPay ? 'pay' : 'release', path: 'release' }, `${tag}: buyer in-escrow progress`);
+          if (shouldPay) buyerPayableHits++;
+          else buyerTooLateToPayHits++;
+        }
+      }
+    } else {
+      // Chain absent or null, 0 pending
+      const known = chain !== null && chainTime !== null;
+      const fundingClosed = known && ((acceptBefore !== null && chainTime >= acceptBefore) ||
+        (expiry !== null && expiry - chainTime < BigInt(MIN_ESCROW_SECONDS)));
+      const fundingNotOpen = known && expiry !== null && expiry - chainTime > BigInt(MAX_ESCROW_SECONDS);
+      const fundingTooLate = known && ((expiry !== null && expiry - adviceTime <= cutoff) ||
+        (acceptBefore !== null && acceptBefore - adviceTime <= margin));
+
+      if (peerAcceptance === 'invalid') {
+        acceptanceInvalidHits++;
+        assert.equal(out.status, 'indeterminate', `${tag}: invalid acceptance -> indeterminate`);
+        assert.equal(out.reason, 'acceptance-invalid', `${tag}: acceptance-invalid reason`);
+        assert.equal(out.nextAction, 'start-new-negotiation', `${tag}: acceptance-invalid nextAction`);
+      } else if (negotiation === 'rejected' || negotiation === 'cancelled') {
+        if (peerAcceptance === 'verified') {
+          conflictingRecordsHits++;
+          assert.equal(out.status, 'indeterminate', `${tag}: cancelled+verified -> indeterminate`);
+          assert.equal(out.reason, 'conflicting-records', `${tag}: conflicting-records reason`);
+          assert.equal(out.nextAction, 'refresh', `${tag}: conflicting-records nextAction`);
+        } else {
+          cancelledHits++;
+          assert.equal(out.status, 'cancelled', `${tag}: rejected/cancelled -> cancelled`);
+          assert.equal(out.evidence, 'local', `${tag}: cancelled evidence`);
+          assert.equal(out.nextAction, 'start-new-negotiation', `${tag}: cancelled nextAction`);
+        }
+      } else if (fundingClosed) {
+        expiredHits++;
+        assert.equal(out.status, 'expired', `${tag}: closed funding window -> expired`);
+        assert.equal(out.evidence, chain.finality === 'finalized' ? 'chain-finalized' : 'chain-provisional', `${tag}: expired evidence`);
+        assert.equal(out.nextAction, 'start-new-negotiation', `${tag}: expired nextAction`);
+      } else if (peerAcceptance === 'verified') {
+        assert.equal(out.status, 'accepted', `${tag}: verified acceptance -> accepted`);
+        assert.equal(out.evidence, 'peer-signed', `${tag}: accepted evidence`);
+        if (fundingTooLate) {
+          assert.equal(out.nextAction, 'too-late-to-fund', `${tag}: accepted too-late-to-fund`);
+          assert.equal(out.progress, null, `${tag}: accepted too-late-to-fund progress null`);
+        } else {
+          const wantAction = !known ? 'refresh' : role === 'buyer' ? 'wait-for-funding' : fundingNotOpen ? 'wait-to-fund' : 'fund-escrow';
+          assert.equal(out.nextAction, wantAction, `${tag}: accepted nextAction`);
+        }
+        // Consistency between recommendedFundingDeadline and too-late-to-fund
+        if (known && acceptBefore !== null && expiry !== null) {
+          const rec = recommendedFundingDeadline(acceptBefore.toString(), expiry.toString());
+          const shouldBeTooLate = rec === null || adviceTime >= BigInt(rec);
+          assert.equal(out.nextAction === 'too-late-to-fund', shouldBeTooLate, `${tag}: too-late-to-fund agrees with rec=${rec}`);
+          if (shouldBeTooLate) inv9TrueHits++;
+          else inv9FalseHits++;
+        }
+      } else if (negotiation === 'none') {
+        assert.equal(out.status, 'indeterminate', `${tag}: none -> indeterminate`);
+        assert.equal(out.reason, 'acceptance-unverified', `${tag}: none reason`);
+      } else if (negotiation === 'accepted' && peerAcceptance === 'unknown') {
+        assert.equal(out.status, 'indeterminate', `${tag}: accepted+unknown -> indeterminate`);
+        assert.equal(out.reason, 'acceptance-unverified', `${tag}: accepted+unknown reason`);
+        assert.equal(out.nextAction, 'refresh', `${tag}: accepted+unknown nextAction`);
+      } else {
+        assert.equal(out.status, 'proposed', `${tag}: open negotiation -> proposed`);
+        assert.equal(out.evidence, 'local', `${tag}: proposed evidence`);
+        if (fundingTooLate) {
+          assert.equal(out.nextAction, 'too-late-to-fund', `${tag}: proposed too-late-to-fund`);
+        }
+      }
     }
 
-    // Invariant 7: Release requirements structure & manual bank receipt
-    if (out.terminal || out.status === 'refund-available') {
-      assert.equal(out.releaseRequirements.length, 0, `${tag}: terminal/refund-available must have empty releaseRequirements`);
-    } else if (out.releaseRequirements.length > 0) {
-      const manualReq = out.releaseRequirements.find(r => r.id === 'seller-confirmed-bank-receipt');
-      assert.equal(manualReq?.state, 'manual', `${tag}: bank receipt check must always be manual`);
-    }
-
-    // Track action coverage
     if (out.nextAction === 'too-late-to-fund') sellerTooLateToFundHits++;
     if (out.nextAction === 'wait-to-fund') sellerWaitToFundHits++;
     if (out.nextAction === 'fund-escrow') sellerFundEscrowHits++;
 
-    // Invariant 8: Device clock caution-only monotonicity (raising deviceTime NEVER changes status/evidence and NEVER loosens caution)
+    // Device clock caution-only monotonicity
     if (chainTime !== null) {
-      const laterDevice = (deviceTime !== null && deviceTime > chainTime ? deviceTime : chainTime) + BigInt(rng.pick([1, 600, 3600]));
+      const laterDevice = adviceTime + BigInt(rng.pick([1, 600, 3600]));
       if (laterDevice <= U64_MAX) {
         const cautious = deriveTradeStatus({ ...input, deviceTimeSeconds: laterDevice.toString() });
         assert.equal(cautious.status, out.status, `${tag}: advancing deviceTime must never change status`);
@@ -460,52 +701,41 @@ test('PBT: deriveTradeStatus & recommendedFundingDeadline preserve safety, fresh
           assert.equal(cautious.nextAction, 'too-late-to-fund', `${tag}: advancing deviceTime must never undo too-late-to-fund`);
         }
         if (out.paymentGuidance === 'follow-agreed-instructions' && cautious.paymentGuidance === 'do-not-pay') {
-          deviceClockCautioned++;
+          devicePayCautionHits++;
         }
         if (out.nextAction === 'fund-escrow' && cautious.nextAction === 'too-late-to-fund') {
-          deviceClockCautioned++;
+          deviceFundCautionHits++;
         }
       }
     }
-
-    // Invariant 9: Consistency between recommendedFundingDeadline and too-late-to-fund on accepted fresh-absent trade
-    if (
-      chain?.freshness === 'fresh' &&
-      chain.state === 'absent' &&
-      pendingActions.length === 0 &&
-      peerAcceptance === 'verified' &&
-      negotiation !== 'rejected' &&
-      negotiation !== 'cancelled' &&
-      chainTime !== null &&
-      acceptBefore !== null &&
-      expiry !== null &&
-      chainTime < acceptBefore &&
-      expiry - chainTime >= BigInt(MIN_ESCROW_SECONDS)
-    ) {
-      const rec = recommendedFundingDeadline(acceptBefore.toString(), expiry.toString());
-      const adviceTime = deviceTime !== null && deviceTime > chainTime ? deviceTime : chainTime;
-      const shouldBeTooLate = rec === null || adviceTime >= BigInt(rec);
-      assert.equal(
-        out.nextAction === 'too-late-to-fund',
-        shouldBeTooLate,
-        `${tag}: too-late-to-fund must agree with recommendedFundingDeadline=${rec}`,
-      );
-    }
   }
 
-  // Non-vacuity: EVERY single one of the 10 TRADE_STATUSES & critical branches must have been hit!
+  // Non-vacuity checks across EVERY status, freshness veto, branch, and metamorphic counter
   for (const status of TRADE_STATUSES) {
-    assert.ok((statusHits.get(status) ?? 0) > 0, `seed=0x${seed.toString(16)} tag=status-hit-${status}: must exercise ${status}`);
+    assert.ok((statusHits.get(status) ?? 0) > 0, `seed=0x${seed.toString(16)} tag=status-hit-${status}`);
+  }
+  for (const f of FRESHNESS.slice(1)) {
+    assert.ok((nonFreshHits.get(f) ?? 0) > 0, `seed=0x${seed.toString(16)} tag=nonfresh-hit-${f}`);
   }
   assert.ok(buyerPayableHits > 0, `seed=0x${seed.toString(16)} tag=cov-buyer-payable`);
   assert.ok(buyerTooLateToPayHits > 0, `seed=0x${seed.toString(16)} tag=cov-buyer-too-late`);
   assert.ok(sellerTooLateToFundHits > 0, `seed=0x${seed.toString(16)} tag=cov-too-late-to-fund`);
   assert.ok(sellerWaitToFundHits > 0, `seed=0x${seed.toString(16)} tag=cov-wait-to-fund`);
   assert.ok(sellerFundEscrowHits > 0, `seed=0x${seed.toString(16)} tag=cov-fund-escrow`);
-  assert.ok(deviceClockCautioned > 0, `seed=0x${seed.toString(16)} tag=cov-device-clock-cautioned`);
+  assert.ok(devicePayCautionHits > 0, `seed=0x${seed.toString(16)} tag=cov-device-pay-caution`);
+  assert.ok(deviceFundCautionHits > 0, `seed=0x${seed.toString(16)} tag=cov-device-fund-caution`);
   assert.ok(unknownChainTimeHits > 0, `seed=0x${seed.toString(16)} tag=cov-unknown-chain-time`);
+  assert.ok(provisionalHits > 0, `seed=0x${seed.toString(16)} tag=cov-provisional`);
+  assert.ok(acceptanceInvalidHits > 0, `seed=0x${seed.toString(16)} tag=cov-acceptance-invalid`);
+  assert.ok(conflictingRecordsHits > 0, `seed=0x${seed.toString(16)} tag=cov-conflicting-records`);
+  assert.ok(cancelledHits > 0, `seed=0x${seed.toString(16)} tag=cov-cancelled`);
+  assert.ok(expiredHits > 0, `seed=0x${seed.toString(16)} tag=cov-expired`);
+  assert.ok(completedHits > 0 && refundedHits > 0 && refundAvailableHits > 0, `seed=0x${seed.toString(16)} tag=cov-settled`);
+  assert.ok(pendingStepHits > 0, `seed=0x${seed.toString(16)} tag=cov-pending-step`);
+  assert.ok(inv9TrueHits > 0 && inv9FalseHits > 0, `seed=0x${seed.toString(16)} tag=cov-inv9-both`);
+  assert.ok(laggingClockChecked > 200, `seed=0x${seed.toString(16)} tag=cov-lagging-clock`);
 
-  // 3. Totality & hostile reflection: never throws, 0 getter hits, yields indeterminate/invalid-input
+  // 3. Totality & hostile reflection (non-throwing Proxy descriptors & prototypes, 0 getter hits)
   let getterHits = 0;
   const validSample = {
     role: 'buyer',

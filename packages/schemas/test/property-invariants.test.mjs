@@ -113,6 +113,19 @@ function assertDeepFrozen(value, ctx, seen = new Set()) {
   }
 }
 
+function assertAllObjectsNullProto(value, ctx, seen = new Set()) {
+  if (value === null || typeof value !== 'object' || seen.has(value)) return;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) assertAllObjectsNullProto(value[i], `${ctx}[${i}]`, seen);
+    return;
+  }
+  assert.equal(Object.getPrototypeOf(value), null, `${ctx}: expected null prototype on parsed object`);
+  for (const key of Object.keys(value)) {
+    assertAllObjectsNullProto(value[key], `${ctx}.${key}`, seen);
+  }
+}
+
 function normalizeNullProto(value) {
   if (value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map(normalizeNullProto);
@@ -163,7 +176,7 @@ function shuffleKeys(rng, obj) {
 }
 
 function makeValidRegistry(rng) {
-  const netCount = rng.nextInt(1, 4);
+  const netCount = rng.nextInt(2, 4);
   const usedIds = new Set();
   const usedChainIdentities = new Set();
   const networks = [];
@@ -206,7 +219,7 @@ function makeValidRegistry(rng) {
         transferPolicy: 'exact-transfer',
       });
     }
-    const tokenCount = rng.nextInt(hasNative ? 0 : 1, 3);
+    const tokenCount = rng.nextInt(hasNative ? 1 : 2, 3);
     const usedAddrs = new Set();
     for (let a = 0; a < tokenCount; a++) {
       let addr;
@@ -221,7 +234,7 @@ function makeValidRegistry(rng) {
       });
     }
 
-    const depCount = rng.nextInt(0, 2);
+    const depCount = rng.nextInt(1, 2);
     const deployments = [];
     const usedDepAddrs = new Set();
     for (let d = 0; d < depCount; d++) {
@@ -288,6 +301,7 @@ test('PBT: parseStrictJsonBytes matches JSON.parse oracle on bounded domain and 
   let objectCases = 0;
   let arrayCases = 0;
   let primitiveCases = 0;
+  let subarrayCases = 0;
 
   for (let i = 0; i < 160; i++) {
     const tag = `seed=0x${seed.toString(16)} tag=strict-json-${i}`;
@@ -300,6 +314,19 @@ test('PBT: parseStrictJsonBytes matches JSON.parse oracle on bounded domain and 
     const bytes = utf8.encode(text);
     const parsed = parseStrictJsonBytes(bytes, bytes.byteLength);
     assert.deepEqual(normalizeNullProto(parsed), JSON.parse(text), `${tag}: oracle mismatch`);
+    // Recursive null-prototype check across all nested objects
+    assertAllObjectsNullProto(parsed, `${tag}:null-proto`);
+
+    // Non-zero byteOffset Uint8Array subarray parity
+    const padBefore = rng.nextInt(1, 7);
+    const padAfter = rng.nextInt(1, 7);
+    const backing = new Uint8Array(padBefore + bytes.byteLength + padAfter);
+    backing.fill(0xff);
+    backing.set(bytes, padBefore);
+    const view = backing.subarray(padBefore, padBefore + bytes.byteLength);
+    const parsedSub = parseStrictJsonBytes(view, bytes.byteLength);
+    assert.deepEqual(normalizeNullProto(parsedSub), JSON.parse(text), `${tag}: subarray byteOffset mismatch`);
+    subarrayCases++;
 
     if (bytes.byteLength > 0) {
       assert.throws(
@@ -308,14 +335,10 @@ test('PBT: parseStrictJsonBytes matches JSON.parse oracle on bounded domain and 
         `${tag}: exact maxBytes - 1 must refuse with LIMIT_EXCEEDED`,
       );
     }
-    // Null-prototype invariant on parsed objects
-    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      assert.equal(Object.getPrototypeOf(parsed), null, `${tag}: parsed object must have null prototype`);
-    }
   }
-  assert.ok(objectCases > 0 && arrayCases > 0 && primitiveCases > 0, `seed=0x${seed.toString(16)} tag=strict-json-coverage`);
+  assert.ok(objectCases > 0 && arrayCases > 0 && primitiveCases > 0 && subarrayCases === 160, `seed=0x${seed.toString(16)} tag=strict-json-coverage`);
 
-  // Exact structural ceiling transitions: depth 6 vs 7, 32 vs 33 keys, 256 vs 257 array items
+  // Exact structural ceiling transitions: depth 6 vs 7, 32 vs 33 keys, 256 vs 257 items, 50_000 vs 50_001 nodes
   const tagLimits = `seed=0x${seed.toString(16)} tag=strict-json-ceilings`;
   const depth6 = `${'['.repeat(6)}0${']'.repeat(6)}`;
   const depth7 = `${'['.repeat(7)}0${']'.repeat(7)}`;
@@ -344,7 +367,20 @@ test('PBT: parseStrictJsonBytes matches JSON.parse oracle on bounded domain and 
     `${tagLimits}: 257 items must refuse`,
   );
 
-  // Explicit forbidden inputs: duplicate keys, prototype keys, BOM, invalid UTF-8, floats, negatives, unsafe ints, trailing junk
+  // Exact node ceiling: 1 outer array + 200 inner arrays + (199*250 + 49) zeros = 50,000 nodes vs +1 = 50,001
+  const fullInner = `[${Array.from({ length: 250 }, () => '0').join(',')}]`;
+  const last49 = `[${Array.from({ length: 49 }, () => '0').join(',')}]`;
+  const last50 = `[${Array.from({ length: 50 }, () => '0').join(',')}]`;
+  const nodes50000 = utf8.encode(`[${Array.from({ length: 199 }, () => fullInner).join(',')},${last49}]`);
+  const nodes50001 = utf8.encode(`[${Array.from({ length: 199 }, () => fullInner).join(',')},${last50}]`);
+  assert.equal(parseStrictJsonBytes(nodes50000, MAX_REGISTRY_BYTES).length, 200, `${tagLimits}: exact 50_000 nodes must succeed`);
+  assert.throws(
+    () => parseStrictJsonBytes(nodes50001, MAX_REGISTRY_BYTES),
+    err => err instanceof ValidationError && err.code === 'INVALID_INPUT',
+    `${tagLimits}: 50_001 nodes must refuse`,
+  );
+
+  // Explicit forbidden inputs
   const badTexts = [
     ['dup-key', '{"a":1,"a":2}'],
     ['proto-key', '{"__proto__":1}'],
@@ -407,12 +443,14 @@ test('PBT: parseStrictJsonBytes matches JSON.parse oracle on bounded domain and 
   assert.equal(getterHits, 0, `seed=0x${seed.toString(16)} tag=getter-hits: hostile byteLength getter must never run`);
 });
 
-test('PBT: parseRegistryBytes preserves values, deep-freezes, is key-order invariant, and enforces every security/uniqueness rule', () => {
+test('PBT: parseRegistryBytes preserves values, deep-freezes, is key-order invariant, and enforces every security/uniqueness/ceiling rule', () => {
   const seed = 0x5c3e1002;
   const rng = createPrng(seed);
   let evmCount = 0;
   let solanaCount = 0;
   let httpLocalCount = 0;
+  let evmDeploymentsChecked = 0;
+  let solDeploymentsChecked = 0;
 
   for (let i = 0; i < 40; i++) {
     const tag = `seed=0x${seed.toString(16)} tag=registry-${i}`;
@@ -441,13 +479,15 @@ test('PBT: parseRegistryBytes preserves values, deep-freezes, is key-order invar
     });
     assert.deepEqual(parseRegistryBytes(utf8.encode(JSON.stringify(permuted))), parsed, `${tag}: key-order permutation must be invariant`);
 
-    // Sole-cause refusals per iteration
-    const badVersion = { ...reg, version: 2 };
-    assert.throws(
-      () => parseRegistryBytes(utf8.encode(JSON.stringify(badVersion))),
-      err => err instanceof ValidationError && err.code === 'UNSUPPORTED_VERSION',
-      `${tag}: version 2 must fail UNSUPPORTED_VERSION`,
-    );
+    const expectBad = (mutated, label, code = 'INVALID_INPUT') => {
+      assert.throws(
+        () => parseRegistryBytes(utf8.encode(JSON.stringify(mutated))),
+        err => err instanceof ValidationError && err.code === code,
+        `${tag}: ${label} must refuse with ${code}`,
+      );
+    };
+
+    expectBad({ ...reg, version: 2 }, 'version-2', 'UNSUPPORTED_VERSION');
 
     const first = reg.networks[0];
     // Duplicate network ID
@@ -455,158 +495,262 @@ test('PBT: parseRegistryBytes preserves values, deep-freezes, is key-order invar
     if (dupNetId.networks[dupNetId.networks.length - 1].chain === 'solana') {
       dupNetId.networks[dupNetId.networks.length - 1].genesisHash = dupNetId.networks[dupNetId.networks.length - 1].chainIdentity;
     }
-    assert.throws(
-      () => parseRegistryBytes(utf8.encode(JSON.stringify(dupNetId))),
-      err => err instanceof ValidationError && err.code === 'INVALID_INPUT',
-      `${tag}: duplicate network id must refuse`,
-    );
+    expectBad(dupNetId, 'dup-net-id');
 
-    // Duplicate chain:chainIdentity with distinct id
-    const dupChain = { ...reg, networks: [...reg.networks, { ...first, id: `${first.id}-dup` }] };
-    assert.throws(
-      () => parseRegistryBytes(utf8.encode(JSON.stringify(dupChain))),
-      err => err instanceof ValidationError && err.code === 'INVALID_INPUT',
-      `${tag}: duplicate chainIdentity must refuse`,
-    );
+    // Duplicate chain:chainIdentity
+    expectBad({ ...reg, networks: [...reg.networks, { ...first, id: `${first.id}-dup` }] }, 'dup-chain-identity');
 
-    // HTTP on non-local environment OR non-loopback HTTP on local must refuse
-    const badHttp = structuredClone(reg);
-    badHttp.networks[0].environment = 'mainnet';
-    badHttp.networks[0].endpoints[0].url = 'http://127.0.0.1:8545/v1';
-    assert.throws(
-      () => parseRegistryBytes(utf8.encode(JSON.stringify(badHttp))),
-      err => err instanceof ValidationError && err.code === 'INVALID_INPUT',
-      `${tag}: plain HTTP on mainnet must refuse`,
-    );
+    // HTTP policy: mainnet HTTP, testnet loopback HTTP, local non-loopback HTTP, query, bare '?', '#fragment', creds, non-canonical URL
+    const httpMainnet = structuredClone(reg);
+    httpMainnet.networks[0].environment = 'mainnet';
+    httpMainnet.networks[0].endpoints[0].url = 'http://127.0.0.1:8545/v1';
+    expectBad(httpMainnet, 'http-mainnet');
 
-    const badQueryUrl = structuredClone(reg);
-    badQueryUrl.networks[0].endpoints[0].url = 'https://rpc.example.invalid/v1?key=secret';
-    assert.throws(
-      () => parseRegistryBytes(utf8.encode(JSON.stringify(badQueryUrl))),
-      err => err instanceof ValidationError && err.code === 'INVALID_INPUT',
-      `${tag}: query string in RPC URL must refuse`,
-    );
+    const httpTestnet = structuredClone(reg);
+    httpTestnet.networks[0].environment = 'testnet';
+    httpTestnet.networks[0].endpoints[0].url = 'http://127.0.0.1:8545/v1';
+    expectBad(httpTestnet, 'http-testnet-loopback');
 
-    const badCredUrl = structuredClone(reg);
-    badCredUrl.networks[0].endpoints[0].url = 'https://user:pass@rpc.example.invalid/v1';
-    assert.throws(
-      () => parseRegistryBytes(utf8.encode(JSON.stringify(badCredUrl))),
-      err => err instanceof ValidationError && err.code === 'INVALID_INPUT',
-      `${tag}: credential-bearing URL must refuse`,
-    );
+    const httpLocalRemote = structuredClone(reg);
+    httpLocalRemote.networks[0].environment = 'local';
+    httpLocalRemote.networks[0].endpoints[0].url = 'http://rpc.example.invalid/v1';
+    expectBad(httpLocalRemote, 'http-local-nonloopback');
 
-    // Two native assets must refuse
+    for (const [uLabel, uVal] of [
+      ['query', 'https://rpc.example.invalid/v1?key=secret'],
+      ['bare-query', 'https://rpc.example.invalid/v1?'],
+      ['fragment', 'https://rpc.example.invalid/v1#frag'],
+      ['creds', 'https://user:pass@rpc.example.invalid/v1'],
+      ['non-canonical-case', 'https://RPC.EXAMPLE.INVALID/v1'],
+    ]) {
+      const m = structuredClone(reg);
+      m.networks[0].endpoints[0].url = uVal;
+      expectBad(m, `url-${uLabel}`);
+    }
+
+    // Empty endpoints & duplicate endpoint id / url
+    const emptyEps = structuredClone(reg);
+    emptyEps.networks[0].endpoints = [];
+    expectBad(emptyEps, 'empty-endpoints');
+
+    const dupEpId = structuredClone(reg);
+    dupEpId.networks[0].endpoints = [
+      { id: 'ep-same', url: 'https://rpc-a.example.invalid/v1' },
+      { id: 'ep-same', url: 'https://rpc-b.example.invalid/v1' },
+    ];
+    expectBad(dupEpId, 'dup-endpoint-id');
+
+    const dupEpUrl = structuredClone(reg);
+    dupEpUrl.networks[0].endpoints = [
+      { id: 'ep-a', url: 'https://rpc-same.example.invalid/v1' },
+      { id: 'ep-b', url: 'https://rpc-same.example.invalid/v1' },
+    ];
+    expectBad(dupEpUrl, 'dup-endpoint-url');
+
+    // Duplicate asset ID, duplicate asset address, two native assets, native with non-null address
     const twoNative = structuredClone(reg);
     twoNative.networks[0].assets = [
       { id: 'nat-a', kind: 'native', address: null, decimals: 18, transferPolicy: 'exact-transfer' },
       { id: 'nat-b', kind: 'native', address: null, decimals: 18, transferPolicy: 'exact-transfer' },
     ];
     twoNative.networks[0].deployments = [];
-    assert.throws(
-      () => parseRegistryBytes(utf8.encode(JSON.stringify(twoNative))),
-      err => err instanceof ValidationError && err.code === 'INVALID_INPUT',
-      `${tag}: second native asset must refuse`,
-    );
+    expectBad(twoNative, 'two-native');
 
-    // Chain-specific checks
+    const nonNullNative = structuredClone(reg);
+    nonNullNative.networks[0].assets = [
+      { id: 'nat-bad', kind: 'native', address: randomEvmAddress(rng), decimals: 18, transferPolicy: 'exact-transfer' },
+    ];
+    nonNullNative.networks[0].deployments = [];
+    expectBad(nonNullNative, 'native-nonnull-addr');
+
+    const dupAssetId = structuredClone(reg);
+    const firstToken = dupAssetId.networks[0].assets.find(a => a.address !== null);
+    dupAssetId.networks[0].assets.push({ ...firstToken, address: randomEvmAddress(rng) });
+    expectBad(dupAssetId, 'dup-asset-id');
+
+    const dupAssetAddr = structuredClone(reg);
+    dupAssetAddr.networks[0].assets.push({ ...firstToken, id: 'tok-dup-addr' });
+    expectBad(dupAssetAddr, 'dup-asset-address');
+
+    // ID '..' traversal refusal
+    const dotdot = structuredClone(reg);
+    dotdot.releaseId = 'rel..bad';
+    expectBad(dotdot, 'dotdot-id');
+
+    // Chain-specific checks (EVM & Solana) including supportedAssetIds, cross-chain mismatches, dup deployment ID/addr
     const evmNet = reg.networks.find(n => n.chain === 'evm');
-    if (evmNet) {
-      const badEvm = structuredClone(reg);
-      const target = badEvm.networks.find(n => n.id === evmNet.id);
-      target.assets.push({ id: 'zero-erc20', kind: 'erc20', address: `0x${'0'.repeat(40)}`, decimals: 6, transferPolicy: 'exact-transfer' });
-      assert.throws(
-        () => parseRegistryBytes(utf8.encode(JSON.stringify(badEvm))),
-        err => err instanceof ValidationError && err.code === 'INVALID_INPUT',
-        `${tag}: zero EVM token address must refuse`,
-      );
-      const badCase = structuredClone(reg);
-      const targetCase = badCase.networks.find(n => n.id === evmNet.id);
-      targetCase.assets.push({ id: 'upper-erc20', kind: 'erc20', address: `0x${'A'.repeat(40)}`, decimals: 6, transferPolicy: 'exact-transfer' });
-      assert.throws(
-        () => parseRegistryBytes(utf8.encode(JSON.stringify(badCase))),
-        err => err instanceof ValidationError && err.code === 'INVALID_INPUT',
-        `${tag}: non-lowercase EVM address must refuse`,
-      );
-      if (targetCase.deployments.length > 0) {
-        const upg = structuredClone(reg);
-        upg.networks.find(n => n.id === evmNet.id).deployments[0].runtime.upgradeable = true;
-        assert.throws(
-          () => parseRegistryBytes(utf8.encode(JSON.stringify(upg))),
-          err => err instanceof ValidationError && err.code === 'INVALID_INPUT',
-          `${tag}: upgradeable EVM deployment must refuse`,
-        );
-      }
-    }
+    assert.ok(evmNet, `${tag}: expected an EVM network`);
+    const badEvmZero = structuredClone(reg);
+    badEvmZero.networks.find(n => n.id === evmNet.id).assets.push({
+      id: 'zero-erc20', kind: 'erc20', address: `0x${'0'.repeat(40)}`, decimals: 6, transferPolicy: 'exact-transfer',
+    });
+    expectBad(badEvmZero, 'zero-evm-token');
 
+    const badEvmCase = structuredClone(reg);
+    badEvmCase.networks.find(n => n.id === evmNet.id).assets.push({
+      id: 'upper-erc20', kind: 'erc20', address: `0x${'A'.repeat(40)}`, decimals: 6, transferPolicy: 'exact-transfer',
+    });
+    expectBad(badEvmCase, 'upper-evm-token');
+
+    const splOnEvm = structuredClone(reg);
+    splOnEvm.networks.find(n => n.id === evmNet.id).assets.push({
+      id: 'wrong-spl', kind: 'spl', address: randomSolanaKey(rng), decimals: 6, transferPolicy: 'exact-transfer',
+    });
+    expectBad(splOnEvm, 'spl-on-evm');
+
+    // EVM deployment referential integrity & runtime checks
+    evmDeploymentsChecked++;
+    const upgEvm = structuredClone(reg);
+    upgEvm.networks.find(n => n.id === evmNet.id).deployments[0].runtime.upgradeable = true;
+    expectBad(upgEvm, 'upgradeable-evm');
+
+    const solRuntimeOnEvm = structuredClone(reg);
+    solRuntimeOnEvm.networks.find(n => n.id === evmNet.id).deployments[0].runtime = {
+      kind: 'solana-program', programDataSha256: rng.hex(32), upgradeAuthority: null,
+    };
+    expectBad(solRuntimeOnEvm, 'sol-runtime-on-evm');
+
+    const unknownSupp = structuredClone(reg);
+    unknownSupp.networks.find(n => n.id === evmNet.id).deployments[0].supportedAssetIds = ['does-not-exist'];
+    expectBad(unknownSupp, 'unknown-supported-asset');
+
+    const emptySupp = structuredClone(reg);
+    emptySupp.networks.find(n => n.id === evmNet.id).deployments[0].supportedAssetIds = [];
+    expectBad(emptySupp, 'empty-supported-assets');
+
+    const dupSupp = structuredClone(reg);
+    const firstAssetId = evmNet.assets[0].id;
+    dupSupp.networks.find(n => n.id === evmNet.id).deployments[0].supportedAssetIds = [firstAssetId, firstAssetId];
+    expectBad(dupSupp, 'dup-supported-asset');
+
+    const dupDepId = structuredClone(reg);
+    const targetEvm = dupDepId.networks.find(n => n.id === evmNet.id);
+    targetEvm.deployments.push({ ...targetEvm.deployments[0], address: randomEvmAddress(rng) });
+    expectBad(dupDepId, 'dup-deployment-id');
+
+    const dupDepAddr = structuredClone(reg);
+    const targetEvm2 = dupDepAddr.networks.find(n => n.id === evmNet.id);
+    targetEvm2.deployments.push({ ...targetEvm2.deployments[0], id: 'dep-dup-addr' });
+    expectBad(dupDepAddr, 'dup-deployment-address');
+
+    // Solana checks
     const solNet = reg.networks.find(n => n.chain === 'solana');
-    if (solNet) {
-      const mismatchSol = structuredClone(reg);
-      const targetSol = mismatchSol.networks.find(n => n.id === solNet.id);
-      let otherGenesis;
-      do { otherGenesis = randomSolanaKey(rng); } while (otherGenesis === targetSol.chainIdentity);
-      targetSol.genesisHash = otherGenesis;
-      assert.throws(
-        () => parseRegistryBytes(utf8.encode(JSON.stringify(mismatchSol))),
-        err => err instanceof ValidationError && err.code === 'INVALID_INPUT',
-        `${tag}: Solana chainIdentity !== genesisHash must refuse`,
-      );
-      if (targetSol.deployments.length > 0) {
-        const badProto = structuredClone(reg);
-        badProto.networks.find(n => n.id === solNet.id).deployments[0].protocolVersion = 2;
-        assert.throws(
-          () => parseRegistryBytes(utf8.encode(JSON.stringify(badProto))),
-          err => err instanceof ValidationError && err.code === 'UNSUPPORTED_VERSION',
-          `${tag}: deployment protocolVersion 2 must fail UNSUPPORTED_VERSION`,
-        );
-        const badAuth = structuredClone(reg);
-        badAuth.networks.find(n => n.id === solNet.id).deployments[0].runtime.upgradeAuthority = randomSolanaKey(rng);
-        assert.throws(
-          () => parseRegistryBytes(utf8.encode(JSON.stringify(badAuth))),
-          err => err instanceof ValidationError && err.code === 'INVALID_INPUT',
-          `${tag}: non-null Solana upgradeAuthority must refuse`,
-        );
-      }
-    }
+    assert.ok(solNet, `${tag}: expected a Solana network`);
+    const mismatchSol = structuredClone(reg);
+    const targetSol = mismatchSol.networks.find(n => n.id === solNet.id);
+    let otherGenesis;
+    do { otherGenesis = randomSolanaKey(rng); } while (otherGenesis === targetSol.chainIdentity);
+    targetSol.genesisHash = otherGenesis;
+    expectBad(mismatchSol, 'sol-chain-genesis-mismatch');
+
+    const badSolCommitment = structuredClone(reg);
+    badSolCommitment.networks.find(n => n.id === solNet.id).finality = { kind: 'solana-commitment', commitment: 'confirmed' };
+    expectBad(badSolCommitment, 'sol-non-finalized-commitment');
+
+    const erc20OnSol = structuredClone(reg);
+    erc20OnSol.networks.find(n => n.id === solNet.id).assets.push({
+      id: 'wrong-erc20', kind: 'erc20', address: randomEvmAddress(rng), decimals: 6, transferPolicy: 'exact-transfer',
+    });
+    expectBad(erc20OnSol, 'erc20-on-solana');
+
+    const shortSolKey = structuredClone(reg);
+    shortSolKey.networks.find(n => n.id === solNet.id).assets.push({
+      id: 'short-spl', kind: 'spl', address: encodeBase58(Uint8Array.from({ length: 31 }, () => 1)), decimals: 6, transferPolicy: 'exact-transfer',
+    });
+    expectBad(shortSolKey, 'sol-31-byte-key');
+
+    const longSolKey = structuredClone(reg);
+    longSolKey.networks.find(n => n.id === solNet.id).assets.push({
+      id: 'long-spl', kind: 'spl', address: encodeBase58(Uint8Array.from({ length: 33 }, () => 1)), decimals: 6, transferPolicy: 'exact-transfer',
+    });
+    expectBad(longSolKey, 'sol-33-byte-key');
+
+    solDeploymentsChecked++;
+    const badProto = structuredClone(reg);
+    badProto.networks.find(n => n.id === solNet.id).deployments[0].protocolVersion = 2;
+    expectBad(badProto, 'sol-dep-version-2', 'UNSUPPORTED_VERSION');
+
+    const badAuth = structuredClone(reg);
+    badAuth.networks.find(n => n.id === solNet.id).deployments[0].runtime.upgradeAuthority = randomSolanaKey(rng);
+    expectBad(badAuth, 'sol-nonnull-upgrade-authority');
+
+    const evmRuntimeOnSol = structuredClone(reg);
+    evmRuntimeOnSol.networks.find(n => n.id === solNet.id).deployments[0].runtime = {
+      kind: 'evm-code', keccak256: rng.hex(32), upgradeable: false,
+    };
+    expectBad(evmRuntimeOnSol, 'evm-runtime-on-sol');
   }
 
   assert.ok(evmCount > 0 && solanaCount > 0 && httpLocalCount > 0, `seed=0x${seed.toString(16)} tag=registry-coverage`);
+  assert.equal(evmDeploymentsChecked, 40, `seed=0x${seed.toString(16)} tag=registry-cov-evm-deps`);
+  assert.equal(solDeploymentsChecked, 40, `seed=0x${seed.toString(16)} tag=registry-cov-sol-deps`);
 
-  // Exact list ceilings: MAX_NETWORKS+1, MAX_ENDPOINTS+1, MAX_ASSETS+1, MAX_DEPLOYMENTS+1 -> LIMIT_EXCEEDED
+  // Exact list ceilings: BOTH exact MAX_* (must SUCCEED) AND MAX_* + 1 (must FAIL LIMIT_EXCEEDED)
   const baseReg = makeValidRegistry(rng);
   const netTemplate = baseReg.networks[0];
-  const tooManyNets = { ...baseReg, networks: Array.from({ length: MAX_NETWORKS + 1 }, (_, k) => ({ ...netTemplate, id: `n-${k}`, chainIdentity: String(k + 1) })) };
+
+  const exactNets = {
+    ...baseReg,
+    networks: Array.from({ length: MAX_NETWORKS }, (_, k) => ({
+      ...netTemplate, id: `n-${k}`, chainIdentity: String(k + 1), genesisHash: `0x${(k + 1).toString(16).padStart(64, '0')}`,
+    })),
+  };
+  assert.equal(parseRegistryBytes(utf8.encode(JSON.stringify(exactNets))).networks.length, MAX_NETWORKS, `seed=0x${seed.toString(16)} tag=exact-max-networks`);
+  const tooManyNets = { ...exactNets, networks: [...exactNets.networks, { ...netTemplate, id: 'n-over', chainIdentity: String(MAX_NETWORKS + 1) }] };
   assert.throws(
     () => parseRegistryBytes(utf8.encode(JSON.stringify(tooManyNets))),
     err => err instanceof ValidationError && err.code === 'LIMIT_EXCEEDED',
-    `seed=0x${seed.toString(16)} tag=max-networks: MAX_NETWORKS+1 must fail LIMIT_EXCEEDED`,
+    `seed=0x${seed.toString(16)} tag=over-max-networks`,
   );
-  const tooManyEps = structuredClone(baseReg);
-  tooManyEps.networks[0].endpoints = Array.from({ length: MAX_ENDPOINTS + 1 }, (_, k) => ({ id: `e-${k}`, url: `https://rpc-${k}.example.invalid/v1` }));
+
+  const exactEps = structuredClone(baseReg);
+  exactEps.networks[0].endpoints = Array.from({ length: MAX_ENDPOINTS }, (_, k) => ({ id: `e-${k}`, url: `https://rpc-${k}.example.invalid/v1` }));
+  assert.equal(parseRegistryBytes(utf8.encode(JSON.stringify(exactEps))).networks[0].endpoints.length, MAX_ENDPOINTS, `seed=0x${seed.toString(16)} tag=exact-max-endpoints`);
+  exactEps.networks[0].endpoints.push({ id: 'e-over', url: 'https://rpc-over.example.invalid/v1' });
   assert.throws(
-    () => parseRegistryBytes(utf8.encode(JSON.stringify(tooManyEps))),
+    () => parseRegistryBytes(utf8.encode(JSON.stringify(exactEps))),
     err => err instanceof ValidationError && err.code === 'LIMIT_EXCEEDED',
-    `seed=0x${seed.toString(16)} tag=max-endpoints: MAX_ENDPOINTS+1 must fail LIMIT_EXCEEDED`,
+    `seed=0x${seed.toString(16)} tag=over-max-endpoints`,
   );
-  const tooManyAssets = structuredClone(baseReg);
-  tooManyAssets.networks[0].assets = Array.from({ length: MAX_ASSETS + 1 }, (_, k) => ({
+
+  const exactAssets = structuredClone(baseReg);
+  exactAssets.networks[0].assets = Array.from({ length: MAX_ASSETS }, (_, k) => ({
     id: `a-${k}`, kind: 'erc20', address: `0x${(k + 1).toString(16).padStart(40, '0')}`, decimals: 6, transferPolicy: 'exact-transfer',
   }));
-  tooManyAssets.networks[0].deployments = [];
+  exactAssets.networks[0].deployments = [];
+  assert.equal(parseRegistryBytes(utf8.encode(JSON.stringify(exactAssets))).networks[0].assets.length, MAX_ASSETS, `seed=0x${seed.toString(16)} tag=exact-max-assets`);
+  exactAssets.networks[0].assets.push({
+    id: 'a-over', kind: 'erc20', address: `0x${(MAX_ASSETS + 1).toString(16).padStart(40, '0')}`, decimals: 6, transferPolicy: 'exact-transfer',
+  });
   assert.throws(
-    () => parseRegistryBytes(utf8.encode(JSON.stringify(tooManyAssets))),
+    () => parseRegistryBytes(utf8.encode(JSON.stringify(exactAssets))),
     err => err instanceof ValidationError && err.code === 'LIMIT_EXCEEDED',
-    `seed=0x${seed.toString(16)} tag=max-assets: MAX_ASSETS+1 must fail LIMIT_EXCEEDED`,
+    `seed=0x${seed.toString(16)} tag=over-max-assets`,
   );
-  const tooManyDeps = structuredClone(baseReg);
-  tooManyDeps.networks[0].deployments = Array.from({ length: MAX_DEPLOYMENTS + 1 }, (_, k) => ({
+
+  const exactDeps = structuredClone(baseReg);
+  exactDeps.networks[0].deployments = Array.from({ length: MAX_DEPLOYMENTS }, (_, k) => ({
     id: `d-${k}`, address: `0x${(k + 1).toString(16).padStart(40, '0')}`, protocolVersion: 1,
     artifactSha256: rng.hex(32), runtime: { kind: 'evm-code', keccak256: rng.hex(32), upgradeable: false },
-    supportedAssetIds: [tooManyDeps.networks[0].assets[0].id],
+    supportedAssetIds: [exactDeps.networks[0].assets[0].id],
   }));
+  assert.equal(parseRegistryBytes(utf8.encode(JSON.stringify(exactDeps))).networks[0].deployments.length, MAX_DEPLOYMENTS, `seed=0x${seed.toString(16)} tag=exact-max-deployments`);
+  exactDeps.networks[0].deployments.push({
+    id: 'd-over', address: `0x${(MAX_DEPLOYMENTS + 1).toString(16).padStart(40, '0')}`, protocolVersion: 1,
+    artifactSha256: rng.hex(32), runtime: { kind: 'evm-code', keccak256: rng.hex(32), upgradeable: false },
+    supportedAssetIds: [exactDeps.networks[0].assets[0].id],
+  });
   assert.throws(
-    () => parseRegistryBytes(utf8.encode(JSON.stringify(tooManyDeps))),
+    () => parseRegistryBytes(utf8.encode(JSON.stringify(exactDeps))),
     err => err instanceof ValidationError && err.code === 'LIMIT_EXCEEDED',
-    `seed=0x${seed.toString(16)} tag=max-deployments: MAX_DEPLOYMENTS+1 must fail LIMIT_EXCEEDED`,
+    `seed=0x${seed.toString(16)} tag=over-max-deployments`,
+  );
+
+  // MAX_REGISTRY_BYTES + 1 refusal
+  assert.throws(
+    () => parseRegistryBytes(new Uint8Array(MAX_REGISTRY_BYTES + 1)),
+    err => err instanceof ValidationError && err.code === 'LIMIT_EXCEEDED',
+    `seed=0x${seed.toString(16)} tag=over-max-registry-bytes`,
   );
 });
 
@@ -623,6 +767,9 @@ test('PBT: parseTradeBinding, sameBinding equivalence relation, parseChainObserv
     const a = parseTradeBinding(rawA);
     const aClone = parseTradeBinding({ ...rawA });
     const aThird = parseTradeBinding(shuffleKeys(rng, rawA));
+    // Valid Object.create(null) plain record must also be accepted
+    const nullProtoA = Object.assign(Object.create(null), rawA);
+    assert.deepEqual(parseTradeBinding(nullProtoA), a, `${tag}: null-proto binding accepted`);
     assertDeepFrozen(a, `${tag}:binding`);
     assert.deepEqual(a, rawA, `${tag}: binding preserves exact values`);
 
@@ -645,7 +792,7 @@ test('PBT: parseTradeBinding, sameBinding equivalence relation, parseChainObserv
       assert.equal(sameBinding(b, a), false, `${tag}: single-field drift must break sameBinding(b,a)`);
     }
 
-    // Observation & Envelope roundtrip (alternating chain-snapshot and wallet-invalidated)
+    // Observation & Envelope roundtrip
     const eventId = encodeBase64url(rng.bytes(32));
     if (i % 2 === 0) {
       chainEnvelopes++;
@@ -709,7 +856,7 @@ test('PBT: parseTradeBinding, sameBinding equivalence relation, parseChainObserv
       assert.deepEqual(parseObservationJson(JSON.stringify(env)), parsedEnv, `${tag}: wallet JSON roundtrip`);
     }
 
-    // Hostile getter trap & non-plain prototype & symbol key
+    // Hostile getter trap, non-plain prototype, and symbol key
     const trapped = { ...rawA };
     const k = rng.pick(['chain', 'networkId', 'deploymentId', 'tradeId']);
     Object.defineProperty(trapped, k, {
@@ -724,12 +871,24 @@ test('PBT: parseTradeBinding, sameBinding equivalence relation, parseChainObserv
       err => err instanceof CoreSchemaError && err.code === 'INVALID_INPUT',
       `${tag}: accessor trap must fail without invoking getter`,
     );
+    const customProto = Object.assign(Object.create({ inherited: 1 }), rawA);
+    assert.throws(
+      () => parseTradeBinding(customProto),
+      err => err instanceof CoreSchemaError && err.code === 'INVALID_INPUT',
+      `${tag}: non-plain prototype must fail`,
+    );
+    const withSymbol = { ...rawA, [Symbol('extra')]: 'x' };
+    assert.throws(
+      () => parseTradeBinding(withSymbol),
+      err => err instanceof CoreSchemaError && err.code === 'INVALID_INPUT',
+      `${tag}: symbol key must fail`,
+    );
   }
 
   assert.equal(getterHits, 0, `seed=0x${seed.toString(16)} tag=core-getter-hits`);
   assert.ok(chainEnvelopes > 0 && walletEnvelopes > 0, `seed=0x${seed.toString(16)} tag=core-envelope-coverage`);
 
-  // Exact field-length boundaries: 256 vs 257 on text, 78 vs 79 on height, MAX_OBSERVATION_BYTES on JSON
+  // Exact field-length boundaries: 256 vs 257 on text/hash, 78 vs 79 + leading zero on height, ASCII & UTF-8 MAX_OBSERVATION_BYTES
   const b256 = { chain: 'evm', networkId: 'a'.repeat(256), deploymentId: 'b'.repeat(256), tradeId: 'c'.repeat(256) };
   assert.equal(parseTradeBinding(b256).networkId.length, 256, `seed=0x${seed.toString(16)} tag=text-256`);
   assert.throws(
@@ -739,16 +898,37 @@ test('PBT: parseTradeBinding, sameBinding equivalence relation, parseChainObserv
   );
   const obs78 = makeChainObservation(rng, b256);
   obs78.anchor.height = `1${'0'.repeat(77)}`;
+  obs78.anchor.hash = 'h'.repeat(256);
   assert.equal(parseChainObservation(obs78).anchor.height.length, 78, `seed=0x${seed.toString(16)} tag=height-78`);
+  assert.equal(parseChainObservation(obs78).anchor.hash.length, 256, `seed=0x${seed.toString(16)} tag=hash-256`);
   assert.throws(
     () => parseChainObservation({ ...obs78, anchor: { ...obs78.anchor, height: `1${'0'.repeat(78)}` } }),
     err => err instanceof CoreSchemaError && err.code === 'LIMIT_EXCEEDED',
     `seed=0x${seed.toString(16)} tag=height-79`,
   );
   assert.throws(
+    () => parseChainObservation({ ...obs78, anchor: { ...obs78.anchor, height: '01' } }),
+    err => err instanceof CoreSchemaError && err.code === 'INVALID_INPUT',
+    `seed=0x${seed.toString(16)} tag=height-leading-zero`,
+  );
+  assert.throws(
+    () => parseChainObservation({ ...obs78, anchor: { ...obs78.anchor, hash: 'h'.repeat(257) } }),
+    err => err instanceof CoreSchemaError && err.code === 'LIMIT_EXCEEDED',
+    `seed=0x${seed.toString(16)} tag=hash-257`,
+  );
+  assert.throws(
     () => parseObservationJson(' '.repeat(MAX_OBSERVATION_BYTES + 1)),
     err => err instanceof CoreSchemaError && err.code === 'LIMIT_EXCEEDED',
-    `seed=0x${seed.toString(16)} tag=obs-json-limit`,
+    `seed=0x${seed.toString(16)} tag=obs-json-ascii-limit`,
+  );
+  // Multi-byte UTF-8 string whose UTF-16 length <= MAX_OBSERVATION_BYTES yet UTF-8 bytes > MAX_OBSERVATION_BYTES
+  const multiByteOver = '\u20ac'.repeat(Math.floor(MAX_OBSERVATION_BYTES / 3) + 1);
+  assert.ok(multiByteOver.length < MAX_OBSERVATION_BYTES, `seed=0x${seed.toString(16)} tag=obs-json-utf8-precheck-len`);
+  assert.ok(utf8.encode(multiByteOver).byteLength > MAX_OBSERVATION_BYTES, `seed=0x${seed.toString(16)} tag=obs-json-utf8-precheck-bytes`);
+  assert.throws(
+    () => parseObservationJson(multiByteOver),
+    err => err instanceof CoreSchemaError && err.code === 'LIMIT_EXCEEDED',
+    `seed=0x${seed.toString(16)} tag=obs-json-utf8-limit`,
   );
 });
 
@@ -818,7 +998,6 @@ test('PBT: parseRelayOrderHint biconditional & parseJournalPendingHint sort-idem
       const parsedIdempotent = parseJournalPendingHint({ pendingIntentIds: [...parsed1.pendingIntentIds], revision });
       assertDeepFrozen(parsed1, `${tag}:journal-hint`);
 
-      // Permutation invariance + idempotence + strict ascending UTF-16 code-unit order
       assert.deepEqual(parsed2, parsed1, `${tag}: permutation invariance`);
       assert.deepEqual(parsedIdempotent, parsed1, `${tag}: idempotence`);
       for (let j = 1; j < parsed1.pendingIntentIds.length; j++) {
@@ -834,7 +1013,6 @@ test('PBT: parseRelayOrderHint biconditional & parseJournalPendingHint sort-idem
           err => err instanceof CoreSchemaError && err.code === 'INVALID_INPUT',
           `${tag}: duplicate intent ID must refuse`,
         );
-        // Decorated / getter-trapped array element must fail closed without invoking getter
         const trappedArr = [...ids];
         Object.defineProperty(trappedArr, '0', {
           enumerable: true,
@@ -854,6 +1032,46 @@ test('PBT: parseRelayOrderHint biconditional & parseJournalPendingHint sort-idem
 
   assert.equal(getterHits, 0, `seed=0x${seed.toString(16)} tag=hints-getter-hits`);
   assert.ok(observedCount > 0 && nonObservedCount > 0 && nullJournalCount > 0 && nonNullJournalCount > 0, `seed=0x${seed.toString(16)} tag=hints-coverage`);
+
+  // RelayOrderHint field-boundary refusals
+  const baseObserved = {
+    orderId: 'aa'.repeat(32),
+    maker: 'bb'.repeat(32),
+    advertisement: { eventId: 'cc'.repeat(32), revision: 1, expiresAtSeconds: '999999999999' },
+    reason: 'observed',
+  };
+  assert.equal(parseRelayOrderHint(baseObserved).advertisement.expiresAtSeconds, '999999999999', `seed=0x${seed.toString(16)} tag=hint-12-digit-exp`);
+  const badHints = [
+    ['rev-0', { ...baseObserved, advertisement: { ...baseObserved.advertisement, revision: 0 } }],
+    ['exp-0', { ...baseObserved, advertisement: { ...baseObserved.advertisement, expiresAtSeconds: '0' } }],
+    ['exp-lead0', { ...baseObserved, advertisement: { ...baseObserved.advertisement, expiresAtSeconds: '01' } }],
+    ['exp-13digits', { ...baseObserved, advertisement: { ...baseObserved.advertisement, expiresAtSeconds: '1000000000000' } }],
+    ['upper-orderId', { ...baseObserved, orderId: 'AA'.repeat(32) }],
+    ['upper-maker', { ...baseObserved, maker: 'BB'.repeat(32) }],
+    ['upper-eventId', { ...baseObserved, advertisement: { ...baseObserved.advertisement, eventId: 'CC'.repeat(32) } }],
+  ];
+  for (const [label, bad] of badHints) {
+    assert.throws(
+      () => parseRelayOrderHint(bad),
+      err => err instanceof CoreSchemaError && err.code === 'INVALID_INPUT',
+      `seed=0x${seed.toString(16)} tag=hint-bad-${label}`,
+    );
+  }
+
+  // Sparse, decorated, and Array-subclass rejections on parseJournalPendingHint
+  const oneId = encodeBase64url(Uint8Array.from({ length: 32 }, (_, k) => k));
+  class SubArray extends Array {}
+  const subArr = new SubArray(oneId);
+  const decoratedArr = Object.assign([oneId], { extra: 'x' });
+  const sparseArr = new Array(2);
+  sparseArr[0] = oneId;
+  for (const [label, badArr] of [['sparse', sparseArr], ['decorated', decoratedArr], ['subclass', subArr]]) {
+    assert.throws(
+      () => parseJournalPendingHint({ pendingIntentIds: badArr, revision: 1 }),
+      err => err instanceof CoreSchemaError && err.code === 'INVALID_INPUT',
+      `seed=0x${seed.toString(16)} tag=journal-bad-arr-${label}`,
+    );
+  }
 
   // Exact array limit: 256 vs 257 pending intent IDs -> LIMIT_EXCEEDED
   const ids256 = Array.from({ length: 256 }, (_, idx) => {
