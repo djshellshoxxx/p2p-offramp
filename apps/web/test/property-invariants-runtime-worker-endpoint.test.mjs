@@ -480,6 +480,7 @@ test('PBT: AppRuntime config/env gating, protocol attacks, #acceptStatus/#profil
     // Malformed MessageEvent.data, worker 'error', worker 'messageerror', requestId > sequence, op mismatch -> terminal close
     for (const [label, trigger, expectedCode] of [
       ['requestId>seq', p => p.reply({ version: 1, requestId: 99, generation: 0, operation: 'status', kind: 'response', result: { ok: true, value: LOCKED_STATUS } }), 'PROTOCOL_ERROR'],
+      ['op-mismatch', (p, cmd) => p.reply({ version: 1, requestId: cmd.requestId, generation: cmd.generation, operation: 'status', kind: 'response', result: { ok: true, value: LOCKED_STATUS } }), 'PROTOCOL_ERROR'],
       ['malformed-data', p => p.dispatchEvent(new MessageEvent('message', { data: { bogus: true } })), 'PROTOCOL_ERROR'],
       ['worker-error', p => p.dispatchEvent(new Event('error')), 'STORAGE_UNAVAILABLE'],
       ['worker-messageerror', p => p.dispatchEvent(new Event('messageerror')), 'STORAGE_UNAVAILABLE'],
@@ -489,14 +490,29 @@ test('PBT: AppRuntime config/env gating, protocol attacks, #acceptStatus/#profil
       const rt = requireOk(await AppRuntime.start(VALID_CONFIG, { createWorker: () => port, lifecycle: false }), `${ctx} ${label} start`);
       try {
         const pending = rt.listProfiles();
-        await held.promise;
-        trigger(port);
+        const heldCmd = await held.promise;
+        trigger(port, heldCmd);
         requireErr(await pending, expectedCode, `${ctx} ${label} settles pending with ${expectedCode}`);
         assert.equal(port.terminated, 1, `${ctx} ${label} terminates Worker`);
       } finally { await rt.dispose(); }
     }
 
-    // Mid-flight AbortSignal abort -> CANCELLED, retires lease, advances generation, sends lock, ignores late old-gen reply (app-runtime.ts:229,232)
+    // Unsolicited kind:'closed' propagates exact closed code to pending request and terminates Worker (app-runtime.ts:178)
+    for (const closeCode of ['STORAGE_UNAVAILABLE', 'UNSUPPORTED_ENVIRONMENT', 'PROTOCOL_ERROR']) {
+      const held = Promise.withResolvers();
+      const port = makeMockPort(cmd => { if (cmd.operation === 'listProfiles') { held.resolve(cmd); return true; } return false; });
+      const rt = requireOk(await AppRuntime.start(VALID_CONFIG, { createWorker: () => port, lifecycle: false }), `${ctx} closed-${closeCode} start`);
+      try {
+        const pending = rt.listProfiles();
+        await held.promise;
+        port.reply({ version: 1, kind: 'closed', generation: 0, code: closeCode });
+        requireErr(await pending, closeCode, `${ctx} closed-${closeCode} settles pending with exact code`);
+        assert.equal(port.terminated, 1, `${ctx} closed-${closeCode} terminates Worker`);
+        requireErr(await rt.status(), 'LOCKED', `${ctx} closed-${closeCode} subsequent status returns LOCKED`);
+      } finally { await rt.dispose(); }
+    }
+
+    // Mid-flight AbortSignal abort -> CANCELLED, advances generation, sends lock, ignores late old-gen reply (app-runtime.ts:229,232)
     {
       const unlockHeld = Promise.withResolvers();
       let heldCmd = null;
@@ -726,15 +742,34 @@ test('PBT: AppRuntime config/env gating, protocol attacks, #acceptStatus/#profil
     }
   }
 
-  // Document/Window lifecycle (lifecycle: true): trusted vs untrusted activity, activity waiter retirement by public command, pagehide, listener teardown, observer coalescing/isolation, timeouts & concurrent dispose!
+  // Document/Window lifecycle (lifecycle: true): trusted vs untrusted activity (pointerdown + keydown), activity waiter retirement by public command, pagehide, exact listener removal, observer coalescing/isolation, timeouts & concurrent dispose!
   {
     const ctx = 'seed=0x0 tag=app-runtime-lifecycle';
     const origWindow = globalThis.window;
     const origDocument = globalThis.document;
-    const mockWindow = new EventTarget();
-    const mockDoc = new EventTarget();
-    globalThis.window = mockWindow;
-    globalThis.document = mockDoc;
+    const spyTarget = () => {
+      const target = new EventTarget();
+      const active = new Map(); // key = `${type}|${capture}` -> Set<listener>
+      const origAdd = target.addEventListener.bind(target);
+      const origRemove = target.removeEventListener.bind(target);
+      const normCapture = opts => (typeof opts === 'boolean' ? opts : Boolean(opts?.capture));
+      target.addEventListener = (type, listener, opts) => {
+        const key = `${type}|${normCapture(opts)}`;
+        if (!active.has(key)) active.set(key, new Set());
+        active.get(key).add(listener);
+        return origAdd(type, listener, opts);
+      };
+      target.removeEventListener = (type, listener, opts) => {
+        const key = `${type}|${normCapture(opts)}`;
+        active.get(key)?.delete(listener);
+        if (active.get(key)?.size === 0) active.delete(key);
+        return origRemove(type, listener, opts);
+      };
+      target.activeKeys = () => [...active.keys()].sort();
+      return target;
+    };
+    const mockWindow = spyTarget();
+    const mockDoc = spyTarget();
     let clock = 10_000;
     let holdActivity = false;
     let heldActivityCmd = null;
@@ -755,8 +790,14 @@ test('PBT: AppRuntime config/env gating, protocol attacks, #acceptStatus/#profil
       }
       return false;
     });
-    const rt = requireOk(await AppRuntime.start(VALID_CONFIG, { createWorker: () => port, lifecycle: true, now: () => clock }), `${ctx} start`);
+    let rt = null;
     try {
+      globalThis.window = mockWindow;
+      globalThis.document = mockDoc;
+      rt = requireOk(await AppRuntime.start(VALID_CONFIG, { createWorker: () => port, lifecycle: true, now: () => clock }), `${ctx} start`);
+      assert.deepEqual(mockWindow.activeKeys(), ['pagehide|false'], `${ctx}: window registers pagehide listener`);
+      assert.deepEqual(mockDoc.activeKeys(), ['keydown|true', 'pointerdown|true'], `${ctx}: document registers capture keydown & pointerdown listeners`);
+
       // Observer isolation, coalescing, and unsubscribe-before-flush (app-runtime.ts:92-108)
       const observedStates = [];
       let unsubRemoved = () => {};
@@ -775,26 +816,43 @@ test('PBT: AppRuntime config/env gating, protocol attacks, #acceptStatus/#profil
       unsubThrow();
       unsubMain();
 
-      // Untrusted pointerdown does NOT extend deadline; trusted pointerdown DOES extend deadline & sends activity
+      // Untrusted pointerdown and keydown do NOT extend deadline; trusted pointerdown & keydown DO extend deadline & send activity
       clock += RUNTIME_IDLE_TIMEOUT_MS - 1;
       mockDoc.dispatchEvent(new Event('pointerdown')); // isTrusted === false
-      assert.equal(port.sent.some(c => c.operation === 'activity'), false, `${ctx}: untrusted event sends no activity`);
+      mockDoc.dispatchEvent(new Event('keydown')); // isTrusted === false
+      assert.equal(port.sent.some(c => c.operation === 'activity'), false, `${ctx}: untrusted events send no activity`);
 
       holdActivity = true;
-      const trustedEv = new Event('pointerdown');
-      Object.defineProperty(trustedEv, 'isTrusted', { value: true });
-      mockDoc.dispatchEvent(trustedEv);
+      const trustedPointer = new Event('pointerdown');
+      Object.defineProperty(trustedPointer, 'isTrusted', { value: true });
+      mockDoc.dispatchEvent(trustedPointer);
       await flush();
-      assert.ok(heldActivityCmd, `${ctx}: trusted event sent activity`);
+      assert.ok(heldActivityCmd, `${ctx}: trusted pointerdown sent activity`);
       // Public command (listProfiles) retires pending activity waiter instead of returning BUSY (app-runtime.ts:219-221)!
       const listRes = requireOk(await rt.listProfiles(), `${ctx}: public command succeeds while activity pending`);
       assert.deepEqual(listRes, { profileIds: ['a'.repeat(32)], truncated: false }, `${ctx}: listProfiles settled cleanly`);
       // Late activity reply is safely ignored
       port.reply({ version: 1, requestId: heldActivityCmd.requestId, generation: heldActivityCmd.generation, operation: 'activity', kind: 'response', result: { ok: true, value: { state: 'unlocked', handle: { id: handleId, generation: heldActivityCmd.generation, purpose: 'vault', profileId: 'a'.repeat(32) } } } });
       await flush();
-      // Deadline was extended by trusted event: original + 300_000 is still unlocked!
+      // Deadline was extended by trusted pointerdown: original + 300_000 is still unlocked!
       clock += 2;
-      assert.equal(rt.isCurrent(h), true, `${ctx}: trusted activity extended idle deadline`);
+      assert.equal(rt.isCurrent(h), true, `${ctx}: trusted pointerdown extended idle deadline`);
+
+      // Trusted keydown also sends activity and extends deadline past the pointerdown deadline!
+      holdActivity = false;
+      const activityCountBeforeKeydown = port.sent.filter(c => c.operation === 'activity').length;
+      clock += RUNTIME_IDLE_TIMEOUT_MS - 3; // 1ms before pointerdown-extended deadline
+      const trustedKeydown = new Event('keydown');
+      Object.defineProperty(trustedKeydown, 'isTrusted', { value: true });
+      mockDoc.dispatchEvent(trustedKeydown);
+      await flush();
+      assert.equal(
+        port.sent.filter(c => c.operation === 'activity').length,
+        activityCountBeforeKeydown + 1,
+        `${ctx}: trusted keydown sent activity`,
+      );
+      clock += 2; // past pointerdown-extended deadline, within keydown-extended deadline
+      assert.equal(rt.isCurrent(h), true, `${ctx}: trusted keydown extended idle deadline`);
 
       // pagehide immediately locks
       mockWindow.dispatchEvent(new Event('pagehide'));
@@ -808,20 +866,17 @@ test('PBT: AppRuntime config/env gating, protocol attacks, #acceptStatus/#profil
       await Promise.all([d1, d2]);
       assert.equal(port.terminated, 1, `${ctx}: dispose terminates Worker exactly once`);
 
-      // After close, dispatching trusted events or pagehide sends zero new messages (listeners removed)
-      const sentAfterClose = port.sent.length;
-      mockWindow.dispatchEvent(new Event('pagehide'));
-      mockDoc.dispatchEvent(trustedEv);
-      await flush();
-      assert.equal(port.sent.length, sentAfterClose, `${ctx}: window/document listeners removed on close`);
+      // Spy proves window/document removeEventListener removed exact registrations (incl. capture: true) on close!
+      assert.deepEqual(mockWindow.activeKeys(), [], `${ctx}: window pagehide listener removed on close`);
+      assert.deepEqual(mockDoc.activeKeys(), [], `${ctx}: document capture keydown & pointerdown listeners removed on close`);
     } finally {
-      await rt.dispose();
+      await rt?.dispose();
       if (origWindow === undefined) delete globalThis.window; else globalThis.window = origWindow;
       if (origDocument === undefined) delete globalThis.document; else globalThis.document = origDocument;
     }
   }
 
-  // AppRuntime request timeout & dispose timeout with t.mock.timers inside try/finally (H1, M3)
+  // AppRuntime request timeout & dispose timeout with t.mock.timers inside try/finally (H1, M1, M3)
   {
     const ctx = 'seed=0x0 tag=app-runtime-timeouts';
     const port1 = makeMockPort(cmd => cmd.operation === 'status');
@@ -842,8 +897,11 @@ test('PBT: AppRuntime config/env gating, protocol attacks, #acceptStatus/#profil
     try {
       t.mock.timers.enable({ apis: ['setTimeout'] });
       const disposing = rt2.dispose();
-      // Unsolicited locked while #disposing is ignored (app-runtime.ts:179)
+      // Unsolicited locked while #disposing is delivered and ignored BEFORE dispose timeout fires (app-runtime.ts:179)
       port2.reply({ version: 1, kind: 'locked', generation: 1 });
+      await flush();
+      assert.equal(port2.terminated, 0, `${ctx}: unsolicited locked during dispose does not terminate early`);
+      assert.equal(port2.sent.some(c => c.operation === 'lock'), false, `${ctx}: unsolicited locked during dispose sends no lock`);
       t.mock.timers.tick(RUNTIME_DISPOSE_TIMEOUT_MS);
       await disposing;
       assert.equal(port2.terminated, 1, `${ctx}: dispose timeout terminates hung Worker`);
@@ -952,7 +1010,7 @@ test('PBT: AppRuntime + WorkerEndpoint + AppServices stateful model-checking (le
       };
 
       // Build eligible action menu per state so every branch (including leaseVerify, leaseLock, deleteReview, clockPastIdle) executes reliably!
-      for (let step = 0; step < 120; step++) {
+      for (let step = 0; step < 240; step++) {
         const tag = `step=${step}`;
         const hasProfiles = model.profiles.size > 0;
         const isUnlocked = model.unlockedProfileId !== null;
@@ -965,8 +1023,12 @@ test('PBT: AppRuntime + WorkerEndpoint + AppServices stateful model-checking (le
         if (hasProfiles) eligible.push('unlockKnown', 'unlockKnown', 'unlockWrong');
         eligible.push('unlockUnknown', 'lock');
         if (isUnlocked) {
-          eligible.push('saveReview', 'saveReview', 'listReviews', 'captureLease', 'captureLease', 'captureLease', 'captureLease', 'clockNearIdle', 'clockPastIdle');
-          if (openProf.reviews.size > 0) eligible.push('deleteReview', 'deleteReview', 'deleteReview');
+          eligible.push(
+            'saveReview', 'saveReview', 'saveReview', 'saveReview',
+            'listReviews', 'captureLease', 'captureLease', 'captureLease', 'captureLease',
+            'clockNearIdle', 'clockPastIdle', 'clockPastIdle',
+          );
+          if (openProf.reviews.size > 0) eligible.push('deleteReview', 'deleteReview', 'deleteReview', 'deleteReview', 'deleteReview');
           else eligible.push('deleteReviewMissing');
         } else {
           eligible.push('saveReviewLocked', 'listReviewsLocked', 'deleteReviewLocked');
@@ -979,7 +1041,7 @@ test('PBT: AppRuntime + WorkerEndpoint + AppServices stateful model-checking (le
           );
         }
         if (retiredOrLockedLeases.length > 0) {
-          eligible.push('leaseVerifyRetired', 'leaseLockRetired');
+          eligible.push('leaseVerifyRetired', 'leaseVerifyRetired', 'leaseLockRetired', 'leaseLockRetired');
         }
 
         const op = pick(rng, eligible);
@@ -1027,7 +1089,7 @@ test('PBT: AppRuntime + WorkerEndpoint + AppServices stateful model-checking (le
             model.selectionVerified = false;
             const dup = [...openProf.reviews.entries()].find(([, v]) => v.source === source && v.hex === hex);
             if (dup) {
-              assert.equal(requireOk(res, `${ctx} ${tag} saveReview dup`).recordId, dup[0]);
+              assert.equal(requireOk(res, `${ctx} ${tag} saveReview dup`).recordId, dup[0], `${ctx} ${tag}: duplicate saveReview returns existing recordId`);
             } else if (openProf.reviews.size >= MAX_SAVED_REVIEWS) {
               requireErr(res, 'LIMIT_EXCEEDED', `${ctx} ${tag} saveReview full`);
             } else {
@@ -1056,7 +1118,7 @@ test('PBT: AppRuntime + WorkerEndpoint + AppServices stateful model-checking (le
               requireErr(res, 'NOT_FOUND', `${ctx} ${tag} deleteReview missing`);
             } else {
               stats.deleteReviewUnlocked++;
-              assert.equal(requireOk(res, `${ctx} ${tag} deleteReview`).recordId, targetId);
+              assert.equal(requireOk(res, `${ctx} ${tag} deleteReview`).recordId, targetId, `${ctx} ${tag}: deleteReview returns deleted recordId`);
               openProf.reviews.delete(targetId);
             }
           }
@@ -1149,10 +1211,14 @@ test('PBT: AppRuntime + WorkerEndpoint + AppServices stateful model-checking (le
         assert.ok(entry.state === 'locked' || entry.state === 'unlocked', `${ctx}: valid observer state`);
       }
 
-      // Non-vacuous execution coverage invariants (C1)
+      // Non-vacuous execution coverage invariants across all 7 tracked actions (C1, L1)
       assert.ok(stats.captureLease >= 2, `${ctx}: captureLease executed (${stats.captureLease})`);
       assert.ok(stats.leaseVerifySelected >= 1, `${ctx}: leaseVerifySelected executed (${stats.leaseVerifySelected})`);
+      assert.ok(stats.leaseVerifyRetired >= 1, `${ctx}: leaseVerifyRetired executed (${stats.leaseVerifyRetired})`);
       assert.ok(stats.leaseLockSelected >= 1, `${ctx}: leaseLockSelected executed (${stats.leaseLockSelected})`);
+      assert.ok(stats.leaseLockRetired >= 1, `${ctx}: leaseLockRetired executed (${stats.leaseLockRetired})`);
+      assert.ok(stats.deleteReviewUnlocked >= 1, `${ctx}: deleteReviewUnlocked executed (${stats.deleteReviewUnlocked})`);
+      assert.ok(stats.clockPastIdle >= 1, `${ctx}: clockPastIdle executed (${stats.clockPastIdle})`);
 
       assert.doesNotMatch(
         JSON.stringify(port.received),
@@ -1393,7 +1459,7 @@ test('PBT: VaultWorkerEndpoint protocol, BUSY, verifyBackup zeroing & invalidato
       }
     }
 
-    // 7. Independent Worker idle timer, activity refresh, post-expiry activity non-revival, and clock failure -> terminal UNSUPPORTED_ENVIRONMENT (H2)
+    // 7. Independent Worker idle timer, non-shadowed activity deadline extension, post-expiry activity non-revival, and clock failure -> terminal UNSUPPORTED_ENVIRONMENT (H1, H2)
     {
       let clock = 5_000;
       const vault = new FastFakeVault();
@@ -1409,16 +1475,26 @@ test('PBT: VaultWorkerEndpoint protocol, BUSY, verifyBackup zeroing & invalidato
         t.mock.timers.enable({ apis: ['setTimeout'] });
         await send('init', { config: VALID_CONFIG });
         await send('unlock', { profileId, passphrase: PASS_A });
-        // Activity just before deadline extends deadline
-        clock += RUNTIME_IDLE_TIMEOUT_MS - 1;
-        await send('activity');
-        assert.equal(requireOk(msgs.at(-1).result, `${ctx} activity before expiry`).state, 'unlocked', `${ctx}: activity refreshes deadline`);
-        // Advance past extended deadline and tick idle timer -> Worker independently emits kind:'locked' and locks vault!
         const lockAllBeforeIdle = vault.lockAllCalls;
-        clock += RUNTIME_IDLE_TIMEOUT_MS;
-        t.mock.timers.tick(RUNTIME_IDLE_TIMEOUT_MS);
-        assert.equal(msgs.at(-1).kind, 'locked', `${ctx}: Worker idle timer emitted kind:locked`);
-        assert.equal(vault.lockAllCalls, lockAllBeforeIdle + 1, `${ctx}: Worker idle timer locked vault`);
+        // Advance both monotonic clock and mock timer to 1ms before original deadline (304_999 < 305_000)
+        clock += RUNTIME_IDLE_TIMEOUT_MS - 1;
+        t.mock.timers.tick(RUNTIME_IDLE_TIMEOUT_MS - 1);
+        await send('activity');
+        assert.equal(requireOk(msgs.at(-1).result, `${ctx} activity before expiry`).state, 'unlocked', `${ctx}: activity before expiry returns unlocked`);
+
+        // Cross the ORIGINAL deadline (305_001 > 305_000, timer t = 300_001 > 300_000): must STILL be unlocked because activity re-armed #deadline & #timer!
+        clock += 2;
+        t.mock.timers.tick(2);
+        assert.equal(msgs.some(m => m.kind === 'locked'), false, `${ctx}: crossing original deadline after activity emits no kind:locked`);
+        assert.equal(vault.lockAllCalls, lockAllBeforeIdle, `${ctx}: crossing original deadline after activity does not lock vault`);
+        await send('status');
+        assert.equal(requireOk(msgs.at(-1).result, `${ctx} status past original deadline`).state, 'unlocked', `${ctx}: status remains unlocked past original deadline`);
+
+        // Advance remaining RUNTIME_IDLE_TIMEOUT_MS - 2 to cross the EXTENDED deadline -> Worker independently emits kind:'locked' and locks vault!
+        clock += RUNTIME_IDLE_TIMEOUT_MS - 2;
+        t.mock.timers.tick(RUNTIME_IDLE_TIMEOUT_MS - 2);
+        assert.equal(msgs.at(-1).kind, 'locked', `${ctx}: Worker extended idle timer emitted kind:locked`);
+        assert.equal(vault.lockAllCalls, lockAllBeforeIdle + 1, `${ctx}: Worker extended idle timer locked vault`);
         // Late activity AFTER expiry cannot revive locked session
         await send('activity');
         assert.deepEqual(requireOk(msgs.at(-1).result, `${ctx} late activity`), LOCKED_STATUS, `${ctx}: late activity cannot revive expired session`);
