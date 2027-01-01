@@ -517,6 +517,19 @@ test('PBT: lab command, recipe & run bounded logs, port/env/digest policies, evi
       await rm(join(labRepo, `${fixtureRel}/batch1`), { recursive: true, force: true });
       await rm(join(labRepo, `${fixtureRel}/batch2`), { recursive: true, force: true });
 
+      // Total directories > 256 split across 2 parents (0 files!) -> kills directory-level ++state.count > 256 guard (M3.20)!
+      for (let i = 0; i < 130; i++) {
+        await mkdir(join(labRepo, `${fixtureRel}/empty1/e${i}`), { recursive: true });
+        await mkdir(join(labRepo, `${fixtureRel}/empty2/e${i}`), { recursive: true });
+      }
+      await assert.rejects(
+        () => createLabRecipe(labRepo, { PATH: '', HOME: base }),
+        err => err instanceof LabError && err.code === 'LAB_PATH_INVALID',
+        `${tag}: collectFiles rejects cumulative empty directory count > 256`,
+      );
+      await rm(join(labRepo, `${fixtureRel}/empty1`), { recursive: true, force: true });
+      await rm(join(labRepo, `${fixtureRel}/empty2`), { recursive: true, force: true });
+
       // Single dir > 256 entries -> collectFiles entries.length rejects with LAB_PATH_INVALID!
       const wideFiles = {};
       for (let i = 0; i < 257; i++) wideFiles[`${fixtureRel}/wide/w${i}.json`] = '{}\n';
@@ -693,6 +706,7 @@ test('PBT: lab command, recipe & run bounded logs, port/env/digest policies, evi
       assert.equal(res.sourceCommit, fakeRecipe.sourceCommit, `${tag} mode=${mode}: forwards sourceCommit`);
       assert.equal((await stat(labOut)).mode & 0o777, 0o700, `${tag} mode=${mode}: output dir mode 0700`);
       assert.equal((await stat(join(res.output, 'recipe.json'))).mode & 0o777, 0o600, `${tag} mode=${mode}: recipe.json mode 0600`);
+      assert.deepEqual(JSON.parse(await readFile(join(res.output, 'recipe.json'), 'utf8')), fakeRecipe, `${tag} mode=${mode}: recipe.json contents match fakeRecipe exactly (kills M4.12)`);
       assert.equal((await stat(join(res.output, 'run.json'))).mode & 0o777, 0o600, `${tag} mode=${mode}: run.json mode 0600`);
       const runJson = JSON.parse(await readFile(join(res.output, 'run.json'), 'utf8'));
       assert.equal(runJson.version, 1, `${tag} mode=${mode}: run.json version === 1`);
@@ -758,8 +772,10 @@ test('PBT: lab command, recipe & run bounded logs, port/env/digest policies, evi
     assert.equal(cBadMode.status, 1, `${tag}: lab CLI invalid mode exits 1`);
     assert.equal(cBadMode.stderr.trim(), 'LAB_UNSUPPORTED', `${tag}: lab CLI prints LAB_UNSUPPORTED`);
 
-    const preloadVersion = `data:text/javascript;base64,${Buffer.from(`Object.defineProperty(process,'version',{value:${JSON.stringify(NODE_VERSION)},configurable:true});`).toString('base64')}`;
-    const cNonLabErr = spawnSync(process.execPath, ['--import', preloadVersion, cliLab, 'foundation'], {
+    const preloadHost = `data:text/javascript;base64,${Buffer.from(
+      `for (const [k, v] of [['platform','linux'],['arch','x64'],['version',${JSON.stringify(NODE_VERSION)}]]) Object.defineProperty(process, k, { value: v, configurable: true });`,
+    ).toString('base64')}`;
+    const cNonLabErr = spawnSync(process.execPath, ['--import', preloadHost, cliLab, 'foundation'], {
       cwd: ROOT,
       env: { PATH: '', HOME: base },
       encoding: 'utf8',
@@ -1630,17 +1646,17 @@ test('PBT: acceptance-report.mjs scope-only pending/failed decisions, strict JSO
     assert.equal(pendingRes.report.value.releaseEnabled, false, `${tag}: releaseEnabled=false`);
     assert.equal(pendingRes.report.value.promotionAllowed, false, `${tag}: promotionAllowed=false`);
 
-    // Escaped quotes followed by >16 '[' chars inside a JSON string MUST NOT trip checkJsonStructure depth limit (INVALID_INPUT from schema, NOT LIMIT_EXCEEDED; kills M9.1)!
+    // Odd escaped-quote parity (single escaped quote) followed by >16 '[' chars inside a JSON string MUST NOT trip checkJsonStructure depth limit (INVALID_INPUT from schema, NOT LIMIT_EXCEEDED; kills M9.1)!
     const escapedCandPath = join(base, 'candidate-escaped.json');
     const escapedCandidate = {
       ...validCandidate,
-      contributors: { designers: ['alice"escaped"' + '['.repeat(20)], implementers: ['bob'] },
+      contributors: { designers: ['alice"' + '['.repeat(20)], implementers: ['bob'] },
     };
     await writeFile(escapedCandPath, JSON.stringify(escapedCandidate));
     assert.deepEqual(
       await acceptanceReport(escapedCandPath, recPath),
       { report: { ok: false, error: { code: 'INVALID_INPUT' } }, exitCode: 2 },
-      `${tag}: escaped quotes + 20 brackets inside string pass structure check (schema INVALID_INPUT, not LIMIT_EXCEEDED)`,
+      `${tag}: single escaped quote + 20 brackets inside string pass structure check (schema INVALID_INPUT, not LIMIT_EXCEEDED)`,
     );
 
     // Failing record -> decision='failed', exitCode 1!
