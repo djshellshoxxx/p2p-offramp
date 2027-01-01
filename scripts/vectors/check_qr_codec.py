@@ -18,12 +18,53 @@ Usage: python3 -I scripts/vectors/check_qr_codec.py [--vectors PATH]. Exit statu
 import hashlib
 import hmac
 import json
+import os
 import pathlib
 import re
+import stat
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEFAULT_VECTORS = ROOT / "packages/qr/test/fixtures/vectors.json"
+MAX_VECTORS_BYTES = 16 * 1024 * 1024
+MAX_SIDECAR_BYTES = 4096
+_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+
+def _require(condition, message="symbol check failed"):
+    """Always-enforced invariant check (never stripped by python -O)."""
+    if not condition:
+        raise ValueError(message)
+
+
+def _read_regular_bytes_nofollow(path: pathlib.Path, max_bytes: int, label: str) -> bytes:
+    initial = os.lstat(path)
+    if stat.S_ISLNK(initial.st_mode) or not stat.S_ISREG(initial.st_mode):
+        raise ValueError(f"{label} must be a regular file, not a symlink or FIFO")
+    if initial.st_size > max_bytes:
+        raise ValueError(f"{label} exceeds maximum allowed size")
+    fd = os.open(path, _NOFOLLOW_FLAGS)
+    try:
+        opened = os.fstat(fd)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_dev != initial.st_dev
+                or opened.st_ino != initial.st_ino or opened.st_size != initial.st_size):
+            raise ValueError(f"{label} changed during open")
+        chunks = []
+        total = 0
+        limit = initial.st_size + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        after = os.fstat(fd)
+        if (total > max_bytes or total != initial.st_size or after.st_dev != initial.st_dev
+                or after.st_ino != initial.st_ino or after.st_size != initial.st_size):
+            raise ValueError(f"{label} changed or exceeded size bound")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 # --- RFC 9285 ------------------------------------------------------------------------------------------------------
 B45 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
@@ -145,7 +186,7 @@ def quote(text: str) -> str:
     return "".join(out)
 
 
-def jcs(value) -> str:
+def _jcs_inner(value, seen, depth, max_depth) -> str:
     if value is None:
         return "null"
     if value is True:
@@ -158,12 +199,23 @@ def jcs(value) -> str:
         return str(value)
     if isinstance(value, str):
         return quote(value)
-    if isinstance(value, list):
-        return "[" + ",".join(jcs(item) for item in value) + "]"
-    if isinstance(value, dict):
-        keys = sorted(value, key=lambda key: key.encode("utf-16-be", "surrogatepass"))
-        return "{" + ",".join(quote(key) + ":" + jcs(value[key]) for key in keys) + "}"
+    if isinstance(value, (list, dict)):
+        obj_id = id(value)
+        if obj_id in seen or depth >= max_depth:
+            raise Refused("DEPTH_EXCEEDED")
+        seen.add(obj_id)
+        try:
+            if isinstance(value, list):
+                return "[" + ",".join(_jcs_inner(item, seen, depth + 1, max_depth) for item in value) + "]"
+            keys = sorted(value, key=lambda key: key.encode("utf-16-be", "surrogatepass"))
+            return "{" + ",".join(quote(key) + ":" + _jcs_inner(value[key], seen, depth + 1, max_depth) for key in keys) + "}"
+        finally:
+            seen.remove(obj_id)
     raise Refused("UNSUPPORTED_VALUE")
+
+
+def jcs(value, max_depth: int = 64) -> str:
+    return _jcs_inner(value, set(), 0, max_depth)
 
 
 def jcs_bytes(value) -> bytes:
@@ -569,26 +621,27 @@ MASK_RULES = [
 
 
 def read_symbol(rows):
-    """Returns (level, mask, version, mode, text) or raises AssertionError."""
+    """Returns (level, mask, version, mode, text) or raises ValueError."""
     size = len(rows)
-    assert all(len(row) == size for row in rows) and (size - 17) % 4 == 0
+    _require(size >= 21 and all(len(row) == size for row in rows) and (size - 17) % 4 == 0, "invalid symbol dimensions")
     version = (size - 17) // 4
+    _require(1 <= version <= 40, "invalid symbol version")
     dark = [[c == "1" for c in row] for row in rows]
     first = [(8, i) for i in range(6)] + [(8, 7), (8, 8), (7, 8)] + [(14 - i, 8) for i in range(9, 15)]
     second = [(size - 1 - i, 8) for i in range(8)] + [(8, size - 15 + i) for i in range(8, 15)]
     words = [sum(dark[y][x] << i for i, (x, y) in enumerate(spots)) for spots in (first, second)]
-    assert words[0] == words[1], "format copies differ"
+    _require(words[0] == words[1], "format copies differ")
     matches = [(level, mask) for level in LEVELS for mask in range(8) if format_word(level, mask) == words[0]]
-    assert len(matches) == 1, "format information is not a valid codeword"
+    _require(len(matches) == 1, "format information is not a valid codeword")
     level, mask = matches[0]
-    assert dark[size - 8][8], "dark module missing"
+    _require(dark[size - 8][8], "dark module missing")
     if version >= 7:
         for transpose in (False, True):
             word = 0
             for i in range(18):
                 a, b = size - 11 + i % 3, i // 3
                 word |= dark[a if transpose else b][b if transpose else a] << i
-            assert word == version_word(version), "version information mismatch"
+            _require(word == version_word(version), "version information mismatch")
     reserved, bits = reserved_map(version), []
     column, upward = size - 1, True
     while column > 0:
@@ -600,7 +653,7 @@ def read_symbol(rows):
                     bits.append(dark[y][x] ^ MASK_RULES[mask](y, x))
         upward, column = not upward, column - 2
     dc, raw = data_codewords(version, level)
-    assert len(bits) // 8 == raw and not any(bits[raw * 8:]), "remainder bits"
+    _require(len(bits) // 8 == raw and not any(bits[raw * 8:]), "remainder bits")
     codewords = [int("".join(map(str, map(int, bits[k:k + 8]))), 2) for k in range(0, raw * 8, 8)]
     ecc, blocks = ECC_PER_BLOCK[level][version - 1], BLOCKS[level][version - 1]
     long_blocks = raw % blocks
@@ -617,9 +670,9 @@ def read_symbol(rows):
             ecc_parts[b].append(codewords[at])
             at += 1
     for b in range(blocks):
-        assert syndromes_zero(data_parts[b] + ecc_parts[b], ecc), f"RS block {b} fails"
+        _require(syndromes_zero(data_parts[b] + ecc_parts[b], ecc), f"RS block {b} fails")
     stream = "".join(f"{c:08b}" for part in data_parts for c in part)
-    assert len(stream) == dc * 8
+    _require(len(stream) == dc * 8, "decoded stream length mismatch")
     mode_bits, pos = stream[:4], 4
     mode = {"0010": "alphanumeric", "0100": "byte"}[mode_bits]
     width = count_bits(mode, version)
@@ -637,12 +690,12 @@ def read_symbol(rows):
         text = bytes(int(stream[pos + 8 * k:pos + 8 * k + 8], 2) for k in range(count)).decode("utf-8")
         pos += 8 * count
     terminator = min(4, len(stream) - pos)
-    assert stream[pos:pos + terminator] == "0" * terminator
+    _require(stream[pos:pos + terminator] == "0" * terminator, "invalid terminator bits")
     pos += terminator
     pad_to = -(-pos // 8) * 8
-    assert stream[pos:pad_to] == "0" * (pad_to - pos)
+    _require(stream[pos:pad_to] == "0" * (pad_to - pos), "invalid bit padding")
     pads = [int(stream[k:k + 8], 2) for k in range(pad_to, len(stream), 8)]
-    assert pads == [(0xEC, 0x11)[k % 2] for k in range(len(pads))], "pad codewords"
+    _require(pads == [(0xEC, 0x11)[k % 2] for k in range(len(pads))], "pad codewords")
     return level, mask, version, mode, text
 
 
@@ -682,8 +735,21 @@ def check_symbols(section, expect, count):
 
 
 # --- Driver --------------------------------------------------------------------------------------------------------
+def parse_cli_args(argv):
+    args = list(argv)
+    if not args:
+        return DEFAULT_VECTORS
+    if len(args) == 2 and args[0] == "--vectors" and isinstance(args[1], str) and args[1] and "\x00" not in args[1]:
+        return pathlib.Path(args[1])
+    raise ValueError("Usage: python3 -I scripts/vectors/check_qr_codec.py [--vectors PATH]")
+
+
 def main(argv):
-    path = pathlib.Path(argv[argv.index("--vectors") + 1]) if "--vectors" in argv else DEFAULT_VECTORS
+    try:
+        path = parse_cli_args(argv)
+    except ValueError as error:
+        print(f"FAIL: {error}", file=sys.stderr)
+        return 2
     failures, counts = [], {}
 
     def expect(condition, message):
@@ -693,12 +759,39 @@ def main(argv):
     def count(name):
         counts[name] = counts.get(name, 0) + 1
 
-    body = path.read_bytes()
+    try:
+        body = _read_regular_bytes_nofollow(path, MAX_VECTORS_BYTES, "vectors file")
+    except (OSError, ValueError) as error:
+        print(f"FAIL: {error}", file=sys.stderr)
+        return 1
     sidecar = pathlib.Path(str(path) + ".sha256")
-    if sidecar.exists():
-        expect(sidecar.read_text().split()[0] == hashlib.sha256(body).hexdigest(), "sidecar SHA-256 does not match vectors.json")
+    try:
+        sidecar_stat = os.lstat(sidecar)
+    except FileNotFoundError:
+        sidecar_stat = None
+    except OSError as error:
+        print(f"FAIL: unable to inspect sidecar: {error}", file=sys.stderr)
+        return 1
+    if sidecar_stat is not None:
+        try:
+            sidecar_bytes = _read_regular_bytes_nofollow(sidecar, MAX_SIDECAR_BYTES, "sidecar SHA-256")
+            sidecar_tokens = sidecar_bytes.decode("utf-8").split()
+        except (OSError, ValueError, UnicodeDecodeError) as error:
+            expect(False, f"sidecar SHA-256 unreadable: {error}")
+        else:
+            actual_sha = hashlib.sha256(body).hexdigest()
+            expect(
+                len(sidecar_tokens) >= 1 and re.fullmatch(r"[0-9a-f]{64}", sidecar_tokens[0]) is not None and sidecar_tokens[0] == actual_sha,
+                "sidecar SHA-256 does not match vectors.json",
+            )
         count("file-sha256")
-    document = json.loads(body.decode("utf-8"))
+    try:
+        document = json.loads(body.decode("utf-8"))
+        if not isinstance(document, dict) or not isinstance(document.get("meta"), dict) or not isinstance(document.get("vectors"), dict):
+            raise ValueError("vectors document must contain meta and vectors objects")
+    except (UnicodeDecodeError, ValueError) as error:
+        print(f"FAIL: invalid vectors JSON: {error}", file=sys.stderr)
+        return 1
     meta, vectors = document["meta"], document["vectors"]
     expect(hashlib.sha256(jcs_bytes(vectors)).hexdigest() == meta["contentSha256"], "meta.contentSha256 does not match RFC 8785 bytes of vectors")
     codec = meta["codec"]
