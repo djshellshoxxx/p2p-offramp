@@ -64,11 +64,20 @@ async function fsyncDir(directory) {
   finally { await dirHandle?.close(); }
 }
 
-async function writeAtomicNoSymlink(targetPath, data) {
-  let info = null;
-  try { info = await lstat(targetPath); }
-  catch (error) { if (error?.code !== 'ENOENT') fail('OUTPUT_PATH_INVALID'); }
-  if (info !== null && (info.isSymbolicLink() || !info.isFile())) fail('OUTPUT_PATH_INVALID');
+export async function assertOutputPathsWritable(paths) {
+  if (!Array.isArray(paths)) fail('OUTPUT_PATH_INVALID');
+  for (const targetPath of paths) {
+    if (typeof targetPath !== 'string' || targetPath.length === 0) fail('OUTPUT_PATH_INVALID');
+    let info = null;
+    try { info = await lstat(targetPath); }
+    catch (error) { if (error?.code !== 'ENOENT') fail('OUTPUT_PATH_INVALID'); }
+    if (info !== null && (info.isSymbolicLink() || !info.isFile())) fail('OUTPUT_PATH_INVALID');
+  }
+}
+
+export async function writeAtomicNoSymlink(targetPath, data) {
+  if (typeof targetPath !== 'string' || targetPath.length === 0) fail('OUTPUT_PATH_INVALID');
+  await assertOutputPathsWritable([targetPath]);
   const directory = dirname(targetPath);
   await mkdir(directory, { recursive: true });
   const temporary = `${targetPath}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
@@ -296,9 +305,13 @@ export function mergeRegistryDraft(existing, network, deployment, signed = []) {
 
 /** Pure crosscheck parity check between primary and crosscheck deployment inspections. */
 export function verifyCrosscheckMatch(primary, second) {
+  if (!isPlainRecord(primary) || !isPlainRecord(second) || !isPlainRecord(primary.receipt) || !isPlainRecord(second.receipt) ||
+      typeof primary.receipt.from !== 'string' || typeof second.receipt.from !== 'string') {
+    fail('CROSSCHECK_MISMATCH');
+  }
   if (second.address !== primary.address || second.runtimeKeccak !== primary.runtimeKeccak ||
       second.receipt.blockHash !== primary.receipt.blockHash || second.receipt.blockNumber !== primary.receipt.blockNumber ||
-      second.receipt.from?.toLowerCase() !== primary.receipt.from?.toLowerCase() || second.allowlist !== primary.allowlist) {
+      second.receipt.from.toLowerCase() !== primary.receipt.from.toLowerCase() || second.allowlist !== primary.allowlist) {
     fail('CROSSCHECK_MISMATCH');
   }
 }
@@ -315,6 +328,11 @@ export function assertPendingDeploymentMatch(pending, { from, nonce, deploymentI
 
 export async function recordDeployment({ rpcUrl, crosscheckUrl, txHash, publicEndpoint, deploymentId, expectedDeployer, expectGenesis = SEPOLIA.genesisHash,
   outDir = resolve(ROOT, 'docs/deployments/sepolia'), registryPath = DEFAULT_REGISTRY_PATH, root = ROOT, env = process.env }) {
+  if (typeof outDir !== 'string' || outDir.length === 0 ||
+      typeof registryPath !== 'string' || registryPath.length === 0 ||
+      typeof root !== 'string' || root.length === 0) {
+    fail('OUTPUT_PATH_INVALID');
+  }
   checkPublicEndpoint(publicEndpoint);
   if (!isDeploymentId(deploymentId)) fail('DEPLOYMENT_ID_INVALID');
   // deploy wrote the id it broadcast under into the marker: recording that transaction under another id is refused.
@@ -380,12 +398,7 @@ export async function recordDeployment({ rpcUrl, crosscheckUrl, txHash, publicEn
   const registryBytes = new TextEncoder().encode(JSON.stringify(registry, null, 2) + '\n');
   parseRegistryBytes(registryBytes); // the app's own G11 parser must accept it (https endpoint, lowercase address, etc.)
   const recordPath = resolve(outDir, `BasicEscrow-${record.contractAddress}.json`);
-  for (const targetPath of [recordPath, registryPath]) {
-    let info = null;
-    try { info = await lstat(targetPath); }
-    catch (error) { if (error?.code !== 'ENOENT') fail('OUTPUT_PATH_INVALID'); }
-    if (info !== null && (info.isSymbolicLink() || !info.isFile())) fail('OUTPUT_PATH_INVALID');
-  }
+  await assertOutputPathsWritable([recordPath, registryPath]);
   await writeAtomicNoSymlink(recordPath, JSON.stringify(record, null, 2) + '\n');
   await writeAtomicNoSymlink(registryPath, registryBytes);
   // The broadcast this record covers is no longer pending.
@@ -413,8 +426,8 @@ if (isMain(import.meta.url)) {
       publicEndpoint: values['public-endpoint'],
       deploymentId: values['deployment-id'],
       ...(values.deployer !== undefined ? { expectedDeployer: values.deployer.toLowerCase() } : {}),
-      ...(values['out-dir'] ? { outDir: resolve(values['out-dir']) } : {}),
-      ...(values.registry ? { registryPath: resolve(values.registry) } : {}),
+      ...(values['out-dir'] !== undefined ? { outDir: values['out-dir'].length > 0 ? resolve(values['out-dir']) : '' } : {}),
+      ...(values.registry !== undefined ? { registryPath: values.registry.length > 0 ? resolve(values.registry) : '' } : {}),
     });
     console.log(JSON.stringify({ ok: true, deploymentId: result.deploymentId, address: result.record.contractAddress, codeDigest: result.record.codeDigest.runtime, finalized: result.record.finalizedAtRecording, record: result.recordPath, registry: result.registryPath }));
   } catch (error) { console.error(JSON.stringify({ ok: false, code: error?.code ?? 'FAILED' })); process.exitCode = 1; }

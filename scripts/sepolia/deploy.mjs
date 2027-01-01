@@ -115,7 +115,8 @@ async function readPendingGuard(pendingPath) {
   return parsed;
 }
 
-async function writePendingAtomic(pendingPath, payload) {
+export async function writePendingAtomic(pendingPath, payload) {
+  if (typeof pendingPath !== 'string' || pendingPath.length === 0) fail('UNRECORDED_DEPLOYMENT_PENDING');
   let info = null;
   try { info = await lstat(pendingPath); }
   catch (error) { if (error?.code !== 'ENOENT') fail('UNRECORDED_DEPLOYMENT_PENDING'); }
@@ -188,7 +189,9 @@ export async function broadcastPreparedDeployment({ env, rpc, from, outDir, broa
     try { sent = (await recordedTransactions(dir, 'DeployBasicEscrow.s.sol')).filter(tx => isPlainRecord(tx) && tx.transactionType === 'CREATE' && tx.contractName === 'BasicEscrow'); }
     catch { fail('BROADCAST_UNCERTAIN', { from, nonce, ...named }); }
     if (sent.length !== 1 || typeof sent[0].hash !== 'string' || !HASH_LOWER.test(sent[0].hash)) fail('BROADCAST_UNCERTAIN', { from, nonce, ...named });
-    const txFrom = typeof sent[0].transaction?.from === 'string' ? sent[0].transaction.from.toLowerCase() : '';
+    const txFrom = typeof sent[0].transaction?.from === 'string' && ADDRESS_ANY.test(sent[0].transaction.from)
+      ? sent[0].transaction.from.toLowerCase()
+      : '';
     const txNonce = parseTransactionNonce(sent[0].transaction?.nonce);
     if (txFrom !== from || txNonce === null || txNonce !== BigInt(nonce)) fail('BROADCAST_UNCERTAIN', { from, nonce, ...named });
     return sent[0];
@@ -196,6 +199,32 @@ export async function broadcastPreparedDeployment({ env, rpc, from, outDir, broa
     childEnv.SEPOLIA_DEPLOYER_PRIVATE_KEY = '';
     if (!broadcastDir) await rm(dir, { recursive: true, force: true });
   }
+}
+
+/** Removes the pending deployment guard after DEPLOY_REVERTED only if it is still a regular file matching the exact attempt. */
+export async function clearPendingOnRevert(pendingPath, { tx, address, deploymentId }) {
+  try {
+    const current = await readPendingGuard(pendingPath);
+    if (current && current.tx === tx && current.address === address && current.deploymentId === deploymentId) {
+      await rm(pendingPath, { force: true });
+    }
+  } catch { /* Leave an altered, symlinked, or unreadable guard intact. */ }
+}
+
+/** Formats CLI failure output, prioritizing a concrete tx hash over an unknown-outcome from/nonce hint. */
+export function formatDeployCliError(error) {
+  const id = typeof error?.deploymentId === 'string' ? error.deploymentId : '<id>';
+  const hint = error?.tx
+    ? { tx: error.tx, address: error.address, next: `record it: scripts/sepolia/record-deployment.mjs --tx <tx> --public-endpoint <url> --deployment-id ${id} --deployer <address>` }
+    : error?.from
+      ? { from: error.from, nonce: error.nonce, next: `Deployment outcome is unknown. Find the native transaction for this account and nonce with a trusted RPC, then record-deployment.mjs --tx <hash> --deployment-id ${id}; do not delete the attempt guard or redeploy blindly.` }
+      : {};
+  return {
+    ok: false,
+    code: error?.code ?? 'FAILED',
+    ...(typeof error?.deploymentId === 'string' ? { deploymentId: error.deploymentId } : {}),
+    ...hint,
+  };
 }
 
 export async function deploy({ env = process.env, publicEndpoint, deploymentId, expectGenesis = SEPOLIA.genesisHash, minBalanceWei = 10n ** 15n,
@@ -229,7 +258,9 @@ export async function deploy({ env = process.env, publicEndpoint, deploymentId, 
   // From here a contract may exist on chain: every failure names it, and the marker blocks a second deployment.
   try {
     await writePendingAtomic(pendingPath, { tx, address, deploymentId, at: new Date().toISOString() });
-    if (typeof created.transaction?.from !== 'string' || created.transaction.from.toLowerCase() !== from) fail('UNEXPECTED_SENDER');
+    if (typeof created.transaction?.from !== 'string' || !ADDRESS_ANY.test(created.transaction.from) || created.transaction.from.toLowerCase() !== from) {
+      fail('UNEXPECTED_SENDER');
+    }
     for (let attempt = 0; ; attempt++) {
       if (await rpc('eth_getTransactionReceipt', [tx])) break;
       if (attempt === 59) fail('RECEIPT_TIMEOUT');
@@ -250,10 +281,7 @@ export async function deploy({ env = process.env, publicEndpoint, deploymentId, 
     });
   } catch (error) {
     if (error?.code === 'DEPLOY_REVERTED') {
-      try {
-        const current = await readPendingGuard(pendingPath);
-        if (current && current.tx === tx && current.address === address && current.deploymentId === deploymentId) await rm(pendingPath, { force: true });
-      } catch { /* Leave an altered or unreadable guard intact. */ }
+      await clearPendingOnRevert(pendingPath, { tx, address, deploymentId });
     }
     try { Object.assign(error, { tx, address, deploymentId }); } catch { /* the code still reaches the caller */ }
     throw error;
@@ -268,18 +296,7 @@ if (isMain(import.meta.url)) {
     console.log(JSON.stringify({ ok: true, address: result.record.contractAddress, tx: result.record.initializationTx, record: result.recordPath, registry: result.registryPath }));
   } catch (error) {
     // The transaction hash and contract address are public chain data; printing them prevents an accidental second deployment.
-    const id = typeof error?.deploymentId === 'string' ? error.deploymentId : '<id>';
-    const hint = error?.tx
-      ? { tx: error.tx, address: error.address, next: `record it: scripts/sepolia/record-deployment.mjs --tx <tx> --public-endpoint <url> --deployment-id ${id} --deployer <address>` }
-      : error?.from
-        ? { from: error.from, nonce: error.nonce, next: `Deployment outcome is unknown. Find the native transaction for this account and nonce with a trusted RPC, then record-deployment.mjs --tx <hash> --deployment-id ${id}; do not delete the attempt guard or redeploy blindly.` }
-        : {};
-    console.error(JSON.stringify({
-      ok: false,
-      code: error?.code ?? 'FAILED',
-      ...(typeof error?.deploymentId === 'string' ? { deploymentId: error.deploymentId } : {}),
-      ...hint,
-    }));
+    console.error(JSON.stringify(formatDeployCliError(error)));
     process.exitCode = 1;
   }
 }

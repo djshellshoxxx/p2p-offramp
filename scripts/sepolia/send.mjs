@@ -107,9 +107,11 @@ export function sellerKeyEnv(env) {
 }
 
 /** Removes Forge's per-run "sensitive values" cache (it holds the RPC URL) for one script on this chain. */
-export async function clearForgeCache(script) {
+export async function clearForgeCache(script, options = {}) {
   assertScriptName(script);
-  const cacheRoot = resolve(EVM_DIR, 'cache');
+  const evmDir = options !== null && typeof options === 'object' && !Array.isArray(options) && options.evmDir !== undefined ? options.evmDir : EVM_DIR;
+  if (typeof evmDir !== 'string' || evmDir.length === 0) fail('SCRIPT_NAME_INVALID');
+  const cacheRoot = resolve(evmDir, 'cache');
   const scriptDir = resolve(cacheRoot, script);
   const target = resolve(scriptDir, SEPOLIA.chainId.toString());
   if (!scriptDir.startsWith(cacheRoot + sep) || !target.startsWith(scriptDir + sep)) fail('SCRIPT_NAME_INVALID');
@@ -150,13 +152,13 @@ export function verifyBroadcastTransaction(sent, { seller, call, callValue, gas 
   if (tx === null || typeof tx !== 'object' || Array.isArray(tx)) fail('BROADCAST_UNREADABLE');
   const body = tx.transaction !== null && typeof tx.transaction === 'object' && !Array.isArray(tx.transaction) ? tx.transaction : {};
   if (typeof tx.hash !== 'string' || !HASH_LOWER.test(tx.hash)) fail('BROADCAST_UNREADABLE');
-  const bodyFrom = typeof body.from === 'string' ? body.from.toLowerCase() : '';
-  const bodyTo = typeof body.to === 'string' ? body.to.toLowerCase() : '';
+  const bodyFrom = typeof body.from === 'string' && ADDRESS_ANY.test(body.from) ? body.from.toLowerCase() : '';
+  const bodyTo = typeof body.to === 'string' && ADDRESS_ANY.test(body.to) ? body.to.toLowerCase() : '';
   const rawInput = body.input !== undefined && body.input !== null ? body.input : body.data;
-  const bodyInput = typeof rawInput === 'string' ? rawInput : '';
+  const bodyInput = typeof rawInput === 'string' && CALL_DATA.test(rawInput) ? rawInput.toLowerCase() : '';
   const bodyValue = parseNonNegativeQuantity(body.value ?? '0x0', 'BROADCAST_MISMATCH', { hash: tx.hash });
   const bodyGas = parseNonNegativeQuantity(body.gas ?? '0x0', 'BROADCAST_MISMATCH', { hash: tx.hash });
-  if (bodyFrom !== seller || bodyTo !== call.to.toLowerCase() || bodyInput.toLowerCase() !== call.data.toLowerCase() ||
+  if (bodyFrom !== seller || bodyTo !== call.to.toLowerCase() || bodyInput !== call.data.toLowerCase() ||
       bodyValue !== callValue || bodyGas < gas) {
     fail('BROADCAST_MISMATCH', { hash: tx.hash });
   }

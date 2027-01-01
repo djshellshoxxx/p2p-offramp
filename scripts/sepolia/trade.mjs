@@ -223,6 +223,7 @@ export function tradeStatePath(root, run) {
 export async function runTrades(options) {
   const opts = isPlainRecord(options) ? options : {};
   const { root = ROOT, run, statePath, deploymentId } = opts;
+  if (typeof root !== 'string' || root.length === 0) throw new TradeError('STATE_PATH_INVALID');
   if (statePath !== undefined && (typeof statePath !== 'string' || statePath.length === 0)) throw new TradeError('STATE_PATH_INVALID');
   const path = statePath ?? tradeStatePath(root, run);
   if (statePath !== undefined && (typeof run !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(run))) throw new TradeError('RUN_ID_INVALID');

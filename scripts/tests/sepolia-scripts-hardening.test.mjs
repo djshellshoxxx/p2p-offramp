@@ -17,7 +17,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { copySigningInputs, fixtureRegistry } from '../lib/testnet-fixture.mjs';
-import { EVM_DIR, keccakHex, SEPOLIA } from '../sepolia/lib.mjs';
+import { keccakHex, SEPOLIA } from '../sepolia/lib.mjs';
 import {
   acceptSepoliaRelease,
   loadVerifiedRegistry,
@@ -42,8 +42,16 @@ import {
   signRelease,
   writeSignedRelease,
 } from '../sepolia/owner-release.mjs';
-import { broadcastPreparedDeployment, deploy, DeployError } from '../sepolia/deploy.mjs';
 import {
+  broadcastPreparedDeployment,
+  clearPendingOnRevert,
+  deploy,
+  DeployError,
+  formatDeployCliError,
+  writePendingAtomic,
+} from '../sepolia/deploy.mjs';
+import {
+  assertOutputPathsWritable,
   assertPendingDeploymentMatch,
   clearRecordedAttempt,
   inspectDeployment,
@@ -52,6 +60,7 @@ import {
   recordDeployment,
   RecordError,
   verifyCrosscheckMatch,
+  writeAtomicNoSymlink,
 } from '../sepolia/record-deployment.mjs';
 import {
   clearForgeCache,
@@ -552,7 +561,38 @@ test('deploy: DeployError, O_NOFOLLOW pending guard, 0X rejection, eth_getBalanc
     assert.equal((await stat(resolve(subOut, PENDING_FILE))).mode & 0o777, 0o600);
   }
 
-  // Happy path returns the exact verified CREATE record.
+  // Reject uppercase 0X transaction.from in Forge broadcast record.
+  const badPrefixOut = resolve(dir, 'bcast-upper-0x');
+  const badPrefixBcast = resolve(badPrefixOut, 'bcast');
+  await assert.rejects(
+    broadcastPreparedDeployment({
+      env: {},
+      rpc: async () => '0x7',
+      from: X,
+      outDir: badPrefixOut,
+      broadcastDir: badPrefixBcast,
+      deploymentId: 'escrow-sepolia-v1',
+      runForge: async () => {
+        const runDir = resolve(badPrefixBcast, 'DeployBasicEscrow.s.sol', SEPOLIA.chainId.toString());
+        await mkdir(runDir, { recursive: true });
+        await writeFile(
+          resolve(runDir, 'run-latest.json'),
+          JSON.stringify({
+            transactions: [{
+              transactionType: 'CREATE',
+              contractName: 'BasicEscrow',
+              hash: txHash,
+              contractAddress: Y,
+              transaction: { from: `0X${X.slice(2)}`, nonce: '0x7' },
+            }],
+          }),
+        );
+      },
+    }),
+    error => error instanceof DeployError && error.code === 'BROADCAST_UNCERTAIN',
+  );
+
+  // Happy path returns the exact verified CREATE record with valid mixed-case 0x-prefixed addresses.
   const goodOut = resolve(dir, 'bcast-good');
   const goodBcast = resolve(goodOut, 'bcast');
   const created = await broadcastPreparedDeployment({
@@ -572,8 +612,8 @@ test('deploy: DeployError, O_NOFOLLOW pending guard, 0X rejection, eth_getBalanc
             transactionType: 'CREATE',
             contractName: 'BasicEscrow',
             hash: txHash,
-            contractAddress: Y.toUpperCase(),
-            transaction: { from: X.toUpperCase(), nonce: '0x7' },
+            contractAddress: `0x${Y.slice(2).toUpperCase()}`,
+            transaction: { from: `0x${X.slice(2).toUpperCase()}`, nonce: '0x7' },
           }],
         }),
       );
@@ -581,16 +621,60 @@ test('deploy: DeployError, O_NOFOLLOW pending guard, 0X rejection, eth_getBalanc
   });
   assert.equal(created.hash, txHash);
 
-  // CLI hint precedence: if a pending marker carries BOTH tx and from, `next` must direct to record `tx` (not "unknown").
+  // CLI hint precedence (non-vacuous): when an error carries BOTH tx and from, formatDeployCliError prioritizes tx.
   const cliRoot = resolve(dir, 'cli-root');
   const cliRecords = resolve(cliRoot, 'docs/deployments/sepolia');
   await mkdir(cliRecords, { recursive: true });
   await writeFile(resolve(cliRecords, PENDING_FILE), JSON.stringify({ tx: txHash, address: Y, from: X, nonce: '7', deploymentId: 'escrow-sepolia-v1' }));
-  // Verify via deploy() error object shape + CLI formatting rule (invoking deploy.mjs against checkout ROOT would touch repo, so inspect deploy() error and CLI with isolated error).
+  let pendingErr;
+  try {
+    await deploy({ ...base, outDir: cliRecords, root: cliRoot });
+    assert.fail('expected UNRECORDED_DEPLOYMENT_PENDING');
+  } catch (error) {
+    pendingErr = error;
+  }
+  assert.equal(pendingErr instanceof DeployError, true);
+  const formattedBoth = formatDeployCliError(pendingErr);
+  assert.equal(formattedBoth.ok, false);
+  assert.equal(formattedBoth.code, 'UNRECORDED_DEPLOYMENT_PENDING');
+  assert.equal(formattedBoth.tx, txHash);
+  assert.equal(formattedBoth.address, Y);
+  assert.equal('from' in formattedBoth, false);
+  assert.match(formattedBoth.next, /^record it: scripts\/sepolia\/record-deployment\.mjs --tx <tx>.*--deployment-id escrow-sepolia-v1/);
+  assert.doesNotMatch(formattedBoth.next, /Deployment outcome is unknown/);
+
+  const formattedUnknown = formatDeployCliError(new DeployError('BROADCAST_UNCERTAIN', { from: X, nonce: '7', deploymentId: 'escrow-sepolia-v1' }));
+  assert.equal(formattedUnknown.from, X);
+  assert.equal(formattedUnknown.nonce, '7');
+  assert.match(formattedUnknown.next, /Deployment outcome is unknown/);
+
+  // writePendingAtomic refuses symlink targets without touching victim file; clearPendingOnRevert preserves altered/symlinked guards.
+  const atomicDir = resolve(dir, 'pending-atomic');
+  await mkdir(atomicDir, { recursive: true });
+  const pendingVictim = resolve(atomicDir, 'victim.json');
+  await writeFile(pendingVictim, 'KEEP_PENDING_VICTIM');
+  const pendingLink = resolve(atomicDir, PENDING_FILE);
+  await symlink(pendingVictim, pendingLink);
   await assert.rejects(
-    deploy({ ...base, outDir: cliRecords, root: cliRoot }),
-    error => error instanceof DeployError && error.code === 'UNRECORDED_DEPLOYMENT_PENDING' && error.tx === txHash && error.from === X,
+    writePendingAtomic(pendingLink, { tx: txHash, address: Y, deploymentId: 'escrow-sepolia-v1' }),
+    error => error instanceof DeployError && error.code === 'UNRECORDED_DEPLOYMENT_PENDING',
   );
+  assert.equal(await readFile(pendingVictim, 'utf8'), 'KEEP_PENDING_VICTIM');
+  assert.equal((await lstat(pendingLink)).isSymbolicLink(), true);
+
+  // clearPendingOnRevert must leave symlinked guard and victim intact.
+  await clearPendingOnRevert(pendingLink, { tx: txHash, address: Y, deploymentId: 'escrow-sepolia-v1' });
+  assert.equal((await lstat(pendingLink)).isSymbolicLink(), true);
+  assert.equal(await readFile(pendingVictim, 'utf8'), 'KEEP_PENDING_VICTIM');
+  await rm(pendingLink);
+
+  // clearPendingOnRevert must preserve an altered regular guard, and remove only an exact match.
+  const alteredGuard = { tx: txHash, address: Y, deploymentId: 'escrow-sepolia-v2' };
+  await writePendingAtomic(pendingLink, alteredGuard);
+  await clearPendingOnRevert(pendingLink, { tx: txHash, address: Y, deploymentId: 'escrow-sepolia-v1' });
+  assert.deepEqual(JSON.parse(await readFile(pendingLink, 'utf8')), alteredGuard);
+  await clearPendingOnRevert(pendingLink, alteredGuard);
+  await assert.rejects(readFile(pendingLink), { code: 'ENOENT' });
 });
 
 // ---------------------------------------------------------------------------
@@ -644,9 +728,19 @@ test('record-deployment: RecordError, 0X proof rejection, crosscheck parity/fina
     );
   }
 
-  // Pure crosscheck parity check catches allowlist, blockNumber, and deployer discrepancies.
+  // Pure crosscheck parity check catches malformed objects plus allowlist, blockNumber, and deployer discrepancies.
   const primary = await inspectDeployment(makeRpc(), txHash, SEPOLIA.genesisHash);
   assert.doesNotThrow(() => verifyCrosscheckMatch(primary, structuredClone(primary)));
+  for (const [badPrimary, badSecond] of [
+    [null, primary],
+    [primary, null],
+    [{}, primary],
+    [primary, {}],
+    [primary, { ...structuredClone(primary), receipt: null }],
+    [primary, { ...structuredClone(primary), receipt: { ...primary.receipt, from: 123 } }],
+  ]) {
+    assert.throws(() => verifyCrosscheckMatch(badPrimary, badSecond), error => error instanceof RecordError && error.code === 'CROSSCHECK_MISMATCH');
+  }
   for (const mutate of [
     s => { s.allowlist = '0x' + '00'.repeat(64); },
     s => { s.receipt.blockNumber = '0xb'; },
@@ -659,6 +753,17 @@ test('record-deployment: RecordError, 0X proof rejection, crosscheck parity/fina
     mutate(mutated);
     assert.throws(() => verifyCrosscheckMatch(primary, mutated), error => error instanceof RecordError && error.code === 'CROSSCHECK_MISMATCH');
   }
+
+  // Output symlink refusal: assertOutputPathsWritable and writeAtomicNoSymlink fail closed with OUTPUT_PATH_INVALID.
+  const outVictim = resolve(dir, 'out-victim.json');
+  await writeFile(outVictim, 'KEEP_OUTPUT_VICTIM');
+  const outLink = resolve(dir, 'record-link.json');
+  await symlink(outVictim, outLink);
+  await assert.rejects(assertOutputPathsWritable([outLink]), error => error instanceof RecordError && error.code === 'OUTPUT_PATH_INVALID');
+  await assert.rejects(writeAtomicNoSymlink(outLink, '{"hijacked":true}\n'), error => error instanceof RecordError && error.code === 'OUTPUT_PATH_INVALID');
+  assert.equal(await readFile(outVictim, 'utf8'), 'KEEP_OUTPUT_VICTIM');
+  assert.equal((await lstat(outLink)).isSymbolicLink(), true);
+  await rm(outLink);
 
   // Pure hashless pending deploymentId binding check.
   const unknownPending = { format: 'p2p-offramp/deployment-attempt/v1', state: 'broadcast-unknown', chainId: '11155111', from, nonce: '7', tx: null, deploymentId: 'escrow-sepolia-v2' };
@@ -723,6 +828,24 @@ test('record-deployment: RecordError, 0X proof rejection, crosscheck parity/fina
   assert.equal(await clearRecordedAttempt({ pendingPath, txHash, record, rpc: makeRpc(), crosscheckRpc: makeRpc() }), true);
   await assert.rejects(readFile(pendingPath), { code: 'ENOENT' });
 
+  // recordDeployment refuses empty outDir/registryPath/root before any RPC or pending read.
+  for (const override of [{ outDir: '' }, { registryPath: '' }, { root: '' }]) {
+    await assert.rejects(
+      recordDeployment({
+        rpcUrl: 'http://127.0.0.1:9/',
+        txHash,
+        publicEndpoint: 'https://ethereum-sepolia-rpc.publicnode.com/',
+        deploymentId: 'escrow-sepolia-v1',
+        outDir: dir,
+        registryPath: resolve(dir, 'reg.json'),
+        root: dir,
+        ...override,
+      }),
+      error => error instanceof RecordError && error.code === 'OUTPUT_PATH_INVALID',
+      JSON.stringify(override),
+    );
+  }
+
   // recordDeployment refuses corrupt pending-deploy.json before any RPC with PENDING_RECORD_INVALID.
   await writeFile(pendingPath, '{corrupt');
   await assert.rejects(
@@ -745,7 +868,7 @@ test('record-deployment: RecordError, 0X proof rejection, crosscheck parity/fina
   assert.throws(() => mergeRegistryDraft(null, net, entry('escrow-sepolia-v1', X), [null]), error => error instanceof RecordError && error.code === 'REGISTRY_INVALID');
   assert.throws(() => mergeRegistryDraft({ networks: [{ ...net, deployments: [null] }] }, net, entry('escrow-sepolia-v1', X)), error => error instanceof RecordError && error.code === 'REGISTRY_INVALID');
 
-  // CLI --deployer "" must fail with DEPLOYER_INVALID (not silently drop deployer verification).
+  // CLI --deployer "", --out-dir "", and --registry "" must fail closed (never silently fall back to defaults).
   const emptyDeployerRes = runCli(
     'record-deployment.mjs',
     ['--tx', txHash, '--public-endpoint', 'https://ethereum-sepolia-rpc.publicnode.com/', '--deployer', '', '--out-dir', resolve(dir, 'cli-out'), '--registry', resolve(dir, 'cli-out/r.json')],
@@ -753,6 +876,19 @@ test('record-deployment: RecordError, 0X proof rejection, crosscheck parity/fina
   );
   assert.equal(emptyDeployerRes.status, 1);
   assert.deepEqual(JSON.parse(emptyDeployerRes.stderr), { ok: false, code: 'DEPLOYER_INVALID' });
+
+  for (const extraArgs of [
+    ['--out-dir', '', '--registry', resolve(dir, 'cli-out/r.json')],
+    ['--out-dir', resolve(dir, 'cli-out'), '--registry', ''],
+  ]) {
+    const emptyPathRes = runCli(
+      'record-deployment.mjs',
+      ['--tx', txHash, '--public-endpoint', 'https://ethereum-sepolia-rpc.publicnode.com/', ...extraArgs],
+      { cwd: dir },
+    );
+    assert.equal(emptyPathRes.status, 1);
+    assert.deepEqual(JSON.parse(emptyPathRes.stderr), { ok: false, code: 'OUTPUT_PATH_INVALID' });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -776,22 +912,45 @@ test('send: SendError, script traversal/symlink cache guard, O_NOFOLLOW broadcas
     await assert.rejects(recordedTransactions(dir, badScript), error => error instanceof SendError && error.code === 'SCRIPT_NAME_INVALID', badScript);
   }
 
-  // Symlinked script dir inside contracts/evm/cache must be refused by clearForgeCache without deleting target.
-  const cacheRoot = resolve(EVM_DIR, 'cache');
-  const testScriptName = `HardeningSymlink${process.pid}.s.sol`;
-  const testScriptLink = resolve(cacheRoot, testScriptName);
+  // Isolated temp evmDir tests: clearForgeCache refuses symlinked cache/script/chain dirs and deletes genuine regular cache cleanly without touching checkout EVM_DIR.
+  const tempEvm = resolve(dir, 'evm-isolated');
+  const cacheRoot = resolve(tempEvm, 'cache');
   const victimDir = resolve(dir, 'victim-cache');
   await mkdir(resolve(victimDir, SEPOLIA.chainId.toString()), { recursive: true });
   await writeFile(resolve(victimDir, SEPOLIA.chainId.toString(), 'keep.txt'), 'KEEP');
-  const hadCacheRoot = await lstat(cacheRoot).then(() => true, () => false);
-  if (!hadCacheRoot) await mkdir(cacheRoot, { recursive: true });
-  t.after(async () => {
-    await rm(testScriptLink, { force: true }).catch(() => undefined);
-    if (!hadCacheRoot) await rm(cacheRoot, { recursive: true, force: true }).catch(() => undefined);
-  });
+
+  // 1) Empty evmDir refused.
+  await assert.rejects(clearForgeCache('SendCall.s.sol', { evmDir: '' }), error => error instanceof SendError && error.code === 'SCRIPT_NAME_INVALID');
+
+  // 2) Symlinked cacheRoot refused.
+  await mkdir(tempEvm, { recursive: true });
+  await symlink(victimDir, cacheRoot);
+  await assert.rejects(clearForgeCache('SendCall.s.sol', { evmDir: tempEvm }), error => error instanceof SendError && error.code === 'SCRIPT_NAME_INVALID');
+  await rm(cacheRoot);
+
+  // 3) Symlinked scriptDir refused without touching target.
+  await mkdir(cacheRoot, { recursive: true });
+  const testScriptName = 'HardeningSymlink.s.sol';
+  const testScriptLink = resolve(cacheRoot, testScriptName);
   await symlink(victimDir, testScriptLink);
-  await assert.rejects(clearForgeCache(testScriptName), error => error instanceof SendError && error.code === 'SCRIPT_NAME_INVALID');
+  await assert.rejects(clearForgeCache(testScriptName, { evmDir: tempEvm }), error => error instanceof SendError && error.code === 'SCRIPT_NAME_INVALID');
   assert.equal(await readFile(resolve(victimDir, SEPOLIA.chainId.toString(), 'keep.txt'), 'utf8'), 'KEEP');
+  await rm(testScriptLink);
+
+  // 4) Symlinked chainId target refused without touching target.
+  const realScriptDir = resolve(cacheRoot, testScriptName);
+  await mkdir(realScriptDir, { recursive: true });
+  const chainLink = resolve(realScriptDir, SEPOLIA.chainId.toString());
+  await symlink(resolve(victimDir, SEPOLIA.chainId.toString()), chainLink);
+  await assert.rejects(clearForgeCache(testScriptName, { evmDir: tempEvm }), error => error instanceof SendError && error.code === 'SCRIPT_NAME_INVALID');
+  assert.equal(await readFile(resolve(victimDir, SEPOLIA.chainId.toString(), 'keep.txt'), 'utf8'), 'KEEP');
+  await rm(chainLink);
+
+  // 5) Genuine regular cache dir is deleted cleanly.
+  await mkdir(chainLink, { recursive: true });
+  await writeFile(resolve(chainLink, 'run-latest.json'), '{}');
+  await clearForgeCache(testScriptName, { evmDir: tempEvm });
+  await assert.rejects(lstat(chainLink), { code: 'ENOENT' });
 
   // recordedTransactions returns [] on ENOENT, throws BROADCAST_UNREADABLE on corrupt JSON or symlink.
   assert.deepEqual(await recordedTransactions(dir, 'SendCall.s.sol'), []);
@@ -810,11 +969,11 @@ test('send: SendError, script traversal/symlink cache guard, O_NOFOLLOW broadcas
   // sendAsSeller validates seller, call, uppercase 0X, uint256 overflow, pollMs, maxPolls BEFORE RPC.
   let rpcCalls = 0;
   const countingRpc = async () => { rpcCalls++; return '0x5208'; };
-  const validCall = { to: X, data: '0x1234', value: '0' };
+  const validCall = { to: X, data: '0x1234', value: '5' };
   const env = { SEPOLIA_SELLER_PRIVATE_KEY: '0x' + '11'.repeat(32) };
 
   for (const [call, seller] of [
-    [validCall, X.toUpperCase()],
+    [validCall, `0x${X.slice(2).toUpperCase()}`],
     [{ ...validCall, to: 'bad' }, Y],
     [{ ...validCall, to: '0X' + 'a1'.repeat(20) }, Y],
     [{ ...validCall, data: '0x123' }, Y],
@@ -838,22 +997,28 @@ test('send: SendError, script traversal/symlink cache guard, O_NOFOLLOW broadcas
     );
   }
 
-  // verifyBroadcastTransaction: validates tx record, body fields, data fallback, value/gas bounds.
+  // verifyBroadcastTransaction: validates tx record, body fields (rejecting uppercase 0X), data fallback, value/gas bounds.
   const txHash = '0x' + 'ab'.repeat(32);
   const ctx = { seller: Y, call: { to: X, data: '0x1234', value: '5' }, callValue: 5n, gas: 30_000n };
   assert.throws(() => verifyBroadcastTransaction([null], ctx), error => error instanceof SendError && error.code === 'BROADCAST_UNREADABLE');
   assert.throws(() => verifyBroadcastTransaction([{ hash: '0X' + 'ab'.repeat(32), transaction: {} }], ctx), error => error instanceof SendError && error.code === 'BROADCAST_UNREADABLE');
-  assert.throws(
-    () => verifyBroadcastTransaction([{ hash: txHash, transaction: { from: Y, to: X, input: '0x1234', value: 'bad', gas: '0x9000' } }], ctx),
-    error => error instanceof SendError && error.code === 'BROADCAST_MISMATCH' && error.hash === txHash,
-  );
-  assert.throws(
-    () => verifyBroadcastTransaction([{ hash: txHash, transaction: { from: Y, to: X, input: '0x1234', value: '5', gas: '0x10' } }], ctx),
-    error => error instanceof SendError && error.code === 'BROADCAST_MISMATCH' && error.hash === txHash,
-  );
-  // Falls back from null input to body.data cleanly on valid match.
+  for (const badTxBody of [
+    { from: Y, to: X, input: '0x1234', value: 'bad', gas: '0x9000' },
+    { from: Y, to: X, input: '0x1234', value: '5', gas: '0x10' },
+    { from: `0X${Y.slice(2)}`, to: X, input: '0x1234', value: '0x5', gas: '0x8000' },
+    { from: Y, to: `0X${X.slice(2)}`, input: '0x1234', value: '0x5', gas: '0x8000' },
+    { from: Y, to: X, input: '0X1234', value: '0x5', gas: '0x8000' },
+    { from: Y, to: X, input: null, data: '0X1234', value: '0x5', gas: '0x8000' },
+  ]) {
+    assert.throws(
+      () => verifyBroadcastTransaction([{ hash: txHash, transaction: badTxBody }], ctx),
+      error => error instanceof SendError && error.code === 'BROADCAST_MISMATCH' && error.hash === txHash,
+      JSON.stringify(badTxBody),
+    );
+  }
+  // Falls back from null input to body.data cleanly on valid mixed-case 0x-prefixed addresses.
   assert.equal(
-    verifyBroadcastTransaction([{ hash: txHash, transaction: { from: Y.toUpperCase(), to: X.toUpperCase(), input: null, data: '0x1234', value: '0x5', gas: '0x8000' } }], ctx),
+    verifyBroadcastTransaction([{ hash: txHash, transaction: { from: `0x${Y.slice(2).toUpperCase()}`, to: `0x${X.slice(2).toUpperCase()}`, input: null, data: '0x1234', value: '0x5', gas: '0x8000' } }], ctx),
     txHash,
   );
 
@@ -957,6 +1122,7 @@ function mockTradeRpc(t, s, {
   receiptOverride,
   fullBlockOverride,
   balanceReply = '0x0',
+  eventBlockNum = '0x2',
 } = {}) {
   const selector = buildGetTrade(s.escrow, '0'.repeat(64)).data.slice(0, 10);
   const releaseSelector = buildRelease(s.escrow, '0'.repeat(64)).data.slice(0, 10);
@@ -969,7 +1135,7 @@ function mockTradeRpc(t, s, {
     try { stored = JSON.parse(await readFile(s.statePath, 'utf8')); } catch { stored = undefined; }
     const trade = stored?.trades?.find(item => item.tradeId === (req.params[0]?.data?.slice(10) ?? req.params[0]?.topics?.[1]?.slice(2)));
     const st = typeof nativeState === 'function' ? trade && nativeState(trade) : nativeState;
-    const makeEvent = (name, topics, data, blockNum = '0x2') => ({
+    const makeEvent = (name, topics, data, blockNum = eventBlockNum) => ({
       address: s.escrow,
       topics: ['0x' + keccakHex(new TextEncoder().encode(name)), ...topics],
       data: '0x' + data,
@@ -1027,7 +1193,7 @@ function mockTradeRpc(t, s, {
         break;
       case 'eth_getTransactionReceipt': {
         const baseReceipt = {
-          transactionHash: req.params[0], status: '0x1', blockNumber: '0x2', blockHash: '0x' + '22'.repeat(32),
+          transactionHash: req.params[0], status: '0x1', blockNumber: eventBlockNum, blockHash: '0x' + '22'.repeat(32),
           from: s.seller, gasUsed: '0x1', effectiveGasPrice: '0x1',
         };
         result = receiptOverride ? receiptOverride(req.params[0], baseReceipt) : baseReceipt;
@@ -1045,6 +1211,8 @@ test('trade: runTrades validates statePath/root/amountWei/uint256/logChunk/wait 
 
   assert.throws(() => tradeStatePath('', 'r'), error => error?.code === 'STATE_PATH_INVALID');
   await assert.rejects(runTrades({ ...s, statePath: '', run: 'r', requireSignedRegistry: false }), error => error?.code === 'STATE_PATH_INVALID');
+  await assert.rejects(runTrades({ ...s, statePath: s.statePath, root: '', run: 'r', requireSignedRegistry: false }), error => error?.code === 'STATE_PATH_INVALID');
+  await assert.rejects(runTrades({ ...s, statePath: s.statePath, root: 42, run: 'r', requireSignedRegistry: false }), error => error?.code === 'STATE_PATH_INVALID');
   await assert.rejects(acquireStateLock(''), error => error?.code === 'STATE_PATH_INVALID');
 
   for (const badAmount of [0n, -1n, 1n << 256n, 100, '100', null]) {
@@ -1251,6 +1419,28 @@ test('trade: RECEIPT_INVALID requires reconciliation (H1), non-record attempts r
   });
   const mismatchedHeaderNum = await runTrades({ ...s, run: 'r', requireSignedRegistry: false });
   assert.equal(mismatchedHeaderNum.state.finality.allFinalized, false);
+
+  // L3: malformed eth_getBalance hex, malformed log entry, and block 0 settlement all fail closed with OBSERVATION_REJECTED.
+  await writeFile(s.statePath, JSON.stringify(settledBase));
+  mockTradeRpc(t, s, {
+    nativeState: trade => (trade.label === 'release' ? 'released' : 'refunded'),
+    balanceReply: '0X10',
+  });
+  await assert.rejects(runTrades({ ...s, run: 'r', requireSignedRegistry: false }), error => error?.code === 'OBSERVATION_REJECTED');
+
+  await writeFile(s.statePath, JSON.stringify(settledBase));
+  mockTradeRpc(t, s, {
+    nativeState: trade => (trade.label === 'release' ? 'released' : 'refunded'),
+    logsOverride: () => [{ topics: null, data: '0x', blockNumber: '0x2', blockHash: '0x' + '22'.repeat(32), transactionHash: '0x' + 'aa'.repeat(32) }],
+  });
+  await assert.rejects(runTrades({ ...s, run: 'r', requireSignedRegistry: false }), error => error?.code === 'OBSERVATION_REJECTED');
+
+  await writeFile(s.statePath, JSON.stringify(settledBase));
+  mockTradeRpc(t, s, {
+    nativeState: trade => (trade.label === 'release' ? 'released' : 'refunded'),
+    eventBlockNum: '0x0',
+  });
+  await assert.rejects(runTrades({ ...s, run: 'r', requireSignedRegistry: false }), error => error?.code === 'OBSERVATION_REJECTED');
 });
 
 test('trade: acquireStateLock release leaves symlink replacement untouched (non-vacuous), CLI refuses non-decimal/uint256 --amount-wei, and keys wipe on early failure', async t => {
