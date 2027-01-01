@@ -22,6 +22,7 @@
  */
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { constants } from 'node:fs';
 import { lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -33,7 +34,8 @@ const run = promisify(execFile);
 const ALLOWLIST_SELECTOR = '0x' + keccakHex(new TextEncoder().encode('allowlistedTokens()')).slice(0, 8);
 const RESERVED_ERROR_KEYS = new Set(['name', 'code', 'message', 'stack', '__proto__', 'constructor', 'prototype']);
 const DECIMAL_UINT = /^(?:0|[1-9][0-9]{0,77})$/;
-const EVEN_HEX = /^0x(?:[0-9a-f]{2})*$/i;
+const EVEN_HEX = /^0x(?:[0-9a-fA-F]{2})*$/;
+const NOFOLLOW_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 const isPlainRecord = value => typeof value === 'object' && value !== null && !Array.isArray(value);
 /** Written by deploy once a CREATE was broadcast and removed once it is recorded; deploy refuses to run while it exists. */
 export const PENDING_FILE = 'pending-deploy.json';
@@ -55,12 +57,20 @@ export class RecordError extends Error {
 }
 const fail = (code, details) => { throw new RecordError(code, details); };
 
+async function fsyncDir(directory) {
+  let dirHandle;
+  try { dirHandle = await open(directory, 'r'); await dirHandle.sync(); }
+  catch (error) { if (!['EISDIR', 'EPERM', 'EINVAL', 'EBADF'].includes(error?.code)) throw error; }
+  finally { await dirHandle?.close(); }
+}
+
 async function writeAtomicNoSymlink(targetPath, data) {
   let info = null;
   try { info = await lstat(targetPath); }
   catch (error) { if (error?.code !== 'ENOENT') fail('OUTPUT_PATH_INVALID'); }
   if (info !== null && (info.isSymbolicLink() || !info.isFile())) fail('OUTPUT_PATH_INVALID');
-  await mkdir(dirname(targetPath), { recursive: true });
+  const directory = dirname(targetPath);
+  await mkdir(directory, { recursive: true });
   const temporary = `${targetPath}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
   try {
     const handle = await open(temporary, 'wx', 0o644);
@@ -70,21 +80,30 @@ async function writeAtomicNoSymlink(targetPath, data) {
     await rm(temporary, { force: true }).catch(() => undefined);
     throw error;
   }
+  await fsyncDir(directory);
 }
 
 async function readPendingFile(pendingPath) {
-  let info;
-  try { info = await lstat(pendingPath); }
+  let handle;
+  try { handle = await open(pendingPath, NOFOLLOW_FLAGS); }
   catch (error) {
     if (error?.code === 'ENOENT') return { raw: null, value: null };
     fail('PENDING_RECORD_INVALID');
   }
-  if (info.isSymbolicLink() || !info.isFile()) fail('PENDING_RECORD_INVALID');
-  let raw, value;
+  let raw;
   try {
-    raw = await readFile(pendingPath, 'utf8');
-    value = JSON.parse(raw);
-  } catch { fail('PENDING_RECORD_INVALID'); }
+    const info = await handle.stat();
+    if (!info.isFile()) fail('PENDING_RECORD_INVALID');
+    raw = await handle.readFile('utf8');
+  } catch (error) {
+    if (error instanceof RecordError) throw error;
+    fail('PENDING_RECORD_INVALID');
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+  let value;
+  try { value = JSON.parse(raw); }
+  catch { fail('PENDING_RECORD_INVALID'); }
   if (!isPlainRecord(value)) fail('PENDING_RECORD_INVALID');
   return { raw, value };
 }
@@ -177,7 +196,7 @@ export async function inspectDeployment(rpc, txHash, expectedGenesis, expectedCr
  * finality; unknown attempts additionally require finalized inclusion and exact account/nonce binding.
  * Failure preserves the guard; no imported record or pending hash alone authorizes clearing it.
  */
-export async function clearRecordedAttempt({ pendingPath, txHash, record, rpc }) {
+export async function clearRecordedAttempt({ pendingPath, txHash, record, rpc, crosscheckRpc }) {
   let initial;
   try { initial = await readPendingFile(pendingPath); } catch { return false; }
   const pending = initial.value;
@@ -194,9 +213,18 @@ export async function clearRecordedAttempt({ pendingPath, txHash, record, rpc })
         proof.runtimeKeccak !== record.codeDigest?.runtime) return false;
     if (known && (pending.address !== undefined && pending.address !== proof.address || pending.chainId !== undefined && pending.chainId !== record.chainId ||
         pending.from !== undefined && pending.from !== record.deployer || pending.nonce !== undefined && BigInt(pending.nonce) !== quantity(proof.transaction.nonce))) return false;
-    if (unknown && (pending.chainId !== record.chainId || pending.from !== record.deployer ||
-        typeof pending.nonce !== 'string' || BigInt(pending.nonce) !== quantity(proof.transaction.nonce) ||
-        proof.finalizedBlock === null || proof.finalizedBlock < quantity(proof.receipt.blockNumber))) return false;
+    if (unknown) {
+      if (pending.chainId !== record.chainId || pending.from !== record.deployer ||
+          typeof pending.nonce !== 'string' || BigInt(pending.nonce) !== quantity(proof.transaction.nonce) ||
+          proof.finalizedBlock === null || proof.finalizedBlock < quantity(proof.receipt.blockNumber)) return false;
+      if (crosscheckRpc) {
+        const secondProof = await inspectDeployment(crosscheckRpc, txHash, record.genesisIdentity);
+        if (secondProof.address !== proof.address || secondProof.receipt.from.toLowerCase() !== record.deployer ||
+            secondProof.receipt.blockHash !== record.deployBlockHash || quantity(secondProof.receipt.blockNumber).toString() !== record.deployBlock ||
+            secondProof.runtimeKeccak !== proof.runtimeKeccak || quantity(secondProof.transaction.nonce) !== quantity(proof.transaction.nonce) ||
+            secondProof.finalizedBlock === null || secondProof.finalizedBlock < quantity(secondProof.receipt.blockNumber)) return false;
+      }
+    }
   } catch { return false; }
   // Do not remove a guard replaced while native reads were outstanding.
   let current;
@@ -235,6 +263,12 @@ export function mergeRegistryDraft(existing, network, deployment, signed = []) {
       !isPlainRecord(deployment) || typeof deployment.id !== 'string' || typeof deployment.address !== 'string' ||
       typeof deployment.artifactSha256 !== 'string' || !isPlainRecord(deployment.runtime) || typeof deployment.runtime.keccak256 !== 'string' ||
       !Array.isArray(signed)) fail('REGISTRY_INVALID');
+  for (const entry of signed) {
+    if (!isPlainRecord(entry) || typeof entry.networkId !== 'string' || typeof entry.id !== 'string' ||
+        typeof entry.address !== 'string' || typeof entry.runtimeKeccak !== 'string' || typeof entry.artifactSha256 !== 'string') {
+      fail('REGISTRY_INVALID');
+    }
+  }
   const signedEntry = signed.find(entry => entry.networkId === network.id && entry.id === deployment.id);
   if (signedEntry && (signedEntry.address !== deployment.address || signedEntry.runtimeKeccak !== deployment.runtime.keccak256 ||
       signedEntry.artifactSha256 !== deployment.artifactSha256)) fail('DEPLOYMENT_ID_REBOUND');
@@ -244,6 +278,12 @@ export function mergeRegistryDraft(existing, network, deployment, signed = []) {
     if (!isPlainRecord(existing) || !Array.isArray(existing.networks)) fail('REGISTRY_INVALID');
     const [current, ...others] = existing.networks;
     if (!isPlainRecord(current) || others.length !== 0 || current.id !== network.id || current.chainIdentity !== network.chainIdentity || current.genesisHash !== network.genesisHash || !Array.isArray(current.deployments)) fail('REGISTRY_NETWORK_MISMATCH');
+    for (const item of current.deployments) {
+      if (!isPlainRecord(item) || typeof item.id !== 'string' || typeof item.address !== 'string' ||
+          typeof item.artifactSha256 !== 'string' || !isPlainRecord(item.runtime) || typeof item.runtime.keccak256 !== 'string') {
+        fail('REGISTRY_INVALID');
+      }
+    }
     deployments = current.deployments;
   }
   const bound = deployments.find(item => item.id === deployment.id);
@@ -252,6 +292,25 @@ export function mergeRegistryDraft(existing, network, deployment, signed = []) {
   const merged = bound ? deployments.map(item => item.id === deployment.id ? deployment : item) : [...deployments, deployment];
   // The release id names the newest listed deployment, so a one-deployment registry keeps its earlier id.
   return { version: 1, releaseId: `sepolia-testnet-${merged.at(-1).address.slice(2, 10)}`, networks: [{ ...network, deployments: merged }] };
+}
+
+/** Pure crosscheck parity check between primary and crosscheck deployment inspections. */
+export function verifyCrosscheckMatch(primary, second) {
+  if (second.address !== primary.address || second.runtimeKeccak !== primary.runtimeKeccak ||
+      second.receipt.blockHash !== primary.receipt.blockHash || second.receipt.blockNumber !== primary.receipt.blockNumber ||
+      second.receipt.from?.toLowerCase() !== primary.receipt.from?.toLowerCase() || second.allowlist !== primary.allowlist) {
+    fail('CROSSCHECK_MISMATCH');
+  }
+}
+
+/** Pure check enforcing pending deploymentId binding for hashless (`broadcast-unknown`) deployment attempts. */
+export function assertPendingDeploymentMatch(pending, { from, nonce, deploymentId }) {
+  if (pending?.tx === null && pending.from === from &&
+      typeof pending.nonce === 'string' && DECIMAL_UINT.test(pending.nonce) &&
+      BigInt(pending.nonce) === nonce &&
+      pending.deploymentId !== undefined && pending.deploymentId !== deploymentId) {
+    fail('DEPLOYMENT_ID_MISMATCH');
+  }
 }
 
 export async function recordDeployment({ rpcUrl, crosscheckUrl, txHash, publicEndpoint, deploymentId, expectedDeployer, expectGenesis = SEPOLIA.genesisHash,
@@ -275,24 +334,20 @@ export async function recordDeployment({ rpcUrl, crosscheckUrl, txHash, publicEn
   const expectedCreation = '0x' + Buffer.from(artifact.creation).toString('hex') + '20'.padStart(64, '0') + '0'.repeat(64);
   if (expectedDeployer !== undefined && primary.receipt.from?.toLowerCase() !== expectedDeployer) fail('UNEXPECTED_DEPLOYER');
   // Also enforce pending deploymentId binding on unknown (hashless) attempts that match this account and nonce.
-  if (pending?.tx === null && pending.from === primary.receipt.from.toLowerCase() &&
-      typeof pending.nonce === 'string' && DECIMAL_UINT.test(pending.nonce) &&
-      BigInt(pending.nonce) === quantity(primary.transaction.nonce) &&
-      pending.deploymentId !== undefined && pending.deploymentId !== deploymentId) {
-    fail('DEPLOYMENT_ID_MISMATCH');
-  }
+  assertPendingDeploymentMatch(pending, {
+    from: primary.receipt.from.toLowerCase(),
+    nonce: quantity(primary.transaction.nonce),
+    deploymentId,
+  });
   // An ABI-encoded empty address[]: offset 0x20, length 0. Native-only deployments must have no ERC-20 allowlist.
   if (primary.allowlist !== '0x' + '20'.padStart(64, '0') + '0'.repeat(64)) fail('ALLOWLIST_NOT_EMPTY');
   if (typeof primary.transaction.input !== 'string' || primary.transaction.input.toLowerCase() !== expectedCreation) fail('DEPLOYMENT_CREATION_MISMATCH');
   let second = null;
-  if (crosscheckUrl) {
-    try { second = await inspectDeployment(rpcClient(crosscheckUrl), txHash, expectGenesis, expectedCreation); }
+  const crosscheckRpc = crosscheckUrl ? rpcClient(crosscheckUrl) : undefined;
+  if (crosscheckRpc) {
+    try { second = await inspectDeployment(crosscheckRpc, txHash, expectGenesis, expectedCreation); }
     catch (error) { if (error instanceof RecordError) fail('CROSSCHECK_MISMATCH'); throw error; }
-    if (second.address !== primary.address || second.runtimeKeccak !== primary.runtimeKeccak ||
-        second.receipt.blockHash !== primary.receipt.blockHash || second.receipt.blockNumber !== primary.receipt.blockNumber ||
-        second.receipt.from?.toLowerCase() !== primary.receipt.from?.toLowerCase() || second.allowlist !== primary.allowlist) {
-      fail('CROSSCHECK_MISMATCH');
-    }
+    verifyCrosscheckMatch(primary, second);
   }
   const deployBlock = BigInt(primary.receipt.blockNumber);
   const finalizedPrimary = primary.finalizedBlock !== null && primary.finalizedBlock >= deployBlock;
@@ -334,7 +389,7 @@ export async function recordDeployment({ rpcUrl, crosscheckUrl, txHash, publicEn
   await writeAtomicNoSymlink(recordPath, JSON.stringify(record, null, 2) + '\n');
   await writeAtomicNoSymlink(registryPath, registryBytes);
   // The broadcast this record covers is no longer pending.
-  await clearRecordedAttempt({ pendingPath: resolve(outDir, PENDING_FILE), txHash, record, rpc });
+  await clearRecordedAttempt({ pendingPath: resolve(outDir, PENDING_FILE), txHash, record, rpc, ...(crosscheckRpc ? { crosscheckRpc } : {}) });
   return { record, recordPath, registryPath, deploymentId };
 }
 
@@ -357,7 +412,7 @@ if (isMain(import.meta.url)) {
       txHash: values.tx,
       publicEndpoint: values['public-endpoint'],
       deploymentId: values['deployment-id'],
-      ...(values.deployer ? { expectedDeployer: values.deployer.toLowerCase() } : {}),
+      ...(values.deployer !== undefined ? { expectedDeployer: values.deployer.toLowerCase() } : {}),
       ...(values['out-dir'] ? { outDir: resolve(values['out-dir']) } : {}),
       ...(values.registry ? { registryPath: resolve(values.registry) } : {}),
     });

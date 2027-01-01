@@ -39,6 +39,13 @@ const CODES = objectFreeze(objectAssign(objectCreate(null), {
   NETWORK: 'NETWORK_NOT_SEPOLIA',
 }));
 
+async function fsyncDir(directory) {
+  let dirHandle;
+  try { dirHandle = await open(directory, 'r'); await dirHandle.sync(); }
+  catch (error) { if (!['EISDIR', 'EPERM', 'EINVAL', 'EBADF'].includes(error?.code)) throw error; }
+  finally { await dirHandle?.close(); }
+}
+
 async function writeAtomicNoSymlink(targetPath, text) {
   let info = null;
   try { info = await lstat(targetPath); }
@@ -55,6 +62,7 @@ async function writeAtomicNoSymlink(targetPath, text) {
     await rm(temporary, { force: true }).catch(() => undefined);
     throw error;
   }
+  await fsyncDir(directory);
 }
 
 /**
@@ -121,7 +129,9 @@ export async function verifySepoliaRelease(rawOptions = {}) {
 
 /** Records a verified release as accepted; verification already refused any rollback against the previous record. */
 export async function acceptSepoliaRelease(verified, options = {}) {
-  if (!isPlainRecord(verified) || !objectHasOwn(verified, 'ok') || verified.ok !== true || !isPlainRecord(verified.value)) {
+  if (!isPlainRecord(verified) || !objectHasOwn(verified, 'ok') || verified.ok !== true ||
+      !objectHasOwn(verified, 'value') || !isPlainRecord(verified.value) ||
+      !objectHasOwn(verified.value, 'sequence') || !objectHasOwn(verified.value, 'manifestSha256')) {
     throw new Error('NOT_VERIFIED');
   }
   const { sequence, manifestSha256 } = verified.value;

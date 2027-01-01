@@ -92,7 +92,11 @@ const matches = (pattern, value) => typeof value === 'string' && reflectApply(re
 function isCanonicalBase64Url(value, pattern, byteLength) {
   if (!matches(pattern, value)) return false;
   const decoded = Buffer.from(value, 'base64url');
-  return decoded.length === byteLength && decoded.toString('base64url') === value;
+  try {
+    return decoded.length === byteLength && decoded.toString('base64url') === value;
+  } finally {
+    decoded.fill(0);
+  }
 }
 
 function canonicalInner(value, seen) {
@@ -200,7 +204,7 @@ export function releaseAssets({ registry, abi }) {
 export async function buildManifest({ registry, abi, sequence, days, now, root, sourceCommit }) {
   if (!isSafeInteger(sequence) || sequence < 1) throw new Error('SEQUENCE_INVALID');
   if (!isSafeInteger(days) || days < 1 || days > MAX_RELEASE_DAYS) throw new Error('DAYS_INVALID');
-  if (!isSafeInteger(now) || now < 1) throw new Error('NOW_INVALID');
+  if (!isSafeInteger(now) || now < 1 || !isSafeInteger(now + days * 86_400)) throw new Error('NOW_INVALID');
   if (sourceCommit !== undefined && !matches(HEX40, sourceCommit)) throw new Error('SOURCE_COMMIT_INVALID');
   const assets = releaseAssets({ registry, abi });
   let decodedRegistry;
@@ -405,7 +409,7 @@ export function previousPublicKey(record) {
 export async function signRelease({ privateJwk, sequence, days = MAX_RELEASE_DAYS, now = Math.floor(Date.now() / 1000), root = ROOT, sourceCommit, expectGenesis, previousPublicKeys = [] }) {
   if (!isSafeInteger(sequence) || sequence < 1) throw new Error('SEQUENCE_INVALID');
   if (!isSafeInteger(days) || days < 1 || days > MAX_RELEASE_DAYS) throw new Error('DAYS_INVALID');
-  if (!isSafeInteger(now) || now < 1) throw new Error('NOW_INVALID');
+  if (!isSafeInteger(now) || now < 1 || !isSafeInteger(now + days * 86_400)) throw new Error('NOW_INVALID');
   if (sourceCommit !== undefined && !matches(HEX40, sourceCommit)) throw new Error('SOURCE_COMMIT_INVALID');
   if (!isArray(previousPublicKeys)) throw new Error('PREVIOUS_KEY_INVALID');
   const validatedPreviousKeys = [];
@@ -462,6 +466,13 @@ export async function signRelease({ privateJwk, sequence, days = MAX_RELEASE_DAY
   return { ...signed, summary, signedDeployments };
 }
 
+async function fsyncDir(directory) {
+  let dirHandle;
+  try { dirHandle = await open(directory, 'r'); await dirHandle.sync(); }
+  catch (error) { if (!['EISDIR', 'EPERM', 'EINVAL', 'EBADF'].includes(error?.code)) throw error; }
+  finally { await dirHandle?.close(); }
+}
+
 async function assertRegularOrAbsent(targetPath) {
   let info = null;
   try { info = await lstat(targetPath); }
@@ -471,7 +482,8 @@ async function assertRegularOrAbsent(targetPath) {
 
 async function writeAtomicNoSymlink(targetPath, data) {
   await assertRegularOrAbsent(targetPath);
-  await mkdir(dirname(targetPath), { recursive: true });
+  const directory = dirname(targetPath);
+  await mkdir(directory, { recursive: true });
   const temporary = `${targetPath}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
   try {
     const handle = await open(temporary, 'wx', 0o644);
@@ -481,6 +493,7 @@ async function writeAtomicNoSymlink(targetPath, data) {
     await rm(temporary, { force: true }).catch(() => undefined);
     throw error;
   }
+  await fsyncDir(directory);
 }
 
 /** Writes a signed release under `root`: manifest, envelope, then the ledger (when given). Commit all three together. */
@@ -490,15 +503,23 @@ export async function writeSignedRelease(root, release) {
     throw new Error('RELEASE_INVALID');
   }
   const { manifestBytes, envelope, signedDeployments } = release;
+  if (signedDeployments !== undefined && !isPlainRecord(signedDeployments)) throw new Error('RELEASE_INVALID');
+  let envelopeText, ledgerText;
+  try {
+    envelopeText = jsonStringify(envelope, null, 2) + '\n';
+    ledgerText = signedDeployments !== undefined ? jsonStringify(signedDeployments, null, 2) + '\n' : undefined;
+  } catch {
+    throw new Error('RELEASE_INVALID');
+  }
   const manifestPath = resolve(root, RELEASE_MANIFEST_FILE);
   const envelopePath = resolve(root, RELEASE_ENVELOPE_FILE);
   const ledgerPath = resolve(root, SIGNED_DEPLOYMENTS_FILE);
   await assertRegularOrAbsent(manifestPath);
   await assertRegularOrAbsent(envelopePath);
-  if (signedDeployments !== undefined) await assertRegularOrAbsent(ledgerPath);
+  if (ledgerText !== undefined) await assertRegularOrAbsent(ledgerPath);
   await writeAtomicNoSymlink(manifestPath, manifestBytes);
-  await writeAtomicNoSymlink(envelopePath, jsonStringify(envelope, null, 2) + '\n');
-  if (signedDeployments !== undefined) await writeAtomicNoSymlink(ledgerPath, jsonStringify(signedDeployments, null, 2) + '\n');
+  await writeAtomicNoSymlink(envelopePath, envelopeText);
+  if (ledgerText !== undefined) await writeAtomicNoSymlink(ledgerPath, ledgerText);
 }
 
 function parsePositiveIntOption(raw, errorCode) {
@@ -526,11 +547,13 @@ if (isMain(import.meta.url)) {
     delete generated.privateJwk.d;
     const handle = await open(keyPath, 'wx', 0o600);
     try { await handle.writeFile(serialized); await handle.sync(); } finally { await handle.close(); }
+    await fsyncDir(dirname(keyPath));
     console.log(jsonStringify({ keyId: generated.keyId, publicKey: generated.publicKey }, null, 2));
   } else if (command === 'sign') {
     if (!values.key || !values.sequence || values.out !== undefined) throw new Error('--key and --sequence are required (and --out is not allowed)');
     const sequence = parsePositiveIntOption(values.sequence, 'SEQUENCE_INVALID');
     const days = values.days === undefined ? MAX_RELEASE_DAYS : parsePositiveIntOption(values.days, 'DAYS_INVALID');
+    if (days > MAX_RELEASE_DAYS) throw new Error('DAYS_INVALID');
     let previousPublicKeys = [];
     if (values['previous-key'] !== undefined) {
       let prevRaw;

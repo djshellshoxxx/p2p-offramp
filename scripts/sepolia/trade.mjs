@@ -24,6 +24,7 @@
  *                             registryTrust.verified: false). Every on-chain identity check still applies.
  */
 import { randomBytes } from 'node:crypto';
+import { constants } from 'node:fs';
 import { lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { dirname, resolve, sep } from 'node:path';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
@@ -47,12 +48,17 @@ const RELEASE_MARGIN_SECONDS = 120;
 const TERMINAL = Object.freeze({ released: 'released', refunded: 'refunded', 'refunded-after-release-deadline': 'refunded', 'expired-unfunded': 'absent' });
 const VALID_TRADE_STATUSES = new Set(['planned', 'negotiated', 'funded', 'awaiting-deadline', 'released', 'refunded', 'refunded-after-release-deadline', 'expired-unfunded']);
 const ATTEMPT_KINDS = Object.freeze(['fund', 'release', 'refund']);
-const possiblySent = code => typeof code === 'string' && /^(?:BROADCAST_|RECEIPT_TIMEOUT$|FORGE_FAILED$|TX_REVERTED$|RPC_)/.test(code);
-const TX_HASH = /^0x[0-9a-f]{64}$/i;
+const possiblySent = code => typeof code === 'string' && /^(?:BROADCAST_|RECEIPT_(?:TIMEOUT|INVALID)$|FORGE_FAILED$|TX_REVERTED$|RPC_)/.test(code);
+const TX_HASH = /^0x[0-9a-fA-F]{64}$/;
 const HASH_LOWER = /^0x[0-9a-f]{64}$/;
-const HEX_QUANTITY = /^0x(?:0|[1-9a-f][0-9a-f]{0,63})$/i;
+const ADDRESS_ANY = /^0x[0-9a-fA-F]{40}$/;
+const EVEN_HEX = /^0x(?:[0-9a-fA-F]{2})*$/;
+const KEY_HEX = /^(?:0x)?[0-9a-fA-F]{64}$/;
+const HEX_QUANTITY = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/;
 const DECIMAL_UINT = /^(?:0|[1-9][0-9]{0,77})$/;
 const POSITIVE_DECIMAL = /^[1-9][0-9]{0,77}$/;
+const UINT256_LIMIT = 1n << 256n;
+const NOFOLLOW_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 const isPlainRecord = value => typeof value === 'object' && value !== null && !Array.isArray(value);
 /** Errors raised by the send boundary carry the action they were sending; read failures carry none. */
 const SEND_ACTION = Symbol('sendAction');
@@ -62,7 +68,7 @@ const hex = bytes => Buffer.from(bytes).toString('hex');
 const qty = value => `0x${BigInt(value).toString(16)}`;
 
 function keyFromEnv(value, code) {
-  if (typeof value !== 'string' || !/^(0x)?[0-9a-f]{64}$/i.test(value)) fail(code);
+  if (typeof value !== 'string' || !KEY_HEX.test(value)) fail(code);
   return hexToBytes(value.toLowerCase());
 }
 function deriveAddress(key, invalidCode) {
@@ -92,12 +98,31 @@ function parseLogChunk(raw) {
 }
 
 function validateRunOptions({ amountWei = 10n ** 14n, expectGenesis = SEPOLIA.genesisHash, maxWaitSeconds = 3600, pollSeconds = 15, logChunk = 2000 }) {
-  if (typeof amountWei !== 'bigint' || amountWei <= 0n) fail('AMOUNT_INVALID');
+  if (typeof amountWei !== 'bigint' || amountWei <= 0n || amountWei >= UINT256_LIMIT) fail('AMOUNT_INVALID');
   const chunk = parseLogChunk(logChunk);
   if (typeof maxWaitSeconds !== 'number' || !Number.isFinite(maxWaitSeconds) || maxWaitSeconds < 0 ||
       typeof pollSeconds !== 'number' || !Number.isFinite(pollSeconds) || pollSeconds < 0) fail('WAIT_OPTION_INVALID');
   if (typeof expectGenesis !== 'string' || !HASH_LOWER.test(expectGenesis)) fail('WRONG_GENESIS');
   return chunk;
+}
+
+async function readRegularUtf8NoFollow(filePath) {
+  let handle;
+  try { handle = await open(filePath, NOFOLLOW_FLAGS); }
+  catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    fail('STATE_MISMATCH');
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) fail('STATE_MISMATCH');
+    return await handle.readFile('utf8');
+  } catch (error) {
+    if (error instanceof TradeError) throw error;
+    fail('STATE_MISMATCH');
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
 }
 
 async function loadTrust({ root, requireSignedRegistry, nowSeconds, expectGenesis, pinnedKeyId }) {
@@ -145,6 +170,7 @@ const saveState = (path, state) => writeDurable(path, JSON.stringify(state, null
  * a running process, so the run fails closed and the operator removes it only after verifying no trade process is running.
  */
 export async function acquireStateLock(path) {
+  if (typeof path !== 'string' || path.length === 0) fail('STATE_PATH_INVALID');
   const lockPath = `${path}.lock`, token = randomBytes(16).toString('hex');
   await mkdir(resolve(path, '..'), { recursive: true });
   let handle;
@@ -165,11 +191,17 @@ export async function acquireStateLock(path) {
     lockPath,
     async release() {
       // Remove only our own regular lock file: never follow a symlink or remove one an operator replaced.
-      let info;
-      try { info = await lstat(lockPath); } catch { return; }
-      if (info.isSymbolicLink() || !info.isFile()) return;
+      let lockHandle;
+      try { lockHandle = await open(lockPath, NOFOLLOW_FLAGS); } catch { return; }
+      let raw;
+      try {
+        const info = await lockHandle.stat();
+        if (!info.isFile()) return;
+        raw = await lockHandle.readFile('utf8');
+      } catch { return; }
+      finally { await lockHandle.close().catch(() => undefined); }
       let held;
-      try { held = JSON.parse(await readFile(lockPath, 'utf8')); } catch { return; }
+      try { held = JSON.parse(raw); } catch { return; }
       if (isPlainRecord(held) && held.token === token) await rm(lockPath, { force: true });
     },
   };
@@ -180,6 +212,7 @@ export async function acquireStateLock(path) {
  * A programmatic `statePath` (tests, operator tooling) is an explicit trusted choice and is used as given.
  */
 export function tradeStatePath(root, run) {
+  if (typeof root !== 'string' || root.length === 0) throw new TradeError('STATE_PATH_INVALID');
   if (typeof run !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(run)) throw new TradeError('RUN_ID_INVALID');
   const directory = resolve(root, 'docs/deployments/sepolia/trades');
   const path = resolve(directory, `${run}.json`);
@@ -190,6 +223,7 @@ export function tradeStatePath(root, run) {
 export async function runTrades(options) {
   const opts = isPlainRecord(options) ? options : {};
   const { root = ROOT, run, statePath, deploymentId } = opts;
+  if (statePath !== undefined && (typeof statePath !== 'string' || statePath.length === 0)) throw new TradeError('STATE_PATH_INVALID');
   const path = statePath ?? tradeStatePath(root, run);
   if (statePath !== undefined && (typeof run !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(run))) throw new TradeError('RUN_ID_INVALID');
   // Selection and options are validated before any lock, state file or RPC.
@@ -211,6 +245,7 @@ async function runLockedTrades({
   if (typeof run !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(run)) fail('RUN_ID_INVALID');
   if (!isDeploymentId(deploymentId)) fail('DEPLOYMENT_ID_INVALID');
   const chunk = validateRunOptions({ amountWei, expectGenesis, maxWaitSeconds, pollSeconds, logChunk });
+  if (statePath !== undefined && (typeof statePath !== 'string' || statePath.length === 0)) fail('STATE_PATH_INVALID');
   const path = statePath ?? tradeStatePath(root, run);
   const rpc = rpcClient(env?.SEPOLIA_RPC_URL);
   const identity = await chainIdentity(rpc);
@@ -223,7 +258,7 @@ async function runLockedTrades({
   if (!deployment.supportedAssetIds.includes('native')) fail('REGISTRY_ASSET_UNSUPPORTED');
   const escrow = deployment.address;
   const rawCode = await rpc('eth_getCode', [escrow, 'latest']);
-  if (typeof rawCode !== 'string' || !/^0x(?:[0-9a-f]{2})*$/i.test(rawCode)) fail('ESCROW_CODE_MISMATCH');
+  if (typeof rawCode !== 'string' || !EVEN_HEX.test(rawCode)) fail('ESCROW_CODE_MISMATCH');
   const code = hexToBytes(rawCode);
   if (code.length === 0 || keccakHex(code) !== deployment.runtime.keccak256) fail('ESCROW_CODE_MISMATCH');
   let record;
@@ -266,13 +301,9 @@ async function runLockedTrades({
       if (!accepted) fail('STATE_MISMATCH');
     }
 
-    let hasStateFile = false;
-    let stateInfo = null;
-    try { stateInfo = await lstat(path); hasStateFile = true; }
-    catch (error) { if (error?.code !== 'ENOENT') throw error; }
-    if (hasStateFile) {
-      if (stateInfo.isSymbolicLink() || !stateInfo.isFile()) fail('STATE_MISMATCH');
-      try { state = JSON.parse(await readFile(path, 'utf8')); }
+    const rawState = await readRegularUtf8NoFollow(path);
+    if (rawState !== null) {
+      try { state = JSON.parse(rawState); }
       catch { fail('STATE_MISMATCH'); }
       if (!isPlainRecord(state)) fail('STATE_MISMATCH');
       // States written before deployment ids were parameterized carry no id; their escrow and terms still bind them.
@@ -474,7 +505,7 @@ async function runLockedTrades({
       if (verifyEoaAcceptance({ ...domain, chainId: '1' }, terms, 'buyer', buyerSig) ||
           verifyEoaAcceptance({ ...domain, verifyingContract: `0x${'11'.repeat(20)}` }, terms, 'buyer', buyerSig)) fail('ACCEPTANCE_NOT_BOUND');
       const onChainRaw = await rpc('eth_call', [{ to: escrow, data: buildTradeIdOf(domain, terms).data }, 'latest']);
-      if (typeof onChainRaw !== 'string' || !HASH_LOWER.test(onChainRaw.toLowerCase()) || onChainRaw.slice(2).toLowerCase() !== tradeId) fail('TRADE_ID_MISMATCH');
+      if (typeof onChainRaw !== 'string' || !TX_HASH.test(onChainRaw) || onChainRaw.slice(2).toLowerCase() !== tradeId) fail('TRADE_ID_MISMATCH');
       // A planned trade has never reached the send boundary: its attempt history starts empty, so a failed read before
       // any send (kept as lastError) is never mistaken for an unrecorded legacy broadcast.
       if (!Object.hasOwn(trade, 'attempts')) trade.attempts = {};
@@ -544,13 +575,17 @@ async function runLockedTrades({
       const block = BigInt(event.block);
       if (block <= 0n) fail('OBSERVATION_REJECTED');
       // The refund may be triggered by anyone after the deadline; only a sender pays the fee.
-      const fee = receipt.from?.toLowerCase() === account ? BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice) : 0n;
+      const fee = receipt.from.toLowerCase() === account ? BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice) : 0n;
       let delta;
       try { delta = (await balanceAt(account, block)) - (await balanceAt(account, block - 1n)); }
       catch (error) { if (!/^RPC_ERROR_/.test(error?.code ?? '')) throw error; trade.checks.push('balance check not evaluated: the RPC node keeps no state for the settlement block'); return; }
       if (delta === BigInt(trade.terms.amountBaseUnits) - fee) { trade.checks.push(label); return; }
       const full = await rpc('eth_getBlockByNumber', [qty(block), true]);
-      const others = (Array.isArray(full?.transactions) ? full.transactions : []).filter(tx => tx?.hash !== event.tx && (tx?.from?.toLowerCase() === account || tx?.to?.toLowerCase() === account));
+      const others = (Array.isArray(full?.transactions) ? full.transactions : []).filter(tx =>
+        isPlainRecord(tx) && tx.hash !== event.tx && (
+          (typeof tx.from === 'string' && tx.from.toLowerCase() === account) ||
+          (typeof tx.to === 'string' && tx.to.toLowerCase() === account)
+        ));
       if (others.length === 0) fail(kind === 'Released' ? 'BUYER_NOT_PAID_EXACTLY' : 'SELLER_NOT_REFUNDED_EXACTLY');
       trade.checks.push(`balance check inconclusive: ${others.length} other transaction(s) in the settlement block touch the ${kind === 'Released' ? 'buyer' : 'seller'}; the ${kind} event is the evidence`);
     }
@@ -564,9 +599,15 @@ async function runLockedTrades({
       if (kind === 'Refunded' && event.seller !== seller) fail('REFUNDED_TO_WRONG_SELLER');
       if (events.some(entry => entry.kind === 'PayoutDeferred')) fail('PAYOUT_DEFERRED_UNEXPECTEDLY');
       const receipt = await rpc('eth_getTransactionReceipt', [event.tx]);
-      if (!isPlainRecord(receipt) || receipt.status !== '0x1' || typeof receipt.from !== 'string' ||
+      if (!isPlainRecord(receipt) || receipt.status !== '0x1' ||
+          receipt.transactionHash !== event.tx || receipt.blockHash !== event.blockHash ||
+          typeof receipt.blockNumber !== 'string' || !HEX_QUANTITY.test(receipt.blockNumber) ||
+          BigInt(receipt.blockNumber).toString() !== event.block ||
+          typeof receipt.from !== 'string' || !ADDRESS_ANY.test(receipt.from) ||
           typeof receipt.gasUsed !== 'string' || !HEX_QUANTITY.test(receipt.gasUsed) ||
-          typeof receipt.effectiveGasPrice !== 'string' || !HEX_QUANTITY.test(receipt.effectiveGasPrice)) fail('SETTLEMENT_RECEIPT_MISSING');
+          typeof receipt.effectiveGasPrice !== 'string' || !HEX_QUANTITY.test(receipt.effectiveGasPrice)) {
+        fail('SETTLEMENT_RECEIPT_MISSING');
+      }
       trade.settle = {
         kind: kind === 'Released' ? 'release' : 'refund', tx: event.tx, block: event.block, blockHash: event.blockHash,
         fee: (BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice)).toString(), sender: receipt.from.toLowerCase(),
@@ -639,13 +680,21 @@ async function runLockedTrades({
     };
     const recorded = state.trades.flatMap(trade => [trade.fund, trade.settle, ...(Array.isArray(trade.failedSends) ? trade.failedSends : [])]).filter(item => item?.tx);
     const canonicalBlocks = () => Promise.all(recorded.map(async item => {
+      if (typeof item.tx !== 'string' || !HASH_LOWER.test(item.tx)) return null;
       const receipt = await rpc('eth_getTransactionReceipt', [item.tx]);
-      if (!isPlainRecord(receipt) || typeof receipt.blockNumber !== 'string' || !HEX_QUANTITY.test(receipt.blockNumber) ||
+      if (!isPlainRecord(receipt) || receipt.transactionHash !== item.tx ||
+          typeof receipt.blockNumber !== 'string' || !HEX_QUANTITY.test(receipt.blockNumber) ||
           typeof receipt.blockHash !== 'string' || !HASH_LOWER.test(receipt.blockHash)) return null;
+      const blockNum = BigInt(receipt.blockNumber);
+      const header = await rpc('eth_getBlockByNumber', [qty(blockNum), false]);
+      if (!isPlainRecord(header) || header.hash !== receipt.blockHash ||
+          typeof header.number !== 'string' || !HEX_QUANTITY.test(header.number) || BigInt(header.number) !== blockNum) {
+        return null;
+      }
       if (item.blockHash !== undefined && item.blockHash !== receipt.blockHash) item.reincluded = true;
-      item.block = BigInt(receipt.blockNumber).toString(); item.blockHash = receipt.blockHash;
-      const header = await rpc('eth_getBlockByNumber', [receipt.blockNumber, false]);
-      return isPlainRecord(header) && header.hash === receipt.blockHash ? BigInt(receipt.blockNumber) : null;
+      item.block = blockNum.toString();
+      item.blockHash = receipt.blockHash;
+      return blockNum;
     }));
     const settled = (blocks, finalized) => blocks.length > 0 && blocks.every(block => block !== null && block <= finalized);
     let finalized = await finalizedNumber(), blocks = await canonicalBlocks();
@@ -682,6 +731,7 @@ if (isMain(import.meta.url)) {
     if (values['amount-wei'] !== undefined) {
       if (!POSITIVE_DECIMAL.test(values['amount-wei'])) fail('AMOUNT_INVALID');
       amountWei = BigInt(values['amount-wei']);
+      if (amountWei <= 0n || amountWei >= UINT256_LIMIT) fail('AMOUNT_INVALID');
     }
     const { state, path } = await runTrades({
       run: values.run,

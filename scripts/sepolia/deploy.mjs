@@ -19,7 +19,8 @@
  */
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, open, readFile, rename, rm } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, mkdir, mkdtemp, open, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -33,8 +34,11 @@ const run = promisify(execFile);
 const RESERVED_ERROR_KEYS = new Set(['name', 'code', 'message', 'stack', '__proto__', 'constructor', 'prototype']);
 const HASH_LOWER = /^0x[0-9a-f]{64}$/;
 const ADDRESS_LOWER = /^0x[0-9a-f]{40}$/;
-const HEX_QUANTITY = /^0x(?:0|[1-9a-f][0-9a-f]{0,63})$/i;
+const ADDRESS_ANY = /^0x[0-9a-fA-F]{40}$/;
+const KEY_HEX = /^(?:0x)?[0-9a-fA-F]{64}$/;
+const HEX_QUANTITY = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/;
 const DECIMAL_UINT = /^(?:0|[1-9][0-9]{0,77})$/;
+const NOFOLLOW_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 const isPlainRecord = value => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 export class DeployError extends Error {
@@ -53,6 +57,13 @@ export class DeployError extends Error {
 }
 const fail = (code, details) => { throw new DeployError(code, details); };
 
+async function fsyncDir(directory) {
+  let dirHandle;
+  try { dirHandle = await open(directory, 'r'); await dirHandle.sync(); }
+  catch (error) { if (!['EISDIR', 'EPERM', 'EINVAL', 'EBADF'].includes(error?.code)) throw error; }
+  finally { await dirHandle?.close(); }
+}
+
 function parseHexQuantity(raw, maxBits = 256) {
   if (typeof raw !== 'string' || !HEX_QUANTITY.test(raw)) fail('RPC_MALFORMED');
   const parsed = BigInt(raw);
@@ -68,8 +79,8 @@ function parseTransactionNonce(raw) {
 
 /** Deployer address derived in memory; the key bytes are wiped after use (best effort). */
 function deployerAddress(keyHex) {
-  if (typeof keyHex !== 'string' || !/^(0x)?[0-9a-f]{64}$/i.test(keyHex)) fail('DEPLOYER_KEY_MISSING');
-  const key = hexToBytes(keyHex);
+  if (typeof keyHex !== 'string' || !KEY_HEX.test(keyHex)) fail('DEPLOYER_KEY_MISSING');
+  const key = hexToBytes(keyHex.toLowerCase());
   try {
     return '0x' + keccakHex(secp256k1.getPublicKey(key, false).subarray(1)).slice(24);
   } catch {
@@ -80,15 +91,25 @@ function deployerAddress(keyHex) {
 }
 
 async function readPendingGuard(pendingPath) {
-  let info;
-  try { info = await lstat(pendingPath); }
+  let handle;
+  try { handle = await open(pendingPath, NOFOLLOW_FLAGS); }
   catch (error) {
     if (error?.code === 'ENOENT') return null;
     fail('UNRECORDED_DEPLOYMENT_PENDING');
   }
-  if (info.isSymbolicLink() || !info.isFile()) fail('UNRECORDED_DEPLOYMENT_PENDING');
+  let raw;
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) fail('UNRECORDED_DEPLOYMENT_PENDING');
+    raw = await handle.readFile('utf8');
+  } catch (error) {
+    if (error instanceof DeployError) throw error;
+    fail('UNRECORDED_DEPLOYMENT_PENDING');
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
   let parsed;
-  try { parsed = JSON.parse(await readFile(pendingPath, 'utf8')); }
+  try { parsed = JSON.parse(raw); }
   catch { fail('UNRECORDED_DEPLOYMENT_PENDING'); }
   if (!isPlainRecord(parsed)) fail('UNRECORDED_DEPLOYMENT_PENDING');
   return parsed;
@@ -111,10 +132,7 @@ async function writePendingAtomic(pendingPath, payload) {
     await rm(temporary, { force: true }).catch(() => undefined);
     throw error;
   }
-  let dirHandle;
-  try { dirHandle = await open(directory, 'r'); await dirHandle.sync(); }
-  catch (error) { if (!['EISDIR', 'EPERM', 'EINVAL', 'EBADF'].includes(error?.code)) throw error; }
-  finally { await dirHandle?.close(); }
+  await fsyncDir(directory);
 }
 
 /** Internal prepared-broadcast phase, called only after deploy's chain/source/toolchain guards.
@@ -150,6 +168,7 @@ export async function broadcastPreparedDeployment({ env, rpc, from, outDir, broa
     if (error?.code === 'EEXIST') fail('UNRECORDED_DEPLOYMENT_PENDING', { from, nonce, ...named });
     throw error;
   } finally { await guard?.close(); }
+  await fsyncDir(outDir);
   const dir = broadcastDir ?? await mkdtemp(resolve(tmpdir(), 'p2p-sepolia-deploy-'));
   const childEnv = forgeEnv(env, {
     SEPOLIA_DEPLOYER_PRIVATE_KEY: forgeKey(env?.SEPOLIA_DEPLOYER_PRIVATE_KEY),
@@ -204,7 +223,7 @@ export async function deploy({ env = process.env, publicEndpoint, deploymentId, 
   try { await run(forgePath, ['build'], { cwd: EVM_DIR, env: forgeEnv(env, { FOUNDRY_OFFLINE: 'true' }), maxBuffer: 16 * 1024 * 1024 }); } catch { fail('BUILD_FAILED'); }
   const created = await broadcastPreparedDeployment({ env, rpc, from, outDir, broadcastDir, deploymentId });
   const tx = created.hash;
-  const address = typeof created.contractAddress === 'string' && /^0x[0-9a-f]{40}$/i.test(created.contractAddress)
+  const address = typeof created.contractAddress === 'string' && ADDRESS_ANY.test(created.contractAddress)
     ? created.contractAddress.toLowerCase()
     : null;
   // From here a contract may exist on chain: every failure names it, and the marker blocks a second deployment.

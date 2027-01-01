@@ -20,7 +20,8 @@
  * without a readable record is BROADCAST_UNCERTAIN. Only SIMULATION_REVERTED may be treated as "nothing happened".
  */
 import { execFile } from 'node:child_process';
-import { lstat, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, mkdtemp, open, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -30,11 +31,13 @@ const run = promisify(execFile);
 const RESERVED_ERROR_KEYS = new Set(['name', 'code', 'message', 'stack', '__proto__', 'constructor', 'prototype']);
 const SCRIPT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.s\.sol$/;
 const ADDRESS_LOWER = /^0x[0-9a-f]{40}$/;
-const ADDRESS_ANY = /^0x[0-9a-f]{40}$/i;
-const CALL_DATA = /^0x(?:[0-9a-f]{2})*$/i;
+const ADDRESS_ANY = /^0x[0-9a-fA-F]{40}$/;
+const CALL_DATA = /^0x(?:[0-9a-fA-F]{2})*$/;
 const HASH_LOWER = /^0x[0-9a-f]{64}$/;
-const HEX_QUANTITY = /^0x(?:0|[1-9a-f][0-9a-f]{0,63})$/i;
+const HEX_QUANTITY = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/;
 const DECIMAL_UINT = /^(?:0|[1-9][0-9]{0,77})$/;
+const UINT256_LIMIT = 1n << 256n;
+const NOFOLLOW_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
 export class SendError extends Error {
   constructor(code, details = {}) {
@@ -59,15 +62,16 @@ function assertScriptName(script) {
 
 function parseNonNegativeQuantity(value, errorCode, details) {
   if (typeof value === 'bigint') {
-    if (value < 0n) fail(errorCode, details);
+    if (value < 0n || value >= UINT256_LIMIT) fail(errorCode, details);
     return value;
   }
   if (typeof value === 'number') {
     if (!Number.isSafeInteger(value) || value < 0) fail(errorCode, details);
     return BigInt(value);
   }
-  if (typeof value === 'string') {
-    if (HEX_QUANTITY.test(value) || DECIMAL_UINT.test(value)) return BigInt(value);
+  if (typeof value === 'string' && (HEX_QUANTITY.test(value) || DECIMAL_UINT.test(value))) {
+    const parsed = BigInt(value);
+    if (parsed >= 0n && parsed < UINT256_LIMIT) return parsed;
   }
   return fail(errorCode, details);
 }
@@ -75,6 +79,26 @@ function parseNonNegativeQuantity(value, errorCode, details) {
 function parseStrictHexQuantity(value, errorCode, details) {
   if (typeof value !== 'string' || !HEX_QUANTITY.test(value)) fail(errorCode, details);
   return BigInt(value);
+}
+
+async function readRegularUtf8NoFollow(filePath) {
+  let handle;
+  try {
+    handle = await open(filePath, NOFOLLOW_FLAGS);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    fail('BROADCAST_UNREADABLE');
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) fail('BROADCAST_UNREADABLE');
+    return await handle.readFile('utf8');
+  } catch (error) {
+    if (error instanceof SendError) throw error;
+    fail('BROADCAST_UNREADABLE');
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
 }
 
 /** The seller key in the form Forge reads (0x-prefixed); wallets often export it without the prefix. */
@@ -86,8 +110,19 @@ export function sellerKeyEnv(env) {
 export async function clearForgeCache(script) {
   assertScriptName(script);
   const cacheRoot = resolve(EVM_DIR, 'cache');
-  const target = resolve(cacheRoot, script, SEPOLIA.chainId.toString());
-  if (!target.startsWith(cacheRoot + sep)) fail('SCRIPT_NAME_INVALID');
+  const scriptDir = resolve(cacheRoot, script);
+  const target = resolve(scriptDir, SEPOLIA.chainId.toString());
+  if (!scriptDir.startsWith(cacheRoot + sep) || !target.startsWith(scriptDir + sep)) fail('SCRIPT_NAME_INVALID');
+  for (const dirPath of [cacheRoot, scriptDir]) {
+    let info;
+    try { info = await lstat(dirPath); }
+    catch (error) { if (error?.code === 'ENOENT') return; fail('SCRIPT_NAME_INVALID'); }
+    if (info.isSymbolicLink() || !info.isDirectory()) fail('SCRIPT_NAME_INVALID');
+  }
+  let targetInfo;
+  try { targetInfo = await lstat(target); }
+  catch (error) { if (error?.code === 'ENOENT') return; fail('SCRIPT_NAME_INVALID'); }
+  if (targetInfo.isSymbolicLink()) fail('SCRIPT_NAME_INVALID');
   await rm(target, { recursive: true, force: true });
 }
 
@@ -98,19 +133,49 @@ export async function recordedTransactions(dir, script) {
   const baseDir = resolve(dir);
   const target = resolve(baseDir, script, SEPOLIA.chainId.toString(), 'run-latest.json');
   if (!target.startsWith(baseDir + sep)) fail('SCRIPT_NAME_INVALID');
-  let info;
-  try { info = await lstat(target); }
-  catch (error) {
-    if (error?.code === 'ENOENT') return [];
-    fail('BROADCAST_UNREADABLE');
-  }
-  if (info.isSymbolicLink() || !info.isFile()) fail('BROADCAST_UNREADABLE');
+  const raw = await readRegularUtf8NoFollow(target);
+  if (raw === null) return [];
   let record;
-  try { record = JSON.parse(await readFile(target, 'utf8')); }
+  try { record = JSON.parse(raw); }
   catch { fail('BROADCAST_UNREADABLE'); }
   return record !== null && typeof record === 'object' && !Array.isArray(record) && Array.isArray(record.transactions)
     ? record.transactions
     : fail('BROADCAST_UNREADABLE');
+}
+
+/** Pure verification that Forge's recorded broadcast entry matches the exact requested call. */
+export function verifyBroadcastTransaction(sent, { seller, call, callValue, gas }) {
+  if (!Array.isArray(sent) || sent.length !== 1) fail('BROADCAST_UNREADABLE');
+  const tx = sent[0];
+  if (tx === null || typeof tx !== 'object' || Array.isArray(tx)) fail('BROADCAST_UNREADABLE');
+  const body = tx.transaction !== null && typeof tx.transaction === 'object' && !Array.isArray(tx.transaction) ? tx.transaction : {};
+  if (typeof tx.hash !== 'string' || !HASH_LOWER.test(tx.hash)) fail('BROADCAST_UNREADABLE');
+  const bodyFrom = typeof body.from === 'string' ? body.from.toLowerCase() : '';
+  const bodyTo = typeof body.to === 'string' ? body.to.toLowerCase() : '';
+  const rawInput = body.input !== undefined && body.input !== null ? body.input : body.data;
+  const bodyInput = typeof rawInput === 'string' ? rawInput : '';
+  const bodyValue = parseNonNegativeQuantity(body.value ?? '0x0', 'BROADCAST_MISMATCH', { hash: tx.hash });
+  const bodyGas = parseNonNegativeQuantity(body.gas ?? '0x0', 'BROADCAST_MISMATCH', { hash: tx.hash });
+  if (bodyFrom !== seller || bodyTo !== call.to.toLowerCase() || bodyInput.toLowerCase() !== call.data.toLowerCase() ||
+      bodyValue !== callValue || bodyGas < gas) {
+    fail('BROADCAST_MISMATCH', { hash: tx.hash });
+  }
+  return tx.hash;
+}
+
+/** Pure validation of an EVM transaction receipt returned for a broadcast hash. */
+export function verifySendReceipt(receipt, hash) {
+  if (receipt === null || typeof receipt !== 'object' || Array.isArray(receipt) ||
+      receipt.transactionHash !== hash || typeof receipt.blockHash !== 'string' || !HASH_LOWER.test(receipt.blockHash) ||
+      (receipt.status !== '0x1' && receipt.status !== '0x0')) {
+    fail('RECEIPT_INVALID', { hash });
+  }
+  const block = parseStrictHexQuantity(receipt.blockNumber, 'RECEIPT_INVALID', { hash });
+  const gasUsed = parseStrictHexQuantity(receipt.gasUsed, 'RECEIPT_INVALID', { hash });
+  const effectiveGasPrice = parseStrictHexQuantity(receipt.effectiveGasPrice, 'RECEIPT_INVALID', { hash });
+  const result = { hash, block, blockHash: receipt.blockHash, fee: gasUsed * effectiveGasPrice };
+  if (receipt.status !== '0x1') fail('TX_REVERTED', result);
+  return result;
 }
 
 async function receiptOf(rpc, hash, pollMs, maxPolls) {
@@ -178,34 +243,9 @@ export async function sendAsSeller({ env, rpc, call, seller, pollMs = 3000, maxP
       if (nonceAfter !== nonceBefore) fail('BROADCAST_UNCERTAIN');
       fail(forgeFailure === undefined ? 'BROADCAST_UNREADABLE' : /script failed: CallReverted\(/.test(forgeFailure) ? 'SIMULATION_REVERTED' : 'FORGE_FAILED');
     }
-    if (sent.length !== 1) fail('BROADCAST_UNREADABLE');
-    const tx = sent[0];
-    if (tx === null || typeof tx !== 'object' || Array.isArray(tx)) fail('BROADCAST_UNREADABLE');
-    const body = tx.transaction !== null && typeof tx.transaction === 'object' && !Array.isArray(tx.transaction) ? tx.transaction : {};
-    if (typeof tx.hash !== 'string' || !HASH_LOWER.test(tx.hash)) fail('BROADCAST_UNREADABLE');
-    // The transaction Forge broadcast must be exactly the requested call from the seller.
-    const bodyFrom = typeof body.from === 'string' ? body.from.toLowerCase() : '';
-    const bodyTo = typeof body.to === 'string' ? body.to.toLowerCase() : '';
-    const rawInput = body.input !== undefined && body.input !== null ? body.input : body.data;
-    const bodyInput = typeof rawInput === 'string' ? rawInput : '';
-    const bodyValue = parseNonNegativeQuantity(body.value ?? '0x0', 'BROADCAST_MISMATCH', { hash: tx.hash });
-    const bodyGas = parseNonNegativeQuantity(body.gas ?? '0x0', 'BROADCAST_MISMATCH', { hash: tx.hash });
-    if (bodyFrom !== seller || bodyTo !== call.to.toLowerCase() || bodyInput.toLowerCase() !== call.data.toLowerCase() ||
-        bodyValue !== callValue || bodyGas < gas) {
-      fail('BROADCAST_MISMATCH', { hash: tx.hash });
-    }
-    const receipt = await receiptOf(rpc, tx.hash, pollMs, maxPolls);
-    if (receipt === null || typeof receipt !== 'object' || Array.isArray(receipt) ||
-        receipt.transactionHash !== tx.hash || typeof receipt.blockHash !== 'string' || !HASH_LOWER.test(receipt.blockHash) ||
-        (receipt.status !== '0x1' && receipt.status !== '0x0')) {
-      fail('RECEIPT_INVALID', { hash: tx.hash });
-    }
-    const block = parseStrictHexQuantity(receipt.blockNumber, 'RECEIPT_INVALID', { hash: tx.hash });
-    const gasUsed = parseStrictHexQuantity(receipt.gasUsed, 'RECEIPT_INVALID', { hash: tx.hash });
-    const effectiveGasPrice = parseStrictHexQuantity(receipt.effectiveGasPrice, 'RECEIPT_INVALID', { hash: tx.hash });
-    const result = { hash: tx.hash, block, blockHash: receipt.blockHash, fee: gasUsed * effectiveGasPrice };
-    if (receipt.status !== '0x1') fail('TX_REVERTED', result);
-    return result;
+    const hash = verifyBroadcastTransaction(sent, { seller, call, callValue, gas });
+    const receipt = await receiptOf(rpc, hash, pollMs, maxPolls);
+    return verifySendReceipt(receipt, hash);
   } finally {
     childEnv.SEPOLIA_SELLER_PRIVATE_KEY = '';
     if (!broadcastDir) await rm(dir, { recursive: true, force: true });
