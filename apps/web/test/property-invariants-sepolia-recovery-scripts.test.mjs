@@ -10,6 +10,13 @@
  *   6. scripts/sepolia/trade.mjs
  *   7. scripts/recovery/evm-recovery.mjs
  *   8. scripts/recovery/evm-cli.mjs
+ *
+ * Pure Tier A boundary note:
+ *   `sendAsSeller` post-toolchain broadcast paths (`scripts/sepolia/send.mjs:72-101`) and
+ *   `recordDeployment` post-toolchain build/verify paths (`scripts/sepolia/record-deployment.mjs:191-240`)
+ *   invoke `verifiedForgePath` / `inspectToolchain` directly against the committed SHA-256 `TOOLCHAIN` pin
+ *   (absent in CI), and `clearForgeCache` writes under repo `EVM_DIR/cache`. Those live-Forge paths remain
+ *   exercised by the local Anvil/Forge harness (`scripts/test-sepolia-kit-local.mjs`).
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -119,7 +126,6 @@ import {
   ERROR_SIGNATURES,
   EVENT_SIGNATURES,
   FUNCTION_SIGNATURES,
-  buildGetTrade,
   buildPendingWithdrawals,
   buildRefund,
   buildRelease,
@@ -173,12 +179,17 @@ function encodeGetTradeReturn({ seller, deadline, stateIndex, buyer, token, amou
   return `0x${[seller, deadline, stateIndex, buyer, token, amount].map(wordHex).join('')}`;
 }
 
-function rlpCreateAddress(sender, nonceBig) {
-  let encoded = nonceBig === 0n ? '80' : nonceBig.toString(16).padStart(Math.ceil(nonceBig.toString(16).length / 2) * 2, '0');
-  if (nonceBig >= 128n) encoded = (128 + encoded.length / 2).toString(16) + encoded;
-  const payload = `94${sender.slice(2)}${encoded}`;
-  return `0x${keccakHex(hexToBytes(`0x${(192 + payload.length / 2).toString(16)}${payload}`)).slice(-40)}`;
-}
+// Independent standard Ethereum CREATE address vectors (sender 0x6ac7ea... at nonces 0..3, 127, 128, 65536).
+const ETH_CREATE_SENDER = '0x6ac7ea33f8831ea9dcc53393aaa88b25a785dbf0';
+const ETH_CREATE_VECTORS = Object.freeze(new Map([
+  [0n, '0xcd234a471b72ba2f1ccf0a70fcaba648a5eecd8d'],
+  [1n, '0x343c43a37d37dff08ae8c4a11544c718abb4fcf8'],
+  [2n, '0xf778b86fa74e846c4f0a1fbd1335fe81c00a0c91'],
+  [3n, '0xfffd933a0bc612844eaf0c6fe3e5b8e9b6c1d19c'],
+  [127n, '0x06d9a77f5e4b311bae8d559db9cdb4df94104aa0'],
+  [128n, '0x08e190dcb7b73f5fcdabb43e102215c83659a76d'],
+  [65536n, '0xf666a819b370d38f44f2573464da3fba8479b917'],
+]));
 
 async function withTempDir(prefix, fn) {
   const dir = await mkdtemp(join(tmpdir(), prefix));
@@ -469,6 +480,9 @@ test('PBT: sepolia/lib.mjs ids, options, forgeEnv, sha256File, recipe/toolchain 
     ['password', 'https://rpc.example/pwSecret/path', ['https://alice:pwSecret@priv.example/v1']],
     ['short-query-val', 'https://rpc.example/x', ['https://priv.example/?k=x']],
     ['plus-as-space-query', 'https://rpc.example/a%20b', ['https://priv.example/?k=a+b']],
+    ['space-as-plus-query', 'https://rpc.example/a+b', ['https://priv.example/?k=a%20b']],
+    ['plus-as-pct2b-query', 'https://rpc.example/a%2Bb', ['https://priv.example/?k=a%2Bb']],
+    ['plus-literal-as-space', 'https://rpc.example/foo%20bar', ['https://priv.example/?k=foo%2Bbar']],
     ['percent-encoded-path', `https://rpc.example/%${secretToken.charCodeAt(0).toString(16)}${secretToken.slice(1)}`, [`https://priv.example/${secretToken}`]],
     ['double-encoded-path', `https://rpc.example/%25${secretToken.charCodeAt(0).toString(16)}${secretToken.slice(1)}`, [`https://priv.example/${secretToken}`]],
     ['16-char-path-segment', `https://rpc.example/${secretToken}`, [`https://priv.example/${secretToken}`]],
@@ -486,13 +500,10 @@ test('PBT: sepolia/lib.mjs ids, options, forgeEnv, sha256File, recipe/toolchain 
   await withTempDir('pbt-sep-lib-', async base => {
     const safeDir = join(base, 'safe-bin');
     const worldDir = join(base, 'world-bin');
-    const shadowDir = join(base, 'shadow-bin');
     await mkdir(safeDir, { recursive: true, mode: 0o755 });
     await mkdir(worldDir, { recursive: true, mode: 0o755 });
-    await mkdir(shadowDir, { recursive: true, mode: 0o755 });
     await chmod(safeDir, 0o755);
     await chmod(worldDir, 0o777);
-    await chmod(shadowDir, 0o777);
 
     const fe = forgeEnv(
       {
@@ -566,16 +577,26 @@ test('PBT: sepolia/lib.mjs ids, options, forgeEnv, sha256File, recipe/toolchain 
     assert.deepEqual(tc, customPin, `${tag}: synthetic verifyToolchain returns exact pinned toolchain`);
     assert.equal(await verifiedForgePath(baseToolEnv, customPin), fakeForgePath, `${tag}: verifiedForgePath returns exact resolved path`);
 
-    // Toolchain refusal matrix: missing forge, wrong forgeSha256, wrong solcSha256, relative solc, symlink solc, world-writable solc/forge, wrong forgeVersion!
+    // Toolchain refusal matrix: missing forge, wrong forgeSha256, wrong solcSha256, relative solc, symlink solc, world-writable solc/dirs/forge, wrong forgeVersion, wrong forgeCommit!
     await assert.rejects(() => verifyToolchain({ PATH: join(base, 'empty-dir'), HOME: base }, customPin), err => err instanceof KitError && err.code === 'TOOLCHAIN_MISSING', `${tag}: missing forge throws TOOLCHAIN_MISSING`);
     await assert.rejects(() => verifyToolchain(baseToolEnv, { ...customPin, forgeSha256: '0'.repeat(64) }), err => err instanceof KitError && err.code === 'TOOLCHAIN_MISMATCH', `${tag}: wrong forgeSha256 throws TOOLCHAIN_MISMATCH`);
     await assert.rejects(() => verifyToolchain(baseToolEnv, { ...customPin, solcSha256: '0'.repeat(64) }), err => err instanceof KitError && err.code === 'TOOLCHAIN_MISMATCH', `${tag}: wrong solcSha256 throws TOOLCHAIN_MISMATCH`);
     await assert.rejects(() => verifyToolchain({ ...baseToolEnv, FOUNDRY_SOLC: 'relative/solc' }, customPin), err => err instanceof KitError && err.code === 'TOOLCHAIN_MISMATCH', `${tag}: relative FOUNDRY_SOLC throws TOOLCHAIN_MISMATCH`);
     await assert.rejects(() => verifyToolchain(baseToolEnv, { ...customPin, forgeVersion: '9.9.9' }), err => err instanceof KitError && err.code === 'TOOLCHAIN_MISMATCH', `${tag}: mismatched forgeVersion throws TOOLCHAIN_MISMATCH`);
+    await assert.rejects(() => verifyToolchain(baseToolEnv, { ...customPin, forgeCommit: '0'.repeat(40) }), err => err instanceof KitError && err.code === 'TOOLCHAIN_MISMATCH', `${tag}: mismatched forgeCommit throws TOOLCHAIN_MISMATCH`);
 
     const symSolc = join(safeDir, 'sym-solc');
     await symlink(solcPath, symSolc);
     await assert.rejects(() => verifyToolchain({ ...baseToolEnv, FOUNDRY_SOLC: symSolc }, customPin), err => err instanceof KitError && err.code === 'TOOLCHAIN_MISMATCH', `${tag}: symlink solc throws TOOLCHAIN_MISMATCH`);
+
+    // checkSolcPath: direct world-writable parent dir AND symlinked parent resolving into world-writable dir!
+    const worldSolc = join(worldDir, 'solc-0.8.30');
+    await writeFile(worldSolc, 'synthetic-solc-binary\n', { mode: 0o755 });
+    await chmod(worldSolc, 0o755);
+    await assert.rejects(() => verifyToolchain({ ...baseToolEnv, FOUNDRY_SOLC: worldSolc }, customPin), err => err instanceof KitError && err.code === 'TOOLCHAIN_MISMATCH', `${tag}: solc in world-writable parent dir throws TOOLCHAIN_MISMATCH`);
+    const symToWorldDir = join(base, 'sym-to-world-dir');
+    await symlink(worldDir, symToWorldDir);
+    await assert.rejects(() => verifyToolchain({ ...baseToolEnv, FOUNDRY_SOLC: join(symToWorldDir, 'solc-0.8.30') }, customPin), err => err instanceof KitError && err.code === 'TOOLCHAIN_MISMATCH', `${tag}: solc under symlinked dir pointing to world-writable dir throws TOOLCHAIN_MISMATCH`);
 
     await chmod(solcPath, 0o777);
     await assert.rejects(() => verifyToolchain(baseToolEnv, customPin), err => err instanceof KitError && err.code === 'TOOLCHAIN_MISMATCH', `${tag}: world-writable solc throws TOOLCHAIN_MISMATCH`);
@@ -599,28 +620,44 @@ test('PBT: sepolia/lib.mjs ids, options, forgeEnv, sha256File, recipe/toolchain 
       `${tag}: forge symlink resolving into world-writable target dir throws TOOLCHAIN_MISMATCH`,
     );
 
-    // Earlier executable forge in a non-world-writable directory shadowing safeDir -> TOOLCHAIN_MISMATCH!
+    // Earlier world-writable executable forge inside a safe 0o755 dir preceding safeDir:
+    // resolveTool skips the world-writable binary and picks safeDir/forge, forcing resolveForgePath:123-134 to catch the shadowing binary!
     const earlierDir = join(base, 'earlier-bin');
     await mkdir(earlierDir, { recursive: true, mode: 0o755 });
     await chmod(earlierDir, 0o755);
     const earlierForge = join(earlierDir, 'forge');
-    await writeFile(earlierForge, '#!/bin/sh\necho bad\n', { mode: 0o755 });
-    await chmod(earlierForge, 0o755);
+    await writeFile(earlierForge, '#!/bin/sh\necho bad\n', { mode: 0o777 });
+    await chmod(earlierForge, 0o777);
     await assert.rejects(
       () => verifyToolchain({ ...baseToolEnv, PATH: `${earlierDir}${delimiter}${safeDir}` }, customPin),
       err => err instanceof KitError && err.code === 'TOOLCHAIN_MISMATCH',
-      `${tag}: shadowing forge earlier on PATH throws TOOLCHAIN_MISMATCH`,
+      `${tag}: world-writable shadowing forge earlier on PATH caught by resolveForgePath loop`,
     );
 
-    // checkCleanSource on temp git repo!
+    // checkCleanSource on temp git repo (including uninitialized submodule under contracts/evm/lib/ with clean git status)!
+    const subSrc = join(base, 'sub-src');
+    await mkdir(subSrc, { recursive: true });
+    gitRun(subSrc, ['init', '-b', 'main']);
+    await writeFile(join(subSrc, 'Lib.sol'), '// lib\n');
+    gitRun(subSrc, ['add', '-A']);
+    gitRun(subSrc, ['commit', '-m', 'sub init']);
+
     const repo = join(base, 'clean-repo');
-    await mkdir(join(repo, 'contracts/evm'), { recursive: true });
+    await mkdir(join(repo, 'contracts/evm/lib'), { recursive: true });
     gitRun(repo, ['init', '-b', 'main']);
     await writeFile(join(repo, 'contracts/evm/Basic.sol'), '// clean\n');
+    gitRun(repo, ['-c', 'protocol.file.allow=always', 'submodule', 'add', subSrc, 'contracts/evm/lib/sub']);
     gitRun(repo, ['add', '-A']);
     gitRun(repo, ['commit', '-m', 'init']);
     const headSha = gitRun(repo, ['rev-parse', 'HEAD']);
-    assert.equal(await checkCleanSource(repo), headSha, `${tag}: checkCleanSource returns HEAD on clean contracts/evm`);
+    assert.equal(await checkCleanSource(repo), headSha, `${tag}: checkCleanSource returns HEAD on clean contracts/evm with initialized submodule`);
+
+    // Deinitializing the submodule leaves `git status --porcelain -- contracts/evm` empty while `git submodule status` reports `-<sha>`, uniquely exercising the submodule guard!
+    gitRun(repo, ['submodule', 'deinit', '-f', 'contracts/evm/lib/sub']);
+    assert.equal(gitRun(repo, ['status', '--porcelain', '--untracked-files=all', '--', 'contracts/evm']), '', `${tag}: deinitialized submodule leaves git status clean`);
+    await assert.rejects(() => checkCleanSource(repo), err => err instanceof KitError && err.code === 'DIRTY_SOURCE', `${tag}: uninitialized submodule under contracts/evm/lib throws DIRTY_SOURCE`);
+    gitRun(repo, ['-c', 'protocol.file.allow=always', 'submodule', 'update', '--init']);
+
     await writeFile(join(repo, 'contracts/evm/untracked.sol'), '// dirty\n');
     await assert.rejects(() => checkCleanSource(repo), err => err instanceof KitError && err.code === 'DIRTY_SOURCE', `${tag}: untracked file under contracts/evm throws DIRTY_SOURCE`);
     await rm(join(repo, 'contracts/evm/untracked.sol'));
@@ -660,6 +697,10 @@ test('PBT: sepolia/lib.mjs ids, options, forgeEnv, sha256File, recipe/toolchain 
         const buf = new TextEncoder().encode(JSON.stringify({ jsonrpc: '2.0', id: req.id + 99, result: '0x1' }));
         return { __rawResponse: makeStreamResponse([buf], { status: 200 }) };
       }
+      if (req.method === 'wrong_jsonrpc') {
+        const buf = new TextEncoder().encode(JSON.stringify({ jsonrpc: '1.0', id: req.id, result: '0x1' }));
+        return { __rawResponse: makeStreamResponse([buf], { status: 200 }) };
+      }
       if (req.method === 'both_res_err') {
         const buf = new TextEncoder().encode(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: '0x1', error: { code: 1 } }));
         return { __rawResponse: makeStreamResponse([buf], { status: 200 }) };
@@ -668,7 +709,6 @@ test('PBT: sepolia/lib.mjs ids, options, forgeEnv, sha256File, recipe/toolchain 
         const buf = new TextEncoder().encode(JSON.stringify({ jsonrpc: '2.0', id: req.id, error: { code: 'not-int' } }));
         return { __rawResponse: makeStreamResponse([buf], { status: 200 }) };
       }
-      if (req.method === 'bad_genesis') return { hash: '0xshort' };
       return '0x1';
     }),
     async () => {
@@ -711,6 +751,7 @@ test('PBT: sepolia/lib.mjs ids, options, forgeEnv, sha256File, recipe/toolchain 
         ['stream_big', 'RPC_RESPONSE_TOO_LARGE'],
         ['null_body', 'RPC_MALFORMED'],
         ['wrong_id', 'RPC_MALFORMED'],
+        ['wrong_jsonrpc', 'RPC_MALFORMED'],
         ['both_res_err', 'RPC_MALFORMED'],
         ['bad_err_code', 'RPC_MALFORMED'],
       ]) {
@@ -786,14 +827,24 @@ test('PBT: sepolia/owner-release.mjs keygen, canonical signing, D3 continuity le
     await assert.rejects(() => signRelease({ privateJwk: k1.privateJwk, sequence: 1, now: FIXED_NOW, root, sourceCommit: 'a'.repeat(40) }), /^Error: ABI_NOT_CANONICAL$/, `${tag}: non-canonical ABI throws ABI_NOT_CANONICAL`);
     await writeFile(resolve(root, ABI_ASSET), CANONICAL_ABI_BYTES);
 
-    // Non-finalized & dirty/mismatched deployment record!
-    await writeFile(resolve(root, `docs/deployments/sepolia/BasicEscrow-${addr1}.json`), JSON.stringify({ ...rec1, finalizedAtRecording: false }));
+    // Non-finalized, dirty, missing, and all 5 identity-field mismatches on deployment record (C1)!
+    const rec1Path = resolve(root, `docs/deployments/sepolia/BasicEscrow-${addr1}.json`);
+    await writeFile(rec1Path, JSON.stringify({ ...rec1, finalizedAtRecording: false }));
     await assert.rejects(() => signRelease({ privateJwk: k1.privateJwk, sequence: 1, now: FIXED_NOW, root, sourceCommit: 'a'.repeat(40) }), /^Error: DEPLOYMENT_NOT_FINALIZED$/, `${tag}: unfinalized record throws DEPLOYMENT_NOT_FINALIZED`);
-    await writeFile(resolve(root, `docs/deployments/sepolia/BasicEscrow-${addr1}.json`), JSON.stringify({ ...rec1, sourceTreeClean: false }));
-    await assert.rejects(() => signRelease({ privateJwk: k1.privateJwk, sequence: 1, now: FIXED_NOW, root, sourceCommit: 'a'.repeat(40) }), /^Error: DEPLOYMENT_RECORD_MISMATCH$/, `${tag}: dirty record throws DEPLOYMENT_RECORD_MISMATCH`);
-    await rm(resolve(root, `docs/deployments/sepolia/BasicEscrow-${addr1}.json`));
+    for (const [field, patched] of [
+      ['sourceTreeClean', { ...rec1, sourceTreeClean: false }],
+      ['contractAddress', { ...rec1, contractAddress: addr2 }],
+      ['codeDigest.runtime', { ...rec1, codeDigest: { ...rec1.codeDigest, runtime: runtime2 } }],
+      ['artifactSha256', { ...rec1, artifactSha256: artifact2 }],
+      ['chainId', { ...rec1, chainId: '1' }],
+      ['genesisIdentity', { ...rec1, genesisIdentity: `0x${'ee'.repeat(32)}` }],
+    ]) {
+      await writeFile(rec1Path, JSON.stringify(patched));
+      await assert.rejects(() => signRelease({ privateJwk: k1.privateJwk, sequence: 1, now: FIXED_NOW, root, sourceCommit: 'a'.repeat(40) }), /^Error: DEPLOYMENT_RECORD_MISMATCH$/, `${tag} recMismatch=${field}: throws DEPLOYMENT_RECORD_MISMATCH`);
+    }
+    await rm(rec1Path);
     await assert.rejects(() => signRelease({ privateJwk: k1.privateJwk, sequence: 1, now: FIXED_NOW, root, sourceCommit: 'a'.repeat(40) }), /^Error: DEPLOYMENT_RECORD_MISSING$/, `${tag}: missing record throws DEPLOYMENT_RECORD_MISSING`);
-    await writeFile(resolve(root, `docs/deployments/sepolia/BasicEscrow-${addr1}.json`), JSON.stringify(rec1));
+    await writeFile(rec1Path, JSON.stringify(rec1));
 
     // Invalid registry JSON & non-Sepolia genesis!
     await writeFile(resolve(root, REGISTRY_ASSET), '{bad');
@@ -867,10 +918,17 @@ test('PBT: sepolia/owner-release.mjs keygen, canonical signing, D3 continuity le
     await assert.rejects(() => readSignedDeployments(root, { trustedKeys: [k1.publicKey], sequence: 3 }), /^Error: SIGNED_DEPLOYMENTS_INVALID$/, `${tag}: bad ledger signature throws SIGNED_DEPLOYMENTS_INVALID`);
     await writeFile(resolve(root, SIGNED_DEPLOYMENTS_FILE), savedLedger);
 
-    // Committed envelope tampered -> PREVIOUS_KEY_UNTRUSTED!
+    // Committed envelope tampered (signature, keyId alone, manifestSha256 alone) -> PREVIOUS_KEY_UNTRUSTED (H3a)!
     const savedEnv = await readFile(resolve(root, RELEASE_ENVELOPE_FILE), 'utf8');
-    await writeFile(resolve(root, RELEASE_ENVELOPE_FILE), JSON.stringify({ ...JSON.parse(savedEnv), signature: 'B'.repeat(86) }));
-    await assert.rejects(() => readSignedDeployments(root, { trustedKeys: [k2.publicKey, k1.publicKey], sequence: 3 }), /^Error: PREVIOUS_KEY_UNTRUSTED$/, `${tag}: tampered committed envelope throws PREVIOUS_KEY_UNTRUSTED`);
+    const parsedEnv = JSON.parse(savedEnv);
+    for (const [envField, patch] of [
+      ['signature', { signature: 'B'.repeat(86) }],
+      ['keyId', { keyId: '0'.repeat(64) }],
+      ['manifestSha256', { manifestSha256: '0'.repeat(64) }],
+    ]) {
+      await writeFile(resolve(root, RELEASE_ENVELOPE_FILE), JSON.stringify({ ...parsedEnv, ...patch }));
+      await assert.rejects(() => readSignedDeployments(root, { trustedKeys: [k2.publicKey, k1.publicKey], sequence: 3 }), /^Error: PREVIOUS_KEY_UNTRUSTED$/, `${tag} envTamper=${envField}: throws PREVIOUS_KEY_UNTRUSTED`);
+    }
     await writeFile(resolve(root, RELEASE_ENVELOPE_FILE), savedEnv);
 
     // Committed manifest deleted while rotating key -> PREVIOUS_KEY_UNTRUSTED!
@@ -894,6 +952,12 @@ test('PBT: sepolia/owner-release.mjs keygen, canonical signing, D3 continuity le
     // Deleted ledger while committed manifest exists -> SIGNED_DEPLOYMENTS_MISSING!
     await rm(resolve(root, SIGNED_DEPLOYMENTS_FILE));
     await assert.rejects(() => readSignedDeployments(root, { trustedKeys: [k1.publicKey], sequence: 1 }), /^Error: SIGNED_DEPLOYMENTS_MISSING$/, `${tag}: deleted ledger with committed manifest throws SIGNED_DEPLOYMENTS_MISSING`);
+    // Deleted ledger AND deleted committed manifest while valid accepted file exists -> SIGNED_DEPLOYMENTS_MISSING (H3b)!
+    await rm(resolve(root, RELEASE_MANIFEST_FILE));
+    await writeFile(resolve(root, TESTNET_ACCEPTED_FILE), JSON.stringify({ sequence: 2, manifestSha256: s2.envelope.manifestSha256 }));
+    await assert.rejects(() => readSignedDeployments(root, { trustedKeys: [k1.publicKey], sequence: 1 }), /^Error: SIGNED_DEPLOYMENTS_MISSING$/, `${tag}: deleted ledger + manifest with accepted file still throws SIGNED_DEPLOYMENTS_MISSING`);
+    await rm(resolve(root, TESTNET_ACCEPTED_FILE));
+    await writeFile(resolve(root, RELEASE_MANIFEST_FILE), savedMan);
     await writeFile(resolve(root, SIGNED_DEPLOYMENTS_FILE), savedLedger);
 
     // Complete key rotation to k2 at seq 3!
@@ -911,19 +975,22 @@ test('PBT: sepolia/owner-release.mjs keygen, canonical signing, D3 continuity le
     assert.equal(nextBody.format, SIGNED_DEPLOYMENTS_FORMAT, `${tag}: nextSignedDeployments format exact`);
     assert.equal(signLedger(kUnknown.privateJwk, nextBody).keyId, kUnknown.keyId, `${tag}: signLedger binds signer keyId`);
 
-    // CLI owner-release.mjs keygen --out <dir> & unknown command exit 2!
+    // CLI owner-release.mjs keygen --out <dir>, overwrite refusal, unknown command exit 2, and repeated option (M5a)!
     const keyOut = join(base, 'cli-key');
     const cliOwner = resolve(ROOT, 'scripts/sepolia/owner-release.mjs');
-    const cKey = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliOwner, 'keygen', '--out', keyOut], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
+    const cKey = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliOwner, 'keygen', '--out', keyOut], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
     assert.equal(cKey.status, 0, `${tag}: owner-release keygen CLI exits 0: ${cKey.stderr}`);
     const keyOutJson = JSON.parse(cKey.stdout);
     assert.equal(keyIdOf(keyOutJson.publicKey), keyOutJson.keyId, `${tag}: CLI keygen prints consistent keyId/publicKey`);
     const privStat = await stat(join(keyOut, 'sepolia-release-key.private.jwk'));
     assert.equal(privStat.mode & 0o777, 0o600, `${tag}: CLI keygen writes mode 0600 private key`);
-    const cOverwrite = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliOwner, 'keygen', '--out', keyOut], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
+    const cOverwrite = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliOwner, 'keygen', '--out', keyOut], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
     assert.notEqual(cOverwrite.status, 0, `${tag}: CLI keygen refuses to overwrite existing private key`);
-    const cUsage = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliOwner, 'badcmd'], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
+    const cUsage = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliOwner, 'badcmd'], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
     assert.equal(cUsage.status, 2, `${tag}: CLI unknown command exits 2`);
+    const cRepOwner = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliOwner, 'keygen', '--out', keyOut, '--out', join(base, 'cli-key-2')], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(cRepOwner.status, 1, `${tag}: owner-release CLI repeated option exits 1`);
+    assert.equal(cRepOwner.stderr.includes('OPTION_REPEATED'), true, `${tag}: owner-release CLI prints OPTION_REPEATED`);
   });
 });
 
@@ -958,11 +1025,27 @@ test('PBT: sepolia/verify-release.mjs verification, error-code mapping, deployme
     const s2 = await signRelease({ privateJwk: k1.privateJwk, sequence: 2, days: 30, now: FIXED_NOW + 10, root, sourceCommit: 'b'.repeat(40) });
     await writeSignedRelease(root, s2);
 
-    // Unpinned keyId (null) -> KEY_UNPINNED; wrong pinnedKeyId -> KEY_UNTRUSTED!
+    // Unpinned keyId (null) -> KEY_UNPINNED; wrong pinnedKeyId -> KEY_UNTRUSTED; explicit highestSequence rollback floor (M4b)!
     const unpinned = await loadVerifiedRegistry({ root, nowSeconds: fixedClock, pinnedKeyId: null });
     assert.deepEqual(unpinned, { ok: false, error: { code: 'KEY_UNPINNED' } }, `${tag}: null pinnedKeyId refused fail-closed`);
     const wrongPin = await loadVerifiedRegistry({ root, nowSeconds: fixedClock, pinnedKeyId: '0'.repeat(64) });
     assert.deepEqual(wrongPin, { ok: false, error: { code: 'KEY_UNTRUSTED' } }, `${tag}: mismatched pinnedKeyId maps KEY_ID -> KEY_UNTRUSTED`);
+    const hiSeqRollback = await loadVerifiedRegistry({ root, nowSeconds: fixedClock, pinnedKeyId: k1.keyId, highestSequence: 3 });
+    assert.deepEqual(hiSeqRollback, { ok: false, error: { code: 'RELEASE_ROLLBACK' } }, `${tag}: explicit highestSequence=3 rejects sequence 2 with RELEASE_ROLLBACK`);
+
+    // Validly signed manifest whose registry binds a non-Sepolia genesis -> maps NETWORK -> NETWORK_NOT_SEPOLIA (M4a)!
+    const rootBadNet = join(base, 'repo-bad-net');
+    const badGenesis = `0x${'ee'.repeat(32)}`;
+    const regBadNet = makeSepoliaRegistryObj({ genesisHash: badGenesis, deployments: [dep1] });
+    await seedSepoliaWorkspace(rootBadNet, { registryObj: regBadNet, records: [rec1], pubKeyObj: { keyId: k1.keyId, publicKey: k1.publicKey } });
+    const badNetRegBytes = new TextEncoder().encode(JSON.stringify(regBadNet, null, 2) + '\n');
+    const badNetManifest = await buildManifest({ registry: badNetRegBytes, abi: new Uint8Array(CANONICAL_ABI_BYTES), sequence: 1, days: 30, now: FIXED_NOW, root: rootBadNet, sourceCommit: 'a'.repeat(40) });
+    const badNetSigned = signManifest(k1.privateJwk, badNetManifest);
+    await mkdir(dirname(resolve(rootBadNet, RELEASE_MANIFEST_FILE)), { recursive: true });
+    await writeFile(resolve(rootBadNet, RELEASE_MANIFEST_FILE), badNetSigned.manifestBytes);
+    await writeFile(resolve(rootBadNet, RELEASE_ENVELOPE_FILE), JSON.stringify(badNetSigned.envelope, null, 2) + '\n');
+    const badNetRes = await loadVerifiedRegistry({ root: rootBadNet, nowSeconds: fixedClock, pinnedKeyId: k1.keyId });
+    assert.deepEqual(badNetRes, { ok: false, error: { code: 'NETWORK_NOT_SEPOLIA' } }, `${tag}: non-Sepolia genesis maps NETWORK -> NETWORK_NOT_SEPOLIA`);
 
     // Valid verifySepoliaRelease without & with deploymentId!
     const listOnly = await verifySepoliaRelease({ root, nowSeconds: fixedClock, pinnedKeyId: k1.keyId });
@@ -1006,7 +1089,7 @@ test('PBT: sepolia/verify-release.mjs verification, error-code mapping, deployme
 
     // CLI repeated option check!
     const cliVer = resolve(ROOT, 'scripts/sepolia/verify-release.mjs');
-    const cRep = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliVer, '--deployment-id', 'a', '--deployment-id', 'b'], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
+    const cRep = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliVer, '--deployment-id', 'a', '--deployment-id', 'b'], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
     assert.equal(cRep.status, 1, `${tag}: verify-release CLI exits 1 on repeated option`);
     assert.deepEqual(JSON.parse(cRep.stdout), { ok: false, error: { code: 'OPTION_REPEATED' } }, `${tag}: verify-release CLI reports OPTION_REPEATED`);
   });
@@ -1026,8 +1109,8 @@ test('PBT: sepolia/record-deployment.mjs endpoint check, inspectDeployment RLP/r
     assert.throws(() => checkPublicEndpoint(badEp), err => err instanceof RecordError && err.code === 'PUBLIC_ENDPOINT_INVALID', `${tag} ep=${String(badEp)}: PUBLIC_ENDPOINT_INVALID`);
   }
 
-  // 2. inspectDeployment: RLP CREATE address across nonces 0n, 1n, 127n, 128n + full refusal matrix!
-  const deployer = `0x${randHex(rng, 20)}`;
+  // 2. inspectDeployment: independent Ethereum CREATE address vectors (M7) + full refusal matrix (H4)!
+  const deployer = ETH_CREATE_SENDER;
   const runtimeHex = `0x6080604052${randHex(rng, 16)}`;
   const expectedRuntimeKeccak = keccakHex(hexToBytes(runtimeHex));
   const creationInput = `0x6080${randHex(rng, 16)}`;
@@ -1046,13 +1129,15 @@ test('PBT: sepolia/record-deployment.mjs endpoint check, inspectDeployment RLP/r
     codeHex = runtimeHex,
     allowlistHex = ALLOWLIST_EMPTY,
     txInput = creationInput,
+    txFrom = deployer,
     txTo = null,
     receiptTo = null,
+    badInitialAnchorHash = false,
     reorgAnchorOnSecond = false,
     reorgFinalizedOnRecheck = false,
     flipChainIdOnSecond = false,
   } = {}) {
-    const derived = rlpCreateAddress(deployer, nonce);
+    const derived = ETH_CREATE_VECTORS.get(nonce) ?? ETH_CREATE_VECTORS.get(0n);
     const addr = contractAddress === undefined ? (status === '0x0' ? null : derived) : contractAddress;
     let chainCalls = 0;
     let anchorCalls = 0;
@@ -1068,7 +1153,8 @@ test('PBT: sepolia/record-deployment.mjs endpoint check, inspectDeployment RLP/r
         if (blk === 'finalized') return finalizedNum === null ? null : { number: `0x${finalizedNum.toString(16)}`, hash: finalizedHash };
         if (blk === `0x${blockNum.toString(16)}`) {
           anchorCalls++;
-          return { number: blk, hash: reorgAnchorOnSecond && anchorCalls > 1 ? `0x${'ee'.repeat(32)}` : blockHash };
+          const bad = (badInitialAnchorHash && anchorCalls === 1) || (reorgAnchorOnSecond && anchorCalls > 1);
+          return { number: blk, hash: bad ? `0x${'ee'.repeat(32)}` : blockHash };
         }
         if (finalizedNum !== null && blk === `0x${finalizedNum.toString(16)}`) {
           finalizedCheckCalls++;
@@ -1090,7 +1176,7 @@ test('PBT: sepolia/record-deployment.mjs endpoint check, inspectDeployment RLP/r
       if (method === 'eth_getTransactionByHash') {
         return {
           hash: txHash,
-          from: deployer,
+          from: txFrom,
           to: txTo,
           nonce: `0x${nonce.toString(16)}`,
           blockNumber: `0x${blockNum.toString(16)}`,
@@ -1105,10 +1191,10 @@ test('PBT: sepolia/record-deployment.mjs endpoint check, inspectDeployment RLP/r
     return { rpc, txHash, derived, blockNum, blockHash };
   }
 
-  for (const nonce of [0n, 1n, 127n, 128n, 65536n]) {
-    const f = makeDeployRpc({ nonce });
+  for (const [nonce, expectedAddr] of ETH_CREATE_VECTORS.entries()) {
+    const f = makeDeployRpc({ nonce, contractAddress: expectedAddr });
     const proof = await inspectDeployment(f.rpc, f.txHash, SEPOLIA.genesisHash, creationInput);
-    assert.equal(proof.address, f.derived, `${tag} nonce=${nonce}: derived CREATE address verified`);
+    assert.equal(proof.address, expectedAddr, `${tag} nonce=${nonce}: matches independent Ethereum CREATE vector`);
     assert.equal(proof.runtimeKeccak, expectedRuntimeKeccak, `${tag} nonce=${nonce}: runtimeKeccak verified`);
     assert.equal(proof.allowlist, ALLOWLIST_EMPTY, `${tag} nonce=${nonce}: allowlist returned`);
     assert.equal(proof.finalizedBlock, 0x70n, `${tag} nonce=${nonce}: finalizedBlock verified`);
@@ -1117,14 +1203,14 @@ test('PBT: sepolia/record-deployment.mjs endpoint check, inspectDeployment RLP/r
   // Reverted deployment: Anvil null contractAddress & geth derived contractAddress both throw DEPLOY_REVERTED when code is empty!
   const revNull = makeDeployRpc({ status: '0x0', contractAddress: null, codeHex: '0x' });
   await assert.rejects(() => inspectDeployment(revNull.rpc, revNull.txHash, SEPOLIA.genesisHash), err => err instanceof RecordError && err.code === 'DEPLOY_REVERTED', `${tag}: reverted Anvil null contractAddress throws DEPLOY_REVERTED`);
-  const revDerived = makeDeployRpc({ nonce: 5n, status: '0x0', contractAddress: rlpCreateAddress(deployer, 5n), codeHex: '0x' });
+  const revDerived = makeDeployRpc({ nonce: 3n, status: '0x0', contractAddress: ETH_CREATE_VECTORS.get(3n), codeHex: '0x' });
   await assert.rejects(() => inspectDeployment(revDerived.rpc, revDerived.txHash, SEPOLIA.genesisHash), err => err instanceof RecordError && err.code === 'DEPLOY_REVERTED', `${tag}: reverted geth derived contractAddress throws DEPLOY_REVERTED`);
   const revWithCode = makeDeployRpc({ status: '0x0', contractAddress: null, codeHex: runtimeHex });
   await assert.rejects(() => inspectDeployment(revWithCode.rpc, revWithCode.txHash, SEPOLIA.genesisHash), err => err instanceof RecordError && err.code === 'DEPLOYMENT_PROOF_INVALID', `${tag}: reverted tx with non-empty code throws DEPLOYMENT_PROOF_INVALID`);
   const revWrongAddr = makeDeployRpc({ status: '0x0', contractAddress: `0x${'22'.repeat(20)}`, codeHex: '0x' });
   await assert.rejects(() => inspectDeployment(revWrongAddr.rpc, revWrongAddr.txHash, SEPOLIA.genesisHash), err => err instanceof RecordError && err.code === 'DEPLOYMENT_PROOF_INVALID', `${tag}: reverted tx with wrong contractAddress throws DEPLOYMENT_PROOF_INVALID`);
 
-  // Exhaustive inspectDeployment refusal matrix!
+  // Exhaustive inspectDeployment refusal matrix (including H4 txFrom & initial anchor hash checks)!
   for (const [label, opts, expCreation, expectedCode] of [
     ['wrong-chain', { chainIdHex: '0x1' }, undefined, 'WRONG_CHAIN'],
     ['wrong-genesis', { genesisHash: `0x${'ff'.repeat(32)}` }, undefined, 'WRONG_GENESIS'],
@@ -1133,6 +1219,8 @@ test('PBT: sepolia/record-deployment.mjs endpoint check, inspectDeployment RLP/r
     ['null-contract-addr-ok', { contractAddress: null }, undefined, 'NOT_A_DEPLOYMENT'],
     ['receipt-to-nonnull', { receiptTo: deployer }, undefined, 'DEPLOYMENT_PROOF_INVALID'],
     ['tx-to-nonnull', { txTo: deployer }, undefined, 'DEPLOYMENT_PROOF_INVALID'],
+    ['tx-from-mismatch', { txFrom: `0x${'44'.repeat(20)}` }, undefined, 'DEPLOYMENT_PROOF_INVALID'],
+    ['initial-anchor-hash-mismatch', { badInitialAnchorHash: true }, undefined, 'DEPLOYMENT_PROOF_INVALID'],
     ['wrong-create-addr', { contractAddress: `0x${'99'.repeat(20)}` }, undefined, 'DEPLOYMENT_PROOF_INVALID'],
     ['nonce-ge-2p64', { nonce: 1n << 64n }, undefined, 'DEPLOYMENT_PROOF_INVALID'],
     ['creation-mismatch', {}, '0xdeadbeef', 'DEPLOYMENT_CREATION_MISMATCH'],
@@ -1169,13 +1257,50 @@ test('PBT: sepolia/record-deployment.mjs endpoint check, inspectDeployment RLP/r
     });
     const pendingPath = join(base, PENDING_FILE);
 
+    // H5a: Record-vs-proof mismatch matrix preserves pendingPath and returns false!
+    const validKnownPending = { tx: f.txHash, address: f.derived, chainId: record.chainId, from: deployer, nonce: '2' };
+    for (const [label, badRecord] of [
+      ['contractAddress', { ...record, contractAddress: `0x${'55'.repeat(20)}` }],
+      ['deployer', { ...record, deployer: `0x${'66'.repeat(20)}` }],
+      ['deployBlockHash', { ...record, deployBlockHash: `0x${'77'.repeat(32)}` }],
+      ['deployBlock', { ...record, deployBlock: '101' }],
+      ['runtime', { ...record, codeDigest: { ...record.codeDigest, runtime: '0'.repeat(64) } }],
+    ]) {
+      await writeFile(pendingPath, JSON.stringify(validKnownPending));
+      assert.equal(await clearRecordedAttempt({ pendingPath, txHash: f.txHash, record: badRecord, rpc: f.rpc }), false, `${tag} clearRecMismatch=${label}: returns false`);
+      assert.equal(JSON.parse(await readFile(pendingPath, 'utf8')).tx, f.txHash, `${tag} clearRecMismatch=${label}: pendingPath preserved`);
+    }
+
+    // H5b: Known pending field mismatch matrix preserves pendingPath and returns false!
+    for (const [label, badPending] of [
+      ['address', { ...validKnownPending, address: `0x${'55'.repeat(20)}` }],
+      ['chainId', { ...validKnownPending, chainId: '1' }],
+      ['from', { ...validKnownPending, from: `0x${'66'.repeat(20)}` }],
+      ['nonce', { ...validKnownPending, nonce: '9' }],
+    ]) {
+      await writeFile(pendingPath, JSON.stringify(badPending));
+      assert.equal(await clearRecordedAttempt({ pendingPath, txHash: f.txHash, record, rpc: f.rpc }), false, `${tag} clearKnownMismatch=${label}: returns false`);
+      assert.equal(JSON.parse(await readFile(pendingPath, 'utf8')).tx, f.txHash, `${tag} clearKnownMismatch=${label}: pendingPath preserved`);
+    }
+
     // Known attempt clears pre-finality!
     const fPreFin = makeDeployRpc({ nonce: 2n, txHash: f.txHash, blockNum: 100n, blockHash: f.blockHash, finalizedNum: 90n });
-    await writeFile(pendingPath, JSON.stringify({ tx: f.txHash, address: f.derived, chainId: record.chainId, from: deployer, nonce: '2' }));
+    await writeFile(pendingPath, JSON.stringify(validKnownPending));
     assert.equal(await clearRecordedAttempt({ pendingPath, txHash: f.txHash, record, rpc: fPreFin.rpc }), true, `${tag}: known attempt clears pre-finality`);
 
-    // Unknown attempt (`broadcast-unknown`, tx: null) REFUSES pre-finality, CLEARS once finalized!
+    // H5c: Unknown attempt (`broadcast-unknown`, tx: null) mismatch matrix preserves pendingPath even after finality!
     const unknownPending = { format: 'p2p-offramp/deployment-attempt/v1', state: 'broadcast-unknown', tx: null, chainId: record.chainId, from: deployer, nonce: '2' };
+    for (const [label, badUnknown] of [
+      ['chainId', { ...unknownPending, chainId: '1' }],
+      ['from', { ...unknownPending, from: `0x${'66'.repeat(20)}` }],
+      ['nonce', { ...unknownPending, nonce: '9' }],
+    ]) {
+      await writeFile(pendingPath, JSON.stringify(badUnknown));
+      assert.equal(await clearRecordedAttempt({ pendingPath, txHash: f.txHash, record, rpc: f.rpc }), false, `${tag} clearUnknownMismatch=${label}: returns false`);
+      assert.equal(JSON.parse(await readFile(pendingPath, 'utf8')).state, 'broadcast-unknown', `${tag} clearUnknownMismatch=${label}: pendingPath preserved`);
+    }
+
+    // Unknown attempt REFUSES pre-finality, CLEARS once finalized!
     await writeFile(pendingPath, JSON.stringify(unknownPending));
     assert.equal(await clearRecordedAttempt({ pendingPath, txHash: f.txHash, record, rpc: fPreFin.rpc }), false, `${tag}: unknown attempt preserved before finality`);
     assert.equal(await clearRecordedAttempt({ pendingPath, txHash: f.txHash, record, rpc: f.rpc }), true, `${tag}: unknown attempt cleared after finalized inclusion`);
@@ -1229,7 +1354,7 @@ test('PBT: sepolia/record-deployment.mjs endpoint check, inspectDeployment RLP/r
     assert.throws(() => mergeRegistryDraft(null, net, { ...depB, address: depA.address }, signedLedgerEntries), err => err instanceof RecordError && err.code === 'DEPLOYMENT_ADDRESS_REUSED', `${tag}: signed ledger address reuse refused`);
     assert.throws(() => mergeRegistryDraft(d1, { ...net, genesisHash: `0x${'ee'.repeat(32)}` }, depB), err => err instanceof RecordError && err.code === 'REGISTRY_NETWORK_MISMATCH', `${tag}: network mismatch refused`);
 
-    // recordDeployment pre-build input & pending-marker guards (zero forge execution!).
+    // recordDeployment pre-build input, pending-marker, and checkCleanSource(root) guards (H6, zero forge execution!).
     const outDir = join(base, 'out');
     await mkdir(outDir, { recursive: true });
     await writeFile(join(outDir, PENDING_FILE), JSON.stringify({ tx: f.txHash, deploymentId: 'escrow-sepolia-v1' }));
@@ -1244,6 +1369,33 @@ test('PBT: sepolia/record-deployment.mjs endpoint check, inspectDeployment RLP/r
     ]) {
       await assert.rejects(() => recordDeployment(opts), err => err instanceof RecordError && err.code === expectedCode, `${tag} preBuild=${label}: throws ${expectedCode}`);
     }
+
+    // H6: recordDeployment enforces checkCleanSource(root) before inspectToolchain(env)!
+    const dirtyRepo = join(base, 'dirty-rec-repo');
+    await mkdir(join(dirtyRepo, 'contracts/evm'), { recursive: true });
+    gitRun(dirtyRepo, ['init', '-b', 'main']);
+    await writeFile(join(dirtyRepo, 'contracts/evm/Basic.sol'), '// clean\n');
+    gitRun(dirtyRepo, ['add', '-A']);
+    gitRun(dirtyRepo, ['commit', '-m', 'init']);
+    await writeFile(join(dirtyRepo, 'contracts/evm/dirty.sol'), '// dirty\n');
+    await assert.rejects(
+      () => recordDeployment({
+        publicEndpoint: 'https://rpc.sepolia.example/',
+        deploymentId: 'escrow-sepolia-v1',
+        txHash: f.txHash,
+        rpcUrl: privRpc,
+        outDir,
+        root: dirtyRepo,
+      }),
+      err => err instanceof KitError && err.code === 'DIRTY_SOURCE',
+      `${tag}: recordDeployment enforces checkCleanSource(root) pre-toolchain`,
+    );
+
+    // M5b: record-deployment.mjs CLI repeated option exits 1 with OPTION_REPEATED!
+    const cliRec = resolve(ROOT, 'scripts/sepolia/record-deployment.mjs');
+    const cRepRec = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliRec, '--tx', '0x1', '--tx', '0x2'], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(cRepRec.status, 1, `${tag}: record-deployment CLI exits 1 on repeated option`);
+    assert.deepEqual(JSON.parse(cRepRec.stderr), { ok: false, code: 'OPTION_REPEATED' }, `${tag}: record-deployment CLI outputs OPTION_REPEATED`);
   });
 });
 
@@ -1364,9 +1516,15 @@ test('PBT: sepolia/trade.mjs locks, state paths, pre-send guards, offline negoti
     // Helper for deterministic mocked JSON-RPC server over globalThis.fetch!
     const tradeIdOfSel = `0x${selectorOf(FUNCTION_SIGNATURES.tradeIdOf)}`;
     const getTradeSel = `0x${selectorOf(FUNCTION_SIGNATURES.getTrade)}`;
+    const fundNativeSel = `0x${selectorOf(FUNCTION_SIGNATURES.fundNative)}`;
     const releaseSel = `0x${selectorOf(FUNCTION_SIGNATURES.release)}`;
     const refundSel = `0x${selectorOf(FUNCTION_SIGNATURES.refund)}`;
     const invalidStateRevert = `0x${selectorOf(ERROR_SIGNATURES.InvalidState)}${'0'.repeat(128)}`;
+    const incorrectDepositRevert = `0x${selectorOf(ERROR_SIGNATURES.IncorrectDeposit)}${'0'.repeat(128)}`;
+    const tradeIdUsedRevert = `0x${selectorOf(ERROR_SIGNATURES.TradeIdUsed)}${'0'.repeat(64)}`;
+    const sellerNonceUsedRevert = `0x${selectorOf(ERROR_SIGNATURES.SellerNonceUsed)}${'0'.repeat(128)}`;
+    const deadlineNotReachedRevert = `0x${selectorOf(ERROR_SIGNATURES.DeadlineNotReached)}${'0'.repeat(64)}`;
+    const deadlinePassedRevert = `0x${selectorOf(ERROR_SIGNATURES.DeadlinePassed)}${'0'.repeat(64)}`;
     const baseEnv = {
       SEPOLIA_RPC_URL: 'http://127.0.0.1:8545',
       SEPOLIA_SELLER_PRIVATE_KEY: `0x${sellerKeyHex}`,
@@ -1385,30 +1543,58 @@ test('PBT: sepolia/trade.mjs locks, state paths, pre-send guards, offline negoti
       receipts = new Map(),
       balances = new Map(),
       blockTxs = new Map(),
+      blockHashesByNum = new Map(),
+      reorgRecheckHash = null,
+      logChunkCalls = [],
+      customEthCall = null,
     } = {}) => {
-      const ctx = { blockNum, blockTime, blockHash, finalizedNum, tradesById, receipts, balances, blockTxs };
+      const ctx = {
+        blockNum,
+        blockTime,
+        blockHash,
+        finalizedNum,
+        tradesById,
+        receipts,
+        balances,
+        blockTxs,
+        blockHashesByNum,
+        reorgRecheckHash,
+        logChunkCalls,
+      };
       const fetchFn = makeJsonRpcFetch(req => {
         const m = req.method;
         const p = req.params ?? [];
         if (m === 'eth_chainId') return chainIdHex;
         if (m === 'eth_getCode') return codeHex;
+        if (m === 'eth_estimateGas') return '0x5208';
         if (m === 'eth_getBlockByNumber') {
           if (p[0] === '0x0') return { number: '0x0', hash: genesisHash, timestamp: '0x0' };
           if (p[0] === 'finalized') return { number: `0x${ctx.finalizedNum.toString(16)}`, hash: `0x${'dd'.repeat(32)}`, timestamp: `0x${ctx.blockTime.toString(16)}` };
-          const num = p[0] === 'latest' ? ctx.blockNum : BigInt(p[0]);
+          const isLatest = p[0] === 'latest';
+          const num = isLatest ? ctx.blockNum : BigInt(p[0]);
           const txs = ctx.blockTxs.get(num.toString()) ?? [];
-          return { number: `0x${num.toString(16)}`, hash: ctx.blockHash, timestamp: `0x${ctx.blockTime.toString(16)}`, transactions: txs };
+          let hash = ctx.blockHashesByNum.get(num.toString()) ?? ctx.blockHash;
+          if (!isLatest && ctx.reorgRecheckHash && num === ctx.blockNum) hash = ctx.reorgRecheckHash;
+          return { number: `0x${num.toString(16)}`, hash, timestamp: `0x${ctx.blockTime.toString(16)}`, transactions: txs };
         }
         if (m === 'eth_getLogs') {
           const tid = p[0]?.topics?.[1]?.slice(2);
-          return ctx.tradesById.get(tid)?.logs ?? [];
+          const fromB = BigInt(p[0].fromBlock);
+          const toB = BigInt(p[0].toBlock);
+          ctx.logChunkCalls.push({ tid, fromB, toB });
+          const logs = ctx.tradesById.get(tid)?.logs ?? [];
+          return logs.filter(l => {
+            const bn = BigInt(l.blockNumber);
+            return bn >= fromB && bn <= toB;
+          });
         }
         if (m === 'eth_call') {
-          const data = p[0]?.data ?? '';
-          if (data.startsWith(tradeIdOfSel)) {
-            // Dynamically return the exact tradeId by decoding nothing — use hook populated via pre-negotiation or echo computed tradeId from state!
-            return ctx.nextTradeId ? `0x${ctx.nextTradeId}` : `0x${'0'.repeat(64)}`;
+          if (customEthCall) {
+            const override = customEthCall(p, ctx);
+            if (override !== undefined) return override;
           }
+          const data = p[0]?.data ?? '';
+          if (data.startsWith(tradeIdOfSel)) return `0x${'0'.repeat(64)}`;
           if (data.startsWith(getTradeSel)) {
             const tid = data.slice(10, 74);
             const entry = ctx.tradesById.get(tid);
@@ -1517,7 +1703,28 @@ test('PBT: sepolia/trade.mjs locks, state paths, pre-send guards, offline negoti
     assert.deepEqual(expResult.state.trades.map(t => t.status), ['expired-unfunded', 'expired-unfunded'], `${tag}: both negotiated trades expire cleanly when chain clock passes acceptBefore`);
     assert.equal(expResult.state.registryTrust.verified, true, `${tag}: signed registry trust verified`);
 
-    // 2c. Resume tamper refusal matrix (`STATE_MISMATCH`) + attempt-history guard (`BROADCAST_RECONCILIATION_REQUIRED`)!
+    // L2: requireSignedRegistry: false works against an unsigned draft workspace and records verified=false!
+    const unsignedRoot = join(base, 'unsigned-repo');
+    await seedSepoliaWorkspace(unsignedRoot, { registryObj: regV1, records: [rec1] });
+    const unsignedMock = makeTradeMock({ blockNum: 120n, blockTime: FIXED_NOW + 100 });
+    const unsignedRes = await withMockFetch(makeDynamicFetch(unsignedMock), () =>
+      runTrades({
+        env: baseEnv,
+        root: unsignedRoot,
+        run: 'unsigned-run',
+        statePath: join(base, 'unsigned-run.json'),
+        deploymentId: depId,
+        requireSignedRegistry: false,
+        nowSeconds: tradeClock,
+        beforeFund: async () => {
+          unsignedMock.ctx.blockNum += 1n;
+          unsignedMock.ctx.blockTime += 1000;
+        },
+      }),
+    );
+    assert.equal(unsignedRes.state.registryTrust.verified, false, `${tag}: requireSignedRegistry=false marks registryTrust.verified=false`);
+
+    // 2c. Resume tamper refusal matrix (`STATE_MISMATCH`, C2) + attempt-history guard (`BROADCAST_RECONCILIATION_REQUIRED`, C4a)!
     const savedExpState = JSON.parse(await readFile(expStatePath, 'utf8'));
     for (const [label, mutator] of [
       ['wrong-escrow', s => { s.escrow = ZERO_ADDR; }],
@@ -1525,6 +1732,12 @@ test('PBT: sepolia/trade.mjs locks, state paths, pre-send guards, offline negoti
       ['wrong-amountWei', s => { s.amountWei = '999'; }],
       ['duplicate-trade-label', s => { s.trades[1].label = 'release'; }],
       ['tampered-buyer-sig', s => { s.trades[0].acceptance.buyer = '00'.repeat(65); }],
+      ['tampered-seller-sig', s => { s.trades[0].acceptance.seller = '00'.repeat(65); }],
+      ['tampered-terms-seller', s => { s.trades[0].terms.seller = ZERO_ADDR; }],
+      ['tampered-terms-buyer', s => { s.trades[0].terms.buyer = ZERO_ADDR; }],
+      ['tampered-terms-deploymentId', s => { s.trades[0].terms.deploymentId = 'escrow-sepolia-v2'; }],
+      ['tampered-tradeId', s => { s.trades[0].tradeId = 'ff'.repeat(32); }],
+      ['tampered-privateAgreement', s => { s.trades[0].privateAgreement.fiatMinorUnits = '999'; }],
     ]) {
       const tampered = structuredClone(savedExpState);
       mutator(tampered);
@@ -1539,35 +1752,78 @@ test('PBT: sepolia/trade.mjs locks, state paths, pre-send guards, offline negoti
       });
     }
 
-    // Absent trade with recorded attempt OR unaccounted legacy lastError -> BROADCAST_RECONCILIATION_REQUIRED!
-    const reconPath = join(base, 'recon-run.json');
-    const reconState = structuredClone(savedExpState);
-    reconState.trades[0].status = 'negotiated';
-    reconState.trades[0].attempts = { fund: { requestedAt: '2027-01-01T00:00:00Z', tx: null } };
-    await writeFile(reconPath, JSON.stringify(reconState));
-    await withMockFetch(makeDynamicFetch(expMock), async () => {
+    // Absent trade with recorded attempt, unknown attempt kind, array attempts, non-array failedSends, or unaccounted legacy lastError -> BROADCAST_RECONCILIATION_REQUIRED!
+    for (const [label, mutate] of [
+      ['prior-fund-attempt', t => { t.attempts = { fund: { requestedAt: '2027-01-01T00:00:00Z', tx: null } }; }],
+      ['unknown-attempt-kind', t => { t.attempts = { bogus: {} }; }],
+      ['array-attempts', t => { t.attempts = []; }],
+      ['non-array-failedSends', t => { t.attempts = {}; t.failedSends = 'bad'; }],
+      ['legacy-broadcast-uncertain', t => { delete t.attempts; t.lastError = { code: 'BROADCAST_UNCERTAIN', at: '2027-01-01T00:00:00Z' }; }],
+    ]) {
+      const rPath = join(base, `recon-${label}.json`);
+      const rState = structuredClone(savedExpState);
+      rState.trades[0].status = 'negotiated';
+      mutate(rState.trades[0]);
+      await writeFile(rPath, JSON.stringify(rState));
+      await withMockFetch(makeDynamicFetch(expMock), async () => {
+        await assert.rejects(
+          () => runTrades({ env: baseEnv, root, run: 'exp-run', statePath: rPath, deploymentId: depId, nowSeconds: tradeClock, pinnedKeyId: k1.keyId }),
+          err => err instanceof TradeError && err.code === 'BROADCAST_RECONCILIATION_REQUIRED',
+          `${tag} recon=${label}: refuses with BROADCAST_RECONCILIATION_REQUIRED`,
+        );
+      });
+    }
+
+    // C3a: observe reorg guard (rechecked block hash drifts) -> OBSERVATION_REJECTED!
+    const reorgObsPath = join(base, 'reorg-obs.json');
+    const reorgObsState = structuredClone(savedExpState);
+    reorgObsState.trades[0].status = 'negotiated';
+    await writeFile(reorgObsPath, JSON.stringify(reorgObsState));
+    const reorgObsMock = makeTradeMock({ blockNum: 120n, blockTime: FIXED_NOW + 100, reorgRecheckHash: `0x${'fe'.repeat(32)}` });
+    await withMockFetch(makeDynamicFetch(reorgObsMock), async () => {
       await assert.rejects(
-        () => runTrades({ env: baseEnv, root, run: 'exp-run', statePath: reconPath, deploymentId: depId, nowSeconds: tradeClock, pinnedKeyId: k1.keyId }),
-        err => err instanceof TradeError && err.code === 'BROADCAST_RECONCILIATION_REQUIRED',
-        `${tag}: absent trade with prior fund attempt refuses with BROADCAST_RECONCILIATION_REQUIRED`,
+        () => runTrades({ env: baseEnv, root, run: 'exp-run', statePath: reorgObsPath, deploymentId: depId, nowSeconds: tradeClock, pinnedKeyId: k1.keyId }),
+        err => err instanceof TradeError && err.code === 'OBSERVATION_REJECTED',
+        `${tag}: observe reorg header drift throws OBSERVATION_REJECTED`,
       );
     });
 
-    const legacyReconPath = join(base, 'legacy-recon.json');
-    const legacyState = structuredClone(savedExpState);
-    legacyState.trades[0].status = 'negotiated';
-    delete legacyState.trades[0].attempts;
-    legacyState.trades[0].lastError = { code: 'BROADCAST_UNCERTAIN', at: '2027-01-01T00:00:00Z' };
-    await writeFile(legacyReconPath, JSON.stringify(legacyState));
-    await withMockFetch(makeDynamicFetch(expMock), async () => {
+    // L2a: fund 1-wei-short IncorrectDeposit control + sendRecorded TOOLCHAIN_MISSING rollback!
+    const fundRollbackPath = join(base, 'fund-rollback.json');
+    const fundRollbackState = structuredClone(savedExpState);
+    fundRollbackState.trades[0].status = 'negotiated';
+    fundRollbackState.trades[0].attempts = {};
+    fundRollbackState.trades[0].checks = [];
+    await writeFile(fundRollbackPath, JSON.stringify(fundRollbackState));
+    const amountBig = BigInt(savedExpState.trades[0].terms.amountBaseUnits);
+    const shortValHex = `0x${(amountBig - 1n).toString(16)}`;
+    const fundRollbackMock = makeTradeMock({
+      blockNum: 120n,
+      blockTime: FIXED_NOW + 100,
+      customEthCall: p => {
+        const data = p[0]?.data ?? '';
+        if (data.startsWith(fundNativeSel)) {
+          if (p[0]?.value === shortValHex) return { error: { code: 3, message: 'reverted', data: incorrectDepositRevert } };
+          return '0x';
+        }
+        return undefined;
+      },
+    });
+    const noForgeDir = join(base, 'no-forge');
+    await mkdir(noForgeDir, { recursive: true });
+    await withMockFetch(makeDynamicFetch(fundRollbackMock), async () => {
       await assert.rejects(
-        () => runTrades({ env: baseEnv, root, run: 'exp-run', statePath: legacyReconPath, deploymentId: depId, nowSeconds: tradeClock, pinnedKeyId: k1.keyId }),
-        err => err instanceof TradeError && err.code === 'BROADCAST_RECONCILIATION_REQUIRED',
-        `${tag}: legacy unaccounted BROADCAST_UNCERTAIN refuses with BROADCAST_RECONCILIATION_REQUIRED`,
+        () => runTrades({ env: { ...baseEnv, PATH: noForgeDir }, root, run: 'exp-run', statePath: fundRollbackPath, deploymentId: depId, nowSeconds: tradeClock, pinnedKeyId: k1.keyId }),
+        err => err instanceof KitError && err.code === 'TOOLCHAIN_MISSING',
+        `${tag}: fund pre-broadcast TOOLCHAIN_MISSING propagates KitError`,
       );
     });
+    const afterFundRollback = JSON.parse(await readFile(fundRollbackPath, 'utf8'));
+    assert.equal(afterFundRollback.trades[0].attempts.fund, undefined, `${tag}: TOOLCHAIN_MISSING rolls back attempts.fund`);
+    assert.equal(afterFundRollback.trades[0].fund, undefined, `${tag}: TOOLCHAIN_MISSING rolls back trade.fund`);
+    assert.equal(afterFundRollback.trades[0].checks.some(c => c.includes('amount control (one wei short): reverts IncorrectDeposit')), true, `${tag}: 1-wei-short IncorrectDeposit control recorded`);
 
-    // 2d. Terminal chain reconciliation: release trade -> 'released' (exact buyer balance rise), refund trade -> 'refunded' (inconclusive due to other tx in block), allFinalized: true!
+    // 2d. Terminal chain reconciliation: release trade -> 'released' (exact buyer balance rise + live replay probes + logChunk=2 paging), refund trade -> 'refunded' (inconclusive due to other tx), allFinalized: true!
     const settledState = structuredClone(savedExpState);
     settledState.trades[0].status = 'negotiated';
     settledState.trades[1].status = 'negotiated';
@@ -1577,84 +1833,273 @@ test('PBT: sepolia/trade.mjs locks, state paths, pre-send guards, offline negoti
     const setRelTx = `0x${randHex(rng, 32)}`;
     const fundRefTx = `0x${randHex(rng, 32)}`;
     const setRefTx = `0x${randHex(rng, 32)}`;
-    const amountBig = BigInt(relTrade.terms.amountBaseUnits);
     const blkHash = `0x${'ab'.repeat(32)}`;
-    const settledMock = makeTradeMock({ blockNum: 125n, blockTime: FIXED_NOW + 120, blockHash: blkHash, finalizedNum: 130n });
-    // Release trade logs (Funded at block 121, Released at block 122)
-    settledMock.ctx.tradesById.set(relTrade.tradeId, {
-      getTradeReturn: encodeGetTradeReturn({ seller: sellerAddr, deadline: BigInt(relTrade.terms.escrowExpirySeconds), stateIndex: 2, buyer: buyerAddr, token: ZERO_ADDR, amount: amountBig }),
-      logs: [
-        {
-          address: escrowAddr,
-          topics: [`0x${topicOf(EVENT_SIGNATURES.Funded)}`, `0x${relTrade.tradeId}`, padAddrWord(sellerAddr), padAddrWord(buyerAddr)],
-          data: `0x${[ZERO_ADDR, amountBig, BigInt(relTrade.terms.escrowExpirySeconds)].map(wordHex).join('')}`,
-          transactionHash: fundRelTx,
-          blockNumber: '0x79',
-          blockHash: blkHash,
-        },
-        {
-          address: escrowAddr,
-          topics: [`0x${topicOf(EVENT_SIGNATURES.Released)}`, `0x${relTrade.tradeId}`, padAddrWord(buyerAddr)],
-          data: `0x${[ZERO_ADDR, amountBig].map(wordHex).join('')}`,
-          transactionHash: setRelTx,
-          blockNumber: '0x7a',
-          blockHash: blkHash,
-        },
-      ],
-    });
-    // Refund trade logs (Funded at block 123, Refunded at block 124)
-    settledMock.ctx.tradesById.set(refTrade.tradeId, {
-      getTradeReturn: encodeGetTradeReturn({ seller: sellerAddr, deadline: BigInt(refTrade.terms.escrowExpirySeconds), stateIndex: 3, buyer: buyerAddr, token: ZERO_ADDR, amount: amountBig }),
-      logs: [
-        {
-          address: escrowAddr,
-          topics: [`0x${topicOf(EVENT_SIGNATURES.Funded)}`, `0x${refTrade.tradeId}`, padAddrWord(sellerAddr), padAddrWord(buyerAddr)],
-          data: `0x${[ZERO_ADDR, amountBig, BigInt(refTrade.terms.escrowExpirySeconds)].map(wordHex).join('')}`,
-          transactionHash: fundRefTx,
-          blockNumber: '0x7b',
-          blockHash: blkHash,
-        },
-        {
-          address: escrowAddr,
-          topics: [`0x${topicOf(EVENT_SIGNATURES.Refunded)}`, `0x${refTrade.tradeId}`, padAddrWord(sellerAddr), padAddrWord(sellerAddr)],
-          data: `0x${[ZERO_ADDR, amountBig].map(wordHex).join('')}`,
-          transactionHash: setRefTx,
-          blockNumber: '0x7c',
-          blockHash: blkHash,
-        },
-      ],
-    });
-    for (const [h, bn] of [[fundRelTx, '0x79'], [setRelTx, '0x7a'], [fundRefTx, '0x7b'], [setRefTx, '0x7c']]) {
-      settledMock.ctx.receipts.set(h, { status: '0x1', from: sellerAddr, gasUsed: '0x5208', effectiveGasPrice: '0x1', blockNumber: bn, blockHash: blkHash });
-    }
-    // Release block 122: buyer balance rises by exact principal!
-    settledMock.ctx.balances.set(`${buyerAddr}@121`, 10n);
-    settledMock.ctx.balances.set(`${buyerAddr}@122`, 10n + amountBig);
-    // Refund block 124: another tx touches seller -> balance check reports inconclusive cleanly!
-    settledMock.ctx.balances.set(`${sellerAddr}@123`, 50n);
-    settledMock.ctx.balances.set(`${sellerAddr}@124`, 50n);
-    settledMock.ctx.blockTxs.set('124', [{ hash: `0x${'ff'.repeat(32)}`, from: sellerAddr, to: buyerAddr }]);
 
+    const makeFundedLog = (trade, tx, bn, overrides = {}) => ({
+      address: escrowAddr,
+      topics: [
+        `0x${topicOf(EVENT_SIGNATURES.Funded)}`,
+        `0x${trade.tradeId}`,
+        padAddrWord(overrides.seller ?? sellerAddr),
+        padAddrWord(overrides.buyer ?? buyerAddr),
+      ],
+      data: `0x${[overrides.token ?? ZERO_ADDR, overrides.amount ?? amountBig, BigInt(overrides.deadline ?? trade.terms.escrowExpirySeconds)].map(wordHex).join('')}`,
+      transactionHash: tx,
+      blockNumber: bn,
+      blockHash: blkHash,
+    });
+    const makeReleasedLog = (trade, tx, bn, overrides = {}) => ({
+      address: escrowAddr,
+      topics: [`0x${topicOf(EVENT_SIGNATURES.Released)}`, `0x${trade.tradeId}`, padAddrWord(overrides.buyer ?? buyerAddr)],
+      data: `0x${[overrides.token ?? ZERO_ADDR, overrides.amount ?? amountBig].map(wordHex).join('')}`,
+      transactionHash: tx,
+      blockNumber: bn,
+      blockHash: blkHash,
+    });
+    const makeRefundedLog = (trade, tx, bn, overrides = {}) => ({
+      address: escrowAddr,
+      topics: [`0x${topicOf(EVENT_SIGNATURES.Refunded)}`, `0x${trade.tradeId}`, padAddrWord(overrides.seller ?? sellerAddr), padAddrWord(sellerAddr)],
+      data: `0x${[overrides.token ?? ZERO_ADDR, overrides.amount ?? amountBig].map(wordHex).join('')}`,
+      transactionHash: tx,
+      blockNumber: bn,
+      blockHash: blkHash,
+    });
+
+    const buildSettledMock = (opts = {}) => {
+      const { customEthCall: extraEthCall, ...restOpts } = opts;
+      const m = makeTradeMock({
+        blockNum: 125n,
+        blockTime: FIXED_NOW + 120,
+        blockHash: blkHash,
+        finalizedNum: 130n,
+        ...restOpts,
+        customEthCall: p => {
+          const data = p[0]?.data ?? '';
+          if (p[1] !== 'latest' && data.startsWith(fundNativeSel)) {
+            const callTid = decodeTradeIdFromCalldata(data);
+            if (callTid === relTrade.tradeId || callTid === refTrade.tradeId) {
+              return { error: { code: 3, message: 'reverted', data: tradeIdUsedRevert } };
+            }
+            return { error: { code: 3, message: 'reverted', data: sellerNonceUsedRevert } };
+          }
+          return extraEthCall?.(p);
+        },
+      });
+      m.ctx.tradesById.set(relTrade.tradeId, {
+        getTradeReturn: encodeGetTradeReturn({ seller: sellerAddr, deadline: BigInt(relTrade.terms.escrowExpirySeconds), stateIndex: 2, buyer: buyerAddr, token: ZERO_ADDR, amount: amountBig }),
+        logs: [makeFundedLog(relTrade, fundRelTx, '0x79'), makeReleasedLog(relTrade, setRelTx, '0x7a')],
+      });
+      m.ctx.tradesById.set(refTrade.tradeId, {
+        getTradeReturn: encodeGetTradeReturn({ seller: sellerAddr, deadline: BigInt(refTrade.terms.escrowExpirySeconds), stateIndex: 3, buyer: buyerAddr, token: ZERO_ADDR, amount: amountBig }),
+        logs: [makeFundedLog(refTrade, fundRefTx, '0x7b'), makeRefundedLog(refTrade, setRefTx, '0x7c')],
+      });
+      for (const [h, bn] of [[fundRelTx, '0x79'], [setRelTx, '0x7a'], [fundRefTx, '0x7b'], [setRefTx, '0x7c']]) {
+        m.ctx.receipts.set(h, { status: '0x1', from: sellerAddr, gasUsed: '0x5208', effectiveGasPrice: '0x1', blockNumber: bn, blockHash: blkHash });
+      }
+      m.ctx.balances.set(`${buyerAddr}@121`, 10n);
+      m.ctx.balances.set(`${buyerAddr}@122`, 10n + amountBig);
+      m.ctx.balances.set(`${sellerAddr}@123`, 50n);
+      m.ctx.balances.set(`${sellerAddr}@124`, 50n);
+      m.ctx.blockTxs.set('124', [{ hash: `0x${'ff'.repeat(32)}`, from: sellerAddr, to: buyerAddr }]);
+      return m;
+    };
+
+    const settledMock = buildSettledMock();
     const settledPath = join(base, 'settled-run.json');
     await writeFile(settledPath, JSON.stringify(settledState));
-    // Replay checks at funding blocks expect TradeIdUsed / SellerNonceUsed; return RPC_ERROR_-32000 so replay records non-archive RPC note cleanly!
-    const settledFetch = makeJsonRpcFetch(req => {
-      if (req.method === 'eth_call' && req.params?.[1] !== 'latest' && (req.params?.[0]?.data ?? '').startsWith(`0x${selectorOf(FUNCTION_SIGNATURES.fundNative)}`)) {
-        return { error: { code: -32000, message: 'missing trie node' } };
-      }
-      return settledMock.fetchFn(null, { body: JSON.stringify(req) }).then(r => ({ __rawResponse: r }));
-    });
-    const settledRes = await withMockFetch(settledFetch, () =>
-      runTrades({ env: baseEnv, root, run: 'exp-run', statePath: settledPath, deploymentId: depId, nowSeconds: () => FIXED_NOW + 120, pinnedKeyId: k1.keyId }),
+    const settledRes = await withMockFetch(makeDynamicFetch(settledMock), () =>
+      runTrades({ env: baseEnv, root, run: 'exp-run', statePath: settledPath, deploymentId: depId, logChunk: 2, nowSeconds: () => FIXED_NOW + 120, pinnedKeyId: k1.keyId }),
     );
     assert.deepEqual(settledRes.state.trades.map(t => t.status), ['released', 'refunded'], `${tag}: both trades reconcile to released & refunded`);
     assert.equal(settledRes.state.finality.allFinalized, true, `${tag}: allFinalized true when receipts <= finalized block`);
     assert.equal(settledRes.state.trades[0].checks.some(c => c.includes('buyer balance rose by exactly the principal')), true, `${tag}: exact buyer balance rise verified`);
+    assert.equal(settledRes.state.trades[0].checks.some(c => c.includes('replay: funding the same terms again: reverts TradeIdUsed')), true, `${tag}: live TradeIdUsed replay revert probe verified`);
+    assert.equal(settledRes.state.trades[0].checks.some(c => c.includes('replay: new terms reusing the seller nonce: reverts SellerNonceUsed')), true, `${tag}: live SellerNonceUsed replay revert probe verified`);
     assert.equal(settledRes.state.trades[1].checks.some(c => c.includes('balance check inconclusive')), true, `${tag}: concurrent tx in refund block recorded as inconclusive`);
+    assert.equal(settledMock.ctx.logChunkCalls.length > 4, true, `${tag}: logChunk=2 pages eth_getLogs across multiple ranges`);
 
-    // CLI repeated option check!
+    // C4c: finality height comparison (`block <= finalized`) AND non-canonical receipt blockHash both yield allFinalized=false!
+    const unfinMock = buildSettledMock({ finalizedNum: 123n });
+    const unfinPath = join(base, 'unfin-run.json');
+    await writeFile(unfinPath, JSON.stringify(settledState));
+    const unfinRes = await withMockFetch(makeDynamicFetch(unfinMock), () =>
+      runTrades({ env: baseEnv, root, run: 'exp-run', statePath: unfinPath, deploymentId: depId, nowSeconds: () => FIXED_NOW + 120, pinnedKeyId: k1.keyId }),
+    );
+    assert.equal(unfinRes.state.finality.allFinalized, false, `${tag}: allFinalized false when finalizedNum < settlement receipt block`);
+
+    const nonCanonMock = buildSettledMock({ finalizedNum: 130n, blockHashesByNum: new Map([['122', `0x${'ef'.repeat(32)}`]]) });
+    const nonCanonPath = join(base, 'noncanon-run.json');
+    await writeFile(nonCanonPath, JSON.stringify(settledState));
+    const nonCanonRes = await withMockFetch(makeDynamicFetch(nonCanonMock), () =>
+      runTrades({ env: baseEnv, root, run: 'exp-run', statePath: nonCanonPath, deploymentId: depId, nowSeconds: () => FIXED_NOW + 120, pinnedKeyId: k1.keyId }),
+    );
+    assert.equal(nonCanonRes.state.finality.allFinalized, false, `${tag}: allFinalized false when receipt blockHash differs from canonical header`);
+
+    // C3b / C3c / C3d / C3f: verifyFunded, balanceCheck, verifySettled & unexpected-settlement refusal matrix!
+    for (const [label, mutateMock, expectedCode] of [
+      ['escrow-terms-mismatch', m => {
+        m.ctx.tradesById.get(relTrade.tradeId).getTradeReturn = encodeGetTradeReturn({ seller: sellerAddr, deadline: BigInt(relTrade.terms.escrowExpirySeconds), stateIndex: 2, buyer: buyerAddr, token: ZERO_ADDR, amount: amountBig + 1n });
+      }, 'ESCROW_TERMS_MISMATCH'],
+      ['funded-event-mismatch', m => {
+        m.ctx.tradesById.get(relTrade.tradeId).logs[0] = makeFundedLog(relTrade, fundRelTx, '0x79', { amount: amountBig + 1n });
+      }, 'FUNDED_EVENT_MISMATCH'],
+      ['buyer-not-paid-exactly', m => {
+        m.ctx.balances.set(`${buyerAddr}@122`, 10n + amountBig - 1n);
+      }, 'BUYER_NOT_PAID_EXACTLY'],
+      ['seller-not-refunded-exactly', m => {
+        m.ctx.blockTxs.delete('124');
+      }, 'SELLER_NOT_REFUNDED_EXACTLY'],
+      ['released-to-wrong-buyer', m => {
+        m.ctx.tradesById.get(relTrade.tradeId).logs[1] = makeReleasedLog(relTrade, setRelTx, '0x7a', { buyer: sellerAddr });
+      }, 'RELEASED_TO_WRONG_BUYER'],
+      ['refunded-to-wrong-seller', m => {
+        m.ctx.tradesById.get(refTrade.tradeId).logs[1] = makeRefundedLog(refTrade, setRefTx, '0x7c', { seller: buyerAddr });
+      }, 'REFUNDED_TO_WRONG_SELLER'],
+      ['payout-deferred-unexpectedly', m => {
+        m.ctx.tradesById.get(relTrade.tradeId).logs.push({
+          address: escrowAddr,
+          topics: [`0x${topicOf(EVENT_SIGNATURES.PayoutDeferred)}`, `0x${relTrade.tradeId}`, padAddrWord(buyerAddr)],
+          data: `0x${[ZERO_ADDR, amountBig].map(wordHex).join('')}`,
+          transactionHash: setRelTx,
+          blockNumber: '0x7a',
+          blockHash: blkHash,
+        });
+      }, 'PAYOUT_DEFERRED_UNEXPECTEDLY'],
+      ['settlement-receipt-missing', m => {
+        m.ctx.receipts.delete(setRelTx);
+      }, 'SETTLEMENT_RECEIPT_MISSING'],
+      ['refund-trade-released-unexpectedly', m => {
+        m.ctx.tradesById.set(refTrade.tradeId, {
+          getTradeReturn: encodeGetTradeReturn({ seller: sellerAddr, deadline: BigInt(refTrade.terms.escrowExpirySeconds), stateIndex: 2, buyer: buyerAddr, token: ZERO_ADDR, amount: amountBig }),
+          logs: [makeFundedLog(refTrade, fundRefTx, '0x7b'), makeReleasedLog(refTrade, setRefTx, '0x7c')],
+        });
+      }, 'UNEXPECTED_SETTLEMENT'],
+    ]) {
+      const badMock = buildSettledMock();
+      mutateMock(badMock);
+      const badPath = join(base, `settle-err-${label}.json`);
+      await writeFile(badPath, JSON.stringify(settledState));
+      await withMockFetch(makeDynamicFetch(badMock), async () => {
+        await assert.rejects(
+          () => runTrades({ env: baseEnv, root, run: 'exp-run', statePath: badPath, deploymentId: depId, nowSeconds: () => FIXED_NOW + 120, pinnedKeyId: k1.keyId }),
+          err => err instanceof TradeError && err.code === expectedCode,
+          `${tag} settleErr=${label}: throws ${expectedCode}`,
+        );
+      });
+    }
+
+    // C3e: Terminal-state re-observation when chain reorgs!
+    // (1) Recorded 'released' trade re-observed on chain as 'refunded' -> re-processed into 'refunded-after-release-deadline'!
+    const reorgTermState = structuredClone(settledRes.state);
+    reorgTermState.trades[0].checks = [];
+    const reorgTermPath = join(base, 'reorg-term-refunded.json');
+    await writeFile(reorgTermPath, JSON.stringify(reorgTermState));
+    const reorgTermMock = buildSettledMock();
+    reorgTermMock.ctx.tradesById.set(relTrade.tradeId, {
+      getTradeReturn: encodeGetTradeReturn({ seller: sellerAddr, deadline: BigInt(relTrade.terms.escrowExpirySeconds), stateIndex: 3, buyer: buyerAddr, token: ZERO_ADDR, amount: amountBig }),
+      logs: [makeFundedLog(relTrade, fundRelTx, '0x79'), makeRefundedLog(relTrade, setRelTx, '0x7a')],
+    });
+    const relFee = 0x5208n;
+    reorgTermMock.ctx.balances.set(`${sellerAddr}@121`, 100_000n);
+    reorgTermMock.ctx.balances.set(`${sellerAddr}@122`, 100_000n + amountBig - relFee);
+    const reorgTermRes = await withMockFetch(makeDynamicFetch(reorgTermMock), () =>
+      runTrades({ env: baseEnv, root, run: 'exp-run', statePath: reorgTermPath, deploymentId: depId, nowSeconds: () => FIXED_NOW + 120, pinnedKeyId: k1.keyId }),
+    );
+    assert.equal(reorgTermRes.state.trades[0].status, 'refunded-after-release-deadline', `${tag}: release trade refunded after deadline transitions to refunded-after-release-deadline`);
+    assert.equal(reorgTermRes.state.trades[0].checks.some(c => c.includes('re-observed refunded for a trade recorded as released')), true, `${tag}: terminal state re-observation recorded on reorg`);
+
+    // C4b: sendRecorded duplicate-send guard (`trade.mjs:308`) on funded release trade carrying prior attempts.release -> BROADCAST_RECONCILIATION_REQUIRED before sendAsSeller!
+    const dupSettleState = structuredClone(settledState);
+    dupSettleState.trades[0].attempts = { release: { requestedAt: '2027-01-01T00:00:00Z', tx: null } };
+    const dupSettlePath = join(base, 'dup-settle.json');
+    await writeFile(dupSettlePath, JSON.stringify(dupSettleState));
+    const dupSettleMock = buildSettledMock();
+    dupSettleMock.ctx.tradesById.set(relTrade.tradeId, {
+      getTradeReturn: encodeGetTradeReturn({ seller: sellerAddr, deadline: BigInt(relTrade.terms.escrowExpirySeconds), stateIndex: 1, buyer: buyerAddr, token: ZERO_ADDR, amount: amountBig }),
+      logs: [makeFundedLog(relTrade, fundRelTx, '0x79')],
+    });
+    await withMockFetch(makeDynamicFetch(dupSettleMock), async () => {
+      await assert.rejects(
+        () => runTrades({ env: baseEnv, root, run: 'exp-run', statePath: dupSettlePath, deploymentId: depId, nowSeconds: () => FIXED_NOW + 120, pinnedKeyId: k1.keyId }),
+        err => err instanceof TradeError && err.code === 'BROADCAST_RECONCILIATION_REQUIRED',
+        `${tag}: funded release trade with existing attempts.release refuses before sendAsSeller`,
+      );
+    });
+
+    // L2b: funded refund trade before deadline -> wait:false returns 'awaiting-deadline' (DeadlineNotReached); wait:true + advanceTime hits DeadlinePassed before TOOLCHAIN_MISSING!
+    const awaitDeadlineState = structuredClone(settledState);
+    awaitDeadlineState.trades[1].checks = [];
+    const awaitDeadlinePath = join(base, 'await-deadline.json');
+    await writeFile(awaitDeadlinePath, JSON.stringify(awaitDeadlineState));
+    const awaitDeadlineMock = buildSettledMock({
+      blockTime: FIXED_NOW + 120,
+      customEthCall: p => {
+        const data = p[0]?.data ?? '';
+        if (data.startsWith(refundSel) && data.slice(10, 74) === refTrade.tradeId) {
+          return { error: { code: 3, message: 'reverted', data: deadlineNotReachedRevert } };
+        }
+        return undefined;
+      },
+    });
+    awaitDeadlineMock.ctx.tradesById.set(refTrade.tradeId, {
+      getTradeReturn: encodeGetTradeReturn({ seller: sellerAddr, deadline: BigInt(refTrade.terms.escrowExpirySeconds), stateIndex: 1, buyer: buyerAddr, token: ZERO_ADDR, amount: amountBig }),
+      logs: [makeFundedLog(refTrade, fundRefTx, '0x7b')],
+    });
+    const awaitRes = await withMockFetch(makeDynamicFetch(awaitDeadlineMock), () =>
+      runTrades({ env: baseEnv, root, run: 'exp-run', statePath: awaitDeadlinePath, deploymentId: depId, wait: false, nowSeconds: () => FIXED_NOW + 120, pinnedKeyId: k1.keyId }),
+    );
+    assert.equal(awaitRes.state.trades[1].status, 'awaiting-deadline', `${tag}: funded refund trade before deadline with wait=false becomes awaiting-deadline`);
+    assert.equal(awaitRes.state.trades[1].checks.some(c => c.includes('expiry control (before deadline): refund: reverts DeadlineNotReached')), true, `${tag}: DeadlineNotReached expiry control recorded`);
+
+    const advDeadlinePath = join(base, 'advance-deadline.json');
+    const advDeadlineState = structuredClone(settledState);
+    advDeadlineState.trades[1].checks = [];
+    await writeFile(advDeadlinePath, JSON.stringify(advDeadlineState));
+    const advDeadlineMock = buildSettledMock({
+      blockTime: FIXED_NOW + 120,
+      customEthCall: p => {
+        const data = p[0]?.data ?? '';
+        if (data.slice(10, 74) !== refTrade.tradeId) return undefined;
+        if (data.startsWith(refundSel) && p[1] === 'latest') {
+          if (advDeadlineMock.ctx.blockTime < Number(refTrade.terms.escrowExpirySeconds)) {
+            return { error: { code: 3, message: 'reverted', data: deadlineNotReachedRevert } };
+          }
+          return '0x';
+        }
+        if (data.startsWith(releaseSel) && p[1] === 'latest' && advDeadlineMock.ctx.blockTime >= Number(refTrade.terms.escrowExpirySeconds)) {
+          return { error: { code: 3, message: 'reverted', data: deadlinePassedRevert } };
+        }
+        return undefined;
+      },
+    });
+    advDeadlineMock.ctx.tradesById.set(refTrade.tradeId, {
+      getTradeReturn: encodeGetTradeReturn({ seller: sellerAddr, deadline: BigInt(refTrade.terms.escrowExpirySeconds), stateIndex: 1, buyer: buyerAddr, token: ZERO_ADDR, amount: amountBig }),
+      logs: [makeFundedLog(refTrade, fundRefTx, '0x7b')],
+    });
+    await withMockFetch(makeDynamicFetch(advDeadlineMock), async () => {
+      await assert.rejects(
+        () => runTrades({
+          env: { ...baseEnv, PATH: noForgeDir },
+          root,
+          run: 'exp-run',
+          statePath: advDeadlinePath,
+          deploymentId: depId,
+          wait: true,
+          maxWaitSeconds: 20_000,
+          advanceTime: async seconds => { advDeadlineMock.ctx.blockTime += seconds; },
+          nowSeconds: () => FIXED_NOW + 120,
+          pinnedKeyId: k1.keyId,
+        }),
+        err => err instanceof KitError && err.code === 'TOOLCHAIN_MISSING',
+        `${tag}: advanceTime crosses deadline, checks DeadlinePassed, and rolls back TOOLCHAIN_MISSING`,
+      );
+    });
+    const afterAdv = JSON.parse(await readFile(advDeadlinePath, 'utf8'));
+    assert.equal(afterAdv.trades[1].checks.some(c => c.includes('expiry control (after deadline): release: reverts DeadlinePassed')), true, `${tag}: DeadlinePassed post-deadline control recorded`);
+
+    // CLI repeated option check (M1: 30s timeout)!
     const cliTrade = resolve(ROOT, 'scripts/sepolia/trade.mjs');
-    const cRep = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliTrade, '--run', 'a', '--run', 'b'], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
+    const cRep = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliTrade, '--run', 'a', '--run', 'b'], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
     assert.equal(cRep.status, 1, `${tag}: trade CLI exits 1 on repeated option`);
     assert.equal(JSON.parse(cRep.stderr).code, 'OPTION_REPEATED', `${tag}: trade CLI reports OPTION_REPEATED`);
   });
@@ -1911,6 +2356,55 @@ test('PBT: recovery/evm-recovery.mjs profile validation, inspectEvmRecovery inte
       `${tag} prepareMut=${label}: throws ${expectedCode}`,
     );
   }
+
+  // M6: mid-read AbortController cancellation AND post-readRecovery signal?.aborted guard (`evm-recovery.mjs:154`)!
+  const midAbort = new AbortController();
+  const baseMidRpc = makeRecoveryRpc({ stateIndex: 1, latestTs: 1500n, deadline: 2000n });
+  await assert.rejects(
+    () => prepareEvmRecovery({
+      profile: validProfile,
+      binding,
+      endpointId: 'ep-loop',
+      action: 'release',
+      from: seller,
+      signal: midAbort.signal,
+      request: async call => {
+        if (call.method === 'eth_call') midAbort.abort();
+        return baseMidRpc(call);
+      },
+    }),
+    err => recoveryErrorCode(err) === 'CANCELLED',
+    `${tag}: mid-read AbortController throws CANCELLED`,
+  );
+
+  // Uniquely exercise post-readRecovery `if (signal?.aborted)` (`evm-recovery.mjs:154`):
+  // readRecovery receives no signal while prepareEvmRecovery holds postAbort.signal, which aborts on the final RPC return.
+  const postAbort = new AbortController();
+  const basePostRpc = makeRecoveryRpc({ stateIndex: 1, latestTs: 1500n, deadline: 2000n });
+  let postLatestChecks = 0;
+  let signalReads = 0;
+  const postAbortOpts = {
+    profile: validProfile,
+    binding,
+    endpointId: 'ep-loop',
+    action: 'release',
+    from: seller,
+    get signal() {
+      return ++signalReads === 1 ? postAbort.signal : undefined;
+    },
+    request: async call => {
+      const res = await basePostRpc(call);
+      if (call.method === 'eth_getBlockByNumber' && call.params?.[0] === '0x11' && ++postLatestChecks === 2) {
+        postAbort.abort();
+      }
+      return res;
+    },
+  };
+  await assert.rejects(
+    () => prepareEvmRecovery(postAbortOpts),
+    err => recoveryErrorCode(err) === 'CANCELLED',
+    `${tag}: post-readRecovery signal.aborted throws CANCELLED`,
+  );
 });
 
 // ============================================================================
@@ -1926,6 +2420,7 @@ test('PBT: recovery/evm-cli.mjs sidecar integrity, strict parseArgs, --reference
     const seller = `0x${randHex(rng, 20)}`;
     const buyer = `0x${randHex(rng, 20)}`;
     const tradeId = randHex(rng, 32);
+    const tradeId2 = randHex(rng, 32);
     const runtimeHex = '0x60806040';
     const runtimeKeccak = keccakHex(hexToBytes(runtimeHex));
     const genesisHash = `0x${randHex(rng, 32)}`;
@@ -1971,22 +2466,34 @@ test('PBT: recovery/evm-cli.mjs sidecar integrity, strict parseArgs, --reference
       expected: { [sidecarPath]: { bytes: sidecarBytes.length, sha256: sha256Of(sidecarBytes) } },
     };
 
-    // Valid offline recovery reference export file!
+    // Valid offline recovery reference export file with TWO items (index 0 and index 1) so --item 01 & --item 00 uniquely test grammar without OOB shadowing (H7a)!
     const refExportPath = join(base, 'recovery-refs.json');
     const refExportObj = {
       format: 'p2p-offramp/offline-recovery-references/v1',
       authority: 'unverified-offline-reference',
       localSnapshotRevision: 1,
-      items: [{
-        recordId: randHex(rng, 16),
-        intentId: Buffer.from(randHex(rng, 32), 'hex').toString('base64url'),
-        binding: { chain: 'evm', networkId: 'sepolia', deploymentId: 'escrow-cli', tradeId },
-        account: seller,
-        action: 'fund',
-        storedState: 'confirmed',
-        chainReference: `0x${randHex(rng, 32)}`,
-        nonce: '0',
-      }],
+      items: [
+        {
+          recordId: randHex(rng, 16),
+          intentId: Buffer.from(randHex(rng, 32), 'hex').toString('base64url'),
+          binding: { chain: 'evm', networkId: 'sepolia', deploymentId: 'escrow-cli', tradeId },
+          account: seller,
+          action: 'fund',
+          storedState: 'confirmed',
+          chainReference: `0x${randHex(rng, 32)}`,
+          nonce: '0',
+        },
+        {
+          recordId: randHex(rng, 16),
+          intentId: Buffer.from(randHex(rng, 32), 'hex').toString('base64url'),
+          binding: { chain: 'evm', networkId: 'sepolia', deploymentId: 'escrow-cli', tradeId: tradeId2 },
+          account: buyer,
+          action: 'refund',
+          storedState: 'confirmed',
+          chainReference: `0x${randHex(rng, 32)}`,
+          nonce: '1',
+        },
+      ],
     };
     await writeFile(refExportPath, JSON.stringify(refExportObj, null, 2) + '\n');
 
@@ -2020,8 +2527,9 @@ test('PBT: recovery/evm-cli.mjs sidecar integrity, strict parseArgs, --reference
       ['item-without-ref', ['inspect', '--endpoint', 'ep-cli', '--trade-id', tradeId, '--item', '0']],
       ['inspect-with-from', ['inspect', '--endpoint', 'ep-cli', '--trade-id', tradeId, '--from', seller]],
       ['ref-missing-item', ['inspect', '--endpoint', 'ep-cli', '--reference', refExportPath]],
-      ['ref-leading-zero-item', ['inspect', '--endpoint', 'ep-cli', '--reference', refExportPath, '--item', '01']],
-      ['ref-oob-item', ['inspect', '--endpoint', 'ep-cli', '--reference', refExportPath, '--item', '1']],
+      ['ref-leading-zero-00', ['inspect', '--endpoint', 'ep-cli', '--reference', refExportPath, '--item', '00']],
+      ['ref-leading-zero-01', ['inspect', '--endpoint', 'ep-cli', '--reference', refExportPath, '--item', '01']],
+      ['ref-oob-item', ['inspect', '--endpoint', 'ep-cli', '--reference', refExportPath, '--item', '2']],
     ]) {
       await assert.rejects(() => runRecoveryCli(argv, config, base), err => recoveryErrorCode(err) === 'INVALID_INPUT', `${tag} argv=${label}: throws INVALID_INPUT`);
     }
@@ -2033,17 +2541,22 @@ test('PBT: recovery/evm-cli.mjs sidecar integrity, strict parseArgs, --reference
     await writeFile(bigRef, Buffer.alloc(128 * 1024 + 1, 0x20));
     await assert.rejects(() => runRecoveryCli(['inspect', '--endpoint', 'ep-cli', '--reference', bigRef, '--item', '0'], config, base), err => recoveryErrorCode(err) === 'LIMIT_EXCEEDED', `${tag}: >128KiB --reference throws LIMIT_EXCEEDED`);
 
-    // 3. End-to-end runRecoveryCli with mocked loopback RPC over globalThis.fetch (`inspect` via --trade-id AND `prepare-release` via --reference --item 0)!
+    // 3. End-to-end runRecoveryCli with mocked RPC (`inspect`, `prepare-release`, `prepare-refund`, `prepare-withdraw`, plus valid `--item 1`, H7)!
+    const pendingSel = `0x${selectorOf(FUNCTION_SIGNATURES.pendingWithdrawals)}`;
+    let cliLatestTsHex = '0x5dc'; // 1500 (< 2000)
+    let cliStateIndex = 1;
+    let cliPendingCredit = 0n;
     const mockFetch = makeJsonRpcFetch(req => {
       if (req.method === 'eth_chainId') return '0xaa36a7';
       if (req.method === 'eth_getCode') return runtimeHex;
       if (req.method === 'eth_getBlockByNumber') {
         if (req.params[0] === '0x0') return { number: '0x0', hash: genesisHash, timestamp: '0x0' };
         if (req.params[0] === 'finalized' || req.params[0] === '0x10') return { number: '0x10', hash: `0x${'11'.repeat(32)}`, timestamp: '0x500' };
-        return { number: '0x11', hash: `0x${'22'.repeat(32)}`, timestamp: '0x5dc' }; // 1500
+        return { number: '0x11', hash: `0x${'22'.repeat(32)}`, timestamp: cliLatestTsHex };
       }
       if (req.method === 'eth_call') {
-        return encodeGetTradeReturn({ seller, deadline: 2000n, stateIndex: 1, buyer, token: ZERO_ADDR, amount: 1000n });
+        if ((req.params?.[0]?.data ?? '').startsWith(pendingSel)) return `0x${wordHex(cliPendingCredit)}`;
+        return encodeGetTradeReturn({ seller, deadline: 2000n, stateIndex: cliStateIndex, buyer, token: ZERO_ADDR, amount: 1000n });
       }
       return '0x0';
     });
@@ -2052,13 +2565,22 @@ test('PBT: recovery/evm-cli.mjs sidecar integrity, strict parseArgs, --reference
       assert.equal(inspected.trade.state, 'funded', `${tag}: CLI inspect via --trade-id returns funded snapshot`);
       assert.equal(inspected.historicalOnly, true, `${tag}: CLI inspect returns historicalOnly=true`);
 
-      const prepared = await runRecoveryCli(['prepare-release', '--endpoint', 'ep-cli', '--reference', refExportPath, '--item', '0', '--from', seller], config, base);
-      assert.equal(prepared.transaction.data, buildRelease(escrowAddr, tradeId).data, `${tag}: CLI prepare-release via --reference --item 0 builds exact calldata`);
+      const preparedRel = await runRecoveryCli(['prepare-release', '--endpoint', 'ep-cli', '--reference', refExportPath, '--item', '0', '--from', seller], config, base);
+      assert.equal(preparedRel.transaction.data, buildRelease(escrowAddr, tradeId).data, `${tag}: CLI prepare-release via --reference --item 0 builds exact calldata`);
+
+      cliLatestTsHex = '0x7d0'; // 2000 (=== deadline)
+      const preparedRef = await runRecoveryCli(['prepare-refund', '--endpoint', 'ep-cli', '--reference', refExportPath, '--item', '1', '--from', buyer], config, base);
+      assert.equal(preparedRef.transaction.data, buildRefund(escrowAddr, tradeId2).data, `${tag}: CLI prepare-refund via --reference --item 1 builds exact refund calldata`);
+
+      cliStateIndex = 2; // released with deferred payout credit
+      cliPendingCredit = 500n;
+      const preparedWd = await runRecoveryCli(['prepare-withdraw', '--endpoint', 'ep-cli', '--trade-id', tradeId, '--from', buyer], config, base);
+      assert.equal(preparedWd.transaction.data, buildWithdraw(escrowAddr, buyer, ZERO_ADDR).data, `${tag}: CLI prepare-withdraw builds exact withdraw calldata`);
     });
 
-    // 4. Standalone CLI entry without baked config refuses with TRUST_CONTEXT_REQUIRED!
+    // 4. Standalone CLI entry without baked config refuses with TRUST_CONTEXT_REQUIRED (M1: 30s timeout)!
     const cliEntry = resolve(ROOT, 'scripts/recovery/evm-cli.mjs');
-    const cRaw = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliEntry, 'inspect'], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
+    const cRaw = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliEntry, 'inspect'], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
     assert.equal(cRaw.status, 1, `${tag}: standalone evm-cli.mjs without baked config exits 1`);
     assert.deepEqual(JSON.parse(cRaw.stdout), { ok: false, error: { code: 'TRUST_CONTEXT_REQUIRED' } }, `${tag}: standalone evm-cli.mjs outputs TRUST_CONTEXT_REQUIRED`);
   });
