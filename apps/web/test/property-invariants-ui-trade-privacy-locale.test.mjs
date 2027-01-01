@@ -43,6 +43,13 @@ import { TooltipRegistry, createTooltipRegistry } from '../src/ui/help-registry.
 import { createPrivacyPolicyController } from '../src/privacy/policy-controller.ts';
 import { createLocalDiagnostics } from '../src/diagnostics.ts';
 import { MAX_TRANSPORT_SELECTION_GENERATION } from '../../../packages/schemas/index.ts';
+import {
+  DIAGNOSTIC_CHAINS,
+  DIAGNOSTIC_ERRORS,
+  DIAGNOSTIC_MODULES,
+  DIAGNOSTIC_OPERATIONS,
+  DIAGNOSTIC_ROUTES,
+} from '../../../packages/diagnostics/index.ts';
 import { verifyRelease } from '../../../packages/security/index.ts';
 import { fixture as releaseFixture } from '../../../packages/security/test/lib/release-fixture.mjs';
 
@@ -98,6 +105,22 @@ function assertLocaleThrows(fn, expectedCode, tag) {
   );
 }
 
+function independentRemainingText(rem) {
+  const days = rem / 86400n;
+  const hours = (rem % 86400n) / 3600n;
+  const minutes = (rem % 3600n) / 60n;
+  const seconds = rem % 60n;
+  const parts = [];
+  if (days > 0n) parts.push(`${days} d`);
+  if (hours > 0n) parts.push(`${hours} h`);
+  if (minutes > 0n) parts.push(`${minutes} min`);
+  if (seconds > 0n) parts.push(`${seconds} s`);
+  const dur = parts.length === 0 ? '0 s' : parts.join(' ');
+  return `${dur} remaining`;
+}
+
+const macrotaskTick = () => new Promise((resolve) => setImmediate(resolve));
+
 test('PBT: locale catalog visibility (REDTEAM-P2-LOC1), RTL bidi isolation, formatting, and validation invariants', () => {
   const SEED = 0x51a7c001;
   const rng = mulberry32(SEED);
@@ -119,7 +142,7 @@ test('PBT: locale catalog visibility (REDTEAM-P2-LOC1), RTL bidi isolation, form
     assertLocaleThrows(() => localeFormattingTag(badLocale), 'LOCALE_INCOMPLETE', `${tag}: fmt ${String(badLocale)}`);
   }
 
-  // 2. REDTEAM-P2-LOC1: visible vs invisible & critical lettered-own-text rules
+  // 2. REDTEAM-P2-LOC1: visible vs invisible, non-shadowed per-branch visibility, and critical lettered-own-text rules
   const baseMeta = {
     key: 'testGroup.itemOne',
     context: 'Property test message',
@@ -153,16 +176,19 @@ test('PBT: locale catalog visibility (REDTEAM-P2-LOC1), RTL bidi isolation, form
     'MESSAGE_VARIABLE_MISMATCH',
     `${tag}: placeholder-only`,
   );
-  assertLocaleThrows(
-    () => createMessage({ ...baseMeta, severity: 'information', source: '{n|one=\u200b|other=items}', variables: { n: 'count' } }),
-    'MESSAGE_VARIABLE_MISMATCH',
-    `${tag}: invisible one branch`,
-  );
-  assertLocaleThrows(
-    () => createMessage({ ...baseMeta, severity: 'information', source: '{n|one=item|other=\u2800}', variables: { n: 'count' } }),
-    'MESSAGE_VARIABLE_MISMATCH',
-    `${tag}: invisible other branch`,
-  );
+  // Both empty-literal AND visible-literal-prefix invisible branches must be refused (proves catalog.ts:107 per-branch guard is non-shadowed)
+  for (const badPlural of [
+    '{n|one=\u200b|other=items}',
+    '{n|one=item|other=\u2800}',
+    'Items: {n|one=\u200b|other=items}',
+    'Items: {n|one=item|other=\u2800}',
+  ]) {
+    assertLocaleThrows(
+      () => createMessage({ ...baseMeta, severity: 'information', source: badPlural, variables: { n: 'count' } }),
+      'MESSAGE_VARIABLE_MISMATCH',
+      `${tag}: invisible branch ${JSON.stringify(badPlural)}`,
+    );
+  }
   // Positive non-shadowed baseline: punctuation-only passes information/warning, fails critical
   for (const punctOnly of ['!!!', '---', '???', '===']) {
     const infoEntry = createMessage({ ...baseMeta, severity: 'information', source: punctOnly });
@@ -251,17 +277,19 @@ test('PBT: locale catalog visibility (REDTEAM-P2-LOC1), RTL bidi isolation, form
     `${tag}: 9 vars rejected`,
   );
 
-  // 4. Forged uncompiled entry rejected by formatMessage
+  // 4. Shorthand plural formatting positive check + forged uncompiled entry refusal
   const countEntry = createMessage({
     ...baseMeta,
     severity: 'information',
     source: 'Count {n} ({n|one item|many items})',
     variables: { n: 'count' },
   });
+  assert.equal(formatMessage(countEntry, { n: 1 }), 'Count 1 (one item)', `${tag}: shorthand plural one`);
+  assert.equal(formatMessage(countEntry, { n: 2 }), 'Count 2 (many items)', `${tag}: shorthand plural other`);
   const forgedEntry = { ...countEntry, variables: { ...countEntry.variables } };
   assertLocaleThrows(() => formatMessage(forgedEntry, { n: 1 }), 'MESSAGE_VARIABLE_MISMATCH', `${tag}: forged entry`);
 
-  // 5. Seeded cross-locale formatting & RTL LRI/PDI isolation across all 9 variable purposes
+  // 5. Seeded cross-locale formatting, concrete Arabic plural categories (zero/one/two/few/many/other), ?? other fallback, and RTL LRI/PDI isolation
   const machineEntry = createMessage({
     key: 'pbt.machineFields',
     context: 'Machine fields with text',
@@ -288,6 +316,33 @@ test('PBT: locale catalog visibility (REDTEAM-P2-LOC1), RTL bidi isolation, form
     source: 'C={cnt} {cnt|zero=none|one=single|two=pair|few=few|many=many|other=other} D={dt}',
     variables: { cnt: 'count', dt: 'date' },
   });
+  // Concrete ground-truth anchors: en ISO-8601 epoch & all 6 Arabic plural categories with Arabic-Indic numerals
+  assert.equal(
+    formatMessage(countDateEntry, { cnt: 1, dt: 0 }, { locale: 'en' }),
+    'C=1 single D=1970-01-01T00:00:00.000Z',
+    `${tag}: en epoch ground truth`,
+  );
+  for (const [n, arabDigits, branchLabel] of [
+    [0, '٠', 'none'],
+    [1, '١', 'single'],
+    [2, '٢', 'pair'],
+    [3, '٣', 'few'],
+    [11, '١١', 'many'],
+    [100, '١٠٠', 'other'],
+  ]) {
+    const out = formatMessage(countDateEntry, { cnt: n, dt: 0 }, { locale: 'ar' });
+    assert.equal(out.startsWith(`C=${arabDigits} ${branchLabel} D=`), true, `${tag}: ar plural ground truth n=${n} -> ${out}`);
+  }
+  // Partial-branch fallback (?? part.forms.other): ar selects 'two' for n=2, absent from {one, other} -> must fall back to 'other'
+  const partialPluralEntry = createMessage({
+    ...baseMeta,
+    key: 'pbt.partialPlural',
+    severity: 'information',
+    source: 'Items: {n|one=single|other=fallback}',
+    variables: { n: 'count' },
+  });
+  assert.equal(formatMessage(partialPluralEntry, { n: 2 }, { locale: 'ar' }), 'Items: fallback', `${tag}: ar n=2 falls back to other`);
+
   const currencies = ['USD', 'EUR', 'GBP', 'JPY', 'CAD', 'CHF'];
   for (let i = 0; i < 60; i++) {
     const locale = LOCALE_TARGETS[i % LOCALE_TARGETS.length];
@@ -410,7 +465,6 @@ test('PBT: locale catalog visibility (REDTEAM-P2-LOC1), RTL bidi isolation, form
   assert.ok(Object.isFrozen(validated) && Object.isFrozen(validated.messages), `${tag}: validated locale frozen`);
   assert.equal(validated.direction, 'rtl', `${tag}: validated ar rtl`);
 
-  // Draft allows null translator/reviewer; reviewed/published forbid null or case-insensitive same actor
   const draftOk = validateLocale({ ...baseCatalog, status: 'draft', translator: null, reviewer: null }, miniSource);
   assert.equal(draftOk.status, 'draft', `${tag}: draft null actors ok`);
   for (const status of ['reviewed', 'published']) {
@@ -440,7 +494,6 @@ test('PBT: locale catalog visibility (REDTEAM-P2-LOC1), RTL bidi isolation, form
     'LOCALE_INCOMPLETE',
     `${tag}: missing message key`,
   );
-  // Message-level violation propagates MESSAGE_VARIABLE_MISMATCH rather than LOCALE_INCOMPLETE
   assertLocaleThrows(
     () => validateLocale({ ...baseCatalog, messages: { 'mini.info': 'معلومة {n}', 'mini.crit': '!!!' } }, miniSource),
     'MESSAGE_VARIABLE_MISMATCH',
@@ -454,8 +507,8 @@ test('PBT: bundled locale runtime atomic fixtures, reentrant persistence, intege
   const tag = `seed=0x${SEED.toString(16)}`;
 
   const allKeys = Object.keys(sourceCatalog);
-  const validArabicMessages = Object.fromEntries(allKeys.map((k) => [k, sourceCatalog[k].source]));
-  const brokenMissingKey = Object.fromEntries(allKeys.slice(1).map((k) => [k, sourceCatalog[k].source]));
+  const validArabicMessages = Object.fromEntries(allKeys.map((k) => [k, `AR: ${sourceCatalog[k].source}`]));
+  const brokenMissingKey = Object.fromEntries(allKeys.slice(1).map((k) => [k, `FR: ${sourceCatalog[k].source}`]));
   const brokenCritical = { ...validArabicMessages, 'shell.createConsent': '!!!' };
 
   // 1. Top-level construction guards
@@ -475,7 +528,22 @@ test('PBT: bundled locale runtime atomic fixtures, reentrant persistence, intege
     `${tag}: >19 fixtures rejected`,
   );
 
-  // 2. Atomic invalid-fixture exclusion: invalid fixtures dropped wholesale, valid fixture retained
+  // 2. Non-shadowed startup persist=false check: reading a VALID saved fixture selects it WITHOUT calling preferences.write
+  const validReadWrites = [];
+  const startupValidStore = createBundledLocaleStore({
+    developmentFixtures: true,
+    fixtures: [{ id: 'fixture-ar', locale: 'ar', messages: validArabicMessages }],
+    preferences: {
+      read: () => 'fixture-ar',
+      write: (id) => { validReadWrites.push(id); },
+    },
+  });
+  assert.equal(startupValidStore.getSnapshot().id, 'fixture-ar', `${tag}: valid saved fixture restored on startup`);
+  assert.equal(startupValidStore.getSnapshot().fallback, false, `${tag}: valid startup no fallback`);
+  assert.equal(startupValidStore.getSnapshot().reason, null, `${tag}: valid startup reason null`);
+  assert.equal(validReadWrites.length, 0, `${tag}: startup restore of valid fixture must not write preferences (persist=false)`);
+
+  // 3. Atomic invalid-fixture exclusion: invalid fixtures dropped wholesale, valid fixture retained
   const writes = [];
   const store = createBundledLocaleStore({
     developmentFixtures: true,
@@ -499,15 +567,14 @@ test('PBT: bundled locale runtime atomic fixtures, reentrant persistence, intege
     ],
     `${tag}: only en and valid fixture-ar available`,
   );
-  // Startup read of dropped fixture falls back to en with fallback=true, without calling preferences.write
   const initSnap = store.getSnapshot();
   assert.equal(initSnap.id, 'en', `${tag}: startup fallback id`);
   assert.equal(initSnap.fallback, true, `${tag}: startup fallback true`);
   assert.equal(initSnap.reason, 'LOCALE_INCOMPLETE', `${tag}: startup fallback reason`);
   assert.equal(initSnap.fundsLocaleEligible, false, `${tag}: fundsLocaleEligible false`);
-  assert.equal(writes.length, 0, `${tag}: startup read never writes preferences`);
+  assert.equal(writes.length, 0, `${tag}: startup fallback never writes preferences`);
 
-  // 3. Reentrant observer order + throwing observer isolation + persistence ordering
+  // 4. Reentrant observer order + throwing observer isolation + persistence ordering
   const observedIds = [];
   let reentered = false;
   const off1 = store.subscribe(() => {
@@ -536,7 +603,7 @@ test('PBT: bundled locale runtime atomic fixtures, reentrant persistence, intege
     off3();
   }
 
-  // 4. Stateful randomized selection sequence & integer formatting invariants
+  // 5. Stateful randomized selection sequence & integer formatting invariants
   const choices = ['en', 'fixture-ar', 'fixture-unknown', null, 123, 'en'];
   let prevSnap = store.getSnapshot();
   for (let step = 0; step < 40; step++) {
@@ -560,8 +627,18 @@ test('PBT: bundled locale runtime atomic fixtures, reentrant persistence, intege
     assert.equal(store.integer(n), expectedInt, `${tag}: step=${step} integer(${n})`);
   }
 
-  // BigInt boundaries on store.integer
+  // 6. Non-English store.format dispatch (selected bundle text + RTL isolation) & BigInt integer bounds
+  const realEntry = sourceCatalog['shell.created'];
+  store.select('fixture-ar');
+  const arRendered = store.format(realEntry, { id: 'abc123' });
+  assert.equal(arRendered.startsWith('AR: '), true, `${tag}: fixture-ar store.format uses selected bundle text`);
+  assert.equal(arRendered.includes('\u2066abc123\u2069'), true, `${tag}: fixture-ar store.format applies RTL LRI/PDI isolation`);
+
   store.select('en');
+  const enRendered = store.format(realEntry, { id: 'abc123' });
+  assert.equal(enRendered.startsWith('AR: '), false, `${tag}: en store.format omits AR prefix`);
+  assert.equal(enRendered.includes('abc123') && !enRendered.includes('\u2066'), true, `${tag}: en store.format no RTL isolate`);
+
   const maxBig = 10n ** 78n - 1n;
   assert.equal(store.integer(0n), '0', `${tag}: integer(0n)`);
   assert.equal(store.integer(maxBig), '9'.repeat(78), `${tag}: integer(10^78-1)`);
@@ -569,9 +646,7 @@ test('PBT: bundled locale runtime atomic fixtures, reentrant persistence, intege
     assertLocaleThrows(() => store.integer(bad), 'LOCALE_INCOMPLETE', `${tag}: bad integer ${String(bad)}`);
   }
 
-  // 5. Forged MessageEntry refused by store.format, plus live messageGroup / mergeMessageViews / messageText
-  const realEntry = sourceCatalog['shell.created'];
-  assert.equal(store.format(realEntry, { id: 'abc123' }).includes('abc123'), true, `${tag}: real entry ok`);
+  // 7. Forged MessageEntry refused by store.format, plus ground-truth messageGroup / mergeMessageViews / messageText
   const clonedEntry = { ...realEntry, variables: { ...realEntry.variables } };
   assertLocaleThrows(() => store.format(clonedEntry, { id: 'abc123' }), 'LOCALE_INCOMPLETE', `${tag}: forged catalog entry`);
   assertLocaleThrows(() => store.subscribe('not-fn'), 'LOCALE_INCOMPLETE', `${tag}: subscribe non-fn`);
@@ -580,17 +655,20 @@ test('PBT: bundled locale runtime atomic fixtures, reentrant persistence, intege
   assert.ok(Object.isFrozen(groupView), `${tag}: messageGroup frozen`);
   const merged = mergeMessageViews(groupView, { extraFn: () => 'ok' });
   assert.ok(Object.isFrozen(merged), `${tag}: mergeMessageViews frozen`);
+  assert.equal(merged.extraFn(), 'ok', `${tag}: mergeMessageViews preserves added function`);
   const firstStaticKey = Object.keys(groupView)[0];
   const desc = Object.getOwnPropertyDescriptor(merged, firstStaticKey);
   assert.equal(typeof desc?.get, 'function', `${tag}: mergeMessageViews preserves live getter`);
-  assert.equal(messageText(`shell.${firstStaticKey}`), groupView[firstStaticKey], `${tag}: messageText matches group`);
+  const groundTruthStatic = sourceCatalog[`shell.${firstStaticKey}`].source;
+  assert.equal(groupView[firstStaticKey], groundTruthStatic, `${tag}: groupView matches sourceCatalog ground truth`);
+  assert.equal(messageText(`shell.${firstStaticKey}`), groundTruthStatic, `${tag}: messageText matches sourceCatalog ground truth`);
   assertLocaleThrows(() => messageText('shell.created'), 'LOCALE_INCOMPLETE', `${tag}: messageText rejects dynamic key`);
   assertLocaleThrows(() => messageText('nonexistent.key'), 'LOCALE_INCOMPLETE', `${tag}: messageText rejects unknown key`);
   assert.equal(message('shell', 'created', { id: 'p1' }).includes('p1'), true, `${tag}: module message()`);
   assert.equal(localeStore.getSnapshot().locale, SOURCE_LOCALE.locale, `${tag}: default localeStore en`);
 });
 
-test('PBT: untrusted display-text checks (all 8 rejection classes, zero normalization, mixed-script detection)', () => {
+test('PBT: untrusted display-text checks (all 8 rejection classes, priority order, zero normalization, mixed-script detection)', () => {
   const SEED = 0x51a7c003;
   const rng = mulberry32(SEED);
   const tag = `seed=0x${SEED.toString(16)}`;
@@ -603,8 +681,16 @@ test('PBT: untrusted display-text checks (all 8 rejection classes, zero normaliz
     assert.ok(Object.isFrozen(res), `${tag}: frozen non-string result`);
     assert.deepEqual(res, { ok: false, reason: 'not_a_string' }, `${tag}: not_a_string`);
   }
-  assert.deepEqual(checkDisplayText('a'.repeat(4096)), { ok: true, text: 'a'.repeat(4096), mixedScript: false }, `${tag}: exact 4096 ok`);
+  const exact4096 = checkDisplayText('a'.repeat(4096));
+  assert.ok(Object.isFrozen(exact4096), `${tag}: ok result frozen`);
+  assert.deepEqual(exact4096, { ok: true, text: 'a'.repeat(4096), mixedScript: false }, `${tag}: exact 4096 ok`);
   assert.deepEqual(checkDisplayText('a'.repeat(4097)), { ok: false, reason: 'too_long' }, `${tag}: 4097 too_long`);
+  // Priority order: O(1) length bound precedes character scan, and character scan is left-to-right!
+  assert.deepEqual(checkDisplayText('\u202e' + 'a'.repeat(4096)), { ok: false, reason: 'too_long' }, `${tag}: too_long precedes bidi_control`);
+  assert.deepEqual(checkDisplayText('\ud800' + 'a'.repeat(4096)), { ok: false, reason: 'too_long' }, `${tag}: too_long precedes unpaired_surrogate`);
+  assert.deepEqual(checkDisplayText('\u200b\ud800'), { ok: false, reason: 'default_ignorable' }, `${tag}: left-to-right default_ignorable before surrogate`);
+  assert.deepEqual(checkDisplayText('\ud800\u200b'), { ok: false, reason: 'unpaired_surrogate' }, `${tag}: left-to-right surrogate before default_ignorable`);
+
   // Astral valid surrogate pair counts as 2 UTF-16 code units
   const astralPair = '\u{1F600}';
   assert.equal(astralPair.length, 2, `${tag}: astral length 2`);
@@ -626,7 +712,6 @@ test('PBT: untrusted display-text checks (all 8 rejection classes, zero normaliz
       assert.deepEqual(res, { ok: false, reason: expectedReason }, `${tag}: ${expectedReason} on ${JSON.stringify(sample)}`);
     }
   }
-  // LF is the sole allowed control character
   const multiline = 'Line 1: IBAN DE89\nLine 2: Reference 12345\n';
   assert.deepEqual(checkDisplayText(multiline), { ok: true, text: multiline, mixedScript: false }, `${tag}: LF preserved`);
 
@@ -639,7 +724,11 @@ test('PBT: untrusted display-text checks (all 8 rejection classes, zero normaliz
   assert.equal(nfdRes.ok && nfdRes.text, nfd, `${tag}: NFD not normalized`);
   assert.equal(nfcRes.ok && nfcRes.text, nfc, `${tag}: NFC not normalized`);
 
-  // 3. Seeded mixed-script token invariant
+  // 3. Seeded mixed-script token invariant (including Cyrillic+Greek without Latin -> mixedScript: false)
+  const cyrGreekOnly = checkDisplayText('АлисаΑλφα');
+  assert.ok(Object.isFrozen(cyrGreekOnly), `${tag}: cyrillic+greek result frozen`);
+  assert.deepEqual(cyrGreekOnly, { ok: true, text: 'АлисаΑλφα', mixedScript: false }, `${tag}: cyrillic+greek without Latin not mixedScript`);
+
   const latinWords = ['Alice', 'bank', 'SEPA', 'USD', 'WireTransfer', 'pay123'];
   const cyrillicWords = ['Алиса', 'банк', 'перевод', 'рубль'];
   const greekWords = ['Αλφα', 'τραπεζα', 'Ευρω'];
@@ -647,6 +736,7 @@ test('PBT: untrusted display-text checks (all 8 rejection classes, zero normaliz
   for (let i = 0; i < 80; i++) {
     const separate = `${pick(rng, latinWords)} ${pick(rng, cyrillicWords)}\n${pick(rng, greekWords)} ${pick(rng, otherWords)}`;
     const sepRes = checkDisplayText(separate);
+    assert.ok(Object.isFrozen(sepRes), `${tag}: iter=${i} sepRes frozen`);
     assert.equal(sepRes.ok, true, `${tag}: iter=${i} separate scripts ok`);
     assert.equal(sepRes.text, separate, `${tag}: iter=${i} verbatim`);
     assert.equal(sepRes.mixedScript, false, `${tag}: iter=${i} separate tokens not mixedScript`);
@@ -654,6 +744,7 @@ test('PBT: untrusted display-text checks (all 8 rejection classes, zero normaliz
     const lookalike = i % 2 === 0 ? pick(rng, cyrillicWords) : pick(rng, greekWords);
     const mixed = `${pick(rng, otherWords)} ${pick(rng, latinWords)}${lookalike} ${pick(rng, latinWords)}`;
     const mixRes = checkDisplayText(mixed);
+    assert.ok(Object.isFrozen(mixRes), `${tag}: iter=${i} mixRes frozen`);
     assert.equal(mixRes.ok, true, `${tag}: iter=${i} mixed script still ok`);
     assert.equal(mixRes.text, mixed, `${tag}: iter=${i} mixed verbatim`);
     assert.equal(mixRes.mixedScript, true, `${tag}: iter=${i} mixed token flagged`);
@@ -670,7 +761,7 @@ test('PBT: trade-terms-display exact BigInt formatters, deadline decomposition, 
   assert.equal(MAX_DISPLAY_DECIMALS, 38, `${tag}: MAX_DISPLAY_DECIMALS`);
   assert.equal(MAX_FIAT_SCALE, 6, `${tag}: MAX_FIAT_SCALE`);
 
-  // 1. formatUnits exact BigInt round-trip across decimals 0..38 and wide uint256 values
+  // 1. formatUnits exact BigInt round-trip & strict canonical regex across decimals 0..38 and wide uint256 values
   const unitEdgeValues = ['0', '1', '10', '1000000', U256_MAX.toString()];
   for (let i = 0; i < 120; i++) {
     let raw;
@@ -685,12 +776,9 @@ test('PBT: trade-terms-display exact BigInt formatters, deadline decomposition, 
     const res = formatUnits(raw, decimals);
     assert.equal(res.ok, true, `${tag}: formatUnits(${raw}, ${decimals}) ok`);
     const formatted = res.value;
-    if (formatted.includes('.')) {
-      assert.equal(formatted.endsWith('0'), false, `${tag}: no trailing fractional zero in ${formatted}`);
-    }
+    assert.match(formatted, /^(0|[1-9][0-9]*)(\.[0-9]*[1-9])?$/, `${tag}: strict canonical formatUnits shape (${formatted})`);
     const [whole, frac = ''] = formatted.split('.');
     assert.ok(frac.length <= decimals, `${tag}: frac len <= decimals`);
-    assert.ok(whole === '0' || !whole.startsWith('0'), `${tag}: no redundant leading zeros in ${formatted}`);
     const reconstructed = BigInt(whole) * 10n ** BigInt(decimals) + BigInt(frac.padEnd(decimals, '0') || '0');
     assert.equal(reconstructed, BigInt(raw), `${tag}: exact BigInt round-trip`);
   }
@@ -709,7 +797,11 @@ test('PBT: trade-terms-display exact BigInt formatters, deadline decomposition, 
     assert.deepEqual(formatUnits(badAmt, dec), { ok: false, code: expectedCode }, `${tag}: bad formatUnits ${String(badAmt)}/${dec}`);
   }
 
-  // 2. formatFiatMinor exact fixed-scale preservation & validation
+  // 2. formatFiatMinor exact fixed-scale preservation (including zero across scales 0..6) & strict shape
+  for (let s = 0; s <= MAX_FIAT_SCALE; s++) {
+    const expectedZero = s === 0 ? '0 USD' : `0.${'0'.repeat(s)} USD`;
+    assert.deepEqual(formatFiatMinor('0', s, 'USD'), { ok: true, value: expectedZero }, `${tag}: zero fiat scale=${s}`);
+  }
   const currencies = ['USD', 'EUR', 'JPY', 'GBP', 'CAD', 'MXN'];
   for (let i = 0; i < 80; i++) {
     const minor = i === 0 ? '0' : randomDecimal(rng, 1, 40);
@@ -717,13 +809,16 @@ test('PBT: trade-terms-display exact BigInt formatters, deadline decomposition, 
     const currency = pick(rng, currencies);
     const res = formatFiatMinor(minor, scale, currency);
     assert.equal(res.ok, true, `${tag}: formatFiatMinor(${minor}, ${scale}, ${currency})`);
-    const [numStr, curStr] = res.value.split(' ');
+    const parts = res.value.split(' ');
+    assert.equal(parts.length, 2, `${tag}: exact 2 space-delimited tokens`);
+    const [numStr, curStr] = parts;
     assert.equal(curStr, currency, `${tag}: exact currency suffix`);
+    assert.match(numStr, /^(0|[1-9][0-9]*)(\.[0-9]+)?$/, `${tag}: strict fiat numeric shape (${numStr})`);
     if (scale === 0) {
       assert.equal(numStr, minor, `${tag}: scale 0 exact`);
     } else {
       const [w, f] = numStr.split('.');
-      assert.equal(f.length, scale, `${tag}: fixed fractional width preserved (including trailing zeros)`);
+      assert.equal(f.length, scale, `${tag}: fixed fractional width preserved`);
       assert.equal(BigInt(w) * 10n ** BigInt(scale) + BigInt(f), BigInt(minor), `${tag}: fiat BigInt round-trip`);
     }
   }
@@ -739,22 +834,46 @@ test('PBT: trade-terms-display exact BigInt formatters, deadline decomposition, 
     assert.deepEqual(formatFiatMinor(m, s, c), { ok: false, code: expectedCode }, `${tag}: bad fiat ${m}/${s}/${c}`);
   }
 
-  // 3. describeDeadline inclusive expiry and exact u64 remaining duration
-  assert.deepEqual(describeDeadline('1000', '1000'), { ok: true, value: { state: { kind: 'expired' }, text: describeDeadline('1', '2').value.text } }, `${tag}: now===target expired`);
+  // 3. describeDeadline inclusive expiry, literal 'Expired' oracle, U64_MAX boundaries, and full BigInt duration decomposition!
+  assert.deepEqual(describeDeadline('1000', '1000'), { ok: true, value: { state: { kind: 'expired' }, text: 'Expired' } }, `${tag}: now===target expired literal`);
+  assert.deepEqual(describeDeadline('1000', '1001'), { ok: true, value: { state: { kind: 'expired' }, text: 'Expired' } }, `${tag}: now>target expired literal`);
+  assert.deepEqual(describeDeadline('90061', '0'), { ok: true, value: { state: { kind: 'remaining', seconds: '90061' }, text: '1 d 1 h 1 min 1 s remaining' } }, `${tag}: exact 90061s decomposition`);
+  assert.deepEqual(describeDeadline(U64_MAX.toString(), U64_MAX.toString()), { ok: true, value: { state: { kind: 'expired' }, text: 'Expired' } }, `${tag}: U64_MAX===U64_MAX expired`);
+  assert.deepEqual(
+    describeDeadline(U64_MAX.toString(), '0'),
+    { ok: true, value: { state: { kind: 'remaining', seconds: U64_MAX.toString() }, text: independentRemainingText(U64_MAX) } },
+    `${tag}: full U64_MAX remaining decomposition`,
+  );
+  const over53Rem = (1n << 56n) + 90061n;
+  assert.deepEqual(
+    describeDeadline((1000n + over53Rem).toString(), '1000'),
+    { ok: true, value: { state: { kind: 'remaining', seconds: over53Rem.toString() }, text: independentRemainingText(over53Rem) } },
+    `${tag}: >Number.MAX_SAFE_INTEGER remaining decomposition`,
+  );
+
   for (let i = 0; i < 80; i++) {
-    const base = i === 0 ? 0n : BigInt(randomDecimal(rng, 1, 18));
-    const delta = i === 1 ? 1n : i === 2 ? 90061n : BigInt(randInt(rng, 0, 10_000_000));
-    const target = base + delta <= U64_MAX ? base + delta : U64_MAX;
-    const now = i % 3 === 0 ? target + BigInt(randInt(rng, 0, 5000)) : base;
-    const clampedNow = now <= U64_MAX ? now : U64_MAX;
-    const res = describeDeadline(target.toString(), clampedNow.toString());
-    assert.equal(res.ok, true, `${tag}: describeDeadline ok`);
-    if (clampedNow >= target) {
-      assert.equal(res.value.state.kind, 'expired', `${tag}: expired when now>=target`);
+    const useHighRange = i % 4 === 0;
+    const base = useHighRange
+      ? U64_MAX - BigInt(randInt(rng, 0, 50_000_000))
+      : BigInt(randomDecimal(rng, 1, 18));
+    const delta = useHighRange
+      ? BigInt(randInt(rng, 0, Number(U64_MAX - base)))
+      : (i % 5 === 1 ? (1n << 55n) + BigInt(randInt(rng, 1, 100_000)) : BigInt(randInt(rng, 0, 10_000_000)));
+    const target = base + delta;
+    const now = i % 3 === 0
+      ? (target + BigInt(randInt(rng, 0, 5000)) <= U64_MAX ? target + BigInt(randInt(rng, 0, 5000)) : U64_MAX)
+      : base;
+    const res = describeDeadline(target.toString(), now.toString());
+    assert.equal(res.ok, true, `${tag}: iter=${i} describeDeadline ok`);
+    if (now >= target) {
+      assert.deepEqual(res.value, { state: { kind: 'expired' }, text: 'Expired' }, `${tag}: iter=${i} expired`);
     } else {
-      const rem = target - clampedNow;
-      assert.deepEqual(res.value.state, { kind: 'remaining', seconds: rem.toString() }, `${tag}: exact remaining seconds`);
-      assert.equal(res.value.text.length > 0, true, `${tag}: non-empty duration text`);
+      const rem = target - now;
+      assert.deepEqual(
+        res.value,
+        { state: { kind: 'remaining', seconds: rem.toString() }, text: independentRemainingText(rem) },
+        `${tag}: iter=${i} exact remaining & decomposition`,
+      );
     }
   }
   for (const [t, n] of [
@@ -783,21 +902,28 @@ test('PBT: trade-terms-display exact BigInt formatters, deadline decomposition, 
   }
 });
 
-test('PBT: trade-status-copy exhaustive domain enum coverage, routes, and tooltip help-registry invariants', () => {
+test('PBT: trade-status-copy pairwise distinctness & tones, routes, and tooltip help-registry invariants', () => {
   const SEED = 0x51a7c005;
   const rng = mulberry32(SEED);
   const tag = `seed=0x${SEED.toString(16)}`;
 
-  // 1. trade-status-copy exhaustive coverage
+  // 1. trade-status-copy exhaustive pairwise-distinct coverage & safety-critical tones
   const tones = new Set(['info', 'neutral', 'warning', 'success']);
   const statuses = ['proposed', 'accepted', 'awaiting-confirmation', 'in-escrow', 'refund-available', 'completed', 'refunded', 'expired', 'cancelled', 'indeterminate'];
-  for (const st of statuses) {
-    const c = statusCopy(st);
+  const statusResults = statuses.map((st) => [st, statusCopy(st)]);
+  for (const [st, c] of statusResults) {
     assert.equal(typeof c.text === 'string' && c.text.length > 0, true, `${tag}: statusCopy(${st}) text`);
     assert.ok(tones.has(c.tone), `${tag}: statusCopy(${st}) tone=${c.tone}`);
   }
+  assert.equal(new Set(statusResults.map(([, c]) => c.text)).size, statuses.length, `${tag}: all 10 status texts distinct`);
+  assert.equal(statusCopy('completed').tone, 'success', `${tag}: completed tone success`);
+  assert.equal(statusCopy('refund-available').tone, 'warning', `${tag}: refund-available tone warning`);
+  assert.equal(statusCopy('indeterminate').tone, 'warning', `${tag}: indeterminate tone warning`);
+
   const reasons = ['invalid-input', 'chain-loading', 'chain-stale', 'chain-unavailable', 'chain-reorged', 'acceptance-unverified', 'acceptance-invalid', 'conflicting-records'];
-  for (const r of reasons) assert.ok(reasonCopy(r).length > 0, `${tag}: reasonCopy(${r})`);
+  const reasonTexts = reasons.map((r) => reasonCopy(r));
+  assert.equal(reasonTexts.every((t) => t.length > 0), true, `${tag}: all reasonCopy non-empty`);
+  assert.equal(new Set(reasonTexts).size, reasons.length, `${tag}: all 8 reasonCopy texts distinct`);
 
   const actions = [
     'send-offer', 'wait-for-offer', 'review-offer', 'wait-for-acceptance', 'fund-escrow', 'wait-for-funding',
@@ -805,31 +931,56 @@ test('PBT: trade-status-copy exhaustive domain enum coverage, routes, and toolti
     'refund-escrow', 'do-not-pay-contact-seller', 'keep-receipt', 'check-wallet-keep-receipt', 'if-paid-contact-seller',
     'start-new-negotiation', 'refresh', 'too-late-to-pay', 'check-refund-return-payment', 'wait-to-fund', 'too-late-to-fund',
   ];
-  for (const a of actions) assert.ok(nextActionCopy(a).length > 0, `${tag}: nextActionCopy(${a})`);
+  const actionTexts = actions.map((a) => nextActionCopy(a));
+  assert.equal(actionTexts.every((t) => t.length > 0), true, `${tag}: all nextActionCopy non-empty`);
+  assert.equal(new Set(actionTexts).size, actions.length, `${tag}: all 21 nextActionCopy texts distinct`);
 
-  for (const ev of ['none', 'local', 'peer-signed', 'chain-provisional', 'chain-finalized']) {
-    assert.ok(evidenceCopy(ev).length > 0, `${tag}: evidenceCopy(${ev})`);
-  }
+  const evidences = ['none', 'local', 'peer-signed', 'chain-provisional', 'chain-finalized'];
+  const evidenceTexts = evidences.map((ev) => evidenceCopy(ev));
+  assert.equal(evidenceTexts.every((t) => t.length > 0), true, `${tag}: all evidenceCopy non-empty`);
+  assert.equal(new Set(evidenceTexts).size, evidences.length, `${tag}: all 5 evidenceCopy texts distinct`);
+
   assert.equal(paymentCopy('not-applicable'), null, `${tag}: not-applicable null`);
-  assert.ok(paymentCopy('do-not-pay').length > 0, `${tag}: do-not-pay text`);
-  assert.ok(paymentCopy('follow-agreed-instructions').length > 0, `${tag}: follow-agreed-instructions text`);
+  const doNotPay = paymentCopy('do-not-pay');
+  const followAgreed = paymentCopy('follow-agreed-instructions');
+  assert.ok(doNotPay.length > 0 && followAgreed.length > 0, `${tag}: payment copy non-empty`);
+  assert.notEqual(doNotPay, followAgreed, `${tag}: do-not-pay and follow-agreed-instructions must be distinct`);
 
+  const stepLabels = [];
   for (const step of ['agree', 'fund', 'pay', 'release', 'done']) {
     const rel = stepCopy(step, 'release');
     const ref = stepCopy(step, 'refund');
     assert.ok(rel.length > 0 && ref.length > 0, `${tag}: stepCopy(${step}) non-empty`);
-    if (step === 'release') assert.notEqual(rel, ref, `${tag}: refund path relabels release step`);
-    else assert.equal(rel, ref, `${tag}: step ${step} identical across paths`);
+    stepLabels.push(rel);
+    if (step === 'release') {
+      assert.notEqual(rel, ref, `${tag}: refund path relabels release step`);
+      stepLabels.push(ref);
+    } else {
+      assert.equal(rel, ref, `${tag}: step ${step} identical across paths`);
+    }
   }
-  for (const id of ['escrow-funded', 'no-pending-transactions', 'before-refund-deadline', 'seller-confirmed-bank-receipt']) {
-    assert.ok(requirementCopy(id).length > 0, `${tag}: requirementCopy(${id})`);
-  }
-  for (const st of ['met', 'unmet', 'unknown', 'manual']) {
-    const c = requirementStateCopy(st);
-    assert.ok(c.text.length > 0 && tones.has(c.tone), `${tag}: requirementStateCopy(${st})`);
-  }
+  assert.equal(new Set(stepLabels).size, 6, `${tag}: all 6 step labels (5 release + refund) distinct`);
 
-  // 2. routes.ts: parseRoute, isProfileId, errorMessage
+  const reqIds = ['escrow-funded', 'no-pending-transactions', 'before-refund-deadline', 'seller-confirmed-bank-receipt'];
+  const reqTexts = reqIds.map((id) => requirementCopy(id));
+  assert.equal(reqTexts.every((t) => t.length > 0), true, `${tag}: all requirementCopy non-empty`);
+  assert.equal(new Set(reqTexts).size, reqIds.length, `${tag}: all 4 requirementCopy texts distinct`);
+
+  const reqStates = [
+    ['met', 'success'],
+    ['unmet', 'neutral'],
+    ['unknown', 'warning'],
+    ['manual', 'info'],
+  ];
+  const reqStateTexts = reqStates.map(([st, expectedTone]) => {
+    const c = requirementStateCopy(st);
+    assert.equal(c.tone, expectedTone, `${tag}: requirementStateCopy(${st}) exact tone ${expectedTone}`);
+    assert.ok(c.text.length > 0, `${tag}: requirementStateCopy(${st}) non-empty`);
+    return c.text;
+  });
+  assert.equal(new Set(reqStateTexts).size, reqStates.length, `${tag}: all 4 requirementState texts distinct`);
+
+  // 2. routes.ts: parseRoute, isProfileId, errorMessage (including non-string coercing to a real key!)
   for (const homeHash of ['', '#', '#/', '#/home']) {
     assert.deepEqual(parseRoute(homeHash), { page: 'home' }, `${tag}: home route ${homeHash}`);
   }
@@ -867,26 +1018,54 @@ test('PBT: trade-status-copy exhaustive domain enum coverage, routes, and toolti
   for (const code of Object.keys(messages.errors)) {
     assert.equal(errorMessage(code), messages.errors[code], `${tag}: own errorMessage(${code})`);
   }
+  // Non-shadowed typeof code === 'string' guard: coercible non-string matching real key 'TIMEOUT' must NOT coerce or invoke toString()!
+  let coerceHits = 0;
+  const hostileCoercible = { toString() { coerceHits++; return 'TIMEOUT'; } };
+  assert.equal(errorMessage(hostileCoercible), messages.errors.PROTOCOL_ERROR, `${tag}: hostile toString object falls back`);
+  assert.equal(coerceHits, 0, `${tag}: hostile toString never invoked`);
+  assert.equal(errorMessage(['TIMEOUT']), messages.errors.PROTOCOL_ERROR, `${tag}: array ['TIMEOUT'] never coerced`);
   for (const fallbackCode of ['toString', 'constructor', '__proto__', 'valueOf', 'UNKNOWN_XYZ', '', null, undefined, 404]) {
     assert.equal(errorMessage(fallbackCode), messages.errors.PROTOCOL_ERROR, `${tag}: fallback errorMessage(${String(fallbackCode)})`);
   }
 
-  // 3. help-registry.ts: default TooltipRegistry & createTooltipRegistry validation
+  // 3. help-registry.ts: default TooltipRegistry invariants, all 3 severities, list() hostile arrays, and caller-mutation detachment
   assert.equal(TooltipRegistry.size, 10, `${tag}: default TooltipRegistry size`);
   assert.ok(Object.isFrozen(TooltipRegistry), `${tag}: TooltipRegistry frozen`);
   const validInteractions = ['hover', 'focus', 'tap', 'escape', 'blur'];
+  const defaultControls = [
+    'unlock-profile', 'unlock-passphrase', 'export-profile', 'create-passphrase', 'restore-file',
+    'restore-passphrase', 'verification-file', 'export-consent', 'create-consent', 'restore-consent',
+  ];
+  for (const id of defaultControls) {
+    const entry = TooltipRegistry.get(id);
+    assert.ok(entry && Object.isFrozen(entry), `${tag}: default control ${id} present & frozen`);
+    assert.equal(entry.helpLink, `#${id}-help`, `${tag}: default control ${id} helpLink`);
+    assert.equal(entry.severity, id.endsWith('-consent') ? 'critical' : 'warning', `${tag}: default control ${id} severity`);
+    assert.deepEqual(entry.interactionTests, validInteractions, `${tag}: default control ${id} interactions`);
+  }
+
   const staticKey = 'help.profile';
-  const validEntry = (controlId) => ({
+  const validEntry = (controlId, severity = 'warning') => ({
     controlId,
     messageKey: staticKey,
-    severity: 'warning',
+    severity,
     helpLink: `#${controlId}-help`,
     interactionTests: [...validInteractions],
   });
-  const built = createTooltipRegistry([validEntry('ctrl-a'), validEntry('ctrl-b')]);
-  assert.equal(built.size, 2, `${tag}: custom registry size 2`);
-  assert.ok(Object.isFrozen(built.get('ctrl-a')), `${tag}: entry frozen`);
+  const mutableSource = [validEntry('ctrl-info', 'information'), validEntry('ctrl-warn', 'warning'), validEntry('ctrl-crit', 'critical')];
+  const built = createTooltipRegistry(mutableSource);
+  assert.equal(built.size, 3, `${tag}: all 3 severities accepted`);
+  assert.ok(Object.isFrozen(built.get('ctrl-info')), `${tag}: entry frozen`);
+  assert.equal(built.get('ctrl-info').severity, 'information', `${tag}: information severity`);
+  assert.equal(built.get('ctrl-crit').severity, 'critical', `${tag}: critical severity`);
   assert.equal(built.get('missing'), undefined, `${tag}: unknown control undefined`);
+  // Caller-mutation detachment: mutating original objects/arrays must not mutate registry entries
+  mutableSource[0].severity = 'critical';
+  mutableSource[0].interactionTests[0] = 'mutated';
+  mutableSource.push(validEntry('ctrl-late'));
+  assert.equal(built.size, 3, `${tag}: registry detached from input array push`);
+  assert.equal(built.get('ctrl-info').severity, 'information', `${tag}: entry detached from input mutation`);
+  assert.deepEqual(built.get('ctrl-info').interactionTests, validInteractions, `${tag}: interactionTests detached`);
 
   // Boundary: 64 entries accepted, 65 refused
   const sixtyFour = Array.from({ length: 64 }, (_, i) => validEntry(`ctrl-${i}`));
@@ -897,20 +1076,34 @@ test('PBT: trade-status-copy exhaustive domain enum coverage, routes, and toolti
     `${tag}: 65 entries rejected`,
   );
 
-  // Hostile getter must not execute
+  // Hostile getters (entry property, outer array index, interactionTests index) must not execute!
   let helpGetterHits = 0;
   const getterEntry = validEntry('ctrl-getter');
   Object.defineProperty(getterEntry, 'helpLink', {
     enumerable: true,
-    get() {
-      helpGetterHits++;
-      return '#ctrl-getter-help';
-    },
+    get() { helpGetterHits++; return '#ctrl-getter-help'; },
   });
+  const getterList = [];
+  Object.defineProperty(getterList, '0', {
+    enumerable: true,
+    get() { helpGetterHits++; return validEntry('ctrl-list-getter'); },
+  });
+  const getterInteractions = ['hover', 'focus', 'tap', 'escape'];
+  Object.defineProperty(getterInteractions, '4', {
+    enumerable: true,
+    get() { helpGetterHits++; return 'blur'; },
+  });
+  const sparseList = new Array(1);
   assert.throws(() => createTooltipRegistry([getterEntry]), { message: 'Invalid local help registry.' }, `${tag}: getter entry`);
-  assert.equal(helpGetterHits, 0, `${tag}: help getter never executed`);
+  assert.throws(() => createTooltipRegistry(getterList), { message: 'Invalid local help registry.' }, `${tag}: getter array index`);
+  assert.throws(() => createTooltipRegistry([{ ...validEntry('ctrl-ig'), interactionTests: getterInteractions }]), { message: 'Invalid local help registry.' }, `${tag}: getter interaction index`);
+  assert.equal(helpGetterHits, 0, `${tag}: help registry getters never executed`);
 
   for (const [label, badList] of [
+    ['non-array-obj', {}],
+    ['non-array-null', null],
+    ['sparse-array', sparseList],
+    ['invalid-severity', [{ ...validEntry('ctrl-1'), severity: 'bogus' }]],
     ['dup-id', [validEntry('ctrl-1'), validEntry('ctrl-1')]],
     ['uppercase-id', [validEntry('Ctrl-1')]],
     ['dynamic-message-key', [{ ...validEntry('ctrl-1'), messageKey: 'shell.created' }]],
@@ -925,13 +1118,22 @@ test('PBT: trade-status-copy exhaustive domain enum coverage, routes, and toolti
   }
 });
 
-test('PBT: privacy policy-controller state machine, generation/channel monotonicity, and reentrant batching', async () => {
+test('PBT: privacy policy-controller state machine, generation/channel monotonicity, hints, and reentrant catch-up batching', async () => {
   const SEED = 0x51a7c006;
   const rng = mulberry32(SEED);
   const tag = `seed=0x${SEED.toString(16)}`;
-  const flushMicrotasks = async (n = 6) => {
-    for (let i = 0; i < n; i++) await Promise.resolve();
-  };
+
+  function waitForPhase(ctrl, targetPhase) {
+    if (ctrl.getSnapshot().phase === targetPhase) return Promise.resolve();
+    const { promise, resolve } = Promise.withResolvers();
+    const off = ctrl.subscribe(() => {
+      if (ctrl.getSnapshot().phase === targetPhase) {
+        off();
+        resolve();
+      }
+    });
+    return promise;
+  }
 
   // 1. Null port stays unavailable
   const nullCtrl = createPrivacyPolicyController(null);
@@ -993,8 +1195,9 @@ test('PBT: privacy policy-controller state machine, generation/channel monotonic
   };
 
   const ctrl = createPrivacyPolicyController(port, 7);
+  const readyPromise = waitForPhase(ctrl, 'ready');
   const stop = ctrl.activate();
-  await flushMicrotasks();
+  await readyPromise;
   assert.equal(ctrl.getSnapshot().phase, 'ready', `${tag}: initial ready`);
   assert.equal(ctrl.getSnapshot().selection.mode, 'strict', `${tag}: initial strict`);
 
@@ -1004,6 +1207,16 @@ test('PBT: privacy policy-controller state machine, generation/channel monotonic
   const noConsent = await ctrl.apply();
   assert.equal(noConsent.ok, false, `${tag}: strict->ordinary requires consent`);
   assert.equal(noConsent.error.code, 'INVALID_INPUT', `${tag}: strict->ordinary INVALID_INPUT`);
+
+  // Port invalidation hint clears staged selection/consent immediately and reloads cleanly to ready
+  ctrl.acknowledgeOrdinary(true);
+  assert.equal(ctrl.getSnapshot().ordinaryConsent, true, `${tag}: consent staged before hint`);
+  for (const listener of [...portListeners]) listener();
+  assert.equal(ctrl.getSnapshot().phase, 'loading', `${tag}: hint resets to loading`);
+  assert.equal(ctrl.getSnapshot().selection, null, `${tag}: hint clears selection`);
+  assert.equal(ctrl.getSnapshot().ordinaryConsent, false, `${tag}: hint clears staged consent`);
+  await waitForPhase(ctrl, 'ready');
+  assert.equal(ctrl.getSnapshot().phase, 'ready', `${tag}: hint reload ready`);
 
   // Randomized valid mode transitions & consent checks
   for (let i = 0; i < 25; i++) {
@@ -1025,40 +1238,46 @@ test('PBT: privacy policy-controller state machine, generation/channel monotonic
     assert.equal(ctrl.getSnapshot().phase, 'ready', `${tag}: iter=${i} phase ready`);
   }
 
-  // 4. Microtask batching & reentrant mutator exclusion
+  // 4. Non-shadowed microtask catch-up pass & reentrant mutator exclusion:
+  //    Subscribe stable observer S BEFORE mutator A so S sees Pass 1 ('ordinary') AND Pass 2 catch-up ('strict'),
+  //    while mutator A is excluded from Pass 2 (mutatorRuns === 1), T throws safely, B sees 'strict', and late never runs!
   ctrl.choose('strict');
   if (currentMode !== 'strict') {
     await ctrl.apply();
   }
-  await flushMicrotasks();
-  const log = [];
+  await macrotaskTick();
+  const logS = [];
+  const logB = [];
   let mutatorRuns = 0;
   let lateRuns = 0;
   let unsubLate = () => {};
+  const unsubS = ctrl.subscribe(() => {
+    logS.push(`S:${ctrl.getSnapshot().proposedMode}`);
+  });
   const unsubA = ctrl.subscribe(() => {
     mutatorRuns++;
-    log.push(`A:${ctrl.getSnapshot().proposedMode}`);
     if (mutatorRuns === 1) {
       unsubLate = ctrl.subscribe(() => { lateRuns++; });
       ctrl.choose('strict');
     }
   });
   const unsubThrow = ctrl.subscribe(() => {
-    log.push(`T:${ctrl.getSnapshot().proposedMode}`);
     throw new Error('boom');
   });
   const unsubB = ctrl.subscribe(() => {
-    log.push(`B:${ctrl.getSnapshot().proposedMode}`);
+    logB.push(`B:${ctrl.getSnapshot().proposedMode}`);
   });
   ctrl.choose('ordinary');
-  await flushMicrotasks();
+  await macrotaskTick();
+  unsubS();
   unsubA();
   unsubThrow();
   unsubB();
   unsubLate();
+  assert.deepEqual(logS, ['S:ordinary', 'S:strict'], `${tag}: earlier observer S catches up on Pass 2`);
   assert.equal(mutatorRuns, 1, `${tag}: mutator A excluded from catch-up pass`);
   assert.equal(lateRuns, 0, `${tag}: mid-batch subscriber excluded from initial cohort`);
-  assert.equal(log.filter((x) => x.startsWith('B:')).at(-1), 'B:strict', `${tag}: stable observer B sees final state`);
+  assert.equal(logB.at(-1), 'B:strict', `${tag}: stable observer B after throwing observer sees final state`);
 
   // 5. Monotonicity & protocol-violation defenses (regression gen, changed channels, wrong apply increment/mode, hostile getter reply)
   nextGetOverride = () => ({ ok: true, value: makeSelection(currentMode, brokerGen - 1) });
@@ -1066,14 +1285,12 @@ test('PBT: privacy policy-controller state machine, generation/channel monotonic
   assert.equal(regressed.ok, false, `${tag}: generation regression rejected`);
   assert.equal(regressed.error.code, 'PROTOCOL_ERROR', `${tag}: regression PROTOCOL_ERROR`);
 
-  // Recover to ready then test changed brokeredChannels
   assert.equal((await ctrl.refresh()).ok, true, `${tag}: refresh recovers`);
   nextGetOverride = () => ({ ok: true, value: makeSelection(currentMode, brokerGen, ['relay']) });
   const changedCh = await ctrl.refresh();
   assert.equal(changedCh.ok, false, `${tag}: changed brokeredChannels rejected`);
   assert.equal(changedCh.error.code, 'PROTOCOL_ERROR', `${tag}: channels PROTOCOL_ERROR`);
 
-  // Recover then verify selectTransportMode returning wrong generation delta or wrong mode fails PROTOCOL_ERROR
   assert.equal((await ctrl.refresh()).ok, true, `${tag}: refresh recovers before apply mismatch`);
   ctrl.choose('ordinary');
   ctrl.acknowledgeOrdinary(true);
@@ -1085,7 +1302,6 @@ test('PBT: privacy policy-controller state machine, generation/channel monotonic
   nextSelectOverride = () => ({ ok: true, value: makeSelection('strict', brokerGen + 1) });
   assert.equal((await ctrl.apply()).error.code, 'PROTOCOL_ERROR', `${tag}: apply wrong returned mode rejected`);
 
-  // Hostile getter on reply must not execute
   let replyGetterHits = 0;
   nextGetOverride = () => {
     const obj = {};
@@ -1097,7 +1313,7 @@ test('PBT: privacy policy-controller state machine, generation/channel monotonic
   assert.equal(hostileRes.error.code, 'PROTOCOL_ERROR', `${tag}: hostile reply PROTOCOL_ERROR`);
   assert.equal(replyGetterHits, 0, `${tag}: hostile reply getter never executed`);
 
-  // Concurrent refresh returns BUSY; deactivation mid-flight returns CANCELLED
+  // Concurrent refresh AND apply return BUSY; deactivation mid-flight returns CANCELLED
   let releasePending;
   const pendingEntered = Promise.withResolvers();
   nextGetOverride = () => new Promise((resolve) => {
@@ -1106,15 +1322,26 @@ test('PBT: privacy policy-controller state machine, generation/channel monotonic
   });
   const p1 = ctrl.refresh();
   await pendingEntered.promise;
-  const busy = await ctrl.refresh();
-  assert.equal(busy.ok, false, `${tag}: concurrent refresh refused`);
-  assert.equal(busy.error.code, 'BUSY', `${tag}: concurrent BUSY`);
+  assert.equal((await ctrl.refresh()).error.code, 'BUSY', `${tag}: concurrent refresh BUSY`);
+  assert.equal((await ctrl.apply()).error.code, 'BUSY', `${tag}: concurrent apply BUSY`);
   stop();
   releasePending();
   const cancelled = await p1;
   assert.equal(cancelled.ok, false, `${tag}: deactivated in-flight refused`);
   assert.equal(cancelled.error.code, 'CANCELLED', `${tag}: deactivated CANCELLED`);
   assert.equal(ctrl.getSnapshot().phase, 'unavailable', `${tag}: phase unavailable after stop`);
+
+  // Unpinned controller handles runtime scope transitions by resetting and reloading cleanly
+  const dynamicCtrl = createPrivacyPolicyController(port);
+  const dynReady1 = waitForPhase(dynamicCtrl, 'ready');
+  const stopDyn = dynamicCtrl.activate();
+  await dynReady1;
+  currentScope = 8;
+  assert.equal(dynamicCtrl.getSnapshot().phase, 'loading', `${tag}: observed scope change triggers reload`);
+  await waitForPhase(dynamicCtrl, 'ready');
+  assert.equal(dynamicCtrl.getSnapshot().phase, 'ready', `${tag}: dynamic scope change reloads to ready`);
+  stopDyn();
+  currentScope = 7;
 
   // Invalid scope values fail closed with PROTOCOL_ERROR; mismatched expectedScope fails with LOCKED
   for (const badScope of [-1, -0, NaN, MAX_TRANSPORT_SELECTION_GENERATION + 1]) {
@@ -1131,24 +1358,28 @@ test('PBT: privacy policy-controller state machine, generation/channel monotonic
   sMismatch();
 });
 
-test('PBT: web diagnostics adapter localStorage key isolation (unconfigured & verified release) and safe failure handling', async () => {
-  const SEED = 0x0;
+test('PBT: web diagnostics adapter localStorage key isolation (unconfigured & verified release) and isolated storage failures', async () => {
+  const SEED = 0x51a7c007;
+  const rng = mulberry32(SEED);
   const tag = `seed=0x${SEED.toString(16)}`;
   const DIAG_KEY = 'p2p-offramp-diagnostics-v1';
   const FIXED_TIME_SEC = 1_700_000_000;
   const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
   const prevDateNow = Date.now;
-  const sampleInput = {
-    module: 'runtime',
-    errorCode: 'TIMEOUT',
-    operation: 'unlock',
-    routeState: 'unsupported',
-    chainNamespace: 'none',
-  };
+  const randomInput = () => ({
+    module: pick(rng, DIAGNOSTIC_MODULES),
+    errorCode: pick(rng, DIAGNOSTIC_ERRORS),
+    operation: pick(rng, DIAGNOSTIC_OPERATIONS),
+    routeState: pick(rng, DIAGNOSTIC_ROUTES),
+    chainNamespace: pick(rng, DIAGNOSTIC_CHAINS),
+  });
 
   try {
     Date.now = () => FIXED_TIME_SEC * 1000;
-    const backing = new Map([['unrelated-key', 'keep-me']]);
+    const backing = new Map([
+      ['unrelated-key', 'keep-me'],
+      [DIAG_KEY, JSON.stringify({ v: 1, events: [] })],
+    ]);
     const ops = [];
     Object.defineProperty(globalThis, 'window', {
       configurable: true,
@@ -1162,26 +1393,43 @@ test('PBT: web diagnostics adapter localStorage key isolation (unconfigured & ve
       },
     });
 
-    // 1. Default unconfigured shell (no release): record refuses RELEASE_UNAVAILABLE, collect returns configured=false and clears ring
+    // 1. Default unconfigured shell (no release): both record() and collectDiagnostics() clear stale DIAG_KEY while preserving unrelated-key!
     const unconfigured = createLocalDiagnostics();
-    assert.deepEqual(unconfigured.record(sampleInput), { ok: false, error: { code: 'RELEASE_UNAVAILABLE' } }, `${tag}: unconfigured record refused`);
+    assert.deepEqual(unconfigured.record(randomInput()), { ok: false, error: { code: 'RELEASE_UNAVAILABLE' } }, `${tag}: unconfigured record refused`);
+    assert.equal(backing.has(DIAG_KEY), false, `${tag}: unconfigured record clears stale DIAG_KEY`);
+    assert.equal(backing.get('unrelated-key'), 'keep-me', `${tag}: unconfigured record preserves unrelated-key`);
+    backing.set(DIAG_KEY, JSON.stringify({ v: 1, events: [] }));
+    assert.equal(backing.has(DIAG_KEY), true, `${tag}: stale DIAG_KEY re-seeded before collect`);
     const uncfgSnap = unconfigured.collectDiagnostics();
     assert.equal(uncfgSnap.ok, true, `${tag}: unconfigured collect ok`);
     assert.equal(uncfgSnap.value.configured, false, `${tag}: unconfigured configured=false`);
     assert.deepEqual(uncfgSnap.value.events, [], `${tag}: unconfigured empty events`);
+    assert.equal(backing.has(DIAG_KEY), false, `${tag}: unconfigured collect clears stale DIAG_KEY`);
+    assert.equal(backing.get('unrelated-key'), 'keep-me', `${tag}: unconfigured collect preserves unrelated-key`);
 
-    // 2. Verified release exercises read (getItem), write (setItem), and clear (removeItem) exclusively on DIAG_KEY
+    // 2. Verified release exercises read (getItem), write (setItem), and clear (removeItem) across randomized allowlisted DiagnosticInput batches!
     const f = releaseFixture((m) => { m.createdAt = FIXED_TIME_SEC - 3600; m.expiresAt = FIXED_TIME_SEC + 86_400; });
     const verified = await verifyRelease(f.bytes, f.envelope, [f.key], 0, { ...f.options, nowSeconds: () => FIXED_TIME_SEC });
     assert.equal(verified.ok, true, `${tag}: fixture release verified`);
     const configured = createLocalDiagnostics(verified.value);
-    assert.equal(configured.record(sampleInput).ok, true, `${tag}: configured record ok`);
-    assert.equal(backing.has(DIAG_KEY), true, `${tag}: record persisted under ${DIAG_KEY}`);
+    const expectedInputs = Array.from({ length: 12 }, () => randomInput());
+    for (let i = 0; i < expectedInputs.length; i++) {
+      assert.equal(configured.record(expectedInputs[i]).ok, true, `${tag}: iter=${i} configured record ok`);
+    }
+    assert.equal(backing.has(DIAG_KEY), true, `${tag}: records persisted under ${DIAG_KEY}`);
     const collected = configured.collectDiagnostics();
     assert.equal(collected.ok, true, `${tag}: configured collect ok`);
     assert.equal(collected.value.configured, true, `${tag}: configured=true`);
-    assert.equal(collected.value.events.length, 1, `${tag}: 1 event collected`);
-    assert.equal(collected.value.events[0].storageSchema, 1, `${tag}: storageSchema pinned to 1`);
+    assert.equal(collected.value.events.length, expectedInputs.length, `${tag}: all ${expectedInputs.length} randomized events collected`);
+    for (let i = 0; i < expectedInputs.length; i++) {
+      const ev = collected.value.events[i];
+      assert.equal(ev.storageSchema, 1, `${tag}: iter=${i} storageSchema pinned to 1`);
+      assert.equal(ev.module, expectedInputs[i].module, `${tag}: iter=${i} module`);
+      assert.equal(ev.errorCode, expectedInputs[i].errorCode, `${tag}: iter=${i} errorCode`);
+      assert.equal(ev.operation, expectedInputs[i].operation, `${tag}: iter=${i} operation`);
+      assert.equal(ev.routeState, expectedInputs[i].routeState, `${tag}: iter=${i} routeState`);
+      assert.equal(ev.chainNamespace, expectedInputs[i].chainNamespace, `${tag}: iter=${i} chainNamespace`);
+    }
     assert.equal(configured.clearDiagnostics().ok, true, `${tag}: clearDiagnostics ok`);
     assert.equal(backing.has(DIAG_KEY), false, `${tag}: ${DIAG_KEY} removed on clear`);
     assert.equal(backing.get('unrelated-key'), 'keep-me', `${tag}: unrelated localStorage key untouched`);
@@ -1192,22 +1440,37 @@ test('PBT: web diagnostics adapter localStorage key isolation (unconfigured & ve
     );
     assert.equal(ops.every(([, key]) => key === DIAG_KEY), true, `${tag}: adapter only ever accesses ${DIAG_KEY}`);
 
-    // 3. Throwing localStorage fails closed with STORAGE_UNAVAILABLE instead of throwing uncaught errors
+    // 3. Isolated storage failures: write-only throw (non-shadowed setItem failure), read-only throw, and remove-only throw!
+    let setCalls = 0;
     Object.defineProperty(globalThis, 'window', {
       configurable: true,
       writable: true,
       value: {
         localStorage: {
-          getItem() { throw new Error('storage blocked'); },
-          setItem() { throw new Error('storage blocked'); },
-          removeItem() { throw new Error('storage blocked'); },
+          getItem() { return null; },
+          setItem() { setCalls++; throw new Error('quota exceeded'); },
+          removeItem() {},
         },
       },
     });
-    const diagBlocked = createLocalDiagnostics(verified.value);
-    assert.deepEqual(diagBlocked.record(sampleInput), { ok: false, error: { code: 'STORAGE_UNAVAILABLE' } }, `${tag}: blocked record STORAGE_UNAVAILABLE`);
-    assert.deepEqual(diagBlocked.collectDiagnostics(), { ok: false, error: { code: 'STORAGE_UNAVAILABLE' } }, `${tag}: blocked collect STORAGE_UNAVAILABLE`);
-    assert.deepEqual(diagBlocked.clearDiagnostics(), { ok: false, error: { code: 'STORAGE_UNAVAILABLE' } }, `${tag}: blocked clear STORAGE_UNAVAILABLE`);
+    const writeBlocked = createLocalDiagnostics(verified.value);
+    assert.deepEqual(writeBlocked.record(randomInput()), { ok: false, error: { code: 'STORAGE_UNAVAILABLE' } }, `${tag}: write-only failure STORAGE_UNAVAILABLE`);
+    assert.equal(setCalls, 1, `${tag}: setItem genuinely reached (not shadowed by getItem)`);
+
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      writable: true,
+      value: {
+        localStorage: {
+          getItem() { throw new Error('read blocked'); },
+          setItem() {},
+          removeItem() { throw new Error('remove blocked'); },
+        },
+      },
+    });
+    const readRemoveBlocked = createLocalDiagnostics(verified.value);
+    assert.deepEqual(readRemoveBlocked.collectDiagnostics(), { ok: false, error: { code: 'STORAGE_UNAVAILABLE' } }, `${tag}: read failure STORAGE_UNAVAILABLE`);
+    assert.deepEqual(readRemoveBlocked.clearDiagnostics(), { ok: false, error: { code: 'STORAGE_UNAVAILABLE' } }, `${tag}: remove failure STORAGE_UNAVAILABLE`);
   } finally {
     Date.now = prevDateNow;
     if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
