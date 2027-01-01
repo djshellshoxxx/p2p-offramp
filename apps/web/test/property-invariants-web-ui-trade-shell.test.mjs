@@ -42,6 +42,22 @@ function randHex(rng, len) {
 
 const render = (component, props) => renderToStaticMarkup(createElement(component, props));
 const htmlText = s => renderToStaticMarkup(createElement('span', null, s)).slice(6, -7);
+function countOccurrences(haystack, needle) {
+  let count = 0;
+  let pos = 0;
+  while (needle.length > 0 && (pos = haystack.indexOf(needle, pos)) !== -1) {
+    count++;
+    pos += needle.length;
+  }
+  return count;
+}
+function withTimeout(promise, label, ms = 5000) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 // --- Reusable Vite + VM path-keyed child-reconciling hook harness (no jsdom, no string replacement hacks) ---
 const localPath = rel => fileURLToPath(new URL(rel, import.meta.url));
@@ -118,12 +134,13 @@ function createHookHost(code, bundleName, extraEnv = {}) {
     __hooks: null,
   };
   runInNewContext(
-    `globalThis.HTMLInputElement = class HTMLInputElement { constructor(v = '') { this.value = v; this.focused = 0; } focus() { this.focused++; } };\n${code}\n;globalThis.__vmJsonParse = JSON.parse;\nglobalThis.__vmArrayBuffer = arr => new Uint8Array(arr).buffer;\nglobalThis.__vmUint8Array = arr => new Uint8Array(arr);`,
+    `globalThis.HTMLInputElement = class HTMLInputElement { constructor(v = '') { this.value = v; this.focused = 0; } focus() { this.focused++; } };\n${code}\n;globalThis.__vmJsonParse = JSON.parse;\nglobalThis.__vmArrayBuffer = arr => new Uint8Array(arr).buffer;\nglobalThis.__vmZeroBuffer = len => new ArrayBuffer(len);\nglobalThis.__vmUint8Array = arr => new Uint8Array(arr);`,
     env,
   );
   const exportsObj = env[bundleName];
   const vmValue = value => env.__vmJsonParse(JSON.stringify(value));
   const vmArrayBuffer = arr => env.__vmArrayBuffer(arr);
+  const vmZeroBuffer = len => env.__vmZeroBuffer(len);
   const vmUint8Array = arr => env.__vmUint8Array(arr);
 
   function mount(exportName, initialProps, options = {}) {
@@ -351,6 +368,7 @@ function createHookHost(code, bundleName, extraEnv = {}) {
     env,
     vmValue,
     vmArrayBuffer,
+    vmZeroBuffer,
     vmUint8Array,
     mount,
     disposeAll() { for (const h of handles) h.unmount(); },
@@ -416,6 +434,7 @@ test('PBT: TradeTermsReview & TradeSummary inert display, source classes, warnin
     const tokenAddr = `0x${randHex(rng, 40)}`;
     const nowSeconds = isExpired ? '1700000900' : '1700000000';
     const rev = makeReview(rng, {
+      revision: String(700 + i),
       asset: isErc20
         ? { id: 'test-usd', kind: 'erc20', address: tokenAddr, decimals: ac.decimals }
         : { id: 'native', kind: 'native', address: null, decimals: ac.decimals },
@@ -443,15 +462,19 @@ test('PBT: TradeTermsReview & TradeSummary inert display, source classes, warnin
       assert.ok(html.includes(`<code class="exact"><bdi dir="ltr">${addr}</bdi></code>`), `${tag} iter=${i}: full address ${addr}`);
     }
 
-    // Critical warnings strictly precede payment instructions
+    // Critical warnings MUST be present (index >= 0) AND strictly precede payment instructions
     const instrIdx = html.indexOf('&lt;script&gt;');
+    const riskIdx = html.indexOf(htmlText(t.risk));
+    const safetyIdx = html.indexOf(htmlText(t.paymentSafetyTitle));
     assert.ok(instrIdx > 0, `${tag} iter=${i}: escaped instructions present`);
-    assert.ok(html.indexOf(htmlText(t.risk)) < instrIdx, `${tag} iter=${i}: settlement risk precedes instructions`);
-    assert.ok(html.indexOf(htmlText(t.paymentSafetyTitle)) < instrIdx, `${tag} iter=${i}: payment safety precedes instructions`);
+    assert.ok(riskIdx >= 0 && riskIdx < instrIdx, `${tag} iter=${i}: settlement risk present and precedes instructions`);
+    assert.ok(safetyIdx >= 0 && safetyIdx < instrIdx, `${tag} iter=${i}: payment safety present and precedes instructions`);
 
-    // Technical disclosure details exact fields
-    for (const fieldVal of [rev.deployment.id, rev.orderId, rev.revision, rev.sellerNonce, rev.privateAgreementSha256, rev.capabilitiesSha256]) {
-      assert.ok(html.includes(fieldVal), `${tag} iter=${i}: technical disclosure includes ${fieldVal.slice(0, 12)}`);
+    // Technical disclosure details exact <dt>/<dd> fields (unshadowed revision!)
+    assert.ok(html.includes(`<dt>${htmlText(t.deployment)}</dt><dd>${htmlText(rev.deployment.id)}</dd>`), `${tag} iter=${i}: exact deployment row`);
+    assert.ok(html.includes(`<dt>${htmlText(t.revision)}</dt><dd>${rev.revision}</dd>`), `${tag} iter=${i}: exact unshadowed revision row`);
+    for (const fieldVal of [rev.orderId, rev.sellerNonce, rev.privateAgreementSha256, rev.capabilitiesSha256]) {
+      assert.ok(html.includes(`<code class="exact"><bdi dir="ltr">${fieldVal}</bdi></code>`), `${tag} iter=${i}: technical disclosure exact code ${fieldVal.slice(0, 12)}`);
     }
     assert.ok(html.includes(htmlText(t.termsDigestUnavailable)), `${tag} iter=${i}: termsDigestUnavailable shown`);
 
@@ -493,14 +516,16 @@ test('PBT: TradeTermsReview & TradeSummary inert display, source classes, warnin
         { id: 'cap.ok', version: 'v3-clean' },
       ],
     },
+    unsupportedCapabilities: [],
   });
   const bidiHtml = render(TradeTermsReview, { review: bidiRev, nowSeconds: '1700000000', source: 'file' });
   assert.ok(bidiHtml.includes(htmlText(t.instructionsHidden)), `${tag}: bidi instructions hidden`);
   assert.equal(bidiHtml.includes('SECRET-BIDI-123'), false, `${tag}: hidden bidi instructions never leaked`);
-  assert.equal([...bidiHtml.matchAll(new RegExp(htmlText(t.versionHidden), 'g'))].length, 2, `${tag}: both newline and bidi capability versions hidden`);
+  assert.equal(countOccurrences(bidiHtml, htmlText(t.versionHidden)), 2, `${tag}: both newline and bidi capability versions hidden`);
   assert.equal(bidiHtml.includes('injected-nl'), false, `${tag}: newline capability version never leaked`);
   assert.equal(bidiHtml.includes('injected-bidi'), false, `${tag}: bidi capability version never leaked`);
   assert.ok(bidiHtml.includes('<bdi>v3-clean</bdi>'), `${tag}: clean capability version isolated in <bdi>`);
+  assert.equal(bidiHtml.includes(htmlText(t.capabilityUnsupported)), false, `${tag}: supported listed capabilities omit capabilityUnsupported tag`);
 
   const mixedRev = makeReview(rng, {
     agreement: { ...makeReview(rng).agreement, paymentInstructions: 'Bank P\u0430yment' },
@@ -624,7 +649,10 @@ test('PBT: TradeStatusCard exhaustive deriveTradeStatus matrix, PAYMENT_EVIDENCE
         assert.equal(stepMatches[4][2], undefined, `${tag} case=${i}: terminal done step omits aria-current`);
         sawUncheckedPay = true;
       }
-      assert.ok(html.includes(htmlText(stepCopy('done', view.progress.path))), `${tag} case=${i}: path-specific terminal step copy rendered`);
+      assert.ok(html.includes(htmlText(stepCopy('release', view.progress.path))), `${tag} case=${i}: path-specific 4th step (${view.progress.path}) copy rendered`);
+      if (view.progress.path === 'refund') {
+        assert.notEqual(stepCopy('release', 'refund'), stepCopy('release', 'release'), `${tag} case=${i}: refund step label differs from release step label`);
+      }
     } else {
       assert.equal(stepMatches.length, 0, `${tag} case=${i}: null progress omits progress list`);
     }
@@ -806,6 +834,7 @@ test('PBT: BackupVerificationForm SSR fail-closed + mounted passphrase wipe, siz
   try {
     let state = { state: 'locked' };
     let scope = 1;
+    let activeProfileId = profileId;
     const subs = new Set();
     const emit = () => { for (const fn of [...subs]) fn(); };
     const calls = [];
@@ -820,7 +849,7 @@ test('PBT: BackupVerificationForm SSR fail-closed + mounted passphrase wipe, siz
       subscribe: fn => { subs.add(fn); return () => subs.delete(fn); },
       getSnapshot: () => state,
       get current() { return state; },
-      get profileId() { return state.state === 'unlocked' ? profileId : null; },
+      get profileId() { return state.state === 'unlocked' ? activeProfileId : null; },
       selectionScope: () => scope,
       verifyBackup(bytes, passphrase, signal) {
         calls.push({ kind: 'verify', bytes, copy: Array.from(bytes), passphrase, signal });
@@ -881,7 +910,7 @@ test('PBT: BackupVerificationForm SSR fail-closed + mounted passphrase wipe, siz
     assert.equal(calls.length, 0, `${tag}: missing file makes 0 service calls`);
     assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert').map(textOf), [m.backupVerifyFileRequired], `${tag}: missing file shows backupVerifyFileRequired alert`);
 
-    // 2c. Oversized file (> MAX_BACKUP_BYTES) fails BEFORE calling arrayBuffer()
+    // 2c. Oversized file (> MAX_BACKUP_BYTES) fails BEFORE calling arrayBuffer(); exact MAX_BACKUP_BYTES is admitted (M1)!
     let oversizedReads = 0;
     passInput.value = 'SECRET_OVERSIZE';
     fileInput.files = [{ size: MAX_BACKUP_BYTES + 1, async arrayBuffer() { oversizedReads++; return host.vmArrayBuffer([1, 2, 3]); } }];
@@ -892,7 +921,15 @@ test('PBT: BackupVerificationForm SSR fail-closed + mounted passphrase wipe, siz
     assert.equal(calls.length, 0, `${tag}: oversized file makes 0 service calls`);
     assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert').map(textOf), [errorMessage('LIMIT_EXCEEDED')], `${tag}: oversized file shows LIMIT_EXCEEDED alert`);
 
-    // 2d. Valid verify with deferred reply: wipes inputs synchronously, enforces busy/readOnly, rejects duplicate submit, zeroizes buffer, renders receipt!
+    // Exact boundary file.size === MAX_BACKUP_BYTES passes pre-check and calls arrayBuffer() & verifyBackup (M1)
+    let exactReads = 0;
+    passInput.value = 'SECRET_EXACT_BOUNDARY';
+    fileInput.files = [{ size: MAX_BACKUP_BYTES, async arrayBuffer() { exactReads++; return host.vmArrayBuffer([9, 8, 7]); } }];
+    submitForm();
+    await inst.waitFor(tree => calls.length === 1 && textOf(tree).includes(receipt.envelopeSha256), 'exact MAX_BACKUP_BYTES boundary admitted');
+    assert.equal(exactReads, 1, `${tag}: exact MAX_BACKUP_BYTES passes pre-check and reads buffer`);
+
+    // 2d. Valid verify with deferred reply: wipes inputs synchronously, enforces busy/readOnly, rejects duplicate submit, tests LOCAL_LIMIT_REACHED collision on sibling form (M5), zeroizes buffer, renders receipt!
     const payloadBytes = [0xde, 0xad, 0xbe, 0xef, 0x42];
     passInput.value = 'SECRET_VALID_PASS';
     fileInput.value = 'backup.json';
@@ -900,30 +937,41 @@ test('PBT: BackupVerificationForm SSR fail-closed + mounted passphrase wipe, siz
     pendingVerify = Promise.withResolvers();
     pendingVerify.promise.catch(() => {});
     enteredVerify = Promise.withResolvers();
+    const sibPass = { value: 'SIB_PASS' };
+    const sibFile = { value: 'sib.json', files: [{ size: 3, async arrayBuffer() { return host.vmArrayBuffer([1, 2, 3]); } }] };
+    const sibForm = { elements: { namedItem: k => (k === 'verification-file' ? sibFile : sibPass) }, reset() { sibPass.value = ''; sibFile.value = ''; sibFile.files = []; } };
+    const instSib = host.mount('BackupVerificationForm', { services }, { formElement: sibForm });
     try {
       submitForm();
       assert.equal(passInput.value, '', `${tag}: valid verify wipes passphrase synchronously before await`);
       assert.equal(fileInput.value, '', `${tag}: valid verify clears fileInput value synchronously before await`);
-      await enteredVerify.promise;
+      await withTimeout(enteredVerify.promise, 'enteredVerify');
       inst.flush();
-      assert.ok(calls.length === 1 && Boolean(cancelBtn()), `${tag}: verify in-flight exposes cancel button`);
+      assert.ok(calls.length === 2 && Boolean(cancelBtn()), `${tag}: verify in-flight exposes cancel button`);
       assert.equal(findNodes(inst.tree, n => n.type === 'form')[0].props['aria-busy'], true, `${tag}: aria-busy=true during verify`);
       assert.equal(findNodes(inst.tree, n => n.props?.id === 'verification-passphrase')[0].props.readOnly, true, `${tag}: passphrase readOnly during verify`);
       assert.equal(findNodes(inst.tree, n => n.props?.id === 'verification-file')[0].props.disabled, true, `${tag}: file input disabled during verify`);
       assert.ok(textOf(inst.tree).includes(m.backupVerifying), `${tag}: displays backupVerifying status`);
       // Duplicate submit while pending is ignored!
       submitForm();
-      assert.equal(calls.length, 1, `${tag}: duplicate submit during pending verify ignored`);
-      assert.equal(calls[0].passphrase, 'SECRET_VALID_PASS', `${tag}: exact passphrase forwarded to verifyBackup`);
-      assert.deepEqual(calls[0].copy, payloadBytes, `${tag}: exact file bytes forwarded to verifyBackup`);
+      assert.equal(calls.length, 2, `${tag}: duplicate submit during pending verify ignored`);
+      assert.equal(calls[1].passphrase, 'SECRET_VALID_PASS', `${tag}: exact passphrase forwarded to verifyBackup`);
+      assert.deepEqual(calls[1].copy, payloadBytes, `${tag}: exact file bytes forwarded to verifyBackup`);
+      // Competing sibling form triggers runBoundedImport LOCAL_LIMIT_REACHED -> mapped to BUSY (M5)!
+      sibPass.value = 'SIB_PASS';
+      sibFile.files = [{ size: 3, async arrayBuffer() { return host.vmArrayBuffer([1, 2, 3]); } }];
+      findNodes(instSib.tree, n => n.type === 'form')[0].props.onSubmit({ preventDefault() {}, currentTarget: sibForm });
+      await instSib.waitFor(tree => textOf(tree).includes(errorMessage('BUSY')), 'sibling LOCAL_LIMIT_REACHED -> BUSY');
+      assert.deepEqual(findNodes(instSib.tree, n => n.props?.role === 'alert').map(textOf), [errorMessage('BUSY')], `${tag}: LOCAL_LIMIT_REACHED from runBoundedImport maps to BUSY`);
       pendingVerify.resolve(verifyReply);
       await pendingVerify.promise;
     } finally {
+      instSib.unmount();
       pendingVerify.resolve(host.vmValue({ ok: false, error: { code: 'CANCELLED' } }));
       pendingVerify = null;
     }
     await inst.waitFor(tree => textOf(tree).includes(receipt.envelopeSha256), 'verified receipt displayed');
-    assert.ok(calls[0].bytes.every(b => b === 0), `${tag}: runBoundedImport zeroizes imported backup byte buffer`);
+    assert.ok(calls[1].bytes.every(b => b === 0), `${tag}: runBoundedImport zeroizes imported backup byte buffer`);
     assert.ok(textOf(inst.tree).includes(m.backupVerified(receipt.profileId, receipt.revision)), `${tag}: receipt header rendered`);
     assert.ok(textOf(inst.tree).includes(receipt.backupSha256), `${tag}: receipt backupSha256 rendered`);
 
@@ -931,6 +979,54 @@ test('PBT: BackupVerificationForm SSR fail-closed + mounted passphrase wipe, siz
     findNodes(inst.tree, n => n.props?.id === 'verification-file')[0].props.onChange();
     inst.flush();
     assert.equal(textOf(inst.tree).includes(receipt.envelopeSha256), false, `${tag}: file onChange clears displayed receipt`);
+
+    // 2d2. M5: runBoundedImport LocalPolicyError mapping (spoofed file.size <= MAX_BACKUP_BYTES returning oversized ArrayBuffer -> LIMIT_EXCEEDED; negative file.size -> INVALID_INPUT)!
+    fileInput.files = [{ size: 10, async arrayBuffer() { return host.vmZeroBuffer(MAX_BACKUP_BYTES + 1); } }];
+    submitForm();
+    await inst.waitFor(tree => findNodes(tree, n => n.props?.role === 'alert').length === 1, 'spoofed oversized buffer LIMIT_EXCEEDED');
+    assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert').map(textOf), [errorMessage('LIMIT_EXCEEDED')], `${tag}: spoofed file buffer > MAX_BACKUP_BYTES maps to LIMIT_EXCEEDED`);
+
+    findNodes(inst.tree, n => n.props?.id === 'verification-file')[0].props.onChange();
+    inst.flush();
+    fileInput.files = [{ size: -1, async arrayBuffer() { return host.vmArrayBuffer([1]); } }];
+    submitForm();
+    await inst.waitFor(tree => findNodes(tree, n => n.props?.role === 'alert').length === 1, 'negative file size INVALID_INPUT');
+    assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert').map(textOf), [errorMessage('INVALID_INPUT')], `${tag}: negative file.size in runBoundedImport maps to INVALID_INPUT`);
+
+    // 2d3. H3: Cross-profile receipt visibility guard (BackupVerificationForm.tsx:65 & :49)!
+    // (a) Returned receipt whose profileId !== services.profileId MUST NOT render!
+    const foreignReceipt = { ...receipt, profileId: randHex(rng, 32), envelopeSha256: randHex(rng, 64), backupSha256: randHex(rng, 64) };
+    assert.notEqual(foreignReceipt.profileId, activeProfileId, `${tag}: foreign receipt profileId differs from active`);
+    verifyReply = host.vmValue({ ok: true, value: foreignReceipt });
+    fileInput.files = [{ size: 3, async arrayBuffer() { return host.vmArrayBuffer([1, 2, 3]); } }];
+    const callsBeforeForeign = calls.length;
+    submitForm();
+    await inst.waitFor(tree => calls.length === callsBeforeForeign + 1 && findNodes(tree, n => n.type === 'form')[0]?.props['aria-busy'] === false, 'foreign receipt settled');
+    assert.equal(textOf(inst.tree).includes(foreignReceipt.envelopeSha256), false, `${tag}: cross-profile receipt hidden by profileId guard (BackupVerificationForm.tsx:65)`);
+    assert.equal(textOf(inst.tree).includes(foreignReceipt.profileId), false, `${tag}: foreign profileId never rendered`);
+
+    // (b) Switching services.profileId mid-flight without bumping scope invalidates current() (BackupVerificationForm.tsx:49) so late receipt is ignored!
+    verifyReply = host.vmValue({ ok: true, value: receipt });
+    pendingVerify = Promise.withResolvers();
+    pendingVerify.promise.catch(() => {});
+    enteredVerify = Promise.withResolvers();
+    fileInput.files = [{ size: 3, async arrayBuffer() { return host.vmArrayBuffer([4, 5, 6]); } }];
+    try {
+      submitForm();
+      await withTimeout(enteredVerify.promise, 'enteredVerify mid-flight profileId swap');
+      activeProfileId = foreignReceipt.profileId;
+      pendingVerify.resolve(host.vmValue({ ok: true, value: foreignReceipt }));
+      await pendingVerify.promise;
+    } finally {
+      pendingVerify.resolve(host.vmValue({ ok: false, error: { code: 'CANCELLED' } }));
+      pendingVerify = null;
+    }
+    await inst.waitFor(tree => findNodes(tree, n => n.type === 'form')[0]?.props['aria-busy'] === false, 'mid-flight profileId swap settled');
+    assert.equal(textOf(inst.tree).includes(foreignReceipt.envelopeSha256), false, `${tag}: mid-flight profileId change vetoes late receipt (BackupVerificationForm.tsx:49)`);
+    activeProfileId = profileId;
+    scope++;
+    emit();
+    inst.flush();
 
     // 2e. CONFLICT -> backupVerifyMismatch; generic error -> errorMessage(code); throwing -> STORAGE_UNAVAILABLE
     for (const [reply, throwing, expectedAlert] of [
@@ -995,7 +1091,7 @@ test('PBT: BackupVerificationForm SSR fail-closed + mounted passphrase wipe, siz
       checkBtn().props.onClick();
       await inst.waitFor(tree => calls.length === beforeScope + 1, 'check pending before scope change');
       const scopeSignal = calls[beforeScope].signal;
-      scope = 3;
+      scope = scope + 1;
       emit();
       inst.flush();
       assert.equal(scopeSignal.aborted, true, `${tag}: scope change aborts in-flight request`);
@@ -1057,8 +1153,10 @@ test('PBT: UnlockForm & ExportForm SSR + mounted inventory choices, passphrase w
     },
   });
   try {
-    // 2a. UnlockForm lifecycle: inventory populate/click, invalid profile, passphrase wipe, busy/duplicate guard, error, success onCancel, cancel button
+    // 2a. UnlockForm lifecycle: inventory populate/click, invalid profile, passphrase wipe, busy/duplicate guard, error, success onCancel, cancel button, useInventory abort/reject (M4)
     let listReply = host.vmValue({ ok: true, value: { profileIds: [pidA, pidB], truncated: true } });
+    let pendingList = null;
+    let listRejects = false;
     const listSignals = [];
     const unlockCalls = [];
     let pendingUnlock = null;
@@ -1066,7 +1164,8 @@ test('PBT: UnlockForm & ExportForm SSR + mounted inventory choices, passphrase w
     const unlockServices = {
       listProfiles(signal) {
         listSignals.push(signal);
-        return Promise.resolve(listReply);
+        if (listRejects) return Promise.reject(new Error('LIST_BOOM'));
+        return pendingList ? pendingList.promise : Promise.resolve(listReply);
       },
       unlock(id, secret, signal) {
         unlockCalls.push({ id, secret, signal });
@@ -1083,6 +1182,31 @@ test('PBT: UnlockForm & ExportForm SSR + mounted inventory choices, passphrase w
       reset() { unlockResets++; unlockFields.profile.value = ''; unlockFields.passphrase.value = ''; },
       querySelector(sel) { return { focus() { unlockFocusSelectors.push(sel); } }; },
     };
+
+    // M4: useInventory unmount aborts listProfiles signal & ignores aborted reply!
+    pendingList = Promise.withResolvers();
+    pendingList.promise.catch(() => {});
+    const instAbortList = host.mount('UnlockForm', { services: unlockServices, onCancel: () => { cancelCount++; } }, { formElement: unlockFormEl });
+    try {
+      const abortSig = listSignals[0];
+      assert.equal(abortSig.aborted, false, `${tag}: useInventory signal active while mounted`);
+      instAbortList.unmount();
+      assert.equal(abortSig.aborted, true, `${tag}: useInventory unmount aborts pending listProfiles signal (VaultForms.tsx:25)`);
+      pendingList.resolve(listReply);
+      await pendingList.promise;
+    } finally {
+      pendingList.resolve(host.vmValue({ ok: false, error: { code: 'CANCELLED' } }));
+      pendingList = null;
+    }
+
+    // M4: useInventory rejection fallback renders m.inventoryUnavailable (VaultForms.tsx:24)!
+    listRejects = true;
+    const instRejectList = host.mount('UnlockForm', { services: unlockServices, onCancel: () => { cancelCount++; } }, { formElement: unlockFormEl });
+    await instRejectList.waitFor(tree => textOf(tree).includes(m.inventoryUnavailable), 'rejected listProfiles fallback');
+    assert.ok(textOf(instRejectList.tree).includes(m.inventoryUnavailable), `${tag}: rejected listProfiles shows inventoryUnavailable`);
+    instRejectList.unmount();
+    listRejects = false;
+    unlockFocusSelectors.length = 0;
 
     const instU = host.mount('UnlockForm', { services: unlockServices, onCancel: () => { cancelCount++; } }, { formElement: unlockFormEl });
     assert.deepEqual(unlockFocusSelectors, ['input'], `${tag}: UnlockForm without initialProfileId focuses first input`);
@@ -1144,7 +1268,7 @@ test('PBT: UnlockForm & ExportForm SSR + mounted inventory choices, passphrase w
     await instU.waitFor(tree => textOf(tree).includes(errorMessage('PROTOCOL_ERROR')), 'unlock thrown PROTOCOL_ERROR');
     assert.deepEqual(findNodes(instU.tree, n => n.props?.role === 'alert').map(textOf), [errorMessage('PROTOCOL_ERROR')], `${tag}: rejected unlock renders PROTOCOL_ERROR`);
 
-    // Cancel button aborts pending unlock, resets form, and calls onCancel
+    // Cancel button aborts pending unlock, resets form, calls onCancel once, and suppresses late ok:true reply (L2)!
     pendingUnlock = Promise.withResolvers();
     pendingUnlock.promise.catch(() => {});
     unlockFields.profile.value = pidA;
@@ -1163,6 +1287,8 @@ test('PBT: UnlockForm & ExportForm SSR + mounted inventory choices, passphrase w
       pendingUnlock.resolve(host.vmValue({ ok: false, error: { code: 'CANCELLED' } }));
       pendingUnlock = null;
     }
+    instU.flush();
+    assert.equal(cancelCount, 1, `${tag}: late ok:true reply after cancel never invokes onCancel again`);
     instU.unmount();
 
     // UnlockForm with initialProfileId focuses input[name="passphrase"], handles failed inventory, and success calls onCancel
@@ -1187,14 +1313,18 @@ test('PBT: UnlockForm & ExportForm SSR + mounted inventory choices, passphrase w
     assert.equal(cancelCount, 2, `${tag}: successful unlock invokes onCancel`);
     instU2.unmount();
 
-    // 2b. ExportForm lifecycle: empty inventory, refresh requery, profileInvalid, consentRequired, error/throw/auth guards, ciphertext download + revoke timer!
+    // 2b. ExportForm lifecycle: stale refresh abort guard (M4), empty inventory, profileInvalid, consentRequired, error/throw/auth guards, ciphertext download + revoke timer!
     let exportListCalls = 0;
+    const exportListSignals = [];
+    const exportListDeferred = [];
     const exportCalls = [];
     let exportReply = null;
     let exportThrows = false;
     const exportServices = {
-      listProfiles() {
+      listProfiles(signal) {
         exportListCalls++;
+        exportListSignals.push(signal);
+        if (exportListDeferred.length > 0) return exportListDeferred.shift().promise;
         return Promise.resolve(host.vmValue({ ok: true, value: { profileIds: [], truncated: false } }));
       },
       exportEncrypted(id, signal) {
@@ -1205,14 +1335,25 @@ test('PBT: UnlockForm & ExportForm SSR + mounted inventory choices, passphrase w
     };
     const exportFields = { profile: { value: 'BAD' }, consent: { checked: false } };
     const exportFormEl = { elements: { namedItem: name => exportFields[name] ?? null } };
+    const staleListGate = Promise.withResolvers();
+    staleListGate.promise.catch(() => {});
+    exportListDeferred.push(staleListGate);
     const instE = host.mount('ExportForm', { services: exportServices, refresh: 0 });
-    await instE.waitFor(tree => textOf(tree).includes(m.inventoryEmpty), 'export empty inventory');
     assert.equal(exportListCalls, 1, `${tag}: ExportForm loads inventory on mount`);
-
-    // Refresh prop increments requery count
-    instE.rerender({ services: exportServices, refresh: 1 });
-    await instE.waitFor(() => exportListCalls === 2, 'export refresh requery');
-    assert.equal(exportListCalls, 2, `${tag}: refresh prop triggers single bounded requery`);
+    try {
+      // Rerender refresh=1 while refresh=0 listProfiles is still pending -> aborts signal 0 and loads fresh empty inventory!
+      instE.rerender({ services: exportServices, refresh: 1 });
+      assert.equal(exportListSignals[0].aborted, true, `${tag}: refresh bump aborts prior in-flight listProfiles`);
+      await instE.waitFor(tree => exportListCalls === 2 && textOf(tree).includes(m.inventoryEmpty), 'export refresh requery empty');
+      // Now resolve aborted call 0 with stale [pidA] on the STILL-MOUNTED form -> MUST be ignored (VaultForms.tsx:23)!
+      staleListGate.resolve(host.vmValue({ ok: true, value: { profileIds: [pidA], truncated: false } }));
+      await staleListGate.promise;
+    } finally {
+      staleListGate.resolve(host.vmValue({ ok: false, error: { code: 'CANCELLED' } }));
+    }
+    instE.flush();
+    assert.equal(textOf(instE.tree).includes(pidA), false, `${tag}: aborted listProfiles reply ignored on mounted form (VaultForms.tsx:23)`);
+    assert.ok(textOf(instE.tree).includes(m.inventoryEmpty), `${tag}: fresh inventory preserved over stale aborted reply`);
 
     const submitExport = () => findNodes(instE.tree, n => n.type === 'form')[0].props.onSubmit({ preventDefault() {}, currentTarget: exportFormEl });
     submitExport();
@@ -1283,8 +1424,12 @@ test('PBT: CreateForm capacity gate, secret wiping, consent validation, cancel r
     const createCalls = [];
     const doneResults = [];
     let pendingCreate = null;
+    let lastListPromise = null;
     const services = {
-      listProfiles: () => Promise.resolve(inventoryReply),
+      listProfiles: () => {
+        lastListPromise = Promise.resolve(inventoryReply);
+        return lastListPromise;
+      },
       create(secret, signal) {
         createCalls.push({ secret, signal });
         return pendingCreate.promise;
@@ -1311,10 +1456,16 @@ test('PBT: CreateForm capacity gate, secret wiping, consent validation, cancel r
     assert.equal(findNodes(instTrunc.tree, n => n.type === 'button' && n.props.type === 'submit')[0].props.disabled, true, `${tag}: truncated inventory disables Create submit`);
     instTrunc.unmount();
 
-    // 3. Normal non-full inventory: passphrase mismatch, consent missing, error, cancel, and durable success even after unmount!
-    inventoryReply = host.vmValue({ ok: true, value: { profileIds: [randHex(rng, 32)], truncated: false } });
+    // 3. Exact MAX_VAULT_PROFILES - 1 (15 profiles) keeps Submit enabled and omits capacityReached (M1)!
+    inventoryReply = host.vmValue({
+      ok: true,
+      value: { profileIds: Array.from({ length: MAX_VAULT_PROFILES - 1 }, (_, i) => String(i + 1).padStart(32, '0')), truncated: false },
+    });
     const inst = host.mount('CreateForm', { services, onDone: id => doneResults.push(id) }, { formElement: formEl });
-    await inst.waitFor(tree => findNodes(tree, n => n.type === 'button' && n.props.type === 'submit')[0]?.props.disabled === false, 'create enabled');
+    await lastListPromise;
+    inst.flush();
+    assert.equal(findNodes(inst.tree, n => n.type === 'button' && n.props.type === 'submit')[0].props.disabled, false, `${tag}: MAX_VAULT_PROFILES - 1 keeps Create submit enabled`);
+    assert.equal(textOf(inst.tree).includes(m.capacityReached(MAX_VAULT_PROFILES)), false, `${tag}: MAX_VAULT_PROFILES - 1 omits capacityReached alert`);
 
     const submitCreate = () => findNodes(inst.tree, n => n.type === 'form')[0].props.onSubmit({ preventDefault() {}, currentTarget: formEl });
 
@@ -1402,7 +1553,7 @@ test('PBT: CreateForm capacity gate, secret wiping, consent validation, cancel r
       assert.equal(pendingSignal.aborted, true, `${tag}: unmount aborts pending create signal`);
       pendingCreate.resolve(host.vmValue({ ok: true, value: { profileId: createdId } }));
       await pendingCreate.promise;
-      await doneGate.promise;
+      await withTimeout(doneGate.promise, 'CreateForm durable onDone');
     } finally {
       pendingCreate.resolve(host.vmValue({ ok: false, error: { code: 'CANCELLED' } }));
       pendingCreate = null;
@@ -1435,11 +1586,12 @@ test('PBT: RestoreForm pre-read size guard, secret/buffer zeroization, ALL 5 UNC
     let restoreReply = null;
     let restoreThrows = false;
     let listReply = host.vmValue({ ok: true, value: { profileIds: [listedId], truncated: false } });
+    let pendingList = null;
     let listCalls = 0;
     const services = {
       listProfiles() {
         listCalls++;
-        return Promise.resolve(listReply);
+        return pendingList ? pendingList.promise : Promise.resolve(listReply);
       },
       restore(bytes, source, secret, signal) {
         restoreCalls.push({ bytes, copy: Array.from(bytes), source, secret, signal });
@@ -1476,12 +1628,12 @@ test('PBT: RestoreForm pre-read size guard, secret/buffer zeroization, ALL 5 UNC
     const reconcileBtn = () => findNodes(inst.tree, n => n.type === 'button' && textOf(n) === m.reconcile)[0];
     const cancelBtn = () => findNodes(inst.tree, n => n.type === 'button' && textOf(n) === m.cancel)[0];
 
-    const fillValid = (bytes = [10, 20, 30, 40]) => {
+    const fillValid = (bytes = [10, 20, 30, 40], sizeOverride = bytes.length) => {
       fields.source.value = 'SRC_PASS';
       fields.passphrase.value = 'NEW_PASS_1234';
       fields.confirm.value = 'NEW_PASS_1234';
       fields.consent.checked = true;
-      fields.file.files = [{ size: bytes.length, async arrayBuffer() { return host.vmArrayBuffer(bytes); } }];
+      fields.file.files = [{ size: sizeOverride, async arrayBuffer() { return host.vmArrayBuffer(bytes); } }];
     };
 
     // 1. Pre-flight validation guards (missing file, oversized file BEFORE arrayBuffer(), mismatch, missing consent) all wipe ALL 3 secrets synchronously!
@@ -1515,13 +1667,13 @@ test('PBT: RestoreForm pre-read size guard, secret/buffer zeroization, ALL 5 UNC
     assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert').map(textOf), [m.restoreConsentRequired], `${tag}: missing consent alert`);
     assert.equal(restoreCalls.length, 0, `${tag}: failed validations make 0 restore calls`);
 
-    // 2. Clean restore: zeroizes bytes, resets form, calls onInventoryChanged, renders restored notice & openRestored button!
-    fillValid([0xaa, 0xbb, 0xcc]);
+    // 2. Clean restore at exact MAX_BACKUP_BYTES boundary (M1): zeroizes bytes, resets form, calls onInventoryChanged, renders restored notice & openRestored button!
+    fillValid([0xaa, 0xbb, 0xcc], MAX_BACKUP_BYTES);
     restoreReply = host.vmValue({ ok: true, value: { newProfileId: restoredId, records: 4 } });
     const resetsBefore = resets;
     submitRestore();
-    await inst.waitFor(tree => textOf(tree).includes(m.openRestored), 'restore succeeded');
-    assert.equal(restoreCalls.length, 1, `${tag}: 1 restore call made`);
+    await inst.waitFor(tree => textOf(tree).includes(m.openRestored), 'restore succeeded at MAX_BACKUP_BYTES');
+    assert.equal(restoreCalls.length, 1, `${tag}: exact MAX_BACKUP_BYTES admitted and 1 restore call made`);
     assert.deepEqual(restoreCalls[0].copy, [0xaa, 0xbb, 0xcc], `${tag}: exact bytes passed to restore`);
     assert.ok(restoreCalls[0].bytes.every(b => b === 0), `${tag}: RestoreForm zeroizes backup byte array after restore`);
     assert.ok(resets > resetsBefore, `${tag}: successful restore resets form`);
@@ -1530,11 +1682,12 @@ test('PBT: RestoreForm pre-read size guard, secret/buffer zeroization, ALL 5 UNC
     findNodes(inst.tree, n => n.type === 'button' && textOf(n) === m.openRestored)[0].props.onClick();
     assert.deepEqual(openedIds, [restoredId], `${tag}: openRestored button calls onOpenRestored(newProfileId)`);
 
-    // 3. Definite (non-uncertain) error keeps uncertain=false and submit enabled!
+    // 3. Definite (non-uncertain) error IMMEDIATELY clears stale confirmedProfileId (H4), keeps uncertain=false and submit enabled!
     fillValid();
     restoreReply = host.vmValue({ ok: false, error: { code: 'INVALID_INPUT' } });
     submitRestore();
     await inst.waitFor(tree => findNodes(tree, n => n.props?.role === 'alert').length === 1, 'definite restore error');
+    assert.equal(textOf(inst.tree).includes(m.openRestored), false, `${tag}: new submit clears stale openRestored button (VaultForms.tsx:277)`);
     assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert').map(textOf), [errorMessage('INVALID_INPUT')], `${tag}: definite error shows errorMessage`);
     assert.equal(submitBtn().props.disabled, false, `${tag}: definite error keeps Submit enabled`);
     assert.equal(reconcileBtn(), undefined, `${tag}: definite error shows no reconcile prompt`);
@@ -1546,10 +1699,32 @@ test('PBT: RestoreForm pre-read size guard, secret/buffer zeroization, ALL 5 UNC
       restoreReply = outcome === 'THROW' ? null : host.vmValue({ ok: false, error: { code: outcome } });
       submitRestore();
       await inst.waitFor(tree => Boolean(reconcileBtn()), `uncertain restore ${outcome}`);
+      // L1: starting a new restore clears prior reconciled inventory list (VaultForms.tsx:289)!
+      assert.equal(textOf(inst.tree).includes(m.reconciledTitle(1)), false, `${tag} outcome=${outcome}: new restore clears stale reconciled inventory (VaultForms.tsx:289)`);
       assert.equal(submitBtn().props.disabled, true, `${tag} outcome=${outcome}: uncertain restore disables Submit`);
       assert.ok(textOf(inst.tree).includes(m.restoreUncertain), `${tag} outcome=${outcome}: displays restoreUncertain warning`);
 
       if (outcome === 'CANCELLED') {
+        // M3: Pending reconcile disables reconcile button (checking=true), ignores duplicate clicks, and handles rejected listProfiles -> PROTOCOL_ERROR!
+        pendingList = Promise.withResolvers();
+        pendingList.promise.catch(() => {});
+        const listBeforePending = listCalls;
+        try {
+          reconcileBtn().props.onClick();
+          inst.flush();
+          assert.equal(listCalls, listBeforePending + 1, `${tag}: reconcile dispatches listProfiles`);
+          assert.equal(reconcileBtn().props.disabled, true, `${tag}: pending reconcile disables reconcile button (VaultForms.tsx:336)`);
+          reconcileBtn().props.onClick();
+          assert.equal(listCalls, listBeforePending + 1, `${tag}: duplicate reconcile click ignored while checking (VaultForms.tsx:255)`);
+          pendingList.reject(new Error('RECONCILE_BOOM'));
+          await pendingList.promise.catch(() => {});
+        } finally {
+          pendingList = null;
+        }
+        await inst.waitFor(tree => textOf(tree).includes(errorMessage('PROTOCOL_ERROR')), 'reconcile rejection PROTOCOL_ERROR');
+        assert.equal(submitBtn().props.disabled, true, `${tag}: rejected reconcile keeps Submit disarmed`);
+        assert.equal(reconcileBtn().props.disabled, false, `${tag}: rejected reconcile re-enables reconcile button`);
+
         // Reconcile with TRUNCATED inventory -> keeps uncertain=true & Submit DISABLED!
         listReply = host.vmValue({ ok: true, value: { profileIds: [listedId], truncated: true } });
         const listBefore = listCalls;
@@ -1575,15 +1750,16 @@ test('PBT: RestoreForm pre-read size guard, secret/buffer zeroization, ALL 5 UNC
     }
     restoreThrows = false;
 
-    // 5. Clicking Cancel while restore is in-flight aborts signal and transitions straight to uncertain=true!
+    // 5. Clicking Cancel while restore is in-flight aborts signal, transitions straight to uncertain=true, and suppresses late ok:true reply before unmount (L2)!
     fillValid();
     pendingRestore = Promise.withResolvers();
     pendingRestore.promise.catch(() => {});
     enteredRestore = Promise.withResolvers();
     const beforeCancel = restoreCalls.length;
+    const changesBeforeCancel = inventoryChanges;
     try {
       submitRestore();
-      await enteredRestore.promise;
+      await withTimeout(enteredRestore.promise, 'enteredRestore');
       inst.flush();
       assert.ok(restoreCalls.length === beforeCancel + 1 && Boolean(cancelBtn()), `${tag}: restore in-flight exposes cancel button`);
       const sig = restoreCalls[beforeCancel].signal;
@@ -1598,7 +1774,24 @@ test('PBT: RestoreForm pre-read size guard, secret/buffer zeroization, ALL 5 UNC
       pendingRestore.resolve(host.vmValue({ ok: false, error: { code: 'CANCELLED' } }));
       pendingRestore = null;
     }
-    inst.unmount();
+    inst.flush();
+    assert.equal(textOf(inst.tree).includes(m.openRestored), false, `${tag}: late ok:true after cancel never reveals openRestored (L2)`);
+    assert.equal(inventoryChanges, changesBeforeCancel, `${tag}: late ok:true after cancel never calls onInventoryChanged (L2)`);
+
+    // 6. M3: Unmounting while reconcile() is pending suppresses post-unmount onInventoryChanged (VaultForms.tsx:259)!
+    pendingList = Promise.withResolvers();
+    pendingList.promise.catch(() => {});
+    const changesBeforeUnmountReconcile = inventoryChanges;
+    try {
+      reconcileBtn().props.onClick();
+      inst.unmount();
+      pendingList.resolve(host.vmValue({ ok: true, value: { profileIds: [listedId], truncated: false } }));
+      await pendingList.promise;
+    } finally {
+      pendingList.resolve(host.vmValue({ ok: false, error: { code: 'CANCELLED' } }));
+      pendingList = null;
+    }
+    assert.equal(inventoryChanges, changesBeforeUnmountReconcile, `${tag}: unmounted reconcile never invokes onInventoryChanged (VaultForms.tsx:259)`);
   } finally {
     host.disposeAll();
   }
@@ -1687,6 +1880,7 @@ test('PBT: TradeDraftPanel SSR + mounted field/UTF-8/deadline validation, 1s tim
     const emit = () => { for (const fn of [...subs]) fn(); };
     const actions = [];
     let pendingReview = null;
+    let postReviewGate = null;
     let currentIdentity = host.vmValue(identityObj);
     let snap = host.vmValue({
       unlocked: true,
@@ -1697,10 +1891,10 @@ test('PBT: TradeDraftPanel SSR + mounted field/UTF-8/deadline validation, 1s tim
       library: {
         library: {
           repeatDefaultSlot: 0,
-          templates: [{
-            slot: 0,
-            defaults: identityObj.defaults,
-          }],
+          templates: [
+            { slot: 0, defaults: identityObj.defaults },
+            { slot: 1, defaults: { ...identityObj.defaults, fiatCurrency: 'EUR' } },
+          ],
         },
       },
       status: 'saved',
@@ -1708,7 +1902,10 @@ test('PBT: TradeDraftPanel SSR + mounted field/UTF-8/deadline validation, 1s tim
 
     const drafts = {
       subscribe: fn => { subs.add(fn); return () => subs.delete(fn); },
-      getSnapshot: () => snap,
+      getSnapshot() {
+        if (postReviewGate) { postReviewGate.resolve(); postReviewGate = null; }
+        return snap;
+      },
       currentIdentity: () => currentIdentity,
       edit(field, value) { actions.push({ kind: 'edit', field, value }); },
       load() { actions.push({ kind: 'load' }); return Promise.resolve(); },
@@ -1727,6 +1924,7 @@ test('PBT: TradeDraftPanel SSR + mounted field/UTF-8/deadline validation, 1s tim
 
     const inst = host.mount('TradeDraftPanel', { drafts });
     const btnByText = label => findNodes(inst.tree, n => n.type === 'button' && textOf(n) === label)[0];
+    const btnsByText = label => findNodes(inst.tree, n => n.type === 'button' && textOf(n) === label);
     const checkboxes = () => findNodes(inst.tree, n => n.type === 'input' && n.props.type === 'checkbox');
     const reviewSubmit = () => findNodes(inst.tree, n => n.type === 'button' && n.props.type === 'submit')[0];
 
@@ -1736,14 +1934,18 @@ test('PBT: TradeDraftPanel SSR + mounted field/UTF-8/deadline validation, 1s tim
     assert.equal(intervals.size, 1, `${tag}: 1s display clock interval registered for deadlines`);
     assert.equal([...intervals.values()][0].ms, 1000, `${tag}: display clock interval is 1000ms`);
 
-    // 2b. Template action buttons & already-selected setRepeatDefault disabled
-    assert.equal(btnByText(textCopy.setRepeatDefault).props.disabled, true, `${tag}: setRepeatDefault disabled for current repeatDefaultSlot`);
+    // 2b. Template action buttons: slot 0 setRepeatDefault disabled, slot 1 setRepeatDefault enabled & clickable (L1)!
+    const repeatBtns = btnsByText(textCopy.setRepeatDefault);
+    assert.equal(repeatBtns.length, 2, `${tag}: 2 template rows render 2 setRepeatDefault buttons`);
+    assert.equal(repeatBtns[0].props.disabled, true, `${tag}: setRepeatDefault disabled for current repeatDefaultSlot=0`);
+    assert.equal(repeatBtns[1].props.disabled, false, `${tag}: setRepeatDefault enabled for non-default slot=1`);
     btnByText(textCopy.loadTemplates).props.onClick();
     btnByText(textCopy.newBlank).props.onClick();
     btnByText(textCopy.useRepeatDefault).props.onClick();
     btnByText(textCopy.clearRepeatDefault).props.onClick();
     btnByText(textCopy.useTemplate).props.onClick();
     btnByText(textCopy.removeTemplate).props.onClick();
+    repeatBtns[1].props.onClick();
     // Change template slot select to 3 and click Save template
     findNodes(inst.tree, n => n.props?.id === 'template-slot')[0].props.onChange({ currentTarget: { value: '3' } });
     inst.flush();
@@ -1757,27 +1959,55 @@ test('PBT: TradeDraftPanel SSR + mounted field/UTF-8/deadline validation, 1s tim
       { kind: 'preview', change: { kind: 'set-repeat-default', slot: null } },
       { kind: 'apply', slot: 0 },
       { kind: 'preview', change: { kind: 'remove-template', slot: 0 } },
+      { kind: 'preview', change: { kind: 'set-repeat-default', slot: 1 } },
       { kind: 'previewPut', slot: 3 },
       { kind: 'edit', field: 'fiatCurrency', value: 'EUR' },
     ], `${tag}: all template & edit buttons dispatch exact controller actions`);
 
-    // 2c. Empty paymentInstructions requires ALL THREE checkboxes (amounts + identities + empty) before reviewSubmit enables!
+    // 2c. H2a + H2b: Unconsented form.onSubmit (Enter key) makes 0 review calls; empty paymentInstructions requires ALL 3 checkboxes and forwards emptyInstructions=true!
     assert.equal(checkboxes().length, 3, `${tag}: empty instructions renders 3 consent checkboxes`);
     assert.equal(reviewSubmit().props.disabled, true, `${tag}: review disabled before consents`);
+    const actionsBeforeUnconsented = actions.length;
+    findNodes(inst.tree, n => n.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+    assert.equal(actions.length, actionsBeforeUnconsented, `${tag}: unconsented form.onSubmit makes 0 drafts.review calls (TradeDraftPanel.tsx:113)`);
     checkboxes()[0].props.onChange({ currentTarget: { checked: true } });
     checkboxes()[1].props.onChange({ currentTarget: { checked: true } });
     inst.flush();
     assert.equal(reviewSubmit().props.disabled, true, `${tag}: review still disabled until empty-instructions consent checked`);
+    findNodes(inst.tree, n => n.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+    assert.equal(actions.length, actionsBeforeUnconsented, `${tag}: partially consented form.onSubmit makes 0 drafts.review calls`);
     checkboxes()[2].props.onChange({ currentTarget: { checked: true } });
     inst.flush();
     assert.equal(reviewSubmit().props.disabled, false, `${tag}: review enabled once all 3 consents checked`);
 
-    // 2d. Generation bump automatically resets consent checkboxes!
+    // Submit empty-instructions review & assert exact { amounts: true, identities: true, emptyInstructions: true } payload + null-return veto (M2: id &&)!
+    mockLocation.hash = '#/offers';
+    pendingReview = Promise.withResolvers();
+    pendingReview.promise.catch(() => {});
+    try {
+      findNodes(inst.tree, n => n.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+      assert.deepEqual(actions.at(-1), { kind: 'review', input: { amounts: true, identities: true, emptyInstructions: true } }, `${tag}: empty-instructions review passes exact consent flags (TradeDraftPanel.tsx:115)`);
+      postReviewGate = Promise.withResolvers();
+      pendingReview.resolve(null);
+      await pendingReview.promise;
+      await withTimeout(postReviewGate.promise, 'post-review null result');
+    } finally {
+      pendingReview.resolve(null);
+      pendingReview = null;
+      postReviewGate = null;
+    }
+    assert.equal(mockLocation.hash, '#/offers', `${tag}: null review result never mutates hash (TradeDraftPanel.tsx:118)`);
+
+    // 2d. H1: Generation bump resets consent AND ticking ONLY ONE checkbox (amounts) MUST NOT resurrect stale identities/empty consents (TradeDraftPanel.tsx:62)!
     snap = host.vmValue({ ...snap, generation: 2 });
     emit();
     inst.flush();
     assert.equal(reviewSubmit().props.disabled, true, `${tag}: generation bump resets consent and disables review`);
     assert.deepEqual(checkboxes().map(c => c.props.checked), [false, false, false], `${tag}: all 3 checkboxes unchecked after generation bump`);
+    checkboxes()[0].props.onChange({ currentTarget: { checked: true } });
+    inst.flush();
+    assert.deepEqual(checkboxes().map(c => c.props.checked), [true, false, false], `${tag}: ticking only amounts after generation bump does not resurrect stale identities/empty consents (TradeDraftPanel.tsx:62)`);
+    assert.equal(reviewSubmit().props.disabled, true, `${tag}: single checkbox after generation bump keeps review disabled`);
 
     // 2e. Invalid canonical fields with amounts+identities checked displays text.invalid alert and keeps submit disabled
     snap = host.vmValue({ ...snap, generation: 3, fields: { ...validFields, fiatScale: '9' } });
@@ -1790,7 +2020,7 @@ test('PBT: TradeDraftPanel SSR + mounted field/UTF-8/deadline validation, 1s tim
     assert.equal(reviewSubmit().props.disabled, true, `${tag}: invalid fiatScale keeps review disabled`);
     assert.ok(findNodes(inst.tree, n => n.props?.role === 'alert').map(textOf).includes(textCopy.invalid), `${tag}: checked consents on invalid fields render text.invalid alert`);
 
-    // 2f. Review submit navigation & hash-race / generation-race vetoes!
+    // 2f. Review submit navigation & ALL race vetoes (hash change, generation change, unlocked:false same generation, unmount) — ZERO setTimeout drains (L3)!
     snap = host.vmValue({ ...snap, generation: 4, fields: validFields });
     emit();
     inst.flush();
@@ -1805,14 +2035,17 @@ test('PBT: TradeDraftPanel SSR + mounted field/UTF-8/deadline validation, 1s tim
     pendingReview.promise.catch(() => {});
     try {
       findNodes(inst.tree, n => n.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+      assert.deepEqual(actions.at(-1), { kind: 'review', input: { amounts: true, identities: true, emptyInstructions: false } }, `${tag}: non-empty review passes emptyInstructions=false`);
       mockLocation.hash = '#/settings';
+      postReviewGate = Promise.withResolvers();
       pendingReview.resolve('trade_id_after_nav_12345');
       await pendingReview.promise;
+      await withTimeout(postReviewGate.promise, 'post-review hash-change veto');
     } finally {
       pendingReview.resolve(null);
       pendingReview = null;
+      postReviewGate = null;
     }
-    await new Promise(resolve => setTimeout(resolve, 0));
     assert.equal(mockLocation.hash, '#/settings', `${tag}: late review never overwrites route changed after submit`);
 
     // Race veto 2: generation changes during await -> MUST NOT navigate!
@@ -1824,33 +2057,59 @@ test('PBT: TradeDraftPanel SSR + mounted field/UTF-8/deadline validation, 1s tim
       snap = host.vmValue({ ...snap, generation: 5 });
       emit();
       inst.flush();
+      postReviewGate = Promise.withResolvers();
       pendingReview.resolve('trade_id_stale_gen_12345');
       await pendingReview.promise;
+      await withTimeout(postReviewGate.promise, 'post-review generation veto');
     } finally {
       pendingReview.resolve(null);
       pendingReview = null;
+      postReviewGate = null;
     }
-    await new Promise(resolve => setTimeout(resolve, 0));
     assert.equal(mockLocation.hash, '#/offers', `${tag}: late review after generation bump never navigates`);
 
-    // Clean review navigation: same generation, mounted, unchanged hash -> navigates to #/trade/<id>!
+    // Race veto 3 (M2): unlocked flips false WITH SAME GENERATION during await -> MUST NOT navigate (TradeDraftPanel.tsx:118 current.unlocked &&)!
     checkboxes()[0].props.onChange({ currentTarget: { checked: true } });
     checkboxes()[1].props.onChange({ currentTarget: { checked: true } });
+    inst.flush();
+    mockLocation.hash = '#/offers';
+    pendingReview = Promise.withResolvers();
+    pendingReview.promise.catch(() => {});
+    try {
+      findNodes(inst.tree, n => n.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+      // Mutate unlocked=false on same generation=5 WITHOUT unmounting FreshDraftForm via emit yet (tests direct current.unlocked check!)
+      snap = host.vmValue({ ...snap, unlocked: false });
+      postReviewGate = Promise.withResolvers();
+      pendingReview.resolve('trade_id_locked_same_gen');
+      await pendingReview.promise;
+      await withTimeout(postReviewGate.promise, 'post-review unlocked:false veto');
+    } finally {
+      pendingReview.resolve(null);
+      pendingReview = null;
+      postReviewGate = null;
+    }
+    assert.equal(mockLocation.hash, '#/offers', `${tag}: late review after unlocked=false (same generation) never navigates (TradeDraftPanel.tsx:118)`);
+
+    // Restore unlocked=true & test clean review navigation -> navigates to #/trade/<id>!
+    snap = host.vmValue({ ...snap, unlocked: true });
+    emit();
     inst.flush();
     pendingReview = Promise.withResolvers();
     pendingReview.promise.catch(() => {});
     try {
       findNodes(inst.tree, n => n.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+      postReviewGate = Promise.withResolvers();
       pendingReview.resolve('trade_id_clean_12345');
       await pendingReview.promise;
+      await withTimeout(postReviewGate.promise, 'post-review clean navigation');
     } finally {
       pendingReview.resolve(null);
       pendingReview = null;
+      postReviewGate = null;
     }
-    await new Promise(resolve => setTimeout(resolve, 0));
     assert.equal(mockLocation.hash, '#/trade/trade_id_clean_12345', `${tag}: clean review navigates to exact #/trade/<id>`);
 
-    // 2g. ChangePreview across all 3 kinds (put-template, remove-template, set-repeat-default) + consent gate + busy cancel bar!
+    // 2g. ChangePreview across all 3 kinds + disabled gating (M2: preview !== null disables template buttons, form inputs, checkboxes, fieldset!)
     for (const [pid, change, clearsRepeat] of [
       ['prev-put', { kind: 'put-template', slot: 0, defaults: identityObj.defaults }, false],
       ['prev-rem', { kind: 'remove-template', slot: 0 }, true],
@@ -1862,6 +2121,12 @@ test('PBT: TradeDraftPanel SSR + mounted field/UTF-8/deadline validation, 1s tim
       });
       emit();
       inst.flush();
+      // M2: while preview !== null, template action buttons & draft form inputs & saveTemplate fieldset MUST be disabled!
+      assert.equal(btnByText(textCopy.loadTemplates).props.disabled, true, `${tag} ${pid}: preview disables loadTemplates (TradeDraftPanel.tsx:142)`);
+      assert.equal(btnByText(textCopy.newBlank).props.disabled, true, `${tag} ${pid}: preview disables newBlank`);
+      assert.equal(findNodes(inst.tree, n => n.props?.id === 'draft-fiatCurrency')[0].props.disabled, true, `${tag} ${pid}: preview disables draft form inputs (TradeDraftPanel.tsx:66)`);
+      assert.equal(findNodes(inst.tree, n => n.type === 'fieldset')[0].props.disabled, true, `${tag} ${pid}: preview disables saveTemplate fieldset`);
+
       const previewSec = findNodes(inst.tree, n => n.type === 'section' && n.props['aria-label'] === textCopy.previewTitle)[0];
       assert.ok(previewSec, `${tag} ${pid}: ChangePreview rendered`);
       assert.equal(textOf(previewSec).includes(textCopy.repeatDefaultRemoved), clearsRepeat, `${tag} ${pid}: repeatDefaultRemoved matches`);
@@ -1879,7 +2144,7 @@ test('PBT: TradeDraftPanel SSR + mounted field/UTF-8/deadline validation, 1s tim
       assert.deepEqual(actions.slice(lenBefore), [{ kind: 'commit', consent: true }, { kind: 'cancel' }], `${tag} ${pid}: commit(true) and cancel() dispatch cleanly`);
     }
 
-    // Busy bar + clearing deadlines removes 1s interval!
+    // M2: Busy bar disables template & form controls, AND clearing deadlines removes 1s interval; null library disables saveTemplate fieldset (TradeDraftPanel.tsx:133)!
     snap = host.vmValue({
       ...snap,
       preview: null,
@@ -1889,10 +2154,20 @@ test('PBT: TradeDraftPanel SSR + mounted field/UTF-8/deadline validation, 1s tim
     emit();
     inst.flush();
     assert.equal(intervals.size, 0, `${tag}: clearing deadlines stops 1s display clock interval`);
+    assert.equal(btnByText(textCopy.loadTemplates).props.disabled, true, `${tag}: busy disables loadTemplates (TradeDraftPanel.tsx:142)`);
+    assert.equal(findNodes(inst.tree, n => n.props?.id === 'draft-fiatCurrency')[0].props.disabled, true, `${tag}: busy disables draft form inputs (TradeDraftPanel.tsx:66)`);
     assert.ok(textOf(inst.tree).includes(textCopy.busy), `${tag}: busy notice rendered`);
     const lenBusy = actions.length;
     btnByText(textCopy.cancel).props.onClick();
     assert.deepEqual(actions.slice(lenBusy), [{ kind: 'cancel' }], `${tag}: busy cancel button dispatches drafts.cancel()`);
+
+    // M2: library === null disables saveTemplate fieldset even when busy===null && preview===null (TradeDraftPanel.tsx:133)!
+    snap = host.vmValue({ ...snap, busy: null, preview: null, library: null, fields: validFields });
+    emit();
+    inst.flush();
+    assert.equal(btnByText(textCopy.loadTemplates).props.disabled, false, `${tag}: idle null-library keeps loadTemplates enabled`);
+    assert.equal(findNodes(inst.tree, n => n.props?.id === 'draft-fiatCurrency')[0].props.disabled, false, `${tag}: idle null-library keeps draft inputs enabled`);
+    assert.equal(findNodes(inst.tree, n => n.type === 'fieldset')[0].props.disabled, true, `${tag}: null library disables saveTemplate fieldset (TradeDraftPanel.tsx:133)`);
 
     // Null currentIdentity() displays textCopy.unavailable and disables review even with valid fields & all consents checked!
     currentIdentity = null;
@@ -1905,7 +2180,7 @@ test('PBT: TradeDraftPanel SSR + mounted field/UTF-8/deadline validation, 1s tim
     inst.flush();
     assert.equal(reviewSubmit().props.disabled, true, `${tag}: null identity disables review submit even with consents checked`);
 
-    // Race veto 3: unmounting during pending drafts.review() MUST NOT mutate window.location.hash!
+    // Race veto 4: unmounting during pending drafts.review() MUST NOT mutate window.location.hash (event-driven postReviewGate)!
     currentIdentity = host.vmValue(identityObj);
     snap = host.vmValue({ ...snap, generation: 7, fields: validFields });
     emit();
@@ -1922,13 +2197,15 @@ test('PBT: TradeDraftPanel SSR + mounted field/UTF-8/deadline validation, 1s tim
       inst.unmount();
       assert.equal(subs.size, 0, `${tag}: unmount removes drafts subscription`);
       assert.equal(intervals.size, 0, `${tag}: unmount leaves 0 active intervals`);
+      postReviewGate = Promise.withResolvers();
       pendingReview.resolve('trade_id_after_unmount_12345');
       await pendingReview.promise;
+      await withTimeout(postReviewGate.promise, 'post-review unmount veto');
     } finally {
       pendingReview.resolve(null);
       pendingReview = null;
+      postReviewGate = null;
     }
-    await new Promise(resolve => setTimeout(resolve, 0));
     assert.equal(mockLocation.hash, '#/offers', `${tag}: late review after unmount never mutates window.location.hash`);
   } finally {
     host.disposeAll();
