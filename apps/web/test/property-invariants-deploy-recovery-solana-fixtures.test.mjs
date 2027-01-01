@@ -22,8 +22,9 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { accessSync, constants as fsConstants, existsSync, readFileSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import fsPromises, { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -307,26 +308,37 @@ test('PBT: sepolia/deploy.mjs attempt-guard persistence, broadcast uncertainty, 
     );
     assert.equal(secondForgeCalls, 0, `${tag}: EEXIST attempt guard prevents second Forge invocation`);
 
-    // Non-EEXIST filesystem error (0o555 read-only outDir -> EACCES) MUST rethrow raw FS error, NOT UNRECORDED_DEPLOYMENT_PENDING!
-    const readonlyOutDir = join(base, 'readonly-out');
-    await mkdir(readonlyOutDir, { recursive: true, mode: 0o555 });
-    await chmod(readonlyOutDir, 0o555);
+    // Non-EEXIST filesystem error on open(..., 'wx') MUST rethrow raw FS error, NOT UNRECORDED_DEPLOYMENT_PENDING (root-independent via fsPromises.open fault injection)!
+    const eioOutDir = join(base, 'eio-out');
+    const eioPendingPath = resolve(eioOutDir, PENDING_FILE);
+    const origOpen = fsPromises.open;
+    let injectedOpenCalls = 0;
+    fsPromises.open = async function (targetPath, ...rest) {
+      if (targetPath === eioPendingPath) {
+        injectedOpenCalls++;
+        throw Object.assign(new Error('synthetic EIO on attempt guard open'), { code: 'EIO' });
+      }
+      return origOpen.call(this, targetPath, ...rest);
+    };
+    syncBuiltinESMExports();
     try {
       await assert.rejects(
         () => broadcastPreparedDeployment({
           env: { SEPOLIA_DEPLOYER_PRIVATE_KEY: privKeyHex, PATH: '/usr/bin', HOME: base },
           rpc: async () => '0x6',
           from: deployer,
-          outDir: readonlyOutDir,
-          broadcastDir: join(base, 'readonly-bc'),
+          outDir: eioOutDir,
+          broadcastDir: join(base, 'eio-bc'),
           deploymentId: 'escrow-sepolia-v9',
           runForge: async () => { throw new Error('must not run'); },
         }),
-        err => !(err instanceof DeployError) && err?.code === 'EACCES',
-        `${tag}: non-EEXIST open failure rethrows raw EACCES rather than UNRECORDED_DEPLOYMENT_PENDING`,
+        err => !(err instanceof DeployError) && err?.code === 'EIO',
+        `${tag}: non-EEXIST open failure rethrows raw EIO rather than UNRECORDED_DEPLOYMENT_PENDING`,
       );
+      assert.equal(injectedOpenCalls, 1, `${tag}: deterministic EIO fault injected on attempt guard open`);
     } finally {
-      await chmod(readonlyOutDir, 0o755);
+      fsPromises.open = origOpen;
+      syncBuiltinESMExports();
     }
 
     // Omitting deploymentId omits deploymentId field from attempt guard!
