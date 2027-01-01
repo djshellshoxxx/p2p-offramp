@@ -548,7 +548,7 @@ test('PBT: sepolia/lib.mjs ids, options, forgeEnv, sha256File, recipe/toolchain 
     await chmod(solcPath, 0o755);
     const solcHash = sha256Of('synthetic-solc-binary\n');
     const fakeForgePath = join(safeDir, 'forge');
-    const fakeConfigJson = JSON.stringify({ ...EFFECTIVE_RECIPE_VALID, solc: solcPath });
+    const fakeConfigBaseJson = JSON.stringify(EFFECTIVE_RECIPE_VALID).slice(0, -1);
     const fakeForgeScript = [
       '#!/bin/sh',
       'if [ "$1" = "--version" ]; then',
@@ -556,7 +556,7 @@ test('PBT: sepolia/lib.mjs ids, options, forgeEnv, sha256File, recipe/toolchain 
       '  exit 0',
       'fi',
       'if [ "$1" = "config" ]; then',
-      `  printf '%s\\n' '${fakeConfigJson}'`,
+      `  printf '%s,"solc":"%s"}\\n' '${fakeConfigBaseJson}' "\${FOUNDRY_SOLC:-0.8.30}"`,
       '  exit 0',
       'fi',
       'exit 1',
@@ -1153,7 +1153,7 @@ test('PBT: sepolia/record-deployment.mjs endpoint check, inspectDeployment RLP/r
         if (blk === 'finalized') return finalizedNum === null ? null : { number: `0x${finalizedNum.toString(16)}`, hash: finalizedHash };
         if (blk === `0x${blockNum.toString(16)}`) {
           anchorCalls++;
-          const bad = (badInitialAnchorHash && anchorCalls === 1) || (reorgAnchorOnSecond && anchorCalls > 1);
+          const bad = badInitialAnchorHash || (reorgAnchorOnSecond && anchorCalls > 1);
           return { number: blk, hash: bad ? `0x${'ee'.repeat(32)}` : blockHash };
         }
         if (finalizedNum !== null && blk === `0x${finalizedNum.toString(16)}`) {
@@ -1757,7 +1757,7 @@ test('PBT: sepolia/trade.mjs locks, state paths, pre-send guards, offline negoti
       ['prior-fund-attempt', t => { t.attempts = { fund: { requestedAt: '2027-01-01T00:00:00Z', tx: null } }; }],
       ['unknown-attempt-kind', t => { t.attempts = { bogus: {} }; }],
       ['array-attempts', t => { t.attempts = []; }],
-      ['non-array-failedSends', t => { t.attempts = {}; t.failedSends = 'bad'; }],
+      ['non-array-failedSends', t => { t.attempts = {}; t.failedSends = ''; }],
       ['legacy-broadcast-uncertain', t => { delete t.attempts; t.lastError = { code: 'BROADCAST_UNCERTAIN', at: '2027-01-01T00:00:00Z' }; }],
     ]) {
       const rPath = join(base, `recon-${label}.json`);
@@ -2008,23 +2008,36 @@ test('PBT: sepolia/trade.mjs locks, state paths, pre-send guards, offline negoti
     assert.equal(reorgTermRes.state.trades[0].status, 'refunded-after-release-deadline', `${tag}: release trade refunded after deadline transitions to refunded-after-release-deadline`);
     assert.equal(reorgTermRes.state.trades[0].checks.some(c => c.includes('re-observed refunded for a trade recorded as released')), true, `${tag}: terminal state re-observation recorded on reorg`);
 
-    // C4b: sendRecorded duplicate-send guard (`trade.mjs:308`) on funded release trade carrying prior attempts.release -> BROADCAST_RECONCILIATION_REQUIRED before sendAsSeller!
-    const dupSettleState = structuredClone(settledState);
-    dupSettleState.trades[0].attempts = { release: { requestedAt: '2027-01-01T00:00:00Z', tx: null } };
-    const dupSettlePath = join(base, 'dup-settle.json');
-    await writeFile(dupSettlePath, JSON.stringify(dupSettleState));
-    const dupSettleMock = buildSettledMock();
-    dupSettleMock.ctx.tradesById.set(relTrade.tradeId, {
-      getTradeReturn: encodeGetTradeReturn({ seller: sellerAddr, deadline: BigInt(relTrade.terms.escrowExpirySeconds), stateIndex: 1, buyer: buyerAddr, token: ZERO_ADDR, amount: amountBig }),
-      logs: [makeFundedLog(relTrade, fundRelTx, '0x79')],
-    });
-    await withMockFetch(makeDynamicFetch(dupSettleMock), async () => {
-      await assert.rejects(
-        () => runTrades({ env: baseEnv, root, run: 'exp-run', statePath: dupSettlePath, deploymentId: depId, nowSeconds: () => FIXED_NOW + 120, pinnedKeyId: k1.keyId }),
-        err => err instanceof TradeError && err.code === 'BROADCAST_RECONCILIATION_REQUIRED',
-        `${tag}: funded release trade with existing attempts.release refuses before sendAsSeller`,
-      );
-    });
+    // C4b / H2-R2: attemptHistory & sendRecorded guards (`trade.mjs:280,289,308`) on a FUNDED release trade (never shadowed by absent L478)!
+    for (const [label, mutateFunded] of [
+      ['prior-release-attempt', t => { t.attempts = { release: { requestedAt: '2027-01-01T00:00:00Z', tx: null } }; }],
+      ['unknown-attempt-kind-funded', t => { t.attempts = { bogus: {} }; }],
+      ['array-attempts-funded', t => { t.attempts = []; }],
+      ['non-array-failedSends-funded', t => { t.attempts = {}; t.failedSends = ''; }],
+    ]) {
+      const fundedGuardState = structuredClone(settledState);
+      mutateFunded(fundedGuardState.trades[0]);
+      const fundedGuardPath = join(base, `funded-guard-${label}.json`);
+      await writeFile(fundedGuardPath, JSON.stringify(fundedGuardState));
+      const fundedGuardMock = buildSettledMock({
+        customEthCall: p => {
+          const data = p[0]?.data ?? '';
+          if (data.startsWith(releaseSel) && data.slice(10, 74) === relTrade.tradeId) return '0x';
+          return undefined;
+        },
+      });
+      fundedGuardMock.ctx.tradesById.set(relTrade.tradeId, {
+        getTradeReturn: encodeGetTradeReturn({ seller: sellerAddr, deadline: BigInt(relTrade.terms.escrowExpirySeconds), stateIndex: 1, buyer: buyerAddr, token: ZERO_ADDR, amount: amountBig }),
+        logs: [makeFundedLog(relTrade, fundRelTx, '0x79')],
+      });
+      await withMockFetch(makeDynamicFetch(fundedGuardMock), async () => {
+        await assert.rejects(
+          () => runTrades({ env: { ...baseEnv, PATH: noForgeDir }, root, run: 'exp-run', statePath: fundedGuardPath, deploymentId: depId, nowSeconds: () => FIXED_NOW + 120, pinnedKeyId: k1.keyId }),
+          err => err instanceof TradeError && err.code === 'BROADCAST_RECONCILIATION_REQUIRED',
+          `${tag} fundedGuard=${label}: refuses with BROADCAST_RECONCILIATION_REQUIRED before sendAsSeller`,
+        );
+      });
+    }
 
     // L2b: funded refund trade before deadline -> wait:false returns 'awaiting-deadline' (DeadlineNotReached); wait:true + advanceTime hits DeadlinePassed before TOOLCHAIN_MISSING!
     const awaitDeadlineState = structuredClone(settledState);
