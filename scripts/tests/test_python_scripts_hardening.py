@@ -345,8 +345,9 @@ class BranchLedgerHardeningTests(unittest.TestCase):
             self.assertEqual(feat_row["branch_files"], 2)
             self.assertEqual(feat_row["files_not_matching_candidate"], 2)
             self.assertEqual(feat_row["missing_in_candidate"], 2)
-            # Ensure JSON encoding succeeds cleanly without lone-surrogate UnicodeEncodeError.
-            json.dumps(ledger).encode("utf-8")
+            # Ensure JSON encoding with ensure_ascii=False succeeds cleanly without lone-surrogate UnicodeEncodeError.
+            json.dumps(ledger, ensure_ascii=False).encode("utf-8")
+            self.assertIn("docs/raw-\ufffd.md", feat_row["absent_by_area"])
 
             # Markdown renderer escapes backslash-before-pipe (\|), backticks in head, HTML tags, and Unicode linebreaks (L1).
             md = mod.render_markdown([
