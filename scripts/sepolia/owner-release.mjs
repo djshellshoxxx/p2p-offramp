@@ -41,14 +41,27 @@
  * runtime, sepolia:verify, the trade tool and the maintained recovery builder all accept the same signed manifest.
  * Testnet only: this key is not a mainnet trust root.
  */
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseRegistryBytes } from '../../packages/schemas/index.ts';
 import { isSepoliaOnly, SEPOLIA_RELEASE_ASSETS, SEPOLIA_RELEASE_CHANNEL } from '../../apps/web/src/testnet/sepolia-network.ts';
 import { isDeploymentId, isMain, parseSingleOptions } from './lib.mjs';
+
+const reflectApply = Reflect.apply;
+const objectKeys = Object.keys;
+const objectHasOwn = Object.hasOwn;
+const isArray = Array.isArray;
+const arrayMap = Array.prototype.map;
+const arraySort = Array.prototype.sort;
+const arrayJoin = Array.prototype.join;
+const isSafeInteger = Number.isSafeInteger;
+const isFiniteNumber = Number.isFinite;
+const regexExec = RegExp.prototype.exec;
+const jsonStringify = JSON.stringify;
+const jsonParse = JSON.parse;
 
 export const CHANNEL = SEPOLIA_RELEASE_CHANNEL;
 export const REGISTRY_ASSET = SEPOLIA_RELEASE_ASSETS.registry;
@@ -66,13 +79,108 @@ export const SIGNED_DEPLOYMENTS_FORMAT = 'p2p-offramp/testnet-signed-deployments
 const ACCEPTED_FILE = 'registry/testnet/sepolia.accepted.json';
 const LEDGER_DOMAIN = 'p2p-offramp/signed-deployments/v1\n';
 const HEX64 = /^[0-9a-f]{64}$/;
+const HEX40 = /^[0-9a-f]{40}$/;
+const ADDRESS_LOWER = /^0x[0-9a-f]{40}$/;
+const B64URL43 = /^[A-Za-z0-9_-]{43}$/;
+const B64URL86 = /^[A-Za-z0-9_-]{86}$/;
+const POSITIVE_DECIMAL = /^[1-9][0-9]{0,15}$/;
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-export const canonical = value => value === null || typeof value !== 'object' ? JSON.stringify(value)
-  : Array.isArray(value) ? '[' + value.map(canonical).join(',') + ']'
-    : '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonical(value[key])).join(',') + '}';
-export const publicJwk = jwk => ({ kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y, key_ops: ['verify'], ext: true });
-export const keyIdOf = jwk => sha(new TextEncoder().encode(canonical({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y })));
+const isPlainRecord = value => typeof value === 'object' && value !== null && !isArray(value);
+const matches = (pattern, value) => typeof value === 'string' && reflectApply(regexExec, pattern, [value]) !== null;
+
+function isCanonicalBase64Url(value, pattern, byteLength) {
+  if (!matches(pattern, value)) return false;
+  const decoded = Buffer.from(value, 'base64url');
+  return decoded.length === byteLength && decoded.toString('base64url') === value;
+}
+
+function canonicalInner(value, seen) {
+  if (value === null) return 'null';
+  const kind = typeof value;
+  if (kind === 'boolean' || kind === 'string') return jsonStringify(value);
+  if (kind === 'number') {
+    if (!isFiniteNumber(value)) throw new Error('CANONICAL_INVALID');
+    return jsonStringify(value);
+  }
+  if (kind !== 'object') throw new Error('CANONICAL_INVALID');
+  if (seen.has(value)) throw new Error('CANONICAL_INVALID');
+  seen.add(value);
+  try {
+    if (isArray(value)) {
+      const parts = [];
+      for (let index = 0; index < value.length; index++) {
+        if (!objectHasOwn(value, index)) throw new Error('CANONICAL_INVALID');
+        parts.push(canonicalInner(value[index], seen));
+      }
+      return '[' + reflectApply(arrayJoin, parts, [',']) + ']';
+    }
+    const keys = reflectApply(arraySort, objectKeys(value), []);
+    const parts = [];
+    for (let index = 0; index < keys.length; index++) {
+      const key = keys[index];
+      parts.push(jsonStringify(key) + ':' + canonicalInner(value[key], seen));
+    }
+    return '{' + reflectApply(arrayJoin, parts, [',']) + '}';
+  } finally {
+    seen.delete(value);
+  }
+}
+export const canonical = value => canonicalInner(value, new Set());
+
+export const publicJwk = jwk => {
+  if (!isPlainRecord(jwk) || jwk.kty !== 'EC' || jwk.crv !== 'P-256' ||
+      !isCanonicalBase64Url(jwk.x, B64URL43, 32) || !isCanonicalBase64Url(jwk.y, B64URL43, 32)) {
+    throw new Error('KEY_INVALID');
+  }
+  return { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y, key_ops: ['verify'], ext: true };
+};
+export const keyIdOf = jwk => {
+  const pub = publicJwk(jwk);
+  return sha(new TextEncoder().encode(canonical({ crv: pub.crv, kty: pub.kty, x: pub.x, y: pub.y })));
+};
+
+function validatePublicJwkOnCurve(jwk, errorCode = 'KEY_INVALID') {
+  let pub;
+  try { pub = publicJwk(jwk); } catch { throw new Error(errorCode); }
+  try {
+    const keyObject = createPublicKey({ key: { kty: 'EC', crv: 'P-256', x: pub.x, y: pub.y }, format: 'jwk' });
+    const exported = keyObject.export({ format: 'jwk' });
+    if (exported.kty !== 'EC' || exported.crv !== 'P-256' || exported.x !== pub.x || exported.y !== pub.y) {
+      throw new Error(errorCode);
+    }
+  } catch {
+    throw new Error(errorCode);
+  }
+  return pub;
+}
+
+function validatePrivateKey(privateJwk) {
+  if (!isPlainRecord(privateJwk) || privateJwk.kty !== 'EC' || privateJwk.crv !== 'P-256' || !isCanonicalBase64Url(privateJwk.d, B64URL43, 32)) {
+    throw new Error('KEY_INVALID');
+  }
+  const hasX = privateJwk.x !== undefined;
+  const hasY = privateJwk.y !== undefined;
+  if (hasX !== hasY || (hasX && (!isCanonicalBase64Url(privateJwk.x, B64URL43, 32) || !isCanonicalBase64Url(privateJwk.y, B64URL43, 32)))) {
+    throw new Error('KEY_INVALID');
+  }
+  let key, derived;
+  try {
+    const keyInput = {
+      kty: 'EC',
+      crv: 'P-256',
+      d: privateJwk.d,
+      ...(hasX ? { x: privateJwk.x, y: privateJwk.y } : {}),
+    };
+    key = createPrivateKey({ key: keyInput, format: 'jwk' });
+    derived = createPublicKey(key).export({ format: 'jwk' });
+  } catch {
+    throw new Error('KEY_INVALID');
+  }
+  const pub = publicJwk(derived);
+  if ((hasX && pub.x !== privateJwk.x) || (hasY && pub.y !== privateJwk.y)) throw new Error('KEY_INVALID');
+  return { key, pub };
+}
 
 export function keygen() {
   const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
@@ -83,17 +191,28 @@ export function keygen() {
 /** Both release assets, sorted by path as the G15 verifier requires. A registry-only manifest is never produced. */
 export function releaseAssets({ registry, abi }) {
   if (!(registry instanceof Uint8Array) || !(abi instanceof Uint8Array)) throw new Error('RELEASE_ASSETS_REQUIRED');
-  return [{ path: REGISTRY_ASSET, bytes: registry }, { path: ABI_ASSET, bytes: abi }]
-    .sort((a, b) => a.path < b.path ? -1 : 1).map(({ path, bytes }) => ({ path, bytes: bytes.length, sha256: sha(bytes) }));
+  const pair = [{ path: REGISTRY_ASSET, bytes: registry }, { path: ABI_ASSET, bytes: abi }];
+  reflectApply(arraySort, pair, [(a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)]);
+  return reflectApply(arrayMap, pair, [({ path, bytes }) => ({ path, bytes: bytes.length, sha256: sha(bytes) })]);
 }
 
 /** The G15 manifest over the registry and ABI asset bytes. No checks: signRelease is the owner-facing entry. */
 export async function buildManifest({ registry, abi, sequence, days, now, root, sourceCommit }) {
+  if (!isSafeInteger(sequence) || sequence < 1) throw new Error('SEQUENCE_INVALID');
+  if (!isSafeInteger(days) || days < 1 || days > MAX_RELEASE_DAYS) throw new Error('DAYS_INVALID');
+  if (!isSafeInteger(now) || now < 1) throw new Error('NOW_INVALID');
+  if (sourceCommit !== undefined && !matches(HEX40, sourceCommit)) throw new Error('SOURCE_COMMIT_INVALID');
   const assets = releaseAssets({ registry, abi });
-  const registryId = JSON.parse(new TextDecoder().decode(registry)).releaseId;
+  let decodedRegistry;
+  try { decodedRegistry = jsonParse(new TextDecoder('utf-8', { fatal: true }).decode(registry)); }
+  catch { throw new Error('REGISTRY_INVALID'); }
+  const registryId = isPlainRecord(decodedRegistry) ? decodedRegistry.releaseId : undefined;
+  if (typeof registryId !== 'string' || registryId.length === 0) throw new Error('REGISTRY_INVALID');
+  const commit = sourceCommit ?? execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+  if (!matches(HEX40, commit)) throw new Error('SOURCE_COMMIT_INVALID');
   return {
     format: 'p2p-offramp-release', version: 1, channel: CHANNEL, sequence, releaseId: registryId,
-    sourceCommit: sourceCommit ?? execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
+    sourceCommit: commit,
     // Digest definitions: recipe = foundry.toml (pinned compiler/EVM settings); lockfile = package-lock.json;
     // sbom = THIRD_PARTY_NOTICES.md (dependency and licence inventory).
     buildRecipeDigest: sha(await readFile(resolve(root, 'contracts/evm/foundry.toml'))),
@@ -106,31 +225,50 @@ export async function buildManifest({ registry, abi, sequence, days, now, root, 
 
 /** Canonical manifest bytes and their ES256 envelope. */
 export function signManifest(privateJwk, manifest) {
-  const pub = publicJwk(privateJwk);
+  const { key, pub } = validatePrivateKey(privateJwk);
   const bytes = new TextEncoder().encode(canonical(manifest));
-  const key = createPrivateKey({ key: privateJwk, format: 'jwk' });
-  const envelope = { v: 1, keyId: keyIdOf(pub), alg: 'ES256-P1363', manifestSha256: sha(bytes),
-    signature: sign('sha256', Buffer.concat([Buffer.from('p2p-offramp/release/v1\n'), Buffer.from(bytes)]), { key, dsaEncoding: 'ieee-p1363' }).toString('base64url') };
+  const envelope = {
+    v: 1,
+    keyId: keyIdOf(pub),
+    alg: 'ES256-P1363',
+    manifestSha256: sha(bytes),
+    signature: sign('sha256', Buffer.concat([Buffer.from('p2p-offramp/release/v1\n'), Buffer.from(bytes)]), { key, dsaEncoding: 'ieee-p1363' }).toString('base64url'),
+  };
   return { manifestBytes: bytes, envelope };
 }
 
-const exactKeys = (value, keys) => typeof value === 'object' && value !== null && !Array.isArray(value) &&
-  Object.keys(value).sort().join() === [...keys].sort().join();
+function exactKeys(value, keys) {
+  if (!isPlainRecord(value)) return false;
+  const actual = objectKeys(value);
+  if (actual.length !== keys.length) return false;
+  for (let index = 0; index < keys.length; index++) {
+    if (!objectHasOwn(value, keys[index])) return false;
+  }
+  return true;
+}
+
 /** Strict parse of the signed deployment ledger (structure only; signRelease also verifies its signature). */
 export function parseSignedDeployments(text) {
   const invalid = () => { throw new Error('SIGNED_DEPLOYMENTS_INVALID'); };
+  if (typeof text !== 'string') return invalid();
   let value;
-  try { value = JSON.parse(text); } catch { return invalid(); }
+  try { value = jsonParse(text); } catch { return invalid(); }
   if (!exactKeys(value, ['format', 'channel', 'lastSequence', 'lastManifestSha256', 'abiSha256', 'deployments', 'keyId', 'signature']) ||
-      value.format !== SIGNED_DEPLOYMENTS_FORMAT || value.channel !== CHANNEL || !Number.isSafeInteger(value.lastSequence) || value.lastSequence < 1 ||
-      !HEX64.test(value.lastManifestSha256 ?? '') || !HEX64.test(value.abiSha256 ?? '') || !HEX64.test(value.keyId ?? '') ||
-      typeof value.signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(value.signature) || !Array.isArray(value.deployments)) return invalid();
-  const seen = new Set();
-  for (const entry of value.deployments) {
+      value.format !== SIGNED_DEPLOYMENTS_FORMAT || value.channel !== CHANNEL || !isSafeInteger(value.lastSequence) || value.lastSequence < 1 ||
+      !matches(HEX64, value.lastManifestSha256) || !matches(HEX64, value.abiSha256) || !matches(HEX64, value.keyId) ||
+      !isCanonicalBase64Url(value.signature, B64URL86, 64) || !isArray(value.deployments)) return invalid();
+  const seenIds = new Set();
+  const seenAddresses = new Set();
+  for (let index = 0; index < value.deployments.length; index++) {
+    const entry = value.deployments[index];
     if (!exactKeys(entry, ['networkId', 'id', 'address', 'runtimeKeccak', 'artifactSha256', 'firstSequence']) || !isDeploymentId(entry.networkId) ||
-        !isDeploymentId(entry.id) || !/^0x[0-9a-f]{40}$/.test(entry.address ?? '') || !HEX64.test(entry.runtimeKeccak ?? '') || !HEX64.test(entry.artifactSha256 ?? '') ||
-        !Number.isSafeInteger(entry.firstSequence) || entry.firstSequence < 1 || entry.firstSequence > value.lastSequence || seen.has(`${entry.networkId}/${entry.id}`)) return invalid();
-    seen.add(`${entry.networkId}/${entry.id}`);
+        !isDeploymentId(entry.id) || !matches(ADDRESS_LOWER, entry.address) || !matches(HEX64, entry.runtimeKeccak) || !matches(HEX64, entry.artifactSha256) ||
+        !isSafeInteger(entry.firstSequence) || entry.firstSequence < 1 || entry.firstSequence > value.lastSequence) return invalid();
+    const idKey = `${entry.networkId}/${entry.id}`;
+    const addrKey = `${entry.networkId}/${entry.address}`;
+    if (seenIds.has(idKey) || seenAddresses.has(addrKey)) return invalid();
+    seenIds.add(idKey);
+    seenAddresses.add(addrKey);
   }
   return value;
 }
@@ -138,12 +276,15 @@ export function parseSignedDeployments(text) {
 const ledgerPayload = ({ signature, ...signedPart }) => Buffer.concat([Buffer.from(LEDGER_DOMAIN), Buffer.from(canonical(signedPart))]);
 /** Signs a ledger body with the release key. The keyId is inside the signed part, so it cannot be swapped. */
 export function signLedger(privateJwk, body) {
-  const unsigned = { ...body, keyId: keyIdOf(publicJwk(privateJwk)) };
-  const signature = sign('sha256', ledgerPayload(unsigned), { key: createPrivateKey({ key: privateJwk, format: 'jwk' }), dsaEncoding: 'ieee-p1363' }).toString('base64url');
+  if (!isPlainRecord(body)) throw new Error('SIGNED_DEPLOYMENTS_INVALID');
+  const { key, pub } = validatePrivateKey(privateJwk);
+  const unsigned = { ...body, keyId: keyIdOf(pub) };
+  const signature = sign('sha256', ledgerPayload(unsigned), { key, dsaEncoding: 'ieee-p1363' }).toString('base64url');
   return { ...unsigned, signature };
 }
 /** The ledger's signature must verify under one of `publicKeys` (P-256 JWKs): unknown key UNTRUSTED, bad signature INVALID. */
 const verifyP1363 = (key, payload, signature) => {
+  if (!isCanonicalBase64Url(signature, B64URL86, 64)) return false;
   try {
     return verify('sha256', payload, { key: createPublicKey({ key: { kty: 'EC', crv: 'P-256', x: key.x, y: key.y }, format: 'jwk' }), dsaEncoding: 'ieee-p1363' },
       Buffer.from(signature, 'base64url'));
@@ -151,7 +292,11 @@ const verifyP1363 = (key, payload, signature) => {
 };
 /** Returns the key (one of `publicKeys`) whose signature the ledger carries. */
 function verifyLedger(ledger, publicKeys) {
-  const key = publicKeys.find(candidate => keyIdOf(candidate) === ledger.keyId);
+  let key;
+  for (let index = 0; index < publicKeys.length; index++) {
+    const candidate = publicKeys[index];
+    if (keyIdOf(candidate) === ledger.keyId) { key = candidate; break; }
+  }
   if (!key) throw new Error('SIGNED_DEPLOYMENTS_UNTRUSTED');
   if (typeof ledger.signature !== 'string' || !verifyP1363(key, ledgerPayload(ledger), ledger.signature)) throw new Error('SIGNED_DEPLOYMENTS_INVALID');
   return key;
@@ -163,7 +308,7 @@ function verifyLedger(ledger, publicKeys) {
  */
 function checkCommittedRelease(manifestBytes, envelopeBytes, key, keyId) {
   let envelope;
-  try { envelope = JSON.parse(envelopeBytes?.toString('utf8') ?? ''); } catch { throw new Error('PREVIOUS_KEY_UNTRUSTED'); }
+  try { envelope = jsonParse(envelopeBytes?.toString('utf8') ?? ''); } catch { throw new Error('PREVIOUS_KEY_UNTRUSTED'); }
   if (!exactKeys(envelope, ['v', 'keyId', 'alg', 'manifestSha256', 'signature']) || envelope.v !== 1 || envelope.alg !== 'ES256-P1363' || envelope.keyId !== keyId ||
       envelope.manifestSha256 !== sha(manifestBytes) || typeof envelope.signature !== 'string' ||
       !verifyP1363(key, Buffer.concat([Buffer.from('p2p-offramp/release/v1\n'), manifestBytes]), envelope.signature)) throw new Error('PREVIOUS_KEY_UNTRUSTED');
@@ -176,8 +321,8 @@ async function readAccepted(root) {
   const bytes = await readOptional(resolve(root, ACCEPTED_FILE));
   if (bytes === null) return null;
   let value;
-  try { value = JSON.parse(bytes.toString('utf8')); } catch { throw new Error('ACCEPTED_INVALID'); }
-  if (!exactKeys(value, ['sequence', 'manifestSha256']) || !Number.isSafeInteger(value.sequence) || value.sequence < 1 || !HEX64.test(value.manifestSha256 ?? '')) throw new Error('ACCEPTED_INVALID');
+  try { value = jsonParse(bytes.toString('utf8')); } catch { throw new Error('ACCEPTED_INVALID'); }
+  if (!exactKeys(value, ['sequence', 'manifestSha256']) || !isSafeInteger(value.sequence) || value.sequence < 1 || !matches(HEX64, value.manifestSha256)) throw new Error('ACCEPTED_INVALID');
   return value;
 }
 /** The ids the ledger under `root` lists, for the deploy and record tools' early refusal (structure only, no signature check). */
@@ -243,9 +388,10 @@ export function nextSignedDeployments(ledger, registry, { sequence, manifestSha2
 
 /** A `{ keyId, publicKey }` file (what keygen printed for an earlier key); its keyId must name its key. */
 export function previousPublicKey(record) {
-  const key = record?.publicKey;
-  if (typeof key?.x !== 'string' || typeof key?.y !== 'string' || key.kty !== 'EC' || key.crv !== 'P-256' || record.keyId !== keyIdOf(key)) throw new Error('PREVIOUS_KEY_INVALID');
-  return publicJwk(key);
+  if (!isPlainRecord(record)) throw new Error('PREVIOUS_KEY_INVALID');
+  const pub = validatePublicJwkOnCurve(record.publicKey, 'PREVIOUS_KEY_INVALID');
+  if (record.keyId !== keyIdOf(pub)) throw new Error('PREVIOUS_KEY_INVALID');
+  return pub;
 }
 
 /**
@@ -257,8 +403,16 @@ export function previousPublicKey(record) {
  * signed, for the owner to check.
  */
 export async function signRelease({ privateJwk, sequence, days = MAX_RELEASE_DAYS, now = Math.floor(Date.now() / 1000), root = ROOT, sourceCommit, expectGenesis, previousPublicKeys = [] }) {
-  if (!Number.isSafeInteger(sequence) || sequence < 1) throw new Error('SEQUENCE_INVALID');
-  if (!Number.isSafeInteger(days) || days < 1 || days > MAX_RELEASE_DAYS) throw new Error('DAYS_INVALID');
+  if (!isSafeInteger(sequence) || sequence < 1) throw new Error('SEQUENCE_INVALID');
+  if (!isSafeInteger(days) || days < 1 || days > MAX_RELEASE_DAYS) throw new Error('DAYS_INVALID');
+  if (!isSafeInteger(now) || now < 1) throw new Error('NOW_INVALID');
+  if (sourceCommit !== undefined && !matches(HEX40, sourceCommit)) throw new Error('SOURCE_COMMIT_INVALID');
+  if (!isArray(previousPublicKeys)) throw new Error('PREVIOUS_KEY_INVALID');
+  const validatedPreviousKeys = [];
+  for (let index = 0; index < previousPublicKeys.length; index++) {
+    validatedPreviousKeys.push(validatePublicJwkOnCurve(previousPublicKeys[index], 'PREVIOUS_KEY_INVALID'));
+  }
+  const { pub: signerPub } = validatePrivateKey(privateJwk);
   const registry = await readFile(resolve(root, REGISTRY_ASSET));
   let abi;
   try { abi = await readFile(resolve(root, ABI_ASSET)); } catch { throw new Error('ABI_MISSING'); }
@@ -269,51 +423,132 @@ export async function signRelease({ privateJwk, sequence, days = MAX_RELEASE_DAY
   // Every deployment must match its committed record, made from clean sources after the deployment block was finalized.
   for (const network of parsed.networks) for (const deployment of network.deployments) {
     let record;
-    try { record = JSON.parse(await readFile(resolve(root, 'docs/deployments/sepolia', `BasicEscrow-${deployment.address}.json`), 'utf8')); }
+    try { record = jsonParse(await readFile(resolve(root, 'docs/deployments/sepolia', `BasicEscrow-${deployment.address}.json`), 'utf8')); }
     catch { throw new Error('DEPLOYMENT_RECORD_MISSING'); }
-    if (record.contractAddress !== deployment.address || record.codeDigest?.runtime !== deployment.runtime.keccak256 || record.artifactSha256 !== deployment.artifactSha256 ||
-        record.chainId !== network.chainIdentity || record.genesisIdentity !== network.genesisHash || record.sourceTreeClean !== true) throw new Error('DEPLOYMENT_RECORD_MISMATCH');
+    if (!isPlainRecord(record) || !isPlainRecord(record.codeDigest) ||
+        record.contractAddress !== deployment.address || record.codeDigest.runtime !== deployment.runtime.keccak256 || record.artifactSha256 !== deployment.artifactSha256 ||
+        record.chainId !== network.chainIdentity || record.genesisIdentity !== network.genesisHash || record.sourceTreeClean !== true ||
+        (record.releaseEnabled !== undefined && record.releaseEnabled !== 0)) throw new Error('DEPLOYMENT_RECORD_MISMATCH');
     if (record.finalizedAtRecording !== true) throw new Error('DEPLOYMENT_NOT_FINALIZED');
   }
   // Signer-side continuity (D3): previously signed deployment ids keep their identity and stay listed, and the ABI stays.
-  const ledger = await readSignedDeployments(root, { trustedKeys: [publicJwk(privateJwk), ...previousPublicKeys], sequence });
+  const ledger = await readSignedDeployments(root, { trustedKeys: [signerPub, ...validatedPreviousKeys], sequence });
   const abiSha256 = sha(abi);
   checkSignedDeployments(ledger, parsed, sequence, abiSha256);
   const manifest = await buildManifest({ registry, abi, sequence, days, now, root, sourceCommit });
   const signed = signManifest(privateJwk, manifest);
   const previouslySigned = (networkId, id) => Boolean(ledger?.deployments.some(entry => entry.networkId === networkId && entry.id === id));
   const previousRelease = ledger === null ? null : { sequence: ledger.lastSequence, manifestSha256: ledger.lastManifestSha256, ledgerKeyId: ledger.keyId };
-  const summary = { releaseId: parsed.releaseId, sequence, previousRelease, assets: manifest.assets, networks: parsed.networks.map(network => ({ id: network.id, chainIdentity: network.chainIdentity,
-    genesisHash: network.genesisHash, environment: network.environment, endpoints: network.endpoints.map(endpoint => endpoint.url),
-    deployments: network.deployments.map(deployment => ({ id: deployment.id, address: deployment.address, runtimeKeccak: deployment.runtime.keccak256 ?? null,
-      previouslySigned: previouslySigned(network.id, deployment.id) })) })) };
+  const summary = {
+    releaseId: parsed.releaseId,
+    sequence,
+    previousRelease,
+    assets: manifest.assets,
+    networks: parsed.networks.map(network => ({
+      id: network.id,
+      chainIdentity: network.chainIdentity,
+      genesisHash: network.genesisHash,
+      environment: network.environment,
+      endpoints: network.endpoints.map(endpoint => endpoint.url),
+      deployments: network.deployments.map(deployment => ({
+        id: deployment.id,
+        address: deployment.address,
+        runtimeKeccak: deployment.runtime.keccak256 ?? null,
+        previouslySigned: previouslySigned(network.id, deployment.id),
+      })),
+    })),
+  };
   const signedDeployments = signLedger(privateJwk, nextSignedDeployments(ledger, parsed, { sequence, manifestSha256: signed.envelope.manifestSha256, abiSha256 }));
   return { ...signed, summary, signedDeployments };
 }
 
+async function assertRegularOrAbsent(targetPath) {
+  let info = null;
+  try { info = await lstat(targetPath); }
+  catch (error) { if (error?.code !== 'ENOENT') throw new Error('RELEASE_PATH_INVALID'); }
+  if (info !== null && (info.isSymbolicLink() || !info.isFile())) throw new Error('RELEASE_PATH_INVALID');
+}
+
+async function writeAtomicNoSymlink(targetPath, data) {
+  await assertRegularOrAbsent(targetPath);
+  await mkdir(dirname(targetPath), { recursive: true });
+  const temporary = `${targetPath}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+  try {
+    const handle = await open(temporary, 'wx', 0o644);
+    try { await handle.writeFile(data); await handle.sync(); } finally { await handle.close(); }
+    await rename(temporary, targetPath);
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
 /** Writes a signed release under `root`: manifest, envelope, then the ledger (when given). Commit all three together. */
-export async function writeSignedRelease(root, { manifestBytes, envelope, signedDeployments }) {
-  await writeFile(resolve(root, RELEASE_MANIFEST_FILE), manifestBytes);
-  await writeFile(resolve(root, RELEASE_ENVELOPE_FILE), JSON.stringify(envelope, null, 2) + '\n');
-  if (signedDeployments !== undefined) await writeFile(resolve(root, SIGNED_DEPLOYMENTS_FILE), JSON.stringify(signedDeployments, null, 2) + '\n');
+export async function writeSignedRelease(root, release) {
+  if (typeof root !== 'string' || root.length === 0) throw new Error('RELEASE_PATH_INVALID');
+  if (!isPlainRecord(release) || !(release.manifestBytes instanceof Uint8Array) || !isPlainRecord(release.envelope)) {
+    throw new Error('RELEASE_INVALID');
+  }
+  const { manifestBytes, envelope, signedDeployments } = release;
+  const manifestPath = resolve(root, RELEASE_MANIFEST_FILE);
+  const envelopePath = resolve(root, RELEASE_ENVELOPE_FILE);
+  const ledgerPath = resolve(root, SIGNED_DEPLOYMENTS_FILE);
+  await assertRegularOrAbsent(manifestPath);
+  await assertRegularOrAbsent(envelopePath);
+  if (signedDeployments !== undefined) await assertRegularOrAbsent(ledgerPath);
+  await writeAtomicNoSymlink(manifestPath, manifestBytes);
+  await writeAtomicNoSymlink(envelopePath, jsonStringify(envelope, null, 2) + '\n');
+  if (signedDeployments !== undefined) await writeAtomicNoSymlink(ledgerPath, jsonStringify(signedDeployments, null, 2) + '\n');
+}
+
+function parsePositiveIntOption(raw, errorCode) {
+  if (!matches(POSITIVE_DECIMAL, raw)) throw new Error(errorCode);
+  const parsed = Number(raw);
+  if (!isSafeInteger(parsed) || parsed < 1) throw new Error(errorCode);
+  return parsed;
 }
 
 if (isMain(import.meta.url)) {
   const [command] = process.argv.slice(2);
-  const { values, repeated } = parseSingleOptions({ args: process.argv.slice(3), options: { out: { type: 'string' }, key: { type: 'string' }, sequence: { type: 'string' },
-    days: { type: 'string' }, 'previous-key': { type: 'string' } } });
+  const { values, repeated } = parseSingleOptions({
+    args: process.argv.slice(3),
+    options: { out: { type: 'string' }, key: { type: 'string' }, sequence: { type: 'string' }, days: { type: 'string' }, 'previous-key': { type: 'string' } },
+  });
   if (repeated) throw new Error(`OPTION_REPEATED: --${repeated}`);
   if (command === 'keygen') {
-    if (!values.out) throw new Error('--out <dir> is required');
+    if (!values.out || values.key !== undefined || values.sequence !== undefined || values.days !== undefined || values['previous-key'] !== undefined) {
+      throw new Error('--out <dir> is required (and no signing options are allowed)');
+    }
     await mkdir(values.out, { recursive: true, mode: 0o700 });
     const generated = keygen();
-    await writeFile(resolve(values.out, 'sepolia-release-key.private.jwk'), JSON.stringify(generated.privateJwk), { mode: 0o600, flag: 'wx' });
-    console.log(JSON.stringify({ keyId: generated.keyId, publicKey: generated.publicKey }, null, 2));
+    const keyPath = resolve(values.out, 'sepolia-release-key.private.jwk');
+    const serialized = jsonStringify(generated.privateJwk);
+    delete generated.privateJwk.d;
+    const handle = await open(keyPath, 'wx', 0o600);
+    try { await handle.writeFile(serialized); await handle.sync(); } finally { await handle.close(); }
+    console.log(jsonStringify({ keyId: generated.keyId, publicKey: generated.publicKey }, null, 2));
   } else if (command === 'sign') {
-    if (!values.key || !values.sequence) throw new Error('--key and --sequence are required');
-    const previousPublicKeys = values['previous-key'] ? [previousPublicKey(JSON.parse(await readFile(values['previous-key'], 'utf8')))] : [];
-    const signed = await signRelease({ privateJwk: JSON.parse(await readFile(values.key, 'utf8')), sequence: Number(values.sequence), days: Number(values.days ?? 30), previousPublicKeys });
-    await writeSignedRelease(ROOT, signed);
-    console.log(JSON.stringify({ ok: true, manifestSha256: signed.envelope.manifestSha256, keyId: signed.envelope.keyId, signed: signed.summary }, null, 2));
-  } else { console.error('usage: owner-release.mjs keygen --out <dir> | sign --key <private.jwk> --sequence <n> [--days 30] [--previous-key <old pub.json>]'); process.exitCode = 2; }
+    if (!values.key || !values.sequence || values.out !== undefined) throw new Error('--key and --sequence are required (and --out is not allowed)');
+    const sequence = parsePositiveIntOption(values.sequence, 'SEQUENCE_INVALID');
+    const days = values.days === undefined ? MAX_RELEASE_DAYS : parsePositiveIntOption(values.days, 'DAYS_INVALID');
+    let previousPublicKeys = [];
+    if (values['previous-key'] !== undefined) {
+      let prevRaw;
+      try { prevRaw = jsonParse(await readFile(values['previous-key'], 'utf8')); } catch { throw new Error('PREVIOUS_KEY_INVALID'); }
+      previousPublicKeys = [previousPublicKey(prevRaw)];
+    }
+    // Never let JSON.parse or readFile echo any private JWK snippet to stderr.
+    let privateJwk;
+    try { privateJwk = jsonParse(await readFile(values.key, 'utf8')); } catch { throw new Error('PRIVATE_KEY_INVALID'); }
+    try {
+      const signed = await signRelease({ privateJwk, sequence, days, previousPublicKeys });
+      await writeSignedRelease(ROOT, signed);
+      console.log(jsonStringify({ ok: true, manifestSha256: signed.envelope.manifestSha256, keyId: signed.envelope.keyId, signed: signed.summary }, null, 2));
+    } finally {
+      if (isPlainRecord(privateJwk)) delete privateJwk.d;
+    }
+  } else {
+    console.error('usage: owner-release.mjs keygen --out <dir> | sign --key <private.jwk> --sequence <n> [--days 30] [--previous-key <old pub.json>]');
+    process.exitCode = 2;
+  }
 }
