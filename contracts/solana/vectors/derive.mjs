@@ -15,9 +15,10 @@ const ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const MAX_BASE58_BYTES = 1024;
 const MAX_BASE58_CHARS = 2048;
 const MAX_FIXTURE_BYTES = 4 * 1024 * 1024;
+const EVAL_EXEC_ARG = /^(?:-(?:e|p|pe|ep)$|--(?:eval|print)(?:=|$))/;
 const enc = new TextEncoder();
 const utf8Fatal = new TextDecoder('utf-8', { fatal: true });
-const HERE = realpathSync(dirname(fileURLToPath(import.meta.url)));
+const HERE = dirname(realpathSync(fileURLToPath(import.meta.url)));
 
 export const FORMAT = 'p2p-offramp/solana-independent-vectors/v1';
 export const FIXTURE_PATH = join(HERE, 'solana-independent.json');
@@ -46,17 +47,27 @@ export const toHex = (b) => {
 };
 
 // ---- safe file I/O ----
-function assertSafePath(filePath, label) {
+function assertSafeFilePath(filePath, label) {
   if (typeof filePath !== 'string' || filePath.length === 0 || filePath.includes('\x00')) {
     throw new Error(`${label}: invalid file path`);
+  }
+  if (filePath.endsWith('/') || filePath.endsWith(sep)
+    || filePath === '.' || filePath === '..'
+    || filePath.endsWith('/.') || filePath.endsWith('/..')
+    || filePath.endsWith(`${sep}.`) || filePath.endsWith(`${sep}..`)) {
+    throw new Error(`${label}: file path must name a file, not a directory`);
   }
 }
 
 function normalizeTmpAlias(absPath) {
   const rawTmp = resolve(tmpdir());
-  const realTmp = realpathSync(rawTmp);
   if (absPath === rawTmp || absPath.startsWith(rawTmp + sep)) {
-    return realTmp + absPath.slice(rawTmp.length);
+    try {
+      const realTmp = realpathSync(rawTmp);
+      return realTmp + absPath.slice(rawTmp.length);
+    } catch {
+      return absPath;
+    }
   }
   return absPath;
 }
@@ -89,13 +100,21 @@ function fsyncDirNoFollow(dirPath) {
 }
 
 export function readRegularUtf8NoFollow(filePath, maxBytes = MAX_FIXTURE_BYTES) {
-  assertSafePath(filePath, 'readRegularUtf8NoFollow');
+  assertSafeFilePath(filePath, 'readRegularUtf8NoFollow');
   if (typeof maxBytes !== 'number' || !Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
     throw new Error('readRegularUtf8NoFollow: invalid maxBytes');
   }
+  let dir;
+  try {
+    dir = assertNoSymlinkExistingDir(dirname(filePath), 'readRegularUtf8NoFollow');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  }
+  const targetPath = join(dir, basename(filePath));
   let initial;
   try {
-    initial = lstatSync(filePath, { bigint: true });
+    initial = lstatSync(targetPath, { bigint: true });
   } catch (error) {
     if (error?.code === 'ENOENT') return null;
     throw error;
@@ -108,7 +127,7 @@ export function readRegularUtf8NoFollow(filePath, maxBytes = MAX_FIXTURE_BYTES) 
   }
   const expectedSize = Number(initial.size);
   const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
-  const fd = openSync(filePath, flags);
+  const fd = openSync(targetPath, flags);
   try {
     const opened = fstatSync(fd, { bigint: true });
     if (!opened.isFile() || opened.dev !== initial.dev || opened.ino !== initial.ino || opened.size !== initial.size) {
@@ -133,7 +152,7 @@ export function readRegularUtf8NoFollow(filePath, maxBytes = MAX_FIXTURE_BYTES) 
 }
 
 export function writeAtomicFileNoFollow(filePath, content, mode = 0o644) {
-  assertSafePath(filePath, 'writeAtomicFileNoFollow');
+  assertSafeFilePath(filePath, 'writeAtomicFileNoFollow');
   if (typeof content !== 'string') {
     throw new Error('writeAtomicFileNoFollow: content must be a string');
   }
@@ -148,8 +167,10 @@ export function writeAtomicFileNoFollow(filePath, content, mode = 0o644) {
   const tmpPath = join(dir, `.${basename(destPath)}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
   const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
   let fd = null;
+  let created = false;
   try {
     fd = openSync(tmpPath, flags, mode);
+    created = true;
     let offset = 0;
     while (offset < payload.length) {
       const written = writeSync(fd, payload, offset, payload.length - offset);
@@ -161,12 +182,15 @@ export function writeAtomicFileNoFollow(filePath, content, mode = 0o644) {
     fd = null;
     closeSync(closeFd);
     renameSync(tmpPath, destPath);
+    created = false;
     fsyncDirNoFollow(dir);
   } catch (error) {
     if (fd !== null) {
       try { closeSync(fd); } catch { /* ignore */ }
     }
-    try { unlinkSync(tmpPath); } catch { /* ignore */ }
+    if (created) {
+      try { unlinkSync(tmpPath); } catch { /* ignore */ }
+    }
     throw error;
   }
 }
@@ -195,10 +219,10 @@ export function base58Decode(str, expectedLength = null) {
   if (str.length > MAX_BASE58_CHARS) throw new Error(`base58: input exceeds maximum length (${MAX_BASE58_CHARS})`);
   if (expectedLength !== null) {
     if (typeof expectedLength !== 'number' || !Number.isInteger(expectedLength)
-      || Object.is(expectedLength, -0) || expectedLength < 0 || expectedLength > MAX_BASE58_BYTES) {
+      || Object.is(expectedLength, -0) || expectedLength < 1 || expectedLength > MAX_BASE58_BYTES) {
       throw new Error('base58: invalid expectedLength');
     }
-    const maxChars = expectedLength === 0 ? 0 : Math.ceil(expectedLength * 1.38) + 2;
+    const maxChars = Math.ceil(expectedLength * 1.38) + 2;
     if (str.length > maxChars) {
       throw new Error(`base58: input length exceeds expected ${expectedLength} bytes`);
     }
@@ -358,10 +382,11 @@ export function buildFixture() {
     const marker = `node_modules${sep}${p.replace('/', sep)}${sep}`;
     const idx = entry.lastIndexOf(marker);
     if (idx < 0) throw new Error(`buildFixture: unable to locate package root for ${p}`);
-    const pkgPath = join(entry.slice(0, idx + marker.length), 'package.json');
+    const pkgDir = realpathSync(entry.slice(0, idx + marker.length));
+    const pkgPath = join(pkgDir, 'package.json');
     const raw = readRegularUtf8NoFollow(pkgPath, 1024 * 1024);
     if (raw === null) throw new Error(`buildFixture: missing package.json for ${p}`);
-    const version = JSON.parse(raw).version;
+    const version = JSON.parse(raw)?.version;
     if (typeof version !== 'string' || version.length === 0) {
       throw new Error(`buildFixture: invalid package version for ${p}`);
     }
@@ -401,7 +426,7 @@ export const render = () => JSON.stringify(buildFixture(), null, 2) + '\n';
 
 function isMainModule(metaUrl) {
   if (!process.argv[1]) return false;
-  if (process.execArgv.some((arg) => arg === '-e' || arg === '--eval' || arg === '-p' || arg === '--print')) {
+  if (process.execArgv.some((arg) => EVAL_EXEC_ARG.test(arg))) {
     return false;
   }
   const url = new URL(metaUrl);
