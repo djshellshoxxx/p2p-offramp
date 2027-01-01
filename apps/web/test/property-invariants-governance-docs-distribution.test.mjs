@@ -18,7 +18,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -153,6 +153,14 @@ function commitAll(dir, message, dateIso = '2027-01-01T00:00:00Z') {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   return gitRun(dir, ['rev-parse', 'HEAD']);
+}
+
+async function copyRepoEntries(destRoot, relPaths) {
+  for (const rel of relPaths) {
+    const target = join(destRoot, rel);
+    await mkdir(dirname(target), { recursive: true });
+    await cp(resolve(ROOT, rel), target, { recursive: true });
+  }
 }
 
 function makeDecisionRecord({
@@ -605,11 +613,35 @@ test('PBT: governance checkGovernanceRecord, checkMaintainedGovernance, artifact
       `${tag}: unmerged sourceCommit refused with COMMIT_NOT_ON_MAIN`,
     );
 
-    // CLI scripts/governance/check-all.mjs smoke test on live repo!
-    const cliAll = resolve(ROOT, 'scripts/governance/check-all.mjs');
-    const cAll = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliAll], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
-    assert.equal(cAll.status, 0, `${tag}: check-all CLI exits 0 on live repo: ${cAll.stderr}`);
+    // CLI scripts/governance/check-all.mjs against self-contained full-history fixture (never depends on live checkout depth)!
+    await copyRepoEntries(allRepo, [
+      'scripts/governance/check-all.mjs',
+      'scripts/governance/check.mjs',
+      'scripts/governance/evidence.mjs',
+      'scripts/lib/is-main.mjs',
+      'scripts/lib/tool-path.mjs',
+      'packages/governance',
+      'packages/schemas',
+      'packages/domain',
+    ]);
+    const cliAll = join(allRepo, 'scripts/governance/check-all.mjs');
+    const cAllFail = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliAll], { cwd: allRepo, env: FIXED_GIT_ENV, encoding: 'utf8', timeout: 30000 });
+    assert.equal(cAllFail.status, 1, `${tag}: check-all CLI exits 1 on unmerged sourceCommit`);
+    assert.deepEqual(
+      JSON.parse(cAllFail.stdout),
+      { ok: false, code: 'GOVERNANCE_PACKET_CHECK_FAILED', reason: 'COMMIT_NOT_ON_MAIN' },
+      `${tag}: check-all CLI prints fixed refusal JSON without leaking paths or commits`,
+    );
+
+    await writeTree(allRepo, {
+      'docs/adr/accepted.md': '# Accepted\n',
+      [MANIFEST_PATH]: JSON.stringify(buildEvidenceManifestObject(baseCommit, [...ownedRows, ...boundRows]), null, 2) + '\n',
+    });
+    const cAll = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliAll], { cwd: allRepo, env: FIXED_GIT_ENV, encoding: 'utf8', timeout: 30000 });
+    assert.equal(cAll.status, 0, `${tag}: check-all CLI exits 0 on full-history fixture repo: ${cAll.stderr}`);
     const allCliJson = JSON.parse(cAll.stdout);
+    assert.equal(allCliJson.checked, 2, `${tag}: check-all CLI reports checked=2`);
+    assert.equal(allCliJson.evidence.sourceCommit, baseCommit, `${tag}: check-all CLI reports fixture sourceCommit`);
     assert.equal(allCliJson.authority, 'inert-record-only', `${tag}: check-all CLI reports inert-record-only`);
     assert.equal(allCliJson.economicPreparationAllowed, false, `${tag}: check-all CLI reports economicPreparationAllowed=false`);
   });
@@ -1004,12 +1036,28 @@ test('PBT: governance refresh-evidence-manifest in-place refresh, --check, --com
     await writeFile(join(repo, MANIFEST_PATH), compactManifest);
     await assert.rejects(() => refreshEvidenceManifest({ root: repo, commit: c1 }), err => err instanceof EvidenceRefusal && err.code === 'INVALID_MANIFEST', `${tag}: unlocatable sourceCommit spacing throws INVALID_MANIFEST`);
 
-    // 9. CLI smoke on real repo (--check exits 0; bad --commit exits 2).
-    const cliRefresh = resolve(ROOT, 'scripts/governance/refresh-evidence-manifest.mjs');
-    const cliOk = spawnSync(process.execPath, [cliRefresh, '--check'], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
-    assert.equal(cliOk.status, 0, `${tag}: live repo --check exits 0: ${cliOk.stderr}`);
-    assert.equal(cliOk.stdout.includes('evidence manifest current'), true, `${tag}: live repo prints current`);
-    const cliBad = spawnSync(process.execPath, [cliRefresh, '--check', '--commit', '-invalid'], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
+    // 9. CLI smoke on self-contained full-history fixture repo (--check exits 0/1; bad --commit exits 2; never depends on live checkout depth).
+    await writeFile(join(repo, MANIFEST_PATH), savedOnMainManifest);
+    await copyRepoEntries(repo, [
+      'scripts/governance/refresh-evidence-manifest.mjs',
+      'scripts/governance/evidence.mjs',
+      'scripts/lib/is-main.mjs',
+      'scripts/lib/tool-path.mjs',
+    ]);
+    await refreshEvidenceManifest({ root: repo, paths: [ownedC], check: false });
+    const cliRefresh = join(repo, 'scripts/governance/refresh-evidence-manifest.mjs');
+    const cliOk = spawnSync(process.execPath, [cliRefresh, '--check'], { cwd: repo, env: FIXED_GIT_ENV, encoding: 'utf8', timeout: 30000 });
+    assert.equal(cliOk.status, 0, `${tag}: fixture repo --check exits 0: ${cliOk.stdout} ${cliOk.stderr}`);
+    assert.equal(cliOk.stdout.includes('evidence manifest current'), true, `${tag}: fixture repo prints current`);
+    await writeFile(join(repo, ownedA), 'owned-a-cli-stale\n');
+    try {
+      const cliStale = spawnSync(process.execPath, [cliRefresh, '--check'], { cwd: repo, env: FIXED_GIT_ENV, encoding: 'utf8', timeout: 30000 });
+      assert.equal(cliStale.status, 1, `${tag}: fixture repo --check exits 1 when owned file drifts`);
+      assert.equal(cliStale.stdout.includes(`stale ${ownedA}`), true, `${tag}: fixture repo --check prints stale owned path`);
+    } finally {
+      await writeFile(join(repo, ownedA), 'owned-a-v2\n');
+    }
+    const cliBad = spawnSync(process.execPath, [cliRefresh, '--check', '--commit', '-invalid'], { cwd: repo, env: FIXED_GIT_ENV, encoding: 'utf8', timeout: 30000 });
     assert.equal(cliBad.status, 2, `${tag}: invalid CLI --commit exits 2`);
     assert.equal(cliBad.stderr.includes('INVALID_COMMIT'), true, `${tag}: invalid CLI --commit prints refusal`);
   });
@@ -2220,15 +2268,39 @@ test('PBT: docs validate docLinkTargets, inspectDocs consistency/grammar/link gu
     execFileSync('git', ['clone', '--depth', '1', `file://${repo}`, shallowDocs], { env: FIXED_GIT_ENV, stdio: ['ignore', 'pipe', 'pipe'] });
     await assert.rejects(() => inspectDocs(shallowDocs), /^Error: DOCS_STALE$/, `${tag}: shallow git repo refused by inspectDocs`);
 
-    // 3. CLI checks on live repo (validate.mjs & preflight.mjs) + invalid flag handling!
-    const cliVal = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), resolve(ROOT, 'scripts/docs/validate.mjs')], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
-    assert.equal(cliVal.status, 0, `${tag}: live docs/validate.mjs exits 0: ${cliVal.stderr}`);
-    assert.equal(JSON.parse(cliVal.stdout).engineeringConsistency, true, `${tag}: live docs/validate.mjs reports engineeringConsistency true`);
+    // 3. CLI checks on self-contained full-history fixture repo & shallowDocs (never depends on live checkout depth)!
+    const docsCliEntries = [
+      'scripts/docs/validate.mjs',
+      'scripts/docs/preflight.mjs',
+      'scripts/docs/copy-source.mjs',
+      'scripts/lib/is-main.mjs',
+      'scripts/lib/tool-path.mjs',
+      'packages/claims',
+      'packages/schemas',
+    ];
+    await copyRepoEntries(repo, docsCliEntries);
+    await symlink(resolve(ROOT, 'node_modules'), join(repo, 'node_modules'));
+    await copyRepoEntries(shallowDocs, docsCliEntries);
+    await symlink(resolve(ROOT, 'node_modules'), join(shallowDocs, 'node_modules'));
 
-    const cliPfOk = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), resolve(ROOT, 'scripts/docs/preflight.mjs')], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
-    assert.equal(cliPfOk.status, 0, `${tag}: live docs/preflight.mjs exits 0: ${cliPfOk.stderr}`);
+    const tsxImport = resolve(ROOT, 'scripts/test-support/register-tsx.mjs');
+    const cliVal = spawnSync(process.execPath, ['--import', tsxImport, join(repo, 'scripts/docs/validate.mjs')], { cwd: repo, env: FIXED_GIT_ENV, encoding: 'utf8', timeout: 30000 });
+    assert.equal(cliVal.status, 0, `${tag}: fixture docs/validate.mjs exits 0: ${cliVal.stderr}`);
+    assert.equal(JSON.parse(cliVal.stdout).engineeringConsistency, true, `${tag}: fixture docs/validate.mjs reports engineeringConsistency true`);
 
-    const cliPfBad = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), resolve(ROOT, 'scripts/docs/preflight.mjs'), '--unknown-flag'], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
+    const cliValShallow = spawnSync(process.execPath, ['--import', tsxImport, join(shallowDocs, 'scripts/docs/validate.mjs')], { cwd: shallowDocs, env: FIXED_GIT_ENV, encoding: 'utf8', timeout: 30000 });
+    assert.equal(cliValShallow.status, 1, `${tag}: shallowDocs docs/validate.mjs exits 1`);
+    assert.deepEqual(
+      JSON.parse(cliValShallow.stdout),
+      { engineeringConsistency: false, code: 'DOCS_STALE', semanticApproval: false, published: false },
+      `${tag}: shallowDocs docs/validate.mjs outputs fixed DOCS_STALE JSON`,
+    );
+
+    const cliPfOk = spawnSync(process.execPath, ['--import', tsxImport, join(repo, 'scripts/docs/preflight.mjs')], { cwd: repo, env: FIXED_GIT_ENV, encoding: 'utf8', timeout: 30000 });
+    assert.equal(cliPfOk.status, 0, `${tag}: fixture docs/preflight.mjs exits 0: ${cliPfOk.stderr}`);
+    assert.match(cliPfOk.stdout, /^Unsigned staging documentation bindings match /, `${tag}: fixture docs/preflight.mjs prints clean match message`);
+
+    const cliPfBad = spawnSync(process.execPath, ['--import', tsxImport, join(repo, 'scripts/docs/preflight.mjs'), '--unknown-flag'], { cwd: repo, env: FIXED_GIT_ENV, encoding: 'utf8', timeout: 30000 });
     assert.equal(cliPfBad.status, 1, `${tag}: docs/preflight.mjs unknown flag exits 1`);
   });
 });
