@@ -533,17 +533,21 @@ test('PBT: paymentLifetimeMs, paymentRemainingMs, localnetStatusInput, and local
   const CUTOFF_SEC = BigInt(BUYER_PAYMENT_CUTOFF_SECONDS); // 1_800n
 
   // Helper: invoke domain deriveTradeStatus for an active funded buyer trade at (chainSec, devSec, expirySec).
-  const domainPayableAt = (chainSec, devSec, expirySec) => deriveTradeStatus({
-    role: 'buyer',
-    negotiation: 'accepted',
-    peerAcceptance: 'verified',
-    chain: { state: 'funded', finality: 'finalized', freshness: 'fresh' },
-    pendingActions: [],
-    chainTimeSeconds: chainSec.toString(),
-    deviceTimeSeconds: devSec.toString(),
-    acceptBeforeSeconds: (chainSec + 600n).toString(),
-    escrowExpirySeconds: expirySec.toString(),
-  }).paymentGuidance === 'follow-agreed-instructions';
+  const domainPayableAt = (chainSec, devSec, expirySec, ctx) => {
+    const view = deriveTradeStatus({
+      role: 'buyer',
+      negotiation: 'accepted',
+      peerAcceptance: 'verified',
+      chain: { state: 'funded', finality: 'finalized', freshness: 'fresh' },
+      pendingActions: [],
+      chainTimeSeconds: chainSec.toString(),
+      deviceTimeSeconds: devSec.toString(),
+      acceptBeforeSeconds: null,
+      escrowExpirySeconds: expirySec.toString(),
+    });
+    assert.notEqual(view.reason, 'invalid-input', `${ctx} domainPayableAt must never fall back to invalid-input`);
+    return view.paymentGuidance === 'follow-agreed-instructions';
+  };
 
   // 1) Independent domain & algebraic invariants for paymentLifetimeMs + paymentRemainingMs.
   const fixedDeltas = [0, 1799, 1800, 1801, 1829, 1830, 1831, 5000];
@@ -563,19 +567,19 @@ test('PBT: paymentLifetimeMs, paymentRemainingMs, localnetStatusInput, and local
     const startSec = BigInt(Math.floor(startedAtMs / 1000));
     if (life === 0) {
       // Zero lifetime iff already past buyer cutoff on max(chain, start)!
-      assert.equal(domainPayableAt(chainSec, startSec, expirySec), false, `${ctx} life=0 implies domain refuses payment`);
+      assert.equal(domainPayableAt(chainSec, startSec, expirySec, ctx), false, `${ctx} life=0 implies domain refuses payment`);
     } else {
       // At startedAtMs + life - 1 (last admissible millisecond), BOTH chain clock and device clock MUST still be payable!
       const lastOkDevSec = BigInt(Math.floor((startedAtMs + life - 1) / 1000));
-      assert.equal(domainPayableAt(chainSec, lastOkDevSec, expirySec), true, `${ctx} payable at startedAtMs+life-1`);
+      assert.equal(domainPayableAt(chainSec, lastOkDevSec, expirySec, ctx), true, `${ctx} payable at startedAtMs+life-1`);
       // Also chain time + life - 1 ms stays payable.
       const lastOkChainSec = BigInt(Math.floor((Number(chainSec * 1000n) + life - 1) / 1000));
-      assert.equal(domainPayableAt(lastOkChainSec, startSec, expirySec), true, `${ctx} payable at chainTime+life-1`);
+      assert.equal(domainPayableAt(lastOkChainSec, startSec, expirySec, ctx), true, `${ctx} payable at chainTime+life-1`);
       // If capped below FRESHNESS_MS, advancing the binding clock by +life ms MUST cross the domain cutoff!
       if (life < FRESHNESS_MS) {
         const bindingBaseMs = Math.max(startedAtMs, Number(chainSec * 1000n));
         const crossedSec = BigInt(Math.floor((bindingBaseMs + life) / 1000));
-        assert.equal(domainPayableAt(crossedSec, crossedSec, expirySec), false, `${ctx} life<max hits exact domain cutoff at +life`);
+        assert.equal(domainPayableAt(crossedSec, crossedSec, expirySec, ctx), false, `${ctx} life<max hits exact domain cutoff at +life`);
       }
     }
 
@@ -743,7 +747,7 @@ test('PBT: paymentLifetimeMs, paymentRemainingMs, localnetStatusInput, and local
       chainFresh: forcePayable ? true : chainFresh,
       chainObservedAtMs: forcePayable ? (nowMs - (payMode === 2 ? 45_000 : 5_000)) : observedMs,
       chainTimeSeconds: String(chainTimeSec),
-      acceptBeforeSeconds: String(chainTimeSec + 600),
+      acceptBeforeSeconds: String(Math.min(chainTimeSec + 600, expirySec - 1)),
       escrowExpirySeconds: String(expirySec),
       intents,
       manualRiskAcknowledged,

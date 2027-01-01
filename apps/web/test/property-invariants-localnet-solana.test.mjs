@@ -233,6 +233,7 @@ test('PBT: EVM localnet config, command validation, ERC-20 approval & RPC reader
 
   // Exact negative edges for ALL 5 LocalnetConfigCode values + zero-getter reflection.
   {
+    const edgeRng = mulberry32(0x10ca00fe);
     const ctx = 'seed=0x10ca00fe tag=web-evm-cfg-edges';
     for (const badRelay of [
       'ws://127.0.0.1:0/',
@@ -250,7 +251,7 @@ test('PBT: EVM localnet config, command validation, ERC-20 approval & RPC reader
       assertLocalnetConfigThrows(() => parseLocalnetRelayUrl(badRelay), 'LOCALNET_RELAY_URL', `${ctx} badRelay=${badRelay}`);
     }
 
-    const baseReg = buildEvmLocalnetRegistry(rng, { port: 8545, deploymentCount: 1 });
+    const baseReg = buildEvmLocalnetRegistry(edgeRng, { port: 8545, deploymentCount: 1 });
     const baseJson = JSON.stringify(baseReg);
     const baseSha = sha256Hex(baseJson);
     const runtimeKey = baseReg.networks[0].deployments[0].runtime.keccak256;
@@ -289,12 +290,12 @@ test('PBT: EVM localnet config, command validation, ERC-20 approval & RPC reader
       const layouts = Object.fromEntries(reg.networks[0].deployments.map(d => [d.runtime.keccak256, 'canonical-get-trade-v1']));
       return localnetConfigDocument({ registryJson: json, registrySha256: sha256Hex(json), escrowLayouts: layouts, relayUrl: 'ws://127.0.0.1:18501/' });
     };
-    await assertLocalnetConfigRejects(() => parseLocalnetConfig(makeDocFromReg(buildEvmLocalnetRegistry(rng, { chainIdentity: '1' }))), 'LOCALNET_NETWORK', `${ctx} mainnet chainId refused`);
-    await assertLocalnetConfigRejects(() => parseLocalnetConfig(makeDocFromReg(buildEvmLocalnetRegistry(rng, { environment: 'testnet' }))), 'LOCALNET_NETWORK', `${ctx} testnet env refused`);
-    const nonLoopbackReg = buildEvmLocalnetRegistry(rng);
+    await assertLocalnetConfigRejects(() => parseLocalnetConfig(makeDocFromReg(buildEvmLocalnetRegistry(edgeRng, { chainIdentity: '1' }))), 'LOCALNET_NETWORK', `${ctx} mainnet chainId refused`);
+    await assertLocalnetConfigRejects(() => parseLocalnetConfig(makeDocFromReg(buildEvmLocalnetRegistry(edgeRng, { environment: 'testnet' }))), 'LOCALNET_NETWORK', `${ctx} testnet env refused`);
+    const nonLoopbackReg = buildEvmLocalnetRegistry(edgeRng);
     nonLoopbackReg.networks[0].endpoints[0].url = 'https://rpc.example.invalid/';
     await assertLocalnetConfigRejects(() => parseLocalnetConfig(makeDocFromReg(nonLoopbackReg)), 'LOCALNET_NETWORK', `${ctx} non-loopback RPC refused`);
-    const twoNetReg = buildEvmLocalnetRegistry(rng);
+    const twoNetReg = buildEvmLocalnetRegistry(edgeRng);
     twoNetReg.networks.push({ ...structuredClone(twoNetReg.networks[0]), id: 'local-evm-2', chainIdentity: '31338' });
     await assertLocalnetConfigRejects(() => parseLocalnetConfig(makeDocFromReg(twoNetReg)), 'LOCALNET_NETWORK', `${ctx} 2 networks refused`);
 
@@ -304,7 +305,7 @@ test('PBT: EVM localnet config, command validation, ERC-20 approval & RPC reader
     const tooManyLayouts = Object.fromEntries(Array.from({ length: 17 }, (_, k) => [k.toString(16).padStart(64, '0'), 'canonical-get-trade-v1']));
     assertLocalnetConfigThrows(() => localnetConfigDocument({ registryJson: baseJson, registrySha256: baseSha, escrowLayouts: tooManyLayouts, relayUrl: 'ws://127.0.0.1:18501/' }), 'LOCALNET_ESCROW_LAYOUTS', `${ctx} >16 layouts refused`);
     await assertLocalnetConfigRejects(
-      () => parseLocalnetConfig({ ...baseDoc, escrowLayouts: { ...baseLayouts, [randHex(rng, 64)]: 'canonical-get-trade-v1' } }),
+      () => parseLocalnetConfig({ ...baseDoc, escrowLayouts: { ...baseLayouts, [randHex(edgeRng, 64)]: 'canonical-get-trade-v1' } }),
       'LOCALNET_ESCROW_LAYOUTS',
       `${ctx} extra unmapped layout key refused`,
     );
@@ -709,6 +710,7 @@ test('PBT: EVM localnet config, command validation, ERC-20 approval & RPC reader
 
   // 6) Seeded stateful PBT for createLocalnetRelayRoute: 8-slot permit+scope ceiling, slot reclamation via dispose & signal abort, live=false revocation, error path, connect isolation, and route.dispose().
   {
+    const relayRng = mulberry32(0x10ca0002);
     const ctx = 'seed=0x10ca0002 tag=web-relay-route';
     assertLocalnetConfigThrows(() => createLocalnetRelayRoute('ws://127.0.0.1:7777', () => true, () => ({})), 'LOCALNET_RELAY_URL', `${ctx} non-canonical missing slash`);
     assertLocalnetConfigThrows(() => createLocalnetRelayRoute('ws://localhost:7777/', () => true, () => ({})), 'LOCALNET_RELAY_URL', `${ctx} localhost refused`);
@@ -734,7 +736,7 @@ test('PBT: EVM localnet config, command validation, ERC-20 approval & RPC reader
 
       for (let step = 0; step < 40; step++) {
         const sctx = `${ctx} step=${step}`;
-        const op = randInt(rng, 0, 5);
+        const op = randInt(relayRng, 0, 5);
         if (op <= 2) {
           // Authorize
           const res = route.broker.authorize({
@@ -788,26 +790,32 @@ test('PBT: EVM localnet config, command validation, ERC-20 approval & RPC reader
         assert.ok(openPermits.length + openScopes.length <= 8, `${sctx} invariant slots <= 8`);
       }
 
-      // Saturate exact 8 slots cleanly if not already hit, then verify reclamation frees slot.
+      // Saturate exact 8 slots cleanly, assert 9th returns LIMIT_EXCEEDED, and verify reclamation happened.
       while (openPermits.length + openScopes.length < 8) {
         const p = route.broker.authorize({ channel: 'relay', endpointId: LOCALNET_RELAY_ENDPOINT.endpointId, method: 'read' });
         assert.equal(typeof p, 'object', `${ctx} saturate`);
         openPermits.push(p);
       }
       assert.equal(route.broker.authorize({ channel: 'relay', endpointId: LOCALNET_RELAY_ENDPOINT.endpointId, method: 'publish' }), 'LIMIT_EXCEEDED', `${ctx} 9th slot refused`);
-      assert.ok(hitLimit >= 0 && freedByDispose + freedByAbort >= 1, `${ctx} reclamation exercised`);
+      hitLimit++;
+      assert.ok(hitLimit >= 1 && freedByDispose + freedByAbort >= 1, `${ctx} limit and reclamation exercised hitLimit=${hitLimit} freed=${freedByDispose + freedByAbort}`);
 
       // Wrong expectedURL consumes permit and returns INVALID_ENDPOINT; aborted options.signal consumes permit and returns CANCELLED!
       const badUrlPermit = openPermits.pop();
+      assert.equal(typeof badUrlPermit, 'object', `${ctx} permit available for INVALID_ENDPOINT check`);
       assert.equal(route.broker.capture(badUrlPermit, { expectedURL: 'wss://evil.invalid/relay' }), 'INVALID_ENDPOINT', `${ctx} wrong expectedURL`);
       assert.equal(route.broker.capture(badUrlPermit, { expectedURL: LOCALNET_RELAY_ENDPOINT.url }), 'CANCELLED', `${ctx} consumed after INVALID_ENDPOINT`);
       const abortedOpt = new AbortController();
       abortedOpt.abort();
       const abortPermit = openPermits.pop();
+      assert.equal(typeof abortPermit, 'object', `${ctx} permit available for pre-aborted capture check`);
       assert.equal(route.broker.capture(abortPermit, { expectedURL: LOCALNET_RELAY_ENDPOINT.url, signal: abortedOpt.signal }), 'CANCELLED', `${ctx} pre-aborted capture`);
 
-      // Capture one fresh scope to test mid-flight live = false revocation!
+      // Authorize TWO fresh permits while live=true: capture one to test mid-flight live=false, keep the second to test unconditional capture() under live=false!
       const livePermit = route.broker.authorize({ channel: 'relay', endpointId: LOCALNET_RELAY_ENDPOINT.endpointId, method: 'read' });
+      const pendingWhileRevoked = route.broker.authorize({ channel: 'relay', endpointId: LOCALNET_RELAY_ENDPOINT.endpointId, method: 'publish' });
+      assert.equal(typeof livePermit, 'object', `${ctx} livePermit issued`);
+      assert.equal(typeof pendingWhileRevoked, 'object', `${ctx} pendingWhileRevoked issued`);
       const liveScope = route.broker.capture(livePermit, { expectedURL: LOCALNET_RELAY_ENDPOINT.url });
       assert.equal(liveScope.current(), true, `${ctx} scope current while live=true`);
       const midFlight = await liveScope.run(async () => {
@@ -817,10 +825,7 @@ test('PBT: EVM localnet config, command validation, ERC-20 approval & RPC reader
       assert.deepEqual(midFlight, { ok: false, error: 'CANCELLED' }, `${ctx} mid-flight live=false cancels run`);
       assert.equal(liveScope.current(), false, `${ctx} scope.current() false when live=false`);
       assert.equal(route.broker.authorize({ channel: 'relay', endpointId: LOCALNET_RELAY_ENDPOINT.endpointId, method: 'read' }), 'CANCELLED', `${ctx} live=false authorize CANCELLED`);
-      const savedPermit = openPermits.pop();
-      if (savedPermit) {
-        assert.equal(route.broker.capture(savedPermit, { expectedURL: LOCALNET_RELAY_ENDPOINT.url }), 'CANCELLED', `${ctx} live=false capture CANCELLED`);
-      }
+      assert.equal(route.broker.capture(pendingWhileRevoked, { expectedURL: LOCALNET_RELAY_ENDPOINT.url }), 'CANCELLED', `${ctx} live=false capture CANCELLED unconditionally`);
       assertRouteRefused(() => route.connect(LOCALNET_RELAY_ENDPOINT.url, new AbortController().signal), `${ctx} live=false connect refused`);
 
       // Restore live = true to test connect() happy path, foreign URL, and aborted signal.
@@ -1083,7 +1088,8 @@ test('PBT: Solana localnet command/migration/risk validation and config/RPC pars
   await assertSolanaConfigRejects(() => parseSolanaLocalnetConfig(wrapSolReg(buildSolanaLocalnetRegistry(8899, { upgradeAuthority: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA' }), 'http://127.0.0.1:8899/', false)), `${ctxSolE} mutable upgradeAuthority refused`);
 
   // Config-level gates proven non-shadowed via parseRegistryBytes: wrong chain (EVM), non-local env, mismatched endpoint URL, SPL asset, native decimals != 9, multiple networks/deployments/endpoints/assets!
-  await assertSolanaConfigRejects(() => parseSolanaLocalnetConfig(wrapSolReg(buildEvmLocalnetRegistry(rng, { port: 8899 }))), `${ctxSolE} EVM chain registry refused`);
+  const solEdgeRng = mulberry32(0x501e00ff);
+  await assertSolanaConfigRejects(() => parseSolanaLocalnetConfig(wrapSolReg(buildEvmLocalnetRegistry(solEdgeRng, { port: 8899 }))), `${ctxSolE} EVM chain registry refused`);
   await assertSolanaConfigRejects(() => parseSolanaLocalnetConfig(wrapSolReg(buildSolanaLocalnetRegistry(8899, { environment: 'testnet' }))), `${ctxSolE} non-local environment refused`);
   await assertSolanaConfigRejects(() => parseSolanaLocalnetConfig(wrapSolReg(buildSolanaLocalnetRegistry(8899, { rpcUrl: 'http://127.0.0.1:8898/' }), 'http://127.0.0.1:8899/')), `${ctxSolE} mismatched endpoint url refused`);
   await assertSolanaConfigRejects(() => parseSolanaLocalnetConfig(wrapSolReg(buildSolanaLocalnetRegistry(8899, { asset: { id: 'usdc', kind: 'spl', address: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', decimals: 6, transferPolicy: 'exact-transfer' } }))), `${ctxSolE} SPL asset refused`);
