@@ -1,23 +1,38 @@
 // Adapted from scripts/lib/tool-path.mjs on branch claude/loving-einstein-xgzvdy (same repository and owner,
 // commit 45edcf9), so this harness spawns absolute, non-world-writable tool paths until that module lands on main.
-import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, lstatSync, realpathSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 /**
  * Resolve a developer tool (solana, solana-test-validator, solana-keygen) to an absolute executable path.
- * Only absolute PATH entries are searched, and a world-writable entry or candidate is skipped, so a planted
- * binary in a shared directory or a relative "." entry is never selected.
+ * Only absolute PATH entries are searched, and any world-writable directory, candidate, or symlink target
+ * directory is skipped, so a planted binary in a shared directory or a relative "." entry is never selected.
  */
 export function resolveTool(name, searchPath = process.env.PATH ?? '') {
   if (typeof name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) throw new Error('TOOL_NAME_INVALID');
-  for (const directory of String(searchPath).split(delimiter)) {
-    if (!isAbsolute(directory) || worldWritable(directory, true)) continue;
-    const candidate = join(directory, name);
-    if (worldWritable(candidate, false)) continue;
+  if (typeof searchPath !== 'string' || searchPath.includes('\x00')) throw new Error('TOOL_PATH_INVALID');
+  for (const directory of searchPath.split(delimiter)) {
+    if (!directory || !isAbsolute(directory) || worldWritable(directory, true)) continue;
+    let realDir;
     try {
-      accessSync(candidate, constants.X_OK);
-      return candidate;
+      realDir = realpathSync(directory);
+    } catch {
+      continue;
+    }
+    if (worldWritable(realDir, true)) continue;
+    const candidate = join(directory, name);
+    let realCandidate;
+    try {
+      lstatSync(candidate);
+      realCandidate = realpathSync(candidate);
+    } catch {
+      continue;
+    }
+    if (worldWritable(realCandidate, false) || worldWritable(dirname(realCandidate), true)) continue;
+    try {
+      accessSync(realCandidate, constants.X_OK);
+      return realCandidate;
     } catch {
       // Not executable here; keep searching the remaining fixed entries.
     }
@@ -37,21 +52,66 @@ function worldWritable(path, directory) {
 }
 
 /**
- * Resolve an operator-supplied path and require that it stays inside one of `roots`. Symlinks are resolved on
- * the nearest existing ancestor, so a link inside a root cannot point the harness outside it.
+ * Resolve an operator-supplied path and require that it stays inside one of `roots`. Symlinks (including
+ * dangling symlinks) are checked via lstatSync on the nearest existing ancestor so a link inside a root
+ * can never point the harness outside it.
  */
 export function confinedPath(input, roots = [tmpdir()]) {
-  const target = resolve(String(input));
-  let ancestor = target;
-  while (!existsSync(ancestor)) {
-    const parent = dirname(ancestor);
-    if (parent === ancestor) throw new Error('PATH_OUTSIDE_ALLOWED_ROOTS');
-    ancestor = parent;
+  if (typeof input !== 'string' || input.length === 0 || input.includes('\x00')) {
+    throw new Error('PATH_INVALID');
   }
-  const real = join(realpathSync(ancestor), relative(ancestor, target));
+  if (!Array.isArray(roots) || roots.length === 0) {
+    throw new Error('PATH_INVALID');
+  }
+  const canonicalRoots = [];
   for (const root of roots) {
-    const rel = relative(realpathSync(root), real);
-    if (rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`))) return real;
+    if (typeof root !== 'string' || root.length === 0 || root.includes('\x00')) {
+      throw new Error('PATH_INVALID');
+    }
+    try {
+      const realRoot = realpathSync(root);
+      if (statSync(realRoot).isDirectory()) canonicalRoots.push(realRoot);
+    } catch {
+      // Unresolvable root cannot grant confinement.
+    }
   }
-  throw new Error('PATH_OUTSIDE_ALLOWED_ROOTS');
+  if (canonicalRoots.length === 0) throw new Error('PATH_OUTSIDE_ALLOWED_ROOTS');
+
+  const target = resolve(input);
+  let ancestor = target;
+  for (;;) {
+    let info;
+    try {
+      info = lstatSync(ancestor);
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        const parent = dirname(ancestor);
+        if (parent === ancestor) throw new Error('PATH_OUTSIDE_ALLOWED_ROOTS');
+        ancestor = parent;
+        continue;
+      }
+      throw new Error('PATH_OUTSIDE_ALLOWED_ROOTS');
+    }
+    let resolvedAncestor;
+    try {
+      // Fails closed on dangling symlinks (realpathSync throws ENOENT).
+      resolvedAncestor = realpathSync(ancestor);
+    } catch {
+      throw new Error('PATH_OUTSIDE_ALLOWED_ROOTS');
+    }
+    if (info.isSymbolicLink() && !isInsideAny(resolvedAncestor, canonicalRoots)) {
+      throw new Error('PATH_OUTSIDE_ALLOWED_ROOTS');
+    }
+    const real = join(resolvedAncestor, relative(ancestor, target));
+    if (isInsideAny(real, canonicalRoots)) return real;
+    throw new Error('PATH_OUTSIDE_ALLOWED_ROOTS');
+  }
+}
+
+function isInsideAny(candidate, canonicalRoots) {
+  for (const root of canonicalRoots) {
+    const rel = relative(root, candidate);
+    if (rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`))) return true;
+  }
+  return false;
 }
