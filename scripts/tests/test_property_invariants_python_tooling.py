@@ -662,6 +662,13 @@ class QrCodecOraclePropertyInvariants(unittest.TestCase):
         )
         self.assertFalse(auth_other, f"{tag}: foreign profile allowed unauthenticated when requireInviteSignature=False")
 
+        # R2-L1: Valid matching-profile signed invite under requireInviteSignature=False MUST still return authenticated=True!
+        decoded_opt_signed, auth_opt_signed = qr_oracle.decode(
+            _encode_qr_envelope(signed_inv), ctx(requireInviteSignature=False), profile
+        )
+        self.assertEqual(decoded_opt_signed, signed_inv, f"{tag}: signed invite decodes cleanly with requireInviteSignature=False (R2-L1)")
+        self.assertTrue(auth_opt_signed, f"{tag}: signed invite returns authenticated=True with requireInviteSignature=False (R2-L1)")
+
         # H1: When requireInviteSignature=False AND verifierProfile matches the signature profile, a forged signature MUST STILL raise SIGNATURE_INVALID!
         forged_matching_inv = {**signed_inv, "signature": {**signed_inv["signature"], "value": "00" * 32}}
         with self.assertRaises(qr_oracle.Refused, msg=f"{tag}: forged matching-profile sig refused even with requireInviteSignature=False (H1)") as e:
@@ -1299,6 +1306,39 @@ class SolanaAcceptancePropertyInvariants(unittest.TestCase):
         self.assertEqual(evict_status_model.status(trade_nat, t0), {"tombstoned": False, "seller": True, "buyer": False}, f"{tag}: active before acceptBefore (M4)")
         self.assertEqual(evict_status_model.status(trade_nat, t0 + 1000), {"tombstoned": False, "seller": False, "buyer": False}, f"{tag}: status() evicts expired entry (M4)")
         self.assertEqual(evict_status_model.watermark, t0 + 1000, f"{tag}: status() raises watermark on eviction (M4)")
+
+        # R2-L2: Degenerate same-wallet self-trade (seller == buyer) with reciprocal messaging keys -> second role MUST return CONFLICT!
+        same_w_trade = sol_accept.trade_of(sol_accept.make_terms("native", s_b58, s_b58, accept_before=t0 + 1000, label="same-wallet"))
+        same_w_consent = sol_accept.consent_of(same_w_trade)
+        same_w_t_msg = sol_accept.terms_message(same_w_consent)
+        same_w_model = sol_accept.LedgerModel()
+        for role_sw, own_sw, cp_sw, exp_sw in (("seller", mk_s, mk_b, "recorded"), ("buyer", mk_b, mk_s, "CONFLICT")):
+            stmt_sw = {
+                "v": 1,
+                "role": role_sw,
+                "wallet": s_b58,
+                "ownMessagingKey": own_sw,
+                "counterpartyMessagingKey": cp_sw,
+                "networkId": same_w_consent["networkId"],
+                "deploymentId": same_w_consent["deploymentId"],
+                "genesisHash": same_w_consent["genesisHash"],
+                "programId": same_w_consent["programId"],
+                "termsHash": same_w_consent["termsHash"],
+                "notAfterSeconds": str(t0 + 500),
+            }
+            proof_sw = {
+                "statement": stmt_sw,
+                "termsSignatureHex": seller_w.sign(same_w_t_msg).hex(),
+                "acceptanceSignatureHex": seller_w.sign(sol_accept.acceptance_message(stmt_sw)).hex(),
+            }
+            ctx_sw = {
+                "role": role_sw,
+                "ownMessagingKey": own_sw,
+                "counterpartyMessagingKey": cp_sw,
+                "envelopeExpiresAtSeconds": str(t0 + 1500),
+            }
+            actual_sw = sol_accept.outcome(lambda c=ctx_sw, p=proof_sw: same_w_model.admit(same_w_trade, c, p, t0)) if exp_sw == "CONFLICT" else same_w_model.admit(same_w_trade, ctx_sw, proof_sw, t0)
+            self.assertEqual(actual_sw, exp_sw, f"{tag} same_wallet role={role_sw}: {exp_sw} (R2-L2)")
 
         # Already-expired tombstone raises watermark without consuming tombstone slot.
         exp_tomb = sol_accept.LedgerModel()
