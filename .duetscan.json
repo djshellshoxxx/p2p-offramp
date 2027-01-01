@@ -1,7 +1,7 @@
 {
   "about": "Open issues found by the nightly Duet scan. Fix one, then delete its object from issues. Keep the file valid JSON.",
   "repo": "djshellshoxxx/p2p-offramp",
-  "updated": "2026-12-31",
+  "updated": "2027-01-01",
   "scanned": {
     "main": "61d86c00bc634e8a07db4435f5df19290ac568c3",
     "prs": {
@@ -30,9 +30,15 @@
       "387": "3498e9a931dc0b83898b5cc13b8af49e2ceebf01",
       "383": "8d59591ca2553a9661ab123a1e25d9915b89802e",
       "382": "e145af219c18e6755ab6c6c82142677353dd839e",
-      "385": "6788f8d640d1aa720e8c6b667f78f1969b9d690d"
+      "385": "6788f8d640d1aa720e8c6b667f78f1969b9d690d",
+      "395": "cf231c28517c85d886db369e2e892d0f38ce29bb",
+      "400": "9b855493cd8fc59e07db60516b100a56018104c6",
+      "410": "59044e20c8b8ac0602955402445e04883cb654b4",
+      "411": "16cac45db555b6c18cf8bb41624c3f75709565ac",
+      "415": "be86b1940ebb5edddf9b780c162dda335487f331",
+      "418": "bf2acb9e37be03aa4ba698615234af0d771e4d23"
     },
-    "notes": "Static read only; no build or tests. Main covered to 12-28: EVM and Solana localnet controllers and UI; relay pool, ads; exchange; most of offline app and trade UI; BasicEscrow.sol; Solana program; EVM tx lifecycle; Sepolia trade script; storage; EVM wallet modules; scripts/recovery; chain-evm reader; payment preflight; most of chain-solana; Solana wallet bridge. 12-29: #336 delta bbcfe291..c4f600ec (courier, meetup, qr splits by line only); source of #340, #338, #328, #326; parts of #333, #335. 12-30: #344 to #348 source; #336 delta c4f600ec..66fe6234; #343 against #336, most of it. Checked, not filed: preflight old latest block bounded by wall clock; hung RPC reads hold slot by design; Solana 64 tombstones documented; Solana peer ledger, acceptance, settlement planner, SPL, negotiation staged; migration registry empty by design; #336 delivery tracker never prunes 256 entries; sweep clock drift cumulative, intended; editing a used listing leaves old one public with a note. 12-31: main unchanged. Read for regressions: #391, #378, #393, #389, #386 (most), #390 (not chacha20), #385, #347 new commit; in part: #394 (parsers, not the end of either file), #392 (first half of service, not provider), #387 (terms-review, byte guards), #383 (not all of erc20-funding), #382 (not image-header). Callers on main and #336 checked: vault options, retention worker, peer verifier, registry load, relay broker, event limits. Checked, not filed: exact Uint8Array prototype guards refuse Buffer, but no product caller passes one; no file is changed by two of the fetched PRs. NOT READ, new 12-30/31: 349 to 377 (every new one), 379, 380, 381, 384, 388. Not covered: chain-solana intent and reservation remainder; EVM contract acceptance; #339, #324; #336 demo root, Pages, review-model, new tests; most tests, docs, workflows; distribution and governance scripts on main outside #345, #348; optional packages except via #338, #344, #346, #347; Solana SPL, transcript, migration, multi-relay in #335, #336; #343 recovery-reference and runtime schemas, backup-inspection projection, end of tx-lifecycle and retransmit, build and boundary scripts, UI copy."
+    "notes": "Static read only; no build or tests. Main covered to 12-28: EVM and Solana localnet controllers and UI; relay pool, ads; exchange; most of offline app and trade UI; BasicEscrow.sol; Solana program; EVM tx lifecycle; Sepolia trade script; storage; EVM wallet modules; scripts/recovery; chain-evm reader; payment preflight; most of chain-solana; Solana wallet bridge. 12-29: #336 delta to c4f600ec (courier, meetup, qr splits by line only); #340, #338, #328, #326; parts of #333, #335. 12-30: #344 to #348; #336 delta to 66fe6234; most of #343. Checked, not filed: preflight old block bounded by wall clock; hung RPC reads hold slot by design; Solana 64 tombstones documented; Solana peer ledger, acceptance, settlement planner, SPL, negotiation staged; migration registry empty by design; #336 delivery tracker never prunes 256 entries; sweep clock drift intended; exact Uint8Array prototype guards refuse Buffer but no product caller passes one (same for #395 wallet: web bridge copies first). 12-31: #391, #378, #393, #389, #386 (most), #390 (not chacha20), #385, #347 commit; in part #394, #392, #387, #383, #382. 2027-01-01: main unchanged. Read for regressions: #418, #411, #410, #415 (not every helper), #395 (not end of wallet.ts), #400 (journal, reservation; recovery in part). #397, #398, #399: failure helpers only, not reviewed. Checked against callers on main, some on #336: React events, QR camera and file flow, worker messages, settlement and review requests, registry labels. NOT READ: 349 to 377, 379, 380, 381, 384, 388, 396, 401 to 409, 412, 413, 414, 416, 417, 419 to 433 (425 to 433 mostly test-only pbt); 397 to 399 beyond helpers. Not covered: chain-solana intent; EVM contract acceptance; #339, #324; #336 demo root, Pages, review-model; most tests, docs, workflows; distribution and governance scripts on main outside #345, #348; optional packages except via #338, #344, #346, #347; Solana SPL, transcript, migration, multi-relay in #335, #336; #343 recovery-reference and runtime schemas, backup-inspection projection, UI copy."
   },
   "issues": [
     {
@@ -398,6 +404,19 @@
       "title": "Wallet connect and signing now fail on browsers that lack AbortSignal.any",
       "description": "The new isolateSignal() returns INVALID_INPUT for every caller signal when AbortSignal.any does not exist, and connect(), signTerms() and signPeerAcceptance() all go through it. The localnet controller always passes its operation signal to those calls (apps/web/src/localnet/controller.ts, adapter.connect(network.id, this.#operation.signal)), so on a browser with a normal AbortSignal but no AbortSignal.any, Connect always fails with an input error. On main the adapter only reads signal.aborted, so connecting works there. The matching helper in PR #383 (isNativeAbortSignal in fee-preview.ts and relay-route.ts) falls back to the native aborted getter in the same case, so the two PRs disagree. Some later steps already need AbortSignal.any (the funding review in the same controller), but connecting and signing did not.",
       "suggested_fix": "When AbortSignal.any is missing, validate the signal with the captured aborted getter and use the caller's signal directly, as PR #383 does, and add a test that loads the adapter with AbortSignal.any removed. If older browsers are meant to be refused, report that as UNSUPPORTED_PROVIDER or in the compatibility check, not as INVALID_INPUT."
+    },
+    {
+      "id": "duet-987c85dcfb",
+      "type": "bug",
+      "severity": "medium",
+      "branch": "hardening/chain-solana-codec-address-wallet-20261231",
+      "pr": 395,
+      "date_found": "2027-01-01",
+      "file": "packages/chain-solana/src/codec.ts",
+      "line": 111,
+      "title": "Solana error codes are lost once this PR is merged with #397 to #400",
+      "description": "This PR changes failureCode() from an instanceof SolanaFailure check to a lookup in the private FAILURE_CODES map, which only the SolanaFailure constructor fills. PRs #397, #398, #399 and #400 each add a local failLocal() that builds the error with Object.create(SolanaFailure.prototype), so the constructor never runs and the error is never in that map. With both sides merged, failureCode() returns the fallback for every such error. One visible case: parseReservationEntries in #400 throws UNSUPPORTED_VERSION for an intent in an unknown format, and decode() in vaultjournal.ts (line 90 on main) then reports INTEGRITY_FAILURE, so a journal from a newer version looks corrupted. Also, #400's UncertainWrite constructor makes 'name' enumerable, which throws a TypeError after this PR makes 'name' non-configurable. Each PR works alone; found by reading both, not by running a merge.",
+      "suggested_fix": "Export one failure factory from codec.ts that registers the code, and use it in #397 to #400 in place of the local failLocal copies. Or let failureCode() also accept an own data 'code' on objects whose prototype chain holds SolanaFailure.prototype. Keep 'name' configurable, and add a test that a failure from reservation.ts keeps its code through failureCode()."
     }
   ]
 }
