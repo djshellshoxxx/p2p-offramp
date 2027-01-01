@@ -91,6 +91,19 @@ function withTimeout(promise, label, ms = 5000) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+/** Deterministic macrotask turn via MessageChannel: drains all cross-realm microtask continuations at arbitrary await depth without timer sleeps. */
+function flushMacrotask() {
+  const channel = new MessageChannel();
+  return new Promise(resolve => {
+    channel.port1.onmessage = () => {
+      channel.port1.close();
+      channel.port2.close();
+      resolve();
+    };
+    channel.port2.postMessage(null);
+  });
+}
+
 // --- Reusable Vite + VM path-keyed child-reconciling hook harness ---
 const localPath = rel => fileURLToPath(new URL(rel, import.meta.url));
 const FRAGMENT = Symbol.for('pbt.app.shell.fragment');
@@ -214,12 +227,14 @@ function createHookHost(code, bundleName, extraEnv = {}) {
     `globalThis.HTMLInputElement = class HTMLInputElement { constructor(v = '') { this.value = v; this.focused = 0; } focus() { this.focused++; } };\n` +
     `if (typeof globalThis.__nowFn === 'function') { Date.now = () => globalThis.__nowFn(); }\n` +
     `${code}\n;globalThis.__vmJsonParse = JSON.parse;\nglobalThis.__vmArrayBuffer = arr => new Uint8Array(arr).buffer;\n` +
+    `globalThis.__vmUint8ClampedArray = len => new Uint8ClampedArray(len);\n` +
     `globalThis.__vmDeferred = () => { let resolve, reject; const promise = new Promise((res, rej) => { resolve = res; reject = rej; }); promise.catch(() => {}); return { promise, resolve, reject }; };`,
     env,
   );
   const exportsObj = env[bundleName];
   const vmValue = value => env.__vmJsonParse(JSON.stringify(value));
   const vmArrayBuffer = arr => env.__vmArrayBuffer(arr);
+  const vmUint8ClampedArray = len => env.__vmUint8ClampedArray(len);
   const vmDeferred = () => env.__vmDeferred();
 
   function mount(exportName, initialProps, options = {}) {
@@ -427,7 +442,7 @@ function createHookHost(code, bundleName, extraEnv = {}) {
           for (const [key, inst] of [...compInstances.entries()]) {
             if (!visited.has(key)) unmountComp(inst);
           }
-          // Phase 1: synchronous useLayoutEffect queue (before paint / passive effects)
+          // Phase 1: synchronous useLayoutEffect queue (flush synchronous setState re-renders before any passive useEffect!)
           for (const inst of [...compInstances.values()]) {
             for (const eff of inst.layoutEffects) {
               if (eff && eff.pending && inst.active) {
@@ -438,6 +453,7 @@ function createHookHost(code, bundleName, extraEnv = {}) {
             }
           }
           onAfterLayoutEffects?.();
+          if (dirty && mounted) continue;
           // Phase 2: passive useEffect queue
           for (const inst of [...compInstances.values()]) {
             for (const eff of inst.passiveEffects) {
@@ -493,8 +509,8 @@ function createHookHost(code, bundleName, extraEnv = {}) {
       unmount() {
         if (!mounted) return;
         mounted = false;
-        detachAllRefs();
         for (const inst of [...compInstances.values()]) unmountComp(inst);
+        detachAllRefs();
         notifyWaiters();
       },
     };
@@ -508,6 +524,7 @@ function createHookHost(code, bundleName, extraEnv = {}) {
     exportsObj,
     vmValue,
     vmArrayBuffer,
+    vmUint8ClampedArray,
     vmDeferred,
     mount,
     disposeAll() { for (const h of handles) h.unmount(); },
@@ -681,14 +698,16 @@ test('PBT: QrSymbol exact SVG run-length geometry & quiet zone + QrReviewDetails
       { field: 'expires-at', value: 'DUPLICATE_SHOULD_FILTER' },
       { field: 'chain', value: 'evm:31337' },
     ],
-    warnings: ['unauthenticated', 'origin-hint-unverified'],
+    warnings: ['unauthenticated', 'origin-hint-display-only'],
   };
+  assert.ok(typeof q.warnings['origin-hint-display-only'] === 'string' && q.warnings['origin-hint-display-only'].length > 0, `${tag}: origin-hint-display-only catalog string non-empty`);
+  assert.ok(typeof q.warnings['recovery-fingerprint-is-not-a-download'] === 'string' && q.warnings['recovery-fingerprint-is-not-a-download'].length > 0, `${tag}: recovery-fingerprint-is-not-a-download catalog string non-empty`);
   const r0Html = render(QrReviewDetails, { review: baseReview });
   assert.ok(r0Html.includes(htmlText(q.signatureAbsent)), `${tag}: signature=absent renders signatureAbsent`);
   assert.equal(r0Html.includes(`<dt>${htmlText(q.fields['signature-profile'])}</dt>`), false, `${tag}: missing signatureProfile omits row`);
   assert.equal(r0Html.includes('DUPLICATE_SHOULD_FILTER'), false, `${tag}: expires-at filtered from display list`);
   assert.ok(r0Html.includes(`<dt>${htmlText(q.fields.chain)}</dt><dd><bdi dir="ltr">evm:31337</bdi></dd>`), `${tag}: non-expires-at display field rendered`);
-  assert.ok(r0Html.includes(`<li>${htmlText(q.warnings['origin-hint-unverified'])}</li>`), `${tag}: origin-hint-unverified warning rendered in list`);
+  assert.ok(r0Html.includes(`<li>${htmlText(q.warnings['origin-hint-display-only'])}</li>`), `${tag}: origin-hint-display-only warning rendered in list`);
 
   const r1Html = render(QrReviewDetails, {
     review: {
@@ -699,7 +718,7 @@ test('PBT: QrSymbol exact SVG run-length geometry & quiet zone + QrReviewDetails
       expiresAt: null,
       originHint: 'peer.example.invalid',
       display: [{ field: 'format', value: 'p2p-offramp-backup/v1' }],
-      warnings: ['unauthenticated', 'recovery-fingerprint-not-encrypted'],
+      warnings: ['unauthenticated', 'recovery-fingerprint-is-not-a-download'],
     },
   });
   assert.ok(r1Html.includes(htmlText(q.signatureUnverified)), `${tag}: signature=unverified renders signatureUnverified`);
@@ -707,7 +726,7 @@ test('PBT: QrSymbol exact SVG run-length geometry & quiet zone + QrReviewDetails
   assert.ok(r1Html.includes(htmlText(q.noExpiry)), `${tag}: null expiresAt renders noExpiry`);
   assert.ok(r1Html.includes('peer.example.invalid'), `${tag}: originHint rendered`);
   assert.ok(r1Html.includes(`<dt>${htmlText(q.fields.format)}</dt><dd><bdi dir="ltr">p2p-offramp-backup/v1</bdi></dd>`), `${tag}: recovery format display item rendered`);
-  assert.ok(r1Html.includes(`<li>${htmlText(q.warnings['recovery-fingerprint-not-encrypted'])}</li>`), `${tag}: recovery warning rendered`);
+  assert.ok(r1Html.includes(`<li>${htmlText(q.warnings['recovery-fingerprint-is-not-a-download'])}</li>`), `${tag}: recovery warning rendered`);
   assert.equal(r1Html.includes(htmlText(q.inviteOpen)), false, `${tag}: non-invite omits inviteOpen`);
 });
 
@@ -745,23 +764,23 @@ test('PBT: Pages.tsx live pageTitle getters, UnavailablePage, Settings prop forw
     assert.ok(html.includes('href="#/home"') && html.includes('href="#/recovery"'), `${tag} page=${page}: navigation links present`);
   }
 
-  // 3. Settings SSR composition & non-null prop forwarding across ALL 7 child sections
+  // 3. Settings SSR composition across ALL 7 child sections with production-accurate contracts
   const mockAppLink = 'https://app.example.invalid/offramp/';
-  const mockDiagnostics = {
-    subscribe: () => () => {},
-    getSnapshot: () => ({ enabled: false, entries: [], revision: 0 }),
-    setEnabled() {},
-    clear() {},
-    exportJson() { return '{}'; },
+  const ssrDiag = {
+    collectDiagnostics: () => ({ ok: true, value: { configured: true, events: [], warnings: [] } }),
+    previewExport: () => ({ ok: false, error: { code: 'INVALID_INPUT' } }),
+    confirmExport: () => ({ ok: false, error: { code: 'INVALID_INPUT' } }),
+    clearDiagnostics: () => ({ ok: true, value: undefined }),
   };
-  const mockUpdates = {
-    subscribe: () => () => {},
-    getSnapshot: () => ({ phase: 'idle', busy: false, error: null, manifest: null, bundle: null }),
+  const ssrUpdates = {
+    checkForUpdate: () => Promise.resolve({ kind: 'none' }),
+    acceptUpdate: () => Promise.resolve({ ok: false, error: { code: 'UNCONFIGURED' } }),
+    cancel() {},
   };
   const settingsHtml = render(Settings, {
     services: null,
-    diagnostics: mockDiagnostics,
-    updates: mockUpdates,
+    diagnostics: ssrDiag,
+    updates: ssrUpdates,
     appLink: mockAppLink,
     endpoints: null,
     scope: 3,
@@ -778,7 +797,7 @@ test('PBT: Pages.tsx live pageTitle getters, UnavailablePage, Settings prop forw
   const shareUrlVal = /<input\b[^>]*\bid="generic-app-url"[^>]*\bvalue="([^"]+)"/.exec(settingsHtml)?.[1];
   assert.equal(shareUrlVal, mockAppLink, `${tag}: Settings forwards appLink to GenericAppShare`);
 
-  // 4. Mounted PagesBundle (compiled with RTL fixture to prove live pageTitle getters + Settings prop forwarding + LocaleSelector + Home + Recovery!)
+  // 4. Mounted PagesBundle (compiled with RTL fixture to prove live pageTitle getters + Settings live prop forwarding + LocaleSelector + Home + Recovery!)
   const host = createHookHost(pagesCode, 'PagesBundle');
   try {
     // 4a. Live pageTitle getters switch atomically when localeStore selects 'fixture-rtl'!
@@ -792,6 +811,75 @@ test('PBT: Pages.tsx live pageTitle getters, UnavailablePage, Settings prop forw
       vmLocaleStore.select('en');
     }
     assert.equal(vmPageTitle.home, m.homeTitle, `${tag}: pageTitle.home restores English source after switch back`);
+
+    // 4a-ii. Mounted Settings proves EVERY prop (endpoints, services, scope, updates, diagnostics, appLink) is forwarded to its child panel (H4)!
+    let diagCollectCalls = 0;
+    let diagClearCalls = 0;
+    let updateCheckCalls = 0;
+    let updateCancelCalls = 0;
+    let endpointSubCalls = 0;
+    let endpointUnsubCalls = 0;
+    const settingsServices = makeTemplateMockServices(host, {
+      getSnapshot: () => host.vmValue({ state: 'unlocked' }),
+      current: host.vmValue({ state: 'unlocked' }),
+      profileId: pidA,
+      selectionScope: () => 3,
+    });
+    const settingsEndpoints = {
+      services: settingsServices,
+      scope: 3,
+      port: {
+        subscribeInvalidation: () => { endpointSubCalls++; return () => { endpointUnsubCalls++; }; },
+        inspect: () => host.vmValue({ generation: 1, observedAtMs: 0, endpoints: [] }),
+      },
+    };
+    const settingsDiagnostics = {
+      collectDiagnostics: () => { diagCollectCalls++; return host.vmValue({ ok: true, value: { configured: true, events: [], warnings: [] } }); },
+      previewExport: () => host.vmValue({ ok: false, error: { code: 'INVALID_INPUT' } }),
+      confirmExport: () => host.vmValue({ ok: false, error: { code: 'INVALID_INPUT' } }),
+      clearDiagnostics: () => { diagClearCalls++; return host.vmValue({ ok: true, value: undefined }); },
+    };
+    const settingsUpdates = {
+      checkForUpdate: () => { updateCheckCalls++; return Promise.resolve(host.vmValue({ kind: 'none' })); },
+      acceptUpdate: () => Promise.resolve(host.vmValue({ ok: false, error: { code: 'UNCONFIGURED' } })),
+      cancel: () => { updateCancelCalls++; },
+    };
+    const instSet = host.mount('Settings', {
+      endpoints: settingsEndpoints,
+      diagnostics: settingsDiagnostics,
+      services: settingsServices,
+      scope: 3,
+      updates: settingsUpdates,
+      appLink: mockAppLink,
+    });
+    const diagText = englishGroup('diagnostics');
+    const updText = englishGroup('updates');
+    const privText = englishGroup('privacy');
+    const showEndpointsBtn = findNodes(instSet.tree, n => n.type === 'button' && textOf(n) === privText.showEndpoints)[0];
+    assert.ok(showEndpointsBtn, `${tag}: Settings forwards endpoints, services, and matching scope enabling EndpointDisclosure`);
+    showEndpointsBtn.props.onClick();
+    instSet.flush();
+    assert.ok(endpointSubCalls >= 1, `${tag}: expanding EndpointDisclosure subscribes to forwarded endpoints.port`);
+    assert.ok(diagCollectCalls >= 1, `${tag}: Settings forwards diagnostics to DiagnosticsPanel (collectDiagnostics ran on mount)`);
+    assert.equal(textOf(instSet.tree).includes(diagText.unconfigured), false, `${tag}: configured diagnostics omits unconfigured warning`);
+    const clearDiagBtn = findNodes(instSet.tree, n => n.type === 'button' && textOf(n) === diagText.clear)[0];
+    assert.equal(clearDiagBtn.props.disabled, false, `${tag}: DiagnosticsPanel clear button enabled when diagnostics forwarded`);
+    clearDiagBtn.props.onClick();
+    assert.equal(diagClearCalls, 1, `${tag}: clicking Clear invokes forwarded diagnostics.clearDiagnostics()`);
+    const checkUpdBtn = findNodes(instSet.tree, n => n.type === 'button' && textOf(n) === updText.check)[0];
+    assert.equal(checkUpdBtn.props.disabled, false, `${tag}: SignedUpdatePanel check button enabled when updates controller forwarded`);
+    checkUpdBtn.props.onClick();
+    await instSet.waitFor(tree => updateCheckCalls === 1 && textOf(tree).includes(updText.none), 'Settings updates.checkForUpdate completed');
+    assert.equal(updateCheckCalls, 1, `${tag}: clicking Check invokes forwarded updates.checkForUpdate()`);
+    assert.equal(
+      findNodes(instSet.tree, n => n.type === 'input' && n.props.id === 'generic-app-url')[0]?.props.value,
+      mockAppLink,
+      `${tag}: mounted Settings forwards appLink to GenericAppShare`,
+    );
+    assert.equal(textOf(instSet.tree).includes(m.retentionLocked), false, `${tag}: unlocked services forwarded to RetentionPreviewPanel omits retentionLocked`);
+    instSet.unmount();
+    assert.equal(endpointUnsubCalls, endpointSubCalls, `${tag}: Settings unmount unsubscribes endpoints invalidation port`);
+    assert.ok(updateCancelCalls >= 1, `${tag}: Settings unmount cancels forwarded updates controller`);
 
     // 4b. LocaleSelector: valid 'source-draft' display, distinct select value ('fixture-rtl') vs Use Source ('en'), <option lang/dir>, and unmount cleanup!
     const selectedLocales = [];
@@ -832,7 +920,7 @@ test('PBT: Pages.tsx live pageTitle getters, UnavailablePage, Settings prop forw
     instLoc.unmount();
     assert.equal(locSubs.size, 0, `${tag}: LocaleSelector unmount cleans up subscription`);
 
-    // 4c. Home mounted lifecycle: services=null, already-unlocked wasUnlocked guard (Pages.tsx:33), restoredProfileId handoff, unlock/create focus return, open->none reset on unlock!
+    // 4c. Home mounted lifecycle: services=null, already-unlocked wasUnlocked guard (Pages.tsx:33), restoredProfileId handoff, unlock/create focus return, m.created(pidB) notice, setCreatedId('') clear, and open->none reset on unlock!
     let listCalls = 0;
     const baseServices = makeTemplateMockServices(host, {
       listProfiles: () => { listCalls++; return Promise.resolve(host.vmValue({ ok: true, value: { profileIds: [pidA], truncated: false } })); },
@@ -890,7 +978,7 @@ test('PBT: Pages.tsx live pageTitle getters, UnavailablePage, Settings prop forw
     assert.equal(consumed, 1, `${tag}: cancelling UnlockForm invokes onSelectionConsumed`);
     assert.deepEqual(focusLog, ['unlock'], `${tag}: closing UnlockForm returns focus to unlockButton`);
 
-    // Open CreateForm -> submit create -> onDone(pidB) sets createdId, returns focus to createButton!
+    // Open CreateForm -> submit create -> onDone(pidB) sets createdId, returns focus to createButton; unlock displays m.created(pidB)!
     findNodes(instHome.tree, n => n.type === 'button' && textOf(n) === m.create)[0].props.onClick();
     instHome.flush();
     assert.equal(findNodes(instHome.tree, n => n.type === 'form' && n.props['aria-label'] === m.create).length, 1, `${tag}: clicking Create opens CreateForm`);
@@ -901,16 +989,22 @@ test('PBT: Pages.tsx live pageTitle getters, UnavailablePage, Settings prop forw
     await instHome.waitFor(tree => findNodes(tree, n => n.type === 'button' && textOf(n) === m.create).length === 1, 'CreateForm closed after create');
     assert.deepEqual(focusLog, ['unlock', 'create'], `${tag}: closing CreateForm returns focus to createButton`);
 
-    // Re-open UnlockForm while locked, THEN transition unlocked false -> true:
-    // Proves Pages.tsx:39 calls BOTH setOpen('none') AND onSelectionConsumed()!
+    // Transition unlocked false -> true immediately after CreateForm: renders m.created(pidB) + m.unlockedHelp + m.lockToOpenRestored + consumes selection!
+    instHome.rerender({ services: baseServices, unlocked: true, restoredProfileId: pidA, onSelectionConsumed: () => { consumed++; } });
+    assert.equal(consumed, 2, `${tag}: unlocked false->true transition calls onSelectionConsumed`);
+    assert.ok(textOf(instHome.tree).includes(m.created(pidB)), `${tag}: unlocked Home displays newly created profile notice m.created(pidB) (Pages.tsx:53)`);
+    assert.ok(textOf(instHome.tree).includes(m.unlockedHelp), `${tag}: unlocked Home displays unlockedHelp`);
+    assert.ok(textOf(instHome.tree).includes(m.lockToOpenRestored), `${tag}: unlocked Home with restoredProfileId displays lockToOpenRestored`);
+
+    // Transition back locked -> open UnlockForm (clears createdId via Pages.tsx:57) -> transition unlocked false -> true:
+    // Proves Pages.tsx:39 calls setOpen('none') AND Pages.tsx:57 cleared createdId!
+    instHome.rerender({ services: baseServices, unlocked: false, restoredProfileId: '', onSelectionConsumed: () => { consumed++; } });
     findNodes(instHome.tree, n => n.type === 'button' && textOf(n) === m.unlock)[0].props.onClick();
     instHome.flush();
     assert.equal(findNodes(instHome.tree, n => n.type === 'form' && n.props['aria-label'] === m.unlock).length, 1, `${tag}: UnlockForm open before unlock transition`);
-    instHome.rerender({ services: baseServices, unlocked: true, restoredProfileId: pidA, onSelectionConsumed: () => { consumed++; } });
-    assert.equal(consumed, 2, `${tag}: unlocked false->true transition calls onSelectionConsumed`);
-    assert.ok(textOf(instHome.tree).includes(m.unlockedHelp), `${tag}: unlocked Home displays unlockedHelp`);
-    assert.ok(textOf(instHome.tree).includes(m.lockToOpenRestored), `${tag}: unlocked Home with restoredProfileId displays lockToOpenRestored`);
-    // Transition back unlocked true -> false: UnlockForm MUST stay closed ('none'), showing Unlock/Create buttons!
+    instHome.rerender({ services: baseServices, unlocked: true, restoredProfileId: '', onSelectionConsumed: () => { consumed++; } });
+    assert.equal(consumed, 3, `${tag}: second unlock transition calls onSelectionConsumed`);
+    assert.equal(textOf(instHome.tree).includes(m.created(pidB)), false, `${tag}: clicking Unlock cleared prior createdId (Pages.tsx:57)`);
     instHome.rerender({ services: baseServices, unlocked: false, restoredProfileId: '', onSelectionConsumed: () => { consumed++; } });
     assert.deepEqual(findNodes(instHome.tree, n => n.type === 'form'), [], `${tag}: setOpen('none') on unlock keeps UnlockForm closed after subsequent lock (Pages.tsx:39)`);
     assert.equal(findNodes(instHome.tree, n => n.type === 'button' && textOf(n) === m.unlock).length, 1, `${tag}: locked Home returns to Unlock/Create action buttons`);
@@ -1008,7 +1102,9 @@ test('PBT: App.tsx routing, focus/title/lang/online/listener cleanup, command co
     let vaultState = host.vmValue({ state: 'unlocked' });
     let scopeVal = 1;
     const svcSubs = new Set();
+    const svcSubOrder = [];
     const emitSvc = () => { for (const fn of [...svcSubs]) fn(); };
+    const emitAppOnlySvc = () => { for (const fn of svcSubOrder.slice(0, 2)) if (svcSubs.has(fn)) fn(); };
     let pendingStatus = null;
     let pendingLock = null;
     let statusCalls = 0;
@@ -1016,7 +1112,15 @@ test('PBT: App.tsx routing, focus/title/lang/online/listener cleanup, command co
     let nextRestorePid = 'AABBCCDDEEFF00112233445566778899';
     let templateLoadCalls = 0;
     const services = makeTemplateMockServices(host, {
-      subscribe: fn => { svcSubs.add(fn); return () => svcSubs.delete(fn); },
+      subscribe: fn => {
+        svcSubs.add(fn);
+        svcSubOrder.push(fn);
+        return () => {
+          svcSubs.delete(fn);
+          const idx = svcSubOrder.indexOf(fn);
+          if (idx >= 0) svcSubOrder.splice(idx, 1);
+        };
+      },
       getSnapshot: () => vaultState,
       get current() { return vaultState; },
       get profileId() { return vaultState.state === 'unlocked' ? validPid : null; },
@@ -1156,6 +1260,7 @@ test('PBT: App.tsx routing, focus/title/lang/online/listener cleanup, command co
 
       pendingStatus.resolve(host.vmValue({ ok: false, error: { code: 'AUTHENTICATION_FAILED' } }));
       await pendingStatus.promise;
+      await flushMacrotask();
       inst.flush();
       assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert'), [], `${tag}: superseded status AUTHENTICATION_FAILED ignored after lock preemption`);
       assert.ok(textOf(inst.tree).includes(m.locking), `${tag}: lock stays pending after superseded status settles`);
@@ -1180,8 +1285,10 @@ test('PBT: App.tsx routing, focus/title/lang/online/listener cleanup, command co
       assert.equal(lockCalls, 2, `${tag}: second Lock dispatches (proving locking.current reset on App.tsx:109)`);
       pendingStatus.reject(new Error('SUPERSEDED_STATUS_REJECT'));
       await pendingStatus.promise.catch(() => {});
+      await flushMacrotask();
       pendingLock.resolve(host.vmValue({ ok: true, value: { state: 'unlocked' } }));
       await inst.waitFor(tree => !textOf(tree).includes(m.locking) && refreshBtn(tree)?.props.disabled === false, 'second lock completed');
+      await flushMacrotask();
       assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert'), [], `${tag}: superseded status rejection ignored by App.tsx:107 sequence guard`);
     } finally {
       pendingStatus.resolve(host.vmValue({ ok: true, value: { state: 'unlocked' } }));
@@ -1222,7 +1329,8 @@ test('PBT: App.tsx routing, focus/title/lang/online/listener cleanup, command co
     loadTemplatesBtn().props.onClick();
     await inst.waitFor(tree => templateLoadCalls >= 1 && loadTemplatesBtn(tree)?.props.disabled === false, 'drafts loadTemplates settled');
 
-    // Mutate draft field so syncSelection() state reset on scope change is directly observable inside useLayoutEffect!
+    // Mutate draft field, then notify ONLY App's useSyncExternalStore listeners (not drafts's own port.subscribe listener!)
+    // so BOTH App.tsx:68 (useLayoutEffect forgetSaved) AND App.tsx:69 (useLayoutEffect drafts?.syncSelection) are independently proven before any passive effect!
     const amountInput = findNodes(inst.tree, n => n.type === 'input' && n.props.id === 'draft-amountBaseUnits')[0];
     assert.ok(amountInput, `${tag}: TradeDraftPanel amountBaseUnits input mounted`);
     amountInput.props.onChange({ currentTarget: { value: '99999' } });
@@ -1230,20 +1338,28 @@ test('PBT: App.tsx routing, focus/title/lang/online/listener cleanup, command co
     assert.equal(findNodes(inst.tree, n => n.type === 'input' && n.props.id === 'draft-amountBaseUnits')[0].props.value, '99999', `${tag}: draft amountBaseUnits mutated before scope change`);
 
     const forgetsBefore = forgetSavedCalls;
-    let forgetSeenInLayout = false;
+    let layoutPass = 0;
+    let forgetSeenOnFirstLayoutPass = false;
+    let draftResetSeenBeforePassive = false;
     layoutCheckCallback = () => {
-      if (forgetSavedCalls === forgetsBefore + 1) forgetSeenInLayout = true;
+      layoutPass++;
+      if (layoutPass === 1) {
+        forgetSeenOnFirstLayoutPass = forgetSavedCalls === forgetsBefore + 1;
+      }
+      const curVal = findNodes(inst.tree, n => n.type === 'input' && n.props.id === 'draft-amountBaseUnits')[0]?.props.value;
+      if (curVal === '') draftResetSeenBeforePassive = true;
     };
     scopeVal = 2;
-    emitSvc();
+    emitAppOnlySvc();
     inst.flush();
     layoutCheckCallback = null;
     assert.equal(forgetSavedCalls, forgetsBefore + 1, `${tag}: scope change invokes trade.forgetSaved()`);
-    assert.equal(forgetSeenInLayout, true, `${tag}: trade.forgetSaved() runs inside useLayoutEffect before passive effects (App.tsx:68)`);
+    assert.equal(forgetSeenOnFirstLayoutPass, true, `${tag}: trade.forgetSaved() runs inside first useLayoutEffect pass before passive effects (App.tsx:68)`);
+    assert.equal(draftResetSeenBeforePassive, true, `${tag}: drafts.syncSelection() runs inside useLayoutEffect before passive effects (App.tsx:69)`);
     assert.equal(
       findNodes(inst.tree, n => n.type === 'input' && n.props.id === 'draft-amountBaseUnits')[0].props.value,
       '',
-      `${tag}: scope change invokes drafts.syncSelection() resetting private draft fields (App.tsx:69)`,
+      `${tag}: App.tsx:69 drafts.syncSelection() resets private draft fields even without drafts port.subscribe firing`,
     );
 
     // (f) Trade route (#/trade/<localId>, App.tsx:143) renders TradePage with exact reviewed orderId!
@@ -1257,7 +1373,7 @@ test('PBT: App.tsx routing, focus/title/lang/online/listener cleanup, command co
     assert.equal(mockDoc.title, `${m.recoveryTitle} · ${m.appName}`, `${tag}: recovery updates document.title`);
     assert.equal(findNodes(inst.tree, n => n.props?.['aria-labelledby'] === 'qr-title').length, 1, `${tag}: recovery route mounts QrPanel`);
 
-    // Invalid restoredProfileId ('../INVALID-NOT-HEX') MUST be rejected by isProfileId(id) on App.tsx:140!
+    // Invalid restoredProfileId ('AABBCCDDEEFF00112233445566778899', uppercase hex) MUST be rejected by isProfileId(id) on App.tsx:140!
     const restoreForm = (tree = inst.tree) => findNodes(tree, n => n.type === 'form' && n.props['aria-label'] === m.restoreTitle)[0];
     restoreForm().props.onSubmit({ preventDefault() {}, currentTarget: restoreFormEl });
     await inst.waitFor(tree => textOf(tree).includes(m.openRestored) && restoreForm(tree)?.props['aria-busy'] === false, 'recovery restore invalid id');
@@ -1277,7 +1393,7 @@ test('PBT: App.tsx routing, focus/title/lang/online/listener cleanup, command co
     navTo('#/home');
     assert.ok(textOf(inst.tree).includes(m.restoredSelection(validPid)), `${tag}: Home receives restoredProfileId handoff`);
 
-    // (h) Full behavioral test of useScreenCounts (H3) + live RTL locale switching (M5) on #/settings!
+    // (h) Full behavioral test of useScreenCounts (H3) + direct settings->unknown->settings null mapping (M2) + live RTL locale switching (M5) on #/settings!
     navTo('#/settings');
     const analyticsSection = () => findNodes(inst.tree, n => n.type === 'section' && n.props?.['aria-labelledby'] === 'local-screen-counts-title')[0];
     assert.ok(analyticsSection(), `${tag}: settings route mounts LocalScreenAnalytics`);
@@ -1303,28 +1419,34 @@ test('PBT: App.tsx routing, focus/title/lang/online/listener cleanup, command co
     assert.ok(optOutBtn() && !optInBtn(), `${tag}: screen counts opt-in enabled`);
     assert.equal(readCountMap()[catLabels.settings], '1', `${tag}: opt-in counts current foreground settings=1`);
 
-    // Navigate offers -> unknown (null category, must NOT increment any count!) -> settings (settings becomes 2, offers=1)
+    // Navigate settings -> offers -> settings (offers=1, settings=2)
     navTo('#/offers');
+    navTo('#/settings');
+    assert.equal(readCountMap()[catLabels.offers], '1', `${tag}: visiting offers incremented offers=1`);
+    assert.equal(readCountMap()[catLabels.settings], '2', `${tag}: returning from offers incremented settings=2`);
+
+    // Direct settings -> unknown (#/bogus-route) -> settings kills mutating `route.page === 'unknown' ? null : route.page` (App.tsx:65)!
+    // Passing null clears active category so returning to settings MUST increment settings to 3!
     navTo('#/bogus-route');
     assert.equal(mockDoc.title, `${m.unknownTitle} · ${m.appName}`, `${tag}: unknown route renders UnavailablePage`);
     navTo('#/settings');
-    assert.equal(readCountMap()[catLabels.offers], '1', `${tag}: visiting offers incremented offers=1`);
-    assert.equal(readCountMap()[catLabels.settings], '2', `${tag}: returning to settings incremented settings=2 (unknown did not double-count)`);
+    assert.equal(readCountMap()[catLabels.settings], '3', `${tag}: direct settings->unknown->settings increments settings=3 via null category (App.tsx:65)`);
+    assert.equal(readCountMap()[catLabels.offers], '1', `${tag}: unknown route does not alter unrelated category counts`);
 
-    // visibilitychange hidden -> visible re-commits current foreground category (settings becomes 3)
+    // visibilitychange hidden -> visible re-commits current foreground category (settings becomes 4)
     mockDoc.visibilityState = 'hidden';
     for (const fn of [...docListeners.get('visibilitychange')]) fn();
     inst.flush();
     mockDoc.visibilityState = 'visible';
     for (const fn of [...docListeners.get('visibilitychange')]) fn();
     inst.flush();
-    assert.equal(readCountMap()[catLabels.settings], '3', `${tag}: hidden->visible transition re-commits settings=3`);
+    assert.equal(readCountMap()[catLabels.settings], '4', `${tag}: hidden->visible transition re-commits settings=4`);
 
     // pageshow({ persisted: false }) MUST NOT retire opt-in or zero counts!
     for (const fn of [...winListeners.get('pageshow')]) fn({ persisted: false });
     inst.flush();
     assert.ok(optOutBtn(), `${tag}: non-persisted pageshow preserves opt-in`);
-    assert.equal(readCountMap()[catLabels.settings], '3', `${tag}: non-persisted pageshow preserves counts`);
+    assert.equal(readCountMap()[catLabels.settings], '4', `${tag}: non-persisted pageshow preserves counts`);
 
     // pageshow({ persisted: true }) MUST retire and start a fresh opted-out session!
     for (const fn of [...winListeners.get('pageshow')]) fn({ persisted: true });
@@ -1454,7 +1576,7 @@ test('PBT: OffersPage & TradePage registry banners, JobStatus/SavedStatus/Favori
       saved: { kind: 'done', action: 'load', skipped: 2 },
       unreviewable: [{ recordId: unrevRecId, code: 'INVALID_TERMS' }],
       persistence: { unlocked: true, kind: 'idle' },
-      favorites: { kind: 'ready', recordIds: [savedRecId1] },
+      favorites: { kind: 'ready', revision: 1, recordIds: [savedRecId1] },
     });
 
     const store = { id: 'store-token' };
@@ -1586,13 +1708,14 @@ test('PBT: OffersPage & TradePage registry banners, JobStatus/SavedStatus/Favori
     assert.equal(mockLocation.hash, `#/trade/${localId2}`, `${tag}: accepted file import navigates cleanly`);
 
     // Non-accepted outcomes (rejected & cancelled) NEVER navigate (TradePages.tsx:121)!
-    for (const outcome of [{ kind: 'rejected', code: 'INVALID_INPUT' }, { kind: 'cancelled' }]) {
+    for (const outcome of [{ kind: 'rejected', code: 'MALFORMED' }, { kind: 'cancelled' }]) {
       mockLocation.hash = '#/offers';
       pendingImportFile = host.vmDeferred();
       try {
         findNodes(inst.tree, n => n.type === 'form' && n.props['aria-label'] === tp.reviewTitle)[0].props.onSubmit({ preventDefault() {}, currentTarget: validFileForm });
         pendingImportFile.resolve(host.vmValue(outcome));
         await pendingImportFile.promise;
+        await flushMacrotask();
       } finally {
         pendingImportFile.resolve(host.vmValue({ kind: 'cancelled' }));
         pendingImportFile = null;
@@ -1608,6 +1731,7 @@ test('PBT: OffersPage & TradePage registry banners, JobStatus/SavedStatus/Favori
       mockLocation.hash = '#/settings';
       pendingImportFile.resolve(host.vmValue({ kind: 'accepted', localId: localId2 }));
       await pendingImportFile.promise;
+      await flushMacrotask();
     } finally {
       pendingImportFile.resolve(host.vmValue({ kind: 'cancelled' }));
       pendingImportFile = null;
@@ -1625,6 +1749,7 @@ test('PBT: OffersPage & TradePage registry banners, JobStatus/SavedStatus/Favori
       pendingOpenFav.resolve(localId2); // savedId === null !== savedRecId1!
       await pendingOpenFav.promise;
       await withTimeout(gate.promise, 'openFavorite savedId mismatch check');
+      await flushMacrotask();
     } finally {
       pendingOpenFav.resolve(null);
       pendingOpenFav = null;
@@ -1639,6 +1764,7 @@ test('PBT: OffersPage & TradePage registry banners, JobStatus/SavedStatus/Favori
       btnByText(tp.openFavorite).props.onClick();
       pendingOpenFav.resolve(null);
       await pendingOpenFav.promise;
+      await flushMacrotask();
     } finally {
       pendingOpenFav.resolve(null);
       pendingOpenFav = null;
@@ -1653,6 +1779,7 @@ test('PBT: OffersPage & TradePage registry banners, JobStatus/SavedStatus/Favori
       mockLocation.hash = '#/recovery';
       pendingOpenFav.resolve(localId1);
       await pendingOpenFav.promise;
+      await flushMacrotask();
     } finally {
       pendingOpenFav.resolve(null);
       pendingOpenFav = null;
@@ -1669,6 +1796,7 @@ test('PBT: OffersPage & TradePage registry banners, JobStatus/SavedStatus/Favori
       pendingOpenFav.resolve(localId1);
       await pendingOpenFav.promise;
       await withTimeout(gate.promise, 'openFavorite matching savedId');
+      await flushMacrotask();
     } finally {
       pendingOpenFav.resolve(null);
       pendingOpenFav = null;
@@ -1698,17 +1826,17 @@ test('PBT: OffersPage & TradePage registry banners, JobStatus/SavedStatus/Favori
 
     // Additional JobStatus, SavedStatus, FavoritesPanel states (M6)
     for (const [patch, expectedText, extraCheck] of [
-      [{ job: { kind: 'busy', step: 'checking' }, saved: { kind: 'done', action: 'save', skipped: 0 }, favorites: { kind: 'failed' } }, tp.checking,
+      [{ job: { kind: 'busy', step: 'checking' }, saved: { kind: 'done', action: 'save', skipped: 0 }, favorites: { kind: 'failed', code: 'UNAVAILABLE' } }, tp.checking,
         tree => {
           assert.equal(textOf(tree).includes(tp.savedSkipped(0)), false, `${tag}: savedSkipped omitted when skipped===0`);
           assert.ok(textOf(tree).includes(tp.favoritesFailed), `${tag}: favoritesFailed rendered`);
         }],
-      [{ job: { kind: 'cancelled' }, saved: { kind: 'failed', code: 'LOCKED' }, favorites: { kind: 'ready', recordIds: [] } }, tp.cancelled,
+      [{ job: { kind: 'cancelled' }, saved: { kind: 'failed', action: 'load', code: 'LOCKED' }, favorites: { kind: 'ready', revision: 2, recordIds: [] } }, tp.cancelled,
         tree => {
           assert.ok(textOf(tree).includes(tp.savedFailed.LOCKED), `${tag}: known savedFailed code rendered`);
           assert.ok(textOf(tree).includes(tp.favoritesEmpty), `${tag}: empty ready favorites renders favoritesEmpty`);
         }],
-      [{ job: { kind: 'rejected', code: 'MALFORMED' }, saved: { kind: 'failed', code: 'UNMAPPED_CODE' } }, tp.rejected.MALFORMED,
+      [{ job: { kind: 'rejected', code: 'MALFORMED' }, saved: { kind: 'failed', action: 'load', code: 'UNMAPPED_CODE' } }, tp.rejected.MALFORMED,
         tree => {
           assert.ok(textOf(tree).includes(tp.savedFailedOther), `${tag}: unknown savedFailed code falls back to savedFailedOther`);
         }],
@@ -1725,7 +1853,7 @@ test('PBT: OffersPage & TradePage registry banners, JobStatus/SavedStatus/Favori
     }
 
     // Unmount vetoes (mounted.current on TradePages.tsx:56 & 121): unmount while BOTH importFile AND openFavorite pending -> resolve BOTH -> hash unchanged!
-    snap = host.vmValue({ ...snap, job: { kind: 'idle' }, saved: { kind: 'idle' }, favorites: { kind: 'ready', recordIds: [savedRecId1] } });
+    snap = host.vmValue({ ...snap, job: { kind: 'idle' }, saved: { kind: 'idle' }, favorites: { kind: 'ready', revision: 2, recordIds: [savedRecId1] } });
     emit();
     inst.flush();
     mockLocation.hash = '#/offers';
@@ -1739,6 +1867,7 @@ test('PBT: OffersPage & TradePage registry banners, JobStatus/SavedStatus/Favori
       pendingOpenFav.resolve(localId1);
       await pendingImportFile.promise;
       await pendingOpenFav.promise;
+      await flushMacrotask();
     } finally {
       pendingImportFile.resolve(host.vmValue({ kind: 'cancelled' }));
       pendingOpenFav.resolve(null);
@@ -1818,6 +1947,9 @@ test('PBT: QrPanel mounted review -> confirm -> display/copy/download, fingerpri
   let pendingCamera = null;
   let videoPlayRejects = false;
   const stoppedTracks = [];
+  let captureDecodeText = null;
+  const workerPosts = [];
+  let hostRef = null;
 
   const mockDoc = {
     visibilityState: 'visible',
@@ -1825,6 +1957,21 @@ test('PBT: QrPanel mounted review -> confirm -> display/copy/download, fingerpri
     removeEventListener(name, fn) { docListeners.get(name)?.delete(fn); },
     body: { append() {} },
     createElement(tagName) {
+      if (tagName === 'canvas') {
+        return {
+          width: 0,
+          height: 0,
+          getContext(kind) {
+            if (kind !== '2d') return null;
+            return {
+              drawImage() {},
+              getImageData(_x, _y, w, h) {
+                return { data: hostRef.vmUint8ClampedArray(w * h * 4), width: w, height: h };
+              },
+            };
+          },
+        };
+      }
       return {
         href: '', download: '', rel: '',
         click() { downloads.push({ tagName, href: this.href, download: this.download, rel: this.rel }); },
@@ -1832,8 +1979,38 @@ test('PBT: QrPanel mounted review -> confirm -> display/copy/download, fingerpri
       };
     },
   };
+  class MockQrWorker {
+    #listeners = new Map();
+    #terminated = false;
+    addEventListener(type, fn) {
+      if (!this.#listeners.has(type)) this.#listeners.set(type, new Set());
+      this.#listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) { this.#listeners.get(type)?.delete(fn); }
+    postMessage(msg) {
+      workerPosts.push({ id: msg.id, width: msg.width, height: msg.height, byteLength: msg.pixels?.byteLength ?? 0 });
+      const data = hostRef.vmValue({ id: msg.id, ok: true, text: captureDecodeText });
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => {
+        ch.port1.close();
+        ch.port2.close();
+        if (this.#terminated) return;
+        for (const fn of [...(this.#listeners.get('message') ?? [])]) fn({ data });
+      };
+      ch.port2.postMessage(null);
+    }
+    terminate() { this.#terminated = true; }
+  }
+  class MockQrURL extends URL {
+    constructor(url, base) {
+      super(url, base === 'undefined' ? 'https://app.example.invalid/' : base);
+    }
+    static createObjectURL(blob) { createdBlobs.push(blob); return `blob:qr-${createdBlobs.length}`; }
+    static revokeObjectURL(url) { revokedUrls.push(url); }
+  }
   const host = createHookHost(qrPanelCode, 'QrPanelBundle', {
     __nowFn: () => fakeNowMs,
+    Worker: MockQrWorker,
     setTimeout(fn, ms) { const id = nextTimeoutId++; timeouts.set(id, { fn, ms }); return id; },
     clearTimeout(id) { timeouts.delete(id); },
     setInterval(fn, ms) { const id = nextIntervalId++; intervals.set(id, { fn, ms }); return id; },
@@ -1848,10 +2025,7 @@ test('PBT: QrPanel mounted review -> confirm -> display/copy/download, fingerpri
       setInterval(fn, ms) { const id = nextIntervalId++; intervals.set(id, { fn, ms }); return id; },
       clearInterval(id) { intervals.delete(id); },
     },
-    URL: {
-      createObjectURL(blob) { createdBlobs.push(blob); return `blob:qr-${createdBlobs.length}`; },
-      revokeObjectURL(url) { revokedUrls.push(url); },
-    },
+    URL: MockQrURL,
     navigator: {
       clipboard: {
         writeText(txt) {
@@ -1871,6 +2045,7 @@ test('PBT: QrPanel mounted review -> confirm -> display/copy/download, fingerpri
       },
     },
   });
+  hostRef = host;
   try {
     const rev = makeReviewedEvmTerms(rng);
     const trade = {
@@ -1887,6 +2062,7 @@ test('PBT: QrPanel mounted review -> confirm -> display/copy/download, fingerpri
     let reviewHeadingFocused = 0;
     const videoEl = {
       srcObject: null,
+      readyState: 0,
       videoWidth: 0,
       videoHeight: 0,
       play: () => (videoPlayRejects ? Promise.reject(new Error('PLAY_DENIED')) : Promise.resolve()),
@@ -1922,14 +2098,35 @@ test('PBT: QrPanel mounted review -> confirm -> display/copy/download, fingerpri
     assert.equal(videoEl.srcObject, null, `${tag}: video.play() rejection detaches srcObject`);
     videoPlayRejects = false;
 
-    // Camera live -> capture() with 0x0 video frame fails cleanly & cancels camera!
+    // Camera live -> capture() with readyState < 2 fails with exact CAMERA_UNAVAILABLE & cancels camera (M3)!
     btnByText(q.cameraStart).props.onClick();
     await inst.waitFor(tree => btnByText(q.cameraStop, tree)?.props.disabled === false && btnByText(q.cameraCapture, tree)?.props.disabled === false, 'camera live');
     assert.ok(videoEl.srcObject !== null, `${tag}: live camera attaches MediaStream to video`);
     btnByText(q.cameraCapture).props.onClick();
     inst.flush();
-    assert.equal(videoEl.srcObject, null, `${tag}: failed captureQrFrame cancels camera and clears video.srcObject`);
-    assert.ok(findNodes(inst.tree, n => n.props?.role === 'alert').length === 1, `${tag}: failed captureQrFrame shows fixed error alert`);
+    assert.equal(videoEl.srcObject, null, `${tag}: readyState<2 captureQrFrame cancels camera and clears video.srcObject`);
+    assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert').map(textOf), [q.errors.CAMERA_UNAVAILABLE], `${tag}: readyState<2 captureQrFrame shows CAMERA_UNAVAILABLE alert`);
+
+    // Camera live -> capture() with readyState=2 & 16x16 frame reaches bundle.controller.reviewPixels(pixels) (QrPanel.tsx:111, M3)!
+    const nowSecInit = Math.floor(fakeNowMs / 1000);
+    const createdCap = await createQrEnvelope(
+      { ...INPUTS['public-address'], chain: 'evm:31337' },
+      qrDeps('pbt-panel-cap', nowSecInit),
+    );
+    const encodedCap = await encodeQrText(createdCap.envelope, { ...qrEncodeDeps(), nowSeconds: () => nowSecInit });
+    assert.equal(encodedCap.ok, true, `${tag}: capture public-address QR encoded`);
+    captureDecodeText = encodedCap.text;
+    videoEl.readyState = 2;
+    videoEl.videoWidth = 16;
+    videoEl.videoHeight = 16;
+    btnByText(q.cameraStart).props.onClick();
+    await inst.waitFor(tree => btnByText(q.cameraCapture, tree)?.props.disabled === false, 'camera live for pixel capture');
+    btnByText(q.cameraCapture).props.onClick();
+    await inst.waitFor(tree => findNodes(tree, n => n.props?.['data-qr-phase'])[0]?.props['data-qr-phase'] === 'review', 'capture() reviewPixels loaded review');
+    assert.equal(workerPosts.length, 1, `${tag}: capture() invoked decodePixels Worker once`);
+    assert.deepEqual([workerPosts[0].width, workerPosts[0].height, workerPosts[0].byteLength], [16, 16, 16 * 16 * 4], `${tag}: capture() forwarded exact RGBA frame to reviewPixels`);
+    btnByText(q.cancel).props.onClick();
+    inst.flush();
 
     // Camera live -> Stop detaches video and stops tracks!
     btnByText(q.cameraStart).props.onClick();
@@ -1940,7 +2137,7 @@ test('PBT: QrPanel mounted review -> confirm -> display/copy/download, fingerpri
     assert.equal(videoEl.srcObject, null, `${tag}: stopping camera clears video.srcObject`);
     assert.ok(videoPaused >= 1 && stoppedTracks.length === tracksBeforeStop + 1, `${tag}: stopping camera pauses video and stops tracks`);
 
-    // Stale-generation cameraStart: discard while getUserMedia pending stops late stream and sets 0 error alerts!
+    // Stale-generation cameraStart (C1): discard while getUserMedia pending -> await flushMacrotask() drains VM await depth 4 -> 0 alerts!
     cameraMode = 'pending';
     pendingCamera = host.vmDeferred();
     let lateStopped = 0;
@@ -1951,6 +2148,7 @@ test('PBT: QrPanel mounted review -> confirm -> display/copy/download, fingerpri
       inst.flush();
       pendingCamera.resolve({ getTracks: () => [{ stop() { lateStopped++; } }] });
       await pendingCamera.promise;
+      await flushMacrotask();
       inst.flush();
     } finally {
       pendingCamera.resolve({ getTracks: () => [] });
@@ -1958,7 +2156,27 @@ test('PBT: QrPanel mounted review -> confirm -> display/copy/download, fingerpri
       cameraMode = 'live';
     }
     assert.equal(lateStopped, 1, `${tag}: late getUserMedia stream stopped after discard`);
-    assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert'), [], `${tag}: discarded cameraStart produces 0 error alerts`);
+    assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert'), [], `${tag}: discarded cameraStart produces 0 error alerts after full depth-4 continuation (QrPanel.tsx:105)`);
+
+    // Stale-generation run() (M3): discard while readEnvelopeFile is pending -> resolve invalid UTF-8 -> await flushMacrotask() -> 0 alerts (QrPanel.tsx:99)!
+    const pendingRunFile = host.vmDeferred();
+    try {
+      findNodes(inst.tree, n => n.props?.id === 'qr-public-file')[0].props.onChange({
+        currentTarget: { files: [{ size: 2, arrayBuffer: () => pendingRunFile.promise }] },
+      });
+      inst.flush();
+      btnByText(q.publicFileRead).props.onClick();
+      inst.flush();
+      btnByText(q.cancel).props.onClick(); // discard bumps generation!
+      inst.flush();
+      pendingRunFile.resolve(host.vmArrayBuffer([0xff, 0xfe]));
+      await pendingRunFile.promise;
+      await flushMacrotask();
+      inst.flush();
+    } finally {
+      pendingRunFile.resolve(host.vmArrayBuffer([0x41]));
+    }
+    assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert'), [], `${tag}: stale run() failure suppressed after discard (QrPanel.tsx:99)`);
 
     // 2. Invalid backup structure refused with FILE_FORMAT; valid backup creates fingerprint -> Confirm -> pre-Display absence -> Display -> Copy/stale-copy -> Download/revoke -> Compare!
     const invalidBytes = [0x7b, 0x22, 0x61, 0x22, 0x3a, 0x31, 0x7d];
@@ -2030,7 +2248,7 @@ test('PBT: QrPanel mounted review -> confirm -> display/copy/download, fingerpri
     await inst.waitFor(tree => findNodes(tree, n => n.props?.['data-qr-comparison'] === 'different').length === 1, 'fingerprint compare different');
     assert.ok(textOf(inst.tree).includes(q.different), `${tag}: different file comparison shows different`);
 
-    // Stale-generation copy(): discard while clipboard.writeText is pending -> late resolve MUST NOT set copied notice!
+    // Stale-generation copy(): discard while clipboard.writeText is pending -> await flushMacrotask() -> late resolve MUST NOT set copied notice!
     pendingClipboard = host.vmDeferred();
     try {
       btnByText(q.copy).props.onClick();
@@ -2038,6 +2256,7 @@ test('PBT: QrPanel mounted review -> confirm -> display/copy/download, fingerpri
       inst.flush();
       pendingClipboard.resolve();
       await pendingClipboard.promise;
+      await flushMacrotask();
       inst.flush();
     } finally {
       pendingClipboard.resolve();
@@ -2062,7 +2281,7 @@ test('PBT: QrPanel mounted review -> confirm -> display/copy/download, fingerpri
     inst.rerender({ services, trade, scope: 2 });
     assert.equal(findNodes(inst.tree, n => n.props?.['data-qr-phase'])[0].props['data-qr-phase'], 'idle', `${tag}: scope change discards active QR review`);
 
-    // 4. qr-public-file (readEnvelopeFile) loads trade-invite with expiresAt -> verify pre-threshold (expiry - 61s) DOES NOT discard, exact threshold (expiry - 60s) discards -> EXPIRED!
+    // 4. qr-public-file (readEnvelopeFile) loads trade-invite with expiresAt (<= GENERATION_TARGET_BYTES) -> verify generationTarget absent, pre-threshold (expiry - 61s) preserved, exact threshold (expiry - 60s) discards -> EXPIRED!
     const nowSec = Math.floor(fakeNowMs / 1000);
     const createdInv = await createQrEnvelope(
       { ...INPUTS['trade-invite'], chain: 'evm:31337', lifetimeSeconds: 300 },
@@ -2071,6 +2290,10 @@ test('PBT: QrPanel mounted review -> confirm -> display/copy/download, fingerpri
     assert.equal(createdInv.ok, true, `${tag}: trade-invite envelope created`);
     const encodedInv = await encodeQrText(createdInv.envelope, { ...qrEncodeDeps(), nowSeconds: () => nowSec });
     assert.equal(encodedInv.ok, true, `${tag}: trade-invite QR text encoded`);
+    const decodedSmall = await decodeQrText(encodedInv.text, { ...qrContext(), nowSeconds: () => nowSec, chains: ['evm:31337'] });
+    assert.equal(decodedSmall.ok, true, `${tag}: small trade-invite decodes cleanly`);
+    assert.ok(decodedSmall.review.envelopeBytes <= GENERATION_TARGET_BYTES, `${tag}: small trade-invite envelopeBytes <= GENERATION_TARGET_BYTES`);
+
     const invFileBytes = Array.from(new TextEncoder().encode(encodedInv.text));
     findNodes(inst.tree, n => n.props?.id === 'qr-public-file')[0].props.onChange({
       currentTarget: { files: [{ size: invFileBytes.length, async arrayBuffer() { return host.vmArrayBuffer(invFileBytes); } }] },
@@ -2082,16 +2305,12 @@ test('PBT: QrPanel mounted review -> confirm -> display/copy/download, fingerpri
     const expTimer = [...intervals.values()][0];
     assert.equal(expTimer.ms, 1000, `${tag}: expiry interval is 1000ms`);
 
-    // Confirm + Display and check generationTarget when envelopeBytes > GENERATION_TARGET_BYTES!
+    // Confirm + Display: envelopeBytes <= GENERATION_TARGET_BYTES omits generationTarget!
     btnByText(q.confirm).props.onClick();
     await inst.waitFor(tree => findNodes(tree, n => n.props?.['data-qr-confirmed'])[0]?.props['data-qr-confirmed'] === 'true', 'trade-invite confirmed');
     btnByText(q.display).props.onClick();
     inst.flush();
-    assert.equal(
-      textOf(inst.tree).includes(q.generationTarget),
-      encodedInv.text.length > GENERATION_TARGET_BYTES,
-      `${tag}: generationTarget note matches envelopeBytes > GENERATION_TARGET_BYTES`,
-    );
+    assert.equal(textOf(inst.tree).includes(q.generationTarget), false, `${tag}: envelopeBytes <= GENERATION_TARGET_BYTES omits generationTarget`);
 
     // Pre-threshold check at expiry - 61s: MUST NOT discard!
     fakeNowMs = (nowSec + 239) * 1000;
@@ -2107,13 +2326,43 @@ test('PBT: QrPanel mounted review -> confirm -> display/copy/download, fingerpri
     assert.ok(textOf(inst.tree).includes(q.errors.EXPIRED), `${tag}: expiry timer displays EXPIRED alert`);
     assert.equal(intervals.size, 0, `${tag}: discarding review clears expiry interval`);
 
-    // 5. qr-image-file (reviewImage) rejects non-image bytes cleanly!
+    // 4b. Positive GENERATION_TARGET_BYTES check (H3): real signed trade-invite envelope with envelopeBytes > 1024 renders q.generationTarget after Confirm + Display!
+    const largeNowSec = Math.floor(fakeNowMs / 1000);
+    const createdLarge = await createQrEnvelope(
+      { ...INPUTS['trade-invite'], chain: 'evm:31337', lifetimeSeconds: 600 },
+      qrDeps('pbt-panel-large', largeNowSec),
+    );
+    assert.equal(createdLarge.ok, true, `${tag}: large trade-invite base created`);
+    const largeEnvelope = {
+      ...createdLarge.envelope,
+      signature: { profile: 'size-probe', publicKey: createHash('sha256').update('size-probe-key').digest('hex'), value: 'ab'.repeat(300) },
+    };
+    const encodedLarge = await encodeQrText(largeEnvelope, { ...qrEncodeDeps(), nowSeconds: () => largeNowSec });
+    assert.equal(encodedLarge.ok, true, `${tag}: large trade-invite QR text encoded`);
+    const decodedLarge = await decodeQrText(encodedLarge.text, { ...qrContext(), nowSeconds: () => largeNowSec, chains: ['evm:31337'] });
+    assert.equal(decodedLarge.ok, true, `${tag}: large trade-invite decodes cleanly`);
+    assert.ok(decodedLarge.review.envelopeBytes > GENERATION_TARGET_BYTES, `${tag}: large envelope exceeds GENERATION_TARGET_BYTES (${decodedLarge.review.envelopeBytes} > ${GENERATION_TARGET_BYTES})`);
+    findNodes(inst.tree, n => n.props?.id === 'qr-public-text')[0].props.onChange({ currentTarget: { value: encodedLarge.text } });
+    inst.flush();
+    findNodes(inst.tree, n => n.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+    await inst.waitFor(tree => findNodes(tree, n => n.props?.['data-qr-phase'])[0]?.props['data-qr-phase'] === 'review', 'large trade-invite review loaded');
+    btnByText(q.confirm).props.onClick();
+    await inst.waitFor(tree => findNodes(tree, n => n.props?.['data-qr-confirmed'])[0]?.props['data-qr-confirmed'] === 'true', 'large trade-invite confirmed');
+    btnByText(q.display).props.onClick();
+    inst.flush();
+    assert.ok(textOf(inst.tree).includes(q.generationTarget), `${tag}: envelopeBytes > GENERATION_TARGET_BYTES renders q.generationTarget note (QrPanel.tsx:162)`);
+    btnByText(q.cancel).props.onClick();
+    inst.flush();
+
+    // 5. qr-image-file (reviewImage) rejects non-image bytes with exact IMAGE_FORMAT alert (M3)!
     findNodes(inst.tree, n => n.props?.id === 'qr-image-file')[0].props.onChange({
       currentTarget: { files: [{ size: 4, async arrayBuffer() { return host.vmArrayBuffer([1, 2, 3, 4]); } }] },
     });
     inst.flush();
     btnByText(q.imageRead).props.onClick();
-    await inst.waitFor(tree => findNodes(tree, n => n.props?.['data-qr-phase'])[0]?.props['data-qr-phase'] === 'error', 'invalid image file rejected');
+    await inst.waitFor(tree => findNodes(tree, n => n.props?.role === 'alert').map(textOf).includes(q.errors.IMAGE_FORMAT), 'invalid image file IMAGE_FORMAT alert');
+    assert.equal(findNodes(inst.tree, n => n.props?.['data-qr-phase'])[0].props['data-qr-phase'], 'error', `${tag}: invalid image file sets error phase`);
+    assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert').map(textOf), [q.errors.IMAGE_FORMAT], `${tag}: non-image bytes map to IMAGE_FORMAT alert`);
 
     // 6. visibilitychange (visible stays active vs hidden discards) AND pagehide discards active review; unmount removes all listeners!
     const createdAddr = await createQrEnvelope(
@@ -2309,7 +2558,7 @@ test('PBT: LocalBackupVerification profileId/passphrase/empty-file guards, revok
     verifyThrows = false;
     verifyReply = host.vmValue(validReceipt);
 
-    // 2d. H6 mutation-killer: competing busy=true BEFORE dispatch revokes file read even when busy flips BACK to false BEFORE heldRead settles!
+    // 2d. H6 & M1 mutation-killers: duplicate submit ignored without resetting form or alerting (line 43), and competing busy=true BEFORE dispatch revokes file read even when busy flips BACK to false BEFORE heldRead settles!
     const heldRead = host.vmDeferred();
     passInput.value = 'valid-pass';
     fileInput.files = [{ size: 3, arrayBuffer: () => heldRead.promise }];
@@ -2318,16 +2567,21 @@ test('PBT: LocalBackupVerification profileId/passphrase/empty-file guards, revok
       submit();
       inst.flush();
       assert.equal(findNodes(inst.tree, n => n.type === 'form')[0].props['aria-busy'], true, `${tag}: working=true during file read`);
-      // Duplicate submit while working is ignored (LocalBackupVerification.tsx:43)
+      // Duplicate submit while active.current !== null MUST return early without resetting passInput or alerting (LocalBackupVerification.tsx:43, M1)!
       passInput.value = 'dup-pass';
       fileInput.files = [{ size: 3, async arrayBuffer() { return host.vmArrayBuffer([1, 2, 3]); } }];
       submit();
+      await flushMacrotask();
+      inst.flush();
+      assert.equal(passInput.value, 'dup-pass', `${tag}: duplicate submit while active does not reset form (LocalBackupVerification.tsx:43)`);
+      assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert'), [], `${tag}: duplicate submit while active emits 0 alerts (LocalBackupVerification.tsx:43)`);
       // Competing parent busy=true revokes attempt, THEN parent clears busy=false BEFORE heldRead resolves!
       inst.rerender({ profileId: pid, busy: true, verify });
       assert.equal(findNodes(inst.tree, n => n.type === 'form')[0].props['aria-busy'], false, `${tag}: pre-dispatch parent busy=true revokes reading attempt`);
       inst.rerender({ profileId: pid, busy: false, verify });
       heldRead.resolve(host.vmArrayBuffer([1, 2, 3]));
       await heldRead.promise;
+      await flushMacrotask();
     } finally {
       heldRead.resolve(host.vmArrayBuffer([1]));
     }
@@ -2348,6 +2602,7 @@ test('PBT: LocalBackupVerification profileId/passphrase/empty-file guards, revok
       assert.equal(findNodes(inst.tree, n => n.type === 'form')[0].props['aria-busy'], true, `${tag}: post-dispatch parent busy=true preserves dispatched working state`);
       pendingVerify.resolve(host.vmValue(validReceipt));
       await pendingVerify.promise;
+      await flushMacrotask();
       inst.flush();
       // While busy is STILL true, !blocked && MUST hide the receipt (LocalBackupVerification.tsx:104)!
       assert.equal(textOf(inst.tree).includes(validReceipt.backupSha256), false, `${tag}: receipt hidden while parent busy=true (!blocked guard, line 104)`);
@@ -2378,6 +2633,7 @@ test('PBT: LocalBackupVerification profileId/passphrase/empty-file guards, revok
           pendingVerify.resolve(host.vmValue(validReceipt));
           await pendingVerify.promise;
         }
+        await flushMacrotask();
       } finally {
         pendingVerify.resolve('BUSY');
         pendingVerify = null;
@@ -2401,6 +2657,7 @@ test('PBT: LocalBackupVerification profileId/passphrase/empty-file guards, revok
       assert.equal(findNodes(inst.tree, n => n.type === 'form')[0].props['aria-busy'], false, `${tag}: passphrase onChange revokes active verification`);
       pendingVerify.resolve(host.vmValue(validReceipt));
       await pendingVerify.promise;
+      await flushMacrotask();
     } finally {
       pendingVerify.resolve('BUSY');
       pendingVerify = null;
@@ -2427,6 +2684,7 @@ test('PBT: LocalBackupVerification profileId/passphrase/empty-file guards, revok
         assert.equal(findNodes(inst.tree, n => n.type === 'form')[0].props['aria-busy'], false, `${tag} ${label}: rerender revokes active attempt`);
         pendingVerify.resolve(host.vmValue(validReceipt));
         await pendingVerify.promise;
+        await flushMacrotask();
       } finally {
         pendingVerify.resolve('BUSY');
         pendingVerify = null;
