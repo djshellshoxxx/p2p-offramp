@@ -832,22 +832,31 @@ test('PBT: localnet fee-preview, reviewedTermsRequest/TransactionRequest, runLoc
 
     // Mid-flight signal abort during pending RPC -> CANCELLED!
     const midAc = new AbortController();
+    const started = Promise.withResolvers();
     let releaseStuck;
     const midFlightAbort = readFeePreview({
       request: async ({ method }) => {
         if (method === 'eth_chainId') return '0x7a69';
-        if (method === 'eth_estimateGas') return new Promise(resolve => { releaseStuck = () => resolve('0x5208'); });
+        if (method === 'eth_estimateGas') {
+          return new Promise(resolve => {
+            releaseStuck = () => resolve('0x5208');
+            started.resolve();
+          });
+        }
         return '0x1';
       },
       prepared: preparedBase,
       signal: midAc.signal,
       assertCurrent: () => {},
     });
-    await Promise.resolve();
-    await Promise.resolve();
+    await started.promise;
+    assert.equal(typeof releaseStuck, 'function', `${ctxF} eth_estimateGas is genuinely pending before abort`);
     midAc.abort();
-    await assertLocalnetRejects(() => midFlightAbort, 'CANCELLED', `${ctxF} mid-flight abort -> CANCELLED`);
-    releaseStuck?.();
+    try {
+      await assertLocalnetRejects(() => midFlightAbort, 'CANCELLED', `${ctxF} mid-flight abort -> CANCELLED`);
+    } finally {
+      releaseStuck();
+    }
 
     // Mid-flight assertCurrent failure (during RPC) AND finally assertCurrent failure (on exit)!
     let stillCurrent = true;
