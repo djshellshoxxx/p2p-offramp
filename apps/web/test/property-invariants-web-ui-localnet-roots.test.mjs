@@ -1875,13 +1875,17 @@ test('PBT: LocalnetRoot startup/wallet/profile/backup/interrupts/error-mapping, 
     await flushMacrotask();
     inst.flush();
 
-    // (c) Pre-send ownership mismatch (owner.snapshot().profileId !== command.profileId) returns null without sending backup.verify (LocalnetRoot.tsx:422)!
+    // (c) Pre-send ownership mismatches (LocalnetRoot.tsx:422): both owner.snapshot().profileId !== command.profileId AND verificationProfile !== command.profileId!
     const verifyCountBeforeMismatch = sentCommands.filter(c => c.type === 'backup.verify').length;
     const savedUnlockedSnap = currentSnap;
     currentSnap = { ...savedUnlockedSnap, profileId: pidB }; // mutate snapshot without re-rendering pidA form!
     submitLocalVerify([4, 5, 6]);
     await inst.waitFor(tree => textOf(tree).includes(m.errors.PROTOCOL_ERROR), 'pre-send verify ownership mismatch');
-    assert.equal(sentCommands.filter(c => c.type === 'backup.verify').length, verifyCountBeforeMismatch, `${tag}: pre-send profile mismatch blocks backup.verify dispatch (LocalnetRoot.tsx:422)`);
+    assert.equal(sentCommands.filter(c => c.type === 'backup.verify').length, verifyCountBeforeMismatch, `${tag}: pre-send owner.snapshot profile mismatch blocks backup.verify dispatch (LocalnetRoot.tsx:422)`);
+    // M1: isolate verificationProfile !== command.profileId (owner.snapshot().profileId === command.profileId === pidB while verificationProfile === pidA)!
+    const verProfMismatchRes = await capturedLocalVerifyProp({ type: 'backup.verify', profileId: pidB, bytes: host.vmUint8Array([1]), passphrase: 'p' });
+    assert.equal(verProfMismatchRes, null, `${tag}: verificationProfile !== command.profileId returns null (LocalnetRoot.tsx:422, M1)`);
+    assert.equal(sentCommands.filter(c => c.type === 'backup.verify').length, verifyCountBeforeMismatch, `${tag}: verificationProfile !== command.profileId blocks backup.verify dispatch (LocalnetRoot.tsx:422, M1)`);
     currentSnap = savedUnlockedSnap;
 
     // (d) Post-await ownership mismatch (profileId flips while backup.verify is pending) returns null instead of receipt (LocalnetRoot.tsx:424)!
@@ -2227,39 +2231,49 @@ test('PBT: LocalnetRoot startup/wallet/profile/backup/interrupts/error-mapping, 
     await inst.waitFor(tree => findNodes(tree, n => n.props?.role === 'alert').map(textOf).includes(t.paymentUnavailable), 'payment unverified alert');
     assert.ok(alerts().includes(t.paymentUnavailable), `${tag}: payment.check non-window error maps to PAYMENT_UNVERIFIED -> paymentUnavailable`);
 
-    // H1: Dual-deferred interrupt overlap — superseded refresh settles (and rejects) BEFORE interrupting profile.lock settles, proving finally guard keeps pendingRef=true (LocalnetRoot.tsx:416-417)!
-    const pendingRefresh = host.vmDeferred();
-    const pendingLockInt = host.vmDeferred();
-    requestHandler = cmd => (cmd.type === 'refresh' ? pendingRefresh.promise : pendingLockInt.promise);
-    try {
-      btnBy('Refresh chain and messages').props.onClick();
+    // H1: Dual-deferred interrupt overlap — test BOTH resolve-error (:410) AND reject (:416) BEFORE interrupting profile.lock settles, proving finally guard keeps pendingRef=true (:417)!
+    for (const settleMode of ['resolve-error', 'reject']) {
+      emitSnap(makeUnlockedSnap());
       inst.flush();
-      const cmdsBeforeBlocked = sentCommands.length;
-      btnBy('Connect wallet').props.onClick();
-      assert.equal(sentCommands.length, cmdsBeforeBlocked, `${tag}: non-interrupt command blocked while request pending`);
-      btnBy('Lock profile').props.onClick(); // interrupts=true, bumps epoch!
-      await inst.waitFor(() => sentCommands.at(-1).type === 'profile.lock', 'profile.lock interrupt sent');
-      // Reject superseded refresh BEFORE pendingLockInt settles!
-      pendingRefresh.reject(new Error('LATE_SUPERSEDED_ERR'));
-      await pendingRefresh.promise.catch(() => {});
-      await flushMacrotask();
-      inst.flush();
-      assert.deepEqual(alerts(), [], `${tag}: superseded refresh rejection never sets SERVICE_UNAVAILABLE (LocalnetRoot.tsx:416)`);
-      // Because pendingLockInt is STILL in-flight, finally of superseded refresh MUST NOT have cleared pendingRef (LocalnetRoot.tsx:417)!
-      const cmdsWhileLockPending = sentCommands.length;
-      btnBy('Connect wallet').props.onClick();
-      assert.equal(sentCommands.length, cmdsWhileLockPending, `${tag}: superseded finally guard keeps pendingRef=true while interrupt is still pending (LocalnetRoot.tsx:417)`);
-      pendingLockInt.resolve({ ok: true, snapshot: makeSnapshot() });
-      await pendingLockInt.promise;
-      await flushMacrotask();
-      inst.flush();
-    } finally {
-      pendingRefresh.resolve({ ok: true, snapshot: currentSnap });
-      pendingLockInt.resolve({ ok: true, snapshot: makeSnapshot() });
+      const pendingRefresh = host.vmDeferred();
+      const pendingLockInt = host.vmDeferred();
+      requestHandler = cmd => (cmd.type === 'refresh' ? pendingRefresh.promise : pendingLockInt.promise);
+      try {
+        btnBy('Refresh chain and messages').props.onClick();
+        inst.flush();
+        const cmdsBeforeBlocked = sentCommands.length;
+        btnBy('Connect wallet').props.onClick();
+        assert.equal(sentCommands.length, cmdsBeforeBlocked, `${tag} mode=${settleMode}: non-interrupt command blocked while request pending`);
+        btnBy('Lock profile').props.onClick(); // interrupts=true, bumps epoch!
+        await inst.waitFor(() => sentCommands.at(-1).type === 'profile.lock', `profile.lock interrupt sent (${settleMode})`);
+        // Settle superseded refresh BEFORE pendingLockInt settles!
+        if (settleMode === 'resolve-error') {
+          pendingRefresh.resolve({ ok: false, code: 'WRONG_CHAIN', snapshot: currentSnap });
+          await pendingRefresh.promise;
+        } else {
+          pendingRefresh.reject(new Error('LATE_SUPERSEDED_ERR'));
+          await pendingRefresh.promise.catch(() => {});
+        }
+        await flushMacrotask();
+        inst.flush();
+        assert.deepEqual(alerts(), [], `${tag} mode=${settleMode}: superseded refresh never sets alert (LocalnetRoot.tsx:410,416, H1)`);
+        // Because pendingLockInt is STILL in-flight, finally of superseded refresh MUST NOT have cleared pendingRef (LocalnetRoot.tsx:417)!
+        const cmdsWhileLockPending = sentCommands.length;
+        btnBy('Connect wallet').props.onClick();
+        assert.equal(sentCommands.length, cmdsWhileLockPending, `${tag} mode=${settleMode}: superseded finally guard keeps pendingRef=true while interrupt is still pending (LocalnetRoot.tsx:417)`);
+        pendingLockInt.resolve({ ok: true, snapshot: makeSnapshot() });
+        await pendingLockInt.promise;
+        await flushMacrotask();
+        inst.flush();
+      } finally {
+        pendingRefresh.resolve({ ok: true, snapshot: currentSnap });
+        pendingLockInt.resolve({ ok: true, snapshot: makeSnapshot() });
+      }
+      assert.deepEqual(alerts(), [], `${tag} mode=${settleMode}: superseded refresh error ignored after profile.lock interrupt`);
     }
-    assert.deepEqual(alerts(), [], `${tag}: superseded refresh error ignored after profile.lock interrupt`);
 
-    // H1: Non-hidden visibilitychange MUST NOT lock or clear snapshot (LocalnetRoot.tsx:388); hidden clears synchronously and handles lock rejection!
+    // H1 & M2: Non-hidden visibilitychange MUST NOT lock or clear snapshot (LocalnetRoot.tsx:388);
+    // mounted overlapping visibilitychange locks kill generation === epoch.current on BOTH resolve (:392) and reject (:393)!
     emitSnap(makeUnlockedSnap());
     inst.flush();
     const cmdsBeforeVisVisible = sentCommands.length;
@@ -2269,6 +2283,50 @@ test('PBT: LocalnetRoot startup/wallet/profile/backup/interrupts/error-mapping, 
     assert.equal(sentCommands.length, cmdsBeforeVisVisible, `${tag}: visibilitychange while visible does not trigger profile.lock (LocalnetRoot.tsx:388)`);
     assert.equal(findNodes(inst.tree, n => n.props?.['aria-label'] === 'Current session').length, 1, `${tag}: visibilitychange while visible preserves snapshot`);
 
+    for (const staleHideMode of ['resolve', 'reject']) {
+      emitSnap(makeUnlockedSnap());
+      inst.flush();
+      const pendingHide1 = host.vmDeferred();
+      const pendingHide2 = host.vmDeferred();
+      let hideLockCall = 0;
+      try {
+        requestHandler = cmd => {
+          if (cmd.type === 'profile.lock') {
+            hideLockCall++;
+            return hideLockCall === 1 ? pendingHide1.promise : pendingHide2.promise;
+          }
+          return Promise.resolve({ ok: true, snapshot: currentSnap });
+        };
+        host.env.document.visibilityState = 'hidden';
+        for (const fn of [...docListeners.get('visibilitychange')]) fn(); // generation 1
+        for (const fn of [...docListeners.get('visibilitychange')]) fn(); // generation 2 bumps epoch.current
+        assert.equal(hideLockCall, 2, `${tag} staleHide=${staleHideMode}: two overlapping visibilitychange locks dispatched`);
+        pendingHide2.resolve({ ok: true, snapshot: makeSnapshot() });
+        await pendingHide2.promise;
+        await flushMacrotask();
+        inst.flush();
+        assert.equal(findNodes(inst.tree, n => n.props?.['aria-label'] === 'Current session')[0].props['data-profile-id'], '', `${tag} staleHide=${staleHideMode}: newer lock settles locked snapshot`);
+        if (staleHideMode === 'resolve') {
+          pendingHide1.resolve({ ok: true, snapshot: makeUnlockedSnap() });
+          await pendingHide1.promise;
+        } else {
+          pendingHide1.reject(new Error('STALE_HIDE_LOCK_ERR'));
+          await pendingHide1.promise.catch(() => {});
+        }
+        await flushMacrotask();
+        inst.flush();
+        assert.equal(findNodes(inst.tree, n => n.props?.['aria-label'] === 'Current session')[0].props['data-profile-id'], '', `${tag} staleHide=${staleHideMode}: stale visibilitychange lock never overwrites newer locked snapshot (LocalnetRoot.tsx:392, M2)`);
+        assert.equal(textOf(inst.tree).includes('The profile session ended. Reload to reopen it.'), false, `${tag} staleHide=${staleHideMode}: stale visibilitychange rejection never sets session-ended startup notice (LocalnetRoot.tsx:393, M2)`);
+      } finally {
+        host.env.document.visibilityState = 'visible';
+        requestHandler = async () => ({ ok: true, snapshot: currentSnap });
+        pendingHide1.resolve({ ok: true, snapshot: makeSnapshot() });
+        pendingHide2.resolve({ ok: true, snapshot: makeSnapshot() });
+      }
+    }
+
+    emitSnap(makeUnlockedSnap());
+    inst.flush();
     requestHandler = () => Promise.reject(new Error('LOCK_FAILED'));
     host.env.document.visibilityState = 'hidden';
     for (const fn of [...docListeners.get('visibilitychange')]) fn();
@@ -2538,6 +2596,11 @@ test('PBT: SolanaLocalnetRoot discovery/exportOnly, backup byte zeroization, req
       btnBy('Return to wallet selection').props.onClick();
       inst.flush();
       assert.equal(expClient.disposed, 1, `${tag}: Return to wallet selection disposes exportOnly client once idle`);
+      // L1: Mounted subscriber identity check (client.current === created, SolanaLocalnetRoot.tsx:104)!
+      expClient.emit(makeSnap({ profileIds: [pidA], error: 'STALE_EXPORT_CLIENT' }));
+      inst.flush();
+      assert.deepEqual(alerts(), [], `${tag}: disposed exportOnly client emit ignored while mounted (SolanaLocalnetRoot.tsx:104, L1)`);
+      assert.equal(textOf(inst.tree).includes(m.lockedExportTitle), false, `${tag}: disposed exportOnly client emit never restores snapshot while mounted (SolanaLocalnetRoot.tsx:104, L1)`);
     } finally {
       pendingExpStatus.resolve({ ok: true, snapshot: makeSnap() });
     }
@@ -2784,13 +2847,17 @@ test('PBT: SolanaLocalnetRoot discovery/exportOnly, backup byte zeroization, req
     await flushMacrotask();
     inst.flush();
 
-    // (c) Pre-send ownership mismatch (:68) returns null without dispatching backup.verify!
+    // (c) Pre-send ownership mismatches (:68): BOTH owner.snapshot().profileId !== command.profileId AND verificationProfile !== command.profileId!
     const solVerifyCountBefore = client.sent.filter(c => c.type === 'backup.verify').length;
     const savedSolSnap = client.api.snapshot();
     client.setSnapSilent({ ...savedSolSnap, profileId: pidB });
     submitSolVerify([3, 4]);
     await inst.waitFor(tree => textOf(tree).includes(m.errors.PROTOCOL_ERROR), 'Solana pre-send verify mismatch');
-    assert.equal(client.sent.filter(c => c.type === 'backup.verify').length, solVerifyCountBefore, `${tag}: pre-send profile mismatch blocks Solana backup.verify (SolanaLocalnetRoot.tsx:68, C2)`);
+    assert.equal(client.sent.filter(c => c.type === 'backup.verify').length, solVerifyCountBefore, `${tag}: pre-send owner.snapshot profile mismatch blocks Solana backup.verify (SolanaLocalnetRoot.tsx:68, C2)`);
+    // M1: isolate verificationProfile !== command.profileId (owner.snapshot().profileId === command.profileId === pidB while verificationProfile === pidA)!
+    const solVerProfRes = await capturedVerifyProp({ type: 'backup.verify', profileId: pidB, bytes: host.vmUint8Array([1]), passphrase: 'p' });
+    assert.equal(solVerProfRes, null, `${tag}: verificationProfile !== command.profileId returns null (SolanaLocalnetRoot.tsx:68, M1)`);
+    assert.equal(client.sent.filter(c => c.type === 'backup.verify').length, solVerifyCountBefore, `${tag}: verificationProfile !== command.profileId blocks Solana backup.verify dispatch (SolanaLocalnetRoot.tsx:68, M1)`);
     client.setSnapSilent(savedSolSnap);
 
     // (d) Post-await ownership mismatch (:70) returns null without rendering receipt!
@@ -2850,21 +2917,30 @@ test('PBT: SolanaLocalnetRoot discovery/exportOnly, backup byte zeroization, req
     assert.equal(propTextarea().props.value, '', `${tag}: funding.proposal.import clears textarea synchronously`);
     assert.deepEqual(plain(client.sent.at(-1)), { type: 'funding.proposal.import', text: '{"proposal":1}' }, `${tag}: funding.proposal.import dispatched`);
 
-    const pendingPropMis = host.vmDeferred();
-    try {
-      client.setHandler(cmd => (cmd.type === 'funding.proposal.import' ? pendingPropMis.promise : Promise.resolve({ ok: true, snapshot: client.api.snapshot() })));
-      propTextarea().props.onChange({ target: { value: '{"proposal":2}' } });
-      inst.flush();
-      btnBy('Save seller funding proposal').props.onClick();
-      pendingPropMis.resolve({ ok: false, code: 'MISMATCH_PROP_ERR', snapshot: makeUnlockedSnap({ profileId: pidB }) });
-      await pendingPropMis.promise;
-      await flushMacrotask();
-      inst.flush();
-    } finally {
-      client.setHandler(async () => ({ ok: true, snapshot: client.api.snapshot() }));
-      pendingPropMis.resolve({ ok: true, snapshot: client.api.snapshot() });
+    for (const [label, mismatchKind] of [['result-snap', 'result'], ['owned-snap', 'owned']]) {
+      const origPropSnap = client.api.snapshot();
+      const pendingPropMis = host.vmDeferred();
+      try {
+        client.setHandler(cmd => (cmd.type === 'funding.proposal.import' ? pendingPropMis.promise : Promise.resolve({ ok: true, snapshot: client.api.snapshot() })));
+        propTextarea().props.onChange({ target: { value: `{"proposal":"${label}"}` } });
+        inst.flush();
+        btnBy('Save seller funding proposal').props.onClick();
+        if (mismatchKind === 'owned') {
+          client.setSnapSilent({ ...origPropSnap, profileId: pidB });
+          pendingPropMis.resolve({ ok: false, code: 'OWNED_PROP_ERR', snapshot: origPropSnap });
+        } else {
+          pendingPropMis.resolve({ ok: false, code: 'MISMATCH_PROP_ERR', snapshot: makeUnlockedSnap({ profileId: pidB }) });
+        }
+        await pendingPropMis.promise;
+        await flushMacrotask();
+        inst.flush();
+      } finally {
+        client.setSnapSilent(origPropSnap);
+        client.setHandler(async () => ({ ok: true, snapshot: client.api.snapshot() }));
+        pendingPropMis.resolve({ ok: true, snapshot: origPropSnap });
+      }
+      assert.deepEqual(alerts(), [], `${tag} case=${label}: funding.proposal.import with mismatched profileId returns early without setting error (SolanaLocalnetRoot.tsx:50, C4/M1)`);
     }
-    assert.deepEqual(alerts(), [], `${tag}: funding.proposal.import with mismatched profileId returns early without setting error (SolanaLocalnetRoot.tsx:50, C4)`);
 
     // H4: recovery.import + backup.export download!
     recTextarea().props.onChange({ target: { value: '{"recovery":1}' } });
@@ -3020,30 +3096,38 @@ test('PBT: SolanaLocalnetRoot discovery/exportOnly, backup byte zeroization, req
     await flushMacrotask();
     assert.deepEqual(plain(client.sent.at(-1)), { type: 'review.confirm', reviewId: 'srev-1' }, `${tag}: Confirm and sign in wallet sends review.confirm (H4)`);
 
-    const pendingRef = host.vmDeferred();
-    const pendingCancelInt = host.vmDeferred();
-    client.setHandler(cmd => (cmd.type === 'refresh' ? pendingRef.promise : pendingCancelInt.promise));
-    try {
-      btnBy('Refresh finalized state').props.onClick();
-      inst.flush();
-      btnBy('Cancel transaction review').props.onClick(); // interrupts=true!
-      await inst.waitFor(() => client.sent.at(-1).type === 'review.cancel', 'review.cancel interrupt');
-      // Reject superseded refresh BEFORE pendingCancelInt settles!
-      pendingRef.reject(new Error('LATE_SOL_ERR'));
-      await pendingRef.promise.catch(() => {});
-      await flushMacrotask();
-      inst.flush();
-      assert.deepEqual(alerts(), [], `${tag}: superseded refresh rejection never sets UNAVAILABLE (SolanaLocalnetRoot.tsx:59, H1)`);
-      assert.equal(findNodes(inst.tree, n => n.type === 'main')[0].props['aria-busy'], true, `${tag}: superseded finally guard keeps aria-busy=true while review.cancel still pending (SolanaLocalnetRoot.tsx:62, H1)`);
-      pendingCancelInt.resolve({ ok: true, snapshot: makeUnlockedSnap() });
-      await pendingCancelInt.promise;
-      await flushMacrotask();
-      inst.flush();
-    } finally {
-      pendingRef.resolve({ ok: true, snapshot: client.api.snapshot() });
-      pendingCancelInt.resolve({ ok: true, snapshot: client.api.snapshot() });
+    // H1: Dual-deferred interrupt overlap — test BOTH resolve-error (:49) AND reject (:59) BEFORE review.cancel settles, proving finally keeps aria-busy=true (:62)!
+    for (const settleMode of ['resolve-error', 'reject']) {
+      const pendingRef = host.vmDeferred();
+      const pendingCancelInt = host.vmDeferred();
+      client.setHandler(cmd => (cmd.type === 'refresh' ? pendingRef.promise : pendingCancelInt.promise));
+      try {
+        btnBy('Refresh finalized state').props.onClick();
+        inst.flush();
+        btnBy('Cancel transaction review').props.onClick(); // interrupts=true!
+        await inst.waitFor(() => client.sent.at(-1).type === 'review.cancel', `review.cancel interrupt (${settleMode})`);
+        // Settle superseded refresh BEFORE pendingCancelInt settles!
+        if (settleMode === 'resolve-error') {
+          pendingRef.resolve({ ok: false, code: 'STALE_SOL_ERR', snapshot: client.api.snapshot() });
+          await pendingRef.promise;
+        } else {
+          pendingRef.reject(new Error('LATE_SOL_ERR'));
+          await pendingRef.promise.catch(() => {});
+        }
+        await flushMacrotask();
+        inst.flush();
+        assert.deepEqual(alerts(), [], `${tag} mode=${settleMode}: superseded refresh never sets alert (SolanaLocalnetRoot.tsx:49,59, H1)`);
+        assert.equal(findNodes(inst.tree, n => n.type === 'main')[0].props['aria-busy'], true, `${tag} mode=${settleMode}: superseded finally guard keeps aria-busy=true while review.cancel still pending (SolanaLocalnetRoot.tsx:62, H1)`);
+        pendingCancelInt.resolve({ ok: true, snapshot: makeUnlockedSnap() });
+        await pendingCancelInt.promise;
+        await flushMacrotask();
+        inst.flush();
+      } finally {
+        pendingRef.resolve({ ok: true, snapshot: client.api.snapshot() });
+        pendingCancelInt.resolve({ ok: true, snapshot: client.api.snapshot() });
+      }
+      assert.deepEqual(alerts(), [], `${tag} mode=${settleMode}: superseded refresh error ignored after review.cancel interrupt`);
     }
-    assert.deepEqual(alerts(), [], `${tag}: superseded refresh error ignored after review.cancel interrupt`);
 
     // H1: Unmount while request is pending + post-unmount subscriber emit -> 0 additional setState calls after cleanup (:49, :59, :104)!
     const pendingUnmountReq = host.vmDeferred();
