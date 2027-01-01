@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
-import { ANNOUNCEMENT_TOPIC0, decodeAnnouncement } from '../index.ts';
+import { ANNOUNCEMENT_TOPIC0, decodeAnnouncement, parseMetadataHex } from '../index.ts';
 import { compressedPoint, derivePublic, parseRecipientUri, publicFromDigest, publicOf, scalarOf } from '../src/math.ts';
 import { FIELD_PRIME, LOCAL_PROFILE_IDS, SCALAR_ORDER } from '../src/profiles.ts';
 import { codeOf } from '../src/shared.ts';
@@ -169,13 +169,13 @@ test('stealth PBT: independent ECDH oracle, sender/recipient symmetry, profile d
       try {
         for (const profile of LOCAL_PROFILE_IDS) {
           const tag = `seed=${SEED} case=${i} profile=${profile}`;
-          const sender = derivePublic(profile, ephPriv, viewPub, spendPub);
-          const recipient = derivePublic(profile, viewPriv, ephPub, spendPub);
-          const altEph = derivePublic(profile, ephPriv2, viewPub, spendPub);
-          const wrongView = derivePublic(profile, wrongViewPriv, ephPub, spendPub);
-
-          let sharedRaw, expectedPreimage, oracleDigest, stealthPriv;
+          let sender, recipient, altEph, wrongView, sharedRaw, expectedPreimage, oracleDigest, stealthPriv;
           try {
+            sender = derivePublic(profile, ephPriv, viewPub, spendPub);
+            recipient = derivePublic(profile, viewPriv, ephPub, spendPub);
+            altEph = derivePublic(profile, ephPriv2, viewPub, spendPub);
+            wrongView = derivePublic(profile, wrongViewPriv, ephPub, spendPub);
+
             const isCompressed = profile === 'local-scopelift-ecdh33-comparison-v1';
             sharedRaw = secp256k1.getSharedSecret(ephPriv, viewPubBytes, isCompressed);
             expectedPreimage = isCompressed ? sharedRaw.slice() : sharedRaw.slice(1);
@@ -197,10 +197,9 @@ test('stealth PBT: independent ECDH oracle, sender/recipient symmetry, profile d
 
             // Algebraic stealth private-key inverse using INDEPENDENT oracleDigest (not SUT digest)
             const stealthScalar = (bytesToBigInt(spendPriv) + bytesToBigInt(oracleDigest)) % SCALAR_ORDER;
-            if (stealthScalar !== 0n) {
-              stealthPriv = bigIntToBytes32(stealthScalar);
-              assert.equal(addressFromPrivateKey(stealthPriv), recipient.address, `${tag}: private key inverse matches stealth address`);
-            }
+            assert.notEqual(stealthScalar, 0n, `${tag}: non-zero stealth scalar`);
+            stealthPriv = bigIntToBytes32(stealthScalar);
+            assert.equal(addressFromPrivateKey(stealthPriv), recipient.address, `${tag}: private key inverse matches stealth address`);
 
             // Unlinkability & wrong-key rejection
             assert.equal(bytesEqual(altEph.digest, oracleDigest), false, `${tag}: distinct ephemeral key changes digest`);
@@ -214,14 +213,14 @@ test('stealth PBT: independent ECDH oracle, sender/recipient symmetry, profile d
             expectedPreimage?.fill(0);
             oracleDigest?.fill(0);
             stealthPriv?.fill(0);
-            sender.preimage.fill(0);
-            sender.digest.fill(0);
-            recipient.preimage.fill(0);
-            recipient.digest.fill(0);
-            altEph.preimage.fill(0);
-            altEph.digest.fill(0);
-            wrongView.preimage.fill(0);
-            wrongView.digest.fill(0);
+            sender?.preimage.fill(0);
+            sender?.digest.fill(0);
+            recipient?.preimage.fill(0);
+            recipient?.digest.fill(0);
+            altEph?.preimage.fill(0);
+            altEph?.digest.fill(0);
+            wrongView?.preimage.fill(0);
+            wrongView?.digest.fill(0);
           }
         }
       } finally {
@@ -352,6 +351,16 @@ test('stealth PBT: decodeAnnouncement ABI roundtrip, strict zero-padding, author
     assert.equal(decoded.value.metadataHex, metaHex, `${tag}: metadataHex`);
     assert.equal(decoded.value.schemeId, 1, `${tag}: schemeId`);
 
+    // parseMetadataHex roundtrip + authority/frozen invariants
+    const meta = parseMetadataHex(metaHex);
+    assert.equal(meta.ok, true, `${tag}: parseMetadataHex ok`);
+    assert.equal(Object.isFrozen(meta.value), true, `${tag}: parseMetadataHex frozen`);
+    assert.equal(meta.value.diagnosticOnly, true, `${tag}: parseMetadataHex diagnosticOnly`);
+    assert.equal(meta.value.economicAuthority, false, `${tag}: parseMetadataHex economicAuthority`);
+    assert.equal(meta.value.metadataHex, metaHex, `${tag}: parseMetadataHex metadataHex`);
+    assert.equal(meta.value.viewTagHex, metaHex.slice(0, 2), `${tag}: parseMetadataHex viewTagHex`);
+    assert.equal(meta.value.opaqueSuffixHex, metaHex.slice(2), `${tag}: parseMetadataHex opaqueSuffixHex`);
+
     // Non-zero byte in ephemeral pubkey padding (first byte 129 AND last byte 159) -> INVALID_INPUT
     for (const padIdx of [129, 159]) {
       const dirtyPad = new Uint8Array(dataBytes);
@@ -449,5 +458,11 @@ test('stealth PBT: decodeAnnouncement ABI roundtrip, strict zero-padding, author
     });
     assert.equal(res.ok, false, `seed=${SEED} ${label}: fails`);
     assert.equal(res.error.code, 'INVALID_INPUT', `seed=${SEED} ${label}: INVALID_INPUT`);
+  }
+
+  for (const [label, badMeta] of [['empty', ''], ['257-bytes', 'aa'.repeat(257)], ['odd-len', 'abc'], ['uppercase', 'AA'], ['0x-prefixed', '0xaa']]) {
+    const res = parseMetadataHex(badMeta);
+    assert.equal(res.ok, false, `seed=${SEED} parseMetadataHex ${label}: fails`);
+    assert.equal(res.error.code, 'INVALID_INPUT', `seed=${SEED} parseMetadataHex ${label}: INVALID_INPUT`);
   }
 });

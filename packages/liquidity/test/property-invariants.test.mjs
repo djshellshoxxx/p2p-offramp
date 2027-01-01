@@ -222,6 +222,23 @@ test('liquidity PBT: createLiquidityReference stateful campaign conservation, so
     deploymentId: 'escrow-v1',
   };
 
+  const stats = {
+    depositOk: 0,
+    reserveOk: 0,
+    reserveOverdrawPos: 0,
+    consumeOk: 0,
+    cancelOk: 0,
+    expireOk: 0,
+    refundOk: 0,
+    releaseOk: 0,
+    shortRefundRefused: 0,
+    dupSettleRefused: 0,
+    withdrawOk: 0,
+    withdrawOver: 0,
+    withdrawZeroSafe: 0,
+    revertedOk: 0,
+  };
+
   for (let campaign = 0; campaign < 15; campaign++) {
     let active = true;
     let chainTime = 1_700_000_000n;
@@ -306,14 +323,14 @@ test('liquidity PBT: createLiquidityReference stateful campaign conservation, so
       const op = step === 0 ? 0 : randomInt(next, 10);
 
       if (op === 0) {
-        // Deposit
-        const amount = randomBigIntBits(next, 64) + 1n;
-        if (step % 7 === 0) {
+        // Deposit (step === 0 always funds the campaign cleanly)
+        const amount = randomBigIntBits(next, 64) + 2n;
+        if (step > 0 && step % 7 === 0) {
           // Unauthorized deposit actor
           const bad = ref.apply({ kind: 'deposit', actor: OTHER, amount: amount.toString(), received: amount.toString() });
           assert.equal(bad.ok, false, `${tag}: non-maker deposit refused`);
           assert.equal(bad.error.code, solvent ? 'UNAUTHORIZED' : 'INTEGRITY_FAILURE', `${tag}: non-maker deposit code`);
-        } else if (step % 11 === 0) {
+        } else if (step > 0 && step % 11 === 0) {
           // Fee-on-transfer / short receipt refused
           const bad = ref.apply({ kind: 'deposit', actor: MAKER, amount: amount.toString(), received: (amount - 1n).toString() });
           assert.equal(bad.ok, false, `${tag}: short receipt deposit refused`);
@@ -322,6 +339,7 @@ test('liquidity PBT: createLiquidityReference stateful campaign conservation, so
           const res = ref.apply({ kind: 'deposit', actor: MAKER, amount: amount.toString(), received: amount.toString() });
           if (solvent) {
             assert.equal(res.ok, true, `${tag}: deposit ok`);
+            stats.depositOk++;
             revision++;
             deposited += amount;
             available += amount;
@@ -341,8 +359,15 @@ test('liquidity PBT: createLiquidityReference stateful campaign conservation, so
         custody += amount;
         verifyView(res.value, `${tag} donation`);
       } else if (op === 2 || op === 3) {
-        // Reserve
-        const principal = available > 0n ? (randomBigIntBits(next, 64) % available) + 1n : 100n;
+        // Reserve (valid or positive-balance overdraw available + 1n)
+        const wantPosOverdraw = available > 0n && available < MAX_U256 && randomInt(next, 4) === 0;
+        const principal = wantPosOverdraw
+          ? available + 1n
+          : available > 1n
+            ? (randomBigIntBits(next, 64) % (available - 1n)) + 2n
+            : available === 1n
+              ? 1n
+              : 100n;
         const quote = makeQuote(principal, 10 + randomInt(next, 100));
         const obs = ref.observeQuote(quote);
         assert.equal(obs.ok, true, `${tag}: observeQuote ok`);
@@ -353,6 +378,7 @@ test('liquidity PBT: createLiquidityReference stateful campaign conservation, so
           assert.equal(res.error.code, 'INTEGRITY_FAILURE', `${tag}: insolvent reserve code`);
         } else if (principal <= available) {
           assert.equal(res.ok, true, `${tag}: reserve ok`);
+          stats.reserveOk++;
           revision++;
           available -= principal;
           reserved += principal;
@@ -363,6 +389,7 @@ test('liquidity PBT: createLiquidityReference stateful campaign conservation, so
           assert.equal(dup.ok, false, `${tag}: duplicate reserve refused`);
           assert.equal(dup.error.code, 'CONFLICT', `${tag}: duplicate reserve CONFLICT`);
         } else {
+          if (wantPosOverdraw) stats.reserveOverdrawPos++;
           assert.equal(res.ok, false, `${tag}: overdraw reserve refused`);
           assert.equal(res.error.code, 'CONFLICT', `${tag}: overdraw reserve CONFLICT`);
         }
@@ -389,6 +416,7 @@ test('liquidity PBT: createLiquidityReference stateful campaign conservation, so
             assert.equal(res.error.code, 'EXPIRED', `${tag}: expired consume EXPIRED`);
           } else {
             assert.equal(res.ok, true, `${tag}: consume ok`);
+            stats.consumeOk++;
             revision++;
             reserved -= principal;
             inEscrow += principal;
@@ -405,6 +433,7 @@ test('liquidity PBT: createLiquidityReference stateful campaign conservation, so
           const principal = BigInt(entry.quote.principal);
           const res = ref.apply({ kind: 'cancel', actor: MAKER, quoteId: entry.quote.quoteId });
           assert.equal(res.ok, true, `${tag}: cancel ok`);
+          stats.cancelOk++;
           revision++;
           reserved -= principal;
           available += principal;
@@ -420,6 +449,7 @@ test('liquidity PBT: createLiquidityReference stateful campaign conservation, so
           const res = ref.apply({ kind: 'expire', quoteId: entry.quote.quoteId });
           if (chainTime >= BigInt(entry.quote.expiresAtSeconds)) {
             assert.equal(res.ok, true, `${tag}: expire ok`);
+            stats.expireOk++;
             revision++;
             reserved -= principal;
             available += principal;
@@ -431,14 +461,21 @@ test('liquidity PBT: createLiquidityReference stateful campaign conservation, so
           }
         }
       } else if (op === 7) {
-        // Refund or release a consumed unsettled quote
+        // Refund or release a consumed unsettled quote (+ short refund & duplicate settlement refusals)
         const consumedEntries = [...quotes.values()].filter(e => e.state === 'consumed' && e.settlement === 'none');
         if (consumedEntries.length > 0) {
           const entry = consumedEntries[randomInt(next, consumedEntries.length - 1)];
           const principal = BigInt(entry.quote.principal);
           if (randomInt(next, 1) === 0) {
+            if (principal > 1n) {
+              const shortRef = ref.apply({ kind: 'refund', quoteId: entry.quote.quoteId, returned: (principal - 1n).toString() });
+              assert.equal(shortRef.ok, false, `${tag}: short refund refused`);
+              assert.equal(shortRef.error.code, 'INTEGRITY_FAILURE', `${tag}: short refund INTEGRITY_FAILURE`);
+              stats.shortRefundRefused++;
+            }
             const res = ref.apply({ kind: 'refund', quoteId: entry.quote.quoteId, returned: entry.quote.principal });
             assert.equal(res.ok, true, `${tag}: refund ok`);
+            stats.refundOk++;
             revision++;
             inEscrow -= principal;
             available += principal;
@@ -448,25 +485,41 @@ test('liquidity PBT: createLiquidityReference stateful campaign conservation, so
           } else {
             const res = ref.apply({ kind: 'release', quoteId: entry.quote.quoteId });
             assert.equal(res.ok, true, `${tag}: release ok`);
+            stats.releaseOk++;
             revision++;
             inEscrow -= principal;
             releasedToBuyers += principal;
             entry.settlement = 'released';
             verifyView(res.value, `${tag} release`);
           }
+          // Duplicate settlement refusal (both refund and release must fail CONFLICT)
+          const dupRefund = ref.apply({ kind: 'refund', quoteId: entry.quote.quoteId, returned: entry.quote.principal });
+          assert.equal(dupRefund.ok, false, `${tag}: duplicate refund refused`);
+          assert.equal(dupRefund.error.code, 'CONFLICT', `${tag}: duplicate refund CONFLICT`);
+          const dupRelease = ref.apply({ kind: 'release', quoteId: entry.quote.quoteId });
+          assert.equal(dupRelease.ok, false, `${tag}: duplicate release refused`);
+          assert.equal(dupRelease.error.code, 'CONFLICT', `${tag}: duplicate release CONFLICT`);
+          stats.dupSettleRefused++;
         }
       } else if (op === 8) {
-        // Withdraw within safeAvailableWithdrawal vs over safeAvailableWithdrawal
+        // Withdraw within safeAvailableWithdrawal, over safeAvailableWithdrawal, or when safe === 0n
         const free = custody > reserved ? custody - reserved : 0n;
         const safe = free < available ? free : available;
-        if (safe > 0n) {
+        if (safe === 0n) {
+          const zeroSafe = ref.apply({ kind: 'withdraw', actor: MAKER, amount: '1', outcome: 'applied' });
+          assert.equal(zeroSafe.ok, false, `${tag}: withdraw when safe=0 refused`);
+          assert.equal(zeroSafe.error.code, 'CONFLICT', `${tag}: withdraw when safe=0 CONFLICT`);
+          stats.withdrawZeroSafe++;
+        } else {
           const over = randomInt(next, 3) === 0;
           const amount = over ? safe + 1n : (randomBigIntBits(next, 64) % safe) + 1n;
           const res = ref.apply({ kind: 'withdraw', actor: MAKER, amount: amount.toString(), outcome: 'applied' });
           if (over) {
+            stats.withdrawOver++;
             assert.equal(res.ok, false, `${tag}: over-safe withdraw refused`);
             assert.equal(res.error.code, 'CONFLICT', `${tag}: over-safe withdraw CONFLICT`);
           } else {
+            stats.withdrawOk++;
             assert.equal(res.ok, true, `${tag}: safe withdraw ok`);
             revision++;
             available -= amount;
@@ -476,8 +529,10 @@ test('liquidity PBT: createLiquidityReference stateful campaign conservation, so
           }
         }
       } else if (op === 9) {
-        // Observe custody drop/recovery (exercises insolvent health + recovery via donation/observe-custody)
-        const nextCustody = randomInt(next, 1) === 0 ? (available + reserved) : (available + reserved > 0n ? available + reserved - 1n : 0n);
+        // Observe custody drop/recovery (exercises insolvent health + zero-safe withdraw + recovery)
+        const nextCustody = randomInt(next, 1) === 0
+          ? (available + reserved)
+          : (reserved > 0n ? reserved : 0n);
         const res = ref.apply({ kind: 'observe-custody', balance: nextCustody.toString() });
         assert.equal(res.ok, true, `${tag}: observe-custody ok`);
         revision++;
@@ -489,25 +544,36 @@ test('liquidity PBT: createLiquidityReference stateful campaign conservation, so
           const res = ref.apply({ kind: 'withdraw', actor: MAKER, amount: '1', outcome: 'reverted' });
           assert.equal(res.ok, false, `${tag}: reverted withdraw fails`);
           assert.equal(res.error.code, 'UNAVAILABLE', `${tag}: reverted withdraw UNAVAILABLE`);
+          stats.revertedOk++;
         }
       }
 
       verifyView(ref.view(), `${tag} post`);
     }
 
-    // Ambiguous outcome / reorg locks further mutation until reconciliation, then close() locks permanently
+    // Ambiguous outcome / reorg records pendingSimulationAction & increments revision, then locks further mutation
     const reorg = ref.apply({ kind: 'reorg' });
     assert.equal(reorg.ok, false, `seed=${SEED} campaign=${campaign}: reorg returns BROADCAST_UNKNOWN`);
     assert.equal(reorg.error.code, 'BROADCAST_UNKNOWN', `seed=${SEED} campaign=${campaign}: reorg code`);
-    assert.equal(ref.view().health, 'reconciliation-required', `seed=${SEED} campaign=${campaign}: reconciliation-required`);
+    const reorgView = ref.view();
+    assert.equal(reorgView.health, 'reconciliation-required', `seed=${SEED} campaign=${campaign}: reconciliation-required`);
+    assert.equal(reorgView.pendingSimulationAction, 'reorg', `seed=${SEED} campaign=${campaign}: pendingSimulationAction === reorg`);
+    assert.equal(reorgView.revision, revision + 1, `seed=${SEED} campaign=${campaign}: reorg increments revision`);
+
     const blocked = ref.apply({ kind: 'donation', amount: '1' });
     assert.equal(blocked.ok, false, `seed=${SEED} campaign=${campaign}: blocked during reconciliation`);
     assert.equal(blocked.error.code, 'BROADCAST_UNKNOWN', `seed=${SEED} campaign=${campaign}: blocked BROADCAST_UNKNOWN`);
+    assert.equal(ref.view().revision, revision + 1, `seed=${SEED} campaign=${campaign}: blocked leaves revision unchanged`);
 
     ref.close();
     assert.equal(ref.view().health, 'closed', `seed=${SEED} campaign=${campaign}: closed health`);
     const afterClose = ref.apply({ kind: 'donation', amount: '1' });
     assert.equal(afterClose.ok, false, `seed=${SEED} campaign=${campaign}: after close refused`);
     assert.equal(afterClose.error.code, 'LOCKED', `seed=${SEED} campaign=${campaign}: after close LOCKED`);
+  }
+
+  // Non-vacuity coverage assertions across all 15 stateful campaigns
+  for (const [metric, count] of Object.entries(stats)) {
+    assert.ok(count > 0, `seed=${SEED}: non-vacuous stateful transition ${metric}=${count} must be > 0`);
   }
 });

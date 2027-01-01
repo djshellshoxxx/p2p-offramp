@@ -151,7 +151,11 @@ test('meetup PBT: regionFor -> validateDiscoveryRegion roundtrip, full ±85° do
       assert.equal(res.ok, true, `${tag}: regionFor ok`);
       const r = res.value;
       assert.equal(r.cells.length, 9, `${tag}: dateline region has 9 cells`);
-      const boxes = r.cells.map(c => decodeGeohash(c).value);
+      const boxes = r.cells.map(c => {
+        const dec = decodeGeohash(c);
+        assert.equal(dec.ok, true, `${tag}: decodeGeohash(${c}) ok`);
+        return dec.value;
+      });
       assert.ok(boxes.some(b => b.west < -170), `${tag}: has western-hemisphere cells`);
       assert.ok(boxes.some(b => b.east > 170), `${tag}: has eastern-hemisphere cells`);
       const validated = validateDiscoveryRegion(r, nowMs);

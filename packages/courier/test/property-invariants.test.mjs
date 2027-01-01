@@ -232,7 +232,7 @@ test('courier PBT: StakeModel full 78-digit BigInt conservation, duplicates, 64/
     let shadowWithdrawable = initWithdrawable;
     const active = new Map();
     const releasedIds = [];
-    const seenIds = new Set();
+    let doubleReleaseHits = 0;
 
     const assertState = (tag, returnedView = null) => {
       const inspected = model.inspect();
@@ -311,11 +311,10 @@ test('courier PBT: StakeModel full 78-digit BigInt conservation, duplicates, 64/
           shadowWithdrawable -= amount;
           shadowReserved += amount;
           active.set(id, { amount, resolveBy });
-          seenIds.add(id);
           assertState(`${tag} reserve`, res.value);
         }
       } else if (op === 2 && active.size > 0) {
-        // Exact deadline boundary: resolveBy - 1 fails EXPIRED, then exact resolveBy succeeds
+        // Exact deadline boundary: resolveBy - 1 fails EXPIRED, exact resolveBy succeeds, immediate duplicate release fails CONFLICT
         const ids = [...active.keys()];
         const id = ids[randomInt(next, ids.length - 1)];
         const entry = active.get(id);
@@ -332,6 +331,13 @@ test('courier PBT: StakeModel full 78-digit BigInt conservation, duplicates, 64/
         active.delete(id);
         releasedIds.push(id);
         assertState(`${tag} release`, atBoundary.value);
+
+        const doubleRelease = model.release(expectedRevision, id, entry.resolveBy);
+        assert.equal(doubleRelease.ok, false, `${tag}: double release refused`);
+        assert.equal(doubleRelease.code, 'CONFLICT', `${tag}: double release CONFLICT`);
+        assert.equal(doubleRelease.retryable, false, `${tag}: double release retryable false`);
+        doubleReleaseHits++;
+        assertState(`${tag} post-double-release`);
       } else if (op === 3) {
         // beginUnbond
         const wantOverdraw = shadowWithdrawable === 0n || randomInt(next, 3) === 0;
@@ -373,6 +379,9 @@ test('courier PBT: StakeModel full 78-digit BigInt conservation, duplicates, 64/
       }
 
       assertState(`${tag} post`);
+    }
+    if (releasedIds.length > 0) {
+      assert.ok(doubleReleaseHits > 0, `${initTag}: exercised double-release refusal`);
     }
   }
 
