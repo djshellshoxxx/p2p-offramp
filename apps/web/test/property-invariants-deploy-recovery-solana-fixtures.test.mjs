@@ -21,7 +21,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { accessSync, constants as fsConstants, readFileSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, readFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
@@ -253,7 +253,7 @@ test('PBT: sepolia/deploy.mjs attempt-guard persistence, broadcast uncertainty, 
       runForge: async (bin, args, opts) => {
         // Attempt guard MUST ALREADY be persisted on disk BEFORE Forge broadcasts!
         guardObservedBeforeForge = JSON.parse(await readFile(join(okOutDir, PENDING_FILE), 'utf8'));
-        forgeInvocation = { bin, args, env: opts.env };
+        forgeInvocation = { bin, args, cwd: opts.cwd, env: opts.env };
         await writeTree(okBroadcastDir, {
           'DeployBasicEscrow.s.sol/11155111/run-latest.json': JSON.stringify({
             transactions: [
@@ -279,6 +279,7 @@ test('PBT: sepolia/deploy.mjs attempt-guard persistence, broadcast uncertainty, 
     assert.equal(guardObservedBeforeForge.address, null, `${tag}: pre-broadcast attempt guard address is null`);
     assert.equal(guardObservedBeforeForge.deploymentId, 'escrow-sepolia-v9', `${tag}: attempt guard names deploymentId`);
     assert.match(guardObservedBeforeForge.at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/, `${tag}: attempt guard records ISO-8601 at timestamp`);
+    assert.equal(resolve(forgeInvocation.cwd), resolve(ROOT, 'contracts/evm'), `${tag}: runForge executes in contracts/evm directory (kills N1.01)`);
     assert.equal(forgeInvocation.env.FOUNDRY_OFFLINE, 'true', `${tag}: runForge runs with FOUNDRY_OFFLINE=true`);
     assert.equal(forgeInvocation.env.FOUNDRY_BROADCAST, okBroadcastDir, `${tag}: runForge receives isolated FOUNDRY_BROADCAST dir`);
     assert.equal(forgeInvocation.env.SEPOLIA_DEPLOYER_PRIVATE_KEY, '0x' + privKeyHex, `${tag}: runForge receives 0x-normalized deployer key`);
@@ -355,6 +356,7 @@ test('PBT: sepolia/deploy.mjs attempt-guard persistence, broadcast uncertainty, 
         { transactionType: 'CREATE', contractName: 'BasicEscrow', hash: '0x' + 'bb'.repeat(32), transaction: { from: deployer, nonce: '0x5' } },
       ], false],
       ['bad-hash-format', [{ transactionType: 'CREATE', contractName: 'BasicEscrow', hash: '0x1234', transaction: { from: deployer, nonce: '0x5' } }], false],
+      ['uppercase-hash', [{ transactionType: 'CREATE', contractName: 'BasicEscrow', hash: '0x' + txHash.slice(2).toUpperCase(), transaction: { from: deployer, nonce: '0x5' } }], false],
       ['wrong-sender', [{ transactionType: 'CREATE', contractName: 'BasicEscrow', hash: txHash, transaction: { from: '0x' + '99'.repeat(20), nonce: '0x5' } }], false],
       ['wrong-nonce', [{ transactionType: 'CREATE', contractName: 'BasicEscrow', hash: txHash, transaction: { from: deployer, nonce: '0x6' } }], false],
       ['unparseable-nonce', [{ transactionType: 'CREATE', contractName: 'BasicEscrow', hash: txHash, transaction: { from: deployer, nonce: 'not-a-num' } }], false],
@@ -807,11 +809,10 @@ test('PBT: recovery/build-evm.mjs rollback floor, KEY_UNPINNED fail-closed, Vite
       assert.equal(entry.sha256, sha256Hex(diskBytes), `${tag} file=${entry.path}: checksum sha256 exact`);
     }
 
-    // Proof liveness cancellation at BOTH pre-mkdir (L60 -> M2.12) AND post-copy (L65 -> M2.13 + L68 cleanup)!
-    for (const [label, remainingBeforeFail] of [
-      ['pre-mkdir-cancel', 8],
-      ['post-copy-cancel', 4],
-    ]) {
+    // Proof liveness cancellation at BOTH pre-mkdir (L60 -> M2.12) AND post-copy (L65 -> M2.13 + L68 cleanup), non-circular!
+    {
+      // (a) Pre-mkdir (L60): target ALREADY-EXISTING outDir ('recovery-pkg'); L34 uses 4 isCurrent calls and L40 uses 8 (12 total),
+      // so call 13 flips false at L60 -> CANCELLED BEFORE mkdir(outDir). If L60 is deleted, mkdir hits EEXIST -> UNAVAILABLE (kills M2.12)!
       let count = 0;
       let limit = Number.MAX_SAFE_INTEGER;
       const { fx: cFx, opts: cOpts } = makeSignedFixture(abiBytes, () => {
@@ -819,9 +820,31 @@ test('PBT: recovery/build-evm.mjs rollback floor, KEY_UNPINNED fail-closed, Vite
         return count <= limit;
       });
       const cVerified = await verifyRelease(cFx.bytes, cFx.envelope, [cFx.key], 0, cOpts);
-      assert.equal(cVerified.ok, true, `${tag} cancel=${label}: proof verified before cancellation`);
-      limit = count + buildCurrentCalls - remainingBeforeFail;
-      const cancelOutDir = join(base, `cancel-${label}`);
+      assert.equal(cVerified.ok, true, `${tag} cancel=pre-mkdir: proof verified before cancellation`);
+      limit = count + 12;
+      await assert.rejects(
+        () => buildEvmRecoveryPackage({
+          verifiedRelease: cVerified.value,
+          registryPath: cFx.registryPath,
+          registryBytes: cFx.registryBytes,
+          abiPath,
+          abiBytes,
+          networkId: 'local-evm',
+          deploymentId: 'escrow-fixture',
+          outDir,
+        }),
+        err => err.code === 'CANCELLED',
+        `${tag} cancel=pre-mkdir: proof expiry at L60 cancels with CANCELLED before mkdir(existing outDir)`,
+      );
+      assert.equal((await readdir(outDir)).length, 6, `${tag} cancel=pre-mkdir: existing recovery-pkg files remain untouched`);
+    }
+    {
+      // (b) Post-copy (L65): isCurrent stays true through L34, L40, and L60 and flips false ONLY once mkdir+cp creates cancelOutDir,
+      // forcing L65 to throw CANCELLED and L68 to remove cancelOutDir (kills M2.13 and L68 cleanup)!
+      const cancelOutDir = join(base, 'cancel-post-copy');
+      const { fx: cFx, opts: cOpts } = makeSignedFixture(abiBytes, () => !existsSync(cancelOutDir));
+      const cVerified = await verifyRelease(cFx.bytes, cFx.envelope, [cFx.key], 0, cOpts);
+      assert.equal(cVerified.ok, true, `${tag} cancel=post-copy: proof verified before cancellation`);
       await assert.rejects(
         () => buildEvmRecoveryPackage({
           verifiedRelease: cVerified.value,
@@ -834,12 +857,12 @@ test('PBT: recovery/build-evm.mjs rollback floor, KEY_UNPINNED fail-closed, Vite
           outDir: cancelOutDir,
         }),
         err => err.code === 'CANCELLED',
-        `${tag} cancel=${label}: proof expiry cancels build with CANCELLED`,
+        `${tag} cancel=post-copy: proof expiry after mkdir+cp cancels at L65 with CANCELLED`,
       );
       await assert.rejects(
         () => stat(cancelOutDir),
         err => err?.code === 'ENOENT',
-        `${tag} cancel=${label}: cancelled build leaves no outDir on disk`,
+        `${tag} cancel=post-copy: L68 cleanup removes partial cancelOutDir on disk`,
       );
     }
 
@@ -1273,11 +1296,15 @@ test('PBT: contracts/solana/localnet/client-vault.mjs encrypted v1->v2 migration
           },
         ],
       };
-      const v1Record = { id: mockRecordId, schemaVersion: fault === 0 ? 2 : 1, payload: b64Json({ revision: 3 }) };
+      const badLocator = fault === '5-locator' ? 'wrong-locator' : mockRecordId;
+      const v1Record = { id: badLocator, schemaVersion: fault === 0 ? 2 : 1, payload: b64Json({ revision: 3 }) };
       const v2Record = {
-        id: mockRecordId,
+        id: badLocator,
         schemaVersion: fault === 5 ? 1 : 2,
-        payload: b64Json({ format: SOLANA_VAULT_JOURNAL_FORMAT_V2, revision: afterRev }),
+        payload: b64Json({
+          format: fault === '5-format' ? 'p2p-offramp/solana/vault-journal/wrong' : SOLANA_VAULT_JOURNAL_FORMAT_V2,
+          revision: afterRev,
+        }),
       };
       const nativeAgg = { version: 2, revision: afterRev, entries: afterState.entries };
       const reopenedAgg = fault === 6 ? { version: 2, revision: 0, entries: [] } : nativeAgg;
@@ -1317,6 +1344,14 @@ test('PBT: contracts/solana/localnet/client-vault.mjs encrypted v1->v2 migration
         if (j !== fault && !(fault === 2 && j === 5)) {
           assert.equal(observed[j], true, `${tag} migFault=${fault} other=${j}: non-targeted predicate stays true`);
         }
+      }
+    }
+    for (const subFault of ['5-locator', '5-format']) {
+      const observed = await runMigrateFault(subFault);
+      assert.equal(observed.length, 9, `${tag} migFault=${subFault}: runs all 9 checks`);
+      assert.equal(observed[5], false, `${tag} migFault=${subFault}: trips exact predicate #5 (kills N5.02/N5.03)`);
+      for (let j = 0; j < 9; j++) {
+        if (j !== 5) assert.equal(observed[j], true, `${tag} migFault=${subFault} other=${j}: non-targeted predicate stays true`);
       }
     }
 
@@ -1587,6 +1622,12 @@ test('PBT: contracts/solana/localnet/reader-check.mjs termsOf, genesis translati
     assert.equal(observed.snapshot.escrow.state, 'funded', `${tag}: observe returns funded snapshot`);
     assert.equal(observed.observation.state, 'funded', `${tag}: observe returns validated funded observation`);
     assert.equal(observed.payout.snapshot.escrow.paidOut, false, `${tag}: observe returns payout.snapshot.escrow.paidOut=false`);
+    assert.equal(
+      observed.snapshot.observation.requestSequence < observed.observation.requestSequence &&
+        observed.observation.requestSequence < observed.payout.snapshot.observation.requestSequence,
+      true,
+      `${tag}: observe assigns strictly increasing requestSequence across read, readValidated, and readPayout (kills N6.02)`,
+    );
 
     // Unexpected validator genesis throws immediately (wrapped as UNAVAILABLE by reader, retried up to RETRIES=10 -> 9 sleeps)!
     sleeps.length = 0;
@@ -1957,9 +1998,10 @@ test('PBT: localnet-manual-risk, localnet-send-evidence & solana-localnet-manual
     `${tag}: browser risk acknowledgement follows exact ordered UI interaction sequence`,
   );
 
-  // Refusal cases: wrong checkbox count, pre-checked box, pre-enabled button!
+  // Refusal cases: wrong checkbox count (both too few and too many -> kills N9.04), pre-checked box, pre-enabled button!
   for (const [label, opts] of [
     ['wrong-checkbox-count', { checkboxCount: 2 }],
+    ['too-many-checkboxes', { checkboxCount: 4 }],
     ['pre-checked-box', { preCheckedIndex: 1 }],
     ['pre-enabled-button', { preEnabledAt: 0 }],
   ]) {
@@ -2243,6 +2285,30 @@ test('PBT: solana-localnet-payout-diagnostics failure-only sanitization, DOM rea
     assert.deepEqual(logs[0].ui.conditions, ['rent-shortfall', 'unrecognized'], `${tag}: readUi filters only 'Payout condition:' <p> nodes past decoy (kills M10.06)`);
     assert.equal(JSON.stringify(logs[0]).includes('SECRET_SIG_IN_CODE_NODE'), false, `${tag}: <code> element content never leaked`);
     assert.deepEqual(logs[0].journal, { status: 'unavailable' }, `${tag}: throwing vault yields status=unavailable`);
+
+    // Real DOM readUi >32 <li> truncation flag check (kills N10.04: readUi slices to 32 before sanitizeUi)!
+    const manyLis = Array.from({ length: 33 }, () => ({ childNodes: [{ nodeType: 3, textContent: 'release: cancelled' }] }));
+    const bigCard = {
+      getAttribute: k => ({ 'data-trade-id': tradeId, 'data-chain-state': 'released', 'data-paid-out': 'false' }[k] ?? null),
+      querySelectorAll: sel => (sel === 'ul > li' ? manyLis : []),
+    };
+    globalThis.document = {
+      querySelector: sel => (sel === 'main' ? main : null),
+      querySelectorAll: sel => (sel === '[data-trade-id]' ? [bigCard] : []),
+    };
+    logs.length = 0;
+    await assert.rejects(
+      () => withSolanaPayoutDiagnostics(
+        { fixture: domFixture, tradeId, scenario: 'initial-release', precedingAction: 'release' },
+        async () => { throw origErr; },
+        { log: rec => logs.push(rec) },
+      ),
+      err => err === origErr,
+      `${tag}: 33-li DOM readUi still rethrows original error`,
+    );
+    assert.equal(logs[0].ui.intentCount, 33, `${tag}: real DOM readUi reports exact intentCount=33`);
+    assert.equal(logs[0].ui.intents.length, 32, `${tag}: real DOM readUi slices intents to 32`);
+    assert.equal(logs[0].ui.intentsTruncated, true, `${tag}: real DOM readUi flags intentsTruncated=true for >32 <li> nodes (kills N10.04)`);
 
     // Absent DOM main & card: phase/chainState/busy/paidOut stay null (kills M10.01)!
     globalThis.document = { querySelector: () => null, querySelectorAll: () => [] };
