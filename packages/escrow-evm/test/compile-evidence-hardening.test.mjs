@@ -349,15 +349,21 @@ test('evidence: import inertness under eval/print and query/fragment preload URL
   assert.equal(evalRes.status, 0, evalRes.stderr);
   assert.equal(evalRes.stdout, '');
 
-  // 2) Preload via --import with query string or fragment MUST NOT trigger CLI main execution.
+  // 2) Preload via --import with query string or fragment against EVIDENCE_FILE (no -e, real argv[1]):
+  // ONLY `source.search || source.hash` keeps the preloaded copy inert while main runs once.
   for (const suffix of ['?preload=1', '#frag']) {
     const preloadRes = spawnSync(
       process.execPath,
-      ['--import', `${fileUrl}${suffix}`, '--input-type=module', '-e', ''],
+      ['--import', `${fileUrl}${suffix}`, EVIDENCE_FILE],
       { encoding: 'utf8' },
     );
-    assert.equal(preloadRes.status, 0, `${suffix}: ${preloadRes.stderr}`);
-    assert.equal(preloadRes.stdout, '', `${suffix} must not print evidence JSON`);
+    assert.equal(preloadRes.stderr.includes(suffix), false, `${suffix} preload must not execute main: ${preloadRes.stderr}`);
+    if (preloadRes.status === 0) {
+      // If packages/escrow-evm/node_modules is installed locally, main emits exactly ONE valid JSON object (not two).
+      assert.doesNotThrow(() => JSON.parse(preloadRes.stdout), `${suffix} preload must not emit duplicate JSON`);
+    } else {
+      assert.equal(preloadRes.stdout, '', `${suffix} must not print evidence JSON`);
+    }
   }
 });
 

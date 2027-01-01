@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileContracts, compileEscrow, compilerSettings } from '../../scripts/compile.mjs';
 import { collectEscrowEvidence } from '../../scripts/evidence.mjs';
 
@@ -32,6 +32,13 @@ test('escrow-evm integration: live compileContracts, compileEscrow, collectEscro
   const collected = collectEscrowEvidence();
   const cliOut = JSON.parse(execFileSync(process.execPath, [evidenceScript], { encoding: 'utf8', timeout: 60_000 }));
   assert.deepEqual(cliOut, collected);
+  const preloadedOut = JSON.parse(
+    execFileSync(process.execPath, ['--import', `${pathToFileURL(evidenceScript).href}?preload=1`, evidenceScript], {
+      encoding: 'utf8',
+      timeout: 60_000,
+    }),
+  );
+  assert.deepEqual(preloadedOut, collected, 'query-preloaded module must not emit a duplicate JSON document');
   assert.equal(cliOut.localOnly, true);
   assert.equal(cliOut.releaseEnabled, false);
   assert.equal(cliOut.runtimeTemplateIsDeployedIdentity, false);
