@@ -433,14 +433,14 @@ function createHookHost(code, bundleName, extraEnv = {}) {
           const visitedRefs = new Set();
           env.__hooks = hooks;
           tree = renderNode({ $$el: true, type: rootComp, props, key: null }, 'root', visited, visitedRefs);
+          for (const [key, inst] of [...compInstances.entries()]) {
+            if (!visited.has(key)) unmountComp(inst);
+          }
           for (const [refPath, refObj] of [...mountedRefs.entries()]) {
             if (!visitedRefs.has(refPath)) {
               refObj.current = null;
               mountedRefs.delete(refPath);
             }
-          }
-          for (const [key, inst] of [...compInstances.entries()]) {
-            if (!visited.has(key)) unmountComp(inst);
           }
           // Phase 1: synchronous useLayoutEffect queue (flush synchronous setState re-renders before any passive useEffect!)
           for (const inst of [...compInstances.values()]) {
@@ -819,6 +819,7 @@ test('PBT: Pages.tsx live pageTitle getters, UnavailablePage, Settings prop forw
     let updateCancelCalls = 0;
     let endpointSubCalls = 0;
     let endpointUnsubCalls = 0;
+    let endpointReadCalls = 0;
     const settingsServices = makeTemplateMockServices(host, {
       getSnapshot: () => host.vmValue({ state: 'unlocked' }),
       current: host.vmValue({ state: 'unlocked' }),
@@ -829,8 +830,24 @@ test('PBT: Pages.tsx live pageTitle getters, UnavailablePage, Settings prop forw
       services: settingsServices,
       scope: 3,
       port: {
+        generation: 3,
         subscribeInvalidation: () => { endpointSubCalls++; return () => { endpointUnsubCalls++; }; },
-        inspect: () => host.vmValue({ generation: 1, observedAtMs: 0, endpoints: [] }),
+        read: () => {
+          endpointReadCalls++;
+          const now = Math.floor(performance.now());
+          return host.vmValue({
+            version: 1,
+            generation: 3,
+            observedAt: now,
+            expiresAt: now + 20_000,
+            endpoints: [{
+              channel: 'relay',
+              id: 'relay-1',
+              configuredUrl: 'wss://relay.example.invalid/ws',
+              connectionUrl: null,
+            }],
+          });
+        },
       },
     };
     const settingsDiagnostics = {
@@ -860,6 +877,11 @@ test('PBT: Pages.tsx live pageTitle getters, UnavailablePage, Settings prop forw
     showEndpointsBtn.props.onClick();
     instSet.flush();
     assert.ok(endpointSubCalls >= 1, `${tag}: expanding EndpointDisclosure subscribes to forwarded endpoints.port`);
+    assert.ok(endpointReadCalls >= 1, `${tag}: expanding EndpointDisclosure reads PrivacyEndpointPort snapshot`);
+    assert.ok(
+      findNodes(instSet.tree, n => n.type === 'code' || n.type === 'bdi').map(textOf).some(txt => txt === 'wss://relay.example.invalid'),
+      `${tag}: PrivacyEndpointPort observed origin renders in EndpointDisclosure`,
+    );
     assert.ok(diagCollectCalls >= 1, `${tag}: Settings forwards diagnostics to DiagnosticsPanel (collectDiagnostics ran on mount)`);
     assert.equal(textOf(instSet.tree).includes(diagText.unconfigured), false, `${tag}: configured diagnostics omits unconfigured warning`);
     const clearDiagBtn = findNodes(instSet.tree, n => n.type === 'button' && textOf(n) === diagText.clear)[0];
@@ -1111,6 +1133,8 @@ test('PBT: App.tsx routing, focus/title/lang/online/listener cleanup, command co
     let lockCalls = 0;
     let nextRestorePid = 'AABBCCDDEEFF00112233445566778899';
     let templateLoadCalls = 0;
+    let pendingTemplates = null;
+    let lastTemplatesSignal = null;
     const services = makeTemplateMockServices(host, {
       subscribe: fn => {
         svcSubs.add(fn);
@@ -1128,7 +1152,12 @@ test('PBT: App.tsx routing, focus/title/lang/online/listener cleanup, command co
       status() { statusCalls++; return pendingStatus.promise; },
       lock() { lockCalls++; return pendingLock.promise; },
       restore: () => Promise.resolve(host.vmValue({ ok: true, value: { newProfileId: nextRestorePid, records: 1 } })),
-      loadTradeTemplates: () => { templateLoadCalls++; return Promise.resolve(host.vmValue({ ok: true, value: { templates: [], repeatDefaultSlot: null } })); },
+      loadTradeTemplates: signal => {
+        templateLoadCalls++;
+        lastTemplatesSignal = signal ?? null;
+        if (pendingTemplates) return pendingTemplates.promise;
+        return Promise.resolve(host.vmValue({ ok: true, value: { templates: [], repeatDefaultSlot: null } }));
+      },
     });
 
     let forgetSavedCalls = 0;
@@ -1329,37 +1358,58 @@ test('PBT: App.tsx routing, focus/title/lang/online/listener cleanup, command co
     loadTemplatesBtn().props.onClick();
     await inst.waitFor(tree => templateLoadCalls >= 1 && loadTemplatesBtn(tree)?.props.disabled === false, 'drafts loadTemplates settled');
 
-    // Mutate draft field, then notify ONLY App's useSyncExternalStore listeners (not drafts's own port.subscribe listener!)
-    // so BOTH App.tsx:68 (useLayoutEffect forgetSaved) AND App.tsx:69 (useLayoutEffect drafts?.syncSelection) are independently proven before any passive effect!
+    // Mutate draft field & start a deferred loadTradeTemplates(signal), then navigate to #/home so TradeDraftPanel unmounts
+    // (preventing TradeDraftPanel's own drafts.getSnapshot() render call from syncing). Notifying ONLY App's useSyncExternalStore
+    // listeners then proves BOTH App.tsx:68 (useLayoutEffect forgetSaved) AND App.tsx:69 (useLayoutEffect drafts?.syncSelection)
+    // execute on the first layout pass before passive effects (killing deletion AND useLayoutEffect -> useEffect mutations)!
     const amountInput = findNodes(inst.tree, n => n.type === 'input' && n.props.id === 'draft-amountBaseUnits')[0];
     assert.ok(amountInput, `${tag}: TradeDraftPanel amountBaseUnits input mounted`);
     amountInput.props.onChange({ currentTarget: { value: '99999' } });
     inst.flush();
     assert.equal(findNodes(inst.tree, n => n.type === 'input' && n.props.id === 'draft-amountBaseUnits')[0].props.value, '99999', `${tag}: draft amountBaseUnits mutated before scope change`);
 
-    const forgetsBefore = forgetSavedCalls;
-    let layoutPass = 0;
-    let forgetSeenOnFirstLayoutPass = false;
-    let draftResetSeenBeforePassive = false;
-    layoutCheckCallback = () => {
-      layoutPass++;
-      if (layoutPass === 1) {
-        forgetSeenOnFirstLayoutPass = forgetSavedCalls === forgetsBefore + 1;
-      }
-      const curVal = findNodes(inst.tree, n => n.type === 'input' && n.props.id === 'draft-amountBaseUnits')[0]?.props.value;
-      if (curVal === '') draftResetSeenBeforePassive = true;
-    };
-    scopeVal = 2;
-    emitAppOnlySvc();
-    inst.flush();
-    layoutCheckCallback = null;
-    assert.equal(forgetSavedCalls, forgetsBefore + 1, `${tag}: scope change invokes trade.forgetSaved()`);
-    assert.equal(forgetSeenOnFirstLayoutPass, true, `${tag}: trade.forgetSaved() runs inside first useLayoutEffect pass before passive effects (App.tsx:68)`);
-    assert.equal(draftResetSeenBeforePassive, true, `${tag}: drafts.syncSelection() runs inside useLayoutEffect before passive effects (App.tsx:69)`);
+    pendingTemplates = host.vmDeferred();
+    lastTemplatesSignal = null;
+    try {
+      loadTemplatesBtn().props.onClick();
+      inst.flush();
+      const loadSignal = lastTemplatesSignal;
+      assert.ok(loadSignal && loadSignal.aborted === false, `${tag}: in-flight loadTradeTemplates holds active AbortSignal`);
+      navTo('#/home');
+      assert.equal(findNodes(inst.tree, n => n.type === 'section' && n.props['aria-labelledby'] === 'draft-title').length, 0, `${tag}: TradeDraftPanel unmounted on #/home`);
+      assert.equal(loadSignal.aborted, false, `${tag}: leaving #/offers without scope change keeps loadSignal live`);
+
+      const forgetsBefore = forgetSavedCalls;
+      let layoutPass = 0;
+      let forgetSeenOnFirstLayoutPass = false;
+      let draftSignalAbortedOnFirstLayout = false;
+      layoutCheckCallback = () => {
+        layoutPass++;
+        if (layoutPass === 1) {
+          forgetSeenOnFirstLayoutPass = forgetSavedCalls === forgetsBefore + 1;
+          draftSignalAbortedOnFirstLayout = loadSignal.aborted === true;
+        }
+      };
+      scopeVal = 2;
+      emitAppOnlySvc();
+      inst.flush();
+      layoutCheckCallback = null;
+      assert.equal(forgetSavedCalls, forgetsBefore + 1, `${tag}: scope change invokes trade.forgetSaved()`);
+      assert.equal(forgetSeenOnFirstLayoutPass, true, `${tag}: trade.forgetSaved() runs inside first useLayoutEffect pass before passive effects (App.tsx:68)`);
+      assert.equal(draftSignalAbortedOnFirstLayout, true, `${tag}: drafts.syncSelection() aborts in-flight template load inside first useLayoutEffect pass while TradeDraftPanel is unmounted (App.tsx:69)`);
+      assert.equal(loadSignal.aborted, true, `${tag}: loadTradeTemplates AbortSignal remains aborted after flush`);
+      pendingTemplates.resolve(host.vmValue({ ok: true, value: { templates: [], repeatDefaultSlot: null } }));
+      await pendingTemplates.promise;
+      await flushMacrotask();
+    } finally {
+      pendingTemplates.resolve(host.vmValue({ ok: true, value: { templates: [], repeatDefaultSlot: null } }));
+      pendingTemplates = null;
+    }
+    navTo('#/offers');
     assert.equal(
       findNodes(inst.tree, n => n.type === 'input' && n.props.id === 'draft-amountBaseUnits')[0].props.value,
       '',
-      `${tag}: App.tsx:69 drafts.syncSelection() resets private draft fields even without drafts port.subscribe firing`,
+      `${tag}: returning to #/offers confirms App.tsx:69 drafts.syncSelection() cleared prior private draft amount`,
     );
 
     // (f) Trade route (#/trade/<localId>, App.tsx:143) renders TradePage with exact reviewed orderId!
