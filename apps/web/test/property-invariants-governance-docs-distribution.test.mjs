@@ -678,7 +678,7 @@ test('PBT: governance evidence.mjs ownership, path/rowTarget guards, parseManife
     ['missing-key', JSON.stringify({ format: MANIFEST_FORMAT, scope: 'test', files: sixRows }), 'INVALID_MANIFEST'],
     ['extra-key', JSON.stringify({ ...validObj, extra: 1 }), 'INVALID_MANIFEST'],
     ['wrong-format', JSON.stringify({ ...validObj, format: 'other/v1' }), 'INVALID_MANIFEST'],
-    ['non-array-files', JSON.stringify({ ...validObj, files: 'not-an-array' }), 'INVALID_MANIFEST'],
+    ['non-array-files', JSON.stringify({ ...validObj, files: {} }), 'INVALID_MANIFEST'],
     ['bad-commit', JSON.stringify({ ...validObj, sourceCommit: 'A'.repeat(40) }), 'INVALID_MANIFEST'],
     ['five-rows', JSON.stringify({ ...validObj, files: sixRows.slice(0, 5) }), 'INVALID_MANIFEST'],
     ['sixty-five-rows', JSON.stringify({ ...validObj, files: [...sixtyFourRows, { path: 'docs/execution/r-65.txt', sha256: randHex(rng, 32) }] }), 'INVALID_MANIFEST'],
@@ -1217,19 +1217,25 @@ test('PBT: distribution manifest allowlists, validateManifest strict invariants,
     }
     m.source.inputs.sort((a, b) => distCompare(a.path, b.path));
   });
-  mutateAndCheck('bad-input-row-sha256', m => { m.source.inputs[0].sha256 = 'not-a-hash'; });
+  const publicSrcSet = new Set(PUBLIC_COPIES.map(([s]) => s));
+  const nonPublicInput = m => m.source.inputs.find(r => r.path === 'package.json');
+  assert.equal(publicSrcSet.has('package.json'), false, `${tag}: package.json is not a PUBLIC_COPIES source`);
+
+  mutateAndCheck('bad-input-row-sha256', m => { nonPublicInput(m).sha256 = 'not-a-hash'; });
   mutateAndCheck('unsorted-inputs', m => { [m.source.inputs[0], m.source.inputs[1]] = [m.source.inputs[1], m.source.inputs[0]]; });
   mutateAndCheck('case-insensitive-dup-input', m => {
     const extra = { path: 'apps/web/src/Main.tsx', bytes: 10, sha256: randHex(rng, 32) };
     const extra2 = { path: 'apps/web/src/main.tsx', bytes: 10, sha256: randHex(rng, 32) };
     m.source.inputs = [...m.source.inputs, extra, extra2].sort((a, b) => distCompare(a.path, b.path));
   });
-  mutateAndCheck('zero-byte-input', m => { m.source.inputs[0].bytes = 0; });
-  mutateAndCheck('float-bytes-input', m => { m.source.inputs[0].bytes = 12.5; });
-  mutateAndCheck('string-bytes-input', m => { m.source.inputs[0].bytes = '12'; });
-  mutateAndCheck('oversized-input', m => { m.source.inputs[0].bytes = DIST_MAX_FILE_BYTES + 1; });
+  mutateAndCheck('zero-byte-input', m => { nonPublicInput(m).bytes = 0; });
+  mutateAndCheck('float-bytes-input', m => { nonPublicInput(m).bytes = 12.5; });
+  mutateAndCheck('string-bytes-input', m => { nonPublicInput(m).bytes = '12'; });
+  mutateAndCheck('oversized-input', m => { nonPublicInput(m).bytes = DIST_MAX_FILE_BYTES + 1; });
   mutateAndCheck('total-bytes-overflow', m => {
-    for (let i = 0; i < 10; i++) m.source.inputs[i].bytes = DIST_MAX_FILE_BYTES;
+    const nonPubRows = m.source.inputs.filter(r => !publicSrcSet.has(r.path));
+    assert.equal(nonPubRows.length >= 10, true, `${tag}: at least 10 non-PUBLIC_COPIES inputs available`);
+    for (let i = 0; i < 10; i++) nonPubRows[i].bytes = DIST_MAX_FILE_BYTES;
     assert.equal(10 * DIST_MAX_FILE_BYTES > DIST_MAX_TOTAL_BYTES, true, `${tag}: overflow fixture exceeds MAX_TOTAL_BYTES`);
   });
   mutateAndCheck('wrong-build-profile', m => { m.build.profile = 'prod'; });
@@ -1285,6 +1291,15 @@ test('PBT: distribution manifest allowlists, validateManifest strict invariants,
   });
   mutateAndCheck('accessor-getter-property', m => {
     Object.defineProperty(m, 'format', { enumerable: true, get: () => DIST_FORMAT });
+  });
+  mutateAndCheck('non-enumerable-exact-property', m => {
+    Object.defineProperty(m, 'format', { value: DIST_FORMAT, enumerable: false, configurable: true, writable: true });
+  });
+  mutateAndCheck('extra-symbol-property', m => {
+    m[Symbol('extra')] = 1;
+  });
+  mutateAndCheck('non-enumerable-list-element', m => {
+    Object.defineProperty(m.assets, '0', { value: m.assets[0], enumerable: false, configurable: true, writable: true });
   });
   mutateAndCheck('sparse-assets-array', m => {
     const sparse = new Array(m.assets.length);
@@ -1473,11 +1488,12 @@ test('PBT: distribution stage verifyDistribution end-to-end tamper controls, out
     // 4. Isolated tamper controls in verifyDistribution!
     const origManifestBuf = await readFile(join(stageDir, 'distribution-manifest.json'));
 
-    // 4a. Symlinked staged directory root -> DISTRIBUTION_DIRECTORY (realDirectory guard in inventory).
+    // 4a. Symlinked staged directory root & regular file root -> DISTRIBUTION_DIRECTORY (realDirectory guard in inventory).
     const symStage = join(base, 'sym-staged');
     await symlink(stageDir, symStage);
     await assert.rejects(() => verifyDistribution(symStage, validManifest), /^Error: DISTRIBUTION_DIRECTORY$/, `${tag}: symlinked stage root refused with DISTRIBUTION_DIRECTORY`);
     await rm(symStage);
+    await assert.rejects(() => verifyDistribution(join(stageDir, 'review-packet.json'), validManifest), /^Error: DISTRIBUTION_DIRECTORY$/, `${tag}: regular file passed as stage root refused with DISTRIBUTION_DIRECTORY`);
 
     // 4b. Deleted or modified distribution-manifest.json -> DISTRIBUTION_MANIFEST_MISMATCH.
     await rm(join(stageDir, 'distribution-manifest.json'));
@@ -1504,7 +1520,7 @@ test('PBT: distribution stage verifyDistribution end-to-end tamper controls, out
     await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_ARTIFACT_SYMLINK$/, `${tag}: symlink inside staged dir refused`);
     await rm(join(stageDir, 'sym-link.json'));
 
-    // 4e. Executable bit & 0-byte staged file -> DISTRIBUTION_FILE!
+    // 4e. Executable bit, 0-byte staged file, & >8 MiB staged file -> DISTRIBUTION_FILE!
     await chmod(join(stageDir, 'review-packet.json'), 0o755);
     await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_FILE$/, `${tag}: executable file mode refused`);
     await chmod(join(stageDir, 'review-packet.json'), 0o644);
@@ -1512,6 +1528,12 @@ test('PBT: distribution stage verifyDistribution end-to-end tamper controls, out
     const origPublicReadme = await readFile(join(stageDir, PUBLIC_COPIES[0][1]));
     await writeFile(join(stageDir, PUBLIC_COPIES[0][1]), '');
     await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_FILE$/, `${tag}: 0-byte staged file refused`);
+    try {
+      await writeFile(join(stageDir, PUBLIC_COPIES[0][1]), Buffer.alloc(DIST_MAX_FILE_BYTES + 1, 0x61));
+      await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_FILE$/, `${tag}: >8 MiB staged file refused with DISTRIBUTION_FILE`);
+    } finally {
+      await writeFile(join(stageDir, PUBLIC_COPIES[0][1]), origPublicReadme);
+    }
 
     // 4f. Non-public PEM secret, valid UTF-8 with NUL byte, invalid UTF-8, and credentialed URL -> DISTRIBUTION_NON_TEXT!
     await writeFile(join(stageDir, PUBLIC_COPIES[0][1]), '-----BEGIN PRIVATE KEY-----\n');
@@ -1575,9 +1597,10 @@ test('PBT: distribution stage verifyDistribution end-to-end tamper controls, out
     }
     const realParent = join(base, 'real-parent');
     const symParent = join(base, 'sym-parent');
-    await mkdir(realParent, { recursive: true });
+    await mkdir(join(realParent, 'existing'), { recursive: true });
     await symlink(realParent, symParent);
-    await assert.rejects(() => stageUnsignedDistribution({ outDir: join(symParent, 'out') }), /^Error: DISTRIBUTION_DIRECTORY$/, `${tag}: symlinked parent dir in outputPath refused`);
+    // Child 'existing' already exists, so dropping realDirectory(dirname(directory)) at line 104 immediately throws DISTRIBUTION_OUTPUT_EXISTS instead of DISTRIBUTION_DIRECTORY!
+    await assert.rejects(() => stageUnsignedDistribution({ outDir: join(symParent, 'existing') }), /^Error: DISTRIBUTION_DIRECTORY$/, `${tag}: symlinked parent dir in outputPath refused pre-build with DISTRIBUTION_DIRECTORY`);
     await rm(symParent);
     await assert.rejects(() => stageUnsignedDistribution({ outDir: stageDir }), /^Error: DISTRIBUTION_OUTPUT_EXISTS$/, `${tag}: existing outDir refused pre-build`);
 
@@ -1641,7 +1664,7 @@ test('PBT: docs copy-source claimCopyTextsFromSource AST literal parsing, shape 
   expectStale('non-uint8array', 'const definitions = {} as const;');
   expectStale('oversized-1MiB', new Uint8Array(1048577));
   expectStale('invalid-utf8', new Uint8Array([0xff, 0xfe, 0xfd]));
-  expectStale('scanner-steps-over-65536', new TextEncoder().encode(';'.repeat(66000)));
+  expectStale('scanner-steps-over-65536', new TextEncoder().encode(';'.repeat(66000) + synthSrc));
   expectStale('missing-definitions', new TextEncoder().encode('const other = {} as const;\n'));
   expectStale('let-definitions', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { declKeyword: 'let' })));
   expectStale('missing-as-const', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { suffix: ';' })));
@@ -1653,8 +1676,10 @@ test('PBT: docs copy-source claimCopyTextsFromSource AST literal parsing, shape 
   expectStale('monitored-string-over-8192', new TextEncoder().encode(buildSyntheticEnTs({ [boundKeys[0]]: 'x'.repeat(8193) })));
   expectStale('unmonitored-string-over-8192', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { extraProps: `  unmon: { long: "${'a'.repeat(8193)}" },\n` })));
   expectStale('empty-monitored-value', new TextEncoder().encode(buildSyntheticEnTs({ [boundKeys[0]]: '' })));
-  expectStale('non-object-numeric-value', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { extraProps: '  num: 42,\n' })));
-  expectStale('missing-comma-between-props', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { extraProps: '  bad: { a: "1" b: "2" },\n' })));
+  // Without OpenBraceToken guard at copy-source.mjs:16, literal(1) consumes 42, exits on }, and outer parse continues cleanly!
+  expectStale('non-object-numeric-value', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { extraProps: '  bad: 42 },\n' })));
+  // Without CloseBraceToken guard at copy-source.mjs:22, inner loop breaks on x, consumes x as }, and outer parse sees comma cleanly!
+  expectStale('missing-comma-between-props', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { extraProps: '  bad: { a: "1" x,\n' })));
   expectStale('duplicate-key', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { extraProps: '  dup: { a: "1", a: "2" },\n' })));
   expectStale('duplicate-proto-key', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { extraProps: '  proto: { "__proto__": "1", "__proto__": "2" },\n' })));
   expectStale('key-over-160', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { extraProps: `  k: { ${'a'.repeat(161)}: "1" },\n` })));
@@ -1725,13 +1750,17 @@ test('PBT: docs validate docLinkTargets, inspectDocs consistency/grammar/link gu
       return `const definitions = {\n${groupLines}\n  unmonitored: { label: ${JSON.stringify(extraNonMonitored)} },\n} as const;\n`;
     };
 
-    // Create every unique evidencePath referenced by CLAIM_CATALOG + apps/web/src/ui/locale/en.ts + a local target doc.
+    // Create every unique evidencePath referenced by CLAIM_CATALOG + apps/web/src/ui/locale/en.ts + alt-en.ts + unrelated evidence files + a local target doc.
     const uniqueEvidencePaths = [...new Set(CLAIM_CATALOG.flatMap(c => c.evidencePaths))];
+    const totalEvidenceRows = CLAIM_CATALOG.reduce((n, c) => n + c.evidencePaths.length, 0);
+    const unrelatedEvPaths = Array.from({ length: totalEvidenceRows }, (_, i) => `docs/unrelated-ev-${i}.txt`);
+    const enTsText = renderEnTs(copyValues);
     const repoFiles = {
-      'apps/web/src/ui/locale/en.ts': renderEnTs(copyValues),
+      'apps/web/src/ui/locale/en.ts': enTsText,
+      'apps/web/src/ui/locale/alt-en.ts': enTsText,
       'docs/target-guide.md': '# Target Guide\n\n## Safe Section\n\nScoped note.\n',
     };
-    for (const evPath of uniqueEvidencePaths) {
+    for (const evPath of [...uniqueEvidencePaths, ...unrelatedEvPaths]) {
       if (!Object.hasOwn(repoFiles, evPath)) {
         repoFiles[evPath] = `// deterministic evidence fixture for ${evPath} (${randHex(rng, 4)})\n`;
       }
@@ -1942,10 +1971,11 @@ test('PBT: docs validate docLinkTargets, inspectDocs consistency/grammar/link gu
     await writeValidDocs(wikiContents, null, manBadDocHash);
     await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag}: documents[0].sha256 mismatch refused`);
 
-    // Structural, reviewer, status, commit, capability, and exact-key refusals!
+    // Structural, reviewer, status, commit, capability, catalog-binding, uniqueness, and exact-key refusals!
     const supportedIdx = CLAIM_CATALOG.findIndex(c => c.availability !== 'unsupported');
     const unsupportedIdx = CLAIM_CATALOG.findIndex(c => c.availability === 'unsupported');
     assert.equal(supportedIdx >= 0 && unsupportedIdx >= 0, true, `${tag}: catalog contains both supported and unsupported claims`);
+    assert.equal(CLAIM_CATALOG[0].evidencePaths.length >= 2, true, `${tag}: CLAIM_CATALOG[0] has >=2 evidencePaths for order-mutation test`);
 
     const regReviewedAt = makeRegister();
     regReviewedAt.claims[supportedIdx].reviewedAt = '2027-01-01';
@@ -1953,16 +1983,45 @@ test('PBT: docs validate docLinkTargets, inspectDocs consistency/grammar/link gu
     regTestedScoped.claims[supportedIdx].status = 'tested-scoped';
     const regUnsupportedProposed = makeRegister();
     regUnsupportedProposed.claims[unsupportedIdx].status = 'proposed';
+    const regReorderedEvPaths = makeRegister();
+    regReorderedEvPaths.claims[0].evidencePaths = [...CLAIM_CATALOG[0].evidencePaths].reverse();
+    const regExtraEvRow = makeRegister();
+    regExtraEvRow.evidence.push({ path: unrelatedEvPaths[0], sha256: sha256Hex(repoFiles[unrelatedEvPaths[0]]) });
+    const regMissingCopyKey = makeRegister();
+    regMissingCopyKey.copyKeys = regMissingCopyKey.copyKeys.slice(1);
+    const regUnrelatedEv = makeRegister();
+    regUnrelatedEv.evidence = unrelatedEvPaths.map(p => ({ path: p, sha256: sha256Hex(repoFiles[p]) }));
+    const regAltCopySource = makeRegister();
+    regAltCopySource.copySource = { path: 'apps/web/src/ui/locale/alt-en.ts', sha256: sha256Hex(repoFiles['apps/web/src/ui/locale/alt-en.ts']) };
+    const regDupCopyKey = makeRegister();
+    regDupCopyKey.copyKeys = Array.from({ length: regDupCopyKey.copyKeys.length }, () => ({ ...regDupCopyKey.copyKeys[0] }));
     const regSwappedCopyClaim = makeRegister();
     const altClaimId = CLAIM_CATALOG.find(c => c.id !== regSwappedCopyClaim.copyKeys[0].claimId).id;
     regSwappedCopyClaim.copyKeys[0].claimId = altClaimId;
 
+    const baseManifestObj = makeManifest(wikiContents);
     const manUnknownCap = makeManifest(wikiContents);
     manUnknownCap.documents[0].implementedCapabilities = ['unknown-capability-xyz'];
     const manDupCap = makeManifest(wikiContents);
     manDupCap.documents[0].implementedCapabilities = [CLAIM_CATALOG[0].capability, CLAIM_CATALOG[0].capability];
     const manLastVerified = makeManifest(wikiContents);
     manLastVerified.documents[0].lastVerifiedRelease = 'v1';
+    const manBadLocale = makeManifest(wikiContents);
+    manBadLocale.documents[0].locale = 'fr';
+
+    const homeOnlyReports = buildLinkReports({ 'docs/wiki-source/Home.md': wikiContents['docs/wiki-source/Home.md'] });
+    const dupDocReports = Array.from({ length: 7 }, () => homeOnlyReports).flat();
+    const manDupDoc = makeManifest(
+      wikiContents,
+      { documents: Array.from({ length: 7 }, () => ({ ...baseManifestObj.documents[0] })) },
+      dupDocReports,
+    );
+    const firstSixPages = Object.fromEntries(topics.slice(0, 6).map(t => [`docs/wiki-source/${t}.md`, wikiContents[`docs/wiki-source/${t}.md`]]));
+    const manSixDocs = makeManifest(
+      wikiContents,
+      { documents: baseManifestObj.documents.slice(0, 6) },
+      buildLinkReports(firstSixPages),
+    );
 
     for (const [label, regMut, manMut] of [
       ['register-approvedRelease', { ...makeRegister(), approvedRelease: 'v1' }, null],
@@ -1971,6 +2030,12 @@ test('PBT: docs validate docLinkTargets, inspectDocs consistency/grammar/link gu
       ['register-reviewedAt-nonnull', regReviewedAt, null],
       ['register-status-tested-scoped', regTestedScoped, null],
       ['register-unsupported-proposed', regUnsupportedProposed, null],
+      ['register-claim-evidencePaths-reordered', regReorderedEvPaths, null],
+      ['register-extra-evidence-row', regExtraEvRow, null],
+      ['register-missing-copyKey', regMissingCopyKey, null],
+      ['register-unrelated-evidence-set', regUnrelatedEv, null],
+      ['register-alt-copySource-path', regAltCopySource, null],
+      ['register-duplicate-copyKey', regDupCopyKey, null],
       ['register-swapped-copyKey-claimId', regSwappedCopyClaim, null],
       ['sourceCommit-git-tree-hash', { ...makeRegister(), sourceCommit: sourceTreeHash }, makeManifest(wikiContents, { sourceCommit: sourceTreeHash })],
       ['manifest-dirtyDraft-false', null, makeManifest(wikiContents, { dirtyDraft: false })],
@@ -1980,6 +2045,9 @@ test('PBT: docs validate docLinkTargets, inspectDocs consistency/grammar/link gu
       ['manifest-sourceCommit-mismatch', null, makeManifest(wikiContents, { sourceCommit: secondCommit })],
       ['manifest-extra-key', null, { ...makeManifest(wikiContents), unexpected: true }],
       ['manifest-doc-lastVerifiedRelease', null, manLastVerified],
+      ['manifest-doc-bad-locale', null, manBadLocale],
+      ['manifest-doc-duplicate-topic', null, manDupDoc],
+      ['manifest-doc-count-6', null, manSixDocs],
       ['manifest-doc-unknown-capability', null, manUnknownCap],
       ['manifest-doc-dup-capability', null, manDupCap],
       ['manifest-tampered-linkReportDigest', null, makeManifest(wikiContents, { linkReportDigest: '0'.repeat(64) })],
@@ -1987,28 +2055,6 @@ test('PBT: docs validate docLinkTargets, inspectDocs consistency/grammar/link gu
       await writeValidDocs(wikiContents, regMut, manMut);
       await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag} structMut=${label}: refused`);
     }
-
-    // Symlinked Home.md pointing to identical bytes (so sha256 & linkReportDigest match!) -> refused by lstat().isSymbolicLink()!
-    await writeValidDocs();
-    const homeTarget = join(repo, 'docs/wiki-source/Home-target.md');
-    await writeFile(homeTarget, wikiContents['docs/wiki-source/Home.md']);
-    await rm(join(repo, 'docs/wiki-source/Home.md'));
-    await symlink(homeTarget, join(repo, 'docs/wiki-source/Home.md'));
-    try {
-      await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag}: symlinked Home.md with identical bytes refused`);
-    } finally {
-      await rm(join(repo, 'docs/wiki-source/Home.md'));
-      await rm(homeTarget);
-      await writeFile(join(repo, 'docs/wiki-source/Home.md'), wikiContents['docs/wiki-source/Home.md']);
-    }
-
-    // Exact 65536-byte Home.md passes, whereas 65537-byte Home.md with valid sha256 & linkReportDigest is refused by file() size guard!
-    const baseHome = wikiContents['docs/wiki-source/Home.md'];
-    const exact65536Home = baseHome + 'x'.repeat(65536 - Buffer.byteLength(baseHome));
-    assert.equal(Buffer.byteLength(exact65536Home), 65536, `${tag}: exact65536Home is exactly 65536 bytes`);
-    const exact65536Pages = { ...wikiContents, 'docs/wiki-source/Home.md': exact65536Home };
-    await writeValidDocs(exact65536Pages);
-    assert.equal((await inspectDocs(repo)).engineeringConsistency, true, `${tag}: exact 65536-byte wiki page passes`);
 
     // Compute counterfactual link reports for all 6 sibling pages (using mutated Home.md bytes!) + custom Home.md reports.
     const buildCounterfactualReports = (pages, homeReports) => {
@@ -2030,6 +2076,47 @@ test('PBT: docs validate docLinkTargets, inspectDocs consistency/grammar/link gu
       return sortReports(reports);
     };
 
+    // Final-component symlink AND intermediate-directory symlink (which O_NOFOLLOW/isFile cannot catch — only file() line 52 catches it!).
+    await writeValidDocs();
+    const homeTarget = join(repo, 'docs/wiki-source/Home-target.md');
+    await writeFile(homeTarget, wikiContents['docs/wiki-source/Home.md']);
+    await rm(join(repo, 'docs/wiki-source/Home.md'));
+    await symlink(homeTarget, join(repo, 'docs/wiki-source/Home.md'));
+    try {
+      await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag}: final-component symlinked Home.md refused`);
+    } finally {
+      await rm(join(repo, 'docs/wiki-source/Home.md'));
+      await rm(homeTarget);
+      await writeFile(join(repo, 'docs/wiki-source/Home.md'), wikiContents['docs/wiki-source/Home.md']);
+    }
+
+    const realSubDir = join(repo, 'docs/real-dir');
+    const symSubDir = join(repo, 'docs/sym-dir');
+    const subTargetText = '# Real Target\n';
+    await mkdir(realSubDir, { recursive: true });
+    await writeFile(join(realSubDir, 'target.md'), subTargetText);
+    await symlink(realSubDir, symSubDir);
+    try {
+      const symDirHome = '# Home\n\nSee [sym](../sym-dir/target.md).\n';
+      const symDirPages = { ...wikiContents, 'docs/wiki-source/Home.md': symDirHome };
+      const symDirReports = buildCounterfactualReports(symDirPages, [
+        { source: 'docs/wiki-source/Home.md', target: '../sym-dir/target.md', status: 'local-valid', sha256: sha256Hex(subTargetText) },
+      ]);
+      await writeValidDocs(symDirPages, null, makeManifest(symDirPages, {}, symDirReports));
+      await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag}: intermediate-directory symlink in link target refused by file() lstat loop`);
+    } finally {
+      await rm(symSubDir, { force: true });
+      await rm(realSubDir, { recursive: true, force: true });
+    }
+
+    // Exact 65536-byte Home.md passes; 65537-byte Home.md refused; AND unshadowed file() size guards (1 MiB linked target & 65537-byte docs-manifest.json)!
+    const baseHome = wikiContents['docs/wiki-source/Home.md'];
+    const exact65536Home = baseHome + 'x'.repeat(65536 - Buffer.byteLength(baseHome));
+    assert.equal(Buffer.byteLength(exact65536Home), 65536, `${tag}: exact65536Home is exactly 65536 bytes`);
+    const exact65536Pages = { ...wikiContents, 'docs/wiki-source/Home.md': exact65536Home };
+    await writeValidDocs(exact65536Pages);
+    assert.equal((await inspectDocs(repo)).engineeringConsistency, true, `${tag}: exact 65536-byte wiki page passes`);
+
     const over65536Home = exact65536Home + 'x';
     assert.equal(Buffer.byteLength(over65536Home), 65537, `${tag}: over65536Home is 65537 bytes`);
     const over65536Pages = { ...wikiContents, 'docs/wiki-source/Home.md': over65536Home };
@@ -2039,6 +2126,42 @@ test('PBT: docs validate docLinkTargets, inspectDocs consistency/grammar/link gu
     ]);
     await writeValidDocs(over65536Pages, null, makeManifest(over65536Pages, {}, over65536Reports));
     await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag}: 65537-byte Home.md with matching hash/digest refused`);
+
+    // Unshadowed file() 1 MiB limit via linked target (never passed to docLinkTargets!): 1048576 PASS vs 1048577 REFUSE!
+    const exact1mPath = join(repo, 'docs/exact-1m-target.md');
+    const over1mPath = join(repo, 'docs/over-1m-target.md');
+    try {
+      const exact1mBuf = Buffer.alloc(1048576, 0x61);
+      await writeFile(exact1mPath, exact1mBuf);
+      const exact1mHome = '# Home\n\nSee [exact1m](../exact-1m-target.md).\n';
+      const exact1mPages = { ...wikiContents, 'docs/wiki-source/Home.md': exact1mHome };
+      const exact1mReports = buildCounterfactualReports(exact1mPages, [
+        { source: 'docs/wiki-source/Home.md', target: '../exact-1m-target.md', status: 'local-valid', sha256: sha256Hex(exact1mBuf) },
+      ]);
+      await writeValidDocs(exact1mPages, null, makeManifest(exact1mPages, {}, exact1mReports));
+      assert.equal((await inspectDocs(repo)).engineeringConsistency, true, `${tag}: exact 1048576-byte linked target passes file() size check`);
+
+      const over1mBuf = Buffer.alloc(1048577, 0x61);
+      await writeFile(over1mPath, over1mBuf);
+      const over1mHome = '# Home\n\nSee [over1m](../over-1m-target.md).\n';
+      const over1mPages = { ...wikiContents, 'docs/wiki-source/Home.md': over1mHome };
+      const over1mReports = buildCounterfactualReports(over1mPages, [
+        { source: 'docs/wiki-source/Home.md', target: '../over-1m-target.md', status: 'local-valid', sha256: sha256Hex(over1mBuf) },
+      ]);
+      await writeValidDocs(over1mPages, null, makeManifest(over1mPages, {}, over1mReports));
+      await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag}: 1048577-byte linked target refused directly by file() size check`);
+    } finally {
+      await rm(exact1mPath, { force: true });
+      await rm(over1mPath, { force: true });
+    }
+
+    // 65537-byte padded valid docs-manifest.json throws DOCS_STALE at file() (whereas parseStrictJsonBytes would throw LIMIT_EXCEEDED)!
+    await writeValidDocs();
+    const rawManJson = JSON.stringify(makeManifest(wikiContents), null, 2);
+    const paddedOver64kMan = rawManJson + ' '.repeat(65537 - Buffer.byteLength(rawManJson));
+    assert.equal(Buffer.byteLength(paddedOver64kMan), 65537, `${tag}: paddedOver64kMan is 65537 bytes`);
+    await writeFile(join(repo, 'docs/wiki-source/docs-manifest.json'), paddedOver64kMan);
+    await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag}: 65537-byte docs-manifest.json refused with DOCS_STALE by file()`);
 
     // Authored grammar & forbidden-claim refusals: keep valid links in Home.md so sha256 AND linkReportDigest match 100%!
     for (const [label, extraLine] of [
