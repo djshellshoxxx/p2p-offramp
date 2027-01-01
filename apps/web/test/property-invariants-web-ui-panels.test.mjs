@@ -482,12 +482,19 @@ test('PBT: StartupCompatibilityNotice 64-mask x storageAccess matrix, runtimeUna
   assert.equal(protoStatus.eligible, false, `${tag}: prototype-inherited required flags rejected`);
   assert.equal(protoStatus.missing.length, REQUIRED_KEYS.length, `${tag}: all 6 required keys treated missing on prototype inheritance`);
 
-  // Throwing getter on snapshot fails closed with all required keys missing!
+  // Accessor getter rejected by ownValue + Proxy throwing getOwnPropertyDescriptor exercises startup.ts catch block!
   const throwingSnap = {};
   Object.defineProperty(throwingSnap, 'required', { get() { throw new Error('boom'); }, enumerable: true });
   const throwStatus = requiredApiStatus(throwingSnap);
-  assert.equal(throwStatus.eligible, false, `${tag}: throwing snapshot fails closed`);
-  assert.equal(throwStatus.missing.length, REQUIRED_KEYS.length, `${tag}: throwing snapshot reports all required keys missing`);
+  assert.equal(throwStatus.eligible, false, `${tag}: accessor snapshot fails closed`);
+  assert.equal(throwStatus.missing.length, REQUIRED_KEYS.length, `${tag}: accessor snapshot reports all required keys missing`);
+
+  const proxyThrowSnap = new Proxy({}, {
+    getOwnPropertyDescriptor() { throw new Error('PROXY_DESCRIPTOR_BOOM'); },
+  });
+  const proxyStatus = requiredApiStatus(proxyThrowSnap);
+  assert.equal(proxyStatus.eligible, false, `${tag}: throwing getOwnPropertyDescriptor Proxy caught and fails closed`);
+  assert.deepEqual(proxyStatus.missing, REQUIRED_KEYS, `${tag}: throwing Proxy returns all 6 required keys missing`);
 });
 
 test('PBT: LocalScreenAnalytics safeCount sanitization, XSS escaping, action clicks, and 3-stage download/URL error invariants', async () => {
@@ -699,6 +706,21 @@ test('PBT: LocalScreenAnalytics safeCount sanitization, XSS escaping, action cli
     inst.flush();
     assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert').map(textOf), [SCREEN_MESSAGES.exportUnavailable], `${tag}: missing createObjectURL renders alert`);
     assert.equal(clicks.length, 1, `${tag}: missing createObjectURL triggers 0 extra clicks`);
+
+    // Missing URL.revokeObjectURL pre-check (LocalScreenAnalytics.tsx:32) aborts BEFORE creating Blob URL or clicking anchor!
+    activePreview = { text: '{"home":4.5}' };
+    snapshot = { ...snapshot, preview: activePreview };
+    emit();
+    inst.flush();
+    assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert'), [], `${tag}: preview refresh clears alert before revoke pre-check`);
+    const blobsBeforeMissingRevoke = createdBlobs.length;
+    urlCreateImpl = savedCreate;
+    urlRevokeImpl = undefined;
+    findNodes(inst.tree, n => n.props?.id === 'local-screen-counts-download')[0].props.onClick();
+    inst.flush();
+    assert.equal(createdBlobs.length, blobsBeforeMissingRevoke, `${tag}: missing revokeObjectURL aborts before createObjectURL`);
+    assert.equal(clicks.length, 1, `${tag}: missing revokeObjectURL triggers 0 extra clicks`);
+    assert.deepEqual(findNodes(inst.tree, n => n.props?.role === 'alert').map(textOf), [SCREEN_MESSAGES.exportUnavailable], `${tag}: missing revokeObjectURL renders alert`);
 
     // Throwing URL.revokeObjectURL in finally sets alert without escaping
     activePreview = { text: '{"home":5}' };
@@ -1429,7 +1451,7 @@ test('PBT: PrivacyStatusDetails 8-reason matrix, PrivacyStatusPanel SSR + mounte
     assert.ok(tornText.includes(p.noPolicy) && tornText.includes(p.unlocked), `${tag}: torn transport falls back to localReader preserving local vault`);
     tearOnInspect = false;
 
-    // Reveal endpoints -> subscribes, reads, exposes origin only (strips /SECRET?token=123!)
+    // Reveal endpoints -> subscribes, reads, exposes origin only (strips /SECRET?token=123!), button switches to hideEndpoints with aria-expanded=true
     const showBtn = findNodes(inst.tree, n => n.type === 'button' && textOf(n) === p.showEndpoints)[0];
     assert.ok(showBtn && showBtn.props['aria-expanded'] === false, `${tag}: showEndpoints button starts collapsed`);
     showBtn.props.onClick();
@@ -1438,8 +1460,22 @@ test('PBT: PrivacyStatusDetails 8-reason matrix, PrivacyStatusPanel SSR + mounte
     assert.ok(epReads >= 1, `${tag}: revealing endpoints reads endpoint port`);
     assert.ok(textOf(inst.tree).includes('https://rpc.example.invalid'), `${tag}: revealed endpoint origin rendered`);
     assert.equal(textOf(inst.tree).includes('SECRET'), false, `${tag}: revealed endpoint strips URL path/query secrets`);
+    const hideBtn = findNodes(inst.tree, n => n.type === 'button' && textOf(n) === p.hideEndpoints)[0];
+    assert.ok(hideBtn && hideBtn.props['aria-expanded'] === true, `${tag}: revealed disclosure switches button to hideEndpoints with aria-expanded=true`);
 
-    // Replacing endpoints source object while open automatically collapses disclosure and unsubscribes!
+    // Explicit click on hideEndpoints collapses disclosure, unsubscribes endpoint port, and restores showEndpoints + aria-expanded=false!
+    hideBtn.props.onClick();
+    inst.flush();
+    assert.equal(epSubs, 0, `${tag}: clicking hideEndpoints unsubscribes endpoint port`);
+    assert.ok(textOf(inst.tree).includes(p.endpointsHidden), `${tag}: clicking hideEndpoints restores endpointsHidden`);
+    assert.equal(textOf(inst.tree).includes('https://rpc.example.invalid'), false, `${tag}: clicking hideEndpoints hides revealed endpoint origin`);
+    const restoredShowBtn = findNodes(inst.tree, n => n.type === 'button' && textOf(n) === p.showEndpoints)[0];
+    assert.ok(restoredShowBtn && restoredShowBtn.props['aria-expanded'] === false, `${tag}: clicking hideEndpoints restores showEndpoints with aria-expanded=false`);
+
+    // Re-reveal then replace endpoints source object while open -> automatically collapses disclosure and unsubscribes!
+    restoredShowBtn.props.onClick();
+    inst.flush();
+    assert.equal(epSubs, 1, `${tag}: re-revealed endpoint port subscribed before source swap`);
     const epSource2 = { services: svc, scope: 5, port: liveEpPort };
     inst.rerender({ services: svc, scope: 5, transport: liveTransport, endpoints: epSource2 });
     assert.equal(epSubs, 0, `${tag}: replacing endpoints source collapses and unsubscribes`);
@@ -1460,6 +1496,23 @@ test('PBT: PrivacyStatusDetails 8-reason matrix, PrivacyStatusPanel SSR + mounte
     assert.equal(docListeners.get('visibilitychange')?.size ?? 0, 0, `${tag}: unmount removes visibilitychange listener`);
     assert.equal(winListeners.get('pageshow')?.size ?? 0, 0, `${tag}: unmount removes pageshow listener`);
     assert.equal(activeTimers.size, 0, `${tag}: unmount clears all active expiry timers`);
+
+    // 3c. ObservedEndpointDetails throwing subscribeInvalidation renders <p role="status">{p.unavailable}</p> without leaking error text!
+    vaultState = 'unlocked';
+    let badEpReads = 0;
+    const badEpPort = {
+      generation: 4,
+      subscribeInvalidation() { throw new Error('EP_SUB_BOOM_SECRET'); },
+      read() { badEpReads++; throw new Error('EP_READ_SECRET'); },
+    };
+    const instBadEp = host.mount('PrivacyStatusPanel', { services: svc, scope: 5, endpoints: { services: svc, scope: 5, port: badEpPort } });
+    findNodes(instBadEp.tree, n => n.type === 'button' && textOf(n) === p.showEndpoints)[0].props.onClick();
+    instBadEp.flush();
+    assert.equal(badEpReads, 0, `${tag}: failed endpoint subscription never calls read()`);
+    const epStatusNodes = findNodes(instBadEp.tree, n => n.type === 'p' && n.props?.role === 'status').map(textOf);
+    assert.ok(epStatusNodes.includes(p.unavailable), `${tag}: throwing endpoint subscribeInvalidation renders role=status p.unavailable`);
+    assert.equal(textOf(instBadEp.tree).includes('EP_SUB_BOOM_SECRET'), false, `${tag}: throwing endpoint subscribeInvalidation never leaks error message`);
+    instBadEp.unmount();
   } finally {
     host.disposeAll();
   }
