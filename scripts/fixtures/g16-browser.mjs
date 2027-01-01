@@ -10,12 +10,83 @@ import { parseEvmAgreementInput } from '../../packages/schemas/src/evm-agreement
 import { parseEvmAgreementCheckRequest, parseEvmAgreementCheckReply } from '../../packages/schemas/src/evm-agreement-protocol.ts';
 
 const hex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
-const unhex = text => Uint8Array.from(text.match(/../g) ?? [], pair => Number.parseInt(pair, 16));
+const unhex = text => {
+  if (typeof text !== 'string' || text.length === 0 || text.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(text)) {
+    throw new Error('G16_BROWSER_INVALID_HEX');
+  }
+  const out = new Uint8Array(text.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = Number.parseInt(text.slice(i * 2, i * 2 + 2), 16);
+  return out;
+};
+const strictByteArray = (value, exactLength) => {
+  if (!(Array.isArray(value) || value instanceof Uint8Array) || value.length !== exactLength) {
+    throw new Error('G16_BROWSER_INVALID_CORPUS');
+  }
+  const out = new Uint8Array(exactLength);
+  for (let i = 0; i < exactLength; i++) {
+    const byte = value[i];
+    if (!Number.isInteger(byte) || byte < 0 || byte > 255) throw new Error('G16_BROWSER_INVALID_CORPUS');
+    out[i] = byte;
+  }
+  return out;
+};
 const enc = text => new TextEncoder().encode(text);
 const cat = (...parts) => { const bytes = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0)); let offset = 0;
   for (const part of parts) { bytes.set(part, offset); offset += part.length; } return bytes; };
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 const cleared = arrays => arrays.every(bytes => bytes.every(byte => byte === 0));
+const wipeBytes = bytes => {
+  if (!(bytes instanceof Uint8Array)) return;
+  try { Uint8Array.prototype.fill.call(bytes, 0); } catch { /* ignore Proxy or detached views */ }
+};
+const wipeBundle = bundle => {
+  if (!bundle || !Array.isArray(bundle.acceptances)) return;
+  for (const acceptance of bundle.acceptances) {
+    try { wipeBytes(acceptance?.signature); } catch { /* ignore hostile test getter */ }
+  }
+};
+
+function validateG16Corpus(corpus) {
+  if (!corpus || typeof corpus !== 'object') throw new Error('G16_BROWSER_INVALID_CORPUS');
+  const keccak = corpus.keccak, evm = corpus.evm, priv = corpus.private;
+  if (!keccak || typeof keccak !== 'object' || !Array.isArray(keccak.keccak256) || keccak.keccak256.length !== 2) {
+    throw new Error('G16_BROWSER_INVALID_CORPUS');
+  }
+  for (const row of keccak.keccak256) {
+    if (!row || typeof row.utf8 !== 'string' || typeof row.digest !== 'string') throw new Error('G16_BROWSER_INVALID_CORPUS');
+  }
+  const mail = keccak.etherMail;
+  if (!mail || typeof mail !== 'object' || !mail.signature || typeof mail.signature !== 'object'
+    || typeof mail.mailTypeHash !== 'string' || typeof mail.mailStructHash !== 'string'
+    || typeof mail.domainSeparator !== 'string' || typeof mail.signingHash !== 'string'
+    || typeof mail.signature.signer !== 'string'
+    || !Number.isInteger(mail.signature.v) || mail.signature.v < 0 || mail.signature.v > 255) {
+    throw new Error('G16_BROWSER_INVALID_CORPUS');
+  }
+  if (!evm || typeof evm !== 'object' || !Array.isArray(evm.vectors) || evm.vectors.length !== 6) {
+    throw new Error('G16_BROWSER_INVALID_CORPUS');
+  }
+  if (!priv || typeof priv !== 'object' || !Array.isArray(priv.privateAgreements) || priv.privateAgreements.length !== 2) {
+    throw new Error('G16_BROWSER_INVALID_CORPUS');
+  }
+  if (!Array.isArray(corpus.bundles) || corpus.bundles.length === 0 || !Array.isArray(corpus.nodeDigests)
+    || corpus.nodeDigests.length !== corpus.bundles.length) {
+    throw new Error('G16_BROWSER_INVALID_CORPUS');
+  }
+  for (const digest of corpus.nodeDigests) {
+    if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) throw new Error('G16_BROWSER_INVALID_CORPUS');
+  }
+  for (const bundle of corpus.bundles) {
+    if (!bundle || typeof bundle !== 'object' || !Array.isArray(bundle.acceptances) || bundle.acceptances.length !== 2) {
+      throw new Error('G16_BROWSER_INVALID_CORPUS');
+    }
+    for (const acceptance of bundle.acceptances) {
+      if (!acceptance || typeof acceptance !== 'object') throw new Error('G16_BROWSER_INVALID_CORPUS');
+      const checked = strictByteArray(acceptance.signature, 65);
+      checked.fill(0);
+    }
+  }
+}
 
 /** Fixture contract only, not a peer/file import or application Worker API. Returns counts/codes only. */
 export async function runG16BrowserQualification(corpus) {
@@ -24,15 +95,23 @@ export async function runG16BrowserQualification(corpus) {
   const check = (condition, code) => { assertions++; if (!condition) throw new Error('G16_BROWSER_' + code); };
   check(globalThis.isSecureContext === true && typeof crypto.subtle?.digest === 'function', 'NATIVE_CRYPTO_UNAVAILABLE');
   check(!('ethereum' in globalThis) && !('solana' in globalThis), 'UNEXPECTED_WALLET');
+  validateG16Corpus(corpus);
   const verify = (bundle, options = {}) => verifyEvmAgreementBundle(bundle, { isCurrent: () => true, ...options });
-  const ok = result => { check(result.ok === true, 'EXPECTED_SUCCESS'); return result.value; };
+  const ok = result => {
+    check(result !== null && typeof result === 'object' && result.ok === true, 'EXPECTED_SUCCESS');
+    return result.value;
+  };
   const failure = (result, code) => {
-    check(result.ok === false && result.error.code === code, 'EXPECTED_' + code);
+    check(
+      result !== null && typeof result === 'object' && result.ok === false
+        && result.error !== null && typeof result.error === 'object' && result.error.code === code,
+      'EXPECTED_' + code,
+    );
     check(!/PRIVATE-FIXTURE|paymentInstructions|agreementSalt|signature|https:\/\//.test(JSON.stringify(result)), 'PRIVATE_DIAGNOSTIC');
   };
   const bundleAt = index => {
     const bundle = structuredClone(corpus.bundles[index]);
-    for (const acceptance of bundle.acceptances) acceptance.signature = Uint8Array.from(acceptance.signature);
+    for (const acceptance of bundle.acceptances) acceptance.signature = strictByteArray(acceptance.signature, 65);
     return bundle;
   };
 
@@ -48,8 +127,11 @@ export async function runG16BrowserQualification(corpus) {
   check(hex(keccak256(enc(mailType))) === mail.mailTypeHash && hex(struct) === mail.mailStructHash, 'MAIL_STRUCT');
   check(hex(domain) === mail.domainSeparator && hex(eip712Digest(domain, struct)) === mail.signingHash, 'MAIL_DOMAIN_DIGEST');
   const mailSignature = cat(unhex(mail.signature.r), unhex(mail.signature.s), Uint8Array.of(mail.signature.v));
-  check(verifyEoaSignature(mail.signingHash, mailSignature, mail.signature.signer), 'MAIL_RECOVERY');
-  mailSignature.fill(0);
+  try {
+    check(mailSignature.length === 65 && verifyEoaSignature(mail.signingHash, mailSignature, mail.signature.signer), 'MAIL_RECOVERY');
+  } finally {
+    mailSignature.fill(0);
+  }
   let signatures = 0;
   for (const vector of corpus.evm.vectors) {
     check(hex(keccak256(enc(TRADE_TERMS_TYPE))) === vector.typeHash, 'G16_TYPE');
@@ -58,10 +140,14 @@ export async function runG16BrowserQualification(corpus) {
     check(evmTermsHash(vector.domain, vector.terms) === vector.termsHash, 'G16_DIGEST');
     for (const acceptance of vector.acceptances ?? []) {
       const signature = unhex(acceptance.signature);
-      check(verifyEoaAcceptance(vector.domain, vector.terms, acceptance.role, signature), 'G16_SIGNATURE');
-      check(!verifyEoaAcceptance(vector.domain, vector.terms, acceptance.role === 'seller' ? 'buyer' : 'seller', signature), 'G16_ROLE_REPLAY');
-      check(!verifyEoaAcceptance({ ...vector.domain, chainId: '2' }, vector.terms, acceptance.role, signature), 'G16_CHAIN_REPLAY');
-      signature.fill(0); signatures++;
+      try {
+        check(signature.length === 65 && verifyEoaAcceptance(vector.domain, vector.terms, acceptance.role, signature), 'G16_SIGNATURE');
+        check(!verifyEoaAcceptance(vector.domain, vector.terms, acceptance.role === 'seller' ? 'buyer' : 'seller', signature), 'G16_ROLE_REPLAY');
+        check(!verifyEoaAcceptance({ ...vector.domain, chainId: '2' }, vector.terms, acceptance.role, signature), 'G16_CHAIN_REPLAY');
+        signatures++;
+      } finally {
+        signature.fill(0);
+      }
     }
   }
   check(corpus.evm.vectors.length === 6 && signatures === 4, 'INDEPENDENT_VECTOR_COUNT');
@@ -78,21 +164,37 @@ export async function runG16BrowserQualification(corpus) {
 
   // Structural-only pre-clone snapshot: no crypto, no verifier lifecycle. Counts/codes only.
   const structCode = mutate => {
-    const bundle = bundleAt(0); mutate(bundle);
+    const bundle = bundleAt(0);
+    const originals = bundle.acceptances.map(a => a.signature);
     let snap;
-    try { snap = parseEvmAgreementInput(bundle); return 'OK'; } catch (error) { return error?.code ?? 'OTHER'; }
-    finally { if (snap) for (const acceptance of snap.acceptances) acceptance.signature.fill(0); }
+    try {
+      mutate(bundle);
+      snap = parseEvmAgreementInput(bundle);
+      return 'OK';
+    } catch (error) {
+      return error?.code ?? 'OTHER';
+    } finally {
+      for (const bytes of originals) wipeBytes(bytes);
+      wipeBundle(bundle);
+      wipeBundle(snap);
+    }
   };
   for (let index = 0; index < corpus.bundles.length; index++) {
-    const bundle = bundleAt(index), before = JSON.stringify(bundle), snap = parseEvmAgreementInput(bundle);
-    check(snap.acceptances.length === 2 && Object.isFrozen(snap) && Object.isFrozen(snap.terms) && Object.isFrozen(snap.acceptances), 'STRUCT_FROZEN');
-    check(snap.acceptances.every((a, i) => a.signature.byteLength === 65 && a.signature.buffer.byteLength === 65 &&
-      a.signature.buffer !== bundle.acceptances[i].signature.buffer && !Object.isFrozen(a.signature)), 'STRUCT_SIGNATURE_COPY');
-    bundle.acceptances[0].signature.fill(0); bundle.terms.amountBaseUnits = '2'; bundle.privateAgreement.paymentInstructions = 'changed';
-    check(snap.acceptances[0].signature.some(byte => byte !== 0) && snap.terms.amountBaseUnits !== '2' &&
-      snap.privateAgreement.paymentInstructions !== 'changed', 'STRUCT_INDEPENDENT');
-    check(before !== JSON.stringify(bundle) && !('verified' in snap), 'STRUCT_NO_AUTHORITY');
-    for (const acceptance of snap.acceptances) acceptance.signature.fill(0);
+    const bundle = bundleAt(index), before = JSON.stringify(bundle);
+    let snap;
+    try {
+      snap = parseEvmAgreementInput(bundle);
+      check(snap.acceptances.length === 2 && Object.isFrozen(snap) && Object.isFrozen(snap.terms) && Object.isFrozen(snap.acceptances), 'STRUCT_FROZEN');
+      check(snap.acceptances.every((a, i) => a.signature.byteLength === 65 && a.signature.buffer.byteLength === 65 &&
+        a.signature.buffer !== bundle.acceptances[i].signature.buffer && !Object.isFrozen(a.signature)), 'STRUCT_SIGNATURE_COPY');
+      bundle.acceptances[0].signature.fill(0); bundle.terms.amountBaseUnits = '2'; bundle.privateAgreement.paymentInstructions = 'changed';
+      check(snap.acceptances[0].signature.some(byte => byte !== 0) && snap.terms.amountBaseUnits !== '2' &&
+        snap.privateAgreement.paymentInstructions !== 'changed', 'STRUCT_INDEPENDENT');
+      check(before !== JSON.stringify(bundle) && !('verified' in snap), 'STRUCT_NO_AUTHORITY');
+    } finally {
+      wipeBundle(bundle);
+      wipeBundle(snap);
+    }
   }
   check(structCode(b => { b.acceptances.reverse(); }) === 'OK', 'STRUCT_ORDER');
   check(structCode(b => { b.acceptances[0].termsHash = 'f'.repeat(64); b.acceptances[0].signature.fill(1); }) === 'OK', 'STRUCT_NOT_VERIFIER');
@@ -105,10 +207,18 @@ export async function runG16BrowserQualification(corpus) {
   check(structCode(b => { b.acceptances.push(b.acceptances[0]); }) === 'LIMIT_EXCEEDED', 'STRUCT_ACCEPTANCE_COUNT');
   let structGetter = 0;
   check(structCode(b => { Object.defineProperty(b.terms, 'buyer', { enumerable: true, get() { structGetter++; throw Error('PRIVATE-FIXTURE'); } }); }) === 'INVALID_INPUT' && structGetter === 0, 'STRUCT_GETTER');
-  const offset = bundleAt(0), backing = new ArrayBuffer(300), view = new Uint8Array(backing, 100, 65); view.set(offset.acceptances[0].signature);
-  offset.acceptances[0].signature = view; const offsetSnap = parseEvmAgreementInput(offset);
-  check(offsetSnap.acceptances[0].signature.buffer.byteLength === 65 && offsetSnap.acceptances[0].signature.every((byte, i) => byte === view[i]), 'STRUCT_OFFSET_VIEW');
-  for (const acceptance of offsetSnap.acceptances) acceptance.signature.fill(0);
+  const offset = bundleAt(0), backing = new ArrayBuffer(300), view = new Uint8Array(backing, 100, 65);
+  let offsetSnap;
+  try {
+    view.set(offset.acceptances[0].signature);
+    offset.acceptances[0].signature = view;
+    offsetSnap = parseEvmAgreementInput(offset);
+    check(offsetSnap.acceptances[0].signature.buffer.byteLength === 65 && offsetSnap.acceptances[0].signature.every((byte, i) => byte === view[i]), 'STRUCT_OFFSET_VIEW');
+  } finally {
+    wipeBundle(offset);
+    wipeBundle(offsetSnap);
+    view.fill(0);
+  }
   groups.push('bounded structural pre-clone input snapshot (parser only, not Worker lifecycle)');
 
   for (let index = 0; index < corpus.bundles.length; index++) {
@@ -118,17 +228,22 @@ export async function runG16BrowserQualification(corpus) {
       snap = parseEvmAgreementInput(source);
       const result = ok(await verify(snap));
       check(result.termsHash === corpus.nodeDigests[index], 'STRUCT_TO_VERIFIER_PARITY');
-    } finally { if (snap) for (const acceptance of snap.acceptances) acceptance.signature.fill(0); }
+    } finally { wipeBundle(source); wipeBundle(snap); }
   }
   groups.push('parser snapshot feeds real verifier with same-provider complete-bundle parity');
 
   for (let index = 0; index < corpus.bundles.length; index++) {
-    const bundle = bundleAt(index), before = JSON.stringify(bundle), result = ok(await verify(bundle));
-    check(result.termsHash === corpus.nodeDigests[index] && result.termsHash === evmTermsHash(bundle.domain, bundle.terms), 'BUNDLE_PARITY');
-    check(result.testOnly === true && result.economicPreparationAllowed === false, 'SPENDING_DISABLED');
-    check(Object.isFrozen(result) && Object.isFrozen(result.accounts), 'FROZEN_OUTPUT');
-    check(!/paymentInstructions|agreementSalt|signature|capabilities/.test(JSON.stringify(result)), 'PRIVATE_OUTPUT');
-    check(before === JSON.stringify(bundle), 'CALLER_UNCHANGED');
+    const bundle = bundleAt(index), before = JSON.stringify(bundle);
+    try {
+      const result = ok(await verify(bundle));
+      check(result.termsHash === corpus.nodeDigests[index] && result.termsHash === evmTermsHash(bundle.domain, bundle.terms), 'BUNDLE_PARITY');
+      check(result.testOnly === true && result.economicPreparationAllowed === false, 'SPENDING_DISABLED');
+      check(Object.isFrozen(result) && Object.isFrozen(result.accounts), 'FROZEN_OUTPUT');
+      check(!/paymentInstructions|agreementSalt|signature|capabilities/.test(JSON.stringify(result)), 'PRIVATE_OUTPUT');
+      check(before === JSON.stringify(bundle), 'CALLER_UNCHANGED');
+    } finally {
+      wipeBundle(bundle);
+    }
   }
   groups.push('same-provider native ERC20 and nonempty-capability integration bundles');
 
@@ -370,8 +485,10 @@ export async function runG16BrowserQualification(corpus) {
     }
     groups.push('actual host lifecycle around real verifier (direct call; invalidate, BUSY while held, backend-completion drain, quiet dispose)');
   }
-  return Object.freeze({ assertions, groups, independentKeccakKats: 2, independentG16Digests: 6,
-    independentG16Signatures: signatures, officialMailRecovery: true, retainedPrivateEncodingVectors: 2,
+  return Object.freeze({ assertions, groups: Object.freeze(groups),
+    independentKeccakKats: corpus.keccak.keccak256.length, independentG16Digests: corpus.evm.vectors.length,
+    independentG16Signatures: signatures, officialMailRecovery: true,
+    retainedPrivateEncodingVectors: corpus.private.privateAgreements.length,
     sameProviderIntegrationBundles: corpus.bundles.length, heldCancellationSchedules: 4,
     runtime: typeof document === 'undefined' ? 'dedicated-module-worker' : 'document',
     testOnly: true, economicPreparationAllowed: false, privateDetailsReturned: false });
