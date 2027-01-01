@@ -78,6 +78,39 @@ const U256_MAX = (1n << 256n) - 1n;
 const ZERO_ADDRESS = `0x${'0'.repeat(40)}`;
 const utf8 = new TextEncoder();
 
+// Independent literal EIP-712 type strings (never imported from SUT inside independent hash oracles).
+const EXPECTED_DOMAIN_TYPE = 'EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)';
+const EXPECTED_TRADE_TERMS_TYPE =
+  'TradeTerms(uint8 v,bytes32 orderId,uint64 revision,string networkId,string deploymentId,address seller,' +
+  'address buyer,uint8 assetKind,address asset,uint256 amountBaseUnits,bytes32 privateAgreementHash,bytes32 capabilitiesHash,' +
+  'bytes32 sellerNonce,uint64 acceptBeforeSeconds,uint64 escrowExpirySeconds,uint8 mode)';
+const EXPECTED_PEER_ACCEPTANCE_TYPE =
+  'PeerAcceptance(uint8 v,bytes32 termsHash,uint8 role,address account,bytes32 ownMessagingKey,bytes32 counterpartyMessagingKey,uint64 notAfterSeconds)';
+
+// Independent literal BasicEscrow custom-error ABI signatures (20 total).
+const EXPECTED_ERROR_SIGNATURES = Object.freeze({
+  InvalidTerms: 'InvalidTerms()',
+  SellerNonceUsed: 'SellerNonceUsed(address,bytes32)',
+  AcceptanceExpired: 'AcceptanceExpired(uint64)',
+  TradeIdUsed: 'TradeIdUsed(bytes32)',
+  InvalidBuyer: 'InvalidBuyer(address)',
+  ZeroAmount: 'ZeroAmount()',
+  UnsupportedAsset: 'UnsupportedAsset(address)',
+  DeadlineOutOfRange: 'DeadlineOutOfRange(uint64,uint256,uint256)',
+  IncorrectDeposit: 'IncorrectDeposit(uint256,uint256)',
+  InvalidState: 'InvalidState(bytes32,uint8)',
+  Unauthorized: 'Unauthorized(address)',
+  DeadlinePassed: 'DeadlinePassed(uint64)',
+  DeadlineNotReached: 'DeadlineNotReached(uint64)',
+  InsufficientGas: 'InsufficientGas(uint256,uint256)',
+  NothingToWithdraw: 'NothingToWithdraw()',
+  WithdrawalFailed: 'WithdrawalFailed()',
+  InvalidAllowlistEntry: 'InvalidAllowlistEntry(address)',
+  AllowlistTooLarge: 'AllowlistTooLarge(uint256)',
+  ReentrancyGuardReentrantCall: 'ReentrancyGuardReentrantCall()',
+  SafeERC20FailedOperation: 'SafeERC20FailedOperation(address)',
+});
+
 const pick = (rng, list) => list[Math.floor(rng() * list.length)];
 const randInt = (rng, min, max) => min + Math.floor(rng() * (max - min + 1));
 const toHex = bytes => Buffer.from(bytes).toString('hex');
@@ -192,7 +225,7 @@ function makeRegistry(networkId, deploymentId, chainId, verifyingContract, overr
 }
 
 function independentDomainSep(domain) {
-  const typeHash = keccak_256(utf8.encode(DOMAIN_TYPE));
+  const typeHash = keccak_256(utf8.encode(EXPECTED_DOMAIN_TYPE));
   const nameHash = keccak_256(utf8.encode('P2POfframp'));
   const verHash = keccak_256(utf8.encode('1'));
   const chainWord = fromHex(wordHexFromBigInt(BigInt(domain.chainId)));
@@ -201,7 +234,7 @@ function independentDomainSep(domain) {
 }
 
 function independentTermsHash(domain, terms) {
-  const typeHash = keccak_256(utf8.encode(TRADE_TERMS_TYPE));
+  const typeHash = keccak_256(utf8.encode(EXPECTED_TRADE_TERMS_TYPE));
   const structHash = keccak_256(concatBytes([
     typeHash,
     fromHex(wordHexFromBigInt(1n)),
@@ -226,7 +259,7 @@ function independentTermsHash(domain, terms) {
 }
 
 function independentPeerAcceptanceHash(domain, binding) {
-  const typeHash = keccak_256(utf8.encode(PEER_ACCEPTANCE_TYPE));
+  const typeHash = keccak_256(utf8.encode(EXPECTED_PEER_ACCEPTANCE_TYPE));
   const structHash = keccak_256(concatBytes([
     typeHash,
     fromHex(wordHexFromBigInt(1n)),
@@ -242,6 +275,10 @@ function independentPeerAcceptanceHash(domain, binding) {
 }
 
 test('PBT: EIP-712 TradeTerms, PeerAcceptanceV1, and PeerEnvelopeV2 enforce independent keccak parity, low-s recovery, registry pinning, deadlines, and zero-getter reflection', () => {
+  assert.equal(DOMAIN_TYPE, EXPECTED_DOMAIN_TYPE, 'seed=0x0 tag=wallet-eip712-types DOMAIN_TYPE exact');
+  assert.equal(TRADE_TERMS_TYPE, EXPECTED_TRADE_TERMS_TYPE, 'seed=0x0 tag=wallet-eip712-types TRADE_TERMS_TYPE exact');
+  assert.equal(PEER_ACCEPTANCE_TYPE, EXPECTED_PEER_ACCEPTANCE_TYPE, 'seed=0x0 tag=wallet-eip712-types PEER_ACCEPTANCE_TYPE exact');
+
   const seeds = [0x9a110001, 0x9a110002];
 
   for (const seed of seeds) {
@@ -286,7 +323,9 @@ test('PBT: EIP-712 TradeTerms, PeerAcceptanceV1, and PeerEnvelopeV2 enforce inde
         escrowExpirySeconds: String(escrowExpiry),
       };
 
-      // 1) Independent raw Keccak EIP-712 parity for TradeTerms.
+      // 1) Independent raw Keccak EIP-712 parity for TradeTerms + randomized keccak256 check.
+      const randomBlob = randBytes(rng, randInt(rng, 0, 128));
+      assert.deepEqual(keccak256(randomBlob), keccak_256(randomBlob), `${ctx} keccak256 random parity`);
       const expectedTermsHash = independentTermsHash(domain, terms);
       const actualTermsHash = evmTermsHash(domain, terms);
       assert.equal(actualTermsHash, expectedTermsHash, `${ctx} independent evmTermsHash parity`);
@@ -324,7 +363,7 @@ test('PBT: EIP-712 TradeTerms, PeerAcceptanceV1, and PeerEnvelopeV2 enforce inde
       ]);
       assertTermsThrows(() => verifyEoaSignature(actualTermsHash, malleated, seller), `${ctx} high-s malleation refused`);
 
-      // 3) PeerAcceptanceV1 digest parity, typedData JSON parity, effective deadline min(), and registry domain pinning.
+      // 3) PeerAcceptanceV1 digest parity, full typedData JSON parity, effective deadline min(), and non-shadowed registry domain pinning.
       const role = i % 2 === 0 ? 'seller' : 'buyer';
       const ownSk = role === 'seller' ? sellerSk : buyerSk;
       const ownAddr = role === 'seller' ? seller : buyer;
@@ -349,12 +388,45 @@ test('PBT: EIP-712 TradeTerms, PeerAcceptanceV1, and PeerEnvelopeV2 enforce inde
       assert.notEqual(actualBindingHash, actualTermsHash, `${ctx} bindingHash domain-separated from termsHash`);
 
       const typedJson = JSON.parse(peerAcceptanceTypedData(domain, binding));
-      assert.equal(typedJson.primaryType, 'PeerAcceptance', `${ctx} typedData primaryType`);
-      assert.equal(typedJson.domain.chainId, domain.chainId, `${ctx} typedData chainId`);
-      assert.equal(typedJson.domain.verifyingContract, domain.verifyingContract, `${ctx} typedData verifyingContract`);
-      assert.equal(typedJson.message.termsHash, `0x${actualTermsHash}`, `${ctx} typedData termsHash`);
-      assert.equal(typedJson.message.role, role === 'seller' ? 0 : 1, `${ctx} typedData role`);
-      assert.equal(typedJson.message.notAfterSeconds, binding.notAfterSeconds, `${ctx} typedData notAfterSeconds`);
+      assert.deepEqual(
+        typedJson,
+        {
+          types: {
+            EIP712Domain: [
+              { name: 'name', type: 'string' },
+              { name: 'version', type: 'string' },
+              { name: 'chainId', type: 'uint256' },
+              { name: 'verifyingContract', type: 'address' },
+            ],
+            PeerAcceptance: [
+              { name: 'v', type: 'uint8' },
+              { name: 'termsHash', type: 'bytes32' },
+              { name: 'role', type: 'uint8' },
+              { name: 'account', type: 'address' },
+              { name: 'ownMessagingKey', type: 'bytes32' },
+              { name: 'counterpartyMessagingKey', type: 'bytes32' },
+              { name: 'notAfterSeconds', type: 'uint64' },
+            ],
+          },
+          primaryType: 'PeerAcceptance',
+          domain: {
+            name: 'P2POfframp',
+            version: '1',
+            chainId: domain.chainId,
+            verifyingContract: domain.verifyingContract,
+          },
+          message: {
+            v: 1,
+            termsHash: `0x${actualTermsHash}`,
+            role: role === 'seller' ? 0 : 1,
+            account: ownAddr,
+            ownMessagingKey: `0x${ownMsg}`,
+            counterpartyMessagingKey: `0x${peerMsg}`,
+            notAfterSeconds: binding.notAfterSeconds,
+          },
+        },
+        `${ctx} full peerAcceptanceTypedData JSON parity`,
+      );
 
       const registry = makeRegistry(networkId, deploymentId, chainId, contract);
       const resolvedDom = resolvePeerDomain(registry, terms);
@@ -362,7 +434,6 @@ test('PBT: EIP-712 TradeTerms, PeerAcceptanceV1, and PeerEnvelopeV2 enforce inde
       assert.equal(Object.getPrototypeOf(resolvedDom), null, `${ctx} resolvePeerDomain null prototype`);
       assert.equal(Object.isFrozen(resolvedDom), true, `${ctx} resolvePeerDomain frozen`);
       assert.deepEqual({ ...resolvedDom }, domain, `${ctx} resolvePeerDomain matches`);
-      assert.deepEqual(keccak256(utf8.encode(TRADE_TERMS_TYPE)), keccak_256(utf8.encode(TRADE_TERMS_TYPE)), `${ctx} keccak256 parity`);
 
       const termsSig = role === 'seller' ? sellerTermsSig : buyerTermsSig;
       const bindingSig = signEoaDigest(ownSk, actualBindingHash);
@@ -403,17 +474,37 @@ test('PBT: EIP-712 TradeTerms, PeerAcceptanceV1, and PeerEnvelopeV2 enforce inde
         `${ctx} verifyEoaPeerAcceptance null at exact deadline`,
       );
 
-      // Registry domain mismatch -> null (never trusts caller-supplied domain).
-      const wrongChainDomain = { ...domain, chainId: chainId === '1' ? '2' : '1' };
-      assert.equal(
-        verifyEoaPeerAcceptance(registry, wrongChainDomain, terms, peerCtxAtEdge, {
-          binding,
-          termsSignature: termsSig,
-          bindingSignature: bindingSig,
-        }),
-        null,
-        `${ctx} mismatched caller domain refused`,
-      );
+      // Non-shadowed registry domain pinning (both wrong chainId and wrong verifyingContract):
+      // construct a cryptographically valid proof for the spoofed domain, confirm it passes a matching registry,
+      // then prove the real registry refuses it with null!
+      if (i < 4) {
+        const altDomains = [
+          { ...domain, chainId: chainId === '1' ? '2' : '1' },
+          { ...domain, verifyingContract: randNonZeroAddress(rng) },
+        ];
+        for (const [altIdx, altDom] of altDomains.entries()) {
+          if (altDom.chainId === domain.chainId && altDom.verifyingContract === domain.verifyingContract) continue;
+          const altTermsHash = evmTermsHash(altDom, terms);
+          const altBinding = { ...binding, termsHash: altTermsHash };
+          const altBindingHash = peerAcceptanceHash(altDom, altBinding);
+          const altProof = {
+            binding: altBinding,
+            termsSignature: signEoaDigest(ownSk, altTermsHash),
+            bindingSignature: signEoaDigest(ownSk, altBindingHash),
+          };
+          const altReg = makeRegistry(networkId, deploymentId, altDom.chainId, altDom.verifyingContract);
+          assert.notEqual(
+            verifyEoaPeerAcceptance(altReg, altDom, terms, peerCtxAtEdge, altProof),
+            null,
+            `${ctx} spoofed domain proof valid against matching registry[${altIdx}]`,
+          );
+          assert.equal(
+            verifyEoaPeerAcceptance(registry, altDom, terms, peerCtxAtEdge, altProof),
+            null,
+            `${ctx} real registry pins domain and refuses spoofed domain[${altIdx}]`,
+          );
+        }
+      }
 
       // 4) CandidatePeerEnvelopeV2 round-trip and exact MAX_PEER_MESSAGE_LIFETIME_SECONDS (3600s ok vs 3601s null).
       const ad = adAddress(sellerMsgKey, terms.orderId);
@@ -463,7 +554,8 @@ test('PBT: EIP-712 TradeTerms, PeerAcceptanceV1, and PeerEnvelopeV2 enforce inde
     }
   }
 
-  // Exact edges: hostile getters (0 hits), upgradeable/wrong-version registry refusal, non-EOA 66-byte sig in candidate envelope, Uint8Array subclass subarray tamper.
+  // Exact edges: hostile getters (0 hits), upgradeable/wrong-version registry refusal, non-EOA 66-byte sig,
+  // and Uint8Array subclass subarray / byteLength / Symbol.iterator tamper defenses.
   const ctxEdge = 'seed=0x9a1100ff tag=wallet-eip712-edges';
   const rngE = mulberry32(0x9a1100ff);
   const skA = randSecpKey(rngE);
@@ -502,9 +594,10 @@ test('PBT: EIP-712 TradeTerms, PeerAcceptanceV1, and PeerEnvelopeV2 enforce inde
   Object.defineProperty(badTerms, 'orderId', { enumerable: true, get() { getterHits++; return t0.orderId; } });
   assertTermsThrows(() => tradeTermsStructHash(badTerms), `${ctxEdge} getter terms`);
 
+  const dig = evmTermsHash(dom, t0);
   const badBinding = {
     v: 1,
-    termsHash: evmTermsHash(dom, t0),
+    termsHash: dig,
     role: 'seller',
     account: addrA,
     ownMessagingKey: msgA,
@@ -515,10 +608,11 @@ test('PBT: EIP-712 TradeTerms, PeerAcceptanceV1, and PeerEnvelopeV2 enforce inde
   assertTermsThrows(() => snapshotPeerAcceptance(badBinding), `${ctxEdge} getter binding`);
   assert.equal(getterHits, 0, `${ctxEdge} zero getter invocations`);
 
-  // EIP-55 uppercase address, zero r/s, r >= N, invalid v, and 66-byte ERC-1271 sig in candidate EOA envelope.
-  const dig = evmTermsHash(dom, t0);
+  // EIP-55 uppercase address (explicit mixed case without .replace), zero r/s, r >= N, invalid v, word bounds, stringWord keccak parity.
   const validSig = signEoaDigest(skA, dig);
-  assertTermsThrows(() => verifyEoaSignature(dig, validSig, addrA.toUpperCase().replace('0X', '0x')), `${ctxEdge} uppercase address`);
+  const upperAddr = `0x${addrA.slice(2).toUpperCase()}`;
+  assert.notEqual(upperAddr, addrA, `${ctxEdge} upperAddr has hex letters`);
+  assertTermsThrows(() => verifyEoaSignature(dig, validSig, upperAddr), `${ctxEdge} uppercase address`);
   assertTermsThrows(() => verifyEoaSignature(dig, Uint8Array.from([...new Uint8Array(32), ...validSig.subarray(32)]), addrA), `${ctxEdge} r=0`);
   assertTermsThrows(() => verifyEoaSignature(dig, Uint8Array.from([...validSig.subarray(0, 32), ...new Uint8Array(32), 27]), addrA), `${ctxEdge} s=0`);
   assertTermsThrows(() => verifyEoaSignature(dig, Uint8Array.from([...fromHex(SECP256K1_N.toString(16)), ...validSig.subarray(32)]), addrA), `${ctxEdge} r=N`);
@@ -528,7 +622,58 @@ test('PBT: EIP-712 TradeTerms, PeerAcceptanceV1, and PeerEnvelopeV2 enforce inde
   assertTermsThrows(() => uintWord(U64_MAX + 1n, U64_MAX), `${ctxEdge} overflow uintWord`);
   assertTermsThrows(() => addressWord(ZERO_ADDRESS, false), `${ctxEdge} zero addressWord`);
   assertTermsThrows(() => bytes32Word('A'.repeat(64)), `${ctxEdge} uppercase bytes32Word`);
-  assert.equal(stringWord('abc').byteLength, 32, `${ctxEdge} stringWord 32 bytes`);
+  assert.deepEqual(stringWord('abc'), keccak_256(utf8.encode('abc')), `${ctxEdge} stringWord exact keccak256`);
+
+  // Hostile Uint8Array subclasses overriding subarray(), [Symbol.iterator], and byteLength: intrinsic buffer bytes MUST govern!
+  const sBig = BigInt(`0x${toHex(validSig.subarray(32, 64))}`);
+  const highTwin = Uint8Array.from([
+    ...validSig.subarray(0, 32),
+    ...fromHex((SECP256K1_N - sBig).toString(16).padStart(64, '0')),
+    validSig[64] === 27 ? 28 : 27,
+  ]);
+  class LyingSubarraySig extends Uint8Array {
+    subarray(start, end) {
+      return validSig.subarray(start, end);
+    }
+  }
+  class LyingIteratorSig extends Uint8Array {
+    *[Symbol.iterator]() {
+      yield* validSig;
+    }
+  }
+  class LyingLengthSig extends Uint8Array {
+    get byteLength() {
+      return 65;
+    }
+  }
+  assertTermsThrows(() => verifyEoaSignature(dig, new LyingSubarraySig(highTwin), addrA), `${ctxEdge} subclass subarray tamper refused`);
+  assertTermsThrows(() => verifyEoaSignature(dig, new LyingIteratorSig(highTwin), addrA), `${ctxEdge} subclass iterator tamper refused`);
+  assertTermsThrows(() => verifyEoaSignature(dig, new LyingLengthSig(validSig.subarray(0, 64)), addrA), `${ctxEdge} subclass byteLength tamper refused`);
+  const validBinding = {
+    v: 1,
+    termsHash: dig,
+    role: 'seller',
+    account: addrA,
+    ownMessagingKey: msgA,
+    counterpartyMessagingKey: msgB,
+    notAfterSeconds: '9000',
+  };
+  const validBindSig = signEoaDigest(skA, peerAcceptanceHash(dom, validBinding));
+  const regEdge = makeRegistry('local-evm', 'escrow-v1', '31337', dom.verifyingContract);
+  assertTermsThrows(
+    () => verifyEoaPeerAcceptance(regEdge, dom, t0, {
+      role: 'seller',
+      ownMessagingKey: msgA,
+      counterpartyMessagingKey: msgB,
+      nowSeconds: '1000',
+      envelopeExpiresAtSeconds: '9000',
+    }, {
+      binding: validBinding,
+      termsSignature: new LyingLengthSig(validSig.subarray(0, 64)),
+      bindingSignature: validBindSig,
+    }),
+    `${ctxEdge} peerAcceptance subclass byteLength tamper refused`,
+  );
 
   const erc1271Env = encodeEnvelopeV2({
     v: 2,
@@ -543,15 +688,7 @@ test('PBT: EIP-712 TradeTerms, PeerAcceptanceV1, and PeerEnvelopeV2 enforce inde
     body: {
       terms: 't',
       acceptance: {
-        binding: {
-          v: 1,
-          termsHash: dig,
-          role: 'seller',
-          account: addrA,
-          ownMessagingKey: msgA,
-          counterpartyMessagingKey: msgB,
-          notAfterSeconds: '9000',
-        },
+        binding: validBinding,
         termsSignature: `0x${'aa'.repeat(66)}`,
         bindingSignature: `0x${'bb'.repeat(65)}`,
       },
@@ -563,14 +700,19 @@ test('PBT: EIP-712 TradeTerms, PeerAcceptanceV1, and PeerEnvelopeV2 enforce inde
 test('PBT: BasicEscrow calldata builders, decodeTrade, decodeEscrowLog, stateFromLogs, buildChainObservation, and decodeEscrowRevert enforce exact ABI round-trips and integrity bounds', () => {
   const seeds = [0x9a120001, 0x9a120002];
 
-  // Independent selector & topic verification across all FUNCTION/EVENT/ERROR signatures.
+  // Independent selector & topic verification across ALL FUNCTION, EVENT, and ERROR signatures.
   for (const [name, sig] of Object.entries(FUNCTION_SIGNATURES)) {
     const expected = toHex(keccak_256(utf8.encode(sig)).subarray(0, 4));
-    assert.equal(selectorOf(sig), expected, `tag=wallet-abi-selector fn=${name}`);
+    assert.equal(selectorOf(sig), expected, `seed=0x0 tag=wallet-abi-selector fn=${name}`);
   }
   for (const [name, sig] of Object.entries(EVENT_SIGNATURES)) {
     const expected = toHex(keccak_256(utf8.encode(sig)));
-    assert.equal(topicOf(sig), expected, `tag=wallet-abi-topic ev=${name}`);
+    assert.equal(topicOf(sig), expected, `seed=0x0 tag=wallet-abi-topic ev=${name}`);
+  }
+  assert.deepEqual(ERROR_SIGNATURES, EXPECTED_ERROR_SIGNATURES, 'seed=0x0 tag=wallet-abi-error exact 20 ERROR_SIGNATURES');
+  for (const [name, sig] of Object.entries(EXPECTED_ERROR_SIGNATURES)) {
+    const expected = toHex(keccak_256(utf8.encode(sig)).subarray(0, 4));
+    assert.equal(selectorOf(sig), expected, `seed=0x0 tag=wallet-abi-error err=${name}`);
   }
 
   for (const seed of seeds) {
@@ -587,8 +729,11 @@ test('PBT: BasicEscrow calldata builders, decodeTrade, decodeEscrowLog, stateFro
       const domain = { chainId: String(randInt(rng, 1, 50_000)), verifyingContract: escrow };
       const amount = i === 0 ? U256_MAX.toString() : (BigInt(randInt(rng, 1, 9_999_999)) * 10n ** 15n).toString();
       const deadline = i === 0 ? U64_MAX.toString() : String(randInt(rng, 1000, 9_000_000));
-      const networkId = `net-${randHex(rng, randInt(rng, 1, 20))}`;
-      const deploymentId = `dep-${randHex(rng, randInt(rng, 1, 20))}`;
+      // Exercise single-word AND exact 32-byte, 33-byte (2-word), and 64-byte (2-word exact) dynamic ABI strings!
+      const netLen = i === 0 ? 32 : i === 1 ? 33 : i === 2 ? 64 : randInt(rng, 4, 50);
+      const depLen = i === 0 ? 33 : i === 1 ? 64 : i === 2 ? 32 : randInt(rng, 4, 50);
+      const networkId = `n${randHex(rng, netLen - 1)}`;
+      const deploymentId = `d${randHex(rng, depLen - 1)}`;
       const terms = {
         orderId: randHex(rng, 64),
         revision: String(randInt(rng, 1, 100_000)),
@@ -616,9 +761,12 @@ test('PBT: BasicEscrow calldata builders, decodeTrade, decodeEscrowLog, stateFro
       const expectedFnSel = selectorOf(isNative ? FUNCTION_SIGNATURES.fundNative : FUNCTION_SIGNATURES.fundToken);
       assert.equal(fundCall.data.slice(0, 10), `0x${expectedFnSel}`, `${ctx} fund selector`);
 
-      // Independently decode ABI tuple from fundCall.data!
+      // Independently decode ABI tuple from fundCall.data including multi-word padding & exact total length!
       const bodyHex = fundCall.data.slice(10);
-      assert.equal(bodyHex.length % 64, 0, `${ctx} 32-byte word aligned`);
+      const netPadWords = Math.ceil(netLen / 32);
+      const depPadWords = Math.ceil(depLen / 32);
+      const expectedTotalWords = 1 + 14 + (1 + netPadWords) + (1 + depPadWords);
+      assert.equal(bodyHex.length, expectedTotalWords * 64, `${ctx} exact calldata word count`);
       const wordAt = idx => bodyHex.slice(idx * 64, (idx + 1) * 64);
       assert.equal(BigInt(`0x${wordAt(0)}`), 32n, `${ctx} outer tuple offset=32`);
       // Tuple starts at word 1:
@@ -627,6 +775,7 @@ test('PBT: BasicEscrow calldata builders, decodeTrade, decodeEscrowLog, stateFro
       const netOff = Number(BigInt(`0x${wordAt(3)}`)) / 32;
       const depOff = Number(BigInt(`0x${wordAt(4)}`)) / 32;
       assert.equal(netOff, 14, `${ctx} networkId offset=14*32`);
+      assert.equal(depOff, 14 + 1 + netPadWords, `${ctx} deploymentId offset after padded networkId`);
       assert.equal(`0x${wordAt(5).slice(24)}`, seller, `${ctx} tuple.seller`);
       assert.equal(`0x${wordAt(6).slice(24)}`, buyer, `${ctx} tuple.buyer`);
       assert.equal(BigInt(`0x${wordAt(7)}`), isNative ? 0n : 1n, `${ctx} tuple.assetKind`);
@@ -637,13 +786,15 @@ test('PBT: BasicEscrow calldata builders, decodeTrade, decodeEscrowLog, stateFro
       assert.equal(wordAt(12), terms.sellerNonce, `${ctx} tuple.sellerNonce`);
       assert.equal(BigInt(`0x${wordAt(13)}`).toString(), terms.acceptBeforeSeconds, `${ctx} tuple.acceptBeforeSeconds`);
       assert.equal(BigInt(`0x${wordAt(14)}`).toString(), deadline, `${ctx} tuple.escrowExpirySeconds`);
-      const decodeDynStr = startWord => {
+      const decodeDynStr = (startWord, padWords) => {
         const len = Number(BigInt(`0x${wordAt(startWord)}`));
         const rawHex = bodyHex.slice((startWord + 1) * 64, (startWord + 1) * 64 + len * 2);
+        const padHex = bodyHex.slice((startWord + 1) * 64 + len * 2, (startWord + 1 + padWords) * 64);
+        assert.match(padHex, /^0*$/, `${ctx} dynamic string tail padding zero`);
         return new TextDecoder().decode(fromHex(rawHex));
       };
-      assert.equal(decodeDynStr(1 + netOff), networkId, `${ctx} tuple.networkId decoded`);
-      assert.equal(decodeDynStr(1 + depOff), deploymentId, `${ctx} tuple.deploymentId decoded`);
+      assert.equal(decodeDynStr(1 + netOff, netPadWords), networkId, `${ctx} tuple.networkId decoded`);
+      assert.equal(decodeDynStr(1 + depOff, depPadWords), deploymentId, `${ctx} tuple.deploymentId decoded`);
 
       // Opposite fund builder MUST refuse INVALID_INPUT; tradeIdOf shares identical tuple payload!
       if (isNative) {
@@ -667,7 +818,7 @@ test('PBT: BasicEscrow calldata builders, decodeTrade, decodeEscrowLog, stateFro
       assert.equal(buildWithdraw(escrow, buyer, token).data, `0x${selectorOf(FUNCTION_SIGNATURES.withdraw)}${wordHexFromAddress(buyer)}${wordHexFromAddress(token)}`, `${ctx} withdraw data`);
       assert.equal(buildPendingWithdrawals(escrow, buyer, token).data, `0x${selectorOf(FUNCTION_SIGNATURES.pendingWithdrawals)}${wordHexFromAddress(buyer)}${wordHexFromAddress(token)}`, `${ctx} pendingWithdrawals data`);
 
-      // 2) decodeTrade + tradeMatchesTerms round-trip across absent/funded/released/refunded.
+      // 2) decodeTrade + tradeMatchesTerms round-trip AND single-field mutation sensitivity across all 5 fields!
       const encodeGetTrade = (st, s = seller, d = deadline, b = buyer, tok = token, amt = amount) =>
         st === 0
           ? `0x${'0'.repeat(384)}`
@@ -680,6 +831,21 @@ test('PBT: BasicEscrow calldata builders, decodeTrade, decodeEscrowLog, stateFro
       assertDeepFrozen(decoded, `${ctx} decodeTrade frozen`);
       assert.equal(decoded.state, stateNames[stateIdx], `${ctx} decodeTrade state`);
       assert.equal(tradeMatchesTerms(decoded, terms), stateIdx !== 0, `${ctx} tradeMatchesTerms parity`);
+      if (stateIdx !== 0) {
+        const otherAddr = randNonZeroAddress(rng);
+        const altToken = token === ZERO_ADDRESS ? randNonZeroAddress(rng) : ZERO_ADDRESS;
+        const altAmt = amount === '1' ? '2' : '1';
+        const altDeadline = deadline === '1' ? '2' : '1';
+        for (const [mut, label] of [
+          [{ ...decoded, seller: otherAddr === seller ? buyer : otherAddr }, 'seller'],
+          [{ ...decoded, buyer: otherAddr === buyer ? seller : otherAddr }, 'buyer'],
+          [{ ...decoded, token: altToken }, 'token'],
+          [{ ...decoded, amount: altAmt }, 'amount'],
+          [{ ...decoded, deadline: altDeadline }, 'deadline'],
+        ]) {
+          assert.equal(tradeMatchesTerms(mut, terms), false, `${ctx} tradeMatchesTerms rejects mutated ${label}`);
+        }
+      }
 
       // 3) All 5 EscrowEvent decodings + stateful stateFromLogs + buildChainObservation consistency!
       const caller = randNonZeroAddress(rng);
@@ -742,10 +908,10 @@ test('PBT: BasicEscrow calldata builders, decodeTrade, decodeEscrowLog, stateFro
     }
   }
 
-  // Exhaustive decodeEscrowRevert over ALL 20 ERROR_SIGNATURES + corruption matrix.
+  // Exhaustive decodeEscrowRevert over ALL 20 independent EXPECTED_ERROR_SIGNATURES using independent raw keccak_256 selectors + corruption matrix.
   const ctxRev = 'seed=0x9a1200ff tag=wallet-escrow-reverts-and-edges';
   const rngR = mulberry32(0x9a1200ff);
-  for (const [name, sig] of Object.entries(ERROR_SIGNATURES)) {
+  for (const [name, sig] of Object.entries(EXPECTED_ERROR_SIGNATURES)) {
     const types = sig.slice(sig.indexOf('(') + 1, -1).split(',').filter(Boolean);
     const expectedArgs = [];
     const encodedWords = [];
@@ -772,12 +938,13 @@ test('PBT: BasicEscrow calldata builders, decodeTrade, decodeEscrowLog, stateFro
         encodedWords.push(wordHexFromBigInt(v));
       }
     }
-    const rev = decodeEscrowRevert(`0x${selectorOf(sig)}${encodedWords.join('')}`);
+    const rawSel = toHex(keccak_256(utf8.encode(sig)).subarray(0, 4));
+    const rev = decodeEscrowRevert(`0x${rawSel}${encodedWords.join('')}`);
     assertDeepFrozen(rev, `${ctxRev} revert ${name} frozen`);
     assert.deepEqual(rev, { name, args: expectedArgs }, `${ctxRev} revert ${name} roundtrip`);
   }
 
-  // Illegal log transitions, wrong emitting address, corrupt decodeTrade, corrupt reverts, seller===verifyingContract.
+  // Illegal log transitions, wrong emitting address, corrupt decodeTrade, corrupt reverts (uint8, uint64, dirty address), seller===verifyingContract.
   const esc = `0x${'33'.repeat(20)}`;
   const tid = 'a'.repeat(64);
   const sA = `0x${'11'.repeat(20)}`;
@@ -806,7 +973,9 @@ test('PBT: BasicEscrow calldata builders, decodeTrade, decodeEscrowLog, stateFro
   assertEscrowThrows(() => decodeTrade(`0x${wordHexFromAddress(sA)}${wordHexFromBigInt(10n)}${wordHexFromBigInt(1n)}${wordHexFromAddress(bA)}${wordHexFromAddress(ZERO_ADDRESS)}${wordHexFromBigInt(0n)}`), 'INTEGRITY_FAILURE', `${ctxRev} funded zero amount`);
   assertEscrowThrows(() => decodeEscrowRevert('0xdeadbeef'), 'INTEGRITY_FAILURE', `${ctxRev} unknown revert selector`);
   assertEscrowThrows(() => decodeEscrowRevert('0x1234'), 'INTEGRITY_FAILURE', `${ctxRev} short revert`);
-  assertEscrowThrows(() => decodeEscrowRevert(`0x${selectorOf(ERROR_SIGNATURES.InvalidState)}${tid}${wordHexFromBigInt(256n)}`), 'INTEGRITY_FAILURE', `${ctxRev} uint8 overflow revert`);
+  assertEscrowThrows(() => decodeEscrowRevert(`0x${toHex(keccak_256(utf8.encode(EXPECTED_ERROR_SIGNATURES.InvalidState)).subarray(0, 4))}${tid}${wordHexFromBigInt(256n)}`), 'INTEGRITY_FAILURE', `${ctxRev} uint8 overflow revert`);
+  assertEscrowThrows(() => decodeEscrowRevert(`0x${toHex(keccak_256(utf8.encode(EXPECTED_ERROR_SIGNATURES.DeadlinePassed)).subarray(0, 4))}${wordHexFromBigInt(1n << 64n)}`), 'INTEGRITY_FAILURE', `${ctxRev} uint64 overflow revert`);
+  assertEscrowThrows(() => decodeEscrowRevert(`0x${toHex(keccak_256(utf8.encode(EXPECTED_ERROR_SIGNATURES.Unauthorized)).subarray(0, 4))}01${wordHexFromAddress(sA).slice(2)}`), 'INTEGRITY_FAILURE', `${ctxRev} dirty upper addr revert`);
   assertEscrowThrows(
     () => buildFundNative({ chainId: '31337', verifyingContract: sA }, {
       orderId: tid,
@@ -832,17 +1001,17 @@ test('PBT: BasicEscrow calldata builders, decodeTrade, decodeEscrowLog, stateFro
 test('PBT: verifyEvmAgreementBundle enforces bilateral EOA commitments, SHA-256 bindings, D4 empty capabilities, abort/isCurrent fencing, and zero-getter reflection', async () => {
   const rng = mulberry32(0x9a130001);
 
-  const buildBundle = (i) => {
-    const sellerSk = randSecpKey(rng);
-    const buyerSk = randSecpKey(rng);
+  const buildBundle = (i, opts = {}) => {
+    const sellerSk = opts.sellerSk ?? randSecpKey(rng);
+    const buyerSk = opts.buyerSk ?? randSecpKey(rng);
     const seller = evmAddressOf(sellerSk);
     const buyer = evmAddressOf(buyerSk);
-    const orderId = randHex(rng, 64);
-    const revision = String(randInt(rng, 1, 1000));
+    const orderId = opts.orderId ?? randHex(rng, 64);
+    const revision = opts.revision ?? String(randInt(rng, 1, 1000));
     const privateAgreement = {
       v: 1,
-      orderId,
-      revision,
+      orderId: opts.privOrderId ?? orderId,
+      revision: opts.privRevision ?? revision,
       fiatCurrency: pick(rng, ['USD', 'EUR', 'CAD', 'GBP']),
       fiatMinorUnits: String(randInt(rng, 100, 1_000_000)),
       fiatScale: 2,
@@ -850,8 +1019,8 @@ test('PBT: verifyEvmAgreementBundle enforces bilateral EOA commitments, SHA-256 
       capabilities: [], // D4 core count-zero capabilities
       agreementSalt: randHex(rng, 64),
     };
-    const privHash = toHex(sha256(encodePrivateAgreement(privateAgreement)));
-    const capHash = toHex(sha256(encodeCapabilities(privateAgreement.capabilities)));
+    const privHash = opts.privHashOverride ?? toHex(sha256(encodePrivateAgreement(privateAgreement)));
+    const capHash = opts.capHashOverride ?? toHex(sha256(encodeCapabilities(privateAgreement.capabilities)));
     const domain = { chainId: String(randInt(rng, 1, 50_000)), verifyingContract: randNonZeroAddress(rng) };
     const terms = {
       orderId,
@@ -905,7 +1074,9 @@ test('PBT: verifyEvmAgreementBundle enforces bilateral EOA commitments, SHA-256 
     assert.doesNotMatch(JSON.stringify(res.value), /PRIVATE-INST|agreementSalt|paymentInstructions/, `${ctx} zero private leakage`);
   }
 
-  // Exact fault matrix: hash mismatches, wrong EOA, duplicate role, >2 acceptances, pre/mid-flight abort, isCurrent=false, hostile getters.
+  // Non-shadowed fault matrix: orderId & revision mismatch WITH genuine SHA-256 + valid sigs (isolates evm-agreement.ts:73),
+  // capabilitiesHash mismatch WITH valid sigs (isolates line 85), walletAccount mismatch WITH valid sig (isolates line 76),
+  // lying byteLength Uint8Array subclass, duplicate role, >2 acceptances, pre/mid-flight abort, isCurrent=false, hostile getters.
   const ctxF = 'seed=0x9a1300ff tag=wallet-agreement-faults';
   const base = buildBundle(0);
   const rawBase = { privateAgreement: base.privateAgreement, domain: base.domain, terms: base.terms, acceptances: base.acceptances };
@@ -918,12 +1089,36 @@ test('PBT: verifyEvmAgreementBundle enforces bilateral EOA commitments, SHA-256 
   assertFail(
     await verifyEvmAgreementBundle({ ...rawBase, privateAgreement: { ...base.privateAgreement, paymentInstructions: 'TAMPERED' } }, { isCurrent: () => true }),
     'INTEGRITY_FAILURE',
-    'tampered privateAgreement',
+    'tampered privateAgreement hash mismatch',
   );
+  // Isolate evm-agreement.ts:73 (orderId mismatch & revision mismatch) with matching privateAgreementHash and valid bilateral sigs!
+  const bOrderMis = buildBundle(0, { orderId: 'a'.repeat(64), privOrderId: 'b'.repeat(64) });
   assertFail(
-    await verifyEvmAgreementBundle({ ...rawBase, privateAgreement: { ...base.privateAgreement, orderId: '0'.repeat(64) } }, { isCurrent: () => true }),
+    await verifyEvmAgreementBundle(
+      { privateAgreement: bOrderMis.privateAgreement, domain: bOrderMis.domain, terms: bOrderMis.terms, acceptances: bOrderMis.acceptances },
+      { isCurrent: () => true },
+    ),
     'INTEGRITY_FAILURE',
-    'orderId mismatch',
+    'isolated orderId mismatch with valid privHash and sigs',
+  );
+  const bRevMis = buildBundle(0, { revision: '1', privRevision: '2' });
+  assertFail(
+    await verifyEvmAgreementBundle(
+      { privateAgreement: bRevMis.privateAgreement, domain: bRevMis.domain, terms: bRevMis.terms, acceptances: bRevMis.acceptances },
+      { isCurrent: () => true },
+    ),
+    'INTEGRITY_FAILURE',
+    'isolated revision mismatch with valid privHash and sigs',
+  );
+  // Isolate evm-agreement.ts:85 (capabilitiesHash mismatch) with valid privHash and valid bilateral sigs!
+  const bCapMis = buildBundle(0, { capHashOverride: '0'.repeat(64) });
+  assertFail(
+    await verifyEvmAgreementBundle(
+      { privateAgreement: bCapMis.privateAgreement, domain: bCapMis.domain, terms: bCapMis.terms, acceptances: bCapMis.acceptances },
+      { isCurrent: () => true },
+    ),
+    'INTEGRITY_FAILURE',
+    'isolated capabilitiesHash mismatch with valid sigs',
   );
   assertFail(
     await verifyEvmAgreementBundle({
@@ -933,6 +1128,15 @@ test('PBT: verifyEvmAgreementBundle enforces bilateral EOA commitments, SHA-256 
     'INTEGRITY_FAILURE',
     'acceptance termsHash mismatch',
   );
+  // Isolate evm-agreement.ts:76: acceptance.walletAccount !== terms[role] while keeping valid seller signature!
+  assertFail(
+    await verifyEvmAgreementBundle({
+      ...rawBase,
+      acceptances: [{ ...base.acceptances[0], walletAccount: base.terms.buyer }, base.acceptances[1]],
+    }, { isCurrent: () => true }),
+    'UNAUTHORIZED',
+    'isolated walletAccount mismatch with genuine seller sig',
+  );
   assertFail(
     await verifyEvmAgreementBundle({
       ...rawBase,
@@ -940,6 +1144,19 @@ test('PBT: verifyEvmAgreementBundle enforces bilateral EOA commitments, SHA-256 
     }, { isCurrent: () => true }),
     'UNAUTHORIZED',
     'swapped signature',
+  );
+  class LyingBundleSig extends Uint8Array {
+    get byteLength() {
+      return 65;
+    }
+  }
+  assertFail(
+    await verifyEvmAgreementBundle({
+      ...rawBase,
+      acceptances: [{ ...base.acceptances[0], signature: new LyingBundleSig(base.sellerSig.subarray(0, 64)) }, base.acceptances[1]],
+    }, { isCurrent: () => true }),
+    'INVALID_INPUT',
+    'lying byteLength Uint8Array subclass in acceptance',
   );
   assertFail(
     await verifyEvmAgreementBundle({

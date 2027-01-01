@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ed25519 } from '@noble/curves/ed25519.js';
-import { sha256 } from '@noble/hashes/sha2.js';
+import { sha256, sha512 } from '@noble/hashes/sha2.js';
 import { encodeSolanaTerms } from '../../domain/index.ts';
 import {
   SolanaFailure,
@@ -24,6 +24,8 @@ import {
   SYSTEM_PROGRAM_ID,
   SPL_PROGRAM_ID,
   SPL_2022_PROGRAM_ID,
+  ATA_PROGRAM_ID,
+  LOADER_V3_ID,
   WRAPPED_SOL_MINTS,
   isOnCurve,
   findProgramAddress,
@@ -93,10 +95,21 @@ function mulberry32(seed) {
 }
 
 const HEX = '0123456789abcdef';
+const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const utf8 = new TextEncoder();
+const ED25519_P = (1n << 255n) - 19n;
 const ED25519_L = (1n << 252n) + 27742317777372353535851937790883648493n;
 const ESCROW_DISC = Uint8Array.from([0x1a, 0x5a, 0xc1, 0xda, 0xbc, 0xfb, 0x8b, 0xd3]);
 const PDA_MARKER = utf8.encode('ProgramDerivedAddress');
+const OFFCHAIN_DOMAIN = concatBytes([Uint8Array.of(0xff), utf8.encode('solana offchain')]);
+const IX_DISC = Object.freeze({
+  fundNative: 'ecf06fea0be6652b',
+  fundSpl: '7eaf579ec83b6a50',
+  release: 'fdf90fce1c7fc1f1',
+  refund: '0260b7fb3fd02e2e',
+  payoutNative: '241ed8ee67326263',
+  payoutSpl: '890a23c66dc09e25',
+});
 
 const pick = (rng, list) => list[Math.floor(rng() * list.length)];
 const randInt = (rng, min, max) => min + Math.floor(rng() * (max - min + 1));
@@ -113,12 +126,24 @@ function randHex(rng, length) {
   return out;
 }
 
+function refBase58Encode(bytes) {
+  let num = 0n;
+  for (const b of bytes) num = (num << 8n) | BigInt(b);
+  const chars = [];
+  while (num > 0n) {
+    chars.push(B58[Number(num % 58n)]);
+    num /= 58n;
+  }
+  for (let i = 0; i < bytes.length && bytes[i] === 0; i++) chars.push('1');
+  return chars.reverse().join('');
+}
+
 function randKey58(rng) {
-  return encodeBase58(randBytes(rng, 32));
+  return refBase58Encode(randBytes(rng, 32));
 }
 
 function randOnCurveKey58(rng) {
-  return encodeBase58(ed25519.getPublicKey(randBytes(rng, 32)));
+  return refBase58Encode(ed25519.getPublicKey(randBytes(rng, 32)));
 }
 
 function writeU32LE(buf, off, val) {
@@ -133,6 +158,46 @@ function writeU64LE(buf, off, val) {
   for (let i = 0; i < 8; i++) {
     buf[off + i] = Number(v & 0xffn);
     v >>= 8n;
+  }
+}
+
+function leToBigInt(bytes) {
+  let v = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) v = (v << 8n) | BigInt(bytes[i]);
+  return v;
+}
+
+function bigIntToLe32(val) {
+  const out = new Uint8Array(32);
+  let v = val;
+  for (let i = 0; i < 32; i++) {
+    out[i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  return out;
+}
+
+function nobleCanonicalOnCurve(bytes32) {
+  const y = leToBigInt(bytes32) & ((1n << 255n) - 1n);
+  if (y >= ED25519_P) return null; // non-canonical y: handled separately by dalek mod p
+  try {
+    ed25519.Point.fromBytes(bytes32, true);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function assertIndependentPda(pda, seeds, programIdBytes, ctx) {
+  const derivedBytes = decodeKey(pda.address);
+  assert.equal(isOnCurve(derivedBytes), false, `${ctx} PDA off-curve`);
+  const nobleCheck = nobleCanonicalOnCurve(derivedBytes);
+  if (nobleCheck !== null) assert.equal(nobleCheck, false, `${ctx} noble confirms off-curve`);
+  const expected = sha256(concatBytes([...seeds, Uint8Array.of(pda.bump), programIdBytes, PDA_MARKER]));
+  assert.deepEqual(derivedBytes, expected, `${ctx} independent sha256 seed derivation`);
+  for (let higher = pda.bump + 1; higher <= 255; higher++) {
+    const probe = sha256(concatBytes([...seeds, Uint8Array.of(higher), programIdBytes, PDA_MARKER]));
+    assert.equal(isOnCurve(probe), true, `${ctx} skipped bump=${higher} MUST be on-curve`);
   }
 }
 
@@ -165,6 +230,10 @@ function compareBytes32(a, b) {
 }
 
 test('PBT: Solana codecs and Ed25519 PDA/ATA derivation enforce canonical bijections and maximal bumps', () => {
+  // Known vector anchor for Base58 independence.
+  assert.deepEqual(decodeKey(SYSTEM_PROGRAM_ID), new Uint8Array(32), 'seed=0x0 tag=sol-codec-vec zero key');
+  assert.equal(encodeBase58(new Uint8Array(32)), SYSTEM_PROGRAM_ID, 'seed=0x0 tag=sol-codec-vec sys prog');
+
   const seeds = [0x501a0001, 0x501a0002];
 
   for (const seed of seeds) {
@@ -172,16 +241,22 @@ test('PBT: Solana codecs and Ed25519 PDA/ATA derivation enforce canonical biject
     for (let i = 0; i < 40; i++) {
       const ctx = `seed=0x${seed.toString(16)} tag=sol-codec iter=${i}`;
 
-      // 1) Base58 canonical 32-byte key bijection (including controlled leading zero bytes 0..32).
+      // 1) Base58 canonical 32-byte key bijection cross-checked against independent refBase58Encode.
       const rawKey = randBytes(rng, 32);
       if (i < 10) {
         const leadingZeros = i === 0 ? 32 : i === 1 ? 0 : randInt(rng, 1, 31);
         for (let z = 0; z < leadingZeros; z++) rawKey[z] = 0;
         if (leadingZeros === 0 && rawKey[0] === 0) rawKey[0] = 0xff;
       }
+      const refB58 = refBase58Encode(rawKey);
       const b58 = encodeBase58(rawKey);
+      assert.equal(b58, refB58, `${ctx} encodeBase58 matches independent reference`);
       assert.deepEqual(decodeKey(b58), rawKey, `${ctx} base58 decode roundtrip`);
       assert.equal(canonicalKey(b58), b58, `${ctx} canonicalKey roundtrip`);
+
+      // Cross-check isOnCurve against noble for canonical y < p.
+      const nobleOn = nobleCanonicalOnCurve(rawKey);
+      if (nobleOn !== null) assert.equal(isOnCurve(rawKey), nobleOn, `${ctx} isOnCurve matches noble`);
 
       // 2) Strict RFC 4648 base64 bijection & parity with Buffer.from(..., 'base64').
       const b64Input = randBytes(rng, i % 3 === 0 ? 0 : randInt(rng, 1, 96));
@@ -196,7 +271,7 @@ test('PBT: Solana codecs and Ed25519 PDA/ATA derivation enforce canonical biject
         );
       }
 
-      // 3) Little-endian u64/i64/u32 & decimalU64 bijection.
+      // 3) Little-endian u64/i64/u32 & decimalU64 cross-checked against independent writeU64LE!
       const hi = BigInt(randInt(rng, 0, 0xffff_ffff));
       const lo = BigInt(randInt(rng, 0, 0xffff_ffff));
       const u64Val =
@@ -205,12 +280,15 @@ test('PBT: Solana codecs and Ed25519 PDA/ATA derivation enforce canonical biject
             : i === 2 ? (1n << 63n)
               : i === 3 ? (1n << 63n) - 1n
                 : (hi << 32n) | lo;
+      const refU64 = new Uint8Array(8);
+      writeU64LE(refU64, 0, u64Val);
       const encodedU64 = u64LE(u64Val);
-      assert.equal(readU64(encodedU64, 0), u64Val, `${ctx} u64LE roundtrip`);
-      assert.equal(readUintLE(encodedU64, 0, 8), u64Val, `${ctx} readUintLE roundtrip`);
-      assert.equal(readU32(encodedU64, 0), Number(u64Val & 0xffff_ffffn), `${ctx} readU32 low half`);
+      assert.deepEqual(encodedU64, refU64, `${ctx} u64LE matches independent writeU64LE`);
+      assert.equal(readU64(refU64, 0), u64Val, `${ctx} readU64 matches reference bytes`);
+      assert.equal(readUintLE(refU64, 0, 8), u64Val, `${ctx} readUintLE roundtrip`);
+      assert.equal(readU32(refU64, 0), Number(u64Val & 0xffff_ffffn), `${ctx} readU32 low half`);
       const expectedI64 = u64Val >= (1n << 63n) ? u64Val - (1n << 64n) : u64Val;
-      assert.equal(readI64(encodedU64, 0), expectedI64, `${ctx} readI64 two's complement`);
+      assert.equal(readI64(refU64, 0), expectedI64, `${ctx} readI64 two's complement`);
       assert.equal(decimalU64(u64Val.toString()), u64Val, `${ctx} decimalU64 roundtrip`);
 
       // 4) compact-u16 canonical bijection & exact byte-width rules.
@@ -225,7 +303,7 @@ test('PBT: Solana codecs and Ed25519 PDA/ATA derivation enforce canonical biject
       );
     }
 
-    // 5) Ed25519 isOnCurve + PDA/ATA canonical maximal off-curve bump verification across 15 keysets.
+    // 5) Independent SHA-256 + maximal off-curve bump check across ALL 4 PDA helpers (escrow/vault/ATA/PD).
     for (let j = 0; j < 15; j++) {
       const ctxPda = `seed=0x${seed.toString(16)} tag=sol-pda iter=${j}`;
       const edSeed = randBytes(rng, 32);
@@ -233,41 +311,41 @@ test('PBT: Solana codecs and Ed25519 PDA/ATA derivation enforce canonical biject
       assert.equal(isOnCurve(pub), true, `${ctxPda} real Ed25519 pubkey is on curve`);
 
       const programId = randKey58(rng);
+      const progBytes = decodeKey(programId);
       const seller = encodeBase58(pub);
       const nonceHex = randHex(rng, 64);
+      const mint = randKey58(rng);
+
       const esc = escrowAddress(programId, seller, nonceHex);
       assertDeepFrozen(esc, `${ctxPda} escrow PDA frozen`);
-
-      // Verify PDA is off-curve, equals independent sha256(...), AND every higher bump IS on-curve!
-      const escBytes = decodeKey(esc.address);
-      assert.equal(isOnCurve(escBytes), false, `${ctxPda} escrow PDA is off-curve`);
-      const expectedHash = sha256(concatBytes([
-        utf8.encode('p2p-offramp-escrow-v1'),
-        decodeKey(seller),
-        fromHex32(nonceHex),
-        Uint8Array.of(esc.bump),
-        decodeKey(programId),
-        PDA_MARKER,
-      ]));
-      assert.deepEqual(escBytes, expectedHash, `${ctxPda} escrow PDA independent sha256`);
-      for (let higher = esc.bump + 1; higher <= 255; higher++) {
-        const probe = sha256(concatBytes([
-          utf8.encode('p2p-offramp-escrow-v1'),
-          decodeKey(seller),
-          fromHex32(nonceHex),
-          Uint8Array.of(higher),
-          decodeKey(programId),
-          PDA_MARKER,
-        ]));
-        assert.equal(isOnCurve(probe), true, `${ctxPda} skipped bump=${higher} MUST be on-curve`);
-      }
+      assertIndependentPda(
+        esc,
+        [utf8.encode('p2p-offramp-escrow-v1'), decodeKey(seller), fromHex32(nonceHex)],
+        progBytes,
+        `${ctxPda} escrow`,
+      );
 
       const vlt = vaultAddress(programId, esc.address);
-      assert.equal(isOnCurve(decodeKey(vlt.address)), false, `${ctxPda} vault PDA off-curve`);
-      const ata = associatedTokenAddress(seller, randKey58(rng));
-      assert.equal(isOnCurve(decodeKey(ata.address)), false, `${ctxPda} ATA PDA off-curve`);
+      assertDeepFrozen(vlt, `${ctxPda} vault PDA frozen`);
+      assertIndependentPda(
+        vlt,
+        [utf8.encode('p2p-offramp-vault-v1'), decodeKey(esc.address)],
+        progBytes,
+        `${ctxPda} vault`,
+      );
+
+      const ata = associatedTokenAddress(seller, mint);
+      assertDeepFrozen(ata, `${ctxPda} ATA PDA frozen`);
+      assertIndependentPda(
+        ata,
+        [decodeKey(seller), decodeKey(SPL_PROGRAM_ID), decodeKey(mint)],
+        decodeKey(ATA_PROGRAM_ID),
+        `${ctxPda} ata`,
+      );
+
       const pd = programDataAddress(programId);
-      assert.equal(isOnCurve(decodeKey(pd.address)), false, `${ctxPda} programData PDA off-curve`);
+      assertDeepFrozen(pd, `${ctxPda} programData PDA frozen`);
+      assertIndependentPda(pd, [progBytes], decodeKey(LOADER_V3_ID), `${ctxPda} programData`);
     }
   }
 
@@ -376,9 +454,9 @@ test('PBT: Solana account decoders enforce exact layouts, D5 SPL-only rules, and
       state: ['funded', 'released', 'refunded'][stateIdx],
       paidOut,
       assetKind: isNative ? 'native' : 'spl',
-      seller: encodeBase58(sellerBytes),
-      buyer: encodeBase58(buyerBytes),
-      mint: isNative ? null : encodeBase58(mintBytes),
+      seller: refBase58Encode(sellerBytes),
+      buyer: refBase58Encode(buyerBytes),
+      mint: isNative ? null : refBase58Encode(mintBytes),
       tokenProgram: isNative ? null : SPL_PROGRAM_ID,
       amountBaseUnits: amount.toString(),
       deadlineSeconds: deadline.toString(),
@@ -400,7 +478,7 @@ test('PBT: Solana account decoders enforce exact layouts, D5 SPL-only rules, and
     assertDeepFrozen(ta, `${ctx} tokenAccount frozen`);
     assert.deepEqual(
       ta,
-      { mint: encodeBase58(taMint), owner: encodeBase58(taOwner), amount: taAmount, frozen: taFrozen },
+      { mint: refBase58Encode(taMint), owner: refBase58Encode(taOwner), amount: taAmount, frozen: taFrozen },
       `${ctx} tokenAccount parity`,
     );
 
@@ -419,7 +497,7 @@ test('PBT: Solana account decoders enforce exact layouts, D5 SPL-only rules, and
     assertDeepFrozen(mint, `${ctx} mint frozen`);
     assert.deepEqual(
       mint,
-      { decimals, freezeAuthority: hasFreeze ? encodeBase58(freezeAuth) : null },
+      { decimals, freezeAuthority: hasFreeze ? refBase58Encode(freezeAuth) : null },
       `${ctx} mint parity`,
     );
 
@@ -448,7 +526,7 @@ test('PBT: Solana account decoders enforce exact layouts, D5 SPL-only rules, and
           : null;
     assert.equal(escrowRentMinimum(rentBuf), expectedEscRent, `${ctx} escrowRentMinimum`);
 
-    // ProgramData & ProgramAccount parity + elf-to-region SHA-256 identity.
+    // ProgramData & ProgramAccount parity cross-checked against independent raw sha256(pdBuf[45..])!
     const elf = randBytes(rng, randInt(rng, 1, 128));
     const padLen = randInt(rng, 0, 64);
     const pdLen = PROGRAM_DATA_HEADER_BYTES + elf.length + padLen;
@@ -457,11 +535,12 @@ test('PBT: Solana account decoders enforce exact layouts, D5 SPL-only rules, and
     writeU64LE(pdBuf, 4, slot);
     pdBuf[12] = 0; // immutable (authority None)
     pdBuf.set(elf, PROGRAM_DATA_HEADER_BYTES);
-    const expectedDigest = programDataSha256FromElf(elf, pdLen);
-    assert.equal(programDataSha256(pdBuf), expectedDigest, `${ctx} programDataSha256 matches elf+padding`);
+    const rawSha = hex(sha256(pdBuf.subarray(PROGRAM_DATA_HEADER_BYTES)));
+    assert.equal(programDataSha256(pdBuf), rawSha, `${ctx} programDataSha256 matches raw sha256`);
+    assert.equal(programDataSha256FromElf(elf, pdLen), rawSha, `${ctx} fromElf matches raw sha256`);
     assert.deepEqual(
       decodeProgramData(pdBuf),
-      { deploySlot: slot, sha256: expectedDigest },
+      { deploySlot: slot, sha256: rawSha },
       `${ctx} decodeProgramData parity`,
     );
 
@@ -469,11 +548,11 @@ test('PBT: Solana account decoders enforce exact layouts, D5 SPL-only rules, and
     const ptrBytes = randBytes(rng, 32);
     writeU32LE(progBuf, 0, 2);
     progBuf.set(ptrBytes, 4);
-    assert.equal(decodeProgramAccount(progBuf), encodeBase58(ptrBytes), `${ctx} decodeProgramAccount`);
+    assert.equal(decodeProgramAccount(progBuf), refBase58Encode(ptrBytes), `${ctx} decodeProgramAccount`);
   }
 
-  // D5 layout refusal matrix: Token-2022, paidOut while funded, amount=0, delegate/native/close,
-  // upgradeable ProgramData, and exact 1 MiB + 1 ProgramData region cap.
+  // D5 layout refusal matrix: Token-2022, paidOut while funded, amount=0, TokenAccount/Mint guards,
+  // upgradeable ProgramData, and non-shadowed exact 1 MiB vs 1 MiB + 1 ProgramData region cap.
   const ctxEdge = 'seed=0x501b00ff tag=sol-layout-edges';
   const validSplEsc = new Uint8Array(ESCROW_BYTES);
   validSplEsc.set(ESCROW_DISC, 0);
@@ -523,16 +602,38 @@ test('PBT: Solana account decoders enforce exact layouts, D5 SPL-only rules, and
     assertSolanaThrows(() => decodeTokenAccount(mutated), 'INTEGRITY_FAILURE', `${ctxEdge} ta ${label}`);
   }
 
-  // Upgradeable ProgramData refused by decodeProgramData; exact 1 MiB + 1 refused.
+  // MintV1 negative guards: uninitialized (0/2), invalid mintAuthority / freezeAuthority COption tag 2.
+  const baseMint = new Uint8Array(MINT_BYTES);
+  baseMint[45] = 1;
+  for (const [mutator, label] of [
+    [b => { b[45] = 0; }, 'uninitialized-0'],
+    [b => { b[45] = 2; }, 'invalid-init-2'],
+    [b => { writeU32LE(b, 0, 2); }, 'bad-mintAuth-coption'],
+    [b => { writeU32LE(b, 46, 2); }, 'bad-freezeAuth-coption'],
+  ]) {
+    const mutated = baseMint.slice();
+    mutator(mutated);
+    assertSolanaThrows(() => decodeMint(mutated), 'INTEGRITY_FAILURE', `${ctxEdge} mint ${label}`);
+  }
+
+  // Upgradeable ProgramData refused; non-shadowed exact 1 MiB accepted vs 1 MiB + 1 refused (valid tag=3!).
   const upgPd = new Uint8Array(PROGRAM_DATA_HEADER_BYTES + 1);
   writeU32LE(upgPd, 0, 3);
   upgPd[12] = 1;
   assertSolanaThrows(() => decodeProgramData(upgPd), 'INTEGRITY_FAILURE', `${ctxEdge} upgradeable PD`);
-  assertSolanaThrows(
-    () => programDataSha256(new Uint8Array(PROGRAM_DATA_HEADER_BYTES + MAX_PROGRAM_DATA_REGION_BYTES + 1)),
-    'INTEGRITY_FAILURE',
-    `${ctxEdge} ProgramData > 1 MiB refused`,
-  );
+
+  const exact1m = new Uint8Array(PROGRAM_DATA_HEADER_BYTES + MAX_PROGRAM_DATA_REGION_BYTES);
+  writeU32LE(exact1m, 0, 3);
+  exact1m[12] = 0;
+  exact1m[PROGRAM_DATA_HEADER_BYTES] = 0x7f;
+  const expected1mHash = hex(sha256(exact1m.subarray(PROGRAM_DATA_HEADER_BYTES)));
+  assert.equal(programDataSha256(exact1m), expected1mHash, `${ctxEdge} exact 1 MiB PD accepted`);
+  assert.equal(decodeProgramData(exact1m).sha256, expected1mHash, `${ctxEdge} exact 1 MiB decodePD ok`);
+
+  const over1m = new Uint8Array(PROGRAM_DATA_HEADER_BYTES + MAX_PROGRAM_DATA_REGION_BYTES + 1);
+  writeU32LE(over1m, 0, 3);
+  over1m[12] = 0;
+  assertSolanaThrows(() => programDataSha256(over1m), 'INTEGRITY_FAILURE', `${ctxEdge} 1 MiB + 1 PD refused`);
   assertSolanaThrows(
     () => programDataSha256FromElf(Uint8Array.of(1), PROGRAM_DATA_HEADER_BYTES + MAX_PROGRAM_DATA_REGION_BYTES + 1),
     'INVALID_INPUT',
@@ -614,13 +715,46 @@ test('PBT: bindSolanaTrade, D5 builders, and LegacyMessage enforce SPL-only, bra
     assert.equal(isBoundSolanaTrade({ ...bound }), false, `${ctx} shallow clone unbranded`);
     assert.equal(isBoundSolanaTrade(structuredClone(bound)), false, `${ctx} structuredClone unbranded`);
 
-    // Unsigned instruction builders: verify branding, 200-byte FundArgs, and zero SystemProgram ixs.
+    // Verify exact discriminators, decoded 192-byte FundArgs fields, and full account metas across all 5 ixs.
     const sellerAta = randKey58(rng);
     const fundRes = isNative ? buildFundNative(bound) : buildFundSpl(bound, sellerAta);
     assert.equal(fundRes.ok, true, `${ctx} fund ix ok`);
-    assert.equal(fundRes.value.programId, programId, `${ctx} fund programId`);
-    assert.equal(fundRes.value.data.length, 200, `${ctx} 8-byte disc + 192-byte FundArgs`);
-    assert.notEqual(fundRes.value.programId, SYSTEM_PROGRAM_ID, `${ctx} never System Program`);
+    const fundIx = fundRes.value;
+    assert.equal(fundIx.programId, programId, `${ctx} fund programId`);
+    assert.equal(fundIx.data.length, 200, `${ctx} 8-byte disc + 192-byte FundArgs`);
+    assert.equal(hex(fundIx.data.subarray(0, 8)), isNative ? IX_DISC.fundNative : IX_DISC.fundSpl, `${ctx} fund disc`);
+    // Independently decode all 9 fields of FundArgs (192 bytes starting at offset 8).
+    const args = fundIx.data.subarray(8);
+    assert.equal(hex(args.subarray(0, 32)), terms.orderId, `${ctx} FundArgs.orderId`);
+    assert.equal(refBase58Encode(args.subarray(32, 64)), terms.buyer, `${ctx} FundArgs.buyer`);
+    assert.equal(hex(args.subarray(64, 96)), terms.privateAgreementHash, `${ctx} FundArgs.privHash`);
+    assert.equal(hex(args.subarray(96, 128)), terms.capabilitiesHash, `${ctx} FundArgs.capHash`);
+    assert.equal(hex(args.subarray(128, 160)), terms.sellerNonce, `${ctx} FundArgs.sellerNonce`);
+    assert.equal(leToBigInt(args.subarray(160, 168)).toString(), terms.revision, `${ctx} FundArgs.revision`);
+    assert.equal(leToBigInt(args.subarray(168, 176)).toString(), terms.amountBaseUnits, `${ctx} FundArgs.amount`);
+    assert.equal(leToBigInt(args.subarray(176, 184)).toString(), terms.acceptBeforeSeconds, `${ctx} FundArgs.accept`);
+    assert.equal(leToBigInt(args.subarray(184, 192)).toString(), terms.escrowExpirySeconds, `${ctx} FundArgs.expiry`);
+
+    if (isNative) {
+      assert.deepEqual(fundIx.accounts, [
+        { pubkey: seller, isSigner: true, isWritable: true },
+        { pubkey: bound.escrow.address, isSigner: false, isWritable: true },
+        { pubkey: buyer, isSigner: false, isWritable: true },
+        { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+      ], `${ctx} buildFundNative exact accounts`);
+    } else {
+      assert.deepEqual(fundIx.accounts, [
+        { pubkey: seller, isSigner: true, isWritable: true },
+        { pubkey: bound.escrow.address, isSigner: false, isWritable: true },
+        { pubkey: mint, isSigner: false, isWritable: false },
+        { pubkey: sellerAta, isSigner: false, isWritable: true },
+        { pubkey: bound.vault.address, isSigner: false, isWritable: true },
+        { pubkey: SPL_PROGRAM_ID, isSigner: false, isWritable: false },
+        { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+      ], `${ctx} buildFundSpl exact accounts`);
+    }
+
+    assert.notEqual(fundIx.programId, SYSTEM_PROGRAM_ID, `${ctx} never System Program`);
     assertCoreFailed(
       isNative ? buildFundSpl(bound, sellerAta) : buildFundNative(bound),
       'INVALID_INPUT',
@@ -632,25 +766,51 @@ test('PBT: bindSolanaTrade, D5 builders, and LegacyMessage enforce SPL-only, bra
     const refIx = buildRefund(bound).value;
     const payRelIx = buildPayout(bound, 'released').value;
     const payRefIx = buildPayout(bound, 'refunded').value;
-    assert.equal(relIx.accounts[0].pubkey, seller, `${ctx} release seller signer`);
-    assert.equal(relIx.accounts[0].isSigner, true, `${ctx} release seller isSigner`);
-    assert.equal(relIx.accounts[0].isWritable, false, `${ctx} release seller read-only`);
-    assert.equal(refIx.accounts.length, 1, `${ctx} permissionless refund single account`);
-    assert.equal(refIx.accounts[0].isSigner, false, `${ctx} refund no signer`);
+    assert.equal(hex(relIx.data), IX_DISC.release, `${ctx} release disc`);
+    assert.deepEqual(relIx.accounts, [
+      { pubkey: seller, isSigner: true, isWritable: false },
+      { pubkey: bound.escrow.address, isSigner: false, isWritable: true },
+    ], `${ctx} release exact accounts`);
+    assert.equal(hex(refIx.data), IX_DISC.refund, `${ctx} refund disc`);
+    assert.deepEqual(refIx.accounts, [
+      { pubkey: bound.escrow.address, isSigner: false, isWritable: true },
+    ], `${ctx} refund exact accounts`);
+    const expPayDisc = isNative ? IX_DISC.payoutNative : IX_DISC.payoutSpl;
+    assert.equal(hex(payRelIx.data), expPayDisc, `${ctx} payout released disc`);
+    assert.equal(hex(payRefIx.data), expPayDisc, `${ctx} payout refunded disc`);
+
     if (isNative) {
-      assert.equal(payRelIx.accounts[1].pubkey, buyer, `${ctx} native release pays buyer`);
-      assert.equal(payRefIx.accounts[1].pubkey, seller, `${ctx} native refund pays seller`);
+      assert.deepEqual(payRelIx.accounts, [
+        { pubkey: bound.escrow.address, isSigner: false, isWritable: true },
+        { pubkey: buyer, isSigner: false, isWritable: true },
+      ], `${ctx} native release payout accounts`);
+      assert.deepEqual(payRefIx.accounts, [
+        { pubkey: bound.escrow.address, isSigner: false, isWritable: true },
+        { pubkey: seller, isSigner: false, isWritable: true },
+      ], `${ctx} native refund payout accounts`);
     } else {
-      assert.equal(
-        payRelIx.accounts[3].pubkey,
-        associatedTokenAddress(buyer, mint).address,
-        `${ctx} spl release pays buyer ATA`,
+      const buyerAta = associatedTokenAddress(buyer, mint);
+      const sellerAtaPayout = associatedTokenAddress(seller, mint);
+      assertIndependentPda(
+        buyerAta,
+        [decodeKey(buyer), decodeKey(SPL_PROGRAM_ID), decodeKey(mint)],
+        decodeKey(ATA_PROGRAM_ID),
+        `${ctx} payout buyer ATA`,
       );
-      assert.equal(
-        payRefIx.accounts[3].pubkey,
-        associatedTokenAddress(seller, mint).address,
-        `${ctx} spl refund pays seller ATA`,
-      );
+      assert.deepEqual(payRelIx.accounts, [
+        { pubkey: bound.escrow.address, isSigner: false, isWritable: true },
+        { pubkey: bound.vault.address, isSigner: false, isWritable: true },
+        { pubkey: mint, isSigner: false, isWritable: false },
+        { pubkey: buyerAta.address, isSigner: false, isWritable: true },
+        { pubkey: SPL_PROGRAM_ID, isSigner: false, isWritable: false },
+      ], `${ctx} spl release payout accounts`);
+      assert.deepEqual(payRefIx.accounts, [
+        { pubkey: bound.escrow.address, isSigner: false, isWritable: true },
+        { pubkey: bound.vault.address, isSigner: false, isWritable: true },
+        { pubkey: mint, isSigner: false, isWritable: false },
+        { pubkey: sellerAtaPayout.address, isSigner: false, isWritable: true },
+        { pubkey: SPL_PROGRAM_ID, isSigner: false, isWritable: false },
+      ], `${ctx} spl refund payout accounts`);
       assertCoreFailed(
         buildFundSpl(bound, bound.escrow.address),
         'INVALID_INPUT',
@@ -664,35 +824,14 @@ test('PBT: bindSolanaTrade, D5 builders, and LegacyMessage enforce SPL-only, bra
       assertCoreFailed(buildFundSpl(bound, mint), 'INVALID_INPUT', `${ctx} sellerTokenAccount===mint`);
     }
 
-    // Legacy message compile -> parse -> decompile round-trip & canonical 4-group key ordering + flag OR.
+    // Legacy message compile -> parse -> decompile round-trip on D5 instructions.
     const recentBlockhash = randKey58(rng);
-    const ixs = [fundRes.value, relIx, payRelIx];
+    const ixs = [fundIx, relIx, payRelIx];
     const msgBytes = compileLegacyMessage(seller, ixs, recentBlockhash);
     const parsedMsg = parseLegacyMessage(msgBytes);
     assertDeepFrozen(parsedMsg, `${ctx} parsedMsg frozen`);
     assert.equal(parsedMsg.accountKeys[0], seller, `${ctx} feePayer is key[0]`);
     assert.equal(parsedMsg.recentBlockhash, recentBlockhash, `${ctx} blockhash preserved`);
-    assert.equal(new Set(parsedMsg.accountKeys).size, parsedMsg.accountKeys.length, `${ctx} unique keys`);
-
-    // Independently check strict bytewise ascending order within each of the 4 CompiledKeys groups.
-    const { numRequiredSignatures: sCnt, numReadonlySigned: roS, numReadonlyUnsigned: roU } = parsedMsg.header;
-    const totalKeys = parsedMsg.accountKeys.length;
-    const groupRanges = [
-      [1, sCnt - roS],
-      [sCnt - roS, sCnt],
-      [sCnt, totalKeys - roU],
-      [totalKeys - roU, totalKeys],
-    ];
-    for (const [start, end] of groupRanges) {
-      for (let k = start + 1; k < end; k++) {
-        assert.ok(
-          compareBytes32(decodeKey(parsedMsg.accountKeys[k - 1]), decodeKey(parsedMsg.accountKeys[k])) < 0,
-          `${ctx} canonical ascending key bytes at ${k - 1}..${k}`,
-        );
-      }
-    }
-
-    // Decompiled instructions preserve exact programId, pubkeys, data, and OR-ed flags (seller writable).
     const decompiled = decompileInstructions(parsedMsg);
     assert.equal(decompiled.length, ixs.length, `${ctx} instruction count`);
     for (let k = 0; k < ixs.length; k++) {
@@ -705,26 +844,85 @@ test('PBT: bindSolanaTrade, D5 builders, and LegacyMessage enforce SPL-only, bra
       );
     }
     assert.equal(decompiled[1].accounts[0].isWritable, true, `${ctx} seller flag OR-ed to writable`);
-
-    // unsignedTransaction + encodeTransaction + decodeTransaction wire round-trip.
-    const unsignedWire = unsignedTransaction(msgBytes);
-    const decUnsigned = decodeTransaction(unsignedWire);
-    assert.equal(decUnsigned.signatures.length, sCnt, `${ctx} unsigned sig slot count`);
-    assert.equal(
-      decUnsigned.signatures.every(sig => sig.every(b => b === 0)),
-      true,
-      `${ctx} unsigned sigs all-zero`,
-    );
-    assert.deepEqual(decUnsigned.message, msgBytes, `${ctx} unsigned message bytes identical`);
-
-    const fakeSigs = Array.from({ length: sCnt }, () => randBytes(rng, SIGNATURE_BYTES));
-    const signedWire = encodeTransaction(fakeSigs, msgBytes);
-    const decSigned = decodeTransaction(signedWire);
-    assert.deepEqual(decSigned.signatures, fakeSigs, `${ctx} signed sigs preserved`);
-    assert.deepEqual(decSigned.message, msgBytes, `${ctx} signed message preserved`);
   }
 
-  // Exact D5 binding refusal matrix & exact 1232 vs 1233 transaction packet boundary!
+  // Dedicated multi-signer 4-group LegacyMessage & multi-signature wire transaction PBT (12 trials):
+  // populates ALL 4 CompiledKeys groups (Groups 0, 1, 2, 3 all non-empty!) + non-feePayer flag OR-ing.
+  for (let m = 0; m < 12; m++) {
+    const ctxM = `seed=0x501c0001 tag=sol-multisig-msg iter=${m}`;
+    const keys = [];
+    const seen = new Set();
+    while (keys.length < 11) {
+      const k = randKey58(rng);
+      if (!seen.has(k)) { seen.add(k); keys.push(k); }
+    }
+    const [payer, ws1, ws2, rs1, rs2, wn1, wn2, rn1, rn2, progA, progB] = keys;
+    // ws1 appears readonly-signer in ix1 and writable-non-signer in ix2 -> MUST promote to Group 0 (writable signer)!
+    // wn1 appears readonly-non-signer in ix1 and writable-non-signer in ix2 -> MUST promote to Group 2!
+    const multiIxs = [
+      {
+        programId: progA,
+        accounts: [
+          { pubkey: ws1, isSigner: true, isWritable: false },
+          { pubkey: ws2, isSigner: true, isWritable: true },
+          { pubkey: rs1, isSigner: true, isWritable: false },
+          { pubkey: wn1, isSigner: false, isWritable: false },
+          { pubkey: rn1, isSigner: false, isWritable: false },
+        ],
+        data: randBytes(rng, 12),
+      },
+      {
+        programId: progB,
+        accounts: [
+          { pubkey: ws1, isSigner: false, isWritable: true },
+          { pubkey: rs2, isSigner: true, isWritable: false },
+          { pubkey: wn1, isSigner: false, isWritable: true },
+          { pubkey: wn2, isSigner: false, isWritable: true },
+          { pubkey: rn2, isSigner: false, isWritable: false },
+        ],
+        data: randBytes(rng, 16),
+      },
+    ];
+    const bhM = randKey58(rng);
+    const msgM = compileLegacyMessage(payer, multiIxs, bhM);
+    const parsedM = parseLegacyMessage(msgM);
+    // Header: 5 signers (payer, ws1, ws2, rs1, rs2), 2 readonly signed, 4 readonly unsigned (rn1, rn2, progA, progB).
+    assert.deepEqual(
+      parsedM.header,
+      { numRequiredSignatures: 5, numReadonlySigned: 2, numReadonlyUnsigned: 4 },
+      `${ctxM} exact 4-group header`,
+    );
+    assert.equal(parsedM.accountKeys[0], payer, `${ctxM} payer at index 0`);
+    const groupRanges = [[1, 3], [3, 5], [5, 7], [7, 11]];
+    for (const [start, end] of groupRanges) {
+      assert.ok(end - start >= 2, `${ctxM} non-empty group [${start},${end})`);
+      for (let k = start + 1; k < end; k++) {
+        assert.ok(
+          compareBytes32(decodeKey(parsedM.accountKeys[k - 1]), decodeKey(parsedM.accountKeys[k])) < 0,
+          `${ctxM} ascending key bytes at ${k - 1}..${k}`,
+        );
+      }
+    }
+    const decM = decompileInstructions(parsedM);
+    // ws1 promoted to signer+writable in both instructions; rs1/rs2 stay signer+readonly; wn1 promoted to writable.
+    assert.deepEqual(decM[0].accounts[0], { pubkey: ws1, isSigner: true, isWritable: true }, `${ctxM} ws1 promoted`);
+    assert.deepEqual(decM[0].accounts[2], { pubkey: rs1, isSigner: true, isWritable: false }, `${ctxM} rs1 ro signer`);
+    assert.deepEqual(decM[0].accounts[3], { pubkey: wn1, isSigner: false, isWritable: true }, `${ctxM} wn1 promoted`);
+    assert.deepEqual(decM[1].accounts[1], { pubkey: rs2, isSigner: true, isWritable: false }, `${ctxM} rs2 ro signer`);
+
+    // Multi-sig wire transaction round-trip (5 signatures)!
+    const unsignedM = unsignedTransaction(msgM);
+    const decUnsM = decodeTransaction(unsignedM);
+    assert.equal(decUnsM.signatures.length, 5, `${ctxM} 5 zero sig slots`);
+    assert.equal(decUnsM.signatures.every(s => s.every(b => b === 0)), true, `${ctxM} all-zero unsigned`);
+    const sigs5 = Array.from({ length: 5 }, () => randBytes(rng, SIGNATURE_BYTES));
+    const wireM = encodeTransaction(sigs5, msgM);
+    const decWireM = decodeTransaction(wireM);
+    assert.deepEqual(decWireM.signatures, sigs5, `${ctxM} 5 signatures preserved`);
+    assert.deepEqual(decWireM.message, msgM, `${ctxM} message preserved`);
+  }
+
+  // Exact D5 binding refusal matrix & non-shadowed 1232 vs 1233 wire transaction packet boundary!
   const ctxD5 = 'seed=0x501c00ff tag=sol-d5-and-packet-edges';
   const prog = randKey58(rng);
   const gen = randKey58(rng);
@@ -852,7 +1050,7 @@ test('PBT: bindSolanaTrade, D5 builders, and LegacyMessage enforce SPL-only, bra
   );
   assert.equal(solGetterHits, 0, `${ctxD5} zero getter invocations`);
 
-  // Exact MAX_TRANSACTION_BYTES (1232 ok vs 1233 LIMIT_EXCEEDED) & wire sanitization checks.
+  // Exact MAX_TRANSACTION_BYTES (1232 ok vs 1233 LIMIT_EXCEEDED) & non-shadowed valid 1233B wire decode!
   const bh = randKey58(rng);
   const baseMsg = compileLegacyMessage(sel, [{ programId: prog, accounts: [], data: new Uint8Array(0) }], bh);
   const baseWireLen = unsignedTransaction(baseMsg).length; // 1 + 64 + baseMsg.length
@@ -878,7 +1076,23 @@ test('PBT: bindSolanaTrade, D5 builders, and LegacyMessage enforce SPL-only, bra
     'LIMIT_EXCEEDED',
     `${ctxD5} exact 1233-byte wire tx refused`,
   );
-  // Versioned prefix bit 0x80, trailing byte, and oversized decodeTransaction refused.
+  // Syntactically valid 1168B legacy message (passes parseLegacyMessage) + 65B sig header = 1233B wire tx!
+  const dataLenOff = exactMsg.length - exactDataLen - 2;
+  const msg1168 = concatBytes([
+    exactMsg.subarray(0, dataLenOff),
+    encodeCompactU16(exactDataLen + 1),
+    new Uint8Array(exactDataLen + 1).fill(0x55),
+  ]);
+  assert.equal(parseLegacyMessage(msg1168).instructions[0].data.length, exactDataLen + 1, `${ctxD5} 1168B msg valid`);
+  const wire1233 = unsignedTransaction(msg1168);
+  assert.equal(wire1233.length, MAX_TRANSACTION_BYTES + 1, `${ctxD5} syntactically valid 1233B wire`);
+  assertSolanaThrows(
+    () => decodeTransaction(wire1233),
+    'INTEGRITY_FAILURE',
+    `${ctxD5} decodeTransaction 1233B refused`,
+  );
+
+  // Versioned prefix bit 0x80 and trailing byte refused.
   const versioned = exactMsg.slice();
   versioned[0] |= 0x80;
   assertSolanaThrows(() => parseLegacyMessage(versioned), 'INTEGRITY_FAILURE', `${ctxD5} versioned prefix`);
@@ -887,17 +1101,12 @@ test('PBT: bindSolanaTrade, D5 builders, and LegacyMessage enforce SPL-only, bra
     'INTEGRITY_FAILURE',
     `${ctxD5} trailing byte refused`,
   );
-  assertSolanaThrows(
-    () => decodeTransaction(new Uint8Array(MAX_TRANSACTION_BYTES + 1)),
-    'INTEGRITY_FAILURE',
-    `${ctxD5} decodeTransaction 1233 refused`,
-  );
 });
 
 test('PBT: sRFC #3 off-chain messages, strict Ed25519, and Solana funding/settlement windows invariants', () => {
   const rng = mulberry32(0x501d0001);
 
-  // 1) sRFC #3 off-chain message bijection + bytewise signer sort + strict Ed25519 batch verification.
+  // 1) sRFC #3 off-chain message bijection + full 18-byte domain/header check + strict Ed25519 verification.
   for (let i = 0; i < 20; i++) {
     const ctx = `seed=0x501d0001 tag=sol-offchain-ed25519 iter=${i}`;
     const skA = randBytes(rng, 32);
@@ -912,7 +1121,9 @@ test('PBT: sRFC #3 off-chain messages, strict Ed25519, and Solana funding/settle
     }
 
     const encoded = encodeOffchainMessageV1(signersIn, body);
-    assert.equal(encoded[0], 0xff, `${ctx} 0xff transaction-incompatible prefix`);
+    assert.deepEqual(encoded.subarray(0, 16), OFFCHAIN_DOMAIN, `${ctx} exact 16-byte signing domain`);
+    assert.equal(encoded[16], 1, `${ctx} offchain version=1`);
+    assert.equal(encoded[17], signersIn.length, `${ctx} signer count byte`);
     const decoded = decodeOffchainMessageV1(encoded);
     assertDeepFrozen(decoded, `${ctx} decoded frozen`);
     assert.deepEqual(decoded.body, body, `${ctx} body preserved`);
@@ -936,18 +1147,13 @@ test('PBT: sRFC #3 off-chain messages, strict Ed25519, and Solana funding/settle
     );
 
     // S + L malleability check (S < L < 2^253 so S + L fits in 32 bytes).
-    let sVal = 0n;
-    for (let b = 31; b >= 0; b--) sVal = (sVal << 8n) | BigInt(sig1[32 + b]);
-    let sPlusL = sVal + ED25519_L;
-    const mallSig = sig1.slice();
-    for (let b = 0; b < 32; b++) {
-      mallSig[32 + b] = Number(sPlusL & 0xffn);
-      sPlusL >>= 8n;
-    }
+    const sVal = leToBigInt(sig1.subarray(32, 64));
+    const mallSig = concatBytes([sig1.subarray(0, 32), bigIntToLe32(sVal + ED25519_L)]);
     assert.equal(verifyEd25519Strict(mallSig, encoded, pkA), false, `${ctx} S+L scalar refused`);
   }
 
-  // Off-chain message bounds (1232 ok vs 1233 LIMIT_EXCEEDED), unsorted signers, small-order identity key.
+  // Off-chain decode/encode bounds (1232 ok vs 1233 LIMIT_EXCEEDED), bad domain, non-ASCII body,
+  // lying Uint8Array subclass, and NON-SHADOWED small-order + mixed-order torsion Ed25519 forgeries!
   const ctxOff = 'seed=0x501d00ff tag=sol-offchain-edges';
   const k1 = new Uint8Array(32).fill(1);
   const k2 = new Uint8Array(32).fill(2);
@@ -962,7 +1168,32 @@ test('PBT: sRFC #3 off-chain messages, strict Ed25519, and Solana funding/settle
     'LIMIT_EXCEEDED',
     `${ctxOff} exact 1233 refused`,
   );
+  assertSolanaThrows(
+    () => decodeOffchainMessageV1(new Uint8Array(MAX_OFFCHAIN_MESSAGE_BYTES + 1)),
+    'LIMIT_EXCEEDED',
+    `${ctxOff} decode 1233 LIMIT_EXCEEDED`,
+  );
+  class LyingOffchainBytes extends Uint8Array {
+    get length() { return 60; }
+  }
+  assertSolanaThrows(
+    () => decodeOffchainMessageV1(new LyingOffchainBytes(MAX_OFFCHAIN_MESSAGE_BYTES + 1)),
+    'LIMIT_EXCEEDED',
+    `${ctxOff} lying length subclass caught via intrinsic byteLength`,
+  );
   const validTwo = encodeOffchainMessageV1([k1, k2], utf8.encode('ok'));
+  const badDom = validTwo.slice();
+  badDom[15] ^= 1;
+  assertSolanaThrows(() => decodeOffchainMessageV1(badDom), 'INVALID_INPUT', `${ctxOff} bad domain`);
+  for (const badByte of [0x00, 0x0d, 0x7f, 0x80]) {
+    const badBody = validTwo.slice();
+    badBody[badBody.length - 1] = badByte;
+    assertSolanaThrows(
+      () => decodeOffchainMessageV1(badBody),
+      'INVALID_INPUT',
+      `${ctxOff} non-profile body 0x${badByte.toString(16)}`,
+    );
+  }
   const unsorted = validTwo.slice();
   unsorted.set(k2, 18);
   unsorted.set(k1, 50);
@@ -970,14 +1201,52 @@ test('PBT: sRFC #3 off-chain messages, strict Ed25519, and Solana funding/settle
   const badVer = validTwo.slice();
   badVer[16] = 2;
   assertSolanaThrows(() => decodeOffchainMessageV1(badVer), 'UNSUPPORTED_VERSION', `${ctxOff} version 2`);
-  // Small-order identity point [1, 0...0] refused without throwing!
-  const idPoint = new Uint8Array(32);
-  idPoint[0] = 1;
+
+  // Non-shadowed small-order forgery (isolates A.isSmallOrder() at offchain.ts:106):
+  // R = [1]B (prime-order, !R.isSmallOrder()), S = 1, A = identity [1, 0...0] -> [1]B === R + [k]0 holds!
+  const idPoint = bigIntToLe32(1n);
+  const baseBytes = ed25519.Point.BASE.toBytes();
+  const smallOrderSig = concatBytes([baseBytes, bigIntToLe32(1n)]);
+  const forgeMsg = utf8.encode('small-order-isolation');
+  const kId = leToBigInt(sha512(concatBytes([baseBytes, idPoint, forgeMsg]))) % ED25519_L;
+  const ptR = ed25519.Point.fromBytes(baseBytes, false);
+  const ptId = ed25519.Point.fromBytes(idPoint, false);
+  assert.equal(ptR.isSmallOrder(), false, `${ctxOff} R is prime-order`);
   assert.equal(
-    verifyEd25519Strict(new Uint8Array(64), utf8.encode('m'), idPoint),
-    false,
-    `${ctxOff} small-order identity pk refused`,
+    ed25519.Point.BASE.multiplyUnsafe(1n).equals(ptR.add(ptId.multiplyUnsafe(kId))),
+    true,
+    `${ctxOff} algebraic equation [S]B = R + [k]A holds for identity A`,
   );
+  assert.equal(verifyEd25519Strict(smallOrderSig, forgeMsg, idPoint), false, `${ctxOff} small-order A refused`);
+
+  // Non-shadowed mixed-order torsion key A = P + T (isolates !A.isTorsionFree() at offchain.ts:106):
+  // T = (0, p - 1) has order 2; A = [a]B + T has !A.isSmallOrder() && !A.isTorsionFree().
+  // Find message where k is even so [k]T = 0 -> [S]B === R + [k]A holds AND R is prime-order!
+  const order2T = ed25519.Point.fromBytes(bigIntToLe32(ED25519_P - 1n), false);
+  const privA = 0x123456789abcdef123456789abcdef123456789abcdef123456789abcdef1234n % ED25519_L;
+  const nonceR = 0x0fedcba987654321fedcba987654321fedcba987654321fedcba987654321001n % ED25519_L;
+  const ptA = ed25519.Point.BASE.multiplyUnsafe(privA).add(order2T);
+  const aMixedBytes = ptA.toBytes();
+  assert.equal(ptA.isSmallOrder(), false, `${ctxOff} mixed A is not small-order`);
+  assert.equal(ptA.isTorsionFree(), false, `${ctxOff} mixed A has torsion component`);
+  const ptRMix = ed25519.Point.BASE.multiplyUnsafe(nonceR);
+  const rMixBytes = ptRMix.toBytes();
+  let mixMsg = null;
+  let kMix = 1n;
+  for (let probe = 0; probe < 64; probe++) {
+    const candidate = utf8.encode(`torsion-probe-${probe}`);
+    const kVal = leToBigInt(sha512(concatBytes([rMixBytes, aMixedBytes, candidate]))) % ED25519_L;
+    if ((kVal & 1n) === 0n) { mixMsg = candidate; kMix = kVal; break; }
+  }
+  assert.notEqual(mixMsg, null, `${ctxOff} found even-k message`);
+  const sMix = (nonceR + kMix * privA) % ED25519_L;
+  const mixSig = concatBytes([rMixBytes, bigIntToLe32(sMix)]);
+  assert.equal(
+    ed25519.Point.BASE.multiplyUnsafe(sMix).equals(ptRMix.add(ptA.multiplyUnsafe(kMix))),
+    true,
+    `${ctxOff} algebraic equation holds for mixed-order A`,
+  );
+  assert.equal(verifyEd25519Strict(mixSig, mixMsg, aMixedBytes), false, `${ctxOff} mixed-order torsion A refused`);
 
   // 2) Solana fundingWindow & settlementWindow algebraic oracle across 100 trials + exact edges.
   const MIN_ESCROW = 1800n;
@@ -1018,15 +1287,18 @@ test('PBT: sRFC #3 off-chain messages, strict Ed25519, and Solana funding/settle
     else if (expRef) setCounts.refundOnly++;
     else setCounts.neither++;
   }
-  assert.ok(winCounts.open >= 15, `tag=sol-window-cov open=${winCounts.open}`);
-  assert.ok(winCounts['acceptance-expired'] >= 15, `tag=sol-window-cov expired=${winCounts['acceptance-expired']}`);
+  assert.ok(winCounts.open >= 15, `seed=0x501d0001 tag=sol-window-cov open=${winCounts.open}`);
+  assert.ok(
+    winCounts['acceptance-expired'] >= 15,
+    `seed=0x501d0001 tag=sol-window-cov expired=${winCounts['acceptance-expired']}`,
+  );
   assert.ok(
     winCounts['deadline-out-of-range'] >= 15,
-    `tag=sol-window-cov range=${winCounts['deadline-out-of-range']}`,
+    `seed=0x501d0001 tag=sol-window-cov range=${winCounts['deadline-out-of-range']}`,
   );
   assert.ok(
     setCounts.releaseOnly >= 15 && setCounts.refundOnly >= 5 && setCounts.neither >= 15,
-    `tag=sol-window-cov set=${JSON.stringify(setCounts)}`,
+    `seed=0x501d0001 tag=sol-window-cov set=${JSON.stringify(setCounts)}`,
   );
 
   // Exact margin boundaries, U64_MAX overflow, and exact 1800/604800 endpoints!

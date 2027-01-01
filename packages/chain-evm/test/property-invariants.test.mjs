@@ -226,7 +226,15 @@ test('PBT: EvmChainReader.validateLive and read enforce EIP-1898 canonical block
         const readRes = await fx.reader.read(fx.binding, req, fx.expected);
         assert.equal(readRes.ok, true, `${ctx} read ok`);
         assertDeepFrozen(readRes.value, `${ctx} snapshot frozen`);
-        assert.equal(readRes.value.escrow.state, stateNames[stateIdx], `${ctx} decoded state`);
+        if (stateIdx === 0) {
+          assert.deepEqual(
+            readRes.value.escrow,
+            { seller: ZERO_ADDRESS, buyer: ZERO_ADDRESS, asset: ZERO_ADDRESS, amountBaseUnits: '0', expirySeconds: '0', state: 'absent' },
+            `${ctx} absent decoded fields`,
+          );
+        } else {
+          assert.deepEqual(readRes.value.escrow, { ...fx.expected, state: stateNames[stateIdx] }, `${ctx} full decoded escrow fields`);
+        }
         assert.equal(readRes.value.observation.finality, 'finalized', `${ctx} finality=finalized`);
         assert.equal(readRes.value.observation.observedAt, 555_555, `${ctx} observedAt`);
 
@@ -246,7 +254,8 @@ test('PBT: EvmChainReader.validateLive and read enforce EIP-1898 canonical block
   }
 
   // Exact security/policy/boundary faults: layout policy omission, runtime code byte cap (24576 vs 24577),
-  // chain/genesis/code/recheck/expectation mismatches, hostile getters (0 hits), and constructor guards.
+  // runtime code hash mismatch, all 5 expectation mismatches, corrupt decodeEscrow return words,
+  // chain/genesis/recheck mismatches, hostile getters (0 hits), and constructor bounds/errors.
   const ctxEdge = 'seed=0xce0100ff tag=chain-evm-read-edges';
   const rngE = mulberry32(0xce0100ff);
 
@@ -262,6 +271,53 @@ test('PBT: EvmChainReader.validateLive and read enforce EIP-1898 canonical block
     );
   } finally {
     unmappedFx.reader.dispose();
+  }
+
+  // Runtime code hash mismatch (eth_getCode returns valid bytecode whose keccak256 != deployment.runtime.keccak256) -> INTEGRITY_FAILURE!
+  const badCodeFx = makeFixture(rngE, {
+    overrides: { handle: i => (i.method === 'eth_getCode' ? '0x60016002' : undefined) },
+  });
+  try {
+    assertFailed(await badCodeFx.reader.validateLive('net-evm', 'escrow-v1'), 'INTEGRITY_FAILURE', `${ctxEdge} runtime code hash mismatch`);
+  } finally {
+    badCodeFx.reader.dispose();
+  }
+
+  // All 5 expectation mismatches & corrupt decodeEscrow words -> INTEGRITY_FAILURE!
+  const expFx = makeFixture(rngE, { layout: 'canonical-get-trade-v1', supplyLayoutMap: true });
+  try {
+    expFx.setEscrowState(1, 'canonical-get-trade-v1');
+    const req0 = () => ({ generation: 1, requestSequence: 1, signal: new AbortController().signal });
+    const otherAddr = randNonZeroAddress(rngE);
+    for (const [mutExpected, label] of [
+      [{ ...expFx.expected, seller: otherAddr === expFx.expected.seller ? expFx.expected.buyer : otherAddr }, 'seller'],
+      [{ ...expFx.expected, buyer: otherAddr === expFx.expected.buyer ? expFx.expected.seller : otherAddr }, 'buyer'],
+      [{ ...expFx.expected, asset: expFx.expected.asset === ZERO_ADDRESS ? expFx.token : ZERO_ADDRESS }, 'asset'],
+      [{ ...expFx.expected, amountBaseUnits: (BigInt(expFx.expected.amountBaseUnits) + 1n).toString() }, 'amountBaseUnits'],
+      [{ ...expFx.expected, expirySeconds: (BigInt(expFx.expected.expirySeconds) + 1n).toString() }, 'expirySeconds'],
+    ]) {
+      assertFailed(await expFx.reader.read(expFx.binding, req0(), mutExpected), 'INTEGRITY_FAILURE', `${ctxEdge} expected mismatch ${label}`);
+    }
+
+    // Corrupt decodeEscrow words via setRawEscrow.
+    const sW = wordFromAddr(expFx.expected.seller);
+    const bW = wordFromAddr(expFx.expected.buyer);
+    const aW = wordFromAddr(expFx.expected.asset);
+    const amtW = wordFromBigInt(expFx.expected.amountBaseUnits);
+    const expW = wordFromBigInt(expFx.expected.expirySeconds);
+    for (const [rawBad, label] of [
+      [`0x${'0'.repeat(382)}01`, 'nonzero-absent'],
+      [`0x01${sW.slice(2)}${expW}${wordFromBigInt(1n)}${bW}${aW}${amtW}`, 'dirty-upper-addr'],
+      [`0x${sW}${expW}${wordFromBigInt(4n)}${bW}${aW}${amtW}`, 'state-4'],
+      [`0x${sW}${wordFromBigInt(1n << 64n)}${wordFromBigInt(1n)}${bW}${aW}${amtW}`, 'expiry-2^64'],
+      [`0x${sW}${expW}${wordFromBigInt(1n)}${bW}${aW}${wordFromBigInt(0n)}`, 'funded-zero-amount'],
+      [`0x${'0'.repeat(382)}`, 'truncated-return-data'],
+    ]) {
+      expFx.setRawEscrow(rawBad);
+      assertFailed(await expFx.reader.read(expFx.binding, req0(), expFx.expected), 'INTEGRITY_FAILURE', `${ctxEdge} corrupt decodeEscrow ${label}`);
+    }
+  } finally {
+    expFx.reader.dispose();
   }
 
   // Exact MAX_RUNTIME_CODE_BYTES (24_576 accepted vs 24_577 INTEGRITY_FAILURE).
@@ -307,8 +363,9 @@ test('PBT: EvmChainReader.validateLive and read enforce EIP-1898 canonical block
     driftFx.reader.dispose();
   }
 
-  // Wrong chainId / genesisHash -> WRONG_CHAIN; upgradeable -> UNSUPPORTED_PROVIDER; seller===buyer -> INVALID_INPUT; hostile getter -> 0 hits!
-  const chainFx = makeFixture(rngE, { overrides: { handle: i => (i.method === 'eth_chainId' ? '0x1' : undefined) } });
+  // Wrong chainId (guaranteed != chainFx.chainId) & genesisHash -> WRONG_CHAIN; upgradeable -> UNSUPPORTED_PROVIDER; seller===buyer -> INVALID_INPUT; hostile getter -> 0 hits!
+  let chainFx;
+  chainFx = makeFixture(rngE, { overrides: { handle: i => (i.method === 'eth_chainId' ? hexQty(chainFx.chainId + 1n) : undefined) } });
   try {
     assertFailed(await chainFx.reader.validateLive('net-evm', 'escrow-v1'), 'WRONG_CHAIN', `${ctxEdge} wrong chainId`);
   } finally {
@@ -349,15 +406,20 @@ test('PBT: EvmChainReader.validateLive and read enforce EIP-1898 canonical block
   }
   assert.equal(getterHits, 0, `${ctxEdge} zero getter invocations`);
 
-  // Constructor guards: invalid timeoutMs & invalid escrowLayouts throw cleanly.
+  // Constructor exact valid boundary endpoints (timeoutMs 1 & 60_000, 128 layouts) and strict error matchers for invalid configs!
   const dummyRpc = { request: async () => null };
   const dummyReg = { network: () => null, deployment: () => null };
-  assert.throws(() => new EvmChainReader({ rpc: dummyRpc, registry: dummyReg, timeoutMs: 0 }), `${ctxEdge} timeout 0`);
-  assert.throws(() => new EvmChainReader({ rpc: dummyRpc, registry: dummyReg, timeoutMs: 60_001 }), `${ctxEdge} timeout 60001`);
-  assert.throws(() => new EvmChainReader({ rpc: dummyRpc, registry: dummyReg, escrowLayouts: { badKey: 'legacy-escrows-v1' } }), `${ctxEdge} bad layout key`);
-  assert.throws(() => new EvmChainReader({ rpc: dummyRpc, registry: dummyReg, escrowLayouts: { ['a'.repeat(64)]: 'unknown-v2' } }), `${ctxEdge} bad layout value`);
+  const layouts128 = Object.fromEntries(Array.from({ length: 128 }, (_, idx) => [idx.toString(16).padStart(64, '0'), 'legacy-escrows-v1']));
+  const rMin = new EvmChainReader({ rpc: dummyRpc, registry: dummyReg, timeoutMs: 1, escrowLayouts: layouts128 });
+  const rMax = new EvmChainReader({ rpc: dummyRpc, registry: dummyReg, timeoutMs: 60_000 });
+  rMin.dispose();
+  rMax.dispose();
+  assert.throws(() => new EvmChainReader({ rpc: dummyRpc, registry: dummyReg, timeoutMs: 0 }), /Invalid EVM reader timeout\./, `${ctxEdge} timeout 0`);
+  assert.throws(() => new EvmChainReader({ rpc: dummyRpc, registry: dummyReg, timeoutMs: 60_001 }), /Invalid EVM reader timeout\./, `${ctxEdge} timeout 60001`);
+  assert.throws(() => new EvmChainReader({ rpc: dummyRpc, registry: dummyReg, escrowLayouts: { badKey: 'legacy-escrows-v1' } }), /Invalid EVM escrow layout policy\./, `${ctxEdge} bad layout key`);
+  assert.throws(() => new EvmChainReader({ rpc: dummyRpc, registry: dummyReg, escrowLayouts: { ['a'.repeat(64)]: 'unknown-v2' } }), /Invalid EVM escrow layout policy\./, `${ctxEdge} bad layout value`);
   const tooManyLayouts = Object.fromEntries(Array.from({ length: 129 }, (_, idx) => [idx.toString(16).padStart(64, '0'), 'legacy-escrows-v1']));
-  assert.throws(() => new EvmChainReader({ rpc: dummyRpc, registry: dummyReg, escrowLayouts: tooManyLayouts }), `${ctxEdge} 129 layouts > 128`);
+  assert.throws(() => new EvmChainReader({ rpc: dummyRpc, registry: dummyReg, escrowLayouts: tooManyLayouts }), /Invalid EVM escrow layout policy\./, `${ctxEdge} 129 layouts > 128`);
 });
 
 test('PBT: EvmChainReader.receipt enforces exact unknown/pending/finalized/reorged classification and binds tx/receipt/header fields', async () => {
@@ -368,7 +430,7 @@ test('PBT: EvmChainReader.receipt enforces exact unknown/pending/finalized/reorg
     const rng = mulberry32(seed);
     for (let i = 0; i < 30; i++) {
       const ctx = `seed=0x${seed.toString(16)} tag=chain-evm-receipt iter=${i}`;
-      const scenario = pick(rng, ['unknown', 'finalized-below', 'finalized-at', 'pending', 'reorged-below', 'reorged-above']);
+      const scenario = pick(rng, ['unknown', 'finalized-below-1', 'finalized-at', 'pending-plus-1', 'reorged-below', 'reorged-above']);
       const succeeded = rng() < 0.7;
       const txHash = `0x${randHex(rng, 64)}`;
       const nonce = BigInt(randInt(rng, 0, 500));
@@ -376,13 +438,22 @@ test('PBT: EvmChainReader.receipt enforces exact unknown/pending/finalized/reorg
       const callData = `0x${CANONICAL_SELECTOR}${randHex(rng, 64)}`;
 
       let fx;
+      let expectedRecH;
+      let expectedRecBlockHash;
       fx = makeFixture(rng, {
         overrides: {
           handle: (input, { finalized, blockMap }) => {
             const finH = BigInt(finalized.number);
-            const recH = scenario.endsWith('-at') ? finH : scenario.endsWith('-below') ? finH - 2n : finH + 2n;
+            const recH =
+              scenario === 'finalized-at' ? finH
+                : scenario === 'finalized-below-1' ? finH - 1n
+                  : scenario === 'pending-plus-1' ? finH + 1n
+                    : scenario === 'reorged-below' ? finH - 2n
+                      : finH + 2n;
             const recBlockHash = scenario === 'finalized-at' ? finalized.hash : `0x${'d'.repeat(64)}`;
             const canonicalHash = scenario.startsWith('reorged') ? `0x${'e'.repeat(64)}` : recBlockHash;
+            expectedRecH = recH;
+            expectedRecBlockHash = recBlockHash;
 
             if (input.method === 'eth_getTransactionReceipt') {
               if (scenario === 'unknown') return null;
@@ -426,11 +497,12 @@ test('PBT: EvmChainReader.receipt enforces exact unknown/pending/finalized/reorg
         const res = await fx.reader.receipt(fx.binding, expectedTx);
         assert.equal(res.ok, true, `${ctx} receipt ok scenario=${scenario}`);
         assertDeepFrozen(res.value, `${ctx} receipt frozen`);
+        assert.equal(res.value.transactionHash, txHash, `${ctx} transactionHash preserved`);
 
         const expectedKind =
           scenario === 'unknown' ? 'unknown'
             : scenario.startsWith('reorged') ? 'reorged'
-              : scenario === 'pending' ? 'pending'
+              : scenario.startsWith('pending') ? 'pending'
                 : 'finalized';
         assert.equal(res.value.kind, expectedKind, `${ctx} exact kind`);
         if (expectedKind === 'unknown') {
@@ -438,6 +510,7 @@ test('PBT: EvmChainReader.receipt enforces exact unknown/pending/finalized/reorg
           assert.equal(res.value.succeeded, null, `${ctx} unknown succeeded null`);
           assert.equal(res.value.nonce, null, `${ctx} unknown nonce null`);
         } else {
+          assert.deepEqual(res.value.anchor, { height: expectedRecH.toString(), hash: expectedRecBlockHash }, `${ctx} exact receipt anchor`);
           assert.equal(res.value.nonce, nonce.toString(), `${ctx} nonce preserved`);
           assert.equal(res.value.succeeded, expectedKind === 'reorged' ? null : succeeded, `${ctx} succeeded parity`);
         }
@@ -449,10 +522,10 @@ test('PBT: EvmChainReader.receipt enforces exact unknown/pending/finalized/reorg
   }
 
   for (const [k, v] of Object.entries(counts)) {
-    assert.ok(v >= 5, `tag=chain-evm-receipt-cov ${k}=${v}`);
+    assert.ok(v >= 5, `seed=0xce020001..0xce020002 tag=chain-evm-receipt-cov ${k}=${v}`);
   }
 
-  // Receipt integrity & chain-mismatch edge checks (including H === F with disagreeing canonical hash -> INTEGRITY_FAILURE).
+  // Receipt/tx field-binding tamper matrix & isolated split-backend check at anchor height!
   const ctxEdge = 'seed=0xce0200ff tag=chain-evm-receipt-edges';
   const rngE = mulberry32(0xce0200ff);
   const txHash = `0x${'c'.repeat(64)}`;
@@ -475,7 +548,68 @@ test('PBT: EvmChainReader.receipt enforces exact unknown/pending/finalized/reorg
     fxWrongTo.reader.dispose();
   }
 
-  // At H === F, if canonical block hash disagrees with anchored finalized hash (split-backend attack) -> INTEGRITY_FAILURE!
+  // Individual tx/receipt field tampering -> INTEGRITY_FAILURE!
+  for (const [tamper, label] of [
+    [{ receipt: { from: `0x${'7'.repeat(40)}` } }, 'receipt.from'],
+    [{ tx: { input: `0x${CANONICAL_SELECTOR}${'2'.repeat(64)}` } }, 'tx.input'],
+    [{ tx: { value: '0x1' } }, 'tx.value'],
+    [{ tx: { nonce: '0x2' } }, 'tx.nonce'],
+    [{ tx: { blockHash: `0x${'f'.repeat(64)}` } }, 'tx.blockHash!=receipt.blockHash'],
+    [{ receipt: { status: '0x2' } }, 'receipt.status>1'],
+  ]) {
+    let fxT;
+    fxT = makeFixture(rngE, {
+      overrides: {
+        handle: (input, { finalized }) => {
+          if (input.method === 'eth_getTransactionReceipt') {
+            return {
+              transactionHash: txHash,
+              blockHash: finalized.hash,
+              blockNumber: finalized.number,
+              from: fxT.expected.seller,
+              to: fxT.contract,
+              status: '0x1',
+              ...(tamper.receipt ?? {}),
+            };
+          }
+          if (input.method === 'eth_getTransactionByHash') {
+            return {
+              hash: txHash,
+              from: fxT.expected.seller,
+              to: fxT.contract,
+              blockHash: finalized.hash,
+              blockNumber: finalized.number,
+              nonce: '0x1',
+              input: callData,
+              value: '0x0',
+              ...(tamper.tx ?? {}),
+            };
+          }
+          return undefined;
+        },
+      },
+    });
+    try {
+      assertFailed(
+        await fxT.reader.receipt(fxT.binding, {
+          hash: txHash,
+          from: fxT.expected.seller,
+          to: fxT.contract,
+          data: callData,
+          value: '0',
+          nonce: '1',
+        }),
+        'INTEGRITY_FAILURE',
+        `${ctxEdge} tamper ${label}`,
+      );
+    } finally {
+      fxT.reader.dispose();
+    }
+  }
+
+  // Non-shadowed split-backend check at H === F (isolates reader.ts:269):
+  // Return poisoned header ONLY on 1st eth_getBlockByNumber(finalized.number) call (inside #inclusion),
+  // and authentic finalized header on subsequent calls (#recheck); assert splitCalls === 1!
   let splitCalls = 0;
   let fxSplit;
   fxSplit = makeFixture(rngE, {
@@ -489,7 +623,7 @@ test('PBT: EvmChainReader.receipt enforces exact unknown/pending/finalized/reorg
         }
         if (input.method === 'eth_getBlockByNumber' && input.params[0] === finalized.number) {
           splitCalls++;
-          return { ...finalized, hash: `0x${'e'.repeat(64)}` };
+          return splitCalls === 1 ? { ...finalized, hash: `0x${'e'.repeat(64)}` } : finalized;
         }
         return undefined;
       },
@@ -499,9 +633,9 @@ test('PBT: EvmChainReader.receipt enforces exact unknown/pending/finalized/reorg
     assertFailed(
       await fxSplit.reader.receipt(fxSplit.binding, { hash: txHash, from: fxSplit.expected.seller, to: fxSplit.contract, data: callData, value: '0', nonce: '1' }),
       'INTEGRITY_FAILURE',
-      `${ctxEdge} split-backend hash mismatch at anchor height`,
+      `${ctxEdge} isolated split-backend hash mismatch at anchor height`,
     );
-    assert.ok(splitCalls >= 1, `${ctxEdge} split-backend path exercised`);
+    assert.equal(splitCalls, 1, `${ctxEdge} refused inside #inclusion before #recheck`);
   } finally {
     fxSplit.reader.dispose();
   }
@@ -655,27 +789,34 @@ test('PBT: EvmChainReader.settlement, MAX_RPC_READS=4 cap, timeout, abort, and d
   // Exact concurrency cap MAX_RPC_READS === 4, slot release on abort, timeout -> TIMEOUT, dispose() -> CANCELLED.
   const ctxLife = 'seed=0xce0300ff tag=chain-evm-lifecycle';
   assert.equal(MAX_RPC_READS, 4, `${ctxLife} MAX_RPC_READS=4`);
-  const waiters = [];
+  let rpcDispatches = 0;
   const hangFx = makeFixture(rng, {
     overrides: {
       readerOptions: { timeoutMs: 5_000 },
-      handle: input => new Promise((_resolve, reject) => {
-        waiters.push({ input, reject });
-        input.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
-      }),
+      handle: input => {
+        rpcDispatches++;
+        return new Promise((_resolve, reject) => {
+          input.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        });
+      },
     },
   });
   try {
     const controllers = Array.from({ length: MAX_RPC_READS }, () => new AbortController());
     const inFlight = controllers.map(ac => hangFx.reader.validateLive('net-evm', 'escrow-v1', ac.signal));
-    // 5th concurrent read MUST immediately fail LIMIT_EXCEEDED!
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(rpcDispatches, MAX_RPC_READS, `${ctxLife} exactly 4 RPC dispatches admitted`);
+    // 5th concurrent read MUST immediately fail LIMIT_EXCEEDED without dispatching to RPC!
     assertFailed(await hangFx.reader.validateLive('net-evm', 'escrow-v1'), 'LIMIT_EXCEEDED', `${ctxLife} 5th concurrent read`);
+    assert.equal(rpcDispatches, MAX_RPC_READS, `${ctxLife} 5th read did not reach RPC`);
     // Abort 1st read -> CANCELLED; after physical cleanup releases its slot, a replacement read enters cleanly.
     controllers[0].abort();
     assertFailed(await inFlight[0], 'CANCELLED', `${ctxLife} aborted slot 0`);
     await new Promise(r => setTimeout(r, 0));
     const replacementAc = new AbortController();
     const replacement = hangFx.reader.validateLive('net-evm', 'escrow-v1', replacementAc.signal);
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(rpcDispatches, MAX_RPC_READS + 1, `${ctxLife} replacement read admitted to RPC after slot freed`);
     // dispose() cancels all active reads and refuses subsequent reads with CANCELLED.
     hangFx.reader.dispose();
     for (const p of [...inFlight.slice(1), replacement]) {
