@@ -1456,9 +1456,10 @@ test('PBT: PrivacyStatusDetails 8-reason matrix, PrivacyStatusPanel SSR + mounte
     assert.ok(showBtn && showBtn.props['aria-expanded'] === false, `${tag}: showEndpoints button starts collapsed`);
     showBtn.props.onClick();
     inst.flush();
+    const codeTexts = tree => findNodes(tree, n => n.type === 'code').map(textOf);
     assert.equal(epSubs, 1, `${tag}: revealing endpoints subscribes to endpoint port`);
     assert.ok(epReads >= 1, `${tag}: revealing endpoints reads endpoint port`);
-    assert.ok(textOf(inst.tree).includes('https://rpc.example.invalid'), `${tag}: revealed endpoint origin rendered`);
+    assert.deepEqual(codeTexts(inst.tree), ['https://rpc.example.invalid', p.unknown], `${tag}: revealed endpoint renders exact sanitized configured and connection origins`);
     assert.equal(textOf(inst.tree).includes('SECRET'), false, `${tag}: revealed endpoint strips URL path/query secrets`);
     const hideBtn = findNodes(inst.tree, n => n.type === 'button' && textOf(n) === p.hideEndpoints)[0];
     assert.ok(hideBtn && hideBtn.props['aria-expanded'] === true, `${tag}: revealed disclosure switches button to hideEndpoints with aria-expanded=true`);
@@ -1468,7 +1469,7 @@ test('PBT: PrivacyStatusDetails 8-reason matrix, PrivacyStatusPanel SSR + mounte
     inst.flush();
     assert.equal(epSubs, 0, `${tag}: clicking hideEndpoints unsubscribes endpoint port`);
     assert.ok(textOf(inst.tree).includes(p.endpointsHidden), `${tag}: clicking hideEndpoints restores endpointsHidden`);
-    assert.equal(textOf(inst.tree).includes('https://rpc.example.invalid'), false, `${tag}: clicking hideEndpoints hides revealed endpoint origin`);
+    assert.deepEqual(codeTexts(inst.tree), [], `${tag}: clicking hideEndpoints removes all revealed endpoint origin code elements`);
     const restoredShowBtn = findNodes(inst.tree, n => n.type === 'button' && textOf(n) === p.showEndpoints)[0];
     assert.ok(restoredShowBtn && restoredShowBtn.props['aria-expanded'] === false, `${tag}: clicking hideEndpoints restores showEndpoints with aria-expanded=false`);
 
