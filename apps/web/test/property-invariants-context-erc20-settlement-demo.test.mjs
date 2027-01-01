@@ -757,15 +757,22 @@ test('PBT: localnet ERC-20 funding, settlementView, payment deadlines, relay-rou
       assert.equal(await bridge.request(txReq), '0xtxhash', `${ctx} expired broadcast send preserves tx hash`);
       endTxExpire();
 
-      // Physical prompt slot blocks concurrent bridge.request() AND survives revoke() until settled; after settling, beginConnect succeeds!
+      // Physical prompt slot blocks concurrent bridge.request() for the next approved request (wallet-bridge.ts:70)
+      // AND survives revoke() until settled; after settling, beginConnect succeeds!
       let settlePrompt;
+      let promptProviderCalls = 0;
       const promptEntered = Promise.withResolvers();
-      nextReply = () => new Promise(resolve => { settlePrompt = () => resolve('0xlate'); promptEntered.resolve(); });
-      const endFund = bridge.beginReview({ action: 'fund', expiresAtMs: wallMs + 5000, monotonicExpiresAtMs: monoMs + 5000, walletRequests: [txReq] });
-      const inFlight = bridge.request(txReq);
+      nextReply = () => {
+        promptProviderCalls++;
+        return new Promise(resolve => { settlePrompt = () => resolve('0xlate'); promptEntered.resolve(); });
+      };
+      const endConcurrentOffer = bridge.beginReview({ action: 'offer', expiresAtMs: wallMs + 5000, monotonicExpiresAtMs: monoMs + 5000, walletRequests: [signReq1, signReq2] });
+      const inFlight = bridge.request(signReq1);
       await promptEntered.promise;
       try {
-        await assert.rejects(() => bridge.request(txReq), err => err.code === 4100, `${ctx} concurrent non-read request blocked by physicalPrompt`);
+        // current.next is now 1, so signReq2 matches current.requests[1]; only physicalPrompt blocks it!
+        await assert.rejects(() => bridge.request(signReq2), err => err.code === 4100, `${ctx} concurrent second approved request blocked by physicalPrompt`);
+        assert.equal(promptProviderCalls, 1, `${ctx} concurrent request must not invoke provider a second time`);
         bridge.revoke();
         assert.throws(() => bridge.beginConnect(), err => err.code === 4100, `${ctx} physicalPrompt still blocks beginConnect after revoke`);
         assert.throws(
@@ -777,7 +784,7 @@ test('PBT: localnet ERC-20 funding, settlementView, payment deadlines, relay-rou
         settlePrompt();
       }
       await assert.rejects(() => inFlight, err => err.code === 4100, `${ctx} revoked in-flight rejects`);
-      endFund();
+      endConcurrentOffer();
       const endAfterSettle = bridge.beginConnect();
       endAfterSettle();
 
@@ -975,16 +982,17 @@ test('PBT: syntheticDemoSource integrity & native context-adapter observations (
           assert.equal(obs.inspect().relay?.value.reason, 'observed', `${ctx} valid ad observed`);
           assert.equal(obs.inspect().relay?.value.advertisement?.eventId, ad1.id, `${ctx} observed eventId matches`);
 
-          // Wrong relayNetworkId ad at revision 2 is suppressed (never replaces observed hint with wrong-network ad)
-          const seqBeforeWrongNet = obs.inspect().relay.sequence;
-          const wrongNetAd = await signedAd({ revision: 2, networkId: 'other-evm' });
-          state.capturedHandlers.onEvent(wrongNetAd);
-          assert.equal(obs.inspect().relay.sequence, seqBeforeWrongNet, `${ctx} wrong-network ad suppressed`);
-
-          // Unrelated deletion (different orderId) is ignored; matching deletion clears advertisement!
+          // Unrelated deletion (different orderId) is ignored while book holds valid local-evm ad1 (unshadows observations.ts:83)
+          const seqAfterAd1 = obs.inspect().relay.sequence;
           const unrelatedDel = await createDeletionEvent(eventCrypto, maker, otherOrderId, FIXED_NOW + 1);
           state.capturedHandlers.onEvent(unrelatedDel);
-          assert.equal(obs.inspect().relay.sequence, seqBeforeWrongNet, `${ctx} unrelated deletion ignored`);
+          assert.equal(obs.inspect().relay.sequence, seqAfterAd1, `${ctx} unrelated deletion ignored`);
+          assert.equal(obs.inspect().relay?.value.advertisement?.eventId, ad1.id, `${ctx} unrelated deletion preserves observed ad`);
+
+          // Wrong relayNetworkId ad at revision 2 is suppressed (never replaces observed hint with wrong-network ad)
+          const wrongNetAd = await signedAd({ revision: 2, networkId: 'other-evm' });
+          state.capturedHandlers.onEvent(wrongNetAd);
+          assert.equal(obs.inspect().relay.sequence, seqAfterAd1, `${ctx} wrong-network ad suppressed`);
 
           // Conflicting ad at revision 2 with different amount -> conflict (advertisement: null)
           const conflictAd = await signedAd({ revision: 2, networkId: 'local-evm', amountMin: '1500' });
