@@ -34,8 +34,9 @@ function assertNotProxy(value) {
   }
 }
 
-function snapshotPlainData(value, depth = 0, seen = new WeakSet()) {
-  if (depth > MAX_DEPTH) throw new Error('LOCATOR_BROWSER_INVALID_CORPUS');
+const MAX_NODES = 1_500_000;
+function snapshotPlainData(value, depth = 0, seen = new WeakSet(), budget = { nodes: 0 }) {
+  if (depth > MAX_DEPTH || ++budget.nodes > MAX_NODES) throw new Error('LOCATOR_BROWSER_INVALID_CORPUS');
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
   if (typeof value === 'number') {
     if (!Number.isFinite(value) || Object.is(value, -0)) throw new Error('LOCATOR_BROWSER_INVALID_CORPUS');
@@ -73,7 +74,7 @@ function snapshotPlainData(value, depth = 0, seen = new WeakSet()) {
       for (let i = 0; i < len; i++) {
         const desc = Object.getOwnPropertyDescriptor(value, String(i));
         if (!desc || !('value' in desc) || !desc.enumerable) throw new Error('LOCATOR_BROWSER_INVALID_CORPUS');
-        copy[i] = snapshotPlainData(desc.value, depth + 1, seen);
+        copy[i] = snapshotPlainData(desc.value, depth + 1, seen, budget);
       }
       return copy;
     }
@@ -87,11 +88,10 @@ function snapshotPlainData(value, depth = 0, seen = new WeakSet()) {
       if (key === '__proto__') throw new Error('LOCATOR_BROWSER_INVALID_CORPUS');
       const desc = Object.getOwnPropertyDescriptor(value, key);
       if (!desc || !('value' in desc) || !desc.enumerable) throw new Error('LOCATOR_BROWSER_INVALID_CORPUS');
-      copy[key] = snapshotPlainData(desc.value, depth + 1, seen);
+      copy[key] = snapshotPlainData(desc.value, depth + 1, seen, budget);
     }
     return copy;
-  } catch (error) {
-    if (error instanceof Error && error.message === 'LOCATOR_BROWSER_INVALID_CORPUS') throw error;
+  } catch {
     throw new Error('LOCATOR_BROWSER_INVALID_CORPUS');
   } finally {
     seen.delete(value);
@@ -139,9 +139,8 @@ function toBytes(value, allowEmpty = false) {
       out[i] = byte;
     }
     return out;
-  } catch (error) {
+  } catch {
     if (out) try { uint8Fill.call(out, 0); } catch { /* ignore */ }
-    if (error instanceof Error && error.message === 'LOCATOR_BROWSER_INVALID_CORPUS') throw error;
     throw new Error('LOCATOR_BROWSER_INVALID_CORPUS');
   }
 }
@@ -162,8 +161,7 @@ export async function runLocatorQualification(rawCorpus) {
     if (!isPlainObject(rawCorpus)) throw new Error('LOCATOR_BROWSER_INVALID_CORPUS');
     corpus = snapshotPlainData(rawCorpus);
     assertNotProxy(rawCorpus);
-  } catch (error) {
-    if (error instanceof Error && error.message === 'LOCATOR_BROWSER_INVALID_CORPUS') throw error;
+  } catch {
     throw new Error('LOCATOR_BROWSER_INVALID_CORPUS');
   }
   if (!isPlainObject(corpus.manifestEnvelope)

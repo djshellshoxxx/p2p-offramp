@@ -107,34 +107,41 @@ function copyBackupBytes(value) {
     }
     try { structuredClone(value); } catch { throw new Error('PEER_FIXTURE_INVALID_INPUT'); }
     return out;
-  } catch (error) {
+  } catch {
     wipeBytes(out);
-    if (error instanceof Error && error.message === 'PEER_FIXTURE_INVALID_INPUT') throw error;
     throw new Error('PEER_FIXTURE_INVALID_INPUT');
   }
 }
 
 function validateStore(store) {
-  if (!store || typeof store !== 'object'
-    || typeof store.get !== 'function'
-    || typeof store.add !== 'function'
-    || typeof store.compareAndSwap !== 'function'
-    || typeof store.subscribeInvalidation !== 'function') {
+  try {
+    if (!store || typeof store !== 'object'
+      || typeof store.get !== 'function'
+      || typeof store.add !== 'function'
+      || typeof store.compareAndSwap !== 'function'
+      || typeof store.subscribeInvalidation !== 'function') {
+      throw new Error('PEER_FIXTURE_INVALID_INPUT');
+    }
+  } catch {
     throw new Error('PEER_FIXTURE_INVALID_INPUT');
   }
 }
 
 function validateCryptoProvider(cryptoProvider) {
-  const subtle = cryptoProvider?.subtle;
-  if (!cryptoProvider || typeof cryptoProvider !== 'object'
-    || typeof cryptoProvider.getRandomValues !== 'function'
-    || !subtle || typeof subtle !== 'object'
-    || typeof subtle.digest !== 'function'
-    || typeof subtle.importKey !== 'function'
-    || typeof subtle.deriveBits !== 'function'
-    || typeof subtle.deriveKey !== 'function'
-    || typeof subtle.encrypt !== 'function'
-    || typeof subtle.decrypt !== 'function') {
+  try {
+    const subtle = cryptoProvider?.subtle;
+    if (!cryptoProvider || typeof cryptoProvider !== 'object'
+      || typeof cryptoProvider.getRandomValues !== 'function'
+      || !subtle || typeof subtle !== 'object'
+      || typeof subtle.digest !== 'function'
+      || typeof subtle.importKey !== 'function'
+      || typeof subtle.deriveBits !== 'function'
+      || typeof subtle.deriveKey !== 'function'
+      || typeof subtle.encrypt !== 'function'
+      || typeof subtle.decrypt !== 'function') {
+      throw new Error('PEER_FIXTURE_INVALID_INPUT');
+    }
+  } catch {
     throw new Error('PEER_FIXTURE_INVALID_INPUT');
   }
 }
@@ -159,8 +166,7 @@ export async function createPeerReplayFixture(options) {
       const cryptoDesc = Object.getOwnPropertyDescriptor(options, 'cryptoProvider');
       store = storeDesc && storeDesc.value !== undefined ? storeDesc.value : new IndexedDbVaultStore();
       cryptoProvider = cryptoDesc && cryptoDesc.value !== undefined ? cryptoDesc.value : globalThis.crypto;
-    } catch (error) {
-      if (error instanceof Error && error.message === 'PEER_FIXTURE_INVALID_INPUT') throw error;
+    } catch {
       throw new Error('PEER_FIXTURE_INVALID_INPUT');
     }
   }

@@ -216,9 +216,11 @@ test('g16-browser: happy path returns deeply frozen attestation and rejects malf
   const sabSig = structuredClone(corpus); sabSig.bundles[0].acceptances[0].signature = new Uint8Array(new SharedArrayBuffer(65));
   const detachedSig = structuredClone(corpus); detachedSig.bundles[0].acceptances[0].signature = makeDetachedUint8Array();
   const sigProxy = structuredClone(corpus); sigProxy.bundles[0].acceptances[0].signature = makeRevokedProxy(new Uint8Array(65));
+  let dag = { leaf: 1 };
+  for (let i = 0; i < 10; i++) dag = { a: dag, b: dag, c: dag, d: dag };
 
   for (const bad of [
-    null, [], makeRevokedProxy({}), liveProxy, withGetter, nullVectors,
+    null, [], makeRevokedProxy({}), liveProxy, withGetter, nullVectors, dag,
     emptyKeccak, emptyPrivate, mismatchDigests, badByte, negZero, sparseSig, sabSig, detachedSig, sigProxy,
   ]) {
     await assert.rejects(
@@ -398,10 +400,14 @@ test('peer-replay-browser: inert Node import, strict factory/cryptoProvider wiri
   let optGetterCalls = 0;
   const optGetter = {};
   Object.defineProperty(optGetter, 'store', { enumerable: true, get() { optGetterCalls++; return new InMemoryVaultStore(); } });
+  const revokedThrow = makeRevokedProxy({});
+  const proxyThrowsRevoked = new Proxy({}, { ownKeys() { throw revokedThrow; } });
   for (const badOpts of [
-    null, [], 'bad', makeRevokedProxy({}), optGetter,
+    null, [], 'bad', makeRevokedProxy({}), optGetter, proxyThrowsRevoked,
     { store: {} },
+    { store: makeRevokedProxy({}) },
     { store: new InMemoryVaultStore(), cryptoProvider: {} },
+    { store: new InMemoryVaultStore(), cryptoProvider: makeRevokedProxy({}) },
     { store: new InMemoryVaultStore(), cryptoProvider: webcrypto, unexpected: true },
   ]) {
     await assert.rejects(() => mod.createPeerReplayFixture(badOpts), /^Error: PEER_FIXTURE_INVALID_INPUT$/);
