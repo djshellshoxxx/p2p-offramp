@@ -1262,11 +1262,18 @@ test('PBT: scripts/fuzz-evm-agreement-input.mjs deterministic corpus, evaluator 
     assert.throws(() => validateParams(params), RangeError, `${tag} badParams=${label}: throws RangeError`);
   }
 
-  // 2. Determinism, two-seed sensitivity (M3-01/M3-03) & full 64-case real campaign across all 8 families!
+  // 2. Determinism, unshadowed two-seed sensitivity (M3-01/M3-03) & full 64-case real campaign across all 8 families!
   const c0a = generateCase(seed, 0);
   const c0b = generateCase(seed, 0);
   const c0OtherSeed = generateCase(seed + 1, 0);
   assert.deepEqual(c0a.descriptor, c0b.descriptor, `${tag}: generateCase is strictly deterministic`);
+  const { digest: actualC0Digest, ...c0DescBody } = c0a.descriptor;
+  assert.equal(actualC0Digest, sha256Hex(JSON.stringify(c0DescBody) + ':' + seed), `${tag}: descriptor.digest binds exact descriptor JSON + seed`);
+  assert.notDeepEqual(
+    Array.from({ length: 16 }, (_, i) => ({ mutation: generateCase(seed, i).descriptor.mutation, material: generateCase(seed, i).descriptor.material })),
+    Array.from({ length: 16 }, (_, i) => ({ mutation: generateCase(seed + 1, i).descriptor.mutation, material: generateCase(seed + 1, i).descriptor.material })),
+    `${tag}: Stream.refill actually feeds seed into generated non-digest corpus material`,
+  );
   assert.notEqual(c0a.descriptor.digest, c0OtherSeed.descriptor.digest, `${tag}: generateCase digest depends on seed`);
   assert.throws(() => generateCase(seed, 4096), RangeError, `${tag}: index 4096 rejected`);
 
@@ -1710,9 +1717,10 @@ test('PBT: scripts/lib/qr-browser-fixture.mjs readPublicEnvelope Base45/canonica
   // Unshadowed UTF-8 ignoreBOM:true check: prepend UTF-8 BOM (0xEF, 0xBB, 0xBF) to valid canonical envelope bytes!
   const surgicalBomText = 'P2POFFRAMP:1:' + encodeBase45(concat(Uint8Array.of(0xef, 0xbb, 0xbf), goodRawBytes));
 
-  // Unshadowed nested non-canonical array object check!
+  // Unshadowed nested non-canonical array object check (M5-37): payloadSha256 matches the non-canonical payload so ONLY canonical() array recursion rejects!
+  const nonCanonNestedPayloadRaw = '{"items":[{"b":2,"a":1}]}';
   const nestedNonCanonEnv = makeEnv({ items: [{ a: 1, b: 2 }] }, reqIdFixed);
-  const nestedNonCanonRaw = `{"payload":{"items":[{"b":2,"a":1}]},"payloadSha256":${JSON.stringify(nestedNonCanonEnv.payloadSha256)},"protocol":"p2p-offramp-qr","requestId":${JSON.stringify(reqIdFixed)},"v":1}`;
+  const nestedNonCanonRaw = `{"payload":${nonCanonNestedPayloadRaw},"payloadSha256":${JSON.stringify(sha256Hex(nonCanonNestedPayloadRaw))},"protocol":"p2p-offramp-qr","requestId":${JSON.stringify(reqIdFixed)},"v":1}`;
 
   for (const [label, text] of [
     // Exact 13-char spoofed prefix so text.slice(13) would decode goodEnv cleanly if startsWith(prefix) were removed!
@@ -1816,10 +1824,11 @@ test('PBT: scripts/lib/qr-browser-fixture.mjs readPublicEnvelope Base45/canonica
       s.observed.privateOperations = ['init', 'unlock', 'lock', 'activity'];
       s.observed.workers[0].sent = [makeActivityMsg()];
     }, { expectedPrivateOperations: ['unlock', 'lock'], allowTrustedActivity: true }],
-    // Unshadowed M5-24: activity message sent when allowTrustedActivity is false!
-    ['activity-msg-when-disallowed', s => {
+    // Unshadowed M5-24: privateOperations & expectedPrivateOperations match ['activity'] so L187 & L209 pass; ONLY L193 (allowTrustedActivity === true) rejects!
+    ['activity-msg-when-disallowed-unshadowed', s => {
+      s.observed.privateOperations = ['init', 'activity'];
       s.observed.workers[0].sent = [makeActivityMsg()];
-    }],
+    }, { expectedPrivateOperations: ['activity'], allowTrustedActivity: false }],
     // Unshadowed M5-25/M5-27/M5-28: activity message keys, version, requestId, generation, dispatching, type!
     ['activity-extra-key', s => {
       s.observed.privateOperations = ['unlock', 'activity', 'lock'];
@@ -1896,16 +1905,16 @@ test('PBT: scripts/lib/nostr-relay-fixture.mjs NAK_PIN schema & verifyNak fail-c
     await writeFile(fakeBin, '#!/bin/sh\necho wrong\n', { mode: 0o755 });
     await chmod(fakeBin, 0o755);
 
-    await assert.rejects(() => verifyNak(undefined), /Set P2P_NAK to the absolute path/, `${tag}: undefined binary rejected`);
     await assert.rejects(() => verifyNak('relative/nak'), /Set P2P_NAK to the absolute path/, `${tag}: relative binary rejected`);
     await assert.rejects(() => verifyNak(base), /must name a regular file/, `${tag}: directory path rejected`);
     await assert.rejects(() => verifyNak(fakeBin), /does not match the release digest/, `${tag}: digest mismatch rejected before execFile`);
 
-    // 0-arg verifyNak() reads process.env.P2P_NAK by default (M1), restored in try/finally!
+    // Explicit undefined & 0-arg verifyNak() read process.env.P2P_NAK by default (M1), isolated from ambient env in try/finally!
     const hadP2pNak = Object.prototype.hasOwnProperty.call(process.env, 'P2P_NAK');
     const origP2pNak = process.env.P2P_NAK;
     try {
       delete process.env.P2P_NAK;
+      await assert.rejects(() => verifyNak(undefined), /Set P2P_NAK to the absolute path/, `${tag}: undefined binary rejected when P2P_NAK unset`);
       await assert.rejects(() => verifyNak(), /Set P2P_NAK to the absolute path/, `${tag}: 0-arg verifyNak rejects unset P2P_NAK`);
       process.env.P2P_NAK = fakeBin;
       await assert.rejects(() => verifyNak(), /does not match the release digest/, `${tag}: 0-arg verifyNak reads process.env.P2P_NAK`);
