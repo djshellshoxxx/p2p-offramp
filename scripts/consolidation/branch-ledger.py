@@ -8,13 +8,23 @@ Usage: python3 scripts/consolidation/branch-ledger.py <candidate-ref> <out.json>
 Requires a full (unshallowed) fetch of every origin branch. Read-only: never pushes, tags or deletes.
 """
 from collections import Counter
+import errno
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import stat
 import subprocess
 import sys
+
+_DIR_NOFOLLOW_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, 'O_DIRECTORY', 0)
+    | getattr(os, 'O_NOFOLLOW', 0)
+    | getattr(os, 'O_NONBLOCK', 0)
+)
+_LINEBREAK_RE = re.compile(r'[\r\n\x0b\x0c\x85\u2028\u2029]+')
 
 M0 = 'claude/loving-einstein-xgzvdy-m0-'
 PRS = {
@@ -112,6 +122,15 @@ def _run_git(repo: Path, *args: str, ok: bool = False) -> subprocess.CompletedPr
     return result
 
 
+def _is_ancestor(repo: Path, ancestor_ref: str, descendant_ref: str) -> bool:
+    result = _run_git(repo, 'merge-base', '--is-ancestor', ancestor_ref, descendant_ref, ok=True)
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1:
+        return False
+    raise RuntimeError(f'git merge-base --is-ancestor failed ({result.returncode}): {result.stderr.strip()}')
+
+
 def build_ledger(repo, candidate_ref: str) -> dict:
     if not isinstance(repo, (str, os.PathLike)):
         raise ValueError('Invalid repository path')
@@ -125,11 +144,12 @@ def build_ledger(repo, candidate_ref: str) -> dict:
     for number, (head_branch, base_branch) in PRS.items():
         by_head.setdefault(head_branch, []).append((number, base_branch))
 
-    raw_branches = _run_git(repo_path, 'branch', '-r', '--format=%(refname:short)').stdout.splitlines()
+    raw_branches = _run_git(repo_path, 'branch', '-r', '--format=%(refname)').stdout.splitlines()
+    origin_prefix = 'refs/remotes/origin/'
     branches = [
-        line.strip()[len('origin/'):]
+        line.strip()[len(origin_prefix):]
         for line in raw_branches
-        if line.strip().startswith('origin/') and line.strip() not in ('origin/HEAD', 'origin')
+        if line.strip().startswith(origin_prefix) and line.strip() != 'refs/remotes/origin/HEAD'
     ]
 
     cand = _run_git(repo_path, 'rev-parse', '--verify', '--end-of-options', f'{cand_ref}^{{commit}}').stdout.strip()
@@ -137,11 +157,11 @@ def build_ledger(repo, candidate_ref: str) -> dict:
     rows = []
     for branch in sorted(branches):
         _validate_ref(branch)
-        ref = f'refs/remotes/origin/{branch}'
+        ref = f'{origin_prefix}{branch}'
         head = _run_git(repo_path, 'rev-parse', '--verify', '--end-of-options', f'{ref}^{{commit}}').stdout.strip()
-        ahead, behind = _run_git(repo_path, 'rev-list', '--left-right', '--count', f'{ref}...refs/remotes/origin/main').stdout.split()
-        in_main = _run_git(repo_path, 'merge-base', '--is-ancestor', ref, main, ok=True).returncode == 0
-        in_cand = _run_git(repo_path, 'merge-base', '--is-ancestor', ref, cand, ok=True).returncode == 0
+        ahead, behind = _run_git(repo_path, 'rev-list', '--left-right', '--count', f'{ref}...refs/remotes/origin/main', '--').stdout.split()
+        in_main = _is_ancestor(repo_path, ref, main)
+        in_cand = _is_ancestor(repo_path, ref, cand)
         row = {
             'branch': branch,
             'head': head,
@@ -156,7 +176,9 @@ def build_ledger(repo, candidate_ref: str) -> dict:
             row['unique_commits'] = sum(1 for line in cherry if line.startswith('+'))
             row['equivalent_commits'] = sum(1 for line in cherry if line.startswith('-'))
             base = _run_git(repo_path, 'merge-base', ref, main).stdout.strip()
-            files = [f for f in _run_git(repo_path, 'diff', '--name-only', base, ref, '--').stdout.splitlines() if f]
+            # Use -z so non-ASCII or special filenames are never C-quoted by core.quotePath.
+            diff_raw = _run_git(repo_path, 'diff', '-z', '--name-only', base, ref, '--').stdout
+            files = [f for f in diff_raw.split('\x00') if f]
             absent = []
             for file_path in files:
                 a = _run_git(repo_path, 'rev-parse', '--verify', '--end-of-options', f'{ref}:{file_path}', ok=True)
@@ -191,8 +213,18 @@ def disposition(row: dict, dispositions: dict | None = None) -> str:
     return 'UNASSESSED'
 
 
-def _escape_md_cell(value: str) -> str:
-    return value.replace('\r', ' ').replace('\n', ' ').replace('|', '\\|')
+def _escape_md_cell(value: str, *, code: bool = False) -> str:
+    cleaned = _LINEBREAK_RE.sub(' ', str(value))
+    if code:
+        cleaned = cleaned.replace('`', "'").replace('\\', '\\\\').replace('|', '\\|')
+        return cleaned
+    return (
+        cleaned
+        .replace('\\', '\\\\')
+        .replace('|', '\\|')
+        .replace('<', '&lt;')
+        .replace('>', '&gt;')
+    )
 
 
 def render_markdown(rows: list[dict], dispositions: dict | None = None) -> str:
@@ -203,8 +235,8 @@ def render_markdown(rows: list[dict], dispositions: dict | None = None) -> str:
     for row in rows:
         unique_col = '' if row['in_candidate'] else f"{row['unique_commits']} / {row['equivalent_commits']}"
         files_col = '' if row['in_candidate'] else f"{row['files_not_matching_candidate']}/{row['branch_files']} ({row['missing_in_candidate']} absent)"
-        branch_cell = _escape_md_cell(row['branch'].replace('`', "'"))
-        head_cell = _escape_md_cell(row['head'][:10])
+        branch_cell = _escape_md_cell(row['branch'], code=True)
+        head_cell = _escape_md_cell(row['head'][:10], code=True)
         prs_cell = _escape_md_cell(', '.join(row['prs']) or '-')
         disp_cell = _escape_md_cell(disposition(row, dispositions))
         out.append(
@@ -214,6 +246,48 @@ def render_markdown(rows: list[dict], dispositions: dict | None = None) -> str:
     return '\n'.join(out) + '\n'
 
 
+def _open_or_create_parent_dir_nofollow(parent: Path) -> int:
+    """Opens parent directory pinned via dir_fd without following symlinked parent or newly-created subdirectories."""
+    missing: list[str] = []
+    probe = parent
+    while True:
+        try:
+            info = os.lstat(probe)
+            break
+        except FileNotFoundError:
+            if probe.parent == probe or not probe.name:
+                raise ValueError(f'Parent path does not exist: {parent}')
+            missing.append(probe.name)
+            probe = probe.parent
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f'Refusing symlink or non-directory parent path: {probe}')
+    try:
+        cur_fd = os.open(probe, _DIR_NOFOLLOW_FLAGS)
+    except OSError as exc:
+        raise ValueError(f'Unable to open parent directory safely: {probe}') from exc
+    try:
+        for seg in reversed(missing):
+            try:
+                os.mkdir(seg, 0o755, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            next_fd = os.open(seg, _DIR_NOFOLLOW_FLAGS, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _fsync_dir_fd(dir_fd: int) -> None:
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EPERM, errno.EISDIR):
+            raise
+
+
 def write_text_atomic_no_symlink(path, text: str) -> None:
     if not isinstance(path, (str, os.PathLike)):
         raise ValueError('Invalid output path')
@@ -221,40 +295,53 @@ def write_text_atomic_no_symlink(path, text: str) -> None:
     if not path_str or '\x00' in path_str:
         raise ValueError('Invalid output path')
     target = Path(path_str)
+    name = target.name
+    if not name or name in ('.', '..'):
+        raise ValueError('Invalid output filename')
+    parent = target.parent if str(target.parent) else Path('.')
+    dir_fd = _open_or_create_parent_dir_nofollow(parent)
+    tmp_name = f'.{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp'
+    created_tmp = False
+    fd = None
     try:
-        info = os.lstat(target)
-    except FileNotFoundError:
-        info = None
-    if info is not None and (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)):
-        raise ValueError(f'Refusing to overwrite symlink or non-regular output path: {target}')
-    parent = target.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = parent / f'.{target.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp'
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
-    data = text.encode('utf-8')
-    fd = os.open(tmp_path, flags, 0o644)
-    try:
+        try:
+            info = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            info = None
+        if info is not None and (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)):
+            raise ValueError(f'Refusing to overwrite symlink or non-regular output path: {target}')
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+        data = text.encode('utf-8')
+        fd = os.open(tmp_name, flags, 0o644, dir_fd=dir_fd)
+        created_tmp = True
         view = memoryview(data)
         written = 0
         while written < len(data):
-            written += os.write(fd, view[written:])
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError('Short write returned 0 bytes')
+            written += n
         os.fsync(fd)
-    except Exception:
-        os.close(fd)
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        close_fd = fd
+        fd = None
+        os.close(close_fd)
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        created_tmp = False
+        _fsync_dir_fd(dir_fd)
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if created_tmp:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
         raise
-    os.close(fd)
-    try:
-        os.replace(tmp_path, target)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+    finally:
+        os.close(dir_fd)
 
 
 def main(argv=None) -> int:

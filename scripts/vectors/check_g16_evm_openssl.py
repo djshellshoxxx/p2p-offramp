@@ -8,12 +8,47 @@ import sys
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
+SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
 SECP256K1_ORDER = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+SECP256K1_HALF_ORDER = SECP256K1_ORDER // 2
+SECP256K1_G = (
+    0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+    0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8,
+)
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 PUBKEY_HEX = re.compile(r"^04[0-9a-f]{128}$")
 SIG65_HEX = re.compile(r"^[0-9a-f]{130}$")
 MAX_FIXTURE_BYTES = 16 * 1024 * 1024
 _NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+
+def _secp256k1_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2:
+        if (y1 + y2) % SECP256K1_P == 0:
+            return None
+        lam = (3 * x1 * x1 * pow(2 * y1, -1, SECP256K1_P)) % SECP256K1_P
+    else:
+        lam = ((y2 - y1) * pow(x2 - x1, -1, SECP256K1_P)) % SECP256K1_P
+    x3 = (lam * lam - x1 - x2) % SECP256K1_P
+    y3 = (lam * (x1 - x3) - y1) % SECP256K1_P
+    return (x3, y3)
+
+
+def _secp256k1_mul(k: int, point):
+    result = None
+    addend = point
+    while k:
+        if k & 1:
+            result = _secp256k1_add(result, addend)
+        addend = _secp256k1_add(addend, addend)
+        k >>= 1
+    return result
 
 
 def _read_regular_bytes_nofollow(path: Path) -> bytes:
@@ -64,6 +99,7 @@ def verify_g16_evm_vectors(data) -> int:
         if not isinstance(terms_hash_hex, str) or not HEX64.fullmatch(terms_hash_hex):
             raise ValueError("Invalid termsHash hex.")
         terms_hash = bytes.fromhex(terms_hash_hex)
+        z = int.from_bytes(terms_hash, "big")
         for index, acceptance in enumerate(acceptances, 1):
             if not isinstance(acceptance, dict):
                 raise ValueError("Malformed acceptance entry.")
@@ -82,11 +118,20 @@ def verify_g16_evm_vectors(data) -> int:
             r = int.from_bytes(raw[:32], "big")
             s = int.from_bytes(raw[32:64], "big")
             v = raw[64]
-            if not (1 <= r < SECP256K1_ORDER and 1 <= s < SECP256K1_ORDER and v in (27, 28)):
-                raise ValueError("Signature scalars or recovery id out of range.")
+            # G16/EIP-2 requires canonical low-S and recovery id v in {27, 28}.
+            if not (1 <= r < SECP256K1_ORDER and 1 <= s <= SECP256K1_HALF_ORDER and v in (27, 28)):
+                raise ValueError("Signature scalars or recovery id out of range (EIP-2 low-S required).")
             der = utils.encode_dss_signature(r, s)
             # Prehashed SHA256 specifies only the 32-byte digest size: OpenSSL does NOT hash again.
             public.verify(der, terms_hash, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
+            # Cryptographically bind recovery id v to R.y parity: R = s^-1 * (z*G + r*Q).
+            s_inv = pow(s, -1, SECP256K1_ORDER)
+            r_point = _secp256k1_add(
+                _secp256k1_mul((z * s_inv) % SECP256K1_ORDER, SECP256K1_G),
+                _secp256k1_mul((r * s_inv) % SECP256K1_ORDER, (encoded.x, encoded.y)),
+            )
+            if r_point is None or r_point[0] != r or (r_point[1] & 1) != (v - 27):
+                raise ValueError("Signature recovery id v does not match R.y parity.")
             checked += 1
     if checked == 0:
         raise ValueError("No G16 fixture signatures to verify.")

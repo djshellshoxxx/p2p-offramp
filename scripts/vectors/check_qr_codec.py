@@ -207,6 +207,9 @@ def _jcs_inner(value, seen, depth, max_depth) -> str:
         try:
             if isinstance(value, list):
                 return "[" + ",".join(_jcs_inner(item, seen, depth + 1, max_depth) for item in value) + "]"
+            for key in value:
+                if not isinstance(key, str):
+                    raise Refused("UNSUPPORTED_VALUE")
             keys = sorted(value, key=lambda key: key.encode("utf-16-be", "surrogatepass"))
             return "{" + ",".join(quote(key) + ":" + _jcs_inner(value[key], seen, depth + 1, max_depth) for key in keys) + "}"
         finally:
@@ -674,21 +677,30 @@ def read_symbol(rows):
     stream = "".join(f"{c:08b}" for part in data_parts for c in part)
     _require(len(stream) == dc * 8, "decoded stream length mismatch")
     mode_bits, pos = stream[:4], 4
+    _require(mode_bits in ("0010", "0100"), "unsupported QR segment mode")
     mode = {"0010": "alphanumeric", "0100": "byte"}[mode_bits]
     width = count_bits(mode, version)
+    _require(pos + width <= len(stream), "truncated character count")
     count, pos = int(stream[pos:pos + width], 2), pos + width
     if mode == "alphanumeric":
+        needed = (count // 2) * 11 + (6 if count % 2 else 0)
+        _require(pos + needed <= len(stream), "truncated alphanumeric payload")
         chars = []
         for _ in range(count // 2):
             value, pos = int(stream[pos:pos + 11], 2), pos + 11
+            _require(value < 45 * 45, "invalid alphanumeric pair")
             chars += [B45[value // 45], B45[value % 45]]
         if count % 2:
-            chars.append(B45[int(stream[pos:pos + 6], 2)])
+            single = int(stream[pos:pos + 6], 2)
+            _require(single < 45, "invalid alphanumeric char")
+            chars.append(B45[single])
             pos += 6
         text = "".join(chars)
     else:
+        needed = 8 * count
+        _require(pos + needed <= len(stream), "truncated byte payload")
         text = bytes(int(stream[pos + 8 * k:pos + 8 * k + 8], 2) for k in range(count)).decode("utf-8")
-        pos += 8 * count
+        pos += needed
     terminator = min(4, len(stream) - pos)
     _require(stream[pos:pos + terminator] == "0" * terminator, "invalid terminator bits")
     pos += terminator
@@ -727,7 +739,7 @@ def check_symbols(section, expect, count):
         expect(hashlib.sha256("\n".join(rows).encode()).hexdigest() == v["rowsSha256"], f"matrix {v['name']} rows digest")
         try:
             decoded = read_symbol(rows)
-        except (AssertionError, KeyError, ValueError, IndexError) as error:
+        except (KeyError, ValueError, IndexError) as error:
             expect(False, f"matrix {v['name']} unreadable: {error}")
             continue
         expect(decoded == (v["ecLevel"], v["mask"], v["version"], v["mode"], v["text"]), f"matrix {v['name']} decoded {decoded[:4]}")

@@ -2,6 +2,7 @@
 
 Produces packages/domain/test/fixtures/g16-vectors.json. Synthetic inputs only; no real order, key or account.
 """
+import errno
 import hashlib
 import json
 import os
@@ -15,7 +16,13 @@ B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 DEC_UINT = re.compile(r"^(?:0|[1-9][0-9]*)$")
 MAX_FIXTURE_BYTES = 4 * 1024 * 1024
-_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+_FILE_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+_DIR_NOFOLLOW_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+)
 
 
 def _hex32(value, label: str) -> bytes:
@@ -87,6 +94,8 @@ def caps(entries) -> bytes:
 def private_agreement(a) -> bytes:
     if not isinstance(a, dict):
         raise ValueError("Invalid private agreement object")
+    if isinstance(a.get("v"), bool) or a.get("v") != 1:
+        raise ValueError(f"Unsupported private agreement version: {a.get('v')!r}")
     order_id = a.get("orderId")
     fiat_currency = a.get("fiatCurrency")
     payment_instructions = a.get("paymentInstructions")
@@ -157,65 +166,100 @@ def build():
     return vectors
 
 
-def _read_regular_utf8_nofollow(path: pathlib.Path) -> str:
-    initial = os.lstat(path)
-    if stat.S_ISLNK(initial.st_mode) or not stat.S_ISREG(initial.st_mode) or initial.st_size > MAX_FIXTURE_BYTES:
-        raise ValueError(f"Refusing non-regular or oversized fixture: {path}")
-    fd = os.open(path, _NOFOLLOW_FLAGS)
+def _open_parent_dir_nofollow(parent: pathlib.Path) -> int:
+    info = os.lstat(parent)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"Refusing symlink or non-directory parent: {parent}")
+    return os.open(parent, _DIR_NOFOLLOW_FLAGS)
+
+
+def _fsync_dir_fd(dir_fd: int) -> None:
     try:
-        opened = os.fstat(fd)
-        if (not stat.S_ISREG(opened.st_mode) or opened.st_dev != initial.st_dev
-                or opened.st_ino != initial.st_ino or opened.st_size != initial.st_size):
-            raise ValueError(f"Fixture changed during open: {path}")
-        chunks = []
-        total = 0
-        limit = initial.st_size + 1
-        while total < limit:
-            chunk = os.read(fd, min(65536, limit - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-        if total != initial.st_size:
-            raise ValueError(f"Fixture changed during read: {path}")
-        return b"".join(chunks).decode("utf-8")
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EPERM, errno.EISDIR):
+            raise
+
+
+def _read_regular_utf8_nofollow(path: pathlib.Path) -> str:
+    dir_fd = _open_parent_dir_nofollow(path.parent)
+    try:
+        initial = os.lstat(path.name, dir_fd=dir_fd)
+        if stat.S_ISLNK(initial.st_mode) or not stat.S_ISREG(initial.st_mode) or initial.st_size > MAX_FIXTURE_BYTES:
+            raise ValueError(f"Refusing non-regular or oversized fixture: {path}")
+        fd = os.open(path.name, _FILE_NOFOLLOW_FLAGS, dir_fd=dir_fd)
+        try:
+            opened = os.fstat(fd)
+            if (not stat.S_ISREG(opened.st_mode) or opened.st_dev != initial.st_dev
+                    or opened.st_ino != initial.st_ino or opened.st_size != initial.st_size):
+                raise ValueError(f"Fixture changed during open: {path}")
+            chunks = []
+            total = 0
+            limit = initial.st_size + 1
+            while total < limit:
+                chunk = os.read(fd, min(65536, limit - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            after = os.fstat(fd)
+            if (total > MAX_FIXTURE_BYTES or total != initial.st_size or after.st_dev != initial.st_dev
+                    or after.st_ino != initial.st_ino or after.st_size != initial.st_size):
+                raise ValueError(f"Fixture changed during read: {path}")
+            return b"".join(chunks).decode("utf-8")
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        os.close(dir_fd)
 
 
 def _write_atomic_no_symlink(path: pathlib.Path, text: str) -> None:
+    name = path.name
+    if not name or name in (".", ".."):
+        raise ValueError(f"Invalid fixture filename: {path}")
+    dir_fd = _open_parent_dir_nofollow(path.parent)
+    tmp_name = f".{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    created_tmp = False
+    fd = None
     try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        info = None
-    if info is not None and (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)):
-        raise ValueError(f"Refusing to overwrite symlink or non-regular fixture: {path}")
-    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    data = text.encode("utf-8")
-    fd = os.open(tmp_path, flags, 0o644)
-    try:
+        try:
+            info = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            info = None
+        if info is not None and (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)):
+            raise ValueError(f"Refusing to overwrite symlink or non-regular fixture: {path}")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        data = text.encode("utf-8")
+        fd = os.open(tmp_name, flags, 0o644, dir_fd=dir_fd)
+        created_tmp = True
         view = memoryview(data)
         written = 0
         while written < len(data):
-            written += os.write(fd, view[written:])
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("Short write returned 0 bytes")
+            written += n
         os.fsync(fd)
-    except Exception:
-        os.close(fd)
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        close_fd = fd
+        fd = None
+        os.close(close_fd)
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        created_tmp = False
+        _fsync_dir_fd(dir_fd)
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if created_tmp:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
         raise
-    os.close(fd)
-    try:
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+    finally:
+        os.close(dir_fd)
 
 
 FIXTURE = pathlib.Path(__file__).resolve().parents[2] / "packages/domain/test/fixtures/g16-vectors.json"
