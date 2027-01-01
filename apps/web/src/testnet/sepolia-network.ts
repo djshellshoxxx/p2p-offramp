@@ -17,6 +17,7 @@ const objGetProto = Object.getPrototypeOf;
 const objHasOwn = Object.hasOwn;
 const arrayIsArray = Array.isArray;
 const reflectApply = Reflect.apply;
+const reflectOwnKeys = Reflect.ownKeys;
 const charCodeAt = String.prototype.charCodeAt;
 
 const SEPOLIA_ID = 'sepolia' as const;
@@ -125,6 +126,7 @@ export function isSepoliaOnly(registry: RegistryV1, genesisHash?: string): boole
     if (!arrayIsArray(networks) || objGetProto(networks) !== ARR_PROTO) return false;
     const lenDesc = objGetOwnPropDesc(networks, 'length');
     if (!lenDesc || !objHasOwn(lenDesc, 'value') || lenDesc.value !== 1) return false;
+    if (reflectOwnKeys(networks).length !== 2) return false;
   } catch {
     return false;
   }
