@@ -336,6 +336,7 @@ test('proof-jobs PBT: createPublicResourceRunner deterministic fake timers, live
     spoofedGenerationRejected: 0,
     phaseViolationRejected: 0,
     workerErrorRejected: 0,
+    oversizedWitnessRejected: 0,
     oversizedResultRejected: 0,
     wallTimeoutCancelled: 0,
     heartbeatTimeoutCancelled: 0,
@@ -354,8 +355,9 @@ test('proof-jobs PBT: createPublicResourceRunner deterministic fake timers, live
     let ownerActive = true;
     let revokeListener = () => {};
     let nowMs = 1_000;
-    const maxMessages = 3 + randomInt(next, 4); // 3..7
+    const maxMessages = 6 + randomInt(next, 4); // 6..10 (room for periodic heartbeats in Scenario 8)
     let workerTerminated = false;
+    let workerSpawned = false;
     let holdTerminate = campaign === 0;
     let releaseTerminate = null;
     let workerHandlers = null;
@@ -364,6 +366,7 @@ test('proof-jobs PBT: createPublicResourceRunner deterministic fake timers, live
 
     const runnerRes = createPublicResourceRunner({
       createWorker: () => {
+        workerSpawned = true;
         workerTerminated = false;
         return {
           postMessage(cmd, transfer) {
@@ -398,7 +401,7 @@ test('proof-jobs PBT: createPublicResourceRunner deterministic fake timers, live
       clock: () => nowMs,
       timers: timers.port,
       entropy: len => randomBytes(next, len),
-      limits: { maxMessages, wallTimeMs: 10_000, heartbeatMs: 2_000, maxWitnessBytes: 128, maxProofBytes: 128 },
+      limits: { maxMessages, wallTimeMs: 10_000, heartbeatMs: 4_000, maxWitnessBytes: 128, maxProofBytes: 128 },
     });
     assert.equal(runnerRes.ok, true, `${tag}: createPublicResourceRunner ok`);
     const runner = runnerRes.value;
@@ -421,14 +424,17 @@ test('proof-jobs PBT: createPublicResourceRunner deterministic fake timers, live
       generation: campaign,
     };
 
+    const scenario = campaign % scenarioCount;
+    const isOversizedWitness = scenario === 7 && campaign < scenarioCount;
+    const inputPayload = randomBytes(next, isOversizedWitness ? 129 : 1 + randomInt(next, 64));
+    const inputSnap = inputPayload.slice();
+
     try {
       const consentRes = runner.consent(scope);
       assert.equal(consentRes.ok, true, `${tag}: consent ok`);
       const token = consentRes.value;
 
       const externalAc = new AbortController();
-      const inputPayload = randomBytes(next, 1 + randomInt(next, 64));
-      const inputSnap = inputPayload.slice();
       let resolveCollect;
       const collectPromise = new Promise(done => { resolveCollect = done; });
       const runPromise = runner.run(token, () => collectPromise, externalAc.signal);
@@ -441,194 +447,200 @@ test('proof-jobs PBT: createPublicResourceRunner deterministic fake timers, live
       assert.equal(crossBlocked.error.code, 'LIMIT_EXCEEDED', `${tag}: cross-facade LIMIT_EXCEEDED`);
       stats.crossFacadeBlocked++;
 
-      // Deliver input to start worker init
+      // Deliver input
       resolveCollect(inputPayload);
       await new Promise(done => setImmediate(done));
 
-      assert.equal(sentCommands.length, 1, `${tag}: sent init command`);
-      assert.equal(sentCommands[0].cmd.kind, 'init', `${tag}: first command is init`);
-      assert.equal(sentCommands[0].cmd.profileId, PUBLIC_RESOURCE_PROFILE, `${tag}: init profileId exact`);
-      const activeJobId = sentCommands[0].cmd.jobId;
-      assert.equal(sentCommands[0].cmd.generation, campaign, `${tag}: init generation matches scope`);
-      assert.equal(inputPayload.every(b => b === 0), true, `${tag}: collector input buffer wiped`);
-
-      const scenario = campaign % scenarioCount;
-      if (scenario === 0) {
-        // Success path: ready -> progress -> result + verify prove payload, transfer list, wipe, output bytes
-        workerHandlers.message({ v: 1, kind: 'ready', jobId: activeJobId, generation: campaign });
-        assert.equal(sentCommands.length, 2, `${tag}: sent prove command`);
-        assert.equal(sentCommands[1].cmd.kind, 'prove', `${tag}: second command is prove`);
-        assert.deepEqual([...sentCommands[1].inputCopy], [...inputSnap], `${tag}: prove payload exact match`);
-        assert.equal(sentCommands[1].transfer.length, 1, `${tag}: prove transfer list length 1`);
-        assert.equal(sentCommands[1].transfer[0], sentCommands[1].cmd.input.buffer, `${tag}: prove transfers input buffer`);
-        assert.equal(sentCommands[1].cmd.input.every(b => b === 0), true, `${tag}: prove buffer wiped in finally`);
-        sentCommands[1].inputCopy.fill(0);
-
-        const progressCount = randomInt(next, maxMessages - 2);
-        for (let p = 0; p < progressCount; p++) {
-          nowMs += 100;
-          assert.notEqual(workerHandlers, null, `${tag}: worker active at progress ${p}`);
-          workerHandlers.message({ v: 1, kind: 'progress', jobId: activeJobId, generation: campaign, progress: Math.min(100, (p + 1) * 10) });
-        }
-        const expectedOut = randomBytes(next, 1 + randomInt(next, 64));
-        const expectedOutSnap = expectedOut.slice();
-        workerHandlers.message({ v: 1, kind: 'result', jobId: activeJobId, generation: campaign, result: expectedOut });
-
+      if (isOversizedWitness) {
+        // Oversized collector witness (> maxWitnessBytes 128) fails LIMIT_EXCEEDED before worker creation
         const res = await runPromise;
-        assert.equal(res.ok, true, `${tag}: success run ok`);
-        const out = res.value;
-        try {
-          assert.equal(Object.isFrozen(out), true, `${tag}: output frozen`);
-          assert.equal(out.kind, 'unverified-resource-output', `${tag}: output kind`);
-          assert.equal(out.jobId, activeJobId, `${tag}: output jobId`);
-          assert.equal(out.generation, campaign, `${tag}: output generation`);
-          assert.equal(out.proofVerified, false, `${tag}: proofVerified false`);
-          assert.equal(out.receiptAuthority, false, `${tag}: receiptAuthority false`);
-          assert.equal(out.economicPreparationAllowed, false, `${tag}: economicPreparationAllowed false`);
-          assert.deepEqual([...out.bytes], [...expectedOutSnap], `${tag}: output bytes exact`);
-          assert.equal(expectedOut.every(b => b === 0), true, `${tag}: source result buffer wiped`);
-        } finally {
-          out.bytes.fill(0);
-          expectedOutSnap.fill(0);
-        }
-        if (holdTerminate) {
-          // Pending worker.terminate() must continue blocking runner2 until physical exit resolves!
-          const r2c2 = runner2.consent(scope);
-          assert.equal(r2c2.ok, true, `${tag}: runner2 consent during pending terminate ok`);
-          const pendingBlocked = await runner2.run(r2c2.value, async () => new Uint8Array([1]));
-          assert.equal(pendingBlocked.ok, false, `${tag}: pending terminate blocks runner2`);
-          assert.equal(pendingBlocked.error.code, 'LIMIT_EXCEEDED', `${tag}: pending terminate LIMIT_EXCEEDED`);
-          stats.pendingTerminateBlocked++;
-          releaseTerminate();
-          await new Promise(done => setImmediate(done));
-        }
-        stats.succeeded++;
-      } else if (scenario === 1) {
-        const code = CORE_ERROR_CODES[campaign % CORE_ERROR_CODES.length];
-        workerHandlers.message({ v: 1, kind: 'failed', jobId: activeJobId, generation: campaign, code });
-        const res = await runPromise;
-        assert.equal(res.ok, false, `${tag}: worker failure fails`);
-        assert.equal(res.error.code, code, `${tag}: worker failure preserves code ${code}`);
-        stats.workerFailed++;
-      } else if (scenario === 2) {
-        // Exact message-budget boundary: messages 1..maxMessages accepted, message maxMessages+1 terminates with LIMIT_EXCEEDED
-        workerHandlers.message({ v: 1, kind: 'ready', jobId: activeJobId, generation: campaign });
-        for (let m = 2; m <= maxMessages; m++) {
-          nowMs += 50;
-          assert.notEqual(workerHandlers, null, `${tag}: still subscribed at message ${m}/${maxMessages}`);
-          workerHandlers.message({ v: 1, kind: 'progress', jobId: activeJobId, generation: campaign, progress: 50 });
-        }
-        assert.notEqual(workerHandlers, null, `${tag}: still subscribed right before message ${maxMessages + 1}`);
-        workerHandlers.message({ v: 1, kind: 'progress', jobId: activeJobId, generation: campaign, progress: 60 });
-        assert.equal(workerHandlers, null, `${tag}: unsubscribed immediately on message ${maxMessages + 1}`);
-        const res = await runPromise;
-        assert.equal(res.ok, false, `${tag}: message budget exhaustion fails`);
-        assert.equal(res.error.code, 'LIMIT_EXCEEDED', `${tag}: budget exhaustion LIMIT_EXCEEDED`);
-        stats.budgetExceeded++;
-      } else if (scenario === 3) {
-        // Spoofed jobId with VALID generation -> INTEGRITY_FAILURE
-        let fakeJobId = randomJobId(next);
-        while (fakeJobId === activeJobId) fakeJobId = randomJobId(next);
-        workerHandlers.message({ v: 1, kind: 'ready', jobId: fakeJobId, generation: campaign });
-        const res = await runPromise;
-        assert.equal(res.ok, false, `${tag}: spoofed jobId fails`);
-        assert.equal(res.error.code, 'INTEGRITY_FAILURE', `${tag}: spoofed jobId INTEGRITY_FAILURE`);
-        stats.spoofedJobIdRejected++;
-      } else if (scenario === 4) {
-        // Spoofed generation with VALID jobId -> INTEGRITY_FAILURE
-        workerHandlers.message({ v: 1, kind: 'ready', jobId: activeJobId, generation: campaign + 1 });
-        const res = await runPromise;
-        assert.equal(res.ok, false, `${tag}: spoofed generation fails`);
-        assert.equal(res.error.code, 'INTEGRITY_FAILURE', `${tag}: spoofed generation INTEGRITY_FAILURE`);
-        stats.spoofedGenerationRejected++;
-      } else if (scenario === 5) {
-        // Protocol phase violation: progress before ready OR duplicate ready -> INTEGRITY_FAILURE
-        if (campaign < scenarioCount) {
-          workerHandlers.message({ v: 1, kind: 'progress', jobId: activeJobId, generation: campaign, progress: 10 });
-        } else {
-          workerHandlers.message({ v: 1, kind: 'ready', jobId: activeJobId, generation: campaign });
-          workerHandlers.message({ v: 1, kind: 'ready', jobId: activeJobId, generation: campaign });
-        }
-        const res = await runPromise;
-        assert.equal(res.ok, false, `${tag}: phase violation fails`);
-        assert.equal(res.error.code, 'INTEGRITY_FAILURE', `${tag}: phase violation INTEGRITY_FAILURE`);
-        stats.phaseViolationRejected++;
-      } else if (scenario === 6) {
-        // Worker error() -> UNAVAILABLE, messageError() -> INTEGRITY_FAILURE
-        if (campaign < scenarioCount) {
-          workerHandlers.error();
-          const res = await runPromise;
-          assert.equal(res.ok, false, `${tag}: worker error fails`);
-          assert.equal(res.error.code, 'UNAVAILABLE', `${tag}: worker error UNAVAILABLE`);
-        } else {
-          workerHandlers.messageError();
-          const res = await runPromise;
-          assert.equal(res.ok, false, `${tag}: worker messageError fails`);
-          assert.equal(res.error.code, 'INTEGRITY_FAILURE', `${tag}: worker messageError INTEGRITY_FAILURE`);
-        }
-        stats.workerErrorRejected++;
-      } else if (scenario === 7) {
-        // Oversized worker result (> maxProofBytes 128) -> LIMIT_EXCEEDED
-        workerHandlers.message({ v: 1, kind: 'ready', jobId: activeJobId, generation: campaign });
-        const oversized = randomBytes(next, 129);
-        workerHandlers.message({ v: 1, kind: 'result', jobId: activeJobId, generation: campaign, result: oversized });
-        const res = await runPromise;
-        assert.equal(res.ok, false, `${tag}: oversized result fails`);
-        assert.equal(res.error.code, 'LIMIT_EXCEEDED', `${tag}: oversized result LIMIT_EXCEEDED`);
-        stats.oversizedResultRejected++;
-      } else if (scenario === 8) {
-        // Deterministic wall timeout via fake timers
-        nowMs += 10_000;
-        timers.fireAll();
-        const res = await runPromise;
-        assert.equal(res.ok, false, `${tag}: wall timeout fails`);
-        assert.equal(res.error.code, 'CANCELLED', `${tag}: wall timeout CANCELLED`);
-        stats.wallTimeoutCancelled++;
-      } else if (scenario === 9) {
-        // Deterministic heartbeat timeout via fake timers
-        nowMs += 2_000;
-        timers.fireAll();
-        const res = await runPromise;
-        assert.equal(res.ok, false, `${tag}: heartbeat timeout fails`);
-        assert.equal(res.error.code, 'CANCELLED', `${tag}: heartbeat timeout CANCELLED`);
-        stats.heartbeatTimeoutCancelled++;
-      } else if (scenario === 10) {
-        // Backward clock regression -> CANCELLED
-        nowMs -= 1;
-        workerHandlers.message({ v: 1, kind: 'ready', jobId: activeJobId, generation: campaign });
-        const res = await runPromise;
-        assert.equal(res.ok, false, `${tag}: backward clock fails`);
-        assert.equal(res.error.code, 'CANCELLED', `${tag}: backward clock CANCELLED`);
-        stats.clockRollbackCancelled++;
-      } else if (scenario === 11) {
-        // External AbortSignal -> CANCELLED
-        externalAc.abort();
-        const res = await runPromise;
-        assert.equal(res.ok, false, `${tag}: external abort fails`);
-        assert.equal(res.error.code, 'CANCELLED', `${tag}: external abort CANCELLED`);
-        stats.externalAbortCancelled++;
-      } else if (scenario === 12) {
-        // runner.cancel() / runner.resume() -> CANCELLED
-        if (campaign < scenarioCount) runner.cancel();
-        else runner.resume();
-        const res = await runPromise;
-        assert.equal(res.ok, false, `${tag}: cancel/resume fails`);
-        assert.equal(res.error.code, 'CANCELLED', `${tag}: cancel/resume CANCELLED`);
-        stats.cancelled++;
+        assert.equal(res.ok, false, `${tag}: oversized witness fails`);
+        assert.equal(res.error.code, 'LIMIT_EXCEEDED', `${tag}: oversized witness LIMIT_EXCEEDED`);
+        assert.equal(workerSpawned, false, `${tag}: worker not spawned on oversized witness`);
+        stats.oversizedWitnessRejected++;
       } else {
-        // Owner revocation -> LOCKED
-        ownerActive = false;
-        revokeListener();
-        const res = await runPromise;
-        assert.equal(res.ok, false, `${tag}: revocation fails`);
-        assert.equal(res.error.code, 'LOCKED', `${tag}: revocation LOCKED`);
-        stats.revoked++;
+        assert.equal(sentCommands.length, 1, `${tag}: sent init command`);
+        assert.equal(sentCommands[0].cmd.kind, 'init', `${tag}: first command is init`);
+        assert.equal(sentCommands[0].cmd.profileId, PUBLIC_RESOURCE_PROFILE, `${tag}: init profileId exact`);
+        const activeJobId = sentCommands[0].cmd.jobId;
+        assert.equal(sentCommands[0].cmd.generation, campaign, `${tag}: init generation matches scope`);
+        assert.equal(inputPayload.every(b => b === 0), true, `${tag}: collector input buffer wiped`);
+
+        if (scenario === 0) {
+          workerHandlers.message({ v: 1, kind: 'ready', jobId: activeJobId, generation: campaign });
+          assert.equal(sentCommands.length, 2, `${tag}: sent prove command`);
+          assert.equal(sentCommands[1].cmd.kind, 'prove', `${tag}: second command is prove`);
+          assert.deepEqual([...sentCommands[1].inputCopy], [...inputSnap], `${tag}: prove payload exact match`);
+          assert.equal(sentCommands[1].transfer.length, 1, `${tag}: prove transfer list length 1`);
+          assert.equal(sentCommands[1].transfer[0], sentCommands[1].cmd.input.buffer, `${tag}: prove transfers input buffer`);
+          assert.equal(sentCommands[1].cmd.input.every(b => b === 0), true, `${tag}: prove buffer wiped in finally`);
+          sentCommands[1].inputCopy.fill(0);
+
+          const progressCount = randomInt(next, maxMessages - 2);
+          for (let p = 0; p < progressCount; p++) {
+            nowMs += 100;
+            assert.notEqual(workerHandlers, null, `${tag}: worker active at progress ${p}`);
+            workerHandlers.message({ v: 1, kind: 'progress', jobId: activeJobId, generation: campaign, progress: Math.min(100, (p + 1) * 10) });
+          }
+          const expectedOut = randomBytes(next, 1 + randomInt(next, 64));
+          const expectedOutSnap = expectedOut.slice();
+          workerHandlers.message({ v: 1, kind: 'result', jobId: activeJobId, generation: campaign, result: expectedOut });
+
+          const res = await runPromise;
+          assert.equal(res.ok, true, `${tag}: success run ok`);
+          const out = res.value;
+          try {
+            assert.equal(Object.isFrozen(out), true, `${tag}: output frozen`);
+            assert.equal(out.kind, 'unverified-resource-output', `${tag}: output kind`);
+            assert.equal(out.jobId, activeJobId, `${tag}: output jobId`);
+            assert.equal(out.generation, campaign, `${tag}: output generation`);
+            assert.equal(out.proofVerified, false, `${tag}: proofVerified false`);
+            assert.equal(out.receiptAuthority, false, `${tag}: receiptAuthority false`);
+            assert.equal(out.economicPreparationAllowed, false, `${tag}: economicPreparationAllowed false`);
+            assert.deepEqual([...out.bytes], [...expectedOutSnap], `${tag}: output bytes exact`);
+            assert.equal(expectedOut.every(b => b === 0), true, `${tag}: source result buffer wiped`);
+          } finally {
+            out.bytes.fill(0);
+            expectedOutSnap.fill(0);
+          }
+          if (holdTerminate) {
+            const r2c2 = runner2.consent(scope);
+            assert.equal(r2c2.ok, true, `${tag}: runner2 consent during pending terminate ok`);
+            const pendingBlocked = await runner2.run(r2c2.value, async () => new Uint8Array([1]));
+            assert.equal(pendingBlocked.ok, false, `${tag}: pending terminate blocks runner2`);
+            assert.equal(pendingBlocked.error.code, 'LIMIT_EXCEEDED', `${tag}: pending terminate LIMIT_EXCEEDED`);
+            stats.pendingTerminateBlocked++;
+            releaseTerminate();
+            await new Promise(done => setImmediate(done));
+          }
+          stats.succeeded++;
+        } else if (scenario === 1) {
+          const code = CORE_ERROR_CODES[campaign % CORE_ERROR_CODES.length];
+          workerHandlers.message({ v: 1, kind: 'failed', jobId: activeJobId, generation: campaign, code });
+          const res = await runPromise;
+          assert.equal(res.ok, false, `${tag}: worker failure fails`);
+          assert.equal(res.error.code, code, `${tag}: worker failure preserves code ${code}`);
+          stats.workerFailed++;
+        } else if (scenario === 2) {
+          workerHandlers.message({ v: 1, kind: 'ready', jobId: activeJobId, generation: campaign });
+          for (let m = 2; m <= maxMessages; m++) {
+            nowMs += 50;
+            assert.notEqual(workerHandlers, null, `${tag}: still subscribed at message ${m}/${maxMessages}`);
+            workerHandlers.message({ v: 1, kind: 'progress', jobId: activeJobId, generation: campaign, progress: 50 });
+          }
+          assert.notEqual(workerHandlers, null, `${tag}: still subscribed right before message ${maxMessages + 1}`);
+          workerHandlers.message({ v: 1, kind: 'progress', jobId: activeJobId, generation: campaign, progress: 60 });
+          assert.equal(workerHandlers, null, `${tag}: unsubscribed immediately on message ${maxMessages + 1}`);
+          const res = await runPromise;
+          assert.equal(res.ok, false, `${tag}: message budget exhaustion fails`);
+          assert.equal(res.error.code, 'LIMIT_EXCEEDED', `${tag}: budget exhaustion LIMIT_EXCEEDED`);
+          stats.budgetExceeded++;
+        } else if (scenario === 3) {
+          let fakeJobId = randomJobId(next);
+          while (fakeJobId === activeJobId) fakeJobId = randomJobId(next);
+          workerHandlers.message({ v: 1, kind: 'ready', jobId: fakeJobId, generation: campaign });
+          const res = await runPromise;
+          assert.equal(res.ok, false, `${tag}: spoofed jobId fails`);
+          assert.equal(res.error.code, 'INTEGRITY_FAILURE', `${tag}: spoofed jobId INTEGRITY_FAILURE`);
+          stats.spoofedJobIdRejected++;
+        } else if (scenario === 4) {
+          workerHandlers.message({ v: 1, kind: 'ready', jobId: activeJobId, generation: campaign + 1 });
+          const res = await runPromise;
+          assert.equal(res.ok, false, `${tag}: spoofed generation fails`);
+          assert.equal(res.error.code, 'INTEGRITY_FAILURE', `${tag}: spoofed generation INTEGRITY_FAILURE`);
+          stats.spoofedGenerationRejected++;
+        } else if (scenario === 5) {
+          if (campaign < scenarioCount) {
+            workerHandlers.message({ v: 1, kind: 'progress', jobId: activeJobId, generation: campaign, progress: 10 });
+          } else {
+            workerHandlers.message({ v: 1, kind: 'ready', jobId: activeJobId, generation: campaign });
+            workerHandlers.message({ v: 1, kind: 'ready', jobId: activeJobId, generation: campaign });
+          }
+          const res = await runPromise;
+          assert.equal(res.ok, false, `${tag}: phase violation fails`);
+          assert.equal(res.error.code, 'INTEGRITY_FAILURE', `${tag}: phase violation INTEGRITY_FAILURE`);
+          stats.phaseViolationRejected++;
+        } else if (scenario === 6) {
+          if (campaign < scenarioCount) {
+            workerHandlers.error();
+            const res = await runPromise;
+            assert.equal(res.ok, false, `${tag}: worker error fails`);
+            assert.equal(res.error.code, 'UNAVAILABLE', `${tag}: worker error UNAVAILABLE`);
+          } else {
+            workerHandlers.messageError();
+            const res = await runPromise;
+            assert.equal(res.ok, false, `${tag}: worker messageError fails`);
+            assert.equal(res.error.code, 'INTEGRITY_FAILURE', `${tag}: worker messageError INTEGRITY_FAILURE`);
+          }
+          stats.workerErrorRejected++;
+        } else if (scenario === 7) {
+          // Oversized worker result (> maxProofBytes 128) -> LIMIT_EXCEEDED
+          workerHandlers.message({ v: 1, kind: 'ready', jobId: activeJobId, generation: campaign });
+          const oversized = randomBytes(next, 129);
+          workerHandlers.message({ v: 1, kind: 'result', jobId: activeJobId, generation: campaign, result: oversized });
+          const res = await runPromise;
+          assert.equal(res.ok, false, `${tag}: oversized result fails`);
+          assert.equal(res.error.code, 'LIMIT_EXCEEDED', `${tag}: oversized result LIMIT_EXCEEDED`);
+          stats.oversizedResultRejected++;
+        } else if (scenario === 8) {
+          // Unmasked wall timeout: send periodic heartbeats so (nowMs - lastHeartbeat) < heartbeatMs (4000) when (nowMs - started) === wallTimeMs (10000)!
+          const startedAt = nowMs;
+          workerHandlers.message({ v: 1, kind: 'ready', jobId: activeJobId, generation: campaign });
+          let lastHeartbeat = nowMs;
+          for (const pct of [25, 50, 75]) {
+            nowMs += 3_000;
+            lastHeartbeat = nowMs;
+            workerHandlers.message({ v: 1, kind: 'progress', jobId: activeJobId, generation: campaign, progress: pct });
+          }
+          nowMs += 1_000; // elapsed wall = 10_000 >= wallTimeMs, elapsed since lastHeartbeat = 1_000 < heartbeatMs (4_000)
+          assert.equal(nowMs - startedAt, 10_000, `${tag}: exact wallTimeMs elapsed`);
+          assert.ok(nowMs - lastHeartbeat < 4_000, `${tag}: heartbeat strictly fresh (< 4000ms)`);
+          timers.fireAll();
+          const res = await runPromise;
+          assert.equal(res.ok, false, `${tag}: unmasked wall timeout fails`);
+          assert.equal(res.error.code, 'CANCELLED', `${tag}: unmasked wall timeout CANCELLED`);
+          stats.wallTimeoutCancelled++;
+        } else if (scenario === 9) {
+          // Unmasked heartbeat timeout: elapsed = 4_000 >= heartbeatMs while elapsed < wallTimeMs (10_000)
+          nowMs += 4_000;
+          timers.fireAll();
+          const res = await runPromise;
+          assert.equal(res.ok, false, `${tag}: unmasked heartbeat timeout fails`);
+          assert.equal(res.error.code, 'CANCELLED', `${tag}: unmasked heartbeat timeout CANCELLED`);
+          stats.heartbeatTimeoutCancelled++;
+        } else if (scenario === 10) {
+          nowMs -= 1;
+          workerHandlers.message({ v: 1, kind: 'ready', jobId: activeJobId, generation: campaign });
+          const res = await runPromise;
+          assert.equal(res.ok, false, `${tag}: backward clock fails`);
+          assert.equal(res.error.code, 'CANCELLED', `${tag}: backward clock CANCELLED`);
+          stats.clockRollbackCancelled++;
+        } else if (scenario === 11) {
+          externalAc.abort();
+          const res = await runPromise;
+          assert.equal(res.ok, false, `${tag}: external abort fails`);
+          assert.equal(res.error.code, 'CANCELLED', `${tag}: external abort CANCELLED`);
+          stats.externalAbortCancelled++;
+        } else if (scenario === 12) {
+          if (campaign < scenarioCount) runner.cancel();
+          else runner.resume();
+          const res = await runPromise;
+          assert.equal(res.ok, false, `${tag}: cancel/resume fails`);
+          assert.equal(res.error.code, 'CANCELLED', `${tag}: cancel/resume CANCELLED`);
+          stats.cancelled++;
+        } else {
+          ownerActive = false;
+          revokeListener();
+          const res = await runPromise;
+          assert.equal(res.ok, false, `${tag}: revocation fails`);
+          assert.equal(res.error.code, 'LOCKED', `${tag}: revocation LOCKED`);
+          stats.revoked++;
+        }
+        assert.equal(workerTerminated, true, `${tag}: worker terminated`);
       }
 
-      inputSnap.fill(0);
       await new Promise(done => setImmediate(done));
       assert.equal(timers.active.size, 0, `${tag}: all fake timers cleared after retirement`);
-      assert.equal(workerTerminated, true, `${tag}: worker terminated`);
 
       // Live single-use consent replay BEFORE dispose() MUST fail with INVALID_INPUT (not LOCKED!)
       const liveReplay = await runner.run(token, async () => new Uint8Array([1]));
@@ -642,6 +654,8 @@ test('proof-jobs PBT: createPublicResourceRunner deterministic fake timers, live
       assert.equal(afterDispose.ok, false, `${tag}: post-dispose run fails`);
       assert.equal(afterDispose.error.code, 'LOCKED', `${tag}: post-dispose LOCKED`);
     } finally {
+      inputPayload.fill(0);
+      inputSnap.fill(0);
       if (releaseTerminate) releaseTerminate();
       await runner.dispose();
       await runner2.dispose();

@@ -141,10 +141,11 @@ function oracleEvaluate({ nodes, registeredManifests, enabledProfiles, policy, m
 
   // Initial per-node evaluation in topological order (edges only point to lower indices)
   const states = new Map();
-  const initialBlockedReasons = new Map();
+  const reasonsMap = new Map();
   for (const n of nodes) {
     if (!active.has(n.name) || disabledSet.has(n.name)) {
       states.set(n.name, 'disabled');
+      reasonsMap.set(n.name, ['DISABLED']);
       continue;
     }
     const reasons = [];
@@ -172,7 +173,7 @@ function oracleEvaluate({ nodes, registeredManifests, enabledProfiles, policy, m
       if (!routeOk) reasons.push('ROUTE_UNAVAILABLE');
     }
     states.set(n.name, reasons.length > 0 ? 'blocked' : 'enabled');
-    if (reasons.length > 0) initialBlockedReasons.set(n.name, reasons);
+    reasonsMap.set(n.name, reasons.length > 0 ? [...new Set(reasons)] : ['ENABLED']);
   }
 
   // Atomic multi-capability manifest groups
@@ -204,13 +205,18 @@ function oracleEvaluate({ nodes, registeredManifests, enabledProfiles, policy, m
       const reason = g.invalid ?? (g.names.some(id => states.get(id) !== 'enabled') ? 'DEPENDENCY_BLOCKED' : null);
       if (reason) {
         for (const id of g.names) {
-          if (states.get(id) === 'enabled') { states.set(id, 'blocked'); changed = true; }
+          if (states.get(id) === 'enabled') {
+            states.set(id, 'blocked');
+            reasonsMap.set(id, [reason]);
+            changed = true;
+          }
         }
       }
     }
     for (const n of nodes) {
       if (states.get(n.name) === 'enabled' && n.dependencies.some(dep => states.get(dep) !== 'enabled')) {
         states.set(n.name, 'blocked');
+        reasonsMap.set(n.name, ['DEPENDENCY_BLOCKED']);
         changed = true;
       }
     }
@@ -226,6 +232,7 @@ function oracleEvaluate({ nodes, registeredManifests, enabledProfiles, policy, m
     for (const [id, st] of states) {
       if (st === 'enabled' && !retained.has(id)) {
         states.set(id, 'disabled');
+        reasonsMap.set(id, ['DISABLED']);
         prunedActive.add(id);
         changed = true;
       }
@@ -234,7 +241,7 @@ function oracleEvaluate({ nodes, registeredManifests, enabledProfiles, policy, m
 
   const blockedPaths = mode === 'strict-private' ? [...runtimeUnbrokered].sort(compareCodeUnits) : [];
   const canPrepare = blockedPaths.length === 0 && [...requiredClosure].every(id => states.get(id) === 'enabled');
-  return { states, active, requiredClosure, blockedPaths, canPrepare, prunedActive, initialBlockedReasons, groups };
+  return { states, reasons: reasonsMap, active, requiredClosure, blockedPaths, canPrepare, prunedActive, groups };
 }
 
 test('privacy-policy PBT: parsePolicy ascending code-unit sort, diffPolicy metric-space & raw-input laws, and hostile reflection', () => {
@@ -499,9 +506,9 @@ test('privacy-policy PBT: evaluatePolicy independent full-graph oracle, multi-ca
         const candidate = `feat:${String(randomInt(next, k - 1)).padStart(2, '0')}`;
         if (!dependencies.includes(candidate)) conflicts.push(candidate);
       }
-      const hasChannel = randomInt(next, 2) === 0;
-      // Explicitly generate channel-bearing nodes with profileId: null to exercise MISSING_PROFILE
-      const missingChannelProfile = hasChannel && i >= 16 && k === 2 && i % 5 === 0;
+      const hasChannel = (i >= 12 && i < 16 && k === 2) ? true : randomInt(next, 2) === 0;
+      // Explicitly generate clean sole-cause channel-bearing nodes with profileId: null (valid route, registered, no deps/conflicts)
+      const missingChannelProfile = (i >= 12 && i < 16 && k === 2) || (hasChannel && i >= 16 && k === 2 && i % 5 === 0);
       const profileId = missingChannelProfile
         ? null
         : hasChannel
@@ -518,8 +525,8 @@ test('privacy-policy PBT: evaluatePolicy independent full-graph oracle, multi-ca
         moduleId,
         profileId,
         mandatory: k === 0 && i % 3 === 0,
-        dependencies,
-        conflicts,
+        dependencies: (i >= 12 && i < 16 && k === 2) ? [] : dependencies,
+        conflicts: (i >= 12 && i < 16 && k === 2) ? [] : conflicts,
         channels,
         unbrokeredPaths,
         dataClasses: ['private'],
@@ -586,7 +593,7 @@ test('privacy-policy PBT: evaluatePolicy independent full-graph oracle, multi-ca
         const n = nodes[k];
         const ref = { name: n.name, protocolVersion: n.protocolVersion, schemaHash: n.schemaHash };
         if (i < 16) {
-          // Ensure clean positive required-enabled cases (both atomic pair enabled)
+          // Ensure clean positive required-enabled cases (both atomic pair enabled) + sole-cause missing-profile optional node on 12..15
           if (k <= 1) required.push(ref);
           else if (k === 2) optional.push(ref);
         } else {
@@ -634,28 +641,28 @@ test('privacy-policy PBT: evaluatePolicy independent full-graph oracle, multi-ca
       assert.deepEqual(ev.blockedPaths, oracle.blockedPaths, `${tag}: blockedPaths oracle parity`);
       assert.equal(ev.canPrepare, oracle.canPrepare, `${tag}: canPrepare independent oracle parity`);
 
-      // Exact per-node state parity against independent oracle
+      // Exact per-node state AND exact reasons parity against independent oracle
+      const specByName = new Map(nodes.map(n => [n.name, n]));
       const evalByName = new Map(ev.nodes.map(n => [n.name, n]));
       for (let j = 0; j < ev.nodes.length; j++) {
         const nEval = ev.nodes[j];
+        const spec = specByName.get(nEval.name);
         if (j > 0) assert.ok(compareCodeUnits(ev.nodes[j - 1].name, nEval.name) < 0, `${tag}: nodes strictly ascending`);
         assert.equal(Object.isFrozen(nEval), true, `${tag} ${nEval.name}: node eval frozen`);
         assert.equal(Object.isFrozen(nEval.reasons), true, `${tag} ${nEval.name}: reasons frozen`);
         assert.equal(Object.isFrozen(nEval.routes), true, `${tag} ${nEval.name}: routes frozen`);
 
-        const expState = oracle.states.get(nEval.name);
-        assert.equal(nEval.state, expState, `${tag} ${nEval.name}: exact state matches independent oracle`);
+        assert.equal(nEval.state, oracle.states.get(nEval.name), `${tag} ${nEval.name}: exact state matches independent oracle`);
+        assert.deepEqual(nEval.reasons, oracle.reasons.get(nEval.name), `${tag} ${nEval.name}: exact reasons match independent oracle`);
         if (nEval.state === 'enabled') {
           stats.enabledNodes++;
-          assert.deepEqual(nEval.reasons, ['ENABLED'], `${tag} ${nEval.name}: enabled reasons`);
-        } else if (nEval.state === 'disabled') {
-          assert.deepEqual(nEval.reasons, ['DISABLED'], `${tag} ${nEval.name}: disabled reasons`);
-        } else {
-          assert.ok(nEval.reasons.length > 0 && !nEval.reasons.includes('ENABLED'), `${tag} ${nEval.name}: blocked reasons`);
+        } else if (nEval.state === 'blocked') {
           if (nEval.reasons.includes('UNSUPPORTED_PROVIDER')) stats.unsupportedProviderBlocked++;
           if (nEval.reasons.includes('DEPENDENCY_BLOCKED')) stats.dependencyBlocked++;
           if (nEval.reasons.includes('CONFLICT')) stats.conflictBlocked++;
-          if (nEval.reasons.includes('MISSING_PROFILE')) stats.missingProfileChannelBlocked++;
+          if (spec.channels.length > 0 && spec.profileId === null && nEval.reasons.length === 1 && nEval.reasons[0] === 'MISSING_PROFILE') {
+            stats.missingProfileChannelBlocked++;
+          }
         }
       }
 
@@ -823,6 +830,7 @@ test('privacy-policy PBT: createModeController stateful transitions, strict down
     downgradeBlocked: 0,
     downgradeConsented: 0,
     evidenceRetired: 0,
+    ordinaryDegraded: 0,
     drainBusyRefused: 0,
     cancelTransitionCancelled: 0,
     initFailureBlocked: 0,
@@ -901,14 +909,21 @@ test('privacy-policy PBT: createModeController stateful transitions, strict down
         stats.strictActivated++;
       }
 
-      // Step 3: Downgrade strict-private -> ordinary WITHOUT ordinaryConsent MUST fail UNAUTHORIZED
-      const unconsented = await ctrl.requestMode(mkPolicy('ordinary', 3));
-      assert.equal(unconsented.ok, false, `${tag}: unconsented downgrade refused`);
-      assert.equal(unconsented.error.code, 'UNAUTHORIZED', `${tag}: unconsented downgrade UNAUTHORIZED`);
-      assert.equal(ctrl.inspectMode().state, 'active', `${tag}: remains active after UNAUTHORIZED`);
+      // Step 3: Downgrade strict-private -> ordinary WITHOUT consent, with false, or with hostile getter MUST fail UNAUTHORIZED (0 getter hits)
+      let consentGetterHits = 0;
+      const hostileConsent = Object.defineProperty({}, 'ordinaryConsent', {
+        enumerable: true, get() { consentGetterHits++; return true; },
+      });
+      for (const [cLabel, cVal] of [['omitted', undefined], ['false', { ordinaryConsent: false }], ['hostile-getter', hostileConsent]]) {
+        const unconsented = await ctrl.requestMode(mkPolicy('ordinary', 3), cVal);
+        assert.equal(unconsented.ok, false, `${tag}: downgrade (${cLabel}) refused`);
+        assert.equal(unconsented.error.code, 'UNAUTHORIZED', `${tag}: downgrade (${cLabel}) UNAUTHORIZED`);
+        assert.equal(ctrl.inspectMode().state, 'active', `${tag}: remains active after (${cLabel})`);
+      }
+      assert.equal(consentGetterHits, 0, `${tag}: zero hostile ordinaryConsent getter hits`);
       stats.downgradeBlocked++;
 
-      // Step 4: Trigger evidence retirement, verify busy refusal during async drain, then await drain
+      // Step 4: Trigger evidence retirement in strict-private -> 'blocked', verify busy refusal during drain, await drain
       if (randomInt(next, 1) === 0 || campaign < 4) {
         routeCoverage = 'unknown';
         ctrl.onEvidenceChanged();
@@ -925,13 +940,25 @@ test('privacy-policy PBT: createModeController stateful transitions, strict down
         routeCoverage = 'verified-private';
       }
 
-      // Step 5: Consented downgrade strict -> ordinary succeeds after drain
+      // Step 5: Consented downgrade strict -> ordinary succeeds after drain, then exercise ordinary-mode 'degraded' retirement
       const consented = await ctrl.requestMode(mkPolicy('ordinary', 4), { ordinaryConsent: true });
       assert.equal(consented.ok, true, `${tag}: consented downgrade ok`);
       checkSnap(consented.value, 'consented');
       assert.equal(consented.value.state, 'active', `${tag}: active in ordinary`);
       assert.equal(consented.value.requestedMode, 'ordinary', `${tag}: requestedMode ordinary`);
       stats.downgradeConsented++;
+
+      if (campaign < 4) {
+        routeCoverage = 'unknown';
+        ctrl.onEvidenceChanged();
+        const degSnap = ctrl.inspectMode();
+        checkSnap(degSnap, 'ordinary-degraded');
+        assert.equal(degSnap.state, 'degraded', `${tag}: ordinary-mode evidence loss transitions to degraded`);
+        assert.equal(degSnap.preparationFrozen, true, `${tag}: degraded freezes preparation`);
+        await new Promise(done => setImmediate(done));
+        routeCoverage = 'verified-private';
+        stats.ordinaryDegraded++;
+      }
 
       // Step 6: cancelTransition ignores wrong generation and cancels active generation
       if (campaign < 4) {
@@ -962,8 +989,12 @@ test('privacy-policy PBT: createModeController stateful transitions, strict down
       assert.equal(blockedSnap.state, 'blocked', `${tag}: blocked after init failure`);
       stats.initFailureBlocked++;
 
-      // Step 8: Dispose locks permanently
+      // Step 8: Dispose transitions to inactive/frozen and locks permanently
       await ctrl.dispose();
+      const disposedSnap = ctrl.inspectMode();
+      checkSnap(disposedSnap, 'disposed');
+      assert.equal(disposedSnap.state, 'inactive', `${tag}: post-dispose state inactive`);
+      assert.equal(disposedSnap.preparationFrozen, true, `${tag}: post-dispose preparationFrozen true`);
       const afterDispose = await ctrl.requestMode(mkPolicy('ordinary', 7));
       assert.equal(afterDispose.ok, false, `${tag}: post-dispose fails`);
       assert.equal(afterDispose.error.code, 'LOCKED', `${tag}: post-dispose LOCKED`);

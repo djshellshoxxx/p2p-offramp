@@ -88,7 +88,17 @@ test('proof-inputs PBT: JSON/object parity & value preservation, full integrity 
     const r = createProofInputParsers(tight);
     assert.equal(r.ok, true, `seed=${SEED} tight=${t}: ok`);
     assert.deepEqual(r.value.localBounds, tight, `seed=${SEED} tight=${t}: exact bounds preserved`);
-    // Verify tightened maxIdBytes & maxOpaqueBytes actually refuse +1 byte
+    // Verify exact-ceiling acceptance AND +1 byte refusal for tightened maxIdBytes & maxOpaqueBytes
+    const exactOk = r.value.parseAdvisoryPolicy({
+      mode: 'advisory',
+      termsHash: 'x'.repeat(tight.maxOpaqueBytes),
+      sourcePolicyIds: ['a'.repeat(tight.maxIdBytes)],
+      maxAgeSeconds: 300,
+      autoRelease: false,
+      retention: 'discard-after-session',
+    });
+    assert.equal(exactOk.ok, true, `seed=${SEED} tight=${t}: exact tightened ceilings ok`);
+
     const longId = 'a'.repeat(tight.maxIdBytes + 1);
     const idBad = r.value.parseAdvisoryPolicy({
       mode: 'advisory', termsHash: 't', sourcePolicyIds: [longId], maxAgeSeconds: 300, autoRelease: false, retention: 'discard-after-session',
@@ -106,6 +116,7 @@ test('proof-inputs PBT: JSON/object parity & value preservation, full integrity 
     ['maxId-over', { maxIdBytes: LOCAL_DEFAULT_BOUNDS.maxIdBytes + 1 }],
     ['maxId-0', { maxIdBytes: 0 }],
     ['maxOpaque-over', { maxOpaqueBytes: LOCAL_DEFAULT_BOUNDS.maxOpaqueBytes + 1 }],
+    ['maxOpaque-0', { maxOpaqueBytes: 0 }],
     ['maxSalt-over', { maxSaltBytes: LOCAL_DEFAULT_BOUNDS.maxSaltBytes + 1 }],
     ['maxSalt-15', { maxSaltBytes: 15 }],
     ['maxWitness-over', { maxOwnedWitnessBytes: LOCAL_DEFAULT_BOUNDS.maxOwnedWitnessBytes + 1 }],
@@ -270,7 +281,7 @@ test('proof-inputs PBT: JSON/object parity & value preservation, full integrity 
 
   let getterHits = 0;
   const getterAdv = Object.defineProperty({ ...baseAdvisory }, 'termsHash', { enumerable: true, get() { getterHits++; return 'th'; } });
-  const nonEnumAdv = Object.defineProperty({ ...baseAdvisory }, 'extra', { enumerable: false, value: 1 });
+  const nonEnumAdv = Object.defineProperty({ ...baseAdvisory }, 'termsHash', { enumerable: false, value: 'th', configurable: true });
   const detached = new Uint8Array(enc.encode(JSON.stringify(baseAdvisory)));
   structuredClone(detached.buffer, { transfer: [detached.buffer] });
   const shared = new Uint8Array(new SharedArrayBuffer(4));

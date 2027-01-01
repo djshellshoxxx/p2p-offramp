@@ -6,7 +6,7 @@ import {
   createSweepReminders,
   validateLocalSweepPlan,
 } from '../index.ts';
-import { DECOY_PASS, FOREIGN, clock as createClock, consent, scope, setup } from './support/native-vault.mjs';
+import { DECOY_PASS, FOREIGN, REAL_PASS, clock as createClock, consent, scope, setup } from './support/native-vault.mjs';
 
 const SEED = 0x59ee9001;
 const MAX_U256 = (1n << 256n) - 1n;
@@ -379,7 +379,11 @@ test('privacy-controls PBT: createSweepReminders stateful G02 campaign exact bou
         if (op === 0) {
           const remaining = shadowState.planExpiry - clk.state.wall;
           if (shadowState.state === 'cancelled' || clk.state.wall >= shadowState.expiry || remaining < 500) {
-            const bad = await reminders.schedule(currentHandle, clk.state.wall + 100, shadowState.planExpiry + 1);
+            const bad = await reminders.schedule(
+              currentHandle,
+              clk.state.wall + 100,
+              Math.max(shadowState.planExpiry + 1, clk.state.wall + 500),
+            );
             assert.equal(bad.ok, false, `${tag}: invalid schedule refused`);
             assert.equal(bad.error.code, 'EXPIRED', `${tag}: invalid schedule EXPIRED`);
           } else {
@@ -513,6 +517,9 @@ test('privacy-controls PBT: createDecoyProfile & createDuressController enrollme
   const stats = {
     enrolled: 0,
     disabled: 0,
+    disabledEnterRefused: 0,
+    crossVaultDecoyRefused: 0,
+    proxySignalRefused: 0,
     decoyOpened: 0,
     rateLimited: 0,
     clockRollbackClosed: 0,
@@ -543,17 +550,38 @@ test('privacy-controls PBT: createDecoyProfile & createDuressController enrollme
       assert.equal(initial.ok, true, `${tag}: initial load ok`);
       assert.deepEqual(initial.value, { enabled: false, policyRevision: 0 }, `${tag}: initial unenrolled`);
 
-      // Forged decoy descriptor and missing consent MUST fail UNAUTHORIZED
+      // Proxy(AbortSignal) hostile-reflection refusal with 0 trap hits
+      let proxyHits = 0;
+      const proxySignal = new Proxy(new AbortController().signal, {
+        get() { proxyHits++; throw new Error('PROXY_SIGNAL'); },
+      });
+      const proxyRes = await ctrl.load(proxySignal);
+      assert.equal(proxyRes.ok, false, `${tag}: Proxy(AbortSignal) fails`);
+      assert.equal(proxyRes.error.code, 'INVALID_INPUT', `${tag}: Proxy(AbortSignal) INVALID_INPUT`);
+      assert.equal(proxyHits, 0, `${tag}: Proxy(AbortSignal) zero trap hits`);
+      stats.proxySignalRefused++;
+
+      // Forged decoy descriptor, cross-vault real DecoyProfile, and missing consent MUST fail UNAUTHORIZED
       const forgedDecoy = Object.freeze({ kind: 'independent-local-decoy', profileId: created.value.profileId, readOnly: true });
       const badForged = await ctrl.enrollDuress(forgedDecoy, consent);
       assert.equal(badForged.ok, false, `${tag}: forged decoy refused`);
       assert.equal(badForged.error.code, 'UNAUTHORIZED', `${tag}: forged decoy UNAUTHORIZED`);
 
+      if (campaign === 0) {
+        const other = await setup(t);
+        const otherDecoy = await createDecoyProfile(other.vault, `${DECOY_PASS}-foreign`);
+        assert.equal(otherDecoy.ok, true, `${tag}: foreign vault decoy created`);
+        const crossVault = await ctrl.enrollDuress(otherDecoy.value.decoy, consent);
+        assert.equal(crossVault.ok, false, `${tag}: cross-vault decoy refused`);
+        assert.equal(crossVault.error.code, 'UNAUTHORIZED', `${tag}: cross-vault decoy UNAUTHORIZED`);
+        stats.crossVaultDecoyRefused++;
+      }
+
       const badConsent = await ctrl.enrollDuress(created.value.decoy, { explainedLimits: true, explicit: false });
       assert.equal(badConsent.ok, false, `${tag}: missing consent refused`);
       assert.equal(badConsent.error.code, 'UNAUTHORIZED', `${tag}: missing consent UNAUTHORIZED`);
 
-      // Enroll -> Disable -> Re-enroll monotonic policyRevision 1 -> 2 -> 3
+      // Enroll -> Disable -> verify enterCredential fails while disabled with MATCHING revision (2) -> Re-enroll (3)
       const e1 = await ctrl.enrollDuress(created.value.decoy, consent);
       assert.equal(e1.ok, true, `${tag}: enroll 1 ok`);
       assert.equal(e1.value.policyRevision, 1, `${tag}: enroll 1 rev=1`);
@@ -563,6 +591,11 @@ test('privacy-controls PBT: createDecoyProfile & createDuressController enrollme
       assert.equal(d1.ok, true, `${tag}: disable ok`);
       assert.equal(d1.value.policyRevision, 2, `${tag}: disable rev=2`);
       stats.disabled++;
+
+      const disabledEnter = await ctrl.enterCredential({ purpose: 'decoy', passphrase: decoyPass }, 2);
+      assert.equal(disabledEnter.ok, false, `${tag}: enterCredential while disabled fails`);
+      assert.equal(disabledEnter.error.code, 'CONFLICT', `${tag}: enterCredential while disabled CONFLICT`);
+      stats.disabledEnterRefused++;
 
       nowMs += 1_000;
       const e2 = await ctrl.enrollDuress(created.value.decoy, consent);
@@ -579,7 +612,6 @@ test('privacy-controls PBT: createDecoyProfile & createDuressController enrollme
       assert.equal(wrongPurpose.error.code, 'UNSUPPORTED_PROVIDER', `${tag}: wrong purpose UNSUPPORTED_PROVIDER`);
 
       if (campaign === 0) {
-        // Valid decoy credential -> DecoyView non-authority flags
         const viewRes = await ctrl.enterCredential({ purpose: 'decoy', passphrase: decoyPass }, 3);
         assert.equal(viewRes.ok, true, `${tag}: valid decoy credential ok`);
         assert.equal(Object.isFrozen(viewRes.value), true, `${tag}: DecoyView frozen`);
@@ -595,7 +627,6 @@ test('privacy-controls PBT: createDecoyProfile & createDuressController enrollme
         assert.equal(ctrl.inspect().notificationsHidden, true, `${tag}: notifications hidden`);
         stats.decoyOpened++;
       } else if (campaign === 1) {
-        // Clock rollback during enrollDuress -> EXPIRED and permanent closure
         nowMs -= 1;
         const rolled = await ctrl.enrollDuress(created.value.decoy, consent);
         assert.equal(rolled.ok, false, `${tag}: clock rollback fails`);
@@ -603,9 +634,8 @@ test('privacy-controls PBT: createDecoyProfile & createDuressController enrollme
         assert.equal(ctrl.inspect().phase, 'closed', `${tag}: closed after rollback`);
         stats.clockRollbackClosed++;
       } else {
-        // 5-attempts/60s rate limit across fresh controllers sharing the same vault
         for (let attempt = 0; attempt < 6; attempt++) {
-          const unlocked = await vault.unlock(session.profileId, 'T59 normal public fixture passphrase');
+          const unlocked = await vault.unlock(session.profileId, REAL_PASS);
           assert.equal(unlocked.ok, true, `${tag} attempt=${attempt}: re-unlock normal ok`);
           const c = createDuressController({ vault, normalSession: unlocked.value, isCurrent: () => true, now: () => nowMs });
           assert.equal(c.ok, true, `${tag} attempt=${attempt}: fresh controller ok`);
