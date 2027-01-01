@@ -13,8 +13,14 @@ Every key below is derived from a public label. It is synthetic test data: never
 """
 import hashlib
 import json
+import os
 import pathlib
+import re
+import secrets
+import stat
+import subprocess
 import sys
+import tempfile
 
 import cryptography
 from cryptography.exceptions import InvalidSignature
@@ -25,6 +31,26 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 HERE = pathlib.Path(__file__).resolve().parent
 FIXTURE = HERE / "peer-acceptance-v1.json"
 FORMAT = "p2p-offramp/solana/peer-acceptance-vectors/v1"
+MAX_B58_BYTES = 1024
+MAX_FIXTURE_BYTES = 8 * 1024 * 1024
+MAX_SYMLINK_HOPS = 40
+ZERO_KEY = "11111111111111111111111111111111"
+WRAPPED_SOL_MINTS = frozenset({
+    "So11111111111111111111111111111111111111112",
+    "9pan9bMn5HatX4EJdBwg9VgCa7Uz5HL8N1m5D3NdXejP",
+})
+
+_REGISTRY_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_U64_RE = re.compile(r"0|[1-9][0-9]{0,19}")
+_BODY_VER_RE = re.compile(r"(.+/v)(0|[1-9][0-9]{0,2})")
+_HEX_64_RE = re.compile(r"[0-9a-f]{64}")
+_HEX_128_RE = re.compile(r"[0-9a-f]{128}")
+
+
+def ensure(condition: bool, detail: object = "") -> None:
+    """Runtime invariant check that is never stripped under `python -O`."""
+    if not condition:
+        raise ValueError(f"self-check failed: {detail}")
 
 # ---------------------------------------------------------------- Ed25519 arithmetic (RFC 8032 section 5.1)
 P = 2**255 - 19
@@ -98,7 +124,8 @@ def prime_order(point):
 def strict_verify(signature: bytes, message: bytes, public_key: bytes) -> bool:
     """Accept only RFC 8032 signer output: S < L, canonical prime-order A and R, cofactorless equation,
     and OpenSSL's own Ed25519 verification of the same bytes."""
-    if len(signature) != 64 or len(public_key) != 32:
+    if (not isinstance(signature, (bytes, bytearray)) or not isinstance(message, (bytes, bytearray))
+            or not isinstance(public_key, (bytes, bytearray)) or len(signature) != 64 or len(public_key) != 32):
         return False
     s = int.from_bytes(signature[32:], "little")
     a_point, r_point = decode_point(public_key), decode_point(signature[:32])
@@ -108,7 +135,7 @@ def strict_verify(signature: bytes, message: bytes, public_key: bytes) -> bool:
     if not point_equal(scalar_mult(s, BASE), point_add(r_point, scalar_mult(k, a_point))):
         return False
     try:
-        Ed25519PublicKey.from_public_bytes(public_key).verify(signature, message)
+        Ed25519PublicKey.from_public_bytes(bytes(public_key)).verify(bytes(signature), bytes(message))
     except InvalidSignature:
         return False
     return True
@@ -116,6 +143,9 @@ def strict_verify(signature: bytes, message: bytes, public_key: bytes) -> bool:
 
 def cofactored_verify(signature: bytes, message: bytes, public_key: bytes) -> bool:
     """[8][S]B = [8]R + [8][k]A with strict decoding only; used to show what the strict policy adds."""
+    if (not isinstance(signature, (bytes, bytearray)) or not isinstance(message, (bytes, bytearray))
+            or not isinstance(public_key, (bytes, bytearray)) or len(signature) != 64 or len(public_key) != 32):
+        return False
     s = int.from_bytes(signature[32:], "little")
     a_point, r_point = decode_point(public_key), decode_point(signature[:32])
     if s >= L or a_point is None or r_point is None:
@@ -138,7 +168,7 @@ class Wallet:
         scalar[31] &= 127
         scalar[31] |= 64
         self.scalar, self.prefix = int.from_bytes(scalar, "little"), digest[32:]
-        assert encode_point(scalar_mult(self.scalar, BASE)) == self.public, "pure-Python arithmetic disagrees with OpenSSL"
+        ensure(encode_point(scalar_mult(self.scalar, BASE)) == self.public, "pure-Python arithmetic disagrees with OpenSSL")
 
     def sign(self, message: bytes) -> bytes:
         return self.key.sign(message)
@@ -190,7 +220,7 @@ def messaging_key(label: str) -> str:
     secret = int.from_bytes(hashlib.sha256(f"p2p-offramp TEST-ONLY nostr {label} key v1".encode()).digest(), "big")
     private = ec.derive_private_key(secret % (2**256 - 432420386565659656852420866394968145599) or 1, ec.SECP256K1())
     text = private.public_key().public_numbers().x.to_bytes(32, "big").hex()
-    assert x_only_valid(text)
+    ensure(x_only_valid(text), "derived messaging key must be valid x-only secp256k1")
     return text
 
 
@@ -206,6 +236,10 @@ B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 
 def b58encode(raw: bytes) -> str:
+    if not isinstance(raw, (bytes, bytearray)):
+        raise TypeError("b58encode: expected bytes or bytearray")
+    if len(raw) > MAX_B58_BYTES:
+        raise ValueError(f"b58encode: input exceeds maximum byte length ({MAX_B58_BYTES})")
     n, out = int.from_bytes(raw, "big"), ""
     while n:
         n, r = divmod(n, 58)
@@ -225,17 +259,95 @@ def b58decode32(text):
     return raw if len(raw) == 32 and b58encode(raw) == text else None
 
 
+def b58decode64(text):
+    """Canonical 64-byte base58 or None."""
+    if not isinstance(text, str) or not 64 <= len(text) <= 88 or any(c not in B58 for c in text):
+        return None
+    n = 0
+    for c in text:
+        n = n * 58 + B58.index(c)
+    byte_len = (n.bit_length() + 7) // 8 if n else 0
+    if byte_len > 64:
+        return None
+    body = n.to_bytes(byte_len, "big") if n else b""
+    raw = b"\x00" * (len(text) - len(text.lstrip("1"))) + body
+    return raw if len(raw) == 64 and b58encode(raw) == text else None
+
+
+def _req_key(value, label: str) -> bytes:
+    decoded = b58decode32(value)
+    if decoded is None:
+        raise ValueError(f"g16: invalid 32-byte base58 key for {label}")
+    return decoded
+
+
+def _req_hex32(value, label: str) -> bytes:
+    if not isinstance(value, str) or not _HEX_64_RE.fullmatch(value):
+        raise ValueError(f"g16: invalid 32-byte hex for {label}")
+    return bytes.fromhex(value)
+
+
+def _req_u64_le(value, label: str, allow_zero: bool) -> bytes:
+    if not isinstance(value, str) or not _U64_RE.fullmatch(value):
+        raise ValueError(f"g16: invalid canonical u64 for {label}")
+    n = int(value)
+    if n >= 2**64 or (not allow_zero and n == 0):
+        raise ValueError(f"g16: u64 out of range for {label}")
+    return n.to_bytes(8, "little")
+
+
+_G16_FIELD_SET = frozenset({
+    "genesisHash", "programId", "orderId", "seller", "buyer", "assetKind", "mint", "tokenProgram",
+    "privateAgreementHash", "capabilitiesHash", "sellerNonce", "revision", "amountBaseUnits",
+    "acceptBeforeSeconds", "escrowExpirySeconds",
+})
+
+
 def g16(t) -> bytes:
     """G16 Solana raw terms (spec-signed-trade-terms.md section 4)."""
-    native, zero = t["assetKind"] == "native", b"\x00" * 32
-    key = b58decode32
-    return (b"p2p-offramp/solana/basic/v1\x00" + key(t["genesisHash"]) + key(t["programId"]) + bytes.fromhex(t["orderId"])
-            + key(t["seller"]) + key(t["buyer"]) + (zero if native else key(t["mint"]))
-            + (zero if native else key(t["tokenProgram"])) + bytes.fromhex(t["privateAgreementHash"])
-            + bytes.fromhex(t["capabilitiesHash"]) + bytes.fromhex(t["sellerNonce"]) + bytes([1])
-            + int(t["revision"]).to_bytes(8, "little") + bytes([0 if native else 2])
-            + int(t["amountBaseUnits"]).to_bytes(8, "little") + int(t["acceptBeforeSeconds"]).to_bytes(8, "little")
-            + int(t["escrowExpirySeconds"]).to_bytes(8, "little") + bytes([0]))
+    if not isinstance(t, dict) or set(t.keys()) != _G16_FIELD_SET:
+        raise ValueError("g16: expected dict with exact G16 terms keys")
+    asset_kind = t["assetKind"]
+    if asset_kind not in ("native", "spl"):
+        raise ValueError(f"g16: unsupported assetKind {asset_kind!r}")
+    seller_bytes = _req_key(t["seller"], "seller")
+    buyer_bytes = _req_key(t["buyer"], "buyer")
+    if seller_bytes == buyer_bytes:
+        raise ValueError("g16: seller and buyer must differ")
+    native, zero = asset_kind == "native", b"\x00" * 32
+    if native:
+        if t["mint"] is not None or t["tokenProgram"] is not None:
+            raise ValueError("g16: native terms require null mint and tokenProgram")
+        mint_bytes, token_program_bytes = zero, zero
+    else:
+        mint = t["mint"]
+        token_program = t["tokenProgram"]
+        # Validate base58 strings before D5 membership checks so unhashable values fail cleanly with ValueError.
+        mint_bytes = _req_key(mint, "mint")
+        token_program_bytes = _req_key(token_program, "tokenProgram")
+        # D5 invariant: original SPL Token program only; refuse Token-2022, wSOL, and zero-key mints.
+        if token_program != TOKENKEG:
+            raise ValueError(f"g16: D5 refuses non-original SPL tokenProgram {token_program!r}")
+        if mint == ZERO_KEY or mint in WRAPPED_SOL_MINTS:
+            raise ValueError(f"g16: D5 refuses wSOL or zero mint {mint!r}")
+    return (b"p2p-offramp/solana/basic/v1\x00"
+            + _req_key(t["genesisHash"], "genesisHash")
+            + _req_key(t["programId"], "programId")
+            + _req_hex32(t["orderId"], "orderId")
+            + seller_bytes
+            + buyer_bytes
+            + mint_bytes
+            + token_program_bytes
+            + _req_hex32(t["privateAgreementHash"], "privateAgreementHash")
+            + _req_hex32(t["capabilitiesHash"], "capabilitiesHash")
+            + _req_hex32(t["sellerNonce"], "sellerNonce")
+            + bytes([1])
+            + _req_u64_le(t["revision"], "revision", False)
+            + bytes([0 if native else 2])
+            + _req_u64_le(t["amountBaseUnits"], "amountBaseUnits", False)
+            + _req_u64_le(t["acceptBeforeSeconds"], "acceptBeforeSeconds", False)
+            + _req_u64_le(t["escrowExpirySeconds"], "escrowExpirySeconds", False)
+            + bytes([0]))
 
 
 SIGNING_DOMAIN = b"\xffsolana offchain"
@@ -252,6 +364,12 @@ ACCEPTANCE_LINES = [("role", "role"), ("wallet", "wallet"), ("own-messaging-key"
                     ("terms-sha256", "termsHash"), ("not-after", "notAfterSeconds")]
 ACCEPTANCE_FIELDS = ["v", "role", "wallet", "ownMessagingKey", "counterpartyMessagingKey", "networkId",
                      "deploymentId", "genesisHash", "programId", "termsHash", "notAfterSeconds"]
+CONSENT_FIELDS = ["v", "networkId", "deploymentId", "genesisHash", "programId", "seller", "buyer", "termsHash"]
+_ACCEPTANCE_FIELD_SET = frozenset(ACCEPTANCE_FIELDS)
+_CONSENT_FIELD_SET = frozenset(CONSENT_FIELDS)
+_CONTEXT_FIELD_SET = frozenset({"role", "ownMessagingKey", "counterpartyMessagingKey",
+                                "nowSeconds", "envelopeExpiresAtSeconds"})
+_PROOF_FIELD_SET = frozenset({"acceptanceSignatureHex", "statement", "termsSignatureHex"})
 
 
 def offchain_v1(signers, body: bytes) -> bytes:
@@ -287,20 +405,18 @@ def require(condition, code="INVALID_INPUT"):
 
 
 def registry_id(value):
-    import re
-    require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value) and ".." not in value)
+    require(isinstance(value, str) and _REGISTRY_ID_RE.fullmatch(value) and ".." not in value)
     return value
 
 
 def u64(value, allow_zero):
-    import re
-    require(isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]{0,19}", value) and int(value) < 2**64)
+    require(isinstance(value, str) and _U64_RE.fullmatch(value) and int(value) < 2**64)
     require(allow_zero or int(value) > 0)
     return int(value)
 
 
 def hash32(value):
-    require(isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value))
+    require(isinstance(value, str) and bool(_HEX_64_RE.fullmatch(value)))
     return value
 
 
@@ -311,7 +427,7 @@ def solana_key(value):
 
 def check_statement(raw):
     """Field order mirrors docs/acceptance.md: exact keys, version, then each value."""
-    require(isinstance(raw, dict) and sorted(raw) == sorted(ACCEPTANCE_FIELDS))
+    require(isinstance(raw, dict) and set(raw.keys()) == _ACCEPTANCE_FIELD_SET)
     require(raw["v"] == 1 and type(raw["v"]) is int, "UNSUPPORTED_VERSION")
     require(x_only_valid(raw["ownMessagingKey"]) and x_only_valid(raw["counterpartyMessagingKey"]))
     require(raw["ownMessagingKey"] != raw["counterpartyMessagingKey"])
@@ -327,6 +443,8 @@ def check_statement(raw):
 
 
 def check_consent(raw):
+    require(isinstance(raw, dict) and set(raw.keys()) == _CONSENT_FIELD_SET)
+    require(raw["v"] == 1 and type(raw["v"]) is int, "UNSUPPORTED_VERSION")
     require(raw["seller"] != raw["buyer"])
     for field in ("networkId", "deploymentId"):
         registry_id(raw[field])
@@ -337,6 +455,7 @@ def check_consent(raw):
 
 
 def decode_offchain(message: bytes):
+    require(isinstance(message, (bytes, bytearray)))
     require(len(message) <= MAX_MESSAGE, "LIMIT_EXCEEDED")
     require(len(message) >= 16 + 2 + 32 + 1)
     require(message[:16] == SIGNING_DOMAIN)
@@ -352,10 +471,9 @@ def decode_offchain(message: bytes):
 
 
 def split_lines(text, domain, sentence, count):
-    import re
     parts = text.split("\n")
     if parts[0] != domain:
-        match = re.fullmatch(r"(.+/v)(0|[1-9][0-9]{0,2})", parts[0])
+        match = _BODY_VER_RE.fullmatch(parts[0])
         raise Refused("UNSUPPORTED_VERSION" if match and match.group(1) == domain[:-1] else "INVALID_INPUT")
     require(len(parts) == count + 2 and parts[1] == sentence)
     return parts[2:]
@@ -370,6 +488,7 @@ def line_fields(values, layout):
 
 
 def decode(kind, message: bytes):
+    require(kind in ("terms", "acceptance"))
     signers, text = decode_offchain(message)
     if kind == "terms":
         require(len(signers) == 2)
@@ -387,32 +506,39 @@ def decode(kind, message: bytes):
 
 
 def consent_of(trade):
-    t = trade["terms"]
-    return {"v": 1, "networkId": trade["networkId"], "deploymentId": trade["deploymentId"],
-            "genesisHash": t["genesisHash"], "programId": t["programId"], "seller": t["seller"], "buyer": t["buyer"],
-            "termsHash": trade["termsHash"]}
+    t = trade.get("terms") if isinstance(trade, dict) else None
+    require(isinstance(trade, dict) and isinstance(t, dict))
+    return {"v": 1, "networkId": trade.get("networkId"), "deploymentId": trade.get("deploymentId"),
+            "genesisHash": t.get("genesisHash"), "programId": t.get("programId"),
+            "seller": t.get("seller"), "buyer": t.get("buyer"),
+            "termsHash": trade.get("termsHash")}
+
+
+def _signature_bytes(value) -> bytes:
+    require(isinstance(value, str) and bool(_HEX_128_RE.fullmatch(value)))
+    return bytes.fromhex(value)
 
 
 def verify(trade, context, proof):
     """Independent verifier. Returns the derived result or raises Refused(code)."""
-    consent = consent_of(trade)
-    require(sorted(context) == sorted(["role", "ownMessagingKey", "counterpartyMessagingKey", "nowSeconds",
-                                       "envelopeExpiresAtSeconds"]))
-    require(sorted(proof) == ["acceptanceSignatureHex", "statement", "termsSignatureHex"])
+    require(isinstance(trade, dict) and isinstance(trade.get("terms"), dict))
+    consent = check_consent(consent_of(trade))
+    require(isinstance(context, dict) and set(context.keys()) == _CONTEXT_FIELD_SET)
+    require(isinstance(proof, dict) and set(proof.keys()) == _PROOF_FIELD_SET)
     require(context["role"] in ("seller", "buyer"))
     require(x_only_valid(context["ownMessagingKey"]) and x_only_valid(context["counterpartyMessagingKey"]))
     require(context["ownMessagingKey"] != context["counterpartyMessagingKey"])
     now, envelope = u64(context["nowSeconds"], True), u64(context["envelopeExpiresAtSeconds"], False)
+    accept_before = u64(trade["terms"].get("acceptBeforeSeconds"), False)
     statement = check_statement(proof["statement"])
-    signatures = [bytes.fromhex(proof["termsSignatureHex"]), bytes.fromhex(proof["acceptanceSignatureHex"])]
-    require(all(len(signature) == 64 for signature in signatures))
+    signatures = [_signature_bytes(proof["termsSignatureHex"]), _signature_bytes(proof["acceptanceSignatureHex"])]
     require(all(statement[f] == consent[f] for f in ("networkId", "deploymentId", "genesisHash", "programId")),
             "WRONG_CHAIN")
     require(statement["termsHash"] == consent["termsHash"] and statement["role"] == context["role"]
             and statement["wallet"] == consent[context["role"]]
             and statement["ownMessagingKey"] == context["ownMessagingKey"]
             and statement["counterpartyMessagingKey"] == context["counterpartyMessagingKey"], "UNAUTHORIZED")
-    deadline = min(int(statement["notAfterSeconds"]), int(trade["terms"]["acceptBeforeSeconds"]), envelope)
+    deadline = min(int(statement["notAfterSeconds"]), accept_before, envelope)
     require(now < deadline, "EXPIRED")
     wallet = b58decode32(statement["wallet"])
     terms, acceptance = terms_message(consent), acceptance_message(statement)
@@ -612,10 +738,10 @@ def build():
         if signed is not None:
             slots = [slot for slot in ("terms", "acceptance")
                      if item["proof"][slot + "SignatureHex"] == seller.sign(signed).hex()]
-            assert len(slots) == 1, ident
+            ensure(len(slots) == 1, ident)
             item["signedMessageHex"], item["signedBy"], item["signedSlot"] = signed.hex(), "seller", slots[0]
         actual = outcome(lambda: verify(trades[trade], item["context"], item["proof"]))
-        assert actual == expect, (ident, actual, expect)
+        ensure(actual == expect, (ident, actual, expect))
         item["expect"] = expect
         negative.append(item)
 
@@ -755,7 +881,8 @@ def build():
     r_bytes = encode_point(point_add(scalar_mult(r, BASE), torsion))
     k = int.from_bytes(hashlib.sha512(r_bytes + seller.public + accept_bytes).digest(), "little") % L
     mixed_r = r_bytes + ((r + k * seller.scalar) % L).to_bytes(32, "little")
-    assert cofactored_verify(mixed_r, accept_bytes, seller.public) and not strict_verify(mixed_r, accept_bytes, seller.public)
+    ensure(cofactored_verify(mixed_r, accept_bytes, seller.public)
+           and not strict_verify(mixed_r, accept_bytes, seller.public), "mixed-order-r invariant")
     neg("mixed-order-r", "The seller's own key signs with R = rB + T: cofactored-valid, cofactorless-invalid.",
         "UNAUTHORIZED", proof_value={**base["proof"], "acceptanceSignatureHex": mixed_r.hex()}, cofactoredValid=True)
 
@@ -765,8 +892,8 @@ def build():
     k = int.from_bytes(hashlib.sha512(r_identity + seller.public + accept_bytes).digest(), "little") % L
     identity_r = r_identity + ((k * seller.scalar) % L).to_bytes(32, "little")
     Ed25519PublicKey.from_public_bytes(seller.public).verify(identity_r, accept_bytes)  # raises if OpenSSL refuses
-    assert cofactored_verify(identity_r, accept_bytes, seller.public)
-    assert not strict_verify(identity_r, accept_bytes, seller.public)
+    ensure(cofactored_verify(identity_r, accept_bytes, seller.public), "identity-r cofactored invariant")
+    ensure(not strict_verify(identity_r, accept_bytes, seller.public), "identity-r strict refusal invariant")
     neg("identity-r", "The seller's own key signs with R = identity: every equation holds and OpenSSL accepts it; only "
         "the small-order R rule refuses it.", "UNAUTHORIZED",
         proof_value={**base["proof"], "acceptanceSignatureHex": identity_r.hex()},
@@ -787,16 +914,20 @@ def build():
         terms_signature = zero_mod_8(terms_message(consent_of(trades["torsion-k0"])))
         if terms_signature:
             break
+    else:
+        raise RuntimeError("torsion-k0 terms signature search exhausted")
     for offset in range(4096):
         stmt = statement("torsion-k0", "seller", notAfterSeconds=str(NOW + 300 + offset))
         acceptance_signature = zero_mod_8(acceptance_message(stmt))
         if acceptance_signature:
             break
+    else:
+        raise RuntimeError("torsion-k0 acceptance signature search exhausted")
     for signature, message in ((terms_signature, terms_message(consent_of(trades["torsion-k0"]))),
                                (acceptance_signature, acceptance_message(stmt))):
         openssl.verify(signature, message)  # raises if OpenSSL refuses
-        assert cofactored_verify(signature, message, torsioned.public)
-        assert not strict_verify(signature, message, torsioned.public)
+        ensure(cofactored_verify(signature, message, torsioned.public), "torsion-k0 cofactored invariant")
+        ensure(not strict_verify(signature, message, torsioned.public), "torsion-k0 strict refusal invariant")
     neg("mixed-order-wallet-key-all-equations-hold", "Key aB + T with k = 0 mod 8: cofactored, cofactorless and "
         "OpenSSL verification all pass; only the prime-order key rule refuses it.", "UNAUTHORIZED", trade="torsion-k0",
         proof_value={"statement": stmt, "termsSignatureHex": terms_signature.hex(),
@@ -834,7 +965,7 @@ def build_decoding(positive, seller, buyer, mallory, keys):
 
     def add(ident, kind, message, expect):
         actual = outcome(lambda: decode(kind, message))
-        assert actual == expect, (ident, actual, expect)
+        ensure(actual == expect, (ident, actual, expect))
         item = {"id": ident, "kind": kind, "messageHex": message.hex(), "expect": expect}
         if expect == "ok":
             item["decoded"] = decode(kind, message)
@@ -845,7 +976,7 @@ def build_decoding(positive, seller, buyer, mallory, keys):
         return "\n".join([ACCEPTANCE_DOMAIN, ACCEPTANCE_SENTENCE] + lines).encode()
 
     def replaced(old: bytes, new: bytes, message=accept):
-        assert message.count(old) == 1, old
+        ensure(message.count(old) == 1, old)
         return message.replace(old, new)
 
     add("acceptance-ok", "acceptance", accept, "ok")
@@ -929,7 +1060,7 @@ def build_ledger(trades, positive, variants):
 
 
 def replay(model_steps, trades, proofs):
-    """Runs one scenario on a fresh model and asserts every expected result."""
+    """Runs one scenario on a fresh model and verifies every expected result."""
     model = LedgerModel()
     for step in model_steps:
         clock = int(step["clockSeconds"])
@@ -944,7 +1075,7 @@ def replay(model_steps, trades, proofs):
                 actual = model.status(trades[step["trade"]], clock)
         except Refused as refused:
             actual = refused.code
-        assert actual == step["expect"], (step, actual)
+        ensure(actual == step["expect"], (step, actual))
 
 
 def render(data) -> str:
@@ -956,24 +1087,210 @@ def check_versions():
         raise SystemExit("write the fixture with the pinned oracle: CPython 3.12 and cryptography 50.0.0")
 
 
+# ---------------------------------------------------------------- safe no-follow file I/O and CLI validation
+def _normalize_tmp_alias(abs_path: str) -> str:
+    raw_tmp = os.path.abspath(tempfile.gettempdir())
+    if abs_path == raw_tmp or abs_path.startswith(raw_tmp + os.sep):
+        try:
+            real_tmp = os.path.realpath(raw_tmp)
+            return real_tmp + abs_path[len(raw_tmp):]
+        except OSError:
+            return abs_path
+    return abs_path
+
+
+def _split_safe_file_path(path) -> tuple[str, str]:
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        raise ValueError("invalid file path")
+    if (raw.endswith("/") or raw.endswith(os.sep) or raw in (".", "..")
+            or raw.endswith("/.") or raw.endswith("/..")
+            or raw.endswith(f"{os.sep}.") or raw.endswith(f"{os.sep}..")):
+        raise ValueError("file path must name a file, not a directory")
+    parent_raw, name = os.path.split(raw)
+    if not name or name in (".", ".."):
+        raise ValueError("invalid target file name")
+    return parent_raw or ".", name
+
+
+def _assert_no_symlink_existing_dir(dir_path) -> str:
+    raw = os.fspath(dir_path)
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        raise ValueError("invalid directory path")
+    normalized = _normalize_tmp_alias(os.path.abspath(raw))
+    info = os.lstat(normalized)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise OSError(f"parent directory must not be a symlink: {normalized}")
+    if os.path.realpath(normalized) != normalized:
+        raise OSError(f"ancestor directory must not be a symlink: {normalized}")
+    return normalized
+
+
+def _read_regular_utf8_nofollow(path, max_bytes: int = MAX_FIXTURE_BYTES) -> str:
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise ValueError("invalid max_bytes")
+    parent_raw, name = _split_safe_file_path(path)
+    parent = _assert_no_symlink_existing_dir(parent_raw)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = os.open(parent, dir_flags)
+    fd = None
+    try:
+        initial = os.lstat(name, dir_fd=dir_fd)
+        if stat.S_ISLNK(initial.st_mode) or not stat.S_ISREG(initial.st_mode):
+            raise OSError(f"path must be a regular file (no symlinks or FIFOs): {os.fspath(path)}")
+        if initial.st_size > max_bytes:
+            raise ValueError(f"file exceeds maximum size of {max_bytes} bytes: {os.fspath(path)}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(name, flags, dir_fd=dir_fd)
+        opened = os.fstat(fd)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_dev != initial.st_dev
+                or opened.st_ino != initial.st_ino or opened.st_size != initial.st_size):
+            raise OSError(f"file changed during open: {os.fspath(path)}")
+        chunks = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        after = os.fstat(fd)
+        if (total > max_bytes or total != initial.st_size
+                or after.st_dev != initial.st_dev or after.st_ino != initial.st_ino
+                or after.st_size != initial.st_size):
+            raise OSError(f"file changed during read: {os.fspath(path)}")
+        return b"".join(chunks).decode("utf-8")
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
+
+
+def _write_atomic_text_nofollow(path, text: str, mode: int = 0o644) -> None:
+    if not isinstance(text, str):
+        raise TypeError("content must be a str")
+    parent_raw, name = _split_safe_file_path(path)
+    parent = _assert_no_symlink_existing_dir(parent_raw)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = os.open(parent, dir_flags)
+    tmp_name = f".{name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
+    fd = None
+    created = False
+    try:
+        try:
+            existing = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and (stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode)):
+            raise OSError(f"target must not be a symlink or non-regular file: {os.fspath(path)}")
+        payload = text.encode("utf-8")
+        write_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_name, write_flags, mode, dir_fd=dir_fd)
+        created = True
+        view = memoryview(payload)
+        written = 0
+        while written < len(payload):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        os.fsync(fd)
+        close_fd = fd
+        fd = None
+        os.close(close_fd)
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        created = False
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if created:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        os.close(dir_fd)
+
+
+def _is_non_sticky_world_writable(mode: int) -> bool:
+    return (mode & 0o002) != 0 and (mode & 0o1000) == 0
+
+
+def _split_abs_parts(abs_path: str):
+    p = pathlib.PurePath(os.path.normpath(abs_path))
+    if not p.is_absolute():
+        raise ValueError("CLI path must be absolute")
+    return p.anchor, list(p.parts[1:])
+
+
+def _validate_cli_executable(cli: str) -> str:
+    if not isinstance(cli, str) or not cli or "\x00" in cli or not os.path.isabs(cli):
+        raise ValueError("CLI path must be a non-empty absolute path")
+    current, remaining = _split_abs_parts(cli)
+    root_info = os.lstat(current)
+    if not stat.S_ISDIR(root_info.st_mode) or _is_non_sticky_world_writable(root_info.st_mode):
+        raise OSError("unsafe root directory")
+    hops = 0
+    while remaining:
+        part = remaining.pop(0)
+        parent_info = os.lstat(current)
+        if not stat.S_ISDIR(parent_info.st_mode) or _is_non_sticky_world_writable(parent_info.st_mode):
+            raise OSError(f"unsafe directory along CLI path: {current}")
+        nxt = os.path.join(current, part)
+        info = os.lstat(nxt)
+        if stat.S_ISLNK(info.st_mode):
+            if (parent_info.st_mode & 0o002) != 0:
+                raise OSError(f"symlink inside world-writable directory refused: {nxt}")
+            hops += 1
+            if hops > MAX_SYMLINK_HOPS:
+                raise OSError("too many symlink hops in CLI path")
+            target = os.readlink(nxt)
+            target_abs = target if os.path.isabs(target) else os.path.join(current, target)
+            current, next_parts = _split_abs_parts(target_abs)
+            remaining = next_parts + remaining
+            continue
+        if remaining:
+            if not stat.S_ISDIR(info.st_mode) or _is_non_sticky_world_writable(info.st_mode):
+                raise OSError(f"unsafe directory along CLI path: {nxt}")
+            current = nxt
+            continue
+        if (parent_info.st_mode & 0o002) != 0:
+            raise OSError(f"CLI parent directory must not be world-writable: {current}")
+        if not stat.S_ISREG(info.st_mode) or (info.st_mode & 0o002) != 0:
+            raise OSError(f"CLI target must be a non-world-writable regular file: {nxt}")
+        if not os.access(nxt, os.X_OK):
+            raise OSError(f"CLI target is not executable: {nxt}")
+        return nxt
+    raise ValueError("CLI path cannot be a directory")
+
+
 def agave_cross_check(cli: str) -> int:
     """Optional, manual: the Agave CLI signs the statement text in its version-0 layout; the signature must equal
     the frozen `offchain-v0-agave-cli` negative, which the verifiers here refuse."""
-    import subprocess
-    import tempfile
-    data = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    safe_cli = _validate_cli_executable(cli)
+    data = json.loads(_read_regular_utf8_nofollow(FIXTURE))
     seller = Wallet("seller")
     item = next(n for n in data["negative"] if n["id"] == "offchain-v0-agave-cli")
     with tempfile.TemporaryDirectory(prefix="p2p-agave-offchain-") as directory:
-        keypair = pathlib.Path(directory) / "test-only-seller.json"
-        keypair.write_text(json.dumps(list(seller.seed + seller.public)), encoding="utf-8")
+        keypair = pathlib.Path(directory).resolve() / "test-only-seller.json"
+        _write_atomic_text_nofollow(keypair, json.dumps(list(seller.seed + seller.public)), mode=0o600)
         text = data["positive"][0]["acceptanceText"]
-        signed = subprocess.run([cli, "sign-offchain-message", "-k", str(keypair), text], capture_output=True,
+        signed = subprocess.run([safe_cli, "sign-offchain-message", "-k", str(keypair), text], capture_output=True,
                                 text=True, timeout=60, check=True).stdout.strip()
-    n = 0
-    for c in signed:
-        n = n * 58 + B58.index(c)
-    same = n.to_bytes(64, "big").hex() == item["proof"]["acceptanceSignatureHex"]
+    sig_bytes = b58decode64(signed)
+    same = sig_bytes is not None and sig_bytes.hex() == item["proof"]["acceptanceSignatureHex"]
     print("agave CLI signature equals the frozen offchain-v0-agave-cli negative:", same)
     return 0 if same else 1
 
@@ -983,19 +1300,26 @@ def main(argv):
         return agave_cross_check(argv[1])
     if not (argv == ["--write"] or argv[:1] == ["--check"] and len(argv) <= 2):
         raise SystemExit("usage: acceptance.py --write | --check [FIXTURE] | --agave-cli PATH")
-    # build() asserts every expected outcome with the verifier, decoder and ledger model above.
+    # build() verifies every expected outcome with the verifier, decoder and ledger model above.
     text = render(build())
     if argv == ["--write"]:
         check_versions()
-        FIXTURE.write_text(text, encoding="utf-8")
+        _write_atomic_text_nofollow(FIXTURE, text, mode=0o644)
         print(f"wrote {FIXTURE.name} sha256={hashlib.sha256(text.encode()).hexdigest()}")
         return 0
-    path = pathlib.Path(argv[1]) if len(argv) == 2 else FIXTURE
-    current = path.read_text(encoding="utf-8") if path.exists() else ""
-    if current != text:
-        print(f"{path.name} differs from the independent generator: regenerate with --write", file=sys.stderr)
+    raw_path = argv[1] if len(argv) == 2 else os.fspath(FIXTURE)
+    display_name = pathlib.Path(raw_path).name or raw_path
+    try:
+        current = _read_regular_utf8_nofollow(raw_path)
+    except FileNotFoundError:
+        current = ""
+    except (OSError, ValueError, UnicodeDecodeError) as error:
+        print(f"{display_name} cannot be read safely: {error}", file=sys.stderr)
         return 1
-    print(f"{path.name} matches the independent generator sha256={hashlib.sha256(text.encode()).hexdigest()}")
+    if current != text:
+        print(f"{display_name} differs from the independent generator: regenerate with --write", file=sys.stderr)
+        return 1
+    print(f"{display_name} matches the independent generator sha256={hashlib.sha256(text.encode()).hexdigest()}")
     return 0
 
 
