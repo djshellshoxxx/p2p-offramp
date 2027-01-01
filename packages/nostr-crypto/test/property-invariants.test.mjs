@@ -103,14 +103,14 @@ function assertDeepFrozen(value, ctx) {
 test('PBT: chacha20 and NIP-44 v2 enforce involutive encryption, padding monotonicity, ECDH symmetry, exact bounds, and uniform MAC/version refusals', async () => {
   const provider = createLocalNobleNostrProvider();
 
-  // 1) ChaCha20 involutive + non-mutation + exact counter overflow boundary.
+  // 1) ChaCha20 involutive + XOR keystream linearity + block-counter seek + key/nonce/counter sensitivity + non-mutation + exact counter overflow boundary.
   for (const seed of [0x44010001, 0x44010002]) {
     const rng = mulberry32(seed);
     for (let i = 0; i < 30; i++) {
       const ctx = `seed=0x${seed.toString(16)} tag=chacha20 iter=${i}`;
       const key = randBytes(rng, 32);
       const nonce = randBytes(rng, 12);
-      const pt = randBytes(rng, randInt(rng, 0, 260));
+      const pt = randBytes(rng, i === 0 ? 0 : randInt(rng, 16, 260));
       const counter = randInt(rng, 0, 1_000_000);
       const keySnap = key.slice();
       const nonceSnap = nonce.slice();
@@ -122,6 +122,30 @@ test('PBT: chacha20 and NIP-44 v2 enforce involutive encryption, padding monoton
       assert.deepEqual(nonce, nonceSnap, `${ctx} nonce unmodified`);
       assert.deepEqual(pt, ptSnap, `${ctx} pt unmodified`);
       assert.deepEqual(chacha20(key, nonce, ct, counter), pt, `${ctx} involutive`);
+
+      // XOR keystream linearity & non-identity (defeats no-op / constant-XOR stub).
+      const keystream = chacha20(key, nonce, new Uint8Array(pt.length), counter);
+      const expectedCt = new Uint8Array(pt.length);
+      for (let b = 0; b < pt.length; b++) expectedCt[b] = pt[b] ^ keystream[b];
+      assert.deepEqual(ct, expectedCt, `${ctx} xor keystream linearity`);
+      if (pt.length >= 16) {
+        assert.notDeepEqual(ct, pt, `${ctx} ciphertext differs from plaintext`);
+      }
+
+      // Block-counter seek consistency: second 64-byte block at counter === first 64-byte block at counter + 1.
+      const twoBlocks = chacha20(key, nonce, new Uint8Array(128), counter);
+      const secondBlock = chacha20(key, nonce, new Uint8Array(64), counter + 1);
+      assert.deepEqual(twoBlocks.subarray(64), secondBlock, `${ctx} block-counter seek`);
+
+      // Single-bit sensitivity in key, nonce, and counter on a 32-byte keystream block.
+      const ks32 = twoBlocks.subarray(0, 32);
+      const flipKey = key.slice();
+      flipKey[i % 32] ^= 1 << (i % 8);
+      const flipNonce = nonce.slice();
+      flipNonce[i % 12] ^= 1 << (i % 8);
+      assert.notDeepEqual(chacha20(flipKey, nonce, new Uint8Array(32), counter), ks32, `${ctx} key bit-flip sensitivity`);
+      assert.notDeepEqual(chacha20(key, flipNonce, new Uint8Array(32), counter), ks32, `${ctx} nonce bit-flip sensitivity`);
+      assert.notDeepEqual(chacha20(key, nonce, new Uint8Array(32), counter + 1), ks32, `${ctx} counter step sensitivity`);
     }
   }
   const ctxCc = 'seed=0x440100ff tag=chacha20-bounds';
@@ -133,7 +157,7 @@ test('PBT: chacha20 and NIP-44 v2 enforce involutive encryption, padding monoton
   assertNostrError(() => chacha20(new Uint8Array(31), ccNonce, new Uint8Array(1)), 'INVALID_INPUT', `${ctxCc} short key`);
   assertNostrError(() => chacha20(ccKey, new Uint8Array(11), new Uint8Array(1)), 'INVALID_INPUT', `${ctxCc} short nonce`);
 
-  // 2) calcPaddedLength monotonicity, alignment, and boundary checks.
+  // 2) calcPaddedLength exact exponential chunking, monotonicity, alignment, and boundary checks.
   const ctxPad = 'seed=0x44020001 tag=nip44-padding';
   const probeLengths = new Set([1, 2, 31, 32, 33, 63, 64, 65, 255, 256, 257, 511, 512, 513, 65534, 65535]);
   const rngPad = mulberry32(0x44020001);
@@ -142,11 +166,20 @@ test('PBT: chacha20 and NIP-44 v2 enforce involutive encryption, padding monoton
   let prevPadded = 0;
   for (const n of sortedLengths) {
     const p = calcPaddedLength(n);
-    assert.ok(p >= n && p >= 32, `${ctxPad} n=${n} p=${p}`);
-    assert.equal(p % 32, 0, `${ctxPad} 32-byte aligned n=${n} p=${p}`);
+    const chunk = n <= 256 ? 32 : 2 ** (Math.floor(Math.log2(n - 1)) - 2);
+    if (n <= 32) {
+      assert.equal(p, 32, `${ctxPad} n=${n} <= 32 pads to 32`);
+    } else {
+      assert.equal(p % chunk, 0, `${ctxPad} chunk alignment n=${n} chunk=${chunk} p=${p}`);
+      assert.ok(p >= n && p - n < chunk, `${ctxPad} minimal chunk multiple n=${n} chunk=${chunk} p=${p}`);
+    }
     assert.ok(p >= prevPadded, `${ctxPad} monotonic n=${n}`);
     prevPadded = p;
   }
+  assert.equal(calcPaddedLength(257), 320, `${ctxPad} edge 257 -> 320`);
+  assert.equal(calcPaddedLength(513), 640, `${ctxPad} edge 513 -> 640`);
+  assert.equal(calcPaddedLength(65535), 65536, `${ctxPad} edge 65535 -> 65536`);
+  assert.equal(calcPaddedLength(0xffff_ffff), 0x1_0000_0000, `${ctxPad} edge 2^32-1 -> 2^32`);
   assertNostrError(() => calcPaddedLength(0), 'INVALID_INPUT', `${ctxPad} len 0`);
   assertNostrError(() => calcPaddedLength(0x1_0000_0000), 'INVALID_INPUT', `${ctxPad} len 2^32`);
 
@@ -167,7 +200,7 @@ test('PBT: chacha20 and NIP-44 v2 enforce involutive encryption, padding monoton
   assertNostrError(() => unpad(nonzeroTail), 'INTEGRITY_FAILURE', `${ctxPad} nonzero padding byte`);
   assertNostrError(() => unpad(validPadded.subarray(0, validPadded.length - 1)), 'INTEGRITY_FAILURE', `${ctxPad} wrong padded len`);
 
-  // 3) ECDH conversation key symmetry + encrypt/decrypt + bit-flip tamper matrix across 20 random keypairs.
+  // 3) ECDH conversation key symmetry + encrypt/decrypt + non-identity/nonce sensitivity + bit-flip tamper matrix across 20 random keypairs.
   const rngEnc = mulberry32(0x44030001);
   for (let i = 0; i < 20; i++) {
     const ctx = `seed=0x44030001 tag=nip44-ecdh iter=${i}`;
@@ -197,8 +230,18 @@ test('PBT: chacha20 and NIP-44 v2 enforce involutive encryption, padding monoton
     wrongConv[0] ^= 1;
     assertNostrError(() => decrypt(payload, wrongConv), 'INTEGRITY_FAILURE', `${ctx} wrong key`);
 
-    // Flipping version byte -> UNSUPPORTED_VERSION; flipping nonce, ciphertext, or MAC -> INTEGRITY_FAILURE.
+    // Ciphertext non-identity against padded plaintext & distinct-nonce sensitivity.
     const raw = Buffer.from(payload, 'base64');
+    assert.notDeepEqual(
+      new Uint8Array(raw.subarray(33, raw.length - 32)),
+      pad(pt),
+      `${ctx} ciphertext differs from padded plaintext`,
+    );
+    const nonce2 = nonce.slice();
+    nonce2[0] ^= 1;
+    assert.notEqual(encrypt(pt, convAB, nonce2), payload, `${ctx} distinct nonce yields distinct payload`);
+
+    // Flipping version byte -> UNSUPPORTED_VERSION; flipping nonce, ciphertext, or MAC -> INTEGRITY_FAILURE.
     const badVer = Buffer.from(raw);
     badVer[0] = 3;
     assertNostrError(() => decrypt(badVer.toString('base64'), convBA), 'UNSUPPORTED_VERSION', `${ctx} version 3`);
@@ -214,7 +257,8 @@ test('PBT: chacha20 and NIP-44 v2 enforce involutive encryption, padding monoton
       assertNostrError(() => decrypt(tampered.toString('base64'), convBA), 'INTEGRITY_FAILURE', `${ctx} flip ${label}`);
     }
 
-    // maxPayloadChars enforcement.
+    // Exact maxPayloadChars acceptance at payload.length vs refusal at payload.length - 1.
+    assert.equal(decrypt(payload, convBA, { maxPayloadChars: payload.length }), pt, `${ctx} exact maxPayloadChars accepted`);
     assertNostrError(
       () => decrypt(payload, convBA, { maxPayloadChars: payload.length - 1 }),
       'INTEGRITY_FAILURE',
@@ -222,7 +266,7 @@ test('PBT: chacha20 and NIP-44 v2 enforce involutive encryption, padding monoton
     );
   }
   assert.equal(isValidSecretKey(new Uint8Array(32)), false, 'tag=nip44-zero-sk');
-  assert.ok(NIP44_MAX_PAYLOAD_CHARS >= 87_472, 'tag=nip44-max-chars');
+  assert.equal(NIP44_MAX_PAYLOAD_CHARS, 87_472, 'tag=nip44-max-chars');
 });
 
 test('PBT: NIP-01 event signing/verification, parseEventJson strict bounds, NIP-04 kind-4 refusal, and RelayEventCrypto disposal', async () => {
@@ -548,11 +592,16 @@ test('PBT: NIP-17 TradeChat enforces symmetric conversationId, two-party deliver
     assert.notEqual(variants[i], cidAB, `${ctxCid} distinct variant[${i}]`);
   }
 
+  const assertChatRefused = (res, code, ctx) => {
+    assert.equal(res.ok, false, `expected refusal ${code} (${ctx})`);
+    assert.equal(res.error.code, code, `expected exact code ${code} (${ctx})`);
+  };
+
   // 2) Constructor guards (duplicate participants, self not in participants, bad tradeId, bad maxSeenMessages).
-  assert.equal(createTradeChat({ binding: baseBinding, participants: [alicePk, alicePk], selfPublicKey: alicePk, provider }).error.code, 'INVALID_INPUT', `${ctxCid} dup participants`);
-  assert.equal(createTradeChat({ binding: baseBinding, participants: [alicePk, bobPk], selfPublicKey: evePk, provider }).error.code, 'UNAUTHORIZED', `${ctxCid} self not in pair`);
-  assert.equal(createTradeChat({ binding: { ...baseBinding, tradeId: 'not-hex64' }, participants: [alicePk, bobPk], selfPublicKey: alicePk, provider }).error.code, 'INVALID_INPUT', `${ctxCid} bad tradeId`);
-  assert.equal(createTradeChat({ binding: baseBinding, participants: [alicePk, bobPk], selfPublicKey: alicePk, provider, maxSeenMessages: 0 }).error.code, 'INVALID_INPUT', `${ctxCid} maxSeen=0`);
+  assertChatRefused(createTradeChat({ binding: baseBinding, participants: [alicePk, alicePk], selfPublicKey: alicePk, provider }), 'INVALID_INPUT', `${ctxCid} dup participants`);
+  assertChatRefused(createTradeChat({ binding: baseBinding, participants: [alicePk, bobPk], selfPublicKey: evePk, provider }), 'UNAUTHORIZED', `${ctxCid} self not in pair`);
+  assertChatRefused(createTradeChat({ binding: { ...baseBinding, tradeId: 'not-hex64' }, participants: [alicePk, bobPk], selfPublicKey: alicePk, provider }), 'INVALID_INPUT', `${ctxCid} bad tradeId`);
+  assertChatRefused(createTradeChat({ binding: baseBinding, participants: [alicePk, bobPk], selfPublicKey: alicePk, provider, maxSeenMessages: 0 }), 'INVALID_INPUT', `${ctxCid} maxSeen=0`);
 
   // 3) Multi-turn two-party stateful chat campaign with replay dedup, self-wrap, and cross-trade rejection.
   let clock = 1_700_000_000;
@@ -607,9 +656,7 @@ test('PBT: NIP-17 TradeChat enforces symmetric conversationId, two-party deliver
     if (fromAlice) {
       sentToBob.push(sent.value.recipientWrap);
       // Cross-trade isolation: Bob's chat for a DIFFERENT tradeId refuses Alice's wrap with UNAUTHORIZED!
-      const cross = await otherTradeChat.receive(sent.value.recipientWrap, bobSk);
-      assert.equal(cross.ok, false, `${ctx} cross-trade refused`);
-      assert.equal(cross.error.code, 'UNAUTHORIZED', `${ctx} cross-trade UNAUTHORIZED`);
+      assertChatRefused(await otherTradeChat.receive(sent.value.recipientWrap, bobSk), 'UNAUTHORIZED', `${ctx} cross-trade UNAUTHORIZED`);
     } else {
       sentToAlice.push(sent.value.recipientWrap);
     }
@@ -638,9 +685,7 @@ test('PBT: NIP-17 TradeChat enforces symmetric conversationId, two-party deliver
   assert.equal(replayAtCap.ok, true, `${ctxCap} replay at cap ok`);
   assert.equal(replayAtCap.value.duplicate, true, `${ctxCap} replay at cap duplicate`);
   // 5th distinct message MUST refuse with LIMIT_EXCEEDED (no eviction!).
-  const fifth = await cappedBob.receive(sentToBob[4], bobSk);
-  assert.equal(fifth.ok, false, `${ctxCap} 5th distinct refused`);
-  assert.equal(fifth.error.code, 'LIMIT_EXCEEDED', `${ctxCap} LIMIT_EXCEEDED`);
+  assertChatRefused(await cappedBob.receive(sentToBob[4], bobSk), 'LIMIT_EXCEEDED', `${ctxCap} 5th distinct LIMIT_EXCEEDED`);
 
   // Exact MAX_CHAT_CONTENT_BYTES (24_576 UTF-8 bytes accepted vs 24_577 refused LIMIT_EXCEEDED) & empty content -> INVALID_INPUT.
   const maxChat24576 = 'é'.repeat(MAX_CHAT_CONTENT_BYTES / 2); // 12288 chars, exact 24576 UTF-8 bytes
@@ -648,25 +693,21 @@ test('PBT: NIP-17 TradeChat enforces symmetric conversationId, two-party deliver
   assert.equal(utf8.encode(maxChat24576).byteLength, MAX_CHAT_CONTENT_BYTES, ctxCap);
   assert.equal(utf8.encode(overChat24577).byteLength, MAX_CHAT_CONTENT_BYTES + 1, ctxCap);
   assert.equal((await aliceChat.send(maxChat24576, aliceSk)).ok, true, `${ctxCap} exact 24576 UTF-8 ok`);
-  const overRes = await aliceChat.send(overChat24577, aliceSk);
-  assert.equal(overRes.ok, false, `${ctxCap} 24577 refused`);
-  assert.equal(overRes.error.code, 'LIMIT_EXCEEDED', `${ctxCap} 24577 LIMIT_EXCEEDED`);
-  const emptyRes = await aliceChat.send('', aliceSk);
-  assert.equal(emptyRes.ok, false, `${ctxCap} empty refused`);
-  assert.equal(emptyRes.error.code, 'INVALID_INPUT', `${ctxCap} empty INVALID_INPUT`);
+  assertChatRefused(await aliceChat.send(overChat24577, aliceSk), 'LIMIT_EXCEEDED', `${ctxCap} 24577 LIMIT_EXCEEDED`);
+  assertChatRefused(await aliceChat.send('', aliceSk), 'INVALID_INPUT', `${ctxCap} empty INVALID_INPUT`);
 
   // Wrong secret -> UNAUTHORIZED; pre-aborted AbortSignal -> CANCELLED; close() -> LOCKED.
-  assert.equal((await aliceChat.send('hi', bobSk)).error.code, 'UNAUTHORIZED', `${ctxCap} wrong senderSecret`);
-  assert.equal((await bobChat.receive(sentToBob[0], aliceSk)).error.code, 'UNAUTHORIZED', `${ctxCap} wrong recipientSecret`);
+  assertChatRefused(await aliceChat.send('hi', bobSk), 'UNAUTHORIZED', `${ctxCap} wrong senderSecret`);
+  assertChatRefused(await bobChat.receive(sentToBob[0], aliceSk), 'UNAUTHORIZED', `${ctxCap} wrong recipientSecret`);
   const ac = new AbortController();
   ac.abort();
-  assert.equal((await aliceChat.send('hi', aliceSk, ac.signal)).error.code, 'CANCELLED', `${ctxCap} aborted send`);
-  assert.equal((await bobChat.receive(sentToBob[0], bobSk, ac.signal)).error.code, 'CANCELLED', `${ctxCap} aborted receive`);
+  assertChatRefused(await aliceChat.send('hi', aliceSk, ac.signal), 'CANCELLED', `${ctxCap} aborted send`);
+  assertChatRefused(await bobChat.receive(sentToBob[0], bobSk, ac.signal), 'CANCELLED', `${ctxCap} aborted receive`);
 
   aliceChat.close();
   bobChat.close();
   cappedBob.close();
   otherTradeChat.close();
-  assert.equal((await aliceChat.send('after-close', aliceSk)).error.code, 'LOCKED', `${ctxCap} send after close LOCKED`);
-  assert.equal((await bobChat.receive(sentToBob[0], bobSk)).error.code, 'LOCKED', `${ctxCap} receive after close LOCKED`);
+  assertChatRefused(await aliceChat.send('after-close', aliceSk), 'LOCKED', `${ctxCap} send after close LOCKED`);
+  assertChatRefused(await bobChat.receive(sentToBob[0], bobSk), 'LOCKED', `${ctxCap} receive after close LOCKED`);
 });

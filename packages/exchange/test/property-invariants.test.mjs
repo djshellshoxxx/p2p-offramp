@@ -37,7 +37,7 @@ import {
   checkpointEnvelopeTags,
   parseExchangeCheckpoint,
 } from '../index.ts';
-import { createLocalNobleNostrProvider, signEvent } from '../../nostr-crypto/index.ts';
+import { createLocalNobleNostrProvider, signEvent, DEFAULT_EVENT_LIMITS } from '../../nostr-crypto/index.ts';
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -263,6 +263,10 @@ test('PBT: exchange state machine exhaustive 60-cell matrix and v1 envelope enco
   assert.equal(isEvmAddress(ZERO_ADDRESS), false, `${ctxNeg} zero address`);
   assert.equal(parseAdAddress(`30079:${seller}:p2p-offramp:v1:${orderId}`), null, `${ctxNeg} wrong kind`);
 
+  const validTakeJson = encodeEnvelope(validTake);
+  assert.notEqual(parseEnvelope(validTakeJson), null, `${ctxNeg} baseline validTakeJson ok`);
+  assert.equal(validTakeJson.includes('"v":1'), true, `${ctxNeg} validTakeJson has "v":1`);
+
   const badEnvelopes = [
     JSON.stringify({ ...validTake, v: 2 }),
     JSON.stringify({ ...validTake, sender: seller, recipient: seller }),
@@ -279,8 +283,8 @@ test('PBT: exchange state machine exhaustive 60-cell matrix and v1 envelope enco
     JSON.stringify({ ...validOffer, type: 'terms-accept', body: { revision: '1'.repeat(21) } }),
     JSON.stringify({ ...validOffer, type: 'terms-reject', body: { reason: 'withdrawn' } }),
     JSON.stringify({ ...validOffer, type: 'cancel', body: { reason: 'review-failed' } }),
-    '{"v":1,"v":1}',
-    `{"__proto__":{},"v":1}`,
+    validTakeJson.replace('"v":1', '"v":1,"v":1'),
+    validTakeJson.replace('{', '{"__proto__":{},'),
     '{invalid',
   ];
   for (let bi = 0; bi < badEnvelopes.length; bi++) {
@@ -458,17 +462,28 @@ test('PBT: D1 v2 PeerAcceptance wire/binding/envelope parsing enforces uint64/si
   };
   assert.notEqual(parseEnvelopeV2(encodeEnvelopeV2(baseAccept2)), null, `${ctxEdge} base accept2 ok`);
 
+  const other = '9'.repeat(64);
   const badV2Inputs = [
     JSON.stringify({ ...baseOffer2, v: 1 }),
     JSON.stringify({ ...baseOffer2, type: 'take-request' }),
     JSON.stringify({ ...baseOffer2, body: { terms: 't' } }), // no downgrade to terms-only
     JSON.stringify({ ...baseAccept2, body: { revision: '1' } }), // no downgrade to revision-only
-    JSON.stringify({ ...baseOffer2, sender: buyer, recipient: seller }), // author mismatch on offer
-    JSON.stringify({ ...baseAccept2, sender: seller, recipient: buyer }), // author mismatch on accept
+    // Isolate peer-acceptance.ts:186 (address.author !== sender/recipient) while keeping binding keys consistent with envelope sender/recipient:
+    JSON.stringify({
+      ...baseOffer2,
+      sender: other,
+      body: { terms: 't', acceptance: { ...baseAcc, binding: { ...baseBinding, ownMessagingKey: other } } },
+    }),
+    JSON.stringify({
+      ...baseAccept2,
+      recipient: other,
+      body: { revision: '1', acceptance: { ...buyerAcc, binding: { ...buyerBinding, counterpartyMessagingKey: other } } },
+    }),
     JSON.stringify({ ...baseOffer2, body: { terms: 't', acceptance: { ...baseAcc, binding: { ...baseBinding, role: 'buyer' } } } }),
     JSON.stringify({ ...baseOffer2, body: { terms: 't', acceptance: { ...baseAcc, binding: { ...baseBinding, termsHash: '9'.repeat(64) } } } }),
-    JSON.stringify({ ...baseOffer2, body: { terms: 't', acceptance: { ...baseAcc, binding: { ...baseBinding, ownMessagingKey: buyer } } } }),
-    JSON.stringify({ ...baseOffer2, body: { terms: 't', acceptance: { ...baseAcc, binding: { ...baseBinding, counterpartyMessagingKey: seller } } } }),
+    // Isolate peer-acceptance.ts:193 (binding.ownMessagingKey !== sender / binding.counterpartyMessagingKey !== recipient) without L158 equal-keys shadowing:
+    JSON.stringify({ ...baseOffer2, body: { terms: 't', acceptance: { ...baseAcc, binding: { ...baseBinding, ownMessagingKey: other } } } }),
+    JSON.stringify({ ...baseOffer2, body: { terms: 't', acceptance: { ...baseAcc, binding: { ...baseBinding, counterpartyMessagingKey: other } } } }),
     JSON.stringify({ ...baseOffer2, body: { terms: 't', acceptance: { ...baseAcc, binding: { ...baseBinding, notAfterSeconds: U64_OVER } } } }),
     JSON.stringify({ ...baseOffer2, body: { terms: 't', acceptance: { ...baseAcc, binding: { ...baseBinding, notAfterSeconds: '0' } } } }),
     JSON.stringify({ ...baseAccept2, body: { revision: U64_OVER, acceptance: buyerAcc } }),
@@ -663,7 +678,7 @@ test('PBT: parseExchangeCheckpoint, checkpointMatchesRequest, and checkpointEnve
     { ...baseCkpt, session: { ...baseSession, role: 'buyer', selected: true } }, // buyer cannot be selected
     { ...baseCkpt, session: { ...baseSession, adExpiresAtSeconds: 0 } },
     { ...baseCkpt, session: { ...baseSession, adExpiresAtSeconds: 1_000_000_000_000 } },
-    { ...baseCkpt, session: { ...baseSession, buyer: seller } },
+    { ...baseCkpt, session: { ...baseSession, id: `${ad}|${seller}|${nonce}`, buyer: seller } },
     { ...baseCkpt, session: { ...baseSession, adCurrency: 'usd' } },
     { ...baseCkpt, session: { ...baseSession, id: `${ad}|${buyer}|not-hex64` } },
     { ...baseCkpt, history: [baseCkpt.history[0]] }, // length 1
@@ -677,9 +692,28 @@ test('PBT: parseExchangeCheckpoint, checkpointMatchesRequest, and checkpointEnve
     assert.equal(parseExchangeCheckpoint(badCheckpoints[i]), null, `${ctxEdge} badCkpt[${i}]`);
   }
 
-  // Exact MAX_EXCHANGE_CHECKPOINT_BYTES (196_608) cap check (two ~90_000 wraps fit inside 196_608; 90_001 content exceeds WRAP_LIMITS.maxContentBytes).
-  const wrap90k = await makeWrap(rng, seller, 'x'.repeat(90_000));
-  const wrap90k2 = await makeWrap(rng, seller, 'y'.repeat(90_000));
+  // Exact WRAP_LIMITS.maxContentBytes (90_000 ok vs 90_001 refused) AND exact MAX_EXCHANGE_CHECKPOINT_BYTES (196_608 ok vs 196_609 refused).
+  const fixedTs = 1_000_000;
+  const wrap90k = await signEvent({ created_at: fixedTs, kind: 1059, tags: [['p', seller]], content: 'x'.repeat(90_000) }, randSecretKey(rng), provider);
+  const wrap90k2 = await signEvent({ created_at: fixedTs, kind: 1059, tags: [['p', seller]], content: 'y'.repeat(90_000) }, randSecretKey(rng), provider);
+  const wrap90001 = await signEvent(
+    { created_at: fixedTs, kind: 1059, tags: [['p', seller]], content: 'x'.repeat(90_001) },
+    randSecretKey(rng),
+    provider,
+    { ...DEFAULT_EVENT_LIMITS, maxContentBytes: 100_000 },
+  );
+  assert.equal(
+    parseExchangeCheckpoint({
+      ...baseCkpt,
+      history: [
+        { type: 'terms-offer', admittedAtSeconds: 100, wrap: wrap90001 },
+        { type: 'terms-accept', admittedAtSeconds: 100, wrap: wrap90k2 },
+      ],
+    }),
+    null,
+    `${ctxEdge} exact 90_001 wrap content refused`,
+  );
+
   const bigValid = parseExchangeCheckpoint({
     ...baseCkpt,
     history: [
@@ -688,7 +722,38 @@ test('PBT: parseExchangeCheckpoint, checkpointMatchesRequest, and checkpointEnve
     ],
   });
   assert.notEqual(bigValid, null, `${ctxEdge} two 90k wraps fit within 196_608`);
-  assert.ok(utf8.encode(JSON.stringify(bigValid)).byteLength <= MAX_EXCHANGE_CHECKPOINT_BYTES, `${ctxEdge} byte bound`);
+  const baseLen = utf8.encode(JSON.stringify(bigValid)).byteLength;
+  const delta = MAX_EXCHANGE_CHECKPOINT_BYTES - baseLen;
+  assert.ok(delta > 0 && delta + 1 <= 90_000, `${ctxEdge} delta=${delta} fits inside 90k content`);
+  // Replacing delta ASCII 'x' chars with '"' keeps wrap.content at exact 90_000 bytes while JSON escaping adds +1 byte per '"'.
+  const wrapExact196608 = await signEvent(
+    { created_at: fixedTs, kind: 1059, tags: [['p', seller]], content: '"'.repeat(delta) + 'x'.repeat(90_000 - delta) },
+    randSecretKey(rng),
+    provider,
+  );
+  const wrapOver196609 = await signEvent(
+    { created_at: fixedTs, kind: 1059, tags: [['p', seller]], content: '"'.repeat(delta + 1) + 'x'.repeat(90_000 - delta - 1) },
+    randSecretKey(rng),
+    provider,
+  );
+  const exactRaw = {
+    ...baseCkpt,
+    history: [
+      { type: 'terms-offer', admittedAtSeconds: 100, wrap: wrapExact196608 },
+      { type: 'terms-accept', admittedAtSeconds: 100, wrap: wrap90k2 },
+    ],
+  };
+  const overRaw = {
+    ...baseCkpt,
+    history: [
+      { type: 'terms-offer', admittedAtSeconds: 100, wrap: wrapOver196609 },
+      { type: 'terms-accept', admittedAtSeconds: 100, wrap: wrap90k2 },
+    ],
+  };
+  assert.equal(utf8.encode(JSON.stringify(exactRaw)).byteLength, MAX_EXCHANGE_CHECKPOINT_BYTES, `${ctxEdge} exact 196_608 serialized bytes`);
+  assert.equal(utf8.encode(JSON.stringify(overRaw)).byteLength, MAX_EXCHANGE_CHECKPOINT_BYTES + 1, `${ctxEdge} exact 196_609 serialized bytes`);
+  assert.notEqual(parseExchangeCheckpoint(exactRaw), null, `${ctxEdge} exact 196_608 checkpoint accepted`);
+  assert.equal(parseExchangeCheckpoint(overRaw), null, `${ctxEdge} exact 196_609 checkpoint refused`);
 
   // Hostile getters on checkpoint, session, and history trigger 0 invocations!
   let ckptGetterHits = 0;

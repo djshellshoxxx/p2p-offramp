@@ -12,7 +12,7 @@ import {
 } from '../index.ts';
 import { readUntrustedReleaseManifest } from '../src/release-manifest.ts';
 import { readUntrustedReleaseLocator } from '../src/release-locator.ts';
-import { fixture, canonical, encode, sha } from './lib/release-fixture.mjs';
+import { fixture, encode, sha } from './lib/release-fixture.mjs';
 import { locatorFixture } from './lib/locator-fixture.mjs';
 import { registryFixture } from './lib/release-registry-fixture.mjs';
 
@@ -298,6 +298,7 @@ test('PBT: verifyRelease, revalidateRelease, and createReleaseRegistry enforce r
     ownKeys() { proxyTouched++; throw new Error('SECRET'); },
   });
   for (const forged of [null, {}, { ...pProxy }, structuredClone(pProxy), trapProxy]) {
+    assertRefused(revalidateRelease(forged), 'MANIFEST_UNSUPPORTED', `${ctxEdge} forged proof revalidateRelease`);
     assertRefused(await createReleaseRegistry(forged, rfProxy.registryPath, rfProxy.registryBytes), 'MANIFEST_UNSUPPORTED', `${ctxEdge} forged proof`);
   }
   assert.equal(proxyTouched, 0, `${ctxEdge} zero proxy traps`);
@@ -404,15 +405,23 @@ test('PBT: verifyReleaseLocator and readUntrustedReleaseLocator enforce CIDv1 co
     assertRefused(readUntrustedReleaseLocator(fBad.bytes), 'MANIFEST_UNSUPPORTED', `${ctxEdge} cid=${label}`);
   }
 
-  // Exact RELEASE_LOCATOR_LIMITS.locatorBytes (4096 vs 4097) & trustedKeys (32 vs 33).
+  // Exact RELEASE_LOCATOR_LIMITS.locatorBytes (4096) & trustedKeys (32 vs 33).
+  // Canonical locator schema bounds valid payloads well below 4096 bytes; verify 4097-byte refusal on both entry points.
+  assert.equal(RELEASE_LOCATOR_LIMITS.locatorBytes, 4096, `${ctxEdge} locatorBytes constant`);
+  const overLocBytes = new Uint8Array(RELEASE_LOCATOR_LIMITS.locatorBytes + 1);
   assertRefused(
-    readUntrustedReleaseLocator(new Uint8Array(RELEASE_LOCATOR_LIMITS.locatorBytes + 1)),
+    readUntrustedReleaseLocator(overLocBytes),
     'MANIFEST_UNSUPPORTED',
-    `${ctxEdge} locatorBytes 4097 refused`,
+    `${ctxEdge} readUntrustedReleaseLocator locatorBytes 4097 refused`,
   );
 
   const fL = locatorFixture();
   const pL = (await verifyRelease(fL.release.bytes, fL.release.envelope, [fL.release.key], 0, fL.release.options)).value;
+  assertRefused(
+    await verifyReleaseLocator(overLocBytes, fL.envelope, pL, [fL.release.key]),
+    'MANIFEST_UNSUPPORTED',
+    `${ctxEdge} verifyReleaseLocator locatorBytes 4097 refused`,
+  );
   assert.equal(
     (await verifyReleaseLocator(fL.bytes, fL.envelope, pL, Array.from({ length: RELEASE_LOCATOR_LIMITS.trustedKeys }, () => fL.release.key))).ok,
     true,
@@ -437,7 +446,50 @@ test('PBT: verifyReleaseLocator and readUntrustedReleaseLocator enforce CIDv1 co
     assertRefused(await verifyReleaseLocator(fMis.bytes, fMis.envelope, pMis, [fMis.release.key]), 'ASSET_MISMATCH', `${ctxEdge} mismatch ${field}`);
   }
 
-  // Pre-aborted signal & isCurrent()=false -> CANCELLED; cloned proof -> MANIFEST_UNSUPPORTED; wrong domain -> SIGNATURE_INVALID.
+  // Isolate release-locator.ts:145 (keyId !== verified.keyId -> KEY_UNTRUSTED even when BOTH keys are in trustedKeys).
+  const otherFix = locatorFixture();
+  const rawOtherEnv = otherFix.release.makeEnvelope(fL.bytes, 'p2p-offramp/release-locator/v1\n');
+  const otherEnv = { keyId: rawOtherEnv.keyId, alg: rawOtherEnv.alg, signature: rawOtherEnv.signature };
+  assert.notEqual(otherEnv.keyId, pL.keyId, `${ctxEdge} distinct signing keyId`);
+  assertRefused(
+    await verifyReleaseLocator(fL.bytes, otherEnv, pL, [fL.release.key, otherFix.release.key]),
+    'KEY_UNTRUSTED',
+    `${ctxEdge} different trusted keyId than manifest signer refused`,
+  );
+
+  // Mutable proof-side expiry (latched on rollback), isCurrent revocation, and AbortSignal cancellation during verifyReleaseLocator.
+  let proofNow = 1500;
+  const pExp = (await verifyRelease(fL.release.bytes, fL.release.envelope, [fL.release.key], 0, {
+    ...fL.release.options,
+    nowSeconds: () => proofNow,
+  })).value;
+  assert.equal((await verifyReleaseLocator(fL.bytes, fL.envelope, pExp, [fL.release.key])).ok, true, `${ctxEdge} live proof ok`);
+  proofNow = fL.release.manifest.expiresAt;
+  assertRefused(await verifyReleaseLocator(fL.bytes, fL.envelope, pExp, [fL.release.key]), 'MANIFEST_EXPIRED', `${ctxEdge} proof expired`);
+  proofNow = 1500;
+  assertRefused(await verifyReleaseLocator(fL.bytes, fL.envelope, pExp, [fL.release.key]), 'MANIFEST_EXPIRED', `${ctxEdge} proof expiry stays latched on rollback`);
+
+  let proofCurrent = true;
+  const pCur = (await verifyRelease(fL.release.bytes, fL.release.envelope, [fL.release.key], 0, {
+    ...fL.release.options,
+    isCurrent: () => proofCurrent,
+  })).value;
+  assert.equal((await verifyReleaseLocator(fL.bytes, fL.envelope, pCur, [fL.release.key])).ok, true, `${ctxEdge} live current proof ok`);
+  proofCurrent = false;
+  assertRefused(await verifyReleaseLocator(fL.bytes, fL.envelope, pCur, [fL.release.key]), 'CANCELLED', `${ctxEdge} proof isCurrent=false`);
+  proofCurrent = true;
+  assertRefused(await verifyReleaseLocator(fL.bytes, fL.envelope, pCur, [fL.release.key]), 'CANCELLED', `${ctxEdge} proof isCurrent stays latched`);
+
+  const proofAc = new AbortController();
+  const pAb = (await verifyRelease(fL.release.bytes, fL.release.envelope, [fL.release.key], 0, {
+    ...fL.release.options,
+    signal: proofAc.signal,
+  })).value;
+  assert.equal((await verifyReleaseLocator(fL.bytes, fL.envelope, pAb, [fL.release.key])).ok, true, `${ctxEdge} live signal proof ok`);
+  proofAc.abort();
+  assertRefused(await verifyReleaseLocator(fL.bytes, fL.envelope, pAb, [fL.release.key]), 'CANCELLED', `${ctxEdge} proof signal aborted`);
+
+  // Call-side pre-aborted signal & isCurrent()=false -> CANCELLED; cloned proof -> MANIFEST_UNSUPPORTED; wrong domain -> SIGNATURE_INVALID.
   const ac = new AbortController();
   ac.abort();
   assertRefused(await verifyReleaseLocator(fL.bytes, fL.envelope, pL, [fL.release.key], { signal: ac.signal }), 'CANCELLED', `${ctxEdge} aborted`);
@@ -454,6 +506,7 @@ test('PBT: evaluateGate enforces independent oracle parity, transitive supersess
   const seeds = [0x5e030001, 0x5e030002, 0x5e030003];
   const decisionCounts = { passed: 0, pending: 0, failed: 0 };
   let supersededHits = 0;
+  let unsupportedPassedHits = 0;
 
   const makeCandidate = (rng, reqSpecs) => ({
     format: 'p2p-offramp/acceptance-candidate/v1',
@@ -521,10 +574,10 @@ test('PBT: evaluateGate enforces independent oracle parity, transitive supersess
 
   for (const seed of seeds) {
     const rng = mulberry32(seed);
-    for (let trial = 0; trial < 25; trial++) {
+    for (let trial = 0; trial < 30; trial++) {
       const ctx = `seed=0x${seed.toString(16)} tag=sec-gate-oracle trial=${trial}`;
-      const mandatory0 = rng() < 0.6;
-      const advertised0 = rng() < 0.5;
+      const mandatory0 = rng() < 0.45;
+      const advertised0 = mandatory0 ? rng() < 0.5 : rng() < 0.4;
       const reqs = [
         {
           id: 'req-1',
@@ -552,9 +605,13 @@ test('PBT: evaluateGate enforces independent oracle parity, transitive supersess
       let records;
       let expectedDecision;
       let expectedSuperseded = [];
+      let expectedFindingCodes;
+      let expectedTotals;
+      let usedUnsupportedPass = false;
 
       if (modeRoll < 0.35) {
-        const o1 = !mandatory0 && !advertised0 && rng() < 0.5 ? 'unsupported' : 'pass';
+        const o1 = !mandatory0 && !advertised0 && rng() < 0.65 ? 'unsupported' : 'pass';
+        usedUnsupportedPass = o1 === 'unsupported';
         const r1 = makeRecord(cand, 'rec-1', {
           reqIds: ['req-1'],
           targetOutcomes: { 'req-1:t-auto': o1, 'req-1:t-emu': o1 },
@@ -571,6 +628,10 @@ test('PBT: evaluateGate enforces independent oracle parity, transitive supersess
         trustedIds.add('rec-2');
         records = [r1, r2];
         expectedDecision = 'passed';
+        expectedFindingCodes = [];
+        expectedTotals = usedUnsupportedPass
+          ? { requirements: 2, pass: 1, fail: 0, unsupported: 1, 'not-run': 0 }
+          : { requirements: 2, pass: 2, fail: 0, unsupported: 0, 'not-run': 0 };
       } else if (modeRoll < 0.55) {
         // Failed rec-old superseded by valid passing rec-new (or untrusted successor which MUST NOT suppress!).
         const successorTrusted = rng() < 0.65;
@@ -598,6 +659,10 @@ test('PBT: evaluateGate enforces independent oracle parity, transitive supersess
         records = [rOld, rNew, r2];
         expectedDecision = successorTrusted ? 'passed' : 'failed';
         expectedSuperseded = successorTrusted ? ['rec-1-old'] : [];
+        expectedFindingCodes = successorTrusted ? [] : ['EVIDENCE_FAILED', 'REVIEW_SCOPE_MISMATCH', 'TARGET_UNTESTED'];
+        expectedTotals = successorTrusted
+          ? { requirements: 2, pass: 2, fail: 0, unsupported: 0, 'not-run': 0 }
+          : { requirements: 2, pass: 1, fail: 1, unsupported: 0, 'not-run': 0 };
       } else {
         // Fault injection: case-insensitive contributor conflict, stale commit, future decidedAt, fail outcome, or untrusted review.
         const fault = pick(rng, ['contributor-case', 'stale', 'future', 'fail', 'untrusted', 'no-expire']);
@@ -621,6 +686,16 @@ test('PBT: evaluateGate enforces independent oracle parity, transitive supersess
         if (fault !== 'untrusted') trustedIds.add('rec-1');
         records = [r1, r2];
         expectedDecision = fault === 'fail' ? 'failed' : 'pending';
+        if (fault === 'fail') {
+          expectedFindingCodes = ['EVIDENCE_FAILED', 'TARGET_UNTESTED'];
+          expectedTotals = { requirements: 2, pass: 1, fail: 1, unsupported: 0, 'not-run': 0 };
+        } else if (fault === 'contributor-case' || fault === 'untrusted') {
+          expectedFindingCodes = ['REVIEW_SCOPE_MISMATCH', 'TARGET_UNTESTED'];
+          expectedTotals = { requirements: 2, pass: 1, fail: 0, unsupported: 0, 'not-run': 1 };
+        } else {
+          expectedFindingCodes = ['STALE_EVIDENCE', 'TARGET_UNTESTED'];
+          expectedTotals = { requirements: 2, pass: 1, fail: 0, unsupported: 0, 'not-run': 1 };
+        }
       }
 
       const res = await evaluateGate(records, cand, {
@@ -634,14 +709,16 @@ test('PBT: evaluateGate enforces independent oracle parity, transitive supersess
       assert.equal(res.value.promotionAllowed, false, `${ctx} promotionAllowed`);
       assert.equal(res.value.decision, expectedDecision, `${ctx} exact decision`);
       assert.deepEqual(res.value.supersededRecordIds, expectedSuperseded, `${ctx} exact supersededRecordIds`);
-      assert.equal(
-        res.value.totals.pass + res.value.totals.fail + res.value.totals.unsupported + res.value.totals['not-run'],
-        res.value.totals.requirements,
-        `${ctx} totals sum`,
+      assert.deepEqual(
+        [...new Set(res.value.findings.map(f => f.code))].sort(),
+        expectedFindingCodes,
+        `${ctx} exact finding codes`,
       );
+      assert.deepEqual(res.value.totals, expectedTotals, `${ctx} exact totals`);
 
       decisionCounts[expectedDecision]++;
       if (expectedSuperseded.length > 0) supersededHits++;
+      if (usedUnsupportedPass) unsupportedPassedHits++;
     }
   }
 
@@ -649,8 +726,10 @@ test('PBT: evaluateGate enforces independent oracle parity, transitive supersess
   assert.ok(decisionCounts.pending >= 15, `tag=sec-gate-cov pending=${decisionCounts.pending}`);
   assert.ok(decisionCounts.failed >= 8, `tag=sec-gate-cov failed=${decisionCounts.failed}`);
   assert.ok(supersededHits >= 5, `tag=sec-gate-cov superseded=${supersededHits}`);
+  assert.ok(unsupportedPassedHits >= 3, `tag=sec-gate-cov unsupportedPassed=${unsupportedPassedHits}`);
 
-  // Exact structural/security edge cases: DAG cycle, self-supersede, backward timestamp, mandatory unsupported,
+  // Exact structural/security edge cases: DAG cycle, self-supersede, backward timestamp, 2-hop transitive supersession,
+  // incomplete-successor non-suppression, 4-quadrant (mandatory, advertised) unsupported matrix,
   // monotonic clock rollback, mid-flight AbortSignal, hostile getters (0 hits), and 128 vs 129 records cap.
   const ctxEdge = 'seed=0x5e0300ff tag=sec-gate-edges';
   const rngEdge = mulberry32(0x5e0300ff);
@@ -677,12 +756,74 @@ test('PBT: evaluateGate enforces independent oracle parity, transitive supersess
   const backNew = makeRecord(baseCand, 'b-new', { reqIds: ['req-1'], targetOutcomes: { 'req-1:t-1': 'pass' }, decidedAt: 1000, supersedes: ['b-old'] });
   assertRefused(await evaluateGate([backOld, backNew], baseCand, { nowSeconds: () => 2000 }), 'INVALID_INPUT', `${ctxEdge} backward decidedAt`);
 
-  // Mandatory/advertised 'unsupported' produces TARGET_UNTESTED & pending decision!
-  const mandUnsup = makeRecord(baseCand, 'u-1', { reqIds: ['req-1'], targetOutcomes: { 'req-1:t-1': 'unsupported' } });
-  const mandRes = await evaluateGate([mandUnsup], baseCand, { nowSeconds: () => 2000, verifyReview: () => true });
-  assert.equal(mandRes.ok, true, `${ctxEdge} mand unsupported evaluates`);
-  assert.equal(mandRes.value.decision, 'pending', `${ctxEdge} mand unsupported stays pending`);
-  assert.equal(mandRes.value.findings.some(f => f.code === 'TARGET_UNTESTED'), true, `${ctxEdge} TARGET_UNTESTED finding`);
+  // 2-hop transitive supersession chain (r3 -> r2 -> r1): trusted full passing r3 suppresses BOTH r1 and r2; untrusted r3 suppresses neither.
+  const chainR1 = makeRecord(baseCand, 'r1', { reqIds: ['req-1'], targetOutcomes: { 'req-1:t-1': 'fail' }, decision: 'failed', decidedAt: 1000 });
+  const chainR2 = makeRecord(baseCand, 'r2', { reqIds: ['req-1'], targetOutcomes: { 'req-1:t-1': 'fail' }, decision: 'failed', decidedAt: 1200, supersedes: ['r1'] });
+  const chainR3 = makeRecord(baseCand, 'r3', { reqIds: ['req-1'], targetOutcomes: { 'req-1:t-1': 'pass' }, decision: 'passed', decidedAt: 1500, supersedes: ['r2'] });
+  const chainPass = await evaluateGate([chainR1, chainR2, chainR3], baseCand, { nowSeconds: () => 2000, verifyReview: r => r.id === 'r3' });
+  assert.equal(chainPass.ok, true, `${ctxEdge} 2-hop chain evaluates`);
+  assert.equal(chainPass.value.decision, 'passed', `${ctxEdge} 2-hop chain passes`);
+  assert.deepEqual(chainPass.value.supersededRecordIds, ['r1', 'r2'], `${ctxEdge} 2-hop chain suppresses both r1 and r2`);
+  assert.deepEqual(chainPass.value.findings, [], `${ctxEdge} 2-hop chain zero findings`);
+  const chainUntrusted = await evaluateGate([chainR1, chainR2, chainR3], baseCand, { nowSeconds: () => 2000, verifyReview: () => false });
+  assert.equal(chainUntrusted.ok, true, `${ctxEdge} untrusted 2-hop evaluates`);
+  assert.equal(chainUntrusted.value.decision, 'failed', `${ctxEdge} untrusted 2-hop fails`);
+  assert.deepEqual(chainUntrusted.value.supersededRecordIds, [], `${ctxEdge} untrusted 2-hop suppresses nothing`);
+
+  // Negative supersession: incomplete trusted passing successor (item.full === false, omitting t-emu) MUST NOT suppress prior failed record!
+  const twoTargetCand = makeCandidate(rngEdge, [
+    {
+      id: 'req-1',
+      milestone: 'M1',
+      mandatory: true,
+      advertised: false,
+      targets: [{ id: 't-auto', kind: 'automated' }, { id: 't-emu', kind: 'emulated-device' }],
+      reviewRole: 'independent-reviewer',
+    },
+  ]);
+  const incOld = makeRecord(twoTargetCand, 'inc-old', {
+    reqIds: ['req-1'],
+    targetOutcomes: { 'req-1:t-auto': 'fail', 'req-1:t-emu': 'pass' },
+    decision: 'failed',
+    decidedAt: 1000,
+  });
+  const incNew = makeRecord(twoTargetCand, 'inc-new', {
+    reqIds: ['req-1'],
+    targetOutcomes: { 'req-1:t-auto': 'pass', 'req-1:t-emu': 'omit' },
+    decision: 'passed',
+    decidedAt: 1500,
+    supersedes: ['inc-old'],
+  });
+  const incRes = await evaluateGate([incOld, incNew], twoTargetCand, { nowSeconds: () => 2000, verifyReview: r => r.id === 'inc-new' });
+  assert.equal(incRes.ok, true, `${ctxEdge} incomplete successor evaluates`);
+  assert.equal(incRes.value.decision, 'failed', `${ctxEdge} incomplete successor does not hide failure`);
+  assert.deepEqual(incRes.value.supersededRecordIds, [], `${ctxEdge} incomplete successor suppresses nothing`);
+
+  // Full 4-quadrant (mandatory, advertised) matrix for 'unsupported': only (false, false) passes!
+  for (const [mandatory, advertised] of [[true, true], [true, false], [false, true], [false, false]]) {
+    const qCand = makeCandidate(rngEdge, [
+      {
+        id: 'req-1',
+        milestone: 'M1',
+        mandatory,
+        advertised,
+        targets: [{ id: 't-1', kind: 'automated' }],
+        reviewRole: 'independent-reviewer',
+      },
+    ]);
+    const qRec = makeRecord(qCand, 'u-1', { reqIds: ['req-1'], targetOutcomes: { 'req-1:t-1': 'unsupported' } });
+    const qRes = await evaluateGate([qRec], qCand, { nowSeconds: () => 2000, verifyReview: () => true });
+    assert.equal(qRes.ok, true, `${ctxEdge} unsupported (${mandatory},${advertised}) evaluates`);
+    if (!mandatory && !advertised) {
+      assert.equal(qRes.value.decision, 'passed', `${ctxEdge} unsupported (false,false) passes`);
+      assert.deepEqual(qRes.value.findings, [], `${ctxEdge} unsupported (false,false) zero findings`);
+      assert.deepEqual(qRes.value.totals, { requirements: 1, pass: 0, fail: 0, unsupported: 1, 'not-run': 0 }, `${ctxEdge} unsupported (false,false) totals`);
+    } else {
+      assert.equal(qRes.value.decision, 'pending', `${ctxEdge} unsupported (${mandatory},${advertised}) stays pending`);
+      assert.equal(qRes.value.findings.some(f => f.code === 'TARGET_UNTESTED'), true, `${ctxEdge} unsupported (${mandatory},${advertised}) TARGET_UNTESTED`);
+      assert.deepEqual(qRes.value.totals, { requirements: 1, pass: 0, fail: 0, unsupported: 0, 'not-run': 1 }, `${ctxEdge} unsupported (${mandatory},${advertised}) totals`);
+    }
+  }
 
   // Monotonic clock rollback & throwing clock -> UNAVAILABLE.
   const validRec = makeRecord(baseCand, 'ok-1', { reqIds: ['req-1'], targetOutcomes: { 'req-1:t-1': 'pass' } });
