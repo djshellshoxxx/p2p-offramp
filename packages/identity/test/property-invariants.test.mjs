@@ -849,6 +849,12 @@ test('PBT: MessagingIdentityService enforces adoptRestored invariants, concurren
       assert.equal(store.writes, writesBeforeTamperAuth, `${ctx} tampered wrap auth performs 0 writes`);
       assert.doesNotMatch(JSON.stringify(tamperRes), /TOP_SECRET_SENTINEL|wrap|content/, `${ctx} tampered error leaks nothing`);
 
+      // Restore original untampered chat record and confirm authentication succeeds again so retiring the identity is non-shadowed!
+      const restoreLease = assertOk(vault.captureSession(sess, () => {}), `${ctx} capture chat restore lease`);
+      assertOk(await vault.commit(sess.sessionId, restoreLease.current().revision, [{ op: 'put', record: rawChatRec }]), `${ctx} restore original chat record`);
+      restoreLease.dispose();
+      assertOk(await retention.authenticate(sess, created.identityRecordId, { binding, participants }), `${ctx} restored chat authenticates before retire`);
+
       // Retired identity cannot authenticate history dependencies!
       assertOk(await idSvc.retire(created.handle), `${ctx} retire identity`);
       assertFailed(await retention.authenticate(sess, created.identityRecordId, { binding, participants }), 'INVALID_IDENTITY', `${ctx} retired identity refused`);
