@@ -161,7 +161,7 @@ function makeDecisionRecord({
   previousArtifactHash = null,
   nextArtifactHash = null,
   status = 'historical',
-  supersededBy = 'docs/adr/accepted.md',
+  supersededBy = status === 'historical' ? 'docs/adr/accepted.md' : null,
 } = {}) {
   return {
     version: 1,
@@ -173,7 +173,7 @@ function makeDecisionRecord({
     reviewers: [],
     evidencePaths,
     status,
-    supersededBy,
+    ...(supersededBy !== null ? { supersededBy } : {}),
   };
 }
 
@@ -222,7 +222,7 @@ test('PBT: governance checkGovernanceRecord, checkMaintainedGovernance, artifact
   const tag = `seed=0x${seed.toString(16)} tag=governance-check`;
 
   await withTempDir('pbt-gov-check-', async base => {
-    // 1. Standalone checkGovernanceRecord: valid authority-decision & protocol-proposal + refusal matrix.
+    // 1. Standalone checkGovernanceRecord: valid authority-decision & protocol-proposal variants + refusal matrix.
     const repo = join(base, 'repo');
     const prevBytes = `prev-artifact-${randHex(rng, 8)}\n`;
     const nextBytes = `next-artifact-${randHex(rng, 8)}\n`;
@@ -239,6 +239,14 @@ test('PBT: governance checkGovernanceRecord, checkMaintainedGovernance, artifact
       status: 'historical',
       supersededBy: 'docs/adr/accepted.md',
     });
+    const proposedNullHashDecision = makeDecisionRecord({
+      decisionId: randHex(rng, 16),
+      evidencePaths: ['docs/governance/prev.txt'],
+      previousArtifactHash: null,
+      nextArtifactHash: null,
+      status: 'proposed',
+      supersededBy: null,
+    });
     const pendingProposal = makeProposalRecord({
       id: 'g16-acceptance',
       affectedSpecs: ['docs/specs/spec-a.md'],
@@ -248,6 +256,28 @@ test('PBT: governance checkGovernanceRecord, checkMaintainedGovernance, artifact
       status: 'draft',
       supersededBy: null,
     });
+    const reviewDedupProposal = makeProposalRecord({
+      id: 'g16-review-dedup',
+      affectedSpecs: ['docs/governance/threat.md'],
+      threatImpactPath: 'docs/governance/threat.md',
+      testEvidencePaths: ['packages/governance/test/rec.txt'],
+      recoveryArtifactHashes: [recHash],
+      status: 'review',
+      supersededBy: null,
+    });
+    const acceptedProposal = makeProposalRecord({
+      id: 'g16-accepted',
+      affectedSpecs: ['docs/specs/spec-a.md'],
+      threatImpactPath: 'docs/governance/threat.md',
+      testEvidencePaths: ['packages/governance/test/rec.txt'],
+      recoveryArtifactHashes: [recHash],
+      status: 'accepted',
+      supersededBy: null,
+    });
+
+    const exactLimitBase = JSON.stringify(proposedNullHashDecision);
+    const exactLimitDoc = exactLimitBase + ' '.repeat(GOVERNANCE_LIMITS.documentBytes - Buffer.byteLength(exactLimitBase));
+    assert.equal(Buffer.byteLength(exactLimitDoc), GOVERNANCE_LIMITS.documentBytes, `${tag}: exactLimitDoc matches exact documentBytes`);
 
     await writeTree(repo, {
       'docs/governance/prev.txt': prevBytes,
@@ -257,21 +287,24 @@ test('PBT: governance checkGovernanceRecord, checkMaintainedGovernance, artifact
       'docs/specs/spec-a.md': '# Spec A\n',
       'packages/governance/test/rec.txt': recBytes,
       'docs/governance/hist.decision.json': JSON.stringify(histDecision, null, 2) + '\n',
+      'docs/governance/proposed-null.decision.json': JSON.stringify(proposedNullHashDecision, null, 2) + '\n',
+      'docs/governance/exact-limit.decision.json': exactLimitDoc,
       'docs/governance/prop.proposal.json': JSON.stringify(pendingProposal, null, 2) + '\n',
+      'docs/governance/review-dedup.proposal.json': JSON.stringify(reviewDedupProposal, null, 2) + '\n',
+      'docs/governance/accepted.proposal.json': JSON.stringify(acceptedProposal, null, 2) + '\n',
       'docs/governance/bad-prev.decision.json': JSON.stringify({ ...histDecision, previousArtifactHash: randHex(rng, 32) }, null, 2) + '\n',
       'docs/governance/bad-next.decision.json': JSON.stringify({ ...histDecision, nextArtifactHash: randHex(rng, 32) }, null, 2) + '\n',
       'docs/governance/bad-rec.proposal.json': JSON.stringify({ ...pendingProposal, recoveryArtifactHashes: [randHex(rng, 32)] }, null, 2) + '\n',
       'docs/governance/missing-super.decision.json': JSON.stringify({ ...histDecision, supersededBy: 'docs/adr/missing.md' }, null, 2) + '\n',
       'docs/governance/bad-schema.decision.json': JSON.stringify({ ...histDecision, version: 2 }, null, 2) + '\n',
       'docs/governance/dup-key.decision.json': '{"decisionId":"1","decisionId":"2"}\n',
-      'docs/governance/huge.decision.json': ' '.repeat(GOVERNANCE_LIMITS.documentBytes + 16),
+      'docs/governance/huge.decision.json': exactLimitDoc + ' ',
     });
 
-    // External file + symlinks (escaping symlink & contained final-component symlink).
+    // External file + escaping symlink.
     const outsideFile = join(base, 'outside-secret.txt');
     await writeFile(outsideFile, 'secret\n');
     await symlink(outsideFile, join(repo, 'docs/governance/escape-link.txt'));
-    await symlink(join(repo, 'docs/governance/prev.txt'), join(repo, 'docs/governance/local-link.json'));
     await writeFile(
       join(repo, 'docs/governance/escape-ref.decision.json'),
       JSON.stringify({ ...histDecision, evidencePaths: ['docs/governance/escape-link.txt'], previousArtifactHash: null, nextArtifactHash: null }),
@@ -293,6 +326,25 @@ test('PBT: governance checkGovernanceRecord, checkMaintainedGovernance, artifact
       `${tag}: valid historical authority-decision verified`,
     );
 
+    const resProposed = await checkGovernanceRecord(repo, 'docs/governance/proposed-null.decision.json');
+    assert.deepEqual(
+      resProposed,
+      {
+        ok: true,
+        kind: 'authority-decision',
+        status: 'proposed',
+        historical: false,
+        pending: true,
+        evidenceFiles: 1,
+        authority: 'inert-record-only',
+        economicPreparationAllowed: false,
+      },
+      `${tag}: proposed authority-decision with nullable hashes verified`,
+    );
+
+    const resExactLim = await checkGovernanceRecord(repo, 'docs/governance/exact-limit.decision.json');
+    assert.equal(resExactLim.ok, true, `${tag}: document at exact GOVERNANCE_LIMITS.documentBytes accepted`);
+
     const resProp = await checkGovernanceRecord(repo, 'docs/governance/prop.proposal.json');
     assert.deepEqual(
       resProp,
@@ -306,10 +358,42 @@ test('PBT: governance checkGovernanceRecord, checkMaintainedGovernance, artifact
         authority: 'inert-record-only',
         economicPreparationAllowed: false,
       },
-      `${tag}: valid pending protocol-proposal verified`,
+      `${tag}: valid draft protocol-proposal verified`,
     );
 
-    // Refusals: unmatched artifact hashes, missing supersededBy, schema error, duplicate key, limit exceeded, escaping/local symlink, traversal.
+    const resReviewDedup = await checkGovernanceRecord(repo, 'docs/governance/review-dedup.proposal.json');
+    assert.deepEqual(
+      resReviewDedup,
+      {
+        ok: true,
+        kind: 'protocol-proposal',
+        status: 'review',
+        historical: false,
+        pending: true,
+        evidenceFiles: 2,
+        authority: 'inert-record-only',
+        economicPreparationAllowed: false,
+      },
+      `${tag}: review proposal deduplicates overlapping evidence path to evidenceFiles=2 and pending=true`,
+    );
+
+    const resAccepted = await checkGovernanceRecord(repo, 'docs/governance/accepted.proposal.json');
+    assert.deepEqual(
+      resAccepted,
+      {
+        ok: true,
+        kind: 'protocol-proposal',
+        status: 'accepted',
+        historical: false,
+        pending: false,
+        evidenceFiles: 3,
+        authority: 'inert-record-only',
+        economicPreparationAllowed: false,
+      },
+      `${tag}: accepted proposal sets pending=false and historical=false`,
+    );
+
+    // Refusals: unmatched artifact hashes, missing supersededBy, schema error, duplicate key, limit exceeded, escaping symlink, traversal.
     for (const [label, rel, expectedCode] of [
       ['bad-prev-hash', 'docs/governance/bad-prev.decision.json', 'ARTIFACT_HASH_UNMATCHED'],
       ['bad-next-hash', 'docs/governance/bad-next.decision.json', 'ARTIFACT_HASH_UNMATCHED'],
@@ -324,8 +408,67 @@ test('PBT: governance checkGovernanceRecord, checkMaintainedGovernance, artifact
       assert.deepEqual(r, { ok: false, code: expectedCode }, `${tag} case=${label}: refused with ${expectedCode}`);
     }
     const schemaRes = await checkGovernanceRecord(repo, 'docs/governance/bad-schema.decision.json');
-    assert.equal(schemaRes.ok, false, `${tag}: invalid decision schema refused`);
-    assert.notEqual(schemaRes.code, 'EVIDENCE_OR_RECORD_INVALID', `${tag}: propagates validateAuthorityDecision error code`);
+    assert.deepEqual(schemaRes, { ok: false, code: 'UNSUPPORTED_VERSION' }, `${tag}: propagates exact UNSUPPORTED_VERSION code`);
+
+    // Single evidence file > 16 MiB (16 MiB + 1) AND 5 x 13 MiB = 65 MiB aggregate (> 64 MiB)!
+    const singleBigPath = 'docs/governance/over-16m.bin';
+    const singleBigRec = 'docs/governance/over-16m.decision.json';
+    try {
+      await writeFile(join(repo, singleBigPath), Buffer.alloc(16 * 1024 * 1024 + 1, 0x41));
+      await writeFile(
+        join(repo, singleBigRec),
+        JSON.stringify(makeDecisionRecord({ decisionId: randHex(rng, 16), evidencePaths: [singleBigPath], status: 'proposed', supersededBy: null })),
+      );
+      const rBig = await checkGovernanceRecord(repo, singleBigRec);
+      assert.deepEqual(rBig, { ok: false, code: 'LIMIT_EXCEEDED' }, `${tag}: single 16MiB+1 evidence file refused with LIMIT_EXCEEDED`);
+    } finally {
+      await rm(join(repo, singleBigPath), { force: true });
+      await rm(join(repo, singleBigRec), { force: true });
+    }
+
+    const aggPaths = Array.from({ length: 5 }, (_, i) => `docs/governance/agg-${i}.bin`);
+    const aggRec = 'docs/governance/agg-65m.decision.json';
+    try {
+      const chunk13m = Buffer.alloc(13 * 1024 * 1024, 0x42);
+      for (const p of aggPaths) await writeFile(join(repo, p), chunk13m);
+      await writeFile(
+        join(repo, aggRec),
+        JSON.stringify(makeDecisionRecord({ decisionId: randHex(rng, 16), evidencePaths: aggPaths, status: 'proposed', supersededBy: null })),
+      );
+      const rAgg = await checkGovernanceRecord(repo, aggRec);
+      assert.deepEqual(rAgg, { ok: false, code: 'LIMIT_EXCEEDED' }, `${tag}: 5x13MiB (65MiB > 64MiB) aggregate evidence refused with LIMIT_EXCEEDED`);
+    } finally {
+      for (const p of aggPaths) await rm(join(repo, p), { force: true });
+      await rm(join(repo, aggRec), { force: true });
+    }
+
+    // Direct governanceCheckMain() across 0, 1, 3, valid-2, and refused-2 arg vectors!
+    const runDirectMain = async argv => {
+      const origWrite = process.stdout.write;
+      let captured = '';
+      process.stdout.write = chunk => { captured += String(chunk); return true; };
+      try {
+        const rc = await governanceCheckMain(argv);
+        return { rc, json: JSON.parse(captured) };
+      } finally {
+        process.stdout.write = origWrite;
+      }
+    };
+    for (const [label, badArgv] of [
+      ['zero-args', []],
+      ['one-arg', ['only-one']],
+      ['three-args', [repo, 'docs/governance/hist.decision.json', 'extra']],
+    ]) {
+      const r = await runDirectMain(badArgv);
+      assert.equal(r.rc, 2, `${tag} main=${label}: returns 2`);
+      assert.deepEqual(r.json, { ok: false, code: 'USAGE_ROOT_AND_REPO_RELATIVE_RECORD' }, `${tag} main=${label}: writes usage error JSON`);
+    }
+    const rMainOk = await runDirectMain([repo, 'docs/governance/hist.decision.json']);
+    assert.equal(rMainOk.rc, 0, `${tag} main=valid-2: returns 0`);
+    assert.equal(rMainOk.json.ok, true, `${tag} main=valid-2: outputs ok:true`);
+    const rMainFail = await runDirectMain([repo, 'docs/governance/bad-prev.decision.json']);
+    assert.equal(rMainFail.rc, 1, `${tag} main=refused-2: returns 1`);
+    assert.deepEqual(rMainFail.json, { ok: false, code: 'ARTIFACT_HASH_UNMATCHED' }, `${tag} main=refused-2: outputs exact refusal code`);
 
     // CLI exit codes: 0 (pass), 1 (failure), 2 (usage error).
     const cliCheck = resolve(ROOT, 'scripts/governance/check.mjs');
@@ -341,18 +484,6 @@ test('PBT: governance checkGovernanceRecord, checkMaintainedGovernance, artifact
     const cUsage = spawnSync(process.execPath, [...cliArgsBase, repo], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
     assert.equal(cUsage.status, 2, `${tag}: check CLI exits 2 on bad arg count`);
     assert.equal(JSON.parse(cUsage.stdout).code, 'USAGE_ROOT_AND_REPO_RELATIVE_RECORD', `${tag}: check CLI usage error code`);
-
-    // Direct main() check with 1 arg (kills argv length mutant without relying only on subprocess).
-    const origWrite = process.stdout.write;
-    let captured = '';
-    process.stdout.write = chunk => { captured += String(chunk); return true; };
-    try {
-      const rc = await governanceCheckMain(['only-one']);
-      assert.equal(rc, 2, `${tag}: main() returns 2 for 1 arg`);
-      assert.equal(JSON.parse(captured).code, 'USAGE_ROOT_AND_REPO_RELATIVE_RECORD', `${tag}: main() writes usage code`);
-    } finally {
-      process.stdout.write = origWrite;
-    }
 
     // 2. checkMaintainedGovernance on real temp git repo with refs/remotes/origin/main!
     const allRepo = join(base, 'all-repo');
@@ -400,10 +531,34 @@ test('PBT: governance checkGovernanceRecord, checkMaintainedGovernance, artifact
       `${tag}: checkMaintainedGovernance passes with exact counts and inert authority`,
     );
 
-    // Refusals in checkMaintainedGovernance: invalid filename, directory ending in .json, >32 json files, >64 entries, empty dir, bad record, unmerged commit.
+    // Drifted bound file -> checkMaintainedGovernance still passes and forwards exact evidence.stale!
+    await writeFile(join(allRepo, 'docs/adr/accepted.md'), '# Accepted (drifted locally)\n');
+    const allDrifted = await checkMaintainedGovernance(allRepo);
+    assert.deepEqual(allDrifted.evidence.stale, ['docs/adr/accepted.md'], `${tag}: checkMaintainedGovernance forwards stale bound file`);
+    await writeFile(join(allRepo, 'docs/adr/accepted.md'), '# Accepted\n');
+
+    // Exact 64 total entries in docs/governance (5 existing + 59 extra .md notes = 64) passes!
+    const extraNotes = Array.from({ length: 59 }, (_, i) => join(allRepo, `docs/governance/extra-note-${i}.md`));
+    try {
+      for (const p of extraNotes) await writeFile(p, 'note\n');
+      const allExact64 = await checkMaintainedGovernance(allRepo);
+      assert.equal(allExact64.checked, 2, `${tag}: exact 64 entries in docs/governance passes`);
+    } finally {
+      for (const p of extraNotes) await rm(p, { force: true });
+    }
+
+    // Refusals in checkMaintainedGovernance: invalid filename, uppercase/underscore .decision.json, contained symlink .decision.json, directory ending in .json, >32 json files, >64 entries, empty dir, bad record, unmerged commit.
     await writeFile(join(allRepo, 'docs/governance/BAD_NAME.json'), '{}');
     await assert.rejects(() => checkMaintainedGovernance(allRepo), /^Error: GOVERNANCE_PACKET_INVALID$/, `${tag}: invalid json filename refused`);
     await rm(join(allRepo, 'docs/governance/BAD_NAME.json'));
+
+    await writeFile(join(allRepo, 'docs/governance/Bad_Name.decision.json'), JSON.stringify(histDecision));
+    await assert.rejects(() => checkMaintainedGovernance(allRepo), /^Error: GOVERNANCE_PACKET_INVALID$/, `${tag}: uppercase/underscore .decision.json filename refused`);
+    await rm(join(allRepo, 'docs/governance/Bad_Name.decision.json'));
+
+    await symlink(join(allRepo, 'docs/governance/a-hist.decision.json'), join(allRepo, 'docs/governance/sym.decision.json'));
+    await assert.rejects(() => checkMaintainedGovernance(allRepo), /^Error: GOVERNANCE_PACKET_INVALID$/, `${tag}: contained symlink .decision.json refused`);
+    await rm(join(allRepo, 'docs/governance/sym.decision.json'));
 
     await mkdir(join(allRepo, 'docs/governance/dir-fake.decision.json'));
     await assert.rejects(() => checkMaintainedGovernance(allRepo), /^Error: GOVERNANCE_PACKET_INVALID$/, `${tag}: directory named *.decision.json refused`);
@@ -449,6 +604,14 @@ test('PBT: governance checkGovernanceRecord, checkMaintainedGovernance, artifact
       err => err instanceof EvidenceRefusal && err.code === 'COMMIT_NOT_ON_MAIN',
       `${tag}: unmerged sourceCommit refused with COMMIT_NOT_ON_MAIN`,
     );
+
+    // CLI scripts/governance/check-all.mjs smoke test on live repo!
+    const cliAll = resolve(ROOT, 'scripts/governance/check-all.mjs');
+    const cAll = spawnSync(process.execPath, ['--import', resolve(ROOT, 'scripts/test-support/register-tsx.mjs'), cliAll], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
+    assert.equal(cAll.status, 0, `${tag}: check-all CLI exits 0 on live repo: ${cAll.stderr}`);
+    const allCliJson = JSON.parse(cAll.stdout);
+    assert.equal(allCliJson.authority, 'inert-record-only', `${tag}: check-all CLI reports inert-record-only`);
+    assert.equal(allCliJson.economicPreparationAllowed, false, `${tag}: check-all CLI reports economicPreparationAllowed=false`);
   });
 });
 
@@ -515,10 +678,12 @@ test('PBT: governance evidence.mjs ownership, path/rowTarget guards, parseManife
     ['missing-key', JSON.stringify({ format: MANIFEST_FORMAT, scope: 'test', files: sixRows }), 'INVALID_MANIFEST'],
     ['extra-key', JSON.stringify({ ...validObj, extra: 1 }), 'INVALID_MANIFEST'],
     ['wrong-format', JSON.stringify({ ...validObj, format: 'other/v1' }), 'INVALID_MANIFEST'],
+    ['non-array-files', JSON.stringify({ ...validObj, files: 'not-an-array' }), 'INVALID_MANIFEST'],
     ['bad-commit', JSON.stringify({ ...validObj, sourceCommit: 'A'.repeat(40) }), 'INVALID_MANIFEST'],
     ['five-rows', JSON.stringify({ ...validObj, files: sixRows.slice(0, 5) }), 'INVALID_MANIFEST'],
     ['sixty-five-rows', JSON.stringify({ ...validObj, files: [...sixtyFourRows, { path: 'docs/execution/r-65.txt', sha256: randHex(rng, 32) }] }), 'INVALID_MANIFEST'],
     ['reversed-row-keys', JSON.stringify({ ...validObj, files: sixRows.map((r, i) => (i === 0 ? { sha256: r.sha256, path: r.path } : r)) }), 'INVALID_MANIFEST'],
+    ['extra-row-key', JSON.stringify({ ...validObj, files: sixRows.map((r, i) => (i === 0 ? { ...r, extra: 1 } : r)) }), 'INVALID_MANIFEST'],
     ['bad-row-hash', JSON.stringify({ ...validObj, files: sixRows.map((r, i) => (i === 0 ? { ...r, sha256: 'short' } : r)) }), 'INVALID_MANIFEST'],
     ['dup-row-path', JSON.stringify({ ...validObj, files: [sixRows[0], ...sixRows.slice(0, 5)] }), 'DUPLICATE_PATH'],
     ['bad-row-path', JSON.stringify({ ...validObj, files: sixRows.map((r, i) => (i === 0 ? { ...r, path: '../escape' } : r)) }), 'INVALID_PATH'],
@@ -530,7 +695,7 @@ test('PBT: governance evidence.mjs ownership, path/rowTarget guards, parseManife
     );
   }
 
-  // 4. rowTarget, gitAssertOnMain (incl. shallow, symbolic ref, non-commit tree, subdir, unmerged branch), gitReadCommitted, checkEvidenceBinding!
+  // 4. rowTarget, gitAssertOnMain (incl. shallow, symbolic ref, tree MAIN_REF, non-commit tree, subdir, unmerged branch), gitReadCommitted, checkEvidenceBinding!
   await withTempDir('pbt-gov-ev-', async base => {
     const repo = join(base, 'repo');
     await mkdir(repo, { recursive: true });
@@ -552,7 +717,7 @@ test('PBT: governance evidence.mjs ownership, path/rowTarget guards, parseManife
     const c2 = commitAll(repo, 'commit 2', '2027-01-01T00:01:00Z');
     gitRun(repo, ['update-ref', MAIN_REF, c2]);
 
-    // rowTarget checks: contained file, missing optional vs required, escaping symlink, directory, oversized file.
+    // rowTarget checks: contained file, missing optional vs required, escaping symlink, sibling-prefix symlink, directory, exact MAX_FILE_BYTES & oversized file.
     const realRepo = await realpath(repo);
     assert.equal(await rowTarget(realRepo, 'docs/execution/a.txt'), join(realRepo, 'docs/execution/a.txt'), `${tag}: rowTarget returns canonical contained path`);
     assert.equal(await rowTarget(realRepo, 'docs/execution/nope.txt', true), null, `${tag}: rowTarget optional missing returns null`);
@@ -562,8 +727,24 @@ test('PBT: governance evidence.mjs ownership, path/rowTarget guards, parseManife
     await symlink(outFile, join(repo, 'docs/execution/sym-out.txt'));
     await assert.rejects(() => rowTarget(realRepo, 'docs/execution/sym-out.txt'), err => err instanceof EvidenceRefusal && err.code === 'ESCAPES_REPOSITORY', `${tag}: rowTarget escaping symlink throws ESCAPES_REPOSITORY`);
     await rm(join(repo, 'docs/execution/sym-out.txt'));
+
+    // Sibling-prefix directory (`${realRepo}-evil/secret.txt`) kills `target.startsWith(root)` missing `+ sep`!
+    const siblingDir = `${realRepo}-evil`;
+    await mkdir(siblingDir, { recursive: true });
+    const siblingSecret = join(siblingDir, 'secret.txt');
+    await writeFile(siblingSecret, 'sibling-secret');
+    await symlink(siblingSecret, join(repo, 'docs/execution/sym-sibling.txt'));
+    await assert.rejects(() => rowTarget(realRepo, 'docs/execution/sym-sibling.txt'), err => err instanceof EvidenceRefusal && err.code === 'ESCAPES_REPOSITORY', `${tag}: rowTarget sibling-prefix symlink throws ESCAPES_REPOSITORY`);
+    await rm(join(repo, 'docs/execution/sym-sibling.txt'));
+
     await mkdir(join(repo, 'docs/execution/sub'), { recursive: true });
     await assert.rejects(() => rowTarget(realRepo, 'docs/execution/sub'), err => err instanceof EvidenceRefusal && err.code === 'NOT_A_FILE', `${tag}: rowTarget directory throws NOT_A_FILE`);
+
+    const exactBuf = Buffer.alloc(MAX_FILE_BYTES, 0x41);
+    await writeFile(join(repo, 'docs/execution/exact-max.bin'), exactBuf);
+    assert.equal(await rowTarget(realRepo, 'docs/execution/exact-max.bin'), join(realRepo, 'docs/execution/exact-max.bin'), `${tag}: rowTarget exact MAX_FILE_BYTES passes`);
+    await rm(join(repo, 'docs/execution/exact-max.bin'));
+
     await writeFile(join(repo, 'docs/execution/big.bin'), Buffer.alloc(MAX_FILE_BYTES + 1, 0x41));
     await assert.rejects(() => rowTarget(realRepo, 'docs/execution/big.bin'), err => err instanceof EvidenceRefusal && err.code === 'FILE_TOO_LARGE', `${tag}: rowTarget >2MiB throws FILE_TOO_LARGE`);
     await rm(join(repo, 'docs/execution/big.bin'));
@@ -581,6 +762,13 @@ test('PBT: governance evidence.mjs ownership, path/rowTarget guards, parseManife
     // Tree object (valid 40-hex git object, NOT a commit!) -> INVALID_COMMIT.
     const treeHash = gitRun(repo, ['rev-parse', `${c1}^{tree}`]);
     assert.throws(() => gitAssertOnMain(repo, treeHash), err => err instanceof EvidenceRefusal && err.code === 'INVALID_COMMIT', `${tag}: git tree hash throws INVALID_COMMIT`);
+    // MAIN_REF pointing directly to a git tree object -> MAIN_REF_UNAVAILABLE!
+    gitRun(repo, ['update-ref', '--no-deref', MAIN_REF, treeHash]);
+    try {
+      assert.throws(() => gitAssertOnMain(repo, c1), err => err instanceof EvidenceRefusal && err.code === 'MAIN_REF_UNAVAILABLE', `${tag}: MAIN_REF pointing to tree object throws MAIN_REF_UNAVAILABLE`);
+    } finally {
+      gitRun(repo, ['update-ref', '--no-deref', MAIN_REF, c2]);
+    }
     // Unmerged side branch commit -> COMMIT_NOT_ON_MAIN.
     gitRun(repo, ['checkout', '-b', 'side']);
     await writeFile(join(repo, 'packages/domain/a.txt'), 'side-branch\n');
@@ -603,9 +791,10 @@ test('PBT: governance evidence.mjs ownership, path/rowTarget guards, parseManife
     execFileSync('git', ['clone', '--depth', '1', `file://${repo}`, shallowRepo], { env: FIXED_GIT_ENV, stdio: ['ignore', 'pipe', 'pipe'] });
     assert.throws(() => gitAssertOnMain(shallowRepo, c2), err => err instanceof EvidenceRefusal && err.code === 'SHALLOW_HISTORY', `${tag}: shallow repo throws SHALLOW_HISTORY`);
 
-    // gitReadCommitted checks.
+    // gitReadCommitted checks (both bad commit and bad path with valid commit!).
     assert.equal(gitReadCommitted(repo, c1, 'packages/domain/a.txt').toString('utf8'), 'bound-a\n', `${tag}: gitReadCommitted reads exact committed bytes at c1`);
     assert.throws(() => gitReadCommitted(repo, 'bad', 'packages/domain/a.txt'), err => err instanceof EvidenceRefusal && err.code === 'INVALID_PATH', `${tag}: bad commit in gitReadCommitted throws INVALID_PATH`);
+    assert.throws(() => gitReadCommitted(repo, c1, 'packages/domain/a b.txt'), err => err instanceof EvidenceRefusal && err.code === 'INVALID_PATH', `${tag}: bad path with valid commit in gitReadCommitted throws INVALID_PATH`);
     assert.throws(() => gitReadCommitted(repo, c1, 'packages/domain/does-not-exist.txt'), err => err instanceof EvidenceRefusal && err.code === 'COMMITTED_BYTES_UNAVAILABLE', `${tag}: missing committed file throws COMMITTED_BYTES_UNAVAILABLE`);
 
     // checkEvidenceBinding: clean at c1 with working-tree drift on bound row -> passes with stale!
@@ -630,12 +819,25 @@ test('PBT: governance evidence.mjs ownership, path/rowTarget guards, parseManife
     await assert.rejects(() => checkEvidenceBinding({ root: repo }), err => err instanceof EvidenceRefusal && err.code === 'OWNED_ROW_MISMATCH', `${tag}: owned working-tree drift throws OWNED_ROW_MISMATCH`);
     await writeFile(join(repo, 'docs/execution/a.txt'), 'owned-a\n');
 
-    // Non-owned row committed bytes > MAX_FILE_BYTES -> RECORDED_HASH_MISMATCH!
+    // Non-owned row committed bytes > MAX_FILE_BYTES whose SHA-256 MATCHES row.sha256 -> kills length check without hash check shadowing!
+    const oversizedCommitted = Buffer.alloc(MAX_FILE_BYTES + 1, 0x42);
+    const oversizedManifest = buildEvidenceManifestObject(c1, [
+      ...ownedFiles,
+      ['packages/domain/a.txt', oversizedCommitted],
+      ...boundFiles.slice(1),
+    ]);
+    await writeTree(repo, { [MANIFEST_PATH]: JSON.stringify(oversizedManifest, null, 2) + '\n' });
     await assert.rejects(
-      () => checkEvidenceBinding({ root: repo, readCommitted: () => Buffer.alloc(MAX_FILE_BYTES + 1, 0x42) }),
+      () => checkEvidenceBinding({
+        root: repo,
+        readCommitted: (commit, path) => (path === 'packages/domain/a.txt' ? oversizedCommitted : gitReadCommitted(repo, commit, path)),
+      }),
       err => err instanceof EvidenceRefusal && err.code === 'RECORDED_HASH_MISMATCH',
-      `${tag}: oversized committed bytes throws RECORDED_HASH_MISMATCH`,
+      `${tag}: oversized committed bytes matching row.sha256 still throws RECORDED_HASH_MISMATCH`,
     );
+    await writeTree(repo, {
+      [MANIFEST_PATH]: JSON.stringify(buildEvidenceManifestObject(c1, [...ownedFiles, ...boundFiles]), null, 2) + '\n',
+    });
 
     // Non-owned row hash mismatch at sourceCommit -> RECORDED_HASH_MISMATCH!
     await assert.rejects(
@@ -644,12 +846,22 @@ test('PBT: governance evidence.mjs ownership, path/rowTarget guards, parseManife
       `${tag}: mismatched committed hash throws RECORDED_HASH_MISMATCH`,
     );
 
-    // allowLocal skips ancestry check on off-main commit, whereas default enforces COMMIT_NOT_ON_MAIN before rows!
+    // allowLocal === true skips ancestry check on off-main commit, whereas false & truthy non-booleans enforce COMMIT_NOT_ON_MAIN!
     const sideManifest = buildEvidenceManifestObject(cSide, [...ownedFiles, ['packages/domain/a.txt', 'side-branch\n'], ...boundFiles.slice(1)]);
     await writeTree(repo, { [MANIFEST_PATH]: JSON.stringify(sideManifest, null, 2) + '\n' });
-    await assert.rejects(() => checkEvidenceBinding({ root: repo }), err => err instanceof EvidenceRefusal && err.code === 'COMMIT_NOT_ON_MAIN', `${tag}: off-main commit rejected even when hashes match`);
+    for (const [label, opt] of [
+      ['default', {}],
+      ['string-yes', { allowLocal: 'yes' }],
+      ['number-1', { allowLocal: 1 }],
+    ]) {
+      await assert.rejects(
+        () => checkEvidenceBinding({ root: repo, ...opt }),
+        err => err instanceof EvidenceRefusal && err.code === 'COMMIT_NOT_ON_MAIN',
+        `${tag} allowLocal=${label}: off-main commit rejected with COMMIT_NOT_ON_MAIN`,
+      );
+    }
     const localOk = await checkEvidenceBinding({ root: repo, allowLocal: true });
-    assert.equal(localOk.mainAncestry, 'skipped-allow-local', `${tag}: allowLocal skips main ancestry check`);
+    assert.equal(localOk.mainAncestry, 'skipped-allow-local', `${tag}: allowLocal=true skips main ancestry check`);
     assert.equal(evidenceSha256('abc'), sha256Hex('abc'), `${tag}: exported sha256 matches node crypto`);
   });
 });
@@ -697,6 +909,15 @@ test('PBT: governance refresh-evidence-manifest in-place refresh, --check, --com
     assert.equal(rCurrent.written, false, `${tag}: current manifest not written`);
     assert.equal(rCurrent.text, manifestV1Text, `${tag}: current manifest text untouched`);
 
+    // 1b. Deleted non-owned working-tree file MUST still pass refreshEvidenceManifest (`optional = !owned`)!
+    await rm(join(repo, boundC));
+    try {
+      const rMissingBound = await refreshEvidenceManifest({ root: repo, check: true });
+      assert.deepEqual(rMissingBound.changed, [], `${tag}: deleted non-owned working-tree file allowed during refresh`);
+    } finally {
+      await writeFile(join(repo, boundC), initialFiles[boundC]);
+    }
+
     // 2. Edit two owned files: check=true reports both without writing; selective paths updates ONLY selected owned row!
     await writeFile(join(repo, ownedA), 'owned-a-v2\n');
     await writeFile(join(repo, ownedB), 'owned-b-v2\n');
@@ -735,8 +956,10 @@ test('PBT: governance refresh-evidence-manifest in-place refresh, --check, --com
     assert.equal(JSON.parse(rMove.text).sourceCommit, c2, `${tag}: updated sourceCommit equals c2`);
     assert.equal(JSON.parse(rMove.text).files.find(r => r.path === boundA).sha256, sha256Hex('bound-a-v2\n'), `${tag}: boundA hash equals c2 committed bytes`);
 
-    // 6. Invalid commit revisions -> INVALID_COMMIT; unmerged commit -> COMMIT_NOT_ON_MAIN!
-    for (const badRev of ['', '-bad', 'does-not-exist-rev', 'a b']) {
+    // 6. Invalid commit revisions (incl. 130-char valid git rev!) -> INVALID_COMMIT; unmerged commit -> COMMIT_NOT_ON_MAIN!
+    const over128ValidRev = 'HEAD' + '^0'.repeat(63);
+    assert.equal(over128ValidRev.length, 130, `${tag}: over128ValidRev is 130 chars (>128)`);
+    for (const badRev of ['', '-bad', 'does-not-exist-rev', 'a b', over128ValidRev]) {
       await assert.rejects(() => refreshEvidenceManifest({ root: repo, commit: badRev }), err => err instanceof EvidenceRefusal && err.code === 'INVALID_COMMIT', `${tag} rev=${JSON.stringify(badRev)}: throws INVALID_COMMIT`);
     }
     gitRun(repo, ['checkout', '-b', 'feat']);
@@ -744,14 +967,44 @@ test('PBT: governance refresh-evidence-manifest in-place refresh, --check, --com
     const cFeat = commitAll(repo, 'feat', '2027-01-01T00:02:00Z');
     await assert.rejects(() => refreshEvidenceManifest({ root: repo, commit: cFeat }), err => err instanceof EvidenceRefusal && err.code === 'COMMIT_NOT_ON_MAIN', `${tag}: unmerged --commit throws COMMIT_NOT_ON_MAIN`);
     const rFeatLocal = await refreshEvidenceManifest({ root: repo, commit: cFeat, allowLocal: true, check: true });
-    assert.deepEqual(rFeatLocal.changed.map(c => c.path), ['sourceCommit', boundB], `${tag}: allowLocal permits fixture refresh to unmerged commit`);
+    assert.deepEqual(rFeatLocal.changed.map(c => c.path), ['sourceCommit', boundB], `${tag}: allowLocal=true permits fixture refresh to unmerged commit`);
 
-    // 7. Compact JSON without `"sourceCommit": "<sha>"` spacing -> INVALID_MANIFEST when moving commit!
-    const compactManifest = JSON.stringify(JSON.parse(await readFile(join(repo, MANIFEST_PATH), 'utf8')));
+    // Recorded off-main sourceCommit with commit=null MUST still be refused (including truthy non-boolean allowLocal)!
+    const savedOnMainManifest = await readFile(join(repo, MANIFEST_PATH), 'utf8');
+    await writeFile(join(repo, MANIFEST_PATH), rFeatLocal.text);
+    try {
+      for (const [label, opt] of [
+        ['default', {}],
+        ['string-yes', { allowLocal: 'yes' }],
+        ['number-1', { allowLocal: 1 }],
+      ]) {
+        await assert.rejects(
+          () => refreshEvidenceManifest({ root: repo, check: true, ...opt }),
+          err => err instanceof EvidenceRefusal && err.code === 'COMMIT_NOT_ON_MAIN',
+          `${tag} recordedOffMain allowLocal=${label}: commit=null enforces origin/main ancestry`,
+        );
+      }
+    } finally {
+      await writeFile(join(repo, MANIFEST_PATH), savedOnMainManifest);
+    }
+
+    // 7. Unlocatable row regex via JSON unicode escape `\u0064ocs/...` -> INVALID_MANIFEST!
+    const escapedManifest = savedOnMainManifest.split(`"${ownedA}"`).join('"\\u0064ocs/execution/a.txt"');
+    await writeFile(join(repo, MANIFEST_PATH), escapedManifest);
+    await writeFile(join(repo, ownedA), 'owned-a-v3\n');
+    try {
+      await assert.rejects(() => refreshEvidenceManifest({ root: repo, check: true }), err => err instanceof EvidenceRefusal && err.code === 'INVALID_MANIFEST', `${tag}: unicode-escaped unlocatable row throws INVALID_MANIFEST`);
+    } finally {
+      await writeFile(join(repo, ownedA), 'owned-a-v2\n');
+      await writeFile(join(repo, MANIFEST_PATH), savedOnMainManifest);
+    }
+
+    // 8. Compact JSON without `"sourceCommit": "<sha>"` spacing -> INVALID_MANIFEST when moving commit!
+    const compactManifest = JSON.stringify(JSON.parse(savedOnMainManifest));
     await writeFile(join(repo, MANIFEST_PATH), compactManifest);
     await assert.rejects(() => refreshEvidenceManifest({ root: repo, commit: c1 }), err => err instanceof EvidenceRefusal && err.code === 'INVALID_MANIFEST', `${tag}: unlocatable sourceCommit spacing throws INVALID_MANIFEST`);
 
-    // 8. CLI smoke on real repo (--check exits 0; bad --commit exits 2).
+    // 9. CLI smoke on real repo (--check exits 0; bad --commit exits 2).
     const cliRefresh = resolve(ROOT, 'scripts/governance/refresh-evidence-manifest.mjs');
     const cliOk = spawnSync(process.execPath, [cliRefresh, '--check'], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
     assert.equal(cliOk.status, 0, `${tag}: live repo --check exits 0: ${cliOk.stderr}`);
@@ -801,6 +1054,8 @@ test('PBT: distribution manifest allowlists, validateManifest strict invariants,
   for (const badSrc of [
     '.env',
     'apps/web/.env.local',
+    'apps/web/src/.hidden.ts',
+    'apps/web/src/.hidden/foo.ts',
     'packages/personalization/index.ts',
     'packages/personalization/src/other.ts',
     'node_modules/evil/index.js',
@@ -901,6 +1156,29 @@ test('PBT: distribution manifest allowlists, validateManifest strict invariants,
   const reparsed = parseDistManifest(new Uint8Array(serialized));
   assert.deepEqual(reparsed, validated, `${tag}: manifestBytes/parseManifest round-trip exact`);
 
+  // parseManifest strict JSON guards: duplicate key & >1 MiB padded valid JSON!
+  assert.throws(
+    () => parseDistManifest(new TextEncoder().encode('{"format":"a","format":"b"}')),
+    err => err && err.code === 'INVALID_INPUT',
+    `${tag}: parseManifest rejects duplicate JSON key`,
+  );
+  const paddedOver1MiB = Buffer.concat([serialized, Buffer.alloc(1024 * 1024 - serialized.length + 1, 0x20)]);
+  assert.equal(paddedOver1MiB.length, 1024 * 1024 + 1, `${tag}: paddedOver1MiB is exactly 1MiB+1`);
+  assert.throws(
+    () => parseDistManifest(new Uint8Array(paddedOver1MiB)),
+    err => err && err.code === 'LIMIT_EXCEEDED',
+    `${tag}: parseManifest rejects >1 MiB padded JSON`,
+  );
+
+  // Exact MAX_FILES = 256 inputs passes, whereas 257 inputs is refused!
+  const m256 = makeValidManifest();
+  const neededFor256 = 256 - m256.source.inputs.length;
+  for (let i = 0; i < neededFor256; i++) {
+    m256.source.inputs.push({ path: `apps/web/src/pbt-pad-${String(i).padStart(3, '0')}.ts`, bytes: 16, sha256: randHex(rng, 32) });
+  }
+  m256.source.inputs.sort((a, b) => distCompare(a.path, b.path));
+  assert.equal(validateDistManifest(m256).source.inputs.length, 256, `${tag}: exact 256 inputs passes validateManifest`);
+
   // 4. Exhaustive refusal matrix for validateManifest (every invariant tested in isolation!).
   const mutateAndCheck = (label, mutator) => {
     const candidate = makeValidManifest();
@@ -912,6 +1190,16 @@ test('PBT: distribution manifest allowlists, validateManifest strict invariants,
     );
   };
 
+  class CustomManifestObj {}
+  const customProtoManifest = Object.assign(new CustomManifestObj(), makeValidManifest());
+  assert.throws(() => validateDistManifest(customProtoManifest), /^Error: DISTRIBUTION_MANIFEST_INVALID$/, `${tag}: custom class instance refused in exact()`);
+
+  class SubArray extends Array {}
+  mutateAndCheck('array-subclass-assets', m => {
+    const sub = SubArray.from(m.assets);
+    m.assets = sub;
+  });
+
   mutateAndCheck('wrong-format', m => { m.format = 'other/v1'; });
   mutateAndCheck('selfHashIncluded-true', m => { m.selfHashIncluded = true; });
   mutateAndCheck('extra-top-key', m => { m.extra = 1; });
@@ -919,6 +1207,17 @@ test('PBT: distribution manifest allowlists, validateManifest strict invariants,
   mutateAndCheck('non-bool-dirty', m => { m.source.dirty = 'false'; });
   mutateAndCheck('bad-statusSha256', m => { m.source.statusSha256 = 'short'; });
   mutateAndCheck('missing-recipe-input', m => { m.source.inputs = m.source.inputs.filter(r => r.path !== RECIPE_INPUTS[0]); });
+  mutateAndCheck('disallowed-source-input', m => {
+    m.source.inputs = [...m.source.inputs, { path: 'secrets/key.pem', bytes: 10, sha256: randHex(rng, 32) }].sort((a, b) => distCompare(a.path, b.path));
+  });
+  mutateAndCheck('inputs-over-256', m => {
+    const extraCount = 257 - m.source.inputs.length;
+    for (let i = 0; i < extraCount; i++) {
+      m.source.inputs.push({ path: `apps/web/src/pbt-over-${String(i).padStart(3, '0')}.ts`, bytes: 16, sha256: randHex(rng, 32) });
+    }
+    m.source.inputs.sort((a, b) => distCompare(a.path, b.path));
+  });
+  mutateAndCheck('bad-input-row-sha256', m => { m.source.inputs[0].sha256 = 'not-a-hash'; });
   mutateAndCheck('unsorted-inputs', m => { [m.source.inputs[0], m.source.inputs[1]] = [m.source.inputs[1], m.source.inputs[0]]; });
   mutateAndCheck('case-insensitive-dup-input', m => {
     const extra = { path: 'apps/web/src/Main.tsx', bytes: 10, sha256: randHex(rng, 32) };
@@ -926,12 +1225,15 @@ test('PBT: distribution manifest allowlists, validateManifest strict invariants,
     m.source.inputs = [...m.source.inputs, extra, extra2].sort((a, b) => distCompare(a.path, b.path));
   });
   mutateAndCheck('zero-byte-input', m => { m.source.inputs[0].bytes = 0; });
+  mutateAndCheck('float-bytes-input', m => { m.source.inputs[0].bytes = 12.5; });
+  mutateAndCheck('string-bytes-input', m => { m.source.inputs[0].bytes = '12'; });
   mutateAndCheck('oversized-input', m => { m.source.inputs[0].bytes = DIST_MAX_FILE_BYTES + 1; });
   mutateAndCheck('total-bytes-overflow', m => {
     for (let i = 0; i < 10; i++) m.source.inputs[i].bytes = DIST_MAX_FILE_BYTES;
     assert.equal(10 * DIST_MAX_FILE_BYTES > DIST_MAX_TOTAL_BYTES, true, `${tag}: overflow fixture exceeds MAX_TOTAL_BYTES`);
   });
   mutateAndCheck('wrong-build-profile', m => { m.build.profile = 'prod'; });
+  mutateAndCheck('bad-nodeExecutableSha256', m => { m.build.nodeExecutableSha256 = 'short'; });
   mutateAndCheck('passes-1', m => { m.build.passes = 1; });
   mutateAndCheck('localBytesEqual-false', m => { m.build.localBytesEqual = false; });
   mutateAndCheck('independentWitnesses-1', m => { m.build.independentWitnesses = 1; });
@@ -945,14 +1247,31 @@ test('PBT: distribution manifest allowlists, validateManifest strict invariants,
     m.assets = m.assets.filter(a => a.path !== 'review-packet.json');
     m.assetSetSha256 = distSha256(JSON.stringify(m.assets));
   });
-  mutateAndCheck('duplicate-hashed-worker', m => {
-    m.assets = [...m.assets, { path: 'client/assets/vault.worker-bb22.js', bytes: 12, sha256: randHex(rng, 32) }].sort((a, b) => distCompare(a.path, b.path));
+  mutateAndCheck('disallowed-asset-path', m => {
+    m.assets = [...m.assets, { path: 'portal/app.js', bytes: 12, sha256: randHex(rng, 32) }].sort((a, b) => distCompare(a.path, b.path));
     m.assetSetSha256 = distSha256(JSON.stringify(m.assets));
   });
-  mutateAndCheck('missing-hashed-decode-worker', m => {
-    m.assets = m.assets.filter(a => !a.path.startsWith('client/assets/decode.worker-'));
+  mutateAndCheck('bad-asset-row-sha256', m => {
+    m.assets[0].sha256 = 'not-a-hash';
     m.assetSetSha256 = distSha256(JSON.stringify(m.assets));
   });
+  // Every one of the 5 hashed client bundle patterns tested individually for both missing (0) and duplicated (2)!
+  for (const [bundleLabel, prefix, dupPath] of [
+    ['index-js', 'client/assets/index-aa11.js', 'client/assets/index-bb22.js'],
+    ['index-css', 'client/assets/index-aa11.css', 'client/assets/index-bb22.css'],
+    ['offline-root-js', 'client/assets/OfflineRoot-aa11.js', 'client/assets/OfflineRoot-bb22.js'],
+    ['vault-worker-js', 'client/assets/vault.worker-aa11.js', 'client/assets/vault.worker-bb22.js'],
+    ['decode-worker-js', 'client/assets/decode.worker-aa11.js', 'client/assets/decode.worker-bb22.js'],
+  ]) {
+    mutateAndCheck(`missing-${bundleLabel}`, m => {
+      m.assets = m.assets.filter(a => a.path !== prefix);
+      m.assetSetSha256 = distSha256(JSON.stringify(m.assets));
+    });
+    mutateAndCheck(`duplicate-${bundleLabel}`, m => {
+      m.assets = [...m.assets, { path: dupPath, bytes: 12, sha256: randHex(rng, 32) }].sort((a, b) => distCompare(a.path, b.path));
+      m.assetSetSha256 = distSha256(JSON.stringify(m.assets));
+    });
+  }
   mutateAndCheck('assetSetSha256-mismatch', m => { m.assetSetSha256 = randHex(rng, 32); });
   mutateAndCheck('public-copy-sha-mismatch', m => {
     const idx = m.assets.findIndex(a => a.path === PUBLIC_COPIES[0][1]);
@@ -1086,11 +1405,8 @@ test('PBT: distribution stage verifyDistribution end-to-end tamper controls, out
       linkReportDigest: randHex(rng, 32),
     };
     const publicFiles = {};
-    const publicIdentities = new Map();
     for (const [srcPath, dstPath] of PUBLIC_COPIES) {
-      const content = Buffer.from(`public-fixture:${srcPath}\n`);
-      publicFiles[dstPath] = content;
-      publicIdentities.set(srcPath, { path: srcPath, bytes: content.length, sha256: sha256Hex(content) });
+      publicFiles[dstPath] = Buffer.from(`public-fixture:${srcPath}\n`);
     }
     await writeTree(stageDir, {
       ...publicFiles,
@@ -1116,7 +1432,6 @@ test('PBT: distribution stage verifyDistribution end-to-end tamper controls, out
         return out;
       };
       const assets = (await collect(dir)).sort((a, b) => distCompare(a.path, b.path));
-      const pubSrcByDst = new Map(PUBLIC_COPIES.map(([s, d]) => [d, s]));
       const inputPaths = [...new Set([...RECIPE_INPUTS, ...PUBLIC_COPIES.map(([s]) => s)])].sort(distCompare);
       const inputs = inputPaths.map(path => {
         const dst = PUBLIC_COPIES.find(([s]) => s === path)?.[1];
@@ -1124,7 +1439,6 @@ test('PBT: distribution stage verifyDistribution end-to-end tamper controls, out
           const a = assets.find(x => x.path === dst);
           return { path, bytes: a.bytes, sha256: a.sha256 };
         }
-        if (pubSrcByDst.size >= 0 && publicIdentities.has(path)) return publicIdentities.get(path);
         return { path, bytes: 64, sha256: randHex(rng, 32) };
       });
       return validateDistManifest({
@@ -1157,41 +1471,86 @@ test('PBT: distribution stage verifyDistribution end-to-end tamper controls, out
     assert.equal(await verifyDistribution(stageDir, validManifest), true, `${tag}: valid staged directory verified`);
 
     // 4. Isolated tamper controls in verifyDistribution!
-    // 4a. Modified distribution-manifest.json bytes -> DISTRIBUTION_MANIFEST_MISMATCH.
     const origManifestBuf = await readFile(join(stageDir, 'distribution-manifest.json'));
+
+    // 4a. Symlinked staged directory root -> DISTRIBUTION_DIRECTORY (realDirectory guard in inventory).
+    const symStage = join(base, 'sym-staged');
+    await symlink(stageDir, symStage);
+    await assert.rejects(() => verifyDistribution(symStage, validManifest), /^Error: DISTRIBUTION_DIRECTORY$/, `${tag}: symlinked stage root refused with DISTRIBUTION_DIRECTORY`);
+    await rm(symStage);
+
+    // 4b. Deleted or modified distribution-manifest.json -> DISTRIBUTION_MANIFEST_MISMATCH.
+    await rm(join(stageDir, 'distribution-manifest.json'));
+    await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_MANIFEST_MISMATCH$/, `${tag}: missing distribution-manifest.json refused`);
     await writeFile(join(stageDir, 'distribution-manifest.json'), Buffer.concat([origManifestBuf, Buffer.from(' ')]));
     await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_MANIFEST_MISMATCH$/, `${tag}: tampered manifest bytes refused`);
     await writeFile(join(stageDir, 'distribution-manifest.json'), origManifestBuf);
 
-    // 4b. Extra unlisted file -> DISTRIBUTION_ASSET_SET.
+    // 4c. Extra unlisted file, unexpected rogue directory, and extra allowed asset (files.size !== manifest.assets.length)!
     await writeFile(join(stageDir, 'extra.txt'), 'unlisted\n');
     await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_ASSET_SET$/, `${tag}: unlisted file refused`);
     await rm(join(stageDir, 'extra.txt'));
 
-    // 4c. Symlink inside staged dir -> DISTRIBUTION_ARTIFACT_SYMLINK.
+    await mkdir(join(stageDir, 'rogue-dir'));
+    await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_ASSET_SET$/, `${tag}: unexpected directory rogue-dir refused`);
+    await rm(join(stageDir, 'rogue-dir'), { recursive: true });
+
+    await writeFile(join(clientOut, 'assets/index-extra99.js'), 'export const extra = 1;\n');
+    await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_MANIFEST_MISMATCH$/, `${tag}: extra allowed asset triggers files.size mismatch`);
+    await rm(join(clientOut, 'assets/index-extra99.js'));
+
+    // 4d. Symlink inside staged dir -> DISTRIBUTION_ARTIFACT_SYMLINK.
     await symlink(join(stageDir, 'review-packet.json'), join(stageDir, 'sym-link.json'));
     await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_ARTIFACT_SYMLINK$/, `${tag}: symlink inside staged dir refused`);
     await rm(join(stageDir, 'sym-link.json'));
 
-    // 4d. Executable bit on staged file -> DISTRIBUTION_FILE!
+    // 4e. Executable bit & 0-byte staged file -> DISTRIBUTION_FILE!
     await chmod(join(stageDir, 'review-packet.json'), 0o755);
     await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_FILE$/, `${tag}: executable file mode refused`);
     await chmod(join(stageDir, 'review-packet.json'), 0o644);
 
-    // 4e. Non-public PEM secret & credentialed URL inside staged text -> DISTRIBUTION_NON_TEXT (caught inside text()).
     const origPublicReadme = await readFile(join(stageDir, PUBLIC_COPIES[0][1]));
+    await writeFile(join(stageDir, PUBLIC_COPIES[0][1]), '');
+    await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_FILE$/, `${tag}: 0-byte staged file refused`);
+
+    // 4f. Non-public PEM secret, valid UTF-8 with NUL byte, invalid UTF-8, and credentialed URL -> DISTRIBUTION_NON_TEXT!
     await writeFile(join(stageDir, PUBLIC_COPIES[0][1]), '-----BEGIN PRIVATE KEY-----\n');
     await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_NON_TEXT$/, `${tag}: PEM private key inside staged file refused`);
-    await writeFile(join(stageDir, PUBLIC_COPIES[0][1]), Buffer.from([0xff, 0xfe, 0x00]));
-    await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_NON_TEXT$/, `${tag}: invalid UTF-8 / NUL bytes refused`);
+    await writeFile(join(stageDir, PUBLIC_COPIES[0][1]), 'clean\0null');
+    await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_NON_TEXT$/, `${tag}: valid UTF-8 containing NUL byte refused`);
+    await writeFile(join(stageDir, PUBLIC_COPIES[0][1]), 'https://alice:secret@example.invalid/rpc\n');
+    await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_NON_TEXT$/, `${tag}: credentialed URL inside staged file refused`);
+    await writeFile(join(stageDir, PUBLIC_COPIES[0][1]), Buffer.from([0xff, 0xfe, 0xfd]));
+    await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_NON_TEXT$/, `${tag}: invalid UTF-8 bytes refused`);
     await writeFile(join(stageDir, PUBLIC_COPIES[0][1]), origPublicReadme);
 
-    // 4f. Tampered payload asset byte (manifest NOT updated) -> DISTRIBUTION_ASSET_MISMATCH!
+    // 4g. Payload asset mismatch: same-length 1-byte SHA-256 flip, length-changed byte, and swapped allowed path (!bytes)!
+    const flippedSameLen = Buffer.from(origPublicReadme);
+    flippedSameLen[0] = flippedSameLen[0] === 0x70 ? 0x71 : 0x70;
+    assert.equal(flippedSameLen.length, origPublicReadme.length, `${tag}: flippedSameLen preserves exact byte length`);
+    await writeFile(join(stageDir, PUBLIC_COPIES[0][1]), flippedSameLen);
+    await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_ASSET_MISMATCH$/, `${tag}: same-length 1-byte SHA-256 flip refused`);
     await writeFile(join(stageDir, PUBLIC_COPIES[0][1]), Buffer.concat([origPublicReadme, Buffer.from('x')]));
-    await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_ASSET_MISMATCH$/, `${tag}: modified payload asset refused`);
+    await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_ASSET_MISMATCH$/, `${tag}: length-changed payload asset refused`);
     await writeFile(join(stageDir, PUBLIC_COPIES[0][1]), origPublicReadme);
 
-    // 4g. Tampered review-packet.json WITH manifest updated -> DISTRIBUTION_REVIEW_PACKET!
+    const origClientJs = await readFile(join(clientOut, 'assets/index-aa11.js'));
+    await rm(join(clientOut, 'assets/index-aa11.js'));
+    await writeFile(join(clientOut, 'assets/index-bb22.js'), origClientJs);
+    await assert.rejects(() => verifyDistribution(stageDir, validManifest), /^Error: DISTRIBUTION_ASSET_MISMATCH$/, `${tag}: swapped allowed asset path triggers missing-bytes mismatch`);
+    await rm(join(clientOut, 'assets/index-bb22.js'));
+    await writeFile(join(clientOut, 'assets/index-aa11.js'), origClientJs);
+
+    // 4h. Tampered portal/portal-build.json WITH manifest updated -> verifyPortalDirectory rejects with PORTAL_REPORT_MISMATCH!
+    const origPortalBuild = await readFile(join(portalOut, 'portal-build.json'));
+    const badPortalReport = { ...JSON.parse(origPortalBuild.toString('utf8')), releaseEnabled: true };
+    await writeFile(join(portalOut, 'portal-build.json'), JSON.stringify(badPortalReport, null, 2) + '\n');
+    const portalTamperManifest = await buildManifestForDir(stageDir);
+    await writeFile(join(stageDir, 'distribution-manifest.json'), distManifestBytes(portalTamperManifest));
+    await assert.rejects(() => verifyDistribution(stageDir, portalTamperManifest), /^Error: PORTAL_REPORT_MISMATCH$/, `${tag}: verifyDistribution enforces verifyPortalDirectory`);
+    await writeFile(join(portalOut, 'portal-build.json'), origPortalBuild);
+
+    // 4i. Tampered review-packet.json WITH manifest updated -> DISTRIBUTION_REVIEW_PACKET!
     const origPkt = await readFile(join(stageDir, 'review-packet.json'));
     await writeFile(join(stageDir, 'review-packet.json'), JSON.stringify({ ...reviewPacket(docsConsistency), signingHandoff: 'tampered' }, null, 2) + '\n');
     const pktTamperManifest = await buildManifestForDir(stageDir);
@@ -1199,8 +1558,7 @@ test('PBT: distribution stage verifyDistribution end-to-end tamper controls, out
     await assert.rejects(() => verifyDistribution(stageDir, pktTamperManifest), /^Error: DISTRIBUTION_REVIEW_PACKET$/, `${tag}: tampered review-packet refused even with matching manifest`);
     await writeFile(join(stageDir, 'review-packet.json'), origPkt);
 
-    // 4h. Client localnet contamination (ws:// in client/assets/index-aa11.js WITH manifest updated!) -> LOCALNET_DATA_IN_NON_LOCALNET_BUILD!
-    const origClientJs = await readFile(join(clientOut, 'assets/index-aa11.js'));
+    // 4j. Client localnet contamination (ws:// in client/assets/index-aa11.js WITH manifest updated!) -> LOCALNET_DATA_IN_NON_LOCALNET_BUILD!
     await writeFile(join(clientOut, 'assets/index-aa11.js'), 'export const ws = "ws://127.0.0.1:7777";\n');
     const wsTamperManifest = await buildManifestForDir(stageDir);
     await writeFile(join(stageDir, 'distribution-manifest.json'), distManifestBytes(wsTamperManifest));
@@ -1210,9 +1568,17 @@ test('PBT: distribution stage verifyDistribution end-to-end tamper controls, out
     assert.equal(await verifyDistribution(stageDir, validManifest), true, `${tag}: restored staged directory passes again`);
 
     // 5. stageUnsignedDistribution pre-build outputPath guards (zero build executed!) + CLI refusal.
-    for (const badOut of [undefined, '', 'a/../b', 'a\0b', resolve(ROOT, 'not-artifacts-pbt-out')]) {
-      await assert.rejects(() => stageUnsignedDistribution({ outDir: badOut }), /^Error: DISTRIBUTION_OUTPUT$/, `${tag} outDir=${JSON.stringify(badOut)}: refused pre-build`);
+    const over4096Out = join(base, 'a'.repeat(4100));
+    assert.equal(over4096Out.length > 4096, true, `${tag}: over4096Out exceeds 4096 chars`);
+    for (const badOut of [undefined, '', 'a/../b', 'a\0b', over4096Out, resolve(ROOT, 'not-artifacts-pbt-out')]) {
+      await assert.rejects(() => stageUnsignedDistribution({ outDir: badOut }), /^Error: DISTRIBUTION_OUTPUT$/, `${tag} outDirLen=${String(badOut).length}: refused pre-build`);
     }
+    const realParent = join(base, 'real-parent');
+    const symParent = join(base, 'sym-parent');
+    await mkdir(realParent, { recursive: true });
+    await symlink(realParent, symParent);
+    await assert.rejects(() => stageUnsignedDistribution({ outDir: join(symParent, 'out') }), /^Error: DISTRIBUTION_DIRECTORY$/, `${tag}: symlinked parent dir in outputPath refused`);
+    await rm(symParent);
     await assert.rejects(() => stageUnsignedDistribution({ outDir: stageDir }), /^Error: DISTRIBUTION_OUTPUT_EXISTS$/, `${tag}: existing outDir refused pre-build`);
 
     const cliStage = resolve(ROOT, 'scripts/distribution/stage.mjs');
@@ -1244,7 +1610,7 @@ test('PBT: docs copy-source claimCopyTextsFromSource AST literal parsing, shape 
   }
 
   // 2. Synthetic generator supporting both direct string AND `{ source: '...' }` entries, comments, trailing commas, quoted keys.
-  const buildSyntheticEnTs = (overrides = {}, { suffix = ' as const;', useSourceObj = false, extraProps = '' } = {}) => {
+  const buildSyntheticEnTs = (overrides = {}, { declKeyword = 'const', suffix = ' as const;', useSourceObj = false, extraProps = '' } = {}) => {
     const groups = new Map();
     for (const key of boundKeys) {
       const [group, name] = key.split('.');
@@ -1260,7 +1626,7 @@ test('PBT: docs copy-source claimCopyTextsFromSource AST literal parsing, shape 
       }).join('\n');
       return `  ${g}: {\n${inner}\n  },`;
     }).join('\n');
-    return `/* header comment */\nconst definitions = {\n${body}\n${extraProps}}${suffix}\n`;
+    return `/* header comment */\n${declKeyword} definitions = {\n${body}\n${extraProps}}${suffix}\n`;
   };
 
   const expectedVals = Object.fromEntries(boundKeys.map(k => [k, `Val-${k}-${randHex(rng, 6)}`]));
@@ -1275,14 +1641,22 @@ test('PBT: docs copy-source claimCopyTextsFromSource AST literal parsing, shape 
   expectStale('non-uint8array', 'const definitions = {} as const;');
   expectStale('oversized-1MiB', new Uint8Array(1048577));
   expectStale('invalid-utf8', new Uint8Array([0xff, 0xfe, 0xfd]));
+  expectStale('scanner-steps-over-65536', new TextEncoder().encode(';'.repeat(66000)));
   expectStale('missing-definitions', new TextEncoder().encode('const other = {} as const;\n'));
+  expectStale('let-definitions', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { declKeyword: 'let' })));
   expectStale('missing-as-const', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { suffix: ';' })));
+  expectStale('as-any-instead-of-const', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { suffix: ' as any;' })));
+  expectStale('missing-trailing-semicolon', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { suffix: ' as const' })));
   expectStale('unterminated-string', new TextEncoder().encode('const definitions = { a: "unterminated\n} as const;\n'));
   expectStale('octal-escape', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { extraProps: '  extra: { oct: "\\07" },\n' })));
   expectStale('depth-exceeds-4', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { extraProps: '  d1: { d2: { d3: { d4: { d5: "too-deep" } } } },\n' })));
-  expectStale('string-over-8192', new TextEncoder().encode(buildSyntheticEnTs({ [boundKeys[0]]: 'x'.repeat(8193) })));
+  expectStale('monitored-string-over-8192', new TextEncoder().encode(buildSyntheticEnTs({ [boundKeys[0]]: 'x'.repeat(8193) })));
+  expectStale('unmonitored-string-over-8192', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { extraProps: `  unmon: { long: "${'a'.repeat(8193)}" },\n` })));
   expectStale('empty-monitored-value', new TextEncoder().encode(buildSyntheticEnTs({ [boundKeys[0]]: '' })));
+  expectStale('non-object-numeric-value', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { extraProps: '  num: 42,\n' })));
+  expectStale('missing-comma-between-props', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { extraProps: '  bad: { a: "1" b: "2" },\n' })));
   expectStale('duplicate-key', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { extraProps: '  dup: { a: "1", a: "2" },\n' })));
+  expectStale('duplicate-proto-key', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { extraProps: '  proto: { "__proto__": "1", "__proto__": "2" },\n' })));
   expectStale('key-over-160', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { extraProps: `  k: { ${'a'.repeat(161)}: "1" },\n` })));
   expectStale('empty-key', new TextEncoder().encode(buildSyntheticEnTs(expectedVals, { extraProps: '  k: { "": "1" },\n' })));
   // Missing one monitored key.
@@ -1334,6 +1708,7 @@ test('PBT: docs validate docLinkTargets, inspectDocs consistency/grammar/link gu
       'Security-and-Release',
     ];
     const boundKeys = Object.keys(CLAIM_COPY_BINDINGS);
+    const boundClaimIds = [...new Set(Object.values(CLAIM_COPY_BINDINGS))].sort();
     const copyValues = Object.fromEntries(boundKeys.map(k => [k, `Monitored copy for ${k} (${randHex(rng, 4)})`]));
 
     const renderEnTs = (vals, extraNonMonitored = 'extra-v1') => {
@@ -1363,6 +1738,9 @@ test('PBT: docs validate docLinkTargets, inspectDocs consistency/grammar/link gu
     }
     await writeTree(repo, repoFiles);
     const sourceCommit = commitAll(repo, 'initial evidence baseline');
+    await writeFile(join(repo, 'docs/other-commit.md'), '# Unrelated second commit\n');
+    const secondCommit = commitAll(repo, 'second commit for mismatch check', '2027-01-01T00:01:00Z');
+    const sourceTreeHash = gitRun(repo, ['rev-parse', `${sourceCommit}^{tree}`]);
 
     // Construct wiki pages (incl. valid local anchor link + valid remote https link) and compute exact manifests.
     const wikiContents = Object.fromEntries(topics.map((topic, idx) => {
@@ -1371,6 +1749,8 @@ test('PBT: docs validate docLinkTargets, inspectDocs consistency/grammar/link gu
         : `# ${topic}\n\nSee [home](./Home.md#home).\n`;
       return [`docs/wiki-source/${topic}.md`, content];
     }));
+
+    const sortReports = reports => [...reports].sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : JSON.stringify(a) > JSON.stringify(b) ? 1 : 0));
 
     const buildLinkReports = pages => {
       const reports = [];
@@ -1387,8 +1767,7 @@ test('PBT: docs validate docLinkTargets, inspectDocs consistency/grammar/link gu
           }
         }
       }
-      reports.sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : JSON.stringify(a) > JSON.stringify(b) ? 1 : 0));
-      return reports;
+      return sortReports(reports);
     };
 
     const makeRegister = () => ({
@@ -1412,8 +1791,8 @@ test('PBT: docs validate docLinkTargets, inspectDocs consistency/grammar/link gu
       copyKeys: boundKeys.map(key => ({ key, claimId: CLAIM_COPY_BINDINGS[key], sourceTextSha256: sha256Hex(copyValues[key]) })),
     });
 
-    const makeManifest = (pages, overrides = {}) => {
-      const reports = buildLinkReports(pages);
+    const makeManifest = (pages, overrides = {}, customReports = null) => {
+      const reports = customReports ? sortReports(customReports) : buildLinkReports(pages);
       return {
         version: 1,
         releaseId: 'local-unapproved-draft',
@@ -1462,56 +1841,77 @@ test('PBT: docs validate docLinkTargets, inspectDocs consistency/grammar/link gu
       await assert.rejects(() => docsPreflight(repo, badOpt), /^Error: DOCS_STALE$/, `${tag}: bad preflight options rejected`);
     }
 
-    // 2b. Evidence drift: inspectDocs marks stale + evidenceCurrent=false; preflight blocks by default, advisory on pullRequest=true!
+    // 2b. Evidence drift: inspectDocs marks exact staleClaims + evidenceCurrent=false on stale and true on clean; preflight blocks locally, advisory on PR, includes generate.py!
     const driftedEv = uniqueEvidencePaths[0];
+    const expectedDriftedClaims = CLAIM_CATALOG.filter(c => c.evidencePaths.includes(driftedEv)).map(c => c.id).sort();
     await writeFile(join(repo, driftedEv), repoFiles[driftedEv] + '// drifted\n');
     const driftReport = await inspectDocs(repo);
     assert.deepEqual(driftReport.stale, [driftedEv], `${tag}: drifted evidence path reported stale`);
-    assert.equal(driftReport.staleClaims.length > 0, true, `${tag}: affected claim IDs marked stale`);
+    assert.deepEqual(driftReport.staleClaims, expectedDriftedClaims, `${tag}: exact affected claim IDs marked stale`);
+    const staleClaimEntries = driftReport.claimsRegister.filter(c => expectedDriftedClaims.includes(c.claimId));
+    const cleanClaimEntries = driftReport.claimsRegister.filter(c => !expectedDriftedClaims.includes(c.claimId));
+    assert.equal(staleClaimEntries.length > 0 && cleanClaimEntries.length > 0, true, `${tag}: both stale and clean claim subsets non-empty`);
+    assert.equal(staleClaimEntries.every(c => c.evidenceCurrent === false), true, `${tag}: stale claims report evidenceCurrent=false`);
+    assert.equal(cleanClaimEntries.every(c => c.evidenceCurrent === true), true, `${tag}: unaffected claims keep evidenceCurrent=true`);
     const pfBlock = await docsPreflight(repo, { pullRequest: false });
     assert.equal(pfBlock.exitCode, 1, `${tag}: evidence drift blocks when pullRequest=false`);
     assert.equal(pfBlock.message.startsWith('::warning::'), false, `${tag}: non-PR drift has no ::warning:: prefix`);
+    assert.equal(pfBlock.message.includes('generate.py'), true, `${tag}: valid non-PR drift prints generate.py guidance`);
     const pfAdv = await docsPreflight(repo, { pullRequest: true });
     assert.equal(pfAdv.exitCode, 0, `${tag}: valid evidence drift is advisory when pullRequest=true`);
     assert.equal(pfAdv.message.startsWith('::warning::'), true, `${tag}: PR advisory prefixes ::warning::`);
+    assert.equal(pfAdv.message.includes('generate.py'), true, `${tag}: valid PR drift prints generate.py guidance`);
     await writeFile(join(repo, driftedEv), repoFiles[driftedEv]);
 
-    // 2c. Non-monitored en.ts drift: changedCopyKeys=[] -> specific catalog message + PR advisory!
+    // 2c. Non-monitored en.ts drift: changedCopyKeys=[], yet ALL copy-bound claims become stale & evidenceCurrent=false!
     await writeFile(join(repo, 'apps/web/src/ui/locale/en.ts'), renderEnTs(copyValues, 'extra-v2'));
     const unmonReport = await inspectDocs(repo);
     assert.deepEqual(unmonReport.bindingDrift.changedCopyKeys, [], `${tag}: non-monitored en.ts edit leaves changedCopyKeys empty`);
     assert.equal(unmonReport.stale.includes('apps/web/src/ui/locale/en.ts'), true, `${tag}: whole-file en.ts staleness still reported`);
+    assert.equal(boundClaimIds.every(id => unmonReport.staleClaims.includes(id)), true, `${tag}: en.ts drift marks every copy-bound claim stale`);
+    const boundClaimEntries = unmonReport.claimsRegister.filter(c => boundClaimIds.includes(c.claimId));
+    assert.equal(boundClaimEntries.length, boundClaimIds.length, `${tag}: every copy-bound claim appears in claimsRegister`);
+    assert.equal(
+      boundClaimEntries.every(c => c.evidenceCurrent === false),
+      true,
+      `${tag}: en.ts drift sets evidenceCurrent=false on copy-bound claims`,
+    );
     const pfUnmon = await docsPreflight(repo, { pullRequest: false });
     assert.equal(pfUnmon.exitCode, 1, `${tag}: non-monitored en.ts drift exits 1 locally`);
     assert.equal(pfUnmon.message.includes('All monitored strings match their bound text.'), true, `${tag}: reports monitored strings intact`);
+    assert.equal(pfUnmon.message.includes('generate.py'), true, `${tag}: non-monitored drift includes generate.py guidance`);
     assert.equal((await docsPreflight(repo, { pullRequest: true })).exitCode, 0, `${tag}: non-monitored en.ts drift advisory on PR`);
 
-    // 2d. Monitored en.ts drift: changedCopyKeys lists exact key!
+    // 2d. Monitored en.ts drift: changedCopyKeys lists exact key & staleClaims includes bound claim!
     const changedKey = boundKeys[0];
     await writeFile(join(repo, 'apps/web/src/ui/locale/en.ts'), renderEnTs({ ...copyValues, [changedKey]: 'Mutated monitored string!' }));
     const monReport = await inspectDocs(repo);
     assert.deepEqual(monReport.bindingDrift.changedCopyKeys, [changedKey], `${tag}: monitored edit names exact changedCopyKey`);
+    assert.equal(monReport.staleClaims.includes(CLAIM_COPY_BINDINGS[changedKey]), true, `${tag}: monitored drift marks bound claim stale`);
     const pfMon = await docsPreflight(repo, { pullRequest: false });
     assert.equal(pfMon.exitCode, 1, `${tag}: monitored drift exits 1 locally`);
     assert.equal(pfMon.message.includes(`Review changed wording and evidence: ${changedKey} (${CLAIM_COPY_BINDINGS[changedKey]})`), true, `${tag}: names changed key and claimId`);
+    assert.equal(pfMon.message.includes('generate.py'), true, `${tag}: monitored drift includes generate.py guidance`);
     assert.equal((await docsPreflight(repo, { pullRequest: true })).exitCode, 0, `${tag}: valid monitored drift advisory on PR`);
 
-    // 2e. Unparseable en.ts (changedCopyKeys === null) AND missing bound file (unreadable.length > 0) MUST FAIL EVEN ON pullRequest: true!
+    // 2e. Unparseable en.ts (changedCopyKeys === null) AND missing bound file (unreadable.length > 0) MUST FAIL EVEN ON pullRequest: true and MUST NOT print generate.py!
     await writeFile(join(repo, 'apps/web/src/ui/locale/en.ts'), 'not valid definitions syntax\n');
     const badCopyReport = await inspectDocs(repo);
     assert.equal(badCopyReport.bindingDrift.changedCopyKeys, null, `${tag}: unparseable en.ts sets changedCopyKeys=null`);
     const pfBadCopyPr = await docsPreflight(repo, { pullRequest: true });
     assert.equal(pfBadCopyPr.exitCode, 1, `${tag}: unparseable en.ts fails even when pullRequest=true`);
     assert.equal(pfBadCopyPr.message.includes('Cannot compare monitored wording.'), true, `${tag}: reports unparseable wording message`);
+    assert.equal(pfBadCopyPr.message.includes('generate.py'), false, `${tag}: invalid unparseable en.ts omits generate.py guidance`);
     await writeFile(join(repo, 'apps/web/src/ui/locale/en.ts'), repoFiles['apps/web/src/ui/locale/en.ts']);
 
     await rm(join(repo, driftedEv));
     const pfUnreadablePr = await docsPreflight(repo, { pullRequest: true });
     assert.equal(pfUnreadablePr.exitCode, 1, `${tag}: unreadable bound evidence fails even when pullRequest=true`);
     assert.equal(pfUnreadablePr.message.includes('Restore readable, regular bound files:'), true, `${tag}: reports unreadable bound files`);
+    assert.equal(pfUnreadablePr.message.includes('generate.py'), false, `${tag}: invalid unreadable evidence omits generate.py guidance`);
     await writeFile(join(repo, driftedEv), repoFiles[driftedEv]);
 
-    // 2f. Exhaustive inspectDocs structural, grammar, and link refusals -> DOCS_STALE!
+    // 2f. Exhaustive inspectDocs structural, cryptographic SHA-256, size-limit, symlink, grammar, and counterfactual-digest link refusals -> DOCS_STALE!
     await assert.rejects(() => inspectDocs(''), /^Error: DOCS_STALE$/, `${tag}: empty root refused`);
     await assert.rejects(() => inspectDocs(`${repo}\0`), /^Error: DOCS_STALE$/, `${tag}: NUL root refused`);
     const nestedDir = join(repo, 'nested');
@@ -1521,47 +1921,165 @@ test('PBT: docs validate docLinkTargets, inspectDocs consistency/grammar/link gu
     await assert.rejects(() => inspectDocs(nestedDir), /^Error: DOCS_STALE$/, `${tag}: subdir root refused via top-level git check`);
     await rm(nestedDir, { recursive: true, force: true });
 
-    await writeValidDocs(wikiContents, { ...makeRegister(), approvedRelease: 'v1' });
-    await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag}: approvedRelease != null refused`);
-    await writeValidDocs(wikiContents, null, makeManifest(wikiContents, { dirtyDraft: false }));
-    await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag}: dirtyDraft=false refused`);
-    await writeValidDocs(wikiContents, null, makeManifest(wikiContents, { linkReportDigest: '0'.repeat(64) }));
-    await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag}: tampered linkReportDigest refused`);
+    // Cryptographic SHA-256 binding checks (lines 111, 119, 140, 156)!
+    const regBadEvHash = makeRegister();
+    regBadEvHash.evidence[0].sha256 = randHex(rng, 32);
+    await writeValidDocs(wikiContents, regBadEvHash);
+    await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag}: evidence[0].sha256 mismatch refused`);
 
-    // Authored grammar & link target refusals inside Home.md (with valid sha256 & manifest!).
-    for (const [label, badHome] of [
-      ['fenced-backticks', '# Home\n\n```\ncode\n```\n'],
-      ['fenced-tildes', '# Home\n\n~~~\ncode\n~~~\n'],
-      ['html-tag', '# Home\n\n<b>bold</b>\n'],
-      ['ref-link-def', '# Home\n\n[a]: ./Getting-Started.md\n'],
-      ['ref-link-use', '# Home\n\n[a][b]\n'],
-      ['forbidden-claim', '# Home\n\nThis app is anonymous.\n'],
-      ['http-link', '# Home\n\nSee [x](http://example.invalid/).\n'],
-      ['percent-link', '# Home\n\nSee [x](./Getting%20Started.md).\n'],
-      ['abs-link', '# Home\n\nSee [x](/etc/passwd).\n'],
-      ['backslash-link', '# Home\n\nSee [x](.\\Home.md).\n'],
-      ['double-hash', '# Home\n\nSee [x](./Home.md#a#b).\n'],
-      ['empty-anchor', '# Home\n\nSee [x](./Home.md#).\n'],
-      ['missing-anchor', '# Home\n\nSee [x](../target-guide.md#does-not-exist).\n'],
-      ['escape-root', '# Home\n\nSee [x](../../../outside.md).\n'],
+    const regBadCopySrcHash = makeRegister();
+    regBadCopySrcHash.copySource.sha256 = randHex(rng, 32);
+    await writeValidDocs(wikiContents, regBadCopySrcHash);
+    await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag}: copySource.sha256 mismatch refused`);
+
+    const regBadCopyKeyHash = makeRegister();
+    regBadCopyKeyHash.copyKeys[0].sourceTextSha256 = randHex(rng, 32);
+    await writeValidDocs(wikiContents, regBadCopyKeyHash);
+    await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag}: copyKeys[0].sourceTextSha256 mismatch refused`);
+
+    const manBadDocHash = makeManifest(wikiContents);
+    manBadDocHash.documents[0].sha256 = randHex(rng, 32);
+    await writeValidDocs(wikiContents, null, manBadDocHash);
+    await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag}: documents[0].sha256 mismatch refused`);
+
+    // Structural, reviewer, status, commit, capability, and exact-key refusals!
+    const supportedIdx = CLAIM_CATALOG.findIndex(c => c.availability !== 'unsupported');
+    const unsupportedIdx = CLAIM_CATALOG.findIndex(c => c.availability === 'unsupported');
+    assert.equal(supportedIdx >= 0 && unsupportedIdx >= 0, true, `${tag}: catalog contains both supported and unsupported claims`);
+
+    const regReviewedAt = makeRegister();
+    regReviewedAt.claims[supportedIdx].reviewedAt = '2027-01-01';
+    const regTestedScoped = makeRegister();
+    regTestedScoped.claims[supportedIdx].status = 'tested-scoped';
+    const regUnsupportedProposed = makeRegister();
+    regUnsupportedProposed.claims[unsupportedIdx].status = 'proposed';
+    const regSwappedCopyClaim = makeRegister();
+    const altClaimId = CLAIM_CATALOG.find(c => c.id !== regSwappedCopyClaim.copyKeys[0].claimId).id;
+    regSwappedCopyClaim.copyKeys[0].claimId = altClaimId;
+
+    const manUnknownCap = makeManifest(wikiContents);
+    manUnknownCap.documents[0].implementedCapabilities = ['unknown-capability-xyz'];
+    const manDupCap = makeManifest(wikiContents);
+    manDupCap.documents[0].implementedCapabilities = [CLAIM_CATALOG[0].capability, CLAIM_CATALOG[0].capability];
+    const manLastVerified = makeManifest(wikiContents);
+    manLastVerified.documents[0].lastVerifiedRelease = 'v1';
+
+    for (const [label, regMut, manMut] of [
+      ['register-approvedRelease', { ...makeRegister(), approvedRelease: 'v1' }, null],
+      ['register-reviewers-nonempty', { ...makeRegister(), reviewers: ['alice'] }, null],
+      ['register-extra-key', { ...makeRegister(), unexpected: true }, null],
+      ['register-reviewedAt-nonnull', regReviewedAt, null],
+      ['register-status-tested-scoped', regTestedScoped, null],
+      ['register-unsupported-proposed', regUnsupportedProposed, null],
+      ['register-swapped-copyKey-claimId', regSwappedCopyClaim, null],
+      ['sourceCommit-git-tree-hash', { ...makeRegister(), sourceCommit: sourceTreeHash }, makeManifest(wikiContents, { sourceCommit: sourceTreeHash })],
+      ['manifest-dirtyDraft-false', null, makeManifest(wikiContents, { dirtyDraft: false })],
+      ['manifest-reviewers-nonempty', null, makeManifest(wikiContents, { reviewers: ['alice'] })],
+      ['manifest-approvedRelease-nonnull', null, makeManifest(wikiContents, { approvedRelease: 'v1' })],
+      ['manifest-releaseId-non-draft', null, makeManifest(wikiContents, { releaseId: 'v1.0.0' })],
+      ['manifest-sourceCommit-mismatch', null, makeManifest(wikiContents, { sourceCommit: secondCommit })],
+      ['manifest-extra-key', null, { ...makeManifest(wikiContents), unexpected: true }],
+      ['manifest-doc-lastVerifiedRelease', null, manLastVerified],
+      ['manifest-doc-unknown-capability', null, manUnknownCap],
+      ['manifest-doc-dup-capability', null, manDupCap],
+      ['manifest-tampered-linkReportDigest', null, makeManifest(wikiContents, { linkReportDigest: '0'.repeat(64) })],
     ]) {
+      await writeValidDocs(wikiContents, regMut, manMut);
+      await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag} structMut=${label}: refused`);
+    }
+
+    // Symlinked Home.md pointing to identical bytes (so sha256 & linkReportDigest match!) -> refused by lstat().isSymbolicLink()!
+    await writeValidDocs();
+    const homeTarget = join(repo, 'docs/wiki-source/Home-target.md');
+    await writeFile(homeTarget, wikiContents['docs/wiki-source/Home.md']);
+    await rm(join(repo, 'docs/wiki-source/Home.md'));
+    await symlink(homeTarget, join(repo, 'docs/wiki-source/Home.md'));
+    try {
+      await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag}: symlinked Home.md with identical bytes refused`);
+    } finally {
+      await rm(join(repo, 'docs/wiki-source/Home.md'));
+      await rm(homeTarget);
+      await writeFile(join(repo, 'docs/wiki-source/Home.md'), wikiContents['docs/wiki-source/Home.md']);
+    }
+
+    // Exact 65536-byte Home.md passes, whereas 65537-byte Home.md with valid sha256 & linkReportDigest is refused by file() size guard!
+    const baseHome = wikiContents['docs/wiki-source/Home.md'];
+    const exact65536Home = baseHome + 'x'.repeat(65536 - Buffer.byteLength(baseHome));
+    assert.equal(Buffer.byteLength(exact65536Home), 65536, `${tag}: exact65536Home is exactly 65536 bytes`);
+    const exact65536Pages = { ...wikiContents, 'docs/wiki-source/Home.md': exact65536Home };
+    await writeValidDocs(exact65536Pages);
+    assert.equal((await inspectDocs(repo)).engineeringConsistency, true, `${tag}: exact 65536-byte wiki page passes`);
+
+    // Compute counterfactual link reports for all 6 sibling pages (using mutated Home.md bytes!) + custom Home.md reports.
+    const buildCounterfactualReports = (pages, homeReports) => {
+      const reports = [...homeReports];
+      for (const [sourcePath, text] of Object.entries(pages)) {
+        if (sourcePath === 'docs/wiki-source/Home.md') continue;
+        for (const target of docLinkTargets(text)) {
+          if (target.startsWith('https://')) {
+            reports.push({ source: sourcePath, target, status: 'remote-unverified' });
+          } else {
+            const relPart = target.split('#')[0];
+            const absTarget = resolve(repo, dirname(sourcePath), relPart);
+            const relFromRepo = absTarget.slice(resolve(repo).length + 1);
+            const targetText = pages[relFromRepo] ?? repoFiles[relFromRepo];
+            reports.push({ source: sourcePath, target, status: 'local-valid', sha256: sha256Hex(targetText) });
+          }
+        }
+      }
+      return sortReports(reports);
+    };
+
+    const over65536Home = exact65536Home + 'x';
+    assert.equal(Buffer.byteLength(over65536Home), 65537, `${tag}: over65536Home is 65537 bytes`);
+    const over65536Pages = { ...wikiContents, 'docs/wiki-source/Home.md': over65536Home };
+    const over65536Reports = buildCounterfactualReports(over65536Pages, [
+      { source: 'docs/wiki-source/Home.md', target: '../target-guide.md#safe-section', status: 'local-valid', sha256: sha256Hex(repoFiles['docs/target-guide.md']) },
+      { source: 'docs/wiki-source/Home.md', target: 'https://example.invalid/spec', status: 'remote-unverified' },
+    ]);
+    await writeValidDocs(over65536Pages, null, makeManifest(over65536Pages, {}, over65536Reports));
+    await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag}: 65537-byte Home.md with matching hash/digest refused`);
+
+    // Authored grammar & forbidden-claim refusals: keep valid links in Home.md so sha256 AND linkReportDigest match 100%!
+    for (const [label, extraLine] of [
+      ['fenced-backticks', '\n```\ncode\n```\n'],
+      ['fenced-tildes', '\n~~~\ncode\n~~~\n'],
+      ['html-tag', '\n<b>bold</b>\n'],
+      ['ref-link-def', '\n[a]: ./Getting-Started.md\n'],
+      ['ref-link-use', '\n[a][b]\n'],
+      ['forbidden-claim-anonymous', '\nThis app is anonymous.\n'],
+      ['forbidden-claim-audited', '\nWe provide audited custody.\n'],
+      ['forbidden-claim-recovery', '\nGuaranteed guaranteed recovery.\n'],
+    ]) {
+      const badPages = { ...wikiContents, 'docs/wiki-source/Home.md': baseHome + extraLine };
+      await writeValidDocs(badPages);
+      await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag} grammarCase=${label}: refused without digest shadowing`);
+    }
+
+    // Link target refusals: compute EXACT counterfactual linkReportDigest that validate.mjs would produce if each specific guard were deleted!
+    const outsideDocPath = join(base, 'outside.md');
+    const outsideDocText = '# Outside\n';
+    await writeFile(outsideDocPath, outsideDocText);
+    const inRepoAbsTarget = resolve(repo, 'docs/target-guide.md');
+    assert.equal(inRepoAbsTarget.length <= 240, true, `${tag}: inRepoAbsTarget within 240-char link target bound`);
+
+    for (const [label, badTarget, cfBuilder] of [
+      ['https-space', 'https://example.invalid/bad url', () => ({ source: 'docs/wiki-source/Home.md', target: 'https://example.invalid/bad url', status: 'remote-unverified' })],
+      ['https-ctrl', 'https://example.invalid/bad\u0007url', () => ({ source: 'docs/wiki-source/Home.md', target: 'https://example.invalid/bad\u0007url', status: 'remote-unverified' })],
+      ['double-hash', './Home.md#home#extra', homeText => ({ source: 'docs/wiki-source/Home.md', target: './Home.md#home#extra', status: 'local-valid', sha256: sha256Hex(homeText) })],
+      ['abs-in-repo', inRepoAbsTarget, () => ({ source: 'docs/wiki-source/Home.md', target: inRepoAbsTarget, status: 'local-valid', sha256: sha256Hex(repoFiles['docs/target-guide.md']) })],
+      ['empty-anchor', './Home.md#', homeText => ({ source: 'docs/wiki-source/Home.md', target: './Home.md#', status: 'local-valid', sha256: sha256Hex(homeText) })],
+      ['missing-anchor', '../target-guide.md#does-not-exist', () => ({ source: 'docs/wiki-source/Home.md', target: '../target-guide.md#does-not-exist', status: 'local-valid', sha256: sha256Hex(repoFiles['docs/target-guide.md']) })],
+      ['http-link', 'http://example.invalid/', () => ({ source: 'docs/wiki-source/Home.md', target: 'http://example.invalid/', status: 'remote-unverified' })],
+      ['percent-link', './Getting%20Started.md', homeText => ({ source: 'docs/wiki-source/Home.md', target: './Getting%20Started.md', status: 'local-valid', sha256: sha256Hex(homeText) })],
+      ['backslash-link', '.\\Home.md', homeText => ({ source: 'docs/wiki-source/Home.md', target: '.\\Home.md', status: 'local-valid', sha256: sha256Hex(homeText) })],
+      ['escape-root', '../../../outside.md', () => ({ source: 'docs/wiki-source/Home.md', target: '../../../outside.md', status: 'local-valid', sha256: sha256Hex(outsideDocText) })],
+    ]) {
+      const badHome = `# Home\n\nSee [x](${badTarget}).\n`;
       const badPages = { ...wikiContents, 'docs/wiki-source/Home.md': badHome };
-      await writeTree(repo, {
-        ...badPages,
-        'docs/wiki-source/claims-register.json': JSON.stringify(makeRegister(), null, 2) + '\n',
-        'docs/wiki-source/docs-manifest.json': JSON.stringify({
-          ...makeManifest(wikiContents),
-          documents: topics.map(topic => ({
-            locale: 'en',
-            topic,
-            sourcePath: `docs/wiki-source/${topic}.md`,
-            sha256: sha256Hex(badPages[`docs/wiki-source/${topic}.md`]),
-            implementedCapabilities: [CLAIM_CATALOG[0].capability],
-            lastVerifiedRelease: null,
-          })),
-        }, null, 2) + '\n',
-      });
-      await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag} wikiCase=${label}: refused`);
+      const cfReports = buildCounterfactualReports(badPages, [cfBuilder(badHome)]);
+      await writeValidDocs(badPages, null, makeManifest(badPages, {}, cfReports));
+      await assert.rejects(() => inspectDocs(repo), /^Error: DOCS_STALE$/, `${tag} linkCase=${label}: refused without digest shadowing`);
     }
 
     // Global MAX_LINKS_TOTAL (> 256 links across pages) refused!
