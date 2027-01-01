@@ -17,9 +17,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -191,12 +191,15 @@ test('PBT: artifact-policy inspectApplicationSource, safeArtifactPath, and inspe
   const rng = mulberry32(seed);
   const tag = `seed=0x${seed.toString(16)} tag=artifact-policy`;
 
-  // 1. inspectApplicationSource: benign code incl. regex rescan, nested template literals, comments, non-bracket string literals.
+  // 1. inspectApplicationSource: benign code incl. regex rescan (incl. return/!/&&/||), nested template literals,
+  // non-call references to forbidden callees, non-assignment style read, comments, and non-bracket string literals.
   const benignSamples = [
     'const rx = /innerHTML|eval\\(/g; const label = "serviceWorker"; // fetch("x")\nexport const ok = 1;',
     'const nested = `outer ${`inner ${1 + 2} end`} tail`; export const v = nested;',
-    'function f(obj) { obj.write("ok"); obj.setAttribute("data-id", "123"); const styleObj = 1; return styleObj; }',
+    'function f(obj) { obj.write("ok"); obj.setAttribute("data-id", "123"); const styleObj = obj.style; return styleObj; }',
     'const cond = true ? /foo/ : /bar/; const arr = [/eval/]; const ret = () => /fetch/;',
+    'function g() { const a = !/eval(/; const b = a && /innerHTML/; const c = b || /fetch(/; return /serviceWorker/; }',
+    'export const refs = [eval, Function, fetch, WebSocket, XMLHttpRequest, EventSource];',
   ];
   for (let i = 0; i < benignSamples.length; i++) {
     assert.doesNotThrow(
@@ -204,6 +207,18 @@ test('PBT: artifact-policy inspectApplicationSource, safeArtifactPath, and inspe
       `${tag} benign=${i}: clean TS source passes`,
     );
   }
+
+  // Template-literal rescan security probes (kills reScanTemplateToken and templates.pop() bypasses).
+  assert.throws(
+    () => inspectApplicationSource('src/tpl-xss.ts', 'const s = `a ${1} b ` + el.innerHTML + ` c`;'),
+    /^Error: SOURCE_POLICY: src\/tpl-xss\.ts$/,
+    `${tag}: forbidden token between template literals detected via reScanTemplateToken`,
+  );
+  assert.throws(
+    () => inspectApplicationSource('src/tpl-pop.ts', 'function f() { const s = `a ${1} b`; } eval("1");'),
+    /^Error: SOURCE_POLICY: src\/tpl-pop\.ts$/,
+    `${tag}: forbidden call after function closing brace following template detected via templates.pop()`,
+  );
 
   // 2. All 6 forbidden members as identifiers AND computed string-literal bracket access.
   const forbiddenMembers = ['innerHTML', 'outerHTML', 'insertAdjacentHTML', 'dangerouslySetInnerHTML', 'serviceWorker', 'sendBeacon'];
@@ -303,21 +318,27 @@ test('PBT: artifact-policy inspectApplicationSource, safeArtifactPath, and inspe
     assert.throws(() => safeArtifactPath(bad), /^Error: ARTIFACT_PATH$/, `${tag} badPath=${label}: refused`);
   }
 
-  // 6. inspectArtifactFiles: clean bundle + exact sink count + complete refusal matrix.
+  // 6. inspectArtifactFiles: clean bundle (multi-byte UTF-8 + all 4 sink tokens) + path guard + complete refusal matrix.
   const cleanFiles = {
     'index.html': '<!doctype html><a href="#/vault/settings">v</a><link rel="stylesheet" href="./assets/app.css"><script type="module" src="./assets/app.js"></script>',
     'assets/app.css': 'body { background-image: url(./font.woff2); }',
     'assets/font.woff2': 'font-bytes',
-    'assets/app.js': 'const a = "innerHTML"; const b = "dangerouslySetInnerHTML"; export { a, b };',
+    'assets/app.js': 'const s = ["innerHTML","outerHTML","insertAdjacentHTML","dangerouslySetInnerHTML","é€"]; export { s };',
   };
   const cleanReport = inspectArtifactFiles(cleanFiles);
   assert.equal(cleanReport.files, 4, `${tag}: clean artifact file count`);
-  assert.equal(cleanReport.bundledSinkTokensRequiringFrameworkReview, 2, `${tag}: counts framework sink tokens`);
+  assert.equal(cleanReport.bundledSinkTokensRequiringFrameworkReview, 4, `${tag}: counts all 4 framework sink tokens`);
   assert.equal(cleanReport.completeXssProof, false, `${tag}: completeXssProof is false`);
-  assert.equal(
-    cleanReport.bytes,
-    Object.values(cleanFiles).reduce((sum, text) => sum + Buffer.byteLength(text), 0),
-    `${tag}: exact byte total`,
+  const expectedUtf8Bytes = Object.values(cleanFiles).reduce((sum, text) => sum + Buffer.byteLength(text), 0);
+  const naiveCharLen = Object.values(cleanFiles).reduce((sum, text) => sum + text.length, 0);
+  assert.notEqual(expectedUtf8Bytes, naiveCharLen, `${tag}: fixture contains multi-byte UTF-8`);
+  assert.equal(cleanReport.bytes, expectedUtf8Bytes, `${tag}: exact UTF-8 byte total`);
+
+  // Invalid artifact path key inside inspectArtifactFiles -> ARTIFACT_PATH.
+  assert.throws(
+    () => inspectArtifactFiles({ '../evil.js': 'export const x = 1;' }),
+    /^Error: ARTIFACT_PATH$/,
+    `${tag}: unsafe artifact key refused via safeArtifactPath`,
   );
 
   // Case-insensitive collision.
@@ -327,7 +348,7 @@ test('PBT: artifact-policy inspectApplicationSource, safeArtifactPath, and inspe
     `${tag}: case-insensitive duplicate paths refused`,
   );
 
-  // Refusal cases across .map, secrets, eval/Function/serviceWorker, HTML, CSS, JS.
+  // Refusal cases across .map, secrets, eval/Function/serviceWorker, HTML (incl. object/embed/prototype ref), CSS, JS (incl. http:).
   const badBundles = [
     ['sourcemap-file', { 'assets/app.js.map': '{}' }, 'assets/app.js.map'],
     ['sourceMappingURL', { 'assets/app.js': '//# sourceMappingURL=x.map' }, 'assets/app.js'],
@@ -342,17 +363,21 @@ test('PBT: artifact-policy inspectApplicationSource, safeArtifactPath, and inspe
     ['html-action', { 'index.html': '<form action="/x"></form>' }, 'index.html'],
     ['html-meta-refresh', { 'index.html': '<meta http-equiv="refresh" content="0">' }, 'index.html'],
     ['html-iframe', { 'index.html': '<iframe></iframe>' }, 'index.html'],
+    ['html-object', { 'index.html': '<object data="./a.js"></object>', 'a.js': '' }, 'index.html'],
+    ['html-embed', { 'index.html': '<embed src="./a.js">', 'a.js': '' }, 'index.html'],
     ['html-base', { 'index.html': '<base href="./">' }, 'index.html'],
     ['html-style-tag', { 'index.html': '<style>body{}</style>' }, 'index.html'],
     ['html-inline-script', { 'index.html': '<script src="./a.js">alert(1)</script>', 'a.js': '' }, 'index.html'],
     ['html-script-no-src', { 'index.html': '<script></script>' }, 'index.html'],
     ['html-missing-local-ref', { 'index.html': '<script src="./missing.js"></script>' }, 'index.html'],
+    ['html-prototype-ref', { 'index.html': '<script src="toString"></script>' }, 'index.html'],
     ['html-external-href', { 'index.html': '<a href="https://example.invalid/">x</a>' }, 'index.html'],
     ['html-bad-hash', { 'index.html': '<a href="#/UPPER">x</a>' }, 'index.html'],
     ['css-at-import', { 'assets/a.css': '@import "./b.css";' }, 'assets/a.css'],
     ['css-external-url', { 'assets/a.css': 'body { background: url(https://example.invalid/a.png); }' }, 'assets/a.css'],
     ['css-dotdot-url', { 'assets/a.css': 'body { background: url(../secret.png); }' }, 'assets/a.css'],
     ['js-import-https', { 'assets/a.js': 'import("https://example.invalid/x.js");' }, 'assets/a.js'],
+    ['js-import-http', { 'assets/a.js': 'import("http://example.invalid/x.js");' }, 'assets/a.js'],
     ['js-import-proto-rel', { 'assets/a.js': 'import "//example.invalid/x.js";' }, 'assets/a.js'],
     ['js-export-data', { 'assets/a.js': 'export * from "data:text/javascript,1";' }, 'assets/a.js'],
     ['js-import-blob', { 'assets/a.js': 'import x from "blob:https://example.invalid/1";' }, 'assets/a.js'],
@@ -425,12 +450,21 @@ test('PBT: qr-build-policy exact decoder module set, graph pin, artifact isolati
     `${tag}: qrDecoderGraph exact shape`,
   );
 
-  // Refusals in qrDecoderGraph.
+  // Refusals in qrDecoderGraph (incl. 4 distinct modules with unauthorized path to kill checkedModules allowlist removal).
   assert.throws(() => qrDecoderGraph(validModules.slice(0, 3), validBundle, repoPath), /^Error: QR_DECODER_MODULE$/, `${tag}: short modules refused`);
   assert.throws(
     () => qrDecoderGraph([validModules[0], validModules[0], validModules[2], validModules[3]], validBundle, repoPath),
     /^Error: QR_DECODER_MODULE$/,
     `${tag}: duplicate module path refused`,
+  );
+  assert.throws(
+    () => qrDecoderGraph(
+      [validModules[0], validModules[1], { path: 'apps/web/src/main.tsx', sha256: randHex(rng, 32) }, validModules[3]],
+      validBundle,
+      repoPath,
+    ),
+    /^Error: QR_DECODER_MODULE: apps\/web\/src\/main\.tsx$/,
+    `${tag}: 4 distinct modules containing unauthorized path refused`,
   );
   assert.throws(
     () => qrDecoderGraph(validModules.map((m, i) => (i === 0 ? { ...m, sha256: 'not-hex' } : m)), validBundle, repoPath),
@@ -505,15 +539,23 @@ test('PBT: qr-build-policy exact decoder module set, graph pin, artifact isolati
   for (const [label, filesMut, errCode] of [
     ['missing-graph', { [workerAsset]: workerCode, 'third-party-licenses.json': validLicensesJson([jsqrLic]) }, 'QR_DECODER_GRAPH'],
     ['bad-graph-json', { ...validQrFiles, [QR_DECODER_GRAPH]: '{bad' }, 'QR_DECODER_GRAPH'],
+    ['graph-version-2', { ...validQrFiles, [QR_DECODER_GRAPH]: JSON.stringify({ ...graph, version: 2 }) }, 'QR_DECODER_GRAPH'],
+    ['graph-scope-wrong', { ...validQrFiles, [QR_DECODER_GRAPH]: JSON.stringify({ ...graph, scope: 'other' }) }, 'QR_DECODER_GRAPH'],
+    ['graph-entry-wrong', { ...validQrFiles, [QR_DECODER_GRAPH]: JSON.stringify({ ...graph, entry: 'apps/web/src/other.ts' }) }, 'QR_DECODER_GRAPH'],
+    ['graph-modules-short', { ...validQrFiles, [QR_DECODER_GRAPH]: JSON.stringify({ ...graph, modules: validModules.slice(0, 3) }) }, 'QR_DECODER_MODULE'],
+    ['graph-jsqr-pin-drift', { ...validQrFiles, [QR_DECODER_GRAPH]: JSON.stringify({ ...graph, modules: validModules.map(m => (m.path.includes('jsqr') ? { ...m, sha256: '0'.repeat(64) } : m)) }) }, 'QR_DECODER_PIN'],
     ['authority-not-none', { ...validQrFiles, [QR_DECODER_GRAPH]: JSON.stringify({ ...graph, authority: 'network' }) }, 'QR_DECODER_GRAPH'],
     ['private-runtime-true', { ...validQrFiles, [QR_DECODER_GRAPH]: JSON.stringify({ ...graph, privateRuntime: true }) }, 'QR_DECODER_GRAPH'],
     ['network-true', { ...validQrFiles, [QR_DECODER_GRAPH]: JSON.stringify({ ...graph, network: true }) }, 'QR_DECODER_GRAPH'],
     ['missing-asset', { [QR_DECODER_GRAPH]: JSON.stringify(graph), 'third-party-licenses.json': validLicensesJson([jsqrLic]) }, 'QR_DECODER_ASSET'],
     ['two-assets', { ...validQrFiles, 'assets/decode.worker-second.js': 'x' }, 'QR_DECODER_ASSET'],
+    ['asset-path-mismatch', { ...validQrFiles, [QR_DECODER_GRAPH]: JSON.stringify({ ...graph, asset: { path: 'assets/decode.worker-OTHER.js', sha256: sha256Hex(workerCode) } }) }, 'QR_DECODER_ASSET'],
     ['asset-sha-drift', { ...validQrFiles, [workerAsset]: workerCode + '//drift' }, 'QR_DECODER_ASSET'],
     ['missing-jsqr-license', { ...validQrFiles, 'third-party-licenses.json': validLicensesJson() }, 'LICENSE_ATTRIBUTION_MISSING'],
     ['wrong-jsqr-version', { ...validQrFiles, 'third-party-licenses.json': validLicensesJson([{ ...jsqrLic, version: '1.3.0' }]) }, 'LICENSE_ATTRIBUTION_MISSING'],
     ['wrong-jsqr-id', { ...validQrFiles, 'third-party-licenses.json': validLicensesJson([{ ...jsqrLic, identifier: 'MIT' }]) }, 'LICENSE_ATTRIBUTION_MISSING'],
+    ['missing-apache-name', { ...validQrFiles, 'third-party-licenses.json': validLicensesJson([{ ...jsqrLic, text: 'Version 2.0 only' }]) }, 'LICENSE_ATTRIBUTION_MISSING'],
+    ['missing-apache-ver', { ...validQrFiles, 'third-party-licenses.json': validLicensesJson([{ ...jsqrLic, text: 'Apache License only' }]) }, 'LICENSE_ATTRIBUTION_MISSING'],
     ['bad-license-json', { ...validQrFiles, 'third-party-licenses.json': '{broken' }, 'LICENSE_ATTRIBUTION_MISSING'],
   ]) {
     assert.throws(
@@ -523,7 +565,7 @@ test('PBT: qr-build-policy exact decoder module set, graph pin, artifact isolati
     );
   }
 
-  // 4. completeQrWorkerLicense: ENOENT no-op, append, idempotent match, mismatch, and pin drift.
+  // 4. completeQrWorkerLicense: ENOENT no-op, parseGraph check, append, idempotent match, mismatch (incl. version/text), manifest/license/pin checks.
   await withTempDir('pbt-qr-lic-', async dir => {
     const outDir = join(dir, 'dist');
     const deps = join(dir, 'node_modules');
@@ -549,12 +591,46 @@ test('PBT: qr-build-policy exact decoder module set, graph pin, artifact isolati
     await completeQrWorkerLicense(outDir, inv, deps);
     assert.equal(inv.length, 1, `${tag}: idempotent on matching existing jsqr license`);
 
-    // Mismatched existing entry -> LICENSE_ATTRIBUTION_MISSING.
+    // Conflicting existing entries (identifier, version, text) -> LICENSE_ATTRIBUTION_MISSING.
+    for (const [label, badExisting] of [
+      ['bad-id', { name: 'jsqr', version: '1.4.0', identifier: 'MIT', text: JSQR_LICENSE_TEXT }],
+      ['bad-ver', { name: 'jsqr', version: '1.3.0', identifier: 'Apache-2.0', text: JSQR_LICENSE_TEXT }],
+      ['bad-text', { name: 'jsqr', version: '1.4.0', identifier: 'Apache-2.0', text: 'Apache License Version 2.0 tampered' }],
+    ]) {
+      await assert.rejects(
+        () => completeQrWorkerLicense(outDir, [badExisting], deps),
+        /^Error: LICENSE_ATTRIBUTION_MISSING$/,
+        `${tag} existing=${label}: conflicting existing jsqr license refused`,
+      );
+    }
+
+    // Corrupt qr-graph-worker.json -> QR_DECODER_GRAPH (verifies parseGraph runs).
+    await writeFile(join(outDir, QR_DECODER_GRAPH), JSON.stringify({ ...graph, authority: 'network' }));
     await assert.rejects(
-      () => completeQrWorkerLicense(outDir, [{ name: 'jsqr', version: '1.4.0', identifier: 'MIT', text: JSQR_LICENSE_TEXT }], deps),
-      /^Error: LICENSE_ATTRIBUTION_MISSING$/,
-      `${tag}: conflicting existing jsqr license refused`,
+      () => completeQrWorkerLicense(outDir, [], deps),
+      /^Error: QR_DECODER_GRAPH$/,
+      `${tag}: tampered qr-graph-worker.json refused via parseGraph`,
     );
+    await writeFile(join(outDir, QR_DECODER_GRAPH), JSON.stringify(graph));
+
+    // Tampered package.json fields & LICENSE text -> QR_DECODER_PIN.
+    for (const [label, pkgPatch, licText] of [
+      ['bad-pkg-name', { name: 'jsqr-other', version: '1.4.0', license: 'Apache-2.0' }, JSQR_LICENSE_TEXT],
+      ['bad-pkg-ver', { name: 'jsqr', version: '1.4.1', license: 'Apache-2.0' }, JSQR_LICENSE_TEXT],
+      ['bad-pkg-lic', { name: 'jsqr', version: '1.4.0', license: 'MIT' }, JSQR_LICENSE_TEXT],
+      ['bad-lic-no-apache', { name: 'jsqr', version: '1.4.0', license: 'Apache-2.0' }, 'Version 2.0 only'],
+      ['bad-lic-no-ver', { name: 'jsqr', version: '1.4.0', license: 'Apache-2.0' }, 'Apache License only'],
+    ]) {
+      await writeFile(join(deps, 'jsqr/package.json'), JSON.stringify(pkgPatch));
+      await writeFile(join(deps, 'jsqr/LICENSE'), licText);
+      await assert.rejects(
+        () => completeQrWorkerLicense(outDir, [], deps),
+        /^Error: QR_DECODER_PIN$/,
+        `${tag} depTamper=${label}: refused with QR_DECODER_PIN`,
+      );
+    }
+    await writeFile(join(deps, 'jsqr/package.json'), JSON.stringify({ name: 'jsqr', version: '1.4.0', license: 'Apache-2.0' }));
+    await writeFile(join(deps, 'jsqr/LICENSE'), JSQR_LICENSE_TEXT);
 
     // Drifted dist/jsQR.js -> QR_DECODER_PIN.
     await writeFile(join(deps, 'jsqr/dist/jsQR.js'), Buffer.concat([JSQR_DIST_BYTES, Buffer.from('\n')]));
@@ -569,32 +645,29 @@ test('PBT: qr-build-policy exact decoder module set, graph pin, artifact isolati
 // ============================================================================
 // TEST 3: apps/web/scripts/source-locale.mjs
 // ============================================================================
-test('PBT: source-locale localizeShellHtml exact placeholder substitution, HTML escaping, and missing/duplicate/unknown refusals', () => {
+test('PBT: source-locale localizeShellHtml exact positional placeholder substitution and missing/duplicate/unknown refusals', () => {
   const seed = 0x10530001;
   const rng = mulberry32(seed);
   const tag = `seed=0x${seed.toString(16)} tag=source-locale`;
   const copy = englishGroup('document');
-  const markers = [
-    '__P2P_SOURCE_LANG__',
-    '__P2P_SOURCE_DIRECTION__',
-    '__P2P_SOURCE_TITLE__',
-    '__P2P_SOURCE_LOADING__',
-    '__P2P_SOURCE_NOSCRIPT__',
-    '__P2P_SOURCE_POLICY_NOTICE__',
-  ];
+  const expectedByMarker = {
+    __P2P_SOURCE_LANG__: SOURCE_LOCALE.locale,
+    __P2P_SOURCE_DIRECTION__: SOURCE_LOCALE.direction,
+    __P2P_SOURCE_TITLE__: copy.title,
+    __P2P_SOURCE_LOADING__: copy.loading,
+    __P2P_SOURCE_NOSCRIPT__: copy.noscript,
+    __P2P_SOURCE_POLICY_NOTICE__: copy.policyNotice,
+  };
+  const markers = Object.keys(expectedByMarker);
 
-  // 1. Seeded permutations of all 6 markers substitute cleanly with zero leftover placeholders.
+  // 1. Seeded permutations of all 6 markers substitute into exact positional slots (no swapped/blanked values).
   for (let trial = 0; trial < 12; trial++) {
     const shuffled = [...markers].sort(() => rng() - 0.5);
     const tpl = shuffled.map((m, i) => `<div data-i="${i}">${m}</div>`).join('\n');
+    const expected = shuffled.map((m, i) => `<div data-i="${i}">${expectedByMarker[m]}</div>`).join('\n');
     const out = localizeShellHtml(tpl);
     assert.equal(out.includes('__P2P_SOURCE_'), false, `${tag} trial=${trial}: no leftover marker`);
-    assert.equal(out.includes(SOURCE_LOCALE.locale), true, `${tag} trial=${trial}: locale substituted`);
-    assert.equal(out.includes(SOURCE_LOCALE.direction), true, `${tag} trial=${trial}: direction substituted`);
-    assert.equal(out.includes(copy.title), true, `${tag} trial=${trial}: title substituted`);
-    assert.equal(out.includes(copy.loading), true, `${tag} trial=${trial}: loading substituted`);
-    assert.equal(out.includes(copy.noscript), true, `${tag} trial=${trial}: noscript substituted`);
-    assert.equal(out.includes(copy.policyNotice), true, `${tag} trial=${trial}: policyNotice substituted`);
+    assert.equal(out, expected, `${tag} trial=${trial}: exact positional substitution for all 6 markers`);
   }
 
   // 2. Removing ANY single marker OR duplicating ANY single marker OR adding an unknown marker fails with SOURCE_LOCALE_PLACEHOLDER.
@@ -634,16 +707,16 @@ test('PBT: static-build-plugin module admission across profiles, policyMarkup, H
   const rng = mulberry32(seed);
   const tag = `seed=0x${seed.toString(16)} tag=static-build-plugin`;
 
-  // 1. offlinePolicy, localnetPolicy, policyMarkup attribute escaping.
+  // 1. offlinePolicy, localnetPolicy, policyMarkup global attribute escaping (repeated &, ", <).
   const offMeta = offlinePolicy('meta');
   const locMeta = localnetPolicy('meta', 'ws://127.0.0.1:7777');
   assert.deepEqual(offMeta.manifest.connectOrigins, [], `${tag}: offline policy has zero connectOrigins`);
   assert.deepEqual(locMeta.manifest.connectOrigins, ['ws://127.0.0.1:7777'], `${tag}: localnet policy pins exact relay origin`);
-  const escaped = policyMarkup({ meta: [{ httpEquiv: 'X-Test', content: 'a&"<' }, { name: 'referrer', content: 'no-referrer' }] });
+  const escaped = policyMarkup({ meta: [{ httpEquiv: 'X-Test', content: 'a&b&"c"d<e<' }, { name: 'referrer', content: 'no-referrer' }] });
   assert.equal(
     escaped,
-    '<meta http-equiv="X-Test" content="a&amp;&quot;&lt;">\n    <meta name="referrer" content="no-referrer">',
-    `${tag}: policyMarkup escapes & " < and formats httpEquiv/name meta tags`,
+    '<meta http-equiv="X-Test" content="a&amp;b&amp;&quot;c&quot;d&lt;e&lt;">\n    <meta name="referrer" content="no-referrer">',
+    `${tag}: policyMarkup globally escapes repeated & " < and formats httpEquiv/name meta tags`,
   );
 
   // 2. assertModuleAdmitted across default, localnet, solanaLocalnet, and privateWorker flags.
@@ -652,8 +725,8 @@ test('PBT: static-build-plugin module admission across profiles, policyMarkup, H
   assert.throws(() => assertModuleAdmitted(null), /^Error: NON_CORE_MODULE$/, `${tag}: non-string path refused`);
   assert.throws(() => assertModuleAdmitted('apps/web/src/main.tsx', true, true, false), /^Error: LOCALNET_PROFILE_EXCLUSIVE$/, `${tag}: localnet && solanaLocalnet refused`);
   assert.throws(() => assertModuleAdmitted(QR_DECODER_ENTRY, false, false, true), /^Error: QR_DECODER_SCOPE:/, `${tag}: QR decoder refused in native worker`);
-  for (const badSyntax of ['/abs.ts', 'a/', 'a//b.ts', 'a\\b.ts', 'C:/x.ts', 'a/b.ts?raw', 'a/b.ts#h', 'a/%2e.ts', '../outside.ts', 'a/../b.ts', '.']) {
-    assert.throws(() => assertModuleAdmitted(badSyntax), /^Error: NON_CORE_MODULE$/, `${tag} syntax=${badSyntax}: refused`);
+  for (const badSyntax of ['/abs.ts', 'a/', 'a//b.ts', 'a\\b.ts', 'C:/x.ts', 'a/b.ts?raw', 'a/b.ts#h', 'a/%2e.ts', '../outside.ts', 'a/../b.ts', '.', 'apps/web/src/a\u0000.ts', 'apps/web/src/a\u001f.ts', 'apps/web/src/a\u007f.ts']) {
+    assert.throws(() => assertModuleAdmitted(badSyntax), /^Error: NON_CORE_MODULE$/, `${tag} syntax=${JSON.stringify(badSyntax)}: refused`);
   }
   // All 9 optional packages refused in EVERY profile (default, localnet, solanaLocalnet, worker).
   for (const opt of OPTIONAL_PACKAGE_NAMES) {
@@ -677,20 +750,23 @@ test('PBT: static-build-plugin module admission across profiles, policyMarkup, H
   }
   assert.throws(() => assertModuleAdmitted('packages/personalization/index.ts', false, false, true), /^Error: NON_CORE_MODULE$/, `${tag}: broad personalization barrel refused even in worker`);
 
-  // Default profile admissions & refusals.
+  // Default profile admissions & refusals (incl. case-insensitive LOCALNET_ONLY_MODULES checks).
   for (const ok of ['apps/web/src/main.tsx', 'packages/domain/src/index.ts', 'node_modules/react/index.js', 'node_modules/scheduler/index.js']) {
     assert.doesNotThrow(() => assertModuleAdmitted(ok, false, false, false), `${tag} defaultOk=${ok}: admitted`);
   }
   for (const bad of [
     'apps/web/src/localnet/LocalnetRoot.tsx',
+    'APPS/WEB/SRC/LOCALNET/LocalnetRoot.tsx',
     'apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx',
     'packages/wallet/localnet.ts',
+    'PACKAGES/WALLET/LOCALNET.TS',
     'packages/wallet/src/discovery.ts',
     'packages/wallet/src/evm-execution.ts',
     'packages/chain-evm/src/reader.ts',
     'packages/chain-solana/src/codec.ts',
     'packages/relay/src/pool.ts',
     'packages/exchange/src/exchange.ts',
+    'PACKAGES/EXCHANGE/SRC/exchange.ts',
     'packages/extensions/index.ts',
     'packages/domain/test/a.test.mjs',
     '05_ADVANCED/x.ts',
@@ -703,7 +779,7 @@ test('PBT: static-build-plugin module admission across profiles, policyMarkup, H
     `${tag}: @noble refused in default profile`,
   );
 
-  // EVM localnet profile admissions & refusals.
+  // EVM localnet profile admissions & refusals (incl. test/tests/fixtures bans).
   for (const ok of [
     'apps/web/src/localnet/LocalnetRoot.tsx',
     'packages/wallet/localnet.ts',
@@ -724,6 +800,8 @@ test('PBT: static-build-plugin module admission across profiles, policyMarkup, H
     'packages/chain-solana/localnet.ts',
     'apps/web/src/solana-localnet/rpc.ts',
     'packages/extensions/src/x.ts',
+    'apps/web/src/test/helper.ts',
+    'packages/domain/fixtures/sample.ts',
   ]) {
     assert.throws(() => assertModuleAdmitted(bad, true, false, false), /^Error: NON_CORE_MODULE$/, `${tag} localnetBad=${bad}: refused`);
   }
@@ -733,7 +811,7 @@ test('PBT: static-build-plugin module admission across profiles, policyMarkup, H
     `${tag}: unreviewed dep refused in localnet`,
   );
 
-  // Solana localnet profile admissions & refusals.
+  // Solana localnet profile admissions & refusals (incl. packages/domain/localnet.ts & test/tests/fixtures).
   for (const ok of [
     'apps/web/src/solana-localnet/rpc.ts',
     'packages/chain-solana/localnet.ts',
@@ -745,9 +823,12 @@ test('PBT: static-build-plugin module admission across profiles, policyMarkup, H
   for (const bad of [
     'apps/web/src/localnet/LocalnetRoot.tsx',
     'packages/wallet/localnet.ts',
+    'packages/domain/localnet.ts',
     'packages/chain-evm/src/reader.ts',
     'packages/relay/src/pool.ts',
     'foo/packages/chain-solana/src/codec.ts',
+    'apps/web/src/tests/helper.ts',
+    'packages/chain-solana/fixtures/sample.ts',
   ]) {
     assert.throws(() => assertModuleAdmitted(bad, false, true, true), /^Error: NON_CORE_MODULE$/, `${tag} solBad=${bad}: refused`);
   }
@@ -782,12 +863,20 @@ test('PBT: static-build-plugin module admission across profiles, policyMarkup, H
     await writeTree(repo, {
       'apps/web/index.html': '<!doctype html><html><head><!-- OFFLINE_CONTENT_POLICY --></head><body></body></html>\n',
       'apps/web/src/main.tsx': `export const v = '${randHex(rng, 6)}';\n`,
+      'apps/web/src/xss.ts': 'export const bad = el => { el.innerHTML = "x"; };\n',
+      'apps/web/src/ws-bad.ts': 'export const bad = u => new WebSocket(u);\n',
       'apps/web/src/style.css': 'body { color: #222; }\n',
       'apps/web/src/bad.css': '@import "./other.css";\n',
+      'apps/web/src/bad-url.css': 'body { background: url(./img.png); }\n',
       'apps/web/src/bad.wasm': 'wasm',
+      'apps/web/src/localnet/ws-bad.ts': 'export const bad = u => new WebSocket(u);\n',
       'packages/relay/src/pool.ts': 'export const open = u => new WebSocket(u);\n',
       'apps/web/src/solana-localnet/rpc.ts': 'export const call = u => fetch(u);\n',
-      [QR_DECODER_ENTRY]: 'export const q = 1;\n',
+      'apps/web/src/solana-localnet/fetch-bad.ts': 'export const call = u => fetch(u);\n',
+      'apps/web/src/qr/decode.worker.ts': 'export const entry = 1;\n',
+      'apps/web/src/qr/decoder.ts': 'export const dec = 1;\n',
+      'apps/web/src/qr/protocol.ts': 'export const proto = 1;\n',
+      'node_modules/jsqr/dist/jsQR.js': JSQR_DIST_BYTES,
     });
     await symlink(join(repo, 'apps/web/src/main.tsx'), join(repo, 'apps/web/src/link.tsx'));
 
@@ -820,7 +909,26 @@ test('PBT: static-build-plugin module admission across profiles, policyMarkup, H
     assert.equal(emittedPolicy.releaseAcceptance, false, `${tag}: emitted content-policy releaseAcceptance false`);
     assert.equal(typeof cleanEmit['_headers'], 'string', `${tag}: emitted _headers`);
 
-    // Localnet allows new WebSocket in pool.ts; Solana localnet worker allows fetch in rpc.ts.
+    // QR decoder worker happy path in default profile emits qr-graph-worker.json!
+    const qrEmit = await runBundle(
+      staticBuildPlugin(repo, 'meta', true),
+      QR_DECODER_MODULES.map(rel => join(repo, rel)),
+      {
+        'assets/decode.worker-ok1.js': {
+          type: 'chunk',
+          isEntry: true,
+          fileName: 'assets/decode.worker-ok1.js',
+          facadeModuleId: join(repo, QR_DECODER_ENTRY),
+          code: 'export const ok = 1;',
+        },
+      },
+    );
+    const qrGraph = JSON.parse(qrEmit[QR_DECODER_GRAPH]);
+    assert.equal(qrGraph.scope, 'public-qr-decoder', `${tag}: QR worker emits public-qr-decoder graph`);
+    assert.equal(qrGraph.asset.path, 'assets/decode.worker-ok1.js', `${tag}: QR worker graph binds emitted asset path`);
+    assert.equal(qrGraph.modules.length, 4, `${tag}: QR worker graph binds all 4 modules`);
+
+    // Localnet allows new WebSocket ONLY in pool.ts; Solana localnet worker allows fetch ONLY in rpc.ts (worker=true).
     const locEmit = await runBundle(
       staticBuildPlugin(repo, 'meta', true, { relayOrigin: 'ws://127.0.0.1:7777' }),
       [join(repo, LOCALNET_WEBSOCKET_MODULE)],
@@ -835,16 +943,33 @@ test('PBT: static-build-plugin module admission across profiles, policyMarkup, H
       { 'assets/solana-localnet.worker-1.js': { type: 'chunk', code: 'export const w = 1;' } },
     );
 
-    // Refusals in generateBundle.
+    // Source-policy, scoped-permission, CSS, artifact-policy, and asset-origin refusals inside generateBundle!
+    await assert.rejects(() => runBundle(staticBuildPlugin(repo, 'meta', false), [join(repo, 'apps/web/src/xss.ts')]), /^Error: SOURCE_POLICY: apps\/web\/src\/xss\.ts$/, `${tag}: inspectApplicationSource enforced in generateBundle`);
+    await assert.rejects(() => runBundle(staticBuildPlugin(repo, 'meta', false), [join(repo, 'apps/web/src/ws-bad.ts')]), /^Error: SOURCE_POLICY: apps\/web\/src\/ws-bad\.ts$/, `${tag}: WebSocket refused in default generateBundle`);
+    await assert.rejects(() => runBundle(staticBuildPlugin(repo, 'meta', true, { relayOrigin: 'ws://127.0.0.1:7777' }), [join(repo, 'apps/web/src/localnet/ws-bad.ts')]), /^Error: SOURCE_POLICY: apps\/web\/src\/localnet\/ws-bad\.ts$/, `${tag}: WebSocket refused outside pool.ts in localnet`);
+    await assert.rejects(() => runBundle(staticBuildPlugin(repo, 'meta', true, null, { rpcOrigin: 'http://127.0.0.1:8899' }), [join(repo, 'apps/web/src/solana-localnet/fetch-bad.ts')]), /^Error: SOURCE_POLICY: apps\/web\/src\/solana-localnet\/fetch-bad\.ts$/, `${tag}: fetch refused outside rpc.ts in solana worker`);
+    await assert.rejects(() => runBundle(staticBuildPlugin(repo, 'meta', false, null, { rpcOrigin: 'http://127.0.0.1:8899' }), [join(repo, 'apps/web/src/solana-localnet/rpc.ts')]), /^Error: SOURCE_POLICY: apps\/web\/src\/solana-localnet\/rpc\.ts$/, `${tag}: fetch refused in solana document mode`);
+    await assert.rejects(() => runBundle(staticBuildPlugin(repo, 'meta', false), [join(repo, 'apps/web/src/main.tsx')], { 'assets/evil.js': { type: 'chunk', code: 'eval("1");' } }), /^Error: ARTIFACT_POLICY: assets\/evil\.js$/, `${tag}: inspectArtifactFiles enforced on output chunks`);
+    await assert.rejects(() => runBundle(staticBuildPlugin(repo, 'meta', false), [join(repo, 'apps/web/src/main.tsx')], { 'assets/app.js.map': { type: 'asset', fileName: 'assets/app.js.map', source: '{}' } }), /^Error: ARTIFACT_POLICY: assets\/app\.js\.map$/, `${tag}: inspectArtifactFiles enforced on output assets`);
     await assert.rejects(() => runBundle(staticBuildPlugin(repo, 'meta', false), ['\0evil-virtual']), /^Error: NON_CORE_MODULE$/, `${tag}: unknown virtual module refused`);
     await assert.rejects(() => runBundle(staticBuildPlugin(repo, 'meta', false), [join(repo, 'apps/web/src/main.tsx')], {}, new Set([join(repo, 'apps/web/src/main.tsx')])), /^Error: EXTERNAL_MODULE$/, `${tag}: external module refused`);
     await assert.rejects(() => runBundle(staticBuildPlugin(repo, 'meta', false), [join(repo, 'apps/web/src/bad.wasm')]), /^Error: UNREVIEWED_MODULE_TYPE$/, `${tag}: .wasm module refused`);
     await assert.rejects(() => runBundle(staticBuildPlugin(repo, 'meta', false), [join(repo, 'apps/web/src/link.tsx')]), /^Error: NON_CORE_MODULE$/, `${tag}: symlinked module refused`);
-    await assert.rejects(() => runBundle(staticBuildPlugin(repo, 'meta', false), [join(repo, 'apps/web/src/bad.css')]), /^Error: SOURCE_POLICY:/, `${tag}: CSS @import refused in generateBundle`);
+    await assert.rejects(() => runBundle(staticBuildPlugin(repo, 'meta', false), [join(repo, 'apps/web/src/bad.css')]), /^Error: SOURCE_POLICY: apps\/web\/src\/bad\.css$/, `${tag}: CSS @import refused in generateBundle`);
+    await assert.rejects(() => runBundle(staticBuildPlugin(repo, 'meta', false), [join(repo, 'apps/web/src/bad-url.css')]), /^Error: SOURCE_POLICY: apps\/web\/src\/bad-url\.css$/, `${tag}: CSS url(...) refused in generateBundle`);
     await assert.rejects(
       () => runBundle(staticBuildPlugin(repo, 'meta', true, { relayOrigin: 'ws://127.0.0.1:7777' }), [join(repo, QR_DECODER_ENTRY)]),
       /^Error: QR_DECODER_SCOPE$/,
       `${tag}: QR decoder worker refused in localnet profile`,
+    );
+    await assert.rejects(
+      () => runBundle(
+        staticBuildPlugin(repo, 'meta', false),
+        [join(repo, 'apps/web/src/main.tsx')],
+        { 'index.html': { type: 'asset', fileName: 'index.html', source: '<!doctype html>', originalFileNames: ['src/main.tsx'] } },
+      ),
+      /^Error: NON_CORE_MODULE$/,
+      `${tag}: index.html asset with wrong originalFileNames refused`,
     );
     await assert.rejects(
       () => runBundle(
@@ -870,7 +995,7 @@ test('PBT: static-build-plugin module admission across profiles, policyMarkup, H
 // ============================================================================
 // TEST 5: apps/web/scripts/testnet-trust.mjs
 // ============================================================================
-test('PBT: testnet-trust fail-closed KEY_UNPINNED, signature/keyId/ABI/network checks, rollback protection, and loadTestnetTrust', async () => {
+test('PBT: testnet-trust fail-closed KEY_UNPINNED, signature/expiry/asset/keyId/ABI/network checks, rollback protection, and loadTestnetTrust', async () => {
   const seed = 0x10550001;
   const rng = mulberry32(seed);
   const tag = `seed=0x${seed.toString(16)} tag=testnet-trust`;
@@ -902,16 +1027,56 @@ test('PBT: testnet-trust fail-closed KEY_UNPINNED, signature/keyId/ABI/network c
     assert.equal(loaded.summary.sequence, 3, `${tag}: summary sequence`);
     assert.equal(loaded.summary.abiSha256, sha256Hex(CANONICAL_ABI_BYTES), `${tag}: summary canonical ABI sha256`);
 
-    // 2. Rollback protection via sepolia.accepted.json (same seq+same hash ok; same seq+other hash -> RELEASE_ROLLBACK; higher accepted seq -> RELEASE_ROLLBACK; malformed accepted -> ACCEPTED_INVALID).
+    // 1b. Non-rollback verifyRelease failures: expired manifest, tampered signature, tampered signed registry!
+    assert.deepEqual(
+      await verifyTestnetTrust(okRoot, { nowSeconds: () => FIXED_NOW + 31 * 86_400, pinnedKeyId: owner.keyId }),
+      { ok: false, error: { code: 'MANIFEST_EXPIRED' } },
+      `${tag}: expired manifest -> MANIFEST_EXPIRED`,
+    );
+    const badSigRoot = join(base, 'bad-sig');
+    await writeTestnetTrust(badSigRoot, { now: FIXED_NOW, owner, sequence: 3 });
+    const rawEnv = JSON.parse(await readFile(resolve(badSigRoot, TESTNET_TRUST_FILES.envelope), 'utf8'));
+    const sigBytes = Buffer.from(rawEnv.signature, 'base64url');
+    sigBytes[0] ^= 0xff;
+    await writeFile(resolve(badSigRoot, TESTNET_TRUST_FILES.envelope), JSON.stringify({ ...rawEnv, signature: sigBytes.toString('base64url') }));
+    assert.deepEqual(
+      await verifyTestnetTrust(badSigRoot, { nowSeconds, pinnedKeyId: owner.keyId }),
+      { ok: false, error: { code: 'SIGNATURE_INVALID' } },
+      `${tag}: tampered signature -> SIGNATURE_INVALID`,
+    );
+    const badRegBytesRoot = join(base, 'bad-reg-bytes');
+    await writeTestnetTrust(badRegBytesRoot, { now: FIXED_NOW, owner, sequence: 3 });
+    const origRegBytes = await readFile(resolve(badRegBytesRoot, TESTNET_TRUST_FILES.registry));
+    await writeFile(resolve(badRegBytesRoot, TESTNET_TRUST_FILES.registry), Buffer.concat([origRegBytes, Buffer.from(' ')]));
+    assert.deepEqual(
+      await verifyTestnetTrust(badRegBytesRoot, { nowSeconds, pinnedKeyId: owner.keyId }),
+      { ok: false, error: { code: 'ASSET_MISMATCH' } },
+      `${tag}: modified registry bytes after signing -> ASSET_MISMATCH`,
+    );
+
+    // 1c. Caller-supplied highestSequence rollback guard (without sepolia.accepted.json).
+    assert.deepEqual(
+      await verifyTestnetTrust(okRoot, { nowSeconds, pinnedKeyId: owner.keyId, highestSequence: 4 }),
+      { ok: false, error: { code: 'RELEASE_ROLLBACK' } },
+      `${tag}: caller highestSequence > manifest sequence -> RELEASE_ROLLBACK`,
+    );
+
+    // 2. Rollback protection via sepolia.accepted.json (same seq+same hash ok; same seq+other hash -> RELEASE_ROLLBACK;
+    // higher accepted seq -> RELEASE_ROLLBACK; malformed accepted incl. isolated bad-hex regex -> ACCEPTED_INVALID).
     await writeFile(resolve(okRoot, TESTNET_ACCEPTED_FILE), JSON.stringify({ sequence: 3, manifestSha256: info.manifestSha256 }));
     assert.equal((await verifyTestnetTrust(okRoot, { nowSeconds, pinnedKeyId: owner.keyId })).ok, true, `${tag}: identical accepted manifest passes`);
     await writeFile(resolve(okRoot, TESTNET_ACCEPTED_FILE), JSON.stringify({ sequence: 3, manifestSha256: randHex(rng, 32) }));
     assert.deepEqual(await verifyTestnetTrust(okRoot, { nowSeconds, pinnedKeyId: owner.keyId }), { ok: false, error: { code: 'RELEASE_ROLLBACK' } }, `${tag}: same seq different manifest -> RELEASE_ROLLBACK`);
     await writeFile(resolve(okRoot, TESTNET_ACCEPTED_FILE), JSON.stringify({ sequence: 4, manifestSha256: randHex(rng, 32) }));
     assert.deepEqual(await verifyTestnetTrust(okRoot, { nowSeconds, pinnedKeyId: owner.keyId }), { ok: false, error: { code: 'RELEASE_ROLLBACK' } }, `${tag}: lower seq than accepted -> RELEASE_ROLLBACK`);
-    for (const badAcc of ['{broken', JSON.stringify({ sequence: 0, manifestSha256: 'a'.repeat(64) }), JSON.stringify({ sequence: 1, manifestSha256: 'bad', extra: 1 })]) {
+    for (const [label, badAcc] of [
+      ['bad-json', '{broken'],
+      ['seq-0', JSON.stringify({ sequence: 0, manifestSha256: 'a'.repeat(64) })],
+      ['bad-hex-only', JSON.stringify({ sequence: 1, manifestSha256: 'Z'.repeat(64) })],
+      ['extra-key', JSON.stringify({ sequence: 1, manifestSha256: 'a'.repeat(64), extra: 1 })],
+    ]) {
       await writeFile(resolve(okRoot, TESTNET_ACCEPTED_FILE), badAcc);
-      assert.deepEqual(await verifyTestnetTrust(okRoot, { nowSeconds, pinnedKeyId: owner.keyId }), { ok: false, error: { code: 'ACCEPTED_INVALID' } }, `${tag}: malformed accepted -> ACCEPTED_INVALID`);
+      assert.deepEqual(await verifyTestnetTrust(okRoot, { nowSeconds, pinnedKeyId: owner.keyId }), { ok: false, error: { code: 'ACCEPTED_INVALID' } }, `${tag} accepted=${label}: -> ACCEPTED_INVALID`);
     }
     await rm(resolve(okRoot, TESTNET_ACCEPTED_FILE));
 
@@ -937,19 +1102,27 @@ test('PBT: testnet-trust fail-closed KEY_UNPINNED, signature/keyId/ABI/network c
     await writeTestnetTrust(badAbiRoot, { now: FIXED_NOW, owner, abi: Buffer.from('[{"type":"function","name":"fake"}]\n') });
     assert.deepEqual(await verifyTestnetTrust(badAbiRoot, { nowSeconds, pinnedKeyId: owner.keyId }), { ok: false, error: { code: 'ASSET_MISMATCH' } }, `${tag}: signed non-canonical ABI -> ASSET_MISMATCH`);
 
-    // 6. Validly signed non-Sepolia registry -> NETWORK!
+    // 6. Validly signed non-Sepolia registry -> NETWORK; custom genesisHash override honored!
     const badNetRoot = join(base, 'bad-net');
     const mainnetReg = fixtureRegistry();
     mainnetReg.networks[0].chainIdentity = '1';
     await writeTestnetTrust(badNetRoot, { now: FIXED_NOW, owner, registry: mainnetReg });
     assert.deepEqual(await verifyTestnetTrust(badNetRoot, { nowSeconds, pinnedKeyId: owner.keyId }), { ok: false, error: { code: 'NETWORK' } }, `${tag}: signed non-Sepolia chainId -> NETWORK`);
+
+    const customGen = `0x${randHex(rng, 32)}`;
+    const customGenReg = fixtureRegistry();
+    customGenReg.networks[0].genesisHash = customGen;
+    const customGenRoot = join(base, 'custom-genesis');
+    await writeTestnetTrust(customGenRoot, { now: FIXED_NOW, owner, registry: customGenReg });
+    assert.deepEqual(await verifyTestnetTrust(customGenRoot, { nowSeconds, pinnedKeyId: owner.keyId }), { ok: false, error: { code: 'NETWORK' } }, `${tag}: custom genesis refused under default Sepolia pin`);
+    assert.equal((await verifyTestnetTrust(customGenRoot, { nowSeconds, pinnedKeyId: owner.keyId, genesisHash: customGen })).ok, true, `${tag}: matching genesisHash override accepted`);
   });
 });
 
 // ============================================================================
 // TEST 6: apps/web/scripts/build.mjs (scanBuild + buildWeb guards)
 // ============================================================================
-test('PBT: build.mjs scanBuild profile isolation, cross-profile contamination refusals, and buildWeb fail-closed guards', async () => {
+test('PBT: build.mjs scanBuild profile isolation, single-signal contamination refusals, and buildWeb fail-closed guards', async () => {
   const seed = 0x10560001;
   const rng = mulberry32(seed);
   const tag = `seed=0x${seed.toString(16)} tag=build-scan`;
@@ -972,24 +1145,44 @@ test('PBT: build.mjs scanBuild profile isolation, cross-profile contamination re
     assert.equal(defRes.signedRelease, false, `${tag}: default signedRelease == false`);
     assert.equal(defRes.releaseAcceptance, false, `${tag}: default releaseAcceptance == false`);
 
-    // 2. Clean demo & testnet scans pass when markers are present and fail when missing or leaking into default!
+    // 2. Clean demo & testnet scans + ISOLATED single-signal contamination refusals (zero cross-signal shadowing).
     const demoDir = await mkDir('demo-ok', makeMinimalBuildFiles({
       extraDocModules: [{ path: 'apps/web/src/demo/samples.ts', sha256: randHex(rng, 32) }],
       extraJs: `export const m = '${SYNTHETIC_MARKERS[0]}';\n`,
     }));
     assert.equal((await scanBuild(demoDir, { syntheticDemo: true })).syntheticDemo, true, `${tag}: demo scan passes`);
-    await assert.rejects(() => scanBuild(demoDir), /^Error: SYNTHETIC_DATA_IN_DEFAULT_BUILD$/, `${tag}: demo data rejected in default scan`);
     await assert.rejects(() => scanBuild(defDir, { syntheticDemo: true }), /^Error: SYNTHETIC_DEMO_DATA_MISSING$/, `${tag}: default dir fails demo scan`);
+    const demoMarkerOnly = await mkDir('demo-marker-only', makeMinimalBuildFiles({ extraJs: `export const m = '${SYNTHETIC_MARKERS[0]}';\n` }));
+    await assert.rejects(() => scanBuild(demoMarkerOnly), /^Error: SYNTHETIC_DATA_IN_DEFAULT_BUILD$/, `${tag}: synthetic marker alone rejected in default scan`);
+    const demoModOnly = await mkDir('demo-mod-only', makeMinimalBuildFiles({ extraDocModules: [{ path: 'apps/web/src/demo/samples.ts', sha256: randHex(rng, 32) }] }));
+    await assert.rejects(() => scanBuild(demoModOnly), /^Error: SYNTHETIC_DATA_IN_DEFAULT_BUILD$/, `${tag}: demo graph module alone rejected in default scan`);
 
     const tnDir = await mkDir('testnet-ok', makeMinimalBuildFiles({
       extraDocModules: [{ path: 'apps/web/src/testnet/sepolia-source.ts', sha256: randHex(rng, 32) }],
       extraJs: `export const fmt = '${TESTNET_TRUST_FORMAT_PREFIX}v2';\n`,
     }));
     assert.equal((await scanBuild(tnDir, { testnet: true })).testnet, true, `${tag}: testnet scan passes`);
-    await assert.rejects(() => scanBuild(tnDir), /^Error: TESTNET_DATA_IN_NON_TESTNET_BUILD$/, `${tag}: testnet data rejected in default scan`);
     await assert.rejects(() => scanBuild(defDir, { testnet: true }), /^Error: TESTNET_TRUST_DATA_MISSING$/, `${tag}: default dir fails testnet scan`);
+    const tnPrefixOnly = await mkDir('tn-prefix-only', makeMinimalBuildFiles({ extraJs: `export const fmt = '${TESTNET_TRUST_FORMAT_PREFIX}v2';\n` }));
+    await assert.rejects(() => scanBuild(tnPrefixOnly), /^Error: TESTNET_DATA_IN_NON_TESTNET_BUILD$/, `${tag}: testnet prefix alone rejected in default scan`);
+    const tnModOnly = await mkDir('tn-mod-only', makeMinimalBuildFiles({ extraDocModules: [{ path: 'apps/web/src/testnet/sepolia-source.ts', sha256: randHex(rng, 32) }] }));
+    await assert.rejects(() => scanBuild(tnModOnly), /^Error: TESTNET_DATA_IN_NON_TESTNET_BUILD$/, `${tag}: testnet graph module alone rejected in default scan`);
 
-    // 3. Clean EVM localnet & Solana localnet scans pass and fail closed on policy/release/marker/license drift!
+    // Isolated localnet contamination signals in default build: ws:// alone, LOCALNET_MARKERS alone, policy profile alone, graph module alone!
+    const wsOnly = await mkDir('ws-only', makeMinimalBuildFiles({ extraJs: 'export const relay = "ws://127.0.0.1:7777";\n' }));
+    await assert.rejects(() => scanBuild(wsOnly), /^Error: LOCALNET_DATA_IN_NON_LOCALNET_BUILD$/, `${tag}: bare ws:// string rejected in default scan`);
+    const locMarkerOnly = await mkDir('loc-marker-only', makeMinimalBuildFiles({ extraJs: `export const m = '${LOCALNET_MARKERS[0]}';\n` }));
+    await assert.rejects(() => scanBuild(locMarkerOnly), /^Error: LOCALNET_DATA_IN_NON_LOCALNET_BUILD$/, `${tag}: localnet marker alone rejected in default scan`);
+    const locModOnly = await mkDir('loc-mod-only', makeMinimalBuildFiles({ extraDocModules: [{ path: 'apps/web/src/localnet/LocalnetRoot.tsx', sha256: randHex(rng, 32) }] }));
+    await assert.rejects(() => scanBuild(locModOnly), /^Error: LOCALNET_DATA_IN_NON_LOCALNET_BUILD$/, `${tag}: localnet graph module alone rejected in default scan`);
+    const locPolOnlyFiles = makeMinimalBuildFiles();
+    const parsedDefPol = JSON.parse(locPolOnlyFiles['content-policy.json']);
+    parsedDefPol.manifest.profile = 'localnet';
+    locPolOnlyFiles['content-policy.json'] = JSON.stringify(parsedDefPol);
+    const locPolOnly = await mkDir('loc-pol-only', locPolOnlyFiles);
+    await assert.rejects(() => scanBuild(locPolOnly), /^Error: LOCALNET_DATA_IN_NON_LOCALNET_BUILD$/, `${tag}: localnet content-policy profile alone rejected in default scan`);
+
+    // 3. Clean EVM localnet & Solana localnet scans + complete policy/release/marker/license checks!
     const relayOrigin = 'ws://127.0.0.1:7777';
     const nobleLic = { name: '@noble/hashes', version: '2.4.0', identifier: 'MIT', text: 'Permission is hereby granted.' };
     const locFiles = makeMinimalBuildFiles({
@@ -1004,12 +1197,18 @@ test('PBT: build.mjs scanBuild profile isolation, cross-profile contamination re
     const locDir = await mkDir('localnet-ok', locFiles);
     const locRes = await scanBuild(locDir, { localnet: { relayOrigin } });
     assert.deepEqual(locRes.localnet, { relayOrigin, testFundsOnly: true, connectOrigins: [relayOrigin] }, `${tag}: localnet scan passes`);
-    await assert.rejects(() => scanBuild(locDir), /^Error: LOCALNET_DATA_IN_NON_LOCALNET_BUILD$/, `${tag}: localnet rejected by default scan`);
 
     const locRelEnabled = await mkDir('localnet-rel1', { ...locFiles, 'assets/app.js': `export const cfg = { ReleaseEnabled: 1, fmt: '${LOCALNET_MARKERS[0]}', banner: '${LOCALNET_MARKERS[1]}' };\n` });
     await assert.rejects(() => scanBuild(locRelEnabled, { localnet: { relayOrigin } }), /^Error: LOCALNET_RELEASE_ENABLED$/, `${tag}: localnet ReleaseEnabled=1 refused`);
+    const locNoStated = await mkDir('localnet-nostated', { ...locFiles, 'assets/app.js': `export const cfg = { fmt: '${LOCALNET_MARKERS[0]}', banner: '${LOCALNET_MARKERS[1]}' };\n` });
+    await assert.rejects(() => scanBuild(locNoStated, { localnet: { relayOrigin } }), /^Error: LOCALNET_RELEASE_ENABLED$/, `${tag}: localnet missing ReleaseEnabled statement refused`);
+    const locPolRel1Files = { ...locFiles, 'content-policy.json': JSON.stringify({ ...JSON.parse(locFiles['content-policy.json']), ReleaseEnabled: 1 }) };
+    const locPolRel1 = await mkDir('localnet-pol-rel1', locPolRel1Files);
+    await assert.rejects(() => scanBuild(locPolRel1, { localnet: { relayOrigin } }), /^Error: LOCALNET_RELEASE_ENABLED$/, `${tag}: localnet policy.ReleaseEnabled=1 refused`);
     const locBadPol = await mkDir('localnet-badpol', { ...locFiles, '_headers': '/*\n  Content-Security-Policy: default-src *\n' });
     await assert.rejects(() => scanBuild(locBadPol, { localnet: { relayOrigin } }), /^Error: LOCALNET_POLICY_MISMATCH$/, `${tag}: localnet bad CSP header refused`);
+    const locBadMeta = await mkDir('localnet-badmeta', { ...locFiles, 'index.html': '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src *"><link rel="stylesheet" href="./assets/app.css"></head><body><script type="module" src="./assets/app.js"></script></body></html>\n' });
+    await assert.rejects(() => scanBuild(locBadMeta, { localnet: { relayOrigin } }), /^Error: LOCALNET_POLICY_MISMATCH$/, `${tag}: localnet bad document meta CSP refused`);
     const locNoLic = await mkDir('localnet-nolic', { ...locFiles, 'third-party-licenses.json': validLicensesJson() });
     await assert.rejects(() => scanBuild(locNoLic, { localnet: { relayOrigin } }), /^Error: LICENSE_ATTRIBUTION_MISSING$/, `${tag}: localnet missing @noble license refused`);
 
@@ -1029,54 +1228,77 @@ test('PBT: build.mjs scanBuild profile isolation, cross-profile contamination re
     const solDir = await mkDir('solana-ok', solFiles);
     const solRes = await scanBuild(solDir, { solanaLocalnet: { rpcOrigin } });
     assert.deepEqual(solRes.solanaLocalnet, { rpcOrigin, testFundsOnly: true, connectOrigins: [rpcOrigin] }, `${tag}: solana-localnet scan passes`);
-    await assert.rejects(() => scanBuild(solDir), /^Error: LOCALNET_DATA_IN_NON_LOCALNET_BUILD$/, `${tag}: solana-localnet with @noble rejected by default scan`);
     const solLeakOnly = await mkDir('solana-leak-only', makeMinimalBuildFiles({
       extraDocModules: [{ path: 'apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx', sha256: randHex(rng, 32) }],
     }));
     await assert.rejects(() => scanBuild(solLeakOnly), /^Error: SOLANA_DATA_IN_NON_SOLANA_BUILD$/, `${tag}: solana module without @noble triggers SOLANA_DATA_IN_NON_SOLANA_BUILD`);
     const solRel1 = await mkDir('solana-rel1', { ...solFiles, 'assets/app.js': `export const cfg = { ReleaseEnabled: 1, fmt: '${SOLANA_LOCALNET_MARKERS[0]}', banner: '${SOLANA_LOCALNET_MARKERS[1]}' };\n` });
     await assert.rejects(() => scanBuild(solRel1, { solanaLocalnet: { rpcOrigin } }), /^Error: SOLANA_LOCALNET_RELEASE_ENABLED$/, `${tag}: solana ReleaseEnabled=1 refused`);
+    const solBadPol = await mkDir('solana-badpol', { ...solFiles, '_headers': '/*\n  Content-Security-Policy: default-src *\n' });
+    await assert.rejects(() => scanBuild(solBadPol, { solanaLocalnet: { rpcOrigin } }), /^Error: SOLANA_LOCALNET_POLICY_MISMATCH$/, `${tag}: solana bad CSP header refused`);
+    const solNoLic = await mkDir('solana-nolic', { ...solFiles, 'third-party-licenses.json': validLicensesJson() });
+    await assert.rejects(() => scanBuild(solNoLic, { solanaLocalnet: { rpcOrigin } }), /^Error: LICENSE_ATTRIBUTION_MISSING$/, `${tag}: solana missing @noble license refused`);
 
-    // 4. Structural & profile-exclusivity refusals in scanBuild.
+    // 4. Core scanBuild checks: inspectArtifactFiles, worker count (0 and 2), core licenses, QR artifact check, symlinks, profile exclusivity.
     await assert.rejects(() => scanBuild(defDir, { localnet: { relayOrigin }, syntheticDemo: true }), /^Error: LOCALNET_PROFILE_EXCLUSIVE$/, `${tag}: localnet+demo refused`);
     await assert.rejects(() => scanBuild(defDir, { solanaLocalnet: { rpcOrigin }, testnet: true }), /^Error: LOCALNET_PROFILE_EXCLUSIVE$/, `${tag}: solana+testnet refused`);
     const symDir = await mkDir('sym-dir', makeMinimalBuildFiles());
     await symlink(join(symDir, 'index.html'), join(symDir, 'alias.html'));
     await assert.rejects(() => scanBuild(symDir), /^Error: ARTIFACT_SYMLINK$/, `${tag}: symlink in artifact refused`);
 
+    const badArtDir = await mkDir('bad-artifact', makeMinimalBuildFiles({ extraJs: 'eval("1");\n' }));
+    await assert.rejects(() => scanBuild(badArtDir), /^Error: ARTIFACT_POLICY: assets\/app\.js$/, `${tag}: scanBuild enforces inspectArtifactFiles`);
+
     const noWorker = makeMinimalBuildFiles();
     delete noWorker['assets/vault.worker-abc123.js'];
     const noWorkerDir = await mkDir('no-worker', noWorker);
     await assert.rejects(() => scanBuild(noWorkerDir), /^Error: NATIVE_WORKER_ASSET_MISSING$/, `${tag}: missing worker refused`);
 
+    const twoWorkersDir = await mkDir('two-workers', { ...makeMinimalBuildFiles(), 'assets/vault.worker-def456.js': 'export const w2 = 1;\n' });
+    await assert.rejects(() => scanBuild(twoWorkersDir), /^Error: NATIVE_WORKER_ASSET_MISSING$/, `${tag}: two workers refused`);
+
     const wrongWorker = makeMinimalBuildFiles({ workerName: 'assets/localnet.worker-abc123.js' });
     const wrongWorkerDir = await mkDir('wrong-worker', wrongWorker);
     await assert.rejects(() => scanBuild(wrongWorkerDir), /^Error: WORKER_PROFILE_MISMATCH$/, `${tag}: wrong worker prefix for default profile refused`);
+
+    const missingCoreLicDir = await mkDir('no-react-lic', { ...makeMinimalBuildFiles(), 'third-party-licenses.json': '[]\n' });
+    await assert.rejects(() => scanBuild(missingCoreLicDir), /^Error: LICENSE_ATTRIBUTION_MISSING$/, `${tag}: missing react/react-dom/scheduler MIT licenses refused`);
+
+    const qrMissingDir = await mkDir('qr-missing', makeMinimalBuildFiles({
+      extraDocModules: [{ path: 'apps/web/src/ui/QrPanel.tsx', sha256: randHex(rng, 32) }],
+    }));
+    await assert.rejects(() => scanBuild(qrMissingDir), /^Error: QR_DECODER_GRAPH$/, `${tag}: scanBuild enforces inspectQrArtifact when QrPanel present`);
 
     const nonCanonDisc = await mkDir('noncanon-disc', makeMinimalBuildFiles({
       extraDocModules: [{ path: 'packages/wallet/src/discovery-evil.ts', sha256: randHex(rng, 32) }],
     }));
     await assert.rejects(() => scanBuild(nonCanonDisc), /^Error: NON_CORE_MODULE$/, `${tag}: noncanonical wallet discovery path refused`);
 
-    // 5. buildWeb fail-closed pre-build guards + CLI localnet refusal (zero Vite build executed!).
+    // 5. buildWeb fail-closed pre-build guards + CLI localnet & solana-localnet refusals (zero Vite build executed!).
     await assert.rejects(() => buildWeb({ delivery: 'production' }), /^Error: UNSUPPORTED_BUILD_PROFILE$/, `${tag}: unsupported delivery refused`);
     await assert.rejects(() => buildWeb({ delivery: 'meta', localnet: {} }), /^Error: LOCALNET_PROFILE_ONLY$/, `${tag}: localnet option on meta refused`);
     await assert.rejects(() => buildWeb({ delivery: 'localnet' }), /^Error: LOCALNET_CONFIG_REQUIRED$/, `${tag}: localnet without config refused`);
     await assert.rejects(() => buildWeb({ delivery: 'meta', solanaLocalnet: {} }), /^Error: SOLANA_LOCALNET_PROFILE_ONLY$/, `${tag}: solanaLocalnet option on meta refused`);
     await assert.rejects(() => buildWeb({ delivery: 'solana-localnet' }), /^Error: SOLANA_LOCALNET_CONFIG_REQUIRED$/, `${tag}: solana-localnet without config refused`);
     await assert.rejects(() => buildWeb({ delivery: 'meta', testOnlyLocalProof: { pinnedKeyId: 'a'.repeat(64) } }), /^Error: TESTNET_LOCAL_PROOF_INVALID$/, `${tag}: testOnlyLocalProof outside testnet refused`);
+    await assert.rejects(() => buildWeb({ delivery: 'testnet', trustRoot: base, testOnlyLocalProof: { pinnedKeyId: 'a'.repeat(64) } }), /^Error: TESTNET_LOCAL_PROOF_INVALID$/, `${tag}: testOnlyLocalProof without outDir refused`);
+    await assert.rejects(() => buildWeb({ delivery: 'testnet', outDir: join(base, 'o'), testOnlyLocalProof: { pinnedKeyId: 'a'.repeat(64) } }), /^Error: TESTNET_LOCAL_PROOF_INVALID$/, `${tag}: testOnlyLocalProof without trustRoot refused`);
     await assert.rejects(() => buildWeb({ delivery: 'testnet', outDir: join(base, 'o'), trustRoot: base, testOnlyLocalProof: { pinnedKeyId: 'bad' } }), /^Error: TESTNET_LOCAL_PROOF_INVALID$/, `${tag}: bad testOnlyLocalProof keyId refused`);
 
     const cliLoc = spawnSync(process.execPath, [resolve(ROOT, 'apps/web/scripts/build.mjs'), 'localnet'], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
     assert.equal(cliLoc.status, 1, `${tag}: CLI localnet exits 1`);
     assert.equal(cliLoc.stderr.includes(LOCALNET_CLI_REFUSAL), true, `${tag}: CLI localnet prints exact refusal`);
+
+    const cliSol = spawnSync(process.execPath, [resolve(ROOT, 'apps/web/scripts/build.mjs'), 'solana-localnet'], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
+    assert.notEqual(cliSol.status, 0, `${tag}: CLI solana-localnet exits non-zero`);
+    assert.equal(cliSol.stderr.includes('SOLANA_LOCALNET_CONFIG_REQUIRED'), true, `${tag}: CLI solana-localnet prints refusal`);
   });
 });
 
 // ============================================================================
 // TEST 7: scripts/verify-web-artifact.mjs
 // ============================================================================
-test('PBT: verify-web-artifact parseVerifyArgs, independent evidence identity, mode enforcement, tamper refusal & CLI exit codes', async () => {
+test('PBT: verify-web-artifact parseVerifyArgs, independent evidence identity, mode propagation, tamper refusal & CLI exit codes', async () => {
   const seed = 0x10570001;
   const rng = mulberry32(seed);
   const tag = `seed=0x${seed.toString(16)} tag=verify-web-artifact`;
@@ -1102,7 +1324,7 @@ test('PBT: verify-web-artifact parseVerifyArgs, independent evidence identity, m
     );
   }
 
-  // 2. verifyWebArtifact against synthetic build directories.
+  // 2. verifyWebArtifact against synthetic build directories across default, demo, and testnet modes.
   await withTempDir('pbt-verify-art-', async base => {
     const dist = join(base, 'dist');
     await mkdir(dist, { recursive: true });
@@ -1121,6 +1343,37 @@ test('PBT: verify-web-artifact parseVerifyArgs, independent evidence identity, m
     assert.equal(res.syntheticDemo, false, `${tag}: syntheticDemo false`);
     assert.equal(res.testnet, false, `${tag}: testnet false`);
 
+    // Valid demo & testnet verifications (verifies scanBuild(root, flags) mode propagation!).
+    const demoDist = join(base, 'dist-demo');
+    await mkdir(demoDist, { recursive: true });
+    await writeTree(demoDist, makeMinimalBuildFiles({
+      extraDocModules: [{ path: 'apps/web/src/demo/samples.ts', sha256: randHex(rng, 32) }],
+      extraJs: `export const m = '${SYNTHETIC_MARKERS[0]}';\n`,
+    }));
+    const demoRefBytes = JSON.stringify(await scanBuild(demoDist, { syntheticDemo: true }), null, 2) + '\n';
+    await writeFile(join(demoDist, 'local-build-evidence.json'), demoRefBytes);
+    const demoRefPath = join(base, 'retained-demo.json');
+    await writeFile(demoRefPath, demoRefBytes);
+    const demoRes = await verifyWebArtifact(demoDist, demoRefPath, { mode: 'demo' });
+    assert.equal(demoRes.mode, 'demo', `${tag}: verified mode == demo`);
+    assert.equal(demoRes.syntheticDemo, true, `${tag}: verified demo syntheticDemo true`);
+    assert.equal(demoRes.testnet, false, `${tag}: verified demo testnet false`);
+
+    const tnDist = join(base, 'dist-testnet');
+    await mkdir(tnDist, { recursive: true });
+    await writeTree(tnDist, makeMinimalBuildFiles({
+      extraDocModules: [{ path: 'apps/web/src/testnet/sepolia-source.ts', sha256: randHex(rng, 32) }],
+      extraJs: `export const fmt = '${TESTNET_TRUST_FORMAT_PREFIX}v2';\n`,
+    }));
+    const tnRefBytes = JSON.stringify(await scanBuild(tnDist, { testnet: true }), null, 2) + '\n';
+    await writeFile(join(tnDist, 'local-build-evidence.json'), tnRefBytes);
+    const tnRefPath = join(base, 'retained-testnet.json');
+    await writeFile(tnRefPath, tnRefBytes);
+    const tnRes = await verifyWebArtifact(tnDist, tnRefPath, { mode: 'testnet' });
+    assert.equal(tnRes.mode, 'testnet', `${tag}: verified mode == testnet`);
+    assert.equal(tnRes.syntheticDemo, false, `${tag}: verified testnet syntheticDemo false`);
+    assert.equal(tnRes.testnet, true, `${tag}: verified testnet testnet true`);
+
     // Invalid options / mode.
     for (const badOpt of [null, [], { mode: 'prod' }, { mode: 'toString' }]) {
       await assert.rejects(() => verifyWebArtifact(dist, refPath, badOpt), /^Error: UNSUPPORTED_VERIFY_MODE$/, `${tag}: bad options refused`);
@@ -1133,6 +1386,18 @@ test('PBT: verify-web-artifact parseVerifyArgs, independent evidence identity, m
       `${tag}: reference inside artifact directory refused`,
     );
 
+    // External symlink pointing to a different regular file inside dist -> INDEPENDENT_EVIDENCE_REQUIRED (kills dropping realpath(referenceFile))!
+    const insideOther = join(dist, 'other-copy.json');
+    await writeFile(insideOther, refBytes);
+    const symRef = join(base, 'sym-to-inside.json');
+    await symlink(insideOther, symRef);
+    await assert.rejects(
+      () => verifyWebArtifact(dist, symRef),
+      /^Error: INDEPENDENT_EVIDENCE_REQUIRED$/,
+      `${tag}: external symlink targeting file inside dist refused via realpath`,
+    );
+    await rm(insideOther);
+
     // Hard-linked reference outside build directory (same dev/ino!) -> INDEPENDENT_EVIDENCE_REQUIRED!
     const hardlinkPath = join(base, 'hardlink-evidence.json');
     await link(join(dist, 'local-build-evidence.json'), hardlinkPath);
@@ -1142,6 +1407,15 @@ test('PBT: verify-web-artifact parseVerifyArgs, independent evidence identity, m
       `${tag}: hard-linked reference sharing dev/ino refused`,
     );
 
+    // Non-file referenceFile (directory) -> INVALID_LOCAL_BUILD_EVIDENCE!
+    const refDir = join(base, 'ref-dir');
+    await mkdir(refDir, { recursive: true });
+    await assert.rejects(
+      () => verifyWebArtifact(dist, refDir),
+      /^Error: INVALID_LOCAL_BUILD_EVIDENCE$/,
+      `${tag}: directory passed as referenceFile refused`,
+    );
+
     // Mode mismatch (default reference verified under demo mode) -> BUILD_MODE_MISMATCH!
     await assert.rejects(
       () => verifyWebArtifact(dist, refPath, { mode: 'demo' }),
@@ -1149,12 +1423,14 @@ test('PBT: verify-web-artifact parseVerifyArgs, independent evidence identity, m
       `${tag}: mode mismatch refused`,
     );
 
-    // Malformed reference fields -> INVALID_LOCAL_BUILD_EVIDENCE!
+    // Malformed reference fields (incl. non-boolean syntheticDemo / testnet) -> INVALID_LOCAL_BUILD_EVIDENCE!
     for (const [label, patch] of [
       ['bad-version', { version: 2 }],
       ['release-enabled-1', { ReleaseEnabled: 1 }],
       ['signed-release-true', { signedRelease: true }],
       ['release-acceptance-true', { releaseAcceptance: true }],
+      ['demo-not-bool', { syntheticDemo: 0 }],
+      ['testnet-not-bool', { testnet: 'false' }],
       ['demo-and-testnet', { syntheticDemo: true, testnet: true }],
       ['assets-not-array', { assets: null }],
     ]) {
@@ -1167,7 +1443,18 @@ test('PBT: verify-web-artifact parseVerifyArgs, independent evidence identity, m
       );
     }
 
-    // Tampered asset -> ARTIFACT_INTEGRITY_MISMATCH!
+    // Tampered copied local-build-evidence.json while payload assets stay identical -> ARTIFACT_INTEGRITY_MISMATCH!
+    const tamperInvDist = join(base, 'dist-tamper-inv');
+    await mkdir(tamperInvDist, { recursive: true });
+    await writeTree(tamperInvDist, makeMinimalBuildFiles());
+    await writeFile(join(tamperInvDist, 'local-build-evidence.json'), refBytes + ' ');
+    await assert.rejects(
+      () => verifyWebArtifact(tamperInvDist, refPath),
+      /^Error: ARTIFACT_INTEGRITY_MISMATCH$/,
+      `${tag}: tampered copied inventory sha256 refused`,
+    );
+
+    // Tampered payload asset -> ARTIFACT_INTEGRITY_MISMATCH!
     const tamperDist = join(base, 'dist-tamper');
     await mkdir(tamperDist, { recursive: true });
     await writeTree(tamperDist, makeMinimalBuildFiles({ extraJs: `export const ReleaseEnabled = 0; // ${randHex(rng, 4)}\n` }));
@@ -1211,7 +1498,7 @@ test('PBT: optional-packages obfuscation detection, resolveLocalModule cross-pla
   const rng = mulberry32(seed);
   const tag = `seed=0x${seed.toString(16)} tag=import-boundaries`;
 
-  // 1. OPTIONAL_PACKAGE_NAMES exact 9 D7 packages + seeded obfuscation matrix.
+  // 1. OPTIONAL_PACKAGE_NAMES exact 9 D7 packages + seeded obfuscation matrix (incl. %00 post-decode control & ?raw without trailing slash).
   assert.equal(Object.isFrozen(OPTIONAL_PACKAGE_NAMES), true, `${tag}: OPTIONAL_PACKAGE_NAMES frozen`);
   assert.deepEqual(
     [...OPTIONAL_PACKAGE_NAMES].sort(),
@@ -1227,6 +1514,7 @@ test('PBT: optional-packages obfuscation detection, resolveLocalModule cross-pla
     const upper = pkg.toUpperCase();
     const variants = [
       `packages/${pkg}/index.ts`,
+      `packages/${pkg}?raw`,
       `../../packages/${pkg}/src/a.ts?raw#h`,
       `packages\\${pkg}\\src\\a.ts`,
       `packages%2F${pkg}%2Findex.ts`,
@@ -1234,6 +1522,7 @@ test('PBT: optional-packages obfuscation detection, resolveLocalModule cross-pla
       `foo%ZZ/packages%2F${pkg}%2Findex.ts`,
       `packages/${upper}/index.ts`,
       `packages/\u0000${pkg}\u001f/index.ts`,
+      `packages/%00${pkg}/index.ts`,
       `packages/domain/../${pkg}/index.ts`,
     ];
     for (let v = 0; v < variants.length; v++) {
@@ -1257,12 +1546,14 @@ test('PBT: optional-packages obfuscation detection, resolveLocalModule cross-pla
   assert.equal(resolveLocalModule('/repo', '/repo/packages/domain/src/x.ts', './d.cjs', unixSources).path, '/repo/packages/domain/src/d.cts', `${tag}: .cjs maps to .cts`);
   assert.equal(resolveLocalModule('/repo', '/repo/packages/domain/src/x.ts', './dir', unixSources).path, '/repo/packages/domain/src/dir/index.ts', `${tag}: extensionless dir maps to index.ts`);
   assert.equal(resolveLocalModule('/repo', '/repo/packages/domain/src/x.ts', '../../../../outside.ts', unixSources).escaped, true, `${tag}: .. outside root escaped`);
-  // Windows drive-prefix handling.
+  // Windows drive-prefix handling (exact resolved path assertion!).
   const winSources = new Set(['C:\\repo\\packages\\domain\\src\\a.ts']);
   assert.equal(resolveLocalModule('C:\\repo', 'C:\\repo\\packages\\domain\\src\\x.ts', 'D:\\repo\\a.ts', winSources, { pathSep: '\\' }).escaped, true, `${tag}: cross-drive escaped`);
   assert.equal(resolveLocalModule('C:\\repo', 'C:\\repo\\packages\\domain\\src\\x.ts', 'C:relative.ts', winSources, { pathSep: '\\' }).escaped, true, `${tag}: drive-relative escaped`);
   assert.equal(resolveLocalModule('C:\\repo', 'C:\\repo\\packages\\domain\\src\\x.ts', '/posix-root.ts', winSources, { pathSep: '\\' }).escaped, true, `${tag}: leading slash on drive root escaped`);
-  assert.equal(resolveLocalModule('C:\\repo', 'C:\\repo\\packages\\domain\\src\\x.ts', './a.js', winSources, { pathSep: '\\' }).escaped, undefined, `${tag}: same-drive sibling resolves`);
+  const winSibling = resolveLocalModule('C:\\repo', 'C:\\repo\\packages\\domain\\src\\x.ts', './a.js', winSources, { pathSep: '\\' });
+  assert.equal(winSibling.escaped, undefined, `${tag}: same-drive sibling not escaped`);
+  assert.equal(winSibling.path, 'C:\\repo\\packages\\domain\\src\\a.ts', `${tag}: same-drive sibling resolves exact Windows .ts path`);
 
   // 3. inspectImportBoundaries on isolated temp synthetic repos!
   await withTempDir('pbt-ast-bound-', async base => {
@@ -1315,7 +1606,7 @@ test('PBT: optional-packages obfuscation detection, resolveLocalModule cross-pla
     const symRes = await inspectImportBoundaries(symRepo);
     assert.equal(symRes.findings.some(f => f.code === 'SOURCE_ENUMERATION_FAILED'), true, `${tag}: symlink reports SOURCE_ENUMERATION_FAILED`);
 
-    // 3e. Comprehensive AST violation matrix in a single multi-file synthetic repo!
+    // 3e. Comprehensive AST + CSS violation matrix verified by exact (relativeFile, code, detail) tuples (ZERO mutual shadowing!).
     const optTarget = pick(rng, OPTIONAL_PACKAGE_NAMES);
     const badRepo = await mkRepo('violations', {
       'packages/domain/index.ts': 'export * from "./src/bad.ts";\n',
@@ -1324,6 +1615,8 @@ test('PBT: optional-packages obfuscation detection, resolveLocalModule cross-pla
         'import ext from "some-npm-dep";',
         'import priv from "../../other/src/priv.ts";',
         'import loc from "../../wallet/localnet.ts";',
+        'import solLoc from "../../chain-solana/localnet.ts";',
+        'import pkgPers from "../../personalization/favorites.ts";',
         'import appSrc from "../../../apps/web/src/main.tsx";',
         'import outside from "../../../outside-script.ts";',
         'export const g1 = window;',
@@ -1332,7 +1625,7 @@ test('PBT: optional-packages obfuscation detection, resolveLocalModule cross-pla
         'export const g4 = ethereum;',
         'export const g5 = globalThis.solana;',
         'export const g6 = globalThis["ethereum"];',
-        'export const keep = [fs, ext, priv, loc, appSrc, outside];',
+        'export const keep = [fs, ext, priv, loc, solLoc, pkgPers, appSrc, outside];',
       ].join('\n'),
       'packages/other/src/priv.ts': 'export const p = 1;\n',
       'packages/wallet/localnet.ts': 'export const w = 1;\n',
@@ -1341,6 +1634,8 @@ test('PBT: optional-packages obfuscation detection, resolveLocalModule cross-pla
       [`packages/${optTarget}/index.ts`]: 'export const opt = 1;\n',
       'apps/web/src/localnet/root.ts': 'export const lr = 1;\n',
       'apps/web/src/solana-localnet/root.ts': 'export const sr = 1;\n',
+      'apps/web/src/glob-bad.ts': 'export const glob = import.meta.glob("./*.ts");\n',
+      'apps/web/src/req-bad.ts': 'export const reqs = [require("node:crypto"), require.resolve("node:fs")];\n',
       'apps/web/src/styles.css': [
         '@import "https://example.invalid/a.css";',
         'body { background: url(../../../../outside.png); }',
@@ -1355,36 +1650,63 @@ test('PBT: optional-packages obfuscation detection, resolveLocalModule cross-pla
         'import solStatic from "./solana-localnet/root.ts";',
         'import pkgPriv from "../../../packages/other/src/priv.ts";',
         `import optMod from "../../../packages/${optTarget}/index.ts";`,
+        'import appOutside from "../../../outside-script.ts";',
         'import extUrl from "https://example.invalid/m.js";',
         'import escaped from "../../../../escape.ts";',
         'import queryBad from "./localnet/root.ts?raw";',
+        'import { glob } from "./glob-bad.ts";',
+        'import { reqs } from "./req-bad.ts";',
         'const dyn = x => import(x);',
-        'const glob = import.meta.glob("./*.ts");',
-        'export const all = [path, pFav, locFac, solFac, locStatic, solStatic, pkgPriv, optMod, extUrl, escaped, queryBad, dyn, glob];',
+        'export const all = [path, pFav, locFac, solFac, locStatic, solStatic, pkgPriv, optMod, appOutside, extUrl, escaped, queryBad, glob, reqs, dyn];',
       ].join('\n'),
       'outside-script.ts': 'export const o = 1;\n',
     });
+    const realBadRoot = await realpath(badRepo);
     const badRes = await inspectImportBoundaries(badRepo);
-    const codes = new Set(badRes.findings.map(f => f.code));
-    for (const expectedCode of [
-      'CORE_NODE_IMPORT',
-      'CORE_EXTERNAL_IMPORT',
-      'CORE_BROWSER_GLOBAL',
-      'CORE_PROVIDER_GLOBAL',
-      'CROSS_PACKAGE_PRIVATE_IMPORT',
-      'PACKAGE_IMPORT_LOCALNET_FACADE',
-      'PACKAGE_IMPORT_APP_SOURCE',
-      'PACKAGE_IMPORT_OUTSIDE_BOUNDARY',
-      'PERSONALIZATION_OUTSIDE_VAULT_WORKER',
-      'APP_LOCALNET_FACADE_OUTSIDE_LOCALNET',
-      'APP_LOCALNET_STATIC_IMPORT',
-      'APP_PACKAGE_PRIVATE_IMPORT',
-      'CORE_GRAPH_FORBIDDEN_MODULE',
-      'EXTERNAL_URL_IMPORT',
-      'IMPORT_PATH_ESCAPE',
-      'NON_LITERAL_IMPORT',
-    ]) {
-      assert.equal(codes.has(expectedCode), true, `${tag}: violation matrix detected ${expectedCode}`);
+    const tuples = new Set(
+      badRes.findings.map(f => `${relative(realBadRoot, f.file).split(sep).join('/')}|${f.code}|${f.detail}`),
+    );
+    const expectedTuples = [
+      // packages/domain/src/bad.ts (pure core + cross-package + personalization + localnet/solana facades + all 6 browser/provider globals)
+      'packages/domain/src/bad.ts|CORE_NODE_IMPORT|node:fs',
+      'packages/domain/src/bad.ts|CORE_EXTERNAL_IMPORT|some-npm-dep',
+      'packages/domain/src/bad.ts|CROSS_PACKAGE_PRIVATE_IMPORT|../../other/src/priv.ts',
+      'packages/domain/src/bad.ts|PACKAGE_IMPORT_LOCALNET_FACADE|../../wallet/localnet.ts',
+      'packages/domain/src/bad.ts|PACKAGE_IMPORT_LOCALNET_FACADE|../../chain-solana/localnet.ts',
+      'packages/domain/src/bad.ts|PERSONALIZATION_OUTSIDE_VAULT_WORKER|../../personalization/favorites.ts',
+      'packages/domain/src/bad.ts|PACKAGE_IMPORT_APP_SOURCE|../../../apps/web/src/main.tsx',
+      'packages/domain/src/bad.ts|PACKAGE_IMPORT_OUTSIDE_BOUNDARY|../../../outside-script.ts',
+      'packages/domain/src/bad.ts|CORE_BROWSER_GLOBAL|window',
+      'packages/domain/src/bad.ts|CORE_BROWSER_GLOBAL|globalThis.fetch',
+      'packages/domain/src/bad.ts|CORE_BROWSER_GLOBAL|globalThis[indexedDB]',
+      'packages/domain/src/bad.ts|CORE_PROVIDER_GLOBAL|ethereum',
+      'packages/domain/src/bad.ts|CORE_PROVIDER_GLOBAL|globalThis.solana',
+      'packages/domain/src/bad.ts|CORE_PROVIDER_GLOBAL|globalThis[ethereum]',
+      // apps/web/src/styles.css (verifies scanCssImports independently of TS AST)
+      'apps/web/src/styles.css|EXTERNAL_URL_IMPORT|https://example.invalid/a.css',
+      'apps/web/src/styles.css|IMPORT_PATH_ESCAPE|../../../../outside.png',
+      `apps/web/src/styles.css|CORE_GRAPH_FORBIDDEN_MODULE|packages/${optTarget}/x.png`,
+      // apps/web/src/glob-bad.ts & apps/web/src/req-bad.ts (isolated import.meta.glob and require/require.resolve!)
+      'apps/web/src/glob-bad.ts|NON_LITERAL_IMPORT|cannot resolve statically',
+      'apps/web/src/req-bad.ts|CORE_NODE_IMPORT|node:crypto',
+      'apps/web/src/req-bad.ts|CORE_NODE_IMPORT|node:fs',
+      // apps/web/src/main.tsx (app node builtin, personalization, EVM+Solana facades & static imports, outside boundary, unsafe syntax, entry-graph walk)
+      'apps/web/src/main.tsx|CORE_NODE_IMPORT|node:path',
+      'apps/web/src/main.tsx|PERSONALIZATION_OUTSIDE_VAULT_WORKER|../../../packages/personalization/favorites.ts',
+      'apps/web/src/main.tsx|APP_LOCALNET_FACADE_OUTSIDE_LOCALNET|../../../packages/wallet/localnet.ts',
+      'apps/web/src/main.tsx|APP_LOCALNET_FACADE_OUTSIDE_LOCALNET|../../../packages/chain-solana/localnet.ts',
+      'apps/web/src/main.tsx|APP_LOCALNET_STATIC_IMPORT|./localnet/root.ts',
+      'apps/web/src/main.tsx|APP_LOCALNET_STATIC_IMPORT|./solana-localnet/root.ts',
+      'apps/web/src/main.tsx|APP_PACKAGE_PRIVATE_IMPORT|../../../packages/other/src/priv.ts',
+      `apps/web/src/main.tsx|CORE_GRAPH_FORBIDDEN_MODULE|packages/${optTarget}/index.ts`,
+      'apps/web/src/main.tsx|APP_IMPORT_OUTSIDE_BOUNDARY|../../../outside-script.ts',
+      'apps/web/src/main.tsx|EXTERNAL_URL_IMPORT|https://example.invalid/m.js',
+      'apps/web/src/main.tsx|IMPORT_PATH_ESCAPE|../../../../escape.ts',
+      'apps/web/src/main.tsx|IMPORT_PATH_ESCAPE|./localnet/root.ts?raw',
+      'apps/web/src/main.tsx|NON_LITERAL_IMPORT|cannot resolve statically',
+    ];
+    for (const expectedTuple of expectedTuples) {
+      assert.equal(tuples.has(expectedTuple), true, `${tag}: exact finding tuple detected: ${expectedTuple}`);
     }
   });
 });
