@@ -22,7 +22,7 @@ const CANONICAL_UINT = /^(?:0|[1-9][0-9]{0,19})$/;
 const RAW_LOOPBACK_AUTHORITY = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(?:[1-9][0-9]{0,4}))?$/i;
 
 function validateLoopbackRpcUrl(rpcUrl) {
-  if (typeof rpcUrl !== 'string' || rpcUrl.length === 0 || /[\u0000-\u0020\u007f\\]/.test(rpcUrl)) {
+  if (typeof rpcUrl !== 'string' || rpcUrl.length === 0 || /[\u0000-\u0020\u007f\\?#]/.test(rpcUrl)) {
     throw new Error('reader-check: invalid rpcUrl');
   }
   const schemeIdx = rpcUrl.indexOf('://');

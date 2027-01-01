@@ -16,130 +16,120 @@ export function resolveTool(name, searchPath = process.env.PATH ?? '') {
   if (typeof searchPath !== 'string' || searchPath.includes('\x00')) throw new Error('TOOL_PATH_INVALID');
   for (const directory of searchPath.split(delimiter)) {
     if (!directory || !isAbsolute(directory)) continue;
-    const realDir = resolveSafeDirectory(directory);
+    const realDir = resolveSafePath(directory, 'dir');
     if (realDir === null) continue;
-    const candidate = resolveSafeExecutable(join(realDir, name));
+    const candidate = resolveSafePath(join(realDir, name), 'exec');
     if (candidate !== null) return candidate;
   }
   throw new Error(`TOOL_NOT_FOUND: ${name}`);
 }
 
 /**
- * Resolves a PATH directory hop-by-hop (bounded to MAX_SYMLINK_HOPS), ensuring every intermediate symlink's
- * parent directory and the final directory are safe (not world-writable, no non-sticky world-writable ancestor).
+ * Resolves an absolute path component-by-component from root (bounded to MAX_SYMLINK_HOPS total symlink
+ * expansions), enforcing at every step:
+ * - No traversed directory may be world-writable without the sticky bit.
+ * - No symlink may reside directly in any world-writable directory (sticky or not).
+ * - The final target must be a non-world-writable directory (`kind === 'dir'`) or a non-world-writable
+ *   executable regular file inside a non-world-writable parent directory (`kind === 'exec'`).
  */
-function resolveSafeDirectory(dirPath) {
-  let current = resolve(dirPath);
-  for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop++) {
-    if (hasNonStickyWorldWritableAncestor(current)) return null;
-    let info;
+function resolveSafePath(absPath, kind) {
+  let queue = splitPathComponents(resolve(absPath));
+  if (queue === null) return null;
+  let current = queue.root;
+  let remaining = queue.parts;
+  let hops = 0;
+
+  try {
+    const rootInfo = lstatSync(current);
+    if (!rootInfo.isDirectory() || isNonStickyWorldWritable(rootInfo.mode)) return null;
+  } catch {
+    return null;
+  }
+
+  while (remaining.length > 0) {
+    const part = remaining.shift();
+    let parentInfo;
     try {
-      info = lstatSync(current);
+      parentInfo = lstatSync(current);
     } catch {
       return null;
     }
+    if (!parentInfo.isDirectory() || isNonStickyWorldWritable(parentInfo.mode)) return null;
+
+    const next = join(current, part);
+    let info;
+    try {
+      info = lstatSync(next);
+    } catch {
+      return null;
+    }
+
     if (info.isSymbolicLink()) {
-      if (hop === MAX_SYMLINK_HOPS) return null;
-      const parent = dirname(current);
-      if (unsafeDirectory(parent)) return null;
-      let target;
+      if ((parentInfo.mode & 0o002) !== 0) return null;
+      if (++hops > MAX_SYMLINK_HOPS) return null;
+      let linkTarget;
       try {
-        target = readlinkSync(current);
+        linkTarget = readlinkSync(next);
       } catch {
         return null;
       }
-      current = resolve(parent, target);
+      const targetAbs = isAbsolute(linkTarget) ? resolve(linkTarget) : resolve(current, linkTarget);
+      const nextQueue = splitPathComponents(targetAbs);
+      if (nextQueue === null) return null;
+      current = nextQueue.root;
+      remaining = [...nextQueue.parts, ...remaining];
       continue;
     }
-    if (!info.isDirectory() || (info.mode & 0o002) !== 0) return null;
+
+    if (remaining.length > 0) {
+      if (!info.isDirectory() || isNonStickyWorldWritable(info.mode)) return null;
+      current = next;
+      continue;
+    }
+
+    // Final component reached (canonical, all preceding symlinks already expanded).
+    if (kind === 'dir') {
+      if (!info.isDirectory() || (info.mode & 0o002) !== 0) return null;
+      return next;
+    }
+    if ((parentInfo.mode & 0o002) !== 0) return null;
+    if (!info.isFile() || (info.mode & 0o002) !== 0) return null;
     try {
-      const realDir = realpathSync(current);
-      if (unsafeDirectory(realDir)) return null;
-      return realDir;
+      accessSync(next, constants.X_OK);
+      return next;
     } catch {
       return null;
     }
   }
-  return null;
+
+  // Empty parts means root directory itself.
+  if (kind !== 'dir') return null;
+  try {
+    const info = lstatSync(current);
+    return info.isDirectory() && (info.mode & 0o002) === 0 ? current : null;
+  } catch {
+    return null;
+  }
 }
 
-/** True when any strict ancestor above `absPath` is world-writable without the sticky bit. */
-function hasNonStickyWorldWritableAncestor(absPath) {
-  let cursor = dirname(resolve(absPath));
+function isNonStickyWorldWritable(mode) {
+  return (mode & 0o002) !== 0 && (mode & 0o1000) === 0;
+}
+
+function splitPathComponents(absPath) {
+  if (!isAbsolute(absPath)) return null;
+  const parts = [];
+  let cursor = absPath;
   for (;;) {
-    try {
-      const info = statSync(cursor);
-      if (!info.isDirectory()) return true;
-      if ((info.mode & 0o002) !== 0 && (info.mode & 0o1000) === 0) return true;
-    } catch {
-      return true;
-    }
     const parent = dirname(cursor);
-    if (parent === cursor) return false;
+    if (parent === cursor) {
+      parts.reverse();
+      return { root: cursor, parts };
+    }
+    const seg = cursor.slice(parent.endsWith(sep) ? parent.length : parent.length + 1);
+    if (seg.length > 0) parts.push(seg);
     cursor = parent;
   }
-}
-
-/** True when `dirPath` is missing, not a directory, world-writable, or under a non-sticky world-writable ancestor. */
-function unsafeDirectory(dirPath) {
-  try {
-    const info = statSync(dirPath);
-    if (!info.isDirectory()) return true;
-    if ((info.mode & 0o002) !== 0) return true;
-    if (hasNonStickyWorldWritableAncestor(dirPath)) return true;
-    const realDir = realpathSync(dirPath);
-    if (realDir !== dirPath) {
-      const realInfo = statSync(realDir);
-      if (!realInfo.isDirectory() || (realInfo.mode & 0o002) !== 0) return true;
-      if (hasNonStickyWorldWritableAncestor(realDir)) return true;
-    }
-    return false;
-  } catch {
-    return true;
-  }
-}
-
-/**
- * Resolves `candidate` hop-by-hop (bounded to MAX_SYMLINK_HOPS), ensuring every intermediate symlink's
- * parent directory is safe (not world-writable, no non-sticky world-writable ancestor) and the final target
- * is a non-world-writable executable regular file in a safe directory.
- */
-function resolveSafeExecutable(candidate) {
-  let current = resolve(candidate);
-  for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop++) {
-    const parent = dirname(current);
-    if (unsafeDirectory(parent)) return null;
-    let info;
-    try {
-      info = lstatSync(current);
-    } catch {
-      return null;
-    }
-    if (info.isSymbolicLink()) {
-      if (hop === MAX_SYMLINK_HOPS) return null;
-      let target;
-      try {
-        target = readlinkSync(current);
-      } catch {
-        return null;
-      }
-      current = resolve(parent, target);
-      continue;
-    }
-    if (!info.isFile() || (info.mode & 0o002) !== 0) return null;
-    let realCandidate;
-    try {
-      realCandidate = realpathSync(current);
-      const realInfo = statSync(realCandidate);
-      if (!realInfo.isFile() || (realInfo.mode & 0o002) !== 0) return null;
-      if (unsafeDirectory(dirname(realCandidate))) return null;
-      accessSync(realCandidate, constants.X_OK);
-      return realCandidate;
-    } catch {
-      return null;
-    }
-  }
-  return null;
 }
 
 /**

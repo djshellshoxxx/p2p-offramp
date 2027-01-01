@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 import * as d from './driver.mjs';
 import { confinedPath, resolveTool } from './tool-path.mjs';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
+const HERE = realpathSync(dirname(fileURLToPath(import.meta.url)));
 const SOLANA_DIR = resolve(HERE, '..');
 const DEFAULT_SO = join(SOLANA_DIR, 'target/deploy/basic_escrow.so');
 // Overrides must stay inside this checkout or the OS temp directory; the default is the built program.

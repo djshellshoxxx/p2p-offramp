@@ -372,7 +372,7 @@ export class RpcError extends Error {
 }
 
 function validateLoopbackRpcUrl(url) {
-  if (typeof url !== 'string' || url.length === 0 || /[\u0000-\u0020\u007f\\]/.test(url)) {
+  if (typeof url !== 'string' || url.length === 0 || /[\u0000-\u0020\u007f\\?#]/.test(url)) {
     throw new Error('rpc: invalid URL');
   }
   const schemeIdx = url.indexOf('://');

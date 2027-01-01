@@ -104,12 +104,25 @@ test('tool-path: confines paths, rejects dangling symlinks, intermediate world-w
     symlinkSync(wwHop, join(safeBin, 'hop-tool'));
     assert.throws(() => resolveTool('hop-tool', safeBin), /TOOL_NOT_FOUND/);
 
-    // 6) M1: symlinked PATH directory hopping through a world-writable directory MUST be rejected.
+    // 6) M1/L1: symlinked PATH directory AND prefix symlink inside a safe PATH dir hopping through a world-writable directory MUST be rejected.
     const wwDirHop = join(wwDir, 'hop-bin');
     symlinkSync(safeTargetDir, wwDirHop);
     const safeLinkBin = join(base, 'safe-link-bin');
     symlinkSync(wwDirHop, safeLinkBin);
     assert.throws(() => resolveTool('real-tool', safeLinkBin), /TOOL_NOT_FOUND/);
+
+    const safePrefixRoot = join(base, 'safe-prefix-root');
+    const safeTargetNested = join(safeTargetDir, 'bin');
+    mkdirSync(safePrefixRoot, { mode: 0o700 });
+    mkdirSync(safeTargetNested, { mode: 0o700 });
+    const nestedRealTool = join(safeTargetNested, 'prefix-tool');
+    writeFileSync(nestedRealTool, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    chmodSync(nestedRealTool, 0o755);
+    const prefixLink = join(safePrefixRoot, 'sub');
+    symlinkSync(wwDirHop, prefixLink);
+    assert.throws(() => resolveTool('prefix-tool', join(prefixLink, 'bin')), /TOOL_NOT_FOUND/);
+    symlinkSync(join(prefixLink, 'bin', 'prefix-tool'), join(safeBin, 'via-prefix-tool'));
+    assert.throws(() => resolveTool('via-prefix-tool', safeBin), /TOOL_NOT_FOUND/);
 
     // 7) M1: non-sticky world-writable ancestor MUST be rejected even when leaf dir is 0o755.
     const wwParent = join(base, 'ww-parent');
@@ -316,7 +329,9 @@ test('driver: Rpc enforces strict loopback authority, private url, redirect:erro
     'http://@127.0.0.1:8899',
     'http://2130706433:8899',
     'http://127.0.0.1:8899?foo=bar',
+    'http://127.0.0.1:8899?',
     'http://127.0.0.1:8899#frag',
+    'http://127.0.0.1:8899#',
     'http://127.0.0.1:8899\\evil',
     'http://127.0.0.1:0',
   ]) {
@@ -330,11 +345,20 @@ test('driver: Rpc enforces strict loopback authority, private url, redirect:erro
   assert.throws(() => { ipv6Rpc.url = 'http://evil.example/'; }, TypeError);
 
   let mode = 'mismatch-id';
+  let redirectHits = 0;
+  let lastRequestId = 0;
   const srv = createServer((req, res) => {
+    if (req.url === '/redirected') {
+      redirectHits++;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: lastRequestId, result: 'followed-redirect' }));
+      return;
+    }
     let raw = '';
     req.on('data', chunk => { raw += chunk; });
     req.on('end', () => {
       const body = JSON.parse(raw);
+      lastRequestId = body.id;
       if (mode === 'redirect') {
         res.statusCode = 302;
         res.setHeader('location', `http://127.0.0.1:${srv.address().port}/redirected`);
@@ -403,6 +427,7 @@ test('driver: Rpc enforces strict loopback authority, private url, redirect:erro
     await assert.rejects(() => rpc.call('getHealth'), /id|jsonrpc/i);
     mode = 'redirect';
     await assert.rejects(() => rpc.call('getHealth'));
+    assert.equal(redirectHits, 0, 'redirect: error must block following 302 to /redirected');
     mode = 'http-500';
     await assert.rejects(() => rpc.call('getHealth'), /HTTP 500/);
     mode = 'huge-content-length';
@@ -505,7 +530,9 @@ test('reader-check: enforces D5 mint/tokenProgram refusals (H1), strict loopback
     'https://api.devnet.solana.com',
     'http://2130706433:18899',
     'http://127.0.0.1:18899?q=1',
+    'http://127.0.0.1:18899?',
     'http://127.0.0.1:18899#frag',
+    'http://127.0.0.1:18899#',
     'http://127.0.0.1@evil:18899',
   ]) {
     await assert.rejects(() => createReaderCheck({ ...baseOpts, rpcUrl: badUrl }), /loopback|rpcUrl/i);
