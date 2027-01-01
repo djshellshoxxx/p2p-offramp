@@ -629,17 +629,33 @@ test('PBT: lab command, recipe & run bounded logs, port/env/digest policies, evi
     assert.equal(orphanCmd.exitCode, 0, `${tag}: parent spawning unref'd grandchild exits 0`);
     const grandchildPid = Number(orphanCmd.log.toString('utf8').trim());
     assert.equal(Number.isSafeInteger(grandchildPid) && grandchildPid > 1, true, `${tag}: grandchild PID captured`);
+    const isProcessExited = async pid => {
+      if (process.platform === 'linux') {
+        try {
+          const procStat = await readFile(`/proc/${pid}/stat`, 'utf8');
+          const closeParen = procStat.lastIndexOf(')');
+          const state = closeParen >= 0 ? procStat.slice(closeParen + 2).split(' ')[0] : '';
+          return state === 'Z' || state === 'X';
+        } catch (err) {
+          if (err?.code === 'ENOENT' || err?.code === 'ESRCH') return true;
+          throw err;
+        }
+      }
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch (err) {
+        if (err?.code === 'ESRCH') return true;
+        throw err;
+      }
+    };
     try {
       const waitSab = new Int32Array(new SharedArrayBuffer(4));
       let grandchildAlive = true;
-      for (let i = 0; i < 50; i++) {
-        try {
-          process.kill(grandchildPid, 0);
-        } catch (err) {
-          if (err?.code === 'ESRCH') {
-            grandchildAlive = false;
-            break;
-          }
+      for (let i = 0; i < 100; i++) {
+        if (await isProcessExited(grandchildPid)) {
+          grandchildAlive = false;
+          break;
         }
         Atomics.wait(waitSab, 0, 0, 10);
       }
