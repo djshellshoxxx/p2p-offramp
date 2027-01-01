@@ -75,6 +75,7 @@ import {
   termsOf,
 } from '../../../contracts/solana/localnet/reader-check.mjs';
 import { createSolanaEscrowClient } from '../../../packages/chain-solana/src/compose.ts';
+import { SOLANA_VAULT_JOURNAL_FORMAT_V2, solanaJournalRecordId } from '../../../packages/chain-solana/src/vaultjournal.ts';
 import { encodeSolanaTerms } from '../../../packages/domain/index.ts';
 import {
   CHAIN_TIME,
@@ -84,9 +85,11 @@ import {
   PROGRAM as SUPPORT_PROGRAM,
   SPL_PROGRAM,
   bindingOf,
+  escrowPda,
   makeRegistry,
   makeTerms,
   makeWorld,
+  vaultPda,
 } from '../../../packages/chain-solana/test/support.mjs';
 import {
   BUYER as SOL_BUYER,
@@ -101,6 +104,7 @@ import { assertLocalnetSendMarked } from '../../../scripts/lib/localnet-send-evi
 import {
   acknowledgeAndConnect,
   acknowledgeSolanaRisk,
+  acknowledgeSolanaRiskInBrowser,
   assertSolanaRiskRecord,
 } from '../../../scripts/lib/solana-localnet-manual-risk.mjs';
 import {
@@ -179,6 +183,7 @@ function gitRun(cwd, args) {
     env: FIXED_GIT_ENV,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 30_000,
   }).trim();
 }
 
@@ -273,10 +278,15 @@ test('PBT: sepolia/deploy.mjs attempt-guard persistence, broadcast uncertainty, 
     assert.equal(guardObservedBeforeForge.tx, null, `${tag}: pre-broadcast attempt guard tx is null`);
     assert.equal(guardObservedBeforeForge.address, null, `${tag}: pre-broadcast attempt guard address is null`);
     assert.equal(guardObservedBeforeForge.deploymentId, 'escrow-sepolia-v9', `${tag}: attempt guard names deploymentId`);
+    assert.match(guardObservedBeforeForge.at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/, `${tag}: attempt guard records ISO-8601 at timestamp`);
     assert.equal(forgeInvocation.env.FOUNDRY_OFFLINE, 'true', `${tag}: runForge runs with FOUNDRY_OFFLINE=true`);
     assert.equal(forgeInvocation.env.FOUNDRY_BROADCAST, okBroadcastDir, `${tag}: runForge receives isolated FOUNDRY_BROADCAST dir`);
     assert.equal(forgeInvocation.env.SEPOLIA_DEPLOYER_PRIVATE_KEY, '0x' + privKeyHex, `${tag}: runForge receives 0x-normalized deployer key`);
-    assert.equal(forgeInvocation.args.includes('--broadcast') && forgeInvocation.args.includes('--slow'), true, `${tag}: runForge uses --broadcast --slow`);
+    assert.deepEqual(
+      forgeInvocation.args,
+      ['script', 'script/DeployBasicEscrow.s.sol:DeployBasicEscrow', '--rpc-url', 'sepolia', '--broadcast', '--slow'],
+      `${tag}: runForge receives exact Forge script, sepolia rpc alias, --broadcast, and --slow arguments`,
+    );
     assert.equal(created.hash, txHash, `${tag}: broadcastPreparedDeployment returns matching BasicEscrow CREATE tx`);
 
     // Second broadcastPreparedDeployment against same outDir (existing attempt guard) MUST refuse BEFORE invoking runForge!
@@ -295,6 +305,28 @@ test('PBT: sepolia/deploy.mjs attempt-guard persistence, broadcast uncertainty, 
       `${tag}: existing attempt guard fails closed with UNRECORDED_DEPLOYMENT_PENDING`,
     );
     assert.equal(secondForgeCalls, 0, `${tag}: EEXIST attempt guard prevents second Forge invocation`);
+
+    // Non-EEXIST filesystem error (0o555 read-only outDir -> EACCES) MUST rethrow raw FS error, NOT UNRECORDED_DEPLOYMENT_PENDING!
+    const readonlyOutDir = join(base, 'readonly-out');
+    await mkdir(readonlyOutDir, { recursive: true, mode: 0o555 });
+    await chmod(readonlyOutDir, 0o555);
+    try {
+      await assert.rejects(
+        () => broadcastPreparedDeployment({
+          env: { SEPOLIA_DEPLOYER_PRIVATE_KEY: privKeyHex, PATH: '/usr/bin', HOME: base },
+          rpc: async () => '0x6',
+          from: deployer,
+          outDir: readonlyOutDir,
+          broadcastDir: join(base, 'readonly-bc'),
+          deploymentId: 'escrow-sepolia-v9',
+          runForge: async () => { throw new Error('must not run'); },
+        }),
+        err => !(err instanceof DeployError) && err?.code === 'EACCES',
+        `${tag}: non-EEXIST open failure rethrows raw EACCES rather than UNRECORDED_DEPLOYMENT_PENDING`,
+      );
+    } finally {
+      await chmod(readonlyOutDir, 0o755);
+    }
 
     // Omitting deploymentId omits deploymentId field from attempt guard!
     const unnamedOutDir = join(base, 'unnamed-out');
@@ -315,6 +347,7 @@ test('PBT: sepolia/deploy.mjs attempt-guard persistence, broadcast uncertainty, 
     // Exhaustive BROADCAST_UNCERTAIN matrix (all preserve durable attempt guard on disk!):
     for (const [label, txs, shouldThrowForge] of [
       ['forge-throws-no-artifact', null, true],
+      ['non-array-transactions', 'not-an-array', false],
       ['zero-matching-create', [{ transactionType: 'CALL', contractName: 'BasicEscrow', hash: txHash, transaction: { from: deployer, nonce: '0x5' } }], false],
       ['wrong-contract-name', [{ transactionType: 'CREATE', contractName: 'OtherContract', hash: txHash, transaction: { from: deployer, nonce: '0x5' } }], false],
       ['two-creates', [
@@ -357,6 +390,7 @@ test('PBT: sepolia/deploy.mjs attempt-guard persistence, broadcast uncertainty, 
       balanceWei: 10n ** 15n,
       nonceCalls: 0,
       lastBalanceAddr: null,
+      lastBalanceBlockTag: null,
     };
     const regFixture = registryFixture();
     const regObj = JSON.parse(Buffer.from(regFixture.registryBytes).toString('utf8'));
@@ -369,16 +403,29 @@ test('PBT: sepolia/deploy.mjs attempt-guard persistence, broadcast uncertainty, 
     gitRun(dirtyRoot, ['init', '-b', 'main']);
     await writeTree(dirtyRoot, {
       'contracts/evm/src/BasicEscrow.sol': '// base\n',
-      'docs/deployments/sepolia/escrow-sepolia-signed.json': JSON.stringify({
-        format: 'p2p-offramp/sepolia-deployment/v1',
-        deploymentId: 'escrow-sepolia-signed',
-        contractAddress: contractAddr,
-        releaseSigner: { keyId: 'k1', signature: 'sig' },
+      'registry/testnet/sepolia.signed-deployments.json': JSON.stringify({
+        format: 'p2p-offramp/testnet-signed-deployments/v1',
+        channel: 'sepolia-testnet',
+        lastSequence: 1,
+        lastManifestSha256: randHex(rng, 32),
+        abiSha256: randHex(rng, 32),
+        deployments: [
+          {
+            networkId: 'sepolia',
+            id: 'escrow-sepolia-signed',
+            address: contractAddr,
+            runtimeKeccak: randHex(rng, 32),
+            artifactSha256: randHex(rng, 32),
+            firstSequence: 1,
+          },
+        ],
+        keyId: randHex(rng, 32),
+        signature: 'A'.repeat(86),
       }),
     });
     gitRun(dirtyRoot, ['add', '-A']);
     gitRun(dirtyRoot, ['commit', '-m', 'init']);
-    // Make working tree dirty under contracts/evm so checkCleanSource fails with SOURCE_DIRTY!
+    // Make working tree dirty under contracts/evm so checkCleanSource fails with DIRTY_SOURCE!
     await writeFile(join(dirtyRoot, 'contracts/evm/src/BasicEscrow.sol'), '// modified\n');
 
     await withLoopbackServer((req, res) => {
@@ -391,6 +438,7 @@ test('PBT: sepolia/deploy.mjs attempt-guard persistence, broadcast uncertainty, 
         else if (body.method === 'eth_getBlockByNumber') result = { number: '0x0', hash: rpcState.genesisHash };
         else if (body.method === 'eth_getBalance') {
           rpcState.lastBalanceAddr = body.params[0];
+          rpcState.lastBalanceBlockTag = body.params[1];
           result = '0x' + rpcState.balanceWei.toString(16);
         } else if (body.method === 'eth_getTransactionCount') {
           rpcState.nonceCalls++;
@@ -412,7 +460,18 @@ test('PBT: sepolia/deploy.mjs attempt-guard persistence, broadcast uncertainty, 
       // (a) Invalid public endpoint
       await assert.rejects(() => deploy({ ...baseOpts(), publicEndpoint: 'http://insecure.invalid/' }), err => err.code === 'PUBLIC_ENDPOINT_INVALID', `${tag}: http publicEndpoint refused`);
 
-      // (b) Public endpoint leaks credential/key-like label from SEPOLIA_CROSSCHECK_RPC_URL -> PUBLIC_ENDPOINT_IS_PRIVATE_RPC!
+      // (b1) Public endpoint leaks credential/key-like label from SEPOLIA_RPC_URL (with no crosscheck URL) -> PUBLIC_ENDPOINT_IS_PRIVATE_RPC!
+      await assert.rejects(
+        () => deploy({
+          ...baseOpts(),
+          publicEndpoint: 'https://sepoliaprivateprimary1234.example/',
+          env: { SEPOLIA_RPC_URL: 'https://sepoliaprivateprimary1234.example/v2/key', SEPOLIA_DEPLOYER_PRIVATE_KEY: privKeyHex, PATH: '/usr/bin', HOME: base },
+        }),
+        err => err instanceof DeployError && err.code === 'PUBLIC_ENDPOINT_IS_PRIVATE_RPC',
+        `${tag}: publicEndpoint leaking SEPOLIA_RPC_URL host label refused with PUBLIC_ENDPOINT_IS_PRIVATE_RPC`,
+      );
+
+      // (b2) Public endpoint leaks credential/key-like label from SEPOLIA_CROSSCHECK_RPC_URL -> PUBLIC_ENDPOINT_IS_PRIVATE_RPC!
       await assert.rejects(
         () => deploy({
           ...baseOpts(),
@@ -420,7 +479,7 @@ test('PBT: sepolia/deploy.mjs attempt-guard persistence, broadcast uncertainty, 
           env: { ...baseOpts().env, SEPOLIA_CROSSCHECK_RPC_URL: 'https://sepoliaprivatekeyhost1234.example/v2/key' },
         }),
         err => err instanceof DeployError && err.code === 'PUBLIC_ENDPOINT_IS_PRIVATE_RPC',
-        `${tag}: publicEndpoint leaking private RPC host label refused with PUBLIC_ENDPOINT_IS_PRIVATE_RPC`,
+        `${tag}: publicEndpoint leaking private crosscheck RPC host label refused with PUBLIC_ENDPOINT_IS_PRIVATE_RPC`,
       );
 
       // (c) Invalid deploymentId
@@ -443,11 +502,18 @@ test('PBT: sepolia/deploy.mjs attempt-guard persistence, broadcast uncertainty, 
         `${tag}: existing pending-deploy.json blocks deploy and preserves all pending metadata`,
       );
 
-      // (e) Rebound deploymentId in registryPath -> DEPLOYMENT_ID_REBOUND
+      // (e1) Rebound deploymentId in registryPath -> DEPLOYMENT_ID_REBOUND
       await assert.rejects(
         () => deploy({ ...baseOpts(), deploymentId: 'escrow-sepolia-already-listed' }),
         err => err instanceof DeployError && err.code === 'DEPLOYMENT_ID_REBOUND',
         `${tag}: deploymentId already in registry refused with DEPLOYMENT_ID_REBOUND`,
+      );
+
+      // (e2) Rebound deploymentId in signed deployment ledger (registry/testnet/sepolia.signed-deployments.json) -> DEPLOYMENT_ID_REBOUND
+      await assert.rejects(
+        () => deploy({ ...baseOpts(), deploymentId: 'escrow-sepolia-signed' }),
+        err => err instanceof DeployError && err.code === 'DEPLOYMENT_ID_REBOUND',
+        `${tag}: deploymentId already in signed-deployments ledger refused with DEPLOYMENT_ID_REBOUND`,
       );
 
       // (f) Wrong chainId -> WRONG_CHAIN
@@ -459,12 +525,22 @@ test('PBT: sepolia/deploy.mjs attempt-guard persistence, broadcast uncertainty, 
       );
       rpcState.chainIdHex = '0xaa36a7';
 
-      // (g) Wrong genesisHash -> WRONG_GENESIS
+      // (g1) Wrong genesisHash -> WRONG_GENESIS
       rpcState.genesisHash = '0x' + '00'.repeat(32);
       await assert.rejects(
         () => deploy(baseOpts()),
         err => err instanceof DeployError && err.code === 'WRONG_GENESIS',
         `${tag}: wrong genesisHash refused with WRONG_GENESIS`,
+      );
+
+      // (g2) Custom expectGenesis matching custom RPC genesis passes genesis guard and reaches balance guard!
+      const customGenesis = '0x' + randHex(rng, 32);
+      rpcState.genesisHash = customGenesis;
+      rpcState.balanceWei = 0n;
+      await assert.rejects(
+        () => deploy({ ...baseOpts(), expectGenesis: customGenesis }),
+        err => err instanceof DeployError && err.code === 'DEPLOYER_UNFUNDED',
+        `${tag}: custom expectGenesis matches custom RPC genesis and advances to balance check`,
       );
       rpcState.genesisHash = SEPOLIA.genesisHash;
 
@@ -477,14 +553,17 @@ test('PBT: sepolia/deploy.mjs attempt-guard persistence, broadcast uncertainty, 
         );
       }
 
-      // (i) Unfunded deployer (minBalanceWei - 1n) -> DEPLOYER_UNFUNDED (and queries exact derived address!)
+      // (i) Unfunded deployer with 0x-prefixed UPPERCASE hex key -> DEPLOYER_UNFUNDED, exact address & 'latest' block tag!
       rpcState.balanceWei = 10n ** 15n - 1n;
+      rpcState.lastBalanceAddr = null;
+      rpcState.lastBalanceBlockTag = null;
       await assert.rejects(
-        () => deploy(baseOpts()),
+        () => deploy({ ...baseOpts(), env: { ...baseOpts().env, SEPOLIA_DEPLOYER_PRIVATE_KEY: '0x' + privKeyHex.toUpperCase() } }),
         err => err instanceof DeployError && err.code === 'DEPLOYER_UNFUNDED',
-        `${tag}: balance below minBalanceWei refused with DEPLOYER_UNFUNDED`,
+        `${tag}: 0x-prefixed uppercase private key accepted and unfunded balance refused with DEPLOYER_UNFUNDED`,
       );
       assert.equal(rpcState.lastBalanceAddr, deployer, `${tag}: deploy derives exact secp256k1 deployer address before balance check`);
+      assert.equal(rpcState.lastBalanceBlockTag, 'latest', `${tag}: deploy queries eth_getBalance at latest block tag`);
 
       // (j) Exact minBalanceWei passes balance check and reaches checkCleanSource -> DIRTY_SOURCE!
       rpcState.balanceWei = 10n ** 15n;
@@ -498,12 +577,19 @@ test('PBT: sepolia/deploy.mjs attempt-guard persistence, broadcast uncertainty, 
 
     // 4. CLI isMain tests (spawnSync with register-tsx)!
     const cliDeploy = resolve(ROOT, 'scripts/sepolia/deploy.mjs');
+    const cleanCliEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: base };
     for (const [label, args, expectedCode] of [
       ['repeated-option', ['--public-endpoint', validPubEndpoint, '--deployment-id', 'escrow-sepolia-v1', '--deployment-id', 'escrow-sepolia-v2'], 'OPTION_REPEATED'],
       ['bad-endpoint', ['--public-endpoint', 'http://insecure.invalid/'], 'PUBLIC_ENDPOINT_INVALID'],
       ['bad-deployment-id', ['--public-endpoint', validPubEndpoint, '--deployment-id', 'INVALID!'], 'DEPLOYMENT_ID_INVALID'],
+      ['default-deployment-id-reaches-rpc', ['--public-endpoint', validPubEndpoint], 'RPC_URL_MISSING'],
     ]) {
-      const r = spawnSync(process.execPath, ['--import', TSX_IMPORT, cliDeploy, ...args], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
+      const r = spawnSync(process.execPath, ['--import', TSX_IMPORT, cliDeploy, ...args], {
+        cwd: ROOT,
+        env: cleanCliEnv,
+        encoding: 'utf8',
+        timeout: 30_000,
+      });
       assert.equal(r.status, 1, `${tag} cli=${label}: exits 1`);
       const errJson = JSON.parse(r.stderr);
       assert.equal(errJson.ok, false, `${tag} cli=${label}: stderr JSON ok=false`);
@@ -533,10 +619,29 @@ test('PBT: recovery/build-evm.mjs rollback floor, KEY_UNPINNED fail-closed, Vite
     assert.equal(await readAcceptedEvmRecoveryRelease(accRoot), null, `${tag}: missing sepolia.accepted.json returns null`);
 
     const validSha = randHex(rng, 32);
-    await writeFile(accFile, JSON.stringify({ sequence: 7, manifestSha256: validSha }));
+    // sequence=1 lower bound and exact 8192-byte upper bound MUST both pass!
+    await writeFile(accFile, JSON.stringify({ sequence: 1, manifestSha256: validSha }));
+    const accMin = await readAcceptedEvmRecoveryRelease(accRoot);
+    assert.deepEqual(accMin, { sequence: 1, manifestSha256: validSha }, `${tag}: accepted-release sequence=1 lower bound accepted`);
+    assert.equal(Object.isFrozen(accMin), true, `${tag}: accepted-release object is frozen`);
+
+    const exactPayload = JSON.stringify({ sequence: 7, manifestSha256: validSha });
+    const padded8192 = exactPayload + ' '.repeat(8192 - Buffer.byteLength(exactPayload));
+    assert.equal(Buffer.byteLength(padded8192), 8192, `${tag}: padded payload is exact 8192 bytes`);
+    await writeFile(accFile, padded8192);
     const acc = await readAcceptedEvmRecoveryRelease(accRoot);
-    assert.deepEqual(acc, { sequence: 7, manifestSha256: validSha }, `${tag}: valid accepted-release parsed accurately`);
-    assert.equal(Object.isFrozen(acc), true, `${tag}: accepted-release object is frozen`);
+    assert.deepEqual(acc, { sequence: 7, manifestSha256: validSha }, `${tag}: exact 8192-byte accepted-release parsed accurately`);
+    assert.equal(Object.isFrozen(acc), true, `${tag}: 8192-byte accepted-release object is frozen`);
+
+    // Non-ENOENT lstat failure (regular file at <root>/registry -> ENOTDIR) MUST fail closed with RELEASE_ROLLBACK!
+    const enotdirRoot = join(base, 'enotdir-root');
+    await mkdir(enotdirRoot, { recursive: true });
+    await writeFile(join(enotdirRoot, 'registry'), 'not-a-directory');
+    await assert.rejects(
+      () => readAcceptedEvmRecoveryRelease(enotdirRoot),
+      err => err.code === 'RELEASE_ROLLBACK',
+      `${tag}: non-ENOENT lstat failure (ENOTDIR) throws RELEASE_ROLLBACK`,
+    );
 
     for (const [label, content] of [
       ['null', 'null'],
@@ -573,14 +678,21 @@ test('PBT: recovery/build-evm.mjs rollback floor, KEY_UNPINNED fail-closed, Vite
     );
 
     // 3. buildEvmRecoveryPackage: snapshot/proof/ABI/provider refusals AND full real Vite SSR packaging!
-    const f = registryFixture({
-      editManifest: m => {
-        m.assets.push({ path: abiPath, bytes: abiBytes.length, sha256: sha256Hex(abiBytes) });
-        m.assets.sort((a, b) => (a.path < b.path ? -1 : 1));
-      },
-    });
-    f.assets.push({ path: abiPath, bytes: abiBytes });
-    const checked = await verifyRelease(f.bytes, f.envelope, [f.key], 0, f.options);
+    const makeSignedFixture = (manifestAbiBytes, isCurrent) => {
+      const fx = registryFixture({
+        editManifest: m => {
+          m.assets.push({ path: abiPath, bytes: manifestAbiBytes.length, sha256: sha256Hex(manifestAbiBytes) });
+          m.assets.sort((a, b) => (a.path < b.path ? -1 : 1));
+        },
+      });
+      fx.assets.push({ path: abiPath, bytes: manifestAbiBytes });
+      const opts = isCurrent ? { ...fx.options, isCurrent } : fx.options;
+      return { fx, opts };
+    };
+
+    let mainCurrentCalls = 0;
+    const { fx: f, opts: fOpts } = makeSignedFixture(abiBytes, () => { mainCurrentCalls++; return true; });
+    const checked = await verifyRelease(f.bytes, f.envelope, [f.key], 0, fOpts);
     assert.equal(checked.ok, true, `${tag}: synthetic release fixture verifies cleanly`);
 
     const pkgBaseOpts = {
@@ -612,16 +724,33 @@ test('PBT: recovery/build-evm.mjs rollback floor, KEY_UNPINNED fail-closed, Vite
       );
     }
 
+    // Unshadowed manifest ABI sha256 check (kills M2.07): manifest pins a same-length modified ABI while caller passes real committed abiBytes!
+    const sameLenModifiedAbi = new Uint8Array(abiBytes);
+    sameLenModifiedAbi[sameLenModifiedAbi.length - 1] = sameLenModifiedAbi[sameLenModifiedAbi.length - 1] === 0x0a ? 0x20 : 0x0a;
+    assert.equal(sameLenModifiedAbi.length, abiBytes.length, `${tag}: modified ABI has identical byte length`);
+    assert.notEqual(sha256Hex(sameLenModifiedAbi), sha256Hex(abiBytes), `${tag}: modified ABI has distinct sha256`);
+    const { fx: fSameLen, opts: fSameLenOpts } = makeSignedFixture(sameLenModifiedAbi);
+    const checkedSameLen = await verifyRelease(fSameLen.bytes, fSameLen.envelope, [fSameLen.key], 0, fSameLenOpts);
+    assert.equal(checkedSameLen.ok, true, `${tag}: same-length modified ABI manifest verifies`);
+    await assert.rejects(
+      () => buildEvmRecoveryPackage({
+        verifiedRelease: checkedSameLen.value,
+        registryPath: fSameLen.registryPath,
+        registryBytes: fSameLen.registryBytes,
+        abiPath,
+        abiBytes,
+        networkId: 'local-evm',
+        deploymentId: 'escrow-fixture',
+        outDir: join(base, 'bad-manifest-abi-sha'),
+      }),
+      err => err.code === 'ASSET_MISMATCH',
+      `${tag}: real committed abiBytes mismatched against same-length manifest ABI sha256 refused with ASSET_MISMATCH`,
+    );
+
     // Manifest pinning a modified ABI that does NOT match committed contracts/evm/abi/BasicEscrow.json -> ASSET_MISMATCH!
     const fakeAbiBytes = new Uint8Array(Buffer.from('{"abi":[]}\n'));
-    const fBadAbi = registryFixture({
-      editManifest: m => {
-        m.assets.push({ path: abiPath, bytes: fakeAbiBytes.length, sha256: sha256Hex(fakeAbiBytes) });
-        m.assets.sort((a, b) => (a.path < b.path ? -1 : 1));
-      },
-    });
-    fBadAbi.assets.push({ path: abiPath, bytes: fakeAbiBytes });
-    const checkedBadAbi = await verifyRelease(fBadAbi.bytes, fBadAbi.envelope, [fBadAbi.key], 0, fBadAbi.options);
+    const { fx: fBadAbi, opts: fBadAbiOpts } = makeSignedFixture(fakeAbiBytes);
+    const checkedBadAbi = await verifyRelease(fBadAbi.bytes, fBadAbi.envelope, [fBadAbi.key], 0, fBadAbiOpts);
     assert.equal(checkedBadAbi.ok, true, `${tag}: signed manifest with non-committed ABI verifies`);
     await assert.rejects(
       () => buildEvmRecoveryPackage({
@@ -638,9 +767,24 @@ test('PBT: recovery/build-evm.mjs rollback floor, KEY_UNPINNED fail-closed, Vite
       `${tag}: ABI diverging from committed contracts/evm/abi/BasicEscrow.json refused with ASSET_MISMATCH`,
     );
 
-    // Full end-to-end Vite SSR build of portable recovery package!
+    // Full end-to-end Vite SSR build of portable recovery package WITH synchronous post-call caller buffer mutation (kills M2.04) & isCurrent calibration!
     const outDir = join(base, 'recovery-pkg');
-    const built = await buildEvmRecoveryPackage({ ...pkgBaseOpts, outDir });
+    const mutableReg = new Uint8Array(f.registryBytes);
+    const mutableAbi = new Uint8Array(abiBytes);
+    const callsBeforeBuild = mainCurrentCalls;
+    const buildPromise = buildEvmRecoveryPackage({
+      ...pkgBaseOpts,
+      registryBytes: mutableReg,
+      abiBytes: mutableAbi,
+      outDir,
+    });
+    // Synchronously mutate caller buffers immediately after invoking buildEvmRecoveryPackage (snapshot() must have defensively copied them!)
+    mutableReg[0] ^= 0xff;
+    mutableAbi[0] ^= 0xff;
+    const built = await buildPromise;
+    const buildCurrentCalls = mainCurrentCalls - callsBeforeBuild;
+    assert.equal(buildCurrentCalls >= 12, true, `${tag}: buildEvmRecoveryPackage checks proof liveness across setup, pre-mkdir, and post-copy`);
+
     const emittedNames = (await readdir(outDir)).sort();
     assert.deepEqual(
       emittedNames,
@@ -651,7 +795,8 @@ test('PBT: recovery/build-evm.mjs rollback floor, KEY_UNPINNED fail-closed, Vite
     assert.equal(built.profile.releaseEnabled, false, `${tag}: profile.releaseEnabled === false`);
     assert.equal(built.profile.networkId, 'local-evm', `${tag}: profile binds networkId`);
     assert.equal(built.profile.deploymentId, 'escrow-fixture', `${tag}: profile binds deploymentId`);
-    assert.equal((await readFile(join(outDir, 'BasicEscrow.json'))).equals(Buffer.from(abiBytes)), true, `${tag}: BasicEscrow.json matches committed ABI bit-for-bit`);
+    assert.equal((await readFile(join(outDir, 'BasicEscrow.json'))).equals(Buffer.from(abiBytes)), true, `${tag}: BasicEscrow.json matches original unmutated committed ABI bit-for-bit`);
+    assert.equal((await readFile(join(outDir, 'registry.json'))).equals(Buffer.from(f.registryBytes)), true, `${tag}: registry.json matches original unmutated registry bit-for-bit`);
     assert.equal((await readFile(join(outDir, 'README.md'))).equals(readmeBytes), true, `${tag}: README.md matches CANONICAL-EVM.md bit-for-bit`);
     const checksums = JSON.parse(await readFile(join(outDir, 'checksums.json'), 'utf8'));
     assert.equal(checksums.format, 'p2p-offramp/recovery-checksums/v1', `${tag}: checksums.json format exact`);
@@ -662,16 +807,52 @@ test('PBT: recovery/build-evm.mjs rollback floor, KEY_UNPINNED fail-closed, Vite
       assert.equal(entry.sha256, sha256Hex(diskBytes), `${tag} file=${entry.path}: checksum sha256 exact`);
     }
 
+    // Proof liveness cancellation at BOTH pre-mkdir (L60 -> M2.12) AND post-copy (L65 -> M2.13 + L68 cleanup)!
+    for (const [label, remainingBeforeFail] of [
+      ['pre-mkdir-cancel', 8],
+      ['post-copy-cancel', 4],
+    ]) {
+      let count = 0;
+      let limit = Number.MAX_SAFE_INTEGER;
+      const { fx: cFx, opts: cOpts } = makeSignedFixture(abiBytes, () => {
+        count++;
+        return count <= limit;
+      });
+      const cVerified = await verifyRelease(cFx.bytes, cFx.envelope, [cFx.key], 0, cOpts);
+      assert.equal(cVerified.ok, true, `${tag} cancel=${label}: proof verified before cancellation`);
+      limit = count + buildCurrentCalls - remainingBeforeFail;
+      const cancelOutDir = join(base, `cancel-${label}`);
+      await assert.rejects(
+        () => buildEvmRecoveryPackage({
+          verifiedRelease: cVerified.value,
+          registryPath: cFx.registryPath,
+          registryBytes: cFx.registryBytes,
+          abiPath,
+          abiBytes,
+          networkId: 'local-evm',
+          deploymentId: 'escrow-fixture',
+          outDir: cancelOutDir,
+        }),
+        err => err.code === 'CANCELLED',
+        `${tag} cancel=${label}: proof expiry cancels build with CANCELLED`,
+      );
+      await assert.rejects(
+        () => stat(cancelOutDir),
+        err => err?.code === 'ENOENT',
+        `${tag} cancel=${label}: cancelled build leaves no outDir on disk`,
+      );
+    }
+
     // Bundled recover.mjs executes offline, passes baked-in sidecar checksum checks, and returns structured JSON on missing --trade-id!
     const runBuilt = spawnSync(process.execPath, [built.executable, 'inspect', '--endpoint', 'loopback-fixture'], { cwd: base, encoding: 'utf8', timeout: 30_000 });
     assert.equal(runBuilt.status, 1, `${tag}: bundled recover.mjs exits 1 on missing --trade-id`);
     assert.deepEqual(JSON.parse(runBuilt.stdout), { ok: false, error: { code: 'INVALID_INPUT' } }, `${tag}: bundled recover.mjs verifies sidecars and emits INVALID_INPUT JSON`);
 
-    // Building again into existing outDir MUST refuse and preserve existing files untouched!
+    // Building again into existing outDir MUST refuse with UNAVAILABLE and preserve existing files untouched (L2)!
     await assert.rejects(
       () => buildEvmRecoveryPackage({ ...pkgBaseOpts, outDir }),
-      err => typeof err.code === 'string' && err.code.length > 0,
-      `${tag}: existing outDir refused without clobbering`,
+      err => err.code === 'UNAVAILABLE',
+      `${tag}: existing outDir refused with UNAVAILABLE without clobbering`,
     );
     assert.equal((await readdir(outDir)).length, 6, `${tag}: existing outDir files remain intact after refusal`);
 
@@ -684,11 +865,13 @@ test('PBT: recovery/build-evm.mjs rollback floor, KEY_UNPINNED fail-closed, Vite
     }
     for (const [label, args, expectedCode] of [
       ['missing-out', [], 'INVALID_INPUT'],
+      ['empty-out', ['--out', ''], 'INVALID_INPUT'],
       ['help-with-out', ['--help', '--out', join(base, 'x')], 'INVALID_INPUT'],
       ['repeated-out', ['--out', join(base, 'a'), '--out', join(base, 'b')], 'INVALID_INPUT'],
       ['unknown-flag', ['--bogus', '1'], 'INVALID_INPUT'],
       ['bad-deployment-id', ['--out', join(base, 'c'), '--deployment-id', 'BAD!'], 'INVALID_INPUT'],
       ['valid-args-key-unpinned', ['--out', join(base, 'd')], 'KEY_UNPINNED'],
+      ['explicit-valid-deployment-id', ['--out', join(base, 'e'), '--deployment-id', 'escrow-sepolia-v2'], 'KEY_UNPINNED'],
     ]) {
       const r = spawnSync(process.execPath, ['--import', TSX_IMPORT, cliBuild, ...args], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
       assert.equal(r.status, 1, `${tag} cli=${label}: exits 1`);
@@ -733,6 +916,9 @@ test('PBT: contracts/solana/vectors/derive.mjs base58, ed25519 curve, PDA canoni
   }
   assert.deepEqual(base58Decode(base58Encode(new Uint8Array(32)), 32), new Uint8Array(32), `${tag}: 32 all-zero bytes round-trip`);
   assert.deepEqual(base58Decode(base58Encode(new Uint8Array(32).fill(0xff)), 32), new Uint8Array(32).fill(0xff), `${tag}: 32 all-0xff bytes round-trip`);
+  // Default expectedLength=null preserves exact arbitrary byte length without forcing 32 bytes (kills M3.05)!
+  const arbitrary17 = randBytes(rng, 17);
+  assert.deepEqual(base58Decode(base58Encode(arbitrary17)), arbitrary17, `${tag}: base58Decode with omitted expectedLength preserves 17-byte payload`);
 
   // Base58 refusals!
   for (const [label, fn, pattern] of [
@@ -757,6 +943,7 @@ test('PBT: contracts/solana/vectors/derive.mjs base58, ed25519 curve, PDA canoni
   assert.throws(() => createProgramAddress(Array.from({ length: 17 }, () => Uint8Array.of(1)), pid), /max 16 seeds/, `${tag}: >16 seeds refused`);
   assert.throws(() => createProgramAddress([new Uint8Array(33)], pid), /longer than 32 bytes/, `${tag}: >32-byte seed refused`);
   assert.throws(() => createProgramAddress([], new Uint8Array(31)), /must be 32 bytes/, `${tag}: 31-byte programId refused`);
+  assert.throws(() => createProgramAddress([], new Uint8Array(33)), /must be 32 bytes/, `${tag}: 33-byte programId refused`);
   assert.throws(() => findProgramAddress(Array.from({ length: 16 }, () => Uint8Array.of(1)), pid), /max 16 seeds/, `${tag}: findProgramAddress with 16 user seeds fails (bump makes 17)`);
   const exact15 = findProgramAddress(Array.from({ length: 15 }, (_, k) => Uint8Array.of(k)), pid);
   assert.equal(exact15.address.length === 32 && isOnCurve(exact15.address) === false, true, `${tag}: findProgramAddress with 15 user seeds succeeds off-curve`);
@@ -859,6 +1046,14 @@ test('PBT: contracts/solana/localnet/tool-path.mjs resolveTool & confinedPath sy
     await writeFile(join(safe1, 'nonexec'), '#!/bin/sh\nexit 0\n', { mode: 0o644 });
     await chmod(join(safe1, 'nonexec'), 0o644);
 
+    // Valid grammar boundary tool names: 1-char uppercase, digit-start + underscore/dot/dash/upper, and exact 64-char max (kills M4.02..M4.05)!
+    for (const boundaryTool of ['A', '0tool_1.2-Z', 'a'.repeat(64)]) {
+      const p = join(safe2, boundaryTool);
+      await writeFile(p, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      await chmod(p, 0o755);
+      assert.equal(resolveSolanaTool(boundaryTool, safe2), p, `${tag} boundaryTool=${boundaryTool.slice(0, 12)}: resolves valid boundary tool name`);
+    }
+
     // Unshadowed relative directory skipped!
     const existingRel = relative(process.cwd(), safe2);
     assert.equal(existingRel.startsWith('/'), false, `${tag}: existingRel is relative`);
@@ -882,13 +1077,20 @@ test('PBT: contracts/solana/localnet/tool-path.mjs resolveTool & confinedPath sy
     await writeTree(rootASibling, { 'evil.txt': 'no\n' });
     await symlink(outsideDir, join(rootA, 'sym-out'));
     await symlink(join(outsideDir, 'secret.txt'), join(rootA, 'sym-file'));
+    const rootALink = join(base, 'root-a-link');
+    await symlink(rootA, rootALink);
 
     assert.equal(confinedPath(rootA, [rootA]), rootA, `${tag}: exact root itself is confined`);
     assert.equal(confinedPath(insideA, [rootA]), insideA, `${tag}: existing file inside rootA is confined`);
+    assert.equal(confinedPath(insideA, [rootALink]), insideA, `${tag}: symlinked allowed root canonicalizes via realpathSync (kills M4.13)`);
+    assert.equal(confinedPath(join(rootA, '..legit'), [rootA]), join(rootA, '..legit'), `${tag}: child starting with ..legit stays confined (kills M4.16)`);
     assert.equal(confinedPath(join(rootA, 'future/deep/child.json'), [rootA]), join(rootA, 'future/deep/child.json'), `${tag}: nonexistent nested child under rootA is confined`);
     assert.equal(confinedPath(join(rootB, 'b.txt'), [rootA, rootB]), join(rootB, 'b.txt'), `${tag}: secondary allowed rootB accepted`);
+    const defaultTmpProbe = join(await realpath(tmpdir()), `pbt-default-root-${randHex(rng, 4)}`);
+    assert.equal(confinedPath(defaultTmpProbe), defaultTmpProbe, `${tag}: default roots=[tmpdir()] accepts child inside tmpdir (kills M4.12)`);
 
     for (const [label, badPath] of [
+      ['direct-parent', dirname(rootA)],
       ['outside-direct', join(outsideDir, 'secret.txt')],
       ['dotdot-escape', join(rootA, '../outside/secret.txt')],
       ['sibling-prefix-trick', join(rootASibling, 'evil.txt')],
@@ -997,6 +1199,244 @@ test('PBT: contracts/solana/localnet/client-vault.mjs encrypted v1->v2 migration
     } finally {
       client.dispose();
     }
+
+    // 3. Negative-oracle & tiebreak matrix for client-vault.mjs: kills unwrap (M5.01), actionOrder tiebreak (M5.02), and ALL 18 must() predicates (M5.05..M5.22)!
+    const mockBinding = bindingOf(terms);
+    const mockTrade = { binding: mockBinding };
+    const mockRecordId = solanaJournalRecordId(mockBinding);
+    const mockProfile = 'b'.repeat(32);
+    const b64Json = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
+    const makeMockIntent = (intentId, overrides = {}) => ({
+      intentId,
+      binding: mockBinding,
+      action: 'fund',
+      state: 'finalized',
+      createdAt: 1000,
+      signature: 'sig-fund',
+      sendMarkedAt: 1001,
+      outcome: 'confirmed',
+      replacementOf: null,
+      originProfileId: mockProfile,
+      ...overrides,
+    });
+
+    // (a) unwrap throws on { ok: false, error: { code } } (kills M5.01)!
+    await assert.rejects(
+      () => migrateClientJournal({
+        client: { journalState: async () => ({ ok: false, error: { code: 'MOCK_STATE_ERR' } }) },
+        trade: mockTrade,
+        encrypted: { writes: 0 },
+        label: 'fault',
+        measure: () => ({ connects: 0, signs: 0, sends: 0, reads: 0 }),
+        must: () => {},
+      }),
+      /^Error: fault inspect v1: MOCK_STATE_ERR$/,
+      `${tag}: unwrap throws exact label and error code when client result is !ok`,
+    );
+
+    // (b) All 9 migrateClientJournal must() predicates individually falsified (kills M5.05..M5.13)!
+    const runMigrateFault = async fault => {
+      let stateCall = 0;
+      let recordCall = 0;
+      let writes = 1;
+      let reads = 0;
+      const baseRec = makeMockIntent('fund-01');
+      const beforeState = {
+        version: 1,
+        revision: 3,
+        migrationSupported: true,
+        entries: [{ record: baseRec, identity: null }],
+      };
+      const reviewObj = {
+        revision: fault === 1 ? 99 : 3,
+        recordCount: 1,
+        fromVersion: 1,
+        toVersion: 2,
+        requiresUpgradedReader: true,
+        binding: mockBinding,
+      };
+      const afterRec = fault === 3 ? { ...baseRec, createdAt: 9999 } : baseRec;
+      const afterRev = fault === 2 ? 99 : 5;
+      const afterState = {
+        version: 2,
+        revision: afterRev,
+        migrationSupported: false,
+        entries: [
+          {
+            record: afterRec,
+            identity: {
+              generation: fault === 4 ? 99 : 4,
+              originProfileId: mockProfile,
+              intentId: baseRec.intentId,
+              binding: mockBinding,
+            },
+          },
+        ],
+      };
+      const v1Record = { id: mockRecordId, schemaVersion: fault === 0 ? 2 : 1, payload: b64Json({ revision: 3 }) };
+      const v2Record = {
+        id: mockRecordId,
+        schemaVersion: fault === 5 ? 1 : 2,
+        payload: b64Json({ format: SOLANA_VAULT_JOURNAL_FORMAT_V2, revision: afterRev }),
+      };
+      const nativeAgg = { version: 2, revision: afterRev, entries: afterState.entries };
+      const reopenedAgg = fault === 6 ? { version: 2, revision: 0, entries: [] } : nativeAgg;
+      const mockClient = {
+        journalState: async () => ({ ok: true, value: stateCall++ === 0 ? beforeState : afterState }),
+        prepareJournalMigration: async () => ({ ok: true, value: reviewObj }),
+        confirmJournalMigration: async () => {
+          if (fault !== 7) writes++;
+          if (fault === 8) reads++;
+          return { ok: true, value: afterState };
+        },
+      };
+      const mockEncrypted = {
+        profileId: mockProfile,
+        get writes() { return writes; },
+        record: async () => ({ ok: true, value: recordCall++ === 0 ? v1Record : v2Record }),
+        journal: { read: async () => ({ ok: true, value: nativeAgg }) },
+        reopened: async () => ({ ok: true, value: reopenedAgg }),
+      };
+      const observed = [];
+      await migrateClientJournal({
+        client: mockClient,
+        trade: mockTrade,
+        encrypted: mockEncrypted,
+        label: `mig-${fault}`,
+        measure: () => ({ connects: 0, signs: 0, sends: 0, reads }),
+        must: (_name, ok) => { observed.push(ok); },
+      });
+      return observed;
+    };
+    assert.deepEqual(await runMigrateFault(-1), Array(9).fill(true), `${tag}: baseline mock migrateClientJournal passes all 9 checks`);
+    for (let fault = 0; fault < 9; fault++) {
+      const observed = await runMigrateFault(fault);
+      assert.equal(observed.length, 9, `${tag} migFault=${fault}: runs all 9 checks`);
+      assert.equal(observed[fault], false, `${tag} migFault=${fault}: trips exact predicate #${fault}`);
+      for (let j = 0; j < 9; j++) {
+        if (j !== fault && !(fault === 2 && j === 5)) {
+          assert.equal(observed[j], true, `${tag} migFault=${fault} other=${j}: non-targeted predicate stays true`);
+        }
+      }
+    }
+
+    // (c) All 9 prepareWithCancellationRetirement must() predicates + equal-createdAt actionOrder tiebreak (kills M5.02, M5.14..M5.22)!
+    const runRetireScenario = async fault => {
+      // Unsorted intentIds with IDENTICAL createdAt=500 so actionOrder MUST tiebreak by intentId:
+      // 'c-00' is lexicographically smallest (oldest -> retired), 'c-30' is largest (head -> protected)!
+      const orderedIds = Array.from({ length: 31 }, (_, i) => `c-${String(i).padStart(2, '0')}`);
+      const insertOrder = [...orderedIds.slice(0, 16).reverse(), ...orderedIds.slice(16)];
+      let prepIdx = 0;
+      let writes = 10;
+      let sends = 0;
+      const fundEntry = {
+        record: makeMockIntent('fund-01', { action: 'fund', state: fault === 0 ? 'sent' : 'finalized', createdAt: 100 }),
+        identity: { generation: 1, originProfileId: mockProfile, intentId: 'fund-01', binding: mockBinding },
+      };
+      let currentRevision = 2;
+      let entries = [fundEntry];
+      let retiredId = null;
+      const mockClient = {
+        journalState: async () => ({
+          ok: true,
+          value: { version: 2, revision: currentRevision, entries: structuredClone(entries) },
+        }),
+        prepare: async () => {
+          if (prepIdx < 31) {
+            const id = insertOrder[prepIdx++];
+            if (fault === 7 && prepIdx === 1) sends++;
+            const rec = makeMockIntent(id, {
+              action: 'release',
+              state: 'prepared',
+              createdAt: 500,
+              signature: fault === 1 && id === 'c-05' ? 'unexpected-sig' : null,
+              sendMarkedAt: null,
+              outcome: null,
+              replacementOf: null,
+            });
+            currentRevision++;
+            writes++;
+            entries.push({
+              record: rec,
+              identity: { generation: currentRevision, originProfileId: mockProfile, intentId: id, binding: mockBinding },
+            });
+            return { ok: true, value: { intentId: id, action: 'release' } };
+          }
+          // Capacity admission (32 -> 32): retire c-00 (or wrong intent c-01 for fault=3)!
+          retiredId = fault === 3 ? 'c-01' : 'c-00';
+          const admittedId = 'admit-release-01';
+          entries = entries.filter(e => e.record.intentId !== retiredId);
+          if (fault === 4) {
+            const retained = entries.find(e => e.record.intentId === 'c-02');
+            retained.record.createdAt = 9999;
+          }
+          currentRevision = fault === 2 ? currentRevision + 5 : currentRevision + 1;
+          writes += fault === 6 ? 2 : 1;
+          entries.push({
+            record: makeMockIntent(admittedId, {
+              action: 'release',
+              state: 'prepared',
+              createdAt: 600,
+              signature: null,
+              sendMarkedAt: null,
+              outcome: null,
+              replacementOf: null,
+            }),
+            identity: {
+              generation: fault === 5 ? currentRevision + 9 : currentRevision,
+              originProfileId: mockProfile,
+              intentId: admittedId,
+              binding: mockBinding,
+            },
+          });
+          return { ok: true, value: { intentId: admittedId, action: 'release' } };
+        },
+        cancel: async rev => {
+          const target = entries.find(e => e.record.intentId === rev.intentId);
+          target.record.state = 'cancelled';
+          currentRevision++;
+          writes++;
+          return { ok: true, value: target.record };
+        },
+      };
+      const mockEncrypted = {
+        profileId: mockProfile,
+        get writes() { return writes; },
+        journal: { read: async () => ({ ok: true, value: { revision: currentRevision, entries: structuredClone(entries) } }) },
+        reopened: async () => ({
+          ok: true,
+          value: fault === 8 ? { revision: 0, entries: [] } : { revision: currentRevision, entries: structuredClone(entries) },
+        }),
+      };
+      const observed = [];
+      const result = await prepareWithCancellationRetirement({
+        client: mockClient,
+        trade: mockTrade,
+        session: {},
+        encrypted: mockEncrypted,
+        label: `retire-${fault}`,
+        measure: () => ({ connects: 0, signs: 0, sends, reads: 0 }),
+        must: (_name, ok) => { observed.push(ok); },
+      });
+      return { observed, result };
+    };
+
+    // Baseline equal-createdAt run proves actionOrder tiebreaks by intentId ('c-00' retired, 'c-30' head)!
+    const tiebreakRun = await runRetireScenario(-1);
+    assert.deepEqual(tiebreakRun.observed, Array(9).fill(true), `${tag}: equal-createdAt mock retirement passes all 9 checks`);
+    assert.equal(tiebreakRun.result.retiredIntentId, 'c-00', `${tag}: equal-createdAt actionOrder tiebreaks to smallest intentId c-00`);
+    assert.equal(tiebreakRun.result.protectedHeadIntentId, 'c-30', `${tag}: equal-createdAt actionOrder protects largest intentId c-30`);
+
+    for (let fault = 0; fault < 9; fault++) {
+      const { observed } = await runRetireScenario(fault);
+      assert.equal(observed.length, 9, `${tag} retireFault=${fault}: runs all 9 checks`);
+      assert.equal(observed[fault], false, `${tag} retireFault=${fault}: trips exact predicate #${fault}`);
+      for (let j = 0; j < 9; j++) {
+        if (j !== fault && !(fault === 3 && j === 4)) {
+          assert.equal(observed[j], true, `${tag} retireFault=${fault} other=${j}: non-targeted predicate stays true`);
+        }
+      }
+    }
   } finally {
     encrypted.dispose();
   }
@@ -1005,7 +1445,7 @@ test('PBT: contracts/solana/localnet/client-vault.mjs encrypted v1->v2 migration
 // ============================================================================
 // TEST 6: contracts/solana/localnet/reader-check.mjs
 // ============================================================================
-test('PBT: contracts/solana/localnet/reader-check.mjs termsOf, genesis translation & transient retry invariants', async () => {
+test('PBT: contracts/solana/localnet/reader-check.mjs termsOf, genesis translation & transient retry invariants', async t => {
   const seed = 0x10960001;
   const rng = mulberry32(seed);
   const tag = `seed=0x${seed.toString(16)} tag=solana-localnet-reader-check`;
@@ -1013,10 +1453,10 @@ test('PBT: contracts/solana/localnet/reader-check.mjs termsOf, genesis translati
   assert.equal(READER_NETWORK_ID, 'solana-localnet', `${tag}: NETWORK_ID exact`);
   assert.equal(READER_DEPLOYMENT_ID, 'escrow-v1', `${tag}: DEPLOYMENT_ID exact`);
 
-  // 1. termsOf native & SPL encoding!
+  // 1. termsOf native & SPL encoding — assert ALL 14 fields (kills M6.04..M6.12)!
   const orderBytes = randBytes(rng, 32);
   const agreementBytes = randBytes(rng, 32);
-  const capsBytes = new Uint8Array(32);
+  const capsBytes = randBytes(rng, 32);
   const nonceBytes = randBytes(rng, 32);
   const args = {
     orderId: orderBytes,
@@ -1029,30 +1469,77 @@ test('PBT: contracts/solana/localnet/reader-check.mjs termsOf, genesis translati
     acceptBefore: BigInt(CHAIN_TIME + 600),
     expiry: BigInt(CHAIN_TIME + 3600),
   };
-  const nativeTerms = termsOf({ compiledGenesis: COMPILED_GENESIS, programId: SUPPORT_PROGRAM, seller: SOL_SELLER.address, args });
-  assert.equal(nativeTerms.assetKind, 'native', `${tag}: native termsOf sets assetKind=native`);
-  assert.equal(nativeTerms.mint, null, `${tag}: native termsOf sets mint=null`);
-  assert.equal(nativeTerms.tokenProgram, null, `${tag}: native termsOf sets tokenProgram=null`);
-  assert.equal(nativeTerms.orderId, Buffer.from(orderBytes).toString('hex'), `${tag}: orderId hex encoded`);
-  assert.equal(nativeTerms.amountBaseUnits, '500000000', `${tag}: amount stringified`);
+  // Pass tokenProgram without mint to prove native termsOf forces tokenProgram=null!
+  const nativeTerms = termsOf({ compiledGenesis: COMPILED_GENESIS, programId: SUPPORT_PROGRAM, seller: SOL_SELLER.address, args, tokenProgram: SPL_PROGRAM });
+  assert.deepEqual(
+    nativeTerms,
+    {
+      genesisHash: COMPILED_GENESIS,
+      programId: SUPPORT_PROGRAM,
+      orderId: Buffer.from(orderBytes).toString('hex'),
+      seller: SOL_SELLER.address,
+      buyer: SOL_BUYER.address,
+      assetKind: 'native',
+      mint: null,
+      tokenProgram: null,
+      privateAgreementHash: Buffer.from(agreementBytes).toString('hex'),
+      capabilitiesHash: Buffer.from(capsBytes).toString('hex'),
+      sellerNonce: Buffer.from(nonceBytes).toString('hex'),
+      revision: '3',
+      amountBaseUnits: '500000000',
+      acceptBeforeSeconds: String(CHAIN_TIME + 600),
+      escrowExpirySeconds: String(CHAIN_TIME + 3600),
+    },
+    `${tag}: native termsOf populates all 15 fields accurately and nulls tokenProgram when mint is omitted`,
+  );
 
   const splTerms = termsOf({ compiledGenesis: COMPILED_GENESIS, programId: SUPPORT_PROGRAM, seller: SOL_SELLER.address, args, mint: SUPPORT_MINT, tokenProgram: SPL_PROGRAM });
-  assert.equal(splTerms.assetKind, 'spl', `${tag}: spl termsOf sets assetKind=spl`);
-  assert.equal(splTerms.mint, SUPPORT_MINT, `${tag}: spl termsOf preserves mint`);
-  assert.equal(splTerms.tokenProgram, SPL_PROGRAM, `${tag}: spl termsOf preserves tokenProgram`);
+  assert.deepEqual(
+    splTerms,
+    {
+      ...nativeTerms,
+      assetKind: 'spl',
+      mint: SUPPORT_MINT,
+      tokenProgram: SPL_PROGRAM,
+    },
+    `${tag}: spl termsOf sets assetKind=spl and preserves mint & tokenProgram`,
+  );
 
-  // 2. createReaderCheck: exact validatorGenesis -> compiledGenesis translation, validateLive, observe, transient retries & non-transient immediate fail!
+  // 2. localRegistry failure propagation (kills M6.03)!
   const validatorGenesis = base58Encode(randBytes(rng, 32));
+  await assert.rejects(
+    () => createReaderCheck({
+      rpc: { call: async () => validatorGenesis },
+      validatorGenesis,
+      compiledGenesis: COMPILED_GENESIS,
+      rpcUrl: 'http://127.0.0.1:8899',
+      programId: SUPPORT_PROGRAM,
+      programDataSha256: SUPPORT_PIN,
+      soSha256: 'not-valid-hex',
+      mints: [],
+      sleep: async () => {},
+    }),
+    /^Error: local registry refused: /,
+    `${tag}: invalid localRegistry inputs throw local registry refused`,
+  );
+
+  // 3. createReaderCheck: exact validatorGenesis -> compiledGenesis translation, validateLive, observe, UNAVAILABLE + TIMEOUT retries & non-transient immediate fail!
   const terms = makeTerms('native', { seller: SOL_SELLER.address, buyer: SOL_BUYER.address });
   const tradeId = sha256Hex(encodeSolanaTerms(terms));
   const world = makeWorld(terms);
   let transientFailuresRemaining = 2;
+  let forceTimeoutOnce = false;
   let forceWrongGenesis = false;
   let forceNonTransient = false;
   const sleeps = [];
 
   const mockRpc = {
     async call(method, params) {
+      if (forceTimeoutOnce) {
+        forceTimeoutOnce = false;
+        t.mock.timers.tick(30_000);
+        return new Promise(() => {});
+      }
       if (forceWrongGenesis && method === 'getGenesisHash') return base58Encode(new Uint8Array(32).fill(9));
       if (transientFailuresRemaining > 0) {
         transientFailuresRemaining--;
@@ -1081,9 +1568,20 @@ test('PBT: contracts/solana/localnet/reader-check.mjs termsOf, genesis translati
     sleep: async ms => { sleeps.push(ms); },
   });
   try {
-    // 2 transient failures -> retries twice with sleep(1000), succeeds on attempt 3!
+    // 2 transient UNAVAILABLE failures -> retries twice with sleep(1000), succeeds on attempt 3!
     await rc.validateLive();
     assert.deepEqual(sleeps, [1000, 1000], `${tag}: validateLive retried exactly 2 transient UNAVAILABLE errors`);
+
+    // Transient TIMEOUT failure -> retries once with sleep(1000) and succeeds on attempt 2 (kills M6.14)!
+    sleeps.length = 0;
+    t.mock.timers.enable();
+    try {
+      forceTimeoutOnce = true;
+      await rc.validateLive();
+    } finally {
+      t.mock.timers.reset();
+    }
+    assert.deepEqual(sleeps, [1000], `${tag}: validateLive retried transient TIMEOUT error with sleep(1000)`);
 
     const observed = await rc.observe(terms, tradeId);
     assert.equal(observed.snapshot.escrow.state, 'funded', `${tag}: observe returns funded snapshot`);
@@ -1105,6 +1603,63 @@ test('PBT: contracts/solana/localnet/reader-check.mjs termsOf, genesis translati
   } finally {
     rc.dispose();
   }
+
+  // 4. freezeAuthorityPermits forwarding: absent SPL escrow with freeze-authority mint succeeds WITH permit and fails WITHOUT permit (kills M6.13)!
+  const freezer = base58Encode(randBytes(rng, 32));
+  const splTradeTerms = makeTerms('spl', { seller: SOL_SELLER.address, buyer: SOL_BUYER.address });
+  const splTradeId = sha256Hex(encodeSolanaTerms(splTradeTerms));
+  const splWorld = makeWorld(splTradeTerms, { mint: { freeze: freezer } });
+  const splEscrowAddr = escrowPda(splTradeTerms.seller, splTradeTerms.sellerNonce).address;
+  const splVaultAddr = vaultPda(splEscrowAddr).address;
+  splWorld.accounts.delete(splEscrowAddr);
+  splWorld.accounts.delete(splVaultAddr);
+  const splRpc = {
+    async call(method, params) {
+      if (method === 'getGenesisHash') return validatorGenesis;
+      if (method === 'getMultipleAccounts') {
+        const value = params[0].map(addr => (splWorld.accounts.has(addr) ? structuredClone(splWorld.accounts.get(addr)) : null));
+        return { context: { apiVersion: '4.1.2', slot: splWorld.slot }, value };
+      }
+      if (method === 'getBlock') return { ...splWorld.block };
+      throw new Error(`unexpected method ${method}`);
+    },
+  };
+  const rcNoPermit = await createReaderCheck({
+    rpc: splRpc,
+    validatorGenesis,
+    compiledGenesis: COMPILED_GENESIS,
+    rpcUrl: 'http://127.0.0.1:8899',
+    programId: SUPPORT_PROGRAM,
+    programDataSha256: SUPPORT_PIN,
+    soSha256: '0'.repeat(64),
+    mints: [{ id: 'usd6', address: SUPPORT_MINT }],
+    sleep: async () => {},
+  });
+  const rcWithPermit = await createReaderCheck({
+    rpc: splRpc,
+    validatorGenesis,
+    compiledGenesis: COMPILED_GENESIS,
+    rpcUrl: 'http://127.0.0.1:8899',
+    programId: SUPPORT_PROGRAM,
+    programDataSha256: SUPPORT_PIN,
+    soSha256: '0'.repeat(64),
+    mints: [{ id: 'usd6', address: SUPPORT_MINT }],
+    freezeAuthorityPermits: [{ mint: SUPPORT_MINT, freezeAuthority: freezer }],
+    sleep: async () => {},
+  });
+  try {
+    await assert.rejects(
+      () => rcNoPermit.observe(splTradeTerms, splTradeId),
+      /^Error: reader read: UNSUPPORTED_PROVIDER$/,
+      `${tag}: absent SPL trade with freeze authority refused when freezeAuthorityPermits omitted`,
+    );
+    const splObs = await rcWithPermit.observe(splTradeTerms, splTradeId);
+    assert.equal(splObs.snapshot.escrow, null, `${tag}: freezeAuthorityPermits forwarded to reader so absent SPL read succeeds`);
+    assert.equal(splObs.snapshot.mint.freezeAuthority, freezer, `${tag}: snapshot records permitted freezeAuthority`);
+  } finally {
+    rcNoPermit.dispose();
+    rcWithPermit.dispose();
+  }
 });
 
 // ============================================================================
@@ -1118,11 +1673,15 @@ test('PBT: localnet-manual-risk, localnet-send-evidence & solana-localnet-manual
   const termsHash = randHex(rng, 32);
   const profileId = randHex(rng, 16);
 
-  // 1. confirmManualRisk (scripts/lib/localnet-manual-risk.mjs)!
+  // 1. confirmManualRisk (scripts/lib/localnet-manual-risk.mjs) — kills M7.01..M7.05!
   for (const role of ['seller', 'buyer']) {
     const review = {
       id: `rev-${role}`,
-      fields: [{ label: 'Trade ID', value: termsHash }],
+      // Prepend decoy field before 'Trade ID' so label === 'Trade ID' predicate is unshadowed (kills M7.01)!
+      fields: [
+        { label: 'Order', value: 'decoy-not-trade-id' },
+        { label: 'Trade ID', value: termsHash },
+      ],
       manualRisk: { disclosureVersion: 'manual-v1', termsHash, role },
     };
     assert.deepEqual(
@@ -1142,18 +1701,21 @@ test('PBT: localnet-manual-risk, localnet-send-evidence & solana-localnet-manual
       `${tag} role=${role}: confirmManualRisk builds exact confirmation payload`,
     );
   }
-  assert.throws(
-    () => confirmManualRisk({ id: 'r1', fields: [{ label: 'Trade ID', value: 'not-hex' }], manualRisk: { disclosureVersion: 'manual-v1', termsHash: 'not-hex', role: 'seller' } }, 'seller'),
-    assert.AssertionError,
-    `${tag}: confirmManualRisk rejects non-64-hex Trade ID`,
-  );
-  assert.throws(
-    () => confirmManualRisk({ id: 'r1', fields: [{ label: 'Trade ID', value: termsHash }], manualRisk: { disclosureVersion: 'manual-v1', termsHash, role: 'buyer' } }, 'seller'),
-    assert.AssertionError,
-    `${tag}: confirmManualRisk rejects mismatched role`,
-  );
+  for (const [label, badReview, role] of [
+    ['non-hex', { id: 'r1', fields: [{ label: 'Trade ID', value: 'not-hex' }], manualRisk: { disclosureVersion: 'manual-v1', termsHash: 'not-hex', role: 'seller' } }, 'seller'],
+    ['uppercase-64-hex', { id: 'r1', fields: [{ label: 'Trade ID', value: termsHash.toUpperCase() }], manualRisk: { disclosureVersion: 'manual-v1', termsHash: termsHash.toUpperCase(), role: 'seller' } }, 'seller'],
+    ['short-63-hex', { id: 'r1', fields: [{ label: 'Trade ID', value: termsHash.slice(0, 63) }], manualRisk: { disclosureVersion: 'manual-v1', termsHash: termsHash.slice(0, 63), role: 'seller' } }, 'seller'],
+    ['long-65-hex', { id: 'r1', fields: [{ label: 'Trade ID', value: termsHash + 'a' }], manualRisk: { disclosureVersion: 'manual-v1', termsHash: termsHash + 'a', role: 'seller' } }, 'seller'],
+    ['prefixed-hex', { id: 'r1', fields: [{ label: 'Trade ID', value: '0x' + termsHash }], manualRisk: { disclosureVersion: 'manual-v1', termsHash: '0x' + termsHash, role: 'seller' } }, 'seller'],
+    ['wrong-role', { id: 'r1', fields: [{ label: 'Trade ID', value: termsHash }], manualRisk: { disclosureVersion: 'manual-v1', termsHash, role: 'buyer' } }, 'seller'],
+    ['wrong-disclosureVersion', { id: 'r1', fields: [{ label: 'Trade ID', value: termsHash }], manualRisk: { disclosureVersion: 'manual-v2', termsHash, role: 'seller' } }, 'seller'],
+    ['mismatched-termsHash', { id: 'r1', fields: [{ label: 'Trade ID', value: termsHash }], manualRisk: { disclosureVersion: 'manual-v1', termsHash: randHex(rng, 32), role: 'seller' } }, 'seller'],
+    ['extra-manualRisk-key', { id: 'r1', fields: [{ label: 'Trade ID', value: termsHash }], manualRisk: { disclosureVersion: 'manual-v1', termsHash, role: 'seller', extra: true } }, 'seller'],
+  ]) {
+    assert.throws(() => confirmManualRisk(badReview, role), assert.AssertionError, `${tag} manualRiskBad=${label}: throws AssertionError`);
+  }
 
-  // 2. assertLocalnetSendMarked (scripts/lib/localnet-send-evidence.mjs)!
+  // 2. assertLocalnetSendMarked (scripts/lib/localnet-send-evidence.mjs) — kills M8.03..M8.16!
   const fromAddr = '0x' + randHex(rng, 20);
   const toAddr = '0x' + randHex(rng, 20);
   const callData = '0x' + randHex(rng, 36);
@@ -1185,64 +1747,227 @@ test('PBT: localnet-manual-risk, localnet-send-evidence & solana-localnet-manual
 
   const validMarker = assertLocalnetSendMarked([makeIntent()], walletTx, profileId);
   assert.equal(validMarker.sendMarkedAt, 1005, `${tag}: assertLocalnetSendMarked returns verified v2 marker`);
+  // Inclusive timestamp boundaries: sendMarkedAt === createdAt and sendMarkedAt === updatedAt (kills M8.15, M8.16)!
+  assert.equal(assertLocalnetSendMarked([makeIntent({ sendMarkedAt: 1000 })], walletTx, profileId).sendMarkedAt, 1000, `${tag}: sendMarkedAt === createdAt boundary passes`);
+  assert.equal(assertLocalnetSendMarked([makeIntent({ sendMarkedAt: 1010 })], walletTx, profileId).sendMarkedAt, 1010, `${tag}: sendMarkedAt === updatedAt boundary passes`);
+  assert.equal(assertLocalnetSendMarked([makeIntent({ createdAt: 0, sendMarkedAt: 0, updatedAt: 0 })], walletTx, profileId).sendMarkedAt, 0, `${tag}: zero timestamp boundary passes`);
 
-  for (const [label, intents] of [
-    ['empty', []],
-    ['duplicate-markers', [makeIntent(), makeIntent()]],
-    ['legacy-v1', [makeIntent({ version: 1 })]],
-    ['wrong-profile', [makeIntent({ originProfileId: randHex(rng, 16) })]],
-    ['sendMarkedAt-before-created', [makeIntent({ sendMarkedAt: 999 })]],
-    ['sendMarkedAt-after-updated', [makeIntent({ sendMarkedAt: 1011 })]],
-    ['wrong-account', [makeIntent({ account: '0x' + 'aa'.repeat(20) })]],
-    ['wrong-submission-nonce', [makeIntent({ submission: { chain: 'evm', nonce: '8', hash: null } })]],
-    ['non-null-hash', [makeIntent({ submission: { chain: 'evm', nonce: '7', hash: '0x' + '11'.repeat(32) } })]],
-    ['wrong-state', [makeIntent({ state: 'prepared' })]],
-    ['wrong-chain', [makeIntent({ binding: { chain: 'solana', networkId: 'x', deploymentId: 'y', tradeId: termsHash } })]],
-    ['prepared-wrong-v', [makeIntent({ preparedRequest: makePrepared({ v: 2 }) })]],
-    ['prepared-extra-key', [makeIntent({ preparedRequest: makePrepared({ gas: '21000' }) })]],
-    ['prepared-bad-address', [makeIntent({ preparedRequest: makePrepared({ to: '0x123' }) })]],
-    ['prepared-mismatched-value', [makeIntent({ preparedRequest: makePrepared({ value: '1' }) })]],
+  for (const [label, intents, txOverride] of [
+    ['empty', [], walletTx],
+    ['duplicate-markers', [makeIntent(), makeIntent()], walletTx],
+    ['legacy-v1', [makeIntent({ version: 1 })], walletTx],
+    ['wrong-profile', [makeIntent({ originProfileId: randHex(rng, 16) })], walletTx],
+    ['sendMarkedAt-before-created', [makeIntent({ sendMarkedAt: 999 })], walletTx],
+    ['sendMarkedAt-after-updated', [makeIntent({ sendMarkedAt: 1011 })], walletTx],
+    // Unshadowed negative & float sendMarkedAt within [createdAt, updatedAt] (kills M8.14)!
+    ['sendMarkedAt-negative-in-range', [makeIntent({ createdAt: -10, sendMarkedAt: -5, updatedAt: 0 })], walletTx],
+    ['sendMarkedAt-float-in-range', [makeIntent({ createdAt: 1000, sendMarkedAt: 1005.5, updatedAt: 1010 })], walletTx],
+    ['wrong-account', [makeIntent({ account: '0x' + 'aa'.repeat(20) })], walletTx],
+    ['wrong-submission-chain', [makeIntent({ submission: { chain: 'solana', nonce: '7', hash: null } })], walletTx],
+    ['wrong-submission-nonce', [makeIntent({ submission: { chain: 'evm', nonce: '8', hash: null } })], walletTx],
+    ['non-null-hash', [makeIntent({ submission: { chain: 'evm', nonce: '7', hash: '0x' + '11'.repeat(32) } })], walletTx],
+    ['wrong-state', [makeIntent({ state: 'prepared' })], walletTx],
+    ['wrong-chain', [makeIntent({ binding: { chain: 'solana', networkId: 'x', deploymentId: 'y', tradeId: termsHash } })], walletTx],
+    ['prepared-wrong-v', [makeIntent({ preparedRequest: makePrepared({ v: 2 }) })], walletTx],
+    ['prepared-extra-key', [makeIntent({ preparedRequest: makePrepared({ gas: '21000' }) })], walletTx],
+    // Unshadowed address/data/decimal checks: txOverride matches bad value so ONLY the regex guard catches it (kills M8.03..M8.06)!
+    ['prepared-bad-from-unshadowed', [makeIntent({ account: '0x123', preparedRequest: makePrepared({ from: '0x123' }) })], { ...walletTx, from: '0x123' }],
+    ['prepared-bad-to-unshadowed', [makeIntent({ preparedRequest: makePrepared({ to: '0x123' }) })], { ...walletTx, to: '0x123' }],
+    ['prepared-uppercase-address-unshadowed', [makeIntent({ preparedRequest: makePrepared({ to: toAddr.toUpperCase() }) })], { ...walletTx, to: toAddr.toUpperCase() }],
+    ['prepared-odd-hex-data-unshadowed', [makeIntent({ preparedRequest: makePrepared({ data: '0xabc' }) })], { ...walletTx, data: '0xabc' }],
+    ['prepared-uppercase-data-unshadowed', [makeIntent({ preparedRequest: makePrepared({ data: callData.toUpperCase() }) })], { ...walletTx, data: callData.toUpperCase() }],
+    ['prepared-nonhex-data-unshadowed', [makeIntent({ preparedRequest: makePrepared({ data: 'abcd' }) })], { ...walletTx, data: 'abcd' }],
+    ['prepared-leading-zero-block', [makeIntent({ preparedRequest: makePrepared({ preparedAtBlock: '07' }) })], walletTx],
+    ['prepared-leading-zero-value', [makeIntent({ preparedRequest: makePrepared({ value: '00' }) })], walletTx],
+    ['prepared-leading-zero-nonce', [makeIntent({ preparedRequest: makePrepared({ nonce: '07' }) })], walletTx],
+    ['prepared-leading-zero-chainId', [makeIntent({ preparedRequest: makePrepared({ chainId: '031337' }) })], walletTx],
+    ['prepared-79-digit-block', [makeIntent({ preparedRequest: makePrepared({ preparedAtBlock: '1' + '0'.repeat(78) }) })], walletTx],
+    ['prepared-mismatched-value', [makeIntent({ preparedRequest: makePrepared({ value: '1' }) })], walletTx],
   ]) {
-    assert.throws(() => assertLocalnetSendMarked(intents, walletTx, profileId), assert.AssertionError, `${tag} evmMarkerBad=${label}: throws AssertionError`);
+    assert.throws(() => assertLocalnetSendMarked(intents, txOverride, profileId), assert.AssertionError, `${tag} evmMarkerBad=${label}: throws AssertionError`);
   }
 
-  // 3. acknowledgeSolanaRisk, acknowledgeAndConnect & assertSolanaRiskRecord (scripts/lib/solana-localnet-manual-risk.mjs)!
+  // 3. acknowledgeSolanaRisk, acknowledgeAndConnect, acknowledgeSolanaRiskInBrowser & assertSolanaRiskRecord (scripts/lib/solana-localnet-manual-risk.mjs) — kills C5 + H4!
   const dispatched = [];
   const state = {
     proposals: [{ id: 'prop-1', binding: { tradeId: termsHash }, manualRiskAcknowledged: false }],
     trades: [{ id: termsHash, role: 'buyer', manualRiskAcknowledged: false }],
   };
+  let nextAckResult = { ok: true };
   const fakeController = {
     snapshot: () => state,
     dispatch: async action => {
       dispatched.push(action);
       if (action.type === 'manualRisk.acknowledge') {
+        if (!nextAckResult.ok) return nextAckResult;
         if (action.acknowledgement.role === 'seller') state.proposals[0].manualRiskAcknowledged = true;
         else state.trades[0].manualRiskAcknowledged = true;
+        return nextAckResult;
       }
-      return { ok: true };
+      return { ok: true, connectedAction: action };
     },
   };
 
-  await acknowledgeAndConnect(fakeController, { proposalId: 'prop-1' });
-  assert.equal(dispatched.length, 2, `${tag}: proposal acknowledgeAndConnect dispatches acknowledge then funding.wallet.connect`);
-  assert.equal(dispatched[0].type, 'manualRisk.acknowledge', `${tag}: first dispatch is manualRisk.acknowledge`);
-  assert.equal(dispatched[0].acknowledgement.role, 'seller', `${tag}: proposal always acknowledges seller role`);
-  assert.equal(dispatched[1].type, 'funding.wallet.connect', `${tag}: second dispatch is funding.wallet.connect`);
+  const propConnectRes = await acknowledgeAndConnect(fakeController, { proposalId: 'prop-1' });
+  assert.deepEqual(
+    dispatched,
+    [
+      {
+        type: 'manualRisk.acknowledge',
+        acknowledgement: {
+          termsHash,
+          role: 'seller',
+          disclosureVersion: 'manual-v1',
+          sellerWithholdingAcknowledged: true,
+          railReversibilityAcknowledged: true,
+          deadlineRiskAcknowledged: true,
+        },
+      },
+      { type: 'funding.wallet.connect', proposalId: 'prop-1' },
+    ],
+    `${tag}: proposal acknowledgeAndConnect dispatches exact acknowledge payload and funding.wallet.connect with selection`,
+  );
+  assert.deepEqual(propConnectRes, { ok: true, connectedAction: { type: 'funding.wallet.connect', proposalId: 'prop-1' } }, `${tag}: acknowledgeAndConnect returns connect dispatch result`);
 
   // Already acknowledged proposal skips duplicate acknowledge!
   dispatched.length = 0;
   await acknowledgeSolanaRisk(fakeController, { proposalId: 'prop-1' });
   assert.equal(dispatched.length, 0, `${tag}: already acknowledged proposal skips dispatch`);
 
-  await acknowledgeAndConnect(fakeController, { tradeId: termsHash });
-  assert.equal(dispatched.length, 2, `${tag}: trade acknowledgeAndConnect dispatches acknowledge then wallet.connect`);
-  assert.equal(dispatched[0].acknowledgement.role, 'buyer', `${tag}: trade acknowledges view.role`);
-  assert.equal(dispatched[1].type, 'wallet.connect', `${tag}: trade connect uses wallet.connect`);
+  // Failed manualRisk.acknowledge dispatch MUST throw AssertionError (kills M9.06)!
+  nextAckResult = { ok: false, code: 'DENIED' };
+  await assert.rejects(
+    () => acknowledgeSolanaRisk(fakeController, { tradeId: termsHash }),
+    assert.AssertionError,
+    `${tag}: failed manualRisk.acknowledge dispatch fails closed with AssertionError`,
+  );
+  nextAckResult = { ok: true };
+  dispatched.length = 0;
+
+  const tradeConnectRes = await acknowledgeAndConnect(fakeController, { tradeId: termsHash });
+  assert.deepEqual(
+    dispatched,
+    [
+      {
+        type: 'manualRisk.acknowledge',
+        acknowledgement: {
+          termsHash,
+          role: 'buyer',
+          disclosureVersion: 'manual-v1',
+          sellerWithholdingAcknowledged: true,
+          railReversibilityAcknowledged: true,
+          deadlineRiskAcknowledged: true,
+        },
+      },
+      { type: 'wallet.connect', tradeId: termsHash },
+    ],
+    `${tag}: trade acknowledgeAndConnect dispatches exact buyer acknowledge payload and wallet.connect with tradeId`,
+  );
+  assert.deepEqual(tradeConnectRes, { ok: true, connectedAction: { type: 'wallet.connect', tradeId: termsHash } }, `${tag}: trade acknowledgeAndConnect returns connect dispatch result`);
 
   await assert.rejects(() => acknowledgeSolanaRisk(fakeController, { tradeId: 'missing' }), assert.AssertionError, `${tag}: missing selection fails assertion`);
 
-  // assertSolanaRiskRecord deterministic ID & strict payload verification!
+  // 3b. acknowledgeSolanaRiskInBrowser(section) against deterministic fake Playwright locator (kills C5 / M9.08)!
+  const makeFakeRiskSection = ({ attr = 'pending', checkboxCount = 3, preCheckedIndex = -1, preEnabledAt = -1 } = {}) => {
+    const events = [];
+    const checked = Array.from({ length: checkboxCount }, (_, i) => i === preCheckedIndex);
+    let currentAttr = attr;
+    let clicked = false;
+    const riskLocator = {
+      waitFor: async () => { events.push('risk.waitFor'); },
+      getAttribute: async name => {
+        events.push(`risk.getAttribute:${name}`);
+        assert.equal(name, 'data-manual-risk', `${tag}: browser risk checks data-manual-risk attribute`);
+        return currentAttr;
+      },
+      getByRole: (role, opts) => {
+        if (role === 'button') {
+          events.push(`button:${opts?.name}:exact=${opts?.exact}`);
+          assert.equal(opts?.name, 'Acknowledge settlement risks', `${tag}: exact acknowledge button label`);
+          assert.equal(opts?.exact, true, `${tag}: exact button match enabled`);
+          return {
+            isDisabled: async () => {
+              const checkedCount = checked.filter(Boolean).length;
+              if (preEnabledAt === checkedCount) return false;
+              return checkedCount < checkboxCount;
+            },
+            click: async () => {
+              events.push('button.click');
+              clicked = true;
+              currentAttr = 'acknowledged';
+            },
+          };
+        }
+        if (role === 'checkbox') {
+          return {
+            count: async () => checkboxCount,
+            nth: i => ({
+              isChecked: async () => checked[i],
+              check: async () => {
+                events.push(`check:${i}`);
+                checked[i] = true;
+              },
+            }),
+          };
+        }
+        throw new Error(`unexpected role ${role}`);
+      },
+    };
+    const section = {
+      locator: sel => {
+        events.push(`locator:${sel}`);
+        if (sel === '[data-manual-risk]') return riskLocator;
+        if (sel === '[data-manual-risk="acknowledged"]') {
+          return {
+            waitFor: async () => {
+              events.push('ack.waitFor');
+              assert.equal(currentAttr, 'acknowledged', `${tag}: acknowledged locator waits until acknowledged`);
+            },
+          };
+        }
+        throw new Error(`unexpected selector ${sel}`);
+      },
+    };
+    return { section, events, getClicked: () => clicked };
+  };
+
+  // Already acknowledged early return!
+  const alreadyAck = makeFakeRiskSection({ attr: 'acknowledged' });
+  await acknowledgeSolanaRiskInBrowser(alreadyAck.section);
+  assert.deepEqual(alreadyAck.events, ['locator:[data-manual-risk]', 'risk.waitFor', 'risk.getAttribute:data-manual-risk'], `${tag}: already acknowledged browser section returns early without clicking`);
+
+  // Pending happy path: checks 3 boxes sequentially while disabled, clicks button, waits for acknowledged!
+  const pendingAck = makeFakeRiskSection({ attr: 'pending' });
+  await acknowledgeSolanaRiskInBrowser(pendingAck.section);
+  assert.equal(pendingAck.getClicked(), true, `${tag}: browser risk acknowledgement clicks button after checking all 3 boxes`);
+  assert.deepEqual(
+    pendingAck.events,
+    [
+      'locator:[data-manual-risk]',
+      'risk.waitFor',
+      'risk.getAttribute:data-manual-risk',
+      'button:Acknowledge settlement risks:exact=true',
+      'check:0',
+      'check:1',
+      'check:2',
+      'button.click',
+      'locator:[data-manual-risk="acknowledged"]',
+      'ack.waitFor',
+    ],
+    `${tag}: browser risk acknowledgement follows exact ordered UI interaction sequence`,
+  );
+
+  // Refusal cases: wrong checkbox count, pre-checked box, pre-enabled button!
+  for (const [label, opts] of [
+    ['wrong-checkbox-count', { checkboxCount: 2 }],
+    ['pre-checked-box', { preCheckedIndex: 1 }],
+    ['pre-enabled-button', { preEnabledAt: 0 }],
+  ]) {
+    const badSec = makeFakeRiskSection(opts);
+    await assert.rejects(() => acknowledgeSolanaRiskInBrowser(badSec.section), assert.AssertionError, `${tag} browserRiskBad=${label}: throws AssertionError`);
+  }
+
+  // 3c. assertSolanaRiskRecord deterministic ID & strict payload verification (kills M9.12, M9.14, M9.15)!
   const expectedRiskId = sha256Hex(`p2p-offramp/solana-local-manual-risk/v1:manual-v1:${profileId}:seller:${termsHash}`).slice(0, 32);
   const encodeConsent = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
   const validConsent = {
@@ -1257,12 +1982,23 @@ test('PBT: localnet-manual-risk, localnet-send-evidence & solana-localnet-manual
   };
   const validRecord = { id: expectedRiskId, kind: 'preference', schemaVersion: 1, payload: encodeConsent(validConsent) };
   assert.doesNotThrow(() => assertSolanaRiskRecord({ records: [validRecord] }, profileId, termsHash, 'seller'), `${tag}: valid Solana risk record passes`);
+  // acceptedAtLocalMs === 0 lower bound MUST pass (kills M9.12)!
+  assert.doesNotThrow(
+    () => assertSolanaRiskRecord({ records: [{ ...validRecord, payload: encodeConsent({ ...validConsent, acceptedAtLocalMs: 0 }) }] }, profileId, termsHash, 'seller'),
+    `${tag}: acceptedAtLocalMs === 0 boundary passes`,
+  );
 
   for (const [label, recs] of [
     ['missing-record', []],
     ['wrong-kind', [{ ...validRecord, kind: 'trade' }]],
     ['wrong-schemaVersion', [{ ...validRecord, schemaVersion: 2 }]],
-    ['false-ack', [{ ...validRecord, payload: encodeConsent({ ...validConsent, deadlineRiskAcknowledged: false }) }]],
+    ['wrong-version', [{ ...validRecord, payload: encodeConsent({ ...validConsent, version: 2 }) }]],
+    ['wrong-termsHash', [{ ...validRecord, payload: encodeConsent({ ...validConsent, termsHash: randHex(rng, 32) }) }]],
+    ['wrong-role', [{ ...validRecord, payload: encodeConsent({ ...validConsent, role: 'buyer' }) }]],
+    ['wrong-disclosureVersion', [{ ...validRecord, payload: encodeConsent({ ...validConsent, disclosureVersion: 'manual-v2' }) }]],
+    ['false-withholding-ack', [{ ...validRecord, payload: encodeConsent({ ...validConsent, sellerWithholdingAcknowledged: false }) }]],
+    ['false-reversibility-ack', [{ ...validRecord, payload: encodeConsent({ ...validConsent, railReversibilityAcknowledged: false }) }]],
+    ['false-deadline-ack', [{ ...validRecord, payload: encodeConsent({ ...validConsent, deadlineRiskAcknowledged: false }) }]],
     ['extra-field', [{ ...validRecord, payload: encodeConsent({ ...validConsent, extra: 1 }) }]],
     ['string-timestamp', [{ ...validRecord, payload: encodeConsent({ ...validConsent, acceptedAtLocalMs: '123' }) }]],
   ]) {
@@ -1278,12 +2014,13 @@ test('PBT: localnet-manual-risk, localnet-send-evidence & solana-localnet-manual
 // ============================================================================
 // TEST 8: scripts/lib/solana-localnet-payout-diagnostics.mjs
 // ============================================================================
-test('PBT: solana-localnet-payout-diagnostics failure-only sanitization, DOM readUi, bounds & terminal predecessor oracle', async () => {
+test('PBT: solana-localnet-payout-diagnostics failure-only sanitization, DOM readUi, bounds & terminal predecessor oracle', async t => {
   const seed = 0x10980001;
   const rng = mulberry32(seed);
   const tag = `seed=0x${seed.toString(16)} tag=solana-payout-diagnostics`;
 
   const tradeId = randHex(rng, 32);
+  const otherTradeId = randHex(rng, 32);
   const seller = base58Encode(randBytes(rng, 32));
 
   const makeFixture = (overrides = {}) => ({
@@ -1313,6 +2050,7 @@ test('PBT: solana-localnet-payout-diagnostics failure-only sanitization, DOM rea
     },
     vault: async () => ({
       intents: [
+        { binding: { tradeId: otherTradeId }, action: 'release', state: 'sendMarked' },
         { binding: { tradeId }, action: 'release', state: 'finalized' },
         { binding: { tradeId }, action: 'payout', state: 'prepared' },
       ],
@@ -1331,7 +2069,7 @@ test('PBT: solana-localnet-payout-diagnostics failure-only sanitization, DOM rea
   assert.equal(ret, 'admitted-ok', `${tag}: success path returns operation value`);
   assert.equal(logs.length, 0, `${tag}: success path emits zero diagnostic logs`);
 
-  // Mutating sends/prompts/walletConnects during operation MUST fail & emit diagnostic record!
+  // Mutating sends/prompts/walletConnects during operation MUST fail & emit diagnostic record (and default stage='payout-click', kills M10.16)!
   for (const [label, mutate, expectedFlag] of [
     ['unexpected-send', f => f.chain.summary.appSends.push('tx1'), 'sendsUnchanged'],
     ['unexpected-prompt', f => f.prompts.push('p1'), 'promptsUnchanged'],
@@ -1349,10 +2087,11 @@ test('PBT: solana-localnet-payout-diagnostics failure-only sanitization, DOM rea
       `${tag} sideEffect=${label}: fails admission assertion`,
     );
     assert.equal(logs.length, 1, `${tag} sideEffect=${label}: emits diagnostic record`);
+    assert.equal(logs[0].stage, 'payout-click', `${tag} sideEffect=${label}: omitted stage defaults to payout-click`);
     assert.equal(logs[0].counts[expectedFlag], false, `${tag} sideEffect=${label}: diagnostic marks ${expectedFlag}=false`);
   }
 
-  // 2. Failure capture sanitizes unknown categories, bounds intents<=32 & conditions<=8, preserves original error!
+  // 2. Failure capture sanitizes unknown categories (including phase/chainState/coercion helpers), filters foreign tradeId, bounds intents<=32 & conditions<=8!
   logs.length = 0;
   const origErr = new Error('ORIGINAL_FAILURE_MUST_PROPAGATE');
   const failFixture = makeFixture();
@@ -1380,26 +2119,100 @@ test('PBT: solana-localnet-payout-diagnostics failure-only sanitization, DOM rea
   assert.equal(diag.ui.conditions.length, 8, `${tag}: ui conditions truncated to MAX_CONDITIONS=8`);
   assert.equal(diag.ui.conditions[1], 'unrecognized', `${tag}: unknown condition string sanitized (no secret leak)`);
   assert.equal(JSON.stringify(diag).includes('PRIVATE_SECRET_TEXT'), false, `${tag}: raw secret never appears in diagnostic JSON`);
-  assert.equal(diag.journal.precedingFinalized, true, `${tag}: journal detects precedingFinalized=true`);
-  assert.equal(diag.journal.precedingUnresolved, false, `${tag}: journal detects precedingUnresolved=false`);
-  assert.equal(diag.journal.otherUnresolved, true, `${tag}: journal detects otherUnresolved=true`);
+  // Foreign-tradeId intent MUST be excluded (kills M10.12), plus exact count/truncated/intents (kills M10.13)!
+  assert.deepEqual(
+    diag.journal,
+    {
+      status: 'available',
+      count: 2,
+      truncated: false,
+      intents: [
+        { action: 'release', state: 'finalized' },
+        { action: 'payout', state: 'prepared' },
+      ],
+      precedingFinalized: true,
+      precedingUnresolved: false,
+      otherUnresolved: true,
+    },
+    `${tag}: journal filters foreign tradeId and projects exact count, truncated, intents & flags`,
+  );
 
-  // 3. Execute browser-side readUi directly against synthetic document (restored in try/finally) AND verify unavailable/timed-out/throwing-log resilience!
+  // 2b. Coercion/sanitization edge cases: non-boolean/negative/null/unknown phase & chainState + precedingUnresolved=true / otherUnresolved=false (kills M10.01..M10.03, M10.09..M10.10, M10.14..M10.15)!
+  logs.length = 0;
+  const edgeFixture = makeFixture({
+    page: {
+      evaluate: async () => ({
+        mainPresent: 1,
+        profilePresent: 'yes',
+        cardPresent: null,
+        phase: 'SECRET_PHASE',
+        busy: null,
+        walletTradeMatched: false,
+        walletAccountMatched: false,
+        chainState: 'SECRET_CHAIN_STATE',
+        paidOut: undefined,
+        payoutPresent: false,
+        payoutEnabled: null,
+        reviewPresent: false,
+        alertPresent: false,
+        intentCount: -5,
+        intentsTruncated: false,
+        intents: [],
+        conditions: [],
+      }),
+    },
+    vault: async () => ({
+      intents: [
+        { binding: { tradeId }, action: 'release', state: 'sendMarked' },
+        { binding: { tradeId }, action: 'fund', state: 'finalized' },
+      ],
+    }),
+  });
+  await assert.rejects(
+    () => withSolanaPayoutDiagnostics(
+      { fixture: edgeFixture, tradeId, scenario: null, stage: null, precedingAction: 'release' },
+      async () => { throw origErr; },
+      { log: rec => logs.push(rec) },
+    ),
+    err => err === origErr,
+    `${tag}: edge coercion fixture rethrows original error`,
+  );
+  assert.equal(logs[0].scenario, null, `${tag}: null scenario stays null (not unrecognized, kills M10.01)`);
+  assert.equal(logs[0].stage, null, `${tag}: explicit null stage stays null`);
+  assert.equal(logs[0].ui.mainPresent, null, `${tag}: non-boolean truthy mainPresent coerces to null (kills M10.02)`);
+  assert.equal(logs[0].ui.profilePresent, null, `${tag}: non-boolean string profilePresent coerces to null`);
+  assert.equal(logs[0].ui.phase, 'unrecognized', `${tag}: unknown phase sanitized to unrecognized (kills M10.09)`);
+  assert.equal(logs[0].ui.chainState, 'unrecognized', `${tag}: unknown chainState sanitized to unrecognized (kills M10.10)`);
+  assert.equal(logs[0].ui.intentCount, null, `${tag}: negative intentCount coerces to null (kills M10.03)`);
+  assert.equal(logs[0].journal.precedingFinalized, false, `${tag}: journal precedingFinalized=false`);
+  assert.equal(logs[0].journal.precedingUnresolved, true, `${tag}: journal precedingUnresolved=true (kills M10.14)`);
+  assert.equal(logs[0].journal.otherUnresolved, false, `${tag}: journal otherUnresolved=false (kills M10.15)`);
+
+  // 3. Execute browser-side readUi directly against synthetic document with decoys, unshadowed nodeType===3, true flags & absent-DOM nulls (kills C6 + M10.04..M10.08)!
   const prevDoc = globalThis.document;
   try {
-    const btn = { textContent: 'Review separate payout', disabled: false };
-    const li = { childNodes: [{ nodeType: 3, textContent: 'release: finalized ' }, { nodeType: 1, textContent: 'SECRET_SIG_IN_CODE_NODE' }] };
+    const decoyCard = {
+      getAttribute: k => ({ 'data-trade-id': otherTradeId, 'data-chain-state': 'funded', 'data-paid-out': 'false' }[k] ?? null),
+      querySelectorAll: () => [],
+    };
+    const decoyBtn = { textContent: 'Cancel trade', disabled: true };
+    const payoutBtn = { textContent: 'Review separate payout', disabled: false };
+    const liClean = { childNodes: [{ nodeType: 3, textContent: 'release: finalized ' }, { nodeType: 1, textContent: 'SECRET_SIG_IN_CODE_NODE' }] };
+    // Unshadowed nodeType===3 check (kills M10.08): text node ends at 'release: ', element node supplies 'finalized'!
+    // When nodeType===3 is enforced, prefix is 'release: ' so state is undefined -> null; if unfiltered, it parses 'finalized'!
+    const liElementLeak = { childNodes: [{ nodeType: 3, textContent: 'release: ' }, { nodeType: 1, textContent: 'finalized' }] };
+    const decoyP = { textContent: 'Status notice: vault-frozen' };
     const condP = { textContent: 'Payout condition: rent-shortfall, secret-raw-text' };
     const card = {
-      getAttribute: k => ({ 'data-trade-id': tradeId, 'data-chain-state': 'released', 'data-paid-out': 'false' }[k] ?? null),
-      querySelectorAll: sel => (sel === 'button' ? [btn] : sel === 'ul > li' ? [li] : sel === 'p' ? [condP] : []),
+      getAttribute: k => ({ 'data-trade-id': tradeId, 'data-chain-state': 'released', 'data-paid-out': 'true' }[k] ?? null),
+      querySelectorAll: sel => (sel === 'button' ? [decoyBtn, payoutBtn] : sel === 'ul > li' ? [liClean, liElementLeak] : sel === 'p' ? [decoyP, condP] : []),
     };
     const main = {
-      getAttribute: k => ({ 'data-profile-id': 'p1', 'data-phase': 'ready', 'aria-busy': 'false', 'data-wallet-trade': tradeId, 'data-wallet-account': seller }[k] ?? null),
+      getAttribute: k => ({ 'data-profile-id': 'p1', 'data-phase': 'ready', 'aria-busy': 'true', 'data-wallet-trade': tradeId, 'data-wallet-account': seller }[k] ?? null),
     };
     globalThis.document = {
       querySelector: sel => (sel === 'main' ? main : null),
-      querySelectorAll: sel => (sel === '[data-trade-id]' ? [card] : []),
+      querySelectorAll: sel => (sel === '[data-trade-id]' ? [decoyCard, card] : []),
     };
     logs.length = 0;
     const domFixture = makeFixture({
@@ -1415,17 +2228,45 @@ test('PBT: solana-localnet-payout-diagnostics failure-only sanitization, DOM rea
       err => err === origErr,
       `${tag}: DOM readUi + unavailable vault still rethrows original error`,
     );
-    assert.equal(logs[0].ui.payoutEnabled, true, `${tag}: readUi reads button enabled state`);
-    assert.deepEqual(logs[0].ui.intents, [{ action: 'release', state: 'finalized' }], `${tag}: readUi reads only text-node prefix, ignoring <code> element`);
-    assert.deepEqual(logs[0].ui.conditions, ['rent-shortfall', 'unrecognized'], `${tag}: readUi + sanitizeUi scrubs unknown condition`);
+    assert.equal(logs[0].ui.cardPresent, true, `${tag}: readUi selects exact matching data-trade-id card past decoy (kills M10.04)`);
+    assert.equal(logs[0].ui.busy, true, `${tag}: readUi flag('true') parses aria-busy='true' -> true (kills M10.07)`);
+    assert.equal(logs[0].ui.paidOut, true, `${tag}: readUi flag('true') parses data-paid-out='true' -> true`);
+    assert.equal(logs[0].ui.payoutEnabled, true, `${tag}: readUi selects Review separate payout button past disabled decoy (kills M10.05)`);
+    assert.deepEqual(
+      logs[0].ui.intents,
+      [
+        { action: 'release', state: 'finalized' },
+        { action: null, state: null },
+      ],
+      `${tag}: readUi ignores element childNodes (unshadowed kill of M10.08)`,
+    );
+    assert.deepEqual(logs[0].ui.conditions, ['rent-shortfall', 'unrecognized'], `${tag}: readUi filters only 'Payout condition:' <p> nodes past decoy (kills M10.06)`);
     assert.equal(JSON.stringify(logs[0]).includes('SECRET_SIG_IN_CODE_NODE'), false, `${tag}: <code> element content never leaked`);
     assert.deepEqual(logs[0].journal, { status: 'unavailable' }, `${tag}: throwing vault yields status=unavailable`);
+
+    // Absent DOM main & card: phase/chainState/busy/paidOut stay null (kills M10.01)!
+    globalThis.document = { querySelector: () => null, querySelectorAll: () => [] };
+    logs.length = 0;
+    await assert.rejects(
+      () => withSolanaPayoutDiagnostics(
+        { fixture: domFixture, tradeId, scenario: 'refund', precedingAction: 'refund' },
+        async () => { throw origErr; },
+        { log: rec => logs.push(rec) },
+      ),
+      err => err === origErr,
+      `${tag}: absent DOM still rethrows original error`,
+    );
+    assert.equal(logs[0].ui.mainPresent, false, `${tag}: absent DOM sets mainPresent=false`);
+    assert.equal(logs[0].ui.phase, null, `${tag}: absent DOM keeps phase=null`);
+    assert.equal(logs[0].ui.chainState, null, `${tag}: absent DOM keeps chainState=null`);
+    assert.equal(logs[0].ui.busy, null, `${tag}: absent DOM keeps busy=null`);
+    assert.equal(logs[0].ui.paidOut, null, `${tag}: absent DOM keeps paidOut=null`);
   } finally {
     if (prevDoc === undefined) delete globalThis.document;
     else globalThis.document = prevDoc;
   }
 
-  // Hung observers hit captureTimeoutMs cleanly & throwing logger never masks original error!
+  // Hung observers hit captureTimeoutMs cleanly & invalid/oversized captureTimeoutMs clamps to 2000ms (kills M10.20)!
   logs.length = 0;
   const hungFixture = makeFixture({
     page: { evaluate: () => new Promise(() => {}) },
@@ -1443,12 +2284,78 @@ test('PBT: solana-localnet-payout-diagnostics failure-only sanitization, DOM rea
   assert.deepEqual(logs[0].ui, { status: 'timed-out' }, `${tag}: hung UI observer resolves timed-out`);
   assert.deepEqual(logs[0].journal, { status: 'timed-out' }, `${tag}: hung vault observer resolves timed-out`);
 
-  // 4. assertPayoutJournalTerminal!
+  // Verify captureTimeoutMs validation (-1 / NaN -> fallback 2000ms; 50_000 -> clamped to 2000ms) deterministically via t.mock.timers!
+  t.mock.timers.enable();
+  try {
+    for (const [label, badTimeout] of [['negative', -1], ['nan', Number.NaN]]) {
+      logs.length = 0;
+      const tickFixture = makeFixture({
+        page: {
+          evaluate: async () => {
+            t.mock.timers.tick(50);
+            return { mainPresent: true };
+          },
+        },
+        vault: async () => ({ intents: [] }),
+      });
+      await assert.rejects(
+        () => withSolanaPayoutDiagnostics(
+          { fixture: tickFixture, tradeId, scenario: 'initial-release', precedingAction: 'release' },
+          async () => { throw origErr; },
+          { captureTimeoutMs: badTimeout, log: rec => logs.push(rec) },
+        ),
+        err => err === origErr,
+        `${tag} timeoutFallback=${label}: rethrows original error`,
+      );
+      assert.equal(logs[0].ui.status, 'available', `${tag} timeoutFallback=${label}: invalid captureTimeoutMs falls back to 2000ms instead of firing at 50ms`);
+    }
+
+    // Oversized captureTimeoutMs=50_000 MUST clamp to <= 2000ms!
+    logs.length = 0;
+    const clampFixture = makeFixture({
+      page: {
+        evaluate: () => {
+          t.mock.timers.tick(2000);
+          return new Promise(() => {});
+        },
+      },
+      vault: () => new Promise(() => {}),
+    });
+    await assert.rejects(
+      () => withSolanaPayoutDiagnostics(
+        { fixture: clampFixture, tradeId, scenario: 'initial-release', precedingAction: 'release' },
+        async () => { throw origErr; },
+        { captureTimeoutMs: 50_000, log: rec => logs.push(rec) },
+      ),
+      err => err === origErr,
+      `${tag} timeoutClamp: rethrows original error`,
+    );
+    assert.deepEqual(logs[0].ui, { status: 'timed-out' }, `${tag} timeoutClamp: captureTimeoutMs=50_000 clamped to 2000ms`);
+  } finally {
+    t.mock.timers.reset();
+  }
+
+  // 4. assertPayoutJournalTerminal — covers release, refund, failed/dropped terminals, and unrelated unresolved actions (kills M10.21..M10.23)!
   const goodIntents = [
     { binding: { tradeId }, action: 'release', state: 'cancelled', intentId: 'id-1' },
+    { binding: { tradeId }, action: 'release', state: 'failed', intentId: 'id-f' },
+    { binding: { tradeId }, action: 'release', state: 'dropped', intentId: 'id-d' },
     { binding: { tradeId }, action: 'release', state: 'finalized', intentId: 'id-2' },
+    { binding: { tradeId }, action: 'payout', state: 'prepared', intentId: 'id-p' },
   ];
-  assert.doesNotThrow(() => assertPayoutJournalTerminal(goodIntents, tradeId, 'release', 'id-2'), `${tag}: terminal finalized release with matching expectedIntentId passes`);
+  assert.doesNotThrow(
+    () => assertPayoutJournalTerminal(goodIntents, tradeId, 'release', 'id-2'),
+    `${tag}: terminal release with cancelled/failed/dropped history and unrelated unresolved payout passes`,
+  );
+  const refundIntents = [
+    { binding: { tradeId }, action: 'refund', state: 'failed', intentId: 'ref-1' },
+    { binding: { tradeId }, action: 'refund', state: 'dropped', intentId: 'ref-2' },
+    { binding: { tradeId }, action: 'refund', state: 'finalized', intentId: 'ref-3' },
+  ];
+  assert.doesNotThrow(
+    () => assertPayoutJournalTerminal(refundIntents, tradeId, 'refund', 'ref-3'),
+    `${tag}: terminal finalized refund with failed/dropped predecessors passes`,
+  );
   for (const [label, intents, act, expId] of [
     ['bad-action-fund', goodIntents, 'fund', null],
     ['bad-action-payout', goodIntents, 'payout', null],
@@ -1468,28 +2375,34 @@ test('PBT: solana withheld-send HTTP 503 response & warmed transport qualificati
   const seed = 0x10990001;
   const tag = `seed=0x${seed.toString(16)} tag=solana-withheld-send-transport`;
 
-  // 1. rejectWithheldSolanaSend over a REAL loopback HTTP server!
+  // 1. rejectWithheldSolanaSend over a REAL loopback HTTP server — fixed headers MUST override caller headers (kills M11.03)!
   await withLoopbackServer((_req, res) => {
-    rejectWithheldSolanaSend(res, { 'X-Custom-Fixture': 'withheld-1', 'Access-Control-Allow-Origin': '*' });
+    rejectWithheldSolanaSend(res, {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'public',
+      'Content-Length': '999',
+      'X-Custom-Fixture': 'withheld-1',
+      'Access-Control-Allow-Origin': '*',
+    });
   }, async url => {
     const resp = await fetch(url);
     const body = await resp.text();
     assert.equal(resp.status, 503, `${tag}: rejectWithheldSolanaSend returns HTTP 503`);
-    assert.equal(resp.headers.get('content-type'), 'text/plain', `${tag}: Content-Type is text/plain`);
-    assert.equal(resp.headers.get('cache-control'), 'no-store', `${tag}: Cache-Control is no-store`);
-    assert.equal(resp.headers.get('content-length'), String(Buffer.byteLength('Acknowledgment unavailable.')), `${tag}: exact Content-Length`);
-    assert.equal(resp.headers.get('x-custom-fixture'), 'withheld-1', `${tag}: preserves caller headers`);
+    assert.equal(resp.headers.get('content-type'), 'text/plain', `${tag}: fixed Content-Type=text/plain overrides caller header`);
+    assert.equal(resp.headers.get('cache-control'), 'no-store', `${tag}: fixed Cache-Control=no-store overrides caller header`);
+    assert.equal(resp.headers.get('content-length'), String(Buffer.byteLength('Acknowledgment unavailable.')), `${tag}: fixed exact Content-Length overrides caller header`);
+    assert.equal(resp.headers.get('x-custom-fixture'), 'withheld-1', `${tag}: preserves non-conflicting caller headers`);
     assert.equal(body, 'Acknowledgment unavailable.', `${tag}: exact HTTP 503 body`);
   });
 
-  // 2. qualifyWarmedSolanaTransport constants, cold->warm retry, totals aggregation, exhaustion & non-retryable invariant failures!
+  // 2. qualifyWarmedSolanaTransport constants, warm window [0..WARM_READS-1] vs warm[WARM_READS], trials[] payloads, totals, exhaustion & non-retryable failures (kills H2)!
   assert.equal(WARM_READS, 8, `${tag}: WARM_READS === 8`);
   assert.equal(MAX_TRANSPORT_TRIALS, 8, `${tag}: MAX_TRANSPORT_TRIALS === 8`);
 
-  const makeTrial = (warmed, overrides = {}) => ({
+  const makeTrial = (sendSocket, overrides = {}) => ({
     observed: { applicationCalls: 1, fetchCalls: 1, fetchFailures: 0, statuses: [503], refusal: 'RPC_UNAVAILABLE' },
     warm: Array.from({ length: WARM_READS + 1 }, (_, i) => ({ socket: 10 + i })),
-    sends: [{ socket: warmed ? 13 : 99 }],
+    sends: [{ socket: sendSocket }],
     completed: [503],
     errors: [],
     pageErrors: [],
@@ -1497,15 +2410,69 @@ test('PBT: solana withheld-send HTTP 503 response & warmed transport qualificati
     ...overrides,
   });
 
-  // Trials 1 & 2 cold, Trial 3 warmed -> qualifies on trial 3 with exact aggregated totals!
+  // Trial 1: sendSocket === warm[WARM_READS].socket (18, 9th read) -> MUST remain cold (kills M12.11)!
+  // Trial 2: sendSocket === 99 (unseen) -> cold!
+  // Trial 3: sendSocket === warm[0].socket (10, 1st warm read) -> MUST qualify as warmed (kills M12.12)!
   const seenNumbers = [];
   const qualified = await qualifyWarmedSolanaTransport(async num => {
     seenNumbers.push(num);
-    return makeTrial(num === 3);
+    if (num === 1) return makeTrial(10 + WARM_READS);
+    if (num === 2) return makeTrial(99);
+    return makeTrial(10);
   });
   assert.deepEqual(seenNumbers, [1, 2, 3], `${tag}: runs sequential trials 1..3 until warmed`);
   assert.equal(qualified.qualifiedTrial, 3, `${tag}: qualifiedTrial === 3`);
-  assert.equal(qualified.trials.length, 3, `${tag}: retains all 3 trial records`);
+  assert.deepEqual(
+    qualified.trials,
+    [
+      {
+        number: 1,
+        applicationCalls: 1,
+        fetchCalls: 1,
+        fetchFailures: 0,
+        statuses: [503],
+        refusal: 'RPC_UNAVAILABLE',
+        warmedConnection: false,
+        warmSockets: [10, 11, 12, 13, 14, 15, 16, 17],
+        sendSocket: 18,
+        physicalSendPosts: 1,
+        completedStatuses: [503],
+        unexpectedRequests: 0,
+        fixtureErrors: 0,
+      },
+      {
+        number: 2,
+        applicationCalls: 1,
+        fetchCalls: 1,
+        fetchFailures: 0,
+        statuses: [503],
+        refusal: 'RPC_UNAVAILABLE',
+        warmedConnection: false,
+        warmSockets: [10, 11, 12, 13, 14, 15, 16, 17],
+        sendSocket: 99,
+        physicalSendPosts: 1,
+        completedStatuses: [503],
+        unexpectedRequests: 0,
+        fixtureErrors: 0,
+      },
+      {
+        number: 3,
+        applicationCalls: 1,
+        fetchCalls: 1,
+        fetchFailures: 0,
+        statuses: [503],
+        refusal: 'RPC_UNAVAILABLE',
+        warmedConnection: true,
+        warmSockets: [10, 11, 12, 13, 14, 15, 16, 17],
+        sendSocket: 10,
+        physicalSendPosts: 1,
+        completedStatuses: [503],
+        unexpectedRequests: 0,
+        fixtureErrors: 0,
+      },
+    ],
+    `${tag}: retains exact per-trial socket window and telemetry records (kills M12.11..M12.14)`,
+  );
   assert.deepEqual(
     qualified.totals,
     {
@@ -1522,16 +2489,20 @@ test('PBT: solana withheld-send HTTP 503 response & warmed transport qualificati
 
   // 8 consecutive cold trials -> throws with .trials.length === 8!
   await assert.rejects(
-    () => qualifyWarmedSolanaTransport(async () => makeTrial(false)),
+    () => qualifyWarmedSolanaTransport(async () => makeTrial(99)),
     err => err.message.includes('No actual warmed connection in 8') && Array.isArray(err.trials) && err.trials.length === 8,
     `${tag}: 8 cold trials exhausts MAX_TRANSPORT_TRIALS and attaches all 8 trial records`,
   );
 
-  // Invariant violations MUST fail IMMEDIATELY on trial 1 without retrying!
+  // Invariant violations (including bad sockets inside warm[], kills M12.09) MUST fail IMMEDIATELY on trial 1 without retrying!
+  const warmWithZero = Array.from({ length: WARM_READS + 1 }, (_, i) => ({ socket: i === 2 ? 0 : 10 + i }));
+  const warmWithFloat = Array.from({ length: WARM_READS + 1 }, (_, i) => ({ socket: i === 0 ? 1.5 : 10 + i }));
   for (const [label, override] of [
     ['two-app-calls', { observed: { applicationCalls: 2, fetchCalls: 1, fetchFailures: 0, statuses: [503], refusal: 'RPC_UNAVAILABLE' } }],
     ['wrong-refusal', { observed: { applicationCalls: 1, fetchCalls: 1, fetchFailures: 0, statuses: [503], refusal: 'TIMEOUT' } }],
     ['wrong-warm-count', { warm: Array.from({ length: WARM_READS }, (_, i) => ({ socket: 10 + i })) }],
+    ['warm-zero-socket-id', { warm: warmWithZero }],
+    ['warm-float-socket-id', { warm: warmWithFloat }],
     ['two-physical-sends', { sends: [{ socket: 10 }, { socket: 10 }] }],
     ['wrong-completed', { completed: [200] }],
     ['fixture-error', { errors: ['err'] }],
@@ -1542,7 +2513,7 @@ test('PBT: solana withheld-send HTTP 503 response & warmed transport qualificati
   ]) {
     let attempts = 0;
     await assert.rejects(
-      () => qualifyWarmedSolanaTransport(async () => { attempts++; return makeTrial(true, override); }),
+      () => qualifyWarmedSolanaTransport(async () => { attempts++; return makeTrial(10, override); }),
       assert.AssertionError,
       `${tag} transportBad=${label}: fails invariant immediately`,
     );
