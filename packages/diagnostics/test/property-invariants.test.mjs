@@ -567,17 +567,34 @@ test('PBT: exact ring cap (500 vs 501), exact 7-day expiry boundary, corrupt-nei
     assert.deepEqual(second.value.warnings, [], `${ctx} clean second collect`);
   }
 
-  // Corrupt outer envelopes (non-JSON, wrong version, 501 events, >1 MiB ASCII & multi-byte UTF-8).
-  const overUtf8 = `{"v":1,"events":[],"pad":"${'é'.repeat(DIAGNOSTIC_LIMITS.bytes / 2 + 1)}"}`;
-  assert.ok(overUtf8.length < DIAGNOSTIC_LIMITS.bytes, `${ctxCap} utf8 char len < 1MiB`);
-  assert.ok(utf8.encode(overUtf8).length > DIAGNOSTIC_LIMITS.bytes, `${ctxCap} utf8 byte len > 1MiB`);
+  // Exact 1 MiB vs 1 MiB + 1 byte boundary on valid whitespace-padded JSON (tests diagnostics.ts:103 directly).
+  const oneGood = makeGood();
+  const baseValidJson = JSON.stringify({ v: 1, events: [oneGood] });
+  const baseBytes = utf8.encode(baseValidJson).length;
+  const exact1MiB = baseValidJson + ' '.repeat(DIAGNOSTIC_LIMITS.bytes - baseBytes);
+  const over1MiB = baseValidJson + ' '.repeat(DIAGNOSTIC_LIMITS.bytes + 1 - baseBytes);
+  assert.equal(utf8.encode(exact1MiB).length, DIAGNOSTIC_LIMITS.bytes, `${ctxCap} exact 1MiB byte len`);
+  assert.equal(utf8.encode(over1MiB).length, DIAGNOSTIC_LIMITS.bytes + 1, `${ctxCap} over 1MiB byte len`);
+
+  hCorrupt.setRaw(exact1MiB);
+  const at1MiB = hCorrupt.service.collectDiagnostics();
+  assert.equal(at1MiB.ok, true, `${ctxCap} exact 1MiB ok`);
+  assert.deepEqual(at1MiB.value.events, [oneGood], `${ctxCap} exact 1MiB retained`);
+  assert.deepEqual(at1MiB.value.warnings, [], `${ctxCap} exact 1MiB clean`);
+
+  hCorrupt.setRaw(over1MiB);
+  const above1MiB = hCorrupt.service.collectDiagnostics();
+  assert.equal(above1MiB.ok, true, `${ctxCap} over 1MiB recovers`);
+  assert.deepEqual(above1MiB.value.events, [], `${ctxCap} over 1MiB discarded`);
+  assert.deepEqual(above1MiB.value.warnings, ['DISCARDED_INVALID'], `${ctxCap} over 1MiB warning`);
+
+  // Corrupt outer envelopes (non-JSON, wrong version, 501 events, extra property).
   const arr501 = Array.from({ length: 501 }, () => makeGood());
   for (const raw of [
     '{broken',
     JSON.stringify({ v: 2, events: [] }),
     JSON.stringify({ v: 1, events: arr501 }),
-    'a'.repeat(DIAGNOSTIC_LIMITS.bytes + 1),
-    overUtf8,
+    JSON.stringify({ v: 1, events: [], pad: 'extra' }),
   ]) {
     hCorrupt.setRaw(raw);
     const res = hCorrupt.service.collectDiagnostics();
@@ -586,9 +603,12 @@ test('PBT: exact ring cap (500 vs 501), exact 7-day expiry boundary, corrupt-nei
     assert.deepEqual(res.value.warnings, ['DISCARDED_INVALID'], `${ctxCap} outer corrupt warning`);
   }
 
-  // External storage tampering between collect -> preview -> confirm & cross-instance isolation.
+  // Invalid non-empty previewExport selections, external storage tampering, & cross-instance isolation.
   assert.equal(hCorrupt.service.record(randInput(rng)).ok, true, `${ctxCap} seed tamper`);
   const snap = hCorrupt.service.collectDiagnostics().value;
+  for (const badSel of [[], [0, 0], [-1], [0.5], [snap.events.length], ['0'], null, {}]) {
+    assertFailure(hCorrupt.service.previewExport(snap, badSel), 'REDACTION_FAILED', `${ctxCap} bad selection ${JSON.stringify(badSel)}`);
+  }
   const prev = hCorrupt.service.previewExport(snap, [0]).value;
   hCorrupt.setRaw(JSON.stringify({ v: 1, events: [] }));
   assertFailure(hCorrupt.service.previewExport(snap, [0]), 'REDACTION_FAILED', `${ctxCap} external tamper blocks preview`);
@@ -611,6 +631,32 @@ test('PBT: release bounds, revocation purge, storage/clock faults, and secret-fr
     chainNamespace: 'none',
   };
 
+  // Missing, forged, or shallow-cloned release values fail closed without touching storage.read; clear remains available.
+  const fClone = fixture(m => { m.createdAt = 0; m.expiresAt = 2_592_000; });
+  const liveProof = await verifyRelease(fClone.bytes, fClone.envelope, [fClone.key], 0, { ...fClone.options, nowSeconds: () => 1500 });
+  assert.equal(liveProof.ok, true, `${ctxRel} live proof for clone test`);
+  for (const badRelease of [undefined, null, {}, { ...liveProof.value }]) {
+    let readCalls = 0;
+    let clearCalls = 0;
+    const svc = createDiagnostics({
+      release: badRelease,
+      storageSchema: 1,
+      nowSeconds: () => 1500,
+      storage: {
+        read() { readCalls++; return null; },
+        write() { assert.fail(`${ctxRel} write must not run`); },
+        clear() { clearCalls++; },
+      },
+    });
+    assertFailure(svc.record(sample), 'RELEASE_UNAVAILABLE', `${ctxRel} bad release record`);
+    const coll = svc.collectDiagnostics();
+    assert.equal(coll.ok, true, `${ctxRel} bad release collect ok`);
+    assert.deepEqual(coll.value, { configured: false, events: [], warnings: [] }, `${ctxRel} bad release unconfigured`);
+    assert.equal(svc.clearDiagnostics().ok, true, `${ctxRel} bad release clear ok`);
+    assert.equal(readCalls, 0, `${ctxRel} bad release never reads storage`);
+    assert.ok(clearCalls >= 2, `${ctxRel} bad release clear calls`);
+  }
+
   // Exact createdAt / expiresAt boundaries (verifyTime held valid at 1500 so diagnostics.ts own bounds are isolated).
   for (const [time, shouldWork, label] of [
     [999, false, 'createdAt-1'],
@@ -625,6 +671,34 @@ test('PBT: release bounds, revocation purge, storage/clock faults, and secret-fr
     } else {
       assertFailure(res, 'RELEASE_UNAVAILABLE', `${ctxRel} ${label}`);
     }
+  }
+
+  // Distinguish unclamped verifyRelease clock rollback (latches RELEASE_UNAVAILABLE & purges ring) from diagnostics-only rollback.
+  {
+    const ctxRb = 'seed=0x0d1c0003 tag=diag-verify-rollback';
+    let sharedTime = 2000;
+    let raw = null;
+    const fRb = fixture(m => { m.createdAt = 0; m.expiresAt = 2_592_000; });
+    const pRb = await verifyRelease(fRb.bytes, fRb.envelope, [fRb.key], 0, {
+      ...fRb.options,
+      nowSeconds: () => sharedTime,
+    });
+    assert.equal(pRb.ok, true, `${ctxRb} verify ok`);
+    const svcRb = createDiagnostics({
+      release: pRb.value,
+      storageSchema: 1,
+      nowSeconds: () => sharedTime,
+      storage: { read: () => raw, write: v => { raw = v; }, clear: () => { raw = null; } },
+    });
+    assert.equal(svcRb.record(sample).ok, true, `${ctxRb} seed record`);
+    assert.ok(raw && raw.length > 0, `${ctxRb} stored`);
+    // Roll shared clock backward -> verifyRelease detects rollback, latches failure, diagnostics purges ring.
+    sharedTime = 1500;
+    assertFailure(svcRb.record(sample), 'RELEASE_UNAVAILABLE', `${ctxRb} verify rollback refuses record`);
+    assert.equal(raw, null, `${ctxRb} verify rollback purged ring`);
+    const collRb = svcRb.collectDiagnostics();
+    assert.equal(collRb.ok, true, `${ctxRb} collect after verify rollback`);
+    assert.deepEqual(collRb.value, { configured: false, events: [], warnings: [] }, `${ctxRb} unconfigured after verify rollback`);
   }
 
   // Exact minStorageSchema / maxStorageSchema bounds.
@@ -657,8 +731,38 @@ test('PBT: release bounds, revocation purge, storage/clock faults, and secret-fr
   assertFailure(hThrowClock.service.record(sample), 'REDACTION_FAILED', `${ctxRel} throw clock`);
   assert.equal(hThrowClock.service.clearDiagnostics().ok, true, `${ctxRel} clear throw clock`);
 
+  // Live-release failed clearDiagnostics() MUST still bump epoch and invalidate prior snapshots & previews (diagnostics.ts:81).
+  {
+    const ctxClearEpoch = 'seed=0x0d1c0004 tag=diag-clear-fail-epoch';
+    let raw = null;
+    let clearFails = true;
+    const hLive = await createHarness({
+      createdAt: 1000,
+      expiresAt: 5000,
+      initialTime: 1500,
+      storageOverride: {
+        read: () => raw,
+        write: v => { raw = v; },
+        clear: () => {
+          if (clearFails) throw new Error('SECRET_CANARY live clear fail');
+          raw = null;
+        },
+      },
+    });
+    assert.equal(hLive.service.record(sample).ok, true, `${ctxClearEpoch} record`);
+    const snapLive = hLive.service.collectDiagnostics().value;
+    const prevLive = hLive.service.previewExport(snapLive, [0]).value;
+    assertFailure(hLive.service.clearDiagnostics(), 'STORAGE_UNAVAILABLE', `${ctxClearEpoch} clear throws`);
+    assert.ok(raw && raw.length > 0, `${ctxClearEpoch} data still in storage`);
+    // Release is still live and storage bytes are unchanged, yet epoch++ MUST invalidate snapLive & prevLive with REDACTION_FAILED!
+    assertFailure(hLive.service.previewExport(snapLive, [0]), 'REDACTION_FAILED', `${ctxClearEpoch} old snapshot invalidated by epoch++`);
+    assertFailure(hLive.service.confirmExport(prevLive), 'REDACTION_FAILED', `${ctxClearEpoch} old preview invalidated by epoch++`);
+    clearFails = false;
+    assert.equal(hLive.service.clearDiagnostics().ok, true, `${ctxClearEpoch} subsequent clear succeeds`);
+  }
+
   // Release revocation & expiry purge ring on every operation (record, collect, preview, confirm)
-  // AND when storage.clear() throws during purge, return STORAGE_UNAVAILABLE while still invalidating prior previews.
+  // AND when storage.clear() throws during purge, return STORAGE_UNAVAILABLE.
   for (const trigger of ['revoke', 'expire']) {
     for (const op of ['record', 'collect', 'preview', 'confirm']) {
       for (const clearThrows of [false, true]) {
@@ -711,12 +815,15 @@ test('PBT: release bounds, revocation purge, storage/clock faults, and secret-fr
           assert.equal(raw, null, `${ctx} purged`);
         }
 
-        // Even if release were somehow checked again, epoch bump permanently invalidated old preview.
+        // Release revocation/expiry latches permanently in verifyRelease, so subsequent confirmExport stays refused with exact code.
         if (trigger === 'revoke') current = true;
         else h.setTime(1500);
-        // Note: highWater stays >= 5000 for expire, so only for revoke is context live again; either way confirmExport MUST fail.
         const confirmAfter = h.service.confirmExport(prev);
-        assert.equal(confirmAfter.ok, false, `${ctx} prior preview permanently invalidated`);
+        assertFailure(
+          confirmAfter,
+          clearThrows ? 'STORAGE_UNAVAILABLE' : 'RELEASE_UNAVAILABLE',
+          `${ctx} prior preview refused after latched release failure`,
+        );
       }
     }
   }

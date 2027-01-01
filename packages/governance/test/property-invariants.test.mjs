@@ -391,6 +391,12 @@ test('PBT: governancePath, validateAuthorityDecision, validateProposal, and eval
   const baseProp = makeProposal(rngCap, { status: 'accepted' });
   assertCoreError(validateProposal({ ...baseProp, version: 2 }), 'UNSUPPORTED_VERSION', `${ctxCap} prop version`);
   assertCoreError(validateProposal({ ...baseProp, compatibleReaders: ids129 }), 'LIMIT_EXCEEDED', `${ctxCap} prop 129 limit`);
+  assertCoreError(validateProposal({ ...baseProp, status: 'historical' }), 'INVALID_INPUT', `${ctxCap} prop historical missing supersededBy`);
+  assertCoreError(
+    validateProposal({ ...baseProp, supersededBy: 'docs/index.md' }),
+    'INVALID_INPUT',
+    `${ctxCap} prop non-historical with supersededBy`,
+  );
   assertCoreError(evaluateCompatibility('r1', 'w1', { ...baseProp, version: 2 }), 'UNSUPPORTED_VERSION', `${ctxCap} compat forwards version err`);
   assertCoreError(evaluateCompatibility('bad..id', 'w1', baseProp), 'INVALID_INPUT', `${ctxCap} compat bad reader`);
   assertCoreError(evaluateCompatibility('r1', 'bad..id', baseProp), 'INVALID_INPUT', `${ctxCap} compat bad writer`);
@@ -597,13 +603,36 @@ test('PBT: assurance validators enforce exact ASSURANCE_LIMITS, canonical UTC da
   assertCoreError(validateAttackCase({ ...baseAtk, status: 'mitigated', fixturePaths: [] }), 'INVALID_INPUT', `${ctx} mitigated no fixtures`);
   assert.equal(validateAttackCase({ ...baseAtk, status: 'specified', fixturePaths: [], evidencePaths: [] }).ok, true, `${ctx} specified empty ok`);
 
-  // UTF-8 byte cap 2048 vs 2049, bidi override, control chars, whitespace-only.
-  const text2048Utf8 = 'é'.repeat(1024); // 1024 chars, 2048 bytes
-  const text2050Utf8 = 'é'.repeat(1025); // 1025 chars, 2050 bytes
+  // Exact UTF-8 & ASCII N vs N+1 text byte caps (2048/2049, 512/513, 128/129), bidi override, control chars, whitespace-only.
+  const text2048Utf8 = 'é'.repeat(1024); // 1024 chars, 2048 UTF-8 bytes
+  const text2049Utf8 = `${text2048Utf8}a`; // 1025 chars, exact 2049 UTF-8 bytes
   assert.equal(utf8.encode(text2048Utf8).length, 2048, ctx);
-  assert.equal(utf8.encode(text2050Utf8).length, 2050, ctx);
+  assert.equal(utf8.encode(text2049Utf8).length, 2049, ctx);
   assert.equal(validateAttackCase({ ...baseAtk, invariant: text2048Utf8 }).ok, true, `${ctx} utf8 2048 ok`);
-  assertCoreError(validateAttackCase({ ...baseAtk, invariant: text2050Utf8 }), 'INVALID_INPUT', `${ctx} utf8 2050 refused`);
+  assertCoreError(validateAttackCase({ ...baseAtk, invariant: text2049Utf8 }), 'INVALID_INPUT', `${ctx} utf8 2049 refused`);
+  assertCoreError(validateAttackCase({ ...baseAtk, invariant: 'a'.repeat(2049) }), 'INVALID_INPUT', `${ctx} ascii 2049 refused`);
+
+  const title512Utf8 = 'é'.repeat(256); // 512 UTF-8 bytes
+  const title513Utf8 = `${title512Utf8}a`; // exact 513 UTF-8 bytes
+  const rev128Utf8 = 'é'.repeat(64); // 128 UTF-8 bytes
+  const rev129Utf8 = `${rev128Utf8}a`; // exact 129 UTF-8 bytes
+  assertCoreError(validateJurisdictionAssessment({ ...baseJa, version: 2 }), 'UNSUPPORTED_VERSION', `${ctx} ja version 2`);
+  assert.equal(
+    validateJurisdictionAssessment({ ...baseJa, sources: [{ ...makeSource(rng, 1), title: title512Utf8 }], reviewer: rev128Utf8 }).ok,
+    true,
+    `${ctx} title512 & reviewer128 ok`,
+  );
+  assertCoreError(
+    validateJurisdictionAssessment({ ...baseJa, sources: [{ ...makeSource(rng, 1), title: title513Utf8 }] }),
+    'INVALID_INPUT',
+    `${ctx} title513 utf8 refused`,
+  );
+  assertCoreError(
+    validateJurisdictionAssessment({ ...baseJa, reviewer: rev129Utf8 }),
+    'INVALID_INPUT',
+    `${ctx} reviewer129 utf8 refused`,
+  );
+
   for (const badText of ['   ', 'has\u202ebidi', 'has\u2066isolate', 'has\u0007bell', 'has\u0085c1', 'lone\uD800surrogate']) {
     assertCoreError(validateAttackCase({ ...baseAtk, rationale: badText }), 'INVALID_INPUT', `${ctx} badText`);
   }
@@ -626,6 +655,22 @@ test('PBT: assurance validators enforce exact ASSURANCE_LIMITS, canonical UTC da
     }),
     'LIMIT_EXCEEDED',
     `${ctx} inc 129 digests`,
+  );
+  assert.equal(
+    validateIncidentRecord({
+      ...baseInc,
+      affectedDeploymentIds: Array.from({ length: 32 }, (_, i) => `dep-${i}`),
+    }).ok,
+    true,
+    `${ctx} inc 32 deployments`,
+  );
+  assertCoreError(
+    validateIncidentRecord({
+      ...baseInc,
+      affectedDeploymentIds: Array.from({ length: 33 }, (_, i) => `dep-${i}`),
+    }),
+    'LIMIT_EXCEEDED',
+    `${ctx} inc 33 deployments`,
   );
 
   // Hostile getters & non-enumerable array elements across assurance validators: 0 getter calls!

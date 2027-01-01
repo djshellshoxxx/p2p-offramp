@@ -483,7 +483,9 @@ test('PBT: vault-crypto enforces real Web Crypto KDF/zeroization, multi-revision
     }
   }
 
-  // Exact MAX_ENCRYPTIONS_PER_HANDLE boundary: createEnvelope consumes 1 attempt (leaves 4095), openEnvelope starts at 0 (allows 4096).
+  // Exact MAX_ENCRYPTIONS_PER_HANDLE boundaries:
+  // 1) createEnvelope consumes 1 attempt (allows 4095 more encryptRevision calls, 4096th -> REKEY_REQUIRED).
+  // 2) openEnvelope starts at 0 attempts (allows 4096 encryptRevision calls, 4097th -> REKEY_REQUIRED).
   const ctxCap = 'seed=0x5a0200ff tag=vault-attempt-cap';
   const capProvider = makeSeededFastKdfProvider(0x5a0200ff, kdfStats);
   const capSnap0 = makeSnapshot(mulberry32(0x5a0200ff), { revision: 0, recordCount: 0 });
@@ -498,6 +500,173 @@ test('PBT: vault-crypto enforces real Web Crypto KDF/zeroization, multi-revision
     `${ctxCap} createEnvelope 4096th attempt requires rekey`,
   );
   disposeMaterial(capCreated.material);
+
+  const capOpened = await openEnvelope(capCreated.envelope, 'cap-passphrase-1234', capProvider);
+  for (let i = 0; i < MAX_ENCRYPTIONS_PER_HANDLE; i++) {
+    await encryptRevision(capOpened.material, capNext, 0);
+  }
+  await assert.rejects(
+    () => encryptRevision(capOpened.material, capNext, 0),
+    err => err instanceof VaultCryptoError && err.code === 'REKEY_REQUIRED',
+    `${ctxCap} openEnvelope 4097th attempt requires rekey`,
+  );
+  disposeMaterial(capOpened.material);
+
+  // In-flight disposeMaterial during suspended subtle.encrypt MUST reject LOCKED and zero plaintext buffers (vault-crypto.ts:171-172).
+  {
+    const ctxInflight = 'seed=0x5a0200fe tag=vault-inflight-dispose';
+    const baseProv = makeSeededFastKdfProvider(0x5a0200fe, kdfStats);
+    let enteredResolve;
+    let releaseEncrypt;
+    const entered = new Promise(r => { enteredResolve = r; });
+    const release = new Promise(r => { releaseEncrypt = r; });
+    let armed = false;
+    const capturedPlain = [];
+    const gatedProvider = {
+      getRandomValues: baseProv.getRandomValues.bind(baseProv),
+      subtle: new Proxy(baseProv.subtle, {
+        get(target, key) {
+          if (key === 'encrypt') {
+            return async (...args) => {
+              if (armed) {
+                capturedPlain.push(args[2]);
+                const out = await target.encrypt(...args);
+                enteredResolve();
+                await release;
+                return out;
+              }
+              return target.encrypt(...args);
+            };
+          }
+          const val = Reflect.get(target, key);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      }),
+    };
+    const c = await createEnvelope(capSnap0, 'inflight-pass-1234', gatedProvider);
+    armed = true;
+    const pending = encryptRevision(c.material, capNext, 0);
+    await entered;
+    disposeMaterial(c.material);
+    releaseEncrypt();
+    await assert.rejects(
+      pending,
+      err => err instanceof VaultCryptoError && err.code === 'LOCKED',
+      `${ctxInflight} in-flight disposal suppresses result`,
+    );
+    assert.equal(capturedPlain.length, 1, `${ctxInflight} captured plaintext`);
+    const view = new Uint8Array(capturedPlain[0].buffer, capturedPlain[0].byteOffset, capturedPlain[0].byteLength);
+    assert.equal(view.every(b => b === 0), true, `${ctxInflight} plaintext zeroed after in-flight disposal`);
+  }
+
+  // Provider faults (UNSUPPORTED_ENVIRONMENT): requireProvider, throwing getRandomValues, NotSupportedError in open/decrypt,
+  // and throwing subtle.encrypt still exhausting per-handle attempt budget + zeroing plaintext.
+  {
+    const ctxFault = 'seed=0x5a0200fd tag=vault-provider-faults';
+    for (const badProv of [null, {}, { getRandomValues() {}, subtle: null }, { getRandomValues() {}, subtle: {} }]) {
+      await assert.rejects(
+        () => createEnvelope(capSnap0, 'fault-pass-1234', badProv),
+        err => err instanceof VaultCryptoError && err.code === 'UNSUPPORTED_ENVIRONMENT',
+        `${ctxFault} createEnvelope requireProvider`,
+      );
+      await assert.rejects(
+        () => openEnvelope(capCreated.envelope, 'cap-passphrase-1234', badProv),
+        err => err instanceof VaultCryptoError && err.code === 'UNSUPPORTED_ENVIRONMENT',
+        `${ctxFault} openEnvelope requireProvider`,
+      );
+    }
+
+    const badRngProv = {
+      getRandomValues() { throw new Error('SECRET_RNG_FAIL'); },
+      subtle: webcrypto.subtle,
+    };
+    await assert.rejects(
+      () => createEnvelope(capSnap0, 'fault-pass-1234', badRngProv),
+      err => err instanceof VaultCryptoError && err.code === 'UNSUPPORTED_ENVIRONMENT' && !err.message.includes('SECRET_RNG_FAIL'),
+      `${ctxFault} getRandomValues throw`,
+    );
+
+    // NotSupportedError maps to UNSUPPORTED_ENVIRONMENT (NOT AUTHENTICATION_FAILED) in both openEnvelope and decryptRevision.
+    const notSupportedOpenProv = {
+      getRandomValues: capProvider.getRandomValues.bind(capProvider),
+      subtle: new Proxy(capProvider.subtle, {
+        get(target, key) {
+          if (key === 'deriveKey') {
+            return async () => { throw new DOMException('SECRET_NOT_SUPPORTED', 'NotSupportedError'); };
+          }
+          const val = Reflect.get(target, key);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      }),
+    };
+    await assert.rejects(
+      () => openEnvelope(capCreated.envelope, 'cap-passphrase-1234', notSupportedOpenProv),
+      err => err instanceof VaultCryptoError && err.code === 'UNSUPPORTED_ENVIRONMENT' && !err.message.includes('SECRET_NOT_SUPPORTED'),
+      `${ctxFault} openEnvelope NotSupportedError`,
+    );
+
+    let failDecryptWithNotSupported = false;
+    const notSupportedDecryptProv = {
+      getRandomValues: capProvider.getRandomValues.bind(capProvider),
+      subtle: new Proxy(capProvider.subtle, {
+        get(target, key) {
+          if (key === 'decrypt' && failDecryptWithNotSupported) {
+            return async () => { throw new DOMException('SECRET_DEC_NOT_SUPPORTED', 'NotSupportedError'); };
+          }
+          const val = Reflect.get(target, key);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      }),
+    };
+    const openedForNs = await openEnvelope(capCreated.envelope, 'cap-passphrase-1234', notSupportedDecryptProv);
+    failDecryptWithNotSupported = true;
+    await assert.rejects(
+      () => decryptRevision(openedForNs.material, capCreated.envelope),
+      err => err instanceof VaultCryptoError && err.code === 'UNSUPPORTED_ENVIRONMENT' && !err.message.includes('SECRET_DEC_NOT_SUPPORTED'),
+      `${ctxFault} decryptRevision NotSupportedError`,
+    );
+    disposeMaterial(openedForNs.material);
+
+    // Throwing subtle.encrypt still consumes per-handle attempt budget and zeroes captured plaintext.
+    let failEncryptCalls = 0;
+    const failedPlainBuffers = [];
+    const failEncProv = {
+      getRandomValues: capProvider.getRandomValues.bind(capProvider),
+      subtle: new Proxy(capProvider.subtle, {
+        get(target, key) {
+          if (key === 'encrypt') {
+            return async (...args) => {
+              failEncryptCalls++;
+              if (failEncryptCalls <= 3) failedPlainBuffers.push(args[2]);
+              throw new Error('SECRET_ENCRYPT_FAIL');
+            };
+          }
+          const val = Reflect.get(target, key);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      }),
+    };
+    const openedFailEnc = await openEnvelope(capCreated.envelope, 'cap-passphrase-1234', failEncProv);
+    for (let i = 0; i < MAX_ENCRYPTIONS_PER_HANDLE; i++) {
+      await assert.rejects(
+        () => encryptRevision(openedFailEnc.material, capNext, 0),
+        err => err instanceof VaultCryptoError && err.code === 'UNSUPPORTED_ENVIRONMENT' && !err.message.includes('SECRET_ENCRYPT_FAIL'),
+        `${ctxFault} failed encrypt attempt ${i}`,
+      );
+    }
+    await assert.rejects(
+      () => encryptRevision(openedFailEnc.material, capNext, 0),
+      err => err instanceof VaultCryptoError && err.code === 'REKEY_REQUIRED',
+      `${ctxFault} failed encrypts exhaust attempt budget`,
+    );
+    assert.equal(failEncryptCalls, MAX_ENCRYPTIONS_PER_HANDLE, `${ctxFault} exact 4096 encrypt calls before REKEY_REQUIRED`);
+    assert.equal(failedPlainBuffers.length, 3, `${ctxFault} captured failed plaintext buffers`);
+    for (const buf of failedPlainBuffers) {
+      const view = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+      assert.equal(view.every(b => b === 0), true, `${ctxFault} failed encrypt plaintext zeroed`);
+    }
+    disposeMaterial(openedFailEnc.material);
+  }
 
   assert.ok(kdfStats.deriveCalls >= 60, `tag=vault-cov deriveCalls=${kdfStats.deriveCalls}`);
 });
@@ -806,15 +975,11 @@ test('PBT: RetentionService multi-seed stateful model enforces read-only plannin
         } else {
           const sub = randInt(rng, 0, 4);
           if (sub === 0) {
-            // Re-review returns a different selection -> CONFLICT with zero writes.
-            customIds = entry.selectedIds.length > 1 ? entry.selectedIds.slice(0, 1) : [];
+            // Re-review returns a guaranteed-valid differing selection ([]) -> exact CONFLICT with zero writes.
+            customIds = [];
             const res = await service.deleteReviewedRecords(entry.plan, makeConsent(entry.plan));
             assert.equal(res.ok, false, `${ctx} drift refused`);
-            assert.equal(
-              res.error.code === 'CONFLICT' || res.error.code === 'NATIVE_PROOF_REQUIRED',
-              true,
-              `${ctx} drift code=${res.error.code}`,
-            );
+            assert.equal(res.error.code, 'CONFLICT', `${ctx} drift exact CONFLICT`);
             assert.equal(store.writes, writesBefore, `${ctx} drift zero writes`);
             assert.equal(authorityDisposed, authorityCalls, `${ctx} drift lease disposed`);
             stats.driftConflicts++;
@@ -910,6 +1075,146 @@ test('PBT: RetentionService multi-seed stateful model enforces read-only plannin
   assert.ok(stats.driftConflicts >= 3, `tag=ret-cov driftConflicts=${stats.driftConflicts}`);
   assert.ok(stats.revokedBeforeWrite >= 3, `tag=ret-cov revokedBeforeWrite=${stats.revokedBeforeWrite}`);
 
+  // H1: Explicit mutation-killing tests for retention-service.ts:182 (unclassifiable chat sibling)
+  // and retention-service.ts:186 (sequence gaps/duplicates/non-1 start on COMPLETE conversation submissions).
+  {
+    const convX = 'c'.repeat(64);
+    const badChatCases = [
+      {
+        label: 'unclassifiable-opaque-chat',
+        records: [makeChatRecord(1, convX, 1), makeChatRecord(2, convX, 2), makeOpaqueRecord(3, 'chat'), makeSavedRecord(9)],
+        chatIds: [makeRecordId(1), makeRecordId(2)],
+      },
+      {
+        label: 'unclassifiable-future-schema-chat',
+        records: [makeChatRecord(1, convX, 1), makeChatRecord(2, convX, 2), makeChatRecord(3, convX, 3, 0, 2), makeSavedRecord(9)],
+        chatIds: [makeRecordId(1), makeRecordId(2)],
+      },
+      {
+        label: 'unclassifiable-unknown-format-chat',
+        records: [
+          makeChatRecord(1, convX, 1),
+          makeChatRecord(2, convX, 2),
+          {
+            id: makeRecordId(3),
+            kind: 'chat',
+            schemaVersion: 1,
+            payload: Buffer.from(JSON.stringify({ format: 'p2p-offramp-chat-history', version: 2, conversationId: convX, receivedSequence: 3, receivedAt: 0, wrap: {} })).toString('base64url'),
+          },
+          makeSavedRecord(9),
+        ],
+        chatIds: [makeRecordId(1), makeRecordId(2)],
+      },
+      {
+        label: 'gap-1-3',
+        records: [makeChatRecord(1, convX, 1), makeChatRecord(2, convX, 3), makeSavedRecord(9)],
+        chatIds: [makeRecordId(1), makeRecordId(2)],
+      },
+      {
+        label: 'start-at-2',
+        records: [makeChatRecord(1, convX, 2), makeSavedRecord(9)],
+        chatIds: [makeRecordId(1)],
+      },
+      {
+        label: 'duplicate-1-1',
+        records: [makeChatRecord(1, convX, 1), makeChatRecord(2, convX, 1), makeSavedRecord(9)],
+        chatIds: [makeRecordId(1), makeRecordId(2)],
+      },
+    ];
+
+    for (let ci = 0; ci < badChatCases.length; ci++) {
+      const tc = badChatCases[ci];
+      const ctx = `seed=0x5e7100fc tag=ret-chat-failclosed case=${tc.label}`;
+      const prov = makeSeededFastKdfProvider(0x5e7100fc + ci);
+      const st = new MemoryVaultStore();
+      const vlt = new EncryptedVaultService(st, prov, { lifecycle: false });
+      let sess = (await vlt.create(`chat-fc-pass-${ci}`)).value;
+      sess = { ...sess, revision: (await vlt.commit(sess.sessionId, sess.revision, tc.records.map(r => ({ op: 'put', record: r })))).value };
+
+      // Submitting the complete conversation's IDs MUST refuse NATIVE_PROOF_REQUIRED with zero writes.
+      let chatAuthDisposed = 0;
+      const chatSvc = new RetentionService(vlt, sess, {
+        async reviewNative(scope) {
+          return { scope, safeRecordIds: tc.chatIds, current: () => true, dispose() { chatAuthDisposed++; } };
+        },
+      });
+      const writesBefore = st.writes;
+      const badChatRev = await chatSvc.reviewRetention(RETENTION_REVIEW_AGE_MS);
+      assert.equal(badChatRev.ok, false, `${ctx} complete bad chat refused`);
+      assert.equal(badChatRev.error.code, 'NATIVE_PROOF_REQUIRED', `${ctx} NATIVE_PROOF_REQUIRED`);
+      assert.equal(st.writes, writesBefore, `${ctx} zero writes`);
+      assert.equal(chatAuthDisposed, 1, `${ctx} lease disposed on refusal`);
+      chatSvc.dispose();
+
+      // Submitting ONLY the non-chat saved record MUST still succeed atomically.
+      const nonChatSvc = new RetentionService(vlt, sess, {
+        async reviewNative(scope) {
+          return { scope, safeRecordIds: [makeRecordId(9)], current: () => true, dispose() {} };
+        },
+      });
+      const okPlan = await nonChatSvc.reviewRetention(RETENTION_REVIEW_AGE_MS);
+      assert.equal(okPlan.ok, true, `${ctx} non-chat review ok`);
+      const okDel = await nonChatSvc.deleteReviewedRecords(okPlan.value, makeConsent(okPlan.value));
+      assert.equal(okDel.ok, true, `${ctx} non-chat delete ok`);
+      assert.equal(okDel.value.deletedCount, 1, `${ctx} non-chat deletedCount=1`);
+      nonChatSvc.dispose();
+      vlt.dispose();
+    }
+  }
+
+  // H2: Post-CAS durable-success invariants via store.afterWrite (retention-service.ts:241-244):
+  // lock(), service.dispose(), AbortSignal abort, and throwing proof.dispose() after CAS write MUST still return durable success.
+  for (const [idx, trigger] of ['vault-lock', 'service-dispose', 'signal-abort', 'proof-dispose-throw'].entries()) {
+    const ctx = `seed=0x5e7100fb tag=ret-post-cas trigger=${trigger}`;
+    const prov = makeSeededFastKdfProvider(0x5e7100fb + idx);
+    const st = new MemoryVaultStore();
+    const vlt = new EncryptedVaultService(st, prov, { lifecycle: false });
+    const pass = `post-cas-pass-${idx}`;
+    let sess = (await vlt.create(pass)).value;
+    sess = { ...sess, revision: (await vlt.commit(sess.sessionId, sess.revision, [{ op: 'put', record: makeSavedRecord(1) }])).value };
+    let throwOnDispose = false;
+    const auth = {
+      async reviewNative(scope) {
+        return {
+          scope,
+          safeRecordIds: [makeRecordId(1)],
+          current: () => true,
+          dispose() {
+            if (throwOnDispose) throw new Error('SECRET_CLEANUP_THROW');
+          },
+        };
+      },
+    };
+    const svc = new RetentionService(vlt, sess, auth);
+    const planRes = await svc.reviewRetention(RETENTION_REVIEW_AGE_MS);
+    assert.equal(planRes.ok, true, `${ctx} review ok`);
+    const ac = new AbortController();
+    const writesBefore = st.writes;
+    st.afterWrite = () => {
+      if (trigger === 'vault-lock') vlt.lock(sess.sessionId);
+      else if (trigger === 'service-dispose') svc.dispose();
+      else if (trigger === 'signal-abort') ac.abort();
+      else if (trigger === 'proof-dispose-throw') throwOnDispose = true;
+    };
+    const delRes = await svc.deleteReviewedRecords(planRes.value, makeConsent(planRes.value), ac.signal);
+    assert.equal(delRes.ok, true, `${ctx} durable commit returns ok`);
+    assert.deepEqual(
+      delRes.value,
+      { revision: sess.revision + 1, deletedCount: 1, logicalOnly: true, backupAndRemoteCopiesUnaffected: true },
+      `${ctx} durable receipt`,
+    );
+    assert.equal(st.writes, writesBefore + 1, `${ctx} single CAS write`);
+    svc.dispose();
+    vlt.dispose();
+
+    // Verify deletion actually persisted by unlocking fresh vault instance.
+    const freshVault = new EncryptedVaultService(st, prov, { lifecycle: false });
+    const unlocked = await freshVault.unlock(sess.profileId, pass);
+    assert.equal(unlocked.ok, true, `${ctx} fresh unlock ok`);
+    assert.equal((await freshVault.list(unlocked.value.sessionId)).value.length, 0, `${ctx} persisted deletion verified`);
+    freshVault.dispose();
+  }
+
   // Exact MAX_RETENTION_DELETES boundary: 256 succeeds atomically vs 257 refuses LIMIT_EXCEEDED with zero writes.
   for (const [count, shouldDelete] of [[MAX_RETENTION_DELETES, true], [MAX_RETENTION_DELETES + 1, false]]) {
     const ctx = `seed=0x5e7100ff tag=ret-limit count=${count}`;
@@ -951,45 +1256,110 @@ test('PBT: RetentionService multi-seed stateful model enforces read-only plannin
     }
   }
 
-  // Concurrency conflict + invalid/forged AbortSignal checks.
-  const ctxConc = 'seed=0x5e7100fe tag=ret-concurrency';
-  const concProvider = makeSeededFastKdfProvider(0x5e7100fe);
-  const concStore = new MemoryVaultStore();
-  const concVault = new EncryptedVaultService(concStore, concProvider, { lifecycle: false });
-  const concSession = (await concVault.create('conc-passphrase-1234')).value;
-  let releaseGate;
-  let enteredResolve;
-  const entered = new Promise(r => { enteredResolve = r; });
-  const gate = new Promise(r => { releaseGate = r; });
-  let concDisposed = 0;
-  const concAuth = {
-    async reviewNative(scope) {
-      enteredResolve();
-      await gate;
-      return { scope, safeRecordIds: [], current: () => true, dispose() { concDisposed++; } };
-    },
-  };
-  const concService = new RetentionService(concVault, concSession, concAuth);
-  t.after(() => {
+  // M4: Concurrency conflict, forged/pre-aborted/mid-flight AbortSignal, invalid nowMs, authority: undefined,
+  // and idle/in-flight dispose() & vault.lock() revocation with late lease disposal.
+  {
+    const ctxConc = 'seed=0x5e7100fe tag=ret-lifecycle-guards';
+    const concProvider = makeSeededFastKdfProvider(0x5e7100fe);
+    const concStore = new MemoryVaultStore();
+    const concVault = new EncryptedVaultService(concStore, concProvider, { lifecycle: false });
+    let concSession = (await concVault.create('conc-passphrase-1234')).value;
+    concSession = {
+      ...concSession,
+      revision: (await concVault.commit(concSession.sessionId, concSession.revision, [{ op: 'put', record: makeSavedRecord(1) }])).value,
+    };
+
+    // authority: undefined allows plan & review (0 deletes) and refuses deleteReviewedRecords with NATIVE_PROOF_REQUIRED.
+    const noAuthSvc = new RetentionService(concVault, concSession, undefined);
+    const noAuthPlan = await noAuthSvc.reviewRetention(RETENTION_REVIEW_AGE_MS);
+    assert.equal(noAuthPlan.ok, true, `${ctxConc} no-auth review ok`);
+    assert.equal(noAuthPlan.value.reviewedDeleteCount, 0, `${ctxConc} no-auth 0 deletes`);
+    assert.equal(noAuthPlan.value.protectedCount, 1, `${ctxConc} no-auth 1 protected`);
+    const noAuthDel = await noAuthSvc.deleteReviewedRecords(noAuthPlan.value, makeConsent(noAuthPlan.value));
+    assert.equal(noAuthDel.ok, false, `${ctxConc} no-auth delete refused`);
+    assert.equal(noAuthDel.error.code, 'NATIVE_PROOF_REQUIRED', `${ctxConc} no-auth NATIVE_PROOF_REQUIRED`);
+
+    // Invalid nowMs refused with INVALID_INPUT.
+    for (const badNow of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '0']) {
+      const badNowRes = await noAuthSvc.planRetention(badNow);
+      assert.equal(badNowRes.ok, false, `${ctxConc} badNow=${String(badNow)}`);
+      assert.equal(badNowRes.error.code, 'INVALID_INPUT', `${ctxConc} badNow INVALID_INPUT`);
+    }
+
+    // Forged AbortSignal -> INVALID_INPUT; pre-aborted AbortSignal -> CANCELLED.
+    const forgedRes = await noAuthSvc.planRetention(0, { aborted: false, addEventListener() {}, removeEventListener() {} });
+    assert.equal(forgedRes.ok, false, `${ctxConc} forged signal`);
+    assert.equal(forgedRes.error.code, 'INVALID_INPUT', `${ctxConc} forged signal INVALID_INPUT`);
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preAbortRes = await noAuthSvc.planRetention(0, preAborted.signal);
+    assert.equal(preAbortRes.ok, false, `${ctxConc} pre-aborted signal`);
+    assert.equal(preAbortRes.error.code, 'CANCELLED', `${ctxConc} pre-aborted CANCELLED`);
+
+    // Idle service.dispose() -> LOCKED.
+    noAuthSvc.dispose();
+    const afterDisposeRes = await noAuthSvc.planRetention(0);
+    assert.equal(afterDisposeRes.ok, false, `${ctxConc} disposed service refused`);
+    assert.equal(afterDisposeRes.error.code, 'LOCKED', `${ctxConc} disposed service LOCKED`);
+
+    // Overlapping concurrent call -> CONFLICT; mid-flight AbortSignal -> CANCELLED + late lease disposed.
+    let releaseGate;
+    let enteredResolve;
+    const resetGate = () => {
+      entered = new Promise(r => { enteredResolve = r; });
+      gate = new Promise(r => { releaseGate = r; });
+    };
+    let entered;
+    let gate;
+    resetGate();
+    let concDisposed = 0;
+    const concAuth = {
+      async reviewNative(scope) {
+        enteredResolve();
+        await gate;
+        return { scope, safeRecordIds: [makeRecordId(1)], current: () => true, dispose() { concDisposed++; } };
+      },
+    };
+    const concService = new RetentionService(concVault, concSession, concAuth);
+
+    const firstPending = concService.reviewRetention(0);
+    await entered;
+    const overlap = await concService.planRetention(0);
+    assert.equal(overlap.ok, false, `${ctxConc} overlap refused`);
+    assert.equal(overlap.error.code, 'CONFLICT', `${ctxConc} overlap CONFLICT`);
+    releaseGate();
+    const firstDone = await firstPending;
+    assert.equal(firstDone.ok, true, `${ctxConc} first completes`);
+    assert.equal(concDisposed, 1, `${ctxConc} first lease disposed`);
+
+    // Mid-flight AbortController.abort() -> CANCELLED + late lease disposed.
+    resetGate();
+    const midAc = new AbortController();
+    const midAbortPending = concService.reviewRetention(0, midAc.signal);
+    await entered;
+    midAc.abort();
+    releaseGate();
+    const midAbortRes = await midAbortPending;
+    assert.equal(midAbortRes.ok, false, `${ctxConc} mid-flight abort refused`);
+    assert.equal(midAbortRes.error.code, 'CANCELLED', `${ctxConc} mid-flight CANCELLED`);
+    assert.equal(concDisposed, 2, `${ctxConc} mid-flight late lease disposed`);
+
+    // Mid-flight vault.lock() -> LOCKED + late lease disposed + zero vault writes.
+    resetGate();
+    const writesBeforeLock = concStore.writes;
+    const midLockPending = concService.reviewRetention(0);
+    await entered;
+    concVault.lock(concSession.sessionId);
+    releaseGate();
+    const midLockRes = await midLockPending;
+    assert.equal(midLockRes.ok, false, `${ctxConc} mid-flight lock refused`);
+    assert.equal(midLockRes.error.code, 'LOCKED', `${ctxConc} mid-flight lock LOCKED`);
+    assert.equal(concDisposed, 3, `${ctxConc} mid-flight lock late lease disposed`);
+    assert.equal(concStore.writes, writesBeforeLock, `${ctxConc} mid-flight lock zero writes`);
+
     concService.dispose();
     concVault.dispose();
-  });
-
-  // Forged plain object AbortSignal refused with INVALID_INPUT.
-  const forgedRes = await concService.planRetention(0, { aborted: false, addEventListener() {}, removeEventListener() {} });
-  assert.equal(forgedRes.ok, false, `${ctxConc} forged signal`);
-  assert.equal(forgedRes.error.code, 'INVALID_INPUT', `${ctxConc} forged signal INVALID_INPUT`);
-
-  // Overlapping concurrent review returns CONFLICT immediately without disturbing in-flight review.
-  const firstPending = concService.reviewRetention(0);
-  await entered;
-  const overlap = await concService.planRetention(0);
-  assert.equal(overlap.ok, false, `${ctxConc} overlap refused`);
-  assert.equal(overlap.error.code, 'CONFLICT', `${ctxConc} overlap CONFLICT`);
-  releaseGate();
-  const firstDone = await firstPending;
-  assert.equal(firstDone.ok, true, `${ctxConc} first completes`);
-  assert.equal(concDisposed, 1, `${ctxConc} lease disposed`);
+  }
 });
 
 test('PBT: JournalNativeRetentionAuthority enforces constructor bounds, journal-only EVM scope, reconciler/freshness/payout-closure invariants, and disposal on every failure path', async t => {
@@ -1036,7 +1406,159 @@ test('PBT: JournalNativeRetentionAuthority enforces constructor bounds, journal-
     okAuth.dispose();
   }
 
-  // Multi-seed randomized decision matrix: 35% clean happy-path baselines + 65% targeted single/multi-fault injections.
+  // H3 Part 1: Deterministic solo isolation suite verifying EVERY payoutMode sub-mode reaches reviewPayoutClosure
+  // plus authority.dispose(), journal.list/currentRevision/reconcile mismatches, and post-reconcile isTerminalVerified TOCTOU.
+  {
+    const runSolo = async (label, cfg = {}) => {
+      const ctx = `seed=0x5e720002 tag=journal-auth-solo case=${label}`;
+      const prov = makeSeededFastKdfProvider(0x5e720002 + label.length);
+      const st = new MemoryVaultStore();
+      const vlt = new EncryptedVaultService(st, prov, { lifecycle: false });
+      let sess = (await vlt.create(`solo-pass-${label}`)).value;
+      const j1 = makeJournalRecord(1, { state: 'finalized', updatedAt: 100, chain: 'evm' });
+      const j2 = makeJournalRecord(2, { state: 'failed', updatedAt: 120, chain: 'evm' });
+      const recs = [j1.record, j2.record];
+      const intents = [j1.intent, j2.intent];
+      sess = { ...sess, revision: (await vlt.commit(sess.sessionId, sess.revision, recs.map(r => ({ op: 'put', record: r })))).value };
+
+      const lease = (await vlt.captureSession(sess, () => {})).value;
+      let verified = true;
+      let reviewPayoutCalls = 0;
+      let payoutConstructed = 0;
+      let payoutDisposed = 0;
+      let payoutGetterHits = 0;
+
+      const journalPort = {
+        async list() {
+          if (cfg.listFail) return { ok: false, error: { code: 'UNAVAILABLE' } };
+          if (cfg.listReordered) return { ok: true, value: [j2.intent, j1.intent] };
+          return { ok: true, value: intents };
+        },
+        currentRevision: () => (cfg.wrongRevision ? (lease.current()?.revision ?? 0) + 1 : lease.current()?.revision ?? null),
+        isTerminalVerified: () => verified,
+      };
+      const reconciler = {
+        async reconcile(intentId) {
+          if (cfg.reconcileFail) return { ok: false, error: { code: 'UNAVAILABLE' } };
+          const found = intents.find(x => x.intentId === intentId);
+          const returnedIntent = cfg.reconcileMutatedIntent ? { ...found, updatedAt: found.updatedAt + 1 } : found;
+          return { ok: true, value: { outcome: 'finalized', intent: returnedIntent, evidence: 'receipt', escrowState: 'released' } };
+        },
+      };
+      const payoutMode = cfg.payoutMode ?? 'ok';
+      const payoutClosure =
+        payoutMode === 'omit'
+          ? undefined
+          : {
+              async reviewPayoutClosure(scope, expectedIntents, signal) {
+                reviewPayoutCalls++;
+                assert.equal(Object.isFrozen(expectedIntents), true, `${ctx} frozen intents`);
+                if (cfg.toctouUnverifyInPayout) verified = false;
+                if (payoutMode === 'throw') throw new Error('SECRET_SOLO_PAYOUT_ERR');
+                if (payoutMode === 'getter-trap') {
+                  const trap = { scope, intents: expectedIntents, dispose() { payoutDisposed++; } };
+                  Object.defineProperty(trap, 'current', {
+                    enumerable: true,
+                    get() {
+                      payoutGetterHits++;
+                      return () => true;
+                    },
+                  });
+                  return trap;
+                }
+                payoutConstructed++;
+                return {
+                  scope: payoutMode === 'cloned-scope' ? { ...scope } : scope,
+                  intents: payoutMode === 'cloned-intents' ? [...expectedIntents] : expectedIntents,
+                  current: () => payoutMode !== 'current-false' && !signal.aborted,
+                  dispose() {
+                    payoutDisposed++;
+                  },
+                };
+              },
+            };
+
+      const auth = new JournalNativeRetentionAuthority({
+        vault: vlt,
+        session: sess,
+        journal: journalPort,
+        reconciler,
+        payoutClosure,
+        currentScope: () => true,
+        now: () => 500,
+        maxAgeMs: 100,
+      });
+      if (cfg.disposeAuthorityBeforeReview) auth.dispose();
+      const svc = new RetentionService(vlt, sess, auth);
+      const writesBefore = st.writes;
+      const res = await svc.reviewRetention(RETENTION_REVIEW_AGE_MS);
+      assert.equal(res.ok, false, `${ctx} must refuse`);
+      assert.equal(res.error.code, 'NATIVE_PROOF_REQUIRED', `${ctx} exact NATIVE_PROOF_REQUIRED`);
+      assert.equal(st.writes, writesBefore, `${ctx} zero writes`);
+      assert.equal(payoutGetterHits, 0, `${ctx} zero payout getter hits`);
+      assert.equal(payoutDisposed, payoutConstructed, `${ctx} payout lease disposed`);
+      if (cfg.expectPayoutCalled) {
+        assert.equal(reviewPayoutCalls, 1, `${ctx} reviewPayoutClosure actually reached`);
+      }
+
+      svc.dispose();
+      auth.dispose();
+      lease.dispose();
+      vlt.dispose();
+    };
+
+    for (const pm of ['omit', 'throw', 'cloned-scope', 'cloned-intents', 'current-false', 'getter-trap']) {
+      await runSolo(`payout-${pm}`, { payoutMode: pm, expectPayoutCalled: pm !== 'omit' });
+    }
+    await runSolo('authority-disposed-before-review', { disposeAuthorityBeforeReview: true });
+    await runSolo('journal-list-fail', { listFail: true });
+    await runSolo('journal-list-reordered', { listReordered: true });
+    await runSolo('journal-wrong-revision', { wrongRevision: true });
+    await runSolo('reconcile-fail', { reconcileFail: true });
+    await runSolo('reconcile-mutated-intent', { reconcileMutatedIntent: true });
+    await runSolo('toctou-unverify-in-payout', { toctouUnverifyInPayout: true, expectPayoutCalled: true });
+
+    // Also verify authority.dispose() invalidates an ALREADY-RETURNED live NativeRetentionLease (retention-service.ts:297, 305).
+    const ctxLeaseDisp = 'seed=0x5e720003 tag=journal-auth-dispose-live-lease';
+    const provD = makeSeededFastKdfProvider(0x5e720003);
+    const stD = new MemoryVaultStore();
+    const vltD = new EncryptedVaultService(stD, provD, { lifecycle: false });
+    let sessD = (await vltD.create('dispose-live-lease-pass')).value;
+    const jD = makeJournalRecord(7, { state: 'finalized', updatedAt: 100, chain: 'evm' });
+    sessD = { ...sessD, revision: (await vltD.commit(sessD.sessionId, sessD.revision, [{ op: 'put', record: jD.record }])).value };
+    const leaseD = (await vltD.captureSession(sessD, () => {})).value;
+    let payoutDisposedD = 0;
+    const authD = new JournalNativeRetentionAuthority({
+      vault: vltD,
+      session: sessD,
+      journal: { list: async () => ({ ok: true, value: [jD.intent] }), currentRevision: () => leaseD.current()?.revision ?? null, isTerminalVerified: () => true },
+      reconciler: { reconcile: async () => ({ ok: true, value: { outcome: 'finalized', intent: jD.intent, evidence: 'receipt', escrowState: 'released' } }) },
+      payoutClosure: {
+        async reviewPayoutClosure(scope, intents) {
+          return { scope, intents, current: () => true, dispose() { payoutDisposedD++; } };
+        },
+      },
+      currentScope: () => true,
+      now: () => 500,
+      maxAgeMs: 100,
+    });
+    const fakeScope = Object.freeze({
+      profileId: sessD.profileId,
+      revision: sessD.revision,
+      records: Object.freeze([jD.record]),
+      candidates: Object.freeze([Object.freeze({ record: jD.record, purpose: 'terminal-intent', reviewTimestamp: 100, conversationId: null, receivedSequence: null })]),
+    });
+    const nativeLease = await authD.reviewNative(fakeScope, new AbortController().signal);
+    assert.equal(nativeLease.current(), true, `${ctxLeaseDisp} live before dispose`);
+    authD.dispose();
+    assert.equal(nativeLease.current(), false, `${ctxLeaseDisp} invalidated by authority.dispose()`);
+    nativeLease.dispose();
+    assert.equal(payoutDisposedD, 1, `${ctxLeaseDisp} payout lease disposed once`);
+    leaseD.dispose();
+    vltD.dispose();
+  }
+
+  // H3 Part 2: Multi-seed randomized decision matrix (35% clean happy-path baselines + 65% single/multi-fault injections).
   const seeds = [0x5e720010, 0x5e720011, 0x5e720012];
   let allowedCount = 0;
   let refusedCount = 0;

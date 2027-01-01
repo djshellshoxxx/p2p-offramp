@@ -237,10 +237,10 @@ test('PBT: safeClaimPath, parsePrivacyClaim, parseClaimsBytes, and projectClaims
   const utf8Exact512 = 'é'.repeat(256);
   assert.equal(utf8.encode(utf8Exact512).length, 512, ctxBounds);
   assert.equal(parsePrivacyClaim({ ...baseClaim, exactCopy: utf8Exact512 }).exactCopy, utf8Exact512, `${ctxBounds} utf8-512`);
-  const utf8Over512 = 'é'.repeat(257);
-  assert.equal(utf8Over512.length, 257, ctxBounds);
-  assert.equal(utf8.encode(utf8Over512).length, 514, ctxBounds);
-  assertThrowsClaimUnsupported(() => parsePrivacyClaim({ ...baseClaim, exactCopy: utf8Over512 }), `${ctxBounds} utf8-514`);
+  const utf8Exact513 = `${utf8Exact512}a`;
+  assert.equal(utf8Exact513.length, 257, ctxBounds);
+  assert.equal(utf8.encode(utf8Exact513).length, 513, ctxBounds);
+  assertThrowsClaimUnsupported(() => parsePrivacyClaim({ ...baseClaim, exactCopy: utf8Exact513 }), `${ctxBounds} utf8-513`);
 
   // Allowed whitespace controls (\t, \n, \r) vs refused controls & lone surrogates.
   assert.equal(parsePrivacyClaim({ ...baseClaim, exactCopy: 'a\tb\nc\rd😀' }).exactCopy, 'a\tb\nc\rd😀', `${ctxBounds} safe-ws-emoji`);
@@ -393,6 +393,9 @@ test('PBT: canDisplayTestedClaim and claimFor fail closed across randomized trus
 
       let currentCalls = 0;
       let verifyMutated = false;
+      let verifyCalled = false;
+      let observedClaimFrozen = false;
+      let observedScopeFrozen = false;
       let trust;
       if (trustMode === 'undefined') {
         trust = undefined;
@@ -407,9 +410,14 @@ test('PBT: canDisplayTestedClaim and claimFor fail closed across randomized trus
             return true;
           },
           verify(receivedClaim, receivedScope) {
-            // Host must pass frozen detached claim & scope to trust.verify.
-            assertDeepFrozen(receivedClaim, `${ctx} trust.verify claim`);
-            assertDeepFrozen(receivedScope, `${ctx} trust.verify scope`);
+            verifyCalled = true;
+            // Record freeze status without asserting inside canDisplayTestedClaim's try/catch.
+            observedClaimFrozen =
+              Object.isFrozen(receivedClaim) &&
+              Object.isFrozen(receivedClaim.preconditions) &&
+              Object.isFrozen(receivedClaim.exclusions) &&
+              Object.isFrozen(receivedClaim.evidencePaths);
+            observedScopeFrozen = Object.isFrozen(receivedScope);
             try {
               receivedClaim.status = 'proposed';
               verifyMutated = true;
@@ -442,20 +450,30 @@ test('PBT: canDisplayTestedClaim and claimFor fail closed across randomized trus
       const actualAllowed = canDisplayTestedClaim(claim, scope, trust, staleEvidencePaths, staleClaims);
       assert.equal(actualAllowed, expectedAllowed, `${ctx} canDisplayTestedClaim trustMode=${trustMode}`);
       assert.equal(verifyMutated, false, `${ctx} verifyMutated`);
+      if (verifyCalled) {
+        assert.equal(observedClaimFrozen, true, `${ctx} trust.verify claim deeply frozen`);
+        assert.equal(observedScopeFrozen, true, `${ctx} trust.verify scope frozen`);
+      }
 
       if (expectedAllowed) allowedHits++;
       if (status === 'tested-scoped' && !expectedAllowed) downgradedHits++;
       if (status !== 'tested-scoped') nonTestedPassThroughHits++;
-      if (status === 'tested-scoped' && trustMode === 'toctou-revoke') toctouRevokeHits++;
+      // Count ONLY genuine 2nd-call TOCTOU revocations that reached verify() and failed on post-verify current().
+      if (trustMode === 'toctou-revoke' && verifyCalled && currentCalls === 2) toctouRevokeHits++;
       if (stalePathHit) stalePathBlockHits++;
       if (staleClaimHit) staleClaimBlockHits++;
 
-      // Reset currentCalls counter for claimFor call.
+      // Reset counters for claimFor call.
       currentCalls = 0;
+      verifyCalled = false;
       const sibling = makeClaim(rng, { id: `sibling-${iter}`, capability: `sibling-cap-${iter}` });
       const resolved = claimFor([sibling, claim], claim.capability, scope, trust, staleEvidencePaths, staleClaims);
       assert.notEqual(resolved, null, `${ctx} claimFor found`);
       assertDeepFrozen(resolved, `${ctx} claimFor frozen`);
+      if (verifyCalled) {
+        assert.equal(observedClaimFrozen, true, `${ctx} claimFor trust.verify claim deeply frozen`);
+        assert.equal(observedScopeFrozen, true, `${ctx} claimFor trust.verify scope frozen`);
+      }
 
       if (status === 'tested-scoped' && !expectedAllowed) {
         assert.deepEqual(
@@ -472,11 +490,11 @@ test('PBT: canDisplayTestedClaim and claimFor fail closed across randomized trus
   assert.ok(allowedHits >= 20, `tag=claims-coverage allowedHits=${allowedHits}`);
   assert.ok(downgradedHits >= 50, `tag=claims-coverage downgradedHits=${downgradedHits}`);
   assert.ok(nonTestedPassThroughHits >= 30, `tag=claims-coverage nonTested=${nonTestedPassThroughHits}`);
-  assert.ok(toctouRevokeHits >= 5, `tag=claims-coverage toctou=${toctouRevokeHits}`);
+  assert.ok(toctouRevokeHits >= 2, `tag=claims-coverage toctou=${toctouRevokeHits}`);
   assert.ok(stalePathBlockHits >= 10, `tag=claims-coverage stalePath=${stalePathBlockHits}`);
   assert.ok(staleClaimBlockHits >= 10, `tag=claims-coverage staleClaim=${staleClaimBlockHits}`);
 
-  // Exact bounds & hostile reflection on canDisplayTestedClaim and claimFor.
+  // Exact bounds, isolated 2nd-call TOCTOU revocation, & hostile reflection on canDisplayTestedClaim and claimFor.
   const ctxEdge = 'seed=0x4c1b00ff tag=claims-edge-caps';
   const validScope = {
     sourceCommit: 'a'.repeat(40),
@@ -496,6 +514,28 @@ test('PBT: canDisplayTestedClaim and claimFor fail closed across randomized trus
     status: 'tested-scoped',
     reviewedAt: '2026-06-01',
   };
+
+  // Deterministic isolated TOCTOU check: current() returns true pre-verify, verify() returns true, current() returns false post-verify.
+  let isoCurrentCalls = 0;
+  let isoVerifyCalls = 0;
+  const isoToctouTrust = {
+    current() {
+      isoCurrentCalls++;
+      return isoCurrentCalls === 1;
+    },
+    verify() {
+      isoVerifyCalls++;
+      return true;
+    },
+  };
+  assert.equal(canDisplayTestedClaim(validTested, validScope, isoToctouTrust, [], []), false, `${ctxEdge} isolated TOCTOU refused`);
+  assert.equal(isoVerifyCalls, 1, `${ctxEdge} isolated TOCTOU verify invoked once`);
+  assert.equal(isoCurrentCalls, 2, `${ctxEdge} isolated TOCTOU current checked pre & post verify`);
+  isoCurrentCalls = 0;
+  isoVerifyCalls = 0;
+  const isoDowngraded = claimFor([validTested], 'cap-1', validScope, isoToctouTrust, [], []);
+  assert.deepEqual(isoDowngraded, { ...validTested, status: 'proposed', reviewedAt: null }, `${ctxEdge} isolated TOCTOU downgrades claimFor`);
+  assert.equal(isoCurrentCalls, 2, `${ctxEdge} isolated TOCTOU claimFor checked post-verify`);
 
   // Exact 129 vs 130 staleEvidencePaths and 64 vs 65 staleClaims.
   const stalePaths129 = Array.from({ length: 129 }, (_, i) => `other/p-${i}.md`);
@@ -612,7 +652,7 @@ test('PBT: CLAIM_CATALOG, CLAIM_COPY_BINDINGS, and claimCopyText enforce immutab
     assertThrowsClaimUnsupported(() => claimCopyText(mismatch, key), `${ctx} key-mismatch`);
   }
 
-  // Exact key length (160 vs 161) and source UTF-8 byte cap (8192 vs 8193).
+  // Exact key length (160 vs 161) and source UTF-8 byte cap (8192 vs exact 8193).
   const ctxCap = 'seed=0x4c1c00ff tag=claims-copy-caps';
   const makeEntry = (key, source) => ({
     key,
@@ -632,16 +672,26 @@ test('PBT: CLAIM_CATALOG, CLAIM_COPY_BINDINGS, and claimCopyText enforce immutab
   assertThrowsClaimUnsupported(() => claimCopyText({ [key161]: makeEntry(key161, 'ok') }, key161), `${ctxCap} key161`);
 
   const src8192 = 'é'.repeat(4096); // 4096 chars, 8192 UTF-8 bytes
-  const src8194 = 'é'.repeat(4097); // 4097 chars, 8194 UTF-8 bytes
+  const src8193 = `${src8192}a`; // 4097 chars, exact 8193 UTF-8 bytes
   assert.equal(utf8.encode(src8192).length, 8192, ctxCap);
-  assert.equal(utf8.encode(src8194).length, 8194, ctxCap);
+  assert.equal(utf8.encode(src8193).length, 8193, ctxCap);
   assert.equal(claimCopyText({ 'a.b': makeEntry('a.b', src8192) }, 'a.b'), src8192, `${ctxCap} src8192`);
-  assertThrowsClaimUnsupported(() => claimCopyText({ 'a.b': makeEntry('a.b', src8194) }, 'a.b'), `${ctxCap} src8194`);
+  assertThrowsClaimUnsupported(() => claimCopyText({ 'a.b': makeEntry('a.b', src8193) }, 'a.b'), `${ctxCap} src8193-utf8`);
   assertThrowsClaimUnsupported(() => claimCopyText({ 'a.b': makeEntry('a.b', 'x'.repeat(8193)) }, 'a.b'), `${ctxCap} ascii8193`);
 
-  // Inherited property on catalog, accessor getters on catalog & entry, bad key formats, custom proto.
-  const inheritedCatalog = Object.create({ 'a.b': makeEntry('a.b', 'inherited') });
-  assertThrowsClaimUnsupported(() => claimCopyText(inheritedCatalog, 'a.b'), `${ctxCap} inherited`);
+  // Valid-prototype missing key, custom-prototype catalog, malformed entry shapes (extra/missing keys), and accessor getters.
+  assertThrowsClaimUnsupported(() => claimCopyText({}, 'a.b'), `${ctxCap} missing-key-plain`);
+  assertThrowsClaimUnsupported(() => claimCopyText(Object.create(null), 'a.b'), `${ctxCap} missing-key-null-proto`);
+  assertThrowsClaimUnsupported(
+    () => claimCopyText({ 'a.b': { ...makeEntry('a.b', 'ok'), extra: true } }, 'a.b'),
+    `${ctxCap} entry-extra-key`,
+  );
+  const missingFieldEntry = makeEntry('a.b', 'ok');
+  delete missingFieldEntry.docsAnchor;
+  assertThrowsClaimUnsupported(() => claimCopyText({ 'a.b': missingFieldEntry }, 'a.b'), `${ctxCap} entry-missing-key`);
+
+  const customProtoCatalog = Object.create({ 'a.b': makeEntry('a.b', 'inherited') });
+  assertThrowsClaimUnsupported(() => claimCopyText(customProtoCatalog, 'a.b'), `${ctxCap} custom-proto`);
 
   let copyGetterHits = 0;
   const getterCatalog = {};
