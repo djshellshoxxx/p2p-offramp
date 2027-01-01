@@ -108,7 +108,10 @@ function assertPreparedTxReview(review, { action, account, canonical, tradeId, e
   assert.equal(fieldMap['Chain'], '31337', `${tag}: field Chain=31337`);
   assert.equal(fieldMap['Trade ID'], tradeId, `${tag}: field Trade ID`);
   assert.equal('Payment instructions' in fieldMap, false, `${tag}: prepared tx review omits Payment instructions`);
-  assert.equal('Estimated network fee (wei)' in fieldMap || 'Gas estimate (units)' in fieldMap || 'Fee preview' in fieldMap, true, `${tag}: includes transactionFeeFields`);
+  assert.equal(fieldMap['Estimated gas units'], '100000', `${tag}: exact Estimated gas units from fixture 0x186a0`);
+  assert.equal(fieldMap['Gas price (wei per gas)'], '1', `${tag}: exact Gas price (wei per gas) from fixture 0x1`);
+  assert.equal(fieldMap['Estimated network fee (wei)'], '100000', `${tag}: exact Estimated network fee (wei)`);
+  assert.equal(typeof fieldMap['Network fee'], 'string', `${tag}: includes Network fee disclosure`);
   assert.equal('Bank receipt' in fieldMap, expectBankReceipt, `${tag}: Bank receipt field matches action=release`);
   if (expectApprovalAmount !== null) {
     assert.equal(fieldMap['Token contract'], TEST_USD_ADDR, `${tag}: Token contract field`);
@@ -329,7 +332,7 @@ test('PBT: LocalnetController constructor guards, validation.ts adversarial pars
   assert.equal(postDisposeBytes.every(b => b === 0), true, `${tag}: post-dispose backup.verify zeroes caller bytes`);
 });
 
-test('PBT: LocalnetController ad/session admission, offer walletRequests oracle, pre-sign AD_UNAVAILABLE veto, and MAX_TRADES=8 cap', async t => {
+test('PBT: LocalnetController ad/session admission, offer walletRequests oracle, and pre-sign AD_UNAVAILABLE veto', async t => {
   const SEED = 0x98020001;
   const rng = mulberry32(SEED);
   const tag = `seed=0x${SEED.toString(16)} tag=localnet-ctrl-ads-sessions`;
@@ -476,35 +479,35 @@ test('PBT: LocalnetController ad/session admission, offer walletRequests oracle,
   assert.equal(seller.snapshot.review, null, `${tag}: one-shot review consumed on AD_UNAVAILABLE`);
   assert.equal(w.chain.counts.signatures, sigsBeforeVeto, `${tag}: AD_UNAVAILABLE triggers 0 wallet signatures`);
   assert.equal(seller.store.rows.get(seller.snapshot.profileId).revision, revBeforeVeto, `${tag}: AD_UNAVAILABLE commits 0 vault writes`);
+});
 
-  // 5. MAX_TRADES = 8 enforcement: 9th live trade refused with LIMIT_EXCEEDED
+test('PBT: LocalnetController MAX_TRADES=8 cap and 9th trade LIMIT_EXCEEDED', async t => {
+  const SEED = 0x98020003;
+  const tag = `seed=0x${SEED.toString(16)} tag=localnet-ctrl-max-trades`;
   const wCap = await world(t);
-  for (let i = 1; i <= 8; i++) {
+  for (let i = 1; i <= 9; i++) {
     await runOk(wCap.seller, { type: 'ad.publish', assetId: 'native', amountBaseUnits: String(1000 + i), currency: 'USD' }, tag, `cap ad ${i}`);
-    await until(() => wCap.buyer.snapshot.ads.length === 1, `buyer sees cap ad ${i}`);
-    const adKey = wCap.buyer.snapshot.ads[0].key;
-    await runOk(wCap.buyer, { type: 'ad.take', adKey }, tag, `cap take ${i}`);
-    await until(() => wCap.seller.snapshot.sessions.some(s => s.state === 'taken'), `seller sees cap session ${i}`);
+  }
+  await until(() => wCap.buyer.snapshot.ads.length === 9, 'buyer sees all 9 cap ads');
+  const adKeys = wCap.buyer.snapshot.ads.map(a => a.key);
+  for (let i = 0; i < 8; i++) {
+    await runOk(wCap.buyer, { type: 'ad.take', adKey: adKeys[i] }, tag, `cap take ${i + 1}`);
+    await until(() => wCap.seller.snapshot.sessions.some(s => s.state === 'taken'), `seller sees cap session ${i + 1}`);
     const sess = wCap.seller.snapshot.sessions.find(s => s.state === 'taken');
-    await runOk(wCap.seller, { type: 'session.select', sessionId: sess.id }, tag, `cap select ${i}`);
+    await runOk(wCap.seller, { type: 'session.select', sessionId: sess.id }, tag, `cap select ${i + 1}`);
     await runOk(wCap.seller, {
       type: 'review.prepare',
       action: 'offer',
       sessionId: sess.id,
-      fiatMinorUnits: '1000',
+      fiatMinorUnits: String(1001 + i),
       fiatScale: 2,
-      paymentInstructions: `Cap trade ${i}`,
-    }, tag, `cap prepare ${i}`);
-    await runOk(wCap.seller, confirmManualRisk(wCap.seller.snapshot.review, 'seller'), tag, `cap offer ${i}`);
-    const pubAd = wCap.seller.snapshot.ads[0];
-    await runOk(wCap.seller, { type: 'ad.withdraw', adKey: pubAd.key, eventId: pubAd.withdrawEventId }, tag, `cap withdraw ${i}`);
-    await until(() => wCap.buyer.snapshot.ads.length === 0, `cap ad ${i} withdrawn`);
+      paymentInstructions: `Cap trade ${i + 1}`,
+    }, tag, `cap prepare ${i + 1}`);
+    await runOk(wCap.seller, confirmManualRisk(wCap.seller.snapshot.review, 'seller'), tag, `cap offer ${i + 1}`);
   }
   assert.equal(wCap.seller.snapshot.trades.length, 8, `${tag}: 8 trades stored at capacity`);
   // 9th offer confirm hits MAX_TRADES -> LIMIT_EXCEEDED
-  await runOk(wCap.seller, { type: 'ad.publish', assetId: 'native', amountBaseUnits: '9999', currency: 'USD' }, tag, 'cap ad 9');
-  await until(() => wCap.buyer.snapshot.ads.length === 1, 'buyer sees cap ad 9');
-  await runOk(wCap.buyer, { type: 'ad.take', adKey: wCap.buyer.snapshot.ads[0].key }, tag, 'cap take 9');
+  await runOk(wCap.buyer, { type: 'ad.take', adKey: adKeys[8] }, tag, 'cap take 9');
   await until(() => wCap.seller.snapshot.sessions.some(s => s.state === 'taken'), 'seller sees cap session 9');
   const sess9 = wCap.seller.snapshot.sessions.find(s => s.state === 'taken');
   await runOk(wCap.seller, { type: 'session.select', sessionId: sess9.id }, tag, 'cap select 9');
@@ -512,7 +515,7 @@ test('PBT: LocalnetController ad/session admission, offer walletRequests oracle,
     type: 'review.prepare',
     action: 'offer',
     sessionId: sess9.id,
-    fiatMinorUnits: '1000',
+    fiatMinorUnits: '1009',
     fiatScale: 2,
     paymentInstructions: 'Cap trade 9',
   }, tag, 'cap prepare 9');
@@ -573,7 +576,7 @@ test('PBT: LocalnetController seller/buyer session.reject, fund tx oracle, BUSY 
   await runErr(seller, { type: 'receipt.check', tradeId, hash: `0x${randHex(rng, 64)}` }, 'INVALID_INPUT', tag, 'absent escrow receipt.check');
   await runErr(seller, { type: 'trade.resume', tradeId }, 'RESUMPTION_UNAVAILABLE', tag, 'non-restored trade.resume');
 
-  // Prepare fund -> verify exact walletRequests & fields oracle (omitting Payment instructions, including fee fields)
+  // Prepare fund -> verify exact walletRequests & fields oracle (omitting Payment instructions, including exact fee fields)
   await runOk(seller, { type: 'review.prepare', action: 'fund', tradeId }, tag, 'prepare native fund');
   const fundReview = seller.snapshot.review;
   assert.ok(fundReview && fundReview.manualRisk === null, `${tag}: consented fund review has manualRisk=null`);
@@ -586,7 +589,10 @@ test('PBT: LocalnetController seller/buyer session.reject, fund tx oracle, BUSY 
   const fundFields = Object.fromEntries(fundReview.fields.map(f => [f.label, f.value]));
   assert.equal('Payment instructions' in fundFields, false, `${tag}: fund review omits Payment instructions`);
   assert.equal('Bank receipt' in fundFields, false, `${tag}: fund review omits Bank receipt`);
-  assert.equal('Estimated network fee (wei)' in fundFields || 'Gas estimate (units)' in fundFields || 'Fee preview' in fundFields, true, `${tag}: fund review includes fee preview fields`);
+  assert.equal(fundFields['Estimated gas units'], '100000', `${tag}: fund review exact Estimated gas units`);
+  assert.equal(fundFields['Gas price (wei per gas)'], '1', `${tag}: fund review exact Gas price (wei per gas)`);
+  assert.equal(fundFields['Estimated network fee (wei)'], '100000', `${tag}: fund review exact Estimated network fee (wei)`);
+  assert.equal(typeof fundFields['Network fee'], 'string', `${tag}: fund review includes Network fee disclosure`);
 
   await runErr(seller, {
     type: 'review.confirm',
@@ -1184,6 +1190,17 @@ test('PBT: LocalnetController funded release/refund boundary, unshadowed seller/
     });
     await runOk(seller, { type: 'review.cancel' }, tag, 'cancel refund review');
 
+    // 3b. Unshadowed stale-observation pre-check on funded trade (H1): fresh funded -> INVALID_INPUT (controller.ts:996),
+    // stale >= 60s funded -> RECEIPT_UNVERIFIED (controller.ts:995) with 0 RPC calls!
+    const callsBeforeFundedFresh = seller.external.calls.length;
+    await runErr(seller, { type: 'receipt.check', tradeId, hash: `0x${randHex(rng, 64)}` }, 'INVALID_INPUT', tag, 'fresh funded receipt.check -> INVALID_INPUT');
+    assert.equal(seller.external.calls.length, callsBeforeFundedFresh, `${tag}: fresh funded receipt.check makes 0 RPC calls`);
+    w.chain.now += 60;
+    const callsBeforeFundedStale = seller.external.calls.length;
+    await runErr(seller, { type: 'receipt.check', tradeId, hash: `0x${randHex(rng, 64)}` }, 'RECEIPT_UNVERIFIED', tag, 'stale funded receipt.check -> RECEIPT_UNVERIFIED');
+    assert.equal(seller.external.calls.length, callsBeforeFundedStale, `${tag}: stale funded receipt.check rejected at pre-check with 0 RPC calls`);
+    w.chain.now -= 60;
+
     // 4. Terminal observation ('released') locks buyer paymentConflict permanently & tests receipt.check RECEIPT_UNVERIFIED (both unverified proof & stale >= 60s)!
     // Reopen buyer cleanly after acceptance expiry so canCheckPayment is demonstrably true right before terminal 'released' flips paymentConflict!
     const buyerProfileId = buyer.snapshot.profileId;
@@ -1207,15 +1224,19 @@ test('PBT: LocalnetController funded release/refund boundary, unshadowed seller/
     assert.equal(buyer.snapshot.trades[0].canCheckPayment, false, `${tag}: sticky paymentConflict blocks payment after rogue revert`);
     await runErr(buyer, { type: 'payment.check', tradeId }, 'UNAUTHORIZED', tag, 'paymentConflict blocks payment.check');
 
-    // receipt.check on fresh released trade with nonexistent tx hash -> RECEIPT_UNVERIFIED (controller.ts:1004)
+    // receipt.check on fresh released trade with nonexistent tx hash -> reaches #native.settlement (>0 RPC calls) -> RECEIPT_UNVERIFIED (controller.ts:1004)
     blockHeight = 0x16;
     w.chain.escrows.set(tradeId, encodeEscrowTuple(tradeView, 2));
     await runOk(seller, { type: 'refresh' }, tag, 'seller refresh released for receipt');
+    const callsBeforeFreshReceipt = seller.external.calls.length;
     await runErr(seller, { type: 'receipt.check', tradeId, hash: `0x${randHex(rng, 64)}` }, 'RECEIPT_UNVERIFIED', tag, 'unknown tx hash receipt.check');
+    assert.ok(seller.external.calls.length > callsBeforeFreshReceipt, `${tag}: fresh released receipt.check queries native settlement RPC`);
 
-    // receipt.check when observation is stale (>= 60s) -> RECEIPT_UNVERIFIED (controller.ts:995)
+    // receipt.check when released observation is stale (>= 60s) -> pre-check RECEIPT_UNVERIFIED (controller.ts:995) with 0 RPC calls!
     w.chain.now += 60;
+    const callsBeforeStaleReceipt = seller.external.calls.length;
     await runErr(seller, { type: 'receipt.check', tradeId, hash: `0x${randHex(rng, 64)}` }, 'RECEIPT_UNVERIFIED', tag, 'stale observation receipt.check');
+    assert.equal(seller.external.calls.length, callsBeforeStaleReceipt, `${tag}: stale released receipt.check makes 0 RPC calls`);
   } finally {
     seller.external.request = origSellerReq;
     buyer.external.request = origBuyerReq;
@@ -1372,7 +1393,9 @@ async function runStatefulControllerFuzzer(t, fuzzSeed) {
   const stats = {
     status: 0, lock: 0, unlock: 0, refresh: 0, export: 0, exportLocked: 0,
     verifyOk: 0, verifyMismatch: 0, verifyLocked: 0, verifyPending: 0,
-    connect: 0, chatSend: 0, reviewPrepare: 0, reviewCancel: 0, walletEventClearedReview: 0, unknown: 0,
+    connect: 0, chatSend: 0,
+    reviewPrepareOk: 0, reviewPrepareLocked: 0, reviewPreparePeerReacc: 0,
+    reviewCancel: 0, walletEventClearedReview: 0, unknown: 0,
   };
   let isUnlocked = seller.snapshot.phase === 'ready';
   let walletConnected = seller.snapshot.wallet !== null;
@@ -1380,147 +1403,167 @@ async function runStatefulControllerFuzzer(t, fuzzSeed) {
   let tradeNeedsResume = false;
   let everPreparedFund = false;
 
-  for (let step = 0; step < 64; step++) {
-    await until(() => seller.snapshot.phase !== 'working', 'not working before fuzz step');
-    const r = rng();
-    let res;
-    if (r < 0.07) {
+  const execAction = async (action, step) => {
+    const sTag = `${fTag} step=${step}`;
+    if (action === 'status') {
       stats.status++;
-      res = await seller.controller.dispatch({ type: 'status' });
-      assert.equal(res.ok, true, `${fTag} step=${step}: status ok`);
-    } else if (r < 0.14) {
+      const res = await seller.controller.dispatch({ type: 'status' });
+      assert.equal(res.ok, true, `${sTag}: status ok`);
+      return res;
+    }
+    if (action === 'lock') {
       stats.lock++;
       if (isUnlocked && hasReview) {
-        await runOk(seller, { type: 'review.cancel' }, `${fTag} step=${step}`, 'cancel live review before lock');
+        await runOk(seller, { type: 'review.cancel' }, sTag, 'cancel live review before lock');
         hasReview = false;
       }
-      res = await seller.controller.dispatch({ type: 'profile.lock' });
-      assert.equal(res.ok, true, `${fTag} step=${step}: lock ok`);
+      const res = await seller.controller.dispatch({ type: 'profile.lock' });
+      assert.equal(res.ok, true, `${sTag}: lock ok`);
       isUnlocked = false;
       walletConnected = false;
       hasReview = false;
       tradeNeedsResume = true;
-    } else if (r < 0.21) {
+      return res;
+    }
+    if (action === 'unlock') {
       stats.unlock++;
       if (isUnlocked && hasReview) {
-        await runOk(seller, { type: 'review.cancel' }, `${fTag} step=${step}`, 'cancel live review before re-unlock');
+        await runOk(seller, { type: 'review.cancel' }, sTag, 'cancel live review before re-unlock');
         hasReview = false;
       }
-      res = await seller.controller.dispatch({ type: 'profile.unlock', profileId, passphrase: PASS });
-      assert.equal(res.ok, true, `${fTag} step=${step}: unlock ok`);
+      const res = await seller.controller.dispatch({ type: 'profile.unlock', profileId, passphrase: PASS });
+      assert.equal(res.ok, true, `${sTag}: unlock ok`);
       isUnlocked = true;
       walletConnected = false;
       hasReview = false;
       tradeNeedsResume = true;
-    } else if (r < 0.28) {
+      return res;
+    }
+    if (action === 'refresh') {
       stats.refresh++;
-      res = await seller.controller.dispatch({ type: 'refresh' });
-      assert.equal(res.ok, isUnlocked, `${fTag} step=${step}: refresh matches lock state`);
-      if (!isUnlocked) assert.equal(res.code, 'LOCKED', `${fTag} step=${step}: locked refresh -> LOCKED`);
-    } else if (r < 0.36) {
+      const res = await seller.controller.dispatch({ type: 'refresh' });
+      assert.equal(res.ok, isUnlocked, `${sTag}: refresh matches lock state`);
+      if (!isUnlocked) assert.equal(res.code, 'LOCKED', `${sTag}: locked refresh -> LOCKED`);
+      return res;
+    }
+    if (action === 'export') {
       stats.export++;
-      res = await seller.controller.dispatch({ type: 'backup.export' });
-      assert.equal(res.ok, isUnlocked, `${fTag} step=${step}: backup.export matches lock state`);
+      const res = await seller.controller.dispatch({ type: 'backup.export' });
+      assert.equal(res.ok, isUnlocked, `${sTag}: backup.export matches lock state`);
       if (isUnlocked) {
         const row = seller.store.rows.get(profileId);
-        assertBackupMatchesRow(res.backupBytes, row, `${fTag} step=${step}`);
+        assertBackupMatchesRow(res.backupBytes, row, sTag);
         lastBackup = { bytes: res.backupBytes, revision: row.revision };
       } else {
-        assert.equal(res.code, 'LOCKED', `${fTag} step=${step}: locked export -> LOCKED`);
+        assert.equal(res.code, 'LOCKED', `${sTag}: locked export -> LOCKED`);
       }
-    } else if (r < 0.43) {
+      return res;
+    }
+    if (action === 'exportLocked') {
       stats.exportLocked++;
-      res = await seller.controller.dispatch({ type: 'backup.exportLocked', profileId, uncheckedAcknowledged: true });
-      assert.equal(res.ok, !isUnlocked, `${fTag} step=${step}: exportLocked inverse of lock state`);
+      const res = await seller.controller.dispatch({ type: 'backup.exportLocked', profileId, uncheckedAcknowledged: true });
+      assert.equal(res.ok, !isUnlocked, `${sTag}: exportLocked inverse of lock state`);
       if (isUnlocked) {
-        assert.equal(res.code, 'UNAUTHORIZED', `${fTag} step=${step}: unlocked exportLocked -> UNAUTHORIZED`);
+        assert.equal(res.code, 'UNAUTHORIZED', `${sTag}: unlocked exportLocked -> UNAUTHORIZED`);
       } else {
-        assert.equal(res.backupAuthentication, 'not-checked', `${fTag} step=${step}: locked exportLocked not-checked`);
-        assertBackupMatchesRow(res.backupBytes, seller.store.rows.get(profileId), `${fTag} step=${step}`);
+        assert.equal(res.backupAuthentication, 'not-checked', `${sTag}: locked exportLocked not-checked`);
+        assertBackupMatchesRow(res.backupBytes, seller.store.rows.get(profileId), sTag);
       }
-    } else if (r < 0.56) {
+      return res;
+    }
+    if (action === 'verify') {
       const buf = new Uint8Array(lastBackup.bytes);
       const rowBefore = seller.store.rows.get(profileId);
-      res = await seller.controller.dispatch({ type: 'backup.verify', profileId, bytes: buf, passphrase: PASS });
-      assert.equal(buf.every(b => b === 0), true, `${fTag} step=${step}: verify zeroes caller bytes`);
-      assert.equal(seller.store.rows.get(profileId).revision, rowBefore.revision, `${fTag} step=${step}: verify writes 0 vault commits`);
+      const res = await seller.controller.dispatch({ type: 'backup.verify', profileId, bytes: buf, passphrase: PASS });
+      assert.equal(buf.every(b => b === 0), true, `${sTag}: verify zeroes caller bytes`);
+      assert.equal(seller.store.rows.get(profileId).revision, rowBefore.revision, `${sTag}: verify writes 0 vault commits`);
       if (!isUnlocked) {
         stats.verifyLocked++;
-        assert.equal(res.code, 'LOCKED', `${fTag} step=${step}: locked verify -> LOCKED`);
+        assert.equal(res.code, 'LOCKED', `${sTag}: locked verify -> LOCKED`);
       } else if (hasReview) {
         stats.verifyPending++;
-        assert.equal(res.code, 'REVIEW_PENDING', `${fTag} step=${step}: active review verify -> REVIEW_PENDING`);
+        assert.equal(res.code, 'REVIEW_PENDING', `${sTag}: active review verify -> REVIEW_PENDING`);
       } else if (lastBackup.revision === rowBefore.revision) {
         stats.verifyOk++;
-        assert.equal(res.ok, true, `${fTag} step=${step}: current backup verifies ok`);
-        const { envelopeSha256, backupSha256 } = assertBackupMatchesRow(lastBackup.bytes, rowBefore, `${fTag} step=${step}:verify`);
+        assert.equal(res.ok, true, `${sTag}: current backup verifies ok`);
+        const { envelopeSha256, backupSha256 } = assertBackupMatchesRow(lastBackup.bytes, rowBefore, `${sTag}:verify`);
         assert.deepEqual(res.backupVerification, {
           profileId,
           revision: rowBefore.revision,
           scope: 'complete-profile-v1',
           envelopeSha256,
           backupSha256,
-        }, `${fTag} step=${step}: exact 5-field backupVerification receipt`);
+        }, `${sTag}: exact 5-field backupVerification receipt`);
       } else {
         stats.verifyMismatch++;
-        assert.equal(res.code, 'BACKUP_MISMATCH', `${fTag} step=${step}: stale backup -> BACKUP_MISMATCH`);
-        assert.equal(res.snapshot.phase, 'ready', `${fTag} step=${step}: BACKUP_MISMATCH keeps session ready`);
+        assert.equal(res.code, 'BACKUP_MISMATCH', `${sTag}: stale backup -> BACKUP_MISMATCH`);
+        assert.equal(res.snapshot.phase, 'ready', `${sTag}: BACKUP_MISMATCH keeps session ready`);
       }
-    } else if (r < 0.64) {
+      return res;
+    }
+    if (action === 'connect') {
       stats.connect++;
       if (isUnlocked) {
-        res = await runOk(seller, { type: 'wallet.connect' }, `${fTag} step=${step}`, 'wallet.connect');
+        const res = await runOk(seller, { type: 'wallet.connect' }, sTag, 'wallet.connect');
         walletConnected = true;
-      } else {
-        res = await seller.controller.dispatch({ type: 'wallet.connect' });
-        assert.equal(res.code, 'LOCKED', `${fTag} step=${step}: locked wallet.connect -> LOCKED`);
+        return res;
       }
-    } else if (r < 0.73) {
-      // Real vault-mutating action across any lock/unlock cycle: encrypted NIP-17 chat bumps vault revision -> triggers BACKUP_MISMATCH!
+      const res = await seller.controller.dispatch({ type: 'wallet.connect' });
+      assert.equal(res.code, 'LOCKED', `${sTag}: locked wallet.connect -> LOCKED`);
+      return res;
+    }
+    if (action === 'chatSend') {
       stats.chatSend++;
       const suffix = randHex(rng, 4);
       if (isUnlocked) {
         const revBefore = seller.store.rows.get(profileId).revision;
-        res = await runOk(seller, { type: 'chat.send', tradeId, text: `fuzz-${step}-${suffix}` }, `${fTag} step=${step}`, 'chat.send');
-        assert.ok(seller.store.rows.get(profileId).revision > revBefore, `${fTag} step=${step}: chat.send bumps vault revision`);
-      } else {
-        res = await seller.controller.dispatch({ type: 'chat.send', tradeId, text: `locked-${suffix}` });
-        assert.equal(res.code, 'LOCKED', `${fTag} step=${step}: locked chat.send -> LOCKED`);
+        const res = await runOk(seller, { type: 'chat.send', tradeId, text: `fuzz-${step}-${suffix}` }, sTag, 'chat.send');
+        assert.ok(seller.store.rows.get(profileId).revision > revBefore, `${sTag}: chat.send bumps vault revision`);
+        return res;
       }
-    } else if (r < 0.81) {
-      // Real vault-mutating action: prepare fund review (or verify PEER_REACCEPTANCE_REQUIRED when restored after a prior cancelled fund intent)
-      stats.reviewPrepare++;
+      const res = await seller.controller.dispatch({ type: 'chat.send', tradeId, text: `locked-${suffix}` });
+      assert.equal(res.code, 'LOCKED', `${sTag}: locked chat.send -> LOCKED`);
+      return res;
+    }
+    if (action === 'reviewPrepare') {
       if (!isUnlocked) {
-        res = await seller.controller.dispatch({ type: 'review.prepare', action: 'fund', tradeId });
-        assert.equal(res.code, 'LOCKED', `${fTag} step=${step}: locked review.prepare -> LOCKED`);
-      } else {
-        if (!walletConnected) {
-          await runOk(seller, { type: 'wallet.connect' }, `${fTag} step=${step}`, 'connect before prepare');
-          walletConnected = true;
-        }
-        if (tradeNeedsResume && !everPreparedFund) {
-          await runOk(seller, { type: 'trade.resume', tradeId }, `${fTag} step=${step}`, 'resume before first fund prepare');
-          tradeNeedsResume = false;
-        }
-        if (tradeNeedsResume && everPreparedFund) {
-          res = await runErr(seller, { type: 'review.prepare', action: 'fund', tradeId }, 'PEER_REACCEPTANCE_REQUIRED', `${fTag} step=${step}`, 'unresumed restored trade blocks fund prepare');
-          hasReview = false;
-        } else {
-          res = await runOk(seller, { type: 'review.prepare', action: 'fund', tradeId }, `${fTag} step=${step}`, 'review.prepare fund');
-          hasReview = true;
-          everPreparedFund = true;
-        }
+        stats.reviewPrepareLocked++;
+        const res = await seller.controller.dispatch({ type: 'review.prepare', action: 'fund', tradeId });
+        assert.equal(res.code, 'LOCKED', `${sTag}: locked review.prepare -> LOCKED`);
+        return res;
       }
-    } else if (r < 0.88) {
+      if (!walletConnected) {
+        await runOk(seller, { type: 'wallet.connect' }, sTag, 'connect before prepare');
+        walletConnected = true;
+      }
+      if (tradeNeedsResume && !everPreparedFund) {
+        await runOk(seller, { type: 'trade.resume', tradeId }, sTag, 'resume before first fund prepare');
+        tradeNeedsResume = false;
+      }
+      if (tradeNeedsResume && everPreparedFund) {
+        stats.reviewPreparePeerReacc++;
+        const res = await runErr(seller, { type: 'review.prepare', action: 'fund', tradeId }, 'PEER_REACCEPTANCE_REQUIRED', sTag, 'unresumed restored trade blocks fund prepare');
+        hasReview = false;
+        return res;
+      }
+      stats.reviewPrepareOk++;
+      const res = await runOk(seller, { type: 'review.prepare', action: 'fund', tradeId }, sTag, 'review.prepare fund');
+      hasReview = true;
+      everPreparedFund = true;
+      return res;
+    }
+    if (action === 'reviewCancel') {
       stats.reviewCancel++;
       if (!isUnlocked) {
-        res = await seller.controller.dispatch({ type: 'review.cancel' });
-        assert.equal(res.code, 'LOCKED', `${fTag} step=${step}: locked review.cancel -> LOCKED`);
-      } else {
-        res = await runOk(seller, { type: 'review.cancel' }, `${fTag} step=${step}`, 'review.cancel');
-        hasReview = false;
+        const res = await seller.controller.dispatch({ type: 'review.cancel' });
+        assert.equal(res.code, 'LOCKED', `${sTag}: locked review.cancel -> LOCKED`);
+        return res;
       }
-    } else if (r < 0.94) {
+      const res = await runOk(seller, { type: 'review.cancel' }, sTag, 'review.cancel');
+      hasReview = false;
+      return res;
+    }
+    if (action === 'accountsChanged') {
       const hadLiveReview = isUnlocked && hasReview;
       const revBefore = hadLiveReview ? seller.store.rows.get(profileId).revision : 0;
       seller.external.emit('accountsChanged', ['0x8888888888888888888888888888888888888888']);
@@ -1528,23 +1571,72 @@ async function runStatefulControllerFuzzer(t, fuzzSeed) {
       hasReview = false;
       if (hadLiveReview) stats.walletEventClearedReview++;
       const snap = seller.snapshot;
-      assert.equal(snap.wallet, null, `${fTag} step=${step}: accountsChanged clears wallet`);
-      assert.equal(snap.review, null, `${fTag} step=${step}: accountsChanged clears review`);
+      assert.equal(snap.wallet, null, `${sTag}: accountsChanged clears wallet`);
+      assert.equal(snap.review, null, `${sTag}: accountsChanged clears review`);
       if (hadLiveReview) {
         // Wait for background #life.walletChanged(null) durable prepared-intent cancel commit before subsequent commands
         await until(() => seller.store.rows.get(profileId).revision > revBefore, 'walletChanged prepared cancel commit');
       }
-      res = { snapshot: seller.snapshot };
+      return { snapshot: seller.snapshot };
+    }
+    stats.unknown++;
+    const unknownCmd = rng() < 0.5
+      ? { type: 'chat.send', tradeId: randHex(rng, 64), text: 'nope' }
+      : { type: 'receipt.check', tradeId: randHex(rng, 64), hash: `0x${randHex(rng, 64)}` };
+    const res = await seller.controller.dispatch(unknownCmd);
+    assert.equal(res.ok, false, `${sTag}: unknown trade refused`);
+    assert.equal(res.code, isUnlocked ? 'TRADE_NOT_FOUND' : 'LOCKED', `${sTag}: unknown trade exact code`);
+    return res;
+  };
+
+  // State-aware two-phase Markov walk (40 steps):
+  // Phase A (steps 0..14) exercises unlocked live-review / verify / vault-mutation transitions;
+  // Phase B (steps 15..39) adds lock/unlock cycles, locked refusals, exportLocked, and PEER_REACCEPTANCE_REQUIRED.
+  for (let step = 0; step < 40; step++) {
+    await until(() => seller.snapshot.phase !== 'working', 'not working before fuzz step');
+    const r = rng();
+    const allowLock = step >= 15;
+    let action;
+    if (!isUnlocked) {
+      action = r < 0.28 ? 'unlock'
+        : r < 0.46 ? 'exportLocked'
+        : r < 0.64 ? 'verify'
+        : r < 0.78 ? 'reviewPrepare'
+        : r < 0.85 ? 'refresh'
+        : r < 0.90 ? 'connect'
+        : r < 0.95 ? 'status'
+        : 'unknown';
+    } else if (hasReview) {
+      action = allowLock && r < 0.22 ? 'lock'
+        : r < 0.44 ? 'verify'
+        : r < 0.68 ? 'accountsChanged'
+        : r < 0.94 ? 'reviewCancel'
+        : 'chatSend';
+    } else if (!allowLock) {
+      action = r < 0.28 ? 'reviewPrepare'
+        : r < 0.46 ? 'verify'
+        : r < 0.66 ? 'export'
+        : r < 0.76 ? 'chatSend'
+        : r < 0.83 ? 'connect'
+        : r < 0.89 ? 'refresh'
+        : r < 0.93 ? 'reviewCancel'
+        : r < 0.97 ? 'status'
+        : 'unknown';
     } else {
-      stats.unknown++;
-      const unknownCmd = rng() < 0.5
-        ? { type: 'chat.send', tradeId: randHex(rng, 64), text: 'nope' }
-        : { type: 'receipt.check', tradeId: randHex(rng, 64), hash: `0x${randHex(rng, 64)}` };
-      res = await seller.controller.dispatch(unknownCmd);
-      assert.equal(res.ok, false, `${fTag} step=${step}: unknown trade refused`);
-      assert.equal(res.code, isUnlocked ? 'TRADE_NOT_FOUND' : 'LOCKED', `${fTag} step=${step}: unknown trade exact code`);
+      action = r < 0.22 ? 'lock'
+        : r < 0.40 ? 'reviewPrepare'
+        : r < 0.56 ? 'verify'
+        : r < 0.72 ? 'export'
+        : r < 0.80 ? 'chatSend'
+        : r < 0.85 ? 'exportLocked'
+        : r < 0.89 ? 'connect'
+        : r < 0.93 ? 'refresh'
+        : r < 0.96 ? 'reviewCancel'
+        : r < 0.98 ? 'status'
+        : 'unknown';
     }
 
+    const res = await execAction(action, step);
     assertSnapshotInvariants(res.snapshot, `${fTag} step=${step}`);
     assert.equal(res.snapshot.phase, isUnlocked ? 'ready' : 'locked', `${fTag} step=${step}: phase matches model`);
     assert.equal(
@@ -1555,84 +1647,9 @@ async function runStatefulControllerFuzzer(t, fuzzSeed) {
     assert.equal(res.snapshot.review !== null, isUnlocked && hasReview, `${fTag} step=${step}: review presence matches model`);
   }
 
-  // Guarantee ZERO dead composite branches across seeds (verifyOk, verifyMismatch, verifyPending, walletEventClearedReview)
-  if (stats.verifyOk === 0) {
-    if (!isUnlocked) {
-      await runOk(seller, { type: 'profile.unlock', profileId, passphrase: PASS }, fTag, 'ensure unlock for verifyOk');
-      isUnlocked = true; walletConnected = false; hasReview = false; tradeNeedsResume = true;
-    }
-    if (hasReview) {
-      await runOk(seller, { type: 'review.cancel' }, fTag, 'ensure cancel review for verifyOk');
-      hasReview = false;
-    }
-    const exp = await runOk(seller, { type: 'backup.export' }, fTag, 'ensure fresh export for verifyOk');
-    const row = seller.store.rows.get(profileId);
-    lastBackup = { bytes: exp.backupBytes, revision: row.revision };
-    const buf = new Uint8Array(lastBackup.bytes);
-    const ver = await seller.controller.dispatch({ type: 'backup.verify', profileId, bytes: buf, passphrase: PASS });
-    assert.equal(buf.every(b => b === 0), true, `${fTag}: ensure verifyOk zeroes bytes`);
-    assert.equal(ver.ok, true, `${fTag}: ensure verifyOk succeeds`);
-    stats.verifyOk++;
-  }
-  if (stats.verifyMismatch === 0) {
-    if (!isUnlocked) {
-      await runOk(seller, { type: 'profile.unlock', profileId, passphrase: PASS }, fTag, 'ensure unlock for verifyMismatch');
-      isUnlocked = true; walletConnected = false; hasReview = false; tradeNeedsResume = true;
-    }
-    if (hasReview) {
-      await runOk(seller, { type: 'review.cancel' }, fTag, 'ensure cancel review for verifyMismatch');
-      hasReview = false;
-    }
-    await runOk(seller, { type: 'chat.send', tradeId, text: 'ensure-stale-revision' }, fTag, 'bump revision via chat.send');
-    const buf = new Uint8Array(lastBackup.bytes);
-    const mis = await seller.controller.dispatch({ type: 'backup.verify', profileId, bytes: buf, passphrase: PASS });
-    assert.equal(buf.every(b => b === 0), true, `${fTag}: ensure verifyMismatch zeroes bytes`);
-    assert.equal(mis.code, 'BACKUP_MISMATCH', `${fTag}: ensure verifyMismatch -> BACKUP_MISMATCH`);
-    stats.verifyMismatch++;
-  }
-  if (stats.verifyPending === 0 || stats.walletEventClearedReview === 0) {
-    // If trade was locked after an earlier prepared fund intent, prepare a live review on a fresh trade or current non-restored trade
-    const targetWorld = tradeNeedsResume && everPreparedFund ? await world(t) : w;
-    const targetSeller = targetWorld.seller;
-    const targetProfileId = targetSeller.snapshot.profileId;
-    const targetTradeId = targetWorld === w ? tradeId : await negotiate(targetWorld, { complete: true });
-    const targetBackup = targetWorld === w
-      ? lastBackup.bytes
-      : (await runOk(targetSeller, { type: 'backup.export' }, fTag, 'ensure target export')).backupBytes;
-    if (targetWorld === w) {
-      if (!isUnlocked) {
-        await runOk(targetSeller, { type: 'profile.unlock', profileId: targetProfileId, passphrase: PASS }, fTag, 'ensure unlock');
-        isUnlocked = true; walletConnected = false; hasReview = false; tradeNeedsResume = true;
-      }
-      if (!walletConnected) {
-        await runOk(targetSeller, { type: 'wallet.connect' }, fTag, 'ensure connect');
-        walletConnected = true;
-      }
-      if (tradeNeedsResume && !hasReview) {
-        await runOk(targetSeller, { type: 'trade.resume', tradeId: targetTradeId }, fTag, 'ensure resume');
-        tradeNeedsResume = false;
-      }
-    }
-    if (!targetSeller.snapshot.review) {
-      await runOk(targetSeller, { type: 'review.prepare', action: 'fund', tradeId: targetTradeId }, fTag, 'ensure live review');
-    }
-    if (stats.verifyPending === 0) {
-      const buf = new Uint8Array(targetBackup);
-      const pend = await targetSeller.controller.dispatch({ type: 'backup.verify', profileId: targetProfileId, bytes: buf, passphrase: PASS });
-      assert.equal(buf.every(b => b === 0), true, `${fTag}: ensure verifyPending zeroes bytes`);
-      assert.equal(pend.code, 'REVIEW_PENDING', `${fTag}: ensure verifyPending -> REVIEW_PENDING`);
-      stats.verifyPending++;
-    }
-    if (stats.walletEventClearedReview === 0) {
-      const revBefore = targetSeller.store.rows.get(targetProfileId).revision;
-      targetSeller.external.emit('accountsChanged', ['0x7777777777777777777777777777777777777777']);
-      assert.equal(targetSeller.snapshot.review, null, `${fTag}: guaranteed accountsChanged cleared live review`);
-      await until(() => targetSeller.store.rows.get(targetProfileId).revision > revBefore, 'ensure walletChanged prepared cancel commit');
-      stats.walletEventClearedReview++;
-    }
-  }
+  // Assert ALL 18 distinct action & composite-outcome buckets executed organically inside the 40-step walk!
   for (const [key, count] of Object.entries(stats)) {
-    assert.ok(count >= 1, `${fTag}: action ${key} executed (${count})`);
+    assert.ok(count >= 1, `${fTag}: in-loop action ${key} executed (${count})`);
   }
 }
 
