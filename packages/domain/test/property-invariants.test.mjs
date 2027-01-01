@@ -89,7 +89,10 @@ test('PBT: effectiveRate satisfies exact rational truncation bounds, half-ULP ti
   let scaleChecked = 0;
   let decimalShiftChecked = 0;
   let fiatShiftChecked = 0;
-  let extremeBoundaryHits = 0;
+  let hitU256Max = 0;
+  let hitMaxFiat = 0;
+  let hitDec38 = 0;
+  let hitMaxScale = 0;
 
   assert.equal(MAX_RATE_DECIMALS, MAX_FIAT_SCALE_FOR_RATE + 2, `seed=0x${seed.toString(16)} tag=rate-const`);
 
@@ -122,7 +125,6 @@ test('PBT: effectiveRate satisfies exact rational truncation bounds, half-ULP ti
       fiat = BigInt(rng.nextInt(0, 1000)) * 10n ** BigInt(fiatScale);
     } else if (i < 84) {
       // Extreme u256 and 38-decimal boundaries
-      extremeBoundaryHits++;
       decimals = rng.pick([0, 1, 18, 38]);
       fiatScale = rng.pick([0, 2, MAX_FIAT_SCALE_FOR_RATE]);
       amount = rng.pick([1n, 2n, 3n, U256_MAX - 1n, U256_MAX]);
@@ -139,6 +141,11 @@ test('PBT: effectiveRate satisfies exact rational truncation bounds, half-ULP ti
       amount = rng.bigUint(U256_MAX - 1n) + 1n;
       fiat = rng.bigUint(MAX_FIAT_MINOR);
     }
+
+    if (amount === U256_MAX) hitU256Max++;
+    if (fiat === MAX_FIAT_MINOR) hitMaxFiat++;
+    if (decimals === 38) hitDec38++;
+    if (fiatScale === MAX_FIAT_SCALE_FOR_RATE) hitMaxScale++;
 
     const res = effectiveRate({
       amountBaseUnits: amount.toString(),
@@ -277,7 +284,7 @@ test('PBT: effectiveRate satisfies exact rational truncation bounds, half-ULP ti
   assert.ok(scaleChecked > 150, `seed=0x${seed.toString(16)} tag=rate-cov-scale`);
   assert.ok(decimalShiftChecked > 150, `seed=0x${seed.toString(16)} tag=rate-cov-decimal-shift`);
   assert.ok(fiatShiftChecked > 150, `seed=0x${seed.toString(16)} tag=rate-cov-fiat-shift`);
-  assert.equal(extremeBoundaryHits, 20, `seed=0x${seed.toString(16)} tag=rate-cov-extreme`);
+  assert.ok(hitU256Max > 0 && hitMaxFiat > 0 && hitDec38 > 0 && hitMaxScale > 0, `seed=0x${seed.toString(16)} tag=rate-cov-extreme-predicates`);
 
   // Exact refusal boundaries
   const validBase = { amountBaseUnits: '100', decimals: 6, fiatMinorUnits: '250', fiatScale: 2 };
@@ -332,7 +339,8 @@ test('PBT: deriveTradeStatus & recommendedFundingDeadline preserve branch semant
   let deadlineNonNullHits = 0;
   let deadlineNullHits = 0;
   let deadlineTranslatedHits = 0;
-  let deadlineSemanticTransitionHits = 0;
+  let deadlineSemanticByAcceptHits = 0;
+  let deadlineSemanticByExpiryHits = 0;
 
   const cutoff = BigInt(SELLER_FUNDING_CUTOFF_SECONDS);
   const margin = BigInt(FUNDING_SUBMISSION_MARGIN_SECONDS);
@@ -345,12 +353,27 @@ test('PBT: deriveTradeStatus & recommendedFundingDeadline preserve branch semant
   // 1. Algebraic & semantic laws for recommendedFundingDeadline (no reimplementation copy!)
   for (let i = 0; i < 200; i++) {
     const tag = `seed=0x${seed.toString(16)} tag=deadline-${i}`;
-    const accept = i < 12
-      ? rng.pick([0n, margin - 1n, margin, margin + 500n, U64_MAX])
-      : rng.bigUint(U64_MAX);
-    const expiry = i < 12
-      ? rng.pick([0n, cutoff - 1n, cutoff, cutoff + 500n, U64_MAX])
-      : rng.bigUint(U64_MAX);
+    let accept;
+    let expiry;
+    if (i < 12) {
+      accept = rng.pick([0n, margin - 1n, margin, margin + 500n, U64_MAX]);
+      expiry = rng.pick([0n, cutoff - 1n, cutoff, cutoff + 500n, U64_MAX]);
+    } else if (i < 36) {
+      // Paired-window regime explicitly covering BOTH strict accept-governed and strict expiry-governed bounds
+      const base = BigInt(rng.nextInt(10_000, 10_000_000));
+      if (i % 2 === 0) {
+        // accept - margin < expiry - cutoff (strictly accept-governed)
+        accept = base + margin + BigInt(rng.nextInt(200, 2000));
+        expiry = accept + BigInt(rng.nextInt(SELLER_FUNDING_CUTOFF_SECONDS + 500, 20_000));
+      } else {
+        // expiry - cutoff < accept - margin (strictly expiry-governed)
+        expiry = base + cutoff + BigInt(rng.nextInt(500, 10_000));
+        accept = expiry - BigInt(rng.nextInt(100, SELLER_FUNDING_CUTOFF_SECONDS - FUNDING_SUBMISSION_MARGIN_SECONDS - 100));
+      }
+    } else {
+      accept = rng.bigUint(U64_MAX);
+      expiry = rng.bigUint(U64_MAX);
+    }
 
     const actual = recommendedFundingDeadline(accept.toString(), expiry.toString());
     if (accept < margin || expiry < cutoff) {
@@ -360,12 +383,10 @@ test('PBT: deriveTradeStatus & recommendedFundingDeadline preserve branch semant
       deadlineNonNullHits++;
       assert.ok(typeof actual === 'string' && /^(?:0|[1-9][0-9]*)$/.test(actual), `${tag}: canonical decimal string`);
       const rec = BigInt(actual);
-      // Tight upper-bound inequalities: rec + margin <= accept AND rec + cutoff <= expiry, with AT LEAST ONE tight!
       assert.ok(rec + margin <= accept, `${tag}: respects submission margin`);
       assert.ok(rec + cutoff <= expiry, `${tag}: respects seller funding cutoff`);
       assert.ok(rec + margin === accept || rec + cutoff === expiry, `${tag}: must be tight max satisfying both bounds`);
 
-      // Translation equivariance: shifting both inputs by +delta shifts deadline by +delta
       const delta = BigInt(rng.nextInt(1, 50_000));
       if (accept <= U64_MAX - delta && expiry <= U64_MAX - delta) {
         deadlineTranslatedHits++;
@@ -376,7 +397,6 @@ test('PBT: deriveTradeStatus & recommendedFundingDeadline preserve branch semant
         );
       }
 
-      // Monotonicity: raising accept or expiry never lowers recommendedFundingDeadline
       if (accept < U64_MAX) {
         const raisedAccept = recommendedFundingDeadline((accept + 1n).toString(), expiry.toString());
         assert.ok(BigInt(raisedAccept) >= rec, `${tag}: monotonic in acceptBefore`);
@@ -394,7 +414,6 @@ test('PBT: deriveTradeStatus & recommendedFundingDeadline preserve branch semant
         expiry - rec >= BigInt(MIN_ESCROW_SECONDS) &&
         expiry - (rec - 1n) <= BigInt(MAX_ESCROW_SECONDS)
       ) {
-        deadlineSemanticTransitionHits++;
         const base = {
           role: 'seller',
           negotiation: 'accepted',
@@ -409,11 +428,16 @@ test('PBT: deriveTradeStatus & recommendedFundingDeadline preserve branch semant
         const exactAt = deriveTradeStatus({ ...base, chainTimeSeconds: rec.toString() });
         assert.equal(justBefore.nextAction, 'fund-escrow', `${tag}: rec - 1 must still recommend fund-escrow`);
         assert.equal(exactAt.nextAction, 'too-late-to-fund', `${tag}: exact rec must transition to too-late-to-fund`);
+        if (accept - margin < expiry - cutoff) deadlineSemanticByAcceptHits++;
+        else if (expiry - cutoff < accept - margin) deadlineSemanticByExpiryHits++;
       }
     }
   }
   assert.ok(deadlineNonNullHits > 0 && deadlineNullHits > 0 && deadlineTranslatedHits > 50, `seed=0x${seed.toString(16)} tag=deadline-coverage`);
-  assert.ok(deadlineSemanticTransitionHits > 0, `seed=0x${seed.toString(16)} tag=deadline-semantic-transition`);
+  assert.ok(
+    deadlineSemanticByAcceptHits >= 3 && deadlineSemanticByExpiryHits >= 3,
+    `seed=0x${seed.toString(16)} tag=deadline-semantic-both-sides`,
+  );
 
   // Invalid format refusals on recommendedFundingDeadline
   for (const [label, a, e] of [

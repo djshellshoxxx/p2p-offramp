@@ -384,12 +384,15 @@ test('PBT: createDurableTradeChat PRNG-scheduled multi-seed stateful campaign, s
 
     // Global cross-seed non-vacuity counters
     let sendCount = 0;
-    let retryDuplicateCount = 0;
-    let outboundConflictCount = 0;
+    let aliceRetryDupCount = 0;
+    let bobRetryDupCount = 0;
+    let aliceOutboundConflictCount = 0;
+    let bobOutboundConflictCount = 0;
     let inboundConflictCount = 0;
     let receiveNewCount = 0;
-    let receiveDupCount = 0;
-    let outOfOrderInboundCount = 0;
+    let bobReceiveDupCount = 0;
+    let aliceReceiveDupCount = 0;
+    let persistedOutOfOrderCount = 0;
     let sendLimitExceeded = 0;
     let receiveLimitExceeded = 0;
     let crossSenderSameMsgId = 0;
@@ -397,6 +400,7 @@ test('PBT: createDurableTradeChat PRNG-scheduled multi-seed stateful campaign, s
     let aliceTotalRecordsInVault = 1; // 1 unrelated non-HISTORY_FORMAT record
     let bobTotalRecordsInVault = 0;
     let firstConvWrapForCrossTest = null;
+    let sendOrderCounter = 0;
 
     // 2. Multi-seed PRNG-driven stateful campaigns across 3 distinct conversations (reusing initialized vaults)
     const campaignSeeds = [0x20e50002, 0x20e50003, 0x20e50004];
@@ -407,7 +411,7 @@ test('PBT: createDurableTradeChat PRNG-scheduled multi-seed stateful campaign, s
       const binding = Object.freeze({ chain: sIdx % 2 === 0 ? 'evm' : 'solana', networkId: `net-${sIdx}`, deploymentId: 'basic-v1', tradeId: termsHash });
       let nowSec = 1_800_000_000 + sIdx * 10_000;
       let nowMs = 10_000 + sIdx * 1_000;
-      const maxMessages = 4;
+      const maxMessages = 5;
 
       const aliceChatRes = createDurableTradeChat({
         vault: aliceVault,
@@ -444,6 +448,7 @@ test('PBT: createDurableTradeChat PRNG-scheduled multi-seed stateful campaign, s
       const bobSent = [];
       const bobInbox = [];
       const aliceInbox = [];
+      const sendOrderByKey = new Map();
       const aliceSkippedBefore = aliceTotalRecordsInVault;
       const bobSkippedBefore = bobTotalRecordsInVault;
 
@@ -483,13 +488,15 @@ test('PBT: createDurableTradeChat PRNG-scheduled multi-seed stateful campaign, s
           if (exactBytes === null || existing.body !== body) {
             assert.equal(res.ok, false, `${tag}: conflicting send must fail`);
             assert.equal(res.error.code, 'CONFLICT', `${tag}: CONFLICT code`);
-            outboundConflictCount++;
+            if (isAlice) aliceOutboundConflictCount++;
+            else bobOutboundConflictCount++;
           } else {
             assert.equal(res.ok, true, `${tag}: idempotent retry must succeed`);
             assert.equal(res.value.duplicate, true, `${tag}: duplicate true`);
             assert.equal(res.value.recordId, existing.recordId, `${tag}: same recordId`);
             assert.equal(res.value.receivedSequence, existing.receivedSequence, `${tag}: same seq`);
-            retryDuplicateCount++;
+            if (isAlice) aliceRetryDupCount++;
+            else bobRetryDupCount++;
           }
           return res;
         }
@@ -502,6 +509,8 @@ test('PBT: createDurableTradeChat PRNG-scheduled multi-seed stateful campaign, s
         assert.equal(res.ok, true, `${tag}: new send must succeed`);
         assert.equal(res.value.duplicate, false, `${tag}: new send duplicate false`);
         assert.equal(res.value.receivedSequence, model.length + 1, `${tag}: contiguous sequence`);
+        const sendOrder = ++sendOrderCounter;
+        sendOrderByKey.set(`${senderPub}:${messageId}`, sendOrder);
         model.push({
           messageId,
           sender: senderPub,
@@ -538,7 +547,8 @@ test('PBT: createDurableTradeChat PRNG-scheduled multi-seed stateful campaign, s
             assert.equal(res.value.duplicate, true, `${tag}: dup receive flag`);
             assert.equal(res.value.recordId, existing.recordId, `${tag}: same recordId`);
             assert.equal(res.value.receivedSequence, existing.receivedSequence, `${tag}: same seq`);
-            receiveDupCount++;
+            if (isAlice) aliceReceiveDupCount++;
+            else bobReceiveDupCount++;
           }
           return res;
         }
@@ -565,17 +575,15 @@ test('PBT: createDurableTradeChat PRNG-scheduled multi-seed stateful campaign, s
         return res;
       };
 
-      // Seed 0: explicitly exercise cross-sender same-messageId coexistence + inbound conflict (from a separate wrap with same messageId & altered body)
+      // Seed 0: explicitly exercise cross-sender same-messageId coexistence + inbound conflict
       if (sIdx === 0) {
         const sharedId = rng.hex(16);
         await doSend('alice', sharedId, `a-shared-${randomUtf8Body(rng, 16)}`, `seed=0x${seed.toString(16)} tag=cross-sender-a`);
         await doSend('bob', sharedId, `b-shared-${randomUtf8Body(rng, 16)}`, `seed=0x${seed.toString(16)} tag=cross-sender-b`);
-        // Deliver both to each other: same messageId from opposite senders MUST NOT conflict!
         await doReceive('bob', bobInbox.shift(), `seed=0x${seed.toString(16)} tag=cross-sender-bob-recv`);
         await doReceive('alice', aliceInbox.shift(), `seed=0x${seed.toString(16)} tag=cross-sender-alice-recv`);
         crossSenderSameMsgId++;
 
-        // Craft a conflicting wrap from Alice (same sender & same messageId, DIFFERENT body) via native createTradeChat
         const altChatRes = createTradeChat({
           binding,
           participants,
@@ -595,45 +603,99 @@ test('PBT: createDurableTradeChat PRNG-scheduled multi-seed stateful campaign, s
         }
       }
 
-      // PRNG-driven weighted scheduler for 18 steps per seed
-      for (let step = 0; step < 18; step++) {
+      // On conversation 2 (sIdx === 1), run sole-cause security refusals on a NON-FULL bobChat BEFORE the PRNG loop!
+      if (sIdx === 1) {
+        // Send one valid conv-1 message from Alice so tamperedWrap & wrongKeyRecv test SOLE-CAUSE mutations on a conv-1 wrap
+        await doSend('alice', rng.hex(16), `conv1-seed-${randomUtf8Body(rng, 16)}`, `seed=0x${seed.toString(16)} tag=sec-seed-alice`);
+        assert.ok(bobModel.length < maxMessages, `seed=0x${seed.toString(16)} tag=sec-bob-nonfull`);
+        const sameConvWrap = aliceSent[0].wrap;
+        const writesBefore = bobStore.writes;
+
+        // 1. Sole-cause wrong-conversation wrap (valid wrap from conv 0 between same Alice & Bob) -> UNAUTHORIZED
+        assert.ok(firstConvWrapForCrossTest, `seed=0x${seed.toString(16)} tag=has-conv0-wrap`);
+        const wrongConv = await bobChat.receive(firstConvWrapForCrossTest, bobSecret);
+        assert.equal(wrongConv.ok, false, `seed=0x${seed.toString(16)} tag=sec-wrong-conv`);
+        assert.equal(wrongConv.error.code, 'UNAUTHORIZED', `seed=0x${seed.toString(16)} tag=sec-wrong-conv-code`);
+
+        // 2. Sole-cause tampered signature on valid same-conversation wrap -> INVALID_INPUT
+        const tamperedWrap = { ...sameConvWrap, sig: `${sameConvWrap.sig.slice(0, -2)}${sameConvWrap.sig.endsWith('00') ? '01' : '00'}` };
+        const badTamper = await bobChat.receive(tamperedWrap, bobSecret);
+        assert.equal(badTamper.ok, false, `seed=0x${seed.toString(16)} tag=sec-tampered-wrap`);
+        assert.equal(badTamper.error.code, 'INVALID_INPUT', `seed=0x${seed.toString(16)} tag=sec-tampered-wrap-code`);
+
+        // 3. Sole-cause wrong recipient secret key on valid same-conversation wrap -> UNAUTHORIZED
+        const wrongKeyRecv = await bobChat.receive(sameConvWrap, outsiderSecret);
+        assert.equal(wrongKeyRecv.ok, false, `seed=0x${seed.toString(16)} tag=sec-wrong-key-recv`);
+        assert.equal(wrongKeyRecv.error.code, 'UNAUTHORIZED', `seed=0x${seed.toString(16)} tag=sec-wrong-key-recv-code`);
+
+        // 4. Sole-cause outsider-authored wrap for this exact conversation -> UNAUTHORIZED
+        const outChatRes = createTradeChat({
+          binding,
+          participants: [outsiderPub, bobPub],
+          selfPublicKey: outsiderPub,
+          provider,
+          now: () => nowSec,
+        });
+        assert.equal(outChatRes.ok, true, `seed=0x${seed.toString(16)} tag=out-chat`);
+        try {
+          const outMsg = mkMsgBytes(outsiderPub, bobPub, rng.hex(16), 'from-outsider');
+          const outSent = await outChatRes.value.send(new TextDecoder().decode(outMsg), outsiderSecret);
+          assert.equal(outSent.ok, true, `seed=0x${seed.toString(16)} tag=out-send`);
+          const rejectOutsider = await bobChat.receive(outSent.value.recipientWrap, bobSecret);
+          assert.equal(rejectOutsider.ok, false, `seed=0x${seed.toString(16)} tag=sec-outsider-wrap`);
+          assert.equal(rejectOutsider.error.code, 'UNAUTHORIZED', `seed=0x${seed.toString(16)} tag=sec-outsider-wrap-code`);
+        } finally {
+          outChatRes.value.close();
+        }
+        assert.equal(bobStore.writes, writesBefore, `seed=0x${seed.toString(16)} tag=sec-zero-vault-writes`);
+      }
+
+      // PRNG-driven weighted scheduler for 22 steps per seed exercising BOTH Alice and Bob sends, retries, conflicts, dup receives, and out-of-order receives
+      for (let step = 0; step < 22; step++) {
         nowSec += rng.nextInt(1, 5);
         nowMs += rng.nextInt(10, 100);
         const tag = `seed=0x${seed.toString(16)} tag=prng-step-${step}`;
         const roll = rng.nextInt(0, 99);
 
-        if (roll < 26) {
+        if (roll < 20) {
           await doSend('alice', rng.hex(16), `a-${step}-${randomUtf8Body(rng, 20)}`, `${tag}-alice-send`);
-        } else if (roll < 52) {
+        } else if (roll < 40) {
           await doSend('bob', rng.hex(16), `b-${step}-${randomUtf8Body(rng, 20)}`, `${tag}-bob-send`);
-        } else if (roll < 68 && bobInbox.length > 0) {
-          // Pick a random index (including non-zero index for genuine out-of-order delivery!)
+        } else if (roll < 55 && bobInbox.length > 0) {
           const idx = bobInbox.length >= 2 ? rng.nextInt(1, bobInbox.length - 1) : 0;
-          if (idx > 0) outOfOrderInboundCount++;
           const [item] = bobInbox.splice(idx, 1);
           await doReceive('bob', item, `${tag}-bob-recv`);
-        } else if (roll < 84 && aliceInbox.length > 0) {
+        } else if (roll < 70 && aliceInbox.length > 0) {
           const idx = aliceInbox.length >= 2 ? rng.nextInt(1, aliceInbox.length - 1) : 0;
-          if (idx > 0) outOfOrderInboundCount++;
           const [item] = aliceInbox.splice(idx, 1);
           await doReceive('alice', item, `${tag}-alice-recv`);
-        } else if (roll < 90 && aliceSent.length > 0) {
+        } else if (roll < 75 && aliceSent.length > 0) {
           const prev = rng.pick(aliceSent);
           await doSend('alice', prev.messageId, prev.body, `${tag}-alice-retry`, prev.msgBytes);
-        } else if (roll < 95 && aliceSent.length > 0) {
+        } else if (roll < 80 && bobSent.length > 0) {
+          const prev = rng.pick(bobSent);
+          await doSend('bob', prev.messageId, prev.body, `${tag}-bob-retry`, prev.msgBytes);
+        } else if (roll < 84 && aliceSent.length > 0) {
           const prev = rng.pick(aliceSent);
           await doSend('alice', prev.messageId, `${prev.body}-TAMPERED`, `${tag}-alice-conflict`);
-        } else if (aliceSent.length > 0 && bobModel.some(m => m.sender === alicePub)) {
+        } else if (roll < 88 && bobSent.length > 0) {
+          const prev = rng.pick(bobSent);
+          await doSend('bob', prev.messageId, `${prev.body}-TAMPERED`, `${tag}-bob-conflict`);
+        } else if (roll < 94 && aliceSent.length > 0 && bobModel.some(m => m.sender === alicePub)) {
           const delivered = aliceSent.find(e => bobModel.some(m => m.sender === alicePub && m.messageId === e.messageId));
           if (delivered) await doReceive('bob', delivered, `${tag}-bob-recv-dup`);
+        } else if (bobSent.length > 0 && aliceModel.some(m => m.sender === bobPub)) {
+          const delivered = bobSent.find(e => aliceModel.some(m => m.sender === bobPub && m.messageId === e.messageId));
+          if (delivered) await doReceive('alice', delivered, `${tag}-alice-recv-dup`);
         }
       }
 
-      // Ensure both send-at-cap and receive-at-cap are stressed by draining remaining queues after cap is reached
+      // Drain remaining inbox queues in reverse order (ensuring persisted out-of-order pairs and receive-over-cap!)
       while (bobModel.length < maxMessages && bobInbox.length > 0) {
-        const idx = bobInbox.length > 1 ? bobInbox.length - 1 : 0;
-        if (idx > 0) outOfOrderInboundCount++;
-        await doReceive('bob', bobInbox.splice(idx, 1)[0], `seed=0x${seed.toString(16)} tag=drain-bob`);
+        await doReceive('bob', bobInbox.pop(), `seed=0x${seed.toString(16)} tag=drain-bob`);
+      }
+      while (aliceModel.length < maxMessages && aliceInbox.length > 0) {
+        await doReceive('alice', aliceInbox.pop(), `seed=0x${seed.toString(16)} tag=drain-alice`);
       }
       if (bobModel.length >= maxMessages && bobInbox.length > 0) {
         await doReceive('bob', bobInbox.shift(), `seed=0x${seed.toString(16)} tag=recv-over-cap-bob`);
@@ -642,7 +704,21 @@ test('PBT: createDurableTradeChat PRNG-scheduled multi-seed stateful campaign, s
         await doReceive('alice', aliceInbox.shift(), `seed=0x${seed.toString(16)} tag=recv-over-cap-alice`);
       }
 
-      // Verify full Alice & Bob list() parity, provenance, economicAuthority, recordId, messageId, and cross-conversation skippedRecords!
+      // Verify full Alice & Bob list() parity and count genuinely PERSISTED out-of-order inbound arrivals
+      const countPersistedInversions = msgs => {
+        let inversions = 0;
+        const inboundOrders = [];
+        for (const m of msgs) {
+          if (m.direction !== 'inbound') continue;
+          const ord = sendOrderByKey.get(`${m.message.sender}:${m.message.messageId}`);
+          if (ord !== undefined) {
+            if (inboundOrders.some(prev => prev > ord)) inversions++;
+            inboundOrders.push(ord);
+          }
+        }
+        return inversions;
+      };
+
       const aliceList = await aliceChat.list(aliceSecret);
       assert.equal(aliceList.ok, true, `seed=0x${seed.toString(16)} tag=alice-list`);
       assertDeepFrozen(aliceList.value, `seed=0x${seed.toString(16)} tag=alice-list-frozen`);
@@ -659,6 +735,7 @@ test('PBT: createDurableTradeChat PRNG-scheduled multi-seed stateful campaign, s
         assert.equal(m.message.messageId, aliceModel[k].messageId, `seed=0x${seed.toString(16)} tag=alice-msgid-${k}`);
         assert.equal(m.message.body, aliceModel[k].body, `seed=0x${seed.toString(16)} tag=alice-body-${k}`);
       }
+      persistedOutOfOrderCount += countPersistedInversions(aliceList.value.messages);
 
       const bobList = await bobChat.list(bobSecret);
       assert.equal(bobList.ok, true, `seed=0x${seed.toString(16)} tag=bob-list`);
@@ -675,40 +752,7 @@ test('PBT: createDurableTradeChat PRNG-scheduled multi-seed stateful campaign, s
         assert.equal(m.message.messageId, bobModel[k].messageId, `seed=0x${seed.toString(16)} tag=bob-msgid-${k}`);
         assert.equal(m.message.body, bobModel[k].body, `seed=0x${seed.toString(16)} tag=bob-body-${k}`);
       }
-
-      // On conversation 2 (sIdx === 1), test security refusals on receive() with ZERO vault writes!
-      if (sIdx === 1) {
-        const writesBefore = bobStore.writes;
-        assert.ok(firstConvWrapForCrossTest, `seed=0x${seed.toString(16)} tag=has-conv0-wrap`);
-        const wrongConv = await bobChat.receive(firstConvWrapForCrossTest, bobSecret);
-        assert.equal(wrongConv.ok, false, `seed=0x${seed.toString(16)} tag=sec-wrong-conv`);
-
-        const tamperedWrap = { ...firstConvWrapForCrossTest, sig: `${firstConvWrapForCrossTest.sig.slice(0, -2)}${firstConvWrapForCrossTest.sig.endsWith('00') ? '01' : '00'}` };
-        const badTamper = await bobChat.receive(tamperedWrap, bobSecret);
-        assert.equal(badTamper.ok, false, `seed=0x${seed.toString(16)} tag=sec-tampered-wrap`);
-
-        const wrongKeyRecv = await bobChat.receive(firstConvWrapForCrossTest, outsiderSecret);
-        assert.equal(wrongKeyRecv.ok, false, `seed=0x${seed.toString(16)} tag=sec-wrong-key-recv`);
-
-        const outChatRes = createTradeChat({
-          binding,
-          participants: [outsiderPub, bobPub],
-          selfPublicKey: outsiderPub,
-          provider,
-          now: () => nowSec,
-        });
-        assert.equal(outChatRes.ok, true, `seed=0x${seed.toString(16)} tag=out-chat`);
-        try {
-          const outMsg = mkMsgBytes(outsiderPub, bobPub, rng.hex(16), 'from-outsider');
-          const outSent = await outChatRes.value.send(new TextDecoder().decode(outMsg), outsiderSecret);
-          assert.equal(outSent.ok, true, `seed=0x${seed.toString(16)} tag=out-send`);
-          const rejectOutsider = await bobChat.receive(outSent.value.recipientWrap, bobSecret);
-          assert.equal(rejectOutsider.ok, false, `seed=0x${seed.toString(16)} tag=sec-outsider-wrap`);
-        } finally {
-          outChatRes.value.close();
-        }
-        assert.equal(bobStore.writes, writesBefore, `seed=0x${seed.toString(16)} tag=sec-zero-vault-writes`);
-      }
+      persistedOutOfOrderCount += countPersistedInversions(bobList.value.messages);
 
       // Close chats cleanly before next conversation (except keep last pair for abort/lock tests)
       if (sIdx < campaignSeeds.length - 1) {
@@ -763,12 +807,10 @@ test('PBT: createDurableTradeChat PRNG-scheduled multi-seed stateful campaign, s
     const s2 = await byteAliceRes.value.send(m2Bytes, aliceSecret);
     assert.equal(s2.ok, false, `seed=0x${masterSeed.toString(16)} tag=bytecap-second-send-refused`);
     assert.equal(s2.error.code, 'LIMIT_EXCEEDED', `seed=0x${masterSeed.toString(16)} tag=bytecap-second-send-code`);
-    // Idempotent retry of m1 MUST still succeed despite tight byte cap!
     const s1Retry = await byteAliceRes.value.send(m1Bytes, aliceSecret);
     assert.equal(s1Retry.ok, true, `seed=0x${masterSeed.toString(16)} tag=bytecap-retry-ok`);
     assert.equal(s1Retry.value.duplicate, true, `seed=0x${masterSeed.toString(16)} tag=bytecap-retry-dup`);
 
-    // Bob receives s1 (fits), then receiving a 2nd message from an unbounded Alice exceeds Bob's maxHistoryBytes
     const bRecv1 = await byteBobRes.value.receive(s1.value.recipientWrap, bobSecret);
     assert.equal(bRecv1.ok, true, `seed=0x${masterSeed.toString(16)} tag=bytecap-bob-recv1-ok`);
     const bigAliceRes = createDurableTradeChat({
@@ -818,20 +860,19 @@ test('PBT: createDurableTradeChat PRNG-scheduled multi-seed stateful campaign, s
     assert.equal(lockedRecv.ok, false, `seed=0x${masterSeed.toString(16)} tag=locked-recv`);
     assert.equal(lockedRecv.error.code, 'LOCKED', `seed=0x${masterSeed.toString(16)} tag=locked-recv-code`);
 
-    // External vault.lockAll() lease invalidation immediately locks lastBob
     bobVault.lockAll();
     const vaultLockedBob = await lastBob.list(bobSecret);
     assert.equal(vaultLockedBob.ok, false, `seed=0x${masterSeed.toString(16)} tag=vault-lock-bob`);
     assert.equal(vaultLockedBob.error.code, 'LOCKED', `seed=0x${masterSeed.toString(16)} tag=vault-lock-bob-code`);
 
     // Strict separate non-vacuity assertions across the 3-seed stateful campaign
-    assert.ok(sendCount >= 10, `seed=0x${masterSeed.toString(16)} tag=cov-send`);
-    assert.ok(retryDuplicateCount >= 1, `seed=0x${masterSeed.toString(16)} tag=cov-retry-dup`);
-    assert.ok(outboundConflictCount >= 1, `seed=0x${masterSeed.toString(16)} tag=cov-outbound-conflict`);
+    assert.ok(sendCount >= 12, `seed=0x${masterSeed.toString(16)} tag=cov-send`);
+    assert.ok(aliceRetryDupCount >= 1 && bobRetryDupCount >= 1, `seed=0x${masterSeed.toString(16)} tag=cov-both-retry-dup`);
+    assert.ok(aliceOutboundConflictCount >= 1 && bobOutboundConflictCount >= 1, `seed=0x${masterSeed.toString(16)} tag=cov-both-outbound-conflict`);
     assert.ok(inboundConflictCount >= 1, `seed=0x${masterSeed.toString(16)} tag=cov-inbound-conflict`);
     assert.ok(receiveNewCount >= 6, `seed=0x${masterSeed.toString(16)} tag=cov-recv-new`);
-    assert.ok(receiveDupCount >= 1, `seed=0x${masterSeed.toString(16)} tag=cov-recv-dup`);
-    assert.ok(outOfOrderInboundCount >= 1, `seed=0x${masterSeed.toString(16)} tag=cov-out-of-order`);
+    assert.ok(bobReceiveDupCount >= 1 && aliceReceiveDupCount >= 1, `seed=0x${masterSeed.toString(16)} tag=cov-both-recv-dup`);
+    assert.ok(persistedOutOfOrderCount >= 1, `seed=0x${masterSeed.toString(16)} tag=cov-persisted-out-of-order`);
     assert.ok(sendLimitExceeded >= 1, `seed=0x${masterSeed.toString(16)} tag=cov-send-limit`);
     assert.ok(receiveLimitExceeded >= 1, `seed=0x${masterSeed.toString(16)} tag=cov-recv-limit`);
     assert.ok(crossSenderSameMsgId >= 1, `seed=0x${masterSeed.toString(16)} tag=cov-cross-sender-same-id`);

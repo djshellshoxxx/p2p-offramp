@@ -820,7 +820,9 @@ test('PBT: GF(256) Reed-Solomon algebraic roots, BCH format/version codes, QR ma
   assert.ok(alphaCount > 0 && byteCount > 0 && highVersionCount > 0 && autoMaskChecked > 0, `seed=0x${seed.toString(16)} tag=qr-matrix-coverage`);
 
   // renderQrSvg RangeError option/color-XSS/matrix refusals
-  const sampleMatrix = encodeQrMatrix('HELLO', { ecLevel: 'M' }).matrix;
+  const sampleRes = encodeQrMatrix('HELLO', { ecLevel: 'M' });
+  assert.equal(sampleRes.ok, true, `seed=0x${seed.toString(16)} tag=svg-sample-matrix-ok`);
+  const sampleMatrix = sampleRes.matrix;
   for (const [label, mat, opts] of [
     ['quiet-3', sampleMatrix, { quietZone: 3 }],
     ['quiet-65', sampleMatrix, { quietZone: 65 }],
@@ -926,12 +928,14 @@ test('PBT: QR text envelope E2E roundtrip, adversarial security gates, clock/exp
       useVerified = true;
       const pubHex = rng.hex(32);
       keyToAuthor.set(pubHex, author);
+      const expectedDigest = new Uint8Array(await nodeSha256(encodeUtf8(`p2p-offramp-qr/v1/trade-invite/signing-digest\0${canonicalize(env)}`)));
       const digestRes = await inviteSigningDigest(env, nodeSha256);
       assert.equal(digestRes.ok, true, `${tag}: inviteSigningDigest must succeed`);
+      assert.deepEqual(digestRes.digest, expectedDigest, `${tag}: inviteSigningDigest must match independent domain-separated oracle`);
       const attached = attachInviteSignature(env, {
         profile: VERIFIER_PROFILE,
         publicKey: pubHex,
-        value: await expectedSigHex(pubHex, author, digestRes.digest),
+        value: await expectedSigHex(pubHex, author, expectedDigest),
       });
       assert.equal(attached.ok, true, `${tag}: attachInviteSignature must succeed`);
       env = attached.envelope;
@@ -1091,7 +1095,6 @@ test('PBT: QR text envelope E2E roundtrip, adversarial security gates, clock/exp
     { ok: false, code: 'EXPIRED' },
     `${tagAdv}: expiresAt - margin -> EXPIRED`,
   );
-  // Backwards clock during async work cannot rescue an expired envelope
   let clockStep = 0;
   const backwardsTimes = [
     unsignedInvite.env.expiresAt - EXPIRY_SAFETY_MARGIN_SECONDS,
@@ -1107,7 +1110,6 @@ test('PBT: QR text envelope E2E roundtrip, adversarial security gates, clock/exp
     { ok: false, code: 'EXPIRED' },
     `${tagAdv}: backwards clock must not undo expiry`,
   );
-  // Invite lifetime bounds
   const invPayload = { ad: `30078:${rng.hex(32)}:p2p-offramp:v1:${rng.hex(32)}`, termsHash: rng.hex(32) };
   assert.deepEqual(
     await createQrEnvelope(
@@ -1156,7 +1158,7 @@ test('PBT: QR text envelope E2E roundtrip, adversarial security gates, clock/exp
     `${tagAdv}: Solana payment-request > U64_MAX refused`,
   );
 
-  // Signature downgrade & verifier attestation / echo / precheck / throw refusals
+  // Signature downgrade, opt-out review warnings, & verifier attestation / size-precheck / throw refusals
   assert.deepEqual(
     await decodeQrText(unsignedInvite.text, { sha256: nodeSha256, nowSeconds: () => nowBase, chains: allowedChains, inviteVerifier }),
     { ok: false, code: 'SIGNATURE_REQUIRED' },
@@ -1172,6 +1174,33 @@ test('PBT: QR text envelope E2E roundtrip, adversarial security gates, clock/exp
     { ok: false, code: 'PROFILE_UNSUPPORTED' },
     `${tagAdv}: wrong verifier profile -> PROFILE_UNSUPPORTED`,
   );
+  // Explicit requireInviteSignature: false review-only opt-out for unsigned & mismatched-profile invites
+  const optOutUnsigned = await decodeQrText(unsignedInvite.text, {
+    sha256: nodeSha256,
+    nowSeconds: () => nowBase,
+    chains: allowedChains,
+    inviteVerifier,
+    requireInviteSignature: false,
+  });
+  assert.equal(optOutUnsigned.ok, true, `${tagAdv}: opt-out unsigned succeeds`);
+  assert.equal(optOutUnsigned.review.authenticated, false, `${tagAdv}: opt-out unsigned unauthenticated`);
+  assert.equal(optOutUnsigned.review.signature, 'absent', `${tagAdv}: opt-out unsigned signature=absent`);
+  assert.ok(optOutUnsigned.review.warnings.includes('unauthenticated'), `${tagAdv}: opt-out unsigned warning unauthenticated`);
+  assert.ok(optOutUnsigned.review.warnings.includes('unsigned-invite'), `${tagAdv}: opt-out unsigned warning unsigned-invite`);
+  assert.ok(optOutUnsigned.review.warnings.includes('expiry-advisory'), `${tagAdv}: opt-out unsigned warning expiry-advisory`);
+
+  const optOutProfile = await decodeQrText(signedSample.text, {
+    sha256: nodeSha256,
+    nowSeconds: () => nowBase,
+    chains: allowedChains,
+    inviteVerifier: { ...inviteVerifier, profile: 'other-profile-v1' },
+    requireInviteSignature: false,
+  });
+  assert.equal(optOutProfile.ok, true, `${tagAdv}: opt-out wrong profile succeeds`);
+  assert.equal(optOutProfile.review.authenticated, false, `${tagAdv}: opt-out wrong profile unauthenticated`);
+  assert.equal(optOutProfile.review.signature, 'unverified', `${tagAdv}: opt-out wrong profile signature=unverified`);
+  assert.ok(optOutProfile.review.warnings.includes('signature-profile-unknown'), `${tagAdv}: opt-out wrong profile warning`);
+
   assert.deepEqual(
     await decodeQrText(unsignedInvite.text, { sha256: nodeSha256, nowSeconds: () => nowBase, chains: allowedChains, requireInviteSignature: true }),
     { ok: false, code: 'INVALID_INPUT' },
@@ -1204,7 +1233,17 @@ test('PBT: QR text envelope E2E roundtrip, adversarial security gates, clock/exp
     { ok: false, code: 'SIGNATURE_INVALID' },
     `${tagAdv}: wrong signatureBytes refused before verify()`,
   );
-  assert.equal(verifierCalls, callsBeforeSize, `${tagAdv}: verify() must not run on wrong signature size`);
+  assert.deepEqual(
+    await decodeQrText(signedSample.text, {
+      sha256: nodeSha256,
+      nowSeconds: () => nowBase,
+      chains: allowedChains,
+      inviteVerifier: { ...inviteVerifier, publicKeyBytes: 16 },
+    }),
+    { ok: false, code: 'SIGNATURE_INVALID' },
+    `${tagAdv}: wrong publicKeyBytes refused before verify()`,
+  );
+  assert.equal(verifierCalls, callsBeforeSize, `${tagAdv}: verify() must not run on wrong signature or publicKey size`);
   assert.deepEqual(
     await decodeQrText(signedSample.text, {
       sha256: nodeSha256,
@@ -1264,12 +1303,14 @@ test('PBT: QR text envelope E2E roundtrip, adversarial security gates, clock/exp
     if (verified) {
       const pubHex = rng.hex(32);
       keyToAuthor.set(pubHex, author);
+      const expectedDigest = new Uint8Array(await nodeSha256(encodeUtf8(`p2p-offramp-qr/v1/trade-invite/signing-digest\0${canonicalize(env)}`)));
       const digestRes = await inviteSigningDigest(env, nodeSha256);
       assert.equal(digestRes.ok, true, `seed=0x${seed.toString(16)} tag=ledger-mk-digest`);
+      assert.deepEqual(digestRes.digest, expectedDigest, `seed=0x${seed.toString(16)} tag=ledger-mk-digest-oracle`);
       const attached = attachInviteSignature(env, {
         profile: VERIFIER_PROFILE,
         publicKey: pubHex,
-        value: await expectedSigHex(pubHex, author, digestRes.digest),
+        value: await expectedSigHex(pubHex, author, expectedDigest),
       });
       assert.equal(attached.ok, true, `seed=0x${seed.toString(16)} tag=ledger-mk-attach`);
       env = attached.envelope;
