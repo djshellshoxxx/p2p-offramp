@@ -4,12 +4,11 @@ import { webcrypto } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { EncryptedVaultService } from '../../../packages/storage/src/vault-service.ts';
 import { VaultStorageError } from '../../../packages/storage/src/idb-vault-store.ts';
-import { decodeBase64url, MAX_PAYLOAD_BYTES } from '../../../packages/schemas/index.ts';
+import { decodeBase64url, MAX_PAYLOAD_BYTES, MAX_VAULT_PROFILES } from '../../../packages/schemas/index.ts';
 import { SolanaVaultJournal, solanaJournalRecordId, SOLANA_VAULT_JOURNAL_FORMAT_V2 }
   from '../../../packages/chain-solana/src/vaultjournal.ts';
 
 const PASSPHRASE = 'synthetic localnet encrypted journal acceptance passphrase';
-const MAX_VAULT_PROFILES = 16;
 const unwrap = (label, result) => {
   if (!result || typeof result !== 'object' || !result.ok) {
     throw new Error(`${label}: ${result?.error?.code ?? 'UNKNOWN_ERROR'}`);
@@ -20,7 +19,17 @@ const same = (left, right) => isDeepStrictEqual(left, right);
 const actionOrder = (left, right) => left.record.createdAt - right.record.createdAt ||
   (left.record.intentId < right.record.intentId ? -1 : left.record.intentId > right.record.intentId ? 1 : 0);
 
-class MemoryVaultStore {
+function assertStoreWriteAllowed(options) {
+  if (options?.signal?.aborted) throw new VaultStorageError('CANCELLED');
+  try {
+    options?.assertCurrent?.();
+  } catch (error) {
+    if (error instanceof VaultStorageError) throw error;
+    throw new VaultStorageError('CANCELLED');
+  }
+}
+
+export class MemoryVaultStore {
   rows = new Map();
   writes = 0;
   subscribeInvalidation() { return () => {}; }
@@ -29,7 +38,7 @@ class MemoryVaultStore {
     return structuredClone(this.rows.get(id));
   }
   async add(row, options) {
-    options?.assertCurrent?.();
+    assertStoreWriteAllowed(options);
     if (!row || typeof row !== 'object' || typeof row.profileId !== 'string' || row.profileId.length === 0) {
       throw new VaultStorageError('INVALID_INPUT');
     }
@@ -38,7 +47,7 @@ class MemoryVaultStore {
     this.rows.set(row.profileId, structuredClone(row)); this.writes++;
   }
   async compareAndSwap(expected, next, options) {
-    options?.assertCurrent?.();
+    assertStoreWriteAllowed(options);
     if (!expected || !next || typeof expected.profileId !== 'string' || expected.profileId !== next.profileId) {
       throw new VaultStorageError('INVALID_INPUT');
     }
@@ -61,24 +70,36 @@ export async function createEncryptedClientJournal() {
     return Object.freeze({
       journal, profileId: session.profileId,
       get writes() { return store.writes; },
-      record: binding => {
+      async record(binding) {
         assertActive();
         return vault.read(session.sessionId, solanaJournalRecordId(binding));
       },
       async reopened(binding) {
         assertActive();
         const fresh = unwrap('reopen encrypted vault', await vault.unlock(session.profileId, PASSPHRASE));
-        const reader = new SolanaVaultJournal(vault, fresh);
-        try { return await reader.read(binding); }
-        finally { reader.dispose(); vault.lock(fresh.sessionId); }
+        let reader;
+        try {
+          reader = new SolanaVaultJournal(vault, fresh);
+          return await reader.read(binding);
+        } finally {
+          reader?.dispose();
+          vault.lock(fresh.sessionId);
+        }
       },
       dispose() {
         if (disposed) return;
         disposed = true;
-        try { journal.dispose(); } finally { vault.dispose(); }
+        try {
+          journal.dispose();
+        } finally {
+          try { vault.dispose(); } finally { store.rows.clear(); }
+        }
       },
     });
-  } catch (error) { vault.dispose(); throw error; }
+  } catch (error) {
+    try { vault.dispose(); } finally { store.rows.clear(); }
+    throw error;
+  }
 }
 
 function validateFlowArgs(options, requireSession) {
@@ -120,7 +141,7 @@ export async function migrateClientJournal(options) {
   const payloadBytes = decodeBase64url(newRecord.payload, 1, MAX_PAYLOAD_BYTES);
   let payload;
   try {
-    payload = JSON.parse(new TextDecoder().decode(payloadBytes));
+    payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payloadBytes));
   } finally {
     payloadBytes.fill(0);
   }

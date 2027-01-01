@@ -14,11 +14,11 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
-  closeSync, constants as fsConstants, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync,
-  openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeSync,
+  closeSync, constants as fsConstants, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync,
+  openSync, readFileSync, readSync, realpathSync, renameSync, unlinkSync, writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as d from './driver.mjs';
 import { confinedPath, resolveTool } from './tool-path.mjs';
@@ -31,6 +31,7 @@ const ALLOWED_ROOTS = [resolve(SOLANA_DIR, '../..'), tmpdir()];
 const IDL_PATH = join(SOLANA_DIR, 'idl/basic_escrow.json');
 const FIXTURE_PATH = join(HERE, 'fixtures/accounts-localnet.json');
 const PINNED_VERSION = '4.1.2';
+const MAX_SO_BYTES = 16 * 1024 * 1024;
 const AMOUNTS = { native: 500_000_000, splMinted: 100_000_000, spl: 25_000_000, refund: 300_000_000 };
 const RELEASE_EXPIRY_S = 3600;
 const MIN_DURATION_S = 1800;
@@ -77,9 +78,56 @@ export function elfSbpfVersion(bytes) {
   return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(48, true);
 }
 
+export function readRegularBytesNoFollow(filePath, maxBytes = MAX_SO_BYTES, label = 'file') {
+  if (typeof filePath !== 'string' || filePath.length === 0 || filePath.includes('\x00')) {
+    throw new Error(`${label}: invalid file path`);
+  }
+  const initial = lstatSync(filePath, { bigint: true });
+  if (initial.isSymbolicLink() || !initial.isFile()) {
+    throw new Error(`${label}: must be a regular file (no symlinks or FIFOs)`);
+  }
+  if (initial.size > BigInt(maxBytes)) {
+    throw new Error(`${label}: exceeds maximum size of ${maxBytes} bytes`);
+  }
+  const expectedSize = Number(initial.size);
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+  const fd = openSync(filePath, flags);
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || opened.dev !== initial.dev || opened.ino !== initial.ino || opened.size !== initial.size) {
+      throw new Error(`${label}: file changed during open`);
+    }
+    const buf = Buffer.alloc(expectedSize + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const n = readSync(fd, buf, total, buf.length - total, null);
+      if (n <= 0) break;
+      total += n;
+    }
+    const after = fstatSync(fd, { bigint: true });
+    if (total > maxBytes || total !== expectedSize
+      || after.dev !== initial.dev || after.ino !== initial.ino || after.size !== initial.size) {
+      throw new Error(`${label}: file changed during read`);
+    }
+    return new Uint8Array(buf.buffer, buf.byteOffset, total).slice();
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function normalizeTmpAlias(absPath) {
+  const rawTmp = resolve(tmpdir());
+  const realTmp = realpathSync(rawTmp);
+  if (absPath === rawTmp || absPath.startsWith(rawTmp + sep)) {
+    return realTmp + absPath.slice(rawTmp.length);
+  }
+  return absPath;
+}
+
 function ensureNoSymlinkParent(dirPath) {
+  const normalized = normalizeTmpAlias(resolve(dirPath));
   const missing = [];
-  let cursor = resolve(dirPath);
+  let cursor = normalized;
   for (;;) {
     let info;
     try {
@@ -97,10 +145,32 @@ function ensureNoSymlinkParent(dirPath) {
     if (info.isSymbolicLink() || !info.isDirectory()) {
       throw new Error('writeAtomicJson: parent directory must not be a symlink');
     }
+    if (realpathSync(cursor) !== cursor) {
+      throw new Error('writeAtomicJson: ancestor directory must not be a symlink');
+    }
     break;
   }
   for (let i = missing.length - 1; i >= 0; i--) {
     mkdirSync(missing[i], { mode: 0o755 });
+  }
+  if (realpathSync(normalized) !== normalized) {
+    throw new Error('writeAtomicJson: ancestor directory must not be a symlink');
+  }
+  return normalized;
+}
+
+function fsyncDirNoFollow(dirPath) {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+  let dirFd = null;
+  try {
+    dirFd = openSync(dirPath, flags);
+    fsyncSync(dirFd);
+  } catch {
+    // Best effort on filesystems that disallow directory fsync.
+  } finally {
+    if (dirFd !== null) {
+      try { closeSync(dirFd); } catch { /* ignore */ }
+    }
   }
 }
 
@@ -108,16 +178,18 @@ export function writeAtomicJson(filePath, body, mode = 0o644) {
   if (typeof filePath !== 'string' || filePath.length === 0 || filePath.includes('\x00')) {
     throw new Error('writeAtomicJson: invalid path');
   }
-  const dir = dirname(filePath);
-  ensureNoSymlinkParent(dir);
+  if (body === undefined) throw new Error('writeAtomicJson: body is not JSON-serializable');
+  const serialized = typeof body === 'string' ? body : JSON.stringify(body, null, 2);
+  if (typeof serialized !== 'string') throw new Error('writeAtomicJson: body is not JSON-serializable');
+  const dir = ensureNoSymlinkParent(dirname(filePath));
+  const destPath = join(dir, basename(filePath));
   let existing = null;
-  try { existing = lstatSync(filePath); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+  try { existing = lstatSync(destPath); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
   if (existing !== null && (existing.isSymbolicLink() || !existing.isFile())) {
     throw new Error('writeAtomicJson: target must not be a symlink or non-regular file');
   }
-  const text = (typeof body === 'string' ? body : JSON.stringify(body, null, 2)) + '\n';
-  const payload = Buffer.from(text, 'utf8');
-  const tmpPath = join(dir, `.${basename(filePath)}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
+  const payload = Buffer.from(serialized + '\n', 'utf8');
+  const tmpPath = join(dir, `.${basename(destPath)}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
   const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
   let fd = null;
   try {
@@ -132,12 +204,34 @@ export function writeAtomicJson(filePath, body, mode = 0o644) {
     const closeFd = fd;
     fd = null;
     closeSync(closeFd);
-    renameSync(tmpPath, filePath);
+    renameSync(tmpPath, destPath);
+    fsyncDirNoFollow(dir);
   } catch (error) {
     if (fd !== null) {
       try { closeSync(fd); } catch { /* ignore */ }
     }
     try { unlinkSync(tmpPath); } catch { /* ignore */ }
+    throw error;
+  }
+}
+
+export function openLogFileNoFollow(logPath) {
+  if (typeof logPath !== 'string' || logPath.length === 0 || logPath.includes('\x00')) {
+    throw new Error('openLogFileNoFollow: invalid path');
+  }
+  const dir = ensureNoSymlinkParent(dirname(logPath));
+  const destPath = join(dir, basename(logPath));
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC
+    | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+  const fd = openSync(destPath, flags, 0o600);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error('openLogFileNoFollow: log path must be a regular file');
+    }
+    return fd;
+  } catch (error) {
+    try { closeSync(fd); } catch { /* ignore */ }
     throw error;
   }
 }
@@ -152,6 +246,7 @@ function isMainModule(metaUrl) {
 }
 
 export async function runLocalnet(env = process.env) {
+  const canonicalDefaultSo = confinedPath(DEFAULT_SO, ALLOWED_ROOTS);
   const SO_PATH = confinedPath(env.SOLANA_LOCALNET_SO ?? DEFAULT_SO, ALLOWED_ROOTS);
   const OFFSET = parsePortOffset(env.SOLANA_LOCALNET_PORT_OFFSET);
   const PORTS = computePorts(OFFSET);
@@ -214,10 +309,18 @@ export async function runLocalnet(env = process.env) {
     if (!validator || validator.exitCode !== null || validator.signalCode !== null) return;
     const exited = new Promise((r) => validator.once('exit', r));
     validator.kill('SIGTERM');
-    const timer = new Promise((r) => setTimeout(r, 15_000, 'timeout'));
-    if ((await Promise.race([exited, timer])) === 'timeout') {
-      log('validator did not exit on SIGTERM; sending SIGKILL');
-      validator.kill('SIGKILL');
+    let timerId;
+    const timer = new Promise((r) => {
+      timerId = setTimeout(r, 15_000, 'timeout');
+      timerId.unref?.();
+    });
+    try {
+      if ((await Promise.race([exited, timer])) === 'timeout') {
+        log('validator did not exit on SIGTERM; sending SIGKILL');
+        validator.kill('SIGKILL');
+      }
+    } finally {
+      clearTimeout(timerId);
     }
     log('validator stopped');
   }
@@ -236,10 +339,12 @@ export async function runLocalnet(env = process.env) {
 
   // ---- setup ----
   function preflight() {
-    must('program .so exists', existsSync(SO_PATH), SO_PATH);
-    const soStat = lstatSync(SO_PATH);
-    must('program .so is a regular file', !soStat.isSymbolicLink() && soStat.isFile(), SO_PATH);
-    soBytes = new Uint8Array(readFileSync(SO_PATH));
+    try {
+      soBytes = readRegularBytesNoFollow(SO_PATH, MAX_SO_BYTES, 'program .so');
+    } catch (error) {
+      must('program .so exists and is a regular file', false, error?.message ?? SO_PATH);
+    }
+    check('program .so exists and is a regular file', true, SO_PATH);
     summary.sbpf.version = elfSbpfVersion(soBytes);
     check('program is an ELF64 file', true);
     const tv = run('solana-test-validator', ['--version']).stdout;
@@ -307,12 +412,14 @@ export async function runLocalnet(env = process.env) {
 
   async function startValidator(mintFiles, { label, ledger, deactivate }) {
     const logPath = join(WORKDIR, `validator-${label}.out`);
-    const outFlags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0);
-    const out = openSync(logPath, outFlags, 0o600);
-    const args = validatorArgs(mintFiles, { ledger, deactivate });
-    log(`$ solana-test-validator ${args.join(' ')}`);
-    validator = spawn(resolveTool('solana-test-validator'), args, { stdio: ['ignore', out, out] });
-    closeSync(out);
+    const out = openLogFileNoFollow(logPath);
+    try {
+      const args = validatorArgs(mintFiles, { ledger, deactivate });
+      log(`$ solana-test-validator ${args.join(' ')}`);
+      validator = spawn(resolveTool('solana-test-validator'), args, { stdio: ['ignore', out, out] });
+    } finally {
+      closeSync(out);
+    }
     validator.on('exit', (code, sig) => log(`validator exited code=${code} signal=${sig}`));
     const started = Date.now();
     for (;;) {
@@ -910,7 +1017,7 @@ export async function runLocalnet(env = process.env) {
     await stopValidator();
     summary.durations.totalSeconds = sinceStart();
     summary.ok = summary.error === null && summary.checks.length > 0 && summary.checks.every((c) => c.ok);
-    if (summary.ok && SO_PATH === DEFAULT_SO) {
+    if (summary.ok && SO_PATH === canonicalDefaultSo) {
       try {
         writeFixture();
       } catch (e) {
@@ -924,6 +1031,7 @@ export async function runLocalnet(env = process.env) {
     console.log(out);
     return summary;
   } finally {
+    killValidatorSync();
     process.off('exit', killValidatorSync);
     for (const [sig, handler] of signalHandlers) process.off(sig, handler);
   }

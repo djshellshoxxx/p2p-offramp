@@ -3,9 +3,10 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   closeSync, constants as fsConstants, fstatSync, fsyncSync, lstatSync, openSync,
-  readSync, renameSync, unlinkSync, writeSync,
+  readSync, realpathSync, renameSync, unlinkSync, writeSync,
 } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import {
   ATA_PROGRAM_ID, MINTS, PROGRAM_ID, SPL_PROGRAM_ID,
@@ -17,6 +18,10 @@ export const SYSTEM_PROGRAM_ID = '11111111111111111111111111111111';
 export const LOADER_V3_ID = 'BPFLoaderUpgradeab1e11111111111111111111111';
 export const SYSVAR_CLOCK_ID = 'SysvarC1ock11111111111111111111111111111111';
 export const SYSVAR_RENT_ID = 'SysvarRent111111111111111111111111111111111';
+export const WRAPPED_SOL_MINTS = Object.freeze(new Set([
+  'So11111111111111111111111111111111111111112',
+  '9pan9bMn5HatX4EJdBwg9VgCa7Uz5HL8N1m5D3NdXejP',
+]));
 export const OPEN_MINT = MINTS[0];
 export const FREEZABLE_MINT = MINTS[1];
 export const GENESIS_HASH_ASCII = 'genesis-hash:p2p-offramp:localv1';
@@ -27,9 +32,11 @@ const TERMS_PREFIX = 'p2p-offramp/solana/basic/v1';
 const MAX_KEYPAIR_FILE_BYTES = 4096;
 const MAX_RPC_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_U64 = 0xffffffffffffffffn;
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const CANONICAL_UINT = /^(?:0|[1-9][0-9]{0,19})$/;
+const CANONICAL_CONTENT_LENGTH = /^(?:0|[1-9][0-9]{0,12})$/;
+const RAW_LOOPBACK_AUTHORITY = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(?:[1-9][0-9]{0,4}))?$/i;
 const enc = new TextEncoder();
+const utf8Fatal = new TextDecoder('utf-8', { fatal: true });
 
 // ---- bytes ----
 export const concat = (...parts) => new Uint8Array(Buffer.concat(parts.map((p) => Uint8Array.from(p))));
@@ -86,16 +93,16 @@ const u32le = (n) => {
 };
 
 function bytes32(value, name) {
-  let b;
   if (typeof value === 'string') {
-    b = decodeKey(value);
-  } else if (value instanceof Uint8Array) {
-    b = new Uint8Array(value);
-  } else {
-    throw new Error(`${name}: expected base58 string or 32-byte Uint8Array`);
+    const decoded = decodeKey(value);
+    if (decoded.length !== 32) throw new Error(`${name}: expected 32 bytes, got ${decoded.length}`);
+    return decoded;
   }
-  if (b.length !== 32) throw new Error(`${name}: expected 32 bytes, got ${b.length}`);
-  return b;
+  if (value instanceof Uint8Array) {
+    if (value.length !== 32) throw new Error(`${name}: expected 32 bytes, got ${value.length}`);
+    return new Uint8Array(value);
+  }
+  throw new Error(`${name}: expected base58 string or 32-byte Uint8Array`);
 }
 
 function assertUint8Array(data, name) {
@@ -113,33 +120,72 @@ function assertSafePath(filePath, label) {
   }
 }
 
+function normalizeTmpAlias(absPath) {
+  const rawTmp = resolve(tmpdir());
+  const realTmp = realpathSync(rawTmp);
+  if (absPath === rawTmp || absPath.startsWith(rawTmp + sep)) {
+    return realTmp + absPath.slice(rawTmp.length);
+  }
+  return absPath;
+}
+
+function assertNoSymlinkExistingDir(dirPath, label) {
+  const normalized = normalizeTmpAlias(resolve(dirPath));
+  const info = lstatSync(normalized);
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new Error(`${label}: parent directory must not be a symlink`);
+  }
+  if (realpathSync(normalized) !== normalized) {
+    throw new Error(`${label}: ancestor directory must not be a symlink`);
+  }
+  return normalized;
+}
+
+function fsyncDirNoFollow(dirPath) {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+  let dirFd = null;
+  try {
+    dirFd = openSync(dirPath, flags);
+    fsyncSync(dirFd);
+  } catch {
+    // Best effort on filesystems that disallow fsync on directory descriptors.
+  } finally {
+    if (dirFd !== null) {
+      try { closeSync(dirFd); } catch { /* ignore */ }
+    }
+  }
+}
+
 function readRegularUtf8NoFollow(filePath, maxBytes, label) {
   assertSafePath(filePath, label);
-  const initial = lstatSync(filePath);
+  const initial = lstatSync(filePath, { bigint: true });
   if (initial.isSymbolicLink() || !initial.isFile()) {
     throw new Error(`${label}: path must be a regular file (no symlinks or FIFOs)`);
   }
-  if (initial.size > maxBytes) throw new Error(`${label}: file exceeds size limit`);
+  if (initial.size > BigInt(maxBytes)) throw new Error(`${label}: file exceeds size limit`);
+  const expectedSize = Number(initial.size);
   const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
   const fd = openSync(filePath, flags);
+  const buf = Buffer.alloc(expectedSize + 1);
   try {
-    const opened = fstatSync(fd);
+    const opened = fstatSync(fd, { bigint: true });
     if (!opened.isFile() || opened.dev !== initial.dev || opened.ino !== initial.ino || opened.size !== initial.size) {
       throw new Error(`${label}: file changed during open`);
     }
-    const buf = Buffer.allocUnsafe(opened.size + 1);
     let total = 0;
     while (total < buf.length) {
       const read = readSync(fd, buf, total, buf.length - total, null);
       if (read <= 0) break;
       total += read;
     }
-    const after = fstatSync(fd);
-    if (total > maxBytes || total !== initial.size || after.dev !== initial.dev || after.ino !== initial.ino || after.size !== initial.size) {
+    const after = fstatSync(fd, { bigint: true });
+    if (total > maxBytes || total !== expectedSize
+      || after.dev !== initial.dev || after.ino !== initial.ino || after.size !== initial.size) {
       throw new Error(`${label}: file changed during read`);
     }
-    return buf.subarray(0, total).toString('utf8');
+    return utf8Fatal.decode(buf.subarray(0, total));
   } finally {
+    buf.fill(0);
     closeSync(fd);
   }
 }
@@ -183,6 +229,7 @@ export function loadKeypairFile(path) {
     }
     const kp = keypairFromSeed(bytes.subarray(0, 32));
     if (!equalBytes(kp.publicKey, bytes.subarray(32, 64))) {
+      kp.seed.fill(0);
       throw new Error(`keypair file ${path}: public key mismatch`);
     }
     return kp;
@@ -198,18 +245,19 @@ export function writeKeypairFile(path, kp) {
     || !(kp.publicKey instanceof Uint8Array) || kp.publicKey.length !== 32) {
     throw new Error('writeKeypairFile: invalid keypair');
   }
-  const dir = dirname(path);
-  const dirInfo = lstatSync(dir);
-  if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
-    throw new Error('writeKeypairFile: parent directory must not be a symlink');
+  const derived = ed25519.getPublicKey(kp.seed);
+  if (!equalBytes(derived, kp.publicKey)) {
+    throw new Error('writeKeypairFile: keypair public key does not match seed');
   }
+  const dir = assertNoSymlinkExistingDir(dirname(path), 'writeKeypairFile');
+  const destPath = join(dir, basename(path));
   let existing = null;
-  try { existing = lstatSync(path); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+  try { existing = lstatSync(destPath); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
   if (existing !== null && (existing.isSymbolicLink() || !existing.isFile())) {
     throw new Error('writeKeypairFile: target must not be a symlink or non-regular file');
   }
   const payload = Buffer.from(JSON.stringify([...kp.seed, ...kp.publicKey]), 'utf8');
-  const tmpName = `.${basename(path)}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+  const tmpName = `.${basename(destPath)}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
   const tmpPath = join(dir, tmpName);
   const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
   let fd = null;
@@ -225,7 +273,8 @@ export function writeKeypairFile(path, kp) {
     const closeFd = fd;
     fd = null;
     closeSync(closeFd);
-    renameSync(tmpPath, path);
+    renameSync(tmpPath, destPath);
+    fsyncDirNoFollow(dir);
   } catch (error) {
     if (fd !== null) {
       try { closeSync(fd); } catch { /* ignore */ }
@@ -322,42 +371,100 @@ export class RpcError extends Error {
   }
 }
 
-export class Rpc {
-  constructor(url, timeoutMs = 15_000) {
-    if (typeof url !== 'string' || url.length === 0) throw new Error('rpc: invalid URL');
-    let parsed;
-    try { parsed = new URL(url); } catch { throw new Error('rpc: invalid URL'); }
-    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
-      || !LOOPBACK_HOSTS.has(parsed.hostname) || parsed.username || parsed.password) {
-      throw new Error('rpc: only loopback localnet URLs are allowed');
+function validateLoopbackRpcUrl(url) {
+  if (typeof url !== 'string' || url.length === 0 || /[\u0000-\u0020\u007f\\]/.test(url)) {
+    throw new Error('rpc: invalid URL');
+  }
+  const schemeIdx = url.indexOf('://');
+  if (schemeIdx < 0) throw new Error('rpc: invalid URL');
+  const authority = url.slice(schemeIdx + 3).split(/[/?#]/, 1)[0];
+  if (!authority || authority.includes('@') || !RAW_LOOPBACK_AUTHORITY.test(authority)) {
+    throw new Error('rpc: only loopback localnet URLs are allowed');
+  }
+  let parsed;
+  try { parsed = new URL(url); } catch { throw new Error('rpc: invalid URL'); }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+    || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('rpc: only loopback localnet URLs are allowed');
+  }
+  return parsed.href;
+}
+
+async function readBoundedResponseBytes(res, method, maxBytes) {
+  const rawLength = res.headers?.get?.('content-length');
+  if (rawLength !== null && rawLength !== undefined) {
+    const trimmed = rawLength.trim();
+    if (!CANONICAL_CONTENT_LENGTH.test(trimmed) || Number(trimmed) > maxBytes) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new Error(`rpc ${method}: response exceeds size limit`);
     }
+  }
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.byteLength > maxBytes) throw new Error(`rpc ${method}: response exceeds size limit`);
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!(value instanceof Uint8Array)) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`rpc ${method}: response exceeds size limit`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+export class Rpc {
+  #url;
+  #timeoutMs;
+  #nextId = 1;
+
+  constructor(url, timeoutMs = 15_000) {
+    this.#url = validateLoopbackRpcUrl(url);
     if (typeof timeoutMs !== 'number' || !Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 600_000) {
       throw new Error('rpc: invalid timeoutMs');
     }
-    this.url = url;
-    this.timeoutMs = timeoutMs;
-    this.nextId = 1;
+    this.#timeoutMs = timeoutMs;
   }
+
+  get url() { return this.#url; }
+  get timeoutMs() { return this.#timeoutMs; }
 
   async call(method, params = []) {
     if (typeof method !== 'string' || method.length === 0) throw new Error('rpc: invalid method');
     if (!Array.isArray(params)) throw new Error('rpc: params must be an array');
-    const requestId = this.nextId++;
+    const requestId = this.#nextId++;
     const body = JSON.stringify({ jsonrpc: '2.0', id: requestId, method, params });
-    const res = await fetch(this.url, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body,
-      signal: AbortSignal.timeout(this.timeoutMs),
+    const res = await fetch(this.#url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body,
+      redirect: 'error',
+      signal: AbortSignal.timeout(this.#timeoutMs),
     });
-    if (!res.ok) throw new Error(`rpc ${method}: HTTP ${res.status}`);
-    const contentLength = res.headers?.get?.('content-length');
-    if (contentLength !== null && contentLength !== undefined && Number(contentLength) > MAX_RPC_RESPONSE_BYTES) {
-      throw new Error(`rpc ${method}: response exceeds size limit`);
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new Error(`rpc ${method}: HTTP ${res.status}`);
     }
-    const rawBuf = new Uint8Array(await res.arrayBuffer());
-    if (rawBuf.byteLength > MAX_RPC_RESPONSE_BYTES) {
-      throw new Error(`rpc ${method}: response exceeds size limit`);
-    }
-    const json = JSON.parse(new TextDecoder().decode(rawBuf));
+    const rawBuf = await readBoundedResponseBytes(res, method, MAX_RPC_RESPONSE_BYTES);
+    const json = JSON.parse(utf8Fatal.decode(rawBuf));
     if (!json || typeof json !== 'object' || Array.isArray(json)) {
       throw new Error(`rpc ${method}: malformed JSON-RPC response`);
     }
@@ -376,19 +483,31 @@ const LEVELS = Object.freeze({ processed: 0, confirmed: 1, finalized: 2 });
 export async function getAccount(rpc, address, commitment = 'confirmed') {
   if (!Object.hasOwn(LEVELS, commitment)) throw new Error(`getAccount: invalid commitment ${commitment}`);
   const res = await rpc.call('getAccountInfo', [address, { encoding: 'base64', commitment }]);
-  if (!res || typeof res !== 'object' || !res.context || !Number.isInteger(res.context.slot)) {
+  if (!res || typeof res !== 'object' || !res.context
+    || !Number.isSafeInteger(res.context.slot) || res.context.slot < 0
+    || !Object.hasOwn(res, 'value')) {
     throw new Error('getAccountInfo: malformed response');
   }
   const v = res.value;
-  if (!v) return null;
-  if (!Array.isArray(v.data) || typeof v.data[0] !== 'string') throw new Error('getAccountInfo: malformed account data');
+  if (v === null) return null;
+  if (typeof v !== 'object'
+    || !Number.isSafeInteger(v.lamports) || v.lamports < 0
+    || typeof v.owner !== 'string' || typeof v.executable !== 'boolean'
+    || !Array.isArray(v.data) || v.data.length !== 2
+    || typeof v.data[0] !== 'string' || v.data[1] !== 'base64') {
+    throw new Error('getAccountInfo: malformed account data');
+  }
   const data = new Uint8Array(Buffer.from(v.data[0], 'base64'));
   return { lamports: v.lamports, owner: v.owner, executable: v.executable, data, slot: res.context.slot };
 }
 
 export async function getBalance(rpc, address, commitment = 'finalized') {
   if (!Object.hasOwn(LEVELS, commitment)) throw new Error(`getBalance: invalid commitment ${commitment}`);
-  return (await rpc.call('getBalance', [address, { commitment }])).value;
+  const res = await rpc.call('getBalance', [address, { commitment }]);
+  if (!res || typeof res !== 'object' || !Number.isSafeInteger(res.value) || res.value < 0) {
+    throw new Error('getBalance: malformed response');
+  }
+  return res.value;
 }
 
 export async function readClock(rpc, commitment = 'confirmed') {
@@ -578,12 +697,32 @@ export function decodeEscrow(data) {
   if (data[8] !== 1) throw new Error(`EscrowV1: unsupported layout version ${data[8]}`);
   const state = ESCROW_STATES[data[11]];
   if (!state || data[12] > 1) throw new Error('EscrowV1: invalid state or paid_out byte');
+  const paidOut = data[12] === 1;
+  if (state === 'Funded' && paidOut) throw new Error('EscrowV1: Funded escrow cannot be paid_out');
+  const assetKind = data[13];
   // D5 invariant: only native SOL (0) or original SPL token (2) are supported.
-  if (data[13] !== 0 && data[13] !== 2) throw new Error(`EscrowV1: unsupported asset kind ${data[13]}`);
+  if (assetKind !== 0 && assetKind !== 2) throw new Error(`EscrowV1: unsupported asset kind ${assetKind}`);
+  const vaultBump = data[10];
+  const mint = readKey(data, 78);
+  const tokenProgram = readKey(data, 110);
+  if (assetKind === 0) {
+    if (vaultBump !== 0 || mint !== SYSTEM_PROGRAM_ID || tokenProgram !== SYSTEM_PROGRAM_ID) {
+      throw new Error('EscrowV1: native escrow must have zero vaultBump, mint, and tokenProgram');
+    }
+  } else {
+    if (tokenProgram !== SPL_PROGRAM_ID) {
+      throw new Error(`EscrowV1: D5 refuses non-original SPL tokenProgram ${tokenProgram}`);
+    }
+    if (mint === SYSTEM_PROGRAM_ID || WRAPPED_SOL_MINTS.has(mint)) {
+      throw new Error(`EscrowV1: D5 refuses wSOL or zero mint ${mint}`);
+    }
+  }
+  const amount = readU64(data, 142);
+  if (amount < 1n) throw new Error('EscrowV1: amount must be >= 1');
   return {
-    layoutVersion: data[8], escrowBump: data[9], vaultBump: data[10], state, paidOut: data[12] === 1,
-    assetKind: data[13], seller: readKey(data, 14), buyer: readKey(data, 46), mint: readKey(data, 78),
-    tokenProgram: readKey(data, 110), amount: readU64(data, 142).toString(), deadline: Number(readU64(data, 150)),
+    layoutVersion: data[8], escrowBump: data[9], vaultBump, state, paidOut,
+    assetKind, seller: readKey(data, 14), buyer: readKey(data, 46), mint,
+    tokenProgram, amount: amount.toString(), deadline: Number(readU64(data, 150)),
     termsHash: toHex(data.slice(158, 190)), sellerNonce: toHex(data.slice(190, 222)),
   };
 }
@@ -639,8 +778,17 @@ export function termsHash({ seller, mint = null, tokenProgram = null, assetKind,
   if (assetKind !== 0 && assetKind !== 2) throw new Error(`termsHash: unsupported assetKind ${assetKind}`);
   if (assetKind === 0) {
     if (mint !== null || tokenProgram !== null) throw new Error('termsHash: native assetKind requires null mint/tokenProgram');
-  } else if (typeof mint !== 'string' || typeof tokenProgram !== 'string') {
-    throw new Error('termsHash: SPL assetKind requires mint and tokenProgram');
+  } else {
+    if (typeof mint !== 'string' || typeof tokenProgram !== 'string') {
+      throw new Error('termsHash: SPL assetKind requires mint and tokenProgram');
+    }
+    // D5 invariant: original SPL Token program only; refuse Token-2022, wSOL, and zero-key mints.
+    if (tokenProgram !== SPL_PROGRAM_ID) {
+      throw new Error(`termsHash: D5 refuses non-original SPL tokenProgram ${tokenProgram}`);
+    }
+    if (mint === SYSTEM_PROGRAM_ID || WRAPPED_SOL_MINTS.has(mint)) {
+      throw new Error(`termsHash: D5 refuses wSOL or zero mint ${mint}`);
+    }
   }
   if (!args || typeof args !== 'object') throw new Error('termsHash: missing args');
   const zero = new Uint8Array(32);
