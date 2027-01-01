@@ -18,6 +18,7 @@ const objGetOwnPropDesc = Object.getOwnPropertyDescriptor;
 const objGetProto = Object.getPrototypeOf;
 const objHasOwn = Object.hasOwn;
 const arrayIsArray = Array.isArray;
+const arrayPush = Array.prototype.push;
 const isSafeInteger = Number.isSafeInteger;
 const reflectApply = Reflect.apply;
 const promiseThen = Promise.prototype.then;
@@ -116,7 +117,7 @@ const shutdown = (): void => {
   closed = true;
   const jobs: Array<{ readonly resolve: (value: unknown) => void; readonly reject: (error: Error) => void; readonly timer: ReturnType<typeof setTimeout> }> = [];
   reflectApply(mapForEach, pending, [(job: { readonly resolve: (value: unknown) => void; readonly reject: (error: Error) => void; readonly timer: ReturnType<typeof setTimeout> }) => {
-    jobs.push(job);
+    reflectApply(arrayPush, jobs, [job]);
   }]);
   reflectApply(mapClear, pending, []);
   reflectApply(mapClear, listeners, []);
@@ -272,7 +273,7 @@ reflectApply(hostAddEventListener, host, [
       const group = reflectApply(mapGet, listeners, [eventSlot.value]) as Set<(...args: unknown[]) => void> | undefined;
       if (!group) return;
       const snapshotListeners: Array<(...args: unknown[]) => void> = [];
-      reflectApply(setForEach, group, [(listener: (...args: unknown[]) => void) => { snapshotListeners.push(listener); }]);
+      reflectApply(setForEach, group, [(listener: (...args: unknown[]) => void) => { reflectApply(arrayPush, snapshotListeners, [listener]); }]);
       for (let i = 0; i < snapshotListeners.length; i++) {
         if (closed) break;
         try { snapshotListeners[i]!(eventValue); } catch { /* Adapter owns invalidation. */ }

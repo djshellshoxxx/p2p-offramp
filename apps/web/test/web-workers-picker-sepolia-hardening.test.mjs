@@ -211,40 +211,10 @@ test('localnet.worker: enforces sync dispose-before-close, pre-init shutdown, in
     let capturedProvider = null;
     let readyResolve;
     const ready = new Promise(r => { readyResolve = r; });
-    let resolveConfig;
-    const configPromise = deferConfig
-      ? new Promise(r => { resolveConfig = r; })
-      : Promise.resolve({});
-    let resolvePendingDispatch;
 
     const snap = { version: 1, phase: 'ready', profileIds: [], profileId: null, publicKey: null, wallet: null, relay: 'open', ads: [], sessions: [], trades: [], review: null, error: null };
-    class MockController {
-      constructor(_config, provider) {
-        constructedCount++;
-        trace.push('constructor');
-        capturedProvider = provider;
-        readyResolve();
-      }
-      async dispatch(cmd) {
-        trace.push('dispatch:' + cmd.type);
-        if (cmd.type === 'status') return { ok: true, snapshot: snap };
-        if (deferDispatch) {
-          await new Promise(r => { resolvePendingDispatch = r; });
-          return { ok: true, snapshot: snap };
-        }
-        if (rejectDispatch) throw new Error('ASYNC_DISPATCH_FAIL');
-        return { ok: true, snapshot: snap };
-      }
-      snapshot() { return snap; }
-      dispose() {
-        disposedCount++;
-        trace.push('dispose');
-      }
-    }
 
     const ctx = vm.createContext({
-      LocalnetController: MockController,
-      loadInjectedLocalnetConfig: () => configPromise,
       clearVerificationInput: (cmd) => { cleared.push(cmd); },
       paymentRemainingMs,
       setTimeout,
@@ -259,12 +229,72 @@ test('localnet.worker: enforces sync dispose-before-close, pre-init shutdown, in
         trace.push('host.close');
       },
     });
+
+    // Construct MockController and configPromise INSIDE ctx so Promises are genuine same-realm instances (Round 2 L-2).
+    const hooks = {
+      snap,
+      deferConfig,
+      deferDispatch,
+      rejectDispatch,
+      onConstruct(provider) {
+        constructedCount++;
+        trace.push('constructor');
+        capturedProvider = provider;
+        readyResolve();
+      },
+      onDispatchStart(type) { trace.push('dispatch:' + type); },
+      onDispose() {
+        disposedCount++;
+        trace.push('dispose');
+      },
+    };
+    const controls = vm.runInContext(
+      `(function setupSameRealm(hooks) {
+        const RealPromise = Promise;
+        let resolveConfigFn = null;
+        let resolveDispatchFn = null;
+        const configPromise = hooks.deferConfig
+          ? new RealPromise((r) => { resolveConfigFn = r; })
+          : new RealPromise((r) => r({}));
+        globalThis.loadInjectedLocalnetConfig = () => configPromise;
+        globalThis.LocalnetController = class MockController {
+          constructor(_config, provider) {
+            hooks.onConstruct(provider);
+          }
+          dispatch(cmd) {
+            hooks.onDispatchStart(cmd.type);
+            if (cmd.type === 'status') {
+              return new RealPromise((r) => r({ ok: true, snapshot: hooks.snap }));
+            }
+            if (hooks.deferDispatch) {
+              return new RealPromise((r) => {
+                resolveDispatchFn = () => r({ ok: true, snapshot: hooks.snap });
+              });
+            }
+            if (hooks.rejectDispatch) {
+              return new RealPromise((_r, rej) => rej(new Error('ASYNC_DISPATCH_FAIL')));
+            }
+            return new RealPromise((r) => r({ ok: true, snapshot: hooks.snap }));
+          }
+          snapshot() { return hooks.snap; }
+          dispose() { hooks.onDispose(); }
+        };
+        return {
+          resolveConfig: () => { if (resolveConfigFn) resolveConfigFn({}); },
+          resolvePendingDispatch: () => { if (resolveDispatchFn) resolveDispatchFn(); },
+        };
+      })`,
+      ctx,
+    )(hooks);
+
     vm.runInContext(emitted, ctx);
     if (!deferConfig) await ready;
     if (poisonRuntime) {
       vm.runInContext(`
         Array.prototype.includes = () => true;
+        Array.prototype.push = () => 0;
         Promise.prototype.catch = function () { return this; };
+        Promise.prototype.then = function () { return this; };
         Set.prototype.has = () => true;
       `, ctx);
     }
@@ -274,8 +304,8 @@ test('localnet.worker: enforces sync dispose-before-close, pre-init shutdown, in
       cleared,
       trace,
       provider: capturedProvider,
-      resolveConfig: () => resolveConfig?.({}),
-      resolvePendingDispatch: () => resolvePendingDispatch?.(),
+      resolveConfig: controls.resolveConfig,
+      resolvePendingDispatch: controls.resolvePendingDispatch,
       counts: () => ({ closedCount, disposedCount, constructedCount }),
       ctx,
     };
@@ -309,20 +339,35 @@ test('localnet.worker: enforces sync dispose-before-close, pre-init shutdown, in
     assert.deepEqual(w.trace.slice(traceStart), ['dispose', 'host.close']);
   }
 
-  // Case C (M-2 Promise.prototype.catch tampering): async dispatch rejection still clears input, shuts down synchronously, and emits 0 unhandledRejections
+  // Case C (M-2 same-realm Promise.prototype.{catch,then} & Array.prototype.push tampering): async dispatch rejection still clears input, shuts down synchronously, rejects pending wallet requests, and emits 0 unhandledRejections
   {
     let unhandled = 0;
     const onUnhandled = () => { unhandled++; };
     process.on('unhandledRejection', onUnhandled);
     try {
       const w = await runWorkerFixture({ rejectDispatch: true, poisonRuntime: true });
+      const pendingWallet = w.provider.request({ method: 'eth_chainId' });
+      let walletRejected = false;
+      // Pending wallet request is created via ctx NativePromise whose prototype.then is now poisoned,
+      // so attach its handler via the host realm's Promise.prototype.then.
+      const freshThen = Promise.prototype.then;
+      const walletSettled = new Promise(resolve => {
+        Reflect.apply(freshThen, pendingWallet, [
+          () => resolve({ ok: true }),
+          (err) => { walletRejected = true; resolve({ ok: false, message: err?.message }); },
+        ]);
+      });
+
       const cmd = { type: 'backup.verify', profileId: 'a'.repeat(32), passphrase: 'secret' };
       w.listeners.get('message')({ data: { kind: 'command', id: 1, command: cmd } });
       await new Promise(r => setTimeout(r, 30));
-      assert.equal(unhandled, 0, 'dispatch rejection must not emit unhandledRejection even when Promise.prototype.catch is poisoned');
+      const walletOutcome = await walletSettled;
+      assert.equal(unhandled, 0, 'dispatch rejection must not emit unhandledRejection even when same-realm Promise.prototype.{catch,then} are poisoned');
       assert.equal(w.cleared.length, 1, 'clearVerificationInput must run on dispatch failure');
       assert.equal(w.counts().closedCount, 1, 'worker must shut down on dispatch failure');
       assert.equal(w.counts().disposedCount, 1, 'controller must dispose on dispatch failure');
+      assert.equal(walletRejected, true, 'pending wallet request must be rejected on shutdown even under Array.prototype.push poisoning');
+      assert.equal(walletOutcome.message, 'LOCKED');
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }
@@ -340,11 +385,24 @@ test('localnet.worker: enforces sync dispose-before-close, pre-init shutdown, in
     assert.equal(w.cleared.length, 1, 'clearVerificationInput must still run if worker closed mid-dispatch');
   }
 
-  // Case E (M-2 Set.prototype.has + L-2 getter method / -0 code + malformed commands):
+  // Case E (M-2 Set.prototype.has + Round 2 L-1 Array.prototype.push + L-2 getter method / -0 code + malformed commands):
   {
     const w = await runWorkerFixture({ poisonRuntime: true });
-    await assert.rejects(() => w.provider.request(null), /WALLET_UNAVAILABLE/);
-    await assert.rejects(() => w.provider.request({ method: '' }), /WALLET_UNAVAILABLE/);
+    const freshThen = Promise.prototype.then;
+    const settleCrossRealm = (p) => new Promise(resolve => {
+      Reflect.apply(freshThen, p, [
+        (value) => resolve({ ok: true, value }),
+        (error) => resolve({ ok: false, error }),
+      ]);
+    });
+
+    const nullReq = await settleCrossRealm(w.provider.request(null));
+    assert.equal(nullReq.ok, false);
+    assert.match(String(nullReq.error?.message), /WALLET_UNAVAILABLE/);
+    const emptyReq = await settleCrossRealm(w.provider.request({ method: '' }));
+    assert.equal(emptyReq.ok, false);
+    assert.match(String(emptyReq.error?.message), /WALLET_UNAVAILABLE/);
+
     // Throwing getter on request.method must return rejected Promise, NOT throw synchronously (L-2)
     const throwingReq = Object.defineProperty({}, 'method', {
       enumerable: true,
@@ -358,7 +416,9 @@ test('localnet.worker: enforces sync dispose-before-close, pre-init shutdown, in
       syncThrew = true;
     }
     assert.equal(syncThrew, false, 'provider.request must never throw synchronously on throwing method getter');
-    await assert.rejects(() => getterPromise, /WALLET_UNAVAILABLE/);
+    const getterRes = await settleCrossRealm(getterPromise);
+    assert.equal(getterRes.ok, false);
+    assert.match(String(getterRes.error?.message), /WALLET_UNAVAILABLE/);
 
     // Invalid event name must NOT be registered or dispatched even under Array.prototype.includes = () => true
     let evilFired = 0;
@@ -366,24 +426,28 @@ test('localnet.worker: enforces sync dispose-before-close, pre-init shutdown, in
     w.listeners.get('message')({ data: { kind: 'wallet.event', event: 'evilEvent', value: 'x' } });
     assert.equal(evilFired, 0);
 
-    // MAX_EVENT_LISTENERS = 32 MUST still hold even when Set.prototype.has = () => true (M-2)
+    // MAX_EVENT_LISTENERS = 32 MUST still hold and deliver events even under Set.prototype.has & Array.prototype.push poisoning (M-2 & Round 2 L-1)
     let firedListeners = 0;
     for (let i = 0; i < 40; i++) {
       w.provider.on('accountsChanged', () => { firedListeners++; });
     }
     w.listeners.get('message')({ data: { kind: 'wallet.event', event: 'accountsChanged', value: ['0x1'] } });
-    assert.equal(firedListeners, 32, 'MAX_EVENT_LISTENERS must hold even under Set.prototype.has poisoning');
+    assert.equal(firedListeners, 32, 'MAX_EVENT_LISTENERS must hold and fire all 32 listeners under Set.prototype.has & Array.prototype.push poisoning');
 
     // Malformed wallet.result code (NaN -> 4100; -0 -> +0) (L-2)
     const reqP1 = w.provider.request({ method: 'eth_chainId' });
     const reqMsg1 = w.posted.at(-1);
     w.listeners.get('message')({ data: { kind: 'wallet.result', id: reqMsg1.id, ok: false, code: Number.NaN } });
-    await assert.rejects(reqP1, err => err && err.code === 4100);
+    const res1 = await settleCrossRealm(reqP1);
+    assert.equal(res1.ok, false);
+    assert.equal(res1.error?.code, 4100);
 
     const reqP2 = w.provider.request({ method: 'eth_chainId' });
     const reqMsg2 = w.posted.at(-1);
     w.listeners.get('message')({ data: { kind: 'wallet.result', id: reqMsg2.id, ok: false, code: -0 } });
-    await assert.rejects(reqP2, err => err && Object.is(err.code, 0));
+    const res2 = await settleCrossRealm(reqP2);
+    assert.equal(res2.ok, false);
+    assert.equal(Object.is(res2.error?.code, 0), true);
 
     // Malformed command (null / array) must not corrupt lastCommandId
     w.listeners.get('message')({ data: { kind: 'command', id: 5, command: null } });
