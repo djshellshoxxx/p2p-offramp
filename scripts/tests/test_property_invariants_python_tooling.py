@@ -448,6 +448,62 @@ class QrCodecOraclePropertyInvariants(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "remainder bits", msg=f"{tag}: non-zero remainder bit refused"):
             qr_oracle.read_symbol(flip_bit(rows2, last_xy[0], last_xy[1]))
 
+        # Valid-RS Version 1 EC-L symbol builder (19 data codewords, 7 RS parity codewords, mask 0) to reach post-RS
+        # terminator bits, byte-alignment pad bits, and 0xEC/0x11 pad codeword assertions (M1).
+        def build_v1l_rows(data_bytes: bytes) -> list[str]:
+            self.assertEqual(len(data_bytes), 19, f"{tag}: v1L requires 19 data codewords")
+            full_cw = list(data_bytes) + list(qr_oracle.rs_ecc(data_bytes, 7))
+            stream_bits = [int(b) for cw in full_cw for b in f"{cw:08b}"]
+            size = 21
+            grid = [[False] * size for _ in range(size)]
+            res = qr_oracle.reserved_map(1)
+            # Write both format copies for level L, mask 0 and the dark module.
+            fw = qr_oracle.format_word("L", 0)
+            first_fmt = [(8, i) for i in range(6)] + [(8, 7), (8, 8), (7, 8)] + [(14 - i, 8) for i in range(9, 15)]
+            second_fmt = [(size - 1 - i, 8) for i in range(8)] + [(8, size - 15 + i) for i in range(8, 15)]
+            for spots in (first_fmt, second_fmt):
+                for i, (x, y) in enumerate(spots):
+                    grid[y][x] = bool((fw >> i) & 1)
+            grid[size - 8][8] = True
+            bit_idx = 0
+            c, upward = size - 1, True
+            while c > 0:
+                if c == 6:
+                    c -= 1
+                for y in (range(size - 1, -1, -1) if upward else range(size)):
+                    for x in (c, c - 1):
+                        if not res[y][x]:
+                            grid[y][x] = bool(stream_bits[bit_idx]) ^ qr_oracle.MASK_RULES[0](y, x)
+                            bit_idx += 1
+                upward, c = not upward, c - 2
+            return ["".join("1" if cell else "0" for cell in row) for row in grid]
+
+        def bits_to_19_bytes(bit_str: str) -> bytes:
+            self.assertEqual(len(bit_str), 19 * 8, f"{tag}: v1L stream is 152 bits")
+            return bytes(int(bit_str[k : k + 8], 2) for k in range(0, 152, 8))
+
+        # Alphanumeric mode ("0010"), count=1 (9 bits), "A" = index 10 (6 bits) -> 19 bits total + 4-bit terminator ("0000") -> 23 bits + 1 alignment bit ("0") -> 24 bits (3 bytes) + 16 alternating pad bytes (0xEC, 0x11, ...).
+        alpha_prefix = "0010" + f"{1:09b}" + f"{qr_oracle.B45.index('A'):06b}"
+        pad_tail = "".join(f"{(0xEC, 0x11)[k % 2]:08b}" for k in range(16))
+        good_v1l = build_v1l_rows(bits_to_19_bytes(alpha_prefix + "0000" + "0" + pad_tail))
+        self.assertEqual(qr_oracle.read_symbol(good_v1l), ("L", 0, 1, "alphanumeric", "A"), f"{tag}: valid-RS synthetic v1L decodes cleanly (M1)")
+
+        # Non-zero terminator bit (valid RS).
+        bad_term = build_v1l_rows(bits_to_19_bytes(alpha_prefix + "0100" + "0" + pad_tail))
+        with self.assertRaises(AssertionError, msg=f"{tag}: non-zero terminator bit refused (M1)"):
+            qr_oracle.read_symbol(bad_term)
+
+        # Non-zero byte-alignment bit after 4-bit terminator (valid RS).
+        bad_align = build_v1l_rows(bits_to_19_bytes(alpha_prefix + "0000" + "1" + pad_tail))
+        with self.assertRaises(AssertionError, msg=f"{tag}: non-zero byte-alignment pad bit refused (M1)"):
+            qr_oracle.read_symbol(bad_align)
+
+        # Corrupted pad codeword (valid RS, good terminator & alignment, final pad byte 0x00 instead of 0x11).
+        bad_pad_tail = "".join(f"{(0xEC, 0x11)[k % 2]:08b}" for k in range(15)) + f"{0x00:08b}"
+        bad_pads = build_v1l_rows(bits_to_19_bytes(alpha_prefix + "0000" + "0" + bad_pad_tail))
+        with self.assertRaisesRegex(AssertionError, "pad codewords", msg=f"{tag}: invalid pad codeword refused (M1)"):
+            qr_oracle.read_symbol(bad_pads)
+
     def test_d6_envelope_roundtrip_all_types_and_complete_refusal_matrix(self):
         seed = 0x10410004
         rng = random.Random(seed)
@@ -593,7 +649,7 @@ class QrCodecOraclePropertyInvariants(unittest.TestCase):
             qr_oracle.decode(_encode_qr_envelope(margin_bad), ctx(), profile)
         self.assertEqual(e.exception.code, "EXPIRED", f"{tag}: margin exact code")
 
-        # 4. requireInviteSignature=False vs matching profile invalid signature.
+        # 4. requireInviteSignature=False vs verifierProfile=None vs matching-profile forged signature (H1, L1).
         decoded_unreq, auth_unreq = qr_oracle.decode(
             _encode_qr_envelope(unsigned_inv), ctx(requireInviteSignature=False), profile
         )
@@ -605,6 +661,19 @@ class QrCodecOraclePropertyInvariants(unittest.TestCase):
             _encode_qr_envelope(other_prof_inv), ctx(requireInviteSignature=False), profile
         )
         self.assertFalse(auth_other, f"{tag}: foreign profile allowed unauthenticated when requireInviteSignature=False")
+
+        # H1: When requireInviteSignature=False AND verifierProfile matches the signature profile, a forged signature MUST STILL raise SIGNATURE_INVALID!
+        forged_matching_inv = {**signed_inv, "signature": {**signed_inv["signature"], "value": "00" * 32}}
+        with self.assertRaises(qr_oracle.Refused, msg=f"{tag}: forged matching-profile sig refused even with requireInviteSignature=False (H1)") as e:
+            qr_oracle.decode(_encode_qr_envelope(forged_matching_inv), ctx(requireInviteSignature=False), profile)
+        self.assertEqual(e.exception.code, "SIGNATURE_INVALID", f"{tag}: H1 refusal code SIGNATURE_INVALID")
+
+        # L1: verifierProfile=None with requireInviteSignature=True accepts unsigned invite as unauthenticated (does not raise SIGNATURE_REQUIRED).
+        decoded_nover, auth_nover = qr_oracle.decode(
+            _encode_qr_envelope(unsigned_inv), ctx(verifierProfile=None, requireInviteSignature=True), profile
+        )
+        self.assertEqual(decoded_nover, unsigned_inv, f"{tag}: verifierProfile=None accepts unsigned invite (L1)")
+        self.assertFalse(auth_nover, f"{tag}: verifierProfile=None marks invite unauthenticated (L1)")
 
         # 5. Complete refusal matrix covering every D6 refusal code & secret heuristic.
         base_pub = valid_cases[0][1]
@@ -632,6 +701,7 @@ class QrCodecOraclePropertyInvariants(unittest.TestCase):
             ("invalid-base45", qr_oracle.PREFIX + "A", ctx(), "INVALID_ENCODING"),
             ("invalid-utf8", qr_oracle.PREFIX + qr_oracle.b45encode(b"\xff\xfe"), ctx(), "INVALID_UNICODE"),
             ("invalid-json", qr_oracle.PREFIX + qr_oracle.b45encode(b"{not-json"), ctx(), "INVALID_JSON"),
+            ("decode-max-depth-9", qr_oracle.PREFIX + qr_oracle.b45encode(b"[[[[[[[[[1]]]]]]]]]"), ctx(), "INVALID_JSON"),
             ("invalid-unicode-surrogate", qr_oracle.PREFIX + qr_oracle.b45encode(b'{"a":"\\ud800"}'), ctx(), "INVALID_UNICODE"),
             ("non-canonical-ws", qr_oracle.PREFIX + qr_oracle.b45encode(b'{ "v": 1 }'), ctx(), "NON_CANONICAL"),
             ("non-dict-env", qr_oracle.PREFIX + qr_oracle.b45encode(b"[1,2]"), ctx(), "INVALID_ENVELOPE"),
@@ -651,6 +721,15 @@ class QrCodecOraclePropertyInvariants(unittest.TestCase):
                 with_rehashed(
                     valid_cases[5][1],
                     payload={**valid_cases[5][1]["payload"], "releaseId": "a" * 32},
+                ),
+                ctx(),
+                "SECRET_REFUSED",
+            ),
+            (
+                "secret-release-id-upper-40hex",
+                with_rehashed(
+                    valid_cases[5][1],
+                    payload={**valid_cases[5][1]["payload"], "releaseId": "A" * 40},
                 ),
                 ctx(),
                 "SECRET_REFUSED",
@@ -695,6 +774,12 @@ class QrCodecOraclePropertyInvariants(unittest.TestCase):
             ),
             ("sig-on-non-invite", _encode_qr_envelope({**base_pub, "signature": signed_inv["signature"]}), ctx(), "SIGNATURE_UNSUPPORTED"),
             ("malformed-sig", _encode_qr_envelope({**unsigned_inv, "signature": {"profile": "p"}}), ctx(), "INVALID_ENVELOPE"),
+            (
+                "sig-oversize-pubkey",
+                _encode_qr_envelope({**signed_inv, "signature": {**signed_inv["signature"], "publicKey": "aa" * 129}}),
+                ctx(verifierProfile=None),
+                "INVALID_ENVELOPE",
+            ),
             ("invite-missing-expires", with_rehashed(unsigned_inv, expiresAt=None), ctx(), "INVALID_ENVELOPE"),
             ("invite-lifetime-exceeded", with_rehashed(unsigned_inv, expiresAt=now + qr_oracle.MAX_INVITE + 1), ctx(), "LIFETIME_EXCEEDED"),
             ("chain-unsupported", _encode_qr_envelope(base_pub), ctx(chains=[sol_chain]), "CHAIN_UNSUPPORTED"),
@@ -779,6 +864,11 @@ class QrCodecOraclePropertyInvariants(unittest.TestCase):
                 qr_oracle.decode(text, context_obj, profile)
             self.assertEqual(e.exception.code, expected_code, f"{tag} refusal={label}: refusal code")
 
+        # L1: Verify signature oversize value (> 2048 hex chars) triggers check_envelope directly (exceeds MAX_BYTES if encoded through decode).
+        with self.assertRaises(qr_oracle.Refused, msg=f"{tag}: check_envelope refuses signature value > 2048 hex chars (L1)") as e:
+            qr_oracle.check_envelope({**signed_inv, "signature": {**signed_inv["signature"], "value": "bb" * 1025}})
+        self.assertEqual(e.exception.code, "INVALID_ENVELOPE", f"{tag}: check_envelope oversize sig value code (L1)")
+
 
 class SolanaAcceptancePropertyInvariants(unittest.TestCase):
     """PBT Suite 2: contracts/solana/vectors/acceptance.py."""
@@ -831,11 +921,14 @@ class SolanaAcceptancePropertyInvariants(unittest.TestCase):
             sol_accept.point_equal(sol_accept.decode_point(pos_zero), sol_accept.IDENTITY),
             f"{tag}: positive zero (y=1, sign=0) decodes to IDENTITY",
         )
-        # Find an off-curve y where x^2 is non-square mod P.
-        off_y = 2
-        while sol_accept.decode_point(off_y.to_bytes(32, "little")) is not None:
-            off_y += 1
-        self.assertIsNone(sol_accept.decode_point(off_y.to_bytes(32, "little")), f"{tag}: off-curve y={off_y} rejected")
+        # M2: Independently verify off-curve y=2 via Legendre symbol (x^2 is non-square mod P) & on-curve y=3 (square) — zero circular while-loop!
+        def ed_x2(y_val: int) -> int:
+            return (y_val * y_val - 1) * pow(sol_accept.D * y_val * y_val + 1, sol_accept.P - 2, sol_accept.P) % sol_accept.P
+
+        self.assertEqual(pow(ed_x2(2), (sol_accept.P - 1) // 2, sol_accept.P), sol_accept.P - 1, f"{tag}: y=2 x^2 is Legendre non-residue (M2)")
+        self.assertIsNone(sol_accept.decode_point((2).to_bytes(32, "little")), f"{tag}: off-curve y=2 rejected (M2)")
+        self.assertEqual(pow(ed_x2(3), (sol_accept.P - 1) // 2, sol_accept.P), 1, f"{tag}: y=3 x^2 is Legendre residue (M2)")
+        self.assertIsNotNone(sol_accept.decode_point((3).to_bytes(32, "little")), f"{tag}: on-curve y=3 accepted (M2)")
 
         # 3. Order-8 torsion points + TorsionWallet & identity-R separation between cofactored and strict verification.
         torsions = sol_accept.order_eight_points()
@@ -871,6 +964,28 @@ class SolanaAcceptancePropertyInvariants(unittest.TestCase):
         self.assertTrue(sol_accept.cofactored_verify(tsig, msg, tw.public), f"{tag}: TorsionWallet passes cofactored_verify")
         self.assertFalse(sol_accept.strict_verify(tsig, msg, tw.public), f"{tag}: TorsionWallet refused by strict_verify")
 
+        # H4: Grind deterministic message with k == 0 mod 8 so cofactorless equation AND OpenSSL both pass; ONLY prime_order(a_point) rejects!
+        k0_msg = None
+        k0_sig = None
+        for attempt in range(512):
+            cand_m = f"pbt-k0-torsion-{attempt}".encode("ascii")
+            cand_s = tw.sign(cand_m)
+            if tw.challenge(cand_s[:32], cand_m) % 8 == 0:
+                k0_msg, k0_sig = cand_m, cand_s
+                break
+        self.assertIsNotNone(k0_msg, f"{tag}: found deterministic k == 0 mod 8 torsion message (H4)")
+        sol_accept.Ed25519PublicKey.from_public_bytes(tw.public).verify(k0_sig, k0_msg)
+        k0_a = sol_accept.decode_point(tw.public)
+        k0_r = sol_accept.decode_point(k0_sig[:32])
+        k0_s = int.from_bytes(k0_sig[32:], "little")
+        k0_k = tw.challenge(k0_sig[:32], k0_msg)
+        self.assertTrue(
+            sol_accept.point_equal(sol_accept.scalar_mult(k0_s, sol_accept.BASE), sol_accept.point_add(k0_r, sol_accept.scalar_mult(k0_k, k0_a))),
+            f"{tag}: k==0 mod 8 torsion signature satisfies cofactorless equation (H4)",
+        )
+        self.assertTrue(sol_accept.cofactored_verify(k0_sig, k0_msg, tw.public), f"{tag}: k==0 mod 8 passes cofactored_verify (H4)")
+        self.assertFalse(sol_accept.strict_verify(k0_sig, k0_msg, tw.public), f"{tag}: k==0 mod 8 refused ONLY by prime_order(a_point) (H4)")
+
         # Identity R forgery: passes cofactored_verify, refused by strict_verify.
         r_id = sol_accept.encode_point(sol_accept.IDENTITY)
         k_id = int.from_bytes(hashlib.sha512(r_id + w.public + msg).digest(), "little") % sol_accept.L
@@ -883,13 +998,20 @@ class SolanaAcceptancePropertyInvariants(unittest.TestCase):
         rng = random.Random(seed)
         tag = f"seed=0x{seed:x} tag=sol-accept-ledger"
 
-        # 1. BIP-340 x_only_valid & Base58 32-byte canonical roundtrip.
+        # 1. BIP-340 x_only_valid & Base58 32-byte canonical roundtrip (M3).
         for i in range(10):
             mk = sol_accept.messaging_key(f"pbt-key-{i}")
             self.assertTrue(sol_accept.x_only_valid(mk), f"{tag} i={i}: generated messaging key valid")
         self.assertFalse(sol_accept.x_only_valid(sol_accept.invalid_x_only()), f"{tag}: invalid_x_only rejected")
-        for bad_x in (123, "ab" * 31, "AB" * 32, (sol_accept.SECP_P).to_bytes(32, "big").hex()):
-            self.assertFalse(sol_accept.x_only_valid(bad_x), f"{tag} bad_x={bad_x!r}: rejected")
+        # M3: x = SECP_P + 1 has (x^3 + 7) % SECP_P == 8 (a quadratic residue mod SECP_P), so ONLY x < SECP_P rejects it!
+        x_p_plus_1 = sol_accept.SECP_P + 1
+        self.assertEqual(
+            pow((x_p_plus_1**3 + 7) % sol_accept.SECP_P, (sol_accept.SECP_P - 1) // 2, sol_accept.SECP_P),
+            1,
+            f"{tag}: (SECP_P+1)^3+7 is a quadratic residue mod SECP_P (M3)",
+        )
+        for bad_x in (123, "ab" * 31, "AB" * 32, sol_accept.SECP_P.to_bytes(32, "big").hex(), x_p_plus_1.to_bytes(32, "big").hex()):
+            self.assertFalse(sol_accept.x_only_valid(bad_x), f"{tag} bad_x={bad_x!r}: rejected (M3)")
 
         b58_samples = [b"\x00" * 32, b"\xff" * 32, b"\x00" * 5 + rng.randbytes(27)] + [rng.randbytes(32) for _ in range(30)]
         for idx, raw in enumerate(b58_samples):
@@ -904,6 +1026,16 @@ class SolanaAcceptancePropertyInvariants(unittest.TestCase):
             sol_accept.b58encode(b"\x01" + b"\x00" * 30),  # 31 bytes
         ):
             self.assertIsNone(sol_accept.b58decode32(bad_b58), f"{tag} bad_b58={bad_b58!r}: rejected")
+
+        # L2: u64 leading-zero, zero-when-disallowed, and 2**64 overflow boundaries.
+        self.assertEqual(sol_accept.u64("0", True), 0, f"{tag}: u64('0', allow_zero=True) == 0 (L2)")
+        self.assertEqual(sol_accept.u64(str(2**64 - 1), False), 2**64 - 1, f"{tag}: u64 max u64 accepted (L2)")
+        for bad_u64, allow_z in (("01", True), ("00", True), ("0", False), (str(2**64), True), ("-1", True)):
+            self.assertEqual(
+                sol_accept.outcome(lambda v=bad_u64, az=allow_z: sol_accept.u64(v, az)),
+                "INVALID_INPUT",
+                f"{tag} bad_u64={bad_u64!r}: refused (L2)",
+            )
 
         # 2. Seeded trades + decode & verify roundtrip + refusal checks.
         seller_w = sol_accept.Wallet("pbt-seller")
@@ -964,18 +1096,37 @@ class SolanaAcceptancePropertyInvariants(unittest.TestCase):
                 self.assertEqual(res["acceptanceMessageSha256"], hashlib.sha256(a_msg).hexdigest(), f"{tag} {label}-{role}: accept sha")
                 self.assertEqual(res["effectiveNotAfterSeconds"], str(t0 + 500), f"{tag} {label}-{role}: min deadline")
 
-        # Verify exact EXPIRED boundary (now == min - 1 ok, now == min refused) & bool v=True refused as UNSUPPORTED_VERSION.
-        ctx_s, proof_s, _, a_msg_s, stmt_s, _ = pair_nat["seller"]
+        # Verify exact EXPIRED boundaries across ALL THREE min() terms: notAfterSeconds, acceptBeforeSeconds, envelopeExpiresAtSeconds (H3)!
+        ctx_s, proof_s, t_msg_s, a_msg_s, stmt_s, _ = pair_nat["seller"]
         self.assertEqual(
             sol_accept.outcome(lambda: sol_accept.verify(trade_nat, {**ctx_s, "nowSeconds": str(t0 + 499)}, proof_s)),
             "ok",
-            f"{tag}: now == deadline - 1 passes",
+            f"{tag}: now == notAfter - 1 passes",
         )
         self.assertEqual(
             sol_accept.outcome(lambda: sol_accept.verify(trade_nat, {**ctx_s, "nowSeconds": str(t0 + 500)}, proof_s)),
             "EXPIRED",
-            f"{tag}: now == deadline refused as EXPIRED",
+            f"{tag}: now == notAfter refused as EXPIRED",
         )
+        # H3a: acceptBeforeSeconds (t0 + 1000) is the tightest deadline (notAfter=t0+1400, envelope=t0+1500).
+        late_na_stmt = {**stmt_s, "notAfterSeconds": str(t0 + 1400)}
+        late_na_proof = {**proof_s, "statement": late_na_stmt, "acceptanceSignatureHex": seller_w.sign(sol_accept.acceptance_message(late_na_stmt)).hex()}
+        res_ab = sol_accept.verify(trade_nat, {**ctx_s, "nowSeconds": str(t0 + 999)}, late_na_proof)
+        self.assertEqual(res_ab["effectiveNotAfterSeconds"], str(t0 + 1000), f"{tag}: acceptBefore is min deadline (H3)")
+        self.assertEqual(
+            sol_accept.outcome(lambda: sol_accept.verify(trade_nat, {**ctx_s, "nowSeconds": str(t0 + 1000)}, late_na_proof)),
+            "EXPIRED",
+            f"{tag}: now == acceptBefore refused as EXPIRED even when notAfter > now (H3)",
+        )
+        # H3b: envelopeExpiresAtSeconds (t0 + 200) is the tightest deadline (notAfter=t0+500, acceptBefore=t0+1000).
+        res_env = sol_accept.verify(trade_nat, {**ctx_s, "nowSeconds": str(t0 + 199), "envelopeExpiresAtSeconds": str(t0 + 200)}, proof_s)
+        self.assertEqual(res_env["effectiveNotAfterSeconds"], str(t0 + 200), f"{tag}: envelopeExpiresAt is min deadline (H3)")
+        self.assertEqual(
+            sol_accept.outcome(lambda: sol_accept.verify(trade_nat, {**ctx_s, "nowSeconds": str(t0 + 200), "envelopeExpiresAtSeconds": str(t0 + 200)}, proof_s)),
+            "EXPIRED",
+            f"{tag}: now == envelopeExpiresAt refused as EXPIRED even when notAfter & acceptBefore > now (H3)",
+        )
+
         self.assertEqual(
             sol_accept.outcome(lambda: sol_accept.verify(trade_nat, ctx_s, {**proof_s, "statement": {**stmt_s, "v": True}})),
             "UNSUPPORTED_VERSION",
@@ -1001,20 +1152,32 @@ class SolanaAcceptancePropertyInvariants(unittest.TestCase):
             "INVALID_INPUT",
             f"{tag}: registry_id refuses ..",
         )
-        # Oversize offchain message -> LIMIT_EXCEEDED, plus decode structural refusal matrix.
-        t_msg_s = pair_nat["seller"][2]
+        # Oversize offchain message -> LIMIT_EXCEEDED, plus decode & direct decode_offchain structural refusal matrix (L2).
         self.assertEqual(
             sol_accept.outcome(lambda: sol_accept.decode("acceptance", a_msg_s + b"0" * (sol_accept.MAX_MESSAGE + 1 - len(a_msg_s)))),
             "LIMIT_EXCEEDED",
             f"{tag}: decode refuses > MAX_MESSAGE",
         )
         sorted_two = sorted([seller_w.public, buyer_w.public])
+        unsorted_terms = t_msg_s[:18] + sorted_two[1] + sorted_two[0] + t_msg_s[82:]
+        dup_terms = t_msg_s[:18] + sorted_two[0] + sorted_two[0] + t_msg_s[82:]
+        # L2: direct decode_offchain() signer-ordering & duplicate-signer assertions (unshadowed by decode() canonical check).
+        self.assertEqual(
+            sol_accept.outcome(lambda: sol_accept.decode_offchain(unsorted_terms)),
+            "INVALID_INPUT",
+            f"{tag}: decode_offchain directly refuses unsorted signers (L2)",
+        )
+        self.assertEqual(
+            sol_accept.outcome(lambda: sol_accept.decode_offchain(dup_terms)),
+            "INVALID_INPUT",
+            f"{tag}: decode_offchain directly refuses duplicate signers (L2)",
+        )
         decode_bad = [
             ("header-v0", "acceptance", a_msg_s[:16] + b"\x00" + a_msg_s[17:], "UNSUPPORTED_VERSION"),
             ("bad-domain", "acceptance", b"\xfe" + a_msg_s[1:], "INVALID_INPUT"),
             ("zero-signers", "acceptance", a_msg_s[:17] + b"\x00" + a_msg_s[50:], "INVALID_INPUT"),
-            ("unsorted-signers", "terms", t_msg_s[:18] + sorted_two[1] + sorted_two[0] + t_msg_s[82:], "INVALID_INPUT"),
-            ("dup-signers", "terms", t_msg_s[:18] + sorted_two[0] + sorted_two[0] + t_msg_s[82:], "INVALID_INPUT"),
+            ("unsorted-signers", "terms", unsorted_terms, "INVALID_INPUT"),
+            ("dup-signers", "terms", dup_terms, "INVALID_INPUT"),
             ("wallet-not-signer", "acceptance", sol_accept.offchain_v1([mallory_w.public], a_msg_s[50:]), "INVALID_INPUT"),
             ("body-v2", "acceptance", a_msg_s[:50] + (sol_accept.ACCEPTANCE_DOMAIN[:-1] + "2").encode("ascii") + a_msg_s[50 + len(sol_accept.ACCEPTANCE_DOMAIN) :], "UNSUPPORTED_VERSION"),
             ("body-v01", "acceptance", a_msg_s[:50] + (sol_accept.ACCEPTANCE_DOMAIN[:-1] + "01").encode("ascii") + a_msg_s[50 + len(sol_accept.ACCEPTANCE_DOMAIN) :], "INVALID_INPUT"),
@@ -1029,11 +1192,32 @@ class SolanaAcceptancePropertyInvariants(unittest.TestCase):
                 f"{tag} decode_bad={label}: refusal code",
             )
 
-        # verify() field-isolated UNAUTHORIZED & INVALID_INPUT controls.
+        # verify() UNSHADOWED field-isolated UNAUTHORIZED & INVALID_INPUT controls (H2):
+        # Every single binding check has valid signatures over the mutated statement so ONLY the targeted binding rejects!
+        stmt_mal_wallet = {**stmt_s, "wallet": sol_accept.b58encode(mallory_w.public)}
+        proof_mal_wallet = {
+            "statement": stmt_mal_wallet,
+            "termsSignatureHex": mallory_w.sign(t_msg_s).hex(),
+            "acceptanceSignatureHex": mallory_w.sign(sol_accept.acceptance_message(stmt_mal_wallet)).hex(),
+        }
+        stmt_role_only = {**stmt_s, "role": "buyer"}
+        proof_role_only = {
+            "statement": stmt_role_only,
+            "termsSignatureHex": proof_s["termsSignatureHex"],
+            "acceptanceSignatureHex": seller_w.sign(sol_accept.acceptance_message(stmt_role_only)).hex(),
+        }
+        stmt_th_only = {**stmt_s, "termsHash": trade_spl["termsHash"]}
+        proof_th_only = {
+            "statement": stmt_th_only,
+            "termsSignatureHex": proof_s["termsSignatureHex"],
+            "acceptanceSignatureHex": seller_w.sign(sol_accept.acceptance_message(stmt_th_only)).hex(),
+        }
         verify_bad = [
             ("wrong-terms-signer", ctx_s, {**proof_s, "termsSignatureHex": mallory_w.sign(t_msg_s).hex()}, "UNAUTHORIZED"),
             ("wrong-accept-signer", ctx_s, {**proof_s, "acceptanceSignatureHex": mallory_w.sign(a_msg_s).hex()}, "UNAUTHORIZED"),
-            ("wrong-terms-hash", ctx_s, {**proof_s, "statement": {**stmt_s, "termsHash": trade_spl["termsHash"]}}, "UNAUTHORIZED"),
+            ("wallet-binding-mallory-signed", ctx_s, proof_mal_wallet, "UNAUTHORIZED"),
+            ("role-only-binding-signed", ctx_s, proof_role_only, "UNAUTHORIZED"),
+            ("terms-hash-only-binding-signed", ctx_s, proof_th_only, "UNAUTHORIZED"),
             ("wrong-role-ctx", {**ctx_s, "role": "buyer"}, proof_s, "UNAUTHORIZED"),
             ("wrong-own-mk", {**ctx_s, "ownMessagingKey": mk_o}, proof_s, "UNAUTHORIZED"),
             ("wrong-cp-mk", {**ctx_s, "counterpartyMessagingKey": mk_o}, proof_s, "UNAUTHORIZED"),
@@ -1044,10 +1228,10 @@ class SolanaAcceptancePropertyInvariants(unittest.TestCase):
             self.assertEqual(
                 sol_accept.outcome(lambda c=c_bad_v, p=p_bad_v: sol_accept.verify(trade_nat, c, p)),
                 exp_code,
-                f"{tag} verify_bad={label}: refusal code",
+                f"{tag} verify_bad={label}: refusal code (H2)",
             )
 
-        # 3. LedgerModel duplicate, conflict (renewal, non-reciprocal, domain, tombstone), expired tombstone, capacity caps, HORIZON, watermark!
+        # 3. LedgerModel duplicate, conflict (renewal, both reciprocity halves, domain, tombstone), status() eviction, tombstone eviction & idempotence, capacity caps, HORIZON, watermark (H5, M4, L2)!
         sem_model = sol_accept.LedgerModel()
         c_nat_s = {k: v for k, v in pair_nat["seller"][0].items() if k != "nowSeconds"}
         c_nat_b = {k: v for k, v in pair_nat["buyer"][0].items() if k != "nowSeconds"}
@@ -1061,7 +1245,21 @@ class SolanaAcceptancePropertyInvariants(unittest.TestCase):
             "CONFLICT",
             f"{tag}: conflicting seller renewal returns CONFLICT",
         )
-        # Non-reciprocal buyer counterparty messaging key returns CONFLICT.
+        # M4.1: Domain conflict (same termsHash admitted under a different networkId).
+        other_dom_trade = {**trade_nat, "networkId": "solana-other-net"}
+        other_dom_consent = sol_accept.consent_of(other_dom_trade)
+        other_dom_b_stmt = {**pair_nat["buyer"][4], "networkId": "solana-other-net"}
+        other_dom_b_proof = {
+            "statement": other_dom_b_stmt,
+            "termsSignatureHex": buyer_w.sign(sol_accept.terms_message(other_dom_consent)).hex(),
+            "acceptanceSignatureHex": buyer_w.sign(sol_accept.acceptance_message(other_dom_b_stmt)).hex(),
+        }
+        self.assertEqual(
+            sol_accept.outcome(lambda: sem_model.admit(other_dom_trade, c_nat_b, other_dom_b_proof, t0)),
+            "CONFLICT",
+            f"{tag}: different networkId sharing termsHash returns CONFLICT (M4)",
+        )
+        # First half of reciprocity: buyer counterpartyMessagingKey != seller ownMessagingKey -> CONFLICT.
         bad_buyer_stmt = {**pair_nat["buyer"][4], "counterpartyMessagingKey": mk_o}
         bad_buyer_proof = {
             **pair_nat["buyer"][1],
@@ -1073,6 +1271,18 @@ class SolanaAcceptancePropertyInvariants(unittest.TestCase):
             "CONFLICT",
             f"{tag}: non-reciprocal buyer counterparty key returns CONFLICT",
         )
+        # M4.2: Second half of reciprocity: buyer counterpartyMessagingKey == seller ownMessagingKey, ONLY buyer ownMessagingKey != seller counterpartyMessagingKey -> CONFLICT!
+        bad_buyer_own_stmt = {**pair_nat["buyer"][4], "ownMessagingKey": mk_o}
+        bad_buyer_own_proof = {
+            **pair_nat["buyer"][1],
+            "statement": bad_buyer_own_stmt,
+            "acceptanceSignatureHex": buyer_w.sign(sol_accept.acceptance_message(bad_buyer_own_stmt)).hex(),
+        }
+        self.assertEqual(
+            sol_accept.outcome(lambda: sem_model.admit(trade_nat, {**c_nat_b, "ownMessagingKey": mk_o}, bad_buyer_own_proof, t0)),
+            "CONFLICT",
+            f"{tag}: non-reciprocal buyer ownMessagingKey returns CONFLICT (M4)",
+        )
         # Matching buyer succeeds, then tombstone clears active acceptances & blocks future admits.
         self.assertEqual(sem_model.admit(trade_nat, c_nat_b, pair_nat["buyer"][1], t0), "recorded", f"{tag}: reciprocal buyer recorded")
         self.assertEqual(sem_model.status(trade_nat, t0), {"tombstoned": False, "seller": True, "buyer": True}, f"{tag}: both roles active")
@@ -1083,6 +1293,13 @@ class SolanaAcceptancePropertyInvariants(unittest.TestCase):
             "CONFLICT",
             f"{tag}: admit after tombstone returns CONFLICT",
         )
+        # M4.3: status() itself must advance eviction & raise watermark when clock >= acceptBefore!
+        evict_status_model = sol_accept.LedgerModel()
+        self.assertEqual(evict_status_model.admit(trade_nat, c_nat_s, pair_nat["seller"][1], t0), "recorded", f"{tag}: admit for status eviction (M4)")
+        self.assertEqual(evict_status_model.status(trade_nat, t0), {"tombstoned": False, "seller": True, "buyer": False}, f"{tag}: active before acceptBefore (M4)")
+        self.assertEqual(evict_status_model.status(trade_nat, t0 + 1000), {"tombstoned": False, "seller": False, "buyer": False}, f"{tag}: status() evicts expired entry (M4)")
+        self.assertEqual(evict_status_model.watermark, t0 + 1000, f"{tag}: status() raises watermark on eviction (M4)")
+
         # Already-expired tombstone raises watermark without consuming tombstone slot.
         exp_tomb = sol_accept.LedgerModel()
         self.assertEqual(exp_tomb.tombstone(trade_nat, t0 + 1000), "ok", f"{tag}: expired tombstone ok")
@@ -1134,15 +1351,22 @@ class SolanaAcceptancePropertyInvariants(unittest.TestCase):
             f"{tag}: regressed clock cannot undo watermark eviction",
         )
 
-        # Drive MAX_TOMBSTONES (64) cap + expired tombstone does not consume slot!
+        # Drive MAX_TOMBSTONES (64) cap + idempotence at capacity (L2) + tombstone eviction & watermark raise (H5)!
         tomb_model = sol_accept.LedgerModel()
         for i in range(sol_accept.MAX_TOMBSTONES):
             self.assertEqual(tomb_model.tombstone(trades_65[i][0], t0), "ok", f"{tag} i={i}: tombstone up to 64")
+        # L2: Re-tombstoning an already-tombstoned key while at 64 capacity must remain idempotent "ok" (not LIMIT_EXCEEDED)!
+        self.assertEqual(tomb_model.tombstone(trades_65[0][0], t0), "ok", f"{tag}: duplicate tombstone at capacity 64 is idempotent (L2)")
         self.assertEqual(
             sol_accept.outcome(lambda: tomb_model.tombstone(trades_65[64][0], t0)),
             "LIMIT_EXCEEDED",
             f"{tag}: 65th tombstone refused with LIMIT_EXCEEDED",
         )
+        # H5: Advance clock to t0 + 100 to evict tombstone 0 (acceptBefore = t0 + 100) -> watermark rises, status flips tombstoned=False, and 65th tombstone succeeds!
+        self.assertEqual(tomb_model.tombstone(trades_65[64][0], t0 + 100), "ok", f"{tag}: 65th tombstone succeeds after tombstone eviction (H5)")
+        self.assertEqual(tomb_model.watermark, t0 + 100, f"{tag}: tombstone eviction raises watermark (H5)")
+        self.assertFalse(tomb_model.status(trades_65[0][0], t0 + 100)["tombstoned"], f"{tag}: evicted tombstone no longer reported tombstoned (H5)")
+
         # Seeded randomized state-machine walk verifying watermark monotonicity & table invariants.
         walk = sol_accept.LedgerModel()
         pool = [make_signed_pair(f"walk-{i}", t0 + 200 + 50 * i, t0 + 180 + 50 * i) for i in range(8)]
@@ -1234,19 +1458,29 @@ class G16AndOpenSSLPropertyInvariants(unittest.TestCase):
             pi_len = int.from_bytes(enc_ag[pos : pos + 4], "big")
             self.assertEqual(enc_ag[pos + 4 : pos + 4 + pi_len], ag["paymentInstructions"].encode("utf-8"), f"{tag} trial={trial}: paymentInstructions UTF-8 lp")
             pos += 4 + pi_len
-            caps_bytes = g16_mod.caps(ag["capabilities"])
-            self.assertEqual(enc_ag[pos : pos + len(caps_bytes)], caps_bytes, f"{tag} trial={trial}: caps bytes")
-            pos += len(caps_bytes)
+            # M5: Independently parse caps() binary layout (1-byte count + per-entry lp(id)+lp(version)+lp(policyHash)) — zero circular oracle!
+            expected_caps = bytearray([len(ag["capabilities"])])
+            for cap in ag["capabilities"]:
+                for part in (cap["id"].encode(), cap["version"].encode(), cap["policyHash"].encode()):
+                    expected_caps += len(part).to_bytes(4, "big") + part
+            expected_caps_bytes = bytes(expected_caps)
+            self.assertEqual(g16_mod.caps(ag["capabilities"]), expected_caps_bytes, f"{tag} trial={trial}: independent caps() encoding (M5)")
+            self.assertEqual(enc_ag[pos : pos + len(expected_caps_bytes)], expected_caps_bytes, f"{tag} trial={trial}: private_agreement caps bytes (M5)")
+            pos += len(expected_caps_bytes)
             self.assertEqual(enc_ag[pos:], bytes.fromhex(ag["agreementSalt"]), f"{tag} trial={trial}: trailing 32-byte salt")
 
+            gen_raw = rng.randbytes(32)
+            prog_raw = rng.randbytes(32)
+            seller_raw = rng.randbytes(32)
+            buyer_raw = rng.randbytes(32)
             sol_base = {
-                "genesisHash": g16_mod.b58encode(rng.randbytes(32)),
-                "programId": g16_mod.b58encode(rng.randbytes(32)),
+                "genesisHash": g16_mod.b58encode(gen_raw),
+                "programId": g16_mod.b58encode(prog_raw),
                 "orderId": ag["orderId"],
-                "seller": g16_mod.b58encode(rng.randbytes(32)),
-                "buyer": g16_mod.b58encode(rng.randbytes(32)),
+                "seller": g16_mod.b58encode(seller_raw),
+                "buyer": g16_mod.b58encode(buyer_raw),
                 "privateAgreementHash": hashlib.sha256(enc_ag).hexdigest(),
-                "capabilitiesHash": hashlib.sha256(caps_bytes).hexdigest(),
+                "capabilitiesHash": hashlib.sha256(expected_caps_bytes).hexdigest(),
                 "sellerNonce": _rand_hex(rng, 32),
                 "revision": ag["revision"],
                 "amountBaseUnits": str(rng.choice([1, 2**64 - 1, rng.randint(2, 10**9)])),
@@ -1263,8 +1497,24 @@ class G16AndOpenSSLPropertyInvariants(unittest.TestCase):
             self.assertEqual(len(nat_bytes), 383, f"{tag} trial={trial}: native solana terms exact 383 bytes")
             self.assertEqual(len(spl_bytes), 383, f"{tag} trial={trial}: spl solana terms exact 383 bytes")
             self.assertEqual(nat_bytes[:28], b"p2p-offramp/solana/basic/v1\x00", f"{tag} trial={trial}: solana domain prefix")
-            self.assertEqual(nat_bytes[28 + 5 * 32 : 28 + 7 * 32], b"\x00" * 64, f"{tag} trial={trial}: native zero mint & tokenProgram")
-            self.assertEqual(spl_bytes[28 + 5 * 32 : 28 + 7 * 32], spl_mint + spl_prog, f"{tag} trial={trial}: spl mint & tokenProgram bytes")
+            # M5: Verify ALL ten 32-byte slots in exact order!
+            expected_nat_slots = [
+                gen_raw,
+                prog_raw,
+                bytes.fromhex(sol_base["orderId"]),
+                seller_raw,
+                buyer_raw,
+                b"\x00" * 32,
+                b"\x00" * 32,
+                bytes.fromhex(sol_base["privateAgreementHash"]),
+                bytes.fromhex(sol_base["capabilitiesHash"]),
+                bytes.fromhex(sol_base["sellerNonce"]),
+            ]
+            expected_spl_slots = expected_nat_slots[:5] + [spl_mint, spl_prog] + expected_nat_slots[7:]
+            for slot_idx, (nat_exp, spl_exp) in enumerate(zip(expected_nat_slots, expected_spl_slots)):
+                off = 28 + slot_idx * 32
+                self.assertEqual(nat_bytes[off : off + 32], nat_exp, f"{tag} trial={trial} slot={slot_idx}: native 32-byte slot (M5)")
+                self.assertEqual(spl_bytes[off : off + 32], spl_exp, f"{tag} trial={trial} slot={slot_idx}: spl 32-byte slot (M5)")
             tail = 28 + 10 * 32
             self.assertEqual(nat_bytes[tail], 1, f"{tag} trial={trial}: solana version byte == 1")
             self.assertEqual(int.from_bytes(nat_bytes[tail + 1 : tail + 9], "little"), int(sol_base["revision"]), f"{tag} trial={trial}: solana revision u64 LE")
@@ -1319,7 +1569,7 @@ class G16AndOpenSSLPropertyInvariants(unittest.TestCase):
         self.assertEqual(ok.returncode, 0, f"{tag}: valid 3x2 fixture passes: {ok.stderr}")
         self.assertIn("6 independently verified G16 fixture signatures", ok.stdout, f"{tag}: exact count 6 reported")
 
-        # 2. Tamper controls: flipped R bit, flipped S bit, flipped digest bit, swapped key indices, empty acceptances.
+        # 2. Tamper controls: flipped R bit, flipped S bit, flipped digest bit, public-key-only tamper (H9), swapped key indices, empty acceptances.
         tampers = []
         # Flipped R bit
         t_r = json.loads(json.dumps(valid))
@@ -1339,6 +1589,11 @@ class G16AndOpenSSLPropertyInvariants(unittest.TestCase):
         d0[15] ^= 1
         t_d["vectors"][2]["termsHash"] = d0.hex()
         tampers.append(("flipped-digest", t_d))
+        # H9: Mutate ONLY publicKey while keeping the valid signature intact (kills deleting L13 pubkey assertion!).
+        t_pk = json.loads(json.dumps(valid))
+        pk0 = t_pk["vectors"][0]["acceptances"][0]["publicKey"]
+        t_pk["vectors"][0]["acceptances"][0]["publicKey"] = pk0[:-1] + ("0" if pk0[-1] != "0" else "1")
+        tampers.append(("public-key-only-tamper", t_pk))
         # Swapped acceptance key indices (1 vs 2)
         t_k = json.loads(json.dumps(valid))
         t_k["vectors"][0]["acceptances"].reverse()
@@ -1360,22 +1615,24 @@ class SpecAuditPropertyInvariants(unittest.TestCase):
         rng = random.Random(seed)
         tag = f"seed=0x{seed:x} tag=spec-audit"
 
-        # 1. prose() fence parsing: backtick & tilde fences, nested shorter fences, trailing-text non-closers.
+        # 1. prose() fence parsing: backtick & tilde fences, nested shorter fences, cross-marker non-closers (M6), trailing-text non-closers.
         sample = "\n".join([
             "outside-1",
             "````md",
             "```",
+            "~~~~",
             "inside-1",
             "```` trailing text does not close",
             "inside-2",
             "````",
             "outside-2",
             "~~~",
+            "```",
             "inside-tilde",
             "~~~",
             "outside-3",
         ])
-        self.assertEqual(spec_audit.prose(sample), "outside-1\noutside-2\noutside-3", f"{tag}: prose fence stripping exact")
+        self.assertEqual(spec_audit.prose(sample), "outside-1\noutside-2\noutside-3", f"{tag}: prose fence stripping exact (M6)")
 
         # 2. inline_links() extraction vs lookalike rejection.
         md = (
@@ -1390,7 +1647,7 @@ class SpecAuditPropertyInvariants(unittest.TestCase):
             f"{tag}: inline_links exact matches without lookalikes",
         )
 
-        # 3. All 6 categories, exact heading complement, link resolution, render count conservation, and CLI exit codes.
+        # 3. All 6 categories (splitting 'baseline' vs 'expanded' independently for L3), exact heading complement, EXISTING-file repo-escape link (H6), render count conservation.
         status_matrix = [
             ("Status: Placeholder — draft", "scaffold"),
             ("- **Status:** Scaffold only", "scaffold"),
@@ -1398,16 +1655,22 @@ class SpecAuditPropertyInvariants(unittest.TestCase):
             ("Status: planning", "planning"),
             ("Status: planning, not implemented", "planning"),
             ("Status: planning-other", "manual-review-needed"),
-            ("Status: Expanded technical baseline", "design-review-pending"),
+            ("Status: Technical baseline ready", "design-review-pending"),
+            ("Status: Expanded draft spec", "design-review-pending"),
             ("Status: Design complete pending audit", "design-review-pending"),
             ("| Status | Detailed engineering specification; review pending |", "design-review-pending"),
             ("No status header at all", "manual-review-needed"),
         ]
         with tempfile.TemporaryDirectory(prefix="pbt-spec-audit-") as d:
-            root = pathlib.Path(d)
+            outer = pathlib.Path(d)
+            # H6: Create an EXISTING file strictly outside `root` so `target.exists() == True` and ONLY `is_relative_to(root)` rejects it!
+            outside_file = outer / "outside.md"
+            outside_file.write_text("outside-repo\n", encoding="utf-8")
+            root = outer / "repo"
             folder = root / "01_SPEC/sub"
             folder.mkdir(parents=True)
             (folder / "ref file.md").write_text("target\n", encoding="utf-8")
+            self.assertTrue((folder / "../../../outside.md").resolve().exists(), f"{tag}: outside escape target exists on disk (H6)")
 
             expected_paths = []
             for idx, (header, expected_cat) in enumerate(status_matrix):
@@ -1415,16 +1678,16 @@ class SpecAuditPropertyInvariants(unittest.TestCase):
                 headings = "\n".join(f"## {n}. Heading {n}" for n in present_secs)
                 links = "[ok](ref%20file.md#sec) [remote](https://example.invalid/x) [frag](#top)"
                 if idx == 0:
-                    links += " [miss](nope.md) [esc](../../../../outside.md) [miss2](nope.md)"
+                    links += " [miss](nope.md) [esc](../../../outside.md) [miss2](nope.md)"
                 p = folder / f"spec-case-{idx:02d}.md"
                 p.write_text(f"{header}\n{headings}\n{links}\n", encoding="utf-8")
                 expected_paths.append(p.name)
 
                 res = spec_audit.inspect(root, p)
-                self.assertEqual(res.category, expected_cat, f"{tag} case={idx}: category")
+                self.assertEqual(res.category, expected_cat, f"{tag} case={idx}: category (L3)")
                 self.assertEqual(res.missing_sections, sorted(set(range(1, 8)) - set(present_secs)), f"{tag} case={idx}: missing sections")
                 if idx == 0:
-                    self.assertEqual(res.broken_links, ["../../../../outside.md", "nope.md"], f"{tag} case=0: sorted dedup broken links")
+                    self.assertEqual(res.broken_links, ["../../../outside.md", "nope.md"], f"{tag} case=0: existing outside escape & dedup missing links (H6)")
                 else:
                     self.assertEqual(res.broken_links, [], f"{tag} case={idx}: no broken links")
 
@@ -1447,7 +1710,7 @@ class SpecAuditPropertyInvariants(unittest.TestCase):
             self.assertIn(f"Total: **{len(specs)}** specifications.", rendered, f"{tag}: render total count")
             self.assertEqual(rendered, spec_audit.render(specs), f"{tag}: render deterministic")
 
-        # 4. CLI exit codes across empty, incomplete-ready, and fully-ready synthetic repos.
+        # 4. CLI exit codes across empty, incomplete-ready, broken-links (H7), unexpanded categories (H7), and fully-ready synthetic repos.
         with tempfile.TemporaryDirectory(prefix="pbt-spec-cli-") as d:
             root = pathlib.Path(d)
             # Empty repo fails both --check and --check-links.
@@ -1458,11 +1721,9 @@ class SpecAuditPropertyInvariants(unittest.TestCase):
             # Fully valid repo (planning without sections + design-review-pending with all 7 sections + catalog indexing both).
             sub = root / "00_PLANNING/a"
             sub.mkdir(parents=True)
+            all_seven = "\n".join(f"## {n}. Sec {n}" for n in range(1, 8))
             (sub / "spec-plan.md").write_text("Status: planning\n", encoding="utf-8")
-            (sub / "spec-full.md").write_text(
-                "Status: Expanded baseline\n" + "\n".join(f"## {n}. Sec {n}" for n in range(1, 8)) + "\n",
-                encoding="utf-8",
-            )
+            (sub / "spec-full.md").write_text(f"Status: Technical baseline\n{all_seven}\n", encoding="utf-8")
             (sub / "spec-master-specification-index.md").write_text(
                 "Status: catalog\n[p](spec-plan.md)\n[f](spec-full.md)\n",
                 encoding="utf-8",
@@ -1478,9 +1739,28 @@ class SpecAuditPropertyInvariants(unittest.TestCase):
             parsed_json = json.loads(r_ok.stdout)
             self.assertEqual(len(parsed_json), 3, f"{tag} full-ready CLI: --json lists 3 specs")
 
+            # H7a: Indexed spec with all 7 sections + a broken local link -> BOTH --check and --check-links MUST fail (1)!
+            (sub / "spec-full.md").write_text(f"Status: Technical baseline\n{all_seven}\n[bad](missing-target.md)\n", encoding="utf-8")
+            for flag in ("--check", "--check-links"):
+                r_brk = subprocess.run([sys.executable, "-I", str(SPEC_AUDIT_SCRIPT), "--root", str(root), flag], capture_output=True, text=True)
+                self.assertEqual(r_brk.returncode, 1, f"{tag} broken-link {flag}: must fail (H7)")
+                self.assertEqual(json.loads(r_brk.stdout)["broken_links"], 1, f"{tag} broken-link {flag}: reports 1 broken link (H7)")
+
+            # H7b: Unexpanded categories (scaffold, outline, manual-review-needed) WITH all 7 sections, indexed, 0 broken links -> --check MUST fail (1) while --check-links passes (0)!
+            for unexp_label, unexp_status in (
+                ("scaffold", "Status: Scaffold"),
+                ("outline", "Status: Outline"),
+                ("manual-review-needed", "Status: Custom unreviewed"),
+            ):
+                (sub / "spec-full.md").write_text(f"{unexp_status}\n{all_seven}\n", encoding="utf-8")
+                r_uc = subprocess.run([sys.executable, "-I", str(SPEC_AUDIT_SCRIPT), "--root", str(root), "--check"], capture_output=True, text=True)
+                r_ul = subprocess.run([sys.executable, "-I", str(SPEC_AUDIT_SCRIPT), "--root", str(root), "--check-links"], capture_output=True, text=True)
+                self.assertEqual(r_uc.returncode, 1, f"{tag} unexpanded={unexp_label}: --check must fail (H7)")
+                self.assertEqual(r_ul.returncode, 0, f"{tag} unexpanded={unexp_label}: --check-links passes (H7)")
+
             # Remove section 7 from design-review-pending -> --check fails (1), --check-links passes (0)!
             (sub / "spec-full.md").write_text(
-                "Status: Expanded baseline\n" + "\n".join(f"## {n}. Sec {n}" for n in range(1, 7)) + "\n",
+                "Status: Technical baseline\n" + "\n".join(f"## {n}. Sec {n}" for n in range(1, 7)) + "\n",
                 encoding="utf-8",
             )
             r_chk = subprocess.run([sys.executable, "-I", str(SPEC_AUDIT_SCRIPT), "--root", str(root), "--check"], capture_output=True, text=True)
@@ -1493,10 +1773,7 @@ class SpecAuditPropertyInvariants(unittest.TestCase):
             self.assertEqual(summary["unindexed"], [], f"{tag}: default summary unindexed empty")
 
             # Restore section 7, drop link from catalog -> BOTH --check and --check-links fail on unindexed spec!
-            (sub / "spec-full.md").write_text(
-                "Status: Expanded baseline\n" + "\n".join(f"## {n}. Sec {n}" for n in range(1, 8)) + "\n",
-                encoding="utf-8",
-            )
+            (sub / "spec-full.md").write_text(f"Status: Technical baseline\n{all_seven}\n", encoding="utf-8")
             (sub / "spec-master-specification-index.md").write_text("Status: catalog\n[p](spec-plan.md)\n", encoding="utf-8")
             for flag in ("--check", "--check-links"):
                 r_un = subprocess.run([sys.executable, "-I", str(SPEC_AUDIT_SCRIPT), "--root", str(root), flag], capture_output=True, text=True)
@@ -1512,21 +1789,41 @@ class CryptoCacheAndSourceCorrespondenceInvariants(unittest.TestCase):
         rng = random.Random(seed)
         tag = f"seed=0x{seed:x} tag=crypto-cache"
 
-        def setup_workspace(root: pathlib.Path, *, algo="sha512", corrupt_archive=False, extra_tar=None, install_symlink=False, drift_file=False, extra_installed=False):
+        def setup_workspace(
+            root: pathlib.Path,
+            *,
+            algo="sha512",
+            corrupt_archive=False,
+            extra_tar=None,
+            duplicate_identical=False,
+            bare_package_file=False,
+            install_symlink=False,
+            drift_file=False,
+            extra_installed=False,
+        ):
             cache = root / "npm-cache"
             lock_pkgs = {}
             expected_hashes = {}
             for pkg in ("@noble/hashes", "@noble/curves"):
                 f_idx = f"export const v = '{_rand_hex(rng, 8)}';\n".encode("utf-8")
                 f_lic = f"MIT {_rand_hex(rng, 6)}\n".encode("utf-8")
-                tar_entries: list[tuple[str, bytes | str, str]] = [
-                    ("package", b"", "dir"),
-                    ("package/src", b"", "dir"),
-                    ("package/LICENSE", f_lic, "file"),
-                    ("package/src/index.js", f_idx, "file"),
-                ]
-                if extra_tar and pkg == "@noble/hashes":
-                    tar_entries.append(extra_tar)
+                if bare_package_file and pkg == "@noble/hashes":
+                    # L4: Regular file literally named "package" -> len(path.parts) == 1 < 2!
+                    tar_entries: list[tuple[str, bytes | str, str]] = [
+                        ("package", b"bare-package-file", "file"),
+                    ]
+                else:
+                    tar_entries = [
+                        ("package", b"", "dir"),
+                        ("package/src", b"", "dir"),
+                        ("package/LICENSE", f_lic, "file"),
+                        ("package/src/index.js", f_idx, "file"),
+                    ]
+                    if duplicate_identical and pkg == "@noble/hashes":
+                        # H8: Duplicate member with IDENTICAL bytes to installed LICENSE so ONLY `relative in files` catches it!
+                        tar_entries.append(("package/LICENSE", f_lic, "file"))
+                    if extra_tar and pkg == "@noble/hashes":
+                        tar_entries.append(extra_tar)
                 tgz = _build_tar_gz(tar_entries)
                 digest_bytes = hashlib.sha512(tgz).digest()
                 digest_hex = digest_bytes.hex()
@@ -1577,14 +1874,15 @@ class CryptoCacheAndSourceCorrespondenceInvariants(unittest.TestCase):
             no_arg = subprocess.run([sys.executable, "-I", str(CRYPTO_CACHE_CHECK)], cwd=root, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(no_arg.returncode, 0, f"{tag}: missing arg exits nonzero")
 
-        # 2. Complete refusal matrix.
+        # 2. Complete refusal matrix (incl. H8 identical-bytes duplicate & L4 bare 'package' file).
         refusal_cases = [
             ("non-sha512-algo", {"algo": "sha256"}, "Unexpected locked integrity algorithm"),
             ("corrupt-archive", {"corrupt_archive": True}, "does not match locked integrity"),
             ("tar-bad-prefix", {"extra_tar": ("other/evil.js", b"x", "file")}, "Unexpected package archive member"),
             ("tar-dotdot", {"extra_tar": ("package/../evil.js", b"x", "file")}, "Unexpected package archive member"),
+            ("tar-bare-package-file", {"bare_package_file": True}, "Unexpected package archive member"),
             ("tar-symlink", {"extra_tar": ("package/link", "LICENSE", "symlink")}, "Unexpected package archive member"),
-            ("tar-duplicate", {"extra_tar": ("package/LICENSE", b"dup", "file")}, "Installed provider differs"),
+            ("tar-duplicate-identical", {"duplicate_identical": True}, "Installed provider differs"),
             ("installed-symlink", {"install_symlink": True}, "Installed provider differs"),
             ("installed-drift", {"drift_file": True}, "Installed provider differs"),
             ("extra-installed-file", {"extra_installed": True}, "Unexpected installed provider files"),
@@ -1711,7 +2009,8 @@ class BranchLedgerPropertyInvariants(unittest.TestCase):
             git("commit", "-m", "cand tip")
             c_cand = git("rev-parse", "HEAD")
 
-            # Diverged branch from c_root: 1 patch-equivalent commit + 1 unique commit (deletes to-delete.txt, modifies base.txt, adds area/new.txt).
+            # Diverged branch from c_root (M7 asymmetric counts): 1 patch-equivalent commit + 2 unique commits
+            # (deletes 1 file to-delete.txt, modifies 1 file base.txt, adds 2 files missing in candidate: packages/sub/new1.txt & packages/sub/new2.txt).
             git("checkout", "-b", "div", c_root)
             (repo / "shared-patch.txt").write_text("identical-patch-body\n", encoding="utf-8")
             git("add", ".")
@@ -1719,9 +2018,12 @@ class BranchLedgerPropertyInvariants(unittest.TestCase):
             (repo / "to-delete.txt").unlink()
             (repo / "base.txt").write_text("diverged-base\n", encoding="utf-8")
             (repo / "packages/sub").mkdir(parents=True)
-            (repo / "packages/sub/new.txt").write_text("only-on-div\n", encoding="utf-8")
+            (repo / "packages/sub/new1.txt").write_text("only-on-div-1\n", encoding="utf-8")
             git("add", "-A")
-            git("commit", "-m", "unique div commit")
+            git("commit", "-m", "unique div commit 1")
+            (repo / "packages/sub/new2.txt").write_text("only-on-div-2\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-m", "unique div commit 2")
             c_div = git("rev-parse", "HEAD")
 
             # Register synthetic origin/* remote-tracking refs covering every disposition class!
@@ -1764,17 +2066,18 @@ class BranchLedgerPropertyInvariants(unittest.TestCase):
             self.assertFalse(by_branch["ancestor-cand"]["in_main"], f"{tag}: ancestor-cand not in_main")
             self.assertTrue(by_branch["ancestor-cand"]["in_candidate"], f"{tag}: ancestor-cand in_candidate")
             self.assertEqual((by_branch["ancestor-cand"]["ahead_main"], by_branch["ancestor-cand"]["behind_main"]), (1, 0), f"{tag}: ancestor-cand ahead/behind")
-            # Diverged branch metrics: 2 ahead of root (1 behind main), 1 unique commit, 1 equivalent commit, 4 branch files (shared-patch matches cand; base differs, to-delete deleted, packages/sub/new missing).
+            # Diverged branch metrics (M7 asymmetric): 3 ahead of root (1 behind main), 2 unique commits, 1 equivalent commit,
+            # 5 branch files (shared-patch matches cand; base differs, to-delete deleted, packages/sub/new1 & new2 missing in candidate -> 4 not matching, 2 missing).
             div_row = by_branch["unassessed-diverged"]
             self.assertFalse(div_row["in_main"], f"{tag}: diverged not in_main")
             self.assertFalse(div_row["in_candidate"], f"{tag}: diverged not in_candidate")
-            self.assertEqual((div_row["ahead_main"], div_row["behind_main"]), (2, 1), f"{tag}: diverged ahead/behind main")
-            self.assertEqual(div_row["unique_commits"], 1, f"{tag}: diverged unique_commits == 1")
-            self.assertEqual(div_row["equivalent_commits"], 1, f"{tag}: diverged equivalent_commits == 1")
-            self.assertEqual(div_row["branch_files"], 4, f"{tag}: diverged branch_files == 4")
-            self.assertEqual(div_row["files_not_matching_candidate"], 3, f"{tag}: 3 differing/missing/deleted files")
-            self.assertEqual(div_row["missing_in_candidate"], 1, f"{tag}: 1 missing_in_candidate file")
-            self.assertEqual(div_row["absent_by_area"].get("packages/sub"), 1, f"{tag}: absent_by_area groups top-2 path segments")
+            self.assertEqual((div_row["ahead_main"], div_row["behind_main"]), (3, 1), f"{tag}: diverged ahead/behind main (M7)")
+            self.assertEqual(div_row["unique_commits"], 2, f"{tag}: diverged unique_commits == 2 (M7)")
+            self.assertEqual(div_row["equivalent_commits"], 1, f"{tag}: diverged equivalent_commits == 1 (M7)")
+            self.assertEqual(div_row["branch_files"], 5, f"{tag}: diverged branch_files == 5 (M7)")
+            self.assertEqual(div_row["files_not_matching_candidate"], 4, f"{tag}: 4 differing/missing/deleted files (M7)")
+            self.assertEqual(div_row["missing_in_candidate"], 2, f"{tag}: 2 missing_in_candidate files (M7)")
+            self.assertEqual(div_row["absent_by_area"].get("packages/sub"), 2, f"{tag}: absent_by_area groups top-2 path segments (M7)")
             # Known PR mapping on m0-s01-tooling (#37->main).
             self.assertEqual(
                 by_branch["claude/loving-einstein-xgzvdy-m0-s01-tooling"]["prs"],
