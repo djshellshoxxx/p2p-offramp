@@ -266,6 +266,7 @@ test('PBT: exchange state machine exhaustive 60-cell matrix and v1 envelope enco
   const validTakeJson = encodeEnvelope(validTake);
   assert.notEqual(parseEnvelope(validTakeJson), null, `${ctxNeg} baseline validTakeJson ok`);
   assert.equal(validTakeJson.includes('"v":1'), true, `${ctxNeg} validTakeJson has "v":1`);
+  assert.equal(validTakeJson.startsWith('{'), true, `${ctxNeg} validTakeJson starts with '{'`);
 
   const badEnvelopes = [
     JSON.stringify({ ...validTake, v: 2 }),
@@ -284,7 +285,7 @@ test('PBT: exchange state machine exhaustive 60-cell matrix and v1 envelope enco
     JSON.stringify({ ...validOffer, type: 'terms-reject', body: { reason: 'withdrawn' } }),
     JSON.stringify({ ...validOffer, type: 'cancel', body: { reason: 'review-failed' } }),
     validTakeJson.replace('"v":1', '"v":1,"v":1'),
-    validTakeJson.replace('{', '{"__proto__":{},'),
+    `{"__proto__":{},${validTakeJson.slice(1)}`,
     '{invalid',
   ];
   for (let bi = 0; bi < badEnvelopes.length; bi++) {
