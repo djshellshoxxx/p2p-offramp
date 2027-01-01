@@ -64,9 +64,21 @@ export function readRegularUtf8NoFollow(filePath, maxBytes = MAX_SOURCE_BYTES) {
   }
 }
 
+function checkRealDirectory(dirPath) {
+  let info;
+  try {
+    info = lstatSync(dirPath);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { error: 'Missing pinned dependency' };
+    return { error: 'Unsupported import' };
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) return { error: 'Unsupported import' };
+  return null;
+}
+
 /**
  * Resolves a pinned @openzeppelin/contracts/*.sol import with strict segment validation,
- * containment checks, no symlinked directories or files, and bounded non-blocking reads.
+ * containment checks, non-symlink root/intermediate directories and leaf file, and bounded non-blocking reads.
  */
 export function resolveOpenZeppelinImport(importPath, options = {}) {
   const opts = isPlainRecord(options) ? options : {};
@@ -88,16 +100,14 @@ export function resolveOpenZeppelinImport(importPath, options = {}) {
   const target = resolve(baseDir, ...segments);
   if (!target.startsWith(baseDir + sep)) return { error: 'Unsupported import' };
 
-  // Refuse any symlinked intermediate directory inside @openzeppelin/contracts.
+  // Refuse symlinked ozRoot and any symlinked intermediate directory inside @openzeppelin/contracts.
+  const baseErr = checkRealDirectory(baseDir);
+  if (baseErr) return baseErr;
   let current = baseDir;
   for (let i = 0; i < segments.length - 1; i++) {
     current = resolve(current, segments[i]);
-    let info;
-    try { info = lstatSync(current); } catch (error) {
-      if (error?.code === 'ENOENT') return { error: 'Missing pinned dependency' };
-      return { error: 'Unsupported import' };
-    }
-    if (info.isSymbolicLink() || !info.isDirectory()) return { error: 'Unsupported import' };
+    const dirErr = checkRealDirectory(current);
+    if (dirErr) return dirErr;
   }
 
   let leafInfo;
@@ -140,7 +150,9 @@ export function compileContracts(options = {}) {
     sources[name] = { content: readRegularUtf8NoFollow(resolve(contractsDir, name), MAX_SOURCE_BYTES) };
   }
 
-  const ozRoot = resolve(resolvedRoot, 'node_modules/@openzeppelin/contracts');
+  const nodeModulesDir = resolve(resolvedRoot, 'node_modules');
+  const ozScopeDir = resolve(nodeModulesDir, '@openzeppelin');
+  const ozRoot = resolve(ozScopeDir, 'contracts');
   const input = {
     language: 'Solidity',
     sources,
@@ -153,6 +165,10 @@ export function compileContracts(options = {}) {
   };
   const rawOutput = compiler.compile(JSON.stringify(input), {
     import(path) {
+      const nmErr = checkRealDirectory(nodeModulesDir);
+      if (nmErr) return nmErr;
+      const scopeErr = checkRealDirectory(ozScopeDir);
+      if (scopeErr) return scopeErr;
       return resolveOpenZeppelinImport(path, { ozRoot });
     },
   });
@@ -163,6 +179,9 @@ export function compileContracts(options = {}) {
     throw new Error('Compiler returned invalid JSON');
   }
   if (!isPlainRecord(output)) throw new Error('Compiler returned invalid output');
+  if (output.errors !== undefined && !Array.isArray(output.errors)) {
+    throw new Error('Compiler output has malformed errors');
+  }
   const errors = Array.isArray(output.errors) ? output.errors.filter(error => error?.severity === 'error') : [];
   if (errors.length) {
     throw new Error(errors.map(error => String(error.formattedMessage ?? error.message ?? 'Compilation error')).join('\n'));
@@ -174,9 +193,10 @@ export function compileContracts(options = {}) {
     if (!isPlainRecord(contracts)) throw new Error('Compiler output contains malformed source entry');
     for (const [name, artifact] of Object.entries(contracts)) {
       if (UNSAFE_CONTRACT_NAMES.has(name)) continue;
-      const bytecodeObj = artifact?.evm?.bytecode?.object;
+      if (!isPlainRecord(artifact)) throw new Error(`Invalid compiled artifact for ${name}`);
+      const bytecodeObj = artifact.evm?.bytecode?.object;
       if (bytecodeObj === undefined || bytecodeObj === '') continue;
-      const deployedObj = artifact?.evm?.deployedBytecode?.object;
+      const deployedObj = artifact.evm?.deployedBytecode?.object;
       if (!Array.isArray(artifact.abi) || typeof bytecodeObj !== 'string' || !EVEN_HEX.test(bytecodeObj) ||
           typeof deployedObj !== 'string' || !EVEN_HEX.test(deployedObj)) {
         throw new Error(`Invalid compiled artifact for ${name}`);

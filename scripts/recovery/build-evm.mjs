@@ -15,18 +15,25 @@ import { CLI_DEFAULT_DEPLOYMENT_ID, isDeploymentId, isMain, ROOT } from '../sepo
 import { RECOVERY_FORMAT, loadArchivedRecoveryProfile, refuseRecovery, recoveryErrorCode } from './evm-recovery.mjs';
 
 const reflectApply = Reflect.apply;
+const objectCreate = Object.create;
 const objectGetPrototypeOf = Object.getPrototypeOf;
 const objectKeys = Object.keys;
 const objectEntries = Object.entries;
 const objectFromEntries = Object.fromEntries;
 const objectFreeze = Object.freeze;
+const objectHasOwn = Object.hasOwn;
 const isArray = Array.isArray;
+const arrayPush = Array.prototype.push;
 const arraySort = Array.prototype.sort;
 const arrayJoin = Array.prototype.join;
+const stringIncludes = String.prototype.includes;
+const stringTrim = String.prototype.trim;
+const stringSplit = String.prototype.split;
 const isSafeInteger = Number.isSafeInteger;
 const regexExec = RegExp.prototype.exec;
 const jsonStringify = JSON.stringify;
 const uint8Set = Uint8Array.prototype.set;
+const uint8Fill = Uint8Array.prototype.fill;
 const typedArrayProto = objectGetPrototypeOf(Uint8Array.prototype);
 const byteLength = Object.getOwnPropertyDescriptor(typedArrayProto, 'byteLength').get;
 const byteBuffer = Object.getOwnPropertyDescriptor(typedArrayProto, 'buffer').get;
@@ -34,11 +41,15 @@ const byteBuffer = Object.getOwnPropertyDescriptor(typedArrayProto, 'buffer').ge
 const HEX64 = /^[0-9a-f]{64}$/;
 const MAX_TRUST_META_BYTES = 8192;
 const MAX_ASSET_BYTES = 1024 * 1024;
+const MAX_STAGING_BYTES = 16 * 1024 * 1024;
 const NOFOLLOW_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const isPlainRecord = value => typeof value === 'object' && value !== null && !isArray(value);
-const isSafeNonEmptyString = value => typeof value === 'string' && value.length > 0 && !value.includes('\0');
+const isSafeNonEmptyString = value =>
+  typeof value === 'string' && value.length > 0 && !reflectApply(stringIncludes, value, ['\0']);
+const isNonBlankSafeString = value =>
+  isSafeNonEmptyString(value) && reflectApply(stringTrim, value, []).length > 0;
 const matches = (pattern, value) => typeof value === 'string' && reflectApply(regexExec, pattern, [value]) !== null;
 
 /** The release's ABI asset path; the same two-asset set (registry and ABI) as every other testnet verifier (D3 Option A). */
@@ -67,7 +78,7 @@ function snapshot(input) {
 async function fsyncDir(directory) {
   let dirHandle;
   try {
-    dirHandle = await open(directory, 'r');
+    dirHandle = await open(directory, NOFOLLOW_FLAGS);
     await dirHandle.sync();
   } catch (error) {
     if (error?.code !== 'EISDIR' && error?.code !== 'EPERM' && error?.code !== 'EINVAL' && error?.code !== 'EBADF') throw error;
@@ -76,12 +87,25 @@ async function fsyncDir(directory) {
   }
 }
 
+/** Verifies every relative intermediate directory inside `rootDir` is a non-symlink directory (allowing symlinked checkout roots). */
+async function assertNoSymlinkSubdirs(rootDir, relativePath, errorCode = 'UNAVAILABLE') {
+  const segments = reflectApply(stringSplit, relativePath, ['/']);
+  let current = resolve(rootDir);
+  for (let i = 0; i < segments.length - 1; i++) {
+    current = resolve(current, segments[i]);
+    let info;
+    try { info = await lstat(current); }
+    catch { return refuseRecovery(errorCode); }
+    if (info.isSymbolicLink() || !info.isDirectory()) return refuseRecovery(errorCode);
+  }
+}
+
 /**
  * Reads a bounded regular file without following leaf symlinks or blocking on FIFOs, verifying device/inode/size
  * continuity across open and read, and wiping its temporary read buffer in finally.
  */
 export async function readRegularBoundedNoFollow(filePath, maxBytes, errorCode = 'UNAVAILABLE') {
-  if (!isSafeNonEmptyString(filePath) || !isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 16 * 1024 * 1024) {
+  if (!isSafeNonEmptyString(filePath) || !isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_STAGING_BYTES) {
     return refuseRecovery(errorCode);
   }
   let initial;
@@ -98,7 +122,7 @@ export async function readRegularBoundedNoFollow(filePath, maxBytes, errorCode =
     handle = await open(filePath, NOFOLLOW_FLAGS);
     const sameFile = stat => stat.isFile() && stat.dev === initial.dev && stat.ino === initial.ino && stat.size === initial.size;
     if (!sameFile(await handle.stat({ bigint: true }))) return refuseRecovery(errorCode);
-    buffer = Buffer.alloc(maxBytes + 1);
+    buffer = Buffer.alloc(Number(initial.size) + 1);
     let length = 0;
     while (length < buffer.length) {
       const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
@@ -114,7 +138,7 @@ export async function readRegularBoundedNoFollow(filePath, maxBytes, errorCode =
   } catch {
     return refuseRecovery(errorCode);
   } finally {
-    buffer?.fill(0);
+    if (buffer) reflectApply(uint8Fill, buffer, [0]);
     if (handle) {
       try { await handle.close(); } catch { refuseRecovery(errorCode); }
     }
@@ -122,11 +146,16 @@ export async function readRegularBoundedNoFollow(filePath, maxBytes, errorCode =
 }
 
 export async function buildEvmRecoveryPackage(options) {
-  if (!isPlainRecord(options)) return refuseRecovery('INVALID_INPUT');
-  const { verifiedRelease, registryPath, registryBytes, abiPath, abiBytes, networkId, deploymentId, outDir } = options;
-  if (!isSafeNonEmptyString(registryPath) || !isSafeNonEmptyString(abiPath) ||
-      !isSafeNonEmptyString(networkId) || !isSafeNonEmptyString(deploymentId) ||
-      !isSafeNonEmptyString(outDir) || outDir.trim().length === 0) {
+  let verifiedRelease, registryPath, registryBytes, abiPath, abiBytes, networkId, deploymentId, outDir;
+  try {
+    if (!isPlainRecord(options)) return refuseRecovery('INVALID_INPUT');
+    ({ verifiedRelease, registryPath, registryBytes, abiPath, abiBytes, networkId, deploymentId, outDir } = options);
+    if (!isSafeNonEmptyString(registryPath) || !isSafeNonEmptyString(abiPath) ||
+        !isSafeNonEmptyString(networkId) || !isSafeNonEmptyString(deploymentId) ||
+        !isNonBlankSafeString(outDir)) {
+      return refuseRecovery('INVALID_INPUT');
+    }
+  } catch {
     return refuseRecovery('INVALID_INPUT');
   }
   const directory = resolve(outDir);
@@ -182,7 +211,7 @@ export async function buildEvmRecoveryPackage(options) {
     const expectedEntries = [];
     for (let i = 0; i < artifactEntries.length; i++) {
       const [path, bytes] = artifactEntries[i];
-      expectedEntries.push([path, { sha256: sha(bytes), bytes: bytes.length }]);
+      reflectApply(arrayPush, expectedEntries, [[path, { sha256: sha(bytes), bytes: bytes.length }]]);
     }
     const expected = objectFromEntries(expectedEntries);
     staging = await mkdtemp(resolve(tmpdir(), 'p2p-evm-recovery-build-'));
@@ -209,8 +238,8 @@ export async function buildEvmRecoveryPackage(options) {
     const files = [];
     for (let i = 0; i < stagedNames.length; i++) {
       const path = stagedNames[i];
-      const bytes = await readRegularBoundedNoFollow(resolve(staging, path), 16 * 1024 * 1024, 'UNAVAILABLE');
-      files.push({ path, bytes: bytes.length, sha256: sha(bytes) });
+      const bytes = await readRegularBoundedNoFollow(resolve(staging, path), MAX_STAGING_BYTES, 'UNAVAILABLE');
+      reflectApply(arrayPush, files, [{ path, bytes: bytes.length, sha256: sha(bytes) }]);
     }
     await writeFile(resolve(staging, 'checksums.json'), jsonStringify({ format: 'p2p-offramp/recovery-checksums/v1', files }, null, 2) + '\n');
     if (!bound.network(networkId) || !bound.deployment(networkId, deploymentId)) return refuseRecovery('CANCELLED');
@@ -245,7 +274,7 @@ export async function readAcceptedEvmRecoveryRelease(root = ROOT) {
     handle = await open(path, NOFOLLOW_FLAGS);
     const sameFile = stat => stat.isFile() && stat.dev === initial.dev && stat.ino === initial.ino && stat.size === initial.size;
     if (!sameFile(await handle.stat({ bigint: true }))) return refuseRecovery('RELEASE_ROLLBACK');
-    buffer = Buffer.alloc(MAX_TRUST_META_BYTES + 1);
+    buffer = Buffer.alloc(Number(initial.size) + 1);
     let length = 0;
     while (length < buffer.length) {
       const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
@@ -267,7 +296,7 @@ export async function readAcceptedEvmRecoveryRelease(root = ROOT) {
   } catch {
     return refuseRecovery('RELEASE_ROLLBACK');
   } finally {
-    buffer?.fill(0);
+    if (buffer) reflectApply(uint8Fill, buffer, [0]);
     if (handle) { try { await handle.close(); } catch { refuseRecovery('RELEASE_ROLLBACK'); } }
   }
 }
@@ -279,13 +308,25 @@ export async function readAcceptedEvmRecoveryRelease(root = ROOT) {
  */
 export async function buildConfiguredEvmRecovery(options) {
   if (SEPOLIA_RELEASE_KEY_ID === null) return refuseRecovery('KEY_UNPINNED');
-  if (!isPlainRecord(options)) return refuseRecovery('INVALID_INPUT');
-  const { outDir, root = ROOT, deploymentId } = options;
-  if (!isDeploymentId(deploymentId) || !isSafeNonEmptyString(outDir) || outDir.trim().length === 0 || !isSafeNonEmptyString(root)) {
+  let outDir, root, deploymentId;
+  try {
+    if (!isPlainRecord(options)) return refuseRecovery('INVALID_INPUT');
+    ({ outDir, root = ROOT, deploymentId } = options);
+    if (!isDeploymentId(deploymentId) || !isNonBlankSafeString(outDir) || !isSafeNonEmptyString(root)) {
+      return refuseRecovery('INVALID_INPUT');
+    }
+  } catch {
     return refuseRecovery('INVALID_INPUT');
   }
   try {
     const names = TESTNET_TRUST_FILES;
+    await Promise.all([
+      assertNoSymlinkSubdirs(root, names.key, 'UNAVAILABLE'),
+      assertNoSymlinkSubdirs(root, names.registry, 'UNAVAILABLE'),
+      assertNoSymlinkSubdirs(root, names.manifest, 'UNAVAILABLE'),
+      assertNoSymlinkSubdirs(root, names.envelope, 'UNAVAILABLE'),
+      assertNoSymlinkSubdirs(root, CANONICAL_ABI_PATH, 'UNAVAILABLE'),
+    ]);
     const [keyBytes, registry, manifest, envelope, abi] = await Promise.all([
       readRegularBoundedNoFollow(resolve(root, names.key), MAX_TRUST_META_BYTES, 'UNAVAILABLE'),
       readRegularBoundedNoFollow(resolve(root, names.registry), MAX_ASSET_BYTES, 'UNAVAILABLE'),
@@ -330,27 +371,34 @@ export async function buildConfiguredEvmRecovery(options) {
 }
 
 export function parseBuildOptions(args) {
-  if (!isArray(args)) return refuseRecovery('INVALID_INPUT');
-  for (let i = 0; i < args.length; i++) {
-    if (typeof args[i] !== 'string' || args[i].includes('\0')) return refuseRecovery('INVALID_INPUT');
-  }
   const options = { out: { type: 'string' }, 'deployment-id': { type: 'string' }, help: { type: 'boolean', short: 'h' } };
   try {
-    const { values, tokens } = parseArgs({ args, options, strict: true, tokens: true });
-    const names = [];
+    if (!isArray(args)) return refuseRecovery('INVALID_INPUT');
+    const cleanArgs = [];
+    for (let i = 0; i < args.length; i++) {
+      const value = args[i];
+      if (typeof value !== 'string' || reflectApply(stringIncludes, value, ['\0'])) return refuseRecovery('INVALID_INPUT');
+      reflectApply(arrayPush, cleanArgs, [value]);
+    }
+    const { values, tokens } = parseArgs({ args: cleanArgs, options, strict: true, tokens: true });
+    const seen = objectCreate(null);
+    let count = 0;
     for (let i = 0; i < tokens.length; i++) {
       if (tokens[i].kind !== 'option') return refuseRecovery('INVALID_INPUT');
-      names.push(tokens[i].name);
+      const name = tokens[i].name;
+      if (objectHasOwn(seen, name)) return refuseRecovery('INVALID_INPUT');
+      seen[name] = true;
+      count++;
     }
     // --help alone, or a nonempty --out with at most one well-formed --deployment-id (CLI default escrow-sepolia-v1);
     // no option may repeat.
     const deploymentId = values['deployment-id'] ?? CLI_DEFAULT_DEPLOYMENT_ID;
-    const validOut = typeof values.out === 'string' && values.out.trim().length > 0 && !values.out.includes('\0');
-    if (new Set(names).size === names.length && (values.help ? names.length === 1 : validOut && isDeploymentId(deploymentId))) {
+    const validOut = isNonBlankSafeString(values.out);
+    if (values.help ? count === 1 : validOut && isDeploymentId(deploymentId)) {
       return { ...values, 'deployment-id': deploymentId };
     }
   } catch {
-    // Argument-parser errors are input refusals. The underlying message can contain caller input.
+    // Argument-parser and caller-getter errors are input refusals. The underlying message can contain caller input.
   }
   return refuseRecovery('INVALID_INPUT');
 }

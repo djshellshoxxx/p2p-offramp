@@ -6,10 +6,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { execFile, spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { resolve } from 'node:path';
+import { relative, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import {
   compileContracts,
@@ -21,6 +22,7 @@ import {
 import { collectEscrowEvidence } from '../scripts/evidence.mjs';
 
 const run = promisify(execFile);
+const EVIDENCE_FILE = fileURLToPath(new URL('../scripts/evidence.mjs', import.meta.url));
 const VALID_SOLC_VERSION = '0.8.38+commit.1835d247.Emscripten.clang';
 const VALID_ANVIL_VERSION = 'anvil Version: 1.7.1-stable (4072e48705af9d93e3c0f6e29e93b5e9a40caed8 2026-01-01T00:00:00Z)';
 const sha = value => createHash('sha256').update(value).digest('hex');
@@ -42,11 +44,13 @@ async function makeTempPackage(t) {
 function makeMockSolc({
   version = VALID_SOLC_VERSION,
   output,
+  rawOutput,
   onCompile,
 } = {}) {
   return {
     version: () => version,
     compile(inputJson, callbacks) {
+      if (rawOutput !== undefined) return rawOutput;
       const parsed = JSON.parse(inputJson);
       if (onCompile) return JSON.stringify(onCompile(parsed, callbacks));
       return JSON.stringify(output ?? {
@@ -77,7 +81,7 @@ test('compile: compilerSettings is deeply frozen including nested optimizer', ()
   assert.deepEqual(compilerSettings, { optimizer: { enabled: true, runs: 200 }, viaIR: true, evmVersion: 'shanghai' });
 });
 
-test('compile: resolveOpenZeppelinImport enforces strict path containment, .sol suffix, and symlink/FIFO refusal', async t => {
+test('compile: resolveOpenZeppelinImport enforces strict path containment, .sol suffix, non-symlink ozRoot/subdirs/leaf, and FIFO refusal', async t => {
   const root = await makeTempPackage(t);
   const ozRoot = resolve(root, 'node_modules/@openzeppelin/contracts');
 
@@ -120,6 +124,11 @@ test('compile: resolveOpenZeppelinImport enforces strict path containment, .sol 
   await symlink(externalDir, resolve(ozRoot, 'linked-dir'));
   assert.equal(resolveOpenZeppelinImport('@openzeppelin/contracts/linked-dir/Leak.sol', { ozRoot }).error, 'Unsupported import');
 
+  // Symlinked ozRoot itself must be refused even for single-segment imports (M2).
+  const symlinkedOzRoot = resolve(root, 'symlinked-oz');
+  await symlink(ozRoot, symlinkedOzRoot);
+  assert.equal(resolveOpenZeppelinImport('@openzeppelin/contracts/utils/ReentrancyGuard.sol', { ozRoot: symlinkedOzRoot }).error, 'Unsupported import');
+
   // FIFO inside @openzeppelin/contracts refused promptly without blocking.
   const fifoPath = resolve(ozRoot, 'utils/Fifo.sol');
   await run('mkfifo', [fifoPath]);
@@ -128,9 +137,13 @@ test('compile: resolveOpenZeppelinImport enforces strict path containment, .sol 
   assert.ok(Date.now() - started < 1000, 'FIFO import must not hang');
 });
 
-test('compile: readRegularUtf8NoFollow refuses symlinks, directories, FIFOs, and oversized files', async t => {
+test('compile: readRegularUtf8NoFollow refuses symlinks, directories, FIFOs, oversized files, invalid UTF-8, and bad params', async t => {
   const dir = await mkdtemp(resolve(tmpdir(), 'p2p-compile-read-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
+
+  for (const [p, m] of [['', 1024], ['bad\0p', 1024], [null, 1024], [resolve(dir, 'a.sol'), 0], [resolve(dir, 'a.sol'), -1], [resolve(dir, 'a.sol'), 17 * 1024 * 1024]]) {
+    assert.throws(() => readRegularUtf8NoFollow(p, m), /Invalid/i);
+  }
 
   const target = resolve(dir, 'a.sol');
   await writeFile(target, 'contract A {}');
@@ -143,6 +156,10 @@ test('compile: readRegularUtf8NoFollow refuses symlinks, directories, FIFOs, and
   await writeFile(huge, 'a'.repeat(1025));
   assert.throws(() => readRegularUtf8NoFollow(huge, 1024), /size|exceeds|Invalid/i);
 
+  const badUtf8 = resolve(dir, 'bad-utf8.sol');
+  await writeFile(badUtf8, Buffer.from([0xff, 0xfe, 0x80]));
+  assert.throws(() => readRegularUtf8NoFollow(badUtf8, 1024));
+
   const fifo = resolve(dir, 'fifo.sol');
   await run('mkfifo', [fifo]);
   assert.throws(() => readRegularUtf8NoFollow(fifo), /regular file|FIFO|Invalid/i);
@@ -150,7 +167,7 @@ test('compile: readRegularUtf8NoFollow refuses symlinks, directories, FIFOs, and
   assert.equal(readRegularUtf8NoFollow(target, 1024), 'contract A {}');
 });
 
-test('compile: compileContracts/compileEscrow validate solc version, symlinked sources, hex bytecode, prototype safety, and missing BasicEscrow', async t => {
+test('compile: compileContracts/compileEscrow validate solc version, symlinked contracts/node_modules/@openzeppelin, malformed artifacts/JSON/errors, abstract skipping, and prototype safety', async t => {
   const root = await makeTempPackage(t);
 
   // Version pin rejects spoofed prefix extensions and older builds.
@@ -162,10 +179,24 @@ test('compile: compileContracts/compileEscrow validate solc version, symlinked s
     );
   }
 
-  // Invalid bytecode / deployedBytecode / missing contracts object / compiler errors all fail closed.
+  // Invalid compiler JSON fails closed.
+  assert.throws(() => compileContracts({ root, solc: makeMockSolc({ rawOutput: '{broken json' }) }), /invalid JSON/i);
+
+  // Compiler errors, malformed errors field, null artifact (L1), non-array abi, empty deployedBytecode, and bad hex all fail closed.
   for (const badOutput of [
     { errors: [{ severity: 'error', formattedMessage: 'Syntax error' }] },
+    { errors: 'not-an-array', contracts: {} },
     { contracts: null },
+    { contracts: { 'BasicEscrow.sol': null } },
+    { contracts: { 'BasicEscrow.sol': { BasicEscrow: null } } },
+    { contracts: { 'BasicEscrow.sol': { BasicEscrow: 'not-an-object' } } },
+    {
+      contracts: {
+        'BasicEscrow.sol': {
+          BasicEscrow: { abi: 'not-array', evm: { bytecode: { object: '6000' }, deployedBytecode: { object: '6000' } } },
+        },
+      },
+    },
     {
       contracts: {
         'BasicEscrow.sol': {
@@ -183,29 +214,47 @@ test('compile: compileContracts/compileEscrow validate solc version, symlinked s
     {
       contracts: {
         'BasicEscrow.sol': {
+          BasicEscrow: { abi: [], evm: { bytecode: { object: '6000' }, deployedBytecode: { object: '' } } },
+        },
+      },
+    },
+    {
+      contracts: {
+        'BasicEscrow.sol': {
           BasicEscrow: { abi: [], evm: { bytecode: { object: '6000' }, deployedBytecode: { object: 'nothex' } } },
         },
       },
     },
   ]) {
-    assert.throws(() => compileContracts({ root, solc: makeMockSolc({ output: badOutput }) }));
+    assert.throws(() => compileContracts({ root, solc: makeMockSolc({ output: badOutput }) }), JSON.stringify(badOutput));
   }
 
-  // Contract named __proto__ must never pollute Object.prototype.
-  const protoResult = compileContracts({
+  // Abstract/interface contracts with empty bytecode are skipped; __proto__/constructor/prototype are ignored; source 'toString' returns null sourceSha256.
+  const mixedResult = compileContracts({
     root,
     solc: makeMockSolc({
       output: {
         contracts: {
           'BasicEscrow.sol': {
+            IERC20: { abi: [], evm: { bytecode: { object: '' }, deployedBytecode: { object: '' } } },
             ['__proto__']: { abi: [], evm: { bytecode: { object: '6000' }, deployedBytecode: { object: '6000' } } },
+            constructor: { abi: [], evm: { bytecode: { object: '6000' }, deployedBytecode: { object: '6000' } } },
+            prototype: { abi: [], evm: { bytecode: { object: '6000' }, deployedBytecode: { object: '6000' } } },
+            BasicEscrow: { abi: [], evm: { bytecode: { object: '6001' }, deployedBytecode: { object: '6002' } } },
+          },
+          toString: {
+            Helper: { abi: [], evm: { bytecode: { object: '6003' }, deployedBytecode: { object: '6004' } } },
           },
         },
       },
     }),
   });
   assert.equal(({}).abi, undefined);
-  assert.equal(Object.hasOwn(protoResult, '__proto__'), false);
+  assert.equal(Object.hasOwn(mixedResult, '__proto__'), false);
+  assert.equal(Object.hasOwn(mixedResult, 'constructor'), false);
+  assert.equal(Object.hasOwn(mixedResult, 'prototype'), false);
+  assert.equal(Object.hasOwn(mixedResult, 'IERC20'), false);
+  assert.equal(mixedResult.Helper.sourceSha256, null);
 
   // compileEscrow throws cleanly when BasicEscrow is absent.
   assert.throws(
@@ -256,6 +305,30 @@ test('compile: compileContracts/compileEscrow validate solc version, symlinked s
   assert.equal(compiled.BasicEscrow.compiler, VALID_SOLC_VERSION);
   assert.match(compiled.BasicEscrow.sourceSha256, /^[0-9a-f]{64}$/);
 
+  // Symlinked node_modules/@openzeppelin refused inside compileContracts import callback (M2).
+  const symScopeRoot = await makeTempPackage(t);
+  const extOz = resolve(symScopeRoot, 'ext-oz');
+  await rename(resolve(symScopeRoot, 'node_modules/@openzeppelin'), extOz);
+  await symlink(extOz, resolve(symScopeRoot, 'node_modules/@openzeppelin'));
+  let scopeImportRes;
+  compileContracts({
+    root: symScopeRoot,
+    solc: makeMockSolc({
+      onCompile(_parsed, callbacks) {
+        scopeImportRes = callbacks.import('@openzeppelin/contracts/utils/ReentrancyGuard.sol');
+        return { contracts: {} };
+      },
+    }),
+  });
+  assert.equal(scopeImportRes.error, 'Unsupported import');
+
+  // Symlinked contracts/ directory refused before reading sources.
+  const symContractsRoot = await makeTempPackage(t);
+  const extContracts = resolve(symContractsRoot, 'ext-contracts');
+  await rename(resolve(symContractsRoot, 'contracts'), extContracts);
+  await symlink(extContracts, resolve(symContractsRoot, 'contracts'));
+  assert.throws(() => compileContracts({ root: symContractsRoot, solc: makeMockSolc() }), /regular directory/i);
+
   // Symlinked source contract refused before compilation.
   const externalSol = resolve(root, 'external.sol');
   await writeFile(externalSol, 'contract Evil {}');
@@ -264,7 +337,31 @@ test('compile: compileContracts/compileEscrow validate solc version, symlinked s
   assert.throws(() => compileContracts({ root, solc: makeMockSolc() }));
 });
 
-test('evidence: importing evidence.mjs has zero side effects; collectEscrowEvidence verifies anvil pin, lockfile, hex bytecode, and symlinks', async t => {
+test('evidence: import inertness under eval/print and query/fragment preload URLs (M1)', () => {
+  const fileUrl = pathToFileURL(EVIDENCE_FILE).href;
+
+  // 1) Eval mode with evidence.mjs as argv[1] MUST NOT trigger CLI main execution.
+  const evalRes = spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', 'const mod = await import(process.argv[1]); if (typeof mod.collectEscrowEvidence !== "function") process.exit(2);', EVIDENCE_FILE],
+    { encoding: 'utf8' },
+  );
+  assert.equal(evalRes.status, 0, evalRes.stderr);
+  assert.equal(evalRes.stdout, '');
+
+  // 2) Preload via --import with query string or fragment MUST NOT trigger CLI main execution.
+  for (const suffix of ['?preload=1', '#frag']) {
+    const preloadRes = spawnSync(
+      process.execPath,
+      ['--import', `${fileUrl}${suffix}`, '--input-type=module', '-e', ''],
+      { encoding: 'utf8' },
+    );
+    assert.equal(preloadRes.status, 0, `${suffix}: ${preloadRes.stderr}`);
+    assert.equal(preloadRes.stdout, '', `${suffix} must not print evidence JSON`);
+  }
+});
+
+test('evidence: collectEscrowEvidence verifies anchored anvil pin, relative path resolution, post-exec TOCTOU, lockfile/tmp integrity & shadows, FIFOs, and hex bytecode', async t => {
   const dir = await mkdtemp(resolve(tmpdir(), 'p2p-escrow-evidence-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -292,16 +389,18 @@ test('evidence: importing evidence.mjs has zero side effects; collectEscrowEvide
     sourceSha256: 'a'.repeat(64),
   };
 
-  let capturedExecOpts;
-  const runAnvilOk = (_bin, _args, opts) => { capturedExecOpts = opts; return VALID_ANVIL_VERSION + '\n'; };
+  let capturedBin, capturedExecOpts;
+  const runAnvilOk = (bin, _args, opts) => { capturedBin = bin; capturedExecOpts = opts; return VALID_ANVIL_VERSION + '\n'; };
 
-  // Happy path returns exact documented schema and sanitized subprocess env.
+  // Happy path with relative anvilPath resolves to absolute path before invoking runAnvilFn (L2).
+  const relAnvil = relative(process.cwd(), anvilBin);
   const evidence = collectEscrowEvidence({
-    anvilPath: anvilBin,
+    anvilPath: relAnvil,
     lockPath,
     compileEscrowFn: () => validArtifact,
     runAnvilFn: runAnvilOk,
   });
+  assert.equal(capturedBin, anvilBin, 'anvilPath must be resolved to absolute path before exec');
   assert.equal(evidence.localOnly, true);
   assert.equal(evidence.releaseEnabled, false);
   assert.equal(evidence.runtimeTemplateIsDeployedIdentity, false);
@@ -316,11 +415,35 @@ test('evidence: importing evidence.mjs has zero side effects; collectEscrowEvide
   assert.equal(evidence.dependencies.solc.version, '0.8.38');
   assert.equal(evidence.dependencies['@openzeppelin/contracts'].integrity, 'sha512-oz');
 
-  // Unpinned Anvil version or wrong commit refused.
+  // Post-exec anvil binary swap TOCTOU detection (L2).
+  const swappableAnvil = resolve(dir, 'anvil-swap');
+  await writeFile(swappableAnvil, Buffer.from('ORIGINAL_ANVIL'));
   assert.throws(
-    () => collectEscrowEvidence({ anvilPath: anvilBin, lockPath, compileEscrowFn: () => validArtifact, runAnvilFn: () => 'anvil Version: 1.7.0 (deadbeef)\n' }),
-    /Unexpected Anvil build/,
+    () => collectEscrowEvidence({
+      anvilPath: swappableAnvil,
+      lockPath,
+      compileEscrowFn: () => validArtifact,
+      runAnvilFn: () => {
+        // Synchronously replace binary during exec
+        spawnSync('sh', ['-c', `printf 'REPLACED_ANVIL_DIFF_SIZE' > "${swappableAnvil}"`]);
+        return VALID_ANVIL_VERSION + '\n';
+      },
+    }),
+    /changed during verification/i,
   );
+
+  // Anchored Anvil version/commit checks refuse 1.7.10, version-only, and commit-only mismatches (L3).
+  for (const badVer of [
+    'anvil Version: 1.7.10 (4072e48705af9d93e3c0f6e29e93b5e9a40caed8)\n',
+    'anvil Version: 1.7.1-stable (deadbeef00000000000000000000000000000000)\n',
+    'anvil Version: 1.7.0 (4072e48705af9d93e3c0f6e29e93b5e9a40caed8)\n',
+  ]) {
+    assert.throws(
+      () => collectEscrowEvidence({ anvilPath: anvilBin, lockPath, compileEscrowFn: () => validArtifact, runAnvilFn: () => badVer }),
+      /Unexpected Anvil build/,
+      badVer,
+    );
+  }
 
   // Invalid / non-hex / uppercase 0X bytecode refused instead of silently truncating Buffer.from(..., 'hex').
   for (const badArt of [
@@ -335,34 +458,47 @@ test('evidence: importing evidence.mjs has zero side effects; collectEscrowEvide
     );
   }
 
-  // Symlinked anvil binary or lockfile refused.
+  // Symlinked anvil binary, symlinked lockfile, FIFO lockfile, and corrupt-UTF8 lockfile all refused.
   const anvilLink = resolve(dir, 'anvil-link');
   await symlink(anvilBin, anvilLink);
-  assert.throws(
-    () => collectEscrowEvidence({ anvilPath: anvilLink, lockPath, compileEscrowFn: () => validArtifact, runAnvilFn: runAnvilOk }),
-  );
+  assert.throws(() => collectEscrowEvidence({ anvilPath: anvilLink, lockPath, compileEscrowFn: () => validArtifact, runAnvilFn: runAnvilOk }));
+
   const lockLink = resolve(dir, 'lock-link.json');
   await symlink(lockPath, lockLink);
-  assert.throws(
-    () => collectEscrowEvidence({ anvilPath: anvilBin, lockPath: lockLink, compileEscrowFn: () => validArtifact, runAnvilFn: runAnvilOk }),
-  );
+  assert.throws(() => collectEscrowEvidence({ anvilPath: anvilBin, lockPath: lockLink, compileEscrowFn: () => validArtifact, runAnvilFn: runAnvilOk }));
 
-  // Drifted tmp override or missing lockfile dependency entry refused.
+  const fifoLock = resolve(dir, 'fifo-lock.json');
+  await run('mkfifo', [fifoLock]);
+  const fifoStart = Date.now();
+  assert.throws(() => collectEscrowEvidence({ anvilPath: anvilBin, lockPath: fifoLock, compileEscrowFn: () => validArtifact, runAnvilFn: runAnvilOk }));
+  assert.ok(Date.now() - fifoStart < 1000);
+
+  const badUtf8Lock = resolve(dir, 'bad-utf8-lock.json');
+  await writeFile(badUtf8Lock, Buffer.from([0xff, 0xfe, 0x80]));
+  assert.throws(() => collectEscrowEvidence({ anvilPath: anvilBin, lockPath: badUtf8Lock, compileEscrowFn: () => validArtifact, runAnvilFn: runAnvilOk }), /package-lock/);
+
+  // Drifted tmp override, missing tmp integrity, nested solc/tmp shadow (L3), and missing dependency all refused.
   const badTmpLock = resolve(dir, 'bad-tmp-lock.json');
   const drifted = structuredClone(validLock);
   drifted.packages['node_modules/tmp'].version = '0.2.6';
   await writeFile(badTmpLock, JSON.stringify(drifted));
-  assert.throws(
-    () => collectEscrowEvidence({ anvilPath: anvilBin, lockPath: badTmpLock, compileEscrowFn: () => validArtifact, runAnvilFn: runAnvilOk }),
-    /tmp|override|lockfile/i,
-  );
+  assert.throws(() => collectEscrowEvidence({ anvilPath: anvilBin, lockPath: badTmpLock, compileEscrowFn: () => validArtifact, runAnvilFn: runAnvilOk }), /tmp/i);
+
+  const noIntegrityTmp = resolve(dir, 'no-integrity-tmp-lock.json');
+  const missingInt = structuredClone(validLock);
+  delete missingInt.packages['node_modules/tmp'].integrity;
+  await writeFile(noIntegrityTmp, JSON.stringify(missingInt));
+  assert.throws(() => collectEscrowEvidence({ anvilPath: anvilBin, lockPath: noIntegrityTmp, compileEscrowFn: () => validArtifact, runAnvilFn: runAnvilOk }), /tmp/i);
+
+  const shadowedTmp = resolve(dir, 'shadowed-tmp-lock.json');
+  const shadow = structuredClone(validLock);
+  shadow.packages['node_modules/solc/node_modules/tmp'] = { version: '0.2.6', integrity: 'sha512-old' };
+  await writeFile(shadowedTmp, JSON.stringify(shadow));
+  assert.throws(() => collectEscrowEvidence({ anvilPath: anvilBin, lockPath: shadowedTmp, compileEscrowFn: () => validArtifact, runAnvilFn: runAnvilOk }), /nested solc tmp/i);
 
   const missingDepLock = resolve(dir, 'missing-dep-lock.json');
   const missingDep = structuredClone(validLock);
   delete missingDep.packages['node_modules/ethers'];
   await writeFile(missingDepLock, JSON.stringify(missingDep));
-  assert.throws(
-    () => collectEscrowEvidence({ anvilPath: anvilBin, lockPath: missingDepLock, compileEscrowFn: () => validArtifact, runAnvilFn: runAnvilOk }),
-    /dependency|lockfile/i,
-  );
+  assert.throws(() => collectEscrowEvidence({ anvilPath: anvilBin, lockPath: missingDepLock, compileEscrowFn: () => validArtifact, runAnvilFn: runAnvilOk }), /dependency/i);
 });

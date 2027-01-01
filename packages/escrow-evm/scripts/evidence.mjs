@@ -8,8 +8,8 @@ import { compileEscrow, compilerSettings } from './compile.mjs';
 
 const DEFAULT_ANVIL_PATH = fileURLToPath(new URL('../node_modules/@foundry-rs/anvil-linux-amd64/bin/anvil', import.meta.url));
 const DEFAULT_LOCK_PATH = fileURLToPath(new URL('../package-lock.json', import.meta.url));
-const PINNED_ANVIL_VERSION = 'Version: 1.7.1';
-const PINNED_ANVIL_COMMIT = '4072e48705af9d93e3c0f6e29e93b5e9a40caed8';
+const PINNED_ANVIL_VERSION = /\bVersion: 1\.7\.1(?:\b|-)/;
+const PINNED_ANVIL_COMMIT = /\b4072e48705af9d93e3c0f6e29e93b5e9a40caed8\b/;
 const PINNED_TMP_OVERRIDE = '0.2.7';
 const PINNED_DEPENDENCIES = Object.freeze(['solc', 'ethers', '@foundry-rs/anvil-linux-amd64', '@openzeppelin/contracts']);
 const MAX_LOCKFILE_BYTES = 4 * 1024 * 1024;
@@ -50,18 +50,22 @@ function readRegularBytesNoFollow(filePath, maxBytes) {
         after.dev !== initial.dev || after.ino !== initial.ino || after.size !== initial.size) {
       throw new Error('Evidence input changed or exceeded size limit');
     }
-    return buffer.subarray(0, offset);
+    return { bytes: buffer.subarray(0, offset), stat: after };
   } finally {
     closeSync(fd);
   }
 }
 
+/** Matches scripts/lib/is-main.mjs: fail closed on eval/print modes, preload query/hash URLs, and realpath errors. */
 function isMainModule(metaUrl) {
+  if (process.execArgv.some(arg => /^(?:-(?:e|p|pe)$|--(?:eval|print)(?:=|$))/.test(arg))) return false;
   if (!process.argv[1]) return false;
   try {
-    return realpathSync(fileURLToPath(metaUrl)) === realpathSync(resolve(process.argv[1]));
+    const source = new URL(metaUrl);
+    if (source.search || source.hash) return false;
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(source));
   } catch {
-    return fileURLToPath(metaUrl) === resolve(process.argv[1]);
+    return false;
   }
 }
 
@@ -79,8 +83,10 @@ export function collectEscrowEvidence(options = {}) {
     throw new Error('Invalid evidence options');
   }
 
-  const anvilBytes = readRegularBytesNoFollow(anvilPath, MAX_BINARY_BYTES);
-  const lockBytes = readRegularBytesNoFollow(lockPath, MAX_LOCKFILE_BYTES);
+  const resolvedAnvilPath = resolve(anvilPath);
+  const resolvedLockPath = resolve(lockPath);
+  const { bytes: anvilBytes, stat: anvilStat } = readRegularBytesNoFollow(resolvedAnvilPath, MAX_BINARY_BYTES);
+  const { bytes: lockBytes } = readRegularBytesNoFollow(resolvedLockPath, MAX_LOCKFILE_BYTES);
   let lock;
   try {
     lock = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(lockBytes));
@@ -91,8 +97,14 @@ export function collectEscrowEvidence(options = {}) {
     throw new Error('Invalid lockfile structure');
   }
   const tmpEntry = Object.hasOwn(lock.packages, 'node_modules/tmp') ? lock.packages['node_modules/tmp'] : null;
-  if (!isPlainRecord(tmpEntry) || tmpEntry.version !== PINNED_TMP_OVERRIDE) {
+  if (!isPlainRecord(tmpEntry) || tmpEntry.version !== PINNED_TMP_OVERRIDE || !isSafeNonEmptyString(tmpEntry.integrity)) {
     throw new Error('Unexpected tmp override in lockfile');
+  }
+  if (Object.hasOwn(lock.packages, 'node_modules/solc/node_modules/tmp')) {
+    const nestedTmp = lock.packages['node_modules/solc/node_modules/tmp'];
+    if (!isPlainRecord(nestedTmp) || nestedTmp.version !== PINNED_TMP_OVERRIDE || !isSafeNonEmptyString(nestedTmp.integrity)) {
+      throw new Error('Unexpected nested solc tmp override in lockfile');
+    }
   }
 
   const dependencies = {};
@@ -105,14 +117,22 @@ export function collectEscrowEvidence(options = {}) {
     dependencies[name] = { version: entry.version, integrity: entry.integrity };
   }
 
-  const rawAnvilVersion = runAnvilFn(anvilPath, ['--version'], {
+  const rawAnvilVersion = runAnvilFn(resolvedAnvilPath, ['--version'], {
     encoding: 'utf8',
     timeout: 5000,
     maxBuffer: 4096,
     env: { PATH: '' },
   });
+  // Narrow hash-then-exec TOCTOU window: confirm anvil binary stayed identical across execution.
+  const postAnvilStat = lstatSync(resolvedAnvilPath, { bigint: true });
+  if (postAnvilStat.isSymbolicLink() || !postAnvilStat.isFile() ||
+      postAnvilStat.dev !== anvilStat.dev || postAnvilStat.ino !== anvilStat.ino ||
+      postAnvilStat.size !== anvilStat.size || postAnvilStat.mtimeNs !== anvilStat.mtimeNs ||
+      postAnvilStat.ctimeNs !== anvilStat.ctimeNs) {
+    throw new Error('Anvil binary changed during verification');
+  }
   const anvilVersion = typeof rawAnvilVersion === 'string' ? rawAnvilVersion.trim() : '';
-  if (!anvilVersion.includes(PINNED_ANVIL_VERSION) || !anvilVersion.includes(PINNED_ANVIL_COMMIT)) {
+  if (!PINNED_ANVIL_VERSION.test(anvilVersion) || !PINNED_ANVIL_COMMIT.test(anvilVersion)) {
     throw new Error('Unexpected Anvil build');
   }
 
